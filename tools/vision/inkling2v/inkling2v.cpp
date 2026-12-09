@@ -4,7 +4,22 @@
 // ("mtmd : implement Inkling2 still-image encoder", #32217), in the names of the commit setup pins (clip_graph,
 // clip_layer).  Copied into tools/mtmd/models/ by tools/vision/inkling2v_patch.py.
 //
-// ViT with a CLS token, learned position embeddings and 2D RoPE; the patches are merged before the projector
+// ViT with a CLS token, learned position embeddings and 2D RoPE; the patches are merged before the projector.
+// Inkling 2 Small's mmproj (projector type "inkling2", another converter) holds the same tower in other names
+// (inkling2v_patch.py maps them at load) and its position grid as [n_embd, 32, 32] instead of [n_embd, 32*32]: the
+// same values in the same order, so it is read here as the grid it is (2D files: resize_position_embeddings as before)
+
+// [n_embd, w, h] grid -> [n_embd, width*height]: resize_position_embeddings' steps after its reshape
+static ggml_tensor * inkling2_grid_pos(ggml_context * ctx0, ggml_tensor * grid, int n_embd, int width, int height) {
+    if (grid->ne[1] == width && grid->ne[2] == height) {
+        return ggml_reshape_2d(ctx0, grid, n_embd, width * height);
+    }
+    ggml_tensor * pos = ggml_permute(ctx0, grid, 2, 0, 1, 3);                                  // (w, h, n_embd)
+    pos = ggml_interpolate(ctx0, pos, width, height, n_embd, 1, GGML_SCALE_MODE_BILINEAR);  // (width, height, n_embd)
+    pos = ggml_permute(ctx0, pos, 1, 2, 0, 3);                                              // (n_embd, width, height)
+    return ggml_cont_2d(ctx0, pos, n_embd, width * height);
+}
+
 ggml_cgraph * clip_graph_inkling2v::build() {
     const int n_pos = n_patches + 1;
     auto * pos_w = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pos);
@@ -16,7 +31,10 @@ ggml_cgraph * clip_graph_inkling2v::build() {
 
     auto * cur = build_inp();
     cb(cur, "patch_embd", -1);
-    cur = ggml_add(ctx0, cur, resize_position_embeddings(GGML_SCALE_MODE_BILINEAR));
+    ggml_tensor * grid = model.position_embeddings;
+    cur = ggml_add(ctx0, cur, ggml_n_dims(grid) == 3
+        ? inkling2_grid_pos(ctx0, grid, n_embd, img.nx() / patch_size, img.ny() / patch_size)
+        : resize_position_embeddings(GGML_SCALE_MODE_BILINEAR));
     auto * cls = ggml_add(ctx0, model.class_embedding, model.class_position_embedding);
     cur = ggml_concat(ctx0, cls, cur, 1);
     cb(cur, "embeddings", -1);

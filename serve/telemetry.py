@@ -13,7 +13,10 @@ A background thread samples once a second and keeps the last 60 readings of each
   DXGI (name, memory size) and Windows' GPU performance counters in pdh.dll (load, memory used), as Task Manager does:
   the _WinGpu class (no temperature, power or PCIe link there).
 - CPU, RAM, disk: `psutil` when it is installed (setup installs it); without it the CPU and RAM readings fall back to
-  the OS (Windows GlobalMemoryStatusEx / GetSystemTimes, Linux /proc) and the disk rate is absent.
+  the OS (Windows GlobalMemoryStatusEx / GetSystemTimes, Linux /proc) and the disk rate is absent.  The CPU's
+  temperature comes from the kernel's hwmon (k10temp, coretemp, zenpower, ...; Linux), from its thermal zone
+  (x86_pkg_temp on many Intel servers), or from psutil's sensors when those are the only source (macOS).
+  `MAYA_CPU_SENSOR_ROOT` looks in another sensor tree first, for a virtual machine whose host shares or simulates one.
 Anything that cannot be read is None; nothing here can stop the server.
 """
 from __future__ import annotations
@@ -199,9 +202,12 @@ class _Reader:
         for t in (self.pump, self.err_pump):         # (their pipes' ends once the process is gone)
             if t is not None:
                 t.join(timeout=2)
-        for f in (p.stdin, p.stdout, p.stderr):
+        # (a pipe a pump thread still reads is left to that thread: close() on it waits for the reader's lock, which a
+        # pump that got no CPU in the 2 s above still holds, so on a loaded machine that wait may not end)
+        alive = {id(t) for t in (self.pump, self.err_pump) if t is not None and t.is_alive()}
+        for f, t in ((p.stdin, None), (p.stdout, self.pump), (p.stderr, self.err_pump)):
             try:
-                if f is not None:
+                if f is not None and (t is None or id(t) not in alive):
                     f.close()
             except (OSError, ValueError):
                 pass
@@ -1005,6 +1011,77 @@ class _WinGpu:
 WINDOWS = os.name == "nt"
 
 
+class _WinIntelGpu(_WinGpu):
+    """A discrete Intel Arc card on Windows (the Intel backend), with _Amd's interface: the name and total memory
+    from DXGI, the load and memory used from Windows' GPU performance counters.  `index` is the setup's number among
+    Windows' Intel adapters; the card is the Intel adapter with the most dedicated memory at or after it in DXGI's
+    list of discrete ones (a processor's own Intel GPU has next to no dedicated memory).  No temperature or power."""
+    VENDOR_INTEL = 0x8086
+    DISCRETE_BYTES = 3 << 30
+
+    def __init__(self, index=0, adapters=None, pdh=None):
+        seen, cards = set(), []
+        for a in (_dxgi_adapters() if adapters is None else adapters):
+            if a[1] == self.VENDOR_INTEL and a[2] >= self.DISCRETE_BYTES and (a[3], a[4]) not in seen:
+                seen.add((a[3], a[4]))
+                cards.append(a)
+        self.card = (cards[index] if 0 <= index < len(cards) else cards[0]) if cards else None
+        self.pdh = pdh if pdh is not None or self.card is None else _Pdh()
+        self.luid = "luid_0x%08x_0x%08x" % (self.card[3], self.card[4]) if self.card else None
+
+    def name(self):
+        return (self.card[0] if self.card else "") or "Intel Arc"
+
+
+class _IntelDrm:
+    """A discrete Intel Arc card on Linux (the kernel's DRM card, xe / i915): its name and memory size only - the
+    kernel gives no plain file for the memory in use or the load.  Under WSL2 there is no card: ok() False."""
+    FAMILIES = (((0x5690, 0x56BF), "Alchemist"), ((0xE200, 0xE22F), "Battlemage"))
+
+    def __init__(self, index=0, drm="/sys/class/drm"):
+        self.card = None
+        found = []
+        try:
+            names = sorted(n for n in os.listdir(drm) if n.startswith("card") and n[4:].isdigit())
+        except OSError:
+            names = []
+        for n in names:
+            dev = os.path.join(drm, n, "device")
+            try:
+                with open(os.path.join(dev, "vendor")) as f:
+                    if int(f.read().strip(), 16) != 0x8086:
+                        continue
+                with open(os.path.join(dev, "device")) as f:
+                    did = int(f.read().strip(), 16)
+                fam = next((name for (lo, hi), name in self.FAMILIES if lo <= did <= hi), None)
+                if fam is None:
+                    continue
+                with open(os.path.join(dev, "resource")) as f:
+                    lo, hi, _ = (int(x, 16) for x in f.read().splitlines()[2].split())
+                found.append(("Intel Arc (%s, %04x)" % (fam, did), hi - lo + 1 if hi > lo else 0))
+            except (OSError, ValueError, IndexError):
+                continue
+        if found:
+            self.card = found[index] if 0 <= index < len(found) else found[0]
+
+    def ok(self):
+        return self.card is not None
+
+    def name(self):
+        return self.card[0] if self.card else "Intel Arc"
+
+    def pci(self):
+        return None
+
+    def read(self):
+        return {"mem_total": self.card[1] or None} if self.card else {}
+
+
+def intel_card(index=0):
+    """A discrete Intel Arc card's reader for the Intel backend: Windows' counters, on Linux the DRM card."""
+    return _WinIntelGpu(index) if WINDOWS else _IntelDrm(index)
+
+
 def amd_card(index=0):
     """An AMD card's reader for the HIP backend: the amdgpu sysfs files (Linux), else Windows' counters (_WinGpu)."""
     g = _Amd(index)
@@ -1117,6 +1194,136 @@ def _cpu_name():
     return platform.processor() or None
 
 
+# the hwmon chips that carry the CPU's own sensors (a board's Super I/O chip is not one: its "CPU" reading is a
+# thermistor near the socket, not the die).  acpitz is only a fallback: an ACPI thermal zone is not always the CPU's.
+# MAYA_CPU_SENSOR_ROOT can point at a host-provided sensor tree in a VM.  It may have class/hwmon and class/thermal,
+# or the two folders directly beneath it; the normal /sys remains the fallback.  Values read from it are trusted.
+CPU_SENSOR_ROOT = os.environ.get("MAYA_CPU_SENSOR_ROOT", "").strip()
+CPU_TEMP_CHIPS = frozenset(("k10temp", "coretemp", "zenpower", "cpu_thermal", "soc_thermal"))
+CPU_TEMP_FALLBACK = frozenset(("acpitz",))
+# Intel's DTS and common ARM CPU thermal zones, used when no hwmon chip is present (x86_pkg_temp is typical on Xeons)
+CPU_TEMP_THERMAL = frozenset(("x86_pkg_temp", "pkg_temp_thermal", "core_temp_thermal", "Package id 0",
+                              "cpu_thermal", "cpu-thermal", "cpu0-thermal", "cpu-thermal-zone",
+                              "cpu0-thermal-zone", "soc_thermal", "soc-thermal"))
+
+
+def _cpu_sensor_dir(root, kind):
+    """The sensor folder under a sysfs-like root, accepting both `<root>/class/<kind>` and `<root>/<kind>`."""
+    for path in (os.path.join(root, "class", kind), os.path.join(root, kind)):
+        if os.path.isdir(path):
+            return path
+    return None
+
+
+def _cpu_temp_of(chips, found):
+    vals = [found[c] for c in chips if c in found]
+    return max(vals) if vals else None
+
+
+def _cpu_temp_hwmon(root):
+    """The CPU's temperature from an hwmon root (the hottest of its own chips), or None."""
+    hwmon = _cpu_sensor_dir(root, "hwmon")
+    if hwmon is None:
+        return None
+    try:
+        dirs = sorted(os.listdir(hwmon))
+    except OSError:
+        return None
+    found = {}
+    for n in dirs:
+        # (only a CPU chip's temperatures are read: the name is a plain attribute, while another chip's temperature -
+        #  an NVMe drive's is a command to the drive - can take long in the kernel)
+        for d in (os.path.join(hwmon, n), os.path.join(hwmon, n, "device")):   # (older kernels: in device/)
+            try:
+                with open(os.path.join(d, "name"), encoding="utf-8") as f:
+                    chip = f.read().strip()
+            except (OSError, TypeError):
+                continue
+            if chip not in CPU_TEMP_CHIPS and chip not in CPU_TEMP_FALLBACK:
+                continue
+            try:
+                files = sorted(f for f in os.listdir(d) if f.startswith("temp") and f.endswith("_input"))
+            except OSError:
+                continue
+            for name in files:
+                try:
+                    with open(os.path.join(d, name), encoding="utf-8") as f:
+                        t = int(f.read().strip())
+                except (OSError, ValueError, TypeError):
+                    continue
+                if t > 0:
+                    found[chip] = max(found.get(chip, 0), t / 1000.0)
+    best = _cpu_temp_of(CPU_TEMP_CHIPS, found)
+    return best if best is not None else _cpu_temp_of(CPU_TEMP_FALLBACK, found)
+
+
+def _cpu_temp_thermal(root):
+    """The CPU's temperature from its kernel thermal zone (Intel's x86_pkg_temp DTS, common ARM CPU zones), or None."""
+    zones = _cpu_sensor_dir(root, "thermal")
+    if zones is None:
+        return None
+    try:
+        names = sorted(os.listdir(zones))
+    except OSError:
+        return None
+    best = None
+    acpi = None                                         # (an ACPI zone: the board's, used when no CPU zone answers)
+    for n in names:
+        d = os.path.join(zones, n)
+        try:
+            with open(os.path.join(d, "type"), encoding="utf-8") as f:
+                kind = f.read().strip()
+            if kind not in CPU_TEMP_THERMAL and kind not in CPU_TEMP_FALLBACK:
+                continue
+            with open(os.path.join(d, "temp"), encoding="utf-8") as f:
+                t = int(f.read().strip())
+        except (OSError, TypeError, ValueError):
+            continue
+        if t <= 0:
+            continue
+        if kind in CPU_TEMP_THERMAL:
+            best = t if best is None else max(best, t)
+        else:
+            acpi = t if acpi is None else max(acpi, t)
+    best = best if best is not None else acpi
+    return best / 1000.0 if best is not None else None
+
+
+def cpu_temp(roots=None):
+    """The CPU's temperature in °C: the hottest sensor of its own hwmon chip (k10temp / coretemp / zenpower), else its
+    kernel thermal zone (x86_pkg_temp and common ARM CPU zones), else the board's ACPI zone, else psutil's sensors
+    (only where there is no /sys to read: on Linux psutil reads the same files, and every other device's as well).  MAYA_CPU_SENSOR_ROOT puts another, host-provided or test sensor tree before /sys.  None when this
+    machine does not report the CPU's temperature to user space (Windows, a server whose sensors only reach IPMI, or a
+    kernel module such as coretemp that is not loaded)."""
+    if roots is None:
+        roots = [SYSFS]
+        if CPU_SENSOR_ROOT and CPU_SENSOR_ROOT != SYSFS:
+            roots.insert(0, CPU_SENSOR_ROOT)
+    for root in roots:
+        best = _cpu_temp_hwmon(root)
+        if best is None:
+            best = _cpu_temp_thermal(root)
+        if best is not None:
+            return best
+    if any(_cpu_sensor_dir(root, kind) for root in roots for kind in ("hwmon", "thermal")):
+        # sysfs is there and holds no CPU sensor: psutil reads these same folders - every other chip's temperature too,
+        # each second, and a device's (an NVMe drive's: a command to the drive) can take long in the kernel, where the
+        # process cannot end until it returns (on a CI runner with many samplers the server ended minutes after SIGTERM)
+        return None
+    try:
+        import psutil
+        sensors = psutil.sensors_temperatures()
+    except (ImportError, OSError, AttributeError, RuntimeError):
+        return None
+    found = {}
+    for chip, rows in sensors.items():
+        vals = [s.current for s in rows if s.current and s.current > 0]
+        if vals:
+            found[chip] = max(vals)
+    best = _cpu_temp_of(CPU_TEMP_CHIPS, found)
+    return best if best is not None else _cpu_temp_of(CPU_TEMP_FALLBACK, found)
+
+
 class _CpuRamFallback:
     """CPU load and RAM without psutil."""
 
@@ -1168,7 +1375,7 @@ class _CpuRamFallback:
 # ------------------------------------------------------------------------------------------------ the sampler
 class Telemetry:
     def __init__(self, extra=None, gpu_index=0, gpu_indices=None, amd=False, reader: _Reader | None = None,
-                 start=True, busy=None):
+                 start=True, busy=None, intel=False):
         """`extra()` -> dict of more series to record each second (the server's tok/s).  `gpu_index`: the card the
         engine runs on, numbered as nvidia-smi and NVML number them (by PCI bus); `gpu_indices`: all of them when
         the model is split across several (issue #112) - the gpu_* readings are then their total (memory, power,
@@ -1184,6 +1391,7 @@ class Telemetry:
         self.busy = busy
         self.watched_at = time.monotonic()           # (starts watched: the first readings come at the usual pace)
         self._wake = threading.Event()
+        self._stopped = threading.Event()
         self._slow = False
         self.lock = threading.Lock()
         self.now: dict = {}
@@ -1192,7 +1400,9 @@ class Telemetry:
         self.nv = None
         self.amd = None                              # [(index, _Amd / _WinGpu)]: AMD cards (sysfs / Windows counters)
         cards = []
-        if amd:
+        if intel:   # (the Intel backend: an Arc card, read as an AMD one is - no NVML asked)
+            self.amd = [(i, intel_card(i)) for i in idx]
+        elif amd:
             self.amd = [(i, amd_card(i)) for i in idx]
         else:
             self.nv = reader or _reader()
@@ -1289,6 +1499,7 @@ class Telemetry:
             s["cpu"] = self.fallback.cpu()
             s["ram_used"], s["ram_total"] = self.fallback.ram()
         s["disk_read_mb"], s["disk_write_mb"] = self._disk()
+        s["cpu_temp"] = cpu_temp()
         if self.extra:
             try:
                 s.update(self.extra())
@@ -1302,6 +1513,11 @@ class Telemetry:
         if self._slow:
             self._wake.set()
 
+    def stop(self) -> None:
+        """The sampler thread ends (its server stopped): no more readings."""
+        self._stopped.set()
+        self._wake.set()
+
     def pause(self) -> float:
         """The seconds to the next reading."""
         quiet = self.busy is not None and time.monotonic() - self.watched_at > WATCH_S
@@ -1312,7 +1528,7 @@ class Telemetry:
 
     def _loop(self):
         last = time.monotonic()
-        while True:
+        while not self._stopped.is_set():
             try:
                 s = self.sample()
             except Exception:  # noqa: BLE001 - a reading that fails is empty this second; the sampler goes on
@@ -1323,8 +1539,8 @@ class Telemetry:
             last = now
             with self.lock:
                 self.now = s
-                for k in ("gpu_util", "gpu_mem_used", "gpu_temp", "gpu_power", "gpu_pcie_rx_mb", "cpu", "ram_used",
-                          "disk_read_mb", "tok_s", "prefill_tok_s_mean"):
+                for k in ("gpu_util", "gpu_mem_used", "gpu_temp", "gpu_power", "gpu_pcie_rx_mb", "cpu", "cpu_temp",
+                          "ram_used", "disk_read_mb", "tok_s", "prefill_tok_s_mean"):
                     v = s.get(k)
                     for _ in range(held):
                         self.hist[k].append(round(v, 2) if isinstance(v, float) else v)
@@ -1335,7 +1551,7 @@ class Telemetry:
                 self._wake.clear()
                 self._slow = False
             else:
-                time.sleep(wait)
+                self._stopped.wait(wait)
 
     def snapshot(self):
         self.touch()                                 # (somebody reads the numbers)

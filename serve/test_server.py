@@ -839,6 +839,144 @@ class RequestChecks(unittest.TestCase):
             svc.check_request({"ignore_eos": True, "max_tokens": 8})
 
 
+class SamplerEnds(unittest.TestCase):
+    def test_a_closed_server_stops_its_sampler(self):
+        """server_close(): the hardware sampler behind /metrics ends with the server. Every test server's sampler
+        used to read the sensors each second for the rest of the suite (50 of them by the stop tests, v1.1.82's CI)."""
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "ok", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        httpd = serve(svc, port=0)
+        tel = svc.telemetry
+        self.assertFalse(tel._stopped.is_set())
+        httpd.shutdown()
+        self.assertIs(svc.telemetry, tel)               # (main()'s stop: the stall watchdog still reads it)
+        httpd.server_close()
+        self.assertTrue(tel._stopped.is_set())
+        self.assertIsNone(svc.telemetry)
+        again = serve(svc, port=0)                      # (the same service served again: a sampler of its own)
+        self.addCleanup(lambda: (again.shutdown(), again.server_close()))
+        self.assertIsNotNone(svc.telemetry)
+        self.assertIsNot(svc.telemetry, tel)
+
+
+class BodylessRequests(unittest.TestCase):
+    """A POST with no usable `messages` is a 400 on every route, never a connection closed with no answer.
+
+    A client that probes which protocols a server speaks (M3 Code asks each path `POST {}` and reads only the status
+    code: 400/422/2xx means the route exists, 404/405 means it does not, anything else - a closed socket included -
+    means the server does not serve it at all) took the dropped connection for "no Chat Completions here" and refused
+    to link any agent.  /v1/responses already answered a bodyless POST with its own 400 (serve/responses.py); Chat
+    Completions and Anthropic's messages ran on to the chat template, which refused the empty list with a jinja2
+    TemplateError - no ValueError, so it escaped do_POST's except clauses and socketserver closed the socket."""
+
+    @classmethod
+    def setUpClass(cls):
+        tok = ByteTokenizer()
+        # (the closing marker comes first: the template opens a thinking segment, and an answer that never leaves it
+        # is replaced by the loop guard's stop note)
+        cls.engine = MockEngine(tok, "</think>\n\nthe answer", max_context=CTX)
+        cls.svc = Service(cls.engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        cls.httpd = serve(cls.svc, port=0)
+        cls.port = cls.httpd.server_address[1]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+
+    def raw(self, path, body):
+        """-> (status, body text).  A connection the server closed without answering is what these requests used to
+        do, so it fails here by name rather than as an opaque URLError from a client that hides it."""
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        try:
+            conn.request("POST", path, body=json.dumps(body), headers={"Content-Type": "application/json"})
+            r = conn.getresponse()
+            return r.status, r.read().decode("utf-8", "replace")
+        except (http.client.RemoteDisconnected, http.client.BadStatusLine, ConnectionError) as e:
+            self.fail(f"{path} closed the connection with no answer for {body!r} "
+                      f"({type(e).__name__}: {e})")
+        finally:
+            conn.close()
+
+    def refused(self, path, body, word=None):
+        """The request is a 400 with OpenAI's error shape; returns its message.  (The handler logs the refused
+        request's traceback, which is not what these tests are about.)"""
+        import contextlib
+        import io
+        with contextlib.redirect_stderr(io.StringIO()):
+            s, text = self.raw(path, body)
+        self.assertEqual(s, 400, (path, body, text))
+        err = json.loads(text)["error"]
+        self.assertEqual(err["type"], "invalid_request_error", text)
+        self.assertTrue(err["message"].strip(), text)
+        if word:
+            self.assertIn(word, err["message"], text)
+        return err["message"]
+
+    def test_bodyless_chat_completions_are_a_400(self):
+        # what M3 Code's protocolServed() asks, and the two shapes between it and a real request
+        for body in ({}, {"model": "m"}, {"messages": []}, {"model": "m", "messages": []},
+                     {"model": "m", "messages": [], "stream": True}, {"model": "m", "messages": [], "max_tokens": 8}):
+            self.refused("/v1/chat/completions", body, "nonempty array")
+
+    def test_bodyless_anthropic_is_a_400(self):
+        for body in ({}, {"model": "m"}, {"model": "m", "messages": []},
+                     {"model": "m", "messages": [], "max_tokens": 8}):
+            self.refused("/v1/messages", body, "nonempty array")
+
+    def test_responses_and_unserved_routes_unchanged(self):
+        # /v1/responses keeps its own wording (serve/responses.py), and a route Maya does not serve stays a 404 -
+        # a probe must still be able to tell the two apart
+        self.refused("/v1/responses", {}, "input must be a string or a nonempty array of input items")
+        self.assertEqual(self.raw("/v1/completions", {})[0], 404)
+        self.assertEqual(self.raw("/v1/completions", {"model": "m", "prompt": "hi"})[0], 404)
+
+    def test_the_template_refusing_is_a_400_too(self):
+        """The same hole one layer down: what the chat template itself refuses (serve/chat_template.jinja's
+        raise_exception) is jinja2's exception, no ValueError, and escaped the except clauses the same way."""
+        for msgs in ([{"role": "bogus", "content": "x"}], [{"content": "x"}]):
+            self.refused("/v1/chat/completions", {"model": "m", "messages": msgs}, "Unexpected message role")
+            # (Anthropic's adapter reads the role first, so its own wording comes back; what matters is the 400)
+            self.refused("/v1/messages", {"model": "m", "messages": msgs, "max_tokens": 8})
+
+    def test_a_whole_request_still_answers(self):
+        # the fix answers nothing it answered before: the same 200 on both APIs, streamed and not
+        s, text = self.raw("/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(s, 200, text)
+        self.assertEqual(json.loads(text)["choices"][0]["message"]["content"], "the answer")
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        try:
+            conn.request("POST", "/v1/chat/completions",
+                         body=json.dumps({"model": "m", "stream": True,
+                                          "messages": [{"role": "user", "content": "hi"}]}),
+                         headers={"Content-Type": "application/json"})
+            r = conn.getresponse()
+            stream = r.read().decode()
+            self.assertEqual(r.status, 200)
+            # the answer, put back from the deltas: streaming is unchanged by the 400s above
+            text = "".join(json.loads(line[6:])["choices"][0]["delta"].get("content") or ""
+                           for line in stream.splitlines() if line.startswith("data: ") and "[DONE]" not in line)
+            self.assertEqual(text, "the answer", stream)
+            self.assertTrue(stream.rstrip().endswith("data: [DONE]"), stream[-200:])
+        finally:
+            conn.close()
+        s, text = self.raw("/v1/messages", {"model": "m", "max_tokens": 32,
+                                            "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(s, 200, text)
+        self.assertEqual(json.loads(text)["content"][0]["text"], "the answer")
+
+    def test_model_api_empty_messages_is_still_a_load(self):
+        """/api/chat keeps Maya's model API's preload: an empty `messages` list there is a call of its own that answers 200
+        (load / unload), not a 400 - only the completion routes ask for a message."""
+        from serve.frontend import check_messages
+        check_messages({})                                    # no `messages`: fine, /api/chat reads it as a load
+        check_messages({"messages": []})
+        check_messages({"input": []}, "input")                 # /v1/responses checks its own `input` itself
+        for bad, key in (({"messages": [[]]}, "messages"), ({"messages": "hi"}, "messages"), ({"input": 7}, "input")):
+            with self.assertRaises(ValueError, msg=bad):
+                check_messages(bad, key)
+
+
 class PrometheusMetrics(unittest.TestCase):
     """GET /metrics/prometheus: llama-server's metric names in Prometheus' text format, behind the API key."""
 
@@ -1583,6 +1721,39 @@ class LiveRate(unittest.TestCase):
         list(gen)
         self.svc.status["busy"] = False
         self.assertIsNone(self.metrics()["live"]["prefill_tok_s_mean"])
+
+    def test_ik2_chunk_path_lines_reach_the_page(self):
+        """maya-ik2's prompt read in chunks (resident, offload, 2 GPUs, drafting) prints `PP read total ms tok/s reused`
+        per chunk with a cached prefix, then DONE: the Monitor's live bar and prompt speed come from these.  The
+        engine source prints PP on every serve prompt path (the chunk path printed none: no bar, no prompt speed)."""
+        import io
+        import queue
+        from types import SimpleNamespace
+        engine = StrataEngine.__new__(StrataEngine)
+        engine.proc = SimpleNamespace(stdin=io.StringIO())
+        engine.lines = queue.Queue()
+        engine.can_stop = False
+        engine.max_context = 262144
+        for ln in ("PP 6144 10000 2000 1024.0 4096", "PP 10000 10000 3800 1500.0 4096",
+                   "DONE 5 10000 3800 50 stop 0 0 4096"):
+            engine.lines.put(ln)
+        gen = engine.generate([1], 5, {}, threading.Event())
+        self.assertIsNone(next(gen))
+        self.assertEqual(engine.progress, (6144, 10000, 4096, 2000.0))
+        self.svc.engine = engine
+        self.svc.status.update(busy=True)
+        self.svc.latest_request = RequestStat()
+        live = self.metrics()["live"]
+        self.assertEqual((live["state"], live["prompt_read"], live["prompt_total"], live["prompt_reused"],
+                          live["prefill_tok_s_mean"]), ("reading", 6144, 10000, 4096, 1024.0))
+        self.assertIsNone(next(gen))
+        self.assertEqual(list(gen), [])
+        t = request_timings(10000, 5, engine.last)
+        self.assertEqual((t["cache_n"], t["prompt_n"], t["prompt_per_second"]), (4096, 5904, 1553.7))
+        self.svc.status["busy"] = False
+        src = (ROOT / "src/ik2/ik2_main.cu").read_text(encoding="utf-8")
+        body = src[src.index("const int cached = (int) L;"):src.index("if (cancelled) {", src.index("const int cached = (int) L;"))]
+        self.assertEqual(body.count('std::printf("PP '), 2)       # the layer-major pass and the chunk loop
 
     def test_the_live_number_is_a_rate(self):
         live_samples, stop = [], threading.Event()
@@ -2408,6 +2579,44 @@ class VisionFootprint(unittest.TestCase):
         self.assertIn("--measure", run.call_args[0][0])
 
 
+class VisionCpuFallback(unittest.TestCase):
+    """"gpu": false (the CPU fallback when the model cannot lend the encoder its memory) starts the encoder without
+    --gpu and with no GPU visible; "gpu": 0 is GPU 0 and keeps --gpu."""
+
+    def test_false_is_the_cpu(self):
+        from serve.server import Vision
+        v = Vision({"exe": "maya-vision", "mmproj": "mmproj-F16.gguf", "gpu": False, "max_tokens": 2048},
+                   env={"CUDA_VISIBLE_DEVICES": "0"}, start=False)
+        self.assertEqual(v.args, ["maya-vision", "--mmproj", "mmproj-F16.gguf", "--max-tokens", "2048"])
+        self.assertEqual(v.env["CUDA_VISIBLE_DEVICES"], "")
+
+    def test_zero_is_gpu_zero(self):
+        from serve.server import Vision
+        v = Vision({"exe": "maya-vision", "mmproj": "mmproj-F16.gguf", "gpu": 0},
+                   env={"CUDA_VISIBLE_DEVICES": "0"}, start=False)
+        self.assertEqual(v.args, ["maya-vision", "--mmproj", "mmproj-F16.gguf", "--gpu"])
+        self.assertEqual(v.env, {"CUDA_VISIBLE_DEVICES": "0"})
+
+    def test_no_gpu_key_hides_the_gpus_and_keeps_the_rest(self):
+        # Value: protects=a vision entry with no "gpu" gets no --gpu and an env with only CUDA_VISIBLE_DEVICES
+        #   blanked (PATH and the rest kept; the caller's dict and os.environ untouched; env=None starts from
+        #   os.environ); fails_when=the else-branch builds a fresh {"CUDA_VISIBLE_DEVICES": ""} (the encoder loses
+        #   PATH / LD_LIBRARY_PATH), writes into the caller's env, or skips the missing key / env=None case;
+        #   why_new=test_false_is_the_cpu passes an env holding only the CUDA key and never a missing key or None;
+        #   seam=none; no_claim=main()/vision_plan wiring, the subprocess actually seeing no GPU
+        from unittest import mock
+        from serve.server import Vision
+        given = {"CUDA_VISIBLE_DEVICES": "0", "PATH": "/x"}
+        v = Vision({"exe": "maya-vision", "mmproj": "mmproj-F16.gguf"}, env=given, start=False)
+        self.assertEqual(v.args, ["maya-vision", "--mmproj", "mmproj-F16.gguf"])
+        self.assertEqual(v.env, {"CUDA_VISIBLE_DEVICES": "", "PATH": "/x"})   # (what _start hands Popen)
+        self.assertEqual(given, {"CUDA_VISIBLE_DEVICES": "0", "PATH": "/x"})
+        with mock.patch.dict("os.environ", {"CUDA_VISIBLE_DEVICES": "3", "PATH": "/y"}):
+            v = Vision({"exe": "maya-vision", "mmproj": "mmproj-F16.gguf", "gpu": None}, start=False)
+            self.assertEqual((v.env["CUDA_VISIBLE_DEVICES"], v.env["PATH"]), ("", "/y"))
+            self.assertEqual(os.environ["CUDA_VISIBLE_DEVICES"], "3")
+
+
 class VisionRoomOnDemand(unittest.TestCase):
     """Inkling 2's encoder (maya-ik2 lends no memory): started when a picture arrives - on the GPU while its free
     memory holds the encoder, else on the CPU with no GPU visible - and ended once the request's pictures are read."""
@@ -2424,6 +2633,14 @@ class VisionRoomOnDemand(unittest.TestCase):
         with mock.patch("serve.server.subprocess.Popen", return_value=proc) as popen:
             v._start()
         return v, proc, popen.call_args
+
+    def test_pictures_reserve_nothing_in_the_engine(self):
+        """(the start plan - context, cache, drafter - is the same with pictures on or off: the server hands maya-ik2
+        no room figure for the encoder, and the engine's drafter check reads none; a 24 GB card at 262,144 lost its
+        drafter to that figure)"""
+        root = Path(__file__).resolve().parent.parent
+        for f in ("serve/server.py", "src/ik2/ik2_main.cu"):
+            self.assertNotIn("IK2_VISION_GIB", (root / f).read_text(encoding="utf-8"), f)
 
     def test_on_the_gpu_when_it_has_room(self):
         v, proc, call = self.start(True)
@@ -3181,6 +3398,27 @@ class EngineEndTests(unittest.TestCase):
         self.assertIn("The lines above in its log name it", n)
         self.assertIn("out of RAM", self.note("maya ds4 serve: prompt read: 38 tokens in 5.3 s\n", returncode=-9))
 
+    def test_an_engine_that_stops_itself_names_why_not_ram(self):
+        # #1306: maya-ik2's own stop (exit 1) was read as a lack of RAM
+        n = self.note("[maya] done: 47 tokens in 4 s (19.8 tok/s)\nmaya-ik2: expert cache: no slot free\n", returncode=1)
+        self.assertIn("stopped itself with an error", n)
+        self.assertIn("Its log line: maya-ik2: expert cache: no slot free", n)
+        self.assertNotIn("out of RAM", n)
+        self.assertIn("out of RAM", self.note("[maya] done: 47 tokens in 4 s (19.8 tok/s)\n", returncode=1))
+
+    def test_a_crash_is_not_read_as_ram(self):
+        # #1533: Windows' access violation (0xC0000005, as Popen gives it or as a signed int) and Linux' SIGSEGV
+        tail = "[maya] reading the prompt: 12,288 tokens, 40 s so far\n"
+        for rc in (3221225477, -1073741819):
+            n = self.note(tail, returncode=rc)
+            self.assertIn("crashed with an access violation (0xC0000005)", n)
+            self.assertIn("Its last log line: [maya] reading the prompt: 12,288 tokens, 40 s so far", n)
+            self.assertNotIn("out of RAM", n)
+        n = self.note("", returncode=-11)
+        self.assertIn("crashed with a segmentation fault (SIGSEGV)", n)
+        self.assertNotIn("out of RAM", n)
+        self.assertIn("out of RAM", self.note(tail, returncode=-9))   # (Linux' out-of-memory killer)
+
     def test_end_ahead_of_done_marks_the_engine_ended_before_the_request_ends(self):
         import io
         import queue
@@ -3235,6 +3473,184 @@ class EngineEndTests(unittest.TestCase):
         self.assertIn("a hang it caught", self.note("maya ds4 serve: no progress for 600 s during a request - stopping "
                                                     "the engine so the server starts it again (issue #29, #539)\n"))
         self.assertIn("running out of RAM", self.note("ds4: something else\n", returncode=-9))
+
+
+class Ds4OneGpuSwitchNote(unittest.TestCase):
+    """#1120: DS4_STREAM_WIN / DS4_LAND set by hand for DeepSeek on one AMD GPU: the start says they do not apply."""
+
+    CFG = {"exe": "/x/maya-ds4", "backend": "hip", "gpu": "0", "args": ["--pack", "/m"]}
+
+    def test_set_on_one_amd_gpu(self):
+        from serve.server import ds4_one_gpu_switch_note as note
+        msg = note(self.CFG, {"DS4_STREAM_WIN": "1", "DS4_LAND": "1"})
+        self.assertIn("DS4_STREAM_WIN and DS4_LAND are set", msg)
+        self.assertIn("does not apply", msg)
+        self.assertIn("DS4_LAND is set", note(self.CFG, {"DS4_LAND": "1", "DS4_STREAM_WIN": "0"}))
+
+    def test_silent_everywhere_else(self):
+        from serve.server import ds4_one_gpu_switch_note as note
+        env = {"DS4_STREAM_WIN": "1", "DS4_LAND": "1"}
+        self.assertIsNone(note(self.CFG, {}))
+        self.assertIsNone(note(self.CFG, {"DS4_LAND": "0"}))
+        self.assertIsNone(note({**self.CFG, "backend": "cuda"}, env))                 # NVIDIA: the path they belong to
+        self.assertIsNone(note({**self.CFG, "gpu": "0,1"}, env))                      # two GPUs
+        self.assertIsNone(note({**self.CFG, "exe": "/x/maya-mm3"}, env))             # another model
+
+
+class GlmQuotedReasoning(unittest.TestCase):
+    def test_chat_completion_preserves_reasoning_boundary(self):
+        tok = LiteralSpecials.GlmTok()
+        template = ChatTemplate(ROOT / "serve/glm5_chat_template.jinja")
+        answer = "Final answer shows `<think>` as syntax."
+        for reasoning in ('Refer to `</think>` and "</think>" in the explanation.',
+                          'The user said "show a literal tag."'):
+            with self.subTest(reasoning=reasoning):
+                engine = MockEngine(tok, reasoning + "</think>" + answer, max_context=CTX)
+                httpd = serve(Service(engine, tok, template), port=0)
+                try:
+                    for stream in (True, False):
+                        with self.subTest(stream=stream):
+                            body = {"model": "m", "messages": [{"role": "user", "content": "Explain"}],
+                                    "stream": stream, "reasoning_effort": "high"}
+                            req = urllib.request.Request(
+                                f"http://127.0.0.1:{httpd.server_address[1]}/v1/chat/completions",
+                                data=json.dumps(body).encode(), headers={"Content-Type": "application/json"},
+                            )
+                            with urllib.request.urlopen(req, timeout=10) as response:
+                                if stream:
+                                    choices = [
+                                        json.loads(line[6:])["choices"][0] for line in response
+                                        if line.startswith(b"data: {")
+                                    ]
+                                    messages = [choice["delta"] for choice in choices]
+                                else:
+                                    choices = json.load(response)["choices"]
+                                    messages = [choices[0]["message"]]
+                            self.assertEqual(choices[-1]["finish_reason"], "stop")
+                            self.assertEqual("".join(m.get("reasoning_content", "") for m in messages), reasoning)
+                            self.assertEqual("".join(m.get("content", "") for m in messages), answer)
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+
+
+class GlmToolProtocol(unittest.TestCase):
+    def test_serialized_markup_in_undeclared_argument(self):
+        tok = LiteralSpecials.GlmTok()
+        engine = MockEngine(tok, "", max_context=CTX)
+        httpd = serve(Service(engine, tok, ChatTemplate(ROOT / "serve/glm5_chat_template.jinja")), port=0)
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        url = f"http://127.0.0.1:{httpd.server_address[1]}/v1/chat/completions"
+        schema = {"type": "object", "properties": {
+            "operation": {"type": "string"}, "record_id": {"type": "integer"},
+            "version": {"type": "string"}, "payload": {"type": "string"},
+        }, "required": ["operation"]}
+        expected = {"operation": "edit", "record_id": 123, "version": "r1",
+                    "payload": "Preserve <arg_key>example</arg_key> in this text."}
+        valid = "".join(f"<arg_key>{k}</arg_key><arg_value>{v}</arg_value>" for k, v in expected.items())
+        corrupt = "<arg_key>edit</arg_key><arg_value>operation</arg_key><arg_value>edit"
+        cases = (
+            ("closed schema", corrupt + "</arg_value>", {**schema, "additionalProperties": False}, None),
+            ("unclosed value", valid + corrupt, schema, None),
+            ("valid", valid, schema, expected),
+            ("extra value", valid + "<arg_key>extra</arg_key><arg_value>plain</arg_value>",
+             schema, {**expected, "extra": "plain"}),
+            ("open schema", valid + corrupt + "</arg_value>",
+             {**schema, "additionalProperties": True}, {**expected, "edit": "operation</arg_key><arg_value>edit"}),
+        )
+        for label, args, parameters, want in cases:
+            for stream in (False, True):
+                with self.subTest(case=label, stream=stream):
+                    engine.script = tok.encode(f"<tool_call>update_record{args}</tool_call><|im_end|>", parse_special=True)
+                    body = {"model": "m", "messages": [{"role": "user", "content": "Call the fixture tool."}],
+                            "tools": [{"type": "function", "function": {"name": "update_record", "parameters": parameters}}],
+                            "reasoning_effort": "none", "stream": stream, "max_tokens": 1024}
+                    request = urllib.request.Request(url, data=json.dumps(body).encode(),
+                                                     headers={"Content-Type": "application/json"})
+                    try:
+                        with urllib.request.urlopen(request, timeout=10) as response:
+                            status = response.status
+                            if stream:
+                                chunks = [json.loads(line[6:]) for line in response if line.startswith(b"data: {")]
+                                error = next((c["error"] for c in chunks if "error" in c), {})
+                                choices = [c["choices"][0] for c in chunks if "choices" in c]
+                                sent = "".join(call["function"].get("arguments", "") for c in choices
+                                               for call in c["delta"].get("tool_calls", []))
+                                finish = choices[-1]["finish_reason"]
+                            else:
+                                choice = json.load(response)["choices"][0]
+                                sent = choice["message"]["tool_calls"][0]["function"]["arguments"]
+                                finish = choice["finish_reason"]
+                                error = {}
+                    except urllib.error.HTTPError as response:
+                        with response:
+                            status = response.code
+                            error = json.load(response)["error"]
+                        sent, finish = "", None
+                    if want is None:
+                        self.assertEqual(status, 200 if stream else 400)
+                        self.assertIn("does not match the expected", error.get("message", ""))
+                        self.assertNotIn('"edit":', sent)
+                        self.assertIsNone(finish)
+                    else:
+                        self.assertEqual(status, 200)
+                        self.assertEqual(error, {})
+                        self.assertEqual(finish, "tool_calls")
+                        self.assertEqual(json.loads(sent), want)
+
+
+class GlmLateClose(unittest.TestCase):
+    """#1286: after a thinking budget's close, GLM's own second </think> ends the thinking."""
+
+    @staticmethod
+    def run_parser(pieces, armed=True):
+        from serve.frontend import OutputParser
+        p = OutputParser(thinking=True, quoted_think_end=True)
+        evs = p.feed("worked on it</think>")
+        p.late_close = armed
+        for s in pieces:
+            evs += p.feed(s)
+        evs += p.finish()
+        kinds = [e.kind for e in evs]
+        text = lambda k: "".join(e.text for e in evs if e.kind == k)   # noqa: E731
+        return kinds, text("reasoning"), text("content")
+
+    def test_second_close_ends_the_thinking(self):
+        for pieces in (["more 1+2=3\n</think>{\"a\": 1}"], ["more 1+2", "=3\n</th", "ink>", "{\"a\": 1}"]):
+            with self.subTest(pieces=pieces):
+                kinds, reasoning, content = self.run_parser(pieces)
+                self.assertIn("late_close", kinds)
+                self.assertEqual(reasoning, "worked on it")
+                self.assertNotIn("</think>", content)
+                i = kinds.index("late_close")
+                self.assertEqual(content, "more 1+2=3\n" + "{\"a\": 1}")
+                self.assertTrue(all(k == "content" for k in kinds[i + 1:]))
+
+    def test_quoted_tag_and_unarmed_parser_keep_the_text(self):
+        kinds, _, content = self.run_parser(["Use `</think>` to close."])
+        self.assertNotIn("late_close", kinds)
+        self.assertEqual(content, "Use `</think>` to close.")
+        kinds, _, content = self.run_parser(["a</think>b"], armed=False)
+        self.assertNotIn("late_close", kinds)
+        self.assertEqual(content, "a</think>b")
+
+    def test_a_call_first_disarms(self):
+        from serve.frontend import OutputParser
+        p = OutputParser(thinking=False, quoted_think_end=True)
+        p.late_close = True
+        p.feed("<tool_call>f<arg_key>x</arg_key><arg_value>1</arg_value></tool_call>")
+        self.assertFalse(p.late_close)
+
+    def test_whole_reply_moves_the_text(self):
+        from serve.server import openai_collect
+        mk = lambda d, **kw: {"id": "c", "created": 0, "model": "m", "usage": {},   # noqa: E731
+                              "choices": [{"index": 0, "delta": d, "finish_reason": None}], **kw}
+        chunks = [mk({"reasoning_content": "r"}), mk({"content": "late work "}), mk({}, maya_late_close=True),
+                  mk({"content": "answer"})]
+        msg = openai_collect(chunks)["choices"][0]["message"]
+        self.assertEqual(msg["content"], "answer")
+        self.assertEqual(msg["reasoning_content"], "rlate work ")
 
 
 if __name__ == "__main__":

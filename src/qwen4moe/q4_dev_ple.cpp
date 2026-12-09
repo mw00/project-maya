@@ -1,0 +1,597 @@
+// Project Maya - qwen4moe
+//
+// q4_dev_ple.cpp - the PLE row cache (q4_dev_ple.h; docs/qwen4moe/GPU_DESIGN.md section 4.10).
+
+#include "q4_dev_ple.h"
+
+#include "q4_gguf.h"
+#include "q4_model.h"
+#include "q4_quant.h"
+#include "q4_threads.h"
+
+#include <algorithm>
+#include <cstring>
+#include <limits>
+
+#if defined(__unix__) || defined(__APPLE__)
+#    include <sys/mman.h>
+#    include <unistd.h>
+#    define Q4_PLE_MADVISE 1
+#endif
+
+namespace {
+
+[[noreturn]] void fail(const std::string & msg) {
+    throw q4::error("q4_dev_ple: " + msg);
+}
+
+// asks the OS to start reading the pages of [p, p + n) (a hint: errors are ignored)
+void will_need(const uint8_t * p, uint64_t n) {
+#if defined(Q4_PLE_MADVISE)
+    static const uint64_t page = (uint64_t) sysconf(_SC_PAGESIZE) > 0 ? (uint64_t) sysconf(_SC_PAGESIZE) : 4096;
+    const uint64_t        a    = (uint64_t) reinterpret_cast<uintptr_t>(p) / page * page;
+    const uint64_t        e    = ((uint64_t) reinterpret_cast<uintptr_t>(p) + n + page - 1) / page * page;
+    (void) posix_madvise(reinterpret_cast<void *>((uintptr_t) a), (size_t) (e - a), POSIX_MADV_WILLNEED);
+#else
+    (void) p;
+    (void) n;
+#endif
+}
+
+}  // namespace
+
+// ================================================================================================================
+// the table
+
+q4_ple_table q4_ple_table_of(const q4::model & m) {
+    const q4::gguf_tensor * tab = m.w().ple_tok_embd;
+    if (!m.hp().has_ple() || tab == nullptr) {
+        fail("the model has no PLE table");
+    }
+    if (!q4::quant_can_dequantize(tab->type)) {
+        fail(std::string("the PLE table's type ") + q4::type_name(tab->type) + " cannot be decoded");
+    }
+    q4_ple_table t;
+    t.data      = tab->data;
+    t.n_rows    = (uint64_t) tab->nrows();
+    t.type      = tab->type;
+    t.head_dim  = (int32_t) tab->ne[0];
+    t.row_bytes = q4::row_bytes(tab->type, tab->ne[0]);
+    t.has_scale = m.w().ple_tok_embd_scale != nullptr;
+    t.scale     = m.w().ple_scale;
+    if (t.n_rows == 0 || t.n_rows > (uint64_t) std::numeric_limits<uint32_t>::max() || t.head_dim < 1 ||
+        t.n_rows * t.row_bytes > tab->nbytes) {
+        fail("the PLE table's shape is not usable");
+    }
+    return t;
+}
+
+void q4_ple_decode(const q4_ple_table & t, const uint8_t * src, float * dst) {
+    q4::dequantize_row(t.type, src, dst, t.head_dim);
+    if (t.has_scale) {
+        for (int32_t i = 0; i < t.head_dim; ++i) {
+            dst[i] = dst[i] * t.scale;
+        }
+    }
+}
+
+// ================================================================================================================
+// q4_row_index
+
+q4_row_index::q4_row_index(uint32_t cap) {
+    if (cap > (1u << 30)) {
+        fail("a row index of " + std::to_string(cap) + " slots");
+    }
+    uint32_t n    = 2;
+    uint32_t bits = 1;
+    while (n < 2 * (uint64_t) cap) {
+        n <<= 1;
+        ++bits;
+    }
+    tab_.assign(n, none);
+    row_of_.assign(cap, none);
+    mask_  = n - 1;
+    shift_ = 32 - bits;
+}
+
+uint32_t q4_row_index::find(uint32_t row) const {
+    for (uint32_t i = home(row);; i = (i + 1) & mask_) {
+        const uint32_t s = tab_[i];
+        if (s == none) {
+            return none;
+        }
+        if (row_of_[s] == row) {
+            return s;
+        }
+    }
+}
+
+void q4_row_index::insert(uint32_t row, uint32_t slot) {
+    if (slot >= row_of_.size() || size_ >= row_of_.size()) {
+        fail("row index: no room");
+    }
+    uint32_t i = home(row);
+    while (tab_[i] != none) {
+        if (row_of_[tab_[i]] == row) {
+            fail("row index: row " + std::to_string(row) + " is already present");
+        }
+        i = (i + 1) & mask_;
+    }
+    tab_[i]       = slot;
+    row_of_[slot] = row;
+    ++size_;
+}
+
+bool q4_row_index::erase(uint32_t row) {
+    uint32_t i = home(row);
+    for (;; i = (i + 1) & mask_) {
+        const uint32_t s = tab_[i];
+        if (s == none) {
+            return false;
+        }
+        if (row_of_[s] == row) {
+            break;
+        }
+    }
+    row_of_[tab_[i]] = none;
+    // backward shift: move every later entry of the run whose home is not in (i, j] into the hole
+    uint32_t j = i;
+    for (;;) {
+        j = (j + 1) & mask_;
+        if (tab_[j] == none) {
+            break;
+        }
+        const uint32_t k    = home(row_of_[tab_[j]]);
+        const bool     stay = i <= j ? (i < k && k <= j) : (i < k || k <= j);
+        if (!stay) {
+            tab_[i] = tab_[j];
+            i       = j;
+        }
+    }
+    tab_[i] = none;
+    --size_;
+    return true;
+}
+
+void q4_row_index::clear() {
+    std::fill(tab_.begin(), tab_.end(), none);
+    std::fill(row_of_.begin(), row_of_.end(), none);
+    size_ = 0;
+}
+
+std::string q4_row_index::check() const {
+    std::vector<uint8_t> seen(row_of_.size(), 0);
+    uint32_t             n = 0;
+    for (uint32_t b = 0; b < (uint32_t) tab_.size(); ++b) {
+        const uint32_t s = tab_[b];
+        if (s == none) {
+            continue;
+        }
+        if (s >= row_of_.size()) {
+            return "bucket " + std::to_string(b) + " names slot " + std::to_string(s);
+        }
+        if (seen[s]++) {
+            return "slot " + std::to_string(s) + " is in two buckets";
+        }
+        ++n;
+        // no empty bucket between the entry's home and its bucket
+        for (uint32_t i = home(row_of_[s]); i != b; i = (i + 1) & mask_) {
+            if (tab_[i] == none) {
+                return "row " + std::to_string(row_of_[s]) + " is cut off from its home";
+            }
+        }
+        if (find(row_of_[s]) != s) {
+            return "row " + std::to_string(row_of_[s]) + " is found elsewhere";
+        }
+    }
+    for (uint32_t s = 0; s < (uint32_t) row_of_.size(); ++s) {
+        if (!seen[s] && row_of_[s] != none) {
+            return "slot " + std::to_string(s) + " has a row but no bucket";
+        }
+    }
+    if (n != size_) {
+        return "count " + std::to_string(size_) + " for " + std::to_string(n) + " entries";
+    }
+    return {};
+}
+
+// ================================================================================================================
+// q4_ple_cache
+
+uint64_t q4_ple_cache::rows_for_budget(const q4_ple_table & t, uint64_t bytes) {
+    if (t.row_bytes == 0) {
+        return 0;
+    }
+    return std::min<uint64_t>(bytes / t.row_bytes, t.n_rows);
+}
+
+uint64_t q4_ple_cache::default_budget() {
+    uint64_t budget = 512ull << 20;
+#if defined(Q4_PLE_MADVISE) && defined(_SC_PHYS_PAGES)
+    const long pages = sysconf(_SC_PHYS_PAGES);
+    const long psize = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && psize > 0) {
+        budget = std::min<uint64_t>(budget, (uint64_t) pages * (uint64_t) psize / 16);
+    }
+#endif
+    return budget;
+}
+
+q4_ple_cache::q4_ple_cache(const q4_ple_table & t, uint64_t cap_rows, bool background) : t_(t) {
+    if (t_.data == nullptr || t_.n_rows == 0 || t_.row_bytes == 0 || t_.head_dim < 1) {
+        fail("an empty table");
+    }
+    if (cap_rows >= t_.n_rows) {
+        whole_ = true;
+        cap_   = t_.n_rows;
+        slab_.resize((size_t) (cap_ * t_.row_bytes));
+        wst_.reset(new std::atomic<uint8_t>[(size_t) cap_]);
+        for (uint64_t r = 0; r < cap_; ++r) {
+            wst_[(size_t) r].store(st_empty, std::memory_order_relaxed);
+        }
+        if (background) {
+            loader_ = std::thread([this] { background_load(); });
+        } else {
+            background_load();
+        }
+        return;
+    }
+    if (cap_rows > (1u << 30)) {
+        cap_rows = 1u << 30;
+    }
+    cap_ = cap_rows;
+    if (cap_ > 0) {
+        slab_.resize((size_t) (cap_ * t_.row_bytes));
+        idx_ = q4_row_index((uint32_t) cap_);
+        st_.assign((size_t) cap_, st_empty);
+        ref_.assign((size_t) cap_, 0);
+        pins_.assign((size_t) cap_, 0);
+        tag_.assign((size_t) cap_, 0);
+    }
+}
+
+q4_ple_cache::~q4_ple_cache() {
+    stop_.store(true);
+    if (loader_.joinable()) {
+        loader_.join();
+    }
+}
+
+void q4_ple_cache::background_load() {
+    // in table order (sequential reads); a row a lookup already claimed is skipped
+    const uint64_t rb = t_.row_bytes;
+    for (uint64_t r = 0; r < cap_ && !stop_.load(std::memory_order_relaxed); ++r) {
+        uint8_t want = st_empty;
+        if (wst_[(size_t) r].compare_exchange_strong(want, st_loading, std::memory_order_acquire)) {
+            std::memcpy(slab_.data() + r * rb, t_.data + r * rb, (size_t) rb);
+            wst_[(size_t) r].store(st_ready, std::memory_order_release);
+            std::lock_guard<std::mutex> lk(mu_);
+            c_.rows_bg += 1;
+            c_.bytes_read += rb;
+        }
+    }
+}
+
+void q4_ple_cache::wait_loaded() {
+    if (loader_.joinable()) {
+        loader_.join();
+    }
+}
+
+uint32_t q4_ple_cache::victim() {
+    if (n_used_ < cap_) {
+        return n_used_++;
+    }
+    for (uint64_t step = 0; step < 2 * cap_; ++step) {
+        const uint32_t s = hand_;
+        hand_            = (uint32_t) ((hand_ + 1) % cap_);
+        if (pins_[s] != 0 || st_[s] == st_loading) {
+            continue;
+        }
+        if (ref_[s]) {
+            ref_[s] = 0;
+            continue;
+        }
+        return s;
+    }
+    return direct;
+}
+
+void q4_ple_cache::load_rows(const std::vector<uint32_t> & slots, q4::thread_pool * pool) {
+    const uint64_t rb   = t_.row_bytes;
+    const auto     copy = [&](int64_t b, int64_t e) {
+        for (int64_t i = b; i < e; ++i) {
+            const uint32_t s   = slots[(size_t) i];
+            const uint32_t row = idx_.row_of(s);  // stable: the slot is loading, so nobody evicts it
+            std::memcpy(slab_.data() + (uint64_t) s * rb, t_.data + (uint64_t) row * rb, (size_t) rb);
+        }
+    };
+    if (slots.size() > 1) {
+        for (uint32_t s : slots) {
+            will_need(t_.data + (uint64_t) idx_.row_of(s) * rb, rb);
+        }
+    }
+    if (pool != nullptr && slots.size() > 1) {
+        pool->parallel_for((int64_t) slots.size(), copy, 1);
+    } else {
+        copy(0, (int64_t) slots.size());
+    }
+}
+
+void q4_ple_cache::pin_whole(const uint32_t * rows, size_t n, uint32_t * slots, bool batch, q4::thread_pool * pool) {
+    const uint64_t        rb = t_.row_bytes;
+    std::vector<uint32_t> mine;  // rows this call claimed
+    uint64_t              hits = 0, waits = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const uint32_t r = rows[i];
+        slots[i]         = r;
+        uint8_t st = wst_[r].load(std::memory_order_acquire);
+        if (st == st_ready) {
+            ++hits;
+            continue;
+        }
+        uint8_t want = st_empty;
+        if (wst_[r].compare_exchange_strong(want, st_loading, std::memory_order_acquire)) {
+            if (batch) {
+                mine.push_back(r);
+            } else {
+                std::memcpy(slab_.data() + (uint64_t) r * rb, t_.data + (uint64_t) r * rb, (size_t) rb);
+                wst_[r].store(st_ready, std::memory_order_release);
+                std::lock_guard<std::mutex> lk(mu_);
+                c_.rows_read += 1;
+                c_.bytes_read += rb;
+            }
+        } else {
+            ++waits;  // a duplicate of a row claimed above, or one another thread (or the background read) claimed
+        }
+    }
+    if (!mine.empty()) {
+        std::sort(mine.begin(), mine.end());
+        const auto copy = [&](int64_t b, int64_t e) {
+            for (int64_t i = b; i < e; ++i) {
+                const uint64_t r = mine[(size_t) i];
+                std::memcpy(slab_.data() + r * rb, t_.data + r * rb, (size_t) rb);
+                wst_[(size_t) r].store(st_ready, std::memory_order_release);
+            }
+        };
+        for (uint32_t r : mine) {
+            will_need(t_.data + (uint64_t) r * rb, rb);
+        }
+        if (pool != nullptr && mine.size() > 1) {
+            pool->parallel_for((int64_t) mine.size(), copy, 1);
+        } else {
+            copy(0, (int64_t) mine.size());
+        }
+    }
+    // rows another thread is loading: wait until they are there
+    for (size_t i = 0; i < n; ++i) {
+        while (wst_[rows[i]].load(std::memory_order_acquire) != st_ready) {
+            std::this_thread::yield();
+        }
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    c_.lookups += n;
+    c_.hits += hits;
+    c_.waits += waits;
+    c_.rows_read += mine.size();
+    c_.bytes_read += mine.size() * rb;
+}
+
+void q4_ple_cache::pin(const uint32_t * rows, size_t n, uint32_t * slots, bool batch, q4::thread_pool * pool) {
+    if (n == 0) {
+        return;
+    }
+    for (size_t i = 0; i < n; ++i) {
+        if ((uint64_t) rows[i] >= t_.n_rows) {
+            fail("row " + std::to_string(rows[i]) + " is outside the table");
+        }
+    }
+    if (whole_) {
+        pin_whole(rows, n, slots, batch, pool);
+        return;
+    }
+    if (!batch) {
+        // row by row: each lookup completes (and its miss is read) before the next one
+        for (size_t i = 0; i < n; ++i) {
+            pin(rows + i, 1, slots + i, true, nullptr);
+        }
+        return;
+    }
+    std::vector<uint32_t> load;
+    bool                  wait = false;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        c_.lookups += n;
+        const uint32_t call = ++serial_;  // tags the slots this call reads
+        for (size_t i = 0; i < n; ++i) {
+            const uint32_t r = rows[i];
+            if (cap_ == 0) {
+                slots[i] = direct;
+                c_.bypass += 1;
+                continue;
+            }
+            uint32_t s = idx_.find(r);
+            if (s != q4_row_index::none) {
+                ++pins_[s];
+                ref_[s]  = 1;
+                slots[i] = s;
+                if (st_[s] == st_ready) {
+                    c_.hits += 1;
+                } else {
+                    c_.waits += 1;  // being read: by this call (a duplicate row) or by another thread
+                    if (tag_[s] != call) {
+                        wait = true;  // another thread is reading it
+                    }
+                }
+                continue;
+            }
+            s = victim();
+            if (s == direct) {
+                slots[i] = direct;
+                c_.bypass += 1;
+                continue;
+            }
+            if (st_[s] != st_empty) {
+                idx_.erase(idx_.row_of(s));
+            }
+            idx_.insert(r, s);
+            st_[s]   = st_loading;
+            tag_[s]  = call;
+            pins_[s] = 1;
+            ref_[s]  = 1;
+            slots[i] = s;
+            load.push_back(s);
+        }
+    }
+    if (!load.empty()) {
+        // in file order
+        std::sort(load.begin(), load.end(), [&](uint32_t a, uint32_t b) { return idx_.row_of(a) < idx_.row_of(b); });
+        load_rows(load, pool);
+        std::lock_guard<std::mutex> lk(mu_);
+        for (uint32_t s : load) {
+            st_[s] = st_ready;
+        }
+        c_.rows_read += load.size();
+        c_.bytes_read += load.size() * t_.row_bytes;
+        cv_.notify_all();
+    }
+    if (wait) {
+        // slots another thread is still reading
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait(lk, [&] {
+            for (size_t i = 0; i < n; ++i) {
+                if (slots[i] != direct && st_[slots[i]] != st_ready) {
+                    return false;
+                }
+            }
+            return true;
+        });
+    }
+}
+
+void q4_ple_cache::unpin(const uint32_t * slots, size_t n) {
+    if (whole_ || n == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    for (size_t i = 0; i < n; ++i) {
+        if (slots[i] != direct && pins_[slots[i]] > 0) {
+            --pins_[slots[i]];
+        }
+    }
+}
+
+const uint8_t * q4_ple_cache::row_data(uint32_t row, uint32_t slot) const {
+    if (slot == direct) {
+        return t_.data + (uint64_t) row * t_.row_bytes;
+    }
+    return slab_.data() + (uint64_t) slot * t_.row_bytes;
+}
+
+void q4_ple_cache::gather(const uint32_t * rows, size_t n, float * dst, bool prefetch, q4::thread_pool * pool) {
+    if (n == 0) {
+        return;
+    }
+    std::vector<uint32_t> slots(n);
+    pin(rows, n, slots.data(), prefetch, prefetch ? pool : nullptr);
+    const auto decode = [&](int64_t b, int64_t e) {
+        for (int64_t i = b; i < e; ++i) {
+            q4_ple_decode(t_, row_data(rows[i], slots[(size_t) i]), dst + (size_t) i * (size_t) t_.head_dim);
+        }
+    };
+    try {
+        if (pool != nullptr && n > 64) {
+            pool->parallel_for((int64_t) n, decode, 64);
+        } else {
+            decode(0, (int64_t) n);
+        }
+    } catch (...) {
+        unpin(slots.data(), n);
+        throw;
+    }
+    unpin(slots.data(), n);
+}
+
+void q4_ple_cache::prefetch(const uint32_t * rows, size_t n, q4::thread_pool * pool) {
+    if (n == 0 || cap_ == 0) {
+        return;
+    }
+    std::vector<uint32_t> slots(n);
+    pin(rows, n, slots.data(), true, pool);
+    unpin(slots.data(), n);
+}
+
+q4_ple_cache::counters q4_ple_cache::stats() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return c_;
+}
+
+bool q4_ple_cache::resident(uint32_t row) const {
+    if (whole_) {
+        return (uint64_t) row < t_.n_rows && wst_[row].load(std::memory_order_acquire) == st_ready;
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    if (cap_ == 0) {
+        return false;
+    }
+    const uint32_t s = idx_.find(row);
+    return s != q4_row_index::none && st_[s] == st_ready;
+}
+
+uint64_t q4_ple_cache::n_pinned() const {
+    if (whole_) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    uint64_t                    n = 0;
+    for (uint32_t p : pins_) {
+        n += p != 0;
+    }
+    return n;
+}
+
+std::string q4_ple_cache::check() const {
+    if (whole_) {
+        for (uint64_t r = 0; r < cap_; ++r) {
+            const uint8_t st = wst_[(size_t) r].load(std::memory_order_acquire);
+            if (st == st_ready &&
+                std::memcmp(slab_.data() + r * t_.row_bytes, t_.data + r * t_.row_bytes, (size_t) t_.row_bytes) != 0) {
+                return "row " + std::to_string(r) + " differs from the table";
+            }
+        }
+        return {};
+    }
+    std::lock_guard<std::mutex> lk(mu_);
+    if (cap_ == 0) {
+        return {};
+    }
+    std::string e = idx_.check();
+    if (!e.empty()) {
+        return e;
+    }
+    uint32_t used = 0;
+    for (uint32_t s = 0; s < (uint32_t) cap_; ++s) {
+        const uint32_t row = idx_.row_of(s);
+        if (st_[s] == st_empty) {
+            if (row != q4_row_index::none || pins_[s] != 0) {
+                return "empty slot " + std::to_string(s) + " holds a row or a pin";
+            }
+            continue;
+        }
+        ++used;
+        if (s >= n_used_) {
+            return "slot " + std::to_string(s) + " is in use past the slots handed out";
+        }
+        if (row == q4_row_index::none || idx_.find(row) != s) {
+            return "slot " + std::to_string(s) + " is not indexed";
+        }
+        if (st_[s] == st_ready && std::memcmp(slab_.data() + (uint64_t) s * t_.row_bytes,
+                                              t_.data + (uint64_t) row * t_.row_bytes, (size_t) t_.row_bytes) != 0) {
+            return "slot " + std::to_string(s) + " (row " + std::to_string(row) + ") differs from the table";
+        }
+    }
+    if (used != idx_.size()) {
+        return "slots in use " + std::to_string(used) + ", index entries " + std::to_string(idx_.size());
+    }
+    return {};
+}

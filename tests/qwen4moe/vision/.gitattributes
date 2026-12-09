@@ -1,0 +1,4 @@
+# the fixtures and goldens are compared byte for byte: never convert line endings or merge them as text
+*.rgb -text
+*.q4o -text
+*.gguf -text

@@ -389,13 +389,14 @@ class Picker(unittest.TestCase):
     def test_not_listed_until_published(self):
         got = self.rows()
         self.assertNotIn("Hy4-Flash", got["rows"])
-        self.assertEqual(got["rows"][-2:], ["Qwen-3.8-Flash-Next", "Inkling 2 Mini (experimental)"])   # (as before;
+        self.assertEqual(got["rows"][-5:], ["Qwen-3.8-Flash-Next", "Qwen4-35B-A3B", "Ling-3.2-air", "Inkling 2 Small",
+                                            "Inkling 2 Mini"])   # (as before, Qwen4-35B-A3B's row after Qwen-3.8's;
         #  Inkling-2-Mini's preview the last row)
         self.assertEqual(got["family"], "glm")
 
     def test_listed_once_published(self):
         got = self.rows(man=manifest())
-        self.assertEqual(got["rows"][-2:], ["Hy4-Flash", "Inkling 2 Mini (experimental)"])
+        self.assertEqual(got["rows"][-4:], ["Hy4-Flash", "Ling-3.2-air", "Inkling 2 Small", "Inkling 2 Mini"])
         about = got["about"]["Hy4-Flash"]
         for part in ("Tencent's Hy4-flash", "Hy4-Flash-Maya-XS (108 GB)", "NVIDIA from V100 on", "Linux or Windows",
                      "pictures (its vision tower", "thinking High or Off", "tool calls", "Tencent's own Q4_K_M (AngelSlim",
@@ -413,7 +414,7 @@ class Picker(unittest.TestCase):
     def test_the_setup_before(self):
         prev = {"exe": "/b/maya-hy4", "args": ["--pack", "/p"], "installer": {"family": "hy4"}}
         got = self.rows(prev=prev)                                    # (set up from a folder before the upload)
-        self.assertEqual((got["rows"][-2], got["family"]), ("Hy4-Flash", "hy4"))
+        self.assertEqual((got["rows"][-4], got["family"]), ("Hy4-Flash", "hy4"))
 
     def test_named(self):
         self.assertEqual(maya.choose_family(args(model=maya.HY4), {}), "hy4")
@@ -499,10 +500,10 @@ class Gate(unittest.TestCase):
 
     def test_cmake_builds_it_for_cuda_and_hip(self):
         text = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
-        at = text.index("add_executable(maya-hy4 ")
-        self.assertIn("if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)", text[at - 60:at])
+        at = text.rindex("add_executable(maya-hy4 ")   # (the first one is the Intel build's, under MAYA_ENABLE_SYCL)
+        self.assertIn("if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)", text[at - 60:at])
         # (its vision tower's BF16 type on HIP: the compat header, not CUDA's own)
-        self.assertTrue((ROOT / "include" / "strata" / "hip_compat" / "cuda_bf16.h").exists())
+        self.assertTrue((ROOT / "include" / "maya" / "hip_compat" / "cuda_bf16.h").exists())
 
 
 def halo(index=0):
@@ -1222,6 +1223,33 @@ class Config(unittest.TestCase):
         self.assertEqual(self.write(backend="hip")["backend"], "hip")
         self.assertNotIn("backend", self.write(backend="cuda"))
 
+    def test_intel_config(self):
+        # (an Arc card: the backend, Level Zero's runtime settings, experimental; text only - the args as NVIDIA's
+        #  for the same fit; with the DFly2 drafter in the pack: --drafting auto, measured at the first start)
+        pc = {"gpus": [{"index": 0}], "backend": "intel"}
+        p = maya.write_config_hy4(args(backend="intel", no_vision=True), pc, {}, self.pack, 16384, Path("/models"),
+                                  self.pack.parent, True, quant="maya-xs", drafter="dfly2")
+        self.assertEqual(json.loads(p.read_text())["args"][-2:], ["--drafting", "auto"])
+        p.unlink()
+        c = self.write(args(backend="intel", no_vision=True, drafting="off"), backend="intel")
+        self.assertEqual(c["backend"], "intel")
+        self.assertEqual(c["env"], maya.INTEL_RUNTIME_ENV)
+        self.assertTrue(c["installer"].get("experimental"))
+        self.assertEqual(c["args"], ["--pack", str(self.pack), "--max-context", "32768"])
+        for absent in ("--mtp", "--dfly2", "--drafting"):
+            self.assertNotIn(absent, c["args"])
+        # (a setup again keeps an env given before; one given now wins over the runtime's default)
+        c = self.write(args(backend="intel", env=["SYCL_CACHE_PERSISTENT=0"]), backend="intel",
+                       old={"args": ["--pack", "/old"], "env": {"MAYA_X": "1"}})
+        self.assertEqual((c["env"]["MAYA_X"], c["env"]["SYCL_CACHE_PERSISTENT"]), ("1", "0"))
+        self.assertEqual(c["env"]["ONEAPI_DEVICE_SELECTOR"], "level_zero:gpu")
+        # (NVIDIA / AMD: none of it)
+        for b in ("cuda", "hip"):
+            (self.root / "maya-hy4-flash-maya-xs.json").unlink()
+            c = self.write(backend=b)
+            self.assertNotIn("env", c)
+            self.assertNotIn("experimental", c["installer"])
+
     def test_fresh(self):
         c = self.write()
         self.assertNotIn("backend", c)
@@ -1302,6 +1330,90 @@ class Config(unittest.TestCase):
         self.assertEqual((c["port"], c["api_key"], c["host"], c["model_management"]), (9002, "k2", "0.0.0.0", False))
         self.assertEqual(ports, [9001, 9002])                         # (the start script: the config's port)
         self.assertEqual(self.write(old={"args": ["--pack", "/old"]})["port"], 8080)
+
+
+class IntelWsl(unittest.TestCase):
+    """Hy4-Flash on Intel under WSL2 (maya.hy4_intel_wsl): a model folder on a Windows drive copied once to the Linux
+    models folder (asked; --yes copies), a file there is no room for linked to the Windows copy, a copy made before
+    used - and nothing of it outside WSL2 or for a folder already on the Linux disk."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.win = self.root / "win" / "Hy4-Flash-Maya-XS"
+        self.win.mkdir(parents=True)
+        self.files = [self.win / TRUNK, self.win / NGRAM]
+        for f in self.files:
+            f.write_bytes(b"model bytes " + f.name.encode())
+        self.dst = self.root / "models" / "Hy4-Flash-Maya-XS"
+
+    def run_wsl(self, d=None, pick=0, wsl=True, free_gb=500.0):
+        d = d or self.win
+        a = args(backend="intel", model_dir=str(d))
+        on_win = lambda p: str(self.root / "win") in str(p)   # noqa: E731
+        with patch.object(maya.S, "is_wsl", return_value=wsl), patch.object(maya.S, "wsl_windows_drive", on_win), \
+                patch.object(maya, "hy4_entry", return_value={"dir": "Hy4-Flash-Maya-XS"}), \
+                patch.object(maya, "choose", return_value=pick) as choose, \
+                patch.object(maya, "wsl_copy_files") as copy, patch.object(maya, "ok") as ok, \
+                patch.object(maya, "warn") as warn, patch.object(maya.Path, "symlink_to") as link, \
+                patch.object(maya.shutil, "disk_usage", return_value=SimpleNamespace(free=free_gb * 1e9)):
+            got = maya.hy4_intel_wsl(a, d, list(d.glob("*.gguf")) if d != self.win else self.files,
+                                     self.root / "models", "maya-xs", maya.HY4_STANDARD)
+        return a, got, choose, copy, ok, warn, link
+
+    def test_nothing_outside_wsl(self):
+        a, got, choose, copy, ok, warn, link = self.run_wsl(wsl=False)
+        self.assertEqual(got, (self.win, self.files))
+        for m in (choose, copy, ok, warn, link):
+            m.assert_not_called()
+        self.assertEqual(a.model_dir, str(self.win))
+
+    def test_files_on_a_windows_drive_are_copied_when_asked(self):
+        a, got, choose, copy, _, warn, link = self.run_wsl(pick=0)
+        self.assertEqual(choose.call_count, 1)
+        self.assertEqual(choose.call_args.args[3], 0)                 # (copying is the default, --yes's answer)
+        self.assertEqual([c.args for c in copy.call_args_list], [([f], self.dst) for f in self.files])
+        self.assertEqual(got, (self.dst, [self.dst / f.name for f in self.files]))
+        self.assertEqual(a.model_dir, str(self.dst))                  # (the pack's model folder line: the Linux one)
+        warn.assert_not_called(), link.assert_not_called()
+
+    def test_the_drafter_beside_them_is_taken_along(self):
+        dr = self.win / maya.hy4_dfly2_entry("maya-xs")["name"]
+        dr.write_bytes(b"drafter")
+        a, got, _, copy, _, _, _ = self.run_wsl(pick=0)
+        self.assertEqual([c.args for c in copy.call_args_list], [([f], self.dst) for f in self.files + [dr]])
+        self.assertEqual(got, (self.dst, [self.dst / f.name for f in self.files]))   # (the set's files only)
+
+    def test_no_room_links_to_the_windows_copy(self):
+        a, got, _, copy, _, warn, link = self.run_wsl(free_gb=50.0)  # (under a file + the spare kept free)
+        copy.assert_not_called()
+        self.assertEqual(link.call_count, 2)
+        self.assertIn("no room on the Linux disk", warn.call_args.args[0])
+        self.assertEqual(got[0], self.dst)
+        self.assertEqual(a.model_dir, str(self.dst))
+
+    def test_files_used_where_they_are_on_the_other_answer(self):
+        a, got, _, copy, _, _, _ = self.run_wsl(pick=1)
+        copy.assert_not_called()
+        self.assertEqual(got, (self.win, self.files))
+        self.assertEqual(a.model_dir, str(self.win))
+
+    def test_a_copy_made_before_is_used(self):
+        self.dst.mkdir(parents=True)
+        for f in self.files:
+            (self.dst / f.name).write_bytes(f.read_bytes())
+        a, got, choose, copy, ok, _, _ = self.run_wsl()
+        choose.assert_not_called(), copy.assert_not_called()
+        self.assertEqual(got, (self.dst, [self.dst / f.name for f in self.files]))
+        self.assertIn("copy on the Linux disk is used", ok.call_args.args[0])
+
+    def test_files_on_the_linux_disk_are_left_alone(self):
+        lin = self.root / "lin"
+        lin.mkdir()
+        a, got, choose, copy, _, warn, _ = self.run_wsl(d=lin)
+        choose.assert_not_called(), copy.assert_not_called(), warn.assert_not_called()
+        self.assertEqual(got[0], lin)
 
 
 class Steps(unittest.TestCase):
@@ -2221,12 +2333,12 @@ class Names(unittest.TestCase):
 
         def pick(title, intro, opts, default, yes, *x):
             rows.extend(opts)
-            return len(opts) - 2
+            return len(opts) - 4                       # (Hy4-flash's row: before Ling-3.2-air's and Inkling 2's two)
         a = type("A", (), {"model": None, "gguf_dir": None, "draft": None, "model_dir": None, "yes": True})()
         with patch.object(maya, "choose", pick), patch.object(maya.S, "gpus", return_value=[]):
             self.assertEqual(maya.choose_family(a, {}), "hy4")
-        self.assertEqual(len(rows), len(maya.FAMILIES) + 1)   # (GLM-5.3 (744B): a row of the "glm" family)
-        label, note, about = rows[-2]
+        self.assertEqual(len(rows), len(maya.FAMILIES) + 4)   # (GLM-5.3 (744B): a row of the "glm" family; Ling-3.2-air's row, there once a size can be downloaded; Inkling-2-Small's, of the "ik2" family; Qwen4-35B-A3B's, its download list published)
+        label, note, about = rows[-4]
         self.assertEqual(label, "Hy4-Flash")
         self.assertIn("Q4_K_M", about)
         self.assertIn("pictures", about)
@@ -2297,6 +2409,28 @@ class Setup(unittest.TestCase):
                 self.assertEqual(len(runs), 2)
                 maya.hy4_pack_step(a, d, files)                  # (the tower left out: built again without it)
                 self.assertEqual((len(runs), runs[-1][runs[-1].index("--mmproj") + 1]), (3, "none"))
+
+    def test_a_shared_model_dir_keeps_other_models_vision_files(self):
+        """#1264: a --model-dir shared with Inkling holds Inkling's mmproj; Hy4's setup takes only an mmproj of Hy4's
+        projector (clip.projector_type hy_v4_flash), so with Inkling's file alone it has none of its own yet."""
+        import struct
+
+        def mmproj(path: Path, projector: str):
+            def s(x: str) -> bytes:
+                b = x.encode()
+                return struct.pack("<Q", len(b)) + b
+            kv = [("general.architecture", "clip"), ("general.type", "mmproj"), ("clip.projector_type", projector)]
+            body = b"".join(s(k) + struct.pack("<I", 8) + s(v) for k, v in kv)
+            path.write_bytes(struct.pack("<IIQQ", 0x46554747, 3, 0, len(kv)) + body)
+
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            mmproj(d / "mmproj-Inkling-2-Mini-F16.gguf", "inkling2")
+            self.assertIsNone(maya.hy4_vision_file(d, "maya-xs"))
+            (d / "mmproj-broken.gguf").write_bytes(b"not a gguf")
+            self.assertIsNone(maya.hy4_vision_file(d, "maya-xs"))
+            mmproj(d / "mmproj-Hy4-own.gguf", "hy_v4_flash")
+            self.assertEqual(maya.hy4_vision_file(d, "maya-xs"), d / "mmproj-Hy4-own.gguf")
 
     def test_the_ngram_table_from_mayas_repo(self):
         """Tencent's own Q4_K_M: its trunk from AngelSlim's repo at the commit it is pinned at, its n-gram table the
@@ -2803,12 +2937,26 @@ class Q4xCheck(unittest.TestCase):
             mine.write_bytes(b"HY4HOT1\0")
             other.write_bytes(b"HY4HOT1\0")
             said = []
-            with patch.object(maya, "ROOT", root), patch.object(maya, "ok", said.append):
+            with patch.object(maya, "ROOT", root), patch.object(maya, "ok", said.append),                     patch.object(SV, "HY4_HOT_SEEDS", root / "no-seeds"):
                 maya.hot_forget(c)
                 maya.hot_forget(c)                             # (none left: nothing said)
             self.assertFalse(mine.exists())
             self.assertTrue(other.exists())
             self.assertEqual(len(said), 1)
+            # the scores Maya ships (data/hy4-hot-seed, a file a size): HY4_HOT_SEED where there is one - a layout's
+            # folder takes its size's; --speed-calibration leaves an empty file (this PC's own: the seed is not read)
+            seeds = root / "seeds"
+            seeds.mkdir()
+            (seeds / "hy4-expert-hot-Hy4-Flash-Maya-XS.bin").write_bytes(b"HY4HOT1\0")
+            with patch.object(SV, "HY4_HOT_SEEDS", seeds):
+                self.assertEqual(SV.child_env(c)["HY4_HOT_SEED"], str(seeds / "hy4-expert-hot-Hy4-Flash-Maya-XS.bin"))
+                c8 = self.cfg(root, args=["--pack", str(root / "Hy4-Flash-Maya-XS-8GB" / "maya-hy4")])
+                self.assertEqual(SV.hy4_hot_seed(c8).name, "hy4-expert-hot-Hy4-Flash-Maya-XS.bin")
+                self.assertIsNone(SV.hy4_hot_seed(self.cfg(root, args=["--pack", str(root / "Hy4-Flash-Maya-S" / "maya-hy4")])))
+                self.assertNotIn("HY4_HOT_SEED", SV.child_env(self.cfg(root, args=["--pack", "/m/Other/maya-hy4"])))
+                with patch.object(maya, "ROOT", root), patch.object(maya, "ok", said.append):
+                    maya.hot_forget(c)
+                self.assertEqual(mine.read_bytes(), b"")
 
     def test_nothing_to_decide_or_unfinished(self):
         with tempfile.TemporaryDirectory() as t:

@@ -5,7 +5,7 @@ CPU-only and unrelated engine builds also leave it off by default; explicitly en
 it to build the host checker there. The CPU grammar library uses the
 same pinned llama.cpp checkout as ggml; no GPU llama backend or model tensors
 are loaded. A full llama.cpp source checkout is required when overriding
-`STRATA_GGML_DIR`. `MAYA_DS4_GRAMMAR=OFF` retains the ordinary engine without
+`MAYA_GGML_DIR`. `MAYA_DS4_GRAMMAR=OFF` retains the ordinary engine without
 the grammar capability.
 
 Only an explicit `grammar`, `guided_grammar` or `structured_outputs.grammar`

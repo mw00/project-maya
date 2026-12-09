@@ -1,0 +1,4244 @@
+{
+ "about": "Render cases for the Qwen4 chat template. tools/qwen4/make_chat_goldens.py renders each case the way Hugging Face transformers' apply_chat_template does and writes render_goldens.json (case id -> prompt). See README.md in this directory.",
+ "template": {
+  "path": "ref/llama.cpp-qwen4/models/templates/Qwen4-35B-A3B.jinja",
+  "source": "llama.cpp PR #33626, commit c1ba741d4b2f9f4a05b3689f21ccfd74c59e3b06, models/templates/Qwen4-35B-A3B.jinja",
+  "sha256": "50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78"
+ },
+ "fields": {
+  "id": "unique case name, the key in render_goldens.json",
+  "description": "what the case shows",
+  "notes": "optional: how other renderers differ on this input",
+  "messages": "the chat messages, passed to the template as they are",
+  "tools": "optional: the tool list (absent means tools=None)",
+  "add_generation_prompt": "append the assistant header (and the think opener)",
+  "kwargs": "optional: template keyword arguments (enable_thinking, reasoning_effort, preserve_thinking); absent keys are not passed",
+  "continue_final_message": "optional: transformers' continue_final_message",
+  "expect_error": "optional: the template must raise, with a message containing this text; the golden is {\"error\": message}"
+ },
+ "cases": [
+  {
+   "id": "basic-user",
+   "description": "One user message; no keyword arguments, so the effort is the default (high) and the generation prompt opens a think block.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello! Who are you?"
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "basic-user-no-generation-prompt",
+   "description": "One user message, add_generation_prompt false: no assistant header at the end.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello! Who are you?"
+    }
+   ],
+   "add_generation_prompt": false
+  },
+  {
+   "id": "basic-system-user",
+   "description": "A system message is its own system turn after the template's own system turn (the effort line).",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a helpful assistant."
+    },
+    {
+     "role": "user",
+     "content": "Hello! Who are you?"
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "basic-empty-system",
+   "description": "An empty system message still renders an (empty) system turn.",
+   "messages": [
+    {
+     "role": "system",
+     "content": ""
+    },
+    {
+     "role": "user",
+     "content": "Hello! Who are you?"
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "basic-developer-role",
+   "description": "The developer role renders as system.",
+   "messages": [
+    {
+     "role": "developer",
+     "content": "Answer in French."
+    },
+    {
+     "role": "user",
+     "content": "Hello! Who are you?"
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "basic-system-and-developer",
+   "description": "System and developer messages each render as their own system turn, in order.",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a helpful assistant."
+    },
+    {
+     "role": "developer",
+     "content": "Answer in French."
+    },
+    {
+     "role": "user",
+     "content": "Hello! Who are you?"
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "basic-system-mid-conversation",
+   "description": "A system message after the first turn renders where it is.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    },
+    {
+     "role": "assistant",
+     "content": "Hello! How can I help?"
+    },
+    {
+     "role": "system",
+     "content": "From now on answer in one word."
+    },
+    {
+     "role": "user",
+     "content": "Capital of Italy?"
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "basic-multi-turn",
+   "description": "History without reasoning: each assistant turn renders an empty think block before its text.",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a helpful assistant."
+    },
+    {
+     "role": "user",
+     "content": "What is the capital of France?"
+    },
+    {
+     "role": "assistant",
+     "content": "Paris."
+    },
+    {
+     "role": "user",
+     "content": "And of Germany?"
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "basic-ends-with-assistant",
+   "description": "A whole conversation without a generation prompt, ending on an assistant turn (training-style render).",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is 2 + 2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4",
+     "reasoning_content": "Simple arithmetic."
+    }
+   ],
+   "add_generation_prompt": false
+  },
+  {
+   "id": "effort-absent",
+   "description": "No reasoning_effort and no enable_thinking: effort high.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "effort-xhigh",
+   "description": "reasoning_effort xhigh: the system line names it, the generation prompt opens a think block.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "add_generation_prompt": true,
+   "kwargs": {
+    "reasoning_effort": "xhigh"
+   }
+  },
+  {
+   "id": "effort-high",
+   "description": "reasoning_effort high: the system line names it, the generation prompt opens a think block.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "add_generation_prompt": true,
+   "kwargs": {
+    "reasoning_effort": "high"
+   }
+  },
+  {
+   "id": "effort-low",
+   "description": "reasoning_effort low: the system line names it, the generation prompt opens a think block.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "add_generation_prompt": true,
+   "kwargs": {
+    "reasoning_effort": "low"
+   }
+  },
+  {
+   "id": "effort-off",
+   "description": "reasoning_effort off: the system line says off and the generation prompt closes the think block at once (<think></think>).",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "add_generation_prompt": true,
+   "kwargs": {
+    "reasoning_effort": "off"
+   }
+  },
+  {
+   "id": "effort-null",
+   "description": "reasoning_effort null is the same as absent: effort high.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "add_generation_prompt": true,
+   "kwargs": {
+    "reasoning_effort": null
+   }
+  },
+  {
+   "id": "effort-invalid-medium",
+   "description": "medium is not a Qwen4 effort: the template raises.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "add_generation_prompt": true,
+   "kwargs": {
+    "reasoning_effort": "medium"
+   },
+   "expect_error": "Unexpected reasoning effort medium"
+  },
+  {
+   "id": "effort-invalid-none",
+   "description": "The template does not accept none (a server maps none to off itself).",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "add_generation_prompt": true,
+   "kwargs": {
+    "reasoning_effort": "none"
+   },
+   "expect_error": "Unexpected reasoning effort none"
+  },
+  {
+   "id": "effort-invalid-uppercase",
+   "description": "Effort names are case-sensitive.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "add_generation_prompt": true,
+   "kwargs": {
+    "reasoning_effort": "HIGH"
+   },
+   "expect_error": "Unexpected reasoning effort HIGH"
+  },
+  {
+   "id": "effort-off-no-generation-prompt",
+   "description": "reasoning_effort off without a generation prompt: only the system line changes.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "add_generation_prompt": false,
+   "kwargs": {
+    "reasoning_effort": "off"
+   }
+  },
+  {
+   "id": "thinking-on",
+   "description": "enable_thinking true without an effort: effort high.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "add_generation_prompt": true,
+   "kwargs": {
+    "enable_thinking": true
+   }
+  },
+  {
+   "id": "thinking-off",
+   "description": "enable_thinking false: effort off, <think></think> in the generation prompt.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "add_generation_prompt": true,
+   "kwargs": {
+    "enable_thinking": false
+   }
+  },
+  {
+   "id": "thinking-null",
+   "description": "enable_thinking null is the same as absent.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "add_generation_prompt": true,
+   "kwargs": {
+    "enable_thinking": null
+   }
+  },
+  {
+   "id": "thinking-on-effort-xhigh",
+   "description": "enable_thinking true with reasoning_effort xhigh.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "add_generation_prompt": true,
+   "kwargs": {
+    "enable_thinking": true,
+    "reasoning_effort": "xhigh"
+   }
+  },
+  {
+   "id": "thinking-on-effort-low",
+   "description": "enable_thinking true with reasoning_effort low.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "add_generation_prompt": true,
+   "kwargs": {
+    "enable_thinking": true,
+    "reasoning_effort": "low"
+   }
+  },
+  {
+   "id": "thinking-on-effort-off",
+   "description": "enable_thinking true conflicts with reasoning_effort off.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "add_generation_prompt": true,
+   "kwargs": {
+    "enable_thinking": true,
+    "reasoning_effort": "off"
+   },
+   "expect_error": "Conflicting thinking settings: enable_thinking=true with reasoning_effort=off."
+  },
+  {
+   "id": "thinking-off-effort-off",
+   "description": "enable_thinking false with reasoning_effort off agree.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "add_generation_prompt": true,
+   "kwargs": {
+    "enable_thinking": false,
+    "reasoning_effort": "off"
+   }
+  },
+  {
+   "id": "thinking-off-effort-high",
+   "description": "enable_thinking false conflicts with any effort but off.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "add_generation_prompt": true,
+   "kwargs": {
+    "enable_thinking": false,
+    "reasoning_effort": "high"
+   },
+   "expect_error": "Conflicting thinking settings: enable_thinking=false with reasoning_effort=high."
+  },
+  {
+   "id": "thinking-invalid-string",
+   "description": "enable_thinking must be a boolean or null; the string \"false\" is rejected.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "add_generation_prompt": true,
+   "kwargs": {
+    "enable_thinking": "false"
+   },
+   "expect_error": "Unexpected enable_thinking false"
+  },
+  {
+   "id": "thinking-invalid-integer",
+   "description": "enable_thinking 1 is not a boolean either.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "add_generation_prompt": true,
+   "kwargs": {
+    "enable_thinking": 1
+   },
+   "expect_error": "Unexpected enable_thinking 1"
+  },
+  {
+   "id": "history-reasoning-default-kept",
+   "description": "preserve_thinking defaults to true: the reasoning of earlier assistant turns stays in the prompt.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Is 97 prime?"
+    },
+    {
+     "role": "assistant",
+     "content": "Yes, 97 is prime.",
+     "reasoning_content": "97 is odd and not divisible by 3, 5 or 7; 11 * 11 = 121 > 97, so it is prime."
+    },
+    {
+     "role": "user",
+     "content": "And 91?"
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "history-reasoning-preserve-false",
+   "description": "preserve_thinking false: reasoning before the last user turn is dropped, the think block stays (empty).",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Is 97 prime?"
+    },
+    {
+     "role": "assistant",
+     "content": "Yes, 97 is prime.",
+     "reasoning_content": "97 is odd and not divisible by 3, 5 or 7; 11 * 11 = 121 > 97, so it is prime."
+    },
+    {
+     "role": "user",
+     "content": "And 91?"
+    }
+   ],
+   "add_generation_prompt": true,
+   "kwargs": {
+    "preserve_thinking": false
+   }
+  },
+  {
+   "id": "history-reasoning-preserve-true",
+   "description": "preserve_thinking true, explicitly.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Is 97 prime?"
+    },
+    {
+     "role": "assistant",
+     "content": "Yes, 97 is prime.",
+     "reasoning_content": "97 is odd and not divisible by 3, 5 or 7; 11 * 11 = 121 > 97, so it is prime."
+    },
+    {
+     "role": "user",
+     "content": "And 91?"
+    }
+   ],
+   "add_generation_prompt": true,
+   "kwargs": {
+    "preserve_thinking": true
+   }
+  },
+  {
+   "id": "history-reasoning-preserve-null",
+   "description": "preserve_thinking null is the same as true.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Is 97 prime?"
+    },
+    {
+     "role": "assistant",
+     "content": "Yes, 97 is prime.",
+     "reasoning_content": "97 is odd and not divisible by 3, 5 or 7; 11 * 11 = 121 > 97, so it is prime."
+    },
+    {
+     "role": "user",
+     "content": "And 91?"
+    }
+   ],
+   "add_generation_prompt": true,
+   "kwargs": {
+    "preserve_thinking": null
+   }
+  },
+  {
+   "id": "history-reasoning-preserve-invalid",
+   "description": "preserve_thinking must be a boolean or null.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Is 97 prime?"
+    },
+    {
+     "role": "assistant",
+     "content": "Yes, 97 is prime.",
+     "reasoning_content": "97 is odd and not divisible by 3, 5 or 7; 11 * 11 = 121 > 97, so it is prime."
+    },
+    {
+     "role": "user",
+     "content": "And 91?"
+    }
+   ],
+   "add_generation_prompt": true,
+   "kwargs": {
+    "preserve_thinking": "no"
+   },
+   "expect_error": "Unexpected preserve_thinking no"
+  },
+  {
+   "id": "history-reasoning-thinking-off",
+   "description": "Thinking off for the new turn does not drop the reasoning of earlier turns (preserve_thinking is still true).",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Is 97 prime?"
+    },
+    {
+     "role": "assistant",
+     "content": "Yes, 97 is prime.",
+     "reasoning_content": "97 is odd and not divisible by 3, 5 or 7; 11 * 11 = 121 > 97, so it is prime."
+    },
+    {
+     "role": "user",
+     "content": "And 91?"
+    }
+   ],
+   "add_generation_prompt": true,
+   "kwargs": {
+    "enable_thinking": false
+   }
+  },
+  {
+   "id": "history-reasoning-after-last-user",
+   "description": "preserve_thinking false in a tool loop: reasoning before the last user turn is dropped, the reasoning after it (the current tool loop) is kept.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What's the weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "I should call get_weather for Paris.",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "content": "{\"temperature\": 18, \"sky\": \"cloudy\"}"
+    },
+    {
+     "role": "assistant",
+     "content": "It is 18 °C and cloudy in Paris.",
+     "reasoning_content": "The tool says 18 degrees and cloudy."
+    },
+    {
+     "role": "user",
+     "content": "Thanks! And in London, in fahrenheit?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "Call get_weather for London with unit fahrenheit.",
+     "tool_calls": [
+      {
+       "id": "call_2",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "London",
+         "unit": "fahrenheit"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_2",
+     "content": "{\"temperature\": 59, \"sky\": \"rain\"}"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name, e.g. Paris"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ],
+         "description": "Temperature unit"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": true,
+   "kwargs": {
+    "preserve_thinking": false
+   }
+  },
+  {
+   "id": "history-reasoning-whitespace-trimmed",
+   "description": "Reasoning and assistant content are trimmed; nothing separates them from the think tags.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    },
+    {
+     "role": "assistant",
+     "content": "\n Hello! How can I help?\n\n",
+     "reasoning_content": "\n\n  The user greets me.  \n"
+    },
+    {
+     "role": "user",
+     "content": "Tell me a joke."
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "history-reasoning-unicode-whitespace-trimmed",
+   "description": "trim strips Unicode white space too (no-break space, ideographic space, line separator).",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    },
+    {
+     "role": "assistant",
+     "content": " Hello!　",
+     "reasoning_content": " A greeting. "
+    },
+    {
+     "role": "user",
+     "content": "Tell me a joke."
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "history-reasoning-key",
+   "description": "An assistant turn may carry its reasoning under the key reasoning instead of reasoning_content.",
+   "notes": "Input form llama.cpp's OpenAI message/tool parser does not accept; transformers renders it. (llama.cpp ignores the reasoning key.)",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    },
+    {
+     "role": "assistant",
+     "content": "Hello!",
+     "reasoning": "The user greets me."
+    },
+    {
+     "role": "user",
+     "content": "Tell me a joke."
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "history-reasoning-both-keys",
+   "description": "When both keys are present reasoning_content wins.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    },
+    {
+     "role": "assistant",
+     "content": "Hello!",
+     "reasoning_content": "From reasoning_content.",
+     "reasoning": "From reasoning."
+    },
+    {
+     "role": "user",
+     "content": "Tell me a joke."
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "history-reasoning-list",
+   "description": "Reasoning given as a list: strings and text parts are joined without separator, other parts are written as JSON.",
+   "notes": "Input form llama.cpp's OpenAI message/tool parser does not accept; transformers renders it.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    },
+    {
+     "role": "assistant",
+     "content": "Hello!",
+     "reasoning_content": [
+      "Step 1. ",
+      {
+       "type": "text",
+       "text": "Step 2. "
+      },
+      {
+       "text": "Step 3."
+      },
+      {
+       "type": "summary",
+       "summary": "greeting"
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": "Tell me a joke."
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "history-reasoning-null",
+   "description": "reasoning_content null renders an empty think block.",
+   "notes": "Input form llama.cpp's OpenAI message/tool parser does not accept; transformers renders it.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    },
+    {
+     "role": "assistant",
+     "content": "Hello!"
+    },
+    {
+     "role": "user",
+     "content": "Tell me a joke."
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "history-reasoning-object",
+   "description": "Reasoning that is neither a string nor a list is written as JSON.",
+   "notes": "Input form llama.cpp's OpenAI message/tool parser does not accept; transformers renders it.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    },
+    {
+     "role": "assistant",
+     "content": "Hello!",
+     "reasoning_content": {
+      "summary": "greeting",
+      "steps": 1
+     }
+    },
+    {
+     "role": "user",
+     "content": "Tell me a joke."
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "history-assistant-empty",
+   "description": "An empty assistant turn renders <think></think> and nothing else.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    },
+    {
+     "role": "assistant",
+     "content": ""
+    },
+    {
+     "role": "user",
+     "content": "Are you there?"
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "history-assistant-whitespace-only",
+   "description": "Assistant content made only of white space trims to nothing.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    },
+    {
+     "role": "assistant",
+     "content": "   \n\t  "
+    },
+    {
+     "role": "user",
+     "content": "Are you there?"
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "tools-one",
+   "description": "One tool: the tool block follows the effort line inside the template's system turn.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name, e.g. Paris"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ],
+         "description": "Temperature unit"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "tools-several-nested-with-system",
+   "description": "Several tools with nested JSON-schema parameters, plus a system message.",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are a coding assistant. Use tools when they help."
+    },
+    {
+     "role": "user",
+     "content": "Find the Python files changed this week and book a review meeting."
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "search_files",
+      "description": "Search the repository for files that match a query.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "query": {
+         "type": "string",
+         "description": "Text or regular expression"
+        },
+        "filters": {
+         "type": "object",
+         "properties": {
+          "extensions": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          },
+          "modified_after": {
+           "type": "string",
+           "format": "date-time"
+          },
+          "size": {
+           "type": "object",
+           "properties": {
+            "min": {
+             "type": "integer",
+             "minimum": 0
+            },
+            "max": {
+             "type": "integer"
+            }
+           }
+          }
+         },
+         "additionalProperties": false
+        },
+        "limit": {
+         "type": "integer",
+         "default": 20,
+         "minimum": 1,
+         "maximum": 100
+        },
+        "include_hidden": {
+         "type": "boolean"
+        },
+        "cursor": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "score": {
+         "type": "number"
+        }
+       },
+       "required": [
+        "query"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "create_event",
+      "description": "Create a calendar event.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "title": {
+         "type": "string"
+        },
+        "start": {
+         "type": "string",
+         "format": "date-time"
+        },
+        "attendees": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "email": {
+            "type": "string"
+           },
+           "optional": {
+            "type": "boolean"
+           }
+          },
+          "required": [
+           "email"
+          ]
+         }
+        },
+        "reminder": {
+         "anyOf": [
+          {
+           "type": "integer",
+           "description": "Minutes before the start"
+          },
+          {
+           "type": "null"
+          }
+         ]
+        },
+        "location": {
+         "oneOf": [
+          {
+           "type": "string"
+          },
+          {
+           "type": "object",
+           "properties": {
+            "lat": {
+             "type": "number"
+            },
+            "lon": {
+             "type": "number"
+            }
+           },
+           "required": [
+            "lat",
+            "lon"
+           ]
+          }
+         ]
+        }
+       },
+       "required": [
+        "title",
+        "start"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "run_python",
+      "description": "Run Python code in a sandbox and return what it prints.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "code": {
+         "type": "string",
+         "description": "Python source code"
+        },
+        "timeout": {
+         "type": [
+          "number",
+          "null"
+         ],
+         "description": "Time limit in seconds"
+        }
+       },
+       "required": [
+        "code"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "tools-thinking-off",
+   "description": "Tools with thinking off.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name, e.g. Paris"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ],
+         "description": "Temperature unit"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "get_time",
+      "description": "Get the current UTC time.",
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": true,
+   "kwargs": {
+    "enable_thinking": false
+   }
+  },
+  {
+   "id": "tools-effort-xhigh-developer",
+   "description": "Tools, a developer message and reasoning_effort xhigh.",
+   "messages": [
+    {
+     "role": "developer",
+     "content": "Always check the weather before answering."
+    },
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name, e.g. Paris"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ],
+         "description": "Temperature unit"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": true,
+   "kwargs": {
+    "reasoning_effort": "xhigh"
+   }
+  },
+  {
+   "id": "tools-unicode-html",
+   "description": "Tool JSON keeps non-ASCII characters and does not escape <, > or &.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Translate <b>bonjour</b> & merci into German."
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "translate",
+      "description": "Translate text — keeps <tags> & \"quotes\" intact. Übersetzt Text; 翻訳します. 🌍",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "text": {
+         "type": "string",
+         "description": "Text to translate, may contain <b>HTML</b> & entities like &amp;"
+        },
+        "target": {
+         "type": "string",
+         "description": "Target language (ISO 639-1), e.g. \"de\" or 'ja'"
+        }
+       },
+       "required": [
+        "text",
+        "target"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "tools-empty-list",
+   "description": "An empty tool list renders no tool block.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "tools": [],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "tools-bare-function",
+   "description": "A tool given as a bare function schema is wrapped as {\"type\": \"function\", \"function\": ...}.",
+   "notes": "Input form llama.cpp's OpenAI message/tool parser does not accept; transformers renders it.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "tools": [
+    {
+     "name": "get_weather",
+     "description": "Get the current weather for a city.",
+     "parameters": {
+      "type": "object",
+      "properties": {
+       "city": {
+        "type": "string",
+        "description": "City name, e.g. Paris"
+       },
+       "unit": {
+        "type": "string",
+        "enum": [
+         "celsius",
+         "fahrenheit"
+        ],
+        "description": "Temperature unit"
+       }
+      },
+      "required": [
+       "city"
+      ]
+     }
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "tools-function-without-type",
+   "description": "A tool with a function key but no type is re-wrapped with type function first.",
+   "notes": "Input form llama.cpp's OpenAI message/tool parser does not accept; transformers renders it.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "tools": [
+    {
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name, e.g. Paris"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ],
+         "description": "Temperature unit"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "tools-extra-keys",
+   "description": "Keys the template does not know (strict) are written as given.",
+   "notes": "llama.cpp keeps only name, description and parameters, so its prompt drops \"strict\".",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name, e.g. Paris"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ],
+         "description": "Temperature unit"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      },
+      "strict": true
+     }
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "tools-no-description",
+   "description": "A function without description or parameters is written as given.",
+   "notes": "llama.cpp fills in \"description\": \"\" and \"parameters\": {}.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What time is it?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_time"
+     }
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "tools-invalid-not-mapping",
+   "description": "A tool that is not a mapping is rejected.",
+   "notes": "Input form llama.cpp's OpenAI message/tool parser does not accept; transformers renders it.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    }
+   ],
+   "tools": [
+    "get_weather"
+   ],
+   "add_generation_prompt": true,
+   "expect_error": "Unexpected tool spec get_weather"
+  },
+  {
+   "id": "tool-call-one",
+   "description": "An assistant turn with one tool call and no text: the call follows the empty think block directly.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris"
+        }
+       }
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name, e.g. Paris"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ],
+         "description": "Temperature unit"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": false
+  },
+  {
+   "id": "tool-call-with-content",
+   "description": "Text, then the tool call with no separator.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "content": "Let me check the weather.",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris",
+         "unit": "celsius"
+        }
+       }
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name, e.g. Paris"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ],
+         "description": "Temperature unit"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": false
+  },
+  {
+   "id": "tool-call-with-reasoning",
+   "description": "Reasoning, then the tool call; content null.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "reasoning_content": "I need the current weather, so I call get_weather.",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris"
+        }
+       }
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name, e.g. Paris"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ],
+         "description": "Temperature unit"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": false
+  },
+  {
+   "id": "tool-call-content-and-reasoning",
+   "description": "Reasoning, text and a tool call.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "content": "Checking now.",
+     "reasoning_content": "Use the tool.",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris"
+        }
+       }
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name, e.g. Paris"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ],
+         "description": "Temperature unit"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": false
+  },
+  {
+   "id": "tool-calls-several",
+   "description": "Three tool calls in one turn are written back to back.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Paris and Tokyo, and compute 2**10."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "Three independent calls.",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris"
+        }
+       }
+      },
+      {
+       "id": "call_2",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Tokyo",
+         "unit": "celsius"
+        }
+       }
+      },
+      {
+       "id": "call_3",
+       "type": "function",
+       "function": {
+        "name": "run_python",
+        "arguments": {
+         "code": "print(2**10)",
+         "timeout": 2.5
+        }
+       }
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name, e.g. Paris"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ],
+         "description": "Temperature unit"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "run_python",
+      "description": "Run Python code in a sandbox and return what it prints.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "code": {
+         "type": "string",
+         "description": "Python source code"
+        },
+        "timeout": {
+         "type": [
+          "number",
+          "null"
+         ],
+         "description": "Time limit in seconds"
+        }
+       },
+       "required": [
+        "code"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": false
+  },
+  {
+   "id": "tool-call-value-types",
+   "description": "String values are written raw; numbers, booleans, null, lists and objects as JSON.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Find TODOs."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "search_files",
+        "arguments": {
+         "query": "TODO",
+         "filters": {
+          "extensions": [
+           ".py",
+           ".md"
+          ],
+          "size": {
+           "min": 0,
+           "max": 1048576
+          }
+         },
+         "limit": 5,
+         "include_hidden": false,
+         "cursor": null,
+         "score": 0.25
+        }
+       }
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "search_files",
+      "description": "Search the repository for files that match a query.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "query": {
+         "type": "string",
+         "description": "Text or regular expression"
+        },
+        "filters": {
+         "type": "object",
+         "properties": {
+          "extensions": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          },
+          "modified_after": {
+           "type": "string",
+           "format": "date-time"
+          },
+          "size": {
+           "type": "object",
+           "properties": {
+            "min": {
+             "type": "integer",
+             "minimum": 0
+            },
+            "max": {
+             "type": "integer"
+            }
+           }
+          }
+         },
+         "additionalProperties": false
+        },
+        "limit": {
+         "type": "integer",
+         "default": 20,
+         "minimum": 1,
+         "maximum": 100
+        },
+        "include_hidden": {
+         "type": "boolean"
+        },
+        "cursor": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "score": {
+         "type": "number"
+        }
+       },
+       "required": [
+        "query"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": false
+  },
+  {
+   "id": "tool-call-string-values-like-json",
+   "description": "String values that look like numbers, booleans or JSON are still written raw; an empty string leaves an empty line.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Run it."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "run_python",
+        "arguments": {
+         "code": "42",
+         "timeout": "true",
+         "note": "{\"a\": 1}",
+         "empty": ""
+        }
+       }
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "run_python",
+      "description": "Run Python code in a sandbox and return what it prints.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "code": {
+         "type": "string",
+         "description": "Python source code"
+        },
+        "timeout": {
+         "type": [
+          "number",
+          "null"
+         ],
+         "description": "Time limit in seconds"
+        }
+       },
+       "required": [
+        "code"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": false
+  },
+  {
+   "id": "tool-call-numbers",
+   "description": "Number formatting of argument values (tojson): integers, negative, decimal, exponent, 20-digit integer, whole float.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Compute."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "run_python",
+        "arguments": {
+         "int": 7,
+         "neg": -3,
+         "dec": 0.1,
+         "exp": 1e-07,
+         "big": 12345678901234567890,
+         "whole": 2.0
+        }
+       }
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "run_python",
+      "description": "Run Python code in a sandbox and return what it prints.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "code": {
+         "type": "string",
+         "description": "Python source code"
+        },
+        "timeout": {
+         "type": [
+          "number",
+          "null"
+         ],
+         "description": "Time limit in seconds"
+        }
+       },
+       "required": [
+        "code"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": false
+  },
+  {
+   "id": "tool-call-no-arguments",
+   "description": "Empty arguments: no parameter lines.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What time is it?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "get_time",
+        "arguments": {}
+       }
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_time",
+      "description": "Get the current UTC time.",
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": false
+  },
+  {
+   "id": "tool-call-missing-arguments",
+   "description": "No arguments key: no parameter lines.",
+   "notes": "Input form llama.cpp's OpenAI message/tool parser does not accept; transformers renders it.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What time is it?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "get_time"
+       }
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_time",
+      "description": "Get the current UTC time.",
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": false
+  },
+  {
+   "id": "tool-call-blank-string-arguments",
+   "description": "Arguments that are a blank string are accepted as no arguments.",
+   "notes": "llama.cpp parses string arguments as JSON and rejects a blank string.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What time is it?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "get_time",
+        "arguments": "  "
+       }
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_time",
+      "description": "Get the current UTC time.",
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": false
+  },
+  {
+   "id": "tool-call-string-arguments",
+   "description": "Arguments as a JSON string (the OpenAI wire form) are rejected by the template: a server must parse them into an object first.",
+   "notes": "llama.cpp parses string arguments into an object before rendering, so it renders this case.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": "{\"city\": \"Paris\"}"
+       }
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name, e.g. Paris"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ],
+         "description": "Temperature unit"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": false,
+   "expect_error": "Unexpected argument types. Expected dict."
+  },
+  {
+   "id": "tool-call-list-arguments",
+   "description": "Arguments that are a list are rejected like a non-blank string.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": [
+         "Paris"
+        ]
+       }
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name, e.g. Paris"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ],
+         "description": "Temperature unit"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": false,
+   "expect_error": "Unexpected argument types. Expected dict."
+  },
+  {
+   "id": "assistant-empty-tool-calls",
+   "description": "An empty tool_calls list writes no tool call.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    },
+    {
+     "role": "assistant",
+     "content": "Hello!",
+     "tool_calls": []
+    },
+    {
+     "role": "user",
+     "content": "Bye"
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "tool-call-flat-form",
+   "description": "A tool call without the function wrapper ({name, arguments}).",
+   "notes": "Input form llama.cpp's OpenAI message/tool parser does not accept; transformers renders it.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "name": "get_weather",
+       "arguments": {
+        "city": "Paris"
+       }
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name, e.g. Paris"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ],
+         "description": "Temperature unit"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": false
+  },
+  {
+   "id": "tool-call-long-arguments",
+   "description": "A long multi-line argument (about 9 KB of code with tabs, quotes, backslashes, non-ASCII and a literal </parameter>).",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Run this script."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "run_python",
+        "arguments": {
+         "code": "def step_001(values, scale=1):\n    \"\"\"Step 1: scale, clip and report (étàpe 1, 步骤 1).\"\"\"\n    out = [min(v * scale, 1000) for v in values if v != 1]\n    return out\n\ndef step_002(values, scale=2):\n    \"\"\"Step 2: scale, clip and report (étàpe 2, 步骤 2).\"\"\"\n    out = [min(v * scale, 2000) for v in values if v != 2]\n    return out\n\ndef step_003(values, scale=3):\n    \"\"\"Step 3: scale, clip and report (étàpe 3, 步骤 3).\"\"\"\n    out = [min(v * scale, 3000) for v in values if v != 3]\n    return out\n\ndef step_004(values, scale=4):\n    \"\"\"Step 4: scale, clip and report (étàpe 4, 步骤 4).\"\"\"\n    out = [min(v * scale, 4000) for v in values if v != 4]\n    return out\n\ndef step_005(values, scale=5):\n    \"\"\"Step 5: scale, clip and report (étàpe 5, 步骤 5).\"\"\"\n    out = [min(v * scale, 5000) for v in values if v != 5]\n    return out\n\ndef step_006(values, scale=6):\n    \"\"\"Step 6: scale, clip and report (étàpe 6, 步骤 6).\"\"\"\n    out = [min(v * scale, 6000) for v in values if v != 6]\n    return out\n\ndef step_007(values, scale=7):\n    \"\"\"Step 7: scale, clip and report (étàpe 7, 步骤 7).\"\"\"\n    out = [min(v * scale, 7000) for v in values if v != 0]\n    return out\n\ndef step_008(values, scale=8):\n    \"\"\"Step 8: scale, clip and report (étàpe 8, 步骤 8).\"\"\"\n    out = [min(v * scale, 8000) for v in values if v != 1]\n    return out\n\ndef step_009(values, scale=9):\n    \"\"\"Step 9: scale, clip and report (étàpe 9, 步骤 9).\"\"\"\n    out = [min(v * scale, 9000) for v in values if v != 2]\n    return out\n\ndef step_010(values, scale=10):\n    \"\"\"Step 10: scale, clip and report (étàpe 10, 步骤 10).\"\"\"\n    out = [min(v * scale, 10000) for v in values if v != 3]\n    print(f\"step 10: {len(out)} values\\t{sum(out)!r}\")  # </parameter> is just text here\n    return out\n\ndef step_011(values, scale=11):\n    \"\"\"Step 11: scale, clip and report (étàpe 11, 步骤 11).\"\"\"\n    out = [min(v * scale, 11000) for v in values if v != 4]\n    return out\n\ndef step_012(values, scale=12):\n    \"\"\"Step 12: scale, clip and report (étàpe 12, 步骤 12).\"\"\"\n    out = [min(v * scale, 12000) for v in values if v != 5]\n    return out\n\ndef step_013(values, scale=13):\n    \"\"\"Step 13: scale, clip and report (étàpe 13, 步骤 13).\"\"\"\n    out = [min(v * scale, 13000) for v in values if v != 6]\n    return out\n\ndef step_014(values, scale=14):\n    \"\"\"Step 14: scale, clip and report (étàpe 14, 步骤 14).\"\"\"\n    out = [min(v * scale, 14000) for v in values if v != 0]\n    return out\n\ndef step_015(values, scale=15):\n    \"\"\"Step 15: scale, clip and report (étàpe 15, 步骤 15).\"\"\"\n    out = [min(v * scale, 15000) for v in values if v != 1]\n    return out\n\ndef step_016(values, scale=16):\n    \"\"\"Step 16: scale, clip and report (étàpe 16, 步骤 16).\"\"\"\n    out = [min(v * scale, 16000) for v in values if v != 2]\n    return out\n\ndef step_017(values, scale=17):\n    \"\"\"Step 17: scale, clip and report (étàpe 17, 步骤 17).\"\"\"\n    out = [min(v * scale, 17000) for v in values if v != 3]\n    return out\n\ndef step_018(values, scale=18):\n    \"\"\"Step 18: scale, clip and report (étàpe 18, 步骤 18).\"\"\"\n    out = [min(v * scale, 18000) for v in values if v != 4]\n    return out\n\ndef step_019(values, scale=19):\n    \"\"\"Step 19: scale, clip and report (étàpe 19, 步骤 19).\"\"\"\n    out = [min(v * scale, 19000) for v in values if v != 5]\n    return out\n\ndef step_020(values, scale=20):\n    \"\"\"Step 20: scale, clip and report (étàpe 20, 步骤 20).\"\"\"\n    out = [min(v * scale, 20000) for v in values if v != 6]\n    print(f\"step 20: {len(out)} values\\t{sum(out)!r}\")  # </parameter> is just text here\n    return out\n\ndef step_021(values, scale=21):\n    \"\"\"Step 21: scale, clip and report (étàpe 21, 步骤 21).\"\"\"\n    out = [min(v * scale, 21000) for v in values if v != 0]\n    return out\n\ndef step_022(values, scale=22):\n    \"\"\"Step 22: scale, clip and report (étàpe 22, 步骤 22).\"\"\"\n    out = [min(v * scale, 22000) for v in values if v != 1]\n    return out\n\ndef step_023(values, scale=23):\n    \"\"\"Step 23: scale, clip and report (étàpe 23, 步骤 23).\"\"\"\n    out = [min(v * scale, 23000) for v in values if v != 2]\n    return out\n\ndef step_024(values, scale=24):\n    \"\"\"Step 24: scale, clip and report (étàpe 24, 步骤 24).\"\"\"\n    out = [min(v * scale, 24000) for v in values if v != 3]\n    return out\n\ndef step_025(values, scale=25):\n    \"\"\"Step 25: scale, clip and report (étàpe 25, 步骤 25).\"\"\"\n    out = [min(v * scale, 25000) for v in values if v != 4]\n    return out\n\ndef step_026(values, scale=26):\n    \"\"\"Step 26: scale, clip and report (étàpe 26, 步骤 26).\"\"\"\n    out = [min(v * scale, 26000) for v in values if v != 5]\n    return out\n\ndef step_027(values, scale=27):\n    \"\"\"Step 27: scale, clip and report (étàpe 27, 步骤 27).\"\"\"\n    out = [min(v * scale, 27000) for v in values if v != 6]\n    return out\n\ndef step_028(values, scale=28):\n    \"\"\"Step 28: scale, clip and report (étàpe 28, 步骤 28).\"\"\"\n    out = [min(v * scale, 28000) for v in values if v != 0]\n    return out\n\ndef step_029(values, scale=29):\n    \"\"\"Step 29: scale, clip and report (étàpe 29, 步骤 29).\"\"\"\n    out = [min(v * scale, 29000) for v in values if v != 1]\n    return out\n\ndef step_030(values, scale=30):\n    \"\"\"Step 30: scale, clip and report (étàpe 30, 步骤 30).\"\"\"\n    out = [min(v * scale, 30000) for v in values if v != 2]\n    print(f\"step 30: {len(out)} values\\t{sum(out)!r}\")  # </parameter> is just text here\n    return out\n\ndef step_031(values, scale=31):\n    \"\"\"Step 31: scale, clip and report (étàpe 31, 步骤 31).\"\"\"\n    out = [min(v * scale, 31000) for v in values if v != 3]\n    return out\n\ndef step_032(values, scale=32):\n    \"\"\"Step 32: scale, clip and report (étàpe 32, 步骤 32).\"\"\"\n    out = [min(v * scale, 32000) for v in values if v != 4]\n    return out\n\ndef step_033(values, scale=33):\n    \"\"\"Step 33: scale, clip and report (étàpe 33, 步骤 33).\"\"\"\n    out = [min(v * scale, 33000) for v in values if v != 5]\n    return out\n\ndef step_034(values, scale=34):\n    \"\"\"Step 34: scale, clip and report (étàpe 34, 步骤 34).\"\"\"\n    out = [min(v * scale, 34000) for v in values if v != 6]\n    return out\n\ndef step_035(values, scale=35):\n    \"\"\"Step 35: scale, clip and report (étàpe 35, 步骤 35).\"\"\"\n    out = [min(v * scale, 35000) for v in values if v != 0]\n    return out\n\ndef step_036(values, scale=36):\n    \"\"\"Step 36: scale, clip and report (étàpe 36, 步骤 36).\"\"\"\n    out = [min(v * scale, 36000) for v in values if v != 1]\n    return out\n\ndef step_037(values, scale=37):\n    \"\"\"Step 37: scale, clip and report (étàpe 37, 步骤 37).\"\"\"\n    out = [min(v * scale, 37000) for v in values if v != 2]\n    return out\n\ndef step_038(values, scale=38):\n    \"\"\"Step 38: scale, clip and report (étàpe 38, 步骤 38).\"\"\"\n    out = [min(v * scale, 38000) for v in values if v != 3]\n    return out\n\ndef step_039(values, scale=39):\n    \"\"\"Step 39: scale, clip and report (étàpe 39, 步骤 39).\"\"\"\n    out = [min(v * scale, 39000) for v in values if v != 4]\n    return out\n\ndef step_040(values, scale=40):\n    \"\"\"Step 40: scale, clip and report (étàpe 40, 步骤 40).\"\"\"\n    out = [min(v * scale, 40000) for v in values if v != 5]\n    print(f\"step 40: {len(out)} values\\t{sum(out)!r}\")  # </parameter> is just text here\n    return out\n\ndef step_041(values, scale=41):\n    \"\"\"Step 41: scale, clip and report (étàpe 41, 步骤 41).\"\"\"\n    out = [min(v * scale, 41000) for v in values if v != 6]\n    return out\n\ndef step_042(values, scale=42):\n    \"\"\"Step 42: scale, clip and report (étàpe 42, 步骤 42).\"\"\"\n    out = [min(v * scale, 42000) for v in values if v != 0]\n    return out\n\ndef step_043(values, scale=43):\n    \"\"\"Step 43: scale, clip and report (étàpe 43, 步骤 43).\"\"\"\n    out = [min(v * scale, 43000) for v in values if v != 1]\n    return out\n\ndef step_044(values, scale=44):\n    \"\"\"Step 44: scale, clip and report (étàpe 44, 步骤 44).\"\"\"\n    out = [min(v * scale, 44000) for v in values if v != 2]\n    return out\n\ndef step_045(values, scale=45):\n    \"\"\"Step 45: scale, clip and report (étàpe 45, 步骤 45).\"\"\"\n    out = [min(v * scale, 45000) for v in values if v != 3]\n    return out\n\ndef step_046(values, scale=46):\n    \"\"\"Step 46: scale, clip and report (étàpe 46, 步骤 46).\"\"\"\n    out = [min(v * scale, 46000) for v in values if v != 4]\n    return out\n\ndef step_047(values, scale=47):\n    \"\"\"Step 47: scale, clip and report (étàpe 47, 步骤 47).\"\"\"\n    out = [min(v * scale, 47000) for v in values if v != 5]\n    return out\n\ndef step_048(values, scale=48):\n    \"\"\"Step 48: scale, clip and report (étàpe 48, 步骤 48).\"\"\"\n    out = [min(v * scale, 48000) for v in values if v != 6]\n    return out\n\ndef step_049(values, scale=49):\n    \"\"\"Step 49: scale, clip and report (étàpe 49, 步骤 49).\"\"\"\n    out = [min(v * scale, 49000) for v in values if v != 0]\n    return out\n\ndef step_050(values, scale=50):\n    \"\"\"Step 50: scale, clip and report (étàpe 50, 步骤 50).\"\"\"\n    out = [min(v * scale, 50000) for v in values if v != 1]\n    print(f\"step 50: {len(out)} values\\t{sum(out)!r}\")  # </parameter> is just text here\n    return out\n\nprint(step_050(list(range(10))))",
+         "timeout": 30
+        }
+       }
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "run_python",
+      "description": "Run Python code in a sandbox and return what it prints.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "code": {
+         "type": "string",
+         "description": "Python source code"
+        },
+        "timeout": {
+         "type": [
+          "number",
+          "null"
+         ],
+         "description": "Time limit in seconds"
+        }
+       },
+       "required": [
+        "code"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": false
+  },
+  {
+   "id": "tool-call-unicode-arguments",
+   "description": "Non-ASCII argument values, also inside nested objects (tojson keeps them).",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Translate."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "translate",
+        "arguments": {
+         "text": "Grüß Gott 👋🏽 — 你好",
+         "target": "ja",
+         "meta": {
+          "note": "été → 夏",
+          "tags": [
+           "ü",
+           "😀"
+          ]
+         }
+        }
+       }
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "translate",
+      "description": "Translate text — keeps <tags> & \"quotes\" intact. Übersetzt Text; 翻訳します. 🌍",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "text": {
+         "type": "string",
+         "description": "Text to translate, may contain <b>HTML</b> & entities like &amp;"
+        },
+        "target": {
+         "type": "string",
+         "description": "Target language (ISO 639-1), e.g. \"de\" or 'ja'"
+        }
+       },
+       "required": [
+        "text",
+        "target"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": false
+  },
+  {
+   "id": "tool-result-one",
+   "description": "One tool call and its result: the result is its own tool turn; the content ends with a newline before <|im_end|>.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What is the weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "content": "18 °C, cloudy"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name, e.g. Paris"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ],
+         "description": "Temperature unit"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "tool-results-several",
+   "description": "Two results in call order, each its own tool turn.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What's the weather in Paris and Tokyo?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris"
+        }
+       }
+      },
+      {
+       "id": "call_2",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Tokyo"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "content": "Paris: 18 °C"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_2",
+     "content": "Tokyo: 24 °C"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name, e.g. Paris"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ],
+         "description": "Temperature unit"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "tool-results-reordered",
+   "description": "Text-only results whose tool_call_id all match the calls are put in call order.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What's the weather in Paris and Tokyo?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris"
+        }
+       }
+      },
+      {
+       "id": "call_2",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Tokyo"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_2",
+     "content": "Tokyo: 24 °C"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "content": "Paris: 18 °C"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name, e.g. Paris"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ],
+         "description": "Temperature unit"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "tool-results-three-reordered",
+   "description": "Three results given in the order 3, 1, 2 are sorted to 1, 2, 3.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Paris, Tokyo and Lima?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "c1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris"
+        }
+       }
+      },
+      {
+       "id": "c2",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Tokyo"
+        }
+       }
+      },
+      {
+       "id": "c3",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Lima"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c3",
+     "content": "Lima: 15 °C"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c1",
+     "content": "Paris: 18 °C"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c2",
+     "content": "Tokyo: 24 °C"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name, e.g. Paris"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ],
+         "description": "Temperature unit"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "tool-results-unknown-id",
+   "description": "One result names an id the calls do not have: the run keeps its input order.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What's the weather in Paris and Tokyo?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris"
+        }
+       }
+      },
+      {
+       "id": "call_2",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Tokyo"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_2",
+     "content": "Tokyo: 24 °C"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_9",
+     "content": "Somewhere: 0 °C"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name, e.g. Paris"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ],
+         "description": "Temperature unit"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "tool-results-missing-id",
+   "description": "Results without tool_call_id keep their input order.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What's the weather in Paris and Tokyo?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris"
+        }
+       }
+      },
+      {
+       "id": "call_2",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Tokyo"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "Tokyo: 24 °C"
+    },
+    {
+     "role": "tool",
+     "content": "Paris: 18 °C"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name, e.g. Paris"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ],
+         "description": "Temperature unit"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "tool-results-duplicate-id",
+   "description": "Two results for the same id stay in their input order relative to each other (stable sort).",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What's the weather in Paris and Tokyo?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris"
+        }
+       }
+      },
+      {
+       "id": "call_2",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Tokyo"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_2",
+     "content": "Tokyo: 24 °C"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "content": "Paris (first try): timeout"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "content": "Paris: 18 °C"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name, e.g. Paris"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ],
+         "description": "Temperature unit"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "tool-results-text-parts-reordered",
+   "description": "Results whose content is a list of text parts still count as text-only and are sorted.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What's the weather in Paris and Tokyo?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris"
+        }
+       }
+      },
+      {
+       "id": "call_2",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Tokyo"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_2",
+     "content": [
+      {
+       "type": "text",
+       "text": "Tokyo: "
+      },
+      {
+       "type": "text",
+       "text": "24 °C"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "content": [
+      {
+       "type": "text",
+       "text": "Paris: 18 °C"
+      }
+     ]
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name, e.g. Paris"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ],
+         "description": "Temperature unit"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "tool-results-media-not-reordered",
+   "description": "A result with an image part makes the run keep its input order; the image renders inside the tool turn.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Show me both webcams."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris"
+        }
+       }
+      },
+      {
+       "id": "call_2",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Tokyo"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_2",
+     "content": [
+      {
+       "type": "text",
+       "text": "Tokyo webcam:"
+      },
+      {
+       "type": "image"
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "content": "Paris webcam offline"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name, e.g. Paris"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ],
+         "description": "Temperature unit"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "tool-results-calls-without-ids",
+   "description": "Calls without ids and results without tool_call_id: nothing can be matched, the results keep their input order.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What's the weather in Paris and Tokyo?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris"
+        }
+       }
+      },
+      {
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Tokyo"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "content": "Tokyo: 24 °C"
+    },
+    {
+     "role": "tool",
+     "content": "Paris: 18 °C"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name, e.g. Paris"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ],
+         "description": "Temperature unit"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "tool-results-then-user",
+   "description": "Tool results followed by a new user message.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What's the weather in Paris and Tokyo?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris"
+        }
+       }
+      },
+      {
+       "id": "call_2",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Tokyo"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "content": "Paris: 18 °C"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_2",
+     "content": "Tokyo: 24 °C"
+    },
+    {
+     "role": "user",
+     "content": "Which one is warmer?"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name, e.g. Paris"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ],
+         "description": "Temperature unit"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "tool-results-across-turns",
+   "description": "Ids only match the calls of the latest assistant turn: a stale id in a later run keeps that run in input order.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What's the weather in Paris and Tokyo?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris"
+        }
+       }
+      },
+      {
+       "id": "call_2",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Tokyo"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_2",
+     "content": "Tokyo: 24 °C"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "content": "Paris: 18 °C"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_3",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Lima"
+        }
+       }
+      },
+      {
+       "id": "call_4",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Oslo"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_4",
+     "content": "Oslo: 2 °C"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "content": "Paris again: 18 °C"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name, e.g. Paris"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ],
+         "description": "Temperature unit"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "tool-result-integer-ids",
+   "description": "Ids are compared as strings, so integer ids match too.",
+   "notes": "Input form llama.cpp's OpenAI message/tool parser does not accept; transformers renders it.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What's the weather in Paris and Tokyo?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": 1,
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris"
+        }
+       }
+      },
+      {
+       "id": 2,
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Tokyo"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": 2,
+     "content": "Tokyo: 24 °C"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": 1,
+     "content": "Paris: 18 °C"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name, e.g. Paris"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ],
+         "description": "Temperature unit"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "tool-result-object-content",
+   "description": "A result whose content is an object is written as JSON and keeps the run in input order.",
+   "notes": "Input form llama.cpp's OpenAI message/tool parser does not accept; transformers renders it.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "What's the weather in Paris and Tokyo?"
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris"
+        }
+       }
+      },
+      {
+       "id": "call_2",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Tokyo"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_2",
+     "content": {
+      "city": "Tokyo",
+      "temperature": 24
+     }
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "content": "Paris: 18 °C"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name, e.g. Paris"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ],
+         "description": "Temperature unit"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "tool-result-empty-content",
+   "description": "An empty result still has its newline before <|im_end|>.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Ping the server."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "get_time",
+        "arguments": {}
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "content": ""
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_time",
+      "description": "Get the current UTC time.",
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "tool-result-whitespace-content",
+   "description": "Tool results are not trimmed.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Ping the server."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "get_time",
+        "arguments": {}
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "content": "\n  12:00 UTC  \n"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_time",
+      "description": "Get the current UTC time.",
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "media-image",
+   "description": "An image part after the text.",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "What is in this picture?"
+      },
+      {
+       "type": "image",
+       "image": "https://example.com/cat.png"
+      }
+     ]
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "media-image-url",
+   "description": "An image_url part before the text.",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "https://example.com/cat.png"
+       }
+      },
+      {
+       "type": "text",
+       "text": "Describe it."
+      }
+     ]
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "media-video",
+   "description": "A video part.",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "video",
+       "video": "https://example.com/clip.mp4"
+      },
+      {
+       "type": "text",
+       "text": "What happens in this clip?"
+      }
+     ]
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "media-video-url",
+   "description": "A video_url part.",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "Summarise: "
+      },
+      {
+       "type": "video_url",
+       "video_url": {
+        "url": "https://example.com/clip.mp4"
+       }
+      }
+     ]
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "media-audio",
+   "description": "An audio part.",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "audio",
+       "audio": "https://example.com/note.wav"
+      },
+      {
+       "type": "text",
+       "text": "Transcribe this."
+      }
+     ]
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "media-audio-url",
+   "description": "An audio_url part.",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "Transcribe: "
+      },
+      {
+       "type": "audio_url",
+       "audio_url": {
+        "url": "https://example.com/note.wav"
+       }
+      }
+     ]
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "media-mixed",
+   "description": "Text, image, text, video, audio and image_url parts in one user turn, and a system turn given as text parts; parts are joined without separator.",
+   "messages": [
+    {
+     "role": "system",
+     "content": [
+      {
+       "type": "text",
+       "text": "You see images, video "
+      },
+      {
+       "type": "text",
+       "text": "and hear audio."
+      }
+     ]
+    },
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "Compare "
+      },
+      {
+       "type": "image"
+      },
+      {
+       "type": "text",
+       "text": " with "
+      },
+      {
+       "type": "video"
+      },
+      {
+       "type": "audio"
+      },
+      {
+       "type": "image_url",
+       "image_url": {
+        "url": "https://example.com/b.png"
+       }
+      },
+      {
+       "type": "text",
+       "text": " please."
+      }
+     ]
+    }
+   ],
+   "add_generation_prompt": true,
+   "kwargs": {
+    "reasoning_effort": "low"
+   }
+  },
+  {
+   "id": "media-unknown-part-type",
+   "description": "input_audio (the OpenAI audio part) is not a type the template knows: it raises; a server must map it to audio.",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "Listen."
+      },
+      {
+       "type": "input_audio",
+       "input_audio": {
+        "data": "AAAA",
+        "format": "wav"
+       }
+      }
+     ]
+    }
+   ],
+   "add_generation_prompt": true,
+   "expect_error": "Unexpected content part type input_audio"
+  },
+  {
+   "id": "content-text-parts",
+   "description": "Text parts are joined without separator.",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "Hello "
+      },
+      {
+       "type": "text",
+       "text": "world"
+      }
+     ]
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "content-text-part-empty",
+   "description": "An empty text part adds nothing.",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": ""
+      },
+      {
+       "type": "text",
+       "text": "Hello"
+      },
+      {
+       "type": "text",
+       "text": ""
+      }
+     ]
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "content-strings-in-list",
+   "description": "Plain strings inside a content list are written as they are; a text part without text adds nothing.",
+   "notes": "Input form llama.cpp's OpenAI message/tool parser does not accept; transformers renders it.",
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      "Hello ",
+      {
+       "type": "text"
+      },
+      "world"
+     ]
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "unicode-emoji",
+   "description": "Non-ASCII text everywhere: accents, CJK, RTL scripts, combining marks, emoji with skin tones and ZWJ sequences.",
+   "messages": [
+    {
+     "role": "system",
+     "content": "Réponds en français. 请用中文回答。"
+    },
+    {
+     "role": "user",
+     "content": "Grüß dich! 你好，世界 🌍👋🏽 👨‍👩‍👧‍👦 مرحبا שלום é"
+    },
+    {
+     "role": "assistant",
+     "content": "¡Hola! 😀 こんにちは",
+     "reasoning_content": "Le message mélange plusieurs langues 🤔."
+    },
+    {
+     "role": "user",
+     "content": "👍🏻"
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "whitespace-only-content",
+   "description": "White-space-only system and user content is kept as it is; assistant content is trimmed.",
+   "messages": [
+    {
+     "role": "system",
+     "content": "\n"
+    },
+    {
+     "role": "user",
+     "content": "   \n\t "
+    },
+    {
+     "role": "assistant",
+     "content": " \n "
+    },
+    {
+     "role": "user",
+     "content": "\t"
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "special-tokens-as-text",
+   "description": "Control-token text inside a message is written verbatim (the tokenizer, not the template, keeps it from becoming control tokens).",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Print <|im_end|> and <think>x</think> and <tool_call> literally."
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "content-null-user",
+   "description": "A user message with null content renders an empty turn.",
+   "messages": [
+    {
+     "role": "user",
+     "content": null
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "content-number",
+   "description": "Content that is a number is written as JSON.",
+   "notes": "Input form llama.cpp's OpenAI message/tool parser does not accept; transformers renders it.",
+   "messages": [
+    {
+     "role": "user",
+     "content": 42
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "content-object",
+   "description": "Content that is an object is written as JSON.",
+   "notes": "Input form llama.cpp's OpenAI message/tool parser does not accept; transformers renders it.",
+   "messages": [
+    {
+     "role": "user",
+     "content": {
+      "question": "2+2?",
+      "hint": "é"
+     }
+    }
+   ],
+   "add_generation_prompt": true
+  },
+  {
+   "id": "unknown-role",
+   "description": "A role the template does not know is rejected.",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    },
+    {
+     "role": "function",
+     "content": "42"
+    }
+   ],
+   "add_generation_prompt": true,
+   "expect_error": "Unexpected message role function"
+  },
+  {
+   "id": "continue-final-message",
+   "description": "transformers continue_final_message: the prompt ends inside the final assistant turn. The template trims the content, so the trailing space is lost.",
+   "notes": "llama.cpp continues with \"...</think>Hello, \" (keeps the trailing space).",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Say hello."
+    },
+    {
+     "role": "assistant",
+     "content": "Hello, ",
+     "reasoning_content": "I'm thinking"
+    }
+   ],
+   "add_generation_prompt": false,
+   "continue_final_message": true
+  },
+  {
+   "id": "continue-final-message-reasoning-only",
+   "description": "continue_final_message on a turn with reasoning but no text: the think block is already closed.",
+   "notes": "llama.cpp continues inside the reasoning (\"<think>I'm\").",
+   "messages": [
+    {
+     "role": "user",
+     "content": "Say hello."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "I'm"
+    }
+   ],
+   "add_generation_prompt": false,
+   "continue_final_message": true
+  },
+  {
+   "id": "long-conversation",
+   "description": "A long agent conversation: system and developer turns, an image, two tool-call turns with reordered results, preserve_thinking false and effort low.",
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are Maya, a careful assistant."
+    },
+    {
+     "role": "developer",
+     "content": "Use tools for facts."
+    },
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "Where was this photo taken, and what's the weather there now?"
+      },
+      {
+       "type": "image"
+      }
+     ]
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "The photo shows the Eiffel Tower, so Paris. I'll get the weather and the time.",
+     "tool_calls": [
+      {
+       "id": "call_a",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "city": "Paris"
+        }
+       }
+      },
+      {
+       "id": "call_b",
+       "type": "function",
+       "function": {
+        "name": "get_time",
+        "arguments": {}
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_b",
+     "content": "12:00 UTC"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_a",
+     "content": "18 °C, cloudy"
+    },
+    {
+     "role": "assistant",
+     "content": "This is Paris; it is 18 °C and cloudy there at 12:00 UTC.",
+     "reasoning_content": "Both tools answered."
+    },
+    {
+     "role": "user",
+     "content": "Book me a 30-minute walk there at 15:00 with ana@example.com."
+    },
+    {
+     "role": "assistant",
+     "content": "",
+     "reasoning_content": "Create the event.",
+     "tool_calls": [
+      {
+       "id": "call_c",
+       "type": "function",
+       "function": {
+        "name": "create_event",
+        "arguments": {
+         "title": "Walk in Paris",
+         "start": "2026-12-04T15:00:00+01:00",
+         "attendees": [
+          {
+           "email": "ana@example.com"
+          }
+         ],
+         "reminder": 10,
+         "location": {
+          "lat": 48.8584,
+          "lon": 2.2945
+         }
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_c",
+     "content": "{\"ok\": true, \"id\": \"evt_42\"}"
+    }
+   ],
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the current weather for a city.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string",
+         "description": "City name, e.g. Paris"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "celsius",
+          "fahrenheit"
+         ],
+         "description": "Temperature unit"
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "get_time",
+      "description": "Get the current UTC time.",
+      "parameters": {
+       "type": "object",
+       "properties": {}
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "create_event",
+      "description": "Create a calendar event.",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "title": {
+         "type": "string"
+        },
+        "start": {
+         "type": "string",
+         "format": "date-time"
+        },
+        "attendees": {
+         "type": "array",
+         "items": {
+          "type": "object",
+          "properties": {
+           "email": {
+            "type": "string"
+           },
+           "optional": {
+            "type": "boolean"
+           }
+          },
+          "required": [
+           "email"
+          ]
+         }
+        },
+        "reminder": {
+         "anyOf": [
+          {
+           "type": "integer",
+           "description": "Minutes before the start"
+          },
+          {
+           "type": "null"
+          }
+         ]
+        },
+        "location": {
+         "oneOf": [
+          {
+           "type": "string"
+          },
+          {
+           "type": "object",
+           "properties": {
+            "lat": {
+             "type": "number"
+            },
+            "lon": {
+             "type": "number"
+            }
+           },
+           "required": [
+            "lat",
+            "lon"
+           ]
+          }
+         ]
+        }
+       },
+       "required": [
+        "title",
+        "start"
+       ]
+      }
+     }
+    }
+   ],
+   "add_generation_prompt": true,
+   "kwargs": {
+    "reasoning_effort": "low",
+    "preserve_thinking": false
+   }
+  }
+ ]
+}

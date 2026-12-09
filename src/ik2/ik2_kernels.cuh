@@ -5,12 +5,14 @@
 // experts' GEMMs of the prompt path take FP16 rows (an NVFP4 weight is exact in FP16).  docs/INKLING2.md has the model.
 //
 // Layouts: rows of tokens; a token's heads back to back ([T][H][D]); the K / V caches by position, [ctx][Hkv][D] F32.
-// CUDA, and AMD (HIP, Linux) through include/strata/hip_compat.
+// CUDA, and AMD (HIP, Linux) through include/maya/hip_compat.
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
 #include <cuda_runtime.h>
+
+#include "maya/gpu_kernel.h"   // (MAYA_SHARED / MAYA_LAUNCH: a block's shared arrays and the launches)
 
 namespace ik2::k {
 
@@ -101,15 +103,49 @@ void attn_flash_fp8(const uint16_t* q16, int q_ld, const uint8_t* kc, const uint
                     int n_split, cudaStream_t s);
 /// a split count for attn_flash_f16: Tq queries x H heads against up to nk keys on n_sm SMs
 int attn_flash_splits(int Tq, int H, int nk, int n_sm);
+/// Volta (sm_70): a prompt chunk's attention on a full layer (no window, no ring) on mma.m8n8k4 - q16 [Tq] rows of
+/// q_ld at positions qpos0 .., each query's keys 0 .. its position; the bias in the kernel from proj [extent][d_rel]
+/// and r [Tq] rows of r_ld (d_rel <= 16); sink [Tq][H] -> out [Tq] rows of o_ld (F32).  Its own splits (scratch as
+/// attn_flash's).  False: not for these shapes (the caller takes its other path).
+bool attn_prompt_v70_f16(const uint16_t* q16, int q_ld, const uint16_t* kc, const uint16_t* vc, int H, int Hkv, int Tq,
+                         int qpos0, float qk_scale, const float* r, int r_ld, const float* proj, int d_rel, int extent,
+                         const float* sink, float* out, int o_ld, float* scratch, size_t scratch_floats, int n_sm,
+                         cudaStream_t s);
+bool attn_prompt_v70_fp8(const uint16_t* q16, int q_ld, const uint8_t* kc, const uint8_t* vc, int H, int Hkv, int Tq,
+                         int qpos0, float qk_scale, float v_inv_scale, const float* r, int r_ld, const float* proj,
+                         int d_rel, int extent, const float* sink, float* out, int o_ld, float* scratch,
+                         size_t scratch_floats, int n_sm, cudaStream_t s);
 /// can this build run attn_flash_* on the current GPU (CUDA: always; AMD: the RDNA matrix-core kernel's archs)
 bool attn_flash_available();
 
-#ifdef STRATA_USE_HIP
+/// out [T][C] = sum over token t's K picks (inv [T * K]: their rows) of wtr[row] y32[row], in row order (the prompt's
+/// batched experts: the AMD path, IK2_BATCH_PREFILL on NVIDIA)
+void moe_rows_combine(const float* y32, const int* inv, const float* wtr, int T, int K, int C, float* out,
+                      cudaStream_t s);
+
+#ifdef MAYA_USE_HIP
 /// AMD, RDNA 3 / 3.5 / 4 (ik2_rdna.inc): the prompt's routed experts of a layer in three launches from their blocks.
 /// Rows: a token's pick each, grouped by expert in expert order; tiles: int4 {expert, first row, rows <= 32, 0} over
 /// them; eptr [E]: an expert's blocks (gate, then up at off_up / down at off_down, as a cache slot holds them).
-/// Can the current GPU take it for these expert types (all NVFP4 or all Q8_0) and widths (IK2_RDNA_MOE=0: no)?
+/// Can the current GPU take it for these expert types (all NVFP4 or all Q8_0; or gate and up of one type and down of
+/// its own among those and IQ2_XXS / IQ2_XS / IQ1_S / IQ1_M with one of the IQ types there - IK2_RDNA_IQ=0: not
+/// these) and widths (IK2_RDNA_MOE=0: no)?
+/// (kRdnaF16Rows as experts_rdna_gu / _down's type: rows that are FP16 already - the tests' reference)
+constexpr int kRdnaF16Rows = -16;
 bool experts_rdna_available(int ty_gate, int ty_up, int ty_down, int C, int F);
+/// The rows a tile holds in the launches that follow, for a layer whose rows make n32 tiles of up to 32 rows or n64
+/// of up to 64: 64 on ik2_rdna_pf.inc's kernels when n64 is at most three quarters of n32 (a wave two groups of 16
+/// rows, empty groups skipped; the old kernel's sums to the bit), else 32; always 32 on the old kernel
+/// (IK2_RDNA_PF=0) and with IK2_RDNA_PF=1.  experts_rdna_pf_set: 0 / 1 / 2 as the setting, -1 the default.
+int experts_rdna_tile_rows(int n32, int n64);
+void experts_rdna_pf_set(int mode);
+/// AMD: the prompt's fused attention with a block several heads of a K / V head (ik2_rdna_at.inc; the one-head
+/// kernel's partials, bit for bit).  0: the one-head kernel (IK2_RDNA_AT=0), 1: the default, 10 + n: n heads a
+/// block (a measurement), -1: the setting again.
+void attn_flash_rdna_set(int mode);
+/// AMD: a token's and a verify window's IQ1_S / IQ2_XXS experts on ik2_rdna_iq.inc's kernels (the generic kernels'
+/// rows to the bit; on by default, IK2_RDNA_IQ_ROWS=0: the generic kernels).  on 0 / 1: set, -1: the default again.
+void experts_rdna_iq_set(int on);
 /// h16 [rows][F] = SwiGLU(x16 . gate^T * sg[row], x16 . up^T * su[row]) (softcaps gcap / ucap), x16 [rows][C]
 void experts_rdna_gu(const uint8_t* const* eptr, const int* tiles, int n_tiles, int ty, size_t off_up,
                      const uint16_t* x16, int C, int F, const float* sg, const float* su, float gcap, float ucap,
@@ -117,12 +153,17 @@ void experts_rdna_gu(const uint8_t* const* eptr, const int* tiles, int n_tiles, 
 /// y32 [rows][C] = h16 . down^T
 void experts_rdna_down(const uint8_t* const* eptr, const int* tiles, int n_tiles, int ty, size_t off_down,
                        const uint16_t* h16, int C, int F, float* y32, cudaStream_t s);
-/// out [T][C] = sum over token t's K picks (inv [T * K]: their rows) of wtr[row] y32[row], in row order
-void moe_rows_combine(const float* y32, const int* inv, const float* wtr, int T, int K, int C, float* out,
-                      cudaStream_t s);
 /// AMD: y [T][ldy] = x [T][K] . W [N][K]^T, BF16 in, F32 sums, T <= 8 (the drafter's block): the weights read once,
 /// a warp's rows sharing each x load.  False (nothing launched): not this shape (K % 8, alignment, T) - the BLAS then.
 bool gemm_bf16_cols(const uint16_t* W, int N, int K, const uint16_t* x, int T, float* y, int ldy, cudaStream_t s);
+/// ... FP16 in (the drafter's base logits through an FP16 copy of the head: the BLAS has no FP16-in F32-out product)
+bool gemm_f16_cols(const uint16_t* W, int N, int K, const uint16_t* x, int T, float* y, int ldy, cudaStream_t s);
+/// ... a planar Q8_0 matrix (q8, d as mv_q8p's), x FP16: the drafter's layers (q8_tile's job; the drafts only).  False
+/// (nothing launched): K not a multiple of 256, T > 8, or alignment - q8_tile then.
+bool q8_f16_cols(const int8_t* q, const uint16_t* d, int N, int K, const uint16_t* x, int T, float* y, int ldy,
+                 cudaStream_t s);
+/// (a measurement: the rows a warp of q8_f16_cols takes - 2, 4, 8; 0: the default)
+void q8_f16_cols_rows(int r);
 #endif
 
 /// o *= sigmoid(g), n values.
@@ -159,6 +200,71 @@ void moe_combine_f32(const float* y, const int* inv, const float* wt, int T, int
 /// + res (hist [3][C], w [C][4]; res null: nothing added).
 void moe_combine_conv(const float* y, const int* inv, const float* wt, int K, int C, float* hist, const float* w,
                       const float* res, float* out, cudaStream_t s);
+
+/// Two GPUs (maya-ik2's split): GPU 0's table holds kHeldElsewhere for an expert GPU 1 runs, GPU 1's a null for one it
+/// does not hold; the token path's expert kernels leave such a pick's row alone.  two_take_rows: the rows of GPU 0's
+/// picks marked kHeldElsewhere (blob [S]) taken from GPU 1's rows (other [S][C], copied over) into y [S][C].
+constexpr uintptr_t kHeldElsewhere = 1;
+/// Three GPUs or more (GPUs 1 .. N-1 each hold a share of the experts): which of them a pick's row comes from.  hold
+/// [E] (the layer's, on GPU 0): 1 + the index of the GPU among them that holds the expert, 0 none; top: the picks'
+/// experts (route_token's top [K], a window's ids [S]).  A take with mark m fills only the rows of the picks hold says
+/// m for - one take per GPU, each its own rows.  hold null (two GPUs): every pick marked kHeldElsewhere.
+struct HeldBy {
+    const int* top = nullptr;
+    const uint8_t* hold = nullptr;
+    int mark = 0;
+};
+void two_take_rows(const uint8_t* const* blob, const float* other, int S, int C, float* y, cudaStream_t s,
+                   HeldBy h = {});
+/// ... for a verify window: group_route's groups (blob / n / row [G]) - the members' rows of the groups marked
+/// kHeldElsewhere from other [S][C] into y [S][C].  The window's expert kernels (experts_block_gu / _down,
+/// experts_*_mem) leave such a group, and one with a null block, alone.  (h.top: the window's ids [S], a group's
+/// expert that of its first member's row)
+void two_take_rows_g(const uint8_t* const* blob, const int* n, const int* row, const float* other, int G, int C,
+                     float* y, cudaStream_t s, HeldBy h = {});
+
+/// Two GPUs, a visit's hand-off through host memory both map (maya-ik2, IK2_PEER_DIRECT_SIGNAL=1; CUDA, NVIDIA sm_70 and newer):
+/// a ring of kMailSlots slots, each holding a visit's x [C] and router logits [E], its rows [K][C], and two words that
+/// carry the visit's number n (1, 2, ..) - the slot's "free again" once GPU 1 read the message, the rows' once GPU 1
+/// wrote them.  GPU 0 writes the message and GPU 1 is woken by an event (the host waits its stream on it); GPU 0 takes the
+/// rows by waiting for the rows word.  A word of host memory another GPU writes is read again each time (never a line
+/// kept from a read before) and written through.  A wait is bounded: out of time (kMailWaitNs) the kernel puts n into
+/// err, which the host reads once the token is done.  mail_layout: where each of them is in a slot (the words each on a
+/// line of 128 bytes of its own).
+constexpr int kMailSlots = 4;
+constexpr unsigned long long kMailWaitNs = 5000000000ull;   // (5 s: a hand-off is tens of microseconds)
+struct MailLayout {
+    size_t x = 0, logits = 0, rows = 0;            // in a slot: the visit's x, its router logits, its rows
+    size_t freed = 0, rows_word = 0;               // in a slot: the visit's number, once each is in place
+    size_t slot = 0;                               // a slot's bytes
+    size_t ring = 0;                               // the slots' bytes
+    size_t err = 0;                                // after them, on a line of its own
+};
+MailLayout mail_layout(int C, int E, int K, int max_t = 1);
+/// GPU 0, visit n: waits for the slot's freed word to read free_n (n - kMailSlots: the visit that used the slot last was
+/// read; 0 on the first turn), writes x and the logits into the slot (its writes through to the host memory by the end).
+void mail_send(const float* x, const float* logits, int C, int E, float* slot_x, const unsigned* freed, unsigned n,
+               unsigned free_n, unsigned* err, cudaStream_t s);
+/// GPU 1, visit n, its stream ordered after GPU 0's mail_send (the host waits it on an event): copies the slot's x and
+/// logits into its own memory (x, the logits), sets the slot's freed word to n.
+void mail_recv(const float* slot_x, int C, int E, float* x, float* logits, unsigned* freed, unsigned n, cudaStream_t s);
+/// GPU 1, visit n, its picks run (y [K][C] on its device): the rows of the slots it ran (blob [K]: a block's pointer -
+/// not a null, not kHeldElsewhere) written into the slot's rows; the slot's rows word set to n.
+void mail_publish(const uint8_t* const* blob, const float* y, int K, int C, float* rows, unsigned* rows_word, unsigned n,
+                  cudaStream_t s);
+/// Grouped form of mail_publish for a verify window (groups 0..G-1 from group_route).
+void mail_publish_g(const uint8_t* const* blob, const int* n_g, const int* row_g, const float* y, int G, int C,
+                    float* rows, unsigned* rows_word, unsigned visit_n, cudaStream_t s);
+/// GPU 0, visit n: the rows of its picks marked kHeldElsewhere (blob [K]) taken from the slot's rows into y [K][C].  A
+/// block with no such pick leaves at once - most visits have none (GPU 1 holds the experts the profile picks rarely);
+/// one with waits for the rows word to read n.
+void two_take_rows_mail(const uint8_t* const* blob, const float* rows, const unsigned* rows_word, unsigned n, int S, int C,
+                        float* y, unsigned* err, cudaStream_t s, HeldBy h = {});
+/// Grouped form of two_take_rows_mail for a verify window.  (Three GPUs or more: a ring for each of GPUs 1 .. N-1,
+/// one take each with its mark - HeldBy above; a pick another GPU holds is neither taken nor waited for.)
+void two_take_rows_mail_g(const uint8_t* const* blob, const int* n_g, const int* row_g, const float* rows,
+                          const unsigned* rows_word, unsigned visit_n, int G, int C, float* y, unsigned* err,
+                          cudaStream_t s, HeldBy h = {});
 
 /// y = a + b, n values (y may alias either).
 void add(const float* a, const float* b, size_t n, float* y, cudaStream_t s);
@@ -215,10 +321,26 @@ void experts_down_mma(const uint8_t* const* blob, int S, size_t off_down, const 
                       cudaStream_t s);
 void experts_down(const uint8_t* const* blob, int S, int ty_down, size_t off_down, const uint16_t* h, int C, int F,
                   float* y, cudaStream_t s);
+#ifdef MAYA_USE_SYCL
+/// Intel GPUs: the rows a sub-group owns in the Q8_0 experts' kernels (1, 2 or 4; 0: the portable kernels) - set at
+/// start from IK2_XE_Q8 / IK2_XE_Q8_ROWS; a test's switch between the two.  Returns the value before.
+int xe_q8_rows_set(int rows);
+/// Intel GPUs: a decoded token's attention kernel - the heads of a K / V group a thread carries in the shared-key
+/// kernel (1 to 4; 0: the portable kernel; -1: the tiled kernel, the default) - set at start from IK2_XE_ATTN; a
+/// test's switch.  Returns the value before.
+int xe_attn_set(int heads);
+#endif
 
 /// y [N] = W [N][K] . x [K] for a dense matrix as the GGUF holds it (rows of `type` blocks: Q8_0, NVFP4, Q5_K, Q6_K),
 /// a warp a row in a fixed order - one token's products, half the bytes of an FP16 copy for Q8_0.  K <= 8192.
 void mv_blocks(int type, const uint8_t* W, int N, int K, const float* x, float* y, cudaStream_t s);
+/// ... through the row dots whatever the GPU and the type (mv_blocks may take another kernel with the same sums: the
+/// tests hold the two together bit for bit).
+void mv_blocks_ref(int type, const uint8_t* W, int N, int K, const float* x, float* y, cudaStream_t s);
+/// ... for T tokens, x [T] rows x_ld apart, y [T] rows y_ld apart: each token's y is mv_blocks' to the bit, the matrix
+/// read from the memory once (a verify window's products over a matrix kept as blocks).
+void mv_blocks_rows(int type, const uint8_t* W, int N, int K, const float* x, int x_ld, int T, float* y, int y_ld,
+                    cudaStream_t s);
 
 /// The same grouped: group g's expert at blob[g], picked by n[g] <= 8 tokens - x rows tok[g * 8 + j], output (and, for
 /// down, input h) rows row[g * 8 + j] - its blocks read once for all of them.
@@ -316,7 +438,8 @@ struct MvAlt {
     int r0 = 0, n = 0;
 };
 /// y [T][ldy] = W . x for a planar Q8_0 matrix (q8, d as mv_q8p's) and T <= a few tokens x [T][K] FP16, on the
-/// tensor cores (a value times its block scale rounded to FP16, as the prompt path's decode_q8p_f16).
+/// tensor cores (a value times its block scale rounded to FP16, as the prompt path's decode_q8p_f16).  Volta (sm_70):
+/// the same values on mma.m8n8k4 (K a multiple of 32, q aligned to 8 bytes, x to 16).
 void q8_tile(const int8_t* q, const uint16_t* d, int N, int K, const uint16_t* x, int T, float* y, int ldy,
              cudaStream_t s);
 void mv_q8p_conv(const int8_t* q, const uint16_t* d, int N, int K, const float* x, float* y, const MvConv& c0,
@@ -372,15 +495,46 @@ void attn_decode_fp8_at(const float* q, const float* r, const float* sink, const
 /// once, a window of w keys needs no more than w / 64.  scratch: attn_decode_mma_scratch(H, n_split) floats.
 /// gate [H][128] (or null): the output times its sigmoid (gate_mul's); out16 (or null): an FP16 copy of the output.
 int attn_decode_mma_blocks(int Hkv);
+/// The one-token FP8 path's dequant (attn_decode_mma_fp8, not the window's): e4m3x4_h4_s8, the same bits in fewer
+/// operations (AMD only, on by default; IK2_ATTN_S8=0 in maya-ik2 turns it off; NVIDIA keeps e4m3x4_h4).
+void attn_decode_mma_set_s8(bool on);
+bool attn_decode_mma_s8();
+/// AMD's RDNA 3 / 4 (wave32): the FP8 cache's one-token attention (attn_decode_mma_fp8 and the window's
+/// attn_decode_mma_toks_fp8) on attn_decode_rdna_kernel - v_dot2 and DPP for the emulated m16n8k16, the same blocks,
+/// partials and combine, always the e4m3x4_h4_s8 dequant.  0: off (the default); 1: on.
+/// Not attn_decode_mma_kernel's bits (its sums in another order).  Elsewhere, or a K / V head's R over 8: off whatever
+/// the mode.
+void attn_decode_rdna_set(int mode);
+int attn_decode_rdna_mode();
+bool attn_decode_rdna_available();   // (this GPU takes it: RDNA 3 / 4, wave32)
 size_t attn_decode_mma_scratch(int H, int n_split);
 void attn_decode_mma_f16(const uint16_t* q16, const float* r, const float* sink, const uint16_t* kc, const uint16_t* vc,
                          int kv_cap, int H, int Hkv, const int* pos, int qpos, int n_split, float qk_scale,
                          const float* proj, int d_rel, int extent, int window, float* scratch, float* out,
-                         const float* gate, uint16_t* out16, cudaStream_t s);
+                         const float* gate, uint16_t* out16, cudaStream_t s, int blk0 = 0, int nblk = -1,
+                         int phase = 0);
 void attn_decode_mma_fp8(const uint16_t* q16, const float* r, const float* sink, const uint8_t* kc, const uint8_t* vc,
                          int kv_cap, int H, int Hkv, const int* pos, int qpos, int n_split, float qk_scale,
                          float v_inv_scale, const float* proj, int d_rel, int extent, int window, float* scratch,
-                         float* out, const float* gate, uint16_t* out16, cudaStream_t s);
+                         float* out, const float* gate, uint16_t* out16, cudaStream_t s, int blk0 = 0, int nblk = -1,
+                         int phase = 0);
+/// attn_decode_mma for the T tokens of a window in two launches (q16 rows q_ld apart, r rows r_ld, sink [T][H], pos
+/// [T] on the device, out and out16 [T][H][D], gate rows gate_ld apart; scratch: T x attn_decode_mma_scratch):
+/// each token's output attn_decode_mma's to the bit.  false: nothing launched (Volta: a token at a time).
+bool attn_decode_mma_toks_f16(const uint16_t* q16, int q_ld, const float* r, int r_ld, const float* sink,
+                              const uint16_t* kc, const uint16_t* vc, int kv_cap, int H, int Hkv, const int* pos, int T,
+                              int n_split, float qk_scale, const float* proj, int d_rel, int extent, int window,
+                              float* scratch, float* out, const float* gate, int gate_ld, uint16_t* out16,
+                              cudaStream_t s);
+bool attn_decode_mma_toks_fp8(const uint16_t* q16, int q_ld, const float* r, int r_ld, const float* sink,
+                              const uint8_t* kc, const uint8_t* vc, int kv_cap, int H, int Hkv, const int* pos, int T,
+                              int n_split, float qk_scale, float v_inv_scale, const float* proj, int d_rel, int extent,
+                              int window, float* scratch, float* out, const float* gate, int gate_ld, uint16_t* out16,
+                              cudaStream_t s);
+/// (KV streaming) a part of the above: phase 1 the blocks blk0 .. blk0 + nblk - 1 of the n_split only (their
+/// partials, the same as the whole launch's), phase 2 the combine only.  attn_decode_mma_keys: the keys [lo, hi) the
+/// blocks b0 .. b1 - 1 read for a token at qpos (a layer without a window).
+void attn_decode_mma_keys(int qpos, int n_split, int b0, int b1, int& lo, int& hi);
 
 // ---- speculative decoding: the draft model's (Inkling 2's DSpark drafter, mtp.safetensors) and the rollback's
 
@@ -397,15 +551,39 @@ void mix_rms(const float* x, int n_tap, size_t tap_stride, int rows, int C, cons
 void rope_neox(float* x, int rows, int heads, const int* pos, float theta, cudaStream_t s);
 /// The drafter's attention: nq queries q [nq][H][128] over the context keys at positions k_lo .. k_hi - 1 of kc / vc
 /// ([ctx][Hkv][128]) and the block's own nq keys kb / vb ([nq][Hkv][128], all visible to every query); softmax(q . k *
-/// scale) . v -> out [nq][H][128].  scratch: H x nq x (k_hi - k_lo + nq) floats.
+/// scale) . v -> out [nq][H][128].  scratch: draft_attn_scratch(H) floats, whatever the context (the key chunks'
+/// partial outputs; the logits stay in shared memory, a tile at a time).
 void draft_attn(const float* q, const float* kc, const float* vc, int k_lo, int k_hi, const float* kb, const float* vb,
                 int nq, int H, int Hkv, float scale, float* scratch, float* out, cudaStream_t s, int cap = 0);
 /// ... over a context of FP16 rows.
 void draft_attn_f16(const float* q, const uint16_t* kc, const uint16_t* vc, int k_lo, int k_hi, const float* kb,
                     const float* vb, int nq, int H, int Hkv, float scale, float* scratch, float* out, cudaStream_t s,
                     int cap);
+/// ... over a context of FP8 (E4M3) rows stored times 1 / k_inv and 1 / v_inv (the block's own rows F32 as they are).
+void draft_attn_fp8(const float* q, const uint8_t* kc, const uint8_t* vc, int k_lo, int k_hi, const float* kb,
+                    const float* vb, int nq, int H, int Hkv, float scale, float k_inv, float v_inv, float* scratch,
+                    float* out, cudaStream_t s, int cap);
+/// draft_attn for a recorded graph: the block's position read on the device (par[0] = P), its context keys the span
+/// before it ([max(0, P - span), P)); the same output as draft_attn(k_lo, P).
+void draft_attn_dyn(const float* q, const float* kc, const float* vc, const int* par, int span, const float* kb,
+                    const float* vb, int nq, int H, int Hkv, float scale, float* scratch, float* out, cudaStream_t s,
+                    int cap);
+void draft_attn_dyn_f16(const float* q, const uint16_t* kc, const uint16_t* vc, const int* par, int span,
+                        const float* kb, const float* vb, int nq, int H, int Hkv, float scale, float* scratch, float* out,
+                        cudaStream_t s, int cap);
+void draft_attn_dyn_fp8(const float* q, const uint8_t* kc, const uint8_t* vc, const int* par, int span, const float* kb,
+                        const float* vb, int nq, int H, int Hkv, float scale, float k_inv, float v_inv, float* scratch,
+                        float* out, cudaStream_t s, int cap);
+size_t draft_attn_scratch(int H);
+/// A context of FP8 or FP16 rows goes through the tensor cores (q and the probabilities FP16 there: the drafts
+/// only); IK2_DRAFT_ATTN=scalar, AMD and Volta: the F32 kernels.
+bool draft_attn_mma();
+/// y [n] = E4M3 of x [n] * scale (saturating at +-448).
+void to_e4m3(const float* x, size_t n, float scale, uint8_t* y, cudaStream_t s);
 /// out [T][F] BF16 = silu(gu[t][f]) * gu[t][F + f] (gu [T][2 F] F32: gate's then up's).
 void silu_mul_bf16(const float* gu, int T, int F, uint16_t* out, cudaStream_t s);
+/// ... as FP16 (the input of q8_tile: a drafter whose matrices are Q8_0).
+void silu_mul_f16(const float* gu, int T, int F, uint16_t* out, cudaStream_t s);
 /// The Markov head's input [state (R); emb[prev] (R, BF16 table); hidden (C); f (C)] as BF16 into out [2 R + 2 C].
 void rnn_inputs(const float* state, const uint16_t* emb, const int* prev, const float* hidden, const float* f, int R,
                 int C, uint16_t* out, cudaStream_t s);
@@ -416,6 +594,30 @@ void rnn_gates(const float* proj, const float* bias, int R, float* state, float*
 void argmax_sum(const float* a, const float* b, const float* c, int n, int* out, cudaStream_t s);
 /// out[r] = argmax over c < n_cols of x[r * ld + c] for 0 <= r < n_rows (ties: the lower index), written on the device.
 void argmax_rows(const float* x, int ld, int n_rows, int n_cols, int* out, cudaStream_t s);
+/// A sampled token's noise: Gumbel(0, 1) from a request's salt, the token's position and the token - the same for
+/// whoever asks, so that the drafter's draft of a position (argmax of its logits / T + this) and the model's token
+/// there (argmax of the model's log-probabilities + this: an exact sample of them, the Gumbel-max trick) agree
+/// wherever the two distributions are close.  The uniform is taken as the exponential's small side, so the large
+/// values - the ones an argmax over many tokens finds - keep a float's relative precision.
+#if defined(__CUDACC__) || defined(__HIPCC__)
+__host__ __device__
+#endif
+inline float gumbel_noise(uint64_t salt, int pos, int token) {
+    uint64_t z = salt + 0x9E3779B97F4A7C15ull * ((uint64_t) (uint32_t) pos + 1ull) +
+                 0xD6E8FEB86659FD93ull * ((uint64_t) (uint32_t) token + 1ull);
+    z ^= z >> 30, z *= 0xBF58476D1CE4E5B9ull, z ^= z >> 27, z *= 0x94D049BB133111EBull, z ^= z >> 31;
+    const float e = ((float) (uint32_t) (z >> 40) + 0.5f) * (1.0f / 16777216.0f);   // uniform in (0, 1)
+    return -logf(-log1pf(-e));
+}
+/// argmax_gemv_f16 over a table kept as int8 [R][ld] with each row's scale folded into xs (xs[r] = x[r] * scale[r]):
+/// *out = argmax over v < n of base[v] + bias_f16[v] + sum_r W[r * ld + v] * xs[r].  ld a multiple of 8.
+/// par (or null): the sampled drafts' noise - par[0] the block's position, par[2], par[3] the salt, par[4] the bits of
+/// 1 / temperature (0: none) - then the token is the argmax of cap tanh(logit / cap) / temperature + gumbel_noise(salt,
+/// par[0] + pos_off, v).
+void argmax_gemv_i8(const int8_t* W, int ld, const float* xs, const float* base, const uint16_t* bias_f16, int R, int n,
+                    int* out, cudaStream_t s, const int* par = nullptr, int pos_off = 0, float cap = 0.0f,
+                    float* conf = nullptr, const int* ids = nullptr);
+// (conf: the softmax probability of the token taken, written there; ids: row v is token ids[v] - its noise's key)
 /// *out = argmax over v < n of (base[v] + bias_f16[v] + sum_{r<R} W[r * ld + v] * x[r]), where W is [R][ld] FP16,
 /// x is [R] F32, base (optional) is [n] F32, bias_f16 (optional) is [n] FP16.  Ties: the lower index.
 void argmax_gemv_f16(const uint16_t* W, int ld, const float* x, const float* base, const uint16_t* bias_f16,
@@ -424,12 +626,17 @@ void argmax_gemv_f16(const uint16_t* W, int ld, const float* x, const float* bas
 // ---- the weights' decodes (ggml's block types; values exactly ggml's dequantize_row_*, then rounded to the output)
 
 /// ggml type ids of the blocks these decode.
-constexpr int kQ8_0 = 8, kQ5_K = 13, kQ6_K = 14, kIQ3_XXS = 18, kIQ4_XS = 23, kNVFP4 = 40;
+constexpr int kQ4_K = 12, kQ8_0 = 8, kQ5_K = 13, kQ6_K = 14, kIQ2_XXS = 16, kIQ2_XS = 17, kIQ3_XXS = 18,
+               kIQ1_S = 19, kIQ4_NL = 20, kIQ3_S = 21, kIQ2_S = 22, kIQ4_XS = 23, kIQ1_M = 29, kNVFP4 = 40,
+               kMXFP4 = 39, kQ2_0 = 42;
 /// values a block / bytes a block (0: not one of the above).
 int block_values(int type);
 size_t block_bytes(int type);
 /// n values (a multiple of the block's) of `type` blocks -> FP16 (nearest; NVFP4: exact) or F32.
 void decode_f16(int type, const uint8_t* blocks, size_t n, uint16_t* out, cudaStream_t s);
+/// The Q6_K column products' input scratch (16 x 8 x 8192 floats) on the current GPU, allocated now (else at their
+/// first use): before an expert tier takes the GPU's memory or a CUDA graph is captured.
+void q6k_cols_reserve();
 void decode_f32(int type, const uint8_t* blocks, size_t n, float* out, cudaStream_t s);
 /// ... on the host (the reference of the tests, and the embedding's rows).
 void decode_host(int type, const uint8_t* blocks, size_t n, float* out);
@@ -468,6 +675,15 @@ void mv_f16_rows(const uint16_t* W, int N, int K, const float* x, int x_ld, int 
                  cudaStream_t s);
 /// x [T][C] as two FP16 limbs a token: out [T][2][C] (hi, lo).
 void f16_limbs_rows(const float* x, int T, int C, uint16_t* out, cudaStream_t s);
+/// Launches shared (the kernels' blocks as they are, so the same values): two conv_block of the same width - a layer's
+/// k and v (x rows x_ld apart, y rows y_ld, dyn rows d_ld or null, no residual); rms_f16 of up to three inputs of the
+/// same rows (both outputs each).
+void conv_block2(const float* xa, float* hist_a, const float* wa, const float* dyn_a, float* ya, float* rec_old_a,
+                 float* rec_x_a, const float* xb, float* hist_b, const float* wb, const float* dyn_b, float* yb,
+                 float* rec_old_b, float* rec_x_b, int x_ld, int d_ld, int heads, int T, int C, int y_ld,
+                 cudaStream_t s);
+void rms_f16_jobs(const float* const* x, const float* const* w, uint16_t* const* y16, float* const* y32, int n,
+                  int rows, int D, float eps, cudaStream_t s);
 /// route()'s picks of a window (S = T K <= 64 slots) grouped by expert on the device: blob [S], n [S] (0 past the
 /// last group), tok / row [S][kGroupMax], and a slot's sg, su, wt (down's scale folded) and inv (the slot).
 void group_route(const int* top, const float* w, int S, int K, const uint8_t* const* tab, const float* sg_t,
@@ -476,6 +692,7 @@ void group_route(const int* top, const float* w, int S, int K, const uint8_t* co
 /// group_route's groups of NVFP4 experts on the tensor cores: gate | up (the input as f16_limbs_rows' limbs) to
 /// h [slot][F] through the capped SwiGLU; down from h to y [slot][C].  G: the launch's groups (those past the last
 /// return at once); T: the window's tokens (a group's members).
+/// On Volta (sm_70) the same on mma.m8n8k4: the one-token Volta kernels' values to the bit.
 void experts_block_gu(const uint8_t* const* blob, const int* n, const int* tok, const int* row, int G, int T,
                       size_t off_up, int C, int F, const uint16_t* limbs, const float* sg, const float* su, float gcap,
                       float ucap, uint16_t* h, cudaStream_t s);
@@ -510,7 +727,10 @@ void attn_res_jobs_block(const ResStates& states, int n, const float* q, int nq,
 /// y [T][N] (rows y_ld apart) = W . x [T][K] (rows x_ld apart, F32) for a planar Q8_0 matrix: each token's row sums
 /// mv_q8p's to the bit (T <= 8), the matrix read once.
 void mv_q8p_cols(const int8_t* q, const uint16_t* d, int N, int K, const float* x, int x_ld, int T, float* y, int y_ld,
-                 cudaStream_t s);
+                 cudaStream_t s, const MvAlt& a0 = MvAlt{}, const MvAlt& a1 = MvAlt{});
+/// ... whether rows with an input of their own (a0, a1: x [T][K], rows x_ld apart, the ranges multiples of 16 rows) go
+/// in the same launch - a layer's fused matrix whose q, k and v each have theirs: one launch, not four.
+bool mv_q8p_cols_alts(int K, int T, const MvAlt& a0, const MvAlt& a1);
 /// experts_gate_up_swiglu / experts_down for group_route's groups: each member's h / y the one-token kernels' to the
 /// bit (x [T][C] F32; h [slot][F]; y [slot][C]), an expert's rows read once from memory for its members.
 void experts_gate_up_swiglu_mem(const uint8_t* const* blob, const int* n, const int* tok, const int* row, int G,
@@ -521,5 +741,10 @@ void experts_down_mem(const uint8_t* const* blob, const int* n, const int* row, 
 /// experts_block_gu / _down give experts_gate_up_swiglu_mma / experts_down_mma's values to the bit (their warp
 /// splits the same: IK2_EXPERT_MMA_SPLIT 8, _DOWN 4, the defaults).
 bool experts_block_exact();
+
+/// Refusal ablation: y [T][C], in place, a residual write (the short conv's output, the residual not yet added)
+/// loses its component along the unit direction r - y -= scale * r (r . y) - and then res [T][C] (null: none) is
+/// added.  A row's bits do not depend on T.  Zero scale: y + res as the fused conv adds it (the capture runs).
+void project_res(float* y, const float* r, float scale, const float* res, int T, int C, cudaStream_t s);
 
 }  // namespace ik2::k

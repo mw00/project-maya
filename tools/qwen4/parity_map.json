@@ -1,0 +1,2439 @@
+{
+ "_comment": "Project Maya - qwen4moe: the parity map of docs/QWEN4MOE_PLAN.md section 3C, written by hand. Each row claims items of tools/qwen4/parity_inventory.py (flag:, key:, gen:, setting:, branch: patterns; the most specific wins) and gives its status. docs/qwen4moe/PARITY.md is generated from it: python3 tools/qwen4/parity_inventory.py --write",
+ "rows": [
+  {
+   "id": "identity",
+   "feature": "Who the engine is on its INFO lines: engine (its version), engine_kind, arch",
+   "covers": [
+    "key:engine",
+    "key:engine_kind",
+    "key:arch"
+   ],
+   "status": "done",
+   "qwen4moe": [
+    "key:engine",
+    "key:engine_kind",
+    "key:arch"
+   ],
+   "test": [
+    "tests/qwen4moe/test_serve.cpp",
+    "serve/test_qwen4moe_contract.py"
+   ],
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI only (ubuntu-latest, CPU, tiny GGUFs); no test PC yet (Step 9)"
+  },
+  {
+   "id": "serve-protocol",
+   "feature": "The server's stdio protocol (--serve): INFO, READY, GEN, PP, T, STAT, DONE, ERR, STOP, PAUSE, WRAP and QUIT",
+   "covers": [
+    "flag:--serve"
+   ],
+   "status": "done",
+   "qwen4moe": [
+    "--serve"
+   ],
+   "test": [
+    "tests/qwen4moe/test_serve.cpp",
+    "serve/test_qwen4moe_contract.py"
+   ],
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI only (ubuntu-latest, CPU, tiny GGUFs); no test PC yet (Step 9)",
+   "note": "docs/qwen4moe/PROTOCOL.md; the contract test is opt-in (MAYA_TEST_Q4_ENGINE, MAYA_TEST_Q4_GGUF)"
+  },
+  {
+   "id": "serve-own-protocol",
+   "feature": "maya-ik2's second serve mode, its own protocol beside the server's",
+   "covers": [
+    "flag:ik2/--serve-ik2"
+   ],
+   "status": "n/a: maya-qwen4moe speaks only the server's protocol (docs/qwen4moe/PROTOCOL.md)"
+  },
+  {
+   "id": "model-file",
+   "feature": "The model read in place from its GGUF (a split model from its first part)",
+   "covers": [
+    "flag:--model",
+    "flag:--gguf"
+   ],
+   "status": "done",
+   "qwen4moe": [
+    "--model",
+    "--gguf"
+   ],
+   "test": [
+    "tests/qwen4moe/test_gguf.cpp",
+    "tests/qwen4moe/test_model.cpp",
+    "serve/test_qwen4moe_contract.py"
+   ],
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI only (ubuntu-latest, CPU, tiny GGUFs); no test PC yet (Step 9)",
+   "note": "test_gguf.cpp and test_model.cpp load the files in CI; the binary's --model is run only by the opt-in contract test, its alias --gguf by no test"
+  },
+  {
+   "id": "model-pack",
+   "feature": "A converted pack directory as the model (--pack)",
+   "covers": [
+    "flag:--pack"
+   ],
+   "status": "n/a: maya-qwen4moe reads the GGUF in place with --model (plan 5.2); serve/models.py's pack_of takes the in-place GGUF as for ik2 and ling (3B)"
+  },
+  {
+   "id": "glm-pack",
+   "feature": "The maya binary's GLM-5.3-Flash pack and its GLM-only switches",
+   "covers": [
+    "flag:maya/--glm-pack"
+   ],
+   "status": "n/a: another model (GLM-5.3-Flash)"
+  },
+  {
+   "id": "model-info",
+   "feature": "Describe the model and the pack without running it (ds4 --pack-info)",
+   "covers": [
+    "flag:--pack-info"
+   ],
+   "status": "partial: --info prints what the loader sees and exits (q4_main.cpp); the loader is tested (tests/qwen4moe/test_gguf.cpp, tests/qwen4moe/test_model.cpp) but no test runs --info itself, and the expert profile that --pack-info also shows is the expert-profile row (3A)",
+   "qwen4moe": [
+    "--info"
+   ],
+   "test": [
+    "tests/qwen4moe/test_model.cpp",
+    "tests/qwen4moe/test_gguf.cpp"
+   ],
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9)"
+  },
+  {
+   "id": "version-help",
+   "feature": "--version and --help",
+   "covers": [
+    "flag:--version",
+    "flag:--help"
+   ],
+   "status": "done",
+   "qwen4moe": [
+    "--version",
+    "--help"
+   ],
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI (ubuntu-latest) and Sun (CPU, x86-64)",
+   "test": [
+    "serve/test_qwen4moe_contract.py"
+   ],
+   "note": "--version prints `maya-qwen4moe <version>`, --help the usage, each exit code 0 (q4_main.cpp); serve/test_qwen4moe_contract.py's test_29 runs them"
+  },
+  {
+   "id": "standalone-run",
+   "feature": "A run without the server: a prompt from the command line or a file (--ids, --tokens, --prompt-ids ...), N tokens written, the sampler set by flags",
+   "covers": [
+    "flag:--ids",
+    "flag:--tokens",
+    "flag:--tokens-file",
+    "flag:--prompt",
+    "flag:--prompt-ids",
+    "flag:--tokenize-bin",
+    "flag:--n",
+    "flag:--n-predict",
+    "flag:--gen",
+    "flag:--max-new",
+    "flag:--print-text",
+    "flag:--no-stop",
+    "flag:--greedy",
+    "flag:--temperature",
+    "flag:--temp",
+    "flag:--top-k",
+    "flag:--top-p",
+    "flag:--seed",
+    "flag:--window",
+    "flag:--batch",
+    "flag:maya/--logits-stride",
+    "flag:--last"
+   ],
+   "status": "partial: a one-shot greedy run without the server is built - --ids / --prompt-ids / --tokens, -n / --n-predict, --dump-logits, --repeatable (src/qwen4moe/q4_modes.cpp, q4::run_ids) - and tested through it (tests/qwen4moe/test_serve.cpp test_modes); the other engines' command-line sampler (--temperature, --top-k, --greedy, --seed), --print-text, --no-stop and a text prompt (--prompt) are not, no test runs the binary with --ids, and no plan item names such a run: the owner decides the rest",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9)",
+   "qwen4moe": [
+    "--ids",
+    "--prompt-ids",
+    "--tokens",
+    "--n-predict",
+    "--dump-logits"
+   ],
+   "test": [
+    "tests/qwen4moe/test_serve.cpp"
+   ]
+  },
+  {
+   "id": "max-context",
+   "feature": "The positions one conversation holds (--max-context, also --ctx); INFO context / ctx",
+   "covers": [
+    "flag:--max-context",
+    "flag:--ctx",
+    "key:context",
+    "key:ctx"
+   ],
+   "status": "done",
+   "qwen4moe": [
+    "--max-context",
+    "--ctx",
+    "key:context"
+   ],
+   "test": [
+    "tests/qwen4moe/test_serve.cpp",
+    "serve/test_qwen4moe_contract.py"
+   ],
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9)",
+   "note": "the server rewrites --max-context on a context change and the later flag wins (PROTOCOL.md 1.1); READY's context and INFO context are checked through serve_options (tests/qwen4moe/test_serve.cpp), --max-context is run by the opt-in contract test and --ctx is the same branch, run by no test"
+  },
+  {
+   "id": "end-ids",
+   "feature": "The end ids: --eos replaces the set, INFO eos lists it, the answer ends at one",
+   "covers": [
+    "flag:--eos",
+    "flag:maya/--eos-ids",
+    "flag:maya/--stop-eos"
+   ],
+   "status": "done",
+   "qwen4moe": [
+    "--eos",
+    "key:eos"
+   ],
+   "test": [
+    "tests/qwen4moe/test_serve.cpp",
+    "serve/test_qwen4moe_contract.py"
+   ],
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI only (ubuntu-latest, CPU, tiny GGUFs); no test PC yet (Step 9)",
+   "note": "CI checks the end set and INFO eos through serve_options (test_serve.cpp); --eos itself is run only by the opt-in contract test"
+  },
+  {
+   "id": "ik2-path-info",
+   "feature": "ik2's INFO path= key",
+   "covers": [
+    "key:path"
+   ],
+   "status": "open: ik2 sends INFO path=; neither the plan nor PROTOCOL.md section 2 names it. The owner decides whether maya-qwen4moe sends one"
+  },
+  {
+   "id": "stop-ids",
+   "feature": "More stop tokens than the end set: GLM's role tokens (MAYA_GLM_ROLE_STOP); for Qwen4 the FIM pad, repo and file-separator ids",
+   "covers": [
+    "setting:MAYA_GLM_ROLE_STOP"
+   ],
+   "status": "done",
+   "qwen4moe": [
+    "gen:stop_ids",
+    "key:eos"
+   ],
+   "test": [
+    "tests/qwen4moe/test_serve.cpp",
+    "serve/test_qwen4moe_think_budget.py"
+   ],
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9)",
+   "note": "GEN stop_ids is parsed and honoured and INFO eos lists the end set (tests/qwen4moe/test_serve.cpp); the server takes eos_ids from INFO eos and joins the FIM pad, repo and file-separator ids to the stop ids (serve/qwen4moe_chat.py stop_sets, serve/test_qwen4moe_think_budget.py). GLM's role tokens are GLM's own setting"
+  },
+  {
+   "id": "engine-name-info",
+   "feature": "INFO model=: the model's name sent by the engine",
+   "covers": [
+    "key:model"
+   ],
+   "status": "n/a: an INFO model= replaces the server's own model name (PROTOCOL.md section 2); maya-qwen4moe does not send the server's names"
+  },
+  {
+   "id": "kv-format",
+   "feature": "The KV cache format: FP16 / Q8 / FP8 / Q4, rotation, separate K and V formats, auto (--kv, --kv-cache, --kv-rot); INFO kv",
+   "covers": [
+    "flag:--kv",
+    "flag:--kv-cache",
+    "flag:--kv-rot",
+    "flag:--kv-rotate",
+    "key:kv",
+    "setting:MAYA_GLM_KV_INT8",
+    "setting:IK2_KV"
+   ],
+   "status": "partial: --kv f16|q8 is accepted and reported (INFO kv, tests/qwen4moe/test_serve.cpp); the CPU reference keeps F32 K/V. The formats themselves (FP16, Q8, FP8, Q4 with rotation, k8v4) and --kv auto need the GPU kernels: GPU backend (G12), 3A (KV and context), 4.1-4.5",
+   "qwen4moe": [
+    "--kv",
+    "key:kv"
+   ],
+   "test": [
+    "tests/qwen4moe/test_serve.cpp"
+   ],
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9)"
+  },
+  {
+   "id": "kv-streaming",
+   "feature": "KV streaming for long contexts: a window of the K/V in VRAM, the rest in pinned RAM (--kv-streaming, --kv-resident); INFO kv_resident, kv_streaming, kv_host_gb",
+   "covers": [
+    "flag:--kv-streaming",
+    "flag:--kv-resident",
+    "key:kv_resident",
+    "key:kv_streaming",
+    "key:kv_host_gb",
+    "setting:HY4_KV_MORE",
+    "setting:HY4_KV_GROW"
+   ],
+   "status": "planned: GPU backend (G12), 3A (KV streaming for long context); --kv-streaming and --kv-resident are accepted and ignored on the CPU path (q4_main.cpp)",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "-"
+  },
+  {
+   "id": "kv-spill",
+   "feature": "The K/V spilled to disk (--kv-spill, --kv-spill-dir)",
+   "covers": [
+    "flag:--kv-spill",
+    "flag:--kv-spill-dir",
+    "setting:HY4_KV_SPILL_*"
+   ],
+   "status": "planned: GPU backend (G12), 3A (KV spill to disk)",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "-"
+  },
+  {
+   "id": "kv-usage",
+   "feature": "The KV cache's size and use per request on STAT / DONE (kv_gb, kv_cap, kv_used)",
+   "covers": [
+    "key:kv_gb",
+    "key:kv_cap",
+    "key:kv_used"
+   ],
+   "status": "partial: STAT kv_used and kv_cap are sent, INFO kv_cap too, and tested (tests/qwen4moe/test_serve.cpp test_watchdog); the server's kv_gb and kv_ctx come from the GPU VRAM log line (PROTOCOL.md 9.3): GPU backend (G12)",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9)",
+   "qwen4moe": [
+    "code:src/qwen4moe/q4_serve.cpp:kv_used=",
+    "key:kv_cap"
+   ],
+   "test": [
+    "tests/qwen4moe/test_serve.cpp"
+   ]
+  },
+  {
+   "id": "checkpoints",
+   "feature": "Conversation checkpoints of the state, kept with the KV: N kept (--prompt-cache), one every M prompt tokens, one every K written tokens, a root one, the turn token (--turn-token); hy4 --snap-every",
+   "covers": [
+    "flag:--prompt-cache",
+    "flag:--prompt-cache-every",
+    "flag:--decode-cache-every",
+    "flag:--prompt-cache-root",
+    "flag:--turn-token",
+    "flag:--snap-every",
+    "setting:MAYA_GLM_CKPTS",
+    "setting:MAYA_GLM_MULTI_CKPTS",
+    "setting:MAYA_GLM_SNAP_GEN"
+   ],
+   "status": "done",
+   "qwen4moe": [
+    "--prompt-cache",
+    "env:MAYA_Q4_SNAPSHOTS",
+    "env:MAYA_Q4_SNAPSHOT_EVERY",
+    "env:MAYA_Q4_SNAPSHOT_WRITTEN"
+   ],
+   "test": [
+    "tests/qwen4moe/test_convo.cpp",
+    "tests/qwen4moe/test_serve.cpp"
+   ],
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9)",
+   "note": "the knobs are --prompt-cache N and MAYA_Q4_SNAPSHOTS / _MIB / _EVERY / _WRITTEN (q4_main.cpp), not the other engines' flag spellings; the root point and the turn token come from the model (q4_convo.h turn_id) rather than --turn-token"
+  },
+  {
+   "id": "prefix-reuse",
+   "feature": "Prefix reuse between requests: the positions a prompt shares with the conversation's cache are not read again (DONE reused); maya's switch that turns reuse off so that every prompt is read from token 0 (MAYA_GLM_NO_REUSE)",
+   "covers": [
+    "setting:MAYA_GLM_NO_REUSE"
+   ],
+   "status": "partial: prefix reuse is built and reported (DONE reused; tests/qwen4moe/test_serve.cpp test_cache and the contract test) on the restore points of tests/qwen4moe/test_convo.cpp; a switch that turns reuse off for a cold measurement (GEN cold=1) is not built: 3A (Checks and measurements)",
+   "qwen4moe": [
+    "code:src/qwen4moe/q4_serve.cpp:reused"
+   ],
+   "test": [
+    "tests/qwen4moe/test_serve.cpp",
+    "serve/test_qwen4moe_contract.py"
+   ],
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9)",
+   "note": "PROTOCOL.md 7.2: exact reuse of the recurrent state through restore points"
+  },
+  {
+   "id": "kept-conversations",
+   "feature": "Kept conversations: an agent's parent and workers on one model, PAUSE keep, kept on disk at QUIT (size-capped, model-keyed), new conversations behind the same system prompt (prefix keep)",
+   "covers": [
+    "flag:--restore-dir",
+    "flag:--restore-dir-max-mb",
+    "key:slot_disk",
+    "key:slot_ram",
+    "key:slot_ram_bytes",
+    "key:slot_ram_cap",
+    "setting:MAYA_DS4_SLOT_*",
+    "setting:MAYA_DS4_KEEP_THINKING",
+    "setting:MAYA_DS4_PREFIX_*",
+    "setting:MAYA_HY4_SLOT_*",
+    "setting:MAYA_GLM_SLOT*",
+    "setting:MAYA_GLM_KEEP_CANCELLED",
+    "setting:MAYA_GLM_PROMPT_CACHE_DIR",
+    "setting:MAYA_GLM_SLOTS",
+    "setting:MAYA_GLM_PREFIX_CUT",
+    "setting:IK2_SESSION_CACHE_GB",
+    "setting:IK2_PFX*"
+   ],
+   "status": "partial: PAUSE keep, conversations set aside in RAM (a count and byte cap, the least recently used given up first) and on disk (a model-keyed file, written at QUIT and read at the next start, a damaged one skipped), and a worker forked from the parent's shared system prompt are built and tested (tests/qwen4moe/test_convo.cpp test_kept / test_pause_keep / test_file); the other engines' knob names (--restore-dir, --restore-dir-max-mb, INFO slot_ram / slot_disk / slot_ram_cap) are not taken - MAYA_Q4_SLOT_KEEP / _CAP / _MIN / _MIB / _FILE / _FILE_MIB are (q4_main.cpp)",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9)",
+   "qwen4moe": [
+    "env:MAYA_Q4_SLOT_KEEP",
+    "env:MAYA_Q4_SLOT_FILE",
+    "--prompt-cache"
+   ],
+   "test": [
+    "tests/qwen4moe/test_convo.cpp",
+    "tests/qwen4moe/test_serve.cpp"
+   ]
+  },
+  {
+   "id": "restore-points",
+   "feature": "Restore points inside a prompt and the restore positions the server sends (marks, tail, shared)",
+   "covers": [
+    "gen:marks",
+    "gen:tail",
+    "gen:shared",
+    "setting:MAYA_DS4_RESTORE_*",
+    "setting:MAYA_DS4_MARKS_INSIDE"
+   ],
+   "status": "done",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9)",
+   "qwen4moe": [
+    "gen:marks",
+    "gen:tail",
+    "gen:shared"
+   ],
+   "test": [
+    "tests/qwen4moe/test_convo.cpp",
+    "tests/qwen4moe/test_serve.cpp",
+    "serve/test_qwen4moe_shared.py"
+   ],
+   "note": "GEN marks= / tail= / shared= are parsed (q4_serve.cpp) and planned into restore points (q4_convo.cpp); the server derives them with qwen4moe_chat.Turns (serve/test_qwen4moe_shared.py)"
+  },
+  {
+   "id": "prefill-chunk",
+   "feature": "Chunked prefill: prompt tokens per step (--prefill-chunk, --chunk), a PP progress line each, STOP looked at between chunks",
+   "covers": [
+    "flag:--prefill-chunk",
+    "flag:--chunk",
+    "setting:MAYA_GLM_PREFILL_CHUNK"
+   ],
+   "status": "done",
+   "qwen4moe": [
+    "--prefill-chunk",
+    "--prefill"
+   ],
+   "test": [
+    "tests/qwen4moe/test_serve.cpp",
+    "serve/test_qwen4moe_contract.py"
+   ],
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9)",
+   "note": "chunked prefill and its one PP line per chunk are checked through serve_options (tests/qwen4moe/test_serve.cpp); the flags are run only by the opt-in contract test (--prefill-chunk 16, --prefill auto)"
+  },
+  {
+   "id": "prefill-gemm",
+   "feature": "The prompt's GEMM backend and its tuning (mm3 --prefill-gemm blas|hipblaslt|auto, --prefill-tune; ling --prefill-block)",
+   "covers": [
+    "flag:--prefill-gemm",
+    "flag:--prefill-tune",
+    "flag:--no-prefill-tune",
+    "flag:--prefill-block"
+   ],
+   "status": "planned: GPU backend (G12), 4.1 (our own quantised GEMM / GEMM kernels for the prompt) and 3B (HIP with hipBLASLt, optional)",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "-"
+  },
+  {
+   "id": "prefill-lend",
+   "feature": "The prompt path borrows expert-pool room (--prefill auto, MAYA_PREFILL_LEND_PCT); INFO prefill_batched",
+   "covers": [
+    "flag:--prefill",
+    "flag:maya/--no-prefill-borrow",
+    "key:prefill_batched",
+    "setting:MAYA_PREFILL_LEND_PCT",
+    "setting:MAYA_GLM_LEND_PARK_LRU",
+    "setting:DS4_LENT_RAM_GB",
+    "setting:DS4_CHECK_LEND"
+   ],
+   "status": "planned: GPU backend (G12), 3A (The prompt path borrows expert-pool room); --prefill here is the chunk size (row prefill-chunk), not GLM's room borrowing",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "-"
+  },
+  {
+   "id": "calibration",
+   "feature": "Calibration: the PCIe/CPU split, CPU threads, the draft floor, drafting on/off and the prompt chunk measured per PC and kept in the cal-file; maya.py --calibrate and --speed-calibration per family",
+   "covers": [
+    "flag:--cal-file",
+    "flag:--recalibrate",
+    "flag:--calibrate-prefill",
+    "flag:--calibrate-decode",
+    "setting:MAYA_GLM_CPU_CAL",
+    "branch:maya.py:calibrate_config",
+    "branch:maya.py:needs_speed_calibration",
+    "branch:maya.py:needs_prefill_calibration",
+    "branch:maya.py:speed_calibration",
+    "branch:maya.py:speed_calibration_ds4"
+   ],
+   "status": "planned: 3A (Calibration: tools/calibrate_qwen4moe.py, without a restart) and 3B (maya.py: calibration reset, --calibrate and --speed-calibration); --cal-file holds today only the --drafting auto record (each choice measured on --draft-ids requests, PROTOCOL.md 8); nothing else is measured",
+   "qwen4moe": [
+    "--cal-file"
+   ]
+  },
+  {
+   "id": "experts-info",
+   "feature": "The expert tiers on INFO: experts, expert_slots (the GPUs'), ram_slots",
+   "covers": [
+    "key:experts",
+    "key:expert_slots",
+    "key:ram_slots"
+   ],
+   "status": "done",
+   "qwen4moe": [
+    "key:experts",
+    "key:expert_slots",
+    "key:ram_slots"
+   ],
+   "test": [
+    "tests/qwen4moe/test_serve.cpp"
+   ],
+   "cuda": "CPU reference only; CUDA: 4.1-4.6",
+   "hip": "CPU reference only; HIP: 4.1-4.6",
+   "sycl": "CPU reference only; SYCL: 4.7",
+   "os": "Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI only (ubuntu-latest, CPU, tiny GGUFs); no test PC yet (Step 9)",
+   "note": "the CPU path holds every expert in RAM: expert_slots=0 ram_slots=experts"
+  },
+  {
+   "id": "expert-vram-tier",
+   "feature": "Experts in VRAM: how many or what share (--vram-experts, --expert-vram-gib, --expert-cache, --cache-gb, --resident-cap, --staging), placement modes (ling --offload, --mix-k-gpu), the GPU fetch; INFO vram_slots, experts_vram, expert_cache_mib",
+   "covers": [
+    "flag:--vram-experts",
+    "flag:--expert-vram-gib",
+    "flag:--expert-cache",
+    "flag:--no-expert-cache",
+    "flag:--expert-cache-per-layer",
+    "flag:--cache-gb",
+    "flag:--resident-cap",
+    "flag:--staging",
+    "flag:--offload",
+    "flag:--mix-k-gpu",
+    "flag:--gpu-fetch",
+    "key:vram_slots",
+    "key:experts_vram",
+    "key:expert_cache_mib",
+    "setting:HY4_FETCH",
+    "setting:IK2_VRAM_GB",
+    "setting:IK2_TIER_ORDER"
+   ],
+   "status": "planned: GPU backend (G12), 3A (Experts in three tiers, VRAM / RAM / SSD, with a hot cache); --expert-cache is accepted and ignored on the CPU path",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "-"
+  },
+  {
+   "id": "expert-ram-tier",
+   "feature": "The RAM tier: pinned RAM for experts and its caps (--pin-ram-gib, --ram-cap-gib, GLM's --glm-ram-resident / --glm-ram-slack), RAM residency",
+   "covers": [
+    "flag:--pin-ram-gib",
+    "flag:--ram-cap-gib",
+    "flag:maya/--glm-ram-resident",
+    "flag:maya/--glm-ram-slack",
+    "flag:mm3/--no-pin-pool",
+    "key:ram_experts",
+    "setting:MAYA_GLM_RAM_*",
+    "setting:MAYA_GLM_PIN_ROOM_MB",
+    "setting:MAYA_EXPERT_RAM_GB",
+    "setting:DS4_RAM_MARGIN_GB",
+    "setting:DS4_REQUIRE_ALL_RAM",
+    "setting:MAYA_DS4_PIN_*",
+    "setting:HY4_RAM_HEADROOM_GB",
+    "setting:IK2_PIN_CAP_GB",
+    "setting:IK2_HEADROOM_MB"
+   ],
+   "status": "planned: GPU backend (G12), 3A (RAM-tier caps --pin-ram-gib, --ram-cap-gib, --expert-vram-gib); the CPU path holds every expert in RAM (INFO ram_slots=experts)",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "-"
+  },
+  {
+   "id": "expert-in-place",
+   "feature": "Experts read in place from the mmap'd GGUF (--mmap-experts on|off|auto, maya's --experts-from-gguf, --resident-cpu-experts)",
+   "covers": [
+    "flag:--mmap-experts",
+    "flag:maya/--experts-from-gguf",
+    "flag:maya/--resident-cpu-experts",
+    "setting:MAYA_DS4_INPLACE_TRIM_*"
+   ],
+   "status": "partial: every weight, the experts included, is read in place from the GGUF's mapping on the CPU path (src/qwen4moe/q4_gguf.h mapped_file; tests/qwen4moe/test_gguf.cpp, test_files.cpp); --mmap-experts on|off|auto and the choice of what stays resident belong to the expert tiers: GPU backend (G12), 3A",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9)",
+   "qwen4moe": [
+    "file:src/qwen4moe/q4_gguf.h"
+   ],
+   "test": [
+    "tests/qwen4moe/test_gguf.cpp",
+    "tests/qwen4moe/test_files.cpp"
+   ]
+  },
+  {
+   "id": "ssd-cache",
+   "feature": "An SSD cache in RAM for the experts read from the SSD, LRU or LFU (--ssd-cache, --ssd-policy); its hit / miss counts",
+   "covers": [
+    "flag:--ssd-cache",
+    "flag:--ssd-policy",
+    "key:store_hit",
+    "key:store_miss",
+    "key:store_wait_ms",
+    "setting:DS4_STORE_*",
+    "setting:MAYA_DS4_AHEAD_EXL3"
+   ],
+   "status": "planned: GPU backend (G12), 3A (an SSD cache in RAM with LRU or LFU)",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "-"
+  },
+  {
+   "id": "direct-io",
+   "feature": "Reading experts from the SSD: direct (unbuffered) reads (ling --direct), the reads in flight",
+   "covers": [
+    "flag:--direct",
+    "flag:--no-direct",
+    "setting:DS4_COPY_DIRECT",
+    "setting:DS4_COPY_DROP_CACHE",
+    "setting:MAYA_GLM_DROP_CACHE",
+    "setting:MAYA_DS4_LOAD_DROP_CACHE",
+    "setting:MAYA_EXPERT_STAGERS",
+    "setting:MAYA_GLM_DISK_READERS"
+   ],
+   "status": "planned: GPU backend (G12), 3A (direct I/O)",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "-"
+  },
+  {
+   "id": "expert-hot-cache",
+   "feature": "The hot cache: experts promoted into VRAM as routing shows them hot, swaps between tiers (--adapt-every, --adapt-swaps, mm3 --no-promote / --promote-lag, ling --no-promo)",
+   "covers": [
+    "flag:--adapt-every",
+    "flag:--adapt-swaps",
+    "flag:--no-promote",
+    "flag:--promote-lag",
+    "flag:--no-promo",
+    "setting:MM3_PROMOTE",
+    "setting:MAYA_GLM_PROMOTE*",
+    "setting:promote_min",
+    "setting:MAYA_GLM_VRAM_EVICT",
+    "setting:vram_evict",
+    "setting:HY4_HOT",
+    "setting:IK2_HOT",
+    "setting:IK2_HOT_POOL",
+    "setting:MAYA_DS4_COPY_SWAP*",
+    "setting:IK2_RECENT*",
+    "setting:DS4_RECENT",
+    "setting:MAYA_DS4_RECENT_FIT"
+   ],
+   "status": "planned: GPU backend (G12), 3A (a hot cache)",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "-"
+  },
+  {
+   "id": "expert-profile",
+   "feature": "The expert profile: the hot seed loaded at the start, saved as it learns (--expert-profile-save[-every]) and made from a corpus (--profile-run / --profile-out)",
+   "covers": [
+    "flag:--expert-profile",
+    "flag:--expert-profile-save",
+    "flag:--expert-profile-save-every",
+    "flag:--profile",
+    "flag:--profile-out",
+    "flag:--profile-run",
+    "flag:--profile-readonly",
+    "flag:--no-profile",
+    "setting:MAYA_GLM_PROFILE_WEIGHT",
+    "setting:MAYA_GLM_USAGE",
+    "setting:IK2_WARM",
+    "branch:maya.py:add_profile"
+   ],
+   "status": "planned: GPU backend (G12), 3A (an expert profile / hot seed; data/expert-profile-qwen4moe.bin from --profile-run / --profile-out, Step 9 row k); --profile is accepted and ignored on the CPU path",
+   "qwen4moe": [
+    "--profile"
+   ],
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "-"
+  },
+  {
+   "id": "expert-tier-stats",
+   "feature": "The expert tiers per request on STAT and DONE: VRAM hits, RAM fetches, disk reads, promotions, the tiers' use (vram_hit ram_fetch disk promo vram_used ram_used ram_gb vram_gb ...)",
+   "covers": [
+    "key:vram_hit",
+    "key:ram_fetch",
+    "key:disk",
+    "key:disk_gb",
+    "key:disk_mb",
+    "key:promo",
+    "key:vram_used",
+    "key:ram_used",
+    "key:ram_gb",
+    "key:vram_gb",
+    "key:ram",
+    "key:ssd_gb",
+    "key:ssd_slots",
+    "key:ahead_hit",
+    "key:ahead_pf"
+   ],
+   "status": "partial: DONE's fields 9 and 10 carry the expert-cache hits and lookups and are tested (tests/qwen4moe/test_serve.cpp); STAT's vram_hit, ram_fetch, disk, promo, vram_used and ram_used come with the expert tiers: GPU backend (G12), 3A",
+   "note": "PROTOCOL.md 10.3 lists the STAT tier keys",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9)",
+   "qwen4moe": [
+    "code:src/qwen4moe/q4_serve.cpp:expert_hits"
+   ],
+   "test": [
+    "tests/qwen4moe/test_serve.cpp"
+   ]
+  },
+  {
+   "id": "expert-skip",
+   "feature": "Skipping light experts that the SSD or a miss would read (experimental), tuned per request (GEN miss_skip_w, miss_skip_from)",
+   "covers": [
+    "key:skip_on",
+    "key:skipped",
+    "setting:MAYA_DS4_DISK_SKIP_*",
+    "setting:MAYA_DS4_RAM_SKIP_W",
+    "setting:MAYA_DS4_RESIDENT_TOPK",
+    "setting:MAYA_GLM_DISK_SKIP_W",
+    "setting:MAYA_GLM_MISS_SKIP_W",
+    "setting:MAYA_GLM_RESIDENT_TOPK",
+    "setting:MAYA_GLM_RESIDENT_SKIP",
+    "setting:MAYA_GLM_SKIP_EMPTY"
+   ],
+   "status": "planned: GPU backend (G12), 3A (GEN keys: the per-request tuning keys miss_skip_w, miss_skip_from)",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "-"
+  },
+  {
+   "id": "experts-top-n",
+   "feature": "Fewer routed experts than the model's (ds4 --experts N: the router's top N, lossy; mm3's debugging MM3_TOPK)",
+   "covers": [
+    "flag:ds4/--experts",
+    "setting:MM3_TOPK"
+   ],
+   "status": "open: a lossy speed switch of maya-ds4 (a debugging one in maya-mm3); the plan does not say whether maya-qwen4moe offers one"
+  },
+  {
+   "id": "expert-split-gpus",
+   "feature": "Experts split across GPUs (maya --expert-cache-device1..3, its placement; ik2 --gpus N); INFO gpus",
+   "covers": [
+    "flag:--expert-cache-device1",
+    "flag:--expert-cache-device2",
+    "flag:--expert-cache-device3",
+    "flag:--expert-cache-remote-placement",
+    "key:gpus"
+   ],
+   "status": "planned: GPU backend (G12), 3A (Multi-GPU: experts split across GPUs, as maya-ik2 does with --gpus N)",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "-"
+  },
+  {
+   "id": "pcie-cpu-split",
+   "feature": "The PCIe/CPU split: the share of a missed expert's work the CPU takes, reported (INFO pcie_frac, pcie_share, cpu_experts) and tunable per request",
+   "covers": [
+    "flag:--pcie-frac",
+    "flag:--pcie-mode",
+    "key:pcie",
+    "key:pcie_frac",
+    "key:pcie_share",
+    "key:cpu_experts",
+    "key:cpu_threads_max",
+    "setting:MAYA_GLM_PCIE_SHARE",
+    "setting:MAYA_GLM_CPU_SPLIT",
+    "setting:MAYA_GLM_LANE_STEPS",
+    "setting:MAYA_GLM_CPU_RETIME",
+    "setting:MAYA_GLM_PREFILL_CPU",
+    "setting:MAYA_GLM_PREFILL_CPU_GATE",
+    "setting:MAYA_GLM_PREFILL_CPU_BASE",
+    "setting:cpu_split",
+    "setting:pcie_frac_head",
+    "setting:MAYA_DS4_CPU_SPLIT_COLS"
+   ],
+   "status": "planned: GPU backend (G12), 3A (The PCIe/CPU split reported, INFO pcie_frac, and tunable per request)",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "-"
+  },
+  {
+   "id": "cpu-threads",
+   "feature": "The CPU threads the engine computes with (--cpu-threads); INFO cpu_threads",
+   "covers": [
+    "flag:--cpu-threads",
+    "key:cpu_threads"
+   ],
+   "status": "done",
+   "qwen4moe": [
+    "--cpu-threads",
+    "key:cpu_threads"
+   ],
+   "test": [
+    "tests/qwen4moe/test_serve.cpp",
+    "tests/qwen4moe/test_ref.cpp"
+   ],
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9)",
+   "note": "the thread count reaches the CPU path from the options and INFO cpu_threads is checked (tests/qwen4moe/test_serve.cpp), the same logits at any thread count by tests/qwen4moe/test_ref.cpp; --cpu-threads itself is run by no test"
+  },
+  {
+   "id": "cpu-lane",
+   "feature": "The CPU expert lane: experts the GPUs do not hold computed on the CPU by the engine's own threads (ds4 --threads on|off, ik2 --threads N, maya's pool); its timings",
+   "covers": [
+    "flag:--threads",
+    "flag:maya/--pool-workers",
+    "flag:maya/--no-host-worker",
+    "flag:maya/--no-pool",
+    "key:cpu",
+    "key:cpu_n",
+    "key:lane",
+    "key:pool_workers",
+    "setting:MAYA_DS4_CPU_LANE",
+    "setting:MAYA_DS4_CPU_LANE_CPUS",
+    "setting:MAYA_DS4_CPU_PREPARE_ROWS",
+    "setting:MAYA_DS4_LANE_SPIN_US",
+    "setting:MAYA_DS4_CPU_W16",
+    "setting:MAYA_GLM_CPU_LANE*",
+    "setting:MAYA_GLM_LANE_CPUS*",
+    "setting:MAYA_GLM_POOL_CPUS",
+    "setting:MAYA_GLM_CPU_PIN",
+    "setting:MAYA_GLM_CPU_PIN_1S",
+    "setting:MAYA_GLM_CPU_SHARED",
+    "setting:MAYA_GLM_CPU_CONCURRENT",
+    "setting:HY4_LANE_*",
+    "setting:IK2_LANE",
+    "setting:IK2_LANE_ROWS",
+    "setting:IK2_LANE_TUNE",
+    "setting:IK2_LANE_WAIT",
+    "setting:IK2_CPU",
+    "setting:MAYA_EXL3_AVX2_SHUF",
+    "setting:MAYA_EXL3_NO_VBMI2"
+   ],
+   "status": "partial: the engine's own CPU compute lane is built (AVX2 / AVX-512 / portable under src/qwen4moe/cpu/, docs/qwen4moe/CPU_LANE.md) and every lane gives the generic lane's bits and q4_ref's, per weight type, for vec_dot, matvec, matmul and the MoE FFN (tests/qwen4moe/test_cpu_lane.cpp, ctest's q4_test_cpu_lane_<type> and its --override runs); experts the GPUs do not hold, computed by the CPU while the GPU runs the rest, and its timings are GPU backend (G12), 3A",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9)",
+   "qwen4moe": [
+    "file:src/qwen4moe/q4_backend_cpu.cpp"
+   ],
+   "test": [
+    "tests/qwen4moe/test_cpu_lane.cpp"
+   ]
+  },
+  {
+   "id": "numa",
+   "feature": "NUMA placement of the CPU lane and its memory",
+   "covers": [
+    "setting:MAYA_GLM_NUMA",
+    "setting:MAYA_GLM_ROW_HALVES",
+    "setting:DS4_COPY_NUMA",
+    "setting:IK2_LANE_NUMA"
+   ],
+   "status": "partial: the OS layer reads the host's NUMA nodes, CPU groups and affinity and is tested (tests/qwen4moe/test_os.cpp test_numa / test_groups / test_affinity); nothing places the CPU lane or its memory yet - the layer is not linked into the engine: GPU backend (G12), 3A (NUMA placement)",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9)",
+   "qwen4moe": [
+    "file:src/qwen4moe/q4_os.h"
+   ],
+   "test": [
+    "tests/qwen4moe/test_os.cpp"
+   ]
+  },
+  {
+   "id": "repeatable",
+   "feature": "Repeatable greedy across requests and starts: lane parity (--lane-parity, --repeatable)",
+   "covers": [
+    "flag:--lane-parity",
+    "flag:--repeatable",
+    "setting:MAYA_DS4_LANE_PARITY",
+    "setting:MAYA_DS4_LANE_PARITY_SCALAR",
+    "setting:DS4_LANE_PARITY_DEBUG",
+    "setting:MAYA_GLM_SAME_ANSWERS"
+   ],
+   "status": "partial: --repeatable is accepted (q4_main.cpp says the CPU backend has one canonical path) and every CPU lane gives the same bits (tests/qwen4moe/test_cpu_lane.cpp, tests/qwen4moe/test_ref.cpp); lane parity between the CPU and the GPU lanes (--lane-parity) is GPU backend (G12), 3A",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9)",
+   "qwen4moe": [
+    "--repeatable"
+   ],
+   "test": [
+    "tests/qwen4moe/test_cpu_lane.cpp",
+    "tests/qwen4moe/test_ref.cpp"
+   ]
+  },
+  {
+   "id": "vram-reserve",
+   "feature": "VRAM kept free beside the engine (--reserve-gb, --reserve-mib, --vram-reserve-mib, --vram-reserve-later-mib); maya.py's set_vram_reserve",
+   "covers": [
+    "flag:--reserve-gb",
+    "flag:--reserve-mib",
+    "flag:--vram-reserve-mib",
+    "flag:--vram-reserve-later-mib",
+    "branch:maya.py:set_vram_reserve"
+   ],
+   "status": "planned: GPU backend (G12), 3A (VRAM reserve --reserve-gb, set by hand) and 3B (set_vram_reserve); --reserve-gb is accepted and ignored on the CPU path, and maya.py's set_vram_reserve writes it",
+   "qwen4moe": [
+    "--reserve-gb"
+   ],
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "-"
+  },
+  {
+   "id": "late-reserve",
+   "feature": "The late reserve: the least free VRAM measured after the memory plan and kept per GPU (MAYA_VRAM_LATE_MB); INFO reserve_short, vram_free_mib",
+   "covers": [
+    "key:reserve_short",
+    "key:vram_free_mib",
+    "setting:MAYA_VRAM_LATE_MB"
+   ],
+   "status": "planned: GPU backend (G12), 3A (Late reserve, in our own code: INFO reserve_short)",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "-"
+  },
+  {
+   "id": "windows-commit",
+   "feature": "Windows: the pinned and commit caps reported (INFO gpu_commit_capped_gb, pagefile_hint_gb)",
+   "covers": [
+    "key:gpu_commit_capped_gb",
+    "key:pagefile_hint_gb"
+   ],
+   "status": "partial: the OS layer computes Windows' commit cap and page-file hint and is tested (tests/qwen4moe/test_os.cpp test_commit); the engine sends neither INFO gpu_commit_capped_gb nor pagefile_hint_gb yet (the layer is not linked into it): GPU backend (G12) and the Windows path, 3A",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9)",
+   "qwen4moe": [
+    "file:src/qwen4moe/q4_os.cpp"
+   ],
+   "test": [
+    "tests/qwen4moe/test_os.cpp"
+   ]
+  },
+  {
+   "id": "room-report",
+   "feature": "A room report: where the memory goes (hy4 --room-report; INFO room_*)",
+   "covers": [
+    "flag:--room-report",
+    "key:room_*",
+    "branch:maya.py:hy4_room_due"
+   ],
+   "status": "planned: GPU backend (G12), 3A (Windows: a room report, --room-report)",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "-"
+  },
+  {
+   "id": "unified-memory",
+   "feature": "Unified memory (integrated GPUs, Strix Halo, DGX Spark): one pool for experts and system",
+   "covers": [
+    "setting:MAYA_DS4_UMA_*",
+    "setting:MAYA_DS4_COPY_ALL"
+   ],
+   "status": "planned: GPU backend (G12), 3A (Unified memory, sized from MemAvailable)",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "-"
+  },
+  {
+   "id": "arena-mib",
+   "feature": "INFO arena_mib: the RAM pinned for the GPU, for the server's low-RAM warning",
+   "covers": [
+    "key:arena_mib"
+   ],
+   "status": "planned: GPU backend (G12), 3A (INFO arena_mib)",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "-"
+  },
+  {
+   "id": "ple-table",
+   "feature": "A large per-token table read lazily from the SSD / mmap with a row cache and read-ahead: Qwen4's PLE table (maya --ple-gguf, --ple-io, --ple-row-cache, --ple-inflight); ds4's and hy4's Engram tables are the same kind of table",
+   "covers": [
+    "flag:--ple-gguf",
+    "flag:--ple-io",
+    "flag:--ple-row-cache",
+    "flag:--ple-inflight",
+    "key:eg_*",
+    "key:engram_*",
+    "setting:DS4_ENGRAM_*",
+    "setting:DS4_EG_ZONE_KB",
+    "setting:MAYA_DS4_EG_RANDOM",
+    "setting:HY4_ENGRAM_*",
+    "setting:HY4_EG_RANDOM",
+    "setting:HY4_EG_WILLNEED",
+    "setting:HY4_EG_POPULATE",
+    "setting:HY4_EG_ASYNC"
+   ],
+   "status": "partial: the PLE (n-gram) table is read from the model's file set - the mapped GGUF, its own file found beside the model or one of its parts - and gives the same logits bit for bit (src/qwen4moe/q4_model.cpp, tests/qwen4moe/test_files.cpp find / good); a lazy row cache with read-ahead over the SSD (--ple-io, --ple-row-cache, --ple-inflight) is GPU backend (G12), 3A",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9)",
+   "qwen4moe": [
+    "file:src/qwen4moe/q4_model.cpp"
+   ],
+   "test": [
+    "tests/qwen4moe/test_files.cpp"
+   ]
+  },
+  {
+   "id": "ple-ab",
+   "feature": "maya's A/B arms and fault injection for its PLE reads",
+   "covers": [
+    "flag:--no-ple",
+    "flag:--ple-delay-us",
+    "flag:--ple-sync-submit",
+    "flag:--no-ple-prefetch"
+   ],
+   "status": "n/a: maya's debug switches (an A/B arm, a fault injection, an ablation)"
+  },
+  {
+   "id": "gpus",
+   "feature": "The GPUs the engine uses (--gpus, ling --device); maya.py's GPU choice per family",
+   "covers": [
+    "flag:--gpus",
+    "flag:--device",
+    "branch:maya.py:choose_gpus"
+   ],
+   "status": "planned: GPU backend (G12), 3A (Multi-GPU: qwen4moe's own --gpus takes the list the setup writes) and 3B; --gpus is accepted and ignored on the CPU path",
+   "qwen4moe": [
+    "--gpus"
+   ],
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "-"
+  },
+  {
+   "id": "layer-split",
+   "feature": "Layer split across GPUs (--layer-split auto|<first layers>), a split search, P2P token states; the server adds --layer-split for every family but ik2 and ling",
+   "covers": [
+    "flag:--layer-split",
+    "flag:maya/--split-device",
+    "setting:MAYA_GLM_SPLIT",
+    "setting:MAYA_GLM_SPLIT_CARDS",
+    "setting:MAYA_GLM_P2P",
+    "setting:MAYA_LINK_PICK",
+    "setting:MAYA_GLM_PARALLEL_LOAD",
+    "branch:serve/server.py:engine_args",
+    "branch:serve/server.py:main"
+   ],
+   "status": "planned: GPU backend (G12), 3A (Multi-GPU: layer split, the split search, P2P token states); --layer-split is accepted (the server may add it) and unused on the CPU backend",
+   "qwen4moe": [
+    "--layer-split"
+   ],
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "-"
+  },
+  {
+   "id": "tensor-parallel",
+   "feature": "Tensor parallel (--tp N) with a main GPU (--main-gpu)",
+   "covers": [
+    "flag:--tp",
+    "flag:--main-gpu",
+    "flag:--tp-chunk",
+    "flag:--tp-ffn-rows",
+    "setting:IK2_TP"
+   ],
+   "status": "planned: GPU backend (G12), 3A (Multi-GPU: tensor parallel --tp N with --main-gpu)",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "-"
+  },
+  {
+   "id": "expert-parallel",
+   "feature": "Expert-parallel prefill (ling --ep / --no-ep)",
+   "covers": [
+    "flag:--ep",
+    "flag:--no-ep",
+    "setting:IK2_EP",
+    "setting:IK2_EP_SPLIT"
+   ],
+   "status": "planned: GPU backend (G12), 3A (Multi-GPU: expert-parallel prefill --ep, as maya-ling)",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "-"
+  },
+  {
+   "id": "gpu-auto-sort",
+   "feature": "GPUs sorted by speed at the start (ling --auto-sort-gpus)",
+   "covers": [
+    "flag:--auto-sort-gpus",
+    "flag:--no-auto-sort-gpus"
+   ],
+   "status": "planned: GPU backend (G12), 3A (Multi-GPU: GPU auto-sort)",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "-"
+  },
+  {
+   "id": "mixed-vendors",
+   "feature": "Mixed AMD + NVIDIA GPUs (Linux): the HIP build with a CUDA twin, the plan of layers per GPU",
+   "covers": [
+    "flag:ds4/--mixed-plan",
+    "setting:\"mixed_gpus\"",
+    "setting:\"mixed_helper_experts\"",
+    "branch:maya.py:mixed_family",
+    "branch:maya.py:mixed_why_not",
+    "branch:maya.py:refresh_mixed_builds",
+    "branch:maya.py:set_mixed_gpus",
+    "branch:maya.py:link_calibration",
+    "branch:maya.py:needs_link_calibration",
+    "branch:serve/server.py:ds4_one_gpu_switch_note"
+   ],
+   "status": "planned: GPU backend (G12), 3A (Mixed vendors, AMD + NVIDIA, Linux only) and 3B (serve/mixed_gpus.py, mixed_builds); maya.py already names qwen4moe in mixed_family and refuses a mixed build while its two-GPU run is not in",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "-"
+  },
+  {
+   "id": "helper-gpu",
+   "feature": "A helper GPU for the experts VRAM leaves over (ds4 MAYA_DS4_HELPER*, GLM's expert helper); its INFO / STAT keys",
+   "covers": [
+    "key:helper",
+    "key:helper_*",
+    "setting:MAYA_DS4_HELPER*",
+    "setting:MAYA_DS4_FLOW_HELPER*",
+    "setting:MAYA_DS4_WARM_CAP_GB",
+    "setting:MAYA_GLM_EXPERT_HELPER",
+    "setting:MAYA_GLM_HELPER_*",
+    "setting:MAYA_GLM_LINK_MULTI"
+   ],
+   "status": "planned: GPU backend (G12), 3A (Mixed vendors: a helper GPU for the experts VRAM leaves over); D3 lets it follow the merge as \"not yet\" in docs/QWEN4.md",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "-"
+  },
+  {
+   "id": "part-server",
+   "feature": "A networked part server: layers served by another PC (ds4 --remote-part, --part-from, --part-serve)",
+   "covers": [
+    "flag:--remote-part",
+    "flag:--part-from",
+    "flag:--part-serve"
+   ],
+   "status": "planned: GPU backend (G12), 3A (Mixed vendors: a networked part server); D3 lets it follow the merge as \"not yet\"",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "-"
+  },
+  {
+   "id": "intel-sycl",
+   "feature": "Intel Arc (SYCL): the Level Zero runtime, allocations under the 4 GiB limit, the Intel gates and builds in maya.py",
+   "covers": [
+    "setting:MAYA_SYCL_MAX_ALLOC_MB",
+    "branch:maya.py:compile_engine_intel",
+    "branch:maya.py:intel_glm_asked",
+    "branch:maya.py:intel_glm_cfg",
+    "branch:maya.py:choose_intel_model",
+    "branch:maya.py:intel_runs"
+   ],
+   "status": "planned: GPU backend (G12), 3A (Intel SYCL), 4.7 (the SYCL builds) and 3B (maya.py, Intel)",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "-"
+  },
+  {
+   "id": "amd-hip-setup",
+   "feature": "The AMD setup with a ROCm older than 7",
+   "covers": [
+    "setting:MAYA_HIP_ALLOW_ROCM6"
+   ],
+   "status": "planned: GPU backend (G12), 3A (AMD HIP: Linux and Windows) and 3B (maya.py: backends, the setup)",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "-"
+  },
+  {
+   "id": "cuda-graphs",
+   "feature": "CUDA graphs for decode (ling --no-graph; STAT graphs, launches)",
+   "covers": [
+    "flag:ling/--no-graph",
+    "key:graphs",
+    "key:launches",
+    "setting:graphs",
+    "setting:MAYA_MM3_GRAPH",
+    "setting:IK2_GRAPH"
+   ],
+   "status": "planned: GPU backend (G12), 3A (CUDA graphs for decode)",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "-"
+  },
+  {
+   "id": "watchdog",
+   "feature": "A watchdog: a stalled step ends the request instead of hanging (INFO watchdog_s)",
+   "covers": [
+    "key:watchdog_s",
+    "setting:MAYA_WATCHDOG_S",
+    "setting:MAYA_DS4_WATCHDOG_S",
+    "setting:MAYA_GLM_STALL_S"
+   ],
+   "status": "done",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9)",
+   "qwen4moe": [
+    "key:watchdog_s"
+   ],
+   "test": [
+    "tests/qwen4moe/test_serve.cpp"
+   ],
+   "note": "a request that makes no progress for watchdog_s ends as a hang (q4_serve.cpp's watchdog thread); INFO watchdog_s and MAYA_Q4_WATCHDOG_S set it: tests/qwen4moe/test_serve.cpp test_watchdog"
+  },
+  {
+   "id": "drafting-mode",
+   "feature": "Drafting chosen at the start: --drafting auto|on|off (measured on the model's own request ids and kept in the cal-file); INFO spec, drafting, draft",
+   "covers": [
+    "flag:--drafting",
+    "key:spec",
+    "key:drafting",
+    "key:draft",
+    "branch:maya.py:keep_drafting",
+    "branch:maya.py:hy4_engine_drafting",
+    "branch:maya.py:hy4_both_drafters",
+    "branch:serve/server.py:speculation_modes"
+   ],
+   "status": "partial: --drafting auto|on|off|mtp|lookup|mtp+lookup is built (INFO spec, mtp, lookup; the stderr line drafting: <choice> - <why>); auto measures every choice on --draft-ids / MAYA_Q4_DRAFT_IDS and keeps the winner in the cal-file. The server does not send draft ids yet, so auto without them is off on the CPU reference: 3A (--drafting auto measured on Qwen4 request ids; PROTOCOL.md 8.1)",
+   "qwen4moe": [
+    "--drafting",
+    "--draft-ids",
+    "--cal-file",
+    "env:MAYA_Q4_DRAFT_IDS",
+    "key:spec"
+   ],
+   "test": [
+    "tests/qwen4moe/test_draft.cpp",
+    "tools/test_qwen4moe_hw_validate.py"
+   ],
+   "cuda": "CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6)",
+   "hip": "CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6)",
+   "sycl": "CPU reference only: the SYCL backend drafts nothing yet (backend::draft, 4.7)",
+   "os": "Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI only (ubuntu-latest, CPU, tiny GGUFs); the hardware harness's row f on a CPU; no test PC yet (Step 9)"
+  },
+  {
+   "id": "mtp-drafting",
+   "feature": "MTP speculative decoding with the model's own head, a verify window of N drafts in one pass (--mtp, --mtp-max-t, --mtp-window, --mtp-check); INFO mtp, mtp_max",
+   "covers": [
+    "flag:--mtp",
+    "flag:--mtp-check",
+    "flag:--mtp-max-t",
+    "flag:--mtp-window",
+    "key:mtp",
+    "key:mtp_max",
+    "setting:MAYA_GLM_MTP_*",
+    "setting:mtp_keep",
+    "setting:MAYA_GLM_MULTI_MTP*",
+    "setting:MAYA_GLM_SPEC_HEAD",
+    "setting:MAYA_GLM_SPEC_WIN",
+    "setting:HY4_MTP_*"
+   ],
+   "status": "partial: MTP drafting with the model's own block and a verify window (GEN spec, spec_mtp; INFO mtp; DONE / DP drafts), the same greedy tokens as without drafts (test_draft.cpp; the harness's row f, MTP on vs off); on the CPU reference only - the GPU backends: 3A (MTP speculative decoding) in 4.1-4.7; a --mtp-check mode comes with 3A's check modes",
+   "qwen4moe": [
+    "key:mtp",
+    "gen:spec_mtp",
+    "gen:spec"
+   ],
+   "test": [
+    "tests/qwen4moe/test_draft.cpp",
+    "tools/test_qwen4moe_hw_validate.py"
+   ],
+   "cuda": "CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6)",
+   "hip": "CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6)",
+   "sycl": "CPU reference only: the SYCL backend drafts nothing yet (backend::draft, 4.7)",
+   "os": "Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI only (ubuntu-latest, CPU, tiny GGUFs); the hardware harness's row f on a CPU; no test PC yet (Step 9)"
+  },
+  {
+   "id": "lookup-drafting",
+   "feature": "Prompt-lookup / suffix n-gram drafting (--suffix-draft, ling --lookup / --lookahead); INFO lookup",
+   "covers": [
+    "flag:--suffix-draft",
+    "flag:--lookup",
+    "flag:--lookahead",
+    "key:lookup",
+    "gen:lookup",
+    "setting:MAYA_GLM_NGRAM_DRAFT",
+    "setting:ngram",
+    "setting:MAYA_DS4_LOOKUP_TRUST",
+    "setting:MAYA_MM3_LOOKUP_TRUST"
+   ],
+   "status": "partial: prompt-lookup drafting (--drafting lookup or mtp+lookup; GEN suffix_draft, lookup_trust; INFO lookup; DP lk_*) on the CPU reference, the same greedy tokens as without drafts (test_draft.cpp); the GPU backends: 3A in 4.1-4.7",
+   "qwen4moe": [
+    "key:lookup",
+    "gen:suffix_draft",
+    "gen:lookup_trust"
+   ],
+   "test": [
+    "tests/qwen4moe/test_draft.cpp"
+   ],
+   "cuda": "CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6)",
+   "hip": "CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6)",
+   "sycl": "CPU reference only: the SYCL backend drafts nothing yet (backend::draft, 4.7)",
+   "os": "Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI only (ubuntu-latest, CPU, tiny GGUFs); no test PC yet (Step 9)"
+  },
+  {
+   "id": "draft-length",
+   "feature": "How long a draft runs: a confidence floor, a cumulative cut, more drafts after a kept streak (--spec, --spec-min-p, --spec-k, hy4 --draft / --draft-floor / --draft-more / --draft-sure / --draft-streak / --draft-trial, ling --draft-cum); INFO spec_min_p",
+   "covers": [
+    "flag:--spec",
+    "flag:--spec-min-p",
+    "flag:--spec-k",
+    "flag:hy4/--draft",
+    "flag:--draft-floor",
+    "flag:--draft-more",
+    "flag:--draft-sure",
+    "flag:--draft-streak",
+    "flag:--draft-trial",
+    "flag:--draft-cum",
+    "key:spec_min_p",
+    "setting:IK2_DRAFT_ADAPT",
+    "setting:IK2_DRAFT_CONF",
+    "setting:IK2_DRAFT_WIDTH"
+   ],
+   "status": "partial: the confidence floor (--spec-min-p, GEN spec_min_p, INFO spec_min_p), the joint cut (GEN spec_cum), the drafts offered whatever their confidence (GEN spec_n_min), the inputs one round checks (GEN spec) and an adaptive length are built (test_draft.cpp); the floor learned per PC by calibration: 3A (Draft length adapts, Calibration)",
+   "qwen4moe": [
+    "--spec-min-p",
+    "key:spec_min_p",
+    "gen:spec_min_p",
+    "gen:spec_cum",
+    "gen:spec_n_min"
+   ],
+   "test": [
+    "tests/qwen4moe/test_draft.cpp"
+   ],
+   "cuda": "CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6)",
+   "hip": "CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6)",
+   "sycl": "CPU reference only: the SYCL backend drafts nothing yet (backend::draft, 4.7)",
+   "os": "Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI only (ubuntu-latest, CPU, tiny GGUFs); the hardware harness's row f on a CPU; no test PC yet (Step 9)"
+  },
+  {
+   "id": "draft-stats",
+   "feature": "What drafting did, per request (STAT / DONE: drafts kept and offered, rounds, verify time; DP lines)",
+   "covers": [
+    "key:draft_acc",
+    "key:draft_ms",
+    "key:draft_off",
+    "key:draft_rounds",
+    "key:drafts",
+    "key:verify_ms"
+   ],
+   "status": "partial: per request the DONE's drafts kept / offered and a DP line (ds_* MTP, lk_* lookup, pos=), and STAT draft_rounds, draft_ms, verify_ms with drafting on (test_draft.cpp, the harness's row f); with --parallel above 1 (DP <rid>): 3A (Drafting with --parallel above 1)",
+   "qwen4moe": [
+    "key:draft_rounds",
+    "key:draft_ms",
+    "key:verify_ms",
+    "code:src/qwen4moe/q4_draft.cpp:DP "
+   ],
+   "test": [
+    "tests/qwen4moe/test_draft.cpp",
+    "tools/test_qwen4moe_hw_validate.py"
+   ],
+   "cuda": "CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6)",
+   "hip": "CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6)",
+   "sycl": "CPU reference only: the SYCL backend drafts nothing yet (backend::draft, 4.7)",
+   "os": "Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI only (ubuntu-latest, CPU, tiny GGUFs); the hardware harness's row f on a CPU; no test PC yet (Step 9)"
+  },
+  {
+   "id": "spec-sampling",
+   "feature": "Speculative sampling for sampled requests, and its check (ds4 --sampler-test, ik2 --check-sampling)",
+   "covers": [
+    "flag:--sampler-test",
+    "flag:--check-sampling",
+    "setting:MAYA_GLM_SPEC_SAMPLE"
+   ],
+   "status": "done",
+   "qwen4moe": [
+    "--sampler-test"
+   ],
+   "test": [
+    "tests/qwen4moe/test_draft.cpp"
+   ],
+   "cuda": "CPU sampler and CPU drafting only; the GPU backends draft nothing yet (4.1-4.6)",
+   "hip": "CPU sampler and CPU drafting only; the GPU backends draft nothing yet (4.1-4.6)",
+   "sycl": "CPU sampler and CPU drafting only; the SYCL backend drafts nothing yet (4.7)",
+   "os": "Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI only (ubuntu-latest, CPU, tiny GGUFs); no test PC yet (Step 9)"
+  },
+  {
+   "id": "other-drafters",
+   "feature": "Drafters with their own trained weights: DFlash / DFlash2 (maya), DSpark (ds4, mm3), DFly2 (hy4), ik2's drafter",
+   "covers": [
+    "flag:--dflash",
+    "flag:--dspark",
+    "flag:--dspark-conf",
+    "flag:--dspark-cost",
+    "flag:--dfly2",
+    "flag:ik2/--draft",
+    "key:dflash",
+    "key:dfly2",
+    "key:dspark",
+    "gen:dspark_conf",
+    "gen:dspark_cum",
+    "setting:MAYA_GLM_DFLASH_*",
+    "setting:MAYA_DS4_DSPARK_CUM",
+    "setting:DS4_DSPARK_LAZY",
+    "setting:MAYA_DS4_DRAFT_*",
+    "setting:MAYA_DS4_MARKOV_Q8",
+    "setting:HY4_DRAFT_*",
+    "setting:HY4_TP_DRAFT_HEAD",
+    "setting:IK2_DRAFT_*",
+    "setting:IK2_SPEC_LOG"
+   ],
+   "status": "n/a: each needs drafter weights trained for its model and none exists for Qwen4 (3A); maya-qwen4moe has the drafting rounds, the DP line's ds_* source and the layer tap (backend::tap_layers / tap_read, on the CPU backend) so that one can be added; INFO dspark, dflash, dfly2 are never written (PROTOCOL.md 8.1); --dflash is taken and ignored (a Models-page config)"
+  },
+  {
+   "id": "spec-follow",
+   "feature": "Speed A/B of drafting: every request decodes a fixed continuation (maya --spec-follow, --spec-follow-save, --spec-oracle, --spec-corrupt)",
+   "covers": [
+    "flag:--spec-follow",
+    "flag:--spec-follow-save",
+    "flag:--spec-oracle",
+    "flag:--spec-corrupt",
+    "flag:--spec-split",
+    "flag:--no-spec-split",
+    "setting:MAYA_GLM_SPEC_FOLLOW",
+    "setting:MAYA_GLM_SPEC_FOLLOW_SAVE",
+    "setting:MAYA_GLM_SPEC_CANCEL"
+   ],
+   "status": "n/a: maya's measurement and A/B switches for its own drafting path"
+  },
+  {
+   "id": "request-tuning-keys",
+   "feature": "The per-request tuning keys calibration measures with (GEN pcie_frac spec_min_p spec_cum suffix_draft lookup_trust cpu_threads read_chunks miss_skip_w miss_skip_from spec spec_n_min)",
+   "covers": [
+    "gen:pcie_frac",
+    "gen:spec_min_p",
+    "gen:spec_cum",
+    "gen:suffix_draft",
+    "gen:lookup_trust",
+    "gen:cpu_threads",
+    "gen:read_chunks",
+    "gen:miss_skip_w",
+    "gen:miss_skip_from",
+    "gen:spec",
+    "gen:spec_n_min",
+    "setting:MAYA_GLM_READ_CHUNKS"
+   ],
+   "status": "partial: the drafting keys spec, spec_n_min, spec_min_p, spec_cum, suffix_draft and lookup_trust are read and checked (a bad value refused; test_draft.cpp); pcie_frac, cpu_threads, read_chunks, miss_skip_w and miss_skip_from are taken and ignored until calibration and the GPU tiers use them: 3A (GEN keys: the per-request tuning keys that calibration measures with)",
+   "qwen4moe": [
+    "gen:spec",
+    "gen:spec_n_min",
+    "gen:spec_min_p",
+    "gen:spec_cum",
+    "gen:suffix_draft",
+    "gen:lookup_trust"
+   ],
+   "test": [
+    "tests/qwen4moe/test_draft.cpp"
+   ],
+   "cuda": "CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6)",
+   "hip": "CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6)",
+   "sycl": "CPU reference only: the SYCL backend drafts nothing yet (backend::draft, 4.7)",
+   "os": "Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI only (ubuntu-latest, CPU, tiny GGUFs); no test PC yet (Step 9)"
+  },
+  {
+   "id": "parallel",
+   "feature": "Several conversations at once (--parallel N, READY multi=, GEN rid=); batched rows per part; the server's MAYA_PAR_MAX; maya.py's parallel checks; INFO / STAT active, parallel",
+   "covers": [
+    "flag:--parallel",
+    "key:active",
+    "key:parallel",
+    "gen:rid",
+    "setting:MAYA_PAR_MAX",
+    "setting:MAYA_GLM_SEQS",
+    "setting:MAYA_GLM_ROWS_*",
+    "setting:MAYA_GLM_MULTI_ROOM",
+    "setting:MAYA_GLM_SPLIT_ROWS",
+    "setting:MAYA_GLM_PREFILL_INTERLEAVE",
+    "setting:IK2_PAR_DECODE_PCT",
+    "branch:maya.py:check_parallel",
+    "branch:maya.py:parallel_ok"
+   ],
+   "status": "planned: GPU backend (G12), 3A (--parallel, several requests at once; batched rows per part) and 3B (maya.py: parallel); --parallel N is accepted today and runs one conversation (a NOTE says so)",
+   "qwen4moe": [
+    "--parallel"
+   ],
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "-"
+  },
+  {
+   "id": "sampling",
+   "feature": "Sampling per request: temperature, top_p, top_k, min_p, the repeat / frequency / presence penalties over penalty_last_n, seed",
+   "covers": [
+    "gen:temperature",
+    "gen:top_p",
+    "gen:top_k",
+    "gen:min_p",
+    "gen:penalty_repeat",
+    "gen:penalty_freq",
+    "gen:penalty_present",
+    "gen:penalty_last_n",
+    "gen:seed"
+   ],
+   "status": "done",
+   "qwen4moe": [
+    "gen:temperature",
+    "gen:top_p",
+    "gen:top_k",
+    "gen:min_p",
+    "gen:penalty_repeat",
+    "gen:penalty_freq",
+    "gen:penalty_present",
+    "gen:penalty_last_n",
+    "gen:seed"
+   ],
+   "test": [
+    "tests/qwen4moe/test_sampler.cpp",
+    "tests/qwen4moe/test_serve.cpp"
+   ],
+   "cuda": "CPU sampler; the GPU sampler: 4.5",
+   "hip": "CPU sampler; the GPU sampler: 4.5",
+   "sycl": "CPU sampler; the GPU sampler: 4.5 / 4.7",
+   "os": "Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI only (ubuntu-latest, CPU, tiny GGUFs); no test PC yet (Step 9)"
+  },
+  {
+   "id": "logit-bias",
+   "feature": "logit_bias per request (also how the server's ignore_eos works); INFO logit_bias",
+   "covers": [
+    "gen:logit_bias",
+    "key:logit_bias"
+   ],
+   "status": "done",
+   "qwen4moe": [
+    "gen:logit_bias",
+    "key:logit_bias"
+   ],
+   "test": [
+    "tests/qwen4moe/test_sampler.cpp",
+    "tests/qwen4moe/test_serve.cpp",
+    "serve/test_qwen4moe_contract.py"
+   ],
+   "cuda": "CPU sampler; the GPU sampler: 4.5",
+   "hip": "CPU sampler; the GPU sampler: 4.5",
+   "sycl": "CPU sampler; the GPU sampler: 4.5 / 4.7",
+   "os": "Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI only (ubuntu-latest, CPU, tiny GGUFs); no test PC yet (Step 9)"
+  },
+  {
+   "id": "logprobs",
+   "feature": "Log-probabilities: LP lines with up to N alternatives (GEN logprobs; INFO logprobs)",
+   "covers": [
+    "gen:logprobs",
+    "key:logprobs"
+   ],
+   "status": "done",
+   "qwen4moe": [
+    "gen:logprobs",
+    "key:logprobs"
+   ],
+   "test": [
+    "tests/qwen4moe/test_sampler.cpp",
+    "tests/qwen4moe/test_serve.cpp"
+   ],
+   "cuda": "CPU sampler; the GPU sampler: 4.5",
+   "hip": "CPU sampler; the GPU sampler: 4.5",
+   "sycl": "CPU sampler; the GPU sampler: 4.5 / 4.7",
+   "os": "Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI only (ubuntu-latest, CPU, tiny GGUFs); no test PC yet (Step 9)"
+  },
+  {
+   "id": "speed-stat",
+   "feature": "Decode speed on STAT lines (tok_s, ms_tok)",
+   "covers": [
+    "key:tok_s",
+    "key:ms_tok"
+   ],
+   "status": "done",
+   "qwen4moe": [
+    "key:tok_s",
+    "key:ms_tok"
+   ],
+   "test": [
+    "tests/qwen4moe/test_serve.cpp",
+    "serve/test_qwen4moe_contract.py"
+   ],
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI only (ubuntu-latest, CPU, tiny GGUFs); no test PC yet (Step 9)"
+  },
+  {
+   "id": "thinking-budget",
+   "feature": "The thinking budget: think_budget closes the thinking with think_end",
+   "covers": [
+    "gen:think_budget",
+    "gen:think_end"
+   ],
+   "status": "done",
+   "qwen4moe": [
+    "gen:think_budget",
+    "gen:think_end"
+   ],
+   "test": [
+    "tests/qwen4moe/test_serve.cpp",
+    "serve/test_qwen4moe_contract.py"
+   ],
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI only (ubuntu-latest, CPU, tiny GGUFs); no test PC yet (Step 9)"
+  },
+  {
+   "id": "thinking-soft",
+   "feature": "The thinking budget's soft close and the server's stop tables (think_soft, think_stop, think_weak, think_dig); the server's late close of the thinking (MAYA_LATE_CLOSE)",
+   "covers": [
+    "gen:think_soft",
+    "gen:think_stop",
+    "gen:think_weak",
+    "gen:think_dig",
+    "setting:MAYA_LATE_CLOSE"
+   ],
+   "status": "planned: 3A (Thinking budget: think_soft; GEN keys, the union the server writes) - the Qwen4 template joins the server's condition for the stop tables; the server's side is ready (serve/qwen4moe_chat.py engine_soft_closes reads INFO think_soft, serve/test_qwen4moe_think_budget.py)",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "-"
+  },
+  {
+   "id": "ik2-thinking",
+   "feature": "Inkling 2's thinking segments (GEN think_after, think_hard, think_open; INFO think)",
+   "covers": [
+    "gen:think_after",
+    "gen:think_hard",
+    "gen:think_open",
+    "key:think"
+   ],
+   "status": "n/a: another model's thinking tokens (Inkling 2)"
+  },
+  {
+   "id": "starts",
+   "feature": "GEN starts=: the answer opens with one of these sequences (the server's required tool call); INFO starts",
+   "covers": [
+    "gen:starts",
+    "key:starts"
+   ],
+   "status": "done",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9)",
+   "qwen4moe": [
+    "gen:starts",
+    "key:starts"
+   ],
+   "test": [
+    "tests/qwen4moe/test_serve.cpp"
+   ],
+   "note": "GEN starts= (one or more sequences, the greedy pick among their first tokens) and INFO starts=1 are checked case by case: tests/qwen4moe/test_serve.cpp test_starts"
+  },
+  {
+   "id": "control-vectors",
+   "feature": "Control vectors on the residual stream, switched per request (--control-vector*, --cvec-*; GEN cvec; INFO cvec)",
+   "covers": [
+    "flag:--control-vector",
+    "flag:--control-vector-scaled",
+    "flag:--control-vector-layer-range",
+    "flag:--cvec-mode",
+    "flag:--cvec-dir",
+    "gen:cvec",
+    "key:cvec"
+   ],
+   "status": "planned: 3A (control vectors, cvec)",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "-"
+  },
+  {
+   "id": "ablation",
+   "feature": "Refusal ablation: a direction projected out (--ablate, --ablate-default, --ablate-layer, --ablate-scale), per request (GEN ablate), INFO ablate / ablate_default; the server's ABLATE_FAMILIES",
+   "covers": [
+    "flag:--ablate",
+    "flag:--ablate-default",
+    "flag:--ablate-layer",
+    "flag:--ablate-scale",
+    "key:ablate",
+    "key:ablate_default",
+    "gen:ablate",
+    "setting:ablate",
+    "branch:serve/models.py:ablate_args",
+    "branch:serve/models.py:ablate_choice"
+   ],
+   "status": "done",
+   "qwen4moe": [
+    "--ablate",
+    "--ablate-default",
+    "--ablate-layer",
+    "--ablate-scale",
+    "key:ablate",
+    "key:ablate_default",
+    "gen:ablate"
+   ],
+   "test": [
+    "tests/qwen4moe/test_steer.cpp",
+    "tests/qwen4moe/gpu/test_steer_dev.cpp",
+    "serve/test_qwen4moe_models.py",
+    "tools/test_setup_ablate.py",
+    "tools/test_setup_qwen4moe.py"
+   ],
+   "cuda": "q4_dev_ops::steer (gpu/q4k_elem.h q4k_steer): both writes of every layer, every path (token, verify windows, prompt chunks, --parallel rows)",
+   "hip": "the same kernels as CUDA (gpu/q4k_elem.h, built for HIP)",
+   "sycl": "sycl/q4s_elem.cpp: the same projection",
+   "os": "Linux and Windows (the SYCL backend on Windows 11)",
+   "tested_on": "7 Dec 2026, the shipped direction file: Jupiter V100 32 GB (CUDA sm_70) UD-Q4_K_XL and UD-IQ1_S, Sun Radeon 8065S (HIP gfx1151) UD-IQ1_S, Uranus Arc B580 (SYCL, Windows 11) UD-IQ1_S - tools/ablate_fit.py eval (refusals 99-100% -> 1-2%, verdict ok), the loop check 0/5, and a request without ablate gives the same token ids as no direction file (drafting off on all three, MTP drafting too on Jupiter and Sun)",
+   "note": "the direction file: Qwen4-35B-A3B-refusal-direction.gguf (tools/qwen4/download.json \"ablate\"; fitted on UD-Q4_K_XL at layer 26, maya.ablate.scale 1.75)"
+  },
+  {
+   "id": "vision",
+   "feature": "Pictures read by the engine's own tower (--vision, --mmproj, ling --image / --mmi1); INFO vision and the picture geometry; the tower's VRAM lent while a picture is read (vision_room, --vision-gpu)",
+   "covers": [
+    "flag:--vision",
+    "flag:--image",
+    "flag:--mmi1",
+    "flag:--mmproj",
+    "flag:--vision-gpu",
+    "flag:ik2/--image-token",
+    "key:vision",
+    "key:vision_*",
+    "key:image_token",
+    "key:image_start",
+    "key:image_end",
+    "setting:HY4_VISION_*",
+    "setting:MAYA_DS4_VISION_RESIDENT",
+    "setting:MAYA_VIDEO_MAX_FRAMES",
+    "branch:serve/server.py:vision_plan"
+   ],
+   "status": "partial: the Qwen3-VL tower and the mmproj reader are built on the CPU (src/qwen4moe/q4_vision.cpp, q4_mmproj.cpp) and oracle-tested against libmtmd (tests/qwen4moe/test_vision.cpp); the engine takes no --vision / --mmproj, INFO sends vision=none and GENI is refused (q4_serve.cpp), and the tower's VRAM (vision_room, --vision-gpu) and video are 3A (Vision), 4.9",
+   "qwen4moe": [
+    "code:src/qwen4moe/q4_vision.h:class vision_tower",
+    "file:src/qwen4moe/q4_mmproj.cpp"
+   ],
+   "note": "video goes through the same tower (3A); vision_lend is the row vision-lend",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9)",
+   "test": [
+    "tests/qwen4moe/test_vision.cpp"
+   ]
+  },
+  {
+   "id": "vision-lend",
+   "feature": "VRAM lent to the external maya-vision encoder (INFO vision_lend, VLEND / VRECLAIM)",
+   "covers": [
+    "key:vision_lend"
+   ],
+   "status": "n/a: maya-qwen4moe's tower is its own (3A Vision); it lends nothing to an external encoder and answers VLEND with ERR (PROTOCOL.md section 2)"
+  },
+  {
+   "id": "encode-image",
+   "feature": "A picture encoded alone, for its check (--encode-image, --dump-image, --size, ling --vision-dump-emb), and pictures given to a run on the command line (--images)",
+   "covers": [
+    "flag:--encode-image",
+    "flag:--dump-image",
+    "flag:--size",
+    "flag:--vision-dump-emb",
+    "flag:--images"
+   ],
+   "status": "partial: a picture is encoded and its tensors dumped through the tower's own API (q4_vision.h vision_tower and vision_dump_fn; tests/qwen4moe/test_vision.cpp) and mmi1 picture files are read (vision_read_mmi1); the command-line switches --encode-image, --dump-image, --size and --images are 4.9",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9)",
+   "qwen4moe": [
+    "file:src/qwen4moe/q4_vision.h",
+    "file:tests/qwen4moe/test_vision.cpp"
+   ],
+   "test": [
+    "tests/qwen4moe/test_vision.cpp"
+   ]
+  },
+  {
+   "id": "check-modes",
+   "feature": "Engine check modes: --multi-check, --parts-check, --marks-check, --rows-check, --spec-eval, GEN cold=1",
+   "covers": [
+    "flag:--multi-check",
+    "flag:--parts-check",
+    "flag:--marks-check",
+    "flag:--rows-check",
+    "flag:--spec-eval",
+    "gen:cold",
+    "setting:DS4_ROUND_LOG"
+   ],
+   "status": "partial: --check-file reads a GGUF file set against tools/qwen4/spec_manifest.json (with --ple, --headers-only, --manifest, --template) and is tested (tests/qwen4moe/test_check_file.cpp); --multi-check, --parts-check, --marks-check, --rows-check, --spec-eval and GEN cold=1 are 3A (Checks and measurements, engine modes), GPU backend (G12) where they read the GPU",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9)",
+   "qwen4moe": [
+    "--check-file"
+   ],
+   "test": [
+    "tests/qwen4moe/test_check_file.cpp"
+   ]
+  },
+  {
+   "id": "quality-modes",
+   "feature": "Quality measurements against a reference: --ppl, --kld (--kld-save, --kld-topk, --chunks), --score / --write-ref",
+   "covers": [
+    "flag:--ppl",
+    "flag:--kld",
+    "flag:--kld-save",
+    "flag:--kld-topk",
+    "flag:hy4/--chunks",
+    "flag:--score",
+    "flag:--write-ref"
+   ],
+   "status": "planned: GPU backend (G12) where the model is; 3A (--ppl and --kld on the real model in Step 8, against llama.cpp c1ba741d); D3: check modes may follow the merge",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "-"
+  },
+  {
+   "id": "dump-logits",
+   "feature": "Logits written to a file (--dump-logits, ling --dump-decode-logits)",
+   "covers": [
+    "flag:--dump-logits",
+    "flag:--dump-decode-logits",
+    "flag:ik2/--dump",
+    "setting:MAYA_GLM_DUMP_LOGITS"
+   ],
+   "status": "done",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9)",
+   "qwen4moe": [
+    "--dump-logits"
+   ],
+   "test": [
+    "tests/qwen4moe/test_serve.cpp"
+   ],
+   "note": "a one-shot run writes every logit row it picks from (an 8-byte header, then int32 rows), tested through q4::run_ids (tests/qwen4moe/test_serve.cpp test_modes); the binary's --dump-logits is run by no test"
+  },
+  {
+   "id": "bench-lane",
+   "feature": "Benchmarks of the CPU lane and the experts (--bench-lane, hy4 --bench-experts, --bench-tokens)",
+   "covers": [
+    "flag:--bench-lane",
+    "flag:--bench-experts",
+    "flag:--bench-tokens"
+   ],
+   "status": "planned: 3A (Checks and measurements: --bench-lane); the CPU lane's bench exists as its own program (tests/qwen4moe/bench_cpu_lane.cpp, built by cmake/qwen4moe.cmake, run by hand), not as the engines' switch",
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "-",
+   "qwen4moe": [
+    "file:tests/qwen4moe/bench_cpu_lane.cpp"
+   ],
+   "test": []
+  },
+  {
+   "id": "debug-dumps",
+   "feature": "Internal dumps and traces for bisection (maya --dump-layers / --dump-halves / --dump-residual / --dump-final-r / --dump-mixed / --dump-routing, hy4 --trace / --top, ik2 --dump-*)",
+   "covers": [
+    "flag:--dump-layers",
+    "flag:--dump-halves",
+    "flag:--dump-residual",
+    "flag:--dump-final-r",
+    "flag:--dump-mixed",
+    "flag:--dump-routing",
+    "flag:--trace",
+    "flag:hy4/--top",
+    "flag:--verbose"
+   ],
+   "status": "n/a: one engine's debug switches; maya-qwen4moe's bisection tools are its oracle tests (Step 1, 3.2) and its log"
+  },
+  {
+   "id": "maya-measure",
+   "feature": "maya's measurement and A/B switches (--stage-timing, --graph-only, --gpu-only-full, --gpu-stages, --stats, --no-capture, --no-token-graph, --shared-late, --keep-canonical ...)",
+   "covers": [
+    "flag:--stage-timing",
+    "flag:--graph-only",
+    "flag:--gpu-only-full",
+    "flag:--gpu-stages",
+    "flag:--stats",
+    "flag:--no-capture",
+    "flag:--no-token-graph",
+    "flag:--no-fused-gr",
+    "flag:--shared-late",
+    "flag:--keep-canonical",
+    "flag:--sync-every-layer",
+    "flag:--no-hit-poke",
+    "flag:--expert-cache-cpu-order",
+    "flag:--check-logits",
+    "flag:--stream-token",
+    "flag:--prefill-until",
+    "flag:--no-split-rows",
+    "flag:--no-fast-attn",
+    "flag:--no-fast-select",
+    "flag:--no-fused-gdn",
+    "flag:--no-publish-kernel",
+    "flag:--short-read"
+   ],
+   "status": "n/a: one engine's measurement and A/B switches (maya's Qwen3.8 path); maya-qwen4moe's own come with its kernels (Step 4) and its bench (8.3)"
+  },
+  {
+   "id": "maya-native",
+   "feature": "maya's experimental native CUDA paths for Qwen3.8 (--native, --native-*, --gr-*, --cpu-oracle-q8-0)",
+   "covers": [
+    "flag:--native",
+    "flag:--native-*",
+    "flag:--gr-fp32-activations",
+    "flag:--gr-native-mmvf",
+    "flag:--cpu-oracle-q8-0"
+   ],
+   "status": "n/a: one engine's experimental A/B paths; maya-qwen4moe is written from scratch (plan section 4)"
+  },
+  {
+   "id": "mm3-ab",
+   "feature": "mm3's A/B switches (--no-fast-decode)",
+   "covers": [
+    "flag:--no-fast-decode"
+   ],
+   "status": "n/a: one engine's A/B switch"
+  },
+  {
+   "id": "ling-ab",
+   "feature": "ling's start switches (--no-cache-warm)",
+   "covers": [
+    "flag:--no-cache-warm"
+   ],
+   "status": "n/a: one engine's start-up switch (a cache warm-up of its own kernels)"
+  },
+  {
+   "id": "server-engine-timing",
+   "feature": "The server's timing of an engine: a stalled engine, QUIT's wait, WRAP's, fair slices between conversations (PAUSE)",
+   "covers": [
+    "setting:MAYA_ENGINE_STALL_S",
+    "setting:MAYA_ENGINE_QUIT_S",
+    "setting:MAYA_ENGINE_WRAP_S",
+    "setting:MAYA_FAIR_SLICE_S"
+   ],
+   "status": "done",
+   "qwen4moe": [
+    "code:serve/server.py:MAYA_ENGINE_QUIT_S",
+    "code:serve/server.py:MAYA_FAIR_SLICE_S",
+    "--serve"
+   ],
+   "test": [
+    "tests/qwen4moe/test_serve.cpp",
+    "serve/test_qwen4moe_contract.py"
+   ],
+   "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",
+   "hip": "shared code; the HIP backend is not built yet (4.1-4.6)",
+   "sycl": "shared code; the SYCL backend is not built yet (4.7)",
+   "os": "Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate)",
+   "tested_on": "CI only (ubuntu-latest, CPU, tiny GGUFs); no test PC yet (Step 9)",
+   "note": "server side: maya-qwen4moe answers STOP, PAUSE, WRAP and QUIT at the next step (PROTOCOL.md 5.3)"
+  },
+  {
+   "id": "server-own",
+   "feature": "The server's own settings, the same for every engine: HTTP, the web UI, model management, sensors",
+   "covers": [
+    "setting:MAYA_HTTP_BACKLOG",
+    "setting:MAYA_MODEL_MANAGEMENT",
+    "setting:MAYA_WEB_UI",
+    "setting:MAYA_CPU_SENSOR_ROOT"
+   ],
+   "status": "n/a: the server's own setting; it does not depend on the engine"
+  },
+  {
+   "id": "server-apis",
+   "feature": "The model APIs (OpenAI, Anthropic, Responses, Maya) with streaming, tool calls, stop and the loop guard",
+   "covers": [
+    "setting:MAYA_LOOP_GUARD",
+    "setting:MAYA_LOOP_GUARD_COLLAPSE_MAX",
+    "setting:MAYA_GLM_LOOP_*",
+    "branch:serve/server.py:Service._qwen4moe_guard"
+   ],
+   "status": "done",
+   "cuda": "n/a (server side)",
+   "hip": "n/a (server side)",
+   "sycl": "n/a (server side)",
+   "os": "Linux: in CI (python job); Windows: not run for Qwen4 yet",
+   "tested_on": "Sun (CPU, x86-64) and CI (ubuntu-latest)",
+   "qwen4moe": [
+    "file:serve/qwen4moe_chat.py",
+    "file:serve/qwen4moe_fake_engine.py"
+   ],
+   "test": [
+    "serve/test_qwen4moe_api.py",
+    "serve/test_qwen4moe_api_engine.py",
+    "serve/test_qwen4moe_fragments.py"
+   ],
+   "note": "all four APIs, streaming, tools, stop and the loop guard against the fake engine (serve/test_qwen4moe_api.py) and, opt-in, against maya-qwen4moe itself (serve/test_qwen4moe_api_engine.py: MAYA_TEST_Q4_ENGINE, MAYA_TEST_Q4_GGUF); the loop guard's one divergence - the fragment-storm detector and the answer-salad guard, only for an engine whose INFO engine_kind is qwen4moe (Service._qwen4moe_guard) - is serve/test_qwen4moe_fragments.py"
+  },
+  {
+   "id": "qwen4-tokenizer",
+   "feature": "The tokenizer on the server's side: the qwen4 pre-tokenizer, the prompt memo (MAYA_PROMPT_MEMO)",
+   "covers": [
+    "setting:MAYA_PROMPT_MEMO"
+   ],
+   "status": "done",
+   "qwen4moe": [
+    "file:serve/qwen4_tokenizer.py",
+    "code:serve/server.py:load_qwen4_tokenizer"
+   ],
+   "test": [
+    "serve/test_qwen4_tokenizer.py",
+    "serve/test_qwen4_tokenizer_load.py"
+   ],
+   "cuda": "n/a (server side)",
+   "hip": "n/a (server side)",
+   "sycl": "n/a (server side)",
+   "os": "Linux: in CI (python job); Windows: not run for Qwen4 yet",
+   "tested_on": "Sun (CPU, x86-64) and CI (ubuntu-latest)",
+   "note": "loaded where the server loads a tokenizer (serve/server.py), by maya.py's bench and by tools/ci/t1.py, and written by the setup (tools/qwen4moe_setup.py qwen4_tokenizer_step); MAYA_PROMPT_MEMO is the server's own and family-agnostic"
+  },
+  {
+   "id": "thinking-config",
+   "feature": "The config's thinking budget and the server's answer reserve (\"thinking_budget\", MAYA_GLM_THINK_RESERVE, MAYA_GLM_ANSWER_RESERVE)",
+   "covers": [
+    "setting:\"thinking_budget\"",
+    "setting:MAYA_GLM_THINK_RESERVE",
+    "setting:MAYA_GLM_ANSWER_RESERVE"
+   ],
+   "status": "done",
+   "cuda": "n/a (server side)",
+   "hip": "n/a (server side)",
+   "sycl": "n/a (server side)",
+   "os": "Linux: in CI (python job); Windows: not run for Qwen4 yet",
+   "tested_on": "Sun (CPU, x86-64) and CI (ubuntu-latest)",
+   "qwen4moe": [
+    "code:tools/maya_quants.py:default_thinking_budget",
+    "file:serve/test_glm_answer_reserve.py"
+   ],
+   "test": [
+    "serve/test_glm_answer_reserve.py",
+    "serve/test_qwen4moe_api.py"
+   ],
+   "note": "the config's thinking_budget and the dashboard's field are every family's (tools/maya_quants.py, THINK_BUDGET_MAX 262144 for Qwen4's card) and the server's MAYA_GLM_THINK_RESERVE / MAYA_GLM_ANSWER_RESERVE floors are read in lowered_think_budget for every family (serve/test_glm_answer_reserve.py); a small max_tokens lowers a Qwen4 budget (serve/test_qwen4moe_api.py)"
+  },
+  {
+   "id": "thinking-levels",
+   "feature": "Thinking levels per request (\"reasoning_effort\": none / low / high / max for Qwen4)",
+   "covers": [
+    "setting:\"reasoning_effort\""
+   ],
+   "status": "done",
+   "qwen4moe": [
+    "file:serve/qwen4moe_chat.py",
+    "code:serve/web/state.js:qwen4"
+   ],
+   "test": [
+    "serve/test_qwen4moe_frontend.py",
+    "serve/test_qwen4moe_think_budget.py"
+   ],
+   "cuda": "n/a (server side)",
+   "hip": "n/a (server side)",
+   "sycl": "n/a (server side)",
+   "os": "Linux: in CI (python job); Windows: not run for Qwen4 yet",
+   "tested_on": "Sun (CPU, x86-64) and CI (ubuntu-latest)",
+   "note": "the effort map (none / low / high / max, xhigh read too) in the template branch and the output parser, the stop ids and state.js's qwen4 family are tested against the goldens of tests/qwen4moe/chat/; tools/maya_quants.py's thinking budget is the row thinking-config"
+  },
+  {
+   "id": "fast-prefill-config",
+   "feature": "DeepSeek's config switch for its fast prefill (\"fast_prefill\" / --fast-prefill)",
+   "covers": [
+    "setting:\"fast_prefill\"",
+    "setting:MAYA_DS4_PROMPT_SKIP",
+    "setting:MAYA_DS4_YOCO_TP",
+    "setting:DS4_YOCO_FLOW"
+   ],
+   "status": "n/a: DeepSeek V4's own prompt path (its second half's work skipped); Qwen4 has no such layout"
+  },
+  {
+   "id": "maya-internals",
+   "feature": "The maya binary's own switches (GLM-5.3 and Qwen3.8 paths): kernels, launches, lanes, prefill paths, I/O, traces",
+   "covers": [
+    "setting:MAYA_GLM_*",
+    "setting:MAYA_IQ2XXS_1T",
+    "setting:MAYA_PF_WMMA",
+    "setting:MAYA_PREFILL_FAST_DEQUANT",
+    "setting:prefetch_*",
+    "setting:lane_row4"
+   ],
+   "status": "n/a: maya's own kernel, launch, lane and I/O switches (A/B arms, traces, fusions); maya-qwen4moe's kernels are its own (4.1-4.5) and take their own MAYA_Q4_* switches"
+  },
+  {
+   "id": "ds4-internals",
+   "feature": "maya-ds4's own switches: kernels, launches, streams, tensor-parallel internals, loading, traces",
+   "covers": [
+    "setting:MAYA_DS4_*",
+    "setting:DS4_*",
+    "setting:MAYA_TURN_TRACE"
+   ],
+   "status": "n/a: maya-ds4's own kernel, launch, lane and I/O switches (A/B arms, traces, fusions); maya-qwen4moe's kernels are its own (4.1-4.5) and take their own MAYA_Q4_* switches"
+  },
+  {
+   "id": "mm3-internals",
+   "feature": "maya-mm3's own switches",
+   "covers": [
+    "setting:MAYA_MM3_*",
+    "setting:MM3_*"
+   ],
+   "status": "n/a: maya-mm3's own kernel, launch, lane and I/O switches (A/B arms, traces, fusions); maya-qwen4moe's kernels are its own (4.1-4.5) and take their own MAYA_Q4_* switches"
+  },
+  {
+   "id": "hy4-internals",
+   "feature": "maya-hy4's own switches",
+   "covers": [
+    "setting:HY4_*",
+    "setting:HY4_GEMV_OLD",
+    "setting:MAYA_IQ*"
+   ],
+   "status": "n/a: maya-hy4's own kernel, launch, lane and I/O switches (A/B arms, traces, fusions); maya-qwen4moe's kernels are its own (4.1-4.5) and take their own MAYA_Q4_* switches"
+  },
+  {
+   "id": "exl3-internals",
+   "feature": "The EXL3 quants' kernel switches (GLM, DeepSeek and MiniMax EXL3 packs)",
+   "covers": [
+    "setting:EXL3_*",
+    "setting:MAYA_EXL3_*"
+   ],
+   "status": "n/a: the EXL3 format's own kernels; maya-qwen4moe reads the GGUF quants (4.1)"
+  },
+  {
+   "id": "ik2-internals",
+   "feature": "maya-ik2's own switches",
+   "covers": [
+    "setting:IK2_*"
+   ],
+   "status": "n/a: maya-ik2's own kernel, launch, lane and I/O switches (A/B arms, traces, fusions); maya-qwen4moe's kernels are its own (4.1-4.5) and take their own MAYA_Q4_* switches"
+  },
+  {
+   "id": "launcher-setup",
+   "feature": "maya.py's setup per family: the family chosen, its title, set_up_<family>, the Intel gates in the setup, the model option",
+   "covers": [
+    "branch:maya.py:_set_up",
+    "branch:maya.py:setup_title",
+    "branch:maya.py:model_option",
+    "branch:maya.py:choose_model",
+    "branch:maya.py:set_up_*",
+    "branch:maya.py:main"
+   ],
+   "status": "done",
+   "cuda": "n/a (server side)",
+   "hip": "n/a (server side)",
+   "sycl": "n/a (server side)",
+   "os": "Linux: in CI (python job); Windows: not run for Qwen4 yet",
+   "tested_on": "Sun (CPU, x86-64) and CI (ubuntu-latest)",
+   "qwen4moe": [
+    "code:maya.py:set_up_qwen4moe",
+    "file:tools/qwen4moe_setup.py"
+   ],
+   "test": [
+    "tools/test_setup_qwen4moe.py",
+    "tools/test_maya_models.py"
+   ],
+   "note": "the qwen4moe family: choose_family (--model qwen4, --qwen4moe-quant, a folder or GGUF through tools/qwen4moe_detect.py), its title, set_up_qwen4moe's steps, the Intel gates and the model option"
+  },
+  {
+   "id": "launcher-check-pc",
+   "feature": "maya.py's check_pc per family (what the PC must have)",
+   "covers": [
+    "branch:maya.py:check_pc"
+   ],
+   "status": "done",
+   "cuda": "n/a (server side)",
+   "hip": "n/a (server side)",
+   "sycl": "n/a (server side)",
+   "os": "Linux: in CI (python job); Windows: not run for Qwen4 yet",
+   "tested_on": "Sun (CPU, x86-64) and CI (ubuntu-latest)",
+   "qwen4moe": [
+    "code:maya.py:QWEN4_MIN_CC",
+    "file:tools/test_setup_qwen4moe.py"
+   ],
+   "test": [
+    "tools/test_setup_qwen4moe.py"
+   ],
+   "note": "check_pc's qwen4moe branches: V100 and up for NVIDIA, the text-only HIP rule, the Arc gates and the Intel refusal said out loud"
+  },
+  {
+   "id": "launcher-server-command",
+   "feature": "maya.py's server command per family: the model flag, the missing-file check, the drafter named, the start's loading lines",
+   "covers": [
+    "branch:maya.py:server_command",
+    "branch:maya.py:exe_for_target"
+   ],
+   "status": "done",
+   "cuda": "n/a (server side)",
+   "hip": "n/a (server side)",
+   "sycl": "n/a (server side)",
+   "os": "Linux: in CI (python job); Windows: not run for Qwen4 yet",
+   "tested_on": "Sun (CPU, x86-64) and CI (ubuntu-latest)",
+   "qwen4moe": [
+    "code:maya.py:q4 = config_family(cfg) ==",
+    "file:tools/qwen4moe_setup.py"
+   ],
+   "test": [
+    "tools/test_setup_qwen4moe.py"
+   ],
+   "note": "server_command reads the model with --model for the family, checks every file it runs from (Q4S.model_files) and exe_for_target returns maya-qwen4moe"
+  },
+  {
+   "id": "launcher-bench",
+   "feature": "maya.py's bench and report per family: the exe, the chat, the model's name, the report",
+   "covers": [
+    "branch:maya.py:bench_*",
+    "branch:maya.py:report"
+   ],
+   "status": "done",
+   "cuda": "n/a (server side)",
+   "hip": "n/a (server side)",
+   "sycl": "n/a (server side)",
+   "os": "Linux: in CI (python job); Windows: not run for Qwen4 yet",
+   "tested_on": "Sun (CPU, x86-64) and CI (ubuntu-latest)",
+   "qwen4moe": [
+    "code:maya.py:bench_chat",
+    "code:maya.py:bench_model_name"
+   ],
+   "test": [
+    "tools/test_setup_qwen4moe.py"
+   ],
+   "note": "bench_exe, bench_model_name (qwen4-35b-a3b UD-Q4_K_XL) and bench_chat (the template with thinking off) are tested for the family"
+  },
+  {
+   "id": "launcher-other-families",
+   "feature": "maya.py's helpers for one other family's setup (hy4, ik2, ling, Qwen3.8, MiniMax quants and places)",
+   "covers": [
+    "branch:maya.py:hy4_places",
+    "branch:maya.py:ik2_*",
+    "branch:maya.py:ling_choose_quant",
+    "branch:maya.py:qwen_places",
+    "branch:maya.py:q4x_config_migrate",
+    "branch:maya.py:mm3_own_dir",
+    "branch:maya.py:glm_draft_length_candidate"
+   ],
+   "status": "n/a: another family's setup detail; maya-qwen4moe's setup is tools/qwen4moe_setup.py (3B)"
+  },
+  {
+   "id": "server-family",
+   "feature": "serve/server.py per family: the hot file of hy4, the --ctx rewrite of ling, child_env's measured files",
+   "covers": [
+    "branch:serve/server.py:hy4_hot_file",
+    "branch:serve/server.py:*.__init__",
+    "branch:serve/server.py:*.set_context",
+    "branch:serve/server.py:Service._save_context",
+    "branch:serve/server.py:child_env"
+   ],
+   "status": "partial: set_context rewrites --max-context, the flag a Qwen4 config carries, so a context change restarts the engine with it, and the dashboard's reload is tested with a fake engine (serve/test_qwen4moe_restart.py); child_env passes no Qwen4 measured files yet and there is no hot file to read: 3B (serve/server.py: child_env with the measured files of 3A's calibration, ctx)",
+   "cuda": "n/a (server side)",
+   "hip": "n/a (server side)",
+   "sycl": "n/a (server side)",
+   "os": "Linux: in CI (python job); Windows: not run for Qwen4 yet",
+   "tested_on": "Sun (CPU, x86-64) and CI (ubuntu-latest)",
+   "qwen4moe": [
+    "code:serve/server.py:--max-context"
+   ],
+   "test": [
+    "serve/test_qwen4moe_restart.py"
+   ]
+  },
+  {
+   "id": "models-family",
+   "feature": "serve/models.py per family: the settings shown and applied, the choices, the description, the trained context, the pack, CONTEXT_TESTED",
+   "covers": [
+    "branch:serve/models.py:_choices",
+    "branch:serve/models.py:apply",
+    "branch:serve/models.py:describe",
+    "branch:serve/models.py:settings_of",
+    "branch:serve/models.py:shown_settings",
+    "branch:serve/models.py:trained_context_of",
+    "branch:serve/models.py:pack_of",
+    "branch:serve/models.py:context_range",
+    "branch:serve/models.py:delete_plan",
+    "branch:serve/models.py:runs_from",
+    "branch:serve/models.py:vision_files"
+   ],
+   "status": "done",
+   "cuda": "n/a (server side)",
+   "hip": "n/a (server side)",
+   "sycl": "n/a (server side)",
+   "os": "Linux: in CI (python job); Windows: not run for Qwen4 yet",
+   "tested_on": "Sun (CPU, x86-64) and CI (ubuntu-latest)",
+   "qwen4moe": [
+    "code:serve/models.py:qwen4moe",
+    "file:serve/test_qwen4moe_models.py"
+   ],
+   "test": [
+    "serve/test_qwen4moe_models.py"
+   ],
+   "note": "the GGUF read in place (pack_of), the trained context from its header with CONTEXT_TESTED and the contexts offered, the settings shown and applied as the engine's own flags, the choices, the description, what it runs from and what deleting it deletes, the drafting the config allows, and its catalog rows"
+  }
+ ]
+}
