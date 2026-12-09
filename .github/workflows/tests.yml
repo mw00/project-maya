@@ -88,10 +88,10 @@ jobs:
   # The contract and the guard run even after a failure.
   # Time on 4 cores (a test PC pinned to 4, the runner's vCPUs; 8 Dec 2026): tiny models under 1 min, the CPU build with
   # the test programs about 20 min, the CPU unit tests about 2 min; the GPU-kernel emulation programs (q4_gpu_test_*,
-  # 73 of the 120) take minutes each one by one (attn_w16 alone 8.5 min), hours together - the reason this job hit
-  # 60 minutes and showed "cancelled" on every commit. They are left out here and run in full on the test PCs (ctest
-  # on an NVIDIA and an AMD PC before every release); the job ends in about 25 minutes, the limit leaves room for a
-  # slow runner.
+  # 79 of the 128) take minutes each one by one (attn_w16 alone 8.5 min), hours together - the reason this job hit
+  # 60 minutes and showed "cancelled" on every commit. They are left out of THIS job and run in the three jobs of
+  # qwen4moe-emu below, one a sub-group width; the job ends in about 25 minutes, the limit leaves room for a slow
+  # runner.
   qwen4moe:
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -123,3 +123,41 @@ jobs:
       - name: Clean-room guard
         if: ${{ !cancelled() }}
         run: python tools/check_qwen4moe_clean.py
+
+  # The GPU kernels and the GPU backend of the Qwen4 MoE engine without a GPU: every q4_gpu_test_* program (each
+  # tests/qwen4moe/gpu/test_*.cpp under the CPU emulation at sub-group widths 16, 32 and 64), the same-bits cases
+  # (test_same_bits) and the tensor-core guards (test_guards) among them. One job a width, so each stays far inside a
+  # runner's hours: on a test PC the programs of one width take about 2.5 hours of one core in all (the longest,
+  # steer_dev, 18 minutes; test_same_bits at width 32 about 40), so about 45 minutes on the runner's four, after
+  # about half an hour of building. A program that ends with exit code 77 could not test something for want of a
+  # model file and shows as skipped: the quantised copies of the tiny models need llama-quantize, which the runner
+  # does not have (Q4_TINY_OPTIONAL, as in the job above); they are tested on the test PCs.
+  # Not on Windows: the emulation runs its GPU threads as POSIX fibers (cmake/qwen4moe.cmake says what a port needs).
+  qwen4moe-emu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        width: [16, 32, 64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Tiny Qwen4 models
+        run: |
+          python -m pip install --quiet numpy
+          python tools/qwen4/make_tiny_gguf.py --out bench/qwen4moe --variant all --check tests/qwen4moe/tiny_manifest.json
+      - name: Build the emulated test programs (width ${{ matrix.width }})
+        run: |
+          cmake -S tests/qwen4moe -B "$RUNNER_TEMP/build-emu" -DCMAKE_BUILD_TYPE=Release
+          targets=$(cmake --build "$RUNNER_TEMP/build-emu" --target help | grep -oE 'q4_gpu_test_[a-z0-9_]+_w${{ matrix.width }}\b' | sort -u | tr '\n' ' ')
+          test -n "$targets"
+          cmake --build "$RUNNER_TEMP/build-emu" -j 4 --target $targets
+      - name: Run them
+        env:
+          Q4_TINY_OPTIONAL: "1"
+        run: |
+          ctest --test-dir "$RUNNER_TEMP/build-emu" -R '^q4_gpu_test_.*_w${{ matrix.width }}$' -j 4 --timeout 3600 \
+                --no-tests=error --output-on-failure
