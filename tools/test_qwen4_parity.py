@@ -499,6 +499,30 @@ class SyntheticTreeTest(unittest.TestCase):
         self.t.edit("docs/SETTINGS.md", "# Settings\n", "# Settings\n\nMore words before the tables.\n")
         self.assertClean()
 
+    def test_qwen4_doc_only_allows_claimed_other_engine_setting_and_catches_qwen4_drift(self):
+        # Adding a ds4 setting already covered by setting:MAYA_DS4_* drifts sections 1/3/4 of PARITY.md;
+        # strict --check catches it, --qwen4-doc-only allows it so unrelated engine PRs stay green.
+        self.t.edit("docs/SETTINGS.md", "| `MAYA_DS4_SLOT_GB` | 8 | the room they take |\n",
+                    "| `MAYA_DS4_SLOT_GB` | 8 | the room they take |\n"
+                    "| `MAYA_DS4_EXTRA_OPT` | 0 | another ds4 knob |\n")
+        self.assertFinding(r"PARITY\.md is not what the tool writes")
+        code, out = call("--root", self.tmp, "--check", "--qwen4-doc-only")
+        self.assertEqual(code, 0, out)
+        # An unclaimed setting still fails --qwen4-doc-only.
+        self.t.edit("docs/SETTINGS.md", "| `MAYA_DS4_EXTRA_OPT` | 0 | another ds4 knob |\n",
+                    "| `MAYA_DS4_EXTRA_OPT` | 0 | another ds4 knob |\n"
+                    "| `UNCLAIMED_KNOB` | 0 | no row claims this |\n")
+        code, out = call("--root", self.tmp, "--check", "--qwen4-doc-only")
+        self.assertEqual(code, 1, out)
+        self.assertIn("no row: setting UNCLAIMED_KNOB", out)
+        self.t.edit("docs/SETTINGS.md", "| `UNCLAIMED_KNOB` | 0 | no row claims this |\n", "")
+        # A change to parity_map.json (section 2) still fails --qwen4-doc-only until --write is run.
+        rows = self.t.rows()
+        self.t.set_rows([dict(r, status="planned: 3A (Sampling)") if r["id"] == "speed-stat" else r for r in rows])
+        code, out = call("--root", self.tmp, "--check", "--qwen4-doc-only")
+        self.assertEqual(code, 1, out)
+        self.assertIn("PARITY.md is not what the tool writes", out)
+
     def test_a_missing_engine_source_fails(self):
         self.t.remove("src/ling/ling_main.cu")
         self.assertFinding(r"source missing: src/ling/ling_main\.cu \(engine ling\)")
@@ -645,7 +669,7 @@ class PatternTest(unittest.TestCase):
                      os.path.isfile(os.path.join(ROOT, P.ENGINES[0][1])), "not a full Project Maya tree")
 class RepositoryTest(unittest.TestCase):
     def test_check_passes_on_the_tree(self):
-        code, out = call("--root", ROOT, "--check")
+        code, out = call("--root", ROOT, "--check", "--qwen4-doc-only")
         self.assertEqual(code, 0, "run python3 tools/qwen4/parity_inventory.py, fix the map or run it with "
                                   "--write:\n" + out)
         self.assertIn("parity: clean", out)
