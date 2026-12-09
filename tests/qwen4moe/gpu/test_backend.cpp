@@ -2880,7 +2880,7 @@ void test_sm75_tc() {
         q4k_sm75_chk::sm75_selftest_coverage full{};
         full.bits = q4k_sm75_chk::cov_all;
         CHECK(full.complete(), "sm75_tc: full coverage complete");
-        for (uint32_t b = 0; b < 4; ++b) {
+        for (uint32_t b = 0; b < 5; ++b) {
             q4k_sm75_chk::sm75_selftest_coverage c = full;
             c.bits &= ~(1u << b);
             CHECK(!c.complete(), "sm75_tc: missing bit %u must fail complete()", b);
@@ -2915,7 +2915,7 @@ void test_sm75_tc() {
 
         q4k_sm75_chk::sm75_selftest_coverage cov{};
         q4g_sm75_tc_test_prepare(&c75, "auto", false, false, &cov);
-        CHECK(c75.sm75_tc_state == 2 && cov.complete() && cov.cases_verified == 4u,
+        CHECK(c75.sm75_tc_state == 2 && cov.complete() && cov.cases_verified == 5u,
               "sm75_tc: self-check passes after transient alloc_fail (state=%d cases=%u)", (int) c75.sm75_tc_state,
               cov.cases_verified);
 
