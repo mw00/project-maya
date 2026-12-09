@@ -217,7 +217,14 @@ __global__ void Q4_LAUNCH_BOUNDS(Q4_TC_NT) q4k_tc_hgemm_hip_bf16_entry(const q4a
 template <uint32_t WTYPE>
 __global__ void Q4_LAUNCH_BOUNDS(Q4_TC_NT) q4k_tc_mix4_hip_bf16_entry(const q4a_tc_gemm a, const float * xn, int ldx) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
-    q4k_tc_mix4_hip_bf16<WTYPE>(q4_item(), lds, a, xn, ldx);
+    q4k_tc_mix4_hip_bf16<WTYPE, false, false>(q4_item(), lds, a, xn, ldx);
+}
+
+template <uint32_t WTYPE, bool BF16_XN>
+__global__ void Q4_LAUNCH_BOUNDS(Q4_TC_NT)
+    q4k_tc_mix4_hip_bf16_direct_entry(const q4a_tc_gemm a, const void * xn_ptr, int ldx) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_tc_mix4_hip_bf16<WTYPE, true, BF16_XN>(q4_item(), lds, a, xn_ptr, ldx);
 }
 
 template <uint32_t WTYPE>
@@ -1102,6 +1109,45 @@ void q4g_hc_up_mix_tc(q4g_stream_t s, const q4a_hc_mix & a, const q4g_tc_bufs & 
     }
 }
 
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+void q4g_hc_up_mix_hip_bf16_direct(q4g_stream_t s, const q4a_hc_mix & a, const uint16_t * xn16, int32_t ldx16) {
+    if (a.T <= 0 || a.n_embd <= 0 || a.hc <= 0) {
+        return;
+    }
+    const int32_t D   = a.hc * a.n_embd;
+    const int32_t ldk = q4k_tc_ldk(a.w_up.n_in);
+    q4a_mm        gm{};
+    gm.w     = a.w_up;
+    gm.x     = a.lo;
+    gm.ldx   = a.ldl;
+    gm.y     = a.mixed;
+    gm.ldy   = a.ldm;
+    gm.T     = a.T;
+    gm.epi   = q4_epi_scale;
+    gm.alpha = a.w_up.scale;
+
+    q4a_tc_gemm ga{};
+    ga.mm      = gm;
+    ga.x16     = nullptr;
+    ga.row_off = 0;
+    ga.n_rows  = D;
+    ga.ldk     = ldk;
+    ga.swz     = 0;
+    const dim3       grid((unsigned) a.n_embd / 32, (unsigned) (a.T + 63) / 64);
+    constexpr size_t sm = q4k_tc_hgemm_amd_lds<128, 64>();
+    if (xn16 != nullptr) {
+        auto * k = (a.w_up.type == q4::T_I8G128) ? &q4k_tc_mix4_hip_bf16_direct_entry<q4::T_I8G128, true>
+                                                 : &q4k_tc_mix4_hip_bf16_direct_entry<q4::T_BF16, true>;
+        Q4_LAUNCH(k, grid, dim3(Q4_TC_NT), sm, s, ga, (const void *) xn16, ldx16);
+    } else {
+        auto * k = (a.w_up.type == q4::T_I8G128) ? &q4k_tc_mix4_hip_bf16_direct_entry<q4::T_I8G128, false>
+                                                 : &q4k_tc_mix4_hip_bf16_direct_entry<q4::T_BF16, false>;
+        Q4_LAUNCH(k, grid, dim3(Q4_TC_NT), sm, s, ga, (const void *) a.xn, a.ldx);
+    }
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+#endif
+
 void q4g_gemm_tc_check() {
     q4g_check_kernel(&q4k_tc_x_entry<Q4_TC_NT, true>, Q4_TC_NT, "q4k_tc_x_to_f16<256, true>");
     q4g_check_kernel(&q4k_tc_hcmix_entry<Q4_TC_NT>, Q4_TC_NT, "q4k_tc_hc_mix_gate<256>");
@@ -1199,6 +1245,14 @@ void q4g_gemm_tc_check() {
                          "q4k_tc_hgemm_hip_bf16<64,128,I8G128>");
         q4g_check_kernel(&q4k_tc_mix4_hip_bf16_entry<q4::T_BF16>, Q4_TC_NT, "q4k_tc_mix4_hip_bf16<BF16>");
         q4g_check_kernel(&q4k_tc_mix4_hip_bf16_entry<q4::T_I8G128>, Q4_TC_NT, "q4k_tc_mix4_hip_bf16<I8G128>");
+        q4g_check_kernel(&q4k_tc_mix4_hip_bf16_direct_entry<q4::T_BF16, false>, Q4_TC_NT,
+                         "q4k_tc_mix4_hip_bf16_direct<BF16,false>");
+        q4g_check_kernel(&q4k_tc_mix4_hip_bf16_direct_entry<q4::T_BF16, true>, Q4_TC_NT,
+                         "q4k_tc_mix4_hip_bf16_direct<BF16,true>");
+        q4g_check_kernel(&q4k_tc_mix4_hip_bf16_direct_entry<q4::T_I8G128, false>, Q4_TC_NT,
+                         "q4k_tc_mix4_hip_bf16_direct<I8G128,false>");
+        q4g_check_kernel(&q4k_tc_mix4_hip_bf16_direct_entry<q4::T_I8G128, true>, Q4_TC_NT,
+                         "q4k_tc_mix4_hip_bf16_direct<I8G128,true>");
         q4g_check_kernel(&q4k_tc_hc_down_hip_bf16_entry<q4::T_BF16>, Q4_TC_NT, "q4k_tc_hc_down_hip_bf16<BF16>");
         q4g_check_kernel(&q4k_tc_hc_down_hip_bf16_entry<q4::T_I8G128>, Q4_TC_NT, "q4k_tc_hc_down_hip_bf16<I8G128>");
     }

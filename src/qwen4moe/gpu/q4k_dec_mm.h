@@ -2638,6 +2638,283 @@ Q4_DEV void q4k_dec_i8g128_f32x(const q4_item & it, unsigned char * lds, const q
     }
 }
 
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+// Compact per-slot descriptor for zero-spill HIP multi-GEMV (shared x, ldx, n_in, T across up to 4 slots).
+struct q4a_dec_slot_hip {
+    const uint8_t * data;
+    uint64_t        row_bytes;
+    float *         y;
+    float *         y2;
+    const float *   col_scale;
+    int32_t         n_out;
+    int32_t         ldy;
+    int32_t         ldy2;
+    int32_t         n_lo;
+    uint32_t        type;
+    int32_t         epi;
+    float           alpha;
+};
+
+Q4_DEV void q4k_dec_slot_store_hip(const q4a_dec_slot_hip & m, int r, int t, float v) {
+    if (m.epi == q4_epi_scale) {
+        v = v * m.alpha;
+    } else if (m.epi == q4_epi_col) {
+        v = v * m.col_scale[t];
+    } else if (m.epi == q4_epi_scale_silu_lo) {
+        v = v * m.alpha;
+        if (r < m.n_lo) {
+            v = q4x_silu(v);
+        } else if (m.y2 != nullptr) {
+            m.y2[(int64_t) t * m.ldy2 + (r - m.n_lo)] = v;
+            return;
+        }
+    }
+    m.y[(int64_t) t * m.ldy + r] = v;
+}
+
+// Zero-spill HIP multi-GEMV for T_I8G128 (ALL_I8=true) or mixed T_I8G128+T_BF16 (ALL_I8=false): selects one compact
+// descriptor into SGPRs once per workgroup (eliminates 80 B/thread stack spill in q4k_dec_mixed_v2_multi).
+template <int NT, int G32, int TC, bool ALL_I8>
+Q4_DEV void q4k_dec_mixed_v2_multi_hip(const q4_item & it, unsigned char * lds, const float * x, int32_t ldx,
+                                       int32_t n_in, int32_t T, const q4a_dec_slot_hip s0m, const q4a_dec_slot_hip s1m,
+                                       const q4a_dec_slot_hip s2m, const q4a_dec_slot_hip s3m, int s0, int s1, int s2) {
+    static_assert(NT == 128 || NT == 256, "q4k_dec_mixed_v2_multi_hip: NT is 128 or 256");
+    static_assert(G32 == 1 || G32 == 4 || G32 == 8, "q4k_dec_mixed_v2_multi_hip: G32 is 1, 4 or 8");
+    static_assert(TC == 1 || TC == 2 || TC == 4 || TC == 8, "q4k_dec_mixed_v2_multi_hip: TC is 1, 2, 4 or 8");
+    const int        bx  = it.bx();
+    int              bx0 = 0;
+    q4a_dec_slot_hip m   = s0m;
+    if (bx < s0) {
+        bx0 = 0;
+        m   = s0m;
+    } else if (bx < s0 + s1) {
+        bx0 = s0;
+        m   = s1m;
+    } else if (bx < s0 + s1 + s2) {
+        bx0 = s0 + s1;
+        m   = s2m;
+    } else {
+        bx0 = s0 + s1 + s2;
+        m   = s3m;
+    }
+
+    constexpr int   W    = G32 * 32;
+    constexpr int   R    = NT / W;
+    const int       tid  = it.tid();
+    const int       rl   = tid / W;
+    const int       lane = tid - rl * W;
+    const int       r    = (bx - bx0) * R + rl;
+    const bool      live = m.data != nullptr && r < m.n_out;
+    const bool      xa16 = ((uintptr_t) x & 15u) == 0u && ((ldx & 3) == 0);
+
+    float acc[TC];
+    Q4_UNROLL
+    for (int t = 0; t < TC; ++t) {
+        acc[t] = 0.0f;
+    }
+
+    if (ALL_I8 || m.type == q4::T_I8G128) {
+        const int       n16 = n_in >> 4;
+        const uint8_t * row = live ? (m.data + (uint64_t) r * m.row_bytes) : nullptr;
+        const float *   wsc = live ? reinterpret_cast<const float *>(row + n_in) : nullptr;
+        auto dot16 = [&](const q4f_w4 & uv, float sw, int i16) {
+            const int   off = 16 * i16;
+            const float w0  = (float) (int) (int8_t) (uv.v[0] & 0xffu);
+            const float w1  = (float) (int) (int8_t) ((uv.v[0] >> 8) & 0xffu);
+            const float w2  = (float) (int) (int8_t) ((uv.v[0] >> 16) & 0xffu);
+            const float w3  = (float) (int) (int8_t) (uv.v[0] >> 24);
+            const float w4  = (float) (int) (int8_t) (uv.v[1] & 0xffu);
+            const float w5  = (float) (int) (int8_t) ((uv.v[1] >> 8) & 0xffu);
+            const float w6  = (float) (int) (int8_t) ((uv.v[1] >> 16) & 0xffu);
+            const float w7  = (float) (int) (int8_t) (uv.v[1] >> 24);
+            const float w8  = (float) (int) (int8_t) (uv.v[2] & 0xffu);
+            const float w9  = (float) (int) (int8_t) ((uv.v[2] >> 8) & 0xffu);
+            const float w10 = (float) (int) (int8_t) ((uv.v[2] >> 16) & 0xffu);
+            const float w11 = (float) (int) (int8_t) (uv.v[2] >> 24);
+            const float w12 = (float) (int) (int8_t) (uv.v[3] & 0xffu);
+            const float w13 = (float) (int) (int8_t) ((uv.v[3] >> 8) & 0xffu);
+            const float w14 = (float) (int) (int8_t) ((uv.v[3] >> 16) & 0xffu);
+            const float w15 = (float) (int) (int8_t) (uv.v[3] >> 24);
+            Q4_UNROLL
+            for (int t = 0; t < TC; ++t) {
+                if (TC == 1 || t < T) {
+                    const float * xp = x + (int64_t) t * ldx + off;
+                    float         x0, x1, x2, x3, x4, x5, x6, x7;
+                    q4d_ld4_xg(xp + 0, xa16, x0, x1, x2, x3);
+                    q4d_ld4_xg(xp + 4, xa16, x4, x5, x6, x7);
+                    float s = q4_fma(w0, x0, q4_fma(w1, x1, q4_fma(w2, x2, w3 * x3)));
+                    s       = q4_fma(w4, x4, q4_fma(w5, x5, q4_fma(w6, x6, q4_fma(w7, x7, s))));
+                    q4d_ld4_xg(xp + 8, xa16, x0, x1, x2, x3);
+                    q4d_ld4_xg(xp + 12, xa16, x4, x5, x6, x7);
+                    s       = q4_fma(w8, x0, q4_fma(w9, x1, q4_fma(w10, x2, q4_fma(w11, x3, s))));
+                    s       = q4_fma(w12, x4, q4_fma(w13, x5, q4_fma(w14, x6, q4_fma(w15, x7, s))));
+                    acc[t]  = q4_fma(s, sw, acc[t]);
+                }
+            }
+        };
+        if (live && lane < n16) {
+            q4f_w4 w_cur  = q4d_ld16_g(row + 16 * lane);
+            float  sw_cur = wsc[lane >> 3];
+            for (int i = lane; i < n16; i += W) {
+                const int nxt = i + W;
+                q4f_w4    w_nxt{};
+                float     sw_nxt = 0.0f;
+                if (nxt < n16) {
+                    w_nxt  = q4d_ld16_g(row + 16 * nxt);
+                    sw_nxt = wsc[nxt >> 3];
+                }
+                dot16(w_cur, sw_cur, i);
+                w_cur  = w_nxt;
+                sw_cur = sw_nxt;
+            }
+        }
+    } else if constexpr (!ALL_I8) {
+        const int       n8   = n_in >> 3;
+        const uint8_t * row  = live ? (m.data + (uint64_t) r * m.row_bytes) : nullptr;
+        const bool      wa16 = live && ((uintptr_t) row & 15u) == 0u;
+        if (live) {
+            for (int i = lane; i < n8; i += W) {
+                q4f_w4 u{};
+                if (wa16) {
+                    u = q4d_ld16_g(row + 16 * i);
+                } else {
+                    const uint16_t * wp = reinterpret_cast<const uint16_t *>(row + 16 * i);
+                    u.v[0]              = (uint32_t) wp[0] | ((uint32_t) wp[1] << 16);
+                    u.v[1]              = (uint32_t) wp[2] | ((uint32_t) wp[3] << 16);
+                    u.v[2]              = (uint32_t) wp[4] | ((uint32_t) wp[5] << 16);
+                    u.v[3]              = (uint32_t) wp[6] | ((uint32_t) wp[7] << 16);
+                }
+                const float w0 = q4_as_f32((u.v[0] & 0xffffu) << 16);
+                const float w1 = q4_as_f32(u.v[0] & 0xffff0000u);
+                const float w2 = q4_as_f32((u.v[1] & 0xffffu) << 16);
+                const float w3 = q4_as_f32(u.v[1] & 0xffff0000u);
+                const float w4 = q4_as_f32((u.v[2] & 0xffffu) << 16);
+                const float w5 = q4_as_f32(u.v[2] & 0xffff0000u);
+                const float w6 = q4_as_f32((u.v[3] & 0xffffu) << 16);
+                const float w7 = q4_as_f32(u.v[3] & 0xffff0000u);
+                Q4_UNROLL
+                for (int t = 0; t < TC; ++t) {
+                    if (TC == 1 || t < T) {
+                        const float * xp = x + (int64_t) t * ldx + 8 * i;
+                        float         x0, x1, x2, x3, x4, x5, x6, x7;
+                        q4d_ld4_xg(xp + 0, xa16, x0, x1, x2, x3);
+                        q4d_ld4_xg(xp + 4, xa16, x4, x5, x6, x7);
+                        acc[t] = q4_fma(w0, x0, q4_fma(w1, x1, q4_fma(w2, x2, q4_fma(w3, x3, acc[t]))));
+                        acc[t] = q4_fma(w4, x4, q4_fma(w5, x5, q4_fma(w6, x6, q4_fma(w7, x7, acc[t]))));
+                    }
+                }
+            }
+        }
+    }
+
+    if constexpr (G32 == 1) {
+        (void) lds;
+        Q4_UNROLL
+        for (int t = 0; t < TC; ++t) {
+            float v = q4_sum16(it, acc[t]);
+            v       = v + q4_shfl_xor(it, v, 16);
+            if (live && lane == 0 && (TC == 1 || t < T)) {
+                q4k_dec_slot_store_hip(m, r, t, v);
+            }
+        }
+    } else {
+        float *   red = (float *) lds;
+        const int w16 = tid >> 4;
+        const int l16 = tid & 15;
+        Q4_UNROLL
+        for (int t = 0; t < TC; ++t) {
+            const float s = q4_sum16(it, acc[t]);
+            if (l16 == 0) {
+                red[w16 * TC + t] = s;
+            }
+        }
+        q4_sync(it);
+        if (live && lane == 0) {
+            const int base_w = rl * (2 * G32);
+            Q4_UNROLL
+            for (int t = 0; t < TC; ++t) {
+                if (TC == 1 || t < T) {
+                    float v = red[base_w * TC + t];
+                    Q4_UNROLL
+                    for (int k = 1; k < 2 * G32; ++k) {
+                        v = v + red[(base_w + k) * TC + t];
+                    }
+                    q4k_dec_slot_store_hip(m, r, t, v);
+                }
+            }
+        }
+    }
+}
+
+// HIP wave-per-row (G32=1, 8 rows/WG, zero LDS, zero barriers) Q8_0 decode GEMV for tall vocab / head projections.
+template <int TC>
+Q4_DEV void q4k_dec_q8_0_w1_hip(const q4_item & it, const q4a_mm & a) {
+    static_assert(TC == 1 || TC == 2 || TC == 4 || TC == 8, "q4k_dec_q8_0_w1_hip: TC is 1, 2, 4 or 8");
+    const int       tid  = it.tid();
+    const int       w32  = tid >> 5;
+    const int       lane = tid & 31;
+    const int       r    = it.bx() * 8 + w32;
+    const uint8_t * base = q4d_expert(a.w, 0);
+    const bool      xa16 = ((uintptr_t) a.x & 15u) == 0u && ((a.ldx & 3) == 0);
+    const bool      live = base != nullptr && r < a.w.n_out;
+    float           acc[TC];
+    Q4_UNROLL
+    for (int t = 0; t < TC; ++t) {
+        acc[t] = 0.0f;
+    }
+    if (live) {
+        const uint8_t * row    = base + (uint64_t) r * a.w.row_bytes;
+        const int       nb     = a.w.n_in / 32;
+        const int       b_in_w = lane >> 1;  // 0..15
+        const int       half   = lane & 1;   // 0..1 (16 int8 values)
+        for (int bi = b_in_w; bi < nb; bi += 16) {
+            const uint8_t * b = row + (uint64_t) bi * 34u;
+            uint16_t        dh;
+            __builtin_memcpy(&dh, b, 2);
+            const float d = q4_f16_to_f32(dh);
+            uint32_t    qw[4];
+            __builtin_memcpy(qw, b + 2 + half * 16, 16);
+            const int xoff = bi * 32 + half * 16;
+            float     s[TC];
+            Q4_UNROLL
+            for (int t = 0; t < TC; ++t) {
+                s[t] = 0.0f;
+            }
+            Q4_UNROLL
+            for (int k = 0; k < 4; ++k) {
+                const uint32_t q  = qw[k];
+                const float    w0 = (float) (int) (int8_t) (q & 0xffu);
+                const float    w1 = (float) (int) (int8_t) ((q >> 8) & 0xffu);
+                const float    w2 = (float) (int) (int8_t) ((q >> 16) & 0xffu);
+                const float    w3 = (float) (int) (int8_t) (q >> 24);
+                Q4_UNROLL
+                for (int t = 0; t < TC; ++t) {
+                    if (TC == 1 || t < a.T) {
+                        float x0, x1, x2, x3;
+                        q4d_ld4_xg(a.x + (int64_t) t * a.ldx + xoff + 4 * k, xa16, x0, x1, x2, x3);
+                        s[t] = q4_fma(w0, x0, q4_fma(w1, x1, q4_fma(w2, x2, q4_fma(w3, x3, s[t]))));
+                    }
+                }
+            }
+            Q4_UNROLL
+            for (int t = 0; t < TC; ++t) {
+                if (TC == 1 || t < a.T) {
+                    acc[t] = q4_fma(d, s[t], acc[t]);
+                }
+            }
+        }
+    }
+    Q4_UNROLL
+    for (int t = 0; t < TC; ++t) {
+        float v = q4_sum16(it, acc[t]);
+        v       = v + q4_shfl_xor(it, v, 16);
+        if (live && lane == 0 && (TC == 1 || t < a.T)) {
+            q4k_mm_store<q4::T_Q8_0>(a, r, t, v);
+        }
+    }
+}
+#endif
+
 template <int NT, int G32, int TC>
 Q4_DEV void q4k_dec_mixed_v2_multi(const q4_item & it, unsigned char * lds, const q4a_mm & a, const q4a_mm & b,
                                    const q4a_mm & c, const q4a_mm & d, int s0, int s1, int s2) {

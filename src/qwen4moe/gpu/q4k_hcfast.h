@@ -225,6 +225,119 @@ Q4_DEV void q4h_scale_store4_bf16(float * yr, bool ya16, const float * wr, bool 
     }
 }
 
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+Q4_DEV void q4h_scale_store4_bf16_only(const float * wr, bool wa16, int e, float scale, float v0, float v1, float v2,
+                                       float v3, uint16_t * x16_row) {
+    float o0 = v0 * scale, o1 = v1 * scale, o2 = v2 * scale, o3 = v3 * scale;
+    if (wr != nullptr) {
+        float w0, w1, w2, w3;
+        q4h_ld4(wr + e, wa16, w0, w1, w2, w3);
+        o0 = o0 * w0;
+        o1 = o1 * w1;
+        o2 = o2 * w2;
+        o3 = o3 * w3;
+    }
+    const uint32_t u0 = q4_as_u32(o0), u1 = q4_as_u32(o1), u2 = q4_as_u32(o2), u3 = q4_as_u32(o3);
+    const uint32_t p0 = ((u0 + 0x7fffu + ((u0 >> 16) & 1u)) >> 16) |
+                        (((u1 + 0x7fffu + ((u1 >> 16) & 1u)) >> 16) << 16);
+    const uint32_t p1 = ((u2 + 0x7fffu + ((u2 >> 16) & 1u)) >> 16) |
+                        (((u3 + 0x7fffu + ((u3 >> 16) & 1u)) >> 16) << 16);
+    *reinterpret_cast<uint64_t *>(x16_row + e) = (uint64_t) p0 | ((uint64_t) p1 << 32);
+}
+
+// HIP compact BF16-only prompt HC combine + RMSNorm: skips FP32 n.y write (saves 64 MB/layer at 2K), uses 64-bit
+// BF16 stores, and separates per-stream reduction slots in LDS (256 B) to eliminate 3 inter-stream barriers.
+template <int NT>
+Q4_DEV void q4k_hc_combine_norm_bf16_only(const q4_item & it, unsigned char * lds, const q4a_hc_combine & c,
+                                          const q4a_norm & n, uint16_t * x16, int32_t ldk) {
+    static_assert(NT == 256, "q4k_hc_combine_norm_bf16_only: NT is 256");
+    const int t = it.bx();
+    if (t >= c.T) {
+        return;
+    }
+    const int     tid  = it.tid();
+    const int     E    = c.n_embd;
+    const int     n4   = E >> 2;
+    const float * blk  = c.blk + (int64_t) t * c.ldb;
+    const bool    ba16 = ((uintptr_t) blk & 15u) == 0u;
+    float *       red  = (float *) lds;
+    float         b0 = 0.0f, b1 = 0.0f, b2 = 0.0f, b3 = 0.0f;
+    float         b4 = 0.0f, b5 = 0.0f, b6 = 0.0f, b7 = 0.0f;
+    const bool    ok0 = tid < n4;
+    const bool    ok1 = (tid + NT) < n4;
+    if (ok0) {
+        q4h_ld4(blk + 4 * tid, ba16, b0, b1, b2, b3);
+    }
+    if (ok1) {
+        q4h_ld4(blk + 4 * (tid + NT), ba16, b4, b5, b6, b7);
+    }
+    Q4_UNROLL
+    for (int s = 0; s < 4; ++s) {
+        const int     r    = t * 4 + s;
+        const float   winj = 2.0f * q4x_sigmoid(c.inject[(int64_t) t * 4 + s]);
+        float *       res  = c.res + (int64_t) t * c.ldr + (int64_t) s * E;
+        const float * wr   = n.w != nullptr ? n.w + (int64_t) (r % n.w_groups) * E : nullptr;
+        const bool    ra16 = ((uintptr_t) res & 15u) == 0u;
+        const bool    wa16 = wr != nullptr && ((uintptr_t) wr & 15u) == 0u;
+        float         v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+        float         v4 = 0.0f, v5 = 0.0f, v6 = 0.0f, v7 = 0.0f;
+        float         acc = 0.0f;
+        if (ok0) {
+            const int e = 4 * tid;
+            float     r0, r1, r2, r3;
+            q4h_ld4(res + e, ra16, r0, r1, r2, r3);
+            v0 = b0 * winj + r0;
+            v1 = b1 * winj + r1;
+            v2 = b2 * winj + r2;
+            v3 = b3 * winj + r3;
+            q4h_st4(res + e, ra16, v0, v1, v2, v3);
+            acc = q4_fma(v0, v0, q4_fma(v1, v1, q4_fma(v2, v2, q4_fma(v3, v3, acc))));
+        }
+        if (ok1) {
+            const int e = 4 * (tid + NT);
+            float     r4, r5, r6, r7;
+            q4h_ld4(res + e, ra16, r4, r5, r6, r7);
+            v4 = b4 * winj + r4;
+            v5 = b5 * winj + r5;
+            v6 = b6 * winj + r6;
+            v7 = b7 * winj + r7;
+            q4h_st4(res + e, ra16, v4, v5, v6, v7);
+            acc = q4_fma(v4, v4, q4_fma(v5, v5, q4_fma(v6, v6, q4_fma(v7, v7, acc))));
+        }
+        const float ss    = q4h_block_sum256(it, red + s * 16, acc);
+        const float scale = 1.0f / q4_sqrtf(ss / (float) E + n.eps);
+        uint16_t *  x16_s = x16 + (int64_t) t * ldk + (int64_t) s * E;
+        if (ok0) {
+            q4h_scale_store4_bf16_only(wr, wa16, 4 * tid, scale, v0, v1, v2, v3, x16_s);
+        }
+        if (ok1) {
+            q4h_scale_store4_bf16_only(wr, wa16, 4 * (tid + NT), scale, v4, v5, v6, v7, x16_s);
+        }
+    }
+    if (ldk > 4 * E) {
+        uint16_t * row16 = x16 + (int64_t) t * ldk;
+        for (int k = 4 * E + tid; k < ldk; k += NT) {
+            row16[k] = 0u;
+        }
+    }
+}
+
+// Fallback materializer if a non-BF16 consumer ever needs FP32 B_XN after compact BF16 HC combine+norm.
+template <int NT>
+Q4_DEV void q4k_bf16_to_f32_rows(const q4_item & it, const uint16_t * src, int32_t lds16, float * dst, int32_t T,
+                                 int32_t cols) {
+    const int t = it.bx();
+    if (t >= T) {
+        return;
+    }
+    const uint16_t * sr = src + (int64_t) t * lds16;
+    float *          dr = dst + (int64_t) t * cols;
+    for (int k = it.tid(); k < cols; k += NT) {
+        dr[k] = q4_as_f32((uint32_t) sr[k] << 16);
+    }
+}
+#endif
+
 template <int NT>
 Q4_DEV void q4k_hc_combine_norm(const q4_item & it, unsigned char * lds, const q4a_hc_combine & c,
                                 const q4a_norm & n, uint16_t * x16 = nullptr, int32_t ldk = 0,
@@ -1362,4 +1475,9 @@ void q4g_hc_mix_rank256(q4g_stream_t s, const q4a_hc_mix & a);
 void q4g_norm_fast_v2(q4g_stream_t s, const q4a_norm & a);
 void q4g_hc_combine_norm_v2(q4g_stream_t s, const q4a_hc_combine & c, const q4a_norm & n,
                             uint16_t * x16 = nullptr, int32_t ldk = 0);
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+void q4g_hc_combine_norm_bf16_only(q4g_stream_t s, const q4a_hc_combine & c, const q4a_norm & n, uint16_t * x16,
+                                   int32_t ldk);
+void q4g_bf16_to_f32_rows(q4g_stream_t s, const uint16_t * src, int32_t lds16, float * dst, int32_t T, int32_t cols);
+#endif
 void q4g_hcfast_check();

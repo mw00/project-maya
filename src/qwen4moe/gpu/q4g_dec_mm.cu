@@ -110,6 +110,39 @@ __global__ void Q4_LAUNCH_BOUNDS(NT)
     q4k_dec_mixed_v2_multi<NT, G32, TC>(q4_item(), lds, a, b, c, d, s0, s1, s2);
 }
 
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+template <int NT, int G32, int TC, bool ALL_I8>
+__global__ void Q4_LAUNCH_BOUNDS(NT)
+    q4k_dec_mixed_v2_multi_hip_entry(const float * x, int32_t ldx, int32_t n_in, int32_t T, const q4a_dec_slot_hip s0m,
+                                     const q4a_dec_slot_hip s1m, const q4a_dec_slot_hip s2m, const q4a_dec_slot_hip s3m,
+                                     int s0, int s1, int s2) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_dec_mixed_v2_multi_hip<NT, G32, TC, ALL_I8>(q4_item(), lds, x, ldx, n_in, T, s0m, s1m, s2m, s3m, s0, s1, s2);
+}
+
+template <int TC> __global__ void Q4_LAUNCH_BOUNDS(q4k_dec_nt) q4k_dec_q8_0_w1_hip_entry(const q4a_mm a) {
+    q4k_dec_q8_0_w1_hip<TC>(q4_item(), a);
+}
+
+namespace {
+bool q4g_dec_hip_is_gfx1151() {
+    int dev = 0;
+    if (Q4G(GetDevice)(&dev) != Q4G(Success) || dev < 0 || dev >= 64) {
+        return false;
+    }
+    static int8_t cache[64] = {};
+    if (cache[dev] != 0) {
+        return cache[dev] == 2;
+    }
+    q4g_device_prop_t p{};
+    const bool        ok = Q4G(GetDeviceProperties)(&p, dev) == Q4G(Success) &&
+                    std::strncmp(p.gcnArchName, "gfx1151", 7) == 0;
+    cache[dev] = ok ? 2 : 1;
+    return ok;
+}
+}  // namespace
+#endif
+
 template <int NT, int TC>
 __global__ void Q4_LAUNCH_BOUNDS(NT)
     q4k_dec_i8g128_swiglu_f32_entry(const q4a_mm a, const float * shgu, int32_t ld_shgu) {
@@ -364,6 +397,57 @@ void q4g_dec_bf16_v2_multi(q4g_stream_t s, const q4a_mm * a, int n, int n_cu) {
     const int    s2   = n >= 3 ? (b[2].w.n_out + rpb - 1) / rpb : 0;
     const int    s3   = n >= 4 ? (b[3].w.n_out + rpb - 1) / rpb : 0;
     const size_t qlds = g32 == 1 ? 0u : (size_t) ((nt / 16) * tc) * sizeof(float);
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+    if (q4g_dec_hip_is_gfx1151()) {
+        q4a_dec_slot_hip sl[4] = {};
+        bool             all_i8 = true;
+        for (int i = 0; i < n; ++i) {
+            sl[i].data      = b[i].w.data;
+            sl[i].row_bytes = b[i].w.row_bytes;
+            sl[i].y         = b[i].y;
+            sl[i].y2        = b[i].y2;
+            sl[i].col_scale = b[i].col_scale;
+            sl[i].n_out     = b[i].w.n_out;
+            sl[i].ldy       = b[i].ldy;
+            sl[i].ldy2      = b[i].ldy2;
+            sl[i].n_lo      = b[i].n_lo;
+            sl[i].type      = b[i].w.type;
+            sl[i].epi       = b[i].epi;
+            sl[i].alpha     = b[i].alpha;
+            if (b[i].w.type != q4::T_I8G128) {
+                all_i8 = false;
+            }
+        }
+        void (*kh)(const float *, int32_t, int32_t, int32_t, const q4a_dec_slot_hip, const q4a_dec_slot_hip,
+                   const q4a_dec_slot_hip, const q4a_dec_slot_hip, int, int, int) = nullptr;
+#define Q4_DEC_MIXV2M_HIP_PICK(TC, AI8)                                                                                \
+    kh = g32 == 1 ? (nt == 128 ? &q4k_dec_mixed_v2_multi_hip_entry<128, 1, TC, AI8>                                    \
+                               : &q4k_dec_mixed_v2_multi_hip_entry<256, 1, TC, AI8>)                                   \
+       : g32 == 4 ? (nt == 128 ? &q4k_dec_mixed_v2_multi_hip_entry<128, 4, TC, AI8>                                    \
+                               : &q4k_dec_mixed_v2_multi_hip_entry<256, 4, TC, AI8>)                                   \
+                  : &q4k_dec_mixed_v2_multi_hip_entry<256, 8, TC, AI8>;
+        if (all_i8) {
+            switch (tc) {
+                case 1: Q4_DEC_MIXV2M_HIP_PICK(1, true); break;
+                case 2: Q4_DEC_MIXV2M_HIP_PICK(2, true); break;
+                case 4: Q4_DEC_MIXV2M_HIP_PICK(4, true); break;
+                default: Q4_DEC_MIXV2M_HIP_PICK(8, true); break;
+            }
+        } else {
+            switch (tc) {
+                case 1: Q4_DEC_MIXV2M_HIP_PICK(1, false); break;
+                case 2: Q4_DEC_MIXV2M_HIP_PICK(2, false); break;
+                case 4: Q4_DEC_MIXV2M_HIP_PICK(4, false); break;
+                default: Q4_DEC_MIXV2M_HIP_PICK(8, false); break;
+            }
+        }
+#undef Q4_DEC_MIXV2M_HIP_PICK
+        Q4_LAUNCH(kh, dim3((unsigned) (s0 + s1 + s2 + s3)), dim3((unsigned) nt), qlds, s, b[0].x, b[0].ldx,
+                  b[0].w.n_in, b[0].T, sl[0], sl[1], sl[2], sl[3], s0, s1, s2);
+        Q4G_CHECK(Q4G(GetLastError)());
+        return;
+    }
+#endif
     void (*k)(const q4a_mm, const q4a_mm, const q4a_mm, const q4a_mm, int, int, int) = nullptr;
 #define Q4_DEC_BF16V2M_PICK(TC)                                                                                     \
     k = g32 == 1 ? (nt == 128 ? &q4k_dec_bf16_v2_multi_entry<128, 1, TC> : &q4k_dec_bf16_v2_multi_entry<256, 1, TC>) \
@@ -694,6 +778,57 @@ void q4g_dec_mixed_v2_multi(q4g_stream_t s, const q4a_mm * a, int n, int n_cu) {
     const int    s2   = n >= 3 ? (b[2].w.n_out + rpb - 1) / rpb : 0;
     const int    s3   = n >= 4 ? (b[3].w.n_out + rpb - 1) / rpb : 0;
     const size_t qlds = g32 == 1 ? 0u : (size_t) ((nt / 16) * tc) * sizeof(float);
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+    if (q4g_dec_hip_is_gfx1151()) {
+        q4a_dec_slot_hip sl[4] = {};
+        bool             all_i8 = true;
+        for (int i = 0; i < n; ++i) {
+            sl[i].data      = b[i].w.data;
+            sl[i].row_bytes = b[i].w.row_bytes;
+            sl[i].y         = b[i].y;
+            sl[i].y2        = b[i].y2;
+            sl[i].col_scale = b[i].col_scale;
+            sl[i].n_out     = b[i].w.n_out;
+            sl[i].ldy       = b[i].ldy;
+            sl[i].ldy2      = b[i].ldy2;
+            sl[i].n_lo      = b[i].n_lo;
+            sl[i].type      = b[i].w.type;
+            sl[i].epi       = b[i].epi;
+            sl[i].alpha     = b[i].alpha;
+            if (b[i].w.type != q4::T_I8G128) {
+                all_i8 = false;
+            }
+        }
+        void (*kh)(const float *, int32_t, int32_t, int32_t, const q4a_dec_slot_hip, const q4a_dec_slot_hip,
+                   const q4a_dec_slot_hip, const q4a_dec_slot_hip, int, int, int) = nullptr;
+#define Q4_DEC_MIXV2M_HIP_PICK(TC, AI8)                                                                                \
+    kh = g32 == 1 ? (nt == 128 ? &q4k_dec_mixed_v2_multi_hip_entry<128, 1, TC, AI8>                                    \
+                               : &q4k_dec_mixed_v2_multi_hip_entry<256, 1, TC, AI8>)                                   \
+       : g32 == 4 ? (nt == 128 ? &q4k_dec_mixed_v2_multi_hip_entry<128, 4, TC, AI8>                                    \
+                               : &q4k_dec_mixed_v2_multi_hip_entry<256, 4, TC, AI8>)                                   \
+                  : &q4k_dec_mixed_v2_multi_hip_entry<256, 8, TC, AI8>;
+        if (all_i8) {
+            switch (tc) {
+                case 1: Q4_DEC_MIXV2M_HIP_PICK(1, true); break;
+                case 2: Q4_DEC_MIXV2M_HIP_PICK(2, true); break;
+                case 4: Q4_DEC_MIXV2M_HIP_PICK(4, true); break;
+                default: Q4_DEC_MIXV2M_HIP_PICK(8, true); break;
+            }
+        } else {
+            switch (tc) {
+                case 1: Q4_DEC_MIXV2M_HIP_PICK(1, false); break;
+                case 2: Q4_DEC_MIXV2M_HIP_PICK(2, false); break;
+                case 4: Q4_DEC_MIXV2M_HIP_PICK(4, false); break;
+                default: Q4_DEC_MIXV2M_HIP_PICK(8, false); break;
+            }
+        }
+#undef Q4_DEC_MIXV2M_HIP_PICK
+        Q4_LAUNCH(kh, dim3((unsigned) (s0 + s1 + s2 + s3)), dim3((unsigned) nt), qlds, s, b[0].x, b[0].ldx,
+                  b[0].w.n_in, b[0].T, sl[0], sl[1], sl[2], sl[3], s0, s1, s2);
+        Q4G_CHECK(Q4G(GetLastError)());
+        return;
+    }
+#endif
     void (*k)(const q4a_mm, const q4a_mm, const q4a_mm, const q4a_mm, int, int, int) = nullptr;
 #define Q4_DEC_MIXV2M_PICK(TC)                                                                                        \
     k = g32 == 1 ? (nt == 128 ? &q4k_dec_mixed_v2_multi_entry<128, 1, TC> : &q4k_dec_mixed_v2_multi_entry<256, 1, TC>) \
@@ -867,6 +1002,21 @@ void q4g_dec_mm(q4g_stream_t s, const q4a_mm & a, int scale_cu) {
 #undef Q4_DEC_Q5K_PICK
         Q4_LAUNCH(k, dim3((unsigned) grid), dim3((unsigned) q4k_dec_nt), qlds, s, a);
     } else if (a.w.type == q4::T_Q8_0) {
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+        if (q4g_dec_hip_is_gfx1151() && a.w.n_out >= 1024 && (a.w.n_in / 32) >= 16) {
+            void (*kw)(const q4a_mm) = nullptr;
+            switch (tc) {
+                case 1: kw = &q4k_dec_q8_0_w1_hip_entry<1>; break;
+                case 2: kw = &q4k_dec_q8_0_w1_hip_entry<2>; break;
+                case 4: kw = &q4k_dec_q8_0_w1_hip_entry<4>; break;
+                default: kw = &q4k_dec_q8_0_w1_hip_entry<8>; break;
+            }
+            const unsigned grid = (unsigned) ((a.w.n_out + 7) / 8);
+            Q4_LAUNCH(kw, dim3(grid), dim3((unsigned) q4k_dec_nt), 0u, s, a);
+            Q4G_CHECK(Q4G(GetLastError)());
+            return;
+        }
+#endif
         void (*k)(const q4a_mm) = nullptr;
         switch (tc) {
             case 1: k = &q4k_dec_q8_0_entry<8, 1>; break;
@@ -1497,6 +1647,28 @@ void q4g_dec_mm_check() {
     Q4_DEC_CHK_V2(q4k_dec_mixed_v2_multi_entry, 256, 4, "q4k_dec_mixed_v2_multi")
     Q4_DEC_CHK_V2(q4k_dec_mixed_v2_multi_entry, 256, 8, "q4k_dec_mixed_v2_multi")
 #undef Q4_DEC_CHK_V2
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+#define Q4_DEC_CHK_HIPM(NT, G, AI8, NAME)                                                           \
+    q4g_check_kernel(&q4k_dec_mixed_v2_multi_hip_entry<NT, G, 1, AI8>, NT, NAME "<" #NT ", " #G ", 1>"); \
+    q4g_check_kernel(&q4k_dec_mixed_v2_multi_hip_entry<NT, G, 2, AI8>, NT, NAME "<" #NT ", " #G ", 2>"); \
+    q4g_check_kernel(&q4k_dec_mixed_v2_multi_hip_entry<NT, G, 4, AI8>, NT, NAME "<" #NT ", " #G ", 4>"); \
+    q4g_check_kernel(&q4k_dec_mixed_v2_multi_hip_entry<NT, G, 8, AI8>, NT, NAME "<" #NT ", " #G ", 8>");
+    Q4_DEC_CHK_HIPM(128, 1, true, "q4k_dec_i8_multi_hip")
+    Q4_DEC_CHK_HIPM(256, 1, true, "q4k_dec_i8_multi_hip")
+    Q4_DEC_CHK_HIPM(128, 4, true, "q4k_dec_i8_multi_hip")
+    Q4_DEC_CHK_HIPM(256, 4, true, "q4k_dec_i8_multi_hip")
+    Q4_DEC_CHK_HIPM(256, 8, true, "q4k_dec_i8_multi_hip")
+    Q4_DEC_CHK_HIPM(128, 1, false, "q4k_dec_mix_multi_hip")
+    Q4_DEC_CHK_HIPM(256, 1, false, "q4k_dec_mix_multi_hip")
+    Q4_DEC_CHK_HIPM(128, 4, false, "q4k_dec_mix_multi_hip")
+    Q4_DEC_CHK_HIPM(256, 4, false, "q4k_dec_mix_multi_hip")
+    Q4_DEC_CHK_HIPM(256, 8, false, "q4k_dec_mix_multi_hip")
+#undef Q4_DEC_CHK_HIPM
+    q4g_check_kernel(&q4k_dec_q8_0_w1_hip_entry<1>, q4k_dec_nt, "q4k_dec_q8_0_w1_hip<1>");
+    q4g_check_kernel(&q4k_dec_q8_0_w1_hip_entry<2>, q4k_dec_nt, "q4k_dec_q8_0_w1_hip<2>");
+    q4g_check_kernel(&q4k_dec_q8_0_w1_hip_entry<4>, q4k_dec_nt, "q4k_dec_q8_0_w1_hip<4>");
+    q4g_check_kernel(&q4k_dec_q8_0_w1_hip_entry<8>, q4k_dec_nt, "q4k_dec_q8_0_w1_hip<8>");
+#endif
     q4g_check_kernel(&q4k_dec_bf16_v2_swiglu_entry<128, 1>, 128, "q4k_dec_bf16_v2_swiglu<128, 1>");
     q4g_check_kernel(&q4k_dec_bf16_v2_swiglu_entry<128, 2>, 128, "q4k_dec_bf16_v2_swiglu<128, 2>");
     q4g_check_kernel(&q4k_dec_bf16_v2_swiglu_entry<128, 4>, 128, "q4k_dec_bf16_v2_swiglu<128, 4>");

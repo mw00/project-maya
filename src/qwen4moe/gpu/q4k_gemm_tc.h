@@ -3740,10 +3740,10 @@ Q4_DEV void q4k_tc_hgemm_hip_bf16(const q4_item & it, unsigned char * lds, const
 #endif
 }
 
-// Fused 4-stream HC up-mix direct-BF16/I8G128 WMMA kernel on AMD RDNA3/3.5/4: reads w_up and FP32 lo directly
-// (zero q4k_tc_w, zero q4k_tc_x, zero scaling) and writes mixed[t, e] directly.
-template <uint32_t WTYPE>
-Q4_DEV void q4k_tc_mix4_hip_bf16(const q4_item & it, unsigned char * lds, const q4a_tc_gemm & a, const float * xn,
+// Fused 4-stream HC up-mix direct-BF16/I8G128 WMMA kernel on AMD RDNA3/3.5/4: reads w_up and optionally FP32 lo
+// directly (zero q4k_tc_w, zero q4k_tc_x, zero scaling) and optionally BF16 xn16 (halving xn reads), writing mixed[t, e].
+template <uint32_t WTYPE, bool DIRECT_LO = false, bool BF16_XN = false>
+Q4_DEV void q4k_tc_mix4_hip_bf16(const q4_item & it, unsigned char * lds, const q4a_tc_gemm & a, const void * xn_ptr,
                                  int ldx) {
 #if defined(Q4_MMA_AMD_WMMA)
     constexpr int BE    = 32;
@@ -3786,6 +3786,16 @@ Q4_DEV void q4k_tc_mix4_hip_bf16(const q4_item & it, unsigned char * lds, const 
         const int idx = ki + k_rot;
         return (idx < n_kb ? idx : idx - n_kb) * BK;
     };
+    auto load_xb = [&](int tg, int k_base) -> q4_v4u {
+        if (tg >= a.mm.T) {
+            return zero4;
+        }
+        if constexpr (DIRECT_LO) {
+            return q4p_f32x8_to_bf16x8(a.mm.x + (int64_t) tg * a.mm.ldx + k_base + k_vec);
+        } else {
+            return *reinterpret_cast<const q4_v4u *>(a.x16 + (int64_t) tg * ldk + k_base + k_vec);
+        }
+    };
 
     q4_v4u wa[4];
     q4_v4u xb[2];
@@ -3794,16 +3804,14 @@ Q4_DEV void q4k_tc_mix4_hip_bf16(const q4_item & it, unsigned char * lds, const 
         const int k00 = k_of(0);
         Q4_UNROLL
         for (int s = 0; s < 4; ++s) {
-            const int rl   = (r_vec + s * 8) & 31;
-            const int rg   = s * n_embd + e0 + rl;
+            const int rl    = (r_vec + s * 8) & 31;
+            const int rg    = s * n_embd + e0 + rl;
             const int swz_s = (k_chk ^ (rl & 7)) * 8;
             *reinterpret_cast<q4_v4u *>(sm + (size_t) (s * BE + rl) * BK + swz_s) =
                 q4p_load_w_bf16x8<WTYPE>(wbase + (uint64_t) rg * rb, n_in, k00 + k_vec);
         }
-        *reinterpret_cast<q4_v4u *>(sm + (size_t) (BM + r_vec) * BK + k_swz) =
-            (tg0 < a.mm.T) ? *reinterpret_cast<const q4_v4u *>(a.x16 + (int64_t) tg0 * ldk + k00 + k_vec) : zero4;
-        *reinterpret_cast<q4_v4u *>(sm + (size_t) (BM + r_vec + RSTEP) * BK + k_swz) =
-            (tg1 < a.mm.T) ? *reinterpret_cast<const q4_v4u *>(a.x16 + (int64_t) tg1 * ldk + k00 + k_vec) : zero4;
+        *reinterpret_cast<q4_v4u *>(sm + (size_t) (BM + r_vec) * BK + k_swz)         = load_xb(tg0, k00);
+        *reinterpret_cast<q4_v4u *>(sm + (size_t) (BM + r_vec + RSTEP) * BK + k_swz) = load_xb(tg1, k00);
         q4_sync(it);
     }
 
@@ -3822,8 +3830,8 @@ Q4_DEV void q4k_tc_mix4_hip_bf16(const q4_item & it, unsigned char * lds, const 
                 const int rg = s * n_embd + e0 + rl;
                 wa[s]        = q4p_load_w_bf16x8<WTYPE>(wbase + (uint64_t) rg * rb, n_in, kn + k_vec);
             }
-            xb[0] = (tg0 < a.mm.T) ? *reinterpret_cast<const q4_v4u *>(a.x16 + (int64_t) tg0 * ldk + kn + k_vec) : zero4;
-            xb[1] = (tg1 < a.mm.T) ? *reinterpret_cast<const q4_v4u *>(a.x16 + (int64_t) tg1 * ldk + kn + k_vec) : zero4;
+            xb[0] = load_xb(tg0, kn);
+            xb[1] = load_xb(tg1, kn);
         }
 
         Q4_UNROLL
@@ -3857,20 +3865,29 @@ Q4_DEV void q4k_tc_mix4_hip_bf16(const q4_item & it, unsigned char * lds, const 
     for (int i = 0; i < 8; ++i) {
         const int t = tb + q4p_mma_row(i, hi);
         if (t < a.mm.T) {
-            const float   g0 = q4x_sigmoid(acc[0][i] * alp);
-            const float   g1 = q4x_sigmoid(acc[1][i] * alp);
-            const float   g2 = q4x_sigmoid(acc[2][i] * alp);
-            const float   g3 = q4x_sigmoid(acc[3][i] * alp);
-            const float * x  = xn + (int64_t) t * ldx + e;
-            a.mm.y[(int64_t) t * a.mm.ldy + e] =
-                0.25f * (g0 * x[0 * n_embd] + g1 * x[1 * n_embd] + g2 * x[2 * n_embd] + g3 * x[3 * n_embd]);
+            const float g0 = q4x_sigmoid(acc[0][i] * alp);
+            const float g1 = q4x_sigmoid(acc[1][i] * alp);
+            const float g2 = q4x_sigmoid(acc[2][i] * alp);
+            const float g3 = q4x_sigmoid(acc[3][i] * alp);
+            if constexpr (BF16_XN) {
+                const uint16_t * x16 = reinterpret_cast<const uint16_t *>(xn_ptr) + (int64_t) t * ldx + e;
+                const float      x0  = q4_as_f32((uint32_t) x16[0 * n_embd] << 16);
+                const float      x1  = q4_as_f32((uint32_t) x16[1 * n_embd] << 16);
+                const float      x2  = q4_as_f32((uint32_t) x16[2 * n_embd] << 16);
+                const float      x3  = q4_as_f32((uint32_t) x16[3 * n_embd] << 16);
+                a.mm.y[(int64_t) t * a.mm.ldy + e] = 0.25f * (g0 * x0 + g1 * x1 + g2 * x2 + g3 * x3);
+            } else {
+                const float * x = reinterpret_cast<const float *>(xn_ptr) + (int64_t) t * ldx + e;
+                a.mm.y[(int64_t) t * a.mm.ldy + e] =
+                    0.25f * (g0 * x[0 * n_embd] + g1 * x[1 * n_embd] + g2 * x[2 * n_embd] + g3 * x[3 * n_embd]);
+            }
         }
     }
 #else
     (void) it;
     (void) lds;
     (void) a;
-    (void) xn;
+    (void) xn_ptr;
     (void) ldx;
 #endif
 }
@@ -4100,5 +4117,8 @@ void q4g_hc_down_hip_bf16(q4g_stream_t s, const q4a_mm & a0, const q4a_mm & a1, 
 bool q4g_hc_mix4_supported(const q4a_hc_mix & a);
 void q4g_hc_up_mix_tc(q4g_stream_t s, const q4a_hc_mix & a, const q4g_tc_bufs & b, int32_t t_strip,
                       bool mix4 = false, const q4_gpu_caps * caps = nullptr, bool kernels2 = false);
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+void q4g_hc_up_mix_hip_bf16_direct(q4g_stream_t s, const q4a_hc_mix & a, const uint16_t * xn16, int32_t ldx16);
+#endif
 void q4g_gemm_tc_check();
 #endif
