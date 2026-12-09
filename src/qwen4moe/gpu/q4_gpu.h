@@ -172,11 +172,11 @@ static_assert(q4emu::max_block_threads == Q4_NT_MAX, "q4_gpu_emu.h and q4_gpu.h 
 #    elif defined(Q4_GPU_HIP)
 #        define Q4_DYNAMIC_SMEM(type, name)                                            \
             extern __shared__ __attribute__((aligned(16))) unsigned char q4_dsmem_[]; \
-            type * name = reinterpret_cast<type *>(q4_dsmem_)
+            [[maybe_unused]] type * name = reinterpret_cast<type *>(q4_dsmem_)
 #    else
-#        define Q4_DYNAMIC_SMEM(type, name)                           \
-            extern __shared__ __align__(16) unsigned char q4_dsmem_[]; \
-            type * name = reinterpret_cast<type *>(q4_dsmem_)
+#        define Q4_DYNAMIC_SMEM(type, name)                                    \
+            extern __shared__ __align__(16) unsigned char q4_dsmem_[];         \
+            [[maybe_unused]] type * name = reinterpret_cast<type *>(q4_dsmem_)
 #    endif
 #endif
 
