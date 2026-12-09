@@ -2388,6 +2388,43 @@ void test_i8g128_imma() {
 #endif
 }
 
+void test_fitq_selfcheck_scope() {
+#if defined(Q4_GPU_EMU) && !defined(Q4_GPU_SYCL)
+    const q4_gpu_scale_mode m_auto = q4_gpu_scale_mode::auto_mode;
+    const q4_gpu_scale_mode m_off  = q4_gpu_scale_mode::off;
+    const q4_gpu_scale_mode m_on   = q4_gpu_scale_mode::on;
+    {  // default FITQ load: all three
+        const q4g_fitq_selfchecks r = q4g_fitq_selfchecks_for(false, true, true, true, m_auto, m_auto);
+        CHECK(r.fitq_int8 && r.dense8 && r.k2_tc, "selfcheck scope: default FITQ load runs all three");
+    }
+    {  // exact mode: none, even if switches or fast_reserved are set
+        const q4g_fitq_selfchecks r = q4g_fitq_selfchecks_for(true, false, true, true, m_auto, m_auto);
+        CHECK(!r.fitq_int8 && !r.dense8 && !r.k2_tc, "selfcheck scope: exact mode runs none");
+        const q4g_fitq_selfchecks f = q4g_fitq_selfchecks_for(true, true, true, true, m_on, m_on);
+        CHECK(!f.fitq_int8 && !f.dense8 && !f.k2_tc, "selfcheck scope: exact mode runs none with switches forced on");
+    }
+    {  // MAYA_Q4_GPU_FITQ_FAST=0
+        const q4g_fitq_selfchecks r = q4g_fitq_selfchecks_for(false, true, false, true, m_auto, m_auto);
+        CHECK(!r.fitq_int8 && r.dense8 && r.k2_tc, "selfcheck scope: FITQ_FAST=0 skips FITQ IMMA check");
+    }
+    {  // MAYA_Q4_GPU_DENSE8=off
+        const q4g_fitq_selfchecks r = q4g_fitq_selfchecks_for(false, true, true, true, m_off, m_auto);
+        CHECK(r.fitq_int8 && !r.dense8 && r.k2_tc, "selfcheck scope: DENSE8=off skips 8-bit IMMA check");
+    }
+    {  // MAYA_Q4_GPU_KERNELS2=off or MAYA_Q4_GPU_GEMMTC=0
+        const q4g_fitq_selfchecks r = q4g_fitq_selfchecks_for(false, true, true, true, m_auto, m_off);
+        CHECK(r.fitq_int8 && r.dense8 && !r.k2_tc, "selfcheck scope: KERNELS2=off skips HMMA1688 check");
+        const q4g_fitq_selfchecks g = q4g_fitq_selfchecks_for(false, true, true, false, m_auto, m_auto);
+        CHECK(g.fitq_int8 && g.dense8 && !g.k2_tc, "selfcheck scope: GEMMTC=0 skips HMMA1688 check");
+    }
+    {  // MAYA_Q4_GPU_FAST=0 outside exact mode: 8-bit layers remain active, FITQ fast and TC prompts do not
+        const q4g_fitq_selfchecks r = q4g_fitq_selfchecks_for(false, false, true, true, m_auto, m_auto);
+        CHECK(!r.fitq_int8 && r.dense8 && !r.k2_tc, "selfcheck scope: FAST=0 outside exact mode runs only 8-bit check");
+    }
+    std::printf("  selfcheck scope: exact mode none, FITQ_FAST=0 / DENSE8=off / KERNELS2=off each skip theirs\n");
+#endif
+}
+
 void test_sm75_tc() {
 #if defined(Q4_GPU_EMU) && !defined(Q4_GPU_SYCL)
     // 1. Verify PTX ldmatrix.m8n8.x4 + paired mma.sync.aligned.m16n8k8 fragment mapping is bit-exact for F32
@@ -2538,6 +2575,7 @@ int main(int argc, char ** argv) {
             test_kernels2_gguf_zero_and_parity(names.empty() ? "q4tiny-sparse" : names[0]);
             test_i8g128_imma();
             test_sm75_tc();
+            test_fitq_selfcheck_scope();
         } catch (const std::exception & e) {
             CHECK(false, "kernels2: %s", e.what());
         }
@@ -2574,6 +2612,7 @@ int main(int argc, char ** argv) {
             test_verify_window_norm();
             test_kernels2_gguf_zero_and_parity(names[0]);
             test_sm75_tc();
+            test_fitq_selfcheck_scope();
             test_budget(names[0]);
             test_multi_gpu(names[0]);
         } catch (const std::exception & e) {

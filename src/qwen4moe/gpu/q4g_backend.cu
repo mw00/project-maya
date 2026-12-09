@@ -204,6 +204,28 @@ void q4g_sm75_tc_prepare(q4_gpu_caps * caps) {
     q4g_sm75_tc_prepare_mode(caps, q4k_sm75_chk::env_mode());
 }
 
+// Start-up self-checks of a FITQ load: run each only when its kernels can actually be selected.
+//   fitq_int8  INT8 matrix products of the fast FITQ path (off in exact mode, when fast scratch is not reserved, or MAYA_Q4_GPU_FITQ_FAST=0)
+//   dense8     INT8 matrix products of 8-bit dense layers (off in exact mode or when MAYA_Q4_GPU_DENSE8=off)
+//   k2_tc      HMMA1688 chunked DeltaNet & QSA score (off in exact mode, when fast scratch is not reserved, MAYA_Q4_GPU_GEMMTC=0, or MAYA_Q4_GPU_KERNELS2=off)
+struct q4g_fitq_selfchecks {
+    bool fitq_int8 = false;
+    bool dense8    = false;
+    bool k2_tc     = false;
+};
+
+q4g_fitq_selfchecks q4g_fitq_selfchecks_for(bool repeatable, bool fast_reserved, bool fitq_fast, bool gemmtc,
+                                            q4_gpu_scale_mode dense8, q4_gpu_scale_mode kernels2) {
+    q4g_fitq_selfchecks r;
+    if (repeatable) {
+        return r;
+    }
+    r.fitq_int8 = fast_reserved && fitq_fast;
+    r.dense8    = dense8 != q4_gpu_scale_mode::off;
+    r.k2_tc     = fast_reserved && gemmtc && kernels2 != q4_gpu_scale_mode::off;
+    return r;
+}
+
 #if defined(Q4_GPU_EMU)
 void q4g_sm75_tc_test_reset() {
     auto & cache = q4k_sm75_chk::state_cache();
@@ -415,7 +437,8 @@ std::atomic<uint64_t> & q4g_kernels2_global_counter() {
 
 class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_multi_ops, public q4_dev_hcfast_ops {
   public:
-    explicit q4g_ops(const std::vector<int> & devices) : q4g_ops_base(devices) {
+    explicit q4g_ops(const std::vector<int> & devices, bool repeatable = false)
+        : q4g_ops_base(devices), repeatable_(repeatable) {
         for (int d = 0; d < n_devices(); ++d) {
             (void) stream(q4_launch{d, q4_queue_compute});  // the current device for the checks (rule R4)
             q4g_gemv_check();
@@ -517,6 +540,12 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         return di;
     }
     void reserve_fast(int dev, uint64_t floats) override {
+        if (dev >= 0) {
+            if ((size_t) dev >= fast_dev_.size()) {
+                fast_dev_.resize((size_t) dev + 1, 0);
+            }
+            fast_dev_[(size_t) dev] = 1;
+        }
         if ((size_t) dev >= q8_.size()) {
             q8_.resize((size_t) dev + 1, nullptr);
             q8_n_.resize((size_t) dev + 1, 0);
@@ -567,9 +596,23 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         }
         if (dev >= 0 && (size_t) dev < caps_.size()) {
             Q4G_CHECK(Q4G(SetDevice)(runtime_id(dev)));
-            q4g_fitq_prepare_imma(&caps_[(size_t) dev].gpu);
-            q4g_i8g128_imma_prepare(&caps_[(size_t) dev].gpu);
-            q4g_sm75_tc_prepare(&caps_[(size_t) dev].gpu);
+            q4_gpu_caps &             gc       = caps_[(size_t) dev].gpu;
+            const bool                fast_dev = (size_t) dev < fast_dev_.size() && fast_dev_[(size_t) dev] != 0;
+            const q4g_fitq_selfchecks sc =
+                q4g_fitq_selfchecks_for(repeatable_, fast_dev, fitq_fast_, gemmtc_, q4_gpu_dense8_env(),
+                                        q4_gpu_kernels2_env());
+            gc.fitq_imma_state   = 0;
+            gc.i8g128_imma_state = 0;
+            gc.sm75_tc_state     = 0;
+            if (sc.fitq_int8) {
+                q4g_fitq_prepare_imma(&gc);
+            }
+            if (sc.dense8) {
+                q4g_i8g128_imma_prepare(&gc);
+            }
+            if (sc.k2_tc) {
+                q4g_sm75_tc_prepare(&gc);
+            }
         }
     }
 
@@ -2186,6 +2229,8 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     std::vector<q4g_tc_bufs> tc_;
     std::vector<float *>  q8_;
     std::vector<uint64_t> q8_n_;
+    std::vector<uint8_t>  fast_dev_;   // 1: fast scratch reserved for this device
+    bool                  repeatable_ = false;
     std::vector<float *>  fitq_;
     std::vector<uint64_t> fitq_n_;
 };
@@ -2199,7 +2244,7 @@ uint64_t q4g_kernels2_launch_count() {
 namespace q4 {
 
 std::unique_ptr<q4_dev_ops> make_gpu_dev_ops(const gpu_backend_options & opt) {
-    return std::unique_ptr<q4_dev_ops>(new q4g_ops(opt.devices));
+    return std::unique_ptr<q4_dev_ops>(new q4g_ops(opt.devices, opt.repeatable));
 }
 
 std::unique_ptr<backend> make_gpu_backend(const model & m, const gpu_backend_options & opt) {
