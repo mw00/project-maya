@@ -356,10 +356,22 @@ class dev_backend final : public q4::backend {
         if (const char * e = std::getenv("MAYA_Q4_GPU_PREFILL")) {
             prefill_ = std::atoi(e);
         }
-        // graphs: enabled only when every participating device supports them (not HIP RDNA)
+        // graphs: enabled only when every participating device supports them. On HIP RDNA, enable by default on
+        // discrete RDNA 3+ cards (gfx11+ and not integrated), keeping RDNA 1/2 (gfx10*) and integrated APUs off
+        // unless overridden by MAYA_Q4_GPU_GRAPHS.
+        auto hip_graphs_default = [](const q4_dev_info & di) -> bool {
+            if (di.backend != "hip" || di.arch.rfind("gfx1", 0) != 0) {
+                return true;
+            }
+            if (di.integrated) {
+                return false;
+            }
+            return di.arch.size() >= 5 && di.arch.rfind("gfx10", 0) != 0 &&
+                   di.arch[4] >= '1' && di.arch[4] <= '9';
+        };
         bool all_graphs = true;
         for (const q4_dev_info & di : dis) {
-            all_graphs = all_graphs && di.graphs && !(di.backend == "hip" && di.arch.rfind("gfx1", 0) == 0);
+            all_graphs = all_graphs && di.graphs && hip_graphs_default(di);
         }
         graphs_ = all_graphs;
         if (const char * e = std::getenv("MAYA_Q4_GPU_GRAPHS")) {
