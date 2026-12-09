@@ -15,6 +15,7 @@
 #include "ds4_cache_swap.hpp"
 #include "ds4_cpu_exl3.hpp"
 #include "ds4_ablate.hpp"
+#include "ds4_fly.hpp"
 #include "../core/ablate_capture.hpp"   // (MAYA_ABLATE_CAPTURE: the direction fitting's read-out)
 #include "ds4_engram_io.hpp"
 #include "ds4_draft_placement.hpp"
@@ -19349,6 +19350,7 @@ struct Model::Impl {
             if (!peer_ok()) return false;
             CK(cudaStreamSynchronize(hd.st));
             while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
+            if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), 0.0f, hd.logits, hd);
             next = h_idx[m];
         } else {
             // row i keeps draft i with probability min(1, p(d) / q(d)), else draws from the residual max(0, p - q)
@@ -19384,6 +19386,7 @@ struct Model::Impl {
             if (!peer_ok()) return false;
             CK(cudaStreamSynchronize(hd.st));
             while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
+            if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), temperature, hd.logits, hd);
             next = m < n ? h_idx[m]
                          : sample_row(n, temperature, top_p, top_k, min_p, seed, counter + (uint64_t) n, cur_bias,
                                       p0 + 1 + n);
@@ -19409,6 +19412,46 @@ struct Model::Impl {
         return true;
     }
 
+    // DS4_FLY_WINDOW=1|2 (opt-in, CHANGES THE ANSWERS; 0 = the exact rule untouched): approximate speculative
+    // verification after FLy (arXiv:2511.22972, ds4_fly.hpp).  A verify window's first mismatch is deferred - the
+    // draft kept - when the next w drafts match their picks and the draft passes the target's guard on its row
+    // (DS4_FLY_TOPK rank below it, default 8, <= 0 off; DS4_FLY_MIN_P p(d) >= min_p p(max), default 0.02, <= 0 off).
+    // DS4_FLY_STATS=1: the counters to stderr every 256 windows.  The guard reads the row's raw logits (no penalties
+    // or logit_bias) at the request's temperature (1 when greedy)
+    static const maya::ds4::FlyCfg& fly_cfg() {
+        static const maya::ds4::FlyCfg c =
+            maya::ds4::fly_parse(ds4_env("DS4_FLY_WINDOW"), ds4_env("DS4_FLY_TOPK"), ds4_env("DS4_FLY_MIN_P"));
+        return c;
+    }
+    maya::ds4::FlyStats fly_st;
+    std::vector<float> fly_buf;
+    // the picks `pick` of a verify window of n drafts, the exact rule keeping m: the drafts FLy keeps; lg: the window's
+    // first logits row on the head device (set as the current device by the caller), its stream hd.st
+    int fly_apply(int m, int n, const int* pick, const int* drafts, float temperature, const float* lg, Dev& hd) {
+        const maya::ds4::FlyCfg& c = fly_cfg();
+        const int V = g.vocab;
+        uint64_t deferred = 0;
+        const int kept = maya::ds4::fly_extend(m, n, pick, drafts, c, [&](int row, int tok) {
+            if (c.topk <= 0 && c.min_p <= 0.0f) return true;
+            fly_buf.resize((size_t) V);
+            if (cudaMemcpyAsync(fly_buf.data(), lg + (size_t) row * V, (size_t) V * sizeof(float), cudaMemcpyDeviceToHost,
+                                hd.st) != cudaSuccess ||
+                cudaStreamSynchronize(hd.st) != cudaSuccess)
+                return false;   // (the row did not come: the exact rule)
+            return maya::ds4::fly_guard_host(fly_buf.data(), V, tok, temperature, c);
+        }, &deferred);
+        ++fly_st.windows;
+        fly_st.drafts += (uint64_t) n;
+        fly_st.deferred += deferred;
+        fly_st.rejected += kept < n;
+        static const bool stats = ds4_env("DS4_FLY_STATS") != nullptr && std::atoi(ds4_env("DS4_FLY_STATS")) != 0;
+        if (stats && (fly_st.windows & 255) == 0)
+            std::fprintf(stderr, "ds4 fly: windows=%llu drafts=%llu fly_deferred=%llu fly_rejected=%llu (window %d topk %d min_p %g)\n",
+                         (unsigned long long) fly_st.windows, (unsigned long long) fly_st.drafts,
+                         (unsigned long long) fly_st.deferred, (unsigned long long) fly_st.rejected, c.window, c.topk,
+                         (double) c.min_p);
+        return kept;
+    }
     // a verified window keeps its first `keep` positions: the ring rows and the compressors' state of the rest undone
     // (the compressed KV and the index keys past them are written again when those positions come)
     void rollback(int64_t p0, int T, int keep) {
@@ -25543,6 +25586,7 @@ struct Model::Impl {
             CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) r.n * 4, cudaMemcpyDeviceToHost, hd.st));
             CK(cudaStreamSynchronize(hd.st));
             while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
+            if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), 0.0f, lg, hd);
             next = h_idx[m];
         } else {   // (the drafter's argmax: q a point at each draft - verify()'s rule)
             maya::kernels::SamplerParams sp;
@@ -25570,6 +25614,7 @@ struct Model::Impl {
                 CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st));
                 CK(cudaStreamSynchronize(hd.st));
                 while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
+                if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), temperature, lg, hd);
             }
             if (m < n) next = h_idx[m];
             else {   // (every draft kept: the row after them, as sample_row's - its counter counter + n)
