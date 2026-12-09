@@ -351,8 +351,19 @@ public:
     /// together.  can_draft_multi: whether these conversations fit one pass (their blocks in a window, each its
     /// block's room in its context); else each drafts alone with draft().
     bool can_draft_multi(const int* seqs, int n) const;
+    /// DS4_DSPARK_SAMPLE=1: with a DraftChain a sampled conversation's drafts are drawn from the drafter's distribution
+    /// through the conversation's chain - the same temperature / top_p / top_k / min_p / seed and the counter its
+    /// verify_multi() will start at, as draft() takes them - and verify_multi() keeps each by min(1, p / q), as
+    /// verify() does.  chains[i] for seqs[i]; temperature 0 (or no chains, or the setting off): the drafter's argmax,
+    /// as before.  A request with penalties must pass temperature 0 (draft()'s rule).
+    struct DraftChain {
+        float temperature = 0.0f, top_p = 1.0f;
+        int top_k = 0;
+        float min_p = 0.0f;
+        uint64_t seed = 0, counter = 0;
+    };
     bool draft_multi(const int* seqs, const int* ys, int n, std::vector<std::vector<int>>& drafts,
-                     std::vector<std::vector<float>>& conf, std::string& err);
+                     std::vector<std::vector<float>>& conf, std::string& err, const DraftChain* chains = nullptr);
     bool verify_multi(int i, const std::vector<int>& drafts, float temperature, float top_p, int top_k, float min_p,
                       uint64_t seed, uint64_t counter, int& accepted, int& next, std::string& err);
 
