@@ -2389,7 +2389,7 @@ void test_i8g128_imma() {
 }
 
 void test_sm75_tc() {
-#if defined(Q4_GPU_EMU)
+#if defined(Q4_GPU_EMU) && !defined(Q4_GPU_SYCL)
     // 1. Verify PTX ldmatrix.m8n8.x4 + paired mma.sync.aligned.m16n8k8 fragment mapping is bit-exact for F32
     //    accumulation (and accurate for F16 accumulation) against direct K=16 dot products.
     {

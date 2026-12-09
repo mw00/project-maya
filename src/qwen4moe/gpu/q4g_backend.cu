@@ -50,9 +50,9 @@
 #include "q4k_ple.h"
 #include "q4k_qsa.h"
 #include "q4k_selftest.h"
+#include "q4k_sm75_tc_check.h"
 
 #include <algorithm>
-#include "q4k_sm75_tc_check.h"
 #include <atomic>
 #include <cinttypes>
 #include <cstdio>

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: LicenseRef-Maya-Attribution-1.0
 // Project Maya - qwen4moe
 //
-// gpu/q4k_sm75_tc_check.h - per-device start-up self-check and state machine for Turing-class (has_hmma1688)
-// Tensor-Core chunked DeltaNet WY (q4k_gdn_wy_mat_tc / q4k_gdn_wy_state_tc) and QSA score (q4k_qsa_score_tc)
-// paths using ldmatrix + paired mma.sync.aligned.m16n8k8.
+// gpu/q4k_sm75_tc_check.h - per-device start-up self-check and state machine for the chunked DeltaNet WY
+// (q4k_gdn_wy_mat_tc / q4k_gdn_wy_state_tc) and QSA score (q4k_qsa_score_tc) paths of devices whose matrix
+// instruction is m16n8k8 (has_hmma1688): ldmatrix + paired mma.sync.aligned.m16n8k8.
 //
 // Runs once per capable device when FITQ fast/rebuilt kernels are prepared (never in exact mode, never for GGUF
 // in auto, never on other capabilities). Verifies every dispatchable variant against the canonical device path
@@ -114,6 +114,11 @@ inline uint32_t next_u32(uint64_t & st) {
 inline float rand_sym(uint64_t & st, float scale) {
     const uint32_t r = next_u32(st) & 0x7fffu;
     return ((float) r * (2.0f / 32767.0f) - 1.0f) * scale;
+}
+
+// A difference in millionths for diagnostic text (integer, so no float promotes to double in printf).
+inline int millionths(float d) {
+    return (int) ((d < 2000.0f ? d : 2000.0f) * 1.0e6f);
 }
 
 inline uint16_t host_f32_to_f16(float x) {
@@ -290,9 +295,9 @@ inline chk_status run_sm75_tc_selftest(LaunchGdnTc && launch_gdn_tc, LaunchGdnSc
 
     uint64_t rng = 0x5757C0DEC0FFEE11ull;
 
-    // ---- Part 1: Chunked DeltaNet WY TC (TILE_S = 32 and TILE_S = 16) vs canonical scan
+    // ---- Part 1: Chunked DeltaNet WY TC (TILE_S = 32 and TILE_S = 16, 2 chunks so state carry is checked) vs scan
     {
-        const int32_t Hk = 1, Hv = 2, S = 64, T = 64, dc = 4;
+        const int32_t Hk = 1, Hv = 2, S = 64, T = 128, dc = 4;
         const int32_t cd = 2 * Hk * S + Hv * S;
         const int32_t vd = Hv * S;
         const uint64_t wy_floats = q4a_gdn_wy_floats(Hv, S, T);
@@ -424,10 +429,10 @@ inline chk_status run_sm75_tc_selftest(LaunchGdnTc && launch_gdn_tc, LaunchGdnSc
                     max_s = d;
                 }
             }
-            if (max_o > 5e-3f || max_s > 5e-3f) {
+            if (max_o > 1e-3f || max_s > 1e-3f) {
                 char buf[160];
-                std::snprintf(buf, sizeof(buf), "GDN WY TC (%s) mismatch: max_o=%.3e max_s=%.3e",
-                              use_s16 ? "TILE_S=16" : "TILE_S=32", max_o, max_s);
+                std::snprintf(buf, sizeof(buf), "GDN WY TC (%s) mismatch: max_o=%d max_s=%d (millionths)",
+                              use_s16 ? "TILE_S=16" : "TILE_S=32", millionths(max_o), millionths(max_s));
                 why = buf;
                 cleanup();
                 return chk_status::mismatch_or_err;
@@ -437,11 +442,11 @@ inline chk_status run_sm75_tc_selftest(LaunchGdnTc && launch_gdn_tc, LaunchGdnSc
         }
     }
 
-    // ---- Part 2: QSA score TC (F16 and Q8_0 KV) vs canonical score
+    // ---- Part 2: QSA score TC (F16 and Q8_0 KV, idim = 128 = 4 Q8_0 blocks) vs canonical score
     {
         const int32_t T       = 32;
         const int32_t ih      = 2;
-        const int32_t idim    = 64;
+        const int32_t idim    = 128;
         const int32_t kp      = 4;
         const int32_t n_pools = 64;
         const int32_t top_k   = 16;  // n_top = 4 < n_pools so scoring runs
@@ -552,6 +557,7 @@ inline chk_status run_sm75_tc_selftest(LaunchGdnTc && launch_gdn_tc, LaunchGdnSc
             a_ref.t0            = 0;
             a_ref.score         = dsc_ref;
             a_ref.ld_score      = pad;
+            a_ref.ld_pools      = q4a_qsa_n_top(n_pools, top_k, kp);
 
             q4a_qsa_sel a_tc = a_ref;
             a_tc.score       = dsc_tc;
@@ -587,10 +593,10 @@ inline chk_status run_sm75_tc_selftest(LaunchGdnTc && launch_gdn_tc, LaunchGdnSc
                     }
                 }
             }
-            if (max_d > 5e-3f) {
+            if (max_d > 1e-3f) {
                 char buf[144];
-                std::snprintf(buf, sizeof(buf), "QSA score TC (%s) mismatch: max_diff=%.3e",
-                              kt == q4a_kv_f16 ? "F16" : "Q8_0", max_d);
+                std::snprintf(buf, sizeof(buf), "QSA score TC (%s) mismatch: max_diff=%d (millionths)",
+                              kt == q4a_kv_f16 ? "F16" : "Q8_0", millionths(max_d));
                 why = buf;
                 cleanup();
                 return chk_status::mismatch_or_err;
