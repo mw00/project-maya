@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import intel_src_pass as P  # noqa: E402
@@ -104,6 +105,22 @@ class IntelSrcPass(unittest.TestCase):
                 self.assertEqual(r.returncode, 0,
                                  "tools/intel_src_pass.py stops the Intel configure on today's sources (a line its "
                                  "LINE_PATCH / KEEP_AMD tables name moved? fix the table):\n" + r.stderr[-3000:])
+
+    def test_a_patched_line_is_found_by_its_text(self):
+        src = "a\nfoo(x);\nb\nbar(y);\nbar(y);\nbaz(z);\nbaz(z);\n"
+        moved = "new\nnew\n" + src
+        table = {"f.cu": ((2, "foo(x)", "FOO"),                    # (the text on one line: found wherever it is)
+                          (4, "bar(y)", "B1"), (5, "bar(y)", "B2"),  # (every line holding it named: in order)
+                          (6, "baz(z)", "Z"))}                     # (on another line too: the number decides)
+        with mock.patch.dict(P.LINE_PATCH, table, clear=True):
+            self.assertEqual(P.line_patch(src, "f.cu"), "a\nFOO;\nb\nB1;\nB2;\nZ;\nbaz(z);\n")
+            with self.assertRaisesRegex(ValueError, r"f.cu:6: LINE_PATCH expects 'baz\(z\)' there"):
+                P.line_patch(moved, "f.cu")             # (baz moved: its number is stale)
+        table["f.cu"] = table["f.cu"][:3]
+        with mock.patch.dict(P.LINE_PATCH, table, clear=True):
+            self.assertEqual(P.line_patch(moved, "f.cu"), "new\nnew\na\nFOO;\nb\nB1;\nB2;\nbaz(z);\nbaz(z);\n")
+            with self.assertRaisesRegex(ValueError, "f.cu:2: LINE_PATCH expects 'foo"):
+                P.line_patch("a\nb\n", "f.cu")          # (the text gone)
 
 
 if __name__ == "__main__":
