@@ -1275,11 +1275,13 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         const bool allow_many = gpu_caps(l.dev).scale_enabled || tls().verify_window || tls().kernels2;
         if (hcfast_ && (any_fast_.load(std::memory_order_relaxed) || tls().prompt_fast || tls().verify_window) &&
             q4g_norm_fast_supported(a, allow_many)) {
-            q4g_norm_fast(st(l), a);
-            if (tls().kernels2 && a.rows > 8) {
+            if (tls().kernels2) {
+                q4g_norm_fast_v2(st(l), a);
                 kernels2_launches_.fetch_add(1, std::memory_order_relaxed);
                 q4g_kernels2_global_counter().fetch_add(1, std::memory_order_relaxed);
+                return;
             }
+            q4g_norm_fast(st(l), a);
             return;
         }
         q4g_norm(st(l), a);
@@ -1482,6 +1484,14 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     void hc_combine_norm(const q4_launch & l, const q4a_hc_combine & c, const q4a_norm & n) override {
         if (hcfast_ && (any_fast_.load(std::memory_order_relaxed) || tls().prompt_fast) &&
             q4g_hc_combine_norm_supported(c, n, tls().kernels2)) {
+#if !defined(Q4_GPU_HIP)
+            if (tls().kernels2) {
+                q4g_hc_combine_norm_v2(st(l), c, n);
+                kernels2_launches_.fetch_add(1, std::memory_order_relaxed);
+                q4g_kernels2_global_counter().fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+#endif
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
             if (tls().kernels2 && c.hc == 4 && c.T >= 32 && gemmtc_ && gemm_env() == 0 && dev_gemm_tc(l.dev)) {
                 const int32_t       ldk = q4k_tc_ldk(c.hc * c.n_embd);
