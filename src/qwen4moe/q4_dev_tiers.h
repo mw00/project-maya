@@ -269,12 +269,16 @@ class q4_expert_tiers {
     };
     bool     stage_one(const q4_launch & l, uint32_t x, std::vector<uint8_t> & dirty);
     void     unstage_block(spare_block & b, std::vector<uint8_t> & dirty);
+    bool     stage_over(const q4_launch & l, uint32_t x, std::vector<uint8_t> & dirty,
+                        std::vector<std::pair<float, uint32_t>> & cold, bool & cold_made);
+    std::vector<uint64_t> spare_full_for_;  // [device]: no block has room for this many bytes (stage_one)
     void     write_dirty(const q4_launch & l, const std::vector<uint8_t> & dirty);
     uint64_t footprint(uint32_t x) const;
     std::vector<spare_block>              spare_;
     std::vector<int32_t>                  staged_in_;   // [n_planned * n_expert] its block, -1: not staged
     std::unordered_map<uint32_t, std::vector<const uint8_t *>> home_;  // a staged expert's RAM addresses, per table
     uint64_t                              n_staged_ = 0, staged_bytes_ = 0, n_stagings_ = 0;
+    std::vector<q4_profile_row>           carried_;  // the profile's rows of layers this start does not plan
     // placement by use
     bool     same_sizes(int ia, uint32_t a, int ib, uint32_t b) const;
     bool     swap_pair(const q4_launch & l, int ia, uint32_t a_ram, int ib, uint32_t b_vram);

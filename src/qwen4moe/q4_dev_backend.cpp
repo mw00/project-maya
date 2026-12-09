@@ -2711,10 +2711,12 @@ class dev_backend final : public q4::backend {
         if (!expert_swap_wanted()) {
             return false;
         }
-        if (const char * v = std::getenv("MAYA_Q4_GPU_EXPERT_LEND"); v != nullptr && *v != 0) {
+        if (const char * v = std::getenv("MAYA_Q4_GPU_EXPERT_LEND"); v != nullptr && *v != 0 && std::string(v) != "auto") {
             return std::string(v) != "off" && std::string(v) != "0";
         }
-        return true;
+        // auto: a FITQ model. On a GGUF model the idle memory is a few percent of the experts in VRAM and the A/B
+        // showed no gain outside the noise (same tokens either way), so its behaviour stays as it was; "on" asks for it.
+        return m_.file().is_fitq();
     }
 
     // Runs a short step on the part's small scratch set: swapped in for the scope, back at its end.

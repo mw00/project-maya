@@ -849,6 +849,7 @@ int q4_expert_tiers::spare_add(int dev, uint8_t * ptr, uint64_t bytes, int group
 void q4_expert_tiers::spare_in(int id) {
     if (id >= 0 && (size_t) id < spare_.size()) {
         spare_[(size_t) id].live = true;
+        spare_full_for_.clear();
     }
 }
 
@@ -858,6 +859,7 @@ void q4_expert_tiers::spare_in_group(int dev, int group) {
             b.live = true;
         }
     }
+    spare_full_for_.clear();
 }
 
 void q4_expert_tiers::write_dirty(const q4_launch & l, const std::vector<uint8_t> & dirty) {
@@ -895,6 +897,7 @@ void q4_expert_tiers::unstage_block(spare_block & b, std::vector<uint8_t> & dirt
     }
     b.held.clear();
     b.used = 0;
+    spare_full_for_.clear();
 }
 
 void q4_expert_tiers::spare_out(const q4_launch & l, int id) {
@@ -967,6 +970,11 @@ bool q4_expert_tiers::stage_one(const q4_launch & l, uint32_t x, std::vector<uin
     }
     const int      dev  = tabs_[layer_tabs_[il][0]].dev;
     const uint64_t need = footprint(x);
+    // (a scan that found no room for this many bytes is not repeated until a block gains room: a full set of blocks
+    // is asked for room by every pick of every step)
+    if (dev >= 0 && (size_t) dev < spare_full_for_.size() && need >= spare_full_for_[(size_t) dev]) {
+        return false;
+    }
     for (spare_block & b : spare_) {
         if (!b.live || b.dev != dev || b.used + need > b.bytes) {
             continue;
@@ -1002,6 +1010,53 @@ bool q4_expert_tiers::stage_one(const q4_launch & l, uint32_t x, std::vector<uin
         staged_bytes_ += need;
         dirty[il] = 1;
         return true;
+    }
+    if (dev >= 0) {
+        if ((size_t) dev >= spare_full_for_.size()) {
+            spare_full_for_.resize((size_t) dev + 1, UINT64_MAX);
+        }
+        spare_full_for_[(size_t) dev] = std::min(spare_full_for_[(size_t) dev], need);
+    }
+    return false;
+}
+
+// No free room: the block whose staged experts are used least gives way to expert x when x is used more than all of
+// them together by more than a copy has to promise (lead_mult_, as for free room). Giving way costs nothing (their RAM
+// copies never moved), so the staged set follows the use like the experts with a slot of their own do. `cold` is the
+// caller's list of the device's blocks by use, coldest first, built here on the first call.
+bool q4_expert_tiers::stage_over(const q4_launch & l, uint32_t x, std::vector<uint8_t> & dirty,
+                                 std::vector<std::pair<float, uint32_t>> & cold, bool & cold_made) {
+    const uint32_t il = x / n_expert_;
+    if (tier_[x] != q4w_tier::ram || layer_tabs_[il].empty()) {
+        return false;
+    }
+    const int      dev  = tabs_[layer_tabs_[il][0]].dev;
+    const uint64_t need = footprint(x);
+    if (!cold_made) {
+        cold_made = true;
+        for (size_t i = 0; i < spare_.size(); ++i) {
+            const spare_block & b = spare_[i];
+            if (b.live && b.dev == dev && !b.held.empty()) {
+                float h = 0.0f;
+                for (uint32_t y : b.held) {
+                    h += heat_[y];
+                }
+                cold.emplace_back(h, (uint32_t) i);
+            }
+        }
+        std::sort(cold.begin(), cold.end());
+    }
+    for (size_t k = 0; k < cold.size(); ++k) {
+        spare_block & b = spare_[cold[k].second];
+        if ((double) heat_[x] - lead_mult_ <= (double) cold[k].first) {
+            return false;  // (the list is in order: no later block is colder)
+        }
+        if (b.bytes < need || b.held.empty()) {
+            continue;
+        }
+        unstage_block(b, dirty);
+        cold.erase(cold.begin() + (std::ptrdiff_t) k);
+        return stage_one(l, x, dirty);
     }
     return false;
 }
@@ -1128,13 +1183,17 @@ int q4_expert_tiers::rebalance(const q4_launch & l, int il, const int32_t * sel,
     int          done  = 0;
     std::vector<uint8_t>  dirty(n_planned_, 0);
     std::vector<uint32_t> hopeless;  // experts of this call whose sizes have no partner cold enough anywhere
+    std::vector<std::pair<float, uint32_t>> cold;  // (stage_over's list)
+    bool                                    cold_made = false;
     for (int64_t s = 0; s < n; ++s) {
         if (sel[s] < 0 || (uint32_t) sel[s] >= n_expert_ || tier_[x0 + (size_t) sel[s]] != q4w_tier::ram) {
             continue;
         }
         const uint32_t a    = (uint32_t) sel[s];
-        // spare room first: a copy there costs one expert over the bus and moves nobody out
-        if (!spare_.empty() && (double) heat_[x0 + a] > lead_mult_ && stage_one(l, (uint32_t) (x0 + a), dirty)) {
+        // spare room first: a copy there costs one expert over the bus and moves nobody out; with the room full,
+        // in place of the staged experts that are used least
+        if (!spare_.empty() && (double) heat_[x0 + a] > lead_mult_ &&
+            (stage_one(l, (uint32_t) (x0 + a), dirty) || stage_over(l, (uint32_t) (x0 + a), dirty, cold, cold_made))) {
             ++done;
             continue;
         }
