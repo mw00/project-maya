@@ -27,6 +27,7 @@ struct q4a_fitq_xmx {
     const int32_t * xq         = nullptr;  // packed int8 rotated activations [t_count or bt*64][K / 4]
     const float *   x_scale    = nullptr;  // per-row activation scale [t_count or bt*64]
     const int32_t * x_sum      = nullptr;  // per-row exact sum of int8 xq [t_count or bt*64]
+    const int32_t * w_i8       = nullptr;  // pre-dequantized signed int8 dense weights [n_pad][K / 4] (logical order)
     float *         part_f32   = nullptr;  // pre-FWHT float output [rows][N] when direct_out == 0
     int32_t         t_off      = 0;        // starting token (grouped == 0) or starting tile (grouped == 1)
     int32_t         t_count    = 0;        // tokens in chunk (grouped == 0) or tiles in batch (grouped == 1)
@@ -36,9 +37,25 @@ struct q4a_fitq_xmx {
     int32_t         shared_k0  = 0;        // >0 in grouped mode: xq indexed by tok = cols[c0 + col] / shared_k0
 };
 
+struct q4a_fitq_deq_w {
+    q4_wdesc  w{};
+    int32_t * w_i8  = nullptr;  // destination signed int8 weights [n_pad][K / 4] (logical row order)
+    int32_t   n_pad = 0;        // N rounded up to multiple of 128
+};
+
 constexpr int q4k_fitq_xmx_nt = 256;  // 16 sub-groups of 16
 constexpr int q4k_fitq_xmx_bm = 128;  // 1 full rot_out=128 slab (8 strips of 16)
 constexpr int q4k_fitq_xmx_bk = 64;   // 4 file tiles (64 int8s = 16 int32s) per K-round
+
+inline size_t q4k_fitq_deq_w_lds() {
+    // 16 rows x 64 int32s (4096 B) XOR-swizzled transpose staging for coalesced 256 B stores
+    return 16u * 64u * sizeof(int32_t);
+}
+
+inline size_t q4k_fitq_xmx_dense_lds() {
+    // Epilogue-only SLM: epi_lds[32][128] int32 (16384 B); K-loop uses direct-global 2D block loads (0 SLM)
+    return 32u * (size_t) q4k_fitq_xmx_bm * sizeof(int32_t);
+}
 
 inline size_t q4k_fitq_xmx_lds(int32_t bn) {
     // Double-buffered K-loop: 2 * (128 * 64 + bn * 64) bytes (24576 B for bn=64, 20480 B for bn=32).
@@ -60,6 +77,19 @@ inline int32_t q4s_fitq_xmx_pick_bn(int32_t N, int32_t tn, bool grouped, const q
     const int64_t cta64  = (int64_t) n_m * (int64_t) ((tn + 63) / 64);
     if (cta64 < (int64_t) eff_cu * 2) {
         return 32;
+    }
+    return 64;
+}
+
+inline int32_t q4s_fitq_xmx_dense_pick_bn(int32_t N, int32_t tn, const q4_gpu_caps * caps) {
+    if (tn <= 64) {
+        return 64;
+    }
+    const int32_t n_m    = (N + q4k_fitq_xmx_bm - 1) / q4k_fitq_xmx_bm;
+    const int32_t eff_cu = q4_fitq_eff_cu(caps);
+    const int64_t cta128 = (int64_t) n_m * (int64_t) ((tn + 127) / 128);
+    if (cta128 >= (int64_t) eff_cu * 2) {
+        return 128;
     }
     return 64;
 }
@@ -149,12 +179,22 @@ Q4_DEV void q4s_fitq_epi128_sg(const q4_item & it, const int32_t dot[R_PER_LANE]
 
 #if defined(Q4_SYCL_HAS_XMX) || defined(Q4_SYCL_XMX)
 bool q4s_fitq_xmx_ready(sycl::queue & q, const q4_gpu_caps * caps = nullptr);
+bool q4s_fitq_xmx_dense_ready(sycl::queue & q, const q4_gpu_caps * caps = nullptr);
 void q4s_fitq_xmx_launch(sycl::queue & q, const q4a_fitq_xmx & a, int32_t bn, size_t gx, size_t gy);
+void q4s_fitq_xmx_deq_w_launch(sycl::queue & q, const q4a_fitq_deq_w & a, size_t gx, size_t gy);
+void q4s_fitq_xmx_dense_launch(sycl::queue & q, const q4a_fitq_xmx & a, int32_t bn, size_t gx);
 void q4s_fitq_xmx_check(sycl::queue & q);
 #else
 inline bool q4s_fitq_xmx_ready(sycl::queue &, const q4_gpu_caps * = nullptr) { return false; }
+inline bool q4s_fitq_xmx_dense_ready(sycl::queue &, const q4_gpu_caps * = nullptr) { return false; }
 inline void q4s_fitq_xmx_launch(sycl::queue &, const q4a_fitq_xmx &, int32_t, size_t, size_t) {
     throw q4::error("q4s_fitq_xmx_launch: XMX not built");
+}
+inline void q4s_fitq_xmx_deq_w_launch(sycl::queue &, const q4a_fitq_deq_w &, size_t, size_t) {
+    throw q4::error("q4s_fitq_xmx_deq_w_launch: XMX not built");
+}
+inline void q4s_fitq_xmx_dense_launch(sycl::queue &, const q4a_fitq_xmx &, int32_t, size_t) {
+    throw q4::error("q4s_fitq_xmx_dense_launch: XMX not built");
 }
 inline void q4s_fitq_xmx_check(sycl::queue &) {}
 #endif
@@ -231,10 +271,10 @@ inline void q4s_fitq_decode_row4_sg16(const sycl::sub_group & sg, const uint32_t
 // CODE >= 0: compile-time trellis code; CODE == -1: plain8; CODE == -2: runtime fallback for rare codes (0, 1, 2).
 template <int CODE, int BN>
 Q4S_ALWAYS_INLINE void q4s_fitq_xmx_stage(const sycl::sub_group & sg, int32_t tid, int32_t sgi, int32_t ln, int32_t k0, int32_t K,
-                               int32_t n_kt, int32_t k4_stride, int32_t nc, int32_t rt_code, int32_t tb,
+                               int32_t n_kt, int32_t k4_stride, int32_t rt_code, int32_t tb,
                                const uint8_t * base, uint64_t off_streams, const int32_t my_raw_r0[2],
-                               const int32_t my_plain_r[2], const int32_t * xq_all, int32_t rid_base,
-                               const int32_t * cols_tile, int32_t shared_k0, int32_t * ws_i, int32_t * xs_i) {
+                               const int32_t my_plain_r[2], const int32_t * xq_all, int32_t my_x_row,
+                               int32_t * ws_i, int32_t * xs_i) {
     if constexpr (CODE != -1) {
         const int32_t st_pair = sgi >> 2;  // 0..3 -> strips (2*st_pair, 2*st_pair + 1)
         const int32_t kt_off  = sgi & 3;   // 0..3
@@ -283,9 +323,8 @@ Q4S_ALWAYS_INLINE void q4s_fitq_xmx_stage(const sycl::sub_group & sg, int32_t ti
     if (x_col < BN) {
         const int32_t k4 = (k0 >> 2) + (x_seg4 << 2);
         sycl::int4    xv{0, 0, 0, 0};
-        if (x_col < nc && k4 < k4_stride) {
-            const int32_t x_row = (shared_k0 > 0) ? (cols_tile[x_col] / shared_k0) : (rid_base + x_col);
-            xv                  = *reinterpret_cast<const sycl::int4 *>(xq_all + (int64_t) x_row * k4_stride + k4);
+        if (my_x_row >= 0 && k4 < k4_stride) {
+            xv = *reinterpret_cast<const sycl::int4 *>(xq_all + (int64_t) my_x_row * k4_stride + k4);
         }
         *reinterpret_cast<sycl::int4 *>(xs_i + x_col * 16 + (x_seg4 << 2)) = xv;
     }
@@ -295,8 +334,8 @@ template <int CODE, int BN, int RM>
 Q4S_ALWAYS_INLINE void q4s_fitq_xmx_kloop(
     const q4_item & it, const sycl::sub_group & sg, int32_t tid, int32_t sgi, int32_t ln, int32_t K, int32_t n_kt,
     int32_t k4_stride, int32_t nc, int32_t rt_code, int32_t tb, const uint8_t * base, uint64_t off_streams,
-    const int32_t my_raw_r0[2], const int32_t my_plain_r[2], const int32_t * xq_all, int32_t rid_base,
-    const int32_t * cols_tile, int32_t shared_k0, int32_t * ws_lds, int32_t * xs_lds, int32_t rt, int32_t ct,
+    const int32_t my_raw_r0[2], const int32_t my_plain_r[2], const int32_t * xq_all, int32_t my_x_row,
+    int32_t * ws_lds, int32_t * xs_lds, int32_t rt, int32_t ct,
     sycl::ext::oneapi::experimental::matrix::joint_matrix<
         sycl::sub_group, int32_t, sycl::ext::oneapi::experimental::matrix::use::accumulator, 8, 16,
         sycl::ext::oneapi::experimental::matrix::layout::dynamic> (&acc)[RM]) {
@@ -306,8 +345,8 @@ Q4S_ALWAYS_INLINE void q4s_fitq_xmx_kloop(
     const int32_t n_k64       = (K + 63) >> 6;
     const bool    sg_active   = (ct < nc);
 
-    q4s_fitq_xmx_stage<CODE, BN>(sg, tid, sgi, ln, 0, K, n_kt, k4_stride, nc, rt_code, tb, base, off_streams,
-                                 my_raw_r0, my_plain_r, xq_all, rid_base, cols_tile, shared_k0, ws_lds, xs_lds);
+    q4s_fitq_xmx_stage<CODE, BN>(sg, tid, sgi, ln, 0, K, n_kt, k4_stride, rt_code, tb, base, off_streams,
+                                 my_raw_r0, my_plain_r, xq_all, my_x_row, ws_lds, xs_lds);
     q4_sync(it);
 
     mx::joint_matrix<sycl::sub_group, int8_t, mx::use::a, 8, 32, mx::layout::row_major>  fa[RM];
@@ -340,8 +379,8 @@ Q4S_ALWAYS_INLINE void q4s_fitq_xmx_kloop(
 
         // Overlap staging of next K-chunk into alternate buffer
         if (ks64 + 1 < n_k64) {
-            q4s_fitq_xmx_stage<CODE, BN>(sg, tid, sgi, ln, (ks64 + 1) * 64, K, n_kt, k4_stride, nc, rt_code, tb, base,
-                                         off_streams, my_raw_r0, my_plain_r, xq_all, rid_base, cols_tile, shared_k0,
+            q4s_fitq_xmx_stage<CODE, BN>(sg, tid, sgi, ln, (ks64 + 1) * 64, K, n_kt, k4_stride, rt_code, tb, base,
+                                         off_streams, my_raw_r0, my_plain_r, xq_all, my_x_row,
                                          ws_lds + nxt * ws_stride_i, xs_lds + nxt * xs_stride_i);
         }
 
@@ -476,38 +515,40 @@ Q4S_ALWAYS_INLINE void q4s_fitq_xmx_slab_body(const q4_item & it, unsigned char 
     const int32_t k4_stride = K >> 2;
     const int32_t tb        = (d.code >= 0) ? (q4k_fitq_tile_words(d.code) * 4) : 0;
     const int32_t sh_k0     = (cols_tile != nullptr) ? a.shared_k0 : 0;
+    const int32_t x_col     = tid >> 2;
+    const int32_t my_x_row =
+        (x_col < BN && x_col < nc) ? ((sh_k0 > 0) ? (cols_tile[x_col] / sh_k0) : (rid_base + x_col)) : -1;
 
     // Outer code dispatch: keeps live registers tight per code (zero spill on Xe2 GRFs)
     if (d.code < 0) {
         q4s_fitq_xmx_kloop<-1, BN, RM>(it, sg, tid, sgi, ln, K, n_kt, k4_stride, nc, d.code, tb, base, d.off_streams,
-                                       my_raw_r0, my_plain_r, a.xq, rid_base, cols_tile, sh_k0, ws_lds, xs_lds, rt, ct,
-                                       acc);
+                                       my_raw_r0, my_plain_r, a.xq, my_x_row, ws_lds, xs_lds, rt, ct, acc);
     } else {
         switch (d.code) {
             case 4:
                 q4s_fitq_xmx_kloop<4, BN, RM>(it, sg, tid, sgi, ln, K, n_kt, k4_stride, nc, d.code, tb, base,
-                                              d.off_streams, my_raw_r0, my_plain_r, a.xq, rid_base, cols_tile, sh_k0,
-                                              ws_lds, xs_lds, rt, ct, acc);
+                                              d.off_streams, my_raw_r0, my_plain_r, a.xq, my_x_row, ws_lds, xs_lds, rt,
+                                              ct, acc);
                 break;
             case 5:
                 q4s_fitq_xmx_kloop<5, BN, RM>(it, sg, tid, sgi, ln, K, n_kt, k4_stride, nc, d.code, tb, base,
-                                              d.off_streams, my_raw_r0, my_plain_r, a.xq, rid_base, cols_tile, sh_k0,
-                                              ws_lds, xs_lds, rt, ct, acc);
+                                              d.off_streams, my_raw_r0, my_plain_r, a.xq, my_x_row, ws_lds, xs_lds, rt,
+                                              ct, acc);
                 break;
             case 6:
                 q4s_fitq_xmx_kloop<6, BN, RM>(it, sg, tid, sgi, ln, K, n_kt, k4_stride, nc, d.code, tb, base,
-                                              d.off_streams, my_raw_r0, my_plain_r, a.xq, rid_base, cols_tile, sh_k0,
-                                              ws_lds, xs_lds, rt, ct, acc);
+                                              d.off_streams, my_raw_r0, my_plain_r, a.xq, my_x_row, ws_lds, xs_lds, rt,
+                                              ct, acc);
                 break;
             case 3:
                 q4s_fitq_xmx_kloop<3, BN, RM>(it, sg, tid, sgi, ln, K, n_kt, k4_stride, nc, d.code, tb, base,
-                                              d.off_streams, my_raw_r0, my_plain_r, a.xq, rid_base, cols_tile, sh_k0,
-                                              ws_lds, xs_lds, rt, ct, acc);
+                                              d.off_streams, my_raw_r0, my_plain_r, a.xq, my_x_row, ws_lds, xs_lds, rt,
+                                              ct, acc);
                 break;
             default:
                 q4s_fitq_xmx_kloop<-2, BN, RM>(it, sg, tid, sgi, ln, K, n_kt, k4_stride, nc, d.code, tb, base,
-                                               d.off_streams, my_raw_r0, my_plain_r, a.xq, rid_base, cols_tile, sh_k0,
-                                               ws_lds, xs_lds, rt, ct, acc);
+                                               d.off_streams, my_raw_r0, my_plain_r, a.xq, my_x_row, ws_lds, xs_lds, rt,
+                                               ct, acc);
                 break;
         }
     }
@@ -572,6 +613,279 @@ Q4S_ALWAYS_INLINE void q4s_fitq_xmx_slab_body(const q4_item & it, unsigned char 
                 const int32_t    rid   = rid_base + col;
                 const int32_t    xrid  = (sh_k0 > 0) ? (cols_tile[col] / sh_k0) : rid;
                 q4s_fitq_epi128_sg<8>(it, dv, sr, sign_b, centre_s8, unit, a.x_scale[xrid], (float) a.x_sum[xrid],
+                                      m_base, r_base, N, out_base + col, rid, fused_128, direct_out, true, a.mm,
+                                      nullptr, 0, a.part_f32);
+            }
+        }
+    }
+}
+
+// Pre-dequantize dense FITQ weight matrix once into contiguous signed int8 w_i8[n_pad][K / 4] (logical row order).
+// Grid: (n_pad / 16, (n_kt + 15) / 16, 1), NT = 256. Each SG=16 decodes one 16x16 file tile with c0 reuse, stages
+// through XOR-swizzled bank-conflict-free 4 KiB SLM, and writes 256 B coalesced global stores.
+template <int NT>
+Q4S_ALWAYS_INLINE void q4s_fitq_deq_w_i8_body(const q4_item & it, unsigned char * lds, const q4a_fitq_deq_w & a) {
+    static_assert(NT == q4k_fitq_xmx_nt, "q4s_fitq_deq_w_i8_body: requires NT == 256");
+    const int32_t strip     = it.bx();
+    const int32_t kt0       = it.by() * 16;
+    const int32_t N         = a.w.n_out;
+    const int32_t K         = a.w.n_in;
+    const int32_t n_kt      = K >> 4;
+    const int32_t k4_stride = K >> 2;
+    const int32_t log_r0    = strip * 16;
+    if (log_r0 >= a.n_pad || kt0 >= n_kt || a.w.data == nullptr || a.w_i8 == nullptr) {
+        return;
+    }
+
+    const int32_t tid = it.tid();
+    const int32_t wr  = tid >> 4;  // 0..15
+    const int32_t wc  = tid & 15;  // 0..15
+
+    if (log_r0 >= N) {
+        if (kt0 + wc < n_kt) {
+            *reinterpret_cast<sycl::int4 *>(a.w_i8 + (int64_t) (log_r0 + wr) * k4_stride + ((kt0 + wc) << 2)) =
+                sycl::int4{0, 0, 0, 0};
+        }
+        return;
+    }
+
+    const uint8_t * const    base = a.w.data;
+    const q4_fitq_slice_desc d    = a.w.fitq[0];
+    auto map_row = [&](int32_t gr) -> int32_t {
+        const int32_t lb = (d.row_block > 0) ? (gr / d.row_block) : 0;
+        const int32_t rb = (d.rows_map != nullptr) ? d.rows_map[lb] : lb;
+        return (d.row_block > 0) ? (rb * d.row_block + (gr - lb * d.row_block)) : gr;
+    };
+
+    if (d.code < 0) {
+        if (kt0 + wc < n_kt) {
+            const int32_t     gr    = log_r0 + wr;
+            const int32_t     raw_r = map_row(gr);
+            const sycl::uint4 qv    = *reinterpret_cast<const sycl::uint4 *>(
+                base + d.off_streams + (uint64_t) raw_r * (uint64_t) K + (uint64_t) ((kt0 + wc) << 4));
+            *reinterpret_cast<sycl::int4 *>(a.w_i8 + (int64_t) gr * k4_stride + ((kt0 + wc) << 2)) =
+                sycl::int4{(int32_t) (qv.x() ^ 0x80808080u), (int32_t) (qv.y() ^ 0x80808080u),
+                           (int32_t) (qv.z() ^ 0x80808080u), (int32_t) (qv.w() ^ 0x80808080u)};
+        }
+        return;
+    }
+
+    const sycl::sub_group sg     = it.ndi.get_sub_group();
+    const int32_t         sgi    = tid >> 4;  // 0..15 = ktc
+    const int32_t         ln     = tid & 15;  // 0..15 = rr
+    const int32_t         kt     = kt0 + sgi;
+    const int32_t         raw_rt = map_row(log_r0) >> 4;
+    const int32_t         tb     = q4k_fitq_tile_words(d.code) * 4;
+    int32_t * const       stg    = reinterpret_cast<int32_t *>(lds);
+
+    if (kt < n_kt) {
+        const uint32_t * tw = reinterpret_cast<const uint32_t *>(
+            base + d.off_streams + ((uint64_t) raw_rt * (uint64_t) n_kt + (uint64_t) kt) * (uint64_t) tb);
+        uint32_t q0 = 0u, q1 = 0u, q2 = 0u, q3 = 0u;
+        switch (d.code) {
+            case 4:
+                q4s_fitq_decode_row4_sg16<4>(sg, tw, ln, q0, q1, q2, q3);
+                break;
+            case 5:
+                q4s_fitq_decode_row4_sg16<5>(sg, tw, ln, q0, q1, q2, q3);
+                break;
+            case 6:
+                q4s_fitq_decode_row4_sg16<6>(sg, tw, ln, q0, q1, q2, q3);
+                break;
+            case 3:
+                q4s_fitq_decode_row4_sg16<3>(sg, tw, ln, q0, q1, q2, q3);
+                break;
+            default: {
+                const int32_t t0 = ln << 2;
+                q0               = q4k_fitq_decode_step(d.code, tw, t0 + 0);
+                q1               = q4k_fitq_decode_step(d.code, tw, t0 + 1);
+                q2               = q4k_fitq_decode_step(d.code, tw, t0 + 2);
+                q3               = q4k_fitq_decode_step(d.code, tw, t0 + 3);
+                break;
+            }
+        }
+        *reinterpret_cast<sycl::int4 *>(stg + ln * 64 + ((sgi ^ ln) << 2)) =
+            sycl::int4{(int32_t) (q0 ^ 0x80808080u), (int32_t) (q1 ^ 0x80808080u),
+                       (int32_t) (q2 ^ 0x80808080u), (int32_t) (q3 ^ 0x80808080u)};
+    }
+    q4_sync(it);
+
+    if (kt0 + wc < n_kt) {
+        *reinterpret_cast<sycl::int4 *>(a.w_i8 + (int64_t) (log_r0 + wr) * k4_stride + ((kt0 + wc) << 2)) =
+            *reinterpret_cast<const sycl::int4 *>(stg + wr * 64 + ((wc ^ wr) << 2));
+    }
+}
+
+// Direct-global 2D-block-load INT8 XMX dense GEMM reading pre-dequantized w_i8[n_pad][K] and xq[tn_pad][K]:
+//   - Zero SLM traffic and zero work-group barriers in the K-loop (16 KiB epilogue-only SLM).
+//   - BM=128, BN in {128, 64}, 16 sub-groups (4x4 SG grid: 32x32/SG for BN=128, 32x16/SG for BN=64).
+//   - Exact int32 dot products and identical q4s_fitq_epi128_sg<8> output FWHT epilogue (bit-identical to dp4a).
+template <int NT, int BN>
+Q4S_ALWAYS_INLINE void q4s_fitq_xmx_dense_body(const q4_item & it, unsigned char * lds, const q4a_fitq_xmx & a) {
+    static_assert(NT == q4k_fitq_xmx_nt, "q4s_fitq_xmx_dense_body: requires NT == 256");
+    static_assert(BN == 128 || BN == 64, "q4s_fitq_xmx_dense_body: BN must be 128 or 64");
+    namespace mx = sycl::ext::oneapi::experimental::matrix;
+
+    constexpr int RM = 4;                  // 32 rows per SG (4 * 8)
+    constexpr int RN = (BN == 128) ? 2 : 1;  // 32 cols per SG for BN=128, 16 cols per SG for BN=64
+
+    const int32_t N   = a.mm.w.n_out;
+    const int32_t K   = a.mm.w.n_in;
+    const int32_t n_m = (N + 127) >> 7;
+    const int32_t n_n = (a.t_count + BN - 1) / BN;
+    const int32_t lin = it.bx();
+    if (lin >= n_m * n_n || a.w_i8 == nullptr || a.mm.w.data == nullptr) {
+        return;
+    }
+
+    const int32_t gm       = a.gm > 1 ? a.gm : 1;
+    const int32_t grp_size = gm * n_n;
+    const int32_t grp      = lin / grp_size;
+    const int32_t rem      = lin - grp * grp_size;
+    const int32_t m0       = grp * gm;
+    const int32_t cur_gm   = (n_m - m0) < gm ? (n_m - m0) : gm;
+    const int32_t n_tile   = rem / cur_gm;
+    const int32_t m_slab   = m0 + (rem - n_tile * cur_gm);
+    const int32_t col_base = n_tile * BN;
+    const int32_t nc       = (a.t_count - col_base) < BN ? (a.t_count - col_base) : BN;
+    const int32_t m_base   = m_slab * 128;
+    if (m_base >= N || nc <= 0) {
+        return;
+    }
+    const int32_t m_valid  = (N - m_base) < 128 ? (N - m_base) : 128;
+    const int32_t out_base = a.t_off + col_base;
+
+    const int32_t         tid  = it.tid();
+    const int32_t         sgi  = tid >> 4;
+    const int32_t         ln   = tid & 15;
+    const sycl::sub_group sg   = it.ndi.get_sub_group();
+    const int32_t         sg_m = sgi & 3;
+    const int32_t         sg_n = sgi >> 2;
+    const int32_t         rt   = sg_m * 32;
+    const int32_t         ct   = sg_n * (RN * 16);
+
+    const int8_t * const A      = reinterpret_cast<const int8_t *>(a.w_i8) + (int64_t) m_base * K;
+    const int8_t * const B      = reinterpret_cast<const int8_t *>(a.xq) + (int64_t) col_base * K;
+    const bool           n_act0 = (ct < nc);
+    const bool           n_act1 = (RN > 1) && (ct + 16 < nc);
+
+    mx::joint_matrix<sycl::sub_group, int8_t, mx::use::a, 8, 32, mx::layout::row_major>  fa[RM];
+    mx::joint_matrix<sycl::sub_group, int8_t, mx::use::b, 32, 16, mx::layout::col_major> fb[RN];
+    mx::joint_matrix<sycl::sub_group, int32_t, mx::use::accumulator, 8, 16, mx::layout::dynamic> acc[RM][RN];
+    Q4_UNROLL for (int m = 0; m < RM; ++m) {
+        Q4_UNROLL for (int n = 0; n < RN; ++n) {
+            mx::joint_matrix_fill(sg, acc[m][n], 0);
+        }
+    }
+
+    if (n_act0) {
+        for (int32_t k0 = 0; k0 < K; k0 += 64) {
+            Q4_UNROLL for (int kk = 0; kk < 64; kk += 32) {
+                const int32_t k = k0 + kk;
+                mx::joint_matrix_load(
+                    sg, fb[0],
+                    sycl::address_space_cast<sycl::access::address_space::global_space, sycl::access::decorated::no>(
+                        B + (int64_t) ct * K + k),
+                    K);
+                if constexpr (RN > 1) {
+                    if (n_act1) {
+                        mx::joint_matrix_load(
+                            sg, fb[1],
+                            sycl::address_space_cast<sycl::access::address_space::global_space,
+                                                     sycl::access::decorated::no>(
+                                B + (int64_t) (ct + 16) * K + k),
+                            K);
+                    }
+                }
+                Q4_UNROLL for (int m = 0; m < RM; ++m) {
+                    mx::joint_matrix_load(
+                        sg, fa[m],
+                        sycl::address_space_cast<sycl::access::address_space::global_space,
+                                                 sycl::access::decorated::no>(
+                            A + (int64_t) (rt + 8 * m) * K + k),
+                        K);
+                }
+                Q4_UNROLL for (int m = 0; m < RM; ++m) {
+                    mx::joint_matrix_mad(sg, acc[m][0], fa[m], fb[0], acc[m][0]);
+                    if constexpr (RN > 1) {
+                        if (n_act1) {
+                            mx::joint_matrix_mad(sg, acc[m][1], fa[m], fb[1], acc[m][1]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    const uint8_t * const    base = a.mm.w.data;
+    const q4_fitq_slice_desc d    = a.mm.w.fitq[0];
+    auto map_row = [&](int32_t gr) -> int32_t {
+        if (gr >= N) {
+            return -1;
+        }
+        const int32_t lb = (d.row_block > 0) ? (gr / d.row_block) : 0;
+        const int32_t rb = (d.rows_map != nullptr) ? d.rows_map[lb] : lb;
+        return (d.row_block > 0) ? (rb * d.row_block + (gr - lb * d.row_block)) : gr;
+    };
+
+    const uint16_t * const s_row_ptr = reinterpret_cast<const uint16_t *>(base + d.off_s_row);
+    const uint32_t * const out_signs =
+        d.off_out_signs != UINT64_MAX ? reinterpret_cast<const uint32_t *>(base + d.off_out_signs) : nullptr;
+    const int32_t r_base   = ln << 3;
+    const int32_t ep_raw_r = map_row(m_base + r_base);
+    float         sr[8]    = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    uint32_t      sign_b   = 0u;
+    if (ep_raw_r >= 0) {
+        Q4_UNROLL for (int k = 0; k < 8; ++k) {
+            if (r_base + k < m_valid) {
+                sr[k] = q4_f16_to_f32(s_row_ptr[ep_raw_r + k]);
+            }
+        }
+        if (out_signs != nullptr) {
+            sign_b = (out_signs[ep_raw_r >> 5] >> (ep_raw_r & 31)) & 0xFFu;
+        }
+    }
+
+    const bool  is_plain   = (d.code < 0);
+    const float centre_s8  = (is_plain ? 128.0f : ((float) d.centre256 * (1.0f / 256.0f))) - 128.0f;
+    const float unit       = is_plain ? 1.0f : d.unit;
+    const bool  fused_128  = (a.direct_out != 0 && d.rot_out == 128 && m_valid == 128);
+    const bool  direct_out = (a.direct_out != 0);
+
+    int32_t * const epi_lds = reinterpret_cast<int32_t *>(lds);
+    for (int32_t c_blk = 0; c_blk < BN; c_blk += 32) {
+        if (c_blk >= nc) {
+            break;
+        }
+        if (c_blk > 0) {
+            q4_sync(it);
+        }
+        if (ct >= c_blk && ct < c_blk + 32 && ct < nc) {
+            Q4_UNROLL for (int n = 0; n < RN; ++n) {
+                if (ct + 16 * n < nc) {
+                    Q4_UNROLL for (int m = 0; m < RM; ++m) {
+                        int32_t * dst = epi_lds + (ct + 16 * n - c_blk) * 128 + rt + 8 * m;
+                        mx::joint_matrix_store(
+                            sg, acc[m][n],
+                            sycl::address_space_cast<sycl::access::address_space::local_space,
+                                                     sycl::access::decorated::no>(dst),
+                            128, mx::layout::col_major);
+                    }
+                }
+            }
+        }
+        q4_sync(it);
+
+        Q4_UNROLL for (int sub = 0; sub < 2; ++sub) {
+            const int32_t lc  = sgi + sub * 16;
+            const int32_t col = c_blk + lc;
+            if (col < nc) {
+                const int32_t *  src   = epi_lds + lc * 128 + r_base;
+                const sycl::int4 d0    = *reinterpret_cast<const sycl::int4 *>(src + 0);
+                const sycl::int4 d1    = *reinterpret_cast<const sycl::int4 *>(src + 4);
+                const int32_t    dv[8] = {d0.x(), d0.y(), d0.z(), d0.w(), d1.x(), d1.y(), d1.z(), d1.w()};
+                const int32_t    rid   = col_base + col;
+                q4s_fitq_epi128_sg<8>(it, dv, sr, sign_b, centre_s8, unit, a.x_scale[rid], (float) a.x_sum[rid],
                                       m_base, r_base, N, out_base + col, rid, fused_128, direct_out, true, a.mm,
                                       nullptr, 0, a.part_f32);
             }

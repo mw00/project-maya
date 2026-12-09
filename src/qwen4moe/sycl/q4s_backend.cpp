@@ -65,6 +65,8 @@ void        q4s_fitq_moe_up(sycl::queue & q, const q4a_moe & a, float * scratch,
                             const q4_gpu_caps * caps, bool fast);
 void        q4s_fitq_moe_down(sycl::queue & q, const q4a_moe & a, float * scratch, uint64_t scratch_floats,
                               const q4_gpu_caps * caps, bool fast);
+bool        q4s_fitq_moe_pf_up(sycl::queue & q, const q4a_moe & a, float * scratch, uint64_t scratch_floats,
+                               const q4_gpu_caps * caps, bool fast);
 void        q4s_fitq_check(sycl::queue & q);
 sycl::event q4s_selftest(sycl::queue & q, const q4a_selftest & a);
 
@@ -911,6 +913,50 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
     void moe_fill(const q4_launch & l, const q4a_moe & a) override {
         sycl::queue & q = queue(l); pf_span sp(q, PF_MOE_DISP); q4s_run("moe_fill", [&] { q4s_moe_fill(q, a); });
+    }
+    bool moe_pf_up(const q4_launch & l, const q4a_moe & e) override {
+        if (q4a_moe_merged(e) && e.gate_up.type == q4::T_FITQ) {
+            ensure_fitq_checked(l.dev);
+            const bool use_fast = fitq_fast_ && (fast_ || prompt_fast_);
+            if (!use_fast || e.gate_up.fitq_shared_in == 0 || e.k0 != e.k_il || e.k0 <= 0 || e.T <= 8 ||
+                e.n_tiles <= 0) {
+                return false;
+            }
+            const q4_gpu_caps & gc = gpu_caps(l.dev);
+            const uint64_t      min_f =
+                (uint64_t) e.T * q4_fitq_fast_act_per_row(e.gate_up.n_in) + 64ull;
+            if ((size_t) l.dev >= fitq_n_.size() || fitq_n_[(size_t) l.dev] < min_f) {
+                return false;
+            }
+            uint64_t      cap_f = 0;
+            float *       buf   = fitq_buf(l.dev, min_f, cap_f);
+            sycl::queue & q     = queue(l);
+            pf_x_valid_         = false;
+            bool ok             = false;
+            {
+                pf_span sp(q, PF_GEMM_GROUP);
+                q4s_run("fitq_moe_pf_up", [&] { ok = q4s_fitq_moe_pf_up(q, e, buf, cap_f, &gc, true); });
+            }
+            if (!ok) {
+                return false;
+            }
+            q4a_elem sw{};
+            sw.op   = q4_elem_swiglu;
+            sw.a    = e.act;
+            sw.lda  = e.lda;
+            sw.b    = e.act + e.n_ff;
+            sw.ldb  = e.lda;
+            sw.y    = e.act;
+            sw.ldy  = e.lda;
+            sw.rows = e.T * e.k0;
+            sw.n    = e.n_ff;
+            {
+                pf_span sp_e(q, PF_ELEM);
+                q4s_run("fitq_moe_pf_swiglu", [&] { q4s_elem(q, sw); });
+            }
+            return true;
+        }
+        return false;
     }
     // the routed experts: at T <= 8 the fast family where the mask's class lets it through and the shapes fit (one
     // launch per pass, the k_il slots looped inside the work-group), else G7's canonical kernels (bit for bit)

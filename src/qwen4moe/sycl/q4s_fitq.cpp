@@ -52,6 +52,10 @@ uint64_t q4s_fitq_align4(uint64_t n) {
     return (n + 3ull) & ~3ull;
 }
 
+uint64_t q4s_fitq_align16(uint64_t n) {
+    return (n + 15ull) & ~15ull;
+}
+
 struct q4s_fitq_bump {
     float *  base = nullptr;
     uint64_t cap  = 0;
@@ -66,6 +70,19 @@ struct q4s_fitq_bump {
         }
         T * ptr = reinterpret_cast<T *>(base + pos);
         pos += floats;
+        return ptr;
+    }
+
+    template <class T>
+    T * take64(uint64_t count) {
+        const uint64_t start  = q4s_fitq_align16(pos);
+        const uint64_t bytes  = count * sizeof(T);
+        const uint64_t floats = q4s_fitq_align16((bytes + 3ull) / 4ull);
+        if (start + floats > cap) {
+            return nullptr;
+        }
+        T * ptr = reinterpret_cast<T *>(base + start);
+        pos     = start + floats;
         return ptr;
     }
 };
@@ -363,6 +380,81 @@ void q4s_fitq_mm_fast(sycl::queue & q, const q4a_mm & a, float * scratch, uint64
     if (a.tiles == nullptr) {
         const uint64_t per_row_act =
             q4s_fitq_align4((uint64_t) (K / 4)) + (big_k ? q4s_fitq_align4((uint64_t) K) : 0ull) + 8ull;
+
+        // Fast dense XMX with one-time w_i8 pre-dequantization + direct-global 2D-block-load BN=128/64 GEMM.
+        // Eliminates 2x..32x redundant weight decodes and all K-loop SLM barriers when T > 64 and w_i8 fits scratch.
+        if (use_xmx && xmx_direct && (K & 63) == 0 && a.T > 64 && q4s_fitq_xmx_dense_ready(q, caps)) {
+            const int32_t  n_pad       = (N + 127) & ~127;
+            const uint64_t w_i8_floats = q4s_fitq_align16((uint64_t) n_pad * (uint64_t) (K / 4));
+            const uint64_t min_act     = (uint64_t) std::min<int32_t>(a.T, 128) * per_row_act +
+                                         16ull * q4s_fitq_align4((uint64_t) (K / 4)) + 128ull;
+            if (scratch != nullptr && scratch_floats >= w_i8_floats + min_act) {
+                q4s_fitq_bump bp_w{scratch, scratch_floats, 0};
+                int32_t *     w_i8 = bp_w.take64<int32_t>((uint64_t) n_pad * (uint64_t) (K / 4));
+                if (w_i8 != nullptr) {
+                    q4a_fitq_deq_w dw{};
+                    dw.w     = a.w;
+                    dw.w_i8  = w_i8;
+                    dw.n_pad = n_pad;
+                    q4s_fitq_xmx_deq_w_launch(q, dw, (size_t) (n_pad / 16), (size_t) (((K >> 4) + 15) / 16));
+
+                    const uint64_t rem_f = scratch_floats > (bp_w.pos + 128ull + 16ull * q4s_fitq_align4((uint64_t) (K / 4)))
+                                               ? (scratch_floats - bp_w.pos - 128ull - 16ull * q4s_fitq_align4((uint64_t) (K / 4)))
+                                               : 0ull;
+                    int32_t max_t = (int32_t) std::min<uint64_t>((uint64_t) a.T, rem_f / per_row_act);
+                    if (max_t < 1) {
+                        max_t = 1;
+                    }
+                    const int32_t gm  = q4k_fitq_plan_swizzle(K, caps);
+                    const int32_t n_m = (N + q4k_fitq_xmx_bm - 1) / q4k_fitq_xmx_bm;
+
+                    for (int32_t t0 = 0; t0 < a.T; t0 += max_t) {
+                        const int32_t tn     = std::min(max_t, a.T - t0);
+                        const int32_t tn_pad = (tn + 15) & ~15;
+                        q4s_fitq_bump bp{scratch, scratch_floats, bp_w.pos};
+                        int32_t *     xq       = bp.take64<int32_t>((uint64_t) tn_pad * (uint64_t) (K / 4));
+                        float *       x_scale  = bp.take<float>((uint64_t) tn);
+                        int32_t *     x_sum    = bp.take<int32_t>((uint64_t) tn);
+                        float *       xrot_tmp = big_k ? bp.take<float>((uint64_t) tn * (uint64_t) K) : nullptr;
+
+                        q4a_fitq_rot_a8 ra{};
+                        ra.x       = a.x;
+                        ra.xq      = xq;
+                        ra.x_scale = x_scale;
+                        ra.x_sum   = x_sum;
+                        ra.fitq    = a.w.fitq;
+                        ra.cols    = a.cols;
+                        ra.K       = K;
+                        ra.ldx     = a.ldx;
+                        ra.T       = tn;
+                        ra.t0      = t0;
+                        ra.mode    = 0;
+                        q4s_fitq_launch_rot_a8(q, ra, rot_in, tn, (size_t) tn, xrot_tmp, caps);
+
+                        if (tn_pad > tn) {
+                            q.memset(xq + (int64_t) tn * (K / 4), 0, (size_t) (tn_pad - tn) * (size_t) K);
+                        }
+
+                        const int32_t bn  = q4s_fitq_xmx_dense_pick_bn(N, tn, caps);
+                        const int32_t n_n = (tn + bn - 1) / bn;
+                        q4a_fitq_xmx  xa{};
+                        xa.mm         = a;
+                        xa.xq         = xq;
+                        xa.x_scale    = x_scale;
+                        xa.x_sum      = x_sum;
+                        xa.w_i8       = w_i8;
+                        xa.t_off      = t0;
+                        xa.t_count    = tn;
+                        xa.gm         = gm;
+                        xa.grouped    = 0;
+                        xa.direct_out = 1;
+                        q4s_fitq_xmx_dense_launch(q, xa, bn, (size_t) (n_m * n_n));
+                    }
+                    return;
+                }
+            }
+        }
+
         const bool     use_slab128_dec = !use_xmx && q4s_fitq_use_slab128(N, 1, rot_out, caps);
         const uint64_t part_cap_32 =
             scratch_floats > (32ull * per_row_act + 64ull) ? (scratch_floats - 32ull * per_row_act - 64ull) : 0ull;
@@ -370,7 +462,7 @@ void q4s_fitq_mm_fast(sycl::queue & q, const q4a_mm & a, float * scratch, uint64
             (!use_xmx && !use_slab128_dec && a.T <= 32) ? q4k_fitq_plan_ks(N, 1, K, caps, part_cap_32, 32) : 1;
         const bool     use_plain_mv = !use_xmx && (rot_out <= 1) && (ks_dec == 1);
         const bool     need_part    = use_xmx ? !xmx_direct : !(use_slab128_dec || use_plain_mv);
-        const uint64_t per_row      = per_row_act + (need_part ? q4s_fitq_align4((uint64_t) N) : 0ull);
+        const uint64_t per_row = per_row_act + (need_part ? q4s_fitq_align4((uint64_t) N) : 0ull);
         if (scratch == nullptr || scratch_floats < per_row + 64ull) {
             throw q4::error("q4s_fitq_mm_fast: insufficient FITQ device scratch");
         }
@@ -1220,6 +1312,79 @@ void q4s_fitq_moe_down(sycl::queue & q, const q4a_moe & a, float * scratch, uint
         const size_t cgx = (size_t) ((E + q4k_fitq_nt - 1) / q4k_fitq_nt);
         q4s_fitq_launch_down_comb(q, pa, cgx, (size_t) tn);
     }
+}
+
+// Fast shared-input grouped MoE gate_up prefill: rotates the T unique tokens ONCE instead of T * k_il slots
+// (skipping q4fb_moe_x 8x copy and 7/8 of rot_a8; keeps xq L2-resident across all tiles via XMX shared_k0).
+bool q4s_fitq_moe_pf_up(sycl::queue & q, const q4a_moe & a, float * scratch, uint64_t scratch_floats,
+                        const q4_gpu_caps * caps, bool fast) {
+    if (!fast || !q4a_moe_merged(a) || a.gate_up.type != q4::T_FITQ || a.gate_up.fitq == nullptr ||
+        a.gate_up.fitq_shared_in == 0 || a.T <= 0 || a.k0 <= 0 || a.k0 != a.k_il || a.n_tiles <= 0 ||
+        a.tiles == nullptr || a.bucket == nullptr) {
+        return false;
+    }
+    const q4_wdesc & w       = a.gate_up;
+    const int32_t    K       = w.n_in;
+    const int32_t    N       = w.n_out;
+    const int32_t    rot_in  = w.fitq_rot_in > 1 ? w.fitq_rot_in : 1;
+    const int32_t    rot_out = w.fitq_rot_out > 1 ? w.fitq_rot_out : 1;
+    if (K <= 0 || N <= 0 || (K & 15) != 0 || (N & 15) != 0 || !(rot_out <= 1 || (rot_out == 128 && (N & 127) == 0)) ||
+        !q4s_fitq_xmx_ready(q, caps)) {
+        return false;
+    }
+    const bool     big_k    = K > q4k_fitq_a8_max_fused_k;
+    const uint64_t act_need = (uint64_t) a.T * (q4s_fitq_align4((uint64_t) (K / 4)) +
+                                                (big_k ? q4s_fitq_align4((uint64_t) K) : 0ull) + 8ull);
+    if (scratch == nullptr || scratch_floats < act_need + 64ull) {
+        return false;
+    }
+    q4s_fitq_bump bp{scratch, scratch_floats, 0};
+    int32_t *     xq       = bp.take64<int32_t>((uint64_t) a.T * (uint64_t) (K / 4));
+    float *       x_scale  = bp.take<float>((uint64_t) a.T);
+    int32_t *     x_sum    = bp.take<int32_t>((uint64_t) a.T);
+    float *       xrot_tmp = big_k ? bp.take<float>((uint64_t) a.T * (uint64_t) K) : nullptr;
+    if (xq == nullptr || x_scale == nullptr || x_sum == nullptr || (big_k && xrot_tmp == nullptr)) {
+        return false;
+    }
+
+    q4a_fitq_rot_a8 ra{};
+    ra.x       = a.cur;
+    ra.xq      = xq;
+    ra.x_scale = x_scale;
+    ra.x_sum   = x_sum;
+    ra.fitq    = w.fitq;
+    ra.cols    = nullptr;
+    ra.K       = K;
+    ra.ldx     = a.ldx;
+    ra.T       = a.T;
+    ra.t0      = 0;
+    ra.mode    = 0;
+    q4s_fitq_launch_rot_a8(q, ra, rot_in, a.T, (size_t) a.T, xrot_tmp, caps);
+
+    q4a_mm mm{};
+    mm.w       = w;
+    mm.x       = a.cur;
+    mm.ldx     = a.ldx;
+    mm.y       = a.act;
+    mm.ldy     = a.lda;
+    mm.T       = a.T * a.k_il;
+    mm.cols    = a.bucket;
+    mm.tiles   = a.tiles;
+    mm.n_tiles = a.n_tiles;
+
+    const int32_t n_m = (N + q4k_fitq_xmx_bm - 1) / q4k_fitq_xmx_bm;
+    q4a_fitq_xmx  xa{};
+    xa.mm         = mm;
+    xa.xq         = xq;
+    xa.x_scale    = x_scale;
+    xa.x_sum      = x_sum;
+    xa.t_off      = 0;
+    xa.t_count    = a.n_tiles;
+    xa.grouped    = 1;
+    xa.direct_out = 1;
+    xa.shared_k0  = a.k0;
+    q4s_fitq_xmx_launch(q, xa, 64, (size_t) n_m, (size_t) a.n_tiles);
+    return true;
 }
 
 void q4s_fitq_check(sycl::queue & q) {

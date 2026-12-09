@@ -15,6 +15,8 @@
 
 #if defined(Q4_SYCL_XMX) && Q4_SYCL_SG == 16
 template <int BN> class q4s_k_fitq_xmx_slab;
+class q4s_k_fitq_deq_w_i8;
+template <int BN> class q4s_k_fitq_xmx_dense;
 #endif
 
 bool q4s_fitq_xmx_ready(sycl::queue & q, const q4_gpu_caps * caps) {
@@ -81,6 +83,46 @@ bool q4s_fitq_xmx_ready(sycl::queue & q, const q4_gpu_caps * caps) {
 #endif
 }
 
+bool q4s_fitq_xmx_dense_ready(sycl::queue & q, const q4_gpu_caps * caps) {
+#if defined(Q4_SYCL_XMX) && Q4_SYCL_SG == 16
+    if (!q4s_fitq_xmx_ready(q, caps)) {
+        return false;
+    }
+    try {
+        const sycl::device dev = q.get_device();
+        static std::mutex                                 mu;
+        static std::vector<std::pair<sycl::device, bool>> cache;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            for (const auto & kv : cache) {
+                if (kv.first == dev) {
+                    return kv.second;
+                }
+            }
+        }
+        const bool ok = sycl::is_compatible<q4s_k_fitq_deq_w_i8>(dev) &&
+                        sycl::is_compatible<q4s_k_fitq_xmx_dense<128>>(dev) &&
+                        sycl::is_compatible<q4s_k_fitq_xmx_dense<64>>(dev);
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            for (const auto & kv : cache) {
+                if (kv.first == dev) {
+                    return kv.second;
+                }
+            }
+            cache.emplace_back(dev, ok);
+        }
+        return ok;
+    } catch (const sycl::exception &) {
+        return false;
+    }
+#else
+    (void) q;
+    (void) caps;
+    return false;
+#endif
+}
+
 template <int BN>
 static void q4s_fitq_xmx_launch_bn(sycl::queue & q, const q4a_fitq_xmx & a, size_t gx, size_t gy) {
 #if defined(Q4_SYCL_XMX) && Q4_SYCL_SG == 16
@@ -110,11 +152,64 @@ void q4s_fitq_xmx_launch(sycl::queue & q, const q4a_fitq_xmx & a, int32_t bn, si
     }
 }
 
+void q4s_fitq_xmx_deq_w_launch(sycl::queue & q, const q4a_fitq_deq_w & a, size_t gx, size_t gy) {
+#if defined(Q4_SYCL_XMX) && Q4_SYCL_SG == 16
+    const size_t lds_bytes = q4k_fitq_deq_w_lds();
+    q.submit([&](sycl::handler & h) {
+        q4s_lds_acc lds(q4s_lds_size(lds_bytes), h);
+        h.parallel_for<q4s_k_fitq_deq_w_i8>(q4s_range(gx, gy, 1, q4k_fitq_xmx_nt),
+                                            [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4k_fitq_xmx_nt) {
+                                                q4s_fitq_deq_w_i8_body<q4k_fitq_xmx_nt>(q4_item(ndi),
+                                                                                        q4s_lds_ptr(lds), a);
+                                            });
+    });
+#else
+    (void) q;
+    (void) a;
+    (void) gx;
+    (void) gy;
+    throw q4::error("q4s_fitq_xmx_deq_w_launch: XMX not built");
+#endif
+}
+
+template <int BN>
+static void q4s_fitq_xmx_dense_launch_bn(sycl::queue & q, const q4a_fitq_xmx & a, size_t gx) {
+#if defined(Q4_SYCL_XMX) && Q4_SYCL_SG == 16
+    const size_t lds_bytes = q4k_fitq_xmx_dense_lds();
+    q.submit([&](sycl::handler & h) {
+        q4s_lds_acc lds(q4s_lds_size(lds_bytes), h);
+        h.parallel_for<q4s_k_fitq_xmx_dense<BN>>(q4s_range(gx, 1, 1, q4k_fitq_xmx_nt),
+                                                 [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4k_fitq_xmx_nt) {
+                                                     q4s_fitq_xmx_dense_body<q4k_fitq_xmx_nt, BN>(q4_item(ndi),
+                                                                                                  q4s_lds_ptr(lds), a);
+                                                 });
+    });
+#else
+    (void) q;
+    (void) a;
+    (void) gx;
+    throw q4::error("q4s_fitq_xmx_dense_launch: XMX not built");
+#endif
+}
+
+void q4s_fitq_xmx_dense_launch(sycl::queue & q, const q4a_fitq_xmx & a, int32_t bn, size_t gx) {
+    if (bn >= 128) {
+        q4s_fitq_xmx_dense_launch_bn<128>(q, a, gx);
+    } else {
+        q4s_fitq_xmx_dense_launch_bn<64>(q, a, gx);
+    }
+}
+
 void q4s_fitq_xmx_check(sycl::queue & q) {
 #if defined(Q4_SYCL_XMX) && Q4_SYCL_SG == 16
     if (q4s_fitq_xmx_ready(q)) {
         q4s_check_kernel<q4s_k_fitq_xmx_slab<64>>(q, q4k_fitq_xmx_nt, "q4s_fitq_xmx_slab<64>");
         q4s_check_kernel<q4s_k_fitq_xmx_slab<32>>(q, q4k_fitq_xmx_nt, "q4s_fitq_xmx_slab<32>");
+    }
+    if (q4s_fitq_xmx_dense_ready(q)) {
+        q4s_check_kernel<q4s_k_fitq_deq_w_i8>(q, q4k_fitq_xmx_nt, "q4s_fitq_deq_w_i8");
+        q4s_check_kernel<q4s_k_fitq_xmx_dense<128>>(q, q4k_fitq_xmx_nt, "q4s_fitq_xmx_dense<128>");
+        q4s_check_kernel<q4s_k_fitq_xmx_dense<64>>(q, q4k_fitq_xmx_nt, "q4s_fitq_xmx_dense<64>");
     }
 #else
     (void) q;
