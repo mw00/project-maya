@@ -1524,11 +1524,13 @@ void test_dec_mm_and_gemvx_t1_vs_window() {
         g.x = u.x = dx; g.ldx = u.ldx = n_in; g.ldy = u.ldy = n_out;
         for (int scu : scale_cus) {
             q4a_mm gw = g, uw = u;
+            gw.y = uw.y = dy_w;
             gw.T = uw.T = T;
             q4g_shexp_gu_swiglu(st, gw, uw, dy_w, scu);
             for (int t = 0; t < T; ++t) {
                 q4a_mm g1 = g, u1 = u;
                 g1.x = u1.x = dx + (int64_t) t * n_in;
+                g1.y = u1.y = dy_1 + (int64_t) t * n_out;
                 g1.T = u1.T = 1;
                 q4g_shexp_gu_swiglu(st, g1, u1, dy_1 + (int64_t) t * n_out, scu);
             }
