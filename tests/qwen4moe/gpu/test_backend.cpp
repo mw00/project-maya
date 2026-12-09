@@ -112,6 +112,10 @@ namespace {
 int g_fail = 0;
 int g_skip = 0;  // checks skipped because their model file is absent (printed and counted in summary)
 
+// The exit code of a run: 1 with failures; 77 when a check was skipped for a missing model file (what ran passed,
+// but a green result would hide that the zero-launch proof did not run: ctest shows it as skipped); else 0.
+int exit_code() { return g_fail ? 1 : (g_skip > 0 ? 77 : 0); }
+
 #define CHECK(c, ...)                                             \
     do {                                                          \
         if (!(c)) {                                               \
@@ -1626,8 +1630,8 @@ void test_kernels2_gguf_zero_and_parity(const std::string & gguf_name) {
         std::ifstream fg(path, std::ios::binary);
         if (!fg.good()) {
             ++g_skip;
-            std::printf("  kernels2 gguf zero-launch: skipped (no bench/qwen4moe/%s.gguf: "
-                        "tools/qwen4/make_tiny_gguf.py --out bench/qwen4moe --variant all)\n",
+            std::printf("  kernels2 gguf zero-launch: skipped: bench/qwen4moe/%s.gguf not found "
+                        "(tools/qwen4/make_tiny_gguf.py --out bench/qwen4moe --variant all)\n",
                         gguf_name.c_str());
         } else {
             auto set_env = [](const char * k, const char * v) {
@@ -2316,7 +2320,7 @@ void test_kernels2_gguf_zero_and_parity(const std::string & gguf_name) {
         std::ifstream fg(gpath, std::ios::binary);
         if (!fg.good()) {
             ++g_skip;
-            std::printf("  sycl kernels2 gguf-auto isolation: skipped (no bench/qwen4moe/%s.gguf)\n",
+            std::printf("  sycl kernels2 gguf-auto isolation: skipped: bench/qwen4moe/%s.gguf not found\n",
                         gguf_name.c_str());
         } else {
             auto m = q4::model::load(gpath);
@@ -2990,9 +2994,9 @@ int main(int argc, char ** argv) {
         } catch (const std::exception & e) {
             CHECK(false, "kernels2: %s", e.what());
         }
-        std::printf("test_backend (kernels2): %s (%d failures, %d skipped)\n", g_fail ? "FAILED" : "ok", g_fail,
-                    g_skip);
-        return g_fail ? 1 : 0;
+        std::printf("test_backend (kernels2): %s (%d failures, %d skipped for a missing model file)\n",
+                    g_fail ? "FAILED" : (g_skip ? "incomplete" : "ok"), g_fail, g_skip);
+        return exit_code();
     }
     if (verify_norm_only) {
         try {
@@ -3026,6 +3030,7 @@ int main(int argc, char ** argv) {
             test_dec_mm_and_gemvx_t1_vs_window();
             test_kernels2_gguf_zero_and_parity(names[0]);
             test_repeatable_scale(names[0]);
+            test_i8g128_imma();  // (the 8-bit tensor-core self-check and its dispatch: part of the plain run too)
             test_sm75_tc();
             test_fitq_selfcheck_scope();
             test_budget(names[0]);
@@ -3149,6 +3154,7 @@ int main(int argc, char ** argv) {
             }
         }
     }
-    std::printf("test_backend: %s (%d failures, %d skipped)\n", g_fail ? "FAILED" : "ok", g_fail, g_skip);
-    return g_fail ? 1 : 0;
+    std::printf("test_backend: %s (%d failures, %d skipped for a missing model file)\n",
+                g_fail ? "FAILED" : (g_skip ? "incomplete" : "ok"), g_fail, g_skip);
+    return exit_code();
 }
