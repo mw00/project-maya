@@ -623,6 +623,10 @@ if(MAYA_QWEN4MOE)
       target_compile_definitions(q4_test_oracle PRIVATE Q4_ORACLE_DIR="${_q4_root}/tests/qwen4moe/oracle"
                                                         Q4_MODEL_DIR="${_q4_root}/bench/qwen4moe")
     endif()
+    # q4_test_dev_step checks q4_dev_wait's real-time sleep-phase poll gap (<= 1.5 ms): run it alone under parallel ctest
+    if(TARGET q4_test_dev_step)
+      set_tests_properties(q4_test_dev_step PROPERTIES RUN_SERIAL TRUE)
+    endif()
     # the CPU lane: the MAYA_Q4_CPU_LANE override end to end (q4_test_cpu_lane itself tests every lane the CPU runs),
     # and its bench (not a test: tests/qwen4moe/bench_cpu_lane.cpp, run by hand)
     if(TARGET q4_test_cpu_lane)
