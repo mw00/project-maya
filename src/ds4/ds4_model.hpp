@@ -78,6 +78,10 @@ struct Options {
     // whether a conversation projects the direction out until set_ablate() says otherwise (--ablate-default on|off;
     // the server loads the direction with off and turns it on per request, GEN ablate=1)
     bool ablate_default = true;
+    // a looped adapter (tools/ds4/loop_pack.py): its core layers run loop_passes times (0: its trained passes)
+    std::string loop_adapter;
+    int loop_passes = 0;
+    float loop_cd_omega = 0.0f;   // LoopCD before the coda, every request (0: off)
     // --parallel: conversations held at once (1-8), each its own state - its position, tokens, checkpoints, window rings,
     // the compressors' partial groups, the compressed KV and the index keys (a full context's each); 1: as before
     int seqs = 1;
@@ -111,8 +115,8 @@ struct FeedPlan {
     int64_t at = -1;
     int n = 0, logits_rows = 0, slot = -1;
     std::vector<int> ends;
-    int skip = -1, cut_k = 0, cut_r = 0;
-    std::vector<int> cone;   // (the cone: the row each layer from `skip` on starts at, later layer by layer; empty: the cut)
+    int skip = -1, cut_k = 0, cut_r = 0;   // (skip: the skip's first layer visit)
+    std::vector<int> cone;   // (the cone: the row each visit from `skip` on starts at, later visit by visit; empty: the cut)
 };
 
 struct Stats {

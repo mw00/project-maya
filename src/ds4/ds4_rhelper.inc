@@ -441,13 +441,14 @@
     }
     void rh_push(int T, const WinPlan& wp) {
         unsigned long long h = rh_hdr->head;
-        for (int il = 0; il < g.nl; ++il) {
+        for (size_t v = 0; v < vis.size(); ++v) {
+            const int il = vis[v];
             if (L[(size_t) il].helper_tab == nullptr) continue;
             while (h - rh_hdr->tail >= kRhJobs) cpu_relax();
             RhJob& j = rh_jobs[h % kRhJobs];
             j.il = il;
             j.T = T;
-            j.seq = wp.seq[il];
+            j.seq = wp.seq[v];
             j.pad = 0;   // (a decode job)
             ++h;
         }
