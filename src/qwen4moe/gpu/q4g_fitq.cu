@@ -786,8 +786,8 @@ int32_t q4g_fitq_amd_prepare_splitk(q4g_stream_t s, int32_t N, int32_t n_slots, 
             cnt_out = nullptr;
             return 1;
         }
-        (void) hipMemsetAsync(acc_out, 0, (size_t) acc_n * sizeof(int32_t), s);
-        (void) hipMemsetAsync(cnt_out, 0, (size_t) cnt_n * sizeof(uint32_t), s);
+        (void) Q4G(MemsetAsync)(acc_out, 0, (size_t) acc_n * sizeof(int32_t), s);
+        (void) Q4G(MemsetAsync)(cnt_out, 0, (size_t) cnt_n * sizeof(uint32_t), s);
         return ks_amd;
     }
     acc_out = nullptr;

@@ -116,7 +116,7 @@ inline int32_t q4k_fitq_amd_plan_ks(int32_t N, int32_t n_slots, int32_t K, int32
 // For wave32: each lane owns 4 contiguous rows r = 4*lane + {0,1,2,3} of the 128-row slab.
 // For wave64: each lane owns 2 contiguous rows r = 2*lane + {0,1} of the 128-row slab.
 // Identical float arithmetic order for every kernel (dp4a, WMMA, split-K, prompt GEMM).
-Q4_DEV void q4k_fitq_amd_epi_128_wave(int lane, const int32_t * dot_in, const uint16_t * s_row_ptr,
+Q4_DEV void q4k_fitq_amd_epi_128_wave(const q4_item & it, int lane, const int32_t * dot_in, const uint16_t * s_row_ptr,
                                       const uint32_t * out_signs, int32_t raw_r0, int32_t log_r0, float centre_s8,
                                       float unit, float xs, float xsum_f, int32_t out_col, bool use_epi,
                                       const q4a_mm & mm, float * y_moe, int32_t ldy_moe) {
@@ -143,10 +143,10 @@ Q4_DEV void q4k_fitq_amd_epi_128_wave(int lane, const int32_t * dot_in, const ui
     // Stages h = 4, 8, 16, 32, 64 via wave32 shuffles (masks 1, 2, 4, 8, 16)
     Q4_UNROLL for (int m = 1; m < 32; m <<= 1) {
         const bool  hi = (lane & m) != 0;
-        const float o0 = __shfl_xor(v0, m, 32);
-        const float o1 = __shfl_xor(v1, m, 32);
-        const float o2 = __shfl_xor(v2, m, 32);
-        const float o3 = __shfl_xor(v3, m, 32);
+        const float o0 = q4_shfl_xor(it, v0, m);
+        const float o1 = q4_shfl_xor(it, v1, m);
+        const float o2 = q4_shfl_xor(it, v2, m);
+        const float o3 = q4_shfl_xor(it, v3, m);
         v0 = hi ? (o0 - v0) : (v0 + o0);
         v1 = hi ? (o1 - v1) : (v1 + o1);
         v2 = hi ? (o2 - v2) : (v2 + o2);
@@ -178,8 +178,8 @@ Q4_DEV void q4k_fitq_amd_epi_128_wave(int lane, const int32_t * dot_in, const ui
     }
     Q4_UNROLL for (int m = 1; m < 64; m <<= 1) {
         const bool  hi = (lane & m) != 0;
-        const float o0 = __shfl_xor(v0, m, 64);
-        const float o1 = __shfl_xor(v1, m, 64);
+        const float o0 = q4_shfl_xor(it, v0, m);
+        const float o1 = q4_shfl_xor(it, v1, m);
         v0 = hi ? (o0 - v0) : (v0 + o0);
         v1 = hi ? (o1 - v1) : (v1 + o1);
     }
@@ -299,9 +299,9 @@ Q4_DEV void q4k_fitq_amd_plain8_rot1(const q4_item & it, const q4a_fitq_amd_dec 
     Q4_UNROLL for (int ti = 0; ti < TC; ++ti) {
         if (ti < tc_n) {
             int32_t sum = acc[ti];
-            sum += __shfl_xor(sum, 4, Q4_WARP);
-            sum += __shfl_xor(sum, 2, Q4_WARP);
-            sum += __shfl_xor(sum, 1, Q4_WARP);
+            sum += q4_shfl_xor(it, sum, 4);
+            sum += q4_shfl_xor(it, sum, 2);
+            sum += q4_shfl_xor(it, sum, 1);
             if (kl == 0) {
                 const int32_t rid = local_t0 + ti;
                 const float   val = ((float) sum - centre_s8 * (float) a.x_sum[rid]) * (unit * a.x_scale[rid] * sr);
@@ -579,7 +579,7 @@ Q4_DEV void q4k_fitq_amd_packed_dp4a_dispatch(int8_t code, const uint8_t * strea
 // Coalesced wave-per-row plain8 helper for 128-row slabs (wave32 = 512 B/wave, wave64 = 1024 B/wave).
 // Single-loop wave-staggered k4 traversal breaks power-of-2 row-stride memory channel camping (bit-identical int32 sum).
 template <int NT, int TC, bool XQ_LDS>
-Q4_DEV void q4k_fitq_amd_plain8_slab(const uint8_t * base, uint64_t off_streams, int32_t raw_r0, int32_t K,
+Q4_DEV void q4k_fitq_amd_plain8_slab(const q4_item & it, const uint8_t * base, uint64_t off_streams, int32_t raw_r0, int32_t K,
                                      int32_t kt0, int32_t kt1, int32_t stag, const int32_t * xq_base, int32_t xq_k4_off,
                                      int32_t k4_str, int32_t tc_n, int wid, int lane, bool split_k, int32_t * acc_slab,
                                      int32_t * s_dot) {
@@ -618,8 +618,8 @@ Q4_DEV void q4k_fitq_amd_plain8_slab(const uint8_t * base, uint64_t off_streams,
                 s1               = q4_dp4a((int32_t) (w1.w ^ 0x80808080u), xv.w, s1);
             }
             Q4_UNROLL for (int m = Q4_WARP >> 1; m > 0; m >>= 1) {
-                s0 += __shfl_xor(s0, m, Q4_WARP);
-                s1 += __shfl_xor(s1, m, Q4_WARP);
+                s0 += q4_shfl_xor(it, s0, m);
+                s1 += q4_shfl_xor(it, s1, m);
             }
             if (lane == 0) {
                 if (split_k) {
@@ -665,7 +665,7 @@ Q4_DEV void q4k_fitq_amd_plain8_slab(const uint8_t * base, uint64_t off_streams,
                 if (ti < tc_n) {
                     int32_t s = sv[ti];
                     Q4_UNROLL for (int m = Q4_WARP >> 1; m > 0; m >>= 1) {
-                        s += __shfl_xor(s, m, Q4_WARP);
+                        s += q4_shfl_xor(it, s, m);
                     }
                     if (lane == 0) {
                         if (split_k) {
@@ -824,7 +824,7 @@ Q4_DEV void q4k_fitq_amd_dec512(const q4_item & it, unsigned char * lds, const q
     const int32_t stag_base = (slab_bx + it.by() * 7) * 4 + wid;
 
     if (is_plain) {
-        q4k_fitq_amd_plain8_slab<NT, TC, (ROT_K > 0)>(base, d.off_streams, raw_r0, K, 0, n_kt, stag_base, xq_base, 0,
+        q4k_fitq_amd_plain8_slab<NT, TC, (ROT_K > 0)>(it, base, d.off_streams, raw_r0, K, 0, n_kt, stag_base, xq_base, 0,
                                                       k4_str, tc_n, wid, lane, false, nullptr, s_dot);
     } else {
         const int32_t         nw_t    = q4k_fitq_tile_words(d.code);
@@ -878,7 +878,7 @@ Q4_DEV void q4k_fitq_amd_dec512(const q4_item & it, unsigned char * lds, const q
         }
         const float xs_v   = (ROT_K > 0) ? s_xs[ti] : a.x_scale[x_rid0 + ti];
         const float xsum_v = (ROT_K > 0) ? (float) s_xsum[ti] : (float) a.x_sum[x_rid0 + ti];
-        q4k_fitq_amd_epi_128_wave(lane, dv, s_row_ptr, out_signs, raw_r0, log_r0, centre_s8, unit, xs_v, xsum_v,
+        q4k_fitq_amd_epi_128_wave(it, lane, dv, s_row_ptr, out_signs, raw_r0, log_r0, centre_s8, unit, xs_v, xsum_v,
                                   out_col0 + ti, use_epi, a.mm, a.y_moe, a.ldy_moe);
     }
 }
@@ -993,7 +993,7 @@ Q4_DEV void q4k_fitq_amd_slab128(const q4_item & it, unsigned char * lds, const 
 
     const int32_t stag_base = (slab_id * a.ks + ks_idx) * 4 + wid;
     if (is_plain) {
-        q4k_fitq_amd_plain8_slab<NT, TC, (ROT_K > 0)>(base, d.off_streams, raw_r0, K, kt0, kt1, stag_base, xq_base,
+        q4k_fitq_amd_plain8_slab<NT, TC, (ROT_K > 0)>(it, base, d.off_streams, raw_r0, K, kt0, kt1, stag_base, xq_base,
                                                       xq_k4_off, k4_str, tc_n, wid, lane, split_k, acc_slab, s_dot);
     } else {
         const int32_t         nw_t    = q4k_fitq_tile_words(d.code);
@@ -1075,7 +1075,7 @@ Q4_DEV void q4k_fitq_amd_slab128(const q4_item & it, unsigned char * lds, const 
         }
         const float xs_v   = (ROT_K > 0) ? s_xs[ti] : a.x_scale[x_rid0 + ti];
         const float xsum_v = (ROT_K > 0) ? (float) s_xsum[ti] : (float) a.x_sum[x_rid0 + ti];
-        q4k_fitq_amd_epi_128_wave(lane, dv, s_row_ptr, out_signs, raw_r0, log_r0, centre_s8, unit, xs_v, xsum_v,
+        q4k_fitq_amd_epi_128_wave(it, lane, dv, s_row_ptr, out_signs, raw_r0, log_r0, centre_s8, unit, xs_v, xsum_v,
                                   out_col0 + ti, use_epi, a.mm, a.y_moe, a.ldy_moe);
     }
 
