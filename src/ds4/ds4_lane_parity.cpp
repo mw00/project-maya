@@ -672,6 +672,32 @@ void down_band_ref(int type, const uint8_t* dn, size_t rs, int k, const void* co
                    int r0, int r1) {
     down_with(rows_scalar, type, dn, k, act, nt, y, r0, r1, rs);
 }
+void flow_light_dots(int type, const uint8_t* w, int k, const void* const* act, int nt,
+                     float* const* out, int r0, int r1) {
+    static const bool wide = [] {
+        const char* v = std::getenv("MAYA_DS4_FLOW_CPU_GU_WIDE");
+        if (v == nullptr) v = std::getenv("DS4_FLOW_CPU_GU_WIDE");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    // Native GU jobs own 64 columns; preserve the old path for any other range.
+    if (wide && r1 - r0 == 64) {
+        static const bool reported = [] {
+            std::fprintf(stderr, "{\"flow_gu_wide_rowsfn\":1,\"active\":1,\"columns\":64}\n");
+            return true;
+        }();
+        (void) reported;
+        alignas(32) float sums[64][kMaxT];
+        rows_fn()(type, w, k, act, nt, 32, r0, r1, sums, 0);
+        for (int r = r0; r < r1; ++r)
+            for (int t = 0; t < nt; ++t) out[t][r] = sums[r - r0][t];
+        return;
+    }
+    run_rows(rows_fn(), type, w, k, act, nt, 32, r0, r1,
+             [&](int a, int b, float (*s)[kMaxT]) {
+                 for (int r = a; r < b; ++r)
+                     for (int t = 0; t < nt; ++t) out[t][r] = s[r - a][t];
+             }, 0);
+}
 const char* form() {
     (void) rows_fn();
     return g_form;

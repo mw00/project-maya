@@ -24,6 +24,9 @@
 #include <thread>
 #include <string>
 #include <chrono>
+#include <array>
+#include <set>
+#include <cstdint>
 
 namespace maya::ds4::gguf {
 namespace {
@@ -229,6 +232,16 @@ __global__ void __launch_bounds__(kThreads) q8_quant_kernel(const float* __restr
 void q8_quant(const float* x, size_t ldx, int rows, int k, int8_t* q, float* d, cudaStream_t s) {
     const dim3 grid((unsigned) ((k / 32 + kWarps - 1) / kWarps), (unsigned) rows);
     pdl_launch(q8_quant_kernel, grid, kThreads, 0, s, x, ldx, k, q, d);
+}
+__global__ void __launch_bounds__(kThreads) q8_quant_indexed_kernel(
+    const float* __restrict__ x, const int* __restrict__ rows, int k,
+    int8_t* __restrict__ q, float* __restrict__ d) {
+    pdl_wait();
+    pdl_trigger();
+    const size_t dst = (size_t) blockIdx.y;
+    const float* src = x + (size_t) rows[dst] * k;
+    q8_quant_block(src, (size_t) k, k, q + dst * k, d + dst * (k / 32), 0,
+                   blockIdx.x * kWarps + (threadIdx.x >> 5), threadIdx.x & 31);
 }
 // (DS4_Q8_BATCH) a mv call's int8 inputs in one launch: job z's rows as q8_quant_kernel rounds them, bit for bit -
 // the same warp a 32-block; a job's blocks past its k and rows past its rows end at once
@@ -469,6 +482,19 @@ __device__ __forceinline__ float q8_words_s(const uint32_t* st, int i, int* v) {
     for (int j = 0; j < 8; ++j) v[j] = (int) __funnelshift_r(sw[j], sw[j + 1], 16);
     return __half2float(__ushort_as_half((uint16_t) (sw[0] & 0xffffu)));
 }
+// SM70 opt-in: the staged Q8 block starts at byte 0 or 2 of st[w].
+// Its code words therefore select bytes 2,3,4,5 or 4,5,6,7 of adjacent words.
+// One PRMT replaces the two dependent SHFs; the same nine loads cover the last block too.
+__device__ __forceinline__ float q8_words_s_prmt(const uint32_t* st, int i, int* v) {
+    const int o = 34 * i, w = o >> 2, sh = (o & 3) * 8;
+    uint32_t a[9];
+#pragma unroll
+    for (int j = 0; j < 9; ++j) a[j] = st[w + j];
+    const uint32_t sel = 0x5432u + (uint32_t) (i & 1) * 0x2222u;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) v[j] = (int) __byte_perm(a[j], a[j + 1], sel);
+    return __half2float(__ushort_as_half((uint16_t) (a[0] >> sh)));
+}
 __device__ __forceinline__ float q8_words_g(const uint8_t* __restrict__ p, int* v) {
 #pragma unroll
     for (int j = 0; j < 8; ++j)
@@ -479,7 +505,7 @@ __device__ __forceinline__ float q8_words_g(const uint8_t* __restrict__ p, int* 
 
 // grid (max rows / 8, jobs): a Q8_0 matrix's rows against the jobs' int8 activations (q8_quant's: activation c of job
 // j at xq + c k, its scales at xd + c k / 32) - a warp a row, a lane a block a step, the blocks staged (ST) or read
-template <int NC, bool ST>
+template <int NC, bool ST, bool PRMT = false>
 __global__ void __launch_bounds__(kThreads) q8_mv_kernel(const BfJobs J) {
     pdl_wait();
     pdl_trigger();
@@ -502,7 +528,9 @@ __global__ void __launch_bounds__(kThreads) q8_mv_kernel(const BfJobs J) {
         }
         if (lane >= nbk) continue;
         int v[8];
-        const float dw = ST ? q8_words_s(stage[threadIdx.x >> 5], lane, v) : q8_words_g(w + (size_t) kb * kQ8Bytes, v);
+        const float dw = ST ? (PRMT ? q8_words_s_prmt(stage[threadIdx.x >> 5], lane, v)
+                                   : q8_words_s(stage[threadIdx.x >> 5], lane, v))
+                            : q8_words_g(w + (size_t) kb * kQ8Bytes, v);
 #pragma unroll
         for (int c = 0; c < NC; ++c)
             if (c < b.ncol) {
@@ -526,6 +554,192 @@ __global__ void __launch_bounds__(kThreads) q8_mv_kernel(const BfJobs J) {
             if (lane == 0) b.y[c * b.ycs + row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
         }
 }
+
+#if !defined(MAYA_USE_HIP)
+struct Q8Sm70Numbers {
+    unsigned long long bytes, different, nonfinite;
+};
+struct Q8Sm70Shadow {
+    float* y[x3::kMaxMvJobs];
+};
+constexpr int kQ8Sm70CheckSlots = 64;
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+__device__ __forceinline__ void q8_i8x4_to_half(uint32_t q, uint32_t& lo, uint32_t& hi) {
+    // Signed byte + 128 as the mantissa of 1024 + u, then subtract 1152 exactly.
+    q ^= 0x80808080u;
+    const uint32_t low = __byte_perm(q, 0x64646464u, 0x4140);
+    const uint32_t high = __byte_perm(q, 0x64646464u, 0x4342);
+    asm("add.rn.f16x2 %0, %1, %2;" : "=r"(lo) : "r"(low), "r"(0xe480e480u));
+    asm("add.rn.f16x2 %0, %1, %2;" : "=r"(hi) : "r"(high), "r"(0xe480e480u));
+}
+
+__device__ __forceinline__ void q8_sm70_mma4(float (&dot)[8], uint32_t w, uint32_t x) {
+    uint32_t w0, w1, x0, x1;
+    q8_i8x4_to_half(w, w0, w1);
+    q8_i8x4_to_half(x, x0, x1);
+    asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, {%0,%1,%2,%3,%4,%5,%6,%7};"
+                 : "+f"(dot[0]), "+f"(dot[1]), "+f"(dot[2]), "+f"(dot[3]),
+                   "+f"(dot[4]), "+f"(dot[5]), "+f"(dot[6]), "+f"(dot[7])
+                 : "r"(w0), "r"(w1), "r"(x0), "r"(x1));
+}
+
+__device__ __forceinline__ int q8_sm70_red_index(int row, int tok, int cls) {
+    // Spread each quadpair's eight C owners over eight banks before the native warp reads.
+    const int shift = ((tok & 2) << 1) | (row & 1) | ((row & 4) >> 1);
+    return (row * 8 + tok) * 32 + (cls ^ shift);
+}
+
+__device__ __forceinline__ void q8_sm70_diff(float y, float ref, unsigned& different, unsigned& nonfinite) {
+    const uint32_t a = __float_as_uint(y), b = __float_as_uint(ref);
+    const uint32_t delta = a ^ b;
+#pragma unroll
+    for (int q = 0; q < 4; ++q) different += ((delta >> (q * 8)) & 255u) != 0;
+    nonfinite += (a & 0x7f800000u) == 0x7f800000u || (b & 0x7f800000u) == 0x7f800000u;
+}
+#endif
+
+// Keep the native 8 rows per CTA and one coalesced Fetch per output-row warp.
+// Only the consumer changes ownership: four quadpairs per warp, each one K-class and an 8x8 output tile.
+template <bool CHECK, int NC>
+__global__ void __launch_bounds__(kThreads) q8_mv_sm70_staged(const BfJobs J, Q8Sm70Numbers* numbers) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    // Weight rows are A and tokens are B, so the first four C registers cover tokens 0..3.
+    constexpr int accumulators = NC <= 4 ? 4 : 8;
+    constexpr int row_words = 32 * kQ8Bytes / 4;
+    // One pad word per pair gives row bank starts 0,16,1,17,2,18,3,19.
+    constexpr int stage_words = kWarps * row_words + (kWarps - 1) / 2;
+    static_assert(stage_words >= kWarps * 8 * 32, "reuse packed stage for the final transpose");
+    __shared__ __align__(16) uint32_t stage[stage_words];
+
+    const BfJob& b = J.j[blockIdx.y];
+    const int row0 = (int) blockIdx.x * kWarps;
+    if (row0 >= b.n) return;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int nr = min(kWarps, b.n - row0), nb = b.k / 32;
+    const int ncol = NC == 2 ? 2 : b.ncol;
+    const int qp = (lane >> 2) & 3, cls = warp + 8 * qp;
+    const int frag_row = (lane & 3) | ((lane & 16) >> 2);
+    const int xrow = frag_row < ncol ? frag_row : 0;
+    const int wrow = min(frag_row, nr - 1);
+    const uint8_t* w = (const uint8_t*) b.w + (size_t) (row0 + min(warp, nr - 1)) * b.ld;
+    Fetch<kQ8Bytes> F;
+    float acc[accumulators] = {};
+    if (warp < nr) F.load(w, 0, min(32, nb));
+    for (int b0 = 0; b0 < nb; b0 += 32) {
+        const int nbk = min(32, nb - b0);
+        if (warp < nr) {
+            F.store(stage + warp * row_words + warp / 2);
+            if (b0 + 32 < nb) F.load(w, b0 + 32, min(32, nb - b0 - 32));
+        }
+        // The same lookahead is in registers, while MMA reads other warps' packed rows.
+        __syncthreads();
+        if (warp < nbk) {
+            const int c = min(cls, nbk - 1);   // inactive quadpairs use safe inputs and do not update acc
+            const int kb = b0 + c;
+            const int off = c * kQ8Bytes;
+            const uint32_t* words = stage + wrow * row_words + wrow / 2 + off / 4;
+            const uint32_t sel = 0x5432u + (uint32_t) (c & 1) * 0x2222u;
+            uint32_t low = words[0];
+            const float dw = __half2float(__ushort_as_half((uint16_t) (low >> ((off & 3) * 8))));
+            const float dx = b.xd[(size_t) xrow * nb + kb];
+            const uint4* xp = (const uint4*) (b.xq + (size_t) xrow * b.k + (size_t) kb * 32);
+            const uint4 xa = xp[0], xb = xp[1];
+            const uint32_t x[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+            float dot[8] = {};
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint32_t high = words[j + 1];
+                q8_sm70_mma4(dot, __byte_perm(low, high, sel), x[j]);
+                low = high;
+            }
+            // Every lane of this warp enters the shuffles, including the final chunk's inactive quadpairs.
+            float ws[2];
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const int row = (2 * r) | ((lane & 16) >> 2) | (lane & 1);
+                ws[r] = __shfl_sync(0xffffffffu, dw, (lane & 12) | (row & 3) | ((row & 4) << 2));
+            }
+#pragma unroll
+            for (int c2 = 0; c2 < accumulators / 2; ++c2) {
+                const int col_bits = (c2 & 1) | ((c2 >> 1) << 2);
+                const int tok = (lane & 2) | col_bits;
+                const float xs = __shfl_sync(0xffffffffu, dx, (lane & 12) | (tok & 3) | ((tok & 4) << 2));
+                if (cls < nbk && tok < ncol) {
+#pragma unroll
+                    for (int r = 0; r < 2; ++r) {
+                        const int i = col_bits | (r << 1);
+                        const uint32_t bits = __float_as_uint(dot[i]);
+                        const float sum = __uint_as_float(bits == 0x80000000u ? 0u : bits);
+                        acc[i] = fmaf(ws[r] * xs, sum, acc[i]);
+                    }
+                }
+            }
+        }
+        __syncthreads();   // the next Fetch store can now overwrite the shared rows
+    }
+#pragma unroll
+    for (int i = 0; i < accumulators; ++i) {
+        const int tok = (i & 1) | (lane & 2) | (i & 4);
+        const int row = (i & 2) | ((lane & 16) >> 2) | (lane & 1);
+        if (tok < ncol) stage[q8_sm70_red_index(row, tok, cls)] = __float_as_uint(acc[i]);
+    }
+    __syncthreads();
+    unsigned different = 0, nonfinite = 0;
+    if (warp < nr)
+        for (int tok = 0; tok < b.ncol; ++tok) {
+            const float v = warp_sum(__uint_as_float(stage[q8_sm70_red_index(warp, tok, lane)]));
+            if (lane == 0) {
+                const int row = row0 + warp;
+                const float y = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
+                if constexpr (CHECK) {
+                    q8_sm70_diff(y, b.y[(size_t) tok * b.ycs + row], different, nonfinite);
+                } else {
+                    b.y[(size_t) tok * b.ycs + row] = y;
+                }
+            }
+        }
+    if constexpr (CHECK) {
+        __syncthreads();
+        if (lane == 0) {
+            stage[2 * warp] = different;
+            stage[2 * warp + 1] = nonfinite;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            Q8Sm70Numbers* n = numbers + blockIdx.x % kQ8Sm70CheckSlots;
+            unsigned diff = 0, bad = 0;
+            for (int i = 0; i < kWarps; ++i) {
+                diff += stage[2 * i];
+                bad += stage[2 * i + 1];
+            }
+            atomicAdd(&n->bytes, (unsigned long long) nr * b.ncol * sizeof(float));
+            if (diff != 0) atomicAdd(&n->different, (unsigned long long) diff);
+            if (bad != 0) atomicAdd(&n->nonfinite, (unsigned long long) bad);
+        }
+    }
+#endif
+}
+
+__global__ void q8_sm70_compare_output(const BfJobs J, const Q8Sm70Shadow shadow, Q8Sm70Numbers* numbers) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    const BfJob& b = J.j[blockIdx.y];
+    const int row0 = (int) (blockIdx.x * blockDim.x), row = row0 + (int) threadIdx.x;
+    if (row >= b.n) return;
+    Q8Sm70Numbers* n = numbers + blockIdx.x % kQ8Sm70CheckSlots;
+    unsigned different = 0, nonfinite = 0;
+    for (int tok = 0; tok < b.ncol; ++tok) {
+        const size_t i = (size_t) tok * b.ycs + row;
+        q8_sm70_diff(shadow.y[blockIdx.y][i], b.y[i], different, nonfinite);
+    }
+    if (threadIdx.x == 0)
+        atomicAdd(&n->bytes, (unsigned long long) min((int) blockDim.x, b.n - row0) * b.ncol * sizeof(float));
+    if (different != 0) atomicAdd(&n->different, (unsigned long long) different);
+    if (nonfinite != 0) atomicAdd(&n->nonfinite, (unsigned long long) nonfinite);
+#endif
+}
+#endif
 
 // DS4_Q8MV_TC=1 (default off): q8_mv on the tensor cores (sm_80+ mma m16n8k32 s8): a CTA 16 MT rows of a job, 8 warps.  A block's int32 sums are
 // the mma's (exact, the dp4a chain's); the float part is q8_mv_kernel's: class L = kb mod 32 (q8_mv's lane) its blocks in
@@ -1345,10 +1559,31 @@ bool tc_ok() {
 // ---------------------------------------------------------------- scratch
 constexpr int kMaxEmbd = 8192;
 constexpr int kMaxQK = 32768;   // a Q8_0 GEMV's inputs at most
+#if !defined(MAYA_USE_HIP)
+using WinGraphKey = std::array<uintptr_t, 27>;
+struct WinGraph {
+    cudaGraphExec_t exec = nullptr;
+    size_t nodes = 0;
+    bool partial_replay_reported = false;
+};
+struct WinGraphs {
+    bool sm70 = false;
+    cudaStream_t capture = nullptr;
+    // Same process/device/stream lifetime as the existing Scratch. No device
+    // tensors are owned by a graph; keys include every captured tensor address.
+    std::map<WinGraphKey, WinGraph> exec;
+    std::set<WinGraphKey> checked;
+    std::set<WinGraphKey> disabled;
+    unsigned long long captures = 0, replays = 0, fallbacks = 0;
+};
+#endif
 struct Scratch {
     float* part = nullptr;   // [8][kMaxEmbd]: a token's experts' down outputs
     int8_t *xq = nullptr, *hq = nullptr, *mq = nullptr;   // int8 rows: x [kMaxEnt], h [kMaxEnt * 8], the GEMVs'
     float *xd = nullptr, *hd = nullptr, *md = nullptr;     // [kMaxMvJobs * kMaxMvCols] inputs; their scales
+#if !defined(MAYA_USE_HIP)
+    WinGraphs win;
+#endif
 };
 std::mutex g_mu;
 // (by device and stream: the default stream is one handle on every device, and a destroyed stream's handle may come
@@ -1362,6 +1597,12 @@ Scratch* scratch(cudaStream_t s) {
     auto it = g_scratch.find({dev, s});
     if (it != g_scratch.end()) return &it->second;
     Scratch sc;
+#if !defined(MAYA_USE_HIP)
+    int major = 0, minor = 0;
+    sc.win.sm70 = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                  cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                  major == 7 && minor == 0;
+#endif
     const size_t nx = (size_t) kMaxEnt * kMaxEmbd, nh = (size_t) kMaxEnt * 8 * kMaxEmbd,
                  nm = (size_t) x3::kMaxMvJobs * x3::kMaxMvCols * kMaxQK;
     if (cudaMalloc(&sc.part, (size_t) 8 * kMaxEmbd * sizeof(float)) != cudaSuccess ||
@@ -1702,6 +1943,164 @@ bool q8_tc_dev() {
     return false;
 #endif
 }
+#if !defined(MAYA_USE_HIP)
+bool q8_sm70_device() {
+    static std::atomic<int> known[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    int k = known[dev].load(std::memory_order_relaxed);
+    if (k == 0) {
+        int major = 0, minor = 0;
+        k = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                    major == 7 && minor == 0 ? 2 : 1;
+        known[dev].store(k, std::memory_order_relaxed);
+    }
+    return k == 2;
+}
+#endif
+
+// Scope the byte-unpack experiment to Volta; keep all stock selection and geometry otherwise.
+bool q8_sm70_unpack_on() {
+#if !defined(MAYA_USE_HIP)
+    static const bool enabled = [] {
+        const char* v = std::getenv("MAYA_DS4_Q8_SM70_UNPACK");
+        return v != nullptr && std::strcmp(v, "1") == 0;
+    }();
+    return enabled && q8_sm70_device();
+#else
+    return false;
+#endif
+}
+
+#if !defined(MAYA_USE_HIP)
+int q8_sm70_mma_mode() {
+    static const int mode = [] {
+        const char* v = std::getenv("MAYA_DS4_Q8_SM70_STAGED_MMA");
+        return v == nullptr ? 0 : std::strcmp(v, "1") == 0 ? 1 : std::strcmp(v, "2") == 0 ? 2 : 0;
+    }();
+    return mode != 0 && q8_sm70_device() ? mode : 0;
+}
+
+template <int NC>
+bool q8_sm70_mma_check(const BfJobs& J, int nj, dim3 grid, cudaStream_t s) {
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &capture) != cudaSuccess || capture != cudaStreamCaptureStatusNone) return false;
+    Scratch* sc = scratch(s);
+    if (sc == nullptr) return false;
+    Q8Sm70Numbers host[kQ8Sm70CheckSlots] = {};
+    static_assert(sizeof(host) <= 8 * kMaxEmbd * sizeof(float), "existing per-stream routed scratch");
+    auto* device = reinterpret_cast<Q8Sm70Numbers*>(sc->part);
+    // Neither Q8 kernel uses the routed hq scratch. Preserve each output's pitch and 128B alignment phase.
+    constexpr size_t capacity = (size_t) kMaxEnt * 8 * kMaxEmbd / sizeof(float);
+    BfJobs other = J;
+    Q8Sm70Shadow shadow{};
+    size_t off = 0;
+    bool paired = true;
+    for (int j = 0; j < nj; ++j) {
+        const BfJob& b = J.j[j];
+        off = ((off + 31) & ~(size_t) 31) + (((uintptr_t) b.y & 127u) / sizeof(float));
+        if (b.ycs < (size_t) b.n || b.ycs > capacity) { paired = false; break; }
+        const size_t count = (size_t) (b.ncol - 1) * b.ycs + b.n;
+        if (off > capacity || count > capacity - off) { paired = false; break; }
+        shadow.y[j] = other.j[j].y = reinterpret_cast<float*>(sc->hq) + off;
+        off += count;
+    }
+
+    cudaEvent_t ev[5] = {};
+    cudaError_t timer = cudaSuccess;
+    if (paired)
+        for (auto& event : ev) {
+            timer = cudaEventCreate(&event);
+            if (timer != cudaSuccess) { paired = false; break; }
+        }
+    if (timer != cudaSuccess) (void) cudaGetLastError();
+    auto mark = [&](int i) {
+        if (paired && timer == cudaSuccess) timer = cudaEventRecord(ev[i], s);
+    };
+    const bool prmt = q8_sm70_unpack_on();
+    auto reference = [&] {
+        if (prmt) pdl_launch(q8_mv_kernel<NC, true, true>, grid, kThreads, 0, s, J);
+        else pdl_launch(q8_mv_kernel<NC, true>, grid, kThreads, 0, s, J);
+        return cudaGetLastError();
+    };
+    auto candidate = [&] {
+        pdl_launch(q8_mv_sm70_staged<false, NC>, grid, kThreads, 0, s, other, (Q8Sm70Numbers*) nullptr);
+        return cudaGetLastError();
+    };
+
+    cudaError_t e = cudaMemsetAsync(device, 0, sizeof(host), s);
+    // Poison the shadow before timing so a missing candidate store is visible to the byte check.
+    if (e == cudaSuccess && paired)
+        e = cudaMemsetAsync(sc->hq, 0xff, off * sizeof(float), s);
+    // DP4A -> MMA, then MMA -> DP4A on the same weights and input. Only DP4A writes live outputs.
+    // The comparison runs after all five marks and never appears in either timed interval.
+    mark(0);
+    const cudaError_t first = reference();
+    if (e == cudaSuccess) e = first;
+    if (e == cudaSuccess && paired) {
+        mark(1);
+        e = candidate();
+        if (e == cudaSuccess) {
+            mark(2);
+            e = candidate();
+        }
+        if (e == cudaSuccess) {
+            mark(3);
+            e = reference();
+        }
+        if (e == cudaSuccess) {
+            mark(4);
+            const dim3 compare_grid((grid.x * kWarps + kThreads - 1) / kThreads, grid.y);
+            pdl_launch(q8_sm70_compare_output, compare_grid, kThreads, 0, s, J, shadow, device);
+            e = cudaGetLastError();
+        }
+    } else if (e == cudaSuccess) {
+        // Wide outputs still receive the original complete in-register parity check.
+        pdl_launch(q8_mv_sm70_staged<true, NC>, grid, kThreads, 0, s, J, device);
+        e = cudaGetLastError();
+    }
+    if (e == cudaSuccess) e = cudaMemcpyAsync(host, device, sizeof(host), cudaMemcpyDeviceToHost, s);
+    const cudaError_t end = cudaStreamSynchronize(s);
+    if (e == cudaSuccess) e = end;
+    float ms[4] = {};
+    if (paired && e == cudaSuccess)
+        for (int i = 0; i < 4 && timer == cudaSuccess; ++i)
+            timer = cudaEventElapsedTime(&ms[i], ev[i], ev[i + 1]);
+    for (cudaEvent_t event : ev)
+        if (event != nullptr) (void) cudaEventDestroy(event);
+
+    Q8Sm70Numbers total{};
+    if (e == cudaSuccess)
+        for (const auto& n : host) {
+            total.bytes += n.bytes;
+            total.different += n.different;
+            total.nonfinite += n.nonfinite;
+        }
+    else g_errors.fetch_add(1, std::memory_order_relaxed);
+
+    unsigned long long expected = 0;
+    unsigned coverage = 0;
+    int k_tail = 0, n_tail = 0;
+    for (int j = 0; j < nj; ++j) {
+        const BfJob& b = J.j[j];
+        expected += (unsigned long long) b.n * b.ncol * sizeof(float);
+        coverage |= 1u << b.ncol;
+        k_tail += (b.k / 32) % 32 != 0;
+        n_tail += b.n % kWarps != 0;
+    }
+    const bool timed = paired && timer == cudaSuccess && total.bytes == expected;
+    std::fprintf(stderr, "{\"q8_sm70_mma_check\":1,\"reference_owned\":1,\"jobs\":%d,\"expected_bytes\":%llu,"
+                         "\"checked_bytes\":%llu,\"different_bytes\":%llu,\"nonfinite\":%llu,\"coverage\":%u,"
+                         "\"k_tail_jobs\":%d,\"n_tail_jobs\":%d,\"cuda_error\":%d,\"timed\":%d,\"timing_error\":%d,"
+                         "\"dp4a_first_ms\":%.9g,\"mma_second_ms\":%.9g,\"mma_first_ms\":%.9g,\"dp4a_second_ms\":%.9g}\n",
+                 nj, expected, total.bytes, total.different, total.nonfinite, total.bytes == expected ? coverage : 0u,
+                 k_tail, n_tail, int(e), int(timed), int(timer),
+                 timed ? ms[0] : 0.0, timed ? ms[1] : 0.0, timed ? ms[2] : 0.0, timed ? ms[3] : 0.0);
+    return true;
+}
+#endif
+
 template <int NC>
 void mv_launch(int f, const BfJobs& J, int nj, int max_n, bool vec, cudaStream_t s) {
     const dim3 grid((unsigned) ((max_n + kWarps - 1) / kWarps), (unsigned) nj);
@@ -1709,6 +2108,24 @@ void mv_launch(int f, const BfJobs& J, int nj, int max_n, bool vec, cudaStream_t
         if (vec) pdl_launch(mx_mv_kernel<NC, true, false>, grid, kThreads, 0, s, J);
         else pdl_launch(mx_mv_kernel<NC, false, false>, grid, kThreads, 0, s, J);
     } else if (f == 2) {   // (vec here: every row 4-byte aligned, so staged)
+#if !defined(MAYA_USE_HIP)
+        if constexpr (NC >= 2 && NC <= 8) {
+            const int mode = vec ? q8_sm70_mma_mode() : 0;
+            if (mode != 0 && std::all_of(J.j, J.j + nj, [mode](const BfJob& b) {
+                    return b.ncol >= (mode == 1 ? 3 : 2) && b.ncol <= NC && ((uintptr_t) b.xq & 15u) == 0;
+                })) {
+                if (mode == 1) {
+                    pdl_launch(q8_mv_sm70_staged<false, NC>, grid, kThreads, 0, s, J, (Q8Sm70Numbers*) nullptr);
+                    return;
+                }
+                if (q8_sm70_mma_check<NC>(J, nj, grid, s)) return;
+            }
+        }
+#endif
+        if (vec && q8_sm70_unpack_on()) {
+            pdl_launch(q8_mv_kernel<NC, true, true>, grid, kThreads, 0, s, J);
+            return;
+        }
         // DS4_Q8MV_TC=1: the tensor-core kernel for 3..16 columns (2: also 2), the same bits; 32 rows a CTA in
         // 16-block chunks when that still gives 128+ CTAs, else 16 a CTA in 32-block chunks - the microbench's best
         // (MAYA_DS4_Q8MV_TC, else DS4_Q8MV_TC; compute capability 8.0+, CUDA - q8_tc_dev)
@@ -1899,6 +2316,16 @@ MxArgs mx_args(const x3::ExpertLayout& lay, int n_embd, int n_ff, float limit) {
 }
 }  // namespace
 
+void act_q8_per32_indexed(const float* x, const int* input_rows, int rows, int k,
+                          int8_t* q, float* d, cudaStream_t s) {
+    const dim3 grid((unsigned) ((k / 32 + kWarps - 1) / kWarps), (unsigned) rows);
+    pdl_launch(q8_quant_indexed_kernel, grid, kThreads, 0, s, x, input_rows, k, q, d);
+    check("act_q8_per32_indexed");
+}
+void act_q8_per32(const float* x, int rows, int k, int8_t* q, float* d, cudaStream_t s) {
+    q8_quant(x, (size_t) k, rows, k, q, d, s);
+    check("act_q8_per32");
+}
 void act_q8k(const float* x, int rows, int k, int8_t* q, float* d, cudaStream_t s) {
     q8k_quant(x, (size_t) k, rows, k, q, d, s);
     check("act_q8k");
@@ -1973,7 +2400,244 @@ void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* 
     check("moe_down");
 }
 
-bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
+namespace {
+// Exactly the original four stable operations. Group counts/entries and expert
+// addresses remain device inputs, read anew on every execution. No wait/combine.
+void win_four(const x3::WinArgs& a, const MxArgs& m, const iq::Args& ia, Scratch* sc, cudaStream_t s,
+              int streamed_sources = 0) {
+    const int groups = streamed_sources != 0 ? streamed_sources : a.T * a.k;
+    const bool mx_gu = mx_role(a.lay, true), mx_d = mx_role(a.lay, false);
+    if (streamed_sources == 0) (mx_gu ? q8_quant : iq_act_quant)(a.x, a.x_stride, a.T, a.n_embd, sc->xq, sc->xd, s);
+    if (mx_gu) launch_groups<GateUpK>(m, a.n_ff, groups, a.T, s);
+    else iq::gate_up(ia, groups, a.T, s);
+    // (rows of picks not on the device: unused)
+    (mx_d ? q8_quant : iq_act_quant)(a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, sc->hq, sc->hd, s);
+    if (mx_d) launch_groups<DownK>(m, a.n_embd, groups, a.T, s);
+    else iq::down(ia, groups, a.T, s);
+}
+
+#if !defined(MAYA_USE_HIP)
+int win_graph_mode() {   // one candidate control: 0 reference, 1 graph, 2 ordinary-input shadow CHECK
+    static const int mode = [] {
+        const char* v = std::getenv("MAYA_DS4_WIN_GRAPH");
+        return v == nullptr ? 0 : std::atoi(v);
+    }();
+    return mode;
+}
+WinGraphKey win_graph_key(const x3::WinArgs& a, const MxArgs& m, const Scratch* sc, int streamed_sources = 0) {
+    uint32_t limit = 0;
+    std::memcpy(&limit, &a.limit, sizeof(limit));   // compare bits, never struct padding
+    // Zero retains input quantization and T*k groups for either the full or resident chain.
+    // A positive source count skips input quantization and fixes the streamed launch grid.
+    return {uintptr_t(a.T), uintptr_t(a.k), uintptr_t(a.n_embd), uintptr_t(a.n_ff), a.x_stride, limit,
+            m.tr[0], m.tr[1], m.tr[2], uintptr_t(expert_type(a.lay, 0)), uintptr_t(expert_type(a.lay, 1)),
+            uintptr_t(expert_type(a.lay, 2)), uintptr_t(a.x), uintptr_t(a.h), uintptr_t(a.part),
+            uintptr_t(a.grp_ptr), uintptr_t(a.grp_start), uintptr_t(a.grp_ent), uintptr_t(a.n_groups),
+            uintptr_t(sc->xq), uintptr_t(sc->xd), uintptr_t(sc->hq), uintptr_t(sc->hd), uintptr_t(m.pexp),
+            uintptr_t(iq_q8k()), uintptr_t(iq::persist_on()), uintptr_t(streamed_sources)};
+}
+void win_clear_capture_error() {
+    // Capture failure falls back to the original kernels.
+    // Preserve asynchronous CUDA errors from earlier work.
+    switch (cudaPeekAtLastError()) {
+        case cudaErrorStreamCaptureUnsupported:
+        case cudaErrorStreamCaptureInvalidated:
+        case cudaErrorStreamCaptureMerge:
+        case cudaErrorStreamCaptureUnmatched:
+        case cudaErrorStreamCaptureUnjoined:
+        case cudaErrorStreamCaptureIsolation:
+        case cudaErrorStreamCaptureImplicit:
+        case cudaErrorCapturedEvent:
+        case cudaErrorStreamCaptureWrongThread:
+            (void) cudaGetLastError();
+            break;
+        default: break;
+    }
+}
+bool win_graph_run(const x3::WinArgs& a, const MxArgs& m, const iq::Args& ia,
+                   Scratch* sc, cudaStream_t s, bool& used, int streamed_sources = 0, bool partial = false) {
+    used = false;
+    cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &status) != cudaSuccess) { win_clear_capture_error(); return true; }
+    if (status != cudaStreamCaptureStatusNone) return true;
+    const WinGraphKey key = win_graph_key(a, m, sc, streamed_sources);
+    std::lock_guard<std::mutex> lk(g_mu);
+    if (sc->win.disabled.count(key)) return true;
+    auto [it, fresh] = sc->win.exec.emplace(key, WinGraph{});
+    if (fresh) {
+        cudaError_t e = cudaSuccess;
+        cudaGraph_t graph = nullptr;
+        if (sc->win.capture == nullptr)
+            e = cudaStreamCreateWithFlags(&sc->win.capture, cudaStreamNonBlocking);
+        if (e == cudaSuccess) e = cudaStreamBeginCapture(sc->win.capture, cudaStreamCaptureModeThreadLocal);
+        if (e == cudaSuccess) {
+            win_four(a, m, ia, sc, sc->win.capture, streamed_sources);
+            e = cudaStreamEndCapture(sc->win.capture, &graph);
+        }
+        size_t nodes = 0;
+        if (e == cudaSuccess && graph != nullptr) e = cudaGraphGetNodes(graph, nullptr, &nodes);
+        it->second.nodes = nodes;
+        // Four operators may launch more than four kernels. Keep their entire
+        // native chain, with no host callbacks, waits or new CPU operations.
+        bool kernel_chain = nodes > 0;
+        if (e == cudaSuccess && kernel_chain) {
+            std::vector<cudaGraphNode_t> list(nodes);
+            e = cudaGraphGetNodes(graph, list.data(), &nodes);
+            for (size_t i = 0; i < nodes && e == cudaSuccess; ++i) {
+                cudaGraphNodeType type;
+                e = cudaGraphNodeGetType(list[i], &type);
+                if (e == cudaSuccess && type != cudaGraphNodeTypeKernel) kernel_chain = false;
+            }
+        }
+        if (e == cudaSuccess && graph != nullptr && kernel_chain)
+            e = cudaGraphInstantiate(&it->second.exec, graph, 0ULL);
+        if (graph != nullptr) cudaGraphDestroy(graph);
+        if (it->second.exec != nullptr) {
+            ++sc->win.captures;
+            std::fprintf(stderr, "{\"win_graph_capture\":1,\"nodes\":%zu,\"captures\":%llu}\n", nodes, sc->win.captures);
+        }
+        else {
+            ++sc->win.fallbacks;
+            std::fprintf(stderr, "{\"win_graph_fallback_cuda\":%d,\"nodes\":%zu}\n", int(e), nodes);
+            win_clear_capture_error();
+        }
+    }
+    if (it->second.exec == nullptr) return true;   // retain the original four operators
+    const cudaError_t e = cudaGraphLaunch(it->second.exec, s);
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "{\"win_graph_launch_cuda\":%d}\n", int(e));
+        g_errors.fetch_add(1, std::memory_order_relaxed);
+        return false;   // do not replay uncertain work through a second path
+    }
+    used = true;
+    ++sc->win.replays;
+    if (partial && !fresh && !it->second.partial_replay_reported) {
+        it->second.partial_replay_reported = true;
+        std::fprintf(stderr, "{\"win_graph_partial_replay\":1,\"quant_input\":%d,\"streamed_sources\":%d,\"nodes\":%zu}\n",
+                     int(streamed_sources == 0), streamed_sources, it->second.nodes);
+    }
+    return true;
+}
+
+// Regression of this invocation's ordinary operands only. Candidate writes its
+// own h/part; the original operations run LAST on the real outputs and scratch.
+// Compare capture and cached replay, including quantized bytes/FP32 scales.
+bool win_graph_pair(const x3::WinArgs& a, const MxArgs& m, const iq::Args& ia, Scratch* sc, cudaStream_t s) {
+    const WinGraphKey key = win_graph_key(a, m, sc);
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        if (sc->win.checked.count(key)) { win_four(a, m, ia, sc, s); return true; }
+    }
+    float *h = nullptr, *part = nullptr;
+    const size_t hb = (size_t) a.T * 8 * a.n_ff * sizeof(float),
+                 pb = (size_t) a.T * 8 * a.n_embd * sizeof(float);
+    const size_t xb = (size_t) a.T * a.n_embd, qb = (size_t) a.T * 8 * a.n_ff;
+    // Both native quantizers write separate q[rows*k] and d[rows*k/32].
+    // q8k_quant repeats its scale eight times per 256.
+    // This GPU layout uses separate quant and scale arrays.
+    const size_t sizes[] = {hb, pb, xb, xb / 32 * sizeof(float), qb, qb / 32 * sizeof(float)};
+    cudaError_t error = cudaMalloc(&h, hb);
+    if (error == cudaSuccess) error = cudaMalloc(&part, pb);
+    if (error == cudaSuccess) error = cudaMemcpyAsync(h, a.h, hb, cudaMemcpyDeviceToDevice, s);
+    if (error == cudaSuccess) error = cudaMemcpyAsync(part, a.part, pb, cudaMemcpyDeviceToDevice, s);
+    x3::WinArgs shadow = a;
+    shadow.h = h; shadow.part = part;
+    MxArgs sm = m; sm.h = h; sm.part = part;
+    iq::Args si = ia; si.h = h; si.part = part;
+    auto snapshot = [&](float* hh, float* pp, std::vector<unsigned char>& result) {
+        const void* src[] = {hh, pp, sc->xq, sc->xd, sc->hq, sc->hd};
+        size_t total = 0;
+        for (size_t n : sizes) total += n;
+        result.resize(total);
+        size_t off = 0;
+        for (int i = 0; i < 6 && error == cudaSuccess; ++i) {
+            error = cudaMemcpyAsync(result.data() + off, src[i], sizes[i], cudaMemcpyDeviceToHost, s);
+            off += sizes[i];
+        }
+        if (error == cudaSuccess) error = cudaStreamSynchronize(s);
+    };
+    bool used[2] = {false, false}, ok = true;
+    std::vector<unsigned char> candidate[2], reference;
+    for (int i = 0; i < 2 && error == cudaSuccess && ok; ++i) {
+        ok = win_graph_run(shadow, sm, si, sc, s, used[i]);
+        if (ok && !used[i]) win_four(shadow, sm, si, sc, s);
+        if (ok) snapshot(h, part, candidate[i]);
+    }
+    // This is the only result consumed by wait/combine, also on a failed CHECK.
+    win_four(a, m, ia, sc, s);
+    if (error == cudaSuccess && ok) snapshot(a.h, a.part, reference);
+    size_t different[2] = {0, 0};
+    size_t regions[2][6] = {};
+    if (error == cudaSuccess && ok)
+        for (int i = 0; i < 2; ++i) {
+            size_t off = 0;
+            for (int r = 0; r < 6; ++r) {
+                for (size_t b = 0; b < sizes[r]; ++b)
+                    regions[i][r] += reference[off + b] != candidate[i][off + b];
+                different[i] += regions[i][r];
+                off += sizes[r];
+            }
+        }
+    // Finish before releasing the diagnostic graph's operands. No production
+    // graph is evicted or freed while it could still be executing.
+    const cudaError_t end = cudaStreamSynchronize(s);
+    if (error == cudaSuccess) error = end;
+    const bool disabled = !used[0] || !used[1] || different[0] || different[1];
+    size_t nodes = 0;
+    if (end == cudaSuccess) {
+        const WinGraphKey shadow_key = win_graph_key(shadow, sm, sc);
+        std::lock_guard<std::mutex> lk(g_mu);
+        auto it = sc->win.exec.find(shadow_key);
+        if (it != sc->win.exec.end()) {
+            nodes = it->second.nodes;
+            if (it->second.exec != nullptr) cudaGraphExecDestroy(it->second.exec);
+            sc->win.exec.erase(it);
+        }
+        if (h != nullptr) cudaFree(h);
+        if (part != nullptr) cudaFree(part);
+        sc->win.checked.insert(key);
+        if (disabled) sc->win.disabled.insert(key);
+    }
+    std::fprintf(stderr, "{\"win_graph_check\":1,\"T\":%d,\"k\":%d,\"D\":%d,\"F\":%d,"
+                         "\"bytes_each\":%zu,\"capture_used\":%d,\"replay_used\":%d,"
+                         "\"capture_different_bytes\":%zu,\"replay_different_bytes\":%zu,"
+                         "\"h_bytes\":%zu,\"part_bytes\":%zu,\"xq_bytes\":%zu,\"xd_bytes\":%zu,"
+                         "\"hq_bytes\":%zu,\"hd_bytes\":%zu,\"capture_h_different\":%zu,\"replay_h_different\":%zu,"
+                         "\"capture_part_different\":%zu,\"replay_part_different\":%zu,\"disabled\":%d,"
+                         "\"nodes\":%zu,\"cuda_error\":%d,\"captures\":%llu,\"replays\":%llu,\"fallbacks\":%llu}\n",
+                 a.T, a.k, a.n_embd, a.n_ff, reference.size(), int(used[0]), int(used[1]),
+                 different[0], different[1], sizes[0], sizes[1], sizes[2], sizes[3], sizes[4], sizes[5],
+                 regions[0][0], regions[1][0], regions[0][1], regions[1][1], int(disabled),
+                 nodes, int(error), sc->win.captures, sc->win.replays, sc->win.fallbacks);
+    if (error != cudaSuccess || !ok) {
+        g_errors.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    return true;
+}
+#endif
+void win_wait_combine(const x3::WinArgs& a, cudaStream_t s) {
+    if (a.wait_ptr != nullptr) pdl_launch(mx_wait_kernel, 1, 32, 0, s, a.wait_ptr, a.wait_val);
+    CombArgs c{};
+    c.plan_ptr = a.plan_ptr;
+    c.plan_w = a.plan_w;
+    c.part = a.part;
+    c.cpu_part = a.cpu_part;
+    c.cpu_stride = a.cpu_stride != 0 ? a.cpu_stride : (size_t) a.n_embd;
+    c.cpu_flag = a.cpu_flag;
+    c.cpu_picks = a.cpu_picks;
+    c.cpu_pick_stride = a.cpu_pick_stride;
+    c.cpu_pmask = a.cpu_pmask;
+    c.sh_out = a.sh_out;
+    c.out = a.out;
+    c.out_stride = a.out_stride;
+    c.k = a.k;
+    c.n_embd = a.n_embd;
+    pdl_launch(mx_combine_kernel, dim3((unsigned) ((a.n_embd + 127) / 128), (unsigned) a.T), 128, 0, s, c);
+    check("win_experts");
+}
+
+bool win_experts_impl(const x3::WinArgs& a, cudaStream_t s, bool partial, int streamed_sources) {
     if (a.T < 1 || a.T > kMaxEnt || !mx_geometry("win_experts", a.k, a.n_embd, a.n_ff) || a.h == nullptr ||
         a.part == nullptr || a.out == nullptr) {
         std::fprintf(stderr, "ds4 gguf win_experts: not covered (T %d)\n", a.T);
@@ -1994,7 +2658,6 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
     m.xd = sc->xd;
     m.hq = sc->hq;
     m.hd = sc->hd;
-    const int groups = a.T * a.k;   // at most (the blocks past the real count return at once)
     const bool mx_gu = mx_role(a.lay, true), mx_d = mx_role(a.lay, false);
     iq::Args ia;
     if (!mx_gu || !mx_d) {   // a low-bit role: ds4_iq's kernels on the same groups and scratch
@@ -2012,33 +2675,31 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
         ia.hq = sc->hq;
         ia.hd = sc->hd;
     }
-    (mx_gu ? q8_quant : iq_act_quant)(a.x, a.x_stride, a.T, a.n_embd, sc->xq, sc->xd, s);
-    if (mx_gu) launch_groups<GateUpK>(m, a.n_ff, groups, a.T, s);
-    else iq::gate_up(ia, groups, a.T, s);
-    // (rows of picks not on the device: unused)
-    (mx_d ? q8_quant : iq_act_quant)(a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, sc->hq, sc->hd, s);
-    if (mx_d) launch_groups<DownK>(m, a.n_embd, groups, a.T, s);
-    else iq::down(ia, groups, a.T, s);
-    if (a.wait_ptr != nullptr) pdl_launch(mx_wait_kernel, 1, 32, 0, s, a.wait_ptr, a.wait_val);
-    CombArgs c{};
-    c.plan_ptr = a.plan_ptr;
-    c.plan_w = a.plan_w;
-    c.part = a.part;
-    c.cpu_part = a.cpu_part;
-    c.cpu_stride = a.cpu_stride != 0 ? a.cpu_stride : (size_t) a.n_embd;
-    c.cpu_flag = a.cpu_flag;
-    c.cpu_picks = a.cpu_picks;
-    c.cpu_pick_stride = a.cpu_pick_stride;
-    c.cpu_pmask = a.cpu_pmask;
-    c.sh_out = a.sh_out;
-    c.out = a.out;
-    c.out_stride = a.out_stride;
-    c.k = a.k;
-    c.n_embd = a.n_embd;
-    pdl_launch(mx_combine_kernel, dim3((unsigned) ((a.n_embd + 127) / 128), (unsigned) a.T), 128, 0, s, c);
-    check("win_experts");
+    bool graphed = false;
+#if !defined(MAYA_USE_HIP)
+    if (sc->win.sm70 && win_graph_mode() > 0) {
+        if (win_graph_mode() == 2) {
+            if (!partial) {
+                if (!win_graph_pair(a, m, ia, sc, s)) return false;
+                graphed = true;   // CHECK left the original operations' outputs
+            }
+        } else if (!win_graph_run(a, m, ia, sc, s, graphed, streamed_sources, partial)) return false;
+    }
+#endif
+    if (!graphed) win_four(a, m, ia, sc, s, streamed_sources);
+    if (partial) check("win_experts");
+    else win_wait_combine(a, s);
     return true;
 }
+}  // namespace
+
+bool win_experts(const x3::WinArgs& a, cudaStream_t s) { return win_experts_impl(a, s, false, 0); }
+
+bool win_dma_compute(const x3::WinArgs& a, cudaStream_t s, int streamed_sources) {
+    return win_experts_impl(a, s, true, streamed_sources);
+}
+
+void win_dma_combine(const x3::WinArgs& a, cudaStream_t s) { win_wait_combine(a, s); }
 
 namespace {
 iq::SetArgs iq_set(const x3::SetArgs& sa) {   // a set as ds4_iq's arguments (the inputs / outputs and types to fill in)
@@ -2054,6 +2715,10 @@ iq::SetArgs iq_set(const x3::SetArgs& sa) {   // a set as ds4_iq's arguments (th
     q.n_ff = sa.n_ff;
     q.limit = sa.limit;
     q.skip_ge = sa.skip_ge;
+    const iq::FlowLightGuState gu = iq::flow_light_gu_state();
+    q.cpu_gu = gu.sources;
+    q.gu_checks = gu.checks;
+    q.gu_mode = gu.mode;
     return q;
 }
 }  // namespace

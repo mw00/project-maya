@@ -1798,6 +1798,36 @@ __global__ void __launch_bounds__(kThreads) light_q8_kernel(const float* __restr
     if (lane == 0) d[qr * (k / 32) + b] = sc;
 }
 
+
+// The accepted CUDA activation and FP16 rounding, without a warp reduction.
+// Both ordinary coalesced work and its shadow use raw mapped CPU gate/up sums.
+__device__ __forceinline__ uint16_t cpu_gu_coalesced_h16(const float* p, int n, int row, float limit) {
+    return __half_as_ushort(__float2half_rn(act_out<0>(p[row], p[n + row], limit)));
+}
+
+// Reference-owned check: native GPU light_kernel has finished writing live h16.
+// Compare the coalesced mapped-GU epilogue; never write a.h. Counters retain the
+// existing ABI: [elements, gate_bit_diff, up_bit_diff, h16_bit_diff]. Gate/up raw
+// differences were counted by native mode 3; elements/h16 are counted here once.
+__global__ void __launch_bounds__(kThreads) cpu_gu_coalesced_check_kernel(const SetArgs a, int rows_max) {
+    pdl_wait();
+    pdl_trigger();
+    const int e = (int) blockIdx.y, n = a.n_ff;
+    const int lo = a.bounds[e] - a.row0, ne = a.bounds[e + 1] - a.bounds[e];
+    if (ne <= 0 || ne > rows_max || a.gu_checks == nullptr) return;
+    const float* gu = a.cpu_gu != nullptr ? a.cpu_gu[e] : nullptr;
+    if (gu == nullptr) return;
+    const int row = (int) blockIdx.x * kThreads + threadIdx.x;
+    if (row >= n) return;
+    for (int i = 0; i < ne; ++i) {
+        const float* p = gu + (size_t) i * 2 * n;
+        const uint16_t alt = cpu_gu_coalesced_h16(p, n, row, a.limit);
+        const uint16_t ref = a.h[(size_t) (lo + i) * a.ldo + row];
+        atomicAdd(a.gu_checks, 1ull);
+        atomicAdd(a.gu_checks + 3, (unsigned long long) (ref != alt));
+    }
+}
+
 // grid (n_ff / 8 or n_embd / 8, n_exp): a light expert's rows, a warp a row of the weights (gate and up, or down), every
 // row of the expert a pass -> h16 (the F16 swiglu) or y.  PS: the persistent grid (as the token kernels'), an item the
 // full grid's block (bx, expert)
@@ -1819,6 +1849,30 @@ __global__ void __launch_bounds__(kThreads) light_kernel(const SetArgs a, const 
         const int e = PS ? it / nbx : (int) blockIdx.y, bx = PS ? it % nbx : (int) blockIdx.x;
         const int lo = a.bounds[e] - a.row0, ne = a.bounds[e + 1] - a.bounds[e];
         if (ne <= 0 || ne > NE) continue;   // (uniform: the tiles take an expert of more rows)
+        if constexpr (GATE_UP && TWO && EPI == 0) {
+            const float* gu = a.cpu_gu != nullptr ? a.cpu_gu[e] : nullptr;
+            if (gu != nullptr && (a.gu_mode == 1 || a.gu_mode == 4)) {
+                if (a.gu_mode == 4) {
+                    // Same native grid for mixed CPU/GPU experts. Only its first
+                    // ceil(N/256) items do CPU work; all active lanes are contiguous.
+                    const int row = bx * kThreads + threadIdx.x;
+                    if (row < N)
+                        for (int i = 0; i < NE && i < ne; ++i) {
+                            const float* p = gu + (size_t) i * 2 * N;
+                            a.h[(size_t) (lo + i) * a.ldo + row] = cpu_gu_coalesced_h16(p, N, row, a.limit);
+                        }
+                } else {
+                    const int row = bx * kWarps + (threadIdx.x >> 5);
+                    if (lane == 0 && row < N)
+                        for (int i = 0; i < NE && i < ne; ++i) {
+                            const float* p = gu + (size_t) i * 2 * N;
+                            a.h[(size_t) (lo + i) * a.ldo + row] =
+                                __half_as_ushort(__float2half_rn(act_out<EPI>(p[row], p[N + row], a.limit)));
+                        }
+                }
+                continue;  // no gate/up weight reads for either mapped-CPU epilogue
+            }
+        }
         if (!loaded) {   // (the codebook once a block: the only barrier, at the first live item - every warp is there)
             load_tab_k<T, CT>(tab);
             __syncthreads();
@@ -1854,6 +1908,20 @@ __global__ void __launch_bounds__(kThreads) light_kernel(const SetArgs a, const 
                 const float v1 = TWO ? warp_sum(a1[i]) : 0.0f;
                 if (lane == 0) {
                     const size_t lr = (size_t) (lo + i);
+                    if constexpr (GATE_UP && TWO && EPI == 0) {
+                        const float* gu = a.cpu_gu != nullptr ? a.cpu_gu[e] : nullptr;
+                        if (gu != nullptr && (a.gu_mode == 2 || a.gu_mode == 3) && a.gu_checks != nullptr) {
+                            const float* p = gu + (size_t) i * 2 * N;
+                            if (a.gu_mode == 2) atomicAdd(a.gu_checks, 1ull);
+                            atomicAdd(a.gu_checks + 1, (unsigned long long) (__float_as_uint(v0) != __float_as_uint(p[row])));
+                            atomicAdd(a.gu_checks + 2, (unsigned long long) (__float_as_uint(v1) != __float_as_uint(p[N + row])));
+                            if (a.gu_mode == 2) {
+                                const uint16_t ref = __half_as_ushort(__float2half_rn(act_out<EPI>(v0, v1, a.limit)));
+                                const uint16_t alt = __half_as_ushort(__float2half_rn(act_out<EPI>(p[row], p[N + row], a.limit)));
+                                atomicAdd(a.gu_checks + 3, (unsigned long long) (ref != alt));
+                            }
+                        }
+                    }
                     if constexpr (!GATE_UP) a.y[lr * a.ldo + row] = v0;
                     else if constexpr (TWO) a.h[lr * a.ldo + row] = __half_as_ushort(__float2half_rn(act_out<EPI>(v0, v1, a.limit)));
                     else if constexpr (EPI == 2) a.graw[lr * a.n_ff + row] = v0;
@@ -2256,7 +2324,7 @@ bool light_on() {   // MAYA_DS4_NO_LIGHT=1: every set through the GEMM tiles
     return on;
 }
 template <int T, bool GU, int EPI = 0>
-void launch_light(const SetArgs& a, const LightBuf& b, cudaStream_t s) {
+void launch_light_native(const SetArgs& a, const LightBuf& b, cudaStream_t s) {
     const dim3 grid((unsigned) (((GU ? a.n_ff : a.n_embd) + kWarps - 1) / kWarps), (unsigned) a.n_exp);
 #if DS4_IQ_PERSIST_BUILD
     if constexpr (kPersist<T, EPI>)
@@ -2270,6 +2338,49 @@ void launch_light(const SetArgs& a, const LightBuf& b, cudaStream_t s) {
     else if (a.max_rows <= 8) pdl_launch(light_kernel<T, 8, GU, EPI>, grid, kThreads, 0, s, a, b.q, b.d);
     else pdl_launch(light_kernel<T, kLightRows, GU, EPI>, grid, kThreads, 0, s, a, b.q, b.d);
 }
+
+// Only this IQ translation unit selects the internal launch modes; model mode,
+// SetArgs ABI, CPU work/DMA eligibility and buffer lifetime stay unchanged.
+bool cpu_gu_coalesced_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("MAYA_IQ_CPU_GU_COALESCED");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+void cpu_gu_coalesced_note(bool check) {
+    static std::atomic<unsigned> seen{0};
+    const unsigned bit = check ? 2u : 1u;
+    if ((seen.fetch_or(bit, std::memory_order_relaxed) & bit) == 0)
+        std::fprintf(stderr, "{\"iq_cpu_gu_coalesced\":1,\"reference_owned_check\":%d,\"threads\":%d,\"native_rows_per_block\":%d,\"coalesced_rows_per_block\":%d}\n",
+                     (int) check, kThreads, kWarps, kThreads);
+}
+template <int T, bool GU, int EPI = 0>
+void launch_light(const SetArgs& a, const LightBuf& b, cudaStream_t s) {
+    if constexpr (GU && EPI == 0) {
+        if (a.cpu_gu != nullptr && cpu_gu_coalesced_on()) {
+            if (a.gu_mode == 1) {
+                SetArgs coalesced = a;
+                coalesced.gu_mode = 4;  // internal: mapped CPU-GU, one thread/output
+                cpu_gu_coalesced_note(false);
+                launch_light_native<T, GU, EPI>(coalesced, b, s);
+                return;
+            }
+            if (a.gu_mode == 2 && a.gu_checks != nullptr) {
+                SetArgs reference = a;
+                reference.gu_mode = 3;  // internal: native live h16; raw GU compare only
+                cpu_gu_coalesced_note(true);
+                launch_light_native<T, GU, EPI>(reference, b, s);
+                const int rows_max = a.max_rows <= 4 ? 4 : a.max_rows <= 8 ? 8 : kLightRows;
+                const dim3 grid((unsigned) ((a.n_ff + kThreads - 1) / kThreads), (unsigned) a.n_exp);
+                pdl_launch(cpu_gu_coalesced_check_kernel, grid, kThreads, 0, s, a, rows_max);
+                return;
+            }
+        }
+    }
+    launch_light_native<T, GU, EPI>(a, b, s);
+}
+
 // a set's gate and up of different types (SetArgs::tu): two passes, the gate's sums in graw between them
 bool split_gu(const SetArgs& a) { return a.tu != 0 && a.tu != a.tg; }
 // the gate / up's inputs (the up's own type too) and the down's in whole blocks of their types (256 values; IQ4_NL's 32)
@@ -3114,6 +3225,13 @@ bool fused_down(const SetArgs& a, cudaStream_t s) {
 }
 }  // namespace
 #endif
+
+namespace { thread_local FlowLightGuState g_flow_light_gu; }
+FlowLightGuState flow_light_gu_state() { return g_flow_light_gu; }
+bool prepare_flow_light_gu(cudaStream_t s, int k) { return light_on() && light_buf(s, k) != nullptr; }
+FlowLightGuScope::FlowLightGuScope(const float* const* sources, int mode, unsigned long long* checks)
+    : previous_(g_flow_light_gu) { g_flow_light_gu = {sources, checks, mode}; }
+FlowLightGuScope::~FlowLightGuScope() { g_flow_light_gu = previous_; }
 
 bool set_gate_up(const SetArgs& a, cudaStream_t s) {
 #if defined(MAYA_USE_HIP) && !defined(MAYA_DS4_IQ_ONLY)

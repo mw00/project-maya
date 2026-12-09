@@ -4889,6 +4889,16 @@ constexpr size_t kV7Smem = kV7RegA + kV7RegB + kV7RegC;
 static_assert(kV7RegA >= (size_t) kV7RowsV * kV7LdQ * 2 && kV7RegA >= (size_t) 16 * 512 * 4, "region A");
 static_assert(kV7RegC >= (size_t) 2 * 16 * kV7LdS * 2, "region C");
 static_assert(kV7Smem <= 96 * 1024, "a V100's shared memory");
+// E2M1 magnitude -> the high byte of its unscaled FP16 representation.
+// Two integer-code lookups construct one half2; no half->float conversion per value.
+__device__ __forceinline__ __half2 v7_fp4_pair(uint32_t b, __half2 scale) {
+    const uint32_t sel = (b & 7u) | ((b & 0x70u) << 4);
+    const uint32_t mag = __byte_perm(0x3e3c3800u, 0x46444240u, sel);
+    const uint32_t bits = ((mag & 0x00ff00ffu) << 8) | ((b & 8u) << 12) | ((b & 0x80u) << 24);
+    const __half2 code = __halves2half2(__ushort_as_half((uint16_t) bits), __ushort_as_half((uint16_t) (bits >> 16)));
+    return __hmul2(code, scale);
+}
+template <bool PACKED = false>
 __global__ void __launch_bounds__(kV7Threads, 1) sparse_attn_v7_kernel(const float* __restrict__ q,
                                                                        const uint16_t* __restrict__ win,
                                                                        const uint8_t* __restrict__ ckv,
@@ -4983,6 +4993,26 @@ __global__ void __launch_bounds__(kV7Threads, 1) sparse_attn_v7_kernel(const flo
                 *(uint4*) (dst + g) = u.v;
             }
         } else if (r.kind == 2) {   // (unpack32's values: exact in BF16 and in FP16)
+            if constexpr (PACKED) {
+                // Finite E4M3 * 2^-4 has nonzero magnitude in [2^-13,28].
+                // E2M1 * that scale has nonzero magnitude in [2^-14,168], with <=6 significant bits:
+                // the half2 product is exact and normal (or signed zero), as in the old F32->F16 path.
+                // Retain the old decoder for either NaN scale, including its nonfinite behavior.
+                if ((r.sc & 0x7fu) != 0x7fu && (N == 16 || ((r.sc >> 8) & 0x7fu) != 0x7fu)) {
+                    const __half s0 = __float2half_rn(e4m3_value((uint8_t) r.sc) * kV7RowScale);
+                    const __half s1 = __float2half_rn(e4m3_value((uint8_t) (r.sc >> 8)) * kV7RowScale);
+                    const __half2 sc0 = __halves2half2(s0, s0), sc1 = __halves2half2(s1, s1);
+                    const uint32_t wv[4] = {r.a[0].x, r.a[0].y, r.a[0].z, r.a[0].w};
+                    for (int g = 0; g < N / 8; ++g) {
+                        H8 u;
+#pragma unroll
+                        for (int i = 0; i < 4; ++i)
+                            u.h[i] = v7_fp4_pair(wv[g] >> (8 * i), g < 2 ? sc0 : sc1);
+                        *(uint4*) (dst + 8 * g) = u.v;
+                    }
+                    return;
+                }
+            }
             const float k0 = e4m3_value((uint8_t) (r.sc & 0xffu)) * (16384.0f * kV7RowScale),
                         k1 = e4m3_value((uint8_t) (r.sc >> 8)) * (16384.0f * kV7RowScale);
             const uint32_t wv[4] = {r.a[0].x, r.a[0].y, r.a[0].z, r.a[0].w};
@@ -5128,11 +5158,39 @@ static bool attn_v7_now() {
     if (v == 0) {
         cudaDeviceProp p{};
         v = cudaGetDeviceProperties(&p, dev) == cudaSuccess && p.major == 7 &&
-                    cudaFuncSetAttribute(sparse_attn_v7_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                    cudaFuncSetAttribute(sparse_attn_v7_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                          (int) kV7Smem) == cudaSuccess
                 ? 2 : 1;
         cudaGetLastError();
         if (v == 2) std::fprintf(stderr, "ds4: CUDA%d prompt attention on the tensor cores (sm_%d%d, FP16)\n", dev, p.major, p.minor);
+        known[dev].store(v, std::memory_order_relaxed);
+    }
+    return v == 2;
+#else
+    return false;
+#endif
+}
+
+// Preserve the original V7 dispatch/gates; opt-in only changes its finite FP4 row decoder on SM70.
+static bool attn_v7_packed_now() {
+#if !defined(MAYA_USE_HIP)
+    static const bool enabled = [] {
+        const char* v = std::getenv("MAYA_DS4_ATTN_V7_PACKED");
+        return v != nullptr && std::strcmp(v, "1") == 0;
+    }();
+    if (!enabled) return false;
+    static std::atomic<int> known[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    int v = known[dev].load(std::memory_order_relaxed);
+    if (v == 0) {
+        int major = 0, minor = 0;
+        v = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                    cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                    major == 7 && minor == 0 &&
+                    cudaFuncSetAttribute(sparse_attn_v7_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                         (int) kV7Smem) == cudaSuccess ? 2 : 1;
+        cudaGetLastError();
         known[dev].store(v, std::memory_order_relaxed);
     }
     return v == 2;
@@ -5247,8 +5305,12 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
         }
 #if !defined(MAYA_USE_HIP)
         if (a.gen && a.kcap + a.win <= kV7Max && heads % 16 == 0 && attn_v7_now()) {
-            pdl_launch(sparse_attn_v7_kernel, dim3(heads / 16, T), kV7Threads, kV7Smem, s, q, win, (const uint8_t*) ckv, sel,
-                       sel_stride, a, sink, heads, scale, out);
+            if (attn_v7_packed_now())
+                pdl_launch(sparse_attn_v7_kernel<true>, dim3(heads / 16, T), kV7Threads, kV7Smem, s, q, win,
+                           (const uint8_t*) ckv, sel, sel_stride, a, sink, heads, scale, out);
+            else
+                pdl_launch(sparse_attn_v7_kernel<false>, dim3(heads / 16, T), kV7Threads, kV7Smem, s, q, win,
+                           (const uint8_t*) ckv, sel, sel_stride, a, sink, heads, scale, out);
             return;
         }
         if (attn_mma_now() && heads % 16 == 0) {
