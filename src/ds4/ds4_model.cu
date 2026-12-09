@@ -29,6 +29,7 @@
 #include "ds4_lane_parity.hpp"
 #include "ds4_peer_cuda_compat.cuh"  // (the HIP names the peer all-reduce uses, on CUDA)
 #include "ds4_peer_vmm.hpp"          // (MAYA_DS4_PEER_VMM: peer access per allocation, not per context)
+#include "ds4_draft_q.hpp"          // (DS4_DSPARK_SAMPLE with --parallel: which q a conversation's drafts were drawn from)
 #include "ds4_lt.hpp"
 #include "ds4_marks.hpp"
 #include "ds4_markov_q8.hpp"
@@ -1323,6 +1324,11 @@ struct Model::Impl {
     // verify()'s rule - a point at the draft for the drafter's argmax; and the chain they were drawn with (verify()
     // checks it is its own)
     maya::kernels::SpecList* d_specq = nullptr;
+    // DS4_DSPARK_SAMPLE=1 with --parallel (draft_multi): the q of each sampled conversation's drafts - a block of
+    // g.d_block kept lists a conversation (d_mq[seq * d_block + i] is draft i's), on the head device.  They wait there
+    // for the conversation's verify, which copies them to where its rows are; mq_rec says whose they are (ds4_draft_q.hpp)
+    maya::kernels::SpecList* d_mq = nullptr;
+    std::vector<DraftQRec> mq_rec;   // [conversation]
     std::vector<maya::kernels::SpecList> h_specq = std::vector<maya::kernels::SpecList>(kWin);
     bool drafts_q = false;
     float dq_temp = 0.0f, dq_top_p = 1.0f, dq_min_p = 0.0f;
@@ -1366,7 +1372,7 @@ struct Model::Impl {
     // drafts a round either way); DS4_DSPARK_QTEMP=f: those draws at f x the request's temperature (any q keeps the
     // rule exact); DS4_DSPARK_MAX=n: at most n drafts a round; DS4_DSPARK_DUMP=file: the drafter's inputs and outputs
     // (tools/ds4/dspark_ref.py checks them against DeepSeek's checkpoint)
-    bool sample_drafts = std::getenv("DS4_DSPARK_SAMPLE") != nullptr && std::atoi(std::getenv("DS4_DSPARK_SAMPLE")) != 0;
+    bool sample_drafts = ds4_env("DS4_DSPARK_SAMPLE") != nullptr && std::atoi(ds4_env("DS4_DSPARK_SAMPLE")) != 0;
     float q_temp_scale = std::getenv("DS4_DSPARK_QTEMP") ? (float) std::atof(std::getenv("DS4_DSPARK_QTEMP")) : 1.0f;
     int max_drafts = std::getenv("DS4_DSPARK_MAX") ? std::atoi(std::getenv("DS4_DSPARK_MAX")) : 0;
     // DS4_DSPARK_LAZY=0: the drafter's head, markov steps and confidences on every row of its block (else only the
@@ -4732,6 +4738,9 @@ struct Model::Impl {
                 return false;
             if (g.n_mtp > 0 && !dalloc(d, d.tap, (size_t) tap_cap * D, err)) return false;
             if (g.n_mtp > 0 && (int) di == head_dev && !dalloc(d, d_confv, kWin, err)) return false;
+            if (sample_drafts && g.n_mtp > 0 && (int) di == head_dev &&
+                !dalloc(d, d_mq, (size_t) std::max(1, o.seqs) * (size_t) g.d_block, err))   // (--parallel's sampled drafts' q)
+                return false;
             if (spec_bufs() && (int) di == head_dev && (!dalloc(d, d_ints, 64, err) || !dalloc(d, d_specq, kWin, err)))
                 return false;
             CK(cudaEventCreateWithFlags(&d.ev_out, cudaEventDisableTiming));
@@ -17946,6 +17955,7 @@ struct Model::Impl {
             return part_draft(y, out, conf, err, temperature, top_p, top_k, min_p, seed, counter, max_n, conf_min,
                               cum_min, min_n);
         const double t0 = now_ms();
+        if (sq_bound >= 0 && (size_t) sq_bound < mq_rec.size()) mq_rec[(size_t) sq_bound].clear();   // (its q is d_specq's now)
         // (with penalties the drafts are the drafter's argmax: its own draws know no history - verify() is as exact.
         //  And in a round its caller weighs against a proposal of its own, min_n > 0 - the prompt lookup's, taken
         //  where it starts with the drafter's first draft: the argmax there too, so that choice hangs on no draw and
@@ -18251,8 +18261,9 @@ struct Model::Impl {
     // [y, noise x (block - 1)] at its own positions; the n blocks' rows through the DSpark blocks together - each
     // block's rows attending to its own conversation's drafter ring and to its own block (step_multi's rows, a run a
     // conversation) - and the trunk's head for all of them; then each conversation's markov chain and confidences, as
-    // draft_() makes them for one.  The drafter's argmax only (no sampled drafts).  draft_() itself is not used here:
-    // one conversation drafts exactly as before.
+    // draft_() makes them for one.  The drafter's argmax, or with DS4_DSPARK_SAMPLE=1 a sampled conversation's draws from
+    // its distribution through its own chain (a Model::DraftChain).  draft_() itself is not used here: one conversation
+    // drafts exactly as before.
     bool can_draft_multi(const int* sv, int n) const {
         const int T = g.d_block;
         if (g.n_mtp == 0 || sqs.empty() || n < 2 || T < 1 || n * T > kWin || n * (T + 1) > kWin + 2 ||
@@ -18266,7 +18277,7 @@ struct Model::Impl {
         return true;
     }
     bool draft_multi(const int* sv, const int* ys, int n, std::vector<std::vector<int>>& out,
-                     std::vector<std::vector<float>>& conf, std::string& err) {
+                     std::vector<std::vector<float>>& conf, std::string& err, const Model::DraftChain* ch = nullptr) {
         out.assign((size_t) std::max(0, n), {});
         conf.assign((size_t) std::max(0, n), {});
         if (!can_draft_multi(sv, n)) {
@@ -18276,7 +18287,7 @@ struct Model::Impl {
         const double t0 = now_ms();
         drafts_q = false;
         seq_park();   // (every conversation's position in sqs)
-        const bool ok = draft_multi_(sv, ys, n, out, conf, err);
+        const bool ok = draft_multi_(sv, ys, n, out, conf, err, ch);
         seq_unpark();
         for (int c = 0; c < n && max_drafts > 0; ++c)
             if ((int) out[(size_t) c].size() > max_drafts) {
@@ -18288,7 +18299,7 @@ struct Model::Impl {
         return ok;
     }
     bool draft_multi_(const int* sv, const int* ys, int n, std::vector<std::vector<int>>& out,
-                      std::vector<std::vector<float>>& conf, std::string& err) {
+                      std::vector<std::vector<float>>& conf, std::string& err, const Model::DraftChain* ch) {
         const int T = g.d_block, D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank, NR = n * T;
         WinPlan dp;   // (the rows: conversation sv[c]'s block at rows c * T .., its positions pos ..)
         dp.nrow = NR;
@@ -18396,7 +18407,24 @@ struct Model::Impl {
         }
         // the drafter's final norm and the trunk's head for every row, on every member of the head group
         const std::vector<int>& hg = groups[(size_t) hd.grp].mem;
-        const bool mk = mk_split;
+        // (DS4_DSPARK_SAMPLE=1: a sampled conversation's drafts drawn from the drafter's distribution through its own
+        //  chain - draft_()'s draws, q kept in d_mq for its verify; the others the argmax as before.  A split head's
+        //  rows are not whole: with a draw they are gathered, as draft_() does)
+        std::vector<char> smp((size_t) n, 0);
+        bool any_smp = false;
+        if (sample_drafts) {
+            if (mq_rec.size() < sqs.size()) mq_rec.resize(sqs.size());
+            for (int c = 0; c < n; ++c) {
+                DraftQRec& rec = mq_rec[(size_t) sv[c]];
+                rec.clear();
+                if (ch == nullptr || !(ch[c].temperature > 0.0f) || d_mq == nullptr) continue;
+                smp[(size_t) c] = 1;
+                any_smp = true;
+                rec.arm((int64_t) sqs[(size_t) sv[c]].pos, ch[c].temperature, ch[c].top_p, ch[c].top_k, ch[c].min_p,
+                        ch[c].seed, ch[c].counter);
+            }
+        }
+        const bool mk = mk_split && !any_smp;   // (sampled drafts: the lead's whole rows, gathered - draft_()'s rule)
         for (int m = (int) hg.size() - 1; m >= 0; --m) {
             Dev& e = devs[(size_t) hg[(size_t) m]];
             cudaSetDevice(e.id);
@@ -18414,6 +18442,20 @@ struct Model::Impl {
         }
         // each conversation's markov chain: its tokens at d_ints + c * (block + 1) (its y first), its rows c * block ..
         const int W = T + 1;
+        // conversation c's draft i drawn from the drafter's distribution through its chain, as draft_() draws it: the
+        // chain's counter + i on its seed's own stream; its q kept at d_mq[seq * T + i] for the verify
+        const auto draw = [&](int c, int i) {
+            maya::kernels::SamplerParams dsp;
+            dsp.greedy = false;
+            dsp.temperature = ch[c].temperature * (q_temp_scale > 0.0f ? q_temp_scale : 1.0f);
+            dsp.top_p = ch[c].top_p;
+            dsp.top_k = ch[c].top_k;
+            dsp.min_p = ch[c].min_p;
+            dsp.seed = ch[c].seed;
+            dsp.counter = ch[c].counter + (uint64_t) i;
+            maya::kernels::sample_draft(hd.logits + (size_t) (c * T + i) * V, 1, V, dsp, d_mq + (size_t) sv[c] * T + i,
+                                        d_ints + (size_t) c * W + i + 1, hd.st);
+        };
         for (int c = 0; c < n; ++c) h_idx[(size_t) c * W] = ys[c];
         if (mk) {   // (over the group, as draft_(): each member its rows of the bias, every member the global argmax)
             const int nm = (int) hg.size();
@@ -18452,7 +18494,8 @@ struct Model::Impl {
                     int* ic = d_ints + (size_t) c * W;
                     if (markov_q8) markov_add_q8(row, d_mk_embed, d_mk_head_q8, ic + i, V, R, hd.st);
                     else markov_add(row, d_mk_embed, d_mk_head, ic + i, V, R, hd.st);
-                    maya::kernels::sample_tokens(row, 1, V, nullptr, 0, sp, ic + i + 1, hd.st);
+                    if (smp[(size_t) c]) draw(c, i);
+                    else maya::kernels::sample_tokens(row, 1, V, nullptr, 0, sp, ic + i + 1, hd.st);
                 }
         }
         for (int c = 0; c < n; ++c)
@@ -18466,6 +18509,10 @@ struct Model::Impl {
                 out[(size_t) c].push_back(h_idx[(size_t) c * W + i + 1]);
                 conf[(size_t) c].push_back(h_w[(size_t) c * T + i]);
             }
+        if (any_smp)   // (the drafts drawn, for the verify's q)
+            for (int c = 0; c < n; ++c)
+                if (smp[(size_t) c])
+                    mq_rec[(size_t) sv[c]].ids.assign(h_idx + (size_t) c * W + 1, h_idx + (size_t) c * W + 1 + T);
         return true;
     }
 
@@ -24417,7 +24464,7 @@ struct Model::Impl {
             CK(cudaStreamSynchronize(hd.st));
             while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
             next = h_idx[m];
-        } else {   // (the drafter's argmax: q a point at each draft - verify()'s rule)
+        } else {   // (the drafts draft_multi drew from q: their q; else the drafter's argmax, q a point at each draft - verify()'s rule)
             maya::kernels::SamplerParams sp;
             sp.greedy = false;
             sp.temperature = temperature;
@@ -24428,14 +24475,23 @@ struct Model::Impl {
             sp.counter = counter;
             sp.logit_bias = cur_bias;
             if (n > 0) {
+                // (DS4_DSPARK_SAMPLE=1: drafts draft_multi drew through this very chain keep the q they were drawn from)
+                const bool own = r.seq >= 0 && (size_t) r.seq < mq_rec.size() &&
+                                 mq_rec[(size_t) r.seq].take(r.p0, temperature, top_p, top_k, min_p, seed, counter, drafts, n);
                 for (int k = 0; k < n; ++k) {
-                    h_specq[(size_t) k].n = 1;
-                    h_specq[(size_t) k].ids[0] = drafts[(size_t) k];
-                    h_specq[(size_t) k].p[0] = 1.0;
+                    if (!own) {
+                        h_specq[(size_t) k].n = 1;
+                        h_specq[(size_t) k].ids[0] = drafts[(size_t) k];
+                        h_specq[(size_t) k].p[0] = 1.0;
+                    }
                     h_idx[k] = drafts[(size_t) k];
                 }
-                CK(cudaMemcpyAsync(d_specq, h_specq.data(), (size_t) n * sizeof(maya::kernels::SpecList),
-                                   cudaMemcpyHostToDevice, hd.st));
+                if (own)
+                    CK(cudaMemcpyAsync(d_specq, d_mq + (size_t) r.seq * g.d_block,
+                                       (size_t) n * sizeof(maya::kernels::SpecList), cudaMemcpyDeviceToDevice, hd.st));
+                else
+                    CK(cudaMemcpyAsync(d_specq, h_specq.data(), (size_t) n * sizeof(maya::kernels::SpecList),
+                                       cudaMemcpyHostToDevice, hd.st));
                 CK(cudaMemcpyAsync(d_ints + 32, h_idx, (size_t) n * 4, cudaMemcpyHostToDevice, hd.st));
                 int h = 0;
                 const int* hr = pen_rows(r.p0 + 1, n, sp, h, &q.toks);
@@ -25132,8 +25188,8 @@ int Model::pipe_sample(int slot, int row, float t, float tp, int tk, float mp, u
 }
 bool Model::can_draft_multi(const int* seqs, int n) const { return p_->can_draft_multi(seqs, n); }
 bool Model::draft_multi(const int* seqs, const int* ys, int n, std::vector<std::vector<int>>& d,
-                        std::vector<std::vector<float>>& c, std::string& err) {
-    return p_->draft_multi(seqs, ys, n, d, c, err);
+                        std::vector<std::vector<float>>& c, std::string& err, const DraftChain* chains) {
+    return p_->draft_multi(seqs, ys, n, d, c, err, chains);
 }
 bool Model::verify_multi(int i, const std::vector<int>& d, float t, float tp, int tk, float mp, uint64_t seed,
                          uint64_t counter, int& accepted, int& next, std::string& err) {

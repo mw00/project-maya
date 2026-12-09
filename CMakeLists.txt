@@ -733,6 +733,12 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/ds4_prompt_mem_test.cpp")
   target_link_libraries(ds4_prompt_mem_test PRIVATE maya_warnings)
   add_test(NAME ds4_prompt_mem_test COMMAND ds4_prompt_mem_test)
 endif()
+# DS4_DSPARK_SAMPLE=1's speculative sampling rule is exact, and the multi-draft record (src/ds4/ds4_draft_q.hpp); CPU only.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/ds4_dspark_sample_test.cpp")
+  add_executable(ds4_dspark_sample_test EXCLUDE_FROM_ALL tests/ds4_dspark_sample_test.cpp)
+  target_link_libraries(ds4_dspark_sample_test PRIVATE maya_warnings)
+  add_test(NAME ds4_dspark_sample_test COMMAND ds4_dspark_sample_test)
+endif()
 # DeepSeek CPU-row startup selection policy and native-experts OFF symbol (no GPU or ggml dependency).
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/ds4_cpu_prepare_rows_test.cpp")
   add_executable(ds4_cpu_prepare_rows_test EXCLUDE_FROM_ALL tests/ds4_cpu_prepare_rows_test.cpp)

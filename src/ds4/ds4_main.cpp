@@ -2250,6 +2250,26 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                             std::isfinite(r.pen_present) ? r.pen_present : 0.0f);
             m.set_logit_bias(r.bias);
         };
+        // a drafting conversation's chain for Model::draft_multi: with DS4_DSPARK_SAMPLE=1 its drafts are drawn from the
+        // drafter's distribution through it, and its verify_multi (same chain, same counter) keeps each by min(1, p / q).
+        // None - the drafter's argmax - for a greedy request, or one with penalties (the drafter's draws know no history;
+        // verify is as exact either way: Model::set_pen's rule for whether they are on)
+        const auto draft_chain = [](const Req& r, unsigned long long counter) {
+            maya::ds4::Model::DraftChain c;
+            const int pn = r.pen_n < 0 ? INT_MAX : r.pen_n;
+            const bool pen = pn > 0 && ((std::isfinite(r.pen_repeat) && r.pen_repeat > 0.0f && r.pen_repeat != 1.0f) ||
+                                        (std::isfinite(r.pen_freq) && r.pen_freq != 0.0f) ||
+                                        (std::isfinite(r.pen_present) && r.pen_present != 0.0f));
+            if (r.temperature > 0.0f && !pen) {
+                c.temperature = r.temperature;
+                c.top_p = r.top_p;
+                c.top_k = r.top_k;
+                c.min_p = r.min_p;
+                c.seed = r.seed;
+                c.counter = counter;
+            }
+            return c;
+        };
         // a request's next token: the thinking budget closes its reasoning (as one conversation's round at the budget)
         const auto close_think = [](const Act& a) {
             return a.in_think && (a.produced >= a.r.think_budget || a.r.soft_hit);
@@ -2660,6 +2680,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 std::vector<std::vector<float>> confs((size_t) nn);
                 std::vector<char> tried((size_t) nn, 0), closing((size_t) nn, 0);
                 std::vector<int> rooms((size_t) nn, 1), dsv, dys, dix;   // (the ones that draft: conversation, y, index)
+                std::vector<maya::ds4::Model::DraftChain> dch;           // (and each one's chain: draft_chain)
                 std::vector<int> room_all((size_t) nn, 1);   // (DS4_DRAFT_COST: the room past the even share)
                 bool any = false, failed = false, stepped = false;
                 for (int i = 0; i < nn; ++i) {
@@ -2676,9 +2697,11 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     dsv.push_back(a.seq);
                     dys.push_back(a.tok);
                     dix.push_back(i);
+                    dch.push_back(draft_chain(a.r, a.counter));
                 }
                 // their drafts: in one drafter pass where they fit one (Model::draft_multi), else one after another
-                // (the drafter's argmax either way: verify_multi takes each draft as a point)
+                // (the drafter's argmax - or, with DS4_DSPARK_SAMPLE=1, a sampled request's draws from its distribution,
+                //  verify_multi keeping those by their q: every other draft is taken as a point)
                 const int nd = (int) dsv.size();
                 const bool one_pass = nd > 1 && m.can_draft_multi(dsv.data(), nd);
                 if (nd > 1 && !one_pass) {   // (more drafters than one pass holds - four with DSpark's block: a drafter
@@ -2687,7 +2710,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 } else if (one_pass) {
                     std::vector<std::vector<int>> dd;
                     std::vector<std::vector<float>> cc;
-                    failed = !m.draft_multi(dsv.data(), dys.data(), nd, dd, cc, err);
+                    failed = !m.draft_multi(dsv.data(), dys.data(), nd, dd, cc, err, dch.data());
                     for (int j = 0; j < nd && !failed; ++j) {
                         drafts[(size_t) dix[(size_t) j]] = std::move(dd[(size_t) j]);
                         confs[(size_t) dix[(size_t) j]] = std::move(cc[(size_t) j]);
