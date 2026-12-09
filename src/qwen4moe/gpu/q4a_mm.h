@@ -62,10 +62,12 @@ struct q4_wdesc {
     uint32_t                   type          = 0;        // ggml type id (q4_gguf.h T_*)
     int32_t                    n_in = 0, n_out = 0;      // values per row, rows
     float                      scale = 1.0f;             // F8_E4M3 per-tensor scale, applied after the dot
-    const q4_fitq_slice_desc * fitq          = nullptr;  // T_FITQ only: device slice descriptor(s)
-    int32_t                    fitq_rot_in   = 1;        // T_FITQ host-readable rot_in (power of 2)
-    int32_t                    fitq_rot_out  = 1;        // T_FITQ host-readable rot_out (power of 2)
-    uint8_t                    fitq_shared_in = 0;       // T_FITQ 3-D: 1 if all slices share in_signs & rot_in
+    const q4_fitq_slice_desc * fitq           = nullptr;  // T_FITQ only: device slice descriptor(s)
+    int32_t                    fitq_rot_in    = 1;        // T_FITQ host-readable rot_in (power of 2)
+    int32_t                    fitq_rot_out   = 1;        // T_FITQ host-readable rot_out (power of 2)
+    uint8_t                    fitq_shared_in = 0;        // T_FITQ 3-D: 1 if all slices share in_signs & rot_in
+    uint8_t                    fitq_code_mask = 0;        // T_FITQ bitmask of present codes: bit (code + 1) for code in [-1..6]
+    int8_t                     fitq_dom_code  = -2;       // T_FITQ most frequent slice code ([-1..6]), or -2 if unset
 };
 
 // q4a_mm::epi, the epilogue of a GEMV / GEMM (4.2): what is stored for the dot product v of row r, column t

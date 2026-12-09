@@ -1155,7 +1155,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                     q4g_hc_down_v70_bf16_supported(a[0], a[1])) {
                     const q4g_tc_bufs & tb = tc_buf(l.dev, 0, (uint64_t) a[0].T * (uint64_t) ldk, 0,
                                                     (uint64_t) a[0].T, 0, false);
-                    q4g_hc_down_v70_bf16(s, a[0], a[1], tb);
+                    q4g_hc_down_v70_bf16(s, a[0], a[1], tb, &gpu_caps(l.dev));
                     kernels2_launches_.fetch_add(1, std::memory_order_relaxed);
                     q4g_kernels2_global_counter().fetch_add(1, std::memory_order_relaxed);
                     return;

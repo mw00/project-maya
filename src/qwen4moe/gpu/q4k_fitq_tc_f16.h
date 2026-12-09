@@ -41,6 +41,7 @@ struct q4a_fitq_tc_f16 {
     const uint16_t * w_f16     = nullptr;  // optional pre-dequantized [m_count][K] FP16 weights (logical rows from m_off)
     int32_t         m_off      = 0;        // starting logical row offset when w_f16 != nullptr (multiple of 128)
     int32_t         m_count    = 0;        // logical rows in current w_f16 strip (0 -> full N)
+    int32_t         skip_code  = -2;       // when CODE == -2, skip CTAs with dp->code == skip_code (minority pass)
 };
 
 struct q4a_fitq_v70_deq_w {
@@ -563,6 +564,7 @@ static __device__ __forceinline__ int32_t q4k_fitq_v70_swz32(int32_t row, int32_
     return (row << 5) + ((col8 ^ (row & 3)) << 3);
 }
 
+template <int CODE = -2>
 static __device__ __forceinline__ void q4k_fitq_v70_prefetch_tile(
     int32_t code, int32_t tb, const uint8_t * base, uint64_t off_streams, int32_t K, int32_t n_kt,
     int32_t raw_r0, int32_t kt, int32_t rr, uint32_t & r0, uint32_t & r1, uint32_t & r2, uint32_t & r3) {
@@ -573,7 +575,10 @@ static __device__ __forceinline__ void q4k_fitq_v70_prefetch_tile(
     if (raw_r0 < 0 || kt >= n_kt) {
         return;
     }
-    if (code < 0) {
+    if constexpr (CODE == -1) {
+        (void) code;
+        (void) tb;
+        (void) n_kt;
         const uint4 qv = *reinterpret_cast<const uint4 *>(
             base + off_streams + (uint64_t) (raw_r0 + rr) * (uint64_t) K + (uint64_t) kt * 16u);
         r0 = qv.x;
@@ -581,50 +586,114 @@ static __device__ __forceinline__ void q4k_fitq_v70_prefetch_tile(
         r2 = qv.z;
         r3 = qv.w;
         return;
-    }
-    const int32_t    raw_rt = raw_r0 >> 4;
-    const uint32_t * tw     = reinterpret_cast<const uint32_t *>(
-        base + off_streams + ((uint64_t) raw_rt * (uint64_t) n_kt + (uint64_t) kt) * (uint64_t) tb);
-    if (code == 4) {
-        r0 = tw[rr];
-        r1 = tw[16 + rr];
-    } else if (code == 5) {
-        r0 = tw[rr];
-        r1 = tw[16 + rr];
-        if (rr < 8) {
-            r2 = tw[32 + rr];
-        }
-    } else if (code == 2) {
-        r0 = tw[rr];
-        if (rr < 8) {
+    } else if constexpr (CODE >= 0) {
+        (void) code;
+        (void) tb;
+        (void) K;
+        constexpr uint64_t ct_tb  = (CODE == 0) ? 64ull : (CODE == 1) ? 80ull : (CODE == 2) ? 96ull
+                                  : (CODE == 3) ? 112ull : (CODE == 4) ? 128ull : (CODE == 5) ? 160ull : 192ull;
+        const int32_t      raw_rt = raw_r0 >> 4;
+        const uint32_t *   tw     = reinterpret_cast<const uint32_t *>(
+            base + off_streams + ((uint64_t) raw_rt * (uint64_t) n_kt + (uint64_t) kt) * ct_tb);
+        if constexpr (CODE == 4) {
+            r0 = tw[rr];
             r1 = tw[16 + rr];
-        }
-    } else if (code == 3) {
-        if (rr < 12) {
+        } else if constexpr (CODE == 5) {
+            r0 = tw[rr];
+            r1 = tw[16 + rr];
+            if (rr < 8) {
+                r2 = tw[32 + rr];
+            }
+        } else if constexpr (CODE == 6) {
+            r0             = tw[rr];
+            const uint2 uv = *reinterpret_cast<const uint2 *>(tw + 16 + (rr << 1));
+            r1             = uv.x;
+            r2             = uv.y;
+        } else if constexpr (CODE == 3) {
+            if (rr < 12) {
+                r0 = tw[rr];
+            }
+            r1 = tw[12 + rr];
+        } else if constexpr (CODE == 2) {
+            r0 = tw[rr];
+            if (rr < 8) {
+                r1 = tw[16 + rr];
+            }
+        } else if constexpr (CODE == 1) {
+            r0 = tw[rr];
+            if (rr < 4) {
+                r1 = tw[16 + rr];
+            }
+        } else {
             r0 = tw[rr];
         }
-        r1 = tw[12 + rr];
-    } else if (code == 6) {
-        r0             = tw[rr];
-        const uint2 uv = *reinterpret_cast<const uint2 *>(tw + 16 + (rr << 1));
-        r1             = uv.x;
-        r2             = uv.y;
-    } else if (code == 1) {
-        r0 = tw[rr];
-        if (rr < 4) {
-            r1 = tw[16 + rr];
-        }
+        return;
     } else {
-        r0 = tw[rr];
+        if (code < 0) {
+            const uint4 qv = *reinterpret_cast<const uint4 *>(
+                base + off_streams + (uint64_t) (raw_r0 + rr) * (uint64_t) K + (uint64_t) kt * 16u);
+            r0 = qv.x;
+            r1 = qv.y;
+            r2 = qv.z;
+            r3 = qv.w;
+            return;
+        }
+        const int32_t    raw_rt = raw_r0 >> 4;
+        const uint32_t * tw     = reinterpret_cast<const uint32_t *>(
+            base + off_streams + ((uint64_t) raw_rt * (uint64_t) n_kt + (uint64_t) kt) * (uint64_t) tb);
+        if (code == 4) {
+            r0 = tw[rr];
+            r1 = tw[16 + rr];
+        } else if (code == 5) {
+            r0 = tw[rr];
+            r1 = tw[16 + rr];
+            if (rr < 8) {
+                r2 = tw[32 + rr];
+            }
+        } else if (code == 2) {
+            r0 = tw[rr];
+            if (rr < 8) {
+                r1 = tw[16 + rr];
+            }
+        } else if (code == 3) {
+            if (rr < 12) {
+                r0 = tw[rr];
+            }
+            r1 = tw[12 + rr];
+        } else if (code == 6) {
+            r0             = tw[rr];
+            const uint2 uv = *reinterpret_cast<const uint2 *>(tw + 16 + (rr << 1));
+            r1             = uv.x;
+            r2             = uv.y;
+        } else if (code == 1) {
+            r0 = tw[rr];
+            if (rr < 4) {
+                r1 = tw[16 + rr];
+            }
+        } else {
+            r0 = tw[rr];
+        }
     }
 }
 
+template <int CODE = -2>
 static __device__ __forceinline__ void q4k_fitq_v70_decode_store(
     const q4_item & it, int32_t code, bool valid, int32_t rr, int32_t kh, uint32_t r0, uint32_t r1, uint32_t r2,
     uint32_t r3, __half * ws_buf, int32_t wr) {
     const int32_t hb = kh << 4;
     uint32_t      q0 = 0u, q1 = 0u, q2 = 0u, q3 = 0u;
-    if (code >= 4) {
+    if constexpr (CODE == -1) {
+        (void) it;
+        (void) code;
+        (void) rr;
+        (void) hb;
+        q0 = r0;
+        q1 = r1;
+        q2 = r2;
+        q3 = r3;
+    } else if constexpr (CODE == 4 || CODE == 5 || CODE == 6) {
+        (void) code;
+        (void) r3;
         const uint32_t c1  = r0;
         const uint32_t c0  = q4_shfl(it, c1, hb | ((rr - 1) & 15));
         const uint32_t x0  = (c0 << 8) | (c1 >> 24);
@@ -639,12 +708,13 @@ static __device__ __forceinline__ void q4k_fitq_v70_decode_store(
         const uint32_t cv1 = (a1 & 0x0F0F0F0Fu) + ((a1 >> 4) & 0x0F0F0F0Fu) + (b1 & 0x0F0F0F0Fu);
         const uint32_t cv2 = (a2 & 0x0F0F0F0Fu) + ((a2 >> 4) & 0x0F0F0F0Fu) + (b2 & 0x0F0F0F0Fu);
         const uint32_t cv3 = (a3 & 0x0F0F0F0Fu) + ((a3 >> 4) & 0x0F0F0F0Fu) + (b3 & 0x0F0F0F0Fu);
-        if (code == 4) {
+        if constexpr (CODE == 4) {
+            (void) r2;
             q0 = cv0 + 4u * (r1 & 0x03030303u);
             q1 = cv1 + 4u * ((r1 >> 2) & 0x03030303u);
             q2 = cv2 + 4u * ((r1 >> 4) & 0x03030303u);
             q3 = cv3 + 4u * ((r1 >> 6) & 0x03030303u);
-        } else if (code == 5) {
+        } else if constexpr (CODE == 5) {
             auto pick24 = [&](int32_t idx) -> uint32_t {
                 const uint32_t lo = q4_shfl(it, r1, hb | (idx & 15));
                 const uint32_t hi = q4_shfl(it, r2, hb | (idx & 7));
@@ -676,7 +746,10 @@ static __device__ __forceinline__ void q4k_fitq_v70_decode_store(
             q2 = 4u * cv2 + 3u * (r2 & 0x0F0F0F0Fu);
             q3 = 4u * cv3 + 3u * ((r2 >> 4) & 0x0F0F0F0Fu);
         }
-    } else if (code == 3) {
+    } else if constexpr (CODE == 3) {
+        (void) code;
+        (void) r2;
+        (void) r3;
         const int32_t  s0  = rr == 0 ? 366 : (24 * rr - 18);
         const int32_t  wi  = s0 >> 5;
         const int32_t  bo  = s0 & 31;
@@ -699,10 +772,13 @@ static __device__ __forceinline__ void q4k_fitq_v70_decode_store(
         q1                 = (a1 & 0x0F0F0F0Fu) + ((a1 >> 4) & 0x0F0F0F0Fu) + 4u * ((r1 >> 2) & 0x03030303u);
         q2                 = (a2 & 0x0F0F0F0Fu) + ((a2 >> 4) & 0x0F0F0F0Fu) + 4u * ((r1 >> 4) & 0x03030303u);
         q3                 = (a3 & 0x0F0F0F0Fu) + ((a3 >> 4) & 0x0F0F0F0Fu) + 4u * ((r1 >> 6) & 0x03030303u);
-    } else if (code >= 0) {
-        // Monolithic SyAv: t2 (code=0, kS=8), t2p5 (code=1, kS=10), t3 (code=2, kS=12)
+    } else if constexpr (CODE == 0 || CODE == 1 || CODE == 2) {
+        (void) code;
+        (void) r2;
+        (void) r3;
         uint32_t x0, x1, x2, x3;
-        if (code == 0) {
+        if constexpr (CODE == 0) {
+            (void) r1;
             const uint32_t c1 = r0;
             const uint32_t c0 = q4_shfl(it, c1, hb | ((rr - 1) & 15));
             x0                = (c0 << 8) | (c1 >> 24);
@@ -710,12 +786,12 @@ static __device__ __forceinline__ void q4k_fitq_v70_decode_store(
             x2                = (c0 << 24) | (c1 >> 8);
             x3                = c1;
         } else {
-            const int32_t nw  = (code == 2) ? 24 : 20;
-            const int32_t s0  = (code == 2) ? (rr == 0 ? 748 : (48 * rr - 20)) : (rr == 0 ? 618 : (40 * rr - 22));
-            const int32_t wi  = s0 >> 5;
-            const int32_t bo  = s0 & 31;
-            const int32_t w1i = wi + 1 < nw ? wi + 1 : 0;
-            const int32_t w2i = wi + 2 < nw ? wi + 2 : (wi + 2 - nw);
+            constexpr int32_t nw = (CODE == 2) ? 24 : 20;
+            const int32_t     s0 = (CODE == 2) ? (rr == 0 ? 748 : (48 * rr - 20)) : (rr == 0 ? 618 : (40 * rr - 22));
+            const int32_t     wi = s0 >> 5;
+            const int32_t     bo = s0 & 31;
+            const int32_t     w1i = wi + 1 < nw ? wi + 1 : 0;
+            const int32_t     w2i = wi + 2 < nw ? wi + 2 : (wi + 2 - nw);
             auto pick = [&](int32_t idx) -> uint32_t {
                 const uint32_t lo = q4_shfl(it, r0, hb | (idx & 15));
                 const uint32_t hi = q4_shfl(it, r1, hb | (idx & 7));
@@ -726,7 +802,7 @@ static __device__ __forceinline__ void q4k_fitq_v70_decode_store(
             const uint32_t w2 = pick(w2i);
             const uint32_t p0 = bo ? ((w0 << bo) | (w1 >> (32 - bo))) : w0;
             const uint32_t p1 = bo ? ((w1 << bo) | (w2 >> (32 - bo))) : w1;
-            if (code == 2) {
+            if constexpr (CODE == 2) {
                 const uint32_t p2 = w2 << bo;
                 x0                = p0;
                 x1                = (p0 << 12) | (p1 >> 20);
@@ -748,14 +824,226 @@ static __device__ __forceinline__ void q4k_fitq_v70_decode_store(
         q2                = (m2 & 0x87878787u) * 0x11u + m2;
         q3                = (m3 & 0x87878787u) * 0x11u + m3;
     } else {
-        q0 = r0;
-        q1 = r1;
-        q2 = r2;
-        q3 = r3;
+        if (code >= 4) {
+            const uint32_t c1  = r0;
+            const uint32_t c0  = q4_shfl(it, c1, hb | ((rr - 1) & 15));
+            const uint32_t x0  = (c0 << 8) | (c1 >> 24);
+            const uint32_t x1  = (c0 << 16) | (c1 >> 16);
+            const uint32_t x2  = (c0 << 24) | (c1 >> 8);
+            const uint32_t x3  = c1;
+            const uint32_t a0  = x0 * 0xA4B0A0D3u, b0 = x0 * 0xCA260199u;
+            const uint32_t a1  = x1 * 0x56A38BFBu, b1 = x1 * 0xE0A3BAE7u;
+            const uint32_t a2  = x2 * 0x67BC822Du, b2 = x2 * 0x30541CA5u;
+            const uint32_t a3  = x3 * 0xED744423u, b3 = x3 * 0x6764AA37u;
+            const uint32_t cv0 = (a0 & 0x0F0F0F0Fu) + ((a0 >> 4) & 0x0F0F0F0Fu) + (b0 & 0x0F0F0F0Fu);
+            const uint32_t cv1 = (a1 & 0x0F0F0F0Fu) + ((a1 >> 4) & 0x0F0F0F0Fu) + (b1 & 0x0F0F0F0Fu);
+            const uint32_t cv2 = (a2 & 0x0F0F0F0Fu) + ((a2 >> 4) & 0x0F0F0F0Fu) + (b2 & 0x0F0F0F0Fu);
+            const uint32_t cv3 = (a3 & 0x0F0F0F0Fu) + ((a3 >> 4) & 0x0F0F0F0Fu) + (b3 & 0x0F0F0F0Fu);
+            if (code == 4) {
+                q0 = cv0 + 4u * (r1 & 0x03030303u);
+                q1 = cv1 + 4u * ((r1 >> 2) & 0x03030303u);
+                q2 = cv2 + 4u * ((r1 >> 4) & 0x03030303u);
+                q3 = cv3 + 4u * ((r1 >> 6) & 0x03030303u);
+            } else if (code == 5) {
+                auto pick24 = [&](int32_t idx) -> uint32_t {
+                    const uint32_t lo = q4_shfl(it, r1, hb | (idx & 15));
+                    const uint32_t hi = q4_shfl(it, r2, hb | (idx & 7));
+                    return idx < 16 ? lo : hi;
+                };
+                const int32_t  fb = 3 * (rr >> 1);
+                const uint32_t u0 = pick24(fb + 0);
+                const uint32_t u1 = pick24(fb + 1);
+                const uint32_t u2 = pick24(fb + 2);
+                uint32_t       f0, f1, f2, f3;
+                if ((rr & 1) == 0) {
+                    f0 = u0 & 0x07070707u;
+                    f1 = (u0 >> 3) & 0x07070707u;
+                    f2 = u1 & 0x07070707u;
+                    f3 = (u1 >> 3) & 0x07070707u;
+                } else {
+                    f0 = u2 & 0x07070707u;
+                    f1 = (u2 >> 3) & 0x07070707u;
+                    f2 = ((u0 >> 6) & 0x03030303u) | ((u1 >> 4) & 0x04040404u);
+                    f3 = ((u1 >> 7) & 0x01010101u) | ((u2 >> 5) & 0x06060606u);
+                }
+                q0 = 4u * cv0 + 7u * f0;
+                q1 = 4u * cv1 + 7u * f1;
+                q2 = 4u * cv2 + 7u * f2;
+                q3 = 4u * cv3 + 7u * f3;
+            } else {
+                q0 = 4u * cv0 + 3u * (r1 & 0x0F0F0F0Fu);
+                q1 = 4u * cv1 + 3u * ((r1 >> 4) & 0x0F0F0F0Fu);
+                q2 = 4u * cv2 + 3u * (r2 & 0x0F0F0F0Fu);
+                q3 = 4u * cv3 + 3u * ((r2 >> 4) & 0x0F0F0F0Fu);
+            }
+        } else if (code == 3) {
+            const int32_t  s0  = rr == 0 ? 366 : (24 * rr - 18);
+            const int32_t  wi  = s0 >> 5;
+            const int32_t  bo  = s0 & 31;
+            const int32_t  w1i = wi + 1 < 12 ? wi + 1 : 0;
+            const int32_t  w2i = wi + 2 < 12 ? wi + 2 : wi - 10;
+            const uint32_t w0  = q4_shfl(it, r0, hb | wi);
+            const uint32_t w1  = q4_shfl(it, r0, hb | w1i);
+            const uint32_t w2  = q4_shfl(it, r0, hb | w2i);
+            const uint32_t p0  = bo ? ((w0 << bo) | (w1 >> (32 - bo))) : w0;
+            const uint32_t p1  = bo ? ((w1 << bo) | (w2 >> (32 - bo))) : w1;
+            const uint32_t x0  = p0 >> 8;
+            const uint32_t x1  = ((p0 << 6) | (p1 >> 26)) >> 8;
+            const uint32_t x2  = ((p0 << 12) | (p1 >> 20)) >> 8;
+            const uint32_t x3  = ((p0 << 18) | (p1 >> 14)) >> 8;
+            const uint32_t a0  = x0 * 0xA4B0A0D3u;
+            const uint32_t a1  = x1 * 0x56A38BFBu;
+            const uint32_t a2  = x2 * 0x67BC822Du;
+            const uint32_t a3  = x3 * 0xED744423u;
+            q0                 = (a0 & 0x0F0F0F0Fu) + ((a0 >> 4) & 0x0F0F0F0Fu) + 4u * (r1 & 0x03030303u);
+            q1                 = (a1 & 0x0F0F0F0Fu) + ((a1 >> 4) & 0x0F0F0F0Fu) + 4u * ((r1 >> 2) & 0x03030303u);
+            q2                 = (a2 & 0x0F0F0F0Fu) + ((a2 >> 4) & 0x0F0F0F0Fu) + 4u * ((r1 >> 4) & 0x03030303u);
+            q3                 = (a3 & 0x0F0F0F0Fu) + ((a3 >> 4) & 0x0F0F0F0Fu) + 4u * ((r1 >> 6) & 0x03030303u);
+        } else if (code >= 0) {
+            // Monolithic SyAv: t2 (code=0, kS=8), t2p5 (code=1, kS=10), t3 (code=2, kS=12)
+            uint32_t x0, x1, x2, x3;
+            if (code == 0) {
+                const uint32_t c1 = r0;
+                const uint32_t c0 = q4_shfl(it, c1, hb | ((rr - 1) & 15));
+                x0                = (c0 << 8) | (c1 >> 24);
+                x1                = (c0 << 16) | (c1 >> 16);
+                x2                = (c0 << 24) | (c1 >> 8);
+                x3                = c1;
+            } else {
+                const int32_t nw  = (code == 2) ? 24 : 20;
+                const int32_t s0  = (code == 2) ? (rr == 0 ? 748 : (48 * rr - 20)) : (rr == 0 ? 618 : (40 * rr - 22));
+                const int32_t wi  = s0 >> 5;
+                const int32_t bo  = s0 & 31;
+                const int32_t w1i = wi + 1 < nw ? wi + 1 : 0;
+                const int32_t w2i = wi + 2 < nw ? wi + 2 : (wi + 2 - nw);
+                auto pick = [&](int32_t idx) -> uint32_t {
+                    const uint32_t lo = q4_shfl(it, r0, hb | (idx & 15));
+                    const uint32_t hi = q4_shfl(it, r1, hb | (idx & 7));
+                    return idx < 16 ? lo : hi;
+                };
+                const uint32_t w0 = pick(wi);
+                const uint32_t w1 = pick(w1i);
+                const uint32_t w2 = pick(w2i);
+                const uint32_t p0 = bo ? ((w0 << bo) | (w1 >> (32 - bo))) : w0;
+                const uint32_t p1 = bo ? ((w1 << bo) | (w2 >> (32 - bo))) : w1;
+                if (code == 2) {
+                    const uint32_t p2 = w2 << bo;
+                    x0                = p0;
+                    x1                = (p0 << 12) | (p1 >> 20);
+                    x2                = (p0 << 24) | (p1 >> 8);
+                    x3                = (p1 << 4) | (p2 >> 28);
+                } else {
+                    x0 = p0;
+                    x1 = (p0 << 10) | (p1 >> 22);
+                    x2 = (p0 << 20) | (p1 >> 12);
+                    x3 = (p0 << 30) | (p1 >> 2);
+                }
+            }
+            const uint32_t m0 = x0 * 0x229C08B7u;
+            const uint32_t m1 = x1 * 0x1721C301u;
+            const uint32_t m2 = x2 * 0x1CBE79B1u;
+            const uint32_t m3 = x3 * 0xEF93FDEDu;
+            q0                = (m0 & 0x87878787u) * 0x11u + m0;
+            q1                = (m1 & 0x87878787u) * 0x11u + m1;
+            q2                = (m2 & 0x87878787u) * 0x11u + m2;
+            q3                = (m3 & 0x87878787u) * 0x11u + m3;
+        } else {
+            q0 = r0;
+            q1 = r1;
+            q2 = r2;
+            q3 = r3;
+        }
     }
     const uint4 z  = make_uint4(0u, 0u, 0u, 0u);
     *reinterpret_cast<uint4 *>(ws_buf + q4k_fitq_v70_swz32(wr, kh * 2 + 0)) = valid ? q4k_fitq_u8x8_to_h8(q0, q1) : z;
     *reinterpret_cast<uint4 *>(ws_buf + q4k_fitq_v70_swz32(wr, kh * 2 + 1)) = valid ? q4k_fitq_u8x8_to_h8(q2, q3) : z;
+}
+
+template <bool FOLD, int CODE>
+static __device__ __forceinline__ void q4k_fitq_tc_v70_bn64_kloop(
+    const q4_item & it, int32_t K, int32_t n_kt, int32_t n_k32, int32_t code, int32_t tb,
+    const uint8_t * base, uint64_t d_off_str, int32_t my_raw_r0, const int32_t * x_base,
+    int32_t tok, int32_t col8, int32_t wid, int32_t rr, int32_t kh, int32_t wm, int32_t wn,
+    int32_t a_row_off, int32_t b_row_off, bool narrow, bool col1_on,
+    __half * ws_lds, __half * xh_lds, float (&c)[2][2][8], int32_t (&acc)[2][2][8]) {
+    auto decode_stage = [&](int buf, int32_t kt, int32_t k_abs,
+                            uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3, uint2 xv) {
+        __half * const ws_b = ws_lds + buf * (128 * 32);
+        __half * const xh_b = xh_lds + buf * (64 * 32);
+        q4k_fitq_v70_decode_store<CODE>(it, code, my_raw_r0 >= 0 && kt < n_kt, rr, kh, r0, r1, r2, r3, ws_b,
+                                        wid * 16 + rr);
+        const bool  xok = (x_base != nullptr && (k_abs + col8) < K);
+        const uint4 z   = make_uint4(0u, 0u, 0u, 0u);
+        *reinterpret_cast<uint4 *>(xh_b + q4k_fitq_v70_swz32(tok, col8 >> 3)) =
+            xok ? q4k_fitq_u8x8_to_h8(xv.x ^ 0x80808080u, xv.y ^ 0x80808080u) : z;
+    };
+
+    {
+        uint32_t r0, r1, r2, r3;
+        q4k_fitq_v70_prefetch_tile<CODE>(code, tb, base, d_off_str, K, n_kt, my_raw_r0, kh, rr, r0, r1, r2, r3);
+        const uint2 xv = (x_base != nullptr && col8 < K) ? *reinterpret_cast<const uint2 *>(x_base) : make_uint2(0u, 0u);
+        decode_stage(0, kh, 0, r0, r1, r2, r3, xv);
+    }
+    q4_sync(it);
+
+    for (int32_t ks = 0; ks < n_k32; ++ks) {
+        const int      cur    = ks & 1;
+        const int      nxt    = cur ^ 1;
+        const __half * ws_cur = ws_lds + cur * (128 * 32);
+        const __half * xh_cur = xh_lds + cur * (64 * 32);
+
+        uint32_t      r0 = 0u, r1 = 0u, r2 = 0u, r3 = 0u;
+        uint2         xv_n   = make_uint2(0u, 0u);
+        const int32_t k_nxt  = (ks + 1) * 32;
+        const int32_t kt_nxt = (ks + 1) * 2 + kh;
+        if (ks + 1 < n_k32) {
+            q4k_fitq_v70_prefetch_tile<CODE>(code, tb, base, d_off_str, K, n_kt, my_raw_r0, kt_nxt, rr, r0, r1, r2, r3);
+            if (x_base != nullptr && (k_nxt + col8) < K) {
+                xv_n = *reinterpret_cast<const uint2 *>(x_base + (k_nxt >> 2));
+            }
+        }
+
+        Q4_UNROLL for (int kc = 0; kc < 4; ++kc) {
+            const uint4 a0 = *reinterpret_cast<const uint4 *>(ws_cur + q4k_fitq_v70_swz32(wm + 0 + a_row_off, kc));
+            const uint4 b0 = *reinterpret_cast<const uint4 *>(xh_cur + q4k_fitq_v70_swz32(wn + 0 + b_row_off, kc));
+            q4k_fitq_v70_mma884(c[0][0][0], c[0][0][1], c[0][0][2], c[0][0][3], c[0][0][4], c[0][0][5], c[0][0][6], c[0][0][7], a0.x, a0.y, b0.x, b0.y);
+            q4k_fitq_v70_mma884(c[0][0][0], c[0][0][1], c[0][0][2], c[0][0][3], c[0][0][4], c[0][0][5], c[0][0][6], c[0][0][7], a0.z, a0.w, b0.z, b0.w);
+            if (!narrow) {
+                const uint4 a1 = *reinterpret_cast<const uint4 *>(ws_cur + q4k_fitq_v70_swz32(wm + 16 + a_row_off, kc));
+                q4k_fitq_v70_mma884(c[1][0][0], c[1][0][1], c[1][0][2], c[1][0][3], c[1][0][4], c[1][0][5], c[1][0][6], c[1][0][7], a1.x, a1.y, b0.x, b0.y);
+                q4k_fitq_v70_mma884(c[1][0][0], c[1][0][1], c[1][0][2], c[1][0][3], c[1][0][4], c[1][0][5], c[1][0][6], c[1][0][7], a1.z, a1.w, b0.z, b0.w);
+                if (col1_on) {
+                    const uint4 b1 = *reinterpret_cast<const uint4 *>(xh_cur + q4k_fitq_v70_swz32(wn + 16 + b_row_off, kc));
+                    q4k_fitq_v70_mma884(c[0][1][0], c[0][1][1], c[0][1][2], c[0][1][3], c[0][1][4], c[0][1][5], c[0][1][6], c[0][1][7], a0.x, a0.y, b1.x, b1.y);
+                    q4k_fitq_v70_mma884(c[1][1][0], c[1][1][1], c[1][1][2], c[1][1][3], c[1][1][4], c[1][1][5], c[1][1][6], c[1][1][7], a1.x, a1.y, b1.x, b1.y);
+                    q4k_fitq_v70_mma884(c[0][1][0], c[0][1][1], c[0][1][2], c[0][1][3], c[0][1][4], c[0][1][5], c[0][1][6], c[0][1][7], a0.z, a0.w, b1.z, b1.w);
+                    q4k_fitq_v70_mma884(c[1][1][0], c[1][1][1], c[1][1][2], c[1][1][3], c[1][1][4], c[1][1][5], c[1][1][6], c[1][1][7], a1.z, a1.w, b1.z, b1.w);
+                }
+            } else if (col1_on) {
+                const uint4 b1 = *reinterpret_cast<const uint4 *>(xh_cur + q4k_fitq_v70_swz32(16 + b_row_off, kc));
+                q4k_fitq_v70_mma884(c[0][1][0], c[0][1][1], c[0][1][2], c[0][1][3], c[0][1][4], c[0][1][5], c[0][1][6], c[0][1][7], a0.x, a0.y, b1.x, b1.y);
+                q4k_fitq_v70_mma884(c[0][1][0], c[0][1][1], c[0][1][2], c[0][1][3], c[0][1][4], c[0][1][5], c[0][1][6], c[0][1][7], a0.z, a0.w, b1.z, b1.w);
+            }
+        }
+
+        if constexpr (FOLD) {
+            if (((ks + 1) & 31) == 0 || ks + 1 == n_k32) {
+                Q4_UNROLL for (int i = 0; i < 2; ++i) {
+                    Q4_UNROLL for (int j = 0; j < 2; ++j) {
+                        Q4_UNROLL for (int e = 0; e < 8; ++e) {
+                            acc[i][j][e] += __float2int_rn(c[i][j][e]);
+                            c[i][j][e] = 0.0f;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (ks + 1 < n_k32) {
+            decode_stage(nxt, kt_nxt, k_nxt, r0, r1, r2, r3, xv_n);
+            q4_sync(it);
+        }
+    }
 }
 
 #endif  // CUDA == 700
@@ -764,7 +1052,7 @@ static __device__ __forceinline__ void q4k_fitq_v70_decode_store(
 // Supports dense (grouped==0) and grouped MoE (grouped==1, including shared-input k0_div > 0), with in-register int32
 // folding (FOLD=true -> zero fold_buf scratch, 1 launch for all grouped MoE tiles) and dynamic 8x1 warp remap when
 // col_n <= 32 (all 8 warps active on narrow grouped MoE tiles).
-template <int NT, bool FOLD>
+template <int NT, bool FOLD, int CODE = -2>
 Q4_DEV void q4k_fitq_tc_v70_bn64_impl(const q4_item & it, unsigned char * lds, const q4a_fitq_tc_f16 & a) {
     static_assert(NT == 256, "q4k_fitq_tc_v70_bn64: requires NT == 256 (8 warps)");
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 750
@@ -827,24 +1115,30 @@ Q4_DEV void q4k_fitq_tc_v70_bn64_impl(const q4_item & it, unsigned char * lds, c
     if (base == nullptr || dp == nullptr || log_m0 >= N || col_n <= 0) {
         return;
     }
+    if constexpr (CODE != -2) {
+        if (dp->code != CODE) {
+            return;
+        }
+    } else if (a.skip_code != -2 && dp->code == a.skip_code) {
+        return;
+    }
     const int32_t m_valid = (N - log_m0) < 128 ? (N - log_m0) : 128;
     const bool    narrow  = (col_n <= 32);
     const int32_t wm      = narrow ? (wid * 16) : ((wid >> 1) * 32);
     const int32_t wn      = narrow ? 0 : ((wid & 1) * 32);
 
-    const int32_t         d_row_block = dp->row_block;
-    const int32_t * const d_rows_map  = dp->rows_map;
-    const uint64_t        d_off_str   = dp->off_streams;
-    auto strip_raw_r0 = [&](int32_t st) -> int32_t {
-        const int32_t lr = log_m0 + st * 16;
-        if (lr >= N) {
-            return -1;
+    const uint64_t d_off_str = dp->off_streams;
+    int32_t        my_raw_r0 = -1;
+    {
+        const int32_t lr = log_m0 + wid * 16;
+        if (lr < N) {
+            const int32_t         d_rb = dp->row_block;
+            const int32_t * const rmap = dp->rows_map;
+            const int32_t         lb   = (d_rb > 0) ? (lr / d_rb) : 0;
+            const int32_t         rb   = (rmap != nullptr) ? rmap[lb] : lb;
+            my_raw_r0                  = (d_rb > 0) ? (rb * d_rb + (lr - lb * d_rb)) : lr;
         }
-        const int32_t lb = (d_row_block > 0) ? (lr / d_row_block) : 0;
-        const int32_t rb = (d_rows_map != nullptr) ? d_rows_map[lb] : lb;
-        return (d_row_block > 0) ? (rb * d_row_block + (lr - lb * d_row_block)) : lr;
-    };
-    const int32_t my_raw_r0 = strip_raw_r0(wid);
+    }
 
     const int32_t tok      = tid >> 2;          // 0..63
     const int32_t col8     = (tid & 3) << 3;    // 0, 8, 16, 24
@@ -860,7 +1154,7 @@ Q4_DEV void q4k_fitq_tc_v70_bn64_impl(const q4_item & it, unsigned char * lds, c
 
     const int32_t n_kt      = K >> 4;
     const int32_t n_k32     = (K + 31) >> 5;
-    const int32_t code      = dp->code;
+    const int32_t code      = (CODE != -2) ? CODE : dp->code;
     const int32_t tb        = (code >= 0) ? (q4k_fitq_tile_words(code) * 4) : 0;
     const int32_t a_row_off = (lane & 3) + ((lane & 16) ? 4 : 0) + ((lane & 4) ? 8 : 0);
     const int32_t b_row_off = (lane & 3) + ((lane & 16) ? 4 : 0) + ((lane & 8) ? 8 : 0);
@@ -880,83 +1174,9 @@ Q4_DEV void q4k_fitq_tc_v70_bn64_impl(const q4_item & it, unsigned char * lds, c
         }
     }
 
-    auto decode_stage = [&](int buf, int32_t kt, int32_t k_abs,
-                            uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3, uint2 xv) {
-        __half * const ws_b = ws_lds + buf * (128 * 32);
-        __half * const xh_b = xh_lds + buf * (64 * 32);
-        q4k_fitq_v70_decode_store(it, code, my_raw_r0 >= 0 && kt < n_kt, rr, kh, r0, r1, r2, r3, ws_b, wid * 16 + rr);
-        const bool  xok = (x_base != nullptr && (k_abs + col8) < K);
-        const uint4 z   = make_uint4(0u, 0u, 0u, 0u);
-        *reinterpret_cast<uint4 *>(xh_b + q4k_fitq_v70_swz32(tok, col8 >> 3)) =
-            xok ? q4k_fitq_u8x8_to_h8(xv.x ^ 0x80808080u, xv.y ^ 0x80808080u) : z;
-    };
-
-    {
-        uint32_t r0, r1, r2, r3;
-        q4k_fitq_v70_prefetch_tile(code, tb, base, d_off_str, K, n_kt, my_raw_r0, kh, rr, r0, r1, r2, r3);
-        const uint2 xv = (x_base != nullptr && col8 < K) ? *reinterpret_cast<const uint2 *>(x_base) : make_uint2(0u, 0u);
-        decode_stage(0, kh, 0, r0, r1, r2, r3, xv);
-    }
-    q4_sync(it);
-
-    for (int32_t ks = 0; ks < n_k32; ++ks) {
-        const int      cur    = ks & 1;
-        const int      nxt    = cur ^ 1;
-        const __half * ws_cur = ws_lds + cur * (128 * 32);
-        const __half * xh_cur = xh_lds + cur * (64 * 32);
-
-        uint32_t      r0 = 0u, r1 = 0u, r2 = 0u, r3 = 0u;
-        uint2         xv_n   = make_uint2(0u, 0u);
-        const int32_t k_nxt  = (ks + 1) * 32;
-        const int32_t kt_nxt = (ks + 1) * 2 + kh;
-        if (ks + 1 < n_k32) {
-            q4k_fitq_v70_prefetch_tile(code, tb, base, d_off_str, K, n_kt, my_raw_r0, kt_nxt, rr, r0, r1, r2, r3);
-            if (x_base != nullptr && (k_nxt + col8) < K) {
-                xv_n = *reinterpret_cast<const uint2 *>(x_base + (k_nxt >> 2));
-            }
-        }
-
-        Q4_UNROLL for (int kc = 0; kc < 4; ++kc) {
-            const uint4 a0 = *reinterpret_cast<const uint4 *>(ws_cur + q4k_fitq_v70_swz32(wm + 0 + a_row_off, kc));
-            const uint4 b0 = *reinterpret_cast<const uint4 *>(xh_cur + q4k_fitq_v70_swz32(wn + 0 + b_row_off, kc));
-            q4k_fitq_v70_mma884(c[0][0][0], c[0][0][1], c[0][0][2], c[0][0][3], c[0][0][4], c[0][0][5], c[0][0][6], c[0][0][7], a0.x, a0.y, b0.x, b0.y);
-            q4k_fitq_v70_mma884(c[0][0][0], c[0][0][1], c[0][0][2], c[0][0][3], c[0][0][4], c[0][0][5], c[0][0][6], c[0][0][7], a0.z, a0.w, b0.z, b0.w);
-            if (!narrow) {
-                const uint4 a1 = *reinterpret_cast<const uint4 *>(ws_cur + q4k_fitq_v70_swz32(wm + 16 + a_row_off, kc));
-                q4k_fitq_v70_mma884(c[1][0][0], c[1][0][1], c[1][0][2], c[1][0][3], c[1][0][4], c[1][0][5], c[1][0][6], c[1][0][7], a1.x, a1.y, b0.x, b0.y);
-                q4k_fitq_v70_mma884(c[1][0][0], c[1][0][1], c[1][0][2], c[1][0][3], c[1][0][4], c[1][0][5], c[1][0][6], c[1][0][7], a1.z, a1.w, b0.z, b0.w);
-                if (col1_on) {
-                    const uint4 b1 = *reinterpret_cast<const uint4 *>(xh_cur + q4k_fitq_v70_swz32(wn + 16 + b_row_off, kc));
-                    q4k_fitq_v70_mma884(c[0][1][0], c[0][1][1], c[0][1][2], c[0][1][3], c[0][1][4], c[0][1][5], c[0][1][6], c[0][1][7], a0.x, a0.y, b1.x, b1.y);
-                    q4k_fitq_v70_mma884(c[1][1][0], c[1][1][1], c[1][1][2], c[1][1][3], c[1][1][4], c[1][1][5], c[1][1][6], c[1][1][7], a1.x, a1.y, b1.x, b1.y);
-                    q4k_fitq_v70_mma884(c[0][1][0], c[0][1][1], c[0][1][2], c[0][1][3], c[0][1][4], c[0][1][5], c[0][1][6], c[0][1][7], a0.z, a0.w, b1.z, b1.w);
-                    q4k_fitq_v70_mma884(c[1][1][0], c[1][1][1], c[1][1][2], c[1][1][3], c[1][1][4], c[1][1][5], c[1][1][6], c[1][1][7], a1.z, a1.w, b1.z, b1.w);
-                }
-            } else if (col1_on) {
-                const uint4 b1 = *reinterpret_cast<const uint4 *>(xh_cur + q4k_fitq_v70_swz32(16 + b_row_off, kc));
-                q4k_fitq_v70_mma884(c[0][1][0], c[0][1][1], c[0][1][2], c[0][1][3], c[0][1][4], c[0][1][5], c[0][1][6], c[0][1][7], a0.x, a0.y, b1.x, b1.y);
-                q4k_fitq_v70_mma884(c[0][1][0], c[0][1][1], c[0][1][2], c[0][1][3], c[0][1][4], c[0][1][5], c[0][1][6], c[0][1][7], a0.z, a0.w, b1.z, b1.w);
-            }
-        }
-
-        if constexpr (FOLD) {
-            if (((ks + 1) & 31) == 0 || ks + 1 == n_k32) {
-                Q4_UNROLL for (int i = 0; i < 2; ++i) {
-                    Q4_UNROLL for (int j = 0; j < 2; ++j) {
-                        Q4_UNROLL for (int e = 0; e < 8; ++e) {
-                            acc[i][j][e] += __float2int_rn(c[i][j][e]);
-                            c[i][j][e] = 0.0f;
-                        }
-                    }
-                }
-            }
-        }
-
-        if (ks + 1 < n_k32) {
-            decode_stage(nxt, kt_nxt, k_nxt, r0, r1, r2, r3, xv_n);
-            q4_sync(it);
-        }
-    }
+    q4k_fitq_tc_v70_bn64_kloop<FOLD, CODE>(it, K, n_kt, n_k32, code, tb, base, d_off_str, my_raw_r0, x_base, tok,
+                                           col8, wid, rr, kh, wm, wn, a_row_off, b_row_off, narrow, col1_on, ws_lds,
+                                           xh_lds, c, acc);
     q4_sync(it);
 
     // One-pass int32 epilogue: c_lds[64][128] = 32 KiB (statically unrolled so c/acc stay 100% in registers!)
@@ -990,7 +1210,17 @@ Q4_DEV void q4k_fitq_tc_v70_bn64_impl(const q4_item & it, unsigned char * lds, c
     }
     q4_sync(it);
 
-    const int32_t          ep_strip_raw_r0 = strip_raw_r0(lane >> 2);
+    int32_t ep_strip_raw_r0 = -1;
+    {
+        const int32_t lr = log_m0 + (lane >> 2) * 16;
+        if (lr < N) {
+            const int32_t         d_rb = dp->row_block;
+            const int32_t * const rmap = dp->rows_map;
+            const int32_t         lb   = (d_rb > 0) ? (lr / d_rb) : 0;
+            const int32_t         rb   = (rmap != nullptr) ? rmap[lb] : lb;
+            ep_strip_raw_r0            = (d_rb > 0) ? (rb * d_rb + (lr - lb * d_rb)) : lr;
+        }
+    }
     const uint16_t * const s_row_ptr       = reinterpret_cast<const uint16_t *>(base + dp->off_s_row);
     const int32_t          rr_in_st  = (lane & 3) << 2;
     const int32_t          r_base    = lane << 2;
@@ -1057,7 +1287,6 @@ Q4_DEV void q4k_fitq_tc_v70_bn64_impl(const q4_item & it, unsigned char * lds, c
 }
 
 // Standalone Volta weight pre-dequantizer: decodes compressed FITQ lattice weights ONCE into logical-row-order
-// exact integer FP16 [n_rows][K] ([-128..127]) so BM=128 x BN=128 HMMA.884 reuses decoded weights across all N-tiles
 // with zero decode ALU inside the inner GEMM loop. Grid: (ceil(n_rows/128), K/32, 1), NT=256 (0 SMEM, 0 barriers).
 template <int NT>
 Q4_DEV void q4k_fitq_v70_deq_w_f16_impl(const q4_item & it, const q4a_fitq_v70_deq_w & a) {

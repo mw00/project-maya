@@ -165,10 +165,29 @@ struct builder {
                     e.expert_bytes = max_sb;
                 }
             }
+            uint8_t code_mask = 0u;
+            int64_t code_cnt[8] = {};
+            for (int64_t s = 0; s < expected_slices; ++s) {
+                const int8_t c = e.host_fitq[(size_t) s].code;
+                if (c >= -1 && c <= 6) {
+                    code_mask |= (uint8_t) (1u << (c + 1));
+                    code_cnt[c + 1] += 1;
+                }
+            }
+            int8_t  dom_code = -2;
+            int64_t dom_cnt  = 0;
+            for (int c = -1; c <= 6; ++c) {
+                if (code_cnt[c + 1] > dom_cnt) {
+                    dom_cnt  = code_cnt[c + 1];
+                    dom_code = (int8_t) c;
+                }
+            }
             w.fitq           = e.host_fitq;
             w.fitq_rot_in    = e.host_fitq[0].rot_in;
             w.fitq_rot_out   = e.host_fitq[0].rot_out;
             w.fitq_shared_in = e.host_fitq[0].shared_in;
+            w.fitq_code_mask = code_mask;
+            w.fitq_dom_code  = dom_code;
             return w;
         }
         check_host(t);

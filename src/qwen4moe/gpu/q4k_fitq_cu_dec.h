@@ -14,6 +14,7 @@
 #include "q4_gpu.h"
 #include "q4k_fitq_canon.h"
 #include "q4k_fitq_dp4a.h"
+#include "q4k_fitq_rot_a8.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -36,11 +37,21 @@ struct q4a_fitq_cu_dec {
     int32_t         ks        = 1;
     int32_t         mode      = 0;  // 0 = dense, 1 = per-slot MoE
     int32_t         shared_x  = 0;  // mode 1: 1 when experts share one rotated input per token
+    const float *   x_in      = nullptr;  // mode 1 fused rot_a8 input (mode 0 reads mm.x)
+    int32_t         ldx_in    = 0;        // mode 1 fused rot_a8 input stride
+    int32_t         k0_in     = 0;        // mode 1 fused rot_a8: 0 = row t, >0 = row t * k0_in + j
 };
 
 constexpr int q4k_fitq_cu_slab_nt = 256;  // 8 warps = 8 strips x (16 rows x 2 K-halves)
 
-Q4_HD size_t q4k_fitq_cu_slab_lds(int32_t tc) {
+Q4_HD size_t q4k_fitq_cu_slab_lds(int32_t tc, int32_t rot_k = 0) {
+    if (rot_k > 0) {
+        const size_t xq_b   = q4k_fitq_align16((size_t) (rot_k >> 2) * sizeof(int32_t));
+        const size_t rot_b  = q4k_fitq_align16((size_t) rot_k * sizeof(float)) + 64u;
+        const size_t dot_b  = (size_t) tc * 128u * sizeof(int32_t);
+        const size_t work_b = rot_b > dot_b ? rot_b : dot_b;
+        return xq_b + 16u + work_b;
+    }
     // s_dot[tc][128] int32 + 16B flag (at most 4112 B for tc=8)
     return q4k_fitq_align16((size_t) tc * 128u * sizeof(int32_t)) + 16u;
 }
@@ -182,14 +193,147 @@ static __device__ __forceinline__ void q4k_fitq_cu_slab_kloop(
     }
 }
 
+// Zero-bank-conflict, 256-thread (8-warp) in-CTA FWHT + A8 quantize prologue for ROT_K == 512.
+// Bit-identical Sylvester butterfly order to q4k_fitq_rot_a8_one / q4k_fitq_rot_a8_fast_k_one; 3 barriers total
+// (final barrier makes s_xq visible for the K-loop; s_xs/s_xsum are read only after the K-loop's barrier).
+template <int ROT_K>
+static __device__ __forceinline__ void q4k_fitq_cu_rot_a8_256(
+    const q4_item & it, float * s_rot, float * red_f, const float * x_row, int32_t * s_xq, float * s_xs,
+    int32_t * s_xsum, const q4_fitq_slice_desc & d) {
+    static_assert(ROT_K == 512, "q4k_fitq_cu_rot_a8_256: ROT_K must be 512");
+    const int  tid   = it.tid();
+    const int  wid   = tid >> 5;
+    const int  lane  = tid & 31;
+    int32_t *  red_i = reinterpret_cast<int32_t *>(red_f + 8);
+
+    if constexpr (ROT_K == 512) {
+        const int      base = tid << 1;
+        const uint32_t sw   = (d.in_signs != nullptr) ? d.in_signs[base >> 5] : 0u;
+        const int      sb   = base & 31;
+        float          v0, v1;
+        if (d.in_perm == nullptr) {
+            if ((((uintptr_t) x_row) & 7u) == 0u) {
+                const float2 f2 = *reinterpret_cast<const float2 *>(x_row + base);
+                v0              = f2.x;
+                v1              = f2.y;
+            } else {
+                v0 = x_row[base + 0];
+                v1 = x_row[base + 1];
+            }
+        } else {
+            v0 = x_row[d.in_perm[base + 0]];
+            v1 = x_row[d.in_perm[base + 1]];
+        }
+        if ((sw >> (sb + 0)) & 1u) v0 = -v0;
+        if ((sw >> (sb + 1)) & 1u) v1 = -v1;
+
+        {
+            const float t0 = v0 + v1;
+            const float t1 = v0 - v1;
+            v0             = t0;
+            v1             = t1;
+        }
+        Q4_UNROLL for (int st = 1; st <= 16; st <<= 1) {
+            const bool  hi = (lane & st) != 0;
+            const float o0 = q4_shfl_xor(it, v0, st);
+            const float o1 = q4_shfl_xor(it, v1, st);
+            v0             = hi ? (o0 - v0) : (v0 + o0);
+            v1             = hi ? (o1 - v1) : (v1 + o1);
+        }
+        const int w_off                             = wid << 6;
+        s_rot[w_off + 0 + (lane ^ (wid << 2))]      = v0;
+        s_rot[w_off + 32 + (lane ^ (wid << 2) ^ 16)] = v1;
+        q4_sync(it);
+
+        const int pos       = tid >> 2;
+        const int side      = tid & 3;
+        const int orig_lane = pos >> 1;
+        const int orig_k    = pos & 1;
+        const int rd0       = (orig_k << 5) + (orig_lane ^ (side << 2) ^ (orig_k << 4));
+        const int rd1       = (orig_k << 5) + (orig_lane ^ ((side + 4) << 2) ^ (orig_k << 4));
+        float     u0        = s_rot[(side << 6) + rd0];
+        float     u1        = s_rot[((side + 4) << 6) + rd1];
+        {
+            const float a0 = q4_shfl_xor(it, u0, 1);
+            const float a1 = q4_shfl_xor(it, u1, 1);
+            u0             = (side & 1) ? (a0 - u0) : (u0 + a0);
+            u1             = (side & 1) ? (a1 - u1) : (u1 + a1);
+            const float b0 = q4_shfl_xor(it, u0, 2);
+            const float b1 = q4_shfl_xor(it, u1, 2);
+            u0             = (side & 2) ? (b0 - u0) : (u0 + b0);
+            u1             = (side & 2) ? (b1 - u1) : (u1 + b1);
+            const float t0 = u0 + u1;
+            const float t1 = u0 - u1;
+            u0             = t0;
+            u1             = t1;
+        }
+        const float inv_sqrt = q4k_fitq_inv_sqrt_pow2(512);
+        u0 *= inv_sqrt;
+        u1 *= inv_sqrt;
+        const float wmx = q4_warp_max(it, q4_max(q4_fabsf(u0), q4_fabsf(u1)));
+        if (lane == 0) {
+            red_f[wid] = wmx;
+        }
+        q4_sync(it);
+        float amax = 0.0f;
+        Q4_UNROLL for (int w = 0; w < 8; ++w) {
+            amax = q4_max(amax, red_f[w]);
+        }
+        const float scale = amax > 0.0f ? (amax * (1.0f / 127.0f)) : 0.0f;
+        const float inv_s = amax > 0.0f ? (127.0f / amax) : 0.0f;
+
+        const int32_t  q0     = q4k_fitq_clamp_i8(u0 * inv_s);
+        const int32_t  q1     = q4k_fitq_clamp_i8(u1 * inv_s);
+        const bool     q_lead = (pos & 3) == 0;
+        const int      q_col  = pos >> 2;
+        {
+            const uint32_t b0  = (uint32_t) (uint8_t) (int8_t) q0;
+            const uint32_t b1  = (uint32_t) q4_shfl_xor(it, (int) b0, 4);
+            const uint32_t p16 = b0 | (b1 << 8);
+            const uint32_t p32 = p16 | ((uint32_t) q4_shfl_xor(it, (int) p16, 8) << 16);
+            if (q_lead) {
+                s_xq[(side << 4) + q_col] = (int32_t) p32;
+            }
+        }
+        {
+            const uint32_t b0  = (uint32_t) (uint8_t) (int8_t) q1;
+            const uint32_t b1  = (uint32_t) q4_shfl_xor(it, (int) b0, 4);
+            const uint32_t p16 = b0 | (b1 << 8);
+            const uint32_t p32 = p16 | ((uint32_t) q4_shfl_xor(it, (int) p16, 8) << 16);
+            if (q_lead) {
+                s_xq[((side + 4) << 4) + q_col] = (int32_t) p32;
+            }
+        }
+        int32_t wsum = q0 + q1;
+        Q4_UNROLL for (int off = 16; off > 0; off >>= 1) {
+            wsum += q4_shfl_xor(it, wsum, off);
+        }
+        if (lane == 0) {
+            red_i[wid] = wsum;
+        }
+        q4_sync(it);
+        if (tid == 0) {
+            int32_t total = 0;
+            Q4_UNROLL for (int w = 0; w < 8; ++w) {
+                total += red_i[w];
+            }
+            s_xs[0]   = scale;
+            s_xsum[0] = total;
+        }
+    }
+}
+
 #endif  // CUDA >= 700
 
 // Grid:
 //   mode 0 (dense):  (N/128, ks, ceil(t_count / TC))
 //   mode 1 (MoE):    (N/128, ks, t_count * k_il)   [TC == 1]
-template <int NT, int TC>
+// Optional fused in-CTA rot_a8 when ROT_K == 512 (TC == 1, bit-identical to q4k_fitq_rot_a8).
+template <int NT, int TC, int ROT_K = 0>
 Q4_DEV void q4k_fitq_cu_slab128(const q4_item & it, unsigned char * lds, const q4a_fitq_cu_dec & a) {
     static_assert(NT == 256, "q4k_fitq_cu_slab128: requires NT == 256");
+    static_assert(ROT_K == 0 || (TC == 1 && ROT_K == 512),
+                  "q4k_fitq_cu_slab128: fused ROT_K requires TC == 1 and ROT_K == 512");
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     const int32_t slab = it.bx();
     const int32_t ks_i = it.by();
@@ -244,6 +388,35 @@ Q4_DEV void q4k_fitq_cu_slab128(const q4_item & it, unsigned char * lds, const q
         return;
     }
 
+    const int32_t * xq_ptr    = a.xq;
+    int32_t         x_row_eff = x_row0;
+
+    if constexpr (ROT_K > 0) {
+        const size_t    xq_off = q4k_fitq_align16((size_t) (ROT_K >> 2) * sizeof(int32_t));
+        int32_t * const s_xq   = reinterpret_cast<int32_t *>(lds);
+        float * const   s_xs   = reinterpret_cast<float *>(lds + xq_off);
+        int32_t * const s_xsum = reinterpret_cast<int32_t *>(lds + xq_off + 4u);
+        unsigned char * s_work = lds + xq_off + 16u;
+
+        const float * x_row = nullptr;
+        if (a.mode == 0) {
+            const int32_t src_idx = (a.mm.cols != nullptr) ? a.mm.cols[a.t_off] : a.t_off;
+            x_row                 = a.mm.x + (int64_t) src_idx * a.mm.ldx;
+        } else {
+            const int32_t lt = z_i / a.k_il;
+            const int32_t j  = z_i - lt * a.k_il;
+            const int32_t t  = a.t_off + lt;
+            const int32_t xr = a.k0_in > 0 ? (t * a.k0_in + j) : t;
+            x_row            = a.x_in + (int64_t) xr * a.ldx_in;
+        }
+        const q4_fitq_slice_desc d_rot = *dp;
+        float * const            s_rot = reinterpret_cast<float *>(s_work);
+        float * const            red_f = reinterpret_cast<float *>(s_work + q4k_fitq_align16((size_t) ROT_K * sizeof(float)));
+        q4k_fitq_cu_rot_a8_256<ROT_K>(it, s_rot, red_f, x_row, s_xq, s_xs, s_xsum, d_rot);
+        xq_ptr    = s_xq;
+        x_row_eff = 0;
+    }
+
     const int32_t          log_m0     = slab * 128;
     const int32_t          d_code     = dp->code;
     const int32_t          d_rot_out  = dp->rot_out;
@@ -276,7 +449,7 @@ Q4_DEV void q4k_fitq_cu_slab128(const q4_item & it, unsigned char * lds, const q
                 const int32_t w3 = (int32_t) (qv.w ^ 0x80808080u);
                 Q4_UNROLL for (int t = 0; t < TC; ++t) {
                     if (t < tn) {
-                        const int4 xv = *reinterpret_cast<const int4 *>(a.xq + (int64_t) (x_row0 + t) * k4 + (k >> 2));
+                        const int4 xv = *reinterpret_cast<const int4 *>(xq_ptr + (int64_t) (x_row_eff + t) * k4 + (k >> 2));
                         pacc[t]       = __dp4a(w0, xv.x, pacc[t]);
                         pacc[t]       = __dp4a(w1, xv.y, pacc[t]);
                         pacc[t]       = __dp4a(w2, xv.z, pacc[t]);
@@ -293,7 +466,13 @@ Q4_DEV void q4k_fitq_cu_slab128(const q4_item & it, unsigned char * lds, const q
                 const float sr = q4_f16_to_f32(s_row_ptr[raw_r]);
                 Q4_UNROLL for (int t = 0; t < TC; ++t) {
                     if (t < tn) {
-                        const float val = (float) pacc[t] * (a.x_scale[x_row0 + t] * sr);
+                        float xs_p;
+                        if constexpr (ROT_K > 0) {
+                            xs_p = *reinterpret_cast<const float *>(lds + q4k_fitq_align16((size_t) (ROT_K >> 2) * sizeof(int32_t)));
+                        } else {
+                            xs_p = a.x_scale[x_row0 + t];
+                        }
+                        const float val  = (float) pacc[t] * (xs_p * sr);
                         q4k_fitq_store_epi(a.mm, row, out_col0 + t, val);
                     }
                 }
@@ -317,14 +496,14 @@ Q4_DEV void q4k_fitq_cu_slab128(const q4_item & it, unsigned char * lds, const q
     }
 
     switch (d_code) {
-        case -1: q4k_fitq_cu_slab_kloop<TC, -1>(it, base, d_off_str, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, a.xq, x_row0, tn, acc); break;
-        case 0:  q4k_fitq_cu_slab_kloop<TC, 0>(it, base, d_off_str, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, a.xq, x_row0, tn, acc); break;
-        case 1:  q4k_fitq_cu_slab_kloop<TC, 1>(it, base, d_off_str, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, a.xq, x_row0, tn, acc); break;
-        case 2:  q4k_fitq_cu_slab_kloop<TC, 2>(it, base, d_off_str, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, a.xq, x_row0, tn, acc); break;
-        case 3:  q4k_fitq_cu_slab_kloop<TC, 3>(it, base, d_off_str, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, a.xq, x_row0, tn, acc); break;
-        case 4:  q4k_fitq_cu_slab_kloop<TC, 4>(it, base, d_off_str, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, a.xq, x_row0, tn, acc); break;
-        case 5:  q4k_fitq_cu_slab_kloop<TC, 5>(it, base, d_off_str, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, a.xq, x_row0, tn, acc); break;
-        default: q4k_fitq_cu_slab_kloop<TC, 6>(it, base, d_off_str, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, a.xq, x_row0, tn, acc); break;
+        case -1: q4k_fitq_cu_slab_kloop<TC, -1>(it, base, d_off_str, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, xq_ptr, x_row_eff, tn, acc); break;
+        case 0:  q4k_fitq_cu_slab_kloop<TC, 0>(it, base, d_off_str, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, xq_ptr, x_row_eff, tn, acc); break;
+        case 1:  q4k_fitq_cu_slab_kloop<TC, 1>(it, base, d_off_str, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, xq_ptr, x_row_eff, tn, acc); break;
+        case 2:  q4k_fitq_cu_slab_kloop<TC, 2>(it, base, d_off_str, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, xq_ptr, x_row_eff, tn, acc); break;
+        case 3:  q4k_fitq_cu_slab_kloop<TC, 3>(it, base, d_off_str, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, xq_ptr, x_row_eff, tn, acc); break;
+        case 4:  q4k_fitq_cu_slab_kloop<TC, 4>(it, base, d_off_str, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, xq_ptr, x_row_eff, tn, acc); break;
+        case 5:  q4k_fitq_cu_slab_kloop<TC, 5>(it, base, d_off_str, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, xq_ptr, x_row_eff, tn, acc); break;
+        default: q4k_fitq_cu_slab_kloop<TC, 6>(it, base, d_off_str, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, xq_ptr, x_row_eff, tn, acc); break;
     }
 
     // Combine kh=0 and kh=1 via 1 warp shuffle (0 barriers!)
@@ -332,11 +511,19 @@ Q4_DEV void q4k_fitq_cu_slab128(const q4_item & it, unsigned char * lds, const q
         acc[t] += q4_shfl_xor(it, acc[t], 16);
     }
 
-    int32_t * const  s_dot  = reinterpret_cast<int32_t *>(lds);
-    uint32_t * const s_last = reinterpret_cast<uint32_t *>(lds + q4k_fitq_align16((size_t) TC * 128u * sizeof(int32_t)));
-    const int32_t    n_slabs   = N >> 7;
-    const int32_t    slab_slot = z_i * n_slabs + slab;
-    int32_t *        src_dots  = s_dot;
+    int32_t *  s_dot  = nullptr;
+    uint32_t * s_last = nullptr;
+    if constexpr (ROT_K > 0) {
+        const size_t xq_off = q4k_fitq_align16((size_t) (ROT_K >> 2) * sizeof(int32_t));
+        s_last              = reinterpret_cast<uint32_t *>(lds + xq_off + 8u);
+        s_dot               = reinterpret_cast<int32_t *>(lds + xq_off + 16u);
+    } else {
+        s_dot  = reinterpret_cast<int32_t *>(lds);
+        s_last = reinterpret_cast<uint32_t *>(lds + q4k_fitq_align16((size_t) TC * 128u * sizeof(int32_t)));
+    }
+    const int32_t n_slabs   = N >> 7;
+    const int32_t slab_slot = z_i * n_slabs + slab;
+    int32_t *     src_dots  = s_dot;
 
     if (a.ks == 1) {
         if (kh == 0) {
@@ -407,8 +594,15 @@ Q4_DEV void q4k_fitq_cu_slab128(const q4_item & it, unsigned char * lds, const q
     const bool  is_plain  = (d_code < 0);
     const float centre_s8 = (is_plain ? 128.0f : ((float) dp->centre256 * (1.0f / 256.0f))) - 128.0f;
     const float unit      = is_plain ? 1.0f : dp->unit;
-    const float xs        = a.x_scale[x_row0 + wid];
-    const float xsum_f    = (float) a.x_sum[x_row0 + wid];
+    float xs, xsum_f;
+    if constexpr (ROT_K > 0) {
+        const size_t xq_off = q4k_fitq_align16((size_t) (ROT_K >> 2) * sizeof(int32_t));
+        xs                  = *reinterpret_cast<const float *>(lds + xq_off);
+        xsum_f              = (float) (*reinterpret_cast<const int32_t *>(lds + xq_off + 4u));
+    } else {
+        xs     = a.x_scale[x_row0 + wid];
+        xsum_f = (float) a.x_sum[x_row0 + wid];
+    }
     const float us        = unit * xs;
     const float bias      = centre_s8 * xsum_f;
 

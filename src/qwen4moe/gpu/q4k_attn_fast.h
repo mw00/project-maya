@@ -540,11 +540,11 @@ void q4g_qsa_pool_fast(q4g_stream_t s, const q4a_qsa_pool & a, int pools_cap);
 // logits/lane, top-k selected directly on logits, expf evaluated only on the k0 picks.
 template <int NT>
 Q4_DEV void q4k_router_v2(const q4_item & it, const q4a_router & a) {
-    static_assert(NT == 256, "q4k_router_v2: NT is 256");
+    static_assert(NT == 32 || NT == 256, "q4k_router_v2: NT is 32 or 256");
     const int  tid    = it.tid();
     const int  g32    = tid >> 5;
     const int  lane32 = tid & 31;
-    const int  t      = it.bx() * 8 + g32;
+    const int  t      = it.bx() * (NT / 32) + g32;
     const bool live   = t < a.T;
     const int  k_il   = a.k_il > 0 ? a.k_il : a.k0;
     const int  ld     = a.ld > 0 ? a.ld : a.ne;
@@ -604,14 +604,13 @@ Q4_DEV void q4k_router_v2(const q4_item & it, const q4a_router & a) {
         if (j == 0) {
             max_l = best.v;
         }
-        const int bi = best.i;
-        if (bi < 128) {
-            if ((bi >> 2) == lane32) {
-                lv[bi & 3] = q4_neg_inf();
-            }
-        } else {
-            if (((bi - 128) >> 2) == lane32) {
-                lv[4 + (bi & 3)] = q4_neg_inf();
+        const int bi  = best.i;
+        const int hit = (bi < 128) ? (((bi >> 2) == lane32) ? (bi & 3) : -1)
+                                   : ((((bi - 128) >> 2) == lane32) ? (4 + (bi & 3)) : -1);
+        Q4_UNROLL
+        for (int k = 0; k < 8; ++k) {
+            if (k == hit) {
+                lv[k] = q4_neg_inf();
             }
         }
         if (lane32 == j) {
@@ -633,6 +632,118 @@ Q4_DEV void q4k_router_v2(const q4_item & it, const q4a_router & a) {
     }
     if (live && lane32 == 0) {
         a.sg[t] = q4x_sigmoid(a.sg_logit[t]);
+    }
+}
+
+// Fast 1-token-per-CTA 256-thread bitonic top-8 logit-select router for small T (T <= 8, ne == 256, k0 <= 8):
+// 8 warps sort 32 logits each in parallel -> 64 candidates in 512 B SMEM -> 2-warp bitonic merge -> 1-warp merge.
+// Mathematically bit-identical to q4k_router_v2 under the q4m_pick_better total order.
+Q4_DEV void q4k_router_v2_top8(const q4_item & it, unsigned char * lds, const q4a_router & a) {
+    const int t = it.bx();
+    if (t >= a.T) {
+        return;
+    }
+    const int       tid  = it.tid();
+    const int       wid  = tid >> 5;
+    const int       lane = tid & 31;
+    const int       k_il = a.k_il > 0 ? a.k_il : a.k0;
+    const int       ld   = a.ld > 0 ? a.ld : a.ne;
+    float * const   sm_v = q4_lds_take<float>(lds, 64);
+    int32_t * const sm_i = q4_lds_take<int32_t>(lds, 64);
+
+    q4m_pick p;
+    p.v = a.logits[(int64_t) t * ld + tid];
+    p.i = tid;
+
+    auto bstep = [&](int stride, bool want_desc) {
+        q4m_pick o;
+        o.v = q4_shfl_xor(it, p.v, stride);
+        o.i = q4_shfl_xor(it, p.i, stride);
+        // Branchless strict total order identical to q4m_pick_better(p, o).
+        const bool o_better = (o.v > p.v) | ((!(o.v < p.v)) & (o.i < p.i));
+        const bool take_hi  = (((lane & stride) == 0) == want_desc);
+        const bool do_swap  = (o_better == take_hi);
+        p.v                 = do_swap ? o.v : p.v;
+        p.i                 = do_swap ? o.i : p.i;
+    };
+
+    // Stage 1: 8 warps bitonic-sort 32 elements each in descending q4m_pick_better order (15 steps)
+    bstep(1, (lane & 2) == 0);
+    bstep(2, (lane & 4) == 0);
+    bstep(1, (lane & 4) == 0);
+    bstep(4, (lane & 8) == 0);
+    bstep(2, (lane & 8) == 0);
+    bstep(1, (lane & 8) == 0);
+    bstep(8, (lane & 16) == 0);
+    bstep(4, (lane & 16) == 0);
+    bstep(2, (lane & 16) == 0);
+    bstep(1, (lane & 16) == 0);
+    bstep(16, true);
+    bstep(8, true);
+    bstep(4, true);
+    bstep(2, true);
+    bstep(1, true);
+
+    if (lane < 8) {
+        const int dst = wid * 8 + ((wid & 1) ? (7 - lane) : lane);
+        sm_v[dst]     = p.v;
+        sm_i[dst]     = p.i;
+    }
+    q4_sync(it);
+
+    // Stage 2: 2 warps merge 32 candidates each (pairs of [desc 8, asc 8] are already 16-bitonic -> 9 steps)
+    if (wid < 2) {
+        const int src = wid * 32 + lane;
+        p.v           = sm_v[src];
+        p.i           = sm_i[src];
+        const bool d16 = (lane & 16) == 0;
+        bstep(8, d16);
+        bstep(4, d16);
+        bstep(2, d16);
+        bstep(1, d16);
+        bstep(16, true);
+        bstep(8, true);
+        bstep(4, true);
+        bstep(2, true);
+        bstep(1, true);
+        if (lane < 8) {
+            const int dst = (wid == 0) ? lane : (32 + (7 - lane));
+            sm_v[dst]     = p.v;
+            sm_i[dst]     = p.i;
+        }
+    }
+    q4_sync(it);
+
+    // Stage 3: warp 0 merges 16 candidates ([desc 8, asc 8] -> 4 steps) and writes weights
+    if (wid == 0) {
+        if (lane < 16) {
+            const int src = (lane < 8) ? lane : (32 + (lane - 8));
+            p.v           = sm_v[src];
+            p.i           = sm_i[src];
+        } else {
+            p.v = q4_neg_inf();
+            p.i = 256 + lane;
+        }
+        bstep(8, true);
+        bstep(4, true);
+        bstep(2, true);
+        bstep(1, true);
+
+        const float max_l  = q4_shfl(it, p.v, 0);
+        const float my_w   = (lane < a.k0) ? q4x_expf(p.v - max_l) : 0.0f;
+        const float wsum   = q4_sum16(it, lane < 16 ? my_w : 0.0f);
+        const float wclamp = q4_max(wsum, q4m_weight_sum_floor);
+
+        if (lane < a.k0) {
+            a.wts[(int64_t) t * a.k0 + lane] = my_w / wclamp;
+            a.sel[(int64_t) t * a.k0 + lane] = p.i;
+        }
+        if (a.counts != nullptr && lane < k_il && lane < a.k0) {
+            q4_atomic_add(&a.counts[p.i], 1);
+        }
+        if (lane == 0) {
+            a.sg[t] = q4x_sigmoid(a.sg_logit[t]);
+        }
     }
 }
 
