@@ -54,7 +54,12 @@
 #include <utility>
 #include <vector>
 
-#include <ucontext.h>  // the fibers (POSIX)
+#if defined(__x86_64__) && (defined(__linux__) || defined(__APPLE__)) && !defined(Q4_EMU_USE_UCONTEXT)
+#    define Q4_EMU_FAST_FIBERS 1
+#else
+#    define Q4_EMU_FAST_FIBERS 0
+#    include <ucontext.h>  // the fibers (POSIX)
+#endif
 
 #if !defined(Q4_EMU_WARP)
 #    define Q4_EMU_WARP 32
@@ -160,8 +165,36 @@ struct block_engine {
     std::string               message;
     unsigned                  end_arrived = 0;  // threads mode: the end-of-block rendezvous
     uint64_t                  block_seq   = 0;
+#if Q4_EMU_FAST_FIBERS
+    void *                    sched_sp = nullptr;  // fibers mode: scheduler and per-thread stacks (zero-syscall switch)
+    std::vector<void *>       fsp;
+    std::vector<char>         finished;
+
+    static __attribute__((noinline, naked)) void swap_ctx(void ** from_sp, void * to_sp) {
+        (void) from_sp;
+        (void) to_sp;
+        __asm__ volatile(
+            "pushq %rbp\n\t"
+            "pushq %rbx\n\t"
+            "pushq %r12\n\t"
+            "pushq %r13\n\t"
+            "pushq %r14\n\t"
+            "pushq %r15\n\t"
+            "movq  %rsp, (%rdi)\n\t"
+            "movq  %rsi, %rsp\n\t"
+            "popq  %r15\n\t"
+            "popq  %r14\n\t"
+            "popq  %r13\n\t"
+            "popq  %r12\n\t"
+            "popq  %rbx\n\t"
+            "popq  %rbp\n\t"
+            "ret\n\t");
+    }
+#else
     ucontext_t                sched{};          // fibers mode: the scheduler, and one context per thread
     std::vector<ucontext_t>   fctx;
+    std::vector<char>         finished;
+#endif
     unsigned                  current = 0;
 
     // the engine lock: the mutex in threads mode, nothing in fibers mode
@@ -181,7 +214,11 @@ struct block_engine {
             return;
         }
         while (!done()) {
+#if Q4_EMU_FAST_FIBERS
+            swap_ctx(&fsp[current], sched_sp);  // back to the scheduler, which resumes us once we can go on
+#else
             swapcontext(&fctx[current], &sched);  // back to the scheduler, which resumes us once we can go on
+#endif
         }
     }
 
@@ -211,7 +248,12 @@ struct block_engine {
         where.assign(nt, nullptr);
         xbuf.assign(nt, 0);
         if (!threads) {
+#if Q4_EMU_FAST_FIBERS
+            fsp.resize(nt);
+#else
             fctx.resize(nt);
+#endif
+            finished.resize(nt);
         }
         reset_block();
     }
@@ -358,8 +400,50 @@ struct block_engine {
         } catch (const kernel_abort &) {
         }
         e.thread_done();
-    }  // returns to the scheduler through uc_link
+#if Q4_EMU_FAST_FIBERS
+        swap_ctx(&e.fsp[e.current], e.sched_sp);
+        __builtin_unreachable();
+#endif
+    }  // returns to the scheduler (through swap_ctx or uc_link)
 
+#if Q4_EMU_FAST_FIBERS
+    void run_block_fibers(std::vector<std::unique_ptr<char[]>> & stacks, size_t stack_size) {
+        for (unsigned t = 0; t < nt; ++t) {
+            uintptr_t  top = (reinterpret_cast<uintptr_t>(stacks[t].get()) + stack_size) & ~uintptr_t(15);
+            uint64_t * sp  = reinterpret_cast<uint64_t *>(top);
+            *--sp          = 0;  // SysV ABI: 16-byte aligned before call -> rsp % 16 == 8 at fiber_main entry
+            *--sp          = reinterpret_cast<uintptr_t>(&block_engine::fiber_main);
+            *--sp          = 0;  // rbp
+            *--sp          = 0;  // rbx
+            *--sp          = 0;  // r12
+            *--sp          = 0;  // r13
+            *--sp          = 0;  // r14
+            *--sp          = 0;  // r15
+            fsp[t]         = sp;
+        }
+        std::fill(finished.begin(), finished.end(), (char) 0);
+        unsigned n_fin = 0;
+        while (n_fin < nt) {
+            bool ran = false;
+            for (unsigned t = 0; t < nt; ++t) {
+                if (finished[t] || (state[t] != ST_RUN && !failed)) {
+                    continue;
+                }
+                current   = t;
+                threadIdx = uint3{t, 0, 0};
+                swap_ctx(&sched_sp, fsp[t]);
+                ran = true;
+                if (state[t] == ST_DONE) {
+                    finished[t] = 1;
+                    ++n_fin;
+                }
+            }
+            if (!ran && !failed) {
+                set_failed("deadlock: no thread can run");  // the waiting threads check this first; defensive
+            }
+        }
+    }
+#else
     // getcontext() "returns twice" for the compiler; here it never does (each context is re-entered through
     // makecontext's entry point, not through getcontext), so GCC's -Wclobbered is a false alarm
 #if defined(__GNUC__) && !defined(__clang__)
@@ -374,8 +458,8 @@ struct block_engine {
             fctx[t].uc_link          = &sched;
             makecontext(&fctx[t], &block_engine::fiber_main, 0);
         }
-        std::vector<char> finished(nt, 0);
-        unsigned          n_fin = 0;
+        std::fill(finished.begin(), finished.end(), (char) 0);
+        unsigned n_fin = 0;
         while (n_fin < nt) {
             bool ran = false;
             for (unsigned t = 0; t < nt; ++t) {
@@ -398,6 +482,7 @@ struct block_engine {
     }
 #if defined(__GNUC__) && !defined(__clang__)
 #    pragma GCC diagnostic pop
+#endif
 #endif
 };
 

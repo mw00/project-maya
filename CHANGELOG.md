@@ -4,6 +4,14 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.2.9 - 2026-12-09
+
+Hotfix for Intel Arc builds (fresh installs and updates since v1.2.5) and CUDA 12.0 builds of Qwen4-35B-A3B (`maya-qwen4moe`).
+
+### Fixes
+- **Intel Arc installs and updates build again:** a step of the Intel build named a source line that had moved, so the engine build stopped with "LINE_PATCH expects ... there", whichever model was chosen. New installs stopped at the engine build, and existing installs stopped at the first start after an update. The step now finds patched lines by their text where that is unambiguous, and a new check runs it on the whole tree on every change so a moved line is caught before merge.
+- **Qwen4-35B-A3B (`maya-qwen4moe`) builds with CUDA 12.0 (#1637):** nvcc 12.0, the CUDA that Ubuntu 24.04 ships, treated an unused-variable warning in the Qwen4 GPU kernels as an error, stopping the build. The shared-memory pointer is now marked `[[maybe_unused]]`, so the engine builds cleanly without `-diag-suppress=550`. The compiled GPU code is unchanged, with identical answers and speed on NVIDIA and AMD Radeon.
+
 ## v1.2.8 - 2026-12-08
 
 Qwen4-35B-A3B (`maya-qwen4moe`) gets faster decode on wider quants (such as `UD-IQ4_XS` and `UD-Q4_K_XL`) on NVIDIA and AMD Radeon, fixes Volta/Turing (`sm_70` / `sm_75`) drafting parity on long answers, adds unified hardware capability probing and multi-GPU fixes across NVIDIA, AMD and Intel, and introduces experimental large-GPU scaling (`MAYA_Q4_GPU_SCALE`, off by default).
