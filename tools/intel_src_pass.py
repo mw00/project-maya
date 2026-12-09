@@ -270,8 +270,10 @@ KEEP_AMD = {"src/kernels/cuda/glm_batch.cu": (1823, 2953), "src/kernels/cuda/glm
             "src/kernels/cuda/glm_fast.cu": (11, 37, 1463, 2331, 5350, 5366, 5386, 5419, 5439, 5467, 5477, 5506, 5527, 5556,
                                              6375, 6580, 6915, 6931, 7972, 8061, 8101, 8183, 8222, 8234)}
 # single lines Intel reads differently, in the copy only: (line, text the line must hold today, Intel's text).  A
-# directive or comment line is replaced whole (any line with a fourth entry), in any other line only the named text.  A source that moved stops the
-# pass.  For a host file whose AMD branch is AMD's API and whose other branch is PTX, and for a field of the device's
+# directive or comment line is replaced whole (any line with a fourth entry), in any other line only the named text.  A line
+# is found by its text where the entries name every line that holds it (patch_sites: then the number is a hint); a
+# text that is on other lines too needs the number, and a source that moved it stops the pass (tools/test_intel_src_pass.py
+# runs every Intel call of the pass, so that fails on the commit that moves it).  For a host file whose AMD branch is AMD's API and whose other branch is PTX, and for a field of the device's
 # properties that has no Intel answer.
 LINE_PATCH = {
     "src/hy4/hy4_kernels.cu": (   # (a kernel's own variables: device_globals, include/maya/sycl_compat/hy4/maya_hy4_sycl.h)
@@ -300,7 +302,7 @@ LINE_PATCH = {
     "src/hy4/hy4_model.cu": (   # (the PCI fields: no Intel answer; Linux's APU carve-out reading: a discrete card's is 0)
         (2161, "(double) gpu_own_free(pr.pciDomainID, pr.pciBusID, pr.pciDeviceID)", "0.0"),
         (6165, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
-        (11456, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
+        (11460, "(unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID", "0u, 0u"),
         # (the prompt route: its turns timed while the CPU lane's 4-bit copies are on trial too - no hold of 64 chunks
         #  of turns; and two windows settle where both put this PC's chunks clearly on one side of the break-even:
         #  include/maya/sycl_compat/hy4/maya_hy4_sycl.h, route_clear)
@@ -413,12 +415,35 @@ KEEP_AMD.update({"src/hy4/hy4_kernels.cu": (1287, 3509), "src/hy4/hy4_model.cu":
                  "src/hy4/hy4_vision.cu": (425,), "src/ds4/ds4_iq.cu": (512, 530, 2167, 2513)})
 
 
+def patch_sites(lines: list, name: str) -> dict:
+    """The line each LINE_PATCH entry of `name` patches, found by its text: where every line of the file that holds
+    the text is named (once, or by several entries), those lines in order - wherever they are now, the entry's
+    number is a hint; where the text is on other lines too, the entry's own number, which must hold it."""
+    by_text = {}
+    for n, old, *_ in LINE_PATCH[name]:
+        by_text.setdefault(old, []).append(n)
+    site = {}
+    for old, hints in by_text.items():
+        occ = [i + 1 for i, cur in enumerate(lines) if old in cur]
+        if len(occ) == len(hints):
+            site.update({(h, old): n for h, n in zip(sorted(hints), occ)})
+            continue
+        for h in hints:
+            if not (0 < h <= len(lines) and old in lines[h - 1]):
+                raise ValueError(f"{name}:{h}: LINE_PATCH expects '{old}' there (the file holds it on lines "
+                                 f"{occ[:12]}, the table names {sorted(hints)}: a line moved - give its new number)")
+            site[(h, old)] = h
+    if len(set(site.values())) != len(site):
+        raise ValueError(f"{name}: two LINE_PATCH entries find the same line")
+    return site
+
+
 def line_patch(t: str, name: str) -> str:
     lines = t.split("\n")
+    site = patch_sites(lines, name)
     for n, old, new, *whole in LINE_PATCH[name]:
+        n = site[(n, old)]
         cur = lines[n - 1]
-        if old not in cur:
-            raise ValueError(f"{name}:{n}: LINE_PATCH expects '{old}' there")
         if whole or cur.lstrip().startswith(("#", "//")):
             lines[n - 1] = new + ("\r" if cur.endswith("\r") else "")
         else:
