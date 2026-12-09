@@ -158,8 +158,9 @@ struct q4w_options {
     bool                  expert_tables = false;  // every routed expert tensor in per-expert slots and a table, even
                                                   // with every expert resident (tests: the tables' path)
     // on a device that holds any expert outside VRAM, every routed expert tensor in slots and a table: experts are
-    // moved between VRAM and RAM as use shifts (q4_dev_tiers.h), and a layer wholly in VRAM must be able to give one up
-    bool                  expert_tables_partial = false;
+    // moved between VRAM and RAM as use shifts (q4_dev_tiers.h), and a layer wholly in VRAM must be able to give one
+    // up. false (a backend that does not place by use): only the tensors with an expert outside VRAM, as before
+    bool                  expert_tables_partial = true;
     bool                  dense8        = false;  // convert eligible raw 2-D BF16 dense tensors to T_I8G128 at load
     std::string           backend = "GPU";  // named when a type has no decoder (3.4): "tensor <name>: type <type> is
                                             // not supported by the <backend> backend"
