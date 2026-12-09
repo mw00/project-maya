@@ -1486,11 +1486,37 @@ def run(root, map_rel=MAP_FILE, out_rel=OUT_FILE):
     return inv, rows, owner, findings, warnings, text
 
 
+QWEN4_DOC_SECTIONS = ("## 2. The rows", "## 5. maya-qwen4moe today", "## 6. Plan section 3A against the rows")
+
+
+def _doc_sections(text):
+    """Split PARITY.md by `## ` headings into {heading: section_text}."""
+    sections, head, buf = {}, None, []
+    for line in text.split("\n"):
+        if line.startswith("## "):
+            if head is not None:
+                sections[head] = "\n".join(buf)
+            head, buf = line, [line]
+        elif head is not None:
+            buf.append(line)
+    if head is not None:
+        sections[head] = "\n".join(buf)
+    return sections
+
+
+def _qwen4_doc_text(text):
+    secs = _doc_sections(text)
+    return "\n".join(secs.get(h, "") for h in QWEN4_DOC_SECTIONS)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="The parity inventory of maya-qwen4moe (plan 3C).")
     ap.add_argument("--root", default=os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
     ap.add_argument("--map", default=MAP_FILE, help="the map, relative to the root")
     ap.add_argument("--out", default=OUT_FILE, help="PARITY.md, relative to the root")
+    ap.add_argument("--qwen4-doc-only", action="store_true",
+                    help="check only the Qwen4-owned sections of PARITY.md (2, 5, 6) so other engines' claimed "
+                         "settings/branches do not fail unrelated PRs")
     g = ap.add_mutually_exclusive_group()
     g.add_argument("--check", action="store_true", help="exit 1 on any finding")
     g.add_argument("--write", action="store_true", help="write PARITY.md")
@@ -1520,10 +1546,12 @@ def main(argv=None):
                 old = f.read()
         except OSError:
             old = None
-        if old != text:
+        old_cmp = _qwen4_doc_text(old) if (a.qwen4_doc_only and old is not None) else old
+        text_cmp = _qwen4_doc_text(text) if a.qwen4_doc_only else text
+        if old is None or old_cmp != text_cmp:
             msg = "%s is not what the tool writes: run python3 %s --write" % (a.out, TOOL)
             if old is not None:
-                diff = list(difflib.unified_diff(old.split("\n"), text.split("\n"), a.out + " (now)",
+                diff = list(difflib.unified_diff(old_cmp.split("\n"), text_cmp.split("\n"), a.out + " (now)",
                                                  a.out + " (written)", n=0, lineterm=""))
                 msg += " (%d lines differ; the first: %s)" % (
                     sum(1 for d in diff if d[:1] in "+-" and not d.startswith(("+++", "---"))),

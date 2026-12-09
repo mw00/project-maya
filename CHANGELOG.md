@@ -26,6 +26,14 @@ Maya's engine on Intel Arc Pro B60 cards: a SYCL backend, `--backend sycl`.
 - **Settings:** rows in [docs/SETTINGS.md](docs/SETTINGS.md) for the port's own (`MAYA_HOST_HELD`, `MAYA_ARENA_ALIAS_CHECK`, `MAYA_CHUNKED_FILL`, `MAYA_HOST_UNCACHED`, `MAYA_SPIN_MAX`, `MAYA_SYCL_MAX_ALLOC_MB`, and for a prompt: `MAYA_SYCL_MMQ_SIMD`, `MAYA_SYCL_MMQ_F16`, `MAYA_SYCL_ATTN_XMX`, `MAYA_SYCL_COPY_LANE`, `MAYA_SYCL_KDA_CHUNK`; and for a decode, `MAYA_SYCL_MV_Q6`, `MAYA_SYCL_MOE`, and on two cards `MAYA_GLM_SPEC_ENQUEUE_PAR`) and for `MAYA_GLM_PIN_PIECE_MB`, `MAYA_GLM_KDA_GRAPH` and `ONEAPI_DEVICE_SELECTOR` on this backend; `MAYA_GLM_PREFILL_BLAS` and `MAYA_GLM_PREFILL_BF16_TC` say what this backend does, `MAYA_GLM_RAM_HEADROOM_GB` what the `sycl` setup writes.
 - **Not yet:** EXL3's multi-token expert kernels and the tensor-core paths; and of the three targets the port was measured against (a prompt at 400 tokens/s, a decode at 20 on one B60 and at 45 on two) the prompt's is passed for 8K prompts on one B60 on PCIe x8 and missed on PCIe x4, where the card's link is the limit, and neither decode is reached (11.6 tokens/s on one B60 on PCIe x8, 15.4 to 17.8 on two with drafting, over five starts, 33.8 with an MI50 beside each).
 
+## v1.2.9 - 2026-12-09
+
+Hotfix for Intel Arc builds (fresh installs and updates since v1.2.5) and CUDA 12.0 builds of Qwen4-35B-A3B (`maya-qwen4moe`).
+
+### Fixes
+- **Intel Arc installs and updates build again:** a step of the Intel build named a source line that had moved, so the engine build stopped with "LINE_PATCH expects ... there", whichever model was chosen. New installs stopped at the engine build, and existing installs stopped at the first start after an update. The step now finds patched lines by their text where that is unambiguous, and a new check runs it on the whole tree on every change so a moved line is caught before merge.
+- **Qwen4-35B-A3B (`maya-qwen4moe`) builds with CUDA 12.0 (#1637):** nvcc 12.0, the CUDA that Ubuntu 24.04 ships, treated an unused-variable warning in the Qwen4 GPU kernels as an error, stopping the build. The shared-memory pointer is now marked `[[maybe_unused]]`, so the engine builds cleanly without `-diag-suppress=550`. The compiled GPU code is unchanged, with identical answers and speed on NVIDIA and AMD Radeon.
+
 ## v1.2.8 - 2026-12-08
 
 Qwen4-35B-A3B (`maya-qwen4moe`) gets faster decode on wider quants (such as `UD-IQ4_XS` and `UD-Q4_K_XL`) on NVIDIA and AMD Radeon, fixes Volta/Turing (`sm_70` / `sm_75`) drafting parity on long answers, adds unified hardware capability probing and multi-GPU fixes across NVIDIA, AMD and Intel, and introduces experimental large-GPU scaling (`MAYA_Q4_GPU_SCALE`, off by default).

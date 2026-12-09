@@ -33,7 +33,7 @@
 #    include "sycl/q4s_qsa.cpp"
 #    include "sycl/q4s_selftest.cpp"
 #    include "sycl/q4s_backend.cpp"
-#else
+#elif !defined(Q4T_LINKED_LAUNCHERS)
 #    include "gpu/q4g_ctx.cu"  // first: it defines the probe kernel of q4_gpu.h
 #    include "gpu/q4g_attn.cu"
 #    include "gpu/q4g_attn_fast.cu"
@@ -61,6 +61,10 @@
 #    include "gpu/q4g_selftest.cu"
 #    include "gpu/q4g_pfil.cu"
 #    include "gpu/q4g_backend.cu"
+#else
+#    include "q4_dev_forward.h"
+#    include "gpu/q4g_ctx.h"
+#    include "gpu/q4k_fb.h"
 #endif
 
 #include "q4_model.h"
