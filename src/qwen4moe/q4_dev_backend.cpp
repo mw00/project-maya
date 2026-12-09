@@ -40,6 +40,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <map>
@@ -630,8 +631,10 @@ class dev_backend final : public q4::backend {
             free_all();
             throw;
         }
-        if (swap_on_ && tiers_->n_ram() > 0 && !use_note_.empty()) {
-            info_.description += "; " + use_note_ + " and moved between VRAM and RAM as use shifts";
+        if (tiers_->n_ram() + tiers_->n_file() > 0 && !use_note_.empty()) {
+            info_.description += "; " + use_note_;
+        }
+        if (swap_on_ && tiers_->n_ram() > 0) {
             uint64_t lendable = 0;
             for (const dev_part & pt : parts_) {
                 lendable += (uint64_t) pt.scratch_blocks.size() + (uint64_t) pt.kv_block.size();
@@ -749,9 +752,15 @@ class dev_backend final : public q4::backend {
     }
 
     q4::backend_counters counters() const override {
+        // Of the routed experts the steps picked, the ones that were served from the fast tier: with a drive tier the
+        // drive-held ones found in the ring, else (experts in RAM, placed by use) the picks served from VRAM.
         q4::backend_counters c = counters_;
         c.expert_hits          = tiers_->hits();
         c.expert_lookups       = tiers_->lookups();
+        if (c.expert_lookups == 0 && swap_on_) {
+            c.expert_hits    = tiers_->picks_vram();
+            c.expert_lookups = tiers_->picks_vram() + tiers_->picks_other();
+        }
         return c;
     }
 
@@ -2154,18 +2163,31 @@ class dev_backend final : public q4::backend {
         swap_on_ = expert_swap_wanted();
         use_note_.clear();
         kv_lend_ver_ = ~(uint64_t) 0;
+        bool own_profile = false;  // the profile is the one kept beside the store (not one named in the environment)
         if (swap_on_ && knobs.profile.empty() && knobs.profile_out.empty()) {
             const std::string pp = profile_beside_store();
+            own_profile          = true;
             if (!pp.empty()) {
                 knobs.profile_out = pp;
-                if (profile_fits(pp, mtp_ ? hp.n_layer_all : hp.n_layer, hp.n_expert)) {
+                if (profile_fits(pp, hp.n_expert)) {
                     knobs.profile = pp;
                 }
             }
         }
+        // What the start line says of the placement (only when an expert ends up outside VRAM, below).
         if (swap_on_) {
-            use_note_ = knobs.profile.empty() ? "experts placed by position for this first start, then by use"
-                                              : "experts placed by the use this PC has seen";
+            use_note_ = !knobs.profile.empty()
+                            ? "experts placed by the use this PC has seen and moved between VRAM and RAM as use shifts"
+                        : !knobs.profile_out.empty()
+                            ? "experts placed by position for this first start, then by use, and moved between VRAM "
+                              "and RAM as use shifts"
+                            : "experts placed by position and moved between VRAM and RAM as use shifts; no "
+                              "calibration file is set, so the use is not kept and the next start places by position "
+                              "again";
+        } else if (opt_.repeatable) {
+            use_note_ = "experts placed by position and not moved (exact mode has no placement by use)";
+        } else {
+            use_note_ = "experts placed by position and not moved (placement by use is switched off)";
         }
 
         // Determine per-device trunk layer counts.
@@ -2352,10 +2374,28 @@ class dev_backend final : public q4::backend {
         }
         validate_gpu_weights(plan_.dev);
         tiers_.reset(new q4_expert_tiers(*ops_, plan_, Tc_, hot, opt_.lane_threads));
-        tiers_->profile_out = knobs.profile_out;
+        // Placement by use has work only when an expert is outside VRAM: with every expert in VRAM no pick is logged,
+        // nothing is counted and the profile kept beside the store is left as it is.
+        if (swap_on_ && tiers_->n_ram() == 0) {
+            swap_on_ = false;
+            use_note_.clear();
+            if (own_profile) {
+                knobs.profile_out.clear();
+            }
+        }
+        tiers_->profile_out    = knobs.profile_out;
+        tiers_->profile_layers = hp.n_layer_all;
         if (swap_on_ && !knobs.profile.empty()) {
             tiers_->seed_counts(knobs.profile);  // the profile goes on from what earlier sessions counted
         }
+        if (swap_on_ && !tiers_->profile_out.empty()) {
+            std::string why;
+            if (!tiers_->profile_save(&why)) {  // (said now: a profile that cannot be written is never read either)
+                use_note_ += "; the use cannot be kept for the next start (" + why + ")";
+                tiers_->profile_out.clear();
+            }
+        }
+        profile_at_ = 0;
         // the picks reach the host through the selection log when experts are placed by use: only the drive tier
         // (or a profile asked for without it) needs them inside the step
         const bool host_sel = tiers_->has_drive() || (!tiers_->profile_out.empty() && !swap_on_);
@@ -2819,11 +2859,12 @@ class dev_backend final : public q4::backend {
         return dir + (q.empty() ? std::string("expert-profile.bin") : "expert-profile-" + q + ".bin");
     }
 
-    static bool profile_fits(const std::string & path, uint32_t n_planned, uint32_t n_expert) {
-        std::ifstream f(path, std::ios::binary);
+    // (any layer count: a profile holds every layer of the model, a start reads the ones it plans)
+    static bool profile_fits(const std::string & path, uint32_t n_expert) {
+        std::ifstream f(std::filesystem::u8path(path), std::ios::binary);
         std::string   tag;
         uint64_t      np = 0, ne = 0;
-        return f && (f >> tag >> np >> ne) && tag == "q4-expert-profile" && np == n_planned && ne == n_expert;
+        return f && (f >> tag >> np >> ne) && tag == "q4-expert-profile" && np > 0 && ne == n_expert;
     }
 
     // the selection logs of every part, in the full set's layout and in the small set's
@@ -3000,6 +3041,18 @@ class dev_backend final : public q4::backend {
         }
         if (use_steps_ % every == 0) {
             tiers_->cool();
+        }
+        // The profile is also written while the model runs (an engine that is stopped from outside never closes its
+        // tiers): after the first fade period, then each time the counted steps have doubled since the last write.
+        // At most half of a session's counting is lost that way, the same half every start fades the profile by, and
+        // a session of any length writes it a handful of times.
+        if (!tiers_->profile_out.empty() && use_steps_ >= std::max<uint64_t>(every, 2 * profile_at_)) {
+            profile_at_ = use_steps_;
+            std::string why;
+            if (!tiers_->profile_save(&why)) {
+                std::fprintf(stderr, "maya-qwen4moe: WARNING: the expert use profile was not written: %s\n", why.c_str());
+                tiers_->profile_out.clear();
+            }
         }
     }
 
@@ -4327,6 +4380,7 @@ class dev_backend final : public q4::backend {
     uint64_t                         kv_lend_ver_ = ~(uint64_t) 0;  // the page table's version the lent pages follow
     double                           chunk_s_ = 0.0;             // the last prompt chunk's seconds
     std::string                      chunk_note_;
+    uint64_t                         profile_at_  = 0;           // the counted steps at the last profile write
     bool                             lend_check_  = false;       // MAYA_Q4_GPU_EXPERT_LEND_CHECK
     uint64_t                         lend_checks_ = 0;
     std::string                      use_note_;

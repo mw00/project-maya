@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <chrono>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <numeric>
 #include <sstream>
@@ -174,24 +175,28 @@ std::vector<uint32_t> q4_expert_hot_order(const std::string & path, uint32_t n_p
     if (path.empty() || n_expert == 0) {
         return order;
     }
-    std::ifstream f(path);
+    std::ifstream f(std::filesystem::u8path(path));
     std::string   magic;
     uint64_t      nl = 0, ne = 0;
     if (!f || !(f >> magic >> nl >> ne) || magic != "q4-expert-profile") {
         throw error("expert profile " + path + ": not a q4-expert-profile file");
     }
-    if (nl != n_planned || ne != n_expert) {
-        throw error("expert profile " + path + ": " + std::to_string(nl) + " layers of " + std::to_string(ne) +
-                    " experts, the model plans " + std::to_string(n_planned) + " of " + std::to_string(n_expert));
+    // The file may hold more layers than this start plans (the MTP block's, written by a start that drafted) or
+    // fewer (written without it): the planned ones are read, a layer the file does not have counts 0.
+    if (ne != n_expert) {
+        throw error("expert profile " + path + ": layers of " + std::to_string(ne) + " experts, the model has " +
+                    std::to_string(n_expert));
     }
     std::vector<uint64_t> cnt((size_t) n_planned * n_expert, 0);
     uint64_t              il = 0, e = 0, c = 0;
     while (f >> il >> e >> c) {
-        if (il >= n_planned || e >= n_expert) {
+        if (il >= nl || e >= n_expert) {
             throw error("expert profile " + path + ": layer " + std::to_string(il) + " expert " + std::to_string(e) +
                         " is out of range");
         }
-        cnt[(size_t) (il * n_expert + e)] = c;
+        if (il < n_planned) {
+            cnt[(size_t) (il * n_expert + e)] = c;
+        }
     }
     if (!f.eof()) {
         throw error("expert profile " + path + ": a line is not <layer> <expert> <count>");
@@ -207,9 +212,14 @@ std::vector<uint32_t> q4_expert_hot_order(const std::string & path, uint32_t n_p
 }
 
 void q4_expert_profile_write(const std::string & path, uint32_t n_planned, uint32_t n_expert,
-                             const std::vector<uint64_t> & counts) {
+                             const std::vector<uint64_t> & counts, const std::vector<q4_profile_row> & more,
+                             uint32_t n_layers) {
+    namespace fs = std::filesystem;
+    for (const q4_profile_row & r : more) {
+        n_layers = std::max(n_layers, r.layer + 1);
+    }
     std::ostringstream o;
-    o << "q4-expert-profile " << n_planned << ' ' << n_expert << '\n';
+    o << "q4-expert-profile " << std::max(n_planned, n_layers) << ' ' << n_expert << '\n';
     for (uint32_t il = 0; il < n_planned; ++il) {
         for (uint32_t e = 0; e < n_expert; ++e) {
             const size_t x = (size_t) il * n_expert + e;
@@ -218,10 +228,32 @@ void q4_expert_profile_write(const std::string & path, uint32_t n_planned, uint3
             }
         }
     }
-    std::ofstream f(path, std::ios::binary | std::ios::trunc);
-    f << o.str();
-    if (!f) {
-        throw error("expert profile " + path + ": cannot write it");
+    for (const q4_profile_row & r : more) {
+        if (r.layer >= n_planned && r.expert < n_expert && r.count > 0) {
+            o << r.layer << ' ' << r.expert << ' ' << r.count << '\n';
+        }
+    }
+    // Beside the file first, then in its place: a process stopped while it writes leaves the old profile whole.
+    const fs::path dst = fs::u8path(path), tmp = fs::u8path(path + ".new");
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        f << o.str();
+        f.flush();
+        if (!f) {
+            throw error("expert profile " + path + ": cannot write it");
+        }
+    }
+    std::error_code ec;
+    fs::rename(tmp, dst, ec);
+    if (ec) {  // (a file system that does not rename over a file: written in place)
+        std::error_code ec2;
+        fs::remove(tmp, ec2);
+        std::ofstream f(dst, std::ios::binary | std::ios::trunc);
+        f << o.str();
+        f.flush();
+        if (!f) {
+            throw error("expert profile " + path + ": cannot write it (" + ec.message() + ")");
+        }
     }
 }
 
@@ -707,12 +739,25 @@ void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, in
     }
 }
 
-q4_expert_tiers::~q4_expert_tiers() {
-    if (!profile_out.empty()) {
-        try {
-            q4_expert_profile_write(profile_out, n_planned_, n_expert_, counts_);
-        } catch (...) {
+bool q4_expert_tiers::profile_save(std::string * why) const {
+    if (profile_out.empty()) {
+        return true;
+    }
+    try {
+        q4_expert_profile_write(profile_out, n_planned_, n_expert_, counts_, carried_, profile_layers);
+    } catch (const std::exception & e) {
+        if (why != nullptr) {
+            *why = e.what();
         }
+        return false;
+    }
+    return true;
+}
+
+q4_expert_tiers::~q4_expert_tiers() {
+    try {
+        profile_save(nullptr);
+    } catch (...) {
     }
     release_all();
 }
@@ -790,16 +835,21 @@ void q4_expert_tiers::cool() {
 }
 
 void q4_expert_tiers::seed_counts(const std::string & path) {
-    std::ifstream f(path, std::ios::binary);
+    std::ifstream f(std::filesystem::u8path(path), std::ios::binary);
     std::string   tag;
     uint64_t      np = 0, ne = 0;
-    if (!f || !(f >> tag >> np >> ne) || tag != "q4-expert-profile" || np != n_planned_ || ne != n_expert_) {
+    if (!f || !(f >> tag >> np >> ne) || tag != "q4-expert-profile" || ne != n_expert_) {
         return;
     }
+    carried_.clear();
+    profile_layers = std::max<uint32_t>(profile_layers, (uint32_t) std::min<uint64_t>(np, UINT32_MAX));
     uint64_t il = 0, e = 0, c = 0;
     while (f >> il >> e >> c) {
         if (il < n_planned_ && e < n_expert_) {
             counts_[(size_t) il * n_expert_ + (size_t) e] += c / 2;
+        } else if (il < np && e < n_expert_) {
+            // a layer this start does not plan (the MTP block's, with drafting off): kept as it is for the next write
+            carried_.push_back(q4_profile_row{(uint32_t) il, (uint32_t) e, c});
         }
     }
 }

@@ -100,10 +100,19 @@ q4_mem_split_multi q4_mem_plan_multi(const q4::model & m, q4w_options wo, const 
 
 // The hot order of a profile file (q4w_options::hot); empty when path is empty. A profile is text: a first line
 // "q4-expert-profile <planned layers> <experts>", then "<layer> <expert> <count>" lines (any order; missing: 0). The
-// order: count descending, ties by index order (expert-major). Throws q4::error for a file that does not fit.
+// order: count descending, ties by index order (expert-major). Throws q4::error for a file that is not a profile
+// of this model's expert count. The file's layer count need not be the planned one: a profile holds every layer of
+// the model (the MTP block's too), a start reads the layers it plans. Paths are UTF-8.
+struct q4_profile_row {
+    uint32_t layer = 0, expert = 0;
+    uint64_t count = 0;
+};
 std::vector<uint32_t> q4_expert_hot_order(const std::string & path, uint32_t n_planned, uint32_t n_expert);
+// counts: [n_planned * n_expert]; `more`: rows of layers past the planned ones, written as they are; n_layers: the
+// layer count the header names at least (the model's, MTP block included). Written beside the file and renamed.
 void q4_expert_profile_write(const std::string & path, uint32_t n_planned, uint32_t n_expert,
-                             const std::vector<uint64_t> & counts);
+                             const std::vector<uint64_t> & counts, const std::vector<q4_profile_row> & more = {},
+                             uint32_t n_layers = 0);
 
 // The RAM and drive tiers of an uploaded plan (one device), and the routing counts.
 class q4_expert_tiers {
@@ -219,6 +228,9 @@ class q4_expert_tiers {
     uint64_t hits() const { return hits_; }              // of those, already in the ring
     const std::vector<uint64_t> & counts() const { return counts_; }  // [n_planned * n_expert] routing counts
     std::string profile_out;  // when set, the routing counts are written there as a profile when the tiers close
+    uint32_t    profile_layers = 0;  // ... naming this many layers at least (the model's, with the MTP block)
+    // writes the profile now (the caller decides how often); false and why when it cannot be written
+    bool        profile_save(std::string * why) const;
 
   private:
     struct table {

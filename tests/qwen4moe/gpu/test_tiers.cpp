@@ -196,11 +196,22 @@ void test_budget() {
           "hot order of a profile");
     bool threw = false;
     try {
-        q4_expert_hot_order(path, 4, 4);
+        q4_expert_hot_order(path, 3, 5);
     } catch (const std::exception &) {
         threw = true;
     }
-    CHECK(threw, "a profile of another shape is refused");
+    CHECK(threw, "a profile of another expert count is refused");
+    // a start that plans more layers than the file holds (the MTP block, drafting turned on) or fewer reads the
+    // layers it plans; the rows of the others are written back as they were
+    const std::vector<uint32_t> h4 = q4_expert_hot_order(path, 4, 4);
+    CHECK(h4.size() == 16 && h4[0] == 1 * 4 + 2 && h4[1] == 0 * 4 + 3 && h4[2] == 2 * 4 + 3, "a profile of fewer layers");
+    const std::vector<uint32_t> h2 = q4_expert_hot_order(path, 2, 4);
+    CHECK(h2.size() == 8 && h2[0] == 1 * 4 + 2 && h2[1] == 0 * 4 + 3 && h2[2] == 0 * 4 + 0, "a profile of more layers");
+    std::vector<uint64_t> c2(2 * 4, 0);
+    c2[1 * 4 + 2] = 7;
+    q4_expert_profile_write(path, 2, 4, c2, {q4_profile_row{2, 3, 5}}, 3);
+    const std::vector<uint32_t> h3 = q4_expert_hot_order(path, 3, 4);
+    CHECK(h3.size() == 12 && h3[0] == 1 * 4 + 2 && h3[1] == 2 * 4 + 3, "the unplanned layer's rows are kept");
     std::remove(path.c_str());
     std::printf("profile: ok\n");
 }
