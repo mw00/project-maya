@@ -7586,6 +7586,27 @@ void dsa_score(const float* iq, const float* pooled, const float* iw, int key_di
         launch_check("dsa_score2");
         return;
     }
+    // MAYA_GLM_DSA_SCORE_TC=1 (A/B): this token's scores on the prompt path's FP16 tensor-core scorer (glm_batch's
+    // dsa_score_tc, taken with T = 1: 64 pools a block against the whole 32 x 128 query - the pooled keys read once,
+    // where dsa_score_kernel below re-stages 16 KB of query into every 8 pools' block, most of its time at a long
+    // context).  The pool count the token paths pass IS the batched scorer's causal bound (kpool 1, p0 n_pools - 1);
+    // its own probe falls back to its FP32 kernels on any miss, and MAYA_GLM_DSA_SCORE picks its kernel as on the
+    // prompt path.  The FP16 operands round: near-tied pools may flip in the select
+    static const bool score_tc = [] {
+        const char* v = getenv("MAYA_GLM_DSA_SCORE_TC");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    if (score_tc && idx_heads == 32 && key_dim == 128) {
+        static int said[16] = {};
+        if (dev >= 0 && dev < 16 && !said[dev]) {
+            said[dev] = 1;
+            std::fprintf(stderr, "glm_fast: CUDA%d the decode's indexer scores through the batched tensor-core "
+                                 "scorer (MAYA_GLM_DSA_SCORE_TC)\n", dev);
+        }
+        maya::kernels::glmb::dsa_score(iq, pooled, iw, key_dim, idx_heads, n_pools - 1, 1, 1, n_pools, score,
+                                       n_pools, s);
+        return;
+    }
     const size_t smem = ((size_t) idx_heads * key_dim + idx_heads) * sizeof(float);
     dsa_score_kernel<<<(n_pools + 7) / 8, 256, smem, s>>>(iq, pooled, iw, key_dim, idx_heads, n_pools, score);
     launch_check("dsa_score");
