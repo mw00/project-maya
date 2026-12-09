@@ -49,6 +49,19 @@ struct q4a_fb {
     int32_t       lwt = 0;
 };
 
+struct q4_tc_budget {
+    uint64_t w16    = 0;  // uint16s for w16 and w16_lo (each)
+    uint64_t x16    = 0;  // uint16s for x16
+    uint64_t x16_lo = 0;  // uint16s for x16_lo
+    uint64_t wr     = 0;  // floats for inv_wr
+    uint64_t cs     = 0;  // floats for inv_cs
+    uint64_t hcg    = 0;  // floats for hc_gate
+
+    uint64_t bytes() const {
+        return (2u * w16 + x16 + x16_lo) * sizeof(uint16_t) + (wr + cs + hcg) * sizeof(float);
+    }
+};
+
 class q4_dev_fb {
   public:
     virtual ~q4_dev_fb() = default;
@@ -67,6 +80,12 @@ class q4_dev_fb {
     // the device scratch of the fast path's quantised inputs, taken once at creation (no allocation inside a step):
     // floats for T_cap columns of the widest input; an mm that needs more throws
     virtual void reserve_fast(int dev, uint64_t floats) = 0;
+    // Pre-allocate (or release when b.bytes() == 0) the Tensor-Core prompt workspace on dev at placement time so
+    // prompt chunks never trigger lazy device allocations or mid-prompt OOM.
+    virtual void reserve_tc(int dev, const q4_tc_budget & b) {
+        (void) dev;
+        (void) b;
+    }
 };
 
 // The weight classes whose GEMV may take the fast path (q4_fwd::fast; G3's dp4a path, not bit-exact): each class is
@@ -175,6 +194,10 @@ void q4_dev_forward_step(q4_fwd & f, const q4_step & st);
 // h_in (device, D floats); writes the block's residual to h_out (device, D floats) and the MTP head's logits row to
 // f.logits. The record's cells are the trunk's plus the drafts so far. Needs f.mtp.
 void q4_dev_mtp_step(q4_fwd & f, const q4_step & st, const float * h_in, float * h_out);
+
+// Peak Tensor-Core prompt workspace capacities (q4g_backend.cu::tc_buf) for a device stage holding T_cap prompt
+// tokens at context n_ctx. Used by dev_backend both to budget VRAM in q4_mem_plan(_multi) and to pre-allocate in place.
+q4_tc_budget q4_dev_tc_budget(const q4::model & m, int32_t T_cap, int64_t n_ctx, bool is_head, bool has_mtp);
 
 // The device scratch of q4_dev_mtp_step's two h rows (D floats each; nullptr without f.mtp).
 float * q4_dev_mtp_h(q4_fwd & f, int which);

@@ -375,15 +375,23 @@ class dev_backend final : public q4::backend {
 
         std::vector<std::string> notes;
         std::string              refused;
+        int                      retries     = 0;
+        uint64_t                 retry_extra = 0;
+        std::string              retry_first;
         for (const uint64_t extra : {uint64_t{0}, k_retry_step, 3 * k_retry_step, 7 * k_retry_step}) {
             try {
-                notes = place(lay, dis, extra);
+                notes       = place(lay, dis, extra);
+                retry_extra = extra;
                 refused.clear();
                 break;
             } catch (const std::exception & e) {
                 if (!is_out_of_memory(e)) {
                     throw;
                 }
+                if (retry_first.empty()) {
+                    retry_first = e.what();
+                }
+                ++retries;
                 refused = e.what();
                 unplace();
             }
@@ -391,6 +399,10 @@ class dev_backend final : public q4::backend {
         if (!refused.empty()) {
             throw error("GPU backend: " + di0.name + " has no room for this start after planning again with more of " +
                         "it left free: " + refused);
+        }
+        if (retries > 0) {
+            notes.push_back("placement retried " + std::to_string(retries) + "x (+" + fmt_mib(retry_extra) +
+                            " reserve) after OOM: " + retry_first);
         }
         guard.armed = false;
 
@@ -1386,6 +1398,18 @@ class dev_backend final : public q4::backend {
         return (di.caps.high_cu() && di.caps.n_cu > 84) ? 128 : 64;
     }
 
+    q4_tc_budget tc_need(bool is_head, bool has_mtp, const std::string & backend) const {
+        if ((backend != "cuda" && backend != "hip") || Tc_ <= 8 || opt_.repeatable || prefill_ == 0) {
+            return {};
+        }
+        if (const char * e = std::getenv("MAYA_Q4_GPU_GEMMTC")) {
+            if (std::atoi(e) == 0) {
+                return {};
+            }
+        }
+        return q4_dev_tc_budget(m_, Tc_, opt_.n_ctx, is_head, has_mtp);
+    }
+
     uint64_t dev_base_fixed(int d, uint64_t rec_bytes) const {
         const q4::hparams & hp = m_.hp();
         const uint64_t      T  = (uint64_t) Tc_;
@@ -1407,6 +1431,7 @@ class dev_backend final : public q4::backend {
         if (fast_mask_ != 0) {
             fixed += 4 * fast_scratch_floats(hp, Tc_, (int64_t) k0) + 256;
         }
+        fixed += tc_need(is_head, has_mtp, parts_[(size_t) d].di.backend).bytes();
         fixed += (64ull << 20);
         return fixed;
     }
@@ -1436,6 +1461,7 @@ class dev_backend final : public q4::backend {
         if (fast_mask_ != 0) {
             n.fixed += 4 * fast_scratch_floats(hp, Tc_, (int64_t) k0) + 256;
         }
+        n.fixed += tc_need(pt.has_head, pt.has_mtp, pt.di.backend).bytes();
         n.fixed += (64ull << 20);
         return n;
     }
@@ -2006,7 +2032,11 @@ class dev_backend final : public q4::backend {
         try {
             q4w_upload(*ops_, plan_);
         } catch (const std::exception & e) {
-            throw error(std::string("GPU backend: while placing the weights: ") + e.what());
+            throw error(std::string("GPU backend: while placing the weights: ") + e.what() +
+                        (is_out_of_memory(e)
+                             ? " - a shorter --max-context, --kv q8 or more --reserve-gb leaves the card the room "
+                               "(the routed experts that no longer fit are kept in RAM)"
+                             : ""));
         }
         tiers_.reset(new q4_expert_tiers(*ops_, plan_, Tc_, hot, opt_.lane_threads));
         tiers_->profile_out = knobs.profile_out;
@@ -2113,8 +2143,17 @@ class dev_backend final : public q4::backend {
             }
             const std::vector<uint64_t> b_bufs =
                 q4_dev_forward_bufs(m_, Tc_, opt_.n_ctx, pt.has_mtp, pt.has_ple, pt.f.attn_slots_max);
+            // Pool all step scratch buffers on this device into one 256-byte-aligned allocation so 40+ small buffers
+            // do not incur per-allocation CUDA 2 MiB granule rounding.
+            uint64_t scratch_total = 0;
             for (uint64_t n : b_bufs) {
-                pt.f.buf.push_back(static_cast<float *>(take(pt, n * sizeof(float), "the step's scratch")));
+                scratch_total += align_up(n * sizeof(float), 256);
+            }
+            uint8_t * scratch_base = static_cast<uint8_t *>(take(pt, scratch_total, "the step's scratch"));
+            uint64_t  scratch_off  = 0;
+            for (uint64_t n : b_bufs) {
+                pt.f.buf.push_back(reinterpret_cast<float *>(scratch_base + scratch_off));
+                scratch_off += align_up(n * sizeof(float), 256);
             }
             if (pt.has_mtp) {
                 draft_buf_ = static_cast<uint8_t *>(
@@ -2127,6 +2166,19 @@ class dev_backend final : public q4::backend {
             if (fast_mask_ != 0) {
                 fb_->reserve_fast(d, fast_scratch_floats(hp, Tc_, k0));
             }
+            const q4_tc_budget tcb = tc_need(pt.has_head, pt.has_mtp, pt.di.backend);
+            if (tcb.bytes() > 0) {
+                try {
+                    fb_->reserve_tc(d, tcb);
+                } catch (const std::exception & e) {
+                    throw error(std::string("GPU backend: while placing the prompt workspace on device ") +
+                                std::to_string(d) + " (" + fmt_mib(tcb.bytes()) + "): " + e.what() +
+                                (is_out_of_memory(e)
+                                     ? " - a shorter --max-context, --kv q8 or more --reserve-gb leaves the card the "
+                                       "room (the routed experts that no longer fit are kept in RAM)"
+                                     : ""));
+                }
+            }
         }
         sync_all();
         return notes;
@@ -2134,6 +2186,12 @@ class dev_backend final : public q4::backend {
 
     void unplace() {
         for (dev_part & pt : parts_) {
+            if (fb_ != nullptr) {
+                try {
+                    fb_->reserve_tc(pt.dev, q4_tc_budget{});
+                } catch (...) {
+                }
+            }
             for (void * p : pt.allocs) {
                 try {
                     ops_->release(pt.dev, p, q4_mem::device);

@@ -793,35 +793,75 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
             }
             st.put(base, img.data(), pool);  // put copies img into the staging chunks before it returns
         }
-        // the matrices: the file's bytes, unchanged
+        // the matrices: the file's bytes, unchanged, packed into exact-sized slabs (bounded by min(max_alloc, 1 GiB))
+        // so driver allocation granules (e.g. 2 MiB on CUDA) do not inflate real VRAM usage past p.dev_bytes across
+        // hundreds of small dense matrices, expert pointer tables, or split-tier experts.
+        struct raw_item {
+            uint8_t **      out_u8 = nullptr;
+            void **         out_v  = nullptr;
+            const uint8_t * src    = nullptr;
+            uint64_t        bytes  = 0;
+            uint64_t        need   = 0;
+        };
+        std::vector<raw_item> items;
         for (q4w_tensor & e : p.tensors) {
             if (e.kind != q4w_kind::raw || e.dev != d) {
                 continue;
             }
-            if (!e.experts) {
-                e.dptr = take(d, e.bytes);
-                st.put(e.dptr, e.t->data, e.bytes);
+            if (!e.experts || !e.slots) {
+                items.push_back({&e.dptr, nullptr, e.t->data, e.bytes, round_up(e.bytes == 0 ? 1 : e.bytes, k_align)});
                 continue;
             }
             const q4w_layer & L        = p.host.layers[(size_t) e.layer];
             const size_t      n_expert = L.expert_tier.size();
-            if (!e.slots) {  // every expert resident, in one allocation
-                e.dptr = take(d, e.bytes);
-                st.put(e.dptr, e.t->data, e.bytes);
-                continue;
-            }
             e.expert_ptrs.assign(n_expert, nullptr);
+            const uint64_t exp_need = round_up(e.expert_bytes == 0 ? 1 : e.expert_bytes, k_align);
             for (size_t x = 0; x < n_expert; ++x) {
                 if (L.expert_tier[x] == q4w_tier::vram) {
-                    e.expert_ptrs[x] = take(d, e.expert_bytes);
-                    st.put(e.expert_ptrs[x], e.t->data + (uint64_t) x * e.expert_bytes, e.expert_bytes);
+                    items.push_back({&e.expert_ptrs[x], nullptr, e.t->data + (uint64_t) x * e.expert_bytes,
+                                     e.expert_bytes, exp_need});
                 }
             }
+            const uint64_t tab_bytes = 8 * (uint64_t) n_expert;
+            items.push_back({nullptr, &e.dtable, nullptr, tab_bytes, round_up(tab_bytes == 0 ? 1 : tab_bytes, k_align)});
+        }
+        const uint64_t dev_max  = ops.info(d).max_alloc;
+        const uint64_t slab_cap = dev_max > 0 ? std::min<uint64_t>(dev_max, 1ULL << 30) : (1ULL << 30);
+        for (size_t i = 0; i < items.size();) {
+            uint64_t slab_bytes = 0;
+            size_t   j          = i;
+            while (j < items.size()) {
+                if (j > i && slab_bytes + items[j].need > slab_cap) {
+                    break;
+                }
+                slab_bytes += items[j].need;
+                ++j;
+            }
+            uint8_t * slab = take(d, slab_bytes);
+            uint64_t  off  = 0;
+            for (size_t k = i; k < j; ++k) {
+                if (items[k].out_u8 != nullptr) {
+                    *items[k].out_u8 = slab + off;
+                }
+                if (items[k].out_v != nullptr) {
+                    *items[k].out_v = slab + off;
+                }
+                if (items[k].src != nullptr && items[k].bytes > 0) {
+                    st.put(slab + off, items[k].src, items[k].bytes);
+                }
+                off += items[k].need;
+            }
+            i = j;
+        }
+        for (q4w_tensor & e : p.tensors) {
+            if (e.kind != q4w_kind::raw || e.dev != d || !e.experts || !e.slots) {
+                continue;
+            }
+            const size_t          n_expert = e.expert_ptrs.size();
             std::vector<uint64_t> table(n_expert, 0);
             for (size_t x = 0; x < n_expert; ++x) {
                 table[x] = (uint64_t) (uintptr_t) e.expert_ptrs[x];
             }
-            e.dtable = take(d, 8 * (uint64_t) n_expert);
             st.put(e.dtable, table.data(), 8 * (uint64_t) n_expert);
         }
         st.finish();

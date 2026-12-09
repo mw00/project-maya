@@ -367,23 +367,34 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             q8_[(size_t) dev]   = static_cast<float *>(alloc(dev, (size_t) floats * sizeof(float), q4_mem::device));
             q8_n_[(size_t) dev] = floats;
         }
-#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-        // Pre-allocate Tensor-Core prompt scratch buffers once when VRAM headroom permits so the first prompt does
-        // not pay repeated lazy device free (implicit sync) + allocation stalls as tensor shapes grow.
-        // Scale the reserve to free VRAM so tighter 8-12 GB cards do not lose ~208 MiB upfront: >= 4 GiB free keeps
-        // the full ~208 MiB reserve (unchanged on 16-32+ GB cards), 2-4 GiB takes half (~104 MiB), 1-2 GiB takes a
-        // quarter (~52 MiB).
-        if (gemmtc_ && ((size_t) dev >= tc_.size() || tc_[(size_t) dev].cap_w16 == 0)) {
-            Q4G_CHECK(Q4G(SetDevice)(runtime_id(dev)));
-            size_t free_b = 0, total_b = 0;
-            if (dev_gemm_tc(dev) && Q4G(MemGetInfo)(&free_b, &total_b) == Q4G(Success) &&
-                free_b > (1024ULL << 20)) {
-                const uint64_t div = free_b >= (4096ULL << 20) ? 1ULL : (free_b >= (2048ULL << 20) ? 2ULL : 4ULL);
-                (void) tc_buf(dev, (32ULL << 20) / div, (16ULL << 20) / div, 32768ULL / div, 16384ULL / div,
-                              (4ULL << 20) / div, true);
+    }
+    void reserve_tc(int dev, const q4_tc_budget & b) override {
+        if (b.bytes() == 0) {
+            if ((size_t) dev < tc_.size()) {
+                q4g_tc_bufs & t = tc_[(size_t) dev];
+                release(dev, t.w16, q4_mem::device);
+                release(dev, t.w16_lo, q4_mem::device);
+                release(dev, t.x16, q4_mem::device);
+                release(dev, t.x16_lo, q4_mem::device);
+                release(dev, t.inv_wr, q4_mem::device);
+                release(dev, t.inv_cs, q4_mem::device);
+                release(dev, t.hc_gate, q4_mem::device);
+                t = q4g_tc_bufs{};
             }
+            return;
         }
-#endif
+        if (!gemmtc_) {
+            return;
+        }
+        (void) stream(q4_launch{dev, q4_queue_compute});
+        if (!dev_gemm_tc(dev) && !dev_pf_tc(dev)) {
+            return;
+        }
+        const uint64_t x16 = std::max(b.x16, b.x16_lo);
+        (void) tc_buf(dev, b.w16, x16, b.wr, b.cs, b.hcg, false);
+        if (b.x16_lo > 0) {
+            (void) tc_buf(dev, 0, b.x16_lo, 0, 0, 0, true);
+        }
     }
 
     void fb(const q4_launch & l, const q4a_fb & a) override {
