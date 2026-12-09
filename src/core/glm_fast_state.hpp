@@ -63,8 +63,14 @@ inline bool cuda_ok(cudaError_t e, const char* what, std::string& err) {
     return false;
 }
 inline bool wait_event(cudaEvent_t ev, const char* what, std::string& err) {
-    cudaError_t e;
-    while ((e = cudaEventQuery(ev)) == cudaErrorNotReady) std::this_thread::yield();
+    // (a short spin for the wait's first microseconds, then a sleep backoff - the yield-only loop once burned a
+    // whole core per draft round while the NextN chain ran)
+    cudaError_t e = cudaErrorNotReady;
+    for (int i = 0; e == cudaErrorNotReady; ++i) {
+        e = cudaEventQuery(ev);
+        if (i < 8) std::this_thread::yield();
+        else std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
     return cuda_ok(e, what, err);
 }
 // MAYA_GLM_DET_TRACE=1 (debug): "DT ..." lines on stderr - hashes of the placement at every boundary and of each
@@ -585,6 +591,8 @@ struct Glm5Model::ProvRoute {
 struct Glm5Model::FastState {
     bool unified_memory = false;   // set for integrated devices on Linux (HIP APUs, CUDA's GB10 / Grace); Windows keeps the discrete policy
     cudaStream_t cs = nullptr, copy = nullptr, ps = nullptr;   // ps: the prefetch side stream
+    cudaStream_t cs_bak = nullptr;   // MAYA_GLM_KDA_BAK_PARALLEL: the recurrent-state backup's side stream
+    cudaEvent_t ev_bak_go = nullptr, ev_bak_done = nullptr;   // its ordering against cs (spec_kda_copy)
     cudaEvent_t ev_hop = nullptr, ev_done = nullptr, ev_pred = nullptr, ev_pf = nullptr, ev_pf_prev = nullptr;
     int max_pf = 0;   // MAYA_GLM_PREFETCH_N: measured a net LOSS on Mercury (the window between routes is shorter than one fetch)
     std::atomic<uint64_t> prefetches{0};
