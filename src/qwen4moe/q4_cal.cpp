@@ -280,9 +280,17 @@ std::string cal_model_key(const std::string & given) {
             path          = std::string(f8.begin(), f8.end());
         }
     }
+    // Only a file has a size to key on. A folder's "size" is the file system's own business: an error on one system,
+    // a number that moves with the folder's contents on another, so a key made from it would differ between systems
+    // and change when a file is added. A path that is not a file (missing, a folder that is not a model folder)
+    // counts 0 bytes everywhere. A path that ends in a separator is named by its last folder.
     ec.clear();
-    const uintmax_t bytes = fs::file_size(fs::u8path(path), ec);
-    const auto      u8    = fs::u8path(path).filename().u8string();  // (std::u8string under C++20)
+    const fs::path  p8      = fs::u8path(path);
+    const bool      is_file = fs::is_regular_file(p8, ec) && !ec;
+    ec.clear();
+    const uintmax_t bytes = is_file ? fs::file_size(p8, ec) : 0;
+    const fs::path  leaf  = p8.has_filename() ? p8.filename() : p8.parent_path().filename();
+    const auto      u8    = leaf.u8string();  // (std::u8string under C++20)
     const std::string name(u8.begin(), u8.end());
     return slug(name) + ":" + std::to_string((unsigned long long) (ec ? 0 : bytes));
 }
