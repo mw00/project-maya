@@ -1154,6 +1154,11 @@ Q4_DEV void q4k_hc_up_mix_bf16_v2(const q4_item & it, unsigned char * lds, const
 }
 
 inline bool q4g_hc_up_mix_bf16_v2_supported(const q4a_hc_mix & a, size_t smem_per_block = 0) {
+#if defined(Q4_GPU_EMU) && Q4_EMU_WARP < 32
+    (void) a;
+    (void) smem_per_block;
+    return false;
+#else
     if (a.w_up.type != q4::T_BF16 || a.T < 1 || a.T > 8 || a.hc != 4 || a.w_up.n_in <= 0 || (a.w_up.n_in % 64) != 0 ||
         a.n_embd <= 0 || a.w_up.data == nullptr || a.xn == nullptr || a.lo == nullptr || a.mixed == nullptr) {
         return false;
@@ -1167,6 +1172,7 @@ inline bool q4g_hc_up_mix_bf16_v2_supported(const q4a_hc_mix & a, size_t smem_pe
         return false;
     }
     return true;
+#endif
 }
 
 // Dense 8-bit group-128 HC up-mix (T_I8G128, MAYA_Q4_GPU_DENSE8=auto|off|on; auto = on for FITQ, off for GGUF):
@@ -1324,6 +1330,11 @@ Q4_DEV void q4k_hc_up_mix_i8g128(const q4_item & it, unsigned char * lds, const 
 }
 
 inline bool q4g_hc_up_mix_i8g128_supported(const q4a_hc_mix & a, size_t smem_per_block = 0) {
+#if defined(Q4_GPU_EMU) && Q4_EMU_WARP < 32
+    (void) a;
+    (void) smem_per_block;
+    return false;
+#else
     if (a.w_up.type != q4::T_I8G128 || a.T < 1 || a.T > 8 || a.hc != 4 || a.w_up.n_in <= 0 || (a.w_up.n_in % 128) != 0 ||
         a.n_embd <= 0 || a.w_up.data == nullptr || a.xn == nullptr || a.lo == nullptr || a.mixed == nullptr) {
         return false;
@@ -1331,6 +1342,7 @@ inline bool q4g_hc_up_mix_i8g128_supported(const q4a_hc_mix & a, size_t smem_per
     const int    tc  = a.T <= 1 ? 1 : (a.T <= 2 ? 2 : (a.T <= 4 ? 4 : 8));
     const size_t lds = (size_t) tc * (size_t) q4_i8g128_row_bytes(a.w_up.n_in);
     return smem_per_block == 0 || lds <= smem_per_block;
+#endif
 }
 
 void q4g_norm_fast(q4g_stream_t s, const q4a_norm & a);

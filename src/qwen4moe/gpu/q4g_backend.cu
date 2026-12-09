@@ -916,6 +916,13 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
 #endif
         // Dense 8-bit group-128 decode GEMV (MAYA_Q4_GPU_DENSE8, handles any T in strips of 8).
         if (a.w.type == q4::T_I8G128 && a.cols == nullptr && a.tiles == nullptr) {
+            q4a_mm t8 = a;
+            t8.T      = a.T < 8 ? a.T : 8;
+            if (!q4g_dec_i8g128_supported(t8)) {
+                pf_span pf(*this, l, PF_GEMM, a.T > 8);
+                q4g_gemm(s, a);
+                return;
+            }
             pf_span   pf(*this, l, PF_GEMV, a.T > 8);
             const int n_cu = gpu_caps(l.dev).n_cu;
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)

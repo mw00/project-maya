@@ -88,6 +88,9 @@ void q4g_hc_up_mix(q4g_stream_t s, const q4a_hc_mix & a) {
         break;
         Q4_WTYPES(Q4_CASE)
 #undef Q4_CASE
+        case q4::T_I8G128:
+            k = &q4k_hc_up_mix_entry<q4g_hc_mix_nt, q4::T_I8G128>;
+            break;
         default:
             throw q4::error("q4g_hc_up_mix: no decoder for type " + std::to_string(a.w_up.type));
     }

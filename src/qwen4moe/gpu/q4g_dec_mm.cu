@@ -288,6 +288,12 @@ inline int q4g_dec_bf16_v2_nt(int g32, int tot_out, int n_cu) {
 }  // namespace
 
 void q4g_dec_bf16_v2(q4g_stream_t s, const q4a_mm & a, int n_cu) {
+#if defined(Q4_GPU_EMU) && Q4_EMU_WARP < 32
+    (void) s;
+    (void) a;
+    (void) n_cu;
+    throw q4::error("dec_bf16_v2: requires sub-group width >= 32");
+#else
     q4a_check_mm(a, "gemv");
     const int    tc   = q4_gemv_tc(a.T);
     const int    g32  = q4g_dec_bf16_v2_g32(a.w.n_in, a.w.n_out);
@@ -309,9 +315,17 @@ void q4g_dec_bf16_v2(q4g_stream_t s, const q4a_mm & a, int n_cu) {
 #undef Q4_DEC_BF16V2_PICK
     Q4_LAUNCH(k, dim3((unsigned) grid), dim3((unsigned) nt), qlds, s, a);
     Q4G_CHECK(Q4G(GetLastError)());
+#endif
 }
 
 void q4g_dec_bf16_v2_multi(q4g_stream_t s, const q4a_mm * a, int n, int n_cu) {
+#if defined(Q4_GPU_EMU) && Q4_EMU_WARP < 32
+    (void) s;
+    (void) a;
+    (void) n;
+    (void) n_cu;
+    throw q4::error("dec_bf16_v2_multi: requires sub-group width >= 32");
+#else
     q4a_mm b[4]    = {};
     int    tot_out = 0;
     for (int i = 0; i < n; ++i) {
@@ -343,9 +357,18 @@ void q4g_dec_bf16_v2_multi(q4g_stream_t s, const q4a_mm * a, int n, int n_cu) {
     Q4_LAUNCH(k, dim3((unsigned) (s0 + s1 + s2 + s3)), dim3((unsigned) nt), qlds, s, b[0], b[1], b[2], b[3], s0, s1,
               s2);
     Q4G_CHECK(Q4G(GetLastError)());
+#endif
 }
 
 void q4g_dec_bf16_v2_swiglu(q4g_stream_t s, const q4a_mm & a, const float * shgu, int32_t ld_shgu, int n_cu) {
+#if defined(Q4_GPU_EMU) && Q4_EMU_WARP < 32
+    (void) s;
+    (void) a;
+    (void) shgu;
+    (void) ld_shgu;
+    (void) n_cu;
+    throw q4::error("dec_bf16_v2_swiglu: requires sub-group width >= 32");
+#else
     q4a_check_mm(a, "gemv");
     const int    tc   = q4_gemv_tc(a.T);
     const int    nt   = q4g_dec_bf16_v2_nt(1, a.w.n_out, n_cu);
@@ -364,14 +387,25 @@ void q4g_dec_bf16_v2_swiglu(q4g_stream_t s, const q4a_mm & a, const float * shgu
 #undef Q4_DEC_BF16V2SW_PICK
     Q4_LAUNCH(k, dim3((unsigned) grid), dim3((unsigned) nt), qlds, s, a, shgu, ld_shgu);
     Q4G_CHECK(Q4G(GetLastError)());
+#endif
 }
 
 void q4g_quant_i8g128(q4g_stream_t s, const float * x, int32_t ldx, int32_t T, int32_t n_in, uint8_t * y) {
+#if defined(Q4_GPU_EMU) && Q4_EMU_WARP < 32
+    (void) s;
+    (void) x;
+    (void) ldx;
+    (void) T;
+    (void) n_in;
+    (void) y;
+    throw q4::error("quant_i8g128: requires sub-group width >= 32");
+#else
     const uint64_t rb = q4_i8g128_row_bytes(n_in);
     const dim3     gr((unsigned) (n_in / 128), (unsigned) ((T + 7) / 8), 1u);
     auto *         k = &q4k_quant_i8g128_entry<q4k_dec_nt>;
     Q4_LAUNCH(k, gr, dim3((unsigned) q4k_dec_nt), 0u, s, x, ldx, T, n_in, y, rb);
     Q4G_CHECK(Q4G(GetLastError)());
+#endif
 }
 
 namespace {
@@ -401,6 +435,13 @@ inline void q4a_check_i8g128(const q4a_mm & a, const char * what, bool need_x = 
 }  // namespace
 
 void q4g_dec_i8g128(q4g_stream_t s, const q4a_mm & a, const uint8_t * xq, int n_cu) {
+#if defined(Q4_GPU_EMU) && Q4_EMU_WARP < 32
+    (void) s;
+    (void) a;
+    (void) xq;
+    (void) n_cu;
+    throw q4::error("dec_i8g128: requires sub-group width >= 32");
+#else
     q4a_check_i8g128(a, "dec_i8g128");
     const int      tc   = q4_gemv_tc(a.T);
     const int      nt   = q4g_dec_i8g128_nt(a.w.n_out, n_cu);
@@ -421,9 +462,18 @@ void q4g_dec_i8g128(q4g_stream_t s, const q4a_mm & a, const uint8_t * xq, int n_
 #undef Q4_DEC_I8_PICK
     Q4_LAUNCH(k, dim3((unsigned) grid), dim3((unsigned) nt), 0u, s, a, xq, rb);
     Q4G_CHECK(Q4G(GetLastError)());
+#endif
 }
 
 void q4g_dec_i8g128_multi(q4g_stream_t s, const q4a_mm * a, int n, const uint8_t * xq, int n_cu) {
+#if defined(Q4_GPU_EMU) && Q4_EMU_WARP < 32
+    (void) s;
+    (void) a;
+    (void) n;
+    (void) xq;
+    (void) n_cu;
+    throw q4::error("dec_i8g128_multi: requires sub-group width >= 32");
+#else
     q4a_mm b[4]    = {};
     int    tot_out = 0;
     for (int i = 0; i < n; ++i) {
@@ -455,9 +505,18 @@ void q4g_dec_i8g128_multi(q4g_stream_t s, const q4a_mm * a, int n, const uint8_t
     Q4_LAUNCH(k, dim3((unsigned) (s0 + s1 + s2 + s3)), dim3((unsigned) nt), 0u, s, b[0], b[1], b[2], b[3], xq, rb, s0,
               s1, s2);
     Q4G_CHECK(Q4G(GetLastError)());
+#endif
 }
 
 void q4g_dec_i8g128_swiglu(q4g_stream_t s, const q4a_mm & a, const float * shgu, int32_t ld_shgu, int n_cu) {
+#if defined(Q4_GPU_EMU) && Q4_EMU_WARP < 32
+    (void) s;
+    (void) a;
+    (void) shgu;
+    (void) ld_shgu;
+    (void) n_cu;
+    throw q4::error("dec_i8g128_swiglu: requires sub-group width >= 32");
+#else
     q4a_check_i8g128(a, "dec_i8g128_swiglu", false);
     const int    tc   = q4_gemv_tc(a.T);
     const int    nt   = q4g_dec_bf16_v2_nt(1, a.w.n_out, n_cu);
@@ -476,6 +535,7 @@ void q4g_dec_i8g128_swiglu(q4g_stream_t s, const q4a_mm & a, const float * shgu,
 #undef Q4_DEC_I8SW_PICK
     Q4_LAUNCH(k, dim3((unsigned) grid), dim3((unsigned) nt), qlds, s, a, shgu, ld_shgu);
     Q4G_CHECK(Q4G(GetLastError)());
+#endif
 }
 
 inline int q4g_dec_i8g128_f32x_g32(int n_in, int tot_out) {
@@ -483,6 +543,12 @@ inline int q4g_dec_i8g128_f32x_g32(int n_in, int tot_out) {
 }
 
 void q4g_dec_i8g128_f32x(q4g_stream_t s, const q4a_mm & a, int n_cu) {
+#if defined(Q4_GPU_EMU) && Q4_EMU_WARP < 32
+    (void) s;
+    (void) a;
+    (void) n_cu;
+    throw q4::error("dec_i8g128_f32x: requires sub-group width >= 32");
+#else
     q4a_check_i8g128(a, "dec_i8g128_f32x");
     const int    tc   = q4_gemv_tc(a.T);
     const int    g32  = q4g_dec_i8g128_f32x_g32(a.w.n_in, a.w.n_out);
@@ -504,9 +570,17 @@ void q4g_dec_i8g128_f32x(q4g_stream_t s, const q4a_mm & a, int n_cu) {
 #undef Q4_DEC_I8F32_PICK
     Q4_LAUNCH(k, dim3((unsigned) grid), dim3((unsigned) nt), qlds, s, a);
     Q4G_CHECK(Q4G(GetLastError)());
+#endif
 }
 
 void q4g_dec_mixed_v2_multi(q4g_stream_t s, const q4a_mm * a, int n, int n_cu) {
+#if defined(Q4_GPU_EMU) && Q4_EMU_WARP < 32
+    (void) s;
+    (void) a;
+    (void) n;
+    (void) n_cu;
+    throw q4::error("dec_mixed_v2_multi: requires sub-group width >= 32");
+#else
     q4a_mm b[4]    = {};
     int    tot_out = 0;
     for (int i = 0; i < n; ++i) {
@@ -542,9 +616,18 @@ void q4g_dec_mixed_v2_multi(q4g_stream_t s, const q4a_mm * a, int n, int n_cu) {
     Q4_LAUNCH(k, dim3((unsigned) (s0 + s1 + s2 + s3)), dim3((unsigned) nt), qlds, s, b[0], b[1], b[2], b[3], s0, s1,
               s2);
     Q4G_CHECK(Q4G(GetLastError)());
+#endif
 }
 
 void q4g_dec_i8g128_swiglu_f32(q4g_stream_t s, const q4a_mm & a, const float * shgu, int32_t ld_shgu, int n_cu) {
+#if defined(Q4_GPU_EMU) && Q4_EMU_WARP < 32
+    (void) s;
+    (void) a;
+    (void) shgu;
+    (void) ld_shgu;
+    (void) n_cu;
+    throw q4::error("dec_i8g128_swiglu_f32: requires sub-group width >= 32");
+#else
     q4a_check_i8g128(a, "dec_i8g128_swiglu_f32", false);
     const int    tc   = q4_gemv_tc(a.T);
     const int    nt   = q4g_dec_bf16_v2_nt(1, a.w.n_out, n_cu);
@@ -563,6 +646,7 @@ void q4g_dec_i8g128_swiglu_f32(q4g_stream_t s, const q4a_mm & a, const float * s
 #undef Q4_DEC_I8SWF32_PICK
     Q4_LAUNCH(k, dim3((unsigned) grid), dim3((unsigned) nt), qlds, s, a, shgu, ld_shgu);
     Q4G_CHECK(Q4G(GetLastError)());
+#endif
 }
 
 void q4g_dec_mm(q4g_stream_t s, const q4a_mm & a, int scale_cu) {

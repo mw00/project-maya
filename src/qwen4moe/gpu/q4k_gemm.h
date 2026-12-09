@@ -172,7 +172,17 @@ Q4_DEV void q4k_gemm(const q4_item & it, unsigned char * lds, const q4a_mm & a) 
                 const int r = r0 + i;
                 if (r < a.w.n_out) {
                     const uint8_t * row = base + (uint64_t) r * a.w.row_bytes;
-                    if (L == 32) {
+                    if constexpr (TYPE == q4::T_I8G128) {
+                        const float * sc = reinterpret_cast<const float *>(row + n);
+                        for (int e = b0; e < b1; ++e) {
+                            const float wv = (float) (int8_t) row[e] * sc[e >> 7];
+                            const int   kx = kx0 + (e - b0);
+                            Q4_UNROLL
+                            for (int c = 0; c < 4; ++c) {
+                                acc[i][c] = q4_fma(wv, xs[(t0 + c) * XC + kx], acc[i][c]);
+                            }
+                        }
+                    } else if (L == 32) {
                         q4k_gemm_row<TYPE, 32>(row, b0, b1, kx0, xs, XC, t0, acc[i]);
                     } else {
                         q4k_gemm_row<TYPE, q4k_min_seg<q4d<TYPE>::QK>::L>(row, b0, b1, kx0, xs, XC, t0, acc[i]);

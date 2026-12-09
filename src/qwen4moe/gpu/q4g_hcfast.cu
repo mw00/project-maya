@@ -102,6 +102,12 @@ void q4g_hc_up_mix_q4k(q4g_stream_t s, const q4a_hc_mix & a) {
 }
 
 void q4g_hc_up_mix_bf16_v2(q4g_stream_t s, const q4a_hc_mix & a, int n_cu) {
+#if defined(Q4_GPU_EMU) && Q4_EMU_WARP < 32
+    (void) s;
+    (void) a;
+    (void) n_cu;
+    throw q4::error("hc_up_mix_bf16_v2: requires sub-group width >= 32");
+#else
     q4a_check_hc_mix(a);
     const int    tc   = a.T <= 1 ? 1 : (a.T <= 2 ? 2 : (a.T <= 4 ? 4 : 8));
     const int    g256 = (a.n_embd + 7) / 8;
@@ -121,9 +127,16 @@ void q4g_hc_up_mix_bf16_v2(q4g_stream_t s, const q4a_hc_mix & a, int n_cu) {
 #undef Q4_HC_BF16V2_PICK
     Q4_LAUNCH(k, dim3((unsigned) gx, 1u, 1u), dim3((unsigned) nt), lds, s, a);
     Q4G_CHECK(Q4G(GetLastError)());
+#endif
 }
 
 void q4g_hc_up_mix_i8g128(q4g_stream_t s, const q4a_hc_mix & a, int n_cu) {
+#if defined(Q4_GPU_EMU) && Q4_EMU_WARP < 32
+    (void) s;
+    (void) a;
+    (void) n_cu;
+    throw q4::error("hc_up_mix_i8g128: requires sub-group width >= 32");
+#else
     if (a.w_up.type != q4::T_I8G128 || a.w_up.n_in <= 0 || (a.w_up.n_in % 128) != 0 ||
         a.w_up.row_bytes != q4_i8g128_row_bytes(a.w_up.n_in) || a.w_up.data == nullptr || a.T < 1 || a.T > 8 ||
         a.hc != 4 || a.n_embd <= 0 || a.w_up.n_out != 4 * a.n_embd || a.lo == nullptr || a.xn == nullptr ||
@@ -148,6 +161,7 @@ void q4g_hc_up_mix_i8g128(q4g_stream_t s, const q4a_hc_mix & a, int n_cu) {
 #undef Q4_HC_I8_PICK
     Q4_LAUNCH(k, dim3((unsigned) gx, 1u, 1u), dim3((unsigned) nt), lds, s, a);
     Q4G_CHECK(Q4G(GetLastError)());
+#endif
 }
 
 #if defined(Q4_GPU_CUDA)

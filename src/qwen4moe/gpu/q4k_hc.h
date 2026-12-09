@@ -63,41 +63,56 @@ Q4_DEV float q4k_hc_seg_dot(const uint8_t * row, const float * x, int e0, int n,
 // group past the last output element, or an empty rank) calls the shuffle anyway and returns +0 (rule R5).
 template <uint32_t TYPE>
 Q4_DEV float q4k_hc_row_dot(const q4_item & it, const uint8_t * row, const float * x, int k) {
-    const int lr    = q4_seg_len(k);
-    float     lanes = 0.0f;  // this lane's chain
-    switch (lr) {
-        case 1:
-            for (int s = q4_lane16(it); s < k; s += 16) {
-                lanes = q4k_hc_seg_dot<TYPE, 1>(row, x, s, 1, lanes);
+    if constexpr (TYPE == q4::T_I8G128) {
+        const float * sc    = k > 0 ? reinterpret_cast<const float *>(row + k) : nullptr;
+        const int     lr    = q4_seg_len(k);
+        float         lanes = 0.0f;
+        for (int s = q4_lane16(it); s * lr < k; s += 16) {
+            const int e0 = s * lr;
+            const int n  = k - e0 < lr ? k - e0 : lr;
+            for (int j = 0; j < n; ++j) {
+                const int e = e0 + j;
+                lanes       = q4_fma((float) (int8_t) row[e] * sc[e >> 7], x[e], lanes);
             }
-            break;
-        case 2:
-            for (int s = q4_lane16(it); s * 2 < k; s += 16) {
-                lanes = q4k_hc_seg_dot<TYPE, 2>(row, x, s * 2, k - s * 2 < 2 ? k - s * 2 : 2, lanes);
-            }
-            break;
-        case 4:
-            for (int s = q4_lane16(it); s * 4 < k; s += 16) {
-                lanes = q4k_hc_seg_dot<TYPE, 4>(row, x, s * 4, k - s * 4 < 4 ? k - s * 4 : 4, lanes);
-            }
-            break;
-        case 8:
-            for (int s = q4_lane16(it); s * 8 < k; s += 16) {
-                lanes = q4k_hc_seg_dot<TYPE, 8>(row, x, s * 8, k - s * 8 < 8 ? k - s * 8 : 8, lanes);
-            }
-            break;
-        case 16:
-            for (int s = q4_lane16(it); s * 16 < k; s += 16) {
-                lanes = q4k_hc_seg_dot<TYPE, 16>(row, x, s * 16, k - s * 16 < 16 ? k - s * 16 : 16, lanes);
-            }
-            break;
-        default:
-            for (int s = q4_lane16(it); s * 32 < k; s += 16) {
-                lanes = q4k_hc_seg_dot<TYPE, 32>(row, x, s * 32, k - s * 32 < 32 ? k - s * 32 : 32, lanes);
-            }
-            break;
+        }
+        return q4_sum16(it, lanes);
+    } else {
+        const int lr    = q4_seg_len(k);
+        float     lanes = 0.0f;  // this lane's chain
+        switch (lr) {
+            case 1:
+                for (int s = q4_lane16(it); s < k; s += 16) {
+                    lanes = q4k_hc_seg_dot<TYPE, 1>(row, x, s, 1, lanes);
+                }
+                break;
+            case 2:
+                for (int s = q4_lane16(it); s * 2 < k; s += 16) {
+                    lanes = q4k_hc_seg_dot<TYPE, 2>(row, x, s * 2, k - s * 2 < 2 ? k - s * 2 : 2, lanes);
+                }
+                break;
+            case 4:
+                for (int s = q4_lane16(it); s * 4 < k; s += 16) {
+                    lanes = q4k_hc_seg_dot<TYPE, 4>(row, x, s * 4, k - s * 4 < 4 ? k - s * 4 : 4, lanes);
+                }
+                break;
+            case 8:
+                for (int s = q4_lane16(it); s * 8 < k; s += 16) {
+                    lanes = q4k_hc_seg_dot<TYPE, 8>(row, x, s * 8, k - s * 8 < 8 ? k - s * 8 : 8, lanes);
+                }
+                break;
+            case 16:
+                for (int s = q4_lane16(it); s * 16 < k; s += 16) {
+                    lanes = q4k_hc_seg_dot<TYPE, 16>(row, x, s * 16, k - s * 16 < 16 ? k - s * 16 : 16, lanes);
+                }
+                break;
+            default:
+                for (int s = q4_lane16(it); s * 32 < k; s += 16) {
+                    lanes = q4k_hc_seg_dot<TYPE, 32>(row, x, s * 32, k - s * 32 < 32 ? k - s * 32 : 32, lanes);
+                }
+                break;
+        }
+        return q4_sum16(it, lanes);
     }
-    return q4_sum16(it, lanes);
 }
 
 // ----------------------------------------------------------------------------------------------------------------

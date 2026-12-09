@@ -1786,6 +1786,30 @@ void test_kernels2_gguf_zero_and_parity(const std::string & gguf_name) {
             const q4g_stream_t st = static_cast<q4g_stream_t>(gops->stream(L));
             q4a_mm a36 = a;
             a36.y      = dy1;
+#if defined(Q4_GPU_EMU) && Q4_EMU_WARP < 32
+            CHECK(!q4g_dec_bf16_v2_supported(a36), "dec_bf16_v2 (%dx%d): must be refused below 32 lanes", mc.n_out,
+                  mc.n_in);
+            bool refused = false;
+            try {
+                q4g_dec_bf16_v2(st, a36, 36);
+            } catch (const q4::error &) {
+                refused = true;
+            }
+            CHECK(refused, "dec_bf16_v2 (%dx%d): direct launcher must refuse below 32 lanes", mc.n_out, mc.n_in);
+            fb->set_fast(true);
+            fb->set_kernels2(true);
+            ops->mm(L, a36);
+            std::vector<float> y_gen(ref.size());
+            ops->copy(L, y_gen.data(), dy1, ref.size() * 4);
+            ops->sync(L);
+            double max_rel = 0.0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                const double d = std::fabs((double) y_gen[i] - (double) ref[i]);
+                max_rel        = std::max(max_rel, d / std::max(1.0, std::fabs((double) ref[i])));
+            }
+            CHECK(max_rel <= 1e-5, "dec_bf16_v2 (%dx%d) general fallback: max_rel %.3e > 1e-5", mc.n_out, mc.n_in,
+                  max_rel);
+#else
             q4g_dec_bf16_v2(st, a36, 36);
             q4a_mm a170 = a;
             a170.y      = dy2;
@@ -1811,6 +1835,7 @@ void test_kernels2_gguf_zero_and_parity(const std::string & gguf_name) {
             ops->sync(L);
             CHECK(std::memcmp(y1.data(), y36.data(), y1.size() * 4) == 0,
                   "dec_bf16_v2 (%dx%d): T=1 vs T=4 tok0 must be bit-identical", mc.n_out, mc.n_in);
+#endif
         }
         ops->release(0, dw, q4_mem::device);
         ops->release(0, dx, q4_mem::device);
@@ -1872,6 +1897,30 @@ void test_kernels2_gguf_zero_and_parity(const std::string & gguf_name) {
             const q4g_stream_t st = static_cast<q4g_stream_t>(gops->stream(L));
             q4a_hc_mix m36 = h.mix;
             m36.mixed      = dm1;
+#if defined(Q4_GPU_EMU) && Q4_EMU_WARP < 32
+            CHECK(!q4g_hc_up_mix_bf16_v2_supported(m36), "hc_up_mix_bf16_v2: must be refused below 32 lanes");
+            bool refused = false;
+            try {
+                q4g_hc_up_mix_bf16_v2(st, m36, 36);
+            } catch (const q4::error &) {
+                refused = true;
+            }
+            CHECK(refused, "hc_up_mix_bf16_v2: direct launcher must refuse below 32 lanes");
+            q4a_hc h_gen     = h;
+            h_gen.mix.mixed  = dm1;
+            fb->set_fast(true);
+            fb->set_kernels2(true);
+            ops->hc_up_mix(L, h_gen);
+            std::vector<float> y_gen(ref.size());
+            ops->copy(L, y_gen.data(), dm1, ref.size() * 4);
+            ops->sync(L);
+            double max_rel = 0.0;
+            for (size_t i = 0; i < ref.size(); ++i) {
+                const double d = std::fabs((double) y_gen[i] - (double) ref[i]);
+                max_rel        = std::max(max_rel, d / std::max(1.0, std::fabs((double) ref[i])));
+            }
+            CHECK(max_rel <= 1e-5, "hc_up_mix_bf16_v2 general fallback: max_rel %.3e > 1e-5", max_rel);
+#else
             q4g_hc_up_mix_bf16_v2(st, m36, 36);
             q4a_hc_mix m170 = h.mix;
             m170.mixed      = dm2;
@@ -1897,6 +1946,7 @@ void test_kernels2_gguf_zero_and_parity(const std::string & gguf_name) {
             ops->sync(L);
             CHECK(std::memcmp(y1.data(), y36.data(), y1.size() * 4) == 0,
                   "hc_up_mix_bf16_v2: T=1 vs T=4 tok0 must be bit-identical");
+#endif
         }
         ops->release(0, dw, q4_mem::device);
         ops->release(0, dlo, q4_mem::device);
@@ -2004,6 +2054,43 @@ void test_kernels2_gguf_zero_and_parity(const std::string & gguf_name) {
         aq.w.data      = dwq;
         aq.w.type      = q4::T_I8G128;
         aq.w.row_bytes = rb;
+#if defined(Q4_GPU_EMU) && Q4_EMU_WARP < 32
+        CHECK(!q4g_dec_i8g128_supported(aq), "dec_i8g128: must be refused below 32 lanes");
+        auto check_refuses = [&](const char * name, auto && fn) {
+            bool refused = false;
+            try {
+                fn();
+            } catch (const q4::error &) {
+                refused = true;
+            }
+            CHECK(refused, "%s: direct launcher must refuse below 32 lanes", name);
+        };
+        aq.y = dy1;
+        check_refuses("quant_i8g128", [&]() { q4g_quant_i8g128(st, dx, N_IN, T, N_IN, dxq); });
+        check_refuses("dec_i8g128", [&]() { q4g_dec_i8g128(st, aq, dxq, 36); });
+        check_refuses("dec_i8g128_f32x", [&]() { q4g_dec_i8g128_f32x(st, aq, 36); });
+        q4a_mm mix_ops[2] = {aref, aq};
+        mix_ops[0].y      = dy1;
+        mix_ops[1].y      = dy2;
+        CHECK(!q4g_dec_mixed_v2_multi_supported(mix_ops, 2), "dec_mixed_v2_multi: must be refused below 32 lanes");
+        check_refuses("dec_mixed_v2_multi", [&]() { q4g_dec_mixed_v2_multi(st, mix_ops, 2, 36); });
+        fb->set_fast(true);
+        fb->set_kernels2(true);
+        ops->mm(L, aq);
+        std::vector<float> y_gen(ref.size());
+        ops->copy(L, y_gen.data(), dy1, ref.size() * 4);
+        ops->sync(L);
+        double max_rel = 0.0, sum_sq = 0.0, ref_sq = 0.0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            const double d = std::fabs((double) y_gen[i] - (double) ref[i]);
+            max_rel        = std::max(max_rel, d / std::max(1.0, std::fabs((double) ref[i])));
+            sum_sq += d * d;
+            ref_sq += (double) ref[i] * (double) ref[i];
+        }
+        const double rms_rel = std::sqrt(sum_sq / std::max(1.0, ref_sq));
+        CHECK(rms_rel <= 1e-2 && max_rel <= 4e-2, "dec_i8g128 general fallback: rms_rel %.3e max_rel %.3e", rms_rel,
+              max_rel);
+#else
         q4g_quant_i8g128(st, dx, N_IN, T, N_IN, dxq);
         aq.y = dy1;
         q4g_dec_i8g128(st, aq, dxq, 36);
@@ -2080,6 +2167,7 @@ void test_kernels2_gguf_zero_and_parity(const std::string & gguf_name) {
         CHECK(std::memcmp(m0_36.data(), m0_170.data(), ref.size() * 4) == 0 &&
                   std::memcmp(m1_36.data(), m1_170.data(), ref.size() * 4) == 0,
               "dec_mixed_v2_multi: n_cu=36 vs 170 must be bit-identical");
+#endif
 
         ops->release(0, dwb, q4_mem::device);
         ops->release(0, dwq, q4_mem::device);
@@ -2139,6 +2227,24 @@ void test_kernels2_gguf_zero_and_parity(const std::string & gguf_name) {
         mq.w_up.type       = q4::T_I8G128;
         mq.w_up.row_bytes  = hrb;
         mq.mixed           = dm1;
+#if defined(Q4_GPU_EMU) && Q4_EMU_WARP < 32
+        CHECK(!q4g_hc_up_mix_i8g128_supported(mq), "hc_up_mix_i8g128: must be refused below 32 lanes");
+        check_refuses("hc_up_mix_i8g128", [&]() { q4g_hc_up_mix_i8g128(st, mq, 36); });
+        q4a_hc hhq_op      = hh;
+        hhq_op.mix         = mq;
+        fb->set_fast(true);
+        fb->set_kernels2(true);
+        ops->hc_up_mix(L, hhq_op);
+        std::vector<float> hm_gen(href.size());
+        ops->copy(L, hm_gen.data(), dm1, href.size() * 4);
+        ops->sync(L);
+        double hrel = 0.0;
+        for (size_t i = 0; i < href.size(); ++i) {
+            const double d = std::fabs((double) hm_gen[i] - (double) href[i]);
+            hrel           = std::max(hrel, d / std::max(1.0, std::fabs((double) href[i])));
+        }
+        CHECK(hrel <= 2e-2, "hc_up_mix_i8g128 general fallback: max_rel %.3e > 2e-2", hrel);
+#else
         q4g_hc_up_mix_i8g128(st, mq, 36);
         mq.mixed = dm2;
         q4g_hc_up_mix_i8g128(st, mq, 170);
@@ -2163,6 +2269,7 @@ void test_kernels2_gguf_zero_and_parity(const std::string & gguf_name) {
         ops->sync(L);
         CHECK(std::memcmp(hm1.data(), hm36.data(), hm1.size() * 4) == 0,
               "hc_up_mix_i8g128: T=1 vs T=4 tok0 must be bit-identical");
+#endif
         ops->release(0, hdw, q4_mem::device);
         ops->release(0, hdwq, q4_mem::device);
         ops->release(0, dlo, q4_mem::device);
