@@ -134,6 +134,8 @@ jobs:
   # does not have (Q4_TINY_OPTIONAL, as in the job above); they are tested on the test PCs.
   # Not on Windows: the emulation runs its GPU threads as POSIX fibers (cmake/qwen4moe.cmake says what a port needs).
   qwen4moe-emu:
+    # (about five runner-hours a push in all: only where runner time is free, the public repository)
+    if: ${{ !github.event.repository.private }}
     runs-on: ubuntu-latest
     timeout-minutes: 240
     strategy:
