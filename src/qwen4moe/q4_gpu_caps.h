@@ -7,8 +7,9 @@
 //
 // Shared environment switches:
 //   MAYA_Q4_GPU_N_SM_OVERRIDE=<N>     test-only override of effective unit count (SMs / CUs / Xe-cores)
-//   MAYA_Q4_GPU_SCALE=off|auto|on     enable adaptive >80-unit scaling paths (default: off; flips to auto after
-//                                     RTX 5090 verification; GPUs <= 80 units stay bit-identical to v1.2.6 in auto)
+//   MAYA_Q4_GPU_SCALE=auto|off|on     adaptive launch sizing from the device's unit count (default: auto = active
+//                                     above 80 units only, so GPUs <= 80 units keep the fixed sizes; off = fixed
+//                                     sizes on every GPU; on = adaptive sizing on any GPU)
 //   MAYA_Q4_GPU_KERNELS2=auto|off|on  enable rebuilt shared kernels (default: auto = on for FITQ, off for GGUF)
 //   MAYA_Q4_GPU_DENSE8=auto|off|on    enable 8-bit group-128 dense weights (default: auto = on for FITQ, off for GGUF,
 //                                     never active under --repeatable)
@@ -35,13 +36,11 @@ inline const char * q4_gpu_scale_mode_name(q4_gpu_scale_mode m) {
     return "off";
 }
 
-// Reads MAYA_Q4_GPU_SCALE (off | auto | on). Default is off until high-SM (>80) scaling is verified on RTX 5090.
+// Reads MAYA_Q4_GPU_SCALE (auto | off | on). Default (unset or empty) is auto: adaptive sizing above 80 units,
+// fixed sizes at 80 units or below. Any other value that is not auto / on / 1 selects off, the fixed sizes.
 inline q4_gpu_scale_mode q4_gpu_scale_env() {
     const char * e = std::getenv("MAYA_Q4_GPU_SCALE");
-    if (e == nullptr || *e == '\0') {
-        return q4_gpu_scale_mode::off;
-    }
-    if (std::strcmp(e, "auto") == 0) {
+    if (e == nullptr || *e == '\0' || std::strcmp(e, "auto") == 0) {
         return q4_gpu_scale_mode::auto_mode;
     }
     if (std::strcmp(e, "on") == 0 || std::strcmp(e, "1") == 0) {

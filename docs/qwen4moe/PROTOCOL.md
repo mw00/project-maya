@@ -99,10 +99,11 @@ checklist `serve/test_qwen4moe_contract.py` follows.
   kept conversations are still kept; default 0).
   GPU backend switches: `MAYA_Q4_GPU_MOE_WIDE` (default 1: enables the wide-row zero-shared-memory fast MoE decode
   kernels for wider quants such as `IQ4_XS`, `IQ4_NL`, `Q5_K`, `Q6_K` and `Q8_0` on NVIDIA CUDA and AMD HIP; set to 0
-  to turn off; `--repeatable` always uses the canonical path), `MAYA_Q4_GPU_SCALE` (`off` | `auto` | `on`, default
-  `off`: enables adaptive launch sizing for large GPUs with more than 80 compute units — SMs, CUs or Xe-cores — across
-  prompt reading, decode and attention; `auto` activates only above 80 units, `on` forces adaptive sizing on any GPU;
-  experimental above 80 units, not yet run on a real large card), and test hook `MAYA_Q4_GPU_N_SM_OVERRIDE` (test-only
+  to turn off; `--repeatable` always uses the canonical path), `MAYA_Q4_GPU_SCALE` (`auto` | `off` | `on`, default
+  `auto`: adaptive launch sizing across prompt reading, decode and attention, derived from the GPU's compute units —
+  SMs, CUs or Xe-cores; `auto` activates it only above 80 units, so a GPU of 80 units or fewer keeps the fixed sizes;
+  `off` keeps the fixed sizes on every GPU; `on` forces adaptive sizing on any GPU; `--repeatable` is the canonical
+  path in every state), and test hook `MAYA_Q4_GPU_N_SM_OVERRIDE` (test-only
   positive integer overriding the reported compute-unit count to exercise large-GPU launch paths on smaller cards;
   default unset).
   `--prompt-cache N` sets the restore points kept (it wins over `MAYA_Q4_SNAPSHOTS`). A

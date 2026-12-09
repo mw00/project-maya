@@ -1106,6 +1106,108 @@ void test_multi_gpu(const std::string & name) {
 }
 #endif
 
+// --repeatable is the canonical path whatever MAYA_Q4_GPU_SCALE says and whatever unit count the device reports
+// (MAYA_Q4_GPU_N_SM_OVERRIDE): the default (auto) above 80 units, the fixed sizes (off) and forced adaptive sizing
+// (on) give the bits of a run with neither variable set: prompt rows, decode rows, the state record and the drafts.
+void test_repeatable_scale(const std::string & name) {
+    auto set_env = [](const char * k, const char * v) {
+#if defined(_WIN32)
+        _putenv_s(k, v != nullptr ? v : "");
+#else
+        if (v != nullptr) {
+            setenv(k, v, 1);
+        } else {
+            unsetenv(k);
+        }
+#endif
+    };
+    const char *      prev_sc  = std::getenv("MAYA_Q4_GPU_SCALE");
+    const char *      prev_ov  = std::getenv("MAYA_Q4_GPU_N_SM_OVERRIDE");
+    const bool        had_sc   = prev_sc != nullptr;
+    const bool        had_ov   = prev_ov != nullptr;
+    const std::string saved_sc = had_sc ? prev_sc : "";
+    const std::string saved_ov = had_ov ? prev_ov : "";
+
+    std::unique_ptr<q4::model> m = q4::model::load("bench/qwen4moe/" + name + ".gguf");
+    const int64_t              V = m->hp().n_vocab;
+    std::vector<int32_t>       prompt(12);
+    for (size_t i = 0; i < prompt.size(); ++i) {
+        prompt[i] = (int32_t) ((i * 7 + 3) % (size_t) V);
+    }
+    struct run_out {
+        std::vector<float>   rows;   // every prompt row, then two decode rows
+        std::vector<uint8_t> state;  // the sequence as bytes after them
+        std::vector<int32_t> drafts;
+        std::vector<float>   draft_p;
+    };
+    auto run = [&](const char * scale, const char * units, bool want_scaled) {
+        set_env("MAYA_Q4_GPU_SCALE", scale);
+        set_env("MAYA_Q4_GPU_N_SM_OVERRIDE", units);
+        q4::gpu_backend_options o;
+        o.n_ctx         = 128;
+        o.n_seq_max     = 2;
+        o.n_ubatch      = 16;
+        o.kv_type       = "f32";
+        o.repeatable    = true;
+        o.mtp           = m->has_mtp();
+        o.verify_window = 4;
+        o.devices       = {0};
+        {
+            q4::gpu_backend_options oc{};
+            oc.devices = {0};
+            auto ops   = q4::make_gpu_dev_ops(oc);
+            if (units != nullptr || scale != nullptr) {
+                CHECK(ops->info(0).caps.scale_enabled == want_scaled,
+                      "repeatable_scale: scale %s, units %s: adaptive sizing is %s on the device, expected %s",
+                      scale ? scale : "(unset)", units ? units : "(unset)",
+                      ops->info(0).caps.scale_enabled ? "on" : "off", want_scaled ? "on" : "off");
+            }
+        }
+        auto          g = q4::make_gpu_backend(*m, o);
+        const int32_t s = g->seq_new();
+        run_out       r;
+        r.rows          = append(*g, s, prompt, q4::logits_mode::all);
+        int32_t cur     = greedy(r.rows, V);
+        for (int step = 0; step < 2; ++step) {
+            const std::vector<float> row = append(*g, s, {cur}, q4::logits_mode::last);
+            r.rows.insert(r.rows.end(), row.begin(), row.end());
+            cur = greedy(row, V);
+        }
+        g->seq_write(s, r.state);
+        if (m->has_mtp()) {
+            g->draft_p(s, cur, 3, 0.0f, r.drafts, r.draft_p);
+        }
+        return r;
+    };
+    const run_out ref = run(nullptr, nullptr, false);
+    struct combo {
+        const char * scale;
+        const char * units;
+        bool         scaled;
+    };
+    const combo combos[] = {
+        {nullptr, "170", true},  // the default on a large device
+        {nullptr, "82", true},   // the default just above the threshold
+        {"off", "170", false},   // the fixed sizes on a large device
+        {"on", "36", true},      // adaptive sizing forced on a small device
+    };
+    for (const combo & c : combos) {
+        const run_out r   = run(c.scale, c.units, c.scaled);
+        const bool    eq  = r.rows.size() == ref.rows.size() &&
+                            std::memcmp(r.rows.data(), ref.rows.data(), ref.rows.size() * sizeof(float)) == 0;
+        const bool    eqs = r.state == ref.state;
+        const bool    eqd = r.drafts == ref.drafts && r.draft_p.size() == ref.draft_p.size() &&
+                            (ref.draft_p.empty() || std::memcmp(r.draft_p.data(), ref.draft_p.data(),
+                                                                ref.draft_p.size() * sizeof(float)) == 0);
+        CHECK(eq && eqs && eqd, "repeatable_scale: scale %s, units %s differs from the plain run (rows %d state %d drafts %d)",
+              c.scale ? c.scale : "(unset)", c.units ? c.units : "(unset)", (int) eq, (int) eqs, (int) eqd);
+    }
+    set_env("MAYA_Q4_GPU_SCALE", had_sc ? saved_sc.c_str() : nullptr);
+    set_env("MAYA_Q4_GPU_N_SM_OVERRIDE", had_ov ? saved_ov.c_str() : nullptr);
+    std::printf("  repeatable_scale (%s): %zu scale / unit-count settings give the plain run bit for bit\n", name.c_str(),
+                sizeof(combos) / sizeof(combos[0]));
+}
+
 // Verify that single-launch verify-window fast norm (rows = T * hc, set_verify_window(true)) is bit-for-bit identical
 // to the previous per-token split (T launches of rows = hc, what win_rows_ did on cc >= 80), while non-window
 // multi-row norms stay on canonical q4g_norm when scale is off and --repeatable (no set_fast) always stays canonical.
@@ -2398,6 +2500,7 @@ int main(int argc, char ** argv) {
     bool                     verify_norm_only = false;
     bool                     kernels2_only    = false;
     bool                     i8g128_imma_only = false;
+    bool                     repeatable_scale_only = false;
     std::vector<std::string> names;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--multi-only") {
@@ -2410,6 +2513,8 @@ int main(int argc, char ** argv) {
             kernels2_only = true;
         } else if (std::string(argv[i]) == "--i8g128-imma-only") {
             i8g128_imma_only = true;
+        } else if (std::string(argv[i]) == "--repeatable-scale-only") {
+            repeatable_scale_only = true;
         } else {
             names.push_back(argv[i]);
         }
@@ -2421,6 +2526,15 @@ int main(int argc, char ** argv) {
             CHECK(false, "i8g128_imma: %s", e.what());
         }
         std::printf("test_backend (i8g128_imma): %s (%d failures)\n", g_fail ? "FAILED" : "ok", g_fail);
+        return g_fail ? 1 : 0;
+    }
+    if (repeatable_scale_only) {
+        try {
+            test_repeatable_scale(names.empty() ? "q4tiny-sparse" : names[0]);
+        } catch (const std::exception & e) {
+            CHECK(false, "repeatable_scale: %s", e.what());
+        }
+        std::printf("test_backend (repeatable_scale): %s (%d failures)\n", g_fail ? "FAILED" : "ok", g_fail);
         return g_fail ? 1 : 0;
     }
     if (kernels2_only) {
@@ -2462,6 +2576,7 @@ int main(int argc, char ** argv) {
         try {
             test_verify_window_norm();
             test_kernels2_gguf_zero_and_parity(names[0]);
+            test_repeatable_scale(names[0]);
             test_budget(names[0]);
             test_multi_gpu(names[0]);
         } catch (const std::exception & e) {
@@ -2474,6 +2589,7 @@ int main(int argc, char ** argv) {
         try {
             test_verify_window_norm();
             test_kernels2_gguf_zero_and_parity(names[0]);
+            test_repeatable_scale(names[0]);
         } catch (const std::exception & e) {
             CHECK(false, "verify_window_norm: %s", e.what());
         }
