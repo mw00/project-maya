@@ -3708,6 +3708,64 @@ def vs_env(env=None) -> dict:
     return env
 
 
+def _norm_win_path(p: str) -> str:
+    return p.strip().replace("\\", "/").rstrip("/").lower()
+
+
+def stale_msvc_cache(build_dir: Path, vcvars, vcvars_extra: str = "", conf=()) -> str | None:
+    """When build_dir/CMakeCache.txt pins an MSVC cl.exe from a different Visual Studio install or toolset than
+    `vcvars` + `vcvars_extra` will put on INCLUDE/LIB, return a short reason (else None) - mixing cl.exe and
+    headers/libs from two VS installs fails at link with LNK1120 (#1367).  Skips builds that pass their own
+    C/C++ compiler (HIP clang, SYCL icx) or whose cache does not use cl.exe."""
+    if not vcvars or any(str(c).startswith(("-DCMAKE_CXX_COMPILER=", "-DCMAKE_C_COMPILER=")) for c in conf):
+        return None
+    cache = build_dir / "CMakeCache.txt"
+    if not cache.is_file():
+        return None
+    try:
+        text = cache.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    m = (re.search(r"^CMAKE_CXX_COMPILER:FILEPATH=(.+)$", text, re.M)
+         or re.search(r"^CMAKE_C_COMPILER:FILEPATH=(.+)$", text, re.M))
+    if not m:
+        return None
+    cached_raw = m.group(1).strip()
+    cached = _norm_win_path(cached_raw)
+    if not cached.endswith("/cl.exe"):
+        return None
+    vc_parts = _norm_win_path(str(vcvars)).split("/")
+    if len(vc_parts) < 4 or vc_parts[-3:-1] != ["auxiliary", "build"]:
+        return None
+    msvc_root = "/".join(vc_parts[:-3]) + "/tools/msvc/"
+    if not cached.startswith(msvc_root):
+        return f"cached compiler {cached_raw} is from another Visual Studio install than {vcvars}"
+    mv = re.search(r"-vcvars_ver=(\d+\.\d+)", vcvars_extra or "")
+    if mv:
+        want = mv.group(1)
+        rel = cached[len(msvc_root):]
+        if not rel.startswith(want + ".") and not rel.startswith(want + "/"):
+            return f"cached compiler {cached_raw} does not match requested MSVC toolset {want}"
+    return None
+
+
+def clear_stale_msvc_cache(build_dir: Path, vcvars, vcvars_extra: str = "", conf=()) -> bool:
+    """Remove CMakeCache.txt and CMakeFiles in `build_dir` when stale_msvc_cache() flags a compiler mismatch."""
+    reason = stale_msvc_cache(build_dir, vcvars, vcvars_extra, conf)
+    if not reason:
+        return False
+    say(f"  Clearing stale CMake cache in {build_dir.name} ({reason}) ...")
+    try:
+        (build_dir / "CMakeCache.txt").unlink(missing_ok=True)
+        cmf = build_dir / "CMakeFiles"
+        if cmf.exists():
+            shutil.rmtree(cmf)
+    except OSError as e:
+        warn(f"could not clear stale CMake cache in {build_dir} ({e}); delete CMakeCache.txt and CMakeFiles manually")
+        return False
+    return True
+
+
 def cmake_steps(conf, build, env, bat_name: str, vcvars=None, nvcc=None, what="the engine",
                 log="build-engine.log") -> str | None:
     """CMake's configure, then its build (once more when that stops: it continues where it stopped).  None when both
@@ -3731,6 +3789,8 @@ def cmake_steps(conf, build, env, bat_name: str, vcvars=None, nvcc=None, what="t
         extra, note = S.vcvars_args(vcvars, nvcc)           # (the toolset a CUDA release takes: issue #992)
         if note:
             warn(note)
+        if "-B" in conf:
+            clear_stale_msvc_cache(Path(conf[conf.index("-B") + 1]), vcvars, extra, conf)
         bat.write_text(f'@echo off\r\ncall "{vcvars}"{extra} >nul\r\n{cmdline(conf)} || exit /b 3\r\n{cmdline(build)} && exit /b 0'
                        '\r\necho   (the build stopped - trying it once more: it continues where it stopped)\r\n'
                        f'{cmdline(build)} || exit /b 4\r\n', encoding="utf-8")
