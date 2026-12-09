@@ -14,14 +14,14 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | flags (this tool) | 129 | 54 | 57 | 48 | 24 | 63 | 264 |
 | flags (plan 3C) | 129 | 54 | 57 | 48 | 24 | 63 | 264 |
-| INFO / STAT keys | 46 | 83 | 39 | 41 | 41 | 48 | 136 |
-| GEN keys | 24 | 30 | 18 | 14 | 16 | 18 | 42 |
+| INFO / STAT keys | 46 | 86 | 39 | 41 | 41 | 48 | 139 |
+| GEN keys | 24 | 34 | 18 | 14 | 16 | 18 | 46 |
 
 - The flag counts are the plan's: every engine's and the 264 distinct ones.
 - docs/SETTINGS.md: 722 rows of its setting tables name a setting (ds4 207, hy4 116, ik2 79, maya 229, mm3 44, shared 47); 1 more names none and is not an item (`Models page: Refusal ablation`). 615 of the rows name an environment variable, 94 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (615).
 - Branches on a family, an engine_kind or an engine's program name: maya.py 141, serve/server.py 19, serve/models.py 52.
 
-Rows: 115 (done 32, partial 23, planned 35, open 2, n/a 23).
+Rows: 116 (done 32, partial 23, planned 35, open 2, n/a 24).
 
 ## 2. The rows
 
@@ -39,6 +39,7 @@ Rows: 115 (done 32, partial 23, planned 35, open 2, n/a 23).
 | `cpu-threads` | The CPU threads the engine computes with (--cpu-threads); INFO cpu_threads | maya, ds4, mm3, hy4, ling | done | `--cpu-threads`, `key:cpu_threads` | `tests/qwen4moe/test_serve.cpp`, `tests/qwen4moe/test_ref.cpp` | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9) |
 | `cuda-graphs` | CUDA graphs for decode (ling --no-graph; STAT graphs, launches) | maya, mm3, ik2, ling | planned: GPU backend (G12), 3A (CUDA graphs for decode) | - | - | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | - |
 | `debug-dumps` | Internal dumps and traces for bisection (maya --dump-layers / --dump-halves / --dump-residual / --dump-final-r / --dump-mixed / --dump-routing, hy4 --trace / --top, ik2 --dump-*) | maya, ds4, mm3, hy4 | n/a: one engine's debug switches; maya-qwen4moe's bisection tools are its oracle tests (Step 1, 3.2) and its log | - | - | - | - | - | - | - |
+| `deepseek-native-grammar` | DeepSeek native GBNF capability, grammar file paths and request-state replay | ds4 | n/a: native GBNF is implemented only by maya-ds4; maya-qwen4moe does not advertise or accept these capabilities or request fields | - | - | - | - | - | - | - |
 | `direct-io` | Reading experts from the SSD: direct (unbuffered) reads (ling --direct), the reads in flight | maya, ds4, ling | planned: GPU backend (G12), 3A (direct I/O) | - | - | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | - |
 | `draft-length` | How long a draft runs: a confidence floor, a cumulative cut, more drafts after a kept streak (--spec, --spec-min-p, --spec-k, hy4 --draft / --draft-floor / --draft-more / --draft-sure / --draft-streak / --draft-trial, ling --draft-cum); INFO spec_min_p | maya, hy4, ik2, ling | partial: the confidence floor (--spec-min-p, GEN spec_min_p, INFO spec_min_p), the joint cut (GEN spec_cum), the drafts offered whatever their confidence (GEN spec_n_min), the inputs one round checks (GEN spec) and an adaptive length are built (test_draft.cpp); the floor learned per PC by calibration: 3A (Draft length adapts, Calibration) | `--spec-min-p`, `key:spec_min_p`, `gen:spec_min_p`, `gen:spec_cum`, `gen:spec_n_min` | `tests/qwen4moe/test_draft.cpp` | CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6) | CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6) | CPU reference only: the SYCL backend drafts nothing yet (backend::draft, 4.7) | Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI only (ubuntu-latest, CPU, tiny GGUFs); the hardware harness's row f on a CPU; no test PC yet (Step 9) |
 | `draft-stats` | What drafting did, per request (STAT / DONE: drafts kept and offered, rounds, verify time; DP lines) | maya, ds4, mm3, hy4, ik2, ling | partial: per request the DONE's drafts kept / offered and a DP line (ds_* MTP, lk_* lookup, pos=), and STAT draft_rounds, draft_ms, verify_ms with drafting on (test_draft.cpp, the harness's row f); with --parallel above 1 (DP <rid>): 3A (Drafting with --parallel above 1) | `key:draft_rounds`, `key:draft_ms`, `key:verify_ms`, `code:src/qwen4moe/q4_draft.cpp:DP ` | `tests/qwen4moe/test_draft.cpp`, `tools/test_qwen4moe_hw_validate.py` | CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6) | CPU reference only: the GPU backends draft nothing yet (backend::draft, 4.1-4.6) | CPU reference only: the SYCL backend drafts nothing yet (backend::draft, 4.7) | Linux: CPU path in CI; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI only (ubuntu-latest, CPU, tiny GGUFs); the hardware harness's row f on a CPU; no test PC yet (Step 9) |
@@ -234,6 +235,13 @@ Internal dumps and traces for bisection (maya --dump-layers / --dump-halves / --
 
 - Flags: `--dump-final-r` (maya), `--dump-halves` (maya), `--dump-layers` (maya), `--dump-mixed` (maya), `--dump-residual` (maya), `--dump-routing` (maya), `--top` (hy4), `--trace` (hy4), `--verbose` (ds4, mm3, hy4)
 - docs/SETTINGS.md: 1 row: `--dump-routing`
+
+### deepseek-native-grammar
+
+DeepSeek native GBNF capability, grammar file paths and request-state replay
+
+- INFO / STAT keys: `grammar` (ds4), `grammar_hex` (ds4), `grammar_replay` (ds4)
+- GEN keys: `grammar` (ds4), `grammar_after` (ds4), `grammar_hex` (ds4), `grammar_prefix` (ds4)
 
 ### direct-io
 
@@ -1263,6 +1271,9 @@ A key's kind: INFO or STAT (a line that starts with the word), fragment (a piece
 | `experts_vram` | mm3 (INFO) | expert-vram-tier |
 | `gpu_commit_capped_gb` | maya (INFO), ds4 (INFO) | windows-commit |
 | `gpus` | ik2 (INFO) | expert-split-gpus |
+| `grammar` | ds4 (INFO) | deepseek-native-grammar |
+| `grammar_hex` | ds4 (INFO) | deepseek-native-grammar |
+| `grammar_replay` | ds4 (INFO) | deepseek-native-grammar |
 | `graphs` | ling (STAT) | cuda-graphs |
 | `helper` | ds4 (fragment) | helper-gpu |
 | `helper_allocated_bytes` | ds4 (INFO) | helper-gpu |
@@ -1364,6 +1375,10 @@ Keys whose name the engine fills in at run time (checked by hand; the rows of th
 | `cvec` | maya | control-vectors |
 | `dspark_conf` | ds4, mm3, hy4 | other-drafters |
 | `dspark_cum` | ds4 | other-drafters |
+| `grammar` | ds4 | deepseek-native-grammar |
+| `grammar_after` | ds4 | deepseek-native-grammar |
+| `grammar_hex` | ds4 | deepseek-native-grammar |
+| `grammar_prefix` | ds4 | deepseek-native-grammar |
 | `logit_bias` | maya, ds4 | logit-bias |
 | `logprobs` | ds4 | logprobs |
 | `lookup` | ling | lookup-drafting |

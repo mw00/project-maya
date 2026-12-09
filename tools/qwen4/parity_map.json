@@ -1652,6 +1652,20 @@
    "tested_on": "CI only (ubuntu-latest, CPU, tiny GGUFs); no test PC yet (Step 9)"
   },
   {
+   "id": "deepseek-native-grammar",
+   "feature": "DeepSeek native GBNF capability, grammar file paths and request-state replay",
+   "covers": [
+    "key:ds4/grammar",
+    "key:ds4/grammar_hex",
+    "key:ds4/grammar_replay",
+    "gen:ds4/grammar",
+    "gen:ds4/grammar_after",
+    "gen:ds4/grammar_hex",
+    "gen:ds4/grammar_prefix"
+   ],
+   "status": "n/a: native GBNF is implemented only by maya-ds4; maya-qwen4moe does not advertise or accept these capabilities or request fields"
+  },
+  {
    "id": "logit-bias",
    "feature": "logit_bias per request (also how the server's ignore_eos works); INFO logit_bias",
    "covers": [
