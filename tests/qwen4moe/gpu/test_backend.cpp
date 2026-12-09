@@ -1376,6 +1376,223 @@ void test_verify_window_norm() {
                 sizeof(cases) / sizeof(cases[0]));
 }
 
+// Verify T=1 vs window (T=4) bit-for-bit parity in q4g_dec_mm, q4g_shexp_gu_swiglu, and q4g_gemv_exact across
+// every lane-group count the scaled planners can return (scale_cu in {0, 36, 80, 82, 96, 108, 128, 170}).
+void test_dec_mm_and_gemvx_t1_vs_window() {
+#if !defined(Q4_GPU_SYCL)
+    q4::gpu_backend_options opt{};
+    opt.devices = {0};
+    auto   ops  = q4::make_gpu_dev_ops(opt);
+    auto * gops = dynamic_cast<q4g_ops_base *>(ops.get());
+    CHECK(gops != nullptr, "dec_mm_t1_vs_window: q4g_ops_base missing");
+    if (gops == nullptr) {
+        return;
+    }
+    const q4_launch    L{0, q4_queue_compute};
+    const q4g_stream_t st = static_cast<q4g_stream_t>(gops->stream(L));
+
+    constexpr int n_in  = 1024;  // 4 super-blocks of 256, 32 blocks of 32
+    constexpr int n_out = 64;    // hits g32 in {1, 2, 4, 8} across scale_cu
+    constexpr int T     = 4;
+    uint32_t      rng   = 0x51a7c3d1u;
+    auto          nextf = [&]() -> float {
+        rng = rng * 1664525u + 1013904223u;
+        return ((float) (rng >> 8) * (1.0f / 16777216.0f) - 0.5f) * 1.5f;
+    };
+    auto nextb = [&]() -> uint8_t {
+        rng = rng * 1664525u + 1013904223u;
+        return (uint8_t) (rng >> 24);
+    };
+
+    std::vector<float> hx((size_t) T * (size_t) n_in);
+    for (float & v : hx) {
+        v = nextf();
+    }
+    auto * dx    = static_cast<float *>(ops->alloc(0, hx.size() * sizeof(float), q4_mem::device));
+    auto * dy_w  = static_cast<float *>(ops->alloc(0, (size_t) T * (size_t) n_out * sizeof(float), q4_mem::device));
+    auto * dy_1  = static_cast<float *>(ops->alloc(0, (size_t) T * (size_t) n_out * sizeof(float), q4_mem::device));
+    ops->copy(L, dx, hx.data(), hx.size() * sizeof(float));
+
+    const int scale_cus[] = {0, 36, 80, 82, 96, 108, 128, 170};
+
+    auto make_weights = [&](uint32_t ty, uint64_t & rb) -> std::vector<uint8_t> {
+        if (ty == q4::T_F32) {
+            rb = (uint64_t) n_in * 4u;
+            std::vector<uint8_t> buf((size_t) n_out * (size_t) rb);
+            float *              fp = reinterpret_cast<float *>(buf.data());
+            for (int i = 0; i < n_out * n_in; ++i) {
+                fp[i] = nextf();
+            }
+            return buf;
+        }
+        if (ty == q4::T_BF16) {
+            rb = (uint64_t) n_in * 2u;
+            std::vector<uint8_t> buf((size_t) n_out * (size_t) rb);
+            uint16_t *           bp = reinterpret_cast<uint16_t *>(buf.data());
+            for (int i = 0; i < n_out * n_in; ++i) {
+                float    v = nextf();
+                uint32_t u = 0;
+                std::memcpy(&u, &v, 4);
+                bp[i] = (uint16_t) (u >> 16);
+            }
+            return buf;
+        }
+        if (ty == q4::T_Q8_0) {
+            rb = (uint64_t) (n_in / 32) * 34u;
+            std::vector<uint8_t> buf((size_t) n_out * (size_t) rb);
+            for (int r = 0; r < n_out; ++r) {
+                for (int b = 0; b < n_in / 32; ++b) {
+                    uint8_t *      p = buf.data() + (size_t) r * (size_t) rb + (size_t) b * 34u;
+                    const uint16_t d = (uint16_t) (0x2c00u + (nextb() & 0x03ffu));
+                    std::memcpy(p, &d, 2);
+                    for (int j = 2; j < 34; ++j) {
+                        p[j] = nextb();
+                    }
+                }
+            }
+            return buf;
+        }
+        const size_t blk_b = ty == q4::T_Q4_K ? 144u : (ty == q4::T_Q5_K ? 176u : 210u);
+        rb                 = (uint64_t) (n_in / 256) * blk_b;
+        std::vector<uint8_t> buf((size_t) n_out * (size_t) rb);
+        for (int r = 0; r < n_out; ++r) {
+            for (int b = 0; b < n_in / 256; ++b) {
+                uint8_t * p = buf.data() + (size_t) r * (size_t) rb + (size_t) b * blk_b;
+                for (size_t j = 0; j < blk_b; ++j) {
+                    p[j] = nextb();
+                }
+                const uint16_t d0 = (uint16_t) (0x2c00u + (nextb() & 0x03ffu));
+                const uint16_t d1 = (uint16_t) (0x2800u + (nextb() & 0x03ffu));
+                if (ty == q4::T_Q6_K) {
+                    std::memcpy(p + 208, &d0, 2);
+                } else {
+                    std::memcpy(p, &d0, 2);
+                    std::memcpy(p + 2, &d1, 2);
+                }
+            }
+        }
+        return buf;
+    };
+
+    const uint32_t dec_types[] = {q4::T_F32, q4::T_BF16, q4::T_Q4_K, q4::T_Q5_K, q4::T_Q8_0};
+    for (uint32_t ty : dec_types) {
+        uint64_t rb  = 0;
+        auto     hw  = make_weights(ty, rb);
+        auto *   dw  = static_cast<uint8_t *>(ops->alloc(0, hw.size(), q4_mem::device));
+        ops->copy(L, dw, hw.data(), hw.size());
+        q4a_mm a{};
+        a.w.data      = dw;
+        a.w.type      = ty;
+        a.w.n_out     = n_out;
+        a.w.n_in      = n_in;
+        a.w.row_bytes = rb;
+        a.x           = dx;
+        a.ldx         = n_in;
+        a.ldy         = n_out;
+        for (int scu : scale_cus) {
+            q4a_mm aw = a;
+            aw.y      = dy_w;
+            aw.T      = T;
+            q4g_dec_mm(st, aw, scu);
+            for (int t = 0; t < T; ++t) {
+                q4a_mm a1 = a;
+                a1.x      = dx + (int64_t) t * n_in;
+                a1.y      = dy_1 + (int64_t) t * n_out;
+                a1.T      = 1;
+                q4g_dec_mm(st, a1, scu);
+            }
+            std::vector<float> yw((size_t) T * (size_t) n_out), y1((size_t) T * (size_t) n_out);
+            ops->copy(L, yw.data(), dy_w, yw.size() * sizeof(float));
+            ops->copy(L, y1.data(), dy_1, y1.size() * sizeof(float));
+            ops->sync(L);
+            CHECK(std::memcmp(yw.data(), y1.data(), yw.size() * sizeof(float)) == 0,
+                  "q4g_dec_mm type=%u scale_cu=%d: T=4 window differs from T=1", ty, scu);
+        }
+        ops->release(0, dw, q4_mem::device);
+    }
+
+    // Fused Q5_K shared-expert gate+up+SwiGLU
+    {
+        uint64_t rb  = 0;
+        auto     hg  = make_weights(q4::T_Q5_K, rb);
+        auto     hu  = make_weights(q4::T_Q5_K, rb);
+        auto *   dg  = static_cast<uint8_t *>(ops->alloc(0, hg.size(), q4_mem::device));
+        auto *   du  = static_cast<uint8_t *>(ops->alloc(0, hu.size(), q4_mem::device));
+        ops->copy(L, dg, hg.data(), hg.size());
+        ops->copy(L, du, hu.data(), hu.size());
+        q4a_mm g{}, u{};
+        g.w.data = dg; g.w.type = q4::T_Q5_K; g.w.n_out = n_out; g.w.n_in = n_in; g.w.row_bytes = rb;
+        u.w.data = du; u.w.type = q4::T_Q5_K; u.w.n_out = n_out; u.w.n_in = n_in; u.w.row_bytes = rb;
+        g.x = u.x = dx; g.ldx = u.ldx = n_in; g.ldy = u.ldy = n_out;
+        for (int scu : scale_cus) {
+            q4a_mm gw = g, uw = u;
+            gw.y = uw.y = dy_w;
+            gw.T = uw.T = T;
+            q4g_shexp_gu_swiglu(st, gw, uw, dy_w, scu);
+            for (int t = 0; t < T; ++t) {
+                q4a_mm g1 = g, u1 = u;
+                g1.x = u1.x = dx + (int64_t) t * n_in;
+                g1.y = u1.y = dy_1 + (int64_t) t * n_out;
+                g1.T = u1.T = 1;
+                q4g_shexp_gu_swiglu(st, g1, u1, dy_1 + (int64_t) t * n_out, scu);
+            }
+            std::vector<float> yw((size_t) T * (size_t) n_out), y1((size_t) T * (size_t) n_out);
+            ops->copy(L, yw.data(), dy_w, yw.size() * sizeof(float));
+            ops->copy(L, y1.data(), dy_1, y1.size() * sizeof(float));
+            ops->sync(L);
+            CHECK(std::memcmp(yw.data(), y1.data(), yw.size() * sizeof(float)) == 0,
+                  "q4g_shexp_gu_swiglu scale_cu=%d: T=4 window differs from T=1", scu);
+        }
+        ops->release(0, dg, q4_mem::device);
+        ops->release(0, du, q4_mem::device);
+    }
+
+    // Exact GEMV (Q6_K, Q4_K, Q8_0) with tiled_decode=false (the HIP / Volta path)
+    const uint32_t gemvx_types[] = {q4::T_Q6_K, q4::T_Q4_K, q4::T_Q8_0};
+    for (uint32_t ty : gemvx_types) {
+        uint64_t rb  = 0;
+        auto     hw  = make_weights(ty, rb);
+        auto *   dw  = static_cast<uint8_t *>(ops->alloc(0, hw.size(), q4_mem::device));
+        ops->copy(L, dw, hw.data(), hw.size());
+        q4a_mm a{};
+        a.w.data      = dw;
+        a.w.type      = ty;
+        a.w.n_out     = n_out;
+        a.w.n_in      = n_in;
+        a.w.row_bytes = rb;
+        a.x           = dx;
+        a.ldx         = n_in;
+        a.ldy         = n_out;
+        for (int scu : scale_cus) {
+            q4a_mm aw = a;
+            aw.y      = dy_w;
+            aw.T      = T;
+            q4g_gemv_exact(st, aw, 0, 0, false, scu);
+            for (int t = 0; t < T; ++t) {
+                q4a_mm a1 = a;
+                a1.x      = dx + (int64_t) t * n_in;
+                a1.y      = dy_1 + (int64_t) t * n_out;
+                a1.T      = 1;
+                q4g_gemv_exact(st, a1, 0, 0, false, scu);
+            }
+            std::vector<float> yw((size_t) T * (size_t) n_out), y1((size_t) T * (size_t) n_out);
+            ops->copy(L, yw.data(), dy_w, yw.size() * sizeof(float));
+            ops->copy(L, y1.data(), dy_1, y1.size() * sizeof(float));
+            ops->sync(L);
+            CHECK(std::memcmp(yw.data(), y1.data(), yw.size() * sizeof(float)) == 0,
+                  "q4g_gemv_exact type=%u scale_cu=%d: T=4 window differs from T=1", ty, scu);
+        }
+        ops->release(0, dw, q4_mem::device);
+    }
+
+    ops->release(0, dx, q4_mem::device);
+    ops->release(0, dy_w, q4_mem::device);
+    ops->release(0, dy_1, q4_mem::device);
+    std::printf("  dec_mm_and_gemvx_t1_vs_window: T=1 == T=4 bit-for-bit across all %zu scale_cu values\n",
+                sizeof(scale_cus) / sizeof(scale_cus[0]));
+#endif
+}
+
 // Verify MAYA_Q4_GPU_KERNELS2 policy (auto = on for FITQ, off for GGUF; off disables; --repeatable disables),
 // prove GGUF models launch zero kernels2 kernels in auto mode, and verify dec_bf16_v2 + hc_up_mix_bf16_v2 against
 // canonical kernels with 0-bit parity across T=1 vs T=4 and n_cu=36 vs 170.
@@ -2780,6 +2997,7 @@ int main(int argc, char ** argv) {
     if (verify_norm_only) {
         try {
             test_verify_window_norm();
+            test_dec_mm_and_gemvx_t1_vs_window();
         } catch (const std::exception & e) {
             CHECK(false, "verify_window_norm: %s", e.what());
         }
@@ -2805,6 +3023,7 @@ int main(int argc, char ** argv) {
     if (!names.empty()) {
         try {
             test_verify_window_norm();
+            test_dec_mm_and_gemvx_t1_vs_window();
             test_kernels2_gguf_zero_and_parity(names[0]);
             test_repeatable_scale(names[0]);
             test_sm75_tc();
@@ -2820,6 +3039,7 @@ int main(int argc, char ** argv) {
     if (!names.empty()) {
         try {
             test_verify_window_norm();
+            test_dec_mm_and_gemvx_t1_vs_window();
             test_kernels2_gguf_zero_and_parity(names[0]);
             test_repeatable_scale(names[0]);
         } catch (const std::exception & e) {

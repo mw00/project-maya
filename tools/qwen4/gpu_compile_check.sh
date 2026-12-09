@@ -308,7 +308,7 @@ if [ "$LINT" = 1 ]; then
         # every kernel carries Q4S_KERNEL(NT): sub-group, work-group size and device_has(), never the bare attributes
         hits=$(lint_code "$f" | awk '
             /parallel_for/ { pend[NR] = $0 }
-            /Q4S_KERNEL\(/ { for (n in pend) if (NR - n <= 2) delete pend[n] }
+            /Q4S_KERNEL(_GRF256)?\(/ { for (n in pend) if (NR - n <= 2) delete pend[n] }
             /reqd_sub_group_size|reqd_work_group_size|device_has/ { bare[NR] = $0 }
             END {
                 for (n in pend) printf "%d:%s (no Q4S_KERNEL)\n", n, pend[n]

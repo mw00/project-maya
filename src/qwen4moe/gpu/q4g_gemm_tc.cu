@@ -539,10 +539,10 @@ void q4g_tc_launch_hgemm_x22(q4g_stream_t s, const q4a_tc_gemm & g, int scale_n_
 
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
 template <uint32_t WTYPE>
-void q4g_tc_launch_hgemm_hip_bf16_t(q4g_stream_t s, const q4a_tc_gemm & g, int scale_n_cu) {
+void q4g_tc_launch_hgemm_hip_bf16_t(q4g_stream_t s, const q4a_tc_gemm & g, int n_cu) {
     q4g_tc_tile tile{64, 64};
-    if (scale_n_cu > 0) {
-        tile = q4g_tc_pick_tile(g.n_rows, g.mm.T, scale_n_cu, true);
+    if (n_cu > 0) {
+        tile = q4g_tc_pick_tile(g.n_rows, g.mm.T, n_cu, true);
     } else if (g.n_rows >= 128 && g.mm.T >= 128) {
         tile = {128, 128};
     } else if (g.n_rows >= 128) {
@@ -656,10 +656,11 @@ void q4g_gemm_tc(q4g_stream_t s, const q4a_mm & a, const q4g_tc_bufs & b, bool r
         ga.ldk     = ldk;
         ga.is_f8   = 0;
         ga.swz     = swz;
+        const int eff_cu = (caps != nullptr && caps->n_cu > 0) ? caps->n_cu : 0;
         if (a.w.type == q4::T_I8G128) {
-            q4g_tc_launch_hgemm_hip_bf16_t<q4::T_I8G128>(s, ga, scale_n_cu);
+            q4g_tc_launch_hgemm_hip_bf16_t<q4::T_I8G128>(s, ga, eff_cu);
         } else {
-            q4g_tc_launch_hgemm_hip_bf16_t<q4::T_BF16>(s, ga, scale_n_cu);
+            q4g_tc_launch_hgemm_hip_bf16_t<q4::T_BF16>(s, ga, eff_cu);
         }
         return;
     }

@@ -500,7 +500,7 @@ Q4_DEV void q4k_fitq_mma_amd_dense128x128(const q4_item & it, unsigned char * ld
 #    endif
 
 #    if defined(Q4_FITQ_AMD_I8_WMMA) && Q4_FITQ_AMD_I8_WMMA == 11
-#        pragma unroll 1
+        Q4_UNROLL_N(1)
         for (int seg = 0; seg < 4; ++seg) {
             q4_fitq_i4 bf[2];
             Q4_UNROLL for (int ni = 0; ni < 2; ++ni) {
@@ -628,7 +628,7 @@ Q4_DEV void q4k_fitq_mma_amd_dense128x128(const q4_item & it, unsigned char * ld
     constexpr int   rpl_e     = 128 / Q4_WARP;
 
     q4_sync(it);
-#    pragma unroll 1
+    Q4_UNROLL_N(1)
     for (int pass = 0; pass < 4; ++pass) {
         const int32_t col0 = pass * 32;
         if (col0 < nc) {
@@ -684,7 +684,7 @@ Q4_DEV void q4k_fitq_mma_amd_dense128x128(const q4_item & it, unsigned char * ld
 #    endif
             q4_sync(it);
 
-#    pragma unroll 1
+    Q4_UNROLL_N(1)
             for (int sub = 0; sub < 32 / nw_e; ++sub) {
                 const int32_t lc = wv + sub * nw_e;
                 const int32_t c  = col0 + lc;
@@ -694,7 +694,7 @@ Q4_DEV void q4k_fitq_mma_amd_dense128x128(const q4_item & it, unsigned char * ld
                         dv[i] = epi[lc * 128 + lane * rpl_e + i];
                     }
                     const int32_t rid = rid_base + c;
-                    q4k_fitq_amd_epi_128_wave(lane, dv, s_row_ptr, out_signs, raw_r0, log_r0, centre_s8, unit,
+                    q4k_fitq_amd_epi_128_wave(it, lane, dv, s_row_ptr, out_signs, raw_r0, log_r0, centre_s8, unit,
                                               a.x_scale[rid], (float) a.x_sum[rid], out_base + c, true, a.mm, nullptr,
                                               0);
                 }
@@ -736,10 +736,10 @@ Q4_DEV void q4k_fitq_mma11_slab128_packed_fast(const q4_item & it, int32_t * xs_
         const int32_t s1 = (int32_t) (q1 ^ 0x80808080u);
         const int32_t s2 = (int32_t) (q2 ^ 0x80808080u);
         const int32_t s3 = (int32_t) (q3 ^ 0x80808080u);
-        const int32_t o0 = __shfl_xor(s0, 16, 32);
-        const int32_t o1 = __shfl_xor(s1, 16, 32);
-        const int32_t o2 = __shfl_xor(s2, 16, 32);
-        const int32_t o3 = __shfl_xor(s3, 16, 32);
+        const int32_t o0 = q4_shfl_xor(it, s0, 16);
+        const int32_t o1 = q4_shfl_xor(it, s1, 16);
+        const int32_t o2 = q4_shfl_xor(it, s2, 16);
+        const int32_t o3 = q4_shfl_xor(it, s3, 16);
 
         const q4_fitq_i4 af0 = hi ? q4_fitq_i4{o0, o1, o2, o3} : q4_fitq_i4{s0, s1, s2, s3};
         const q4_fitq_i4 af1 = hi ? q4_fitq_i4{s0, s1, s2, s3} : q4_fitq_i4{o0, o1, o2, o3};
@@ -862,7 +862,7 @@ Q4_DEV void q4k_fitq_mma11_slab128_packed_fallback(const q4_item & it, int32_t *
         const int32_t * const xcur    = cur ? xs_buf1 : xs_buf0;
         const int32_t         kt_base = k0 >> 4;
 
-#    pragma unroll 1
+    Q4_UNROLL_N(1)
         for (int p = 0; p < 2; ++p) {
             const int32_t          my_kt = kt_base + 2 * p + hi;
             const uint32_t * const tw    = reinterpret_cast<const uint32_t *>(streams + (uint64_t) my_kt * (uint64_t) tb);
@@ -876,10 +876,10 @@ Q4_DEV void q4k_fitq_mma11_slab128_packed_fallback(const q4_item & it, int32_t *
             const int32_t s1 = (int32_t) (q1 ^ 0x80808080u);
             const int32_t s2 = (int32_t) (q2 ^ 0x80808080u);
             const int32_t s3 = (int32_t) (q3 ^ 0x80808080u);
-            const int32_t o0 = __shfl_xor(s0, 16, 32);
-            const int32_t o1 = __shfl_xor(s1, 16, 32);
-            const int32_t o2 = __shfl_xor(s2, 16, 32);
-            const int32_t o3 = __shfl_xor(s3, 16, 32);
+            const int32_t o0 = q4_shfl_xor(it, s0, 16);
+            const int32_t o1 = q4_shfl_xor(it, s1, 16);
+            const int32_t o2 = q4_shfl_xor(it, s2, 16);
+            const int32_t o3 = q4_shfl_xor(it, s3, 16);
 
             const q4_fitq_i4 af0 = hi ? q4_fitq_i4{o0, o1, o2, o3} : q4_fitq_i4{s0, s1, s2, s3};
             const q4_fitq_i4 af1 = hi ? q4_fitq_i4{s0, s1, s2, s3} : q4_fitq_i4{o0, o1, o2, o3};
@@ -955,7 +955,7 @@ Q4_DEV void q4k_fitq_mma11_slab128_plain8_kloop(const q4_item & it, int32_t * xs
 
         const int             r  = wv * 16 + row;
         const int32_t * const wa = ws_i + r * 16;
-#    pragma unroll 1
+    Q4_UNROLL_N(1)
         for (int seg = 0; seg < 4; ++seg) {
             const int        sw = q4k_fitq_amd_swz16(r, seg);
             const int4       av = *reinterpret_cast<const int4 *>(wa + sw);
@@ -1002,7 +1002,7 @@ Q4_DEV void q4k_fitq_mma11_slab128_epi_col16(const q4_item & it, int32_t * epi, 
     }
     q4_sync(it);
 
-#    pragma unroll 1
+    Q4_UNROLL_N(1)
     for (int sub = 0; sub < 2; ++sub) {
         const int32_t lc = wv + sub * 8;
         const int32_t c  = col0 + lc;
@@ -1012,7 +1012,7 @@ Q4_DEV void q4k_fitq_mma11_slab128_epi_col16(const q4_item & it, int32_t * epi, 
             const int32_t rid   = (a.grouped != 0 && a.shared_x_div > 0)
                                       ? (a.mm.cols[out_base + c] / a.shared_x_div)
                                       : (rid_base + c);
-            q4k_fitq_amd_epi_128_wave(lane, dv, s_row_ptr, out_signs, raw_r0, log_r0, centre_s8, unit, a.x_scale[rid],
+            q4k_fitq_amd_epi_128_wave(it, lane, dv, s_row_ptr, out_signs, raw_r0, log_r0, centre_s8, unit, a.x_scale[rid],
                                       (float) a.x_sum[rid], out_base + c, true, a.mm, nullptr, 0);
         }
     }
@@ -1161,7 +1161,7 @@ Q4_DEV void q4k_fitq_mma_amd_slab128(const q4_item & it, unsigned char * lds, co
     const float     unit      = is_plain ? 1.0f : d.unit;
     int32_t * const epi       = xs_buf0;
 
-#    pragma unroll 1
+    Q4_UNROLL_N(1)
     for (int j = 0; j < 4; ++j) {
         const int32_t col0 = j * 16;
         if (col0 >= nc) {
@@ -1331,7 +1331,7 @@ Q4_DEV void q4k_fitq_mma_amd_slab128(const q4_item & it, unsigned char * lds, co
     constexpr int   rpl_e     = 128 / Q4_WARP;
 
     q4_sync(it);
-#    pragma unroll 1
+    Q4_UNROLL_N(1)
     for (int j = 0; j < 4; ++j) {
         const int32_t col0 = 16 * j;
         if (col0 < nc) {
@@ -1380,7 +1380,7 @@ Q4_DEV void q4k_fitq_mma_amd_slab128(const q4_item & it, unsigned char * lds, co
                     const int32_t rid = (a.grouped != 0 && a.shared_x_div > 0)
                                             ? (a.mm.cols[out_base + c] / a.shared_x_div)
                                             : (rid_base + c);
-                    q4k_fitq_amd_epi_128_wave(lane, dv, s_row_ptr, out_signs, raw_r0, log_r0, centre_s8, unit,
+                    q4k_fitq_amd_epi_128_wave(it, lane, dv, s_row_ptr, out_signs, raw_r0, log_r0, centre_s8, unit,
                                               a.x_scale[rid], (float) a.x_sum[rid], out_base + c, true, a.mm, nullptr,
                                               0);
                 }
@@ -1542,7 +1542,7 @@ Q4_DEV void q4k_fitq_mma_amd_gemm(const q4_item & it, unsigned char * lds, const
     for (int32_t k0 = 0; k0 < K; k0 += 64) {
         const int32_t kt   = (k0 >> 4) + kt_off;
         int32_t *     wdst = ws_i + (m_st * 16 + rr) * q4k_fitq_amd_ld4 + (kt_off << 2);
-        if (!st_ok || log_r0 + rr >= N) {
+        if (!st_ok || log_r0 + rr >= N || kt >= n_kt) {
             wdst[0] = 0;
             wdst[1] = 0;
             wdst[2] = 0;
@@ -1577,8 +1577,9 @@ Q4_DEV void q4k_fitq_mma_amd_gemm(const q4_item & it, unsigned char * lds, const
         }
 
         int32_t * xdst = xs_i + x_col * q4k_fitq_amd_ld4 + (x_seg4 << 2);
-        if (x_col < nc) {
-            const int32_t * xsrc = a.xq + (int64_t) (rid_base + x_col) * k4_stride + (k0 >> 2) + (x_seg4 << 2);
+        const int32_t x_k4 = (k0 >> 2) + (x_seg4 << 2);
+        if (x_col < nc && x_k4 < k4_stride) {
+            const int32_t * xsrc = a.xq + (int64_t) (rid_base + x_col) * k4_stride + x_k4;
             xdst[0]              = xsrc[0];
             xdst[1]              = xsrc[1];
             xdst[2]              = xsrc[2];

@@ -784,8 +784,8 @@ int32_t q4g_fitq_amd_prepare_splitk(q4g_stream_t s, int32_t N, int32_t n_slots, 
             cnt_out = nullptr;
             return 1;
         }
-        (void) hipMemsetAsync(acc_out, 0, (size_t) acc_n * sizeof(int32_t), s);
-        (void) hipMemsetAsync(cnt_out, 0, (size_t) cnt_n * sizeof(uint32_t), s);
+        (void) Q4G(MemsetAsync)(acc_out, 0, (size_t) acc_n * sizeof(int32_t), s);
+        (void) Q4G(MemsetAsync)(cnt_out, 0, (size_t) cnt_n * sizeof(uint32_t), s);
         return ks_amd;
     }
     acc_out = nullptr;
@@ -1085,7 +1085,14 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
     const bool    use_hip_fused =
         use_hip_raw && rot_out == 128 && (N & 127) == 0 && (K & 63) == 0 &&
         hip_smem_lim >= q4k_fitq_mma_amd_slab128_lds();
-    const bool    use_hip = use_hip_fused || (use_hip_raw && hip_smem_lim >= q4k_fitq_mma_amd_lds());
+    if (use_hip_raw && (K & 63) != 0) {
+        static bool noted_k64 = false;
+        if (!noted_k64) {
+            noted_k64 = true;
+            fprintf(stderr, "q4g_fitq_mm_fast: K=%d not a multiple of 64; routing HIP MMA to general dp4a path\n", K);
+        }
+    }
+    const bool    use_hip = use_hip_fused || (use_hip_raw && (K & 63) == 0 && hip_smem_lim >= q4k_fitq_mma_amd_lds());
 #else
     const bool    use_hip       = false;
     const bool    use_hip_fused = false;

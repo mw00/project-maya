@@ -179,7 +179,15 @@ bool q4g_qsa_tc_supported(const q4a_qsa_sel & a, bool kernels2) {
     return false;
 #elif defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
     (void) kernels2;
-    if (a.idim < 16 || a.idim > 128 || a.idim % 16 != 0 || a.ih <= 0 || a.seq.T_cap <= 8) {
+    if (a.idim < 32 || a.idim > 128 || a.idim % 32 != 0 || a.ih <= 0 || a.seq.T_cap <= 8) {
+        if (a.idim > 0 && a.seq.T_cap > 8 && (a.idim < 32 || a.idim > 128 || a.idim % 32 != 0)) {
+            static bool noted = false;
+            if (!noted) {
+                noted = true;
+                fprintf(stderr, "q4g_qsa_tc_supported: idim=%d requires a multiple of 32 in [32, 128]; using general QSA scorer\n",
+                        a.idim);
+            }
+        }
         return false;
     }
     if (a.kv.kv_type != q4a_kv_q8_0 && a.kv.kv_type != q4a_kv_f16) {

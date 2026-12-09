@@ -508,6 +508,9 @@ Q4_DEV void q4k_fitq_dp4a_mm(const q4_item & it, unsigned char * lds, const q4a_
         q4k_fitq_dp4a_strip_run<NT, TC>(it, red_i, base, d, K, N, log_r0, kt0, kt1,
                                         a.xq + (int64_t) rid0 * k4, k4, tc_n, ks_idx, rid0, a.total_rows, a.part_i32,
                                         false, a);
+        if (j0 + TC < nc) {
+            q4_sync(it);
+        }
     }
 }
 

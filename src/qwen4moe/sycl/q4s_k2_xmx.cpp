@@ -1025,10 +1025,12 @@ inline void q4s_k2_gdn_wy_state_body(const q4_item & it, unsigned char * lds, co
 }
 
 inline int q4s_k2_gdn_batch_chunks(const q4a_gdn & a, const q4_gpu_caps * caps) {
+    if (caps == nullptr || caps->l2_bytes == 0u) {
+        return 1;
+    }
     const int    nch_tot = (a.seq.T_cap + q4s_k2_gdn_c - 1) / q4s_k2_gdn_c;
     const size_t per_ch  = q4s_k2_chunk_bytes(a.Hk, a.Hv, a.S);
-    const size_t l2_b    = (caps != nullptr && caps->l2_bytes > 0u) ? caps->l2_bytes : ((size_t) 16u << 20);
-    const size_t budget  = (l2_b * 3u) / 4u;
+    const size_t budget  = (caps->l2_bytes * 3u) / 4u;
     int          bch     = per_ch > 0u ? (int) (budget / per_ch) : 1;
     if (bch < 1) {
         bch = 1;
@@ -1038,24 +1040,6 @@ inline int q4s_k2_gdn_batch_chunks(const q4a_gdn & a, const q4_gpu_caps * caps) 
     }
     return bch;
 }
-
-#if defined(SYCL_EXT_INTEL_GRF_SIZE) && defined(SYCL_EXT_ONEAPI_PROPERTIES)
-template <int NT, class F>
-struct q4s_k2_grf_fn {
-    F fn;
-    void operator()(sycl::nd_item<3> ndi) const { fn(ndi); }
-    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
-        namespace ex = sycl::ext::oneapi::experimental;
-        return ex::properties{ex::sub_group_size<Q4_SYCL_SG>, ex::work_group_size<1, 1, NT>,
-                              ex::device_has<sycl::aspect::fp16>,
-                              sycl::ext::intel::experimental::grf_size<256>};
-    }
-};
-template <int NT, class F>
-inline q4s_k2_grf_fn<NT, F> q4s_k2_make_grf(F fn) {
-    return q4s_k2_grf_fn<NT, F>{fn};
-}
-#endif
 
 }  // namespace
 
@@ -1096,71 +1080,39 @@ void q4s_k2_gdn_wy(sycl::queue & q, const q4a_gdn & a, void * scratch, size_t sc
         if (use_pair) {
             q.submit([&](sycl::handler & h) {
                 q4s_lds_acc lds(q4s_lds_size(q4s_k2_gdn_mat_lds()), h);
-#if defined(SYCL_EXT_INTEL_GRF_SIZE) && defined(SYCL_EXT_ONEAPI_PROPERTIES)
                 h.parallel_for<q4s_k2_k_gdn_wy_mat_p<2>>(
                     q4s_range((size_t) nch_run, (size_t) a.Hk, 1, q4s_k2_gdn_nt),
-                    q4s_k2_make_grf<q4s_k2_gdn_nt>([=](sycl::nd_item<3> ndi) {
+                    Q4S_KERNEL_GRF256(q4s_k2_gdn_nt, [=](sycl::nd_item<3> ndi) {
                         q4s_k2_gdn_wy_mat_body<2>(q4_item(ndi), q4s_lds_ptr(lds), a, wy_raw, c0);
                     }));
-#else
-                h.parallel_for<q4s_k2_k_gdn_wy_mat_p<2>>(
-                    q4s_range((size_t) nch_run, (size_t) a.Hk, 1, q4s_k2_gdn_nt),
-                    [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4s_k2_gdn_nt) {
-                        q4s_k2_gdn_wy_mat_body<2>(q4_item(ndi), q4s_lds_ptr(lds), a, wy_raw, c0);
-                    });
-#endif
             });
         } else {
             q.submit([&](sycl::handler & h) {
                 q4s_lds_acc lds(q4s_lds_size(q4s_k2_gdn_mat_lds()), h);
-#if defined(SYCL_EXT_INTEL_GRF_SIZE) && defined(SYCL_EXT_ONEAPI_PROPERTIES)
                 h.parallel_for<q4s_k2_k_gdn_wy_mat_p<1>>(
                     q4s_range((size_t) nch_run, (size_t) a.Hv, 1, q4s_k2_gdn_nt),
-                    q4s_k2_make_grf<q4s_k2_gdn_nt>([=](sycl::nd_item<3> ndi) {
+                    Q4S_KERNEL_GRF256(q4s_k2_gdn_nt, [=](sycl::nd_item<3> ndi) {
                         q4s_k2_gdn_wy_mat_body<1>(q4_item(ndi), q4s_lds_ptr(lds), a, wy_raw, c0);
                     }));
-#else
-                h.parallel_for<q4s_k2_k_gdn_wy_mat_p<1>>(
-                    q4s_range((size_t) nch_run, (size_t) a.Hv, 1, q4s_k2_gdn_nt),
-                    [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4s_k2_gdn_nt) {
-                        q4s_k2_gdn_wy_mat_body<1>(q4_item(ndi), q4s_lds_ptr(lds), a, wy_raw, c0);
-                    });
-#endif
             });
         }
         if (use_s16) {
             q.submit([&](sycl::handler & h) {
                 q4s_lds_acc lds(q4s_lds_size(q4s_k2_gdn_state_lds<16>()), h);
-#if defined(SYCL_EXT_INTEL_GRF_SIZE) && defined(SYCL_EXT_ONEAPI_PROPERTIES)
                 h.parallel_for<q4s_k2_k_gdn_wy_state<16>>(
                     q4s_range(sgx16, (size_t) a.Hv, 1, 128),
-                    q4s_k2_make_grf<128>([=](sycl::nd_item<3> ndi) {
+                    Q4S_KERNEL_GRF256(128, [=](sycl::nd_item<3> ndi) {
                         q4s_k2_gdn_wy_state_body<16>(q4_item(ndi), q4s_lds_ptr(lds), a, wy_raw, c0, nch_run);
                     }));
-#else
-                h.parallel_for<q4s_k2_k_gdn_wy_state<16>>(
-                    q4s_range(sgx16, (size_t) a.Hv, 1, 128),
-                    [=](sycl::nd_item<3> ndi) Q4S_KERNEL(128) {
-                        q4s_k2_gdn_wy_state_body<16>(q4_item(ndi), q4s_lds_ptr(lds), a, wy_raw, c0, nch_run);
-                    });
-#endif
             });
         } else {
             q.submit([&](sycl::handler & h) {
                 q4s_lds_acc lds(q4s_lds_size(q4s_k2_gdn_state_lds<32>()), h);
-#if defined(SYCL_EXT_INTEL_GRF_SIZE) && defined(SYCL_EXT_ONEAPI_PROPERTIES)
                 h.parallel_for<q4s_k2_k_gdn_wy_state<32>>(
                     q4s_range(sgx32, (size_t) a.Hv, 1, q4s_k2_gdn_nt),
-                    q4s_k2_make_grf<q4s_k2_gdn_nt>([=](sycl::nd_item<3> ndi) {
+                    Q4S_KERNEL_GRF256(q4s_k2_gdn_nt, [=](sycl::nd_item<3> ndi) {
                         q4s_k2_gdn_wy_state_body<32>(q4_item(ndi), q4s_lds_ptr(lds), a, wy_raw, c0, nch_run);
                     }));
-#else
-                h.parallel_for<q4s_k2_k_gdn_wy_state<32>>(
-                    q4s_range(sgx32, (size_t) a.Hv, 1, q4s_k2_gdn_nt),
-                    [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4s_k2_gdn_nt) {
-                        q4s_k2_gdn_wy_state_body<32>(q4_item(ndi), q4s_lds_ptr(lds), a, wy_raw, c0, nch_run);
-                    });
-#endif
             });
         }
     }
