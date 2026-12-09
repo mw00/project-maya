@@ -2904,7 +2904,8 @@ class dev_backend final : public q4::backend {
     // is taken back before any step that uses the full set and given again at the next short step, a page when a
     // sequence takes it. What is idle is read from the running backend (the page allocator's free list, the kind
     // of step), never assumed.
-    //   MAYA_Q4_GPU_EXPERT_LEND=auto|on|off   auto (default): on whenever experts are placed by use
+    //   MAYA_Q4_GPU_EXPERT_LEND=auto|on|off   auto (default): on for a FITQ model whose experts are placed by use,
+    //                                         off for a GGUF model (its A/B showed no gain; "on" asks for it)
     bool expert_lend_wanted() const {
         if (!expert_swap_wanted()) {
             return false;

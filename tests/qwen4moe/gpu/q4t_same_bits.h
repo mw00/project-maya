@@ -214,6 +214,19 @@ inline long long swaps_in(const std::string & text) {
     return b == at ? -1 : std::atoll(text.substr(b, at - b).c_str());
 }
 
+// the number before " stagings" in the same line (experts staged in lent VRAM since the start); -1: no line
+inline long long stagings_in(const std::string & text) {
+    const size_t at = text.rfind(" stagings");
+    if (at == std::string::npos) {
+        return -1;
+    }
+    size_t b = at;
+    while (b > 0 && text[b - 1] >= '0' && text[b - 1] <= '9') {
+        --b;
+    }
+    return b == at ? -1 : std::atoll(text.substr(b, at - b).c_str());
+}
+
 // ---- the models -----------------------------------------------------------------------------------------------
 struct setup {
     fs::path    tmp;                           // the run's scratch folder (removed at the end)
@@ -1087,6 +1100,57 @@ inline void case_answers(const setup & s, const tiny & t) {
     std::printf("  answers, %s: %s (%lld swaps)\n", n, "done", swaps);
 }
 
+// ---- lending idle VRAM to experts (lane HOST's case) -------------------------------------------------------------
+// With half of the experts in RAM, the prompt chunks' idle scratch and the cache pages no sequence holds are lent to
+// RAM-held experts (MAYA_Q4_GPU_EXPERT_LEND; on by default for FITQ, asked for here on GGUF too). The rows must be
+// the bits of the same start without lending: a prompt chunk, tokens one by one, a second chunk in the same
+// conversation (the scratch is taken back and lent again), a second conversation (new cache pages). The run with
+// lending also compares every staged expert with its RAM copy after each step (MAYA_Q4_GPU_EXPERT_LEND_CHECK=1: the
+// backend throws when one differs), and at least one expert must have been staged, or the case proved nothing.
+inline void case_lend(const setup & s, const tiny & t) {
+    const char *               n = t.name.c_str();
+    const int64_t              V = t.m->hp().n_vocab;
+    const std::vector<int32_t> p = tokens(12, (uint32_t) V, 11), p2 = tokens(20, (uint32_t) V, 23);
+    const int                  n_dec = 6;
+    const char * const         side = t.fitq ? "gpu" : nullptr;  // (the CPU side has its own case)
+    start st;
+    const auto both = [&](q4::backend & b) {
+        run_out a = run(b, p, n_dec, V);
+        run_out c = run(b, p2, n_dec, V);  // (run() starts a conversation of its own: other cache pages)
+        a.rows.insert(a.rows.end(), c.rows.begin(), c.rows.end());
+        a.toks.insert(a.toks.end(), c.toks.begin(), c.toks.end());
+        return a;
+    };
+    run_out off, on;
+    {
+        env_scope e({{"MAYA_Q4_GPU_EXPERTS_VRAM", "50"}, {"MAYA_Q4_GPU_RAM_EXPERTS", side}, {"MAYA_Q4_GPU_EXPERT_LEND", "off"}});
+        auto      b = make(*t.m, st);
+        SB_CHECK(b->info().experts_ram > 0, "%s lend: no expert in RAM at 50%%", n);
+        off = both(*b);
+    }
+    long long staged = -1;
+    {
+        env_scope e({{"MAYA_Q4_GPU_EXPERTS_VRAM", "50"},
+                     {"MAYA_Q4_GPU_RAM_EXPERTS", side},
+                     {"MAYA_Q4_GPU_EXPERT_LEND", "on"},
+                     {"MAYA_Q4_GPU_EXPERT_LEND_CHECK", "1"},
+                     {"MAYA_Q4_GPU_RAM_EXPERTS_STATS", "1"}});
+        stderr_capture cap(s.tmp / "lend-stderr.txt");
+        {
+            auto b = make(*t.m, st);
+            on     = both(*b);
+            SB_CHECK(b->info().description.find("lent to experts") != std::string::npos,
+                     "%s lend: the start line does not say memory is lent: %s", n, b->info().description.c_str());
+        }
+        staged = stagings_in(cap.end());
+    }
+    SB_CHECK(staged >= 1, "%s lend: %lld experts staged in lent VRAM in the run (-1: no end-of-run line)", n, staged);
+    SB_CHECK(same_bits(on.rows, off.rows) && on.toks == off.toks,
+             "%s lend: with lending the rows differ from the run without, first at row %lld", n,
+             first_diff(on.rows, off.rows, V));
+    std::printf("  lend, %s: done (%lld experts staged, every one equal to its RAM copy after each step)\n", n, staged);
+}
+
 // ---- the profile over starts ----------------------------------------------------------------------------------
 inline bool says_by_use(const std::string & d) { return d.find("by the use this PC has seen") != std::string::npos; }
 inline bool says_first(const std::string & d) { return d.find("for this first start") != std::string::npos; }
@@ -1679,6 +1743,7 @@ inline int run_all(int argc, char ** argv, int n_dev, int level = 1) {
         pair("capped", 0, fitq_unit, gguf_unit, [&](const tiny & t) { case_capped(s, t); }, false);
         pair("cards", 0, fitq_unit, gguf_unit, [&](const tiny & t) { case_cards(s, t); }, false);
         pair("answers", 0, fitq_run, g_run, [&](const tiny & t) { case_answers(s, t); });
+        pair("lend", 0, fitq_run, g_run, [&](const tiny & t) { case_lend(s, t); });
         pair("profile", 1, fitq_run, g_run, [&](const tiny & t) {
             case_profile(s, t, t.fitq ? "start-fitq" : "start-gguf", false);
             case_profile(s, t, t.fitq ? "d\xC3\xA9part-\xE6\xA8\xA1\xE5\x9E\x8B-fitq" : "d\xC3\xA9part-\xE6\xA8\xA1\xE5\x9E\x8B-gguf", true);
