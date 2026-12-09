@@ -92,6 +92,8 @@ namespace fs = std::filesystem;
 inline int g_fail = 0, g_ok = 0;
 inline int g_skip = 0;  // halves of cases left out for want of a model file
 inline int g_na   = 0;  // cases this platform or this model cannot run
+// what the device layer has to add to an error (the emulation keeps the reason of a refused launch); set by the driver
+inline std::function<std::string()> g_more;
 
 // a path from UTF-8 text and back (the engine takes its paths as UTF-8)
 inline fs::path from_u8(const std::string & s) {
@@ -1623,7 +1625,8 @@ inline int run_all(int argc, char ** argv, int n_dev, int level = 1) {
         try {
             fn();
         } catch (const std::exception & e) {
-            SB_CHECK(false, "%s: %s", name.c_str(), e.what());
+            const std::string more = g_more ? g_more() : std::string();
+            SB_CHECK(false, "%s: %s%s%s", name.c_str(), e.what(), more.empty() ? "" : " | ", more.c_str());
         }
         env_clear();
         g_ok += g_fail == f0 ? 1 : 0;
