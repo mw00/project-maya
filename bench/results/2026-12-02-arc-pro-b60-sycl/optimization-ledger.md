@@ -1822,3 +1822,123 @@ the thread reaches 9.4 ms earlier in the round than the main thread did.
   the join measures.
 - With the setting on: one prompt (a list of integers) and the fifteen patterns. Nothing longer, and no two
   conversations at once.
+
+## `main` at v1.2.8 merged in; the gate of the merged tree; the graphics compiler's code (2026-12-08 and 2026-12-09)
+
+**Why.** v1.2.8 landed while the day's work ran, and the person chose to merge it after the decode step ("they will
+probably add more commits till your work is done, no value in merging early"). The artifacts of this section are in the
+goal's folder, `G016-the-trunk-merged-into-the-branch/a0` (below: `a0/`).
+
+**The merge (`9f80c71e`).** `main` at `78a56599`, 25 commits and 50 files past the common base `b416f306`: 39 of the
+files Qwen4's own sources under `src/qwen4moe/`, 6 its tests, 2 its docs, its build file, `VERSION` (1.2.7 to 1.2.8)
+and `CHANGELOG.md`. None of the 50 is a source the port twins or shadows (`a0/trunk-files.txt`,
+`a0/twins-check.out`), so no twin was regenerated and the translator was not run; the rules over the whole tree
+change nothing on the merged tree (`a0/tree-checks.status`). The changelog was resolved by hand, the port's section
+above v1.2.8's, each side checked against its parent line for line (`a0/what-both-sides-changed.md`). The parity
+inventory is clean on the merged tree as it stands (117 rows, 1746 items; `a0/parity-check-1.out`), so
+`docs/qwen4moe/PARITY.md` was not rewritten.
+
+**The checks of the tree** (`a0/pysuite-*-status.log`, `a0/pysuite-failures.txt`, `a0/tree-checks.status`).
+Maya's Python suites beside `main`'s own on its tree, each a plain checkout: on the merged tree `serve` ran 1622
+tests and `tools` 1882; on `main` at v1.2.8 itself 1574 and 1789. The same three fail on both trees, name for name
+(`serve.test_telemetry.ReaderProcess.test_a_crash_says_its_last_words`,
+`tools.test_maya_hip.HipSetupTests.test_first_run_without_backend_picks_hip_on_an_amd_only_pc`,
+`tools.test_setup_hy4.Fit.test_the_step`), so none of them is this branch's. The pipeline's three selftests 3 of 3,
+the port's script tests 150 in six modules, the parity map's tests 30.
+
+**The build** (21:50 to 22:21 UTC; exit 0; `a0/build-all.status`). Configured again in the cached build directory
+(CMake errors 0), then nine steps: the build identifier's header, one object (`src/ds4/ds4_main.cpp.o`, with the
+version) and seven links - the executables that link `libmaya_sycl_engine.a`, which the decode step's twin changed at
+15:43 UTC, and had not been linked since: `maya-ds4`, `ds4_gguf_test`, `ds4_multi_attn_test`, `ds4_route_count_test`,
+`glm_model_test`, `glmd_ref_parity` and `glmd_width_gpu_test`. GLM's engine came out `67b18405afd7`, the binary from
+before the merge byte for byte (`cmp`). DeepSeek's is `c33cfd7e4d33` (was `e69a690d36a0`).
+
+**The gate on this tree** (22:27 to 23:02 UTC for the steps on the cards, 00:00 to 00:16 UTC on 2026-12-09 for the
+decode; `a0/gate/gate-status.log`, `cardtests-status.log`, `ab-quiet-status.log`):
+
+- DeepSeek's three tests on each B60: 2 of 3. `ds4_route_count` and `ds4_multi_attn_test` pass; `ds4_gguf_test`
+  fails one check - its cause is below.
+- The pipeline's selftests 3 of 3; `moe_parity` alone on each B60 passed (k 3 of 8 with IQ3_XXS down: gate and up
+  167.5 us in the twin's kernels against 99.1 us in the port's on `level_zero:1`, 167.8 against 100.8 on
+  `level_zero:0`; down 136.9 against 48.4 and 138.4 against 49.9); the port's label 17 of 17 on each B60; the stream
+  hand-over with both cards named.
+- The QA of both engines through Maya's server and command line: 21 of 23 for GLM and 21 of 23 for DeepSeek. The
+  two that fail are the same two as at every gate, `cli-help` and `adv-empty-messages`.
+- **Maya-M's fifteen known-answer patterns**, the engine kept from before the merge against the merged tree's - one
+  binary, each a fresh start in one configuration (two B60s, the MI50 helpers in `p2p`, `--parallel 2`, through the
+  server): 12 of 15 against 12 of 15, both pass the same twelve and the twelve answer texts are alike; none lost,
+  none gained (`a0/gate/patterns.log`).
+- **DeepSeek's nineteen**, the engine kept from before the merge (`e69a690d36a0`, the engine the morning's merge
+  built) against the merged tree's, each a fresh start: the merged tree's engine passes 18 of 19, and its nineteen
+  answer texts are the morning's merged engine's word for word - `tickets-word-problem` wrong, with its usual
+  "58.75". The engine kept aside passed 19 in this start, where it failed `tickets-word-problem` in the morning's,
+  so the harness counts that pattern as lost from the reference and says FAIL (`a0/gate/patterns-ds4.log`). It is
+  the reference's own change between two of its starts, not the merged engine's: two of its nineteen texts differ
+  from its run of the morning, `tickets-word-problem` and `code-second-largest` (the four answer files compared
+  text by text, `a0/gate/patterns-ds4-compared.txt`).
+- **The decode** (three interleaved runs a side, 420 tokens, both kernels on in both arms, Maya-M beside an MI50
+  helper on each B60, `helper`, `--parallel 2`): the off arm's engine is the one kept from before the merge and the
+  on arm's the merged tree's - one binary, `67b18405afd7`, so this is the run-to-run band. Off 37.208, 32.822,
+  32.391 ms a token (median 32.822, 30.5 tokens/s); on 32.872, 32.438, 32.463 (median 32.463, 30.8 tokens/s). The
+  six answers are one text (`d61bbf665248adb5`, the text of the afternoon's seven runs), 417 of 418 drafts accepted
+  in each. The first run of all is the slow one, 37.2 ms a token with a prompt of 4.98 s against 2.72 s in the
+  other five; the same engine with the setting off gave 33.084, 32.862, 32.730 in the afternoon. Each run is placed
+  by its engine log's clock (`a0/gate/ab-quiet-placed.txt`): 00:03:02 to 00:03:23, 00:05:47 to 00:06:03, 00:08:31
+  to 00:08:48, 00:11:07 to 00:11:24, 00:13:49 to 00:14:05 and 00:16:27 to 00:16:44 UTC. The session's transcript
+  has no entry between 00:00:44 and 00:16:46 UTC (`a0/gate/turn-ended-evidence.txt`): the agent's turn was ended
+  during every timed run.
+
+**The failing check.** `ds4_gguf_test`'s "kv pack: WMMA partial tiles / empty rows" (T = 16 with 16, 32 and 64
+heads: the port's matrix-core attention kernel, `sparse_attn_wmma_kernel`, the twin's form of Maya's, on tiles that
+are not full and tokens with no rows; every sixteenth head's query zero, a tiny one and a large one; a head with a
+sink of +1e6 and one with a sink of -1e6) asks that every output be finite. On the binaries built before 10:44 UTC
+on 2026-12-08 it holds (2026-11-30, three logs of the DeepSeek goal; the gate of that morning, three runs). On the
+binary linked at 22:08 UTC it does not: 10 of 36 checks over twelve runs are not finite, every one in the head whose
+sink is -1e6 (heads 4, 20 and 52) and in no other (`a0/wmma/SUMMARY.txt`).
+
+**What causes it: the graphics compiler the system took at 10:44 UTC on 2026-12-08.** The system's update that
+morning moved `intel-graphics-compiler` 2.42.6 to 2.43.9, `intel-compute-runtime` 26.40.40196.8 to 26.44.40734.8
+and `linux` 7.3.6 to 7.3.7 (`/var/log/pacman.log`), and the machine was started again at 11:48 UTC. The code for the
+card is made at each link by that compiler, in a process of its own for each kernel's code (1,888 for this test).
+The merge changed no source of the kernel, and neither did the branch since the morning's gate; what changed is the
+compiler that made its code.
+
+- A binary linked on 2026-12-03 (`1c0a24eed4d4`) and tonight's, alternating three times each on one card under the
+  new runtime and kernel: the old one passes 3 of 3 runs, tonight's fails 1 of 3 (`a0/wmma/wmma-runs.log`). The
+  runtime and the kernel alone do not do it.
+- Tonight's object (`ds4_gguf_test.dp.cpp.o`, `995023ff5c9a`) linked twice more by the link command ninja holds for
+  the test, into the goal's folder and not into the build directory (`a0/wmma/link-twice.sh`,
+  `a0/wmma/link-status.log`). With the system's compiler the result is tonight's binary again, byte for byte
+  (`321919d5f302`: a link repeats), 168,953,120 bytes, its device image 145,615,120. With the libraries of the
+  cached package of 2.42.6 put first in the library path of that one link - nothing installed: the package unpacked
+  under `a0/wmma/igc-old/`, and the loader's own record names that library in all 1,888 kernel compiles - the
+  result is `6a5867fd4dcd`, 150,725,920 bytes, its device image 127,385,536: 18.2 MB less, from the same objects.
+- The two alternating six times each on one card: the old compiler's binary passes 6 of 6 runs, 18 checks of 18
+  finite; the system's fails 4 of 6 runs, 5 checks of 18 not finite (`a0/wmma/runs-igc.log`, `a0/wmma/runs-igc/`).
+
+So the new compiler's code for this kernel gives a value that is not finite, in most runs, in the head whose sink is
+-1e6. Whether the compiler compiles the kernel otherwise than it should, or whether the kernel has a weak spot - a
+read before a write, a row the tile pads - that the old compiler's order of work hid, is not told apart here: that
+needs the kernel read against the two codes, and was not done.
+
+**The rest of the label on the new compiler's code** (00:27 to 00:44 UTC on 2026-12-09;
+`a0/gate/label-new-status.log`). At the gate the label passed on binaries linked before the update, fourteen of its
+seventeen programs; a build made today links them with the new compiler. The fourteen were kept aside
+(`a0/gate/label-old-code/`), taken out of the build directory and linked again by ninja with the system's compiler
+(exit 0 in 783 s; the four large ones each 483,328 bytes smaller than with the old - the size moves both ways).
+With all seventeen programs of the label on the new compiler's code: 17 of 17 on each B60 (`mmq_parity` 62 s,
+`moe_parity` and `mv_q6_parity` included), and the hand-over with both cards named. The engine was not touched.
+
+**What else carries the new compiler's code.** GLM's engine since its link at 16:01 UTC on 2026-12-08: the engine
+the decode step was measured with, and which passed here the QA, its own fifteen patterns and the decode. DeepSeek's
+engine since tonight: the kernel above is its prompt path from eight queries on (`kAttnScratchT` is 7), eighteen of
+the nineteen patterns have prompts that long, and the nineteen texts are the morning's, word for word. The HIP build
+is not concerned: its compiler is ROCm's `clang++` for gfx906.
+
+**Open, for the person to decide.** On this machine as it is, a build of this branch from scratch puts the new
+compiler's code into every program. Everything measured on that code passes but one: `ds4_gguf_test`'s check of
+empty rows, which fails in most runs; the gate of this merge has that one line red. The compiler cannot be put back
+from this line (no system-wide installs); the package of 2.42.6 is still in the cache
+(`/var/cache/pacman/pkg/intel-graphics-compiler-1:2.42.6-1.1-x86_64_v3.pkg.tar.zst`), and the test passes when it is
+linked with that package's libraries. Not measured: a prompt of DeepSeek's on this kernel beyond the nineteen
+patterns.
