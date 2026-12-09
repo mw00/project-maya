@@ -1946,17 +1946,18 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         pf_span pf(*this, l, PF_GDN, a.seq.T_cap > 8);
         if (tls().prompt_fast && gemmtc_ && a.seq.T_cap > 8 && a.st.win == nullptr &&
             q4g_gdn_wy_tc_supported(a, tls().kernels2)) {
-            const uint64_t per_ch  = (uint64_t) a.Hv * q4a_gdn_wy_block(a.S);
-            const uint64_t need_f  = q4a_gdn_wy_floats(a.Hv, a.S, a.seq.T_cap);
-            const uint64_t req_w   = std::min<uint64_t>(need_f * 2u, 32ULL << 20);
+            const uint64_t ch_b    = q4k_gdn_wy_tc_chunk_bytes(a.Hk, a.Hv, a.S);
+            const uint64_t nch     = ((uint64_t) a.seq.T_cap + Q4A_GDN_WY_C - 1u) / Q4A_GDN_WY_C;
+            const uint64_t need_w  = (nch * ch_b + 1u) / 2u;
+            const uint64_t req_w   = std::min<uint64_t>(need_w, 32ULL << 20);
             const q4g_tc_bufs & tb = tc_buf(l.dev, req_w, 0, 0, 0, 0, false);
-            const uint64_t cap_f   = tb.cap_w16 / 2u;
-            if (cap_f >= per_ch) {
+            const uint64_t cap_b   = tb.cap_w16 * sizeof(uint16_t);
+            if (cap_b >= ch_b) {
                 if (tls().kernels2 && !gpu_caps(l.dev).has_sm80_mma) {
                     kernels2_launches_.fetch_add(1, std::memory_order_relaxed);
                     q4g_kernels2_global_counter().fetch_add(1, std::memory_order_relaxed);
                 }
-                q4g_gdn_wy_tc(st(l), a, reinterpret_cast<float *>(tb.w16), cap_f, &gpu_caps(l.dev));
+                q4g_gdn_wy_tc(st(l), a, reinterpret_cast<float *>(tb.w16), cap_b / sizeof(float), &gpu_caps(l.dev));
                 return;
             }
         }

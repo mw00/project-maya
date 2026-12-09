@@ -52,9 +52,10 @@ template <int NT, int R, int C> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gdn_wy_
     q4k_gdn_wy_state<NT, R, C>(q4_item(), lds, a);
 }
 
-template <int NT, int C> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gdn_wy_mat_tc_entry(const q4a_gdn a, int chunk0) {
+template <int NT, int C, int PAIR = 1>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4k_gdn_wy_mat_tc_entry(const q4a_gdn a, int chunk0) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
-    q4k_gdn_wy_mat_tc<NT, C>(q4_item(), lds, a, chunk0);
+    q4k_gdn_wy_mat_tc<NT, C, PAIR>(q4_item(), lds, a, chunk0);
 }
 
 template <int NT, int C, int TILE_S = 32>
@@ -88,7 +89,9 @@ bool q4g_gdn_wy_tc_hmma884_capable_cur() {
     const q4g_device_info di = q4g_query_device(dev);
     const bool ok =
         di.caps.has_hmma884 &&
-        q4g_cuda_kernel_capable_range_dev(dev, &q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c>, 70, 75,
+        q4g_cuda_kernel_capable_range_dev(dev, &q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c, 1>, 70, 75,
+                                          q4k_gdn_wy_mat_tc_lds()) &&
+        q4g_cuda_kernel_capable_range_dev(dev, &q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c, 2>, 70, 75,
                                           q4k_gdn_wy_mat_tc_lds()) &&
         q4g_cuda_kernel_capable_range_dev(dev, &q4k_gdn_wy_state_tc_entry<q4g_gdn_nt, q4g_gdn_c, 32>, 70, 75,
                                           q4k_gdn_wy_state_tc_1p_lds<32>()) &&
@@ -115,7 +118,9 @@ bool q4g_gdn_wy_tc_hmma1688_capable_cur() {
     const q4g_device_info di = q4g_query_device(dev);
     const bool ok =
         di.caps.has_hmma1688 &&
-        q4g_cuda_kernel_capable_range_dev(dev, &q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c>, 75, 80,
+        q4g_cuda_kernel_capable_range_dev(dev, &q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c, 1>, 75, 80,
+                                          q4k_gdn_wy_mat_tc_lds()) &&
+        q4g_cuda_kernel_capable_range_dev(dev, &q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c, 2>, 75, 80,
                                           q4k_gdn_wy_mat_tc_lds()) &&
         q4g_cuda_kernel_capable_range_dev(dev, &q4k_gdn_wy_state_tc_entry<q4g_gdn_nt, q4g_gdn_c, 32>, 75, 80,
                                           q4k_gdn_wy_state_tc_lds<32>()) &&
@@ -192,9 +197,11 @@ bool q4g_gdn_wy_tc_supported(const q4a_gdn & a, bool kernels2) {
     if (!q4k_gdn_wy_s_ok(a.S) || a.seq.T_cap <= 8 || a.st.win != nullptr || a.Hv > 65535) {
         return false;
     }
-    static q4g_cuda_cap_cache c_mat;
+    static q4g_cuda_cap_cache c_mat1;
+    static q4g_cuda_cap_cache c_mat2;
     static q4g_cuda_cap_cache c_state;
-    if (c_mat.query(&q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c>, 80, q4k_gdn_wy_mat_tc_lds()) &&
+    if (c_mat1.query(&q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c, 1>, 80, q4k_gdn_wy_mat_tc_lds()) &&
+        c_mat2.query(&q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c, 2>, 80, q4k_gdn_wy_mat_tc_lds()) &&
         c_state.query(&q4k_gdn_wy_state_tc_entry<q4g_gdn_nt, q4g_gdn_c, 32>, 80, q4k_gdn_wy_state_tc_lds<32>())) {
         return true;
     }
@@ -226,19 +233,20 @@ bool q4g_gdn_wy_tc_supported(const q4a_gdn & a, bool kernels2) {
 void q4g_gdn_wy_tc(q4g_stream_t s, const q4a_gdn & a, float * wy_buf, uint64_t wy_floats,
                    const q4_gpu_caps * caps) {
     q4a_check_gdn(a, "scan");
-    const uint64_t per_ch = (uint64_t) a.Hv * q4a_gdn_wy_block(a.S);
-    if (wy_buf == nullptr || wy_floats < per_ch || !q4k_gdn_wy_s_ok(a.S) || a.Hv > 65535) {
+    const uint64_t ch_bytes  = q4k_gdn_wy_tc_chunk_bytes(a.Hk, a.Hv, a.S);
+    const uint64_t cap_bytes = wy_floats * sizeof(float);
+    if (wy_buf == nullptr || cap_bytes < ch_bytes || !q4k_gdn_wy_s_ok(a.S) || a.Hv > 65535) {
         throw q4::error("gdn_wy_tc: invalid scratch or shape");
     }
     const int nch_tot = (a.seq.T_cap + q4g_gdn_c - 1) / q4g_gdn_c;
-    int       max_ch  = (int) std::min<uint64_t>((uint64_t) nch_tot, wy_floats / per_ch);
+    int       max_ch  = (int) std::min<uint64_t>((uint64_t) nch_tot, cap_bytes / ch_bytes);
 #if defined(Q4_GPU_HIP)
-    // Keep the chunk scratch (max_ch * per_ch * 4 B) inside on-chip MALL / LLC so wy_state_tc reads hot cache.
+    // Keep the chunk scratch (max_ch * ch_bytes) inside on-chip MALL / LLC so wy_state_tc reads hot cache.
     // caps->cache_bytes() carries the L3/MALL size from KFD topology (e.g. 32 MiB on gfx1151, 96 MiB on gfx1100,
     // 256 MiB on gfx942); take 3/4 of it when >= 16 MiB, falling back to 24 MiB when L3 is unavailable.
     const size_t   cache_bytes = caps != nullptr ? caps->cache_bytes() : 0u;
     const uint64_t mall_budget = cache_bytes >= (16ULL << 20) ? ((uint64_t) cache_bytes * 3ULL) / 4ULL : (24ULL << 20);
-    const int      mall_ch     = (int) std::max<uint64_t>(1u, mall_budget / (per_ch * sizeof(float)));
+    const int      mall_ch     = (int) std::max<uint64_t>(1u, mall_budget / ch_bytes);
     if (max_ch > mall_ch) {
         max_ch = mall_ch;
     }
@@ -249,21 +257,19 @@ void q4g_gdn_wy_tc(q4g_stream_t s, const q4a_gdn & a, float * wy_buf, uint64_t w
     const int      scale_n_cu = caps != nullptr ? caps->scale_n_cu() : 0;
     const unsigned sgx32      = q4g_gdn_cdiv(a.S, 32);
     const unsigned sgx16      = q4g_gdn_cdiv(a.S, 16);
+    const bool     use_pair2  = (a.Hv == 2 * a.Hk) && (a.Hk > 0);
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
     static q4g_cuda_cap_cache c_state16;
     const bool   use_1p_lds = q4g_gdn_wy_tc_hmma884_capable_cur();
     const bool   use_1688   = !use_1p_lds && q4g_gdn_wy_tc_hmma1688_capable_cur();
     const int    eff_cu     = caps != nullptr && caps->n_cu > 0 ? caps->n_cu : scale_n_cu;
-    // On HMMA.884 1-pass (19 KiB SMEM for TILE_S=16 -> up to 5 CTAs/SM), prefer TILE_S=16 when TILE_S=32
-    // produces fewer than 2 waves of CTAs across the device (avoiding partial-wave tail); bit-identical to TILE_S=32.
-    // On cc >= 7.5, gate TILE_S=16 on its own per-device capability + SMEM probe before launching.
     const bool   s16_ok     = use_1p_lds || use_1688 ||
                               c_state16.query(&q4k_gdn_wy_state_tc_entry<128, q4g_gdn_c, 16>, 80,
                                               q4k_gdn_wy_state_tc_lds<16>());
     const bool   use_s16    = s16_ok && (use_1p_lds ? (eff_cu > 0 && (int) sgx32 * a.Hv < 2 * eff_cu)
                                                     : (scale_n_cu > 0 && ((int) sgx32 * a.Hv < scale_n_cu)));
-    const size_t lds_s16    = use_1p_lds ? q4k_gdn_wy_state_tc_1p_lds<16>() : q4k_gdn_wy_state_tc_lds<16>();
-    const size_t lds_s32    = use_1p_lds ? q4k_gdn_wy_state_tc_1p_lds<32>() : q4k_gdn_wy_state_tc_lds<32>();
+    const size_t lds_s16    = q4k_gdn_wy_state_tc_lds<16>();
+    const size_t lds_s32    = q4k_gdn_wy_state_tc_lds<32>();
 #else
     const bool   use_s16 = scale_n_cu > 0 && ((int) sgx32 * a.Hv < scale_n_cu);
     const size_t lds_s16 = q4k_gdn_wy_state_tc_lds<16>();
@@ -271,9 +277,15 @@ void q4g_gdn_wy_tc(q4g_stream_t s, const q4a_gdn & a, float * wy_buf, uint64_t w
 #endif
     for (int c0 = 0; c0 < nch_tot; c0 += max_ch) {
         const int nch_run = std::min(max_ch, nch_tot - c0);
-        auto *    km      = &q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c>;
-        Q4_LAUNCH(km, dim3((unsigned) nch_run, (unsigned) a.Hv, 1u), dim3((unsigned) q4g_gdn_nt),
-                  q4k_gdn_wy_mat_tc_lds(), s, aw, c0);
+        if (use_pair2) {
+            auto * km = &q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c, 2>;
+            Q4_LAUNCH(km, dim3((unsigned) nch_run, (unsigned) a.Hk, 1u), dim3((unsigned) q4g_gdn_nt),
+                      q4k_gdn_wy_mat_tc_lds(), s, aw, c0);
+        } else {
+            auto * km = &q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c, 1>;
+            Q4_LAUNCH(km, dim3((unsigned) nch_run, (unsigned) a.Hv, 1u), dim3((unsigned) q4g_gdn_nt),
+                      q4k_gdn_wy_mat_tc_lds(), s, aw, c0);
+        }
         Q4G_CHECK(Q4G(GetLastError)());
         if (use_s16) {
             auto * ks = &q4k_gdn_wy_state_tc_entry<128, q4g_gdn_c, 16>;
@@ -302,19 +314,23 @@ void q4g_gdn_check() {
     q4g_check_kernel(&q4k_gdn_wy_state_entry<q4g_gdn_nt, 4, q4g_gdn_c>, nt, "q4k_gdn_wy_state<256, 4, 64>");
     q4g_check_kernel(&q4k_gdn_wy_state_entry<q4g_gdn_nt, 8, q4g_gdn_c>, nt, "q4k_gdn_wy_state<256, 8, 64>");
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-    (void) Q4G(FuncSetAttribute)((const void *) &q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c>,
+    (void) Q4G(FuncSetAttribute)((const void *) &q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c, 1>,
+                                 Q4G(FuncAttributePreferredSharedMemoryCarveout), 100);
+    (void) Q4G(FuncSetAttribute)((const void *) &q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c, 2>,
                                  Q4G(FuncAttributePreferredSharedMemoryCarveout), 100);
     (void) Q4G(FuncSetAttribute)((const void *) &q4k_gdn_wy_state_tc_entry<q4g_gdn_nt, q4g_gdn_c, 32>,
                                  Q4G(FuncAttributePreferredSharedMemoryCarveout), 100);
     (void) Q4G(FuncSetAttribute)((const void *) &q4k_gdn_wy_state_tc_entry<128, q4g_gdn_c, 16>,
                                  Q4G(FuncAttributePreferredSharedMemoryCarveout), 100);
-    q4g_check_kernel(&q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c>, nt, "q4k_gdn_wy_mat_tc<256, 64>");
+    q4g_check_kernel(&q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c, 1>, nt, "q4k_gdn_wy_mat_tc<256, 64, 1>");
+    q4g_check_kernel(&q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c, 2>, nt, "q4k_gdn_wy_mat_tc<256, 64, 2>");
     q4g_check_kernel(&q4k_gdn_wy_state_tc_entry<q4g_gdn_nt, q4g_gdn_c, 32>, nt, "q4k_gdn_wy_state_tc<256, 64, 32>");
     q4g_check_kernel(&q4k_gdn_wy_state_tc_entry<128, q4g_gdn_c, 16>, 128, "q4k_gdn_wy_state_tc<128, 64, 16>");
     (void) q4g_gdn_wy_tc_hmma884_capable_cur();
     (void) q4g_gdn_wy_tc_hmma1688_capable_cur();
 #elif defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
-    q4g_check_kernel(&q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c>, nt, "q4k_gdn_wy_mat_tc<256, 64>");
+    q4g_check_kernel(&q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c, 1>, nt, "q4k_gdn_wy_mat_tc<256, 64, 1>");
+    q4g_check_kernel(&q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c, 2>, nt, "q4k_gdn_wy_mat_tc<256, 64, 2>");
     q4g_check_kernel(&q4k_gdn_wy_state_tc_entry<q4g_gdn_nt, q4g_gdn_c, 32>, nt, "q4k_gdn_wy_state_tc<256, 64, 32>");
     q4g_check_kernel(&q4k_gdn_wy_state_tc_entry<128, q4g_gdn_c, 16>, 128, "q4k_gdn_wy_state_tc<128, 64, 16>");
 #endif
@@ -334,10 +350,17 @@ bool q4g_gdn_wy_tc_selfcheck_launch(q4g_stream_t s, const q4a_gdn & a, float * w
     q4a_gdn aw    = a;
     aw.wy         = wy_buf;
     aw.wy_floats  = wy_floats;
-    const int nch = (a.seq.T_cap + q4g_gdn_c - 1) / q4g_gdn_c;
-    auto *    km  = &q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c>;
-    Q4_LAUNCH(km, dim3((unsigned) nch, (unsigned) a.Hv, 1u), dim3((unsigned) q4g_gdn_nt), q4k_gdn_wy_mat_tc_lds(), s,
-              aw, 0);
+    const int  nch       = (a.seq.T_cap + q4g_gdn_c - 1) / q4g_gdn_c;
+    const bool use_pair2 = (a.Hv == 2 * a.Hk) && (a.Hk > 0);
+    if (use_pair2) {
+        auto * km = &q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c, 2>;
+        Q4_LAUNCH(km, dim3((unsigned) nch, (unsigned) a.Hk, 1u), dim3((unsigned) q4g_gdn_nt), q4k_gdn_wy_mat_tc_lds(),
+                  s, aw, 0);
+    } else {
+        auto * km = &q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c, 1>;
+        Q4_LAUNCH(km, dim3((unsigned) nch, (unsigned) a.Hv, 1u), dim3((unsigned) q4g_gdn_nt), q4k_gdn_wy_mat_tc_lds(),
+                  s, aw, 0);
+    }
     if (Q4G(GetLastError)() != Q4G(Success)) {
         return false;
     }
