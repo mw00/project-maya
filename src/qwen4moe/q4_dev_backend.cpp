@@ -2323,6 +2323,9 @@ class dev_backend final : public q4::backend {
         wo.backend      = dis[0].backend;
         wo.dense8       = q4_gpu_dense8_active(q4_gpu_dense8_env(), m_.file().is_fitq(), opt_.repeatable);
         wo.layer_counts = layer_counts;
+        // experts are traded between VRAM and RAM across the layers of a device: a layer wholly in VRAM needs its
+        // table too, or it can never give one up
+        wo.expert_tables_partial = swap_on_;
 
         std::vector<bool>        kv_ram((size_t) n_dev_, false);
         std::vector<uint32_t>    hot;

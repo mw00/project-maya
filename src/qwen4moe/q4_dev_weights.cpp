@@ -748,6 +748,18 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
 
     // ---- each tensor's device and device bytes
     p.dev_bytes.assign((size_t) n_dev, 0);
+    // (opt.expert_tables_partial) the devices that hold a layer with an expert outside VRAM
+    std::vector<uint8_t> dev_partial((size_t) n_dev, 0);
+    if (opt.expert_tables_partial) {
+        for (uint32_t il = 0; il < p.n_planned; ++il) {
+            for (q4w_tier tr : p.host.layers[il].expert_tier) {
+                if (tr != q4w_tier::vram) {
+                    dev_partial[(size_t) p.layer_dev[il]] = 1;
+                    break;
+                }
+            }
+        }
+    }
     for (q4w_tensor & e : p.tensors) {
         if (e.kind == q4w_kind::host) {
             e.dev = -1;
@@ -784,7 +796,8 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
                             ") is larger than the device's largest allocation (" + gb(max_alloc) + ")");
             }
             e.bytes = res_exact;
-            e.slots = e.is_fitq() || opt.expert_tables || resident != L.expert_tier.size() || e.bytes > max_alloc;
+            e.slots = e.is_fitq() || opt.expert_tables || resident != L.expert_tier.size() || e.bytes > max_alloc ||
+                      dev_partial[(size_t) e.dev] != 0;
             if (e.slots) {
                 // per-expert slots and a table of their pointers (plus FITQ metadata if applicable)
                 p.dev_bytes[(size_t) e.dev] +=
