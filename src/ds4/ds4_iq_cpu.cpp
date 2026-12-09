@@ -797,7 +797,7 @@ IQ_F16C void iq1s_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_
                         sumi[t] = _mm256_add_epi32(sumi[t], _mm256_add_epi32(_mm256_madd_epi16(d1, c1), _mm256_madd_epi16(d2, c2)));
                     }
                 }
-                const float dx = _cvtsh_ss(x[i].d);
+                const float dx = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) x[i].d)));   // (_cvtsh_ss: not in MSVC)
                 for (int t = 0; t < NT; ++t) {
                     __m128i ps = _mm_madd_epi16(sl16, _mm_loadu_si128((const __m128i*) (P + 8 * (t * nb + i))));
                     ps = _mm_add_epi32(ps, _mm_shuffle_epi32(ps, 0x4E));
