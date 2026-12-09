@@ -861,7 +861,7 @@ public:
                                  // backup is not needed)
     float* spec_hop_h_[2] = {nullptr, nullptr};            // pinned hop slots by position parity
     cudaEvent_t spec_ev_hop_[2] = {nullptr, nullptr};
-    bool spec_kda_copy(bool restore);
+    bool spec_kda_copy(bool restore, bool parallel = false);
     size_t spec_kda_bytes() const;                         // the head's saved recurrent states on this part
     bool spec_kda_reserve(std::string& err);               // ... taken at setup, before the expert pool
     // the speculative decode on a split of more than two parts: the HEAD GROUP is this part and the ones after it

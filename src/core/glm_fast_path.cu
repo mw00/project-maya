@@ -8913,7 +8913,7 @@ bool Glm5Model::spec_kda_reserve(std::string& err) {
 }
 
 // the head's KDA states (S + conv history of every recurrent layer here: one contiguous run each) <-> kda_bak_
-bool Glm5Model::spec_kda_copy(bool restore) {
+bool Glm5Model::spec_kda_copy(bool restore, bool parallel) {
     FastState* F = fast_;
     const Glm5Geometry& g = g_;
     if (restore && F->dsa) glmdsa::mixer_rollback(*F->dsa);   // glm-dsa B11.2: no stale selection after a rejected draft
@@ -8925,6 +8925,28 @@ bool Glm5Model::spec_kda_copy(bool restore) {
         kda_bak_ = nullptr;
         return false;
     }
+    // MAYA_GLM_KDA_BAK_PARALLEL=1 (A/B): the round's backup on this part's side stream - ev_bak_go orders it after
+    // everything cs has queued (the last round's commit replay included), ev_bak_done joins it back onto cs right
+    // here, so the copy overlaps whatever cs still has to run (the previous round's late tokens) instead of
+    // serializing at the round head; every later cs enqueue - the round's first KDA write, the commit's replay,
+    // a restore - sees the finished backup exactly as the on-stream copy's.  Not ready: the copy on cs, as before
+    static const bool par = [] {
+        const char* v = getenv("MAYA_GLM_KDA_BAK_PARALLEL");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    cudaStream_t dst = F->cs;
+    if (parallel && par && !restore && F->cs_bak == nullptr) {
+        if (cudaStreamCreateWithPriority(&F->cs_bak, cudaStreamNonBlocking, 0) == cudaSuccess &&
+            cudaEventCreateWithFlags(&F->ev_bak_go, cudaEventDisableTiming) == cudaSuccess &&
+            cudaEventCreateWithFlags(&F->ev_bak_done, cudaEventDisableTiming) == cudaSuccess) {
+            cudaEventRecord(F->ev_bak_go, F->cs);
+            cudaStreamWaitEvent(F->cs_bak, F->ev_bak_go, 0);
+            dst = F->cs_bak;
+        } else {
+            cudaGetLastError();
+            F->cs_bak = nullptr;   // (no side stream: the backup on cs, as before)
+        }
+    }
     const size_t run = spec_kda_run(g) / sizeof(float);
     int k = 0;
     for (int il = l0_; il < l1_; ++il)
@@ -8932,8 +8954,12 @@ bool Glm5Model::spec_kda_copy(bool restore) {
             float* live = state_ + kda_S_[(size_t) il];
             float* bak = kda_bak_ + (size_t) k++ * run;
             cudaMemcpyAsync(restore ? live : bak, restore ? bak : live, run * sizeof(float), cudaMemcpyDeviceToDevice,
-                            F->cs);
+                            dst);
         }
+    if (dst != F->cs) {
+        cudaEventRecord(F->ev_bak_done, dst);
+        cudaStreamWaitEvent(F->cs, F->ev_bak_done, 0);
+    }
     return true;
 }
 

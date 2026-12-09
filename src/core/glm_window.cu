@@ -1396,7 +1396,7 @@ bool Glm5Model::window(const int32_t* tokens, int T, int32_t* out, std::string& 
         // (a window of one token keeps it: nothing to restore; skip copy when win_commit_part left kda_bak_ current)
         const bool cur = m->kda_bak_cur_ && !fresh;
         m->kda_bak_cur_ = false;
-        if (T > 1 && !cur && !m->spec_kda_copy(false)) {
+        if (T > 1 && !cur && !m->spec_kda_copy(false, true)) {
             err = "glm window: the recurrent-state backup did not allocate";
             return false;
         }
@@ -1930,7 +1930,7 @@ bool Glm5Model::win_pipe_begin_part(bool fresh, std::string& err) {
     // (a fresh window - the first of a decode, every 8th - backs up whatever the last commit left)
     const bool cur = kda_bak_cur_ && !fresh;
     kda_bak_cur_ = false;
-    if (!cur && !spec_kda_copy(false)) {
+    if (!cur && !spec_kda_copy(false, true)) {
         err = "glm window: the recurrent-state backup did not allocate";
         return false;
     }
@@ -2190,8 +2190,14 @@ bool Glm5Model::win_pipe_pick(int t, int32_t& pick, std::string& err) {
     }
     const int sl = WT.bank * kPipeMax + t;
     cudaSetDevice(tail->dev_);
-    cudaError_t e;
-    while ((e = cudaEventQuery(WT.ev_pick[sl])) == cudaErrorNotReady) std::this_thread::yield();
+    cudaError_t e = cudaErrorNotReady;
+    // (a short spin, then a sleep backoff: the yield-only loop once cost ~700 queries a token, 4-5 ms of API
+    // overhead; the pick gates the next draft's cancel, so ~50-100 us of added latency is the cheaper side)
+    for (int i = 0; e == cudaErrorNotReady; ++i) {
+        e = cudaEventQuery(WT.ev_pick[sl]);
+        if (i < 8) std::this_thread::yield();
+        else std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
     cudaSetDevice(dev_);
     if (e != cudaSuccess || gf::launch_errors() > 0) {
         err = std::string("glm window: ") + (e != cudaSuccess ? cudaGetErrorString(e) : "a kernel launch failed");
