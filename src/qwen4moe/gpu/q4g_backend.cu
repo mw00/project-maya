@@ -1310,14 +1310,14 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             if (tls().kernels2 && c.hc == 4 && c.T >= 32 && gemmtc_ && gemm_env() == 0 && dev_gemm_tc(l.dev)) {
                 const int32_t       ldk = q4k_tc_ldk(c.hc * c.n_embd);
                 const q4g_tc_bufs & tb  = tc_buf(l.dev, 0, (uint64_t) c.T * (uint64_t) ldk, 0, 0, 0, false);
-                q4g_hc_combine_norm(st(l), c, n, tb.x16, ldk);
+                q4g_hc_combine_norm(st(l), c, n, tb.x16, ldk, true);
                 tls().hc_bf16 = {n.y, tb.x16, c.T, ldk, l.dev};
                 kernels2_launches_.fetch_add(1, std::memory_order_relaxed);
                 q4g_kernels2_global_counter().fetch_add(1, std::memory_order_relaxed);
                 return;
             }
 #endif
-            q4g_hc_combine_norm(st(l), c, n);
+            q4g_hc_combine_norm(st(l), c, n, nullptr, 0, tls().kernels2);
             if (tls().kernels2 && c.T > 8) {
                 kernels2_launches_.fetch_add(1, std::memory_order_relaxed);
                 q4g_kernels2_global_counter().fetch_add(1, std::memory_order_relaxed);

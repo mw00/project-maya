@@ -205,12 +205,13 @@ Q4_DEV void q4h_scale_store4_bf16(float * yr, bool ya16, const float * wr, bool 
 
 template <int NT>
 Q4_DEV void q4k_hc_combine_norm(const q4_item & it, unsigned char * lds, const q4a_hc_combine & c,
-                                const q4a_norm & n, uint16_t * x16 = nullptr, int32_t ldk = 0) {
+                                const q4a_norm & n, uint16_t * x16 = nullptr, int32_t ldk = 0,
+                                bool one_wg_per_tok = false) {
     static_assert(NT == 256, "q4k_hc_combine_norm: NT is 256");
     const int tid = it.tid();
     const int E   = c.n_embd;
     const int n4  = E >> 2;
-    if (c.hc == 4 && c.T > 8) {
+    if (one_wg_per_tok && c.hc == 4 && c.T > 8) {
         // Prompt path: 1 CTA per token reads blk[t] ONCE into registers and loops across all 4 streams (saves 3x blk HBM reads).
         const int t = it.bx();
         if (t >= c.T) {
@@ -1116,7 +1117,7 @@ inline bool q4g_hc_up_mix_i8g128_supported(const q4a_hc_mix & a, size_t smem_per
 
 void q4g_norm_fast(q4g_stream_t s, const q4a_norm & a);
 void q4g_hc_combine_norm(q4g_stream_t s, const q4a_hc_combine & c, const q4a_norm & n,
-                         uint16_t * x16 = nullptr, int32_t ldk = 0);
+                         uint16_t * x16 = nullptr, int32_t ldk = 0, bool kernels2 = false);
 void q4g_hc_up_mix_q4k(q4g_stream_t s, const q4a_hc_mix & a);
 void q4g_hc_up_mix_bf16_v2(q4g_stream_t s, const q4a_hc_mix & a, int n_cu);
 void q4g_hc_up_mix_i8g128(q4g_stream_t s, const q4a_hc_mix & a, int n_cu);
