@@ -350,7 +350,16 @@ __global__ void Q4_LAUNCH_BOUNDS(NT) q4g_fitq_imma_gemm_entry(const q4a_fitq_imm
 
 enum class q4g_fitq_imma_mode : int { auto_mode = 0, off = 1, on = 2, force_unchecked = 3 };
 
-q4g_fitq_imma_mode q4g_fitq_imma_parse_mode(const char * e) {
+// "force_unchecked" (skipping the start-up self-check) is a test hook: only test builds accept it from the env.
+constexpr bool q4g_fitq_imma_force_unchecked_default =
+#if defined(Q4_GPU_EMU) || defined(Q4_TEST_BUILD)
+    true;
+#else
+    false;
+#endif
+
+q4g_fitq_imma_mode q4g_fitq_imma_parse_mode(const char * e,
+                                            bool allow_force_unchecked = q4g_fitq_imma_force_unchecked_default) {
     if (e == nullptr || *e == '\0' || std::strcmp(e, "auto") == 0) {
         return q4g_fitq_imma_mode::auto_mode;
     }
@@ -361,7 +370,7 @@ q4g_fitq_imma_mode q4g_fitq_imma_parse_mode(const char * e) {
         return q4g_fitq_imma_mode::on;
     }
     if (std::strcmp(e, "force_unchecked") == 0) {
-        return q4g_fitq_imma_mode::force_unchecked;
+        return allow_force_unchecked ? q4g_fitq_imma_mode::force_unchecked : q4g_fitq_imma_mode::auto_mode;
     }
     return q4g_fitq_imma_mode::auto_mode;
 }

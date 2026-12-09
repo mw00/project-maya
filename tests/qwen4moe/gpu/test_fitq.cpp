@@ -1345,8 +1345,10 @@ Q4T_CASE(imma_startup_selfcheck_and_fallback) {
     Q4T_CHECK(q4g_fitq_imma_parse_mode("0") == q4g_fitq_imma_mode::off, "0 -> off");
     Q4T_CHECK(q4g_fitq_imma_parse_mode("on") == q4g_fitq_imma_mode::on, "on -> on");
     Q4T_CHECK(q4g_fitq_imma_parse_mode("1") == q4g_fitq_imma_mode::on, "1 -> on");
-    Q4T_CHECK(q4g_fitq_imma_parse_mode("force_unchecked") == q4g_fitq_imma_mode::force_unchecked,
-              "force_unchecked -> force_unchecked");
+    Q4T_CHECK(q4g_fitq_imma_parse_mode("force_unchecked", true) == q4g_fitq_imma_mode::force_unchecked,
+              "force_unchecked -> force_unchecked in test builds");
+    Q4T_CHECK(q4g_fitq_imma_parse_mode("force_unchecked", false) == q4g_fitq_imma_mode::auto_mode,
+              "force_unchecked -> auto in release builds");
 
     // 2) Full start-up self-check + declarative coverage-enforcement guard (X2):
     //    Fails immediately if ANY dispatchable (kernel, mode, code) or shape/feature class has no self-check case.

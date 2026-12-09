@@ -886,7 +886,16 @@ enum class q4g_i8_imma_mode : int {
     force_unchecked = 3,
 };
 
-q4g_i8_imma_mode q4g_i8_imma_parse_mode(const char * e) {
+// "force_unchecked" (skipping the start-up self-check) is a test hook: only test builds accept it from the env.
+constexpr bool q4g_i8_imma_force_unchecked_default =
+#    if defined(Q4_GPU_EMU) || defined(Q4_TEST_BUILD)
+    true;
+#    else
+    false;
+#    endif
+
+q4g_i8_imma_mode q4g_i8_imma_parse_mode(const char * e,
+                                        bool allow_force_unchecked = q4g_i8_imma_force_unchecked_default) {
     if (e == nullptr || *e == '\0' || std::strcmp(e, "auto") == 0) {
         return q4g_i8_imma_mode::auto_mode;
     }
@@ -897,7 +906,7 @@ q4g_i8_imma_mode q4g_i8_imma_parse_mode(const char * e) {
         return q4g_i8_imma_mode::on;
     }
     if (std::strcmp(e, "force_unchecked") == 0) {
-        return q4g_i8_imma_mode::force_unchecked;
+        return allow_force_unchecked ? q4g_i8_imma_mode::force_unchecked : q4g_i8_imma_mode::auto_mode;
     }
     return q4g_i8_imma_mode::auto_mode;
 }
@@ -1213,7 +1222,7 @@ void q4g_i8g128_imma_test_reset() {
 
 void q4g_i8g128_imma_test_prepare_mode(q4_gpu_caps * caps, const char * mode_str, bool inject_fault,
                                        bool inject_alloc_fail) {
-    q4g_i8_imma_prepare_mode(caps, q4g_i8_imma_parse_mode(mode_str), inject_fault, inject_alloc_fail);
+    q4g_i8_imma_prepare_mode(caps, q4g_i8_imma_parse_mode(mode_str, true), inject_fault, inject_alloc_fail);
 }
 
 int q4g_i8g128_imma_test_run_selftest(bool inject_fault, std::string & why,

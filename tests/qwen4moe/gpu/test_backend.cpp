@@ -1995,6 +1995,10 @@ void test_i8g128_imma() {
 
     // 2. Prepare state machine: off, cc<8.0, alloc_failed non-caching, cached auto, on+fault, force_unchecked.
     {
+        CHECK(q4g_i8_imma_parse_mode("force_unchecked", true) == q4g_i8_imma_mode::force_unchecked,
+              "i8g128_imma: test build accepts force_unchecked");
+        CHECK(q4g_i8_imma_parse_mode("force_unchecked", false) == q4g_i8_imma_mode::auto_mode,
+              "i8g128_imma: release build rejects force_unchecked");
         q4g_i8g128_imma_test_reset();
         const uint64_t l0 = q4g_i8g128_imma_launch_count();
 
