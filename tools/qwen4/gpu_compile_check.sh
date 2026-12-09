@@ -10,9 +10,9 @@
 #   HIP    gfx906 gfx90a gfx942 (wave64) gfx1030 gfx1100 (wave32), and gfx1101 gfx1102 gfx1150 gfx1151 gfx1200
 #          gfx1201 when the compiler knows them; gfx1200/gfx1201 fall back to the gfx12 stand-in of gpu_toolchains.sh
 #   SYCL   when icpx is found (tools/qwen4/sycl_toolchain.sh): every src/qwen4moe/sycl/*.cpp and *.h, and the headers
-#          of src/qwen4moe/gpu, at sub-groups 16 and 32, for spir64 and, when ocloc is there, ahead of time for the
-#          Arc B580 and A770 (intel_gpu_bmg_g21, intel_gpu_acm_g10; linked into a shared object, since DPC++ compiles
-#          the device code at the link)
+#          of src/qwen4moe/gpu but those that declare CUDA/HIP launchers, at sub-groups 16 and 32, for spir64 and,
+#          when ocloc is there, ahead of time for the Arc B580 and A770 (intel_gpu_bmg_g21, intel_gpu_acm_g10; linked
+#          into a shared object, since DPC++ compiles the device code at the link)
 # with the engine's flags (-O3, no implicit FMA contraction: nvcc --fmad=false, clang -ffp-contract=off, icpx
 # -fno-fast-math -ffp-contract=off with correctly rounded divide and sqrt) and warnings as errors: nvcc -Werror
 # all-warnings, ptxas --warning-as-error, host -Wall -Wextra -Werror -Wdouble-promotion; clang and icpx -Wall -Wextra
@@ -398,6 +398,11 @@ for f in "${FILES[@]+"${FILES[@]}"}"; do
     [ -f "$f" ] || { say "no such file: $f"; lint_fail=1; continue; }
     case "$(basename "$f")" in q4_gpu_emu.h) continue ;; esac  # the CPU emulation header is not a GPU file
     case "$f" in
+        # headers that declare CUDA/HIP launchers (q4g_stream_t) do not compile on their own under SYCL: they reach a
+        # SYCL build only through the sycl/*.cpp that include them (compiled below), or never
+        */q4k_attn_fast.h | */q4k_attn_pf.h | */q4k_dec_mm.h | */q4k_gdn_fast.h | */q4k_gemvp.h | */q4k_gemvx.h | \
+            */q4k_hcfast.h | */q4k_i8g128_imma.h | */q4k_i8g128_imma_check.h | */q4k_moefast.h | */q4k_pfil_amd.h)
+            add_jobs "$f" cuda hip ;;
         *.h) add_jobs "$f" cuda hip sycl ;;  # headers compile under SYCL too (q4_gpu.h's SYCL half)
         *) add_jobs "$f" cuda hip ;;          # kernel files reach SYCL through the sycl/*.cpp that include them
     esac
