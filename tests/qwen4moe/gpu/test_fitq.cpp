@@ -1379,6 +1379,9 @@ Q4T_CASE(imma_startup_selfcheck_and_fallback) {
         auto drop_feat = cov;
         drop_feat.features &= ~q4k_imma_chk::cov_feat_gemm64_8kchunks;
         Q4T_CHECK(!drop_feat.complete(), "coverage guard must fail if a shape/feature class is missing");
+        auto drop_k0 = cov;
+        drop_k0.features &= ~q4k_imma_chk::cov_feat_gemm_grouped_k0div;
+        Q4T_CHECK(!drop_k0.complete(), "coverage guard must fail if shared-input k0_div grouped prefill is missing");
         auto drop_rot = cov;
         drop_rot.rot_out_mask &= (uint8_t) ~q4k_imma_chk::imma_cov_rot_bit(32);
         Q4T_CHECK(!drop_rot.complete(), "coverage guard must fail if a rot_out size is missing");

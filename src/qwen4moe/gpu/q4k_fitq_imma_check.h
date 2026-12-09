@@ -106,8 +106,9 @@ enum imma_cov_feat : uint32_t {
     cov_feat_gemm_swizzle_wrap = 1u << 23,  // gemm with n_slabs > gm
     cov_feat_gemm_rows_map     = 1u << 24,  // gemm with rows_map
     cov_feat_gemm_odd_shape    = 1u << 25,  // gemm with K % 64 != 0 and N % 128 != 0
-    cov_feat_gemm_grouped_null = 1u << 26,  // gemm grouped==1 with empty tile (-1), nullptr expert, t_off > 0
-    cov_feat_all_required      = (1u << 27) - 1u,
+    cov_feat_gemm_grouped_null  = 1u << 26,  // gemm grouped==1 with empty tile (-1), nullptr expert, t_off > 0
+    cov_feat_gemm_grouped_k0div = 1u << 27,  // gemm grouped==1 with k0_div > 1 shared-input MoE prefill
+    cov_feat_all_required       = (1u << 28) - 1u,
 };
 
 struct imma_selftest_coverage {
@@ -1146,6 +1147,108 @@ imma_chk_status run_imma_selftest(LaunchGroup launch_group, LaunchMv launch_mv, 
             ++cov.cases_verified;
             cov.codes[cov_gemm64_group] |= seen_codes;
             cov.features |= cov_feat_gemm_grouped_null;
+        }
+
+        // 5d: gemm<128, 64> grouped MoE prefill with shared-input k0_div > 1 (6 unique tokens x k0=3 = 18 slots).
+        {
+            const int32_t        n_tok       = 6;
+            const int32_t        k0_div      = 3;
+            const int32_t        total_slots = n_tok * k0_div;
+            std::vector<int8_t>  xb;
+            std::vector<int32_t> xq, xsum;
+            std::vector<float>   xs;
+            make_x(n_tok, K, xb, xq, xs, xsum);
+
+            std::vector<int32_t> h_bkt((size_t) total_slots);
+            for (int32_t i = 0; i < total_slots; ++i) {
+                h_bkt[(size_t) i] = total_slots - 1 - i;
+            }
+            const int32_t h_tls[11 * 3] = {
+                0, 0, 2,   // tile 0 (skipped by t_off=1)
+                0, 0, 2,   // tile 1: e0 (plain8 + rows_map)
+                1, 2, 2,   // tile 2: e1 (t2)
+                2, 4, 2,   // tile 3: e2 (t2p5)
+                3, 6, 2,   // tile 4: e3 (t3)
+                4, 8, 2,   // tile 5: e4 (t3p5)
+                5, 10, 2,  // tile 6: e5 (t4)
+                6, 12, 2,  // tile 7: e6 (t5)
+                7, 14, 2,  // tile 8: e7 (t6)
+                8, 16, 2,  // tile 9: e8 (nullptr -> skipped)
+                -1, 0, 0,  // tile 10: empty tail tile
+            };
+            const int32_t      bt       = 10;
+            const float        sentinel = -11.25f;
+            std::vector<float> ref_pf((size_t) total_slots * N, sentinel);
+            std::vector<float> tmp_row;
+
+            for (int32_t lti = 0; lti < bt; ++lti) {
+                const int32_t ti = 1 + lti;
+                const int32_t e  = h_tls[3 * ti + 0];
+                const int32_t c0 = h_tls[3 * ti + 1];
+                const int32_t nc = h_tls[3 * ti + 2];
+                if (e < 0 || nc <= 0 || h_ptrs[e] == nullptr) {
+                    continue;
+                }
+                for (int32_t j = 0; j < nc; ++j) {
+                    const int32_t slot = h_bkt[(size_t) (c0 + j)];
+                    const int32_t tok  = slot / k0_div;
+                    host_ref_a8(exps[e], xb.data() + (size_t) tok * K, &xs[(size_t) tok], &xsum[(size_t) tok], 1,
+                                tmp_row);
+                    std::memcpy(ref_pf.data() + (size_t) slot * N, tmp_row.data(), (size_t) N * 4u);
+                }
+            }
+
+            dev_alloc d_bkt, d_tls, d_xq, d_xs, d_xm, d_gy;
+            if (!d_bkt.alloc(h_bkt.size() * 4u) || !d_tls.alloc(sizeof(h_tls)) || !d_xq.alloc(xq.size() * 4u) ||
+                !d_xs.alloc(xs.size() * 4u) || !d_xm.alloc(xsum.size() * 4u) || !d_gy.alloc(ref_pf.size() * 4u)) {
+                why = "moe_grouped_pf_k0div: alloc failed";
+                return imma_chk_status::alloc_failed;
+            }
+            std::vector<float> init_gy(ref_pf.size(), sentinel);
+            if (Q4G(Memcpy)(d_bkt.p, h_bkt.data(), h_bkt.size() * 4u, Q4G(MemcpyHostToDevice)) != Q4G(Success) ||
+                Q4G(Memcpy)(d_tls.p, h_tls, sizeof(h_tls), Q4G(MemcpyHostToDevice)) != Q4G(Success) ||
+                Q4G(Memcpy)(d_xq.p, xq.data(), xq.size() * 4u, Q4G(MemcpyHostToDevice)) != Q4G(Success) ||
+                Q4G(Memcpy)(d_xs.p, xs.data(), xs.size() * 4u, Q4G(MemcpyHostToDevice)) != Q4G(Success) ||
+                Q4G(Memcpy)(d_xm.p, xsum.data(), xsum.size() * 4u, Q4G(MemcpyHostToDevice)) != Q4G(Success) ||
+                Q4G(Memcpy)(d_gy.p, init_gy.data(), init_gy.size() * 4u, Q4G(MemcpyHostToDevice)) != Q4G(Success)) {
+                why = "moe_grouped_pf_k0div: upload failed";
+                return imma_chk_status::mismatch_or_err;
+            }
+            q4a_fitq_imma_gemm pf{};
+            pf.mm.w.type         = q4::T_FITQ;
+            pf.mm.w.n_in         = K;
+            pf.mm.w.n_out        = N;
+            pf.mm.w.experts      = reinterpret_cast<const uint8_t * const *>(d_tab.p);
+            pf.mm.w.fitq         = reinterpret_cast<const q4_fitq_slice_desc *>(d_sds.p);
+            pf.mm.w.fitq_rot_out = 128;
+            pf.mm.y              = reinterpret_cast<float *>(d_gy.p);
+            pf.mm.ldy            = N;
+            pf.mm.T              = total_slots;
+            pf.mm.cols           = reinterpret_cast<const int32_t *>(d_bkt.p);
+            pf.mm.tiles          = reinterpret_cast<const int32_t *>(d_tls.p);
+            pf.mm.n_tiles        = 11;
+            pf.xq                = reinterpret_cast<const int32_t *>(d_xq.p);
+            pf.x_scale           = reinterpret_cast<const float *>(d_xs.p);
+            pf.x_sum             = reinterpret_cast<const int32_t *>(d_xm.p);
+            pf.t_off             = 1;
+            pf.t_count           = bt;
+            pf.grouped           = 1;
+            pf.k0_div            = k0_div;
+            if (!launch_gemm(pf, 64, dim3(1u, (unsigned) bt, 1u)) || Q4G(DeviceSynchronize)() != Q4G(Success)) {
+                why = "moe_grouped_pf_k0div: gemm launch/sync error";
+                return imma_chk_status::mismatch_or_err;
+            }
+            std::vector<float> got_pf(ref_pf.size(), 0.0f);
+            if (Q4G(Memcpy)(got_pf.data(), d_gy.p, got_pf.size() * 4u, Q4G(MemcpyDeviceToHost)) != Q4G(Success)) {
+                why = "moe_grouped_pf_k0div: download failed";
+                return imma_chk_status::mismatch_or_err;
+            }
+            if (!bits_equal(got_pf, ref_pf)) {
+                why = "moe_grouped_pf_k0div: bit mismatch vs host integer reference";
+                return imma_chk_status::mismatch_or_err;
+            }
+            ++cov.cases_verified;
+            cov.features |= cov_feat_gemm_grouped_k0div;
         }
     }
 

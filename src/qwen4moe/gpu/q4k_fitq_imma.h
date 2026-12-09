@@ -93,6 +93,7 @@ struct q4a_fitq_imma_gemm {
     int32_t         t_count = 0;        // tokens in chunk (grouped == 0) or tiles in batch (grouped == 1)
     int32_t         gm      = 4;        // L2-scaled M-swizzle group height (grouped == 0)
     int32_t         grouped = 0;        // 0 = dense 2-D, 1 = grouped MoE prefill tiles (nc <= 64)
+    int32_t         k0_div  = 0;        // grouped == 1 shared-input divisor (k0): xrow = cols[out_col0 + tok] / k0_div
 };
 
 constexpr int q4k_fitq_imma_group_nt  = 64;
@@ -843,16 +844,18 @@ Q4_DEV void q4k_fitq_imma_mv(const q4_item & it, unsigned char * lds, const q4a_
 
 template <int NT, int BN>
 Q4_DEV void q4k_fitq_imma_stage_b(int32_t tid, int32_t k0, int32_t K, int32_t col_base, int32_t col_n,
-                                  const int32_t * xq, uint32_t * b_buf) {
+                                  const int32_t * xq, uint32_t * b_buf, int32_t k0_div, const int32_t * cols,
+                                  int32_t out_col0) {
     // BN rows x 4 16B chunks = 4*BN copies. NT = 2*BN -> exactly 2 cp.async16 per thread!
     constexpr int32_t STR = q4k_fitq_imma_gemm_str;
     const int64_t     k4  = (int64_t) (K >> 2);
     Q4_UNROLL for (int32_t p = 0; p < 2; ++p) {
-        const int32_t idx   = p * NT + tid;
-        const int32_t tok   = idx >> 2;
-        const int32_t c16   = (idx & 3) << 4;
-        const bool    valid = (tok < col_n) && (k0 + c16 < K);
-        const int32_t * src = valid ? (xq + (int64_t) (col_base + tok) * k4 + (int64_t) ((k0 + c16) >> 2)) : xq;
+        const int32_t   idx   = p * NT + tid;
+        const int32_t   tok   = idx >> 2;
+        const int32_t   c16   = (idx & 3) << 4;
+        const bool      valid = (tok < col_n) && (k0 + c16 < K);
+        const int32_t   xrow  = valid ? ((k0_div > 0) ? (cols[out_col0 + tok] / k0_div) : (col_base + tok)) : 0;
+        const int32_t * src   = valid ? (xq + (int64_t) xrow * k4 + (int64_t) ((k0 + c16) >> 2)) : xq;
         q4k_imma_cp_async16(b_buf + tok * STR + (c16 >> 2), src, valid);
     }
 }
@@ -877,44 +880,86 @@ Q4_DEV void q4k_fitq_imma_stage_a_plain8(int32_t tid, int32_t k0, int32_t K, int
 }
 
 template <int NT>
-Q4_DEV void q4k_fitq_imma_stage_a_packed(int32_t tid, int32_t k0, int32_t n_kt, int32_t code, uint64_t tb,
-                                         const uint8_t * base, uint64_t off_streams, int32_t my_raw_r0,
-                                         uint32_t * a_buf) {
-    // 32 file tiles (8 strips x 4 K-tiles) x 16 rows = 512 rows of 16 bytes.
-    // NT=128 -> 4 threads/tile (4 rows/thread); NT=256 -> 8 threads/tile (2 rows/thread).
-    constexpr int32_t STR    = q4k_fitq_imma_gemm_str;
-    constexpr int32_t TPT    = NT / 32;     // threads per tile (4 or 8)
-    constexpr int32_t RPT    = 16 / TPT;    // rows per thread (4 or 2)
-    const int32_t     tile   = tid / TPT;   // 0..31
-    const int32_t     sub    = tid % TPT;   // 0..TPT-1
-    const int32_t     st     = tile >> 2;   // 0..7
-    const int32_t     kt_sub = tile & 3;    // 0..3
-    const int32_t     kt     = (k0 >> 4) + kt_sub;
-    const bool        ok     = (my_raw_r0 >= 0) && (kt < n_kt);
+Q4_DEV void q4k_fitq_imma_stage_a_packed(const q4_item & it, int32_t wid, int32_t lane, int32_t k0, int32_t n_kt,
+                                         int32_t code, uint64_t tb, const uint8_t * base, uint64_t off_streams,
+                                         const int32_t raw_r0_s[8 / (NT / 32)], uint32_t * a_buf) {
+    // Coalesced warp-cooperative tile decode: each half-warp (16 lanes, rr = lane & 15) decodes one entire 16x16
+    // file tile (64B coalesced coarse load + 1-cycle warp-shuffle c0 + coalesced fine load), so a 32-lane warp
+    // decodes 2 consecutive K-tiles (kt0, kt0+1) of the same strip in 128B contiguous global loads.
+    // NT=128 (4 warps): 2 strips/warp x 2 K-pairs = 4 passes; NT=256 (8 warps): 1 strip/warp x 2 K-pairs = 2 passes.
+    constexpr int32_t STR      = q4k_fitq_imma_gemm_str;
+    constexpr int32_t SPW      = 8 / (NT / 32);
+    const int32_t     kh       = lane >> 4;
+    const int32_t     rr       = lane & 15;
+    const int32_t     src_lane = (kh << 4) | ((rr - 1) & 15);
+    const int32_t     kt_base  = k0 >> 4;
 
-    if (ok) {
-        const uint32_t * const tw = reinterpret_cast<const uint32_t *>(
-            base + off_streams + ((uint64_t) (my_raw_r0 >> 4) * (uint64_t) n_kt + (uint64_t) kt) * tb);
-        Q4_UNROLL for (int32_t p = 0; p < RPT; ++p) {
-            const int32_t rr = sub * RPT + p;
-            uint32_t      q0 = 0u, q1 = 0u, q2 = 0u, q3 = 0u;
-            // Uniform across CTA: zero warp divergence.
-            switch (code) {
-                case 4: q4k_fitq_decode_row4<4>(tw, rr, q0, q1, q2, q3); break;
-                case 5: q4k_fitq_decode_row4<5>(tw, rr, q0, q1, q2, q3); break;
-                case 3: q4k_fitq_decode_row4<3>(tw, rr, q0, q1, q2, q3); break;
-                case 2: q4k_fitq_decode_row4<2>(tw, rr, q0, q1, q2, q3); break;
-                case 6: q4k_fitq_decode_row4<6>(tw, rr, q0, q1, q2, q3); break;
-                case 1: q4k_fitq_decode_row4<1>(tw, rr, q0, q1, q2, q3); break;
-                default: q4k_fitq_decode_row4<0>(tw, rr, q0, q1, q2, q3); break;
+    Q4_UNROLL for (int32_t si = 0; si < SPW; ++si) {
+        const int32_t st     = wid * SPW + si;
+        const int32_t raw_r0 = raw_r0_s[si];
+        Q4_UNROLL for (int32_t kp = 0; kp < 2; ++kp) {
+            const int32_t kt_sub = (kp << 1) + kh;
+            const int32_t kt     = kt_base + kt_sub;
+            const bool    ok     = (raw_r0 >= 0) && (kt < n_kt);
+            const uint32_t * const tw =
+                ok ? reinterpret_cast<const uint32_t *>(
+                         base + off_streams + ((uint64_t) (raw_r0 >> 4) * (uint64_t) n_kt + (uint64_t) kt) * tb)
+                   : nullptr;
+            uint32_t q0 = 0u, q1 = 0u, q2 = 0u, q3 = 0u;
+            if (code >= 4) {
+                // Q3 codes (t4=4, t5=5, t6=6): unconditional warp shuffle for c0 so all 32 lanes stay converged.
+                const uint32_t c1 = ok ? tw[rr] : 0u;
+                const uint32_t c0 = q4_shfl(it, c1, src_lane);
+                if (ok) {
+                    uint32_t cv0, cv1, cv2, cv3;
+                    q4k_imma_q3_coarse_row(c0, c1, cv0, cv1, cv2, cv3);
+                    if (code == 4) {
+                        const uint32_t f = tw[16 + rr];
+                        q0               = cv0 + 4u * (f & 0x03030303u);
+                        q1               = cv1 + 4u * ((f >> 2) & 0x03030303u);
+                        q2               = cv2 + 4u * ((f >> 4) & 0x03030303u);
+                        q3               = cv3 + 4u * ((f >> 6) & 0x03030303u);
+                    } else if (code == 5) {
+                        const uint32_t * wf = tw + 16 + 3 * (rr >> 1);
+                        uint32_t         f0, f1, f2, f3;
+                        if ((rr & 1) == 0) {
+                            const uint32_t u0 = wf[0];
+                            const uint32_t u1 = wf[1];
+                            f0                = u0 & 0x07070707u;
+                            f1                = (u0 >> 3) & 0x07070707u;
+                            f2                = u1 & 0x07070707u;
+                            f3                = (u1 >> 3) & 0x07070707u;
+                        } else {
+                            const uint32_t u0 = wf[0];
+                            const uint32_t u1 = wf[1];
+                            const uint32_t u2 = wf[2];
+                            f0                = u2 & 0x07070707u;
+                            f1                = (u2 >> 3) & 0x07070707u;
+                            f2                = ((u0 >> 6) & 0x03030303u) | ((u1 >> 4) & 0x04040404u);
+                            f3                = ((u1 >> 7) & 0x01010101u) | ((u2 >> 5) & 0x06060606u);
+                        }
+                        q0 = 4u * cv0 + 7u * f0;
+                        q1 = 4u * cv1 + 7u * f1;
+                        q2 = 4u * cv2 + 7u * f2;
+                        q3 = 4u * cv3 + 7u * f3;
+                    } else {
+                        const uint32_t u0 = tw[16 + (rr << 1)];
+                        const uint32_t u1 = tw[16 + (rr << 1) + 1];
+                        q0                = 4u * cv0 + 3u * (u0 & 0x0F0F0F0Fu);
+                        q1                = 4u * cv1 + 3u * ((u0 >> 4) & 0x0F0F0F0Fu);
+                        q2                = 4u * cv2 + 3u * (u1 & 0x0F0F0F0Fu);
+                        q3                = 4u * cv3 + 3u * ((u1 >> 4) & 0x0F0F0F0Fu);
+                    }
+                }
+            } else if (ok) {
+                switch (code) {
+                    case 3: q4k_fitq_decode_row4<3>(tw, rr, q0, q1, q2, q3); break;
+                    case 2: q4k_fitq_decode_row4<2>(tw, rr, q0, q1, q2, q3); break;
+                    case 1: q4k_fitq_decode_row4<1>(tw, rr, q0, q1, q2, q3); break;
+                    default: q4k_fitq_decode_row4<0>(tw, rr, q0, q1, q2, q3); break;
+                }
             }
             *reinterpret_cast<uint4 *>(a_buf + (st * 16 + rr) * STR + kt_sub * 4) = make_uint4(q0, q1, q2, q3);
-        }
-    } else {
-        const uint4 z = make_uint4(0u, 0u, 0u, 0u);
-        Q4_UNROLL for (int32_t p = 0; p < RPT; ++p) {
-            const int32_t rr                                                     = sub * RPT + p;
-            *reinterpret_cast<uint4 *>(a_buf + (st * 16 + rr) * STR + kt_sub * 4) = z;
         }
     }
 }
@@ -1024,8 +1069,12 @@ Q4_DEV void q4k_fitq_imma_gemm(const q4_item & it, unsigned char * lds, const q4
     if (base == nullptr || log_m0 >= N || col_n <= 0) {
         return;
     }
-    const int32_t m_valid   = (N - log_m0) < 128 ? (N - log_m0) : 128;
-    const int32_t my_raw_r0 = q4k_imma_strip_raw_r0(d, N, log_m0, tid / (NT / 8));
+    const int32_t m_valid = (N - log_m0) < 128 ? (N - log_m0) : 128;
+    constexpr int32_t SPW = 8 / NW;
+    int32_t raw_r0_s[SPW];
+    Q4_UNROLL for (int32_t si = 0; si < SPW; ++si) {
+        raw_r0_s[si] = q4k_imma_strip_raw_r0(d, N, log_m0, wid * SPW + si);
+    }
 
     // Double-buffered SMEM layout: a_lds[2][128 * STR] + b_lds[2][BN * STR]
     uint32_t * const a_lds = reinterpret_cast<uint32_t *>(lds);
@@ -1046,15 +1095,16 @@ Q4_DEV void q4k_fitq_imma_gemm(const q4_item & it, unsigned char * lds, const q4
     const int32_t  code     = d.code;
     const uint64_t tb       = (code >= 0) ? ((uint64_t) q4k_fitq_tile_words((int8_t) code) * 4ull) : 0ull;
     const bool     warp_on  = (wn < col_n);
+    const int32_t  k0_div   = (a.grouped != 0 && a.k0_div > 0 && a.mm.cols != nullptr) ? a.k0_div : 0;
 
     // Stage K-chunk 0
-    q4k_fitq_imma_stage_b<NT, BN>(tid, 0, K, col_base, col_n, a.xq, b_lds);
+    q4k_fitq_imma_stage_b<NT, BN>(tid, 0, K, col_base, col_n, a.xq, b_lds, k0_div, a.mm.cols, out_col0);
     if (code < 0) {
         q4k_fitq_imma_stage_a_plain8<NT>(tid, 0, K, N, log_m0, d, base, a_lds);
         q4k_imma_cp_commit();
     } else {
         q4k_imma_cp_commit();
-        q4k_fitq_imma_stage_a_packed<NT>(tid, 0, n_kt, code, tb, base, d.off_streams, my_raw_r0, a_lds);
+        q4k_fitq_imma_stage_a_packed<NT>(it, wid, lane, 0, n_kt, code, tb, base, d.off_streams, raw_r0_s, a_lds);
     }
     q4k_imma_cp_wait<0>();
     q4_sync(it);
@@ -1069,7 +1119,8 @@ Q4_DEV void q4k_fitq_imma_gemm(const q4_item & it, unsigned char * lds, const q4
 
         if (has_n) {
             const int32_t k_nxt = (ks64 + 1) * 64;
-            q4k_fitq_imma_stage_b<NT, BN>(tid, k_nxt, K, col_base, col_n, a.xq, b_lds + nxt * (BN * STR));
+            q4k_fitq_imma_stage_b<NT, BN>(tid, k_nxt, K, col_base, col_n, a.xq, b_lds + nxt * (BN * STR), k0_div,
+                                          a.mm.cols, out_col0);
             if (code < 0) {
                 q4k_fitq_imma_stage_a_plain8<NT>(tid, k_nxt, K, N, log_m0, d, base, a_lds + nxt * (128 * STR));
             }
@@ -1081,8 +1132,8 @@ Q4_DEV void q4k_fitq_imma_gemm(const q4_item & it, unsigned char * lds, const q4
         }
 
         if (has_n && code >= 0) {
-            q4k_fitq_imma_stage_a_packed<NT>(tid, (ks64 + 1) * 64, n_kt, code, tb, base, d.off_streams, my_raw_r0,
-                                             a_lds + nxt * (128 * STR));
+            q4k_fitq_imma_stage_a_packed<NT>(it, wid, lane, (ks64 + 1) * 64, n_kt, code, tb, base, d.off_streams,
+                                             raw_r0_s, a_lds + nxt * (128 * STR));
         }
 
         if (warp_on) {
@@ -1096,7 +1147,8 @@ Q4_DEV void q4k_fitq_imma_gemm(const q4_item & it, unsigned char * lds, const q4
     }
     q4_sync(it);
 
-    // Epilogue: reuse SMEM as int32 c_lds[64][128] (32 KiB). BN=128 runs in up to 2 passes of 64 tokens.
+    // Epilogue: reuse SMEM as XOR-swizzled int32 c_lds[64][128] (32 KiB, 0-way bank conflicts, 16B-aligned int4 reads).
+    // BN=128 runs in up to 2 passes of 64 tokens.
     int32_t * const c_lds     = reinterpret_cast<int32_t *>(lds);
     const int32_t   ep_raw_st = q4k_imma_strip_raw_r0(d, N, log_m0, lane >> 2);
     const int32_t   raw_ep    = (ep_raw_st >= 0) ? (ep_raw_st + ((lane & 3) << 2)) : -1;
@@ -1129,15 +1181,17 @@ Q4_DEV void q4k_fitq_imma_gemm(const q4_item & it, unsigned char * lds, const q4
                 const int32_t r0 = wm + mi * 16 + g;
                 const int32_t r1 = r0 + 8;
                 Q4_UNROLL for (int ni = 0; ni < 4; ++ni) {
-                    const int32_t c0 = wn_loc + ni * 8 + (t_lane << 1);
-                    const int32_t c1 = c0 + 1;
+                    const int32_t c0   = wn_loc + ni * 8 + (t_lane << 1);
+                    const int32_t c1   = c0 + 1;
+                    const int32_t swz0 = (c0 & 7) << 2;
+                    const int32_t swz1 = (c1 & 7) << 2;
                     if (c0 < pass_cols) {
-                        c_lds[c0 * 128 + r0] = acc[mi][ni][0];
-                        c_lds[c0 * 128 + r1] = acc[mi][ni][2];
+                        c_lds[c0 * 128 + (r0 ^ swz0)] = acc[mi][ni][0];
+                        c_lds[c0 * 128 + (r1 ^ swz0)] = acc[mi][ni][2];
                     }
                     if (c1 < pass_cols) {
-                        c_lds[c1 * 128 + r0] = acc[mi][ni][1];
-                        c_lds[c1 * 128 + r1] = acc[mi][ni][3];
+                        c_lds[c1 * 128 + (r0 ^ swz1)] = acc[mi][ni][1];
+                        c_lds[c1 * 128 + (r1 ^ swz1)] = acc[mi][ni][3];
                     }
                 }
             }
@@ -1145,10 +1199,12 @@ Q4_DEV void q4k_fitq_imma_gemm(const q4_item & it, unsigned char * lds, const q4
         q4_sync(it);
 
         for (int32_t lt = wid; lt < pass_cols; lt += NW) {
-            const int32_t tok = tok_off + lt;
-            const int4    dv  = *reinterpret_cast<const int4 *>(c_lds + lt * 128 + r_base);
-            q4k_fitq_imma_epilogue_warp(it, lane, log_m0, m_valid, sr, sign_mask, d, dv, a.x_scale[col_base + tok],
-                                        a.x_sum[col_base + tok], a.mm, out_col0 + tok, true, nullptr, 0);
+            const int32_t tok   = tok_off + lt;
+            const int32_t r_swz = r_base ^ ((lt & 7) << 2);
+            const int4    dv    = *reinterpret_cast<const int4 *>(c_lds + lt * 128 + r_swz);
+            const int32_t xr    = (k0_div > 0) ? (a.mm.cols[out_col0 + tok] / k0_div) : (col_base + tok);
+            q4k_fitq_imma_epilogue_warp(it, lane, log_m0, m_valid, sr, sign_mask, d, dv, a.x_scale[xr], a.x_sum[xr],
+                                        a.mm, out_col0 + tok, true, nullptr, 0);
         }
     }
 #else
