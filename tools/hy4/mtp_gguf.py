@@ -8,6 +8,7 @@ the block after the trunk's last, `blk.<n>.*`, with its nextn.* norms and projec
 dims and data as in the source; nothing rounded), the source's hy_v4_flash.* keys as they are (the lists of a whole
 vocabulary left out), general.type "mtp" - so a set without the block drafts with it: the pack (tools/hy4/pack_gguf.py)
 takes the file from the model's folder.  Prints the file's size and sha256 and each tensor's.
+The block is BF16 as Tencent ships it (7.49 GB); tools/hy4/requant_mtp.py writes it with Q3_K experts (1.69 GB).
 """
 from __future__ import annotations
 
