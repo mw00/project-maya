@@ -946,7 +946,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             }
             pf_span   pf(*this, l, PF_GEMV, a.T > 8);
             const int n_cu = gpu_caps(l.dev).n_cu;
-#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+#if (defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)) && !defined(Q4_GPU_EMU)
             for (int32_t t0 = 0; t0 < a.T; t0 += 8) {
                 q4a_mm k = a;
                 k.T      = a.T - t0 < 8 ? a.T - t0 : 8;
@@ -1245,7 +1245,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 return;
             }
         }
-#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+#if (defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)) && !defined(Q4_GPU_EMU)
         if (tls().kernels2 && decmm_ && multi_ && (tls().fast || tls().fast_cls == q4fast_gdn) &&
             tls().fast_cls != q4fast_head && q4g_dec_mixed_v2_multi_supported(a, n)) {
             bool any_i8 = false;
