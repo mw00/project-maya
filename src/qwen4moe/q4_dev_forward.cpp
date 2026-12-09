@@ -1124,6 +1124,10 @@ struct runner {
 
 }  // namespace
 
+bool q4_dev_forward_tables_batched(const q4::model & m) {
+    return m.file().is_fitq();  // (moe(): `e.down.type == q4::T_FITQ && e.down.experts != nullptr` keeps the batched path)
+}
+
 std::vector<uint64_t> q4_dev_forward_bufs(const q4::model & m, int32_t T_cap, int64_t n_ctx, bool mtp,
                                           bool with_ple, int32_t attn_slots) {
     const dims    d = dims_of(m, T_cap, n_ctx);
@@ -1193,10 +1197,6 @@ int64_t q4_dev_forward_ints(const q4::model & m, int32_t T_cap, int64_t n_ctx) {
            3 * (int64_t) q4a_moe_tile_cap(T_cap, (int32_t) std::max<int64_t>(d.k0, 1), (int32_t) d.ne) +
            (int64_t) T_cap * std::max<int64_t>(d.k0, 1) + q4_dev_forward_sel_log_ints(m) +
            q4_dev_forward_sel_chunk_ints(m, T_cap);
-}
-
-bool q4_dev_forward_tables_batched(const q4::model & m) {
-    return m.file().is_fitq();  // (moe(): `e.down.type == q4::T_FITQ && e.down.experts != nullptr` keeps the batched path)
 }
 
 q4_tc_budget q4_dev_tc_budget(const q4::model & m, int32_t T_cap, int64_t n_ctx, bool is_head, bool has_mtp) {
