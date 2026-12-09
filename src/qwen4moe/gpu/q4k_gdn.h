@@ -865,7 +865,7 @@ Q4_DEV void q4k_gdn_amd_stage_bt(const q4_item & it, const float * src, int64_t 
 
 #endif  // Q4_MMA_AMD_WMMA
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
 
 Q4_DEV uint32_t q4k_gdn_smem_u32(const void * p) {
     return static_cast<uint32_t>(__cvta_generic_to_shared(p));
@@ -889,20 +889,44 @@ Q4_DEV void q4k_gdn_mma_f32(float & d0, float & d1, float & d2, float & d3,
                               uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                               uint32_t b0, uint32_t b1,
                               float c0, float c1, float c2, float c3) {
+#if __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                  "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
                  : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "f"(c0), "f"(c1), "f"(c2), "f"(c3));
+#else
+    float t0, t1, t2, t3;
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                 "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+                 : "=f"(t0), "=f"(t1), "=f"(t2), "=f"(t3)
+                 : "r"(a0), "r"(a1), "r"(b0), "f"(c0), "f"(c1), "f"(c2), "f"(c3));
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                 "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+                 : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+                 : "r"(a2), "r"(a3), "r"(b1), "f"(t0), "f"(t1), "f"(t2), "f"(t3));
+#endif
 }
 
 Q4_DEV void q4k_gdn_mma_f16(uint32_t & d0, uint32_t & d1,
                               uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                               uint32_t b0, uint32_t b1,
                               uint32_t c0, uint32_t c1) {
+#if __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
                  "{%0, %1}, {%2, %3, %4, %5}, {%6, %7}, {%8, %9};\n"
                  : "=r"(d0), "=r"(d1)
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(c0), "r"(c1));
+#else
+    uint32_t t0, t1;
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 "
+                 "{%0, %1}, {%2, %3}, {%4}, {%5, %6};\n"
+                 : "=r"(t0), "=r"(t1)
+                 : "r"(a0), "r"(a1), "r"(b0), "r"(c0), "r"(c1));
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 "
+                 "{%0, %1}, {%2, %3}, {%4}, {%5, %6};\n"
+                 : "=r"(d0), "=r"(d1)
+                 : "r"(a2), "r"(a3), "r"(b1), "r"(t0), "r"(t1));
+#endif
 }
 
 Q4_DEV float q4k_gdn_h2_lo(uint32_t h2) {
@@ -1017,9 +1041,9 @@ Q4_DEV void q4k_gdn_stage_b_col(const q4_item & it, const float * src, int64_t l
     }
 }
 
-#endif  // __CUDA_ARCH__ >= 800
+#endif  // __CUDA_ARCH__ >= 750
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 750
 
 Q4_DEV uint32_t q4k_gdn_v70_pack_h2(float a, float b) {
     const __half2 h = __floats2half2_rn(a, b);
@@ -1140,12 +1164,12 @@ Q4_DEV void q4k_gdn_v70_stage_bt(const q4_item & it, const float * src, int64_t 
     }
 }
 
-#endif  // __CUDA_ARCH__ == 700
+#endif  // __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 750
 
 template <int NT, int C>
 Q4_DEV void q4k_gdn_wy_mat_tc(const q4_item & it, unsigned char * lds, const q4a_gdn a, int chunk0) {
     static_assert(NT == 256 && C == 64, "q4k_gdn_wy_mat_tc: NT = 256, C = 64");
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     const int T     = a.seq.step->T;
     const int c_loc = it.bx();
     const int c     = chunk0 + c_loc;
@@ -1635,7 +1659,7 @@ Q4_DEV void q4k_gdn_wy_mat_tc(const q4_item & it, unsigned char * lds, const q4a
             q4_sync(it);
         }
     }
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 750
     const int T     = a.seq.step->T;
     const int c_loc = it.bx();
     const int c     = chunk0 + c_loc;
@@ -2366,7 +2390,7 @@ template <int NT, int C, int TILE_S = 32>
 Q4_DEV void q4k_gdn_wy_state_tc(const q4_item & it, unsigned char * lds, const q4a_gdn a, int chunk0, int nch) {
     static_assert(C == 64 && ((NT == 256 && TILE_S == 32) || (NT == 128 && TILE_S == 16)),
                   "q4k_gdn_wy_state_tc: (NT, C, TILE_S) must be (256, 64, 32) or (128, 64, 16)");
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     constexpr int U_STR   = TILE_S + 1;
     constexpr int U16_STR = TILE_S + 8;
     constexpr int NW_N    = TILE_S / 16;
@@ -2859,7 +2883,7 @@ Q4_DEV void q4k_gdn_wy_state_tc(const q4_item & it, unsigned char * lds, const q
             }
         }
     }
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 750
     constexpr int U_STR  = TILE_S + 1;
     constexpr int NW_N   = TILE_S / 16;
     constexpr int R_PASS = (C * 4) / NT;

@@ -403,7 +403,7 @@ Q4_DEV float q4k_qsa_pow2(int e) {
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
 
-#if __CUDA_ARCH__ >= 800
+#if __CUDA_ARCH__ >= 750
 Q4_DEV uint32_t q4k_qsa_smem_u32(const void * p) {
     return static_cast<uint32_t>(__cvta_generic_to_shared(p));
 }
@@ -419,12 +419,24 @@ Q4_DEV void q4k_qsa_mma_m16n8k16(float & d0, float & d1, float & d2, float & d3,
                                  uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                  uint32_t b0, uint32_t b1,
                                  float c0, float c1, float c2, float c3) {
+#if __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                  "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
                  : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "f"(c0), "f"(c1), "f"(c2), "f"(c3));
+#else
+    float t0, t1, t2, t3;
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                 "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+                 : "=f"(t0), "=f"(t1), "=f"(t2), "=f"(t3)
+                 : "r"(a0), "r"(a1), "r"(b0), "f"(c0), "f"(c1), "f"(c2), "f"(c3));
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                 "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+                 : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+                 : "r"(a2), "r"(a3), "r"(b1), "f"(t0), "f"(t1), "f"(t2), "f"(t3));
+#endif
 }
-#elif __CUDA_ARCH__ == 700
+#elif __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 750
 Q4_DEV void q4k_qsa_mma_v70_m8n8k4(float & d0, float & d1, float & d2, float & d3,
                                    float & d4, float & d5, float & d6, float & d7,
                                    uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
@@ -435,6 +447,7 @@ Q4_DEV void q4k_qsa_mma_v70_m8n8k4(float & d0, float & d1, float & d2, float & d
 }
 #endif
 
+template <bool FAST_Q8 = false>
 Q4_DEV void q4k_qsa_load_k_blk(uint16_t * dst, float * dst_d, const uint8_t * src_row, uint32_t kt, int p_loc,
                                int b) {
     __half * out = reinterpret_cast<__half *>(dst) + b * 32;
@@ -448,17 +461,31 @@ Q4_DEV void q4k_qsa_load_k_blk(uint16_t * dst, float * dst_d, const uint8_t * sr
         return;
     }
     if (kt == q4a_kv_q8_0) {
-        const uint16_t * bp16 = reinterpret_cast<const uint16_t *>(src_row + b * 34);
-        if (dst_d != nullptr) {
-            dst_d[b * Q4_QSA_TC_BN + p_loc] = __half2float(__ushort_as_half(bp16[0]));
-        }
-        __half2 *     o2    = reinterpret_cast<__half2 *>(out);
-        const __half2 c1152 = __float2half2_rn(1152.0f);
-        Q4_UNROLL
-        for (int j = 0; j < 16; ++j) {
-            const uint32_t u  = (uint32_t) bp16[1 + j] ^ 0x8080u;
-            const uint32_t hb = __byte_perm(u, 0x0064u, 0x4140u);
-            o2[j]             = __hsub2(*reinterpret_cast<const __half2 *>(&hb), c1152);
+        if constexpr (FAST_Q8) {
+            const uint16_t * bp16 = reinterpret_cast<const uint16_t *>(src_row + b * 34);
+            if (dst_d != nullptr) {
+                dst_d[b * Q4_QSA_TC_BN + p_loc] = __half2float(__ushort_as_half(bp16[0]));
+            }
+            __half2 *     o2    = reinterpret_cast<__half2 *>(out);
+            const __half2 c1152 = __float2half2_rn(1152.0f);
+            Q4_UNROLL
+            for (int j = 0; j < 16; ++j) {
+                const uint32_t u  = (uint32_t) bp16[1 + j] ^ 0x8080u;
+                const uint32_t hb = __byte_perm(u, 0x0064u, 0x4140u);
+                o2[j]             = __hsub2(*reinterpret_cast<const __half2 *>(&hb), c1152);
+            }
+        } else {
+            const uint8_t * bp = src_row + b * 34;
+            const uint16_t  dh = (uint16_t) (bp[0] | ((uint16_t) bp[1] << 8));
+            if (dst_d != nullptr) {
+                dst_d[b * Q4_QSA_TC_BN + p_loc] = __half2float(__ushort_as_half(dh));
+            }
+            const int8_t * q  = reinterpret_cast<const int8_t *>(bp + 2);
+            __half2 *      o2 = reinterpret_cast<__half2 *>(out);
+            Q4_UNROLL
+            for (int j = 0; j < 16; ++j) {
+                o2[j] = __floats2half2_rn((float) q[2 * j], (float) q[2 * j + 1]);
+            }
         }
     } else if (kt == q4a_kv_f16) {
         const uint4 * s4 = reinterpret_cast<const uint4 *>(src_row + b * 64);
@@ -522,7 +549,7 @@ Q4_DEV void q4k_qsa_amd_load_k_blk(uint16_t * dst, float * dst_d, const uint8_t 
 template <int NT, bool Q_SPLIT, bool K_Q8>
 Q4_DEV void q4k_qsa_score_tc(const q4_item & it, unsigned char * lds, const q4a_qsa_sel & a) {
     static_assert(NT == 256, "q4k_qsa_score_tc: NT = 256");
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     const q4_step & st     = *a.seq.step;
     const int       y0     = it.by() * Q4_QSA_TC_BM;
     const int       t0     = a.t0 + y0;
@@ -545,6 +572,9 @@ Q4_DEV void q4k_qsa_score_tc(const q4_item & it, unsigned char * lds, const q4a_
     const int      warp = tid >> 5;
     const int      lane = tid & 31;
     const int      idim = a.idim;
+    if (idim < 32 || idim > 128 || (idim & 31) != 0) {
+        return;
+    }
     const uint32_t kt   = a.kv.kv_type;
 
     unsigned char * lp     = lds;
@@ -561,7 +591,7 @@ Q4_DEV void q4k_qsa_score_tc(const q4_item & it, unsigned char * lds, const q4a_
         const int       b       = e - p_loc * n_kblks;
         const int       p       = pbase + p_loc;
         const uint8_t * src_row = p < nv_max ? q4a_pool_key(a.kv, st.slot, p, a.kp, idim) : nullptr;
-        q4k_qsa_load_k_blk(smK + (size_t) p_loc * Q4_QSA_TC_KSTR, smKd, src_row, kt, p_loc, b);
+        q4k_qsa_load_k_blk<false>(smK + (size_t) p_loc * Q4_QSA_TC_KSTR, smKd, src_row, kt, p_loc, b);
     }
 
     const int w_m = warp >> 2;  // 0..1 -> 16 tokens
@@ -772,7 +802,7 @@ Q4_DEV void q4k_qsa_score_tc(const q4_item & it, unsigned char * lds, const q4a_
             row1[c0 + 1] = s_acc[nt][3] + 0.0f;
         }
     }
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 750
     const q4_step & st     = *a.seq.step;
     const int       y0     = it.by() * Q4_QSA_TC_BM;
     const int       t0     = a.t0 + y0;
@@ -795,6 +825,9 @@ Q4_DEV void q4k_qsa_score_tc(const q4_item & it, unsigned char * lds, const q4a_
     const int      warp = tid >> 5;
     const int      lane = tid & 31;
     const int      idim = a.idim;
+    if (idim < 32 || idim > 128 || (idim & 31) != 0) {
+        return;
+    }
     const uint32_t kt   = a.kv.kv_type;
 
     unsigned char * lp     = lds;
@@ -810,7 +843,7 @@ Q4_DEV void q4k_qsa_score_tc(const q4_item & it, unsigned char * lds, const q4a_
         const int       b       = e - p_loc * n_kblks;
         const int       p       = pbase + p_loc;
         const uint8_t * src_row = p < nv_max ? q4a_pool_key(a.kv, st.slot, p, a.kp, idim) : nullptr;
-        q4k_qsa_load_k_blk(smK + (size_t) p_loc * Q4_QSA_TC_KSTR, smKd, src_row, kt, p_loc, b);
+        q4k_qsa_load_k_blk<true>(smK + (size_t) p_loc * Q4_QSA_TC_KSTR, smKd, src_row, kt, p_loc, b);
     }
 
     const int w_m       = warp >> 2;
@@ -1018,6 +1051,9 @@ Q4_DEV void q4k_qsa_score_tc(const q4_item & it, unsigned char * lds, const q4a_
     const int      row  = lane & 15;
     const int      hi   = lane >> 4;
     const int      idim = a.idim;
+    if (idim < 32 || idim > 128 || (idim & 31) != 0) {
+        return;
+    }
     const uint32_t kt   = a.kv.kv_type;
 
     unsigned char * lp     = lds;

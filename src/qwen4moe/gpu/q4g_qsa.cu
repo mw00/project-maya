@@ -11,6 +11,10 @@
 //   q4g_qsa_check()                        at context creation (rule R4)
 
 #include "q4k_qsa.h"
+#include "q4k_sm75_tc_check.h"
+
+#include <atomic>
+#include <cstdio>
 
 constexpr int q4g_qsa_pool_nt       = 64;
 constexpr int q4g_qsa_score_nt      = 256;
@@ -103,7 +107,16 @@ void q4g_qsa_select(q4g_stream_t s, const q4a_qsa_sel & a0, int max_pools, int t
 
 bool q4g_qsa_tc_supported(const q4a_qsa_sel & a, bool kernels2) {
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-    if (a.idim < 16 || a.idim > 128 || a.idim % 16 != 0 || a.ih <= 0 || a.seq.T_cap <= 8) {
+    if (a.ih <= 0 || a.seq.T_cap <= 8) {
+        return false;
+    }
+    if (a.idim < 32 || a.idim > 128 || a.idim % 32 != 0) {
+        static std::atomic<bool> logged{false};
+        if (a.idim > 0 && !logged.exchange(true, std::memory_order_relaxed)) {
+            std::fprintf(stderr,
+                         "[qsa] indexer head_dim=%d is not a multiple of 32 in [32, 128]; using general QSA score path\n",
+                         a.idim);
+        }
         return false;
     }
     if (a.kv.kv_type != q4a_kv_q8_0 && a.kv.kv_type != q4a_kv_f16) {
@@ -120,32 +133,50 @@ bool q4g_qsa_tc_supported(const q4a_qsa_sel & a, bool kernels2) {
     if (!kernels2) {
         return false;
     }
-    // Volta sm_70 HMMA.884 path (gated behind MAYA_Q4_GPU_KERNELS2, requires compiled sm_70 cubin).
-    static int8_t v70_q8[64]  = {};
-    static int8_t v70_f16[64] = {};
-    int           dev         = 0;
+    // Probed HMMA.884 ([70, 75)) or self-checked HMMA.1688 ([75, 80)) paths (gated behind MAYA_Q4_GPU_KERNELS2).
+    static std::atomic<int8_t> h884_q8[64]   = {};
+    static std::atomic<int8_t> h884_f16[64]  = {};
+    static std::atomic<int8_t> h1688_q8[64]  = {};
+    static std::atomic<int8_t> h1688_f16[64] = {};
+    int                        dev           = 0;
     if (Q4G(GetDevice)(&dev) != Q4G(Success) || dev < 0) {
         return false;
-    }
-    int8_t * const cache = k_q8 ? v70_q8 : v70_f16;
-    if (dev < 64 && cache[dev] != 0) {
-        return cache[dev] == 2;
     }
     const q4g_device_info di = q4g_query_device(dev);
     const void *          fn = k_q8 ? (const void *) &q4k_qsa_score_tc_entry<q4g_qsa_score_nt, true, true>
                                     : (const void *) &q4k_qsa_score_tc_entry<q4g_qsa_score_nt, true, false>;
-    bool                  ok = (di.caps.cc == 70) && q4g_cuda_kernel_capable_dev(dev, fn, 70, lds);
-    if (ok) {
-        Q4G(FuncAttributes) attr{};
-        if (Q4G(FuncGetAttributes)(&attr, fn) != Q4G(Success) || attr.binaryVersion != 70) {
-            (void) Q4G(GetLastError)();
-            ok = false;
+    if (di.caps.has_hmma884) {
+        std::atomic<int8_t> * const cache = k_q8 ? h884_q8 : h884_f16;
+        if (dev < 64) {
+            const int8_t s = cache[dev].load(std::memory_order_acquire);
+            if (s != 0) {
+                return s == 2;
+            }
         }
+        const bool ok = q4g_cuda_kernel_capable_range_dev(dev, fn, 70, 75, lds);
+        if (dev < 64) {
+            cache[dev].store(ok ? 2 : 1, std::memory_order_release);
+        }
+        return ok;
     }
-    if (dev < 64) {
-        cache[dev] = ok ? 2 : 1;
+    if (di.caps.has_hmma1688) {
+        if (!q4k_sm75_chk::ready_cur()) {
+            return false;
+        }
+        std::atomic<int8_t> * const cache = k_q8 ? h1688_q8 : h1688_f16;
+        if (dev < 64) {
+            const int8_t s = cache[dev].load(std::memory_order_acquire);
+            if (s != 0) {
+                return s == 2;
+            }
+        }
+        const bool ok = q4g_cuda_kernel_capable_range_dev(dev, fn, 75, 80, lds);
+        if (dev < 64) {
+            cache[dev].store(ok ? 2 : 1, std::memory_order_release);
+        }
+        return ok;
     }
-    return ok;
+    return false;
 #elif defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
     (void) kernels2;
     if (a.idim < 16 || a.idim > 128 || a.idim % 16 != 0 || a.ih <= 0 || a.seq.T_cap <= 8) {
@@ -177,6 +208,13 @@ bool q4g_qsa_tc_supported(const q4a_qsa_sel & a, bool kernels2) {
 
 void q4g_qsa_select_pf(q4g_stream_t s, const q4a_qsa_sel & a0, int max_pools, float * score_buf, int ta_buf) {
     (void) q4k_qsa_sel_check(a0, max_pools, q4a_attn_ta);
+    if (a0.idim < 32 || a0.idim > 128 || a0.idim % 32 != 0) {
+        throw q4::error("qsa_select_pf: TC score kernel requires idim in {32, 64, 96, 128}, got " +
+                        std::to_string(a0.idim));
+    }
+    if (a0.kv.kv_type != q4a_kv_q8_0 && a0.kv.kv_type != q4a_kv_f16) {
+        throw q4::error("qsa_select_pf: TC score kernel requires Q8_0 or F16 KV");
+    }
     const unsigned gx = (unsigned) (q4a_kpool_pad(max_pools) / Q4_QSA_TC_BN);
     const int      ta_raw = score_buf != nullptr && ta_buf >= q4a_attn_ta ? ta_buf : q4a_attn_ta;
     const int      ta     = ta_raw & ~(Q4_QSA_TC_BM - 1);
@@ -230,5 +268,45 @@ void q4g_qsa_check() {
         q4g_check_kernel(&q4k_qsa_topk_fast_entry<q4g_qsa_topk_fast_nt>, q4g_qsa_topk_fast_nt,
                          "q4k_qsa_topk_fast<256>");
     }
+#endif
+}
+
+bool q4g_qsa_tc_hmma1688_hw_ok() {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    int dev = 0;
+    if (Q4G(GetDevice)(&dev) != Q4G(Success) || dev < 0) {
+        return false;
+    }
+    const q4g_device_info di = q4g_query_device(dev);
+    return di.caps.has_hmma1688 &&
+           q4g_cuda_kernel_capable_range_dev(dev, &q4k_qsa_score_tc_entry<q4g_qsa_score_nt, true, false>, 75, 80,
+                                             q4k_qsa_score_tc_lds<true, false>()) &&
+           q4g_cuda_kernel_capable_range_dev(dev, &q4k_qsa_score_tc_entry<q4g_qsa_score_nt, true, true>, 75, 80,
+                                             q4k_qsa_score_tc_lds<true, true>());
+#else
+    return true;
+#endif
+}
+
+bool q4g_qsa_score_ref_selfcheck_launch(q4g_stream_t s, const q4a_qsa_sel & a, int max_pools) {
+    const uint64_t lds = q4k_qsa_sel_check(a, max_pools, q4a_attn_ta);
+    const unsigned gx  = (unsigned) (q4a_kpool_pad(max_pools) / 64);
+    auto *         k   = &q4k_qsa_score_entry<q4g_qsa_score_nt>;
+    Q4_LAUNCH(k, dim3(gx, (unsigned) a.seq.T_cap, 1u), dim3((unsigned) q4g_qsa_score_nt), (size_t) lds, s, a);
+    return Q4G(GetLastError)() == Q4G(Success);
+}
+
+bool q4g_qsa_score_tc_selfcheck_launch(q4g_stream_t s, const q4a_qsa_sel & a, int max_pools) {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    const unsigned gx   = (unsigned) (q4a_kpool_pad(max_pools) / Q4_QSA_TC_BN);
+    const unsigned gy   = (unsigned) ((a.seq.T_cap + Q4_QSA_TC_BM - 1) / Q4_QSA_TC_BM);
+    const bool     k_q8 = a.kv.kv_type == q4a_kv_q8_0;
+    auto *         k    = k_q8 ? &q4k_qsa_score_tc_entry<q4g_qsa_score_nt, true, true>
+                               : &q4k_qsa_score_tc_entry<q4g_qsa_score_nt, true, false>;
+    const size_t   lds  = k_q8 ? q4k_qsa_score_tc_lds<true, true>() : q4k_qsa_score_tc_lds<true, false>();
+    Q4_LAUNCH(k, dim3(gx, gy, 1u), dim3((unsigned) q4g_qsa_score_nt), lds, s, a);
+    return Q4G(GetLastError)() == Q4G(Success);
+#else
+    return q4g_qsa_score_ref_selfcheck_launch(s, a, max_pools);
 #endif
 }

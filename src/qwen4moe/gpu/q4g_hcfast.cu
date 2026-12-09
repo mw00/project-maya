@@ -32,6 +32,18 @@ template <int NT, int TC> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hc_up_mix_i8g
     q4k_hc_up_mix_i8g128<NT, TC>(q4_item(), lds, a);
 }
 
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_norm_fast_v2_entry(const q4a_norm a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_norm_fast_v2<NT>(q4_item(), lds, a);
+}
+
+template <int NT>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hc_combine_norm_v2_entry(const q4a_hc_combine c, const q4a_norm n,
+                                                                  uint16_t * x16, int32_t ldk) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_hc_combine_norm_v2<NT>(q4_item(), lds, c, n, x16, ldk);
+}
+
 #if defined(Q4_GPU_CUDA)
 template <int NT, int TC> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_hc_up_mix_q4k_hw16_entry(const q4a_hc_mix a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
@@ -235,6 +247,26 @@ void q4g_hc_mix_rank256(q4g_stream_t s, const q4a_hc_mix & a) {
 }
 #endif
 
+void q4g_norm_fast_v2(q4g_stream_t s, const q4a_norm & a) {
+    q4a_check_norm(a);
+    if (a.rows == 0) {
+        return;
+    }
+    auto * k = &q4k_norm_fast_v2_entry<q4k_hcfast_nt>;
+    Q4_LAUNCH(k, dim3((unsigned) a.rows, 1u, 1u), dim3((unsigned) q4k_hcfast_nt), 16u * sizeof(float), s, a);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
+void q4g_hc_combine_norm_v2(q4g_stream_t s, const q4a_hc_combine & c, const q4a_norm & n,
+                            uint16_t * x16, int32_t ldk) {
+    q4a_check_hc_combine(c);
+    q4a_check_norm(n);
+    auto *         k  = &q4k_hc_combine_norm_v2_entry<q4k_hcfast_nt>;
+    const unsigned gx = (c.hc == 4 && c.T > 8) ? (unsigned) c.T : (unsigned) n.rows;
+    Q4_LAUNCH(k, dim3(gx, 1u, 1u), dim3((unsigned) q4k_hcfast_nt), 16u * sizeof(float), s, c, n, x16, ldk);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
 void q4g_hcfast_check() {
 #if defined(Q4_GPU_CUDA)
     q4g_check_kernel(&q4k_hc_mix_rank256_entry<q4::T_Q6_K>, 128, "q4k_hc_mix_rank256<Q6_K>");
@@ -263,4 +295,6 @@ void q4g_hcfast_check() {
     q4g_check_kernel(&q4k_hc_up_mix_i8g128_entry<256, 2>, 256, "q4k_hc_up_mix_i8g128<256, 2>");
     q4g_check_kernel(&q4k_hc_up_mix_i8g128_entry<256, 4>, 256, "q4k_hc_up_mix_i8g128<256, 4>");
     q4g_check_kernel(&q4k_hc_up_mix_i8g128_entry<256, 8>, 256, "q4k_hc_up_mix_i8g128<256, 8>");
+    q4g_check_kernel(&q4k_norm_fast_v2_entry<q4k_hcfast_nt>, q4k_hcfast_nt, "q4k_norm_fast_v2<256>");
+    q4g_check_kernel(&q4k_hc_combine_norm_v2_entry<q4k_hcfast_nt>, q4k_hcfast_nt, "q4k_hc_combine_norm_v2<256>");
 }

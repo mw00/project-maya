@@ -104,11 +104,13 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
 
 int g_fail = 0;
+int g_skip = 0;  // checks skipped because their model file is absent (printed and counted in summary)
 
 #define CHECK(c, ...)                                             \
     do {                                                          \
@@ -1389,35 +1391,103 @@ void test_kernels2_gguf_zero_and_parity(const std::string & gguf_name) {
           "kernels2 on must enable GGUF");
     CHECK(!q4_gpu_kernels2_active(q4_gpu_scale_mode::on, /*is_fitq=*/true, /*repeatable=*/true),
           "kernels2 must stay off under --repeatable");
+    CHECK(!q4_gpu_dense8_active(q4_gpu_scale_mode::auto_mode, /*is_fitq=*/false, /*repeatable=*/false),
+          "8-bit layers auto must be off for GGUF");
+    CHECK(!q4_gpu_dense8_active(q4_gpu_scale_mode::on, /*is_fitq=*/true, /*repeatable=*/true),
+          "8-bit layers must stay off under --repeatable");
 
-    // 1. Run a real GGUF model step in auto mode (fast path ON) and assert zero kernels2 launches.
+    // 1. Run a real GGUF model in auto mode (fast path ON): verify its plan holds no 8-bit tensor, run a prompt > 8
+    //    tokens + decode step, assert zero kernels2 / IMMA / 8-bit launches, and verify KERNELS2=on moves the counter.
     if (!gguf_name.empty()) {
-        const std::string path = "bench/qwen4moe/layouts/" + gguf_name + ".gguf";
-        std::ifstream     fg(path, std::ios::binary);
-        if (fg.good()) {
-            const uint64_t k2_before = q4g_kernels2_launch_count();
-            auto           m         = q4::model::load(path);
-            q4::gpu_backend_options go;
-            go.devices    = {0};
-            go.n_ctx      = 128;
-            go.n_seq_max  = 2;
-            go.n_ubatch   = 32;
-            go.kv_type    = "f32";
-            go.repeatable = false;
-            go.mtp        = false;
+        std::string path = "bench/qwen4moe/" + gguf_name + ".gguf";
+        {
+            std::ifstream f0(path, std::ios::binary);
+            if (!f0.good()) {
+                path = "bench/qwen4moe/layouts/" + gguf_name + ".gguf";
+            }
+        }
+        std::ifstream fg(path, std::ios::binary);
+        if (!fg.good()) {
+            ++g_skip;
+            std::printf("  kernels2 gguf zero-launch: skipped (no bench/qwen4moe/%s.gguf: "
+                        "tools/qwen4/make_tiny_gguf.py --out bench/qwen4moe --variant all)\n",
+                        gguf_name.c_str());
+        } else {
+            auto set_env = [](const char * k, const char * v) {
+#    if defined(_WIN32)
+                _putenv_s(k, v != nullptr ? v : "");
+#    else
+                if (v != nullptr) {
+                    setenv(k, v, 1);
+                } else {
+                    unsetenv(k);
+                }
+#    endif
+            };
+            auto saved = [](const char * k) {
+                const char * v = std::getenv(k);
+                return std::make_pair(v != nullptr, v != nullptr ? std::string(v) : std::string());
+            };
+            const auto fast0 = saved("MAYA_Q4_GPU_FAST");
+            const auto k2_0  = saved("MAYA_Q4_GPU_KERNELS2");
+            const auto d8_0  = saved("MAYA_Q4_GPU_DENSE8");
+            set_env("MAYA_Q4_GPU_FAST", std::to_string(q4_fast_default & ~q4fast_experts).c_str());
+            set_env("MAYA_Q4_GPU_DENSE8", nullptr);
+            auto m = q4::model::load(path);
+
+            // Assert directly that a GGUF weight plan in auto mode marks zero tensors as 8-bit (T_I8G128).
+            {
+                q4w_options wo{};
+                wo.dense8     = q4_gpu_dense8_active(q4_gpu_dense8_env(), m->file().is_fitq(), false);
+                q4w_plan plan = q4w_make_plan(*m, wo);
+                size_t   n_d8 = 0;
+                for (const q4w_tensor & wt : plan.tensors) {
+                    if (wt.dense8) {
+                        ++n_d8;
+                    }
+                }
+                CHECK(n_d8 == 0u, "GGUF plan in auto mode must hold zero 8-bit tensors (got %zu)", n_d8);
+            }
+
+            auto run = [&](const char * k2) -> uint64_t {
+                set_env("MAYA_Q4_GPU_KERNELS2", k2);
+                q4::gpu_backend_options go;
+                go.devices    = {0};
+                go.n_ctx      = 128;
+                go.n_seq_max  = 2;
+                go.n_ubatch   = 32;
+                go.kv_type    = "f32";
+                go.repeatable = false;
+                go.mtp        = false;
+                const uint64_t k2_before = q4g_kernels2_launch_count();
+                auto           g         = q4::make_gpu_backend(*m, go);
+                const int32_t  seq       = g->seq_new();
+                (void) append(*g, seq, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}, q4::logits_mode::last);
+                (void) append(*g, seq, {5}, q4::logits_mode::last);
+                return q4g_kernels2_launch_count() - k2_before;
+            };
+            const uint64_t d8_before        = q4g_dense8_launch_count();
             const uint64_t fitq_imma_before = q4g_fitq_imma_launch_count();
             const uint64_t i8_imma_before   = q4g_i8g128_imma_launch_count();
-            auto          g   = q4::make_gpu_backend(*m, go);
-            const int32_t seq = g->seq_new();
-            (void) append(*g, seq, {1, 2, 3, 4}, q4::logits_mode::last);
-            (void) append(*g, seq, {5}, q4::logits_mode::last);
-            const uint64_t k2_after = q4g_kernels2_launch_count();
-            CHECK(k2_after == k2_before, "GGUF model in auto mode must launch zero kernels2 kernels (got %llu)",
-                  (unsigned long long) (k2_after - k2_before));
+            const uint64_t k2_auto          = run(nullptr);
+            CHECK(k2_auto == 0u, "GGUF model in auto mode must launch zero kernels2 kernels (got %llu)",
+                  (unsigned long long) k2_auto);
             CHECK(q4g_fitq_imma_launch_count() == fitq_imma_before,
                   "GGUF model in auto mode must launch zero FITQ IMMA kernels");
             CHECK(q4g_i8g128_imma_launch_count() == i8_imma_before,
                   "GGUF model in auto mode must launch zero T_I8G128 IMMA kernels");
+            CHECK(q4g_dense8_launch_count() == d8_before,
+                  "GGUF model in auto mode must launch zero 8-bit decode/prompt kernels (got %llu)",
+                  (unsigned long long) (q4g_dense8_launch_count() - d8_before));
+            const uint64_t k2_on = run("on");
+            CHECK(k2_on > 0u, "GGUF model with MAYA_Q4_GPU_KERNELS2=on must launch kernels2 kernels");
+            CHECK(q4g_dense8_launch_count() == d8_before, "MAYA_Q4_GPU_KERNELS2=on must not make an 8-bit layer");
+            set_env("MAYA_Q4_GPU_FAST", fast0.first ? fast0.second.c_str() : nullptr);
+            set_env("MAYA_Q4_GPU_KERNELS2", k2_0.first ? k2_0.second.c_str() : nullptr);
+            set_env("MAYA_Q4_GPU_DENSE8", d8_0.first ? d8_0.second.c_str() : nullptr);
+            std::printf("  kernels2 gguf zero-launch: ok (%s: plan 8-bit 0; prompt 12 + decode 1; auto: k2 0, IMMA 0, "
+                        "8-bit 0; on: k2 %llu)\n",
+                        gguf_name.c_str(), (unsigned long long) k2_on);
         }
     }
 
@@ -2027,7 +2097,11 @@ void test_kernels2_gguf_zero_and_parity(const std::string & gguf_name) {
             }
         }
         std::ifstream fg(gpath, std::ios::binary);
-        if (fg.good()) {
+        if (!fg.good()) {
+            ++g_skip;
+            std::printf("  sycl kernels2 gguf-auto isolation: skipped (no bench/qwen4moe/%s.gguf)\n",
+                        gguf_name.c_str());
+        } else {
             auto m = q4::model::load(gpath);
             q4::gpu_backend_options go;
             go.devices    = {0};
@@ -2097,6 +2171,10 @@ void test_i8g128_imma() {
 
     // 2. Prepare state machine: off, cc<8.0, alloc_failed non-caching, cached auto, on+fault, force_unchecked.
     {
+        CHECK(q4g_i8_imma_parse_mode("force_unchecked", true) == q4g_i8_imma_mode::force_unchecked,
+              "i8g128_imma: test build accepts force_unchecked");
+        CHECK(q4g_i8_imma_parse_mode("force_unchecked", false) == q4g_i8_imma_mode::auto_mode,
+              "i8g128_imma: release build rejects force_unchecked");
         q4g_i8g128_imma_test_reset();
         const uint64_t l0 = q4g_i8g128_imma_launch_count();
 
@@ -2106,14 +2184,14 @@ void test_i8g128_imma() {
         CHECK(c_off.i8g128_imma_state == 3, "i8g128_imma off expected state=3, got %d", (int) c_off.i8g128_imma_state);
         CHECK(q4g_i8g128_imma_launch_count() == l0, "i8g128_imma off must launch zero kernels");
 
-        q4_gpu_caps c_v100{};
-        c_v100.has_sm80_mma = false;
-        c_v100.cc_major     = 7;
-        c_v100.cc_minor     = 0;
-        q4g_i8g128_imma_test_prepare_mode(&c_v100, "auto", false, false);
-        CHECK(c_v100.i8g128_imma_state == 0, "i8g128_imma cc<8.0 auto expected state=0");
-        q4g_i8g128_imma_test_prepare_mode(&c_v100, "on", false, false);
-        CHECK(c_v100.i8g128_imma_state == 1, "i8g128_imma cc<8.0 on expected fallback state=1");
+        q4_gpu_caps c_cc70{};
+        c_cc70.has_sm80_mma = false;
+        c_cc70.cc_major     = 7;
+        c_cc70.cc_minor     = 0;
+        q4g_i8g128_imma_test_prepare_mode(&c_cc70, "auto", false, false);
+        CHECK(c_cc70.i8g128_imma_state == 0, "i8g128_imma cc<8.0 auto expected state=0");
+        q4g_i8g128_imma_test_prepare_mode(&c_cc70, "on", false, false);
+        CHECK(c_cc70.i8g128_imma_state == 1, "i8g128_imma cc<8.0 on expected fallback state=1");
         CHECK(q4g_i8g128_imma_launch_count() == l0, "i8g128_imma cc<8.0 must launch zero kernels");
 
         q4_gpu_caps c_oom{};
@@ -2431,8 +2509,10 @@ void test_i8g128_imma() {
         fb->set_fast(true);
         fb->set_prompt_fast(true);
         const uint64_t lfb0 = q4g_i8g128_imma_launch_count();
+        const uint64_t d8_0 = q4g_dense8_launch_count();
         ops->hc_up_mix(L, hc);
         CHECK(q4g_i8g128_imma_launch_count() == lfb0, "cc==0 fallback hc_up_mix must launch zero IMMA kernels");
+        CHECK(q4g_dense8_launch_count() == d8_0 + 1u, "8-bit launch counter must count hc_up_mix");
         ops->copy(L, mi.data(), dm_i, mi.size() * 4u);
         ops->sync(L);
         CHECK(std::memcmp(mr.data(), mi.data(), mr.size() * 4u) == 0,
@@ -2490,6 +2570,153 @@ void test_i8g128_imma() {
 #endif
 }
 
+void test_fitq_selfcheck_scope() {
+#if defined(Q4_GPU_EMU) && !defined(Q4_GPU_SYCL)
+    const q4_gpu_scale_mode m_auto = q4_gpu_scale_mode::auto_mode;
+    const q4_gpu_scale_mode m_off  = q4_gpu_scale_mode::off;
+    const q4_gpu_scale_mode m_on   = q4_gpu_scale_mode::on;
+    {  // default FITQ load: all three
+        const q4g_fitq_selfchecks r = q4g_fitq_selfchecks_for(false, true, true, true, m_auto, m_auto);
+        CHECK(r.fitq_int8 && r.dense8 && r.k2_tc, "selfcheck scope: default FITQ load runs all three");
+    }
+    {  // exact mode: none, even if switches or fast_reserved are set
+        const q4g_fitq_selfchecks r = q4g_fitq_selfchecks_for(true, false, true, true, m_auto, m_auto);
+        CHECK(!r.fitq_int8 && !r.dense8 && !r.k2_tc, "selfcheck scope: exact mode runs none");
+        const q4g_fitq_selfchecks f = q4g_fitq_selfchecks_for(true, true, true, true, m_on, m_on);
+        CHECK(!f.fitq_int8 && !f.dense8 && !f.k2_tc, "selfcheck scope: exact mode runs none with switches forced on");
+    }
+    {  // MAYA_Q4_GPU_FITQ_FAST=0
+        const q4g_fitq_selfchecks r = q4g_fitq_selfchecks_for(false, true, false, true, m_auto, m_auto);
+        CHECK(!r.fitq_int8 && r.dense8 && r.k2_tc, "selfcheck scope: FITQ_FAST=0 skips FITQ IMMA check");
+    }
+    {  // MAYA_Q4_GPU_DENSE8=off
+        const q4g_fitq_selfchecks r = q4g_fitq_selfchecks_for(false, true, true, true, m_off, m_auto);
+        CHECK(r.fitq_int8 && !r.dense8 && r.k2_tc, "selfcheck scope: DENSE8=off skips 8-bit IMMA check");
+    }
+    {  // MAYA_Q4_GPU_KERNELS2=off or MAYA_Q4_GPU_GEMMTC=0
+        const q4g_fitq_selfchecks r = q4g_fitq_selfchecks_for(false, true, true, true, m_auto, m_off);
+        CHECK(r.fitq_int8 && r.dense8 && !r.k2_tc, "selfcheck scope: KERNELS2=off skips HMMA1688 check");
+        const q4g_fitq_selfchecks g = q4g_fitq_selfchecks_for(false, true, true, false, m_auto, m_auto);
+        CHECK(g.fitq_int8 && g.dense8 && !g.k2_tc, "selfcheck scope: GEMMTC=0 skips HMMA1688 check");
+    }
+    {  // MAYA_Q4_GPU_FAST=0 outside exact mode: 8-bit layers remain active, FITQ fast and TC prompts do not
+        const q4g_fitq_selfchecks r = q4g_fitq_selfchecks_for(false, false, true, true, m_auto, m_auto);
+        CHECK(!r.fitq_int8 && r.dense8 && !r.k2_tc, "selfcheck scope: FAST=0 outside exact mode runs only 8-bit check");
+    }
+    std::printf("  selfcheck scope: exact mode none, FITQ_FAST=0 / DENSE8=off / KERNELS2=off each skip theirs\n");
+#endif
+}
+
+void test_sm75_tc() {
+#if defined(Q4_GPU_EMU) && !defined(Q4_GPU_SYCL)
+    // 1. Verify PTX ldmatrix.m8n8.x4 + paired mma.sync.aligned.m16n8k8 fragment mapping is bit-exact for F32
+    //    accumulation (and accurate for F16 accumulation) against direct K=16 dot products.
+    {
+        uint64_t rng = 0x75751688FEEDFACEull;
+        uint16_t A[16][16], B[8][16];
+        for (int r = 0; r < 16; ++r) {
+            for (int c = 0; c < 16; ++c) {
+                A[r][c] = q4k_sm75_chk::host_f32_to_f16(q4k_sm75_chk::rand_sym(rng, 4.0f));
+            }
+        }
+        for (int r = 0; r < 8; ++r) {
+            for (int c = 0; c < 16; ++c) {
+                B[r][c] = q4k_sm75_chk::host_f32_to_f16(q4k_sm75_chk::rand_sym(rng, 4.0f));
+            }
+        }
+        float D_pair[16][8], D_ref[16][8];
+        q4k_sm75_chk::emulate_m16n8k8_pair_f32(A, B, D_pair, D_ref);
+        for (int m = 0; m < 16; ++m) {
+            for (int n = 0; n < 8; ++n) {
+                uint32_t bp = 0, br = 0;
+                std::memcpy(&bp, &D_pair[m][n], 4);
+                std::memcpy(&br, &D_ref[m][n], 4);
+                CHECK(bp == br, "sm75_tc: F32 m16n8k8 pair bit mismatch at (%d,%d): 0x%08x vs 0x%08x", m, n, bp, br);
+            }
+        }
+        uint16_t H_pair[16][8], H_ref[16][8];
+        q4k_sm75_chk::emulate_m16n8k8_pair_f16(A, B, H_pair, H_ref);
+        float max_h_err = 0.0f;
+        for (int m = 0; m < 16; ++m) {
+            for (int n = 0; n < 8; ++n) {
+                const float d = std::fabs(q4k_sm75_chk::host_f16_to_f32(H_pair[m][n]) -
+                                          q4k_sm75_chk::host_f16_to_f32(H_ref[m][n]));
+                if (d > max_h_err) {
+                    max_h_err = d;
+                }
+            }
+        }
+        CHECK(max_h_err <= 0.25f, "sm75_tc: F16 m16n8k8 pair max err %.3e", max_h_err);
+    }
+
+    // 2. Mode parser: release builds reject force_unchecked; test builds accept it.
+    CHECK(q4k_sm75_chk::parse_mode(nullptr) == q4k_sm75_chk::mode_t::auto_mode, "sm75_tc: null -> auto");
+    CHECK(q4k_sm75_chk::parse_mode("off") == q4k_sm75_chk::mode_t::off, "sm75_tc: off");
+    CHECK(q4k_sm75_chk::parse_mode("on") == q4k_sm75_chk::mode_t::on, "sm75_tc: on");
+    CHECK(q4k_sm75_chk::parse_mode("force_unchecked", true) == q4k_sm75_chk::mode_t::force_unchecked,
+          "sm75_tc: test build accepts force_unchecked");
+    CHECK(q4k_sm75_chk::parse_mode("force_unchecked", false) == q4k_sm75_chk::mode_t::auto_mode,
+          "sm75_tc: release build rejects force_unchecked");
+
+    // 3. Declarative coverage guard: clearing any variant bit must fail complete().
+    {
+        q4k_sm75_chk::sm75_selftest_coverage full{};
+        full.bits = q4k_sm75_chk::cov_all;
+        CHECK(full.complete(), "sm75_tc: full coverage complete");
+        for (uint32_t b = 0; b < 4; ++b) {
+            q4k_sm75_chk::sm75_selftest_coverage c = full;
+            c.bits &= ~(1u << b);
+            CHECK(!c.complete(), "sm75_tc: missing bit %u must fail complete()", b);
+        }
+    }
+
+    // 4. Start-up self-check state machine in emulation: non-HMMA1688, off, alloc_failed non-caching, fault, pass.
+    {
+        q4g_sm75_tc_test_reset();
+        q4_gpu_caps c_other{};
+        c_other.cc = 70;
+        c_other.cc_major = 7;
+        c_other.cc_minor = 0;
+        c_other.has_hmma884 = true;
+        q4g_sm75_tc_test_prepare(&c_other, "auto");
+        CHECK(c_other.sm75_tc_state == 0, "sm75_tc: non-HMMA1688 device stays n/a (got %d)", (int) c_other.sm75_tc_state);
+
+        q4_gpu_caps c75{};
+        c75.cc = 75;
+        c75.cc_major = 7;
+        c75.cc_minor = 5;
+        c75.has_hmma1688 = true;
+
+        q4g_sm75_tc_test_reset();
+        q4g_sm75_tc_test_prepare(&c75, "off");
+        CHECK(c75.sm75_tc_state == 3 && !q4k_sm75_chk::ready_cur(), "sm75_tc: off disables path");
+
+        // Allocation failure falls back for this load only and does not poison the cache.
+        q4g_sm75_tc_test_reset();
+        q4g_sm75_tc_test_prepare(&c75, "auto", false, /*inject_alloc_fail=*/true);
+        CHECK(c75.sm75_tc_state == 1 && !q4k_sm75_chk::ready_cur(), "sm75_tc: alloc_fail falls back");
+
+        q4k_sm75_chk::sm75_selftest_coverage cov{};
+        q4g_sm75_tc_test_prepare(&c75, "auto", false, false, &cov);
+        CHECK(c75.sm75_tc_state == 2 && cov.complete() && cov.cases_verified == 4u,
+              "sm75_tc: self-check passes after transient alloc_fail (state=%d cases=%u)", (int) c75.sm75_tc_state,
+              cov.cases_verified);
+
+        // Fault injection must fall back.
+        q4g_sm75_tc_test_reset();
+        q4g_sm75_tc_test_prepare(&c75, "on", /*inject_fault=*/true);
+        CHECK(c75.sm75_tc_state == 1 && !q4k_sm75_chk::ready_cur(), "sm75_tc: fault injection falls back");
+
+        // Normal cached pass.
+        q4g_sm75_tc_test_reset();
+        q4g_sm75_tc_test_prepare(&c75, "auto");
+        CHECK(c75.sm75_tc_state == 2 && q4k_sm75_chk::ready_cur(), "sm75_tc: normal pass enables path");
+        q4g_sm75_tc_test_reset();
+    }
+    std::printf("  sm75_tc: fragment layout bit-exact, self-check state machine & fallback ok\n");
+#endif
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -2541,10 +2768,13 @@ int main(int argc, char ** argv) {
         try {
             test_kernels2_gguf_zero_and_parity(names.empty() ? "q4tiny-sparse" : names[0]);
             test_i8g128_imma();
+            test_sm75_tc();
+            test_fitq_selfcheck_scope();
         } catch (const std::exception & e) {
             CHECK(false, "kernels2: %s", e.what());
         }
-        std::printf("test_backend (kernels2): %s (%d failures)\n", g_fail ? "FAILED" : "ok", g_fail);
+        std::printf("test_backend (kernels2): %s (%d failures, %d skipped)\n", g_fail ? "FAILED" : "ok", g_fail,
+                    g_skip);
         return g_fail ? 1 : 0;
     }
     if (verify_norm_only) {
@@ -2577,6 +2807,8 @@ int main(int argc, char ** argv) {
             test_verify_window_norm();
             test_kernels2_gguf_zero_and_parity(names[0]);
             test_repeatable_scale(names[0]);
+            test_sm75_tc();
+            test_fitq_selfcheck_scope();
             test_budget(names[0]);
             test_multi_gpu(names[0]);
         } catch (const std::exception & e) {
@@ -2697,6 +2929,6 @@ int main(int argc, char ** argv) {
             }
         }
     }
-    std::printf("test_backend: %s (%d failures)\n", g_fail ? "FAILED" : "ok", g_fail);
+    std::printf("test_backend: %s (%d failures, %d skipped)\n", g_fail ? "FAILED" : "ok", g_fail, g_skip);
     return g_fail ? 1 : 0;
 }

@@ -60,12 +60,12 @@ inline int32_t q4k_fitq_cu_plan_ks(int32_t N, int32_t n_slots, int32_t K, const 
 // Fast branchless 4-step row decoder using warp shuffle for c0 = w[(rr - 1) & 15] on Q3 codes (4, 5, 6).
 // All 32 lanes of the warp must execute together: lanes 0..15 (kh=0) share one tile, lanes 16..31 (kh=1) share another.
 template <int CODE>
-static __device__ __forceinline__ void q4k_fitq_cu_decode_row4(const uint32_t * w, int32_t rr, int32_t kh,
-                                                               uint32_t & q0, uint32_t & q1, uint32_t & q2,
+static __device__ __forceinline__ void q4k_fitq_cu_decode_row4(const q4_item & it, const uint32_t * w, int32_t rr,
+                                                               int32_t kh, uint32_t & q0, uint32_t & q1, uint32_t & q2,
                                                                uint32_t & q3) {
     if constexpr (CODE == 4 || CODE == 5 || CODE == 6) {
         const uint32_t c1 = w[rr];
-        const uint32_t c0 = __shfl_sync(0xffffffffu, c1, (kh << 4) | ((rr - 1) & 15));
+        const uint32_t c0 = q4_shfl(it, c1, (kh << 4) | ((rr - 1) & 15));
         const uint32_t x0 = (c0 << 8) | (c1 >> 24);
         const uint32_t x1 = (c0 << 16) | (c1 >> 16);
         const uint32_t x2 = (c0 << 24) | (c1 >> 8);
@@ -125,8 +125,8 @@ static __device__ __forceinline__ void q4k_fitq_cu_decode_row4(const uint32_t * 
 
 template <int TC, int CODE>
 static __device__ __forceinline__ void q4k_fitq_cu_slab_kloop(
-    const uint8_t * base, uint64_t off_streams, int32_t raw_r0, int32_t rr, int32_t kh, int32_t K, int32_t n_kt,
-    int32_t kt_b, int32_t kt_e, const int32_t * xq, int32_t x_row0, int32_t tn, int32_t acc[TC]) {
+    const q4_item & it, const uint8_t * base, uint64_t off_streams, int32_t raw_r0, int32_t rr, int32_t kh, int32_t K,
+    int32_t n_kt, int32_t kt_b, int32_t kt_e, const int32_t * xq, int32_t x_row0, int32_t tn, int32_t acc[TC]) {
     const int32_t   k4 = K >> 2;
     const int32_t * xp[TC];
     Q4_UNROLL for (int t = 0; t < TC; ++t) {
@@ -162,7 +162,7 @@ static __device__ __forceinline__ void q4k_fitq_cu_slab_kloop(
             const bool    ok = (kt < kt_e);
             const uint32_t * tw = reinterpret_cast<const uint32_t *>(row_base + (uint64_t) (ok ? kt : kt0) * (uint64_t) (nw * 4));
             uint32_t         q0, q1, q2, q3;
-            q4k_fitq_cu_decode_row4<CODE>(tw, rr, kh, q0, q1, q2, q3);
+            q4k_fitq_cu_decode_row4<CODE>(it, tw, rr, kh, q0, q1, q2, q3);
             if (ok) {
                 const int32_t w0 = (int32_t) (q0 ^ 0x80808080u);
                 const int32_t w1 = (int32_t) (q1 ^ 0x80808080u);
@@ -285,9 +285,9 @@ Q4_DEV void q4k_fitq_cu_slab128(const q4_item & it, unsigned char * lds, const q
                 }
             }
             Q4_UNROLL for (int t = 0; t < TC; ++t) {
-                pacc[t] += __shfl_xor_sync(0xffffffffu, pacc[t], 4);
-                pacc[t] += __shfl_xor_sync(0xffffffffu, pacc[t], 2);
-                pacc[t] += __shfl_xor_sync(0xffffffffu, pacc[t], 1);
+                pacc[t] += q4_shfl_xor(it, pacc[t], 4);
+                pacc[t] += q4_shfl_xor(it, pacc[t], 2);
+                pacc[t] += q4_shfl_xor(it, pacc[t], 1);
             }
             if (sub == 0) {
                 const float sr = q4_f16_to_f32(s_row_ptr[raw_r]);
@@ -317,19 +317,19 @@ Q4_DEV void q4k_fitq_cu_slab128(const q4_item & it, unsigned char * lds, const q
     }
 
     switch (d_code) {
-        case -1: q4k_fitq_cu_slab_kloop<TC, -1>(base, d_off_str, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, a.xq, x_row0, tn, acc); break;
-        case 0:  q4k_fitq_cu_slab_kloop<TC, 0>(base, d_off_str, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, a.xq, x_row0, tn, acc); break;
-        case 1:  q4k_fitq_cu_slab_kloop<TC, 1>(base, d_off_str, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, a.xq, x_row0, tn, acc); break;
-        case 2:  q4k_fitq_cu_slab_kloop<TC, 2>(base, d_off_str, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, a.xq, x_row0, tn, acc); break;
-        case 3:  q4k_fitq_cu_slab_kloop<TC, 3>(base, d_off_str, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, a.xq, x_row0, tn, acc); break;
-        case 4:  q4k_fitq_cu_slab_kloop<TC, 4>(base, d_off_str, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, a.xq, x_row0, tn, acc); break;
-        case 5:  q4k_fitq_cu_slab_kloop<TC, 5>(base, d_off_str, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, a.xq, x_row0, tn, acc); break;
-        default: q4k_fitq_cu_slab_kloop<TC, 6>(base, d_off_str, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, a.xq, x_row0, tn, acc); break;
+        case -1: q4k_fitq_cu_slab_kloop<TC, -1>(it, base, d_off_str, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, a.xq, x_row0, tn, acc); break;
+        case 0:  q4k_fitq_cu_slab_kloop<TC, 0>(it, base, d_off_str, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, a.xq, x_row0, tn, acc); break;
+        case 1:  q4k_fitq_cu_slab_kloop<TC, 1>(it, base, d_off_str, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, a.xq, x_row0, tn, acc); break;
+        case 2:  q4k_fitq_cu_slab_kloop<TC, 2>(it, base, d_off_str, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, a.xq, x_row0, tn, acc); break;
+        case 3:  q4k_fitq_cu_slab_kloop<TC, 3>(it, base, d_off_str, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, a.xq, x_row0, tn, acc); break;
+        case 4:  q4k_fitq_cu_slab_kloop<TC, 4>(it, base, d_off_str, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, a.xq, x_row0, tn, acc); break;
+        case 5:  q4k_fitq_cu_slab_kloop<TC, 5>(it, base, d_off_str, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, a.xq, x_row0, tn, acc); break;
+        default: q4k_fitq_cu_slab_kloop<TC, 6>(it, base, d_off_str, raw_r0, rr, kh, K, n_kt, kt_b, kt_e, a.xq, x_row0, tn, acc); break;
     }
 
     // Combine kh=0 and kh=1 via 1 warp shuffle (0 barriers!)
     Q4_UNROLL for (int t = 0; t < TC; ++t) {
-        acc[t] += __shfl_xor_sync(0xffffffffu, acc[t], 16);
+        acc[t] += q4_shfl_xor(it, acc[t], 16);
     }
 
     int32_t * const  s_dot  = reinterpret_cast<int32_t *>(lds);
@@ -418,7 +418,7 @@ Q4_DEV void q4k_fitq_cu_slab128(const q4_item & it, unsigned char * lds, const q
         sign_mask                        = (out_signs[raw_ep >> 5] >> (raw_ep & 31)) & 0xFu;
     }
     float v0, v1, v2, v3;
-    q4k_fitq_epi_128_warp32(lane, dv.x, dv.y, dv.z, dv.w, bias, us, sr0, sr1, sr2, sr3, d_rot_out == 128, sign_mask,
+    q4k_fitq_epi_128_warp32(it, lane, dv.x, dv.y, dv.z, dv.w, bias, us, sr0, sr1, sr2, sr3, d_rot_out == 128, sign_mask,
                             v0, v1, v2, v3);
 
     const int32_t oc = out_col0 + wid;

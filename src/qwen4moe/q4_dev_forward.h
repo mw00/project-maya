@@ -51,6 +51,21 @@ struct q4a_fb {
     int32_t       lwt = 0;
 };
 
+// The prompt workspace of the tensor-core matrix products (the buffers a prompt-sized step converts its weights
+// and inputs into; gpu/q4g_backend.cu tc_buf), as capacities: what the largest step of a device can ask for.
+struct q4_tc_budget {
+    uint64_t w16    = 0;  // uint16s for w16 and w16_lo (each)
+    uint64_t x16    = 0;  // uint16s for x16
+    uint64_t x16_lo = 0;  // uint16s for x16_lo
+    uint64_t wr     = 0;  // floats for inv_wr
+    uint64_t cs     = 0;  // floats for inv_cs
+    uint64_t hcg    = 0;  // floats for hc_gate
+
+    uint64_t bytes() const {
+        return (2u * w16 + x16 + x16_lo) * sizeof(uint16_t) + (wr + cs + hcg) * sizeof(float);
+    }
+};
+
 class q4_dev_fb {
   public:
     virtual ~q4_dev_fb() = default;
@@ -74,6 +89,13 @@ class q4_dev_fb {
     virtual void reserve_fast(int dev, uint64_t floats) = 0;
     // the device scratch for FITQ input rotations and canonical/fast MoE temporaries (zero for GGUF models;
     // allocated once at creation so decode steps stay graph-capturable even under --repeatable)
+    // The prompt workspace taken at placement (b.bytes() == 0: given back), so that a prompt chunk allocates nothing
+    // and cannot run out of memory in the middle of a prompt. The plan counts b.bytes() on the device whether or not
+    // the backend takes it here (a backend without this hook grows the buffers into the room the plan left).
+    virtual void reserve_tc(int dev, const q4_tc_budget & b) {
+        (void) dev;
+        (void) b;
+    }
     virtual void reserve_fitq(int dev, uint64_t floats) {
         (void) dev;
         (void) floats;

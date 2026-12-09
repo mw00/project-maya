@@ -150,11 +150,14 @@ struct q4_gpu_caps {
     size_t            smem_optin        = 0;      // max opt-in shared memory per work-group, bytes
     size_t            l2_bytes          = 0;      // L2 / LLC / MALL cache size, bytes (0 when unknown)
     bool              has_sm80_mma      = false;  // true on CUDA cc >= 80 with sm_80+ MMA support
+    bool              has_hmma884       = false;  // probed per device: mma.sync.aligned.m8n8k4 available & built
+    bool              has_hmma1688      = false;  // probed per device: mma.sync.aligned.m16n8k8 + ldmatrix available & built
     bool              fitq_cu_dec       = false;  // probed per device: CUDA FITQ slab128 decode entry valid
     bool              fitq_tc_f16       = false;  // probed per device: CUDA FITQ FP16 TC entry valid & SMEM fits
     bool              fitq_tc_f16_str72 = false;  // probed per device: CUDA FITQ FP16 TC STR=72 opt-in SMEM set ok
     int8_t            fitq_imma_state   = 0;      // FITQ IMMA per-device state: 0=n/a, 1=fallback, 2=on, 3=off, 4=force_unchecked
     int8_t            i8g128_imma_state = 0;      // T_I8G128 IMMA per-device state: 0=n/a, 1=fallback, 2=on, 3=off, 4=force_unchecked
+    int8_t            sm75_tc_state     = 0;      // HMMA1688 TC per-device state: 0=n/a, 1=fallback, 2=on, 3=off, 4=force_unchecked
     int               fitq_tc_min_t     = 0;      // dense FITQ matrix-unit cross-over T (derived from caps or env)
     q4_gpu_scale_mode scale_mode        = q4_gpu_scale_mode::off;
     bool              scale_enabled     = false;  // true when adaptive scaling is active on this device

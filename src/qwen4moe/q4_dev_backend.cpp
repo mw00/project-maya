@@ -521,6 +521,7 @@ class dev_backend final : public q4::backend {
                 const q4_dev_info di_cur                   = ops_->info(d);
                 parts_[(size_t) d].di.caps.fitq_imma_state   = di_cur.caps.fitq_imma_state;
                 parts_[(size_t) d].di.caps.i8g128_imma_state = di_cur.caps.i8g128_imma_state;
+                parts_[(size_t) d].di.caps.sm75_tc_state     = di_cur.caps.sm75_tc_state;
             }
         }
         info_.name = di0.backend;
@@ -561,6 +562,13 @@ class dev_backend final : public q4::backend {
                                   : di.caps.i8g128_imma_state == 4 ? "force_unchecked"
                                                                    : "fallback";
                 s += std::string(", dense8-imma:") + im;
+            }
+            if (m_.file().is_fitq() && di.caps.sm75_tc_state != 0) {
+                const char * im = di.caps.sm75_tc_state == 2 ? "on"
+                                  : di.caps.sm75_tc_state == 3 ? "off"
+                                  : di.caps.sm75_tc_state == 4 ? "force_unchecked"
+                                                               : "fallback";
+                s += std::string(", hmma1688:") + im;
             }
             return s;
         };
