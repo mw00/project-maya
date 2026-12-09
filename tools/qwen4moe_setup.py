@@ -102,15 +102,17 @@ ISTA_REPO = "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
 ISTA_QUANTS = ("GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S")
 SEPARATE_TABLE = frozenset(ISTA_QUANTS)   # weight shard only in its repo; n-gram table loaded via --ple from Maya's repo
 # FITQ quants (FITQ 1.0, a trellis quant format; docs/qwen4moe/FITQ.md): one model.fitq a folder of Maya's own repo,
-# holding the trunk, its MTP layer and the n-gram table - no --ple, no --mtp; pictures from the same mmproj file as the
-# GGUF quants.  The manifest's "fitq" section pins them (repo, revision, every file's size and sha256).
+# holding the trunk, its MTP layer and the n-gram table - no --ple, and no --mtp unless asked for; pictures from the
+# same mmproj file as the GGUF quants.  The manifest's "fitq" section pins them (repo, revision, every file's size and
+# sha256).
 FITQ_REPO = "peasantsmith/Qwen4-35B-A3B-FITQ"
 FITQ_QUANTS = ("FITQ-4.0bpw",)
 FITQ_MODEL_FILE = "model.fitq"
 # The separate Q8_0 MTP drafter file (the GGUF quants' default, mtp_drafter) for a FITQ model too, in place of the MTP
-# layer inside model.fitq: the engine takes --mtp beside a .fitq file, and it drafts better than the layer in the file
-# (same tokens; 8 Dec 2026).  One switch: True makes it the FITQ default ("q8") wherever fitq_mtp() says this PC holds
-# it; --qwen4moe-mtp builtin keeps the layer in the file.
+# layer inside model.fitq: the engine takes --mtp beside a .fitq file (same tokens).  True: a FITQ setup takes it when
+# asked for (--qwen4moe-mtp q8) where this PC holds it (fitq_mtp); False: never.  The FITQ default is the layer inside
+# model.fitq (fitq_default_mtp; owner, 9 Dec 2026: the file is no faster on a whole card, slower on a small one, and
+# costs about 0.9 GB more VRAM).
 FITQ_MTP_FILE = True
 QUANT_NAMES = ("UD-IQ1_S", "UD-IQ1_M", "UD-IQ2_XXS", "UD-IQ2_XS", "UD-IQ2_S", "UD-IQ2_M", "UD-Q2_K_XL",
                "UD-IQ3_XXS", "UD-IQ3_S", "UD-Q3_K_XL", "UD-IQ4_XS", "UD-IQ4_NL", "UD-Q4_K_S", "UD-Q4_K_M",
@@ -142,7 +144,8 @@ BUNDLED_TABLE = {**{n: "IQ4_NL" for n in QUANT_NAMES[:15]}, "UD-Q5_K_S": "Q5_1",
                  "UD-Q5_K_XL": "Q5_1", "UD-Q6_K": "Q8_0", "UD-Q6_K_XL": "Q8_0", "Q8_0": "Q8_0", "UD-Q8_K_XL": "Q8_0",
                  **{n: "Q8_0" for n in ISTA_QUANTS}, "BF16": "BF16", **{n: "FITQ" for n in FITQ_QUANTS}}
 MTP_CHOICES = ("builtin", "q8")           # the block inside the main file, or the updated Q8_0 MTP file (default)
-DEFAULT_MTP = "q8"                        # updated MTP weights (2026-12-07) from Maya's repo for every quant
+DEFAULT_MTP = "q8"                        # updated MTP weights (2026-12-07) from Maya's repo: the GGUF quants' default
+#                                           (a FITQ quant's is fitq_default_mtp: the layer inside model.fitq)
 VISION_CHOICES = ("F16", "BF16", "F32", "off")
 DEFAULT_VISION = "F16"                    # (plan D9: Volta has no BF16, F32 doubles the size for no gain)
 # Pictures in a --serve config: the engine reads the vision projector there (--mmproj, the Qwen3-VL tower on its CPU,
@@ -371,17 +374,21 @@ def pinned(man: dict) -> dict:
 
 
 def fitq_default_mtp() -> str:
-    """A FITQ setup's MTP choice when none is given and no PC is weighed: the Q8_0 drafter file where FITQ_MTP_FILE
-    lets it, else the layer inside model.fitq (fitq_mtp weighs this PC)."""
-    return "q8" if FITQ_MTP_FILE else "builtin"
+    """A FITQ setup's MTP choice when none is given: the layer inside model.fitq, on every PC (owner, 9 Dec 2026) - no
+    drafter file to download.  The Q8_0 drafter file only when asked for (fitq_mtp)."""
+    return "builtin"
 
 
 def fitq_mtp(name: str, vrams: list, ram_gb: float, ctx: int = DEFAULT_CONTEXT, kv: str = DEFAULT_KV,
-             unified: bool = False, ram_total_gb: float | None = None) -> tuple:
-    """(the MTP choice for a FITQ quant on this PC, why): "q8" - the Q8_0 drafter file, about 0.9 GB more on the GPU
-    than the layer inside model.fitq - where the fit planner places the model with it as it places it without it (the
-    same mode: resident stays resident, nothing more read from the drive) and with nothing read from the drive;
-    "builtin" - the layer in the file - otherwise, or when FITQ_MTP_FILE is off.  The host's own figures."""
+             unified: bool = False, ram_total_gb: float | None = None, asked: str | None = None) -> tuple:
+    """(the MTP choice for a FITQ quant on this PC, why).  Not asked (None) or asked "builtin": the layer inside
+    model.fitq (fitq_default_mtp).  Asked "q8": the Q8_0 drafter file - about 0.9 GB more on the GPU than the layer -
+    wherever the fit planner places the model with it in VRAM and RAM (a small card included: its expert layer goes
+    through the same tiers), saying so when it changes the mode; the layer when the file would leave part of the model
+    on the drive, or when FITQ_MTP_FILE is off."""
+    if asked != "q8":
+        return fitq_default_mtp(), ("the MTP layer inside model.fitq" + ("" if asked else
+                                    " (the default; --qwen4moe-mtp q8 takes the separate Q8_0 MTP file)"))
     if not FITQ_MTP_FILE:
         return "builtin", "the MTP layer inside model.fitq"
     try:
@@ -390,11 +397,14 @@ def fitq_mtp(name: str, vrams: list, ram_gb: float, ctx: int = DEFAULT_CONTEXT, 
         inside = QF.fit(hw, name, int(ctx), kv=kv_of(kv), mtp="main")
         filed = QF.fit(hw, name, int(ctx), kv=kv_of(kv), mtp="file")
     except (ValueError, OSError, KeyError) as e:
-        return "builtin", f"the MTP layer inside model.fitq (the drafter file not planned: {e})"
-    if filed["fits"] and filed["mode"] == inside["mode"]:
-        return "q8", f"the Q8_0 MTP file ({filed['mode_name']} with it)"
-    return "builtin", (f"the MTP layer inside model.fitq: the Q8_0 MTP file would make it {filed['mode_name']} "
-                       f"instead of {inside['mode_name']} on this PC")
+        return "q8", f"the Q8_0 MTP file, as asked (not planned: {e})"
+    if not filed["fits"] and inside["fits"]:
+        return "builtin", ("the MTP layer inside model.fitq: the Q8_0 MTP file asked for would leave part of the "
+                           "model on the drive on this PC")
+    if filed["mode"] != inside["mode"]:
+        return "q8", (f"the Q8_0 MTP file, as asked: it makes it {filed['mode_name']} instead of "
+                      f"{inside['mode_name']} on this PC (the layer inside model.fitq needs about 0.9 GB less VRAM)")
+    return "q8", f"the Q8_0 MTP file, as asked ({filed['mode_name']} with it)"
 
 
 def fitq_entry(man: dict, name: str) -> dict:
@@ -1047,7 +1057,8 @@ def _plan_fitq(man: dict, name: str, pins: dict, d: Path, table, mtp: str, visio
                engine_flags, drafting: str = "auto") -> dict:
     """plan() for a FITQ quant: model.fitq (the engine reads it in place with --model; it holds the MTP layer and the
     n-gram table) and its tokenizer and config files in its own folder, Qwen4-35B-A3B-FITQ-4.0bpw/, and the vision
-    file as for the GGUF quants.  No engram table option and no MTP file: said, never refused."""
+    file as for the GGUF quants.  No engram table option (said, never refused); the Q8_0 MTP file only for mtp "q8"
+    (asked for by hand: fitq_mtp), as for the GGUF quants."""
     notes: list = []
     if table and table != "own":
         notes.append(f"the engram table {table}: {name} carries its own n-gram table inside {FITQ_MODEL_FILE} - "
