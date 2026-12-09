@@ -1874,12 +1874,13 @@ bool q8_tc_dev() {
     return false;
 #endif
 }
-// the tensor-core BF16 GEMV's jobs: k a multiple of 64, rows and activations 16-byte aligned, at most 16 columns
+// the tensor-core BF16 GEMV's jobs: k a multiple of 64, rows and activations 16-byte aligned (the activations' column
+// stride a multiple of 4 floats when there are 2+ columns; a lone column never reads it), at most 16 columns
 bool bf16_tc_ok(const BfJobs& J, int nj) {
     for (int i = 0; i < nj; ++i) {
         const BfJob& b = J.j[i];
         if (b.k % 64 != 0 || b.ld % 8 != 0 || ((uintptr_t) b.w & 15) != 0 || ((uintptr_t) b.x & 15) != 0 ||
-            b.xcs % 4 != 0 || b.ncol > 16)
+            (b.ncol > 1 && b.xcs % 4 != 0) || b.ncol > 16)
             return false;
     }
     return true;
