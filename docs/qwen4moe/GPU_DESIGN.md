@@ -411,7 +411,13 @@ One `q4g_ctx` (`q4g_ctx.cu`; SYCL: `q4s_ctx.cpp`) per device:
   start-up line ends its scaling state with `scale auto:off` on a card of 80 units or fewer and `scale auto:on` on
   a larger one (`scale off` / `scale on` when the switch is set). `--repeatable` takes the canonical path in every
   state. `MAYA_Q4_GPU_N_SM_OVERRIDE=<N>` is a test-only hook that overrides the reported compute-unit count so
-  large-GPU launch paths can be exercised on smaller test cards.
+  large-GPU launch paths can be exercised on smaller test cards. On the first run on a card actually above 80
+  units — a GeForce RTX 4090 (sm_89, 128 SMs, printed as `128 SMs ... scale auto:on`) on Qwen4-35B-A3B
+  `UD-Q8_K_XL`, 128K context, q8 KV, `--mtp` — the adaptive sizing was slower than the fixed sizes and a
+  longer prompt did not finish: decode 1.31, 1.32 and 0.87 tokens/s against 1.80, 1.80 and 1.82; a 253-token
+  prompt read in 398 s against 45.8 s; and an 1811-token prompt stopped at 1299 tokens with no further
+  progress for over 900 s. `MAYA_Q4_GPU_SCALE=off` restores the fixed sizes on that card, and that is how it
+  runs today.
 
 ### 3.3 Weights, read from the GGUF blocks in place
 
