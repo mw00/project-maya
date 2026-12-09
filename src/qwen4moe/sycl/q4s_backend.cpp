@@ -1137,6 +1137,9 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         }
         const bool     mr = q4a_moe_merged(a);
         const q4_wdesc w  = mr ? a.gate_up : a.gate;
+        if (w.n_in <= 0 || (w.n_in % 32) != 0 || a.down.n_in <= 0 || (a.down.n_in % 32) != 0) {
+            return false;
+        }
         if (!q4s_moevf_supported(w.type, w.row_bytes) || !q4s_moevf_supported(a.down.type, a.down.row_bytes)) {
             return false;
         }
