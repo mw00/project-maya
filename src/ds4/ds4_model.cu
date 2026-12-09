@@ -1810,6 +1810,9 @@ struct Model::Impl {
     // a GGUF's MXFP4 experts.  DS4_TBO_MIN_T=<N>: the smallest window it splits (default 5; 0 or less: none).  Read
     // here, before the streams and the second batch's buffers are made: off, none is made
     bool tbo_env = ds4_env("DS4_TBO") != nullptr && std::atoi(ds4_env("DS4_TBO")) != 0;
+    // DS4_MULTI_TBO=1 (with DS4_TBO=1; off by default): a --parallel step's window of several conversations splits between
+    // the two micro-batches at a conversation's end, each half attending to its own conversations (step_runs)
+    bool multi_tbo_env = ds4_env("DS4_MULTI_TBO") != nullptr && std::atoi(ds4_env("DS4_MULTI_TBO")) != 0;
     int tbo_min_t = 5;
     // DS4_HEAD_COLS=<1..16>: a GGUF head's activations a pass (head_share; 8 by default, 4 before)
     int head_cols_gguf = 8;
@@ -4081,6 +4084,10 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4: DS4_TBO=1: verify windows of %d to %d rows run as two micro-batches on two "
                                  "streams%s\n", tbo_min_t, kWin,
                          ids.size() == 1 ? "" : " - not here (one GPU only): no effect");
+        if (multi_tbo_env)
+            std::fprintf(stderr, "ds4: DS4_MULTI_TBO=1: a --parallel step's window of two or more conversations splits "
+                                 "between its two micro-batches%s\n",
+                         tbo_env ? "" : " - needs DS4_TBO=1: no effect");
         if (const char* v = ds4_env("DS4_MARKOV_Q8")) {   // (MAYA_DS4_MARKOV_Q8)
             if (std::strcmp(v, "1") != 0 && std::strcmp(v, "0") != 0) {
                 err = std::string("DS4_MARKOV_Q8=") + v + ": 1 or 0";
@@ -22462,12 +22469,19 @@ struct Model::Impl {
     }
 
     void plan_window_tbo(int64_t p0, int T, int TA, WinPlan& wp_a, WinPlan& wp_b) {
-        wp_a.nrow = 0;
-        wp_b.nrow = 0;
+        const bool multi = wp_a.nrow > 0;
+        wp_b.nrow = multi ? T - TA : 0;
+        if (multi) {
+            for (int t = TA; t < T; ++t) {
+                wp_b.rseq[t - TA] = wp_a.rseq[t];
+                wp_b.rpos[t - TA] = wp_a.rpos[t];
+            }
+            wp_a.nrow = TA;
+        }
         wp_a.par = wp_b.par = false;
         wp_a.async = wp_b.async = !sync_decode && (T <= async_max_t);
         wp_a.vl = 0;
-        for (int t = 0; t < T && !imgs.empty(); ++t)
+        for (int t = 0; t < T && !multi && !imgs.empty(); ++t)
             if (in_image(p0 + t)) wp_a.vl |= 1u << t;
         wp_b.vl = wp_a.vl >> TA;
         wp_a.vl &= (TA >= 32 ? ~0u : ((1u << TA) - 1u));
@@ -22477,7 +22491,7 @@ struct Model::Impl {
                 const int R = l.ratio;
                 int n[kWin], k[kWin], clen_max = 0;
                 for (int t = 0; t < T; ++t) {
-                    n[t] = (int) ((p0 + t + 1) / R);
+                    n[t] = (int) (((multi ? wp_a.rpos[t] : p0 + t) + 1) / R);
                     k[t] = std::min(g.ix_topk, n[t]);
                     clen_max = std::max(clen_max, n[t]);
                 }
@@ -22489,6 +22503,10 @@ struct Model::Impl {
                     for (int t = 0; t < T; ++t) cur_topk_n[t] = k[t];
                 }
                 for (int t = 0; t < T; ++t) wp_a.topk[il][t] = cur_topk_n[t];
+                if (multi) for (int t = TA; t < T; ++t) {
+                    if (l.ix_src) wp_b.cand[il][t - TA] = wp_a.cand[il][t];
+                    wp_b.topk[il][t - TA] = wp_a.topk[il][t];
+                }
             }
             wp_a.seq[il] = 0;
             wp_b.seq[il] = 0;
@@ -22766,8 +22784,28 @@ struct Model::Impl {
         }
     };
 
+    // Attention runs in strictly serialized fronts; row data and persistent index selections
+    // are addressed locally by attn_multi but occupy each half's global row slice.
+    struct MbRowScope {
+        Dev& d;
+        float *x, *qr, *kvr, *ckr, *cgr, *q, *o;
+        int *topk, *cand;
+        MbRowScope(Dev& dev, int r, int dim, int ql, int hd, int hq, size_t ts, size_t cs)
+            : d(dev), x(dev.x), qr(dev.qr), kvr(dev.kvr), ckr(dev.ckr), cgr(dev.cgr), q(dev.q), o(dev.o),
+              topk(dev.topk), cand(dev.cand) {
+            d.x += (size_t) r * dim; d.qr += (size_t) r * ql;
+            d.kvr += (size_t) r * hd; d.ckr += (size_t) r * hd; d.cgr += (size_t) r * hd;
+            d.q += (size_t) r * hq; d.o += (size_t) r * hq;
+            d.topk += (size_t) r * ts; d.cand += (size_t) r * cs;
+        }
+        ~MbRowScope() {
+            d.x = x; d.qr = qr; d.kvr = kvr; d.ckr = ckr; d.cgr = cgr; d.q = q; d.o = o;
+            d.topk = topk; d.cand = cand;
+        }
+    };
+
     bool layer_tbo_front(Layer& L0, int64_t p0, int T, int r0, const WinPlan& wp_attn, const WinPlan& wp_m,
-                         bool is_b, std::string& err) {
+                         bool is_b, std::string& err, const MaPlan* mp = nullptr, int snap0 = 0) {
         Layer& l = member(L0, 0);
         Dev& d = devs[(size_t) l.dev];
         cudaSetDevice(d.id);
@@ -22871,9 +22909,19 @@ struct Model::Impl {
             fr.pos = (int) p0;
             fr.vpp = NHL;
             fr.freqs = freqs;
-            finish(q_r, T * NHL, HD, HD, fr, s);
+            if (mp != nullptr) {
+                FinishRows fp;
+                for (int t = 0; t < T; ++t) fp.pos[t] = (int) wp_m.rpos[t];
+                if (!finish_rows(q_r, T * NHL, HD, HD, fr, fp, s)) {
+                    err = "DS4_MULTI_TBO: q's rotation refused";
+                    return false;
+                }
+            } else finish(q_r, T * NHL, HD, HD, fr, s);
         }
-        if (!attn_core(l, 0, d, p0, T, r0, wp_attn, attn_bound(l), err)) return false;
+        if (mp != nullptr) {
+            MbRowScope rows(d, r0, D, g.q_lora, HD, HQ, topk_stride(), cand_stride());
+            if (!attn_multi(L0, 0, *mp, wp_m, err, r0, snap0)) return false;
+        } else if (!attn_core(l, 0, d, p0, T, r0, wp_attn, attn_bound(l), err)) return false;
         if (NHL > 0) {
             x3::MvJob j[16];
             const int per = HQ / OG;
@@ -23064,7 +23112,8 @@ struct Model::Impl {
         return true;
     }
 
-    bool forward_serial_tbo(int64_t p0, int T, int TA, const WinPlan& wp_b, std::string& err) {
+    bool forward_serial_tbo(int64_t p0, int T, int TA, const WinPlan& wp_b, std::string& err,
+                            const MaPlan* mp_a = nullptr, const MaPlan* mp_b = nullptr, int split = 0) {
         const int TB = T - TA;
         const int D = g.dim, H = g.hc;
         Dev& d = devs[0];
@@ -23083,7 +23132,7 @@ struct Model::Impl {
                 CK(cudaStreamWaitEvent(d.st, d.ev_front_b, 0));
             }
             if (!tap(d, il, TA, err, 0, d.h, d.st)) return false;
-            if (!layer_tbo_front(L0, p0, TA, 0, wplan, wplan, false, err)) return false;
+            if (!layer_tbo_front(L0, p0, TA, 0, wplan, wplan, false, err, mp_a, 0)) return false;
             CK(cudaEventRecord(d.ev_front_a, d.st));
 
             if (il > 0) {
@@ -23091,7 +23140,7 @@ struct Model::Impl {
             }
             CK(cudaStreamWaitEvent(d.st_b, d.ev_front_a, 0));
             if (!tap(d, il, TB, err, TA, d.mb.h, d.st_b)) return false;
-            if (!layer_tbo_front(L0, p0 + TA, TB, TA, wplan, wp_b, true, err)) return false;
+            if (!layer_tbo_front(L0, p0 + TA, TB, TA, wplan, wp_b, true, err, mp_b, split)) return false;
             CK(cudaEventRecord(d.ev_front_b, d.st_b));
 
             if (!layer_tbo_back(L0, TA, wplan, false, err)) return false;
@@ -23330,7 +23379,7 @@ struct Model::Impl {
     // buffers: the compressor, the indexer and its top k, the new compressed rows - each query's selected count to
     // nsel[t] and the compressed KV it selects from to ckv (a layer without them: neither touched)
     bool attn_sel(Layer& l, int mi, Dev& d, int64_t p0, int T, int r0, const WinPlan& wp, const AttnSeq& A,
-                  std::string& err, int snap, int* nsel, const void*& ckv) {
+                  std::string& err, int snap, int* nsel, const void*& ckv, int bak0 = 0) {
         cudaStream_t s = d.st;
         const int D = g.dim, HD = g.hd;
         const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
@@ -23370,7 +23419,7 @@ struct Model::Impl {
                         const bool snap_state = wp.par || wp.nrow > 0 || r0 == 0;
                         const size_t ns = (size_t) R * HD * 4, nr = (size_t) T * HD * 4;
                         float* sn = l.c_snap + (size_t) snap * 2 * R * HD;
-                        float* rows = l.c_rows + (size_t) r0 * HD;
+                        float* rows = l.c_rows + (size_t) (bak0 + r0) * HD;
                         if (decode_trim & 4) {   // (DS4_DECODE_TRIM 4: the four in one kernel)
                             CopyRegions cr;
                             int rk = 0;
@@ -23612,7 +23661,8 @@ struct Model::Impl {
     // a run at a time (attn_sel, the k-th run's snapshot k); then the sparse attention - the runs attn_core gives the
     // few-queries kernels in a launch for all of them (sparse_attn_rows, d.mscr), any other run alone - and the
     // output's finish.  Only which launch computes a row differs: each row's values and kernels are attn_core's
-    bool attn_multi(Layer& L0, int mi, const MaPlan& mp, const WinPlan& wp, std::string& err) {
+    bool attn_multi(Layer& L0, int mi, const MaPlan& mp, const WinPlan& wp, std::string& err, int bak0 = 0,
+                    int snap0 = 0) {
         Layer& l = member(L0, mi);
         Dev& d = devs[(size_t) l.dev];
         cudaStream_t s = d.st;
@@ -23623,7 +23673,7 @@ struct Model::Impl {
         for (int k = 0; k < mp.nrun; ++k) {
             const MaRun& u = mp.run[k];
             rr.ring[k] = attn_seq(L0, mi, u.seq).win;
-            rr.bak[k] = spec_win ? l.ring_bak + (size_t) u.r0 * win_rb() : nullptr;
+            rr.bak[k] = spec_win ? l.ring_bak + (size_t) (bak0 + u.r0) * win_rb() : nullptr;
             rr.p0[k] = l.mtp ? (long long) g.win : (long long) u.p0;   // (a block's ring: its rows as they lie)
             rr.e0[k] = u.e0;
             rr.T[k] = u.n;
@@ -23657,7 +23707,8 @@ struct Model::Impl {
         for (int k = 0; k < mp.nrun; ++k) {
             const MaRun& u = mp.run[k];
             const void* c = nullptr;
-            if (!attn_sel(l, mi, d, u.p0, u.n, u.r0, wp, attn_seq(L0, mi, u.seq), err, k, ar.nsel + u.r0, c)) return false;
+            if (!attn_sel(l, mi, d, u.p0, u.n, u.r0, wp, attn_seq(L0, mi, u.seq), err, snap0 + k, ar.nsel + u.r0, c, bak0))
+                return false;
             for (int i = 0; i < u.n; ++i) ck.ckv[u.r0 + i] = c;
         }
         if (NHL == 0) return true;
@@ -24812,8 +24863,26 @@ struct Model::Impl {
         const int D = g.dim;
         for (int t = 0; t < T; ++t)
             std::memcpy(h_emb + (size_t) t * D, embed_pinned + (size_t) tk[t] * D, (size_t) D * 2);
-        plan_window(0, T, wp);
-        if (helper_n > 0 && wp.async) helper_window(T, wp);
+        const MaSplit split = ma_split(lens, n);
+        MaPlan mp_a, mp_b;
+        bool use_multi_tbo = multi_tbo_env && tbo_env && multi_attn && !par && n >= 2 && split.split > 0 &&
+                             T >= tbo_min_t && T <= async_max_t && devs.size() == 1 && devs[0].mb_ready &&
+                             !part_link() && !rh_lead && !hc_fuse && acc_dump == nullptr && dump_l == nullptr &&
+                             dump_h == nullptr && !ln_win && !prof_on && !sync_decode && g.nl > 0 &&
+                             ma_plan(wp.rseq, wp.rpos, split.ta, g.win, false, mp_a) &&
+                             ma_plan(wp.rseq + split.ta, wp.rpos + split.ta, split.tb, g.win, false, mp_b);
+        if (use_multi_tbo) for (int il = 0; il < g.nl; ++il) {
+            const Layer& lx = L[(size_t) il];
+            if (away(il) || lx.nm != 1 || lx.lay.fmt != gg::kFmtMXFP4) { use_multi_tbo = false; break; }
+        }
+        WinPlan wp_b;
+        if (use_multi_tbo) {
+            plan_window_tbo(0, T, split.ta, wp, wp_b);
+            if (helper_n > 0 && wp.async) helper_window_tbo(split.ta, split.tb, wp, wp_b);
+        } else {
+            plan_window(0, T, wp);
+            if (helper_n > 0 && wp.async) helper_window(T, wp);
+        }
         prof_clear(false);   // (a step that failed midway leaves its marks: they would chain onto this one's)
         prof_window = prof_on;   // (the multi steps and their verify windows too: the C8 form's own six-segment rows)
         prof_T = T;
@@ -24821,7 +24890,8 @@ struct Model::Impl {
         logits_all = false;
         const double tl = now_ms();
         spec_win = spec;
-        ok = par ? forward_par(0, T, err) : forward_serial(0, T, err);
+        ok = use_multi_tbo ? forward_serial_tbo(0, T, split.ta, wp_b, err, &mp_a, &mp_b, split.split) :
+             (par ? forward_par(0, T, err) : forward_serial(0, T, err));
         spec_win = false;
         st.layer_ms += now_ms() - tl;
         if (spec) st.verify_ms += now_ms() - tl;
