@@ -98,12 +98,15 @@ void q4g_pf_check();
 // FITQ 1.0 launchers (gpu/q4g_fitq.cu): canonical (--repeatable) + fast A8 dp4a / FP16 TC
 void q4g_fitq_mm(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_t scratch_floats, const q4_gpu_caps * caps,
                  bool fast);
+void q4g_fitq_mm_fast_swiglu_bf16(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_t scratch_floats,
+                                  const q4_gpu_caps * caps);
 void q4g_fitq_moe_up(q4g_stream_t s, const q4a_moe & a, float * scratch, uint64_t scratch_floats,
                      const q4_gpu_caps * caps, bool fast);
 void q4g_fitq_moe_down(q4g_stream_t s, const q4a_moe & a, float * scratch, uint64_t scratch_floats,
                        const q4_gpu_caps * caps, bool fast);
 bool q4g_fitq_moe_pf_up(q4g_stream_t s, const q4a_moe & a, float * scratch, uint64_t scratch_floats,
-                        const q4_gpu_caps * caps, bool fast);
+                        const q4_gpu_caps * caps, bool fast, bool bf16_out = false);
+bool q4g_fitq_moe_pf_down_can_bf16(const q4a_moe & a, const q4_gpu_caps * caps);
 bool q4g_fitq_cu_dec_supported();
 bool q4g_fitq_tc_f16_supported();
 bool q4g_fitq_tc_f16_str72_supported();
@@ -250,6 +253,10 @@ template <int OP> __global__ void Q4_LAUNCH_BOUNDS(q4fb_nt) q4fb_elem_entry(cons
     q4fb_elementwise<OP>(q4_item(), a);
 }
 
+template <bool BF16> __global__ void Q4_LAUNCH_BOUNDS(q4fb_nt) q4fb_moe_comb_vec4_entry(const q4a_fb a) {
+    q4fb_moe_comb_vec4<BF16>(q4_item(), a);
+}
+
 unsigned q4fb_cdiv(int64_t n, int64_t d) {
     return (unsigned) ((n + d - 1) / d);
 }
@@ -262,6 +269,7 @@ const char * q4fb_name(int32_t op) {
         case q4fb_cell_pos: return "cell_pos";
         case q4fb_moe_x: return "moe_x";
         case q4fb_moe_comb: return "moe_comb";
+        case q4fb_moe_comb_bf16: return "moe_comb_bf16";
         default: return "unknown";
     }
 }
@@ -273,21 +281,29 @@ void q4fb_launch(q4g_stream_t s, const q4a_fb & a) {
     const int64_t Tc = a.seq.T_cap;
     const dim3    nt((unsigned) q4fb_nt);
     void (*k)(const q4a_fb) = nullptr;
-    switch (a.op) {
+    if ((a.op == q4fb_moe_comb || a.op == q4fb_moe_comb_bf16) && (a.n & 3) == 0 &&
+        (((uintptr_t) a.b & 15u) == 0u) && (((uintptr_t) a.y & 15u) == 0u) &&
+        ((a.op == q4fb_moe_comb_bf16) ? (((uintptr_t) a.a & 7u) == 0u) : (((uintptr_t) a.a & 15u) == 0u))) {
+        k = (a.op == q4fb_moe_comb_bf16) ? &q4fb_moe_comb_vec4_entry<true> : &q4fb_moe_comb_vec4_entry<false>;
+        Q4_LAUNCH(k, dim3(q4fb_cdiv(a.n >> 2, q4fb_nt), (unsigned) Tc, 1u), nt, 0, s, a);
+    } else {
+        switch (a.op) {
 #define Q4FB_ELEM(OP, X, Y)                                                           \
     case OP:                                                                          \
         k = &q4fb_elem_entry<OP>;                                                     \
         Q4_LAUNCH(k, dim3(q4fb_cdiv((X), q4fb_nt), (unsigned) (Y), 1u), nt, 0, s, a); \
         break;
-        Q4FB_ELEM(q4fb_embed, a.n, Tc * a.hc)
-        Q4FB_ELEM(q4fb_tap, a.n, Tc)
-        Q4FB_ELEM(q4fb_mtp_cat, (int64_t) 2 * a.n, Tc * a.hc)
-        Q4FB_ELEM(q4fb_cell_pos, 3, Tc)
-        Q4FB_ELEM(q4fb_moe_x, a.n, Tc * std::max(a.k_il, 1))
-        Q4FB_ELEM(q4fb_moe_comb, a.n, Tc)
+            Q4FB_ELEM(q4fb_embed, a.n, Tc * a.hc)
+            Q4FB_ELEM(q4fb_tap, a.n, Tc)
+            Q4FB_ELEM(q4fb_mtp_cat, (int64_t) 2 * a.n, Tc * a.hc)
+            Q4FB_ELEM(q4fb_cell_pos, 3, Tc)
+            Q4FB_ELEM(q4fb_moe_x, a.n, Tc * std::max(a.k_il, 1))
+            Q4FB_ELEM(q4fb_moe_comb, a.n, Tc)
+            Q4FB_ELEM(q4fb_moe_comb_bf16, a.n, Tc)
 #undef Q4FB_ELEM
-        default:
-            throw q4::error("GPU backend: unknown fallback op " + std::to_string(a.op));
+            default:
+                throw q4::error("GPU backend: unknown fallback op " + std::to_string(a.op));
+        }
     }
     const q4g_error_t e = Q4G(GetLastError)();
     if (e != Q4G(Success)) {  // design 3.9: the call and the kernel family
@@ -304,7 +320,10 @@ void q4fb_check() {
     Q4FB_CK(q4fb_cell_pos)
     Q4FB_CK(q4fb_moe_x)
     Q4FB_CK(q4fb_moe_comb)
+    Q4FB_CK(q4fb_moe_comb_bf16)
 #undef Q4FB_CK
+    q4g_check_kernel(&q4fb_moe_comb_vec4_entry<false>, q4fb_nt, "q4fb_moe_comb_vec4<f32>");
+    q4g_check_kernel(&q4fb_moe_comb_vec4_entry<true>, q4fb_nt, "q4fb_moe_comb_vec4<bf16>");
 }
 
 // ================================================================================================================
@@ -1604,6 +1623,78 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             return true;
         }
         return false;
+    }
+    bool moe_pf_up_bf16(const q4_launch & l, const q4a_moe & e) override {
+#if (defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)) && !defined(Q4_GPU_EMU)
+        if (q4_moe_bf16_mode() < 1 || !q4a_moe_merged(e) || e.gate_up.type != q4::T_FITQ ||
+            e.down.type != q4::T_FITQ) {
+            return false;
+        }
+        const bool use_fast = fitq_fast_ && (tls().fast || tls().prompt_fast);
+        if (!use_fast) {
+            return false;
+        }
+        const q4_gpu_caps & gc = gpu_caps(l.dev);
+#    if defined(Q4_GPU_CUDA)
+        const uint64_t min_f = q4_fitq_mm_min_floats(e.T, e.gate_up.n_in, e.gate_up.n_out, e.gate_up.fitq_rot_out,
+                                                     true, true, &gc);
+#    else
+        if (e.gate_up.fitq_shared_in == 0 || e.k0 != e.k_il || e.k0 <= 0 || e.T <= 8 || e.n_tiles <= 0) {
+            return false;
+        }
+        const uint64_t min_f =
+            q4_fitq_splitk_floats(&gc) + (uint64_t) e.T * q4_fitq_fast_act_per_row(e.gate_up.n_in) + 64ull;
+#    endif
+        uint64_t cap_f = 0;
+        float *  buf   = fitq_buf(l.dev, min_f, cap_f);
+        pf_span  pf(*this, l, PF_GEMM_GROUP, true);
+        return q4g_fitq_moe_pf_up(st(l), e, buf, cap_f, &gc, true, true);
+#else
+        (void) l;
+        (void) e;
+        return false;
+#endif
+    }
+    bool moe_pf_down_bf16(const q4_launch & l, const q4a_moe & e, bool gu_bf16, const q4a_fb & comb) override {
+#if (defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)) && !defined(Q4_GPU_EMU)
+        if (!gu_bf16 || e.down.type != q4::T_FITQ) {
+            return false;
+        }
+        const q4_gpu_caps & gc        = gpu_caps(l.dev);
+        const bool          down_bf16 = (q4_moe_bf16_mode() >= 2) && q4g_fitq_moe_pf_down_can_bf16(e, &gc);
+        q4a_mm              a{};
+        a.w       = e.down;
+        a.x       = e.act;
+        a.ldx     = e.lda;
+        a.y       = e.lane;
+        a.ldy     = e.ldlane;
+        a.T       = e.T * e.k_il;
+        a.epi     = down_bf16 ? q4_epi_bf16 : q4_epi_none;
+        a.cols    = e.bucket;
+        a.tiles   = e.tiles;
+        a.n_tiles = e.n_tiles;
+        const uint64_t min_f =
+            q4_fitq_mm_min_floats(a.T, a.w.n_in, a.w.n_out, a.w.fitq_rot_out, true, true, &gc);
+        uint64_t cap_f = 0;
+        float *  buf   = fitq_buf(l.dev, min_f, cap_f);
+        {
+            pf_span pf(*this, l, PF_GEMM_GROUP, true);
+            q4g_fitq_mm_fast_swiglu_bf16(st(l), a, buf, cap_f, &gc);
+        }
+        q4a_fb c = comb;
+        c.op     = down_bf16 ? q4fb_moe_comb_bf16 : q4fb_moe_comb;
+        {
+            pf_span pf(*this, l, PF_FB, true);
+            q4fb_launch(st(l), c);
+        }
+        return true;
+#else
+        (void) l;
+        (void) e;
+        (void) gu_bf16;
+        (void) comb;
+        return false;
+#endif
     }
     bool moe_pf_up(const q4_launch & l, const q4a_moe & e) override {
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)

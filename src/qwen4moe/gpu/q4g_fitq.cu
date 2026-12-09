@@ -69,7 +69,11 @@ __global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_nt) q4g_fitq_rot_a8_entry(const q4a_fi
 }
 
 __global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_nt) q4g_fitq_rot_a8_w512_entry(const q4a_fitq_rot_a8 a) {
-    q4k_fitq_rot_a8_w512<q4k_fitq_nt>(q4_item(), nullptr, a);
+    q4k_fitq_rot_a8_w512<q4k_fitq_nt, false>(q4_item(), nullptr, a);
+}
+
+__global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_nt) q4g_fitq_rot_a8_w512_swiglu_bf16_entry(const q4a_fitq_rot_a8 a) {
+    q4k_fitq_rot_a8_w512<q4k_fitq_nt, true>(q4_item(), nullptr, a);
 }
 
 __global__ void Q4_LAUNCH_BOUNDS(32) q4g_fitq_rot_a8_w512_1w_entry(const q4a_fitq_rot_a8 a) {
@@ -803,7 +807,11 @@ __global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_amd_dec512_nt) q4g_fitq_amd_dec512_ent
 }
 
 __global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_amd_rot_nt) q4g_fitq_amd_rot512_entry(const q4a_fitq_rot_a8 a) {
-    q4k_fitq_amd_rot512<q4k_fitq_amd_rot_nt>(q4_item(), a);
+    q4k_fitq_amd_rot512<q4k_fitq_amd_rot_nt, false>(q4_item(), a);
+}
+
+__global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_amd_rot_nt) q4g_fitq_amd_rot512_swiglu_bf16_entry(const q4a_fitq_rot_a8 a) {
+    q4k_fitq_amd_rot512<q4k_fitq_amd_rot_nt, true>(q4_item(), a);
 }
 
 template <int K_FIXED>
@@ -1106,14 +1114,19 @@ void q4g_fitq_run_rot_a8(q4g_stream_t s, const q4a_fitq_rot_a8 & ra, int32_t rot
     const dim3 nt((unsigned) q4k_fitq_nt);
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
     if (ra.xh == nullptr && rot_in == ra.K &&
-        (ra.K == 512 || ra.K == 1024 || ra.K == 2048 || ra.K == 4096 || ra.K == 8192)) {
+        (ra.K == 512 || (ra.swiglu_bf16 == 0 && (ra.K == 1024 || ra.K == 2048 || ra.K == 4096 || ra.K == 8192)))) {
         if (ra.K == 512) {
             const int32_t warp = (caps != nullptr && caps->warp > 0) ? caps->warp : 32;
             const int32_t nw   = q4k_fitq_amd_rot_nt / warp;
             const dim3    grid = (ra.mode == 2) ? dim3(gx, (unsigned) (64 / nw), 1u)
                                                 : dim3((gx + (unsigned) nw - 1u) / (unsigned) nw, 1u, 1u);
-            Q4_LAUNCH(q4g_fitq_amd_rot512_entry, grid, dim3((unsigned) q4k_fitq_amd_rot_nt), 0, s, ra);
-            q4g_fitq_check_err("fitq_amd_rot512");
+            if (ra.swiglu_bf16 != 0) {
+                Q4_LAUNCH(q4g_fitq_amd_rot512_swiglu_bf16_entry, grid, dim3((unsigned) q4k_fitq_amd_rot_nt), 0, s, ra);
+                q4g_fitq_check_err("fitq_amd_rot512_swiglu_bf16");
+            } else {
+                Q4_LAUNCH(q4g_fitq_amd_rot512_entry, grid, dim3((unsigned) q4k_fitq_amd_rot_nt), 0, s, ra);
+                q4g_fitq_check_err("fitq_amd_rot512");
+            }
             return;
         }
         const size_t lds = q4k_fitq_amd_rot_lds(ra.K);
@@ -1135,9 +1148,15 @@ void q4g_fitq_run_rot_a8(q4g_stream_t s, const q4a_fitq_rot_a8 & ra, int32_t rot
 #else
     if (ra.xh == nullptr && ra.K == 512 && rot_in == 512 && caps != nullptr && caps->warp == 32) {
         if (ra.mode == 2) {
-            Q4_LAUNCH(q4g_fitq_rot_a8_w512_entry, dim3(gx, 8u, 1u), nt, 0, s, ra);
-            q4g_fitq_check_err("fitq_rot_a8_w512");
-        } else {
+            if (ra.swiglu_bf16 != 0) {
+                Q4_LAUNCH(q4g_fitq_rot_a8_w512_swiglu_bf16_entry, dim3(gx, 8u, 1u), nt, 0, s, ra);
+                q4g_fitq_check_err("fitq_rot_a8_w512_swiglu_bf16");
+            } else {
+                Q4_LAUNCH(q4g_fitq_rot_a8_w512_entry, dim3(gx, 8u, 1u), nt, 0, s, ra);
+                q4g_fitq_check_err("fitq_rot_a8_w512");
+            }
+            return;
+        } else if (ra.swiglu_bf16 == 0) {
             const size_t lds512 = q4k_fitq_rot_a8_lds(512, 128);
             const size_t sm_lim = (caps->smem_per_block > 0) ? caps->smem_per_block : (size_t) 49152u;
             if (lds512 <= sm_lim) {
@@ -1148,10 +1167,11 @@ void q4g_fitq_run_rot_a8(q4g_stream_t s, const q4a_fitq_rot_a8 & ra, int32_t rot
                 Q4_LAUNCH(q4g_fitq_rot_a8_w512_1w_entry, dim3(gx, 1u, 1u), dim3(32u), 0, s, ra);
                 q4g_fitq_check_err("fitq_rot_a8_w512_1w");
             }
+            return;
         }
-        return;
     }
-    if (ra.xh == nullptr && rot_in == ra.K && (ra.K == 2048 || ra.K == 4096) && caps != nullptr && caps->warp == 32) {
+    if (ra.swiglu_bf16 == 0 && ra.xh == nullptr && rot_in == ra.K && (ra.K == 2048 || ra.K == 4096) &&
+        caps != nullptr && caps->warp == 32) {
         const dim3   grid   = (ra.mode == 2) ? dim3(gx, 64u, 1u) : dim3(gx, 1u, 1u);
         const int    nt_k   = 512;
         const size_t lds_k  = q4k_fitq_rot_a8_lds(ra.K, nt_k);
@@ -1202,7 +1222,7 @@ void q4g_fitq_run_rot_a8(q4g_stream_t s, const q4a_fitq_rot_a8 & ra, int32_t rot
 }
 
 void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_t scratch_floats,
-                      const q4_gpu_caps * caps) {
+                      const q4_gpu_caps * caps, bool swiglu_bf16 = false) {
     const int32_t K        = a.w.n_in;
     const int32_t N        = a.w.n_out;
     const int32_t rot_in   = a.w.fitq_rot_in > 1 ? a.w.fitq_rot_in : 1;
@@ -1783,8 +1803,9 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
         ra.K       = K;
         ra.ldx     = a.ldx;
         ra.T       = bt;
-        ra.t0      = t0;
-        ra.mode    = 2;
+        ra.t0          = t0;
+        ra.mode        = 2;
+        ra.swiglu_bf16 = swiglu_bf16 ? 1 : 0;
         q4g_fitq_run_rot_a8(s, ra, rot_in, tot_rows, (unsigned) bt, xrot_tmp, caps);
 
 #if Q4K_FITQ_IMMA_HOST_ENABLED
@@ -2794,6 +2815,12 @@ void q4g_fitq_moe_down_fast(q4g_stream_t s, const q4a_moe & a, float * scratch, 
 
 }  // namespace
 
+void q4g_fitq_mm_fast_swiglu_bf16(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_t scratch_floats,
+                                  const q4_gpu_caps * caps) {
+    q4g_fitq_check_w(a.w, "q4g_fitq_mm_fast_swiglu_bf16");
+    q4g_fitq_mm_fast(s, a, scratch, scratch_floats, caps, true);
+}
+
 void q4g_fitq_mm(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_t scratch_floats, const q4_gpu_caps * caps,
                  bool fast) {
     q4g_fitq_check_w(a.w, "q4g_fitq_mm");
@@ -3089,12 +3116,19 @@ void q4g_fitq_moe_down(q4g_stream_t s, const q4a_moe & a, float * scratch, uint6
 // (skipping q4fb_moe_x 8x copy and 7/8 of rot_a8; keeps xq L2-resident across all tiles).
 // On CUDA Volta (sm_70) this also runs in-place SwiGLU; on HIP the caller runs q4g_elem(q4_elem_swiglu).
 bool q4g_fitq_moe_pf_up(q4g_stream_t s, const q4a_moe & a, float * scratch, uint64_t scratch_floats,
-                        const q4_gpu_caps * caps, bool fast) {
+                        const q4_gpu_caps * caps, bool fast, bool bf16_out) {
 #if (defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)) && !defined(Q4_GPU_EMU)
     if (!fast || !q4a_moe_merged(a) || a.gate_up.type != q4::T_FITQ || a.gate_up.fitq == nullptr ||
         a.gate_up.fitq_shared_in == 0 || a.T <= 0 || a.k0 <= 0 || a.k0 != a.k_il || a.n_tiles <= 0 ||
         a.tiles == nullptr || a.bucket == nullptr) {
         return false;
+    }
+    if (bf16_out) {
+        // Ensure the matching down pass can consume compact BF16 [gate | up] via fused SwiGLU rotation.
+        if (a.down.type != q4::T_FITQ || a.down.fitq == nullptr || a.n_ff <= 0 || (a.n_ff & 15) != 0 ||
+            a.n_ff > q4k_fitq_a8_max_fused_k || !q4g_fitq_rot_a8_fits_smem(a.n_ff, caps)) {
+            return false;
+        }
     }
     const q4_wdesc & w       = a.gate_up;
     const int32_t    K       = w.n_in;
@@ -3113,6 +3147,9 @@ bool q4g_fitq_moe_pf_up(q4g_stream_t s, const q4a_moe & a, float * scratch, uint
     const bool use_imma_pf = false;
 #        endif
     if (!use_imma_pf) {
+        if (bf16_out) {
+            return false;
+        }
         if (!q4g_fitq_tc_v70_capable_cur()) {
             return false;
         }
@@ -3167,6 +3204,7 @@ bool q4g_fitq_moe_pf_up(q4g_stream_t s, const q4a_moe & a, float * scratch, uint
     mm.y       = a.act;
     mm.ldy     = a.lda;
     mm.T       = a.T * a.k_il;
+    mm.epi     = bf16_out ? q4_epi_bf16 : q4_epi_none;
     mm.cols    = a.bucket;
     mm.tiles   = a.tiles;
     mm.n_tiles = a.n_tiles;
@@ -3203,22 +3241,25 @@ bool q4g_fitq_moe_pf_up(q4g_stream_t s, const q4a_moe & a, float * scratch, uint
         q4g_fitq_check_err("fitq_tc_v70_moe_pf_up");
     }
 
-    q4a_fitq_moe_post pa{};
-    pa.src     = a.act;
-    pa.dst     = a.act;
-    pa.experts = w.experts;
-    pa.sel     = a.sel;
-    pa.t0      = 0;
-    pa.t_chunk = a.T;
-    pa.k0      = a.k0;
-    pa.k_il    = a.k_il;
-    pa.lsel    = a.lsel;
-    pa.ldsrc   = a.lda;
-    pa.lddst   = a.lda;
-    pa.n       = nff;
-    const unsigned sgx = (unsigned) ((nff + q4k_fitq_nt - 1) / q4k_fitq_nt);
-    Q4_LAUNCH(q4g_fitq_moe_swiglu_entry, dim3(sgx, (unsigned) (a.T * a.k_il), 1u), dim3((unsigned) q4k_fitq_nt), 0, s, pa);
-    q4g_fitq_check_err("fitq_moe_pf_swiglu");
+    if (!bf16_out) {
+        q4a_fitq_moe_post pa{};
+        pa.src     = a.act;
+        pa.dst     = a.act;
+        pa.experts = w.experts;
+        pa.sel     = a.sel;
+        pa.t0      = 0;
+        pa.t_chunk = a.T;
+        pa.k0      = a.k0;
+        pa.k_il    = a.k_il;
+        pa.lsel    = a.lsel;
+        pa.ldsrc   = a.lda;
+        pa.lddst   = a.lda;
+        pa.n       = nff;
+        const unsigned sgx = (unsigned) ((nff + q4k_fitq_nt - 1) / q4k_fitq_nt);
+        Q4_LAUNCH(q4g_fitq_moe_swiglu_entry, dim3(sgx, (unsigned) (a.T * a.k_il), 1u), dim3((unsigned) q4k_fitq_nt), 0,
+                  s, pa);
+        q4g_fitq_check_err("fitq_moe_pf_swiglu");
+    }
 #    else
     q4a_fitq_mma_amd ha{};
     ha.mm           = mm;
@@ -3242,6 +3283,35 @@ bool q4g_fitq_moe_pf_up(q4g_stream_t s, const q4a_moe & a, float * scratch, uint
     (void) scratch_floats;
     (void) caps;
     (void) fast;
+    (void) bf16_out;
+    return false;
+#endif
+}
+
+bool q4g_fitq_moe_pf_down_can_bf16(const q4a_moe & a, const q4_gpu_caps * caps) {
+#if (defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)) && !defined(Q4_GPU_EMU)
+    const int32_t N       = a.down.n_out;
+    const int32_t K       = a.down.n_in;
+    const int32_t rot_out = a.down.fitq_rot_out > 1 ? a.down.fitq_rot_out : 1;
+    if (a.down.type != q4::T_FITQ || a.down.fitq == nullptr || N <= 0 || K <= 0 || (N & 15) != 0 || (K & 15) != 0) {
+        return false;
+    }
+#    if defined(Q4_GPU_CUDA)
+    return rot_out <= 1 || (rot_out == 128 && (N & 127) == 0);
+#    else
+    if (q4g_fitq_has_mma_amd() && (K & 63) == 0) {
+        if (rot_out == 128 && (N & 127) == 0 && q4g_fitq_amd_smem_lim(caps) >= q4k_fitq_mma_amd_slab128_lds()) {
+            return true;
+        }
+        if (rot_out <= 1) {
+            return true;
+        }
+    }
+    return false;
+#    endif
+#else
+    (void) a;
+    (void) caps;
     return false;
 #endif
 }
@@ -3298,6 +3368,7 @@ void q4g_fitq_check() {
     q4g_check_kernel(&q4g_fitq_moe_down_comb_entry, q4k_fitq_nt, "q4g_fitq_moe_down_comb");
     q4g_check_kernel(&q4g_fitq_rot_a8_entry, q4k_fitq_nt, "q4g_fitq_rot_a8");
     q4g_check_kernel(&q4g_fitq_rot_a8_w512_entry, q4k_fitq_nt, "q4g_fitq_rot_a8_w512");
+    q4g_check_kernel(&q4g_fitq_rot_a8_w512_swiglu_bf16_entry, q4k_fitq_nt, "q4g_fitq_rot_a8_w512_swiglu_bf16");
     q4g_check_kernel(&q4g_fitq_rot_a8_w512_1w_entry, 32, "q4g_fitq_rot_a8_w512_1w");
     q4g_check_kernel(&q4g_fitq_rot_a8_fast_k_entry<512, 128>, 128, "q4g_fitq_rot_a8_fast_k<512,128>");
     q4g_check_kernel(&q4g_fitq_rot_a8_fast_k_entry<2048, 512>, 512, "q4g_fitq_rot_a8_fast_k<2048,512>");
@@ -3389,6 +3460,7 @@ void q4g_fitq_check() {
     q4g_check_kernel(&q4g_fitq_amd_dec512_entry<4>, q4k_fitq_amd_dec512_nt, "q4g_fitq_amd_dec512<4>");
     q4g_check_kernel(&q4g_fitq_amd_dec512_entry<8>, q4k_fitq_amd_dec512_nt, "q4g_fitq_amd_dec512<8>");
     q4g_check_kernel(&q4g_fitq_amd_rot512_entry, q4k_fitq_amd_rot_nt, "q4g_fitq_amd_rot512");
+    q4g_check_kernel(&q4g_fitq_amd_rot512_swiglu_bf16_entry, q4k_fitq_amd_rot_nt, "q4g_fitq_amd_rot512_swiglu_bf16");
     q4g_check_kernel(&q4g_fitq_amd_rot_wide_entry<1024>, q4k_fitq_amd_rot_nt, "q4g_fitq_amd_rot_wide<1024>");
     q4g_check_kernel(&q4g_fitq_amd_rot_wide_entry<2048>, q4k_fitq_amd_rot_nt, "q4g_fitq_amd_rot_wide<2048>");
     q4g_check_kernel(&q4g_fitq_amd_rot_wide_entry<4096>, q4k_fitq_amd_rot_nt, "q4g_fitq_amd_rot_wide<4096>");

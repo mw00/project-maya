@@ -34,6 +34,7 @@ struct q4a_fitq_rot_a8 {
     int32_t                    k_il      = 0;        // mode 1: active experts per token
     int32_t                    lsel      = 0;        // mode 1: stride of sel
     int32_t                    mode      = 0;        // 0 = 2-D/shared, 1 = per-slot MoE, 2 = grouped tiles
+    int32_t                    swiglu_bf16 = 0;      // !=0: x is compact BF16 [rows][ldx] with gate[0..K-1], up[K..2K-1]
 };
 
 constexpr int q4k_fitq_a8_max_fused_k = 4096;
@@ -111,7 +112,39 @@ Q4_DEV void q4k_fitq_ld4_x(const float * p, bool a16, float & v0, float & v1, fl
     v3 = p[3];
 }
 
+// Vectorized 4-element BF16 gate+up load with fused SwiGLU: silu(bf16(g)) * bf16(u).
+Q4_DEV void q4k_fitq_ld4_swiglu_bf16(const uint16_t * gp, const uint16_t * up, bool a8, float & v0, float & v1,
+                                     float & v2, float & v3) {
+    uint16_t g0, g1, g2, g3, u0, u1, u2, u3;
+#if (defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)) && !defined(Q4_GPU_EMU)
+    if (a8) {
+        const uint2 gv = *reinterpret_cast<const uint2 *>(gp);
+        const uint2 uv = *reinterpret_cast<const uint2 *>(up);
+        g0             = (uint16_t) (gv.x & 0xFFFFu);
+        g1             = (uint16_t) (gv.x >> 16);
+        g2             = (uint16_t) (gv.y & 0xFFFFu);
+        g3             = (uint16_t) (gv.y >> 16);
+        u0             = (uint16_t) (uv.x & 0xFFFFu);
+        u1             = (uint16_t) (uv.x >> 16);
+        u2             = (uint16_t) (uv.y & 0xFFFFu);
+        u3             = (uint16_t) (uv.y >> 16);
+    } else
+#else
+    (void) a8;
+#endif
+    {
+        g0 = gp[0]; g1 = gp[1]; g2 = gp[2]; g3 = gp[3];
+        u0 = up[0]; u1 = up[1]; u2 = up[2]; u3 = up[3];
+    }
+    v0 = q4x_silu(q4_bf16_to_f32(g0)) * q4_bf16_to_f32(u0);
+    v1 = q4x_silu(q4_bf16_to_f32(g1)) * q4_bf16_to_f32(u1);
+    v2 = q4x_silu(q4_bf16_to_f32(g2)) * q4_bf16_to_f32(u2);
+    v3 = q4x_silu(q4_bf16_to_f32(g3)) * q4_bf16_to_f32(u3);
+}
+
 // Zero-barrier, zero-SMEM warp-per-row 512-pt FWHT + A8 quantization (requires Q4_WARP == 32, K == rot_in == 512).
+// When SWIGLU_BF16 is true, x_row points to compact BF16 gate[0..511] followed by up[512..1023].
+template <bool SWIGLU_BF16 = false>
 Q4_DEV void q4k_fitq_rot_a8_warp512_one(const q4_item & it, const float * x_row, int32_t * xq_row, float * scale_out,
                                         int32_t * sum_out, const q4_fitq_slice_desc & d) {
     const int lane = (int) q4_lane(it);
@@ -120,7 +153,30 @@ Q4_DEV void q4k_fitq_rot_a8_warp512_one(const q4_item & it, const float * x_row,
     const uint32_t sw  = (d.in_signs != nullptr) ? d.in_signs[lane >> 1] : 0u;
     const int      sb  = (lane & 1) << 4;
 
-    if (d.in_perm == nullptr) {
+    if constexpr (SWIGLU_BF16) {
+        const uint16_t * const gx = reinterpret_cast<const uint16_t *>(x_row);
+        const uint16_t * const ux = gx + 512;
+        if (d.in_perm == nullptr) {
+            const bool a8 = (((uintptr_t) gx) & 7u) == 0u;
+            Q4_UNROLL for (int g = 0; g < 4; ++g) {
+                float x0, x1, x2, x3;
+                q4k_fitq_ld4_swiglu_bf16(gx + base + g * 4, ux + base + g * 4, a8, x0, x1, x2, x3);
+                v[g * 4 + 0] = ((sw >> (sb + g * 4 + 0)) & 1u) ? -x0 : x0;
+                v[g * 4 + 1] = ((sw >> (sb + g * 4 + 1)) & 1u) ? -x1 : x1;
+                v[g * 4 + 2] = ((sw >> (sb + g * 4 + 2)) & 1u) ? -x2 : x2;
+                v[g * 4 + 3] = ((sw >> (sb + g * 4 + 3)) & 1u) ? -x3 : x3;
+            }
+        } else {
+            Q4_UNROLL for (int k = 0; k < 16; ++k) {
+                const int col = d.in_perm[base + k];
+                float     x   = q4x_silu(q4_bf16_to_f32(gx[col])) * q4_bf16_to_f32(ux[col]);
+                if ((sw >> (sb + k)) & 1u) {
+                    x = -x;
+                }
+                v[k] = x;
+            }
+        }
+    } else if (d.in_perm == nullptr) {
         const bool a16 = (((uintptr_t) x_row) & 15u) == 0u;
         Q4_UNROLL for (int g = 0; g < 4; ++g) {
             float x0, x1, x2, x3;
@@ -232,20 +288,28 @@ Q4_DEV void q4k_fitq_rot_a8_w512_1w(const q4_item & it, unsigned char * /*lds*/,
 
 // Kernel body: zero-barrier warp-per-row 512-pt FWHT + A8 quantization (8 rows per 256-thread CTA).
 // Grid: mode 0 -> (ceil(T/8), 1), mode 1 -> (ceil(T*k_il/8), 1), mode 2 -> (bt, 8).
-template <int NT>
+template <int NT, bool SWIGLU_BF16 = false>
 Q4_DEV void q4k_fitq_rot_a8_w512(const q4_item & it, unsigned char * /*lds*/, const q4a_fitq_rot_a8 & a) {
     static_assert(NT == 256, "q4k_fitq_rot_a8_w512: requires NT == 256");
     if constexpr (Q4_WARP == 32) {
         const int wid = q4_warp_id(it);  // 0..7
         const int k4  = 128;             // 512 / 4
+        auto row_ptr = [&](int64_t row_i) -> const float * {
+            if constexpr (SWIGLU_BF16) {
+                return reinterpret_cast<const float *>(reinterpret_cast<const uint16_t *>(a.x) + row_i * a.ldx);
+            } else {
+                return a.x + row_i * a.ldx;
+            }
+        };
         if (a.mode == 0) {
             const int r = it.bx() * 8 + wid;
             if (r >= a.T) {
                 return;
             }
             const int     src_idx = a.cols != nullptr ? a.cols[a.t0 + r] : (a.t0 + r);
-            const float * x_row   = a.x + (int64_t) src_idx * a.ldx;
-            q4k_fitq_rot_a8_warp512_one(it, x_row, a.xq + (int64_t) r * k4, a.x_scale + r, a.x_sum + r, a.fitq[0]);
+            const float * x_row   = row_ptr(src_idx);
+            q4k_fitq_rot_a8_warp512_one<SWIGLU_BF16>(it, x_row, a.xq + (int64_t) r * k4, a.x_scale + r, a.x_sum + r,
+                                                     a.fitq[0]);
             return;
         }
         if (a.mode == 1) {
@@ -258,9 +322,9 @@ Q4_DEV void q4k_fitq_rot_a8_w512(const q4_item & it, unsigned char * /*lds*/, co
             const int     t     = a.t0 + lt;
             const int     e     = a.sel[(int64_t) t * a.lsel + j];
             const int     xr    = a.k0 > 0 ? (t * a.k0 + j) : t;
-            const float * x_row = a.x + (int64_t) xr * a.ldx;
-            q4k_fitq_rot_a8_warp512_one(it, x_row, a.xq + (int64_t) slot * k4, a.x_scale + slot, a.x_sum + slot,
-                                        a.fitq[e]);
+            const float * x_row = row_ptr(xr);
+            q4k_fitq_rot_a8_warp512_one<SWIGLU_BF16>(it, x_row, a.xq + (int64_t) slot * k4, a.x_scale + slot,
+                                                     a.x_sum + slot, a.fitq[e]);
             return;
         }
         // Mode 2: grid = (bt, 8), warp wid handles slot j = it.by() * 8 + wid
@@ -278,9 +342,9 @@ Q4_DEV void q4k_fitq_rot_a8_w512(const q4_item & it, unsigned char * /*lds*/, co
         }
         const int     src_col = a.cols != nullptr ? a.cols[c0 + j] : (c0 + j);
         const int     dst_row = lti * 64 + j;
-        const float * x_row   = a.x + (int64_t) src_col * a.ldx;
-        q4k_fitq_rot_a8_warp512_one(it, x_row, a.xq + (int64_t) dst_row * k4, a.x_scale + dst_row, a.x_sum + dst_row,
-                                    a.fitq[e]);
+        const float * x_row   = row_ptr(src_col);
+        q4k_fitq_rot_a8_warp512_one<SWIGLU_BF16>(it, x_row, a.xq + (int64_t) dst_row * k4, a.x_scale + dst_row,
+                                                 a.x_sum + dst_row, a.fitq[e]);
     }
 }
 
@@ -289,7 +353,7 @@ Q4_DEV void q4k_fitq_rot_a8_w512(const q4_item & it, unsigned char * /*lds*/, co
 template <int NT>
 Q4_DEV void q4k_fitq_rot_a8_one(const q4_item & it, float * s, float * red_f, const float * x_row,
                                 int32_t * xq_row, float * scale_out, int32_t * sum_out, uint16_t * xh_row,
-                                const q4_fitq_slice_desc & d, int32_t K) {
+                                const q4_fitq_slice_desc & d, int32_t K, bool swiglu_bf16 = false) {
     const int tid    = it.tid();
     const int rot_in = d.rot_in > 1 ? d.rot_in : 1;
     const int lane   = (int) q4_lane(it);
@@ -299,7 +363,7 @@ Q4_DEV void q4k_fitq_rot_a8_one(const q4_item & it, float * s, float * red_f, co
 
     float local_mx = 0.0f;
 
-    if (NT == 256 && K == 1024 && rot_in == 1024) {
+    if (!swiglu_bf16 && NT == 256 && K == 1024 && rot_in == 1024) {
         // Fast 3-barrier radix path for K = rot_in = 1024 (4 values/thread)
         float          v[4];
         const int      base = tid << 2;
@@ -386,7 +450,7 @@ Q4_DEV void q4k_fitq_rot_a8_one(const q4_item & it, float * s, float * red_f, co
                 local_mx = a;
             }
         }
-    } else if (NT == 256 && K == 2048 && rot_in == 2048) {
+    } else if (!swiglu_bf16 && NT == 256 && K == 2048 && rot_in == 2048) {
         // Fast 3-barrier radix path for K = rot_in = 2048 (8 values/thread)
         float          v[8];
         const int      base = tid << 3;
@@ -450,7 +514,7 @@ Q4_DEV void q4k_fitq_rot_a8_one(const q4_item & it, float * s, float * red_f, co
                 local_mx = a;
             }
         }
-    } else if (NT == 256 && K == 4096 && rot_in == 4096) {
+    } else if (!swiglu_bf16 && NT == 256 && K == 4096 && rot_in == 4096) {
         // Fast 3-barrier radix path for K = rot_in = 4096 (16 values/thread)
         float          v[16];
         const int      base = tid << 4;
@@ -522,7 +586,12 @@ Q4_DEV void q4k_fitq_rot_a8_one(const q4_item & it, float * s, float * red_f, co
             float     v = 0.0f;
             if (i < K) {
                 const int col = d.in_perm != nullptr ? d.in_perm[i] : i;
-                v             = x_row[col];
+                if (swiglu_bf16) {
+                    const uint16_t * const xb = reinterpret_cast<const uint16_t *>(x_row);
+                    v                         = q4x_silu(q4_bf16_to_f32(xb[col])) * q4_bf16_to_f32(xb[K + col]);
+                } else {
+                    v = x_row[col];
+                }
                 if (rot_in > 1 && d.in_signs != nullptr) {
                     const uint32_t sw = d.in_signs[i >> 5];
                     if ((sw >> (i & 31)) & 1u) {
@@ -1058,16 +1127,21 @@ Q4_DEV void q4k_fitq_rot_a8(const q4_item & it, unsigned char * lds, const q4a_f
     float * const red_f = q4_lds_take<float>(lds, (size_t) (NT + 64));
     const int     k4    = a.K >> 2;
 
+    const bool swb = (a.swiglu_bf16 != 0);
+    auto row_ptr = [&](int64_t row_i) -> const float * {
+        return swb ? reinterpret_cast<const float *>(reinterpret_cast<const uint16_t *>(a.x) + row_i * a.ldx)
+                   : (a.x + row_i * a.ldx);
+    };
     if (a.mode == 0) {
         const int r = it.bx();
         if (r >= a.T) {
             return;
         }
         const int     src_idx = a.cols != nullptr ? a.cols[a.t0 + r] : (a.t0 + r);
-        const float * x_row   = a.x + (int64_t) src_idx * a.ldx;
+        const float * x_row   = row_ptr(src_idx);
         uint16_t *    xh_row  = a.xh != nullptr ? (a.xh + (int64_t) r * a.K) : nullptr;
         q4k_fitq_rot_a8_one<NT>(it, s, red_f, x_row, a.xq + (int64_t) r * k4, a.x_scale + r, a.x_sum + r, xh_row,
-                                a.fitq[0], a.K);
+                                a.fitq[0], a.K, swb);
         return;
     }
     if (a.mode == 1) {
@@ -1080,10 +1154,10 @@ Q4_DEV void q4k_fitq_rot_a8(const q4_item & it, unsigned char * lds, const q4a_f
         const int     t      = a.t0 + lt;
         const int     e      = a.sel[(int64_t) t * a.lsel + j];
         const int     xr     = a.k0 > 0 ? (t * a.k0 + j) : t;
-        const float * x_row  = a.x + (int64_t) xr * a.ldx;
+        const float * x_row  = row_ptr(xr);
         uint16_t *    xh_row = a.xh != nullptr ? (a.xh + (int64_t) slot * a.K) : nullptr;
         q4k_fitq_rot_a8_one<NT>(it, s, red_f, x_row, a.xq + (int64_t) slot * k4, a.x_scale + slot, a.x_sum + slot,
-                                xh_row, a.fitq[e], a.K);
+                                xh_row, a.fitq[e], a.K, swb);
         return;
     }
     // Mode 2: grouped MoE tiles, parallel across (bx = local tile index in [0, a.T), by = slot j in [0, nc))
@@ -1101,10 +1175,10 @@ Q4_DEV void q4k_fitq_rot_a8(const q4_item & it, unsigned char * lds, const q4a_f
     }
     const int     src_col = a.cols != nullptr ? a.cols[c0 + j] : (c0 + j);
     const int     dst_row = lti * 64 + j;
-    const float * x_row   = a.x + (int64_t) src_col * a.ldx;
+    const float * x_row   = row_ptr(src_col);
     uint16_t *    xh_row  = a.xh != nullptr ? (a.xh + (int64_t) dst_row * a.K) : nullptr;
     q4k_fitq_rot_a8_one<NT>(it, s, red_f, x_row, a.xq + (int64_t) dst_row * k4, a.x_scale + dst_row,
-                            a.x_sum + dst_row, xh_row, a.fitq[e], a.K);
+                            a.x_sum + dst_row, xh_row, a.fitq[e], a.K, swb);
 }
 
 // Fallback row quantizer for arbitrary K > 4096 (reads pre-rotated float rows from a.xrot_in, grid = (n_rows, 1)).

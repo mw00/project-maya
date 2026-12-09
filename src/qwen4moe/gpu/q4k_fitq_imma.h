@@ -420,10 +420,14 @@ Q4_DEV void q4k_fitq_imma_epilogue_warp(const q4_item & it, int32_t lane, int32_
 
     const int32_t r_base = lane << 2;
     if (use_mm) {
-        if (r_base + 0 < m_valid) q4k_fitq_store_epi(mm, log_m0 + r_base + 0, out_col, v0);
-        if (r_base + 1 < m_valid) q4k_fitq_store_epi(mm, log_m0 + r_base + 1, out_col, v1);
-        if (r_base + 2 < m_valid) q4k_fitq_store_epi(mm, log_m0 + r_base + 2, out_col, v2);
-        if (r_base + 3 < m_valid) q4k_fitq_store_epi(mm, log_m0 + r_base + 3, out_col, v3);
+        if (mm.epi == q4_epi_bf16 && r_base + 3 < m_valid) {
+            q4k_fitq_store_epi4_bf16(mm, log_m0 + r_base, out_col, v0, v1, v2, v3);
+        } else {
+            if (r_base + 0 < m_valid) q4k_fitq_store_epi(mm, log_m0 + r_base + 0, out_col, v0);
+            if (r_base + 1 < m_valid) q4k_fitq_store_epi(mm, log_m0 + r_base + 1, out_col, v1);
+            if (r_base + 2 < m_valid) q4k_fitq_store_epi(mm, log_m0 + r_base + 2, out_col, v2);
+            if (r_base + 3 < m_valid) q4k_fitq_store_epi(mm, log_m0 + r_base + 3, out_col, v3);
+        }
     } else {
         float * dst = y_moe + (int64_t) out_col * (int64_t) ldy_moe + (int64_t) (log_m0 + r_base);
         if (r_base + 0 < m_valid) dst[0] = v0;

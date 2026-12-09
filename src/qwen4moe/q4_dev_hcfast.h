@@ -5,12 +5,37 @@
 //
 #pragma once
 
+#include <cstdlib>
+#include <cstring>
+
 #include "q4_dev.h"
+#include "q4_dev_forward.h"
 #include "gpu/q4a_gdn.h"
 #include "gpu/q4a_hc.h"
 #include "gpu/q4a_mm.h"
 #include "gpu/q4a_moe.h"
 #include "gpu/q4a_norm.h"
+
+// Fast-mode compact BF16 MoE prefill intermediates (never active under --repeatable):
+//   0 = off (F32 intermediates everywhere)
+//   1 = BF16 gate_up -> fused SwiGLU in down rotation (F32 down -> moe_comb)
+//   2 = BF16 gate_up -> fused SwiGLU in down rotation AND BF16 down -> moe_comb_bf16 (default)
+inline int q4_moe_bf16_mode() {
+    static const int mode = [] {
+        const char * e = std::getenv("MAYA_Q4_GPU_MOE_BF16");
+        if (e == nullptr || e[0] == '\0') {
+            return 2;
+        }
+        if (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0 || std::strcmp(e, "false") == 0) {
+            return 0;
+        }
+        if (std::strcmp(e, "1") == 0) {
+            return 1;
+        }
+        return 2;
+    }();
+    return mode;
+}
 
 class q4_dev_hcfast_ops {
   public:
@@ -21,11 +46,30 @@ class q4_dev_hcfast_ops {
     virtual bool gdn_step_t1(const q4_launch & l, const q4a_gdn & g) = 0;
     virtual bool gdn_conv_prep(const q4_launch &, const q4a_gdn &) { return false; }
     virtual bool moe_pf_up(const q4_launch &, const q4a_moe &) { return false; }
+    virtual bool moe_pf_up_bf16(const q4_launch &, const q4a_moe &) { return false; }
+    virtual bool moe_pf_down_bf16(const q4_launch &, const q4a_moe &, bool /*gu_bf16*/, const q4a_fb & /*comb*/) {
+        return false;
+    }
 };
 
 inline bool q4_dev_moe_pf_up(q4_dev_ops & ops, const q4_launch & l, const q4a_moe & a) {
     if (auto * f = dynamic_cast<q4_dev_hcfast_ops *>(&ops)) {
         return f->moe_pf_up(l, a);
+    }
+    return false;
+}
+
+inline bool q4_dev_moe_pf_up_bf16(q4_dev_ops & ops, const q4_launch & l, const q4a_moe & a) {
+    if (auto * f = dynamic_cast<q4_dev_hcfast_ops *>(&ops)) {
+        return f->moe_pf_up_bf16(l, a);
+    }
+    return false;
+}
+
+inline bool q4_dev_moe_pf_down_bf16(q4_dev_ops & ops, const q4_launch & l, const q4a_moe & a, bool gu_bf16,
+                                    const q4a_fb & comb) {
+    if (auto * f = dynamic_cast<q4_dev_hcfast_ops *>(&ops)) {
+        return f->moe_pf_down_bf16(l, a, gu_bf16, comb);
     }
     return false;
 }

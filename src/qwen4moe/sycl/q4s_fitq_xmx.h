@@ -146,16 +146,57 @@ Q4_DEV void q4s_fitq_epi128_sg(const q4_item & it, const int32_t dot[R_PER_LANE]
             if ((sign_bits >> k) & 1u) {
                 out = -out;
             }
-            if (use_mm_epi) {
-                q4k_fitq_store_epi(mm, m_base + r_base + k, out_col, out);
+            v[k] = out;
+        }
+        if (use_mm_epi && mm.epi == q4_epi_bf16) {
+            if constexpr (R_PER_LANE == 8) {
+                const int      ct  = mm.cols != nullptr ? mm.cols[out_col] : out_col;
+                uint16_t *     dst = reinterpret_cast<uint16_t *>(mm.y) + (int64_t) ct * mm.ldy + m_base + r_base;
+                const uint32_t p0  = (uint32_t) q4_f32_to_bf16(v[0]) | ((uint32_t) q4_f32_to_bf16(v[1]) << 16);
+                const uint32_t p1  = (uint32_t) q4_f32_to_bf16(v[2]) | ((uint32_t) q4_f32_to_bf16(v[3]) << 16);
+                const uint32_t p2  = (uint32_t) q4_f32_to_bf16(v[4]) | ((uint32_t) q4_f32_to_bf16(v[5]) << 16);
+                const uint32_t p3  = (uint32_t) q4_f32_to_bf16(v[6]) | ((uint32_t) q4_f32_to_bf16(v[7]) << 16);
+                if ((((uintptr_t) dst) & 15u) == 0u) {
+                    *reinterpret_cast<sycl::uint4 *>(dst) = sycl::uint4{p0, p1, p2, p3};
+                } else {
+                    q4k_fitq_store_epi4_bf16(mm, m_base + r_base + 0, out_col, v[0], v[1], v[2], v[3]);
+                    q4k_fitq_store_epi4_bf16(mm, m_base + r_base + 4, out_col, v[4], v[5], v[6], v[7]);
+                }
             } else {
-                y_moe[(int64_t) out_col * ldy_moe + m_base + r_base + k] = out;
+                q4k_fitq_store_epi4_bf16(mm, m_base + r_base, out_col, v[0], v[1], v[2], v[3]);
+            }
+            return;
+        }
+        Q4_UNROLL for (int k = 0; k < R_PER_LANE; ++k) {
+            if (use_mm_epi) {
+                q4k_fitq_store_epi(mm, m_base + r_base + k, out_col, v[k]);
+            } else {
+                y_moe[(int64_t) out_col * ldy_moe + m_base + r_base + k] = v[k];
             }
         }
         return;
     }
 
     if (direct_out) {
+        if (use_mm_epi && mm.epi == q4_epi_bf16 && m_base + r_base + R_PER_LANE - 1 < N) {
+            if constexpr (R_PER_LANE == 8) {
+                const int      ct  = mm.cols != nullptr ? mm.cols[out_col] : out_col;
+                uint16_t *     dst = reinterpret_cast<uint16_t *>(mm.y) + (int64_t) ct * mm.ldy + m_base + r_base;
+                const uint32_t p0  = (uint32_t) q4_f32_to_bf16(v[0]) | ((uint32_t) q4_f32_to_bf16(v[1]) << 16);
+                const uint32_t p1  = (uint32_t) q4_f32_to_bf16(v[2]) | ((uint32_t) q4_f32_to_bf16(v[3]) << 16);
+                const uint32_t p2  = (uint32_t) q4_f32_to_bf16(v[4]) | ((uint32_t) q4_f32_to_bf16(v[5]) << 16);
+                const uint32_t p3  = (uint32_t) q4_f32_to_bf16(v[6]) | ((uint32_t) q4_f32_to_bf16(v[7]) << 16);
+                if ((((uintptr_t) dst) & 15u) == 0u) {
+                    *reinterpret_cast<sycl::uint4 *>(dst) = sycl::uint4{p0, p1, p2, p3};
+                } else {
+                    q4k_fitq_store_epi4_bf16(mm, m_base + r_base + 0, out_col, v[0], v[1], v[2], v[3]);
+                    q4k_fitq_store_epi4_bf16(mm, m_base + r_base + 4, out_col, v[4], v[5], v[6], v[7]);
+                }
+            } else {
+                q4k_fitq_store_epi4_bf16(mm, m_base + r_base, out_col, v[0], v[1], v[2], v[3]);
+            }
+            return;
+        }
         Q4_UNROLL for (int k = 0; k < R_PER_LANE; ++k) {
             const int32_t gr = m_base + r_base + k;
             if (gr < N) {

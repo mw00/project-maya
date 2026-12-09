@@ -166,20 +166,26 @@ Q4_DEV void q4k_fitq_amd_epi_128_wave(const q4_item & it, int lane, const int32_
         v3 = hi ? (o3 - v3) : (v3 + o3);
     }
     float vals[4] = {v0 * inv_sqrt, v1 * inv_sqrt, v2 * inv_sqrt, v3 * inv_sqrt};
-    Q4_UNROLL for (int i = 0; i < 4; ++i) {
-        const int r = 4 * lane + i;
-        float     o = vals[i];
-        if (out_signs != nullptr) {
-            const int32_t  b  = raw_r0 + r;
-            const uint32_t sw = out_signs[b >> 5];
-            if ((sw >> (b & 31)) & 1u) {
-                o = -o;
+    if (out_signs != nullptr) {
+        const int32_t  b0 = raw_r0 + 4 * lane;
+        const uint32_t sw = out_signs[b0 >> 5];
+        const int32_t  sh = b0 & 31;
+        Q4_UNROLL for (int i = 0; i < 4; ++i) {
+            if ((sw >> (sh + i)) & 1u) {
+                vals[i] = -vals[i];
             }
         }
-        if (use_epi) {
-            q4k_fitq_store_epi(mm, log_r0 + r, out_col, o);
-        } else {
-            y_moe[(int64_t) out_col * ldy_moe + log_r0 + r] = o;
+    }
+    if (use_epi && mm.epi == q4_epi_bf16) {
+        q4k_fitq_store_epi4_bf16(mm, log_r0 + 4 * lane, out_col, vals[0], vals[1], vals[2], vals[3]);
+    } else {
+        Q4_UNROLL for (int i = 0; i < 4; ++i) {
+            const int r = 4 * lane + i;
+            if (use_epi) {
+                q4k_fitq_store_epi(mm, log_r0 + r, out_col, vals[i]);
+            } else {
+                y_moe[(int64_t) out_col * ldy_moe + log_r0 + r] = vals[i];
+            }
         }
     }
 #    else

@@ -53,6 +53,8 @@ inline uint32_t q4s_fitq_pack4_i8(float v0, float v1, float v2, float v3, int32_
 }
 
 // Zero-barrier, zero-SLM 512-pt FWHT + A8 quantization on one 16-lane sub-group (32 elements/lane).
+// When SWIGLU_BF16 is true, x_row points to compact BF16 gate[0..511] followed by up[512..1023].
+template <bool SWIGLU_BF16 = false>
 inline void q4s_fitq_rot_a8_sg16_512_one(const q4_item & it, const float * x_row, int32_t * xq_row, float * scale_out,
                                          int32_t * sum_out, const q4_fitq_slice_desc & d) {
     const int      ln   = (int) q4_lane(it);
@@ -60,7 +62,40 @@ inline void q4s_fitq_rot_a8_sg16_512_one(const q4_item & it, const float * x_row
     const uint32_t sw   = (d.in_signs != nullptr) ? d.in_signs[ln] : 0u;
     float          v[32];
 
-    if (d.in_perm == nullptr) {
+    if constexpr (SWIGLU_BF16) {
+        const uint16_t * const gx = reinterpret_cast<const uint16_t *>(x_row);
+        const uint16_t * const ux = gx + 512;
+        if (d.in_perm == nullptr) {
+            const sycl::uint4 * gp = reinterpret_cast<const sycl::uint4 *>(gx + base);
+            const sycl::uint4 * up = reinterpret_cast<const sycl::uint4 *>(ux + base);
+            Q4_UNROLL for (int g = 0; g < 4; ++g) {
+                const sycl::uint4 gv = gp[g];
+                const sycl::uint4 uv = up[g];
+                const uint32_t    gw[4] = {gv.x(), gv.y(), gv.z(), gv.w()};
+                const uint32_t    uw[4] = {uv.x(), uv.y(), uv.z(), uv.w()};
+                const uint32_t    m     = (sw >> (g << 3)) & 0xFFu;
+                Q4_UNROLL for (int p = 0; p < 4; ++p) {
+                    float x0 = q4x_silu(q4_bf16_to_f32((uint16_t) (gw[p] & 0xFFFFu))) *
+                               q4_bf16_to_f32((uint16_t) (uw[p] & 0xFFFFu));
+                    float x1 = q4x_silu(q4_bf16_to_f32((uint16_t) (gw[p] >> 16))) *
+                               q4_bf16_to_f32((uint16_t) (uw[p] >> 16));
+                    if ((m >> (p * 2 + 0)) & 1u) x0 = -x0;
+                    if ((m >> (p * 2 + 1)) & 1u) x1 = -x1;
+                    v[g * 8 + p * 2 + 0] = x0;
+                    v[g * 8 + p * 2 + 1] = x1;
+                }
+            }
+        } else {
+            Q4_UNROLL for (int k = 0; k < 32; ++k) {
+                const int col = d.in_perm[base + k];
+                float     x   = q4x_silu(q4_bf16_to_f32(gx[col])) * q4_bf16_to_f32(ux[col]);
+                if ((sw >> k) & 1u) {
+                    x = -x;
+                }
+                v[k] = x;
+            }
+        }
+    } else if (d.in_perm == nullptr) {
         const sycl::float4 * xp = reinterpret_cast<const sycl::float4 *>(x_row + base);
         Q4_UNROLL for (int g = 0; g < 8; ++g) {
             const sycl::float4 f = xp[g];
@@ -139,19 +174,27 @@ inline void q4s_fitq_rot_a8_sg16_512_one(const q4_item & it, const float * x_row
 //   mode 0 -> (ceil(T / ROWS_PER_WG), 1)
 //   mode 1 -> (ceil(T * k_il / ROWS_PER_WG), 1)
 //   mode 2 -> (bt, 64 / ROWS_PER_WG)
-template <int NT>
+template <int NT, bool SWIGLU_BF16 = false>
 inline void q4s_fitq_rot_a8_sg512_body(const q4_item & it, const q4a_fitq_rot_a8 & a) {
     static_assert(NT == q4s_fitq_rot512_nt, "q4s_fitq_rot_a8_sg512_body: requires NT == 256");
     constexpr int rows_per_wg = NT / Q4_SYCL_SG;  // 16 on SG=16, 8 on SG=32
     const int     wid         = q4_warp_id(it);
     constexpr int k4          = 128;
 
+    auto row_ptr = [&](int64_t row_i) -> const float * {
+        if constexpr (SWIGLU_BF16) {
+            return reinterpret_cast<const float *>(reinterpret_cast<const uint16_t *>(a.x) + row_i * a.ldx);
+        } else {
+            return a.x + row_i * a.ldx;
+        }
+    };
+
     auto run_one = [&](const float * x_row, int32_t * xq_row, float * scale_out, int32_t * sum_out,
                        const q4_fitq_slice_desc & d) {
         if constexpr (Q4_SYCL_SG == 16) {
-            q4s_fitq_rot_a8_sg16_512_one(it, x_row, xq_row, scale_out, sum_out, d);
+            q4s_fitq_rot_a8_sg16_512_one<SWIGLU_BF16>(it, x_row, xq_row, scale_out, sum_out, d);
         } else {
-            q4k_fitq_rot_a8_warp512_one(it, x_row, xq_row, scale_out, sum_out, d);
+            q4k_fitq_rot_a8_warp512_one<SWIGLU_BF16>(it, x_row, xq_row, scale_out, sum_out, d);
         }
     };
 
@@ -161,7 +204,7 @@ inline void q4s_fitq_rot_a8_sg512_body(const q4_item & it, const q4a_fitq_rot_a8
             return;
         }
         const int     src_idx = a.cols != nullptr ? a.cols[a.t0 + r] : (a.t0 + r);
-        const float * x_row   = a.x + (int64_t) src_idx * a.ldx;
+        const float * x_row   = row_ptr(src_idx);
         run_one(x_row, a.xq + (int64_t) r * k4, a.x_scale + r, a.x_sum + r, a.fitq[0]);
         return;
     }
@@ -175,7 +218,7 @@ inline void q4s_fitq_rot_a8_sg512_body(const q4_item & it, const q4a_fitq_rot_a8
         const int     t     = a.t0 + lt;
         const int     e     = a.sel[(int64_t) t * a.lsel + j];
         const int     xr    = a.k0 > 0 ? (t * a.k0 + j) : t;
-        const float * x_row = a.x + (int64_t) xr * a.ldx;
+        const float * x_row = row_ptr(xr);
         run_one(x_row, a.xq + (int64_t) slot * k4, a.x_scale + slot, a.x_sum + slot, a.fitq[e]);
         return;
     }
@@ -193,7 +236,7 @@ inline void q4s_fitq_rot_a8_sg512_body(const q4_item & it, const q4a_fitq_rot_a8
     }
     const int     src_col = a.cols != nullptr ? a.cols[c0 + j] : (c0 + j);
     const int     dst_row = lti * 64 + j;
-    const float * x_row   = a.x + (int64_t) src_col * a.ldx;
+    const float * x_row   = row_ptr(src_col);
     run_one(x_row, a.xq + (int64_t) dst_row * k4, a.x_scale + dst_row, a.x_sum + dst_row, a.fitq[e]);
 }
 

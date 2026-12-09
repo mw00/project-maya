@@ -1215,6 +1215,23 @@ Q4T_CASE(imma_moe_verify_grouped_and_unit_override) {
     const std::vector<float> gy_im = d_gy_im.download();
     q4t::check_bits("imma_grouped_prefill_vs_dp4a", gy_im.data(), gy_dp.data(), gy_dp.size());
 
+    // Grouped MoE prefill IMMA compact BF16 epilogue (q4_epi_bf16) bit-exact vs fp32_to_bf16(gy_im)
+    q4t::dev_buf<float> d_gy_bf16(std::vector<float>(gy_im.size(), 0.0f));
+    gm.y   = d_gy_bf16.p;
+    gm.epi = q4_epi_bf16;
+    run_fitq_mm_dev(gm, d_scr.p, 524288ull, &c170, true);
+    const std::vector<float> gy_bf16_raw = d_gy_bf16.download();
+    std::vector<uint16_t>    gy_bf16(gy_im.size());
+    std::memcpy(gy_bf16.data(), gy_bf16_raw.data(), gy_bf16.size() * sizeof(uint16_t));
+    int imma_bf16_mism = 0;
+    for (size_t idx = 0; idx < gy_im.size(); ++idx) {
+        if (gy_bf16[idx] != q4::fp32_to_bf16(gy_im[idx])) {
+            ++imma_bf16_mism;
+        }
+    }
+    Q4T_CHECK(imma_bf16_mism == 0, "imma_grouped_prefill_bf16 matches fp32_to_bf16 bit-for-bit");
+    gm.epi = q4_epi_none;
+
     // Planner sanity across n_cu = 36, 80, 170, 188 + real plan-divergence unit-count override proof (36 vs 170/188)
     const int cus[] = {36, 80, 170, 188};
     for (int cu : cus) {
@@ -2538,6 +2555,114 @@ Q4T_CASE(moe_verify_grouped_exact) {
         const std::string        tag170 = "moe_verify_grp_T" + std::to_string(T) + "_cu170_vs_T1";
         q4t::check_bits(tag20.c_str(), out20.data(), ref_t1.data(), (size_t) T * E);
         q4t::check_bits(tag170.c_str(), out170.data(), ref_t1.data(), (size_t) T * E);
+    }
+}
+
+Q4T_CASE(moe_pf_bf16_and_swiglu_rot) {
+    // Verifies compact BF16 output (q4_epi_bf16) and fused BF16-SwiGLU input rotation (swiglu_bf16)
+    // for both K = 512 (zero-barrier warp/wave/SG512 path) and K = 128 (generic SMEM path).
+    const int32_t ks[2] = {512, 128};
+    for (int ki = 0; ki < 2; ++ki) {
+        const int32_t K = ks[ki], N = 256, ne = 3, T = 4, k0 = 2;
+        const int32_t slots = T * k0;
+        q4t::rng      r(0xBF165120ull + (uint64_t) ki * 17ull);
+        std::vector<synth_fitq>          exps;
+        std::vector<q4_fitq_slice_desc>  h_sd(ne);
+        std::vector<q4t::dev_buf<uint8_t>>  d_spans;
+        std::vector<q4t::dev_buf<uint32_t>> d_is;
+        std::vector<const uint8_t *>     h_ptrs(ne);
+        for (int e = 0; e < ne; ++e) {
+            exps.push_back(make_synth_matrix(r, q4::FITQ_T4, K, N, K, 128));
+            d_spans.emplace_back(exps.back().span);
+            d_is.emplace_back(exps.back().in_signs);
+            h_sd[e]          = exps.back().sdesc;
+            h_sd[e].in_signs = d_is.back().p;
+            h_ptrs[e]        = d_spans.back().p;
+        }
+        q4t::dev_buf<q4_fitq_slice_desc> d_sd(h_sd);
+        q4t::dev_buf<const uint8_t *>    d_ptrs(h_ptrs);
+
+        // Synthetic BF16 [gate | up] rows of shape [slots][2 * K]
+        std::vector<uint16_t> h_gu_bf16((size_t) slots * 2u * (size_t) K);
+        std::vector<float>    h_act_f32((size_t) slots * 2u * (size_t) K, 0.0f);
+        for (int s = 0; s < slots; ++s) {
+            for (int i = 0; i < K; ++i) {
+                const uint16_t gb = q4::fp32_to_bf16(r.uniform() * 2.0f);
+                const uint16_t ub = q4::fp32_to_bf16(r.uniform() * 2.0f);
+                h_gu_bf16[(size_t) s * 2u * (size_t) K + (size_t) i]              = gb;
+                h_gu_bf16[(size_t) s * 2u * (size_t) K + (size_t) K + (size_t) i] = ub;
+                const float g                                                      = q4::bf16_to_fp32(gb);
+                const float u                                                      = q4::bf16_to_fp32(ub);
+                h_act_f32[(size_t) s * 2u * (size_t) K + (size_t) i]              = q4x_silu(g) * u;
+            }
+        }
+        // Build 3 grouped tiles covering all slots
+        std::vector<int32_t> h_cols  = {0, 3, 5, 1, 4, 2, 6, 7};
+        std::vector<int32_t> h_tiles = {0, 0, 3, 1, 3, 2, 2, 5, 3};
+        q4t::dev_buf<int32_t> d_cols(h_cols);
+        q4t::dev_buf<int32_t> d_tiles(h_tiles);
+        std::vector<float>    h_gu_packed((size_t) slots * (size_t) K, 0.0f);
+        std::memcpy(h_gu_packed.data(), h_gu_bf16.data(), h_gu_bf16.size() * sizeof(uint16_t));
+        q4t::dev_buf<float> d_gu_bf16(h_gu_packed);
+        q4t::dev_buf<float> d_act_f32(h_act_f32);
+        q4t::dev_buf<float> d_y_ref((size_t) slots * (size_t) N);
+        q4t::dev_buf<float> d_y_fused_f32((size_t) slots * (size_t) N);
+        q4t::dev_buf<float> d_y_fused_bf16((size_t) slots * (size_t) N);
+        const uint64_t      sc_n = 262144ull;
+        q4t::dev_buf<float> d_sc(std::vector<float>((size_t) sc_n, 0.0f));
+
+        q4_gpu_caps caps{};
+        caps.n_cu           = 80;
+        caps.warp           = Q4_WARP;
+        caps.smem_per_block = 49152;
+
+        q4a_mm a{};
+        a.w.type         = q4::T_FITQ;
+        a.w.n_in         = K;
+        a.w.n_out        = N;
+        a.w.experts      = d_ptrs.p;
+        a.w.fitq         = d_sd.p;
+        a.w.fitq_rot_in  = K;
+        a.w.fitq_rot_out = 128;
+        a.x              = d_act_f32.p;
+        a.ldx            = 2 * K;
+        a.y              = d_y_ref.p;
+        a.ldy            = N;
+        a.T              = slots;
+        a.cols           = d_cols.p;
+        a.tiles          = d_tiles.p;
+        a.n_tiles        = 3;
+        run_fitq_mm_dev(a, d_sc.p, sc_n, &caps, true);
+
+        a.x = d_gu_bf16.p;
+        a.y = d_y_fused_f32.p;
+#if defined(Q4_GPU_SYCL)
+        q4s_fitq_mm_fast_swiglu_bf16(q4t::queue(), a, d_sc.p, sc_n, &caps);
+#else
+        q4g_fitq_mm_fast_swiglu_bf16(nullptr, a, d_sc.p, sc_n, &caps);
+#endif
+        const std::vector<float> y_ref       = d_y_ref.download();
+        const std::vector<float> y_fused_f32 = d_y_fused_f32.download();
+        q4t::check_bits(ki == 0 ? "swiglu_bf16_rot512_vs_f32" : "swiglu_bf16_rot128_vs_f32", y_fused_f32.data(),
+                        y_ref.data(), y_ref.size());
+
+        a.epi = q4_epi_bf16;
+        a.y   = d_y_fused_bf16.p;
+#if defined(Q4_GPU_SYCL)
+        q4s_fitq_mm_fast_swiglu_bf16(q4t::queue(), a, d_sc.p, sc_n, &caps);
+#else
+        q4g_fitq_mm_fast_swiglu_bf16(nullptr, a, d_sc.p, sc_n, &caps);
+#endif
+        const std::vector<float> y_bf16_raw = d_y_fused_bf16.download();
+        std::vector<uint16_t>    y_bf16((size_t) slots * (size_t) N);
+        std::memcpy(y_bf16.data(), y_bf16_raw.data(), y_bf16.size() * sizeof(uint16_t));
+        int mism = 0;
+        for (size_t idx = 0; idx < y_ref.size(); ++idx) {
+            if (y_bf16[idx] != q4::fp32_to_bf16(y_ref[idx])) {
+                ++mism;
+            }
+        }
+        Q4T_CHECK(mism == 0, "q4_epi_bf16 matches fp32_to_bf16(y_ref) bit-for-bit");
     }
 }
 

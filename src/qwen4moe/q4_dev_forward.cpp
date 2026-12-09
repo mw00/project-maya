@@ -729,6 +729,7 @@ struct runner {
                          (e.down.type == q4::T_FITQ && e.down.experts != nullptr));
         const int32_t ntile = pf ? q4a_moe_tile_cap((int32_t) T, (int32_t) k_il, (int32_t) ne) : 0;
         int32_t       n_lane = 0;  // slots of this layer the host computes (q4_fwd_lane)
+        bool          pf_gu_bf16 = false;
         int32_t * const counts = f.dev_i32 + (int64_t) f.T_cap * (k0 + d.n_top_max + 1);
         int32_t * const tiles  = counts + ne;
         int32_t * const bucket = tiles + 3 * (int64_t) q4a_moe_tile_cap(f.T_cap, (int32_t) k0, (int32_t) ne);
@@ -748,7 +749,9 @@ struct runner {
             }
             f.ops->moe_scan(f.L, e);
             f.ops->moe_fill(f.L, e);
-            if (!q4_dev_moe_pf_up(*f.ops, f.L, e)) {
+            if (f.fast != 0 && q4_dev_moe_pf_up_bf16(*f.ops, f.L, e)) {
+                pf_gu_bf16 = true;
+            } else if (!q4_dev_moe_pf_up(*f.ops, f.L, e)) {
                 // the chunk's FFN rows, one per slot, in the experts' order (the buffer the down pass writes later)
                 q4a_fb g = fb0(q4fb_moe_x);
                 g.a      = B(B_CUR);
@@ -826,17 +829,6 @@ struct runner {
         f.fb->set_fast_class(q4fast_experts);
         f.fb->set_fast((f.fast & q4fast_experts) != 0);
         if (pf) {
-            q4a_mm a{};
-            a.w       = e.down;
-            a.x       = B(B_GU);
-            a.ldx     = (int32_t) (2 * nff);
-            a.y       = B(B_DOWN);
-            a.ldy     = (int32_t) d.E;
-            a.T       = (int32_t) (T * k_il);
-            a.cols    = bucket;
-            a.tiles   = tiles;
-            a.n_tiles = ntile;
-            f.ops->mm(f.L, a);
             q4a_fb c = fb0(q4fb_moe_comb);
             c.a      = B(B_DOWN);
             c.b      = B(B_SH);
@@ -846,7 +838,20 @@ struct runner {
             c.k_il   = (int32_t) k_il;
             c.wts    = f.dev_f32;
             c.lwt    = (int32_t) k0;
-            f.fb->fb(f.L, c);
+            if (!(f.fast != 0 && q4_dev_moe_pf_down_bf16(*f.ops, f.L, e, pf_gu_bf16, c))) {
+                q4a_mm a{};
+                a.w       = e.down;
+                a.x       = B(B_GU);
+                a.ldx     = (int32_t) (2 * nff);
+                a.y       = B(B_DOWN);
+                a.ldy     = (int32_t) d.E;
+                a.T       = (int32_t) (T * k_il);
+                a.cols    = bucket;
+                a.tiles   = tiles;
+                a.n_tiles = ntile;
+                f.ops->mm(f.L, a);
+                f.fb->fb(f.L, c);
+            }
         } else {
             if (n_lane > 0) {
                 lane_end(k0);

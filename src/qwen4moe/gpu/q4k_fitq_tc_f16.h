@@ -515,16 +515,24 @@ Q4_DEV void q4k_fitq_tc_f16_gemm_impl(const q4_item & it, unsigned char * lds, c
 
         if (fused_128) {
             const int32_t oc = out_col0 + t;
-            q4k_fitq_store_epi(a.mm, log_m0 + r_base + 0, oc, v0);
-            q4k_fitq_store_epi(a.mm, log_m0 + r_base + 1, oc, v1);
-            q4k_fitq_store_epi(a.mm, log_m0 + r_base + 2, oc, v2);
-            q4k_fitq_store_epi(a.mm, log_m0 + r_base + 3, oc, v3);
+            if (a.mm.epi == q4_epi_bf16) {
+                q4k_fitq_store_epi4_bf16(a.mm, log_m0 + r_base, oc, v0, v1, v2, v3);
+            } else {
+                q4k_fitq_store_epi(a.mm, log_m0 + r_base + 0, oc, v0);
+                q4k_fitq_store_epi(a.mm, log_m0 + r_base + 1, oc, v1);
+                q4k_fitq_store_epi(a.mm, log_m0 + r_base + 2, oc, v2);
+                q4k_fitq_store_epi(a.mm, log_m0 + r_base + 3, oc, v3);
+            }
         } else if (a.direct_out != 0) {
             const int32_t oc = out_col0 + t;
-            if (r_base + 0 < m_valid) q4k_fitq_store_epi(a.mm, log_m0 + r_base + 0, oc, v0);
-            if (r_base + 1 < m_valid) q4k_fitq_store_epi(a.mm, log_m0 + r_base + 1, oc, v1);
-            if (r_base + 2 < m_valid) q4k_fitq_store_epi(a.mm, log_m0 + r_base + 2, oc, v2);
-            if (r_base + 3 < m_valid) q4k_fitq_store_epi(a.mm, log_m0 + r_base + 3, oc, v3);
+            if (a.mm.epi == q4_epi_bf16 && r_base + 3 < m_valid) {
+                q4k_fitq_store_epi4_bf16(a.mm, log_m0 + r_base, oc, v0, v1, v2, v3);
+            } else {
+                if (r_base + 0 < m_valid) q4k_fitq_store_epi(a.mm, log_m0 + r_base + 0, oc, v0);
+                if (r_base + 1 < m_valid) q4k_fitq_store_epi(a.mm, log_m0 + r_base + 1, oc, v1);
+                if (r_base + 2 < m_valid) q4k_fitq_store_epi(a.mm, log_m0 + r_base + 2, oc, v2);
+                if (r_base + 3 < m_valid) q4k_fitq_store_epi(a.mm, log_m0 + r_base + 3, oc, v3);
+            }
         } else {
             float * dst = a.part_f32 + (int64_t) (col_base + t) * N + log_m0 + r_base;
             if (r_base + 0 < m_valid) dst[0] = v0;
@@ -1261,16 +1269,24 @@ Q4_DEV void q4k_fitq_tc_v70_bn64_impl(const q4_item & it, unsigned char * lds, c
 
         if (fused_128) {
             const int32_t oc = out_col0 + t;
-            q4k_fitq_store_epi(a.mm, log_m0 + r_base + 0, oc, v0);
-            q4k_fitq_store_epi(a.mm, log_m0 + r_base + 1, oc, v1);
-            q4k_fitq_store_epi(a.mm, log_m0 + r_base + 2, oc, v2);
-            q4k_fitq_store_epi(a.mm, log_m0 + r_base + 3, oc, v3);
+            if (a.mm.epi == q4_epi_bf16) {
+                q4k_fitq_store_epi4_bf16(a.mm, log_m0 + r_base, oc, v0, v1, v2, v3);
+            } else {
+                q4k_fitq_store_epi(a.mm, log_m0 + r_base + 0, oc, v0);
+                q4k_fitq_store_epi(a.mm, log_m0 + r_base + 1, oc, v1);
+                q4k_fitq_store_epi(a.mm, log_m0 + r_base + 2, oc, v2);
+                q4k_fitq_store_epi(a.mm, log_m0 + r_base + 3, oc, v3);
+            }
         } else if (a.direct_out != 0) {
             const int32_t oc = out_col0 + t;
-            if (r_base + 0 < m_valid) q4k_fitq_store_epi(a.mm, log_m0 + r_base + 0, oc, v0);
-            if (r_base + 1 < m_valid) q4k_fitq_store_epi(a.mm, log_m0 + r_base + 1, oc, v1);
-            if (r_base + 2 < m_valid) q4k_fitq_store_epi(a.mm, log_m0 + r_base + 2, oc, v2);
-            if (r_base + 3 < m_valid) q4k_fitq_store_epi(a.mm, log_m0 + r_base + 3, oc, v3);
+            if (a.mm.epi == q4_epi_bf16 && r_base + 3 < m_valid) {
+                q4k_fitq_store_epi4_bf16(a.mm, log_m0 + r_base, oc, v0, v1, v2, v3);
+            } else {
+                if (r_base + 0 < m_valid) q4k_fitq_store_epi(a.mm, log_m0 + r_base + 0, oc, v0);
+                if (r_base + 1 < m_valid) q4k_fitq_store_epi(a.mm, log_m0 + r_base + 1, oc, v1);
+                if (r_base + 2 < m_valid) q4k_fitq_store_epi(a.mm, log_m0 + r_base + 2, oc, v2);
+                if (r_base + 3 < m_valid) q4k_fitq_store_epi(a.mm, log_m0 + r_base + 3, oc, v3);
+            }
         } else {
             float * dst = a.part_f32 + (int64_t) (col_base + t) * N + log_m0 + r_base;
             if (r_base + 0 < m_valid) dst[0] = v0;

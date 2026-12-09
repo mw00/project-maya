@@ -29,6 +29,7 @@ class q4s_k_fitq_moe_swiglu;
 class q4s_k_fitq_moe_down_comb;
 class q4s_k_fitq_rot_a8;
 class q4s_k_fitq_rot_a8_sg512;
+class q4s_k_fitq_rot_a8_sg512_swiglu_bf16;
 class q4s_k_fitq_rot_a8_2048;
 class q4s_k_fitq_rot_a8_4096;
 class q4s_k_fitq_quant_row_a8;
@@ -178,19 +179,31 @@ void q4s_fitq_launch_rot_a8(sycl::queue & q, const q4a_fitq_rot_a8 & ra, int32_t
         constexpr int rows_per_wg = q4s_fitq_rot512_nt / Q4_SYCL_SG;
         const size_t  rgx         = (ra.mode == 2) ? gx : (size_t) ((n_rows + rows_per_wg - 1) / rows_per_wg);
         const size_t  rgy         = (ra.mode == 2) ? (size_t) (64 / rows_per_wg) : 1u;
-        q.submit([&](sycl::handler & h) {
-            h.parallel_for<q4s_k_fitq_rot_a8_sg512>(q4s_range(rgx, rgy, 1, q4s_fitq_rot512_nt),
-                                                    [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4s_fitq_rot512_nt) {
-                                                        q4s_fitq_rot_a8_sg512_body<q4s_fitq_rot512_nt>(q4_item(ndi), ra);
-                                                    });
-        });
+        if (ra.swiglu_bf16 != 0) {
+            q.submit([&](sycl::handler & h) {
+                h.parallel_for<q4s_k_fitq_rot_a8_sg512_swiglu_bf16>(
+                    q4s_range(rgx, rgy, 1, q4s_fitq_rot512_nt),
+                    [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4s_fitq_rot512_nt) {
+                        q4s_fitq_rot_a8_sg512_body<q4s_fitq_rot512_nt, true>(q4_item(ndi), ra);
+                    });
+            });
+        } else {
+            q.submit([&](sycl::handler & h) {
+                h.parallel_for<q4s_k_fitq_rot_a8_sg512>(
+                    q4s_range(rgx, rgy, 1, q4s_fitq_rot512_nt),
+                    [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4s_fitq_rot512_nt) {
+                        q4s_fitq_rot_a8_sg512_body<q4s_fitq_rot512_nt, false>(q4_item(ndi), ra);
+                    });
+            });
+        }
         return;
     }
     const size_t smem = (caps != nullptr && caps->smem_per_block > 0u)
                             ? caps->smem_per_block
                             : (size_t) q.get_device().get_info<sycl::info::device::local_mem_size>();
     if constexpr (Q4_SYCL_SG == 16) {
-        if (ra.K == 2048 && rot_in == 2048 && ra.xh == nullptr && smem >= q4s_fitq_rot2048_lds()) {
+        if (ra.swiglu_bf16 == 0 && ra.K == 2048 && rot_in == 2048 && ra.xh == nullptr &&
+            smem >= q4s_fitq_rot2048_lds()) {
             const size_t gy = (ra.mode == 2) ? 64u : 1u;
             q.submit([&](sycl::handler & h) {
                 q4s_lds_acc lds(q4s_lds_size(q4s_fitq_rot2048_lds()), h);
@@ -202,7 +215,8 @@ void q4s_fitq_launch_rot_a8(sycl::queue & q, const q4a_fitq_rot_a8 & ra, int32_t
             });
             return;
         }
-        if (ra.K == 4096 && rot_in == 4096 && ra.xh == nullptr && smem >= q4s_fitq_rot4096_lds()) {
+        if (ra.swiglu_bf16 == 0 && ra.K == 4096 && rot_in == 4096 && ra.xh == nullptr &&
+            smem >= q4s_fitq_rot4096_lds()) {
             const size_t gy = (ra.mode == 2) ? 64u : 1u;
             q.submit([&](sycl::handler & h) {
                 q4s_lds_acc lds(q4s_lds_size(q4s_fitq_rot4096_lds()), h);
@@ -362,7 +376,7 @@ void q4s_fitq_launch_fin(sycl::queue & q, const q4a_fitq_fin & fa, size_t gx, si
 }
 
 void q4s_fitq_mm_fast(sycl::queue & q, const q4a_mm & a, float * scratch, uint64_t scratch_floats,
-                      const q4_gpu_caps * caps) {
+                      const q4_gpu_caps * caps, bool swiglu_bf16 = false) {
     const int32_t K        = a.w.n_in;
     const int32_t N        = a.w.n_out;
     const int32_t rot_in   = a.w.fitq_rot_in > 1 ? a.w.fitq_rot_in : 1;
@@ -630,8 +644,9 @@ void q4s_fitq_mm_fast(sycl::queue & q, const q4a_mm & a, float * scratch, uint64
         ra.K       = K;
         ra.ldx     = a.ldx;
         ra.T       = bt;
-        ra.t0      = t0;
-        ra.mode    = 2;
+        ra.t0          = t0;
+        ra.mode        = 2;
+        ra.swiglu_bf16 = swiglu_bf16 ? 1 : 0;
         q4s_fitq_launch_rot_a8(q, ra, rot_in, tot_rows, (size_t) bt, xrot_tmp, caps);
 
         if (use_xmx) {
@@ -1042,6 +1057,12 @@ void q4s_fitq_moe_down_fast(sycl::queue & q, const q4a_moe & a, float * scratch,
 
 }  // namespace
 
+void q4s_fitq_mm_fast_swiglu_bf16(sycl::queue & q, const q4a_mm & a, float * scratch, uint64_t scratch_floats,
+                                  const q4_gpu_caps * caps) {
+    q4s_fitq_check_w(a.w, "q4s_fitq_mm_fast_swiglu_bf16");
+    q4s_fitq_mm_fast(q, a, scratch, scratch_floats, caps, true);
+}
+
 void q4s_fitq_mm(sycl::queue & q, const q4a_mm & a, float * scratch, uint64_t scratch_floats, const q4_gpu_caps * caps,
                  bool fast) {
     q4s_fitq_check_w(a.w, "q4s_fitq_mm");
@@ -1317,11 +1338,20 @@ void q4s_fitq_moe_down(sycl::queue & q, const q4a_moe & a, float * scratch, uint
 // Fast shared-input grouped MoE gate_up prefill: rotates the T unique tokens ONCE instead of T * k_il slots
 // (skipping q4fb_moe_x 8x copy and 7/8 of rot_a8; keeps xq L2-resident across all tiles via XMX shared_k0).
 bool q4s_fitq_moe_pf_up(sycl::queue & q, const q4a_moe & a, float * scratch, uint64_t scratch_floats,
-                        const q4_gpu_caps * caps, bool fast) {
+                        const q4_gpu_caps * caps, bool fast, bool bf16_out) {
     if (!fast || !q4a_moe_merged(a) || a.gate_up.type != q4::T_FITQ || a.gate_up.fitq == nullptr ||
         a.gate_up.fitq_shared_in == 0 || a.T <= 0 || a.k0 <= 0 || a.k0 != a.k_il || a.n_tiles <= 0 ||
         a.tiles == nullptr || a.bucket == nullptr) {
         return false;
+    }
+    if (bf16_out) {
+        const size_t smem = (caps != nullptr && caps->smem_per_block > 0u)
+                                ? caps->smem_per_block
+                                : (size_t) q.get_device().get_info<sycl::info::device::local_mem_size>();
+        if (a.down.type != q4::T_FITQ || a.down.fitq == nullptr || a.n_ff <= 0 || (a.n_ff & 15) != 0 ||
+            a.n_ff > q4k_fitq_a8_max_fused_k || q4k_fitq_rot_a8_lds(a.n_ff, q4k_fitq_nt) > smem) {
+            return false;
+        }
     }
     const q4_wdesc & w       = a.gate_up;
     const int32_t    K       = w.n_in;
@@ -1368,6 +1398,7 @@ bool q4s_fitq_moe_pf_up(sycl::queue & q, const q4a_moe & a, float * scratch, uin
     mm.y       = a.act;
     mm.ldy     = a.lda;
     mm.T       = a.T * a.k_il;
+    mm.epi     = bf16_out ? q4_epi_bf16 : q4_epi_none;
     mm.cols    = a.bucket;
     mm.tiles   = a.tiles;
     mm.n_tiles = a.n_tiles;
@@ -1387,6 +1418,16 @@ bool q4s_fitq_moe_pf_up(sycl::queue & q, const q4a_moe & a, float * scratch, uin
     return true;
 }
 
+bool q4s_fitq_moe_pf_down_can_bf16(sycl::queue & q, const q4a_moe & a, const q4_gpu_caps * caps) {
+    const int32_t N       = a.down.n_out;
+    const int32_t K       = a.down.n_in;
+    const int32_t rot_out = a.down.fitq_rot_out > 1 ? a.down.fitq_rot_out : 1;
+    if (a.down.type != q4::T_FITQ || a.down.fitq == nullptr || N <= 0 || K <= 0 || (N & 15) != 0 || (K & 15) != 0) {
+        return false;
+    }
+    return q4s_fitq_xmx_ready(q, caps) && (rot_out <= 1 || (rot_out == 128 && (N & 127) == 0));
+}
+
 void q4s_fitq_check(sycl::queue & q) {
     q4s_check_kernel<q4s_k_fitq_rot_in>(q, q4k_fitq_nt, "q4s_fitq_rot_in");
     q4s_check_kernel<q4s_k_fitq_fwht_stage>(q, q4k_fitq_nt, "q4s_fitq_fwht_stage");
@@ -1399,6 +1440,7 @@ void q4s_fitq_check(sycl::queue & q) {
     q4s_check_kernel<q4s_k_fitq_moe_down_comb>(q, q4k_fitq_nt, "q4s_fitq_moe_down_comb");
     q4s_check_kernel<q4s_k_fitq_rot_a8>(q, q4k_fitq_nt, "q4s_fitq_rot_a8");
     q4s_check_kernel<q4s_k_fitq_rot_a8_sg512>(q, q4s_fitq_rot512_nt, "q4s_fitq_rot_a8_sg512");
+    q4s_check_kernel<q4s_k_fitq_rot_a8_sg512_swiglu_bf16>(q, q4s_fitq_rot512_nt, "q4s_fitq_rot_a8_sg512_swiglu_bf16");
     if constexpr (Q4_SYCL_SG == 16) {
         q4s_check_kernel<q4s_k_fitq_rot_a8_2048>(q, q4s_fitq_rot2048_nt, "q4s_fitq_rot_a8_2048");
         q4s_check_kernel<q4s_k_fitq_rot_a8_4096>(q, q4s_fitq_rot4096_nt, "q4s_fitq_rot_a8_4096");
