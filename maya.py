@@ -1450,6 +1450,12 @@ def check_hip_pc(a, installed=False, text_only=True) -> dict:
     for g in found:
         say(f"    {gpu_label(g)} - " + ("can be used" if g in usable else "not supported by Maya's HIP build"))
     if not usable:
+        drm = [] if (WIN or found) else S.amd_drm_cards()
+        if drm:
+            seen = ", ".join(f"{c['name']} ({c['card']}, driver {c['driver'] or 'unknown'})" for c in drm)
+            fail(f"no AMD GPU found in KFD (/sys/class/kfd/kfd/topology/nodes), though /sys/class/drm lists {seen}",
+                 "Maya's Linux AMD path needs the amdgpu kernel driver with KFD enabled (CONFIG_HSA_AMD; in a "
+                 "container, expose /sys/class/kfd and /dev/kfd) - see docs/AMD_MAYA.md")
         fail("no supported AMD GPU found", "this port targets RX 7900 XT / XTX (gfx1100), RX 9070 / AI PRO R9700 "
              "(gfx1201), and Strix Halo / Gorgon Halo, Radeon 8050S / 8060S / 8065S (gfx1151); experimental, not "
              "validated: RX 6800 / 6900, Radeon PRO V620 / W6800 (gfx1030)")
@@ -2450,6 +2456,34 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
             select_build_backend("cpu")                 # (build-cpu/, the engine and no other target)
             return {"backend": "cpu", "gpus": []}
     if not found:
+        try:
+            amd = S.amd_gpus(installed_hip_info()) if WIN else S.amd_gpus()
+        except Exception:  # noqa: BLE001 - best-effort diagnostic only
+            amd = []
+        takes = HIP_ARCHS + HIP_ARCHS_UNVALIDATED + HIP_ARCHS_WAVE64
+        usable_amd = [g for g in amd if g["arch"] in takes]
+        if usable_amd:
+            seen = ", ".join(gpu_label(g) for g in usable_amd)
+            fail(f"no NVIDIA GPU found (nvidia-smi did not answer), but a supported AMD GPU is present: {seen}",
+                 f"run {ME} --backend hip --setup to use your AMD GPU (or install the NVIDIA driver if you have an NVIDIA card)")
+        if amd:
+            seen = ", ".join(gpu_label(g) for g in amd)
+            fail(f"no NVIDIA GPU found (nvidia-smi did not answer), and {seen} is not supported by Maya's HIP build",
+                 "supported AMD GPUs: RX 7900 XT / XTX (gfx1100), RX 9070 / AI PRO R9700 (gfx1201), Strix Halo / "
+                 "Gorgon Halo (gfx1151), experimental RX 6800 / 6900 / PRO V620 / W6800 (gfx1030) and Instinct / "
+                 "Vega 20 (gfx906/gfx908/gfx942/gfx950) - see docs/AMD_MAYA.md; if you have an NVIDIA GPU, install the "
+                 f"NVIDIA driver, restart, and run {ME} again")
+        try:
+            drm = [] if WIN else S.amd_drm_cards()
+        except Exception:  # noqa: BLE001 - best-effort diagnostic only
+            drm = []
+        if drm:
+            seen = ", ".join(f"{c['name']} ({c['card']}, driver {c['driver'] or 'unknown'})" for c in drm)
+            fail(f"no NVIDIA GPU found (nvidia-smi did not answer); found AMD GPU in /sys/class/drm ({seen}), but KFD "
+                 "(/sys/class/kfd/kfd/topology/nodes) has no GPU node",
+                 "Maya's Linux AMD path needs the amdgpu kernel driver with KFD enabled (CONFIG_HSA_AMD; in a "
+                 "container, expose /sys/class/kfd and /dev/kfd) - see docs/AMD_MAYA.md; if you have an NVIDIA GPU, "
+                 f"install the NVIDIA driver, restart, and run {ME} again")
         fail("no NVIDIA GPU found (nvidia-smi did not answer)",
              ("install the NVIDIA driver (https://www.nvidia.com/drivers)" if WIN else
               "install the NVIDIA driver (Ubuntu: sudo ubuntu-drivers install)") + f", restart, and run {ME} again")
@@ -14656,10 +14690,10 @@ def main() -> int:
     have = configs() if a.config is None else [a.config.resolve()]   # (--config: that one, no question)
     if a.backend:
         have = [p for p in have if read_json(p).get("backend", "cuda") == a.backend]
-    elif have:
+    elif have and read_json(have[0]).get("backend") != "cpu":
         a.backend = read_json(have[0]).get("backend") if read_json(have[0]).get("backend") in ("hip", "metal", "intel") else "cuda"
     else:
-        # nothing set up yet (START-MAYA.bat / ./maya.sh without --backend): Metal on a Mac with Apple Silicon, HIP on
+        # nothing set up yet (or only a CPU-only Qwen4 config): Metal on a Mac with Apple Silicon, HIP on
         # a PC with a supported AMD GPU and no NVIDIA one (e.g. Strix Halo)
         a.backend = first_run_backend()
     setting_up = a.setup or a.check or a.gguf_dir or a.model or a.model_dir or a.rebuild or a.repack or \
