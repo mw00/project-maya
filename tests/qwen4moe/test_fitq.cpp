@@ -984,6 +984,161 @@ void test_cpu_kernels() {
     }
 }
 
+// Exhaustive cross-ISA bit-identity check: every vector path vs generic scalar reference across every code
+// (t2..t6 and plain8), random + boundary tiles, odd shapes, verify-window batch sizes (1..17), and all rotation
+// and layout adapter settings (rot_in, rot_out, rows_map, in_perm).
+void test_cpu_fitq_exhaustive_parity() {
+    const auto lanes = q4::cpu::available_lanes();
+    const q4::cpu::lane * gen = q4::cpu::lane_for(q4::cpu::isa::generic);
+    CHECK(gen != nullptr);
+
+    rng32 rng(0x517CC1B7u);
+
+    // 1. Strip-level parity across odd K multiples of 16, batch sizes 1..17, and boundary + random tile patterns.
+    const int64_t ks[]  = {16, 32, 48, 80, 112, 240, 528};
+    const int64_t nts[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 16, 17};
+    for (int8_t code = q4::FITQ_PLAIN8; code < q4::FITQ_N_CODES; ++code) {
+        for (int64_t K : ks) {
+            const size_t nbytes = (code == q4::FITQ_PLAIN8)
+                                      ? (size_t) (16 * K)
+                                      : (size_t) ((K / 16) * q4::fitq_code_spec(code)->W * 4);
+            std::vector<uint8_t> strip(nbytes);
+            for (int pat = 0; pat < 3; ++pat) {
+                if (pat == 0) {
+                    std::fill(strip.begin(), strip.end(), (uint8_t) 0x00u);
+                } else if (pat == 1) {
+                    std::fill(strip.begin(), strip.end(), (uint8_t) 0xFFu);
+                } else {
+                    for (size_t i = 0; i < nbytes; ++i) {
+                        strip[i] = (uint8_t) (rng.next() & 0xFFu);
+                    }
+                }
+                for (int64_t nt : nts) {
+                    if (pat < 2 && (K > 80 || (nt != 1 && nt != 8 && nt != 9))) continue;
+                    if (K > 240 && nt > 9) continue;
+                    std::vector<int8_t>  aq((size_t) (nt * K));
+                    std::vector<int32_t> xs((size_t) nt, 0);
+                    for (int64_t t = 0; t < nt; ++t) {
+                        int32_t s = 0;
+                        for (int64_t c = 0; c < K; ++c) {
+                            int8_t v = 0;
+                            if (pat == 1 && (t & 1) == 0) {
+                                v = (c & 1) ? 127 : -127;
+                            } else if (pat == 1) {
+                                v = 127;
+                            } else {
+                                v = (int8_t) ((int32_t) (rng.next() % 255u) - 127);
+                            }
+                            aq[(size_t) (t * K + c)] = v;
+                            s += (int32_t) v;
+                        }
+                        xs[(size_t) t] = s;
+                    }
+                    std::vector<int32_t> ref_acc((size_t) (nt * 16));
+                    q4::cpu::fitq_strip(*gen, code, strip.data(), K, aq.data(), xs.data(), nt, ref_acc.data());
+                    for (const q4::cpu::lane * ln : lanes) {
+                        if (ln == gen) continue;
+                        std::vector<int32_t> got_acc((size_t) (nt * 16));
+                        q4::cpu::fitq_strip(*ln, code, strip.data(), K, aq.data(), xs.data(), nt, got_acc.data());
+                        CHECK(got_acc == ref_acc);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Matrix-level parity across all rotation settings (rot_in, rot_out), odd shapes, rows_map, and in_perm.
+    struct rot_case {
+        int64_t N;
+        int64_t K;
+        int32_t rot_in;
+        int32_t rot_out;
+        int64_t T;
+        bool    use_rows_map;
+        bool    use_in_perm;
+    };
+    const rot_case cases[] = {
+        { 48,   80,    1,   1, 5, false, false},
+        { 48,   80,   16,   1, 8, false, false},
+        { 48,   80,   16,  16, 9, true,  true },
+        { 96,  112,   16,  32, 7, true,  false},
+        { 64,  128,   32,  16, 8, false, true },
+        {128,  256,   64,  64, 5, true,  true },
+        {128,  256,  128,   1, 8, false, false},
+        {256,  512,  256, 128, 9, true,  false},
+        {128, 2048, 2048, 128, 8, false, true },
+    };
+
+    q4::thread_pool pool(4);
+    for (const rot_case & rc : cases) {
+        std::vector<uint32_t> sin((size_t) std::max<int64_t>(1, (rc.K + 31) / 32));
+        std::vector<uint32_t> sout((size_t) std::max<int64_t>(1, (rc.N + 31) / 32));
+        for (auto & v : sin) v = rng.next();
+        for (auto & v : sout) v = rng.next();
+        std::vector<uint16_t> srow((size_t) rc.N);
+        for (int64_t r = 0; r < rc.N; ++r) {
+            srow[(size_t) r] = q4::fp32_to_fp16(rng.next_f32(0.05f, 0.5f));
+        }
+        std::vector<float> x((size_t) (rc.T * rc.K));
+        for (float & v : x) v = rng.next_f32(-1.5f, 1.5f);
+
+        const int32_t rb = std::max<int32_t>(rc.rot_out, 16);
+        std::vector<int32_t> rmap((size_t) (rc.N / rb));
+        for (size_t i = 0; i < rmap.size(); ++i) rmap[i] = (int32_t) (rmap.size() - 1 - i);
+        std::vector<int32_t> iperm((size_t) rc.K);
+        for (int64_t i = 0; i < rc.K; ++i) iperm[(size_t) i] = (int32_t) ((i * 7 + 3) % rc.K);
+
+        for (int8_t code = q4::FITQ_PLAIN8; code < q4::FITQ_N_CODES; ++code) {
+            q4::fitq_matrix_desc md;
+            md.code      = code;
+            md.rot_in    = rc.rot_in;
+            md.rot_out   = rc.rot_out;
+            md.n_in      = rc.K;
+            md.n_out     = rc.N;
+            md.raw_n_out = rc.N;
+            md.unit      = (code == q4::FITQ_PLAIN8) ? 1.0f : 0.0625f;
+            md.centre256 = (code == q4::FITQ_PLAIN8) ? 32768 : q4::fitq_code_spec(code)->centre256;
+            md.s_row     = srow.data();
+            md.in_signs  = rc.rot_in > 1 ? sin.data() : nullptr;
+            md.out_signs = rc.rot_out > 1 ? sout.data() : nullptr;
+            md.rows_map  = rc.use_rows_map ? rmap.data() : nullptr;
+            md.row_block = rc.use_rows_map ? rb : 0;
+            md.in_perm   = rc.use_in_perm ? iperm.data() : nullptr;
+
+            std::vector<uint8_t> raw;
+            if (code == q4::FITQ_PLAIN8) {
+                raw.resize((size_t) (rc.N * rc.K));
+                for (auto & b : raw) b = (uint8_t) (rng.next() & 0xFFu);
+            } else {
+                const size_t nw = (size_t) ((rc.N / 16) * (rc.K / 16) * q4::fitq_code_spec(code)->W);
+                raw.resize(nw * 4);
+                for (size_t i = 0; i < nw; ++i) {
+                    const uint32_t w = rng.next();
+                    std::memcpy(raw.data() + 4 * i, &w, 4);
+                }
+            }
+            md.streams       = raw.data();
+            md.streams_bytes = raw.size();
+
+            std::vector<float> y_gen((size_t) (rc.T * rc.N));
+            q4::cpu::fitq_matmul(*gen, &pool, md, x.data(), rc.K, rc.T, y_gen.data(), rc.N);
+
+            for (const q4::cpu::lane * ln : lanes) {
+                if (ln == gen) continue;
+                std::vector<float> y_ln((size_t) (rc.T * rc.N));
+                q4::cpu::fitq_matmul(*ln, &pool, md, x.data(), rc.K, rc.T, y_ln.data(), rc.N);
+                CHECK(std::memcmp(y_ln.data(), y_gen.data(), y_gen.size() * sizeof(float)) == 0);
+
+                // Single-token decode must match the corresponding row of the batched call bit for bit.
+                const int64_t pick = rc.T - 1;
+                std::vector<float> y_one((size_t) rc.N);
+                q4::cpu::fitq_matmul(*ln, &pool, md, x.data() + pick * rc.K, rc.K, 1, y_one.data(), rc.N);
+                CHECK(std::memcmp(y_one.data(), y_gen.data() + pick * rc.N, (size_t) rc.N * sizeof(float)) == 0);
+            }
+        }
+    }
+}
+
 // ===============================================================================================================
 // T5: Sharded FITQ PLE table & q4_ple_cache
 
@@ -1410,6 +1565,7 @@ int main() {
         test_hadamard_and_orig_basis();
         test_container_conformance(tmp);
         test_cpu_kernels();
+        test_cpu_fitq_exhaustive_parity();
         test_ple_table_and_cache();
         test_synthetic_qwen4_fitq_model(tmp);
     } catch (const std::exception & e) {
