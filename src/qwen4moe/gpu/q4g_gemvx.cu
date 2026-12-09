@@ -300,6 +300,8 @@ void q4g_gemv_exact(q4g_stream_t s, const q4a_mm & a, int force_g, int force_nck
             return;
         }
     }
+#else
+    (void) tiled_decode;
 #endif
     // A verify column uses the same Q6_K reduction as one ordinary decode.
     if (force_g == 0 && force_nck == 0 && a.w.type == q4::T_Q6_K && a.T >= 1 && a.T <= 8 && a.w.n_in <= 8192 &&
