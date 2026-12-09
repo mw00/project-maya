@@ -325,7 +325,30 @@ void test_caps() {
         const q4_gpu_caps c = q4_gpu_caps_finalize(base);
         CHECK(c.n_cu == 80 && c.hw_n_cu == 80 && !c.n_cu_overridden());
         CHECK(c.cc == 70 && c.cc_major == 7 && c.cc_minor == 0 && !c.has_sm80_mma);
-        CHECK(c.scale_mode == q4_gpu_scale_mode::off && !c.scale_enabled && c.scale_n_cu() == 0 && !c.high_cu());
+        // unset: auto, which keeps the fixed sizes at 80 units or below
+        CHECK(c.scale_mode == q4_gpu_scale_mode::auto_mode && !c.scale_enabled && c.scale_n_cu() == 0 && !c.high_cu());
+
+        // unset: auto, adaptive sizing from 81 units up
+        q4_gpu_caps big{};
+        big.n_cu = 81;
+        big.cc   = 86;
+        const q4_gpu_caps r81 = q4_gpu_caps_finalize(big);
+        CHECK(r81.scale_mode == q4_gpu_scale_mode::auto_mode && r81.scale_enabled && r81.scale_n_cu() == 81 &&
+              r81.high_cu());
+    }
+    {
+        // empty reads as unset; off, 0 and any unknown value select the fixed sizes on every card
+        q4_gpu_caps big{};
+        big.n_cu = 170;
+        big.cc   = 120;
+        setenv("MAYA_Q4_GPU_SCALE", "", 1);
+        const q4_gpu_caps r_empty = q4_gpu_caps_finalize(big);
+        CHECK(r_empty.scale_mode == q4_gpu_scale_mode::auto_mode && r_empty.scale_enabled);
+        for (const char * v : {"off", "0", "no", "AUTO"}) {
+            setenv("MAYA_Q4_GPU_SCALE", v, 1);
+            const q4_gpu_caps r = q4_gpu_caps_finalize(big);
+            CHECK(r.scale_mode == q4_gpu_scale_mode::off && !r.scale_enabled && r.scale_n_cu() == 0 && !r.high_cu());
+        }
     }
     setenv("MAYA_Q4_GPU_SCALE", "auto", 1);
     {
