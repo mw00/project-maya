@@ -6786,7 +6786,9 @@ static bool mv_inputs_ok(const MvJob* jobs, int n, const char* who) {
         const bool fl = j.type == kTypeF32 || j.type == kTypeBF16;
         if (j.type == exl3::kTypeEXL3 ? j.xf != nullptr || j.xq != nullptr : fl ? j.xf != nullptr : j.xq != nullptr)
             continue;
-        std::fprintf(stderr, "glm_fast %s: a type %d job without its %s activations\n", who, j.type,
+        std::fprintf(stderr, "glm_fast %s: job %d of %d (type %d, %d x %d, w %p, xq %p, xf %p) without its %s "
+                             "activations\n",
+                     who, i, n, j.type, j.n_in, j.n_out, j.w, (const void*) j.xq, (const void*) j.xf,
                      fl ? "float" : "q8_1");
         return false;
     }

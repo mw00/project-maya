@@ -8322,15 +8322,63 @@ bool Glm5Model::fast_mtp(int64_t p, int32_t next_tok, std::string& err, int step
         n_rows = F->mtp_dv + F->mtp_dx;
         n_jobs = F->mtp_dx > 0 ? 2 : 1;
     }
+    // MAYA_GLM_MTP_HEAD_SPLIT (A/B): the tail of the sub-vocabulary's sweep onto the pick helper (its hi half covers
+    // the tail - no upload); the helper's slice lands back in this logits row, so the one argmax below is the
+    // unsplit sweep's pick bit for bit.  Any miss: the unsplit sweep, as before
+    static const bool hs_on = [] {
+        const char* v = getenv("MAYA_GLM_MTP_HEAD_SPLIT");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    const bool hs = hs_on && sub && mtp_head_split(&o[0], s);
     if (!gf::mv(o, n_jobs, s)) {
         err = "glm mtp: the head";
         return false;
     }
+    if (hs) mtp_head_split_join(s);
     if (mtp_sample_ != nullptr && F->spec_q != nullptr && step == 0 && !sub)   // speculative sampling (decode_spec)
         maya::kernels::sample_draft(F->mtp_logits, 1, (int) g.n_vocab, *mtp_sample_,
                                       (maya::kernels::SpecList*) F->spec_q, F->mtp_tok, s);
     else
         gf::argmax(F->mtp_logits, n_rows, F->mtp_tok + step, s, sub ? F->mtp_dx_ids : nullptr, F->mtp_dv);
+    // MAYA_GLM_MTP_HEAD_SPLIT_CHECK=1 (debug, slower - a stop a step): the unsplit sweep too, the picks compared
+    static const bool hs_chk = getenv("MAYA_GLM_MTP_HEAD_SPLIT_CHECK") != nullptr;
+    if (hs && hs_chk) {
+        if (mtp_chk_lg_ == nullptr &&
+            (cudaMalloc(&mtp_chk_tok_, sizeof(int)) != cudaSuccess ||
+             cudaHostAlloc((void**) &mtp_chk_h_, 2 * sizeof(int), cudaHostAllocDefault) != cudaSuccess ||
+             cudaMalloc(&mtp_chk_lg_, (size_t) (F->mtp_dv + F->mtp_dx) * sizeof(float)) != cudaSuccess)) {
+            cudaGetLastError();
+            mtp_chk_lg_ = nullptr;   // (the CHECK off this boot: a partial allocation leaves nothing to use)
+            mtp_chk_tok_ = nullptr;
+            mtp_chk_h_ = nullptr;
+        } else {
+            gf::MvJob c[2];
+            c[0] = {ow.q, F->head_xq, F->head_x, mtp_chk_lg_, nullptr, 1.0f, ow.type, E, F->mtp_dv};
+            if (ow.type == 0) c[0].w = ow.f32;
+            int cn = 1;
+            if (F->mtp_dx > 0) {
+                c[1] = c[0];
+                c[1].w = F->mtp_dx_w;
+                c[1].y = mtp_chk_lg_ + F->mtp_dv;
+                c[1].n_out = F->mtp_dx;
+                cn = 2;
+            }
+            gf::mv(c, cn, s);
+            gf::argmax(mtp_chk_lg_, n_rows, mtp_chk_tok_, s, sub ? F->mtp_dx_ids : nullptr, F->mtp_dv);
+            cudaMemcpyAsync(mtp_chk_h_, F->mtp_tok + step, sizeof(int), cudaMemcpyDeviceToHost, s);
+            cudaMemcpyAsync(mtp_chk_h_ + 1, mtp_chk_tok_, sizeof(int), cudaMemcpyDeviceToHost, s);
+            cudaStreamSynchronize(s);
+            static std::atomic<long> n_cmp{0}, n_diff{0};
+            ++n_cmp;
+            if (mtp_chk_h_[0] != mtp_chk_h_[1]) {
+                ++n_diff;
+                std::fprintf(stderr, "glm mtp head split check: step %d picks %d against the unsplit %d\n", step,
+                             mtp_chk_h_[0], mtp_chk_h_[1]);
+            } else if (n_cmp.load() == 1) {
+                std::fprintf(stderr, "glm mtp head split check: on (a stop a step, debug)\n");
+            }
+        }
+    }
     if (read_back) {
         cudaMemcpyAsync(F->mtp_tok_h + step, F->mtp_tok + step, sizeof(int), cudaMemcpyDeviceToHost, s);
         cudaEventRecord(F->ev_mtp, s);

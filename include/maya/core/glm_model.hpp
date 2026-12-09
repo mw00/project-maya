@@ -374,6 +374,7 @@ public:
     float* hh_x_ = nullptr;            // (the helper) kPipeSlots head inputs (n_embd), their logits (n_vocab - c0)
     float* hh_lg_ = nullptr;
     int* hh_pair_ = nullptr;           // ... and their argmax pairs (argmax_pair)
+    uint8_t* hh_xq_ = nullptr;         // (the helper) the slots' staged q8_1 - a NATIVE half's rows need them (mv's rule)
     cudaStream_t hh_s_ = nullptr;      // ... the stream they run on (the highest priority)
     cudaEvent_t hh_ev_[64] = {};       // ... a slot's result out (pair or logits copied to the host)
     float* hd_x_ = nullptr;            // (the helper) a draft's head rows (kWinMax x n_embd), their logits (n_vocab - c0)
@@ -385,13 +386,28 @@ public:
     float* slot_bounce_ = nullptr;     // AMD: slot_bounce()'s, pinned once
     bool slot_bounce_tried_ = false;
     float* ht_x_h_ = nullptr;          // (the last part) pinned: the slots' head inputs, the helper's logits, pairs
+    uint8_t* ht_xq_h_ = nullptr;       // ... their q8_1 activations out to the helper (a native half's own input)
     float* ht_lg_h_ = nullptr;
     int* ht_pair_h_ = nullptr;
     int* ht_pair_d_ = nullptr;         // ... on the device: [slot][2] own pair, [slot][2] the helper's
     cudaEvent_t ht_ev_[64] = {};       // ... a slot's head input out to the host
+    // MAYA_GLM_MTP_HEAD_SPLIT: the draft sweep's share on the helper - its staged q8_1 activation (dflash's hd_x_ /
+    // hd_lg_ / hd_s_ above ride again: idle on an MTP recipe), the go / done events, and the pinned hop for the
+    // unpeered case; the CHECK's unsplit row and its two picks compared on the host
+    float* hd_xq_ = nullptr;
+    uint8_t* hd_hop_h_ = nullptr;
+    bool hd_pin_ = false;
+    cudaEvent_t hd_ev_in_ = nullptr, hd_ev_out_ = nullptr;
+    float* mtp_chk_lg_ = nullptr;
+    int* mtp_chk_tok_ = nullptr, * mtp_chk_h_ = nullptr;   // (pinned: the picks)
     bool head_split_ready() const { return head_helper_ != nullptr && ht_x_h_ != nullptr && ht_pair_d_ != nullptr; }
     bool head_split_link(Glm5Model* helper, std::string& err);   // (the last part, after the load) the helper's buffers
     bool win_head_split(int t, int sl, const float* hx, float* lg, std::string& err);
+    /// MAYA_GLM_MTP_HEAD_SPLIT: the draft sweep's tail onto the pick helper - fast_mtp's first head job (void*: an
+    /// MvJob) with its n_out taken down to this part's share [0, c0) on success; false: untouched, the unsplit sweep.
+    /// The join (same header's mtp_head_split_join) puts the helper's slice back before the pick
+    bool mtp_head_split(void* o0, cudaStream_t s);
+    void mtp_head_split_join(cudaStream_t s);
     std::vector<int> split_devs_;                          // ... and the CUDA devices of all of them, part by part
     std::unique_ptr<Glm5Model> split_next_;
     // TENSOR PARALLEL (MAYA_GLM_TP=N, src/core/glm_tp.cu): this instance is member `rank` of n; it holds every layer

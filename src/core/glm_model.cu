@@ -705,6 +705,8 @@ Glm5Model::~Glm5Model() {
     if (d_tok_) cudaFree(d_tok_);
     // the head split's own (the helper's rows live in w_arena_)
     if (hh_s_) cudaStreamDestroy(hh_s_);
+    if (hh_xq_) cudaFree(hh_xq_);
+    hh_xq_ = nullptr;
     for (cudaEvent_t& e : hh_ev_)
         if (e) cudaEventDestroy(e), e = nullptr;
     for (cudaEvent_t& e : ht_ev_)
@@ -712,10 +714,12 @@ Glm5Model::~Glm5Model() {
     if (slot_bounce_) (void) cudaFreeHost(slot_bounce_);
     slot_bounce_ = nullptr;
     if (ht_x_h_) cudaFreeHost(ht_x_h_);
+    if (ht_xq_h_) cudaFreeHost(ht_xq_h_);
     if (ht_lg_h_) cudaFreeHost(ht_lg_h_);
     if (ht_pair_h_) cudaFreeHost(ht_pair_h_);
     if (ht_pair_d_) cudaFree(ht_pair_d_);
     hh_s_ = nullptr;
+    ht_xq_h_ = nullptr;
     ht_x_h_ = ht_lg_h_ = nullptr;
     ht_pair_h_ = ht_pair_d_ = nullptr;
     head_helper_ = nullptr;
@@ -1247,11 +1251,15 @@ void Glm5Model::pick_tokens(const float* logits, int T, const maya::kernels::Sam
 
 // the last part's side of the head split: the helper and the pinned rows a pick crosses with
 bool Glm5Model::head_split_link(Glm5Model* helper, std::string& err) {
-    if (helper == nullptr || !helper->head_half_ || helper->hh_s_ == nullptr || !exl3_) return true;
+    if (helper == nullptr || !helper->head_half_ || helper->hh_s_ == nullptr) return true;
     namespace x3 = maya::kernels::exl3;
     cudaSetDevice(dev_);
     const size_t E = (size_t) g_.n_embd, nc = (size_t) (g_.n_vocab - helper->head_c0_);
+    // the slots' q8_1 activations too: a NATIVE half's rows take them (mv's rule - a quantized type's job without
+    // its q8_1 is refused; EXL3's rows take the floats alone, this split's original shape)
+    const size_t xq_b = E / 32 * 36;
     if (cudaHostAlloc((void**) &ht_x_h_, kPipeSlots * E * sizeof(float), cudaHostAllocPortable) != cudaSuccess ||
+        cudaHostAlloc((void**) &ht_xq_h_, kPipeSlots * xq_b, cudaHostAllocPortable) != cudaSuccess ||
         cudaHostAlloc((void**) &ht_lg_h_, kPipeSlots * nc * sizeof(float), cudaHostAllocPortable) != cudaSuccess ||
         cudaHostAlloc((void**) &ht_pair_h_, kPipeSlots * 2 * sizeof(int), cudaHostAllocPortable) != cudaSuccess ||
         cudaMalloc((void**) &ht_pair_d_, kPipeSlots * 4 * sizeof(int)) != cudaSuccess) {
@@ -1259,7 +1267,30 @@ bool Glm5Model::head_split_link(Glm5Model* helper, std::string& err) {
         err = "glm split: the head split's rows did not allocate";
         return false;
     }
+    cudaSetDevice(helper->dev_);
+    const bool staged = cudaMalloc((void**) &helper->hh_xq_, kPipeSlots * xq_b) == cudaSuccess;
+    cudaGetLastError();
+    cudaSetDevice(dev_);
     for (int i = 0; i < kPipeSlots; ++i) cudaEventCreateWithFlags(&ht_ev_[i], cudaEventDisableTiming);
+    if (!staged) return true;   // (the helper up but unstaged: every pick takes the whole-head fallback)
+    if (!exl3_) {
+        // a native head: the halves are ranges of the same raw block-rows - this part's own [0, c0) a view of its
+        // whole head (no copy), the helper's [c0, V) its uploaded half (MAYA_GLM_HEAD_SPLIT_CHECK compares the
+        // joined pick with the whole row's at every pick)
+        const WSlot& ow = ws_map_.at("output.weight");
+        const auto ih = helper->ws_map_.find("output.weight.hi");
+        if (ih == helper->ws_map_.end()) {
+            std::fprintf(stderr, "glm split: no head split - CUDA%d loaded no head half\n", helper->dev_);
+            return true;
+        }
+        const maya::core::WSlot lo{nullptr, ow.type, ow.q, ow.n_in, helper->head_c0_};
+        ws_map_["output.weight.lo"] = lo;
+        head_helper_ = helper;
+        head_c0_ = helper->head_c0_;
+        std::fprintf(stderr, "glm split: the head's rows [0, %d) on CUDA%d, [%d, %d) on CUDA%d at once (a pipelined "
+                             "window's pick)\n", head_c0_, dev_, head_c0_, (int) g_.n_vocab, helper->dev_);
+        return true;
+    }
     // the halves' logits are the whole row's bit for bit only while mv takes each in one piece of the inputs, as it
     // takes the whole matrix (every column's sum then the same): checked on both devices, else no split
     const auto it = exl3_mats_.find("output.weight");
@@ -1293,16 +1324,23 @@ bool Glm5Model::load_pack_split(const std::string& pack_dir, int64_t max_ctx, co
     }
     std::string where;
     // the head split's helper (head_half_): of the parts between the first and the last, the one of the fewest
-    // layers, the later on a tie (nearer the last part); 3+ parts with the DFlash drafter only (the pipelined window
-    // is the split's one user - without it the copy would only cost the helper its expert slots)
+    // layers, the later on a tie (nearer the last part).  An explicit MAYA_GLM_HEAD_SPLIT asks for it with or without
+    // the DFlash drafter - the native packs' own opt-in, whose helper pays its expert pool for the head's half either
+    // way; the DEFAULT-ON EXL3 split still needs the drafter (without the pipelined window the copy would only cost
+    // the helper its expert slots)
     int helper = -1;
     {
         const char* hs = getenv("MAYA_GLM_HEAD_SPLIT");
-        if (n >= 3 && !dflash_path_.empty() && (hs == nullptr || std::atoi(hs) != 0))
+        const bool want = hs != nullptr ? std::atoi(hs) != 0 : !dflash_path_.empty();
+        if (n >= 3 && want)
             for (int i = 1; i + 1 < n; ++i) {
                 const int cnt = bounds[(size_t) i] - bounds[(size_t) i - 1];
                 if (helper < 0 || cnt <= bounds[(size_t) helper] - bounds[(size_t) helper - 1]) helper = i;
             }
+        // (an explicit ask that cannot be honored says so - the boot log then proves which arm ran)
+        if (helper < 0 && hs != nullptr && std::atoi(hs) != 0)
+            std::fprintf(stderr, "glm split: no head split - MAYA_GLM_HEAD_SPLIT set, but %d part%s leaves no helper "
+                                 "between the first and the last\n", n, n == 1 ? "" : "s");
     }
     // MAYA_GLM_PARALLEL_LOAD=0: sequential. Parts stay unlinked until loaded (load_pack's reset() walks split_next_)
     const char* pl = getenv("MAYA_GLM_PARALLEL_LOAD");
@@ -3416,8 +3454,49 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
     }
     // the head split's helper: its copy of the head's columns [head_c0_, n_vocab), then the rows its picks use
     const auto al = [](uint64_t b) { return (b + 255u) & ~(uint64_t) 255u; };
-    if (head_half_ && (!exl3_ || xt.mats.count("output.weight") == 0)) head_half_ = false;
-    if (head_half_) {
+    if (head_half_ && !exl3_) {
+        // a native pack's head split (opt-in: MAYA_GLM_HEAD_SPLIT set, where EXL3's is on by default): the head must
+        // be a raw MMVQ-served quant (its vocab rows are whole, unmodified GGUF block-rows, so the helper takes rows
+        // [c0, V) straight out of the shard); a dequantized or cut head: no split, the last part's pick reads the
+        // whole head, as before.  An explicit ask that cannot be honored says so - the boot log then proves which arm
+        const char* hs_env = getenv("MAYA_GLM_HEAD_SPLIT");
+        const maya::TensorInfo* hm = find_tensor("output.weight");
+        maya::TensorInfo htc;
+        TpCut hcut{};
+        if (hm != nullptr) hcut = tp_shape("output.weight", hm, htc), hm = &htc;
+        if (hs_env == nullptr || std::atoi(hs_env) == 0 || hm == nullptr || dequant_at_load("output.weight") ||
+            hcut.mode != 0 || !maya::kernels::native_mmvq_supported((int) hm->type) || hm->shape.size() != 2 ||
+            hm->shape[0] != (uint64_t) g_.n_embd || hm->shape[1] < 256) {
+            if (hs_env != nullptr && std::atoi(hs_env) != 0) {
+                std::string why = "absent from the shards";
+                if (hm != nullptr) {
+                    why = dequant_at_load("output.weight") ? "dequantized at load"
+                          : hcut.mode != 0             ? "cut by tensor parallel"
+                          : !maya::kernels::native_mmvq_supported((int) hm->type) ? "not an MMVQ-served quant"
+                          : hm->shape.size() != 2 || hm->shape[0] != (uint64_t) g_.n_embd || hm->shape[1] < 256
+                              ? "not the canonical raw 4096-wide head"
+                              : "?";
+                    why += " (type " + std::to_string((int) hm->type) + ")";
+                }
+                std::fprintf(stderr, "glm split: no head split - MAYA_GLM_HEAD_SPLIT set, the head is %s\n",
+                             why.c_str());
+            }
+            head_half_ = false;
+        } else {
+            head_c0_ = (int) (hm->shape[1] / 2 / 128 * 128);
+            const uint64_t nc = (uint64_t) hm->shape[1] - head_c0_;
+            const uint64_t row_b =
+                maya::kernels::native_mmvq_weight_bytes((int) hm->type, (int) hm->shape[0], 1);
+            bytes += al(row_b * nc) + al((uint64_t) kPipeSlots * g_.n_embd * 4) + al((uint64_t) kPipeSlots * nc * 4) +
+                     al(kPipeSlots * 8) +
+                     // a draft's head rows (GlmDflash::split_head)
+                     al((uint64_t) kWinMax * g_.n_embd * 4) + al((uint64_t) kWinMax * nc * 4) + al(kHdCandBytes) +
+                     al(4);
+        }
+    }
+    // (EXL3 without its head in the table: no split; the native block above took care of its own bail)
+    if (head_half_ && exl3_ && xt.mats.count("output.weight") == 0) head_half_ = false;
+    if (head_half_ && exl3_) {
         const Exl3Table::Mat& hm = xt.mats.at("output.weight");
         head_c0_ = hm.n / 2 / 128 * 128;
         const uint64_t nc = (uint64_t) (hm.n - head_c0_);
@@ -3633,7 +3712,7 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
         ws_map_[r.name] = maya::core::WSlot{(const float*) ((uint8_t*) w_arena_ + at), 0, nullptr, 0, 0};
         at += (n_up * 4 + 255u) & ~(uint64_t) 255u;
     }
-    if (head_half_) {
+    if (head_half_ && exl3_) {
         // the helper's half of the head: per 16-row slice the tiles of columns [c0, n) (a 2-D copy out of the
         // safetensors mapping), the input scales whole, the output scales from c0; then its rows
         const Exl3Table::Mat& m = xt.mats.at("output.weight");
@@ -3693,6 +3772,50 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
         for (int i = 0; i < kPipeSlots; ++i) cudaEventCreateWithFlags(&hh_ev_[i], cudaEventDisableTiming);
         std::fprintf(stderr, "glm pack: CUDA%d holds the head's columns [%d, %d) (%.0f MB): a pipelined window's pick "
                              "reads both halves at once\n", dev_, c0, m.n, (double) (run_b * (m.k / 16)) / 1048576.0);
+    }
+    if (head_half_ && !exl3_) {
+        // the helper's half of a native head: the GGUF's whole block-rows [c0, V) straight from the shard (the vocab
+        // rows are unmodified row-major blocks), then its pick rows - the EXL3 half's own set, above
+        const maya::TensorInfo* hm = find_tensor("output.weight");
+        const int c0 = head_c0_, nc = (int) hm->shape[1] - c0;
+        const int si = find_shard_of("output.weight");
+        const size_t row_b = maya::kernels::native_mmvq_weight_bytes((int) hm->type, (int) hm->shape[0], 1);
+        const uint8_t* src =
+            pack_shards_[(size_t) si].base + gfs[(size_t) si]->data_start() + hm->offset + (size_t) c0 * row_b;
+        uint8_t* base = (uint8_t*) w_arena_;
+        uint8_t* hi = base + at;
+        if (cudaMemcpy(hi, src, (size_t) nc * row_b, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = std::string("pack: the head's half: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
+        at += al((uint64_t) nc * row_b);
+        hh_x_ = (float*) (base + at);
+        at += al((uint64_t) kPipeSlots * g_.n_embd * 4);
+        hh_lg_ = (float*) (base + at);
+        at += al((uint64_t) kPipeSlots * nc * 4);
+        hh_pair_ = (int*) (base + at);
+        at += al(kPipeSlots * 8);
+        hd_x_ = (float*) (base + at);
+        at += al((uint64_t) kWinMax * g_.n_embd * 4);
+        hd_lg_ = (float*) (base + at);
+        at += al((uint64_t) kWinMax * nc * 4);
+        hd_cand_ = base + at;
+        at += al(kHdCandBytes);
+        hh_skip_d_ = (int*) (base + at);
+        at += al(4);
+        cudaMemset(hh_skip_d_, 0, 4);
+        ws_map_["output.weight.hi"] = maya::core::WSlot{nullptr, (int) hm->type, hi, (int64_t) hm->shape[0], nc};
+        int lo = 0, hi_p = 0;
+        cudaDeviceGetStreamPriorityRange(&lo, &hi_p);
+        if (cudaStreamCreateWithPriority(&hh_s_, cudaStreamNonBlocking, hi_p) != cudaSuccess ||
+            cudaStreamCreateWithPriority(&hd_s_, cudaStreamNonBlocking, hi_p) != cudaSuccess) {
+            err = "pack: the head split's stream";
+            return false;
+        }
+        for (int i = 0; i < kPipeSlots; ++i) cudaEventCreateWithFlags(&hh_ev_[i], cudaEventDisableTiming);
+        std::fprintf(stderr, "glm pack: CUDA%d holds the head's rows [%d, %d) (%.0f MB): a pipelined window's pick "
+                             "reads both halves at once\n", dev_, c0, (int) hm->shape[1],
+                     (double) ((uint64_t) nc * row_b) / 1048576.0);
     }
 
     // 4b. the NextN (MTP) block on the LAST half of the fast path: its own weights from the shards (the pack never

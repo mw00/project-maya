@@ -1803,44 +1803,80 @@ bool Glm5Model::win_pipe_part(int k, int t, std::string& err) {
 
 // a pipelined window's pick on the last part with the head split (head_split_ready): the head input out to the
 // helper, its columns [c0, V) there and [0, c0) here at once, then the two argmax pairs joined - or, sampling, the
-// helper's logits copied in beside this half's - into W.tok + sl: the whole row's pick (see head_split_link)
+// helper's logits copied in beside this half's - into W.tok + sl: the whole row's pick (see head_split_link).
+// A NATIVE half's rows take the q8_1 activations (mv's rule: a quantized type's job without them is refused - the
+// EXL3 half this was written for took the floats alone), so the slot's q8_1 is staged beside its floats.  Any miss -
+// no staging, no q8_1, or the helper's half refusing its launch - runs the WHOLE head here instead: the pick is
+// still made, a request never fails on the split
 bool Glm5Model::win_head_split(int t, int sl, const float* hx, float* lg, std::string& err) {
     FastState* F = fast_;
     auto& W = F->win;
     const Glm5Geometry& g = g_;
     const int E = g.n_embd, V = (int) g.n_vocab, c0 = head_c0_, nc = V - c0;
     Glm5Model* h = head_helper_;
-    cudaMemcpyAsync(ht_x_h_ + (size_t) sl * E, hx, (size_t) E * sizeof(float), cudaMemcpyDeviceToHost, F->cs);
-    cudaEventRecord(ht_ev_[sl], F->cs);
-    // the helper's half on its own stream, skipped with the token past a wrong draft by its own flag (the skip word is
-    // mapped for every device; this device's flag is not the helper's)
-    gf::set_skip(nullptr);
-    cudaSetDevice(h->dev_);
-    cudaStreamWaitEvent(h->hh_s_, ht_ev_[sl], 0);
-    if (W.from != nullptr && h->hh_skip_d_ != nullptr) {
-        gf::skip_gate(W.from, t, h->hh_skip_d_, h->hh_s_);
-        gf::set_skip(h->hh_skip_d_);
-    }
-    float* hxd = h->hh_x_ + (size_t) sl * E;
-    float* hlg = h->hh_lg_ + (size_t) sl * nc;
-    int* hpr = h->hh_pair_ + (size_t) sl * 2;
-    cudaMemcpyAsync(hxd, ht_x_h_ + (size_t) sl * E, (size_t) E * sizeof(float), cudaMemcpyHostToDevice, h->hh_s_);
+    const size_t xq_b = (size_t) E / 32 * 36;   // a slot's q8_1 activations (head_xq's own bytes)
     const WSlot& hw = h->ws_map_.at("output.weight.hi");
-    const gf::MvJob oh = {hw.q, nullptr, hxd, hlg, nullptr, 1.0f, hw.type, E, nc};
-    const bool ok_h = gf::mv(&oh, 1, h->hh_s_);
-    if (W.pick_sampled) {
-        cudaMemcpyAsync(ht_lg_h_ + (size_t) sl * nc, hlg, (size_t) nc * sizeof(float), cudaMemcpyDeviceToHost, h->hh_s_);
-    } else {
-        gf::argmax_pair(hlg, nc, hpr, h->hh_s_);
-        cudaMemcpyAsync(ht_pair_h_ + (size_t) sl * 2, hpr, 2 * sizeof(int), cudaMemcpyDeviceToHost, h->hh_s_);
+    const bool hi_xq = hw.type != maya::kernels::exl3::kTypeEXL3 && hw.type != gf::kTypeF32 && hw.type != gf::kTypeBF16;
+    bool ok_h = !hi_xq || (W.head_xq != nullptr && h->hh_xq_ != nullptr && ht_xq_h_ != nullptr);
+    if (ok_h) {
+        cudaMemcpyAsync(ht_x_h_ + (size_t) sl * E, hx, (size_t) E * sizeof(float), cudaMemcpyDeviceToHost, F->cs);
+        if (hi_xq)
+            cudaMemcpyAsync(ht_xq_h_ + (size_t) sl * xq_b, (const uint8_t*) W.head_xq + (size_t) sl * W.xq_s, xq_b,
+                            cudaMemcpyDeviceToHost, F->cs);
+        cudaEventRecord(ht_ev_[sl], F->cs);
+        // the helper's half on its own stream, skipped with the token past a wrong draft by its own flag (the skip word is
+        // mapped for every device; this device's flag is not the helper's)
+        gf::set_skip(nullptr);
+        cudaSetDevice(h->dev_);
+        cudaStreamWaitEvent(h->hh_s_, ht_ev_[sl], 0);
+        if (W.from != nullptr && h->hh_skip_d_ != nullptr) {
+            gf::skip_gate(W.from, t, h->hh_skip_d_, h->hh_s_);
+            gf::set_skip(h->hh_skip_d_);
+        }
+        float* hxd = h->hh_x_ + (size_t) sl * E;
+        float* hlg = h->hh_lg_ + (size_t) sl * nc;
+        int* hpr = h->hh_pair_ + (size_t) sl * 2;
+        cudaMemcpyAsync(hxd, ht_x_h_ + (size_t) sl * E, (size_t) E * sizeof(float), cudaMemcpyHostToDevice, h->hh_s_);
+        const void* hqx = nullptr;
+        if (hi_xq) {
+            hqx = h->hh_xq_ + (size_t) sl * xq_b;
+            cudaMemcpyAsync((void*) hqx, ht_xq_h_ + (size_t) sl * xq_b, xq_b, cudaMemcpyHostToDevice, h->hh_s_);
+        }
+        const gf::MvJob oh = {hw.q, hqx, hxd, hlg, nullptr, 1.0f, hw.type, E, nc};
+        ok_h = gf::mv(&oh, 1, h->hh_s_);
+        if (W.pick_sampled) {
+            cudaMemcpyAsync(ht_lg_h_ + (size_t) sl * nc, hlg, (size_t) nc * sizeof(float), cudaMemcpyDeviceToHost, h->hh_s_);
+        } else {
+            gf::argmax_pair(hlg, nc, hpr, h->hh_s_);
+            cudaMemcpyAsync(ht_pair_h_ + (size_t) sl * 2, hpr, 2 * sizeof(int), cudaMemcpyDeviceToHost, h->hh_s_);
+        }
+        cudaEventRecord(h->hh_ev_[sl], h->hh_s_);
+        gf::set_skip(nullptr);
+        cudaSetDevice(dev_);
+        gf::set_skip(W.from != nullptr ? W.skip_d : nullptr);
     }
-    cudaEventRecord(h->hh_ev_[sl], h->hh_s_);
-    gf::set_skip(nullptr);
-    cudaSetDevice(dev_);
-    gf::set_skip(W.from != nullptr ? W.skip_d : nullptr);
     if (!ok_h) {
-        err = "glm window: the head's half on CUDA" + std::to_string(h->dev_);
-        return false;
+        // no staged q8_1 for a native half, or the helper's half refused: the whole row here, the unsplit pick -
+        // said once, the request never fails on it
+        static std::atomic<int> said{0};
+        if (!said.exchange(1))
+            std::fprintf(stderr, "glm window: the head's whole row on CUDA%d (the helper's half unavailable)\n", dev_);
+        const WSlot& ow = ws_map_.at("output.weight");
+        gf::MvJob o = {ow.q, W.head_xq ? (const void*) ((uint8_t*) W.head_xq + (size_t) sl * W.xq_s) : nullptr, hx, lg,
+                       nullptr, 1.0f, ow.type, E, V};
+        if (ow.type == 0) o.w = ow.f32;
+        if (!gf::mv(&o, 1, F->cs)) {
+            err = "glm window: output head (type " + std::to_string(ow.type) + ")";
+            return false;   // (the unsplit pick's own failure: a true fatal)
+        }
+        if (W.pick_sampled) {
+            maya::kernels::SamplerParams sp = W.pick_sp;
+            sp.counter += (uint64_t) t;
+            pick_tokens(lg, 1, sp, W.pick_tok + (sl - t), t, W.tok + sl, F->cs);
+        } else {
+            gf::argmax(lg, V, W.tok + sl, F->cs);
+        }
+        return true;
     }
     // this part's half, then the join
     const WSlot& lw = ws_map_.at("output.weight.lo");
@@ -1875,7 +1911,10 @@ bool Glm5Model::win_head_split(int t, int sl, const float* hx, float* lg, std::s
                 cudaHostAlloc((void**) &pair_h, 3 * sizeof(int), cudaHostAllocDefault);
             }
             const WSlot& ow = ws_map_.at("output.weight");
-            const gf::MvJob of = {ow.q, nullptr, hx, clg, nullptr, 1.0f, ow.type, E, V};
+            // (the q8_1 too: the whole row's sums in the halves' own form, bit for bit against the join)
+            const gf::MvJob of = {ow.q, W.head_xq ? (const void*) ((uint8_t*) W.head_xq + (size_t) sl * W.xq_s)
+                                                  : nullptr,
+                                  hx, clg, nullptr, 1.0f, ow.type, E, V};
             gf::set_skip(nullptr);
             gf::mv(&of, 1, F->cs);
             gf::argmax(clg, V, ctok, F->cs);
@@ -1901,6 +1940,88 @@ bool Glm5Model::win_head_split(int t, int sl, const float* hx, float* lg, std::s
         }
     }
     return true;
+}
+
+// MAYA_GLM_MTP_HEAD_SPLIT (A/B): the DRAFT sweep's tail onto the pick helper - fast_mtp calls this before its own
+// launch with its first head job (o0), its n_out taken down to this part's share [0, c0) on success.  The helper's
+// hi half already covers the tail (the draft vocabulary's leading block runs past c0 and every gathered extra sits
+// above it), so NOTHING is uploaded: the helper sweeps its own rows [c0, mtp_dv) on dflash's idle hd_ staging, on
+// its own hd_s_ (behind a window's late picks), and the slice lands back in the SAME logits row - fast_mtp's one
+// argmax over it all is then the unsplit sweep's pick bit for bit (the same weight rows, the same q8_1 bits, the
+// same kernel; a tie across the boundary meets the one argmax's own rule).  Peer copies between peered parts, a
+// pinned hop otherwise - either way the chain never touches the host.  Any miss: false, o0 untouched (the unsplit
+// sweep, as before)
+bool Glm5Model::mtp_head_split(void* o0, cudaStream_t s) {
+    gf::MvJob* o = (gf::MvJob*) o0;
+    FastState* F = fast_;
+    Glm5Model* h = head_helper_;
+    const int E = g_.n_embd, hi = F->mtp_dv - head_c0_;
+    const auto hw = h->ws_map_.find("output.weight.hi");
+    if (!head_split_ready() || hi <= 0 || hw == h->ws_map_.end() || hw->second.type != o->type || o->type == 0)
+        return false;
+    const size_t xq_b = (size_t) E / 32 * 36, xf_b = (size_t) E * sizeof(float), lg_b = (size_t) hi * sizeof(float);
+    if (hd_ev_in_ == nullptr) {
+        // once: the go / done events on their recording devices, the helper's q8_1 staging, and the hop for the
+        // unpeered case (dflash's hd_x_ / hd_lg_ / hd_s_ ride again - a draft head's own staging, idle on an MTP
+        // recipe; its dflash use and this are different decode modes)
+        cudaSetDevice(dev_);
+        cudaEventCreateWithFlags(&hd_ev_in_, cudaEventDisableTiming);
+        cudaSetDevice(h->dev_);
+        if (cudaEventCreateWithFlags(&hd_ev_out_, cudaEventDisableTiming) != cudaSuccess ||
+            cudaMalloc(&h->hd_xq_, xq_b) != cudaSuccess) {
+            cudaGetLastError();
+            hd_ev_out_ = nullptr;   // (no staging: no split, this boot)
+            cudaSetDevice(dev_);
+            return false;
+        }
+        hd_pin_ = !(enable_peer_cached(h->dev_, dev_) && enable_peer_cached(dev_, h->dev_));
+        if (hd_pin_ && cudaHostAlloc((void**) &hd_hop_h_, xq_b + xf_b + lg_b, cudaHostAllocPortable) != cudaSuccess) {
+            cudaGetLastError();
+            cudaSetDevice(dev_);
+            return false;
+        }
+        cudaSetDevice(dev_);
+        std::fprintf(stderr, "glm mtp: CUDA%d drafts its head rows [0, %d) and CUDA%d [%d, %d) at once "
+                             "(MAYA_GLM_MTP_HEAD_SPLIT)\n", dev_, head_c0_, h->dev_, head_c0_, F->mtp_dv);
+    }
+    // the helper's slice: go (this part's activations ready) -> stage -> sweep -> back into the logits row -> done
+    if (hd_pin_) {
+        cudaMemcpyAsync(hd_hop_h_, F->head_xq, xq_b, cudaMemcpyDeviceToHost, s);
+        cudaMemcpyAsync(hd_hop_h_ + xq_b, F->head_x, xf_b, cudaMemcpyDeviceToHost, s);
+    }
+    cudaEventRecord(hd_ev_in_, s);
+    cudaSetDevice(h->dev_);
+    cudaStreamWaitEvent(h->hd_s_, hd_ev_in_, 0);
+    if (hd_pin_) {
+        cudaMemcpyAsync(h->hd_xq_, hd_hop_h_, xq_b, cudaMemcpyHostToDevice, h->hd_s_);
+        cudaMemcpyAsync(h->hd_x_, hd_hop_h_ + xq_b, xf_b, cudaMemcpyHostToDevice, h->hd_s_);
+    } else {
+        cudaMemcpyPeerAsync(h->hd_xq_, h->dev_, F->head_xq, dev_, xq_b, h->hd_s_);
+        cudaMemcpyPeerAsync(h->hd_x_, h->dev_, F->head_x, dev_, xf_b, h->hd_s_);
+    }
+    gf::MvJob jh{hw->second.q, h->hd_xq_, h->hd_x_, h->hd_lg_, nullptr, 1.0f, o->type, E, hi};
+    if (!gf::mv(&jh, 1, h->hd_s_)) {
+        cudaSetDevice(dev_);
+        return false;   // (the helper refused the shape: the unsplit sweep - nothing of it was written)
+    }
+    if (hd_pin_)
+        cudaMemcpyAsync(hd_hop_h_ + xq_b + xf_b, h->hd_lg_, lg_b, cudaMemcpyDeviceToHost, h->hd_s_);
+    else
+        cudaMemcpyPeerAsync(F->mtp_logits + head_c0_, dev_, h->hd_lg_, h->dev_, lg_b, h->hd_s_);
+    cudaEventRecord(hd_ev_out_, h->hd_s_);
+    cudaSetDevice(dev_);
+    o->n_out = head_c0_;   // this part's share; the gathered extras stay with it (all above the vocabulary's tail)
+    return true;
+}
+
+// the helper's slice back before the pick: the logits row whole again, in stream order (fast_mtp's one argmax)
+void Glm5Model::mtp_head_split_join(cudaStream_t s) {
+    cudaStreamWaitEvent(s, hd_ev_out_, 0);
+    if (hd_pin_) {
+        const size_t xq_b = (size_t) g_.n_embd / 32 * 36, xf_b = (size_t) g_.n_embd * sizeof(float);
+        cudaMemcpyAsync(fast_->mtp_logits + head_c0_, hd_hop_h_ + xq_b + xf_b,
+                        (size_t) (fast_->mtp_dv - head_c0_) * sizeof(float), cudaMemcpyHostToDevice, s);
+    }
 }
 
 // MAYA_GLM_WIN_THREADS=0: the window's tokens enqueued by the calling thread alone (A/B)
