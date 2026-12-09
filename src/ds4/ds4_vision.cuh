@@ -5,8 +5,9 @@
 //              x += w2(silu(gate) * up) with gate, up = w1(rmsnorm(x))
 //   rmsnorm, then the aligner: each 3 x 3 block of patches (zero-padded at the right and bottom) as one 9216 row,
 //   Linear(9216 -> 5120), GELU, Linear(5120 -> 5120): one LLM embedding row per block, in reading order.
-// The BF16 weights live in pinned host memory and stream to the GPU a block at a time (two slots, the next block's
-// copy under this one's work); the GEMMs are cuBLAS (BF16 in, FP32 accumulation), the residual stream FP32.  Nothing
+// The BF16 weights live in host memory and stream to the GPU a block at a time (two slots, the next block's
+// copy under this one's work). Linux ROCm uses pageable storage and a pinned host buffer for each slot.
+// The GEMMs are cuBLAS (BF16 in, FP32 accumulation), the residual stream FP32. Nothing
 // of the tower stays on the GPU between pictures: an encode is handed its room (room_bytes(), ~320 MB - the engine's
 // idle prompt buffers, expert slots lent for it, or free memory), copies the small weights (norms, biases, the patch
 // embedding) in, lays its work buffers out there and is done with it when it returns.
@@ -34,8 +35,8 @@ public:
     VisionTower(const VisionTower&) = delete;
     VisionTower& operator=(const VisionTower&) = delete;
     ~VisionTower();
-    /// The weights checked and read into pinned host memory, the streams and the cuBLAS handle made on `device`:
-    /// nothing of the GPU's memory is taken (room_bytes() says what an encode will be handed).
+    /// Checks and reads the weights into host memory and sets the device for encoding.
+    /// room_bytes() says how much GPU memory an encode must be handed.
     bool load(const VisionGeo& g, int device, const Reader& read, std::string& err);
     /// Frees everything load took (a load that failed half way too); loaded() is false after it.
     void release();
@@ -46,7 +47,7 @@ public:
     size_t room_bytes() const { return room_; }
     /// Its GPU memory now: room_bytes() while a picture is encoded, else 0.
     size_t device_bytes() const { return cur_; }
-    /// Its weights in pinned host memory.
+    /// Host bytes occupied by the weights.
     size_t host_bytes() const { return host_b_; }
     /// The patches an image may have (its aligner grid within max_tokens).
     int max_patches() const { return max_n_; }
@@ -75,7 +76,10 @@ private:
     int dev_ = -1, at_ = -1, max_n_ = 0, qb_ = 0, rb_ = 0;   // (at_: the device its streams are on)
     size_t room_ = 0, cur_ = 0, slot_n_ = 0, host_b_ = 0;
     Lay lay_;
-    uint16_t* host_ = nullptr;          // pinned: every block's [wqkv, wo, w1, w2], then aligner w1, w2
+    uint16_t* host_ = nullptr;          // every block's [wqkv, wo, w1, w2], then aligner w1, w2
+#if defined(MAYA_USE_HIP) && defined(__linux__)
+    void* host_stage_[2] = {nullptr, nullptr};  // pinned weight-copy sources, allocated on the first encode
+#endif
     uint8_t* pre_host_ = nullptr;       // pinned: the small weights as the room's first lay_.pre bytes hold them
     size_t block_n_ = 0;                // a block's weights (BF16 values)
     size_t al1_off_ = 0, al2_off_ = 0;  // the aligner's weights in host_
