@@ -85,10 +85,16 @@ std::vector<uint8_t> random_rows(int t, int64_t rows, int64_t n, std::mt19937& r
     return w;
 }
 
-int run(int ty, int n_out, int K, std::mt19937& rng, bool use_ids, bool down, bool short_group = false) {
+int run(int ty, int n_out, int K, std::mt19937& rng, bool use_ids, bool down, bool short_group = false,
+        bool decode_group = false) {
     static constexpr int short_rows[] = {0, 1, 63, 64, 65, 127, 128};
     static constexpr int wide_rows[] = {0, 1, 63, 64, 65, 127, 128, 129, 200, 255, 256, 257, 300};
-    const auto rows = short_group ? std::span<const int>(short_rows) : std::span<const int>(wide_rows);
+    // decode_group: the decode/verify-window fan-in - many experts, 1-4 rows each (a single-session step is an
+    // M<=4 window over 8 routed experts; the 16-expert list here widens the block count like a window's group)
+    static constexpr int dec_rows[] = {1, 1, 2, 2, 3, 3, 4, 4, 1, 2, 3, 4, 2, 3, 1, 4};
+    const auto rows = decode_group ? std::span<const int>(dec_rows)
+                                   : (short_group ? std::span<const int>(short_rows)
+                                                  : std::span<const int>(wide_rows));
     const int E = (int) rows.size(), base = 5;
     std::vector<int32_t> bounds(E + 1);
     bounds[0] = base;
@@ -189,8 +195,9 @@ int run(int ty, int n_out, int K, std::mt19937& rng, bool use_ids, bool down, bo
 // The model's expert shapes, a fixed group of experts each, timed with the launch alone inside the windows.
 constexpr int kBenchExperts = 64;   // experts in the group (the launch's block count grows with it; the by-value
                                     // table is not used, the direct W + e * expert_bytes path is)
-constexpr int kBenchRows[] = {2, 64, 128, 256};   // rows per expert: a decode-sized few, a moderate one, exactly
-                                                  // one 128-row chunk (the shortest factor) and two of them
+constexpr int kBenchRows[] = {1, 2, 3, 4, 64, 128, 256};   // rows per expert: the decode window's 1-4, a
+                                                  // moderate one, exactly one 128-row chunk (the shortest
+                                                  // factor) and two of them
 constexpr int kBenchRep = 8, kBenchWindows = 7;   // launches in the captured graph, timed windows per shape
 
 float median(std::vector<float> v) {
@@ -361,6 +368,15 @@ int main(int argc, char** argv) {
     fails += run(20, 2560, 640, rng, false, false, true);
     fails += run(20, 2560, 640, rng, true, false, true);
     fails += run(20, 2560, 640, rng, true, true, true);
+    // the decode fan-in: many experts x 1-4 rows (the verify window's grouped shape), direct and ids/table gu,
+    // over the model's gate/up and down shapes
+    for (int ty : {18, 22}) {
+        fails += run(ty, 1280, 2560, rng, false, false, false, true);
+        fails += run(ty, 1280, 2560, rng, true, false, false, true);
+    }
+    fails += run(20, 2560, 640, rng, false, false, false, true);
+    fails += run(20, 2560, 640, rng, true, false, false, true);
+    fails += run(20, 2560, 640, rng, true, true, false, true);
     std::printf("pf_wmma_parity: %d failures\n", fails);
     return fails ? 1 : 0;
 }
