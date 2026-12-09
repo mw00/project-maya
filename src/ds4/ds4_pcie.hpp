@@ -144,7 +144,8 @@ inline bool zc_all_usable(bool requested, bool forced, bool hold, bool zc, const
 }
 
 /// The times file (DS4_LANE_CAL, by default <pack>/lane-times.txt): a line a key, "key<TAB>values".  get: the values
-/// of `key` (empty: none); put: key's line replaced by vals (empty vals: dropped), through a temporary file.
+/// of `key` (empty: none); put: key's line replaced by vals (empty vals: dropped), through a temporary file - false
+/// where the file could not be written (a read-only pack: the times are then taken again at the next start).
 inline std::string cal_get(const std::string& file, const std::string& key) {
     std::string out;
     if (FILE* f = std::fopen(file.c_str(), "r")) {
@@ -160,7 +161,7 @@ inline std::string cal_get(const std::string& file, const std::string& key) {
     return out;
 }
 template <class Replace>
-inline void cal_put(const std::string& file, const std::string& key, const std::string& vals, Replace replace) {
+inline bool cal_put(const std::string& file, const std::string& key, const std::string& vals, Replace replace) {
     std::string keep;
     if (FILE* f = std::fopen(file.c_str(), "r")) {
         char line[4096];
@@ -174,9 +175,10 @@ inline void cal_put(const std::string& file, const std::string& key, const std::
     const std::string tmp = file + ".tmp";
     if (FILE* f = std::fopen(tmp.c_str(), "w")) {
         const bool ok = std::fputs(keep.c_str(), f) >= 0;
-        if (std::fclose(f) == 0 && ok && replace(tmp, file)) return;
+        if (std::fclose(f) == 0 && ok && replace(tmp, file)) return true;
         std::remove(tmp.c_str());
     }
+    return false;
 }
 
 }  // namespace maya::ds4::pcie
