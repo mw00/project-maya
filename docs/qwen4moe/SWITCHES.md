@@ -90,7 +90,7 @@ are what the engine runs.
 | `MAYA_Q4_GPU_FAST` | The decode fast paths as a bit mask; `0`: none |
 | `MAYA_Q4_GPU_PREFILL` | The batched prompt steps: `1` forces them on, `0` off (default: on with the fast paths) |
 | `MAYA_Q4_GPU_GRAPHS` | `0`: no CUDA / HIP graphs (they are used where every GPU supports them) |
-| `MAYA_Q4_GPU_UBATCH` | The prompt chunk, 1 to 4096 tokens (default: from the card's memory) |
+| `MAYA_Q4_GPU_UBATCH` | The prompt chunk, 1 to 4096 tokens (default: from the card's memory; for a FITQ model whose experts are placed by use the engine picks the largest of 512, 1024 and 2048 that fits, keeps the pick in the calibration file and uses it again at later starts, and the start line names it) |
 | `MAYA_Q4_GPU_WINDOW` | The drafting check window (at most 16) |
 | `MAYA_Q4_GPU_PIPE_MB` | Several GPUs: the prompt pipeline's hop size |
 | `MAYA_Q4_GPU_GEMM` | `canon`, `f16`, `mma` or `gemv`: one prompt product body for every matrix |
