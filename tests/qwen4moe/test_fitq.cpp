@@ -1552,6 +1552,34 @@ void test_synthetic_qwen4_fitq_model(const fs::path & tmp) {
     CHECK(rel_l2 < 0.05);
 }
 
+// The CPU kernels were compared with the scalar path only on the vector paths THIS CPU runs. A lane has one form a
+// CPU: AVX2 with or without AVX-VNNI, AVX-512 with or without VNNI. So a green run on one PC says nothing of the
+// other forms: this line names what was compared here and what still needs a machine of its own.
+void cpu_paths_line() {
+    const char * const all[] = {"generic", "avx2", "avx2+vnni", "avx512", "avx512+vnni"};
+    std::vector<std::string> ran;
+    for (const q4::cpu::lane * ln : q4::cpu::available_lanes()) {
+        ran.push_back(q4::cpu::lane_name(*ln));
+    }
+    std::string tested, missing;
+    for (const std::string & r : ran) {
+        tested += (tested.empty() ? "" : ", ") + r;
+    }
+    for (const char * a : all) {
+        if (std::find(ran.begin(), ran.end(), std::string(a)) == ran.end()) {
+            missing += std::string(missing.empty() ? "" : ", ") + a;
+        }
+    }
+    const q4::cpu::cpu_features & f = q4::cpu::features();
+    std::cout << "test_fitq: CPU kernel paths compared with the scalar path on this CPU: " << tested << "\n";
+    std::cout << "test_fitq: CPU kernel paths NOT tested here (this CPU or this build does not run them; each needs a "
+                 "PC that does): "
+              << (missing.empty() ? "none" : missing) << "\n";
+    std::cout << "test_fitq: this CPU reports avx2 " << (q4::cpu::runs_avx2(f) ? "yes" : "no") << ", avx-vnni "
+              << (f.avxvnni ? "yes" : "no") << ", avx512 " << (q4::cpu::runs_avx512(f) ? "yes" : "no")
+              << ", avx512-vnni " << (f.avx512vnni ? "yes" : "no") << "\n";
+}
+
 }  // namespace
 
 int main() {
@@ -1575,6 +1603,7 @@ int main() {
 
     fs::remove_all(tmp, ec);
 
+    cpu_paths_line();
     std::cout << "test_fitq: " << g_checks << " checks, " << g_fails << " failures\n";
     return g_fails == 0 ? 0 : 1;
 }
