@@ -11,6 +11,48 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      qwen4_emu: ${{ steps.check.outputs.qwen4_emu }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          sparse-checkout: VERSION
+      - name: Check whether Qwen4 GPU emulation tests are needed
+        id: check
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "qwen4_emu=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            echo "qwen4_emu=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE="HEAD^1"
+          else
+            BEFORE="${{ github.event.before }}"
+            if [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ]; then
+              BASE="$BEFORE"
+            else
+              echo "qwen4_emu=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          if ! git rev-parse --verify "${BASE}^{commit}" >/dev/null 2>&1; then
+            echo "qwen4_emu=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git diff --name-only "$BASE" HEAD | grep -qE '^(src/qwen4moe/|tests/qwen4moe/|cmake/qwen4moe\.cmake|CMakeLists\.txt|tools/qwen4/|third_party/ggml/ggml-common\.h|\.github/workflows/tests\.yml)'; then
+            echo "qwen4_emu=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "qwen4_emu=false" >> "$GITHUB_OUTPUT"
+          fi
+
   python:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -67,33 +109,87 @@ jobs:
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread -DHY4_TP_HOST_ONLY tests/hy4_tp_summer_test.cpp src/hy4/hy4_tp.cpp -o "$RUNNER_TEMP/hy4_tp_summer_test"
           "$RUNNER_TEMP/hy4_tp_summer_test"
       - name: Server tests
-        # a hang prints every thread's stack (faulthandler, after 10 minutes, repeated) and ends the
-        # step at 14 minutes instead of the job's 20 with nothing to read
+        # run test modules in parallel across 4 workers with isolated TMPDIR/HOME and per-module timeout
         timeout-minutes: 14
         run: |
-          cat > "$RUNNER_TEMP/run_server_tests.py" <<'PYEOF'
-          import faulthandler, sys, unittest
-          faulthandler.dump_traceback_later(600, repeat=True, file=sys.stderr)
-          unittest.main(module=None, argv=["x", "discover", "-s", "serve", "-p", "test_*.py", "-t", ".", "-v"])
-          PYEOF
-          "$RUNNER_TEMP/venv/bin/python" -X faulthandler "$RUNNER_TEMP/run_server_tests.py" 2>&1 | tee "$RUNNER_TEMP/server-tests.log" | grep -vE "^\[maya\]" | cut -c1-300
-          exit "${PIPESTATUS[0]}"
-      - name: Installer and tools tests
-        run: '"$RUNNER_TEMP/venv/bin/python" -m unittest discover -s tools -p "test_*.py"'
+          cat > "$RUNNER_TEMP/run_parallel_tests.py" <<'PYEOF'
+          import concurrent.futures, glob, os, subprocess, sys, tempfile, time
 
-  # The Qwen4 MoE engine (src/qwen4moe) on the CPU: its build and tests on tiny generated models
-  # (tools/qwen4/make_tiny_gguf.py, byte-identical to tests/qwen4moe/tiny_manifest.json), the serve contract on the
-  # built engine and the clean-room guard - no GPU needed. tools/qwen4/ci/build_backend.sh builds
-  # tests/qwen4moe/CMakeLists.txt, or the top-level CMakeLists.txt with MAYA_QWEN4MOE_ONLY=ON once it has that option.
-  # The contract and the guard run even after a failure.
+          suite_dir = sys.argv[1]
+          workers = int(sys.argv[2]) if len(sys.argv) > 2 else 4
+          top_dir = sys.argv[3] if len(sys.argv) > 3 else None
+          files = sorted(glob.glob(os.path.join(suite_dir, "test_*.py")))
+          if not files:
+              print(f"No tests found in {suite_dir}", file=sys.stderr)
+              sys.exit(1)
+
+          def run_one(path):
+              fname = os.path.basename(path)
+              label = os.path.splitext(path)[0].replace(os.sep, ".")
+              cmd = [sys.executable, "-X", "faulthandler", "-m", "unittest", "discover", "-s", suite_dir, "-p", fname]
+              if top_dir:
+                  cmd += ["-t", top_dir]
+              t0 = time.monotonic()
+              with tempfile.TemporaryDirectory(prefix="maya-test-") as td:
+                  env = dict(os.environ, TMPDIR=td, TEMP=td, TMP=td, HOME=td)
+                  try:
+                      r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600)
+                      rc = 0 if (r.returncode == 5 and "NO TESTS RAN" in r.stderr) else r.returncode
+                      return label, rc, time.monotonic() - t0, r.stdout, r.stderr
+                  except subprocess.TimeoutExpired as e:
+                      out = (e.stdout or b"").decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+                      err = (e.stderr or b"").decode("utf-8", "replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
+                      return label, 124, time.monotonic() - t0, out, err + "\nTIMEOUT after 600s\n"
+
+          t_all = time.monotonic()
+          failed = []
+          with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+              for label, rc, dt, out, err in ex.map(run_one, files):
+                  status = "ok" if rc == 0 else f"FAIL (rc={rc})"
+                  print(f"{label:45s} {status:14s} {dt:6.1f}s", flush=True)
+                  if rc != 0:
+                      failed.append((label, rc, out, err))
+          print(f"\n{suite_dir}: {len(files)} modules, {len(failed)} failed in {time.monotonic() - t_all:.1f}s", flush=True)
+          for label, rc, out, err in failed:
+              print(f"\n=== FAIL {label} (rc={rc}) ===", flush=True)
+              if out:
+                  print(out[-4000:], flush=True)
+              if err:
+                  print(err[-8000:], flush=True)
+          sys.exit(1 if failed else 0)
+          PYEOF
+          "$RUNNER_TEMP/venv/bin/python" "$RUNNER_TEMP/run_parallel_tests.py" serve 4 .
+      - name: Installer and tools tests
+        timeout-minutes: 10
+        run: '"$RUNNER_TEMP/venv/bin/python" "$RUNNER_TEMP/run_parallel_tests.py" tools 4'
+
+  # The Qwen4 MoE engine (src/qwen4moe) on the CPU: build ONLY the engine and its CPU unit tests
+  # (Q4_CI_EMU_TESTS=0 skips compiling the CPU-emulated GPU tests here; they run in qwen4moe-emu below),
+  # run CPU ctest in parallel, then the serve contract and the clean-room guard.
   qwen4moe:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Build tools (ccache, ninja)
+        run: |
+          pkgs=""
+          command -v ccache >/dev/null 2>&1 || pkgs="$pkgs ccache"
+          command -v ninja >/dev/null 2>&1 || pkgs="$pkgs ninja-build"
+          if [ -n "$pkgs" ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends $pkgs >/dev/null
+          fi
+          mkdir -p "$HOME/.cache/ccache"
+          ccache --set-config=max_size=1G
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-q4-cpu-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            ccache-q4-cpu-${{ runner.os }}-
       - name: Tiny Qwen4 models
         run: |
           python -m pip install --quiet numpy
@@ -103,9 +199,15 @@ jobs:
         env:
           Q4_CI_TEST: "1"
           Q4_CI_JOBS: "4"
+          Q4_CI_EMU_TESTS: "0"
+          Q4_CI_CCACHE: "1"
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_NOHASHDIR: "true"
           # no llama-quantize here: the 15 quantised tiny copies are made and tested on the test PCs
           Q4_TINY_OPTIONAL: "1"
-        run: bash tools/qwen4/ci/build_backend.sh cpu - "$RUNNER_TEMP/build-q4"
+        run: |
+          bash tools/qwen4/ci/build_backend.sh cpu - "$RUNNER_TEMP/build-q4"
+          ccache --show-stats || true
       - name: Serve contract on the built engine
         if: ${{ !cancelled() && steps.build.outputs.engine != '' }}
         timeout-minutes: 10
@@ -116,3 +218,59 @@ jobs:
       - name: Clean-room guard
         if: ${{ !cancelled() }}
         run: python tools/check_qwen4moe_clean.py
+
+  # CPU-emulated GPU kernel and backend tests (q4_gpu_test_*_w16/32/64), split one job per sub-group width and
+  # gated on Qwen4/CMake/workflow changes for PRs (always runs on push to main and workflow_dispatch).
+  qwen4moe-emu:
+    needs: changes
+    if: ${{ (!github.event.repository.private || github.event_name == 'workflow_dispatch') && needs.changes.outputs.qwen4_emu == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        width: [16, 32, 64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build tools (ccache, ninja)
+        run: |
+          pkgs=""
+          command -v ccache >/dev/null 2>&1 || pkgs="$pkgs ccache"
+          command -v ninja >/dev/null 2>&1 || pkgs="$pkgs ninja-build"
+          if [ -n "$pkgs" ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends $pkgs >/dev/null
+          fi
+          mkdir -p "$HOME/.cache/ccache"
+          ccache --set-config=max_size=2G
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-q4-emu-w${{ matrix.width }}-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            ccache-q4-emu-w${{ matrix.width }}-${{ runner.os }}-
+      - name: Tiny Qwen4 models
+        run: |
+          python -m pip install --quiet numpy
+          python tools/qwen4/make_tiny_gguf.py --out bench/qwen4moe --variant all --check tests/qwen4moe/tiny_manifest.json
+      - name: Build emulated GPU tests (width ${{ matrix.width }})
+        env:
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_NOHASHDIR: "true"
+        run: |
+          GEN=()
+          command -v ninja >/dev/null 2>&1 && GEN=(-G Ninja)
+          cmake -S . -B "$RUNNER_TEMP/build-emu" "${GEN[@]}" -DCMAKE_BUILD_TYPE=Release \
+            -DMAYA_QWEN4MOE_ONLY=ON -DMAYA_BUILD_TESTS=ON -DQ4_BUILD_CPU_TESTS=OFF \
+            -DQ4_EMU_WIDTHS=${{ matrix.width }} -DQ4_VERSION=0.1.0-ci \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build "$RUNNER_TEMP/build-emu" --parallel 4
+          ccache --show-stats || true
+      - name: Run emulated GPU tests (width ${{ matrix.width }})
+        env:
+          Q4_TINY_OPTIONAL: "1"
+        run: |
+          ctest --test-dir "$RUNNER_TEMP/build-emu" -R '^q4_gpu_test_.*_w${{ matrix.width }}$' \
+            --parallel 4 --timeout 900 --no-tests=error --output-on-failure
