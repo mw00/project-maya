@@ -405,10 +405,13 @@ One `q4g_ctx` (`q4g_ctx.cu`; SYCL: `q4s_ctx.cpp`) per device:
   otherwise into `host_mapped` memory, which is the same physical memory there;
 - hardware capabilities (`q4_gpu_caps`, `src/qwen4moe/q4_gpu_caps.h`): probed once per device and printed at start-up
   (compute units — SMs on CUDA, CUs on HIP, Xe-cores on SYCL — L2/MALL cache, shared memory, fast mode and scaling
-  state). `MAYA_Q4_GPU_SCALE` (`off` | `auto` | `on`, default `off`) controls adaptive launch sizing for large GPUs
-  above 80 compute units (experimental above 80 units, not yet run on a real large card; `auto` activates strictly
-  above 80 units, `on` forces it on any card). `MAYA_Q4_GPU_N_SM_OVERRIDE=<N>` is a test-only hook that overrides the
-  reported compute-unit count so large-GPU launch paths can be exercised on smaller test cards.
+  state). `MAYA_Q4_GPU_SCALE` (`auto` | `off` | `on`, default `auto`) controls adaptive launch sizing, which derives
+  launch sizes from the device's unit count: `auto` activates it strictly above 80 units and keeps the fixed sizes
+  at 80 units or below, `off` keeps the fixed sizes on every card, `on` forces adaptive sizing on any card. The
+  start-up line ends its scaling state with `scale auto:off` on a card of 80 units or fewer and `scale auto:on` on
+  a larger one (`scale off` / `scale on` when the switch is set). `--repeatable` takes the canonical path in every
+  state. `MAYA_Q4_GPU_N_SM_OVERRIDE=<N>` is a test-only hook that overrides the reported compute-unit count so
+  large-GPU launch paths can be exercised on smaller test cards.
 
 ### 3.3 Weights, read from the GGUF blocks in place
 
