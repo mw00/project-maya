@@ -16626,11 +16626,14 @@ struct Model::Impl {
                     po = ord;
                 }
                 if (!ents.empty()) {
+                    const int64_t misses0 = store ? store->counts().misses.load(std::memory_order_relaxed) : 0;
                     const double tc = now_ms();
                     if (store && store->covers(l.il)) cpu_experts_store(l, &r.x[0][0], ents, (size_t) kMaxDim, po);
                     else cpu_experts(l, &r.x[0][0], ents, (size_t) kMaxDim, po);
                     lt.c_ms = now_ms() - tc;
                     lt.n_cpu = (int) ents.size();
+                    if (store && store->counts().misses.load(std::memory_order_relaxed) != misses0) lt.warm = false;
+                    if (T > 1 && nslots != (int) ents.size()) lt.warm = false;   // (multi-token reuse: not a 1-tok/expert CPU sample)
                     const int D = g.dim;
                     // (DS4_LANE_PARITY: each slot's output as its pick's own part - the device sums it in the pick's
                     //  place, as it would have summed the expert from its VRAM; no weighted sum here.  A tensor-parallel
@@ -17150,7 +17153,6 @@ struct Model::Impl {
             ln_job.ab = -1;
         }
         lt.t0 = now_ms();
-        lt.warm = false;   // (lane_answer: no timing of a window's CPU lane)
         const LaneDev& D = ln_dev[(size_t) C.dev];
         // the window's distinct experts: (tokens, expert), in RAM ones the candidates
         std::vector<std::pair<int, int>> ex;   // (-tokens, expert)
@@ -17167,6 +17169,10 @@ struct Model::Impl {
                 a = b;
             }
         }
+        // Keep CPU-lane retiming symmetric with stream-lane retiming in speculative windows: when every pick is
+        // warm in RAM and single-token per expert (checked in serve_lane), lane_note updates C.cost.c under the
+        // same concurrent memory load as C.cost.p instead of racing loaded PCIe time against unloaded startup CPU time.
+        lt.warm = (n_cold == 0);
         std::sort(ex.begin(), ex.end());
         const pcie::Costs& k = C.cost;
         int ns = 0;

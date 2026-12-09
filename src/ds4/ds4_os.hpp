@@ -483,6 +483,7 @@ inline bool resident(const void* p, size_t n) {
 /// read together, so they come and go together: a wrong "yes" costs page faults, a wrong "no" a prefetch.
 inline bool resident_sampled(const void* p, size_t bytes, int samples = 8) {
     if (bytes == 0) return true;
+    if (p == nullptr) return false;
     const uintptr_t pg = 4096, a = (uintptr_t) p, span = bytes - 1;
     samples = std::max(1, std::min(samples, 16));
 #if defined(_WIN32)
@@ -514,7 +515,7 @@ inline void prefetch_cold(const std::vector<std::pair<const void*, size_t>>& ran
     if (all) return prefetch(ranges);
     std::vector<std::pair<const void*, size_t>> cold;
     for (const auto& x : ranges)
-        if (!resident_sampled(x.first, x.second)) cold.push_back(x);
+        if (x.first != nullptr && !resident_sampled(x.first, x.second)) cold.push_back(x);
     prefetch(cold);
 #else
     prefetch(ranges);
