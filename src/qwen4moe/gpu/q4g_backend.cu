@@ -432,6 +432,18 @@ std::atomic<uint64_t> & q4g_kernels2_global_counter() {
     return n;
 }
 
+// Counts every launch handed an 8-bit group-128 (T_I8G128) weight, decode and prompt alike.
+std::atomic<uint64_t> & q4g_dense8_global_counter() {
+    static std::atomic<uint64_t> n{0};
+    return n;
+}
+
+void q4g_dense8_note(const q4_wdesc & w) {
+    if (w.type == q4::T_I8G128) {
+        q4g_dense8_global_counter().fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
 // ================================================================================================================
 // the ops object
 
@@ -634,6 +646,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
 
     void mm(const q4_launch & l, const q4a_mm & a) override {
+        q4g_dense8_note(a.w);
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
         tls().hc_bf16.x = nullptr;
 #endif
@@ -1038,6 +1051,9 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
     void mm_multi(const q4_launch & l, const q4a_mm * a, int n) override {
         const q4g_stream_t s_cur = st(l);
+        for (int i = 0; a != nullptr && i < n; ++i) {
+            q4g_dense8_note(a[i].w);
+        }
         // Dense 8-bit group-128 prompt multi-GEMM on cc >= 8.0: quantise x once per chunk into pre-reserved q8_buf.
         if (a != nullptr && n >= 2 && a[0].T > 8 && a[0].w.type == q4::T_I8G128 &&
             gemm_env() != 4 && gemm_env() != 1 && gemm_env() != 2 &&
@@ -1278,6 +1294,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         q4g_steer(st(l), a);
     }
     void hc_up_mix(const q4_launch & l, const q4a_hc & a) override {
+        q4g_dense8_note(a.mix.w_up);
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
         tls().hc_bf16.x = nullptr;
 #endif
@@ -1489,6 +1506,8 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         norm(l, n);
     }
     bool shexp_gu_swiglu(const q4_launch & l, const q4a_mm & gate, const q4a_mm & up, float * y) override {
+        q4g_dense8_note(gate.w);
+        q4g_dense8_note(up.w);
         if (decmm_ && tls().fast && q4g_shexp_gu_swiglu_supported(gate, up, y)) {
             q4g_shexp_gu_swiglu(st(l), gate, up, y, gpu_caps(l.dev).scale_n_cu());
             return true;
@@ -1496,6 +1515,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         return false;
     }
     bool shexp_down_swiglu(const q4_launch & l, const q4a_mm & down, const float * shgu, int32_t ld_shgu) override {
+        q4g_dense8_note(down.w);
         const auto & caps = gpu_caps(l.dev);
         if (down.w.type == q4::T_I8G128 &&
             q4g_dec_i8g128_swiglu_supported(down, shgu, ld_shgu, caps.smem_per_block)) {
@@ -2239,6 +2259,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
 
 uint64_t q4g_kernels2_launch_count() {
     return q4g_kernels2_global_counter().load(std::memory_order_relaxed);
+}
+
+uint64_t q4g_dense8_launch_count() {
+    return q4g_dense8_global_counter().load(std::memory_order_relaxed);
 }
 
 namespace q4 {
