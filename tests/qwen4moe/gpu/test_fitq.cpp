@@ -2362,6 +2362,151 @@ Q4T_CASE(wide_rot_in_8192_and_multistage_fwht) {
     Q4T_CHECK(rel < 0.03, "rot8192 fast path matches CPU reference");
 }
 
+Q4T_CASE(moe_verify_grouped_exact) {
+    // Device-grouped verify windows (T = 2, 4, 5, 8) across mixed FITQ codes (T2..T6 + PLAIN8), heavy expert
+    // duplication (including >8 overflow on one expert), null CPU-lane expert skip, and split-K (n_cu=20 vs 170).
+    // Every output bit must match per-token T=1 execution identically.
+    q4t::rng        r(0x7E71F170ull);
+    const int32_t   E = 1024, nff = 256, n_exp = 6, k0 = 4;
+    const int8_t    codes[6] = {q4::FITQ_T4, q4::FITQ_T5, q4::FITQ_T6, q4::FITQ_T3, q4::FITQ_T2, q4::FITQ_PLAIN8};
+    std::vector<uint32_t> shared_in((size_t) ((E + 31) / 32));
+    for (uint32_t & w : shared_in) {
+        w = r.u32();
+    }
+
+    std::vector<synth_fitq> gu_sf, dn_sf;
+    std::vector<uint8_t>    gu_blob, dn_blob;
+    std::vector<uint64_t>   gu_off((size_t) n_exp), dn_off((size_t) n_exp);
+    for (int e = 0; e < n_exp; ++e) {
+        gu_sf.push_back(make_synth_matrix(r, codes[e], E, 2 * nff, E, 128, 0, {}, 0, {}, &shared_in));
+        gu_off[(size_t) e]    = gu_blob.size();
+        gu_blob.insert(gu_blob.end(), gu_sf.back().span.begin(), gu_sf.back().span.end());
+        gu_blob.resize(align64(gu_blob.size()), 0);
+
+        dn_sf.push_back(make_synth_matrix(r, codes[(e + 1) % n_exp], nff, E, nff, 128));
+        dn_off[(size_t) e] = dn_blob.size();
+        dn_blob.insert(dn_blob.end(), dn_sf.back().span.begin(), dn_sf.back().span.end());
+        dn_blob.resize(align64(dn_blob.size()), 0);
+    }
+
+    q4t::dev_buf<uint8_t>               d_gub(gu_blob), d_dnb(dn_blob);
+    q4t::dev_buf<uint32_t>              d_shared_in(shared_in);
+    std::vector<q4t::dev_buf<uint32_t>> d_dn_in;
+    std::vector<q4_fitq_slice_desc>     gu_sd((size_t) n_exp), dn_sd((size_t) n_exp);
+    std::vector<const uint8_t *>        gu_ep((size_t) n_exp), dn_ep((size_t) n_exp);
+    for (int e = 0; e < n_exp; ++e) {
+        gu_sd[(size_t) e]          = gu_sf[(size_t) e].sdesc;
+        gu_sd[(size_t) e].in_signs = d_shared_in.p;
+        gu_ep[(size_t) e]          = (e == 5) ? nullptr : (d_gub.p + gu_off[(size_t) e]);
+
+        d_dn_in.emplace_back(dn_sf[(size_t) e].in_signs);
+        dn_sd[(size_t) e]          = dn_sf[(size_t) e].sdesc;
+        dn_sd[(size_t) e].in_signs = d_dn_in.back().p;
+        dn_ep[(size_t) e]          = (e == 5) ? nullptr : (d_dnb.p + dn_off[(size_t) e]);
+    }
+    q4t::dev_buf<q4_fitq_slice_desc> d_gusd(gu_sd), d_dnsd(dn_sd);
+    q4t::dev_buf<const uint8_t *>    d_guep(gu_ep), d_dnep(dn_ep);
+
+    const int32_t max_T = 8;
+    std::vector<float> h_cur((size_t) max_T * E), h_sh((size_t) max_T * E);
+    std::vector<float> h_lane((size_t) max_T * k0 * E), h_wts((size_t) max_T * k0);
+    for (float & v : h_cur) { v = r.uniform(); }
+    for (float & v : h_sh) { v = r.uniform() * 0.25f; }
+    for (float & v : h_lane) { v = r.uniform() * 0.5f; }
+    for (float & v : h_wts) { v = 0.1f + 0.3f * std::abs(r.uniform()); }
+
+    // Expert 0 appears 11 times across 8 tokens (>8 overflow!), expert 5 is null (CPU-lane), others repeat 2..6x.
+    std::vector<int32_t> h_sel = {
+        0, 1, 2, 5,
+        0, 0, 1, 3,
+        0, 2, 4, 5,
+        0, 1, 3, 4,
+        0, 0, 2, 4,
+        0, 1, 5, 3,
+        0, 2, 3, 4,
+        0, 0, 1, 2,
+    };
+
+    q4t::dev_buf<float>   d_cur(h_cur), d_sh(h_sh), d_lane(h_lane), d_wts(h_wts);
+    q4t::dev_buf<int32_t> d_sel(h_sel);
+
+    q4_gpu_caps c20{}, c170{};
+    c20.n_cu            = 20;
+    c20.warp            = 32;
+    c20.smem_per_block  = 49152;
+    c20.smem_per_sm     = 65536;
+    c20.fitq_tc_min_t   = 8;
+    c170                = c20;
+    c170.n_cu           = 170;
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    c20.cc  = 70;
+    c170.cc = 70;
+#endif
+    const uint64_t      scr_n = q4_fitq_splitk_floats(&c170) + 1048576ull;
+    q4t::dev_buf<float> d_scr20(std::vector<float>((size_t) scr_n, 0.0f));
+    q4t::dev_buf<float> d_scr170(std::vector<float>((size_t) scr_n, 0.0f));
+
+    auto run_range = [&](int32_t T, int32_t t_base, const q4_gpu_caps & caps, q4t::dev_buf<float> & d_scr) {
+        q4t::dev_buf<float> d_act((size_t) T * k0 * 2 * nff);
+        q4t::dev_buf<float> d_out((size_t) T * E);
+        q4a_moe             ma{};
+        ma.gate_up.type           = q4::T_FITQ;
+        ma.gate_up.n_in           = E;
+        ma.gate_up.n_out          = 2 * nff;
+        ma.gate_up.experts        = d_guep.p;
+        ma.gate_up.fitq           = d_gusd.p;
+        ma.gate_up.fitq_rot_in    = E;
+        ma.gate_up.fitq_rot_out   = 128;
+        ma.gate_up.fitq_shared_in = 1;
+        ma.down.type              = q4::T_FITQ;
+        ma.down.n_in              = nff;
+        ma.down.n_out             = E;
+        ma.down.experts           = d_dnep.p;
+        ma.down.fitq              = d_dnsd.p;
+        ma.down.fitq_rot_in       = nff;
+        ma.down.fitq_rot_out      = 128;
+        ma.cur                    = d_cur.p + (size_t) t_base * E;
+        ma.ldx                    = E;
+        ma.act                    = d_act.p;
+        ma.lda                    = 2 * nff;
+        ma.lane                   = d_lane.p + (size_t) t_base * k0 * E;
+        ma.ldlane                 = E;
+        ma.sh                     = d_sh.p + (size_t) t_base * E;
+        ma.ldh                    = E;
+        ma.out                    = d_out.p;
+        ma.ldo                    = E;
+        ma.sel                    = d_sel.p + (size_t) t_base * k0;
+        ma.lsel                   = k0;
+        ma.wts                    = d_wts.p + (size_t) t_base * k0;
+        ma.lwt                    = k0;
+        ma.T                      = T;
+        ma.k0                     = k0;
+        ma.k_il                   = k0;
+        ma.n_embd                 = E;
+        ma.n_ff                   = nff;
+        ma.n_expert               = n_exp;
+        run_fitq_moe_up_dev(ma, d_scr.p, scr_n, &caps, true);
+        run_fitq_moe_down_dev(ma, d_scr.p, scr_n, &caps, true);
+        return d_out.download();
+    };
+
+    // Per-token T=1 reference across all 8 tokens
+    std::vector<float> ref_t1((size_t) max_T * E, 0.0f);
+    for (int32_t t = 0; t < max_T; ++t) {
+        const std::vector<float> one = run_range(1, t, c20, d_scr20);
+        std::copy(one.begin(), one.end(), ref_t1.begin() + (size_t) t * E);
+    }
+
+    for (int32_t T : {2, 3, 4, 5, 6, 8}) {
+        const std::vector<float> out20  = run_range(T, 0, c20, d_scr20);
+        const std::vector<float> out170 = run_range(T, 0, c170, d_scr170);
+        const std::string        tag20  = "moe_verify_grp_T" + std::to_string(T) + "_cu20_vs_T1";
+        const std::string        tag170 = "moe_verify_grp_T" + std::to_string(T) + "_cu170_vs_T1";
+        q4t::check_bits(tag20.c_str(), out20.data(), ref_t1.data(), (size_t) T * E);
+        q4t::check_bits(tag170.c_str(), out170.data(), ref_t1.data(), (size_t) T * E);
+    }
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
