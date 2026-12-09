@@ -39,7 +39,10 @@
 #   sycl  $Q4_SYCL_HOME/bin/icpx, icpx on PATH, else after sourcing /opt/intel/oneapi/setvars.sh
 #
 # Environment: Q4_CI_JOBS (parallel jobs; default the CPU count), Q4_CI_TEST=1 (run the tests),
-#   Q4_CI_ENTRY=auto|top|standalone (which CMakeLists.txt; default auto, as above).
+#   Q4_CI_ENTRY=auto|top|standalone (which CMakeLists.txt; default auto, as above),
+#   Q4_CI_EMU_TESTS=0|1 (build CPU-emulated GPU kernel tests; default 1 for cpu, 0 for GPU compile-only jobs),
+#   Q4_CI_CCACHE=1 (use ccache as CMAKE_CXX_COMPILER_LAUNCHER when ccache is installed),
+#   Q4_CI_CTEST_EXCLUDE (a ctest -E regular expression of tests left out of this run).
 #
 # Output: the log of each step (also kept in BUILD_DIR/q4-ci-<step>.log), then one summary line, which is written to
 # BUILD_DIR/q4-ci-summary.txt as well and, under GitHub Actions, to the step outputs `summary` and `engine` (the path
@@ -381,9 +384,19 @@ else
     args=()
 fi
 args=(-S "$SRC_DIR" -B "$BUILD" "${GEN[@]+"${GEN[@]}"}" -DCMAKE_BUILD_TYPE=Release "${args[@]+"${args[@]}"}")
+if [ "${Q4_CI_EMU_TESTS:-$([ "$BACKEND" = cpu ] && echo 1 || echo 0)}" = 0 ]; then
+    args+=(-DQ4_BUILD_EMU_TESTS=OFF)
+fi
+if [ "${Q4_CI_CCACHE:-0}" = 1 ] && command -v ccache >/dev/null 2>&1; then
+    args+=(-DCMAKE_CXX_COMPILER_LAUNCHER=ccache -DQ4_VERSION=0.1.0-ci)
+fi
 case "$BACKEND" in
     cuda)
         args+=(-DMAYA_ENABLE_CUDA=ON "-DCMAKE_CUDA_COMPILER=$NVCC" "-DCMAKE_CUDA_ARCHITECTURES=$TLIST")
+        if [ "$JOBS" -ge 2 ] && [ -z "${Q4_CUDA_NVCC_THREADS:-}" ]; then
+            # Ninja already runs JOBS compiles in parallel; keep nvcc single-threaded per file to avoid oversubscription
+            args+=(-DQ4_CUDA_NVCC_THREADS=1)
+        fi
         if [ -n "${HOSTCXX:-}" ]; then
             # the same compiler for the C++ files and for nvcc: two libstdc++ otherwise (see the toolchain step)
             args+=("-DCMAKE_CUDA_HOST_COMPILER=$HOSTCXX")
@@ -469,13 +482,25 @@ if [ "$RUN_TESTS" = 1 ]; then
     if [ "$ST_BUILD" = ok ]; then
         group "tests (ctest)"
         t=$SECONDS
-        ctest --test-dir "$BUILD" --output-on-failure --timeout 900 --no-tests=error 2>&1 | tee "$BUILD/q4-ci-tests.log"
+        excl=()
+        if [ -n "${Q4_CI_CTEST_EXCLUDE:-}" ]; then
+            excl=(-E "$Q4_CI_CTEST_EXCLUDE")
+            say "tests left out of this run (Q4_CI_CTEST_EXCLUDE): $Q4_CI_CTEST_EXCLUDE"
+        fi
+        ctest --test-dir "$BUILD" --parallel "$JOBS" --output-on-failure --timeout 900 --no-tests=error \
+            ${excl[@]+"${excl[@]}"} 2>&1 | tee "$BUILD/q4-ci-tests.log"
         rc=${PIPESTATUS[0]}
         D_TESTS=$((SECONDS - t))
         endgroup
         TESTS_DESC=$(sed -n 's/.*tests passed, \([0-9]*\) tests* failed out of \([0-9]*\).*/\1 of \2 failed/p' \
             "$BUILD/q4-ci-tests.log" | tail -n 1)
-        case "$TESTS_DESC" in "0 of "*) TESTS_DESC="${TESTS_DESC#0 of } passed" ;; esac
+        case "$TESTS_DESC" in "0 of "*) TESTS_DESC="${TESTS_DESC#0 of }"; TESTS_DESC="${TESTS_DESC% failed} passed" ;; esac
+        if [ -z "$TESTS_DESC" ]; then
+            TESTS_DESC=$(sed -n 's/.*tests passed out of \([0-9]*\).*/\1 passed/p' "$BUILD/q4-ci-tests.log" | tail -n 1)
+        fi
+        if [ -n "${Q4_CI_CTEST_EXCLUDE:-}" ]; then
+            TESTS_DESC="${TESTS_DESC:+$TESTS_DESC; }left out: $Q4_CI_CTEST_EXCLUDE"
+        fi
         if [ "$rc" = 0 ]; then
             ST_TESTS=ok
         else

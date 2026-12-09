@@ -503,6 +503,9 @@ switch ($Backend) {
     }
     'cuda' {
         $cfg += @('-DMAYA_ENABLE_CUDA=ON', "-DCMAKE_CUDA_COMPILER=$(ConvertTo-CMakePath $Nvcc)", "-DCMAKE_CUDA_ARCHITECTURES=$TList")
+        if ([int]$Jobs -ge 2 -and -not $env:Q4_CUDA_NVCC_THREADS) {
+            $cfg += '-DQ4_CUDA_NVCC_THREADS=1'
+        }
         if ($env:CUDAHOSTCXX) {
             $cfg += "-DCMAKE_CUDA_HOST_COMPILER=$(ConvertTo-CMakePath $env:CUDAHOSTCXX)"
         } elseif ($IsWindows) {
@@ -704,13 +707,16 @@ if ($RunTests) {
             $null = New-Item -ItemType Directory -Force -Path $env:TMPDIR
         }
         $log = Join-Path $Build 'q4-ci-tests.log'
-        $rc = Invoke-Logged $log 'ctest' @('--test-dir', $Build, '--output-on-failure', '--timeout', '900', '--no-tests=error')
+        $rc = Invoke-Logged $log 'ctest' @('--test-dir', $Build, '--parallel', $Jobs, '--output-on-failure', '--timeout', '900', '--no-tests=error')
         $Dt.tests = Get-Seconds $w
         Stop-LogGroup
         $m = Select-String -LiteralPath $log -Pattern 'tests passed, ([0-9]+) tests? failed out of ([0-9]+)' | Select-Object -Last 1
         if ($m) {
             $Desc.tests = if ($m.Matches[0].Groups[1].Value -eq '0') { "$($m.Matches[0].Groups[2].Value) passed" } else {
                 "$($m.Matches[0].Groups[1].Value) of $($m.Matches[0].Groups[2].Value) failed" }
+        } else {
+            $m2 = Select-String -LiteralPath $log -Pattern 'tests passed out of ([0-9]+)' | Select-Object -Last 1
+            if ($m2) { $Desc.tests = "$($m2.Matches[0].Groups[1].Value) passed" }
         }
         if ($rc -eq 0) {
             $St.tests = 'ok'
