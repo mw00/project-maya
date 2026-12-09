@@ -572,6 +572,9 @@ Q4_DEV void q4k_qsa_score_tc(const q4_item & it, unsigned char * lds, const q4a_
     const int      warp = tid >> 5;
     const int      lane = tid & 31;
     const int      idim = a.idim;
+    if (idim < 32 || idim > 128 || (idim & 31) != 0) {
+        return;
+    }
     const uint32_t kt   = a.kv.kv_type;
 
     unsigned char * lp     = lds;
@@ -822,6 +825,9 @@ Q4_DEV void q4k_qsa_score_tc(const q4_item & it, unsigned char * lds, const q4a_
     const int      warp = tid >> 5;
     const int      lane = tid & 31;
     const int      idim = a.idim;
+    if (idim < 32 || idim > 128 || (idim & 31) != 0) {
+        return;
+    }
     const uint32_t kt   = a.kv.kv_type;
 
     unsigned char * lp     = lds;
@@ -1045,6 +1051,9 @@ Q4_DEV void q4k_qsa_score_tc(const q4_item & it, unsigned char * lds, const q4a_
     const int      row  = lane & 15;
     const int      hi   = lane >> 4;
     const int      idim = a.idim;
+    if (idim < 32 || idim > 128 || (idim & 31) != 0) {
+        return;
+    }
     const uint32_t kt   = a.kv.kv_type;
 
     unsigned char * lp     = lds;

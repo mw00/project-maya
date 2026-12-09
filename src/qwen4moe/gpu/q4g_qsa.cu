@@ -13,6 +13,9 @@
 #include "q4k_qsa.h"
 #include "q4k_sm75_tc_check.h"
 
+#include <atomic>
+#include <cstdio>
+
 constexpr int q4g_qsa_pool_nt       = 64;
 constexpr int q4g_qsa_score_nt      = 256;
 constexpr int q4g_qsa_topk_nt       = 512;
@@ -104,7 +107,16 @@ void q4g_qsa_select(q4g_stream_t s, const q4a_qsa_sel & a0, int max_pools, int t
 
 bool q4g_qsa_tc_supported(const q4a_qsa_sel & a, bool kernels2) {
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-    if (a.idim < 16 || a.idim > 128 || a.idim % 16 != 0 || a.ih <= 0 || a.seq.T_cap <= 8) {
+    if (a.ih <= 0 || a.seq.T_cap <= 8) {
+        return false;
+    }
+    if (a.idim < 32 || a.idim > 128 || a.idim % 32 != 0) {
+        static std::atomic<bool> logged{false};
+        if (a.idim > 0 && !logged.exchange(true, std::memory_order_relaxed)) {
+            std::fprintf(stderr,
+                         "[qsa] indexer head_dim=%d is not a multiple of 32 in [32, 128]; using general QSA score path\n",
+                         a.idim);
+        }
         return false;
     }
     if (a.kv.kv_type != q4a_kv_q8_0 && a.kv.kv_type != q4a_kv_f16) {
@@ -196,6 +208,13 @@ bool q4g_qsa_tc_supported(const q4a_qsa_sel & a, bool kernels2) {
 
 void q4g_qsa_select_pf(q4g_stream_t s, const q4a_qsa_sel & a0, int max_pools, float * score_buf, int ta_buf) {
     (void) q4k_qsa_sel_check(a0, max_pools, q4a_attn_ta);
+    if (a0.idim < 32 || a0.idim > 128 || a0.idim % 32 != 0) {
+        throw q4::error("qsa_select_pf: TC score kernel requires idim in {32, 64, 96, 128}, got " +
+                        std::to_string(a0.idim));
+    }
+    if (a0.kv.kv_type != q4a_kv_q8_0 && a0.kv.kv_type != q4a_kv_f16) {
+        throw q4::error("qsa_select_pf: TC score kernel requires Q8_0 or F16 KV");
+    }
     const unsigned gx = (unsigned) (q4a_kpool_pad(max_pools) / Q4_QSA_TC_BN);
     const int      ta_raw = score_buf != nullptr && ta_buf >= q4a_attn_ta ? ta_buf : q4a_attn_ta;
     const int      ta     = ta_raw & ~(Q4_QSA_TC_BM - 1);

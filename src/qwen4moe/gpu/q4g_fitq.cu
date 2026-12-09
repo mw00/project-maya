@@ -848,6 +848,27 @@ void q4g_fitq_check_w(const q4_wdesc & w, const char * who) {
     }
 }
 
+bool q4g_fitq_fast_shape_ok(const q4_wdesc & w, const char ** reason) {
+    const int32_t K        = w.n_in;
+    const int32_t N        = w.n_out;
+    const int32_t rot_in   = w.fitq_rot_in > 1 ? w.fitq_rot_in : 1;
+    const int32_t rot_out  = w.fitq_rot_out > 1 ? w.fitq_rot_out : 1;
+    const int32_t blk_rows = rot_out > 16 ? rot_out : 16;
+    if ((rot_in & (rot_in - 1)) != 0 || (K % rot_in) != 0) {
+        if (reason != nullptr) {
+            *reason = "rot_in must be a power of two dividing K";
+        }
+        return false;
+    }
+    if ((rot_out & (rot_out - 1)) != 0 || (N % blk_rows) != 0) {
+        if (reason != nullptr) {
+            *reason = "rot_out must be a power of two and max(rot_out, 16) must divide N";
+        }
+        return false;
+    }
+    return true;
+}
+
 uint64_t q4g_fitq_align4(uint64_t n) {
     return (n + 3ull) & ~3ull;
 }
@@ -2407,8 +2428,18 @@ void q4g_fitq_mm(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_t scr
         return;
     }
     if (fast) {
-        q4g_fitq_mm_fast(s, a, scratch, scratch_floats, caps);
-        return;
+        const char * reason = nullptr;
+        if (q4g_fitq_fast_shape_ok(a.w, &reason)) {
+            q4g_fitq_mm_fast(s, a, scratch, scratch_floats, caps);
+            return;
+        }
+        static std::atomic<bool> logged_shape{false};
+        if (!logged_shape.exchange(true, std::memory_order_relaxed)) {
+            std::fprintf(stderr,
+                         "[fitq] shape K=%d N=%d rot_in=%d rot_out=%d unsupported by fast path (%s); using general path\n",
+                         a.w.n_in, a.w.n_out, a.w.fitq_rot_in, a.w.fitq_rot_out,
+                         reason != nullptr ? reason : "invalid shape");
+        }
     }
     const int32_t K        = a.w.n_in;
     const int32_t N        = a.w.n_out;
