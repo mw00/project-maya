@@ -1025,10 +1025,12 @@ inline void q4s_k2_gdn_wy_state_body(const q4_item & it, unsigned char * lds, co
 }
 
 inline int q4s_k2_gdn_batch_chunks(const q4a_gdn & a, const q4_gpu_caps * caps) {
+    if (caps == nullptr || caps->l2_bytes == 0u) {
+        return 1;
+    }
     const int    nch_tot = (a.seq.T_cap + q4s_k2_gdn_c - 1) / q4s_k2_gdn_c;
     const size_t per_ch  = q4s_k2_chunk_bytes(a.Hk, a.Hv, a.S);
-    const size_t l2_b    = (caps != nullptr && caps->l2_bytes > 0u) ? caps->l2_bytes : ((size_t) 16u << 20);
-    const size_t budget  = (l2_b * 3u) / 4u;
+    const size_t budget  = (caps->l2_bytes * 3u) / 4u;
     int          bch     = per_ch > 0u ? (int) (budget / per_ch) : 1;
     if (bch < 1) {
         bch = 1;
