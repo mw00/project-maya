@@ -11807,6 +11807,16 @@ def hy4_mtp_step(a, d: Path, quant: str, models: Path | None = None, entry: dict
         link_published(f, e["files"][f.name], e["sha256"][f.name], hy4_places(models, f.name))
     if file_incomplete(e, f) and e["published"]:
         offer_download(a, f"{HY4}'s draft block ({e['download_gb']:.1f} GB, one file for every size)", d, [f], e)
+    if file_incomplete(e, f) and entry is None:
+        for alt in hy4_mtp_entries():
+            if alt["name"] == e["name"]:
+                continue
+            af = d / alt["name"]
+            if file_incomplete(alt, af) and models is not None:
+                link_published(af, alt["files"][af.name], alt["sha256"][af.name], hy4_places(models, af.name))
+            if not file_incomplete(alt, af):
+                e, f = alt, af
+                break
     if file_incomplete(e, f):
         return None
     if not sha256_checked(f, e["sha256"][f.name]):

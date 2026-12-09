@@ -2604,10 +2604,10 @@ then: no VRAM is kept for pictures, so they cost no context, no cache precision 
 (the engine's start line says `lent by the prompt buffers`). Images on the Models page turns them on or off; the details are under "Pictures" below.
 
 **Drafting with Maya's sizes:** they draft with Tencent's MTP block through the same `--mtp` as below. The sets made
-from the public release do not carry the block, so it comes as a file of its own (`Hy4-Flash-mtp-BF16.gguf`, 7.5 GB,
-about 4 GB of VRAM, or the pre-quantized `Hy4-Flash-mtp-Q3_K.gguf`, 1.69 GB, about 1.6 GB of VRAM with Q3_K routed
-experts and Q8_0 matrices, used automatically when present on disk or once published in `tools/hy4/download.json`, one
-file for every size, from Maya's repo). The setup puts it in
+from the public release do not carry the block, so it comes as a file of its own: by default the pre-quantized
+`Hy4-Flash-mtp-Q3_K.gguf` (1.69 GB, about 1.6 GB of VRAM, with Q3_K routed experts and Q8_0 matrices; the 7.5 GB
+`Hy4-Flash-mtp-BF16.gguf` block, about 4 GB of VRAM, remains available in Maya's repo as an alternative — one file for
+every size). The setup puts it in
 the model's folder and the pack (`tools/hy4/pack_gguf.py`, `--mtp FILE|none`) indexes it as one more file; the engine
 then finds the block as it does in a set that carries it. The setup
 turns drafting on where the block fits beside the model's own parts, and leaves it off (and the block

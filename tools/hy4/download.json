@@ -16,7 +16,7 @@
  "mtp_q3k": {
   "mtp/Hy4-Flash-mtp-Q3_K.gguf_file": [1686941344, "62b1212ba2773fe4246c0a577f1ea1372751f2ec6af99be43b41376d1d26218d"]
  },
- "mtp_q3k_revision": "",
+ "mtp_q3k_revision": "01d530efc9a6520541bf3f31e902cfe6b833f170",
  "ngram": {
   "Maya-XS/Hy4-Flash-Maya-XS-IQ2_XXS-00002-of-00002.gguf": [63360616160, "5819578b52eb1cda0945a716e0575331406d976b6eebc74db8544b3d478ad244"]
  },
