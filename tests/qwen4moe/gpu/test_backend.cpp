@@ -1597,6 +1597,209 @@ void test_dec_mm_and_gemvx_t1_vs_window() {
 #endif
 }
 
+// Verify T=1 vs verify-window (T=4) bit-for-bit parity on a long KV range (2,600 positions, > 64 chunks so slots
+// fold multiple chunks) for q4g_attn_fast (fast_slots=64 and 128) and canonical q4g_attn with Q8_0 KV.
+void test_long_kv_window_parity() {
+#if !defined(Q4_GPU_SYCL)
+    q4::gpu_backend_options opt{};
+    opt.devices = {0};
+    auto   ops  = q4::make_gpu_dev_ops(opt);
+    auto * gops = dynamic_cast<q4g_ops_base *>(ops.get());
+    CHECK(gops != nullptr, "long_kv_window_parity: q4g_ops_base missing");
+    if (gops == nullptr) {
+        return;
+    }
+    const q4_launch    L{0, q4_queue_compute};
+    const q4g_stream_t st = static_cast<q4g_stream_t>(gops->stream(L));
+
+    constexpr int32_t  N_KV       = 2600;  // > 2048 so Q8_0 chunks (82) saturate 64 slots and fold multiple chunks
+    constexpr int32_t  T          = 4;
+    constexpr int32_t  N0         = N_KV - T;
+    constexpr int32_t  NH         = 8;
+    constexpr int32_t  NKV        = 1;
+    constexpr int32_t  HD         = 256;
+    constexpr int32_t  PAGE_CELLS = 256;
+    constexpr int32_t  MAX_PAGES  = (N_KV + PAGE_CELLS - 1) / PAGE_CELLS;
+    constexpr uint32_t KT         = q4a_kv_q8_0;
+    const uint64_t     row_b      = q4a_kv_row_bytes(KT, HD);
+    const uint64_t     k_bytes    = (uint64_t) PAGE_CELLS * (uint64_t) NKV * row_b;
+    const uint64_t     page_bytes = 2u * k_bytes;
+
+    uint32_t rng   = 0x71c3a509u;
+    auto     nextf = [&]() -> float {
+        rng = rng * 1664525u + 1013904223u;
+        return ((float) (rng >> 8) * (1.0f / 16777216.0f) - 0.5f) * 1.5f;
+    };
+    auto nextb = [&]() -> uint8_t {
+        rng = rng * 1664525u + 1013904223u;
+        return (uint8_t) (rng >> 24);
+    };
+
+    // Fill KV pages with valid Q8_0 blocks (finite F16 scale in [0.004, 0.06] and signed int8 payload).
+    std::vector<uint8_t> h_pages((size_t) MAX_PAGES * (size_t) page_bytes, 0);
+    for (int32_t pg = 0; pg < MAX_PAGES; ++pg) {
+        uint8_t * pb = h_pages.data() + (size_t) pg * (size_t) page_bytes;
+        for (int32_t kv = 0; kv < 2; ++kv) {
+            uint8_t * base = pb + (size_t) kv * (size_t) k_bytes;
+            for (int32_t c = 0; c < PAGE_CELLS; ++c) {
+                uint8_t * row = base + (size_t) c * (size_t) row_b;
+                for (int32_t b = 0; b < HD / 32; ++b) {
+                    uint8_t *      bp = row + (size_t) b * 34u;
+                    const uint16_t d  = (uint16_t) (0x2400u + (nextb() & 0x03ffu));
+                    bp[0]             = (uint8_t) (d & 0xffu);
+                    bp[1]             = (uint8_t) (d >> 8);
+                    for (int j = 0; j < 32; ++j) {
+                        bp[2 + j] = nextb();
+                    }
+                }
+            }
+        }
+    }
+    std::vector<int32_t> h_ptab((size_t) MAX_PAGES);
+    for (int32_t pg = 0; pg < MAX_PAGES; ++pg) {
+        h_ptab[(size_t) pg] = MAX_PAGES - 1 - pg;  // reversed page table to exercise indirection
+    }
+    std::vector<int32_t> h_cpos((size_t) N_KV * 3u, 0);
+    for (int32_t c = 0; c < N_KV; ++c) {
+        h_cpos[(size_t) c * 3u + 0u] = c;
+    }
+    std::vector<float> h_q((size_t) T * (size_t) NH * (size_t) HD);
+    std::vector<float> h_g((size_t) T * (size_t) NH * (size_t) HD);
+    for (size_t i = 0; i < h_q.size(); ++i) {
+        h_q[i] = nextf();
+        h_g[i] = nextf();
+    }
+
+    auto * d_pages = static_cast<uint8_t *>(ops->alloc(0, h_pages.size(), q4_mem::device));
+    auto * d_ptab  = static_cast<int32_t *>(ops->alloc(0, h_ptab.size() * sizeof(int32_t), q4_mem::device));
+    auto * d_cpos  = static_cast<int32_t *>(ops->alloc(0, h_cpos.size() * sizeof(int32_t), q4_mem::device));
+    auto * d_q     = static_cast<float *>(ops->alloc(0, h_q.size() * sizeof(float), q4_mem::device));
+    auto * d_g     = static_cast<float *>(ops->alloc(0, h_g.size() * sizeof(float), q4_mem::device));
+    auto * d_out_w = static_cast<float *>(ops->alloc(0, h_q.size() * sizeof(float), q4_mem::device));
+    auto * d_out_1 = static_cast<float *>(ops->alloc(0, h_q.size() * sizeof(float), q4_mem::device));
+    constexpr int32_t MAX_SLOTS = 128;
+    const size_t      part_bytes =
+        (size_t) T * (size_t) NH * (size_t) MAX_SLOTS * (size_t) (HD + 2) * sizeof(float);
+    auto * d_part = static_cast<float *>(ops->alloc(0, part_bytes, q4_mem::device));
+
+    const uint64_t rec_hdr_b = (sizeof(q4_step) + 15u) & ~(uint64_t) 15u;
+    const size_t   rec_bytes = (size_t) rec_hdr_b + (size_t) T * 4u * sizeof(int32_t);
+    auto *         d_rec     = static_cast<uint8_t *>(ops->alloc(0, rec_bytes, q4_mem::device));
+
+    ops->copy(L, d_pages, h_pages.data(), h_pages.size());
+    ops->copy(L, d_ptab, h_ptab.data(), h_ptab.size() * sizeof(int32_t));
+    ops->copy(L, d_cpos, h_cpos.data(), h_cpos.size() * sizeof(int32_t));
+    ops->copy(L, d_q, h_q.data(), h_q.size() * sizeof(float));
+    ops->copy(L, d_g, h_g.data(), h_g.size() * sizeof(float));
+
+    auto upload_step = [&](int32_t n0, int32_t tc) {
+        std::vector<uint8_t> hrec(rec_bytes, 0);
+        q4_step              step{};
+        step.T       = tc;
+        step.n0      = n0;
+        step.slot    = 0;
+        step.off_pin = (uint32_t) rec_hdr_b;
+        std::memcpy(hrec.data(), &step, sizeof(step));
+        auto * pin = reinterpret_cast<int32_t *>(hrec.data() + rec_hdr_b);
+        for (int32_t t = 0; t < tc; ++t) {
+            pin[t * 4 + 0] = n0 + t;
+        }
+        ops->copy(L, d_rec, hrec.data(), rec_bytes);
+        ops->sync(L);
+    };
+
+    q4a_attn base{};
+    base.seq.step       = reinterpret_cast<const q4_step *>(d_rec);
+    base.seq.rec        = d_rec;
+    base.kv.pages       = d_pages;
+    base.kv.page_tab    = d_ptab;
+    base.kv.cell_pos    = d_cpos;
+    base.kv.n_ctx       = N_KV;
+    base.kv.page_cells  = PAGE_CELLS;
+    base.kv.max_pages   = MAX_PAGES;
+    base.kv.page_bytes  = page_bytes;
+    base.kv.k_off       = 0;
+    base.kv.v_off       = k_bytes;
+    base.kv.nkv         = NKV;
+    base.kv.hd          = HD;
+    base.kv.kv_type     = KT;
+    base.nh             = NH;
+    base.scale          = 1.0f / 16.0f;
+    base.kp             = 0;
+    base.ns_max         = q4a_attn_ns(N_KV);
+    base.part           = d_part;
+
+    std::vector<float> yw(h_q.size()), y1(h_q.size());
+    const int32_t      slot_cases[] = {64, 128};
+    for (int32_t fslots : slot_cases) {
+        upload_step(N0, T);
+        q4a_attn aw    = base;
+        aw.seq.T_cap   = T;
+        aw.fast_slots  = fslots;
+        aw.q           = d_q;
+        aw.gate        = d_g;
+        aw.out         = d_out_w;
+        q4g_attn_fast(st, aw);
+        ops->copy(L, yw.data(), d_out_w, yw.size() * sizeof(float));
+        ops->sync(L);
+
+        for (int32_t t = 0; t < T; ++t) {
+            upload_step(N0 + t, 1);
+            q4a_attn a1   = base;
+            a1.seq.T_cap  = 1;
+            a1.fast_slots = fslots;
+            a1.q          = d_q + (int64_t) t * NH * HD;
+            a1.gate       = d_g + (int64_t) t * NH * HD;
+            a1.out        = d_out_1 + (int64_t) t * NH * HD;
+            q4g_attn_fast(st, a1);
+        }
+        ops->copy(L, y1.data(), d_out_1, y1.size() * sizeof(float));
+        ops->sync(L);
+        CHECK(std::memcmp(yw.data(), y1.data(), yw.size() * sizeof(float)) == 0,
+              "q4g_attn_fast long KV (N_KV=%d, fast_slots=%d): T=%d window differs from T=1", N_KV, fslots, T);
+    }
+
+    // Also verify canonical q4g_attn on the same 2,600-position Q8_0 KV range.
+    {
+        upload_step(N0, T);
+        q4a_attn aw  = base;
+        aw.seq.T_cap = T;
+        aw.q         = d_q;
+        aw.gate      = d_g;
+        aw.out       = d_out_w;
+        q4g_attn(st, aw);
+        ops->copy(L, yw.data(), d_out_w, yw.size() * sizeof(float));
+        ops->sync(L);
+
+        for (int32_t t = 0; t < T; ++t) {
+            upload_step(N0 + t, 1);
+            q4a_attn a1  = base;
+            a1.seq.T_cap = 1;
+            a1.q         = d_q + (int64_t) t * NH * HD;
+            a1.gate      = d_g + (int64_t) t * NH * HD;
+            a1.out       = d_out_1 + (int64_t) t * NH * HD;
+            q4g_attn(st, a1);
+        }
+        ops->copy(L, y1.data(), d_out_1, y1.size() * sizeof(float));
+        ops->sync(L);
+        CHECK(std::memcmp(yw.data(), y1.data(), yw.size() * sizeof(float)) == 0,
+              "q4g_attn long KV (N_KV=%d): T=%d window differs from T=1", N_KV, T);
+    }
+
+    ops->release(0, d_pages, q4_mem::device);
+    ops->release(0, d_ptab, q4_mem::device);
+    ops->release(0, d_cpos, q4_mem::device);
+    ops->release(0, d_q, q4_mem::device);
+    ops->release(0, d_g, q4_mem::device);
+    ops->release(0, d_out_w, q4_mem::device);
+    ops->release(0, d_out_1, q4_mem::device);
+    ops->release(0, d_part, q4_mem::device);
+    ops->release(0, d_rec, q4_mem::device);
+    std::printf("  long_kv_window_parity: N_KV=%d Q8_0 T=1 == T=%d bit-for-bit (attn_fast slots 64/128 + attn)\n",
+                N_KV, T);
+#endif
+}
+
 // Verify MAYA_Q4_GPU_KERNELS2 policy (auto = on for FITQ, off for GGUF; off disables; --repeatable disables),
 // prove GGUF models launch zero kernels2 kernels in auto mode, and verify dec_bf16_v2 + hc_up_mix_bf16_v2 against
 // canonical kernels with 0-bit parity across T=1 vs T=4 and n_cu=36 vs 170.
@@ -3151,6 +3354,7 @@ int main(int argc, char ** argv) {
         try {
             test_verify_window_norm();
             test_dec_mm_and_gemvx_t1_vs_window();
+            test_long_kv_window_parity();
         } catch (const std::exception & e) {
             CHECK(false, "verify_window_norm: %s", e.what());
         }
@@ -3177,6 +3381,7 @@ int main(int argc, char ** argv) {
         try {
             test_verify_window_norm();
             test_dec_mm_and_gemvx_t1_vs_window();
+            test_long_kv_window_parity();
             test_kernels2_gguf_zero_and_parity(names[0]);
             test_repeatable_scale(names[0]);
             test_i8g128_imma();  // (the 8-bit tensor-core self-check and its dispatch: part of the plain run too)
@@ -3194,6 +3399,7 @@ int main(int argc, char ** argv) {
         try {
             test_verify_window_norm();
             test_dec_mm_and_gemvx_t1_vs_window();
+            test_long_kv_window_parity();
             test_kernels2_gguf_zero_and_parity(names[0]);
             test_repeatable_scale(names[0]);
         } catch (const std::exception & e) {
