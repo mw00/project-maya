@@ -1069,7 +1069,9 @@ class dev_backend final : public q4::backend {
         }
 
         // Decide whether to use multi-GPU pipelined micro-batching for this append.
-        const bool any_host_sel = parts_[0].f.host_sel || lane_any_;
+        // (the CPU lane serves steps of 8 inputs or fewer only; a pipelined micro-batch is larger, so the lane being
+        // on for short steps is no reason to read a prompt one card at a time: pipe_step_prep switches it off there)
+        const bool any_host_sel = parts_[0].f.host_sel;
         const bool can_pipe = n_dev_ > 1 && pipe_mb_env_ != 0 && pipe_slots_ >= 2 && hop_cap_ > 0 && !all &&
                               !opt.verify_window && !any_host_sel && !(ablate_on && q4::ablate_capture_on()) &&
                               tap_ids_.empty();
@@ -2889,6 +2891,13 @@ class dev_backend final : public q4::backend {
     // the step's own T; the one buffer it lays out by the capacity is smaller than an expert and holds no block), so a
     // short prompt takes back a small part and a full chunk all of it. MAYA_Q4_GPU_EXPERT_LEND_CHECK=1 compares every
     // staged expert with its RAM copy after each step (use_step).
+    // before a step of a pipelined micro-batch on this part
+    void pipe_step_prep(dev_part & pt, int64_t T) {
+        spare_scratch_out(pt, T);
+        if (pt.f.lane != nullptr) {
+            pt.f.lane->on = false;  // (RAM-held experts are read by the card in these steps)
+        }
+    }
     void spare_scratch_out(dev_part & pt, int64_t T) {
         if (pt.scratch_blocks.empty() || !tiers_) {
             return;
@@ -3889,7 +3898,7 @@ class dev_backend final : public q4::backend {
                         ops_->event_free(ev_up);
 
                         pt.f.rec = pt.rec_slots[(size_t) s];
-                        spare_scratch_out(pt, ch.st.T);
+                        pipe_step_prep(pt, ch.st.T);
                         q4_dev_forward_step(pt.f, ch.st);
 
                         if (d + 1 < N) {
@@ -4018,7 +4027,7 @@ class dev_backend final : public q4::backend {
 
                 upload_step_record(parts_[0], st, rec, parts_[0].L, parts_[0].rec_slots[(size_t) s]);
                 parts_[0].f.rec = parts_[0].rec_slots[(size_t) s];
-                spare_scratch_out(parts_[0], st.T);
+                pipe_step_prep(parts_[0], st.T);
                 q4_dev_forward_step(parts_[0].f, st);
 
                 const size_t hop_bytes = (size_t) (T * D) * sizeof(float);
@@ -4150,7 +4159,7 @@ class dev_backend final : public q4::backend {
             }
 
             parts_[0].f.rec = parts_[0].rec_slots[(size_t) s];
-            spare_scratch_out(parts_[0], st.T);
+            pipe_step_prep(parts_[0], st.T);
             q4_dev_forward_step(parts_[0].f, st);
 
             const size_t hop_bytes = (size_t) (T * D) * sizeof(float);
@@ -4165,7 +4174,7 @@ class dev_backend final : public q4::backend {
                     ev_up[(size_t) d] = -1;
                 }
                 pt.f.rec = pt.rec_slots[(size_t) s];
-                spare_scratch_out(pt, st.T);
+                pipe_step_prep(pt, st.T);
                 q4_dev_forward_step(pt.f, st);
             }
 
