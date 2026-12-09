@@ -3462,8 +3462,10 @@ class dev_backend final : public q4::backend {
         // The store keeps one record a model key: the RAM share, the cores and the window are part of the key here, so
         // that starts which differ in them (drafting on and off place a different share) each keep their record
         // instead of measuring again in turn.
-        const std::string model_key = (opt_.cal_model.empty() ? std::string("model") : opt_.cal_model) + "#ram" +
-                                      share_key + "c" + cores_key + "w" + win_key;
+        // A caller that names no model gets no record: the measurement is taken at every start instead of being kept
+        // under a name that every model would share.
+        const bool        keyed     = !opt_.cal_model.empty();
+        const std::string model_key = opt_.cal_model + "#ram" + share_key + "c" + cores_key + "w" + win_key;
         const std::string mem_key   = model_key + "|" + info_.name + "|" + gpu_key;
         static std::mutex                                         mu;
         static std::map<std::string, std::pair<std::string, int>> decided;  // this process: the sides, the threads
@@ -3478,14 +3480,14 @@ class dev_backend final : public q4::backend {
         {
             std::lock_guard<std::mutex> lk(mu);
             const auto                  it = decided.find(mem_key);
-            if (it != decided.end() && !opt_.cal_remeasure) {
+            if (keyed && it != decided.end() && !opt_.cal_remeasure) {
                 apply(it->second.first, it->second.second);
                 lane_go_online();
                 ram_note_ = lane_sides_say() + " (as measured on this PC at this start; rechecked as the model runs)";
                 return;
             }
         }
-        if (!opt_.cal_file.empty() && !opt_.cal_remeasure) {
+        if (keyed && !opt_.cal_file.empty() && !opt_.cal_remeasure) {
             q4::cal_record rec;
             std::string    warn;
             int64_t        threads = 0;
@@ -3532,11 +3534,11 @@ class dev_backend final : public q4::backend {
                                   : std::string()) +
                         ", same bits on " + std::to_string(t.n) + " tokens)";
         }
-        {
+        if (keyed) {
             std::lock_guard<std::mutex> lk(mu);
             decided[mem_key] = {lane_sides_text(on), lane_pool_->size()};
         }
-        if (!opt_.cal_file.empty()) {
+        if (keyed && !opt_.cal_file.empty()) {
             q4::cal_record rec;
             rec.kind = "ram_experts";
             rec.set("model", model_key);
