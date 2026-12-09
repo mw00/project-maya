@@ -17,6 +17,7 @@
 
 #include "gpu/q4a_common.h"
 #include "q4_dev.h"
+#include "q4_dev_forward.h"
 #include "q4_dev_step.h"
 #include "q4_gguf.h"
 #include "q4_model.h"
@@ -1132,6 +1133,31 @@ void test_wait_and_arena() {
     CHECK(throws([&] { a.take(8, 3); }));
 }
 
+void test_tc_budget() {
+    const std::string path = "bench/qwen4moe/q4tiny-full.gguf";
+    if (!std::ifstream(path)) {
+        return;
+    }
+    auto               m       = q4::model::load(path);
+    const q4_tc_budget b_small = q4_dev_tc_budget(*m, 8, 64, true, false);
+    CHECK(b_small.bytes() == 0);
+    const q4_tc_budget b_nohead = q4_dev_tc_budget(*m, 2048, 131072, false, false);
+    const q4_tc_budget b_2048   = q4_dev_tc_budget(*m, 2048, 131072, true, false);
+    CHECK(b_2048.w16 == (32ULL << 20));  // clamped at 32M uint16s (64 MiB each for w16 and w16_lo)
+    CHECK(b_2048.x16 >= b_2048.x16_lo && b_2048.x16_lo > 0);
+    CHECK(b_2048.wr >= b_nohead.wr && b_2048.wr <= 32768ULL);
+    CHECK(b_2048.cs > 0 && b_2048.hcg > 0);
+    const uint64_t expect_bytes = (2u * b_2048.w16 + b_2048.x16 + b_2048.x16_lo) * sizeof(uint16_t) +
+                                  (b_2048.wr + b_2048.cs + b_2048.hcg) * sizeof(float);
+    CHECK(b_2048.bytes() == expect_bytes);
+    const q4_tc_budget b_mtp = q4_dev_tc_budget(*m, 2048, 131072, true, true);
+    CHECK(b_mtp.x16_lo >= b_2048.x16_lo);
+    CHECK(b_mtp.bytes() >= b_2048.bytes());
+    std::printf("tc_budget: T=2048 ctx=131072 -> %.1f MiB (non-head %.1f MiB, with MTP %.1f MiB)\n",
+                (double) b_2048.bytes() / (1024.0 * 1024.0), (double) b_nohead.bytes() / (1024.0 * 1024.0),
+                (double) b_mtp.bytes() / (1024.0 * 1024.0));
+}
+
 }  // namespace
 
 int main() {
@@ -1142,6 +1168,7 @@ int main() {
         test_cells();
         test_wait_and_arena();
         test_state_kv();
+        test_tc_budget();
         test_builder_inputs();
         test_rope_and_inputs(&n_vals);
     } catch (const std::exception & ex) {

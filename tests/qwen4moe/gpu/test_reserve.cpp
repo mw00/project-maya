@@ -169,6 +169,8 @@ void test_squeezed(const std::string & name) {
         CHECK(d->refused() == 1, "squeezed: the refusal did not reach the backend (%d)", d->refused());
         CHECK(gpu->info().n_ctx == 512, "squeezed: n_ctx %lld", (long long) gpu->info().n_ctx);
         CHECK(gpu->memory().vram_used > 0, "squeezed: nothing in VRAM");
+        CHECK(gpu->info().description.find("placement retried 1x") != std::string::npos,
+              "squeezed: retry not noted in description: %s", gpu->info().description.c_str());
     }
     // (the whole device again once the backend is gone: the refused attempt's allocations were given back)
     CHECK(emu_free() == fr0, "squeezed: %zu bytes still allocated", fr0 - emu_free());

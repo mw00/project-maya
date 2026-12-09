@@ -496,15 +496,23 @@ class dev_backend final : public q4::backend {
 
         std::vector<std::string> notes;
         std::string              refused;
+        int                      retries     = 0;
+        uint64_t                 retry_extra = 0;
+        std::string              retry_first;
         for (const uint64_t extra : {uint64_t{0}, k_retry_step, 3 * k_retry_step, 7 * k_retry_step}) {
             try {
-                notes = place(lay, dis, extra);
+                notes       = place(lay, dis, extra);
+                retry_extra = extra;
                 refused.clear();
                 break;
             } catch (const std::exception & e) {
                 if (!is_out_of_memory(e)) {
                     throw;
                 }
+                if (retry_first.empty()) {
+                    retry_first = e.what();
+                }
+                ++retries;
                 refused = e.what();
                 unplace();
             }
@@ -512,6 +520,10 @@ class dev_backend final : public q4::backend {
         if (!refused.empty()) {
             throw error("GPU backend: " + di0.name + " has no room for this start after planning again with more of " +
                         "it left free: " + refused);
+        }
+        if (retries > 0) {
+            notes.push_back("placement retried " + std::to_string(retries) + "x (+" + fmt_mib(retry_extra) +
+                            " reserve) after OOM: " + retry_first);
         }
         guard.armed = false;
 
@@ -1651,6 +1663,20 @@ class dev_backend final : public q4::backend {
         return n;
     }
 
+    // The prompt workspace of a device (q4_dev_tc_budget), when this start can run a prompt-sized tensor-core step on
+    // it: a CUDA or HIP device, a chunk above 8 inputs, the batched prompt path on, not exact mode.
+    q4_tc_budget tc_need(bool is_head, bool has_mtp, const std::string & backend) const {
+        if ((backend != "cuda" && backend != "hip") || Tc_ <= 8 || opt_.repeatable || prefill_ == 0) {
+            return {};
+        }
+        if (const char * e = std::getenv("MAYA_Q4_GPU_GEMMTC")) {
+            if (std::atoi(e) == 0) {
+                return {};
+            }
+        }
+        return q4_dev_tc_budget(m_, Tc_, opt_.n_ctx, is_head, has_mtp);
+    }
+
     uint64_t dev_base_fixed(int d, uint64_t rec_bytes) const {
         const q4::hparams & hp = m_.hp();
         const uint64_t      T  = (uint64_t) Tc_;
@@ -1676,6 +1702,7 @@ class dev_backend final : public q4::backend {
         if (m_.file().is_fitq()) {
             fixed += 4 * fitq_scratch_floats(hp, Tc_, (int64_t) k0, &parts_[(size_t) d].di.caps) + 256;
         }
+        fixed += tc_need(is_head, has_mtp, parts_[(size_t) d].di.backend).bytes();
         fixed += (64ull << 20);
         return fixed;
     }
@@ -1710,6 +1737,7 @@ class dev_backend final : public q4::backend {
         if (m_.file().is_fitq()) {
             n.fixed += 4 * fitq_scratch_floats(hp, Tc_, (int64_t) k0, &pt.di.caps) + 256;
         }
+        n.fixed += tc_need(pt.has_head, pt.has_mtp, pt.di.backend).bytes();
         n.fixed += (64ull << 20);
         return n;
     }
@@ -2379,7 +2407,11 @@ class dev_backend final : public q4::backend {
         try {
             q4w_upload(*ops_, plan_);
         } catch (const std::exception & e) {
-            throw error(std::string("GPU backend: while placing the weights: ") + e.what());
+            throw error(std::string("GPU backend: while placing the weights: ") + e.what() +
+                        (is_out_of_memory(e)
+                             ? " - a shorter --max-context, --kv q8 or more --reserve-gb leaves the card the room "
+                               "(the routed experts that no longer fit are kept in RAM)"
+                             : ""));
         }
         validate_gpu_weights(plan_.dev);
         tiers_.reset(new q4_expert_tiers(*ops_, plan_, Tc_, hot, opt_.lane_threads));
@@ -2599,6 +2631,19 @@ class dev_backend final : public q4::backend {
             if (m_.file().is_fitq()) {
                 fb_->reserve_fitq(d, fitq_scratch_floats(hp, Tc_, k0, &pt.di.caps));
             }
+            const q4_tc_budget tcb = tc_need(pt.has_head, pt.has_mtp, pt.di.backend);
+            if (tcb.bytes() > 0) {
+                try {
+                    fb_->reserve_tc(d, tcb);
+                } catch (const std::exception & e) {
+                    throw error(std::string("GPU backend: while placing the prompt workspace on device ") +
+                                std::to_string(d) + " (" + fmt_mib(tcb.bytes()) + "): " + e.what() +
+                                (is_out_of_memory(e)
+                                     ? " - a shorter --max-context, --kv q8 or more --reserve-gb leaves the card the "
+                                       "room (the routed experts that no longer fit are kept in RAM)"
+                                     : ""));
+                }
+            }
         }
         sync_all();
         return notes;
@@ -2606,6 +2651,12 @@ class dev_backend final : public q4::backend {
 
     void unplace() {
         for (dev_part & pt : parts_) {
+            if (fb_ != nullptr) {
+                try {
+                    fb_->reserve_tc(pt.dev, q4_tc_budget{});
+                } catch (...) {
+                }
+            }
             for (void * p : pt.allocs) {
                 try {
                     ops_->release(pt.dev, p, q4_mem::device);
@@ -2729,6 +2780,9 @@ class dev_backend final : public q4::backend {
                 }
                 if (head) {
                     f += 4 * std::min<uint64_t>(64, (uint64_t) T) * hp.n_vocab;
+                }
+                if ((dis[d].backend == "cuda" || dis[d].backend == "hip") && prefill_ != 0) {
+                    f += q4_dev_tc_budget(m_, T, opt.n_ctx, head, opt.mtp && head).bytes();
                 }
                 f += 64ull << 20;
             }

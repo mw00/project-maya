@@ -243,6 +243,11 @@ std::vector<int> q4_dev_forward_kept_bufs();
 // The residual stream buffer (B_RES, [T_cap][D] floats) of a forward stage (used for peer hops between devices).
 float * q4_dev_forward_res(q4_fwd & f);
 
+// The peak of the prompt workspace (q4_tc_budget) for a device stage that reads prompt chunks of up to T_cap inputs:
+// from the model's shapes, the head's and the MTP block's included when the device holds them. Zero for T_cap <= 8
+// (no prompt-sized step). The backend counts it in the plan (dev_need, dev_base_fixed) and hands it to reserve_tc.
+q4_tc_budget q4_dev_tc_budget(const q4::model & m, int32_t T_cap, int64_t n_ctx, bool is_head, bool has_mtp);
+
 // The int32 values of q4_fwd::dev_i32 for a step of up to T_cap inputs.
 int64_t q4_dev_forward_ints(const q4::model & m, int32_t T_cap, int64_t n_ctx);
 
