@@ -103,14 +103,15 @@ bool make_model(const std::string& dir, Model& m) {
     m.plain.paths = m.files.paths;
     return m.files.buf[0] != os::kBadFd && m.files.buf[1] != os::kBadFd;
 }
-bool same(const Model& m, int layer, int e, int r, const uint8_t* p) {
-    const ExpertStore::Geo& g = m.geo[(size_t) layer];
+bool same(const std::vector<ExpertStore::Geo>& geo, int layer, int e, int r, const uint8_t* p) {
+    const ExpertStore::Geo& g = geo[(size_t) layer];
     const uint64_t off = g.off[r] + (uint64_t) e * g.stride[r];
     if (((uintptr_t) p) % 4096 != off % 4096) return false;   // (the page offset the file's mapping has it at)
     for (uint64_t i = 0; i < g.bytes[r]; ++i)
         if (p[i] != byte_at(g.file[r], off + i)) return false;
     return true;
 }
+bool same(const Model& m, int layer, int e, int r, const uint8_t* p) { return same(m.geo, layer, e, r, p); }
 
 // reads held back per expert until the test lets them go; every read noted
 struct Gate {
@@ -181,7 +182,8 @@ bool make_store(const Model& m, const Mk& k, ExpertStore& st) {
 }
 
 // a window's ask of experts es of layer l: every one handed out, then released; returns the kinds begin() gave
-std::vector<uint8_t> ask(ExpertStore& st, const Model& m, int l, const std::vector<int>& es, bool check = true) {
+std::vector<uint8_t> ask(ExpertStore& st, const std::vector<ExpertStore::Geo>& geo, int l, const std::vector<int>& es,
+                         bool check = true) {
     ExpertStore::Hold h;
     st.begin(l, es.data(), (int) es.size(), h);
     const std::vector<uint8_t> kinds = h.st;
@@ -191,11 +193,34 @@ std::vector<uint8_t> ask(ExpertStore& st, const Model& m, int l, const std::vect
         for (int i : out) {
             ++got;
             if (check && h.st[(size_t) i] == ExpertStore::kHit)
-                for (int r = 0; r < 3; ++r) EXPECT(same(m, l, h.e[(size_t) i], r, st.mat(h, i, r)));
+                for (int r = 0; r < 3; ++r) EXPECT(same(geo, l, h.e[(size_t) i], r, st.mat(h, i, r)));
         }
     EXPECT(got == es.size());
     st.release(h);
     return kinds;
+}
+std::vector<uint8_t> ask(ExpertStore& st, const Model& m, int l, const std::vector<int>& es, bool check = true) {
+    return ask(st, m.geo, l, es, check);
+}
+
+// per_layer: the fake model with layer 0's experts made smaller (5001 bytes a matrix, at the same places): its slot
+// 3 x 12288 = 36864 bytes, layers 1-2's 20480 + 20480 + 16384 = 57344
+std::vector<ExpertStore::Geo> small_first(const Model& m) {
+    std::vector<ExpertStore::Geo> geo = m.geo;
+    for (int r = 0; r < 3; ++r) geo[0].bytes[r] = 5001;
+    return geo;
+}
+constexpr size_t kSmall = 36864, kBig = 57344;
+bool make_layered(const Model& m, const std::vector<ExpertStore::Geo>& geo, size_t budget, size_t chunk, bool per_layer,
+                  ExpertStore& st, std::function<uint64_t()> avail = nullptr) {
+    ExpertStore::Cfg c;
+    c.budget = budget;
+    c.chunk_slots = chunk;
+    c.readers = 2;
+    c.per_layer = per_layer;
+    c.ram_avail = std::move(avail);
+    std::string err;
+    return st.init(c, geo, m.plain, err);
 }
 
 void test_auto_size() {
@@ -581,6 +606,93 @@ void test_put(const Model& m) {
     }
 }
 
+// per_layer: each layer's slot sized to its own experts (its own layout); off, every slot the largest layer's
+void test_layer_layout(const Model& m) {
+    const std::vector<ExpertStore::Geo> geo = small_first(m);
+    EXPECT(ExpertStore::slot_layout(geo) == kBig);
+    EXPECT(ExpertStore::slot_layout({geo[0]}) == kSmall);
+    ExpertStore on, off;
+    EXPECT(make_layered(m, geo, 4 * kBig, 4, true, on));
+    EXPECT(make_layered(m, geo, 4 * kBig, 4, false, off));
+    EXPECT(on.layer_slot_bytes(0) == kSmall && on.layer_slot_bytes(1) == kBig && on.layer_slot_bytes(2) == kBig);
+    EXPECT(off.layer_slot_bytes(0) == kBig && off.layer_slot_bytes(1) == kBig);
+    EXPECT(on.layer_slot_bytes(3) == kBig);   // (layer 3: the store covers it, its reads fail)
+}
+
+// the same budget holds more of the smaller layer's experts, their bytes where they belong
+void test_per_layer_more(const Model& m) {
+    const std::vector<ExpertStore::Geo> geo = small_first(m);
+    std::vector<std::pair<int, int>> list;
+    for (int e = 0; e < kExp; ++e) list.push_back({0, e});
+    {
+        ExpertStore st;
+        EXPECT(make_layered(m, geo, 4 * kBig, 4, false, st));
+        EXPECT(st.preload(list, 0) == 4);
+    }
+    ExpertStore st;
+    EXPECT(make_layered(m, geo, 4 * kBig, 4, true, st));
+    EXPECT(st.preload(list, 0) == 6);   // (229376 / 36864: a chunk of 4, then one of 2)
+    EXPECT(st.slots_now() == 6 && st.held() == 6);
+    EXPECT(st.bytes_now() == 6 * kSmall);
+    for (int e = 0; e < 6; ++e) EXPECT(st.has(0, e));
+    const std::vector<uint8_t> a = ask(st, geo, 0, {0, 1, 2, 3, 4, 5});
+    EXPECT(std::count(a.begin(), a.end(), ExpertStore::kHit) == 6);
+}
+
+// mixed sizes: a big expert takes only a big slot; a small one any slot its size or more; preload goes on past a
+// size it has no room for
+void test_per_layer_mixed(const Model& m) {
+    const std::vector<ExpertStore::Geo> geo = small_first(m);
+    ExpertStore st;
+    EXPECT(make_layered(m, geo, 3 * kBig, 2, true, st));   // (172032 bytes)
+    // small chunk of 2 (73728), big chunk of 1 (57344: the budget holds no second), L1/1 no room - on to the next -,
+    // a small chunk of 1 (36864): 167936 in all
+    EXPECT(st.preload({{0, 0}, {1, 0}, {0, 1}, {1, 1}, {0, 2}}, 0) == 4);
+    EXPECT(st.has(0, 0) && st.has(1, 0) && st.has(0, 1) && !st.has(1, 1) && st.has(0, 2));
+    EXPECT(st.bytes_now() == 3 * kSmall + kBig);
+    const std::vector<uint8_t> a = ask(st, geo, 1, {1});   // (a big one: only L1/0's slot will do)
+    EXPECT(a.size() == 1 && a[0] == ExpertStore::kMiss);
+    EXPECT(!st.has(1, 0) && st.has(1, 1) && st.has(0, 0) && st.has(0, 1) && st.has(0, 2));
+    const std::vector<uint8_t> b = ask(st, geo, 0, {3});   // (a small one: the coldest - preload's last, L0/2)
+    EXPECT(b.size() == 1 && b[0] == ExpertStore::kMiss);
+    EXPECT(!st.has(0, 2) && st.has(0, 3) && st.has(1, 1));
+    ask(st, geo, 0, {0});
+    ask(st, geo, 0, {1});
+    ask(st, geo, 0, {3});   // (the order now, oldest first: L1/1, L0/0, L0/1, L0/3)
+    const std::vector<uint8_t> c = ask(st, geo, 0, {4});   // (a small one may take the big slot, the oldest)
+    EXPECT(c.size() == 1 && c[0] == ExpertStore::kMiss);
+    EXPECT(!st.has(1, 1) && st.has(0, 4) && st.has(0, 0) && st.has(0, 1) && st.has(0, 3));
+    const int s = st.acquire(0, 4);   // (the big slot pinned)
+    EXPECT(s >= 0);
+    const std::vector<uint8_t> d = ask(st, geo, 2, {5});   // (a big one: the small slots won't do)
+    EXPECT(d.size() == 1 && d[0] == ExpertStore::kNone);
+    EXPECT(st.has(0, 0) && st.has(0, 1) && st.has(0, 3) && st.counts().no_slot.load() == 1);
+    if (s >= 0) st.unpin(s);
+    const std::vector<uint8_t> e = ask(st, geo, 2, {5});   // (the big slot again, whatever it holds)
+    EXPECT(e.size() == 1 && e[0] == ExpertStore::kMiss);
+    EXPECT(!st.has(0, 4) && st.has(2, 5) && st.has(0, 0) && st.has(0, 1) && st.has(0, 3));
+    EXPECT(st.held() == 4 && st.counts().failed.load() == 0);
+}
+
+// RAM short: chunks of either size given back from the end, the bytes counted; grown again once RAM is free
+void test_per_layer_shrink(const Model& m) {
+    const uint64_t G = 1ull << 30;
+    std::atomic<uint64_t> avail{100 * G};
+    const std::vector<ExpertStore::Geo> geo = small_first(m);
+    ExpertStore st;
+    EXPECT(make_layered(m, geo, 4 * kBig, 2, true, st, [&] { return avail.load(); }));
+    EXPECT(st.preload({{1, 0}, {0, 0}, {0, 1}, {0, 2}}, 0) == 4);   // (big chunk of 2, small chunk of 2, small of 1)
+    EXPECT(st.slots_now() == 5 && st.bytes_now() == 2 * kBig + 3 * kSmall);
+    avail = 3 * G;
+    EXPECT(st.watch() == 3);
+    EXPECT(st.slots_now() == 0 && st.held() == 0 && st.bytes_now() == 0);
+    avail = 100 * G;
+    EXPECT(st.watch() == 0);
+    const std::vector<uint8_t> a = ask(st, geo, 1, {2});
+    EXPECT(a.size() == 1 && a[0] == ExpertStore::kMiss);
+    EXPECT(st.slots_now() == 2 && st.bytes_now() == 2 * kBig);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -605,6 +717,10 @@ int main(int argc, char** argv) {
     test_shrink(m);
     test_split(m);
     test_put(m);
+    test_layer_layout(m);
+    test_per_layer_more(m);
+    test_per_layer_mixed(m);
+    test_per_layer_shrink(m);
     if (failures == 0) std::fprintf(stderr, "ds4_store_test: ALL OK\n");
     else std::fprintf(stderr, "ds4_store_test: %d FAILED\n", failures);
     return failures == 0 ? 0 : 1;

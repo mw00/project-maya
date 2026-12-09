@@ -12,6 +12,9 @@
 //    asked for becomes a demand read, and a guess still queued once the token is past its layer is dropped unread
 //  - the slots come in chunks as they are first needed, while `grow_room` of RAM stays free beside them; watch() gives
 //    chunks back from the end when the free RAM falls below `floor`
+//  - per_layer (DS4_STORE_PER_LAYER=1): each layer's slots sized to its own experts, not the largest layer's - a
+//    pack that mixes types by layer holds more experts in the same RAM.  The slots come in sizes (one a layer's
+//    layout); an expert takes a slot of its size or larger, and gives way only to one that fits
 //  - put(): an expert whose bytes are in memory already (one the VRAM cache gives back to the CPU lane) copied into a
 //    slot - no read
 // Host code only (no GPU runtime): tests/ds4_store_test.cpp runs it over a file of fake experts.
@@ -20,6 +23,7 @@
 #include "ds4_os.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -81,6 +85,7 @@ public:
         // (Windows) each reader its own FILE_FLAG_NO_BUFFERING handles (os::open_unbuffered) - Windows' unbuffered
         // reads of a mapped file take a slow path (ds4_os.hpp), so off by default there: the buffered handles
         bool unbuffered = false;
+        bool per_layer = false;                // each layer's slots its own size (off: every slot the largest layer's)
         std::function<uint64_t()> ram_avail;   // the RAM this process can still get (null or ~0: unknown)
         std::function<void(const ReadNote&)> before_read;   // (tests) called by a reader before each read
     };
@@ -120,7 +125,7 @@ public:
         }
         q_cv_.notify_all();
         for (std::thread& t : th_) t.join();   // (a read under way ends first: it writes into a chunk)
-        for (const auto& c : chunks_) os::anon_free(c.first, c.second);
+        for (const Chunk& c : chunks_) os::anon_free(c.p, c.bytes);
     }
 
     /// a slot's bytes for these layers, and where matrix r's region starts in it (tr): each region holds the aligned
@@ -152,7 +157,26 @@ public:
             err = "the RAM store: no layer of experts to hold";
             return false;
         }
-        nmax_ = cfg_.budget / slot_bytes_;
+        ltr_.assign(geo_.size(), std::array<size_t, 3>{tr_[0], tr_[1], tr_[2]});
+        lcls_.assign(geo_.size(), -1);
+        std::vector<size_t> lb(geo_.size(), slot_bytes_);
+        if (cfg_.per_layer)
+            for (size_t l = 0; l < geo_.size(); ++l)
+                if (geo_[l].n_exp > 0) {
+                    size_t t[3];
+                    lb[l] = slot_layout({geo_[l]}, t);
+                    ltr_[l] = {t[0], t[1], t[2]};
+                }
+        cls_bytes_.clear();
+        for (size_t l = 0; l < geo_.size(); ++l)
+            if (geo_[l].n_exp > 0) cls_bytes_.push_back(lb[l]);
+        std::sort(cls_bytes_.begin(), cls_bytes_.end());
+        cls_bytes_.erase(std::unique(cls_bytes_.begin(), cls_bytes_.end()), cls_bytes_.end());
+        for (size_t l = 0; l < geo_.size(); ++l)
+            if (geo_[l].n_exp > 0)
+                lcls_[l] = (int) (std::lower_bound(cls_bytes_.begin(), cls_bytes_.end(), lb[l]) - cls_bytes_.begin());
+        free_.assign(cls_bytes_.size(), std::vector<int>{});
+        nmax_ = cfg_.budget / cls_bytes_.front();
         if (nmax_ == 0) {
             err = "the RAM store: its size holds no expert";
             return false;
@@ -173,14 +197,20 @@ public:
     }
 
     size_t slot_bytes() const { return slot_bytes_; }
-    size_t slots_max() const { return nmax_; }
+    size_t slots_max() const { return nmax_; }   // (per_layer: of the smallest size - the most there could be)
+    /// a slot's bytes for `layer`'s experts (0: a layer the store does not cover)
+    size_t layer_slot_bytes(int layer) const { return covers(layer) ? cls_bytes_[(size_t) lcls_[(size_t) layer]] : 0; }
+    size_t bytes_now() const {   // (allocated)
+        std::lock_guard<std::mutex> lk(mu_);
+        return bytes_alloc_;
+    }
     size_t slots_now() const {   // (allocated)
         std::lock_guard<std::mutex> lk(mu_);
         return nalloc_;
     }
     size_t held() const {   // (slots holding an expert, or reading one)
         std::lock_guard<std::mutex> lk(mu_);
-        return nalloc_ - free_.size();
+        return nalloc_ - nfree();
     }
     const Counts& counts() const { return counts_; }
     bool covers(int layer) const { return layer >= 0 && layer < (int) geo_.size() && geo_[(size_t) layer].n_exp > 0; }
@@ -227,7 +257,7 @@ public:
                 continue;
             }
             counts_.misses.fetch_add(1, std::memory_order_relaxed);
-            s = take_slot(true);
+            s = take_slot(layer, true);
             if (s < 0) {
                 counts_.no_slot.fetch_add(1, std::memory_order_relaxed);
                 continue;
@@ -291,7 +321,7 @@ public:
     /// expert i's matrix r in its slot (kHit), else null (read it in place)
     const uint8_t* mat(const Hold& h, int i, int r) const {
         if (h.st[(size_t) i] != kHit) return nullptr;
-        return slots_[(size_t) h.slot[(size_t) i]].base + tr_[r] + lead(h.layer, h.e[(size_t) i], r);
+        return slots_[(size_t) h.slot[(size_t) i]].base + ltr_[(size_t) h.layer][r] + lead(h.layer, h.e[(size_t) i], r);
     }
     void release(Hold& h) {
         if (!covers(h.layer)) return;
@@ -310,7 +340,7 @@ public:
         if (!covers(layer) || e < 0 || e >= geo_[(size_t) layer].n_exp) return false;
         std::lock_guard<std::mutex> lk(mu_);
         if (where_[(size_t) layer][(size_t) e] >= 0) return false;
-        const int s = take_slot(true);
+        const int s = take_slot(layer, true);
         if (s < 0) return false;
         fill(s, layer, e, true, 0, false);
         counts_.guesses.fetch_add(1, std::memory_order_relaxed);
@@ -365,8 +395,11 @@ public:
                 const int layer = list[k].first, e = list[k].second;
                 if (!covers(layer) || e < 0 || e >= geo_[(size_t) layer].n_exp) continue;
                 if (where_[(size_t) layer][(size_t) e] >= 0) continue;
-                const int s = take_slot(false);
-                if (s < 0) break;
+                const int s = take_slot(layer, false);
+                if (s < 0) {
+                    if (cls_bytes_.size() == 1) break;
+                    continue;   // (per_layer: no room for this size - the others may have it)
+                }
                 fill(s, layer, e, false, 0, true);
                 mine.push_back(s);
             }
@@ -400,7 +433,7 @@ public:
         {
             std::lock_guard<std::mutex> lk(mu_);
             if (where_[(size_t) layer][(size_t) e] >= 0) return false;
-            s = take_slot(true);
+            s = take_slot(layer, true);
             if (s < 0) return false;
             Slot& sp = slots_[(size_t) s];   // (loading, pinned: nothing takes it while the copy runs)
             sp.layer = layer;
@@ -414,7 +447,7 @@ public:
             link_back(s);
         }
         const Geo& g = geo_[(size_t) layer];
-        for (int r = 0; r < 3; ++r) std::memcpy(slots_[(size_t) s].base + tr_[r] + lead(layer, e, r), src[r], (size_t) g.bytes[r]);
+        for (int r = 0; r < 3; ++r) std::memcpy(slots_[(size_t) s].base + ltr_[(size_t) layer][r] + lead(layer, e, r), src[r], (size_t) g.bytes[r]);
         {
             std::lock_guard<std::mutex> lk(mu_);
             Slot& sp = slots_[(size_t) s];
@@ -451,7 +484,7 @@ public:
     }
     const uint8_t* mat_of(int s, int r) const {
         const Slot& sp = slots_[(size_t) s];
-        return sp.base + tr_[r] + lead(sp.layer, sp.e, r);
+        return sp.base + ltr_[(size_t) sp.layer][r] + lead(sp.layer, sp.e, r);
     }
     void unpin(int s) {
         std::lock_guard<std::mutex> lk(mu_);
@@ -510,11 +543,17 @@ private:
     struct Slot {
         uint8_t* base = nullptr;            // (page-aligned; null: its chunk is not allocated)
         int layer = -1, e = -1, pin = 0;
+        int cls = 0;                        // its size (cls_bytes_)
         uint8_t state = kFree;              // (mu_)
         bool guess = false;                 // read on a guess, not asked for since
         int prev = -1, next = -1;           // the policy's order (oldest first): every slot not free
         std::atomic<int> left{0};           // its matrices' reads still to land
         std::atomic<bool> bad{false};       // a read failed
+    };
+    struct Chunk {
+        uint8_t* p = nullptr;
+        size_t bytes = 0, first = 0, n = 0;   // (its slots: first .. first + n)
+        int cls = 0;
     };
     struct Job {
         int slot = -1, layer = -1, e = -1, r = 0, file = -1;
@@ -562,7 +601,7 @@ private:
         sp.pin = 0;
         sp.guess = false;
         sp.state = kFree;
-        free_.push_back(s);
+        free_[(size_t) sp.cls].push_back(s);
     }
     // a slot whose reads have all landed: read (whole) or empty again (a read failed)
     void settle(int s) {
@@ -617,7 +656,7 @@ private:
                 j.file = g.file[r];
                 j.off = g.off[r] + (uint64_t) e * g.stride[r];
                 j.len = g.bytes[r];
-                j.dst = sp.base + tr_[r];
+                j.dst = sp.base + ltr_[(size_t) layer][r];
                 j.guess = guess;
                 (guess ? guess_q_ : demand_q_).push_back(j);
             }
@@ -625,10 +664,12 @@ private:
         q_cv_.notify_all();
         counts_.bytes.fetch_add((int64_t) (g.bytes[0] + g.bytes[1] + g.bytes[2]), std::memory_order_relaxed);
     }
-    // a chunk more, while the budget and the free RAM allow (mu_ held)
-    bool grow() {
+    // a chunk more of size c's slots, while the budget and the free RAM allow (mu_ held)
+    bool grow(int c) {
         if (!grow_ok_ || nalloc_ >= nmax_) return false;
-        const size_t n = std::min(chunk_slots_, nmax_ - nalloc_), bytes = n * slot_bytes_;
+        const size_t sb = cls_bytes_[(size_t) c], left = cfg_.budget > bytes_alloc_ ? cfg_.budget - bytes_alloc_ : 0;
+        const size_t n = std::min(std::min(chunk_slots_, nmax_ - nalloc_), left / sb), bytes = n * sb;
+        if (n == 0) return false;
         const uint64_t av = cfg_.ram_avail ? cfg_.ram_avail() : ~uint64_t{0};
         if (av != ~uint64_t{0} && av < (uint64_t) bytes + cfg_.grow_room) {
             grow_ok_ = false;   // (until watch() sees the room)
@@ -639,17 +680,20 @@ private:
             grow_ok_ = false;
             return false;
         }
-        chunks_.push_back({p, bytes});
+        chunks_.push_back(Chunk{p, bytes, nalloc_, n, c});
         for (size_t i = n; i-- > 0;) {   // (the lowest first out of free_)
-            slots_[nalloc_ + i].base = p + i * slot_bytes_;
-            free_.push_back((int) (nalloc_ + i));
+            slots_[nalloc_ + i].base = p + i * sb;
+            slots_[nalloc_ + i].cls = c;
+            free_[(size_t) c].push_back((int) (nalloc_ + i));
         }
         nalloc_ += n;
+        bytes_alloc_ += bytes;
         return true;
     }
-    // the slot to give up: the oldest unpinned read one (lru), or of those the lowest heat, the oldest of equals (lfu).
-    // -1: none - or a landed read failed on the way and freed its slot (mu_ held)
-    int victim() {
+    // the slot to give up for an expert of size `need`: of the slots that size or larger, the oldest unpinned read one
+    // (lru), or of those the lowest heat, the oldest of equals (lfu).  -1: none - or a landed read failed on the way
+    // and freed a slot that fits (mu_ held)
+    int victim(int need) {
         int best = -1;
         float bh = 0.0f;
         for (int s = head_; s >= 0;) {
@@ -657,9 +701,9 @@ private:
             const int nx = sp.next;
             if (sp.state == kLoading) {
                 settle(s);
-                if (!free_.empty()) return -1;
+                if (free_fits(need)) return -1;
             }
-            if (sp.state == kReady && sp.pin == 0) {
+            if (sp.state == kReady && sp.pin == 0 && sp.cls >= need) {
                 if (cfg_.policy == kLru) return s;
                 const float h = heat_[(size_t) sp.layer][(size_t) sp.e];
                 if (best < 0 || h < bh) {
@@ -671,27 +715,47 @@ private:
         }
         return best;
     }
-    // a slot for a new expert: a free one, a new chunk's, or (evict) one given up (mu_ held); -1: none
-    int take_slot(bool evict) {
-        if (free_.empty()) grow();
-        if (free_.empty() && evict) {
-            const int v = victim();
+    size_t nfree() const {
+        size_t n = 0;
+        for (const auto& f : free_) n += f.size();
+        return n;
+    }
+    bool free_fits(int need) const {
+        for (size_t c = (size_t) need; c < free_.size(); ++c)
+            if (!free_[c].empty()) return true;
+        return false;
+    }
+    int pop_free(int c) {
+        const int s = free_[(size_t) c].back();
+        free_[(size_t) c].pop_back();
+        return s;
+    }
+    // a slot for an expert of `layer`: a free one of its size, a new chunk's, a free larger one, or (evict) one given
+    // up (mu_ held); -1: none
+    int take_slot(int layer, bool evict) {
+        const int need = lcls_[(size_t) layer];
+        for (;;) {
+            if (!free_[(size_t) need].empty()) return pop_free(need);
+            if (grow(need) && !free_[(size_t) need].empty()) return pop_free(need);
+            for (size_t c = (size_t) need + 1; c < free_.size(); ++c)
+                if (!free_[c].empty()) return pop_free((int) c);
+            if (!evict) return -1;
+            const int v = victim(need);
             if (v >= 0) {
                 if (slots_[(size_t) v].guess) counts_.guess_wasted.fetch_add(1, std::memory_order_relaxed);
                 counts_.evicted.fetch_add(1, std::memory_order_relaxed);
                 drop(v);
+                continue;
             }
+            if (!free_fits(need)) return -1;
         }
-        if (free_.empty()) return -1;
-        const int s = free_.back();
-        free_.pop_back();
-        return s;
     }
     // up to `want` chunks given back from the end (mu_ held)
     size_t shrink(size_t want) {
         size_t done = 0;
         while (done < want && !chunks_.empty()) {
-            const size_t c = chunks_.size() - 1, first = c * chunk_slots_;
+            const Chunk ch = chunks_.back();
+            const size_t first = ch.first;
             bool busy = false;
             for (size_t i = first; i < nalloc_ && !busy; ++i) {
                 settle((int) i);
@@ -703,9 +767,10 @@ private:
                     counts_.evicted.fetch_add(1, std::memory_order_relaxed);
                     drop((int) i);
                 }
-            free_.erase(std::remove_if(free_.begin(), free_.end(), [&](int s) { return (size_t) s >= first; }), free_.end());
+            for (auto& f : free_) f.erase(std::remove_if(f.begin(), f.end(), [&](int s) { return (size_t) s >= first; }), f.end());
             for (size_t i = first; i < nalloc_; ++i) slots_[i].base = nullptr;
-            os::anon_free(chunks_[c].first, chunks_[c].second);
+            os::anon_free(ch.p, ch.bytes);
+            bytes_alloc_ -= ch.bytes;
             chunks_.pop_back();
             nalloc_ = first;
             ++done;
@@ -781,11 +846,15 @@ private:
     Cfg cfg_;
     std::vector<Geo> geo_;
     Files files_;
-    size_t tr_[3] = {0, 0, 0};   // matrix r's region in a slot
+    size_t tr_[3] = {0, 0, 0};   // matrix r's region in a slot of the largest layer's layout
+    std::vector<std::array<size_t, 3>> ltr_;   // [layer]: matrix r's region in its slot (per_layer: its own layout)
+    std::vector<int> lcls_;                    // [layer]: its slots' size (cls_bytes_), -1 not covered
+    std::vector<size_t> cls_bytes_;            // the slot sizes, smallest first (off: the one)
     size_t slot_bytes_ = 0, nmax_ = 0, nalloc_ = 0, chunk_slots_ = 1;
     std::unique_ptr<Slot[]> slots_;
-    std::vector<std::pair<uint8_t*, size_t>> chunks_;
-    std::vector<int> free_;
+    std::vector<Chunk> chunks_;
+    std::vector<std::vector<int>> free_;   // [size]: the free slots
+    size_t bytes_alloc_ = 0;
     std::vector<std::vector<int>> where_;   // [layer][e]: its slot, -1
     std::vector<std::vector<float>> heat_;
     std::vector<uint64_t> asks_;

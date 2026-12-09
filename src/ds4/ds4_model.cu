@@ -1907,6 +1907,7 @@ struct Model::Impl {
     // Null: off - the page cache, as before.  (Declared before ln_pool: the PCIe lane's readers copy out of it)
     std::unique_ptr<ExpertStore> store;
     bool store_split = true, store_put = true, store_ahead = false, store_flow = true;
+    bool store_per_layer = false;   // (DS4_STORE_PER_LAYER: each layer's slots its own size)
     // an expert the CPU lane would read from the files that the store covers
     // (not one held out of VRAM between a prompt's parts: it goes back)
     bool store_reads(const Layer& l, int e) const {
@@ -8846,6 +8847,7 @@ struct Model::Impl {
         if (ram_tier) return off("the RAM tier (MAYA_DS4_RAM_TIER) is on");
         std::vector<ExpertStore::Geo> geo((size_t) g.nl);   // (the trunk's layers: the drafter's stay in place)
         size_t lane = 0, all = 0;   // (the in-place CPU-lane experts; every routed expert of the layers)
+        std::vector<size_t> lane_of((size_t) g.nl, 0);
         for (const Layer& l : L) {
             if (l.mtp || l.il < 0 || l.il >= g.nl || l.lay.fmt != gg::kFmtMXFP4 || l.packed_host) continue;
             ExpertStore::Geo& gl = geo[(size_t) l.il];
@@ -8857,12 +8859,26 @@ struct Model::Impl {
                 gl.bytes[r] = mx_part_bytes(l, r);
             }
             all += (size_t) l.n_exp;
-            for (int e = 0; e < l.n_exp; ++e) lane += file_read(l, e) ? 1 : 0;
+            for (int e = 0; e < l.n_exp; ++e) lane_of[(size_t) l.il] += file_read(l, e) ? 1 : 0;
+            lane += lane_of[(size_t) l.il];
         }
         if (lane == 0) return off(copy_mode ? "every CPU-lane expert is copied into RAM" : "no expert is read in place");
         const bool spare = store_env("DS4_STORE_SPARE", 1) != 0;
         const size_t sb = ExpertStore::slot_layout(geo);
-        const uint64_t cap = (uint64_t) sb * (uint64_t) (spare ? all : lane);
+        // (DS4_STORE_PER_LAYER=1: each layer's slots sized to its own experts - a pack that mixes types by layer holds
+        //  more of them in the same RAM; off, every slot the largest layer's)
+        const bool per_layer = store_env("DS4_STORE_PER_LAYER", 0.0) != 0;
+        uint64_t cap = (uint64_t) sb * (uint64_t) (spare ? all : lane);
+        size_t sb_min = sb;
+        if (per_layer) {
+            cap = 0;
+            for (size_t il = 0; il < geo.size(); ++il)
+                if (geo[il].n_exp > 0) {
+                    const size_t b = ExpertStore::slot_layout({geo[il]});
+                    sb_min = std::min(sb_min, b);
+                    cap += (uint64_t) b * (uint64_t) (spare ? (size_t) geo[il].n_exp : lane_of[il]);
+                }
+        }
         const double req = store_request();
         uint64_t bytes = 0;
         if (req < 0) {
@@ -8888,6 +8904,7 @@ struct Model::Impl {
         c.unbuffered = store_env("DS4_STORE_UNBUFFERED", 0.0) != 0;   // (Windows: the buffered handles by default)
 #endif
         c.ram_avail = [this] { return ram_room(); };
+        c.per_layer = per_layer;
         ExpertStore::Files f;
         bool direct = c.unbuffered;
         for (size_t i = 0; i < pk.files.size(); ++i) {
@@ -8904,9 +8921,13 @@ struct Model::Impl {
         store_put = store_env("DS4_STORE_PUT", 1.0) != 0;
         store_ahead = store_env("DS4_STORE_AHEAD", 0.0) != 0;
         store_flow = store_env("DS4_STORE_FLOW", 1.0) != 0;
-        std::fprintf(stderr, "ds4: RAM store (--ssd-cache): up to %zu experts in slots of %.1f MB (%.1f GB; the CPU lane "
+        store_per_layer = per_layer;
+        char sizes[64];
+        if (per_layer) std::snprintf(sizes, sizeof sizes, "%.2f-%.2f MB by layer", sb_min / 1e6, sb / 1e6);
+        else std::snprintf(sizes, sizeof sizes, "%.1f MB", sb / 1e6);
+        std::fprintf(stderr, "ds4: RAM store (--ssd-cache): up to %zu experts in slots of %s (%.1f GB; the CPU lane "
                              "reads %zu in place), %s, %d readers, %s; below %.1f GB of free RAM it gives RAM back\n",
-                     store->slots_max(), sb / 1e6, store->slots_max() * (double) sb / 1e9, lane,
+                     store->slots_max(), sizes, per_layer ? bytes / 1e9 : store->slots_max() * (double) sb / 1e9, lane,
                      c.policy == ExpertStore::kLfu ? "lfu" : "lru", c.readers,
                      direct ? "reads past the page cache" : "reads through the page cache (no unbuffered handle)",
                      c.floor / 1e9);
@@ -8930,7 +8951,8 @@ struct Model::Impl {
             const size_t n = store->preload(list, 0);
             std::fprintf(stderr, "ds4: RAM store: %zu experts read in at load (%.1f GB, %.1f s) - the profile's hottest "
                                  "CPU-lane experts first (%zu)%s\n",
-                         n, n * (double) sb / 1e9, (now_ms() - t0) / 1000.0, std::min(n, n_hot),
+                         n, (per_layer ? (double) store->bytes_now() : n * (double) sb) / 1e9,
+                         (now_ms() - t0) / 1000.0, std::min(n, n_hot),
                          spare ? ", then the VRAM ones it counts least (DS4_STORE_SPARE)" : "");
         }
         store->watch_every(1000);
@@ -12349,7 +12371,7 @@ struct Model::Impl {
     void store_stats() {
         if (!store) return;
         const ExpertStore::Counts& c = store->counts();
-        st.store_slots = (int64_t) store->slots_max();
+        st.store_slots = (int64_t) (store_per_layer ? store->slots_now() : store->slots_max());
         st.store_held = (int64_t) store->held();
         st.store_hits = c.hits.load(std::memory_order_relaxed);
         st.store_misses = c.misses.load(std::memory_order_relaxed);
