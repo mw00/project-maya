@@ -22,6 +22,7 @@
 // Built by the generic rule of cmake/qwen4moe.cmake (q4_gpu_test_tiers_w<W>). Usage: run from the repository root;
 // arguments: the models to run (F32 and Q8_0 KV, every setting); with Q4T_QUICK=1 Q8_0 KV and (b) only (sanitizers).
 
+#if !defined(Q4T_LINKED_LAUNCHERS)
 #include "gpu/q4g_ctx.cu"  // first: it defines the probe kernel of q4_gpu.h
 #include "gpu/q4g_attn.cu"
 #include "gpu/q4g_attn_fast.cu"
@@ -50,6 +51,11 @@
 #include "gpu/q4g_pfil.cu"
 #include "gpu/q4g_fitq.cu"
 #include "gpu/q4g_backend.cu"
+#else
+#include "q4_dev_forward.h"
+#include "gpu/q4g_ctx.h"
+#include "gpu/q4k_fb.h"
+#endif
 
 #include "q4_dev_tiers.h"
 #include "q4_model.h"

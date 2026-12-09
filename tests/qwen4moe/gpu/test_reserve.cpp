@@ -18,6 +18,7 @@
 // (q4_gpu_test_reserve_w<W>) and emulation only: a real card's free memory moves with other processes, which is what
 // the double models.  Usage: run from the repository root.
 
+#if !defined(Q4T_LINKED_LAUNCHERS)
 #include "gpu/q4g_ctx.cu"
 #include "gpu/q4g_attn.cu"
 #include "gpu/q4g_attn_fast.cu"
@@ -46,6 +47,11 @@
 #include "gpu/q4g_pfil.cu"
 #include "gpu/q4g_fitq.cu"
 #include "gpu/q4g_backend.cu"
+#else
+#include "q4_dev_forward.h"
+#include "gpu/q4g_ctx.h"
+#include "gpu/q4k_fb.h"
+#endif
 
 #include "q4_model.h"
 
