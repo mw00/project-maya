@@ -17,6 +17,10 @@
 //   capped        a device that holds about half of the routed experts (a cap in bytes): without a profile they
 //                 are placed by position; with one whose use runs against the file order the most used are in VRAM
 //                 and no expert left in RAM is more used than one of its sizes in VRAM; a swap works there
+//   exact_cap     exact mode (--repeatable) with experts and KV pages in RAM and a multi-chunk prompt
+//                 (logits_mode::last, four chunks of eight inputs): the rows, tokens and state record match the
+//                 uncapped single-chunk whole card bit for bit; under emulation an async pinned-copy wrapper also
+//                 fails if a chunk overwrites the pinned step-record buffer before its upload event completes
 //   cards         two devices, a first start: an expert held in RAM that becomes hot finds a partner in any layer of
 //                 its device, also a layer that is wholly in VRAM
 //   answers       trades: the model with half of its routed experts in RAM, swapping as it runs (lending off, so
@@ -152,7 +156,7 @@ inline const char * const k_env[] = {
     "MAYA_Q4_GPU_VRAM_MIB",       "MAYA_Q4_GPU_EXPERTS_VRAM",   "MAYA_Q4_GPU_EXPERTS_RAM",       "MAYA_Q4_GPU_KV_RAM",
     "MAYA_Q4_EXPERT_PROFILE",     "MAYA_Q4_EXPERT_PROFILE_OUT", "MAYA_Q4_GPU_EXPERT_TABLES",     "MAYA_Q4_GPU_EXPERT_SWAP",
     "MAYA_Q4_GPU_RAM_EXPERTS",    "MAYA_Q4_GPU_DRAFT_VOCAB",    "MAYA_Q4_GPU_RAM_EXPERTS_STATS", "MAYA_Q4_GPU_KERNELS2",
-    "MAYA_Q4_GPU_FITQ_FAST",      "MAYA_Q4_GPU_EXPERT_LEND",    "MAYA_Q4_GPU_EXPERT_LEND_CHECK",
+    "MAYA_Q4_GPU_FITQ_FAST",      "MAYA_Q4_GPU_EXPERT_LEND",    "MAYA_Q4_GPU_EXPERT_LEND_CHECK", "MAYA_Q4_GPU_UBATCH",
 };
 
 inline void env_clear() {
@@ -880,6 +884,325 @@ inline void case_capped(const setup & s, const tiny & t) {
     }
     SB_CHECK(check_tables(r, "under the cap") == 0, "%s capped: wrong tables under the cap", n);
     std::printf("  capped, %s: done (%u in VRAM, %u in RAM)\n", n, r.tiers->n_vram(), r.tiers->n_ram());
+}
+
+// ---- exact mode under a VRAM cap and multi-chunk prompts ------------------------------------------------------
+// Emulation-only wrapper that turns host_pinned copies into checked asynchronous reads: if host code modifies a
+// pinned source buffer before an event recorded after copy() completes (or the stream syncs), hazards increments.
+class async_pin_ops final : public q4_dev_ops, public q4_dev_fb {
+  public:
+    async_pin_ops(std::unique_ptr<q4_dev_ops> inner, uint64_t * pinned_copies, uint64_t * hazards) :
+        in_(std::move(inner)), fb_(dynamic_cast<q4_dev_fb *>(in_.get())), pinned_copies_(pinned_copies),
+        hazards_(hazards) {}
+
+    int         n_devices() const override { return in_->n_devices(); }
+    q4_dev_info info(int dev) const override {
+        q4_dev_info di = in_->info(dev);
+        if (di.backend == "emu") {
+            di.backend = "emu-async";  // enable host_pinned step records in dev_backend
+        }
+        return di;
+    }
+
+    void * alloc(int dev, size_t bytes, q4_mem kind) override {
+        void * p = in_->alloc(dev, bytes, kind);
+        if (p != nullptr) {
+            allocs_.push_back(alloc_rec{reinterpret_cast<uintptr_t>(p), bytes, kind});
+        }
+        return p;
+    }
+
+    void release(int dev, void * p, q4_mem kind) override {
+        if (p != nullptr) {
+            check_pending();
+            const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
+            size_t          sz   = 0;
+            for (size_t i = 0; i < allocs_.size(); ++i) {
+                if (allocs_[i].base == addr) {
+                    sz = allocs_[i].size;
+                    allocs_.erase(allocs_.begin() + (ptrdiff_t) i);
+                    break;
+                }
+            }
+            if (kind == q4_mem::host_pinned && sz > 0) {
+                pending_.erase(std::remove_if(pending_.begin(), pending_.end(), [&](const pend_rec & r) {
+                                   return r.src >= addr && r.src < addr + sz;
+                               }),
+                               pending_.end());
+            }
+        }
+        in_->release(dev, p, kind);
+    }
+
+    void copy(const q4_launch & l, void * dst, const void * src, size_t n) override {
+        check_pending();
+        const bool src_pin   = is_kind(src, n, q4_mem::host_pinned);
+        const bool src_alloc = is_any_alloc(src, n);
+        const bool dst_alloc = is_any_alloc(dst, n);
+        if (src_pin && n > 0) {
+            pend_rec r;
+            r.seq   = ++seq_;
+            r.dev   = l.dev;
+            r.queue = l.queue;
+            r.src   = reinterpret_cast<uintptr_t>(src);
+            r.snap.assign(static_cast<const uint8_t *>(src), static_cast<const uint8_t *>(src) + n);
+            pending_.push_back(std::move(r));
+            if (pinned_copies_ != nullptr) {
+                ++(*pinned_copies_);
+            }
+        }
+        in_->copy(l, dst, src, n);
+        if (!src_alloc || !dst_alloc) {
+            // Copies to or from pageable host memory are synchronous on l.
+            clear_queue(l.dev, l.queue, seq_);
+        }
+    }
+
+    void copy_peer(int dst_dev, void * dst, int src_dev, const void * src, size_t n) override {
+        check_pending();
+        in_->copy_peer(dst_dev, dst, src_dev, src, n);
+    }
+
+    void fill(const q4_launch & l, void * dst, int byte, size_t n) override {
+        check_pending();
+        in_->fill(l, dst, byte, n);
+    }
+
+    int event_record(const q4_launch & l) override {
+        check_pending();
+        const int ev = in_->event_record(l);
+        ev_map_[ev]  = ev_rec{l.dev, l.queue, seq_};
+        return ev;
+    }
+
+    void event_wait(const q4_launch & l, int ev) override {
+        check_pending();
+        in_->event_wait(l, ev);
+    }
+
+    bool event_done(int ev) override {
+        check_pending();
+        const bool done = in_->event_done(ev);
+        if (done) {
+            const auto it = ev_map_.find(ev);
+            if (it != ev_map_.end()) {
+                clear_queue(it->second.dev, it->second.queue, it->second.seq);
+            }
+        }
+        return done;
+    }
+
+    void event_free(int ev) override {
+        ev_map_.erase(ev);
+        in_->event_free(ev);
+    }
+
+    void sync(const q4_launch & l) override {
+        check_pending();
+        in_->sync(l);
+        clear_queue(l.dev, l.queue, seq_);
+    }
+
+    void graph_begin(const q4_launch & l) override { in_->graph_begin(l); }
+    int  graph_end(const q4_launch & l) override { return in_->graph_end(l); }
+    void graph_launch(const q4_launch & l, int g) override {
+        check_pending();
+        in_->graph_launch(l, g);
+    }
+    void graph_free(int g) override { in_->graph_free(g); }
+
+#define Q4SB_FWD_OP(name, arg)                                       \
+    void name(const q4_launch & l, const arg & a) override {         \
+        check_pending();                                             \
+        in_->name(l, a);                                             \
+    }
+    Q4_DEV_FAMILIES(Q4SB_FWD_OP)
+#undef Q4SB_FWD_OP
+
+    void     fb(const q4_launch & l, const q4a_fb & a) override {
+        check_pending();
+        fb_->fb(l, a);
+    }
+    void     set_fast(bool on) override { fb_->set_fast(on); }
+    void     set_prompt_fast(bool on) override { fb_->set_prompt_fast(on); }
+    void     set_verify_window(bool on) override { fb_->set_verify_window(on); }
+    void     set_fast_class(uint32_t cls) override { fb_->set_fast_class(cls); }
+    void     set_kernels2(bool on) override { fb_->set_kernels2(on); }
+    uint64_t kernels2_launches() const override { return fb_->kernels2_launches(); }
+    void     reserve_fast(int dev, uint64_t floats) override { fb_->reserve_fast(dev, floats); }
+    void     reserve_tc(int dev, const q4_tc_budget & b) override { fb_->reserve_tc(dev, b); }
+    void     reserve_fitq(int dev, uint64_t floats) override { fb_->reserve_fitq(dev, floats); }
+
+  private:
+    struct alloc_rec {
+        uintptr_t base = 0;
+        size_t    size = 0;
+        q4_mem    kind = q4_mem::device;
+    };
+    struct pend_rec {
+        uint64_t             seq     = 0;
+        int                  dev     = 0;
+        int                  queue   = 0;
+        uintptr_t            src     = 0;
+        std::vector<uint8_t> snap;
+        bool                 flagged = false;
+    };
+    struct ev_rec {
+        int      dev   = 0;
+        int      queue = 0;
+        uint64_t seq   = 0;
+    };
+
+    bool is_kind(const void * p, size_t n, q4_mem kind) const {
+        const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+        for (const alloc_rec & r : allocs_) {
+            if (r.kind == kind && a >= r.base && a + n <= r.base + r.size) {
+                return true;
+            }
+        }
+        return false;
+    }
+    bool is_any_alloc(const void * p, size_t n) const {
+        const uintptr_t a = reinterpret_cast<uintptr_t>(p);
+        for (const alloc_rec & r : allocs_) {
+            if (a >= r.base && a + n <= r.base + r.size) {
+                return true;
+            }
+        }
+        return false;
+    }
+    void check_pending() {
+        for (pend_rec & r : pending_) {
+            if (r.flagged) {
+                continue;
+            }
+            const uint8_t * cur = reinterpret_cast<const uint8_t *>(r.src);
+            if (std::memcmp(cur, r.snap.data(), r.snap.size()) != 0) {
+                r.flagged = true;
+                if (hazards_ != nullptr) {
+                    ++(*hazards_);
+                }
+            }
+        }
+    }
+    void clear_queue(int dev, int queue, uint64_t up_to) {
+        pending_.erase(std::remove_if(pending_.begin(), pending_.end(), [&](const pend_rec & r) {
+                           return r.dev == dev && r.queue == queue && r.seq <= up_to;
+                       }),
+                       pending_.end());
+    }
+
+    std::unique_ptr<q4_dev_ops> in_;
+    q4_dev_fb *                 fb_            = nullptr;
+    uint64_t *                  pinned_copies_ = nullptr;
+    uint64_t *                  hazards_       = nullptr;
+    uint64_t                    seq_           = 0;
+    std::vector<alloc_rec>      allocs_;
+    std::vector<pend_rec>       pending_;
+    std::map<int, ev_rec>       ev_map_;
+};
+
+inline void case_exact_cap(const setup &, const tiny & t) {
+    const char *               n = t.name.c_str();
+    const int64_t              V = t.m->hp().n_vocab;
+    const std::vector<int32_t> p = tokens(32, (uint32_t) V, 97);
+    const int                  n_dec = 6;
+    auto run_last = [&](q4::backend & b) {
+        run_out       o;
+        const int32_t s = b.seq_new();
+        // logits_mode::last leaves n_out == 0 on chunks 0..K-2, matching real prompt serving
+        o.rows          = append(b, s, p, q4::logits_mode::last);
+        int32_t tok     = argmax(o.rows.data(), V);
+        for (int k = 0; k < n_dec; ++k) {
+            o.toks.push_back(tok);
+            const std::vector<float> r = append(b, s, {tok}, q4::logits_mode::last);
+            o.rows.insert(o.rows.end(), r.begin(), r.end());
+            tok = argmax(r.data(), V);
+        }
+        o.toks.push_back(tok);
+        b.seq_write(s, o.state);
+        o.desc = b.info().description;
+        b.seq_free(s);
+        not_a_loop("exact_cap", o.rows, V);
+        return o;
+    };
+
+    start st_one;
+    st_one.repeatable = true;
+    st_one.n_ubatch   = 64;  // 1 chunk of 32
+    start st_four     = st_one;
+    st_four.n_ubatch  = 8;   // 4 chunks of 8 (also exercises T <= 8 graph capture on GPUs)
+
+    run_out whole, whole_chunks, capped_one, capped_chunks;
+    {
+        env_scope e({});
+        auto      b = make(*t.m, st_one);
+        SB_CHECK(b->info().experts_ram == 0, "%s exact_cap: whole card placed experts in RAM", n);
+        whole = run_last(*b);
+    }
+    {
+        env_scope e({});
+        auto      b = make(*t.m, st_four);
+        whole_chunks = run_last(*b);
+    }
+    {
+        env_scope e({{"MAYA_Q4_GPU_EXPERTS_VRAM", "50"}, {"MAYA_Q4_GPU_KV_RAM", "1"}});
+        auto      b = make(*t.m, st_one);
+        SB_CHECK(b->info().experts_ram > 0, "%s exact_cap: capped 1-chunk placed no experts in RAM", n);
+        SB_CHECK(b->info().description.find("KV pages in RAM") != std::string::npos,
+                 "%s exact_cap: capped 1-chunk did not place KV pages in RAM: %s", n, b->info().description.c_str());
+        capped_one = run_last(*b);
+    }
+    {
+        env_scope e({{"MAYA_Q4_GPU_EXPERTS_VRAM", "50"}, {"MAYA_Q4_GPU_KV_RAM", "1"}});
+        auto      b = make(*t.m, st_four);
+        SB_CHECK(b->info().experts_ram > 0, "%s exact_cap: capped 4-chunk placed no experts in RAM", n);
+        SB_CHECK(b->info().description.find("KV pages in RAM") != std::string::npos,
+                 "%s exact_cap: capped 4-chunk did not place KV pages in RAM: %s", n, b->info().description.c_str());
+        capped_chunks = run_last(*b);
+    }
+
+    SB_CHECK(same_bits(whole_chunks.rows, whole.rows) && whole_chunks.toks == whole.toks &&
+                 whole_chunks.state == whole.state,
+             "%s exact_cap: uncapped 4-chunk exact run differs from 1-chunk whole card, first at row %lld", n,
+             first_diff(whole_chunks.rows, whole.rows, V));
+    SB_CHECK(same_bits(capped_one.rows, whole.rows) && capped_one.toks == whole.toks &&
+                 capped_one.state == whole.state,
+             "%s exact_cap: capped 1-chunk exact run (RAM experts + RAM KV) differs from whole card, first at row %lld",
+             n, first_diff(capped_one.rows, whole.rows, V));
+    SB_CHECK(same_bits(capped_chunks.rows, whole.rows) && capped_chunks.toks == whole.toks &&
+                 capped_chunks.state == whole.state,
+             "%s exact_cap: capped 4-chunk exact run differs from whole card, first at row %lld", n,
+             first_diff(capped_chunks.rows, whole.rows, V));
+
+    // Under CPU emulation, verify with an asynchronous pinned-copy wrapper that no chunk overwrites host_rec(0)
+    // before its pinned step-record upload event has completed.
+    {
+        env_scope               e({{"MAYA_Q4_GPU_EXPERTS_VRAM", "50"}, {"MAYA_Q4_GPU_KV_RAM", "1"}});
+        q4::gpu_backend_options go;
+        go.n_ctx        = st_four.n_ctx;
+        go.n_seq_max    = 2;
+        go.n_ubatch     = st_four.n_ubatch;
+        go.kv_type      = "f16";
+        go.repeatable   = true;
+        go.lane_threads = 2;
+        go.devices      = {0};
+        auto raw_ops    = q4::make_gpu_dev_ops(go);
+        if (raw_ops->info(0).backend == "emu") {
+            uint64_t pinned_copies = 0, hazards = 0;
+            auto     wrapped = std::make_unique<async_pin_ops>(std::move(raw_ops), &pinned_copies, &hazards);
+            auto     b       = q4::make_dev_backend(*t.m, go, std::move(wrapped));
+            run_out  ar      = run_last(*b);
+            SB_CHECK(pinned_copies > 0, "%s exact_cap: async pinned-copy check saw no pinned copies", n);
+            SB_CHECK(hazards == 0,
+                     "%s exact_cap: host overwrote a pinned step-record buffer while an async copy was in flight "
+                     "(%llu hazards)",
+                     n, (unsigned long long) hazards);
+            SB_CHECK(same_bits(ar.rows, whole.rows) && ar.toks == whole.toks && ar.state == whole.state,
+                     "%s exact_cap: async-checked capped 4-chunk exact run differs from whole card", n);
+        }
+    }
+    std::printf("  exact_cap, %s: done\n", n);
 }
 
 // ---- swap -----------------------------------------------------------------------------------------------------
@@ -1826,6 +2149,7 @@ inline int run_all(int argc, char ** argv, int n_dev, int level = 1) {
         pair("counts", 0, fitq_unit, gguf_unit, [&](const tiny & t) { case_counts(s, t); }, false);
         pair("swap", 0, fitq_unit, gguf_unit, [&](const tiny & t) { case_swap(s, t); }, false);
         pair("capped", 0, fitq_unit, gguf_unit, [&](const tiny & t) { case_capped(s, t); }, false);
+        pair("exact_cap", 0, fitq_run, g_run, [&](const tiny & t) { case_exact_cap(s, t); });
         pair("cards", 0, fitq_unit, gguf_unit, [&](const tiny & t) { case_cards(s, t); }, false);
         pair("answers", 0, fitq_run, g_run, [&](const tiny & t) { case_answers(s, t); });
         pair("lend", 0, fitq_run, g_run, [&](const tiny & t) { case_lend(s, t); });
