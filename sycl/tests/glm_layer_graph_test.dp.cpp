@@ -26,7 +26,7 @@ template<class T> static T* alloc(size_t n) {
     check(DPCT_CHECK_ERROR(p = (T *)sycl::malloc_device(
                                n * sizeof(T), dpct::get_in_order_queue())));
     check(DPCT_CHECK_ERROR(
-        dpct::get_in_order_queue().memset(p, 0, n * sizeof(T)).wait()));
+        (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memset(p, 0, n * sizeof(T)).wait()));
     return p;
 }
 __dpct_inline__ void planned(const unsigned long long *table, const int *index,
@@ -52,40 +52,40 @@ int main() {
     std::vector<unsigned char> qa(Q), qb(Q);
     for (int i = 0; i < N; ++i) h[i] = 0.03f * std::cos((float) i);
     /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming
-    in the original code the source host memory is pageable memory. If the
-    memory is not pageable, call wait() on event return by memcpy API to ensure
+    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in
+    the original code the source host memory is pageable memory. If the memory
+    is not pageable, call wait() on event return by memcpy API to ensure
     synchronization behavior.
     */
     check(DPCT_CHECK_ERROR(
-        dpct::get_in_order_queue().memcpy(k, h.data(), N * 4)));
+        (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(k, h.data(), N * 4)));
     std::fill(h.begin(), h.end(), -0.2f);
     /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming
-    in the original code the source host memory is pageable memory. If the
-    memory is not pageable, call wait() on event return by memcpy API to ensure
+    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in
+    the original code the source host memory is pageable memory. If the memory
+    is not pageable, call wait() on event return by memcpy API to ensure
     synchronization behavior.
     */
     check(DPCT_CHECK_ERROR(
-        dpct::get_in_order_queue().memcpy(g1, h.data(), N * 4)));
+        (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(g1, h.data(), N * 4)));
     std::fill(h.begin(), h.end(), 0.5f);
     /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming
-    in the original code the source host memory is pageable memory. If the
-    memory is not pageable, call wait() on event return by memcpy API to ensure
+    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in
+    the original code the source host memory is pageable memory. If the memory
+    is not pageable, call wait() on event return by memcpy API to ensure
     synchronization behavior.
     */
     check(DPCT_CHECK_ERROR(
-        dpct::get_in_order_queue().memcpy(g2, h.data(), N * 4)));
+        (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(g2, h.data(), N * 4)));
     std::fill(h.begin(), h.end(), 1.0f);
     /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming
-    in the original code the source host memory is pageable memory. If the
-    memory is not pageable, call wait() on event return by memcpy API to ensure
+    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in
+    the original code the source host memory is pageable memory. If the memory
+    is not pageable, call wait() on event return by memcpy API to ensure
     synchronization behavior.
     */
     check(DPCT_CHECK_ERROR(
-        dpct::get_in_order_queue().memcpy(norm, h.data(), HD * 4)));
+        (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(norm, h.data(), HD * 4)));
     LayerGraphs graphs;
     uint64_t expected = 0;
     std::string err;
@@ -163,20 +163,20 @@ int main() {
         }, replayed, err), err);
         check(DPCT_CHECK_ERROR(stream->wait()));
         check(DPCT_CHECK_ERROR(
-            dpct::get_in_order_queue().memcpy(a.data(), sa, S * 4).wait()));
+            (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(a.data(), sa, S * 4).wait()));
         check(DPCT_CHECK_ERROR(
-            dpct::get_in_order_queue().memcpy(b.data(), sb, S * 4).wait()));
+            (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(b.data(), sb, S * 4).wait()));
         check(DPCT_CHECK_ERROR(
-            dpct::get_in_order_queue().memcpy(qa.data(), oa, Q).wait()));
+            (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(qa.data(), oa, Q).wait()));
         check(DPCT_CHECK_ERROR(
-            dpct::get_in_order_queue().memcpy(qb.data(), ob, Q).wait()));
+            (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(qb.data(), ob, Q).wait()));
         int x = 0, y = 0;
         unsigned count = 0;
         check(DPCT_CHECK_ERROR(
-            dpct::get_in_order_queue().memcpy(&x, pa, sizeof x).wait()));
+            (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(&x, pa, sizeof x).wait()));
         check(DPCT_CHECK_ERROR(
-            dpct::get_in_order_queue().memcpy(&y, pb, sizeof y).wait()));
-        check(DPCT_CHECK_ERROR(dpct::get_in_order_queue()
+            (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(&y, pb, sizeof y).wait()));
+        check(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
                                    .memcpy(&count, cb, sizeof count)
                                    .wait()));
         require(a == b && qa == qb, "KDA state/quant bytes differ at step " + std::to_string(step));
@@ -205,7 +205,7 @@ int main() {
     check(DPCT_CHECK_ERROR(stream->wait()));
     unsigned count = 0;
     check(DPCT_CHECK_ERROR(
-        dpct::get_in_order_queue().memcpy(&count, cb, sizeof count).wait()));
+        (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(&count, cb, sizeof count).wait()));
     require(count == expected, "abandoned capture executed");
     std::printf("glm_layer_graph_test: PASS (%d repeated steps, %llu captures, %llu replays, %llu invalidations; dynamic tables/plans, request accounting, abandoned capture)\n",
                 STEPS, (unsigned long long) graphs.captures, (unsigned long long) graphs.replays,

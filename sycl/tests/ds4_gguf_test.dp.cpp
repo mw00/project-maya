@@ -47,9 +47,9 @@ int g_fail = 0;
 std::mt19937 rng(1234);
 
 /*
-DPCT1009: SYCL reports errors using exceptions and does not use error
-codes. Please replace the "get_error_string_dummy(...)" with a real
-error-handling function.
+DPCT1009: SYCL reports errors using exceptions and does not use error codes.
+Please replace the "get_error_string_dummy(...)" with a real error-handling
+function.
 */
 #define CU(x)                                                                  \
     do {                                                                       \
@@ -188,7 +188,7 @@ template <class T> T *dev(const std::vector<T> &h) try {
         p = (T *)sycl::malloc_device(std::max<size_t>(1, h.size()) * sizeof(T),
                                      dpct::get_in_order_queue())));
     if (!h.empty())
-        CU(DPCT_CHECK_ERROR(dpct::get_in_order_queue()
+        CU(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
                                 .memcpy(p, h.data(), h.size() * sizeof(T))
                                 .wait()));
     return p;
@@ -201,7 +201,7 @@ catch (sycl::exception const &exc) {
 template <class T> std::vector<T> host(const T *p, size_t n) try {
     std::vector<T> h(n);
     CU(DPCT_CHECK_ERROR(
-        dpct::get_in_order_queue().memcpy(h.data(), p, n * sizeof(T)).wait()));
+        (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(h.data(), p, n * sizeof(T)).wait()));
     return h;
 }
 catch (sycl::exception const &exc) {
@@ -450,7 +450,7 @@ void test_experts(int D, int F, dpct::queue_ptr s) try {
         gg::moe_down(a, dh, dsh + (size_t) t * D, dout, s);
         CU(DPCT_CHECK_ERROR(s->wait()));
         CU(DPCT_CHECK_ERROR(
-            dpct::get_in_order_queue()
+            (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
                 .memcpy(tok.data() + (size_t)t * D, dout, (size_t)D * 4)
                 .wait()));
     }
@@ -769,7 +769,7 @@ bool check_rows(int t, const std::vector<uint8_t> &w, int k, int n,
     CU(DPCT_CHECK_ERROR(s->wait()));
     const std::vector<float> gs = host(dsub, (size_t) n * k), gt = host(dtile, (size_t) n * k);
     std::vector<uint16_t> gh((size_t) n * k);
-    CU(DPCT_CHECK_ERROR(dpct::get_in_order_queue()
+    CU(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
                             .memcpy(gh.data(), dh, gh.size() * 2)
                             .wait()));
     size_t bs = 0, bt = 0, bh = 0;
@@ -1122,11 +1122,11 @@ void test_lane_parity(int D, int F, int tg, int td, dpct::queue_ptr s) try {
         gg::moe_down(a, dh, dsh + (size_t) t * D, dout, s);
         CU(DPCT_CHECK_ERROR(s->wait()));
         CU(DPCT_CHECK_ERROR(
-            dpct::get_in_order_queue()
+            (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
                 .memcpy(outA.data() + (size_t)t * D, dout, (size_t)D * 4)
                 .wait()));
         CU(DPCT_CHECK_ERROR(
-            dpct::get_in_order_queue()
+            (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
                 .memcpy(hA.data() + (size_t)t * 8 * F, dh, (size_t)8 * F * 4)
                 .wait()));
     }
@@ -1181,7 +1181,7 @@ void test_lane_parity(int D, int F, int tg, int td, dpct::queue_ptr s) try {
         gg::moe_down(a, dh, dsh + (size_t) t * D, dout, s);
         CU(DPCT_CHECK_ERROR(s->wait()));
         CU(DPCT_CHECK_ERROR(
-            dpct::get_in_order_queue()
+            (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
                 .memcpy(outB.data() + (size_t)t * D, dout, (size_t)D * 4)
                 .wait()));
     }
@@ -1330,11 +1330,11 @@ void test_experts_q(int D, int F, int tg, int td, dpct::queue_ptr s) {
         gg::moe_down(a, dh, dsh + (size_t) t * D, dout, s);
         CU(DPCT_CHECK_ERROR(s->wait()));
         CU(DPCT_CHECK_ERROR(
-            dpct::get_in_order_queue()
+            (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
                 .memcpy(tok.data() + (size_t)t * D, dout, (size_t)D * 4)
                 .wait()));
         CU(DPCT_CHECK_ERROR(
-            dpct::get_in_order_queue()
+            (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
                 .memcpy(gh.data() + (size_t)t * 8 * F, dh, (size_t)8 * F * 4)
                 .wait()));
     }
@@ -1857,8 +1857,8 @@ void test_devices() try {
             sycl::free(E.dev, dpct::get_in_order_queue());
         }
     /*
-    DPCT1093: The "0" device may be not the one intended for use. Adjust
-    the selected device if needed.
+    DPCT1093: The "0" device may be not the one intended for use. Adjust the
+    selected device if needed.
     */
     CU(DPCT_CHECK_ERROR(dpct::select_device(0)));
     if (n < 2) std::printf("devices: one GPU - nothing between GPUs to compare\n");
@@ -1936,8 +1936,8 @@ void bench_set(dpct::queue_ptr s, int R) try {
         std::vector<uint16_t> hh((size_t) NE * R * F);
         std::vector<uint32_t> yy((size_t) NE * R * D);
         CU(DPCT_CHECK_ERROR(
-            dpct::get_in_order_queue().memcpy(hh.data(), h16, hh.size() * 2)));
-        CU(DPCT_CHECK_ERROR(dpct::get_in_order_queue()
+            (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(hh.data(), h16, hh.size() * 2)));
+        CU(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
                                 .memcpy(yy.data(), y, yy.size() * 4)
                                 .wait()));
         uint64_t hash = 0xcbf29ce484222325ull;
@@ -1980,7 +1980,7 @@ void bench_q(dpct::queue_ptr s, const char *only = nullptr) try {
             big = (uint8_t *)sycl::malloc_device((size_t)NS * 6 * E.blob,
                                                  dpct::get_in_order_queue())));
         for (int c = 0; c < NS; ++c)
-            CU(DPCT_CHECK_ERROR(dpct::get_in_order_queue().memcpy(
+            CU(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
                 big + (size_t)c * 6 * E.blob, E.dev, 6 * E.blob)));
         std::vector<unsigned long long> pp((size_t) 8 * NS, 0ull);
         std::vector<float> pw(8, 0.1f);
@@ -2231,12 +2231,12 @@ void bench(dpct::queue_ptr s) try {
             CU(DPCT_CHECK_ERROR(dw = (uint8_t *)sycl::malloc_device(
                                     bytes, dpct::get_in_order_queue())));
             CU(DPCT_CHECK_ERROR(
-                dpct::get_in_order_queue().memset(dw, 0, bytes).wait()));
+                (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memset(dw, 0, bytes).wait()));
             float *dx, *dy;
             CU(DPCT_CHECK_ERROR(
                 dx = (float *)sycl::malloc_device((size_t)k * 4,
                                                   dpct::get_in_order_queue())));
-            CU(DPCT_CHECK_ERROR(dpct::get_in_order_queue()
+            CU(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
                                     .memset(dx, 0, (size_t)k * 4)
                                     .wait()));
             CU(DPCT_CHECK_ERROR(
@@ -2334,13 +2334,13 @@ void bench(dpct::queue_ptr s) try {
         E = make_experts(D, F, 6);
         for (int i = 0; i < 6; ++i) pp[i] = (unsigned long long) (E.dev + (size_t) i * E.blob);
         /*
-        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-        assuming in the original code the source host memory is pageable memory.
-        If the memory is not pageable, call wait() on event return by memcpy API
-        to ensure synchronization behavior.
+        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming
+        in the original code the source host memory is pageable memory. If the
+        memory is not pageable, call wait() on event return by memcpy API to
+        ensure synchronization behavior.
         */
         CU(DPCT_CHECK_ERROR(
-            dpct::get_in_order_queue().memcpy(dpp, pp.data(), pp.size() * 8)));
+            (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(dpp, pp.data(), pp.size() * 8)));
         timed("  gate/up alone", 6.0 * 2 * gg::mx_bytes(F, D), [&] { gg::moe_gate_up(ma, dx, dh, s); });
         timed("  down + combine alone", 6.0 * gg::mx_bytes(D, F), [&] { gg::moe_down(ma, dh, nullptr, dout, s); });
         DPCT_CHECK_ERROR(sycl::free(E.dev, dpct::get_in_order_queue())),
@@ -2464,8 +2464,8 @@ void test_router_rows(dpct::queue_ptr s) try {
         for (int t = 0; t < T; ++t) maya::ds4::gemv_f32(dw, dx + (size_t) t * k, n, k, 1, y1 + (size_t) t * 1024, 1024, s);
         std::vector<float> a((size_t) T * 1024), b((size_t) T * 1024);
         CU(DPCT_CHECK_ERROR(
-            dpct::get_in_order_queue().memcpy(a.data(), yt, a.size() * 4)));
-        CU(DPCT_CHECK_ERROR(dpct::get_in_order_queue()
+            (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(a.data(), yt, a.size() * 4)));
+        CU(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
                                 .memcpy(b.data(), y1, b.size() * 4)
                                 .wait()));
         int diff = 0;
@@ -2537,7 +2537,7 @@ void test_kv_pack(dpct::queue_ptr s) try {
         for (int b = 0; b < 64; ++b) {
             if (b > 0) {
                 xw = kv_rows(WIN, HD);
-                CU(DPCT_CHECK_ERROR(dpct::get_in_order_queue()
+                CU(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
                                         .memcpy(d_xw, xw.data(), xw.size() * 4)
                                         .wait()));
             }
@@ -2565,12 +2565,12 @@ void test_kv_pack(dpct::queue_ptr s) try {
         const std::vector<uint8_t> before = host(ring, (size_t) WIN * rb);
         xw = kv_rows(dk::kWin, HD);
         /*
-        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-        assuming in the original code the source host memory is pageable memory.
-        If the memory is not pageable, call wait() on event return by memcpy API
-        to ensure synchronization behavior.
+        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming
+        in the original code the source host memory is pageable memory. If the
+        memory is not pageable, call wait() on event return by memcpy API to
+        ensure synchronization behavior.
         */
-        CU(DPCT_CHECK_ERROR(dpct::get_in_order_queue().memcpy(
+        CU(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
             d_xw, xw.data(), (size_t)dk::kWin * HD * 4)));
         kv_finish(d_xw, dk::kWin, HD, dk::kKvFp8, ext + (size_t) WIN * HD, pk, s);
         dk::ext_to_ring(ext, ring, 1000, WIN, dk::kWin, HD, s, bak);
@@ -2677,7 +2677,7 @@ void test_kv_pack(dpct::queue_ptr s) try {
             bool same = true;
             for (int g : {-1, 0, 1, 2, 4, 8}) {
                 CU(DPCT_CHECK_ERROR(
-                    dpct::get_in_order_queue().memset(o2, 0xff, n * 4).wait()));
+                    (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memset(o2, 0xff, n * 4).wait()));
                 dk::sparse_attn(d_q, ext, c4, d_sel, SEL, ar, d_sink, NH, HD, T, scale, o2, s, dk::kKvFp4, g, &scr);
                 CU(DPCT_CHECK_ERROR(s->wait()));
                 same = same && std::memcmp(want.data(), host(o2, n).data(), n * 4) == 0;
@@ -2687,9 +2687,9 @@ void test_kv_pack(dpct::queue_ptr s) try {
             const int ways[4] = {99, 0, -1, -2};
             for (int w = 0; w < 4; ++w) {
                 /*
-                DPCT1024: The original code returned the error code that
-                was further consumed by the program logic. This original code
-                was replaced with 0. You may need to rewrite the program logic
+                DPCT1024: The original code returned the error code that was
+                further consumed by the program logic. This original code was
+                replaced with 0. You may need to rewrite the program logic
                 consuming the error code.
                 */
                 CU(DPCT_CHECK_ERROR(dpct::sync_barrier(e0, s)));
@@ -2701,9 +2701,9 @@ void test_kv_pack(dpct::queue_ptr s) try {
                                         ways[w] == -2 ? 0 : ways[w], ways[w] == -2 ? nullptr : &scr);
                 }
                 /*
-                DPCT1024: The original code returned the error code that
-                was further consumed by the program logic. This original code
-                was replaced with 0. You may need to rewrite the program logic
+                DPCT1024: The original code returned the error code that was
+                further consumed by the program logic. This original code was
+                replaced with 0. You may need to rewrite the program logic
                 consuming the error code.
                 */
                 CU(DPCT_CHECK_ERROR(dpct::sync_barrier(e1, s)));
@@ -2725,7 +2725,7 @@ void test_kv_pack(dpct::queue_ptr s) try {
                             "rows' WMMA cases below check it\n", sh.what);
             } else if (T >= 16) {   // kAttnWmma: the matrix cores (RDNA 3/4; elsewhere the packed kernel)
                 CU(DPCT_CHECK_ERROR(
-                    dpct::get_in_order_queue().memset(o2, 0xff, n * 4).wait()));
+                    (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memset(o2, 0xff, n * 4).wait()));
                 dk::sparse_attn(d_q, ext, c4, d_sel, SEL, ar, d_sink, NH, HD, T, scale, o2, s, dk::kKvFp4, dk::kAttnWmma,
                                 &scr);
                 CU(DPCT_CHECK_ERROR(s->wait()));
@@ -2741,9 +2741,9 @@ void test_kv_pack(dpct::queue_ptr s) try {
                 }
                 const double rel = std::sqrt(e2 / std::max(r2, 1e-30)), rms = std::sqrt(r2 / (double) n);
                 /*
-                DPCT1024: The original code returned the error code that
-                was further consumed by the program logic. This original code
-                was replaced with 0. You may need to rewrite the program logic
+                DPCT1024: The original code returned the error code that was
+                further consumed by the program logic. This original code was
+                replaced with 0. You may need to rewrite the program logic
                 consuming the error code.
                 */
                 CU(DPCT_CHECK_ERROR(dpct::sync_barrier(e0, s)));
@@ -2751,9 +2751,9 @@ void test_kv_pack(dpct::queue_ptr s) try {
                     dk::sparse_attn(d_q, ext, c4, d_sel, SEL, ar, d_sink, NH, HD, T, scale, o2, s, dk::kKvFp4,
                                     dk::kAttnWmma, &scr);
                 /*
-                DPCT1024: The original code returned the error code that
-                was further consumed by the program logic. This original code
-                was replaced with 0. You may need to rewrite the program logic
+                DPCT1024: The original code returned the error code that was
+                further consumed by the program logic. This original code was
+                replaced with 0. You may need to rewrite the program logic
                 consuming the error code.
                 */
                 CU(DPCT_CHECK_ERROR(dpct::sync_barrier(e1, s)));
@@ -2785,10 +2785,10 @@ void test_kv_pack(dpct::queue_ptr s) try {
         if (!extreme) {
             for (float& v : xc) v = std::ldexp(v, -20);
             for (float& v : xw) v = std::ldexp(v, -20);
-            CU(DPCT_CHECK_ERROR(dpct::get_in_order_queue()
+            CU(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
                                     .memcpy(d_xc, xc.data(), xc.size() * 4)
                                     .wait()));
-            CU(DPCT_CHECK_ERROR(dpct::get_in_order_queue()
+            CU(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
                                     .memcpy(d_xw, xw.data(), xw.size() * 4)
                                     .wait()));
             kv_finish(d_xc, NC, HD, dk::kKvFp4, c16, c4, s);
@@ -2817,19 +2817,19 @@ void test_kv_pack(dpct::queue_ptr s) try {
             by memcpy API to ensure synchronization behavior.
             */
             CU(DPCT_CHECK_ERROR(
-                dpct::get_in_order_queue().memcpy(d_q, q.data(), n * 4)));
+                (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(d_q, q.data(), n * 4)));
             /*
             DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
             assuming in the original code the source host memory is pageable
             memory. If the memory is not pageable, call wait() on event return
             by memcpy API to ensure synchronization behavior.
             */
-            CU(DPCT_CHECK_ERROR(dpct::get_in_order_queue().memcpy(
+            CU(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
                 d_sink, sink.data(), heads * 4)));
             CU(DPCT_CHECK_ERROR(
-                dpct::get_in_order_queue().memset(o1, 0xff, n * 4).wait()));
+                (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memset(o1, 0xff, n * 4).wait()));
             CU(DPCT_CHECK_ERROR(
-                dpct::get_in_order_queue().memset(o2, 0xff, n * 4).wait()));
+                (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memset(o2, 0xff, n * 4).wait()));
             dk::sparse_attn(d_q, ext, c16, d_sel, SEL, ar, d_sink, heads, HD, T, scale, o1, s, dk::kKvBf16);
             dk::sparse_attn(d_q, ext, c4, d_sel, SEL, ar, d_sink, heads, HD, T, scale, o2, s, dk::kKvFp4,
                             dk::kAttnWmma, &scr);
@@ -2923,10 +2923,10 @@ void test_kv_pack(dpct::queue_ptr s) try {
         CU(DPCT_CHECK_ERROR(
             o2 = (float *)sycl::malloc_device((size_t)T * ss * 4,
                                               dpct::get_in_order_queue())));
-        CU(DPCT_CHECK_ERROR(dpct::get_in_order_queue()
+        CU(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
                                 .memset(o1, 0, (size_t)T * ss * 4)
                                 .wait()));
-        CU(DPCT_CHECK_ERROR(dpct::get_in_order_queue()
+        CU(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
                                 .memset(o2, 0, (size_t)T * ss * 4)
                                 .wait()));
         dk::Rows lim;
@@ -2946,9 +2946,9 @@ void test_kv_pack(dpct::queue_ptr s) try {
             float ms[2];
             for (int f = 0; f < 2; ++f) {
                 /*
-                DPCT1024: The original code returned the error code that
-                was further consumed by the program logic. This original code
-                was replaced with 0. You may need to rewrite the program logic
+                DPCT1024: The original code returned the error code that was
+                further consumed by the program logic. This original code was
+                replaced with 0. You may need to rewrite the program logic
                 consuming the error code.
                 */
                 CU(DPCT_CHECK_ERROR(dpct::sync_barrier(e0, s)));
@@ -2956,9 +2956,9 @@ void test_kv_pack(dpct::queue_ptr s) try {
                     dk::index_score(d_q, d_w, f ? (const void*) i4 : (const void*) i16, NH, IX, T, NC, nullptr, 0, 1, lim,
                                     o1, ss, s, f ? dk::kKvFp4p : dk::kKvBf16);
                 /*
-                DPCT1024: The original code returned the error code that
-                was further consumed by the program logic. This original code
-                was replaced with 0. You may need to rewrite the program logic
+                DPCT1024: The original code returned the error code that was
+                further consumed by the program logic. This original code was
+                replaced with 0. You may need to rewrite the program logic
                 consuming the error code.
                 */
                 CU(DPCT_CHECK_ERROR(dpct::sync_barrier(e1, s)));
@@ -2994,14 +2994,13 @@ void test_kv_pack(dpct::queue_ptr s) try {
     */
     const dpct::err0 e = 0;
     /*
-    DPCT1000: Error handling if-stmt was detected but could not be
-    rewritten.
+    DPCT1000: Error handling if-stmt was detected but could not be rewritten.
     */
     if (e != 0) {
         /*
-        DPCT1009: SYCL reports errors using exceptions and does not use
-        error codes. Please replace the "get_error_string_dummy(...)" with a
-        real error-handling function.
+        DPCT1009: SYCL reports errors using exceptions and does not use error
+        codes. Please replace the "get_error_string_dummy(...)" with a real
+        error-handling function.
         */
         std::printf("kv pack: %s\n", dpct::get_error_string_dummy(e));
         /*
@@ -3739,9 +3738,9 @@ void test_ar2(int da, int db, int rows) try {
         void* v = nullptr;
         if (p2p == 0) {
             /*
-            DPCT1048: The original value cudaHostAllocMapped is not
-            meaningful in the migrated code and was removed or replaced with 0.
-            You may need to check the migrated code.
+            DPCT1048: The original value cudaHostAllocMapped is not meaningful
+            in the migrated code and was removed or replaced with 0. You may
+            need to check the migrated code.
             */
             /*
             DPCT1048: The original value cudaHostAllocPortable is not
@@ -3763,9 +3762,9 @@ void test_ar2(int da, int db, int rows) try {
             dpct::get_current_device().ext_oneapi_enable_peer_access(
                 dpct::get_device(home)));
         /*
-        DPCT1010: SYCL uses exceptions to report errors and does not use
-        the error codes. The cudaGetLastError function call was replaced with 0.
-        You need to rewrite this code.
+        DPCT1010: SYCL uses exceptions to report errors and does not use the
+        error codes. The cudaGetLastError function call was replaced with 0. You
+        need to rewrite this code.
         */
         if (pe == 704)(void) 0;
         else CU(pe);
@@ -3777,7 +3776,7 @@ void test_ar2(int da, int db, int rows) try {
         CU(DPCT_CHECK_ERROR(v = (void *)sycl::malloc_device(
                                 bytes + 64, dpct::get_in_order_queue())));
         CU(DPCT_CHECK_ERROR(
-            dpct::get_in_order_queue().memset(v, 0, bytes + 64).wait()));
+            (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memset(v, 0, bytes + 64).wait()));
         CU(DPCT_CHECK_ERROR(
             dpct::get_current_device().queues_wait_and_throw()));
         return v;
@@ -3809,7 +3808,7 @@ void test_ar2(int da, int db, int rows) try {
         CU(DPCT_CHECK_ERROR(cnt[m] = (unsigned int *)sycl::malloc_device(
                                 4, dpct::get_in_order_queue())));
         CU(DPCT_CHECK_ERROR(
-            dpct::get_in_order_queue().memset(cnt[m], 0, 4).wait()));
+            (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memset(cnt[m], 0, 4).wait()));
         CU(DPCT_CHECK_ERROR(st[m] =
                                 dpct::get_current_device().create_queue(true)));
     }
@@ -3830,11 +3829,10 @@ void test_ar2(int da, int db, int rows) try {
                 */
                 CU(DPCT_CHECK_ERROR(dpct::select_device(devs[m])));
                 /*
-                DPCT1124: cudaMemcpyAsync is migrated to asynchronous
-                memcpy API. While the origin API might be synchronous, it
-                depends on the type of operand memory, so you may need to call
-                wait() on event return by memcpy API to ensure synchronization
-                behavior.
+                DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy
+                API. While the origin API might be synchronous, it depends on
+                the type of operand memory, so you may need to call wait() on
+                event return by memcpy API to ensure synchronization behavior.
                 */
                 CU(DPCT_CHECK_ERROR(st[m]->memcpy(x[m], p[m].data(), n * 4)));
                 CU(DPCT_CHECK_ERROR(st[m]->wait()));
@@ -3845,7 +3843,7 @@ void test_ar2(int da, int db, int rows) try {
                     ms[m] = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                 if (out != nullptr) {
                     out[m].resize(n);
-                    CU(DPCT_CHECK_ERROR(dpct::get_in_order_queue()
+                    CU(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
                                             .memcpy(out[m].data(), x[m], n * 4)
                                             .wait()));
                 }

@@ -22,9 +22,9 @@
 using namespace maya::ds4;
 
 /*
-DPCT1009: SYCL reports errors using exceptions and does not use error
-codes. Please replace the "get_error_string_dummy(...)" with a real
-error-handling function.
+DPCT1009: SYCL reports errors using exceptions and does not use error codes.
+Please replace the "get_error_string_dummy(...)" with a real error-handling
+function.
 */
 #define CK(x)                                                                  \
     do {                                                                       \
@@ -41,7 +41,7 @@ template <class T> T *dev(size_t n) try {
     CK(DPCT_CHECK_ERROR(p = (T *)sycl::malloc_device(
                             n * sizeof(T), dpct::get_in_order_queue())));
     CK(DPCT_CHECK_ERROR(
-        dpct::get_in_order_queue().memset(p, 0, n * sizeof(T)).wait()));
+        (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memset(p, 0, n * sizeof(T)).wait()));
     return p;
 }
 catch (sycl::exception const &exc) {
@@ -52,7 +52,7 @@ catch (sycl::exception const &exc) {
 template <class T> std::vector<T> host(const T *p, size_t n) try {
     std::vector<T> v(n);
     CK(DPCT_CHECK_ERROR(
-        dpct::get_in_order_queue().memcpy(v.data(), p, n * sizeof(T)).wait()));
+        (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(v.data(), p, n * sizeof(T)).wait()));
     return v;
 }
 catch (sycl::exception const &exc) {
@@ -65,12 +65,12 @@ void put(float *p, std::mt19937 &rng, size_t n, float lo, float hi) try {
     std::vector<float> v(n);
     for (float& x : v) x = u(rng);
     /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming
-    in the original code the source host memory is pageable memory. If the
-    memory is not pageable, call wait() on event return by memcpy API to ensure
+    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in
+    the original code the source host memory is pageable memory. If the memory
+    is not pageable, call wait() on event return by memcpy API to ensure
     synchronization behavior.
     */
-    CK(DPCT_CHECK_ERROR(dpct::get_in_order_queue().memcpy(p, v.data(), n * 4)));
+    CK(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(p, v.data(), n * 4)));
 }
 catch (sycl::exception const &exc) {
   std::cerr << exc.what() << "Exception caught at file:" << __FILE__
@@ -312,9 +312,9 @@ void fill(const Case &c, Bufs &b, std::mt19937 &rng, int T,
         fp.pdst = b.ckv[k];
         fp.pdst_stride = (long long) cb;
         finish(b.xs, NCK, HD, HD, fp, &dpct::get_in_order_queue());
-        CK(DPCT_CHECK_ERROR(dpct::get_in_order_queue().memcpy(
+        CK(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
             b.ringa[k], b.ring0[k], ring_bytes())));
-        CK(DPCT_CHECK_ERROR(dpct::get_in_order_queue().memcpy(
+        CK(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
             b.ringb[k], b.ring0[k], ring_bytes())));
     }
     put(b.q0, rng, (size_t) T * H * HD, -1.0f, 1.0f);
@@ -327,24 +327,24 @@ void fill(const Case &c, Bufs &b, std::mt19937 &rng, int T,
         for (int i = 0; i < TS; ++i) sel[(size_t) t * TS + i] = (int) (rng() % NCK);
     }
     /*
-    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming
-    in the original code the source host memory is pageable memory. If the
-    memory is not pageable, call wait() on event return by memcpy API to ensure
+    DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in
+    the original code the source host memory is pageable memory. If the memory
+    is not pageable, call wait() on event return by memcpy API to ensure
     synchronization behavior.
     */
     CK(DPCT_CHECK_ERROR(
-        dpct::get_in_order_queue().memcpy(b.sel0, sel.data(), sel.size() * 4)));
-    CK(DPCT_CHECK_ERROR(dpct::get_in_order_queue()
+        (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(b.sel0, sel.data(), sel.size() * 4)));
+    CK(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
                             .memset(b.oa, 0, (size_t)kWin * H * HD * 4)
                             .wait()));
     CK(DPCT_CHECK_ERROR(
-        dpct::get_in_order_queue()
+        (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
             .memset(b.ob, 0xff, (size_t)kWin * H * HD * 4)
             .wait())); // (any row the shared way leaves unwritten shows)
-    CK(DPCT_CHECK_ERROR(dpct::get_in_order_queue()
+    CK(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
                             .memset(b.baka, 0, (size_t)kWin * rb)
                             .wait()));
-    CK(DPCT_CHECK_ERROR(dpct::get_in_order_queue()
+    CK(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
                             .memset(b.bakb, 0, (size_t)kWin * rb)
                             .wait()));
     CK(DPCT_CHECK_ERROR(dpct::get_current_device().queues_wait_and_throw()));
@@ -418,12 +418,12 @@ int main(int argc, char **argv) try {
         std::vector<float> f(RD / 2);
         for (int i = 0; i < RD / 2; ++i) f[(size_t) i] = std::pow(10000.0f, -2.0f * (float) i / (float) RD);
         /*
-        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
-        assuming in the original code the source host memory is pageable memory.
-        If the memory is not pageable, call wait() on event return by memcpy API
-        to ensure synchronization behavior.
+        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming
+        in the original code the source host memory is pageable memory. If the
+        memory is not pageable, call wait() on event return by memcpy API to
+        ensure synchronization behavior.
         */
-        CK(DPCT_CHECK_ERROR(dpct::get_in_order_queue().memcpy(b.freqs, f.data(),
+        CK(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(b.freqs, f.data(),
                                                               f.size() * 4)));
     }
 
@@ -470,8 +470,8 @@ int main(int argc, char **argv) try {
             }
             CK(DPCT_CHECK_ERROR(s->wait()));
             /*
-            DPCT1010: SYCL uses exceptions to report errors and does not
-            use the error codes. The cudaGetLastError function call was replaced
+            DPCT1010: SYCL uses exceptions to report errors and does not use
+            the error codes. The cudaGetLastError function call was replaced
             with 0. You need to rewrite this code.
             */
             CK(0);
@@ -508,18 +508,18 @@ int main(int argc, char **argv) try {
             for (int way = 0; way < 2; ++way) {
                 for (int w = 0; w < 20; ++w) way ? (void) shared(c, p, nsel.data(), b, rpos, s) : per_run(c, p, nsel.data(), b, rpos, s);
                 /*
-                DPCT1024: The original code returned the error code that
-                was further consumed by the program logic. This original code
-                was replaced with 0. You may need to rewrite the program logic
+                DPCT1024: The original code returned the error code that was
+                further consumed by the program logic. This original code was
+                replaced with 0. You may need to rewrite the program logic
                 consuming the error code.
                 */
                 CK(DPCT_CHECK_ERROR(dpct::sync_barrier(e0, s)));
                 const int it = 200;
                 for (int w = 0; w < it; ++w) way ? (void) shared(c, p, nsel.data(), b, rpos, s) : per_run(c, p, nsel.data(), b, rpos, s);
                 /*
-                DPCT1024: The original code returned the error code that
-                was further consumed by the program logic. This original code
-                was replaced with 0. You may need to rewrite the program logic
+                DPCT1024: The original code returned the error code that was
+                further consumed by the program logic. This original code was
+                replaced with 0. You may need to rewrite the program logic
                 consuming the error code.
                 */
                 CK(DPCT_CHECK_ERROR(dpct::sync_barrier(e1, s)));

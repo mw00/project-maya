@@ -824,10 +824,16 @@ for rel in all_sources():
 # 5b. (Strata, 2026-10-01) A cudaMemcpy on the legacy default stream also waits for every earlier launch on the
 #     device's other streams. `get_in_order_queue().memcpy(...)` does not, so a parity test that launches kernels on
 #     its own queue and copies the result back on the default one could read it before the kernel finished. In the
-#     parity programs every default-queue copy and set first drains the device's queues.
+#     parity programs, and in the tests that make a queue of their own, every default-queue copy and set first drains
+#     the device's queues. ds4_gguf_test's router check was one of the latter: its read-back overtook the last of its
+#     300 launches when the card fell behind the host (the logits of 52 tokens, once in some sixty runs).
+DRAIN_FIRST = sub(r"(?<!queues_wait_and_throw\(\), )dpct::get_in_order_queue\(\)(\s*)\.(memcpy|memset)\(",
+                  r"(dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())\1.\2(")
 for p in sorted((root / "src" / "kernels").glob("*_parity.cpp")):
-    edit(str(p.relative_to(root)), sub(r"(?<!queues_wait_and_throw\(\), )dpct::get_in_order_queue\(\)(\s*)\.(memcpy|memset)\(",
-                                       r"(dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())\1.\2("))
+    edit(str(p.relative_to(root)), DRAIN_FIRST)
+for p in sorted((root / "tests").rglob("*_test.dp.cpp")):
+    if "create_queue(" in p.read_text():
+        edit(str(p.relative_to(root)), DRAIN_FIRST)
 
 # 6. DPCT1009: cudaGetErrorString(e) came out as dpct::get_error_string_dummy(e), a placeholder that prints nothing
 #    useful. What it says is maya::gpuport::error_name(e) (sycl/include/maya/sycl_queue.hpp): 0 is "no error", as

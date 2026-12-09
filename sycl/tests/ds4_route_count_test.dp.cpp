@@ -19,9 +19,9 @@ using namespace maya::ds4;
 namespace {
 
 /*
-DPCT1009: SYCL reports errors using exceptions and does not use error
-codes. Please replace the "get_error_string_dummy(...)" with a real
-error-handling function.
+DPCT1009: SYCL reports errors using exceptions and does not use error codes.
+Please replace the "get_error_string_dummy(...)" with a real error-handling
+function.
 */
 #define CK(x)                                                                  \
     do {                                                                       \
@@ -34,7 +34,7 @@ template <class T> T *dev(size_t n) try {
     CK(DPCT_CHECK_ERROR(p = (void *)sycl::malloc_device(
                             n * sizeof(T), dpct::get_in_order_queue())));
     CK(DPCT_CHECK_ERROR(
-        dpct::get_in_order_queue().memset(p, 0, n * sizeof(T)).wait()));
+        (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memset(p, 0, n * sizeof(T)).wait()));
     return (T*) p;
 }
 catch (sycl::exception const &exc) {
@@ -68,16 +68,16 @@ int main() try {
             for (int i = 0; i < n; ++i) vram[i] = i % 7 == 3 ? 0ull : 0x10000ull + (unsigned long long) i * 256;
             float *d_lg = dev<float>(lg.size()), *d_b = dev<float>(n), *d_x = dev<float>(x.size());
             unsigned long long* d_v = dev<unsigned long long>(n);
-            CK(DPCT_CHECK_ERROR(dpct::get_in_order_queue()
+            CK(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
                                     .memcpy(d_lg, lg.data(), lg.size() * 4)
                                     .wait()));
-            CK(DPCT_CHECK_ERROR(dpct::get_in_order_queue()
+            CK(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
                                     .memcpy(d_b, bias.data(), (size_t)n * 4)
                                     .wait()));
-            CK(DPCT_CHECK_ERROR(dpct::get_in_order_queue()
+            CK(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
                                     .memcpy(d_x, x.data(), x.size() * 4)
                                     .wait()));
-            CK(DPCT_CHECK_ERROR(dpct::get_in_order_queue()
+            CK(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
                                     .memcpy(d_v, vram.data(), (size_t)n * 8)
                                     .wait()));
             std::vector<int> idx[2];
@@ -95,15 +95,15 @@ int main() try {
                 CK(DPCT_CHECK_ERROR(s->wait()));
                 idx[run].resize((size_t) T * kPicks), w[run].resize(idx[run].size()), plan[run].resize(idx[run].size());
                 CK(DPCT_CHECK_ERROR(
-                    dpct::get_in_order_queue()
+                    (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
                         .memcpy(idx[run].data(), d_idx, idx[run].size() * 4)
                         .wait()));
                 CK(DPCT_CHECK_ERROR(
-                    dpct::get_in_order_queue()
+                    (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
                         .memcpy(w[run].data(), d_w, w[run].size() * 4)
                         .wait()));
                 CK(DPCT_CHECK_ERROR(
-                    dpct::get_in_order_queue()
+                    (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
                         .memcpy(plan[run].data(), d_p, plan[run].size() * 8)
                         .wait()));
                 CK(DPCT_CHECK_ERROR(
@@ -113,7 +113,7 @@ int main() try {
                 CK(DPCT_CHECK_ERROR(
                     sycl::free(d_p, dpct::get_in_order_queue())));
             }
-            CK(DPCT_CHECK_ERROR(dpct::get_in_order_queue()
+            CK(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
                                     .memcpy(cnt.data(), d_cnt, (size_t)n * 4)
                                     .wait()));
             ++cases;

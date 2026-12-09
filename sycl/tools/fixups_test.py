@@ -184,6 +184,50 @@ class QOf(unittest.TestCase):
             self.assertIn("fixups: 0 file(s) changed", again.stdout)
 
 
+class DefaultQueueCopiesInTests(unittest.TestCase):
+    # 5b: a test that makes a queue of its own launches its kernels there, and a copy back on the device's in-order
+    # queue does not wait for them.
+    TOOL_OUTPUT = ("#include <dpct/dpct.hpp>\n"
+                   "int main() {\n"
+                   "    dpct::queue_ptr s = dpct::get_current_device().create_queue(true);\n"
+                   "    CU(DPCT_CHECK_ERROR(dpct::get_in_order_queue().memcpy(a, b, 4)));\n"
+                   "    CU(DPCT_CHECK_ERROR(dpct::get_in_order_queue()\n"
+                   "                            .memset(b, 0, 4)\n"
+                   "                            .wait()));\n"
+                   "    CU(DPCT_CHECK_ERROR(s->memcpy(c, d, 4).wait()));\n"
+                   "}\n")
+    DRAINED = "(dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())"
+
+    def test_a_test_with_a_queue_of_its_own_drains_the_device_before_them(self):
+        with scratch_sycl(self.TOOL_OUTPUT, twin_path="tests/x_test.dp.cpp") as root:
+            first = run_fixups(root, "tests/x_test.dp.cpp")
+            self.assertEqual(first.returncode, 0, first.stderr)
+            text = (root / "tests/x_test.dp.cpp").read_text()
+            again = run_fixups(root, "tests/x_test.dp.cpp")
+        self.assertIn("CU(DPCT_CHECK_ERROR(" + self.DRAINED + ".memcpy(a, b, 4)));", text)
+        self.assertIn("CU(DPCT_CHECK_ERROR(" + self.DRAINED + "\n                            .memset(b, 0, 4)\n", text)
+        self.assertIn("CU(DPCT_CHECK_ERROR(s->memcpy(c, d, 4).wait()));", text)
+        self.assertEqual(text.count(self.DRAINED), 2)
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertIn("fixups: 0 file(s) changed", again.stdout)
+
+    def test_a_test_on_the_device_queue_alone_is_left_as_it_is(self):
+        one_queue = self.TOOL_OUTPUT.replace("dpct::get_current_device().create_queue(true)", "&dpct::get_in_order_queue()")
+        with scratch_sycl(one_queue, twin_path="tests/x_test.dp.cpp") as root:
+            first = run_fixups(root, "tests/x_test.dp.cpp")
+            self.assertEqual(first.returncode, 0, first.stderr)
+            text = (root / "tests/x_test.dp.cpp").read_text()
+        self.assertNotIn(self.DRAINED, text)
+
+    def test_a_parity_program_is_drained_whatever_queue_it_made(self):
+        without = self.TOOL_OUTPUT.replace("    dpct::queue_ptr s = dpct::get_current_device().create_queue(true);\n", "")
+        with scratch_sycl(without, twin_path="src/kernels/x_parity.cpp") as root:
+            first = run_fixups(root, "src/kernels/x_parity.cpp")
+            self.assertEqual(first.returncode, 0, first.stderr)
+            text = (root / "src/kernels/x_parity.cpp").read_text()
+        self.assertEqual(text.count(self.DRAINED), 2)
+
+
 class VendoredDeviceHeader(unittest.TestCase):
     SIGNATURE = "static void get_version(const sycl::device &dev, int &major, int &minor) {\n"
     SYNC_BARRIER = (
