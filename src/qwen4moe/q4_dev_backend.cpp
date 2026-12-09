@@ -401,7 +401,37 @@ class dev_backend final : public q4::backend {
         }
         chunk_note_.clear();
         if (lend_on_ && m_.file().is_fitq() && opt.n_ubatch == 512 && std::getenv("MAYA_Q4_GPU_UBATCH") == nullptr) {
-            Tc_ = chunk_from_sizes(dis, mi, knobs, opt, chunk_note_);
+            // The chunk length is part of how a prompt is computed (a chunk's rows see each other before the cache
+            // does), so a PC keeps its pick: the store's record for this model, backend, engine, devices and
+            // settings is used as long as that chunk still fits, whatever else holds VRAM at this start. Without a
+            // calibration file the pick is made at every start (the start line names it).
+            std::string gpu_key;
+            for (const q4_dev_info & di : dis) {
+                gpu_key += (gpu_key.empty() ? "" : "+") + di.name;
+            }
+            const std::string key = opt.cal_model + "#chunk" + "c" + std::to_string(opt.n_ctx) + "s" +
+                                    std::to_string(opt.n_seq_max) + (opt.mtp ? "m" : "") + "u" + std::to_string(opt.n_ubatch);
+            const bool        keyed = !opt.cal_file.empty() && !opt.cal_model.empty();
+            int64_t           kept  = 0;
+            if (keyed && !opt.cal_remeasure) {
+                q4::cal_record rec;
+                std::string    warn;
+                if (!q4::cal_get(opt.cal_file, "prompt_chunk", key, di0.backend, opt.cal_engine, rec, &warn, gpu_key) ||
+                    !rec.integer("chunk", kept)) {
+                    kept = 0;
+                }
+            }
+            Tc_ = chunk_from_sizes(dis, mi, knobs, opt, chunk_note_, (int32_t) std::min<int64_t>(kept, 4096));
+            if (keyed && Tc_ != kept) {
+                q4::cal_record rec;
+                rec.kind = "prompt_chunk";
+                rec.set("model", key);
+                rec.set("backend", di0.backend);
+                rec.set("engine", opt.cal_engine);
+                rec.set("chunk", std::to_string(Tc_));
+                std::string warn;
+                q4::cal_put(opt.cal_file, rec, &warn, gpu_key);
+            }
         }
         n_s_     = opt.n_seq_max;
         win_cap_ = opt.verify_window;
@@ -2787,8 +2817,11 @@ class dev_backend final : public q4::backend {
     // Candidates: the default chunk, twice and four times it (the two sizes the engine has always used, and the one
     // between). Sizes are this model's on these devices: weights from the plan, scratch from the forward's own
     // buffer list for each candidate, the attention cache at the asked context.
+    // `kept`: the chunk this PC picked at an earlier start (0: none); it stands while its scratch still fits beside
+    // the weights that must be in VRAM.
     int32_t chunk_from_sizes(const std::vector<q4_dev_info> & dis, const q4::os::memory_info & mi,
-                             const q4_mem_knobs & knobs, const q4::gpu_backend_options & opt, std::string & note) const {
+                             const q4_mem_knobs & knobs, const q4::gpu_backend_options & opt, std::string & note,
+                             int32_t kept = 0) const {
         const q4::hparams & hp   = m_.hp();
         const int32_t       base = (int32_t) opt.n_ubatch;
         q4w_options         wo;
@@ -2843,6 +2876,11 @@ class dev_backend final : public q4::backend {
             return f;
         };
         const int32_t cands[3] = {std::min(4 * base, 4096), std::min(2 * base, 4096), base};
+        if (kept > 0 && (kept == cands[0] || kept == cands[1] || kept == cands[2]) &&
+            all - std::min(all, experts) + fixed(kept) <= usable) {
+            note = "prompt chunk " + std::to_string(kept) + " (as this PC picked for this model before)";
+            return kept;
+        }
         for (int32_t T : cands) {
             if (all + fixed(T) <= usable) {
                 note = "prompt chunk " + std::to_string(T) + " (the largest with which the whole model fits in VRAM)";
