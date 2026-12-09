@@ -863,7 +863,11 @@ Routed experts, decode (T ≤ 8):
   - `MAYA_Q4_GPU_KV_RAM` (unset: automatic; `1`: always; `0`: never; GGUF and FITQ, one card and the layer split): the
     KV pages in pinned RAM. Automatic: only from a 64K context, and then only when the device's fixed weights do not
     fit beside them or when `q4_kv_to_ram` (`q4_dev_tiers.h`) finds that the experts they would displace cost more bus
-    traffic a token (`displaced · k / n_expert`) than the pages (`kv / sequences`), and the pin budget holds them.
+    traffic a token of a prompt chunk than the pages (`kv / sequences / chunk`), and the pin budget holds them. The
+    experts' cost follows the forward's own path (`q4_dev_forward_tables_batched`): read once a chunk through their
+    tables (FITQ today: `displaced / chunk`), or once a pick on the per-slot path (GGUF today:
+    `displaced · k / n_expert`), so in practice a FITQ model keeps its pages in VRAM and a GGUF model moves them where
+    it did before.
     The full list of switches: `docs/qwen4moe/SWITCHES.md`.
 
 Routed experts, prefill (T > 8): `q4k_moe_count` (integer atomics into `counts`), `q4k_moe_scan<NT = 256>` (one
