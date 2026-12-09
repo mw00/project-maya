@@ -116,7 +116,16 @@ checklist `serve/test_qwen4moe_contract.py` follows.
   with the expert profile beside the calibration store), `MAYA_Q4_GPU_RAM_EXPERTS` (`auto` | `cpu` | `gpu`, default
   `auto`: which side computes the FITQ experts held in RAM), `MAYA_Q4_FITQ_IMMA` and `MAYA_Q4_DENSE8_IMMA` (`auto` |
   `on` | `off`, default `auto`: INT8 tensor-core products on NVIDIA compute capability 8.0 and newer after a start-up
-  self-check, the same bits).
+  self-check, the same bits), `MAYA_Q4_SM75_TC` (`auto` | `on` | `off`, default `auto`: the compute capability 7.5
+  tensor-core kernels of the chunked DeltaNet step and the attention scores after a self-check at the first FITQ load;
+  start line `hmma1688:on|off|fallback`).
+  Memory switches (GGUF and FITQ): `MAYA_Q4_GPU_EXPERT_LEND` (`auto` | `on` | `off`, default `auto`: idle prompt
+  scratch and unused KV pages lent to experts placed by use, on for FITQ, off for GGUF), `MAYA_Q4_GPU_KV_RAM` (unset:
+  automatic, the KV pages in VRAM below a 64K context and from 64K in RAM only when the device's fixed weights do not
+  fit beside them or the experts they would displace cost more bus traffic a token; `1`: always in RAM; `0`: never;
+  another value is an error), `MAYA_Q4_GPU_VRAM_MIB` (a cap in MiB, or a comma-separated list a device),
+  `MAYA_Q4_EXPERT_PROFILE` / `MAYA_Q4_EXPERT_PROFILE_OUT` (a profile to read / to write instead of the one beside the
+  calibration store). The complete list, the measurement and test switches included: `docs/qwen4moe/SWITCHES.md`.
   `--prompt-cache N` sets the restore points kept (it wins over `MAYA_Q4_SNAPSHOTS`). A
   value that is not a number in range is a `WARNING - ` line and the default.
 
