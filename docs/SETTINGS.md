@@ -2605,10 +2605,12 @@ then: no VRAM is kept for pictures, so they cost no context, no cache precision 
 
 **Drafting with Maya's sizes:** they draft with Tencent's MTP block through the same `--mtp` as below. The sets made
 from the public release do not carry the block, so it comes as a file of its own (`Hy4-Flash-mtp-BF16.gguf`, 7.5 GB,
-one for every size, from Maya's repo: the block as in AngelSlim's GGUF, its weights unchanged). The setup puts it in
+about 4 GB of VRAM, or the pre-quantized `Hy4-Flash-mtp-Q3_K.gguf`, 1.69 GB, about 1.6 GB of VRAM with Q3_K routed
+experts and Q8_0 matrices, used automatically when present on disk or once published in `tools/hy4/download.json`, one
+file for every size, from Maya's repo). The setup puts it in
 the model's folder and the pack (`tools/hy4/pack_gguf.py`, `--mtp FILE|none`) indexes it as one more file; the engine
-then finds the block as it does in a set that carries it. It takes about 4 GB of VRAM on the main GPU: the setup
-turns drafting on where that fits beside the model's own parts, and leaves it off (and the block
+then finds the block as it does in a set that carries it. The setup
+turns drafting on where the block fits beside the model's own parts, and leaves it off (and the block
 out of the pack) on smaller cards and in the 8 GB-card layout. `--drafting on|off` at the setup, or Drafting on the
 Models page, changes it. An answer written with drafting is the answer without it, token for token, on NVIDIA and on
 AMD (every size).
@@ -2737,7 +2739,8 @@ part in 8 bits as well (624 bytes a row) measured 0.223 / 0.260 on the 2048 / 40
 prompt speed are the same either way.
 
 **Drafting** (GGUF sets with an MTP block - Tencent's own Q4_K_M - and Maya's sizes with the block's own file
-beside them). `--mtp` loads the GGUF's MTP block (its BF16 weights rounded to Q8_0 at load; its copy of the output
+beside them). `--mtp` loads the GGUF's MTP block (any remaining BF16 matrices rounded to Q8_0 at load, already-quantized
+tensors such as Q3_K routed experts or Q8_0 matrices loaded as they are; its copy of the output
 head for the drafts' top token in Q4_K - only how often a draft holds depends on it) and drafts up to
 `--draft` tokens a step; the model checks them in one window, so the tokens are the model's own: greedy answers are
 the same with and without it, and with sampling a draft is kept with the model's probability of it. The VRAM plan

@@ -1509,6 +1509,8 @@ MMPROJ = "mmproj-Hy4-flash-bf16.gguf"
 
 MTP_HUB = "mtp/Hy4-Flash-mtp-BF16.gguf_file"
 MTP_FILE = "Hy4-Flash-mtp-BF16.gguf"
+MTP_Q3K_HUB = "mtp/Hy4-Flash-mtp-Q3_K.gguf_file"
+MTP_Q3K_FILE = "Hy4-Flash-mtp-Q3_K.gguf"
 DFLY_FILE = "Hy4-Flash-Maya-XS-drafter.dfly2"
 
 
@@ -1537,9 +1539,39 @@ class Drafts(unittest.TestCase):
             self.assertRegex(TABLE["mtp_revision"], r"^[0-9a-f]{40}$")
             self.assertEqual(maya.file_url(e, MTP_FILE),
                              f"https://huggingface.co/{TABLE['repo']}/resolve/{TABLE['mtp_revision']}/{MTP_HUB}")
-        with with_manifest({k: v for k, v in TABLE.items() if k != "mtp"}):
+        with with_manifest({k: v for k, v in TABLE.items() if k not in ("mtp", "mtp_q3k")}):
             self.assertIsNone(maya.hy4_mtp_entry())
             self.assertEqual(maya.hy4_mtp_gib(), 0.0)
+
+    def test_q3k_entry_behind_presence(self):
+        self.assertEqual(TABLE["mtp_q3k"], {MTP_Q3K_HUB: [1686941344, "62b1212ba2773fe4246c0a577f1ea1372751f2ec6af99be43b41376d1d26218d"]})
+        # Before mtp_q3k_revision is set: default entry stays published BF16
+        man = dict(TABLE, mtp_q3k_revision="")
+        with with_manifest(man):
+            e = maya.hy4_mtp_entry()
+            self.assertEqual(e["name"], MTP_FILE)
+            self.assertAlmostEqual(maya.hy4_mtp_gib(), (7486183072 * 0.56 + 1024 * 3072 * 20) / 2**30, places=6)
+            # When a local Q3_K copy is present on disk, hy4_mtp_entry(d=...) selects it with 1.0x VRAM scale
+            d = Path(self.tmp.name) / "local_q3k"
+            d.mkdir()
+            blob = b"q" * 512
+            man_small = dict(man, mtp_q3k={MTP_Q3K_HUB: [len(blob), hashlib.sha256(blob).hexdigest()]})
+            (d / MTP_Q3K_FILE).write_bytes(blob)
+            with with_manifest(man_small):
+                el = maya.hy4_mtp_entry(d=d)
+                self.assertEqual(el["name"], MTP_Q3K_FILE)
+                self.assertEqual(el["vram_scale"], 1.0)
+                self.assertFalse(el["published"])
+        # Once mtp_q3k_revision is set: Q3_K becomes the default entry and VRAM plan uses 1.0x (~1.63 GiB)
+        rev = "a" * 40
+        with with_manifest(dict(TABLE, mtp_q3k_revision=rev)):
+            eq = maya.hy4_mtp_entry()
+            self.assertEqual((eq["name"], eq["folder"], eq["hub_names"], eq["published"]),
+                             (MTP_Q3K_FILE, "mtp", {MTP_Q3K_FILE: "Hy4-Flash-mtp-Q3_K.gguf_file"}, True))
+            self.assertEqual(maya.file_url(eq, MTP_Q3K_FILE),
+                             f"https://huggingface.co/{TABLE['repo']}/resolve/{rev}/{MTP_Q3K_HUB}")
+            self.assertAlmostEqual(maya.hy4_mtp_gib(), (1686941344 * 1.0 + 1024 * 3072 * 20) / 2**30, places=6)
+            self.assertTrue(1.6 < maya.hy4_mtp_gib() < 1.7)
 
     def test_vram(self):
         # the engine's own count: the BF16 block rounded to Q8_0 (0.56 of its bytes) and a prompt chunk of rows
@@ -1576,6 +1608,8 @@ class Drafts(unittest.TestCase):
             self.assertIsNone(maya.hy4_pack_mtp_file(pack))
             (pack / "tensors.txt").write_text("file 0 a.gguf\nfile 1 b.gguf\nfile 2 %s\nt x F32 0 0 4 1\n" % MTP_FILE)
             self.assertEqual(maya.hy4_pack_mtp_file(pack), MTP_FILE)
+            (pack / "tensors.txt").write_text("file 0 a.gguf\nfile 1 b.gguf\nfile 2 %s\nt x F32 0 0 4 1\n" % MTP_Q3K_FILE)
+            self.assertEqual(maya.hy4_pack_mtp_file(pack), MTP_Q3K_FILE)
 
     def set_up(self, gib, block=True, published=False, prev=None, downloads=None, dfly=False, gpus=1, dfly_gib=None,
                small=False, used=300, choose=None, revision="", room=None, **kw):

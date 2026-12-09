@@ -818,9 +818,11 @@ HY4_TESTED_CONTEXT = 32768                         # (a Maya quant past it: not 
 HY4_Q4_CONTEXTS = [32768, 65536, 131072, 262144]
 HY4_Q4_LONG = [524288, 1048576]
 HY4_Q4_LONG_SHARE = 0.25                           # (the cache in 8-bit rows: at most this share of the smallest GPU's VRAM)
-# (Maya's sizes draft with Tencent's MTP block from a file of its own - download.json's "mtp": the engine rounds its BF16
-#  matrices to Q8_0, HY4_MTP_VRAM of the file's bytes, always in VRAM, and keeps a prompt chunk of rows beside it)
+# (Maya's sizes draft with Tencent's MTP block from a file of its own - download.json's "mtp" / "mtp_q3k": the engine
+#  rounds a BF16 block's matrices to Q8_0, HY4_MTP_VRAM of the file's bytes, while an already-quantized block such as
+#  Q3_K loads at HY4_MTP_QUANT_VRAM of its bytes, always in VRAM, plus a prompt chunk of rows beside it)
 HY4_MTP_VRAM = 0.56
+HY4_MTP_QUANT_VRAM = 1.0
 # (... and where the block does not fit, with the size's DFly2 drafter - its "drafter": its matrices as they are in the
 #  file, beside them its lists and rows, under HY4_DFLY2_EXTRA bytes)
 HY4_DFLY2_EXTRA = 32 << 20
@@ -11696,60 +11698,108 @@ def hy4_vision_step(a, d: Path, quant: str, models: Path | None = None) -> Path 
     return have
 
 
-def hy4_mtp_entry() -> dict | None:
-    """The draft block of Maya's sizes - Tencent's MTP block in a file of its own (download.json's "mtp": one file
-    for every size, in Maya's repo) - as a MODELS entry (offer_download's form).  "name": the file's here (a
-    ".gguf_file" of the Hub saved as ".gguf"); "published": the table names the commit the file is at
-    ("mtp_revision") - before that only a copy already on this PC is taken.  None: the table has none."""
-    man = read_json(HY4_MANIFEST)
-    src = man.get("mtp") or {}
+def _hy4_mtp_spec(man: dict, key: str, rev_key: str, vram_scale: float, about: str) -> dict | None:
+    """One MTP block table entry (download.json's "mtp" or "mtp_q3k") as a MODELS entry (offer_download's form)."""
+    src = man.get(key) or {}
     if not src or not man.get("repo"):
         return None
     path, (size, sha) = next(iter(src.items()))
     name, folder = hy4_local_name(path), Path(path).parent.as_posix()
-    e = {"about": f"{HY4}'s MTP draft block (Tencent's, BF16, as in AngelSlim's GGUF); "
-                  f"{man.get('license', 'Tencent Hy License')}",
-         "format": "hy4-gguf", "repo": man["repo"], "revision": man.get("mtp_revision") or "main",
+    rev = man.get(rev_key) or ""
+    e = {"about": f"{about}; {man.get('license', 'Tencent Hy License')}",
+         "format": "hy4-gguf", "repo": man["repo"], "revision": rev or "main",
          "folder": "" if folder == "." else folder, "files": {name: size}, "sha256": {name: sha},
-         "download_gb": size / 1e9, "name": name, "published": bool(man.get("mtp_revision"))}
+         "download_gb": size / 1e9, "name": name, "published": bool(rev), "vram_scale": vram_scale}
     if name != Path(path).name:
         e["hub_names"] = {name: Path(path).name}
     return e
 
 
-def hy4_mtp_gib(chunk: int = 1024) -> float:
-    """The VRAM (GiB) the draft block of Maya's sizes takes on the main GPU, as the engine counts it: its matrices
-    rounded to Q8_0 and a prompt chunk of its rows (five F32 rows a token: src/hy4/hy4_plan.hpp's mtp_rows_bytes).
-    0 where the table has no block."""
-    e = hy4_mtp_entry()
+def hy4_mtp_entries() -> list[dict]:
+    """Every MTP block entry listed in download.json, in preference order (quantized Q3_K first, then BF16)."""
+    man = read_json(HY4_MANIFEST)
+    out = []
+    q3k = _hy4_mtp_spec(man, "mtp_q3k", "mtp_q3k_revision", HY4_MTP_QUANT_VRAM,
+                        f"{HY4}'s MTP draft block (Q3_K routed experts, Q8_0 matrices)")
+    if q3k is not None:
+        out.append(q3k)
+    bf16 = _hy4_mtp_spec(man, "mtp", "mtp_revision", HY4_MTP_VRAM,
+                         f"{HY4}'s MTP draft block (Tencent's, BF16, as in AngelSlim's GGUF)")
+    if bf16 is not None:
+        out.append(bf16)
+    return out
+
+
+def _hy4_mtp_present(e: dict, d: Path | None, models: Path | None) -> bool:
+    """True when a file of e's exact name and size is already on disk in d or another Hy4 folder under models."""
+    name = e["name"]
+    if d is not None and not file_incomplete(e, d / name):
+        return True
+    if models is not None:
+        size = e["files"][name]
+        for cand in hy4_places(models, name):
+            try:
+                if cand.is_file() and cand.stat().st_size == size:
+                    return True
+            except OSError:
+                pass
+    return False
+
+
+def hy4_mtp_entry(d: Path | None = None, models: Path | None = None) -> dict | None:
+    """The draft block of Maya's sizes - Tencent's MTP block in a file of its own (download.json's "mtp" / "mtp_q3k":
+    one file for every size, in Maya's repo) - as a MODELS entry (offer_download's form).  Once "mtp_q3k_revision" is
+    set, the quantized Q3_K block is the default; before then a local Q3_K copy already on disk (in d or models) is
+    taken, and otherwise the published BF16 block is returned.  None: the table has none."""
+    man = read_json(HY4_MANIFEST)
+    q3k = _hy4_mtp_spec(man, "mtp_q3k", "mtp_q3k_revision", HY4_MTP_QUANT_VRAM,
+                        f"{HY4}'s MTP draft block (Q3_K routed experts, Q8_0 matrices)")
+    bf16 = _hy4_mtp_spec(man, "mtp", "mtp_revision", HY4_MTP_VRAM,
+                         f"{HY4}'s MTP draft block (Tencent's, BF16, as in AngelSlim's GGUF)")
+    if q3k is not None and (q3k["published"] or _hy4_mtp_present(q3k, d, models)):
+        return q3k
+    return bf16 if bf16 is not None else q3k
+
+
+def hy4_mtp_entry_gib(e: dict | None, chunk: int = 1024) -> float:
+    """The VRAM (GiB) a specific MTP block entry takes on the main GPU (its weights plus a prompt chunk of rows)."""
     if e is None:
         return 0.0
-    return (e["files"][e["name"]] * HY4_MTP_VRAM + int(chunk or 1024) * 3072 * 20) / 2**30
+    scale = float(e.get("vram_scale", HY4_MTP_VRAM))
+    return (e["files"][e["name"]] * scale + int(chunk or 1024) * 3072 * 20) / 2**30
+
+
+def hy4_mtp_gib(chunk: int = 1024) -> float:
+    """The VRAM (GiB) the draft block of Maya's sizes takes on the main GPU, as the engine counts it: its matrices
+    (BF16 rounded to Q8_0 at 0.56x, or an already-quantized block at 1.0x) and a prompt chunk of its rows (five F32
+    rows a token: src/hy4/hy4_plan.hpp's mtp_rows_bytes).  0 where the table has no block."""
+    return hy4_mtp_entry_gib(hy4_mtp_entry(), chunk)
 
 
 def hy4_pack_mtp_file(pack: Path) -> str | None:
     """The name of the MTP block's own file a pack reads (tensors.txt's `file` lines), or None (a set with the block
     inside, or without one)."""
-    e = hy4_mtp_entry()
-    if e is None:
+    names = {e["name"] for e in hy4_mtp_entries()}
+    if not names:
         return None
     try:
         with (pack / "tensors.txt").open(encoding="utf-8") as f:
             for ln in f:
                 if not ln.startswith("file "):
                     break
-                if Path(ln.split(None, 2)[2].strip()).name == e["name"]:
-                    return e["name"]
+                n = Path(ln.split(None, 2)[2].strip()).name
+                if n in names:
+                    return n
     except (OSError, IndexError):
         pass
     return None
 
 
-def hy4_mtp_step(a, d: Path, quant: str, models: Path | None = None) -> Path | None:
+def hy4_mtp_step(a, d: Path, quant: str, models: Path | None = None, entry: dict | None = None) -> Path | None:
     """The draft block's file in d for a Maya size, or None (no drafts: said in step 7).  A file the folder has is
     taken; else it is hard-linked from another Hy4-Flash folder here that has it (one file for every size), else
     downloaded once it is published (asked like the model).  Checked against its sha256 (once, then remembered)."""
-    e = hy4_mtp_entry()
+    e = entry if entry is not None else hy4_mtp_entry(d=d, models=models)
     if e is None or quant == HY4_Q4:
         return None
     f = d / e["name"]
@@ -11820,13 +11870,15 @@ def hy4_dfly2_need_gib(quant: str, fit: dict) -> float:
     return hy4_drafter_need_gib(plan, fit, hy4_dfly2_gib(quant))
 
 
-def hy4_mtp_need_gib(quant: str, fit: dict) -> float:
+def hy4_mtp_need_gib(quant: str, fit: dict, entry: dict | None = None) -> float:
     """hy4_drafter_need_gib for the MTP block (hy4_mtp_gib at the fit's prompt chunk) beside the start hy4_fit worked
     out for a size - the engine counts the block's room as the DFly2 drafter's (with drafting on and off; where it
     would change the cache's rows or KV streaming, the block is not loaded).  With both drafters in
     a pack the engine counts the larger room once (one drafter at a time): the block's."""
     plan = (hy4_layouts(hy4_quant_table(quant)).get(fit.get("layout") or HY4_STANDARD) or {}).get("plan") or {}
-    return hy4_drafter_need_gib(plan, fit, hy4_mtp_gib(int(fit.get("chunk") or plan.get("chunk") or 1024)))
+    chunk = int(fit.get("chunk") or plan.get("chunk") or 1024)
+    gib = hy4_mtp_entry_gib(entry, chunk) if entry is not None else hy4_mtp_gib(chunk)
+    return hy4_drafter_need_gib(plan, fit, gib)
 
 
 def hy4_fast_drafting_fit(quant: str, gpus: list, fit: dict, used: dict | None = None,
@@ -12324,15 +12376,18 @@ def set_up_hy4(a, prev: dict) -> Path | None:
     usable = float(fit.get("usable") or 0)
     # (the engine loads the block only where its room leaves the start as it is but for the experts' places - the
     #  cache's rows, KV streaming - and counts that room with drafting off too: hy4_mtp_need_gib)
+    mtp_e = hy4_mtp_entry(d=d, models=models) if quant != HY4_Q4 else None
+    mtp_e_override = mtp_e if (mtp_e is not None and mtp_e != hy4_mtp_entry()) else None
+    mtp_gib_fn = (lambda chunk=1024: hy4_mtp_entry_gib(mtp_e_override, chunk)) if mtp_e_override is not None else hy4_mtp_gib
     if intel:
         mtp_why = "the MTP block is not run on Intel GPUs yet (the DFly2 drafter is)"
-    elif quant != HY4_Q4 and hy4_mtp_entry() is not None and how != "dfly2":
-        room = hy4_mtp_need_gib(quant, f0)
+    elif quant != HY4_Q4 and mtp_e is not None and how != "dfly2":
+        room = hy4_mtp_need_gib(quant, f0, entry=mtp_e_override)
         if f0["layout"] != HY4_STANDARD:
-            mtp_why = (f"the draft block needs about {hy4_mtp_gib():.1f} GB of VRAM beside the model's own parts, "
+            mtp_why = (f"the draft block needs about {mtp_gib_fn():.1f} GB of VRAM beside the model's own parts, "
                        "more than this card's layout leaves")
         elif f0.get("kv_streaming") or room > usable:
-            mtp_why = (f"the draft block needs about {hy4_mtp_gib():.1f} GB of VRAM beside the model's own parts " +
+            mtp_why = (f"the draft block needs about {mtp_gib_fn():.1f} GB of VRAM beside the model's own parts " +
                        ("(at this context the cache's older rows live in RAM, and beside it fewer would stay in VRAM)"
                         if f0.get("kv_streaming") else
                         f"({room:.1f} GB with it at this context, {usable:.1f} GB free on this PC's cards)") +
@@ -12342,14 +12397,14 @@ def set_up_hy4(a, prev: dict) -> Path | None:
             for c in sorted((c for c in f0.get("contexts") or [] if c < f0["context"]), reverse=True):
                 f = hy4_fit(q, pc["gpus"], c, used=used, layout=f0["layout"], pictures=bool(f0.get("vision", True)),
                             ram_gb=ram)
-                if "error" not in f and not f.get("kv_streaming") and hy4_mtp_need_gib(quant, f) <= f["usable"]:
+                if "error" not in f and not f.get("kv_streaming") and hy4_mtp_need_gib(quant, f, entry=mtp_e_override) <= f["usable"]:
                     mtp_why += f" (at a context of {context_label(c)} it fits: {ME} --setup --context {c})"
                     break
         else:
-            mtp = hy4_mtp_step(a, d, quant, models)
+            mtp = hy4_mtp_step(a, d, quant, models, entry=mtp_e)
             if mtp is None:
                 mtp_why = ("the draft block's file is not in the model's folder" +
-                           ("" if hy4_mtp_entry()["published"] else " (it is not published yet)"))
+                           ("" if mtp_e["published"] else " (it is not published yet)"))
     # (where the block fits too, the drafter beside it: which of the two drafts is measured on this PC - the speed
     #  calibration's short A/B at the first start - and until then the faster for this size where it was measured)
     #  The engine loads the drafter only where its room leaves the start as it is but for the experts' places (the
@@ -12469,7 +12524,7 @@ def set_up_hy4(a, prev: dict) -> Path | None:
                                      f" ({dfly_why})" if dfly_why and dfly is None else ""))
             elif dfly is None:
                 ok("drafting: Tencent's MTP block drafts tokens and the model checks every one - only tokens the "
-                   f"model itself would pick are written; about {hy4_mtp_gib(int(fit.get('chunk') or 1024)):.1f} GB "
+                   f"model itself would pick are written; about {mtp_gib_fn(int(fit.get('chunk') or 1024)):.1f} GB "
                    "of the main GPU's VRAM" if drafting else
                    "drafting: off (--drafting on, or Drafting on the Models page, drafts with the MTP block)")
             else:
