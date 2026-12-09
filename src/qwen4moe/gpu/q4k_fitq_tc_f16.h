@@ -547,7 +547,7 @@ Q4_DEV void q4k_fitq_tc_f16_gemm_impl(const q4_item & it, unsigned char * lds, c
 //   - Dynamic 4x1 warp remap on BN=64 when col_n <= 32 (all 4 warps active on narrow grouped MoE tiles)
 //   - Shared-input grouped MoE indexing (k0_div > 0) and exact fused 128-pt FWHT epilogue (q4k_fitq_epi_128_warp32)
 
-#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 750
 
 static __device__ __forceinline__ void q4k_fitq_v70_mma884(
     float & d0, float & d1, float & d2, float & d3, float & d4, float & d5, float & d6, float & d7,
@@ -767,7 +767,7 @@ static __device__ __forceinline__ void q4k_fitq_v70_decode_store(
 template <int NT, bool FOLD>
 Q4_DEV void q4k_fitq_tc_v70_bn64_impl(const q4_item & it, unsigned char * lds, const q4a_fitq_tc_f16 & a) {
     static_assert(NT == 256, "q4k_fitq_tc_v70_bn64: requires NT == 256 (8 warps)");
-#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 750
     const int32_t N    = a.mm.w.n_out;
     const int32_t K    = a.mm.w.n_in;
     const int32_t n_m  = (N + 127) >> 7;
@@ -1062,7 +1062,7 @@ Q4_DEV void q4k_fitq_tc_v70_bn64_impl(const q4_item & it, unsigned char * lds, c
 template <int NT>
 Q4_DEV void q4k_fitq_v70_deq_w_f16_impl(const q4_item & it, const q4a_fitq_v70_deq_w & a) {
     static_assert(NT == 256, "q4k_fitq_v70_deq_w_f16: requires NT == 256");
-#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 750
     const int32_t tid   = it.tid();
     const int32_t wid   = tid >> 5;
     const int32_t lane  = tid & 31;
@@ -1236,7 +1236,7 @@ Q4_DEV void q4k_fitq_v70_deq_w_f16_impl(const q4_item & it, const q4a_fitq_v70_d
 template <int NT, bool FOLD = true, bool PREDEQ = false>
 Q4_DEV void q4k_fitq_tc_v70_bn128_impl(const q4_item & it, unsigned char * lds, const q4a_fitq_tc_f16 & a) {
     static_assert(NT == 256, "q4k_fitq_tc_v70_bn128: requires NT == 256 (8 warps)");
-#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 750
     const int32_t N       = a.mm.w.n_out;
     const int32_t K       = a.mm.w.n_in;
     const int32_t m_off   = PREDEQ ? a.m_off : 0;

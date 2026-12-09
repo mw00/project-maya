@@ -403,7 +403,7 @@ Q4_DEV float q4k_qsa_pow2(int e) {
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
 
-#if __CUDA_ARCH__ >= 800
+#if __CUDA_ARCH__ >= 750
 Q4_DEV uint32_t q4k_qsa_smem_u32(const void * p) {
     return static_cast<uint32_t>(__cvta_generic_to_shared(p));
 }
@@ -419,12 +419,24 @@ Q4_DEV void q4k_qsa_mma_m16n8k16(float & d0, float & d1, float & d2, float & d3,
                                  uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                  uint32_t b0, uint32_t b1,
                                  float c0, float c1, float c2, float c3) {
+#if __CUDA_ARCH__ >= 800
     asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
                  "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
                  : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
                  : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "f"(c0), "f"(c1), "f"(c2), "f"(c3));
+#else
+    float t0, t1, t2, t3;
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                 "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+                 : "=f"(t0), "=f"(t1), "=f"(t2), "=f"(t3)
+                 : "r"(a0), "r"(a1), "r"(b0), "f"(c0), "f"(c1), "f"(c2), "f"(c3));
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+                 "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
+                 : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
+                 : "r"(a2), "r"(a3), "r"(b1), "f"(t0), "f"(t1), "f"(t2), "f"(t3));
+#endif
 }
-#elif __CUDA_ARCH__ == 700
+#elif __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 750
 Q4_DEV void q4k_qsa_mma_v70_m8n8k4(float & d0, float & d1, float & d2, float & d3,
                                    float & d4, float & d5, float & d6, float & d7,
                                    uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
@@ -537,7 +549,7 @@ Q4_DEV void q4k_qsa_amd_load_k_blk(uint16_t * dst, float * dst_d, const uint8_t 
 template <int NT, bool Q_SPLIT, bool K_Q8>
 Q4_DEV void q4k_qsa_score_tc(const q4_item & it, unsigned char * lds, const q4a_qsa_sel & a) {
     static_assert(NT == 256, "q4k_qsa_score_tc: NT = 256");
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     const q4_step & st     = *a.seq.step;
     const int       y0     = it.by() * Q4_QSA_TC_BM;
     const int       t0     = a.t0 + y0;
@@ -787,7 +799,7 @@ Q4_DEV void q4k_qsa_score_tc(const q4_item & it, unsigned char * lds, const q4a_
             row1[c0 + 1] = s_acc[nt][3] + 0.0f;
         }
     }
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 750
     const q4_step & st     = *a.seq.step;
     const int       y0     = it.by() * Q4_QSA_TC_BM;
     const int       t0     = a.t0 + y0;

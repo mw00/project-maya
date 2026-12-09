@@ -2680,7 +2680,7 @@ Q4_DEV void q4k_tc_mix4_wmma(const q4_item & it, unsigned char * lds, const q4a_
 }
 #endif
 
-#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700 && __CUDA_ARCH__ < 750
 // ----------------------------------------------------------------------------------------------------------------
 // Volta (sm_70) native HMMA.884 Direct-BF16 prompt GEMM, fused 4-stream HC up-mix, and fused HC down+inject kernels
 // (MAYA_Q4_GPU_KERNELS2, probed per-device for cc == 70 and binaryVersion == 70).

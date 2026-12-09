@@ -16,6 +16,7 @@
 // checked (Q4G_CHECK on the last error).
 
 #include "q4k_gdn.h"
+#include "q4k_sm75_tc_check.h"
 
 #include <algorithm>
 #include <atomic>
@@ -72,7 +73,7 @@ unsigned q4g_gdn_cdiv(int64_t n, int64_t d) {
 }
 
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-bool q4g_gdn_wy_tc_v70_capable_cur() {
+bool q4g_gdn_wy_tc_hmma884_capable_cur() {
     static std::atomic<int8_t> cache[64] = {};
     int                        dev       = 0;
     if (Q4G(GetDevice)(&dev) != Q4G(Success) || dev < 0) {
@@ -85,23 +86,41 @@ bool q4g_gdn_wy_tc_v70_capable_cur() {
         }
     }
     const q4g_device_info di = q4g_query_device(dev);
-    bool ok = (di.caps.cc == 70) &&
-              q4g_cuda_kernel_capable_dev(dev, &q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c>, 70,
+    const bool ok =
+        di.caps.has_hmma884 &&
+        q4g_cuda_kernel_capable_range_dev(dev, &q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c>, 70, 75,
                                           q4k_gdn_wy_mat_tc_lds()) &&
-              q4g_cuda_kernel_capable_dev(dev, &q4k_gdn_wy_state_tc_entry<q4g_gdn_nt, q4g_gdn_c, 32>, 70,
+        q4g_cuda_kernel_capable_range_dev(dev, &q4k_gdn_wy_state_tc_entry<q4g_gdn_nt, q4g_gdn_c, 32>, 70, 75,
                                           q4k_gdn_wy_state_tc_1p_lds<32>()) &&
-              q4g_cuda_kernel_capable_dev(dev, &q4k_gdn_wy_state_tc_entry<128, q4g_gdn_c, 16>, 70,
+        q4g_cuda_kernel_capable_range_dev(dev, &q4k_gdn_wy_state_tc_entry<128, q4g_gdn_c, 16>, 70, 75,
                                           q4k_gdn_wy_state_tc_1p_lds<16>());
-    if (ok) {
-        Q4G(FuncAttributes) am{}, as32{}, as16{};
-        if (Q4G(FuncGetAttributes)(&am, &q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c>) != Q4G(Success) ||
-            Q4G(FuncGetAttributes)(&as32, &q4k_gdn_wy_state_tc_entry<q4g_gdn_nt, q4g_gdn_c, 32>) != Q4G(Success) ||
-            Q4G(FuncGetAttributes)(&as16, &q4k_gdn_wy_state_tc_entry<128, q4g_gdn_c, 16>) != Q4G(Success) ||
-            am.binaryVersion != 70 || as32.binaryVersion != 70 || as16.binaryVersion != 70) {
-            (void) Q4G(GetLastError)();
-            ok = false;
+    if (dev < 64) {
+        cache[dev].store(ok ? 2 : 1, std::memory_order_release);
+    }
+    return ok;
+}
+
+bool q4g_gdn_wy_tc_hmma1688_capable_cur() {
+    static std::atomic<int8_t> cache[64] = {};
+    int                        dev       = 0;
+    if (Q4G(GetDevice)(&dev) != Q4G(Success) || dev < 0) {
+        return false;
+    }
+    if (dev < 64) {
+        const int8_t s = cache[dev].load(std::memory_order_acquire);
+        if (s != 0) {
+            return s == 2;
         }
     }
+    const q4g_device_info di = q4g_query_device(dev);
+    const bool ok =
+        di.caps.has_hmma1688 &&
+        q4g_cuda_kernel_capable_range_dev(dev, &q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c>, 75, 80,
+                                          q4k_gdn_wy_mat_tc_lds()) &&
+        q4g_cuda_kernel_capable_range_dev(dev, &q4k_gdn_wy_state_tc_entry<q4g_gdn_nt, q4g_gdn_c, 32>, 75, 80,
+                                          q4k_gdn_wy_state_tc_lds<32>()) &&
+        q4g_cuda_kernel_capable_range_dev(dev, &q4k_gdn_wy_state_tc_entry<128, q4g_gdn_c, 16>, 75, 80,
+                                          q4k_gdn_wy_state_tc_lds<16>());
     if (dev < 64) {
         cache[dev].store(ok ? 2 : 1, std::memory_order_release);
     }
@@ -179,7 +198,13 @@ bool q4g_gdn_wy_tc_supported(const q4a_gdn & a, bool kernels2) {
         c_state.query(&q4k_gdn_wy_state_tc_entry<q4g_gdn_nt, q4g_gdn_c, 32>, 80, q4k_gdn_wy_state_tc_lds<32>())) {
         return true;
     }
-    return kernels2 && q4g_gdn_wy_tc_v70_capable_cur();
+    if (!kernels2) {
+        return false;
+    }
+    if (q4g_gdn_wy_tc_hmma884_capable_cur()) {
+        return true;
+    }
+    return q4g_gdn_wy_tc_hmma1688_capable_cur() && q4k_sm75_chk::ready_cur();
 #elif defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
     (void) kernels2;
     if (!q4k_gdn_wy_s_ok(a.S) || a.seq.T_cap <= 8 || a.st.win != nullptr || a.Hv > 65535) {
@@ -226,12 +251,13 @@ void q4g_gdn_wy_tc(q4g_stream_t s, const q4a_gdn & a, float * wy_buf, uint64_t w
     const unsigned sgx16      = q4g_gdn_cdiv(a.S, 16);
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
     static q4g_cuda_cap_cache c_state16;
-    const bool   use_1p_lds = q4g_gdn_wy_tc_v70_capable_cur();
+    const bool   use_1p_lds = q4g_gdn_wy_tc_hmma884_capable_cur();
+    const bool   use_1688   = !use_1p_lds && q4g_gdn_wy_tc_hmma1688_capable_cur();
     const int    eff_cu     = caps != nullptr && caps->n_cu > 0 ? caps->n_cu : scale_n_cu;
-    // On Volta 1-pass (19 KiB SMEM for TILE_S=16 -> up to 5 CTAs/SM), prefer TILE_S=16 when TILE_S=32
+    // On HMMA.884 1-pass (19 KiB SMEM for TILE_S=16 -> up to 5 CTAs/SM), prefer TILE_S=16 when TILE_S=32
     // produces fewer than 2 waves of CTAs across the device (avoiding partial-wave tail); bit-identical to TILE_S=32.
-    // On cc >= 8.0, gate TILE_S=16 on its own per-device capability + SMEM probe before launching.
-    const bool   s16_ok     = use_1p_lds ||
+    // On cc >= 7.5, gate TILE_S=16 on its own per-device capability + SMEM probe before launching.
+    const bool   s16_ok     = use_1p_lds || use_1688 ||
                               c_state16.query(&q4k_gdn_wy_state_tc_entry<128, q4g_gdn_c, 16>, 80,
                                               q4k_gdn_wy_state_tc_lds<16>());
     const bool   use_s16    = s16_ok && (use_1p_lds ? (eff_cu > 0 && (int) sgx32 * a.Hv < 2 * eff_cu)
@@ -285,10 +311,51 @@ void q4g_gdn_check() {
     q4g_check_kernel(&q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c>, nt, "q4k_gdn_wy_mat_tc<256, 64>");
     q4g_check_kernel(&q4k_gdn_wy_state_tc_entry<q4g_gdn_nt, q4g_gdn_c, 32>, nt, "q4k_gdn_wy_state_tc<256, 64, 32>");
     q4g_check_kernel(&q4k_gdn_wy_state_tc_entry<128, q4g_gdn_c, 16>, 128, "q4k_gdn_wy_state_tc<128, 64, 16>");
-    (void) q4g_gdn_wy_tc_v70_capable_cur();
+    (void) q4g_gdn_wy_tc_hmma884_capable_cur();
+    (void) q4g_gdn_wy_tc_hmma1688_capable_cur();
 #elif defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
     q4g_check_kernel(&q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c>, nt, "q4k_gdn_wy_mat_tc<256, 64>");
     q4g_check_kernel(&q4k_gdn_wy_state_tc_entry<q4g_gdn_nt, q4g_gdn_c, 32>, nt, "q4k_gdn_wy_state_tc<256, 64, 32>");
     q4g_check_kernel(&q4k_gdn_wy_state_tc_entry<128, q4g_gdn_c, 16>, 128, "q4k_gdn_wy_state_tc<128, 64, 16>");
+#endif
+}
+
+bool q4g_gdn_wy_tc_hmma1688_hw_ok() {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    return q4g_gdn_wy_tc_hmma1688_capable_cur();
+#else
+    return true;
+#endif
+}
+
+bool q4g_gdn_wy_tc_selfcheck_launch(q4g_stream_t s, const q4a_gdn & a, float * wy_buf, uint64_t wy_floats,
+                                    bool use_s16) {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    q4a_gdn aw    = a;
+    aw.wy         = wy_buf;
+    aw.wy_floats  = wy_floats;
+    const int nch = (a.seq.T_cap + q4g_gdn_c - 1) / q4g_gdn_c;
+    auto *    km  = &q4k_gdn_wy_mat_tc_entry<q4g_gdn_nt, q4g_gdn_c>;
+    Q4_LAUNCH(km, dim3((unsigned) nch, (unsigned) a.Hv, 1u), dim3((unsigned) q4g_gdn_nt), q4k_gdn_wy_mat_tc_lds(), s,
+              aw, 0);
+    if (Q4G(GetLastError)() != Q4G(Success)) {
+        return false;
+    }
+    if (use_s16) {
+        auto * ks = &q4k_gdn_wy_state_tc_entry<128, q4g_gdn_c, 16>;
+        Q4_LAUNCH(ks, dim3(q4g_gdn_cdiv(a.S, 16), (unsigned) a.Hv, 1u), dim3(128u), q4k_gdn_wy_state_tc_lds<16>(), s,
+                  aw, 0, nch);
+    } else {
+        auto * ks = &q4k_gdn_wy_state_tc_entry<q4g_gdn_nt, q4g_gdn_c, 32>;
+        Q4_LAUNCH(ks, dim3(q4g_gdn_cdiv(a.S, 32), (unsigned) a.Hv, 1u), dim3((unsigned) q4g_gdn_nt),
+                  q4k_gdn_wy_state_tc_lds<32>(), s, aw, 0, nch);
+    }
+    return Q4G(GetLastError)() == Q4G(Success);
+#else
+    (void) wy_buf;
+    (void) wy_floats;
+    (void) use_s16;
+    q4g_gdn_scan(s, a);
+    return Q4G(GetLastError)() == Q4G(Success);
 #endif
 }

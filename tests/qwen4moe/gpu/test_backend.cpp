@@ -2388,6 +2388,116 @@ void test_i8g128_imma() {
 #endif
 }
 
+void test_sm75_tc() {
+#if defined(Q4_GPU_EMU)
+    // 1. Verify PTX ldmatrix.m8n8.x4 + paired mma.sync.aligned.m16n8k8 fragment mapping is bit-exact for F32
+    //    accumulation (and accurate for F16 accumulation) against direct K=16 dot products.
+    {
+        uint64_t rng = 0x75751688FEEDFACEull;
+        uint16_t A[16][16], B[8][16];
+        for (int r = 0; r < 16; ++r) {
+            for (int c = 0; c < 16; ++c) {
+                A[r][c] = q4k_sm75_chk::host_f32_to_f16(q4k_sm75_chk::rand_sym(rng, 4.0f));
+            }
+        }
+        for (int r = 0; r < 8; ++r) {
+            for (int c = 0; c < 16; ++c) {
+                B[r][c] = q4k_sm75_chk::host_f32_to_f16(q4k_sm75_chk::rand_sym(rng, 4.0f));
+            }
+        }
+        float D_pair[16][8], D_ref[16][8];
+        q4k_sm75_chk::emulate_m16n8k8_pair_f32(A, B, D_pair, D_ref);
+        for (int m = 0; m < 16; ++m) {
+            for (int n = 0; n < 8; ++n) {
+                uint32_t bp = 0, br = 0;
+                std::memcpy(&bp, &D_pair[m][n], 4);
+                std::memcpy(&br, &D_ref[m][n], 4);
+                CHECK(bp == br, "sm75_tc: F32 m16n8k8 pair bit mismatch at (%d,%d): 0x%08x vs 0x%08x", m, n, bp, br);
+            }
+        }
+        uint16_t H_pair[16][8], H_ref[16][8];
+        q4k_sm75_chk::emulate_m16n8k8_pair_f16(A, B, H_pair, H_ref);
+        float max_h_err = 0.0f;
+        for (int m = 0; m < 16; ++m) {
+            for (int n = 0; n < 8; ++n) {
+                const float d = std::fabs(q4k_sm75_chk::host_f16_to_f32(H_pair[m][n]) -
+                                          q4k_sm75_chk::host_f16_to_f32(H_ref[m][n]));
+                if (d > max_h_err) {
+                    max_h_err = d;
+                }
+            }
+        }
+        CHECK(max_h_err <= 0.25f, "sm75_tc: F16 m16n8k8 pair max err %.3e", max_h_err);
+    }
+
+    // 2. Mode parser: release builds reject force_unchecked; test builds accept it.
+    CHECK(q4k_sm75_chk::parse_mode(nullptr) == q4k_sm75_chk::mode_t::auto_mode, "sm75_tc: null -> auto");
+    CHECK(q4k_sm75_chk::parse_mode("off") == q4k_sm75_chk::mode_t::off, "sm75_tc: off");
+    CHECK(q4k_sm75_chk::parse_mode("on") == q4k_sm75_chk::mode_t::on, "sm75_tc: on");
+    CHECK(q4k_sm75_chk::parse_mode("force_unchecked", true) == q4k_sm75_chk::mode_t::force_unchecked,
+          "sm75_tc: test build accepts force_unchecked");
+    CHECK(q4k_sm75_chk::parse_mode("force_unchecked", false) == q4k_sm75_chk::mode_t::auto_mode,
+          "sm75_tc: release build rejects force_unchecked");
+
+    // 3. Declarative coverage guard: clearing any variant bit must fail complete().
+    {
+        q4k_sm75_chk::sm75_selftest_coverage full{};
+        full.bits = q4k_sm75_chk::cov_all;
+        CHECK(full.complete(), "sm75_tc: full coverage complete");
+        for (uint32_t b = 0; b < 4; ++b) {
+            q4k_sm75_chk::sm75_selftest_coverage c = full;
+            c.bits &= ~(1u << b);
+            CHECK(!c.complete(), "sm75_tc: missing bit %u must fail complete()", b);
+        }
+    }
+
+    // 4. Start-up self-check state machine in emulation: non-HMMA1688, off, alloc_failed non-caching, fault, pass.
+    {
+        q4g_sm75_tc_test_reset();
+        q4_gpu_caps c_other{};
+        c_other.cc = 70;
+        c_other.cc_major = 7;
+        c_other.cc_minor = 0;
+        c_other.has_hmma884 = true;
+        q4g_sm75_tc_test_prepare(&c_other, "auto");
+        CHECK(c_other.sm75_tc_state == 0, "sm75_tc: non-HMMA1688 device stays n/a (got %d)", (int) c_other.sm75_tc_state);
+
+        q4_gpu_caps c75{};
+        c75.cc = 75;
+        c75.cc_major = 7;
+        c75.cc_minor = 5;
+        c75.has_hmma1688 = true;
+
+        q4g_sm75_tc_test_reset();
+        q4g_sm75_tc_test_prepare(&c75, "off");
+        CHECK(c75.sm75_tc_state == 3 && !q4k_sm75_chk::ready_cur(), "sm75_tc: off disables path");
+
+        // Allocation failure falls back for this load only and does not poison the cache.
+        q4g_sm75_tc_test_reset();
+        q4g_sm75_tc_test_prepare(&c75, "auto", false, /*inject_alloc_fail=*/true);
+        CHECK(c75.sm75_tc_state == 1 && !q4k_sm75_chk::ready_cur(), "sm75_tc: alloc_fail falls back");
+
+        q4k_sm75_chk::sm75_selftest_coverage cov{};
+        q4g_sm75_tc_test_prepare(&c75, "auto", false, false, &cov);
+        CHECK(c75.sm75_tc_state == 2 && cov.complete() && cov.cases_verified == 4u,
+              "sm75_tc: self-check passes after transient alloc_fail (state=%d cases=%u)", (int) c75.sm75_tc_state,
+              cov.cases_verified);
+
+        // Fault injection must fall back.
+        q4g_sm75_tc_test_reset();
+        q4g_sm75_tc_test_prepare(&c75, "on", /*inject_fault=*/true);
+        CHECK(c75.sm75_tc_state == 1 && !q4k_sm75_chk::ready_cur(), "sm75_tc: fault injection falls back");
+
+        // Normal cached pass.
+        q4g_sm75_tc_test_reset();
+        q4g_sm75_tc_test_prepare(&c75, "auto");
+        CHECK(c75.sm75_tc_state == 2 && q4k_sm75_chk::ready_cur(), "sm75_tc: normal pass enables path");
+        q4g_sm75_tc_test_reset();
+    }
+    std::printf("  sm75_tc: fragment layout bit-exact, self-check state machine & fallback ok\n");
+#endif
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
@@ -2427,6 +2537,7 @@ int main(int argc, char ** argv) {
         try {
             test_kernels2_gguf_zero_and_parity(names.empty() ? "q4tiny-sparse" : names[0]);
             test_i8g128_imma();
+            test_sm75_tc();
         } catch (const std::exception & e) {
             CHECK(false, "kernels2: %s", e.what());
         }
@@ -2462,6 +2573,7 @@ int main(int argc, char ** argv) {
         try {
             test_verify_window_norm();
             test_kernels2_gguf_zero_and_parity(names[0]);
+            test_sm75_tc();
             test_budget(names[0]);
             test_multi_gpu(names[0]);
         } catch (const std::exception & e) {

@@ -187,32 +187,21 @@ bool q4g_fitq_tc_v70_capable_cur() {
         }
     }
     const q4g_device_info di = q4g_query_device(dev);
-    // PTX mma.sync.aligned.m8n8k4 is defined exclusively for the SM 7.0 ISA; verify both device CC == 7.0
-    // and compiled binaryVersion == 70 plus per-device shared-memory fit.
-    bool ok = (di.caps.cc == 70) &&
-              q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_v70_deq_w_entry, 70, 0) &&
-              q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_v70_bn64_entry<false>, 70, q4k_fitq_tc_v70_bn64_lds()) &&
-              q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_v70_bn64_entry<true>, 70, q4k_fitq_tc_v70_bn64_lds()) &&
-              q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_v70_bn128_entry<false, false>, 70, q4k_fitq_tc_v70_bn128_lds()) &&
-              q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_v70_bn128_entry<true, false>, 70, q4k_fitq_tc_v70_bn128_lds()) &&
-              q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_v70_bn128_entry<false, true>, 70, q4k_fitq_tc_v70_bn128_lds()) &&
-              q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_v70_bn128_entry<true, true>, 70, q4k_fitq_tc_v70_bn128_lds());
-    if (ok) {
-        Q4G(FuncAttributes) adw{}, a64_0{}, a64_1{}, a128_0{}, a128_1{}, a128p_0{}, a128p_1{};
-        if (Q4G(FuncGetAttributes)(&adw, (const void *) &q4g_fitq_v70_deq_w_entry) != Q4G(Success) ||
-            Q4G(FuncGetAttributes)(&a64_0, (const void *) &q4g_fitq_tc_v70_bn64_entry<false>) != Q4G(Success) ||
-            Q4G(FuncGetAttributes)(&a64_1, (const void *) &q4g_fitq_tc_v70_bn64_entry<true>) != Q4G(Success) ||
-            Q4G(FuncGetAttributes)(&a128_0, (const void *) &q4g_fitq_tc_v70_bn128_entry<false, false>) != Q4G(Success) ||
-            Q4G(FuncGetAttributes)(&a128_1, (const void *) &q4g_fitq_tc_v70_bn128_entry<true, false>) != Q4G(Success) ||
-            Q4G(FuncGetAttributes)(&a128p_0, (const void *) &q4g_fitq_tc_v70_bn128_entry<false, true>) != Q4G(Success) ||
-            Q4G(FuncGetAttributes)(&a128p_1, (const void *) &q4g_fitq_tc_v70_bn128_entry<true, true>) != Q4G(Success) ||
-            adw.binaryVersion != 70 || a64_0.binaryVersion != 70 || a64_1.binaryVersion != 70 ||
-            a128_0.binaryVersion != 70 || a128_1.binaryVersion != 70 ||
-            a128p_0.binaryVersion != 70 || a128p_1.binaryVersion != 70) {
-            (void) Q4G(GetLastError)();
-            ok = false;
-        }
-    }
+    // PTX mma.sync.aligned.m8n8k4 requires probed has_hmma884 plus per-entry [70, 75) binary and SMEM fit.
+    const bool ok = di.caps.has_hmma884 &&
+                    q4g_cuda_kernel_capable_range_dev(dev, &q4g_fitq_v70_deq_w_entry, 70, 75, 0) &&
+                    q4g_cuda_kernel_capable_range_dev(dev, &q4g_fitq_tc_v70_bn64_entry<false>, 70, 75,
+                                                      q4k_fitq_tc_v70_bn64_lds()) &&
+                    q4g_cuda_kernel_capable_range_dev(dev, &q4g_fitq_tc_v70_bn64_entry<true>, 70, 75,
+                                                      q4k_fitq_tc_v70_bn64_lds()) &&
+                    q4g_cuda_kernel_capable_range_dev(dev, &q4g_fitq_tc_v70_bn128_entry<false, false>, 70, 75,
+                                                      q4k_fitq_tc_v70_bn128_lds()) &&
+                    q4g_cuda_kernel_capable_range_dev(dev, &q4g_fitq_tc_v70_bn128_entry<true, false>, 70, 75,
+                                                      q4k_fitq_tc_v70_bn128_lds()) &&
+                    q4g_cuda_kernel_capable_range_dev(dev, &q4g_fitq_tc_v70_bn128_entry<false, true>, 70, 75,
+                                                      q4k_fitq_tc_v70_bn128_lds()) &&
+                    q4g_cuda_kernel_capable_range_dev(dev, &q4g_fitq_tc_v70_bn128_entry<true, true>, 70, 75,
+                                                      q4k_fitq_tc_v70_bn128_lds());
     if (dev < 64) {
         cache[dev].store(ok ? 2 : 1, std::memory_order_release);
     }

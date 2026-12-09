@@ -845,6 +845,32 @@ struct q4g_device_info {
     q4_gpu_caps caps{};                  // unified scaling caps (with env overrides applied)
 };
 
+// ISA feature bits reported by q4g_probe_kernel (out[2]) from the device code compiled for each GPU.
+constexpr int q4g_probe_isa_hmma884   = 1 << 0;  // mma.sync.aligned.m8n8k4
+constexpr int q4g_probe_isa_hmma1688  = 1 << 1;  // mma.sync.aligned.m16n8k8 + ldmatrix
+constexpr int q4g_probe_isa_hmma16816 = 1 << 2;  // mma.sync.aligned.m16n8k16 + ldmatrix
+
+#    if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+inline std::atomic<int> * q4g_cuda_probe_isa_table() {
+    static std::atomic<int> table[64];
+    return table;
+}
+
+inline int q4g_cuda_probe_isa_bits_dev(int dev) {
+    if (dev < 0 || dev >= 64) {
+        return -1;
+    }
+    const int v = q4g_cuda_probe_isa_table()[dev].load(std::memory_order_acquire);
+    return v == 0 ? -1 : (v - 1);
+}
+
+inline void q4g_cuda_record_probe_isa_bits(int dev, int bits) {
+    if (dev >= 0 && dev < 64) {
+        q4g_cuda_probe_isa_table()[dev].store((bits & 0x7fffffff) + 1, std::memory_order_release);
+    }
+}
+#    endif
+
 inline q4g_device_info q4g_query_device(int dev) {
     q4g_device_prop_t p{};
     Q4G_CHECK(Q4G(GetDeviceProperties)(&p, dev));
@@ -894,29 +920,40 @@ inline q4g_device_info q4g_query_device(int dev) {
     c.smem_per_sm    = d.smem_per_sm;
     c.smem_optin     = d.smem_optin;
     c.l2_bytes       = d.l2_bytes;
+#    if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    {
+        const int probed_isa = q4g_cuda_probe_isa_bits_dev(dev);
+        c.has_hmma884  = (d.cc >= 70 && d.cc < 75) && (probed_isa < 0 || (probed_isa & q4g_probe_isa_hmma884) != 0);
+        c.has_hmma1688 = (d.cc >= 75 && d.cc < 80) && (probed_isa < 0 || (probed_isa & q4g_probe_isa_hmma1688) != 0);
+    }
+#    endif
     d.caps           = q4_gpu_caps_finalize(c);
     return d;
 }
 
 #    if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-// Uncached probe for a specific CUDA device ordinal `dev`: true when the device meets compute capability `min_cc`,
-// the kernel entry carries code/PTX built for at least `min_cc` (so a JIT from older PTX does not enter an empty
-// stub), and dynamic shared memory fits opt-in limits.
+// Uncached probe for a specific CUDA device ordinal `dev`: true when the device and the kernel's compiled binary
+// fall in compute-capability range [min_cc, max_cc_excl) (max_cc_excl == 0 means unbounded above), PTX version is
+// at least min_cc, and dynamic shared memory fits opt-in limits.
 template <class Kernel>
-inline bool q4g_cuda_kernel_capable_dev(int dev, Kernel * kernel, int min_cc, size_t req_smem = 0) {
+inline bool q4g_cuda_kernel_capable_range_dev(int dev, Kernel * kernel, int min_cc, int max_cc_excl,
+                                              size_t req_smem = 0) {
     int major = 0, minor = 0;
     if (Q4G(DeviceGetAttribute)(&major, Q4G(DevAttrComputeCapabilityMajor), dev) != Q4G(Success) ||
         Q4G(DeviceGetAttribute)(&minor, Q4G(DevAttrComputeCapabilityMinor), dev) != Q4G(Success)) {
         return false;
     }
-    if (major * 10 + minor < min_cc) {
+    const int dev_cc = major * 10 + minor;
+    if (dev_cc < min_cc || (max_cc_excl > 0 && dev_cc >= max_cc_excl)) {
         return false;
     }
     Q4G(FuncAttributes) attr{};
     if (Q4G(FuncGetAttributes)(&attr, (const void *) kernel) != Q4G(Success)) {
+        (void) Q4G(GetLastError)();
         return false;
     }
-    if (attr.binaryVersion < min_cc || attr.ptxVersion < min_cc) {
+    if (attr.binaryVersion < min_cc || attr.ptxVersion < min_cc ||
+        (max_cc_excl > 0 && attr.binaryVersion >= max_cc_excl)) {
         return false;
     }
     if (req_smem > 49152u) {
@@ -927,6 +964,14 @@ inline bool q4g_cuda_kernel_capable_dev(int dev, Kernel * kernel, int min_cc, si
         }
     }
     return true;
+}
+
+// Uncached probe for a specific CUDA device ordinal `dev`: true when the device meets compute capability `min_cc`,
+// the kernel entry carries code/PTX built for at least `min_cc` (so a JIT from older PTX does not enter an empty
+// stub), and dynamic shared memory fits opt-in limits.
+template <class Kernel>
+inline bool q4g_cuda_kernel_capable_dev(int dev, Kernel * kernel, int min_cc, size_t req_smem = 0) {
+    return q4g_cuda_kernel_capable_range_dev(dev, kernel, min_cc, 0, req_smem);
 }
 
 template <class Kernel>
@@ -982,12 +1027,24 @@ inline void q4g_check_kernel(Kernel * kernel, int nt, const char * name) {
 // The sub-group width the device runs and the one the kernels were compiled with, read on the device. A mismatch (an
 // RDNA build with -mwavefrontsize64, or a fat binary without this architecture) must stop the backend. Defined in the
 // one .cu file that launches it (q4g_ctx.cu defines Q4_GPU_PROBE_IMPL before including this header).
-// out[0] = Q4_WARP, out[1] = the device's warpSize. Launched with one work-group of 64 threads.
+// out[0] = Q4_WARP, out[1] = the device's warpSize, out[2] = compiled ISA feature mask (q4g_probe_isa_*).
+// Launched with one work-group of 64 threads.
 #    if defined(Q4_GPU_PROBE_IMPL)
 __global__ void Q4_LAUNCH_BOUNDS(64) q4g_probe_kernel(int * out) {
     if (threadIdx.x == 0 && blockIdx.x == 0) {
         out[0] = Q4_WARP;
         out[1] = (int) warpSize;
+        int isa = 0;
+#        if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__)
+#            if __CUDA_ARCH__ >= 800
+        isa |= q4g_probe_isa_hmma16816;
+#            elif __CUDA_ARCH__ >= 750
+        isa |= q4g_probe_isa_hmma1688;
+#            elif __CUDA_ARCH__ >= 700
+        isa |= q4g_probe_isa_hmma884;
+#            endif
+#        endif
+        out[2] = isa;
     }
 }
 #    endif
