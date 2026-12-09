@@ -9,14 +9,17 @@
 #   MAYA_ENABLE_CUDA  NVIDIA (CUDA)        -> q4_gpu built from src/qwen4moe/gpu/*.cu
 #   MAYA_ENABLE_HIP   AMD (HIP/ROCm)       -> the same sources compiled as HIP (src/qwen4moe/gpu/q4_gpu.h maps the names)
 #   MAYA_ENABLE_SYCL  Intel (SYCL/oneAPI)  -> q4_sycl built from src/qwen4moe/sycl/*.cpp (CMAKE_CXX_COMPILER=icpx)
-# GPU options (docs/qwen4moe/GPU_DESIGN.md 1.5): Q4_CUDA_ARCHITECTURES (default 70;75;80;86;89;90, plus 100;120 from
-# CUDA 12.8, without 70 from CUDA 13), Q4_HIP_ARCHITECTURES (default gfx906;gfx90a;gfx942;gfx950 (not on Windows);
-# gfx1030;gfx1100;gfx1101;gfx1102;gfx1150;gfx1151;gfx1200;gfx1201, those the compiler knows), Q4_SYCL_TARGETS (default
-# spir64;intel_gpu_bmg_g21;intel_gpu_acm_g10), Q4_EMU_SANITIZE (the emulated kernel tests under ASan and UBSan).
-# -DCMAKE_CUDA_ARCHITECTURES and -DCMAKE_HIP_ARCHITECTURES count when the build enables the language itself, which is
-# the engine-only build (top-level CMakeLists.txt with MAYA_QWEN4MOE_ONLY=ON) and tests/qwen4moe - what the compile
-# gates configure; in a full Maya build the language is already enabled with Maya's own list for Maya's own kernels,
-# so the q4 defaults above apply. The Q4_* ones win over both. Nothing is cached, so a build directory re-reads it.
+# GPU options (docs/qwen4moe/GPU_DESIGN.md 1.5): Q4_CUDA_ARCHITECTURES (default: the local GPU arch(s), or the
+# parent build's CMAKE_CUDA_ARCHITECTURES; pass "all" for the release set 70;75;80;86;89;90, plus 100;120 from
+# CUDA 12.8, without 70 from CUDA 13; headless machines with no local GPU fall back to "all"), Q4_CUDA_NVCC_THREADS
+# (nvcc --threads when building >1 CUDA arch; default: up to 4), Q4_HIP_ARCHITECTURES (default gfx906;gfx90a;gfx942;
+# gfx950 (not on Windows); gfx1030;gfx1100;gfx1101;gfx1102;gfx1150;gfx1151;gfx1200;gfx1201, those the compiler knows),
+# Q4_SYCL_TARGETS (default spir64;intel_gpu_bmg_g21;intel_gpu_acm_g10), Q4_EMU_SANITIZE (the emulated kernel tests
+# under ASan and UBSan).
+# -DCMAKE_CUDA_ARCHITECTURES counts both in a full Maya build (after the top-level CMakeLists.txt resolves it) and
+# in engine-only / standalone builds; Q4_CUDA_ARCHITECTURES wins over it. -DCMAKE_HIP_ARCHITECTURES counts when this
+# file enables HIP itself (the compile gates); in a full Maya HIP build the q4 HIP defaults apply. Nothing is cached,
+# so a build directory re-reads these on reconfigure.
 #
 # Windows (docs/qwen4moe/GPU_DESIGN.md 1.4; .github/workflows/qwen4moe-windows-build.yml): the same sources with MSVC
 # + nvcc, the AMD HIP SDK for Windows, or icx. CUDA links CUDA::cudart_static there (no cudart DLL beside the exe) and
@@ -210,13 +213,15 @@ if(MAYA_QWEN4MOE)
   # NVIDIA and AMD: one set of kernel sources, compiled by nvcc or by hipcc
   file(GLOB _q4_gpu_sources CONFIGURE_DEPENDS "${_q4_src}/gpu/*.cu")
   if(_q4_gpu_sources AND MAYA_ENABLE_CUDA)
+    set(_q4_cuda_parent_loaded "${CMAKE_CUDA_COMPILER_LOADED}")
     set(_q4_cuda_archs_given "")
-    if(NOT CMAKE_CUDA_COMPILER_LOADED)
-      # -DCMAKE_CUDA_ARCHITECTURES, but only a choice of this configure: CMake keeps a command-line value
-      # UNINITIALIZED until enable_language (or a default) makes it a STRING, so a build directory's cached value
-      # from an earlier configure is not mistaken for one. With CUDA already enabled the list is the parent's (a full
-      # Maya build enables it long before this file, with Maya's own archs, not the q4 kernels'), so it is no choice
-      # here and the defaults below apply.
+    if(_q4_cuda_parent_loaded)
+      # Full Maya build: top-level CMakeLists.txt already enabled CUDA and resolved CMAKE_CUDA_ARCHITECTURES
+      # (from -DCMAKE_CUDA_ARCHITECTURES, CUDAARCHS, or filtered native GPUs). Inherit that choice (#1597).
+      set(_q4_cuda_archs_given "${CMAKE_CUDA_ARCHITECTURES}")
+    else()
+      # Standalone / MAYA_QWEN4MOE_ONLY build: honor an explicit -DCMAKE_CUDA_ARCHITECTURES on the command line
+      # (CMake marks command-line values UNINITIALIZED before enable_language turns them into STRING).
       get_property(_q4_cuda_archs_type CACHE CMAKE_CUDA_ARCHITECTURES PROPERTY TYPE)
       if(_q4_cuda_archs_type STREQUAL "UNINITIALIZED")
         set(_q4_cuda_archs_given "${CMAKE_CUDA_ARCHITECTURES}")
@@ -245,26 +250,84 @@ if(MAYA_QWEN4MOE)
     else()
       target_compile_options(q4_gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wdouble-promotion>)
     endif()
-    # Q4_CUDA_ARCHITECTURES rather than CMAKE_CUDA_ARCHITECTURES, which enable_language(CUDA) always sets (to the
-    # compiler's default), so that a default cannot be told from a choice: -DCMAKE_CUDA_ARCHITECTURES counts when this
-    # build enables the language itself (the engine-only and the standalone build), and the gates configure that way
-    # (-DCMAKE_CUDA_ARCHITECTURES=70, ...). Neither value is cached: a build directory reused for another card
-    # re-reads both.
-    if(NOT Q4_CUDA_ARCHITECTURES)
-      if(_q4_cuda_archs_given)
-        set(Q4_CUDA_ARCHITECTURES "${_q4_cuda_archs_given}")
-      else()
-        set(_q4_cuda_archs 70 75 80 86 89 90)
-        if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
-          list(APPEND _q4_cuda_archs 100 120)
+    # Full release architecture set supported by the current CUDA toolkit (used for "all" or headless fallback).
+    set(_q4_cuda_all 70 75 80 86 89 90)
+    if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
+      list(APPEND _q4_cuda_all 100 120)
+    endif()
+    if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
+      list(REMOVE_ITEM _q4_cuda_all 70)  # CUDA 13 dropped Volta
+    endif()
+    # Precedence: Q4_CUDA_ARCHITECTURES > explicit/parent CMAKE_CUDA_ARCHITECTURES > $ENV{CUDAARCHS} > local GPUs.
+    set(_q4_cuda_raw "")
+    if(Q4_CUDA_ARCHITECTURES)
+      set(_q4_cuda_raw "${Q4_CUDA_ARCHITECTURES}")
+    elseif(_q4_cuda_archs_given)
+      set(_q4_cuda_raw "${_q4_cuda_archs_given}")
+    elseif(NOT "$ENV{CUDAARCHS}" STREQUAL "")
+      set(_q4_cuda_raw "$ENV{CUDAARCHS}")
+    else()
+      set(_q4_cuda_raw "native")
+    endif()
+    set(_q4_cuda_resolved "")
+    if(_q4_cuda_raw STREQUAL "all" OR _q4_cuda_raw STREQUAL "all-major")
+      set(_q4_cuda_resolved "${_q4_cuda_all}")
+    elseif(_q4_cuda_raw STREQUAL "native")
+      set(_q4_native_raw "")
+      foreach(_q4_na IN LISTS CMAKE_CUDA_ARCHITECTURES_NATIVE)
+        string(REGEX REPLACE "-.*$" "" _q4_num "${_q4_na}")
+        if(_q4_num MATCHES "^[0-9]+$" AND NOT _q4_num LESS 60)
+          list(APPEND _q4_native_raw "${_q4_num}")
         endif()
-        if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
-          list(REMOVE_ITEM _q4_cuda_archs 70)  # CUDA 13 dropped Volta
+      endforeach()
+      list(REMOVE_DUPLICATES _q4_native_raw)
+      set(_q4_has_sm70 OFF)
+      foreach(_q4_num IN LISTS _q4_native_raw)
+        if(NOT _q4_num LESS 70)
+          set(_q4_has_sm70 ON)
         endif()
-        set(Q4_CUDA_ARCHITECTURES "${_q4_cuda_archs}")
+      endforeach()
+      foreach(_q4_num IN LISTS _q4_native_raw)
+        if(NOT _q4_has_sm70 OR NOT _q4_num LESS 70)
+          list(APPEND _q4_cuda_resolved "${_q4_num}")
+        endif()
+      endforeach()
+      if(NOT _q4_cuda_resolved)
+        set(_q4_cuda_resolved "${_q4_cuda_all}")
+        message(STATUS "maya-qwen4moe: no local CUDA GPU detected, building all architectures")
+      endif()
+    else()
+      set(_q4_cuda_resolved "${_q4_cuda_raw}")
+    endif()
+    set(Q4_CUDA_ARCHITECTURES "${_q4_cuda_resolved}")
+    # When compiling more than one CUDA arch, pass nvcc --threads so architectures compile in parallel (#1597).
+    list(LENGTH _q4_cuda_resolved _q4_cuda_n_archs)
+    set(_q4_nvcc_threads_opt "")
+    if(_q4_cuda_n_archs GREATER 1 AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 11.2)
+      set(_q4_user_has_t OFF)
+      if("$ENV{CUDAFLAGS}" MATCHES "(^|[ \t])(-t|--threads)([= \t0-9]|$)" OR
+         "${CMAKE_CUDA_FLAGS}" MATCHES "(^|[ \t])(-t|--threads)([= \t0-9]|$)")
+        set(_q4_user_has_t ON)
+      endif()
+      if(NOT _q4_user_has_t)
+        if(DEFINED Q4_CUDA_NVCC_THREADS AND NOT "${Q4_CUDA_NVCC_THREADS}" STREQUAL "")
+          set(_q4_nt "${Q4_CUDA_NVCC_THREADS}")
+        elseif(_q4_cuda_n_archs GREATER 4)
+          set(_q4_nt 4)
+        else()
+          set(_q4_nt "${_q4_cuda_n_archs}")
+        endif()
+        if(NOT "${_q4_nt}" STREQUAL "1")
+          set(_q4_nvcc_threads_opt "--threads=${_q4_nt}")
+          target_compile_options(q4_gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:${_q4_nvcc_threads_opt}>)
+        endif()
       endif()
     endif()
-    message(STATUS "maya-qwen4moe: CUDA kernels for ${Q4_CUDA_ARCHITECTURES}")
+    if(_q4_nvcc_threads_opt)
+      message(STATUS "maya-qwen4moe: CUDA kernels for ${Q4_CUDA_ARCHITECTURES} (nvcc ${_q4_nvcc_threads_opt})")
+    else()
+      message(STATUS "maya-qwen4moe: CUDA kernels for ${Q4_CUDA_ARCHITECTURES}")
+    endif()
     set_target_properties(q4_gpu PROPERTIES CUDA_ARCHITECTURES "${Q4_CUDA_ARCHITECTURES}")
     list(APPEND _q4_backend_libs q4_gpu)
   elseif(_q4_gpu_sources AND MAYA_ENABLE_HIP)
@@ -326,19 +389,79 @@ if(MAYA_QWEN4MOE)
   # Intel: SYCL kernels built with icpx -fsycl
   file(GLOB _q4_sycl_sources CONFIGURE_DEPENDS "${_q4_src}/sycl/*.cpp")
   if(_q4_sycl_sources AND MAYA_ENABLE_SYCL)
-    add_library(q4_sycl STATIC ${_q4_sycl_sources})
+    set(_q4_sycl_xmx "${_q4_src}/sycl/q4s_xmx.cpp")
+    set(_q4_sycl_xmx_xe1 "${_q4_src}/sycl/q4s_xmx_xe1.cpp")
+    set(_q4_sycl_xe2_list "")
+    set(_q4_sycl_xe1_list "")
+    foreach(_t ${Q4_SYCL_TARGETS})
+      if(_t MATCHES "^intel_gpu_(bmg_|lnl_|pvc|ptl_|wcl|nvl_|cri|20_|30_|35_)")
+        list(APPEND _q4_sycl_xe2_list "${_t}")
+      elseif(_t MATCHES "^intel_gpu_(acm_|dg2_|12_55_|12_56_|12_57_)")
+        list(APPEND _q4_sycl_xe1_list "${_t}")
+      endif()
+    endforeach()
+    string(REPLACE ";" "," _q4_sycl_xe2_csv "${_q4_sycl_xe2_list}")
+    string(REPLACE ";" "," _q4_sycl_xe1_csv "${_q4_sycl_xe1_list}")
+    set(_q4_sycl_xmx_objs "")
+    set(_q4_sycl_static ${_q4_sycl_sources})
+    if(EXISTS "${_q4_sycl_xmx}" AND _q4_sycl_xe2_csv)
+      list(REMOVE_ITEM _q4_sycl_static "${_q4_sycl_xmx}")
+      list(APPEND _q4_sycl_xmx_objs "${_q4_sycl_xmx}")
+    endif()
+    if(EXISTS "${_q4_sycl_xmx_xe1}" AND _q4_sycl_xe1_csv)
+      list(REMOVE_ITEM _q4_sycl_static "${_q4_sycl_xmx_xe1}")
+      list(APPEND _q4_sycl_xmx_objs "${_q4_sycl_xmx_xe1}")
+    endif()
+    add_library(q4_sycl STATIC ${_q4_sycl_static})
     target_include_directories(q4_sycl PUBLIC "${_q4_src}" "${_q4_src}/sycl")
     target_compile_definitions(q4_sycl PUBLIC Q4_WITH_SYCL=1)
-    set(_q4_sycl_xmx "${_q4_src}/sycl/q4s_xmx.cpp")
-    if(EXISTS "${_q4_sycl_xmx}" AND _q4_sycl_targets MATCHES "intel_gpu_bmg_g21")
-      set(_q4_sycl_rest ${_q4_sycl_sources})
-      list(REMOVE_ITEM _q4_sycl_rest "${_q4_sycl_xmx}")
+    if(_q4_sycl_xmx_objs)
+      # Per-architecture XMX translation units (compiled with a target subset such as intel_gpu_bmg_g21 or
+      # intel_gpu_acm_g10) must be linked as direct objects rather than archived into q4_sycl.lib: DPC++ 2026.2's
+      # driver passes the last spir64_gen target's clang-offload-deps bitcode to earlier spir64_gen targets'
+      # llvm-link --only-needed, which silently drops static-archive members that only belong to an earlier target.
+      add_library(q4_sycl_xmx OBJECT ${_q4_sycl_xmx_objs})
+      target_include_directories(q4_sycl_xmx PRIVATE "${_q4_src}" "${_q4_src}/sycl")
+      target_compile_definitions(q4_sycl_xmx PRIVATE Q4_WITH_SYCL=1 Q4_SYCL_HAS_XMX=1)
+      target_compile_options(q4_sycl_xmx PRIVATE -fsycl ${_q4_fp_device} -Wdouble-promotion)
+      target_link_libraries(q4_sycl_xmx PRIVATE q4_core)
       target_compile_definitions(q4_sycl PRIVATE Q4_SYCL_HAS_XMX=1)
-      target_compile_options(q4_sycl PRIVATE -fsycl ${_q4_fp_device} -Wdouble-promotion)
-      set_source_files_properties(${_q4_sycl_rest} PROPERTIES COMPILE_OPTIONS "-fsycl-targets=${_q4_sycl_targets}")
-      set_source_files_properties("${_q4_sycl_xmx}" PROPERTIES
-                                  COMPILE_DEFINITIONS "Q4_SYCL_XMX=1"
-                                  COMPILE_OPTIONS "-fsycl-targets=intel_gpu_bmg_g21")
+      target_compile_options(q4_sycl PRIVATE -fsycl ${_q4_fp_device} -fsycl-targets=${_q4_sycl_targets}
+                                             -Wdouble-promotion)
+      if(EXISTS "${_q4_sycl_xmx}" AND _q4_sycl_xe2_csv)
+        set(_q4_xe2_defs Q4_SYCL_XMX=1 Q4_SYCL_XMX_EXPLICIT_ARCHS=1)
+        foreach(_t ${_q4_sycl_xe2_list})
+          if(_t STREQUAL "intel_gpu_bmg_g21" OR _t STREQUAL "intel_gpu_20_1_4")
+            list(APPEND _q4_xe2_defs Q4_SYCL_XMX_BMG_G21=1)
+          elseif(_t STREQUAL "intel_gpu_lnl_m" OR _t STREQUAL "intel_gpu_20_4_4")
+            list(APPEND _q4_xe2_defs Q4_SYCL_XMX_LNL_M=1)
+          elseif(_t STREQUAL "intel_gpu_pvc" OR _t STREQUAL "intel_gpu_pvc_vg" OR
+                 _t STREQUAL "intel_gpu_12_60_7" OR _t STREQUAL "intel_gpu_12_61_7")
+            list(APPEND _q4_xe2_defs Q4_SYCL_XMX_PVC=1)
+          else()
+            list(APPEND _q4_xe2_defs Q4_SYCL_XMX_XE2_OTHER=1)
+          endif()
+        endforeach()
+        set_source_files_properties("${_q4_sycl_xmx}" PROPERTIES
+                                    COMPILE_DEFINITIONS "${_q4_xe2_defs}"
+                                    COMPILE_OPTIONS "-fsycl-targets=${_q4_sycl_xe2_csv}")
+      endif()
+      if(EXISTS "${_q4_sycl_xmx_xe1}" AND _q4_sycl_xe1_csv)
+        set(_q4_xe1_defs Q4_SYCL_XMX_XE1=1 Q4_SYCL_XMX_XE1_EXPLICIT_ARCHS=1)
+        foreach(_t ${_q4_sycl_xe1_list})
+          if(_t STREQUAL "intel_gpu_acm_g10" OR _t STREQUAL "intel_gpu_dg2_g10" OR _t STREQUAL "intel_gpu_12_55_8")
+            list(APPEND _q4_xe1_defs Q4_SYCL_XMX_ACM_G10=1)
+          elseif(_t STREQUAL "intel_gpu_acm_g11" OR _t STREQUAL "intel_gpu_dg2_g11" OR _t STREQUAL "intel_gpu_12_56_5")
+            list(APPEND _q4_xe1_defs Q4_SYCL_XMX_ACM_G11=1)
+          elseif(_t STREQUAL "intel_gpu_acm_g12" OR _t STREQUAL "intel_gpu_dg2_g12" OR _t STREQUAL "intel_gpu_12_57_0")
+            list(APPEND _q4_xe1_defs Q4_SYCL_XMX_ACM_G12=1)
+          endif()
+        endforeach()
+        set_source_files_properties("${_q4_sycl_xmx_xe1}" PROPERTIES
+                                    COMPILE_DEFINITIONS "${_q4_xe1_defs}"
+                                    COMPILE_OPTIONS "-fsycl-targets=${_q4_sycl_xe1_csv}")
+      endif()
+      target_sources(q4_sycl INTERFACE $<TARGET_OBJECTS:q4_sycl_xmx>)
     else()
       target_compile_options(q4_sycl PRIVATE -fsycl ${_q4_fp_device} -fsycl-targets=${_q4_sycl_targets}
                                              -Wdouble-promotion)  # kernel rule R10
@@ -425,10 +548,19 @@ if(MAYA_QWEN4MOE)
       file(GLOB _q4_sycl_rt "${_q4_dir}/sycl*.dll")
       if(_q4_sycl_rt)
         file(GLOB _q4_sycl_dlls "${_q4_dir}/sycl*.dll" "${_q4_dir}/ur_loader.dll"
+                                "${_q4_dir}/ur_loader_shared.dll"
                                 "${_q4_dir}/ur_win_proxy_loader.dll"
-                                "${_q4_dir}/ur_adapter_level_zero.dll" "${_q4_dir}/ur_adapter_opencl.dll"
+                                "${_q4_dir}/ur_adapter_level_zero.dll" "${_q4_dir}/ur_adapter_level_zero_v2.dll"
+                                "${_q4_dir}/ur_adapter_opencl.dll"
+                                "${_q4_dir}/umf.dll"
                                 "${_q4_dir}/libmmd.dll" "${_q4_dir}/svml_dispmd.dll")
         list(FILTER _q4_sycl_dlls EXCLUDE REGEX "/sycl[0-9]+d\\.dll$|/sycl[0-9]+-preview")
+        if(DEFINED ENV{ONEAPI_ROOT})
+          set(_q4_oa "$ENV{ONEAPI_ROOT}")
+          string(REPLACE "\\" "/" _q4_oa "${_q4_oa}")
+          file(GLOB _q4_sycl_extra "${_q4_oa}/tcm/latest/bin/libhwloc-*.dll" "${_q4_oa}/umf/latest/bin/umf.dll")
+          list(APPEND _q4_sycl_dlls ${_q4_sycl_extra})
+        endif()
         break()
       endif()
     endforeach()
@@ -544,6 +676,10 @@ if(MAYA_QWEN4MOE)
             add_test(NAME ${_tg} COMMAND ${_tg} WORKING_DIRECTORY "${_q4_root}")
             if(_n STREQUAL "test_backend")  # four models against the CPU reference: ~10 min per width
               set_tests_properties(${_tg} PROPERTIES TIMEOUT 3600)
+              if(_w EQUAL 32)
+                add_test(NAME q4_gpu_test_multi_w32 COMMAND ${_tg} --multi-only q4tiny-split WORKING_DIRECTORY "${_q4_root}")
+                set_tests_properties(q4_gpu_test_multi_w32 PROPERTIES ENVIRONMENT "Q4_EMU_DEVICES=3" TIMEOUT 600)
+              endif()
             endif()
           endif()
         endforeach()

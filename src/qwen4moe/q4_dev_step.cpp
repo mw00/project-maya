@@ -91,6 +91,7 @@ q4_step_layout q4_step_plan(const q4_step_dims & d) {
     const uint64_t off_ple       = area(d.ple ? T * E * 4 : 0);
     const uint64_t off_out       = area(T * 4);
     const uint64_t off_mtp_h     = area(d.mtp ? (uint64_t) d.hc_dim * 4 : 0);
+    const uint64_t off_mtp_embd  = area(d.mtp_embd ? T * E * 4 : 0);
     const uint64_t bytes         = align_up(at, 16);
     if (bytes > (uint64_t) std::numeric_limits<uint32_t>::max()) {
         fail("a step record of " + std::to_string(bytes) + " bytes does not fit 32-bit offsets");
@@ -103,6 +104,7 @@ q4_step_layout q4_step_plan(const q4_step_dims & d) {
     L.off_ple       = (uint32_t) off_ple;
     L.off_out       = (uint32_t) off_out;
     L.off_mtp_h     = (uint32_t) off_mtp_h;
+    L.off_mtp_embd  = (uint32_t) off_mtp_embd;
     L.bytes         = (uint32_t) bytes;
     return L;
 }
@@ -380,10 +382,12 @@ q4_step_builder::q4_step_builder(const q4::model & m, int32_t T_cap, bool mtp, c
     d.n_embd = (int32_t) hp.n_embd;
     d.hc_dim = (int32_t) hp.hc_dim();
     d.kpool  = kpool_;
-    d.embd   = true;
-    d.ple    = pp_.n_heads > 0;
-    d.mtp    = mtp;
-    lay_     = q4_step_plan(d);
+    d.embd     = true;
+    d.ple      = pp_.n_heads > 0;
+    d.mtp      = mtp;
+    d.mtp_embd = opt_.mtp_tok_rows && opt_.tok_rows && m_.w().mtp_tok_embd != nullptr &&
+                 m_.w().mtp_tok_embd != m_.w().tok_embd;
+    lay_       = q4_step_plan(d);
 }
 
 namespace {
@@ -576,6 +580,19 @@ q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8
         }
         put_area(rec, lay_.off_embd, dst, n, (size_t) (Tcap * E) * 4, opt_.zero_tail);
     }
+    if (lay_.dims.mtp_embd) {
+        auto * dst = reinterpret_cast<float *>(rec + lay_.off_mtp_embd);
+        size_t n   = 0;
+        if (!embd && opt_.tok_rows) {
+            const q4::gguf_tensor * mte = m_.w().mtp_tok_embd;
+            const uint64_t          rb  = q4::row_bytes(mte->type, E);
+            for (int64_t i = 0; i < T; ++i) {
+                q4::dequantize_row(mte->type, mte->data + (uint64_t) in.tokens[i] * rb, dst + i * E, E);
+            }
+            n = (size_t) (T * E) * 4;
+        }
+        put_area(rec, lay_.off_mtp_embd, dst, n, (size_t) (Tcap * E) * 4, opt_.zero_tail);
+    }
 
     // ---- PLE rows through the row cache (q4_dev_ple.h), or straight from the mapped table
     if (lay_.dims.ple) {
@@ -640,7 +657,7 @@ q4_step q4_step_builder::build_draft(q4_cells & mtp_cells, int32_t tok, int32_t 
     }
     const q4::gguf_tensor * te = nullptr;  // the MTP block's embedding, for host token rows
     if (opt_.tok_rows) {
-        te = m_.w().mtp_tok_embd != nullptr ? m_.w().mtp_tok_embd : m_.w().tok_embd;
+        te = (opt_.mtp_tok_rows && m_.w().mtp_tok_embd != nullptr) ? m_.w().mtp_tok_embd : m_.w().tok_embd;
         if (te == nullptr) {
             fail("a draft step with host token rows, but the model has no token embedding");
         }
@@ -713,6 +730,9 @@ q4_step q4_step_builder::build_draft(q4_cells & mtp_cells, int32_t tok, int32_t 
         }
         if (lay_.dims.mtp) {
             put_area(rec, lay_.off_mtp_h, nullptr, 0, (size_t) lay_.dims.hc_dim * 4);
+        }
+        if (lay_.dims.mtp_embd) {
+            put_area(rec, lay_.off_mtp_embd, n > 0 ? dst : nullptr, n, (size_t) (Tcap * E) * 4);
         }
     }
     return h;

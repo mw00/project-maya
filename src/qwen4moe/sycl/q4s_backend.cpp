@@ -50,6 +50,7 @@
 void        q4s_gdn_conv(sycl::queue & q, const q4a_gdn & a);
 void        q4s_gdn_prep(sycl::queue & q, const q4a_gdn & a);
 void        q4s_gdn_scan(sycl::queue & q, const q4a_gdn & a);
+void        q4s_gdn_scan_fast(sycl::queue & q, const q4a_gdn & a);
 void        q4s_gdn_wy(sycl::queue & q, const q4a_gdn & a);
 void        q4s_gdn_out(sycl::queue & q, const q4a_gdn & a);
 void        q4s_gdn_check(sycl::queue & q);
@@ -62,6 +63,12 @@ namespace {
 // in gpu/q4g_backend.cu, so a captured step replays it on a device that offers graphs
 
 template <int OP> class q4s_k_fb_elem;
+class q4s_k_fb_moe_x4;
+class q4s_k_fb_moe_comb4;
+
+struct alignas(16) q4s_f4 {
+    float v[4];
+};
 
 size_t q4s_fb_cdiv(int64_t n, int64_t d) {
     return (size_t) ((n + d - 1) / d);
@@ -94,6 +101,69 @@ void q4s_fb_launch(sycl::queue & q, const q4a_fb & a) {
                         " has no step record");
     }
     const int64_t Tc = a.seq.T_cap;
+    if (a.op == q4fb_moe_x && (a.n & 3) == 0 && (((uintptr_t) a.a & 15u) == 0u) && (((uintptr_t) a.y & 15u) == 0u)) {
+        const int64_t n4 = a.n >> 2;
+        const size_t  gy = (size_t) (Tc * (a.k_il > 1 ? a.k_il : 1));
+        q.submit([&](sycl::handler & h) {
+            h.parallel_for<q4s_k_fb_moe_x4>(q4s_range(q4s_fb_cdiv(n4, q4fb_nt), gy, 1, q4fb_nt),
+                                            [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4fb_nt) {
+                                                const q4_item   it(ndi);
+                                                const int       i4 = it.bx() * it.nt() + it.tid();
+                                                const int       r  = it.by();
+                                                const q4_step & s  = *a.seq.step;
+                                                const int       n4 = a.n >> 2;
+                                                if (i4 < n4 && r < s.T * a.k_il) {
+                                                    const q4s_f4 * src =
+                                                        reinterpret_cast<const q4s_f4 *>(a.a + (int64_t) (r / a.k0) * a.n);
+                                                    q4s_f4 * dst =
+                                                        reinterpret_cast<q4s_f4 *>(a.y + (int64_t) r * a.n);
+                                                    dst[i4] = src[i4];
+                                                }
+                                            });
+        });
+        return;
+    }
+    if (a.op == q4fb_moe_comb && (a.n & 3) == 0 && (((uintptr_t) a.a & 15u) == 0u) &&
+        (((uintptr_t) a.b & 15u) == 0u) && (((uintptr_t) a.y & 15u) == 0u)) {
+        const int64_t n4 = a.n >> 2;
+        q.submit([&](sycl::handler & h) {
+            h.parallel_for<q4s_k_fb_moe_comb4>(
+                q4s_range(q4s_fb_cdiv(n4, q4fb_nt), (size_t) Tc, 1, q4fb_nt),
+                [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4fb_nt) {
+                    const q4_item   it(ndi);
+                    const int       i4 = it.bx() * it.nt() + it.tid();
+                    const int       r  = it.by();
+                    const q4_step & s  = *a.seq.step;
+                    const int       n4 = a.n >> 2;
+                    if (i4 < n4 && r < s.T) {
+                        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                        for (int32_t j = 0; j < a.k_il; ++j) {
+                            const float    w = a.wts[(int64_t) r * a.lwt + j];
+                            const q4s_f4 * p =
+                                reinterpret_cast<const q4s_f4 *>(a.a + (int64_t) (r * a.k0 + j) * a.n);
+                            const q4s_f4 u  = p[i4];
+                            const float  v0 = u.v[0] * w;
+                            const float  v1 = u.v[1] * w;
+                            const float  v2 = u.v[2] * w;
+                            const float  v3 = u.v[3] * w;
+                            a0              = j == 0 ? v0 : a0 + v0;
+                            a1              = j == 0 ? v1 : a1 + v1;
+                            a2              = j == 0 ? v2 : a2 + v2;
+                            a3              = j == 0 ? v3 : a3 + v3;
+                        }
+                        const q4s_f4 * bp = reinterpret_cast<const q4s_f4 *>(a.b + (int64_t) r * a.n);
+                        const q4s_f4   bv = bp[i4];
+                        q4s_f4         ov;
+                        ov.v[0]                                                  = a0 + bv.v[0];
+                        ov.v[1]                                                  = a1 + bv.v[1];
+                        ov.v[2]                                                  = a2 + bv.v[2];
+                        ov.v[3]                                                  = a3 + bv.v[3];
+                        reinterpret_cast<q4s_f4 *>(a.y + (int64_t) r * a.n)[i4] = ov;
+                    }
+                });
+        });
+        return;
+    }
     switch (a.op) {
 #define Q4FB_ELEM(OP, X, Y)          \
     case OP:                         \
@@ -120,6 +190,8 @@ void q4s_fb_check(sycl::queue & q) {
     Q4FB_CK(q4fb_moe_x)
     Q4FB_CK(q4fb_moe_comb)
 #undef Q4FB_CK
+    q4s_check_kernel<q4s_k_fb_moe_x4>(q, q4fb_nt, "q4s_fb_moe_x4");
+    q4s_check_kernel<q4s_k_fb_moe_comb4>(q, q4fb_nt, "q4s_fb_moe_comb4");
 }
 
 // a launch: a SYCL (or other non-q4) exception becomes q4::error naming the family (3.9)
@@ -273,6 +345,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 q4s_decode_fast_check(q);
                 q4s_dec_mm_check(q);
             });
+            caps_.push_back(info(d).caps);
         }
     }
     ~q4s_ops() override {
@@ -316,6 +389,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
 
     void fb(const q4_launch & l, const q4a_fb & a) override {
+        pf_x_valid_ = false;
         sycl::queue & q = queue(l); pf_span sp(q, PF_FB); q4s_run("fallback", [&] { q4s_fb_launch(q, a); });
     }
 
@@ -328,6 +402,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         // and matrix-unit bodies are the A/B (MAYA_Q4_GPU_GEMM=f16|mma) and are chosen only when forced
         const int gemm_k = gemm_env();
         if (gemm_k != 4 && a.T > 8 && a.cols == nullptr && a.tiles == nullptr && q4s_gemm_supported(a.w.type)) {
+            pf_x_valid_ = false;
             pf_span    sp(q, PF_GEMM);
             const bool xmx = q4s_xmx_ready(q);
             q4s_run("mm", [&] {
@@ -338,9 +413,10 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 } else if (xmx && (gemm_k == 3 || a.T >= gemm_mma_min_)) {
                     const bool   fp22 = (fast_cls_ == q4fast_router || fast_cls_ == q4fast_head ||
                                        fast_cls_ == 0 || a.w.type == q4::T_F32 || a.w.type == q4::T_BF16);
-                    const size_t need = q4s_xmx_gemm_tc_bytes(a, fp22);
+                    const size_t l2   = gpu_caps(l.dev).l2_bytes;
+                    const size_t need = q4s_xmx_gemm_tc_bytes(a, fp22, l2);
                     void *       buf  = tc_scratch(l.dev, need);
-                    q4s_xmx_gemm_tc(q, a, buf, buf != nullptr ? tc_n_[(size_t) l.dev] : 0u, fp22);
+                    q4s_xmx_gemm_tc(q, a, buf, buf != nullptr ? tc_n_[(size_t) l.dev] : 0u, fp22, false, l2);
                 } else {
                     q4s_gemm(q, a);
                 }
@@ -353,22 +429,45 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             pf_span    sp(q, PF_GEMM_GROUP);
             const bool xmx = q4s_xmx_ready(q);
             q4s_run("mm", [&] {
-                if (prompt_fast_ && gemm_k != 1 && xmx && a.T >= 64) {
-                    const size_t need = q4s_xmx_pf_tc_bytes(a);
-                    void *       buf  = tc_scratch(l.dev, need);
-                    q4s_xmx_pf_tc(q, a, buf, buf != nullptr ? tc_n_[(size_t) l.dev] : 0u);
+                if (prompt_fast_ && gemm_k != 1 && xmx && a.T >= 512) {
+                    const size_t l2     = gpu_caps(l.dev).l2_bytes;
+                    const size_t need   = q4s_xmx_pf_tc_bytes(a, pf_n_exp_hint_, l2);
+                    const bool   same_x = pf_x_valid_ && pf_x_dev_ == l.dev && pf_x_ptr_ == a.x &&
+                                        pf_x_cols_ == a.cols && pf_x_T_ == a.T && pf_x_nin_ == a.w.n_in &&
+                                        pf_x_ldx_ == a.ldx && (size_t) l.dev < tc_.size() &&
+                                        tc_[(size_t) l.dev] != nullptr && tc_n_[(size_t) l.dev] >= need;
+                    void * buf = same_x ? tc_[(size_t) l.dev] : tc_scratch(l.dev, need);
+                    if (buf == nullptr) {
+                        buf = tc_scratch(l.dev, q4s_xmx_pf_tc_min_bytes(a, pf_n_exp_hint_));
+                    }
+                    const bool reuse_x = same_x && buf == tc_[(size_t) l.dev];
+                    q4s_xmx_pf_tc(q, a, buf, buf != nullptr ? tc_n_[(size_t) l.dev] : 0u, reuse_x, pf_n_exp_hint_, l2);
+                    if (buf != nullptr && tc_n_[(size_t) l.dev] >= q4s_xmx_pf_tc_min_bytes(a, pf_n_exp_hint_)) {
+                        pf_x_valid_ = true;
+                        pf_x_dev_   = l.dev;
+                        pf_x_ptr_   = a.x;
+                        pf_x_cols_  = a.cols;
+                        pf_x_T_     = a.T;
+                        pf_x_nin_   = a.w.n_in;
+                        pf_x_ldx_   = a.ldx;
+                    } else {
+                        pf_x_valid_ = false;
+                    }
                 } else if (prompt_fast_ && gemm_k != 1 && (gemm_k == 2 || gemm_k == 3) && a.T >= 2048) {
+                    pf_x_valid_ = false;
                     q4s_pf_gemm(q, a);
                 } else {
+                    pf_x_valid_ = false;
                     q4s_gemm(q, a);
                 }
             });
             return;
         }
+        pf_x_valid_ = false;
         pf_span sp_v(q, PF_GEMV);
         if (any_fast_ && (fast_ || fast_cls_ == q4fast_gdn) &&
-            (fast_cls_ != q4fast_head || (a.w.type == q4::T_Q4_K && a.T > 1)) && q4s_dec_mm_supported(a)) {
-            q4s_run("dec_mm", [&] { q4s_dec_mm(q, a); });
+            (fast_cls_ != q4fast_head || a.w.type == q4::T_Q4_K || a.w.type == q4::T_Q5_K) && q4s_dec_mm_supported(a)) {
+            q4s_run("dec_mm", [&] { q4s_dec_mm(q, a, gpu_caps(l.dev).scale_n_cu()); });
             return;
         }
         // T <= 8 column by column: the fast GEMV family (gpu/q4k_gemvf.h) for a class the mask lets through and a
@@ -423,6 +522,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         });
     }
     void mm_multi(const q4_launch & l, const q4a_mm * a, int n) override {
+        pf_x_valid_ = false;
         const int gemm_k = gemm_env();
         if (a != nullptr && n >= 2 && prompt_fast_ && gemm_k != 1 && gemm_k != 2 && gemm_k != 4 &&
             a[0].T >= gemm_mma_min_) {
@@ -434,7 +534,8 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                     return fast_cls_ == q4fast_router || fast_cls_ == q4fast_head || fast_cls_ == 0 ||
                            m.w.type == q4::T_F32 || m.w.type == q4::T_BF16;
                 };
-                const bool fp22_0 = want_fp22(a[0]);
+                const bool   fp22_0 = want_fp22(a[0]);
+                const size_t l2     = gpu_caps(l.dev).l2_bytes;
                 for (int i = 0; i < n; ++i) {
                     if (a[i].cols != nullptr || a[i].tiles != nullptr || a[i].T != a[0].T || a[i].x != a[0].x ||
                         a[i].ldx != a[0].ldx || a[i].w.n_in != a[0].w.n_in || !q4s_gemm_supported(a[i].w.type) ||
@@ -442,7 +543,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                         ok = false;
                         break;
                     }
-                    const size_t nd = q4s_xmx_gemm_tc_bytes(a[i], fp22_0);
+                    const size_t nd = q4s_xmx_gemm_tc_bytes(a[i], fp22_0, l2);
                     if (nd > max_need) {
                         max_need = nd;
                     }
@@ -457,7 +558,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                                 if (a[i].w.n_out <= 0) {
                                     continue;
                                 }
-                                q4s_xmx_gemm_tc(q, a[i], buf, tc_n_[(size_t) l.dev], fp22_0, did_x);
+                                q4s_xmx_gemm_tc(q, a[i], buf, tc_n_[(size_t) l.dev], fp22_0, did_x, l2);
                                 did_x = true;
                             }
                             return;
@@ -474,7 +575,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             q4s_dec_mm_multi_supported(a, n)) {
             sycl::queue & q = queue(l);
             pf_span       sp_v(q, PF_GEMV);
-            q4s_run("dec_mm_multi", [&] { q4s_dec_mm_multi(q, a, n); });
+            q4s_run("dec_mm_multi", [&] { q4s_dec_mm_multi(q, a, n, gpu_caps(l.dev).scale_n_cu()); });
             return;
         }
         for (int i = 0; i < n && a != nullptr; ++i) {
@@ -499,22 +600,25 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         q4s_run("rope", [&] { q4s_rope(queue(l), a); });
     }
     void elem(const q4_launch & l, const q4a_elem & a) override {
+        pf_x_valid_ = false;
         sycl::queue & q = queue(l); pf_span sp(q, PF_ELEM); q4s_run("elem", [&] { q4s_elem(q, a); });
     }
     void steer(const q4_launch & l, const q4a_steer & a) override {
         sycl::queue & q = queue(l); pf_span sp(q, PF_ELEM); q4s_run("steer", [&] { q4s_steer(q, a); });
     }
     void hc_up_mix(const q4_launch & l, const q4a_hc & a) override {
+        pf_x_valid_ = false;
         sycl::queue & q = queue(l);
         pf_span       sp(q, PF_HC_MIX);
         q4s_run("hc_up_mix", [&] {
             // a prompt (4.6): the gate rows as the 1-pass F16 XMX GEMM (as CUDA / HIP's tc mixer), then the gated
             // stream mean; the canonical kernel below stays for the short cuts and when the scratch cannot be had
-            if (prompt_fast_ && a.mix.T >= 64 && gemm_env() != 1 && q4s_xmx_ready(q)) {
-                const size_t need = q4s_xmx_hc_mix_tc_bytes(a.mix);
+            if (prompt_fast_ && a.mix.T >= 9 && gemm_env() != 1 && q4s_xmx_ready(q)) {
+                const size_t l2   = gpu_caps(l.dev).l2_bytes;
+                const size_t need = q4s_xmx_hc_mix_tc_bytes(a.mix, l2);
                 void *       buf  = tc_scratch(l.dev, need);
                 if (buf != nullptr && tc_n_[(size_t) l.dev] >= need) {
-                    q4s_xmx_hc_mix_tc(q, a.mix, buf, need);
+                    q4s_xmx_hc_mix_tc(q, a.mix, buf, need, l2);
                     return;
                 }
             }
@@ -544,7 +648,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         if (fast_ && q4s_shexp_gu_swiglu_supported(gate, up, y)) {
             sycl::queue & q = queue(l);
             pf_span       sp_v(q, PF_GEMV);
-            q4s_run("shexp_gu_swiglu", [&] { q4s_shexp_gu_swiglu(q, gate, up, y); });
+            q4s_run("shexp_gu_swiglu", [&] { q4s_shexp_gu_swiglu(q, gate, up, y, gpu_caps(l.dev).scale_n_cu()); });
             return true;
         }
         return false;
@@ -574,6 +678,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         sycl::queue & q = queue(l); pf_span sp(q, PF_MOE_DISP); q4s_run("moe_count", [&] { q4s_moe_count(q, a); });
     }
     void moe_scan(const q4_launch & l, const q4a_moe & a) override {
+        pf_n_exp_hint_ = a.n_expert;
         sycl::queue & q = queue(l); pf_span sp(q, PF_MOE_DISP); q4s_run("moe_scan", [&] { q4s_moe_scan(q, a); });
     }
     void moe_fill(const q4_launch & l, const q4a_moe & a) override {
@@ -585,6 +690,10 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         sycl::queue & q = queue(l);
         pf_span sp(q, PF_MOE_UP);
         q4s_run("moe_up", [&] {
+            if (fast_ && (fast_cls_ & q4fast_experts) != 0 && q4s_moef_iq_up_supported(a)) {
+                q4s_moef_iq_up(q, a);
+                return;
+            }
             if (!moe_fast(a)) {
                 if (fast_ && (fast_cls_ & q4fast_experts) != 0 && q4s_moef_q4k_up_supported(a)) {
                     q4s_moef_q4k_up(q, a);
@@ -644,6 +753,10 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         sycl::queue & q = queue(l);
         pf_span sp(q, PF_MOE_DOWN);
         q4s_run("moe_down", [&] {
+            if (fast_ && (fast_cls_ & q4fast_experts) != 0 && q4s_moef_iq_down_supported(a)) {
+                q4s_moef_iq_down(q, a);
+                return;
+            }
             if (!moe_fast(a)) {
                 if (fast_ && (fast_cls_ & q4fast_experts) != 0 && q4s_moef_q4k_down_supported(a)) {
                     q4s_moef_q4k_down(q, a);
@@ -714,7 +827,15 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         sycl::queue & q = queue(l); pf_span sp(q, PF_GDN); q4s_run("gdn_prep", [&] { q4s_gdn_prep(q, a); });
     }
     void gdn_scan(const q4_launch & l, const q4a_gdn & a) override {
-        sycl::queue & q = queue(l); pf_span sp(q, PF_GDN); q4s_run("gdn_scan", [&] { q4s_gdn_scan(q, a); });
+        sycl::queue & q = queue(l);
+        pf_span       sp(q, PF_GDN);
+        q4s_run("gdn_scan", [&] {
+            if (prompt_fast_ && a.seq.T_cap > 1 && a.st.win == nullptr && a.S <= 128) {
+                q4s_gdn_scan_fast(q, a);
+                return;
+            }
+            q4s_gdn_scan(q, a);
+        });
     }
     void gdn_wy(const q4_launch & l, const q4a_gdn & a) override {
         sycl::queue & q = queue(l); pf_span sp(q, PF_GDN); q4s_run("gdn_wy", [&] { q4s_gdn_wy(q, a); });
@@ -820,7 +941,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
 
     // below this prompt size the canonical GEMM wins; MAYA_Q4_GPU_GEMM=f16|mma overrides it
-    int                   gemm_mma_min_ = 64;
+    int                   gemm_mma_min_ = 9;
     bool                  fast_         = false;  // this class's decode GEMV (q4fast_*)
     bool                  any_fast_     = false;  // any class enabled (false under --repeatable)
     bool                  prompt_fast_  = false;  // the prompt-sized GEMMs' fast bodies (set_prompt_fast)
@@ -848,10 +969,24 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         return tc_[(size_t) dev];
     }
 
-    std::vector<float *>  q8_;
+    const q4_gpu_caps & gpu_caps(int dev) const {
+        static const q4_gpu_caps empty{};
+        return (size_t) dev < caps_.size() ? caps_[(size_t) dev] : empty;
+    }
+
+    std::vector<q4_gpu_caps> caps_;
+    std::vector<float *>     q8_;
     std::vector<uint64_t> q8_n_;
     std::vector<void *>   tc_;
     std::vector<size_t>   tc_n_;
+    bool                  pf_x_valid_ = false;
+    int                   pf_x_dev_   = -1;
+    const float *         pf_x_ptr_   = nullptr;
+    const int32_t *       pf_x_cols_  = nullptr;
+    int32_t               pf_x_T_     = 0;
+    int32_t               pf_x_nin_      = 0;
+    int32_t               pf_x_ldx_      = 0;
+    int32_t               pf_n_exp_hint_ = 0;
 };
 
 }  // namespace

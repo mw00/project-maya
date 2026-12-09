@@ -184,6 +184,22 @@
    21760487616,
    "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
   ],
+  "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf": [
+   13386391840,
+   "69d0b85a261668d35177ec19c25cbbc813554febd217c8245ae47c21ed9f03e3"
+  ],
+  "Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf": [
+   14462927136,
+   "a9664f034322c58aa2f2ccc39e7dc98e4b794ffcb835493eff1580a82b45071d"
+  ],
+  "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf": [
+   15537914144,
+   "187f5736fdbb6e5a9446ac3b84f3f161a5c031fb29ebd0d413d62b7ed3d5457d"
+  ],
+  "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf": [
+   16613949728,
+   "8f6eca998b30c253110c9916abcdc6d3ce659e771036feed1d918c92e92beb6e"
+  ],
   "BF16/Qwen4-35B-A3B-BF16-00001-of-00003.gguf": [
    36113704416,
    "395c2816afa6350a6ad980d892c562912962d59c3057bde68c186536ead23bf1"
@@ -232,6 +248,28 @@
    389173984,
    "47db5944ed3727c94f750061785bdb5949f34e77e8e5ecc715f313d9e5e96694"
   ]
+ },
+ "sources": {
+  "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf": {
+   "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+   "revision": "59927ab1c064e8e822557d052bc92023ec7e26c3",
+   "folder": ""
+  },
+  "Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf": {
+   "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+   "revision": "59927ab1c064e8e822557d052bc92023ec7e26c3",
+   "folder": ""
+  },
+  "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf": {
+   "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+   "revision": "59927ab1c064e8e822557d052bc92023ec7e26c3",
+   "folder": ""
+  },
+  "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf": {
+   "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+   "revision": "59927ab1c064e8e822557d052bc92023ec7e26c3",
+   "folder": ""
+  }
  },
  "quants": {
   "UD-IQ1_S": {
@@ -1070,6 +1108,154 @@
     "headers": 11006752
    }
   },
+  "GSQ-RCO-IQ2_S": {
+   "key": "gsq-rco-iq2_s",
+   "by": "ISTA-DASLab",
+   "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+   "revision": "59927ab1c064e8e822557d052bc92023ec7e26c3",
+   "folder": "",
+   "about": "ISTA-DASLab GSQ-RCO (per-tensor allocation): routed experts (IQ2_XXS 33, IQ2_XS 28, IQ3_XXS 2, IQ1_S 6, IQ3_S 30, IQ2_S 15, IQ1_M 6); shared expert Q8_0, attention/DeltaNet mixed IQ4_XS-Q8_0 (attn_k/v and beta_alpha BF16), HC up Q8_0, output_hc BF16, token embedding BF16, output Q5_K; MTP block Q4_K; n-gram table Q8_0 (separate, from Maya's repo)",
+   "expert_bits": 2.503,
+   "memory_gb": 13.4,
+   "vram_gb": 12.4,
+   "dense_gb": 1.9,
+   "files": {
+    "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf": [
+     13386391840,
+     "69d0b85a261668d35177ec19c25cbbc813554febd217c8245ae47c21ed9f03e3"
+    ]
+   },
+   "ngram": null,
+   "ngram_type": "Q8_0",
+   "engram": "Qwen4-35B-A3B-engram-Q8_0.gguf_file",
+   "bytes": {
+    "routed_experts": 10078912512,
+    "shared_experts": 134021120,
+    "router": 83886080,
+    "attention": 189943808,
+    "deltanet": 596400640,
+    "hc": 370343936,
+    "indexer": 26224640,
+    "ple": 42106880,
+    "token_embd": 1017118720,
+    "output": 349634560,
+    "mtp_experts": 452984832,
+    "mtp_rest": 33807360,
+    "table": 0,
+    "headers": 11006752
+   }
+  },
+  "GSQ-RCO-Q2_K_XL": {
+   "key": "gsq-rco-q2_k_xl",
+   "by": "ISTA-DASLab",
+   "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+   "revision": "59927ab1c064e8e822557d052bc92023ec7e26c3",
+   "folder": "",
+   "about": "ISTA-DASLab GSQ-RCO (per-tensor allocation): routed experts (IQ2_XXS 21, IQ2_XS 19, IQ3_XXS 5, IQ1_S 3, IQ3_S 44, IQ2_S 28); shared expert Q8_0, attention/DeltaNet mixed IQ4_XS-Q8_0 (attn_k/v and beta_alpha BF16), HC up Q8_0, output_hc BF16, token embedding BF16, output Q6_K; MTP block Q4_K; n-gram table Q8_0 (separate, from Maya's repo)",
+   "expert_bits": 2.752,
+   "memory_gb": 14.5,
+   "vram_gb": 13.5,
+   "dense_gb": 2.0,
+   "files": {
+    "Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf": [
+     14462927136,
+     "a9664f034322c58aa2f2ccc39e7dc98e4b794ffcb835493eff1580a82b45071d"
+    ]
+   },
+   "ngram": null,
+   "ngram_type": "Q8_0",
+   "engram": "Qwen4-35B-A3B-engram-Q8_0.gguf_file",
+   "bytes": {
+    "routed_experts": 11081351168,
+    "shared_experts": 134021120,
+    "router": 83886080,
+    "attention": 190992384,
+    "deltanet": 601905664,
+    "hc": 370343936,
+    "indexer": 26224640,
+    "ple": 42106880,
+    "token_embd": 1017118720,
+    "output": 417177600,
+    "mtp_experts": 452984832,
+    "mtp_rest": 33807360,
+    "table": 0,
+    "headers": 11006752
+   }
+  },
+  "GSQ-RCO-IQ3_XXS": {
+   "key": "gsq-rco-iq3_xxs",
+   "by": "ISTA-DASLab",
+   "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+   "revision": "59927ab1c064e8e822557d052bc92023ec7e26c3",
+   "folder": "",
+   "about": "ISTA-DASLab GSQ-RCO (per-tensor allocation): routed experts (IQ2_XXS 11, IQ2_XS 9, IQ3_XXS 10, IQ3_S 66, IQ2_S 22, IQ1_M 2); shared expert Q8_0, attention/DeltaNet mixed IQ4_XS-Q8_0 (attn_k/v and beta_alpha BF16), HC up Q8_0, output_hc BF16, token embedding BF16, output Q6_K; MTP block Q4_K; n-gram table Q8_0 (separate, from Maya's repo)",
+   "expert_bits": 3.007,
+   "memory_gb": 15.6,
+   "vram_gb": 14.6,
+   "dense_gb": 2.0,
+   "files": {
+    "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf": [
+     15537914144,
+     "187f5736fdbb6e5a9446ac3b84f3f161a5c031fb29ebd0d413d62b7ed3d5457d"
+    ]
+   },
+   "ngram": null,
+   "ngram_type": "Q8_0",
+   "engram": "Qwen4-35B-A3B-engram-Q8_0.gguf_file",
+   "bytes": {
+    "routed_experts": 12108955648,
+    "shared_experts": 134021120,
+    "router": 83886080,
+    "attention": 195186688,
+    "deltanet": 645093888,
+    "hc": 370343936,
+    "indexer": 26224640,
+    "ple": 42106880,
+    "token_embd": 1017118720,
+    "output": 417177600,
+    "mtp_experts": 452984832,
+    "mtp_rest": 33807360,
+    "table": 0,
+    "headers": 11006752
+   }
+  },
+  "GSQ-RCO-IQ3_S": {
+   "key": "gsq-rco-iq3_s",
+   "by": "ISTA-DASLab",
+   "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+   "revision": "59927ab1c064e8e822557d052bc92023ec7e26c3",
+   "folder": "",
+   "about": "ISTA-DASLab GSQ-RCO (per-tensor allocation): routed experts (IQ2_XXS 4, IQ2_XS 2, IQ3_XXS 16, IQ3_S 91, IQ2_S 5, IQ1_M 2); shared expert Q8_0, attention/DeltaNet mixed IQ4_XS-Q8_0 (attn_k/v and beta_alpha BF16), HC up Q8_0, output_hc BF16, token embedding BF16, output Q6_K; MTP block Q4_K; n-gram table Q8_0 (separate, from Maya's repo)",
+   "expert_bits": 3.258,
+   "memory_gb": 16.7,
+   "vram_gb": 15.6,
+   "dense_gb": 2.1,
+   "files": {
+    "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf": [
+     16613949728,
+     "8f6eca998b30c253110c9916abcdc6d3ce659e771036feed1d918c92e92beb6e"
+    ]
+   },
+   "ngram": null,
+   "ngram_type": "Q8_0",
+   "engram": "Qwen4-35B-A3B-engram-Q8_0.gguf_file",
+   "bytes": {
+    "routed_experts": 13119782912,
+    "shared_experts": 134021120,
+    "router": 83886080,
+    "attention": 216027136,
+    "deltanet": 689461760,
+    "hc": 370343936,
+    "indexer": 26224640,
+    "ple": 42106880,
+    "token_embd": 1017118720,
+    "output": 417177600,
+    "mtp_experts": 452984832,
+    "mtp_rest": 33807360,
+    "table": 0,
+    "headers": 11006752
+   }
+  },
   "BF16": {
    "key": "bf16",
    "folder": "BF16",
@@ -1357,6 +1543,21 @@
    ]
   }
  },
+ "mtp_drafter": {
+  "_": "Default Q8_0 MTP drafter for Project Maya v1.2.6+: updated weights from Qwen/Qwen4-35B-A3B (commit e45bb9529f2e6c3f4c2c91984926a3e1619f296d, via unsloth/Qwen4-35B-A3B-GGUF commit 400b9113d44de8dfb8541a690aebbeaf8f597d3b MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf), stored in Maya's own repo next to the original file (MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf stays in place so released versions pinned to 19701451adf39f4bdb364b020d4141dd9adc4d33 keep working).",
+  "repo": "peasantsmith/Qwen4-35B-A3B-Maya-GGUF",
+  "revision": "0297d65f17075c2cffae431aecc988bc05bd722c",
+  "folder": "MTP",
+  "source_repo": "unsloth/Qwen4-35B-A3B-GGUF",
+  "source_revision": "400b9113d44de8dfb8541a690aebbeaf8f597d3b",
+  "source_path": "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
+  "files": {
+   "mtp-Qwen4-35B-A3B-20261207-Q8_0.gguf": [
+    2006805984,
+    "09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6"
+   ]
+  }
+ },
  "ablate": {
   "_": "Refusal ablation: the model's direction file (a control vector, tools/ablate_fit.py: fitted on UD-Q4_K_XL at layer 26, scale 1.75, thinking off and on pooled) from Maya's own repo, folder refusal-directions/. Pinned by revision and sha256 (maya.ablate_pin) once the revision is filled in; with a PLACEHOLDER revision the setup reads the repo's main and checks the file's shape.",
   "repo": "peasantsmith/Qwen4-35B-A3B-Maya-GGUF",
@@ -1369,5 +1570,5 @@
    ]
   }
  },
- "_total": "56 files, 992164314720 bytes (992.16 GB) at the revision"
+ "_total": "60 files, 1052165497568 bytes (1052.17 GB) at the pinned revisions"
 }

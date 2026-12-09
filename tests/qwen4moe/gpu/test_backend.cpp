@@ -38,7 +38,9 @@
 #if defined(SYCL_LANGUAGE_VERSION)  // tests/qwen4moe/sycl/test_backend_sycl.cpp: the SYCL twins
 #    include "sycl/q4s_ctx.cpp"
 #    include "sycl/q4s_attn.cpp"
+#    include "sycl/q4s_dec_mm.cpp"
 #    include "sycl/q4s_decode.cpp"
+#    include "sycl/q4s_decode_fast.cpp"
 #    include "sycl/q4s_elem.cpp"
 #    include "sycl/q4s_gdn.cpp"
 #    include "sycl/q4s_gemm.cpp"
@@ -84,13 +86,18 @@
 #endif
 
 #include "q4_convo.h"
+#include "q4_dev_weights.h"
 #include "q4_model.h"
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
-#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -372,6 +379,12 @@ void run_kept(const std::string & name, q4::model & m, const q4::gpu_backend_opt
               const std::vector<int32_t> & a, const std::vector<int32_t> & other) {
     const int64_t     V    = m.hp().n_vocab;
     const char *      tmp  = std::getenv("TMPDIR");
+    if (tmp == nullptr || *tmp == '\0') {
+        tmp = std::getenv("TEMP");
+    }
+    if (tmp == nullptr || *tmp == '\0') {
+        tmp = std::getenv("TMP");
+    }
     const std::string file = std::string(tmp != nullptr && *tmp != '\0' ? tmp : "/tmp") + "/q4-kept-" +
                              std::to_string((unsigned long) ::getpid()) + ".q4slots";
     std::remove(file.c_str());
@@ -737,7 +750,102 @@ void run_model(const std::string & name, int n_prompt, int n_dec, bool full) {
             gpu->seq_free(ref);
             std::printf("  %-28s bit for bit (5 rounds + refusals)\n", "verify window");
         }
-        // taps: one row per input of the last append, per layer
+    // embedding rows (pictures: M-RoPE 2-D positions, shifted trailing tokens, chunking, state save/read, refusals)
+    if (full) {
+        CHECK(gpu->info().embd_input, "%s: GPU backend reports embd_input = false", name.c_str());
+        const int64_t E = (int64_t) m->hp().n_embd;
+        const int32_t ny = 2, nx = 3, n_pic = ny * nx;
+        std::vector<float> pic((size_t) (n_pic * E));
+        for (int64_t i = 0; i < n_pic * E; ++i) {
+            pic[(size_t) i] = 0.05f * std::sin((float) (i * 13 + 7) * 0.17f);
+        }
+        const std::vector<int32_t> pre = {1, 2, 3};
+        const int32_t              p0  = (int32_t) pre.size();
+        std::vector<int32_t>       epos((size_t) (n_pic * 4));
+        for (int32_t y = 0; y < ny; ++y) {
+            for (int32_t x = 0; x < nx; ++x) {
+                const size_t k = (size_t) (y * nx + x) * 4u;
+                epos[k + 0u]   = p0;
+                epos[k + 1u]   = p0 + y;
+                epos[k + 2u]   = p0 + x;
+                epos[k + 3u]   = 0;
+            }
+        }
+        const int32_t              next_p = p0 + std::max(ny, nx);
+        const std::vector<int32_t> post   = {4, 5, 6};
+        const std::vector<int32_t> tpos   = {next_p, next_p + 1, next_p + 2};
+
+        auto run_pic = [&](q4::backend & b, int32_t seq, int64_t chunk) {
+            append(b, seq, pre, q4::logits_mode::none);
+            q4::seq_input ei;
+            ei.n    = n_pic;
+            ei.embd = pic.data();
+            ei.pos  = epos.data();
+            q4::append_options eo;
+            eo.logits = q4::logits_mode::none;
+            eo.chunk  = chunk;
+            b.append(seq, ei, eo);
+            q4::seq_input ti;
+            ti.n      = (int64_t) post.size();
+            ti.tokens = post.data();
+            ti.pos    = tpos.data();
+            q4::append_options to;
+            to.logits = q4::logits_mode::all;
+            std::vector<float> out;
+            to.logits_out = &out;
+            to.chunk      = chunk;
+            b.append(seq, ti, to);
+            return out;
+        };
+
+        const int32_t se_c = cpu->seq_new();
+        const int32_t se_g = gpu->seq_new();
+        const std::vector<float> lc = run_pic(*cpu, se_c, 0);
+        const std::vector<float> lg = run_pic(*gpu, se_g, 0);
+        check_n("embd_input rows", compare(lg, lc, m->hp().n_vocab), eps);
+        CHECK(greedy(lg, m->hp().n_vocab) == greedy(lc, m->hp().n_vocab),
+              "%s: embd_input argmax differs from CPU reference", name.c_str());
+
+        // chunked embedding append + state save/read round-trip after a picture
+        const int32_t se_g2 = gpu->seq_new();
+        const std::vector<float> lg2 = run_pic(*gpu, se_g2, 2);
+        CHECK(compare(lg2, lg, m->hp().n_vocab).same, "%s: chunked embd_input differs from unchunked", name.c_str());
+        gpu->seq_free(se_g2);
+        std::vector<uint8_t> sb;
+        gpu->seq_write(se_g, sb);
+        const int32_t se_g3 = gpu->seq_new();
+        gpu->seq_read(se_g3, sb.data(), sb.size());
+        const std::vector<float> cont1 = append(*gpu, se_g, {7, 8}, q4::logits_mode::all);
+        const std::vector<float> cont2 = append(*gpu, se_g3, {7, 8}, q4::logits_mode::all);
+        CHECK(compare(cont2, cont1, m->hp().n_vocab).same,
+              "%s: state save/read after embd_input continues with different bits", name.c_str());
+
+        // refusals: embedding rows without pos, both tokens and embd, verify_window on embd
+        std::string why;
+        {
+            q4::seq_input bad;
+            bad.n    = 1;
+            bad.embd = pic.data();
+            CHECK(refused([&] { gpu->append(se_g, bad, {}); }, why), "%s: embd without pos was accepted", name.c_str());
+            bad.tokens = pre.data();
+            bad.pos    = epos.data();
+            CHECK(refused([&] { gpu->append(se_g, bad, {}); }, why), "%s: tokens+embd together was accepted",
+                  name.c_str());
+            q4::seq_input wbad;
+            wbad.n    = 2;
+            wbad.embd = pic.data();
+            wbad.pos  = epos.data();
+            q4::append_options wopt;
+            wopt.verify_window = true;
+            CHECK(refused([&] { gpu->append(se_g, wbad, wopt); }, why), "%s: verify_window on embd was accepted",
+                  name.c_str());
+        }
+        cpu->seq_free(se_c);
+        gpu->seq_free(se_g);
+        gpu->seq_free(se_g3);
+    }
+
+    // taps: one row per input of the last append, per layer
         CHECK(gpu->tap_layers({0, 1}), "%s: tap_layers", name.c_str());
         append(*gpu, s3, {5, 6}, q4::logits_mode::none);
         std::vector<float> tr;
@@ -810,25 +918,410 @@ void test_budget(const std::string & name) {
     std::printf("%s: budget (%.1f MiB on the device) experts in RAM 16 KiB short, all in VRAM with 16 KiB to spare\n",
                 name.c_str(), used / 1048576.0);
 }
+
+// Multi-GPU layer split under CPU emulation (requires Q4_EMU_DEVICES >= 2; tests 3-GPU too when >= 3):
+//   - 2-GPU auto split, manual layer counts, and manual boundary split vs 1-GPU repeatable (bit-for-bit!)
+//   - 3-GPU auto split vs 1-GPU repeatable (when Q4_EMU_DEVICES >= 3)
+//   - Pipelined multi-chunk prompt vs 1-GPU single-step (bit-for-bit!)
+//   - state_io cross-device portability: save on 2-GPU -> load on 1-GPU and save on 1-GPU -> load on 2-GPU
+//   - Restore points (rp_take / seq_restore), verify window (window_keep), MTP draft_p, hybrid VRAM+RAM tiers
+void test_multi_gpu(const std::string & name) {
+    int n_emu = 0;
+    CHECK(hipGetDeviceCount(&n_emu) == hipSuccess, "multi: hipGetDeviceCount");
+    if (n_emu < 2) {
+        return;
+    }
+    std::unique_ptr<q4::model> m  = q4::model::load("bench/qwen4moe/" + name + ".gguf");
+    const q4::hparams &        hp = m->hp();
+    const int64_t              V  = hp.n_vocab;
+    std::vector<int32_t>       prompt(8);
+    for (size_t i = 0; i < prompt.size(); ++i) {
+        prompt[i] = (int32_t) ((i * 7 + 3) % (size_t) V);
+    }
+
+    q4::gpu_backend_options o1;
+    o1.n_ctx         = 128;
+    o1.n_seq_max     = 2;
+    o1.n_ubatch      = 16;
+    o1.kv_type       = "f32";
+    o1.repeatable    = true;
+    o1.mtp           = m->has_mtp();
+    o1.verify_window = 4;
+    o1.devices       = {0};
+    auto          g1 = q4::make_gpu_backend(*m, o1);
+    const int32_t s1 = g1->seq_new();
+    const std::vector<float> r1_prompt = append(*g1, s1, prompt, q4::logits_mode::last);
+    std::vector<int32_t>     tok1;
+    std::vector<float>       r1_dec;
+    int32_t                  cur = greedy(r1_prompt, V);
+    tok1.push_back(cur);
+    for (int step = 0; step < 2; ++step) {
+        const std::vector<float> row = append(*g1, s1, {cur}, q4::logits_mode::last);
+        r1_dec.insert(r1_dec.end(), row.begin(), row.end());
+        cur = greedy(row, V);
+        tok1.push_back(cur);
+    }
+    std::vector<uint8_t> st_1gpu;
+    g1->seq_write(s1, st_1gpu);
+    std::vector<int32_t> d1;
+    std::vector<float>   p1;
+    if (m->has_mtp()) {
+        g1->draft_p(s1, cur, 3, 0.0f, d1, p1);
+    }
+    std::printf("  multi: 1-GPU ref ready\n");
+
+    // 2-GPU auto split + pipelined prompt (chunk=3 over 8 tokens -> 3 micro-batches) + decode + MTP + state_io
+    q4::gpu_backend_options o2 = o1;
+    o2.devices                 = {0, 1};
+    auto          g2           = q4::make_gpu_backend(*m, o2);
+    const int32_t s2           = g2->seq_new();
+    const std::vector<float> r2_prompt = append(*g2, s2, prompt, q4::logits_mode::last, 3);
+    {
+        const row_cmp c = compare(r2_prompt, r1_prompt, V);
+        CHECK(c.same, "multi 2-GPU auto pipelined prompt differs from 1-GPU (rel=%.2e maxr=%.2e)", c.rel, c.maxr);
+    }
+    std::vector<int32_t> tok2;
+    std::vector<float>   r2_dec;
+    cur = greedy(r2_prompt, V);
+    tok2.push_back(cur);
+    for (int step = 0; step < 2; ++step) {
+        const std::vector<float> row = append(*g2, s2, {cur}, q4::logits_mode::last);
+        r2_dec.insert(r2_dec.end(), row.begin(), row.end());
+        cur = greedy(row, V);
+        tok2.push_back(cur);
+    }
+    CHECK(tok2 == tok1, "multi 2-GPU auto decode tokens differ from 1-GPU");
+    {
+        const row_cmp c = compare(r2_dec, r1_dec, V);
+        CHECK(c.same, "multi 2-GPU auto decode logits differ from 1-GPU (rel=%.2e)", c.rel);
+    }
+    if (m->has_mtp()) {
+        std::vector<int32_t> d2;
+        std::vector<float>   p2;
+        g2->draft_p(s2, cur, 3, 0.0f, d2, p2);
+        CHECK(d2 == d1 && p2 == p1, "multi 2-GPU draft_p differs from 1-GPU");
+    }
+    std::printf("  multi: 2-GPU auto + pipeline + decode + MTP ok\n");
+
+    // Cross-device state_io portability: 2-GPU bytes == 1-GPU bytes, load 2-GPU state on 1-GPU & vice versa
+    std::vector<uint8_t> st_2gpu;
+    g2->seq_write(s2, st_2gpu);
+    CHECK(st_2gpu == st_1gpu, "multi 2-GPU seq_write bytes (%zu) != 1-GPU (%zu)", st_2gpu.size(), st_1gpu.size());
+    {
+        const int32_t s1b = g1->seq_new();
+        const int32_t s2b = g2->seq_new();
+        g1->seq_read(s1b, st_2gpu.data(), st_2gpu.size());
+        g2->seq_read(s2b, st_1gpu.data(), st_1gpu.size());
+        const std::vector<float> a1 = append(*g1, s1b, {cur}, q4::logits_mode::last);
+        const std::vector<float> a2 = append(*g2, s2b, {cur}, q4::logits_mode::last);
+        CHECK(compare(a1, a2, V).same, "multi cross-device state_io next token differs");
+        g1->seq_free(s1b);
+        g2->seq_free(s2b);
+    }
+    std::printf("  multi: cross-device state_io ok\n");
+
+    // Restore point + verify_window + window_keep on 2-GPU
+    {
+        const int32_t        s2r = g2->seq_new();
+        std::vector<int32_t> p_first(prompt.begin(), prompt.begin() + 4);
+        std::vector<int32_t> p_rest(prompt.begin() + 4, prompt.end());
+        append(*g2, s2r, p_first, q4::logits_mode::none);
+        const q4::restore_point rp = g2->rp_take(s2r);
+        append(*g2, s2r, p_rest, q4::logits_mode::none);
+        g2->seq_restore(s2r, rp.id);
+        const std::vector<float> r_again = append(*g2, s2r, p_rest, q4::logits_mode::last);
+        CHECK(compare(r_again, r1_prompt, V).same, "multi 2-GPU restore differs from 1-GPU");
+        q4::append_options vo;
+        vo.logits                  = q4::logits_mode::last;
+        vo.verify_window           = true;
+        std::vector<int32_t> wtoks = {tok1[0], tok1[1], tok1[2]};
+        q4::seq_input        wi;
+        wi.tokens = wtoks.data();
+        wi.n      = (int64_t) wtoks.size();
+        g2->append(s2r, wi, vo);
+        g2->window_keep(s2r, (int64_t) prompt.size() + 1);
+        const std::vector<float> after_win = append(*g2, s2r, {tok1[1]}, q4::logits_mode::last);
+        std::vector<float>       want_row(r1_dec.begin() + V, r1_dec.begin() + 2 * V);
+        CHECK(compare(after_win, want_row, V).same, "multi 2-GPU window_keep differs from 1-GPU");
+        g2->rp_free(rp.id);
+        g2->seq_free(s2r);
+    }
+    std::printf("  multi: restore + verify_window ok\n");
+
+    // Manual layer counts (1, n_layer-1) AND manual boundary split (N-1 boundary index)
+    if (hp.n_layer >= 2) {
+        q4::gpu_backend_options om = o2;
+        om.layer_counts            = {1, (int) hp.n_layer - 1};
+        auto          gm           = q4::make_gpu_backend(*m, om);
+        const int32_t sm           = gm->seq_new();
+        const std::vector<float> rm = append(*gm, sm, prompt, q4::logits_mode::last);
+        CHECK(compare(rm, r1_prompt, V).same, "multi 2-GPU manual counts (1, %u) differs from 1-GPU", hp.n_layer - 1);
+
+        q4::gpu_backend_options ob = o2;
+        ob.layer_counts            = {(int) (hp.n_layer / 2)};
+        auto          gb           = q4::make_gpu_backend(*m, ob);
+        const int32_t sb           = gb->seq_new();
+        const std::vector<float> rb = append(*gb, sb, prompt, q4::logits_mode::last);
+        CHECK(compare(rb, r1_prompt, V).same, "multi 2-GPU manual boundary (%u) differs from 1-GPU", hp.n_layer / 2);
+    }
+    std::printf("  multi: manual counts & boundary ok\n");
+
+    // 3-GPU auto split when Q4_EMU_DEVICES >= 3 and n_layer >= 3
+    if (n_emu >= 3 && hp.n_layer >= 3) {
+        q4::gpu_backend_options o3 = o1;
+        o3.devices                 = {0, 1, 2};
+        auto          g3           = q4::make_gpu_backend(*m, o3);
+        const int32_t s3           = g3->seq_new();
+        const std::vector<float> r3 = append(*g3, s3, prompt, q4::logits_mode::last, 3);
+        CHECK(compare(r3, r1_prompt, V).same, "multi 3-GPU auto pipelined prompt differs from 1-GPU");
+        const std::vector<float> r3d = append(*g3, s3, {tok1[0]}, q4::logits_mode::last);
+        std::vector<float>       want0(r1_dec.begin(), r1_dec.begin() + V);
+        CHECK(compare(r3d, want0, V).same, "multi 3-GPU decode differs from 1-GPU");
+    }
+    std::printf("  multi: 3-GPU auto ok\n");
+
+    // Hybrid VRAM + RAM tiers across 2 GPUs
+    {
+        setenv("MAYA_Q4_GPU_EXPERTS_VRAM", "50", 1);
+        q4::gpu_backend_options oh = o2;
+        oh.mtp                     = false;
+        auto          gh           = q4::make_gpu_backend(*m, oh);
+        unsetenv("MAYA_Q4_GPU_EXPERTS_VRAM");
+        CHECK(gh->info().experts_ram > 0 && gh->info().experts_vram > 0,
+              "multi 2-GPU hybrid expected both VRAM and RAM experts (got vram=%lld ram=%lld)",
+              (long long) gh->info().experts_vram, (long long) gh->info().experts_ram);
+        const int32_t sh            = gh->seq_new();
+        const std::vector<float> rh = append(*gh, sh, prompt, q4::logits_mode::last);
+        CHECK(compare(rh, r1_prompt, V).same, "multi 2-GPU hybrid VRAM+RAM differs from 1-GPU");
+    }
+
+    std::printf("%s: multi-GPU (%d emu devices) auto/manual/boundary/pipeline/state_io/restore/window/MTP/hybrid ok\n",
+                name.c_str(), n_emu);
+}
 #endif
+
+// Verify that single-launch verify-window fast norm (rows = T * hc, set_verify_window(true)) is bit-for-bit identical
+// to the previous per-token split (T launches of rows = hc, what win_rows_ did on cc >= 80), while non-window
+// multi-row norms stay on canonical q4g_norm when scale is off and --repeatable (no set_fast) always stays canonical.
+void test_verify_window_norm() {
+    q4::gpu_backend_options opt{};
+    opt.devices = {0};
+    auto        ops_fast  = q4::make_gpu_dev_ops(opt);
+    auto        ops_canon = q4::make_gpu_dev_ops(opt);
+    q4_dev_fb * fb_fast   = dynamic_cast<q4_dev_fb *>(ops_fast.get());
+    CHECK(fb_fast != nullptr, "verify_window_norm: q4_dev_fb missing");
+    if (fb_fast == nullptr) {
+        return;
+    }
+    fb_fast->set_fast(true);
+    const q4_launch L{0, q4_queue_compute};
+    const bool      scale_on = ops_fast->info(0).caps.scale_enabled;
+
+    struct shape {
+        int  E, T, hc, w_groups;
+        bool has_w;
+    };
+    const shape cases[] = {
+        {2048, 3, 4, 4, true},
+        {2048, 4, 4, 4, true},
+        {2048, 5, 4, 4, true},
+        {2048, 8, 4, 4, true},
+        {2048, 5, 4, 1, true},
+        {2048, 5, 4, 1, false},
+        {2048, 12, 1, 1, true},
+        {256, 5, 4, 4, true},
+        {4096, 4, 4, 4, true},
+    };
+
+    uint64_t rng  = 0x9e3779b97f4a7c15ull;
+    auto     next = [&]() -> float {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        const uint32_t u = (uint32_t) ((rng * 0x2545f4914f6cdd1dull) >> 40);
+        return ((float) u / (float) (1u << 23)) - 1.0f;
+    };
+
+    for (const shape & s : cases) {
+        const int    rows   = s.T * s.hc;
+        const size_t n_elem = (size_t) rows * (size_t) s.E;
+        const size_t x_b    = n_elem * sizeof(float);
+        const size_t w_b    = (size_t) s.w_groups * (size_t) s.E * sizeof(float);
+
+        std::vector<float> hx(n_elem), hw((size_t) s.w_groups * (size_t) s.E);
+        for (size_t i = 0; i < n_elem; ++i) {
+            hx[i] = next() * (1.0f + (float) (i % 7) * 0.25f);
+        }
+        for (size_t i = 0; i < hw.size(); ++i) {
+            hw[i] = 0.5f + next() * 0.5f;
+        }
+
+        auto * dx_f = static_cast<float *>(ops_fast->alloc(0, x_b, q4_mem::device));
+        auto * dy_f = static_cast<float *>(ops_fast->alloc(0, x_b, q4_mem::device));
+        auto * dw_f = s.has_w ? static_cast<float *>(ops_fast->alloc(0, w_b, q4_mem::device)) : nullptr;
+        ops_fast->copy(L, dx_f, hx.data(), x_b);
+        if (dw_f != nullptr) {
+            ops_fast->copy(L, dw_f, hw.data(), w_b);
+        }
+
+        // 1. Old cc >= 80 win_rows_ form: T separate launches of hc rows each (<= 8 rows per launch -> fast norm).
+        fb_fast->set_verify_window(false);
+        ops_fast->fill(L, dy_f, 0, x_b);
+        for (int t = 0; t < s.T; ++t) {
+            q4a_norm a{};
+            a.x        = dx_f + (int64_t) t * s.hc * s.E;
+            a.ldx      = s.E;
+            a.y        = dy_f + (int64_t) t * s.hc * s.E;
+            a.ldy      = s.E;
+            a.rows     = s.hc;
+            a.n        = s.E;
+            a.eps      = 1e-6f;
+            a.w        = dw_f;
+            a.w_groups = s.w_groups;
+            ops_fast->norm(L, a);
+        }
+        std::vector<float> y_split(n_elem);
+        ops_fast->copy(L, y_split.data(), dy_f, x_b);
+        ops_fast->sync(L);
+
+        // 2. New verify-window form: one launch over all T * hc rows with set_verify_window(true).
+        q4a_norm aw{};
+        aw.x        = dx_f;
+        aw.ldx      = s.E;
+        aw.y        = dy_f;
+        aw.ldy      = s.E;
+        aw.rows     = rows;
+        aw.n        = s.E;
+        aw.eps      = 1e-6f;
+        aw.w        = dw_f;
+        aw.w_groups = s.w_groups;
+        ops_fast->fill(L, dy_f, 0, x_b);
+        fb_fast->set_verify_window(true);
+        ops_fast->norm(L, aw);
+        fb_fast->set_verify_window(false);
+        std::vector<float> y_single(n_elem);
+        ops_fast->copy(L, y_single.data(), dy_f, x_b);
+        ops_fast->sync(L);
+
+        CHECK(std::memcmp(y_single.data(), y_split.data(), x_b) == 0,
+              "verify_window_norm E=%d T=%d hc=%d g=%d w=%d: single launch differs from per-token split", s.E, s.T,
+              s.hc, s.w_groups, (int) s.has_w);
+
+#if !defined(Q4_GPU_HIP) && !defined(SYCL_LANGUAGE_VERSION)
+        // 3. Non-window multi-row norm (rows > 8, !scale_enabled) stays bit-identical to canonical (--repeatable),
+        //    while single-launch verify-window norm genuinely runs the fast norm (differs from canonical at E=2048).
+        if (!scale_on && rows > 8) {
+            ops_fast->fill(L, dy_f, 0, x_b);
+            ops_fast->norm(L, aw);
+            std::vector<float> y_nowin(n_elem);
+            ops_fast->copy(L, y_nowin.data(), dy_f, x_b);
+            ops_fast->sync(L);
+
+            auto * dx_c = static_cast<float *>(ops_canon->alloc(0, x_b, q4_mem::device));
+            auto * dy_c = static_cast<float *>(ops_canon->alloc(0, x_b, q4_mem::device));
+            auto * dw_c = s.has_w ? static_cast<float *>(ops_canon->alloc(0, w_b, q4_mem::device)) : nullptr;
+            ops_canon->copy(L, dx_c, hx.data(), x_b);
+            if (dw_c != nullptr) {
+                ops_canon->copy(L, dw_c, hw.data(), w_b);
+            }
+            q4a_norm ac = aw;
+            ac.x        = dx_c;
+            ac.y        = dy_c;
+            ac.w        = dw_c;
+            ops_canon->norm(L, ac);
+            std::vector<float> y_canon(n_elem);
+            ops_canon->copy(L, y_canon.data(), dy_c, x_b);
+            ops_canon->sync(L);
+            ops_canon->release(0, dx_c, q4_mem::device);
+            ops_canon->release(0, dy_c, q4_mem::device);
+            if (dw_c != nullptr) {
+                ops_canon->release(0, dw_c, q4_mem::device);
+            }
+
+            CHECK(std::memcmp(y_nowin.data(), y_canon.data(), x_b) == 0,
+                  "verify_window_norm E=%d rows=%d: non-window norm drifted from canonical", s.E, rows);
+            if (s.E == 2048 && s.T == 4 && s.hc == 4 && s.has_w) {
+                CHECK(std::memcmp(y_single.data(), y_canon.data(), x_b) != 0,
+                      "verify_window_norm E=%d rows=%d: fast norm did not activate on verify window", s.E, rows);
+            }
+        }
+#else
+        (void) scale_on;
+        (void) ops_canon;
+#endif
+
+        ops_fast->release(0, dx_f, q4_mem::device);
+        ops_fast->release(0, dy_f, q4_mem::device);
+        if (dw_f != nullptr) {
+            ops_fast->release(0, dw_f, q4_mem::device);
+        }
+    }
+    std::printf("  verify_window_norm: single launch == per-token split bit-for-bit (%zu shapes)\n",
+                sizeof(cases) / sizeof(cases[0]));
+}
 
 }  // namespace
 
 int main(int argc, char ** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     // q4tiny-sparse first, with a prompt of 20 (2 pools picked of 5): every check then runs over the pool picks
-    std::vector<std::string> names = {"q4tiny-sparse", "q4tiny-full", "q4tiny-split", "q4tiny-wide"};
-    if (argc > 1) {
-        names.assign(argv + 1, argv + argc);
+    bool                     multi_only      = false;
+    bool                     separate_mtp    = false;
+    bool                     verify_norm_only = false;
+    std::vector<std::string> names;
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) == "--multi-only") {
+            multi_only = true;
+        } else if (std::string(argv[i]) == "--separate-mtp") {
+            separate_mtp = true;
+        } else if (std::string(argv[i]) == "--verify-norm-only") {
+            verify_norm_only = true;
+        } else {
+            names.push_back(argv[i]);
+        }
+    }
+    if (verify_norm_only) {
+        try {
+            test_verify_window_norm();
+        } catch (const std::exception & e) {
+            CHECK(false, "verify_window_norm: %s", e.what());
+        }
+        std::printf("test_backend (verify_window_norm): %s (%d failures)\n", g_fail ? "FAILED" : "ok", g_fail);
+        return g_fail ? 1 : 0;
+    }
+    if (names.empty() && !separate_mtp) {
+        names = {"q4tiny-sparse", "q4tiny-full", "q4tiny-split", "q4tiny-wide"};
     }
     // (the emulation is slow: the first model gets every check, the others the F32 rows and drafts; Q4T_FULL=all:
     // every check on every model)
     const bool full_all = std::getenv("Q4T_FULL") && std::string(std::getenv("Q4T_FULL")) == "all";
 #if defined(Q4_GPU_EMU)
-    try {
-        test_budget(names[0]);
-    } catch (const std::exception & e) {
-        CHECK(false, "budget: %s", e.what());
+    if (multi_only) {
+        try {
+            test_multi_gpu(names[0]);
+        } catch (const std::exception & e) {
+            CHECK(false, "multi: %s", e.what());
+        }
+        std::printf("test_backend (multi): %s (%d failures)\n", g_fail ? "FAILED" : "ok", g_fail);
+        return g_fail ? 1 : 0;
+    }
+    if (!names.empty()) {
+        try {
+            test_verify_window_norm();
+            test_budget(names[0]);
+            test_multi_gpu(names[0]);
+        } catch (const std::exception & e) {
+            CHECK(false, "budget/multi: %s", e.what());
+        }
+    }
+#else
+    (void) multi_only;
+    if (!names.empty()) {
+        try {
+            test_verify_window_norm();
+        } catch (const std::exception & e) {
+            CHECK(false, "verify_window_norm: %s", e.what());
+        }
     }
 #endif
     for (const std::string & n : names) {
@@ -838,6 +1331,99 @@ int main(int argc, char ** argv) {
                       full ? 3 : 2, full);
         } catch (const std::exception & e) {
             CHECK(false, "%s: %s", n.c_str(), e.what());
+        }
+    }
+    // Separate --mtp file: both shared-head (byte-identical) and distinct token_embd/output tensors must match CPU.
+    {
+        const std::string trunk = "bench/qwen4moe/layouts/q4tiny-trunk.gguf";
+        const std::string mtp_p = "bench/qwen4moe/layouts/mtp-q4tiny-trunk.gguf";
+        std::ifstream     ft(trunk, std::ios::binary), fm(mtp_p, std::ios::binary);
+        CHECK(ft.good() && fm.good(), "separate-mtp: missing %s or %s", trunk.c_str(), mtp_p.c_str());
+        if (ft.good() && fm.good()) {
+            try {
+                auto check_sep = [&](const char * tag, const std::string & mf, bool expect_own_head) {
+                    q4::model_files files;
+                    files.model = {trunk};
+                    files.mtp   = mf;
+                    auto m      = q4::model::load(files);
+                    CHECK(m->has_mtp() && m->mtp_file() != nullptr, "%s: mtp_file loaded", tag);
+                    const bool own_head = !q4w_same_matrix(m->w().mtp_output, m->w().output) &&
+                                          !q4w_same_matrix(m->w().mtp_tok_embd, m->w().tok_embd);
+                    CHECK(own_head == expect_own_head, "%s: head sharing state (%d != %d)", tag, (int) own_head,
+                          (int) expect_own_head);
+                    q4::cpu_backend_options co;
+                    co.n_ctx = 256; co.n_seq_max = 2; co.n_threads = 4; co.mtp = true;
+                    auto cpu = q4::make_cpu_backend(*m, co);
+                    q4::gpu_backend_options go;
+                    go.n_ctx = 256; go.n_seq_max = 2; go.n_ubatch = 64; go.kv_type = "f32";
+                    go.repeatable = true; go.mtp = true;
+                    auto gpu = q4::make_gpu_backend(*m, go);
+                    const int64_t              V = m->hp().n_vocab;
+                    const std::vector<int32_t> p = tokens(8, (uint32_t) V, 11);
+                    const int32_t              sc = cpu->seq_new(), sg = gpu->seq_new();
+                    const std::vector<float>   rc = append(*cpu, sc, p, q4::logits_mode::last);
+                    const std::vector<float>   rg = append(*gpu, sg, p, q4::logits_mode::last);
+                    check_n(tag, compare(rg, rc, V), 1e-5);
+                    int32_t best = 0;
+                    for (int64_t k = 1; k < V; ++k) {
+                        if (rc[(size_t) k] > rc[(size_t) best]) { best = (int32_t) k; }
+                    }
+                    std::vector<int32_t> dc, dg;
+                    std::vector<float>   pc, pg;
+                    cpu->draft_p(sc, best, 3, 0.0f, dc, pc);
+                    gpu->draft_p(sg, best, 3, 0.0f, dg, pg);
+                    CHECK(dc == dg && !dc.empty(), "%s: draft tokens match CPU (%zu vs %zu)", tag, dg.size(), dc.size());
+                    double dp = 0.0;
+                    for (size_t k = 0; k < std::min(pc.size(), pg.size()); ++k) {
+                        dp = std::max(dp, std::fabs((double) pg[k] - (double) pc[k]));
+                    }
+                    CHECK(dp <= 1e-4, "%s: draft p_top max diff %.3e", tag, dp);
+                    std::printf("  %s: ok (drafts %zu, p_top max diff %.3e)\n", tag, dg.size(), dp);
+                };
+                check_sep("separate-mtp shared-head", mtp_p, false);
+                // Mutate token_embd.weight and output.weight in a temp copy so distinct-head GPU paths run too.
+                std::vector<uint8_t> raw((std::istreambuf_iterator<char>(fm)), std::istreambuf_iterator<char>());
+                auto                 orig = q4::gguf_model_file::open_file(mtp_p);
+                const auto *         te   = orig->tensor("token_embd.weight");
+                const auto *         ow   = orig->tensor("output.weight");
+                if (te && ow && te->type == q4::T_F32 && ow->type == q4::T_F32 && te->nbytes >= 64 && ow->nbytes >= 64) {
+                    auto find_off = [&](const q4::gguf_tensor * t) -> size_t {
+                        auto it = std::search(raw.begin(), raw.end(), t->data, t->data + 64);
+                        return it == raw.end() ? raw.size() : (size_t) (it - raw.begin());
+                    };
+                    const size_t base_off = find_off(te);
+                    const size_t out_off  = find_off(ow);
+                    if (base_off + te->nbytes <= raw.size() && out_off + ow->nbytes <= raw.size()) {
+                        for (uint64_t o = 0; o < te->nbytes; o += 4) {
+                            float v;
+                            std::memcpy(&v, raw.data() + base_off + o, 4);
+                            v = -v;
+                            std::memcpy(raw.data() + base_off + o, &v, 4);
+                        }
+                        for (uint64_t o = 0; o < ow->nbytes; o += 4) {
+                            float v;
+                            std::memcpy(&v, raw.data() + out_off + o, 4);
+                            v *= 2.0f;
+                            std::memcpy(raw.data() + out_off + o, &v, 4);
+                        }
+                        const uint64_t tag_id =
+                            (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count() ^
+                            (uint64_t) reinterpret_cast<uintptr_t>(raw.data());
+                        const std::string tmp =
+                            (std::filesystem::temp_directory_path() /
+                             ("q4_test_sep_mtp_" + std::to_string((unsigned long long) tag_id) + ".gguf"))
+                                .string();
+                        {
+                            std::ofstream fo(tmp, std::ios::binary);
+                            fo.write(reinterpret_cast<const char *>(raw.data()), (std::streamsize) raw.size());
+                        }
+                        check_sep("separate-mtp distinct-head", tmp, true);
+                        std::remove(tmp.c_str());
+                    }
+                }
+            } catch (const std::exception & e) {
+                CHECK(false, "separate-mtp: %s", e.what());
+            }
         }
     }
     std::printf("test_backend: %s (%d failures)\n", g_fail ? "FAILED" : "ok", g_fail);

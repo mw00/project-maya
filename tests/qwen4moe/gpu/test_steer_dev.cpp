@@ -16,7 +16,9 @@
 #if defined(SYCL_LANGUAGE_VERSION)  // tests/qwen4moe/sycl/test_steer_dev_sycl.cpp: the SYCL twins
 #    include "sycl/q4s_ctx.cpp"
 #    include "sycl/q4s_attn.cpp"
+#    include "sycl/q4s_dec_mm.cpp"
 #    include "sycl/q4s_decode.cpp"
+#    include "sycl/q4s_decode_fast.cpp"
 #    include "sycl/q4s_elem.cpp"
 #    include "sycl/q4s_gdn.cpp"
 #    include "sycl/q4s_gemm.cpp"

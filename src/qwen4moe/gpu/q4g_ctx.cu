@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <map>
+#include <mutex>
 #include <string>
 #include <utility>
 
@@ -100,6 +101,7 @@ struct q4g_ops_base::impl {
     };
 
     std::vector<dev_ctx>             devs;
+    mutable std::mutex               mu;       // guards evs, ev_idle, graphs, graph_idle, allocs across per-device threads
     std::vector<ev_entry>            evs;
     std::vector<std::vector<int>>    ev_idle;  // per device: recorded-and-freed events, reused
     std::vector<graph_entry>         graphs;
@@ -108,8 +110,9 @@ struct q4g_ops_base::impl {
 
     // the allocation that holds p; nullptr for any other address (pageable host memory)
     const alloc_entry * owner(const void * p) const {
-        const uintptr_t a  = reinterpret_cast<uintptr_t>(p);
-        auto            it = allocs.upper_bound(a);
+        std::lock_guard<std::mutex> lk(mu);
+        const uintptr_t             a  = reinterpret_cast<uintptr_t>(p);
+        auto                        it = allocs.upper_bound(a);
         if (it == allocs.begin()) {
             return nullptr;
         }
@@ -234,6 +237,11 @@ q4g_ops_base::q4g_ops_base(const std::vector<int> & devices) : p_(new impl) {
             di.integrated    = gi.integrated;
             di.graphs        = true;
             di.lds_max       = gi.smem_per_block;
+            di.cc            = gi.cc;
+            di.smem_per_sm   = gi.smem_per_sm;
+            di.smem_optin    = gi.smem_optin;
+            di.l2_bytes      = gi.l2_bytes;
+            di.caps          = gi.caps;
             set_caps(di, pr.major, pr.minor);
 #if defined(__linux__) && !defined(Q4_GPU_EMU)
             char pci[64];
@@ -365,7 +373,10 @@ void * q4g_ops_base::alloc(int dev, size_t bytes, q4_mem kind) {
     a.end  = reinterpret_cast<uintptr_t>(p) + n;
     a.kind = kind;
     a.dev  = dev;
-    p_->allocs[reinterpret_cast<uintptr_t>(p)] = a;
+    {
+        std::lock_guard<std::mutex> lk(p_->mu);
+        p_->allocs[reinterpret_cast<uintptr_t>(p)] = a;
+    }
     return p;
 }
 
@@ -375,7 +386,10 @@ void q4g_ops_base::release(int dev, void * p, q4_mem kind) {
     }
     p_->check_dev(dev);
     p_->use(dev);
-    p_->allocs.erase(reinterpret_cast<uintptr_t>(p));
+    {
+        std::lock_guard<std::mutex> lk(p_->mu);
+        p_->allocs.erase(reinterpret_cast<uintptr_t>(p));
+    }
     if (kind == q4_mem::device) {
         Q4G_CTX(Q4G(Free)(p));
     } else {
@@ -445,34 +459,54 @@ void q4g_ops_base::fill(const q4_launch & l, void * dst, int byte, size_t n) {
 }
 
 int q4g_ops_base::event_record(const q4_launch & l) {
-    const q4g_stream_t s    = p_->native(l);
-    std::vector<int> & idle = p_->ev_idle[(size_t) l.dev];
-    int                h;
-    if (!idle.empty()) {
-        h = idle.back();
-        idle.pop_back();
-    } else {
-        q4g_event_t e = nullptr;
-        Q4G_CTX(Q4G(EventCreateWithFlags)(&e, Q4G(EventDisableTiming)));
-        h = (int) p_->evs.size();
-        p_->evs.push_back(impl::ev_entry{ e, l.dev, false });
+    const q4g_stream_t s = p_->native(l);
+    int                h = -1;
+    q4g_event_t        ev_obj = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(p_->mu);
+        std::vector<int> &          idle = p_->ev_idle[(size_t) l.dev];
+        if (!idle.empty()) {
+            h = idle.back();
+            idle.pop_back();
+            ev_obj = p_->evs[(size_t) h].e;
+        }
     }
-    const q4g_error_t e = Q4G(EventRecord)(p_->evs[(size_t) h].e, s);
+    if (h < 0) {
+        Q4G_CTX(Q4G(EventCreateWithFlags)(&ev_obj, Q4G(EventDisableTiming)));
+        std::lock_guard<std::mutex> lk(p_->mu);
+        h = (int) p_->evs.size();
+        p_->evs.push_back(impl::ev_entry{ ev_obj, l.dev, false });
+    }
+    const q4g_error_t e = Q4G(EventRecord)(ev_obj, s);
     if (e != Q4G(Success)) {
-        idle.push_back(h);
+        std::lock_guard<std::mutex> lk(p_->mu);
+        p_->ev_idle[(size_t) l.dev].push_back(h);
         Q4G_CTX(e);
     }
-    p_->evs[(size_t) h].live = true;
+    {
+        std::lock_guard<std::mutex> lk(p_->mu);
+        p_->evs[(size_t) h].live = true;
+    }
     return h;
 }
 
 void q4g_ops_base::event_wait(const q4_launch & l, int ev) {
     const q4g_stream_t s = p_->native(l);
-    Q4G_CTX(Q4G(StreamWaitEvent)(s, p_->event(ev).e, 0));
+    q4g_event_t        ev_obj = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(p_->mu);
+        ev_obj = p_->event(ev).e;
+    }
+    Q4G_CTX(Q4G(StreamWaitEvent)(s, ev_obj, 0));
 }
 
 bool q4g_ops_base::event_done(int ev) {
-    const q4g_error_t e = Q4G(EventQuery)(p_->event(ev).e);
+    q4g_event_t ev_obj = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(p_->mu);
+        ev_obj = p_->event(ev).e;
+    }
+    const q4g_error_t e = Q4G(EventQuery)(ev_obj);
     if (e == Q4G(Success)) {
         return true;
     }
@@ -488,6 +522,7 @@ bool q4g_ops_base::event_done(int ev) {
 }
 
 void q4g_ops_base::event_free(int ev) {
+    std::lock_guard<std::mutex> lk(p_->mu);
     if (ev < 0 || ev >= (int) p_->evs.size() || !p_->evs[(size_t) ev].live) {
         return;
     }
@@ -512,7 +547,8 @@ int q4g_ops_base::graph_end(const q4_launch & l) {
     const q4g_error_t e = q4g_graph_instantiate(&x, g);
     (void) Q4G(GraphDestroy)(g);
     Q4G_CTX(e);
-    int h;
+    std::lock_guard<std::mutex> lk(p_->mu);
+    int                         h;
     if (!p_->graph_idle.empty()) {
         h = p_->graph_idle.back();
         p_->graph_idle.pop_back();
@@ -526,17 +562,27 @@ int q4g_ops_base::graph_end(const q4_launch & l) {
 
 void q4g_ops_base::graph_launch(const q4_launch & l, int graph) {
     const q4g_stream_t s = p_->native(l);
-    Q4G_CTX(Q4G(GraphLaunch)(p_->graph(graph).x, s));
+    q4g_graph_exec_t   x = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(p_->mu);
+        x = p_->graph(graph).x;
+    }
+    Q4G_CTX(Q4G(GraphLaunch)(x, s));
 }
 
 void q4g_ops_base::graph_free(int graph) {
-    if (graph < 0 || graph >= (int) p_->graphs.size() || !p_->graphs[(size_t) graph].live) {
-        return;
+    q4g_graph_exec_t x = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(p_->mu);
+        if (graph < 0 || graph >= (int) p_->graphs.size() || !p_->graphs[(size_t) graph].live) {
+            return;
+        }
+        impl::graph_entry & g = p_->graphs[(size_t) graph];
+        x                     = g.x;
+        g                     = impl::graph_entry{};
+        p_->graph_idle.push_back(graph);
     }
-    impl::graph_entry & g = p_->graphs[(size_t) graph];
-    (void) Q4G(GraphExecDestroy)(g.x);
-    g = impl::graph_entry{};
-    p_->graph_idle.push_back(graph);
+    (void) Q4G(GraphExecDestroy)(x);
 }
 
 void * q4g_ops_base::stream(const q4_launch & l) const {
@@ -555,7 +601,8 @@ int q4g_ops_base::runtime_id(int dev) const {
 }
 
 int q4g_ops_base::live_events() const {
-    int n = 0;
+    std::lock_guard<std::mutex> lk(p_->mu);
+    int                         n = 0;
     for (const impl::ev_entry & e : p_->evs) {
         n += e.live ? 1 : 0;
     }
@@ -563,7 +610,8 @@ int q4g_ops_base::live_events() const {
 }
 
 int q4g_ops_base::live_graphs() const {
-    int n = 0;
+    std::lock_guard<std::mutex> lk(p_->mu);
+    int                         n = 0;
     for (const impl::graph_entry & g : p_->graphs) {
         n += g.live ? 1 : 0;
     }

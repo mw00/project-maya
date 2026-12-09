@@ -1,55 +1,170 @@
 // Project Maya - qwen4moe
 //
-// q4s_xmx.cpp - Intel Xe2 (bmg_g21) AOT XMX GEMM launchers (sycl/q4s_xmx.h). Compiled with -DQ4_SYCL_XMX=1 and
-// -fsycl-targets=intel_gpu_bmg_g21 when Q4_SYCL_TARGETS includes intel_gpu_bmg_g21; stubs otherwise.
+// q4s_xmx.cpp - Multi-Arc Intel XMX prompt GEMM & attention dispatcher (sycl/q4s_xmx.h):
+//   - Xe2+ (Battlemage B580/B570/B60, Lunar Lake, PVC, etc.): SG=16 joint_matrix<8, 16, 16> AOT kernels
+//     compiled when Q4_SYCL_TARGETS includes an Xe2+ target (-DQ4_SYCL_XMX=1).
+//   - Xe1 (Alchemist A770/A750/A580/A380): SG=8 joint_matrix<8, 8, 16> AOT kernels in q4s_xmx_xe1.cpp.
+//   - Shared SG=16 F16 prep & MoE slab dequant kernels in q4s_xmx_prep.cpp (compiled for all Q4_SYCL_TARGETS).
 
 #include "q4s_xmx.h"
 
 #include <algorithm>
 #include <string>
 
-#if defined(Q4_SYCL_XMX) && Q4_SYCL_SG == 16
+void q4s_gemm(sycl::queue & q, const q4a_mm & a);
 
+#if (defined(Q4_SYCL_HAS_XMX) || defined(Q4_SYCL_XMX)) && Q4_SYCL_SG == 16
+
+#    if defined(Q4_SYCL_XMX)
 template <int NT, uint32_t TYPE> class q4s_k_xmx_gemm;
 template <int NT, uint32_t TYPE> class q4s_k_xmx_pf;
-template <bool SPLIT> class q4s_k_tc_x16;
-template <uint32_t TYPE, bool SPLIT> class q4s_k_tc_w16;
 template <bool FP22> class q4s_k_xmx_hgemm;
-template <uint32_t TYPE> class q4s_k_xmx_pf_tc;
-template <int NT> class q4s_k_tc_hcmix;
+class q4s_k_xmx_hcmix4;
+class q4s_k_xmx_pf_hgemm;
 template <bool Q_SPLIT> class q4s_k_xmx_attn_pf;
+#    endif
 
 namespace {
 
-constexpr size_t q4s_align256(size_t n) { return (n + 255u) & ~(size_t) 255u; }
+constexpr size_t  q4s_align256(size_t n) { return (n + 255u) & ~(size_t) 255u; }
+constexpr int32_t q4s_pad32(int32_t n) { return (n + 31) & ~31; }
+constexpr int32_t q4s_tc_slab_rows = 4096;
+
+size_t q4s_tc_f16_budget(size_t l2_bytes) {
+    // Derive dense TC weight slab budget from device cache size (fallback: 8 MiB F16 / 4 MiB FP22).
+    // Half of L2 rounded down to a 4 MiB multiple yields exact 8 MiB on 16-22 MiB L2 (Arc A770 / B580's 18 MiB),
+    // scales up to 12-32 MiB on larger L2s (B60 / PVC / Xe3), and scales down to 2-4 MiB on small caches.
+    if (l2_bytes == 0u) {
+        return (size_t) 8u << 20;
+    }
+    const size_t half = l2_bytes / 2u;
+    size_t       f16_b;
+    if (half >= ((size_t) 8u << 20)) {
+        f16_b = half & ~(((size_t) 4u << 20) - 1u);
+    } else if (half >= ((size_t) 2u << 20)) {
+        f16_b = half & ~(((size_t) 1u << 20) - 1u);
+    } else {
+        f16_b = (size_t) 2u << 20;
+    }
+    if (f16_b > ((size_t) 32u << 20)) {
+        f16_b = (size_t) 32u << 20;
+    }
+    return f16_b;
+}
+
+int32_t q4s_tc_slab_for(int32_t n_out, int32_t ldk, bool fp22, size_t l2_bytes = 0, size_t budget_scale = 1u) {
+    const size_t  f16_b    = q4s_tc_f16_budget(l2_bytes);
+    const size_t  base     = fp22 ? (f16_b / 2u) : f16_b;
+    const size_t  budget   = budget_scale > 1u ? base / budget_scale : base;
+    const size_t  rows     = budget / ((size_t) ldk * sizeof(uint16_t));
+    int32_t       slab     = (int32_t) (rows & ~(size_t) 127u);
+    if (slab < 256) {
+        slab = 256;
+    }
+    const int32_t max_rows = f16_b > ((size_t) 8u << 20) ? 8192 : q4s_tc_slab_rows;
+    if (slab > max_rows) {
+        slab = max_rows;
+    }
+    return std::min<int32_t>(n_out, slab);
+}
+
+size_t q4s_pf_slab_budget(const sycl::queue & q, size_t l2_bytes = 0) {
+    try {
+        const uint64_t vram = q.get_device().get_info<sycl::info::device::global_mem_size>();
+        if (vram >= ((uint64_t) 20u << 30) && l2_bytes >= ((size_t) 32u << 20)) {
+            return std::min<size_t>((size_t) 128u << 20, l2_bytes * 4u);
+        }
+        if (vram >= (uint64_t) 10u << 30) {
+            return (size_t) 64u << 20;
+        }
+        if (vram >= (uint64_t) 7u << 30) {
+            return (size_t) 32u << 20;
+        }
+        return (size_t) 16u << 20;
+    } catch (const sycl::exception &) {
+        return (size_t) 32u << 20;
+    }
+}
+
+bool q4s_hcmix4_ok(const q4a_hc_mix & a) {
+    const int32_t ldk = (a.w_up.n_in + 63) & ~63;
+    return a.hc == 4 && a.n_embd > 0 && (a.n_embd % 8) == 0 &&
+           (size_t) a.hc * (size_t) a.n_embd * (size_t) ldk * sizeof(uint16_t) <= (16u << 20);
+}
+
+int32_t q4s_pf_exp_cap(const q4a_mm & a, int32_t n_exp_hint) {
+    int32_t cap = std::min<int32_t>(std::max<int32_t>(1, a.n_tiles), std::max<int32_t>(1, a.T));
+    if (n_exp_hint > 0 && n_exp_hint < cap) {
+        cap = n_exp_hint;
+    }
+    return std::max<int32_t>(1, cap);
+}
+
+int32_t q4s_pf_slab_e_for(int32_t exp_cap, int32_t nr_pad, int32_t ldk, size_t w_budget, int32_t se_max = 32) {
+    const size_t per_exp = (size_t) nr_pad * (size_t) ldk * sizeof(uint16_t) + (size_t) nr_pad * sizeof(float) + 512u;
+    int32_t      se      = per_exp > 0 ? (int32_t) (w_budget / per_exp) : 1;
+    if (se < 1) {
+        se = 1;
+    }
+    if (se > exp_cap) {
+        se = exp_cap;
+    }
+    if (se > se_max) {
+        se = se_max;
+    }
+    return se;
+}
+
+size_t q4s_pf_bytes_for(const q4a_mm & a, int32_t se, int32_t n_exp_hint) {
+    const int32_t exp_cap = q4s_pf_exp_cap(a, n_exp_hint);
+    const int32_t ldk     = (a.w.n_in + 63) & ~63;
+    const int32_t t_pad   = (a.T + 63) & ~63;
+    const int32_t nr_pad  = q4s_pad32(a.w.n_out);
+    const int32_t n_slabs = (exp_cap + se - 1) / se;
+    const size_t  xb      = q4s_align256((size_t) t_pad * (size_t) ldk * sizeof(uint16_t));
+    const size_t  csb     = q4s_align256((size_t) t_pad * sizeof(float));
+    const size_t  wb      = q4s_align256((size_t) se * (size_t) nr_pad * (size_t) ldk * sizeof(uint16_t));
+    const size_t  wrb     = q4s_align256((size_t) se * (size_t) nr_pad * sizeof(float));
+    const size_t  mb      = q4s_align256(((size_t) std::max<int32_t>(1, a.n_tiles) * 2u + 4u * (size_t) n_slabs) *
+                                         sizeof(int32_t));
+    return xb + csb + wb + wrb + mb;
+}
+
+inline q4a_mm hc_mix_gemm_args(const q4a_hc_mix & a, float * gate) {
+    q4a_mm gm{};
+    gm.w     = a.w_up;
+    gm.x     = a.lo;
+    gm.ldx   = a.ldl;
+    gm.y     = gate;
+    gm.ldy   = a.hc * a.n_embd;
+    gm.T     = a.T;
+    gm.epi   = q4_epi_scale;
+    gm.alpha = a.w_up.scale;
+    return gm;
+}
+
+#    if defined(Q4_SYCL_XMX)
 
 constexpr size_t q4s_xmx_lds = (size_t) 64 * Q4_SYCL_XMX_WS * sizeof(uint16_t) +
                                (size_t) Q4_SYCL_XMX_RK * Q4_SYCL_XMX_XS * sizeof(uint16_t) +
                                (size_t) 2 * 64 * sizeof(float) + (size_t) 16 * 128 * sizeof(float) + 128;
 
-constexpr size_t q4s_hgemm_lds_f16 = 2u * ((size_t) Q4_SYCL_TC_BM * Q4_SYCL_TC_STRA * sizeof(uint16_t) +
-                                           (size_t) Q4_SYCL_TC_BK * Q4_SYCL_TC_STRB * sizeof(uint16_t)) +
-                                     128;
-
-constexpr size_t q4s_hgemm_lds_fp22 = q4s_hgemm_lds_f16;
-
-constexpr size_t q4s_pf_tc_lds = 2u * ((size_t) Q4_SYCL_PF_BM * Q4_SYCL_PF_STR * sizeof(uint16_t) +
-                                       (size_t) Q4_SYCL_PF_BK * Q4_SYCL_PF_STR * sizeof(uint16_t)) +
-                                 (size_t) (2 * Q4_SYCL_PF_BM + Q4_SYCL_PF_BN) * sizeof(float) +
-                                 (size_t) Q4_SYCL_PF_BN * sizeof(int32_t) + 256;
+constexpr size_t q4s_hgemm_lds_f16  = (size_t) 16 * 128 * sizeof(float) + 128u;
+constexpr size_t q4s_hgemm_lds_fp22 = (size_t) 32 * 128 * sizeof(float) + 128u;
+constexpr size_t q4s_hcmix4_lds     = (size_t) 16 * 512 * sizeof(float) + 128u;
+constexpr size_t q4s_pf_hgemm_lds   = (size_t) 8 * 128 * sizeof(float) + 128u;
+constexpr int    q4s_pf_hgemm_nt    = 128;
 
 template <bool Q_SPLIT> constexpr size_t q4s_attn_pf_lds() {
-    constexpr size_t kv_halfs  = (size_t) Q4_SYCL_APF_HD * Q4_SYCL_APF_KSTR;
+    constexpr size_t kv_halfs  = (size_t) Q4_SYCL_APF_BK * Q4_SYCL_APF_QSTR;
     constexpr size_t q_halfs   = (Q_SPLIT ? 2u : 1u) * (size_t) Q4_SYCL_APF_BM * Q4_SYCL_APF_QSTR;
-    constexpr size_t p_halfs   = 2u * (size_t) Q4_SYCL_APF_BM * Q4_SYCL_APF_PSTR;
+    constexpr size_t p_halfs   = (Q_SPLIT ? 2u : 1u) * (size_t) Q4_SYCL_APF_BM * Q4_SYCL_APF_PSTR;
     constexpr size_t wb_floats = (Q_SPLIT ? 2u : 1u) * 16u * 128u;
     return (kv_halfs + q_halfs + p_halfs) * sizeof(uint16_t) +
            (wb_floats + 3u * Q4_SYCL_APF_BM) * sizeof(float) +
-           (size_t) (Q4_SYCL_APF_BK * 3 + Q4_SYCL_APF_BQ * 3 + Q4_SYCL_APF_BQ + 4) * sizeof(int32_t) +
-           (size_t) (2 * Q4_SYCL_APF_BK) * sizeof(void *) + 256u;
+           (size_t) (Q4_SYCL_APF_BK * 3 + Q4_SYCL_APF_BQ * 3 + Q4_SYCL_APF_BQ * 3 + 4) * sizeof(int32_t) +
+           (size_t) (2 * Q4_SYCL_APF_BK + Q4_SYCL_APF_BQ) * sizeof(void *) + Q4_SYCL_APF_BK + 512u;
 }
-
-constexpr int32_t q4s_tc_slab_rows = 4096;
 
 template <int NT, uint32_t TYPE> void q4s_xmx_gemm_legacy(sycl::queue & q, const q4a_mm & a) {
     q.submit([&](sycl::handler & h) {
@@ -73,43 +188,11 @@ template <int NT, uint32_t TYPE> void q4s_xmx_pf_legacy(sycl::queue & q, const q
     });
 }
 
-template <bool SPLIT> void launch_x_to_f16(sycl::queue & q, const q4a_tc_x & a) {
-    q.submit([&](sycl::handler & h) {
-        q4s_lds_acc lds(q4s_lds_size(256), h);
-        h.parallel_for<q4s_k_tc_x16<SPLIT>>(q4s_range((size_t) a.T, 1, 1, Q4_TC_NT),
-                                            [=](sycl::nd_item<3> ndi) Q4S_KERNEL(Q4_TC_NT) {
-                                                q4k_tc_x_to_f16<Q4_TC_NT, SPLIT>(q4_item(ndi), q4s_lds_ptr(lds), a);
-                                            });
-    });
-}
-
-template <uint32_t TYPE, bool SPLIT> void launch_w_to_f16_t(sycl::queue & q, const q4a_tc_w & a) {
-    q.submit([&](sycl::handler & h) {
-        q4s_lds_acc lds(q4s_lds_size(256), h);
-        h.parallel_for<q4s_k_tc_w16<TYPE, SPLIT>>(q4s_range((size_t) a.n_rows, 1, 1, Q4_TC_NT),
-                                                  [=](sycl::nd_item<3> ndi) Q4S_KERNEL(Q4_TC_NT) {
-                                                      q4k_tc_w_to_f16<Q4_TC_NT, TYPE, SPLIT>(q4_item(ndi),
-                                                                                             q4s_lds_ptr(lds), a);
-                                                  });
-    });
-}
-
-template <bool SPLIT> void launch_w_to_f16(sycl::queue & q, const q4a_tc_w & a) {
-    switch (a.w.type) {
-#    define Q4_CASE(T)                            \
-        case q4::T_##T:                           \
-            launch_w_to_f16_t<q4::T_##T, SPLIT>(q, a); \
-            break;
-        Q4_WTYPES(Q4_CASE)
-#    undef Q4_CASE
-        default: throw q4::error("q4s_xmx: no w_to_f16 decoder for type " + std::to_string(a.w.type));
-    }
-}
-
 template <bool FP22> void launch_hgemm(sycl::queue & q, const q4s_xmx::tc_gemm_args & a) {
     constexpr size_t lds_bytes = FP22 ? q4s_hgemm_lds_fp22 : q4s_hgemm_lds_f16;
+    constexpr int    bn        = FP22 ? Q4_SYCL_TC_FP22_BN : Q4_SYCL_TC_BN;
     const size_t     gx        = (size_t) ((a.n_rows + Q4_SYCL_TC_BM - 1) / Q4_SYCL_TC_BM);
-    const size_t     gy        = (size_t) ((a.mm.T + Q4_SYCL_TC_BN - 1) / Q4_SYCL_TC_BN);
+    const size_t     gy        = (size_t) ((a.mm.T + bn - 1) / bn);
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc lds(q4s_lds_size(lds_bytes), h);
         h.parallel_for<q4s_k_xmx_hgemm<FP22>>(q4s_range(gx, gy, 1, Q4_TC_NT),
@@ -119,89 +202,162 @@ template <bool FP22> void launch_hgemm(sycl::queue & q, const q4s_xmx::tc_gemm_a
     });
 }
 
-template <uint32_t TYPE> void launch_pf_tc_t(sycl::queue & q, const q4a_pf_tc & a) {
+void launch_hcmix4(sycl::queue & q, const q4s_xmx::tc_hcmix_args & a) {
+    const size_t gx = (size_t) ((a.n_embd + 31) / 32);
+    const size_t gy = (size_t) ((a.T + 127) / 128);
+    q.submit([&](sycl::handler & h) {
+        q4s_lds_acc lds(q4s_lds_size(q4s_hcmix4_lds), h);
+        h.parallel_for<q4s_k_xmx_hcmix4>(q4s_range(gx, gy, 1, Q4_TC_NT),
+                                         [=](sycl::nd_item<3> ndi) Q4S_KERNEL(Q4_TC_NT) {
+                                             q4s_xmx::xmx_hcmix4_body(q4_item(ndi), q4s_lds_ptr(lds), a);
+                                         });
+    });
+}
+
+void launch_pf_hgemm(sycl::queue & q, const q4s_xmx::pf_hgemm_args & a, int32_t gy) {
     const size_t gx = (size_t) ((a.mm.w.n_out + Q4_SYCL_PF_BM - 1) / Q4_SYCL_PF_BM);
     q.submit([&](sycl::handler & h) {
-        q4s_lds_acc lds(q4s_lds_size(q4s_pf_tc_lds), h);
-        h.parallel_for<q4s_k_xmx_pf_tc<TYPE>>(q4s_range(gx, (size_t) a.mm.n_tiles, 1, Q4_TC_NT),
-                                              [=](sycl::nd_item<3> ndi) Q4S_KERNEL(Q4_TC_NT) {
-                                                  q4s_xmx::xmx_pf_tc_body<TYPE>(q4_item(ndi), q4s_lds_ptr(lds), a);
-                                              });
+        q4s_lds_acc lds(q4s_lds_size(q4s_pf_hgemm_lds), h);
+        h.parallel_for<q4s_k_xmx_pf_hgemm>(q4s_range(gx, (size_t) gy, 1, q4s_pf_hgemm_nt),
+                                           [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4s_pf_hgemm_nt) {
+                                               q4s_xmx::xmx_pf_hgemm_body(q4_item(ndi), q4s_lds_ptr(lds), a);
+                                           });
     });
 }
 
-template <int NT> void launch_hcmix_gate(sycl::queue & q, const q4a_tc_hcmix & a) {
-    const size_t gx = (size_t) (((int64_t) a.ts * a.n_embd + NT - 1) / NT);
+template <bool Q_SPLIT> void launch_attn_pf(sycl::queue & q, const q4a_attn & a) {
+    const size_t n_qblk = (size_t) ((a.seq.T_cap + Q4_SYCL_APF_BQ - 1) / Q4_SYCL_APF_BQ);
     q.submit([&](sycl::handler & h) {
-        q4s_lds_acc lds(q4s_lds_size(0), h);
-        h.parallel_for<q4s_k_tc_hcmix<NT>>(q4s_range(gx, 1, 1, (size_t) NT), [=](sycl::nd_item<3> ndi) Q4S_KERNEL(NT) {
-            q4k_tc_hc_mix_gate<NT>(q4_item(ndi), q4s_lds_ptr(lds), a);
-        });
+        q4s_lds_acc lds(q4s_lds_size(q4s_attn_pf_lds<Q_SPLIT>()), h);
+        h.parallel_for<q4s_k_xmx_attn_pf<Q_SPLIT>>(
+            q4s_range(n_qblk, (size_t) a.kv.nkv, 1, Q4_SYCL_APF_NT),
+            [=](sycl::nd_item<3> ndi) Q4S_KERNEL(Q4_SYCL_APF_NT) {
+                q4s_xmx::xmx_attn_pf_body<Q_SPLIT>(q4_item(ndi), q4s_lds_ptr(lds), a);
+            });
     });
 }
 
-// w_up [hc * n_embd, n_rank] . lo[T, n_rank] -> gate[T, hc * n_embd], scaled by w_up.scale (the mixer's gate rows)
-inline q4a_mm hc_mix_gemm_args(const q4a_hc_mix & a, float * gate) {
-    q4a_mm gm{};
-    gm.w     = a.w_up;
-    gm.x     = a.lo;
-    gm.ldx   = a.ldl;
-    gm.y     = gate;  // nullptr in the size query: q4a_check_gemm is not reached
-    gm.ldy   = a.hc * a.n_embd;
-    gm.T     = a.T;
-    gm.epi   = q4_epi_scale;
-    gm.alpha = a.w_up.scale;
-    return gm;
-}
-
-}  // namespace
-
-bool q4s_xmx_ready(sycl::queue & q) {
-#    if defined(SYCL_EXT_ONEAPI_DEVICE_ARCHITECTURE)
+// Dynamic Xe2+ XMX detection: matches the runtime GPU architecture against the Xe2+ AOT targets compiled into this
+// translation unit (Battlemage B580/B570/Pro B60 = bmg_g21, Lunar Lake = lnl_m, PVC = pvc, plus any newer Xe2/Xe3
+// target included in Q4_SYCL_TARGETS). Excludes Xe1 Alchemist (handled by q4s_xmx_xe1_ready) and non-XMX GPUs/CPUs.
+bool q4s_xmx_xe2_ready(sycl::queue & q) {
+#        if defined(SYCL_EXT_ONEAPI_DEVICE_ARCHITECTURE)
     namespace ex = sycl::ext::oneapi::experimental;
     try {
-        const sycl::device d = q.get_device();
-        if (d.get_info<ex::info::device::architecture>() != ex::architecture::intel_gpu_bmg_g21) {
+        sycl::device d = q.get_device();
+        if (!d.is_gpu()) {
             return false;
         }
-        return sycl::is_compatible<q4s_k_xmx_hgemm<false>>(d);
+        const ex::architecture a = d.get_info<ex::info::device::architecture>();
+        switch (a) {
+            case ex::architecture::intel_gpu_bmg_g21:
+#            if !defined(Q4_SYCL_XMX_EXPLICIT_ARCHS) || defined(Q4_SYCL_XMX_BMG_G21)
+                return true;
+#            else
+                return false;
+#            endif
+            case ex::architecture::intel_gpu_lnl_m:
+#            if !defined(Q4_SYCL_XMX_EXPLICIT_ARCHS) || defined(Q4_SYCL_XMX_LNL_M)
+                return true;
+#            else
+                return false;
+#            endif
+            case ex::architecture::intel_gpu_pvc:
+#            if !defined(Q4_SYCL_XMX_EXPLICIT_ARCHS) || defined(Q4_SYCL_XMX_PVC)
+                return true;
+#            else
+                return false;
+#            endif
+            case ex::architecture::intel_gpu_bdw:
+            case ex::architecture::intel_gpu_skl:
+            case ex::architecture::intel_gpu_kbl:
+            case ex::architecture::intel_gpu_cfl:
+            case ex::architecture::intel_gpu_apl:
+            case ex::architecture::intel_gpu_glk:
+            case ex::architecture::intel_gpu_whl:
+            case ex::architecture::intel_gpu_aml:
+            case ex::architecture::intel_gpu_cml:
+            case ex::architecture::intel_gpu_icllp:
+            case ex::architecture::intel_gpu_ehl:
+            case ex::architecture::intel_gpu_acm_g10:
+            case ex::architecture::intel_gpu_acm_g11:
+            case ex::architecture::intel_gpu_acm_g12:
+            case ex::architecture::intel_gpu_mtl_u:
+            case ex::architecture::intel_gpu_mtl_h:
+            case ex::architecture::intel_gpu_dg1:
+            case ex::architecture::intel_gpu_tgllp:
+            case ex::architecture::intel_gpu_rkl:
+            case ex::architecture::intel_gpu_adl_s:
+            case ex::architecture::intel_gpu_adl_p:
+            case ex::architecture::intel_gpu_adl_n:
+            case ex::architecture::x86_64:
+            case ex::architecture::intel_cpu_spr:
+            case ex::architecture::intel_cpu_gnr:
+            case ex::architecture::unknown: return false;
+            default:
+#            if !defined(Q4_SYCL_XMX_EXPLICIT_ARCHS) || defined(Q4_SYCL_XMX_XE2_OTHER)
+                return d.ext_oneapi_architecture_is(ex::arch_category::intel_gpu) &&
+                       (uint64_t) a >= (uint64_t) ex::architecture::intel_gpu_bmg_g21;
+#            else
+                return false;
+#            endif
+        }
     } catch (const sycl::exception &) {
         return false;
     }
-#    else
+#        else
     (void) q;
     return false;
-#    endif
+#        endif
 }
 
-size_t q4s_xmx_gemm_tc_bytes(const q4a_mm & a, bool fp22) {
-    const size_t ldk   = (size_t) ((a.w.n_in + 63) & ~63);
-    const size_t slab  = (size_t) std::min<int32_t>(a.w.n_out, q4s_tc_slab_rows);
-    const size_t mult  = fp22 ? 2u : 1u;
-    const size_t xb    = q4s_align256((size_t) a.T * ldk * sizeof(uint16_t));
-    const size_t csb   = q4s_align256((size_t) a.T * sizeof(float));
-    const size_t wb    = q4s_align256(slab * ldk * sizeof(uint16_t));
-    const size_t wrb   = q4s_align256(slab * sizeof(float));
+#    else
+
+bool q4s_xmx_xe2_ready(sycl::queue &) { return false; }
+
+#    endif
+
+}  // namespace
+
+bool q4s_xmx_ready(sycl::queue & q) { return q4s_xmx_xe2_ready(q) || q4s_xmx_xe1_ready(q); }
+
+size_t q4s_xmx_gemm_tc_bytes(const q4a_mm & a, bool fp22, size_t l2_bytes) {
+    const int32_t ldk      = (a.w.n_in + 63) & ~63;
+    const int32_t t_pad    = q4s_pad32(a.T);
+    const int32_t slab     = q4s_tc_slab_for(a.w.n_out, ldk, fp22, l2_bytes);
+    const int32_t slab_pad = q4s_pad32(slab);
+    const size_t  mult     = fp22 ? 2u : 1u;
+    const size_t  xb       = q4s_align256((size_t) t_pad * (size_t) ldk * sizeof(uint16_t));
+    const size_t  csb      = q4s_align256((size_t) t_pad * sizeof(float));
+    const size_t  wb       = q4s_align256((size_t) slab_pad * (size_t) ldk * sizeof(uint16_t));
+    const size_t  wrb      = q4s_align256((size_t) slab_pad * sizeof(float));
     return mult * xb + csb + mult * wb + wrb;
 }
 
-void q4s_xmx_gemm_tc(sycl::queue & q, const q4a_mm & a, void * scratch, size_t scratch_bytes, bool fp22, bool reuse_x) {
+void q4s_xmx_gemm_tc(sycl::queue & q, const q4a_mm & a, void * scratch, size_t scratch_bytes, bool fp22, bool reuse_x,
+                     size_t l2_bytes) {
     q4a_check_gemm(a, "gemm_tc");
     if (a.w.n_out == 0 || a.T <= 0) {
         return;
     }
-    const size_t need = q4s_xmx_gemm_tc_bytes(a, fp22);
+    const bool   xe2  = q4s_xmx_xe2_ready(q);
+    const size_t need = q4s_xmx_gemm_tc_bytes(a, fp22, l2_bytes);
     if (scratch == nullptr || scratch_bytes < need) {
-        q4s_xmx_gemm(q, a);
+        if (xe2) {
+            q4s_xmx_gemm(q, a);
+        } else {
+            q4s_gemm(q, a);
+        }
         return;
     }
-    const int32_t ldk  = (a.w.n_in + 63) & ~63;
-    const int32_t slab = std::min<int32_t>(a.w.n_out, q4s_tc_slab_rows);
-    const size_t  xb   = q4s_align256((size_t) a.T * (size_t) ldk * sizeof(uint16_t));
-    const size_t  csb  = q4s_align256((size_t) a.T * sizeof(float));
-    const size_t  wb   = q4s_align256((size_t) slab * (size_t) ldk * sizeof(uint16_t));
+    const int32_t ldk      = (a.w.n_in + 63) & ~63;
+    const int32_t t_pad    = q4s_pad32(a.T);
+    const int32_t slab     = q4s_tc_slab_for(a.w.n_out, ldk, fp22, l2_bytes);
+    const int32_t slab_pad = q4s_pad32(slab);
+    const size_t  xb       = q4s_align256((size_t) t_pad * (size_t) ldk * sizeof(uint16_t));
+    const size_t  csb      = q4s_align256((size_t) t_pad * sizeof(float));
+    const size_t  wb       = q4s_align256((size_t) slab_pad * (size_t) ldk * sizeof(uint16_t));
 
-    // x16 / x16_lo / inv_cs precede w16 so mm_multi can reuse X across projections with different n_out
     uint8_t *  p      = static_cast<uint8_t *>(scratch);
     uint16_t * x16    = reinterpret_cast<uint16_t *>(p); p += xb;
     uint16_t * x16_lo = fp22 ? reinterpret_cast<uint16_t *>(p) : nullptr; if (fp22) p += xb;
@@ -220,17 +376,14 @@ void q4s_xmx_gemm_tc(sycl::queue & q, const q4a_mm & a, void * scratch, size_t s
         xa.x16    = x16;
         xa.x16_lo = x16_lo;
         xa.inv_cs = inv_cs;
-        if (fp22) {
-            launch_x_to_f16<true>(q, xa);
-        } else {
-            launch_x_to_f16<false>(q, xa);
-        }
+        q4s_prep_x_to_f16(q, xa, t_pad, fp22);
     }
 
     const int32_t is_f8 = (a.w.type == q4::T_F8_E4M3) ? 1 : 0;
     for (int32_t r0 = 0; r0 < a.w.n_out; r0 += slab) {
-        const int32_t nr = std::min<int32_t>(slab, a.w.n_out - r0);
-        q4a_tc_w wa{};
+        const int32_t nr     = std::min<int32_t>(slab, a.w.n_out - r0);
+        const int32_t nr_pad = q4s_pad32(nr);
+        q4a_tc_w      wa{};
         wa.w       = a.w;
         wa.row_off = r0;
         wa.n_rows  = nr;
@@ -238,11 +391,7 @@ void q4s_xmx_gemm_tc(sycl::queue & q, const q4a_mm & a, void * scratch, size_t s
         wa.w16     = w16;
         wa.w16_lo  = w16_lo;
         wa.inv_wr  = inv_wr;
-        if (fp22) {
-            launch_w_to_f16<true>(q, wa);
-        } else {
-            launch_w_to_f16<false>(q, wa);
-        }
+        q4s_prep_w_to_f16(q, wa, nr_pad, fp22);
 
         q4s_xmx::tc_gemm_args ga{};
         ga.mm      = a;
@@ -254,86 +403,235 @@ void q4s_xmx_gemm_tc(sycl::queue & q, const q4a_mm & a, void * scratch, size_t s
         ga.inv_cs  = inv_cs;
         ga.row_off = r0;
         ga.n_rows  = nr;
+        ga.nr_pad  = nr_pad;
+        ga.t_pad   = t_pad;
         ga.ldk     = ldk;
         ga.is_f8   = is_f8;
-        if (fp22) {
-            launch_hgemm<true>(q, ga);
+        if (xe2) {
+#    if defined(Q4_SYCL_XMX)
+            if (fp22) {
+                launch_hgemm<true>(q, ga);
+            } else {
+                launch_hgemm<false>(q, ga);
+            }
+#    endif
         } else {
-            launch_hgemm<false>(q, ga);
+            q4s_xe1_hgemm(q, ga, fp22);
         }
     }
 }
 
-size_t q4s_xmx_pf_tc_bytes(const q4a_mm & a) {
-    const size_t ldk = (size_t) ((a.w.n_in + 63) & ~63);
-    return q4s_align256((size_t) a.T * ldk * sizeof(uint16_t)) + q4s_align256((size_t) a.T * sizeof(float));
+size_t q4s_xmx_pf_tc_bytes(const q4a_mm & a, int32_t n_exp_hint, size_t l2_bytes) {
+    const int32_t exp_cap  = q4s_pf_exp_cap(a, n_exp_hint);
+    const int32_t ldk      = (a.w.n_in + 63) & ~63;
+    const int32_t nr_pad   = q4s_pad32(a.w.n_out);
+    const size_t  w_budget = l2_bytes >= ((size_t) 32u << 20) ? std::min<size_t>((size_t) 128u << 20, l2_bytes * 4u)
+                                                              : ((size_t) 64u << 20);
+    const int32_t se_max   = w_budget > ((size_t) 64u << 20) ? 64 : 32;
+    const int32_t se       = q4s_pf_slab_e_for(exp_cap, nr_pad, ldk, w_budget, se_max);
+    return q4s_pf_bytes_for(a, se, n_exp_hint);
 }
 
-void q4s_xmx_pf_tc(sycl::queue & q, const q4a_mm & a, void * scratch, size_t scratch_bytes) {
+size_t q4s_xmx_pf_tc_min_bytes(const q4a_mm & a, int32_t n_exp_hint) { return q4s_pf_bytes_for(a, 1, n_exp_hint); }
+
+void q4s_xmx_pf_tc(sycl::queue & q, const q4a_mm & a, void * scratch, size_t scratch_bytes, bool reuse_x,
+                   int32_t n_exp_hint, size_t l2_bytes) {
     q4a_check_pf_gemm(a, "gemm_pf_tc");
     if (a.w.n_out == 0 || a.T <= 0 || a.n_tiles <= 0) {
         return;
     }
-    const size_t need = q4s_xmx_pf_tc_bytes(a);
-    if (scratch == nullptr || scratch_bytes < need) {
-        q4s_xmx_pf_gemm(q, a);
+    const bool    xe2     = q4s_xmx_xe2_ready(q);
+    const int32_t exp_cap = q4s_pf_exp_cap(a, n_exp_hint);
+    const int32_t ldk     = (a.w.n_in + 63) & ~63;
+    const int32_t t_pad   = (a.T + 63) & ~63;
+    const int32_t nr_pad  = q4s_pad32(a.w.n_out);
+    const size_t  xb      = q4s_align256((size_t) t_pad * (size_t) ldk * sizeof(uint16_t));
+    const size_t  csb     = q4s_align256((size_t) t_pad * sizeof(float));
+    const size_t  min_b   = q4s_pf_bytes_for(a, 1, n_exp_hint);
+    if (scratch == nullptr || scratch_bytes < min_b) {
+        if (xe2) {
+            q4s_xmx_pf_gemm(q, a);
+        } else {
+            q4s_gemm(q, a);
+        }
         return;
     }
-    const int32_t ldk = (a.w.n_in + 63) & ~63;
-    const size_t  xb  = q4s_align256((size_t) a.T * (size_t) ldk * sizeof(uint16_t));
-    uint8_t *     p   = static_cast<uint8_t *>(scratch);
-    uint16_t *    x16 = reinterpret_cast<uint16_t *>(p);
-    float *       ics = reinterpret_cast<float *>(p + xb);
+    const size_t  rem_b      = scratch_bytes - xb - csb;
+    const size_t  dev_budget = q4s_pf_slab_budget(q, l2_bytes);
+    const size_t  w_cap      = std::min<size_t>(rem_b > 65536u ? rem_b - 65536u : 0u, dev_budget);
+    const int32_t se_max     = dev_budget > ((size_t) 64u << 20) ? 64 : 32;
+    int32_t       se         = q4s_pf_slab_e_for(exp_cap, nr_pad, ldk, w_cap, se_max);
+    while (se > 1 && q4s_pf_bytes_for(a, se, n_exp_hint) > scratch_bytes) {
+        se = std::max<int32_t>(1, se / 2);
+    }
+    const int32_t n_slabs = (exp_cap + se - 1) / se;
+    const size_t  wb      = q4s_align256((size_t) se * (size_t) nr_pad * (size_t) ldk * sizeof(uint16_t));
+    const size_t  wrb     = q4s_align256((size_t) se * (size_t) nr_pad * sizeof(float));
 
-    q4a_tc_x xa{};
-    xa.x      = a.x;
-    xa.ldx    = a.ldx;
-    xa.n_in   = a.w.n_in;
-    xa.ldk    = ldk;
-    xa.T      = a.T;
-    xa.x16    = x16;
-    xa.x16_lo = nullptr;
-    xa.inv_cs = ics;
-    launch_x_to_f16<false>(q, xa);
+    uint8_t *  p         = static_cast<uint8_t *>(scratch);
+    uint16_t * x16       = reinterpret_cast<uint16_t *>(p); p += xb;
+    float *    ics       = reinterpret_cast<float *>(p);    p += csb;
+    uint16_t * w16       = reinterpret_cast<uint16_t *>(p); p += wb;
+    float *    inv_wr    = reinterpret_cast<float *>(p);    p += wrb;
+    int32_t *  uniq_exp  = reinterpret_cast<int32_t *>(p);
+    int32_t *  tile_eloc = uniq_exp + a.n_tiles;
+    int32_t *  slab_u0   = tile_eloc + a.n_tiles;
+    int32_t *  slab_un   = slab_u0 + n_slabs;
+    int32_t *  slab_t0   = slab_un + n_slabs;
+    int32_t *  slab_t1   = slab_t0 + n_slabs;
 
-    q4a_pf_tc pa{};
-    pa.mm     = a;
-    pa.x16    = x16;
-    pa.inv_cs = ics;
-    pa.ldk    = ldk;
-    pa.is_f8  = (a.w.type == q4::T_F8_E4M3) ? 1 : 0;
+    if (!reuse_x) {
+        q4s_xmx::pf_x_args xa{};
+        xa.x      = a.x;
+        xa.cols   = a.cols;
+        xa.ldx    = a.ldx;
+        xa.n_in   = a.w.n_in;
+        xa.ldk    = ldk;
+        xa.T      = a.T;
+        xa.x16    = x16;
+        xa.inv_cs = ics;
+        q4s_prep_pf_x_to_f16(q, xa, t_pad);
+    }
 
-    switch (a.w.type) {
-#    define Q4_CASE(T)                 \
-        case q4::T_##T:                \
-            launch_pf_tc_t<q4::T_##T>(q, pa); \
-            break;
-        Q4_WTYPES(Q4_CASE)
-#    undef Q4_CASE
-        default: throw q4::error("q4s_xmx_pf_tc: no decoder for type " + std::to_string(a.w.type));
+    q4s_xmx::pf_prep_args pr{};
+    pr.tiles     = a.tiles;
+    pr.n_tiles   = a.n_tiles;
+    pr.slab_e    = se;
+    pr.n_slabs   = n_slabs;
+    pr.uniq_exp  = uniq_exp;
+    pr.tile_eloc = tile_eloc;
+    pr.slab_u0   = slab_u0;
+    pr.slab_un   = slab_un;
+    pr.slab_t0   = slab_t0;
+    pr.slab_t1   = slab_t1;
+    q4s_prep_pf_slab_prep(q, pr);
+
+    const int32_t max_tiles_slab = std::min<int32_t>(a.n_tiles, se + a.T / 64 + 1);
+    const int32_t is_f8          = (a.w.type == q4::T_F8_E4M3) ? 1 : 0;
+
+    for (int32_t s = 0; s < n_slabs; ++s) {
+        q4s_xmx::pf_wslab_args wa{};
+        wa.w        = a.w;
+        wa.uniq_exp = uniq_exp;
+        wa.slab_u0  = slab_u0;
+        wa.slab_un  = slab_un;
+        wa.w16      = w16;
+        wa.inv_wr   = inv_wr;
+        wa.slab_idx = s;
+        wa.slab_e   = se;
+        wa.nr_pad   = nr_pad;
+        wa.ldk      = ldk;
+        q4s_prep_pf_w_slab(q, wa);
+
+        q4s_xmx::pf_hgemm_args ha{};
+        ha.mm        = a;
+        ha.w16       = w16;
+        ha.inv_wr    = inv_wr;
+        ha.x16       = x16;
+        ha.inv_cs    = ics;
+        ha.tile_eloc = tile_eloc;
+        ha.slab_t0   = slab_t0;
+        ha.slab_t1   = slab_t1;
+        ha.slab_idx  = s;
+        ha.nr_pad    = nr_pad;
+        ha.ldk       = ldk;
+        ha.is_f8     = is_f8;
+        if (xe2) {
+#    if defined(Q4_SYCL_XMX)
+            launch_pf_hgemm(q, ha, max_tiles_slab);
+#    endif
+        } else {
+            q4s_xe1_pf_hgemm(q, ha, max_tiles_slab);
+        }
     }
 }
 
-size_t q4s_xmx_hc_mix_tc_bytes(const q4a_hc_mix & a) {
+size_t q4s_xmx_hc_mix_tc_bytes(const q4a_hc_mix & a, size_t l2_bytes) {
+    if (q4s_hcmix4_ok(a)) {
+        const int32_t ldk   = (a.w_up.n_in + 63) & ~63;
+        const int32_t t_pad = q4s_pad32(a.T);
+        const int32_t nrows = a.hc * a.n_embd;
+        const size_t  xb    = q4s_align256((size_t) t_pad * (size_t) ldk * sizeof(uint16_t));
+        const size_t  csb   = q4s_align256((size_t) t_pad * sizeof(float));
+        const size_t  wb    = q4s_align256((size_t) nrows * (size_t) ldk * sizeof(uint16_t));
+        const size_t  wrb   = q4s_align256((size_t) nrows * sizeof(float));
+        return xb + csb + wb + wrb;
+    }
     const int64_t D    = (int64_t) a.hc * a.n_embd;
-    const size_t  gb   = q4s_align256(q4s_xmx_gemm_tc_bytes(hc_mix_gemm_args(a, nullptr), false));
+    const size_t  gb   = q4s_align256(q4s_xmx_gemm_tc_bytes(hc_mix_gemm_args(a, nullptr), false, l2_bytes));
     const size_t  gate = q4s_align256((size_t) a.T * (size_t) D * sizeof(float));
     return gb + gate;
 }
 
-// The stream mixer on the matrix units: the gate rows of w_up against the low-rank projection as the 1-pass F16 XMX
-// GEMM (as the CUDA / HIP tc mixer does; the gate is a sigmoid argument, F16 suffices), then the gated stream mean.
-void q4s_xmx_hc_mix_tc(sycl::queue & q, const q4a_hc_mix & a, void * scratch, size_t scratch_bytes) {
+void q4s_xmx_hc_mix_tc(sycl::queue & q, const q4a_hc_mix & a, void * scratch, size_t scratch_bytes, size_t l2_bytes) {
     if (a.T <= 0 || a.n_embd <= 0 || a.hc <= 0) {
         return;
     }
-    const size_t  gb = q4s_align256(q4s_xmx_gemm_tc_bytes(hc_mix_gemm_args(a, nullptr), false));
-    const size_t  need = q4s_xmx_hc_mix_tc_bytes(a);
+    const size_t need = q4s_xmx_hc_mix_tc_bytes(a, l2_bytes);
     if (scratch == nullptr || scratch_bytes < need) {
         throw q4::error("q4s_xmx_hc_mix_tc: the scratch buffer is too small");
     }
-    float * gate = reinterpret_cast<float *>(static_cast<uint8_t *>(scratch) + gb);
-    q4s_xmx_gemm_tc(q, hc_mix_gemm_args(a, gate), scratch, gb, false);
+    if (q4s_hcmix4_ok(a)) {
+        const int32_t ldk   = (a.w_up.n_in + 63) & ~63;
+        const int32_t t_pad = q4s_pad32(a.T);
+        const int32_t nrows = a.hc * a.n_embd;
+        const size_t  xb    = q4s_align256((size_t) t_pad * (size_t) ldk * sizeof(uint16_t));
+        const size_t  csb   = q4s_align256((size_t) t_pad * sizeof(float));
+        const size_t  wb    = q4s_align256((size_t) nrows * (size_t) ldk * sizeof(uint16_t));
+
+        uint8_t *  p      = static_cast<uint8_t *>(scratch);
+        uint16_t * x16    = reinterpret_cast<uint16_t *>(p); p += xb;
+        float *    inv_cs = reinterpret_cast<float *>(p); p += csb;
+        uint16_t * w16    = reinterpret_cast<uint16_t *>(p); p += wb;
+        float *    inv_wr = reinterpret_cast<float *>(p);
+
+        q4a_tc_x xa{};
+        xa.x      = a.lo;
+        xa.ldx    = a.ldl;
+        xa.n_in   = a.w_up.n_in;
+        xa.ldk    = ldk;
+        xa.T      = a.T;
+        xa.x16    = x16;
+        xa.x16_lo = nullptr;
+        xa.inv_cs = inv_cs;
+        q4s_prep_x_to_f16(q, xa, t_pad, false);
+
+        q4a_tc_w wa{};
+        wa.w       = a.w_up;
+        wa.row_off = 0;
+        wa.n_rows  = nrows;
+        wa.ldk     = ldk;
+        wa.w16     = w16;
+        wa.w16_lo  = nullptr;
+        wa.inv_wr  = inv_wr;
+        q4s_prep_w_to_f16(q, wa, nrows, false);
+
+        q4s_xmx::tc_hcmix_args ha{};
+        ha.w16    = w16;
+        ha.inv_wr = inv_wr;
+        ha.x16    = x16;
+        ha.inv_cs = inv_cs;
+        ha.xn     = a.xn;
+        ha.mixed  = a.mixed;
+        ha.ldx    = a.ldx;
+        ha.ldm    = a.ldm;
+        ha.n_embd = a.n_embd;
+        ha.T      = a.T;
+        ha.t_pad  = t_pad;
+        ha.ldk    = ldk;
+        ha.alpha  = a.w_up.scale;
+        if (q4s_xmx_xe2_ready(q)) {
+#    if defined(Q4_SYCL_XMX)
+            launch_hcmix4(q, ha);
+#    endif
+        } else {
+            q4s_xe1_hcmix4(q, ha);
+        }
+        return;
+    }
+    const size_t gb   = q4s_align256(q4s_xmx_gemm_tc_bytes(hc_mix_gemm_args(a, nullptr), false, l2_bytes));
+    float *      gate = reinterpret_cast<float *>(static_cast<uint8_t *>(scratch) + gb);
+    q4s_xmx_gemm_tc(q, hc_mix_gemm_args(a, gate), scratch, gb, false, false, l2_bytes);
 
     q4a_tc_hcmix hm{};
     hm.gate   = gate;
@@ -345,89 +643,99 @@ void q4s_xmx_hc_mix_tc(sycl::queue & q, const q4a_hc_mix & a, void * scratch, si
     hm.ts     = a.T;
     hm.hc     = a.hc;
     hm.n_embd = a.n_embd;
-    launch_hcmix_gate<Q4_TC_NT>(q, hm);
+    q4s_prep_hcmix_gate(q, hm);
 }
 
 bool q4s_xmx_attn_pf_supported(sycl::queue & q, const q4a_attn & a) {
-    if (a.kv.hd != Q4_SYCL_APF_HD || a.kv.nkv <= 0 || a.nh != a.kv.nkv * Q4_SYCL_APF_GRP || a.seq.T_cap < 16) {
+    if (a.kv.hd != Q4_SYCL_APF_HD || a.kv.nkv <= 0 || a.nh != a.kv.nkv * Q4_SYCL_APF_GRP || a.seq.T_cap < 9) {
+        return false;
+    }
+    if (a.kp != 0 && (a.kp < 0 || a.kp > Q4_SYCL_APF_BK || (Q4_SYCL_APF_BK % a.kp) != 0)) {
         return false;
     }
     if (a.kv.kv_type != q4a_kv_q8_0 && a.kv.kv_type != q4a_kv_f16 && a.kv.kv_type != q4a_kv_f32) {
         return false;
     }
-    return q4s_xmx_ready(q);
-}
-
-template <bool Q_SPLIT> static void launch_attn_pf(sycl::queue & q, const q4a_attn & a) {
-    const size_t n_qblk = (size_t) ((a.seq.T_cap + Q4_SYCL_APF_BQ - 1) / Q4_SYCL_APF_BQ);
-    q.submit([&](sycl::handler & h) {
-        q4s_lds_acc lds(q4s_lds_size(q4s_attn_pf_lds<Q_SPLIT>()), h);
-        h.parallel_for<q4s_k_xmx_attn_pf<Q_SPLIT>>(
-            q4s_range(n_qblk, (size_t) a.kv.nkv, 1, Q4_SYCL_APF_NT),
-            [=](sycl::nd_item<3> ndi) Q4S_KERNEL(Q4_SYCL_APF_NT) {
-                q4s_xmx::xmx_attn_pf_body<Q_SPLIT>(q4_item(ndi), q4s_lds_ptr(lds), a);
-            });
-    });
+    return q4s_xmx_xe2_ready(q);
 }
 
 void q4s_xmx_attn_pf(sycl::queue & q, const q4a_attn & a) {
+#    if defined(Q4_SYCL_XMX)
     (void) q4k_attn_args_check(a, 1);
     if (a.kv.kv_type == q4a_kv_f32) {
         launch_attn_pf<true>(q, a);
     } else {
         launch_attn_pf<false>(q, a);
     }
+#    else
+    (void) q;
+    (void) a;
+    throw q4::error("q4s_xmx_attn_pf: not built for Xe2");
+#    endif
 }
 
 void q4s_xmx_gemm(sycl::queue & q, const q4a_mm & a) {
+#    if defined(Q4_SYCL_XMX)
     q4a_check_gemm(a, "gemm_mma");
     if (a.w.n_out == 0) {
         return;
     }
     switch (a.w.type) {
-#    define Q4_CASE(T)                                     \
-        case q4::T_##T:                                    \
-            q4s_xmx_gemm_legacy<Q4_GEMM_NT, q4::T_##T>(q, a); \
-            break;
+#        define Q4_CASE(T)                                     \
+            case q4::T_##T:                                    \
+                q4s_xmx_gemm_legacy<Q4_GEMM_NT, q4::T_##T>(q, a); \
+                break;
         Q4_WTYPES(Q4_CASE)
-#    undef Q4_CASE
+#        undef Q4_CASE
         default: throw q4::error("q4s_xmx_gemm: no decoder for type " + std::to_string(a.w.type));
     }
+#    else
+    q4s_gemm(q, a);
+#    endif
 }
 
 void q4s_xmx_pf_gemm(sycl::queue & q, const q4a_mm & a) {
+#    if defined(Q4_SYCL_XMX)
     q4a_check_pf_gemm(a, "gemm_pf");
     if (a.w.n_out == 0) {
         return;
     }
     switch (a.w.type) {
-#    define Q4_CASE(T)                                   \
-        case q4::T_##T:                                  \
-            q4s_xmx_pf_legacy<Q4_GEMM_NT, q4::T_##T>(q, a); \
-            break;
+#        define Q4_CASE(T)                                   \
+            case q4::T_##T:                                  \
+                q4s_xmx_pf_legacy<Q4_GEMM_NT, q4::T_##T>(q, a); \
+                break;
         Q4_WTYPES(Q4_CASE)
-#    undef Q4_CASE
+#        undef Q4_CASE
         default: throw q4::error("q4s_xmx_pf_gemm: no decoder for type " + std::to_string(a.w.type));
     }
+#    else
+    q4s_gemm(q, a);
+#    endif
 }
 
 void q4s_xmx_check(sycl::queue & q) {
     if (!q4s_xmx_ready(q)) {
         return;
     }
-    q4s_check_kernel<q4s_k_xmx_hgemm<false>>(q, Q4_TC_NT, "q4s_xmx_hgemm<F16>");
-    q4s_check_kernel<q4s_k_xmx_hgemm<true>>(q, Q4_TC_NT, "q4s_xmx_hgemm<FP22>");
-    q4s_check_kernel<q4s_k_tc_x16<false>>(q, Q4_TC_NT, "q4s_tc_x16<F16>");
-    q4s_check_kernel<q4s_k_tc_x16<true>>(q, Q4_TC_NT, "q4s_tc_x16<FP22>");
-    q4s_check_kernel<q4s_k_tc_hcmix<Q4_TC_NT>>(q, Q4_TC_NT, "q4k_tc_hc_mix_gate<256>");
-    q4s_check_kernel<q4s_k_xmx_attn_pf<false>>(q, Q4_SYCL_APF_NT, "q4s_xmx_attn_pf<F16>");
-    q4s_check_kernel<q4s_k_xmx_attn_pf<true>>(q, Q4_SYCL_APF_NT, "q4s_xmx_attn_pf<FP22>");
-#    define Q4_CHECK(T)                                                                                                 \
-        q4s_check_kernel<q4s_k_xmx_gemm<Q4_GEMM_NT, q4::T_##T>>(q, Q4_GEMM_NT, "q4s_xmx_gemm<256, " #T ">");            \
-        q4s_check_kernel<q4s_k_xmx_pf<Q4_GEMM_NT, q4::T_##T>>(q, Q4_GEMM_NT, "q4s_xmx_pf<256, " #T ">");                \
-        q4s_check_kernel<q4s_k_xmx_pf_tc<q4::T_##T>>(q, Q4_TC_NT, "q4s_xmx_pf_tc<" #T ">");
-    Q4_WTYPES(Q4_CHECK)
-#    undef Q4_CHECK
+    q4s_prep_check(q);
+    if (q4s_xmx_xe2_ready(q)) {
+#    if defined(Q4_SYCL_XMX)
+        q4s_check_kernel<q4s_k_xmx_hgemm<false>>(q, Q4_TC_NT, "q4s_xmx_hgemm<F16>");
+        q4s_check_kernel<q4s_k_xmx_hgemm<true>>(q, Q4_TC_NT, "q4s_xmx_hgemm<FP22>");
+        q4s_check_kernel<q4s_k_xmx_hcmix4>(q, Q4_TC_NT, "q4s_xmx_hcmix4");
+        q4s_check_kernel<q4s_k_xmx_pf_hgemm>(q, q4s_pf_hgemm_nt, "q4s_xmx_pf_hgemm");
+        q4s_check_kernel<q4s_k_xmx_attn_pf<false>>(q, Q4_SYCL_APF_NT, "q4s_xmx_attn_pf<F16>");
+        q4s_check_kernel<q4s_k_xmx_attn_pf<true>>(q, Q4_SYCL_APF_NT, "q4s_xmx_attn_pf<FP22>");
+#        define Q4_CHECK(T)                                                                                             \
+            q4s_check_kernel<q4s_k_xmx_gemm<Q4_GEMM_NT, q4::T_##T>>(q, Q4_GEMM_NT, "q4s_xmx_gemm<256, " #T ">");        \
+            q4s_check_kernel<q4s_k_xmx_pf<Q4_GEMM_NT, q4::T_##T>>(q, Q4_GEMM_NT, "q4s_xmx_pf<256, " #T ">");
+        Q4_WTYPES(Q4_CHECK)
+#        undef Q4_CHECK
+#    endif
+    } else {
+        q4s_xe1_check(q);
+    }
 }
 
 #elif defined(Q4_SYCL_HAS_XMX)
@@ -435,16 +743,17 @@ void q4s_xmx_check(sycl::queue & q) {
 bool   q4s_xmx_ready(sycl::queue &) { return false; }
 void   q4s_xmx_gemm(sycl::queue &, const q4a_mm &) { throw q4::error("q4s_xmx_gemm: not built for this sub-group size"); }
 void   q4s_xmx_pf_gemm(sycl::queue &, const q4a_mm &) { throw q4::error("q4s_xmx_pf_gemm: not built for this sub-group size"); }
-size_t q4s_xmx_gemm_tc_bytes(const q4a_mm &, bool) { return 0; }
-void   q4s_xmx_gemm_tc(sycl::queue &, const q4a_mm &, void *, size_t, bool, bool) {
+size_t q4s_xmx_gemm_tc_bytes(const q4a_mm &, bool, size_t) { return 0; }
+void   q4s_xmx_gemm_tc(sycl::queue &, const q4a_mm &, void *, size_t, bool, bool, size_t) {
     throw q4::error("q4s_xmx_gemm_tc: not built for this sub-group size");
 }
-size_t q4s_xmx_pf_tc_bytes(const q4a_mm &) { return 0; }
-void   q4s_xmx_pf_tc(sycl::queue &, const q4a_mm &, void *, size_t) {
+size_t q4s_xmx_pf_tc_bytes(const q4a_mm &, int32_t, size_t) { return 0; }
+size_t q4s_xmx_pf_tc_min_bytes(const q4a_mm &, int32_t) { return 0; }
+void   q4s_xmx_pf_tc(sycl::queue &, const q4a_mm &, void *, size_t, bool, int32_t, size_t) {
     throw q4::error("q4s_xmx_pf_tc: not built for this sub-group size");
 }
-size_t q4s_xmx_hc_mix_tc_bytes(const q4a_hc_mix &) { return 0; }
-void   q4s_xmx_hc_mix_tc(sycl::queue &, const q4a_hc_mix &, void *, size_t) {
+size_t q4s_xmx_hc_mix_tc_bytes(const q4a_hc_mix &, size_t) { return 0; }
+void   q4s_xmx_hc_mix_tc(sycl::queue &, const q4a_hc_mix &, void *, size_t, size_t) {
     throw q4::error("q4s_xmx_hc_mix_tc: not built for this sub-group size");
 }
 bool   q4s_xmx_attn_pf_supported(sycl::queue &, const q4a_attn &) { return false; }

@@ -272,6 +272,9 @@ _qwen4moe_setup.use_names(sys.modules[__name__])
 # size, so the bits a weight are the mean of theirs.  Read from every file of the repo at QWEN4_REVISION.
 QWEN4_REPO = "unsloth/Qwen4-35B-A3B-GGUF"
 QWEN4_REVISION = "85a51187d937d87d799be9a10fa30732ee31432c"
+QWEN4_ISTA_REPO = "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
+QWEN4_ISTA_REVISION = "59927ab1c064e8e822557d052bc92023ec7e26c3"
+QWEN4_ISTA_QUANTS = ("GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S")
 QWEN4_EXPERT_TYPES = {                                                        # bits
     "UD-IQ1_S": {"IQ1_S": 48, "IQ1_M": 16, "IQ2_XXS": 48, "IQ2_XS": 8},       # 1.84
     "UD-IQ1_M": {"IQ1_M": 16, "IQ2_XXS": 72, "IQ2_XS": 24, "IQ2_S": 8},       # 2.10
@@ -295,29 +298,50 @@ QWEN4_EXPERT_TYPES = {                                                        # 
     "UD-Q6_K_XL": {"Q6_K": 120},                                              # 6.56
     "Q8_0": {"Q8_0": 120},                                                    # 8.50
     "UD-Q8_K_XL": {"Q8_0": 120},                                              # 8.50
+    # ISTA-DASLab GSQ-RCO quants (QWEN4_ISTA_REPO at QWEN4_ISTA_REVISION, Apache-2.0; owner, 7 Dec 2026)
+    "GSQ-RCO-IQ2_S": {"IQ1_S": 6, "IQ1_M": 6, "IQ2_XXS": 33, "IQ2_XS": 28, "IQ2_S": 15, "IQ3_XXS": 2, "IQ3_S": 30},      # 2.50
+    "GSQ-RCO-Q2_K_XL": {"IQ1_S": 3, "IQ2_XXS": 21, "IQ2_XS": 19, "IQ2_S": 28, "IQ3_XXS": 5, "IQ3_S": 44},                # 2.75
+    "GSQ-RCO-IQ3_XXS": {"IQ1_M": 2, "IQ2_XXS": 11, "IQ2_XS": 9, "IQ2_S": 22, "IQ3_XXS": 10, "IQ3_S": 66},                # 3.01
+    "GSQ-RCO-IQ3_S": {"IQ1_M": 2, "IQ2_XXS": 4, "IQ2_XS": 2, "IQ2_S": 5, "IQ3_XXS": 16, "IQ3_S": 91},                    # 3.26
     "BF16": {"BF16": 120},                                                    # 16.00
 }
-QWEN4_NAMES = {n.lower(): n for n in QWEN4_EXPERT_TYPES}   # key -> unsloth's name ("ud-q4_k_xl": "UD-Q4_K_XL")
+QWEN4_NAMES = {n.lower(): n for n in QWEN4_EXPERT_TYPES}   # key -> quant's name ("ud-q4_k_xl": "UD-Q4_K_XL")
 # the model by its name alone (its files then asked, or --qwen4moe-quant): tools/qwen4moe_setup.py's MODEL_IDS (MODEL's
-# name among them), Qwen's own repo name and unsloth's
-QWEN4_IDS = ("qwen4", QWEN4, "qwen4-35b-a3b", "qwen4-35b", "qwen4-a3b", "qwen/qwen4-35b-a3b", QWEN4_REPO.lower())
+# name among them), Qwen's own repo name, unsloth's and ISTA-DASLab's
+QWEN4_IDS = ("qwen4", QWEN4, "qwen4-35b-a3b", "qwen4-35b", "qwen4-a3b", "qwen/qwen4-35b-a3b", QWEN4_REPO.lower(),
+             QWEN4_ISTA_REPO.lower())
 # the download manifest (the files of each quant, pinned by the repo's commit, with their sizes and sha256) - the one
 # name for it: tools/qwen4moe_setup.py (MANIFEST, and its reader: load_manifest, listed, download_gb) takes it from
 # here, and the Models page's catalog reads it through that reader (serve/model_pull.py)
 QWEN4_MANIFEST = Path(__file__).resolve().parent / "qwen4" / "download.json"
 
 
+def qwen4_by(name: str) -> str:
+    """Who published a Qwen4 GGUF quant ("ISTA-DASLab" for GSQ-RCO-*, else "unsloth")."""
+    canon = QWEN4_NAMES.get(str(name or "").strip().lower(), name)
+    return "ISTA-DASLab" if canon in QWEN4_ISTA_QUANTS else "unsloth"
+
+
 def qwen4_bits(name: str) -> float:
-    """A Qwen4 GGUF's routed-expert bits a weight, by unsloth's name or its key ("UD-Q4_K_XL": 5.31)."""
+    """A Qwen4 GGUF's routed-expert bits a weight, by its name or key ("UD-Q4_K_XL": 5.31)."""
     mix = QWEN4_EXPERT_TYPES[QWEN4_NAMES.get(str(name).lower(), name)]
     return sum(n * GGML_BLOCKS[t][1] * 8 / GGML_BLOCKS[t][0] for t, n in mix.items()) / sum(mix.values())
 
 
 def qwen4_key(name: str) -> str | None:
-    """The key of unsloth's Qwen4 quant a name gives ("ud-q4_k_xl"), by unsloth's names for it - its file name
-    (Qwen4-35B-A3B-UD-Q4_K_XL) or its Hugging Face name ([hf.co/]unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL) - or by
-    qwen4-<key> / qwen4moe-<key>, any case; None otherwise.  (The setup id: QWEN4_QUANTS.)"""
+    """The key of a Qwen4 quant a name gives ("ud-q4_k_xl", "gsq-rco-iq2_s"), by its file name
+    (Qwen4-35B-A3B-UD-Q4_K_XL), its Hugging Face name ([hf.co/]unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL or
+    ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF:[GSQ-RCO-]IQ2_S), or by qwen4-<key> / qwen4moe-<key>, any case; None
+    otherwise.  (The setup id: QWEN4_QUANTS.)"""
     low = (name or "").strip().lower().removeprefix("hf.co/")
+    ista_prefix = f"{QWEN4_ISTA_REPO.lower()}:"
+    if low.startswith(ista_prefix):
+        rest = low[len(ista_prefix):]
+        if rest in QWEN4_NAMES:
+            return rest
+        if f"gsq-rco-{rest}" in QWEN4_NAMES:
+            return f"gsq-rco-{rest}"
+        return None
     for prefix in ("qwen4-35b-a3b-", f"{QWEN4_REPO.lower()}:", "qwen4moe-", "qwen4-"):
         if low.startswith(prefix) and low[len(prefix):] in QWEN4_NAMES:
             return low[len(prefix):]

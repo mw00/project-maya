@@ -402,7 +402,13 @@ One `q4g_ctx` (`q4g_ctx.cu`; SYCL: `q4s_ctx.cpp`) per device:
 - pinned host memory: two step-record slots and two logits slots (double buffering), and the staging buffers of the
   weight upload;
 - on an integrated GPU (`integrated`, sun): weights are still uploaded into device allocations when they fit;
-  otherwise into `host_mapped` memory, which is the same physical memory there.
+  otherwise into `host_mapped` memory, which is the same physical memory there;
+- hardware capabilities (`q4_gpu_caps`, `src/qwen4moe/q4_gpu_caps.h`): probed once per device and printed at start-up
+  (compute units — SMs on CUDA, CUs on HIP, Xe-cores on SYCL — L2/MALL cache, shared memory, fast mode and scaling
+  state). `MAYA_Q4_GPU_SCALE` (`off` | `auto` | `on`, default `off`) controls adaptive launch sizing for large GPUs
+  above 80 compute units (experimental above 80 units, not yet run on a real large card; `auto` activates strictly
+  above 80 units, `on` forces it on any card). `MAYA_Q4_GPU_N_SM_OVERRIDE=<N>` is a test-only hook that overrides the
+  reported compute-unit count so large-GPU launch paths can be exercised on smaller test cards.
 
 ### 3.3 Weights, read from the GGUF blocks in place
 
@@ -815,6 +821,10 @@ Routed experts, decode (T ≤ 8):
   6.2); `v_j = d_j·w_j`; `moe = (j == 0) ? v_0 : moe + v_j` (slot order, `:1631-1645`); `out = moe + sh[t][r]`
   (`:1680`). Each `d_j` is one canonical dot, so the CPU lane may compute any of them and the sum is the same.
 - Expert pointers come from the tier table (`q4_wdesc::experts`, nullptr = not resident).
+- Fast wide-row decode (`MAYA_Q4_GPU_MOE_WIDE`, default `1` on CUDA and HIP; `0` turns it off): decouples routed-expert
+  gate/up and down dispatch from the shared-memory tile budget so wider quant types (`IQ4_XS`, `IQ4_NL`, `Q5_K`,
+  `Q6_K`, `Q8_0`) run through zero-LDS fast MoE kernels during decode (`T <= 8`). Ignored under `--repeatable`, which
+  always stays on the canonical path.
 
 Routed experts, prefill (T > 8): `q4k_moe_count` (integer atomics into `counts`), `q4k_moe_scan<NT = 256>` (one
 work-group: the exclusive prefix sum of `counts` over the experts, and the tile list), `q4k_moe_fill` (slot

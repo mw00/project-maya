@@ -116,13 +116,25 @@ void q4g_pf_check() {
 bool q4g_pf_gemm_mma_supported() {
     // MAYA_Q4_GPU_PF=f16 (or 0): the F16 body even where the device runs the matrix units (the A/B of the two, and
     // what a test compares this body against)
-    static const bool ok = [] {
+    static const bool env_off = [] {
         const char * e = std::getenv("MAYA_Q4_GPU_PF");
-        if (e != nullptr && (std::strcmp(e, "f16") == 0 || std::strcmp(e, "canon") == 0 || std::strcmp(e, "0") == 0)) {
-            return false;
-        }
-        return q4g_gemm_mma_supported();
+        return e != nullptr && (std::strcmp(e, "f16") == 0 || std::strcmp(e, "canon") == 0 || std::strcmp(e, "0") == 0);
     }();
+    if (env_off) {
+        return false;
+    }
+    int dev = 0;
+    if (Q4G(GetDevice)(&dev) != Q4G(Success)) {
+        return false;
+    }
+    static int8_t cache[64] = {};
+    if (dev >= 0 && dev < 64 && cache[dev] != 0) {
+        return cache[dev] == 2;
+    }
+    const bool ok = q4g_gemm_mma_supported();
+    if (dev >= 0 && dev < 64) {
+        cache[dev] = ok ? 2 : 1;
+    }
     return ok;
 }
 

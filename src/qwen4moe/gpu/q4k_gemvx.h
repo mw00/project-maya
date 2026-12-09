@@ -491,208 +491,384 @@ Q4_DEV void q4k_gemvx_q4k(const q4_item & it, unsigned char * lds, const q4a_mm 
 typedef uint32_t q4_v4u_hip __attribute__((ext_vector_type(4)));
 typedef float    q4_v4f_hip __attribute__((ext_vector_type(4)));
 
-// Multi-row wave32 exact Q4_K GEMV for HIP (RDNA 3.5): each wave processes MR consecutive rows sharing one
-// register-loaded FP32 x slice (plus precomputed 4-element sums) and 4x 32-bit uniform scalar header loads.
-// G32 == 1 uses zero LDS and zero barriers (wave32 butterfly reduction only).
-template <int NT, int G32, int TC, int MR>
+// 128-bit streaming exact Q4_K GEMV for HIP: 8 lanes per 256-value superblock (4 blocks per 32-lane group),
+// each lane reading one 16-byte header and one 16-byte qs chunk (global_load_b128) with zero LDS / zero barriers
+// for G8 == 1. Portable across wave32 (RDNA3/3.5/4) and wave64 (RDNA2/CDNA) via 32-lane shuffle reduction.
+template <int NT, int G8, int TC>
 Q4_DEV void q4k_gemvx_q4k_hip(const q4_item & it, unsigned char * lds, const q4a_mm & a) {
     static_assert(NT == 256, "q4k_gemvx_q4k_hip: NT is 256");
-    static_assert(G32 == 1 || G32 == 2 || G32 == 4, "q4k_gemvx_q4k_hip: G32 is 1, 2 or 4");
+    static_assert(G8 == 1 || G8 == 2 || G8 == 4, "q4k_gemvx_q4k_hip: G8 is 1, 2 or 4");
     static_assert(TC == 1 || TC == 2 || TC == 4 || TC == 8, "q4k_gemvx_q4k_hip: TC is 1, 2, 4 or 8");
-    static_assert(MR == 2 || MR == 4, "q4k_gemvx_q4k_hip: MR is 2 or 4");
-    constexpr int   NG   = 8 / G32;
-    constexpr int   RPB  = NG * MR;
+    constexpr int   R    = 8 / G8;
     const int       n    = a.w.n_in;
     const int       tid  = it.tid();
     const uint8_t * base = q4d_expert(a.w, 0);
     if (base == nullptr) {
         return;
     }
-    const int w32  = tid >> 5;
-    const int lane = tid & 31;
-    const int rho  = w32 / G32;
-    const int gi   = w32 - rho * G32;
-    const int r0   = it.bx() * RPB + rho * MR;
-    if (G32 == 1 && r0 >= a.w.n_out) {
-        return;
-    }
-
-    const float * xr[TC];
-    bool          xa16[TC];
-    Q4_UNROLL
-    for (int t = 0; t < TC; ++t) {
-        const int col = t < a.T ? q4k_mm_col(a, t) : q4k_mm_col(a, 0);
-        xr[t]         = a.x + (int64_t) col * a.ldx;
-        xa16[t]       = ((uintptr_t) xr[t] & 15u) == 0u;
-    }
-
-    const uint8_t * rows[MR];
-    bool            live[MR];
-    bool            al16[MR];
-    bool            al4[MR];
-    Q4_UNROLL
-    for (int m = 0; m < MR; ++m) {
-        const int rm = r0 + m;
-        live[m]      = rm < a.w.n_out;
-        rows[m]      = live[m] ? base + (uint64_t) rm * a.w.row_bytes : base;
-        al16[m]      = ((uintptr_t) rows[m] & 15u) == 0u;
-        al4[m]       = ((uintptr_t) rows[m] & 3u) == 0u;
-    }
-
-    float acc[MR][TC];
-    Q4_UNROLL
-    for (int m = 0; m < MR; ++m) {
-        Q4_UNROLL
-        for (int t = 0; t < TC; ++t) {
-            acc[m][t] = 0.0f;
+    const int  w32      = tid >> 5;
+    const int  lane     = tid & 31;
+    const int  blk_in_w = lane >> 3;      // 0..3: block within 32-lane group
+    const int  l8       = lane & 7;       // 0..7: 16-byte qs chunk within 128-byte qs
+    const int  j64      = l8 >> 1;        // 0..3: 64-value sub-group
+    const int  sub16    = (l8 & 1) * 16;  // 0 or 16
+    const int  rho      = w32 / G8;
+    const int  gi       = w32 - rho * G8;
+    const int  r        = it.bx() * R + rho;
+    const bool live     = r < a.w.n_out;
+    if constexpr (G8 == 1) {
+        if (!live) {
+            return;
         }
     }
 
-    const int  nb    = n / 256;
-    const int  j64   = lane >> 3;
-    const int  o     = (lane & 7) * 4;
-    const int  qoff  = 16 + 4 * lane;
-    const int  xlane = 64 * j64 + o;
-    const bool hi64  = j64 >= 2;
-    const int  sh    = (2 * (j64 & 1)) * 8;
+    const bool al16 = (((uintptr_t) base & 15u) == 0u) && ((a.w.row_bytes & 15u) == 0u);
+    const bool xa16 = (((uintptr_t) a.x & 15u) == 0u) && ((a.ldx & 3) == 0);
+    const int  nb   = n / 256;
+    const bool hi64 = j64 >= 2;
+    const int  sh   = (2 * (j64 & 1)) * 8;
 
-    if (r0 < a.w.n_out) {
-        for (int bi = gi; bi < nb; bi += G32) {
-            const int xoff = bi * 256 + xlane;
-            float     xl0[TC], xl1[TC], xl2[TC], xl3[TC], xls[TC];
-            float     xh0[TC], xh1[TC], xh2[TC], xh3[TC], xhs[TC];
-            Q4_UNROLL
-            for (int t = 0; t < TC; ++t) {
-                if (TC == 1 || t < a.T) {
-                    const float * xlo = xr[t] + xoff;
-                    if (xa16[t]) {
-                        const q4_v4f_hip vlo = *(const q4_v4f_hip *) (xlo);
-                        const q4_v4f_hip vhi = *(const q4_v4f_hip *) (xlo + 32);
-                        xl0[t] = vlo[0]; xl1[t] = vlo[1]; xl2[t] = vlo[2]; xl3[t] = vlo[3];
-                        xh0[t] = vhi[0]; xh1[t] = vhi[1]; xh2[t] = vhi[2]; xh3[t] = vhi[3];
-                    } else {
-                        xl0[t] = xlo[0]; xl1[t] = xlo[1]; xl2[t] = xlo[2]; xl3[t] = xlo[3];
-                        xh0[t] = xlo[32]; xh1[t] = xlo[33]; xh2[t] = xlo[34]; xh3[t] = xlo[35];
-                    }
-                    xls[t] = (xl0[t] + xl1[t]) + (xl2[t] + xl3[t]);
-                    xhs[t] = (xh0[t] + xh1[t]) + (xh2[t] + xh3[t]);
+    float acc[TC];
+    Q4_UNROLL
+    for (int t = 0; t < TC; ++t) {
+        acc[t] = 0.0f;
+    }
+
+    if (live) {
+        const uint8_t * row = base + (uint64_t) r * a.w.row_bytes;
+        for (int bi0 = gi * 4; bi0 < nb; bi0 += G8 * 4) {
+            const int bi = bi0 + blk_in_w;
+            if (bi < nb) {
+                const uint8_t * b = row + (uint64_t) bi * 144u;
+                uint32_t        dm, s0, s1, s2;
+                uint32_t        qv[4];
+                if (al16) {
+                    const q4_v4u_hip hdr = *(const q4_v4u_hip *) b;
+                    const q4_v4u_hip q4v = *(const q4_v4u_hip *) (b + 16 + 16 * l8);
+                    dm = hdr[0]; s0 = hdr[1]; s1 = hdr[2]; s2 = hdr[3];
+                    qv[0] = q4v[0]; qv[1] = q4v[1]; qv[2] = q4v[2]; qv[3] = q4v[3];
                 } else {
-                    xl0[t] = xl1[t] = xl2[t] = xl3[t] = xls[t] = 0.0f;
-                    xh0[t] = xh1[t] = xh2[t] = xh3[t] = xhs[t] = 0.0f;
+                    dm    = q4d_le32(b);
+                    s0    = q4d_le32(b + 4);
+                    s1    = q4d_le32(b + 8);
+                    s2    = q4d_le32(b + 12);
+                    qv[0] = q4d_le32(b + 16 + 16 * l8);
+                    qv[1] = q4d_le32(b + 20 + 16 * l8);
+                    qv[2] = q4d_le32(b + 24 + 16 * l8);
+                    qv[3] = q4d_le32(b + 28 + 16 * l8);
                 }
-            }
-            const uint64_t boff = (uint64_t) bi * 144u;
-            Q4_UNROLL
-            for (int m = 0; m < MR; ++m) {
-                if (live[m]) {
-                    const uint8_t * b = rows[m] + boff;
-                    uint32_t dm, s0, s1, s2;
-                    if (al16[m]) {
-                        const q4_v4u_hip hdr = *(const q4_v4u_hip *) b;
-                        dm = hdr[0]; s0 = hdr[1]; s1 = hdr[2]; s2 = hdr[3];
-                    } else if (al4[m]) {
-                        dm = q4q_ld32(b);
-                        s0 = q4q_ld32(b + 4);
-                        s1 = q4q_ld32(b + 8);
-                        s2 = q4q_ld32(b + 12);
-                    } else {
-                        dm = q4d_le32(b);
-                        s0 = q4d_le32(b + 4);
-                        s1 = q4d_le32(b + 8);
-                        s2 = q4d_le32(b + 12);
-                    }
-                    const uint32_t q4 = al4[m] ? q4q_ld32(b + qoff) : q4d_le32(b + qoff);
-                    uint32_t sc0, sc1, mn0, mn1;
-                    if (!hi64) {
-                        sc0 = (s0 >> sh) & 63u;
-                        sc1 = (s0 >> (sh + 8)) & 63u;
-                        mn0 = (s1 >> sh) & 63u;
-                        mn1 = (s1 >> (sh + 8)) & 63u;
-                    } else {
-                        const uint32_t b8 = (s2 >> sh) & 255u;
-                        const uint32_t b9 = (s2 >> (sh + 8)) & 255u;
-                        sc0 = (b8 & 15u) | (((s0 >> (sh + 6)) & 3u) << 4);
-                        sc1 = (b9 & 15u) | (((s0 >> (sh + 14)) & 3u) << 4);
-                        mn0 = (b8 >> 4)  | (((s1 >> (sh + 6)) & 3u) << 4);
-                        mn1 = (b9 >> 4)  | (((s1 >> (sh + 14)) & 3u) << 4);
-                    }
-                    const float d    = q4_f16_to_f32((uint16_t) (dm & 0xffffu));
-                    const float dmin = q4_f16_to_f32((uint16_t) (dm >> 16));
-                    const float dl0  = d * (float) sc0;
-                    const float ml0  = -(dmin * (float) mn0);
-                    const float dl1  = d * (float) sc1;
-                    const float ml1  = -(dmin * (float) mn1);
-                    const float q0   = (float) (q4 & 15u);
-                    const float q1   = (float) ((q4 >> 8) & 15u);
-                    const float q2   = (float) ((q4 >> 16) & 15u);
-                    const float q3   = (float) ((q4 >> 24) & 15u);
-                    const float p0   = (float) ((q4 >> 4) & 15u);
-                    const float p1   = (float) ((q4 >> 12) & 15u);
-                    const float p2   = (float) ((q4 >> 20) & 15u);
-                    const float p3   = (float) ((q4 >> 28) & 15u);
+                uint32_t sc0, sc1, mn0, mn1;
+                if (!hi64) {
+                    sc0 = (s0 >> sh) & 63u;
+                    sc1 = (s0 >> (sh + 8)) & 63u;
+                    mn0 = (s1 >> sh) & 63u;
+                    mn1 = (s1 >> (sh + 8)) & 63u;
+                } else {
+                    const uint32_t b8 = (s2 >> sh) & 255u;
+                    const uint32_t b9 = (s2 >> (sh + 8)) & 255u;
+                    sc0 = (b8 & 15u) | (((s0 >> (sh + 6)) & 3u) << 4);
+                    sc1 = (b9 & 15u) | (((s0 >> (sh + 14)) & 3u) << 4);
+                    mn0 = (b8 >> 4)  | (((s1 >> (sh + 6)) & 3u) << 4);
+                    mn1 = (b9 >> 4)  | (((s1 >> (sh + 14)) & 3u) << 4);
+                }
+                const float d    = q4_f16_to_f32((uint16_t) (dm & 0xffffu));
+                const float dmin = q4_f16_to_f32((uint16_t) (dm >> 16));
+                const float dl0  = d * (float) sc0;
+                const float ml0  = -(dmin * (float) mn0);
+                const float dl1  = d * (float) sc1;
+                const float ml1  = -(dmin * (float) mn1);
+                const int xoff = bi * 256 + 64 * j64 + sub16;
+                float     slo[TC], shi[TC], xls[TC], xhs[TC];
+                Q4_UNROLL
+                for (int t = 0; t < TC; ++t) {
+                    slo[t] = 0.0f;
+                    shi[t] = 0.0f;
+                    xls[t] = 0.0f;
+                    xhs[t] = 0.0f;
+                }
+                Q4_UNROLL
+                for (int k = 0; k < 4; ++k) {
+                    const uint32_t q  = qv[k];
+                    const float    q0 = (float) (q & 15u);
+                    const float    q1 = (float) ((q >> 8) & 15u);
+                    const float    q2 = (float) ((q >> 16) & 15u);
+                    const float    q3 = (float) ((q >> 24) & 15u);
+                    const float    p0 = (float) ((q >> 4) & 15u);
+                    const float    p1 = (float) ((q >> 12) & 15u);
+                    const float    p2 = (float) ((q >> 20) & 15u);
+                    const float    p3 = (float) ((q >> 28) & 15u);
                     Q4_UNROLL
                     for (int t = 0; t < TC; ++t) {
                         if (TC == 1 || t < a.T) {
-                            float slo = q0 * xl0[t];
-                            slo       = q4_fma(q1, xl1[t], slo);
-                            slo       = q4_fma(q2, xl2[t], slo);
-                            slo       = q4_fma(q3, xl3[t], slo);
-                            float shi = p0 * xh0[t];
-                            shi       = q4_fma(p1, xh1[t], shi);
-                            shi       = q4_fma(p2, xh2[t], shi);
-                            shi       = q4_fma(p3, xh3[t], shi);
-                            acc[m][t] = q4_fma(dl0, slo, acc[m][t]);
-                            acc[m][t] = q4_fma(ml0, xls[t], acc[m][t]);
-                            acc[m][t] = q4_fma(dl1, shi, acc[m][t]);
-                            acc[m][t] = q4_fma(ml1, xhs[t], acc[m][t]);
+                            const int     col = q4k_mm_col(a, t);
+                            const float * xlo = a.x + (int64_t) col * a.ldx + xoff + 4 * k;
+                            float         l0, l1, l2, l3, h0, h1, h2, h3;
+                            if (xa16) {
+                                const q4_v4f_hip vlo = *(const q4_v4f_hip *) xlo;
+                                const q4_v4f_hip vhi = *(const q4_v4f_hip *) (xlo + 32);
+                                l0 = vlo[0]; l1 = vlo[1]; l2 = vlo[2]; l3 = vlo[3];
+                                h0 = vhi[0]; h1 = vhi[1]; h2 = vhi[2]; h3 = vhi[3];
+                            } else {
+                                l0 = xlo[0]; l1 = xlo[1]; l2 = xlo[2]; l3 = xlo[3];
+                                h0 = xlo[32]; h1 = xlo[33]; h2 = xlo[34]; h3 = xlo[35];
+                            }
+                            xls[t] = xls[t] + ((l0 + l1) + (l2 + l3));
+                            xhs[t] = xhs[t] + ((h0 + h1) + (h2 + h3));
+                            slo[t] = q4_fma(q0, l0, q4_fma(q1, l1, q4_fma(q2, l2, q4_fma(q3, l3, slo[t]))));
+                            shi[t] = q4_fma(p0, h0, q4_fma(p1, h1, q4_fma(p2, h2, q4_fma(p3, h3, shi[t]))));
                         }
+                    }
+                }
+                Q4_UNROLL
+                for (int t = 0; t < TC; ++t) {
+                    if (TC == 1 || t < a.T) {
+                        acc[t] = q4_fma(dl0, slo[t], acc[t]);
+                        acc[t] = q4_fma(ml0, xls[t], acc[t]);
+                        acc[t] = q4_fma(dl1, shi[t], acc[t]);
+                        acc[t] = q4_fma(ml1, xhs[t], acc[t]);
                     }
                 }
             }
         }
     }
 
-    if constexpr (G32 == 1) {
+    if constexpr (G8 == 1) {
+        (void) lds;
         Q4_UNROLL
-        for (int m = 0; m < MR; ++m) {
-            Q4_UNROLL
-            for (int t = 0; t < TC; ++t) {
-                float v = q4_sum16(it, acc[m][t]);
-                v       = v + q4_shfl_xor(it, v, 16);
-                if (live[m] && lane == 0 && (TC == 1 || t < a.T)) {
-                    q4k_mm_store<q4::T_Q4_K>(a, r0 + m, t, v);
-                }
+        for (int t = 0; t < TC; ++t) {
+            float v = q4_sum16(it, acc[t]);
+            v       = v + q4_shfl_xor(it, v, 16);
+            if (lane == 0 && (TC == 1 || t < a.T)) {
+                q4k_mm_store<q4::T_Q4_K>(a, r, t, v);
             }
         }
     } else {
         float * red = (float *) lds;
         Q4_UNROLL
-        for (int m = 0; m < MR; ++m) {
-            Q4_UNROLL
-            for (int t = 0; t < TC; ++t) {
-                float v = q4_sum16(it, acc[m][t]);
-                v       = v + q4_shfl_xor(it, v, 16);
-                if (lane == 0) {
-                    red[((rho * G32 + gi) * MR + m) * TC + t] = v;
-                }
+        for (int t = 0; t < TC; ++t) {
+            float v = q4_sum16(it, acc[t]);
+            v       = v + q4_shfl_xor(it, v, 16);
+            if (lane == 0) {
+                red[(rho * G8 + gi) * TC + t] = v;
             }
         }
         q4_sync(it);
-        if (gi == 0 && lane == 0) {
+        if (live && gi == 0 && lane == 0) {
             Q4_UNROLL
-            for (int m = 0; m < MR; ++m) {
-                if (live[m]) {
+            for (int t = 0; t < TC; ++t) {
+                if (TC == 1 || t < a.T) {
+                    float v = red[(rho * G8) * TC + t];
                     Q4_UNROLL
-                    for (int t = 0; t < TC; ++t) {
-                        if (TC == 1 || t < a.T) {
-                            float v = red[(rho * G32 * MR + m) * TC + t];
-                            Q4_UNROLL
-                            for (int k = 1; k < G32; ++k) {
-                                v = v + red[((rho * G32 + k) * MR + m) * TC + t];
-                            }
-                            q4k_mm_store<q4::T_Q4_K>(a, r0 + m, t, v);
-                        }
+                    for (int k = 1; k < G8; ++k) {
+                        v = v + red[(rho * G8 + k) * TC + t];
                     }
+                    q4k_mm_store<q4::T_Q4_K>(a, r, t, v);
+                }
+            }
+        }
+    }
+}
+#endif
+
+#if defined(Q4_GPU_CUDA)
+// 16-lane half-warp exact Q4_K GEMV for CUDA: 16-byte header load + 8-byte qs load per lane,
+// zero SMEM and zero barriers for G16 == 1, bit-exact 8-lane+8-lane reduction order matching q4k_gemvx_q4k.
+template <int NT, int G16, int TC>
+Q4_DEV void q4k_gemvx_q4k_hw16(const q4_item & it, unsigned char * lds, const q4a_mm & a) {
+    static_assert(NT == 64 || NT == 128, "q4k_gemvx_q4k_hw16: NT is 64 or 128");
+    static_assert(G16 == 1 || G16 == 2 || G16 == 4, "q4k_gemvx_q4k_hw16: G16 is 1, 2 or 4");
+    static_assert(TC == 1 || TC == 2 || TC == 4 || TC == 8, "q4k_gemvx_q4k_hw16: TC is 1, 2, 4 or 8");
+    constexpr int   NHW  = NT / 16;
+    constexpr int   R    = NHW / G16;
+    const int       n    = a.w.n_in;
+    const int       tid  = it.tid();
+    const uint8_t * base = q4d_expert(a.w, 0);
+    const int       hw   = tid >> 4;
+    const int       lane = tid & 15;
+    const int       rho  = hw / G16;
+    const int       gi   = hw - rho * G16;
+    const int       r    = it.bx() * R + rho;
+    const bool      live = base != nullptr && r < a.w.n_out;
+    if (G16 == 1 && !live) {
+        return;
+    }
+
+    float acc0[TC], acc1[TC];
+    Q4_UNROLL
+    for (int t = 0; t < TC; ++t) {
+        acc0[t] = 0.0f;
+        acc1[t] = 0.0f;
+    }
+
+    if (live) {
+        const uint8_t * row  = base + (uint64_t) r * a.w.row_bytes;
+        const bool      al16 = ((uintptr_t) row & 15u) == 0u;
+        const bool      al8  = ((uintptr_t) row & 7u) == 0u;
+        const bool      al4  = ((uintptr_t) row & 3u) == 0u;
+        const bool      xa16 = ((uintptr_t) a.x & 15u) == 0u && ((a.ldx & 3) == 0);
+        const int       nb   = n / 256;
+        const int       j64  = lane >> 2;
+        const int       o    = (lane & 3) * 8;
+        const int       qoff = 16 + 8 * lane;
+        const bool      hi64 = j64 >= 2;
+        const int       sh   = (2 * (j64 & 1)) * 8;
+        const int       xl   = 64 * j64 + o;
+        for (int bi = gi; bi < nb; bi += G16) {
+            const uint8_t * b = row + (uint64_t) bi * 144u;
+            uint32_t        dm, s0, s1, s2;
+            if (al16) {
+                const q4f_w4 hdr = q4f_ld16(b);
+                dm               = hdr.v[0];
+                s0               = hdr.v[1];
+                s1               = hdr.v[2];
+                s2               = hdr.v[3];
+            } else if (al4) {
+                dm = q4q_ld32(b);
+                s0 = q4q_ld32(b + 4);
+                s1 = q4q_ld32(b + 8);
+                s2 = q4q_ld32(b + 12);
+            } else {
+                dm = q4d_le32(b);
+                s0 = q4d_le32(b + 4);
+                s1 = q4d_le32(b + 8);
+                s2 = q4d_le32(b + 12);
+            }
+            uint32_t qa, qb;
+            if (al8) {
+                const uint2 q8 = *(const uint2 *) (b + qoff);
+                qa             = q8.x;
+                qb             = q8.y;
+            } else if (al4) {
+                qa = q4q_ld32(b + qoff);
+                qb = q4q_ld32(b + qoff + 4);
+            } else {
+                qa = q4d_le32(b + qoff);
+                qb = q4d_le32(b + qoff + 4);
+            }
+            uint32_t sc0, sc1, mn0, mn1;
+            if (!hi64) {
+                sc0 = (s0 >> sh) & 63u;
+                sc1 = (s0 >> (sh + 8)) & 63u;
+                mn0 = (s1 >> sh) & 63u;
+                mn1 = (s1 >> (sh + 8)) & 63u;
+            } else {
+                const uint32_t b8 = (s2 >> sh) & 255u;
+                const uint32_t b9 = (s2 >> (sh + 8)) & 255u;
+                sc0               = (b8 & 15u) | (((s0 >> (sh + 6)) & 3u) << 4);
+                sc1               = (b9 & 15u) | (((s0 >> (sh + 14)) & 3u) << 4);
+                mn0               = (b8 >> 4) | (((s1 >> (sh + 6)) & 3u) << 4);
+                mn1               = (b9 >> 4) | (((s1 >> (sh + 14)) & 3u) << 4);
+            }
+            const float d    = q4_f16_to_f32((uint16_t) (dm & 0xffffu));
+            const float dmin = q4_f16_to_f32((uint16_t) (dm >> 16));
+            const float dl0  = d * (float) sc0;
+            const float ml0  = -(dmin * (float) mn0);
+            const float dl1  = d * (float) sc1;
+            const float ml1  = -(dmin * (float) mn1);
+
+            const int xoff = bi * 256 + xl;
+            Q4_UNROLL
+            for (int t = 0; t < TC; ++t) {
+                if (TC == 1 || t < a.T) {
+                    const float * xlo = a.x + (int64_t) t * a.ldx + xoff;
+                    float         l0, l1, l2, l3, h0, h1, h2, h3;
+                    if (xa16) {
+                        const q4f_w4 va0 = q4f_ld16(xlo);
+                        const q4f_w4 vb0 = q4f_ld16(xlo + 32);
+                        l0 = q4_as_f32(va0.v[0]); l1 = q4_as_f32(va0.v[1]); l2 = q4_as_f32(va0.v[2]); l3 = q4_as_f32(va0.v[3]);
+                        h0 = q4_as_f32(vb0.v[0]); h1 = q4_as_f32(vb0.v[1]); h2 = q4_as_f32(vb0.v[2]); h3 = q4_as_f32(vb0.v[3]);
+                    } else {
+                        l0 = xlo[0];  l1 = xlo[1];  l2 = xlo[2];  l3 = xlo[3];
+                        h0 = xlo[32]; h1 = xlo[33]; h2 = xlo[34]; h3 = xlo[35];
+                    }
+                    float slo = (float) (qa & 15u) * l0;
+                    slo       = q4_fma((float) ((qa >> 8) & 15u), l1, slo);
+                    slo       = q4_fma((float) ((qa >> 16) & 15u), l2, slo);
+                    slo       = q4_fma((float) ((qa >> 24) & 15u), l3, slo);
+                    float shi = (float) ((qa >> 4) & 15u) * h0;
+                    shi       = q4_fma((float) ((qa >> 12) & 15u), h1, shi);
+                    shi       = q4_fma((float) ((qa >> 20) & 15u), h2, shi);
+                    shi       = q4_fma((float) ((qa >> 28) & 15u), h3, shi);
+                    acc0[t]   = q4_fma(dl0, slo, acc0[t]);
+                    acc0[t]   = q4_fma(ml0, (l0 + l1) + (l2 + l3), acc0[t]);
+                    acc0[t]   = q4_fma(dl1, shi, acc0[t]);
+                    acc0[t]   = q4_fma(ml1, (h0 + h1) + (h2 + h3), acc0[t]);
+
+                    if (xa16) {
+                        const q4f_w4 va1 = q4f_ld16(xlo + 4);
+                        const q4f_w4 vb1 = q4f_ld16(xlo + 36);
+                        l0 = q4_as_f32(va1.v[0]); l1 = q4_as_f32(va1.v[1]); l2 = q4_as_f32(va1.v[2]); l3 = q4_as_f32(va1.v[3]);
+                        h0 = q4_as_f32(vb1.v[0]); h1 = q4_as_f32(vb1.v[1]); h2 = q4_as_f32(vb1.v[2]); h3 = q4_as_f32(vb1.v[3]);
+                    } else {
+                        l0 = xlo[4];  l1 = xlo[5];  l2 = xlo[6];  l3 = xlo[7];
+                        h0 = xlo[36]; h1 = xlo[37]; h2 = xlo[38]; h3 = xlo[39];
+                    }
+                    slo     = (float) (qb & 15u) * l0;
+                    slo     = q4_fma((float) ((qb >> 8) & 15u), l1, slo);
+                    slo     = q4_fma((float) ((qb >> 16) & 15u), l2, slo);
+                    slo     = q4_fma((float) ((qb >> 24) & 15u), l3, slo);
+                    shi     = (float) ((qb >> 4) & 15u) * h0;
+                    shi     = q4_fma((float) ((qb >> 12) & 15u), h1, shi);
+                    shi     = q4_fma((float) ((qb >> 20) & 15u), h2, shi);
+                    shi     = q4_fma((float) ((qb >> 28) & 15u), h3, shi);
+                    acc1[t] = q4_fma(dl0, slo, acc1[t]);
+                    acc1[t] = q4_fma(ml0, (l0 + l1) + (l2 + l3), acc1[t]);
+                    acc1[t] = q4_fma(dl1, shi, acc1[t]);
+                    acc1[t] = q4_fma(ml1, (h0 + h1) + (h2 + h3), acc1[t]);
+                }
+            }
+        }
+    }
+
+    if constexpr (G16 == 1) {
+        Q4_UNROLL
+        for (int t = 0; t < TC; ++t) {
+            if (TC == 1 || t < a.T) {
+                float v0 = acc0[t];
+                float v1 = acc1[t];
+                v0       = v0 + q4_shfl_xor(it, v0, 4);
+                v1       = v1 + q4_shfl_xor(it, v1, 4);
+                v0       = v0 + q4_shfl_xor(it, v0, 2);
+                v1       = v1 + q4_shfl_xor(it, v1, 2);
+                v0       = v0 + q4_shfl_xor(it, v0, 1);
+                v1       = v1 + q4_shfl_xor(it, v1, 1);
+                float s16 = v0 + v1;
+                float v   = s16 + q4_shfl_xor(it, s16, 8);
+                if (live && lane == 0) {
+                    q4k_mm_store<q4::T_Q4_K>(a, r, t, v);
+                }
+            }
+        }
+    } else {
+        float *   red = (float *) lds;
+        const int l8  = lane & 7;
+        const int h8  = lane >> 3;
+        Q4_UNROLL
+        for (int t = 0; t < TC; ++t) {
+            float v0 = acc0[t];
+            float v1 = acc1[t];
+            v0       = v0 + q4_shfl_xor(it, v0, 4);
+            v1       = v1 + q4_shfl_xor(it, v1, 4);
+            v0       = v0 + q4_shfl_xor(it, v0, 2);
+            v1       = v1 + q4_shfl_xor(it, v1, 2);
+            v0       = v0 + q4_shfl_xor(it, v0, 1);
+            v1       = v1 + q4_shfl_xor(it, v1, 1);
+            if (l8 == 0) {
+                red[t * (2 * NHW) + 2 * hw + h8] = v0 + v1;
+            }
+        }
+        q4_sync(it);
+        if (live && gi == 0 && lane == 0) {
+            const int g0 = 2 * rho * G16;
+            Q4_UNROLL
+            for (int t = 0; t < TC; ++t) {
+                if (TC == 1 || t < a.T) {
+                    float v = red[t * (2 * NHW) + g0];
+                    Q4_UNROLL
+                    for (int k = 1; k < 2 * G16; ++k) {
+                        v = v + red[t * (2 * NHW) + g0 + k];
+                    }
+                    q4k_mm_store<q4::T_Q4_K>(a, r, t, v);
                 }
             }
         }
@@ -835,6 +1011,7 @@ inline void q4x_check(const q4a_mm & a, const char * what, const q4f_plan * p = 
     }
 }
 
-void q4g_gemv_exact(q4g_stream_t s, const q4a_mm & a, int force_g = 0, int force_nck = 0, bool sm86_decode = false);
+void q4g_gemv_exact(q4g_stream_t s, const q4a_mm & a, int force_g = 0, int force_nck = 0, bool tiled_decode = false,
+                    int scale_cu = 0);
 bool q4g_gemv_exact_supported(uint32_t type);
 void q4g_gemv_exact_check();  // at context creation (rule R4)

@@ -3,7 +3,7 @@
 **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** (Qwen; 35 B parameters, about 3 B active for a token,
 Apache-2.0) runs on its own engine, `maya-qwen4moe` (`src/qwen4moe/`), written from scratch for this model:
 llama.cpp's PR #33626 at commit `c1ba741d` is its specification, and [qwen4moe/SPEC.md](qwen4moe/SPEC.md) gives the
-maths in our words. It reads unsloth's GGUF quants in place - the files are not converted and no pack is built.
+maths in our words. It reads unsloth's and ISTA-DASLab's GGUF quants in place - the files are not converted and no pack is built.
 The engine's own plan and feature list are in [QWEN4MOE_PLAN.md](QWEN4MOE_PLAN.md). Back to the
 [models](MODELS.md).
 
@@ -38,39 +38,33 @@ MTP block, the model's own drafting layer. Pictures come from a Qwen3-VL tower i
 
 ## Where it runs
 
-The engine has a CPU reference and native CUDA, HIP and SYCL backends. Which GPU backend is available depends on
-the build: `maya-qwen4moe --backends` reports its compiled backends, and the engine's `--backend` selects one.
-The setup maps Maya's selected hardware backend to one the engine carries, otherwise to the CPU; inspect the
-generated config and startup log when diagnosing a slow start. The setup's PC checks and the engine's backend
-selection are separate steps.
-
-Real GGUF inference is available: v1.2.5 has been exercised on an SM80 CMP170HX with UD-Q4_K_XL, GPU experts and Q8 KV,
-the n-gram table in RAM, and native API answers. This is one hardware/quant qualification, not evidence that every
-quant or backend has been tested. Source-build settings and per-backend capabilities still matter.
+The engine runs on **NVIDIA GPUs (CUDA, from the V100 / `sm_70` on)**, **AMD Radeon GPUs on Linux (HIP)**, **Intel Arc discrete GPUs (SYCL, preview)**, and **x86-64 CPUs** (Linux and Windows). On NVIDIA and AMD, several cards can share a model through automatic layer splitting (`--gpus`, `--layer-split auto`).
 
 | | |
 | --- | --- |
-| Linux, x86-64 CPU | the FP32 reference, with the CPU lanes this build and processor support |
-| Windows | the engine's Windows layer and the setup's `START-MAYA.bat` are in the tree; the Windows CI job builds the CPU path and compile-checks the GPU backends, by hand |
-| NVIDIA (CUDA), AMD (HIP), Intel Arc (SYCL) | native backends selected from those compiled into the engine; hardware and feature coverage are backend-specific |
+| NVIDIA (`sm_70` and newer, CUDA) | one GPU, or several cards sharing the model via layer split; Linux and Windows |
+| AMD Radeon / Ryzen AI Max (HIP) | Linux; one or several GPUs via layer split |
+| Intel Arc discrete GPUs (SYCL, preview) | Battlemage (`bmg_g21`) and Alchemist (`acm_g10`), Windows and Linux (WSL2); Level Zero by default |
+| Linux / Windows x86-64 CPU | runs without a GPU, or holds overflow experts in RAM when a quant does not fit VRAM |
 | macOS | not supported: the setup says so and stops |
+
+For a source build, `maya-qwen4moe --backends` lists the compiled backends and `--backend` selects one. Check the
+generated config and startup log when diagnosing unexpected CPU execution: the setup's hardware detection and
+the engine's compiled backend selection are separate steps. One hardware/quant qualification does not validate
+every listed backend, quant or full 1M conversation.
 
 ## The files
 
-Unsloth's 23 GGUF quants, all of the same model, at one pinned revision of
-[unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (`85a51187`). A quant's last part is
-its engram table; the sizes below are the files' sizes in GB (the setup rounds the total to whole GB): the main
+Unsloth's 23 GGUF quants at one pinned revision of
+[unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (`85a51187`), plus four GSQ-RCO quants from
+[ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF) (`59927ab1`). A quant's last part is
+its engram table (unsloth) or the standalone table from Maya's repo (ISTA-DASLab); the sizes below are the files' sizes in GB (the setup rounds the total to whole GB): the main
 file(s) (what goes to the GPUs, or to RAM), the engram table (kept in RAM), and the whole download.
 
-The setup downloads the weights from that repo and the side files - the engram table each quant reads, the MTP file
-and the vision files - from Maya's own copy of them,
-[peasantsmith/Qwen4-35B-A3B-Maya-GGUF](https://huggingface.co/peasantsmith/Qwen4-35B-A3B-Maya-GGUF)
-(`19701451`): the same files, byte for byte, so the sizes and sha256 are the same. The table arrives as a file of its
-own (`engram/<type>.gguf_file`), which the engine reads with `--ple`, so the quant's last part is not downloaded; a
-quant already installed with that part keeps it and downloads nothing more. The drafter and the projector are
-recorded there from the same revision for the flags that take them: the Q8_0 MTP file once the engine has `--mtp`,
-the projector once `--serve` reads pictures (it takes `--mmproj` with `--encode-image` today, so the setup fetches
-neither and the model reads text).
+The setup downloads the weights from unsloth's or ISTA-DASLab's repo and the side files - the engram table each quant reads, the updated Q8_0 MTP drafter (`MTP/mtp-Qwen4-35B-A3B-20261207-Q8_0.gguf`) and the vision projector (`mmproj-*.gguf`) - from Maya's own repo,
+[peasantsmith/Qwen4-35B-A3B-Maya-GGUF](https://huggingface.co/peasantsmith/Qwen4-35B-A3B-Maya-GGUF). The engram table arrives as a file of its
+own (`engram/<type>.gguf_file`), which the engine reads with `--ple`, so unsloth's quant's last part is not downloaded; a
+quant already installed with that part keeps it and downloads nothing more. ISTA-DASLab's four GSQ-RCO quants pair with Maya's Q8_0 engram table (`engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file`).
 
 | Quant | Setup id (`--model`) | Main file(s) | Engram table | Download |
 | --- | --- | ---: | ---: | ---: |
@@ -98,6 +92,15 @@ neither and the model reads text).
 | **UD-Q8_K_XL** | `qwen4-ud-q8_k_xl` | 40.5 GB | 21.8 GB | 62.3 GB |
 | **BF16** | `qwen4-bf16` | 71.9 GB | 41.0 GB | 112.8 GB |
 
+And ISTA-DASLab's four GSQ-RCO quants (paired with Maya's Q8_0 engram table):
+
+| Quant | Setup id (`--model`) | Main file | Engram table | Download |
+| --- | --- | ---: | ---: | ---: |
+| **GSQ-RCO-IQ2_S** | `qwen4-gsq-rco-iq2_s` | 13.4 GB | 21.8 GB | 35.2 GB |
+| **GSQ-RCO-Q2_K_XL** | `qwen4-gsq-rco-q2_k_xl` | 14.5 GB | 21.8 GB | 36.2 GB |
+| **GSQ-RCO-IQ3_XXS** | `qwen4-gsq-rco-iq3_xxs` | 15.5 GB | 21.8 GB | 37.3 GB |
+| **GSQ-RCO-IQ3_S** | `qwen4-gsq-rco-iq3_s` | 16.6 GB | 21.8 GB | 38.4 GB |
+
 The engram table is IQ4_NL up to UD-Q4_K_XL (11.5 GB), Q5_1 in the UD-Q5_K ones (15.4 GB), Q8_0 from UD-Q6_K up
 (21.8 GB) and BF16 in the BF16 quant (41.0 GB). Every file is pinned by size and sha256 in
 `tools/qwen4/download.json`; the setup checks each one after the download and when a copy is already in the folder.
@@ -114,8 +117,7 @@ The folder mirrors the repo - `<quant>/` with the parts, `engram/` and `MTP/` wh
 ./maya.sh --setup --model qwen4 --model-dir /path/to/Qwen4-35B-A3B   # GGUF files you already have
 ```
 
-On Windows: `START-MAYA.bat --setup --model ...`, the same way. The setup checks the PC first; the engine's compiled
-backends then determine its compute path ([where it runs](#where-it-runs)). `--model qwen4-ud-q4_k_xl` and
+On Windows: `START-MAYA.bat --setup --model ...`, the same way. `--model qwen4-ud-q4_k_xl` and
 `--qwen4moe-quant UD-Q4_K_XL` name the same quant, in any case; `--model qwen4` alone leaves it to the question.
 `--model-dir` takes the folder with the files (a split quant's part 1 is what the engine is given: `--model` in its
 config), and a dense Qwen4 file there is refused.
@@ -132,48 +134,22 @@ dashboard shows the model as "Qwen4-35B-A3B · UD-Q4_K_XL", and the API calls it
 suggested answer, `--context` the context, `--calibrate` clears what the engine measured on this PC, `--bench` runs
 its standard speed test, and `--check --model qwen4` only checks the PC and prints which quant it would suggest.
 
-## What it suggests for a PC
-
-With no quant named, the setup uses its fit planner to suggest a quant up to UD-Q8_K_XL; BF16 is chosen by name.
-The estimate accounts for the compute card, KV format, context, working memory and RAM headroom. It keeps at least
-a 256K context in the suggestion's fit calculation. The engram table remains on the host, with 16 rows read per token.
-
-In v1.2.5 the GPU backend computes on the first selected card: do not add several discrete cards' VRAM to predict
-which quant fits. The setup's `engine_cards()` follows that single-card scope. Experts that do not fit can use the
-host tiers; inspect actual expert placement and memory at startup rather than treating a download size as VRAM use.
-CPU fallback has a different RAM and throughput budget.
-
 ## Drafting
 
-Every main file carries the model's MTP block, used by native MTP drafting (plan section 6, D8). The separately
-catalogued Q8_0 MTP file needs an engine with an external `--mtp` option; the v1.2.5 CLI does not advertise that
-option, so it must not be confused with the working in-model MTP block. The setup takes `--drafting off`, `on` or `mtp`
-(otherwise `auto`, so `--drafting off` skips it) and writes the choice into the config: `auto` is meant to measure once
-on this PC whether drafting pays and keep the answer in
-`<model folder>/maya-qwen4moe/qwen4moe-calibration-<quant>.txt`.
-
-Native MTP drafting and prompt lookup are implemented. The engine accepts `--drafting off|mtp|lookup|mtp+lookup`
-as well as `auto` and `on`; a backend must expose the required draft capability. The CPU reference can also expose
-the loaded MTP block. Read the actual offered/accepted draft counters when comparing settings.
-
-The v1.2.5 multi-slot serving path is a separate limitation: `--parallel` above one does not instantiate the
-single-slot speculative decoder, even when INFO reports MTP enabled. An MTP capability flag alone therefore does
-not prove that a concurrent run drafted tokens. Qualify output parity and actual drafting for the chosen path.
+Every main file carries the model's MTP block (`blk.40`), and Maya also hosts the updated 2.0 GB Q8_0 MTP drafter (`MTP/mtp-Qwen4-35B-A3B-20261207-Q8_0.gguf`, passed via `--mtp`). Setup defaults to the updated Q8_0 drafter (`--qwen4moe-mtp q8`), sharing matching embedding and output weights with the trunk to keep extra VRAM low; `--qwen4moe-mtp builtin` keeps the main file's built-in MTP block. The default draft window is `4` (up to 3 drafted tokens per step), and `--drafting auto` measures the best drafting mode and window on your PC and saves it to `<model folder>/maya-qwen4moe/qwen4moe-calibration-<quant>.txt` (`--drafting off` disables drafting; on 12 GB Intel Arc cards drafting defaults to off).
 
 ## Pictures
 
-`mmproj-F16.gguf` (0.9 GB) is the default vision file: Volta has no BF16, and F32 (1.8 GB) doubles the size for no
-gain (plan section 6, D9). BF16, F32 and off are offered too (`--qwen4moe-vision`, `--no-vision`). The Qwen3-VL tower
-and the mmproj loader are in the engine; `--mmproj` and `--encode-image` are accepted options. The setup can write
-the projector into the config. Image generation additionally requires a backend that accepts embedding inputs:
-the CPU reference exposes that capability, while the v1.2.5 device backend rejects embedding rows. A text-only
-config or an unsupported backend should not be presented as a qualified vision run.
+`mmproj-F16.gguf` (0.9 GB) is the default vision file: Volta has no BF16 arithmetic, and F32 (1.8 GB) doubles the size for no
+gain (plan section 6, D9). `BF16`, `F32` and `off` are offered too (`--qwen4moe-vision`, `--no-vision`). The Qwen3-VL vision encoder (`--mmproj`) runs across CPU and GPU backends (NVIDIA CUDA, AMD HIP and Intel Arc SYCL).
 
 ## Context and memory
 
-The setup defaults to 128K context and Q8 KV, with choices from 8K to the model's native 1M. The standalone engine's
-fallback context is separate from the setup's explicit `--ctx` argument. A configured limit is not a measured
-quality result at that length. With several slots, distinguish the per-sequence limit from a shared token pool.
+The setup defaults to **128K context and Q8 KV** (`DEFAULT_CONTEXT` and `DEFAULT_KV` in
+`tools/qwen4moe_setup.py`), with choices from 8K to the model's native 1M. The standalone engine's fallback context
+is separate from the setup's explicit `--ctx` argument. A configured limit is not a measured quality result at that
+length; qualify the chosen quant, backend and drafting mode. With several slots, distinguish the per-sequence
+limit from the aggregate cache allocation.
 
 The CPU reference keeps the whole conversation state in FP32: about 47 KB a token (the K and V of the ten attention
 layers, their raw indexer keys and the pooled keys) plus a fixed 63 MiB a conversation (the thirty DeltaNet states,
@@ -196,8 +172,8 @@ and `/health`.
   and Anthropic's thinking blocks. Four levels: off (also `none`, `minimal`, `no_think`), low, high (the model's own
   default) and max (`xhigh`); `medium` is read as high. The level is the system turn's "Reasoning effort is set to X."
   line. A thinking budget is closed at the end of a sentence or a line, not mid-word, and the answer goes on from
-  there. The engine's native budget and soft-close keys are documented in
-  [PROTOCOL.md](qwen4moe/PROTOCOL.md).
+  there; on this branch the server does the closing (the engine's own soft close, `think_soft`, is a later key -
+  [PROTOCOL.md](qwen4moe/PROTOCOL.md) 6.4).
 - **Sampling and stops**: temperature, top-p, top-k, min-p, the three penalties with `penalty_last_n`, `seed`,
   `logit_bias`, stop sequences and logprobs. Where an answer ends is llama.cpp's end set for the Qwen4 vocabulary
   (five ids by default: 248044 `<|endoftext|>`, 248046 `<|im_end|>`, and the FIM pad, repo and file-separator
@@ -211,19 +187,14 @@ and `/health`.
   `--ablation off` skips it), loaded and off by default, projected on the CPU, CUDA, HIP and SYCL backends
   ([SETTINGS.md](SETTINGS.md#refusal-ablation-per-request-ablate)). A request without it gets the same tokens as
   with no direction file loaded.
-- The **loop guard** is on by default, as for every model; audio is refused with a 400 ("audio is not supported for
-  Qwen4"). Multiple conversation slots are available through `--parallel`; that does not itself guarantee batched
-  GPU computation. Picture support depends on the projector and the backend's embedding-input capability.
+- The **loop guard** is on by default, as for every model; one answer at a time; audio is refused with a 400 ("audio
+  is not supported for Qwen4").
 
-## Current limits
+## Not yet
 
-- **Multi-GPU:** the released v1.2.5 Qwen4 device backend uses one card. Layer splitting, tensor parallelism and
-  expert parallelism from separate author branches must not be described as released capabilities.
-- **Parallel drafting:** the multi-slot limitation described above is distinct from single-slot MTP and lookup.
-- **Vision and other backends:** compiled options are not evidence of an end-to-end hardware qualification;
-  check the backend's capabilities and the matching tests.
-- **Coverage:** a run with one quant or one context does not validate all 23 quants or a full 1M conversation.
-
-Alternative PLE tables are accepted through `--ple`. A separate Q8_0 MTP file remains gated by the built engine's
-options: v1.2.5 has in-model MTP drafting but no external `--mtp` flag. [QWEN4MOE_PLAN.md](QWEN4MOE_PLAN.md) retains
-the development plan; its pre-merge checklist is not a current feature matrix.
+- the networked part server;
+- the mixed AMD + NVIDIA helper GPU;
+- the aarch64 and ppc64le CPU targets;
+- one answer at a time (`--parallel` takes a number; this build runs one conversation);
+- tensor parallel and expert parallel (`--tp`, `--ep`);
+- control vectors (`cvec`).

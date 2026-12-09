@@ -2302,14 +2302,53 @@ def choose_gpus(a, found, min_cc: int = MIN_CC, family: str = "", before=None) -
         return best
     opts = ([best[:MAX_GPUS]] if len(best) > 2 else []) + [best[:2], best[:1]]
     rec, default = 0, 0                                # (the recommended answer, and the one Enter / --yes takes)
+    if family == "qwen4moe":
+        # When a specific quant or model folder is named up front, pick one GPU if it fits resident there, else the
+        # smallest multi-GPU set that fits it resident (or all cards when hybrid across them, e.g. 2x 12 GB + Q4_K_XL).
+        q_name, own_gb = None, None
+        q_arg = getattr(a, "qwen4moe_quant", None)
+        if q_arg:
+            q_name = Q4S.name_of(q_arg)
+        else:
+            given = getattr(a, "model_dir", None) or getattr(a, "gguf_dir", None)
+            if given:
+                gd = Path(given).expanduser()
+                gd = gd.parent if gd.is_file() else gd
+                if gd.is_dir():
+                    q_name = Q4S.find_quant(Q4S.load_manifest(), gd)
+                    if not q_name:
+                        own_gb = sum(f.stat().st_size for f in gd.glob("*.gguf")
+                                     if not f.name.startswith("mmproj-")) / 1e9 or None
+        if q_name:
+            ram_gb = mem_gb()[0]
+            ctx_h = getattr(a, "context", None) or Q4S.DEFAULT_CONTEXT
+            kv_h = Q4S.kv_of(getattr(a, "qwen4moe_kv", None))
+            # Check smallest option first: [best[:1]], [best[:2]], [best[:MAX_GPUS]].
+            picked_i = None
+            for i in range(len(opts) - 1, -1, -1):
+                v = Q4S.fit_verdict(q_name, [g["vram_gb"] for g in opts[i]], ram_gb, ctx_h, kv_h, ram_total_gb=ram_gb)
+                if v.get("mode") == "gpu":
+                    picked_i = i
+                    break
+            rec = default = 0 if picked_i is None else picked_i
+        elif own_gb is not None:
+            picked_i = None
+            for i in range(len(opts) - 1, -1, -1):
+                if own_gb <= sum(max(g["vram_gb"] - 2.0, 0.0) for g in opts[i]):
+                    picked_i = i
+                    break
+            rec = default = 0 if picked_i is None else picked_i
     if kept_gs:
         at = next((i for i, gs in enumerate(opts) if [g["index"] for g in gs] == kept), None)
         if at is None:                                 # (another set: offered first, the recommended one after it)
             opts.insert(0, kept_gs)
-            at, rec = 0, 1
+            at, rec = 0, rec + 1
         default = at
     labels = [label(gs) + (" - as set up before" if kept_gs and i == default else "") for i, gs in enumerate(opts)]
-    intro = (["MiniMax-M3.1-Flash runs best on all of them: the GPUs share the layers (or split them in groups where",
+    intro = (["Qwen4-35B-A3B can run on one GPU, or split its layers across several cards when the model does not fit",
+              "one card: each card holds its own layers and KV cache, and long prompts pipeline across them."]
+             if family == "qwen4moe" else
+             ["MiniMax-M3.1-Flash runs best on all of them: the GPUs share the layers (or split them in groups where",
               "that measures faster), and the more VRAM, the fewer experts the CPU computes."]
              if family == "minimax" else
              [f"{HY4} runs best on all of them: the largest group of equal GPUs shares every layer (tensor parallel),",
@@ -5056,14 +5095,15 @@ def qwen4_about() -> str:
     """Qwen4-35B-A3B's row in the setup's model list."""
     man = Q4S.load_manifest()
     names = Q4S.listed(man)
-    sizes = (f" ({names[0]} {Q4S.download_gb(man, names[0]):.0f} GB to {names[-1]} "
-             f"{Q4S.download_gb(man, names[-1]):.0f} GB)") if names else ""
+    by_size = sorted(names, key=lambda n: Q4S.download_gb(man, n) or 0.0)
+    sizes = (f" ({by_size[0]} {Q4S.download_gb(man, by_size[0]):.0f} GB to {by_size[-1]} "
+             f"{Q4S.download_gb(man, by_size[-1]):.0f} GB)") if by_size else ""
     gpu = [b for b in ("cuda", "hip", "sycl") if b in Q4S.ENGINE_BACKENDS]
     where = ("NVIDIA from V100 on, AMD" + (" and Intel Arc" if "sycl" in gpu else "") + ", Linux or Windows; the "
              "experts that do not fit in VRAM kept in RAM (a PC with no such GPU computes on the CPU, slower)") if gpu else \
         "on the CPU for now (its NVIDIA, AMD and Intel kernels are on the way), Linux or Windows"
-    got = (f"unsloth's {len(Q4S.OFFERED)} GGUF quants read in place{sizes}, the one that fits this PC suggested"
-           if names else f"a GGUF of it you already have (--model-dir; unsloth's {len(Q4S.OFFERED)} quants to "
+    got = (f"{len(Q4S.OFFERED)} GGUF quants (unsloth and ISTA-DASLab) read in place{sizes}, the one that fits this PC suggested"
+           if names else f"a GGUF of it you already have (--model-dir; {len(Q4S.OFFERED)} quants to "
            "download come with Maya's download list)")
     return (f"Qwen's {QWEN4_SHOWN} (35B, 8 of 256 experts a token, about 3B active) on its own engine, "
             f"maya-qwen4moe: {got}; {where}; its reasoning efforts, tool calls, up to a 1M context; Apache-2.0.")
@@ -6460,6 +6500,60 @@ def skip_start_calibrations(cfg_path: Path, cfg: dict, why: str) -> None:
 HY4_Q4X_ENV = "HY4_Q4X"                            # maya-hy4's 4-bit expert copies: 2 / unset measured, 1 on, 0 off
 
 
+def qwen4_mtp_migrate(cfg_path: Path, cfg: dict, a=None, unattended: bool = False) -> dict:
+    """An existing Qwen4 config from before v1.2.6 (no --mtp in args, not explicitly opted out with --qwen4moe-mtp
+    builtin): wire the updated Q8_0 MTP drafter (2.0 GB, without re-downloading the model) once the engine takes --mtp.
+    If the file is already on disk it is wired immediately; on an interactive start it offers the 2.0 GB download;
+    unattended / --bench starts never block or prompt."""
+    if not Q4S.is_config(cfg) or cfg.get("backend") == "intel":
+        return cfg
+    args = [str(x) for x in (cfg.get("args") or [])]
+    if Q4S.MTP_FLAG in args or Q4S.drafting_of(None, args) == "off":
+        return cfg
+    inst = cfg.get("installer") or {}
+    if inst.get("mtp_explicit"):
+        return cfg
+    if Q4S.MTP_FLAG not in qwen4_engine_flags():
+        return cfg
+    man = Q4S.load_manifest()
+    model_dir = Path(inst["model_dir"]) if inst.get("model_dir") else None
+    if model_dir is None:
+        mpath = Path(args[args.index("--model") + 1]) if "--model" in args[:-1] else None
+        model_dir = mpath.parent if mpath is not None else None
+    if model_dir is None:
+        return cfg
+    want = Q4S.mtp_want(man, model_dir)
+    if want is None:
+        return cfg
+    have = want.local.is_file() and want.local.stat().st_size == want.pin.size
+    if not have:
+        if unattended or getattr(a, "bench", False):
+            if not getattr(a, "bench", False):
+                say(f"  ({cfg_path.name}: an updated Q8_0 MTP drafter ({want.pin.size / 1e9:.1f} GB) is available; "
+                    f"run {ME} --setup --download-model to add it without re-downloading the model)")
+            return cfg
+        free = shutil.disk_usage(existing(want.local.parent)).free
+        if free < want.pin.size + 3e9:
+            return cfg
+        folder_hub = want.hub.rpartition("/")[0]
+        dl_meta = {"about": f"the updated MTP drafter of {QWEN4_SHOWN} (Q8_0, keeps your model shards)",
+                   "repo": want.pin.repo, "revision": want.pin.revision, "folder": folder_hub,
+                   "files": {want.local.name: want.pin.size}, "sha256": {want.local.name: want.pin.sha256},
+                   "download_gb": want.pin.size / 1e9}
+        if not offer_download(a, "the updated MTP drafter", want.local.parent, [want.local], dl_meta):
+            warn(f"{cfg_path.name}: updated MTP drafter not downloaded - keeping the model's built-in MTP block "
+                 f"({ME} --setup --qwen4moe-mtp builtin silences this offer)")
+            return cfg
+    if not want.local.is_file() or not sha256_checked(want.local, want.pin.sha256):
+        return cfg
+    out = json.loads(json.dumps(cfg))
+    out.setdefault("args", []).extend([Q4S.MTP_FLAG, str(want.local)])
+    out.setdefault("installer", {})["mtp"] = "q8"
+    cfg_path.write_text(json.dumps(N.env_out(out), indent=1), encoding="utf-8")
+    ok(f"{cfg_path.name}: using the updated Q8_0 MTP drafter ({want.local.name})")
+    return out
+
+
 def q4x_config_migrate(cfg_path: Path, cfg: dict) -> dict:
     """A Hy4-Flash config whose env still carries the HY4_Q4X an earlier start's CPU lane check wrote (1.1.69 and
     before, installer.q4x_calibration "on" / "off" - often measured on cold experts, so starts flipped): that value
@@ -7665,6 +7759,8 @@ def server_command(cfg_path: Path, a) -> tuple:
     # Hy4-Flash's 4-bit expert copies: measured by the engine once its experts are warm, remembered per PC (no start of
     # its own for it any more); a verdict an earlier start's check wrote into the config is dropped for the engine's
     cfg = q4x_config_migrate(cfg_path, cfg)
+    if q4:
+        cfg = qwen4_mtp_migrate(cfg_path, cfg, a, unattended=unattended)
     args = cfg.get("args") or []
     port = a.port or cfg.get("port") or 8080
     host = a.host or cfg.get("host") or "127.0.0.1"
@@ -13739,7 +13835,7 @@ def qwen4_choose_quant(a, prev: dict, man: dict, vrams: list, ram_gb: float, ctx
     if given:
         key = Q4S.key_of(given)
         if key is None:
-            fail(f"--qwen4moe-quant {given}: not one of unsloth's {QWEN4_SHOWN} quants",
+            fail(f"--qwen4moe-quant {given}: not a known {QWEN4_SHOWN} quant",
                  "one of: " + ", ".join(Q4S.OFFERED))
         return key
     names = Q4S.listed(man)
@@ -13761,7 +13857,7 @@ def qwen4_choose_quant(a, prev: dict, man: dict, vrams: list, ram_gb: float, ctx
                 f"{Q4S.where_text(v['mode'], bool(vrams))} at {context_label(ctx)}; {Q4S.download_gb(man, n):.0f} GB "
                 "to download")
     rows = [row(n) for n in names]
-    pick = choose("Quant?", [f"Which of unsloth's GGUF quants of {QWEN4_SHOWN} to set up (suggested: the largest "
+    pick = choose("Quant?", [f"Which GGUF quant of {QWEN4_SHOWN} (unsloth or ISTA-DASLab) to set up (suggested: the largest "
                              f"whose main file fits this PC's GPUs with room for a "
                              f"{context_label(Q4S.CONTEXT_FLOOR)} context; any of them runs - from the drive, slower, "
                              "where the memory does not hold it):"],
@@ -13796,7 +13892,7 @@ def qwen4_files_step(a, man: dict, key: str, d: Path, options: dict, flags: froz
                  f"{free / 1e9:.0f} GB are free ({short:.0f} GB short)",
                  f"free some space, or put the model on another drive: {ME} --setup --models-dir " +
                  (r"D:\Maya-models" if WIN else "/path/on/nvme"))
-    for folder, files, m in Q4S.groups(p, f"{QWEN4_SHOWN} in unsloth's GGUF quant {p['name']} ({Q4S.LICENSE})"):
+    for folder, files, m in Q4S.groups(p, f"{QWEN4_SHOWN} in {Q4S.maker_of(p['name'])}'s GGUF quant {p['name']} ({Q4S.LICENSE})"):
         roles = {w.role for w in p["wants"] if w.local in files}
         what = Q4S.shown(key, m["download_gb"]) if "part" in roles else "the engram table" if "table" in roles else \
             "the vision file" if roles == {"mmproj"} else "the MTP file"
@@ -13916,7 +14012,8 @@ def write_config_qwen4moe(a, pc: dict, meta: dict, first: Path, tok: Path, ctx: 
         kept = [k for k in kept if not k.startswith("--reserve-gb ")]
         ok(f"VRAM kept free on each GPU: {a.vram_reserve_mib} MiB (--vram-reserve-mib: {put})")
     quant = Q4S.name_of(key) or "own"
-    inst = Q4S.installer(key, quant, drafting, options.get("table"), options.get("mtp"), options.get("vision"))
+    inst = Q4S.installer(key, quant, drafting, options.get("table"), options.get("mtp"), options.get("vision"),
+                         mtp_explicit=bool(options.get("mtp_explicit")))
     sampling, effort = Q4S.defaults(inst)              # (the model's own, every setup)
     cfg = {"exe": str(QWEN4_EXE), "backend": pc.get("backend", "cuda"), "gpu": gpus, "args": args, "cwd": str(ROOT),
            "tokenizer": str(tok), "chat_template": str(tok / "chat_template.jinja"),
@@ -13951,7 +14048,7 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
     """Qwen4-35B-A3B's steps 1-8 (docs/QWEN4MOE_PLAN.md 3B): the PC (check_pc: NVIDIA from V100 on, AMD, Intel Arc as
     an experiment - text only, no drafting there yet; a Mac refused), the quant (--qwen4moe-quant / --model's, the one
     a folder holds, else asked with the one that fits this PC suggested: plan D7), the context, drafting, the engram
-    table, MTP and pictures (plan D8, D9: the MTP block and mmproj-F16 by default), the engine (build/maya-qwen4moe),
+    table, MTP and pictures (plan D8, D9: the updated Q8_0 MTP file from Maya's repo and mmproj-F16 by default), the engine (build/maya-qwen4moe),
     the files (pinned by the manifest, the disk checked first, sha256-checked) or a Qwen4 MoE GGUF of the user's own
     (--model-dir, tools/qwen4moe_detect.py: a dense Qwen4 refused), the tokenizer and the chat template, the config.
     What is faster on a PC the engine measures at its first start and keeps in its calibration file (--cal-file)."""
@@ -14001,8 +14098,8 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
         ok(own.line())
     else:
         main = Q4S.main_gb(man, Q4S.name_of(key)) or 0.0
-        ok(f"model: {Q4S.shown(key, Q4S.download_gb(man, Q4S.name_of(key)))} - Qwen's {QWEN4_SHOWN} in unsloth's GGUF "
-           f"quant ({Q4S.LICENSE})")
+        ok(f"model: {Q4S.shown(key, Q4S.download_gb(man, Q4S.name_of(key)))} - Qwen's {QWEN4_SHOWN} in "
+           f"{Q4S.maker_of(key)}'s GGUF quant ({Q4S.LICENSE})")
     # (int8 / Q8_0 rows by default, owner 4 Dec 2026; F16 stays the option)
     kv = Q4S.kv_of(getattr(a, "qwen4moe_kv", None), prev_kv)
     # (the fit planner's hardware: each GPU's free memory and the RAM; an APU's budget is min(GPU free, the RAM
@@ -14023,12 +14120,11 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
         # (a quant is never refused as too big: the verdict names the mode - resident, hybrid, unified memory or
         #  drive - and says roughly how fast it is; owner, 4 Dec 2026)
         whole = main if own is not None else (Q4S.download_gb(man, Q4S.name_of(key)) or main)
-        cards = Q4S.engine_cards(vrams)                    # (one card: the GPU backend runs one device)
+        cards = Q4S.engine_cards(vrams)
         (warn if verdict["mode"] == "drive" else ok)(
             f"fit: {verdict['line']} - {whole:.1f} GB of files, {verdict['cache_gb']:.1f} GB of cache at "
             f"{context_label(ctx)}, {sum(cards):.0f} GB of GPU memory here" +
-            (f" (of {sum(vrams):.0f} GB in {len(vrams)} cards: the engine's GPU backend computes on one device, its "
-             f"experts go to RAM where the model does not fit it)" if len(vrams) > 1 else ""))
+            (f" (layer split across {len(cards)} cards)" if len(cards) > 1 else ""))
     drafting = Q4S.drafting_of(getattr(a, "drafting", None), prev_args)
     if intel and drafting != "off":                    # (plan D3: drafting on Intel GPUs comes later)
         drafting = "off"
@@ -14039,10 +14135,17 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
                 "faster, and keeps the result"}[drafting]))
     same = config_family(prev) == "qwen4moe"
     table = getattr(a, "qwen4moe_engram", None) or (inst.get("engram") if same else None)
-    mtp = getattr(a, "qwen4moe_mtp", None) or (inst.get("mtp") if same else None) or "builtin"
+    # Pre-v1.2.6 configs wrote "mtp": "builtin" because that was the previous default, not an explicit opt-out.
+    # Upgrade them to DEFAULT_MTP ("q8") on re-setup unless they explicitly chose --qwen4moe-mtp builtin.
+    given_mtp = getattr(a, "qwen4moe_mtp", None)
+    prev_mtp = inst.get("mtp") if same else None
+    if prev_mtp == "builtin" and not inst.get("mtp_explicit"):
+        prev_mtp = None
+    mtp = given_mtp or prev_mtp or Q4S.DEFAULT_MTP
+    mtp_explicit = (given_mtp == "builtin") or (mtp == "builtin" and bool(inst.get("mtp_explicit")) and given_mtp is None)
     vision = "off" if getattr(a, "no_vision", False) else \
         getattr(a, "qwen4moe_vision", None) or (inst.get("vision") if same else None) or Q4S.DEFAULT_VISION
-    options = {"table": table, "mtp": mtp, "vision": vision, "drafting": drafting}
+    options = {"table": table, "mtp": mtp, "mtp_explicit": mtp_explicit, "vision": vision, "drafting": drafting}
     said = ("the quant's own last file (--qwen4moe-engram own)" if table == "own" else
             f"the {table} table of the repo's engram/ folder" if table else
             "its own type from the repo's engram/ folder (its last file where that is the same repo)",
@@ -14125,7 +14228,7 @@ def model_option(a) -> str | None:
     if getattr(a, "qwen4moe_quant", None):             # (any name of one of unsloth's quants: "UD-Q4_K_XL" too)
         k = Q4S.key_of(a.qwen4moe_quant)
         if k is None:
-            return (f"--qwen4moe-quant {a.qwen4moe_quant}: not one of unsloth's {QWEN4_SHOWN} quants - one of "
+            return (f"--qwen4moe-quant {a.qwen4moe_quant}: not a known {QWEN4_SHOWN} quant - one of "
                     + ", ".join(Q4S.OFFERED))
         a.qwen4moe_quant = k
     if not a.model:
@@ -14269,8 +14372,9 @@ def main() -> int:
                          f"file is then not downloaded); {', '.join(Q4S.TABLES)} = that type instead; own = the "
                          f"quant's own, in its last file")
     ap.add_argument("--qwen4moe-mtp", choices=list(Q4S.MTP_CHOICES),
-                    help=f"{QWEN4_SHOWN}'s drafting: builtin = the MTP block inside the main file (the default), q8 = "
-                         "the Q8_0 MTP file of the repo (2.0 GB more)")
+                    help=f"{QWEN4_SHOWN}'s drafting: q8 = the updated Q8_0 MTP file from Maya's repo (the default, "
+                         "2.0 GB, faster drafting without re-downloading the model), builtin = the MTP block inside "
+                         "the main file")
     ap.add_argument("--qwen4moe-vision", choices=list(Q4S.VISION_CHOICES),
                     help=f"{QWEN4_SHOWN}'s pictures: {Q4S.DEFAULT_VISION} = mmproj-{Q4S.DEFAULT_VISION}.gguf (the "
                          "default, 0.9 GB), BF16, F32 (1.8 GB); off = text only (as --no-vision). The engine built "

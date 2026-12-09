@@ -14,14 +14,32 @@
 #define Q4_MOEF_TYPES(X) X(IQ1_S) X(IQ1_M) X(IQ2_XXS) X(IQ2_XS) X(Q4_K)
 
 #if defined(Q4_GPU_CUDA)
-#define Q4_MOEF_AMPERE_TYPES(X) X(IQ3_S) X(IQ3_XXS) X(IQ2_S)
+#define Q4_MOEF_EXTRA_TYPES(X) X(IQ3_S) X(IQ3_XXS) X(IQ2_S)
 #else
-#define Q4_MOEF_AMPERE_TYPES(X)
+#define Q4_MOEF_EXTRA_TYPES(X)
 #endif
 
-inline bool q4g_moef_gu_supported(uint32_t type, uint64_t row_bytes, bool ampere = false) {
+// Wider-row quant types for the zero-LDS direct-read cu kernels (q4k_moevf_gu_swiglu_cu / q4k_moevf_down_cu).
+#if defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)
+#define Q4_MOEF_WIDE_TYPES(X) X(IQ4_XS) X(IQ4_NL) X(Q5_K) X(Q6_K) X(Q8_0)
+#else
+#define Q4_MOEF_WIDE_TYPES(X)
+#endif
+
+inline bool q4g_moef_cu_align_ok(uint32_t type, uint64_t row_bytes) {
+    if ((row_bytes & 1u) != 0u) {
+        return false;
+    }
+    if ((type == q4::T_Q4_K || type == q4::T_IQ1_M || type == q4::T_IQ4_XS || type == q4::T_Q5_K) &&
+        (row_bytes & 3u) != 0u) {
+        return false;
+    }
+    return true;
+}
+
+inline bool q4g_moef_gu_supported(uint32_t type, uint64_t row_bytes, bool extra_iq = false) {
 #if !defined(Q4_GPU_CUDA)
-    (void) ampere;
+    (void) extra_iq;
 #endif
     if (!q4g_moevf_supported(type, row_bytes)) {
         return false;
@@ -30,11 +48,41 @@ inline bool q4g_moef_gu_supported(uint32_t type, uint64_t row_bytes, bool ampere
 #define Q4_CASE(T) case q4::T_##T: return true;
         Q4_MOEF_TYPES(Q4_CASE)
 #undef Q4_CASE
-#define Q4_CASE(T) case q4::T_##T: return ampere;
-        Q4_MOEF_AMPERE_TYPES(Q4_CASE)
+#define Q4_CASE(T) case q4::T_##T: return extra_iq;
+        Q4_MOEF_EXTRA_TYPES(Q4_CASE)
 #undef Q4_CASE
         default: return false;
     }
+}
+
+// Zero-LDS fused gate+up+SwiGLU support check (decoupled from the 16 KiB LDS staging budget q4f_budget).
+inline bool q4g_moef_gu_cu_supported(uint32_t type, uint64_t row_bytes, bool extra_iq = false, bool wide = false) {
+#if defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)
+#if !defined(Q4_GPU_CUDA)
+    (void) extra_iq;
+#endif
+    if (!q4f_has(type) || !q4g_moef_cu_align_ok(type, row_bytes)) {
+        return false;
+    }
+    switch (type) {
+#define Q4_CASE(T) case q4::T_##T: return true;
+        Q4_MOEF_TYPES(Q4_CASE)
+#undef Q4_CASE
+#define Q4_CASE(T) case q4::T_##T: return extra_iq;
+        Q4_MOEF_EXTRA_TYPES(Q4_CASE)
+#undef Q4_CASE
+#define Q4_CASE(T) case q4::T_##T: return wide;
+        Q4_MOEF_WIDE_TYPES(Q4_CASE)
+#undef Q4_CASE
+        default: return false;
+    }
+#else
+    (void) type;
+    (void) row_bytes;
+    (void) extra_iq;
+    (void) wide;
+    return false;
+#endif
 }
 
 template <int NT, uint32_t TYPE, int P>
@@ -120,7 +168,7 @@ Q4_DEV void q4k_moevf_gu_swiglu(const q4_item & it, unsigned char * lds, const q
 }
 
 
-#if defined(Q4_GPU_CUDA)
+#if defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)
 constexpr int q4k_moef_gu_cu_nt   = 128;
 constexpr int q4k_moef_down_cu_nt = 64;
 
@@ -211,6 +259,72 @@ Q4_DEV void q4k_moevf_down_cu(const q4_item & it, unsigned char * lds, const q4a
     const int      xoff = P * (n / 4);
     const int64_t  s0   = (int64_t) t * g.k0;
     float          v    = 0.0f;
+#if defined(__CUDA_ARCH__)
+    if constexpr (TYPE == q4::T_IQ2_XXS) {
+        if (nb == 16 && g.k_il > 0) {
+            const int      sb = l >> 3;
+            const int      ib = l & 7;
+            auto           load_iq2xxs = [&](int j, bool & has_b, uint16_t & dh, uint32_t & idx, uint32_t & aux) {
+                const int       e    = g.sel[s0 + j] >= 0 ? g.sel[s0 + j] : 0;
+                const uint8_t * base = q4d_expert(a.w, e);
+                has_b                = base != nullptr;
+                if (has_b) {
+                    const uint8_t * b  = base + (uint64_t) r * rb + (uint64_t) sb * 66u;
+                    dh                 = (uint16_t) q4q_ld16(b);
+                    const uint8_t * gp = b + 2 + 8 * ib;
+                    idx                = q4q_ld32h(gp);
+                    aux                = q4q_ld32h(gp + 4);
+                }
+            };
+            bool     has_cur = false, has_nxt = false;
+            uint16_t dh_cur = 0, dh_nxt = 0;
+            uint32_t idx_cur = 0, aux_cur = 0, idx_nxt = 0, aux_nxt = 0;
+            load_iq2xxs(0, has_cur, dh_cur, idx_cur, aux_cur);
+            for (int j = 0; j < g.k_il; ++j) {
+                if (j + 1 < g.k_il) {
+                    load_iq2xxs(j + 1, has_nxt, dh_nxt, idx_nxt, aux_nxt);
+                }
+                const float wt = g.wts[(int64_t) t * g.lwt + j];
+                if (!has_cur) {
+                    if (g.lane != nullptr) {
+                        v = q4_fma(wt, g.lane[(int64_t) (s0 + j) * g.ldlane + r], v);
+                    }
+                } else {
+                    const float * xr = g.src + (int64_t) (s0 + j) * g.ldq;
+                    const float * ds = xr + xoff;
+                    float         sc[1];
+                    sc[0] = q4_f16_to_f32(dh_cur) * (0.5f + (float) (aux_cur >> 28)) * 0.25f;
+                    int c[8];
+                    Q4_UNROLL
+                    for (int k = 0; k < 4; ++k) {
+                        const uint64_t grid  = __ldg(&iq2xxs_grid[(idx_cur >> (8 * k)) & 0xffu]);
+                        const uint32_t s7    = (aux_cur >> (7 * k)) & 127u;
+                        const uint32_t signs = s7 | (((uint32_t) __popc(s7) & 1u) << 7);
+                        c[2 * k]             = (int) q4f_signed4((uint32_t) grid, signs);
+                        c[2 * k + 1]         = (int) q4f_signed4((uint32_t) (grid >> 32), signs >> 4);
+                    }
+                    const int * q   = (const int *) xr + 8 * P * l;
+                    const float wv  = q4f_unit_dot<Q, P>(c, sc, 0.0f, q, 0.0f);
+                    const float acc = q4_fma(ds[l], wv, 0.0f);
+                    const float s   = q4_sum16(it, acc);
+                    v               = q4_fma(wt, s, v);
+                }
+                has_cur = has_nxt;
+                dh_cur  = dh_nxt;
+                idx_cur = idx_nxt;
+                aux_cur = aux_nxt;
+            }
+            if (l == 0) {
+                float o = v;
+                if (g.sh != nullptr) {
+                    o = o + g.sh[(int64_t) t * g.ldsh + r];
+                }
+                g.y[(int64_t) t * g.ldy + r] = o;
+            }
+            return;
+        }
+    }
+#endif
     for (int j = 0; j < g.k_il; ++j) {
         const int       e    = g.sel[s0 + j] >= 0 ? g.sel[s0 + j] : 0;
         const uint8_t * base = q4d_expert(a.w, e);
@@ -458,7 +572,7 @@ void q4g_moef_q4k_up(q4g_stream_t s, const q4a_moe & a);
 void q4g_moef_q4k_down(q4g_stream_t s, const q4a_moe & a);
 
 void q4g_moef_gu_swiglu(q4g_stream_t s, const q4a_moevf & g, const q4_wdesc & up, int prec);
-bool q4g_moef_down_cu_supported(uint32_t type, uint64_t row_bytes);
+bool q4g_moef_down_cu_supported(uint32_t type, uint64_t row_bytes, bool wide = false);
 void q4g_moef_down_cu(q4g_stream_t s, const q4a_moevf & g, int prec);
 #if defined(Q4_GPU_CUDA)
 inline bool q4g_moef_iq4xs_up_supported(const q4a_moe & a) {

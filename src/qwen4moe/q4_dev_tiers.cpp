@@ -115,8 +115,32 @@ uint64_t ring_bound(const q4::hparams & hp, const q4w_plan & q, int64_t t_cap) {
 
 q4_mem_knobs q4_mem_knobs_env() {
     q4_mem_knobs k;
-    const int cap = env_int("MAYA_Q4_GPU_VRAM_MIB", 1, 1 << 30, 0);
-    k.vram_cap         = (uint64_t) cap << 20;
+    if (const char * v = std::getenv("MAYA_Q4_GPU_VRAM_MIB"); v != nullptr && *v != 0) {
+        std::string sv(v);
+        size_t      at = 0;
+        while (at <= sv.size()) {
+            const size_t      comma = sv.find(',', at);
+            const std::string one   = sv.substr(at, comma == std::string::npos ? std::string::npos : comma - at);
+            char *            end   = nullptr;
+            const long        x     = std::strtol(one.c_str(), &end, 10);
+            if (one.empty() || end != one.c_str() + one.size() || x < 1 || x > (1 << 30)) {
+                throw error(std::string("MAYA_Q4_GPU_VRAM_MIB=") + v +
+                            ": a whole number (or comma-separated list) from 1 to " + std::to_string(1 << 30) +
+                            " is expected");
+            }
+            k.vram_caps.push_back((uint64_t) x << 20);
+            if (comma == std::string::npos) {
+                break;
+            }
+            at = comma + 1;
+        }
+        if (k.vram_caps.size() == 1) {
+            k.vram_cap = k.vram_caps[0];
+            k.vram_caps.clear();
+        } else if (!k.vram_caps.empty()) {
+            k.vram_cap = k.vram_caps[0];
+        }
+    }
     k.experts_vram_pct = env_int("MAYA_Q4_GPU_EXPERTS_VRAM", 0, 100, -1);
     k.experts_ram_pct  = env_int("MAYA_Q4_GPU_EXPERTS_RAM", 0, 100, -1);
     k.kv_ram           = env_int("MAYA_Q4_GPU_KV_RAM", 0, 1, -1);
@@ -305,6 +329,157 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
     return s;
 }
 
+q4_mem_split_multi q4_mem_plan_multi(const q4::model & m, q4w_options wo, const std::vector<q4_dev_info> & dis,
+                                     uint64_t vram_reserve, uint64_t ram_experts_opt,
+                                     const std::vector<q4_mem_need> & needs, const q4_mem_knobs & k, q4w_plan & plan) {
+    const int n_dev = (int) dis.size();
+    if (n_dev < 1 || (int) needs.size() != n_dev) {
+        throw error("q4_mem_plan_multi: device and memory-need counts do not match");
+    }
+    q4_mem_split_multi        s;
+    const q4::os::memory_info mi = q4::os::query_memory();
+    s.usable.resize((size_t) n_dev, 0);
+    s.budget.assign((size_t) n_dev, UINT64_MAX);
+    s.kv_ram.assign((size_t) n_dev, false);
+    s.pin_budget = q4::os::pin_budget_for(mi).bytes;
+    bool any_integrated = false;
+    for (int d = 0; d < n_dev; ++d) {
+        s.usable[(size_t) d] = q4_dev_usable(dis[(size_t) d], vram_reserve, mi, k.cap_for(d));
+        any_integrated       = any_integrated || dis[(size_t) d].integrated;
+    }
+
+    // Pass 1: every expert in VRAM on its assigned device; measure per-device fixed and expert weight bytes.
+    wo.budget.clear();
+    wo.ram_experts   = UINT64_MAX;
+    wo.hot.clear();
+    wo.expert_tables = wo.expert_tables || k.expert_tables;
+    q4w_plan p1      = q4w_make_plan(m, wo);
+    std::vector<uint64_t> w_total((size_t) n_dev, 0), w_whole((size_t) n_dev, 0), w_slots((size_t) n_dev, 0),
+        w_tabs((size_t) n_dev, 0), w_fixed((size_t) n_dev, 0);
+    for (int d = 0; d < n_dev; ++d) {
+        w_total[(size_t) d] = (size_t) d < p1.dev_bytes.size() ? p1.dev_bytes[(size_t) d] : 0;
+    }
+    for (const q4w_tensor & t : p1.tensors) {
+        if (t.experts && t.kind == q4w_kind::raw && t.dev >= 0 && t.dev < n_dev) {
+            const uint64_t ne = (uint64_t) t.t->ne[2];
+            w_whole[(size_t) t.dev] += t.slots ? ne * rup(t.expert_bytes, k_al) + rup(8 * ne, k_al) : rup(t.bytes, k_al);
+            w_slots[(size_t) t.dev] += ne * rup(t.expert_bytes, k_al);
+            w_tabs[(size_t) t.dev] += rup(8 * ne, k_al) + k_al;
+        }
+    }
+    for (int d = 0; d < n_dev; ++d) {
+        w_fixed[(size_t) d] = sub0(w_total[(size_t) d], w_whole[(size_t) d]) + w_tabs[(size_t) d];
+    }
+
+    uint64_t pin_kv_used = 0;
+    uint64_t integrated_takes = 0;
+    bool     all_fit = (k.experts_vram_pct < 0);
+    std::vector<uint64_t> budgets((size_t) n_dev, 0);
+    for (int d = 0; d < n_dev; ++d) {
+        const q4_dev_info & di      = dis[(size_t) d];
+        const q4_mem_need & nd      = needs[(size_t) d];
+        const uint64_t      room_kv = sub0(s.usable[(size_t) d], nd.fixed + nd.kv);
+        if (k.kv_ram >= 0) {
+            s.kv_ram[(size_t) d] = k.kv_ram == 1 && nd.kv > 0;
+        } else {
+            const uint64_t dev_est = nd.fixed + std::min(sub0(s.usable[(size_t) d], nd.fixed), w_total[(size_t) d]);
+            const uint64_t pleft   = di.integrated ? sub0(s.pin_budget, integrated_takes + dev_est)
+                                                   : sub0(s.pin_budget, pin_kv_used);
+            s.kv_ram[(size_t) d] = nd.n_ctx >= 65536 && nd.kv > 0 && room_kv < w_total[(size_t) d] &&
+                                   nd.kv <= pleft / 2;
+        }
+        if (s.kv_ram[(size_t) d]) {
+            pin_kv_used += nd.kv;
+        }
+        const uint64_t dev_other = nd.fixed + (s.kv_ram[(size_t) d] ? 0 : nd.kv);
+        if (s.usable[(size_t) d] < dev_other + w_fixed[(size_t) d]) {
+            if (!di.integrated) {
+                throw error("GPU backend: device " + std::to_string(d) + " (" + di.name + ") has " +
+                            mib(s.usable[(size_t) d]) + " for this backend; the state, scratch" +
+                            std::string(s.kv_ram[(size_t) d] ? "" : " and KV pages") + " need " + mib(dev_other) +
+                            " and the weights besides the routed experts " + mib(w_fixed[(size_t) d]) +
+                            " (a shorter context, fewer parallel sequences or the q8 KV cache need less)");
+            }
+            s.notes.push_back("integrated GPU " + std::to_string(d) + ": the memory budget (" +
+                              mib(s.usable[(size_t) d]) + ") is below what the backend needs (" +
+                              mib(dev_other + w_fixed[(size_t) d]) + "); taking it from the system's share");
+            s.usable[(size_t) d] = dev_other + w_fixed[(size_t) d];
+        }
+        uint64_t b = s.usable[(size_t) d] - dev_other;
+        if (k.experts_vram_pct >= 0) {
+            b = std::min<uint64_t>(b, w_fixed[(size_t) d] +
+                                          w_slots[(size_t) d] / 100 * (uint64_t) k.experts_vram_pct +
+                                          (w_slots[(size_t) d] % 100) * (uint64_t) k.experts_vram_pct / 100);
+        }
+        budgets[(size_t) d] = b;
+        if (di.integrated) {
+            integrated_takes += dev_other + std::min(b, w_total[(size_t) d]);
+        }
+        if (b < w_total[(size_t) d]) {
+            all_fit = false;
+        }
+        s.notes.push_back("device " + std::to_string(d) + " memory for the backend: " + mib(s.usable[(size_t) d]) +
+                          (di.integrated ? " (integrated)" : " (free less the reserve)") +
+                          (k.cap_for(d) > 0 ? ", capped by MAYA_Q4_GPU_VRAM_MIB" : ""));
+        if (s.kv_ram[(size_t) d]) {
+            s.notes.push_back("device " + std::to_string(d) + " KV pages in RAM: " + mib(nd.kv) +
+                              " (pinned, read in place by the GPU)");
+        }
+    }
+    if (any_integrated) {
+        s.pin_budget = sub0(s.pin_budget, integrated_takes);
+    }
+    if (all_fit) {
+        s.budget.assign((size_t) n_dev, UINT64_MAX);
+        s.ram_experts = 0;
+        plan          = std::move(p1);
+        return s;
+    }
+
+    // Pass 2: experts in hot order within per-device VRAM budgets; overflow to global RAM tier then file.
+    // Without a routing profile, fill each device layer-by-layer so full VRAM layers stay contiguous (no slot table)
+    // and keep grouped TC GEMM prefill and contiguous MoE decode kernels active on every resident layer.
+    wo.hot = q4_expert_hot_order(k.profile, p1.n_planned, m.hp().n_expert);
+    if (wo.hot.empty()) {
+        const uint32_t ne = m.hp().n_expert;
+        wo.hot.reserve((size_t) p1.n_planned * ne);
+        for (uint32_t il = 0; il < p1.n_planned; ++il) {
+            for (uint32_t e = 0; e < ne; ++e) {
+                wo.hot.push_back(il * ne + e);
+            }
+        }
+    }
+    p1     = q4w_plan();
+    s.hot  = wo.hot;
+    wo.budget      = budgets;
+    wo.ram_experts = UINT64_MAX;
+    const q4w_plan q = q4w_make_plan(m, wo);
+    const uint64_t o = q.ram_bytes + q.file_bytes;
+    uint64_t       want = o;
+    if (ram_experts_opt > 0) {
+        want = std::min(want, ram_experts_opt);
+    }
+    if (k.experts_ram_pct >= 0) {
+        want = std::min(want, o / 100 * (uint64_t) k.experts_ram_pct + (o % 100) * k.experts_ram_pct / 100);
+    }
+    uint64_t ram = sub0(s.pin_budget, pin_kv_used);
+    ram          = sub0(ram, ram / 16);
+    if (std::min(ram, want) < o) {
+        int64_t t_cap = 0;
+        for (const q4_mem_need & nd : needs) {
+            t_cap = std::max(t_cap, nd.t_cap);
+        }
+        s.ring = ring_bound(m.hp(), q, t_cap);
+        ram    = sub0(ram, s.ring);
+    }
+    ram            = std::min(ram, want);
+    wo.ram_experts = ram;
+    plan           = q4w_make_plan(m, wo);
+    s.budget       = budgets;
+    s.ram_experts  = ram;
+    return s;
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 
 q4_expert_tiers::q4_expert_tiers(q4_dev_ops & ops, q4w_plan & plan, int32_t T_cap, const std::vector<uint32_t> & hot,
@@ -338,11 +513,12 @@ void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, in
     layer_tabs_.assign(n_planned_, {});
     layer_bytes_.assign(n_planned_, 0);
     for (const q4w_tensor & t : plan.tensors) {
-        if (!t.experts || !t.slots || t.kind != q4w_kind::raw || t.dev != 0 || t.layer < 0 || t.dtable == nullptr) {
+        if (!t.experts || !t.slots || t.kind != q4w_kind::raw || t.dev < 0 || t.layer < 0 || t.dtable == nullptr) {
             continue;
         }
         table tb;
         tb.t      = &t;
+        tb.dev    = t.dev;
         tb.layer  = t.layer;
         tb.eb     = t.expert_bytes;
         tb.off    = layer_bytes_[(size_t) t.layer];
@@ -500,11 +676,12 @@ void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, in
             }
         }
     }
-    const q4_launch l{0, q4_queue_compute};
     for (table & tb : tabs_) {
-        write_table(l, tb);
+        write_table(q4_launch{tb.dev, q4_queue_compute}, tb);
     }
-    ops_.sync(l);
+    for (int d = 0; d < plan.n_dev; ++d) {
+        ops_.sync(q4_launch{d, q4_queue_compute});
+    }
 }
 
 q4_expert_tiers::~q4_expert_tiers() {
@@ -602,6 +779,10 @@ void q4_expert_tiers::prepare(const q4_launch & l, int il, const int32_t * sel, 
         return;
     }
     ops_.sync(l);  // the work queued before may still read the slots about to be reused
+    std::vector<uint8_t>  synced((size_t) std::max(1, plan_.n_dev), 0);
+    if (l.dev >= 0 && (size_t) l.dev < synced.size()) {
+        synced[(size_t) l.dev] = 1;
+    }
     std::vector<uint8_t>  dirty(tabs_.size(), 0);
     std::vector<copy_job> jobs;
     for (int32_t e : miss) {
@@ -623,6 +804,11 @@ void q4_expert_tiers::prepare(const q4_launch & l, int il, const int32_t * sel, 
         const int64_t old = slot_owner_[(size_t) best];
         if (old >= 0) {
             const uint32_t oil = (uint32_t) (old / n_expert_), oe = (uint32_t) (old % n_expert_);
+            const int      odev = oil < plan_.layer_dev.size() ? plan_.layer_dev[oil] : 0;
+            if (odev >= 0 && (size_t) odev < synced.size() && !synced[(size_t) odev]) {
+                ops_.sync(q4_launch{odev, q4_queue_compute});
+                synced[(size_t) odev] = 1;
+            }
             for (size_t ti : layer_tabs_[oil]) {
                 tabs_[ti].addr[oe] = nullptr;
                 dirty[ti]          = 1;
@@ -643,7 +829,7 @@ void q4_expert_tiers::prepare(const q4_launch & l, int il, const int32_t * sel, 
     run_copies(jobs, threads_);
     for (size_t ti = 0; ti < tabs_.size(); ++ti) {
         if (dirty[ti]) {
-            write_table(l, tabs_[ti]);
+            write_table(q4_launch{tabs_[ti].dev, q4_queue_compute}, tabs_[ti]);
         }
     }
 }

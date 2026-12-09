@@ -90,6 +90,50 @@ uint64_t free_memory(const sycl::device & d, uint64_t total) {
     return total;
 }
 
+// Compute units in the same granularity as NVIDIA SMs / AMD CUs: on Intel GPUs, max_compute_units reports
+// individual EUs/XVEs (e.g. 160 XVEs on Arc B580 = 20 Xe-cores x 8, 512 EUs on Arc A770 = 32 Xe-cores x 16).
+// Normalizing to Xe-cores (subslices) makes the >80-unit scaling threshold uniform across CUDA, HIP, and SYCL
+// so Arc B580 (20 Xe-cores) and Arc A770 (32 Xe-cores) stay untouched under MAYA_Q4_GPU_SCALE=auto.
+int compute_units(const sycl::device & d, const std::string & arch) {
+    const int raw = (int) d.get_info<sycl::info::device::max_compute_units>();
+    if (!d.is_gpu()) {
+        return raw;
+    }
+#if defined(SYCL_EXT_INTEL_DEVICE_INFO) && SYCL_EXT_INTEL_DEVICE_INFO >= 2
+    if (d.has(sycl::aspect::ext_intel_gpu_eu_count_per_subslice)) {
+        try {
+            const uint32_t per = d.get_info<sycl::ext::intel::info::device::gpu_eu_count_per_subslice>();
+            if (per > 0 && raw >= (int) per) {
+                return raw / (int) per;
+            }
+        } catch (const sycl::exception &) {
+        }
+    }
+    if (d.has(sycl::aspect::ext_intel_gpu_slices) && d.has(sycl::aspect::ext_intel_gpu_subslices_per_slice)) {
+        try {
+            const uint32_t slices = d.get_info<sycl::ext::intel::info::device::gpu_slices>();
+            const uint32_t subs   = d.get_info<sycl::ext::intel::info::device::gpu_subslices_per_slice>();
+            if (slices > 0 && subs > 0) {
+                return (int) (slices * subs);
+            }
+        } catch (const sycl::exception &) {
+        }
+    }
+#endif
+    // Fallback when Intel subslice queries are absent: Xe1/Alchemist/MTL have 16 EUs/Xe-core; Xe2+/Xe3/PVC have 8.
+    try {
+        if (d.get_info<sycl::info::device::vendor_id>() == 0x8086u) {
+            const int per =
+                (arch.rfind("acm_", 0) == 0 || arch.rfind("dg2_", 0) == 0 || arch.rfind("mtl_", 0) == 0) ? 16 : 8;
+            if (raw >= per) {
+                return raw / per;
+            }
+        }
+    } catch (const sycl::exception &) {
+    }
+    return raw;
+}
+
 // host memory is device memory: a CPU device, or an integrated GPU (Level Zero reports its "integrated" flag through
 // host_unified_memory, which SYCL 2020 keeps as a deprecated query with no replacement)
 bool integrated(const sycl::device & d) {
@@ -280,7 +324,7 @@ void q4s_ops_base::impl::init(const std::vector<sycl::device> & chosen) {
         di.name          = d.d.get_info<sycl::info::device::name>();
         di.arch          = arch_name(d.d);
         di.warp          = Q4_SYCL_SG;
-        di.n_cu          = (int) d.d.get_info<sycl::info::device::max_compute_units>();
+        di.n_cu          = compute_units(d.d, di.arch);
         di.mem_total     = d.d.get_info<sycl::info::device::global_mem_size>();
         di.mem_free      = free_memory(d.d, di.mem_total);
         di.max_alloc     = d.d.get_info<sycl::info::device::max_mem_alloc_size>();
@@ -294,6 +338,20 @@ void q4s_ops_base::impl::init(const std::vector<sycl::device> & chosen) {
         di.graphs = false;
 #endif
         di.lds_max       = d.d.get_info<sycl::info::device::local_mem_size>();
+        di.smem_per_sm   = di.lds_max;
+        di.smem_optin    = di.lds_max;
+        di.l2_bytes      = d.d.get_info<sycl::info::device::global_mem_cache_size>();
+        {
+            q4_gpu_caps c{};
+            c.hw_n_cu        = di.n_cu;
+            c.n_cu           = di.n_cu;
+            c.warp           = di.warp;
+            c.smem_per_block = (size_t) di.lds_max;
+            c.smem_per_sm    = (size_t) di.smem_per_sm;
+            c.smem_optin     = (size_t) di.smem_optin;
+            c.l2_bytes       = (size_t) di.l2_bytes;
+            di.caps          = q4_gpu_caps_finalize(c);
+        }
 
         // the probe: the device must run sub-groups of Q4_SYCL_SG of consecutive work-items
         const std::vector<size_t> sgs = d.d.get_info<sycl::info::device::sub_group_sizes>();
@@ -350,9 +408,15 @@ void q4s_ops_base::impl::init(const std::vector<sycl::device> & chosen) {
 
 q4s_ops_base::q4s_ops_base(const std::vector<int> & devices) : p_(new impl) {
     try {
-        // the GPUs of the first platform that has one; else the first platform's devices
+        // Prefer the Level Zero platform when a GPU is available on it (supports SYCL command graphs, peer access,
+        // free_memory queries, and lower submission overhead than OpenCL); else the first platform with a GPU, else
+        // the first platform with any device.
         std::vector<sycl::device> cand;
-        for (const sycl::platform & pl : sycl::platform::get_platforms()) {
+        const std::vector<sycl::platform> plats = sycl::platform::get_platforms();
+        for (const sycl::platform & pl : plats) {
+            if (pl.get_backend() != sycl::backend::ext_oneapi_level_zero) {
+                continue;
+            }
             std::vector<sycl::device> g = pl.get_devices(sycl::info::device_type::gpu);
             if (!g.empty()) {
                 cand = g;
@@ -360,7 +424,16 @@ q4s_ops_base::q4s_ops_base(const std::vector<int> & devices) : p_(new impl) {
             }
         }
         if (cand.empty()) {
-            for (const sycl::platform & pl : sycl::platform::get_platforms()) {
+            for (const sycl::platform & pl : plats) {
+                std::vector<sycl::device> g = pl.get_devices(sycl::info::device_type::gpu);
+                if (!g.empty()) {
+                    cand = g;
+                    break;
+                }
+            }
+        }
+        if (cand.empty()) {
+            for (const sycl::platform & pl : plats) {
                 std::vector<sycl::device> a = pl.get_devices();
                 if (!a.empty()) {
                     cand = a;

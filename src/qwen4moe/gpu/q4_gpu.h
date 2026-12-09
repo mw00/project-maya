@@ -40,6 +40,8 @@
 #include <stdexcept>
 #include <string>
 
+#include "../q4_gpu_caps.h"
+
 // ----------------------------------------------------------------------------------------------------------------
 // backend
 
@@ -56,6 +58,7 @@
 #    define Q4_GPU_BACKEND "hip"
 #elif defined(__CUDACC__)
 #    define Q4_GPU_CUDA 1
+#    include <atomic>
 #    include <cuda_runtime.h>
 #    include <cuda_fp16.h>
 #    define Q4_GPU_BACKEND "cuda"
@@ -751,9 +754,9 @@ using q4g_event_t  = Q4G(Event_t);
 #    endif
 inline q4g_error_t q4g_malloc_host(void ** p, size_t n) {
 #    if defined(Q4_GPU_CUDA)
-    return cudaMallocHost(p, n);
+    return cudaHostAlloc(p, n, cudaHostAllocPortable);
 #    else
-    return hipHostMalloc(p, n, hipHostMallocDefault);
+    return hipHostMalloc(p, n, hipHostMallocPortable);
 #    endif
 }
 
@@ -768,17 +771,17 @@ inline q4g_error_t q4g_free_host(void * p) {
 #        pragma clang diagnostic pop
 #    endif
 
-// mapped (zero-copy) host memory, and its device address (CUDA: cudaHostAlloc with cudaHostAllocMapped; HIP:
-// hipHostMalloc with hipHostMallocMapped)
+// mapped (zero-copy) host memory, and its device address (CUDA: cudaHostAlloc with cudaHostAllocMapped |
+// cudaHostAllocPortable; HIP: hipHostMalloc with hipHostMallocMapped | hipHostMallocPortable)
 inline q4g_error_t q4g_malloc_host_mapped(void ** p, size_t n) {
 #    if defined(Q4_GPU_CUDA)
-    return cudaHostAlloc(p, n, cudaHostAllocMapped);
+    return cudaHostAlloc(p, n, cudaHostAllocMapped | cudaHostAllocPortable);
 #    else
 #        if defined(__clang__)
 #            pragma clang diagnostic push
 #            pragma clang diagnostic ignored "-Wdeprecated-declarations"
 #        endif
-    return hipHostMalloc(p, n, hipHostMallocMapped);
+    return hipHostMalloc(p, n, hipHostMallocMapped | hipHostMallocPortable);
 #        if defined(__clang__)
 #            pragma clang diagnostic pop
 #        endif
@@ -806,11 +809,16 @@ struct q4g_device_info {
     int         index          = 0;
     std::string name;
     std::string arch;                    // "sm_86", "gfx1100", "emu64"
+    int         cc             = 0;      // CUDA compute capability as major * 10 + minor (e.g. 70, 80, 86, 120); 0 off CUDA
     int         warp           = 32;     // from the device: what the kernels were compiled with must agree (q4g_probe)
     int         n_sm           = 0;      // multiprocessors / compute units
     size_t      smem_per_block = 0;
+    size_t      smem_per_sm    = 0;      // max shared memory per multiprocessor
+    size_t      smem_optin     = 0;      // max opt-in shared memory per block
+    size_t      l2_bytes       = 0;      // L2 / LLC / MALL cache size, bytes (0 when unknown)
     size_t      total_mem      = 0;
     bool        integrated     = false;  // shares host memory (APU): pinned host buffers are as fast as device ones
+    q4_gpu_caps caps{};                  // unified scaling caps (with env overrides applied)
 };
 
 inline q4g_device_info q4g_query_device(int dev) {
@@ -825,18 +833,112 @@ inline q4g_device_info q4g_query_device(int dev) {
     d.total_mem      = p.totalGlobalMem;
     d.integrated     = p.integrated != 0;
 #    if defined(Q4_GPU_CUDA)
-    d.arch = "sm_" + std::to_string(p.major) + std::to_string(p.minor);
+    d.cc          = p.major * 10 + p.minor;
+    d.smem_per_sm = p.sharedMemPerMultiprocessor;
+    {
+        int optin = 0;
+        if (Q4G(DeviceGetAttribute)(&optin, Q4G(DevAttrMaxSharedMemoryPerBlockOptin), dev) == Q4G(Success) &&
+            optin > 0) {
+            d.smem_optin = (size_t) optin;
+        } else {
+            d.smem_optin = d.smem_per_block;
+        }
+    }
+    d.l2_bytes = p.l2CacheSize > 0 ? (size_t) p.l2CacheSize : 0u;
+    d.arch     = "sm_" + std::to_string(p.major) + std::to_string(p.minor);
 #    elif defined(Q4_GPU_HIP)
+    d.smem_per_sm      = p.maxSharedMemoryPerMultiProcessor;
+    d.smem_optin       = d.smem_per_block;
+    d.l2_bytes         = p.l2CacheSize > 0 ? (size_t) p.l2CacheSize : 0u;
     d.arch             = p.gcnArchName;
     const size_t colon = d.arch.find(':');  // "gfx90a:sramecc+:xnack-"
     if (colon != std::string::npos) {
         d.arch.resize(colon);
     }
 #    else
-    d.arch = "emu" + std::to_string(Q4_WARP);
+    d.smem_per_sm = d.smem_per_block;
+    d.smem_optin  = d.smem_per_block;
+    d.l2_bytes    = 0u;
+    d.arch        = "emu" + std::to_string(Q4_WARP);
 #    endif
+    q4_gpu_caps c{};
+    c.hw_n_cu        = d.n_sm;
+    c.n_cu           = d.n_sm;
+    c.warp           = d.warp;
+    c.cc             = d.cc;
+    c.smem_per_block = d.smem_per_block;
+    c.smem_per_sm    = d.smem_per_sm;
+    c.smem_optin     = d.smem_optin;
+    c.l2_bytes       = d.l2_bytes;
+    d.caps           = q4_gpu_caps_finalize(c);
     return d;
 }
+
+#    if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+// Uncached probe for a specific CUDA device ordinal `dev`: true when the device meets compute capability `min_cc`,
+// the kernel entry carries code/PTX built for at least `min_cc` (so a JIT from older PTX does not enter an empty
+// stub), and dynamic shared memory fits opt-in limits.
+template <class Kernel>
+inline bool q4g_cuda_kernel_capable_dev(int dev, Kernel * kernel, int min_cc, size_t req_smem = 0) {
+    int major = 0, minor = 0;
+    if (Q4G(DeviceGetAttribute)(&major, Q4G(DevAttrComputeCapabilityMajor), dev) != Q4G(Success) ||
+        Q4G(DeviceGetAttribute)(&minor, Q4G(DevAttrComputeCapabilityMinor), dev) != Q4G(Success)) {
+        return false;
+    }
+    if (major * 10 + minor < min_cc) {
+        return false;
+    }
+    Q4G(FuncAttributes) attr{};
+    if (Q4G(FuncGetAttributes)(&attr, (const void *) kernel) != Q4G(Success)) {
+        return false;
+    }
+    if (attr.binaryVersion < min_cc || attr.ptxVersion < min_cc) {
+        return false;
+    }
+    if (req_smem > 49152u) {
+        int optin = 0;
+        if (Q4G(DeviceGetAttribute)(&optin, Q4G(DevAttrMaxSharedMemoryPerBlockOptin), dev) != Q4G(Success) ||
+            (size_t) optin < req_smem + attr.sharedSizeBytes) {
+            return false;
+        }
+    }
+    return true;
+}
+
+template <class Kernel>
+inline bool q4g_cuda_kernel_capable(Kernel * kernel, int min_cc, size_t req_smem = 0) {
+    int dev = 0;
+    if (Q4G(GetDevice)(&dev) != Q4G(Success)) {
+        return false;
+    }
+    return q4g_cuda_kernel_capable_dev(dev, kernel, min_cc, req_smem);
+}
+
+// Per-device lock-free cache for a fixed (kernel, min_cc, req_smem) capability probe (up to 64 CUDA devices).
+// Eliminates repeated cudaDeviceGetAttribute / cudaFuncGetAttributes calls on every launch.
+struct q4g_cuda_cap_cache {
+    std::atomic<int8_t> state[64] = {};
+
+    template <class Kernel>
+    bool query(Kernel * kernel, int min_cc, size_t req_smem = 0) {
+        int dev = 0;
+        if (Q4G(GetDevice)(&dev) != Q4G(Success)) {
+            return false;
+        }
+        if (dev >= 0 && dev < 64) {
+            const int8_t s = state[dev].load(std::memory_order_acquire);
+            if (s != 0) {
+                return s == 2;
+            }
+        }
+        const bool ok = q4g_cuda_kernel_capable_dev(dev, kernel, min_cc, req_smem);
+        if (dev >= 0 && dev < 64) {
+            state[dev].store(ok ? 2 : 1, std::memory_order_release);
+        }
+        return ok;
+    }
+};
+#    endif
 
 // At context creation, once for every kernel the backend launches (rule R4 of the design): the device must run a
 // work-group of nt threads of this kernel with the registers and group-local memory it was compiled with. Without

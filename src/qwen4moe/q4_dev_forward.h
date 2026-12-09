@@ -59,6 +59,8 @@ class q4_dev_fb {
     // batched prompt path runs (the bodies themselves are opt-in, MAYA_Q4_GPU_GEMM=f16|mma). The decode GEMV stays
     // per class (set_fast)
     virtual void set_prompt_fast(bool on) { (void) on; }
+    // verify-window norms may run the fast norm over all rows in one launch so they match T = 1 decode
+    virtual void set_verify_window(bool on) { (void) on; }
     // the weight class of the next mm calls (q4fast_*), so that a backend may pick its fast path per class (the
     // precision of the activation codes, a path a class does not have); 0: no class
     virtual void set_fast_class(uint32_t cls) { (void) cls; }
@@ -107,6 +109,10 @@ struct q4_fwd {
     const q4_kv_layout *    kl  = nullptr;
     q4_launch               L;
     int32_t                 T_cap = 0, n_ctx = 0, max_pages = 0, n_slots = 0;
+    int32_t                 attn_slots_max = 0;  // per-device decode attention slots_max (0: default 64; fixed at init)
+    int32_t                 il0 = 0, il1 = -1;  // trunk layers [il0, il1) on this device (-1: hp.n_layer)
+    bool                    do_embed = true;    // run q4fb_embed from rec into B_RES
+    bool                    do_head  = true;    // update last_h, run head logits, run MTP alongside
     bool                    mtp = false;
     uint32_t                fast = 0;     // q4fast_* classes on the fast GEMV (0: every mm canonical)
     int32_t                 prefill = -1;     // batched prompt steps (4.7): -1 = with f.fast, 0 / 1 forced
@@ -148,8 +154,13 @@ struct q4_fwd {
 };
 
 // The scratch the forward needs, in floats per buffer, for a step of up to T_cap inputs (q4_dev_backend.cpp
-// allocates it, in this order, into q4_fwd::buf); mtp: with the MTP block's buffers.
-std::vector<uint64_t> q4_dev_forward_bufs(const q4::model & m, int32_t T_cap, int64_t n_ctx, bool mtp);
+// allocates it, in this order, into q4_fwd::buf); mtp: with the MTP block's buffers; with_ple: with PLE buffers;
+// attn_slots: per-device fast decode attention slots_max (0: default 64).
+std::vector<uint64_t> q4_dev_forward_bufs(const q4::model & m, int32_t T_cap, int64_t n_ctx, bool mtp,
+                                          bool with_ple = true, int32_t attn_slots = 0);
+
+// The residual stream buffer (B_RES, [T_cap][D] floats) of a forward stage (used for peer hops between devices).
+float * q4_dev_forward_res(q4_fwd & f);
 
 // The int32 values of q4_fwd::dev_i32 for a step of up to T_cap inputs.
 int64_t q4_dev_forward_ints(const q4::model & m, int32_t T_cap, int64_t n_ctx);

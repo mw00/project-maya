@@ -303,6 +303,82 @@ void test_graphs(ctx_ops & ops) {
                 "compute queue is captured\n");
 }
 
+void test_caps() {
+    const char * prev_ov    = std::getenv("MAYA_Q4_GPU_N_SM_OVERRIDE");
+    const char * prev_scale = std::getenv("MAYA_Q4_GPU_SCALE");
+    const std::string saved_ov    = prev_ov ? prev_ov : "";
+    const std::string saved_scale = prev_scale ? prev_scale : "";
+    const bool        had_ov      = prev_ov != nullptr;
+    const bool        had_scale   = prev_scale != nullptr;
+
+    unsetenv("MAYA_Q4_GPU_N_SM_OVERRIDE");
+    unsetenv("MAYA_Q4_GPU_SCALE");
+    {
+        q4_gpu_caps base{};
+        base.n_cu           = 80;
+        base.warp           = 32;
+        base.cc             = 70;
+        base.smem_per_block = 49152;
+        base.smem_per_sm    = 98304;
+        base.smem_optin     = 98304;
+        base.l2_bytes       = 6u << 20;
+        const q4_gpu_caps c = q4_gpu_caps_finalize(base);
+        CHECK(c.n_cu == 80 && c.hw_n_cu == 80 && !c.n_cu_overridden());
+        CHECK(c.cc == 70 && c.cc_major == 7 && c.cc_minor == 0 && !c.has_sm80_mma);
+        CHECK(c.scale_mode == q4_gpu_scale_mode::off && !c.scale_enabled && c.scale_n_cu() == 0 && !c.high_cu());
+    }
+    setenv("MAYA_Q4_GPU_SCALE", "auto", 1);
+    {
+        q4_gpu_caps c80{};
+        c80.n_cu = 80;
+        c80.cc   = 70;
+        const q4_gpu_caps r80 = q4_gpu_caps_finalize(c80);
+        CHECK(r80.scale_mode == q4_gpu_scale_mode::auto_mode && !r80.scale_enabled && r80.scale_n_cu() == 0);
+
+        q4_gpu_caps c170{};
+        c170.n_cu = 170;
+        c170.cc   = 120;
+        const q4_gpu_caps r170 = q4_gpu_caps_finalize(c170);
+        CHECK(r170.scale_mode == q4_gpu_scale_mode::auto_mode && r170.scale_enabled && r170.scale_n_cu() == 170 &&
+              r170.high_cu() && r170.has_sm80_mma && r170.cc_major == 12 && r170.cc_minor == 0);
+    }
+    setenv("MAYA_Q4_GPU_N_SM_OVERRIDE", "170", 1);
+    {
+        q4_gpu_caps base{};
+        base.n_cu = 80;
+        const q4_gpu_caps r = q4_gpu_caps_finalize(base);
+        CHECK(r.hw_n_cu == 80 && r.n_cu == 170 && r.n_cu_overridden() && r.scale_enabled && r.scale_n_cu() == 170);
+    }
+    setenv("MAYA_Q4_GPU_SCALE", "off", 1);
+    {
+        q4_gpu_caps base{};
+        base.n_cu = 80;
+        const q4_gpu_caps r = q4_gpu_caps_finalize(base);
+        CHECK(r.n_cu == 170 && !r.scale_enabled && r.scale_n_cu() == 0);
+    }
+    setenv("MAYA_Q4_GPU_N_SM_OVERRIDE", "36", 1);
+    setenv("MAYA_Q4_GPU_SCALE", "on", 1);
+    {
+        q4_gpu_caps base{};
+        base.n_cu = 80;
+        const q4_gpu_caps r = q4_gpu_caps_finalize(base);
+        CHECK(r.hw_n_cu == 80 && r.n_cu == 36 && r.scale_mode == q4_gpu_scale_mode::on && r.scale_enabled &&
+              r.scale_n_cu() == 36 && !r.high_cu());
+    }
+
+    if (had_ov) {
+        setenv("MAYA_Q4_GPU_N_SM_OVERRIDE", saved_ov.c_str(), 1);
+    } else {
+        unsetenv("MAYA_Q4_GPU_N_SM_OVERRIDE");
+    }
+    if (had_scale) {
+        setenv("MAYA_Q4_GPU_SCALE", saved_scale.c_str(), 1);
+    } else {
+        unsetenv("MAYA_Q4_GPU_SCALE");
+    }
+    std::printf("caps: q4_gpu_caps override and scale switch semantics\n");
+}
+
 }  // namespace
 
 int main() {
@@ -317,6 +393,7 @@ int main() {
         test_events(ops);
         test_graphs(ops);
         test_igpu();
+        test_caps();
         alignas(16) unsigned char none[64] = {};
         CHECK(throws([&] { ops.attn(on(0, 0), *reinterpret_cast<const q4a_attn *>(none)); }));
     } catch (const std::exception & ex) {

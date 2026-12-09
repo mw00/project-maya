@@ -455,12 +455,21 @@ def derive(src: dict) -> dict:
         folder = f["path"].split("/")[0] if "/" in f["path"] else ""
         groups.setdefault(folder, []).append(f)
     quants, mtp_file, mmproj, engram_files = {}, None, {}, {}
+    engram_q8 = next((f for f in groups.get("engram", ()) if os.path.basename(f["path"]).endswith("-Q8_0.gguf_file")),
+                     None)
     for folder in sorted(groups):
         fs = groups[folder]
         if folder == "":
             for f in fs:
-                if os.path.basename(f["path"]).startswith("mmproj"):
+                base = os.path.basename(f["path"])
+                if base.startswith("mmproj"):
                     mmproj[f["path"]] = [f["size"], sum(tensor_bytes(d, t) for _, d, t in f["tensors"])]
+                else:
+                    m = re.match(r"^Qwen4-35B-A3B-(GSQ-RCO-[A-Za-z0-9_]+)-\d{5}-of-\d{5}\.gguf$", base)
+                    if m:
+                        if engram_q8 is None:
+                            raise ValueError(f"{f['path']}: Q8_0 engram file missing from source")
+                        quants[m.group(1)] = quant_facts([f, engram_q8], geom)
         elif folder == "engram":
             for f in fs:
                 (_, dims, typ), = f["tensors"]

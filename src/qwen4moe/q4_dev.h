@@ -13,7 +13,8 @@
 
 #pragma once
 
-#include "q4_backend.h"  // q4::backend, q4::model, q4::error
+#include "q4_backend.h"   // q4::backend, q4::model, q4::error
+#include "q4_gpu_caps.h"  // q4_gpu_caps, MAYA_Q4_GPU_SCALE, MAYA_Q4_GPU_N_SM_OVERRIDE
 
 #include <cstddef>
 #include <cstdint>
@@ -55,6 +56,11 @@ struct q4_dev_info {
     bool        mma_f16 = false, mma_bf16 = false, dot_i8 = false;  // what the fast paths may use
     bool        graphs  = false;  // graph_begin / graph_end / graph_launch work; otherwise steps run eagerly (6.3)
     uint64_t    lds_max = 0;      // group-local memory a work-group may use, bytes
+    int         cc          = 0;  // CUDA compute capability major * 10 + minor (0 off CUDA)
+    uint64_t    smem_per_sm = 0;  // max shared memory per SM / CU, bytes
+    uint64_t    smem_optin  = 0;  // max opt-in shared memory per work-group, bytes
+    uint64_t    l2_bytes    = 0;  // L2 / LLC / MALL cache size, bytes (0 when unknown)
+    q4_gpu_caps caps{};           // unified device capabilities and scaling switches
 };
 
 // The queue a call is ordered on: each device has two, in-order (CUDA/HIP streams, SYCL in-order queues).
@@ -290,6 +296,7 @@ namespace q4 {
 struct gpu_backend_options {
     std::vector<int>   devices;                       // empty: every device of the built backend
     std::vector<float> split;                         // layer split proportions per device (empty: by free memory)
+    std::vector<int>   layer_counts;                  // exact layer count per device (empty: auto or split)
     int64_t            n_ctx        = 4096;           // inputs a sequence may hold
     int32_t            n_seq_max    = 4;
     uint32_t           n_ubatch     = 512;            // inputs per step at most

@@ -613,8 +613,8 @@ class QuantTable(unittest.TestCase):
     def test_contents(self):
         t = self.table
         self.assertLess(len(self.text.encode()), 200 * 1024)
-        self.assertEqual(len(t["quants"]), 23)
-        self.assertEqual(len(t["source"]["files"]), 55)
+        self.assertEqual(len(t["quants"]), 27)
+        self.assertEqual(len(t["source"]["files"]), 59)
         self.assertEqual(sorted(t["mmproj"]), ["mmproj-BF16.gguf", "mmproj-F16.gguf", "mmproj-F32.gguf"])
         self.assertIn("command", t["source"])
         self.assertEqual(F.quants()[0], "UD-IQ1_S")
@@ -628,11 +628,11 @@ class QuantTable(unittest.TestCase):
             self.assertEqual(parts, q["main_bytes"], name)
             self.assertLessEqual(q["engram_bytes"], q["engram"][1], name)
 
-    # The 23 quants of unsloth/Qwen4-35B-A3B-GGUF at the table's revision, every one selectable.
-    ALL_QUANTS = ("BF16", "Q8_0", "UD-IQ1_M", "UD-IQ1_S", "UD-IQ2_M", "UD-IQ2_S", "UD-IQ2_XS", "UD-IQ2_XXS",
-                  "UD-IQ3_S", "UD-IQ3_XXS", "UD-IQ4_NL", "UD-IQ4_XS", "UD-Q2_K_XL", "UD-Q3_K_XL", "UD-Q4_K_M",
-                  "UD-Q4_K_S", "UD-Q4_K_XL", "UD-Q5_K_M", "UD-Q5_K_S", "UD-Q5_K_XL", "UD-Q6_K", "UD-Q6_K_XL",
-                  "UD-Q8_K_XL")
+    # The 23 unsloth quants + 4 ISTA-DASLab GSQ-RCO quants, every one selectable.
+    ALL_QUANTS = ("BF16", "GSQ-RCO-IQ2_S", "GSQ-RCO-IQ3_S", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-Q2_K_XL", "Q8_0", "UD-IQ1_M",
+                  "UD-IQ1_S", "UD-IQ2_M", "UD-IQ2_S", "UD-IQ2_XS", "UD-IQ2_XXS", "UD-IQ3_S", "UD-IQ3_XXS", "UD-IQ4_NL",
+                  "UD-IQ4_XS", "UD-Q2_K_XL", "UD-Q3_K_XL", "UD-Q4_K_M", "UD-Q4_K_S", "UD-Q4_K_XL", "UD-Q5_K_M",
+                  "UD-Q5_K_S", "UD-Q5_K_XL", "UD-Q6_K", "UD-Q6_K_XL", "UD-Q8_K_XL")
 
     def test_every_quant_is_selectable(self):
         self.assertEqual(sorted(F.quants()), sorted(self.ALL_QUANTS))
@@ -644,7 +644,8 @@ class QuantTable(unittest.TestCase):
                 self.assertEqual(p["quant"], q)
                 main = self.table["quants"][q]["main"]
                 self.assertEqual(p["main_file_bytes"], sum(n for _, n in main))
-                self.assertTrue(all(f.startswith(q + "/Qwen4-35B-A3B-" + q + "-") for f, _ in main), main)
+                prefix = f"Qwen4-35B-A3B-{q}-" if q.startswith("GSQ-RCO-") else f"{q}/Qwen4-35B-A3B-{q}-"
+                self.assertTrue(all(f.startswith(prefix) for f, _ in main), main)
         r = run(FIT, "--gpu", "32", "--gpu", "32", "--gpu", "32", "--ram", "183", "--quant", "UD-IQ1_S", "--json")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout)["quant"], "UD-IQ1_S")
