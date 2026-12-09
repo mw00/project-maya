@@ -819,10 +819,22 @@ Q4_DEV void q4k_shexp_gu_swiglu_q5k(const q4_item & it, unsigned char * lds, con
                                 }
                                 xls[t]  = xls[t] + ((l0 + l1) + (l2 + l3));
                                 xhs[t]  = xhs[t] + ((h0 + h1) + (h2 + h3));
-                                gslo[t] = q4_fma(gq0, l0, q4_fma(gq1, l1, q4_fma(gq2, l2, q4_fma(gq3, l3, gslo[t]))));
-                                gshi[t] = q4_fma(gp0, h0, q4_fma(gp1, h1, q4_fma(gp2, h2, q4_fma(gp3, h3, gshi[t]))));
-                                uslo[t] = q4_fma(uq0, l0, q4_fma(uq1, l1, q4_fma(uq2, l2, q4_fma(uq3, l3, uslo[t]))));
-                                ushi[t] = q4_fma(up0, h0, q4_fma(up1, h1, q4_fma(up2, h2, q4_fma(up3, h3, ushi[t]))));
+                                gslo[t] = q4_fma(gq0, l0, gslo[t]);
+                                gslo[t] = q4_fma(gq1, l1, gslo[t]);
+                                gslo[t] = q4_fma(gq2, l2, gslo[t]);
+                                gslo[t] = q4_fma(gq3, l3, gslo[t]);
+                                gshi[t] = q4_fma(gp0, h0, gshi[t]);
+                                gshi[t] = q4_fma(gp1, h1, gshi[t]);
+                                gshi[t] = q4_fma(gp2, h2, gshi[t]);
+                                gshi[t] = q4_fma(gp3, h3, gshi[t]);
+                                uslo[t] = q4_fma(uq0, l0, uslo[t]);
+                                uslo[t] = q4_fma(uq1, l1, uslo[t]);
+                                uslo[t] = q4_fma(uq2, l2, uslo[t]);
+                                uslo[t] = q4_fma(uq3, l3, uslo[t]);
+                                ushi[t] = q4_fma(up0, h0, ushi[t]);
+                                ushi[t] = q4_fma(up1, h1, ushi[t]);
+                                ushi[t] = q4_fma(up2, h2, ushi[t]);
+                                ushi[t] = q4_fma(up3, h3, ushi[t]);
                             }
                         }
                     }
