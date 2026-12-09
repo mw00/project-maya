@@ -1337,7 +1337,7 @@ Q4T_CASE(imma_startup_selfcheck_and_fallback) {
     int dev = 0;
     Q4G_CHECK(Q4G(GetDevice)(&dev));
 
-    // 1) Switch parser check (X3): auto, off/0, on/1, force_unchecked.
+    // 1) Switch parser check: auto, off/0, on/1, force_unchecked.
     Q4T_CHECK(q4g_fitq_imma_parse_mode(nullptr) == q4g_fitq_imma_mode::auto_mode, "null -> auto");
     Q4T_CHECK(q4g_fitq_imma_parse_mode("") == q4g_fitq_imma_mode::auto_mode, "empty -> auto");
     Q4T_CHECK(q4g_fitq_imma_parse_mode("auto") == q4g_fitq_imma_mode::auto_mode, "auto -> auto");
@@ -1350,7 +1350,7 @@ Q4T_CASE(imma_startup_selfcheck_and_fallback) {
     Q4T_CHECK(q4g_fitq_imma_parse_mode("force_unchecked", false) == q4g_fitq_imma_mode::auto_mode,
               "force_unchecked -> auto in release builds");
 
-    // 2) Full start-up self-check + declarative coverage-enforcement guard (X2):
+    // 2) Full start-up self-check + declarative coverage-enforcement guard:
     //    Fails immediately if ANY dispatchable (kernel, mode, code) or shape/feature class has no self-check case.
     q4k_imma_chk::imma_selftest_coverage cov{};
     const auto t_start = std::chrono::steady_clock::now();
@@ -1384,7 +1384,7 @@ Q4T_CASE(imma_startup_selfcheck_and_fallback) {
         Q4T_CHECK(!drop_rot.complete(), "coverage guard must fail if a rot_out size is missing");
     }
 
-    // 3) Once-per-device caching + dev_caps fast path (X7): second prepare must launch ZERO additional kernels.
+    // 3) Once-per-device caching + dev_caps fast path: second prepare must launch ZERO additional kernels.
     q4_gpu_caps caps{};
     caps.n_cu           = 80;
     caps.cc             = 86;
@@ -1398,7 +1398,7 @@ Q4T_CASE(imma_startup_selfcheck_and_fallback) {
     Q4T_CHECK(caps.fitq_imma_state == 2 && q4g_fitq_has_imma(nullptr, &caps), "IMMA active in dev_caps after pass");
     Q4T_CHECK(q4g_fitq_imma_launch_count() == l_before_cached, "cached per-device result must not re-run self-check");
 
-    // 4) Switch semantics (X3): MAYA_Q4_FITQ_IMMA=on MUST still run/honor self-check (never skip it!).
+    // 4) Switch semantics: MAYA_Q4_FITQ_IMMA=on MUST still run/honor self-check (never skip it!).
     {
         q4_gpu_caps c_on = caps;
         c_on.fitq_imma_state = 0;
@@ -1432,7 +1432,7 @@ Q4T_CASE(imma_startup_selfcheck_and_fallback) {
                   "force_unchecked enables IMMA on capable device without self-check");
         Q4T_CHECK(q4g_fitq_imma_launch_count() == l_before_force, "force_unchecked launches zero self-check kernels");
 
-        // Temporary allocation failure (X4): falls back for THIS load, must NOT poison the process-wide cache.
+        // Temporary allocation failure: falls back for THIS load, must NOT poison the process-wide cache.
         {
             std::lock_guard<std::mutex> lk(cache.mu);
             cache.state[dev].store(0, std::memory_order_release);
@@ -1452,7 +1452,7 @@ Q4T_CASE(imma_startup_selfcheck_and_fallback) {
         }
     }
 
-    // 5) Cross-over override check (X5): caps.fitq_tc_min_t = 8 routes T=11 to imma_gemm<64>, bit-identical to mv<2>.
+    // 5) Cross-over override check: caps.fitq_tc_min_t = 8 routes T=11 to imma_gemm<64>, bit-identical to mv<2>.
     {
         q4t::rng   r(0xF170C505ull);
         const int32_t K = 128, N = 128, T = 11;
@@ -1493,7 +1493,7 @@ Q4T_CASE(imma_startup_selfcheck_and_fallback) {
 }
 #endif
 
-// Rule 4 proof (R2): exercises n_cu = 36 vs 170 on shapes where every launch planner provably produces
+// Launch-plan invariance: exercises n_cu = 36 vs 170 on shapes where every launch planner provably produces
 // DIFFERENT plans (asserted explicitly) across dense decode/verify, dense matrix-unit prefill, MoE up/down,
 // and canonical exact (--repeatable), verifying 0-bit output identity on CUDA, HIP, SYCL, and CPU emulation.
 Q4T_CASE(n_cu_36_vs_170_plan_divergence_invariance) {

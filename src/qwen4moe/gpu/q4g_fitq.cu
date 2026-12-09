@@ -465,7 +465,7 @@ q4k_imma_chk::imma_chk_status q4g_fitq_imma_run_selfcheck(bool inject_fault = fa
         q4k_imma_chk::run_imma_selftest(lg, lmv, lgm, why, inject_fault, out_cov, inject_alloc_fail);
     if (st == q4k_imma_chk::imma_chk_status::alloc_failed) {
         (void) Q4G(GetLastError)();
-        // Never cache a temporary VRAM allocation failure for the process (X4); fall back for this load only.
+        // Never cache a temporary VRAM allocation failure for the process; fall back for this load only.
         if (record_cache || loud_on_fail) {
             std::fprintf(stderr,
                          "[fitq] device %d: INT8 IMMA self-check skipped due to temporary memory allocation failure "
@@ -538,7 +538,7 @@ bool q4g_fitq_has_imma(q4g_stream_t s, const q4_gpu_caps * caps) {
     if (caps == nullptr || !caps->has_sm80_mma) {
         return false;
     }
-    // Fast path (X7): resolved once per device into dev_caps at reserve_fitq() (zero mutex / API overhead per launch).
+    // Fast path: resolved once per device into dev_caps at reserve_fitq() (zero mutex / API overhead per launch).
     if (caps->fitq_imma_state == 2 || caps->fitq_imma_state == 4) {
         return true;
     }
@@ -1193,7 +1193,7 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
 #if Q4K_FITQ_IMMA_HOST_ENABLED
             if (use_imma) {
                 const int32_t n_slabs = (N + 127) >> 7;
-                // Cross-over between decode/verify imma_mv (<= 16 tokens) and prompt imma_gemm follows caps->fitq_tc_min_t (X5).
+                // Cross-over between decode/verify imma_mv (<= 16 tokens) and prompt imma_gemm follows caps->fitq_tc_min_t.
                 const int32_t imma_gemm_min_t = (caps != nullptr && caps->fitq_tc_min_t > 0)
                                                     ? caps->fitq_tc_min_t
                                                     : q4k_fitq_imma_mv_max_t;
@@ -2937,7 +2937,7 @@ void q4g_fitq_check() {
         q4g_check_kernel(&q4g_fitq_imma_gemm_entry<128, 64>, q4k_fitq_imma_gemm64_nt, "q4g_fitq_imma_gemm<128,64>");
         q4g_check_kernel(&q4g_fitq_imma_gemm_entry<256, 128>, q4k_fitq_imma_gemm128_nt, "q4g_fitq_imma_gemm<256,128>");
     }
-    // Note (X1): Do NOT run the IMMA self-check here; q4g_fitq_check() runs for every model including GGUF.
+    // Note: Do NOT run the IMMA self-check here; q4g_fitq_check() runs for every model including GGUF.
     // The self-check runs only from q4g_fitq_prepare_imma() inside reserve_fitq() when a FITQ model is loaded.
 #endif
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)

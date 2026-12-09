@@ -120,7 +120,7 @@ inline int32_t q4k_fitq_plan_ks(int32_t N, int32_t n_slots, int32_t K, const q4_
     return q4k_fitq_plan_ks_core((int64_t) n_strips * (int64_t) n_slots, n_kt, 16, cap, 4, q4k_fitq_dp4a_lds(), caps);
 }
 
-// Shared inline 128-row float tail (scale + 128-pt in-warp FWHT + out_signs) for 32-lane CUDA kernels (R19).
+// Shared inline 128-row float tail (scale + 128-pt in-warp FWHT + out_signs) for 32-lane CUDA kernels.
 // Used by both q4k_fitq_cu_dec.h and q4k_fitq_tc_f16.h so decode, verify, and prefill execute the exact same
 // floating-point sequence and remain 0-ULP bit-identical.
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)

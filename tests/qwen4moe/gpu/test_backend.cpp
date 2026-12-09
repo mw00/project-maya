@@ -2082,14 +2082,14 @@ void test_i8g128_imma() {
         CHECK(c_off.i8g128_imma_state == 3, "i8g128_imma off expected state=3, got %d", (int) c_off.i8g128_imma_state);
         CHECK(q4g_i8g128_imma_launch_count() == l0, "i8g128_imma off must launch zero kernels");
 
-        q4_gpu_caps c_v100{};
-        c_v100.has_sm80_mma = false;
-        c_v100.cc_major     = 7;
-        c_v100.cc_minor     = 0;
-        q4g_i8g128_imma_test_prepare_mode(&c_v100, "auto", false, false);
-        CHECK(c_v100.i8g128_imma_state == 0, "i8g128_imma cc<8.0 auto expected state=0");
-        q4g_i8g128_imma_test_prepare_mode(&c_v100, "on", false, false);
-        CHECK(c_v100.i8g128_imma_state == 1, "i8g128_imma cc<8.0 on expected fallback state=1");
+        q4_gpu_caps c_cc70{};
+        c_cc70.has_sm80_mma = false;
+        c_cc70.cc_major     = 7;
+        c_cc70.cc_minor     = 0;
+        q4g_i8g128_imma_test_prepare_mode(&c_cc70, "auto", false, false);
+        CHECK(c_cc70.i8g128_imma_state == 0, "i8g128_imma cc<8.0 auto expected state=0");
+        q4g_i8g128_imma_test_prepare_mode(&c_cc70, "on", false, false);
+        CHECK(c_cc70.i8g128_imma_state == 1, "i8g128_imma cc<8.0 on expected fallback state=1");
         CHECK(q4g_i8g128_imma_launch_count() == l0, "i8g128_imma cc<8.0 must launch zero kernels");
 
         q4_gpu_caps c_oom{};

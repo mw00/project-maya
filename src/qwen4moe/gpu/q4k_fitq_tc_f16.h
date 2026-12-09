@@ -80,7 +80,7 @@ Q4_HD size_t q4k_fitq_tc_f16_lds() {
     return q4k_fitq_tc_f16_lds_str(64, 64);
 }
 
-// Adaptive token-tile width BN in {32, 64} chosen from q4_gpu_caps (R7): shrinks BN to 32 when BN=64 would
+// Adaptive token-tile width BN in {32, 64} chosen from q4_gpu_caps: shrinks BN to 32 when BN=64 would
 // under-populate the device's units (doubles CTAs and fits 2 CTAs/SM in 96 KiB SMEM); integer sums are bit-identical.
 inline int32_t q4k_fitq_tc_pick_bn(int32_t N, int32_t T, const q4_gpu_caps * caps) {
     if (T <= 32) {
