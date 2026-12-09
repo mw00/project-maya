@@ -289,6 +289,30 @@ inline bool same_bits(const std::vector<float> & a, const std::vector<float> & b
     return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0);
 }
 
+// How many different tokens the rows of a run point at. A run whose rows all point at one or two tokens (a model
+// answering with a loop) agrees with any other run of the same loop and proves nothing, so such a run is a failure
+// wherever runs are compared (not_a_loop).
+inline int distinct_top(const std::vector<float> & rows, int64_t V) {
+    std::vector<int32_t> top;
+    for (size_t r = 0; (r + 1) * (size_t) V <= rows.size(); ++r) {
+        top.push_back(argmax(rows.data() + r * (size_t) V, V));
+    }
+    std::sort(top.begin(), top.end());
+    return (int) (std::unique(top.begin(), top.end()) - top.begin());
+}
+
+inline int distinct(std::vector<int32_t> t) {
+    std::sort(t.begin(), t.end());
+    return (int) (std::unique(t.begin(), t.end()) - t.begin());
+}
+
+inline void not_a_loop(const char * what, const std::vector<float> & rows, int64_t V) {
+    const size_t n = rows.size() / (size_t) V;
+    const int    d = distinct_top(rows, V);
+    SB_CHECK(n < 4 || d >= 3, "%s: the %zu rows of the run point at %d different tokens: a run that repeats one or two "
+             "tokens proves nothing", what, n, d);
+}
+
 // the first row (of V floats) where two runs differ; -1: none
 inline long long first_diff(const std::vector<float> & a, const std::vector<float> & b, int64_t V) {
     const size_t n = std::min(a.size(), b.size());
@@ -375,6 +399,7 @@ inline run_out run(q4::backend & b, const std::vector<int32_t> & p, int n_dec, i
     }
     o.desc = b.info().description;
     b.seq_free(s);
+    not_a_loop("a run", o.rows, V);
     return o;
 }
 
@@ -573,6 +598,7 @@ inline bool chunk_rows_stable(const setup & s, const tiny & t, std::string & whe
                     }
                     b->seq_free(sq);
                 }
+                not_a_loop("a step of the probe", a1, V);
                 const long long d1 = first_diff(a1, a2, V), d2 = first_diff(a1, b1, V);
                 if (d1 >= 0 || d2 >= 0) {
                     where = "a step of " + std::to_string(lens[li]) + " inputs, " +
@@ -1277,6 +1303,8 @@ inline text_out write_text(q4::backend & b, const std::vector<int32_t> & p, int6
     dec.settle();
     o.st = dec.stats();
     b.seq_free(seq);
+    SB_CHECK(o.toks.size() < 4 || distinct(o.toks) >= 3, "a text of %zu tokens made of %d different ones: a run that "
+             "repeats one or two tokens proves nothing", o.toks.size(), distinct(o.toks));
     return o;
 }
 
