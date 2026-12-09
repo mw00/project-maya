@@ -2229,8 +2229,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // MAYA_DS4_READ_SLOTS=<n>: how many of the prompts being read take turns a piece at a time when several long
         // ones came at once (a burst of users each pouring a document in).  The pieces' round robin is fair, but fair
         // over many long prompts is every one's first token behind them all: 8 x 128K read a piece each finish
-        // together at the whole read's end, none earlier (the fair split of one serve step's budget, the thing
-        // Strata's burst prefill scheduling names).  <n> at most that many of them - the oldest, their conversations
+        // together at the whole read's end, none earlier.  <n> at most that many of them - the oldest, their
+        // conversations
         // held - share the turn; the rest wait whole in the order they came until one of them is read to its end,
         // stopped or ended.  With 1 the oldest reads alone (no other prompt in the turn, no answer running: the rest
         // of its prompt in one run, the pipeline full throughout, as a lone request's read); a prompt that fits one
