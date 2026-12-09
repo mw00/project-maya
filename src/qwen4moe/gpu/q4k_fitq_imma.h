@@ -165,6 +165,35 @@ inline int32_t q4k_fitq_imma_plan_bn(int32_t N, int32_t tn, const q4_gpu_caps * 
     return tiles_128 >= (int64_t) eff_cu ? 128 : 64;
 }
 
+// Decide whether dense CUDA FITQ should prefer coalesced cu_slab128 (zero-memset pre-zeroed sk_view + split-K)
+// over imma_mv or under-occupied imma_gemm, derived purely from q4_gpu_caps and tensor shape:
+//   1. Always prefer cu_slab128 for tn <= imma_gemm_min_t (default 16, matching the non-IMMA path): covers both
+//      T = 1..8 decode/verify and multi-stream MTP eh_proj_hidden at verify T = 3..4 (a.T = 4*T = 12..16),
+//      eliminating imma_mv<2> + transient MemsetAsync nodes from captured verify-window CUDA graphs.
+//   2. When MAYA_Q4_FITQ_TC_MIN_T is not overridden and tn <= 32 (up to verify T = 8 * hc = 4), also prefer
+//      cu_slab128 when imma_gemm cannot place 1 CTA per SM (n_slabs * ceil(tn / bn) < eff_cu) and cu_slab128's
+//      active slabs fit the pre-zeroed split-K table (n_slabs * gz <= sk_cap_slabs), so split-K fills all SMs.
+inline bool q4k_fitq_imma_prefer_cu_slab128(int32_t N, int32_t K, int32_t tn, int32_t rot_out, int32_t imma_gemm_min_t,
+                                            bool tc_min_t_overridden, int32_t sk_cap_slabs, const q4_gpu_caps * caps) {
+    if (tn <= 0 || (rot_out > 1 && rot_out != 128) || (N & 127) != 0 || (K & 15) != 0) {
+        return false;
+    }
+    if (tn <= imma_gemm_min_t) {
+        return true;
+    }
+    if (tc_min_t_overridden || tn > 32) {
+        return false;
+    }
+    const int32_t eff_cu  = (caps != nullptr && caps->n_cu > 0) ? caps->n_cu : q4k_fitq_imma_default_cu;
+    const int32_t n_slabs = N >> 7;
+    const int32_t bn      = q4k_fitq_imma_plan_bn(N, tn, caps);
+    const int32_t n_n     = (tn + bn - 1) / bn;
+    const int32_t tc      = (tn <= 1) ? 1 : (tn <= 2 ? 2 : (tn <= 4 ? 4 : 8));
+    const int32_t gz      = (tn + tc - 1) / tc;
+    return ((int64_t) n_slabs * (int64_t) n_n < (int64_t) eff_cu) && (sk_cap_slabs > 0) &&
+           ((int64_t) n_slabs * (int64_t) gz <= (int64_t) sk_cap_slabs);
+}
+
 // LLC/L2-scaled M-slab swizzle height (clamped to [2, 16]), sized from caps->cache_bytes() (1 = no swizzle when unknown).
 inline int32_t q4k_fitq_imma_plan_swizzle(int32_t K, const q4_gpu_caps * caps) {
     const size_t cache = caps != nullptr ? caps->cache_bytes() : 0u;

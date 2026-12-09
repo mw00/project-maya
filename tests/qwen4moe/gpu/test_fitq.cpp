@@ -1215,8 +1215,8 @@ Q4T_CASE(imma_moe_verify_grouped_and_unit_override) {
     const std::vector<float> gy_im = d_gy_im.download();
     q4t::check_bits("imma_grouped_prefill_vs_dp4a", gy_im.data(), gy_dp.data(), gy_dp.size());
 
-    // Planner sanity across n_cu = 36, 80, 170 + real plan-divergence unit-count override proof (36 vs 170)
-    const int cus[] = {36, 80, 170};
+    // Planner sanity across n_cu = 36, 80, 170, 188 + real plan-divergence unit-count override proof (36 vs 170/188)
+    const int cus[] = {36, 80, 170, 188};
     for (int cu : cus) {
         q4_gpu_caps c{};
         c.n_cu           = cu;
@@ -1233,6 +1233,40 @@ Q4T_CASE(imma_moe_verify_grouped_and_unit_override) {
         Q4T_CHECK(bn_big == 128, "large prompt picks BN=128");
         const int32_t sw = q4k_fitq_imma_plan_swizzle(2048, &c);
         Q4T_CHECK(sw >= 2 && sw <= 16, "swizzle in [2, 16]");
+
+        // Verify cu_slab128 vs imma_mv / imma_gemm selection on dense decode/verify + MTP eh_proj_hidden shapes:
+        const int32_t sk_cap = q4_fitq_splitk_cap_slabs(&c);
+        Q4T_CHECK(q4k_fitq_imma_prefer_cu_slab128(2048, 2048, 1, 128, 16, false, sk_cap, &c),
+                  "T=1 dense prefers cu_slab128");
+        Q4T_CHECK(q4k_fitq_imma_prefer_cu_slab128(2048, 2048, 12, 128, 16, false, sk_cap, &c),
+                  "T=12 (verify T=3 * hc=4) prefers cu_slab128 over imma_mv<2> + MemsetAsync");
+        Q4T_CHECK(q4k_fitq_imma_prefer_cu_slab128(2048, 2048, 16, 128, 16, false, sk_cap, &c),
+                  "T=16 (verify T=4 * hc=4) prefers cu_slab128 over imma_mv<2> + MemsetAsync");
+        Q4T_CHECK(q4k_fitq_imma_prefer_cu_slab128(2048, 2048, 32, 128, 16, false, sk_cap, &c),
+                  "T=32 small-N (16 slabs < n_cu) prefers split-K cu_slab128 over under-occupied imma_gemm");
+        Q4T_CHECK(!q4k_fitq_imma_prefer_cu_slab128(2048, 2048, 40, 128, 16, false, sk_cap, &c),
+                  "T=40 short prompt keeps imma_gemm");
+        Q4T_CHECK(!q4k_fitq_imma_prefer_cu_slab128(248320, 2048, 20, 1, 16, false, sk_cap, &c),
+                  "large-N lm_head at T=20 keeps imma_gemm");
+        Q4T_CHECK(!q4k_fitq_imma_prefer_cu_slab128(2048, 2048, 20, 128, 16, true, sk_cap, &c),
+                  "explicit tc_min_t override disables T=17..32 cu_slab128 extension");
+        Q4T_CHECK(!q4k_fitq_imma_prefer_cu_slab128(2048, 2048, 20, 128, 16, false, 0, &c),
+                  "missing sk_view disables T=17..32 cu_slab128 extension");
+        Q4T_CHECK(!q4k_fitq_imma_prefer_cu_slab128(144, 2048, 4, 128, 16, false, sk_cap, &c),
+                  "non-128-aligned N falls through to imma_mv");
+        Q4T_CHECK(!q4k_fitq_imma_prefer_cu_slab128(2048, 2048, 4, 64, 16, false, sk_cap, &c),
+                  "rot_out=64 falls through to imma_mv");
+    }
+    {
+        // Unit-count plan divergence on N=8192 (64 slabs) at T=20: 36-unit GPU fills 1+ CTA/SM on imma_gemm,
+        // while 188-unit GPU has 64 < 188 CTAs and routes to split-K cu_slab128 (64*3=192 <= 376 slabs).
+        q4_gpu_caps c36{}, c188{};
+        c36.n_cu = 36;
+        c188.n_cu = 188;
+        Q4T_CHECK(!q4k_fitq_imma_prefer_cu_slab128(8192, 2048, 20, 128, 16, false, q4_fitq_splitk_cap_slabs(&c36), &c36),
+                  "64 slabs >= 36 units keeps imma_gemm at T=20");
+        Q4T_CHECK(q4k_fitq_imma_prefer_cu_slab128(8192, 2048, 20, 128, 16, false, q4_fitq_splitk_cap_slabs(&c188), &c188),
+                  "64 slabs < 188 units routes to split-K cu_slab128 at T=20");
     }
 
     // Explicit unit-count override parity (36 vs 170) on shapes where the plans MUST differ:

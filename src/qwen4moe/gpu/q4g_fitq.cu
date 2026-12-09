@@ -1395,10 +1395,13 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
                                                     ? caps->fitq_tc_min_t
                                                     : q4k_fitq_imma_mv_max_t;
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-                // For T <= 8 decode/verify on CUDA hardware, coalesced 64B/128B cu_slab128 (with zero-memset
-                // pre-zeroed sk_view and warp-shuffle c0) beats uncoalesced single-column MMA bit-for-bit.
-                if (tn <= 8 && tn <= imma_gemm_min_t && use_cu_dec && (rot_out <= 1 || rot_out == 128) &&
-                    (N & 127) == 0 && (K & 15) == 0) {
+                // Prefer coalesced 64B/128B cu_slab128 (with zero-memset pre-zeroed sk_view and warp-shuffle c0)
+                // across the full decode/verify range (tn <= imma_gemm_min_t, including multi-stream MTP projections
+                // at a.T = 4*T = 12..16) and small-N verify batches (tn <= 32) where imma_gemm under-fills eff_cu.
+                static const bool tc_min_t_ovr = q4_fitq_tc_min_t_env() > 0;
+                const int32_t     sk_cap       = (sk_view.acc_i32 != nullptr) ? sk_view.cap_slabs : 0;
+                if (use_cu_dec &&
+                    q4k_fitq_imma_prefer_cu_slab128(N, K, tn, rot_out, imma_gemm_min_t, tc_min_t_ovr, sk_cap, caps)) {
                     const int32_t tc      = (tn <= 1) ? 1 : (tn <= 2 ? 2 : (tn <= 4 ? 4 : 8));
                     const int32_t gz      = (tn + tc - 1) / tc;
                     const bool    need_sk = (sk_view.acc_i32 != nullptr) &&
