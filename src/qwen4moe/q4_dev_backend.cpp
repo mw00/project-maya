@@ -1126,13 +1126,32 @@ class dev_backend final : public q4::backend {
             }
         }
 
-        size_t snap_i = 0;
+        size_t snap_i    = 0;
+        int    ev_rec_up = -1;
+        struct rec_ev_guard {
+            q4_dev_ops * ops;
+            int &        ev;
+            ~rec_ev_guard() {
+                if (ev >= 0) {
+                    try {
+                        ops->event_free(ev);
+                    } catch (...) {
+                    }
+                    ev = -1;
+                }
+            }
+        } rec_guard{ops_.get(), ev_rec_up};
         try {
             int64_t done = 0;
             while (done < in.n) {
                 const int64_t seg_end = snap_i < opt.snap_at.size() ? (opt.snap_at[snap_i] - len0) : in.n;
                 const int64_t seg_n   = seg_end - done;
                 if (can_pipe && pipe_mb > 0 && seg_n > pipe_mb) {
+                    if (ev_rec_up >= 0) {
+                        q4_dev_wait(*ops_, ev_rec_up);
+                        ops_->event_free(ev_rec_up);
+                        ev_rec_up = -1;
+                    }
                     const bool stopped =
                         run_pipelined_segment(seq, S, in, opt, done, seg_end, pipe_mb, rows, res);
                     if (stopped) {
@@ -1164,12 +1183,22 @@ class dev_backend final : public q4::backend {
                 si.n_out  = n_out;
                 si.slot   = seq;
                 si.flags  = (opt_.repeatable ? q4_step_repeatable : 0) | (opt.verify_window ? q4_step_window : 0);
+                if (ev_rec_up >= 0) {
+                    q4_dev_wait(*ops_, ev_rec_up);
+                    ops_->event_free(ev_rec_up);
+                    ev_rec_up = -1;
+                }
                 uint8_t *     rec = host_rec(0);
                 const q4_step st  = builder_->build(S.cells, si, rec);
                 for (int d = 0; d < n_dev_; ++d) {
                     parts_[(size_t) d].f.rec = parts_[(size_t) d].rec_slots[0];
                     upload_step_record(parts_[(size_t) d], st, rec, parts_[(size_t) d].L,
                                        parts_[(size_t) d].rec_slots[0]);
+                }
+                if (n_dev_ == 1 && !last_step && rec_pin_[0] != nullptr) {
+                    // rec_pin_[0] is page-locked so upload_step_record's copies are asynchronous; wait for them
+                    // before the next chunk overwrites host_rec(0) in place (n_dev_ > 1 calls sync_all() below).
+                    ev_rec_up = ops_->event_record(parts_[0].L);
                 }
                 const auto t_step = std::chrono::steady_clock::now();
                 run_step(st);
