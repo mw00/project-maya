@@ -135,7 +135,7 @@ __global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_tc_nt) q4g_fitq_tc_f16_entry(const q4a
 }
 
 template <bool FOLD>
-__global__ void __launch_bounds__(q4k_fitq_tc_v70_bn64_nt, 2) q4g_fitq_tc_v70_bn64_entry(const q4a_fitq_tc_f16 a) {
+__global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_tc_v70_bn64_nt, 2) q4g_fitq_tc_v70_bn64_entry(const q4a_fitq_tc_f16 a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_fitq_tc_v70_bn64_impl<q4k_fitq_tc_v70_bn64_nt, FOLD>(q4_item(), lds, a);
 }
@@ -145,7 +145,7 @@ __global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_tc_v70_bn128_nt) q4g_fitq_v70_deq_w_en
 }
 
 template <bool FOLD, bool PREDEQ = false>
-__global__ void __launch_bounds__(q4k_fitq_tc_v70_bn128_nt, 1) q4g_fitq_tc_v70_bn128_entry(const q4a_fitq_tc_f16 a) {
+__global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_tc_v70_bn128_nt, 1) q4g_fitq_tc_v70_bn128_entry(const q4a_fitq_tc_f16 a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_fitq_tc_v70_bn128_impl<q4k_fitq_tc_v70_bn128_nt, FOLD, PREDEQ>(q4_item(), lds, a);
 }
@@ -177,7 +177,7 @@ void q4g_fitq_launch_tc_v70_bn128(q4g_stream_t s, const q4a_fitq_tc_f16 & ta, di
 bool q4g_fitq_tc_v70_capable_cur() {
     static std::atomic<int8_t> cache[64] = {};
     int                        dev       = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+    if (Q4G(GetDevice)(&dev) != Q4G(Success) || dev < 0) {
         return false;
     }
     if (dev < 64) {
@@ -224,7 +224,7 @@ bool q4g_fitq_tc_v70_capable_cur() {
 bool q4g_fitq_cu_dec_capable_cur() {
     static std::atomic<int8_t> cache[64] = {};
     int                        dev       = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+    if (Q4G(GetDevice)(&dev) != Q4G(Success) || dev < 0) {
         return false;
     }
     if (dev < 64) {
@@ -246,7 +246,7 @@ bool q4g_fitq_cu_dec_capable_cur() {
 bool q4g_fitq_tc_f16_capable_cur() {
     static std::atomic<int8_t> cache[64] = {};
     int                        dev       = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+    if (Q4G(GetDevice)(&dev) != Q4G(Success) || dev < 0) {
         return false;
     }
     if (dev < 64) {
@@ -266,12 +266,12 @@ bool q4g_fitq_tc_f16_capable_cur() {
                                   q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_f16_entry<64, false, 32>, 70, lds32) &&
                                   q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_f16_entry<64, true, 32>, 70, lds32);
     if (ok && lds64 > sblk) {
-        const cudaError_t e0 = cudaFuncSetAttribute(q4g_fitq_tc_f16_entry<64, false, 64>,
-                                                    cudaFuncAttributeMaxDynamicSharedMemorySize, (int) lds64);
-        const cudaError_t e1 = cudaFuncSetAttribute(q4g_fitq_tc_f16_entry<64, true, 64>,
-                                                    cudaFuncAttributeMaxDynamicSharedMemorySize, (int) lds64);
-        if (e0 != cudaSuccess || e1 != cudaSuccess) {
-            (void) cudaGetLastError();
+        const q4g_error_t e0 = Q4G(FuncSetAttribute)(q4g_fitq_tc_f16_entry<64, false, 64>,
+                                                     Q4G(FuncAttributeMaxDynamicSharedMemorySize), (int) lds64);
+        const q4g_error_t e1 = Q4G(FuncSetAttribute)(q4g_fitq_tc_f16_entry<64, true, 64>,
+                                                     Q4G(FuncAttributeMaxDynamicSharedMemorySize), (int) lds64);
+        if (e0 != Q4G(Success) || e1 != Q4G(Success)) {
+            (void) Q4G(GetLastError)();
             ok = false;
         }
     }
@@ -284,7 +284,7 @@ bool q4g_fitq_tc_f16_capable_cur() {
 bool q4g_fitq_tc_f16_str72_capable_cur() {
     static std::atomic<int8_t> cache[64] = {};
     int                        dev       = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
+    if (Q4G(GetDevice)(&dev) != Q4G(Success) || dev < 0) {
         return false;
     }
     if (dev < 64) {
@@ -303,12 +303,12 @@ bool q4g_fitq_tc_f16_str72_capable_cur() {
                                     q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_f16_entry<72, false, 32>, 70, lds72_3) &&
                                     q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_tc_f16_entry<72, true, 32>, 70, lds72_3);
     if (ok) {
-        const cudaError_t e0 = cudaFuncSetAttribute(q4g_fitq_tc_f16_entry<72, false, 64>,
-                                                    cudaFuncAttributeMaxDynamicSharedMemorySize, (int) lds72);
-        const cudaError_t e1 = cudaFuncSetAttribute(q4g_fitq_tc_f16_entry<72, true, 64>,
-                                                    cudaFuncAttributeMaxDynamicSharedMemorySize, (int) lds72);
-        if (e0 != cudaSuccess || e1 != cudaSuccess) {
-            (void) cudaGetLastError();
+        const q4g_error_t e0 = Q4G(FuncSetAttribute)(q4g_fitq_tc_f16_entry<72, false, 64>,
+                                                     Q4G(FuncAttributeMaxDynamicSharedMemorySize), (int) lds72);
+        const q4g_error_t e1 = Q4G(FuncSetAttribute)(q4g_fitq_tc_f16_entry<72, true, 64>,
+                                                     Q4G(FuncAttributeMaxDynamicSharedMemorySize), (int) lds72);
+        if (e0 != Q4G(Success) || e1 != Q4G(Success)) {
+            (void) Q4G(GetLastError)();
             ok = false;
         }
     }

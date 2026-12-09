@@ -124,9 +124,9 @@ inline int32_t q4k_fitq_plan_ks(int32_t N, int32_t n_slots, int32_t K, const q4_
 // Used by both q4k_fitq_cu_dec.h and q4k_fitq_tc_f16.h so decode, verify, and prefill execute the exact same
 // floating-point sequence and remain 0-ULP bit-identical.
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-static __device__ __forceinline__ void q4k_fitq_epi_128_warp32(int32_t lane, int32_t d0, int32_t d1, int32_t d2,
-                                                               int32_t d3, float bias, float us, float sr0, float sr1,
-                                                               float sr2, float sr3, bool do_fwht128,
+static __device__ __forceinline__ void q4k_fitq_epi_128_warp32(const q4_item & it, int32_t lane, int32_t d0, int32_t d1,
+                                                               int32_t d2, int32_t d3, float bias, float us, float sr0,
+                                                               float sr1, float sr2, float sr3, bool do_fwht128,
                                                                uint32_t sign_mask, float & v0, float & v1, float & v2,
                                                                float & v3) {
     v0 = ((float) d0 - bias) * (us * sr0);
@@ -144,10 +144,10 @@ static __device__ __forceinline__ void q4k_fitq_epi_128_warp32(int32_t lane, int
         }
         Q4_UNROLL for (int s = 1; s <= 16; s <<= 1) {
             const bool  hi = (lane & s) != 0;
-            const float o0 = __shfl_xor_sync(0xffffffffu, v0, s);
-            const float o1 = __shfl_xor_sync(0xffffffffu, v1, s);
-            const float o2 = __shfl_xor_sync(0xffffffffu, v2, s);
-            const float o3 = __shfl_xor_sync(0xffffffffu, v3, s);
+            const float o0 = q4_shfl_xor(it, v0, s);
+            const float o1 = q4_shfl_xor(it, v1, s);
+            const float o2 = q4_shfl_xor(it, v2, s);
+            const float o3 = q4_shfl_xor(it, v3, s);
             v0             = hi ? (o0 - v0) : (v0 + o0);
             v1             = hi ? (o1 - v1) : (v1 + o1);
             v2             = hi ? (o2 - v2) : (v2 + o2);

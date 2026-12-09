@@ -22,7 +22,6 @@
 #include <cstdint>
 
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-#    include <cuda_fp16.h>
 #    include <mma.h>
 #endif
 
@@ -510,7 +509,7 @@ Q4_DEV void q4k_fitq_tc_f16_gemm_impl(const q4_item & it, unsigned char * lds, c
         const float bias   = centre_s8 * xsum_f;
 
         float v0, v1, v2, v3;
-        q4k_fitq_epi_128_warp32(lane, d0, d1, d2, d3, bias, us, sr[0], sr[1], sr[2], sr[3], fused_128, sign_mask, v0,
+        q4k_fitq_epi_128_warp32(it, lane, d0, d1, d2, d3, bias, us, sr[0], sr[1], sr[2], sr[3], fused_128, sign_mask, v0,
                                 v1, v2, v3);
 
         if (fused_128) {
@@ -621,13 +620,13 @@ static __device__ __forceinline__ void q4k_fitq_v70_prefetch_tile(
 }
 
 static __device__ __forceinline__ void q4k_fitq_v70_decode_store(
-    int32_t code, bool valid, int32_t rr, int32_t kh, uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3,
-    __half * ws_buf, int32_t wr) {
+    const q4_item & it, int32_t code, bool valid, int32_t rr, int32_t kh, uint32_t r0, uint32_t r1, uint32_t r2,
+    uint32_t r3, __half * ws_buf, int32_t wr) {
     const int32_t hb = kh << 4;
     uint32_t      q0 = 0u, q1 = 0u, q2 = 0u, q3 = 0u;
     if (code >= 4) {
         const uint32_t c1  = r0;
-        const uint32_t c0  = __shfl_sync(0xffffffffu, c1, hb | ((rr - 1) & 15));
+        const uint32_t c0  = q4_shfl(it, c1, hb | ((rr - 1) & 15));
         const uint32_t x0  = (c0 << 8) | (c1 >> 24);
         const uint32_t x1  = (c0 << 16) | (c1 >> 16);
         const uint32_t x2  = (c0 << 24) | (c1 >> 8);
@@ -647,8 +646,8 @@ static __device__ __forceinline__ void q4k_fitq_v70_decode_store(
             q3 = cv3 + 4u * ((r1 >> 6) & 0x03030303u);
         } else if (code == 5) {
             auto pick24 = [&](int32_t idx) -> uint32_t {
-                const uint32_t lo = __shfl_sync(0xffffffffu, r1, hb | (idx & 15));
-                const uint32_t hi = __shfl_sync(0xffffffffu, r2, hb | (idx & 7));
+                const uint32_t lo = q4_shfl(it, r1, hb | (idx & 15));
+                const uint32_t hi = q4_shfl(it, r2, hb | (idx & 7));
                 return idx < 16 ? lo : hi;
             };
             const int32_t  fb = 3 * (rr >> 1);
@@ -683,9 +682,9 @@ static __device__ __forceinline__ void q4k_fitq_v70_decode_store(
         const int32_t  bo  = s0 & 31;
         const int32_t  w1i = wi + 1 < 12 ? wi + 1 : 0;
         const int32_t  w2i = wi + 2 < 12 ? wi + 2 : wi - 10;
-        const uint32_t w0  = __shfl_sync(0xffffffffu, r0, hb | wi);
-        const uint32_t w1  = __shfl_sync(0xffffffffu, r0, hb | w1i);
-        const uint32_t w2  = __shfl_sync(0xffffffffu, r0, hb | w2i);
+        const uint32_t w0  = q4_shfl(it, r0, hb | wi);
+        const uint32_t w1  = q4_shfl(it, r0, hb | w1i);
+        const uint32_t w2  = q4_shfl(it, r0, hb | w2i);
         const uint32_t p0  = bo ? ((w0 << bo) | (w1 >> (32 - bo))) : w0;
         const uint32_t p1  = bo ? ((w1 << bo) | (w2 >> (32 - bo))) : w1;
         const uint32_t x0  = p0 >> 8;
@@ -705,7 +704,7 @@ static __device__ __forceinline__ void q4k_fitq_v70_decode_store(
         uint32_t x0, x1, x2, x3;
         if (code == 0) {
             const uint32_t c1 = r0;
-            const uint32_t c0 = __shfl_sync(0xffffffffu, c1, hb | ((rr - 1) & 15));
+            const uint32_t c0 = q4_shfl(it, c1, hb | ((rr - 1) & 15));
             x0                = (c0 << 8) | (c1 >> 24);
             x1                = (c0 << 16) | (c1 >> 16);
             x2                = (c0 << 24) | (c1 >> 8);
@@ -718,8 +717,8 @@ static __device__ __forceinline__ void q4k_fitq_v70_decode_store(
             const int32_t w1i = wi + 1 < nw ? wi + 1 : 0;
             const int32_t w2i = wi + 2 < nw ? wi + 2 : (wi + 2 - nw);
             auto pick = [&](int32_t idx) -> uint32_t {
-                const uint32_t lo = __shfl_sync(0xffffffffu, r0, hb | (idx & 15));
-                const uint32_t hi = __shfl_sync(0xffffffffu, r1, hb | (idx & 7));
+                const uint32_t lo = q4_shfl(it, r0, hb | (idx & 15));
+                const uint32_t hi = q4_shfl(it, r1, hb | (idx & 7));
                 return idx < 16 ? lo : hi;
             };
             const uint32_t w0 = pick(wi);
@@ -885,7 +884,7 @@ Q4_DEV void q4k_fitq_tc_v70_bn64_impl(const q4_item & it, unsigned char * lds, c
                             uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3, uint2 xv) {
         __half * const ws_b = ws_lds + buf * (128 * 32);
         __half * const xh_b = xh_lds + buf * (64 * 32);
-        q4k_fitq_v70_decode_store(code, my_raw_r0 >= 0 && kt < n_kt, rr, kh, r0, r1, r2, r3, ws_b, wid * 16 + rr);
+        q4k_fitq_v70_decode_store(it, code, my_raw_r0 >= 0 && kt < n_kt, rr, kh, r0, r1, r2, r3, ws_b, wid * 16 + rr);
         const bool  xok = (x_base != nullptr && (k_abs + col8) < K);
         const uint4 z   = make_uint4(0u, 0u, 0u, 0u);
         *reinterpret_cast<uint4 *>(xh_b + q4k_fitq_v70_swz32(tok, col8 >> 3)) =
@@ -1027,7 +1026,7 @@ Q4_DEV void q4k_fitq_tc_v70_bn64_impl(const q4_item & it, unsigned char * lds, c
         const float   bias   = centre_s8 * xsum_f;
 
         float v0, v1, v2, v3;
-        q4k_fitq_epi_128_warp32(lane, dv.x, dv.y, dv.z, dv.w, bias, us, sr0, sr1, sr2, sr3,
+        q4k_fitq_epi_128_warp32(it, lane, dv.x, dv.y, dv.z, dv.w, bias, us, sr0, sr1, sr2, sr3,
                                 fused_128, sign_mask, v0, v1, v2, v3);
 
         if (fused_128) {
@@ -1094,7 +1093,7 @@ Q4_DEV void q4k_fitq_v70_deq_w_f16_impl(const q4_item & it, const q4a_fitq_v70_d
     uint32_t      q0 = 0u, q1 = 0u, q2 = 0u, q3 = 0u;
     if (code >= 4) {
         const uint32_t c1  = r0;
-        const uint32_t c0  = __shfl_sync(0xffffffffu, c1, hb | ((rr - 1) & 15));
+        const uint32_t c0  = q4_shfl(it, c1, hb | ((rr - 1) & 15));
         const uint32_t x0  = (c0 << 8) | (c1 >> 24);
         const uint32_t x1  = (c0 << 16) | (c1 >> 16);
         const uint32_t x2  = (c0 << 24) | (c1 >> 8);
@@ -1114,8 +1113,8 @@ Q4_DEV void q4k_fitq_v70_deq_w_f16_impl(const q4_item & it, const q4a_fitq_v70_d
             q3 = cv3 + 4u * ((r1 >> 6) & 0x03030303u);
         } else if (code == 5) {
             auto pick24 = [&](int32_t idx) -> uint32_t {
-                const uint32_t lo = __shfl_sync(0xffffffffu, r1, hb | (idx & 15));
-                const uint32_t hi = __shfl_sync(0xffffffffu, r2, hb | (idx & 7));
+                const uint32_t lo = q4_shfl(it, r1, hb | (idx & 15));
+                const uint32_t hi = q4_shfl(it, r2, hb | (idx & 7));
                 return idx < 16 ? lo : hi;
             };
             const int32_t  fb = 3 * (rr >> 1);
@@ -1150,9 +1149,9 @@ Q4_DEV void q4k_fitq_v70_deq_w_f16_impl(const q4_item & it, const q4a_fitq_v70_d
         const int32_t  bo  = s0 & 31;
         const int32_t  w1i = wi + 1 < 12 ? wi + 1 : 0;
         const int32_t  w2i = wi + 2 < 12 ? wi + 2 : wi - 10;
-        const uint32_t w0  = __shfl_sync(0xffffffffu, r0, hb | wi);
-        const uint32_t w1  = __shfl_sync(0xffffffffu, r0, hb | w1i);
-        const uint32_t w2  = __shfl_sync(0xffffffffu, r0, hb | w2i);
+        const uint32_t w0  = q4_shfl(it, r0, hb | wi);
+        const uint32_t w1  = q4_shfl(it, r0, hb | w1i);
+        const uint32_t w2  = q4_shfl(it, r0, hb | w2i);
         const uint32_t p0  = bo ? ((w0 << bo) | (w1 >> (32 - bo))) : w0;
         const uint32_t p1  = bo ? ((w1 << bo) | (w2 >> (32 - bo))) : w1;
         const uint32_t x0  = p0 >> 8;
@@ -1171,7 +1170,7 @@ Q4_DEV void q4k_fitq_v70_deq_w_f16_impl(const q4_item & it, const q4a_fitq_v70_d
         uint32_t x0, x1, x2, x3;
         if (code == 0) {
             const uint32_t c1 = r0;
-            const uint32_t c0 = __shfl_sync(0xffffffffu, c1, hb | ((rr - 1) & 15));
+            const uint32_t c0 = q4_shfl(it, c1, hb | ((rr - 1) & 15));
             x0                = (c0 << 8) | (c1 >> 24);
             x1                = (c0 << 16) | (c1 >> 16);
             x2                = (c0 << 24) | (c1 >> 8);
@@ -1184,8 +1183,8 @@ Q4_DEV void q4k_fitq_v70_deq_w_f16_impl(const q4_item & it, const q4a_fitq_v70_d
             const int32_t w1i = wi + 1 < nw ? wi + 1 : 0;
             const int32_t w2i = wi + 2 < nw ? wi + 2 : (wi + 2 - nw);
             auto pick = [&](int32_t idx) -> uint32_t {
-                const uint32_t lo = __shfl_sync(0xffffffffu, r0, hb | (idx & 15));
-                const uint32_t hi = __shfl_sync(0xffffffffu, r1, hb | (idx & 7));
+                const uint32_t lo = q4_shfl(it, r0, hb | (idx & 15));
+                const uint32_t hi = q4_shfl(it, r1, hb | (idx & 7));
                 return idx < 16 ? lo : hi;
             };
             const uint32_t w0 = pick(wi);
@@ -1343,7 +1342,7 @@ Q4_DEV void q4k_fitq_tc_v70_bn128_impl(const q4_item & it, unsigned char * lds, 
         uint32_t r0, r1, r2, r3;
         q4k_fitq_v70_prefetch_tile(code, tb, base, d_off_str, K, n_kt, my_raw_r0, kh, rr, r0, r1, r2, r3);
         const uint4 xv = (x_base != nullptr && col16 < K) ? *reinterpret_cast<const uint4 *>(x_base) : zero4;
-        q4k_fitq_v70_decode_store(code, my_raw_r0 >= 0 && kh < n_kt, rr, kh, r0, r1, r2, r3, ws_lds, wid * 16 + rr);
+        q4k_fitq_v70_decode_store(it, code, my_raw_r0 >= 0 && kh < n_kt, rr, kh, r0, r1, r2, r3, ws_lds, wid * 16 + rr);
         store_x(0, 0, xv);
     }
     q4_sync(it);
@@ -1406,7 +1405,7 @@ Q4_DEV void q4k_fitq_tc_v70_bn128_impl(const q4_item & it, unsigned char * lds, 
                 *reinterpret_cast<uint4 *>(ws_b + q4k_fitq_v70_swz32(tok, (col16 >> 3) + 0)) = w0_n;
                 *reinterpret_cast<uint4 *>(ws_b + q4k_fitq_v70_swz32(tok, (col16 >> 3) + 1)) = w1_n;
             } else {
-                q4k_fitq_v70_decode_store(code, my_raw_r0 >= 0 && kt_nxt < n_kt, rr, kh, r0, r1, r2, r3, ws_b,
+                q4k_fitq_v70_decode_store(it, code, my_raw_r0 >= 0 && kt_nxt < n_kt, rr, kh, r0, r1, r2, r3, ws_b,
                                           wid * 16 + rr);
             }
             store_x(nxt, k_nxt, xv_n);
@@ -1481,7 +1480,7 @@ Q4_DEV void q4k_fitq_tc_v70_bn128_impl(const q4_item & it, unsigned char * lds, 
             const float   bias   = centre_s8 * xsum_f;
 
             float v0, v1, v2, v3;
-            q4k_fitq_epi_128_warp32(lane, dv.x, dv.y, dv.z, dv.w, bias, us, sr0, sr1, sr2, sr3,
+            q4k_fitq_epi_128_warp32(it, lane, dv.x, dv.y, dv.z, dv.w, bias, us, sr0, sr1, sr2, sr3,
                                     fused_128, sign_mask, v0, v1, v2, v3);
 
             if (fused_128) {

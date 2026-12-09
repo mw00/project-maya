@@ -147,9 +147,10 @@ static_assert(q4emu::max_block_threads == Q4_NT_MAX, "q4_gpu_emu.h and q4_gpu.h 
 // The entry point of a kernel declares its work-group size NT (CUDA, HIP; SYCL entry points use Q4S_KERNEL(NT) of
 // q4_sycl.h), so register allocation targets NT threads and a launch of NT threads cannot fail for lack of registers:
 //   template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4g_rmsnorm(...) { ... }
+//   __global__ void Q4_LAUNCH_BOUNDS(NT, 2) q4g_kernel(...) { ... }  // optional minBlocksPerMultiprocessor
 // A launch with more than NT threads fails; the launchers launch exactly NT.
 #if !defined(Q4_GPU_SYCL)
-#    define Q4_LAUNCH_BOUNDS(NT) __launch_bounds__(NT)
+#    define Q4_LAUNCH_BOUNDS(...) __launch_bounds__(__VA_ARGS__)
 #endif
 
 #if !defined(Q4_GPU_SYCL)
@@ -237,6 +238,21 @@ Q4_DEV void q4_sync(const q4_item & it) {
 #endif
 }
 
+// sub-group barrier: every lane of the sub-group calls it, and sub-group-local writes before it are visible after
+Q4_DEV void q4_warp_sync(const q4_item & it) {
+#if defined(Q4_GPU_SYCL)
+    sycl::group_barrier(it.ndi.get_sub_group());
+#elif defined(Q4_GPU_CUDA)
+    (void) it;
+    __syncwarp();
+#elif defined(Q4_GPU_HIP) && defined(__HIP_DEVICE_COMPILE__)
+    (void) it;
+    asm volatile("" ::: "memory");
+#else
+    (void) it;
+#endif
+}
+
 // ----------------------------------------------------------------------------------------------------------------
 // lanes, shuffles, ballots, reductions
 
@@ -287,6 +303,10 @@ Q4_DEV float q4_shfl_xor(const q4_item & it, float v, int mask) {
 #endif
 }
 
+Q4_DEV uint32_t q4_shfl_xor(const q4_item & it, uint32_t v, int mask) {
+    return (uint32_t) q4_shfl_xor(it, (int) v, mask);
+}
+
 // the value of lane `src` (0 <= src < Q4_WARP)
 Q4_DEV int q4_shfl(const q4_item & it, int v, int src) {
 #if defined(Q4_GPU_CUDA)
@@ -324,6 +344,10 @@ Q4_DEV float q4_shfl(const q4_item & it, float v, int src) {
     (void) src;
     return v;
 #endif
+}
+
+Q4_DEV uint32_t q4_shfl(const q4_item & it, uint32_t v, int src) {
+    return (uint32_t) q4_shfl(it, (int) v, src);
 }
 
 // bit i set when lane i's p is true

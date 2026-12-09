@@ -1502,7 +1502,7 @@ Q4_DEV void q4k_attn_pf(const q4_item & it, unsigned char * lds, const q4a_attn 
                             }
                         }
                         wmma::store_matrix_sync(wb, acc_hi, 16, wmma::mem_row_major);
-                        __syncwarp();
+                        q4_warp_sync(it);
 
                         Q4_UNROLL
                         for (int k = 0; k < 8; ++k) {
@@ -1510,7 +1510,7 @@ Q4_DEV void q4k_attn_pf(const q4_item & it, unsigned char * lds, const q4a_attn 
                             const int r      = rm * 16 + (idx >> 4);
                             o_reg[rm][cn][k] = o_reg[rm][cn][k] * row_a[r] + wb[idx];
                         }
-                        __syncwarp();
+                        q4_warp_sync(it);
                     }
                 }
 
