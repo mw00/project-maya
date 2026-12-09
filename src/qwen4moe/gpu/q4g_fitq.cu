@@ -1066,6 +1066,13 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
     const bool    use_hip_fused =
         use_hip_raw && rot_out == 128 && (N & 127) == 0 && (K & 63) == 0 &&
         hip_smem_lim >= q4k_fitq_mma_amd_slab128_lds();
+    if (use_hip_raw && (K & 63) != 0) {
+        static bool noted_k64 = false;
+        if (!noted_k64) {
+            noted_k64 = true;
+            fprintf(stderr, "q4g_fitq_mm_fast: K=%d not a multiple of 64; routing HIP MMA to general dp4a path\n", K);
+        }
+    }
     const bool    use_hip = use_hip_fused || (use_hip_raw && (K & 63) == 0 && hip_smem_lim >= q4k_fitq_mma_amd_lds());
 #else
     const bool    use_hip       = false;
