@@ -12,13 +12,15 @@
 // rows' selections in one launch (gf::dsa_select_rows) against dsa_select a row, cell for cell; and MAYA_GLM_ROWS_SMALL's
 // pieces: the rows' scores (dsa_score_rows), KV resolves (glm_kv_resolve_rows: each selected cell reads its position's
 // bytes, as glm_kv_resolve's) and the experts' grouping with a thread an entry, against the one-a-row / one-thread
-// kernels.
+// kernels.  `--score-tc`: the single token's indexer scores on the prompt path's FP16 tensor cores
+// (MAYA_GLM_DSA_SCORE_TC) against the rows kernel's F32 ones, rel L2 < 3e-3 (the operands round).
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/kernels/glm_kv_stream.hpp"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -34,6 +36,21 @@ namespace k = maya::kernels;
 namespace {
 
 int g_fail = 0, g_checks = 0;
+bool g_score_tc = false;   // (main --score-tc: the decode's TC scorer against the rows' F32 one, rel L2)
+double g_score_rel = 0.0;
+
+
+
+// the TC scorer's parity rule (its FP16 operands round; glmd_batch_parity's bars): two score rows, rel L2
+double rel_l2(const float* a, const float* b, size_t n) {
+    double d = 0, r = 0;
+    for (size_t i = 0; i < n; ++i) {
+        r += (double) a[i] * a[i];
+        const double e = (double) a[i] - (double) b[i];
+        d += e * e;
+    }
+    return std::sqrt(d) / std::max(std::sqrt(r), 1e-12);
+}
 
 void ck(cudaError_t e, const char* w) {
     if (e != cudaSuccess) {
@@ -340,7 +357,7 @@ void run_score(int n, uint32_t seed, cudaStream_t s) {
     for (int i = 0; i < n; ++i) {
         const double r = u01(rng);
         const int np = r < 0.2 ? 1 + (int) (u01(rng) * 20) : r < 0.4 ? 20 + (int) (u01(rng) * 2000)
-                                                              : 2000 + (int) (u01(rng) * 30000);
+                                                              : 2000 + (int) (u01(rng) * 58000);
         const auto up = [&](size_t cnt, float sc) {
             std::vector<float> h(cnt);
             for (auto& x : h) x = nd(rng) * sc;
@@ -366,6 +383,18 @@ void run_score(int n, uint32_t seed, cudaStream_t s) {
         ck(cudaMemcpy(x.data(), ref[(size_t) i], x.size() * 4, cudaMemcpyDeviceToHost), "ref");
         ck(cudaMemcpy(y.data(), a.score[i], y.size() * 4, cudaMemcpyDeviceToHost), "bat");
         ++g_checks;
+        if (g_score_tc) {
+            // the TC scorer's FP16 operands round: the rows kernel's F32 scores against them, rel L2 (the plain
+            // memcmp only without --score-tc)
+            const double rel = rel_l2(x.data(), y.data(), x.size());
+            g_score_rel = std::max(g_score_rel, rel);
+            if (rel >= 3e-3) {
+                std::fprintf(stderr, "FAIL: scores, %d rows: row %d (%d pools) rel L2 %.2e against dsa_score's\n", n,
+                             i, a.n_pools[i], rel);
+                ++g_fail;
+            }
+            continue;
+        }
         if (std::memcmp(x.data(), y.data(), x.size() * 4) != 0) {
             std::fprintf(stderr, "FAIL: scores, %d rows: row %d (%d pools) differs from dsa_score's\n", n, i, a.n_pools[i]);
             ++g_fail;
@@ -545,7 +574,15 @@ void run_group(int T, uint32_t seed, cudaStream_t s) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    // --score-tc: the decode's TC indexer scorer (MAYA_GLM_DSA_SCORE_TC, set below before the first call) against the
+    // rows kernel's F32 scores, rel L2 (the plain run: the F32 kernels, bitwise).
+    for (int i = 1; i < argc; ++i) {
+        if (std::strcmp(argv[i], "--score-tc") == 0) {
+            g_score_tc = true;
+            setenv("MAYA_GLM_DSA_SCORE_TC", "1", 1);
+        }
+    }
     int dev = 0;
     ck(cudaGetDevice(&dev), "device");
     cudaDeviceProp pr{};
@@ -592,6 +629,9 @@ int main() {
     for (const int n : {1, 2, 4, 7, 8, 16}) run_select(n, 900 + (uint32_t) n, s);
     verdict("selections of 1..16 rows in one launch");
     for (const int n : {1, 2, 4, 7, 16}) run_score(n, 1200 + (uint32_t) n, s);
+    for (const int n : {1, 8}) run_score(n, 1500 + (uint32_t) n, s);   // (a longer pass each, 60k pools)
+    if (g_score_tc)
+        std::printf("  scores on the tensor cores: worst rel L2 %.2e\n", g_score_rel);
     verdict("scores of 1..16 rows in one launch");
     for (const bool q8 : {false, true})
         for (const int n : {1, 3, 8, 16}) run_resolve(n, q8, 1300 + (uint32_t) n, s);
