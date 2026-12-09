@@ -56,6 +56,17 @@ struct q4_item {
         [[sycl::reqd_sub_group_size(Q4_SYCL_SG), sycl::reqd_work_group_size(1, 1, NT), sycl::device_has(sycl::aspect::fp16)]]
 #endif
 
+// Force-inline attribute for SYCL device helpers that invoke joint_matrix / cooperative-matrix builtins:
+// older Intel ocloc / IGC releases (e.g. 24.52) only lower SPV_KHR_cooperative_matrix calls inside the
+// top-level kernel body and fail with undefined references when a helper is left out-of-line.
+#if defined(_MSC_VER)
+#    define Q4S_ALWAYS_INLINE __forceinline
+#elif defined(__GNUC__) || defined(__clang__)
+#    define Q4S_ALWAYS_INLINE __attribute__((always_inline)) inline
+#else
+#    define Q4S_ALWAYS_INLINE inline
+#endif
+
 // Kernel wrapper carrying the same sub-group, work-group and device_has(fp16) guarantees as Q4S_KERNEL(NT), plus
 // Intel's large-GRF (256-register) compile-time property when supported by the SYCL compiler.
 #if defined(SYCL_EXT_INTEL_GRF_SIZE) && defined(SYCL_EXT_ONEAPI_PROPERTIES)
