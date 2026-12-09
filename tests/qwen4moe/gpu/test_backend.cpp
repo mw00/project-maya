@@ -2880,6 +2880,48 @@ void test_i8g128_imma() {
             CHECK(std::memcmp(br.data(), bi.data(), br.size() * 4u) == 0,
                   "shared-xq IMMA multi[%d] must be 0-bit identical to q4g_dec_i8g128", i);
         }
+
+        // Precision-contract verification (W8A8 vs unquantised W8A32 activations):
+        // q4g_i8g128_imma_mm is 0-bit identical to q4g_dec_i8g128 (W8A8), NOT bit-identical to unquantised-x
+        // q4g_dec_i8g128_f32x (W8A32) or q4g_gemm_tc (W8A16) due to group-128 activation quantisation.
+        {
+            q4a_mm af = ma[0];
+            af.T      = 4;
+            af.y      = dm0_r;
+            q4g_dec_i8g128_f32x(st, af, 82);
+            af.y = dm0_i;
+            q4g_i8g128_imma_mm(st, af, dxq_m, &caps_sm80);
+            std::vector<float> yf32((size_t) 4 * (size_t) M_N), yimma(yf32.size());
+            ops->copy(L, yf32.data(), dm0_r, yf32.size() * 4u);
+            ops->copy(L, yimma.data(), dm0_i, yimma.size() * 4u);
+            ops->sync(L);
+            double max_abs = 0.0, max_ref = 0.0;
+            for (size_t i = 0; i < yf32.size(); ++i) {
+                max_abs = std::max(max_abs, (double) std::fabs(yf32[i] - yimma[i]));
+                max_ref = std::max(max_ref, (double) std::fabs(yf32[i]));
+            }
+            CHECK(max_abs > 0.0 && max_abs < 0.05 * (max_ref + 1e-6),
+                  "W8A8 IMMA vs W8A32 f32x expected small non-zero A8 quant diff (got max_abs=%.6g, max_ref=%.6g)",
+                  max_abs, max_ref);
+        }
+
+        // Router / head precision guard: ops->mm and ops->mm_multi must NEVER dispatch W8A8 IMMA for q4fast_router,
+        // q4fast_head, or unclassified (0), keeping those classes on the FP22/portable path.
+        {
+            const uint32_t excl_cls[3] = {0u, (uint32_t) q4fast_router, (uint32_t) q4fast_head};
+            for (uint32_t cls : excl_cls) {
+                fb->set_fast_class(cls);
+                const uint64_t before = q4g_i8g128_imma_launch_count();
+                q4a_mm         r_one  = ma[0];
+                r_one.y               = dm0_i;
+                ops->mm(L, r_one);
+                mops->mm_multi(L, ma, 2);
+                ops->sync(L);
+                CHECK(q4g_i8g128_imma_launch_count() == before,
+                      "ops->mm/mm_multi must launch zero T_I8G128 IMMA kernels for fast_cls=%u", cls);
+            }
+            fb->set_fast_class(0);
+        }
         ops->release(0, dxq_hc, q4_mem::device);
         ops->release(0, dm0_r, q4_mem::device);
         ops->release(0, dm1_r, q4_mem::device);

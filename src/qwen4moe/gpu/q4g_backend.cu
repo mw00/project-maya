@@ -696,10 +696,12 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         // matrix-unit body's 113.3), and below T = 256 the canonical body wins (and it is the exact one). The
         // batched prompt switch (4.7) gates them as well: MAYA_Q4_GPU_PREFILL=0 leaves every prompt GEMM canonical
         const int  gemm_k = gemm_env();
-        // Dense 8-bit group-128 prompt path on cc >= 8.0: INT8 Tensor Core IMMA (integer-exact per group of 128,
+        // Dense 8-bit group-128 prompt path on cc >= 8.0: INT8 Tensor Core IMMA (W8A8, integer-exact per group of 128,
         // bit-identical to q4k_dec_i8g128), chunked into pre-reserved q8_buf scratch (zero out-of-plan allocation).
+        // Excludes precision-critical classes (router, head, unclassified) that require FP22 in q4g_gemm_tc.
         if (gemm_k != 4 && gemm_k != 1 && gemm_k != 2 && a.w.type == q4::T_I8G128 && a.T > 8 &&
             a.cols == nullptr && a.tiles == nullptr &&
+            tls().fast_cls != q4fast_router && tls().fast_cls != q4fast_head && tls().fast_cls != 0 &&
             (tls().prompt_fast || any_fast_.load(std::memory_order_relaxed)) &&
             q4g_i8g128_imma_mm_supported(s, a, &gpu_caps(l.dev))) {
             const uint64_t rb    = q4_i8g128_row_bytes(a.w.n_in);
@@ -1076,8 +1078,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             q4g_dense8_note(a[i].w);
         }
         // Dense 8-bit group-128 prompt multi-GEMM on cc >= 8.0: quantise x once per chunk into pre-reserved q8_buf.
+        // Excludes precision-critical classes (router, head, unclassified) that require FP22 in q4g_gemm_tc.
         if (a != nullptr && n >= 2 && a[0].T > 8 && a[0].w.type == q4::T_I8G128 &&
             gemm_env() != 4 && gemm_env() != 1 && gemm_env() != 2 &&
+            tls().fast_cls != q4fast_router && tls().fast_cls != q4fast_head && tls().fast_cls != 0 &&
             (tls().prompt_fast || any_fast_.load(std::memory_order_relaxed))) {
             const q4_gpu_caps & gc = gpu_caps(l.dev);
             bool                ok = true;
