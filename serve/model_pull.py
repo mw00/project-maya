@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import maya_quants as Q  # noqa: E402  (tools/) the quants the setup offers
 
 from serve import models  # noqa: E402
+from serve import glm_dsa_product as G53  # noqa: E402  GLM-5.3 (744B, glm-dsa)
 
 # the setup's progress line: "12.3 / 96.5 GB (13%) · 40 MB/s · 4 files at once"
 PROGRESS = re.compile(r"([\d.]+) / ([\d.]+) GB(?: \((\d+)%\))?(?: · ([\d.]+) MB/s)?")
@@ -27,31 +28,53 @@ PROGRESS = re.compile(r"([\d.]+) / ([\d.]+) GB(?: \((\d+)%\))?(?: · ([\d.]+) MB
 # by its name): (catalog id, family, the setup's key, who made them).  The Models page lists them under "Other quants".
 # Left out as the setup's own list leaves them out: DeepSeek's UD-Q4_K_XL (maya.DS4_BY_HAND) and GLM's
 # EXL3-sc_4.10bpw (maya.MODELS_BY_HAND) - a command line still takes them.
-DS4_OTHER = (("exl3", "LibertAIDAI"), ("exl3-3.5", "LibertAIDAI"), ("gguf-q8", "unsloth"), ("gguf-iq1_s", "unsloth"),
-             ("gguf-iq1_m", "unsloth"), ("gguf-iq2_xxs", "unsloth"), ("gguf-q2_k_xl", "unsloth"),
+DS4_OTHER = (("exl3-2.25", "turboderp"), ("exl3", "LibertAIDAI"), ("exl3-3.5", "LibertAIDAI"), ("gguf-q8", "unsloth"),
+             ("gguf-iq1_s", "unsloth"), ("gguf-iq1_m", "unsloth"), ("gguf-iq2_xxs", "unsloth"), ("gguf-q2_k_xl", "unsloth"),
              ("gguf-iq3_xxs", "unsloth"), ("gguf-iq3_s", "unsloth"), ("gguf-q3_k_xl", "unsloth"),
              ("abliterated-128g", "orcarouter"), ("abliterated-256g", "orcarouter"))
 GLM_EXL3 = ("EXL3-3.05bpw", "EXL3-4.05bpw")
 # (Qwen3.8-Flash-Next itself: unsloth's UD-IQ2_XS only - its other UD quants run on the same code but are not listed;
 #  the setup id: maya_quants.QWEN_UD_IDS[0])
 QWEN_OTHER = (("qwen-ud-iq2_xs", "qwen", "ud-iq2_xs", "unsloth"),)
+# (Inkling-2-Mini on maya-ik2: Maya's Maya-L among Maya's (IK2_MAYA), unsloth's UD-Q4_K_XL - the setup's file before
+#  v1.1.82 - here; the setup ids: maya_quants.IK2_FILE_IDS)
+IK2_MAYA = ("inkling-2-mini-maya-l", "ik2", Q.IK2_QUANT, "Maya")
+IK2_OTHER = (("inkling-2-mini-ud-q4_k_xl", "ik2", Q.IK2_UNSLOTH, "unsloth"),)
+# (Inkling-2-Small on the same engine: its GGUF, peasantsmith/Inkling-2-Small-GGUF - the setup id maya_quants.IK2_SMALL_IDS[0])
+IK2_SMALL = (Q.IK2_SMALL_IDS[0], "ik2", Q.IK2_SMALL_QUANT, "peasantsmith")
+# (its smaller GGUF, IQ1_S-mix, 129.7 GB - the setup's where the IQ2_XXS-mix does not fit: its own row, its own id)
+IK2_SMALL_IQ1S = ("inkling-2-small-iq1_s-mix", "ik2", Q.IK2_SMALL_IQ1S, "peasantsmith")
 OTHER = tuple([(f"deepseek-{k}", "deepseek", k, by) for k, by in DS4_OTHER] + [("minimax-exl3", "minimax", "exl3", "Mia-AiLab")] +
-              [(f"glm-{k.lower()}", "glm", k, "turboderp") for k in GLM_EXL3] + list(QWEN_OTHER))
+              [(f"glm-{k.lower()}", "glm", k, "turboderp") for k in GLM_EXL3] + list(QWEN_OTHER) + list(IK2_OTHER))
 GATED = ("abliterated-128g", "abliterated-256g")     # (orcarouter's repo is gated: the setup sends the user's HF token)
 EXL3_MIN_CC = 70                                     # (maya.DS4_MIN_CC / mm3_min_cc: the EXL3 quants from V100 on)
 QWEN_MIN_CC = 70                                     # (maya.QWEN_MIN_CC: the Qwen path from V100 on)
+IK2_MIN_CC = 70                                      # (maya.IK2_MIN_CC: maya-ik2's kernels, V100 / RTX 20 on)
+QWEN4_MIN_CC = 70                                    # (maya-qwen4moe's CUDA kernels: sm_70 on, cmake/qwen4moe.cmake)
 
 
 def _offered(fam: str, key: str, backend: str, ccs: list) -> bool:
     """Whether the setup offers these files on this PC (maya.py's own checks): DeepSeek and MiniMax not on Metal; an
     EXL3 quant and DeepSeek's GGUFs on NVIDIA from V100 on (no GPU readable: offered, the setup's PC check says) and on
-    AMD; GLM's EXL3 quants anywhere but Metal."""
+    AMD; GLM's EXL3 quants anywhere but Metal; Qwen4-35B-A3B on NVIDIA from V100 on, AMD and Intel, Linux and Windows
+    (docs/QWEN4MOE_PLAN.md, decision 2)."""
     if backend == "metal":
         return False
+    if fam == Q.QWEN4:                                 # (maya-qwen4moe: CUDA, HIP and SYCL; not on the Mac)
+        return (sys.platform.startswith("linux") or sys.platform == "win32") and \
+            (backend in ("hip", "intel") or not ccs or max(ccs) >= QWEN4_MIN_CC)
+    if backend == "intel":                             # (the Intel backend: Inkling-2-Mini only for now - and Qwen4)
+        return fam == "ik2" and not Q.ik2_small_key(key)
     if fam in ("deepseek", "minimax") and backend != "hip" and ccs:   # (their EXL3 quants and DeepSeek's GGUFs:
         return max(ccs) >= EXL3_MIN_CC                                  # maya-ds4's / maya-mm3's kernels, V100 on)
     if fam == "qwen" and backend != "hip" and ccs:                     # (unsloth's Qwen GGUF: the setup's check_pc)
         return max(ccs) >= QWEN_MIN_CC
+    if fam == "ik2" and Q.ik2_small_key(key):          # (Inkling-2-Small: NVIDIA, Linux / Windows; AMD, Linux)
+        return (backend == "hip" and sys.platform.startswith("linux")) or backend == "cuda" and \
+            (sys.platform.startswith("linux") or sys.platform == "win32") and (not ccs or max(ccs) >= IK2_MIN_CC)
+    if fam == "ik2":                                   # (Inkling-2-Mini: NVIDIA, Linux / Windows - check_pc)
+        return backend == "cuda" and (sys.platform.startswith("linux") or sys.platform == "win32") and \
+            (not ccs or max(ccs) >= IK2_MIN_CC)
     return True
 
 
@@ -59,11 +82,52 @@ def _note(fam: str, key: str, backend: str) -> str:
     out = []
     if key in GATED:
         out.append("gated repo: needs your Hugging Face token (HF_TOKEN or `hf auth login`)")
+    if fam == "ik2" and Q.ik2_small_key(key):
+        out.append("reads pictures; about 150 GB of VRAM and RAM together: one or more NVIDIA GPUs of 12 GB or more "
+                   "(Linux; one on Windows), an AMD one (Linux) or a Ryzen AI Max with 192 GB")
+    elif fam == "ik2":
+        out.append("text only; an NVIDIA GPU of 8 GB or more (Linux or Windows) or an AMD one of 12 GB or more (Linux)")
+    elif fam == Q.QWEN4:                               # (unsloth's GGUF of Qwen4-35B-A3B, read in place)
+        out.append(f"{Q.qwen4_bits(key):.2f} bits a weight in its experts" +
+                   ("" if _qwen4_pictures(backend) else "; text only") + "; one answer at a time" +
+                   ("; computed on the CPU for now (its GPU kernels are on the way)" if _qwen4_on_cpu(backend) else
+                    "; an experiment on Intel GPUs for now (plain decoding)" if backend == "intel" else ""))
     return "; ".join(out)
 
 
+def _qwen4_on_cpu(backend: str) -> bool:
+    """Whether the setup runs maya-qwen4moe on the CPU on this backend: its kernels for it not in yet
+    (tools/qwen4moe_setup.py engine_backend / ENGINE_BACKENDS)."""
+    try:
+        import qwen4moe_setup as S                     # (tools/; nothing runs on import)
+        return S.engine_backend(backend) == "cpu"
+    except Exception:  # noqa: BLE001 - a note is a nicety
+        return False
+
+
+_q4_help: dict = {}
+
+
+def _qwen4_pictures(backend: str) -> bool:
+    """Whether maya-qwen4moe reads pictures on this backend: the built engine's --help lists --mmproj (read once per
+    build), and never on Intel for now (plan D3)."""
+    if backend == "intel":
+        return False
+    try:
+        sys.path.insert(0, str(ROOT))
+        import maya                                    # (the setup; nothing runs on import)
+        exe = maya.QWEN4_EXE
+        key = (str(exe), exe.stat().st_mtime_ns)
+        if key not in _q4_help:
+            _q4_help.clear()
+            _q4_help[key] = maya.Q4S.MMPROJ_FLAG in maya.qwen4_engine_flags()
+        return _q4_help[key]
+    except (Exception, SystemExit):  # noqa: BLE001 - not built, or not readable: text only, as today
+        return False
+
+
 def _other_name(fam: str, key: str) -> str:
-    if fam == "glm":                                   # ("EXL3-3.05bpw" -> "GLM-5.3 · EXL3 3.05 bpw")
+    if fam == "glm":                                   # ("EXL3-3.05bpw" -> "GLM-5.3-Flash · EXL3 3.05 bpw")
         m = re.match(r"EXL3-([\d.]+)bpw$", key)
         return Q.SHOWN["glm"] + Q.SEP + (f"EXL3 {m.group(1)} bpw" if m else key)
     return Q.shown(fam, key)
@@ -74,7 +138,7 @@ _ccs_cache: list = []
 
 def _nvidia_ccs(backend: str) -> list:
     """This PC's NVIDIA compute capabilities (70 = V100), asked once a minute; [] on AMD or when none is readable."""
-    if backend in ("hip", "metal"):
+    if backend in ("hip", "metal", "intel"):
         return []
     if _ccs_cache and time.time() - _ccs_cache[0] < 60:
         return _ccs_cache[1]
@@ -102,22 +166,129 @@ def catalog(root: Path, glm_sizes: dict | None = None, cfg: dict | None = None, 
         if isinstance(c.get("installer"), dict):
             have.add((Q.family_of(c), str(Q.config_key(c))))
     sizes = glm_sizes if glm_sizes is not None else _glm_sizes()
+    backend = (cfg or {}).get("backend") or "cuda"
+    ccs = _nvidia_ccs(backend) if ccs is None else ccs
+    # Hy4-Flash (maya-hy4): the sizes that are uploaded, on NVIDIA from V100 on only (no AMD or Mac engine yet)
+    hy4 = _hy4_downloads() if backend not in ("hip", "metal", "intel") and (not ccs or max(ccs) >= HY4_MIN_CC) else {}
+    # Ling-3.2-air (maya-ling): the sizes the setup can download - on NVIDIA from V100 on under Linux or Windows, and
+    # on AMD under Linux (the setup's own check says which AMD GPUs)
+    lin, win = sys.platform.startswith("linux"), sys.platform == "win32"
+    ling = _ling_downloads() if (backend == "hip" and lin) or (
+        backend == "cuda" and (lin or win) and (not ccs or max(ccs) >= LING_MIN_CC)) else {}
+    # Qwen4-35B-A3B (maya-qwen4moe): unsloth's and ISTA-DASLab's quants the download manifest lists, once the setup
+    # sets the model up - by their makers, under "Other quants" (none is Maya's own, Q.QWEN4_QUANTS)
+    q4 = _qwen4_downloads() if _offered(Q.QWEN4, "", backend, ccs) else {}
     out = []
-    for fam, key, _tier, ident in Q.QUANTS:
+    for fam, key, _tier, ident in (*Q.QUANTS, *Q.QWEN4_QUANTS):
+        if fam == Q.QWEN4:                             # (not listed by the manifest, or no setup for it yet: no row)
+            if key in q4:
+                out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "other",
+                            "by": Q.qwen4_by(key), "note": _note(fam, key, backend), "installed": (fam, key) in have,
+                            "size_gb": round(float(q4[key]["download_gb"]), 1) if q4[key].get("download_gb") else None})
+            continue
+        if fam == "ling":                              # (a size not uploaded, or not made yet: no row)
+            if key in ling:
+                out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "maya", "by": "Maya",
+                            "note": ("AMD, Linux" if backend == "hip" else "NVIDIA") + "; one answer at a time",
+                            "installed": (fam, key) in have,
+                            "size_gb": round(float(ling[key]["download_gb"]), 1)})
+            continue
+        if fam == "hy4":
+            if key in hy4:
+                out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "maya", "by": "Maya",
+                            "note": "text only", "installed": (fam, key) in have,
+                            "size_gb": round(float(hy4[key]["download_gb"]), 1) if hy4[key].get("download_gb") else None})
+            continue
         out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "maya", "by": "Maya", "note": "",
                     "installed": (fam, key) in have, "size_gb": sizes.get(key)})
     out.append({"id": "cyber-frost", "family": "qwen", "name": Q.shown("qwen", "q5_k_m"), "group": "maya",
                 "by": "peasantsmith", "note": "", "installed": ("qwen", "q5_k_m") in have, "size_gb": None})
-    backend = (cfg or {}).get("backend") or "cuda"
-    ccs = _nvidia_ccs(backend) if ccs is None else ccs
     extra = other_sizes if other_sizes is not None else (_other_sizes() if glm_sizes is None else {})
+    ident, fam, key, by = IK2_MAYA                     # (Inkling-2-Mini in Maya's GGUF: where the setup offers it)
+    if _offered(fam, key, backend, ccs):
+        out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "maya", "by": by,
+                    "note": _note(fam, key, backend), "installed": (fam, key) in have, "size_gb": extra.get(ident)})
+    for ident, fam, key, by in (IK2_SMALL, IK2_SMALL_IQ1S):   # (Inkling-2-Small: the owner's GGUFs, beside CYBER-FROST's kind)
+        if _offered(fam, key, backend, ccs):
+            out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "maya", "by": by,
+                        "note": _note(fam, key, backend), "installed": (fam, key) in have, "size_gb": extra.get(ident)})
     for ident, fam, key, by in OTHER:
         if not _offered(fam, key, backend, ccs):
             continue
         out.append({"id": ident, "family": fam, "name": _other_name(fam, key), "group": "other", "by": by,
                     "note": _note(fam, key, backend), "installed": (fam, key) in have,
                     "size_gb": sizes.get(key) if fam == "glm" else extra.get(ident)})
+    # GLM-5.3 (744B, glm-dsa): its downloads (maya.G53_MODELS) - NVIDIA from V100 on and AMD, not
+    # on Metal; the id is the setup's --model name in lower case (Puller.start lowers what it is given); Maya's own
+    # quant of it ("maya": GLM-5.3-Maya-XS) among Maya's, the others by their makers
+    if backend not in ("metal", "intel") and (backend == "hip" or not ccs or max(ccs) >= G53_MIN_CC):
+        for key, m in _g53_downloads().items():
+            own = bool(m.get("maya"))
+            out.append({"id": key.lower(), "family": "glm", "name": G53.LABEL + Q.SEP + Q.glm53_quant(key),
+                        "group": "maya" if own else "other", "by": "Maya" if own else m["repo"].split("/")[0],
+                        "note": "text only",
+                        "installed": ("glm", key) in have, "size_gb": m.get("download_gb")})
     return out
+
+
+G53_MIN_CC = 70                                      # (GLM-5.3's kernels: V100 on - the owner's scope, 2026-11-07)
+
+
+def _g53_downloads() -> dict:
+    """GLM-5.3's downloads (maya.G53_MODELS)."""
+    try:
+        sys.path.insert(0, str(ROOT))
+        import maya                                    # (the setup's own table; nothing runs on import)
+        return dict(maya.G53_MODELS)
+    except Exception:  # noqa: BLE001 - a catalog entry is a nicety
+        return {}
+
+
+HY4_MIN_CC = 70                                      # (maya.HY4_MIN_CC: maya-hy4's kernels, V100 on)
+
+
+def _hy4_downloads() -> dict:
+    """Hy4-Flash's downloads, by the setup's key ("maya-xs"): the sizes whose files are uploaded (maya.hy4_published),
+    each as maya.hy4_entry says it - a size is listed the day its files are, by the setup's data alone."""
+    try:
+        sys.path.insert(0, str(ROOT))
+        import maya                                    # (the setup's own table; nothing runs on import)
+        return {k: maya.hy4_entry(k) for k in maya.HY4_QUANTS if maya.hy4_published(k)}
+    except (Exception, SystemExit):  # noqa: BLE001 - a manifest not readable: not offered
+        return {}
+
+
+def _qwen4_downloads() -> dict:
+    """Qwen4-35B-A3B's downloads, by the setup's key ("ud-q4_k_xl"): the quants whose files the download manifest
+    (maya_quants.QWEN4_MANIFEST) pins at a published commit, each with the GB of its files - read by the setup's own
+    reader (tools/qwen4moe_setup.py), so a row is listed the day the setup can download it; none until maya.py sets
+    the model up (its set_up_qwen4moe)."""
+    try:
+        sys.path.insert(0, str(ROOT))
+        import maya                                    # (the setup; nothing runs on import)
+        if not callable(getattr(maya, "set_up_qwen4moe", None)):
+            return {}
+        import qwen4moe_setup as S                     # (tools/: the manifest's one reader)
+        man = S.load_manifest()
+        if not S.published(man):
+            return {}
+        return {n.lower(): {"name": n, "download_gb": S.download_gb(man, n)} for n in S.listed(man)}
+    except (Exception, SystemExit):  # noqa: BLE001 - the setup or its manifest not readable: not offered
+        return {}
+
+
+LING_MIN_CC = 70                                     # (tools/ling_fit.py MIN_CC: maya-ling's kernels, V100 / RTX 20 on)
+
+
+def _ling_downloads() -> dict:
+    """Ling-3.2-air's downloads, by the setup's key ("maya-s"): the sizes whose files are uploaded
+    (maya.ling_published), each as maya.ling_entry says it - listed the day the setup's table names them."""
+    try:
+        sys.path.insert(0, str(ROOT))
+        import maya                                    # (the setup's own table; nothing runs on import)
+        return {k: maya.ling_entry(k) for k in maya.LING_QUANTS if maya.ling_published(k)}
+    except (Exception, SystemExit):  # noqa: BLE001 - a manifest not readable: not offered
+        return {}
 
 
 _other_gb: dict = {}
@@ -133,7 +304,7 @@ def _other_sizes() -> dict:
         import maya                                    # (the setup's own tables; nothing runs on import)
     except Exception:  # noqa: BLE001 - a size is a nicety
         return {}
-    for ident, fam, key, _by in OTHER:
+    for ident, fam, key, _by in (*OTHER, IK2_MAYA, IK2_SMALL, IK2_SMALL_IQ1S):
         try:
             if fam == "deepseek" and key == "exl3":
                 gb = 414                               # (the setup's own figure for it)
@@ -149,6 +320,10 @@ def _other_sizes() -> dict:
             elif fam == "qwen":                        # (its files and the vision tower the setup fetches with them)
                 vision = maya.qwen_vision_model()
                 gb = maya.qwen_entry(key)["download_gb"] + (vision["download_gb"] if vision else 0)
+            elif fam == "ik2":                         # (the GGUF, the vision tower and the drafter the setup fetches)
+                small = Q.ik2_small_key(key)
+                vision, drafter = maya.ik2_vision_model(small), maya.ik2_drafter_model(small=small)
+                gb = maya.ik2_entry(key)["download_gb"] + sum(x["download_gb"] for x in (vision, drafter) if x)
             else:
                 continue                               # (GLM's: the MODELS table, as Maya's own)
             _other_gb[ident] = round(float(gb), 1)
@@ -174,7 +349,7 @@ def setup_command(model_id: str, cfg: dict | None) -> list:
         which = ["--model", model_id]
     elif other[0] == "glm":                            # (a GLM download by its name)
         which = ["--model", other[1]]
-    elif other[0] == "qwen":                           # (its setup id: maya_quants.QWEN_UD_IDS)
+    elif other[0] in ("qwen", "ik2"):                  # (their setup ids: maya_quants.QWEN_UD_IDS, IK2_IDS)
         which = ["--model", model_id]
     else:                                              # (the model, its files by --ds4-quant / --mm3-quant)
         which = ["--model", Q.MODEL[other[0]], "--ds4-quant" if other[0] == "deepseek" else "--mm3-quant", other[1]]
@@ -182,7 +357,7 @@ def setup_command(model_id: str, cfg: dict | None) -> list:
            "--plain", "--no-start"]
     if inst.get("models_dir"):
         cmd += ["--models-dir", str(inst["models_dir"])]
-    if (cfg or {}).get("backend") in ("hip", "metal"):
+    if (cfg or {}).get("backend") in ("hip", "metal", "intel"):
         cmd += ["--backend", cfg["backend"]]
     return cmd
 

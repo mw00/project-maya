@@ -8,10 +8,9 @@ export const Icon = ({name, sm, lg, cls = ""}) => html`
   <svg class=${`st-icon${sm ? " st-icon--sm" : ""}${lg ? " st-icon--lg" : ""}${cls ? " " + cls : ""}`} aria-hidden="true">
     <use href=${`${SPRITE}#i-${name}`}/></svg>`;
 
-// the Maya mark on its gradient (the only place the gradient is used)
+// the Maya logo (the white M with its dots on indigo - the same picture as the tab and home-screen icons)
 export const MayaMark = ({size = 28}) => html`
-  <span class="maya-mark" style=${`width:${size}px;height:${size}px`} aria-hidden="true"><svg viewBox="0 0 24 24"
-    style=${`width:${Math.round(size * 0.64)}px;height:${Math.round(size * 0.64)}px`}><use href=${`${SPRITE}#i-maya`}/></svg></span>`;
+  <img class="maya-mark" src="web/icon-192.png" width=${size} height=${size} alt="" aria-hidden="true"/>`;
 
 export function ModelLogo({model, size = 32, cls = ""}) {
   const l = modelLogo(model);
@@ -21,7 +20,7 @@ export function ModelLogo({model, size = 32, cls = ""}) {
 }
 
 // the thinking level as a speedometer: its needle points further right the longer the model thinks
-const NEEDLE = {none: -70, auto: -47, low: -25, medium: 0, high: 25, xhigh: 47, max: 70};   // (MiniMax's seven too)
+const NEEDLE = {none: -70, auto: -47, low: -25, medium: 0, high: 25, xhigh: 47, max: 70};   // (MiniMax's seven too; Hy4's two)
 export const Gauge = ({level, cls = ""}) => html`
   <svg class=${`gauge ${cls}`} viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round"
     stroke-linejoin="round" aria-hidden="true"><path d="M3.34 19a10 10 0 1 1 17.32 0"/>

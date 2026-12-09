@@ -27,14 +27,14 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class Dashboard(unittest.TestCase):
     def setUp(self):
-        os.environ["STRATA_MOCK_RELOAD_S"] = "0.3"
+        os.environ["MAYA_MOCK_RELOAD_S"] = "0.3"
         tok = ByteTokenizer()
         self.engine = MockEngine(tok, "</think>\n\nhello", max_context=32768)
         self.svc = Service(self.engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
         self.tmp = tempfile.TemporaryDirectory()
         self.cfg = Path(self.tmp.name) / "maya-test.json"
         self.cfg.write_text(json.dumps({"exe": "strata", "args": ["--glm-pack", "/x/pack", "--max-context", "32768"],
-                                        "env": {"STRATA_GLM_RAM_GB": "20", "MY_API_KEY": "secret"}}, indent=1))
+                                        "env": {"MAYA_GLM_RAM_GB": "20", "MY_API_KEY": "secret"}}, indent=1))
         self.svc.config_path = str(self.cfg)
         self.httpd = serve(self.svc, port=0)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
@@ -114,7 +114,7 @@ class Dashboard(unittest.TestCase):
         self.assertEqual((j["reload"]["state"], j["context"]), ("done", 65536))
         args = json.loads(self.cfg.read_text())["args"]
         self.assertEqual(args[args.index("--max-context") + 1], "65536")
-        self.assertEqual(json.loads(self.cfg.read_text())["env"]["STRATA_GLM_RAM_GB"], "20")   # the rest kept
+        self.assertEqual(json.loads(self.cfg.read_text())["env"]["MAYA_GLM_RAM_GB"], "20")   # the rest kept
         self.assertGreaterEqual(j["load_s"], 0.3)       # (how long that load took: the page's estimate of the next)
         # the setup's own size is kept for the Models page's "Reset to the setup's values", through later reloads
         self.assertEqual(json.loads(self.cfg.read_text())["installer"]["as_set_up"]["context"], 32768)
@@ -144,9 +144,19 @@ class Dashboard(unittest.TestCase):
             ({"engine_kind": "qwen", "mtp": 0, "lookup": 0}, {}, []),
             ({"engine_kind": "mm3", "dspark": 1}, {}, ["DSpark"]),
             ({"engine_kind": "mm3", "dspark": 0}, {}, []),
+            ({"engine_kind": "hy4", "dspark": 0, "mtp": 0}, {}, []),                   # (maya-hy4: drafting off)
+            ({"engine_kind": "hy4", "dspark": 0, "mtp": 0, "dfly2": 1}, {}, ["DFly2"]),
+            ({"engine_kind": "hy4", "dspark": 0, "mtp": 0, "dfly2": 0}, {}, []),
             ({"engine_kind": "ds4"}, {"dspark": True, "lookup": True}, ["DSpark", "Lookup"]),
             ({"engine_kind": "ds4"}, {"dspark": False, "lookup": True}, ["Lookup"]),
             ({"engine_kind": "ds4"}, {"dspark": False, "lookup": False}, []),
+            # (maya-ling: its INFO spec=, what its start decided - mtp= only says the draft block is loaded)
+            ({"engine_kind": "ling", "dspark": 0, "mtp": 1, "spec": "mtp+lookup"}, {}, ["MTP", "Lookup"]),
+            ({"engine_kind": "ling", "dspark": 0, "mtp": 1, "spec": "mtp"}, {}, ["MTP"]),
+            ({"engine_kind": "ling", "dspark": 0, "mtp": 1, "spec": "lookup"}, {}, ["Lookup"]),
+            ({"engine_kind": "ling", "dspark": 0, "mtp": 1, "spec": "off"}, {}, []),
+            ({"engine_kind": "ling", "dspark": 0, "mtp": 0, "spec": "off"}, {}, []),
+            ({"engine_kind": "glm-fast", "mtp": 1, "spec": "off"}, {}, ["MTP"]),       # (spec= read for Ling only)
         ]
         for info, kw, want in cases:
             with self.subTest(info=info, kw=kw):
@@ -183,7 +193,7 @@ class Dashboard(unittest.TestCase):
         self.assertFalse(row["spec_off"])
 
     def test_chat_gets_503_while_reloading(self):
-        os.environ["STRATA_MOCK_RELOAD_S"] = "1.5"
+        os.environ["MAYA_MOCK_RELOAD_S"] = "1.5"
         self.req("POST", "/api/context", {"max_context": 16384})
         s, h, b = self.req("POST", "/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": "hi"}]})
         self.assertEqual(s, 503)
@@ -408,6 +418,28 @@ class GpuMap(unittest.TestCase):
         self.assertEqual(self.r["pool"], 15536793108)
         self.assertIsNone(self.gm.parse("INFO context=32768"))
         self.assertEqual(self.gm.pci_key("00000000:0A:00.0"), "0000:0a:00")
+
+    def test_hy4_tensor_parallel_lines(self):
+        # maya-hy4's VRAM lines (Model::vram_lines): the head's GPU (the output head's share, the MTP block and its
+        # scratch as the drafter, a helper's slices of the experts) and eight members of one tensor-parallel group, each
+        # with slices of every layer's experts - layers [0, 42) - and its group's size; they hold the same slots, so the
+        # room a member has beyond the group's least free stays idle
+        head = self.gm.parse(f"VRAM dev=0 pci=0000:3b:00.0 total={24 * GB} free={4 * GB} weights={GB // 3} kv=0 kv_ram=0 "
+                             f"act=0 drafter={6 * GB} window=0 pool={9 * GB} helper=0 tail=0 borrow=0 vision=0 "
+                             f"vision_own=0 prompt={2 * GB} tp=0 tp_n=1 slots=13981 ctx=262144 layers=0-42")
+        members = [self.gm.parse(f"VRAM dev={d} pci=0000:{0x40 + d:02x}:00.0 total={16 * GB} free={GB // (2 + d % 2)} "
+                                 f"weights={GB} kv={2 * GB} kv_ram=0 act=0 drafter={GB // 50} window=0 pool={9 * GB} "
+                                 f"helper=0 tail=0 borrow=0 vision=0 vision_own=0 prompt={GB} tp=0 tp_n=8 slots=14022 "
+                                 f"ctx=262144 layers=0-42") for d in range(1, 9)]
+        self.assertEqual((head["tp_n"], head["layers"], head["slots"], head["drafter"]), (1, [0, 42], 13981, 6 * GB))
+        gs = self.gm.view([head] + members, [], engine_pid=100)
+        self.assertEqual(len(gs), 9)
+        self.assertEqual({k: v for k, v in gs[0]["parts"].items() if v and k != "rest"},
+                         {"weights": GB // 3, "prompt": 2 * GB, "drafter": 6 * GB, "pool": 9 * GB})
+        self.assertNotIn("tp_group", gs[0])                                  # (the head's GPU: no group)
+        self.assertEqual({g["tp_group"] for g in gs[1:]}, {1})
+        self.assertEqual({g["tp_room"] for g in gs[1:]}, {min(g["free"] for g in gs[1:])})
+        self.assertEqual(gs[1]["parts"]["kv"], 2 * GB)
 
     def test_helper_pool_is_accounted_separately_from_drafter_and_rest(self):
         helper = 20_000_000_000
@@ -705,15 +737,61 @@ const st = await import(web + "/state.js"), sv = await import(web + "/server.js"
 
 @unittest.skipUnless(__import__("shutil").which("node"), "Node.js is not installed")
 class PageLogic(unittest.TestCase):
-    def node(self, body):
+    def node(self, body, fields=False):
+        # (fields: models.js's fieldsOf exported too - from a copy of the page, as serve/test_glm_dsa_models.py does)
+        import shutil
         import subprocess
         with tempfile.TemporaryDirectory() as d:
+            web = ROOT / "serve" / "web"
+            if fields:
+                web = shutil.copytree(web, Path(d) / "web")
+                with open(web / "models.js", "a", encoding="utf-8") as f:
+                    f.write("\nexport {fieldsOf};\n")
             p = Path(d) / "t.mjs"
             p.write_text(PAGE_STUBS + body, encoding="utf-8")
-            r = subprocess.run(["node", str(p), (ROOT / "serve" / "web").resolve().as_uri()], capture_output=True,
-                               encoding="utf-8", timeout=60)
+            r = subprocess.run(["node", str(p), web.resolve().as_uri()], capture_output=True, encoding="utf-8",
+                               timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr[-2000:])
         return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def test_glm53_keeps_its_own_chat_defaults(self):
+        # GLM-5.3 (744B, "glm-5.3") and GLM-5.3-Flash shared "maya.sampling" before v1.1.59: the 744B gets its own
+        # key, which starts once from what was saved there - Flash's stays as it was, and nothing is lost
+        got = self.node("""
+const mem = new Map();
+globalThis.localStorage = {getItem: (k) => (mem.has(k) ? mem.get(k) : null), setItem: (k, v) => mem.set(k, String(v)),
+                           removeItem: (k) => mem.delete(k), key: (i) => [...mem.keys()][i], get length() { return mem.size; }};
+const read = (k) => JSON.parse(mem.get("maya." + k) || "null");
+const out = {};
+mem.set("maya.sampling", JSON.stringify({prefs_v: 3, temperature: 0.3, system: "Be brief", sys_default: true}));
+st.S.health = {model: "glm-5.3", model_label: "GLM-5.3 (744B) · Maya-XS"};
+mem.set("maya.model", JSON.stringify(st.modelId()));
+out.key744 = st.prefsKey();
+out.migrated = read("sampling_glm53");
+st.loadPrefs(); st.savePrefs({temperature: 0.9});
+out.after744 = read("sampling_glm53").temperature; out.flashKept = read("sampling").temperature;
+mem.set("maya.sampling", JSON.stringify({prefs_v: 3, temperature: 0.5}));
+st.prefsKey();
+out.once = read("sampling_glm53").temperature;              // (only once: never over the 744B's own again)
+st.S.health = {model: "glm-5.3-flash", model_label: "GLM-5.3-Flash · Maya-L"};
+out.keyFlash = st.prefsKey();
+st.S.health = {model: "deepseek-v4.1-flash", model_label: "x"};
+out.keyDs = st.prefsKey();
+// a first start after the update straight on another model: the 744B's copy is made before a switch clears choices
+mem.clear();
+mem.set("maya.sampling", JSON.stringify({prefs_v: 3, temperature: 0.3, system: "Be brief"}));
+mem.set("maya.model", JSON.stringify("glm-5.3|GLM-5.3 (744B) · Maya-XS"));
+st.S.health = {model: "glm-5.3-flash", model_label: "GLM-5.3-Flash · Maya-L"};
+out.switched = st.newModelCheck();
+out.switch744 = read("sampling_glm53");
+console.log(JSON.stringify(out));""")
+        self.assertEqual(got["key744"], "sampling_glm53")
+        self.assertEqual(got["migrated"], {"prefs_v": 3, "temperature": 0.3, "system": "Be brief", "sys_default": True})
+        self.assertEqual((got["after744"], got["flashKept"]), (0.9, 0.3))
+        self.assertEqual(got["once"], 0.9)
+        self.assertEqual((got["keyFlash"], got["keyDs"]), ("sampling", "sampling_deepseek"))
+        self.assertTrue(got["switched"])
+        self.assertEqual(got["switch744"]["system"], "Be brief")                 # (kept: not a sampling choice)
 
     def test_thinking_pill_covers_the_chosen_level_only(self):
         # the owner's phone: Low chosen, the fill spanned Off and Low.  Every model's levels, every level: the pill sits
@@ -839,6 +917,510 @@ console.log(JSON.stringify({set: m.tierSet(q).find((x) => x.key === "disk"), glm
         self.assertTrue(got["glm"].startswith("Many experts are read from the SSD"))
         self.assertEqual(got["stale"], "")
         self.assertTrue(got["cfCpu"].startswith("Most experts run on the CPU"))
+
+    def test_hy4_its_two_levels_its_own_settings_and_its_monitor_tiers(self):
+        # Hy4-Flash ("hy4-flash", maya-hy4): the two levels it is made for (High, Off), High the default; chat settings of
+        # its own; a level of another model's goes to High; the Monitor: the CPU lane and the n-gram table's
+        # read, the experts in VRAM from its INFO line - no SSD tier, no promotions
+        got = self.node("""
+const m = await import(web + "/monitor.js"), lib = await import(web + "/lib.js"), tc = await import(web + "/turbo-core.js");
+const out = {family: st.familyOf("hy4-flash"), others: ["glm-5.3-flash", "glm-5.3", "deepseek-v4.1-flash", "minimax-m3.1-flash",
+  "cyber-frost-3.8-ps", "qwen3.8-flash-next", ""].map((x) => st.familyOf(x))};
+st.setFamily("hy4-flash");
+st.S.health = {model: "hy4-flash"};
+out.levels = st.LEVELS; out.dflt = st.DEFAULTS.thinking; out.titles = st.thinkTitles(); out.key = st.prefsKey();
+out.nearest = ["none", "auto", "low", "medium", "high", "xhigh", "max"].map((l) => st.levelFor(l));
+out.pills = st.LEVELS.map((l) => st.thinkPill(l.id).i);
+out.fastest = tc.fastestThinking(st.THINKING);
+out.name = lib.modelName("hy4-flash"); out.logo = lib.modelLogo("hy4-flash"); out.catalogLogo = lib.modelLogo("Hy4-Flash · Maya-XS");
+const eng = {engine_kind: "hy4", experts: "6144", vram_slots: "1900"}, n = {vram_hit: 0.31, cpu: 5.52, engram_ms: 0.42};
+out.set = m.tierSet(eng).map((x) => [x.key, x.label]); out.shares = sv.tierShares(n, eng);
+out.tip = m.tierTip(n, eng, {disk: 0}); out.calm = m.tierTip({...n, vram_hit: 0.9}, eng, {disk: 0});
+out.sets = ["ds4", "mm3", "qwen", "glm-fast"].map((k) => m.tierSet({engine_kind: k}).map((x) => x.key).join());
+// its INFO line as the server parses it (numbers): tensor parallel (every expert's slices on the members: all in VRAM),
+// a layer split with all of them in VRAM, one GPU with the CPU lane (Jupiter's V100, Maya-XS)
+const info = (line) => Object.fromEntries(line.split(" ").slice(1).map((kv) => kv.split("=")).map(([k, v]) => [k, /^-?\\d+$/.test(v) ? +v : v]));
+const lay = {tp: "INFO engine=hy4 engine_kind=hy4 model=Hy4-flash ctx=32768 vram_gb=49.40 dspark=0 mtp=1 experts=20992 vram_slots=20992",
+             one: "INFO engine=hy4 engine_kind=hy4 model=Hy4-flash ctx=32768 vram_gb=31.40 dspark=0 mtp=1 experts=20992 vram_slots=8118"};
+out.lay = Object.fromEntries(Object.entries(lay).map(([k, l]) => [k, sv.tierShares({vram_hit: 1, cpu: 0}, info(l))]));
+out.layTip = m.tierTip({vram_hit: 1, cpu: 0, engram_ms: 0.07}, info(lay.tp), {disk: 0});
+console.log(JSON.stringify(out));""")
+        self.assertEqual(got["family"], "hy4")
+        self.assertEqual(got["others"], ["glm", "glm", "deepseek", "minimax", "qwen", "qwen", "glm"])   # (as before)
+        self.assertEqual([(lv["id"], lv["name"]) for lv in got["levels"]], [("none", "Off"), ("high", "High")])
+        self.assertEqual((got["dflt"], got["key"], got["fastest"]), ("high", "sampling_hy4", "none"))
+        self.assertEqual(sorted(got["titles"]), ["high", "none"])
+        self.assertEqual(got["titles"]["none"], "No thinking: it answers right away (Hy4's no_think)")
+        self.assertEqual(got["nearest"], ["none", None, None, "high", "high", "high", "high"])   # (None: its default, High)
+        self.assertEqual(len(got["pills"]), 2)
+        self.assertEqual((got["name"], got["logo"], got["catalogLogo"]),
+                         ("Hy4 Flash", {"src": "web/logo-hy4.svg", "mono": False}, {"src": "web/logo-hy4.svg", "mono": False}))
+        self.assertTrue((ROOT / "serve" / "web" / "logo-hy4.svg").is_file())
+        self.assertEqual(got["set"], [["cpu", "On the CPU"], ["engram_ms", "N-gram memory"]])
+        self.assertEqual(got["shares"], {"vu": 1900, "ru": 4244, "total": 6144, "disk": 0, "vramGb": None, "ramGb": None,
+                                         "diskGb": None})
+        self.assertTrue(got["tip"].startswith("Most experts run on the CPU"))
+        self.assertEqual(got["calm"], "")
+        # (maya-hy4 before the fix said vram_slots=0 in tensor parallel: the bar all RAM beside a 100% VRAM hit)
+        self.assertEqual({k: (v["vu"], v["ru"], v["total"], v["disk"]) for k, v in got["lay"].items()},
+                         {"tp": (20992, 0, 20992, 0), "one": (8118, 12874, 20992, 0)})
+        self.assertEqual(got["layTip"], "")
+        self.assertEqual(got["sets"], ["ram_fetch,disk,promo,engram_ms", "ram_fetch,disk,promo",
+                                       "promo,ram_fetch,disk",                    # (Qwen: Promoted since #1103)
+                                       "ram_fetch,disk,promo"])                   # (the other engines': unchanged)
+
+    def test_ik2_its_levels_its_own_settings_its_name_and_its_monitor(self):
+        # Inkling 2 Mini ("inkling-2-mini", maya-ik2): its template's effort levels by name -
+        # Off, Low, Medium, High (its default: 0.9), Max - chat settings of its own; a level of another model's goes to
+        # the nearest it has; its name from its id; no maker's mark in lobe-icons (the page's chip); the Monitor: no
+        # tiers card (maya-ik2 writes no STAT lines) and the other engines' sets as they were
+        got = self.node("""
+const m = await import(web + "/monitor.js"), lib = await import(web + "/lib.js"), tc = await import(web + "/turbo-core.js");
+const out = {family: st.familyOf("inkling-2-mini"), small: st.familyOf("inkling-2-small"),
+  others: ["glm-5.3-flash", "deepseek-v4.1-flash", "minimax-m3.1-flash", "cyber-frost-3.8-ps", "hy4-flash", ""].map((x) => st.familyOf(x))};
+st.setFamily("inkling-2-mini");
+st.S.health = {model: "inkling-2-mini"};
+out.levels = st.LEVELS.map((l) => [l.id, l.name]); out.dflt = st.DEFAULTS.thinking; out.titles = st.thinkTitles(); out.key = st.prefsKey();
+out.nearest = ["none", "auto", "low", "medium", "high", "xhigh", "max"].map((l) => st.levelFor(l));
+out.fastest = tc.fastestThinking(st.THINKING);
+out.name = lib.modelName("inkling-2-mini"); out.short = lib.modelName("inkling-2-mini", true);
+out.logo = lib.modelLogo("inkling-2-mini");
+const eng = {engine_kind: "ik2", model: "Inkling-2", kv: "fp8", ctx: 262144, gpus: 1};
+out.set = m.tierSet(eng).map((x) => x.key).join(); out.tip = m.tierTip({}, eng, {disk: 0});
+out.sets = ["ds4", "mm3", "qwen", "hy4", "glm-fast"].map((k) => m.tierSet({engine_kind: k}).map((x) => x.key).join());
+console.log(JSON.stringify(out));""")
+        self.assertEqual((got["family"], got["small"]), ("ik2", "ik2"))
+        self.assertEqual(got["others"], ["glm", "deepseek", "minimax", "qwen", "hy4", "glm"])   # (as before)
+        self.assertEqual(got["levels"], [["none", "Off"], ["low", "Low"], ["medium", "Medium"], ["high", "High"],
+                                         ["max", "Max"]])
+        self.assertEqual((got["dflt"], got["key"], got["fastest"]), ("high", "sampling_ik2", "none"))
+        self.assertEqual(sorted(got["titles"]), ["high", "low", "max", "medium", "none"])
+        self.assertIn("its default", got["titles"]["high"])
+        self.assertEqual(got["nearest"], ["none", None, "low", "medium", "high", "max", "max"])   # (None: its default)
+        self.assertEqual((got["name"], got["short"], got["logo"]), ("Inkling 2 Mini", "Inkling 2 Mini", None))
+        self.assertEqual(got["tip"], "")
+        self.assertEqual(got["sets"], ["ram_fetch,disk,promo,engram_ms", "ram_fetch,disk,promo",
+                                       "promo,ram_fetch,disk",                    # (Qwen: Promoted since #1103)
+                                       "cpu,engram_ms", "ram_fetch,disk,promo"])
+
+    def test_ling_its_levels_its_own_settings_its_name_and_its_monitor(self):
+        # Ling-3.2-air ("ling-3.2-air", maya-ling): its template's one switch - Off ("detailed thinking off") and High
+        # (its default); chat settings of its own, its sampling the health's (the config's, from tools/ling/download.json)
+        # - none written in the page; its name as inclusionAI writes it; the Monitor: maya-ling's STAT tiers (its SSD
+        # bytes ssd_gb), its INFO cache and spec=; the other models' as they were
+        dl = json.loads((ROOT / "tools/ling/download.json").read_text(encoding="utf-8"))
+        health = {"model": "ling-3.2-air", "model_label": "Ling-3.2-air · Maya-S",
+                  "defaults": {**dl["sampling"], "reasoning_effort": dl["reasoning_effort"]}}
+        got = self.node("""
+const m = await import(web + "/monitor.js"), lib = await import(web + "/lib.js"), tc = await import(web + "/turbo-core.js");
+const set = await import(web + "/settings.js");
+const others = ["glm-5.3-flash", "glm-5.3", "deepseek-v4.1-flash", "minimax-m3.1-flash", "cyber-frost-3.8-ps", "hy4-flash",
+  "inkling-2-mini", "", "lingo-7b", "glm-ling"];
+const out = {family: st.familyOf("ling-3.2-air"), upper: st.familyOf("Ling-3.2-air"), others: others.map((x) => st.familyOf(x)),
+  names: others.map((x) => lib.modelName(x))};
+globalThis.fetch = async () => ({ok: true, json: async () => (HEALTH)});
+await sv.loadHealth();
+out.levels = st.LEVELS.map((l) => [l.id, l.name]); out.dflt = st.DEFAULTS.thinking; out.titles = st.thinkTitles(); out.key = st.prefsKey();
+out.sampling = {temperature: st.DEFAULTS.temperature, top_p: st.DEFAULTS.top_p, top_k: st.DEFAULTS.top_k, min_p: st.DEFAULTS.min_p};
+out.p = {temperature: st.P.temperature, top_p: st.P.top_p, top_k: st.P.top_k, thinking: st.P.thinking};
+out.nearest = ["none", "auto", "low", "medium", "high", "xhigh", "max"].map((l) => st.levelFor(l));
+out.fastest = tc.fastestThinking(st.THINKING);
+out.name = lib.modelName("ling-3.2-air"); out.short = lib.modelName("ling-3.2-air", true); out.logo = lib.modelLogo("ling-3.2-air");
+const eng = {engine_kind: "ling", model: "Ling-3.2-air", kv: "f16", experts: 20480, expert_slots: 12000, ram_slots: 8480,
+  dspark: 0, mtp: 1, spec: "mtp+lookup"};
+const n = {vram_used: 12000, ram_used: 8000, vram_gb: 9.5, ram_gb: 6.3, ssd_gb: 0.4, vram_hit: 0.4, ram_fetch: 3, disk: 0.2, promo: 0.1};
+out.set = m.tierSet(eng).map((x) => x.key).join(); out.subs = m.tierSet(eng).map((x) => x.sub);
+out.tip = m.tierTip(n, eng, {disk: 480}); out.shares = sv.tierShares(n, eng);
+out.glmShares = sv.tierShares(n, {engine_kind: "glm-fast", experts: 20480});
+out.sets = ["ds4", "mm3", "qwen", "hy4", "ik2", "glm-fast"].map((k) => m.tierSet({engine_kind: k}).map((x) => x.key).join());
+const row = (k) => (set.facts().find((r) => r[0] === k) || [k, null])[1];
+st.S.metrics = {engine: eng}; out.facts = {engine: row("Engine"), kv: row("KV cache"), spec: row("Speculation")};
+out.specs = ["mtp", "lookup", "off", "weird"].map((s) => { st.S.metrics = {engine: {...eng, spec: s}}; return row("Speculation"); });
+st.S.metrics = {engine: {...eng, kv: "q8"}}; out.kvQ8 = row("KV cache");
+st.S.metrics = {engine: {engine_kind: "ik2", kv: "fp8", dspark: 0}}; out.ik2 = [row("KV cache"), row("Speculation")];
+console.log(JSON.stringify(out));""".replace("HEALTH", json.dumps(health)))
+        self.assertEqual((got["family"], got["upper"]), ("ling", "ling"))
+        self.assertEqual(got["others"], ["glm", "glm", "deepseek", "minimax", "qwen", "hy4", "ik2", "glm", "glm", "glm"])
+        self.assertEqual(got["names"][:7], ["GLM 5.3 Flash", "GLM 5.3", "DeepSeek V4.1 Flash", "MiniMax M3.1 Flash",
+                                            "Qwen-3.8-Flash-Next (CYBER-FROST)", "Hy4 Flash", "Inkling 2 Mini"])
+        self.assertEqual(got["levels"], [["none", "Off"], ["high", "High"]])
+        self.assertEqual((got["dflt"], got["key"], got["fastest"]), ("high", "sampling_ling", "none"))
+        self.assertEqual(sorted(got["titles"]), ["high", "none"])
+        self.assertIn("detailed thinking off", got["titles"]["none"])
+        self.assertIn("its default", got["titles"]["high"])
+        self.assertEqual(got["nearest"], ["none", None, None, "high", "high", "high", "high"])
+        # (its sampling: download.json's, through the health - the page has no numbers of its own for Ling)
+        want = {**dl["sampling"], "min_p": dl["sampling"].get("min_p", 0)}
+        self.assertEqual(got["sampling"], want)
+        self.assertEqual(got["p"], {**{k: dl["sampling"][k] for k in ("temperature", "top_p", "top_k")},
+                                    "thinking": dl["reasoning_effort"]})
+        state = (ROOT / "serve/web/state.js").read_text(encoding="utf-8")
+        self.assertNotRegex(state, r"ling[^\n]*temperature")
+        self.assertEqual((got["name"], got["short"], got["logo"]), ("Ling-3.2-air", "Ling-3.2-air", None))
+        self.assertEqual(got["set"], "ram_fetch,disk,promo")
+        self.assertIn("computed on the CPU or copied to the GPU", got["subs"][0])
+        self.assertTrue(got["tip"].startswith("Most experts run on the CPU"))
+        self.assertEqual(got["shares"], {"vu": 12000, "ru": 8000, "total": 20480, "disk": 480, "vramGb": 9.5,
+                                         "ramGb": 6.3, "diskGb": 0.4})
+        self.assertIsNone(got["glmShares"]["diskGb"])                     # (the others' disk_gb, as before)
+        self.assertEqual(got["sets"], ["ram_fetch,disk,promo,engram_ms", "ram_fetch,disk,promo", "promo,ram_fetch,disk",
+                                       "cpu,engram_ms", "ram_fetch,cpu", "ram_fetch,disk,promo"])
+        self.assertEqual(got["facts"]["engine"], "Ling-3.2-air (maya-ling)")
+        self.assertTrue(got["facts"]["kv"].startswith("16-bit (F16), all in VRAM"))
+        self.assertTrue(got["kvQ8"].startswith("8-bit, all in VRAM"))
+        self.assertTrue(got["facts"]["spec"].startswith("MTP and the prompt lookup"))
+        self.assertNotIn("DSpark", got["facts"]["spec"])                  # (its INFO dspark=0: not DeepSeek's drafter)
+        self.assertEqual([x.split(":")[0] for x in got["specs"][:2]], ["MTP", "The prompt lookup"])
+        self.assertTrue(got["specs"][2].startswith("off"))
+        self.assertIsNone(got["specs"][3])                                # (a spec= it does not know: no row)
+        # (every key the page reads for Ling is one maya-ling prints: its INFO and STAT lines)
+        src = (ROOT / "src/ling/ling_main.cu").read_text(encoding="utf-8")
+        info = src[src.index('"INFO engine=ling'):src.index('READY %d')]
+        stat = src[src.index('"STAT tok_s='):src.index('"T %d')]
+        for k in ("engine_kind=ling", "kv=%s", "spec=%s", "experts=%zu", "expert_slots=%zu", "ram_slots=%zu"):
+            self.assertIn(k, info)
+        for k in ("vram_hit=", "ram_fetch=", "disk=", "promo=", "vram_used=", "ram_used=", "vram_gb=", "ram_gb=",
+                  "ssd_gb=", "draft_acc=", "draft_off="):
+            self.assertIn(k, stat)
+        self.assertIn('model.kv_q8() ? "q8" : "f16"', info)
+        self.assertIn('cal_dec.use_mtp ? (cal_dec.use_lookup ? "mtp+lookup" : "mtp")\n'
+                      '                                           : (cal_dec.use_lookup ? "lookup" : "off")', src)
+        self.assertTrue(got["ik2"][0].startswith("8-bit (FP8)"))          # (Inkling 2's, as before)
+        self.assertTrue(got["ik2"][1].startswith("off (the config's --dspark"))
+
+    def test_ling_models_page_offers_only_what_maya_ling_takes(self):
+        # Ling-3.2-air's engine settings: context, drafting (On / Off; a setup's auto shows as On), GPUs, KV cache (F16 / 8-bit), prompt chunk and CPU threads; no answers at once,
+        # no tensor parallel, no pictures; the planner's note where a context leaves experts outside VRAM
+        got = self.node("""
+const md = await import(web + "/models.js");
+const out = {opts: [md.lingDraftOptions().map((o) => o.id + ":" + o.label)],
+  fit: md.lingFitNote({fits_trunk: true, resident: true, vram_pct: 100, ssd_gib: 0}),
+  part: md.lingFitNote({fits_trunk: true, resident: false, vram_pct: 58.4, ssd_gib: 0}),
+  ssd: md.lingFitNote({fits_trunk: true, resident: false, vram_pct: 20, ssd_gib: 3.2}),
+  none: md.lingFitNote({fits_trunk: false, resident: false, vram_pct: 0, ssd_gib: 0}), empty: md.lingFitNote(undefined)};
+console.log(JSON.stringify(out));""")
+        self.assertEqual(got["opts"], [["on:On", "none:Off"]])
+        self.assertIsNone(got["fit"])
+        self.assertIsNone(got["empty"])
+        self.assertIn("about 58% of the experts fit in VRAM", got["part"])
+        self.assertNotIn("SSD", got["part"])
+        self.assertIn("from RAM and the SSD", got["ssd"])
+        self.assertIn("do not fit on these GPUs", got["none"])
+        js = (ROOT / "serve/web/models.js").read_text(encoding="utf-8")
+        body = js[js.index("function lingFields"):js.index("\n}\n", js.index("function lingFields"))]
+        flags = set(re.findall(r'flag=(?:"([^"]+)"|\$\{"([^"]+) ")', body))
+        self.assertEqual({a or b for a, b in flags}, {"--drafting", "--kv", "--prefill-chunk", "--cpu-threads"})
+        self.assertIn("contextRow(", body)                                  # (--max-context)
+        self.assertIn("gpus,", body)                                        # (the GPUs row: the layers split over them)
+        for word in ("--parallel", "Answers at once", "Images", "--vision", "Tensor", "--tp", "Windows", "AMD", "Mac"):
+            self.assertNotIn(word, body)
+        # (the server's keys for it are the page's; the other models' fields as they were)
+        from serve import models as M
+        sent = {"context", "draft", "gpus", "kv", "prefill_chunk", "cpu_threads"}
+        self.assertTrue(sent <= set(M.LING_KEYS))
+        self.assertIn('if (m.family === "ik2") return ik2Fields(m, d, ch);\n  if (m.family === "ling") return lingFields(', js)
+
+    # Qwen4-35B-A3B (maya-qwen4moe) by every name it has: the API's id, Qwen's and unsloth's names, Maya's names for
+    # them (tools/maya_quants.py QWEN4_NAMES: the full names, shown names and config stems; the setup ids of the ones
+    # offered, QWEN4_QUANTS) - and Qwen3.8's (CYBER-FROST, the `maya` engine's Qwen path), which keep their "qwen"
+    # family
+    @staticmethod
+    def qwen4_names():
+        sys.path.insert(0, str(ROOT / "tools"))
+        import maya_quants as Q
+        setup = (ROOT / "tools/qwen4moe_setup.py").read_text(encoding="utf-8")
+        api_id = re.search(r'^MODEL_NAME = "([^"]+)"', setup, re.M).group(1)
+        q4 = [api_id, api_id.upper(), Q.MODEL[Q.QWEN4], Q.SHOWN[Q.QWEN4], Q.QWEN4, *Q.QWEN4_IDS, "Qwen/Qwen4-35B-A3B",
+              Q.QWEN4_REPO, f"hf.co/{Q.QWEN4_REPO}", Q.config_stem(Q.QWEN4, None)]
+        for key, name in Q.QWEN4_NAMES.items():         # (all of them: BF16 has no setup id, its names still are)
+            fam, ident = Q.QWEN4, Q.setup_id(Q.QWEN4, key)
+            q4 += ([ident] if ident else []) + [Q.full_name(fam, key), Q.shown(fam, key), Q.config_stem(fam, key),
+                                                f"{Q.MODEL[fam]}-{name}", f"{Q.QWEN4_REPO}:{name}",
+                                                f"hf.co/{Q.QWEN4_REPO}:{name}", f"qwen4moe-{key}"]
+        maya = (ROOT / "maya.py").read_text(encoding="utf-8")
+        q38 = [re.search(rf'^{v} = "([^"]+)"', maya, re.M).group(1) for v in ("QWEN_MODEL_NAME", "QWEN_UD_MODEL_NAME")]
+        q38 += [x.upper() for x in q38] + [Q.MODEL["qwen"], Q.SHOWN["qwen"], "Qwen3.8-Flash-Next", "qwen4exp",
+                                           "qwen4next", "Qwen4Next-80B", "CYBER-FROST-3.8-PS-qwen4exp",
+                                           "cyber-frost-qwen4-tune"]
+        # (Qwen3.8's setup ids - CYBER-FROST's and unsloth's UD-IQ2_XS - with their shown names and config stems)
+        q38 += [*Q.QWEN_IDS, *Q.QWEN_UD_IDS] + [y for key in ("q5_k_m", "ud-iq2_xs")
+                                                for y in (Q.shown("qwen", key), Q.config_stem("qwen", key)) if y]
+        return Q, q4, q38
+
+    def test_qwen4_its_levels_its_own_settings_its_name_and_its_monitor(self):
+        # Qwen4-35B-A3B ("qwen4-35b-a3b", maya-qwen4moe): a family of its own, told apart before Qwen3.8's rule - its
+        # template's efforts off / low / high (its default) / xhigh as the server's levels Off, Low, High and Max (Max
+        # the template's xhigh; no Medium, which the template refuses), its own titles, its own chat settings
+        # ("sampling_qwen4"), its sampling the health's (MODEL_DEFAULTS); its name as Qwen writes it, Qwen's mark; the
+        # Monitor: maya-qwen4moe's INFO (on its CPU backend: the cache FP32 in RAM, all experts on the CPU, no drafting)
+        # and the GPU path's STAT tiers; CYBER-FROST / Qwen3.8 and every other model as they were
+        Q, q4, q38 = self.qwen4_names()
+        sampling, effort = Q.MODEL_DEFAULTS[Q.QWEN4]
+        template = ChatTemplate(ROOT / "tools/qwen4/chat_template.jinja")
+        health = {"model": "qwen4-35b-a3b", "model_label": Q.shown(Q.QWEN4, "ud-q4_k_xl"),
+                  "defaults": {**sampling, "reasoning_effort": template.effort_shown(effort)}}
+        got = self.node("""
+const m = await import(web + "/monitor.js"), lib = await import(web + "/lib.js"), tc = await import(web + "/turbo-core.js");
+const set = await import(web + "/settings.js");
+const others = ["glm-5.3-flash", "glm-5.3", "deepseek-v4.1-flash", "minimax-m3.1-flash", "hy4-flash", "inkling-2-mini",
+  "ling-3.2-air", ""];
+const out = {q4: Q4NAMES.map((x) => [x, st.familyOf(x)]), q38: Q38NAMES.map((x) => [x, st.familyOf(x)]),
+  others: others.map((x) => st.familyOf(x))};
+st.S.health = {model: "cyber-frost-3.8-ps"}; st.setFamily("cyber-frost-3.8-ps");
+out.q38Key = st.prefsKey(); out.q38Levels = st.THINKING.slice(); out.q38Dflt = st.DEFAULTS.thinking;
+out.q38Titles = Object.keys(st.thinkTitles());
+globalThis.fetch = async () => ({ok: true, json: async () => (HEALTH)});
+await sv.loadHealth();
+out.levels = st.LEVELS.map((l) => [l.id, l.name]); out.dflt = st.DEFAULTS.thinking; out.titles = st.thinkTitles(); out.key = st.prefsKey();
+out.sampling = {temperature: st.DEFAULTS.temperature, top_p: st.DEFAULTS.top_p, top_k: st.DEFAULTS.top_k, min_p: st.DEFAULTS.min_p};
+out.p = {temperature: st.P.temperature, top_p: st.P.top_p, top_k: st.P.top_k, thinking: st.P.thinking};
+out.nearest = ["none", "auto", "low", "medium", "high", "xhigh", "max"].map((l) => st.levelFor(l));
+out.fastest = tc.fastestThinking(st.THINKING);
+out.pills = st.LEVELS.map((l) => st.thinkPill(l.id).i);
+out.name = lib.modelName("qwen4-35b-a3b"); out.short = lib.modelName("qwen4-35b-a3b", true); out.logo = lib.modelLogo("qwen4-35b-a3b");
+out.q38Name = lib.modelName("cyber-frost-3.8-ps"); out.q38Logo = lib.modelLogo("cyber-frost-3.8-ps");
+const cpu = {engine_kind: "qwen4moe", model: "qwen4-35b-a3b", kv: "f16", experts: 10240, expert_slots: 0, ram_slots: 10240,
+  spec: "off", mtp: 0};
+const gpu = {...cpu, backend: "cuda", expert_slots: 4000, ram_slots: 6240, spec: "mtp", mtp: 1};
+const n = {vram_used: 4000, ram_used: 6000, vram_hit: 0.4, ram_fetch: 3, disk: 0.2, promo: 0.1};
+out.set = m.tierSet(cpu).map((x) => x.key).join(); out.subs = m.tierSet(cpu).map((x) => x.sub);
+out.tipCpu = m.tierTip(n, cpu, {disk: 240}); out.tipGpu = m.tierTip(n, gpu, {disk: 240});
+out.shares = sv.tierShares(n, gpu);
+out.sets = ["ds4", "mm3", "qwen", "hy4", "ik2", "ling", "glm-fast"].map((k) => m.tierSet({engine_kind: k}).map((x) => x.key).join());
+out.onCpu = [cpu, gpu, {...cpu, backend: "CPU"}, {engine_kind: "ling"}, null].map((e) => sv.qwen4moeOnCpu(e));
+const row = (k) => (set.facts().find((r) => r[0] === k) || [k, null])[1];
+st.S.metrics = {engine: cpu}; out.cpu = {engine: row("Engine"), kv: row("KV cache"), experts: row("Experts"), spec: row("Speculation"), licence: row("Licence")};
+st.S.metrics = {engine: {...cpu, kv: "q8"}}; out.cpuQ8 = row("KV cache");
+st.S.metrics = {engine: gpu}; out.gpu = {kv: row("KV cache"), experts: row("Experts"), spec: row("Speculation")};
+st.S.metrics = {engine: {...gpu, kv: "q8"}}; out.gpuQ8 = row("KV cache");
+out.specs = ["mtp+lookup", "lookup", "off", "weird"].map((s) => { st.S.metrics = {engine: {...gpu, spec: s}}; return row("Speculation"); });
+st.S.metrics = {engine: {engine_kind: "ling", kv: "f16", spec: "off"}}; out.ling = [row("KV cache"), row("Speculation")];
+out.lingLicence = row("Licence");
+st.S.metrics = {engine: {engine_kind: "hy4", experts: 100, vram_slots: 40}}; out.hy4 = row("Experts");
+out.kvb = sv.QWEN4MOE_KV_BYTES;
+out.host = sv.ctxHint(32768, {host: sv.QWEN4MOE_KV_BYTES.cpu, now: 32768});
+out.hostMore = sv.ctxHint(131072, {host: sv.QWEN4MOE_KV_BYTES.cpu, now: 32768});
+out.vram = sv.ctxHint(131072, {vram: 26048, now: 32768});
+out.plain = sv.ctxHint(131072, {});
+// the reload's question says its RAM; the other engines' as before
+st.S.ctxInfo = {context: 32768, min: 4096, max: 1048576};
+const ask = async (engine, n) => {
+  st.S.metrics = {engine};
+  const answer = sv.confirmContext(n, 0), body = st.S.dialog.body;
+  st.S.dialog.actions[0].run();
+  await answer;
+  return body.match(/<p class="muted">[^<]*<[/]p>/g) || [];
+};
+out.ask = [await ask(cpu, 131072), await ask(gpu, 131072)];
+console.log(JSON.stringify(out));""".replace("HEALTH", json.dumps(health)).replace("Q4NAMES", json.dumps(q4))
+                        .replace("Q38NAMES", json.dumps(q38)))
+        self.assertEqual([x for x, f in got["q4"] if f != "qwen4"], [])            # (every Qwen4 name: its own family)
+        self.assertGreaterEqual(len(got["q4"]), 8 * 22)
+        self.assertEqual([x for x, f in got["q38"] if f != "qwen"], [])            # (Qwen3.8 / CYBER-FROST: as before)
+        self.assertEqual(got["others"], ["glm", "glm", "deepseek", "minimax", "hy4", "ik2", "ling", "glm"])
+        self.assertEqual((got["q38Key"], got["q38Levels"], got["q38Dflt"]),
+                         ("sampling_qwen", ["none", "low", "medium", "xhigh"], "xhigh"))
+        self.assertEqual(got["q38Titles"], ["none", "low", "medium", "xhigh"])
+        self.assertEqual(got["levels"], [["none", "Off"], ["low", "Low"], ["high", "High"], ["max", "Max"]])
+        self.assertEqual((got["dflt"], got["key"], got["fastest"]), ("high", "sampling_qwen4", "none"))
+        self.assertEqual(got["pills"], [0, 1, 2, 3])
+        self.assertEqual(sorted(got["titles"]), ["high", "low", "max", "none"])
+        self.assertIn("reasoning effort off", got["titles"]["none"])
+        self.assertIn("its default", got["titles"]["high"])
+        self.assertIn("xhigh", got["titles"]["max"])
+        # (a chat from another model: the nearest level Qwen4 has - Qwen3.8's Medium and MiniMax's XHigh included)
+        self.assertEqual(got["nearest"], ["none", None, "low", "high", "high", "max", "max"])
+        self.assertEqual(got["sampling"], {**sampling, "min_p": 0})
+        self.assertEqual(got["p"], {**sampling, "thinking": effort})
+        self.assertEqual((got["name"], got["short"]), ("Qwen4-35B-A3B", "Qwen4-35B-A3B"))
+        self.assertEqual(got["logo"], {"src": "web/logo-qwen.svg", "mono": False})
+        self.assertEqual((got["q38Name"], got["q38Logo"]), ("Qwen-3.8-Flash-Next (CYBER-FROST)", got["logo"]))
+        # every level the page sends reaches Qwen4's template as an effort it takes (off, low, high, xhigh: the
+        # server's map - serve/frontend.py, serve/qwen4moe_chat.py), in order; the template itself refuses Medium
+        from serve.frontend import openai_to_messages
+        sent = {}
+        for level, _ in got["levels"] + [[x, ""] for x in got["nearest"] if x]:
+            messages, tools, kwargs = openai_to_messages({"messages": [{"role": "user", "content": "Hi"}],
+                                                          "reasoning_effort": level}, qwen4=True)
+            sent[level] = re.search(r"Reasoning effort is set to (\w+)\.", template.render(messages, tools, **kwargs)).group(1)
+        self.assertEqual(sent, {"none": "off", "low": "low", "high": "high", "max": "xhigh"})
+        self.assertTrue(set(sent.values()) <= {"off", "low", "high", "xhigh"})
+        with self.assertRaisesRegex(Exception, "Supported efforts are xhigh, high, low and off"):
+            template.template.render(messages=[{"role": "user", "content": "Hi"}], add_generation_prompt=True,
+                                     reasoning_effort="medium")
+        # (a run config's level, any spelling: /health says one of the page's levels)
+        self.assertTrue({template.effort_shown(v) for v in ("none", "off", "low", "medium", "high", "xhigh", "max",
+                                                            "auto")} <= {lv for lv, _ in got["levels"]})
+        self.assertEqual(template.thinking_levels(), [lv for lv, _ in got["levels"]])
+        # the Monitor: maya-qwen4moe's GPU-path STAT tiers; no "more VRAM" advice where it computes on the CPU
+        self.assertEqual(got["set"], "ram_fetch,disk,promo")
+        self.assertIn("page cache or SSD", got["subs"][1])
+        self.assertEqual(got["tipCpu"], "")
+        self.assertTrue(got["tipGpu"].startswith("Most experts run on the CPU"))
+        self.assertEqual(got["shares"], {"vu": 4000, "ru": 6000, "total": 10240, "disk": 240, "vramGb": None,
+                                         "ramGb": None, "diskGb": None})
+        self.assertEqual(got["sets"], ["ram_fetch,disk,promo,engram_ms", "ram_fetch,disk,promo", "promo,ram_fetch,disk",
+                                       "cpu,engram_ms", "ram_fetch,cpu", "ram_fetch,disk,promo", "ram_fetch,disk,promo"])
+        self.assertEqual(got["onCpu"], [True, False, True, False, False])
+        self.assertEqual(got["cpu"]["engine"], "Qwen4 MoE (maya-qwen4moe)")
+        self.assertEqual(got["cpu"]["licence"], "Qwen4 engine by Peasant Smith / Project Maya - "
+                                               "https://github.com/mw00/project-maya")   # (its licence's notice)
+        self.assertIsNone(got["lingLicence"], "another engine's information shows a Qwen4 licence")
+        self.assertTrue(got["cpu"]["kv"].startswith("32-bit (FP32), in RAM, as the CPU backend keeps it whatever --kv"))
+        self.assertEqual(got["cpuQ8"], got["cpu"]["kv"])                   # (on the CPU --kv changes nothing yet)
+        self.assertIn("10 attention layers; the other 30 keep a fixed-size state", got["cpu"]["kv"])
+        self.assertEqual(got["cpu"]["experts"], "10,240 routed; all of them computed on the CPU, read in place from the model file")
+        self.assertEqual(got["cpu"]["spec"], "off: the CPU backend drafts nothing yet")
+        self.assertTrue(got["gpu"]["kv"].startswith("16-bit (F16), all in VRAM"))
+        self.assertTrue(got["gpuQ8"].startswith("8-bit (Q8), all in VRAM"))
+        self.assertEqual(got["gpu"]["experts"], "10,240 routed; room for 4,000 in VRAM and 6,240 in RAM")
+        self.assertTrue(got["gpu"]["spec"].startswith("MTP: the model's MTP layer proposes"))
+        self.assertTrue(got["specs"][0].startswith("MTP and the prompt lookup: the model's MTP layer"))
+        self.assertTrue(got["specs"][1].startswith("The prompt lookup"))
+        self.assertTrue(got["specs"][2].startswith("off (the config's --drafting off"))
+        self.assertIsNone(got["specs"][3])
+        self.assertTrue(got["ling"][0].startswith("16-bit (F16), all in VRAM (7 attention layers"))   # (as before)
+        self.assertTrue(got["ling"][1].startswith("off (the config's --drafting off"))
+        self.assertEqual(got["hy4"], "100 routed; 40 in VRAM, the others computed on the CPU from RAM")
+        # the context on the CPU: its cache in RAM, FP32 - the CPU backend's own count (src/qwen4moe), for Qwen4's 10
+        # attention layers of 2 KV heads x 256 (K and V) and the 128-wide indexer key (its GGUFs' header)
+        cpu_src = (ROOT / "src/qwen4moe/q4_backend_cpu.cpp").read_text(encoding="utf-8")
+        self.assertIn('info_.kv_type       = "f32";', cpu_src)
+        # (one input: its 16-byte cell; per attention layer K and V and the raw indexer key, and 1 / kpool (4) of a
+        # pooled indexer key; the MTP block off)
+        self.assertIn("mem_.kv_per_input  = per_input_ + (per_pool_ + kpool_ - 1) / kpool_;", cpu_src)
+        self.assertEqual(got["kvb"]["cpu"], 16 + 10 * 4 * (2 * 2 * 256 + 128) + (10 * 4 * 128 + 3) // 4)
+        self.assertEqual(got["host"], "≈ 1.4 GB of RAM for the context, computed on the CPU.")
+        self.assertEqual(got["hostMore"], "≈ 5.8 GB of RAM for the context, computed on the CPU · 4.3 GB more than now.")
+        self.assertTrue(got["vram"].startswith("≈ 3.2 GB of GPU memory for the context, taken from the experts"))
+        self.assertTrue(got["plain"].startswith("How much text the model holds at once"))
+        self.assertEqual(got["ask"], [['<p class="muted">Its cost here: about 5.8 GB of RAM for the context, computed on the '
+                                       'CPU.</p>'], []])
+        # (every key the page reads for Qwen4 is one maya-qwen4moe prints in its INFO line)
+        info = (ROOT / "src/qwen4moe/q4_serve.cpp").read_text(encoding="utf-8")
+        info = info[info.index('"INFO engine=%s engine_kind=qwen4moe'):info.index("std::string serve_ready_line")]
+        for k in ("engine_kind=qwen4moe", "kv=%s", "experts=%llu", "expert_slots=%llu", "ram_slots=%llu", "spec=%s",
+                  "mtp=%d", "backend=%s"):                     # (backend: the Monitor's CPU / GPU figures, server.js)
+            self.assertIn(k, info)
+        turbo = (ROOT / "serve/web/turbo.js").read_text(encoding="utf-8")
+        self.assertIn('["hy4", "ik2", "ling", "qwen4"].includes(familyOf())', turbo)   # (no expert skipping to promise)
+
+    def test_qwen4_models_page_offers_only_what_maya_qwen4moe_takes(self):
+        # Qwen4-35B-A3B's engine settings: context, drafting (Auto / MTP / Off where its GGUF has the MTP layer), GPUs,
+        # VRAM kept free, KV cache (F16 / Q8), prompt chunk and CPU threads - each one maya-qwen4moe takes; images and
+        # answers at once said as coming; its card says where it computes (CPU without --backend); its downloads, by
+        # maya_quants' ids, under a heading of their own
+        Q, _q4, _q38 = self.qwen4_names()
+        got = self.node("""
+const md = await import(web + "/models.js");
+const out = {be: [[], ["--serve", "--backend", "cuda"], ["--backend", "hip"], ["--backend", "sycl"], ["--backend"], undefined]
+  .map((a) => md.qwen4moeBackend(a)),
+  opts: [[["auto", "mtp", "none"], "auto"], [["none"], "auto"], [["none"], "none"], [["auto", "mtp", "none"], "mtp"]]
+    .map(([d, now]) => md.qwen4moeDraftOptions({draft: d}, now).map((o) => o.id + ":" + o.label)),
+  flag: ["auto", "mtp", "none"].map((d) => md.qwen4moeDraftFlag(d)), downloads: md.QWEN4MOE_DOWNLOADS};
+// its Engine settings as the sheet builds them (the rows, their flags and lines): a config the setup writes today (no
+// --backend: the CPU) at 128K, and one on a GPU with the 8-bit cache (the default - owner, 4 Dec 2026)
+md.MS.data = {gpus: [{index: 0, name: "NVIDIA GeForce RTX 3090", vram_gb: 24}]};
+const m = {family: "qwen4moe", model: "qwen4-35b-a3b", file: "maya-qwen4-ud-q4_k_xl.json", running: false, backend: "cuda",
+  choices: {draft: ["auto", "mtp", "none"], images: false, kv: ["q8", "f16"]},
+  context_range: {min: 4096, max: 1048576, tested: 32768},
+  qwen4moe_kv_bytes: {q8: 12342, f16: 23232},
+  qwen4moe_fit: {
+    q8: {131072: {mode: "gpu", mode_name: "resident", speed: "the fastest: every weight stays on the GPU",
+                  cache_gb: 1.8, fits: true, runs: true},
+         1048576: {mode: "drive", mode_name: "drive", cache_gb: 12.9, fits: false, runs: true,
+                   speed: "slower: 21.3 GiB are read from the drive as they are used"}},
+    f16: {131072: {mode: "gpu", mode_name: "resident", speed: "the fastest: every weight stays on the GPU",
+                   cache_gb: 3.4, fits: true, runs: true}}},
+  settings: {context: 32768, gpus: [0], env: {}, images: false, parallel: 1, kv: "q8", draft: "auto", reserve_gb: null,
+             prefill_chunk: null, cpu_threads: null}, command: {exe: "maya-qwen4moe", args: ["--serve", "--model", "/m/a.gguf"]}};
+const walk = (v, rows) => {
+  if (!v || typeof v !== "object") return;
+  if (Array.isArray(v)) { v.forEach((x) => walk(x, rows)); return; }
+  const n = v.type && v.type.name;
+  if (n === "Row") rows.push([v.props.label, v.props.flag || null, v.props.hint || "", v.props.warn || ""]);
+  if (n === "CtxSlider") rows.push(["slider", null, v.props.hint, ""]);
+  if (n === "Seg") rows.push(["options", v.props.label, v.props.options.map((o) => o.id).join(), ""]);
+  if (v.props) { walk(v.props.children, rows); walk(v.props.below, rows); }
+};
+const tabs = (mm, d) => md.fieldsOf(mm, d).map((t) => { const rows = []; walk(t.rows, rows); return [t.label, rows]; });
+out.cpu = tabs(m, {...m.settings, context: 131072});
+out.gpu = tabs({...m, command: {exe: "maya-qwen4moe", args: ["--serve", "--backend", "cuda"]}}, {...m.settings, kv: "q8"});
+out.drive = tabs({...m, command: {exe: "maya-qwen4moe", args: ["--serve", "--backend", "cuda"]}},
+                 {...m.settings, kv: "q8", context: 1048576});
+out.defaults = md.QWEN4MOE_KV_BYTES;
+out.intel = tabs({...m, backend: "intel", choices: {draft: ["none"], images: false, kv: ["q8", "f16"]}}, m.settings);
+console.log(JSON.stringify(out));""", fields=True)
+        self.assertEqual(got["be"], ["CPU", "CUDA", "HIP", "SYCL", "CPU", "CPU"])
+        self.assertEqual(got["opts"], [["auto:Auto", "mtp:MTP", "none:Off"], ["auto:Auto", "none:Off"], ["none:Off"],
+                                       ["auto:Auto", "mtp:MTP", "none:Off"]])
+        self.assertEqual(got["flag"], ["auto", "mtp", "off"])
+        self.assertIn("in place (no pack)", got["downloads"])
+        rows = {t: {r[0]: r[1:] for r in rs} for t, rs in got["cpu"]}
+        self.assertEqual([t for t, _ in got["cpu"]], ["Model", "GPUs and memory", "Speed"])
+        self.assertEqual([r[0] for _, rs in got["cpu"] for r in rs if r[0] not in ("slider", "options")],
+                         ["Context size", "Fit", "Drafting", "Images", "Answers at once", "GPUs", "VRAM kept free",
+                          "KV cache", "Prompt chunk", "CPU threads"])
+        model, mem, speed = rows["Model"], rows["GPUs and memory"], rows["Speed"]
+        self.assertEqual(model["slider"][1], "≈ 5.8 GB of RAM for the context, computed on the CPU · 4.3 GB more than now.")
+        self.assertEqual(model["Context size"][2], "Beyond 32K is untested on this engine.")
+        self.assertIn("in resident mode: the fastest: every weight stays on the GPU", model["Fit"][1])
+        self.assertIn("never too big to offer", model["Fit"][1])
+        self.assertEqual(model["Drafting"][0], "--drafting auto")
+        self.assertIn("The CPU backend drafts nothing yet", model["Drafting"][1])
+        self.assertTrue(model["Images"][1].startswith("Coming soon: Qwen4-35B-A3B reads text only"))
+        self.assertTrue(model["Answers at once"][1].startswith("Coming soon"))
+        self.assertIsNone(model["Images"][0])                               # (no switch, no flag: nothing to set yet)
+        self.assertIn("The engine runs on the CPU here", mem["GPUs"][1])
+        self.assertIn("The engine runs on the CPU here", mem["VRAM kept free"][1])
+        self.assertIn("FP32, 47,376 bytes a context token", mem["KV cache"][1])
+        self.assertIn("Q8, the default", mem["KV cache"][1])
+        self.assertEqual(mem["options"][1], "q8,f16")
+        self.assertIn("Empty: the engine's own, 512.", speed["Prompt chunk"][1])
+        self.assertIn("one a physical core", speed["CPU threads"][1])
+        gpu = {t: {r[0]: r[1:] for r in rs} for t, rs in got["gpu"]}
+        self.assertEqual(gpu["Model"]["slider"][1], "≈ 0.4 GB of GPU memory for the context, taken from the experts.")
+        self.assertNotIn("CPU backend", gpu["Model"]["Drafting"][1])
+        self.assertEqual(gpu["GPUs and memory"]["GPUs"][1], "The engine splits the model across the GPUs picked. At least one.")
+        self.assertIn("Q8, the default (int8 rows): about 12,342 bytes a context token. F16: about 23,232",
+                      gpu["GPUs and memory"]["KV cache"][1])
+        # (owner, 4 Dec 2026: a quant is never too big - at 1M the page says the drive, slower)
+        drive = {t: {r[0]: r[1:] for r in rs} for t, rs in got["drive"]}
+        self.assertIn("in drive mode: slower: 21.3 GiB are read from the drive", drive["Model"]["Fit"][1])
+        intel = {t: {r[0]: r[1:] for r in rs} for t, rs in got["intel"]}
+        self.assertEqual(intel["Model"]["options"][1], "auto,none")      # (the config's own auto stays shown)
+        self.assertTrue(intel["Model"]["Drafting"][1].startswith("Intel GPUs decode token by token for now."))
+        js = (ROOT / "serve/web/models.js").read_text(encoding="utf-8")
+        body = js[js.index("function qwen4moeFields"):js.index("\n}\n", js.index("function qwen4moeFields"))]
+        flags = {a or b for a, b in re.findall(r'flag=(?:"([^"]+)"|\$\{"([^"]+) ")', body)}
+        self.assertEqual(flags, {"--drafting", "--reserve-gb", "--kv", "--prefill-chunk", "--cpu-threads"})
+        # (each one a flag maya-qwen4moe takes - its own usage text - and a setting the server writes for it)
+        usage = (ROOT / "src/qwen4moe/q4_main.cpp").read_text(encoding="utf-8")
+        for f in flags | {"--max-context", "--gpus"}:
+            self.assertRegex(usage, r'"  [^"]*' + re.escape(f) + r"\b", f)
+        self.assertIn("contextRow(", body)                                  # (--max-context)
+        self.assertIn("gpus,", body)                                        # (--gpus: the GPUs row)
+        for word in ("--parallel", "--vision", "--mmproj", "--tp", "--ple", "--mtp", "Switch", "Stepper", "Tensor"):
+            self.assertNotIn(word, body)
+        from serve import models as M
+        sent = {"context", "draft", "gpus", "kv", "reserve_gb", "prefill_chunk", "cpu_threads"}
+        self.assertTrue(sent <= set(M.QWEN4MOE_KEYS))
+        self.assertEqual(M.QWEN4MOE_KV, ("q8", "f16"))                    # (int8 first: the default)
+        self.assertEqual(M.QWEN4MOE_CONTEXTS, [8192, 32768, 65536, 131072, 262144, 524288, 1048576])
+        self.assertIn('if (m.family === "ling") return lingFields(m, d, s, ch, gpus);\n'
+                      '  if (m.family === "qwen4moe") return qwen4moeFields(m, d, s, ch, gpus);', js)
+        self.assertIn('if (m.family === "ik2") return ik2Fields(m, d, ch);\n  if (m.family === "ling") return lingFields(', js)
+        # (its card: text only, and where it computes - the other models' CUDA / HIP as before)
+        self.assertIn('m.family === "ling" || m.family === "qwen4moe" ? "text only"', js)
+        self.assertIn('m.family === "qwen4moe" ? qwen4moeBackend(m.command && m.command.args) : m.backend === "hip" ? "HIP" : "CUDA"', js)
+        self.assertEqual(js.count("[backendOf(m), size(m.size), setUpOn(m.written)]"), 2)
+        # (its downloads: the catalog's family - maya_quants' - and its ids, qwen4-<key>, Qwen4's own to the page)
+        self.assertIn(f'const qwen4moeRow = (c) => c.family === "{Q.QWEN4}";', js)
+        self.assertEqual({ident.split("-", 1)[0] for _f, _k, _t, ident in Q.QWEN4_QUANTS}, {"qwen4"})
+        # (the rows offered: all but the ones the setup does not offer - BF16, the owner's decision of 4 Dec 2026)
+        self.assertEqual([k for _f, k, _t, _i in Q.QWEN4_QUANTS],
+                         [k for k in Q.QWEN4_NAMES if k != "bf16"])
+        self.assertEqual(len(Q.QWEN4_QUANTS), len(Q.QWEN4_EXPERT_TYPES) - 1)
 
     def test_about_has_the_support_line_always_and_the_update_card_none(self):
         # owner 2026-11-05: one line on About (always, also while an update shows), its link on "supporting me" in bold

@@ -1,0 +1,1574 @@
+{
+ "_": "Project Maya - qwen4moe: every file of unsloth/Qwen4-35B-A3B-GGUF (Qwen/Qwen4-35B-A3B, architecture qwen4exp: 35B with 3B active a token, 256 experts and 8 a token, 40 layers and an MTP block, a 20.5B-value n-gram table) at the pinned revision, for maya-qwen4moe. Each size and sha256 is the Hub's (lfs.sha256 of the revision's listing); every number in \"bytes\" is from the files' own GGUF headers (range reads, nothing else downloaded). docs/qwen4moe/QUANTS.md has the method, the tables and which quant fits which PC. The side files (the engram tables, the MTP file, the two vision files) come from Maya's own copy of them, \"side\": the setup downloads those from there (the weights from unsloth) and reads the table with --ple instead of the quant's last part.",
+ "_quants": "\"quants\": the 23 quants, smallest first, each in its own folder: \"files\" {name: [size, sha256]} in part order (BF16 three parts, the others two), the last part the n-gram table alone (\"ngram\", its ggml type \"ngram_type\"; the same bytes as engram/'s table of that type, \"engram\", but for 3 header bytes). \"key\": the folder in lower case. \"expert_bits\": bits per weight of the routed experts (layers 0-39). \"memory_gb\": the weights without the n-gram table (MTP block included), GB = 1e9, rounded up to 0.1 - the RAM + VRAM that hold everything but the table. The table stays on the host: llama.cpp c1ba741d reads its rows lazily from the mapped file (a tensor over 4 GiB under --lazy-mode auto; resident only with --lazy-mode off), so it costs page cache, not VRAM. \"bytes\": the exact tensor bytes by part of the model (\"headers\": each file's header and its padding), which sum to the files' sizes. \"vram_gb\": what a GPU holds when it holds everything, the MTP block included (the weights less token_embd and the table, which stay on the host); \"dense_gb\": what it holds when the routed experts (the MTP block's too) are on the host. \"about\": the type mix; every UD quant also has F32 routers, norms and SSM vectors, BF16 indexer and PLE projections (PLE conv taps F16) and Q8_0 HC down-inject and output HC (blk.40's in the MTP block's type).",
+ "name": "Qwen4-35B-A3B",
+ "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+ "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+ "base_model": "Qwen/Qwen4-35B-A3B",
+ "license": "Apache 2.0 (LICENSE.qwen4)",
+ "_files": "\"files\": every file of the revision as {path: [size, sha256]}, the path relative to the repo's root (the quants' folder, MTP/, engram/), the one map the setup reads; the sections below give the same files by role, with the per-quant detail, and \"side\" names the six of them that come from Maya's own copy.",
+ "files": {
+  "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf": [
+   9752076384,
+   "83f6df72874c45d9340bb44a4de493a20484422035cb1c9b25cbf36d807a9a96"
+  ],
+  "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf": [
+   11520258240,
+   "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+  ],
+  "UD-IQ1_M/Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf": [
+   10825818208,
+   "0e9808d380980e82a8bee74e3c5df7d009b0c2534d9649f277a6cb22d1e3a7bf"
+  ],
+  "UD-IQ1_M/Qwen4-35B-A3B-UD-IQ1_M-00002-of-00002.gguf": [
+   11520258240,
+   "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+  ],
+  "UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf": [
+   11876524128,
+   "514843cfeff9b3d621db01b91ede4607b8796b2a3ad84a22120914bbc1cfa295"
+  ],
+  "UD-IQ2_XXS/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf": [
+   11520258240,
+   "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+  ],
+  "UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf": [
+   12954108000,
+   "cce1a248ac223b741c02c8acb73d50686ce45b9fd2f6ee803a97900217272569"
+  ],
+  "UD-IQ2_XS/Qwen4-35B-A3B-UD-IQ2_XS-00002-of-00002.gguf": [
+   11520258240,
+   "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+  ],
+  "UD-IQ2_S/Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf": [
+   14020075616,
+   "532ceb5d5b32f90d3a75abc52d574440c1eef7bc4b8c32449e26bd33865157fc"
+  ],
+  "UD-IQ2_S/Qwen4-35B-A3B-UD-IQ2_S-00002-of-00002.gguf": [
+   11520258240,
+   "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+  ],
+  "UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf": [
+   15092736096,
+   "01099c649b59bf60a5560403b198c0b95267fa631393d108e8ad2580b130be38"
+  ],
+  "UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00002-of-00002.gguf": [
+   11520258240,
+   "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+  ],
+  "UD-Q2_K_XL/Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf": [
+   16161538144,
+   "3f2281d1735242bfc7d44d28f151e54a3b3d963c2796b320a2621eca7ef0f75a"
+  ],
+  "UD-Q2_K_XL/Qwen4-35B-A3B-UD-Q2_K_XL-00002-of-00002.gguf": [
+   11520258240,
+   "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+  ],
+  "UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf": [
+   17214963808,
+   "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb"
+  ],
+  "UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf": [
+   11520258240,
+   "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+  ],
+  "UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf": [
+   18288935008,
+   "63ad2e3c3a7c34cc35d68f94e57a9de3b809831f869510fc2a31663874f21f74"
+  ],
+  "UD-IQ3_S/Qwen4-35B-A3B-UD-IQ3_S-00002-of-00002.gguf": [
+   11520258240,
+   "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+  ],
+  "UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf": [
+   19360743520,
+   "3ecae346a732f093669d01389afa4f2c3a2cf5cc0642a4fc58e4cc2733050967"
+  ],
+  "UD-Q3_K_XL/Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf": [
+   11520258240,
+   "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+  ],
+  "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf": [
+   20516282464,
+   "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c"
+  ],
+  "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf": [
+   11520258240,
+   "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+  ],
+  "UD-IQ4_NL/Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf": [
+   21581766752,
+   "0a424f33976fab7bd827b2234482eb53e1b330bda3fc8a9c2d0fdb0c8c67c71b"
+  ],
+  "UD-IQ4_NL/Qwen4-35B-A3B-UD-IQ4_NL-00002-of-00002.gguf": [
+   11520258240,
+   "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+  ],
+  "UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf": [
+   22655508576,
+   "2c7ff82385a3c49321cc38c45f9f69b637d896237ee9d8111c3dbe7b6c5e79df"
+  ],
+  "UD-Q4_K_S/Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf": [
+   11520258240,
+   "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+  ],
+  "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf": [
+   23664328800,
+   "e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76"
+  ],
+  "UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf": [
+   11520258240,
+   "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+  ],
+  "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf": [
+   24719106144,
+   "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"
+  ],
+  "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf": [
+   11520258240,
+   "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+  ],
+  "UD-Q5_K_S/Qwen4-35B-A3B-UD-Q5_K_S-00001-of-00002.gguf": [
+   25898205792,
+   "391a4f7bd7ed026dd346092b8f7270d653ac6356c347c3179540bc75be68288f"
+  ],
+  "UD-Q5_K_S/Qwen4-35B-A3B-UD-Q5_K_S-00002-of-00002.gguf": [
+   15360344256,
+   "936673997e4764f046df6db5b59875c26b2b7cd0dfeb4e369458b02bb9c2f25e"
+  ],
+  "UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf": [
+   27017822816,
+   "413a0f1842e227860408ab126e40f484a9651b46710dc0d08f4383e8c5112d6e"
+  ],
+  "UD-Q5_K_M/Qwen4-35B-A3B-UD-Q5_K_M-00002-of-00002.gguf": [
+   15360344256,
+   "936673997e4764f046df6db5b59875c26b2b7cd0dfeb4e369458b02bb9c2f25e"
+  ],
+  "UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf": [
+   27838636640,
+   "763bd7a23d043d632ed6b98554fd29d9dfd9d2e89634c6bb805ddf1a3a4c954a"
+  ],
+  "UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00002-of-00002.gguf": [
+   15360344256,
+   "936673997e4764f046df6db5b59875c26b2b7cd0dfeb4e369458b02bb9c2f25e"
+  ],
+  "UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf": [
+   29186981984,
+   "51a62faf719e54096d462a20aa7cb8061213bc5a875c6ba59697461ad3cf52f4"
+  ],
+  "UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00002-of-00002.gguf": [
+   21760487616,
+   "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
+  ],
+  "UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf": [
+   30450999392,
+   "078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d"
+  ],
+  "UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf": [
+   21760487616,
+   "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
+  ],
+  "Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf": [
+   38232743776,
+   "f39d36937454185d1b29cd90efba3a00ab83ff99e21dccd63df153948a8909f8"
+  ],
+  "Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf": [
+   21760487616,
+   "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
+  ],
+  "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf": [
+   40530169952,
+   "fd55f4db710a8b485d1cbc9fdf251e3e66291c23b97c7215cd97f327687fa9c7"
+  ],
+  "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf": [
+   21760487616,
+   "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
+  ],
+  "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf": [
+   13386391840,
+   "69d0b85a261668d35177ec19c25cbbc813554febd217c8245ae47c21ed9f03e3"
+  ],
+  "Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf": [
+   14462927136,
+   "a9664f034322c58aa2f2ccc39e7dc98e4b794ffcb835493eff1580a82b45071d"
+  ],
+  "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf": [
+   15537914144,
+   "187f5736fdbb6e5a9446ac3b84f3f161a5c031fb29ebd0d413d62b7ed3d5457d"
+  ],
+  "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf": [
+   16613949728,
+   "8f6eca998b30c253110c9916abcdc6d3ce659e771036feed1d918c92e92beb6e"
+  ],
+  "BF16/Qwen4-35B-A3B-BF16-00001-of-00003.gguf": [
+   36113704416,
+   "395c2816afa6350a6ad980d892c562912962d59c3057bde68c186536ead23bf1"
+  ],
+  "BF16/Qwen4-35B-A3B-BF16-00002-of-00003.gguf": [
+   35736365888,
+   "9a246475f213489e57de82cea4838838f71d82c18dd084ac237107172d21d61f"
+  ],
+  "BF16/Qwen4-35B-A3B-BF16-00003-of-00003.gguf": [
+   40960917696,
+   "44bd68cdb9d018921156a0f8616163ca89876c37f61152f8ecb88f6496d11dc9"
+  ],
+  "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf": [
+   2006805984,
+   "397b01d27efe1fc0f3f53bafb33f9d4f065cb1c22d7e4b5d042823e03b571f89"
+  ],
+  "engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file": [
+   11520258240,
+   "da740466adc6ca45106b7bb1612a6f47be3c0079364be382c299aa001287ba2b"
+  ],
+  "engram/Qwen4-35B-A3B-engram-Q5_1.gguf_file": [
+   15360344256,
+   "00cb6246372f4365b26eeda2fbda9c73f3a4292477e856be90e61aaf5759d0ae"
+  ],
+  "engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file": [
+   21760487616,
+   "0d6fdae2bf06db3dc0275cc307f147b2b4f74d0c1406f22713a6ee45ce4e31ec"
+  ],
+  "engram/Qwen4-35B-A3B-engram-BF16.gguf_file": [
+   40960917696,
+   "a58ad32bc6398722fb79ea3a67f3cce6ac43888cec3842aefd0e10d52016a68f"
+  ],
+  "mmproj-BF16.gguf": [
+   902822144,
+   "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"
+  ],
+  "mmproj-F16.gguf": [
+   899283200,
+   "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6"
+  ],
+  "mmproj-F32.gguf": [
+   1786304768,
+   "15a5c0d161a770948e7abfc0388d77f9af93bb7b66b9507bbdc7fed592befd4a"
+  ],
+  "imatrix_unsloth.gguf_file": [
+   389173984,
+   "47db5944ed3727c94f750061785bdb5949f34e77e8e5ecc715f313d9e5e96694"
+  ]
+ },
+ "sources": {
+  "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf": {
+   "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+   "revision": "59927ab1c064e8e822557d052bc92023ec7e26c3",
+   "folder": ""
+  },
+  "Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf": {
+   "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+   "revision": "59927ab1c064e8e822557d052bc92023ec7e26c3",
+   "folder": ""
+  },
+  "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf": {
+   "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+   "revision": "59927ab1c064e8e822557d052bc92023ec7e26c3",
+   "folder": ""
+  },
+  "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf": {
+   "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+   "revision": "59927ab1c064e8e822557d052bc92023ec7e26c3",
+   "folder": ""
+  }
+ },
+ "quants": {
+  "UD-IQ1_S": {
+   "key": "ud-iq1_s",
+   "folder": "UD-IQ1_S",
+   "about": "routed experts: gate/up IQ1_S 0-23, IQ1_M 24-31, IQ2_XXS 32-39; down IQ2_XXS 0-31, IQ2_XS 32-39. Shared expert Q5_K, attention Q5_K, DeltaNet Q4_K / Q4_K / Q8_0 (qkv_gate / ssm_out / beta_alpha), HC up Q4_K. Token embedding IQ4_NL, output Q4_K; MTP block Q4_K; n-gram table IQ4_NL",
+   "expert_bits": 1.837,
+   "memory_gb": 9.8,
+   "vram_gb": 9.5,
+   "dense_gb": 1.7,
+   "files": {
+    "Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf": [
+     9752076384,
+     "83f6df72874c45d9340bb44a4de493a20484422035cb1c9b25cbf36d807a9a96"
+    ],
+    "Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf": [
+     11520258240,
+     "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+    ]
+   },
+   "ngram": "Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf",
+   "ngram_type": "IQ4_NL",
+   "engram": "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file",
+   "bytes": {
+    "routed_experts": 7398752256,
+    "shared_experts": 86835200,
+    "router": 83886080,
+    "attention": 187453440,
+    "deltanet": 574364160,
+    "hc": 282525696,
+    "indexer": 26224640,
+    "ple": 42106880,
+    "token_embd": 286064640,
+    "output": 286064640,
+    "mtp_experts": 452984832,
+    "mtp_rest": 33807360,
+    "table": 11520258048,
+    "headers": 11006752
+   }
+  },
+  "UD-IQ1_M": {
+   "key": "ud-iq1_m",
+   "folder": "UD-IQ1_M",
+   "about": "routed experts: gate/up IQ1_M 0-7, IQ2_XXS 8-39; down IQ2_XXS 0-7, IQ2_S 8-15, IQ2_XS 16-39. Shared expert Q5_K, attention Q5_K, DeltaNet Q4_K / Q4_K / Q8_0 (qkv_gate / ssm_out / beta_alpha), HC up Q4_K. Token embedding IQ4_NL, output Q4_K; MTP block Q4_K; n-gram table IQ4_NL",
+   "expert_bits": 2.104,
+   "memory_gb": 10.9,
+   "vram_gb": 10.6,
+   "dense_gb": 1.7,
+   "files": {
+    "Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf": [
+     10825818208,
+     "0e9808d380980e82a8bee74e3c5df7d009b0c2534d9649f277a6cb22d1e3a7bf"
+    ],
+    "Qwen4-35B-A3B-UD-IQ1_M-00002-of-00002.gguf": [
+     11520258240,
+     "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+    ]
+   },
+   "ngram": "Qwen4-35B-A3B-UD-IQ1_M-00002-of-00002.gguf",
+   "ngram_type": "IQ4_NL",
+   "engram": "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file",
+   "bytes": {
+    "routed_experts": 8472494080,
+    "shared_experts": 86835200,
+    "router": 83886080,
+    "attention": 187453440,
+    "deltanet": 574364160,
+    "hc": 282525696,
+    "indexer": 26224640,
+    "ple": 42106880,
+    "token_embd": 286064640,
+    "output": 286064640,
+    "mtp_experts": 452984832,
+    "mtp_rest": 33807360,
+    "table": 11520258048,
+    "headers": 11006752
+   }
+  },
+  "UD-IQ2_XXS": {
+   "key": "ud-iq2_xxs",
+   "folder": "UD-IQ2_XXS",
+   "about": "routed experts: gate/up IQ2_XXS 0-23, IQ2_XS 24-31, IQ2_S 32-39; down IQ2_XS 0-23, IQ2_S 24-31, IQ3_XXS 32-39. Shared expert Q8_0, attention Q6_K, DeltaNet Q4_K / Q6_K / Q8_0 (qkv_gate / ssm_out / beta_alpha), HC up Q4_K. Token embedding IQ4_NL, output Q5_K; MTP block Q4_K; n-gram table IQ4_NL",
+   "expert_bits": 2.312,
+   "memory_gb": 11.9,
+   "vram_gb": 11.6,
+   "dense_gb": 1.9,
+   "files": {
+    "Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf": [
+     11876524128,
+     "514843cfeff9b3d621db01b91ede4607b8796b2a3ad84a22120914bbc1cfa295"
+    ],
+    "Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf": [
+     11520258240,
+     "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+    ]
+   },
+   "ngram": "Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf",
+   "ngram_type": "IQ4_NL",
+   "engram": "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file",
+   "bytes": {
+    "routed_experts": 9311354880,
+    "shared_experts": 134021120,
+    "router": 83886080,
+    "attention": 223662080,
+    "deltanet": 639244800,
+    "hc": 282525696,
+    "indexer": 26224640,
+    "ple": 42106880,
+    "token_embd": 286064640,
+    "output": 349634560,
+    "mtp_experts": 452984832,
+    "mtp_rest": 33807360,
+    "table": 11520258048,
+    "headers": 11006752
+   }
+  },
+  "UD-IQ2_XS": {
+   "key": "ud-iq2_xs",
+   "folder": "UD-IQ2_XS",
+   "about": "routed experts: gate/up IQ2_XS 0-23, IQ2_S 24-39; down IQ2_S 0-23, IQ3_XXS 24-39. Shared expert Q8_0, attention Q6_K, DeltaNet Q5_K / Q6_K / Q8_0 (qkv_gate / ssm_out / beta_alpha), HC up Q6_K. Token embedding IQ4_NL, output Q6_K; MTP block Q4_K; n-gram table IQ4_NL",
+   "expert_bits": 2.529,
+   "memory_gb": 13.0,
+   "vram_gb": 12.7,
+   "dense_gb": 2.1,
+   "files": {
+    "Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf": [
+     12954108000,
+     "cce1a248ac223b741c02c8acb73d50686ce45b9fd2f6ee803a97900217272569"
+    ],
+    "Qwen4-35B-A3B-UD-IQ2_XS-00002-of-00002.gguf": [
+     11520258240,
+     "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+    ]
+   },
+   "ngram": "Qwen4-35B-A3B-UD-IQ2_XS-00002-of-00002.gguf",
+   "ngram_type": "IQ4_NL",
+   "engram": "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file",
+   "bytes": {
+    "routed_experts": 10183770112,
+    "shared_experts": 134021120,
+    "router": 83886080,
+    "attention": 223662080,
+    "deltanet": 733616640,
+    "hc": 325779456,
+    "indexer": 26224640,
+    "ple": 42106880,
+    "token_embd": 286064640,
+    "output": 417177600,
+    "mtp_experts": 452984832,
+    "mtp_rest": 33807360,
+    "table": 11520258048,
+    "headers": 11006752
+   }
+  },
+  "UD-IQ2_S": {
+   "key": "ud-iq2_s",
+   "folder": "UD-IQ2_S",
+   "about": "routed experts: gate/up IQ2_S 0-31, IQ3_XXS 32-39; down IQ3_XXS 0-23, IQ3_S 24-39. Shared expert Q5_K, attention Q6_K, DeltaNet Q4_K / Q6_K / Q8_0 (qkv_gate / ssm_out / beta_alpha), HC up Q6_K. Token embedding IQ4_NL, output Q5_K; MTP block Q4_K; n-gram table IQ4_NL",
+   "expert_bits": 2.846,
+   "memory_gb": 14.1,
+   "vram_gb": 13.8,
+   "dense_gb": 1.9,
+   "files": {
+    "Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf": [
+     14020075616,
+     "532ceb5d5b32f90d3a75abc52d574440c1eef7bc4b8c32449e26bd33865157fc"
+    ],
+    "Qwen4-35B-A3B-UD-IQ2_S-00002-of-00002.gguf": [
+     11520258240,
+     "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+    ]
+   },
+   "ngram": "Qwen4-35B-A3B-UD-IQ2_S-00002-of-00002.gguf",
+   "ngram_type": "IQ4_NL",
+   "engram": "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file",
+   "bytes": {
+    "routed_experts": 11458838528,
+    "shared_experts": 86835200,
+    "router": 83886080,
+    "attention": 223662080,
+    "deltanet": 639244800,
+    "hc": 325779456,
+    "indexer": 26224640,
+    "ple": 42106880,
+    "token_embd": 286064640,
+    "output": 349634560,
+    "mtp_experts": 452984832,
+    "mtp_rest": 33807360,
+    "table": 11520258048,
+    "headers": 11006752
+   }
+  },
+  "UD-IQ2_M": {
+   "key": "ud-iq2_m",
+   "folder": "UD-IQ2_M",
+   "about": "routed experts: gate/up IQ2_S 0-7, IQ3_XXS 8-39; down IQ3_XXS 0-7, IQ3_S 8-39. Shared expert Q5_K, attention Q8_0, DeltaNet Q4_K / Q6_K / Q8_0 (qkv_gate / ssm_out / beta_alpha), HC up Q6_K. Token embedding IQ4_NL, output Q5_K; MTP block Q4_K; n-gram table IQ4_NL",
+   "expert_bits": 3.096,
+   "memory_gb": 15.1,
+   "vram_gb": 14.8,
+   "dense_gb": 1.9,
+   "files": {
+    "Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf": [
+     15092736096,
+     "01099c649b59bf60a5560403b198c0b95267fa631393d108e8ad2580b130be38"
+    ],
+    "Qwen4-35B-A3B-UD-IQ2_M-00002-of-00002.gguf": [
+     11520258240,
+     "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+    ]
+   },
+   "ngram": "Qwen4-35B-A3B-UD-IQ2_M-00002-of-00002.gguf",
+   "ngram_type": "IQ4_NL",
+   "engram": "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file",
+   "bytes": {
+    "routed_experts": 12465471488,
+    "shared_experts": 86835200,
+    "router": 83886080,
+    "attention": 289689600,
+    "deltanet": 639244800,
+    "hc": 325779456,
+    "indexer": 26224640,
+    "ple": 42106880,
+    "token_embd": 286064640,
+    "output": 349634560,
+    "mtp_experts": 452984832,
+    "mtp_rest": 33807360,
+    "table": 11520258048,
+    "headers": 11006752
+   }
+  },
+  "UD-Q2_K_XL": {
+   "key": "ud-q2_k_xl",
+   "folder": "UD-Q2_K_XL",
+   "about": "routed experts: gate/up IQ3_XXS; down IQ3_S 0-15 and 24-31, IQ4_XS 16-23 and 32-39. Shared expert Q5_K, attention Q8_0, DeltaNet Q5_K / Q8_0 / Q8_0 (qkv_gate / ssm_out / beta_alpha), HC up Q8_0. Token embedding IQ4_NL, output Q6_K; MTP block Q4_K; n-gram table IQ4_NL",
+   "expert_bits": 3.296,
+   "memory_gb": 16.2,
+   "vram_gb": 15.9,
+   "dense_gb": 2.2,
+   "files": {
+    "Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf": [
+     16161538144,
+     "3f2281d1735242bfc7d44d28f151e54a3b3d963c2796b320a2621eca7ef0f75a"
+    ],
+    "Qwen4-35B-A3B-UD-Q2_K_XL-00002-of-00002.gguf": [
+     11520258240,
+     "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+    ]
+   },
+   "ngram": "Qwen4-35B-A3B-UD-Q2_K_XL-00002-of-00002.gguf",
+   "ngram_type": "IQ4_NL",
+   "engram": "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file",
+   "bytes": {
+    "routed_experts": 13270777856,
+    "shared_experts": 86835200,
+    "router": 83886080,
+    "attention": 289689600,
+    "deltanet": 794565120,
+    "hc": 366411776,
+    "indexer": 26224640,
+    "ple": 42106880,
+    "token_embd": 286064640,
+    "output": 417177600,
+    "mtp_experts": 452984832,
+    "mtp_rest": 33807360,
+    "table": 11520258048,
+    "headers": 11006752
+   }
+  },
+  "UD-IQ3_XXS": {
+   "key": "ud-iq3_xxs",
+   "folder": "UD-IQ3_XXS",
+   "about": "routed experts: gate/up IQ3_XXS 0-23, IQ4_XS 24-31, IQ3_S 32-39; down IQ3_S 0-23, Q4_K 24-31, IQ4_XS 32-39. Shared expert Q8_0, attention Q8_0, DeltaNet Q6_K / Q8_0 / Q8_0 (qkv_gate / ssm_out / beta_alpha), HC up Q8_0. Token embedding IQ4_NL, output Q6_K; MTP block Q4_K; n-gram table IQ4_NL",
+   "expert_bits": 3.521,
+   "memory_gb": 17.3,
+   "vram_gb": 17.0,
+   "dense_gb": 2.3,
+   "files": {
+    "Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf": [
+     17214963808,
+     "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb"
+    ],
+    "Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf": [
+     11520258240,
+     "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+    ]
+   },
+   "ngram": "Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf",
+   "ngram_type": "IQ4_NL",
+   "engram": "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file",
+   "bytes": {
+    "routed_experts": 14176747520,
+    "shared_experts": 134021120,
+    "router": 83886080,
+    "attention": 289689600,
+    "deltanet": 894835200,
+    "hc": 366411776,
+    "indexer": 26224640,
+    "ple": 42106880,
+    "token_embd": 286064640,
+    "output": 417177600,
+    "mtp_experts": 452984832,
+    "mtp_rest": 33807360,
+    "table": 11520258048,
+    "headers": 11006752
+   }
+  },
+  "UD-IQ3_S": {
+   "key": "ud-iq3_s",
+   "folder": "UD-IQ3_S",
+   "about": "routed experts: gate/up IQ3_XXS 0-7, IQ3_S 8-15 and 32-39, IQ4_XS 16-31; down IQ3_S 0-7, IQ4_XS 8-15 and 32-39, Q4_K 16-31. Shared expert Q6_K, attention Q6_K, DeltaNet Q5_K / Q5_K / Q8_0 (qkv_gate / ssm_out / beta_alpha), HC up Q6_K. Token embedding Q5_K, output Q6_K; MTP block Q4_K; n-gram table IQ4_NL",
+   "expert_bits": 3.854,
+   "memory_gb": 18.3,
+   "vram_gb": 18.0,
+   "dense_gb": 2.0,
+   "files": {
+    "Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf": [
+     18288935008,
+     "63ad2e3c3a7c34cc35d68f94e57a9de3b809831f869510fc2a31663874f21f74"
+    ],
+    "Qwen4-35B-A3B-UD-IQ3_S-00002-of-00002.gguf": [
+     11520258240,
+     "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+    ]
+   },
+   "ngram": "Qwen4-35B-A3B-UD-IQ3_S-00002-of-00002.gguf",
+   "ngram_type": "IQ4_NL",
+   "engram": "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file",
+   "bytes": {
+    "routed_experts": 15518924800,
+    "shared_experts": 103546880,
+    "router": 83886080,
+    "attention": 223662080,
+    "deltanet": 700193280,
+    "hc": 325779456,
+    "indexer": 26224640,
+    "ple": 42106880,
+    "token_embd": 349634560,
+    "output": 417177600,
+    "mtp_experts": 452984832,
+    "mtp_rest": 33807360,
+    "table": 11520258048,
+    "headers": 11006752
+   }
+  },
+  "UD-Q3_K_XL": {
+   "key": "ud-q3_k_xl",
+   "folder": "UD-Q3_K_XL",
+   "about": "routed experts: gate/up IQ3_S 0-23, IQ4_XS 24-39; down Q4_K. Shared expert Q8_0, attention Q8_0, DeltaNet Q8_0, HC up Q8_0. Token embedding IQ4_NL, output Q6_K; MTP block Q4_K; n-gram table IQ4_NL",
+   "expert_bits": 4.008,
+   "memory_gb": 19.4,
+   "vram_gb": 19.1,
+   "dense_gb": 2.5,
+   "files": {
+    "Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf": [
+     19360743520,
+     "3ecae346a732f093669d01389afa4f2c3a2cf5cc0642a4fc58e4cc2733050967"
+    ],
+    "Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf": [
+     11520258240,
+     "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+    ]
+   },
+   "ngram": "Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf",
+   "ngram_type": "IQ4_NL",
+   "engram": "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file",
+   "bytes": {
+    "routed_experts": 16139681792,
+    "shared_experts": 134021120,
+    "router": 83886080,
+    "attention": 289689600,
+    "deltanet": 1077680640,
+    "hc": 366411776,
+    "indexer": 26224640,
+    "ple": 42106880,
+    "token_embd": 286064640,
+    "output": 417177600,
+    "mtp_experts": 452984832,
+    "mtp_rest": 33807360,
+    "table": 11520258048,
+    "headers": 11006752
+   }
+  },
+  "UD-IQ4_XS": {
+   "key": "ud-iq4_xs",
+   "folder": "UD-IQ4_XS",
+   "about": "routed experts: gate/up IQ4_XS; down Q4_K. Shared expert Q8_0, attention Q8_0, DeltaNet Q5_K / Q8_0 / Q8_0 (qkv_gate / ssm_out / beta_alpha), HC up Q6_K. Token embedding Q5_K, output Q6_K; MTP block Q5_K; n-gram table IQ4_NL",
+   "expert_bits": 4.333,
+   "memory_gb": 20.6,
+   "vram_gb": 20.2,
+   "dense_gb": 2.2,
+   "files": {
+    "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf": [
+     20516282464,
+     "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c"
+    ],
+    "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf": [
+     11520258240,
+     "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+    ]
+   },
+   "ngram": "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf",
+   "ngram_type": "IQ4_NL",
+   "engram": "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file",
+   "bytes": {
+    "routed_experts": 17448304640,
+    "shared_experts": 134021120,
+    "router": 83886080,
+    "attention": 289689600,
+    "deltanet": 794565120,
+    "hc": 325779456,
+    "indexer": 26224640,
+    "ple": 42106880,
+    "token_embd": 349634560,
+    "output": 417177600,
+    "mtp_experts": 553648128,
+    "mtp_rest": 40238080,
+    "table": 11520258048,
+    "headers": 11006752
+   }
+  },
+  "UD-IQ4_NL": {
+   "key": "ud-iq4_nl",
+   "folder": "UD-IQ4_NL",
+   "about": "routed experts: gate/up IQ4_XS 0-23, Q4_K 24-39; down Q4_K 0-23, Q5_K 24-39. Shared expert Q8_0, attention Q8_0, DeltaNet Q8_0, HC up Q8_0. Token embedding IQ4_NL, output Q6_K; MTP block Q5_K; n-gram table IQ4_NL",
+   "expert_bits": 4.533,
+   "memory_gb": 21.6,
+   "vram_gb": 21.3,
+   "dense_gb": 2.5,
+   "files": {
+    "Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf": [
+     21581766752,
+     "0a424f33976fab7bd827b2234482eb53e1b330bda3fc8a9c2d0fdb0c8c67c71b"
+    ],
+    "Qwen4-35B-A3B-UD-IQ4_NL-00002-of-00002.gguf": [
+     11520258240,
+     "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+    ]
+   },
+   "ngram": "Qwen4-35B-A3B-UD-IQ4_NL-00002-of-00002.gguf",
+   "ngram_type": "IQ4_NL",
+   "engram": "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file",
+   "bytes": {
+    "routed_experts": 18253611008,
+    "shared_experts": 134021120,
+    "router": 83886080,
+    "attention": 289689600,
+    "deltanet": 1077680640,
+    "hc": 366411776,
+    "indexer": 26224640,
+    "ple": 42106880,
+    "token_embd": 286064640,
+    "output": 417177600,
+    "mtp_experts": 553648128,
+    "mtp_rest": 40238080,
+    "table": 11520258048,
+    "headers": 11006752
+   }
+  },
+  "UD-Q4_K_S": {
+   "key": "ud-q4_k_s",
+   "folder": "UD-Q4_K_S",
+   "about": "routed experts: gate/up IQ4_XS 0-7, Q4_K 8-39; down Q5_K. Shared expert Q8_0, attention Q8_0, DeltaNet Q8_0, HC up Q8_0. Token embedding IQ4_NL, output Q6_K; MTP block Q5_K; n-gram table IQ4_NL",
+   "expert_bits": 4.8,
+   "memory_gb": 22.7,
+   "vram_gb": 22.4,
+   "dense_gb": 2.5,
+   "files": {
+    "Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf": [
+     22655508576,
+     "2c7ff82385a3c49321cc38c45f9f69b637d896237ee9d8111c3dbe7b6c5e79df"
+    ],
+    "Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf": [
+     11520258240,
+     "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+    ]
+   },
+   "ngram": "Qwen4-35B-A3B-UD-Q4_K_S-00002-of-00002.gguf",
+   "ngram_type": "IQ4_NL",
+   "engram": "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file",
+   "bytes": {
+    "routed_experts": 19327352832,
+    "shared_experts": 134021120,
+    "router": 83886080,
+    "attention": 289689600,
+    "deltanet": 1077680640,
+    "hc": 366411776,
+    "indexer": 26224640,
+    "ple": 42106880,
+    "token_embd": 286064640,
+    "output": 417177600,
+    "mtp_experts": 553648128,
+    "mtp_rest": 40238080,
+    "table": 11520258048,
+    "headers": 11006752
+   }
+  },
+  "UD-Q4_K_M": {
+   "key": "ud-q4_k_m",
+   "folder": "UD-Q4_K_M",
+   "about": "routed experts: gate/up IQ4_XS 0-7, Q4_K 8-31, Q5_K 32-39; down Q5_K 0-31, Q6_K 32-39. Shared expert Q8_0, attention Q8_0, DeltaNet Q8_0, HC up Q8_0. Token embedding Q5_K, output Q8_0; MTP block Q5_K; n-gram table IQ4_NL",
+   "expert_bits": 5.004,
+   "memory_gb": 23.7,
+   "vram_gb": 23.4,
+   "dense_gb": 2.7,
+   "files": {
+    "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf": [
+     23664328800,
+     "e726deb276e49404c7f4c9f9b095755f658504fc7a2debd81c23f50be45f7d76"
+    ],
+    "Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf": [
+     11520258240,
+     "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+    ]
+   },
+   "ngram": "Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf",
+   "ngram_type": "IQ4_NL",
+   "engram": "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file",
+   "bytes": {
+    "routed_experts": 20149436416,
+    "shared_experts": 134021120,
+    "router": 83886080,
+    "attention": 289689600,
+    "deltanet": 1077680640,
+    "hc": 366411776,
+    "indexer": 26224640,
+    "ple": 42106880,
+    "token_embd": 349634560,
+    "output": 540344320,
+    "mtp_experts": 553648128,
+    "mtp_rest": 40238080,
+    "table": 11520258048,
+    "headers": 11006752
+   }
+  },
+  "UD-Q4_K_XL": {
+   "key": "ud-q4_k_xl",
+   "folder": "UD-Q4_K_XL",
+   "about": "routed experts: gate/up Q4_K 0-23, Q5_K 24-39; down Q5_K 0-15, Q6_K 16-39. Shared expert Q8_0, attention Q8_0, DeltaNet Q8_0, HC up Q8_0. Token embedding IQ4_NL, output Q6_K; MTP block Q5_K; n-gram table IQ4_NL",
+   "expert_bits": 5.312,
+   "memory_gb": 24.8,
+   "vram_gb": 24.5,
+   "dense_gb": 2.5,
+   "files": {
+    "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf": [
+     24719106144,
+     "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"
+    ],
+    "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf": [
+     11520258240,
+     "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+    ]
+   },
+   "ngram": "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+   "ngram_type": "IQ4_NL",
+   "engram": "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file",
+   "bytes": {
+    "routed_experts": 21390950400,
+    "shared_experts": 134021120,
+    "router": 83886080,
+    "attention": 289689600,
+    "deltanet": 1077680640,
+    "hc": 366411776,
+    "indexer": 26224640,
+    "ple": 42106880,
+    "token_embd": 286064640,
+    "output": 417177600,
+    "mtp_experts": 553648128,
+    "mtp_rest": 40238080,
+    "table": 11520258048,
+    "headers": 11006752
+   }
+  },
+  "UD-Q5_K_S": {
+   "key": "ud-q5_k_s",
+   "folder": "UD-Q5_K_S",
+   "about": "routed experts: gate/up IQ4_XS 0-7, Q4_K 8-15, Q5_K 16-39; down Q5_K 0-7, Q6_K 8-39. Shared expert Q8_0, attention Q8_0, DeltaNet Q8_0, HC up Q8_0. Token embedding Q8_0, output Q8_0; MTP block Q6_K; n-gram table Q5_1",
+   "expert_bits": 5.483,
+   "memory_gb": 25.9,
+   "vram_gb": 25.4,
+   "dense_gb": 2.7,
+   "files": {
+    "Qwen4-35B-A3B-UD-Q5_K_S-00001-of-00002.gguf": [
+     25898205792,
+     "391a4f7bd7ed026dd346092b8f7270d653ac6356c347c3179540bc75be68288f"
+    ],
+    "Qwen4-35B-A3B-UD-Q5_K_S-00002-of-00002.gguf": [
+     15360344256,
+     "936673997e4764f046df6db5b59875c26b2b7cd0dfeb4e369458b02bb9c2f25e"
+    ]
+   },
+   "ngram": "Qwen4-35B-A3B-UD-Q5_K_S-00002-of-00002.gguf",
+   "ngram_type": "Q5_1",
+   "engram": "Qwen4-35B-A3B-engram-Q5_1.gguf_file",
+   "bytes": {
+    "routed_experts": 22078816256,
+    "shared_experts": 134021120,
+    "router": 83886080,
+    "attention": 289689600,
+    "deltanet": 1077680640,
+    "hc": 366411776,
+    "indexer": 26224640,
+    "ple": 42106880,
+    "token_embd": 540344320,
+    "output": 540344320,
+    "mtp_experts": 660602880,
+    "mtp_rest": 47070720,
+    "table": 15360344064,
+    "headers": 11006752
+   }
+  },
+  "UD-Q5_K_M": {
+   "key": "ud-q5_k_m",
+   "folder": "UD-Q5_K_M",
+   "about": "routed experts: gate/up Q5_K; down Q6_K. Shared expert Q8_0, attention Q8_0, DeltaNet Q6_K / Q8_0 / Q8_0 (qkv_gate / ssm_out / beta_alpha), HC up Q8_0. Token embedding Q5_K, output Q8_0; MTP block Q6_K; n-gram table Q5_1",
+   "expert_bits": 5.854,
+   "memory_gb": 27.1,
+   "vram_gb": 26.7,
+   "dense_gb": 2.5,
+   "files": {
+    "Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf": [
+     27017822816,
+     "413a0f1842e227860408ab126e40f484a9651b46710dc0d08f4383e8c5112d6e"
+    ],
+    "Qwen4-35B-A3B-UD-Q5_K_M-00002-of-00002.gguf": [
+     15360344256,
+     "936673997e4764f046df6db5b59875c26b2b7cd0dfeb4e369458b02bb9c2f25e"
+    ]
+   },
+   "ngram": "Qwen4-35B-A3B-UD-Q5_K_M-00002-of-00002.gguf",
+   "ngram_type": "Q5_1",
+   "engram": "Qwen4-35B-A3B-engram-Q5_1.gguf_file",
+   "bytes": {
+    "routed_experts": 23571988480,
+    "shared_experts": 134021120,
+    "router": 83886080,
+    "attention": 289689600,
+    "deltanet": 894835200,
+    "hc": 366411776,
+    "indexer": 26224640,
+    "ple": 42106880,
+    "token_embd": 349634560,
+    "output": 540344320,
+    "mtp_experts": 660602880,
+    "mtp_rest": 47070720,
+    "table": 15360344064,
+    "headers": 11006752
+   }
+  },
+  "UD-Q5_K_XL": {
+   "key": "ud-q5_k_xl",
+   "folder": "UD-Q5_K_XL",
+   "about": "routed experts: gate/up Q5_K 0-31, Q6_K 32-39; down Q6_K. Shared expert Q8_0, attention Q8_0, DeltaNet Q8_0, HC up Q8_0. Token embedding Q6_K, output Q8_0; MTP block Q6_K; n-gram table Q5_1",
+   "expert_bits": 5.996,
+   "memory_gb": 27.9,
+   "vram_gb": 27.5,
+   "dense_gb": 2.7,
+   "files": {
+    "Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf": [
+     27838636640,
+     "763bd7a23d043d632ed6b98554fd29d9dfd9d2e89634c6bb805ddf1a3a4c954a"
+    ],
+    "Qwen4-35B-A3B-UD-Q5_K_XL-00002-of-00002.gguf": [
+     15360344256,
+     "936673997e4764f046df6db5b59875c26b2b7cd0dfeb4e369458b02bb9c2f25e"
+    ]
+   },
+   "ngram": "Qwen4-35B-A3B-UD-Q5_K_XL-00002-of-00002.gguf",
+   "ngram_type": "Q5_1",
+   "engram": "Qwen4-35B-A3B-engram-Q5_1.gguf_file",
+   "bytes": {
+    "routed_experts": 24142413824,
+    "shared_experts": 134021120,
+    "router": 83886080,
+    "attention": 289689600,
+    "deltanet": 1077680640,
+    "hc": 366411776,
+    "indexer": 26224640,
+    "ple": 42106880,
+    "token_embd": 417177600,
+    "output": 540344320,
+    "mtp_experts": 660602880,
+    "mtp_rest": 47070720,
+    "table": 15360344064,
+    "headers": 11006752
+   }
+  },
+  "UD-Q6_K": {
+   "key": "ud-q6_k",
+   "folder": "UD-Q6_K",
+   "about": "routed experts: gate/up Q5_K 0-15, Q6_K 16-39; down Q6_K. Shared expert Q8_0, attention Q8_0, DeltaNet Q8_0, HC up Q8_0. Token embedding Q6_K, output Q8_0; MTP block Q8_0; n-gram table Q8_0",
+   "expert_bits": 6.279,
+   "memory_gb": 29.2,
+   "vram_gb": 28.8,
+   "dense_gb": 2.7,
+   "files": {
+    "Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf": [
+     29186981984,
+     "51a62faf719e54096d462a20aa7cb8061213bc5a875c6ba59697461ad3cf52f4"
+    ],
+    "Qwen4-35B-A3B-UD-Q6_K-00002-of-00002.gguf": [
+     21760487616,
+     "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
+    ]
+   },
+   "ngram": "Qwen4-35B-A3B-UD-Q6_K-00002-of-00002.gguf",
+   "ngram_type": "Q8_0",
+   "engram": "Qwen4-35B-A3B-engram-Q8_0.gguf_file",
+   "bytes": {
+    "routed_experts": 25283264512,
+    "shared_experts": 134021120,
+    "router": 83886080,
+    "attention": 289689600,
+    "deltanet": 1077680640,
+    "hc": 366411776,
+    "indexer": 26224640,
+    "ple": 42106880,
+    "token_embd": 417177600,
+    "output": 540344320,
+    "mtp_experts": 855638016,
+    "mtp_rest": 59530240,
+    "table": 21760487424,
+    "headers": 11006752
+   }
+  },
+  "UD-Q6_K_XL": {
+   "key": "ud-q6_k_xl",
+   "folder": "UD-Q6_K_XL",
+   "about": "routed experts: gate/up Q6_K; down Q6_K. Shared expert Q8_0, attention Q8_0, DeltaNet Q8_0, HC up Q8_0. Token embedding Q8_0, output Q8_0; MTP block Q8_0; n-gram table Q8_0",
+   "expert_bits": 6.562,
+   "memory_gb": 30.5,
+   "vram_gb": 29.9,
+   "dense_gb": 2.7,
+   "files": {
+    "Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf": [
+     30450999392,
+     "078773c03d4bbedf5461189204de507bb064c3b6e4cfab6b5b3a24a6d53e7b8d"
+    ],
+    "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf": [
+     21760487616,
+     "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
+    ]
+   },
+   "ngram": "Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf",
+   "ngram_type": "Q8_0",
+   "engram": "Qwen4-35B-A3B-engram-Q8_0.gguf_file",
+   "bytes": {
+    "routed_experts": 26424115200,
+    "shared_experts": 134021120,
+    "router": 83886080,
+    "attention": 289689600,
+    "deltanet": 1077680640,
+    "hc": 366411776,
+    "indexer": 26224640,
+    "ple": 42106880,
+    "token_embd": 540344320,
+    "output": 540344320,
+    "mtp_experts": 855638016,
+    "mtp_rest": 59530240,
+    "table": 21760487424,
+    "headers": 11006752
+   }
+  },
+  "Q8_0": {
+   "key": "q8_0",
+   "folder": "Q8_0",
+   "about": "every matrix Q8_0 but the indexer projections (BF16), the PLE conv taps F16 and the F32 routers, norms and SSM vectors; the MTP block and the n-gram table Q8_0 too",
+   "expert_bits": 8.5,
+   "memory_gb": 38.3,
+   "vram_gb": 37.7,
+   "dense_gb": 2.7,
+   "files": {
+    "Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf": [
+     38232743776,
+     "f39d36937454185d1b29cd90efba3a00ab83ff99e21dccd63df153948a8909f8"
+    ],
+    "Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf": [
+     21760487616,
+     "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
+    ]
+   },
+   "ngram": "Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf",
+   "ngram_type": "Q8_0",
+   "engram": "Qwen4-35B-A3B-engram-Q8_0.gguf_file",
+   "bytes": {
+    "routed_experts": 34225520640,
+    "shared_experts": 134021120,
+    "router": 83886080,
+    "attention": 289689600,
+    "deltanet": 1077680640,
+    "hc": 366411776,
+    "indexer": 26224640,
+    "ple": 22446080,
+    "token_embd": 540344320,
+    "output": 540344320,
+    "mtp_experts": 855638016,
+    "mtp_rest": 59530240,
+    "table": 21760487424,
+    "headers": 11006496
+   }
+  },
+  "UD-Q8_K_XL": {
+   "key": "ud-q8_k_xl",
+   "folder": "UD-Q8_K_XL",
+   "about": "routed experts: gate/up Q8_0; down Q8_0. Shared expert BF16, attention BF16, DeltaNet BF16 / BF16 / Q8_0 (qkv_gate / ssm_out / beta_alpha), HC up BF16. Token embedding Q8_0, output Q8_0; MTP block BF16; n-gram table Q8_0",
+   "expert_bits": 8.5,
+   "memory_gb": 40.6,
+   "vram_gb": 40.0,
+   "dense_gb": 4.2,
+   "files": {
+    "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf": [
+     40530169952,
+     "fd55f4db710a8b485d1cbc9fdf251e3e66291c23b97c7215cd97f327687fa9c7"
+    ],
+    "Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf": [
+     21760487616,
+     "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
+    ]
+   },
+   "ngram": "Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf",
+   "ngram_type": "Q8_0",
+   "engram": "Qwen4-35B-A3B-engram-Q8_0.gguf_file",
+   "bytes": {
+    "routed_experts": 34225520640,
+    "shared_experts": 251985920,
+    "router": 83886080,
+    "attention": 545280000,
+    "deltanet": 2021399040,
+    "hc": 523698176,
+    "indexer": 26224640,
+    "ple": 42106880,
+    "token_embd": 540344320,
+    "output": 540344320,
+    "mtp_experts": 1610612736,
+    "mtp_rest": 107760640,
+    "table": 21760487424,
+    "headers": 11006752
+   }
+  },
+  "GSQ-RCO-IQ2_S": {
+   "key": "gsq-rco-iq2_s",
+   "by": "ISTA-DASLab",
+   "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+   "revision": "59927ab1c064e8e822557d052bc92023ec7e26c3",
+   "folder": "",
+   "about": "ISTA-DASLab GSQ-RCO (per-tensor allocation): routed experts (IQ2_XXS 33, IQ2_XS 28, IQ3_XXS 2, IQ1_S 6, IQ3_S 30, IQ2_S 15, IQ1_M 6); shared expert Q8_0, attention/DeltaNet mixed IQ4_XS-Q8_0 (attn_k/v and beta_alpha BF16), HC up Q8_0, output_hc BF16, token embedding BF16, output Q5_K; MTP block Q4_K; n-gram table Q8_0 (separate, from Maya's repo)",
+   "expert_bits": 2.503,
+   "memory_gb": 13.4,
+   "vram_gb": 12.4,
+   "dense_gb": 1.9,
+   "files": {
+    "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf": [
+     13386391840,
+     "69d0b85a261668d35177ec19c25cbbc813554febd217c8245ae47c21ed9f03e3"
+    ]
+   },
+   "ngram": null,
+   "ngram_type": "Q8_0",
+   "engram": "Qwen4-35B-A3B-engram-Q8_0.gguf_file",
+   "bytes": {
+    "routed_experts": 10078912512,
+    "shared_experts": 134021120,
+    "router": 83886080,
+    "attention": 189943808,
+    "deltanet": 596400640,
+    "hc": 370343936,
+    "indexer": 26224640,
+    "ple": 42106880,
+    "token_embd": 1017118720,
+    "output": 349634560,
+    "mtp_experts": 452984832,
+    "mtp_rest": 33807360,
+    "table": 0,
+    "headers": 11006752
+   }
+  },
+  "GSQ-RCO-Q2_K_XL": {
+   "key": "gsq-rco-q2_k_xl",
+   "by": "ISTA-DASLab",
+   "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+   "revision": "59927ab1c064e8e822557d052bc92023ec7e26c3",
+   "folder": "",
+   "about": "ISTA-DASLab GSQ-RCO (per-tensor allocation): routed experts (IQ2_XXS 21, IQ2_XS 19, IQ3_XXS 5, IQ1_S 3, IQ3_S 44, IQ2_S 28); shared expert Q8_0, attention/DeltaNet mixed IQ4_XS-Q8_0 (attn_k/v and beta_alpha BF16), HC up Q8_0, output_hc BF16, token embedding BF16, output Q6_K; MTP block Q4_K; n-gram table Q8_0 (separate, from Maya's repo)",
+   "expert_bits": 2.752,
+   "memory_gb": 14.5,
+   "vram_gb": 13.5,
+   "dense_gb": 2.0,
+   "files": {
+    "Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf": [
+     14462927136,
+     "a9664f034322c58aa2f2ccc39e7dc98e4b794ffcb835493eff1580a82b45071d"
+    ]
+   },
+   "ngram": null,
+   "ngram_type": "Q8_0",
+   "engram": "Qwen4-35B-A3B-engram-Q8_0.gguf_file",
+   "bytes": {
+    "routed_experts": 11081351168,
+    "shared_experts": 134021120,
+    "router": 83886080,
+    "attention": 190992384,
+    "deltanet": 601905664,
+    "hc": 370343936,
+    "indexer": 26224640,
+    "ple": 42106880,
+    "token_embd": 1017118720,
+    "output": 417177600,
+    "mtp_experts": 452984832,
+    "mtp_rest": 33807360,
+    "table": 0,
+    "headers": 11006752
+   }
+  },
+  "GSQ-RCO-IQ3_XXS": {
+   "key": "gsq-rco-iq3_xxs",
+   "by": "ISTA-DASLab",
+   "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+   "revision": "59927ab1c064e8e822557d052bc92023ec7e26c3",
+   "folder": "",
+   "about": "ISTA-DASLab GSQ-RCO (per-tensor allocation): routed experts (IQ2_XXS 11, IQ2_XS 9, IQ3_XXS 10, IQ3_S 66, IQ2_S 22, IQ1_M 2); shared expert Q8_0, attention/DeltaNet mixed IQ4_XS-Q8_0 (attn_k/v and beta_alpha BF16), HC up Q8_0, output_hc BF16, token embedding BF16, output Q6_K; MTP block Q4_K; n-gram table Q8_0 (separate, from Maya's repo)",
+   "expert_bits": 3.007,
+   "memory_gb": 15.6,
+   "vram_gb": 14.6,
+   "dense_gb": 2.0,
+   "files": {
+    "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf": [
+     15537914144,
+     "187f5736fdbb6e5a9446ac3b84f3f161a5c031fb29ebd0d413d62b7ed3d5457d"
+    ]
+   },
+   "ngram": null,
+   "ngram_type": "Q8_0",
+   "engram": "Qwen4-35B-A3B-engram-Q8_0.gguf_file",
+   "bytes": {
+    "routed_experts": 12108955648,
+    "shared_experts": 134021120,
+    "router": 83886080,
+    "attention": 195186688,
+    "deltanet": 645093888,
+    "hc": 370343936,
+    "indexer": 26224640,
+    "ple": 42106880,
+    "token_embd": 1017118720,
+    "output": 417177600,
+    "mtp_experts": 452984832,
+    "mtp_rest": 33807360,
+    "table": 0,
+    "headers": 11006752
+   }
+  },
+  "GSQ-RCO-IQ3_S": {
+   "key": "gsq-rco-iq3_s",
+   "by": "ISTA-DASLab",
+   "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+   "revision": "59927ab1c064e8e822557d052bc92023ec7e26c3",
+   "folder": "",
+   "about": "ISTA-DASLab GSQ-RCO (per-tensor allocation): routed experts (IQ2_XXS 4, IQ2_XS 2, IQ3_XXS 16, IQ3_S 91, IQ2_S 5, IQ1_M 2); shared expert Q8_0, attention/DeltaNet mixed IQ4_XS-Q8_0 (attn_k/v and beta_alpha BF16), HC up Q8_0, output_hc BF16, token embedding BF16, output Q6_K; MTP block Q4_K; n-gram table Q8_0 (separate, from Maya's repo)",
+   "expert_bits": 3.258,
+   "memory_gb": 16.7,
+   "vram_gb": 15.6,
+   "dense_gb": 2.1,
+   "files": {
+    "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf": [
+     16613949728,
+     "8f6eca998b30c253110c9916abcdc6d3ce659e771036feed1d918c92e92beb6e"
+    ]
+   },
+   "ngram": null,
+   "ngram_type": "Q8_0",
+   "engram": "Qwen4-35B-A3B-engram-Q8_0.gguf_file",
+   "bytes": {
+    "routed_experts": 13119782912,
+    "shared_experts": 134021120,
+    "router": 83886080,
+    "attention": 216027136,
+    "deltanet": 689461760,
+    "hc": 370343936,
+    "indexer": 26224640,
+    "ple": 42106880,
+    "token_embd": 1017118720,
+    "output": 417177600,
+    "mtp_experts": 452984832,
+    "mtp_rest": 33807360,
+    "table": 0,
+    "headers": 11006752
+   }
+  },
+  "BF16": {
+   "key": "bf16",
+   "folder": "BF16",
+   "about": "every tensor BF16 but the F32 routers, norms and SSM vectors (PLE conv taps BF16 too), the MTP block and the n-gram table included",
+   "expert_bits": 16.0,
+   "memory_gb": 71.9,
+   "vram_gb": 70.9,
+   "dense_gb": 4.8,
+   "files": {
+    "Qwen4-35B-A3B-BF16-00001-of-00003.gguf": [
+     36113704416,
+     "395c2816afa6350a6ad980d892c562912962d59c3057bde68c186536ead23bf1"
+    ],
+    "Qwen4-35B-A3B-BF16-00002-of-00003.gguf": [
+     35736365888,
+     "9a246475f213489e57de82cea4838838f71d82c18dd084ac237107172d21d61f"
+    ],
+    "Qwen4-35B-A3B-BF16-00003-of-00003.gguf": [
+     40960917696,
+     "44bd68cdb9d018921156a0f8616163ca89876c37f61152f8ecb88f6496d11dc9"
+    ]
+   },
+   "ngram": "Qwen4-35B-A3B-BF16-00003-of-00003.gguf",
+   "ngram_type": "BF16",
+   "engram": "Qwen4-35B-A3B-engram-BF16.gguf_file",
+   "bytes": {
+    "routed_experts": 64424509440,
+    "shared_experts": 251985920,
+    "router": 83886080,
+    "attention": 545280000,
+    "deltanet": 2025085440,
+    "hc": 687374336,
+    "indexer": 26224640,
+    "ple": 42106880,
+    "token_embd": 1017118720,
+    "output": 1017118720,
+    "mtp_experts": 1610612736,
+    "mtp_rest": 107760640,
+    "table": 40960917504,
+    "headers": 11006944
+   }
+  }
+ },
+ "mtp": {
+  "_": "An MTP-only draft model, everything Q8_0 but the F32 norms and routers and the BF16 indexer projections (32 tensors: blk.40 with its own token_embd and output, 1.08 GB of the 2.01; general.size_label 256x1.1B, file_type 7, no PLE keys, no table). Optional: every quant already holds its own blk.40 (\"bytes\" mtp_experts + mtp_rest: Q4_K up to UD-Q3_K_XL, Q5_K, Q6_K, Q8_0 or BF16 by size), which maya-qwen4moe drafts with (--drafting auto|mtp). llama.cpp c1ba741d drafts with this file instead when given as the draft model (an MTP-only file loads without the trunk: llama-model.cpp:4248-4266); its -hf does not find it in MTP/. maya-qwen4moe has no option to take it yet (docs/qwen4moe/REAL_FILES.md, gap 2), so the setup does not download it until it has.",
+  "folder": "MTP",
+  "files": {
+   "mtp-Qwen4-35B-A3B-Q8_0.gguf": [
+    2006805984,
+    "397b01d27efe1fc0f3f53bafb33f9d4f065cb1c22d7e4b5d042823e03b571f89"
+   ]
+  },
+  "bytes": {
+   "token_embd": 540344320,
+   "output": 540344320,
+   "mtp_experts": 855638016,
+   "mtp_rest": 59530240,
+   "headers": 10949088
+  }
+ },
+ "engram": {
+  "_": "The n-gram table at four precisions, one GGUF each (per_layer_token_embd.weight [128, 160003584] and the 3 split keys, nothing else; .gguf_file on the Hub so that model scanners skip them). Each is byte for byte the last part of the quants in \"same_as\" except 3 header bytes (offsets 44, 69, 102: split.no, split.count, split.tensors.count, which say 0 / 1 / 882 here and 1 / 2 / 912 in a part; BF16's part 3: 2 / 3 / 912): checked on the headers and on five 1 MiB windows of each pair in \"checked\". A quant runs with any of the four: llama.cpp c1ba741d takes one with --ple FILE (alias --shard: a PLE-only extra shard replaces the model's table, and the quant's own table part may then be missing), or by hand with set_split.py stamping it as the last part (llama.cpp checks that part's split.no and the first part's split.tensors.count only). maya-qwen4moe has no such option yet (REAL_FILES.md, gap 1). \"rel_rmse\": the README's relative RMSE against BF16, not checked here (it needs the table's values).",
+  "folder": "engram",
+  "files": {
+   "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file": [
+    11520258240,
+    "da740466adc6ca45106b7bb1612a6f47be3c0079364be382c299aa001287ba2b"
+   ],
+   "Qwen4-35B-A3B-engram-Q5_1.gguf_file": [
+    15360344256,
+    "00cb6246372f4365b26eeda2fbda9c73f3a4292477e856be90e61aaf5759d0ae"
+   ],
+   "Qwen4-35B-A3B-engram-Q8_0.gguf_file": [
+    21760487616,
+    "0d6fdae2bf06db3dc0275cc307f147b2b4f74d0c1406f22713a6ee45ce4e31ec"
+   ],
+   "Qwen4-35B-A3B-engram-BF16.gguf_file": [
+    40960917696,
+    "a58ad32bc6398722fb79ea3a67f3cce6ac43888cec3842aefd0e10d52016a68f"
+   ]
+  },
+  "types": {
+   "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file": "IQ4_NL",
+   "Qwen4-35B-A3B-engram-Q5_1.gguf_file": "Q5_1",
+   "Qwen4-35B-A3B-engram-Q8_0.gguf_file": "Q8_0",
+   "Qwen4-35B-A3B-engram-BF16.gguf_file": "BF16"
+  },
+  "same_as": {
+   "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file": [
+    "UD-IQ1_S",
+    "UD-IQ1_M",
+    "UD-IQ2_XXS",
+    "UD-IQ2_XS",
+    "UD-IQ2_S",
+    "UD-IQ2_M",
+    "UD-Q2_K_XL",
+    "UD-IQ3_XXS",
+    "UD-IQ3_S",
+    "UD-Q3_K_XL",
+    "UD-IQ4_XS",
+    "UD-IQ4_NL",
+    "UD-Q4_K_S",
+    "UD-Q4_K_M",
+    "UD-Q4_K_XL"
+   ],
+   "Qwen4-35B-A3B-engram-Q5_1.gguf_file": [
+    "UD-Q5_K_S",
+    "UD-Q5_K_M",
+    "UD-Q5_K_XL"
+   ],
+   "Qwen4-35B-A3B-engram-Q8_0.gguf_file": [
+    "UD-Q6_K",
+    "UD-Q6_K_XL",
+    "Q8_0",
+    "UD-Q8_K_XL"
+   ],
+   "Qwen4-35B-A3B-engram-BF16.gguf_file": [
+    "BF16"
+   ]
+  },
+  "parts": {
+   "IQ4_NL": [
+    11520258240,
+    "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+   ],
+   "Q5_1": [
+    15360344256,
+    "936673997e4764f046df6db5b59875c26b2b7cd0dfeb4e369458b02bb9c2f25e"
+   ],
+   "Q8_0": [
+    21760487616,
+    "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
+   ],
+   "BF16": [
+    40960917696,
+    "44bd68cdb9d018921156a0f8616163ca89876c37f61152f8ecb88f6496d11dc9"
+   ]
+  },
+  "differs_at": [
+   44,
+   69,
+   102
+  ],
+  "checked": {
+   "Qwen4-35B-A3B-engram-IQ4_NL.gguf_file": [
+    "UD-IQ1_S/Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf",
+    "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"
+   ],
+   "Qwen4-35B-A3B-engram-Q5_1.gguf_file": [
+    "UD-Q5_K_S/Qwen4-35B-A3B-UD-Q5_K_S-00002-of-00002.gguf"
+   ],
+   "Qwen4-35B-A3B-engram-Q8_0.gguf_file": [
+    "Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf",
+    "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf"
+   ],
+   "Qwen4-35B-A3B-engram-BF16.gguf_file": [
+    "BF16/Qwen4-35B-A3B-BF16-00003-of-00003.gguf"
+   ]
+  },
+  "rel_rmse": {
+   "BF16": 0,
+   "Q8_0": 0.0053,
+   "Q5_1": 0.0377,
+   "IQ4_NL": 0.0758
+  },
+  "readme": "engram/README.md"
+ },
+ "vision": {
+  "_": "The picture tower (clip, projector qwen3vl_merger: 27 blocks of 1152, patch 16, merge 2, image 768, projection 2048, no deepstack layers; 334 tensors), three precisions in the repo's top folder. Default mmproj-BF16.gguf: the checkpoint is BF16 (the F32 file's values all have their low 16 bits zero and equal the BF16 file's, on 8 tensors x 524288 values), so BF16 is lossless at about half F32's size, and it is the file llama.cpp's -hf picks (download.cpp: BF16 and F16 tie at 16 bits, the first listed wins). F16 rounds 0.03-0.13% of the values (those under F16's normal range) - the alternative where a backend has no BF16; F32 is the same values as BF16 at twice the size. On a GPU without BF16 arithmetic (V100, sm_70) the tower widens BF16 to F32, which is exact.",
+  "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+  "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+  "folder": "",
+  "default": "mmproj-BF16.gguf",
+  "files": {
+   "mmproj-BF16.gguf": [
+    902822144,
+    "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"
+   ],
+   "mmproj-F16.gguf": [
+    899283200,
+    "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6"
+   ],
+   "mmproj-F32.gguf": [
+    1786304768,
+    "15a5c0d161a770948e7abfc0388d77f9af93bb7b66b9507bbdc7fed592befd4a"
+   ]
+  }
+ },
+ "side": {
+  "_": "Where the side files come from: Project Maya's own public copy of them, peasantsmith/Qwen4-35B-A3B-Maya-GGUF at the revision below - the engram tables (one per type), the MTP file and the two vision files, byte for byte the files unsloth/Qwen4-35B-A3B-GGUF holds (unchanged copies: the same path, size and sha256, so each file's record in \"files\" says both sources, its repo and revision being \"repo\" and \"revision\" above). The setup downloads these from here and the weights from unsloth: the table as a file of its own, which the engine reads with --ple in place of the quant's last part (that part is then not downloaded; a quant already installed with its part keeps it, nothing is downloaded again), the MTP file with --mtp and the vision file with --mmproj. Two files of the sections below are only unsloth's and stay there: the BF16 engram table (40.96 GB) and mmproj-F32.gguf (the values mmproj-BF16.gguf holds, at twice the size).",
+  "repo": "peasantsmith/Qwen4-35B-A3B-Maya-GGUF",
+  "revision": "19701451adf39f4bdb364b020d4141dd9adc4d33",
+  "files": {
+   "engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file": [
+    11520258240,
+    "da740466adc6ca45106b7bb1612a6f47be3c0079364be382c299aa001287ba2b"
+   ],
+   "engram/Qwen4-35B-A3B-engram-Q5_1.gguf_file": [
+    15360344256,
+    "00cb6246372f4365b26eeda2fbda9c73f3a4292477e856be90e61aaf5759d0ae"
+   ],
+   "engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file": [
+    21760487616,
+    "0d6fdae2bf06db3dc0275cc307f147b2b4f74d0c1406f22713a6ee45ce4e31ec"
+   ],
+   "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf": [
+    2006805984,
+    "397b01d27efe1fc0f3f53bafb33f9d4f065cb1c22d7e4b5d042823e03b571f89"
+   ],
+   "mmproj-BF16.gguf": [
+    902822144,
+    "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"
+   ],
+   "mmproj-F16.gguf": [
+    899283200,
+    "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6"
+   ]
+  }
+ },
+ "cache": {
+  "_": "Cache per sequence in llama.cpp c1ba741d's own sizes (a no-alloc load of UD-IQ1_S with llama_get_memory_breakdown; every quant has the same shapes). \"per_token\": the 10 QSA layers (3, 7, ..., 39) - K and V of 2 heads x 256 and the indexer row of 128 raw + 128 pooled key values, in the KV type. \"per_token_mtp\": blk.40's own context (llama.cpp's MTP draft context, type -ctkd/-ctvd, default F16). \"fixed\": the 30 DeltaNet layers' F32 conv and state rows and the PLE conv history; \"fixed_rollback\": the same with MTP drafting's rollback (n_rs_seq 3, replay). \"rotation_per_layer\": a quantized cache's F32 Hadamard matrices, per QSA layer (K 256x256, V 64x64, indexer K 256x256). \"work\": the measured compute buffers at ubatch 512 on the CPU backend [trunk, MTP context] (mostly the 512 x 248320 F32 logits). The contexts are padded to 256. Citations in QUANTS.md.",
+  "per_token": {
+   "f16": 25600,
+   "q8_0": 13600
+  },
+  "per_token_mtp": {
+   "f16": 2560,
+   "q8_0": 1360
+  },
+  "fixed": 66158592,
+  "fixed_rollback": 73201664,
+  "rotation_per_layer": {
+   "f16": 0,
+   "q8_0": 540672
+  },
+  "work": {
+   "32768": {
+    "f16": [
+     562877760,
+     546832416
+    ],
+    "q8_0": [
+     562877760,
+     546832416
+    ]
+   },
+   "131072": {
+    "f16": [
+     574707008,
+     567279648
+    ],
+    "q8_0": [
+     574707008,
+     567279648
+    ]
+   },
+   "262144": {
+    "f16": [
+     612848960,
+     588251168
+    ],
+    "q8_0": [
+     612848960,
+     588251168
+    ]
+   },
+   "1048576": {
+    "f16": [
+     2115884352,
+     2065710368
+    ],
+    "q8_0": [
+     2120078656,
+     2074098976
+    ]
+   }
+  }
+ },
+ "others": {
+  "_": "Not needed to run: unsloth's importance matrix (the calibration the UD quants were made with). The repo's texts (LICENSE, README.md, engram/README.md, engram/set_split.py, .gitattributes) are not LFS files and have no sha256 in the listing.",
+  "files": {
+   "imatrix_unsloth.gguf_file": [
+    389173984,
+    "47db5944ed3727c94f750061785bdb5949f34e77e8e5ecc715f313d9e5e96694"
+   ]
+  }
+ },
+ "mtp_drafter": {
+  "_": "Default Q8_0 MTP drafter for Project Maya v1.2.6+: updated weights from Qwen/Qwen4-35B-A3B (commit e45bb9529f2e6c3f4c2c91984926a3e1619f296d, via unsloth/Qwen4-35B-A3B-GGUF commit 400b9113d44de8dfb8541a690aebbeaf8f597d3b MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf), stored in Maya's own repo next to the original file (MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf stays in place so released versions pinned to 19701451adf39f4bdb364b020d4141dd9adc4d33 keep working).",
+  "repo": "peasantsmith/Qwen4-35B-A3B-Maya-GGUF",
+  "revision": "0297d65f17075c2cffae431aecc988bc05bd722c",
+  "folder": "MTP",
+  "source_repo": "unsloth/Qwen4-35B-A3B-GGUF",
+  "source_revision": "400b9113d44de8dfb8541a690aebbeaf8f597d3b",
+  "source_path": "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf",
+  "files": {
+   "mtp-Qwen4-35B-A3B-20261207-Q8_0.gguf": [
+    2006805984,
+    "09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6"
+   ]
+  }
+ },
+ "ablate": {
+  "_": "Refusal ablation: the model's direction file (a control vector, tools/ablate_fit.py: fitted on UD-Q4_K_XL at layer 26, scale 1.75, thinking off and on pooled) from Maya's own repo, folder refusal-directions/. Pinned by revision and sha256 (maya.ablate_pin) once the revision is filled in; with a PLACEHOLDER revision the setup reads the repo's main and checks the file's shape.",
+  "repo": "peasantsmith/Qwen4-35B-A3B-Maya-GGUF",
+  "revision": "4e183f9753879ca1df81ca95f1f9610ab6989be5",
+  "folder": "refusal-directions",
+  "files": {
+   "Qwen4-35B-A3B-refusal-direction.gguf": [
+    8640,
+    "28156156464ab26aa6f9227dbba90ee750f6ed7b81a040d0a89894deb388d1de"
+   ]
+  }
+ },
+ "_total": "60 files, 1052165497568 bytes (1052.17 GB) at the pinned revisions"
+}
