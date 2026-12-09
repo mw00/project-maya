@@ -306,7 +306,7 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
         s.kv_ram = need.n_ctx >= 65536 && need.kv > 0 && room_kv < w_all &&
                    need.kv <= pin_left(need.fixed + std::min(sub0(s.usable, need.fixed), w_all)) / 2 &&
                    q4_kv_to_ram(need.kv, w_all - room_kv, s.usable < need.fixed + need.kv + w_fixed, need.n_seq, k_used,
-                                m.hp().n_expert);
+                                m.hp().n_expert, need.t_cap, need.chunk_reads);
     }
     const uint64_t dev_other = need.fixed + (s.kv_ram ? 0 : need.kv);
     if (s.usable < dev_other + w_fixed) {
@@ -438,7 +438,7 @@ q4_mem_split_multi q4_mem_plan_multi(const q4::model & m, q4w_options wo, const 
                                     nd.kv <= pleft / 2 &&
                                     q4_kv_to_ram(nd.kv, w_total[(size_t) d] - room_kv,
                                                  s.usable[(size_t) d] < nd.fixed + nd.kv + w_fixed[(size_t) d], nd.n_seq,
-                                                 k_used, m.hp().n_expert);
+                                                 k_used, m.hp().n_expert, nd.t_cap, nd.chunk_reads);
         }
         if (s.kv_ram[(size_t) d]) {
             pin_kv_used += nd.kv;

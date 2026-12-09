@@ -58,18 +58,28 @@ struct q4_mem_need {
     int64_t  n_ctx = 0;
     int64_t  t_cap = 0;  // inputs of one step (the drive ring holds at most t_cap * k experts of a layer; 0: no bound)
     int64_t  n_seq = 1;  // sequences the KV pages are for (a token reads the pages of its own sequence only)
+    bool     chunk_reads = false;  // a prompt chunk reads a RAM-held expert once (the batched path through tables)
 };
 
 // Whether a device's KV pages go to RAM when VRAM cannot hold them and every weight (from a 64K context; below it
 // they stay in VRAM, as before). The whole KV cache used to go as soon as one expert did not fit. Now it goes only
 // when it must (the weights that have to be on the device do not fit beside it), or when the plan says the experts
-// it would bring back cost more bus traffic a token than the pages would:
-//   experts: a token picks k of a layer's n_expert experts in every layer, so of the bytes `back` that return to VRAM
-//            it would have read back * k / n_expert through the bus (use spread evenly: the most it can be, since
-//            experts are placed by use and the ones left outside are the least used);
-//   pages:   a token reads the pages of its own sequence: kv / n_seq at the full context.
+// it would bring back cost more bus traffic than the pages would, for a token of a prompt chunk of t_chunk inputs:
+//   pages:   a chunk reads the pages of its own sequence once: (kv / n_seq) / t_chunk a token at the full context;
+//   experts: of the bytes `back` that return to VRAM,
+//            - read once a chunk when the forward takes experts through their tables on the batched prompt path
+//              (`chunk_reads`; q4_dev_forward_tables_batched): back / t_chunk a token;
+//            - read once a pick on the per-slot path: a token picks k of a layer's n_expert experts in every layer,
+//              so back * k / n_expert a token (use spread evenly: the most it can be, experts being placed by use).
 // `shortfall`: the weight bytes that do not fit beside the pages; `must`: the pages cannot stay whatever is moved.
-inline bool q4_kv_to_ram(uint64_t kv, uint64_t shortfall, bool must, int64_t n_seq, uint32_t k_used, uint32_t n_expert) {
+// The pages' figure is the least they can cost (measured, they are read more often than once a chunk), so "the
+// experts cost less than the pages" holds with room to spare where the rule says so. Measured with 24 GB of each
+// of two cards, 16 sequences of 131K, a 29.5K-token prompt: FITQ (chunk reads) 42.5 s with the pages in RAM against
+// 15.9 s with 384 experts there instead; UD-Q4_K_XL (per pick) 53 s with the pages in RAM against 397 s with 2,427
+// experts there instead. On the per-pick path the rule therefore moves the pages as it always did in the cases
+// measured; it changes with the forward (q4_dev_forward_tables_batched), not with a model name.
+inline bool q4_kv_to_ram(uint64_t kv, uint64_t shortfall, bool must, int64_t n_seq, uint32_t k_used, uint32_t n_expert,
+                         int64_t t_chunk, bool chunk_reads) {
     if (kv == 0) {
         return false;
     }
@@ -79,9 +89,10 @@ inline bool q4_kv_to_ram(uint64_t kv, uint64_t shortfall, bool must, int64_t n_s
     if (shortfall == 0 || n_expert == 0) {
         return false;
     }
+    const long double t     = (long double) (t_chunk > 0 ? t_chunk : 1);
     const long double back  = (long double) (shortfall < kv ? shortfall : kv);
-    const long double exp_t = back * (long double) k_used / (long double) n_expert;
-    const long double kv_t  = (long double) kv / (long double) (n_seq > 0 ? n_seq : 1);
+    const long double exp_t = chunk_reads ? back / t : back * (long double) k_used / (long double) n_expert;
+    const long double kv_t  = (long double) kv / (long double) (n_seq > 0 ? n_seq : 1) / t;
     return exp_t > kv_t;
 }
 

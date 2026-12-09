@@ -248,6 +248,11 @@ float * q4_dev_forward_res(q4_fwd & f);
 // (no prompt-sized step). The backend counts it in the plan (dev_need, dev_base_fixed) and hands it to reserve_tc.
 q4_tc_budget q4_dev_tc_budget(const q4::model & m, int32_t T_cap, int64_t n_ctx, bool is_head, bool has_mtp);
 
+// Whether a prompt chunk takes this model's routed experts through their tables on the batched path (moe(): one
+// read of a RAM-held expert a chunk), or falls to the per-slot path when a table is in the way (one read a pick).
+// Today: FITQ experts yes, GGUF experts no. The memory plan weighs experts in RAM by it (q4_kv_to_ram).
+bool q4_dev_forward_tables_batched(const q4::model & m);
+
 // The int32 values of q4_fwd::dev_i32 for a step of up to T_cap inputs.
 int64_t q4_dev_forward_ints(const q4::model & m, int32_t T_cap, int64_t n_ctx);
 

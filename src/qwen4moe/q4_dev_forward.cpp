@@ -1195,6 +1195,10 @@ int64_t q4_dev_forward_ints(const q4::model & m, int32_t T_cap, int64_t n_ctx) {
            q4_dev_forward_sel_chunk_ints(m, T_cap);
 }
 
+bool q4_dev_forward_tables_batched(const q4::model & m) {
+    return m.file().is_fitq();  // (moe(): `e.down.type == q4::T_FITQ && e.down.experts != nullptr` keeps the batched path)
+}
+
 q4_tc_budget q4_dev_tc_budget(const q4::model & m, int32_t T_cap, int64_t n_ctx, bool is_head, bool has_mtp) {
     q4_tc_budget b;
     if (T_cap <= 8) {

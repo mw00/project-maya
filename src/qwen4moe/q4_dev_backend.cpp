@@ -1718,6 +1718,7 @@ class dev_backend final : public q4::backend {
         n.kv    = kv_bytes;
         n.t_cap = Tc_;
         n.n_seq = std::max<int32_t>(1, n_s_);
+        n.chunk_reads = prefill_ != 0 && !opt_.repeatable && q4_dev_forward_tables_batched(m_);
         const uint64_t win_bytes = win_cap_ >= 2 ? pt.sl.slot_bytes * (uint64_t) (win_cap_ - 1) : 0;
         n.fixed = rec_bytes * (uint64_t) pipe_slots_ + pt.sl.slot_bytes * (uint64_t) n_s_ + win_bytes +
                   (pt.has_attn ? 4 * (uint64_t) n_s_ * (uint64_t) max_pg_ : 0) +

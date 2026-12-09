@@ -229,14 +229,23 @@ void test_kv_place() {
     for (uint64_t x : q4w_make_plan(*m, wo).dev_bytes) {
         w += x;
     }
-    // the rule by itself: bytes of pages, bytes that do not fit, must, sequences, experts picked of how many
-    CHECK(!q4_kv_to_ram(0, 100, true, 1, 8, 256), "no pages: nothing to move");
-    CHECK(q4_kv_to_ram(1000, 0, true, 1, 8, 256), "the pages must go");
-    CHECK(!q4_kv_to_ram(1000, 0, false, 1, 8, 256), "everything fits");
-    CHECK(!q4_kv_to_ram(1000, 10, false, 1, 8, 256), "a few experts short, one sequence: the experts go");
-    CHECK(!q4_kv_to_ram(1000, 1000, false, 16, 8, 256), "16 sequences: 1000 * 8 / 256 = 31 against 1000 / 16 = 62");
-    CHECK(q4_kv_to_ram(1000, 1000, false, 64, 8, 256), "64 sequences: 31 against 15: the pages go");
-    CHECK(!q4_kv_to_ram(1000, 100, false, 64, 8, 256), "64 sequences, a small shortfall: 3 against 15");
+    // the rule by itself: bytes of pages, bytes that do not fit, must, sequences, experts picked of how many, the
+    // chunk, whether a chunk reads a RAM-held expert once
+    CHECK(!q4_kv_to_ram(0, 100, true, 1, 8, 256, 1, false), "no pages: nothing to move");
+    CHECK(q4_kv_to_ram(1000, 0, true, 1, 8, 256, 1, false), "the pages must go");
+    CHECK(!q4_kv_to_ram(1000, 0, false, 1, 8, 256, 1, false), "everything fits");
+    // experts read once a pick (the per-slot path), tokens one by one
+    CHECK(!q4_kv_to_ram(1000, 10, false, 1, 8, 256, 1, false), "a few experts short, one sequence: the experts go");
+    CHECK(!q4_kv_to_ram(1000, 1000, false, 16, 8, 256, 1, false), "16 sequences: 1000 * 8 / 256 = 31 against 62");
+    CHECK(q4_kv_to_ram(1000, 1000, false, 64, 8, 256, 1, false), "64 sequences: 31 against 15: the pages go");
+    // ... in prompt chunks: the pages are read once a chunk, the experts still once a pick: the pages go
+    CHECK(!q4_kv_to_ram(1000, 10, false, 1, 8, 256, 2048, false), "per pick, chunk 2048, ten bytes short: 0.3 against 0.5");
+    CHECK(q4_kv_to_ram(1000, 100, false, 1, 8, 256, 2048, false), "... a hundred short: 3.1 against 0.5: the pages go");
+    CHECK(q4_kv_to_ram(11220, 4976, false, 16, 8, 256, 2048, false), "two 24 GB cards, GGUF: the pages go");
+    // experts read once a chunk too (the batched path through tables): the bytes that return against one sequence
+    CHECK(!q4_kv_to_ram(11220, 610, false, 16, 8, 256, 2048, true), "two 24 GB cards, FITQ: 610 against 701, they stay");
+    CHECK(q4_kv_to_ram(11220, 2000, false, 16, 8, 256, 2048, true), "... a larger shortfall: 2000 against 701");
+    CHECK(!q4_kv_to_ram(1000, 900, false, 1, 8, 256, 2048, true), "one sequence: never more than its own pages");
     q4_dev_info di;  // discrete
     q4_mem_need need;
     need.fixed  = 1 << 20;
