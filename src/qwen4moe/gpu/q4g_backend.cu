@@ -1587,6 +1587,14 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         }
         return false;
     }
+    bool gdn_conv_prep(const q4_launch & l, const q4a_gdn & g) override {
+        if (tls().prompt_fast && gdnfast_ && q4g_gdn_conv_prep_pf_supported(g)) {
+            pf_span pf(*this, l, PF_GDN, true);
+            q4g_gdn_conv_prep_pf(st(l), g);
+            return true;
+        }
+        return false;
+    }
     bool moe_pf_up(const q4_launch & l, const q4a_moe & e) override {
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
         if (q4a_moe_merged(e) && e.gate_up.type == q4::T_FITQ) {
@@ -1957,6 +1965,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     void gdn_wy(const q4_launch & l, const q4a_gdn & a) override { q4g_gdn_wy(st(l), a); }
     void gdn_out(const q4_launch & l, const q4a_gdn & a) override {
         pf_span pf(*this, l, PF_GDN, a.seq.T_cap > 8);
+        if (tls().prompt_fast && gdnfast_ && q4g_gdn_out_pf_supported(a)) {
+            q4g_gdn_out_pf(st(l), a);
+            return;
+        }
         q4g_gdn_out(st(l), a);
     }
     void decode_rows(const q4_launch & l, const q4a_mm & a) override { q4g_decode_rows(st(l), a); }

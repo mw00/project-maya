@@ -492,8 +492,10 @@ struct runner {
         g.wy        = nullptr;
         g.wy_floats = 0;
         if (!q4_dev_gdn_step_t1(*f.ops, f.L, g)) {
-            f.ops->gdn_conv(f.L, g);
-            f.ops->gdn_prep(f.L, g);
+            if (!q4_dev_gdn_conv_prep(*f.ops, f.L, g)) {
+                f.ops->gdn_conv(f.L, g);
+                f.ops->gdn_prep(f.L, g);
+            }
             f.ops->gdn_scan(f.L, g);
             f.ops->gdn_out(f.L, g);
         }

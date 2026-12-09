@@ -32,7 +32,262 @@ Q4_DEV float q4g_fast_softplus(float x) { return q4x_softplus(x); }
 Q4_DEV float q4g_fast_expf(float x) { return q4x_expf(x); }
 #endif
 
-constexpr int q4k_gdn_fast_nt = 256;
+constexpr int q4k_gdn_fast_nt       = 256;
+constexpr int q4k_gdn_pf_conv_tt    = 16;
+constexpr int q4k_gdn_pf_out_tt     = 4;
+
+// Fused prefill conv1d + silu + in-register L2 norm + beta/g (fast mode only, S = 128, dc <= 8, x_raw == nullptr).
+// 1 warp (32 lanes x 4 contiguous channels via float4) per 128-channel head, 8 heads per 256-thread work-group,
+// q4k_gdn_pf_conv_tt = 16 tokens per work-group. Zero shared memory and zero barriers when Q4_WARP >= 32.
+template <int NT>
+Q4_DEV void q4k_gdn_conv_prep_pf(const q4_item & it, unsigned char * lds, const q4a_gdn & a) {
+    static_assert(NT == 256, "q4k_gdn_conv_prep_pf: NT is 256");
+    static_assert(q4k_gdn_pf_conv_tt >= Q4K_GDN_DC_MAX, "q4k_gdn_conv_prep_pf: only tile 0 reads conv state");
+    const q4_step & st_rec = *a.seq.step;
+    const int       T      = st_rec.T;
+    const int       t0     = it.by() * q4k_gdn_pf_conv_tt;
+    if (t0 >= T) {
+        return;
+    }
+    const int  t1       = q4_min(T, t0 + q4k_gdn_pf_conv_tt);
+    const int  tid      = it.tid();
+    const int  bx       = it.bx();
+    const int  head_loc = tid >> 5;
+    const int  lane32   = tid & 31;
+    const int  head     = bx * 8 + head_loc;
+    const int  n_qk     = 2 * a.Hk;
+    const int  n_heads  = n_qk + a.Hv;
+    const bool active   = head < n_heads;
+    const bool is_qk    = head < n_qk;
+    const int  cd       = q4a_gdn_cd(a);
+    const int  dc       = a.dc;
+    const int  k1       = dc - 1;
+    const int  c0       = active ? (head * 128 + lane32 * 4) : 0;
+
+    if (bx == 0) {
+        for (int t = t0; t < t1; ++t) {
+            for (int hb = tid; hb < a.Hv; hb += NT) {
+                const float bl = a.b[(size_t) t * (size_t) a.ld_b + (size_t) hb];
+                const float al = a.al[(size_t) t * (size_t) a.ld_al + (size_t) hb];
+                a.beta[(size_t) t * (size_t) a.Hv + (size_t) hb] = q4g_fast_sigmoid(bl);
+                a.g[(size_t) t * (size_t) a.Hv + (size_t) hb]    = q4g_fast_softplus(al + a.dt[hb]) * a.a[hb];
+            }
+        }
+    }
+
+    const size_t  ld      = (size_t) a.ld_qkv;
+    const bool    qkv_a16 = (((uintptr_t) a.qkv & 15u) == 0u) && ((a.ld_qkv & 3) == 0);
+    const bool    x_a16   = (((uintptr_t) a.x & 15u) == 0u) && ((cd & 3) == 0);
+    float *       st_base = (active && k1 > 0) ? (q4a_gdn_conv_state(a, st_rec.slot) + (size_t) c0 * (size_t) k1) : nullptr;
+    const float * w_base  = active ? (a.conv_w + (size_t) c0 * (size_t) dc) : nullptr;
+
+    float wr[4][Q4K_GDN_DC_MAX];
+    float win[4][Q4K_GDN_DC_MAX];
+    float w0[4][Q4K_GDN_DC_MAX];
+    Q4_UNROLL
+    for (int k = 0; k < 4; ++k) {
+        Q4_UNROLL
+        for (int i = 0; i < Q4K_GDN_DC_MAX; ++i) {
+            wr[k][i]  = (active && i < dc) ? w_base[(size_t) k * (size_t) dc + (size_t) i] : 0.0f;
+            win[k][i] = 0.0f;
+            w0[k][i]  = 0.0f;
+        }
+    }
+    if (active && k1 > 0) {
+        Q4_UNROLL
+        for (int i = 0; i < Q4K_GDN_DC_MAX; ++i) {
+            if (i < k1) {
+                const int idx = t0 - k1 + i;
+                if (idx < 0) {
+                    const int slot_i = idx + k1;
+                    Q4_UNROLL
+                    for (int k = 0; k < 4; ++k) {
+                        const float v = st_base[(size_t) k * (size_t) k1 + (size_t) slot_i];
+                        win[k][i]     = v;
+                        w0[k][i]      = v;
+                    }
+                } else {
+                    float v0, v1, v2, v3;
+                    q4h_ld4_v2(a.qkv + (size_t) idx * ld + (size_t) c0, qkv_a16, v0, v1, v2, v3);
+                    win[0][i] = v0; w0[0][i] = v0;
+                    win[1][i] = v1; w0[1][i] = v1;
+                    win[2][i] = v2; w0[2][i] = v2;
+                    win[3][i] = v3; w0[3][i] = v3;
+                }
+            }
+        }
+    }
+
+    const float inv_sqrt_s = 1.0f / q4_sqrtf(128.0f);
+    const float eps_s      = a.eps / 128.0f;
+
+    for (int t = t0; t < t1; ++t) {
+        float val0 = 0.0f, val1 = 0.0f, val2 = 0.0f, val3 = 0.0f;
+        if (active) {
+            float xv[4];
+            q4h_ld4_v2(a.qkv + (size_t) t * ld + (size_t) c0, qkv_a16, xv[0], xv[1], xv[2], xv[3]);
+            float outv[4];
+            Q4_UNROLL
+            for (int k = 0; k < 4; ++k) {
+                float sum = 0.0f;
+                Q4_UNROLL
+                for (int i = 0; i < Q4K_GDN_DC_MAX; ++i) {
+                    if (i < k1) {
+                        sum = sum + win[k][i] * wr[k][i];
+                    } else if (i == k1) {
+                        sum = sum + xv[k] * wr[k][i];
+                    }
+                }
+                outv[k] = q4g_fast_silu(sum);
+                Q4_UNROLL
+                for (int i = 0; i + 1 < Q4K_GDN_DC_MAX; ++i) {
+                    if (i < k1) {
+                        win[k][i] = (i + 1 < k1) ? win[k][i + 1] : xv[k];
+                    }
+                }
+            }
+            val0 = outv[0];
+            val1 = outv[1];
+            val2 = outv[2];
+            val3 = outv[3];
+        }
+
+        if constexpr (Q4_WARP >= 32) {
+            (void) lds;
+            if (is_qk) {
+                float ss = val0 * val0 + val1 * val1 + val2 * val2 + val3 * val3;
+                ss       = ss + q4_shfl_xor(it, ss, 16);
+                ss       = ss + q4_shfl_xor(it, ss, 8);
+                ss       = ss + q4_shfl_xor(it, ss, 4);
+                ss       = ss + q4_shfl_xor(it, ss, 2);
+                ss       = ss + q4_shfl_xor(it, ss, 1);
+                const float sc = (1.0f / q4_sqrtf(ss * (1.0f / 128.0f) + eps_s)) * inv_sqrt_s;
+                val0           = val0 * sc;
+                val1           = val1 * sc;
+                val2           = val2 * sc;
+                val3           = val3 * sc;
+            }
+        } else {
+            float *     red = (float *) lds;
+            const float s16 = q4_sum16(it, val0 * val0 + val1 * val1 + val2 * val2 + val3 * val3);
+            if (q4_lane16(it) == 0) {
+                red[q4_group16(it)] = s16;
+            }
+            q4_sync(it);
+            if (is_qk) {
+                const float ss = red[head_loc * 2] + red[head_loc * 2 + 1];
+                const float sc = (1.0f / q4_sqrtf(ss * (1.0f / 128.0f) + eps_s)) * inv_sqrt_s;
+                val0           = val0 * sc;
+                val1           = val1 * sc;
+                val2           = val2 * sc;
+                val3           = val3 * sc;
+            }
+            if (t + 1 < t1) {
+                q4_sync(it);
+            }
+        }
+
+        if (active) {
+            q4h_st4_v2(a.x + (size_t) t * (size_t) cd + (size_t) c0, x_a16, val0, val1, val2, val3);
+        }
+    }
+
+    if (t0 == 0 && active && k1 > 0) {
+        Q4_UNROLL
+        for (int j = 0; j < Q4K_GDN_DC_MAX; ++j) {
+            if (j < k1) {
+                const int idx = T - k1 + j;
+                if (idx >= 0) {
+                    float v0, v1, v2, v3;
+                    q4h_ld4_v2(a.qkv + (size_t) idx * ld + (size_t) c0, qkv_a16, v0, v1, v2, v3);
+                    st_base[0u * (size_t) k1 + (size_t) j] = v0;
+                    st_base[1u * (size_t) k1 + (size_t) j] = v1;
+                    st_base[2u * (size_t) k1 + (size_t) j] = v2;
+                    st_base[3u * (size_t) k1 + (size_t) j] = v3;
+                } else {
+                    const int slot_i = idx + k1;
+                    Q4_UNROLL
+                    for (int k = 0; k < 4; ++k) {
+                        float v = 0.0f;
+                        Q4_UNROLL
+                        for (int i = 0; i < Q4K_GDN_DC_MAX; ++i) {
+                            v = (i == slot_i) ? w0[k][i] : v;
+                        }
+                        st_base[(size_t) k * (size_t) k1 + (size_t) j] = v;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Fast coalesced float4 gated RMSNorm for GDN prefill (S = 128): 1 warp per value head, 8 heads per 256-thread block,
+// q4k_gdn_pf_out_tt = 4 tokens per work-group (loads norm_w once into registers). Zero LDS / barriers for Q4_WARP >= 32.
+template <int NT>
+Q4_DEV void q4k_gdn_out_pf(const q4_item & it, unsigned char * lds, const q4a_gdn & a) {
+    static_assert(NT == 256, "q4k_gdn_out_pf: NT is 256");
+    const int T  = a.seq.step->T;
+    const int t0 = it.by() * q4k_gdn_pf_out_tt;
+    if (t0 >= T) {
+        return;
+    }
+    const int  t1       = q4_min(T, t0 + q4k_gdn_pf_out_tt);
+    const int  tid      = it.tid();
+    const int  head_loc = tid >> 5;
+    const int  lane32   = tid & 31;
+    const int  h        = it.bx() * 8 + head_loc;
+    const bool on       = h < a.Hv;
+    const int  e0       = lane32 * 4;
+    const int  vd       = q4a_gdn_vd(a);
+
+    const bool nw_a16 = ((uintptr_t) a.norm_w & 15u) == 0u;
+    const bool o_a16  = (((uintptr_t) a.o & 15u) == 0u) && ((vd & 3) == 0);
+    const bool z_a16  = (((uintptr_t) a.z & 15u) == 0u) && ((a.ld_z & 3) == 0);
+    const bool y_a16  = (((uintptr_t) a.y & 15u) == 0u) && ((a.ld_y & 3) == 0);
+
+    float nw0 = 0.0f, nw1 = 0.0f, nw2 = 0.0f, nw3 = 0.0f;
+    if (on) {
+        q4h_ld4_v2(a.norm_w + e0, nw_a16, nw0, nw1, nw2, nw3);
+    }
+
+    for (int t = t0; t < t1; ++t) {
+        float x0 = 0.0f, x1 = 0.0f, x2 = 0.0f, x3 = 0.0f;
+        if (on) {
+            q4h_ld4_v2(a.o + (size_t) t * (size_t) vd + (size_t) h * 128u + (size_t) e0, o_a16, x0, x1, x2, x3);
+        }
+        float ss;
+        if constexpr (Q4_WARP >= 32) {
+            (void) lds;
+            ss = x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3;
+            ss = ss + q4_shfl_xor(it, ss, 16);
+            ss = ss + q4_shfl_xor(it, ss, 8);
+            ss = ss + q4_shfl_xor(it, ss, 4);
+            ss = ss + q4_shfl_xor(it, ss, 2);
+            ss = ss + q4_shfl_xor(it, ss, 1);
+        } else {
+            float *     red = (float *) lds;
+            const float s16 = q4_sum16(it, x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3);
+            if (q4_lane16(it) == 0) {
+                red[q4_group16(it)] = s16;
+            }
+            q4_sync(it);
+            ss = red[head_loc * 2] + red[head_loc * 2 + 1];
+            if (t + 1 < t1) {
+                q4_sync(it);
+            }
+        }
+        if (on) {
+            const float sc = 1.0f / q4_sqrtf(ss * (1.0f / 128.0f) + a.eps);
+            float       z0, z1, z2, z3;
+            q4h_ld4_v2(a.z + (size_t) t * (size_t) a.ld_z + (size_t) h * 128u + (size_t) e0, z_a16, z0, z1, z2, z3);
+            const float y0 = ((x0 * sc) * nw0) * q4g_fast_sigmoid(z0);
+            const float y1 = ((x1 * sc) * nw1) * q4g_fast_sigmoid(z1);
+            const float y2 = ((x2 * sc) * nw2) * q4g_fast_sigmoid(z2);
+            const float y3 = ((x3 * sc) * nw3) * q4g_fast_sigmoid(z3);
+            q4h_st4_v2(a.y + (size_t) t * (size_t) a.ld_y + (size_t) h * 128u + (size_t) e0, y_a16, y0, y1, y2, y3);
+        }
+    }
+}
 
 // Grid: (cd / 256), where cd = 2 * Hk * 128 + Hv * 128 (multiple of 256).
 // Loops over t = 0 .. st.T - 1 keeping the conv state window in registers.
@@ -413,6 +668,17 @@ inline bool q4g_gdn_fast_supported(const q4a_gdn & a) {
            a.x_raw == nullptr && a.Hk > 0 && a.Hv > 0 && (a.Hv % 2) == 0 && (q4a_gdn_cd(a) % 256) == 0;
 }
 
+inline bool q4g_gdn_conv_prep_pf_supported(const q4a_gdn & a) {
+    return a.seq.T_cap > 8 && a.S == 128 && a.dc >= 1 && a.dc <= Q4K_GDN_DC_MAX && a.x_raw == nullptr &&
+           a.st.win == nullptr && a.Hk > 0 && a.Hv > 0;
+}
+
+inline bool q4g_gdn_out_pf_supported(const q4a_gdn & a) {
+    return a.seq.T_cap > 8 && a.S == 128 && a.Hv > 0;
+}
+
 void q4g_gdn_step_t1(q4g_stream_t s, const q4a_gdn & a);
 void q4g_gdn_step_t1_v2(q4g_stream_t s, const q4a_gdn & a, int n_cu);
+void q4g_gdn_conv_prep_pf(q4g_stream_t s, const q4a_gdn & a);
+void q4g_gdn_out_pf(q4g_stream_t s, const q4a_gdn & a);
 void q4g_gdn_fast_check();
