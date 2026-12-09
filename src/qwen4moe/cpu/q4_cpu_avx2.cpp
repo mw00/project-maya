@@ -217,7 +217,7 @@ static K_INL void fitq_decode_tile_avx2(int8_t code, const uint8_t * tile_ptr, _
 
 #if defined(Q4_CPU_CC_AVXVNNI)
 K_VNNI2 static __m256i fitq_dpbusd_a2(__m256i acc, __m256i u, __m256i a) {
-    return _mm256_dpbusd_epi32(acc, u, a);
+    return _mm256_dpbusd_avx_epi32(acc, u, a);
 }
 #endif
 
