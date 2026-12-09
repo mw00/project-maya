@@ -89,14 +89,21 @@ inline int32_t q4k_fitq_amd_plan_ks(int32_t N, int32_t n_slots, int32_t K, int32
         return 1;
     }
     const int eff_cu = (caps != nullptr && caps->n_cu > 0) ? caps->n_cu : 1;
-    if (n_slabs >= eff_cu) {
+    // dec512 runs NT=512 (16 wave32s = 1 full RDNA WGP; 8 wave64s = 1 full CDNA CU). When there is at
+    // least one 128-row slab per hardware scheduling unit (WGP on RDNA WGP mode, CU on CDNA), dec512
+    // already fills the chip with zero split-K atomics; only split K when n_slabs < sched_units().
+    const int sched  = (caps != nullptr && caps->sched_units() > 0) ? caps->sched_units() : eff_cu;
+    if (n_slabs >= sched) {
         return 1;
     }
-    const size_t  lds    = q4k_fitq_amd_dec_lds(tc);
-    const size_t  sm_lds = (caps != nullptr && caps->smem_per_sm > 0) ? caps->smem_per_sm : 0u;
-    int32_t       wg_cu  = (sm_lds >= lds && lds > 0u) ? (int32_t) (sm_lds / lds) : 4;
-    if (wg_cu > 4) {
-        wg_cu = 4;
+    const size_t  lds       = q4k_fitq_amd_dec_lds(tc);
+    const size_t  sm_lds    = (caps != nullptr && caps->smem_per_sm > 0) ? caps->smem_per_sm : 0u;
+    // Per-CU WG target: 2 WGs/CU on wave32 RDNA (= 4 WGs/WGP = 32 waves/WGP, matching VGPR occupancy),
+    // 4 WGs/CU on wave64 CDNA (where each NT=256 WG is 4 waves instead of 8).
+    const int32_t max_wg_cu = (caps != nullptr && caps->warp == 64) ? 4 : 2;
+    int32_t       wg_cu     = (sm_lds >= lds && lds > 0u) ? (int32_t) (sm_lds / lds) : max_wg_cu;
+    if (wg_cu > max_wg_cu) {
+        wg_cu = max_wg_cu;
     }
     if (wg_cu < 1) {
         wg_cu = 1;

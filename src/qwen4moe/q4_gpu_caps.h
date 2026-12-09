@@ -139,16 +139,21 @@ inline int32_t q4_gpu_draft_vocab_env() {
 }
 
 struct q4_gpu_caps {
-    int               n_cu              = 0;      // effective compute units / SMs (after MAYA_Q4_GPU_N_SM_OVERRIDE)
-    int               hw_n_cu           = 0;      // real hardware compute units / SMs reported by the runtime
+    int               n_cu              = 0;      // effective compute units (SMs / CUs / Xe-cores; after MAYA_Q4_GPU_N_SM_OVERRIDE)
+    int               hw_n_cu           = 0;      // real hardware compute units (SMs / CUs / Xe-cores)
+    int               hw_n_wgp          = 0;      // HIP RDNA dual-CU WGP count in WGP mode (0 on CUDA, CDNA, SYCL, or CU-mode RDNA)
+    int               hw_n_sub_units    = 0;      // raw sub-units before grouping (SYCL EUs/XVEs; 0 when 1:1 with hw_n_cu)
+    int               lanes_per_cu      = 0;      // FP32 SIMD lanes per unit (64 on Volta/Turing/A100/AMD-CU; 128 on Ampere86+/Ada/Hopper/Blackwell/Xe)
     int               warp              = 32;     // sub-group / warp width (16, 32, or 64)
     int               cc                = 0;      // CUDA compute capability major * 10 + minor (e.g. 70, 86, 120); 0 off CUDA
     int               cc_major          = 0;      // CUDA compute capability major; 0 off CUDA
     int               cc_minor          = 0;      // CUDA compute capability minor; 0 off CUDA
     size_t            smem_per_block    = 0;      // default per-block shared memory / LDS, bytes
-    size_t            smem_per_sm       = 0;      // max shared memory per SM / CU, bytes
+    size_t            smem_per_sm       = 0;      // max shared memory per SM / CU / Xe-core, bytes
     size_t            smem_optin        = 0;      // max opt-in shared memory per work-group, bytes
-    size_t            l2_bytes          = 0;      // L2 / LLC / MALL cache size, bytes (0 when unknown)
+    size_t            l2_bytes          = 0;      // L2 cache size, bytes (0 when unknown)
+    size_t            llc_bytes         = 0;      // last-level on-chip cache (max of L2 and L3/MALL/Infinity Cache), bytes
+    uint32_t          mem_bw_gbps       = 0;      // theoretical peak memory bandwidth in GB/s from bus width & clock (0 when unknown)
     bool              has_sm80_mma      = false;  // true on CUDA cc >= 80 with sm_80+ MMA support
     bool              has_hmma884       = false;  // probed per device: mma.sync.aligned.m8n8k4 available & built
     bool              has_hmma1688      = false;  // probed per device: mma.sync.aligned.m16n8k8 + ldmatrix available & built
@@ -168,9 +173,74 @@ struct q4_gpu_caps {
     // (0 keeps v1.2.6 fixed launch heuristics unchanged).
     int scale_n_cu() const { return scale_enabled ? n_cu : 0; }
 
-    // True when high-unit (>80 CU/SM) scaling branches should activate on this device.
+    // True when high-unit (>80 CU/SM/Xe) scaling branches should activate on this device.
     bool high_cu() const { return scale_enabled && n_cu > 80; }
+
+    // Workgroup-scheduling units for large-WG (NT=512, 16-wave) grid-fill decisions:
+    //   CUDA: SMs (4 schedulers); HIP RDNA WGP mode: WGPs (4 SIMD32 schedulers = 2 CUs);
+    //   HIP CDNA: CUs (4 SIMD16 schedulers); SYCL: Xe-cores (8 XVEs / 16 EUs).
+    int sched_units() const {
+        if (hw_n_wgp > 0 && hw_n_cu > 0) {
+            return n_cu_overridden() ? (n_cu + 1) / 2 : hw_n_wgp;
+        }
+        return n_cu;
+    }
+
+    // Effective on-chip cache capacity for GEMM CTA swizzle and GDN MALL budgeting.
+    size_t cache_bytes() const { return llc_bytes > 0u ? llc_bytes : l2_bytes; }
+
+    // Fast decode attention partial-slot count for a model with `nkv` KV heads per full-attention layer.
+    // Each slot launches `nkv` work-groups per token, so one block of `base_slots` (64) launches `64 * nkv` WGs.
+    // Below or at 80 units (or with scaling off): keeps `base_slots` (64). Above 80 units: scales in whole blocks
+    // of `base_slots` (up to 4 blocks = 256 slots) only when `n_cu` exceeds the current grid by > 25%, avoiding
+    // over-splitting on 82..132-unit GPUs where 128 WGs already saturate the card.
+    int32_t attn_slots(int32_t nkv, int32_t base_slots = 64) const {
+        if (!high_cu()) {
+            return base_slots;
+        }
+        const int32_t eff_nkv   = nkv > 0 ? nkv : 1;
+        const int32_t per_block = base_slots * eff_nkv;
+        int32_t       blocks    = (n_cu + per_block - per_block / 4) / per_block;
+        if (blocks < 1) {
+            blocks = 1;
+        } else if (blocks > 4) {
+            blocks = 4;
+        }
+        return base_slots * blocks;
+    }
 };
+
+// Resolves AMD HIP compute-unit and WGP counts from the ISA family and runtime/topology counts.
+// RDNA (gfx10/gfx11/gfx12) runs in dual-CU WGP mode by default, where hipDeviceProp::multiProcessorCount reports
+// WGPs (half of physical CUs). CDNA/GCN (gfx9) always reports active CUs (and must keep `rt_mp` so partitioned
+// MI300X XCPs do not over-report full-package physical CUs). `phys_cu` is the physical CU count from KFD topology
+// or hipDeviceAttributePhysicalMultiProcessorCount (0 when unavailable).
+inline void q4_gpu_hip_resolve_units(const char * arch, int rt_mp, int phys_cu, int & out_cu, int & out_wgp) {
+    out_cu  = rt_mp > 0 ? rt_mp : 0;
+    out_wgp = 0;
+    if (rt_mp <= 0 || arch == nullptr) {
+        return;
+    }
+    const bool is_rdna = (std::strncmp(arch, "gfx10", 5) == 0) || (std::strncmp(arch, "gfx11", 5) == 0) ||
+                         (std::strncmp(arch, "gfx12", 5) == 0);
+    if (!is_rdna) {
+        return;
+    }
+    if (phys_cu > 0 && phys_cu == rt_mp) {
+        // Explicitly running in CU mode (1 CU per multiprocessor).
+        out_cu  = rt_mp;
+        out_wgp = 0;
+        return;
+    }
+    if (phys_cu > 0 && phys_cu == 2 * rt_mp) {
+        out_wgp = rt_mp;
+        out_cu  = phys_cu;
+        return;
+    }
+    // Fallback when physical CU count is unavailable (e.g. Windows HIP SDK): RDNA defaults to WGP mode (2 CUs/WGP).
+    out_wgp = rt_mp;
+    out_cu  = 2 * rt_mp;
+}
 
 // Normalizes hardware-probed fields and applies MAYA_Q4_GPU_N_SM_OVERRIDE and MAYA_Q4_GPU_SCALE.
 inline q4_gpu_caps q4_gpu_caps_finalize(q4_gpu_caps c) {
@@ -187,6 +257,19 @@ inline q4_gpu_caps q4_gpu_caps_finalize(q4_gpu_caps c) {
     }
     if (c.smem_optin < c.smem_per_block) {
         c.smem_optin = c.smem_per_block;
+    }
+    if (c.llc_bytes < c.l2_bytes) {
+        c.llc_bytes = c.l2_bytes;
+    }
+    if (c.lanes_per_cu <= 0) {
+        if (c.cc > 0) {
+            c.lanes_per_cu = (c.cc == 61 || c.cc >= 86) ? 128 : 64;
+        } else if (c.hw_n_wgp > 0) {
+            c.lanes_per_cu = 64;  // 64 FP32 lanes per RDNA CU (128 per WGP)
+        } else if (c.hw_n_sub_units > 0 && c.hw_n_cu > 0) {
+            const int per  = c.hw_n_sub_units / c.hw_n_cu;
+            c.lanes_per_cu = per > 0 ? per * (per >= 16 ? 8 : 16) : 128;
+        }
     }
     if (c.cc >= 80) {
         c.has_sm80_mma = true;

@@ -33,14 +33,20 @@
 
 #pragma once
 
+#include <cinttypes>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 #include <string>
 
 #include "../q4_gpu_caps.h"
+
+#if defined(__HIP__) && defined(__linux__) && !defined(Q4_GPU_EMU)
+#    include <dirent.h>
+#endif
 
 // ----------------------------------------------------------------------------------------------------------------
 // backend
@@ -871,6 +877,95 @@ inline void q4g_cuda_record_probe_isa_bits(int dev, int bits) {
 }
 #    endif
 
+#    if defined(Q4_GPU_HIP) && defined(__linux__) && !defined(Q4_GPU_EMU)
+// Reads physical CU count (simd_count / simd_per_cu) and L3 / MALL / Infinity Cache size from Linux KFD sysfs
+// topology for the GPU at (pci_domain, pci_bus, pci_dev). Leaves outputs 0 when KFD sysfs is unavailable.
+inline void q4g_hip_query_kfd(int pci_domain, int pci_bus, int pci_dev, int & out_cu, size_t & out_l3_bytes) {
+    out_cu       = 0;
+    out_l3_bytes = 0u;
+    const uint32_t want_loc =
+        (((uint32_t) pci_bus & 0xffu) << 8) | (((uint32_t) pci_dev & 0x1fu) << 3);
+    const uint32_t want_dom = (uint32_t) pci_domain;
+    DIR *          ndir     = opendir("/sys/class/kfd/kfd/topology/nodes");
+    if (ndir == nullptr) {
+        return;
+    }
+    while (struct dirent * ent = readdir(ndir)) {
+        if (ent->d_name[0] < '0' || ent->d_name[0] > '9') {
+            continue;
+        }
+        const std::string npath = std::string("/sys/class/kfd/kfd/topology/nodes/") + ent->d_name;
+        std::FILE *       fp    = std::fopen((npath + "/properties").c_str(), "r");
+        if (fp == nullptr) {
+            continue;
+        }
+        uint32_t dom = 0, loc = 0, simd_cnt = 0, simd_per_cu = 0;
+        bool     has_dom = false, has_loc = false;
+        char     line[256];
+        char     key[64];
+        uint64_t val = 0;
+        while (std::fgets(line, sizeof line, fp) != nullptr) {
+            if (std::sscanf(line, "%63s %" SCNu64, key, &val) != 2) {
+                continue;
+            }
+            if (std::strcmp(key, "domain") == 0) {
+                dom     = (uint32_t) val;
+                has_dom = true;
+            } else if (std::strcmp(key, "location_id") == 0) {
+                loc     = (uint32_t) val;
+                has_loc = true;
+            } else if (std::strcmp(key, "simd_count") == 0) {
+                simd_cnt = (uint32_t) val;
+            } else if (std::strcmp(key, "simd_per_cu") == 0) {
+                simd_per_cu = (uint32_t) val;
+            }
+        }
+        std::fclose(fp);
+        if (!has_dom || !has_loc || dom != want_dom || loc != want_loc || simd_cnt == 0u || simd_per_cu == 0u) {
+            continue;
+        }
+        out_cu = (int) (simd_cnt / simd_per_cu);
+        DIR * cdir = opendir((npath + "/caches").c_str());
+        if (cdir != nullptr) {
+            while (struct dirent * ce = readdir(cdir)) {
+                if (ce->d_name[0] < '0' || ce->d_name[0] > '9') {
+                    continue;
+                }
+                std::FILE * cf = std::fopen((npath + "/caches/" + ce->d_name + "/properties").c_str(), "r");
+                if (cf == nullptr) {
+                    continue;
+                }
+                uint32_t level = 0;
+                uint64_t sz_kb = 0;
+                char     cline[256];
+                char     ckey[64];
+                uint64_t cval = 0;
+                while (std::fgets(cline, sizeof cline, cf) != nullptr) {
+                    if (std::sscanf(cline, "%63s %" SCNu64, ckey, &cval) != 2) {
+                        continue;
+                    }
+                    if (std::strcmp(ckey, "level") == 0) {
+                        level = (uint32_t) cval;
+                    } else if (std::strcmp(ckey, "size") == 0) {
+                        sz_kb = cval;
+                    }
+                }
+                std::fclose(cf);
+                if (level == 3u && sz_kb > 0u) {
+                    const size_t bytes = (size_t) (sz_kb * 1024u);
+                    if (bytes > out_l3_bytes) {
+                        out_l3_bytes = bytes;
+                    }
+                }
+            }
+            closedir(cdir);
+        }
+        break;
+    }
+    closedir(ndir);
+}
+#    endif
+
 inline q4g_device_info q4g_query_device(int dev) {
     q4g_device_prop_t p{};
     Q4G_CHECK(Q4G(GetDeviceProperties)(&p, dev));
@@ -882,6 +977,10 @@ inline q4g_device_info q4g_query_device(int dev) {
     d.smem_per_block = p.sharedMemPerBlock;
     d.total_mem      = p.totalGlobalMem;
     d.integrated     = p.integrated != 0;
+    int      hw_wgp  = 0;
+    int      lanes   = 0;
+    size_t   llc     = 0u;
+    uint32_t bw_gbps = 0u;
 #    if defined(Q4_GPU_CUDA)
     d.cc          = p.major * 10 + p.minor;
     d.smem_per_sm = p.sharedMemPerMultiprocessor;
@@ -893,8 +992,15 @@ inline q4g_device_info q4g_query_device(int dev) {
         } else {
             d.smem_optin = d.smem_per_block;
         }
+        int mem_khz = 0, bus_bits = 0;
+        if (cudaDeviceGetAttribute(&mem_khz, cudaDevAttrMemoryClockRate, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&bus_bits, cudaDevAttrGlobalMemoryBusWidth, dev) == cudaSuccess &&
+            mem_khz > 0 && bus_bits > 0) {
+            bw_gbps = (uint32_t) (((uint64_t) mem_khz * 2u * (uint64_t) bus_bits) / 8000000u);
+        }
     }
     d.l2_bytes = p.l2CacheSize > 0 ? (size_t) p.l2CacheSize : 0u;
+    llc        = d.l2_bytes;
     d.arch     = "sm_" + std::to_string(p.major) + std::to_string(p.minor);
 #    elif defined(Q4_GPU_HIP)
     d.smem_per_sm      = p.maxSharedMemoryPerMultiProcessor;
@@ -905,21 +1011,50 @@ inline q4g_device_info q4g_query_device(int dev) {
     if (colon != std::string::npos) {
         d.arch.resize(colon);
     }
+    {
+        int    phys_cu = 0;
+        size_t kfd_l3  = 0u;
+#        if defined(__linux__) && !defined(Q4_GPU_EMU)
+        q4g_hip_query_kfd(p.pciDomainID, p.pciBusID, p.pciDeviceID, phys_cu, kfd_l3);
+#        endif
+#        if defined(HIP_VERSION_MAJOR) && HIP_VERSION_MAJOR >= 6 && !defined(Q4_GPU_EMU)
+        if (phys_cu <= 0) {
+            int attr_cu = 0;
+            if (hipDeviceGetAttribute(&attr_cu, hipDeviceAttributePhysicalMultiProcessorCount, dev) == hipSuccess &&
+                attr_cu > 0) {
+                phys_cu = attr_cu;
+            }
+        }
+#        endif
+        int resolved_cu = 0;
+        q4_gpu_hip_resolve_units(d.arch.c_str(), p.multiProcessorCount, phys_cu, resolved_cu, hw_wgp);
+        d.n_sm = resolved_cu;
+        lanes  = 64;  // 64 FP32 lanes per AMD CU (128 per dual-CU WGP)
+        llc    = kfd_l3 > d.l2_bytes ? kfd_l3 : d.l2_bytes;
+        if (!d.integrated && p.memoryClockRate > 0 && p.memoryBusWidth > 0) {
+            bw_gbps = (uint32_t) (((uint64_t) p.memoryClockRate * 2u * (uint64_t) p.memoryBusWidth) / 8000000u);
+        }
+    }
 #    else
     d.smem_per_sm = d.smem_per_block;
     d.smem_optin  = d.smem_per_block;
     d.l2_bytes    = 0u;
+    llc           = 0u;
     d.arch        = "emu" + std::to_string(Q4_WARP);
 #    endif
     q4_gpu_caps c{};
     c.hw_n_cu        = d.n_sm;
     c.n_cu           = d.n_sm;
+    c.hw_n_wgp       = hw_wgp;
+    c.lanes_per_cu   = lanes;
     c.warp           = d.warp;
     c.cc             = d.cc;
     c.smem_per_block = d.smem_per_block;
     c.smem_per_sm    = d.smem_per_sm;
     c.smem_optin     = d.smem_optin;
     c.l2_bytes       = d.l2_bytes;
+    c.llc_bytes      = llc;
+    c.mem_bw_gbps    = bw_gbps;
 #    if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
     {
         const int probed_isa = q4g_cuda_probe_isa_bits_dev(dev);

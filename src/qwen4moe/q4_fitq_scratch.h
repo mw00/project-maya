@@ -29,8 +29,7 @@ inline int32_t q4_fitq_eff_cu(const q4_gpu_caps * caps) {
 // Sized directly from caps->n_cu so split-K only triggers when active CTAs < target_ctas <= cap_slabs.
 inline int32_t q4_fitq_splitk_cap_slabs(const q4_gpu_caps * caps) {
     const int32_t eff_cu = q4_fitq_eff_cu(caps);
-    const int32_t mult   = (caps != nullptr && caps->cc > 0) ? 2 : 6;
-    const int32_t cap    = eff_cu * mult;
+    const int32_t cap    = eff_cu * 2;
     return cap > 0 ? cap : 1;
 }
 

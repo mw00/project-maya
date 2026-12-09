@@ -94,8 +94,9 @@ uint64_t free_memory(const sycl::device & d, uint64_t total) {
 // individual EUs/XVEs (e.g. 160 XVEs on Arc B580 = 20 Xe-cores x 8, 512 EUs on Arc A770 = 32 Xe-cores x 16).
 // Normalizing to Xe-cores (subslices) makes the >80-unit scaling threshold uniform across CUDA, HIP, and SYCL
 // so Arc B580 (20 Xe-cores) and Arc A770 (32 Xe-cores) stay untouched under MAYA_Q4_GPU_SCALE=auto.
-int compute_units(const sycl::device & d, const std::string & arch) {
+int compute_units(const sycl::device & d, const std::string & arch, int & out_raw) {
     const int raw = (int) d.get_info<sycl::info::device::max_compute_units>();
+    out_raw       = raw;
     if (!d.is_gpu()) {
         return raw;
     }
@@ -324,7 +325,8 @@ void q4s_ops_base::impl::init(const std::vector<sycl::device> & chosen) {
         di.name          = d.d.get_info<sycl::info::device::name>();
         di.arch          = arch_name(d.d);
         di.warp          = Q4_SYCL_SG;
-        di.n_cu          = compute_units(d.d, di.arch);
+        int raw_units    = 0;
+        di.n_cu          = compute_units(d.d, di.arch, raw_units);
         di.mem_total     = d.d.get_info<sycl::info::device::global_mem_size>();
         di.mem_free      = free_memory(d.d, di.mem_total);
         di.max_alloc     = d.d.get_info<sycl::info::device::max_mem_alloc_size>();
@@ -345,11 +347,13 @@ void q4s_ops_base::impl::init(const std::vector<sycl::device> & chosen) {
             q4_gpu_caps c{};
             c.hw_n_cu        = di.n_cu;
             c.n_cu           = di.n_cu;
+            c.hw_n_sub_units = (raw_units > di.n_cu) ? raw_units : 0;
             c.warp           = di.warp;
             c.smem_per_block = (size_t) di.lds_max;
             c.smem_per_sm    = (size_t) di.smem_per_sm;
             c.smem_optin     = (size_t) di.smem_optin;
             c.l2_bytes       = (size_t) di.l2_bytes;
+            c.llc_bytes      = (size_t) di.l2_bytes;
             di.caps          = q4_gpu_caps_finalize(c);
         }
 

@@ -234,10 +234,10 @@ void q4g_gdn_wy_tc(q4g_stream_t s, const q4a_gdn & a, float * wy_buf, uint64_t w
     int       max_ch  = (int) std::min<uint64_t>((uint64_t) nch_tot, wy_floats / per_ch);
 #if defined(Q4_GPU_HIP)
     // Keep the chunk scratch (max_ch * per_ch * 4 B) inside on-chip MALL / LLC so wy_state_tc reads hot cache.
-    // ROCm l2CacheSize reports L2 (2 MiB on gfx1151) rather than the 32 MiB MALL, while large-LLC parts can
-    // report > 32 MiB; take 3/4 of l2_bytes when reported > 32 MiB, falling back to 24 MiB otherwise.
-    const size_t   l2_bytes    = caps != nullptr ? caps->l2_bytes : 0;
-    const uint64_t mall_budget = l2_bytes > (32ULL << 20) ? ((uint64_t) l2_bytes * 3ULL) / 4ULL : (24ULL << 20);
+    // caps->cache_bytes() carries the L3/MALL size from KFD topology (e.g. 32 MiB on gfx1151, 96 MiB on gfx1100,
+    // 256 MiB on gfx942); take 3/4 of it when >= 16 MiB, falling back to 24 MiB when L3 is unavailable.
+    const size_t   cache_bytes = caps != nullptr ? caps->cache_bytes() : 0u;
+    const uint64_t mall_budget = cache_bytes >= (16ULL << 20) ? ((uint64_t) cache_bytes * 3ULL) / 4ULL : (24ULL << 20);
     const int      mall_ch     = (int) std::max<uint64_t>(1u, mall_budget / (per_ch * sizeof(float)));
     if (max_ch > mall_ch) {
         max_ch = mall_ch;

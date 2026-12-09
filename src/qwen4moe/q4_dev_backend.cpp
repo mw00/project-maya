@@ -585,11 +585,25 @@ class dev_backend final : public q4::backend {
                 } else {
                     s += std::to_string(di.caps.n_cu) + " " + unit;
                 }
+                if (di.caps.hw_n_wgp > 0) {
+                    s += " (" + std::to_string(di.caps.hw_n_wgp) + " WGPs)";
+                } else if (di.caps.hw_n_sub_units > di.caps.hw_n_cu && di.caps.hw_n_cu > 0) {
+                    const int    per = di.caps.hw_n_sub_units / di.caps.hw_n_cu;
+                    const char * sub = per >= 16 ? "EUs" : "XVEs";
+                    s += " (" + std::to_string(di.caps.hw_n_sub_units) + " " + sub + ")";
+                }
             }
             if (di.l2_bytes >= (1ull << 20)) {
                 s += ", L2 " + std::to_string(di.l2_bytes >> 20) + " MiB";
             } else if (di.l2_bytes >= 1024ull) {
                 s += ", L2 " + std::to_string(di.l2_bytes >> 10) + " KiB";
+            }
+            if (di.caps.llc_bytes > di.l2_bytes) {
+                if (di.caps.llc_bytes >= (1ull << 20)) {
+                    s += ", LLC " + std::to_string(di.caps.llc_bytes >> 20) + " MiB";
+                } else if (di.caps.llc_bytes >= 1024ull) {
+                    s += ", LLC " + std::to_string(di.caps.llc_bytes >> 10) + " KiB";
+                }
             }
             if (di.smem_optin >= 1024ull) {
                 s += ", smem " + std::to_string(di.smem_optin >> 10) + " KiB";
@@ -1772,16 +1786,23 @@ class dev_backend final : public q4::backend {
         throw error("GPU backend: tap buffer missing for layer " + std::to_string(il));
     }
 
-    // The fast decode attention scans a context in partial slots, q4a_attn_slots of them to a block, and a device
-    // runs about one slot a compute unit at a time. With scaling active the slots are the whole blocks nearest to the
-    // device's units: 80, 82 or 84 units run one block (most of a second would wait behind the first), 108 or 128 run
-    // two. Two blocks at most: more has not been run. Without scaling: one block, as always.
-    static int32_t dev_attn_slots(const q4_dev_info & di) {
-        if (!di.caps.high_cu()) {
-            return q4a_attn_slots;
+    // The fast decode attention scans a context in partial slots, launching `slots * nkv` work-groups per token.
+    // Below or at 80 units (or with scaling off): one block (64 slots). Above 80 units: scales in whole blocks of
+    // 64 (up to 4 blocks = 256 slots) via q4_gpu_caps::attn_slots(min_nkv) so 82..132-unit GPUs keep 64 slots
+    // (128 WGs at nkv=2), 170-unit GPUs take 128 slots (256 WGs), and 304-unit GPUs take 192 slots (384 WGs).
+    int32_t dev_attn_slots(const q4_dev_info & di) const {
+        const q4::hparams & hp      = m_.hp();
+        int32_t             min_nkv = 0;
+        for (uint32_t il = 0; il < hp.n_layer && il < hp.n_head_kv.size(); ++il) {
+            if (il < hp.is_recr.size() && hp.is_recr[il]) {
+                continue;
+            }
+            const int32_t h = (int32_t) hp.n_head_kv[il];
+            if (h > 0 && (min_nkv == 0 || h < min_nkv)) {
+                min_nkv = h;
+            }
         }
-        const int32_t blocks = ((int32_t) di.caps.n_cu + q4a_attn_slots / 2) / q4a_attn_slots;
-        return q4a_attn_slots * std::max<int32_t>(1, std::min<int32_t>(blocks, 2));
+        return di.caps.attn_slots(min_nkv > 0 ? min_nkv : 1, q4a_attn_slots);
     }
 
     // the second, small set of scratch a lending backend keeps for short steps (0 when it does not lend)

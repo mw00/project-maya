@@ -165,13 +165,14 @@ inline int32_t q4k_fitq_imma_plan_bn(int32_t N, int32_t tn, const q4_gpu_caps * 
     return tiles_128 >= (int64_t) eff_cu ? 128 : 64;
 }
 
-// L2-scaled M-slab swizzle height (clamped to [2, 16]), sized from caps->l2_bytes (1 = no swizzle when unknown).
+// LLC/L2-scaled M-slab swizzle height (clamped to [2, 16]), sized from caps->cache_bytes() (1 = no swizzle when unknown).
 inline int32_t q4k_fitq_imma_plan_swizzle(int32_t K, const q4_gpu_caps * caps) {
-    if (caps == nullptr || caps->l2_bytes == 0u) {
+    const size_t cache = caps != nullptr ? caps->cache_bytes() : 0u;
+    if (cache == 0u) {
         return 1;
     }
     const size_t strip = (size_t) (K > 0 ? K : 2048) * 64u;
-    int32_t      gm    = (int32_t) ((caps->l2_bytes / 2u) / (strip > 0u ? strip : 1u));
+    int32_t      gm    = (int32_t) ((cache / 2u) / (strip > 0u ? strip : 1u));
     if (gm < 2) {
         gm = 2;
     } else if (gm > 16) {

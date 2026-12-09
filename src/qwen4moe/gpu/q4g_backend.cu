@@ -1575,9 +1575,9 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
     bool gdn_step_t1(const q4_launch & l, const q4a_gdn & g) override {
         if (gdnfast_ && any_fast_.load(std::memory_order_relaxed) && q4g_gdn_fast_supported(g)) {
-            const int n_cu = gpu_caps(l.dev).n_cu;
-            if (tls().kernels2 && n_cu <= g.Hv) {
-                q4g_gdn_step_t1_v2(st(l), g, n_cu);
+            const int sched = gpu_caps(l.dev).sched_units();
+            if (tls().kernels2 && sched <= g.Hv) {
+                q4g_gdn_step_t1_v2(st(l), g, sched);
                 kernels2_launches_.fetch_add(1, std::memory_order_relaxed);
                 q4g_kernels2_global_counter().fetch_add(1, std::memory_order_relaxed);
                 return true;

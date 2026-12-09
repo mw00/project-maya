@@ -106,11 +106,12 @@ inline q4k_i8_imma_tile q4k_i8g128_imma_plan_tile(int32_t N, int32_t T, const q4
 }
 
 inline int32_t q4k_i8g128_imma_plan_swizzle(int32_t K, int32_t bm, const q4_gpu_caps * caps) {
-    if (caps == nullptr || caps->l2_bytes == 0u || K <= 0 || bm <= 0) {
+    const size_t cache = caps != nullptr ? caps->cache_bytes() : 0u;
+    if (cache == 0u || K <= 0 || bm <= 0) {
         return 1;
     }
     const size_t strip = (size_t) bm * (size_t) q4_i8g128_row_bytes(K);
-    int32_t      gm    = (int32_t) ((caps->l2_bytes / 2u) / (strip > 0u ? strip : 1u));
+    int32_t      gm    = (int32_t) ((cache / 2u) / (strip > 0u ? strip : 1u));
     if (gm < 2) {
         gm = 2;
     } else if (gm > 16) {

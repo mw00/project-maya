@@ -102,12 +102,12 @@ inline int32_t q4k_fitq_tc_plan_str(const q4_gpu_caps * caps) {
     return (avail >= lds72 && per_sm >= lds72) ? 72 : 64;
 }
 
-// L2-scaled CTA swizzle width in M-tiles (1 when L2 size is unknown, else clamped to [2, 16]).
+// LLC/L2-scaled CTA swizzle width in M-tiles (1 when cache size is unknown, else clamped to [2, 16]).
 inline int32_t q4k_fitq_plan_swizzle(int32_t K, const q4_gpu_caps * caps) {
-    if (caps == nullptr || caps->l2_bytes == 0) {
+    const size_t l2 = caps != nullptr ? caps->cache_bytes() : 0u;
+    if (l2 == 0u) {
         return 1;
     }
-    const size_t l2    = caps->l2_bytes;
     const size_t strip = (size_t) (K > 0 ? K : 2048) * 64u;
     int32_t      gm    = (int32_t) ((l2 / 2u) / (strip > 0u ? strip : 1u));
     if (gm < 2) {

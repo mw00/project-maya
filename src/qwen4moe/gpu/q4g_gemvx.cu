@@ -238,7 +238,12 @@ __global__ void Q4_LAUNCH_BOUNDS(256) q4k_gemvx_q8_4096_entry(const q4a_mm a) {
 // Unit-count-adaptive warp-group planners for exact decode GEMVs (v1.2.6 cutoffs when scale_cu <= 80).
 inline int q4g_gemvx_qk_g(int n_out, int nb, int scale_cu) {
     if (scale_cu > 80) {
-        return (n_out + 7) / 8 >= 2 * scale_cu ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
+#if defined(Q4_GPU_HIP)
+        const int target = 2 * scale_cu;
+#else
+        const int target = 4 * scale_cu;
+#endif
+        return (n_out + 7) / 8 >= target ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
     }
     return n_out >= 4096 ? 1 : (nb >= 4 ? 4 : (nb >= 2 ? 2 : 1));
 }
@@ -254,7 +259,11 @@ inline int q4g_gemvx_q4k_hip_g8(int n_out, int nb, int scale_cu) {
 
 inline int q4g_gemvx_q8_g(int n_out, int nb, int scale_cu) {
     if (scale_cu > 80) {
+#if defined(Q4_GPU_HIP)
         const int target = 2 * scale_cu;
+#else
+        const int target = 4 * scale_cu;
+#endif
         if ((n_out + 1) / 2 < target && nb >= 8) {
             return 8;
         }

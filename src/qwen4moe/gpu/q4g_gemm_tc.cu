@@ -348,16 +348,17 @@ void q4g_tc_launch_hgemm_v70_bf16(q4g_stream_t s, const q4a_tc_gemm & g, int n_c
 #endif
 
 int32_t q4g_tc_swizzle_for_caps(const q4_gpu_caps * caps, bool kernels2 = false) {
-    if (caps == nullptr || (!caps->scale_enabled && !kernels2) || caps->l2_bytes == 0u) {
+    const size_t cache = caps != nullptr ? caps->cache_bytes() : 0u;
+    if (caps == nullptr || (!caps->scale_enabled && !kernels2) || cache == 0u) {
         return 0;  // keep v1.2.6 backend default swizzle
     }
-    if (caps->l2_bytes >= (48ULL << 20)) {
-        return 16;  // 72-96 MiB L2 (e.g. RTX 4090 / 5090 / MI300)
+    if (cache >= (48ULL << 20)) {
+        return 16;  // >= 48 MiB LLC / L2 (e.g. RTX 4090 / 5090 / H100 / RX 7900 XTX / RX 9070 XT / MI300X)
     }
-    if (caps->l2_bytes >= (16ULL << 20)) {
-        return 8;   // 16-48 MiB L2 (e.g. H100 / L40 / Radeon)
+    if (cache >= (16ULL << 20)) {
+        return 8;   // 16-48 MiB LLC / L2 (e.g. A100 / Radeon 8065S / Arc)
     }
-    return 4;       // <= 16 MiB L2 (e.g. V100 / RTX 3090 / 5060 Ti)
+    return 4;       // < 16 MiB LLC / L2 (e.g. V100 / RTX 3090)
 }
 
 void q4g_tc_launch_hgemm_fp22(q4g_stream_t s, const q4a_tc_gemm & g, int scale_n_cu) {
