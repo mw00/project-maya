@@ -1942,3 +1942,148 @@ from this line (no system-wide installs); the package of 2.42.6 is still in the 
 (`/var/cache/pacman/pkg/intel-graphics-compiler-1:2.42.6-1.1-x86_64_v3.pkg.tar.zst`), and the test passes when it is
 linked with that package's libraries. Not measured: a prompt of DeepSeek's on this kernel beyond the nineteen
 patterns.
+
+## The clean build, the attention kernels' barrier, and the streaming path's lost card (2026-12-09)
+
+**Why.** The person read the section above and wrote: "i think it's rather unlikely that a compiler update broke it.
+clean build and then debug why it's broken"; of what that found, "fix the issues". The artifacts are in the goal's
+folder, `G017-clean-build-and-the-wmma-check/a0` (below `a0/`; the follow-up's under `a0/fix/`). This section corrects
+the one above: the cause of the failing check is not the compiler's code but a barrier the tree lacks.
+
+**The clean build** (09:51 to 10:24 UTC; `a0/clean-build.status`). `build-sycl-clean/`, from nothing: exit 0 in
+2023 s, 307 steps, 0 errors. Its `ds4_gguf_test` is `321919d5f302`, byte for byte the binary `build-sycl-aot` held.
+Twenty runs of it, ten on each card: 14 end with a failed case, 21 of 60 checks are not finite, every one in a head
+whose sink is -1e6 (`a0/runs-clean-before.log`, read by `a0/read-runs.py`). So the build directory was never the
+matter, and the section above stops short of the cause: the compiler update did not break the kernel; its code made a
+race visible that the source always had.
+
+**The cause: a barrier missing in Maya's kernel.** The check "kv pack: WMMA partial tiles / empty rows" asks for the
+matrix-core path on T = 16 with 16, 32 and 64 heads, with token 0 given no window and no selected rows. On the B60
+that request comes to `sparse_attn_packed_kernel<1, true>` - not to `sparse_attn_wmma_kernel`, which is HIP-only and
+never runs on this card (`a0/README.md`, section 3). In `src/ds4/ds4_kernels.cu` the kernel stores the running maximum
+and the denominator into shared memory, has two barriers for each tile of its loop, and reads both values back in
+every thread in its last lines. A token with no rows never enters the loop: nothing separates thread 0's two stores
+from the loads of the other 255 threads. That is a data race in the CUDA source, in the HIP build and in the twin
+alike. With a sink of -1e6 the denominator is exactly what was read, and a thread that reads the fresh 0 with a
+maximum left in that shared memory by an earlier block computes 0/0. The plain kernel and Ampere's matrix-core kernel
+each have their first barrier three lines after the same two stores.
+
+**Shown by a probe** (`a0/exp/make-dbg.py`, a copy of the test built against the unfixed library). It lists by token
+and head where the values that are not finite sit. Ten runs, alternating cards: 9 end with a failed case; all 13
+position lines name token 0 - the one token with no rows - and a head whose sink is -1e6; every count is a multiple of
+64 (`a0/regression.status`).
+
+**The first fix.** One line, `src/ds4/ds4_kernels.cu` 2216, `__syncthreads();` after the two stores; the twin is the
+translator's (`a0/migrate.sh`). Twenty runs of the rebuilt test, ten on each card: 0 of 20 end with a failed case, 60
+of 60 checks finite (`a0/runs-clean-after.log`). The kernel cannot hang at the new barrier: no thread leaves it before.
+
+**A second defect, of the port's making: a read-back race in the tests.** The same test failed once more in the
+regression run, in its router check ("router rows, 300 tokens vs a launch a token: 19968 of 115200 logits differ")
+while the attention check was finite. The check runs its kernels on a queue the test made and reads the two outputs
+back on the device's own queue, a different one; nothing orders the second after the first. In CUDA the original was
+right (a synchronous copy on the default stream waits for every ordinary stream). A reproducer shows it on each card:
+a read-back on the device's queue "returned after 3 ms" with "4096 the old zeros", the same on the kernel's own queue
+after about ten seconds with all 4096 of the kernel's (`a0/exp/race/`). The port's rules knew the fault - pass 5b of
+`sycl/tools/fixups.py` drains the device's queues before every default-queue copy - but reached the parity programs
+under `src/kernels` only. Now it reaches every test twin under `sycl/tests` that makes a queue of its own: 65 drains
+in four twins (32, 11, 9 and 13), three tests in `sycl/tools/fixups_test.py`, 150 tests passing (`a0/twin-tests.diff`).
+
+**With both fixes** (13:44 to 13:54 UTC; `a0/final-runs.status`): on each card DeepSeek's three tests pass 3 of 3 and
+the layer graph test prints PASS; the gguf test ten times on each card, 0 of 20 end with a failed case. In all the
+test ran 44 times with the barrier: before the second fix 1 of 22 runs failed (the router check), after it 0 of 22.
+
+**HIP's kernel has the same gap, closed in the follow-up.** `sparse_attn_wmma_kernel` stores the same two values in
+its first lines and reads both in its last; its first barrier was inside its loop. The kernel's `sync()` now stands
+before the loop (`src/ds4/ds4_kernels.cu` 2472), with the translator's twin (`a0/fix/migrate-hip.sh`). No card of
+this machine runs it, so the proof is of the code: the device code of the file built as HIP for gfx1100 from the file
+at `a6771379` and from the working tree's, no error in either, and the barrier executions one launch of each kernel
+stands for, counted through its call sites - `sparse_attn_wmma_kernel<4, 8>` 4 to 5, `<1, 0>` and `<1, 8>` 20 to 24,
+the packed kernel's eight versions 24 to 28 (`a0/fix/hip-syntax.out`). Set against HEAD by tokens, with whitespace,
+comments and the hashes after kernel names ignored, the twin's difference is the two barriers and one host function
+(`allreduce_dma`), which now takes the device's in-order queue from a local reference to the same queue.
+
+**The port's own test and the engine's own sources, read.** `sycl/tests/glm_dsa/glmd_width_gpu_test.cpp` has the
+shape the rule closes in the twins and not the fault: every read-back there stands after a wait on the kernel's own
+queue. It is changed by nothing. In `sycl/src` are 257 copies and 42 sets on the default queue, every one waited on
+the spot and none on a caller's stream; a wait orders a copy with its own queue, not with the device's others, and
+none of the 257 drains those first. Whether any of them reads what a kernel on another stream writes is a question
+for each one's context; none was changed on a guess.
+
+**The engine on its streaming decode path: the card lost three times, and thirteen times not.** The first fix's
+regression on DeepSeek's nineteen patterns (`sycl/tests/known_patterns.py`) stood still at the 23rd token of a
+generation. Two more runs of that path did the same in the hour that followed, one of them with the engine that has
+no fix in it, and every run on the old path passed (18 of 19, the reference's own one): it is not the barrier's. The
+driver's three timeouts on `0000:13:00.0` are at 11:47:41, 12:16:45 and 12:49:16 UTC - "Timedout job" on the blitter
+(`a0/README.md`, section 7; `a0/fix/kernel-lines-of-the-faults.txt`). The engine goes by the `lane` line under the key
+of its build time in its timing file (`lane-times.txt` in the model's folder, or the file `DS4_LANE_CAL` names); under
+a key that says nothing, as every new build's does, its own timing at its first start gives the verdict.
+
+The follow-up weighed what might bring it out, each by the same nineteen patterns with the path on
+(`a0/fix/README.md`, section 1):
+
+- the driver's patience, measured: a kernel waiting on a host flag with a copy queued behind it comes back from waits
+  of 1 to 70 s and names no timed-out job (`a0/fix/timeout/`). So the job that timed out had been pending for more
+  than seventy seconds - since its engine's first minutes. Where each run stood still is where the clock ran out, not
+  where the fault began.
+- the stream lane's plan (`a0/fix/plans.py`, `a0/fix/plans.txt`): of the sixteen runs of the path in the kept logs,
+  the three that stood still streamed no more than the thirteen that passed - their largest plans 11, 14 and 13 experts
+  a token against 5 to 18, an expert 1.3 to 2.3 ms against 1.2 to 5.4. The plan is not the trigger.
+- the failing engine's own objects, linked with the old compiler's libraries (`a0/fix/old-igc/maya-ds4`,
+  `28c590b6abb2`): 19 of 19, once;
+- the binary that failed, `c33cfd7e4d33`, nine times: five with the debugger's one-call library preloaded, two
+  without it, two with it on a cold model (117 GB of the model's cached pages dropped first) - all passed. The first of
+  the nine came before the engine above was linked;
+- the engine from before the merge (`e69a690d36a0`), once: 18 of 19;
+- the engine of the fixed tree (`f1aca38a95a5`), twice on the path by runs of the evening (below).
+
+Thirteen passes since 14:45 UTC, against three losses in the hour before. So it is not the compiler's code alone, not
+the library, not a cold model, and not the merge (which changed nothing under `src/ds4`). What it is, is not known:
+which copy the driver timed out, and why it never finished. Not weighed: what else the machine did in that hour - all
+three came within the hour after a run of the agent's with a 54 GB peak on a 65 GB machine, the first as a rebuild was
+ending. A watcher stands ready to write every thread's stack at the next stall (`a0/fix/gdb-run.sh`); no stall has come
+under it. After the first of the passing runs above I wrote that the compiler's new code was the cause; the next run
+undid it.
+
+**A file of the person's, changed through a run of the agent's.** The first two failing runs had a configuration that
+left `DS4_LANE_CAL` unset, so their engine wrote its timing and `lane on` into the person's own `lane-times.txt` in the
+model's folder (last written 12:16:44 UTC), under the key of its build time, `0.1.27 Dec  9 2026 11:40:08`. Every
+line of that file is keyed by the engine's build time - `__DATE__ __TIME__` as `ds4_model` was compiled
+(`src/ds4/ds4_model.cu`, 16768) - so an engine built since carries another key and reads none of those lines: under a
+key no file says anything it times its lanes at its first start and goes by its own verdict, and with `DS4_LANE_CAL`
+unset it writes that verdict into the person's file. The key of `build-sycl-aot`'s engine (`Dec 8 2026 03:08:15`)
+still reads `lane off`. The file was left as it is.
+
+**The build of the fixed tree and its tests** (20:50 to 21:37 UTC; `a0/fix/rebuild-fix.status`,
+`a0/fix/final-fix.status`). `build-sycl-clean` brought up to date with the HIP barrier's twin: eight steps, build exit 0
+in 1960 s, errors 0; the gguf test `bc9ca0ba5795`, DeepSeek's engine `f1aca38a95a5`, the GLM engine `67b18405afd7`
+unchanged; the port's rules over the whole tree changed nothing, the pipeline's selftests 3 of 3. On each B60:
+DeepSeek's three tests 3 of 3, `glm_layer_graph_test` PASS, `glmd_width_gpu_test` 40 of 40, and `ds4_gguf_test` ten
+times - 0 of 20 runs with a failed case, the attention check finite in 60 of 60.
+
+**The engine of the fixed tree through the nineteen patterns** (21:37 to 21:57 UTC; `a0/fix/final-patterns.status`,
+`a0/fix/final-oldpath.status`, `a0/lane-repeat-1.status`): three fresh starts of `f1aca38a95a5`, 18 of 19 each, the reference's own one failing.
+Twice on the streaming path - by its own first-start verdict (a `lane off` under another build's key is nothing to an
+engine: a run that a script's label calls the old path's) and beside the watcher, with no stall - and once on the old
+path, with `lane off` under its own key. That makes thirteen passes on the streaming path since 14:45 UTC against the
+three losses of the morning.
+
+**The records corrected.** The description of #1519: two lines of 316 - the kernel's name, the cause, and "neither
+barrier is on this branch yet" (`a0/fix/pr-1519-body-before.md`, `-after.md`). The memory notes are corrected. The
+message of `a6771379` is history: this section corrects it.
+
+**Open, for the person to decide.**
+
+1. Commit and push: the eight files this section describes, and this entry, as three commits (the messages are
+   `a0/fix/msg-barriers.txt`, `msg-tests-drain.txt`, `msg-record.txt`). The person gave their word for both on the
+   evening of 2026-12-09: "commit and push".
+2. Upstream: the gap is in Maya's own kernels, `sparse_attn_packed_kernel` and HIP's `sparse_attn_wmma_kernel`, for
+   CUDA and HIP too.
+3. The streaming decode path. Its lost card has no cause yet: three losses in the morning, thirteen passes since, on
+   one binary and on three others. Every new build takes its own verdict at its first start, and writes it into the
+   person's timing file when no other is named. Until the fault is understood the path is better kept off for real use -
+   `lane off` under the engine's own key in `lane-times.txt`, or `DS4_LANE_CAL` naming such a file - the person's call.
+   The watcher for the next stall is `a0/fix/gdb-run.sh`.
+4. #1519 reads `CONFLICTING` against `main`: the next work on it begins with a merge.
+
+The claims of this section and of `a0/fix/README.md` are read back from the files by `a0/fix/audit.py`
+(`a0/fix/audit.txt`).
