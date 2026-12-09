@@ -1311,9 +1311,11 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
             if (!use_hip && rot_out == 128 && (N & 127) == 0 && (K & 15) == 0 && tn <= 4 &&
                 q4g_fitq_amd_can_fuse_rot(K, rot_in, tn, false)) {
-                const int32_t tc      = (tn <= 1) ? 1 : (tn <= 2 ? 2 : 4);
-                const int32_t n_slabs = N / 128;
-                if (n_slabs >= sched_cu && hip_smem_lim >= q4k_fitq_amd_dec512_fused_lds(tc, K)) {
+                constexpr int32_t max_fused_wgs = 64;
+                const int32_t     tc            = (tn <= 1) ? 1 : (tn <= 2 ? 2 : 4);
+                const int32_t     n_slabs       = N / 128;
+                if (n_slabs >= sched_cu && n_slabs <= max_fused_wgs &&
+                    hip_smem_lim >= q4k_fitq_amd_dec512_fused_lds(tc, K)) {
                     q4a_fitq_amd_dec ha{};
                     ha.mm      = a;
                     ha.x_in    = a.x;
@@ -1326,23 +1328,20 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
                     q4g_fitq_amd_launch_dec512(s, ha, tc, K, (unsigned) n_slabs, 1u);
                     continue;
                 }
-                int32_t *     acc_sk = nullptr;
-                uint32_t *    cnt_sk = nullptr;
-                const int32_t ks_amd =
-                    q4g_fitq_amd_prepare_splitk(s, N, 1, K, tc, 1, caps, sk_view, bp, acc_sk, cnt_sk);
-                if (hip_smem_lim >= q4k_fitq_amd_slab128_fused_lds(tc, K, ks_amd)) {
+                const int32_t max_sl  = (sk_view.acc_i32 != nullptr && sk_view.max_tc >= tc) ? sk_view.cap_slabs : 65536;
+                const int32_t ks_plan = q4k_fitq_amd_plan_ks(N, 1, K, tc, caps, max_sl);
+                if (ks_plan == 1 && n_slabs <= max_fused_wgs &&
+                    hip_smem_lim >= q4k_fitq_amd_slab128_fused_lds(tc, K, 1)) {
                     q4a_fitq_amd_dec ha{};
-                    ha.mm       = a;
-                    ha.x_in     = a.x;
-                    ha.ldx_in   = a.ldx;
-                    ha.acc_i32  = acc_sk;
-                    ha.done_cnt = cnt_sk;
-                    ha.t_off    = t0;
-                    ha.t_count  = tn;
-                    ha.ks       = ks_amd;
-                    ha.tc_cap   = tc;
-                    ha.mode     = 0;
-                    q4g_fitq_amd_launch_slab128(s, ha, tc, K, (unsigned) n_slabs, (unsigned) ks_amd, 1u);
+                    ha.mm      = a;
+                    ha.x_in    = a.x;
+                    ha.ldx_in  = a.ldx;
+                    ha.t_off   = t0;
+                    ha.t_count = tn;
+                    ha.ks      = 1;
+                    ha.tc_cap  = tc;
+                    ha.mode    = 0;
+                    q4g_fitq_amd_launch_slab128(s, ha, tc, K, (unsigned) n_slabs, 1u, 1u);
                     continue;
                 }
             }
@@ -1967,10 +1966,13 @@ void q4g_fitq_moe_up_fast(q4g_stream_t s, const q4a_moe & a, float * scratch, ui
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
         if (rot_out == 128 && (w.n_out & 127) == 0 && (K & 15) == 0 &&
             q4g_fitq_amd_can_fuse_rot(K, rot_in, tn, is_shared)) {
-            const int32_t sched_cu     = (caps != nullptr && caps->sched_units() > 0) ? caps->sched_units() : 32;
-            const size_t  hip_smem_lim = q4g_fitq_amd_smem_lim(caps);
-            const int32_t n_slabs      = w.n_out / 128;
-            if (n_slabs * slots >= sched_cu && hip_smem_lim >= q4k_fitq_amd_dec512_fused_lds(1, K)) {
+            constexpr int32_t max_fused_wgs = 64;
+            const int32_t     sched_cu      = (caps != nullptr && caps->sched_units() > 0) ? caps->sched_units() : 32;
+            const size_t      hip_smem_lim  = q4g_fitq_amd_smem_lim(caps);
+            const int32_t     n_slabs       = w.n_out / 128;
+            const int32_t     tot_slabs     = n_slabs * slots;
+            if (tot_slabs >= sched_cu && tot_slabs <= max_fused_wgs &&
+                hip_smem_lim >= q4k_fitq_amd_dec512_fused_lds(1, K)) {
                 q4a_fitq_amd_dec ha{};
                 ha.w        = w;
                 ha.x_in     = a.cur;
@@ -1990,20 +1992,15 @@ void q4g_fitq_moe_up_fast(q4g_stream_t s, const q4a_moe & a, float * scratch, ui
                 q4g_fitq_amd_launch_dec512(s, ha, 1, K, (unsigned) n_slabs, (unsigned) slots);
                 return;
             }
-            q4g_fitq_bump sk_bp{reinterpret_cast<float *>(part_i32),
-                                (uint64_t) ks * (uint64_t) slots * (uint64_t) proj_n, 0};
-            int32_t *     acc_sk = nullptr;
-            uint32_t *    cnt_sk = nullptr;
-            const int32_t ks_amd =
-                q4g_fitq_amd_prepare_splitk(s, w.n_out, slots, K, 1, 1, caps, sk_view, sk_bp, acc_sk, cnt_sk);
-            if (hip_smem_lim >= q4k_fitq_amd_slab128_fused_lds(1, K, ks_amd)) {
+            const int32_t max_sl  = (sk_view.acc_i32 != nullptr && sk_view.max_tc >= 1) ? sk_view.cap_slabs : 65536;
+            const int32_t ks_plan = q4k_fitq_amd_plan_ks(w.n_out, slots, K, 1, caps, max_sl);
+            if (ks_plan == 1 && tot_slabs <= max_fused_wgs &&
+                hip_smem_lim >= q4k_fitq_amd_slab128_fused_lds(1, K, 1)) {
                 q4a_fitq_amd_dec ha{};
                 ha.w        = w;
                 ha.x_in     = a.cur;
                 ha.ldx_in   = a.ldx;
                 ha.k0_in    = 0;
-                ha.acc_i32  = acc_sk;
-                ha.done_cnt = cnt_sk;
                 ha.sel      = a.sel;
                 ha.y_moe    = y_dst;
                 ha.ldy_moe  = 2 * nff;
@@ -2011,11 +2008,11 @@ void q4g_fitq_moe_up_fast(q4g_stream_t s, const q4a_moe & a, float * scratch, ui
                 ha.t_count  = tn;
                 ha.k_il     = k_il;
                 ha.lsel     = a.lsel;
-                ha.ks       = ks_amd;
+                ha.ks       = 1;
                 ha.tc_cap   = 1;
                 ha.mode     = 1;
                 ha.shared_x = is_shared ? 1 : 0;
-                q4g_fitq_amd_launch_slab128(s, ha, 1, K, (unsigned) n_slabs, (unsigned) ks_amd, (unsigned) slots);
+                q4g_fitq_amd_launch_slab128(s, ha, 1, K, (unsigned) n_slabs, 1u, (unsigned) slots);
                 return;
             }
         }
@@ -2412,10 +2409,13 @@ void q4g_fitq_moe_down_fast(q4g_stream_t s, const q4a_moe & a, float * scratch, 
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
         bool hip_done = false;
         if (rot_out == 128 && (E & 127) == 0 && (K & 15) == 0 && q4g_fitq_amd_can_fuse_rot(K, rot_in, tn, false)) {
-            const int32_t sched_cu     = (caps != nullptr && caps->sched_units() > 0) ? caps->sched_units() : 32;
-            const size_t  hip_smem_lim = q4g_fitq_amd_smem_lim(caps);
-            const int32_t n_slabs      = E / 128;
-            if (n_slabs * slots >= sched_cu && hip_smem_lim >= q4k_fitq_amd_dec512_fused_lds(1, K)) {
+            constexpr int32_t max_fused_wgs = 64;
+            const int32_t     sched_cu      = (caps != nullptr && caps->sched_units() > 0) ? caps->sched_units() : 32;
+            const size_t      hip_smem_lim  = q4g_fitq_amd_smem_lim(caps);
+            const int32_t     n_slabs       = E / 128;
+            const int32_t     tot_slabs     = n_slabs * slots;
+            if (tot_slabs >= sched_cu && tot_slabs <= max_fused_wgs &&
+                hip_smem_lim >= q4k_fitq_amd_dec512_fused_lds(1, K)) {
                 q4a_fitq_amd_dec ha{};
                 ha.w        = a.down;
                 ha.x_in     = a.act;
@@ -2435,20 +2435,15 @@ void q4g_fitq_moe_down_fast(q4g_stream_t s, const q4a_moe & a, float * scratch, 
                 q4g_fitq_amd_launch_dec512(s, ha, 1, K, (unsigned) n_slabs, (unsigned) slots);
                 hip_done = true;
             } else {
-                q4g_fitq_bump sk_bp{reinterpret_cast<float *>(part_i32),
-                                    (uint64_t) ks * (uint64_t) slots * (uint64_t) E, 0};
-                int32_t *     acc_sk = nullptr;
-                uint32_t *    cnt_sk = nullptr;
-                const int32_t ks_amd =
-                    q4g_fitq_amd_prepare_splitk(s, E, slots, K, 1, 1, caps, sk_view, sk_bp, acc_sk, cnt_sk);
-                if (hip_smem_lim >= q4k_fitq_amd_slab128_fused_lds(1, K, ks_amd)) {
+                const int32_t max_sl  = (sk_view.acc_i32 != nullptr && sk_view.max_tc >= 1) ? sk_view.cap_slabs : 65536;
+                const int32_t ks_plan = q4k_fitq_amd_plan_ks(E, slots, K, 1, caps, max_sl);
+                if (ks_plan == 1 && tot_slabs <= max_fused_wgs &&
+                    hip_smem_lim >= q4k_fitq_amd_slab128_fused_lds(1, K, 1)) {
                     q4a_fitq_amd_dec ha{};
                     ha.w        = a.down;
                     ha.x_in     = a.act;
                     ha.ldx_in   = a.lda;
                     ha.k0_in    = a.k0;
-                    ha.acc_i32  = acc_sk;
-                    ha.done_cnt = cnt_sk;
                     ha.sel      = a.sel;
                     ha.y_moe    = down_tmp;
                     ha.ldy_moe  = E;
@@ -2456,11 +2451,11 @@ void q4g_fitq_moe_down_fast(q4g_stream_t s, const q4a_moe & a, float * scratch, 
                     ha.t_count  = tn;
                     ha.k_il     = k_il;
                     ha.lsel     = a.lsel;
-                    ha.ks       = ks_amd;
+                    ha.ks       = 1;
                     ha.tc_cap   = 1;
                     ha.mode     = 1;
                     ha.shared_x = 0;
-                    q4g_fitq_amd_launch_slab128(s, ha, 1, K, (unsigned) n_slabs, (unsigned) ks_amd, (unsigned) slots);
+                    q4g_fitq_amd_launch_slab128(s, ha, 1, K, (unsigned) n_slabs, 1u, (unsigned) slots);
                     hip_done = true;
                 }
             }

@@ -942,8 +942,9 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 q4g_dec_i8g128_f32x(s, k, n_cu);
             }
 #else
-            const uint64_t rb  = q4_i8g128_row_bytes(a.w.n_in);
-            const uint64_t rfl = rb / sizeof(float);
+            const size_t   smem = gpu_caps(l.dev).smem_per_block;
+            const uint64_t rb   = q4_i8g128_row_bytes(a.w.n_in);
+            const uint64_t rfl  = rb / sizeof(float);
             for (int32_t t0 = 0; t0 < a.T; t0 += 8) {
                 q4a_mm k = a;
                 k.T      = a.T - t0 < 8 ? a.T - t0 : 8;
@@ -955,9 +956,13 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 if (a.col_scale != nullptr) {
                     k.col_scale = a.col_scale + t0;
                 }
-                uint8_t * xq = reinterpret_cast<uint8_t *>(q8_buf(l.dev, rfl * (uint64_t) k.T));
-                q4g_quant_i8g128(s, k.x, k.ldx, k.T, k.w.n_in, xq);
-                q4g_dec_i8g128(s, k, xq, n_cu);
+                if (q4g_dec_i8g128_fused_supported(k, smem)) {
+                    q4g_dec_i8g128_fused(s, k, n_cu);
+                } else {
+                    uint8_t * xq = reinterpret_cast<uint8_t *>(q8_buf(l.dev, rfl * (uint64_t) k.T));
+                    q4g_quant_i8g128(s, k.x, k.ldx, k.T, k.w.n_in, xq);
+                    q4g_dec_i8g128(s, k, xq, n_cu);
+                }
             }
 #endif
             return;
@@ -1240,11 +1245,16 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         }
 #else
         if (q4g_dec_i8g128_multi_supported(a, n)) {
-            const uint64_t rb  = q4_i8g128_row_bytes(a[0].w.n_in);
-            const uint64_t rfl = rb / sizeof(float);
-            uint8_t *      xq  = reinterpret_cast<uint8_t *>(q8_buf(l.dev, rfl * (uint64_t) a[0].T));
-            q4g_quant_i8g128(s_cur, a[0].x, a[0].ldx, a[0].T, a[0].w.n_in, xq);
-            q4g_dec_i8g128_multi(s_cur, a, n, xq, gpu_caps(l.dev).n_cu);
+            const auto & caps = gpu_caps(l.dev);
+            if (q4g_dec_i8g128_fused_supported(a[0], caps.smem_per_block)) {
+                q4g_dec_i8g128_multi_fused(s_cur, a, n, caps.n_cu);
+            } else {
+                const uint64_t rb  = q4_i8g128_row_bytes(a[0].w.n_in);
+                const uint64_t rfl = rb / sizeof(float);
+                uint8_t *      xq  = reinterpret_cast<uint8_t *>(q8_buf(l.dev, rfl * (uint64_t) a[0].T));
+                q4g_quant_i8g128(s_cur, a[0].x, a[0].ldx, a[0].T, a[0].w.n_in, xq);
+                q4g_dec_i8g128_multi(s_cur, a, n, xq, caps.n_cu);
+            }
             return;
         }
 #endif

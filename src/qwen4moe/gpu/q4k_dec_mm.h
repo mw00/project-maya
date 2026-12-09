@@ -2147,6 +2147,218 @@ Q4_DEV void q4k_dec_i8g128_multi(const q4_item & it, const q4a_mm & a, const q4a
     }
 }
 
+template <int B> struct q4d_batch_tag {
+    static constexpr int value = B;
+};
+
+// Cooperative in-LDS T_I8G128 quantisation helper (bit-identical to q4k_quant_i8g128).
+// Batches 2 groups per iteration to overlap global_load_b128 and wave XOR-shuffle latencies at low register count.
+// Caller must execute q4_sync(it) before reading LDS.
+template <int NT, int TC>
+Q4_DEV void q4k_quant_i8g128_lds(const q4_item & it, unsigned char * lds, const float * x, int32_t ldx, int32_t T,
+                                 int32_t n_in, uint64_t xrb) {
+    constexpr int R      = NT / 32;
+    const int     tid    = it.tid();
+    const int     w32    = tid >> 5;
+    const int     lane32 = tid & 31;
+    const int     ng     = n_in >> 7;
+    const bool    xa16   = (((uintptr_t) x & 15u) == 0u) && (TC == 1 || ((ldx & 3) == 0));
+    // Loop count is block-uniform so all 64 lanes of a wave64 participate in the XOR shuffles.
+    const int n_tg   = T * ng;
+    const int n_iter = (n_tg + R - 1) / R;
+
+    auto do_batch = [&](int it0, auto batch_tag) {
+        constexpr int B = decltype(batch_tag)::value;
+        int           t[B], g[B];
+        bool          act[B];
+        float         v0[B], v1[B], v2[B], v3[B], mx[B];
+        Q4_UNROLL
+        for (int b = 0; b < B; ++b) {
+            const int tg = (it0 + b) * R + w32;
+            act[b]       = tg < n_tg;
+            t[b]         = 0;
+            g[b]         = 0;
+            v0[b] = 0.0f; v1[b] = 0.0f; v2[b] = 0.0f; v3[b] = 0.0f;
+            if (act[b]) {
+                if constexpr (TC == 1) {
+                    t[b] = 0;
+                    g[b] = tg;
+                } else {
+                    t[b] = tg / ng;
+                    g[b] = tg - t[b] * ng;
+                }
+                const float * xr = x + (int64_t) t[b] * ldx + g[b] * 128 + 4 * lane32;
+                q4d_ld4_xg(xr, xa16, v0[b], v1[b], v2[b], v3[b]);
+            }
+        }
+        Q4_UNROLL
+        for (int b = 0; b < B; ++b) {
+            if (act[b]) {
+                v0[b] = q4d_finite_f32(v0[b]);
+                v1[b] = q4d_finite_f32(v1[b]);
+                v2[b] = q4d_finite_f32(v2[b]);
+                v3[b] = q4d_finite_f32(v3[b]);
+            }
+            mx[b] = q4_max(q4_max(q4d_abs_f32(v0[b]), q4d_abs_f32(v1[b])),
+                           q4_max(q4d_abs_f32(v2[b]), q4d_abs_f32(v3[b])));
+        }
+        Q4_UNROLL
+        for (int off = 16; off >= 1; off >>= 1) {
+            Q4_UNROLL
+            for (int b = 0; b < B; ++b) {
+                mx[b] = q4_max(mx[b], q4_shfl_xor(it, mx[b], off));
+            }
+        }
+        Q4_UNROLL
+        for (int b = 0; b < B; ++b) {
+            if (act[b]) {
+                const float    sc   = mx[b] / 127.0f;
+                const float    inv  = mx[b] > 0.0f ? (127.0f / mx[b]) : 0.0f;
+                const uint32_t pack = q4d_pack4_i8(v0[b], v1[b], v2[b], v3[b], inv);
+                uint8_t *      yr   = lds + (uint64_t) t[b] * xrb;
+                reinterpret_cast<uint32_t *>(yr)[g[b] * 32 + lane32] = pack;
+                if (lane32 == 0) {
+                    reinterpret_cast<float *>(yr + n_in)[g[b]] = sc;
+                }
+            }
+        }
+    };
+
+    int it_g = 0;
+    for (; it_g + 2 <= n_iter; it_g += 2) {
+        do_batch(it_g, q4d_batch_tag<2>{});
+    }
+    if (it_g < n_iter) {
+        do_batch(it_g, q4d_batch_tag<1>{});
+    }
+}
+
+// Phase 2 of fused in-LDS T_I8G128 decode GEMV: overlaps initial weight prefetch with q4_sync, then runs
+// software-pipelined weight loads + exact ascending group FMA against LDS-quantised activations.
+template <int NT, int TC>
+Q4_DEV void q4k_dec_i8g128_from_lds(const q4_item & it, const unsigned char * lds, const q4a_mm & a, int bx0) {
+    constexpr int   R      = NT / 32;
+    const int       tid    = it.tid();
+    const int       w32    = tid >> 5;
+    const int       lane32 = tid & 31;
+    const int       g4     = lane32 >> 3;
+    const int       l8     = lane32 & 7;
+    const int       r      = (it.bx() - bx0) * R + w32;
+    const uint8_t * base   = q4d_expert(a.w, 0);
+    const bool      live   = base != nullptr && r < a.w.n_out;
+    const int       n_in   = a.w.n_in;
+    const int       ng     = n_in >> 7;
+    const uint64_t  xrb    = q4_i8g128_row_bytes(n_in);
+    const uint8_t * wrow   = live ? (base + (uint64_t) r * a.w.row_bytes) : nullptr;
+    const float *   wsc    = live ? reinterpret_cast<const float *>(wrow + n_in) : nullptr;
+
+    // Issue the first 4-group weight load before the LDS barrier so DRAM latency overlaps with q4_sync.
+    q4f_w4 w_cur{};
+    float  sw_cur = 0.0f;
+    if (live && g4 < ng) {
+        w_cur  = q4d_ld16_g(wrow + g4 * 128 + l8 * 16);
+        sw_cur = wsc[g4];
+    }
+    q4_sync(it);
+
+    float acc[TC];
+    Q4_UNROLL
+    for (int t = 0; t < TC; ++t) {
+        acc[t] = 0.0f;
+    }
+
+    auto process_pass = [&](const q4f_w4 & wv, float sw, int g) {
+        const bool ok = live && g < ng;
+        Q4_UNROLL
+        for (int t = 0; t < TC; ++t) {
+            int32_t idot = 0;
+            float   sc   = 0.0f;
+            if (ok && (TC == 1 || t < a.T)) {
+                const uint8_t * xr = lds + (uint64_t) t * xrb;
+                const q4f_w4    xv = q4f_ld16(xr + g * 128 + l8 * 16);
+                idot               = q4_dp4a((int) wv.v[0], (int) xv.v[0], idot);
+                idot               = q4_dp4a((int) wv.v[1], (int) xv.v[1], idot);
+                idot               = q4_dp4a((int) wv.v[2], (int) xv.v[2], idot);
+                idot               = q4_dp4a((int) wv.v[3], (int) xv.v[3], idot);
+                sc                 = sw * reinterpret_cast<const float *>(xr + n_in)[g];
+            }
+            idot = idot + q4_shfl_xor(it, idot, 4);
+            idot = idot + q4_shfl_xor(it, idot, 2);
+            idot = idot + q4_shfl_xor(it, idot, 1);
+            const float f0 = (float) idot;
+            const float s0 = sc;
+            const float f1 = q4_shfl_xor(it, f0, 8);
+            const float s1 = q4_shfl_xor(it, s0, 8);
+            const float f2 = q4_shfl_xor(it, f0, 16);
+            const float s2 = q4_shfl_xor(it, s0, 16);
+            const float f3 = q4_shfl_xor(it, f1, 16);
+            const float s3 = q4_shfl_xor(it, s1, 16);
+            if (lane32 == 0) {
+                acc[t] = q4_fma(f0, s0, acc[t]);
+                acc[t] = q4_fma(f1, s1, acc[t]);
+                acc[t] = q4_fma(f2, s2, acc[t]);
+                acc[t] = q4_fma(f3, s3, acc[t]);
+            }
+        }
+    };
+
+    if (ng > 0) {
+        int gb = 0;
+        for (; gb + 4 < ng; gb += 4) {
+            q4f_w4    w_nxt{};
+            float     sw_nxt = 0.0f;
+            const int gn     = gb + 4 + g4;
+            if (live && gn < ng) {
+                w_nxt  = q4d_ld16_g(wrow + gn * 128 + l8 * 16);
+                sw_nxt = wsc[gn];
+            }
+            process_pass(w_cur, sw_cur, gb + g4);
+            w_cur  = w_nxt;
+            sw_cur = sw_nxt;
+        }
+        process_pass(w_cur, sw_cur, gb + g4);
+    }
+
+    if (live && lane32 == 0) {
+        Q4_UNROLL
+        for (int t = 0; t < TC; ++t) {
+            if (TC == 1 || t < a.T) {
+                q4k_mm_store<q4::T_I8G128>(a, r, t, acc[t]);
+            }
+        }
+    }
+}
+
+// Fused in-LDS T_I8G128 quantisation + exact ascending group-128 decode GEMV (zero standalone quant_i8g128 launch,
+// zero global xq DRAM round-trip, bit-identical to q4k_quant_i8g128 + q4k_dec_i8g128).
+template <int NT, int TC>
+Q4_DEV void q4k_dec_i8g128_fused(const q4_item & it, unsigned char * lds, const q4a_mm & a, int bx0 = 0) {
+    static_assert(NT == 64 || NT == 128 || NT == 256, "q4k_dec_i8g128_fused: NT is 64, 128 or 256");
+    static_assert(TC == 1 || TC == 2 || TC == 4 || TC == 8, "q4k_dec_i8g128_fused: TC is 1, 2, 4 or 8");
+    const uint64_t xrb = q4_i8g128_row_bytes(a.w.n_in);
+    q4k_quant_i8g128_lds<NT, TC>(it, lds, a.x, a.ldx, a.T, a.w.n_in, xrb);
+    q4k_dec_i8g128_from_lds<NT, TC>(it, lds, a, bx0);
+}
+
+template <int NT, int TC>
+Q4_DEV void q4k_dec_i8g128_multi_fused(const q4_item & it, unsigned char * lds, const q4a_mm & a, const q4a_mm & b,
+                                       const q4a_mm & c, const q4a_mm & d, int s0, int s1, int s2) {
+    static_assert(NT == 64 || NT == 128 || NT == 256, "q4k_dec_i8g128_multi_fused: NT is 64, 128 or 256");
+    static_assert(TC == 1 || TC == 2 || TC == 4 || TC == 8, "q4k_dec_i8g128_multi_fused: TC is 1, 2, 4 or 8");
+    const uint64_t xrb = q4_i8g128_row_bytes(a.w.n_in);
+    q4k_quant_i8g128_lds<NT, TC>(it, lds, a.x, a.ldx, a.T, a.w.n_in, xrb);
+    const int bx = it.bx();
+    if (bx < s0) {
+        q4k_dec_i8g128_from_lds<NT, TC>(it, lds, a, 0);
+    } else if (bx < s0 + s1) {
+        q4k_dec_i8g128_from_lds<NT, TC>(it, lds, b, s0);
+    } else if (bx < s0 + s1 + s2) {
+        q4k_dec_i8g128_from_lds<NT, TC>(it, lds, c, s0 + s1);
+    } else {
+        q4k_dec_i8g128_from_lds<NT, TC>(it, lds, d, s0 + s1 + s2);
+    }
+}
+
 // Fused SwiGLU + in-LDS T_I8G128 quantisation + shared-expert down GEMV (zero global B_SHACT traffic).
 template <int NT, int TC>
 Q4_DEV void q4k_dec_i8g128_swiglu(const q4_item & it, unsigned char * lds, const q4a_mm & a, const float * shgu,
@@ -2287,6 +2499,15 @@ inline bool q4g_dec_i8g128_multi_supported(const q4a_mm * a, int n) {
         }
     }
     return true;
+}
+
+inline bool q4g_dec_i8g128_fused_supported(const q4a_mm & a, size_t smem_per_block = 0) {
+    if (!q4g_dec_i8g128_supported(a)) {
+        return false;
+    }
+    const size_t lds = (size_t) a.T * (size_t) q4_i8g128_row_bytes(a.w.n_in);
+    const size_t cap = (smem_per_block > 0 && smem_per_block < 20480u) ? smem_per_block : 20480u;
+    return lds <= cap;
 }
 
 inline bool q4g_dec_i8g128_swiglu_supported(const q4a_mm & a, const float * shgu, int32_t ld_shgu,
@@ -2562,6 +2783,8 @@ void q4g_dec_i8g128_swiglu_f32(q4g_stream_t s, const q4a_mm & a, const float * s
 void q4g_quant_i8g128(q4g_stream_t s, const float * x, int32_t ldx, int32_t T, int32_t n_in, uint8_t * y);
 void q4g_dec_i8g128(q4g_stream_t s, const q4a_mm & a, const uint8_t * xq, int n_cu);
 void q4g_dec_i8g128_multi(q4g_stream_t s, const q4a_mm * a, int n, const uint8_t * xq, int n_cu);
+void q4g_dec_i8g128_fused(q4g_stream_t s, const q4a_mm & a, int n_cu);
+void q4g_dec_i8g128_multi_fused(q4g_stream_t s, const q4a_mm * a, int n, int n_cu);
 void q4g_dec_i8g128_swiglu(q4g_stream_t s, const q4a_mm & a, const float * shgu, int32_t ld_shgu, int n_cu);
 
 void q4g_dec_bf16_v2(q4g_stream_t s, const q4a_mm & a, int n_cu);

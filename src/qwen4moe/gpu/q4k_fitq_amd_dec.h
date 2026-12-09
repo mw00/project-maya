@@ -112,7 +112,10 @@ inline int32_t q4k_fitq_amd_plan_ks(int32_t N, int32_t n_slots, int32_t K, int32
         wg_cu = 1;
     }
     const int32_t target_ctas = eff_cu * wg_cu;
-    const int32_t max_ks      = n_kt / 16;
+    int32_t       max_ks      = n_kt / 16;
+    if (n_slabs >= 32 && max_ks > 4) {
+        max_ks = 4;  // keep >= 32 K-tiles per split-K CTA and bound atomic contention when slabs >= 32
+    }
     int32_t       ks          = 1;
     while (ks * 2 <= max_ks && n_slabs * ks < target_ctas) {
         ks *= 2;

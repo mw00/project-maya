@@ -77,6 +77,20 @@ __global__ void Q4_LAUNCH_BOUNDS(NT)
 }
 
 template <int NT, int TC>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4k_dec_i8g128_fused_entry(const q4a_mm a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_dec_i8g128_fused<NT, TC>(q4_item(), lds, a, 0);
+}
+
+template <int NT, int TC>
+__global__ void Q4_LAUNCH_BOUNDS(NT)
+    q4k_dec_i8g128_multi_fused_entry(const q4a_mm a, const q4a_mm b, const q4a_mm c, const q4a_mm d, int s0, int s1,
+                                     int s2) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_dec_i8g128_multi_fused<NT, TC>(q4_item(), lds, a, b, c, d, s0, s1, s2);
+}
+
+template <int NT, int TC>
 __global__ void Q4_LAUNCH_BOUNDS(NT)
     q4k_dec_i8g128_swiglu_entry(const q4a_mm a, const float * shgu, int32_t ld_shgu) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
@@ -512,6 +526,77 @@ void q4g_dec_i8g128_multi(q4g_stream_t s, const q4a_mm * a, int n, const uint8_t
 #undef Q4_DEC_I8M_PICK
     Q4_LAUNCH(k, dim3((unsigned) (s0 + s1 + s2 + s3)), dim3((unsigned) nt), 0u, s, b[0], b[1], b[2], b[3], xq, rb, s0,
               s1, s2);
+    Q4G_CHECK(Q4G(GetLastError)());
+#endif
+}
+
+void q4g_dec_i8g128_fused(q4g_stream_t s, const q4a_mm & a, int n_cu) {
+#if defined(Q4_GPU_EMU) && Q4_EMU_WARP < 32
+    (void) s;
+    (void) a;
+    (void) n_cu;
+    throw q4::error("dec_i8g128_fused: requires sub-group width >= 32");
+#else
+    q4a_check_i8g128(a, "dec_i8g128_fused");
+    const int    tc   = q4_gemv_tc(a.T);
+    const int    nt   = q4g_dec_i8g128_nt(a.w.n_out, n_cu);
+    const int    rpb  = nt / 32;
+    const int    grid = (a.w.n_out + rpb - 1) / rpb;
+    const size_t qlds = (size_t) a.T * (size_t) q4_i8g128_row_bytes(a.w.n_in);
+    void (*k)(const q4a_mm) = nullptr;
+#define Q4_DEC_I8F_PICK(TC)                                                                        \
+    k = nt == 64  ? &q4k_dec_i8g128_fused_entry<64, TC>                                            \
+      : nt == 128 ? &q4k_dec_i8g128_fused_entry<128, TC>                                           \
+                  : &q4k_dec_i8g128_fused_entry<256, TC>;
+    switch (tc) {
+        case 1: Q4_DEC_I8F_PICK(1); break;
+        case 2: Q4_DEC_I8F_PICK(2); break;
+        case 4: Q4_DEC_I8F_PICK(4); break;
+        default: Q4_DEC_I8F_PICK(8); break;
+    }
+#undef Q4_DEC_I8F_PICK
+    Q4_LAUNCH(k, dim3((unsigned) grid), dim3((unsigned) nt), qlds, s, a);
+    Q4G_CHECK(Q4G(GetLastError)());
+#endif
+}
+
+void q4g_dec_i8g128_multi_fused(q4g_stream_t s, const q4a_mm * a, int n, int n_cu) {
+#if defined(Q4_GPU_EMU) && Q4_EMU_WARP < 32
+    (void) s;
+    (void) a;
+    (void) n;
+    (void) n_cu;
+    throw q4::error("dec_i8g128_multi_fused: requires sub-group width >= 32");
+#else
+    q4a_mm b[4]    = {};
+    int    tot_out = 0;
+    for (int i = 0; i < n; ++i) {
+        q4a_check_i8g128(a[i], "dec_i8g128_multi_fused");
+        b[i] = a[i];
+        tot_out += a[i].w.n_out;
+    }
+    const int    tc   = q4_gemv_tc(a[0].T);
+    const int    nt   = q4g_dec_i8g128_nt(tot_out, n_cu);
+    const int    rpb  = nt / 32;
+    const int    s0   = (b[0].w.n_out + rpb - 1) / rpb;
+    const int    s1   = (b[1].w.n_out + rpb - 1) / rpb;
+    const int    s2   = n >= 3 ? (b[2].w.n_out + rpb - 1) / rpb : 0;
+    const int    s3   = n >= 4 ? (b[3].w.n_out + rpb - 1) / rpb : 0;
+    const size_t qlds = (size_t) a[0].T * (size_t) q4_i8g128_row_bytes(a[0].w.n_in);
+    void (*k)(const q4a_mm, const q4a_mm, const q4a_mm, const q4a_mm, int, int, int) = nullptr;
+#define Q4_DEC_I8MF_PICK(TC)                                                                       \
+    k = nt == 64  ? &q4k_dec_i8g128_multi_fused_entry<64, TC>                                      \
+      : nt == 128 ? &q4k_dec_i8g128_multi_fused_entry<128, TC>                                     \
+                  : &q4k_dec_i8g128_multi_fused_entry<256, TC>;
+    switch (tc) {
+        case 1: Q4_DEC_I8MF_PICK(1); break;
+        case 2: Q4_DEC_I8MF_PICK(2); break;
+        case 4: Q4_DEC_I8MF_PICK(4); break;
+        default: Q4_DEC_I8MF_PICK(8); break;
+    }
+#undef Q4_DEC_I8MF_PICK
+    Q4_LAUNCH(k, dim3((unsigned) (s0 + s1 + s2 + s3)), dim3((unsigned) nt), qlds, s, b[0], b[1], b[2], b[3], s0, s1,
+              s2);
     Q4G_CHECK(Q4G(GetLastError)());
 #endif
 }
@@ -1432,6 +1517,12 @@ void q4g_dec_mm_check() {
     Q4_DEC_CHK_I8(q4k_dec_i8g128_multi_entry, 64, "q4k_dec_i8g128_multi")
     Q4_DEC_CHK_I8(q4k_dec_i8g128_multi_entry, 128, "q4k_dec_i8g128_multi")
     Q4_DEC_CHK_I8(q4k_dec_i8g128_multi_entry, 256, "q4k_dec_i8g128_multi")
+    Q4_DEC_CHK_I8(q4k_dec_i8g128_fused_entry, 64, "q4k_dec_i8g128_fused")
+    Q4_DEC_CHK_I8(q4k_dec_i8g128_fused_entry, 128, "q4k_dec_i8g128_fused")
+    Q4_DEC_CHK_I8(q4k_dec_i8g128_fused_entry, 256, "q4k_dec_i8g128_fused")
+    Q4_DEC_CHK_I8(q4k_dec_i8g128_multi_fused_entry, 64, "q4k_dec_i8g128_multi_fused")
+    Q4_DEC_CHK_I8(q4k_dec_i8g128_multi_fused_entry, 128, "q4k_dec_i8g128_multi_fused")
+    Q4_DEC_CHK_I8(q4k_dec_i8g128_multi_fused_entry, 256, "q4k_dec_i8g128_multi_fused")
     Q4_DEC_CHK_I8(q4k_dec_i8g128_swiglu_entry, 128, "q4k_dec_i8g128_swiglu")
     Q4_DEC_CHK_I8(q4k_dec_i8g128_swiglu_entry, 256, "q4k_dec_i8g128_swiglu")
     Q4_DEC_CHK_I8(q4k_dec_i8g128_swiglu_f32_entry, 128, "q4k_dec_i8g128_swiglu_f32")

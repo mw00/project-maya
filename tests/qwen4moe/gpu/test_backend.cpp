@@ -2324,6 +2324,38 @@ void test_kernels2_gguf_zero_and_parity(const std::string & gguf_name) {
         CHECK(std::memcmp(y1.data(), y36.data(), y1.size() * 4) == 0,
               "dec_i8g128: T=1 vs T=4 tok0 must be bit-identical");
 
+        // Fused in-LDS quant + dec_i8g128 (single and multi): 0-bit identical to quant_i8g128 + dec_i8g128.
+        CHECK(q4g_dec_i8g128_fused_supported(aq, 65536u), "dec_i8g128_fused: must be supported for T=4");
+        aq.y = dy1;
+        q4g_dec_i8g128_fused(st, aq, 36);
+        aq.y = dy2;
+        q4g_dec_i8g128_fused(st, aq, 170);
+        std::vector<float> qf36(ref.size()), qf170(ref.size());
+        ops->copy(L, qf36.data(), dy1, ref.size() * 4);
+        ops->copy(L, qf170.data(), dy2, ref.size() * 4);
+        ops->sync(L);
+        CHECK(std::memcmp(qf36.data(), y36.data(), ref.size() * 4) == 0 &&
+                  std::memcmp(qf170.data(), y36.data(), ref.size() * 4) == 0,
+              "dec_i8g128_fused: must be 0-bit identical to quant_i8g128 + dec_i8g128 across n_cu");
+        aq1.y = dy2;
+        q4g_dec_i8g128_fused(st, aq1, 36);
+        std::vector<float> qf1((size_t) N_OUT);
+        ops->copy(L, qf1.data(), dy2, qf1.size() * 4);
+        ops->sync(L);
+        CHECK(std::memcmp(qf1.data(), y36.data(), qf1.size() * 4) == 0,
+              "dec_i8g128_fused: T=1 vs T=4 tok0 must be 0-bit identical");
+        q4a_mm i8m_ops[2] = {aq, aq};
+        i8m_ops[0].y      = dy1;
+        i8m_ops[1].y      = dy2;
+        q4g_dec_i8g128_multi_fused(st, i8m_ops, 2, 36);
+        std::vector<float> im0(ref.size()), im1(ref.size());
+        ops->copy(L, im0.data(), dy1, ref.size() * 4);
+        ops->copy(L, im1.data(), dy2, ref.size() * 4);
+        ops->sync(L);
+        CHECK(std::memcmp(im0.data(), y36.data(), ref.size() * 4) == 0 &&
+                  std::memcmp(im1.data(), y36.data(), ref.size() * 4) == 0,
+              "dec_i8g128_multi_fused: must be 0-bit identical to quant_i8g128 + dec_i8g128");
+
         // Direct-FP32-x G32 decode path (q4g_dec_i8g128_f32x) & mixed BF16/T_I8G128 multi path:
         // bit-identical n_cu=36 vs 170 and T=1 vs T=4, and accurate vs BF16 reference.
         aq.y = dy1;
