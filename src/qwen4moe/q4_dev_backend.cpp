@@ -21,6 +21,7 @@
 //
 // STEERING: the refusal direction (--ablate; q4_backend.h steer_kind::ablation) on every device holding trunk layers.
 
+#include "gpu/q4a_attn.h"
 #include "gpu/q4a_head.h"
 #include "q4_ablate_capture.h"
 #include "q4_cal.h"
@@ -1649,8 +1650,16 @@ class dev_backend final : public q4::backend {
         throw error("GPU backend: tap buffer missing for layer " + std::to_string(il));
     }
 
+    // The fast decode attention scans a context in partial slots, q4a_attn_slots of them to a block, and a device
+    // runs about one slot a compute unit at a time. With scaling active the slots are the whole blocks nearest to the
+    // device's units: 80, 82 or 84 units run one block (most of a second would wait behind the first), 108 or 128 run
+    // two. Two blocks at most: more has not been run. Without scaling: one block, as always.
     static int32_t dev_attn_slots(const q4_dev_info & di) {
-        return (di.caps.high_cu() && di.caps.n_cu > 84) ? 128 : 64;
+        if (!di.caps.high_cu()) {
+            return q4a_attn_slots;
+        }
+        const int32_t blocks = ((int32_t) di.caps.n_cu + q4a_attn_slots / 2) / q4a_attn_slots;
+        return q4a_attn_slots * std::max<int32_t>(1, std::min<int32_t>(blocks, 2));
     }
 
     // the second, small set of scratch a lending backend keeps for short steps (0 when it does not lend)
