@@ -11,8 +11,8 @@ model list and the Models page show it first, and it is pre-selected wherever yo
 - **One file holds the whole model.** A FITQ model is a folder with exactly one `model.fitq` and the model's small text
   files beside it (`tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja`, `config.json`). The `.fitq` file
   holds the trunk, the MTP drafting layer and the n-gram table. So a FITQ quant needs no separate table file (`--ple`)
-  and can draft with the layer inside the file; where your GPU also holds it, the setup adds the GGUF quants' Q8_0
-  drafter file, which drafts better (see "What works as for the GGUF quants").
+  and drafts with the layer inside the file; the GGUF quants' separate Q8_0 drafter file is an option (see "What works
+  as for the GGUF quants").
 - **How the weights are stored.** Each weight matrix is kept in a rotated basis (a fast Walsh-Hadamard transform with
   sign flips), and its values are packed with a trellis code of 2 to 6 bits a weight that decodes to 8-bit integers
   with a few integer operations and no lookup table. Rows carry their own scale. Small or sensitive matrices are kept
@@ -128,9 +128,11 @@ A CPU with both AVX-512 and AVX-VNNI runs the AVX-512 kernels.
 
 - the chat and tool-calling API, reasoning efforts, the model's own sampling defaults and chat template;
 - pictures, with the same `mmproj` file as the GGUF quants;
-- drafting (`--drafting auto|mtp|off`): with the GGUF quants' Q8_0 drafter file (`mtp-Qwen4-35B-A3B-20261207-Q8_0.gguf`,
-  2.0 GB, from Maya's repo) where your GPU holds it as well - it drafts better than the layer inside `model.fitq`, with
-  the same answers - else with the layer inside the file (`--qwen4moe-mtp builtin` picks that by hand);
+- drafting (`--drafting auto|mtp|off`): with the MTP layer inside `model.fitq` by default, on every PC, so the setup
+  downloads no drafter file. `--qwen4moe-mtp q8` asks for the GGUF quants' separate Q8_0 drafter file instead
+  (`mtp-Qwen4-35B-A3B-20261207-Q8_0.gguf`, 2.0 GB, from Maya's repo): same answers, about 0.9 GB more VRAM, and no
+  faster than the layer inside the file. The setup downloads it when asked for, and a later setup keeps that choice;
+  `--qwen4moe-mtp builtin` goes back to the layer inside the file;
 - refusal ablation (the same direction file as the GGUF quants: the model's hidden size is the same);
 - the Monitor page's counters, the Models page's memory figures and context menu.
 
@@ -150,7 +152,7 @@ A CPU with both AVX-512 and AVX-VNNI runs the AVX-512 kernels.
 | `MAYA_Q4_DENSE8_IMMA` (unset: as `MAYA_Q4_FITQ_IMMA`) / `auto` / `on` / `off` | the same for the 8-bit dense layers (`MAYA_Q4_GPU_DENSE8`) |
 | `MAYA_Q4_SM75_TC=auto` (default) / `on` / `off` | NVIDIA compute capability 7.5: the tensor-core kernels of that generation for the DeltaNet prompt step and the attention scores, after a self-check (see "RTX 20 class cards"); `on` also reports when the card or the build cannot run them, `off` never uses them |
 | `--drafting off` | no drafting (plain decoding) |
-| `--qwen4moe-mtp q8` / `builtin` | draft with the Q8_0 drafter file / with the MTP layer inside `model.fitq` |
+| `--qwen4moe-mtp q8` / `builtin` | draft with the separate Q8_0 drafter file / with the MTP layer inside `model.fitq` (the default) |
 | `MAYA_Q4_GPU_RAM_EXPERTS=auto` (default) / `cpu` / `gpu` | where the routed experts kept in RAM (a card too small for all of them) are computed: `auto` measures both once on your PC, keeps the faster in the calibration file and says it at the start; `cpu` and `gpu` force one side. Same answers either way |
 | `--qwen4moe-quant <name>` | another quant than the recommended one |
 

@@ -56,7 +56,7 @@ Unsloth's 23 GGUF quants at one pinned revision of
 its engram table (unsloth) or the standalone table from Maya's repo (ISTA-DASLab); the sizes below are the files' sizes in GB (the setup rounds the total to whole GB): the main
 file(s) (what goes to the GPUs, or to RAM), the engram table (kept in RAM), and the whole download.
 
-The setup downloads the weights from unsloth's or ISTA-DASLab's repo and the side files - the engram table each quant reads, the updated Q8_0 MTP drafter (`MTP/mtp-Qwen4-35B-A3B-20261207-Q8_0.gguf`) and the vision projector (`mmproj-*.gguf`) - from Maya's own repo,
+The setup downloads the weights from unsloth's or ISTA-DASLab's repo and the side files - the engram table each quant reads, the updated Q8_0 MTP drafter (`MTP/mtp-Qwen4-35B-A3B-20261207-Q8_0.gguf`; for a FITQ quant only when asked for) and the vision projector (`mmproj-*.gguf`) - from Maya's own repo,
 [peasantsmith/Qwen4-35B-A3B-Maya-GGUF](https://huggingface.co/peasantsmith/Qwen4-35B-A3B-Maya-GGUF). The engram table arrives as a file of its
 own (`engram/<type>.gguf_file`), which the engine reads with `--ple`, so unsloth's quant's last part is not downloaded; a
 quant already installed with that part keeps it and downloads nothing more. ISTA-DASLab's four GSQ-RCO quants pair with Maya's Q8_0 engram table (`engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file`).
@@ -131,7 +131,7 @@ its standard speed test, and `--check --model qwen4` only checks the PC and prin
 
 ## Drafting
 
-Every main file carries the model's MTP block (`blk.40`), and Maya also hosts the updated 2.0 GB Q8_0 MTP drafter (`MTP/mtp-Qwen4-35B-A3B-20261207-Q8_0.gguf`, passed via `--mtp`). Setup defaults to the updated Q8_0 drafter (`--qwen4moe-mtp q8`), sharing matching embedding and output weights with the trunk to keep extra VRAM low; `--qwen4moe-mtp builtin` keeps the main file's built-in MTP block. The default draft window is `4` (up to 3 drafted tokens per step), and `--drafting auto` measures the best drafting mode and window on your PC and saves it to `<model folder>/maya-qwen4moe/qwen4moe-calibration-<quant>.txt` (`--drafting off` disables drafting; on 12 GB Intel Arc cards drafting defaults to off).
+Every main file carries the model's MTP block (`blk.40`), and Maya also hosts the updated 2.0 GB Q8_0 MTP drafter (`MTP/mtp-Qwen4-35B-A3B-20261207-Q8_0.gguf`, passed via `--mtp`). For the GGUF quants the setup defaults to the updated Q8_0 drafter (`--qwen4moe-mtp q8`), sharing matching embedding and output weights with the trunk to keep extra VRAM low; `--qwen4moe-mtp builtin` keeps the main file's built-in MTP block. A FITQ quant drafts with the MTP layer inside its `model.fitq` by default and downloads no drafter file; `--qwen4moe-mtp q8` asks for the Q8_0 drafter file there too ([qwen4moe/FITQ.md](qwen4moe/FITQ.md)). The default draft window is `4` (up to 3 drafted tokens per step), and `--drafting auto` measures the best drafting mode and window on your PC and saves it to `<model folder>/maya-qwen4moe/qwen4moe-calibration-<quant>.txt` (`--drafting off` disables drafting; on 12 GB Intel Arc cards drafting defaults to off).
 
 ## Pictures
 
