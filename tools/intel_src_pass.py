@@ -314,7 +314,7 @@ LINE_PATCH = {
     ),
     "src/ds4/ds4_iq.cu": (   # (the gate / up's PAIR form for IQ3_XXS's token form alone: on Intel not RW 1's bits -
                              #  hy4_experts_test's token vs window form - so the token form takes the window's RW 1)
-        (2095, "(T == kIQ2_XXS || (T == kIQ3_XXS && NE == 1))", "(T == kIQ2_XXS)"),
+        (2097, "(T == kIQ2_XXS || (T == kIQ3_XXS && NE == 1))", "(T == kIQ2_XXS)"),
     ),
     "src/program/generate.cpp": (   # (the start's plain line: how the model is held)
         (1150, "const auto st = model.fast_stats();",
@@ -412,7 +412,7 @@ LINE_PATCH = {
 # maya-hy4's AMD-only conditions (KEEP_AMD above): AMD's device names (gcnArchName), occupancy attribute, register pins
 # and the K-quants' minimum forms its ROCm build chose; Intel takes NVIDIA's plain side
 KEEP_AMD.update({"src/hy4/hy4_kernels.cu": (1287, 3509), "src/hy4/hy4_model.cu": (3248, 3365),
-                 "src/hy4/hy4_vision.cu": (425,), "src/ds4/ds4_iq.cu": (512, 530, 2167, 2513)})
+                 "src/hy4/hy4_vision.cu": (425,), "src/ds4/ds4_iq.cu": (512, 530, 2169, 2515)})
 
 
 def patch_sites(lines: list, name: str) -> dict:
