@@ -15,9 +15,153 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <string>
+#if defined(__linux__)
+#    include <dlfcn.h>
+#endif
 
 namespace {
+
+#if defined(__linux__)
+bool is_wsl2_linux() {
+    static const bool v = [] {
+        auto has_wsl2 = [](const char * path) {
+            std::ifstream f(path);
+            std::string   s;
+            if (!f || !std::getline(f, s)) {
+                return false;
+            }
+            for (char & c : s) {
+                if (c >= 'A' && c <= 'Z') {
+                    c = (char) (c - 'A' + 'a');
+                }
+            }
+            return s.find("microsoft-standard") != std::string::npos || s.find("wsl2") != std::string::npos;
+        };
+        return has_wsl2("/proc/sys/kernel/osrelease") || has_wsl2("/proc/version");
+    }();
+    return v;
+}
+
+void wsl2_sycl_env_init() {
+    // On WSL2 Level Zero V2, immediate command lists stall SYCL command graphs and add per-launch overhead;
+    // batched command lists (UR_L0_USE_IMMEDIATE_COMMANDLISTS=0) match Windows graph and launch behaviour.
+    // Keeping copies on the compute engine (UR_L0_USE_COPY_ENGINE=0) avoids cross-engine /dev/dxg handoffs
+    // between CCS and the blitter engine on every per-layer D2D/D2H copy and expert swap.
+    if (is_wsl2_linux()) {
+        if (std::getenv("UR_L0_USE_IMMEDIATE_COMMANDLISTS") == nullptr) {
+            ::setenv("UR_L0_USE_IMMEDIATE_COMMANDLISTS", "0", 0);
+        }
+        if (std::getenv("UR_L0_USE_COPY_ENGINE") == nullptr) {
+            ::setenv("UR_L0_USE_COPY_ENGINE", "0", 0);
+        }
+    }
+}
+
+// Query live WDDM dedicated VRAM budget on WSL2 via Microsoft's libdxcore.so (zero link dependency).
+// Matches Windows's ext_intel_free_memory so WSL2 adapts dynamically to Windows host VRAM usage without
+// overcommitting GDDR6 into shared system RAM or wasting VRAM on a quiet desktop.
+uint64_t wsl2_dxcore_free_vram(uint64_t total) {
+    struct dx_guid {
+        uint32_t d1;
+        uint16_t d2, d3;
+        uint8_t  d4[8];
+    };
+    struct dx_unk_vtbl {
+        int32_t (*query_interface)(void *, const dx_guid *, void **);
+        uint32_t (*add_ref)(void *);
+        uint32_t (*release)(void *);
+    };
+    struct dx_fac_vtbl {
+        dx_unk_vtbl base;
+        int32_t (*create_list)(void *, uint32_t, const dx_guid *, const dx_guid *, void **);
+    };
+    struct dx_list_vtbl {
+        dx_unk_vtbl base;
+        int32_t (*get_adapter)(void *, uint32_t, const dx_guid *, void **);
+        uint32_t (*get_count)(void *);
+    };
+    struct dx_ad_vtbl {
+        dx_unk_vtbl base;
+        uint8_t (*is_valid)(void *);
+        uint8_t (*is_attr_supported)(void *, const dx_guid *);
+        uint8_t (*is_prop_supported)(void *, uint32_t);
+        int32_t (*get_prop)(void *, uint32_t, size_t, void *);
+        int32_t (*get_prop_size)(void *, uint32_t, size_t *);
+        uint8_t (*is_state_supported)(void *, uint32_t);
+        int32_t (*query_state)(void *, uint32_t, size_t, const void *, size_t, void *);
+    };
+    struct dx_obj {
+        void * vtbl;
+    };
+    struct dx_budget_in {
+        uint32_t node;
+        uint32_t seg;
+    };
+    struct dx_budget_out {
+        uint64_t budget, usage, avail_res, cur_res;
+    };
+
+    void * h = ::dlopen("/usr/lib/wsl/lib/libdxcore.so", RTLD_LAZY);
+    if (h == nullptr) {
+        return 0;
+    }
+    using create_fn_t = int32_t (*)(const dx_guid *, void **);
+    auto create_fn    = reinterpret_cast<create_fn_t>(::dlsym(h, "DXCoreCreateAdapterFactory"));
+    if (create_fn == nullptr) {
+        ::dlclose(h);
+        return 0;
+    }
+    const dx_guid iid_factory  = {0x78ee5945u, 0xc36eu, 0x4b13u, {0xa6, 0x69, 0x00, 0x5d, 0xd1, 0x1c, 0x0f, 0x06}};
+    const dx_guid iid_list     = {0x526c7776u, 0x40e9u, 0x459bu, {0xb7, 0x11, 0xf3, 0x2a, 0xd7, 0x6d, 0xfc, 0x28}};
+    const dx_guid iid_adapter  = {0xf0db4c7fu, 0xfe5au, 0x42a2u, {0xbd, 0x62, 0xf2, 0xa6, 0xcf, 0x6f, 0xc8, 0x3e}};
+    const dx_guid attr_compute = {0x248e2800u, 0xa793u, 0x4724u, {0xab, 0xaa, 0x23, 0xa6, 0xde, 0x1b, 0xe0, 0x90}};
+
+    uint64_t best_free = 0;
+    uint64_t best_diff = UINT64_MAX;
+    void *   fac_p     = nullptr;
+    if (create_fn(&iid_factory, &fac_p) >= 0 && fac_p != nullptr) {
+        auto * fac = static_cast<dx_obj *>(fac_p);
+        auto * fvt = static_cast<dx_fac_vtbl *>(fac->vtbl);
+        void * lst_p = nullptr;
+        if (fvt->create_list(fac, 1u, &attr_compute, &iid_list, &lst_p) >= 0 && lst_p != nullptr) {
+            auto *         lst = static_cast<dx_obj *>(lst_p);
+            auto *         lvt = static_cast<dx_list_vtbl *>(lst->vtbl);
+            const uint32_t n   = lvt->get_count(lst);
+            for (uint32_t i = 0; i < n; ++i) {
+                void * ad_p = nullptr;
+                if (lvt->get_adapter(lst, i, &iid_adapter, &ad_p) < 0 || ad_p == nullptr) {
+                    continue;
+                }
+                auto *   ad    = static_cast<dx_obj *>(ad_p);
+                auto *   avt   = static_cast<dx_ad_vtbl *>(ad->vtbl);
+                uint8_t  is_hw = 0, is_igpu = 0;
+                uint64_t ded = 0;
+                avt->get_prop(ad, 7u, sizeof(ded), &ded);       // DedicatedAdapterMemory
+                avt->get_prop(ad, 11u, sizeof(is_hw), &is_hw);  // IsHardware
+                avt->get_prop(ad, 12u, sizeof(is_igpu), &is_igpu);
+                if (is_hw != 0 && is_igpu == 0 && ded > (4ull << 30)) {
+                    const dx_budget_in bi{0u, 0u};
+                    dx_budget_out      bo{};
+                    if (avt->query_state(ad, 1u, sizeof(bi), &bi, sizeof(bo), &bo) >= 0 && bo.budget > bo.usage) {
+                        const uint64_t diff = ded > total ? (ded - total) : (total - ded);
+                        if (diff < best_diff) {
+                            best_diff = diff;
+                            best_free = bo.budget - bo.usage;
+                        }
+                    }
+                }
+                avt->base.release(ad);
+            }
+            lvt->base.release(lst);
+        }
+        fvt->base.release(fac);
+    }
+    ::dlclose(h);
+    return best_free;
+}
+#endif
 
 [[noreturn]] void ctx_fail(const std::string & what) {
     throw q4::error("q4s_ctx: " + what);
@@ -75,17 +219,38 @@ std::string arch_name(const sycl::device & d) {
 }
 
 // free device memory where the runtime reports it (Level Zero: aspect ext_intel_free_memory, which may need
-// ZES_ENABLE_SYSMAN=1); else the total, as the CUDA/HIP contexts cannot do better on an integrated GPU either
-uint64_t free_memory(const sycl::device & d, uint64_t total) {
+// ZES_ENABLE_SYSMAN=1); else the total, as the CUDA/HIP contexts cannot do better on an integrated GPU either.
+// On WSL2 discrete GPUs, /dev/dxg does not report Windows host VRAM usage through ext_intel_free_memory; reserve a
+// modest WDDM desktop headroom so WSL2 does not overcommit GDDR6 into shared system memory when Windows apps are open.
+uint64_t free_memory(const sycl::device & d, uint64_t total, bool is_integrated) {
 #if defined(SYCL_EXT_INTEL_DEVICE_INFO) && SYCL_EXT_INTEL_DEVICE_INFO >= 5
     if (d.has(sycl::aspect::ext_intel_free_memory)) {
         try {
-            return (uint64_t) d.get_info<sycl::ext::intel::info::device::free_memory>();
+            const uint64_t f = (uint64_t) d.get_info<sycl::ext::intel::info::device::free_memory>();
+            if (f > 0) {
+                return f;
+            }
         } catch (const sycl::exception &) {
         }
     }
 #else
     (void) d;
+#endif
+#if defined(__linux__)
+    if (is_wsl2_linux() && !is_integrated && total > (4ull << 30)) {
+        const uint64_t dx_free = wsl2_dxcore_free_vram(total);
+        if (dx_free > (1ull << 30)) {
+            // Reserve a small WSL2 Level Zero runtime margin inside the live WDDM budget so GDDR6 is never
+            // evicted to shared system RAM when Windows apps (DWM/browser) share the adapter.
+            const uint64_t rt_pad = 192ull << 20;
+            const uint64_t capped = std::min(dx_free, total);
+            return capped > rt_pad ? capped - rt_pad : capped;
+        }
+        const uint64_t wddm_pad = std::min<uint64_t>(1024ull << 20, total / 12);
+        return total > wddm_pad ? total - wddm_pad : total;
+    }
+#else
+    (void) is_integrated;
 #endif
     return total;
 }
@@ -360,9 +525,9 @@ void q4s_ops_base::impl::init(const std::vector<sycl::device> & chosen) {
         int raw_units    = 0;
         di.n_cu          = compute_units(d.d, di.arch, raw_units);
         di.mem_total     = d.d.get_info<sycl::info::device::global_mem_size>();
-        di.mem_free      = free_memory(d.d, di.mem_total);
-        di.max_alloc     = d.d.get_info<sycl::info::device::max_mem_alloc_size>();
         di.integrated    = integrated(d.d);
+        di.mem_free      = free_memory(d.d, di.mem_total, di.integrated);
+        di.max_alloc     = d.d.get_info<sycl::info::device::max_mem_alloc_size>();
 #if defined(SYCL_EXT_ONEAPI_GRAPH)
         const char * prof_env = std::getenv("Q4_PROF");
         const bool   prof_on  = prof_env != nullptr && std::atoi(prof_env) != 0;
@@ -443,6 +608,9 @@ void q4s_ops_base::impl::init(const std::vector<sycl::device> & chosen) {
 }
 
 q4s_ops_base::q4s_ops_base(const std::vector<int> & devices) : p_(new impl) {
+#if defined(__linux__)
+    wsl2_sycl_env_init();
+#endif
     try {
         // Prefer the Level Zero platform when a GPU is available on it (supports SYCL command graphs, peer access,
         // free_memory queries, and lower submission overhead than OpenCL); else the first platform with a GPU, else
@@ -528,7 +696,7 @@ int q4s_ops_base::n_devices() const {
 q4_dev_info q4s_ops_base::info(int dev) const {
     p_->check_dev(dev);
     q4_dev_info di = p_->devs[(size_t) dev].info;
-    di.mem_free    = free_memory(p_->devs[(size_t) dev].d, di.mem_total);
+    di.mem_free    = free_memory(p_->devs[(size_t) dev].d, di.mem_total, di.integrated);
     return di;
 }
 
