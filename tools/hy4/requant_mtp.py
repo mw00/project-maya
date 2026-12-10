@@ -39,7 +39,7 @@ CHUNK_ROWS = 2048   # rows a ggml_quantize_chunk call
 def _load_ggml(path: str):
     if not path:
         raise SystemExit("no libggml-base: give --ggml-base or set GGML_BASE")
-    p = pathlib.Path(path)
+    p = pathlib.Path(path).resolve()   # (os.add_dll_directory wants an absolute folder)
     if os.name == "nt":
         os.add_dll_directory(str(p.parent))   # its sibling ggml DLLs
     lib = ctypes.CDLL(str(p))
@@ -69,19 +69,20 @@ def main(argv=None) -> int:
         u = np.asarray(t.data).view(np.uint16).astype(np.uint32) << 16
         return u.view(np.float32).reshape([int(x) for x in reversed(t.shape)])
 
-    def quant(f32, qt):
-        n = f32.shape[-1]
-        rows = f32.size // n
+    def quant_bf16(t, qt):   # BF16 rows -> qt, CHUNK_ROWS rows at a time: only one chunk is ever widened to f32
+        n = int(t.shape[0])
+        raw = np.asarray(t.data).view(np.uint16).reshape(-1, n)
+        rows = raw.shape[0]
         bs, ts = gguf.constants.GGML_QUANT_SIZES[qt]
-        out = np.empty(rows * n // bs * ts, np.uint8)
-        flat = np.ascontiguousarray(f32.reshape(rows, n))
+        out = np.empty(rows * (n // bs) * ts, np.uint8)
         off = 0
         for r0 in range(0, rows, CHUNK_ROWS):
             k = min(CHUNK_ROWS, rows - r0)
-            off += lib.ggml_quantize_chunk(int(qt), flat[r0:r0 + k].ctypes.data, out[off:].ctypes.data, 0, k, n, None)
+            f32 = np.ascontiguousarray((raw[r0:r0 + k].astype(np.uint32) << 16).view(np.float32))
+            off += lib.ggml_quantize_chunk(int(qt), f32.ctypes.data, out[off:].ctypes.data, 0, k, n, None)
         if off != out.nbytes:
             raise SystemExit("ggml_quantize_chunk wrote %d bytes, expected %d" % (off, out.nbytes))
-        return out.reshape(list(f32.shape[:-1]) + [n // bs * ts])
+        return out.reshape([int(x) for x in reversed(t.shape[1:])] + [n // bs * ts])
 
     r = gguf.GGUFReader(a.src)
     w = gguf.GGUFWriter(a.out, arch=r.fields[gguf.Keys.General.ARCHITECTURE].contents(), endianess=r.endianess)
@@ -91,31 +92,46 @@ def main(argv=None) -> int:
         w.add_key_value(f.name, f.contents(), f.types[0],
                         sub_type=f.types[-1] if f.types[0] == gguf.GGUFValueType.ARRAY else None)
 
-    plan = []
-    for t in r.tensors:
+    def target(t):   # the type a tensor is written as
         if t.tensor_type != Q.BF16:
-            data, qt = t.data, t.tensor_type
-        else:
-            f32 = bf16_f32(t)
-            n = int(t.shape[0])
-            if t.name.endswith(EXPERTS) and n % 256 == 0:
-                qt = Q.Q3_K
-            elif t.name.endswith("indexer.proj.weight") and a.indexer_proj == "f32":
-                qt = Q.F32
-            else:
-                qt = Q.Q8_0 if n % 32 == 0 else Q.F32
-            data = f32 if qt == Q.F32 else quant(f32, qt)
-        print("%-40s %-16s %5s -> %-5s %13d B" % (t.name, list(map(int, t.shape)), t.tensor_type.name, qt.name,
-                                                  data.nbytes), flush=True)
-        plan.append(data)
+            return t.tensor_type
+        n = int(t.shape[0])
+        if t.name.endswith(EXPERTS) and n % 256 == 0:
+            return Q.Q3_K
+        if t.name.endswith("indexer.proj.weight") and a.indexer_proj == "f32":
+            return Q.F32
+        return Q.Q8_0 if n % 32 == 0 else Q.F32
+
+    def nbytes(t, qt):   # its size in the file, known before any data is made
+        if qt == t.tensor_type:
+            return int(t.data.nbytes)
+        n, rows = int(t.shape[0]), int(t.n_elements) // int(t.shape[0])
+        if qt == Q.F32:
+            return rows * n * 4
+        bs, ts = gguf.constants.GGML_QUANT_SIZES[qt]
+        return rows * (n // bs) * ts
+
+    # pass 1: the tensor infos (the header needs every size); pass 2: each tensor made and written in turn, so only one
+    # is held in RAM at a time
+    types = [target(t) for t in r.tensors]
+    for t, qt in zip(r.tensors, types):
         # the writer takes numpy order and reverses it for the header: t.shape as is would write every matrix
         # transposed (same size, refused at load: "Q8_0 [1024, 3072, 1], expected [3072, 1024, 1]")
-        w.add_tensor_info(t.name, [int(x) for x in reversed(t.shape)], np.float32, data.nbytes, qt)
+        w.add_tensor_info(t.name, [int(x) for x in reversed(t.shape)], np.float32, nbytes(t, qt), qt)
     w.write_header_to_file()
     w.write_kv_data_to_file()
     w.write_ti_data_to_file()
-    for data in plan:
+    for t, qt in zip(r.tensors, types):
+        if qt == t.tensor_type:
+            data = t.data
+        else:
+            data = bf16_f32(t) if qt == Q.F32 else quant_bf16(t, qt)
+        if data.nbytes != nbytes(t, qt):
+            raise SystemExit("%s: %d bytes made, %d in the header" % (t.name, data.nbytes, nbytes(t, qt)))
+        print("%-40s %-16s %5s -> %-5s %13d B" % (t.name, list(map(int, t.shape)), t.tensor_type.name, qt.name,
+                                                  data.nbytes), flush=True)
         w.write_tensor_data(data, tensor_endianess=r.endianess)
+        del data
     w.close()
 
     h = hashlib.sha256()
