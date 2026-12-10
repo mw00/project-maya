@@ -393,7 +393,8 @@
     "setting:MAYA_IK2_REPLY_REUSE",
     "setting:MAYA_LING_REPLY_REUSE",
     "setting:MAYA_MM3_REPLY_REUSE",
-    "setting:MAYA_REPLY_REUSE_DEBUG"
+    "setting:MAYA_REPLY_REUSE_DEBUG",
+    "setting:MAYA_REUSE_CHECK"
    ],
    "status": "partial: prefix reuse is built and reported (DONE reused; tests/qwen4moe/test_serve.cpp test_cache and the contract test) on the restore points of tests/qwen4moe/test_convo.cpp; a switch that turns reuse off for a cold measurement (GEN cold=1) is not built: 3A (Checks and measurements)",
    "qwen4moe": [
@@ -2264,7 +2265,9 @@
    "covers": [
     "setting:HY4_*",
     "setting:HY4_GEMV_OLD",
-    "setting:MAYA_IQ*"
+    "setting:MAYA_IQ*",
+    "flag:--pin-experts",
+    "flag:--pin-engram"
    ],
    "status": "n/a: maya-hy4's own kernel, launch, lane and I/O switches (A/B arms, traces, fusions); maya-qwen4moe's kernels are its own (4.1-4.5) and take their own MAYA_Q4_* switches"
   },
