@@ -50,6 +50,7 @@
 #include <numeric>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 
@@ -791,6 +792,18 @@ class dev_backend final : public q4::backend {
                 }
             }
             pt.taps_dev.clear();
+            if (pt.hop_out_pinned) {
+                for (float * p : pt.hop_out) {
+                    if (p != nullptr) {
+                        try {
+                            ops_->release(pt.dev, p, q4_mem::host_pinned);
+                        } catch (...) {
+                        }
+                    }
+                }
+                pt.hop_out.clear();
+                pt.hop_out_pinned = false;
+            }
         }
         try {
             tiers_.reset();
@@ -1301,15 +1314,14 @@ class dev_backend final : public q4::backend {
                     ev_rec_up = ops_->event_record(parts_[0].L);
                 }
                 const auto t_step = std::chrono::steady_clock::now();
-                run_step(st);
+                const bool stage_argmax = want_argmax && n_out > 0;
+                run_step(st, stage_argmax);
                 parts_[0].f.before_ple = nullptr;
                 if (n_out > 0) {
                     if (want_argmax) {
                         int32_t * dst = all ? (argmax_rows.data() + done)
                                             : (argmax_rows.resize(1, -1), argmax_rows.data());
                         const dev_part & hp_dev = parts_[(size_t) head_dev_];
-                        ops_->argmax_rows(hp_dev.L, hp_dev.f.logits, n_out, (int32_t) V, argmax_scratch_,
-                                          argmax_out_dev_);
                         ops_->copy(hp_dev.L, dst, argmax_out_dev_, (size_t) n_out * sizeof(int32_t));
                         if (tap_ids_.empty() && !swap_on_) {
                             hip_head_synced = true;
@@ -1711,8 +1723,6 @@ class dev_backend final : public q4::backend {
                 const q4_step st  = builder_->build(S.cells, si, rec);
                 upload_step_record(hp_dev, st, rec, hp_dev.L, hp_dev.rec_slots[0]);
                 const auto t_step = std::chrono::steady_clock::now();
-                run_mtp_step(hp_dev, st, i & 1);
-                ops_->fill(hp_dev.L, draft_buf_, 0, sizeof(int32_t));
                 q4a_head ha{};
                 ha.logits  = hp_dev.f.logits;
                 ha.n_vocab = v_draft;
@@ -1724,7 +1734,10 @@ class dev_backend final : public q4::backend {
                 ha.tokens  = reinterpret_cast<int32_t *>(draft_buf_ + 16);
                 ha.p_top   = reinterpret_cast<float *>(draft_buf_ + 32);
                 ha.scratch = reinterpret_cast<q4a_top *>(draft_buf_ + 128);
-                ops_->draft_pick(hp_dev.L, ha);
+                if (!run_mtp_step(hp_dev, st, i & 1, &ha)) {
+                    ops_->fill(hp_dev.L, draft_buf_, 0, sizeof(int32_t));
+                    ops_->draft_pick(hp_dev.L, ha);
+                }
                 uint8_t res_h[48];
                 ops_->copy(hp_dev.L, res_h, draft_buf_, sizeof(res_h));
                 {
@@ -1777,6 +1790,7 @@ class dev_backend final : public q4::backend {
         std::vector<uint8_t *> rec_slots;
         std::vector<float *>   hop_in;
         std::vector<float *>   hop_out;
+        bool                   hop_out_pinned = false;
         float *               abl_dev = nullptr;
         std::vector<void *>   allocs;
         uint64_t              alloc_bytes = 0;
@@ -1903,7 +1917,8 @@ class dev_backend final : public q4::backend {
         if (d > 0 && hop_cap_ > 0) {
             fixed += (uint64_t) pipe_slots_ * (uint64_t) hop_cap_ * (uint64_t) hp.hc_dim() * sizeof(float);
         }
-        if (d + 1 < n_dev_ && hop_cap_ > 0 && parts_[(size_t) d].di.backend == "hip") {
+        if (d + 1 < n_dev_ && hop_cap_ > 0 && parts_[(size_t) d].di.backend == "hip" &&
+            !parts_[(size_t) d].di.integrated) {
             fixed += (uint64_t) pipe_slots_ * (uint64_t) hop_cap_ * (uint64_t) hp.hc_dim() * sizeof(float);
         }
         const int32_t attn_slots = dev_attn_slots(parts_[(size_t) d].di);
@@ -1941,7 +1956,7 @@ class dev_backend final : public q4::backend {
         if (pt.dev > 0 && hop_cap_ > 0) {
             n.fixed += (uint64_t) pipe_slots_ * (uint64_t) hop_cap_ * (uint64_t) hp.hc_dim() * sizeof(float);
         }
-        if (pt.dev + 1 < n_dev_ && hop_cap_ > 0 && pt.di.backend == "hip") {
+        if (pt.dev + 1 < n_dev_ && hop_cap_ > 0 && pt.di.backend == "hip" && !pt.di.integrated) {
             n.fixed += (uint64_t) pipe_slots_ * (uint64_t) hop_cap_ * (uint64_t) hp.hc_dim() * sizeof(float);
         }
         const int32_t attn_slots = dev_attn_slots(pt.di);
@@ -2943,8 +2958,36 @@ class dev_backend final : public q4::backend {
             if (d + 1 < n_dev_ && hop_cap_ > 0 && pt.di.backend == "hip") {
                 const uint64_t hop_b = (uint64_t) hop_cap_ * (uint64_t) hp.hc_dim() * sizeof(float);
                 pt.hop_out.resize((size_t) pipe_slots_, nullptr);
-                for (int s = 0; s < pipe_slots_; ++s) {
-                    pt.hop_out[(size_t) s] = static_cast<float *>(take(pt, hop_b, "the inter-GPU hop send buffer"));
+                pt.hop_out_pinned = false;
+                if (pt.di.integrated) {
+                    bool ok_pin = true;
+                    for (int s = 0; s < pipe_slots_; ++s) {
+                        try {
+                            pt.hop_out[(size_t) s] =
+                                static_cast<float *>(ops_->alloc(pt.dev, (size_t) hop_b, q4_mem::host_pinned));
+                        } catch (...) {
+                            ok_pin = false;
+                            break;
+                        }
+                    }
+                    if (ok_pin) {
+                        pt.hop_out_pinned = true;
+                    } else {
+                        for (float *& p : pt.hop_out) {
+                            if (p != nullptr) {
+                                try {
+                                    ops_->release(pt.dev, p, q4_mem::host_pinned);
+                                } catch (...) {
+                                }
+                                p = nullptr;
+                            }
+                        }
+                    }
+                }
+                if (!pt.hop_out_pinned) {
+                    for (int s = 0; s < pipe_slots_; ++s) {
+                        pt.hop_out[(size_t) s] = static_cast<float *>(take(pt, hop_b, "the inter-GPU hop send buffer"));
+                    }
                 }
             }
 
@@ -3094,6 +3137,17 @@ class dev_backend final : public q4::backend {
             pt.alloc_bytes = 0;
             pt.rec_slots.clear();
             pt.hop_in.clear();
+            if (pt.hop_out_pinned) {
+                for (float * p : pt.hop_out) {
+                    if (p != nullptr) {
+                        try {
+                            ops_->release(pt.dev, p, q4_mem::host_pinned);
+                        } catch (...) {
+                        }
+                    }
+                }
+                pt.hop_out_pinned = false;
+            }
             pt.hop_out.clear();
             pt.f         = q4_fwd();
             pt.small_buf.clear();
@@ -4160,7 +4214,7 @@ class dev_backend final : public q4::backend {
 
     // ---- execution -----------------------------------------------------------------------------------------------
 
-    void run_stage(dev_part & pt, const q4_step & st) {
+    void run_stage(dev_part & pt, const q4_step & st, bool do_argmax = false) {
         const bool host_lane = lane_step(pt, st.T);
         const bool small     = st.T <= q4_sel_log_rows;
         if (!small) {
@@ -4169,16 +4223,24 @@ class dev_backend final : public q4::backend {
         small_scope scratch(pt, small);
         if (!pt.graphs || st.T > 8 || pt.f.host_sel || host_lane || (pt.f.ablate && q4::ablate_capture_on())) {
             q4_dev_forward_step(pt.f, st);
+            if (do_argmax) {
+                ops_->argmax_rows(pt.L, pt.f.logits, st.n_out, (int32_t) info_.n_vocab, argmax_scratch_,
+                                  argmax_out_dev_);
+            }
             return;
         }
         const uint64_t key = (uint64_t) (uint32_t) st.T | (uint64_t) (uint32_t) st.n_out << 8 |
                              (uint64_t) (uint32_t) st.flags << 16 | (uint64_t) (uint32_t) st.slot << 32 |
-                             (pt.f.ablate ? 1ull << 63 : 0ull);
+                             (do_argmax ? 1ull << 62 : 0ull) | (pt.f.ablate ? 1ull << 63 : 0ull);
         auto it = pt.graphs_map.find(key);
         if (it == pt.graphs_map.end()) {
             ops_->graph_begin(pt.L);
             try {
                 q4_dev_forward_step(pt.f, st);
+                if (do_argmax) {
+                    ops_->argmax_rows(pt.L, pt.f.logits, st.n_out, (int32_t) info_.n_vocab, argmax_scratch_,
+                                      argmax_out_dev_);
+                }
             } catch (...) {
                 try {
                     ops_->graph_free(ops_->graph_end(pt.L));
@@ -4191,14 +4253,14 @@ class dev_backend final : public q4::backend {
         ops_->graph_launch(pt.L, it->second);
     }
 
-    void run_step(const q4_step & st) {
+    void run_step(const q4_step & st, bool do_argmax = false) {
         const size_t hop_bytes = (size_t) st.T * (size_t) m_.hp().hc_dim() * sizeof(float);
         for (int d = 0; d < n_dev_; ++d) {
             if (d > 0) {
                 ops_->copy_peer(d, q4_dev_forward_res(parts_[(size_t) d].f), d - 1,
                                 q4_dev_forward_res(parts_[(size_t) (d - 1)].f), hop_bytes);
             }
-            run_stage(parts_[(size_t) d], st);
+            run_stage(parts_[(size_t) d], st, do_argmax && d == head_dev_ && st.n_out > 0);
         }
     }
 
@@ -4660,23 +4722,36 @@ class dev_backend final : public q4::backend {
         return stopped;
     }
 
-    void run_mtp_step(dev_part & hp_dev, const q4_step & st, int parity) {
+    bool run_mtp_step(dev_part & hp_dev, const q4_step & st, int parity, const q4a_head * pick = nullptr) {
         float * h[2] = {q4_dev_mtp_h(hp_dev.f, 0), q4_dev_mtp_h(hp_dev.f, 1)};
         const bool host_lane = lane_step(hp_dev, st.T, 1);
         small_scope scratch(hp_dev, true);  // a draft step is a short step
         if (!hp_dev.graphs || hp_dev.f.host_sel || host_lane) {
             q4_dev_mtp_step(hp_dev.f, st, h[parity], h[parity ^ 1]);
-            return;
+            return false;
         }
-        const uint64_t dv_tag = (uint64_t) (uint32_t) (hp_dev.f.draft_vocab >> 7);
-        const uint64_t key    = ((uint64_t) (uint32_t) st.slot & 0xffffull) |
-                                (((uint64_t) (uint32_t) parity & 1ull) << 16) |
-                                (((uint64_t) (uint32_t) st.flags & 0xffffull) << 24) | (dv_tag << 40);
+        const bool     fuse_pick = pick != nullptr && n_dev_ > 1 && hp_dev.di.backend == "hip";
+        const uint64_t dv_tag    = (uint64_t) (uint32_t) (hp_dev.f.draft_vocab >> 7);
+        const uint64_t base_key  = ((uint64_t) (uint32_t) st.slot & 0xffffull) |
+                                   (((uint64_t) (uint32_t) parity & 1ull) << 16) |
+                                   (((uint64_t) (uint32_t) st.flags & 0xffffull) << 24) | (dv_tag << 40) |
+                                   (fuse_pick ? (1ull << 63) : 0ull);
+        uint32_t p_bits = 0;
+        int32_t  nv_key = 0;
+        if (fuse_pick) {
+            std::memcpy(&p_bits, &pick->p_min, sizeof(p_bits));
+            nv_key = pick->n_vocab;
+        }
+        const auto key = std::make_tuple(base_key, nv_key, p_bits);
         auto it = mtp_graphs_.find(key);
         if (it == mtp_graphs_.end()) {
             ops_->graph_begin(hp_dev.L);
             try {
                 q4_dev_mtp_step(hp_dev.f, st, h[parity], h[parity ^ 1]);
+                if (fuse_pick) {
+                    ops_->fill(hp_dev.L, draft_buf_, 0, sizeof(int32_t));
+                    ops_->draft_pick(hp_dev.L, *pick);
+                }
             } catch (...) {
                 try {
                     ops_->graph_free(ops_->graph_end(hp_dev.L));
@@ -4687,6 +4762,7 @@ class dev_backend final : public q4::backend {
             it = mtp_graphs_.emplace(key, ops_->graph_end(hp_dev.L)).first;
         }
         ops_->graph_launch(hp_dev.L, it->second);
+        return fuse_pick;
     }
 
     void drop_graphs() noexcept {
@@ -4929,7 +5005,7 @@ class dev_backend final : public q4::backend {
     std::vector<int>                 manual_counts_;
     std::vector<dev_part>            parts_;
     uint64_t                         total_slot_bytes_ = 0;
-    std::map<uint64_t, int>          mtp_graphs_;
+    std::map<std::tuple<uint64_t, int32_t, uint32_t>, int> mtp_graphs_;
     uint8_t *                        draft_buf_      = nullptr;
     uint8_t *                        mtp_pool_save_  = nullptr;
     void *                           argmax_scratch_ = nullptr;
