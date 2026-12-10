@@ -4,6 +4,10 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.2.11 - 2026-12-10
+
+- **Fix, Qwen4-35B-A3B FITQ 4.0 bpw (`qwen4-fitq-4.0bpw`):** FITQ-4.0bpw is now listed first and pre-selected in setup and on the Models page wherever your PC's memory and disk hold it, as the v1.2.10 notes said; it was held back in v1.2.10 by a leftover switch (`FITQ_LIVE`). The README and Qwen4 guide now list FITQ-4.0bpw first as well.
+
 ## v1.2.10 - 2026-12-10
 
 Qwen4-35B-A3B (`maya-qwen4moe`) launches **FITQ 4.0 bpw** across NVIDIA (Pascal `sm_61` through Blackwell), AMD Radeon (single and multi-GPU splits), Intel Arc (Windows and WSL2 (Linux)) and CPU as the top recommended quant, adds automatic placement of the most-used routed experts in VRAM with live swapping and saved profiles for both FITQ and GGUF, enables large-GPU hardware scaling (`MAYA_Q4_GPU_SCALE=auto`) by default above 80 compute units, defaults Hy4-Flash to its compact Q3_K MTP draft block, and ships 24 community pull requests and 2 issue fixes across Qwen4, DeepSeek-V4.1-Flash, GLM, Inkling 2, Ling-3.2-air, Hy4-Flash, setup and server.
