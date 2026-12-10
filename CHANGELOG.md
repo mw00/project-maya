@@ -4,6 +4,42 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.2.12 - 2026-12-10
+
+Major multi-model speed and community release spanning Qwen4-35B-A3B (Pascal long-context fix and Intel Arc WSL2 speedups), Inkling 2 Small (AMD Gorgon Halo + RX 7900 XTX split), GLM-5.3-Flash (Tesla V100 speedups and opt-in 3-GPU tensor parallelism), DeepSeek-V4.1-Flash, Hy4-Flash, MiniMax-M3.1, server, and 46 community pull requests.
+
+*(Draft — exact measured speed figures vs v1.2.11 to be filled in after the full release gate.)*
+
+### Qwen4-35B-A3B (`maya-qwen4moe`)
+- **NVIDIA Pascal (`sm_61`, e.g. Tesla P4 8 GB) long-context decode and drafting fix:** fixes the post-16K decode slowdown and MTP drafting slowdown when hybrid VRAM+RAM KV spills into host RAM, with bit-identical prefill and drafting-off/on parity (`sm_70+` untouched).
+- **Intel Arc on WSL2 (Linux):** substantially faster FITQ prompt reading and decode on WSL2, closing the gap with native Windows while preserving exact answers.
+- **Thinking-budget answer reserve:** reserves output budget for the final answer when a Qwen4 thinking budget meets `max_tokens`.
+- **Manifests & docs:** fixes the `UD-Q5_K_XL` shard 1 SHA-256 checksum (#1655 by @nakedhavoc) and updates `docs/QWEN4.md` to reflect the 128K `q8` KV default and `--backends` diagnostics (#1605 by @mercant1982).
+
+### Inkling 2 Small (`maya-ik2`)
+- **AMD Radeon Gorgon Halo (8065S) + RX 7900 XTX multi-GPU split:** adds RDNA 3 / 3.5 heterogeneous multi-GPU splitting, faster prompt reading, decode, and speculative verify across the paired GPUs with identical greedy answers.
+
+### GLM-5.3-Flash (`maya`)
+- **NVIDIA Tesla V100 (`sm_70`) speedups and opt-in 3-GPU tensor parallelism:** dedicated Volta prompt and decode speedups, improved multi-GPU balance with DFlash2, and an opt-in 3-GPU tensor-parallel path (`MAYA_GLM_TP=3`, off by default; `sm_75+` RTX SASS untouched).
+- **DFlash2 solo speculation under `--parallel` (#1658 by @salty-solnet):** allows single active requests to speculate with DFlash2 when serving with `--parallel > 1`, falling back cleanly when a second request arrives.
+- **Multi-shard v4 pack support & docs:** reads each expert role from its own GGUF shard in v4 packs (#1267 by @HuggingFaceAI) and documents `MAYA_GLM_PRESTAGE=160` (#1656 by @autemetry-james).
+
+### DeepSeek-V4.1-Flash (`maya-ds4`)
+- **Faster default CPU-lane and batched BF16 decode:** faster CPU-lane scheduling (#1505, #1506 by @yeze) and multi-row BF16 GEMVs with an opt-in `sm_80+` tensor-core mode (`MAYA_DS4_BF16_TC`, #1611 by @TheOfficialAmos), bit-identical on V100.
+- **Faster CPU quant kernels and broader x86-64 support:** faster AVX-512 VNNI+VBMI (`#1558` by @oscarlius, `#1562` by @meteorite6), AVX1 (`#1501` by @PrimusInterParis), and SSSE3/AVX1 MXFP4 CPU rows (`#931` by @UnagiDojyou and @PrimusInterParis), all bit-identical to reference dots.
+- **Multi-GPU, multi-conversation, AMD `gfx906`, and serve improvements:** faster grouped DSpark drafting and multi-conversation indexing (#1419, #1508 by @yeze), opt-in attention stream overlap and multi-GPU hand-off fix (#1507, #1543 by @yeze), opt-in TP2 direct peer decode all-reduce and VMM peer grants (#1157 by @vdkcf, #1450 by @handmade0octopus), AMD `gfx906` dot-product indexing (#889 by @nicholas631), opt-in wave-balanced CPU blocks (#1550 by @oscarlius), multi-socket NUMA copying (#1504 by @m-christen), EXL3 helper drafting and picked read-ahead (#904, #1393 by @pepuscz), prefix-reuse diagnostics (`MAYA_DS4_REUSE_CHECK` / `MAYA_REUSE_CHECK`, #1564 by @meteorite6, #1511 by @handmade0octopus), marked-tail batching (#1279 by @LostVector), profiling and watchdog diagnostics (#1509 by @yeze, #1318 by @abluesheep, #1557 by @oscarlius), FP16 embeddings (#854 by @NektoDron), stop-token / server handling (#1354 by @mgabor3141), and packing tool improvements (#1386 by @oscarlius, #933 by @mercant1982, #1193 by @LostVector).
+
+### Hy4-Flash (`maya-hy4`) & MiniMax-M3.1 (`maya-mm3`)
+- **Hy4-Flash opt-in multi-GPU and pinning controls:** adds opt-in TP pinning, stage-slot sizing, stage reuse, hot-swap, and CPU affinity controls (#1348, #1372, #1373, #1357, #1349, #1350, #1358 by @oscarlius; #1307 by @gopinath87607); all off by default with existing default paths unchanged.
+- **MiniMax-M3.1 fixes:** fixes and cleanups in `maya-mm3` (#1534, #1535 by @cobra91).
+
+### Server, docs & contribution terms
+- **Opt-in server reply reuse and loop-guard memoization:** adds `MAYA_*_REPLY_REUSE=1` (#1526 by @DmitryAkDev) and `MAYA_LOOP_GUARD_MEMO=1` (#1142 by @vdkcf), both off by default.
+- **Contribution terms & README badges:** adds Qwen4 contribution terms (`CONTRIBUTING.md`, PR template) and updates combined Hugging Face download badges in the READMEs.
+
+### Contributors
+Thanks to @nakedhavoc (#1655), @salty-solnet (#1658), @yeze (#1419, #1505, #1506, #1507, #1508, #1509, #1543), @abluesheep (#1318), @HuggingFaceAI (#1267), @autemetry-james (#1656), @mercant1982 (#933, #1605), @DmitryAkDev (#1526), @vdkcf (#1142, #1157), @oscarlius (#1348, #1349, #1350, #1357, #1358, #1372, #1373, #1386, #1550, #1557, #1558), @LostVector (#1193, #1279), @NektoDron (#854), @meteorite6 (#1562, #1564), @TheOfficialAmos (#1611), @mgabor3141 (#1354), @pepuscz (#904, #1393), @handmade0octopus (#1450, #1511), @m-christen (#1504), @UnagiDojyou (#931), @PrimusInterParis (#931, #1501), @nicholas631 (#889), @gopinath87607 (#1307) and @cobra91 (#1534, #1535).
+
 ## v1.2.11 - 2026-12-10
 
 - **Fix, Qwen4-35B-A3B FITQ 4.0 bpw (`qwen4-fitq-4.0bpw`):** FITQ-4.0bpw is now listed first and pre-selected in setup and on the Models page wherever your PC's memory and disk hold it, as the v1.2.10 notes said; it was held back in v1.2.10 by a leftover switch (`FITQ_LIVE`). The README and Qwen4 guide now list FITQ-4.0bpw first as well.
