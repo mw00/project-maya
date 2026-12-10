@@ -58,6 +58,7 @@ void        q4s_gdn_scan_fast(sycl::queue & q, const q4a_gdn & a);
 void        q4s_gdn_wy(sycl::queue & q, const q4a_gdn & a);
 void        q4s_gdn_out(sycl::queue & q, const q4a_gdn & a);
 void        q4s_gdn_check(sycl::queue & q);
+void        q4s_qsa_select_pf(sycl::queue & q, const q4a_qsa_sel & a0, int max_pools, float * score_buf, int ta_buf);
 // FITQ 1.0 launchers (sycl/q4s_fitq.cpp): canonical (--repeatable) + fast A8 dp4a / INT8 XMX
 void        q4s_fitq_mm(sycl::queue & q, const q4a_mm & a, float * scratch, uint64_t scratch_floats,
                         const q4_gpu_caps * caps, bool fast);
@@ -933,7 +934,22 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         if (any_fast_ && q4s_gdn_fast_supported(g)) {
             sycl::queue & q = queue(l);
             pf_span       sp(q, PF_GDN);
-            q4s_run("gdn_step_t1", [&] { q4s_gdn_step_t1(q, g); });
+            if (kernels2_) {
+                ++k2_launches_;
+                q4s_run("gdn_step_t1_v2", [&] { q4s_gdn_step_t1_v2(q, g, gpu_caps(l.dev).n_cu); });
+            } else {
+                q4s_run("gdn_step_t1", [&] { q4s_gdn_step_t1(q, g); });
+            }
+            return true;
+        }
+        return false;
+    }
+    bool gdn_conv_prep(const q4_launch & l, const q4a_gdn & g) override {
+        if (kernels2_ && prompt_fast_ && q4s_gdn_conv_prep_pf_supported(g)) {
+            sycl::queue & q = queue(l);
+            pf_span       sp(q, PF_GDN);
+            ++k2_launches_;
+            q4s_run("gdn_conv_prep_pf", [&] { q4s_gdn_conv_prep_pf(q, g); });
             return true;
         }
         return false;
@@ -974,7 +990,8 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             return false;
         }
         const q4_gpu_caps & gc    = gpu_caps(l.dev);
-        const uint64_t      min_f = (uint64_t) e.T * q4_fitq_fast_act_per_row(e.gate_up.n_in) + 64ull;
+        const uint64_t      min_f =
+            q4_fitq_splitk_floats(&gc) + (uint64_t) e.T * q4_fitq_fast_act_per_row(e.gate_up.n_in) + 64ull;
         if ((size_t) l.dev >= fitq_n_.size() || fitq_n_[(size_t) l.dev] < min_f) {
             return false;
         }
@@ -1034,7 +1051,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             }
             const q4_gpu_caps & gc = gpu_caps(l.dev);
             const uint64_t      min_f =
-                (uint64_t) e.T * q4_fitq_fast_act_per_row(e.gate_up.n_in) + 64ull;
+                q4_fitq_splitk_floats(&gc) + (uint64_t) e.T * q4_fitq_fast_act_per_row(e.gate_up.n_in) + 64ull;
             if ((size_t) l.dev >= fitq_n_.size() || fitq_n_[(size_t) l.dev] < min_f) {
                 return false;
             }
@@ -1203,7 +1220,27 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         sycl::queue & q = queue(l); pf_span sp(q, PF_QSA_POOL); q4s_run("qsa_pool", [&] { q4s_qsa_pool(q, a.pool, a.pools_cap); });
     }
     void qsa_score(const q4_launch & l, const q4a_qsa & a) override {
-        sycl::queue & q = queue(l); pf_span sp(q, PF_QSA_SEL); q4s_run("qsa_score", [&] { q4s_qsa_select(q, a.sel, a.max_pools); });
+        sycl::queue & q = queue(l);
+        pf_span       sp(q, PF_QSA_SEL);
+        q4s_run("qsa_score", [&] {
+            if (a.sel.seq.T_cap > q4a_attn_ta && a.sel.ld_score > 0) {
+                const size_t  row_b   = (size_t) a.sel.ld_score * sizeof(float);
+                const size_t  cur_tc  = (size_t) l.dev < tc_n_.size() ? tc_n_[(size_t) l.dev] : 0u;
+                const size_t  budget  = std::max<size_t>(cur_tc, 4u << 20);
+                const int32_t max_ta  = (int32_t) std::min<size_t>((size_t) a.sel.seq.T_cap, budget / row_b);
+                const int32_t want_ta = max_ta & ~7;
+                if (want_ta >= q4a_attn_ta) {
+                    pf_x_valid_      = false;
+                    const size_t need = (size_t) want_ta * row_b;
+                    void *       buf  = tc_scratch(l.dev, need);
+                    if (buf != nullptr && tc_n_[(size_t) l.dev] >= need) {
+                        q4s_qsa_select_pf(q, a.sel, a.max_pools, static_cast<float *>(buf), want_ta);
+                        return;
+                    }
+                }
+            }
+            q4s_qsa_select(q, a.sel, a.max_pools);
+        });
     }
     void attn(const q4_launch & l, const q4a_attn & a) override {
         sycl::queue & q = queue(l);
@@ -1211,6 +1248,10 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         q4s_run("attn", [&] {
             if (any_fast_ && q4s_attn_fast_supported(a)) {
                 q4s_attn_fast(q, a);
+            } else if (kernels2_ && prompt_fast_ && gemm_env() != 1 &&
+                       q4s_k2_attn_pf_supported(q, a, &gpu_caps(l.dev))) {
+                ++k2_launches_;
+                q4s_k2_attn_pf(q, a);
             } else if (prompt_fast_ && gemm_env() != 1 && q4s_xmx_attn_pf_supported(q, a)) {
                 q4s_xmx_attn_pf(q, a);
             } else {
@@ -1257,7 +1298,16 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         sycl::queue & q = queue(l); pf_span sp(q, PF_GDN); q4s_run("gdn_wy", [&] { q4s_gdn_wy(q, a); });
     }
     void gdn_out(const q4_launch & l, const q4a_gdn & a) override {
-        sycl::queue & q = queue(l); pf_span sp(q, PF_GDN); q4s_run("gdn_out", [&] { q4s_gdn_out(q, a); });
+        sycl::queue & q = queue(l);
+        pf_span       sp(q, PF_GDN);
+        q4s_run("gdn_out", [&] {
+            if (kernels2_ && prompt_fast_ && q4s_gdn_out_pf_supported(a)) {
+                ++k2_launches_;
+                q4s_gdn_out_pf(q, a);
+                return;
+            }
+            q4s_gdn_out(q, a);
+        });
     }
     void decode_rows(const q4_launch & l, const q4a_mm & a) override {
         q4s_run("decode_rows", [&] { q4s_decode_rows(queue(l), a); });

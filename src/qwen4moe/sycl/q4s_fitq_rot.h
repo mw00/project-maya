@@ -174,7 +174,8 @@ inline void q4s_fitq_rot_a8_sg16_512_one(const q4_item & it, const float * x_row
 //   mode 0 -> (ceil(T / ROWS_PER_WG), 1)
 //   mode 1 -> (ceil(T * k_il / ROWS_PER_WG), 1)
 //   mode 2 -> (bt, 64 / ROWS_PER_WG)
-template <int NT, bool SWIGLU_BF16 = false>
+// When COMPACT_OUT is true in mode 2, writes xq/x_scale/x_sum compactly at row (c0 + j) instead of (lti * 64 + j).
+template <int NT, bool SWIGLU_BF16 = false, bool COMPACT_OUT = false>
 inline void q4s_fitq_rot_a8_sg512_body(const q4_item & it, const q4a_fitq_rot_a8 & a) {
     static_assert(NT == q4s_fitq_rot512_nt, "q4s_fitq_rot_a8_sg512_body: requires NT == 256");
     constexpr int rows_per_wg = NT / Q4_SYCL_SG;  // 16 on SG=16, 8 on SG=32
@@ -235,7 +236,7 @@ inline void q4s_fitq_rot_a8_sg512_body(const q4_item & it, const q4a_fitq_rot_a8
         return;
     }
     const int     src_col = a.cols != nullptr ? a.cols[c0 + j] : (c0 + j);
-    const int     dst_row = lti * 64 + j;
+    const int     dst_row = COMPACT_OUT ? (c0 + j) : (lti * 64 + j);
     const float * x_row   = row_ptr(src_col);
     run_one(x_row, a.xq + (int64_t) dst_row * k4, a.x_scale + dst_row, a.x_sum + dst_row, a.fitq[e]);
 }

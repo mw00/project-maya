@@ -18,6 +18,7 @@
 #include "../gpu/q4_gpu.h"
 #include "../gpu/q4k_fitq_canon.h"
 #include "../gpu/q4k_fitq_dp4a.h"
+#include "../gpu/q4k_fitq_moe_grp.h"
 #include "../q4_fitq_scratch.h"
 #include "q4s_ctx.h"
 #include "q4s_fitq_xmx.h"  // q4s_fitq_epi128_sg
@@ -27,26 +28,10 @@
 
 constexpr int q4s_fitq_plain8_mv_nt = 128;
 constexpr int q4s_fitq_slab128_nt   = 256;
-constexpr int q4s_fitq_moe_grp_nt   = 64;
-constexpr int q4s_fitq_moe_grp_max  = 64;
+constexpr int q4s_fitq_moe_grp_nt   = q4k_fitq_moe_grp_nt;
+constexpr int q4s_fitq_moe_grp_max  = q4k_fitq_moe_grp_max;
 
-struct q4s_fitq_moe_grp {
-    int32_t expert;
-    int32_t count;
-    int32_t slots[8];
-};
-
-struct q4a_fitq_moe_grp {
-    const int32_t *         sel        = nullptr;
-    const uint8_t * const * experts    = nullptr;
-    q4s_fitq_moe_grp *      groups     = nullptr;
-    int32_t *               groups_cnt = nullptr;
-    int32_t                 t_off      = 0;
-    int32_t                 tn         = 0;
-    int32_t                 k_il       = 0;
-    int32_t                 lsel       = 0;
-    int32_t                 max_grp    = 8;
-};
+using q4s_fitq_moe_grp = q4k_fitq_moe_grp;
 
 struct q4a_fitq_dec {
     q4a_mm                   mm{};              // mode 0 (dense) descriptor
@@ -65,6 +50,9 @@ struct q4a_fitq_dec {
     int32_t                  lsel       = 0;
     int32_t                  mode       = 0;  // 0 = dense, 1 = MoE
     int32_t                  shared_x   = 0;  // mode 1: 1 when experts share one rotated input per token
+    int32_t *                sk_acc     = nullptr;  // self-zeroing split-K int32 accumulators [cap_slabs * max_tc * 128]
+    uint32_t *               sk_cnt     = nullptr;  // self-zeroing split-K done counters [cap_slabs]
+    int32_t                  ks         = 1;        // split-K slices (>= 1; gz = ks when > 1)
 };
 
 inline size_t q4s_fitq_dec_slab128_lds(int32_t tc) {
@@ -222,12 +210,48 @@ inline void q4s_fitq_plain8_mv_body(const q4_item & it, const q4a_fitq_dec & a) 
 
     if (d.code < 0) {
         const uint8_t * const row_ptr = base + d.off_streams + (uint64_t) raw_r * (uint64_t) K;
-        for (int32_t k_b = ln << 4; k_b < K; k_b += (Q4_SYCL_SG << 4)) {
-            const sycl::uint4 qv = *reinterpret_cast<const sycl::uint4 *>(row_ptr + k_b);
-            const int32_t     w0 = (int32_t) (qv.x() ^ 0x80808080u);
-            const int32_t     w1 = (int32_t) (qv.y() ^ 0x80808080u);
-            const int32_t     w2 = (int32_t) (qv.z() ^ 0x80808080u);
-            const int32_t     w3 = (int32_t) (qv.w() ^ 0x80808080u);
+        constexpr int32_t     step_b  = Q4_SYCL_SG << 4;
+        int32_t               k_b     = ln << 4;
+        if constexpr (TC <= 4 && Q4_SYCL_SG == 16) {
+            for (; k_b + step_b < K; k_b += 2 * step_b) {
+                const sycl::uint4 qv0  = *reinterpret_cast<const sycl::uint4 *>(row_ptr + k_b);
+                const sycl::uint4 qv1  = *reinterpret_cast<const sycl::uint4 *>(row_ptr + k_b + step_b);
+                const int32_t     w0   = (int32_t) (qv0.x() ^ 0x80808080u);
+                const int32_t     w1   = (int32_t) (qv0.y() ^ 0x80808080u);
+                const int32_t     w2   = (int32_t) (qv0.z() ^ 0x80808080u);
+                const int32_t     w3   = (int32_t) (qv0.w() ^ 0x80808080u);
+                const int32_t     w4   = (int32_t) (qv1.x() ^ 0x80808080u);
+                const int32_t     w5   = (int32_t) (qv1.y() ^ 0x80808080u);
+                const int32_t     w6   = (int32_t) (qv1.z() ^ 0x80808080u);
+                const int32_t     w7   = (int32_t) (qv1.w() ^ 0x80808080u);
+                const int32_t     k4_0 = k_b >> 2;
+                const int32_t     k4_1 = (k_b + step_b) >> 2;
+                Q4_UNROLL for (int ti = 0; ti < TC; ++ti) {
+                    if (ti < tn) {
+                        const sycl::int4 xv0 =
+                            *reinterpret_cast<const sycl::int4 *>(xq_base + (int64_t) ti * k4 + k4_0);
+                        const sycl::int4 xv1 =
+                            *reinterpret_cast<const sycl::int4 *>(xq_base + (int64_t) ti * k4 + k4_1);
+                        int32_t s = acc[ti];
+                        s         = q4_dp4a(w0, xv0.x(), s);
+                        s         = q4_dp4a(w1, xv0.y(), s);
+                        s         = q4_dp4a(w2, xv0.z(), s);
+                        s         = q4_dp4a(w3, xv0.w(), s);
+                        s         = q4_dp4a(w4, xv1.x(), s);
+                        s         = q4_dp4a(w5, xv1.y(), s);
+                        s         = q4_dp4a(w6, xv1.z(), s);
+                        s         = q4_dp4a(w7, xv1.w(), s);
+                        acc[ti]   = s;
+                    }
+                }
+            }
+        }
+        for (; k_b < K; k_b += step_b) {
+            const sycl::uint4 qv   = *reinterpret_cast<const sycl::uint4 *>(row_ptr + k_b);
+            const int32_t     w0   = (int32_t) (qv.x() ^ 0x80808080u);
+            const int32_t     w1   = (int32_t) (qv.y() ^ 0x80808080u);
+            const int32_t     w2   = (int32_t) (qv.z() ^ 0x80808080u);
+            const int32_t     w3   = (int32_t) (qv.w() ^ 0x80808080u);
             const int32_t     k4_0 = k_b >> 2;
             Q4_UNROLL for (int ti = 0; ti < TC; ++ti) {
                 if (ti < tn) {
@@ -292,9 +316,9 @@ inline void q4s_fitq_plain8_mv_body(const q4_item & it, const q4a_fitq_dec & a) 
 
 template <int TC, int CODE>
 inline void q4s_fitq_dec_packed_kloop(const sycl::sub_group & sg, const uint8_t * streams, int32_t tb, int32_t rr,
-                                      int32_t kh, int32_t n_kt, const int32_t * xq, int32_t k4,
+                                      int32_t kh, int32_t kt_lo, int32_t kt_hi, const int32_t * xq, int32_t k4,
                                       const int32_t x_rids[TC], int32_t tc_n, int32_t rt_code, int32_t acc[TC]) {
-    for (int32_t kt = kh; kt < n_kt; kt += 2) {
+    for (int32_t kt = kt_lo + kh; kt < kt_hi; kt += 2) {
         const uint32_t * tw = reinterpret_cast<const uint32_t *>(streams + (uint64_t) kt * (uint64_t) tb);
         uint32_t         q0 = 0u, q1 = 0u, q2 = 0u, q3 = 0u;
         if constexpr (CODE >= 0) {
@@ -430,8 +454,12 @@ inline void q4s_fitq_dec_slab128_body(const q4_item & it, unsigned char * lds, c
 
     if (d.code < 0) {
         // Coalesced 256B/512B plain8 slab128: each SG owns R_SG = 128 / N_SGS rows in chunks of 4 rows (4x xq reuse)
-        constexpr int R_SG    = 128 / N_SGS;  // 8 on SG=16, 16 on SG=32
-        const int32_t r_start = sgi * R_SG;
+        constexpr int     R_SG     = 128 / N_SGS;  // 8 on SG=16, 16 on SG=32
+        constexpr int32_t step_b   = Q4_SYCL_SG << 4;
+        const int32_t     n_chunks = (K + step_b - 1) / step_b;
+        const int32_t     c_lo     = (a.ks > 1) ? (n_chunks * it.bz()) / a.ks : 0;
+        const int32_t     c_hi     = (a.ks > 1) ? (n_chunks * (it.bz() + 1)) / a.ks : n_chunks;
+        const int32_t     r_start  = sgi * R_SG;
         for (int32_t h = 0; h < R_SG; h += 4) {
             const uint8_t * rp[4];
             Q4_UNROLL for (int p = 0; p < 4; ++p) {
@@ -444,7 +472,11 @@ inline void q4s_fitq_dec_slab128_body(const q4_item & it, unsigned char * lds, c
                     acc[p][ti] = 0;
                 }
             }
-            for (int32_t k_b = ln << 4; k_b < K; k_b += (Q4_SYCL_SG << 4)) {
+            for (int32_t ci = c_lo; ci < c_hi; ++ci) {
+                const int32_t k_b = ci * step_b + (ln << 4);
+                if (k_b >= K) {
+                    continue;
+                }
                 const int32_t k4_0 = k_b >> 2;
                 sycl::int4    xv[TC];
                 Q4_UNROLL for (int ti = 0; ti < TC; ++ti) {
@@ -492,6 +524,8 @@ inline void q4s_fitq_dec_slab128_body(const q4_item & it, unsigned char * lds, c
         const int32_t         rr      = tid & 15;       // 0..15
         const int32_t         raw_rt  = map_row(log_r0 + strip * 16) >> 4;
         const int32_t         n_kt    = K >> 4;
+        const int32_t         kt_lo   = (a.ks > 1) ? (n_kt * it.bz()) / a.ks : 0;
+        const int32_t         kt_hi   = (a.ks > 1) ? (n_kt * (it.bz() + 1)) / a.ks : n_kt;
         const int32_t         tb      = q4k_fitq_tile_words(d.code) * 4;
         const uint8_t * const streams = base + d.off_streams + (uint64_t) raw_rt * (uint64_t) n_kt * (uint64_t) tb;
         const sycl::sub_group sg      = it.ndi.get_sub_group();
@@ -502,19 +536,24 @@ inline void q4s_fitq_dec_slab128_body(const q4_item & it, unsigned char * lds, c
         }
         switch (d.code) {
             case 4:
-                q4s_fitq_dec_packed_kloop<TC, 4>(sg, streams, tb, rr, kh, n_kt, a.xq, k4, x_rids, tc_n, d.code, acc);
+                q4s_fitq_dec_packed_kloop<TC, 4>(sg, streams, tb, rr, kh, kt_lo, kt_hi, a.xq, k4, x_rids, tc_n, d.code,
+                                                 acc);
                 break;
             case 5:
-                q4s_fitq_dec_packed_kloop<TC, 5>(sg, streams, tb, rr, kh, n_kt, a.xq, k4, x_rids, tc_n, d.code, acc);
+                q4s_fitq_dec_packed_kloop<TC, 5>(sg, streams, tb, rr, kh, kt_lo, kt_hi, a.xq, k4, x_rids, tc_n, d.code,
+                                                 acc);
                 break;
             case 6:
-                q4s_fitq_dec_packed_kloop<TC, 6>(sg, streams, tb, rr, kh, n_kt, a.xq, k4, x_rids, tc_n, d.code, acc);
+                q4s_fitq_dec_packed_kloop<TC, 6>(sg, streams, tb, rr, kh, kt_lo, kt_hi, a.xq, k4, x_rids, tc_n, d.code,
+                                                 acc);
                 break;
             case 3:
-                q4s_fitq_dec_packed_kloop<TC, 3>(sg, streams, tb, rr, kh, n_kt, a.xq, k4, x_rids, tc_n, d.code, acc);
+                q4s_fitq_dec_packed_kloop<TC, 3>(sg, streams, tb, rr, kh, kt_lo, kt_hi, a.xq, k4, x_rids, tc_n, d.code,
+                                                 acc);
                 break;
             default:
-                q4s_fitq_dec_packed_kloop<TC, -1>(sg, streams, tb, rr, kh, n_kt, a.xq, k4, x_rids, tc_n, d.code, acc);
+                q4s_fitq_dec_packed_kloop<TC, -1>(sg, streams, tb, rr, kh, kt_lo, kt_hi, a.xq, k4, x_rids, tc_n, d.code,
+                                                  acc);
                 break;
         }
 
@@ -533,6 +572,48 @@ inline void q4s_fitq_dec_slab128_body(const q4_item & it, unsigned char * lds, c
                     s_dot[ti * 128 + r_idx] = acc[ti] + s_tmp[ti * 128 + r_idx];
                 }
             }
+        }
+        q4_sync(it);
+    }
+
+    // Self-zeroing atomic split-K reduction when ks > 1 (last K-slice runs fused 128-pt FWHT epilogue)
+    if (a.ks > 1) {
+        const int32_t   slab_id = it.by() * (N / 128) + it.bx();
+        int32_t * const g_acc   = a.sk_acc + (size_t) slab_id * (size_t) TC * 128u;
+        if (tid < 128) {
+            Q4_UNROLL for (int ti = 0; ti < TC; ++ti) {
+                if (ti < tc_n) {
+                    sycl::atomic_ref<int32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                                     sycl::access::address_space::global_space>
+                        aref(g_acc[ti * 128 + tid]);
+                    aref.fetch_add(s_dot[ti * 128 + tid]);
+                }
+            }
+        }
+        q4_sync(it);
+        sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::device);
+        if (tid == 0) {
+            sycl::atomic_ref<uint32_t, sycl::memory_order::acq_rel, sycl::memory_scope::device,
+                             sycl::access::address_space::global_space>
+                cref(a.sk_cnt[slab_id]);
+            const uint32_t prev = cref.fetch_add(1u);
+            s_tmp[0]            = (prev + 1u == (uint32_t) a.ks) ? 1 : 0;
+        }
+        q4_sync(it);
+        if (s_tmp[0] == 0) {
+            return;
+        }
+        sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::device);
+        if (tid < 128) {
+            Q4_UNROLL for (int ti = 0; ti < TC; ++ti) {
+                if (ti < tc_n) {
+                    s_dot[ti * 128 + tid] = g_acc[ti * 128 + tid];
+                    g_acc[ti * 128 + tid] = 0;
+                }
+            }
+        }
+        if (tid == 0) {
+            a.sk_cnt[slab_id] = 0u;
         }
         q4_sync(it);
     }

@@ -83,6 +83,47 @@ bool q4s_fitq_xmx_ready(sycl::queue & q, const q4_gpu_caps * caps) {
 #endif
 }
 
+bool q4s_fitq_xmx_ready_128(sycl::queue & q, const q4_gpu_caps * caps) {
+#if defined(Q4_SYCL_XMX) && Q4_SYCL_SG == 16
+    if (!q4s_fitq_xmx_ready(q, caps)) {
+        return false;
+    }
+    try {
+        const sycl::device dev = q.get_device();
+        static std::mutex                                 mu;
+        static std::vector<std::pair<sycl::device, bool>> cache;
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            for (const auto & kv : cache) {
+                if (kv.first == dev) {
+                    return kv.second;
+                }
+            }
+        }
+        const size_t lds_avail = (caps != nullptr && caps->smem_per_block > 0u)
+                                     ? caps->smem_per_block
+                                     : (size_t) dev.get_info<sycl::info::device::local_mem_size>();
+        const bool ok = (lds_avail >= q4k_fitq_xmx_lds(128)) && sycl::is_compatible<q4s_k_fitq_xmx_slab<128>>(dev);
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            for (const auto & kv : cache) {
+                if (kv.first == dev) {
+                    return kv.second;
+                }
+            }
+            cache.emplace_back(dev, ok);
+        }
+        return ok;
+    } catch (const sycl::exception &) {
+        return false;
+    }
+#else
+    (void) q;
+    (void) caps;
+    return false;
+#endif
+}
+
 bool q4s_fitq_xmx_dense_ready(sycl::queue & q, const q4_gpu_caps * caps) {
 #if defined(Q4_SYCL_XMX) && Q4_SYCL_SG == 16
     if (!q4s_fitq_xmx_ready(q, caps)) {
@@ -129,11 +170,19 @@ static void q4s_fitq_xmx_launch_bn(sycl::queue & q, const q4a_fitq_xmx & a, size
     const size_t lds_bytes = q4k_fitq_xmx_lds(BN);
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc lds(q4s_lds_size(lds_bytes), h);
-        h.parallel_for<q4s_k_fitq_xmx_slab<BN>>(q4s_range(gx, gy, 1, q4k_fitq_xmx_nt),
-                                                [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4k_fitq_xmx_nt) {
-                                                    q4s_fitq_xmx_slab_body<q4k_fitq_xmx_nt, BN>(q4_item(ndi),
-                                                                                                q4s_lds_ptr(lds), a);
-                                                });
+        if constexpr (BN == 128) {
+            h.parallel_for<q4s_k_fitq_xmx_slab<BN>>(
+                q4s_range(gx, gy, 1, q4k_fitq_xmx_nt),
+                Q4S_KERNEL_GRF256(q4k_fitq_xmx_nt, [=](sycl::nd_item<3> ndi) {
+                    q4s_fitq_xmx_slab_body<q4k_fitq_xmx_nt, BN>(q4_item(ndi), q4s_lds_ptr(lds), a);
+                }));
+        } else {
+            h.parallel_for<q4s_k_fitq_xmx_slab<BN>>(q4s_range(gx, gy, 1, q4k_fitq_xmx_nt),
+                                                    [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4k_fitq_xmx_nt) {
+                                                        q4s_fitq_xmx_slab_body<q4k_fitq_xmx_nt, BN>(q4_item(ndi),
+                                                                                                    q4s_lds_ptr(lds), a);
+                                                    });
+        }
     });
 #else
     (void) q;
@@ -147,6 +196,8 @@ static void q4s_fitq_xmx_launch_bn(sycl::queue & q, const q4a_fitq_xmx & a, size
 void q4s_fitq_xmx_launch(sycl::queue & q, const q4a_fitq_xmx & a, int32_t bn, size_t gx, size_t gy) {
     if (bn <= 32) {
         q4s_fitq_xmx_launch_bn<32>(q, a, gx, gy);
+    } else if (bn >= 128) {
+        q4s_fitq_xmx_launch_bn<128>(q, a, gx, gy);
     } else {
         q4s_fitq_xmx_launch_bn<64>(q, a, gx, gy);
     }
@@ -205,6 +256,9 @@ void q4s_fitq_xmx_check(sycl::queue & q) {
     if (q4s_fitq_xmx_ready(q)) {
         q4s_check_kernel<q4s_k_fitq_xmx_slab<64>>(q, q4k_fitq_xmx_nt, "q4s_fitq_xmx_slab<64>");
         q4s_check_kernel<q4s_k_fitq_xmx_slab<32>>(q, q4k_fitq_xmx_nt, "q4s_fitq_xmx_slab<32>");
+    }
+    if (q4s_fitq_xmx_ready_128(q)) {
+        q4s_check_kernel<q4s_k_fitq_xmx_slab<128>>(q, q4k_fitq_xmx_nt, "q4s_fitq_xmx_slab<128>");
     }
     if (q4s_fitq_xmx_dense_ready(q)) {
         q4s_check_kernel<q4s_k_fitq_deq_w_i8>(q, q4k_fitq_xmx_nt, "q4s_fitq_deq_w_i8");

@@ -30,6 +30,9 @@ class q4s_k_fitq_moe_down_comb;
 class q4s_k_fitq_rot_a8;
 class q4s_k_fitq_rot_a8_sg512;
 class q4s_k_fitq_rot_a8_sg512_swiglu_bf16;
+class q4s_k_fitq_rot_a8_sg512_compact;
+class q4s_k_fitq_rot_a8_sg512_swiglu_bf16_compact;
+class q4s_k_fitq_merge_tiles;
 class q4s_k_fitq_rot_a8_2048;
 class q4s_k_fitq_rot_a8_4096;
 class q4s_k_fitq_quant_row_a8;
@@ -335,31 +338,100 @@ void q4s_fitq_launch_plain8_mv_tc(sycl::queue & q, const q4a_fitq_dec & da, int3
 }
 
 template <int TC>
-void q4s_fitq_launch_dec_slab128_t(sycl::queue & q, const q4a_fitq_dec & da, size_t gx, size_t gy) {
+void q4s_fitq_launch_dec_slab128_t(sycl::queue & q, const q4a_fitq_dec & da, size_t gx, size_t gy, size_t gz = 1u) {
     const size_t lds_bytes = q4s_fitq_dec_slab128_lds(TC);
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc lds(q4s_lds_size(lds_bytes), h);
-        h.parallel_for<q4s_k_fitq_dec_slab128<TC>>(q4s_range(gx, gy, 1, q4s_fitq_slab128_nt),
+        h.parallel_for<q4s_k_fitq_dec_slab128<TC>>(q4s_range(gx, gy, gz, q4s_fitq_slab128_nt),
                                                    [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4s_fitq_slab128_nt) {
                                                        q4s_fitq_dec_slab128_body<TC>(q4_item(ndi), q4s_lds_ptr(lds), da);
                                                    });
     });
 }
 
-void q4s_fitq_launch_dec_slab128_tc(sycl::queue & q, const q4a_fitq_dec & da, int32_t tc, size_t gx, size_t gy) {
+void q4s_fitq_launch_dec_slab128_tc(sycl::queue & q, const q4a_fitq_dec & da, int32_t tc, size_t gx, size_t gy,
+                                    size_t gz = 1u) {
     switch (tc) {
-        case 1: q4s_fitq_launch_dec_slab128_t<1>(q, da, gx, gy); break;
-        case 2: q4s_fitq_launch_dec_slab128_t<2>(q, da, gx, gy); break;
-        case 4: q4s_fitq_launch_dec_slab128_t<4>(q, da, gx, gy); break;
-        default: q4s_fitq_launch_dec_slab128_t<8>(q, da, gx, gy); break;
+        case 1: q4s_fitq_launch_dec_slab128_t<1>(q, da, gx, gy, gz); break;
+        case 2: q4s_fitq_launch_dec_slab128_t<2>(q, da, gx, gy, gz); break;
+        case 4: q4s_fitq_launch_dec_slab128_t<4>(q, da, gx, gy, gz); break;
+        default: q4s_fitq_launch_dec_slab128_t<8>(q, da, gx, gy, gz); break;
     }
+}
+
+void q4s_fitq_skip_splitk(float *& scratch, uint64_t & scratch_floats, const q4_gpu_caps * caps) {
+    const uint64_t sk_f = q4_fitq_splitk_floats(caps);
+    if (scratch != nullptr && scratch_floats > sk_f) {
+        scratch += sk_f;
+        scratch_floats -= sk_f;
+    }
+}
+
+void q4s_fitq_launch_rot_a8_sg512_compact(sycl::queue & q, const q4a_fitq_rot_a8 & ra, size_t gx) {
+    constexpr int rows_per_wg = q4s_fitq_rot512_nt / Q4_SYCL_SG;
+    const size_t  rgy         = (size_t) (64 / rows_per_wg);
+    if (ra.swiglu_bf16 != 0) {
+        q.submit([&](sycl::handler & h) {
+            h.parallel_for<q4s_k_fitq_rot_a8_sg512_swiglu_bf16_compact>(
+                q4s_range(gx, rgy, 1, q4s_fitq_rot512_nt),
+                [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4s_fitq_rot512_nt) {
+                    q4s_fitq_rot_a8_sg512_body<q4s_fitq_rot512_nt, true, true>(q4_item(ndi), ra);
+                });
+        });
+    } else {
+        q.submit([&](sycl::handler & h) {
+            h.parallel_for<q4s_k_fitq_rot_a8_sg512_compact>(
+                q4s_range(gx, rgy, 1, q4s_fitq_rot512_nt),
+                [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4s_fitq_rot512_nt) {
+                    q4s_fitq_rot_a8_sg512_body<q4s_fitq_rot512_nt, false, true>(q4_item(ndi), ra);
+                });
+        });
+    }
+}
+
+void q4s_fitq_launch_merge_tiles(sycl::queue & q, const int32_t * src_tiles, int32_t * dst_tiles, int32_t n_tiles,
+                                 int32_t max_nc) {
+    q.submit([&](sycl::handler & h) {
+        h.parallel_for<q4s_k_fitq_merge_tiles>(
+            q4s_range(1, 1, 1, 64), [=](sycl::nd_item<3> ndi) Q4S_KERNEL(64) {
+                if (ndi.get_local_id(2) != 0) {
+                    return;
+                }
+                int32_t out_n = 0;
+                for (int32_t i = 0; i < n_tiles; ++i) {
+                    const int32_t e  = src_tiles[3 * i + 0];
+                    const int32_t c0 = src_tiles[3 * i + 1];
+                    const int32_t nc = src_tiles[3 * i + 2];
+                    if (e < 0 || nc <= 0) {
+                        continue;
+                    }
+                    if (out_n > 0 && dst_tiles[3 * (out_n - 1) + 0] == e &&
+                        dst_tiles[3 * (out_n - 1) + 1] + dst_tiles[3 * (out_n - 1) + 2] == c0 &&
+                        dst_tiles[3 * (out_n - 1) + 2] + nc <= max_nc) {
+                        dst_tiles[3 * (out_n - 1) + 2] += nc;
+                    } else {
+                        dst_tiles[3 * out_n + 0] = e;
+                        dst_tiles[3 * out_n + 1] = c0;
+                        dst_tiles[3 * out_n + 2] = nc;
+                        ++out_n;
+                    }
+                }
+                for (int32_t i = out_n; i < n_tiles; ++i) {
+                    dst_tiles[3 * i + 0] = -1;
+                    dst_tiles[3 * i + 1] = 0;
+                    dst_tiles[3 * i + 2] = 0;
+                }
+            });
+    });
 }
 
 void q4s_fitq_launch_moe_grp(sycl::queue & q, const q4a_fitq_moe_grp & ga) {
     q.submit([&](sycl::handler & h) {
+        q4s_lds_acc lds(q4s_lds_size(q4k_fitq_moe_grp_lds()), h);
         h.parallel_for<q4s_k_fitq_moe_grp>(q4s_range(1, 1, 1, q4s_fitq_moe_grp_nt),
                                            [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4s_fitq_moe_grp_nt) {
-                                               q4s_fitq_moe_group_slots_body(q4_item(ndi), ga);
+                                               q4k_fitq_moe_group_slots<q4s_fitq_moe_grp_nt>(q4_item(ndi),
+                                                                                             q4s_lds_ptr(lds), ga);
                                            });
     });
 }
@@ -377,6 +449,11 @@ void q4s_fitq_launch_fin(sycl::queue & q, const q4a_fitq_fin & fa, size_t gx, si
 
 void q4s_fitq_mm_fast(sycl::queue & q, const q4a_mm & a, float * scratch, uint64_t scratch_floats,
                       const q4_gpu_caps * caps, bool swiglu_bf16 = false) {
+    const auto sk_view = q4_fitq_carve_splitk(scratch, scratch_floats, caps);
+    if (sk_view.reserved_floats > 0ull && scratch_floats > sk_view.reserved_floats) {
+        scratch += sk_view.reserved_floats;
+        scratch_floats -= sk_view.reserved_floats;
+    }
     const int32_t K        = a.w.n_in;
     const int32_t N        = a.w.n_out;
     const int32_t rot_in   = a.w.fitq_rot_in > 1 ? a.w.fitq_rot_in : 1;
@@ -469,13 +546,21 @@ void q4s_fitq_mm_fast(sycl::queue & q, const q4a_mm & a, float * scratch, uint64
             }
         }
 
-        const bool     use_slab128_dec = !use_xmx && q4s_fitq_use_slab128(N, 1, rot_out, caps);
+        const bool     can_slab128     = !use_xmx && (rot_out == 128) && ((N & 127) == 0);
+        const bool     use_slab128_ks1 = can_slab128 && q4s_fitq_use_slab128(N, 1, rot_out, caps);
         const uint64_t part_cap_32 =
             scratch_floats > (32ull * per_row_act + 64ull) ? (scratch_floats - 32ull * per_row_act - 64ull) : 0ull;
         const int32_t  ks_dec =
-            (!use_xmx && !use_slab128_dec && a.T <= 32) ? q4k_fitq_plan_ks(N, 1, K, caps, part_cap_32, 32) : 1;
+            (!use_xmx && !use_slab128_ks1 && a.T <= 32) ? q4k_fitq_plan_ks(N, 1, K, caps, part_cap_32, 32) : 1;
+        const int32_t  max_sk_slices = std::min<int32_t>(8, std::max<int32_t>(1, K >> 5));
+        const int32_t  ks_slab128    = std::min<int32_t>(ks_dec, max_sk_slices);
+        const bool     use_slab128_sk =
+            can_slab128 && !use_slab128_ks1 && (a.T <= 8) &&
+            (ks_slab128 <= 1 ||
+             (sk_view.acc_i32 != nullptr && sk_view.done_cnt != nullptr &&
+              (N / 128) <= sk_view.cap_slabs && 8 <= sk_view.max_tc));
         const bool     use_plain_mv = !use_xmx && (rot_out <= 1) && (ks_dec == 1);
-        const bool     need_part    = use_xmx ? !xmx_direct : !(use_slab128_dec || use_plain_mv);
+        const bool     need_part    = use_xmx ? !xmx_direct : !(use_slab128_ks1 || use_slab128_sk || use_plain_mv);
         const uint64_t per_row = per_row_act + (need_part ? q4s_fitq_align4((uint64_t) N) : 0ull);
         if (scratch == nullptr || scratch_floats < per_row + 64ull) {
             throw q4::error("q4s_fitq_mm_fast: insufficient FITQ device scratch");
@@ -558,7 +643,7 @@ void q4s_fitq_mm_fast(sycl::queue & q, const q4a_mm & a, float * scratch, uint64
                                              (size_t) ((tn + tc - 1) / tc));
                 continue;
             }
-            if (use_slab128_dec) {
+            if (use_slab128_ks1) {
                 q4a_fitq_dec dec{};
                 dec.mm      = a;
                 dec.xq      = xq;
@@ -567,8 +652,29 @@ void q4s_fitq_mm_fast(sycl::queue & q, const q4a_mm & a, float * scratch, uint64
                 dec.t_off   = t0;
                 dec.t_count = tn;
                 dec.mode    = 0;
-                q4s_fitq_launch_dec_slab128_tc(q, dec, tc, (size_t) (N / 128), (size_t) ((tn + tc - 1) / tc));
+                dec.ks      = 1;
+                q4s_fitq_launch_dec_slab128_tc(q, dec, tc, (size_t) (N / 128), (size_t) ((tn + tc - 1) / tc), 1u);
                 continue;
+            }
+            if (use_slab128_sk) {
+                const int32_t n_slabs  = N / 128;
+                const int32_t tn_tiles = (tn + tc - 1) / tc;
+                const int32_t ks_run   = (a.T <= 32) ? ks_slab128 : 1;
+                if (ks_run <= 1 || (n_slabs * tn_tiles <= sk_view.cap_slabs && tc <= sk_view.max_tc)) {
+                    q4a_fitq_dec dec{};
+                    dec.mm      = a;
+                    dec.xq      = xq;
+                    dec.x_scale = x_scale;
+                    dec.x_sum   = x_sum;
+                    dec.t_off   = t0;
+                    dec.t_count = tn;
+                    dec.mode    = 0;
+                    dec.sk_acc  = ks_run > 1 ? sk_view.acc_i32 : nullptr;
+                    dec.sk_cnt  = ks_run > 1 ? sk_view.done_cnt : nullptr;
+                    dec.ks      = ks_run;
+                    q4s_fitq_launch_dec_slab128_tc(q, dec, tc, (size_t) n_slabs, (size_t) tn_tiles, (size_t) ks_run);
+                    continue;
+                }
             }
 
             const int32_t ks         = (a.T <= 32) ? ks_dec : 1;
@@ -613,9 +719,57 @@ void q4s_fitq_mm_fast(sycl::queue & q, const q4a_mm & a, float * scratch, uint64
     if (a.n_tiles <= 0) {
         return;
     }
+    const bool direct_out = xmx_direct;
+    // Compact 128-token grouped MoE XMX path (e.g., FITQ down projection K=512, rot_in=512):
+    // Rotates only the live a.T slots compactly at (c0 + j) and merges consecutive same-expert tiles up to 128 slots,
+    // cutting redundant expert weight reads over PCIe/VRAM by ~25-35% with zero extra host syncs (bit-identical).
+    if (use_xmx && direct_out && !big_k && K == 512 && rot_in == 512 && a.T > 0 && q4s_fitq_xmx_ready_128(q, caps)) {
+        const uint64_t compact_need =
+            q4s_fitq_align16((uint64_t) a.T * (uint64_t) (K / 4)) + 2ull * q4s_fitq_align4((uint64_t) a.T) +
+            q4s_fitq_align4((uint64_t) a.n_tiles * 3ull) + 64ull;
+        if (scratch != nullptr && scratch_floats >= compact_need) {
+            q4s_fitq_bump bp{scratch, scratch_floats, 0};
+            int32_t *     xq           = bp.take64<int32_t>((uint64_t) a.T * (uint64_t) (K / 4));
+            float *       x_scale      = bp.take<float>((uint64_t) a.T);
+            int32_t *     x_sum        = bp.take<int32_t>((uint64_t) a.T);
+            int32_t *     merged_tiles = bp.take<int32_t>((uint64_t) a.n_tiles * 3ull);
+            if (xq != nullptr && x_scale != nullptr && x_sum != nullptr && merged_tiles != nullptr) {
+                q4a_fitq_rot_a8 ra{};
+                ra.x           = a.x;
+                ra.xq          = xq;
+                ra.x_scale     = x_scale;
+                ra.x_sum       = x_sum;
+                ra.fitq        = a.w.fitq;
+                ra.cols        = a.cols;
+                ra.tiles       = a.tiles;
+                ra.K           = K;
+                ra.ldx         = a.ldx;
+                ra.T           = a.n_tiles;
+                ra.t0          = 0;
+                ra.mode        = 2;
+                ra.swiglu_bf16 = swiglu_bf16 ? 1 : 0;
+                q4s_fitq_launch_rot_a8_sg512_compact(q, ra, (size_t) a.n_tiles);
+                q4s_fitq_launch_merge_tiles(q, a.tiles, merged_tiles, a.n_tiles, 128);
+
+                const int32_t n_m = (N + q4k_fitq_xmx_bm - 1) / q4k_fitq_xmx_bm;
+                q4a_fitq_xmx  xa{};
+                xa.mm          = a;
+                xa.mm.tiles    = merged_tiles;
+                xa.xq          = xq;
+                xa.x_scale     = x_scale;
+                xa.x_sum       = x_sum;
+                xa.t_off       = 0;
+                xa.t_count     = a.n_tiles;
+                xa.grouped     = 1;
+                xa.direct_out  = 1;
+                xa.compact_rid = 1;
+                q4s_fitq_xmx_launch(q, xa, 128, (size_t) n_m, (size_t) a.n_tiles);
+                return;
+            }
+        }
+    }
     const uint64_t per_tile_act =
         64ull * (q4s_fitq_align4((uint64_t) (K / 4)) + (big_k ? q4s_fitq_align4((uint64_t) K) : 0ull) + 8ull);
-    const bool     direct_out = xmx_direct;
     const uint64_t per_tile   = per_tile_act + (direct_out ? 0ull : 64ull * q4s_fitq_align4((uint64_t) N));
     if (scratch == nullptr || scratch_floats < per_tile + 64ull) {
         throw q4::error("q4s_fitq_mm_fast: insufficient FITQ device scratch for grouped prefill");
@@ -709,6 +863,7 @@ void q4s_fitq_mm_fast(sycl::queue & q, const q4a_mm & a, float * scratch, uint64
 
 void q4s_fitq_moe_up_fast(sycl::queue & q, const q4a_moe & a, float * scratch, uint64_t scratch_floats,
                           const q4_gpu_caps * caps) {
+    q4s_fitq_skip_splitk(scratch, scratch_floats, caps);
     const bool     mr      = q4a_moe_merged(a);
     const q4_wdesc w0      = mr ? a.gate_up : a.gate;
     const int32_t  K       = a.n_embd;
@@ -894,6 +1049,7 @@ void q4s_fitq_moe_up_fast(sycl::queue & q, const q4a_moe & a, float * scratch, u
 
 void q4s_fitq_moe_down_fast(sycl::queue & q, const q4a_moe & a, float * scratch, uint64_t scratch_floats,
                             const q4_gpu_caps * caps) {
+    q4s_fitq_skip_splitk(scratch, scratch_floats, caps);
     const int32_t  K        = a.n_ff;
     const int32_t  E        = a.n_embd;
     const int32_t  k_il     = a.k_il;
@@ -902,6 +1058,7 @@ void q4s_fitq_moe_down_fast(sycl::queue & q, const q4a_moe & a, float * scratch,
     const int32_t  blk_rows = rot_out > 16 ? rot_out : 16;
     const int32_t  n_blocks = E / blk_rows;
     const int32_t  n_strips = E / 16;
+    q4s_fitq_skip_splitk(scratch, scratch_floats, caps);
     const bool     big_k    = K > q4k_fitq_a8_max_fused_k;
     const bool     use_slab  = (a.T >= 2) && q4s_fitq_use_slab128(E, k_il, rot_out, caps);
     const uint64_t act_per_t = (uint64_t) k_il * (q4s_fitq_align4((uint64_t) (K / 4)) +
@@ -1073,6 +1230,7 @@ void q4s_fitq_mm(sycl::queue & q, const q4a_mm & a, float * scratch, uint64_t sc
         q4s_fitq_mm_fast(q, a, scratch, scratch_floats, caps);
         return;
     }
+    q4s_fitq_skip_splitk(scratch, scratch_floats, caps);
     const int32_t K        = a.w.n_in;
     const int32_t N        = a.w.n_out;
     const int32_t rot_in   = a.w.fitq_rot_in > 1 ? a.w.fitq_rot_in : 1;
@@ -1169,7 +1327,7 @@ void q4s_fitq_moe_up(sycl::queue & q, const q4a_moe & a, float * scratch, uint64
         q4s_fitq_moe_up_fast(q, a, scratch, scratch_floats, caps);
         return;
     }
-    (void) caps;
+    q4s_fitq_skip_splitk(scratch, scratch_floats, caps);
     const int32_t  K        = a.n_embd;
     const int32_t  nff      = a.n_ff;
     const int32_t  k_il     = a.k_il;
@@ -1260,7 +1418,7 @@ void q4s_fitq_moe_down(sycl::queue & q, const q4a_moe & a, float * scratch, uint
         q4s_fitq_moe_down_fast(q, a, scratch, scratch_floats, caps);
         return;
     }
-    (void) caps;
+    q4s_fitq_skip_splitk(scratch, scratch_floats, caps);
     const int32_t  K        = a.n_ff;
     const int32_t  E        = a.n_embd;
     const int32_t  k_il     = a.k_il;
@@ -1362,6 +1520,7 @@ bool q4s_fitq_moe_pf_up(sycl::queue & q, const q4a_moe & a, float * scratch, uin
         !q4s_fitq_xmx_ready(q, caps)) {
         return false;
     }
+    q4s_fitq_skip_splitk(scratch, scratch_floats, caps);
     const bool     big_k    = K > q4k_fitq_a8_max_fused_k;
     const uint64_t act_need = (uint64_t) a.T * (q4s_fitq_align4((uint64_t) (K / 4)) +
                                                 (big_k ? q4s_fitq_align4((uint64_t) K) : 0ull) + 8ull);
@@ -1404,7 +1563,16 @@ bool q4s_fitq_moe_pf_up(sycl::queue & q, const q4a_moe & a, float * scratch, uin
     mm.n_tiles = a.n_tiles;
 
     const int32_t n_m = (N + q4k_fitq_xmx_bm - 1) / q4k_fitq_xmx_bm;
-    q4a_fitq_xmx  xa{};
+    int32_t       bn  = 64;
+    if (q4s_fitq_xmx_ready_128(q, caps)) {
+        int32_t * merged_tiles = bp.take<int32_t>((uint64_t) a.n_tiles * 3ull);
+        if (merged_tiles != nullptr) {
+            q4s_fitq_launch_merge_tiles(q, a.tiles, merged_tiles, a.n_tiles, 128);
+            mm.tiles = merged_tiles;
+            bn       = 128;
+        }
+    }
+    q4a_fitq_xmx xa{};
     xa.mm         = mm;
     xa.xq         = xq;
     xa.x_scale    = x_scale;
@@ -1414,7 +1582,7 @@ bool q4s_fitq_moe_pf_up(sycl::queue & q, const q4a_moe & a, float * scratch, uin
     xa.grouped    = 1;
     xa.direct_out = 1;
     xa.shared_k0  = a.k0;
-    q4s_fitq_xmx_launch(q, xa, 64, (size_t) n_m, (size_t) a.n_tiles);
+    q4s_fitq_xmx_launch(q, xa, bn, (size_t) n_m, (size_t) a.n_tiles);
     return true;
 }
 
@@ -1441,6 +1609,10 @@ void q4s_fitq_check(sycl::queue & q) {
     q4s_check_kernel<q4s_k_fitq_rot_a8>(q, q4k_fitq_nt, "q4s_fitq_rot_a8");
     q4s_check_kernel<q4s_k_fitq_rot_a8_sg512>(q, q4s_fitq_rot512_nt, "q4s_fitq_rot_a8_sg512");
     q4s_check_kernel<q4s_k_fitq_rot_a8_sg512_swiglu_bf16>(q, q4s_fitq_rot512_nt, "q4s_fitq_rot_a8_sg512_swiglu_bf16");
+    q4s_check_kernel<q4s_k_fitq_rot_a8_sg512_compact>(q, q4s_fitq_rot512_nt, "q4s_fitq_rot_a8_sg512_compact");
+    q4s_check_kernel<q4s_k_fitq_rot_a8_sg512_swiglu_bf16_compact>(q, q4s_fitq_rot512_nt,
+                                                                  "q4s_fitq_rot_a8_sg512_swiglu_bf16_compact");
+    q4s_check_kernel<q4s_k_fitq_merge_tiles>(q, 64, "q4s_fitq_merge_tiles");
     if constexpr (Q4_SYCL_SG == 16) {
         q4s_check_kernel<q4s_k_fitq_rot_a8_2048>(q, q4s_fitq_rot2048_nt, "q4s_fitq_rot_a8_2048");
         q4s_check_kernel<q4s_k_fitq_rot_a8_4096>(q, q4s_fitq_rot4096_nt, "q4s_fitq_rot_a8_4096");

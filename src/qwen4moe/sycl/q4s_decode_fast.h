@@ -25,6 +25,11 @@ void q4s_hc_up_mix_q4k(sycl::queue & q, const q4a_hc_mix & a);
 
 bool q4s_gdn_fast_supported(const q4a_gdn & a);
 void q4s_gdn_step_t1(sycl::queue & q, const q4a_gdn & a);
+void q4s_gdn_step_t1_v2(sycl::queue & q, const q4a_gdn & a, int n_cu);
+bool q4s_gdn_conv_prep_pf_supported(const q4a_gdn & a);
+void q4s_gdn_conv_prep_pf(sycl::queue & q, const q4a_gdn & a);
+bool q4s_gdn_out_pf_supported(const q4a_gdn & a);
+void q4s_gdn_out_pf(sycl::queue & q, const q4a_gdn & a);
 
 bool q4s_attn_fast_supported(const q4a_attn & a);
 void q4s_attn_fast(sycl::queue & q, const q4a_attn & a);

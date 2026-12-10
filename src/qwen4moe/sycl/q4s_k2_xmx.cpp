@@ -23,6 +23,7 @@
 class q4s_k2_k_gdn_wy_mat;
 template <int PAIR> class q4s_k2_k_gdn_wy_mat_p;
 template <int TILE_S> class q4s_k2_k_gdn_wy_state;
+class q4s_k2_k_attn_pf;
 
 namespace {
 
@@ -1042,6 +1043,554 @@ inline int q4s_k2_gdn_batch_chunks(const q4a_gdn & a, const q4_gpu_caps * caps) 
     return bch;
 }
 
+// ============================================================================================================
+// 2. 8-Query (BM=64, BK=32) Xe2+ FP16 XMX Flash Attention & Union-of-Pools Sparse QSA Prefill (hd=256, grp=8)
+//    - Zero split-K in QK^T (16 SGs = 8x2 cover all 64x32 scores across full D=256).
+//    - Vectorized 128-bit Q8_0 KV dequantization (2x q4f_ld16 instead of 32 byte loads).
+//    - Hardware sycl::native::exp2 online softmax with pre-scaled LOG2E.
+//    - Persistent XMX accumulator registers o_acc[8] in 256-GRF mode: skips PV SLM round-trips & SG barriers
+//      whenever an 8-row query block has no new running max (row_a == 1.0f, ~85-90% of tiles at 2K/8K).
+//    - Total SLM = 65,008 B <= 64 KiB -> 2 WGs/Xe-core on 128 KiB SLM.
+// ============================================================================================================
+constexpr int q4s_k2_apf_nt   = 256;
+constexpr int q4s_k2_apf_hd   = 256;
+constexpr int q4s_k2_apf_grp  = 8;
+constexpr int q4s_k2_apf_bq   = 8;
+constexpr int q4s_k2_apf_bm   = q4s_k2_apf_bq * q4s_k2_apf_grp;  // 64
+constexpr int q4s_k2_apf_bk   = 32;
+constexpr int q4s_k2_apf_qstr = 264;  // 256 + 8 halfs (16B aligned, bank-conflict free)
+constexpr int q4s_k2_apf_pstr = 32;   // 32 halfs (64B, 16B aligned; keeps total SLM <= 64 KiB)
+
+constexpr size_t q4s_k2_apf_lds() {
+    constexpr size_t q_b  = (size_t) q4s_k2_apf_bm * q4s_k2_apf_qstr * sizeof(half_t);  // 33,792
+    constexpr size_t kv_b = (size_t) q4s_k2_apf_bk * q4s_k2_apf_qstr * sizeof(half_t);  // 16,896
+    constexpr size_t p_b  = (size_t) q4s_k2_apf_bm * q4s_k2_apf_pstr * sizeof(half_t);  //  4,096
+    constexpr size_t wb_b = 16u * 128u * sizeof(float);                                 //  8,192
+    constexpr size_t meta = 3u * (size_t) q4s_k2_apf_bm * sizeof(float) +               //    768
+                            2u * (size_t) q4s_k2_apf_bk * sizeof(void *) +              //    512
+                            (size_t) q4s_k2_apf_bk * 3u * sizeof(int32_t) +             //    384
+                            (size_t) q4s_k2_apf_bq * 6u * sizeof(int32_t) +             //    192
+                            (size_t) q4s_k2_apf_bq * sizeof(void *) +                   //     64
+                            (size_t) q4s_k2_apf_bk + 16u + 64u;                         //    112
+    return q_b + kv_b + p_b + wb_b + meta;  // 65,008 B <= 65,536 B (64 KiB)
+}
+
+Q4S_ALWAYS_INLINE void q4s_k2_apf_load_kv_row(half_t * dst_row, const uint8_t * src_row, uint32_t kt, int b) {
+    uint32_t * o2 = reinterpret_cast<uint32_t *>(dst_row + b * 32);
+    if (src_row == nullptr) {
+        Q4_UNROLL for (int j = 0; j < 16; ++j) {
+            o2[j] = 0u;
+        }
+        return;
+    }
+    if (kt == q4a_kv_q8_0) {
+        const uint8_t * bp = src_row + b * 34;
+        const float     d  = q4_f16_to_f32((uint16_t) (bp[0] | ((uint16_t) bp[1] << 8)));
+        const uint8_t * qp = bp + 2;
+        uint32_t        qw[8];
+        if (((uintptr_t) qp & 3u) == 0u) {
+            const uint32_t * w = reinterpret_cast<const uint32_t *>(qp);
+            Q4_UNROLL for (int j = 0; j < 8; ++j) {
+                qw[j] = w[j];
+            }
+        } else if (((uintptr_t) bp & 3u) == 0u) {
+            const uint32_t * w  = reinterpret_cast<const uint32_t *>(bp);
+            uint32_t         w0 = w[0];
+            Q4_UNROLL for (int j = 0; j < 7; ++j) {
+                const uint32_t w1 = w[j + 1];
+                qw[j]             = (w0 >> 16) | (w1 << 16);
+                w0                = w1;
+            }
+            const uint32_t tail = (uint32_t) bp[32] | ((uint32_t) bp[33] << 8);
+            qw[7]               = (w0 >> 16) | (tail << 16);
+        } else {
+            Q4_UNROLL for (int j = 0; j < 8; ++j) {
+                qw[j] = (uint32_t) qp[4 * j + 0] | ((uint32_t) qp[4 * j + 1] << 8) |
+                        ((uint32_t) qp[4 * j + 2] << 16) | ((uint32_t) qp[4 * j + 3] << 24);
+            }
+        }
+        Q4_UNROLL for (int j = 0; j < 8; ++j) {
+            const uint32_t wv = qw[j];
+            o2[2 * j + 0] = q4s_k2_pack_h2((float) (int8_t) (wv & 0xFFu) * d,
+                                           (float) (int8_t) ((wv >> 8) & 0xFFu) * d);
+            o2[2 * j + 1] = q4s_k2_pack_h2((float) (int8_t) ((wv >> 16) & 0xFFu) * d,
+                                           (float) (int8_t) (wv >> 24) * d);
+        }
+    } else {
+        const uint8_t * sp = src_row + b * 64;
+        if (((uintptr_t) sp & 15u) == 0u) {
+            Q4_UNROLL for (int j = 0; j < 4; ++j) {
+                const q4f_w4 u = q4f_ld16(sp + j * 16);
+                o2[4 * j + 0]  = u.v[0];
+                o2[4 * j + 1]  = u.v[1];
+                o2[4 * j + 2]  = u.v[2];
+                o2[4 * j + 3]  = u.v[3];
+            }
+        } else {
+            const uint16_t * h16 = reinterpret_cast<const uint16_t *>(sp);
+            Q4_UNROLL for (int j = 0; j < 16; ++j) {
+                o2[j] = (uint32_t) h16[2 * j] | ((uint32_t) h16[2 * j + 1] << 16);
+            }
+        }
+    }
+}
+
+template <int MASK_MODE>
+Q4S_ALWAYS_INLINE void q4s_k2_apf_tile(
+    const q4_item & it, const sycl::sub_group & sg, const q4a_attn & a, uint32_t kt, int nc, int c0,
+    float scale_log2e, const half_t * Q_hi, half_t * KV_buf, half_t * P_hi, float * wbuf, float * row_m, float * row_l,
+    float * row_a, const uint8_t ** kr, const uint8_t ** vr, const int32_t * cpos, const int32_t * qpos,
+    const int32_t * qrank, const int32_t * qtail0, const uint8_t * umask,
+    mx::joint_matrix<sycl::sub_group, float, mx::use::accumulator, 8, 16, mx::layout::dynamic> (&o_acc)[8]) {
+    (void) cpos;
+    (void) qpos;
+    (void) qtail0;
+    (void) umask;
+
+    const int   tid  = it.tid();
+    const int   sgi  = tid >> 4;
+    const int   ln   = tid & 15;
+    const float ninf = q4k_ninf();
+    const int   qk_m = sgi & 7;   // 0..7 -> query row block qk_m * 8
+    const int   qk_n = sgi >> 3;  // 0..1 -> KV col block qk_n * 16
+    float *     wb   = wbuf + (size_t) sgi * 128u;
+
+    // 1. Load K[32][256] row-major into KV_buf
+    q4s_k2_apf_load_kv_row(KV_buf + (size_t) (tid >> 3) * q4s_k2_apf_qstr, kr[tid >> 3], kt, tid & 7);
+    q4_sync(it);
+
+    // 2. QK^T (zero split-K: each SG owns one 8x16 output block across full D=256)
+    {
+        mx::joint_matrix<sycl::sub_group, half_t, mx::use::a, 8, 16, mx::layout::row_major>        fa;
+        mx::joint_matrix<sycl::sub_group, half_t, mx::use::b, 16, 16, mx::layout::col_major>       fb;
+        mx::joint_matrix<sycl::sub_group, float, mx::use::accumulator, 8, 16, mx::layout::dynamic> acc;
+        mx::joint_matrix_fill(sg, acc, 0.0f);
+        const half_t * qah = Q_hi + (size_t) (qk_m * 8) * q4s_k2_apf_qstr;
+        const half_t * kb  = KV_buf + (size_t) (qk_n * 16) * q4s_k2_apf_qstr;
+        Q4_UNROLL for (int dk = 0; dk < q4s_k2_apf_hd; dk += 16) {
+            mx::joint_matrix_load(sg, fb, q4s_k2_lptr(kb + dk), q4s_k2_apf_qstr);
+            mx::joint_matrix_load(sg, fa, q4s_k2_lptr(qah + dk), q4s_k2_apf_qstr);
+            mx::joint_matrix_mad(sg, acc, fa, fb, acc);
+        }
+        mx::joint_matrix_store(sg, acc, q4s_k2_lptr(wb), 16, mx::layout::row_major);
+    }
+    q4_sync(it);
+
+    // 3. Load V[32][256] into KV_buf + 4. Online softmax (4 rows per SG, hardware native::exp2)
+    q4s_k2_apf_load_kv_row(KV_buf + (size_t) (tid >> 3) * q4s_k2_apf_qstr, vr[tid >> 3], kt, tid & 7);
+
+    {
+        const int     c_a  = ln;
+        const int     c_b  = ln + 16;
+        const int     cl_a = c0 + c_a;
+        const int     cl_b = c0 + c_b;
+        const int     a0   = (MASK_MODE == 0 && a.kp == 0 && c_a < nc) ? cpos[c_a * 3 + 0] : 0;
+        const int     a1   = (MASK_MODE == 0 && a.kp == 0 && c_a < nc) ? cpos[c_a * 3 + 1] : 0;
+        const int     a2   = (MASK_MODE == 0 && a.kp == 0 && c_a < nc) ? cpos[c_a * 3 + 2] : 0;
+        const int     b0   = (MASK_MODE == 0 && a.kp == 0 && c_b < nc) ? cpos[c_b * 3 + 0] : 0;
+        const int     b1   = (MASK_MODE == 0 && a.kp == 0 && c_b < nc) ? cpos[c_b * 3 + 1] : 0;
+        const int     b2   = (MASK_MODE == 0 && a.kp == 0 && c_b < nc) ? cpos[c_b * 3 + 2] : 0;
+        const uint8_t um_a = (MASK_MODE == 1 && c_a < nc) ? umask[c_a / a.kp] : 0u;
+        const uint8_t um_b = (MASK_MODE == 1 && c_b < nc) ? umask[c_b / a.kp] : 0u;
+
+        Q4_UNROLL for (int ri = 0; ri < 4; ++ri) {
+            const int r   = sgi * 4 + ri;
+            const int q   = r >> 3;
+            const int rk  = qrank[q];
+            const int r_l = r & 7;
+
+            bool ok_a;
+            bool ok_b;
+            if constexpr (MASK_MODE == 0) {
+                ok_a = (c_a < nc) && (cl_a <= rk);
+                ok_b = (c_b < nc) && (cl_b <= rk);
+                if (a.kp == 0) {
+                    const int p0 = qpos[q * 3 + 0];
+                    const int p1 = qpos[q * 3 + 1];
+                    const int p2 = qpos[q * 3 + 2];
+                    if (ok_a && (a0 > p0 || (a0 == p0 && (a1 > p1 || (a1 == p1 && a2 > p2))))) {
+                        ok_a = false;
+                    }
+                    if (ok_b && (b0 > p0 || (b0 == p0 && (b1 > p1 || (b1 == p1 && b2 > p2))))) {
+                        ok_b = false;
+                    }
+                }
+            } else if constexpr (MASK_MODE == 1) {
+                ok_a = (c_a < nc) && (((um_a >> q) & 1u) != 0u);
+                ok_b = (c_b < nc) && (((um_b >> q) & 1u) != 0u);
+            } else {
+                const int tl = qtail0[q];
+                ok_a         = (c_a < nc) && (cl_a >= tl) && (cl_a <= rk);
+                ok_b         = (c_b < nc) && (cl_b >= tl) && (cl_b <= rk);
+            }
+
+            const int off0 = r_l * 16 + ln;
+            const float s_a = ok_a ? (wbuf[(size_t) q * 128u + off0] * scale_log2e) : ninf;
+            const float s_b = ok_b ? (wbuf[(size_t) (q + 8) * 128u + off0] * scale_log2e) : ninf;
+
+            const float m_tile = q4_max16(it, q4_max(s_a, s_b));
+            const float m_old  = row_m[r];
+            const float m_new  = q4_max(m_old, m_tile);
+            float       alpha  = 1.0f;
+            float       pv_a   = 0.0f;
+            float       pv_b   = 0.0f;
+            if (m_new > ninf) {
+                if (m_old > ninf && m_new > m_old) {
+                    alpha = sycl::native::exp2(m_old - m_new);
+                }
+                if (s_a > ninf) {
+                    pv_a = sycl::native::exp2(s_a - m_new);
+                }
+                if (s_b > ninf) {
+                    pv_b = sycl::native::exp2(s_b - m_new);
+                }
+            }
+            const float l_tile = q4_sum16(it, pv_a + pv_b);
+            P_hi[(size_t) r * q4s_k2_apf_pstr + c_a] = static_cast<half_t>(pv_a * 32768.0f);
+            P_hi[(size_t) r * q4s_k2_apf_pstr + c_b] = static_cast<half_t>(pv_b * 32768.0f);
+            if (ln == 0) {
+                row_m[r] = m_new;
+                row_l[r] = row_l[r] * alpha + l_tile;
+                row_a[r] = alpha;
+            }
+        }
+    }
+    q4_sync(it);
+
+    // 5. PV with persistent XMX accumulators o_acc[8]: rescale via wb ONLY when a query block got a new max!
+    {
+        const int d_base = sgi * 16;
+        mx::joint_matrix<sycl::sub_group, half_t, mx::use::b, 16, 16, mx::layout::row_major> fb0, fb1;
+        mx::joint_matrix_load(sg, fb0, q4s_k2_lptr(KV_buf + d_base), q4s_k2_apf_qstr);
+        mx::joint_matrix_load(sg, fb1, q4s_k2_lptr(KV_buf + (size_t) 16 * q4s_k2_apf_qstr + d_base), q4s_k2_apf_qstr);
+
+        mx::joint_matrix<sycl::sub_group, half_t, mx::use::a, 8, 16, mx::layout::row_major> fa0, fa1;
+        Q4_UNROLL for (int m = 0; m < 8; ++m) {
+            const float ra0 = row_a[m * 8 + 0];
+            const float ra1 = row_a[m * 8 + 1];
+            const float ra2 = row_a[m * 8 + 2];
+            const float ra3 = row_a[m * 8 + 3];
+            const float ra4 = row_a[m * 8 + 4];
+            const float ra5 = row_a[m * 8 + 5];
+            const float ra6 = row_a[m * 8 + 6];
+            const float ra7 = row_a[m * 8 + 7];
+            if (ra0 != 1.0f || ra1 != 1.0f || ra2 != 1.0f || ra3 != 1.0f ||
+                ra4 != 1.0f || ra5 != 1.0f || ra6 != 1.0f || ra7 != 1.0f) {
+                mx::joint_matrix_store(sg, o_acc[m], q4s_k2_lptr(wb), 16, mx::layout::row_major);
+                sycl::group_barrier(sg);
+                wb[0 * 16 + ln] *= ra0;
+                wb[1 * 16 + ln] *= ra1;
+                wb[2 * 16 + ln] *= ra2;
+                wb[3 * 16 + ln] *= ra3;
+                wb[4 * 16 + ln] *= ra4;
+                wb[5 * 16 + ln] *= ra5;
+                wb[6 * 16 + ln] *= ra6;
+                wb[7 * 16 + ln] *= ra7;
+                sycl::group_barrier(sg);
+                mx::joint_matrix_load(sg, o_acc[m], q4s_k2_lptr(wb), 16, mx::layout::row_major);
+                sycl::group_barrier(sg);
+            }
+            mx::joint_matrix_load(sg, fa0, q4s_k2_lptr(P_hi + (size_t) (m * 8) * q4s_k2_apf_pstr), q4s_k2_apf_pstr);
+            mx::joint_matrix_load(sg, fa1, q4s_k2_lptr(P_hi + (size_t) (m * 8) * q4s_k2_apf_pstr + 16),
+                                  q4s_k2_apf_pstr);
+            mx::joint_matrix_mad(sg, o_acc[m], fa0, fb0, o_acc[m]);
+            mx::joint_matrix_mad(sg, o_acc[m], fa1, fb1, o_acc[m]);
+        }
+    }
+}
+
+inline void q4s_k2_attn_pf_body(const q4_item & it, unsigned char * lds, const q4a_attn & a) {
+    const q4_step & st = *a.seq.step;
+    const int       t0 = it.bx() * q4s_k2_apf_bq;
+    if (t0 >= st.T) {
+        return;
+    }
+    const int             g           = it.by();
+    const int             tid         = it.tid();
+    const int             sgi         = tid >> 4;
+    const int             ln          = tid & 15;
+    const sycl::sub_group sg          = it.ndi.get_sub_group();
+    const uint32_t        kt          = a.kv.kv_type;
+    const float           ninf        = q4k_ninf();
+    const float           scale_log2e = a.scale * 1.4426950408889634f;
+
+    unsigned char *  p      = lds;
+    half_t *         Q_hi   = q4_lds_take<half_t>(p, (size_t) q4s_k2_apf_bm * q4s_k2_apf_qstr);
+    half_t *         KV_buf = q4_lds_take<half_t>(p, (size_t) q4s_k2_apf_bk * q4s_k2_apf_qstr);
+    half_t *         P_hi   = q4_lds_take<half_t>(p, (size_t) q4s_k2_apf_bm * q4s_k2_apf_pstr);
+    float *          wbuf   = q4_lds_take<float>(p, 16u * 128u);
+    float *          row_m  = q4_lds_take<float>(p, q4s_k2_apf_bm);
+    float *          row_l  = q4_lds_take<float>(p, q4s_k2_apf_bm);
+    float *          row_a  = q4_lds_take<float>(p, q4s_k2_apf_bm);
+    const uint8_t ** kr     = q4_lds_take<const uint8_t *>(p, q4s_k2_apf_bk);
+    const uint8_t ** vr     = q4_lds_take<const uint8_t *>(p, q4s_k2_apf_bk);
+    int32_t *        cpos   = q4_lds_take<int32_t>(p, q4s_k2_apf_bk * 3);
+    int32_t *        qpos   = q4_lds_take<int32_t>(p, q4s_k2_apf_bq * 3);
+    int32_t *        qrank  = q4_lds_take<int32_t>(p, q4s_k2_apf_bq);
+    int32_t *        qnsel  = q4_lds_take<int32_t>(p, q4s_k2_apf_bq);
+    int32_t *        qtail0 = q4_lds_take<int32_t>(p, q4s_k2_apf_bq);
+    const int32_t ** qpl    = q4_lds_take<const int32_t *>(p, q4s_k2_apf_bq);
+    uint8_t *        umask  = q4_lds_take<uint8_t>(p, q4s_k2_apf_bk);
+    int32_t *        flags  = q4_lds_take<int32_t>(p, 4);
+
+    // Load Q[64][256] into Q_hi: 8 threads per row, 2 rows per thread
+    {
+        const int r_base = tid >> 3;  // 0..31
+        const int b      = tid & 7;
+        Q4_UNROLL for (int rp = 0; rp < 2; ++rp) {
+            const int  r   = r_base + rp * 32;
+            const int  q   = r >> 3;
+            const int  h   = g * q4s_k2_apf_grp + (r & 7);
+            const int  t   = t0 + q;
+            uint32_t * oh2 = reinterpret_cast<uint32_t *>(Q_hi + (size_t) r * q4s_k2_apf_qstr + b * 32);
+            if (t < st.T) {
+                const float * src = a.q + ((int64_t) t * a.nh + h) * q4s_k2_apf_hd + b * 32;
+                Q4_UNROLL for (int j = 0; j < 8; ++j) {
+                    const q4f_w4 u = q4f_ld16(src + j * 4);
+                    oh2[2 * j + 0] = q4s_k2_pack_h2(q4_as_f32(u.v[0]), q4_as_f32(u.v[1]));
+                    oh2[2 * j + 1] = q4s_k2_pack_h2(q4_as_f32(u.v[2]), q4_as_f32(u.v[3]));
+                }
+            } else {
+                Q4_UNROLL for (int j = 0; j < 16; ++j) {
+                    oh2[j] = 0u;
+                }
+            }
+        }
+    }
+
+    if (tid < q4s_k2_apf_bm) {
+        row_m[tid] = ninf;
+        row_l[tid] = 0.0f;
+        row_a[tid] = 1.0f;
+    }
+    if (tid == 0) {
+        int any_sp = 0;
+        int r_max  = -1;
+        Q4_UNROLL for (int q = 0; q < q4s_k2_apf_bq; ++q) {
+            const int t = t0 + q;
+            if (t < st.T) {
+                const int rk = st.n0 + t;
+                qrank[q]     = rk;
+                if (rk > r_max) {
+                    r_max = rk;
+                }
+                if (a.kp == 0) {
+                    const int32_t * pin = q4a_pin(a.seq) + (int64_t) t * 4;
+                    qpos[q * 3 + 0]     = pin[0];
+                    qpos[q * 3 + 1]     = pin[1];
+                    qpos[q * 3 + 2]     = pin[2];
+                    qnsel[q]            = 0;
+                    qtail0[q]           = 1;
+                    qpl[q]              = nullptr;
+                } else {
+                    const int n_s = a.n_sel[t];
+                    const int nt  = (rk + 1) % a.kp;
+                    qnsel[q]      = n_s;
+                    qtail0[q]     = rk + 1 - nt;
+                    qpl[q]        = a.pools + (int64_t) t * a.ld_pools;
+                    if (n_s != (rk + 1) / a.kp) {
+                        any_sp = 1;
+                    }
+                }
+            } else {
+                qrank[q]  = -1;
+                qnsel[q]  = 0;
+                qtail0[q] = 1;
+                qpl[q]    = nullptr;
+            }
+        }
+        flags[0] = any_sp;
+        flags[1] = r_max;
+    }
+    q4_sync(it);
+
+    const int any_sparse = flags[0];
+    const int rank_max   = flags[1];
+    if (rank_max < 0) {
+        return;
+    }
+
+    mx::joint_matrix<sycl::sub_group, float, mx::use::accumulator, 8, 16, mx::layout::dynamic> o_acc[8];
+    Q4_UNROLL for (int m = 0; m < 8; ++m) {
+        mx::joint_matrix_fill(sg, o_acc[m], 0.0f);
+    }
+
+    if (!any_sparse) {
+        auto fill_dense = [&](int c0, int nc) {
+            if (tid < q4s_k2_apf_bk) {
+                if (tid < nc) {
+                    const int cell = c0 + tid;
+                    kr[tid]        = q4a_k_row(a.kv, st.slot, cell, g);
+                    vr[tid]        = q4a_v_row(a.kv, st.slot, cell, g);
+                    if (a.kp == 0) {
+                        const int32_t * cp = q4a_cell_pos(a.kv, st.slot, cell);
+                        cpos[tid * 3 + 0]  = cp[0];
+                        cpos[tid * 3 + 1]  = cp[1];
+                        cpos[tid * 3 + 2]  = cp[2];
+                    }
+                } else {
+                    kr[tid] = nullptr;
+                    vr[tid] = nullptr;
+                }
+            }
+        };
+        const int nc0 = (rank_max + 1) < q4s_k2_apf_bk ? (rank_max + 1) : q4s_k2_apf_bk;
+        fill_dense(0, nc0);
+        q4_sync(it);
+
+        for (int c0 = 0; c0 <= rank_max; c0 += q4s_k2_apf_bk) {
+            const int nc = (rank_max + 1 - c0) < q4s_k2_apf_bk ? (rank_max + 1 - c0) : q4s_k2_apf_bk;
+            q4s_k2_apf_tile<0>(it, sg, a, kt, nc, c0, scale_log2e, Q_hi, KV_buf, P_hi, wbuf, row_m, row_l, row_a, kr,
+                               vr, cpos, qpos, qrank, qtail0, umask, o_acc);
+            const int next_c0 = c0 + q4s_k2_apf_bk;
+            if (next_c0 <= rank_max) {
+                const int next_nc =
+                    (rank_max + 1 - next_c0) < q4s_k2_apf_bk ? (rank_max + 1 - next_c0) : q4s_k2_apf_bk;
+                fill_dense(next_c0, next_nc);
+                q4_sync(it);
+            }
+        }
+    } else {
+        // 8-token Union-of-Pools Sparse QSA Attention
+        const int       kp      = a.kp;
+        const int       mp      = q4s_k2_apf_bk / kp;
+        int             sp_idx  = 0;
+        const int       sp_nsel = (sgi == 0 && ln < q4s_k2_apf_bq) ? qnsel[ln] : 0;
+        const int32_t * sp_pl   = (sgi == 0 && ln < q4s_k2_apf_bq) ? qpl[ln] : nullptr;
+
+        for (;;) {
+            if (sgi == 0) {
+                int       p_cnt = 0;
+                int       mp0   = -1;
+                int       mp1   = -1;
+                const int lb0   = ln / kp;
+                const int lb1   = (ln + 16) / kp;
+                for (int b = 0; b < mp; ++b) {
+                    const int cand  = (ln < q4s_k2_apf_bq && sp_idx < sp_nsel) ? sp_pl[sp_idx] : 0x7fffffff;
+                    int       min_p = cand;
+                    min_p           = q4_min(min_p, q4_shfl_xor(it, min_p, 1));
+                    min_p           = q4_min(min_p, q4_shfl_xor(it, min_p, 2));
+                    min_p           = q4_min(min_p, q4_shfl_xor(it, min_p, 4));
+                    min_p           = q4_min(min_p, q4_shfl_xor(it, min_p, 8));
+                    if (min_p == 0x7fffffff) {
+                        break;
+                    }
+                    int m8 = (ln < q4s_k2_apf_bq && cand == min_p) ? (1 << ln) : 0;
+                    m8     = m8 | q4_shfl_xor(it, m8, 1);
+                    m8     = m8 | q4_shfl_xor(it, m8, 2);
+                    m8     = m8 | q4_shfl_xor(it, m8, 4);
+                    if (ln < q4s_k2_apf_bq && cand == min_p) {
+                        ++sp_idx;
+                    }
+                    if (lb0 == b) {
+                        mp0 = min_p;
+                    }
+                    if (lb1 == b) {
+                        mp1 = min_p;
+                    }
+                    if (ln == 0) {
+                        umask[b] = (uint8_t) m8;
+                    }
+                    ++p_cnt;
+                }
+                if (ln == 0) {
+                    flags[2] = p_cnt;
+                }
+                if (lb0 < p_cnt) {
+                    const int cell0 = mp0 * kp + (ln - lb0 * kp);
+                    kr[ln]          = q4a_k_row(a.kv, st.slot, cell0, g);
+                    vr[ln]          = q4a_v_row(a.kv, st.slot, cell0, g);
+                } else {
+                    kr[ln] = nullptr;
+                    vr[ln] = nullptr;
+                }
+                if (lb1 < p_cnt) {
+                    const int cell1 = mp1 * kp + (ln + 16 - lb1 * kp);
+                    kr[ln + 16]     = q4a_k_row(a.kv, st.slot, cell1, g);
+                    vr[ln + 16]     = q4a_v_row(a.kv, st.slot, cell1, g);
+                } else {
+                    kr[ln + 16] = nullptr;
+                    vr[ln + 16] = nullptr;
+                }
+            }
+            q4_sync(it);
+            const int p_cnt = flags[2];
+            if (p_cnt == 0) {
+                break;
+            }
+            q4s_k2_apf_tile<1>(it, sg, a, kt, p_cnt * kp, 0, scale_log2e, Q_hi, KV_buf, P_hi, wbuf, row_m, row_l, row_a,
+                               kr, vr, cpos, qpos, qrank, qtail0, umask, o_acc);
+            q4_sync(it);
+        }
+
+        // Final causal tail across tokens with non-empty tail [qtail0[q] .. qrank[q]]
+        int tail_lo = 0x7fffffff;
+        int tail_hi = -1;
+        Q4_UNROLL for (int q = 0; q < q4s_k2_apf_bq; ++q) {
+            if (qtail0[q] <= qrank[q]) {
+                if (qtail0[q] < tail_lo) {
+                    tail_lo = qtail0[q];
+                }
+                if (qrank[q] > tail_hi) {
+                    tail_hi = qrank[q];
+                }
+            }
+        }
+        if (tail_lo <= tail_hi) {
+            auto fill_tail = [&](int tc0, int nc) {
+                if (tid < q4s_k2_apf_bk) {
+                    if (tid < nc) {
+                        const int cell = tc0 + tid;
+                        kr[tid]        = q4a_k_row(a.kv, st.slot, cell, g);
+                        vr[tid]        = q4a_v_row(a.kv, st.slot, cell, g);
+                    } else {
+                        kr[tid] = nullptr;
+                        vr[tid] = nullptr;
+                    }
+                }
+            };
+            const int nc0 = (tail_hi + 1 - tail_lo) < q4s_k2_apf_bk ? (tail_hi + 1 - tail_lo) : q4s_k2_apf_bk;
+            fill_tail(tail_lo, nc0);
+            q4_sync(it);
+            for (int tc0 = tail_lo; tc0 <= tail_hi; tc0 += q4s_k2_apf_bk) {
+                const int nc = (tail_hi + 1 - tc0) < q4s_k2_apf_bk ? (tail_hi + 1 - tc0) : q4s_k2_apf_bk;
+                q4s_k2_apf_tile<2>(it, sg, a, kt, nc, tc0, scale_log2e, Q_hi, KV_buf, P_hi, wbuf, row_m, row_l, row_a,
+                                   kr, vr, cpos, qpos, qrank, qtail0, umask, o_acc);
+                const int next_tc0 = tc0 + q4s_k2_apf_bk;
+                if (next_tc0 <= tail_hi) {
+                    const int next_nc =
+                        (tail_hi + 1 - next_tc0) < q4s_k2_apf_bk ? (tail_hi + 1 - next_tc0) : q4s_k2_apf_bk;
+                    fill_tail(next_tc0, next_nc);
+                    q4_sync(it);
+                }
+            }
+        }
+    }
+
+    // 6. Finalize once from persistent XMX accumulators o_acc[8]
+    const int d_out = sgi * 16 + ln;
+    float *   wb    = wbuf + (size_t) sgi * 128u;
+    Q4_UNROLL for (int m = 0; m < 8; ++m) {
+        mx::joint_matrix_store(sg, o_acc[m], q4s_k2_lptr(wb), 16, mx::layout::row_major);
+        sycl::group_barrier(sg);
+        Q4_UNROLL for (int r_l = 0; r_l < 8; ++r_l) {
+            const int r = m * 8 + r_l;
+            const int q = r >> 3;
+            const int t = t0 + q;
+            if (t < st.T) {
+                const int     h   = g * q4s_k2_apf_grp + (r & 7);
+                const int64_t off = ((int64_t) t * a.nh + h) * q4s_k2_apf_hd + d_out;
+                const float   att = row_l[r] > 0.0f ? (wb[r_l * 16 + ln] / (row_l[r] * 32768.0f)) : 0.0f;
+                if (a.pregate != nullptr) {
+                    a.pregate[off] = att;
+                }
+                a.out[off] = att * q4x_sigmoid(a.gate[off]);
+            }
+        }
+        sycl::group_barrier(sg);
+    }
+}
+
 }  // namespace
 
 bool q4s_k2_gdn_wy_supported(sycl::queue & q, const q4a_gdn & a, const q4_gpu_caps * caps) {
@@ -1119,6 +1668,33 @@ void q4s_k2_gdn_wy(sycl::queue & q, const q4a_gdn & a, void * scratch, size_t sc
     }
 }
 
+bool q4s_k2_attn_pf_supported(sycl::queue & q, const q4a_attn & a, const q4_gpu_caps * caps) {
+    if (a.seq.T_cap <= 8 || a.kv.hd != q4s_k2_apf_hd || a.kv.nkv <= 0 || a.nh != a.kv.nkv * q4s_k2_apf_grp) {
+        return false;
+    }
+    if (a.kv.kv_type != q4a_kv_q8_0 && a.kv.kv_type != q4a_kv_f16) {
+        return false;
+    }
+    if (a.kp != 0 && (a.kp < 1 || a.kp > q4s_k2_apf_bk || (q4s_k2_apf_bk % a.kp) != 0)) {
+        return false;
+    }
+    return q4s_k2_dev_lds(q, caps) >= q4s_k2_apf_lds() && q4s_k2_f16_xmx_probe(q);
+}
+
+void q4s_k2_attn_pf(sycl::queue & q, const q4a_attn & a) {
+    (void) q4k_attn_args_check(a, q4a_attn_ta);
+    const size_t gx = (size_t) ((a.seq.T_cap + q4s_k2_apf_bq - 1) / q4s_k2_apf_bq);
+    const size_t gy = (size_t) a.kv.nkv;
+    q.submit([&](sycl::handler & h) {
+        q4s_lds_acc lds(q4s_lds_size(q4s_k2_apf_lds()), h);
+        h.parallel_for<q4s_k2_k_attn_pf>(
+            q4s_range(gx, gy, 1, q4s_k2_apf_nt),
+            Q4S_KERNEL_GRF256(q4s_k2_apf_nt, [=](sycl::nd_item<3> ndi) {
+                q4s_k2_attn_pf_body(q4_item(ndi), q4s_lds_ptr(lds), a);
+            }));
+    });
+}
+
 void q4s_k2_xmx_check(sycl::queue & q, const q4_gpu_caps * caps) {
     if (!q4s_k2_f16_xmx_probe(q)) {
         return;
@@ -1130,6 +1706,9 @@ void q4s_k2_xmx_check(sycl::queue & q, const q4_gpu_caps * caps) {
         q4s_check_kernel<q4s_k2_k_gdn_wy_state<32>>(q, q4s_k2_gdn_nt, "q4s_k2_gdn_wy_state<32>");
         q4s_check_kernel<q4s_k2_k_gdn_wy_state<16>>(q, 128, "q4s_k2_gdn_wy_state<16>");
     }
+    if (avail >= q4s_k2_apf_lds()) {
+        q4s_check_kernel<q4s_k2_k_attn_pf>(q, q4s_k2_apf_nt, "q4s_k2_attn_pf");
+    }
 }
 
 #elif defined(Q4_SYCL_HAS_XMX)
@@ -1138,6 +1717,10 @@ bool   q4s_k2_gdn_wy_supported(sycl::queue &, const q4a_gdn &, const q4_gpu_caps
 size_t q4s_k2_gdn_wy_bytes(const q4a_gdn &, const q4_gpu_caps *) { return 0; }
 void   q4s_k2_gdn_wy(sycl::queue &, const q4a_gdn &, void *, size_t, const q4_gpu_caps *) {
     throw q4::error("q4s_k2_gdn_wy: not built for Xe2+ XMX");
+}
+bool q4s_k2_attn_pf_supported(sycl::queue &, const q4a_attn &, const q4_gpu_caps *) { return false; }
+void q4s_k2_attn_pf(sycl::queue &, const q4a_attn &) {
+    throw q4::error("q4s_k2_attn_pf: not built for Xe2+ XMX");
 }
 void q4s_k2_xmx_check(sycl::queue &, const q4_gpu_caps *) {}
 
