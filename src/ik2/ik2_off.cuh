@@ -288,6 +288,8 @@ void quant_f16_to_q8p(const uint16_t* x16, size_t n, uint8_t* out_q8p, cudaStrea
 void dequant_q8p_to_f16(const uint8_t* q8p, size_t n, uint16_t* out_x16, cudaStream_t s);
 void moe_rows_combine_masked_q8p(const float* y, const int* inv, const float* wtr, int T, int K, int C,
                                  uint8_t* out_q8p, cudaStream_t s);
+void moe_rows_combine_masked_f16_q8p(const uint16_t* y16, const int* inv, const float* wtr, int T, int K, int C,
+                                     uint8_t* out_q8p, cudaStream_t s);
 void add_q8p_to_f32(float* dst, const uint8_t* q8p, size_t n, cudaStream_t s);
 void hip_mail_stamp(uint64_t* dst, cudaStream_t s);
 #endif

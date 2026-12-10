@@ -7951,11 +7951,49 @@ __global__ void add_f16_to_f32_kernel(const float* __restrict__ a, const uint16_
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = a[i] + h2f(b[i]);
 }
+template <bool AddOut>
+__global__ void moe_rows_combine_masked_range_kernel(const float* __restrict__ y, const int* __restrict__ inv,
+                                                     const float* __restrict__ wtr, int K, int C, int row_lo,
+                                                     int row_hi, float* __restrict__ out) {
+    const int t = blockIdx.x;
+    int r[16];
+    const int kk = K < 16 ? K : 16;
+    int nr = 0;
+    for (int k = 0; k < kk; ++k) {
+        const int v = inv[(size_t) t * K + k];
+        if (v < row_lo || v >= row_hi) continue;
+        int j = nr++;
+        while (j > 0 && r[j - 1] > v) r[j] = r[j - 1], --j;
+        r[j] = v;
+    }
+    if constexpr (AddOut) {
+        if (nr == 0) return;
+    }
+    for (int c4 = threadIdx.x; c4 < C / 4; c4 += blockDim.x) {
+        float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if constexpr (AddOut) a = ((const float4*) (out + (size_t) t * C))[c4];
+        for (int k = 0; k < nr; ++k) {
+            const float w = wtr[r[k]];
+            const float4 v = ((const float4*) (y + (size_t) (r[k] - row_lo) * C))[c4];
+            a.x = fmaf(w, v.x, a.x), a.y = fmaf(w, v.y, a.y), a.z = fmaf(w, v.z, a.z), a.w = fmaf(w, v.w, a.w);
+        }
+        ((float4*) (out + (size_t) t * C))[c4] = a;
+    }
+}
 void moe_rows_combine_masked(const float* y32, const int* inv, const float* wtr, int T, int K, int C, float* out,
                              cudaStream_t s) {
     if (T <= 0) return;
     MAYA_LAUNCH(T, 256, s, moe_rows_combine_masked_kernel<false>)(y32, inv, wtr, K, C, out);
     check("moe_rows_combine_masked");
+}
+void moe_rows_combine_masked_range(const float* y32, const int* inv, const float* wtr, int T, int K, int C,
+                                   int row_lo, int row_hi, bool add_out, float* out, cudaStream_t s) {
+    if (T <= 0) return;
+    if (add_out)
+        MAYA_LAUNCH(T, 256, s, moe_rows_combine_masked_range_kernel<true>)(y32, inv, wtr, K, C, row_lo, row_hi, out);
+    else
+        MAYA_LAUNCH(T, 256, s, moe_rows_combine_masked_range_kernel<false>)(y32, inv, wtr, K, C, row_lo, row_hi, out);
+    check("moe_rows_combine_masked_range");
 }
 void moe_rows_combine_masked_f16(const float* y32, const int* inv, const float* wtr, int T, int K, int C, uint16_t* out,
                                  cudaStream_t s) {

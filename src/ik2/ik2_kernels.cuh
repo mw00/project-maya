@@ -127,6 +127,8 @@ void moe_rows_combine(const float* y32, const int* inv, const float* wtr, int T,
 /// AMD multi-GPU prompt split: moe_rows_combine skipping negative inv entries (picks owned by another GPU).
 void moe_rows_combine_masked(const float* y32, const int* inv, const float* wtr, int T, int K, int C, float* out,
                              cudaStream_t s);
+void moe_rows_combine_masked_range(const float* y32, const int* inv, const float* wtr, int T, int K, int C,
+                                   int row_lo, int row_hi, bool add_out, float* out, cudaStream_t s);
 void moe_rows_combine_masked_f16(const float* y32, const int* inv, const float* wtr, int T, int K, int C, uint16_t* out,
                                  cudaStream_t s);
 void add_f16_to_f32(const float* a, const uint16_t* b, size_t n, float* y, cudaStream_t s);
@@ -165,6 +167,9 @@ void experts_rdna_gu(const uint8_t* const* eptr, const int* tiles, int n_tiles, 
 /// y32 [rows][C] = h16 . down^T
 void experts_rdna_down(const uint8_t* const* eptr, const int* tiles, int n_tiles, int ty, size_t off_down,
                        const uint16_t* h16, int C, int F, float* y32, cudaStream_t s);
+/// y16 [rows][C] (FP16) = h16 . down^T (fast IQ1_S / IQ2_XXS path only; false if unsupported)
+bool experts_rdna_down_f16(const uint8_t* const* eptr, const int* tiles, int n_tiles, int ty, size_t off_down,
+                           const uint16_t* h16, int C, int F, uint16_t* y16, cudaStream_t s);
 /// AMD: y [T][ldy] = x [T][K] . W [N][K]^T, BF16 in, F32 sums, T <= 8 (the drafter's block): the weights read once,
 /// a warp's rows sharing each x load.  False (nothing launched): not this shape (K % 8, alignment, T) - the BLAS then.
 bool gemm_bf16_cols(const uint16_t* W, int N, int K, const uint16_t* x, int T, float* y, int ldy, cudaStream_t s);

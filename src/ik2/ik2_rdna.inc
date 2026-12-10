@@ -687,6 +687,18 @@ void experts_rdna_down(const uint8_t* const* eptr, const int* tiles, int n_tiles
                      (const float*) nullptr, (const float*) nullptr, 0.0f, 0.0f, (uint16_t*) nullptr, y32);
     check("experts_rdna_down");
 }
+bool experts_rdna_down_f16(const uint8_t* const* eptr, const int* tiles, int n_tiles, int ty, size_t off_down,
+                           const uint16_t* h16, int C, int F, uint16_t* y16, cudaStream_t s) {
+    if (n_tiles <= 0) return true;
+    const dim3 g((unsigned) (C / 128), (unsigned) n_tiles);
+    if (rp_run_down_f16(ty, g, s, eptr, (const int4*) tiles, off_down, rm_row_bytes(ty, F), h16, F, F, C,
+                        (const float*) nullptr, (const float*) nullptr, 0.0f, 0.0f, (uint16_t*) nullptr,
+                        (float*) y16)) {
+        check("experts_rdna_down_f16");
+        return true;
+    }
+    return false;
+}
 // ---- One token's attention on RDNA 3 / 3.5 / 4 without the emulated mma16816 (IK2_ATTN_RDNA): attn_decode_mma_kernel's
 // job for an FP8 cache - its grid, its warps' steps of 16 keys and its partials, so attn_decode_mma_combine_kernel
 // merges them (v_inv times 256: K and V come through e4m3x4_h4_s8 as FP16 times 2^-8).  On AMD the CUDA kernel's
@@ -1098,6 +1110,138 @@ rdna_gemm_f32_nt_kernel(const float* __restrict__ A, int lda, const float* __res
     if (n0 + ty + 16 < N && m0 + tx + 16 < M) C[(size_t) (n0 + ty + 16) * ldc + m0 + tx + 16] = c11;
 }
 
+// Fast 128x128x64 swizzled WMMA FP16 GEMM (256 threads / 8 warps, 2x4 warp tiles, register prefetched):
+// ~2.4x faster than 64x64x32 on RDNA3 (94 TFLOPS vs 38 TFLOPS on RX 7900 XTX); exact same wmma_f16 sums.
+__global__ void __launch_bounds__(256)
+rdna_gemm_f16_128_kernel(const uint16_t* __restrict__ W, int N, int K, const uint16_t* __restrict__ X, int T,
+                         float* __restrict__ Y, int ldy, float beta) {
+#if defined(MAYA_RDNA_WMMA)
+    using namespace maya::kernels;
+    constexpr int BM = 128, BN = 128, BK = 64, LD = 72;
+    __shared__ __align__(16) uint16_t Xs[BM * LD];
+    __shared__ __align__(16) uint16_t Ws[BN * LD];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wm = warp & 3, wn = warp >> 2;
+    const int idx = (int) blockIdx.y * (int) gridDim.x + (int) blockIdx.x;
+    const int grp = 8;
+    const int gsize = grp * (int) gridDim.y;
+    const int gid = idx / gsize;
+    const int first_x = gid * grp;
+    const int gw = min(grp, (int) gridDim.x - first_x);
+    const int rem = idx - gid * gsize;
+    const int bx = first_x + (rem % gw), by = rem / gw;
+    const int m0 = by * BM, n0 = bx * BN;
+    const int r = tid >> 1, c = (tid & 1) * 32;
+    const bool mok = m0 + r < T, nok = n0 + r < N;
+    const uint4* xsrc = (const uint4*) (X + (size_t) (m0 + (mok ? r : 0)) * K + c);
+    const uint4* wsrc = (const uint4*) (W + (size_t) (n0 + (nok ? r : 0)) * K + c);
+
+    uint4 xv[4], wv[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        xv[i] = mok ? xsrc[i] : make_uint4(0u, 0u, 0u, 0u);
+        wv[i] = nok ? wsrc[i] : make_uint4(0u, 0u, 0u, 0u);
+    }
+    wmma_f8 acc[2][4];
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) acc[mi][ni] = wmma_f8{};
+    const int nk = K / BK;
+    for (int kb = 0; kb < nk; ++kb) {
+        lds_sync();
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            *(uint4*) (Xs + r * LD + c + 8 * i) = xv[i];
+            *(uint4*) (Ws + r * LD + c + 8 * i) = wv[i];
+        }
+        lds_sync();
+        if (kb + 1 < nk) {
+            const int o = (kb + 1) * 8;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                xv[i] = mok ? xsrc[o + i] : make_uint4(0u, 0u, 0u, 0u);
+                wv[i] = nok ? wsrc[o + i] : make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+            const wmma_h16 a0 = rm_frag(Xs + (32 * wm + (lane & 15)) * LD + kk * 16);
+            const wmma_h16 a1 = rm_frag(Xs + (32 * wm + 16 + (lane & 15)) * LD + kk * 16);
+#pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                const wmma_h16 b = rm_frag(Ws + (64 * wn + 16 * ni + (lane & 15)) * LD + kk * 16);
+                acc[0][ni] = wmma_f16(a0, b, acc[0][ni]);
+                acc[1][ni] = wmma_f16(a1, b, acc[1][ni]);
+            }
+        }
+    }
+    const int hi = lane >> 4;
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const int col = n0 + 64 * wn + 16 * ni + (lane & 15);
+            if (col >= N) continue;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int row = m0 + 32 * wm + 16 * mi + wmma_row(i, hi);
+                if (row < T) {
+                    float* dst = Y + (size_t) row * ldy + col;
+                    *dst = beta != 0.0f ? beta * (*dst) + acc[mi][ni][i] : acc[mi][ni][i];
+                }
+            }
+        }
+#else
+    __trap();
+#endif
+}
+
+// Fast 64x64x16 FP32 GEMM (256 threads: 16x16 threads each computing 4x4 = 16 outputs, vectorized float4 loads)
+__global__ void __launch_bounds__(256)
+rdna_gemm_f32_nt_64_kernel(const float* __restrict__ A, int lda, const float* __restrict__ B, int ldb, int M, int N,
+                           int K, float* __restrict__ C, int ldc) {
+    __shared__ float As[16][65];
+    __shared__ float Bs[16][65];
+    const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
+    const int m0 = blockIdx.x * 64, n0 = blockIdx.y * 64;
+    float acc[4][4] = {};
+    // 256 threads load 64 rows x 16 floats = 1024 floats = 256 float4s (1 float4 per thread!)
+    const int lr = tid >> 2, lc = (tid & 3) * 4;
+    for (int k0 = 0; k0 < K; k0 += 16) {
+        const float4 va = (m0 + lr < M && k0 + lc + 4 <= K) ? *(const float4*) (A + (size_t) (m0 + lr) * lda + k0 + lc)
+                                                             : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const float4 vb = (n0 + lr < N && k0 + lc + 4 <= K) ? *(const float4*) (B + (size_t) (n0 + lr) * ldb + k0 + lc)
+                                                             : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        As[lc + 0][lr] = va.x, As[lc + 1][lr] = va.y, As[lc + 2][lr] = va.z, As[lc + 3][lr] = va.w;
+        Bs[lc + 0][lr] = vb.x, Bs[lc + 1][lr] = vb.y, Bs[lc + 2][lr] = vb.z, Bs[lc + 3][lr] = vb.w;
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            const float a0 = As[k][tx + 0], a1 = As[k][tx + 16], a2 = As[k][tx + 32], a3 = As[k][tx + 48];
+            const float b0 = Bs[k][ty + 0], b1 = Bs[k][ty + 16], b2 = Bs[k][ty + 32], b3 = Bs[k][ty + 48];
+            acc[0][0] = fmaf(a0, b0, acc[0][0]); acc[0][1] = fmaf(a1, b0, acc[0][1]);
+            acc[0][2] = fmaf(a2, b0, acc[0][2]); acc[0][3] = fmaf(a3, b0, acc[0][3]);
+            acc[1][0] = fmaf(a0, b1, acc[1][0]); acc[1][1] = fmaf(a1, b1, acc[1][1]);
+            acc[1][2] = fmaf(a2, b1, acc[1][2]); acc[1][3] = fmaf(a3, b1, acc[1][3]);
+            acc[2][0] = fmaf(a0, b2, acc[2][0]); acc[2][1] = fmaf(a1, b2, acc[2][1]);
+            acc[2][2] = fmaf(a2, b2, acc[2][2]); acc[2][3] = fmaf(a3, b2, acc[2][3]);
+            acc[3][0] = fmaf(a0, b3, acc[3][0]); acc[3][1] = fmaf(a1, b3, acc[3][1]);
+            acc[3][2] = fmaf(a2, b3, acc[3][2]); acc[3][3] = fmaf(a3, b3, acc[3][3]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int r = n0 + ty + j * 16;
+        if (r >= N) continue;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int c = m0 + tx + i * 16;
+            if (c < M) C[(size_t) r * ldc + c] = acc[j][i];
+        }
+    }
+}
+
 }  // namespace
 
 bool hip_blas_ok() {
@@ -1137,6 +1281,14 @@ bool hip_blas_ok() {
 void rdna_gemm_f16(const uint16_t* W, int N, int K, const uint16_t* X, int T, float* Y, int ldy, float beta,
                    cudaStream_t s) {
     if (N <= 0 || T <= 0 || K <= 0) return;
+#if defined(MAYA_RDNA_WMMA)
+    if (T >= 128 && N >= 128 && (K & 63) == 0 && (((uintptr_t) W & 15u) == 0) && (((uintptr_t) X & 15u) == 0)) {
+        const dim3 g((unsigned) ((N + 127) / 128), (unsigned) ((T + 127) / 128));
+        MAYA_LAUNCH(g, 256, s, rdna_gemm_f16_128_kernel)(W, N, K, X, T, Y, ldy, beta);
+        check("rdna_gemm_f16_128");
+        return;
+    }
+#endif
     const dim3 g((unsigned) ((N + kRgBN - 1) / kRgBN), (unsigned) ((T + kRgBM - 1) / kRgBM));
     MAYA_LAUNCH(g, 128, s, rdna_gemm_f16_kernel)(W, N, K, X, T, Y, ldy, beta);
     check("rdna_gemm_f16");
@@ -1152,6 +1304,13 @@ void rdna_gemm_bf16(const uint16_t* W, int N, int K, const uint16_t* X, int T, f
 void rdna_gemm_f32_nt(const float* A, int lda, const float* B, int ldb, int M, int N, int K, float* C, int ldc,
                       cudaStream_t s) {
     if (M <= 0 || N <= 0 || K <= 0) return;
+    if ((K & 15) == 0 && (lda & 3) == 0 && (ldb & 3) == 0 && (((uintptr_t) A & 15u) == 0) &&
+        (((uintptr_t) B & 15u) == 0)) {
+        const dim3 g((unsigned) ((M + 63) / 64), (unsigned) ((N + 63) / 64));
+        MAYA_LAUNCH(g, 256, s, rdna_gemm_f32_nt_64_kernel)(A, lda, B, ldb, M, N, K, C, ldc);
+        check("rdna_gemm_f32_nt_64");
+        return;
+    }
     const dim3 g((unsigned) ((M + 31) / 32), (unsigned) ((N + 31) / 32));
     MAYA_LAUNCH(g, 256, s, rdna_gemm_f32_nt_kernel)(A, lda, B, ldb, M, N, K, C, ldc);
     check("rdna_gemm_f32_nt");

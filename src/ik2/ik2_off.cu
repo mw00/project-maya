@@ -1604,6 +1604,38 @@ moe_rows_combine_masked_q8p_kernel(const float* __restrict__ y, const int* __res
 }
 
 __global__ void __launch_bounds__(256)
+moe_rows_combine_masked_f16_q8p_kernel(const uint16_t* __restrict__ y16, const int* __restrict__ inv,
+                                       const float* __restrict__ wtr, int K, int C, int8_t* __restrict__ q,
+                                       uint16_t* __restrict__ d) {
+    const int t = blockIdx.y;
+    const int blk_in_row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const int n_blk_row = C >> 5;
+    if (blk_in_row >= n_blk_row) return;
+    const int lane = threadIdx.x & 31;
+    const int c = blk_in_row * 32 + lane;
+    int r[16];
+    int m = 0;
+    const int kk = K < 16 ? K : 16;
+    for (int k = 0; k < kk; ++k) {
+        const int v = inv[t * K + k];
+        if (v < 0) continue;
+        int j = m++;
+        while (j > 0 && r[j - 1] > v) r[j] = r[j - 1], --j;
+        r[j] = v;
+    }
+    float a = 0.0f;
+    for (int k = 0; k < m; ++k) a += wtr[r[k]] * __half2float(__ushort_as_half(y16[(size_t) r[k] * C + c]));
+    float am = fabsf(a);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+    const float sc = am > 0.0f ? am / 127.0f : 0.0f;
+    const float inv_sc = am > 0.0f ? 127.0f / am : 0.0f;
+    const size_t gblk = (size_t) t * n_blk_row + blk_in_row;
+    q[gblk * 32 + lane] = (int8_t) __float2int_rn(fmaxf(-127.0f, fminf(127.0f, a * inv_sc)));
+    if (lane == 0) d[gblk] = __half_as_ushort(__float2half_rn(sc));
+}
+
+__global__ void __launch_bounds__(256)
 add_q8p_to_f32_kernel(float* __restrict__ dst, const int8_t* __restrict__ q, const uint16_t* __restrict__ d,
                       size_t n_blk) {
     const size_t blk = (size_t) blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
@@ -2149,6 +2181,16 @@ void moe_rows_combine_masked_q8p(const float* y, const int* inv, const float* wt
     uint16_t* d = (uint16_t*) (out_q8p + (size_t) T * C);
     MAYA_LAUNCH(dim3((unsigned) ((n_blk_row + 7) / 8), (unsigned) T), 256, s, moe_rows_combine_masked_q8p_kernel)(
         y, inv, wtr, K, C, q, d);
+}
+
+void moe_rows_combine_masked_f16_q8p(const uint16_t* y16, const int* inv, const float* wtr, int T, int K, int C,
+                                     uint8_t* out_q8p, cudaStream_t s) {
+    if (T <= 0) return;
+    const int n_blk_row = C >> 5;
+    int8_t* q = (int8_t*) out_q8p;
+    uint16_t* d = (uint16_t*) (out_q8p + (size_t) T * C);
+    MAYA_LAUNCH(dim3((unsigned) ((n_blk_row + 7) / 8), (unsigned) T), 256, s, moe_rows_combine_masked_f16_q8p_kernel)(
+        y16, inv, wtr, K, C, q, d);
 }
 
 void add_q8p_to_f32(float* dst, const uint8_t* q8p, size_t n, cudaStream_t s) {
