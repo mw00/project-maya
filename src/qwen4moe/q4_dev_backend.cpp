@@ -682,7 +682,11 @@ class dev_backend final : public q4::backend {
         }
         if (tiers_->n_ram() + tiers_->n_file() > 0) {
             info_.description += ", routed experts " + std::to_string(tiers_->n_vram()) + " in VRAM, " +
-                                 std::to_string(tiers_->n_ram()) + " in RAM (" + fmt_mib(tiers_->ram_bytes()) + ")";
+                                 std::to_string(tiers_->n_ram()) + " in RAM (" + fmt_mib(tiers_->ram_bytes()) +
+                                 (tiers_->has_unpinned()
+                                      ? ", unpinned; ring " + fmt_mib(tiers_->ring_bytes()) +
+                                            (tiers_->ring_in_vram() ? " in VRAM)" : " pinned)")
+                                      : ")");
             if (tiers_->n_file() > 0) {
                 info_.description += ", " + std::to_string(tiers_->n_file()) +
                                      " read from the drive when picked (slower; ring " +
@@ -853,7 +857,12 @@ class dev_backend final : public q4::backend {
         for (uint64_t x : plan_.dev_bytes) {
             b.vram_used += x;
         }
-        b.ram_used = b.restore_points + tiers_->ram_bytes() + tiers_->ring_bytes() + tiers_->map_bytes();
+        if (tiers_->ring_in_vram()) {
+            b.vram_used += tiers_->ring_bytes();
+            b.ram_used = b.restore_points + tiers_->ram_bytes() + tiers_->map_bytes();
+        } else {
+            b.ram_used = b.restore_points + tiers_->ram_bytes() + tiers_->ring_bytes() + tiers_->map_bytes();
+        }
         return b;
     }
 
@@ -2919,9 +2928,9 @@ class dev_backend final : public q4::backend {
             }
         }
         profile_at_ = 0;
-        // the picks reach the host through the selection log when experts are placed by use: only the drive tier
-        // (or a profile asked for without it) needs them inside the step
-        const bool host_sel = tiers_->has_drive() || (!tiers_->profile_out.empty() && !swap_on_);
+        // the picks reach the host through the selection log when experts are placed by use: only the drive/unpinned
+        // staging ring (or a profile asked for without it) needs them inside the step
+        const bool host_sel = tiers_->needs_prepare() || (!tiers_->profile_out.empty() && !swap_on_);
 
         // Allocate per-device runtime buffers and populate each part's q4_fwd.
         const uint64_t b_ptab  = sizeof(int32_t) * (uint64_t) n_s_ * (uint64_t) max_pg_;
@@ -4468,7 +4477,8 @@ class dev_backend final : public q4::backend {
         // moves the share measures again), whether any are left to the drive, the cores, and the largest window.
         const uint64_t    n_all     = (uint64_t) tiers_->n_vram() + tiers_->n_ram() + tiers_->n_file();
         const std::string share_key = std::to_string((uint64_t) tiers_->n_ram() * 16 / std::max<uint64_t>(n_all, 1)) +
-                                      "of16" + (tiers_->n_file() > 0 ? "+drive" : "");
+                                      "of16" + (tiers_->n_file() > 0 ? "+drive" : "") +
+                                      (tiers_->has_unpinned() ? "+unpin" : "");
         const std::string cores_key = std::to_string(lane_pool_->max_size());
         const std::string win_key   = std::to_string(std::min<int32_t>(win_cap_, 8));
         std::string gpu_key;

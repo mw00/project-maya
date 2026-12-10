@@ -266,10 +266,14 @@ class q4_expert_tiers {
     // earlier sessions learned); a file that does not fit these tiers is ignored
     void     seed_counts(const std::string & path);
 
-    bool     has_drive() const { return ring_slots_ > 0; }
+    bool     has_drive() const { return n_[2] > 0; }
+    bool     has_unpinned() const { return n_unpinned_ > 0; }
+    bool     needs_prepare() const { return ring_slots_ > 0; }
+    bool     ring_in_vram() const { return ring_in_vram_; }
     uint32_t n_vram() const { return n_[0]; }
     uint32_t n_ram() const { return n_[1]; }
     uint32_t n_file() const { return n_[2]; }
+    uint32_t n_unpinned() const { return n_unpinned_; }
     uint64_t ram_bytes() const { return ram_bytes_; }    // the RAM tier's pinned bytes
     uint64_t ring_bytes() const { return ring_bytes_; }  // the drive tier's ring
     uint64_t map_bytes() const { return map_bytes_; }    // map_alloc's
@@ -291,8 +295,14 @@ class q4_expert_tiers {
         uint64_t                    off = 0;  // offset in a RAM block / ring slot of one expert
         void *                      dtable = nullptr;
         void *                      lane_dtable = nullptr;  // the same with the RAM tier's entries empty (FITQ)
-        std::vector<const uint8_t *> addr;  // per expert: its device address (nullptr: none)
+        std::vector<const uint8_t *> addr;       // per expert: its device address (nullptr: none)
+        std::vector<const uint8_t *> host_addr;  // WSL2 unpinned RAM tier: host address (empty on other OSes)
     };
+    const uint8_t * host_ptr(const table & t, size_t e) const {
+        return (!t.host_addr.empty() && t.host_addr[e] != nullptr) ? t.host_addr[e] : t.addr[e];
+    }
+    void   evict_ring(size_t x);
+    void * alloc_host_plain(uint64_t bytes);
     void   write_table(const q4_launch & l, table & t);
     void   build(int32_t T_cap, const std::vector<uint32_t> & hot, int n_threads);
     void * pin(uint64_t bytes);  // pinned mapped host memory, within pin_cap_
@@ -307,11 +317,20 @@ class q4_expert_tiers {
     std::vector<std::vector<size_t>>      layer_tabs_;  // per planned layer: its tables
     std::vector<uint64_t>                 layer_bytes_;  // per planned layer: one expert's bytes (all its tables)
     std::vector<q4w_tier>                 tier_;         // [n_planned * n_expert]
+    std::vector<uint8_t>                  unpinned_;     // WSL2: 1 iff expert lives in plain unpinned host RAM
     std::vector<std::pair<void *, uint64_t>> mapped_;    // host_mapped allocations and their bytes
+    std::vector<std::pair<void *, uint64_t>> host_mem_;  // WSL2: plain unpinned host RAM chunks
     uint64_t                              pin_cap_ = UINT64_MAX, pinned_ = 0;
     uint32_t                              n_[3] = {0, 0, 0};
+    uint32_t                              n_unpinned_ = 0;
     uint64_t                              ram_bytes_ = 0, ring_bytes_ = 0, map_bytes_ = 0;
-    // the drive ring
+    // the staging ring (pinned host memory on native OSes; device VRAM + pinned DMA buffer on WSL2)
+    bool                                  ring_in_vram_    = false;
+    int                                   ring_dev_        = 0;
+    uint8_t *                             vram_ring_       = nullptr;
+    uint64_t                              vram_ring_bytes_ = 0;
+    uint8_t *                             dma_buf_         = nullptr;
+    uint64_t                              dma_bytes_       = 0;
     int32_t                               ring_slots_ = 0;
     uint64_t                              slot_bytes_ = 0;
     std::vector<uint8_t *>                slot_;        // [ring_slots_]

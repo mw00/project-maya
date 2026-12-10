@@ -788,17 +788,34 @@ struct runner {
         e.ldo      = (int32_t) d.E;
         e.n_ff     = (int32_t) nff;
         e.n_embd   = (int32_t) d.E;
-        if (f.host_sel) {
-            // the routing counts (a profile) or the drive tier's experts into the ring: the selection comes back to
-            // the host for this step (small; a model with experts on the drive runs its steps eagerly, run_step).
-            // The device holds [T][k0] slots while prepare takes [T][k_il]: copied row by row, k_il of a token's k0
+        e.n_expert = (int32_t) ne;
+        const bool pf = T > 8 && prefill_on(f) && (f.tiers == nullptr || !f.tiers->has_drive()) &&
+                        ((e.down.experts == nullptr && e.down.data != nullptr) ||
+                         (e.down.type == q4::T_FITQ && e.down.experts != nullptr));
+        const bool will_lane = !pf && f.lane != nullptr && f.lane->on && T <= f.lane->t_max && f.tiers != nullptr &&
+                               !f.tiers->has_drive() && (f.tiers->profile_out.empty() || f.sel_log) &&
+                               (f.fast & q4fast_experts) != 0 && e.gate_up.type == q4::T_FITQ &&
+                               e.down.type == q4::T_FITQ && e.gate_up.experts != nullptr &&
+                               e.down.experts != nullptr && (size_t) il < f.plan->host.layers.size() &&
+                               f.tiers->lane_table(e.gate_up.experts) != nullptr &&
+                               f.tiers->lane_table(e.down.experts) != nullptr &&
+                               f.plan->host.layers[(size_t) il].gate_up_exps.fitq != nullptr &&
+                               f.plan->host.layers[(size_t) il].down_exps.fitq != nullptr;
+        if (f.host_sel && !will_lane) {
+            // the routing counts (a profile) or the drive/unpinned tier's experts into the ring: the selection comes
+            // back to the host for this step in one contiguous copy (not T separate syncs).
             std::vector<int32_t> sel((size_t) (T * k_il));
-            for (int64_t t = 0; t < T; ++t) {
-                f.ops->copy(f.L, sel.data() + t * k_il, f.dev_i32 + t * k0, (size_t) k_il * sizeof(int32_t));
+            if (k_il == k0) {
+                f.ops->copy(f.L, sel.data(), f.dev_i32, (size_t) (T * k0) * sizeof(int32_t));
+            } else {
+                std::vector<int32_t> tmp((size_t) (T * k0));
+                f.ops->copy(f.L, tmp.data(), f.dev_i32, (size_t) (T * k0) * sizeof(int32_t));
+                for (int64_t t = 0; t < T; ++t) {
+                    std::memcpy(sel.data() + t * k_il, tmp.data() + t * k0, (size_t) k_il * sizeof(int32_t));
+                }
             }
             f.tiers->prepare(f.L, il, sel.data(), (int64_t) sel.size());
         }
-        e.n_expert = (int32_t) ne;
         if (f.sel_log && T <= q4_sel_log_rows && (uint32_t) il < hp.n_layer_all) {
             // placement by use: this layer's picks into the log (device to device, queued with the step)
             f.ops->copy(f.L, q4_dev_forward_sel_log(f) + (int64_t) il * q4_sel_log_rows * k0, f.dev_i32,
@@ -812,9 +829,6 @@ struct runner {
         // so this is the per-slot path's arithmetic; an expert outside VRAM (its rows would stay unwritten) or an
         // input short of a batch keeps the per-slot path. A routing profile reads the selection back to the host
         // (above) and keeps the batched path: the read-back is accounting, not placement.
-        const bool pf = T > 8 && prefill_on(f) && (f.tiers == nullptr || !f.tiers->has_drive()) &&
-                        ((e.down.experts == nullptr && e.down.data != nullptr) ||
-                         (e.down.type == q4::T_FITQ && e.down.experts != nullptr));
         const int32_t ntile = pf ? q4a_moe_tile_cap((int32_t) T, (int32_t) k_il, (int32_t) ne) : 0;
         int32_t       n_lane = 0;  // slots of this layer the host computes (q4_fwd_lane)
         bool          pf_gu_bf16 = false;
