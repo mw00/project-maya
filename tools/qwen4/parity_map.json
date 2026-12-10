@@ -386,7 +386,14 @@
    "id": "prefix-reuse",
    "feature": "Prefix reuse between requests: the positions a prompt shares with the conversation's cache are not read again (DONE reused); maya's switch that turns reuse off so that every prompt is read from token 0 (MAYA_GLM_NO_REUSE)",
    "covers": [
-    "setting:MAYA_GLM_NO_REUSE"
+    "setting:MAYA_GLM_NO_REUSE",
+    "setting:MAYA_GLM_REPLY_REUSE",
+    "setting:MAYA_DS4_REPLY_REUSE",
+    "setting:MAYA_HY4_REPLY_REUSE",
+    "setting:MAYA_IK2_REPLY_REUSE",
+    "setting:MAYA_LING_REPLY_REUSE",
+    "setting:MAYA_MM3_REPLY_REUSE",
+    "setting:MAYA_REPLY_REUSE_DEBUG"
    ],
    "status": "partial: prefix reuse is built and reported (DONE reused; tests/qwen4moe/test_serve.cpp test_cache and the contract test) on the restore points of tests/qwen4moe/test_convo.cpp; a switch that turns reuse off for a cold measurement (GEN cold=1) is not built: 3A (Checks and measurements)",
    "qwen4moe": [
@@ -2119,6 +2126,7 @@
    "covers": [
     "setting:MAYA_LOOP_GUARD",
     "setting:MAYA_LOOP_GUARD_COLLAPSE_MAX",
+    "setting:MAYA_LOOP_GUARD_MEMO",
     "setting:MAYA_GLM_LOOP_*",
     "branch:serve/server.py:Service._qwen4moe_guard"
    ],
