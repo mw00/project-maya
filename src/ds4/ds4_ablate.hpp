@@ -188,4 +188,89 @@ inline bool load_direction(const std::string& path, int layer, int n_layer, floa
     }
 }
 
+/// Rank-2 per-layer orthogonal subspace ablation (e.g. mrfakename Lucid rank-2 edit):
+///   general.type = "ablate_subspace", abliterate.rank = 2
+///   subspace.q      F32 [dim, 2]      -> stored row-major [2][dim] (q0, q1 orthonormal)
+///   subspace.scales F32 [2, n_layer]  -> stored row-major [n_layer][2] ([il*2+0]=attn wo_b, [il*2+1]=shared ffn w2)
+struct Subspace {
+    int rank = 0;
+    int dim = 0;
+    std::vector<float> q;       // [2 * dim]
+    std::vector<float> scales;  // [n_layer * 2]
+};
+
+/// Returns true with `matched=true` if `path` is an `ablate_subspace` GGUF and loaded cleanly;
+/// returns true with `matched=false` if `path` is not a subspace file (caller falls back to load_direction);
+/// returns false with `err` on a malformed subspace file.
+inline bool load_subspace(const std::string& path, int n_layer, int dim, float scale_mult, Subspace& out,
+                          bool& matched, std::string& what, std::string& err) {
+    matched = false;
+    try {
+        GgufFile g(path);
+        const MetaValue* type = g.get("general.type");
+        if (type == nullptr || type->type != MetaType::STRING || type->s != "ablate_subspace") return true;
+        matched = true;
+        long long rk = 2;
+        if (!meta_int(g, path, "abliterate.rank", 2, 2, rk, err)) return false;
+        const maya::TensorInfo* tq = g.find("subspace.q");
+        if (tq == nullptr || tq->shape.size() != 2 || (int) tq->shape[0] != dim || (int) tq->shape[1] != 2) {
+            err = path + ": subspace.q must be F32 [" + std::to_string(dim) + ", 2]";
+            return false;
+        }
+        const maya::TensorInfo* ts = g.find("subspace.scales");
+        if (ts == nullptr || ts->shape.size() != 2 || (int) ts->shape[0] != 2 || (int) ts->shape[1] != n_layer) {
+            err = path + ": subspace.scales must be F32 [2, " + std::to_string(n_layer) + "]";
+            return false;
+        }
+        Subspace s;
+        s.rank = (int) rk;
+        s.dim = dim;
+        if (!read_f32(g, path, "subspace.q", (uint64_t) dim * 2, s.q, err)) return false;
+        if (!read_f32(g, path, "subspace.scales", (uint64_t) n_layer * 2, s.scales, err)) return false;
+        for (float v : s.q)
+            if (!std::isfinite(v)) { err = path + ": subspace.q has non-finite values"; return false; }
+        for (float v : s.scales)
+            if (!std::isfinite(v) || v < 0.0f) { err = path + ": subspace.scales has invalid values"; return false; }
+        // Re-orthonormalize (Gram-Schmidt in double) to guarantee unit orthogonal q0, q1
+        double n0 = 0.0;
+        for (int i = 0; i < dim; ++i) n0 += (double) s.q[i] * s.q[i];
+        if (!(n0 > 0.0) || !std::isfinite(n0)) { err = path + ": subspace.q[0] is zero"; return false; }
+        const double inv0 = 1.0 / std::sqrt(n0);
+        for (int i = 0; i < dim; ++i) s.q[i] = (float) ((double) s.q[i] * inv0);
+        double dot01 = 0.0;
+        for (int i = 0; i < dim; ++i) dot01 += (double) s.q[i] * s.q[dim + i];
+        double n1 = 0.0;
+        for (int i = 0; i < dim; ++i) {
+            const double v = (double) s.q[dim + i] - dot01 * (double) s.q[i];
+            n1 += v * v;
+            s.q[dim + i] = (float) v;
+        }
+        if (!(n1 > 0.0) || !std::isfinite(n1)) { err = path + ": subspace.q[1] is zero"; return false; }
+        const double inv1 = 1.0 / std::sqrt(n1);
+        for (int i = 0; i < dim; ++i) s.q[dim + i] = (float) ((double) s.q[dim + i] * inv1);
+
+        const float mult = scale_mult > 0.0f ? scale_mult : 1.0f;
+        if (!std::isfinite(mult) || !(mult > 0.0f)) {
+            err = path + ": ablation scale multiplier is not positive finite";
+            return false;
+        }
+        int n_attn = 0, n_sh = 0;
+        for (int il = 0; il < n_layer; ++il) {
+            s.scales[(size_t) il * 2 + 0] *= mult;
+            s.scales[(size_t) il * 2 + 1] *= mult;
+            if (s.scales[(size_t) il * 2 + 0] > 0.0f) ++n_attn;
+            if (s.scales[(size_t) il * 2 + 1] > 0.0f) ++n_sh;
+        }
+        out = std::move(s);
+        char buf[256];
+        std::snprintf(buf, sizeof buf, "rank-2 subspace (%d attn layers, %d shared-FFN layers, routed untouched), mult %.3g",
+                      n_attn, n_sh, mult);
+        what = "ds4: abliteration: " + path + " " + buf;
+        return true;
+    } catch (const std::exception& e) {
+        err = path + ": " + e.what();
+        return false;
+    }
+}
+
 }  // namespace maya::ds4::ablate
