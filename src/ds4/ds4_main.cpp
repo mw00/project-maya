@@ -2198,6 +2198,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         std::vector<std::unique_ptr<Act>> acts;
         std::deque<std::string> waiting;   // GEN lines no conversation is free for yet
         std::deque<Act*> read_line;        // the prompts being read, in turn: a piece each, then to the back
+        // the long prompts waiting whole for a place in that turn (READ_SLOTS below): a burst of them round-robins
+        // a piece each, which makes every one's first token wait them all - the oldest READ_SLOTS read instead, one
+        // at a time, and each one of them is through before the next begins (a piece a turn still, beside the answers)
+        std::deque<Act*> read_bench;
         // serve's maya_names.env_in keeps the MAYA_ alias of a config's MAYA_ setting. Accept that alias here too;
         // reading MAYA_ alone silently restored piece reads for a config that asked for arrival order.
         const auto read_env = [](const char* name) {
@@ -2222,6 +2226,20 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                                                        : (size_t) m.feed_unit();
         const int read_rounds = env_count("MAYA_DS4_READ_ROUNDS", kReadRounds);
         const double read_share = std::min(env_count("MAYA_DS4_READ_SHARE", 0), kReadShareMax) / 100.0;
+        // MAYA_DS4_READ_SLOTS=<n>: how many of the prompts being read take turns a piece at a time when several long
+        // ones came at once (a burst of users each pouring a document in).  The pieces' round robin is fair, but fair
+        // over many long prompts is every one's first token behind them all: 8 x 128K read a piece each finish
+        // together at the whole read's end, none earlier.  <n> at most that many of them - the oldest, their
+        // conversations
+        // held - share the turn; the rest wait whole in the order they came until one of them is read to its end,
+        // stopped or ended.  With 1 the oldest reads alone (no other prompt in the turn, no answer running: the rest
+        // of its prompt in one run, the pipeline full throughout, as a lone request's read); a prompt that fits one
+        // piece is never made to wait - it goes ahead of the longer reads as before.  0, the default: every reading
+        // prompt a piece a cycle, as before.  MAYA_DS4_READ_PROF=1 prints a line a piece (the read's request, how
+        // much of it is read, the piece's ms, the turn's shape).
+        int read_slots = 0;
+        if (const char* v = read_env("MAYA_DS4_READ_SLOTS")) read_slots = std::max(0, std::atoi(v));
+        const bool read_prof = read_env("MAYA_DS4_READ_PROF") != nullptr;
         // the reader's lines posted and taken: one waiting, a prompt read alone yields to it
         std::atomic<long long> lines_posted{0};
         long long lines_taken = 0;
@@ -2233,6 +2251,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         std::string err;
         std::fprintf(stderr, "maya ds4 serve: %d conversations at once (--parallel): GEN needs rid=<id>; STOP <rid>\n",
                      nseq);
+        if (read_slots > 0)
+            std::fprintf(stderr, "maya ds4 serve: at most %d of the prompts being read take turns a piece at a time "
+                                 "(MAYA_DS4_READ_SLOTS); the older rest wait whole, in the order they came\n",
+                         read_slots);
         std::function<void()> pipe_drain_fn;   // (set below: the pipelined steps in flight, done before the model is used)
         const auto bind = [&](int s) {
             if (pipe_drain_fn) pipe_drain_fn();
@@ -2329,14 +2351,42 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // a prompt whole in one piece joins the line ahead of the longer reads, behind the other one-piece prompts: it
         // is through in its turn, so a short question does not wait a round of long reads' pieces
         const auto one_piece = [&](const Act* a) { return a->r.ids.size() - a->P.done <= read_piece; };
+        // the prompts of more than a piece reading at once (the turn's long members, READ_SLOTS's count)
+        const auto multi_reading = [&] {
+            return (int) std::count_if(read_line.begin(), read_line.end(),
+                                       [&](const Act* a) { return !one_piece(a); });
+        };
         const auto join_read = [&](Act* a) {
             if (!read_pieces || !one_piece(a)) {   // (arrival: in the order they came)
+                // the turn's width: a long prompt waits whole for a place when READ_SLOTS long ones read already
+                // (0: no width, every reading prompt in the turn, as before)
+                if (read_pieces && read_slots > 0 && !one_piece(a) && multi_reading() >= read_slots) {
+                    read_bench.push_back(a);
+                    if (read_prof)
+                        std::fprintf(stderr, "maya ds4 serve: request %lld waits for the read turn (%d reading, %zu "
+                                             "waiting): %zu tokens to read\n",
+                                     a->r.rid, multi_reading(), read_bench.size(), a->r.ids.size() - a->P.done);
+                    return;
+                }
                 read_line.push_back(a);
                 return;
             }
             auto at = read_line.begin();
             while (at != read_line.end() && one_piece(*at)) ++at;
             read_line.insert(at, a);
+        };
+        // the waiting long prompts into the places the reading ones left (their prompt read to its end, stopped or
+        // ended): the oldest first, in the order they came
+        const auto promote_reads = [&] {
+            if (read_slots <= 0) return;   // (nothing was ever benched)
+            while (!read_bench.empty() && multi_reading() < read_slots) {
+                Act* a = read_bench.front();
+                read_bench.pop_front();
+                read_line.push_back(a);   // (behind the one-piece prompts ahead of it: a piece a turn, as the rest)
+                if (read_prof)
+                    std::fprintf(stderr, "maya ds4 serve: request %lld joins the read turn (%d reading, %zu waiting)\n",
+                                 a->r.rid, multi_reading(), read_bench.size());
+            }
         };
         // a GEN line into a free conversation: its prompt begun, and read in turn (arrival, or with pictures: whole now)
         const auto admit = [&](const std::string& ln) {
@@ -2832,10 +2882,18 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             Act* a = read_line.front();
             read_line.pop_front();
             const bool alone = read_line.empty() && !answering;
+            const double tp = now_ms();
             if (!a->done) read_turn(*a, alone ? a->r.ids.size() : read_piece, alone);
+            if (read_prof)
+                std::fprintf(stderr, "maya ds4 serve: read turn: request %lld %s, %zu of %zu read (%.1f ms this turn, "
+                                     "%d reading, %zu waiting)\n",
+                             a->r.rid, alone ? "alone" : "a piece", a->P.done, a->r.ids.size(), now_ms() - tp,
+                             multi_reading(), read_bench.size());
             if (a->reading && !a->done) {   // (arrival: the prompt in front keeps its turn, the later ones wait for it)
                 if (read_pieces) read_line.push_back(a);
                 else read_line.push_front(a);
+            } else {
+                promote_reads();   // (its prompt read to its end or ended: a waiting long one takes its place)
             }
         };
         std::function<void()> settle;
@@ -2884,6 +2942,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 std::unique_ptr<Act> a = std::move(acts[i]);
                 acts.erase(acts.begin() + (long) i);
                 read_line.erase(std::remove(read_line.begin(), read_line.end(), a.get()), read_line.end());
+                read_bench.erase(std::remove(read_bench.begin(), read_bench.end(), a.get()), read_bench.end());
                 if (a->ended) release(*a);   // (its DONE written as its prompt was read)
                 else finish_act(*a);
                 freed = true;
@@ -2895,6 +2954,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // then the next turn - or, none running, idle
         settle = [&] {
             if (reap(false)) admit_waiting();
+            promote_reads();   // (the waiting long prompts into places freed since the turn's last look)
             if (!acts.empty()) {
                 queue_turn();
                 return;
@@ -3218,7 +3278,13 @@ Chi two_sample(const std::vector<int>& a, const std::vector<int>& b) {
 // (checkpoint 1, its last token fed again).  The two samples are compared with a chi-square test for four sampling
 // chains, the last with penalties (its drafts are the argmax: points); a p-value under 0.001 is a mismatch (exit 1).
 // The plain draws' two halves are the test's own reference.  A prompt whose next token is nearly certain is said: the
-// test then sees little
+// test then sees little.
+// The plain draws all come from ONE pass's row, the drafted rounds each from a window computed afresh.  Where a pass's
+// logits differ run to run (the PCIe lane: which of a token's experts the GPU computes is decided token by token, and
+// the GPU and the CPU round differently - an RTX 4070 Ti with Maya-XS saw a logit move 1.37 between two steps of the same
+// token, 0 with MAYA_DS4_STREAM=0), the two samples differ by that alone and a correct verify reads as a mismatch.
+// DS4_SAMPLER_FRESH=1: N plain draws more, each from a step computed afresh as the rounds' windows are, and the verdict
+// is theirs against the drafted rounds (the one row's draws against them, and against the fresh ones, said too)
 int sampler_test(maya::ds4::Model& m, const std::vector<int>& ids, int n, unsigned long long seed) {
     if (m.draft_block() <= 0) {
         std::fprintf(stderr, "maya-ds4: --sampler-test needs the DSpark drafter (a pack with it, --dspark on)\n");
@@ -3271,8 +3337,17 @@ int sampler_test(maya::ds4::Model& m, const std::vector<int>& ids, int n, unsign
         for (const auto& kv : seen) top = std::max(top, kv.second);
         long long first_kept = 0, no_draft = 0;
         bool drawn = false;
+        const bool fresh_on = std::getenv("DS4_SAMPLER_FRESH") != nullptr;
+        std::vector<int> fresh;   // (DS4_SAMPLER_FRESH) a plain draw a round, from a step computed afresh
         for (int i = 0; i < n; ++i) {
             const uint64_t ctr = (1ull << 32) + (uint64_t) i * 64;   // (apart from the plain draws' and each other's)
+            if (fresh_on) {
+                if (!back() || !m.step(y, true, err)) {
+                    std::fprintf(stderr, "maya-ds4: --sampler-test: %s\n", err.c_str());
+                    return 1;
+                }
+                fresh.push_back(m.sample(c.t, c.top_p, c.top_k, c.min_p, seed, (2ull << 32) + (uint64_t) i));
+            }
             std::vector<int> drafts;
             std::vector<float> conf;
             int acc = 0, next = -1;
@@ -3297,17 +3372,25 @@ int sampler_test(maya::ds4::Model& m, const std::vector<int>& ids, int n, unsign
         const std::vector<int> h0(plain.begin(), plain.begin() + (long) (plain.size() / 2)),
             h1(plain.begin() + (long) (plain.size() / 2), plain.end());
         const Chi ref = two_sample(h0, h1);
-        const bool ok = x.p >= 1e-3;
+        const Chi fx = fresh_on ? two_sample(fresh, spec) : Chi{};
+        const bool ok = (fresh_on ? fx.p : x.p) >= 1e-3;
         ++cases;
         bad += !ok;
         std::printf("sampler-test T %.2f top_k %d top_p %.2f min_p %.2f%s: %zu plain draws of %zu tokens (the most drawn "
                     "%.0f%%%s), %zu drafted rounds (%s drafts, the first kept %lld times%s): chi-square %.1f over %d "
-                    "groups, p %.4f (the plain halves: p %.4f) - %s\n",
+                    "groups, p %.4f (the plain halves: p %.4f)%s\n",
                     c.t, c.top_k, c.top_p, c.min_p, c.pen_n > 0 ? " penalties" : "", plain.size(), seen.size(),
                     100.0 * top / (double) plain.size(), top > 0.95 * (double) plain.size() ? ": nearly certain" : "",
                     spec.size(), drawn ? "drawn" : "argmax", first_kept,
                     no_draft > 0 ? (", " + std::to_string(no_draft) + " without drafts").c_str() : "", x.x, x.groups,
-                    x.p, ref.p, ok ? "the same distribution" : "MISMATCH");
+                    x.p, ref.p, fresh_on ? "" : (ok ? " - the same distribution" : " - MISMATCH"));
+        if (fresh_on) {
+            const Chi fp = two_sample(fresh, plain);
+            std::printf("sampler-test   %zu plain draws each from a step computed afresh: against the drafted rounds "
+                        "chi-square %.1f over %d groups, p %.4f; against the one row's draws p %.4f (a low p: the passes' "
+                        "logits differ run to run) - %s\n",
+                        fresh.size(), fx.x, fx.groups, fx.p, fp.p, ok ? "the same distribution" : "MISMATCH");
+        }
         std::fflush(stdout);
     }
     m.set_penalties(0, 1.0f, 0.0f, 0.0f);
@@ -4117,6 +4200,16 @@ int main(int argc, char** argv) {
     if (part_port > 0 && o.part_from <= 0) {
         std::fprintf(stderr, "maya-ds4: --part-serve needs --part-from <the first layer it runs>\n");
         return 2;
+    }
+    // Prompt-only runs (--ppl without DS4_PPL_STEP=1, --profile-run) never decode a token;
+    // avoid reading or poisoning the shared <pack>/lane-times.txt with a sticky "lane off" verdict.
+    const bool ppl_step_mode = ds4_env("DS4_PPL_STEP") != nullptr && std::atoi(ds4_env("DS4_PPL_STEP")) != 0;
+    if (((!ppl.empty() && !ppl_step_mode) || !prof_run.empty()) && std::getenv("DS4_LANE_CAL") == nullptr) {
+#if defined(_WIN32)
+        _putenv_s("DS4_LANE_CAL", "none");
+#else
+        setenv("DS4_LANE_CAL", "none", 1);
+#endif
     }
     maya::ds4::Model m;
     std::string err;

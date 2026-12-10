@@ -614,6 +614,7 @@
     "setting:MAYA_GLM_RAM_*",
     "setting:MAYA_GLM_PIN_ROOM_MB",
     "setting:MAYA_EXPERT_RAM_GB",
+    "setting:MAYA_EXPERT_HEADROOM_GB",
     "setting:DS4_RAM_MARGIN_GB",
     "setting:DS4_REQUIRE_ALL_RAM",
     "setting:MAYA_DS4_PIN_*",
@@ -2106,6 +2107,7 @@
    "covers": [
     "setting:MAYA_HTTP_BACKLOG",
     "setting:MAYA_MODEL_MANAGEMENT",
+    "setting:MAYA_IDLE_UNLOAD_S",
     "setting:MAYA_WEB_UI",
     "setting:MAYA_CPU_SENSOR_ROOT"
    ],

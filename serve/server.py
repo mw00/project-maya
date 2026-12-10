@@ -928,6 +928,27 @@ def loop_guard_setting(cfg: dict | None, env=None) -> bool:
     return str(v).strip().lower() not in off if isinstance(v, str) else v is not False and v != 0
 
 
+def idle_unload_setting(cfg: dict | None, cli: float | None = None, env=None) -> float:
+    """Seconds without a request before the engine unloads (--idle-unload, "idle_unload_s" in the run config, or the
+    MAYA_IDLE_UNLOAD_S fallback so the setting survives dashboard model switches; 0 = never)."""
+    if cli is not None:
+        return max(0.0, float(cli))
+    v = (cfg or {}).get("idle_unload_s")
+    if v is not None:
+        try:
+            return max(0.0, float(v))
+        except (TypeError, ValueError):
+            return 0.0
+    env = os.environ if env is None else env
+    raw = maya_names.lookup(env, "MAYA_IDLE_UNLOAD_S")
+    if raw is not None and str(raw).strip():
+        try:
+            return max(0.0, float(str(raw).strip()))
+        except ValueError:
+            return 0.0
+    return 0.0
+
+
 def client_stop_strings(req: dict | None) -> list[str]:
     """A request's own stop strings: OpenAI's "stop" (a string or a list) or Anthropic's "stop_sequences" (from
     Strata #454 - they were ignored, so a client that relied on them got text past its marker)."""
@@ -2687,6 +2708,19 @@ def vision_footprint(vcfg: dict, env: dict, cache_file: Path, gpu: int) -> tuple
 
 
 trained_context = models.trained_context            # (the context a model was trained for: serve/models.py)
+
+
+def start_trained_context(svc, cfg: dict) -> threading.Thread | None:
+    """Qwen4-35B-A3B's trained context (its GGUF's qwen4exp.context_length, a FITQ file's max_position_embeddings:
+    serve/models.py trained_context_of), read in the background into svc.trained_context - the top of the dashboard's
+    Context size slider; the config's own --max-context and everything else stay as they are.  None: no model file
+    named."""
+    args = [str(x) for x in cfg.get("args") or []]
+    if not any(f in args[:-1] for f in ("--model", "--gguf", "-m")):
+        return None
+    t = threading.Thread(target=lambda: setattr(svc, "trained_context", models.trained_context_of(cfg)), daemon=True)
+    t.start()
+    return t
 trained_context_ds4 = models.trained_context_ds4
 
 
@@ -3591,6 +3625,8 @@ class Service:
                       "(a minute or two) ...", flush=True)
             self.engine.restart()
             self.unloaded = False
+            with self.status_lock:
+                self.last_request_at = time.time()
             # the FIFO's places are the conversations the restarted engine reports: a start that came back with other
             # numbers (a different --parallel, no multi= at all) queued or over-admitted every request from here on
             places = max(1, int(getattr(self.engine, "multi", 0) or 1))
@@ -3702,16 +3738,17 @@ class Service:
 
     def _restart_with(self, n: int):
         if hasattr(self.engine, "set_context"):
-            # QUIT, not a kill: an engine writes what it keeps (its conversations) before the restart (PROTOCOL 1.1)
-            proc = getattr(self.engine, "proc", None)
-            if proc is not None and proc.poll() is not None:
-                pass                                     # (it has ended already: a failed start, nothing to QUIT)
-            elif hasattr(self.engine, "close"):
-                self.engine.close()
-            else:
-                self.engine.stop()
-            self.engine.set_context(n)
-            self.engine.restart()
+            with self._engine_start:
+                # QUIT, not a kill: an engine writes what it keeps (its conversations) before the restart (PROTOCOL 1.1)
+                proc = getattr(self.engine, "proc", None)
+                if proc is not None and proc.poll() is not None:
+                    pass                                     # (it has ended already: a failed start, nothing to QUIT)
+                elif hasattr(self.engine, "close"):
+                    self.engine.close()
+                else:
+                    self.engine.stop()
+                self.engine.set_context(n)
+                self.engine.restart()
         else:                                            # the mock engine: nothing to start
             time.sleep(float(os.environ.get("MAYA_MOCK_RELOAD_S", "2")))
             self.engine.max_context = n
@@ -4742,7 +4779,14 @@ class Service:
                     raise ValueError("the prompt and its videos do not match")
                 ids = out
             self.embeddings.path = combined
-        if self.engine.max_context <= 0:   # (a reload / /models/load: the start has not reported its context yet)
+        if self.engine.max_context <= 0:   # (a reload / /models/load: wait for an in-flight start instead of 503)
+            while self.engine.max_context <= 0:
+                if cancel is not None and cancel.is_set():
+                    raise BadBody(499, "request cancelled while model was starting")
+                if self._engine_start.acquire(timeout=0.5):
+                    self._engine_start.release()
+                    break
+        if self.engine.max_context <= 0:
             raise BadBody(503, "the model is starting; try again in a moment")
         room = self.engine.max_context - CTX_SLACK - len(ids)
         if max_new is None or max_new <= 0 or (self.fit_max_tokens and room < 1):
@@ -8915,7 +8959,7 @@ def main() -> int:
     svc.think_budget = int(cfg["thinking_budget"] if cfg.get("thinking_budget") is not None else
                            maya_quants.default_thinking_budget(cfg) if a.engine == "maya" else
                            0 if getattr(svc.template, "inkling", False) else 32768)         if svc.has_think_budget else 0
-    svc.idle_unload_s = max(0.0, a.idle_unload if a.idle_unload is not None else float(cfg.get("idle_unload_s") or 0))
+    svc.idle_unload_s = idle_unload_setting(cfg, cli=a.idle_unload)
     # GLM-5.3 (glm-dsa): a request that asks for Max itself may think up to 65536 tokens while the budget is the
     # default (the owner, 2026-11-07); a budget the user set applies at every level (Service.think_budget_max)
     svc.think_budget_max = think_budget_at_max(svc.template, cfg, svc.think_budget)
@@ -8966,6 +9010,8 @@ def main() -> int:
         tc_src = target_p if (models.family(cfg) == "ling" and target_p.is_file()) else svc.model_dir
         threading.Thread(target=lambda: setattr(svc, "trained_context", trained_context(tc_src)),
                          daemon=True).start()
+    elif models.family(cfg) == "qwen4moe":              # (Qwen4: the GGUF or FITQ file it reads in place, --model -
+        start_trained_context(svc, cfg)                 #  the slider's top was the fallback before; nothing else moves)
     elif "--pack" in args[:-1]:                         # DeepSeek's pack (its ds4.txt), MiniMax's (mm3.txt); its folder
         svc.trained_context = trained_context_ds4(args[args.index("--pack") + 1])
         svc.model_dir = Path(args[args.index("--pack") + 1]).resolve().parent

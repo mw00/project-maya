@@ -18,8 +18,8 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 | GEN keys | 24 | 30 | 18 | 14 | 16 | 18 | 42 |
 
 - The flag counts are the plan's: every engine's and the 264 distinct ones.
-- docs/SETTINGS.md: 722 rows of its setting tables name a setting (ds4 207, hy4 116, ik2 79, maya 229, mm3 44, shared 47); 1 more names none and is not an item (`Models page: Refusal ablation`). 615 of the rows name an environment variable, 94 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (615).
-- Branches on a family, an engine_kind or an engine's program name: maya.py 141, serve/server.py 19, serve/models.py 52.
+- docs/SETTINGS.md: 729 rows of its setting tables name a setting (ds4 212, hy4 116, ik2 79, maya 230, mm3 44, shared 48); 1 more names none and is not an item (`Models page: Refusal ablation`). 622 of the rows name an environment variable, 94 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (622).
+- Branches on a family, an engine_kind or an engine's program name: maya.py 144, serve/server.py 20, serve/models.py 52.
 
 Rows: 115 (done 32, partial 23, planned 35, open 2, n/a 23).
 
@@ -268,7 +268,7 @@ Drafting chosen at the start: --drafting auto\|on\|off (measured on the model's 
 
 maya-ds4's own switches: kernels, launches, streams, tensor-parallel internals, loading, traces
 
-- docs/SETTINGS.md: 91 rows: `DS4_AI_RUN`, `DS4_AR_P2P`, `DS4_CHUNK_AUTO`, `DS4_CHUNK_AUTO_MIN`, `DS4_CHUNK_GFX11`, `DS4_CHUNK_PER_GROUP`, `DS4_COPY_FAIR`, `DS4_COPY_PIN`, `DS4_DUMP_ACC`, `DS4_FLOW_COPY_DMA`, `DS4_INDEX_TC`, `DS4_INDEX_TC_GFX12`, `DS4_IQ1M_PDEP`, `DS4_IQ1_PDEP`, `DS4_IQ512`, `DS4_LAND`, `DS4_PEER_AR_PROBE_MS`, `DS4_PUB_FOLD`, `DS4_RING_MB`, `DS4_ROUTER_ROWS`, `DS4_ROUTE_WARP`, `DS4_RUN_POLL_MS`, `DS4_STREAM_ONE_WARM`, `DS4_STREAM_SLOTS`, `DS4_STREAM_TIE`, `DS4_STREAM_TOKEN_AB`, `DS4_STREAM_WIN`, `DS4_STREAM_ZC`, `DS4_STREAM_ZC_ALL`, `DS4_STREAM_ZC_NOWAIT`, `DS4_TP_SHARES`, `DS4_TP_UNEVEN_HEADS`, `DS4_TURN_TRACE`, `MAYA_DS4_AR2`, `MAYA_DS4_AR2_DECODE`, `MAYA_DS4_ARENA_THP`, `MAYA_DS4_AR_POST`, `MAYA_DS4_ATTN_PF`, `MAYA_DS4_BAR1_GB`, `MAYA_DS4_COPY_HUGETLB`, `MAYA_DS4_COPY_PIN_RO`, `MAYA_DS4_COPY_ROOM`, `MAYA_DS4_DECODE_TRIM`, `MAYA_DS4_DENSE_REQ`, `MAYA_DS4_DENSE_REQ_MATCH`, `MAYA_DS4_EXL3_LEND`, `MAYA_DS4_EXPERT_MMQ`, `MAYA_DS4_EXPERT_MMQ_MIN`, `MAYA_DS4_FIN_FOLD`, `MAYA_DS4_FLOW_AR_DMA`, `MAYA_DS4_FLOW_DOWN_PART`, `MAYA_DS4_FLOW_DOWN_SHARE`, `MAYA_DS4_HC_FUSE`, `MAYA_DS4_HC_MIX_SPLIT`, `MAYA_DS4_HC_MSN`, `MAYA_DS4_HEAD_COLS`, `MAYA_DS4_HIP_PEER_AR`, `MAYA_DS4_HOST_FREE_TP`, `MAYA_DS4_IQ_PERSIST`, `MAYA_DS4_KV_ONE`, `MAYA_DS4_LATE_POST`, `MAYA_DS4_LOAD_INTERLEAVE`, `MAYA_DS4_LOAD_THREADS`, `MAYA_DS4_LT_STORE`, `MAYA_DS4_MOE_LATE_PART`, `MAYA_DS4_MULTI_ATTN`, `MAYA_DS4_PEER_VMM`, `MAYA_DS4_PREFILL_FUSED`, `MAYA_DS4_PROMPT_F16`, `MAYA_DS4_PROMPT_F16_CHECK`, `MAYA_DS4_PROMPT_PICK`, `MAYA_DS4_PROMPT_WARM`, `MAYA_DS4_Q8MV_TC`, `MAYA_DS4_Q8_BATCH`, `MAYA_DS4_Q8_CHECK`, `MAYA_DS4_Q8_SHARE`, `MAYA_DS4_ROUTER_BF16`, `MAYA_DS4_ROUTER_CHECK`, `MAYA_DS4_ROUTE_FUSE`, `MAYA_DS4_SERVICE_DEEP_S`, `MAYA_DS4_SERVICE_IDLE_MS`, `MAYA_DS4_SERVICE_NAP_US`, `MAYA_DS4_SERVICE_SLEEP_MS`, `MAYA_DS4_SETTLE_MS`, `MAYA_DS4_SPEC_HEAD`, `MAYA_DS4_STREAM`, `MAYA_DS4_TP_BORROW`, `MAYA_DS4_TP_CHECK`, `MAYA_DS4_TP_GGUF_UNEVEN`, `MAYA_DS4_X_EARLY`, `MAYA_TURN_TRACE`
+- docs/SETTINGS.md: 96 rows: `DS4_AI_RUN`, `DS4_AR_F16`, `DS4_AR_P2P`, `DS4_AR_ZC_BLOCKS`, `DS4_CHUNK_AUTO`, `DS4_CHUNK_AUTO_MIN`, `DS4_CHUNK_GFX11`, `DS4_CHUNK_PER_GROUP`, `DS4_COPY_FAIR`, `DS4_COPY_PIN`, `DS4_DUMP_ACC`, `DS4_FLOW_COPY_DMA`, `DS4_INDEX_TC`, `DS4_INDEX_TC_GFX12`, `DS4_IQ1M_PDEP`, `DS4_IQ1_PDEP`, `DS4_IQ512`, `DS4_LAND`, `DS4_PEER_AR_PROBE_MS`, `DS4_PUB_FOLD`, `DS4_RING_MB`, `DS4_ROUTER_ROWS`, `DS4_ROUTE_WARP`, `DS4_RUN_POLL_MS`, `DS4_STREAM_ONE_WARM`, `DS4_STREAM_SLOTS`, `DS4_STREAM_TIE`, `DS4_STREAM_TOKEN_AB`, `DS4_STREAM_WIN`, `DS4_STREAM_ZC`, `DS4_STREAM_ZC_ALL`, `DS4_STREAM_ZC_NOWAIT`, `DS4_TP_SHARES`, `DS4_TP_UNEVEN_HEADS`, `DS4_TURN_TRACE`, `MAYA_DS4_AR2`, `MAYA_DS4_AR2_DECODE`, `MAYA_DS4_ARENA_THP`, `MAYA_DS4_AR_POST`, `MAYA_DS4_ATTN_PF`, `MAYA_DS4_BAR1_GB`, `MAYA_DS4_COPY_HUGETLB`, `MAYA_DS4_COPY_PART_MIN`, `MAYA_DS4_COPY_PIN_RO`, `MAYA_DS4_COPY_ROOM`, `MAYA_DS4_DECODE_TRIM`, `MAYA_DS4_DENSE_REQ`, `MAYA_DS4_DENSE_REQ_MATCH`, `MAYA_DS4_EXL3_LEND`, `MAYA_DS4_EXPERT_MMQ`, `MAYA_DS4_EXPERT_MMQ_MIN`, `MAYA_DS4_FIN_FOLD`, `MAYA_DS4_FLOW_AR_DMA`, `MAYA_DS4_FLOW_DOWN_PART`, `MAYA_DS4_FLOW_DOWN_SHARE`, `MAYA_DS4_HC_FUSE`, `MAYA_DS4_HC_MIX_SPLIT`, `MAYA_DS4_HC_MSN`, `MAYA_DS4_HEAD_COLS`, `MAYA_DS4_HIP_PEER_AR`, `MAYA_DS4_HOST_FREE_TP`, `MAYA_DS4_IQ_PERSIST`, `MAYA_DS4_KV_ONE`, `MAYA_DS4_LANE_PAR_QUANT`, `MAYA_DS4_LATE_POST`, `MAYA_DS4_LOAD_INTERLEAVE`, `MAYA_DS4_LOAD_THREADS`, `MAYA_DS4_LT_STORE`, `MAYA_DS4_MOE_LATE_PART`, `MAYA_DS4_MULTI_ATTN`, `MAYA_DS4_PEER_VMM`, `MAYA_DS4_PREFILL_FUSED`, `MAYA_DS4_PROMPT_F16`, `MAYA_DS4_PROMPT_F16_CHECK`, `MAYA_DS4_PROMPT_PICK`, `MAYA_DS4_PROMPT_WARM`, `MAYA_DS4_Q8MV_TC`, `MAYA_DS4_Q8_BATCH`, `MAYA_DS4_Q8_CHECK`, `MAYA_DS4_Q8_SHARE`, `MAYA_DS4_ROUTER_BF16`, `MAYA_DS4_ROUTER_CHECK`, `MAYA_DS4_ROUTE_FUSE`, `MAYA_DS4_SERVICE_DEEP_S`, `MAYA_DS4_SERVICE_IDLE_MS`, `MAYA_DS4_SERVICE_NAP_US`, `MAYA_DS4_SERVICE_SLEEP_MS`, `MAYA_DS4_SETTLE_MS`, `MAYA_DS4_SPEC_HEAD`, `MAYA_DS4_STREAM`, `MAYA_DS4_TP_BORROW`, `MAYA_DS4_TP_CHECK`, `MAYA_DS4_TP_GGUF_UNEVEN`, `MAYA_DS4_TRUNK_HOST_TIMING`, `MAYA_DS4_X_EARLY`, `MAYA_TURN_TRACE`
 
 ### dump-logits
 
@@ -338,7 +338,7 @@ The RAM tier: pinned RAM for experts and its caps (--pin-ram-gib, --ram-cap-gib,
 
 - Flags: `--glm-ram-resident` (maya), `--glm-ram-slack` (maya), `--no-pin-pool` (mm3), `--pin-ram-gib` (ling), `--ram-cap-gib` (ling)
 - INFO / STAT keys: `ram_experts` (ds4)
-- docs/SETTINGS.md: 15 rows: `DS4_RAM_MARGIN_GB`, `DS4_REQUIRE_ALL_RAM`, `HY4_RAM_HEADROOM_GB`, `IK2_HEADROOM_MB`, `IK2_PIN_CAP_GB, IK2_PIN_CHUNK_MB, IK2_PIN_ROOM_MB`, `MAYA_DS4_PIN_BY_NEED`, `MAYA_DS4_PIN_GB`, `MAYA_DS4_PIN_LAST`, `MAYA_DS4_PIN_ROOM_GB`, `MAYA_EXPERT_RAM_GB`, `MAYA_GLM_PIN_ROOM_MB`, `MAYA_GLM_RAM_BALANCED`, `MAYA_GLM_RAM_GB`, `MAYA_GLM_RAM_HEADROOM_GB`, `MAYA_GLM_RAM_RESIDENT`
+- docs/SETTINGS.md: 16 rows: `DS4_RAM_MARGIN_GB`, `DS4_REQUIRE_ALL_RAM`, `HY4_RAM_HEADROOM_GB`, `IK2_HEADROOM_MB`, `IK2_PIN_CAP_GB, IK2_PIN_CHUNK_MB, IK2_PIN_ROOM_MB`, `MAYA_DS4_PIN_BY_NEED`, `MAYA_DS4_PIN_GB`, `MAYA_DS4_PIN_LAST`, `MAYA_DS4_PIN_ROOM_GB`, `MAYA_EXPERT_HEADROOM_GB`, `MAYA_EXPERT_RAM_GB`, `MAYA_GLM_PIN_ROOM_MB`, `MAYA_GLM_RAM_BALANCED`, `MAYA_GLM_RAM_GB`, `MAYA_GLM_RAM_HEADROOM_GB`, `MAYA_GLM_RAM_RESIDENT`
 
 ### expert-skip
 
@@ -450,7 +450,7 @@ Inkling 2's thinking segments (GEN think_after, think_hard, think_open; INFO thi
 Intel Arc (SYCL): the Level Zero runtime, allocations under the 4 GiB limit, the Intel gates and builds in maya.py
 
 - docs/SETTINGS.md: 1 row: `MAYA_SYCL_MAX_ALLOC_MB`
-- Branches: 7 in `maya.py:choose_intel_model`, `maya.py:compile_engine_intel`, `maya.py:intel_glm_asked`, `maya.py:intel_glm_cfg`, `maya.py:intel_runs`
+- Branches: 10 in `maya.py:choose_intel_model`, `maya.py:compile_engine_intel`, `maya.py:intel_glm_asked`, `maya.py:intel_glm_cfg`, `maya.py:intel_runs`
 
 ### kept-conversations
 
@@ -532,7 +532,7 @@ Layer split across GPUs (--layer-split auto\|<first layers>), a split search, P2
 
 - Flags: `--layer-split` (maya, ds4, mm3, hy4, ling), `--split-device` (maya)
 - docs/SETTINGS.md: 6 rows: `--layer-split`, `MAYA_GLM_P2P`, `MAYA_GLM_PARALLEL_LOAD`, `MAYA_GLM_SPLIT`, `MAYA_GLM_SPLIT_CARDS`, `MAYA_LINK_PICK`
-- Branches: 7 in `serve/server.py:engine_args`, `serve/server.py:main`
+- Branches: 8 in `serve/server.py:engine_args`, `serve/server.py:main`
 
 ### ling-ab
 
@@ -806,7 +806,7 @@ serve/server.py per family: the hot file of hy4, the --ctx rewrite of ling, chil
 
 The server's own settings, the same for every engine: HTTP, the web UI, model management, sensors
 
-- docs/SETTINGS.md: 4 rows: `MAYA_CPU_SENSOR_ROOT`, `MAYA_HTTP_BACKLOG, MAYA_MAX_BODY_MIB`, `MAYA_MODEL_MANAGEMENT`, `MAYA_WEB_UI`
+- docs/SETTINGS.md: 5 rows: `MAYA_CPU_SENSOR_ROOT`, `MAYA_HTTP_BACKLOG, MAYA_MAX_BODY_MIB`, `MAYA_IDLE_UNLOAD_S`, `MAYA_MODEL_MANAGEMENT`, `MAYA_WEB_UI`
 
 ### spec-follow
 
@@ -1631,6 +1631,7 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `MAYA_LOOP_GUARD_COLLAPSE_MAX` | shared | server-apis |
 | `MAYA_PAR_MAX` | shared | parallel |
 | `MAYA_MODEL_MANAGEMENT` | shared | server-own |
+| `MAYA_IDLE_UNLOAD_S` | shared | server-own |
 | `MAYA_WEB_UI` | shared | server-own |
 | `MAYA_VIDEO_MAX_FRAMES` | shared | vision |
 | `--expert-profile` | shared | expert-profile |
@@ -1670,6 +1671,7 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | Setting | Engine | Row |
 | --- | --- | --- |
 | `MAYA_DS4_MULTI_ATTN` | ds4 | ds4-internals |
+| `MAYA_DS4_TRUNK_HOST_TIMING` | ds4 | ds4-internals |
 
 #### Drafting with DFlash2
 
@@ -1801,6 +1803,7 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `DS4_COPY_NUMA, "env"` | ds4 | numa |
 | `MAYA_DS4_COPY_ROOM` | ds4 | ds4-internals |
 | `MAYA_DS4_LANE_SPIN_US` | ds4 | cpu-lane |
+| `MAYA_DS4_LANE_PAR_QUANT` | ds4 | ds4-internals |
 | `MAYA_DS4_CPU_SPLIT_COLS` | ds4 | pcie-cpu-split |
 | `MAYA_DS4_CPU_W16` | ds4 | cpu-lane |
 | `MAYA_EXL3_AVX2_SHUF` | ds4 | cpu-lane |
@@ -1903,6 +1906,8 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `MAYA_DS4_TP_BORROW` | ds4 | ds4-internals |
 | `MAYA_DS4_EXL3_LEND` | ds4 | ds4-internals |
 | `MAYA_DS4_AR2` | ds4 | ds4-internals |
+| `DS4_AR_F16` | ds4 | ds4-internals |
+| `DS4_AR_ZC_BLOCKS` | ds4 | ds4-internals |
 | `MAYA_DS4_MOE_LATE_PART` | ds4 | ds4-internals |
 | `MAYA_DS4_ATTN_PF` | ds4 | ds4-internals |
 | `MAYA_DS4_LATE_POST` | ds4 | ds4-internals |
@@ -2008,6 +2013,7 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | Setting | Engine | Row |
 | --- | --- | --- |
 | `MAYA_DS4_COPY_ALL` | ds4 | unified-memory |
+| `MAYA_DS4_COPY_PART_MIN` | ds4 | ds4-internals |
 | `MAYA_DS4_UMA_FREE` | ds4 | unified-memory |
 | `MAYA_DS4_UMA_HEADROOM_GIB` | ds4 | unified-memory |
 
@@ -2150,6 +2156,7 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `--kv` | maya | kv-format |
 | `MAYA_CPU_SENSOR_ROOT` | maya | server-own |
 | `MAYA_EXPERT_RAM_GB` | maya | expert-ram-tier |
+| `MAYA_EXPERT_HEADROOM_GB` | maya | expert-ram-tier |
 | `MAYA_EXPERT_STAGERS` | maya | direct-io |
 
 #### Hy4-Flash
@@ -2406,8 +2413,11 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `maya.py` | `intel_glm_asked` | `family == "glm" [family]` | maya | intel-sycl |
 | `maya.py` | `intel_glm_cfg` | `config_family(cfg) == "glm" [family]` | maya | intel-sycl |
 | `maya.py` | `choose_intel_model` | `len(picks) > 2 and config_family(prev) == "qwen4moe" [family]` | qwen4moe | intel-sycl |
+| `maya.py` | `choose_intel_model` | `config_family(prev) == "qwen4moe" or (runs and not prev) [family]` | qwen4moe | intel-sycl |
+| `maya.py` | `compile_engine_intel` | `not WIN and target == "maya-qwen4moe" [program]` | qwen4moe | intel-sycl |
 | `maya.py` | `compile_engine_intel` | `target == "maya-hy4" [program]` | hy4 | intel-sycl |
 | `maya.py` | `compile_engine_intel` | `t != target and t in ("maya", "maya-ik2", "maya-hy4", "maya-qwen4moe") and was.get("backend") == "intel" and was.get("src") == src and exe_for_target(t).exists() [program]` | hy4, ik2, maya, qwen4moe | intel-sycl |
+| `maya.py` | `compile_engine_intel` | `not WIN and target == "maya-qwen4moe" [program]` | qwen4moe | intel-sycl |
 | `maya.py` | `choose_gpus` | `family == "ik2" [family]` | ik2 | gpus |
 | `maya.py` | `choose_gpus` | `family == "qwen4moe" [family]` | qwen4moe | gpus |
 | `maya.py` | `choose_gpus` | `family == "qwen4moe" [family]` | qwen4moe | gpus |
@@ -2558,6 +2568,7 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `serve/server.py` | `main` | `models.family(cfg) == "ik2" [family]` | ik2 | layer-split |
 | `serve/server.py` | `main` | `models.family(cfg) == "ling" [family]` | ling | layer-split |
 | `serve/server.py` | `main` | `models.family(cfg) == "ling" and target_p.is_file() [family]` | ling | layer-split |
+| `serve/server.py` | `main` | `models.family(cfg) == "qwen4moe" [family]` | qwen4moe | layer-split |
 | `serve/server.py` | `main` | `models.family(cfg) == "deepseek" [family]` | ds4 | layer-split |
 | `serve/models.py` | `pack_of` | `family(cfg) in ("ling", "qwen4moe") [family]` | ling, qwen4moe | models-family |
 | `serve/models.py` | `pack_of` | `not p and family(cfg) in ("ik2", "ling", "qwen4moe") and own_gguf and cfg.get("tokenizer") [family]` | ik2, ling, qwen4moe | models-family |

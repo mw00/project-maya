@@ -36,8 +36,20 @@ template <int NT> class q4s_k_mtp_in;
 template <int NT> class q4s_k_draft_pick;
 template <int NT> class q4s_k_draft_pick_p1;
 template <int NT, int NB> class q4s_k_draft_pick_p2;
+class q4s_k_argmax_p1;
+class q4s_k_argmax_p2;
 
 namespace {
+
+struct q4s_am_slot {
+    float    v;
+    int32_t  i;
+    uint32_t bad;
+    uint32_t pad;
+};
+
+constexpr int q4s_am_nb = 64;
+constexpr int q4s_am_nt = 256;
 
 template <int NT, uint32_t TYPE> void q4s_embed_t(sycl::queue & q, const q4a_head & a) {
     q.submit([&](sycl::handler & h) {
@@ -126,6 +138,98 @@ void q4s_draft_pick(sycl::queue & q, const q4a_head & a) {
     q4s_draft_pick_t<q4s_draft_pick_nt>(q, a);
 }
 
+void q4s_argmax_rows(sycl::queue & q, const float * logits, int32_t n_rows, int32_t n_vocab, void * scratch,
+                     int32_t * out_dev) {
+    if (n_rows <= 0 || n_vocab <= 0 || logits == nullptr || scratch == nullptr || out_dev == nullptr) {
+        return;
+    }
+    auto * sc = static_cast<q4s_am_slot *>(scratch);
+    q.submit([&](sycl::handler & h) {
+        q4s_lds_acc lds(q4s_lds_size((size_t) q4s_am_nt * (sizeof(float) + sizeof(int32_t) + sizeof(uint32_t))), h);
+        h.parallel_for<q4s_k_argmax_p1>(
+            q4s_range((size_t) q4s_am_nb, (size_t) n_rows, 1u, q4s_am_nt),
+            [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4s_am_nt) {
+                const q4_item   it(ndi);
+                const int32_t   row    = it.by();
+                const int32_t   blk    = it.bx();
+                const int32_t   tid    = it.tid();
+                const float *   r      = logits + (int64_t) row * (int64_t) n_vocab;
+                float           bv     = 0.0f;
+                int32_t         bi     = -1;
+                uint32_t        bad    = 0u;
+                const int32_t   stride = q4s_am_nb * q4s_am_nt;
+                for (int32_t j = blk * q4s_am_nt + tid; j < n_vocab; j += stride) {
+                    const float    v    = r[j];
+                    const uint32_t bits = q4_as_u32(v);
+                    if ((bits & 0x7f800000u) == 0x7f800000u) {
+                        bad = 1u;
+                    } else if (bi < 0 || v > bv || (v == bv && j < bi)) {
+                        bv = v;
+                        bi = j;
+                    }
+                }
+                unsigned char * p  = q4s_lds_ptr(lds);
+                float *         sv = q4_lds_take<float>(p, q4s_am_nt);
+                int32_t *       si = q4_lds_take<int32_t>(p, q4s_am_nt);
+                uint32_t *      sb = q4_lds_take<uint32_t>(p, q4s_am_nt);
+                sv[tid]            = bv;
+                si[tid]            = bi;
+                sb[tid]            = bad;
+                q4_sync(it);
+                for (int off = q4s_am_nt >> 1; off > 0; off >>= 1) {
+                    if (tid < off) {
+                        const float    ov = sv[tid + off];
+                        const int32_t  oi = si[tid + off];
+                        const uint32_t ob = sb[tid + off];
+                        sb[tid] |= ob;
+                        if (oi >= 0 && (si[tid] < 0 || ov > sv[tid] || (ov == sv[tid] && oi < si[tid]))) {
+                            sv[tid] = ov;
+                            si[tid] = oi;
+                        }
+                    }
+                    q4_sync(it);
+                }
+                if (tid == 0) {
+                    sc[(size_t) row * (size_t) q4s_am_nb + (size_t) blk] = q4s_am_slot{sv[0], si[0], sb[0], 0u};
+                }
+            });
+    });
+    q.submit([&](sycl::handler & h) {
+        q4s_lds_acc lds(q4s_lds_size((size_t) q4s_am_nb * (sizeof(float) + sizeof(int32_t) + sizeof(uint32_t))), h);
+        h.parallel_for<q4s_k_argmax_p2>(
+            q4s_range((size_t) n_rows, 1u, 1u, q4s_am_nb), [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4s_am_nb) {
+                const q4_item     it(ndi);
+                const int32_t     row = it.bx();
+                const int32_t     tid = it.tid();
+                const q4s_am_slot sl  = sc[(size_t) row * (size_t) q4s_am_nb + (size_t) tid];
+                unsigned char *   p   = q4s_lds_ptr(lds);
+                float *           sv  = q4_lds_take<float>(p, q4s_am_nb);
+                int32_t *         si  = q4_lds_take<int32_t>(p, q4s_am_nb);
+                uint32_t *        sb  = q4_lds_take<uint32_t>(p, q4s_am_nb);
+                sv[tid]               = sl.v;
+                si[tid]               = sl.i;
+                sb[tid]               = sl.bad;
+                q4_sync(it);
+                for (int off = q4s_am_nb >> 1; off > 0; off >>= 1) {
+                    if (tid < off) {
+                        const float    ov = sv[tid + off];
+                        const int32_t  oi = si[tid + off];
+                        const uint32_t ob = sb[tid + off];
+                        sb[tid] |= ob;
+                        if (oi >= 0 && (si[tid] < 0 || ov > sv[tid] || (ov == sv[tid] && oi < si[tid]))) {
+                            sv[tid] = ov;
+                            si[tid] = oi;
+                        }
+                    }
+                    q4_sync(it);
+                }
+                if (tid == 0) {
+                    out_dev[row] = (sb[0] != 0u) ? -1 : si[0];
+                }
+            });
+    });
+}
+
 void q4s_head_check(sycl::queue & q) {
 #define Q4_CASE(T) q4s_check_kernel<q4s_k_embed<q4s_embed_nt, q4::T_##T>>(q, q4s_embed_nt, "q4k_embed<" #T ">");
     Q4_WTYPES(Q4_CASE)
@@ -135,4 +239,6 @@ void q4s_head_check(sycl::queue & q) {
     q4s_check_kernel<q4s_k_draft_pick_p1<q4s_draft_pick_p1_nt>>(q, q4s_draft_pick_p1_nt, "q4k_draft_pick_p1");
     q4s_check_kernel<q4s_k_draft_pick_p2<q4s_draft_pick_p2_nt, q4s_draft_pick_p1_nb>>(q, q4s_draft_pick_p2_nt,
                                                                                        "q4k_draft_pick_p2");
+    q4s_check_kernel<q4s_k_argmax_p1>(q, q4s_am_nt, "q4s_argmax_p1");
+    q4s_check_kernel<q4s_k_argmax_p2>(q, q4s_am_nb, "q4s_argmax_p2");
 }

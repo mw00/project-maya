@@ -53,12 +53,14 @@ namespace cpu {
 
 #if defined(_MSC_VER) && !defined(__clang__)
 #define K_INL         __forceinline
+#define K_NOINL       __declspec(noinline)
 #define K_VNNI        /* MSVC: the intrinsics need no attribute */
-#define K_VNNI_ENTRY  /* */
+#define K_VNNI_ENTRY  __declspec(noinline)
 #else
 #define K_INL         inline __attribute__((always_inline))
+#define K_NOINL       __attribute__((noinline))
 #define K_VNNI        __attribute__((target("avx512vnni")))
-#define K_VNNI_ENTRY  __attribute__((target("avx512vnni"), flatten))
+#define K_VNNI_ENTRY  __attribute__((target("avx512vnni"), flatten, noinline))
 #endif
 
 namespace {
@@ -578,6 +580,416 @@ void zgemm256(const void * w, size_t rb, int64_t nr, const act_row * a, int64_t 
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// FITQ 1.0 AVX-512 (and optional AVX-512 VNNI) 16-row strip kernels
+//
+// Pure-SIMD tile decoding (zero scalar bit extraction, zero stack-to-vector forwarding stalls) specialized per
+// code at compile time, plus decode-once accumulation for batches up to 8 tokens (verify windows).
+
+// Decodes one 16x16 FITQ tile (Code 0..6) into 4 __m512i vectors (each holds 4 tile rows = 64 uint8 weights).
+template <int8_t Code>
+static K_INL void fitq_decode_tile_avx512(const uint8_t * tile_ptr, __m512i q4[4]) {
+    if constexpr (Code == 0) {
+        // t2: monolithic SyAv, kS=8, L=32, W=16 (64 bytes)
+        const __m512i vK = _mm512_broadcast_i32x4(
+            _mm_setr_epi32((int) 0x229C08B7u, (int) 0x1721C301u, (int) 0x1CBE79B1u, (int) 0xEF93FDEDu));
+        const __m512i vM      = _mm512_set1_epi32((int) 0x87878787u);
+        const __m512i shuf_k8 = _mm512_broadcast_i32x4(_mm_setr_epi8(7, 0, 1, 2, 6, 7, 0, 1, 5, 6, 7, 0, 4, 5, 6, 7));
+        const __m512i W       = ld512(tile_ptr);
+        const __m512i idx[4]  = {
+            _mm512_setr_epi32(15, 0, 0, 0, 0, 1, 0, 0, 1, 2, 0, 0, 2, 3, 0, 0),
+            _mm512_setr_epi32(3, 4, 0, 0, 4, 5, 0, 0, 5, 6, 0, 0, 6, 7, 0, 0),
+            _mm512_setr_epi32(7, 8, 0, 0, 8, 9, 0, 0, 9, 10, 0, 0, 10, 11, 0, 0),
+            _mm512_setr_epi32(11, 12, 0, 0, 12, 13, 0, 0, 13, 14, 0, 0, 14, 15, 0, 0),
+        };
+        for (int grp = 0; grp < 4; ++grp) {
+            const __m512i vx = _mm512_shuffle_epi8(_mm512_permutexvar_epi32(idx[grp], W), shuf_k8);
+            const __m512i p  = _mm512_mullo_epi32(vx, vK);
+            const __m512i y  = _mm512_and_si512(p, vM);
+            q4[grp]          = _mm512_add_epi32(p, _mm512_add_epi32(y, _mm512_slli_epi32(y, 4)));
+        }
+    } else if constexpr (Code == 1) {
+        // t2p5: monolithic SyAv, kS=10, L=32, W=20 (80 bytes); period 16 steps = 5 words
+        const __m512i vK = _mm512_broadcast_i32x4(
+            _mm_setr_epi32((int) 0x229C08B7u, (int) 0x1721C301u, (int) 0x1CBE79B1u, (int) 0xEF93FDEDu));
+        const __m512i vM     = _mm512_set1_epi32((int) 0x87878787u);
+        const __m512i shl    = _mm512_setr_epi32(10, 20, 30, 8, 18, 28, 6, 16, 26, 4, 14, 24, 2, 12, 22, 0);
+        const __m512i shr    = _mm512_setr_epi32(22, 12, 2, 24, 14, 4, 26, 16, 6, 28, 18, 8, 30, 20, 10, 32);
+        const __m512i W0     = ld512(tile_ptr);
+        const __m512i W1     = _mm512_broadcast_i32x4(ld128(tile_ptr + 64));
+        const __m512i hi[4]  = {
+            _mm512_setr_epi32(19, 19, 19, 0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4),
+            _mm512_setr_epi32(4, 4, 4, 5, 5, 5, 6, 6, 6, 7, 7, 7, 8, 8, 8, 9),
+            _mm512_setr_epi32(9, 9, 9, 10, 10, 10, 11, 11, 11, 12, 12, 12, 13, 13, 13, 14),
+            _mm512_setr_epi32(14, 14, 14, 15, 15, 15, 16, 16, 16, 17, 17, 17, 18, 18, 18, 19),
+        };
+        const __m512i lo[4] = {
+            _mm512_setr_epi32(0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 4),
+            _mm512_setr_epi32(5, 5, 5, 6, 6, 6, 7, 7, 7, 8, 8, 8, 9, 9, 9, 9),
+            _mm512_setr_epi32(10, 10, 10, 11, 11, 11, 12, 12, 12, 13, 13, 13, 14, 14, 14, 14),
+            _mm512_setr_epi32(15, 15, 15, 16, 16, 16, 17, 17, 17, 18, 18, 18, 19, 19, 19, 19),
+        };
+        for (int grp = 0; grp < 4; ++grp) {
+            const __m512i vx = _mm512_or_si512(_mm512_sllv_epi32(_mm512_permutex2var_epi32(W0, hi[grp], W1), shl),
+                                               _mm512_srlv_epi32(_mm512_permutex2var_epi32(W0, lo[grp], W1), shr));
+            const __m512i p  = _mm512_mullo_epi32(vx, vK);
+            const __m512i y  = _mm512_and_si512(p, vM);
+            q4[grp]          = _mm512_add_epi32(p, _mm512_add_epi32(y, _mm512_slli_epi32(y, 4)));
+        }
+    } else if constexpr (Code == 2) {
+        // t3: monolithic SyAv, kS=12, L=32, W=24 (96 bytes); period 16 steps = 6 words
+        const __m512i vK = _mm512_broadcast_i32x4(
+            _mm_setr_epi32((int) 0x229C08B7u, (int) 0x1721C301u, (int) 0x1CBE79B1u, (int) 0xEF93FDEDu));
+        const __m512i vM     = _mm512_set1_epi32((int) 0x87878787u);
+        const __m512i shl    = _mm512_setr_epi32(12, 24, 4, 16, 28, 8, 20, 0, 12, 24, 4, 16, 28, 8, 20, 0);
+        const __m512i shr    = _mm512_setr_epi32(20, 8, 28, 16, 4, 24, 12, 32, 20, 8, 28, 16, 4, 24, 12, 32);
+        const __m512i W0     = ld512(tile_ptr);
+        const __m512i W1     = _mm512_broadcast_i64x4(ld256(tile_ptr + 64));
+        const __m512i hi[4]  = {
+            _mm512_setr_epi32(23, 23, 0, 0, 0, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 5),
+            _mm512_setr_epi32(5, 5, 6, 6, 6, 7, 7, 8, 8, 8, 9, 9, 9, 10, 10, 11),
+            _mm512_setr_epi32(11, 11, 12, 12, 12, 13, 13, 14, 14, 14, 15, 15, 15, 16, 16, 17),
+            _mm512_setr_epi32(17, 17, 18, 18, 18, 19, 19, 20, 20, 20, 21, 21, 21, 22, 22, 23),
+        };
+        const __m512i lo[4] = {
+            _mm512_setr_epi32(0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 4, 4, 4, 5, 5, 5),
+            _mm512_setr_epi32(6, 6, 7, 7, 7, 8, 8, 8, 9, 9, 10, 10, 10, 11, 11, 11),
+            _mm512_setr_epi32(12, 12, 13, 13, 13, 14, 14, 14, 15, 15, 16, 16, 16, 17, 17, 17),
+            _mm512_setr_epi32(18, 18, 19, 19, 19, 20, 20, 20, 21, 21, 22, 22, 22, 23, 23, 23),
+        };
+        for (int grp = 0; grp < 4; ++grp) {
+            const __m512i vx = _mm512_or_si512(_mm512_sllv_epi32(_mm512_permutex2var_epi32(W0, hi[grp], W1), shl),
+                                               _mm512_srlv_epi32(_mm512_permutex2var_epi32(W0, lo[grp], W1), shr));
+            const __m512i p  = _mm512_mullo_epi32(vx, vK);
+            const __m512i y  = _mm512_and_si512(p, vM);
+            q4[grp]          = _mm512_add_epi32(p, _mm512_add_epi32(y, _mm512_slli_epi32(y, 4)));
+        }
+    } else if constexpr (Code == 3) {
+        // t3p5: Q2 (L=24, kS_c=6, W_c=12, 48 bytes; period 16 steps = 3 words) + f=2 (16 words at +48; tile = 112 bytes)
+        const __m512i vK0 = _mm512_broadcast_i32x4(
+            _mm_setr_epi32((int) 0xA4B0A0D3u, (int) 0x56A38BFBu, (int) 0x67BC822Du, (int) 0xED744423u));
+        const __m512i v0F    = _mm512_set1_epi32(0x0F0F0F0F);
+        const __m512i v03    = _mm512_set1_epi32(0x03030303);
+        const __m512i shl    = _mm512_setr_epi32(14, 20, 26, 0, 6, 12, 18, 24, 30, 4, 10, 16, 22, 28, 2, 8);
+        const __m512i shr    = _mm512_setr_epi32(18, 12, 6, 32, 26, 20, 14, 8, 2, 28, 22, 16, 10, 4, 30, 24);
+        const __m512i idx_f2 = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+        const __m512i sh_f2  = _mm512_broadcast_i32x4(_mm_setr_epi32(0, 2, 4, 6));
+        const __m512i W      = ld512(tile_ptr);  // 64 bytes <= 112 bytes; holds w[0..11] in lanes 0..11
+        const uint8_t * wf   = tile_ptr + 48;
+        const __m512i hi[4]  = {
+            _mm512_setr_epi32(11, 11, 11, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 2, 2),
+            _mm512_setr_epi32(2, 2, 2, 3, 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 5, 5),
+            _mm512_setr_epi32(5, 5, 5, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 8, 8),
+            _mm512_setr_epi32(8, 8, 8, 9, 9, 9, 9, 9, 9, 10, 10, 10, 10, 10, 11, 11),
+        };
+        const __m512i lo[4] = {
+            _mm512_setr_epi32(0, 0, 0, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 2, 2, 2),
+            _mm512_setr_epi32(3, 3, 3, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5),
+            _mm512_setr_epi32(6, 6, 6, 7, 7, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8),
+            _mm512_setr_epi32(9, 9, 9, 10, 10, 10, 10, 10, 10, 11, 11, 11, 11, 11, 11, 11),
+        };
+        for (int grp = 0; grp < 4; ++grp) {
+            const __m512i vx = _mm512_srli_epi32(
+                _mm512_or_si512(_mm512_sllv_epi32(_mm512_permutexvar_epi32(hi[grp], W), shl),
+                                _mm512_srlv_epi32(_mm512_permutexvar_epi32(lo[grp], W), shr)),
+                8);
+            const __m512i a  = _mm512_mullo_epi32(vx, vK0);
+            const __m512i cv = _mm512_add_epi32(_mm512_and_si512(a, v0F), _mm512_and_si512(_mm512_srli_epi32(a, 4), v0F));
+            const __m512i f4 = _mm512_broadcast_i32x4(ld128(wf + 16 * grp));
+            const __m512i vf = _mm512_and_si512(_mm512_srlv_epi32(_mm512_permutexvar_epi32(idx_f2, f4), sh_f2), v03);
+            q4[grp]          = _mm512_add_epi32(cv, _mm512_slli_epi32(vf, 2));
+        }
+    } else {
+        // t4 (4), t5 (5), t6 (6): Q3 (L=32, kS_c=8, W_c=16, 64 bytes) + f=2/3/4 at +64
+        const __m512i vK0 = _mm512_broadcast_i32x4(
+            _mm_setr_epi32((int) 0xA4B0A0D3u, (int) 0x56A38BFBu, (int) 0x67BC822Du, (int) 0xED744423u));
+        const __m512i vK1 = _mm512_broadcast_i32x4(
+            _mm_setr_epi32((int) 0xCA260199u, (int) 0xE0A3BAE7u, (int) 0x30541CA5u, (int) 0x6764AA37u));
+        const __m512i v0F     = _mm512_set1_epi32(0x0F0F0F0F);
+        const __m512i shuf_k8 = _mm512_broadcast_i32x4(_mm_setr_epi8(7, 0, 1, 2, 6, 7, 0, 1, 5, 6, 7, 0, 4, 5, 6, 7));
+        const __m512i W       = ld512(tile_ptr);
+        const uint8_t * wf    = tile_ptr + 64;
+        const __m512i idx[4]  = {
+            _mm512_setr_epi32(15, 0, 0, 0, 0, 1, 0, 0, 1, 2, 0, 0, 2, 3, 0, 0),
+            _mm512_setr_epi32(3, 4, 0, 0, 4, 5, 0, 0, 5, 6, 0, 0, 6, 7, 0, 0),
+            _mm512_setr_epi32(7, 8, 0, 0, 8, 9, 0, 0, 9, 10, 0, 0, 10, 11, 0, 0),
+            _mm512_setr_epi32(11, 12, 0, 0, 12, 13, 0, 0, 13, 14, 0, 0, 14, 15, 0, 0),
+        };
+
+        const __m512i v03      = _mm512_set1_epi32(0x03030303);
+        const __m512i idx_f2   = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+        const __m512i sh_f2    = _mm512_broadcast_i32x4(_mm_setr_epi32(0, 2, 4, 6));
+        const __m512i idx_t5a  = _mm512_setr_epi32(0, 0, 1, 1, 2, 2, 0, 1, 3, 3, 4, 4, 5, 5, 3, 4);
+        const __m512i sh_t5a   = _mm512_setr_epi32(0, 3, 0, 3, 0, 3, 6, 7, 0, 3, 0, 3, 0, 3, 6, 7);
+        const __m512i m_t5a    = _mm512_setr_epi32(0x07070707, 0x07070707, 0x07070707, 0x07070707,
+                                                   0x07070707, 0x07070707, 0x03030303, 0x01010101,
+                                                   0x07070707, 0x07070707, 0x07070707, 0x07070707,
+                                                   0x07070707, 0x07070707, 0x03030303, 0x01010101);
+        const __m512i idx_t5b  = _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 0, 0, 4, 5);
+        const __m512i sh_t5b   = _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 4, 5, 0, 0, 0, 0, 0, 0, 4, 5);
+        const __m512i m_t5b    = _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0x04040404, 0x06060606,
+                                                   0, 0, 0, 0, 0, 0, 0x04040404, 0x06060606);
+        const __m512i idx_t5g3 = _mm512_setr_epi32(2, 3, 4, 5, 6, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        const __m512i idx_f4   = _mm512_setr_epi32(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7);
+        const __m512i sh_f4    = _mm512_broadcast_i32x4(_mm_setr_epi32(0, 4, 0, 4));
+        (void) v03;
+        (void) idx_f2;
+        (void) sh_f2;
+        (void) idx_t5a;
+        (void) sh_t5a;
+        (void) m_t5a;
+        (void) idx_t5b;
+        (void) sh_t5b;
+        (void) m_t5b;
+        (void) idx_t5g3;
+        (void) idx_f4;
+        (void) sh_f4;
+
+        for (int grp = 0; grp < 4; ++grp) {
+            const __m512i vx = _mm512_shuffle_epi8(_mm512_permutexvar_epi32(idx[grp], W), shuf_k8);
+            const __m512i a  = _mm512_mullo_epi32(vx, vK0);
+            const __m512i b  = _mm512_mullo_epi32(vx, vK1);
+            const __m512i cv = _mm512_add_epi32(
+                _mm512_add_epi32(_mm512_and_si512(a, v0F), _mm512_and_si512(_mm512_srli_epi32(a, 4), v0F)),
+                _mm512_and_si512(b, v0F));
+
+            if constexpr (Code == 4) {
+                const __m512i f4 = _mm512_broadcast_i32x4(ld128(wf + 16 * grp));
+                const __m512i vf = _mm512_and_si512(_mm512_srlv_epi32(_mm512_permutexvar_epi32(idx_f2, f4), sh_f2), v03);
+                q4[grp]          = _mm512_add_epi32(cv, _mm512_slli_epi32(vf, 2));
+            } else if constexpr (Code == 5) {
+                const __m512i u = (grp < 3)
+                                      ? _mm512_broadcast_i64x4(ld256(wf + 24 * grp))
+                                      : _mm512_permutexvar_epi32(idx_t5g3, _mm512_broadcast_i64x4(ld256(wf + 64)));
+                const __m512i va = _mm512_and_si512(_mm512_srlv_epi32(_mm512_permutexvar_epi32(idx_t5a, u), sh_t5a), m_t5a);
+                const __m512i vb = _mm512_and_si512(_mm512_srlv_epi32(_mm512_permutexvar_epi32(idx_t5b, u), sh_t5b), m_t5b);
+                const __m512i vf = _mm512_or_si512(va, vb);
+                q4[grp]          = _mm512_add_epi32(_mm512_slli_epi32(cv, 2),
+                                                    _mm512_sub_epi32(_mm512_slli_epi32(vf, 3), vf));
+            } else {
+                const __m512i u  = _mm512_broadcast_i64x4(ld256(wf + 32 * grp));
+                const __m512i vf = _mm512_and_si512(_mm512_srlv_epi32(_mm512_permutexvar_epi32(idx_f4, u), sh_f4), v0F);
+                q4[grp]          = _mm512_add_epi32(_mm512_slli_epi32(cv, 2),
+                                                    _mm512_add_epi32(_mm512_slli_epi32(vf, 1), vf));
+            }
+        }
+    }
+}
+
+#if defined(Q4_CPU_CC_AVX512VNNI)
+K_VNNI static __m512i fitq_dpbusd_512(__m512i acc, __m512i u, __m512i a) {
+    return _mm512_dpbusd_epi32(acc, u, a);
+}
+#endif
+
+template <bool Vnni, bool SmallQ>
+static K_INL __m512i fitq_acc_quad_512(__m512i acc, __m512i u, __m512i a, __m512i v80, __m512i ones16) {
+#if defined(Q4_CPU_CC_AVX512VNNI)
+    if constexpr (Vnni) {
+        (void) v80;
+        (void) ones16;
+        return fitq_dpbusd_512(acc, u, a);
+    } else
+#endif
+    if constexpr (SmallQ) {
+        (void) v80;
+        const __m512i p16 = _mm512_maddubs_epi16(u, a);
+        return _mm512_add_epi32(acc, _mm512_madd_epi16(p16, ones16));
+    } else {
+        const __m512i   vs  = _mm512_xor_si512(u, v80);
+        const __mmask64 neg = _mm512_movepi8_mask(vs);
+        const __m512i   vu  = _mm512_abs_epi8(vs);
+        const __m512i   vas = _mm512_mask_sub_epi8(a, neg, _mm512_setzero_si512(), a);
+        const __m512i   p16 = _mm512_maddubs_epi16(vu, vas);
+        return _mm512_add_epi32(acc, _mm512_madd_epi16(p16, ones16));
+    }
+}
+
+static K_INL void fitq_store_quad_512(__m512i acc, int32_t bias, int32_t * out) {
+    acc = _mm512_add_epi32(acc, _mm512_shuffle_epi32(acc, (_MM_PERM_ENUM) 0x4E));
+    acc = _mm512_add_epi32(acc, _mm512_shuffle_epi32(acc, (_MM_PERM_ENUM) 0xB1));
+    alignas(64) int32_t tmp[16];
+    _mm512_store_si512(tmp, acc);
+    out[0] = tmp[0] + bias;
+    out[1] = tmp[4] + bias;
+    out[2] = tmp[8] + bias;
+    out[3] = tmp[12] + bias;
+}
+
+template <int8_t Code, bool Vnni>
+static K_INL void fitq_strip_avx512_1_impl(const uint8_t * strip_data, int64_t K, const int8_t * a_q,
+                                           const int32_t * xsum, int32_t * acc_out) {
+    constexpr int    kW[7]    = {16, 20, 24, 28, 32, 40, 48};
+    constexpr bool   SmallQ   = (!Vnni && (Code == 3 || Code == 4));
+    constexpr bool   add_bias = (!Vnni && !SmallQ);
+    constexpr size_t tstride  = (Code >= 0) ? (size_t) kW[Code >= 0 ? Code : 0] * 4 : 0;
+    const int64_t    tiles_k  = K / 16;
+    const __m512i    v80      = _mm512_set1_epi8((char) 0x80u);
+    const __m512i    ones16   = _mm512_set1_epi16(1);
+
+    __m512i a0 = _mm512_setzero_si512();
+    __m512i a1 = _mm512_setzero_si512();
+    __m512i a2 = _mm512_setzero_si512();
+    __m512i a3 = _mm512_setzero_si512();
+
+    for (int64_t tc = 0; tc < tiles_k; ++tc) {
+        __m512i q4[4];
+        if constexpr (Code < 0) {
+            for (int g = 0; g < 4; ++g) {
+                const __m128i r0 = ld128(strip_data + (size_t) (4 * g + 0) * (size_t) K + (size_t) tc * 16);
+                const __m128i r1 = ld128(strip_data + (size_t) (4 * g + 1) * (size_t) K + (size_t) tc * 16);
+                const __m128i r2 = ld128(strip_data + (size_t) (4 * g + 2) * (size_t) K + (size_t) tc * 16);
+                const __m128i r3 = ld128(strip_data + (size_t) (4 * g + 3) * (size_t) K + (size_t) tc * 16);
+                const __m256i lo = _mm256_inserti128_si256(_mm256_castsi128_si256(r0), r1, 1);
+                const __m256i hi = _mm256_inserti128_si256(_mm256_castsi128_si256(r2), r3, 1);
+                q4[g]            = join(lo, hi);
+            }
+        } else {
+            fitq_decode_tile_avx512<Code>(strip_data + (size_t) tc * tstride, q4);
+        }
+        const __m512i va0 = _mm512_broadcast_i32x4(ld128(a_q + tc * 16));
+        a0 = fitq_acc_quad_512<Vnni, SmallQ>(a0, q4[0], va0, v80, ones16);
+        a1 = fitq_acc_quad_512<Vnni, SmallQ>(a1, q4[1], va0, v80, ones16);
+        a2 = fitq_acc_quad_512<Vnni, SmallQ>(a2, q4[2], va0, v80, ones16);
+        a3 = fitq_acc_quad_512<Vnni, SmallQ>(a3, q4[3], va0, v80, ones16);
+    }
+    const int32_t b0 = add_bias ? 128 * xsum[0] : 0;
+    fitq_store_quad_512(a0, b0, acc_out + 0);
+    fitq_store_quad_512(a1, b0, acc_out + 4);
+    fitq_store_quad_512(a2, b0, acc_out + 8);
+    fitq_store_quad_512(a3, b0, acc_out + 12);
+}
+
+template <int8_t Code, bool Vnni>
+static K_INL void fitq_strip_avx512_n_impl(const uint8_t * strip_data, int64_t K, const int8_t * a_q,
+                                           const int32_t * xsum, int64_t nt, int32_t * acc_out) {
+    constexpr int    kW[7]    = {16, 20, 24, 28, 32, 40, 48};
+    constexpr bool   SmallQ   = (!Vnni && (Code == 3 || Code == 4));
+    constexpr bool   add_bias = (!Vnni && !SmallQ);
+    constexpr size_t tstride  = (Code >= 0) ? (size_t) kW[Code >= 0 ? Code : 0] * 4 : 0;
+    const int64_t    tiles_k  = K / 16;
+    const __m512i    v80      = _mm512_set1_epi8((char) 0x80u);
+    const __m512i    ones16   = _mm512_set1_epi16(1);
+
+    // Decode-once across up to 8 tokens (verify windows): each tile is decoded once for TB=8 tokens.
+    constexpr int64_t TB = 8;
+    for (int64_t t0 = 0; t0 < nt; t0 += TB) {
+        const int64_t tn = (nt - t0) < TB ? (nt - t0) : TB;
+        __m512i       acc[TB][4];
+        for (int64_t t = 0; t < tn; ++t) {
+            for (int g = 0; g < 4; ++g) {
+                acc[t][g] = _mm512_setzero_si512();
+            }
+        }
+        for (int64_t tc = 0; tc < tiles_k; ++tc) {
+            __m512i q4[4];
+            if constexpr (Code < 0) {
+                for (int g = 0; g < 4; ++g) {
+                    const __m128i r0 = ld128(strip_data + (size_t) (4 * g + 0) * (size_t) K + (size_t) tc * 16);
+                    const __m128i r1 = ld128(strip_data + (size_t) (4 * g + 1) * (size_t) K + (size_t) tc * 16);
+                    const __m128i r2 = ld128(strip_data + (size_t) (4 * g + 2) * (size_t) K + (size_t) tc * 16);
+                    const __m128i r3 = ld128(strip_data + (size_t) (4 * g + 3) * (size_t) K + (size_t) tc * 16);
+                    const __m256i lo = _mm256_inserti128_si256(_mm256_castsi128_si256(r0), r1, 1);
+                    const __m256i hi = _mm256_inserti128_si256(_mm256_castsi128_si256(r2), r3, 1);
+                    q4[g]            = join(lo, hi);
+                }
+            } else {
+                fitq_decode_tile_avx512<Code>(strip_data + (size_t) tc * tstride, q4);
+            }
+            for (int64_t t = 0; t < tn; ++t) {
+                const __m512i va = _mm512_broadcast_i32x4(ld128(a_q + (t0 + t) * K + tc * 16));
+                for (int g = 0; g < 4; ++g) {
+                    acc[t][g] = fitq_acc_quad_512<Vnni, SmallQ>(acc[t][g], q4[g], va, v80, ones16);
+                }
+            }
+        }
+        for (int64_t t = 0; t < tn; ++t) {
+            const int32_t bt = add_bias ? 128 * xsum[t0 + t] : 0;
+            for (int g = 0; g < 4; ++g) {
+                fitq_store_quad_512(acc[t][g], bt, acc_out + (t0 + t) * 16 + 4 * g);
+            }
+        }
+    }
+}
+
+template <int8_t Code>
+static K_NOINL void fitq_strip_avx512_1(const uint8_t * strip_data, int64_t K, const int8_t * a_q,
+                                        const int32_t * xsum, int32_t * acc_out) {
+    fitq_strip_avx512_1_impl<Code, false>(strip_data, K, a_q, xsum, acc_out);
+}
+
+template <int8_t Code>
+static K_NOINL void fitq_strip_avx512_n(const uint8_t * strip_data, int64_t K, const int8_t * a_q,
+                                        const int32_t * xsum, int64_t nt, int32_t * acc_out) {
+    fitq_strip_avx512_n_impl<Code, false>(strip_data, K, a_q, xsum, nt, acc_out);
+}
+
+static void fitq_strip_avx512(int8_t code, const uint8_t * strip_data, int64_t K, const int8_t * a_q,
+                              const int32_t * xsum, int64_t nt, int32_t * acc_out) {
+    if (nt == 1) {
+        switch (code) {
+            case -1: fitq_strip_avx512_1<-1>(strip_data, K, a_q, xsum, acc_out); return;
+            case 0:  fitq_strip_avx512_1<0>(strip_data, K, a_q, xsum, acc_out); return;
+            case 1:  fitq_strip_avx512_1<1>(strip_data, K, a_q, xsum, acc_out); return;
+            case 2:  fitq_strip_avx512_1<2>(strip_data, K, a_q, xsum, acc_out); return;
+            case 3:  fitq_strip_avx512_1<3>(strip_data, K, a_q, xsum, acc_out); return;
+            case 4:  fitq_strip_avx512_1<4>(strip_data, K, a_q, xsum, acc_out); return;
+            case 5:  fitq_strip_avx512_1<5>(strip_data, K, a_q, xsum, acc_out); return;
+            default: fitq_strip_avx512_1<6>(strip_data, K, a_q, xsum, acc_out); return;
+        }
+    }
+    switch (code) {
+        case -1: fitq_strip_avx512_n<-1>(strip_data, K, a_q, xsum, nt, acc_out); return;
+        case 0:  fitq_strip_avx512_n<0>(strip_data, K, a_q, xsum, nt, acc_out); return;
+        case 1:  fitq_strip_avx512_n<1>(strip_data, K, a_q, xsum, nt, acc_out); return;
+        case 2:  fitq_strip_avx512_n<2>(strip_data, K, a_q, xsum, nt, acc_out); return;
+        case 3:  fitq_strip_avx512_n<3>(strip_data, K, a_q, xsum, nt, acc_out); return;
+        case 4:  fitq_strip_avx512_n<4>(strip_data, K, a_q, xsum, nt, acc_out); return;
+        case 5:  fitq_strip_avx512_n<5>(strip_data, K, a_q, xsum, nt, acc_out); return;
+        default: fitq_strip_avx512_n<6>(strip_data, K, a_q, xsum, nt, acc_out); return;
+    }
+}
+
+#if defined(Q4_CPU_CC_AVX512VNNI)
+template <int8_t Code>
+K_VNNI_ENTRY static void fitq_strip_avx512vnni_1(const uint8_t * strip_data, int64_t K, const int8_t * a_q,
+                                                 const int32_t * xsum, int32_t * acc_out) {
+    fitq_strip_avx512_1_impl<Code, true>(strip_data, K, a_q, xsum, acc_out);
+}
+
+template <int8_t Code>
+K_VNNI_ENTRY static void fitq_strip_avx512vnni_n(const uint8_t * strip_data, int64_t K, const int8_t * a_q,
+                                                 const int32_t * xsum, int64_t nt, int32_t * acc_out) {
+    fitq_strip_avx512_n_impl<Code, true>(strip_data, K, a_q, xsum, nt, acc_out);
+}
+
+static void fitq_strip_avx512vnni(int8_t code, const uint8_t * strip_data, int64_t K, const int8_t * a_q,
+                                  const int32_t * xsum, int64_t nt, int32_t * acc_out) {
+    if (nt == 1) {
+        switch (code) {
+            case -1: fitq_strip_avx512vnni_1<-1>(strip_data, K, a_q, xsum, acc_out); return;
+            case 0:  fitq_strip_avx512vnni_1<0>(strip_data, K, a_q, xsum, acc_out); return;
+            case 1:  fitq_strip_avx512vnni_1<1>(strip_data, K, a_q, xsum, acc_out); return;
+            case 2:  fitq_strip_avx512vnni_1<2>(strip_data, K, a_q, xsum, acc_out); return;
+            case 3:  fitq_strip_avx512vnni_1<3>(strip_data, K, a_q, xsum, acc_out); return;
+            case 4:  fitq_strip_avx512vnni_1<4>(strip_data, K, a_q, xsum, acc_out); return;
+            case 5:  fitq_strip_avx512vnni_1<5>(strip_data, K, a_q, xsum, acc_out); return;
+            default: fitq_strip_avx512vnni_1<6>(strip_data, K, a_q, xsum, acc_out); return;
+        }
+    }
+    switch (code) {
+        case -1: fitq_strip_avx512vnni_n<-1>(strip_data, K, a_q, xsum, nt, acc_out); return;
+        case 0:  fitq_strip_avx512vnni_n<0>(strip_data, K, a_q, xsum, nt, acc_out); return;
+        case 1:  fitq_strip_avx512vnni_n<1>(strip_data, K, a_q, xsum, nt, acc_out); return;
+        case 2:  fitq_strip_avx512vnni_n<2>(strip_data, K, a_q, xsum, nt, acc_out); return;
+        case 3:  fitq_strip_avx512vnni_n<3>(strip_data, K, a_q, xsum, nt, acc_out); return;
+        case 4:  fitq_strip_avx512vnni_n<4>(strip_data, K, a_q, xsum, nt, acc_out); return;
+        case 5:  fitq_strip_avx512vnni_n<5>(strip_data, K, a_q, xsum, nt, acc_out); return;
+        default: fitq_strip_avx512vnni_n<6>(strip_data, K, a_q, xsum, nt, acc_out); return;
+    }
+}
+#endif
+
 }  // namespace
 
 #endif  // Q4_CPU_AVX512_KERNELS
@@ -597,10 +1009,12 @@ void register_avx512(kernel_table & t, const cpu_features & f, char * extras, si
     t.type[wt::IQ2_XXS] = {zmv256<z_iq2_xxs>, zgemm256<z_iq2_xxs>};
     t.type[wt::IQ2_XS]  = {zmv256<z_iq2_xs>, zgemm256<z_iq2_xs>};
     t.type[wt::IQ1_S]   = {zmv256<z_iq1_s>, zgemm256<z_iq1_s>};
+    t.fitq_strip        = fitq_strip_avx512;
 #if defined(Q4_CPU_CC_AVX512VNNI)
     if (f.avx512vnni) {
         t.type[wt::Q8_0]   = {zdot32v_q8_0, zgemm32v_q8_0};
         t.type[wt::IQ4_NL] = {zdot32v_iq4_nl, zgemm32v_iq4_nl};
+        t.fitq_strip       = fitq_strip_avx512vnni;
         if (extras != nullptr && extras_size > 4) {
             std::memcpy(extras, "vnni", 5);
         }

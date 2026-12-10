@@ -28,6 +28,7 @@
 #define cudaDevAttrComputeCapabilityMinor hipDeviceAttributeComputeCapabilityMinor
 #define cudaDevAttrCanUseHostPointerForRegisteredMem hipDeviceAttributeCanUseHostPointerForRegisteredMem
 #define cudaDevAttrIntegrated hipDeviceAttributeIntegrated
+#define cudaDevAttrCooperativeLaunch hipDeviceAttributeCooperativeLaunch
 #define cudaDeviceGetAttribute hipDeviceGetAttribute
 #define cudaDeviceGetPCIBusId hipDeviceGetPCIBusId
 #define cudaDeviceGetStreamPriorityRange hipDeviceGetStreamPriorityRange
@@ -98,6 +99,7 @@ inline hipError_t cudaHostAlloc(T** p, size_t bytes, unsigned int flags) {
 #define cudaHostRegisterPortable hipHostRegisterPortable
 #define cudaHostUnregister hipHostUnregister
 #define cudaLaunchHostFunc hipLaunchHostFunc
+#define cudaLaunchCooperativeKernel hipLaunchCooperativeKernel
 #define cudaMalloc hipMalloc
 #define cudaMallocHost(...) (::maya::hip_compat::malloc_host(__VA_ARGS__))
 #define cudaMemGetInfo hipMemGetInfo

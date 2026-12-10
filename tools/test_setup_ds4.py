@@ -64,7 +64,10 @@ class Family(unittest.TestCase):
         self.assertEqual(maya.choose_family(args(model_dir="/x"), {}), "deepseek")
         self.assertEqual(maya.choose_family(args(gguf_dir="/x"), {}), "glm")
         self.assertEqual(maya.choose_family(args(draft="dflash2"), {}), "glm")
-        self.assertEqual(maya.choose_family(args(backend="hip"), {}), "glm")   # (asked: the default, GLM)
+        with patch.object(maya, "qwen4_fitq_runs_here", return_value=True):
+            self.assertEqual(maya.choose_family(args(backend="hip"), {}), "qwen4moe")   # (FITQ live: recommended first)
+        with patch.object(maya, "qwen4_fitq_runs_here", return_value=False):
+            self.assertEqual(maya.choose_family(args(backend="hip"), {}), "glm")        # (FITQ does not fit: GLM)
 
     def test_default_is_the_model_before(self):
         ds4 = {"exe": "/m/build/maya-ds4", "args": ["--pack", "/m/maya-ds4", "--max-context", "65536"]}
@@ -72,7 +75,10 @@ class Family(unittest.TestCase):
         with patch.object(maya.S, "gpus", return_value=[]), patch.object(maya, "say", lambda *a: None):
             self.assertEqual(maya.choose_family(args(), ds4), "deepseek")
             self.assertEqual(maya.choose_family(args(), glm), "glm")
-            self.assertEqual(maya.choose_family(args(), {}), "glm")
+            with patch.object(maya, "qwen4_fitq_runs_here", return_value=True):
+                self.assertEqual(maya.choose_family(args(), {}), "qwen4moe")
+            with patch.object(maya, "qwen4_fitq_runs_here", return_value=False):
+                self.assertEqual(maya.choose_family(args(), {}), "glm")
         self.assertEqual(maya.config_family(ds4), "deepseek")
         self.assertEqual(maya.config_family(glm), "glm")
         self.assertEqual(maya.config_family({"installer": {"family": "deepseek"}}), "deepseek")

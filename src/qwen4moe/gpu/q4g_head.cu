@@ -117,3 +117,112 @@ void q4g_head_check() {
     q4g_check_kernel(&q4k_draft_pick_p2_entry<q4g_draft_pick_p2_nt, q4g_draft_pick_p1_nb>, q4g_draft_pick_p2_nt,
                      "q4k_draft_pick_p2");
 }
+
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+namespace {
+
+struct q4_hip_am_slot {
+    float    v;
+    int32_t  i;
+    uint32_t bad;
+    uint32_t pad;
+};
+
+constexpr int q4g_hip_am_nb = 64;
+constexpr int q4g_hip_am_nt = 256;
+
+__global__ void Q4_LAUNCH_BOUNDS(q4g_hip_am_nt)
+    q4g_hip_argmax_p1(const float * __restrict__ logits, int32_t n_vocab, q4_hip_am_slot * __restrict__ scratch) {
+    const int32_t row = (int32_t) blockIdx.y;
+    const int32_t blk = (int32_t) blockIdx.x;
+    const int32_t tid = (int32_t) threadIdx.x;
+    const float * r   = logits + (int64_t) row * (int64_t) n_vocab;
+
+    float    bv  = 0.0f;
+    int32_t  bi  = -1;
+    uint32_t bad = 0u;
+    const int32_t stride = q4g_hip_am_nb * q4g_hip_am_nt;
+    for (int32_t j = blk * q4g_hip_am_nt + tid; j < n_vocab; j += stride) {
+        const float    v    = r[j];
+        const uint32_t bits = __float_as_uint(v);
+        if ((bits & 0x7f800000u) == 0x7f800000u) {
+            bad = 1u;
+        } else if (bi < 0 || v > bv || (v == bv && j < bi)) {
+            bv = v;
+            bi = j;
+        }
+    }
+
+    __shared__ float    sv[q4g_hip_am_nt];
+    __shared__ int32_t  si[q4g_hip_am_nt];
+    __shared__ uint32_t sb[q4g_hip_am_nt];
+    sv[tid] = bv;
+    si[tid] = bi;
+    sb[tid] = bad;
+    __syncthreads();
+
+    for (int off = q4g_hip_am_nt >> 1; off > 0; off >>= 1) {
+        if (tid < off) {
+            const float    ov = sv[tid + off];
+            const int32_t  oi = si[tid + off];
+            const uint32_t ob = sb[tid + off];
+            sb[tid] |= ob;
+            if (oi >= 0 && (si[tid] < 0 || ov > sv[tid] || (ov == sv[tid] && oi < si[tid]))) {
+                sv[tid] = ov;
+                si[tid] = oi;
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        scratch[(size_t) row * (size_t) q4g_hip_am_nb + (size_t) blk] = q4_hip_am_slot{sv[0], si[0], sb[0], 0u};
+    }
+}
+
+__global__ void Q4_LAUNCH_BOUNDS(q4g_hip_am_nb)
+    q4g_hip_argmax_p2(const q4_hip_am_slot * __restrict__ scratch, int32_t * __restrict__ out_dev) {
+    const int32_t row = (int32_t) blockIdx.x;
+    const int32_t tid = (int32_t) threadIdx.x;
+    const q4_hip_am_slot sl = scratch[(size_t) row * (size_t) q4g_hip_am_nb + (size_t) tid];
+
+    __shared__ float    sv[q4g_hip_am_nb];
+    __shared__ int32_t  si[q4g_hip_am_nb];
+    __shared__ uint32_t sb[q4g_hip_am_nb];
+    sv[tid] = sl.v;
+    si[tid] = sl.i;
+    sb[tid] = sl.bad;
+    __syncthreads();
+
+    for (int off = q4g_hip_am_nb >> 1; off > 0; off >>= 1) {
+        if (tid < off) {
+            const float    ov = sv[tid + off];
+            const int32_t  oi = si[tid + off];
+            const uint32_t ob = sb[tid + off];
+            sb[tid] |= ob;
+            if (oi >= 0 && (si[tid] < 0 || ov > sv[tid] || (ov == sv[tid] && oi < si[tid]))) {
+                sv[tid] = ov;
+                si[tid] = oi;
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        out_dev[row] = (sb[0] != 0u) ? -1 : si[0];
+    }
+}
+
+}  // namespace
+
+void q4g_hip_argmax_rows(q4g_stream_t s, const float * logits, int32_t n_rows, int32_t n_vocab, void * scratch,
+                         int32_t * out_dev) {
+    if (n_rows <= 0 || n_vocab <= 0 || logits == nullptr || scratch == nullptr || out_dev == nullptr) {
+        return;
+    }
+    auto * sc = static_cast<q4_hip_am_slot *>(scratch);
+    Q4_LAUNCH(q4g_hip_argmax_p1, dim3((unsigned) q4g_hip_am_nb, (unsigned) n_rows, 1u),
+              dim3((unsigned) q4g_hip_am_nt), 0, s, logits, n_vocab, sc);
+    Q4G_CHECK(Q4G(GetLastError)());
+    Q4_LAUNCH(q4g_hip_argmax_p2, dim3((unsigned) n_rows, 1u, 1u), dim3((unsigned) q4g_hip_am_nb), 0, s, sc, out_dev);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+#endif

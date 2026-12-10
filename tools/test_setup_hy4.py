@@ -387,12 +387,15 @@ class Picker(unittest.TestCase):
         return got
 
     def test_not_listed_until_published(self):
-        got = self.rows()
+        with patch.object(maya, "qwen4_fitq_runs_here", return_value=True):
+            got = self.rows()
         self.assertNotIn("Hy4-Flash", got["rows"])
-        self.assertEqual(got["rows"][-5:], ["Qwen-3.8-Flash-Next", "Qwen4-35B-A3B", "Ling-3.2-air", "Inkling 2 Small",
-                                            "Inkling 2 Mini"])   # (as before, Qwen4-35B-A3B's row after Qwen-3.8's;
-        #  Inkling-2-Mini's preview the last row)
-        self.assertEqual(got["family"], "glm")
+        self.assertEqual(got["rows"][0], "Qwen4-35B-A3B")            # (FITQ live: Qwen4 first and recommended)
+        self.assertEqual(got["rows"][-4:], ["Qwen-3.8-Flash-Next", "Ling-3.2-air", "Inkling 2 Small",
+                                            "Inkling 2 Mini"])       # (Inkling-2-Mini's preview the last row)
+        self.assertEqual(got["family"], "qwen4moe")
+        with patch.object(maya, "qwen4_fitq_runs_here", return_value=False):
+            self.assertEqual(self.rows()["family"], "glm")
 
     def test_listed_once_published(self):
         got = self.rows(man=manifest())
@@ -902,6 +905,7 @@ class Fit(unittest.TestCase):
             for p in quiet:
                 st.enter_context(p)
             st.enter_context(patch.object(maya, "gpu_used_mib", return_value={0: 400}))
+            st.enter_context(patch.object(maya, "mem_gb", return_value=(16.0, 12.0)))
             f = maya.hy4_fit_step(args(), {"gpus": [card(8)]}, "maya-xs")
             self.assertEqual((f["layout"], f["context"]), ("8gb", 32768))
             self.assertTrue(any("8gb layout" in s and "chunks of 256" in s for s in said))
@@ -922,6 +926,12 @@ class Fit(unittest.TestCase):
                 maya.hy4_fit_step(args(), {"gpus": [card(6)]}, "maya-xs")
             with self.assertRaisesRegex(Failed, "--context 32768"):
                 maya.hy4_fit_step(args(context=131072), {"gpus": [card(8)]}, "maya-xs")
+            with patch.object(maya, "mem_gb", return_value=(192.0, 180.0)):
+                del said[:]
+                maya.hy4_fit_step(args(), {"gpus": [card(8)]}, "maya-xs")
+                self.assertEqual(len([s for s in said if "a context above 512K needs more VRAM than this card has free" in s]), 1)
+                with self.assertRaisesRegex(Failed, "--context 524288"):
+                    maya.hy4_fit_step(args(context=1048576), {"gpus": [card(8)]}, "maya-xs")
             with with_manifest(manifest()), self.assertRaisesRegex(Failed, "not available yet"):
                 maya.hy4_fit_step(args(), {"gpus": [card(24)]}, "maya-s")
 
@@ -930,7 +940,8 @@ class Fit(unittest.TestCase):
         that runs there with its exact command (none where no smaller one fits, or for the smallest)."""
         with patch.object(maya, "fail", fail), patch.object(maya, "ok", lambda *a: None), \
                 patch.object(maya, "warn", lambda *a: None), patch.object(maya, "say", lambda *a: None), \
-                patch.object(maya, "gpu_used_mib", return_value={0: 400}):
+                patch.object(maya, "gpu_used_mib", return_value={0: 400}), \
+                patch.object(maya, "mem_gb", return_value=(16.0, 12.0)):
             with self.assertRaises(Failed) as e:
                 maya.hy4_fit_step(args(), {"gpus": [card(8)]}, "maya-s")
             said = str(e.exception)
@@ -966,7 +977,7 @@ class Fit(unittest.TestCase):
         with contextlib.ExitStack() as st, tempfile.TemporaryDirectory() as tmp:
             for p in (patch.object(maya, "fail", fail), patch.object(maya, "ok", note), patch.object(maya, "warn", note),
                       patch.object(maya, "say", note), patch.object(maya, "gpu_used_mib", return_value={0: 400}),
-                      with_manifest(man)):
+                      patch.object(maya, "mem_gb", return_value=(16.0, 12.0)), with_manifest(man)):
                 st.enter_context(p)
             st.callback(maya._HY4_HUB.clear)
             small, large = {"gpus": [card(8)]}, {"gpus": [card(24)]}
@@ -993,7 +1004,8 @@ class Fit(unittest.TestCase):
                 self.assertEqual(maya.file_url(m, NGRAM), "https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF/"
                                                           f"resolve/abc/Maya-XS/{NGRAM}")
         with with_manifest(MANIFEST), hub(False), patch.object(maya, "fail", fail), patch.object(maya, "ok", note), \
-                patch.object(maya, "gpu_used_mib", return_value={0: 400}):
+                patch.object(maya, "gpu_used_mib", return_value={0: 400}), \
+                patch.object(maya, "mem_gb", return_value=(16.0, 12.0)):
             n = len(asked)                                            # (nothing uploaded at all: --model-dir's way)
             self.assertEqual(maya.hy4_fit_step(args(), {"gpus": [card(8)]}, "maya-xs")["layout"], "8gb")
             self.assertEqual(len(asked), n)
@@ -1509,6 +1521,8 @@ MMPROJ = "mmproj-Hy4-flash-bf16.gguf"
 
 MTP_HUB = "mtp/Hy4-Flash-mtp-BF16.gguf_file"
 MTP_FILE = "Hy4-Flash-mtp-BF16.gguf"
+MTP_Q3K_HUB = "mtp/Hy4-Flash-mtp-Q3_K.gguf_file"
+MTP_Q3K_FILE = "Hy4-Flash-mtp-Q3_K.gguf"
 DFLY_FILE = "Hy4-Flash-Maya-XS-drafter.dfly2"
 
 
@@ -1527,24 +1541,65 @@ class Drafts(unittest.TestCase):
     after it, without), the pack's command and the config."""
 
     def test_the_table(self):
+        self.assertEqual(TABLE["mtp_q3k"], {MTP_Q3K_HUB: [1686941344, "62b1212ba2773fe4246c0a577f1ea1372751f2ec6af99be43b41376d1d26218d"]})
         self.assertEqual(TABLE["mtp"], {MTP_HUB: [7486183072, "a49e5ae439de9a51c680b9110563106743e8d579d91e4d4cb514a"
                                                                 "527fa908908"]})
         e = maya.hy4_mtp_entry()
         self.assertEqual((e["name"], e["folder"], e["hub_names"], e["repo"]),
-                         (MTP_FILE, "mtp", {MTP_FILE: "Hy4-Flash-mtp-BF16.gguf_file"}, TABLE["repo"]))
-        self.assertEqual(e["published"], bool(TABLE.get("mtp_revision")))
-        if TABLE.get("mtp_revision"):
-            self.assertRegex(TABLE["mtp_revision"], r"^[0-9a-f]{40}$")
-            self.assertEqual(maya.file_url(e, MTP_FILE),
-                             f"https://huggingface.co/{TABLE['repo']}/resolve/{TABLE['mtp_revision']}/{MTP_HUB}")
-        with with_manifest({k: v for k, v in TABLE.items() if k != "mtp"}):
+                         (MTP_Q3K_FILE, "mtp", {MTP_Q3K_FILE: "Hy4-Flash-mtp-Q3_K.gguf_file"}, TABLE["repo"]))
+        self.assertTrue(e["published"])
+        self.assertRegex(TABLE["mtp_q3k_revision"], r"^[0-9a-f]{40}$")
+        self.assertEqual(maya.file_url(e, MTP_Q3K_FILE),
+                         f"https://huggingface.co/{TABLE['repo']}/resolve/{TABLE['mtp_q3k_revision']}/{MTP_Q3K_HUB}")
+        # BF16 stays available as the alternative entry in download.json
+        entries = maya.hy4_mtp_entries()
+        self.assertEqual([x["name"] for x in entries], [MTP_Q3K_FILE, MTP_FILE])
+        bf16 = entries[1]
+        self.assertTrue(bf16["published"])
+        self.assertRegex(TABLE["mtp_revision"], r"^[0-9a-f]{40}$")
+        self.assertEqual(maya.file_url(bf16, MTP_FILE),
+                         f"https://huggingface.co/{TABLE['repo']}/resolve/{TABLE['mtp_revision']}/{MTP_HUB}")
+        with with_manifest({k: v for k, v in TABLE.items() if k not in ("mtp", "mtp_q3k")}):
             self.assertIsNone(maya.hy4_mtp_entry())
             self.assertEqual(maya.hy4_mtp_gib(), 0.0)
 
+    def test_q3k_entry_behind_presence(self):
+        self.assertEqual(TABLE["mtp_q3k"], {MTP_Q3K_HUB: [1686941344, "62b1212ba2773fe4246c0a577f1ea1372751f2ec6af99be43b41376d1d26218d"]})
+        # Before mtp_q3k_revision is set: default entry stays published BF16
+        man = dict(TABLE, mtp_q3k_revision="")
+        with with_manifest(man):
+            e = maya.hy4_mtp_entry()
+            self.assertEqual(e["name"], MTP_FILE)
+            self.assertAlmostEqual(maya.hy4_mtp_gib(), (7486183072 * 0.56 + 1024 * 3072 * 20) / 2**30, places=6)
+            # When a local Q3_K copy is present on disk, hy4_mtp_entry(d=...) selects it with 1.0x VRAM scale
+            d = Path(self.tmp.name) / "local_q3k"
+            d.mkdir()
+            blob = b"q" * 512
+            man_small = dict(man, mtp_q3k={MTP_Q3K_HUB: [len(blob), hashlib.sha256(blob).hexdigest()]})
+            (d / MTP_Q3K_FILE).write_bytes(blob)
+            with with_manifest(man_small):
+                el = maya.hy4_mtp_entry(d=d)
+                self.assertEqual(el["name"], MTP_Q3K_FILE)
+                self.assertEqual(el["vram_scale"], 1.0)
+                self.assertFalse(el["published"])
+        # Once mtp_q3k_revision is set: Q3_K becomes the default entry and VRAM plan uses 1.0x (~1.63 GiB)
+        rev = "a" * 40
+        with with_manifest(dict(TABLE, mtp_q3k_revision=rev)):
+            eq = maya.hy4_mtp_entry()
+            self.assertEqual((eq["name"], eq["folder"], eq["hub_names"], eq["published"]),
+                             (MTP_Q3K_FILE, "mtp", {MTP_Q3K_FILE: "Hy4-Flash-mtp-Q3_K.gguf_file"}, True))
+            self.assertEqual(maya.file_url(eq, MTP_Q3K_FILE),
+                             f"https://huggingface.co/{TABLE['repo']}/resolve/{rev}/{MTP_Q3K_HUB}")
+            self.assertAlmostEqual(maya.hy4_mtp_gib(), (1686941344 * 1.0 + 1024 * 3072 * 20) / 2**30, places=6)
+            self.assertTrue(1.6 < maya.hy4_mtp_gib() < 1.7)
+
     def test_vram(self):
-        # the engine's own count: the BF16 block rounded to Q8_0 (0.56 of its bytes) and a prompt chunk of rows
-        self.assertAlmostEqual(maya.hy4_mtp_gib(), (7486183072 * 0.56 + 1024 * 3072 * 20) / 2**30, places=6)
-        self.assertTrue(3.9 < maya.hy4_mtp_gib() < 4.0)
+        # the default Q3_K block loads at 1.0x its bytes plus a prompt chunk of rows (~1.63 GiB); BF16 stays 0.56x (~3.96 GiB)
+        self.assertAlmostEqual(maya.hy4_mtp_gib(), (1686941344 * 1.0 + 1024 * 3072 * 20) / 2**30, places=6)
+        self.assertTrue(1.6 < maya.hy4_mtp_gib() < 1.7)
+        bf16 = maya.hy4_mtp_entries()[1]
+        self.assertAlmostEqual(maya.hy4_mtp_entry_gib(bf16), (7486183072 * 0.56 + 1024 * 3072 * 20) / 2**30, places=6)
+        self.assertTrue(3.9 < maya.hy4_mtp_entry_gib(bf16) < 4.0)
         base = maya.hy4_config_need_gib("maya-xs", "standard", 32768)
         self.assertAlmostEqual(maya.hy4_config_need_gib("maya-xs", "standard", 32768, mtp=True),
                                base + maya.hy4_mtp_gib(), places=6)
@@ -1576,6 +1631,8 @@ class Drafts(unittest.TestCase):
             self.assertIsNone(maya.hy4_pack_mtp_file(pack))
             (pack / "tensors.txt").write_text("file 0 a.gguf\nfile 1 b.gguf\nfile 2 %s\nt x F32 0 0 4 1\n" % MTP_FILE)
             self.assertEqual(maya.hy4_pack_mtp_file(pack), MTP_FILE)
+            (pack / "tensors.txt").write_text("file 0 a.gguf\nfile 1 b.gguf\nfile 2 %s\nt x F32 0 0 4 1\n" % MTP_Q3K_FILE)
+            self.assertEqual(maya.hy4_pack_mtp_file(pack), MTP_Q3K_FILE)
 
     def set_up(self, gib, block=True, published=False, prev=None, downloads=None, dfly=False, gpus=1, dfly_gib=None,
                small=False, used=300, choose=None, revision="", room=None, **kw):
@@ -1586,6 +1643,8 @@ class Drafts(unittest.TestCase):
         Windows, with CUDA's readings of each card (cuda_room_bytes' free, free with two contexts, total)."""
         man, body = stand_ins(dict(MANIFEST, revision=revision))
         blob = b"m" * 777
+        man["mtp_q3k"] = {MTP_Q3K_HUB: [len(blob), hashlib.sha256(blob).hexdigest()]}
+        man["mtp_q3k_revision"] = "d" * 40 if published else ""
         man["mtp"] = {MTP_HUB: [len(blob), hashlib.sha256(blob).hexdigest()]}
         man["mtp_revision"] = "d" * 40 if published else ""
         xs = man["quants"]["Hy4-Flash-Maya-XS"]
@@ -1599,7 +1658,7 @@ class Drafts(unittest.TestCase):
             (d / TRUNK).write_bytes(body[list(xs["files"])[0]])
         (d / NGRAM).write_bytes(body[list(man["ngram"])[0]])
         if block:
-            (d / MTP_FILE).write_bytes(blob)
+            (d / MTP_Q3K_FILE).write_bytes(blob)
         if dfly:
             dblob = b"f" * 555
             xs["drafter"] = {"Maya-XS/" + DFLY_FILE: [len(dblob), hashlib.sha256(dblob).hexdigest()]}
@@ -1659,7 +1718,7 @@ class Drafts(unittest.TestCase):
 
     def test_on_where_the_block_fits(self):
         c, text, cmd = self.set_up(32)
-        self.assertEqual(cmd[cmd.index("--mtp") + 1], MTP_FILE)
+        self.assertEqual(cmd[cmd.index("--mtp") + 1], MTP_Q3K_FILE)
         # (the block or no drafting: the engine measures which decodes faster at its first start on the PC)
         self.assertEqual(draft_flag(c), "auto")
         self.assertNotIn("--mtp", c["args"])
@@ -1673,7 +1732,7 @@ class Drafts(unittest.TestCase):
         # --drafting off: the block stays in the pack (the Models page's switch), no --mtp; a setup again keeps the
         # choice; --drafting on drafts again
         c, text, cmd = self.set_up(32, prev=c, drafting="off")
-        self.assertEqual(cmd[cmd.index("--mtp") + 1], MTP_FILE) if cmd else None
+        self.assertEqual(cmd[cmd.index("--mtp") + 1], MTP_Q3K_FILE) if cmd else None
         self.assertNotIn("--mtp", c["args"])
         self.assertEqual((c["installer"]["drafting"], c["installer"]["draft_block"]), ("off", True))
         self.assertIn("drafting: off (--drafting on", text)
@@ -1752,7 +1811,7 @@ class Drafts(unittest.TestCase):
         # once at its first start on the PC (each with its own plan) - nothing for the setup's speed calibration; a
         # config from before (--mtp / --dfly2 by the size's rule) keeps the old A/B; --no-speed-calibration: recorded
         c, text, cmd = self.set_up(32, dfly=True)
-        self.assertEqual((cmd[cmd.index("--mtp") + 1], cmd[cmd.index("--drafter") + 1]), (MTP_FILE, DFLY_FILE))
+        self.assertEqual((cmd[cmd.index("--mtp") + 1], cmd[cmd.index("--drafter") + 1]), (MTP_Q3K_FILE, DFLY_FILE))
         rule = maya.HY4_DRAFT_RULE["maya-xs"]
         self.assertEqual(draft_flag(c), "auto")
         self.assertNotIn("--mtp", c["args"])
@@ -1786,7 +1845,7 @@ class Drafts(unittest.TestCase):
         self.assertNotIn("--mtp", c["args"])
         self.assertFalse(maya.needs_speed_calibration(c))
         c, _, cmd = self.set_up(32, dfly=True, drafting="mtp")
-        self.assertEqual((cmd[cmd.index("--mtp") + 1], cmd[cmd.index("--drafter") + 1]), (MTP_FILE, "none"))
+        self.assertEqual((cmd[cmd.index("--mtp") + 1], cmd[cmd.index("--drafter") + 1]), (MTP_Q3K_FILE, "none"))
         self.assertIn("--mtp", c["args"])
         self.assertEqual(c["installer"]["draft_choice"], "mtp")
         self.assertFalse(maya.needs_speed_calibration(c))
@@ -1873,31 +1932,44 @@ class Drafts(unittest.TestCase):
         got = []
         c, text, cmd = self.set_up(32, block=False, published=True, downloads=got)
         self.assertEqual(len(got), 1)
-        self.assertEqual(got[0][1], [MTP_FILE])
-        self.assertEqual(got[0][2], f"https://huggingface.co/{TABLE['repo']}/resolve/{'d' * 40}/{MTP_HUB}")
+        self.assertEqual(got[0][1], [MTP_Q3K_FILE])
+        self.assertEqual(got[0][2], f"https://huggingface.co/{TABLE['repo']}/resolve/{'d' * 40}/{MTP_Q3K_HUB}")
         self.assertIn("one file for every size", got[0][0])
-        self.assertEqual(cmd[cmd.index("--mtp") + 1], MTP_FILE)
+        self.assertEqual(cmd[cmd.index("--mtp") + 1], MTP_Q3K_FILE)
         self.assertEqual(draft_flag(c), "auto")
 
     def test_linked_from_another_size(self):
         man, _ = stand_ins()
         blob = b"m" * 777
-        man["mtp"] = {MTP_HUB: [len(blob), hashlib.sha256(blob).hexdigest()]}
+        man["mtp_q3k"] = {MTP_Q3K_HUB: [len(blob), hashlib.sha256(blob).hexdigest()]}
+        man["mtp_q3k_revision"] = "e" * 40
+        bf_blob = b"b" * 888
+        man["mtp"] = {MTP_HUB: [len(bf_blob), hashlib.sha256(bf_blob).hexdigest()]}
         models = Path(self.tmp.name) / "models"
         (models / "Hy4-Flash-Maya-XS").mkdir(parents=True)
-        (models / "Hy4-Flash-Maya-XS" / MTP_FILE).write_bytes(blob)
+        (models / "Hy4-Flash-Maya-XS" / MTP_Q3K_FILE).write_bytes(blob)
         d = models / "Hy4-Flash-Maya-L"
         d.mkdir()
         with with_manifest(man), patch.object(maya, "fail", fail), patch.object(maya, "ok", lambda *a: None), \
                 patch.object(maya, "say", lambda *a: None), patch.object(maya, "configs", return_value=[]), \
                 patch.object(maya, "offer_download", side_effect=AssertionError("no download")):
             f = maya.hy4_mtp_step(args(), d, "maya-l", models)
-            self.assertEqual(f, d / MTP_FILE)
+            self.assertEqual(f, d / MTP_Q3K_FILE)
             self.assertEqual(f.read_bytes(), blob)
             self.assertIsNone(maya.hy4_mtp_step(args(), d, maya.HY4_Q4, models))   # (Tencent's own set: its block inside)
-            (d / MTP_FILE).write_bytes(b"x" * 777)                                 # (damaged: the size is right)
+            (d / MTP_Q3K_FILE).write_bytes(b"x" * 777)                             # (damaged: the size is right)
             with self.assertRaises(Failed):
                 maya.hy4_mtp_step(args(), d, "maya-l", models)
+        # BF16 alternative: if Q3_K is absent and download is skipped, an existing BF16 file on disk is still accepted
+        d_bf = models / "Hy4-Flash-Maya-M"
+        d_bf.mkdir()
+        (d_bf / MTP_FILE).write_bytes(bf_blob)
+        with with_manifest(man), patch.object(maya, "fail", fail), patch.object(maya, "ok", lambda *a: None), \
+                patch.object(maya, "say", lambda *a: None), patch.object(maya, "configs", return_value=[]), \
+                patch.object(maya, "offer_download", lambda *a, **k: False):
+            f_bf = maya.hy4_mtp_step(args(), d_bf, "maya-m", None)
+            self.assertEqual(f_bf, d_bf / MTP_FILE)
+            self.assertEqual(f_bf.read_bytes(), bf_blob)
 
 
 class FastDrafting(unittest.TestCase):

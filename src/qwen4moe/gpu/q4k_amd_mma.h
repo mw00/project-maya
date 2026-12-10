@@ -277,4 +277,20 @@ Q4_DEV q4_wmma_f8 q4p_mma_fast(q4_wmma_frag a, q4_wmma_frag b, q4_wmma_f8 c) {
 #    endif
 }
 
+#    if Q4_MMA_AMD_WMMA == 12
+typedef short q4_wmma_bf16_frag __attribute__((ext_vector_type(8)));
+#    else
+typedef short q4_wmma_bf16_frag __attribute__((ext_vector_type(16)));
+#    endif
+
+Q4_DEV q4_wmma_f8 q4p_mma_bf16(q4_wmma_frag a, q4_wmma_frag b, q4_wmma_f8 c) {
+    const q4_wmma_bf16_frag ba = __builtin_bit_cast(q4_wmma_bf16_frag, a);
+    const q4_wmma_bf16_frag bb = __builtin_bit_cast(q4_wmma_bf16_frag, b);
+#    if Q4_MMA_AMD_WMMA == 12
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(ba, bb, c);
+#    else
+    return __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(ba, bb, c);
+#    endif
+}
+
 #endif  // Q4_MMA_AMD_WMMA

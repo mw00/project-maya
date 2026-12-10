@@ -38,6 +38,7 @@ enum : int32_t {
     q4_step_tok_rows   = 8,   // (G1) off_embd holds the token rows, decoded on the host (the table stays there, 3.3)
     q4_step_window     = 16,  // record intermediate state snapshots after inputs 0 .. T-2 on the device
     q4_step_win_rows   = 32,  // a window's norms run one token at a time (devices whose fast norm changes with the row count)
+    q4_step_argmax     = 64,  // device-side greedy argmax over output head (skips full logit D2H)
 };
 
 // Built by the host, copied to the device once per step at the start of the record; the arrays follow it, 16-byte
@@ -243,7 +244,14 @@ class q4_step_builder {
     // builder made without MTP); a later failure (a PLE row outside the table, a cache error) truncates `cells`
     // back before it is rethrown. The PLE cache must have been made over the model's own table (the constructor
     // checks it).
-    q4_step build(q4_cells & cells, const q4_step_input & in, uint8_t * rec);
+    q4_step build(q4_cells & cells, const q4_step_input & in, uint8_t * rec, bool defer_ple = false);
+
+    // Decodes the PLE rows computed by build(..., /*defer_ple=*/true) into rec + off_ple.
+    // start_ple_async runs the decode on opt_.pool without blocking when possible (returns true if wait_ple_async must
+    // be called before reading rec + off_ple; otherwise decodes synchronously and returns false).
+    void finish_ple(int64_t T, uint8_t * rec);
+    bool start_ple_async(int64_t T, uint8_t * rec);
+    void wait_ple_async(int64_t T, uint8_t * rec);
 
     // One iteration of the MTP draft loop (design 6.4): the record of the draft token `tok` decided at position `pos`
     // by the MTP block, whose memory holds the cells of `mtp_cells` (its size is the record's n0, its positions are
@@ -272,6 +280,7 @@ class q4_step_builder {
     q4_ple_params           pp_;
     q4_ple_table            tab_;    // the model's PLE table (resolved once; data nullptr without PLE)
     int32_t                 kpool_ = 0;
+    std::vector<int32_t>    pin_;    // input positions of the step being built (reused across steps)
     std::vector<uint32_t>   rows_;   // PLE rows of the step being built
 };
 
@@ -322,6 +331,7 @@ uint64_t q4_kv_row_bytes(uint32_t kv_type, int32_t hd);
 class q4_kv_pages {
   public:
     q4_kv_pages(int32_t n_pages, int32_t page_cells, int32_t n_slots, int32_t max_pages);
+    void set_ordered(bool on);  // keep lowest page ids first (Pascal hybrid VRAM+RAM KV only)
 
     // Pages for cells [0, n_cells) of the slot; false, changing nothing, when the pool or the table is short.
     bool reserve(int32_t slot, int64_t n_cells);
@@ -335,11 +345,13 @@ class q4_kv_pages {
     int32_t                      page(int32_t slot, int64_t cell) const;  // -1: none
     int32_t                      n_pages(int32_t slot) const;
     int32_t                      n_free() const { return (int32_t) free_.size(); }
+    const std::vector<int32_t> & free_list() const { return free_; }  // the pages no slot holds
     int32_t                      page_cells() const { return page_cells_; }
     uint64_t                     version() const { return version_; }  // changes whenever the table does
 
   private:
     int32_t              page_cells_, n_slots_, max_pages_;
+    bool                 ordered_ = false;
     std::vector<int32_t> tab_, count_, free_;
     uint64_t             version_ = 0;
 };

@@ -22,7 +22,18 @@ template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_router_fast_entry(con
     q4k_router_fast<NT>(q4_item(), lds, a);
 }
 
+template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_router_v2_entry(const q4a_router a) {
+    q4k_router_v2<NT>(q4_item(), a);
+}
+
 #if defined(Q4_GPU_CUDA)
+__global__ void Q4_LAUNCH_BOUNDS(q4k_attn_fast_nt) q4k_router_v2_top8_entry(const q4a_router a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_router_v2_top8(q4_item(), lds, a);
+}
+#endif
+
+#if defined(Q4_GPU_CUDA) || (defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU))
 // One warp (32 threads) per row of attn_prep (hd = 256, or idim = 128, Q8_0 KV, n_rot in {0,64,128,256}):
 // zero shared memory, zero __syncthreads(), coalesced 32-lane loads/stores and warp-shuffle norm + Q8_0 quant.
 __global__ void Q4_LAUNCH_BOUNDS(32) q4k_attn_prep_fast_entry(const q4a_attn_prep a) {
@@ -473,6 +484,29 @@ void q4g_router_fast(q4g_stream_t s, const q4a_router & a) {
     Q4G_CHECK(Q4G(GetLastError)());
 }
 
+void q4g_router_v2(q4g_stream_t s, const q4a_router & a) {
+    q4a_check_router(a);
+#if defined(Q4_GPU_CUDA)
+    if (a.T <= 8 && a.k0 <= 8) {
+        constexpr size_t lds = 64u * (sizeof(float) + sizeof(int32_t));
+        auto *           k   = &q4k_router_v2_top8_entry;
+        Q4_LAUNCH(k, dim3((unsigned) a.T), dim3((unsigned) q4k_attn_fast_nt), lds, s, a);
+        Q4G_CHECK(Q4G(GetLastError)());
+        return;
+    }
+    if (a.T <= 8) {
+        auto * k = &q4k_router_v2_entry<32>;
+        Q4_LAUNCH(k, dim3((unsigned) a.T), dim3(32u), 0u, s, a);
+        Q4G_CHECK(Q4G(GetLastError)());
+        return;
+    }
+#endif
+    const unsigned gx = (unsigned) ((a.T + 7) / 8);
+    auto *         k  = &q4k_router_v2_entry<q4k_attn_fast_nt>;
+    Q4_LAUNCH(k, dim3(gx), dim3((unsigned) q4k_attn_fast_nt), 0u, s, a);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
 void q4g_attn_fast_check() {
     q4g_check_kernel(&q4k_attn_fast_entry<q4k_attn_fast_nt, 0, 0xffffffffu>, q4k_attn_fast_nt, "q4k_attn_fast<256>");
     q4g_check_kernel(&q4k_attn_fast_entry<q4k_attn_fast_nt, 8, q4a_kv_q8_0>, q4k_attn_fast_nt, "q4k_attn_fast<256, 8, q8_0>");
@@ -480,8 +514,13 @@ void q4g_attn_fast_check() {
     q4g_check_kernel(&q4k_attn_fast_entry<q4k_attn_fast_nt, 8, q4a_kv_f32>, q4k_attn_fast_nt, "q4k_attn_fast<256, 8, f32>");
     q4g_check_kernel(&q4k_attn_fast_merge_entry<q4k_attn_fast_nt>, q4k_attn_fast_nt, "q4k_attn_fast_merge<256>");
     q4g_check_kernel(&q4k_router_fast_entry<q4k_attn_fast_nt>, q4k_attn_fast_nt, "q4k_router_fast<256>");
+    q4g_check_kernel(&q4k_router_v2_entry<q4k_attn_fast_nt>, q4k_attn_fast_nt, "q4k_router_v2<256>");
 #if defined(Q4_GPU_CUDA)
     q4g_check_kernel(&q4k_router_fast_warp_entry, 32, "q4k_router_fast_warp");
+    q4g_check_kernel(&q4k_router_v2_top8_entry, q4k_attn_fast_nt, "q4k_router_v2_top8");
+    q4g_check_kernel(&q4k_router_v2_entry<32>, 32, "q4k_router_v2<32>");
+#endif
+#if defined(Q4_GPU_CUDA) || (defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU))
     q4g_check_kernel(&q4k_attn_prep_fast_entry, 32, "q4k_attn_prep_fast");
     q4g_check_kernel(&q4k_qsa_score_fast_entry, 64, "q4k_qsa_score_fast");
     q4g_check_kernel(&q4k_qsa_tail_fast_entry, 32, "q4k_qsa_tail_fast");

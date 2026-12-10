@@ -39,9 +39,11 @@ UNSLOTH_NAMES = ("UD-IQ1_S", "UD-IQ1_M", "UD-IQ2_XXS", "UD-IQ2_XS", "UD-IQ2_S", 
                  "UD-Q5_K_M", "UD-Q5_K_XL", "UD-Q6_K", "UD-Q6_K_XL", "Q8_0", "UD-Q8_K_XL", "BF16")
 ISTA_NAMES = ("GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S")
 NAMES = (*UNSLOTH_NAMES[:-1], *ISTA_NAMES, "BF16")
-# the ones Maya offers: the same less the owner's decision of 4 Dec 2026 (BF16 is not offered; the biggest is
-# UD-Q8_K_XL), written out here so tools/qwen4moe_setup.py's NOT_OFFERED showing something else shows
-OFFERED = tuple(n for n in NAMES if n != "BF16")
+# the ones Maya offers: FITQ first (FITQ_LIVE), then the GGUFs less the owner's decision of 4 Dec 2026 (BF16 is not
+# offered; the biggest GGUF is UD-Q8_K_XL), written out here so NOT_OFFERED / HELD showing something else shows
+FITQ_NAMES = ("FITQ-4.0bpw",)
+GGUF_OFFERED = tuple(n for n in NAMES if n != "BF16")
+OFFERED = (*FITQ_NAMES, *GGUF_OFFERED)
 CARD = ({"temperature": 1.0, "top_p": 0.95, "top_k": 20}, "high")
 
 
@@ -102,8 +104,11 @@ class Bits(unittest.TestCase):
     @unittest.skipIf(S is None, "tools/qwen4moe_setup.py is not in this tree")
     def test_the_setup_has_the_same_quants(self):
         self.assertEqual(tuple(Q.QWEN4_NAMES.values()), S.QUANT_NAMES)
-        self.assertEqual(S.OFFERED, OFFERED)                       # (the 22 it offers: BF16 is not one)
-        self.assertEqual(S.OFFERED, tuple(n for n in S.QUANT_NAMES if n not in S.NOT_OFFERED))
+        self.assertEqual(S.OFFERED, OFFERED)                       # (FITQ first, then the 26 GGUFs: BF16 is not one)
+        self.assertEqual(S.OFFERED, tuple([n for n in S.FITQ_QUANTS if n not in S.NOT_OFFERED and n not in S.HELD] +
+                                          [n for n in S.QUANT_NAMES if n not in S.FITQ_QUANTS and n not in S.NOT_OFFERED
+                                           and n not in S.HELD]))
+        self.assertEqual(list(S.HELD), [] if S.FITQ_LIVE else list(S.FITQ_QUANTS))
         self.assertEqual(list(S.NOT_OFFERED), ["BF16"])            # (the one place; its reason is there)
         self.assertTrue(S.NOT_OFFERED["BF16"].strip())
         self.assertEqual(Q.QWEN4_REPO, S.REPO)
@@ -179,11 +184,11 @@ class Names(unittest.TestCase):
         self.assertEqual(man["revision"], "85a51187d937d87d799be9a10fa30732ee31432c")
         self.assertEqual(S.listed(man), list(S.OFFERED))                     # (BF16: pinned, not offered)
         self.assertNotIn("BF16", S.listed(man))
-        self.assertEqual(len(S.listed(man)), 26)
+        self.assertEqual(len(S.listed(man)), 27)
         self.assertEqual([n for n in S.QUANT_NAMES if S.quant_parts(S.pinned(man), n)],
-                         [*OFFERED, "BF16"])                                 # (the manifest pins BF16: by name)
+                         [*GGUF_OFFERED, "BF16", *S.FITQ_QUANTS])     # (the manifest pins BF16 and FITQ too)
         pins = S.pinned(man)
-        parts = [p for n in S.QUANT_NAMES for p in S.quant_parts(pins, n)]
+        parts = [p for n in S.QUANT_NAMES if n not in S.FITQ_QUANTS for p in S.quant_parts(pins, n)]
         tables = [S.table_path(pins, t) for t in S.TABLES]
         vision = [S.mmproj_path(pins, v) for v in S.VISION_CHOICES if v != "off"]
         self.assertEqual(len(parts), 47 + 4)           # (22*2 + 3 unsloth + 4 ISTA weight shards)
@@ -191,6 +196,9 @@ class Names(unittest.TestCase):
         self.assertEqual(len(set(parts + tables + vision + [S.mtp_path(pins)])), 59)   # (other pins may follow)
         for name in S.QUANT_NAMES:
             parts = S.quant_parts(pins, name)
+            if name in S.FITQ_QUANTS:                  # (one model.fitq: tools/test_qwen4moe_fitq.py)
+                self.assertEqual([x.rpartition("/")[2] for x in parts], ["model.fitq"], name)
+                continue
             if name in S.SEPARATE_TABLE:
                 self.assertEqual(len(parts), 1, name)
                 self.assertEqual(pins[parts[0]].repo, Q.QWEN4_ISTA_REPO, name)

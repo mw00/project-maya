@@ -3901,6 +3901,35 @@ __global__ void ar_from16_zc_kernel(float4* x, const uint2* hsum, int n4, int q0
     for (int q = r0 + blockIdx.x * blockDim.x + threadIdx.x; q < n4; q += gridDim.x * blockDim.x)
         if (q < q0 || q >= q1) x[q] = from_h4(ld_fresh(hsum + q));
 }
+// allreduce_dma's FP32 wire (DS4_AR_F16=0): ar_sum16_zc_kernel and ar_from16_zc_kernel with the partials as they are,
+// summed in member order (ar_rs_kernel's arithmetic) - this member's from x, the others' read in place from host memory
+__global__ void ar_sum_zc_kernel(float4* x, const float4* rows, size_t rstride, int nm, int mi, int q0, int q1) {
+    pdl_wait();
+    pdl_trigger();
+    for (int q = q0 + blockIdx.x * blockDim.x + threadIdx.x; q < q1; q += gridDim.x * blockDim.x) {
+        float4 u[8];
+#pragma unroll
+        for (int m = 0; m < 8; ++m)
+            if (m < nm) u[m] = m == mi ? x[q] : ld_fresh(rows + (size_t) m * rstride + q);
+        float4 v = u[0];
+#pragma unroll
+        for (int m = 1; m < 8; ++m) {
+            if (m >= nm) break;
+            v.x = __fadd_rn(v.x, u[m].x);
+            v.y = __fadd_rn(v.y, u[m].y);
+            v.z = __fadd_rn(v.z, u[m].z);
+            v.w = __fadd_rn(v.w, u[m].w);
+        }
+        x[q] = v;
+    }
+}
+__global__ void ar_from_zc_kernel(float4* x, const float4* hsum, int n4, int q0, int q1, int r0) {
+    pdl_wait();
+    pdl_trigger();
+    for (int q = r0 + blockIdx.x * blockDim.x + threadIdx.x; q < n4; q += gridDim.x * blockDim.x)
+        if (q < q0 || q >= q1) x[q] = ld_fresh(hsum + q);
+}
+
 __global__ void ar_from16_kernel(float4* x, const uint2* __restrict__ h, int n4, int q0, int q1) {
     pdl_wait();
     pdl_trigger();
@@ -5546,6 +5575,74 @@ void peer_ar_preload() {
 }
 #endif
 
+// allreduce_dma with DS4_AR_F16=0: its pieces' schedule with the FP32 partials (x's own rows out, no FP16 copy) - the
+// copies out on aux's s2 (the D2H engine), the sums (ar_sum_zc_kernel) and the gather (ar_from_zc_kernel) by the SMs
+// from host memory; past DS4_AR_ZC's members or without aux, ar_rs_kernel.  The rows and the sums are F32-sized
+// already (G.arb.data, G.arb.sums).  x's slice [q0, q1) of a piece takes its sums in place and goes out from there;
+// the gather writes the rest of the piece only past this member's own flags, so past every copy out of x
+// DS4_AR_ZC_BLOCKS (1024 unless set): the zero-copy all-reduce kernels' grid at most - they spend their time waiting
+// on PCIe loads, so a full grid holds every SM through them; a few dozen blocks keep the link as busy and leave the
+// rest of the device to work beside them (a paired prompt run, the slabs' sums).  Each sum is its element's alone:
+// the same bits at any grid
+static int ar_zc_blocks() {
+    static const int n = [] {
+        const char* e = std::getenv("DS4_AR_ZC_BLOCKS");
+        return e != nullptr && std::atoi(e) > 0 ? std::atoi(e) : 1024;
+    }();
+    return n;
+}
+static void allreduce_dma_f32(float* x, int n, const ArGroup& a, int mi, unsigned seq, cudaStream_t s,
+                              const ArAux* aux, int zc_max) {
+    const int slot = (int) (seq % (unsigned) a.slots), nm = a.nm, n4 = n / 4;
+    if (nm > std::min(8, zc_max) || aux == nullptr || aux->s2 == nullptr) {
+        allreduce(x, n, a, mi, seq, nullptr, s);   // (three members or more, sums and bflags: ar_rs_kernel)
+        return;
+    }
+    float4* x4 = (float4*) x;
+    auto hrow = [&](int m) { return (float4*) (a.data + ((size_t) m * a.slots + slot) * a.stride); };
+    float4* hsum = (float4*) (a.sums + (size_t) slot * a.stride);
+    const int fs = a.slots * kArBlocks * 8;
+    const int P4 = cdiv(n4, kArPieces);
+    auto piece = [&](int p, int& p0, int& p1, int& q0, int& q1) {
+        p0 = std::min(n4, p * P4), p1 = std::min(n4, p0 + P4);
+        const int cqp = cdiv(std::max(1, p1 - p0), nm);
+        q0 = std::min(p1, p0 + mi * cqp), q1 = std::min(p1, q0 + cqp);
+    };
+    auto rfp = [&](int p) { return a.bflags + ((size_t) slot * kArBlocks + p) * 8; };
+    auto sfp = [&](int p) { return a.bflags + (((size_t) nm * a.slots + slot) * kArBlocks + p) * 8; };
+    cudaEventRecord(aux->ev[0], s);
+    cudaStreamWaitEvent(aux->s2, aux->ev[0], 0);
+    for (int p = 0; p < kArPieces; ++p) {
+        int p0, p1, q0, q1;
+        piece(p, p0, p1, q0, q1);
+        if (q0 > p0) cudaMemcpyAsync(hrow(mi) + p0, x4 + p0, (size_t) (q0 - p0) * 16, cudaMemcpyDefault, aux->s2);
+        if (p1 > q1) cudaMemcpyAsync(hrow(mi) + q1, x4 + q1, (size_t) (p1 - q1) * 16, cudaMemcpyDefault, aux->s2);
+        pdl_launch(set_flag_kernel, 1, 1, 0, aux->s2, rfp(p) + (size_t) mi * fs, seq);
+    }
+    for (int p = 0; p < kArPieces; ++p) {
+        int p0, p1, q0, q1;
+        piece(p, p0, p1, q0, q1);
+        pdl_launch(wait_flags_kernel, 1, 32, 0, s, rfp(p), nm, fs, seq);
+        if (q1 > q0)
+            pdl_launch(ar_sum_zc_kernel, std::max(1, std::min(ar_zc_blocks(), cdiv(q1 - q0, kThreads))), kThreads, 0, s, x4, (const float4*) hrow(0), a.slots * a.stride / 4, nm, mi, q0, q1);
+        cudaEventRecord(aux->ev[1 + p], s);
+    }
+    for (int p = 0; p < kArPieces; ++p) {
+        int p0, p1, q0, q1;
+        piece(p, p0, p1, q0, q1);
+        cudaStreamWaitEvent(aux->s2, aux->ev[1 + p], 0);
+        if (q1 > q0) cudaMemcpyAsync(hsum + q0, x4 + q0, (size_t) (q1 - q0) * 16, cudaMemcpyDefault, aux->s2);
+        pdl_launch(set_flag_kernel, 1, 1, 0, aux->s2, sfp(p) + (size_t) mi * fs, seq);
+    }
+    for (int p = 0; p < kArPieces; ++p) {
+        int p0, p1, q0, q1;
+        piece(p, p0, p1, q0, q1);
+        pdl_launch(wait_flags_kernel, 1, 32, 0, s, sfp(p), nm, fs, seq);
+        if (p1 > p0)
+            pdl_launch(ar_from_zc_kernel, std::max(1, std::min(ar_zc_blocks(), cdiv(p1 - p0, kThreads))), kThreads, 0, s, x4, (const float4*) hsum, p1, q0, q1, p0);
+    }
+}
+
 void allreduce_dma(float* x, int n, const ArGroup& a, int mi, unsigned seq, void* scratch, cudaStream_t s,
                    const ArAux* aux) {
     const int slot = (int) (seq % (unsigned) a.slots), nm = a.nm;
@@ -5560,13 +5657,22 @@ void allreduce_dma(float* x, int n, const ArGroup& a, int mi, unsigned seq, void
     unsigned* sf = a.bflags + ((size_t) nm * a.slots + slot) * kArBlocks * 8;
     const int fs = a.slots * kArBlocks * 8;
     const int blocks = std::max(1, std::min(1024, cdiv(n4, kThreads)));
-    pdl_launch(ar_to16_kernel, blocks, kThreads, 0, s, (const float4*) x, n4, own);
     // the H2D side by the SMs up to 4 members (16K-token prompt on 9 GPUs, --tp 4: 743 -> 785 tok/s), the copy
     // engine past that (--tp 8: 719 by the copy engine, 676 by the SMs); DS4_AR_ZC=0 / 1 / 2.. sets the most members
     static const int zc_max = [] {
         const char* e = std::getenv("DS4_AR_ZC");
         return e != nullptr ? std::atoi(e) : 4;
     }();
+    // DS4_AR_F16=0: the FP32 partials (allreduce_dma_f32), as the decode's ar_rs_kernel then; else FP16 on the wire
+    static const bool f32 = [] {
+        const char* e = std::getenv("DS4_AR_F16");
+        return e != nullptr && std::atoi(e) == 0;
+    }();
+    if (f32) {
+        allreduce_dma_f32(x, n, a, mi, seq, s, aux, zc_max);
+        return;
+    }
+    pdl_launch(ar_to16_kernel, blocks, kThreads, 0, s, (const float4*) x, n4, own);
     if (nm <= std::min(8, zc_max) && aux != nullptr && aux->s2 != nullptr) {
         // in kArPieces pieces, each cut in nm slices: the copies out on s2 (the D2H engine) beside the sums' and the
         // gather's reads on s (the SMs, H2D) - piece p + 1 goes out while piece p is summed; ar_rs16's flags, a
@@ -5594,7 +5700,7 @@ void allreduce_dma(float* x, int n, const ArGroup& a, int mi, unsigned seq, void
             piece(p, p0, p1, q0, q1);
             pdl_launch(wait_flags_kernel, 1, 32, 0, s, rfp(p), nm, fs, seq);
             if (q1 > q0)
-                pdl_launch(ar_sum16_zc_kernel, std::max(1, std::min(1024, cdiv(q1 - q0, kThreads))), kThreads, 0, s, (float4*) x, own, hrow(0), a.slots * a.stride / 2, nm, mi, q0, q1);
+                pdl_launch(ar_sum16_zc_kernel, std::max(1, std::min(ar_zc_blocks(), cdiv(q1 - q0, kThreads))), kThreads, 0, s, (float4*) x, own, hrow(0), a.slots * a.stride / 2, nm, mi, q0, q1);
             cudaEventRecord(aux->ev[1 + p], s);
         }
         for (int p = 0; p < kArPieces; ++p) {
@@ -5609,7 +5715,7 @@ void allreduce_dma(float* x, int n, const ArGroup& a, int mi, unsigned seq, void
             piece(p, p0, p1, q0, q1);
             pdl_launch(wait_flags_kernel, 1, 32, 0, s, sfp(p), nm, fs, seq);
             if (p1 > p0)
-                pdl_launch(ar_from16_zc_kernel, std::max(1, std::min(1024, cdiv(p1 - p0, kThreads))), kThreads, 0, s, (float4*) x, hsum, p1, q0, q1, p0);
+                pdl_launch(ar_from16_zc_kernel, std::max(1, std::min(ar_zc_blocks(), cdiv(p1 - p0, kThreads))), kThreads, 0, s, (float4*) x, hsum, p1, q0, q1, p0);
         }
         return;
     }
@@ -5618,14 +5724,14 @@ void allreduce_dma(float* x, int n, const ArGroup& a, int mi, unsigned seq, void
     pdl_launch(set_flag_kernel, 1, 1, 0, s, rf + (size_t) mi * fs, seq);
     pdl_launch(wait_flags_kernel, 1, 32, 0, s, rf, nm, fs, seq);
     if (nm <= std::min(8, zc_max)) {
-        const int nb = std::max(1, std::min(1024, cdiv(c1 - c0, kThreads)));
+        const int nb = std::max(1, std::min(ar_zc_blocks(), cdiv(c1 - c0, kThreads)));
         if (c1 > c0) {
             pdl_launch(ar_sum16_zc_kernel, nb, kThreads, 0, s, (float4*) x, own, hrow(0), a.slots * a.stride / 2, nm, mi, c0, c1);
             cudaMemcpyAsync(hsum + c0, own + c0, (size_t) (c1 - c0) * 8, cudaMemcpyDefault, s);
         }
         pdl_launch(set_flag_kernel, 1, 1, 0, s, sf + (size_t) mi * fs, seq);
         pdl_launch(wait_flags_kernel, 1, 32, 0, s, sf, nm, fs, seq);
-        pdl_launch(ar_from16_zc_kernel, blocks, kThreads, 0, s, (float4*) x, hsum, n4, c0, c1, 0);
+        pdl_launch(ar_from16_zc_kernel, std::min(blocks, ar_zc_blocks()), kThreads, 0, s, (float4*) x, hsum, n4, c0, c1, 0);
         return;
     }
     if (c1 > c0) {
@@ -5866,7 +5972,7 @@ void allreduce_host(float* x, int n, const ArGroup& a, const HostReducer& hr, in
                     const int q0 = std::min(n4, q * P4), q1 = std::min(n4, q0 + P4);
                     pdl_launch(wait_flags_kernel, 1, 32, 0, s, a.bflags + (((size_t) nm * a.slots + slot) * kArBlocks + q) * 8, 1, 0, seq);
                     if (q1 > q0)
-                        pdl_launch(ar_from16_zc_kernel, std::max(1, std::min(1024, cdiv(q1 - q0, kThreads))), kThreads, 0, s, (float4*) x, hsum, q1, q1, q1, q0);
+                        pdl_launch(ar_from16_zc_kernel, std::max(1, std::min(ar_zc_blocks(), cdiv(q1 - q0, kThreads))), kThreads, 0, s, (float4*) x, hsum, q1, q1, q1, q0);
                 }
             }
         }
@@ -5877,7 +5983,7 @@ void allreduce_host(float* x, int n, const ArGroup& a, const HostReducer& hr, in
         const int p0 = std::min(n4, p * P4), p1 = std::min(n4, p0 + P4);
         pdl_launch(wait_flags_kernel, 1, 32, 0, s, a.bflags + (((size_t) nm * a.slots + slot) * kArBlocks + p) * 8, 1, 0, seq);
         if (p1 > p0)
-            pdl_launch(ar_from16_zc_kernel, std::max(1, std::min(1024, cdiv(p1 - p0, kThreads))), kThreads, 0, s, (float4*) x, hsum, p1, p1, p1, p0);
+            pdl_launch(ar_from16_zc_kernel, std::max(1, std::min(ar_zc_blocks(), cdiv(p1 - p0, kThreads))), kThreads, 0, s, (float4*) x, hsum, p1, p1, p1, p0);
     }
 }
 

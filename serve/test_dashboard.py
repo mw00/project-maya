@@ -1417,10 +1417,13 @@ console.log(JSON.stringify(out));""", fields=True)
         # (its downloads: the catalog's family - maya_quants' - and its ids, qwen4-<key>, Qwen4's own to the page)
         self.assertIn(f'const qwen4moeRow = (c) => c.family === "{Q.QWEN4}";', js)
         self.assertEqual({ident.split("-", 1)[0] for _f, _k, _t, ident in Q.QWEN4_QUANTS}, {"qwen4"})
-        # (the rows offered: all but the ones the setup does not offer - BF16, the owner's decision of 4 Dec 2026)
+        # (the rows offered: all but BF16 - the owner's decision of 4 Dec 2026 - and any HELD quants, in OFFERED order)
+        held = {n.lower() for n in Q._qwen4moe_setup.HELD}
         self.assertEqual([k for _f, k, _t, _i in Q.QWEN4_QUANTS],
-                         [k for k in Q.QWEN4_NAMES if k != "bf16"])
-        self.assertEqual(len(Q.QWEN4_QUANTS), len(Q.QWEN4_EXPERT_TYPES) - 1)
+                         [n.lower() for n in Q._qwen4moe_setup.OFFERED])
+        self.assertEqual({k for _f, k, _t, _i in Q.QWEN4_QUANTS},
+                         {k for k in Q.QWEN4_NAMES if k != "bf16" and k not in held})
+        self.assertEqual(len(Q.QWEN4_QUANTS), len(Q.QWEN4_NAMES) - 1 - len(held))
 
     def test_about_has_the_support_line_always_and_the_update_card_none(self):
         # owner 2026-11-05: one line on About (always, also while an update shows), its link on "supporting me" in bold

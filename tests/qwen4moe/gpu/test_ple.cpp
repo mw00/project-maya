@@ -218,7 +218,7 @@ struct shape {
 // a dot (Lr = 32 at E = 2048, 16 at 256, 8 at 128, 4 at 64 .. 100, 2, 1) and lanes with no segment at all
 const shape gate_shapes[] = {
     { 16, 1, 1 },   { 16, 3, 2 },   { 64, 4, 1 },   { 64, 4, 3 },   { 100, 2, 4 }, { 128, 3, 5 },
-    { 256, 2, 7 },  { 256, 1, 17 }, { 2048, 4, 1 }, { 2048, 2, 3 }, { 1, 1, 1 },   { 2, 1, 2 },
+    { 256, 2, 7 },  { 256, 1, 17 }, { 512, 4, 9 }, { 2048, 4, 1 }, { 2048, 4, 17 }, { 2048, 2, 3 }, { 1, 1, 1 },   { 2, 1, 2 },
     // the edges of 7.3: k 15, 17, 33, 96, 4096 + 32; T 8, 9, 63, 64, 65, 600
     { 15, 1, 8 },   { 17, 2, 9 },   { 33, 3, 63 },  { 96, 4, 64 },  { 4128, 1, 2 }, { 64, 4, 65 }, { 64, 4, 600 },
 };
@@ -892,7 +892,7 @@ void test_bench() {
 #else
     const int32_t E = 2048, hc = 4, kern = 4, ngram = 3, hl = (kern - 1) * ngram, D = hc * E;
     q4t::rng      r(0xbe7c4u);
-    for (const int32_t T : { 1, 512 }) {
+    for (const int32_t T : { 1, 512, 2048 }) {
         const size_t          td = (size_t) T * D;
         q4t::dev_buf<float>   keyn(q4t::normal_vec(r, td)), query(q4t::normal_vec(r, td)), res(q4t::normal_vec(r, td));
         q4t::dev_buf<float>   value(q4t::normal_vec(r, (size_t) T * E));

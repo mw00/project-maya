@@ -100,6 +100,23 @@ void test_model_key() {
     CHECK(q4::cal_model_key(p) == "my_model_1.gguf:1234");
     std::filesystem::remove(std::filesystem::path(p));
     CHECK(q4::cal_model_key(p) == "my_model_1.gguf:0");  // (a file that is not there: 0 bytes, still a key)
+    // a model named by its folder is keyed on the one *.fitq file in it; a replaced file has another key
+    const std::string dir = d + "/a fitq model";
+    std::filesystem::create_directories(std::filesystem::path(dir));
+    write_all(dir + "/weights.fitq", std::string(777, 'x'));
+    write_all(dir + "/config.json", std::string(10, 'x'));
+    CHECK(q4::cal_model_key(dir) == "weights.fitq:777");
+    CHECK(q4::cal_model_key(dir) == q4::cal_model_key(dir + "/weights.fitq"));
+    write_all(dir + "/weights.fitq", std::string(778, 'x'));
+    CHECK(q4::cal_model_key(dir) == "weights.fitq:778");
+    write_all(dir + "/second.fitq", std::string(5, 'x'));  // (not a model folder any more: the folder's own name)
+    CHECK(q4::cal_model_key(dir) == "a_fitq_model:0");
+    // (a folder has no size to key on, on any system, and a trailing separator does not change the name)
+    CHECK(q4::cal_model_key(dir + "/") == "a_fitq_model:0");
+    CHECK(q4::cal_model_key(d) == q4::cal_model_key(d + "/"));
+    std::filesystem::remove(std::filesystem::path(dir + "/second.fitq"));
+    CHECK(q4::cal_model_key(dir + "/") == "weights.fitq:778");
+    std::filesystem::remove_all(std::filesystem::path(dir));
 }
 
 // --- the record's text -------------------------------------------------------------------------------------------

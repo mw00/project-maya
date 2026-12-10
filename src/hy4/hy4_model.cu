@@ -278,6 +278,9 @@ bool mtp_q4k_on() {
 }
 // (load_layer on the MTP block's thread: its BF16 matrices rounded to Q8_0 by mat())
 thread_local bool t_round_bf16 = false;
+thread_local int t_mtp_q8 = 0;
+thread_local int t_mtp_kept = 0;
+thread_local bool t_mtp_q4k = false;
 // (HY4_PP: the pipeline stage the calling thread runs - 1 on pp_worker's thread alone, 0 on every other)
 thread_local int t_pp_stage = 0;
 // What each GPU's memory holds, by part - the web app's map of the GPUs (the VRAM lines, Model::vram_lines; the server's
@@ -1302,6 +1305,7 @@ struct Model::Impl {
                 err = n + ": not the shape the MTP block's geometry gives";
                 return false;
             }
+            ++t_mtp_q8;
             return true;
         }
         if (m.ld == 0 || (k >= 0 && m.k != k) || (nout >= 0 && m.n != nout) || m.batch != batch ||
@@ -1311,6 +1315,7 @@ struct Model::Impl {
                   std::to_string(batch) + "] in a type maya-hy4 reads";
             return false;
         }
+        if (t_round_bf16 && m.type != kBF16 && m.type != kF32 && m.type != kF16) ++t_mtp_kept;
         // a BF16 matrix (not the output head, which has its own BF16 paths): the same values as F32 in VRAM - the token
         // path's GEMV sums them in the same order, and the prompt path's GEMM takes F32 weights (BF16 it does not)
         if (m.type == kBF16 && n != "output.weight") {
@@ -3509,6 +3514,11 @@ struct Model::Impl {
         const std::string p = "blk." + std::to_string(il) + ".";
         l.mtp = il >= g.n_layer;
         t_round_bf16 = l.mtp;
+        if (l.mtp) {
+            t_mtp_q8 = 0;
+            t_mtp_kept = 0;
+            t_mtp_q4k = false;
+        }
         VPart vpart(l.mtp ? kVDrafter : kVWeights);
         l.tpm = N > 1 ? m : -1;
         const int Hall = g.heads[(size_t) il], h0 = (int) ((int64_t) Hall * m / N), h1 = (int) ((int64_t) Hall * (m + 1) / N);
@@ -3612,6 +3622,16 @@ struct Model::Impl {
             const bool round = t_round_bf16 && l.tg == kBF16 && l.td == kBF16 && type_id(tu->type) == kBF16;
             const bool q4 = round && mtp_q4k_on() && lat % 256 == 0 && ff % 256 == 0;
             if (round) l.tg = l.td = q4 ? iq::kQ4_K : 8;   // (the MTP block's BF16 experts, rounded below)
+            if (l.mtp) {
+                if (round) {
+                    if (q4)
+                        t_mtp_q4k = true;
+                    else
+                        t_mtp_q8 += 3;
+                } else {
+                    t_mtp_kept += 3;
+                }
+            }
             if (!iq::expert_supported(l.tg) || (!round && type_id(tu->type) != l.tg) || !iq::expert_supported(l.td) ||
                 tg->n(0) != lat || tg->n(1) != ff || tg->n(2) != g.n_expert || td->n(0) != ff || td->n(1) != lat ||
                 td->n(2) != g.n_expert) {
@@ -4530,6 +4550,8 @@ struct Model::Impl {
             M.il = g.n_layer;
             M.gpu = head_gpu;
             bool ok = load_layer(M, err);
+            const int mtp_q8 = t_mtp_q8, mtp_kept = t_mtp_kept;
+            const bool mtp_q4k = t_mtp_q4k;
             const char* dh = std::getenv("HY4_DRAFT_HEAD");
             if (ok && out.type == kBF16 && !(dh && std::string(dh) == "q8")) {
                 ok = draft_head_q4k(hg, err);
@@ -4574,10 +4596,8 @@ struct Model::Impl {
                     hm.blas = nullptr;
                 }
             }
-            char buf[200];
-            std::snprintf(buf, sizeof buf, "INFO the MTP block (drafts): its BF16 matrices rounded to Q8_0%s in %.1f s",
-                          mtp_q4k_on() ? ", its routed experts to Q4_K (HY4_MTP_Q4K)" : "", now_s() - tm);
-            info.push_back(buf);
+            const Tensor* mtp_ge = pk.get("blk." + std::to_string(g.n_layer) + ".ffn_gate_exps.weight");
+            info.push_back(mtp_load_info(mtp_q8, mtp_kept, mtp_q4k, mtp_ge ? mtp_ge->type.c_str() : "", now_s() - tm));
         }
         if (o.dfly2 && !dfly_load(err)) return false;
         if (g.n_mtp == 0 && !o.dfly2)   // (a set without the MTP block - the public release's layout: every token by the model itself)

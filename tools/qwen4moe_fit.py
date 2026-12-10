@@ -69,6 +69,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "qwen4"))
 import make_quant_table as qt  # noqa: E402  (the type sizes, the GGUF header reader, tensor roles, geometry)
+import fitq_table as fq  # noqa: E402  (FITQ 1.0 model files: the header reader and the planner's row of one)
 
 GIB, MIB = 1 << 30, 1 << 20
 
@@ -91,6 +92,8 @@ MIN_CONTEXT = 4096         # below this no placement is offered
 QUALITY_FLOOR = "UD-Q4_K_XL"   # D7's quant for one V100 and for a small GPU with experts in RAM
 NOT_SUGGESTED = {"BF16": "the unquantised reference: Volta has no BF16 (D9), and it reads twice the bytes of Q8_0 "
                          "per token for no measurable gain; it stays available with --quant BF16"}
+# FITQ quants (tools/qwen4/fitq_table.json) are planned like any quant; suggest() weighs the GGUF table only - whether a
+# FITQ quant is the recommendation is tools/qwen4moe_setup.py recommend()'s rule (first wherever it fits the PC)
 MTP_DRAFTS = 3             # llama.cpp's default draft length (common/common.h:346), so n_rs_seq = 3 with MTP on
                            # (common/common.cpp:1750, common/common.h:418-429)
 RUNTIME_MIB = 512          # per GPU: driver context, kernel images, library workspaces (estimate; Step 9 measures)
@@ -431,13 +434,42 @@ def quants(table=None) -> list:
     return sorted(table["quants"], key=lambda q: table["quants"][q]["main_bytes"])
 
 
+def load_fitq_table(path: str = fq.TABLE) -> dict:
+    """tools/qwen4/fitq_table.json: the planner's rows of the FITQ quants the setup knows ({"quants": {}} without)."""
+    if path not in _TABLE:
+        _TABLE[path] = fq.load_table(path)
+    return _TABLE[path]
+
+
+def fitq_quants() -> list:
+    """The FITQ quants of tools/qwen4/fitq_table.json."""
+    return list(load_fitq_table()["quants"])
+
+
 def load_model(quant: str, table=None) -> dict:
-    """{"name", "geometry", "facts" (a quant entry of the table), "vision", "mtp_file"} for a quant of the table or
-    a GGUF file (any shard of a split one)."""
+    """{"name", "geometry", "facts" (a quant entry of the table), "vision", "mtp_file"} for a quant of the table, a
+    FITQ quant of tools/qwen4/fitq_table.json, a GGUF file (any shard of a split one) or a FITQ model file (its
+    .fitq, or its folder).  A FITQ model carries its MTP layer and its n-gram table: no separate MTP file."""
     table = table or load_table()
+    vision_f16 = table["mmproj"].get("mmproj-F16.gguf", [0, 0])[1]
     if quant in table["quants"]:
         return {"name": quant, "geometry": table["geometry"], "facts": table["quants"][quant],
-                "vision": table["mmproj"].get("mmproj-F16.gguf", [0, 0])[1], "mtp_file": table.get("mtp_file")}
+                "vision": vision_f16, "mtp_file": table.get("mtp_file")}
+    ftab = load_fitq_table()
+    if quant in ftab["quants"]:                    # (its MTP layer inside; mtp="file": the Q8_0 drafter file instead,
+        return {"name": quant, "geometry": table["geometry"], "facts": ftab["quants"][quant], "vision": vision_f16,
+                "mtp_file": table.get("mtp_file")}  #  the same file the GGUF quants draft with)
+    path = str(quant)
+    if os.path.isdir(path):
+        found = [n for n in os.listdir(path) if n.lower().endswith(".fitq")]
+        path = os.path.join(path, found[0]) if len(found) == 1 else path
+    if path.lower().endswith(".fitq") or (os.path.isfile(path) and fq.is_fitq(path)):
+        try:
+            row = fq.facts(fq.read_header(path), path)
+        except fq.FitqError as e:
+            raise ValueError(str(e)) from e
+        return {"name": os.path.basename(os.path.dirname(os.path.abspath(path))) or os.path.basename(path),
+                "geometry": table["geometry"], "facts": row, "vision": vision_f16, "mtp_file": table.get("mtp_file")}
     if str(quant).endswith(".gguf") or os.path.isfile(str(quant)):
         heads = [qt.read_gguf_header(p) for p in qt.shard_paths(str(quant))]
         vocab = next((d[1] for h in heads for n, d, *_ in h["tensors"] if n == "token_embd.weight"), 0)
@@ -448,7 +480,8 @@ def load_model(quant: str, table=None) -> dict:
             if os.path.isfile(vision) else table["mmproj"].get("mmproj-F16.gguf", [0, 0])[1]
         return {"name": os.path.basename(str(quant)), "geometry": geom, "facts": qt.quant_facts(files, geom),
                 "vision": vision, "mtp_file": None}
-    raise ValueError(f"unknown quant {quant!r}; the quants are {', '.join(quants(table))} (or give a GGUF path)")
+    raise ValueError(f"unknown quant {quant!r}; the quants are {', '.join(quants(table) + fitq_quants())} (or give a "
+                     "GGUF or .fitq path)")
 
 
 def _parts(model: dict, opts: dict) -> dict:
@@ -1042,8 +1075,9 @@ def main(argv=None) -> int:
     ap.add_argument("--unified", action="store_true", help="unified memory (an APU): GPU and RAM are one pool")
     ap.add_argument("--os", default="windows" if os.name == "nt" else "linux", choices=("linux", "windows"))
     ap.add_argument("--reserve-mib", type=int, help="VRAM kept free on each GPU (default: Maya's setup reserve)")
-    ap.add_argument("--quant", help="a quant of tools/qwen4/quant_table.json")
-    ap.add_argument("--gguf", help="a GGUF file (any shard of a split one), read with the header reader")
+    ap.add_argument("--quant", help="a quant of tools/qwen4/quant_table.json or tools/qwen4/fitq_table.json")
+    ap.add_argument("--gguf", help="a GGUF file (any shard of a split one) or a FITQ model (.fitq or its folder), "
+                                   "read with the header reader")
     ap.add_argument("--context", type=int, help="the context to plan (default: the planner picks it)")
     ap.add_argument("--parallel", type=int, default=1, help="sequences served at once")
     ap.add_argument("--kv", default=DEFAULT_KV, help="cache types: q8_0 (int8, the default), f16, q4_0, k8v4, "

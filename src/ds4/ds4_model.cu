@@ -2316,7 +2316,7 @@ struct Model::Impl {
     // DS4_PROF: the GPU's time a decoded token by stage - events in stream order at a layer's start, after its
     // attention, after the routing and the shared expert, after the experts' gate / up, after the wait for the CPU
     // lane, after the down pass and the post - read after the token's sync, each the time since the mark before it
-    bool prof_on = std::getenv("DS4_PROF") != nullptr;
+    bool prof_on = std::getenv("DS4_PROF") != nullptr && std::atoi(std::getenv("DS4_PROF")) != 0;
     struct ProfMark {
         int dev;
         cudaEvent_t ev;
@@ -6720,11 +6720,12 @@ struct Model::Impl {
             return;
         }
         // (a pinned copy in one part, any format - cp_pin's: DMA'd from where it lies, as above; the readers' memcpy
-        // into staging first was the 4-GPU prompt's limit on the IQ quants, ~2.7 GB/s a GPU; DS4_FLOW_COPY_DMA=1; unset: not.
+        // into staging first was the 4-GPU prompt's limit on the IQ quants, ~2.7 GB/s a GPU; DS4_FLOW_COPY_DMA=1; unset:
+        // only for --mmap-experts auto's part copy (flow_copy_dma, set in copy_experts).
         // One RX 7900 XTX beside dual-channel DDR4 read prompts of 16-1K new tokens 42-49% faster with it (4K: 28%) -
         // the staging's memcpy was the limit there too, every streamed expert crossing the RAM three times instead of
-        // once - the same bytes; opt-in until more setups, Windows among them, are measured)
-        static const bool copy_dma = std::getenv("DS4_FLOW_COPY_DMA") != nullptr && std::atoi(std::getenv("DS4_FLOW_COPY_DMA")) != 0;
+        // once - the same bytes; opt-in elsewhere until more setups, Windows among them, are measured)
+        const bool copy_dma = flow_copy_dma;
         if (in_ram && copy_mode && cp_dma && copy_dma && NH == 1) {
             const uint8_t* p = ram_part[(size_t) l.ram[(size_t) e]][0];
             for (int r = 0; r < 3; ++r) it.src[r] = p + cp_lay[(size_t) l.il][(size_t) r] + mx_read_off(l, mi, r);
@@ -9075,11 +9076,25 @@ struct Model::Impl {
 #endif
         const int force_all = tri_of(ds4_env("DS4_COPY_ALL"));
         const bool auto_all = o.mmap_experts < 0 && copy_all_auto(all, can, (double) kAutoCopyRoom, integ, force_all);
-        double budget = strict_ram ? all : (o.mmap_experts == 0 ? std::min(all, can) : auto_all ? all : 0.0);
+        const double part_min = copy_part_min(ds4_env("DS4_COPY_PART_MIN"));
+        const bool auto_part = o.mmap_experts < 0 && !auto_all &&
+                               copy_part_auto(all, can, (double) kAutoCopyRoom, part_min, integ, force_all);
+        double budget = strict_ram ? all
+                                   : (o.mmap_experts == 0 || auto_part ? std::min(all, can) : auto_all ? all : 0.0);
+        // the prompt path DMAs the copies from where they lie: DS4_FLOW_COPY_DMA=0/1; unset: on for auto's part copy
+        // (the configuration #1075 measured), off otherwise as before
+        const int dma_env = tri_of(ds4_env("DS4_FLOW_COPY_DMA"));
+        flow_copy_dma = dma_env >= 0 ? dma_env != 0 : auto_part;
         if (auto_all)
             std::fprintf(stderr, "ds4: --mmap-experts auto: the CPU lane's experts (%.1f GB) fit the RAM this process can "
                                  "get (%.1f GB): copied into RAM (--mmap-experts on keeps them in the files)\n",
                          all / 1e9, can / 1e9);
+        else if (auto_part)
+            std::fprintf(stderr, "ds4: --mmap-experts auto: the RAM this process can get (%.1f GB) holds %.0f %% of the CPU "
+                                 "lane's experts (%.1f GB): %s%s (DS4_COPY_PART_MIN=%.2f; --mmap-experts on copies none)\n",
+                         can / 1e9, std::min(100.0, 100.0 * can / all), all / 1e9,
+                         can >= all ? "copied into RAM" : "the most-routed copied, the others read in place",
+                         flow_copy_dma ? ", the prompt path DMAs the copies" : "", part_min);
         else if (o.mmap_experts < 0 && integ && force_all < 0 && all + (double) kAutoCopyRoom <= can)
             std::fprintf(stderr, "ds4: --mmap-experts auto: an integrated GPU shares this RAM - the CPU lane's experts "
                                  "(%.1f GB) stay in the files (DS4_COPY_ALL=1 copies them when they fit)\n", all / 1e9);
@@ -9422,12 +9437,12 @@ struct Model::Impl {
                 one = false;
                 why = "off (v1.1.27's path: DS4_STREAM=0, nothing streams)";
             } else if (std::getenv("DS4_STREAM_FORCE") == nullptr && !lf.empty() &&
-                       pcie::cal_get(lf, lane_dev_key(0) + " | lane") == "off") {
+                       pcie::cal_get(lf, lane_scope_key(0) + " | lane") == "off") {
                 one = false;
                 why = "off (v1.1.27's path: this GPU's PCIe lane streamed nothing at an earlier start - lane-times.txt "
                       "in the pack; delete it to measure again)";
             } else if (std::getenv("DS4_STREAM_FORCE") == nullptr && !lf.empty() &&
-                       pcie::cal_get(lf, lane_dev_key(0) + " | one") == "off") {
+                       pcie::cal_get(lf, lane_scope_key(0) + " | one") == "off") {
                 one = false;   // (#920: one_gpu_plan's verdict at an earlier start - see there)
                 why = "off (v1.1.27's path: at an earlier start this GPU's CPU lane was faster for every expert in RAM - "
                       "lane-times.txt in the pack; delete it to measure again)";
@@ -9514,7 +9529,7 @@ struct Model::Impl {
             std::fill(zc_slot.begin(), zc_slot.end(), 0);
             ln_zc = false;
         }
-        if (cold_only && ln_force.empty() && !ln_zc_all_live) lane_put(lane_dev_key(0) + " | one", "off");
+        if (cold_only && ln_force.empty() && !ln_zc_all_live) lane_put(lane_scope_key(0) + " | one", "off");
         if (pk.gguf && cold_only)
             std::fprintf(stderr, "ds4: the one-GPU decode path: off - this GPU's CPU lane is faster for every expert in "
                                  "RAM (the PCIe lane splits only picks read from the disk, without it); v1.1.27's path%s - "
@@ -9655,6 +9670,7 @@ struct Model::Impl {
     // tp 8 (orcarouter's Mix-256G), the 72 readers ~33 GB/s together, the prompt's limit (nsys: each member's thread
     // staging ~20 of 38 s).  All or none (DS4_COPY_PIN=0: none - the staging, as before); zc_pin's chunks count
     bool cp_dma = false;
+    bool flow_copy_dma = false;   // (the prompt path DMAs copied experts from where they lie - copy_experts decides)
 #if defined(_WIN32) && !defined(MAYA_USE_HIP)
     // #794 (Windows, NVIDIA): every GPU's free VRAM in MiB now (-1: the driver's read failed), the current device kept
     std::vector<long long> free_mib_all() const {
@@ -11139,24 +11155,72 @@ struct Model::Impl {
         vg.inter = (int) pk.num("vision.intermediate_size", 2816), vg.patch = (int) pk.num("vision.patch_size", 14);
         vg.merge = (int) pk.num("vision.downsample_ratio", 3), vg.theta = (float) pk.num("vision.rope_theta", 1e4);
         vg.max_tokens = (int) pk.num("vision.max_image_tokens", 1024), vg.out = g.dim;
+        auto f32_to_bf16_vec = [](const std::vector<float>& src, uint16_t* dst) {
+            for (size_t k = 0; k < src.size(); ++k) {
+                uint32_t u = 0;
+                std::memcpy(&u, &src[k], 4);
+                const uint32_t exp = u & 0x7F800000u;
+                if (exp == 0x7F800000u) {
+                    dst[k] = (uint16_t) ((u >> 16) | ((u & 0x007FFFFFu) ? 0x0040u : 0u));
+                } else {
+                    const uint32_t round_bias = 0x7FFFu + ((u >> 16) & 1u);
+                    dst[k] = (uint16_t) ((u + round_bias) >> 16);
+                }
+            }
+        };
         const char* mark[3] = {"image_start", "image_newline", "image_end"};
         for (int i = 0; i < 3; ++i) {
             const Tensor* t = pk.get(mark[i]);
             img_mark[i].resize((size_t) g.dim);
-            if (t == nullptr || t->dtype != "BF16" || t->bytes != (uint64_t) g.dim * 2 || !pk.read(*t, img_mark[i].data())) {
-                err = std::string(mark[i]) + ": not a BF16 row of the model's width";
+            bool ok_mark = false;
+            if (t != nullptr && t->dtype == "BF16" && t->bytes == (uint64_t) g.dim * 2) {
+                ok_mark = pk.read(*t, img_mark[i].data());
+            } else if (t != nullptr && t->dtype == "F32" && t->bytes == (uint64_t) g.dim * 4) {
+                std::vector<float> tmp((size_t) g.dim);
+                if (pk.read(*t, tmp.data())) {
+                    f32_to_bf16_vec(tmp, img_mark[i].data());
+                    ok_mark = true;
+                }
+            }
+            if (!ok_mark) {
+                err = std::string(mark[i]) + ": not a BF16/F32 row of the model's width";
                 return false;
             }
         }
         const double t0 = now_ms();
         Dev& d = devs[0];
         std::string not_bf16;   // (a quant's own copy of the tower in another type - turboderp's EXL3: F16, #886)
-        auto read = [this, &not_bf16](const std::string& n, std::vector<int64_t>& shape, void* dst) {
+        auto read_one = [this, &not_bf16, &f32_to_bf16_vec](const Tensor* t, const std::string& n, void* dst) -> bool {
+            if (t != nullptr && t->dtype != "BF16" && t->dtype != "F32" && not_bf16.empty()) not_bf16 = n + " is " + t->dtype;
+            if (t == nullptr || (t->dtype != "BF16" && t->dtype != "F32")) return false;
+            if (dst == nullptr) return true;
+            if (t->dtype == "BF16") return pk.read(*t, dst);
+            std::vector<float> tmp((size_t) (t->bytes / 4));
+            if (!pk.read(*t, tmp.data())) return false;
+            f32_to_bf16_vec(tmp, (uint16_t*) dst);
+            return true;
+        };
+        auto read = [this, &read_one](const std::string& n, std::vector<int64_t>& shape, void* dst) {
             const Tensor* t = pk.get(n);
-            if (t != nullptr && t->dtype != "BF16" && not_bf16.empty()) not_bf16 = n + " is " + t->dtype;
-            if (t == nullptr || t->dtype != "BF16") return false;
-            shape = t->shape;
-            return dst == nullptr || pk.read(*t, dst);
+            if (t != nullptr) {
+                shape = t->shape;
+                return read_one(t, n, dst);
+            }
+            const std::string suf = ".mlp.w1.weight";
+            if (n.size() > suf.size() && n.compare(n.size() - suf.size(), suf.size(), suf) == 0) {
+                const std::string pfx = n.substr(0, n.size() - suf.size());
+                const Tensor* tg = pk.get(pfx + ".mlp.gate.weight");
+                const Tensor* tu = pk.get(pfx + ".mlp.up.weight");
+                if (tg != nullptr && tu != nullptr && tg->shape.size() == 2 && tg->shape == tu->shape) {
+                    shape = {tg->shape[0] * 2, tg->shape[1]};
+                    if (dst == nullptr) return read_one(tg, pfx + ".mlp.gate.weight", nullptr) &&
+                                               read_one(tu, pfx + ".mlp.up.weight", nullptr);
+                    const size_t half_elems = (size_t) tg->shape[0] * (size_t) tg->shape[1];
+                    return read_one(tg, pfx + ".mlp.gate.weight", dst) &&
+                           read_one(tu, pfx + ".mlp.up.weight", (uint16_t*) dst + half_elems);
+                }
+            }
+            return false;
         };
         if (!vt.load(vg, d.id, read, err)) {
             if (!not_bf16.empty())
@@ -11177,7 +11241,7 @@ struct Model::Impl {
         CK(cudaSetDevice(d.id));
         CK(mem_info(&d.free0, &d.total));   // (the split sees what the tower left)
         if (o.verbose)
-            std::fprintf(stderr, "ds4: vision tower (%d blocks) for CUDA%d: its weights %.0f MiB in pinned RAM, a picture's "
+            std::fprintf(stderr, "ds4: vision tower (%d blocks) for CUDA%d: its weights %.0f MiB in host RAM, a picture's "
                                  "room %.0f MiB (%s), up to %d patches, %.1f s\n",
                          vg.layers, d.id, (double) vt.host_bytes() / (1 << 20), (double) vt.room_bytes() / (1 << 20),
                          vis_mode == kVisResident ? "kept on the GPU for the run" : "lent for each picture",
@@ -11864,6 +11928,15 @@ struct Model::Impl {
         return std::clamp(per_job / unit * unit, unit, 64);
     }
 
+    // (DS4_LANE_PAR_QUANT=1) the inputs' quantization to Q8_K split over the lane's pool by blocks (each block's bytes
+    // depend on its 256 values alone, so the same bytes): the experts' input, and each slot's h before the down
+    static bool lane_par_quant() {
+        static const bool on = [] {
+            const char* v = ds4_env("DS4_LANE_PAR_QUANT");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on;
+    }
     void cpu_experts_iq(const Layer& l, const float* x, const std::vector<Ent>& ents, size_t ldx, const int* ord) {
         if (lane_par_layer(l)) return cpu_experts_par(l, x, ents, ldx, ord);
         const int E = g.dim, FF = g.ff, FFh = FF / NH, Eh = E / NH, ne = (int) ents.size();
@@ -11899,15 +11972,33 @@ struct Model::Impl {
             const int t = en.tok[i];
             return aq + (size_t) (t < kWin ? t : kWin + en.slot0 + i) * E * 4;
         };
+        const bool par_q = lane_par_quant() && !pools.empty();
         {
+            struct QaItem {
+                const float* src;
+                uint8_t* dst;
+            };
+            std::vector<QaItem> qa;
             bool done[kWin] = {};
             for (const Ent& en : ents)
                 for (int i = 0; i < en.n; ++i) {
                     const int t = en.tok[i];
                     if (t < kWin && done[t]) continue;
                     if (t < kWin) done[t] = true;
-                    gg::iq_cpu_quant(fm.gu_act, x + (size_t) t * ldx, E, x_act(en, i));
+                    qa.push_back({x + (size_t) t * ldx, x_act(en, i)});
                 }
+            const int nqa = (int) qa.size(), nb = fm.gu_blk > 0 ? E / fm.gu_blk : 0;
+            if (par_q && nb > 0 && nqa * nb > 1) {   // (jobs of bpb blocks of one row each)
+                const int W = std::max(1, pools[0]->size());
+                const int bpb = std::max(2, (nqa * nb + W - 1) / W), jpt = (nb + bpb - 1) / bpb;
+                pools[0]->run(nqa * jpt, [&](int j) {
+                    const int it = j / jpt, b0 = (j % jpt) * bpb, cnt = std::min(bpb, nb - b0);
+                    gg::iq_cpu_quant(fm.gu_act, qa[(size_t) it].src + (size_t) b0 * fm.gu_blk, cnt * fm.gu_blk,
+                                     qa[(size_t) it].dst + (size_t) b0 * fm.gu_blk_bytes);
+                });
+            } else {
+                for (const QaItem& q : qa) gg::iq_cpu_quant(fm.gu_act, q.src, E, q.dst);
+            }
         }
         std::function<void(int)> f[4];
         for (int X = 0; X < NH; ++X)
@@ -11926,10 +12017,24 @@ struct Model::Impl {
                                    r0 - X * FFh, r1 - X * FFh, lim);
             };
         run_nodes(ne * GB, f);
-        for (const Ent& en : ents)
-            for (int i = 0; i < en.n; ++i)
-                gg::iq_cpu_quant(fm.d_act, c_xhd.data() + (size_t) (en.slot0 + i) * FF, FF,
-                                 aq + (size_t) (kWin + en.slot0 + i) * E * 4);
+        {
+            std::vector<int> slots;
+            for (const Ent& en : ents)
+                for (int i = 0; i < en.n; ++i) slots.push_back(en.slot0 + i);
+            const int nsl = (int) slots.size(), nb = fm.d_blk > 0 ? FF / fm.d_blk : 0;
+            if (par_q && nb > 0 && nsl * nb > 1) {   // (jobs of 2 blocks of one slot's h each)
+                constexpr int kBpb = 2;
+                const int jpt = (nb + kBpb - 1) / kBpb;
+                pools[0]->run(nsl * jpt, [&](int j) {
+                    const int sl = slots[(size_t) (j / jpt)], b0 = (j % jpt) * kBpb, cnt = std::min(kBpb, nb - b0);
+                    gg::iq_cpu_quant(fm.d_act, c_xhd.data() + (size_t) sl * FF + (size_t) b0 * fm.d_blk,
+                                     cnt * fm.d_blk, aq + (size_t) (kWin + sl) * E * 4 + (size_t) b0 * fm.d_blk_bytes);
+                });
+            } else {
+                for (int sl : slots)
+                    gg::iq_cpu_quant(fm.d_act, c_xhd.data() + (size_t) sl * FF, FF, aq + (size_t) (kWin + sl) * E * 4);
+            }
+        }
         for (int X = 0; X < NH; ++X)
             f[X] = [&, X](int j) {
                 const Ent& en = ents[(size_t) (ord != nullptr ? ord[j / DB] : j / DB)];
@@ -16569,11 +16674,14 @@ struct Model::Impl {
                     po = ord;
                 }
                 if (!ents.empty()) {
+                    const int64_t misses0 = store ? store->counts().misses.load(std::memory_order_relaxed) : 0;
                     const double tc = now_ms();
                     if (store && store->covers(l.il)) cpu_experts_store(l, &r.x[0][0], ents, (size_t) kMaxDim, po);
                     else cpu_experts(l, &r.x[0][0], ents, (size_t) kMaxDim, po);
                     lt.c_ms = now_ms() - tc;
                     lt.n_cpu = (int) ents.size();
+                    if (store && store->counts().misses.load(std::memory_order_relaxed) != misses0) lt.warm = false;
+                    if (T > 1 && nslots != (int) ents.size()) lt.warm = false;   // (multi-token reuse: not a 1-tok/expert CPU sample)
                     const int D = g.dim;
                     // (DS4_LANE_PARITY: each slot's output as its pick's own part - the device sums it in the pick's
                     //  place, as it would have summed the expert from its VRAM; no weighted sum here.  A tensor-parallel
@@ -16768,6 +16876,16 @@ struct Model::Impl {
         return std::string(MAYA_VERSION) + " " + __DATE__ + " " + __TIME__ + " | " + o.pack + " | " + bus + " " +
                prop.name;
     }
+    // Scope cached "lane" / "one" verdicts by runtime mode (threads, RAM store / pinned store) so an
+    // uncached or differently configured run cannot poison subsequent decode sessions.
+    std::string lane_scope_key(int di) const {
+        std::string k = lane_dev_key(di);
+        if (o.cpu_threads > 0) k += " | t" + std::to_string(o.cpu_threads);
+        if (o.ssd_cache_gb != 0.0) {
+            k += " | store";
+        }
+        return k;
+    }
     void lane_put(const std::string& key, const std::string& vals) {
         if (!ln_file.empty())
             pcie::cal_put(ln_file, key, vals,
@@ -16803,7 +16921,7 @@ struct Model::Impl {
             const double room = std::max(0.0, (double) fr - (double) keep_b(d)) * o.vram_experts;
             if (exp_b <= room) continue;   // (every expert of its layers fits)
             if (ln_force.empty() &&
-                pcie::baseline_lane_off(ln_force, pcie::cal_get(ln_file, lane_dev_key((int) di) + " | lane"))) continue;
+                pcie::baseline_lane_off(ln_force, pcie::cal_get(ln_file, lane_scope_key((int) di) + " | lane"))) continue;
             void* v = nullptr;
             if (cudaMalloc(&v, (size_t) D.slots * stride) != cudaSuccess) {   // (none: this GPU's CPU lane alone)
                 cudaGetLastError();
@@ -17083,7 +17201,6 @@ struct Model::Impl {
             ln_job.ab = -1;
         }
         lt.t0 = now_ms();
-        lt.warm = false;   // (lane_answer: no timing of a window's CPU lane)
         const LaneDev& D = ln_dev[(size_t) C.dev];
         // the window's distinct experts: (tokens, expert), in RAM ones the candidates
         std::vector<std::pair<int, int>> ex;   // (-tokens, expert)
@@ -17100,6 +17217,10 @@ struct Model::Impl {
                 a = b;
             }
         }
+        // Keep CPU-lane retiming symmetric with stream-lane retiming in speculative windows: when every pick is
+        // warm in RAM and single-token per expert (checked in serve_lane), lane_note updates C.cost.c under the
+        // same concurrent memory load as C.cost.p instead of racing loaded PCIe time against unloaded startup CPU time.
+        lt.warm = (n_cold == 0);
         std::sort(ex.begin(), ex.end());
         const pcie::Costs& k = C.cost;
         int ns = 0;
@@ -17201,7 +17322,7 @@ struct Model::Impl {
         bool off = true;   // (every class of its GPU off: the next start takes no slots there)
         for (const LaneCls& K : ln_cls)
             if (K.dev == C.dev && K.stream && pcie::verdicts_allow(K.ab[0].verdict, K.ab[1].verdict, K.cold)) off = false;
-        if (off && !ln_zc_all_live) lane_put(lane_dev_key(C.dev) + " | lane", "off");
+        if (off && !ln_zc_all_live) lane_put(lane_scope_key(C.dev) + " | lane", "off");
     }
 
     // decode's check over whole decode steps (#329): lane_ab times one layer's lanes, where the split wins - and the
@@ -17268,7 +17389,7 @@ struct Model::Impl {
             for (const LaneCls& C : ln_cls)
                 if (C.stream && std::find(seen.begin(), seen.end(), C.dev) == seen.end()) {
                     seen.push_back(C.dev);
-                    if (!ln_zc_all_live) lane_put(lane_dev_key(C.dev) + " | lane", "off");
+                    if (!ln_zc_all_live) lane_put(lane_scope_key(C.dev) + " | lane", "off");
                 }
         }
     }
@@ -17676,6 +17797,9 @@ struct Model::Impl {
         // the layers that stream; the GPUs none of whose layers do give their slots back (and the times file says so).
         // (DS4_STREAM=2, tests: the slots kept, nothing streams - the CPU lane alone with the experts' placement of a
         // start that streams, the baseline a streaming run's answers compare with bit for bit)
+        std::vector<char> dev_timed_ok(ln_dev.size(), 0);
+        for (const LaneCls& C : ln_cls)
+            if (C.cost.ok() && (size_t) C.dev < dev_timed_ok.size()) dev_timed_ok[(size_t) C.dev] = 1;
         for (const Layer& l : L) {
             const int ci = cls_of[(size_t) l.il];
             if (ci < 0 || !ln_cls[(size_t) ci].cost.ok() || hold) continue;
@@ -17690,7 +17814,8 @@ struct Model::Impl {
         for (size_t di = 0; di < ln_dev.size(); ++di) {
             LaneDev& D = ln_dev[di];
             if (D.vram == nullptr || hold) continue;
-            if (ln_force.empty() && !ln_zc_all_live) lane_put(lane_dev_key((int) di) + " | lane", D.on ? "on" : "off");
+            if (ln_force.empty() && !ln_zc_all_live && (D.on || dev_timed_ok[di]))
+                lane_put(lane_scope_key((int) di) + " | lane", D.on ? "on" : "off");
             if (!D.on || D.direct) lane_free((int) di);
             n_on += D.on;
         }
@@ -24248,6 +24373,27 @@ struct Model::Impl {
     // `spec` each run is a verify window (its backups kept, its drafter rings left for verify_multi to seed with the
     // rows it keeps), without it every row seeds its conversation's drafter rings here
     bool step_runs(const int* sv, const int* const* toks, const int* lens, int n, bool spec, std::string& err) {
+        // DS4_TRUNK_HOST_TIMING=1 (off by default): the host's time in a step, without a profiler - pre (the plan and the
+        // window's setup), launch (the layers' launches), sync (the wait for the step's GPU work), tick (cache_tick), and
+        // the gap since the previous step ended (the drafter, the sampler, the host between steps); every 50 steps one line
+        static const bool host_timing = [] {
+            const char* v = ds4_env("DS4_TRUNK_HOST_TIMING");
+            return v != nullptr && std::strcmp(v, "1") == 0;
+        }();
+        struct HostTiming {
+            double last = 0, pre = 0, launch = 0, sync = 0, tick = 0, gap = 0, rows = 0;
+            int count = 0, gaps = 0;
+        };
+        static thread_local HostTiming timing;
+        const double ht_entry = host_timing ? now_ms() : 0;
+        const double ht_gap = host_timing && timing.last != 0 ? ht_entry - timing.last : 0;
+        struct HostExit {
+            bool enabled;
+            HostTiming& timing;
+            ~HostExit() { if (enabled) timing.last = now_ms(); }
+        } ht_exit{host_timing, timing};
+        double ht_pre = 0, ht_launch = 0, ht_sync = 0, ht_tick = 0;
+
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
         if (peer_ar_failed.load(std::memory_order_relaxed)) {
             err = "peer all-reduce failed; model reload required";
@@ -24333,6 +24479,7 @@ struct Model::Impl {
         prof_T = T;
         n_logits = T;
         logits_all = false;
+        if (host_timing) ht_pre = now_ms() - ht_entry;
         const double tl = now_ms();
         spec_win = spec;
         ok = par ? forward_par(0, T, err) : forward_serial(0, T, err);
@@ -24347,7 +24494,10 @@ struct Model::Impl {
             Dev& d = devs[(size_t) head_dev];
             cudaSetDevice(d.id);
             const double th = now_ms();
+            if (host_timing) ht_launch = now_ms() - ht_entry - ht_pre;
+            const double ht_sync_start = host_timing ? now_ms() : 0;
             const cudaError_t se = cudaStreamSynchronize(d.st);
+            if (host_timing) ht_sync += now_ms() - ht_sync_start;
             st.head_ms += now_ms() - th;
             if (se != cudaSuccess) {
                 err = std::string("the multi step: ") + cudaGetErrorString(se);
@@ -24359,7 +24509,9 @@ struct Model::Impl {
             prof_collect(false);
             for (int i = 0; i < n; ++i) sqs[(size_t) sv[i]].pos += lens[i];
             st.tokens += T;
+            const double ht_tick_start = host_timing ? now_ms() : 0;
             cache_tick(T);
+            if (host_timing) ht_tick = now_ms() - ht_tick_start;
             // each row's conversation's drafter rings, from its row's taps (its own step's seeding, a row at a time;
             // a verify window's: verify_multi, with the rows it keeps)
             for (int t = 0; ok && !spec && t < T && g.n_mtp > 0; ++t) {
@@ -24375,6 +24527,19 @@ struct Model::Impl {
             }
             mruns.clear();
         }
+        if (host_timing && ok) {
+            timing.pre += ht_pre; timing.launch += ht_launch; timing.sync += ht_sync; timing.tick += ht_tick;
+            timing.rows += T; ++timing.count;
+            if (ht_gap > 0) { timing.gap += ht_gap; ++timing.gaps; }
+            if (timing.count == 50) {
+                std::fprintf(stderr, "ds4: trunk host timing n=50 pre_ms=%.3f launch_ms=%.3f sync_ms=%.3f tick_ms=%.3f gap_ms=%.3f rows=%.2f\n",
+                             timing.pre / 50, timing.launch / 50, timing.sync / 50, timing.tick / 50,
+                             timing.gaps ? timing.gap / timing.gaps : 0, timing.rows / 50);
+                timing.pre = timing.launch = timing.sync = timing.tick = timing.gap = timing.rows = 0;
+                timing.count = timing.gaps = 0;
+            }
+        }
+
         mrows.assign(wp.rseq, wp.rseq + T);
         wp.nrow = 0;
         seq_unpark();

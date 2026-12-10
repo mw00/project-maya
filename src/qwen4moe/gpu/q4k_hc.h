@@ -63,41 +63,56 @@ Q4_DEV float q4k_hc_seg_dot(const uint8_t * row, const float * x, int e0, int n,
 // group past the last output element, or an empty rank) calls the shuffle anyway and returns +0 (rule R5).
 template <uint32_t TYPE>
 Q4_DEV float q4k_hc_row_dot(const q4_item & it, const uint8_t * row, const float * x, int k) {
-    const int lr    = q4_seg_len(k);
-    float     lanes = 0.0f;  // this lane's chain
-    switch (lr) {
-        case 1:
-            for (int s = q4_lane16(it); s < k; s += 16) {
-                lanes = q4k_hc_seg_dot<TYPE, 1>(row, x, s, 1, lanes);
+    if constexpr (TYPE == q4::T_I8G128) {
+        const float * sc    = k > 0 ? reinterpret_cast<const float *>(row + k) : nullptr;
+        const int     lr    = q4_seg_len(k);
+        float         lanes = 0.0f;
+        for (int s = q4_lane16(it); s * lr < k; s += 16) {
+            const int e0 = s * lr;
+            const int n  = k - e0 < lr ? k - e0 : lr;
+            for (int j = 0; j < n; ++j) {
+                const int e = e0 + j;
+                lanes       = q4_fma((float) (int8_t) row[e] * sc[e >> 7], x[e], lanes);
             }
-            break;
-        case 2:
-            for (int s = q4_lane16(it); s * 2 < k; s += 16) {
-                lanes = q4k_hc_seg_dot<TYPE, 2>(row, x, s * 2, k - s * 2 < 2 ? k - s * 2 : 2, lanes);
-            }
-            break;
-        case 4:
-            for (int s = q4_lane16(it); s * 4 < k; s += 16) {
-                lanes = q4k_hc_seg_dot<TYPE, 4>(row, x, s * 4, k - s * 4 < 4 ? k - s * 4 : 4, lanes);
-            }
-            break;
-        case 8:
-            for (int s = q4_lane16(it); s * 8 < k; s += 16) {
-                lanes = q4k_hc_seg_dot<TYPE, 8>(row, x, s * 8, k - s * 8 < 8 ? k - s * 8 : 8, lanes);
-            }
-            break;
-        case 16:
-            for (int s = q4_lane16(it); s * 16 < k; s += 16) {
-                lanes = q4k_hc_seg_dot<TYPE, 16>(row, x, s * 16, k - s * 16 < 16 ? k - s * 16 : 16, lanes);
-            }
-            break;
-        default:
-            for (int s = q4_lane16(it); s * 32 < k; s += 16) {
-                lanes = q4k_hc_seg_dot<TYPE, 32>(row, x, s * 32, k - s * 32 < 32 ? k - s * 32 : 32, lanes);
-            }
-            break;
+        }
+        return q4_sum16(it, lanes);
+    } else {
+        const int lr    = q4_seg_len(k);
+        float     lanes = 0.0f;  // this lane's chain
+        switch (lr) {
+            case 1:
+                for (int s = q4_lane16(it); s < k; s += 16) {
+                    lanes = q4k_hc_seg_dot<TYPE, 1>(row, x, s, 1, lanes);
+                }
+                break;
+            case 2:
+                for (int s = q4_lane16(it); s * 2 < k; s += 16) {
+                    lanes = q4k_hc_seg_dot<TYPE, 2>(row, x, s * 2, k - s * 2 < 2 ? k - s * 2 : 2, lanes);
+                }
+                break;
+            case 4:
+                for (int s = q4_lane16(it); s * 4 < k; s += 16) {
+                    lanes = q4k_hc_seg_dot<TYPE, 4>(row, x, s * 4, k - s * 4 < 4 ? k - s * 4 : 4, lanes);
+                }
+                break;
+            case 8:
+                for (int s = q4_lane16(it); s * 8 < k; s += 16) {
+                    lanes = q4k_hc_seg_dot<TYPE, 8>(row, x, s * 8, k - s * 8 < 8 ? k - s * 8 : 8, lanes);
+                }
+                break;
+            case 16:
+                for (int s = q4_lane16(it); s * 16 < k; s += 16) {
+                    lanes = q4k_hc_seg_dot<TYPE, 16>(row, x, s * 16, k - s * 16 < 16 ? k - s * 16 : 16, lanes);
+                }
+                break;
+            default:
+                for (int s = q4_lane16(it); s * 32 < k; s += 16) {
+                    lanes = q4k_hc_seg_dot<TYPE, 32>(row, x, s * 32, k - s * 32 < 32 ? k - s * 32 : 32, lanes);
+                }
+                break;
+        }
+        return q4_sum16(it, lanes);
     }
-    return q4_sum16(it, lanes);
 }
 
 // ----------------------------------------------------------------------------------------------------------------
@@ -132,6 +147,42 @@ Q4_DEV void q4k_hc_up_mix(const q4_item & it, unsigned char * lds, const q4a_hc_
     if (live && q4_lane16(it) == 0) {  // one lane of the group: all 16 hold the same bits after q4_sum16
         a.mixed[(int64_t) t * a.ldm + i] = sum * (1.0f / (float) a.hc);
     }
+}
+
+// Precomputed-gate stream mixer (for FITQ or arbitrary gate weights): given gate[T][hc*n_embd] and xn[T][ldx],
+// computes mixed[t][i] = (1/hc) * sum_{s=0..hc-1} xn[t, s*n_embd + i] * q4x_sigmoid(gate[t, s*n_embd + i])
+// in the exact canonical stream order of q4k_hc_up_mix. Grid: (ceil(T * n_embd / NT), 1, 1).
+struct q4a_hc_mix_gate {
+    const float * gate   = nullptr;  // [T][hc * n_embd]
+    const float * xn     = nullptr;  // [T][ldx]
+    float *       mixed  = nullptr;  // [T][ldm]
+    int32_t       ldg    = 0;        // stride of gate (>= hc * n_embd)
+    int32_t       ldx    = 0;
+    int32_t       ldm    = 0;
+    int32_t       T      = 0;
+    int32_t       hc     = 0;
+    int32_t       n_embd = 0;
+};
+
+template <int NT>
+Q4_DEV void q4k_hc_mix_gate(const q4_item & it, unsigned char * lds, const q4a_hc_mix_gate & a) {
+    static_assert(NT % 64 == 0 && NT <= Q4_NT_MAX, "q4k_hc_mix_gate: NT must be 64..Q4_NT_MAX");
+    (void) lds;
+    const int64_t idx = (int64_t) it.bx() * NT + it.tid();
+    const int64_t tot = (int64_t) a.T * a.n_embd;
+    if (idx >= tot) {
+        return;
+    }
+    const int64_t t   = idx / a.n_embd;
+    const int64_t i   = idx - t * a.n_embd;
+    const float * gr  = a.gate + t * a.ldg;
+    const float * xr  = a.xn + t * a.ldx;
+    float         sum = 0.0f;
+    for (int s = 0; s < a.hc; ++s) {
+        const float p = xr[(int64_t) s * a.n_embd + i] * q4x_sigmoid(gr[(int64_t) s * a.n_embd + i]);
+        sum           = sum + p;
+    }
+    a.mixed[t * a.ldm + i] = sum * (1.0f / (float) a.hc);
 }
 
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
@@ -182,12 +233,20 @@ inline void q4a_check_hc_mix(const q4a_hc_mix & a) {
     int         qk = 0, bytes = 0;
     std::string why;
     const int64_t d = (int64_t) a.hc * a.n_embd;
-    if (!q4d_block_of(a.w_up.type, qk, bytes)) {
+    if (a.w_up.type == q4::T_I8G128) {
+        if (a.w_up.n_in <= 0 || (a.w_up.n_in % 128) != 0) {
+            why = "n_in must be a positive multiple of 128 for i8g128";
+        } else if (a.w_up.row_bytes != q4_i8g128_row_bytes(a.w_up.n_in)) {
+            why = "row_bytes does not match i8g128 and n_in";
+        }
+    } else if (!q4d_block_of(a.w_up.type, qk, bytes)) {
         why = "no decoder for the gate weight's type";
     } else if (a.w_up.n_in <= 0 || a.w_up.n_in % qk != 0) {
         why = "n_in must be a positive multiple of the block size";
     } else if (a.w_up.row_bytes != (uint64_t) (a.w_up.n_in / qk) * (uint64_t) bytes) {
         why = "row_bytes does not match the type and n_in";
+    }
+    if (!why.empty()) {
     } else if (a.w_up.experts != nullptr || a.w_up.expert_stride != 0) {
         why = "the gate weight is one 2-D matrix";
     } else if (a.w_up.data == nullptr) {
@@ -228,10 +287,12 @@ inline void q4a_check_hc_combine(const q4a_hc_combine & a) {
 // the launchers (gpu/q4g_hc.cu for CUDA, HIP and the emulation; sycl/q4s_hc.cpp for SYCL)
 #if defined(Q4_GPU_SYCL)
 void q4s_hc_up_mix(sycl::queue & q, const q4a_hc_mix & a);
+void q4s_hc_mix_gate(sycl::queue & q, const q4a_hc_mix_gate & a);
 void q4s_hc_combine(sycl::queue & q, const q4a_hc_combine & a);
 void q4s_hc_check(sycl::queue & q);  // at context creation (rule R4): every instance runs NT items here
 #else
 void q4g_hc_up_mix(q4g_stream_t s, const q4a_hc_mix & a);
+void q4g_hc_mix_gate(q4g_stream_t s, const q4a_hc_mix_gate & a);
 void q4g_hc_combine(q4g_stream_t s, const q4a_hc_combine & a, bool prompt_fast = false);
 void q4g_hc_check();  // at context creation (rule R4): every instance runs NT threads on the current device
 #endif

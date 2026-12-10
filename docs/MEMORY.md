@@ -11,7 +11,10 @@ model on the GPU, the rest in RAM, and reads anything that doesn't fit from your
 ## The table
 
 Sizes in GB. "Whole model" is the memory the setup counts to keep every part of the model in VRAM + RAM; "Recommended"
-adds room for the system and the default context.
+adds room for the system and the default context. "AMD" in the table means the AMD GPUs Maya's HIP build supports:
+RX 7900 XT / XTX (`gfx1100`), RX 9070 / AI PRO R9700 (`gfx1201`), Strix Halo / Gorgon Halo (`gfx1151`), plus
+experimental RX 6800 / 6900 (`gfx1030`) and Instinct / Vega 20 — see [What you need](../README.md#what-you-need) and
+[docs/AMD_MAYA.md](AMD_MAYA.md).
 
 | Model | Quant | Download | Whole model | **Recommended (VRAM + RAM)** | Runs on |
 |---|---|---|---|---|---|
@@ -55,7 +58,7 @@ adds room for the system and the default context.
 \* Mac (Apple Silicon) support is experimental, GLM-5.3-Flash's GGUF quants only.
 ¹ DeepSeek's download includes its n-gram (Engram) tables, which always stay on the SSD and never count toward memory.
 ² Qwen's n-gram table also stays on the SSD.
-⁴ Hy4-Flash on AMD: Linux - a Strix Halo / Gorgon Halo (below), or Radeon cards; with an AMD GPU on Windows it is experimental (the setup offers it, not tested by us: [AMD_MAYA.md](AMD_MAYA.md#hy4-flash-under-windows-experimental)).
+⁴ Hy4-Flash on AMD: Linux - a Strix Halo / Gorgon Halo (below), or supported Radeon cards ([What you need](../README.md#what-you-need)); with an AMD GPU on Windows it is experimental (the setup offers it, not tested by us: [AMD_MAYA.md](AMD_MAYA.md#hy4-flash-under-windows-experimental)).
 ³ Hy4-Flash's download is the model file (44.8 GB for Maya-XS, 68.4 GB for Maya-M, 89.5 GB for Maya-L) and one n-gram table (63.4 GB) that every size shares; the table
 stays on the SSD, is read page by page and never counts toward memory. About 110 GB of disk in all for Maya-XS. Tencent's own
 Q4_K_M (AngelSlim) is a 105 GB model file with the same table; all of its experts fit in about 108 GB of VRAM.

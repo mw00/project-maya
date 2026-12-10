@@ -48,27 +48,38 @@ def args(**kw) -> SimpleNamespace:
 
 class Picker(unittest.TestCase):
     def test_rows_and_default(self):
-        with patch.object(maya, "choose", return_value=0) as choose:
+        with patch.object(maya, "qwen4_fitq_runs_here", return_value=True):
+            with patch.object(maya, "choose", return_value=0) as choose:
+                self.assertEqual(maya.choose_intel_model(args(), {}), maya.QWEN4)
+            rows, default = choose.call_args.args[2], choose.call_args.args[3]
+            self.assertEqual(rows[0][0], maya.QWEN4_SHOWN)           # (Qwen4-35B-A3B first and recommended with FITQ)
+            self.assertEqual(rows[0][1], "recommended")
+            self.assertEqual(rows[1][0], maya.IK2_SHOWN)
+            self.assertEqual(rows[2][0], maya.INTEL_GLM_SHOWN)
+            self.assertIn("experimental", rows[2][1])
+            self.assertEqual(len(rows), 3)
+            self.assertEqual(default, 0)
+            with patch.object(maya, "choose", return_value=1):
+                self.assertEqual(maya.choose_intel_model(args(), {}), maya.IK2)
+            with patch.object(maya, "choose", return_value=2):
+                self.assertEqual(maya.choose_intel_model(args(), {}), QUANT)
+        with patch.object(maya, "qwen4_fitq_runs_here", return_value=False), \
+                patch.object(maya, "choose", return_value=1) as choose:
             self.assertEqual(maya.choose_intel_model(args(), {}), maya.IK2)
-        rows, default = choose.call_args.args[2], choose.call_args.args[3]
-        self.assertEqual(rows[0][0], maya.IK2_SHOWN)                 # (Inkling 2 Mini first, as before)
-        self.assertEqual(rows[1][0], maya.INTEL_GLM_SHOWN)
-        self.assertIn("experimental", rows[1][1])
-        self.assertEqual(rows[2][0], maya.QWEN4_SHOWN)               # (Qwen4-35B-A3B last: maya-qwen4moe on SYCL)
-        self.assertEqual(len(rows), 3)
-        self.assertEqual(default, 0)
-        with patch.object(maya, "choose", return_value=1):
-            self.assertEqual(maya.choose_intel_model(args(), {}), QUANT)
+            self.assertEqual(choose.call_args.args[3], 1)            # (FITQ does not fit: Inkling stays default)
 
     def test_yes_keeps_inkling(self):
-        with patch.object(maya, "say"):
+        with patch.object(maya, "say"), patch.object(maya, "qwen4_fitq_runs_here", return_value=True):
+            self.assertEqual(maya.choose_intel_model(args(yes=True), {}), maya.QWEN4)
+        with patch.object(maya, "say"), patch.object(maya, "qwen4_fitq_runs_here", return_value=False):
             self.assertEqual(maya.choose_intel_model(args(yes=True), {}), maya.IK2)
 
     def test_default_follows_the_setup_before(self):
         prev = {"backend": "intel", "args": ["--glm-pack", "x"], "installer": {"quant": QUANT}}
-        with patch.object(maya, "choose", return_value=1) as choose:
+        with patch.object(maya, "qwen4_fitq_runs_here", return_value=True), \
+                patch.object(maya, "choose", return_value=2) as choose:
             maya.choose_intel_model(args(), prev)
-        self.assertEqual(choose.call_args.args[3], 1)
+        self.assertEqual(choose.call_args.args[3], 2)
 
     def test_model_name_accepted(self):
         for name in (maya.INTEL_GLM_ID, QUANT, "GLM-5.3-Flash-Maya-XS"):
