@@ -2639,7 +2639,7 @@ Q4T_CASE(moe_pf_bf16_and_swiglu_rot) {
 #if defined(Q4_GPU_SYCL)
         q4s_fitq_mm_fast_swiglu_bf16(q4t::queue(), a, d_sc.p, sc_n, &caps);
 #else
-        q4g_fitq_mm_fast_swiglu_bf16(nullptr, a, d_sc.p, sc_n, &caps);
+        q4g_fitq_mm_fast_swiglu_bf16(nullptr, a, d_sc.p, sc_n, &caps, 64);
 #endif
         const std::vector<float> y_ref       = d_y_ref.download();
         const std::vector<float> y_fused_f32 = d_y_fused_f32.download();
@@ -2651,7 +2651,7 @@ Q4T_CASE(moe_pf_bf16_and_swiglu_rot) {
 #if defined(Q4_GPU_SYCL)
         q4s_fitq_mm_fast_swiglu_bf16(q4t::queue(), a, d_sc.p, sc_n, &caps);
 #else
-        q4g_fitq_mm_fast_swiglu_bf16(nullptr, a, d_sc.p, sc_n, &caps);
+        q4g_fitq_mm_fast_swiglu_bf16(nullptr, a, d_sc.p, sc_n, &caps, 64);
 #endif
         const std::vector<float> y_bf16_raw = d_y_fused_bf16.download();
         std::vector<uint16_t>    y_bf16((size_t) slots * (size_t) N);

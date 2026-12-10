@@ -3087,7 +3087,7 @@ void q4g_fitq_moe_down_fast(q4g_stream_t s, const q4a_moe & a, float * scratch, 
 }  // namespace
 
 void q4g_fitq_mm_fast_swiglu_bf16(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_t scratch_floats,
-                                  const q4_gpu_caps * caps, int32_t tile_max = 64) {
+                                  const q4_gpu_caps * caps, int32_t tile_max) {
     q4g_fitq_check_w(a.w, "q4g_fitq_mm_fast_swiglu_bf16");
     q4g_fitq_mm_fast(s, a, scratch, scratch_floats, caps, true, tile_max);
 }
