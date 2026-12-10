@@ -2567,7 +2567,7 @@ class dev_backend final : public q4::backend {
                         }
                         const double cu  = (double) std::max(1, dis[(size_t) d].caps.hw_n_cu);
                         const double clk = dis[(size_t) d].clock_khz > 0 ? (double) dis[(size_t) d].clock_khz : 2000000.0;
-                        spd[(size_t) d]  = std::pow(bw, 0.65) * std::pow(cu * clk, 0.35);
+                        spd[(size_t) d]  = bw * std::pow(cu * clk, 0.25);
                     }
                     if (use_speed) {
                         std::vector<uint64_t> u_dev((size_t) n_dev_, 0);
