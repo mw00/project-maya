@@ -2996,10 +2996,7 @@ class dev_backend final : public q4::backend {
                     pt.hop_in[(size_t) s] = static_cast<float *>(take(pt, hop_b, "the inter-GPU hop buffer"));
                 }
             }
-            const char * ahop_env = std::getenv("MAYA_Q4_V70_ASYNC_HOP");
-            const bool   ahop_ok  = (ahop_env == nullptr || ahop_env[0] == '\0' || ahop_env[0] != '0');
-            if (d + 1 < n_dev_ && hop_cap_ > 0 &&
-                (pt.di.backend == "hip" || (pt.di.cc == 70 && !opt_.repeatable && ahop_ok))) {
+            if (d + 1 < n_dev_ && hop_cap_ > 0 && pt.di.backend == "hip") {
                 const uint64_t hop_b = (uint64_t) hop_cap_ * (uint64_t) hp.hc_dim() * sizeof(float);
                 pt.hop_out.resize((size_t) pipe_slots_, nullptr);
                 pt.hop_out_pinned = false;
@@ -4773,8 +4770,7 @@ class dev_backend final : public q4::backend {
             }
         }
 
-        const bool async_hop =
-            ((parts_[0].di.backend == "hip" || parts_[0].di.cc == 70) && !parts_[0].hop_out.empty());
+        const bool async_hop = (parts_[0].di.backend == "hip" && !parts_[0].hop_out.empty());
 
         // Launch worker threads for stages d = 1 .. N-1; main thread drives stage 0 + step building.
         std::vector<std::thread> workers;
@@ -5181,7 +5177,7 @@ class dev_backend final : public q4::backend {
             q4_dev_mtp_step(hp_dev.f, st, h[parity], h[parity ^ 1]);
             return false;
         }
-        const bool     fuse_pick = pick != nullptr && n_dev_ > 1 && hp_dev.di.backend == "hip";
+        const bool     fuse_pick = pick != nullptr && n_dev_ > 1 && (hp_dev.di.backend == "hip" || hp_dev.di.cc == 70);
         const uint64_t dv_tag    = (uint64_t) (uint32_t) (hp_dev.f.draft_vocab >> 7);
         const uint64_t base_key  = ((uint64_t) (uint32_t) st.slot & 0xffffull) |
                                    (((uint64_t) (uint32_t) parity & 1ull) << 16) |
