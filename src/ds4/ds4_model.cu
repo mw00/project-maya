@@ -1210,9 +1210,10 @@ struct Model::Impl {
             std::snprintf(f, sizeof f, "; win_seq %u", win_seq);
             s += f;
             for (size_t di = 0; di < chunks.size() && di < devs.size(); ++di) {
+                if (chunks[di] == nullptr) continue;
                 const Chunk& c = *chunks[di];
-                std::snprintf(f, sizeof f, "; D%d xcnt %u hf %u/%u ha", (int) di,
-                              devs[di].xcnt ? *devs[di].xcnt : 0u,
+                // no xcnt here: it is device memory (dalloc), which the host does not read
+                std::snprintf(f, sizeof f, "; D%d hf %u/%u ha", (int) di,
                               c.hand_flag[0] ? *c.hand_flag[0] : 0u,
                               c.hand_flag[1] ? *c.hand_flag[1] : 0u);
                 s += f;
