@@ -7613,6 +7613,7 @@ void wl_init(Model& M) {
     const bool hip_peer_wl = g_two.on && g_n_peer == 1 && g_offs_all_gpu && !g_peer[0].tab_h.empty() && hip_peer_1to0_ok();
     if (!g_off || (g_two.want && !hip_peer_wl) || dual() || g_kv_streaming || g_par > 1 || (!hip_peer_wl && g_off_draft) || g_off_measure) return;
 #else
+    constexpr bool hip_peer_wl = false;
     if (!g_off || g_two.want || dual() || g_kv_streaming || g_par > 1 || g_off_draft || g_off_measure) return;
 #endif
     bool lend = we && std::atoi(we) > 0;
