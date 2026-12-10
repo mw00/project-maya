@@ -1,0 +1,66 @@
+{
+  "hardware": {
+    "gpu": "NVIDIA GeForce RTX 5080 Laptop GPU",
+    "arch": "sm_120a",
+    "sms": 60,
+    "l2_mib": 48.0,
+    "vram_usable_gib": 15.92,
+    "measured_cold_gddr7_gbs": 810.0,
+    "cuda_toolkit": "12.8.93",
+    "reference_engine": "llama.cpp b13132 (756aea708, CUDA 12.4)"
+  },
+  "model": {
+    "name": "Nanbeige/Nanbeige4.3-3B",
+    "quant": "Q4_K_M",
+    "draft": "Nanbeige4.3-3B-Dflash2-Q4_K_M",
+    "physical_layers": 22,
+    "loops": 2,
+    "logical_layers": 44,
+    "per_token_weight_read_mb": 4201.1
+  },
+  "kernel_microbenchmarks_bw_test": {
+    "status": "11/11 PASS",
+    "q4k_gate_up_b8": {"glmf_ms": 0.061, "bw_ms": 0.055, "bw_gbs": 680, "speedup": 1.11, "cos": 1.0, "max_err": 7.63e-5},
+    "q4k_down_b8": {"glmf_ms": 0.043, "bw_ms": 0.028, "bw_gbs": 673, "speedup": 1.56, "cos": 1.0, "max_err": 1.83e-4},
+    "q6k_head_b8": {"glmf_ms": 0.970, "bw_ms": 0.703, "bw_gbs": 635, "speedup": 1.37, "cos": 1.0, "max_err": 9.16e-5},
+    "q6k_head_b1_cold": {"glmf_ms": 0.517, "glmf_gbs": 810, "bw_ms": 0.586, "cos": 1.0, "max_err": 6.10e-5},
+    "gemm_f16_f32_512x10752": {"ms": 0.615, "tflops_under_load": 55.0, "max_err": 4.10e-6},
+    "flash_attn2_causal_f16_t512": {"scalar_ms": 1.695, "fa2_ms": 0.149, "speedup": 11.39, "cos": 0.99999998, "max_err": 1.95e-5},
+    "flash_attn2_causal_q8_0_t512": {"scalar_ms": 1.908, "fa2_ms": 0.370, "speedup": 5.16, "cos": 0.99999995, "max_err": 4.83e-5}
+  },
+  "back_to_back_f16_matched_148w_256tok": {
+    "llama_plain_tps": {"coding": 78.35, "math": 77.44, "systems": 75.69, "prose": 73.61, "mean": 76.27},
+    "maya_plain_tps": {"coding": 88.33, "math": 75.17, "systems": 78.21, "prose": 78.47, "mean": 80.05},
+    "llama_dflash2_tps": {"coding": 134.03, "math": 177.24, "systems": 140.57, "prose": 148.99, "mean": 150.21},
+    "maya_dflash2_tps": {"coding": 175.76, "math": 211.81, "systems": 164.34, "prose": 177.39, "mean": 182.33},
+    "speedup_plain_mean": 1.050,
+    "speedup_dflash2_vs_llama_dflash2_mean": 1.214,
+    "speedup_dflash2_vs_llama_plain_mean": 2.391
+  },
+  "clean_idle_baselines_150w": {
+    "llama_bench_f16": {"pp512": 5223.07, "pp2048": 4342.29, "tg128": 107.39, "tg256": 105.26},
+    "llama_bench_q8_0": {"pp512": 4492.71, "pp2048": 3461.56, "tg128": 98.59},
+    "maya_v1_f16_plain_mean": 94.02,
+    "maya_v1_f16_dflash2": {"coding": 179.19, "math": 253.12, "systems": 201.91, "prose": 149.48, "mean": 195.93},
+    "maya_v1_q8_0_dflash2": {"coding": 161.18, "math": 236.61, "systems": 183.17, "prose": 165.75, "mean": 186.68},
+    "maya_v4_low_load_peak_dflash2_math": 288.40
+  },
+  "prefill_progression_f16": {
+    "maya_v1_idle_pp512": 768.24,
+    "maya_v1_idle_pp2048": 628.66,
+    "maya_v3_v4_shared_load_pp512": 2889.57,
+    "maya_v3_v4_shared_load_pp2048": 2116.45
+  },
+  "ablations_f16_128tok_low_load": {
+    "dflash2_mma_no_bw_mean": 213.10,
+    "dflash2_dp4a_no_mma_mean": 157.21,
+    "plain_no_graph_mean": 97.17
+  },
+  "verification": {
+    "hip_compat": "PASS",
+    "mma_test": "10/10 PASS",
+    "bw_test": "11/11 PASS",
+    "parity_no_mma_spec_vs_plain": "64/64 EXACT_MATCH",
+    "openai_http_server_smoke": "PASS (models, non-stream chat + <think> split, stream SSE)"
+  }
+}

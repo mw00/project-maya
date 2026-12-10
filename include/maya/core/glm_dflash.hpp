@@ -48,6 +48,19 @@ public:
     bool load(const std::string& path, int dev, std::string& err);
     /// Checks the drafter against the target it serves (hidden size, vocabulary, the trunk layers it reads).
     bool bind(int target_embd, int target_vocab, int target_layers, std::string& err);
+    /// Optional device-resident target embedding table: avoids host dequantization and H2D copy on every draft round,
+    /// enabling full GPU-side embedding lookup inside the captured CUDA graph (Q6_K, Q8_0, Q4_K, Q5_K, BF16, F16, F32).
+    void set_dev_emb(const void* emb_d, int emb_type, int n_vocab);
+    /// Force the draft output head's multi-col GEMV mode (-1 = auto probe, 0 = dp4a, 1 = Tensor Core MMA).
+    /// Setting 0 or 1 upfront enables 3-part CUDA graph capture on the very first draft round without 12 probe rounds.
+    void set_head_mma(int mode);
+    /// Optional custom matvec launcher for the target's output head (e.g. Blackwell sm_120a aligned Q6_K MMA).
+    /// Returning false falls back to the standard glmf::mv head path.
+    using HeadMvFn = bool (*)(const void* w, int w_type, const void* xq, int64_t xq_cstride,
+                              float* y, int n_in, int n_out, int ncol, bool approx, cudaStream_t s);
+    void set_head_mv_fn(HeadMvFn fn, const void* custom_w, int custom_type);
+    /// Call before load() to force device-side target-layer staging (zero PCIe round-trip for single-GPU engines).
+    static void set_default_gpu_stage(bool on);
     int dev() const;
     cudaStream_t stream();                         // its own stream on dev() (created on first use; null on failure)
     size_t bytes() const;                          // device bytes it holds
