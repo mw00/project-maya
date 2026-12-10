@@ -2087,3 +2087,94 @@ message of `a6771379` is history: this section corrects it.
 
 The claims of this section and of `a0/fix/README.md` are read back from the files by `a0/fix/audit.py`
 (`a0/fix/audit.txt`).
+
+## `main` at v1.2.9 merged in; the gate of the merged tree; the Intel build's patch table (2026-12-09 and 2026-12-10)
+
+**Why.** The section before this ended with "#1519 reads `CONFLICTING` against `main`: the next work on it begins with a
+merge." On 2026-12-09 the person asked where the performance work stands and what to do next, and agreed to a plan
+that put the merge first ("sounds like a solid plan. Please do that."); the merge's commits and push are on that word,
+the performance steps that follow are not. The artifacts of this section are in the goal's folder,
+`G018-main-at-v1-2-9-merged/a0` (below: `a0/`).
+
+**The merge (`a650a2d3`).** `main` at `07d488cd`, 10 commits and 17 files past the common base `78a56599`: the release
+v1.2.9 (a hotfix for Intel Arc installs and updates, and a build of Qwen4-35B-A3B with CUDA 12.0), three commits of
+the Intel build's source pass and its test, four of Qwen4-35B-A3B, three of the CI. None of the 17 is a source the
+port twins or shadows (`a0/trunk-files.txt`, `a0/twins-check.out`), so no twin was regenerated and the translator was
+not run; the rules over the whole tree change nothing on the merged tree (`a0/tree-checks.status`). The changelog was
+resolved by a script, line for line - the port's section (lines 7-27) above v1.2.9's (lines 29-36), `## v1.2.8` at
+line 37 - and each of those equalities read again by a script over the three files (`a0/what-both-sides-changed.md`).
+The parity inventory is clean on the merged tree as it stands (117 rows, 1746 items; `a0/parity-check-1.out`).
+
+**What `main`'s new test found, and the commit after the merge (`7c1bccf4`).** Of `main`'s ten commits, three are of
+the Intel build's source pass (`tools/intel_src_pass.py`: a table of the source lines it patches, by number): one
+names a line another commit had moved, one adds a tools test that runs every call of the pass on the tree's sources,
+one lets the pass find a line by its text where the table names every line that holds it. Where a text is on one
+line of its file the number is a hint; where it is on several, the number must be the line. This branch had moved
+four such lines - `32c218f2` (the two-thread handing) added an `#include` at line 66 of `src/core/glm_fast_path.cu`,
+so every line below it is one lower, and the branch's commits in `fast_setup` and in the prompt path moved two more
+- and the test failed on the merged tree. The four numbers were mapped from `main`'s file to this branch's by the two
+files' matching blocks, the two lines equal in each case (`a0/intel-src-pass/`), and mended in `7c1bccf4`, in the
+form Maya's own history keeps for it (`92aa32bb`: the commit that moved the line named). With them the pass runs
+clean on both of the configure's calls, and the test passes (5 of 5).
+
+**The checks of the tree** (`a0/pysuite-*-status.log`, `a0/pysuite-failures.txt`, `a0/tree-checks.status`).
+Maya's Python suites beside `main`'s own on its tree, each a plain checkout: on the merged tree `serve` ran 1622
+tests and `tools` 1888; on `main` at v1.2.9 itself 1574 and 1795. The same three fail on both trees, name for name
+(`serve.test_telemetry.ReaderProcess.test_a_crash_says_its_last_words`,
+`tools.test_maya_hip.HipSetupTests.test_first_run_without_backend_picks_hip_on_an_amd_only_pc`,
+`tools.test_setup_hy4.Fit.test_the_step`). One failed on the merged tree and not on `main`'s:
+`tools.test_intel_src_pass.IntelSrcPass.test_every_configure_invocation_runs_clean_on_the_tree`, the one above; it
+passes since `7c1bccf4`. The pipeline's three selftests 3 of 3, the port's script tests 150 in six modules, the
+parity map's tests 31.
+
+**The build** (23:07 to 23:40 UTC; exit 0 in 1979 s; `a0/build-all.status`). Configured again in the cached build
+directory (CMake errors 0), then sixteen steps, the last the link of `maya-ds4`. GLM's engine came out
+`67b18405afd7`, the binary from before the merge byte for byte (`cmp`). DeepSeek's is `e94ecd6ec728` (was
+`c33cfd7e4d33`): the version, 1.2.8 to 1.2.9, is compiled into it.
+
+**The gate on this tree** (23:40 to 00:16 UTC for the steps on the cards, 01:13 to 01:30 UTC on 2026-12-10 for the
+decode; `a0/gate/gate-status.log`, `cardtests-status.log`, `ab-quiet-status.log`):
+
+- DeepSeek's three tests on each B60: 3 of 3 - `ds4_gguf_test` among them, which failed one check at the last gate
+  and passes with the barrier of `31c23408`.
+- The pipeline's selftests 3 of 3; `moe_parity` alone on each B60 passed (k 3 of 8 with IQ3_XXS down: gate and up
+  159.1 us in the twin's kernels against 96.7 us in the port's on `level_zero:1`, 157.7 against 96.7 on
+  `level_zero:0`; down 131.2 against 43.9 and 129.5 against 43.3); the port's label 17 of 17 on each B60; the stream
+  hand-over with both cards named.
+- The QA of both engines through Maya's server and command line: 21 of 23 for GLM and 21 of 23 for DeepSeek. The
+  two that fail are the same two as at every gate, `cli-help` and `adv-empty-messages`.
+- **Maya-M's fifteen known-answer patterns**, the engine kept from before the merge against the merged tree's - one
+  binary, `67b18405afd7`, each a fresh start in one configuration (two B60s, the MI50 helpers in `p2p`,
+  `--parallel 2`, through the server): 11 of 15 against 11 of 15, both pass the same eleven and the eleven answer
+  texts are alike; none lost, none gained (`a0/gate/patterns.log`). The four that fail on both are
+  `remainder-2027-by-7`, `change-word-problem`, `count-primes-10-to-30` and `count-fruits`. The gate of v1.2.8 read
+  12 of 15 on this same binary with three of those failing: `count-primes-10-to-30` passed then (it answers 6) and
+  answers 11 on both engines tonight. It is the model's variation between two evenings, not the merge's: GLM's
+  engine is the binary of that gate.
+- **DeepSeek's nineteen**, the engine kept from before the merge (`c33cfd7e4d33`) against the merged tree's
+  (`e94ecd6ec728`), each a fresh start: the merged tree's engine passes 18 of 19, none lost; `tickets-word-problem`
+  is wrong on both (`a0/gate/patterns-ds4.log`).
+- **The decode** (three interleaved runs a side, 420 tokens, both kernels on in both arms, Maya-M beside an MI50
+  helper on each B60, `helper`, `--parallel 2`): the off arm's engine is the one kept from before the merge and the
+  on arm's the merged tree's - one binary, `67b18405afd7`, so this is the run-to-run band. Off 36.683, 32.149,
+  34.055 ms a token, on 32.641, 32.425, 32.961 (medians 34.055 and 32.641; the median of the six 32.80: 30.5
+  tokens/s); one answer in the six runs, 417 of 418 drafts accepted in each. The first run of the series decodes
+  the slowest, 36.683 ms a token, and the first two take the slowest prompts (4.2 and 6.9 s against 2.7 to 2.9), as
+  at the gate before. Placed by the engine logs' clocks the runs were timed from 01:16:34 to 01:30:19 UTC
+  (`a0/gate/ab-quiet-placed.txt`); what of the agent's was active meanwhile is written as it happened
+  (`a0/gate/turn-ended-evidence.txt`: the turn that started the unit ended at 01:14:40, and two short turns of the
+  goal's loop read small files in the loads between runs, none in a timed interval).
+
+What is left:
+
+1. The two-card prompt path, the next part of the plan. Reading it before the first measurement moved the plan: the
+   layer split is chosen for the decode (a token costs the slower of two parts that work on consecutive tokens), and
+   for a prompt the two parts run one after the other. In the last recorded bench the part on the card at PCIe x4
+   took 12.97 s of an 8K prompt's 20.66 s with its copy lane closed by the mixer for 6 s and idle for 2.3 s - the
+   prestage ring has no slots on a split. The first measurements are settings, and their model is written before
+   they run (`G019-two-cards-as-fast-as-one/a0/MODEL.md`, `MODEL-2.md`).
+2. `MAYA_GLM_SPEC_ENQUEUE_PAR` the default, once its agreement is shown on this tree's engine (entry 33).
+3. The streaming decode path's lost card: no cause yet (the section before this one).
+4. Nothing of this merge is left to the person. The performance steps wait for their word before any commit.
+
+The claims of this section are read back from the files by `a0/audit.py` (`a0/audit.txt`).
