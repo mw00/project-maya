@@ -2258,7 +2258,7 @@ if(MAYA_NATIVE_EXPERTS)
     target_sources(maya_kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels/cpu/iq_avx512.cpp
                                              src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/kq_avx512.cpp
                                              src/kernels/cpu/iq_avx512_one.cpp src/kernels/cpu/iq2v_rows.cpp
-                                             src/kernels/cpu/iq3v_rows.cpp)
+                                             src/kernels/cpu/iq3v_rows.cpp src/kernels/cpu/iq1v_rows.cpp)
   else()
     target_sources(maya_kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp)
   endif()
@@ -2282,10 +2282,17 @@ if(MAYA_NATIVE_EXPERTS)
     set_source_files_properties(src/kernels/cpu/iq3v_rows.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/fp:strict"
                                 COMPILE_DEFINITIONS "MAYA_IQV_SPLIT=1")
     set_source_files_properties(src/kernels/cpu/iq3v_rows_z.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512;/fp:strict")
+    set_source_files_properties(src/kernels/cpu/iq1v_rows.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512;/fp:strict")
   elseif(MAYA_CPU_X86)
     # (the second-generation IQ2 rows: each function's instruction set its own, no contraction)
     set_source_files_properties(src/kernels/cpu/iq2v_rows.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
     set_source_files_properties(src/kernels/cpu/iq3v_rows.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+    if(MAYA_CPU_VNNI_ASM AND NOT MAYA_CPU_VNNI_EMULATE)
+      set_source_files_properties(src/kernels/cpu/iq1v_rows.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+    else()
+      set_source_files_properties(src/kernels/cpu/iq1v_rows.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off"
+                                  COMPILE_DEFINITIONS "MAYA_NO_AVX512VNNI=1")
+    endif()
     # (no VNNI / VBMI needed - cpu_avx512bw_ok() is enough to run them; no FP contraction: their sums must take
     # ggml-cpu's float steps exactly, see iq_avx512.cpp)
     set_source_files_properties(src/kernels/cpu/iq_avx512.cpp PROPERTIES COMPILE_OPTIONS
@@ -2627,7 +2634,7 @@ if(MAYA_CPU_X86 AND MSVC AND MAYA_ENABLE_SYCL)
   foreach(_f IN LISTS _maya_cpu_srcs)
     get_source_file_property(_o ${_f} COMPILE_OPTIONS)
     if(_o MATCHES "/arch:AVX512")
-      set_property(SOURCE ${_f} APPEND PROPERTY COMPILE_OPTIONS "/clang:-mavx512vnni" "/clang:-mavx512vbmi")
+      set_property(SOURCE ${_f} APPEND PROPERTY COMPILE_OPTIONS "/clang:-mavx512vnni" "/clang:-mavx512vbmi" "/clang:-mavx512bitalg")
     elseif(_o MATCHES "/arch:AVX2")
       set_property(SOURCE ${_f} APPEND PROPERTY COMPILE_OPTIONS "/clang:-mavxvnni")
     endif()
