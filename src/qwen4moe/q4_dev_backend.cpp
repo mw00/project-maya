@@ -706,10 +706,11 @@ class dev_backend final : public q4::backend {
         info_.mtp                = mtp_;
         info_.verify_window      = win_cap_;
         info_.fast_greedy_argmax =
-            ((((n_dev_ > 1 || di0.caps.sched_units() >= 32) && di0.backend == "hip") ||
-              (di0.backend == "cuda" && di0.cc >= 60 && di0.cc < 70)) &&
-             !opt.repeatable && argmax_scratch_ != nullptr) ||
-            (n_dev_ == 1 && bp4_ctrl_ != nullptr) || split_head_;
+            (((di0.backend == "sycl" ||
+               ((n_dev_ > 1 || di0.caps.sched_units() >= 32) && di0.backend == "hip") ||
+               (di0.backend == "cuda" && di0.cc >= 60 && di0.cc < 70)) &&
+              !opt.repeatable && argmax_scratch_ != nullptr) ||
+             (n_dev_ == 1 && bp4_ctrl_ != nullptr) || split_head_);
         if (mtp_ && n_dev_ == 1) {
             info_.description += ", MTP block";
         }
@@ -3115,7 +3116,8 @@ class dev_backend final : public q4::backend {
             if (pt.has_head) {
                 pt.f.logits = static_cast<float *>(take(pt, b_logit, "the logits rows"));
                 const bool is_pascal = (pt.di.backend == "cuda" && pt.di.cc >= 60 && pt.di.cc < 70);
-                if ((((n_dev_ > 1 || pt.di.caps.sched_units() >= 32) && pt.di.backend == "hip") || is_pascal) &&
+                if ((pt.di.backend == "sycl" ||
+                     ((n_dev_ > 1 || pt.di.caps.sched_units() >= 32) && pt.di.backend == "hip") || is_pascal) &&
                     !opt_.repeatable) {
                     argmax_scratch_ =
                         take(pt, (uint64_t) out_cap_ * 64ull * 16ull, "the greedy argmax scratch");

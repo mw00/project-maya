@@ -59,6 +59,8 @@ void        q4s_gdn_wy(sycl::queue & q, const q4a_gdn & a);
 void        q4s_gdn_out(sycl::queue & q, const q4a_gdn & a);
 void        q4s_gdn_check(sycl::queue & q);
 void        q4s_qsa_select_pf(sycl::queue & q, const q4a_qsa_sel & a0, int max_pools, float * score_buf, int ta_buf);
+void        q4s_argmax_rows(sycl::queue & q, const float * logits, int32_t n_rows, int32_t n_vocab, void * scratch,
+                            int32_t * out_dev);
 // FITQ 1.0 launchers (sycl/q4s_fitq.cpp): canonical (--repeatable) + fast A8 dp4a / INT8 XMX
 void        q4s_fitq_mm(sycl::queue & q, const q4a_mm & a, float * scratch, uint64_t scratch_floats,
                         const q4_gpu_caps * caps, bool fast);
@@ -1320,6 +1322,11 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
     void draft_pick(const q4_launch & l, const q4a_head & a) override {
         q4s_run("draft_pick", [&] { q4s_draft_pick(queue(l), a); });
+    }
+    bool argmax_rows(const q4_launch & l, const float * logits, int32_t n_rows, int32_t n_vocab, void * scratch,
+                     int32_t * out_dev) override {
+        q4s_run("argmax_rows", [&] { q4s_argmax_rows(queue(l), logits, n_rows, n_vocab, scratch, out_dev); });
+        return true;
     }
     void selftest(const q4_launch & l, const q4a_selftest & a) override {
         q4s_run("selftest", [&] { (void) q4s_selftest(queue(l), a); });
