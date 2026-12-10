@@ -125,6 +125,9 @@ struct q4w_tensor {
     uint64_t                expert_bytes = 0;    // experts: bytes of one expert (n_out * row_bytes)
     bool                    slots = false;       // experts: per-expert device slots and a table of their pointers
                                                  // (not every expert resident, or too large for one allocation)
+    bool                    block = false;       // slots: the resident experts in one contiguous block (the
+                                                 // pointers point into it), as the plan's bytes count them; else
+                                                 // each expert has an allocation of its own (a device's max_alloc)
     uint64_t                bytes = 0;           // bytes the device holds (raw: the resident blocks; vec: 4 * n)
     uint64_t                fitq_meta_bytes = 0; // FITQ per-device metadata bytes (slice descs, signs, perm/map)
     const float *           host_vec = nullptr;  // vec: the host copy
@@ -170,6 +173,16 @@ struct q4w_options {
     bool                  mtp_q4        = false;  // convert external Q8_0 MTP dense/head tensors to T_Q4_0 at load
     std::string           backend = "GPU";  // named when a type has no decoder (3.4): "tensor <name>: type <type> is
                                             // not supported by the <backend> backend"
+
+    // Per-stage plan (the layer split): only the trunk layers in [layer_lo, layer_hi) are planned, and the plan's
+    // device 0 is the absolute device `dev_base` (its allocations go there; the plan's own indices stay 0). The
+    // output head and the MTP block are planned only when `last`; the token embedding (and the PLE table's host
+    // view) only when `first`. The default plans the whole model on device 0, as before.
+    int                   layer_lo = 0;
+    int                   layer_hi = -1;   // -1: n_layer
+    bool                  first    = true;
+    bool                  last     = true;
+    int                   dev_base = 0;
 };
 
 // The plan: q4w_make_plan fills everything but the device pointers; q4w_upload allocates, copies and fills `dev`.
@@ -179,9 +192,13 @@ struct q4w_plan {
     int                     n_dev     = 1;
     uint32_t                n_layer   = 0;  // trunk layers
     uint32_t                n_planned = 0;  // planned layers: n_layer, plus the MTP block with options.mtp
-    std::vector<int>        layer_dev;      // [n_planned]
+    std::vector<int>        layer_dev;      // [n_planned]; -1: a layer outside this plan's range
     int                     embd_dev = -1;  // -1: the token embedding stays on the host
     int                     head_dev = 0;   // output, head (and the MTP block)
+    // the stage's range and role (q4w_options): the plan's device 0 is the absolute device dev_base
+    int                     layer_lo = 0, layer_hi = 0;
+    bool                    first = true, last = true;
+    int                     dev_base = 0;
     std::vector<q4w_tensor> tensors;
     q4w_views               host;  // over the mapped file and the host copies of the vectors
     q4w_views               dev;   // after q4w_upload: device pointers (empty views before; host-only ones stay empty)

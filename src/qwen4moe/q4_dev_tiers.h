@@ -21,6 +21,7 @@
 //   MAYA_Q4_GPU_EXPERT_TABLES=1    every routed expert read through its table, even with all of them in VRAM
 //   MAYA_Q4_EXPERT_PROFILE=FILE    the hot order from a profile (see q4_expert_profile_write)
 //   MAYA_Q4_EXPERT_PROFILE_OUT=FILE  the routing counts of the run are written there when the backend closes
+//   MAYA_PREFILL_LEND_PCT=P        prefill room lending: 0 = off, 1..100 = max percent of lendable slab (default 100)
 #pragma once
 
 #include "q4_dev.h"
@@ -33,6 +34,10 @@
 #include <utility>
 #include <vector>
 
+namespace q4 {
+class thread_pool;
+}
+
 struct q4_mem_knobs {
     uint64_t              vram_cap = 0;   // device bytes at most (0: no cap)
     std::vector<uint64_t> vram_caps;      // per-device caps when MAYA_Q4_GPU_VRAM_MIB is comma-separated
@@ -43,6 +48,8 @@ struct q4_mem_knobs {
     int                   mtp_vram         = -1;  // -1: auto (Pascal only); 0 off; 1 pin MTP layer experts in VRAM
     int                   drop_mmap        = -1;  // -1: auto (Pascal only); 0 off; 1 drop clean mmap cache after copy
     bool                  expert_tables    = false;  // q4w_options::expert_tables
+    int                   prefill_lend_pct = 100;  // 0 = off; 1..100 = lendable expert-pool slab for prefill scratch
+    int                   cpu_ram_experts  = -1;   // -1: auto on discrete GPUs; 0: GPU zero-copy; 1: AVX2/AVX512 CPU lane
     std::string           profile, profile_out;
 
     uint64_t cap_for(int dev) const {
@@ -172,9 +179,10 @@ class q4_expert_tiers {
     // a ring of max(1, min(experts of a layer on the drive, T_cap * k)) slots (when the ring cannot be pinned, the
     // RAM tier's coldest chunks are given back to the drive tier until it can), and the device tables are written.
     // hot: the plan's order (q4w_options::hot, empty: by index). pin_cap: the most bytes the tiers pin (an allocation
-    // past it fails as a refused pin does; tests).
+    // past it fails as a refused pin does; tests). dev: the device the plan is uploaded on (the plan's own device 0;
+    // a stage of the layer split passes its absolute device).
     q4_expert_tiers(q4_dev_ops & ops, q4w_plan & plan, int32_t T_cap, const std::vector<uint32_t> & hot,
-                    int n_threads = 0, uint64_t pin_cap = UINT64_MAX);
+                    int n_threads = 0, uint64_t pin_cap = UINT64_MAX, int dev = 0, bool cpu_ram_lane = false);
     ~q4_expert_tiers();
     q4_expert_tiers(const q4_expert_tiers &)             = delete;
     q4_expert_tiers & operator=(const q4_expert_tiers &) = delete;
@@ -201,30 +209,11 @@ class q4_expert_tiers {
     const void * lane_table(const void * table) const;
     q4w_tier     tier(int il, int64_t e) const;
 
-    // PLACEMENT BY USE WHILE RUNNING. The most used experts belong in VRAM, and use shifts with what is being
-    // written, so the tiers keep a count of the picks and move experts as it changes:
-    //   note_picks  counts the picks of planned layer il in one step (sel: n expert ids; an id out of range, such
-    //               as the filler of an unwritten log row, is skipped) for the profile and for the recent use;
-    //   rebalance   for the RAM-held experts among those picks, swaps one with the least recently used VRAM-held
-    //               expert of the same byte sizes, of its own layer or, when that layer has none cold enough, of
-    //               any layer on the same device, when its recent use is ahead by more than a swap costs in picks
-    //               (the measured time of a swap over the measured time the bus takes for one expert). The two
-    //               experts trade places exactly: the VRAM slot takes the hot one, its RAM slot the other, the
-    //               tables are rewritten. A layer that is used more thus ends up with more of its experts in VRAM.
-    //               No weight changes, so no answer does. The queue must be idle (after a step). Stops when
-    //               budget_s seconds are used; returns the swaps done;
-    //   cool        halves the recent use (the caller's rhythm), so that old use fades.
-    // The device reads an expert's bytes wherever they are, so a swap is invisible to the kernels and to a captured
-    // graph (their argument is the table, whose address stays).
+    // PLACEMENT BY USE WHILE RUNNING.
     void     note_picks(int il, const int32_t * sel, int64_t n);
     void     note_counts(int il, const int32_t * per_expert, int64_t n_expert);  // a prompt chunk's picks, by expert
     int      rebalance(const q4_launch & l, int il, const int32_t * sel, int64_t n, double budget_s);
     void     cool();
-    // judge       whether the last swaps paid: the picks that hit VRAM because an expert was moved in, less the picks
-    //             that missed because its partner was moved out, against what the swaps cost in picks. When they did
-    //             not pay, the lead a swap needs is doubled; when they paid several times over, it is halved (never
-    //             below the plain cost). The caller's rhythm; a model whose VRAM is too small for its conversation
-    //             would otherwise keep trading experts that are about equally used.
     void     judge();
     double   lead_factor() const { return lead_mult_; }
     uint64_t picks_vram() const { return picks_[0]; }  // picks served from VRAM since the tiers were made
@@ -232,26 +221,13 @@ class q4_expert_tiers {
     uint64_t swaps() const { return swaps_; }
     double   swap_seconds() const { return swap_s_; }
     double   swap_bus_seconds() const { return upload_s_; }  // of those, the experts crossing the bus
-    // SPARE VRAM LENT TO EXPERTS. Device memory the backend holds for something else and is not using now (pages of
-    // the attention cache the context has not reached, the prompt chunks' scratch while single tokens are decoded)
-    // can hold copies of RAM-held experts meanwhile. The backend names such memory in blocks:
-    //   spare_add    a block (its device, address and bytes; `group` is the caller's own tag); it starts out of use;
-    //   spare_in     the block may hold experts from now on;
-    //   spare_out    the block is needed back: every expert staged in it goes back to its RAM copy (which never
-    //                moved), the tables are rewritten, and the block holds nothing. spare_out_group does it for
-    //                every block of a group on a device with one rewrite of the tables;
-    //   spare_fill   stages the hottest RAM-held experts of the device's layers into the free room of its blocks
-    //                (one plain copy an expert over the bus), within budget_s seconds; rebalance() also stages a
-    //                hot expert there before it looks for a swap partner.
-    // A staged expert counts as held in VRAM. Its bytes are the same wherever they are read from, so staging and
-    // taking back change no answer. Blocks are filled front to back and emptied whole.
+    // SPARE VRAM LENT TO EXPERTS.
     int      spare_add(int dev, uint8_t * ptr, uint64_t bytes, int group);
     void     spare_in(int id);
     void     spare_out(const q4_launch & l, int id);
     void     spare_in_group(int dev, int group);
     void     spare_out_group(const q4_launch & l, int dev, int group);
     void     spare_out_ids(const q4_launch & l, const std::vector<int> & ids);  // several blocks, one table write
-    // reads every staged expert of the device back and compares it with its RAM copy: the number that differ (tests)
     uint64_t spare_check(const q4_launch & l, int dev);
     uint64_t spare_stagings() const { return n_stagings_; }       // experts staged since the start
     bool     spare_live(int id) const { return id >= 0 && (size_t) id < spare_.size() && spare_[(size_t) id].live; }
@@ -259,17 +235,48 @@ class q4_expert_tiers {
     uint64_t spare_staged() const { return n_staged_; }           // experts staged now
     uint64_t spare_staged_bytes() const { return staged_bytes_; } // their bytes
     uint64_t spare_live_bytes() const;                            // bytes of the blocks in use
-    // the most bytes one expert of a layer on `dev` takes in a block (every tensor of it, aligned)
     uint64_t expert_footprint_max(int dev) const;
 
-    // the profile's counts of `path` added to the routing counts at half weight (a start that goes on from what
-    // earlier sessions learned); a file that does not fit these tiers is ignored
     void     seed_counts(const std::string & path);
 
     bool     has_drive() const { return n_[2] > 0; }
     bool     has_unpinned() const { return n_unpinned_ > 0; }
     bool     needs_prepare() const { return ring_slots_ > 0; }
     bool     ring_in_vram() const { return ring_in_vram_; }
+
+    // Prefill room lending: pack hottest RAM-tier experts into a caller-owned contiguous VRAM slab during decode;
+    // lend() repoints their device table entries back to their pinned RAM copies so prefill can use the slab as
+    // scratch; reclaim() copies them back to VRAM and restores the VRAM table entries for decode.
+    uint32_t init_lend_pool(const q4_launch & l, uint8_t * slab, uint64_t slab_bytes,
+                            const std::vector<uint32_t> & hot);
+    void     lend(const q4_launch & l);
+    void     reclaim(const q4_launch & l);
+    uint32_t n_lent_pool() const { return (uint32_t) lend_entries_.size(); }
+    uint64_t lend_pool_bytes() const { return lend_bytes_; }
+    bool     is_lent() const { return lent_; }
+
+    // CPU lane for RAM-tier routed experts: computes all RAM-tier (and currently lent) slots on the host AVX2/AVX512
+    // thread pool instead of streaming weights over PCIe zero-copy, writing their d rows into lane_h[slot * E].
+    // Returns true if at least one slot was computed on the CPU.
+    bool     has_cpu_ram() const { return cpu_ram_lane_ && !gpu_pf_ram_ && (n_[1] > 0 || (lent_ && !lend_entries_.empty())); }
+    bool     compute_cpu_ram(int il, const q4w_layer & L, const int32_t * sel, int64_t T, int64_t k0, int64_t k_il,
+                             const float * cur_h, int64_t E, int64_t nff, float * lane_h,
+                             q4::thread_pool * pool) const;
+    // Dynamic LRU hot-expert VRAM cache: during decode (T <= 8, !lent_), tracks VRAM hits and promotes hot RAM-tier
+    // experts into the least-recently-used non-lent VRAM slot asynchronously on q4_queue_copy.
+    void     lru_wait(const q4_launch & l, int il);
+    void     lru_update(const q4_launch & l, int il, const int32_t * sel, int64_t T, int64_t k0, int64_t k_il);
+    // Record per-chunk expert routing counts during prefill (async 1 KB copy, zero sync) so reclaim() can warm VRAM
+    // with the prompt's hottest experts before decode starts.
+    void     record_pf_counts(const q4_launch & l, int il, const int32_t * dev_counts);
+    // Toggle GPU zero-copy access to pinned RAM experts for large-chunk prefill (T >= 2048).
+    void     set_gpu_pf_ram(const q4_launch & l, bool on);
+    // DMA-staged GPU prefill for RAM-tier experts.
+    void     prefetch_ram_experts_pf(const q4_launch & l, int il, const q4w_layer & L, uint8_t * stage_vram,
+                                     uint64_t stage_bytes);
+    void     stage_ram_experts_pf(const q4_launch & l, int il, const q4w_layer & L, uint8_t * stage_vram,
+                                  uint64_t stage_bytes, bool down_pass, const std::function<void()> & fn);
+    int      ram_numa_node() const;
     uint32_t n_vram() const { return n_[0]; }
     uint32_t n_ram() const { return n_[1]; }
     uint32_t n_file() const { return n_[2]; }
@@ -293,10 +300,12 @@ class q4_expert_tiers {
         int                         layer = 0;
         uint64_t                    eb = 0;  // bytes of one expert
         uint64_t                    off = 0;  // offset in a RAM block / ring slot of one expert
-        void *                      dtable = nullptr;
+        void *                      dtable      = nullptr;
         void *                      lane_dtable = nullptr;  // the same with the RAM tier's entries empty (FITQ)
-        std::vector<const uint8_t *> addr;       // per expert: its device address (nullptr: none)
-        std::vector<const uint8_t *> host_addr;  // WSL2 unpinned RAM tier: host address (empty on other OSes)
+        const uint8_t **            dtable_pin  = nullptr;  // 16-slot round-robin pinned mirror of addr (zero sync)
+        uint32_t                    dtable_slot = 0;
+        std::vector<const uint8_t *> addr;       // per expert: its device address (nullptr: CPU lane or absent)
+        std::vector<const uint8_t *> host_addr;  // per expert: its pinned RAM / WSL2 unpinned host address
     };
     const uint8_t * host_ptr(const table & t, size_t e) const {
         return (!t.host_addr.empty() && t.host_addr[e] != nullptr) ? t.host_addr[e] : t.addr[e];
@@ -311,6 +320,8 @@ class q4_expert_tiers {
 
     q4_dev_ops &                          ops_;
     q4w_plan &                            plan_;
+    int                                   dev_ = 0;  // the device the plan lives on
+    bool                                  cpu_ram_lane_ = false;
     uint32_t                              n_expert_ = 0, n_planned_ = 0;
     std::vector<table>                    tabs_;
     std::unordered_map<const void *, size_t> by_table_;
@@ -372,4 +383,34 @@ class q4_expert_tiers {
     std::vector<uint8_t>                  swap_tmp_;
     uint64_t                              picks_[2] = {0, 0}, swaps_ = 0;
     double                                swap_s_ = 0.0, upload_s_ = 0.0;  // measured: all swaps, their bus part
+    // prefill room lending pool (caller-owned VRAM slab holding extra hot experts during decode)
+    struct lend_entry {
+        uint32_t                     il       = 0;
+        uint32_t                     e        = 0;
+        uint64_t                     vram_off = 0;
+        std::vector<const uint8_t *> ram_ptrs;  // one per table in layer_tabs_[il]
+    };
+    uint8_t *                             lend_slab_  = nullptr;
+    uint64_t                              lend_bytes_ = 0;
+    bool                                  lent_       = false;
+    bool                                  gpu_pf_ram_ = false;
+    std::vector<lend_entry>               lend_entries_;
+    std::vector<size_t>                   lend_dirty_tabs_;
+    // Dynamic LRU hot-expert VRAM cache (non-lent VRAM slots only)
+    bool                                  lru_on_     = false;
+    uint64_t                              lru_clock_  = 0;
+    std::vector<uint64_t>                 lru_ts_;       // [n_planned * n_expert]
+    std::vector<uint32_t>                 lru_hits_;     // [n_planned * n_expert] miss count for admission
+    std::vector<uint8_t>                  lru_is_lent_;  // [n_planned * n_expert] 1 = in lend_entries_ (skip eviction)
+    std::vector<std::vector<uint32_t>>    lru_vram_;     // per planned layer: non-lent VRAM-resident expert ids
+    uint8_t *                             lru_swap_   = nullptr;  // 1 pinned expert swap buffer for zero-stall demote
+    uint64_t                              lru_swap_bytes_ = 0;
+    std::vector<int>                      lru_ev_done_;  // per planned layer: pending async copy-stream event (-1: none)
+    int32_t *                             pf_cnt_pin_ = nullptr;  // [n_planned * n_expert] async prefill counts
+    std::vector<uint64_t>                 pf_counts_;             // accumulated prefill routing counts
+    bool                                  pf_counts_dirty_ = false;
+    int                                   pf_pre_il_       = -1;  // layer whose gate+up batch 0..1 were prefetched
+    int                                   pf_pre_ev_[2]    = {-1, -1};
+    int                                   pf_last_comp_ev_ = -1;  // compute done event after previous stage_ram_experts_pf
+    mutable std::vector<float>            cpu_act_buf_;  // reusable scratch for compute_cpu_ram (zero per-layer alloc)
 };

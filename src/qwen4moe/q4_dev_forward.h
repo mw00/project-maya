@@ -111,6 +111,13 @@ class q4_dev_fb {
         (void) ctrl;
     }
     virtual void set_head_argmax(bool on) { (void) on; }
+    // Optional caller-owned prefill scratch slab (e.g. inside lend_slab_) for Tensor Core X_f16/W_f16 staging so
+    // prefill TC buffers cost zero permanent decode VRAM.
+    virtual void set_tc_scratch(int dev, uint8_t * ptr, uint64_t bytes) {
+        (void) dev;
+        (void) ptr;
+        (void) bytes;
+    }
 };
 
 // The weight classes whose GEMV may take the fast path (q4_fwd::fast; G3's dp4a path, not bit-exact): each class is
@@ -142,7 +149,7 @@ constexpr uint32_t q4_fast_default = q4fast_head | q4fast_shexp | q4fast_attn | 
 // int8 code and the per-class A/B of MAYA_Q4_GPU_FASTP2=<mask>.
 constexpr uint32_t q4_fast_prec2_default = q4_fast_default;
 
-// What one step runs on: the views, layouts and device buffers of device 0 (one device in step 1).
+// What one step runs on: the views, layouts and device buffers of this stage's device.
 // The host's side of a step for the routed FITQ experts the RAM tier holds (q4_dev_lane_fitq.h; design 6.2). With
 // `on`, an MoE layer of a step of at most t_max inputs reads its expert selection and its input rows back, has the
 // host compute the down rows of the RAM-held experts it picked while the device computes the others, and uploads
@@ -168,7 +175,6 @@ struct q4_fwd_lane {
     uint64_t                       n_slots = 0, n_layers = 0;
     double                         s_read = 0.0, s_cpu = 0.0, s_up = 0.0;
 };
-
 struct q4_fwd {
     q4_dev_ops *            ops = nullptr;
     q4_dev_fb *             fb  = nullptr;
@@ -213,6 +219,14 @@ struct q4_fwd {
     // copies its expert selection [T][k0] into the device log q4_dev_forward_sel_log() at its planned layer (a copy
     // on the device: the step stays captured and nothing waits). The backend reads the log after the step.
     bool                    sel_log = false;
+    q4::thread_pool *       pool  = nullptr;  // host CPU thread pool for RAM-tier routed experts (or none)
+    // Reusable pinned host staging buffers for CPU RAM-tier routed experts (owned by dev_backend, sized for T_cap).
+    int32_t *               cpu_sel  = nullptr;  // [T_cap * k0]
+    float *                 cpu_cur  = nullptr;  // [T_cap * n_embd]
+    float *                 cpu_lane = nullptr;  // [T_cap * k0 * n_embd]
+    // Optional VRAM staging slab for DMA-staged GPU prefill of RAM-tier experts (carved from lend_slab_ during prefill).
+    uint8_t *               pf_stage = nullptr;
+    uint64_t                pf_stage_bytes = 0;
     // device memory
     uint8_t *       rec = nullptr;        // the step record on the device
     uint8_t *       state = nullptr;      // [n_slots] state blocks of sl->slot_bytes
@@ -245,6 +259,10 @@ struct q4_fwd {
 // attn_slots: per-device fast decode attention slots_max (0: default 64).
 std::vector<uint64_t> q4_dev_forward_bufs(const q4::model & m, int32_t T_cap, int64_t n_ctx, bool mtp,
                                           bool with_ple = true, int32_t attn_slots = 0);
+// Phase-aliased byte layout for q4_fwd::buf inside one contiguous 256-byte-aligned slab: overlays the mutually
+// exclusive Attention, GDN, MoE, PLE and MTP-entry scratch groups so large prefill chunks (e.g. T=12288) fit in ~2 GiB.
+uint64_t q4_dev_forward_buf_layout(const q4::model & m, int32_t T_cap, int64_t n_ctx, bool mtp,
+                                   bool with_ple, int32_t attn_slots, std::vector<uint64_t> & offsets);
 
 // The selection log of placement by use: [n_layer_all][q4_sel_log_rows][k0] expert ids at the end of dev_i32 (its
 // ints are part of q4_dev_forward_ints). A row a step did not write keeps what the backend filled it with.

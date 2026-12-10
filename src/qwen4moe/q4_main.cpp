@@ -237,7 +237,9 @@ struct args {
     bool                 serve = false, info = false, help = false, version = false, backends = false, licence = false;
     std::string          model;
     std::string          ple;                  // --ple: a table file on its own, in place of the model's table part
-    std::string          mtp;                  // --mtp: a separate MTP drafter GGUF, in place of the model's MTP block
+    std::string          mtp;                  // --mtp / --mtp-gguf: a separate MTP drafter GGUF
+    std::string          dense_gguf;           // --dense-gguf: quantized dense weights overlay
+    std::string          head_gguf;            // --head-gguf: quantized output head overlay
     int64_t              max_context = 0;  // 0: min(32768, the trained context)
     std::string          kv          = "f16";
     std::string          drafting    = "auto";
@@ -481,9 +483,17 @@ std::string parse_args(int argc, char ** argv, args & a) {
                 return "--ple needs a file (an n-gram table on its own: per_layer_token_embd.weight, the model's "
                        "table part may then be absent)";
             }
-        } else if (f == "--mtp") {
+        } else if (f == "--mtp" || f == "--mtp-gguf") {
             if (!value(a.mtp) || a.mtp.empty()) {
-                return "--mtp needs a file (a separate MTP drafter GGUF)";
+                return f + " needs a file (a separate MTP drafter GGUF)";
+            }
+        } else if (f == "--dense-gguf") {
+            if (!value(a.dense_gguf) || a.dense_gguf.empty()) {
+                return "--dense-gguf needs a file";
+            }
+        } else if (f == "--head-gguf") {
+            if (!value(a.head_gguf) || a.head_gguf.empty()) {
+                return "--head-gguf needs a file";
             }
         } else if (f == "--max-context" || f == "--ctx") {
             if (!value(v) || !to_int(v, 16, INT32_MAX, n)) {
@@ -1286,13 +1296,15 @@ int run(int argc, char ** argv) {
     std::unique_ptr<q4::model> m;
     const auto                 t_load = std::chrono::steady_clock::now();
     try {
-        if (a.ple.empty() && a.mtp.empty()) {
+        if (a.ple.empty() && a.mtp.empty() && a.dense_gguf.empty() && a.head_gguf.empty()) {
             m = q4::model::load(a.model);
-        } else {                                     // (--ple / --mtp: extra files alongside the model)
+        } else {                                     // (--ple / --mtp / --dense-gguf / --head-gguf)
             q4::model_files files;
             files.model.push_back(a.model);
-            files.ple = a.ple;
-            files.mtp = a.mtp;
+            files.ple        = a.ple;
+            files.mtp        = a.mtp;
+            files.dense_gguf = a.dense_gguf;
+            files.head_gguf  = a.head_gguf;
             m = q4::model::load(files);
         }
     } catch (const std::exception & e) {

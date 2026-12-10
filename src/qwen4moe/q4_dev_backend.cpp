@@ -30,6 +30,7 @@
 #include "q4_dev_hcfast.h"
 #include "q4_fitq.h"
 #include "q4_dev_lane_fitq.h"
+#include "q4_dev_ple.h"
 #include "q4_dev_tiers.h"
 #include "q4_model.h"
 #include "q4_threads.h"
@@ -54,6 +55,10 @@
 #include <tuple>
 #include <unordered_map>
 #include <utility>
+#if defined(__linux__)
+#    include <sys/mman.h>
+#    include <unistd.h>
+#endif
 
 namespace {
 
@@ -390,7 +395,7 @@ class dev_backend final : public q4::backend {
         for (int d = 0; d < n_dev_; ++d) {
             min_avail = std::min(min_avail, q4_dev_usable(dis[(size_t) d], opt.vram_reserve, mi, knobs.cap_for(d)));
         }
-        Tc_ = (int32_t) std::min<uint32_t>(opt.n_ubatch, 4096);
+        Tc_ = (int32_t) std::min<uint32_t>(opt.n_ubatch, 12288);
         if ((di0.backend == "cuda" || di0.backend == "hip") && opt.n_ubatch == 512) {
             if (min_avail >= (16ULL << 30)) {
                 Tc_ = 2048;
@@ -402,7 +407,7 @@ class dev_backend final : public q4::backend {
         }
         if (const char * e = std::getenv("MAYA_Q4_GPU_UBATCH")) {
             const int u = std::atoi(e);
-            if (u >= 1 && u <= 4096) {
+            if (u >= 1 && u <= 12288) {
                 Tc_ = u;
             }
         }
@@ -414,10 +419,6 @@ class dev_backend final : public q4::backend {
         }
         chunk_note_.clear();
         if (lend_on_ && m_.file().is_fitq() && opt.n_ubatch == 512 && std::getenv("MAYA_Q4_GPU_UBATCH") == nullptr) {
-            // The chunk length is part of how a prompt is computed (a chunk's rows see each other before the cache
-            // does), so a PC keeps its pick: the store's record for this model, backend, engine, devices and
-            // settings is used as long as that chunk still fits, whatever else holds VRAM at this start. Without a
-            // calibration file the pick is made at every start (the start line names it).
             std::string gpu_key;
             for (const q4_dev_info & di : dis) {
                 gpu_key += (gpu_key.empty() ? "" : "+") + di.name;
@@ -446,6 +447,7 @@ class dev_backend final : public q4::backend {
                 q4::cal_put(opt.cal_file, rec, &warn, gpu_key);
             }
         }
+        Tc_decode_ = std::min<int32_t>(Tc_, 16);
         n_s_     = opt.n_seq_max;
         win_cap_ = opt.verify_window;
         if (const char * e = std::getenv("MAYA_Q4_GPU_WINDOW")) {
@@ -509,13 +511,70 @@ class dev_backend final : public q4::backend {
             step_pool_.reset(new q4::thread_pool(step_threads, q4::numa::mode::off));
         }
 
+        if (di0.backend != "emu") {
+            const char * pin_env   = std::getenv("MAYA_Q4_PLE_PIN");
+            const char * cache_env = std::getenv("MAYA_Q4_PLE_CACHE_MB");
+            const int    ple_pin   = pin_env != nullptr ? std::atoi(pin_env) : 0;
+            const int64_t cache_mb = cache_env != nullptr ? std::atoll(cache_env) : opt.ple_cache_mb;
+            if (ple_pin > 0) {
+#if defined(__linux__)
+                try {
+                    const q4_ple_table tab = q4_ple_table_of(m);
+                    const uint64_t     raw = tab.n_rows * tab.row_bytes;
+                    if (tab.data != nullptr && raw > 0) {
+                        const long      ps  = sysconf(_SC_PAGESIZE);
+                        const uintptr_t pg  = ps > 0 ? (uintptr_t) ps : 4096u;
+                        const uintptr_t p0  = reinterpret_cast<uintptr_t>(tab.data) & ~(pg - 1u);
+                        const uintptr_t p1  = (reinterpret_cast<uintptr_t>(tab.data) + (uintptr_t) raw + pg - 1u) & ~(pg - 1u);
+                        ple_pin_base_       = reinterpret_cast<void *>(p0);
+                        ple_pin_bytes_      = (size_t) (p1 - p0);
+                        (void) madvise(ple_pin_base_, ple_pin_bytes_, MADV_WILLNEED);
+                        auto do_lock = [this]() {
+                            const size_t chunk = 64u << 20;
+                            size_t       done  = 0;
+                            uint8_t *    base  = static_cast<uint8_t *>(ple_pin_base_);
+                            while (done < ple_pin_bytes_ && !ple_pin_stop_.load(std::memory_order_relaxed)) {
+                                const size_t n = std::min(chunk, ple_pin_bytes_ - done);
+                                if (mlock(base + done, n) != 0) {
+                                    break;
+                                }
+                                done += n;
+                            }
+                            ple_pin_locked_.store(done, std::memory_order_release);
+                            if (done > 0) {
+                                std::fprintf(stderr, "maya-qwen4moe: PLE/n-gram table pinned in RAM (%llu / %llu MiB locked via mlock)\n",
+                                             (unsigned long long) (done >> 20),
+                                             (unsigned long long) (ple_pin_bytes_ >> 20));
+                            }
+                        };
+                        if (ple_pin >= 2) {
+                            do_lock();
+                        } else {
+                            ple_pin_thread_ = std::thread(do_lock);
+                        }
+                    }
+                } catch (...) {
+                }
+#endif
+            } else if (cache_mb > 0) {
+                try {
+                    const q4_ple_table tab  = q4_ple_table_of(m);
+                    const uint64_t     rows = q4_ple_cache::rows_for_budget(tab, (uint64_t) cache_mb << 20);
+                    if (rows > 0) {
+                        ple_cache_.reset(new q4_ple_cache(tab, rows, true));
+                    }
+                } catch (...) {
+                    ple_cache_.reset();
+                }
+            }
+        }
         q4_step_options so;
         so.tok_rows     = true;
         so.mtp_tok_rows = mtp_ && m.w().mtp_tok_embd != nullptr && !q4w_same_matrix(m.w().mtp_tok_embd, m.w().tok_embd);
         so.zero_tail    = false;
         so.pool         = step_pool_.get();
         so.n_slots      = n_s_;
-        builder_.reset(new q4_step_builder(m, Tc_, false, so, nullptr));
+        builder_.reset(new q4_step_builder(m, Tc_, false, so, ple_cache_.get()));
         const q4_step_layout & lay = builder_->layout();
         out_cap_                   = std::min<int32_t>(64, Tc_);
 
@@ -818,6 +877,19 @@ class dev_backend final : public q4::backend {
                 pt.hop_out_pinned = false;
             }
         }
+        ple_pin_stop_.store(true, std::memory_order_relaxed);
+        if (ple_pin_thread_.joinable()) {
+            ple_pin_thread_.join();
+        }
+#if defined(__linux__)
+        const size_t locked = ple_pin_locked_.exchange(0, std::memory_order_acq_rel);
+        if (ple_pin_base_ != nullptr && locked > 0) {
+            (void) munlock(ple_pin_base_, locked);
+        }
+#endif
+        ple_pin_base_  = nullptr;
+        ple_pin_bytes_ = 0;
+        ple_cache_.reset();
         try {
             tiers_.reset();
         } catch (...) {
@@ -1880,6 +1952,11 @@ class dev_backend final : public q4::backend {
         std::vector<std::pair<int, uint64_t>> scratch_at;  // ... each one's buffer and byte offset in it
         bool                  scratch_out = true;  // ... not lent now
         std::vector<int>      kv_block;            // [page]: the page's spare block, -1: none
+        std::vector<float *>  buf_decode, buf_prefill;
+        uint8_t *             lend_slab   = nullptr;
+        uint64_t              lend_bytes  = 0;
+        bool                  lend_active = false;
+        bool                  lent        = false;
     };
 
     struct seq_t {
@@ -1979,6 +2056,22 @@ class dev_backend final : public q4::backend {
         return q4_dev_tc_budget(m_, Tc_, opt_.n_ctx, is_head, has_mtp);
     }
 
+    uint64_t tc_slab_bytes(const q4_dev_info & di) const {
+        if (di.backend == "emu" || Tc_ <= 8) {
+            return 0;
+        }
+        const uint64_t x16 = align_up((uint64_t) Tc_ * 4096u * sizeof(uint16_t), 256);
+        const uint64_t w16 = align_up((32ULL << 20) * sizeof(uint16_t), 256);
+        return std::min<uint64_t>(2u * w16 + 2u * x16 + (4ULL << 20), Tc_ > 4096 ? (256ULL << 20) : (192ULL << 20));
+    }
+
+    uint64_t pf_stage_size(const q4_dev_info & di) const {
+        if (di.backend == "emu" || Tc_ < 2048) {
+            return 0;
+        }
+        return 64ULL << 20;
+    }
+
     uint64_t dev_base_fixed(int d, uint64_t rec_bytes) const {
         const q4::hparams & hp = m_.hp();
         const uint64_t      T  = (uint64_t) Tc_;
@@ -1998,8 +2091,11 @@ class dev_backend final : public q4::backend {
             fixed += (uint64_t) pipe_slots_ * (uint64_t) hop_cap_ * (uint64_t) hp.hc_dim() * sizeof(float);
         }
         const int32_t attn_slots = dev_attn_slots(parts_[(size_t) d].di);
-        for (uint64_t x : q4_dev_forward_bufs(m_, Tc_, opt_.n_ctx, has_mtp, true, attn_slots)) {
-            fixed += 4 * x + 256;
+        std::vector<uint64_t> tmp_off;
+        fixed += q4_dev_forward_buf_layout(m_, Tc_, opt_.n_ctx, has_mtp, true, attn_slots, tmp_off);
+        fixed += tc_slab_bytes(parts_[(size_t) d].di) + pf_stage_size(parts_[(size_t) d].di);
+        if (Tc_ > Tc_decode_ && parts_[(size_t) d].di.backend != "emu") {
+            fixed += q4_dev_forward_buf_layout(m_, Tc_decode_, opt_.n_ctx, has_mtp, true, attn_slots, tmp_off);
         }
         fixed += small_set_bytes(has_mtp, true, attn_slots);
         if (fast_mask_ != 0) {
@@ -2040,8 +2136,11 @@ class dev_backend final : public q4::backend {
             n.fixed += (uint64_t) pipe_slots_ * (uint64_t) hop_cap_ * (uint64_t) hp.hc_dim() * sizeof(float);
         }
         const int32_t attn_slots = dev_attn_slots(pt.di);
-        for (uint64_t x : q4_dev_forward_bufs(m_, Tc_, opt_.n_ctx, pt.has_mtp, pt.has_ple, attn_slots)) {
-            n.fixed += 4 * x + 256;
+        std::vector<uint64_t> tmp_off;
+        n.fixed += q4_dev_forward_buf_layout(m_, Tc_, opt_.n_ctx, pt.has_mtp, pt.has_ple, attn_slots, tmp_off);
+        n.fixed += tc_slab_bytes(pt.di) + pf_stage_size(pt.di);
+        if (Tc_ > Tc_decode_ && pt.di.backend != "emu") {
+            n.fixed += q4_dev_forward_buf_layout(m_, Tc_decode_, opt_.n_ctx, pt.has_mtp, pt.has_ple, attn_slots, tmp_off);
         }
         n.fixed += small_set_bytes(pt.has_mtp, pt.has_ple, attn_slots);
         n.fixed += pt.kraw_need;
@@ -2942,7 +3041,10 @@ class dev_backend final : public q4::backend {
                              : ""));
         }
         validate_gpu_weights(plan_.dev);
-        tiers_.reset(new q4_expert_tiers(*ops_, plan_, Tc_, hot, opt_.lane_threads));
+        const bool use_cpu_ram = !m_.file().is_fitq() &&
+                                 ((knobs.cpu_ram_experts > 0) ||
+                                  (knobs.cpu_ram_experts < 0 && !parts_[0].di.integrated && parts_[0].di.backend != "emu"));
+        tiers_.reset(new q4_expert_tiers(*ops_, plan_, Tc_, hot, opt_.lane_threads, UINT64_MAX, 0, use_cpu_ram));
         // Placement by use has work only when an expert is outside VRAM: with every expert in VRAM no pick is logged,
         // nothing is counted and the profile kept beside the store is left as it is.
         if (swap_on_ && tiers_->n_ram() == 0) {
@@ -2965,9 +3067,12 @@ class dev_backend final : public q4::backend {
             }
         }
         profile_at_ = 0;
-        // the picks reach the host through the selection log when experts are placed by use: only the drive/unpinned
-        // staging ring (or a profile asked for without it) needs them inside the step
         const bool host_sel = tiers_->needs_prepare() || (!tiers_->profile_out.empty() && !swap_on_);
+        q4::thread_pool * cpu_pool = nullptr;
+        if (tiers_->has_cpu_ram()) {
+            const int nt = opt_.lane_threads > 0 ? opt_.lane_threads : q4::physical_core_count();
+            cpu_pool     = &q4::thread_pool::for_numa_node(tiers_->ram_numa_node(), std::max(1, nt));
+        }
 
         // Allocate per-device runtime buffers and populate each part's q4_fwd.
         const uint64_t b_ptab  = sizeof(int32_t) * (uint64_t) n_s_ * (uint64_t) max_pg_;
@@ -3171,19 +3276,6 @@ class dev_backend final : public q4::backend {
                     ops_->fill(pt.L, win_commit_dev_, 0, 256);
                 }
             }
-            const std::vector<uint64_t> b_bufs =
-                q4_dev_forward_bufs(m_, Tc_, opt_.n_ctx, pt.has_mtp, pt.has_ple, pt.f.attn_slots_max);
-            {
-                // (the forty-odd step buffers share allocations: one each would be rounded up to the device
-                // allocator's granule forty times over, which the plan does not count)
-                std::vector<uint64_t> bytes;
-                for (uint64_t n : b_bufs) {
-                    bytes.push_back(n * sizeof(float));
-                }
-                for (void * p : take_pooled(pt, bytes, "the step's scratch")) {
-                    pt.f.buf.push_back(static_cast<float *>(p));
-                }
-            }
             pt.small_buf.clear();
             pt.small_i32 = nullptr;
             pt.t_small   = 0;
@@ -3191,56 +3283,117 @@ class dev_backend final : public q4::backend {
             pt.scratch_at.clear();
             pt.scratch_out = true;
             pt.kv_block.clear();
-            if (lend_on_ && tiers_->n_ram() > 0) {
-                const uint64_t foot = tiers_->expert_footprint_max(d);
-                if (Tc_ > q4_sel_log_rows && foot > 0) {
-                    // short steps get their own small scratch, so the full set is idle between prompt chunks and
-                    // can hold experts meanwhile, in blocks of two experts' room
-                    const std::vector<uint64_t> s_bufs = q4_dev_forward_bufs(m_, q4_sel_log_rows, opt_.n_ctx, pt.has_mtp,
-                                                                             pt.has_ple, pt.f.attn_slots_max);
-                    const std::vector<int>      kept   = q4_dev_forward_kept_bufs();
-                    // (the rows a verify window writes are not lent: a window longer than a short step runs on the
-                    // full set many times a second while tokens are decoded)
-                    const std::vector<uint64_t> w_bufs =
-                        q4_dev_forward_bufs(m_, std::max<int32_t>(win_cap_, q4_sel_log_rows), opt_.n_ctx, pt.has_mtp,
-                                            pt.has_ple, pt.f.attn_slots_max);
-                    std::vector<uint64_t> s_bytes;
-                    for (size_t i = 0; i < s_bufs.size(); ++i) {
-                        if (std::find(kept.begin(), kept.end(), (int) i) == kept.end()) {
-                            s_bytes.push_back(s_bufs[i] * sizeof(float));
-                        }
+            uint64_t tc_slab_b = 0;
+            if (m_.file().is_fitq()) {
+                const std::vector<uint64_t> b_bufs =
+                    q4_dev_forward_bufs(m_, Tc_, opt_.n_ctx, pt.has_mtp, pt.has_ple, pt.f.attn_slots_max);
+                {
+                    std::vector<uint64_t> bytes;
+                    for (uint64_t n : b_bufs) {
+                        bytes.push_back(n * sizeof(float));
                     }
-                    const std::vector<void *> s_ptr = take_pooled(pt, s_bytes, "the short steps' scratch");
-                    size_t                    s_at  = 0;
-                    for (size_t i = 0; i < s_bufs.size(); ++i) {
-                        const bool keep = std::find(kept.begin(), kept.end(), (int) i) != kept.end();
-                        pt.small_buf.push_back(keep ? pt.f.buf[i] : static_cast<float *>(s_ptr[s_at++]));
-                        if (keep) {
-                            continue;
-                        }
-                        uint8_t * const base  = reinterpret_cast<uint8_t *>(pt.f.buf[i]);
-                        const uint64_t  bytes = b_bufs[i] * sizeof(float);
-                        for (uint64_t off = align_up(w_bufs[i] * sizeof(float), 256); off + foot <= bytes; off += 2 * foot) {
-                            pt.scratch_blocks.push_back(
-                                tiers_->spare_add(d, base + off, std::min<uint64_t>(2 * foot, bytes - off), 0));
-                            pt.scratch_at.emplace_back((int) i, off);
-                        }
+                    for (void * p : take_pooled(pt, bytes, "the step's scratch")) {
+                        pt.f.buf.push_back(static_cast<float *>(p));
                     }
-                    pt.small_i32 = static_cast<int32_t *>(
-                        take(pt, sizeof(int32_t) * (uint64_t) q4_dev_forward_ints(m_, q4_sel_log_rows, opt_.n_ctx),
-                             "the short steps' expert columns"));
-                    pt.t_small = q4_sel_log_rows;
                 }
-                const int64_t vram_kv_pg = kv_ram[(size_t) d]
-                                               ? 0
-                                               : (kv_vram_pages[(size_t) d] > 0 ? (int64_t) kv_vram_pages[(size_t) d]
-                                                                                : (int64_t) n_s_ * max_pg_);
-                if (pt.has_attn && vram_kv_pg > 0 && foot > 0 && pt.kl.page_bytes >= foot) {
-                    // every VRAM page of the attention cache as a block: lent while no sequence holds it
-                    for (int64_t pg = 0; pg < vram_kv_pg; ++pg) {
-                        pt.kv_block.push_back(
-                            tiers_->spare_add(d, pt.f.pages + (uint64_t) pg * pt.kl.page_bytes, pt.kl.page_bytes, 1));
+                if (lend_on_ && tiers_->n_ram() > 0) {
+                    const uint64_t foot = tiers_->expert_footprint_max(d);
+                    if (Tc_ > q4_sel_log_rows && foot > 0) {
+                        const std::vector<uint64_t> s_bufs = q4_dev_forward_bufs(m_, q4_sel_log_rows, opt_.n_ctx, pt.has_mtp,
+                                                                                 pt.has_ple, pt.f.attn_slots_max);
+                        const std::vector<int>      kept   = q4_dev_forward_kept_bufs();
+                        const std::vector<uint64_t> w_bufs =
+                            q4_dev_forward_bufs(m_, std::max<int32_t>(win_cap_, q4_sel_log_rows), opt_.n_ctx, pt.has_mtp,
+                                                pt.has_ple, pt.f.attn_slots_max);
+                        std::vector<uint64_t> s_bytes;
+                        for (size_t i = 0; i < s_bufs.size(); ++i) {
+                            if (std::find(kept.begin(), kept.end(), (int) i) == kept.end()) {
+                                s_bytes.push_back(s_bufs[i] * sizeof(float));
+                            }
+                        }
+                        const std::vector<void *> s_ptr = take_pooled(pt, s_bytes, "the short steps' scratch");
+                        size_t                    s_at  = 0;
+                        for (size_t i = 0; i < s_bufs.size(); ++i) {
+                            const bool keep = std::find(kept.begin(), kept.end(), (int) i) != kept.end();
+                            pt.small_buf.push_back(keep ? pt.f.buf[i] : static_cast<float *>(s_ptr[s_at++]));
+                            if (keep) {
+                                continue;
+                            }
+                            uint8_t * const base  = reinterpret_cast<uint8_t *>(pt.f.buf[i]);
+                            const uint64_t  bytes = b_bufs[i] * sizeof(float);
+                            for (uint64_t off = align_up(w_bufs[i] * sizeof(float), 256); off + foot <= bytes; off += 2 * foot) {
+                                pt.scratch_blocks.push_back(
+                                    tiers_->spare_add(d, base + off, std::min<uint64_t>(2 * foot, bytes - off), 0));
+                                pt.scratch_at.emplace_back((int) i, off);
+                            }
+                        }
+                        pt.small_i32 = static_cast<int32_t *>(
+                            take(pt, sizeof(int32_t) * (uint64_t) q4_dev_forward_ints(m_, q4_sel_log_rows, opt_.n_ctx),
+                                 "the short steps' expert columns"));
+                        pt.t_small = q4_sel_log_rows;
                     }
+                    const int64_t vram_kv_pg = kv_ram[(size_t) d]
+                                                   ? 0
+                                                   : (kv_vram_pages[(size_t) d] > 0 ? (int64_t) kv_vram_pages[(size_t) d]
+                                                                                    : (int64_t) n_s_ * max_pg_);
+                    if (pt.has_attn && vram_kv_pg > 0 && foot > 0 && pt.kl.page_bytes >= foot) {
+                        for (int64_t pg = 0; pg < vram_kv_pg; ++pg) {
+                            pt.kv_block.push_back(
+                                tiers_->spare_add(d, pt.f.pages + (uint64_t) pg * pt.kl.page_bytes, pt.kl.page_bytes, 1));
+                        }
+                    }
+                }
+            } else {
+                const bool     use_lend = knobs.prefill_lend_pct > 0 && Tc_ > Tc_decode_ && pt.di.backend != "emu";
+                const uint64_t tc_b     = tc_slab_bytes(pt.di);
+                const uint64_t pf_b     = pf_stage_size(pt.di);
+                tc_slab_b               = tc_b;
+                std::vector<uint64_t> pf_off;
+                const uint64_t pf_slab_b = q4_dev_forward_buf_layout(m_, Tc_, opt_.n_ctx, pt.has_mtp, pt.has_ple,
+                                                                     pt.f.attn_slots_max, pf_off);
+                pt.lend_bytes = align_up(pf_slab_b, 256) + align_up(tc_b, 256) + align_up(pf_b, 256);
+                pt.lend_slab  = static_cast<uint8_t *>(take(pt, pt.lend_bytes, "the step's prefill scratch"));
+                pt.buf_prefill.clear();
+                for (uint64_t off : pf_off) {
+                    pt.buf_prefill.push_back(reinterpret_cast<float *>(pt.lend_slab + off));
+                }
+                if (tc_b > 0) {
+                    fb_->set_tc_scratch(d, pt.lend_slab + align_up(pf_slab_b, 256), tc_b);
+                }
+                if (pf_b > 0) {
+                    pt.f.pf_stage       = pt.lend_slab + align_up(pf_slab_b, 256) + align_up(tc_b, 256);
+                    pt.f.pf_stage_bytes = pf_b;
+                }
+                if (use_lend) {
+                    std::vector<uint64_t> dec_off;
+                    const uint64_t dec_b = q4_dev_forward_buf_layout(m_, Tc_decode_, opt_.n_ctx, pt.has_mtp, pt.has_ple,
+                                                                     pt.f.attn_slots_max, dec_off);
+                    uint8_t * const dec_slab = static_cast<uint8_t *>(take(pt, dec_b, "the decode scratch"));
+                    pt.buf_decode.clear();
+                    for (uint64_t off : dec_off) {
+                        pt.buf_decode.push_back(reinterpret_cast<float *>(dec_slab + off));
+                    }
+                    const uint64_t pool_b = pt.lend_bytes * (uint64_t) knobs.prefill_lend_pct / 100u;
+                    if (d == 0 && tiers_->init_lend_pool(pt.L, pt.lend_slab, pool_b, hot) > 0) {
+                        pt.lend_active = true;
+                        pt.lent        = false;
+                        pt.f.buf       = pt.buf_decode;
+                    } else {
+                        pt.lend_active = false;
+                        pt.lent        = true;
+                        pt.f.buf       = pt.buf_prefill;
+                    }
+                } else {
+                    pt.lend_active = false;
+                    pt.lent        = true;
+                    pt.f.buf       = pt.buf_prefill;
+                }
+                if (tiers_->has_cpu_ram()) {
+                    pt.f.pool     = cpu_pool;
+                    pt.f.cpu_sel  = static_cast<int32_t *>(tiers_->map_alloc((uint64_t) Tc_ * (uint64_t) k0 * sizeof(int32_t)));
+                    pt.f.cpu_cur  = static_cast<float *>(tiers_->map_alloc((uint64_t) Tc_ * (uint64_t) hp.n_embd * sizeof(float)));
+                    pt.f.cpu_lane = static_cast<float *>(
+                        tiers_->map_alloc((uint64_t) Tc_ * (uint64_t) k0 * (uint64_t) hp.n_embd * sizeof(float)));
                 }
             }
             if (pt.has_mtp) {
@@ -3258,7 +3411,7 @@ class dev_backend final : public q4::backend {
                 fb_->reserve_fitq(d, fitq_scratch_floats(hp, Tc_, k0, &pt.di.caps));
             }
             const q4_tc_budget tcb = tc_need(pt.has_head, pt.has_mtp, pt.di);
-            if (tcb.bytes() > 0) {
+            if (tc_slab_b == 0 && tcb.bytes() > 0) {
                 try {
                     fb_->reserve_tc(d, tcb);
                 } catch (const std::exception & e) {
@@ -3500,9 +3653,16 @@ class dev_backend final : public q4::backend {
                 try {
                     fb_->reserve_tc(pt.dev, q4_tc_budget{});
                     fb_->set_bp4_head(pt.dev, nullptr, 0, 0.0f, nullptr);
+                    fb_->set_tc_scratch(pt.dev, nullptr, 0);
                 } catch (...) {
                 }
             }
+            pt.lend_slab   = nullptr;
+            pt.lend_bytes  = 0;
+            pt.lend_active = false;
+            pt.lent        = false;
+            pt.buf_decode.clear();
+            pt.buf_prefill.clear();
             for (void * p : pt.allocs) {
                 try {
                     ops_->release(pt.dev, p, q4_mem::device);
@@ -4684,8 +4844,26 @@ class dev_backend final : public q4::backend {
 
     // ---- execution -----------------------------------------------------------------------------------------------
 
+    void ensure_prefill(bool want_pf) {
+        for (dev_part & pt : parts_) {
+            if (!pt.lend_active) {
+                continue;
+            }
+            if (want_pf && !pt.lent) {
+                tiers_->lend(pt.L);
+                pt.f.buf = pt.buf_prefill;
+                pt.lent  = true;
+            } else if (!want_pf && pt.lent) {
+                tiers_->reclaim(pt.L);
+                pt.f.buf = pt.buf_decode;
+                pt.lent  = false;
+            }
+        }
+    }
+
     void run_stage(dev_part & pt, const q4_step & st, bool do_argmax = false, bool do_win_commit = false) {
         static_assert(offsetof(q4_step, n0) == 4, "q4_step::n0 must be at byte offset 4");
+        ensure_prefill(st.T > Tc_decode_);
         const bool host_lane = lane_step(pt, st.T);
         const bool small     = st.T <= q4_sel_log_rows;
         if (!small) {
@@ -4728,7 +4906,8 @@ class dev_backend final : public q4::backend {
             }
             q4_dev_window_commit(*ops_, pt.L, wc);
         };
-        if (!pt.graphs || st.T > 8 || pt.f.host_sel || host_lane || (pt.f.ablate && q4::ablate_capture_on())) {
+        if (!pt.graphs || st.T > 8 || pt.f.host_sel || host_lane || (tiers_ && tiers_->has_cpu_ram()) ||
+            (pt.f.ablate && q4::ablate_capture_on())) {
             q4_dev_forward_step(pt.f, st);
             if (do_argmax) {
                 ops_->argmax_rows(pt.L, pt.f.logits, st.n_out, (int32_t) info_.n_vocab, argmax_scratch_,
@@ -5189,7 +5368,9 @@ class dev_backend final : public q4::backend {
                 ch.s           = s;
                 slot_T[(size_t) s] = T;
 
-                upload_step_record(parts_[0], st, rec, parts_[0].L, parts_[0].rec_slots[(size_t) s]);
+                ensure_prefill(T > Tc_decode_);
+                ensure_prefill(T > Tc_decode_);
+            upload_step_record(parts_[0], st, rec, parts_[0].L, parts_[0].rec_slots[(size_t) s]);
                 parts_[0].f.rec = parts_[0].rec_slots[(size_t) s];
                 pipe_step_prep(parts_[0], st.T);
                 q4_dev_forward_step(parts_[0].f, st);
@@ -5319,6 +5500,7 @@ class dev_backend final : public q4::backend {
             uint8_t *     rec = host_rec(s);
             const q4_step st  = builder_->build(S.cells, si, rec);
 
+            ensure_prefill(T > Tc_decode_);
             upload_step_record(parts_[0], st, rec, parts_[0].L, parts_[0].rec_slots[(size_t) s]);
             for (int d = 1; d < n_dev_; ++d) {
                 const q4_launch lc{d, q4_queue_copy};
@@ -5391,10 +5573,11 @@ class dev_backend final : public q4::backend {
     }
 
     bool run_mtp_step(dev_part & hp_dev, const q4_step & st, int parity, const q4a_head * pick = nullptr) {
+        ensure_prefill(false);
         float * h[2] = {q4_dev_mtp_h(hp_dev.f, 0), q4_dev_mtp_h(hp_dev.f, 1)};
         const bool host_lane = lane_step(hp_dev, st.T, 1);
         small_scope scratch(hp_dev, true);  // a draft step is a short step
-        if (!hp_dev.graphs || hp_dev.f.host_sel || host_lane) {
+        if (!hp_dev.graphs || hp_dev.f.host_sel || host_lane || (tiers_ && tiers_->has_cpu_ram())) {
             q4_dev_mtp_step(hp_dev.f, st, h[parity], h[parity ^ 1]);
             return false;
         }
@@ -5587,7 +5770,7 @@ class dev_backend final : public q4::backend {
     q4_dev_fb *                      fb_ = nullptr;
     int                              n_dev_ = 1, head_dev_ = 0, ple_dev_ = -1;
     int                              pipe_slots_ = 1, pipe_mb_env_ = -1;
-    int32_t                          Tc_ = 1, hop_cap_ = 0, n_s_ = 1, page_cells_ = 256, max_pg_ = 1, out_cap_ = 1;
+    int32_t                          Tc_ = 1, Tc_decode_ = 1, hop_cap_ = 0, n_s_ = 1, page_cells_ = 256, max_pg_ = 1, out_cap_ = 1;
     int32_t                          win_cap_  = 0;
     int32_t                          win_seq_  = -1;
     int64_t                          win_len0_ = 0, win_len1_ = 0;
@@ -5695,6 +5878,12 @@ class dev_backend final : public q4::backend {
     std::unique_ptr<q4_expert_tiers> tiers_;
     std::unique_ptr<q4_kv_pages>     pages_;
     std::unique_ptr<q4::thread_pool> step_pool_;
+    std::unique_ptr<q4_ple_cache>    ple_cache_;
+    void *                           ple_pin_base_  = nullptr;
+    size_t                           ple_pin_bytes_ = 0;
+    std::atomic<size_t>              ple_pin_locked_{0};
+    std::atomic<bool>                ple_pin_stop_{false};
+    std::thread                      ple_pin_thread_;
     std::unique_ptr<q4_step_builder> builder_;
     std::vector<std::vector<uint8_t>> rec_h_;
     std::vector<uint8_t *>           rec_pin_;

@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -99,6 +100,7 @@ struct runner {
     const q4::hparams & hp;
     dims                d;
     int64_t             T;
+    int32_t             cur_il = -1;  // the layer being run (a missing weight's message)
 
     float * B(int i) const { return f.buf[(size_t) i]; }
 
@@ -161,7 +163,8 @@ struct runner {
         f.fb->set_fast_class(cls);
         f.fb->set_fast((f.fast & cls) != 0);
         if (w.data == nullptr) {
-            throw error("GPU backend: a weight the step needs is not on the device");
+            throw error("GPU backend: a weight the step needs is not on the device" +
+                        (cur_il >= 0 ? " (layer " + std::to_string(cur_il) + ")" : std::string()));
         }
         q4a_mm a{};
         a.w     = w;
@@ -790,8 +793,7 @@ struct runner {
         e.n_embd   = (int32_t) d.E;
         e.n_expert = (int32_t) ne;
         const bool pf = T > 8 && prefill_on(f) && (f.tiers == nullptr || !f.tiers->has_drive()) &&
-                        ((e.down.experts == nullptr && e.down.data != nullptr) ||
-                         (e.down.type == q4::T_FITQ && e.down.experts != nullptr));
+                        (e.down.data != nullptr || e.down.experts != nullptr);
         const bool will_lane = !pf && f.lane != nullptr && f.lane->on && T <= f.lane->t_max && f.tiers != nullptr &&
                                !f.tiers->has_drive() && (f.tiers->profile_out.empty() || f.sel_log) &&
                                (f.fast & q4fast_experts) != 0 && e.gate_up.type == q4::T_FITQ &&
@@ -801,11 +803,53 @@ struct runner {
                                f.tiers->lane_table(e.down.experts) != nullptr &&
                                f.plan->host.layers[(size_t) il].gate_up_exps.fitq != nullptr &&
                                f.plan->host.layers[(size_t) il].down_exps.fitq != nullptr;
+        const bool dma_pf = pf && !will_lane && f.tiers != nullptr && f.tiers->has_cpu_ram() &&
+                            e.down.type != q4::T_FITQ && L.down_exps.experts != nullptr &&
+                            T >= 1024 && f.pf_stage != nullptr && f.pf_stage_bytes > 0;
+        const bool cpu_ram = !dma_pf && !will_lane && f.tiers != nullptr && f.tiers->has_cpu_ram() &&
+                             e.down.type != q4::T_FITQ && L.down_exps.experts != nullptr;
+        std::vector<int32_t> sel_vec;
+        std::vector<float>   cur_vec;
+        int32_t *            sel_p = nullptr;
+        float *              cur_p = nullptr;
+        bool                 d2h_async = false;
+        const q4_launch      l_copy{f.L.dev, q4_queue_copy};
+        if (cpu_ram) {
+            const size_t n_sel_el = (size_t) (T * k0);
+            const size_t n_cur_el = (size_t) (T * d.E);
+            if (f.cpu_sel != nullptr && f.cpu_cur != nullptr && T <= 2048) {
+                sel_p = f.cpu_sel;
+                cur_p = f.cpu_cur;
+            } else {
+                sel_vec.resize(n_sel_el);
+                cur_vec.resize(n_cur_el);
+                sel_p = sel_vec.data();
+                cur_p = cur_vec.data();
+            }
+            if (!pf && sel_p == f.cpu_sel && !(f.host_sel && (f.tiers->has_drive() || !f.tiers->profile_out.empty()))) {
+                const int ev_r = f.ops->event_record(f.L);
+                f.ops->event_wait(l_copy, ev_r);
+                f.ops->event_free(ev_r);
+                f.ops->copy(l_copy, sel_p, f.dev_i32, n_sel_el * sizeof(int32_t));
+                f.ops->copy(l_copy, cur_p, B(B_CUR), n_cur_el * sizeof(float));
+                d2h_async = true;
+            } else {
+                f.ops->copy(f.L, sel_p, f.dev_i32, n_sel_el * sizeof(int32_t));
+                f.ops->copy(f.L, cur_p, B(B_CUR), n_cur_el * sizeof(float));
+                if (sel_p == f.cpu_sel) {
+                    f.ops->sync(f.L);
+                }
+            }
+        }
         if (f.host_sel && !will_lane) {
-            // the routing counts (a profile) or the drive/unpinned tier's experts into the ring: the selection comes
-            // back to the host for this step in one contiguous copy (not T separate syncs).
             std::vector<int32_t> sel((size_t) (T * k_il));
-            if (k_il == k0) {
+            if (cpu_ram) {
+                for (int64_t t = 0; t < T; ++t) {
+                    for (int64_t j = 0; j < k_il; ++j) {
+                        sel[(size_t) (t * k_il + j)] = sel_p[(size_t) (t * k0 + j)];
+                    }
+                }
+            } else if (k_il == k0) {
                 f.ops->copy(f.L, sel.data(), f.dev_i32, (size_t) (T * k0) * sizeof(int32_t));
             } else {
                 std::vector<int32_t> tmp((size_t) (T * k0));
@@ -814,25 +858,14 @@ struct runner {
                     std::memcpy(sel.data() + t * k_il, tmp.data() + t * k0, (size_t) k_il * sizeof(int32_t));
                 }
             }
-            // On WSL2 unpinned RAM, sel_log records the step's picks for note_picks/note_counts too; skip counting
-            // them again inside prepare() so expert-profile counts are not doubled.
             const bool count_picks =
                 !(f.sel_log && (uint32_t) il < hp.n_layer_all && T <= f.T_cap && f.tiers->has_unpinned());
             f.tiers->prepare(f.L, il, sel.data(), (int64_t) sel.size(), count_picks);
         }
         if (f.sel_log && T <= q4_sel_log_rows && (uint32_t) il < hp.n_layer_all) {
-            // placement by use: this layer's picks into the log (device to device, queued with the step)
             f.ops->copy(f.L, q4_dev_forward_sel_log(f) + (int64_t) il * q4_sel_log_rows * k0, f.dev_i32,
                         (size_t) (T * k0) * sizeof(int32_t));
         }
-        // The batched prompt path (4.7, T > 8): the chunk's slots grouped by expert on the device (count, scan,
-        // fill: integer atomics, no host read), one grouped launch of the canonical GEMM over each expert's slots
-        // (4.3's tiles and cols: the expert's rows, its slots' columns), silu(gate) * up, the shared expert as
-        // before, one grouped launch of the down rows into the lane buffer, then the slots summed in slot order
-        // with the router weights and the shared expert added. A slot's result does not depend on where it lands,
-        // so this is the per-slot path's arithmetic; an expert outside VRAM (its rows would stay unwritten) or an
-        // input short of a batch keeps the per-slot path. A routing profile reads the selection back to the host
-        // (above) and keeps the batched path: the read-back is accounting, not placement.
         const int32_t ntile = pf ? q4a_moe_tile_cap((int32_t) T, (int32_t) k_il, (int32_t) ne) : 0;
         int32_t       n_lane = 0;  // slots of this layer the host computes (q4_fwd_lane)
         bool          pf_gu_bf16 = false;
@@ -853,11 +886,15 @@ struct runner {
                 f.ops->copy(f.L, q4_dev_forward_sel_log(f) + q4_dev_forward_sel_rows_ints(*f.m) + (int64_t) il * ne,
                             counts, (size_t) ne * sizeof(int32_t));
             }
+            if (f.tiers != nullptr) {
+                f.tiers->record_pf_counts(f.L, il, counts);
+            }
             f.ops->moe_scan(f.L, e);
             f.ops->moe_fill(f.L, e);
-            if (f.fast != 0 && q4_dev_moe_pf_up_bf16(*f.ops, f.L, e)) {
+            if (!dma_pf && f.fast != 0 && q4_dev_moe_pf_up_bf16(*f.ops, f.L, e)) {
                 pf_gu_bf16 = true;
-            } else if (!q4_dev_moe_pf_up(*f.ops, f.L, e)) {
+            } else if (!dma_pf && q4_dev_moe_pf_up(*f.ops, f.L, e)) {
+            } else {
                 // the chunk's FFN rows, one per slot, in the experts' order (the buffer the down pass writes later)
                 q4a_fb g = fb0(q4fb_moe_x);
                 g.a      = B(B_CUR);
@@ -882,6 +919,19 @@ struct runner {
                     a.y = B(B_GU) + nff;
                     f.ops->mm(f.L, a);
                 }
+                if (dma_pf) {
+                    f.tiers->stage_ram_experts_pf(f.L, il, L, f.pf_stage, f.pf_stage_bytes, false, [&]() {
+                        q4a_mm g2 = a;
+                        g2.w      = q4a_moe_merged(e) ? e.gate_up : e.gate;
+                        g2.y      = B(B_GU);
+                        f.ops->mm(f.L, g2);
+                        if (!q4a_moe_merged(e)) {
+                            g2.w = e.up;
+                            g2.y = B(B_GU) + nff;
+                            f.ops->mm(f.L, g2);
+                        }
+                    });
+                }
                 elem(q4_elem_swiglu, B(B_GU), 2 * nff, B(B_GU) + nff, 2 * nff, B(B_GU), 2 * nff, T * k0, nff);
             }
         } else {
@@ -893,6 +943,9 @@ struct runner {
             n_lane = lane_begin(il, e, k0, k_il);
             f.fb->set_fast_class(q4fast_experts);
             f.fb->set_fast((f.fast & q4fast_experts) != 0);
+            if (f.tiers != nullptr) {
+                f.tiers->lru_wait(f.L, il);
+            }
             f.ops->moe_up(f.L, e);
         }
         if (sh) {
@@ -932,6 +985,21 @@ struct runner {
         }
         // the down pass is the routed experts' own: the launcher reads the class's precision and the flag, and the
         // shared expert's mm above left both of its own behind
+        if (cpu_ram) {
+            if (d2h_async) {
+                f.ops->sync(l_copy);
+            }
+            const size_t       n_lane_el = (size_t) (T * k0 * d.E);
+            std::vector<float> lane_vec;
+            float *            lane_p = f.cpu_lane;
+            if (lane_p == nullptr) {
+                lane_vec.resize(n_lane_el);
+                lane_p = lane_vec.data();
+            }
+            if (f.tiers->compute_cpu_ram(il, L, sel_p, T, k0, k_il, cur_p, d.E, nff, lane_p, f.pool)) {
+                f.ops->copy(f.L, B(B_DOWN), lane_p, n_lane_el * sizeof(float));
+            }
+        }
         f.fb->set_fast_class(q4fast_experts);
         f.fb->set_fast((f.fast & q4fast_experts) != 0);
         if (pf) {
@@ -944,7 +1012,7 @@ struct runner {
             c.k_il   = (int32_t) k_il;
             c.wts    = f.dev_f32;
             c.lwt    = (int32_t) k0;
-            if (!(f.fast != 0 && q4_dev_moe_pf_down_bf16(*f.ops, f.L, e, pf_gu_bf16, c))) {
+            if (!(!dma_pf && f.fast != 0 && q4_dev_moe_pf_down_bf16(*f.ops, f.L, e, pf_gu_bf16, c))) {
                 q4a_mm a{};
                 a.w       = e.down;
                 a.x       = B(B_GU);
@@ -956,6 +1024,11 @@ struct runner {
                 a.tiles   = tiles;
                 a.n_tiles = ntile;
                 f.ops->mm(f.L, a);
+                if (dma_pf) {
+                    f.tiers->stage_ram_experts_pf(f.L, il, L, f.pf_stage, f.pf_stage_bytes, true, [&]() {
+                        f.ops->mm(f.L, a);
+                    });
+                }
                 f.fb->fb(f.L, c);
             }
         } else {
@@ -971,6 +1044,9 @@ struct runner {
                 }
             }
             f.ops->moe_down(f.L, e);
+            if (cpu_ram && T <= 8) {
+                f.tiers->lru_update(f.L, il, sel_p, T, k0, k_il);
+            }
         }
         return false;
     }
@@ -1123,6 +1199,7 @@ struct runner {
         bool pre_normed = false;
         for (uint32_t il = l0; il < l1; ++il) {
             const q4w_layer & L = V.layers[il];
+            cur_il = il;
             for (size_t k = 0; k < f.tap_layers.size(); ++k) {
                 if (f.tap_layers[k] == (int32_t) il) {
                     q4a_fb tp = fb0(q4fb_tap);
@@ -1132,6 +1209,10 @@ struct runner {
                     tp.alpha  = 1.0f / (float) d.hc;
                     f.fb->fb(f.L, tp);
                 }
+            }
+            if (f.tiers != nullptr && f.tiers->has_cpu_ram() && f.pf_stage != nullptr && f.pf_stage_bytes > 0 &&
+                prefill_on(f) && T >= 2048) {
+                f.tiers->prefetch_ram_experts_pf(f.L, (int) il, L, f.pf_stage, f.pf_stage_bytes);
             }
             if (L.ple) {
                 if (f.before_ple) {
@@ -1197,6 +1278,7 @@ struct runner {
         }
         if (st.n_out > 0) {  // the out rows are the last n_out inputs (q4_dev_backend.cpp asks for no others)
             const int64_t r0     = T - st.n_out;
+            cur_il               = (int32_t) hp.n_layer;  // (a missing head weight says so)
             float * const hc_dst = (f.skip_head_mm && f.head_cur != nullptr) ? f.head_cur : B(B_CUR);
             hc_mix(B(B_RES) + r0 * d.D, st.n_out, V.head_norm, V.head_down, V.head_up, q4_wdesc{}, q4_wdesc{}, 0,
                    hc_dst, nullptr);
@@ -1241,6 +1323,10 @@ struct runner {
         const q4w_layer & L = f.plan->dev.layers[il];
         if (L.recr || L.ple) {
             throw error("GPU backend: an MTP block with a recurrent or PLE layer is not built");
+        }
+        if (f.tiers != nullptr && f.tiers->has_cpu_ram() && f.pf_stage != nullptr && f.pf_stage_bytes > 0 &&
+            prefill_on(f) && T >= 2048) {
+            f.tiers->prefetch_ram_experts_pf(f.L, (int) il, L, f.pf_stage, f.pf_stage_bytes);
         }
         const bool    use_mtp_embd = f.lay != nullptr && f.lay->dims.mtp_embd && (st.flags & q4_step_embd) == 0;
         const float * e = reinterpret_cast<const float *>(f.rec + (use_mtp_embd ? f.lay->off_mtp_embd : st.off_embd));
@@ -1386,6 +1472,39 @@ std::vector<int> q4_dev_forward_kept_bufs() {
 
 float * q4_dev_forward_res(q4_fwd & f) {
     return f.buf.size() > (size_t) B_RES ? f.buf[(size_t) B_RES] : nullptr;
+}
+
+uint64_t q4_dev_forward_buf_layout(const q4::model & m, int32_t T_cap, int64_t n_ctx, bool mtp,
+                                   bool with_ple, int32_t attn_slots, std::vector<uint64_t> & offsets) {
+    const std::vector<uint64_t> n = q4_dev_forward_bufs(m, T_cap, n_ctx, mtp, with_ple, attn_slots);
+    offsets.assign(n.size(), 0);
+    auto rup256 = [](uint64_t x) { return (x + 255u) & ~uint64_t(255u); };
+    uint64_t base = 0;
+    auto place = [&](uint64_t & cursor, int id) {
+        offsets[(size_t) id] = cursor;
+        cursor += rup256(n[(size_t) id] * sizeof(float));
+    };
+    // Always-live trunk / HC / MTP-out buffers
+    for (int id : {B_RES, B_CUR, B_BLK, B_INJ, B_XN, B_LO, B_HD}) {
+        place(base, id);
+    }
+    // Mutually-exclusive phase groups overlaid at `base`
+    uint64_t max_end = base;
+    auto overlay = [&](std::initializer_list<int> ids) {
+        uint64_t c = base;
+        for (int id : ids) {
+            place(c, id);
+        }
+        if (c > max_end) {
+            max_end = c;
+        }
+    };
+    overlay({B_GATE, B_QF, B_Q, B_K, B_V, B_ATT, B_KRAW, B_QI, B_SCORE, B_PART});
+    overlay({B_QKVZ, B_BA, B_X, B_BETA, B_G, B_O, B_Y});
+    overlay({B_RL, B_GU, B_ACT, B_DOWN, B_SHGU, B_SHACT, B_SH, B_SG});
+    overlay({B_PKEY, B_PVAL, B_PKEYN, B_PQ, B_PGATE, B_PGATED, B_PNORM});
+    overlay({B_HIN, B_CAT});
+    return max_end;
 }
 
 int64_t q4_dev_forward_ints(const q4::model & m, int32_t T_cap, int64_t n_ctx) {

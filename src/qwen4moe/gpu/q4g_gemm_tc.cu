@@ -288,7 +288,7 @@ template <bool SPLIT> void q4g_tc_dequant_w(q4g_stream_t s, const q4a_tc_w & wa)
 }
 
 bool q4g_tc_w_exact_f16(uint32_t t) {
-    return t == q4::T_F16;
+    return t == q4::T_F16 || t == q4::T_Q8_0;
 }
 
 struct q4g_tc_tile {

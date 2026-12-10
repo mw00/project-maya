@@ -573,7 +573,10 @@ q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8
         auto *                  mtp_dst  = lay_.dims.mtp_embd ? reinterpret_cast<float *>(rec + lay_.off_mtp_embd) : nullptr;
         const bool              do_tok   = !embd && opt_.tok_rows;
         const bool              do_mtp   = lay_.dims.mtp_embd && do_tok;
-        const q4::gguf_tensor * te       = do_tok ? m_.w().tok_embd : nullptr;
+        const q4::gguf_tensor * te       = do_tok ? ((in.mtp_embd && m_.w().mtp_tok_embd != nullptr)
+                                                         ? m_.w().mtp_tok_embd
+                                                         : m_.w().tok_embd)
+                                                  : nullptr;
         const uint64_t          te_rb    = do_tok ? q4::row_bytes(te->type, E) : 0;
         const q4::gguf_tensor * mte      = do_mtp ? m_.w().mtp_tok_embd : nullptr;
         const uint64_t          mte_rb   = do_mtp ? q4::row_bytes(mte->type, E) : 0;
