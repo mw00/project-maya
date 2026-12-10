@@ -699,6 +699,30 @@ bool experts_rdna_down_f16(const uint8_t* const* eptr, const int* tiles, int n_t
     }
     return false;
 }
+bool experts_rdna_pf_sm16_gu(const uint8_t* const* eptr, const int* tiles, int n_tiles, int ty, size_t off_up,
+                             const uint16_t* x16, int C, int F, const float* sg, const float* su, float gcap,
+                             float ucap, uint16_t* h16, cudaStream_t s) {
+    if (n_tiles <= 0) return true;
+    const dim3 g((unsigned) (F / 64), (unsigned) n_tiles);
+    if (rp_run_sm16<true, false>(ty, g, s, eptr, (const int4*) tiles, off_up, rm_row_bytes(ty, C), x16, C, F, C, sg,
+                                 su, gcap, ucap, h16, (float*) nullptr)) {
+        check("experts_rdna_pf_sm16_gu");
+        return true;
+    }
+    return false;
+}
+bool experts_rdna_pf_sm16_down_f16(const uint8_t* const* eptr, const int* tiles, int n_tiles, int ty, size_t off_down,
+                                   const uint16_t* h16, int C, int F, uint16_t* y16, cudaStream_t s) {
+    if (n_tiles <= 0) return true;
+    const dim3 g((unsigned) (C / 128), (unsigned) n_tiles);
+    if (rp_run_sm16<false, true>(ty, g, s, eptr, (const int4*) tiles, off_down, rm_row_bytes(ty, F), h16, F, F, C,
+                                 (const float*) nullptr, (const float*) nullptr, 0.0f, 0.0f, (uint16_t*) nullptr,
+                                 (float*) y16)) {
+        check("experts_rdna_pf_sm16_down_f16");
+        return true;
+    }
+    return false;
+}
 // ---- One token's attention on RDNA 3 / 3.5 / 4 without the emulated mma16816 (IK2_ATTN_RDNA): attn_decode_mma_kernel's
 // job for an FP8 cache - its grid, its warps' steps of 16 keys and its partials, so attn_decode_mma_combine_kernel
 // merges them (v_inv times 256: K and V come through e4m3x4_h4_s8 as FP16 times 2^-8).  On AMD the CUDA kernel's
@@ -1281,7 +1305,7 @@ bool hip_blas_ok() {
 void rdna_gemm_f16(const uint16_t* W, int N, int K, const uint16_t* X, int T, float* Y, int ldy, float beta,
                    cudaStream_t s) {
     if (N <= 0 || T <= 0 || K <= 0) return;
-#if defined(MAYA_RDNA_WMMA)
+#if defined(MAYA_HAS_WMMA)
     if (T >= 128 && N >= 128 && (K & 63) == 0 && (((uintptr_t) W & 15u) == 0) && (((uintptr_t) X & 15u) == 0)) {
         const dim3 g((unsigned) ((N + 127) / 128), (unsigned) ((T + 127) / 128));
         MAYA_LAUNCH(g, 256, s, rdna_gemm_f16_128_kernel)(W, N, K, X, T, Y, ldy, beta);

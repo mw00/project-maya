@@ -2742,12 +2742,15 @@ bool pf1_pick(int l, const Config& c, const std::vector<int>& cnt, const ExpertC
 #ifdef MAYA_USE_HIP
 void pf1_steal_plan(const Model& M, const Layer& Ly, int l, int T, int ps_ovr, size_t lg_max_rows,
                     const std::vector<int>& cnt, std::vector<char>& p1skip, std::vector<int>& steal_exps,
-                    std::vector<char>& steal_flag);
-void pf1_steal_prefetch(int l, const std::vector<int>& steal_exps, size_t eb_tot);
+                    std::vector<int>& steal_slots, std::vector<char>& steal_hit, std::vector<char>& steal_flag);
+void pf1_steal_prefetch(int l, const std::vector<int>& steal_exps, const std::vector<int>& steal_slots,
+                        const std::vector<char>& steal_hit, size_t eb_tot);
 void pf1_steal_run(const Model& M, const Layer& Ly, int l, int ps, bool async_mb, const uint16_t* xin,
-                   const std::vector<int>& steal_exps, const Work& W, const int* gidx, const float* sg,
+                   const std::vector<int>& steal_exps, const std::vector<int>& steal_slots,
+                   const std::vector<char>& steal_hit, const Work& W, const int* gidx, const float* sg,
                    const float* su, const float* wtr, float* xtmp, int tr);
 void pf1_steal_wait_mb(int mb);
+void pf1_steal_reset_cache();
 #endif
 
 void pf1_run(const Model& M, int l, int T, const uint16_t* xq16, const Work& W, const std::vector<char>& skip, const int* gidx,
@@ -2817,8 +2820,8 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
     std::vector<char> p1skip;
     const bool p1 = g_off && !g_ep && !g_tp && pf1_pick(l, c, W.cnt, EC, T, p1skip);
 #ifdef MAYA_USE_HIP
-    std::vector<int> steal_exps;
-    std::vector<char> steal_flag;
+    std::vector<int> steal_exps, steal_slots;
+    std::vector<char> steal_hit, steal_flag;
     if (p1 && !g_lane && T >= 1024 && g_offs_all_gpu && !pf1_use_i32(T) &&
         k::experts_rdna_available(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, F)) {
         const size_t lg_row_b = 6 * (size_t) C + 2 * (size_t) F;
@@ -2828,7 +2831,10 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
             for (int e = 0; e < c.E; ++e)
                 if (!p1skip[e] && W.cnt[e] > (int) lg_max_rows) { res_fits = false; break; }
         }
-        if (res_fits) pf1_steal_plan(M, Ly, l, T, ps_ovr, lg_max_rows, W.cnt, p1skip, steal_exps, steal_flag);
+        if (res_fits) {
+            pf1_steal_plan(M, Ly, l, T, ps_ovr, lg_max_rows, W.cnt, p1skip, steal_exps, steal_slots, steal_hit, steal_flag);
+            if (!steal_exps.empty()) pf1_steal_prefetch(l, steal_exps, steal_slots, steal_hit, Ly.eb[0] + Ly.eb[1] + Ly.eb[2]);
+        }
     }
 #endif
     if (p1) pf1_run(M, l, T, xq16, W, p1skip, gidx, sg, su, wtr);
@@ -3051,9 +3057,7 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
             }
             if (use_lg_rdna_batch) {
                 RdnaMoe& R = rdna_moe(S, c.E, C, F, true);
-                const size_t eb_tot = Ly.eb[0] + Ly.eb[1] + Ly.eb[2];
                 const int n_steal = (int) steal_exps.size();
-                if (n_steal > 0) pf1_steal_prefetch(l, steal_exps, eb_tot);
 
                 std::vector<int> row_map((size_t) S, -1), c_start((size_t) c.E, 0), res_used;
                 int xtx_rows = 0, n32 = 0, n64 = 0;
@@ -3115,7 +3119,8 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                     }
                 }
                 if (n_steal > 0)
-                    pf1_steal_run(M, Ly, l, ps, /*async_mb=*/defer_add && ps_ovr >= 0, xin, steal_exps, W, gidx, sg, su, wtr, xtmp, tr);
+                    pf1_steal_run(M, Ly, l, ps, /*async_mb=*/defer_add && ps_ovr >= 0, xin, steal_exps, steal_slots,
+                                  steal_hit, W, gidx, sg, su, wtr, xtmp, tr);
                 X.pf_layers[l % Work::kPfRing] = -1;
                 return;
             }
@@ -4247,12 +4252,15 @@ struct Pf1 {
     int* tiles_h[2] = {};
     const uint8_t** eptr = nullptr;
     const uint8_t** eptr_h[2] = {};
-    static constexpr int kStealSlots = 4;
+    static constexpr int kStealSlots = 16;
     static constexpr int kStealMaxRows = 1536;
     bool steal_probed = false;
     bool steal_ok = false;
+    int steal_n_slots = 0;
     size_t steal_slot_b = 0;
     uint8_t* steal_buf[kStealSlots] = {};
+    int steal_slot_l[kStealSlots] = {};
+    int steal_slot_e[kStealSlots] = {};
     const uint8_t** steal_eptr = nullptr;
     cudaStream_t s_steal = nullptr;
     cudaStream_t s_steal_comp = nullptr;
@@ -4513,7 +4521,11 @@ void pf1_ensure(const Model& M, int T) {
 #ifdef MAYA_USE_HIP
     if (!P.ev_q) CU(cudaEventCreateWithFlags(&P.ev_q, cudaEventDisableTiming));
     if (!P.s_h2d) {
-        CU(cudaStreamCreateWithFlags(&P.s_h2d, cudaStreamNonBlocking));
+        int lo_p = 0, hi_p = 0;
+        if (hipDeviceGetStreamPriorityRange(&lo_p, &hi_p) == hipSuccess && hi_p != lo_p)
+            CU(hipStreamCreateWithPriority(&P.s_h2d, hipStreamNonBlocking, hi_p));
+        else
+            CU(cudaStreamCreateWithFlags(&P.s_h2d, cudaStreamNonBlocking));
         for (int i = 0; i < 32; ++i) {
             CU(cudaEventCreateWithFlags(&P.ev_q_sc[i], cudaEventDisableTiming));
             CU(cudaEventCreateWithFlags(&P.ev_ret_sc[i], cudaEventDisableTiming));
@@ -4548,25 +4560,30 @@ void pf1_steal_init(const Model& M) {
     if (!max_eb) return;
     const size_t scratch_b = (size_t) Pf1::kStealMaxRows * (6 * (size_t) M.c.C + 2 * (size_t) M.c.F);
     size_t fr = 0, tot = 0;
+    int n_slots = 0;
     {
         DevScope g0(0);
-        if (cudaMemGetInfo(&fr, &tot) != cudaSuccess ||
-            fr < (size_t) Pf1::kStealSlots * max_eb + scratch_b + (64ull << 20)) {
+        const size_t min_free = scratch_b + (288ull << 20);
+        if (cudaMemGetInfo(&fr, &tot) != cudaSuccess || fr < min_free + 4 * max_eb) {
             (void) cudaGetLastError();
             return;
         }
+        n_slots = std::min(Pf1::kStealSlots, (int) ((fr - min_free) / max_eb));
         bool ok = true;
-        for (int i = 0; i < Pf1::kStealSlots; ++i) {
+        for (int i = 0; i < n_slots; ++i) {
             if (cudaMalloc(&P.steal_buf[i], max_eb) != cudaSuccess) { ok = false; break; }
+            P.steal_slot_l[i] = -1;
+            P.steal_slot_e[i] = -1;
         }
-        if (ok && cudaMalloc((void**) &P.steal_eptr, Pf1::kStealSlots * sizeof(void*)) != cudaSuccess) ok = false;
+        if (ok && cudaMalloc((void**) &P.steal_eptr, (size_t) n_slots * sizeof(void*)) != cudaSuccess) ok = false;
         if (ok && cudaMalloc(&P.steal_rx16, (size_t) Pf1::kStealMaxRows * M.c.C * 2) != cudaSuccess) ok = false;
         if (ok && cudaMalloc(&P.steal_rh16, (size_t) Pf1::kStealMaxRows * M.c.F * 2) != cudaSuccess) ok = false;
         if (ok && cudaMalloc(&P.steal_ry32, (size_t) Pf1::kStealMaxRows * M.c.C * 4) != cudaSuccess) ok = false;
         if (ok) {
-            const uint8_t* hptrs[Pf1::kStealSlots];
-            for (int i = 0; i < Pf1::kStealSlots; ++i) hptrs[i] = P.steal_buf[i];
-            if (cudaMemcpy(P.steal_eptr, hptrs, sizeof(hptrs), cudaMemcpyHostToDevice) != cudaSuccess) ok = false;
+            const uint8_t* hptrs[Pf1::kStealSlots] = {};
+            for (int i = 0; i < n_slots; ++i) hptrs[i] = P.steal_buf[i];
+            if (cudaMemcpy(P.steal_eptr, hptrs, (size_t) n_slots * sizeof(void*), cudaMemcpyHostToDevice) != cudaSuccess)
+                ok = false;
         }
         if (ok && cudaStreamCreateWithFlags(&P.s_steal, cudaStreamNonBlocking) != cudaSuccess) ok = false;
         if (ok && cudaStreamCreateWithFlags(&P.s_steal_comp, cudaStreamNonBlocking) != cudaSuccess) ok = false;
@@ -4574,7 +4591,7 @@ void pf1_steal_init(const Model& M) {
             if (cudaEventCreateWithFlags(&P.ev_res_done[i], cudaEventDisableTiming) != cudaSuccess ||
                 cudaEventCreateWithFlags(&P.ev_steal_done[i], cudaEventDisableTiming) != cudaSuccess) ok = false;
         }
-        for (int i = 0; ok && i < Pf1::kStealSlots; ++i) {
+        for (int i = 0; ok && i < n_slots; ++i) {
             if (cudaEventCreateWithFlags(&P.steal_cp_ev[i], cudaEventDisableTiming) != cudaSuccess ||
                 cudaEventCreateWithFlags(&P.steal_use_ev[i], cudaEventDisableTiming) != cudaSuccess) ok = false;
         }
@@ -4608,71 +4625,137 @@ void pf1_steal_init(const Model& M) {
     if (d1_test) { DevScope g1(g_two.dev); (void) cudaFree(d1_test); }
     (void) cudaGetLastError();
     if (wrong == 0) {
+        P.steal_n_slots = n_slots;
         P.steal_slot_b = max_eb;
         P.steal_ok = true;
         std::fprintf(stderr, "NOTE pf1 peer-stealing enabled (%d slots x %.2f MiB, GPU 1 -> GPU 0 verified 0 err)\n",
-                     Pf1::kStealSlots, max_eb / 1048576.0);
+                     n_slots, max_eb / 1048576.0);
     } else {
         std::fprintf(stderr, "NOTE pf1 peer-stealing disabled (test copy %zu/%zu wrong)\n", wrong, pat.size());
     }
 }
 
+void pf1_steal_reset_cache() {
+    Pf1& P = g_pf1;
+    for (int i = 0; i < Pf1::kStealSlots; ++i) P.steal_slot_l[i] = -1, P.steal_slot_e[i] = -1;
+}
+
 void pf1_steal_plan(const Model& M, const Layer& Ly, int l, int T, int ps_ovr, size_t lg_max_rows,
                     const std::vector<int>& cnt, std::vector<char>& p1skip, std::vector<int>& steal_exps,
-                    std::vector<char>& steal_flag) {
-    static const bool steal_en = !(getenv("IK2_PF1_STEAL") && !std::atoi(getenv("IK2_PF1_STEAL")));
-    if (!steal_en) return;
+                    std::vector<int>& steal_slots, std::vector<char>& steal_hit, std::vector<char>& steal_flag) {
+    static const bool steal_on = !(getenv("IK2_PF1_STEAL") && !std::atoi(getenv("IK2_PF1_STEAL")));
+    if (!steal_on) return;
     pf1_ensure(M, T);
     pf1_steal_init(M);
-    if (!g_pf1.steal_ok || !g_pf1.q8_io) return;
+    Pf1& P = g_pf1;
+    if (!P.steal_ok || !P.q8_io || P.steal_n_slots <= 0) return;
     pf1_ensure_tab(M, l);
     const int E = M.c.E;
-    std::vector<std::pair<int, int>> cands;
-    int halo_rows = 0, xtx_res_rows = 0, halo_exps_left = 0;
     const int max_r = std::min((int) lg_max_rows, Pf1::kStealMaxRows);
+    const int n_sl = P.steal_n_slots;
+    int halo_rows = 0, xtx_res_rows = 0, halo_exps_left = 0;
     for (int e = 0; e < E; ++e) {
         if (!cnt[e]) continue;
-        if (p1skip[e]) {
-            halo_rows += cnt[e], ++halo_exps_left;
-            if (cnt[e] >= 16 && cnt[e] <= max_r && g_pf1.tab[l][e]) cands.push_back({cnt[e], e});
-        } else {
-            xtx_res_rows += cnt[e];
-        }
+        if (p1skip[e]) halo_rows += cnt[e], ++halo_exps_left;
+        else xtx_res_rows += cnt[e];
     }
-    if (cands.size() <= 1) return;
-    std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+    if (halo_exps_left <= 1) return;
     static const double steal_bw = getenv("IK2_STEAL_BW") ? std::atof(getenv("IK2_STEAL_BW")) : 5.35;
     static const double h_exp_env = getenv("IK2_STEAL_HEXP") ? std::atof(getenv("IK2_STEAL_HEXP")) : -1.0;
     static const double h_rate_env = getenv("IK2_STEAL_HRATE") ? std::atof(getenv("IK2_STEAL_HRATE")) : -1.0;
     static const double x_per_1k_env = getenv("IK2_STEAL_X1K") ? std::atof(getenv("IK2_STEAL_X1K")) : -1.0;
+    static const int cap_env = getenv("IK2_STEAL_CAP") ? std::atoi(getenv("IK2_STEAL_CAP")) : -1;
     const double h_exp = h_exp_env >= 0.0 ? h_exp_env : (T >= 4096 ? 0.0 : 0.045);
     const double h_rate = h_rate_env >= 0.0 ? h_rate_env : (T >= 4096 ? 0.00200 : 0.00175);
     const double x_per_1k = x_per_1k_env >= 0.0 ? x_per_1k_env : (T >= 4096 ? 1.25 : 1.15);
     const double eb_tot = (double) (Ly.eb[0] + Ly.eb[1] + Ly.eb[2]);
     const double t_cp = eb_tot / (steal_bw * 1e6);
     double t_halo = h_exp * halo_exps_left + h_rate * halo_rows + (T >= 4096 ? 1.5 : 2.0);
-    // With async s_steal_comp, XTX dense+attn+res overlaps with PCIe copies; only hyq8 H2D shares the H2D link.
     double t_xtx = ps_ovr >= 0 ? (x_per_1k * (double) T / 1024.0) : 1.0;
     steal_flag.assign(E, 0);
-    int stolen_rows = 0;
-    for (const auto& kv : cands) {
-        const int cnt_e = kv.first, e = kv.second;
-        if (halo_exps_left <= 1) break;
-        const double saved = h_exp + h_rate * cnt_e;
-        if (saved < (T >= 4096 ? 0.12 : 0.06)) break;
-        if (t_xtx + t_cp >= t_halo - 0.5 * saved) break;
-        p1skip[e] = 0;
-        steal_flag[e] = 1;
-        steal_exps.push_back(e);
-        stolen_rows += cnt_e;
-        --halo_exps_left;
-        t_xtx += t_cp;
-        t_halo -= saved;
+    bool slot_pinned[Pf1::kStealSlots] = {};
+    int n_hits = 0, hit_rows = 0, stolen_rows = 0, n_new = 0;
+
+    // Pass 1: reuse experts of this exact layer already resident in P.steal_buf (0 ms PCIe DMA cost!)
+    // Reserve >= 4 free slots on large chunks (T >= 4096) so mb=1 can still stream additional new steals.
+    {
+        std::vector<std::pair<int, int>> hits;
+        for (int s = 0; s < n_sl; ++s) {
+            if (P.steal_slot_l[s] != l) continue;
+            const int e = P.steal_slot_e[s];
+            if (e >= 0 && e < E && p1skip[e] && cnt[e] > 0 && cnt[e] <= max_r) hits.push_back({cnt[e], s});
+        }
+        std::sort(hits.begin(), hits.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        const int max_hits = (T >= 4096) ? std::max(0, n_sl - 4) : n_sl;
+        for (const auto& kv : hits) {
+            if (halo_exps_left <= 1 || n_hits >= max_hits) break;
+            const int s = kv.second, e = P.steal_slot_e[s];
+            if (!p1skip[e]) continue;
+            p1skip[e] = 0;
+            steal_flag[e] = 1;
+            slot_pinned[s] = true;
+            steal_exps.push_back(e);
+            steal_slots.push_back(s);
+            steal_hit.push_back(1);
+            ++n_hits;
+            hit_rows += cnt[e];
+            --halo_exps_left;
+            t_halo -= (h_exp + h_rate * cnt[e]);
+            t_xtx += 0.00015 * cnt[e];
+        }
+    }
+
+    // Collect free (unpinned) slots in ring order for new PCIe steals
+    std::vector<int> free_slots;
+    free_slots.reserve((size_t) n_sl);
+    for (int i = 0; i < n_sl; ++i) {
+        const int s = (P.steal_slot_cur + i) % n_sl;
+        if (!slot_pinned[s]) free_slots.push_back(s);
+    }
+
+    // Pass 2: pick new PCIe steals among remaining Halo experts.
+    // On 2x1024 ping-pong, cap each half at n_sl / 2 so mb=0 and mb=1 fill distinct halves of the slot ring without wrap.
+    const int cap_this = cap_env >= 0 ? cap_env : ((T <= 1024 && ps_ovr >= 0) ? std::max(4, n_sl / 2) : 99);
+    if (!free_slots.empty() && cap_this > 0) {
+        std::vector<std::pair<int, int>> cands;
+        for (int e = 0; e < E; ++e)
+            if (p1skip[e] && cnt[e] >= 16 && cnt[e] <= max_r && P.tab[l][e]) cands.push_back({cnt[e], e});
+        std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        const int nf = (int) free_slots.size();
+        for (const auto& kv : cands) {
+            const int cnt_e = kv.first, e = kv.second;
+            if (halo_exps_left <= 1 || n_new >= cap_this) break;
+            const double saved = h_exp + h_rate * cnt_e;
+            if (saved < (T >= 4096 ? 0.12 : 0.06)) break;
+            if (t_xtx + t_cp >= t_halo - 0.5 * saved) break;
+            const int s = free_slots[n_new % nf];
+            p1skip[e] = 0;
+            steal_flag[e] = 1;
+            steal_exps.push_back(e);
+            steal_slots.push_back(s);
+            steal_hit.push_back(0);
+            ++n_new;
+            stolen_rows += cnt_e;
+            --halo_exps_left;
+            t_xtx += t_cp;
+            t_halo -= saved;
+        }
+        if (n_new > 0) {
+            P.steal_slot_cur = (free_slots[(n_new - 1) % nf] + 1) % n_sl;
+            // Record which expert ends up resident in each newly used slot for same-layer reuse by mb=1
+            for (size_t si = 0; si < steal_exps.size(); ++si) {
+                if (!steal_hit[si]) {
+                    P.steal_slot_l[steal_slots[si]] = l;
+                    P.steal_slot_e[steal_slots[si]] = steal_exps[si];
+                }
+            }
+        }
     }
     static const bool sprof = getenv("IK2_STEAL_PROF") && std::atoi(getenv("IK2_STEAL_PROF"));
     if (sprof && (l == 0 || l == 10 || l == 47))
-        std::fprintf(stderr, "STEAL L%02d T=%d res_rows=%d halo_before=%d stole=%zu (%d rows) halo_after=%d est=(xtx=%.1f halo=%.1f ms)\n",
-                     l, T, xtx_res_rows, halo_rows, steal_exps.size(), stolen_rows, halo_rows - stolen_rows, t_xtx, t_halo);
+        std::fprintf(stderr, "STEAL L%02d T=%d ps=%d res=%d halo_pre=%d hit=%d(%d r) new=%d(%d r) halo_post=%d est=(x=%.1f h=%.1f ms)\n",
+                     l, T, ps_ovr, xtx_res_rows, halo_rows, n_hits, hit_rows, n_new, stolen_rows,
+                     halo_rows - hit_rows - stolen_rows, t_xtx, t_halo);
 }
 
 static void pf1_steal_issue_one(int l, int se, int slot, size_t eb_tot) {
@@ -4682,15 +4765,21 @@ static void pf1_steal_issue_one(int l, int se, int slot, size_t eb_tot) {
     CU(cudaEventRecord(P.steal_cp_ev[slot], P.s_steal));
 }
 
-void pf1_steal_prefetch(int l, const std::vector<int>& steal_exps, size_t eb_tot) {
-    Pf1& P = g_pf1;
-    const int n = std::min((int) steal_exps.size(), Pf1::kStealSlots);
-    for (int si = 0; si < n; ++si)
-        pf1_steal_issue_one(l, steal_exps[si], (P.steal_slot_cur + si) % Pf1::kStealSlots, eb_tot);
+void pf1_steal_prefetch(int l, const std::vector<int>& steal_exps, const std::vector<int>& steal_slots,
+                        const std::vector<char>& steal_hit, size_t eb_tot) {
+    bool issued[Pf1::kStealSlots] = {};
+    for (size_t si = 0; si < steal_exps.size(); ++si) {
+        if (steal_hit[si]) continue;
+        const int slot = steal_slots[si];
+        if (issued[slot]) break;   // remaining new steals wrap onto already-prefetched slots; pipelined in pf1_steal_run
+        issued[slot] = true;
+        pf1_steal_issue_one(l, steal_exps[si], slot, eb_tot);
+    }
 }
 
 void pf1_steal_run(const Model& M, const Layer& Ly, int l, int ps, bool async_mb, const uint16_t* xin,
-                   const std::vector<int>& steal_exps, const Work& W, const int* gidx, const float* sg,
+                   const std::vector<int>& steal_exps, const std::vector<int>& steal_slots,
+                   const std::vector<char>& steal_hit, const Work& W, const int* gidx, const float* sg,
                    const float* su, const float* wtr, float* xtmp, int tr) {
     Pf1& P = g_pf1;
     const Config& c = M.c;
@@ -4732,10 +4821,21 @@ void pf1_steal_run(const Model& M, const Layer& Ly, int l, int ps, bool async_mb
     }
     int* th = P.steal_tiles_h[ps];
     std::vector<int> s_row0((size_t) n_steal), s_nt0((size_t) n_steal), s_ntc((size_t) n_steal);
+    // Find the next new steal reusing each slot (if n_new wrapped around free_slots)
+    std::vector<int> next_on_slot((size_t) n_steal, -1);
+    {
+        int last_new[Pf1::kStealSlots];
+        for (int i = 0; i < Pf1::kStealSlots; ++i) last_new[i] = -1;
+        for (int si = 0; si < n_steal; ++si) {
+            if (steal_hit[si]) continue;
+            const int sl = steal_slots[si];
+            if (last_new[sl] >= 0) next_on_slot[last_new[sl]] = si;
+            last_new[sl] = si;
+        }
+    }
     int rcur = 0, nt = 0;
-    const int base_slot = P.steal_slot_cur;
     for (int si = 0; si < n_steal; ++si) {
-        const int se = steal_exps[si], slot = (base_slot + si) % Pf1::kStealSlots;
+        const int se = steal_exps[si], slot = steal_slots[si];
         const int st_e = W.start[se], cnt_e = W.cnt[se];
         s_row0[si] = rcur;
         s_nt0[si] = nt;
@@ -4752,14 +4852,13 @@ void pf1_steal_run(const Model& M, const Layer& Ly, int l, int ps, bool async_mb
         s_ntc[si] = nt - s_nt0[si];
     }
     CU(cudaEventRecord(P.ev_res_done[ps], g_s));
-    CU(cudaStreamWaitEvent(P.s_steal_comp, P.ev_res_done[ps], 0));
     CU(cudaMemcpyAsync(P.steal_gidx_d[ps], P.steal_gidx_h[ps], (size_t) tot_rows * 4, cudaMemcpyHostToDevice, P.s_steal_comp));
     CU(cudaMemcpyAsync(P.steal_sg_d[ps], P.steal_sg_h[ps], (size_t) tot_rows * 4, cudaMemcpyHostToDevice, P.s_steal_comp));
     CU(cudaMemcpyAsync(P.steal_su_d[ps], P.steal_su_h[ps], (size_t) tot_rows * 4, cudaMemcpyHostToDevice, P.s_steal_comp));
     CU(cudaMemcpyAsync(P.steal_wtr_d[ps], P.steal_wtr_h[ps], (size_t) tot_rows * 4, cudaMemcpyHostToDevice, P.s_steal_comp));
     CU(cudaMemcpyAsync(P.steal_tiles_d[ps], P.steal_tiles_h[ps], (size_t) nt * 16, cudaMemcpyHostToDevice, P.s_steal_comp));
     for (int si = 0; si < n_steal; ++si) {
-        const int slot = (base_slot + si) % Pf1::kStealSlots;
+        const int slot = steal_slots[si];
         const int se = steal_exps[si], row_lo = s_row0[si], n_rows = W.cnt[se];
         CU(cudaStreamWaitEvent(P.s_steal_comp, P.steal_cp_ev[slot], 0));
         MAYA_LAUNCH(n_rows, 256, P.s_steal_comp, gather_f16_16_kernel)(xin, P.steal_gidx_d[ps] + row_lo, n_rows, C, P.steal_rx16);
@@ -4770,12 +4869,12 @@ void pf1_steal_run(const Model& M, const Layer& Ly, int l, int ps, bool async_mb
                              Ly.eb[0] + Ly.eb[1], P.steal_rh16, C, F, P.steal_ry32, P.s_steal_comp);
         CU(cudaEventRecord(P.steal_use_ev[slot], P.s_steal_comp));
         P.steal_used_ever[slot] = true;
-        if (si + Pf1::kStealSlots < n_steal)
-            pf1_steal_issue_one(l, steal_exps[si + Pf1::kStealSlots], slot, eb_tot);
+        if (next_on_slot[si] >= 0)
+            pf1_steal_issue_one(l, steal_exps[next_on_slot[si]], slot, eb_tot);
+        if (si == 0) CU(cudaStreamWaitEvent(P.s_steal_comp, P.ev_res_done[ps], 0));
         MAYA_LAUNCH(n_rows, 256, P.s_steal_comp, scatter_add_rows_kernel)(P.steal_ry32, P.steal_gidx_d[ps] + row_lo,
                                                                           P.steal_wtr_d[ps] + row_lo, C, xtmp, C);
     }
-    P.steal_slot_cur = (base_slot + n_steal) % Pf1::kStealSlots;
     CU(cudaEventRecord(P.ev_steal_done[ps], P.s_steal_comp));
     if (async_mb) {
         P.steal_pending[ps] = true;
@@ -4879,35 +4978,77 @@ void pf1_run(const Model& M, int l, int T, const uint16_t* xq16, const Work& W, 
         if (pf1_prof) CU(cudaEventRecord(pe[1], P.s));
         int* inv1 = P.inv_h[ps];
         const int* inv0 = W.inv_h[ps];
-        // Compact only GPU 1's active rows into [0..h_rows-1] so gather & H2D meta skip GPU 0's rows.
+        const bool use_ry16 = P.q8_io && T >= 512 && !peer && P.hyq8 && !(getenv("IK2_PF1_RY16") && !std::atoi(getenv("IK2_PF1_RY16")));
+        static const int low_max_env = getenv("IK2_PF1_LOW") ? std::atoi(getenv("IK2_PF1_LOW")) : 4;
+        const bool can_low = use_ry16 && low_max_env > 0 && !g_lane &&
+                             (Ly.ty[0] == k::kIQ1_S || Ly.ty[0] == k::kIQ2_XXS) &&
+                             (Ly.ty[2] == k::kIQ1_S || Ly.ty[2] == k::kIQ2_XXS);
+        const int low_lim = can_low ? low_max_env : 0;
+        const bool can_sm16 = use_ry16 && !g_lane && (Ly.ty[0] == k::kIQ1_S || Ly.ty[0] == k::kIQ2_XXS) &&
+                              (Ly.ty[2] == k::kIQ1_S || Ly.ty[2] == k::kIQ2_XXS) &&
+                              !(getenv("IK2_PF1_SM16") && !std::atoi(getenv("IK2_PF1_SM16")));
+        const int sm16_lim = can_sm16 ? 16 : 0;
+        // Compact only GPU 1's active rows into [0..h_rows-1] in 3 contiguous buckets:
+        // bucket 0: nr <= low_lim (rq_fast_pf sudot4); bucket 1: low_lim < nr <= 16 (sm16 3-WG/WGP); bucket 2: nr > 16 (swiz64).
         std::vector<int> row_map((size_t) S, -1);
         int* th = P.tiles_h[ps];
-        int n32 = 0, n64 = 0, h_rows = 0, h_exps = 0;
-        for (int e = 0; e < c.E; ++e) {
-            P.eptr_h[ps][e] = skip[e] && W.cnt[e] ? P.tab[l][e] : nullptr;
-            if (!skip[e] || !W.cnt[e]) continue;
-            const int st_e = W.start[e], cnt_e = W.cnt[e];
-            n32 += (cnt_e + 31) / 32, n64 += (cnt_e + 63) / 64;
-            ++h_exps, ++P.n_exps;
-            for (int k = 0; k < cnt_e; ++k) {
-                const int r0 = st_e + k;
-                P.gidx_h[ps][h_rows] = gidx[r0];
-                P.sg_h[ps][h_rows] = sg[r0];
-                P.su_h[ps][h_rows] = su[r0];
-                P.wtr_h[ps][h_rows] = wtr[r0];
-                row_map[(size_t) r0] = h_rows++;
+        int n32 = 0, n64 = 0, h_rows = 0, h_exps = 0, low_rows = 0;
+        auto bucket_of = [&](int cnt_e) {
+            if (low_lim > 0 && cnt_e <= low_lim) return 0;
+            if (sm16_lim > 0 && cnt_e <= sm16_lim) return 1;
+            return 2;
+        };
+        const int b0 = (low_lim > 0) ? 0 : (sm16_lim > 0 ? 1 : 2);
+        for (int pass = b0; pass < 3; ++pass) {
+            if (pass == 1 && sm16_lim == 0) continue;
+            for (int e = 0; e < c.E; ++e) {
+                if (pass == b0) P.eptr_h[ps][e] = skip[e] && W.cnt[e] ? P.tab[l][e] : nullptr;
+                if (!skip[e] || !W.cnt[e]) continue;
+                const int cnt_e = W.cnt[e];
+                if (bucket_of(cnt_e) != pass) continue;
+                const int st_e = W.start[e];
+                if (pass == 2) n32 += (cnt_e + 31) / 32, n64 += (cnt_e + 63) / 64;
+                ++h_exps, ++P.n_exps;
+                for (int k = 0; k < cnt_e; ++k) {
+                    const int r0 = st_e + k;
+                    P.gidx_h[ps][h_rows] = gidx[r0];
+                    P.sg_h[ps][h_rows] = sg[r0];
+                    P.su_h[ps][h_rows] = su[r0];
+                    P.wtr_h[ps][h_rows] = wtr[r0];
+                    row_map[(size_t) r0] = h_rows++;
+                }
             }
+            if (pass == 0) low_rows = h_rows;
         }
         for (int i = 0; i < S; ++i) inv1[i] = (inv0[i] >= 0) ? row_map[(size_t) inv0[i]] : -1;
-        const int tr = k::experts_rdna_tile_rows(n32, n64);
-        int nt = 0, h_cur = 0;
+        const int tr = (n32 > 0) ? k::experts_rdna_tile_rows(n32, n64) : 64;
+        int nt = 0, low_nt = 0, sm16_nt = 0, h_cur = 0;
+        if (low_lim > 0) {
+            for (int e = 0; e < c.E; ++e) {
+                if (!skip[e] || !W.cnt[e] || bucket_of(W.cnt[e]) != 0) continue;
+                const int cnt_e = W.cnt[e];
+                th[4 * nt] = e, th[4 * nt + 1] = h_cur, th[4 * nt + 2] = cnt_e, th[4 * nt + 3] = 0;
+                ++nt, ++low_nt;
+                h_cur += cnt_e;
+            }
+        }
+        if (sm16_lim > 0) {
+            for (int e = 0; e < c.E; ++e) {
+                if (!skip[e] || !W.cnt[e] || bucket_of(W.cnt[e]) != 1) continue;
+                const int cnt_e = W.cnt[e];
+                th[4 * nt] = e, th[4 * nt + 1] = h_cur, th[4 * nt + 2] = cnt_e, th[4 * nt + 3] = 0;
+                ++nt, ++sm16_nt;
+                h_cur += cnt_e;
+            }
+        }
         for (int e = 0; e < c.E; ++e) {
-            if (!skip[e] || !W.cnt[e]) continue;
+            if (!skip[e] || !W.cnt[e] || bucket_of(W.cnt[e]) != 2) continue;
             const int cnt_e = W.cnt[e];
             for (int m0 = 0; m0 < cnt_e; m0 += tr, ++nt)
                 th[4 * nt] = e, th[4 * nt + 1] = h_cur + m0, th[4 * nt + 2] = std::min(tr, cnt_e - m0), th[4 * nt + 3] = 0;
             h_cur += cnt_e;
         }
+        const int hi_nt = nt - low_nt - sm16_nt;
         CU(cudaMemcpyAsync(P.gidx, P.gidx_h[ps], (size_t) h_rows * 4, cudaMemcpyHostToDevice, P.s));
         CU(cudaMemcpyAsync(P.inv, inv1, (size_t) S * 4, cudaMemcpyHostToDevice, P.s));
         CU(cudaMemcpyAsync(P.sg, P.sg_h[ps], (size_t) h_rows * 4, cudaMemcpyHostToDevice, P.s));
@@ -4918,17 +5059,47 @@ void pf1_run(const Model& M, int l, int T, const uint16_t* xq16, const Work& W, 
         if (pf1_prof) CU(cudaEventRecord(pe[2], P.s));
         if (h_rows > 0) MAYA_LAUNCH(h_rows, 256, P.s, gather_f16_16_kernel)(xin1, P.gidx, h_rows, C, P.rx16);
         if (pf1_prof) CU(cudaEventRecord(pe[3], P.s));
-        if (nt > 0) {
-            k::experts_rdna_gu(P.eptr, P.tiles, nt, Ly.ty[0], Ly.eb[0], P.rx16, C, F, P.sg, P.su, c.gate_cap, c.up_cap,
-                               P.rh16, P.s);
+        if (low_nt > 0) {
+            if (!k::experts_rdna_pf_lownr_gu(P.eptr, P.tiles, low_nt, low_rows, Ly.ty[0], Ly.eb[0], P.rx16, C, F,
+                                             P.sg, P.su, c.gate_cap, c.up_cap, P.rh16, P.s))
+                k::experts_rdna_gu(P.eptr, P.tiles, low_nt, Ly.ty[0], Ly.eb[0], P.rx16, C, F, P.sg, P.su, c.gate_cap,
+                                   c.up_cap, P.rh16, P.s);
+        }
+        if (sm16_nt > 0) {
+            if (!k::experts_rdna_pf_sm16_gu(P.eptr, P.tiles + 4 * low_nt, sm16_nt, Ly.ty[0], Ly.eb[0], P.rx16, C, F,
+                                            P.sg, P.su, c.gate_cap, c.up_cap, P.rh16, P.s))
+                k::experts_rdna_gu(P.eptr, P.tiles + 4 * low_nt, sm16_nt, Ly.ty[0], Ly.eb[0], P.rx16, C, F, P.sg, P.su,
+                                   c.gate_cap, c.up_cap, P.rh16, P.s);
+        }
+        if (hi_nt > 0) {
+            k::experts_rdna_gu(P.eptr, P.tiles + 4 * (low_nt + sm16_nt), hi_nt, Ly.ty[0], Ly.eb[0], P.rx16, C, F, P.sg,
+                               P.su, c.gate_cap, c.up_cap, P.rh16, P.s);
         }
         if (pf1_prof) CU(cudaEventRecord(pe[4], P.s));
-        const bool use_ry16 = P.q8_io && T >= 512 && !peer && P.hyq8 && !(getenv("IK2_PF1_RY16") && !std::atoi(getenv("IK2_PF1_RY16")));
         bool did_ry16 = false;
         if (nt > 0) {
-            if (use_ry16)
-                did_ry16 = k::experts_rdna_down_f16(P.eptr, P.tiles, nt, Ly.ty[2], Ly.eb[0] + Ly.eb[1], P.rh16, C, F,
-                                                    (uint16_t*) P.ry32, P.s);
+            if (use_ry16) {
+                bool ok_lo = (low_nt == 0);
+                if (low_nt > 0) {
+                    ok_lo = k::experts_rdna_pf_lownr_down_f16(P.eptr, P.tiles, low_nt, low_rows, Ly.ty[2],
+                                                              Ly.eb[0] + Ly.eb[1], P.rh16, C, F, (uint16_t*) P.ry32, P.s);
+                    if (!ok_lo)
+                        ok_lo = k::experts_rdna_down_f16(P.eptr, P.tiles, low_nt, Ly.ty[2], Ly.eb[0] + Ly.eb[1], P.rh16,
+                                                         C, F, (uint16_t*) P.ry32, P.s);
+                }
+                bool ok_sm = (sm16_nt == 0);
+                if (sm16_nt > 0) {
+                    ok_sm = k::experts_rdna_pf_sm16_down_f16(P.eptr, P.tiles + 4 * low_nt, sm16_nt, Ly.ty[2],
+                                                             Ly.eb[0] + Ly.eb[1], P.rh16, C, F, (uint16_t*) P.ry32, P.s);
+                    if (!ok_sm)
+                        ok_sm = k::experts_rdna_down_f16(P.eptr, P.tiles + 4 * low_nt, sm16_nt, Ly.ty[2],
+                                                         Ly.eb[0] + Ly.eb[1], P.rh16, C, F, (uint16_t*) P.ry32, P.s);
+                }
+                bool ok_hi = (hi_nt == 0) || k::experts_rdna_down_f16(P.eptr, P.tiles + 4 * (low_nt + sm16_nt), hi_nt,
+                                                                      Ly.ty[2], Ly.eb[0] + Ly.eb[1], P.rh16, C, F,
+                                                                      (uint16_t*) P.ry32, P.s);
+                did_ry16 = ok_lo && ok_sm && ok_hi;
+            }
             if (!did_ry16)
                 k::experts_rdna_down(P.eptr, P.tiles, nt, Ly.ty[2], Ly.eb[0] + Ly.eb[1], P.rh16, C, F, P.ry32, P.s);
         }
@@ -6193,6 +6364,8 @@ struct WorkLendRegion {
     bool own = false;   // (the headroom's block: no prompt buffer - its experts stay through prompts)
 #ifdef MAYA_USE_HIP
     bool short_safe = false;   // (only rows < kWlKeep touched on short prompts T <= kWlKeep)
+    size_t row_bytes = 0;      // (if > 0: rows >= max(T_chunk, min_T) are untouched during a prompt pass)
+    int min_T = 0;
 #endif
 };
 struct WorkLendSlot {
@@ -7459,25 +7632,31 @@ void wl_init(Model& M) {
     if (Tm <= 2 * R) return;
     size_t sb_min = ~(size_t) 0;
     for (const Layer& Ly : M.L) sb_min = std::min(sb_min, Ly.slot_bytes);
-    auto add = [&](const char* name, void* p, size_t bytes, size_t keep, bool short_safe = false) {
+    auto add = [&](const char* name, void* p, size_t bytes, size_t keep, bool short_safe = false, size_t row_bytes = 0,
+                   int min_T = 0) {
         if (!lend || !p || bytes < keep + sb_min + 512) return;
         WorkLendRegion r;
         r.p = (uint8_t*) p, r.bytes = bytes, r.keep = keep, r.name = name;
         r.top = bytes;
 #ifdef MAYA_USE_HIP
         r.short_safe = short_safe;
+        r.row_bytes = row_bytes;
+        r.min_T = min_T;
 #else
-        (void) short_safe;
+        (void) short_safe; (void) row_bytes; (void) min_T;
 #endif
         g_wl.reg.push_back(r);
         g_wl.room += bytes - keep;
     };
     const size_t n_blk = (size_t) (c.n_layer / c.block + 1);
-    for (size_t b = 0; b < n_blk; ++b) add("blocks", W.blocks + b * Tb * C, Tb * row, R * row, true);   // ([n_blk][blk_ld][C])
-    add("h", W.h, Tb * row, R * row, true), add("r", W.r, Tb * row, R * row, true), add("tmp", W.tmp, Tb * row, R * row, true);
+    for (size_t b = 0; b < n_blk; ++b)
+        add("blocks", W.blocks + b * Tb * C, Tb * row, R * row, true, hip_peer_wl ? row : 0, (int) R);   // ([n_blk][blk_ld][C])
+    add("h", W.h, Tb * row, R * row, true, hip_peer_wl ? row : 0, (int) R);
+    add("r", W.r, Tb * row, R * row, true, hip_peer_wl ? row : 0, (int) R);
+    add("tmp", W.tmp, Tb * row, R * row, true, hip_peer_wl ? row : 0, (int) std::max(R, Tm));
 #ifdef MAYA_USE_HIP
     if (hip_peer_wl) {
-        if (W.xq16_sup) add("xq16_sup", W.xq16_sup, Tb * C * 2, 0, true);
+        if (W.xq16_sup) add("xq16_sup", W.xq16_sup, Tb * C * 2, 0, true, C * 2, (int) R);
     }
 #endif
     add("res", W.res, Tm * row, R * row, true), add("a", W.a, Tm * row, R * row, true), add("xq", W.xq, Tm * row, R * row, true);
@@ -7683,7 +7862,8 @@ void wl_back(Model& M, int T_chunk = 1 << 30) {
                      g_wl.slots.size(), (unsigned long long) g_wl.n_checked, (unsigned long long) g_wl.n_bad);
     }
 #ifdef MAYA_USE_HIP
-    const bool keep_short = T_chunk <= kWlKeep && g_two.on && g_n_peer == 1 && g_offs_all_gpu;
+    const bool hip_keep = g_two.on && g_n_peer == 1 && g_offs_all_gpu;
+    const bool keep_short = T_chunk <= kWlKeep && hip_keep;
 #else
     (void) T_chunk;
     const bool keep_short = false;
@@ -7691,7 +7871,13 @@ void wl_back(Model& M, int T_chunk = 1 << 30) {
     std::vector<WorkLendSlot> stay;
     for (const auto& sl : g_wl.slots) {
         const WorkLendRegion& rg = g_wl.reg[sl.reg];
-        if (rg.own
+#ifdef MAYA_USE_HIP
+        const bool keep_row = hip_keep && rg.row_bytes > 0 &&
+                              sl.lo >= (size_t) std::max(T_chunk, rg.min_T) * rg.row_bytes;
+#else
+        const bool keep_row = false;
+#endif
+        if (rg.own || keep_row
 #ifdef MAYA_USE_HIP
             || (keep_short && rg.short_safe)
 #endif
@@ -7710,6 +7896,12 @@ void wl_back(Model& M, int T_chunk = 1 << 30) {
 #endif
         )
             r.top = r.bytes;
+#ifdef MAYA_USE_HIP
+    for (const auto& sl : g_wl.slots) {
+        auto& r = g_wl.reg[sl.reg];
+        if (!r.own) r.top = std::min(r.top, sl.lo);
+    }
+#endif
     if (any) g_wl.filled = false, g_offs.tick = ~0ull, off_tables(M);
     g_wl.t_host += now() - t0;
 }
@@ -11731,6 +11923,7 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
     int nb = 0;
     g_pfx_pass = true;   // (the split: the layers' experts on every GPU - pfx_plan)
 #ifdef MAYA_USE_HIP
+    pf1_steal_reset_cache();
     const bool pipe_pf1 = !g_lane && g_off && g_two.on && !g_ep && !g_tp && !pf1_peer() && T >= 512 && (C % 32 == 0) &&
                           T <= sub_chunk * 32 && !(getenv("IK2_PF1_Q8") && !std::atoi(getenv("IK2_PF1_Q8"))) &&
                           !(getenv("IK2_PF1_PIPE") && !std::atoi(getenv("IK2_PF1_PIPE")));
@@ -15331,7 +15524,7 @@ int main(int argc, char** argv) {
     const size_t room = (size_t) (getenv("IK2_ROOM_MB") ? std::atof(getenv("IK2_ROOM_MB")) : 256.0) << 20;
 #else
 #ifdef MAYA_USE_HIP
-    const double def_room = (d == 0 && g_hip_peer_covers) ? (g_off_draft ? 768.0 : 512.0) : 1024.0;
+    const double def_room = (d == 0 && g_hip_peer_covers) ? (g_off_draft ? 768.0 : 640.0) : 1024.0;
     const size_t room = g_fast_want ? (size_t) 256 << 20
                       : g_off_want ? (size_t) (getenv("IK2_ROOM_MB") ? std::atof(getenv("IK2_ROOM_MB")) : def_room) << 20
                                    : (size_t) 2 << 30;

@@ -1178,6 +1178,292 @@ static bool rq_down(const uint8_t* const* blob, const int* n, const int* row, in
     return true;
 }
 
+// ---- Low-row-count (nr <= 8) coalesced sudot4 IQ1_S / IQ2_XXS prefill kernels ----
+namespace {
+__global__ void rq_quant_f16_contig_kernel(const uint16_t* __restrict__ x16, int n_rows, int K, RqQx32* __restrict__ Q) {
+    const int row = blockIdx.y;
+    if (row >= n_rows) return;
+    const int nsub = K >> 5;
+    const int sb = blockIdx.x * 32 + threadIdx.x;
+    if (sb >= nsub) return;
+    Q[(size_t) row * nsub + sb] = rq_pack_f16_32(x16 + (size_t) row * K + (size_t) sb * 32);
+}
+
+template <int TY, int NM>
+__device__ __forceinline__ void rq_pf_gu_pass_r1(const uint8_t* wg, const uint8_t* wu, size_t rb, int r0, int C, int F,
+                                                 const RqQx32* Q, const uint2* Gs1, const uint2* Gs2, int row0, int live,
+                                                 const float* sg, const float* su, float gcap, float ucap, uint16_t* h16) {
+    const int lane = threadIdx.x & 31;
+    const int nsub = C >> 5;
+    const int full = nsub & ~31;
+    const int tail = nsub & 31;
+    float accg[NM], accu[NM];
+#pragma unroll
+    for (int m = 0; m < NM; ++m) accg[m] = 0.0f, accu[m] = 0.0f;
+    const int r = min(r0, F - 1);
+    const uint8_t* wgr = wg + (size_t) r * rb;
+    const uint8_t* wur = wu + (size_t) r * rb;
+    for (int sb0 = 0; sb0 < full; sb0 += 32) {
+        const int sb = sb0 + lane;
+        RqQx32 qx[NM];
+#pragma unroll
+        for (int m = 0; m < NM; ++m) qx[m] = Q[(size_t) (row0 + min(m, live - 1)) * nsub + sb];
+        const RqRaw rg = rq_load<TY>(wgr, sb);
+        const RqRaw ru = rq_load<TY>(wur, sb);
+        rq_fast_sub<TY, NM>(rg, Gs1, Gs2, qx, accg);
+        rq_fast_sub<TY, NM>(ru, Gs1, Gs2, qx, accu);
+    }
+    if (tail > 0) {
+        const int sb = full + lane;
+        if (sb < nsub) {
+            RqQx32 qx[NM];
+#pragma unroll
+            for (int m = 0; m < NM; ++m) qx[m] = Q[(size_t) (row0 + min(m, live - 1)) * nsub + sb];
+            const RqRaw rg = rq_load<TY>(wgr, sb);
+            const RqRaw ru = rq_load<TY>(wur, sb);
+            rq_fast_sub<TY, NM>(rg, Gs1, Gs2, qx, accg);
+            rq_fast_sub<TY, NM>(ru, Gs1, Gs2, qx, accu);
+        }
+    }
+    float vg = 0.0f, vu = 0.0f;
+#pragma unroll
+    for (int m = 0; m < NM; ++m) {
+        const float tg = rq_wsum(accg[m]), tu = rq_wsum(accu[m]);
+        if (lane == m) vg = tg, vu = tu;
+    }
+    if (lane < live && r0 < F) {
+        const int rr = row0 + lane;
+        const float g = vg * sg[rr], u = vu * su[rr];
+        h16[(size_t) rr * F + r0] = f2h(gcap * tanhf(g / gcap) * (1.0f / (1.0f + expf(-g))) * ucap * tanhf(u / ucap));
+    }
+}
+
+template <int TY>
+__global__ void __launch_bounds__(128)
+rq_fast_pf_gu_kernel(const uint8_t* const* __restrict__ eptr, const int4* __restrict__ tiles, int n_tiles, size_t eb0,
+                     const RqQx32* __restrict__ Q, const uint2* __restrict__ i8lut1, const uint2* __restrict__ i8lut2,
+                     int C, int F, size_t rb, const float* __restrict__ sg, const float* __restrict__ su,
+                     float gcap, float ucap, uint16_t* __restrict__ h16) {
+    if (n_tiles <= 0) return;
+    constexpr bool has1 = (TY == kIQ1_S);
+    constexpr bool has2 = (TY == kIQ2_XXS);
+    __shared__ uint2 Gs1[has1 ? 2048 : 1];
+    __shared__ uint2 Gs2[has2 ? 256 : 1];
+    const int tid = threadIdx.x;
+    if constexpr (has1)
+        for (int i = tid; i < 2048; i += 128) Gs1[i] = __ldg(i8lut1 + i);
+    if constexpr (has2)
+        for (int i = tid; i < 256; i += 128) Gs2[i] = __ldg(i8lut2 + i);
+    __syncthreads();
+
+    constexpr int R = 2;
+    const int warp = tid >> 5;
+    const int tiles_per_exp = (F + R - 1) / R;
+    const int total_tiles = n_tiles * tiles_per_exp;
+    const int w_stride = gridDim.x * 4;
+
+    for (int t = blockIdx.x * 4 + warp; t < total_tiles; t += w_stride) {
+        const int ti = t / tiles_per_exp;
+        const int4 tl = tiles[ti];
+        const uint8_t* bl = eptr[tl.x];
+        if (!bl) continue;
+        const int row0 = tl.y, n = tl.z;
+        const int r0 = (t - ti * tiles_per_exp) * R;
+        for (int m = 0; m < n;) {
+            const int left = n - m;
+            if (left >= 5) {
+                const int lv = min(left, 8);
+                rq_pf_gu_pass_r1<TY, 8>(bl, bl + eb0, rb, r0, C, F, Q, Gs1, Gs2, row0 + m, lv, sg, su, gcap, ucap, h16);
+                if (r0 + 1 < F)
+                    rq_pf_gu_pass_r1<TY, 8>(bl, bl + eb0, rb, r0 + 1, C, F, Q, Gs1, Gs2, row0 + m, lv, sg, su, gcap, ucap, h16);
+                m += 8;
+            } else if (left >= 3) {
+                RqFastGu mem[4];
+                for (int k_ = 0; k_ < 4; ++k_) {
+                    const int rr = row0 + m + min(k_, left - 1);
+                    mem[k_] = {rr, sg[rr], su[rr], h16 + (size_t) rr * F};
+                }
+                rq_fast_gu_pass<TY, TY, 4>(bl, bl + eb0, rb, rb, r0, C, F, Q, Gs1, Gs2, mem, left, gcap, ucap);
+                m += 4;
+            } else if (left == 2) {
+                const int rA = row0 + m, rB = row0 + m + 1;
+                const RqFastGu mem[2] = {{rA, sg[rA], su[rA], h16 + (size_t) rA * F},
+                                         {rB, sg[rB], su[rB], h16 + (size_t) rB * F}};
+                rq_fast_gu_pass<TY, TY, 2>(bl, bl + eb0, rb, rb, r0, C, F, Q, Gs1, Gs2, mem, 2, gcap, ucap);
+                m += 2;
+            } else {
+                const int rA = row0 + m;
+                const RqFastGu mem[1] = {{rA, sg[rA], su[rA], h16 + (size_t) rA * F}};
+                rq_fast_gu_pass<TY, TY, 1>(bl, bl + eb0, rb, rb, r0, C, F, Q, Gs1, Gs2, mem, 1, gcap, ucap);
+                m += 1;
+            }
+        }
+    }
+}
+
+template <int TY, int R, int NM>
+__device__ __forceinline__ void rq_pf_down_pass_f16(const uint8_t* w, size_t rbd, int r0, int C, int F,
+                                                    const RqQx32* Q, const uint2* Gs1, const uint2* Gs2,
+                                                    int row0, int live, uint16_t* y16) {
+    const int lane = threadIdx.x & 31;
+    const int nsub = F >> 5;
+    const int full = nsub & ~31;
+    const int tail = nsub & 31;
+    float acc[R][NM];
+#pragma unroll
+    for (int j = 0; j < R; ++j)
+#pragma unroll
+        for (int m = 0; m < NM; ++m) acc[j][m] = 0.0f;
+    for (int sb0 = 0; sb0 < full; sb0 += 32) {
+        const int sb = sb0 + lane;
+        RqQx32 qx[NM];
+#pragma unroll
+        for (int m = 0; m < NM; ++m) qx[m] = Q[(size_t) (row0 + min(m, live - 1)) * nsub + sb];
+        RqRaw raw[R];
+#pragma unroll
+        for (int j = 0; j < R; ++j) raw[j] = rq_load<TY>(w + (size_t) min(r0 + j, C - 1) * rbd, sb);
+#pragma unroll
+        for (int j = 0; j < R; ++j) rq_fast_sub<TY, NM>(raw[j], Gs1, Gs2, qx, acc[j]);
+    }
+    if (tail > 0) {
+        const int sb = full + lane;
+        if (sb < nsub) {
+            RqQx32 qx[NM];
+#pragma unroll
+            for (int m = 0; m < NM; ++m) qx[m] = Q[(size_t) (row0 + min(m, live - 1)) * nsub + sb];
+            RqRaw raw[R];
+#pragma unroll
+            for (int j = 0; j < R; ++j) raw[j] = rq_load<TY>(w + (size_t) min(r0 + j, C - 1) * rbd, sb);
+#pragma unroll
+            for (int j = 0; j < R; ++j) rq_fast_sub<TY, NM>(raw[j], Gs1, Gs2, qx, acc[j]);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < R; ++j) {
+        float val = 0.0f;
+#pragma unroll
+        for (int m = 0; m < NM; ++m) {
+            const float v = rq_wsum(acc[j][m]);
+            if (lane == m) val = v;
+        }
+        if (lane < live && r0 + j < C) y16[(size_t) (row0 + lane) * C + r0 + j] = f2h(val);
+    }
+}
+
+template <int TY>
+__global__ void __launch_bounds__(128)
+rq_fast_pf_down_f16_kernel(const uint8_t* const* __restrict__ eptr, const int4* __restrict__ tiles, int n_tiles,
+                           size_t off_down, const RqQx32* __restrict__ Q, const uint2* __restrict__ i8lut1,
+                           const uint2* __restrict__ i8lut2, int C, int F, size_t rbd, uint16_t* __restrict__ y16) {
+    if (n_tiles <= 0) return;
+    constexpr bool has1 = (TY == kIQ1_S);
+    constexpr bool has2 = (TY == kIQ2_XXS);
+    __shared__ uint2 Gs1[has1 ? 2048 : 1];
+    __shared__ uint2 Gs2[has2 ? 256 : 1];
+    const int tid = threadIdx.x;
+    if constexpr (has1)
+        for (int i = tid; i < 2048; i += 128) Gs1[i] = __ldg(i8lut1 + i);
+    if constexpr (has2)
+        for (int i = tid; i < 256; i += 128) Gs2[i] = __ldg(i8lut2 + i);
+    __syncthreads();
+
+    constexpr int R = 4;
+    const int warp = tid >> 5;
+    const int tiles_per_exp = (C + R - 1) / R;
+    const int total_tiles = n_tiles * tiles_per_exp;
+    const int w_stride = gridDim.x * 4;
+
+    for (int t = blockIdx.x * 4 + warp; t < total_tiles; t += w_stride) {
+        const int ti = t / tiles_per_exp;
+        const int4 tl = tiles[ti];
+        const uint8_t* bl = eptr[tl.x];
+        if (!bl) continue;
+        const uint8_t* w = bl + off_down;
+        const int row0 = tl.y, n = tl.z;
+        const int r0 = (t - ti * tiles_per_exp) * R;
+        for (int m = 0; m < n;) {
+            const int left = n - m;
+            if (left >= 5) {
+                const int lv = min(left, 8);
+                rq_pf_down_pass_f16<TY, 2, 8>(w, rbd, r0, C, F, Q, Gs1, Gs2, row0 + m, lv, y16);
+                if (r0 + 2 < C) rq_pf_down_pass_f16<TY, 2, 8>(w, rbd, r0 + 2, C, F, Q, Gs1, Gs2, row0 + m, lv, y16);
+                m += 8;
+            } else if (left >= 3) {
+                rq_pf_down_pass_f16<TY, 4, 4>(w, rbd, r0, C, F, Q, Gs1, Gs2, row0 + m, left, y16);
+                m += 4;
+            } else if (left == 2) {
+                rq_pf_down_pass_f16<TY, 4, 2>(w, rbd, r0, C, F, Q, Gs1, Gs2, row0 + m, 2, y16);
+                m += 2;
+            } else {
+                rq_pf_down_pass_f16<TY, 4, 1>(w, rbd, r0, C, F, Q, Gs1, Gs2, row0 + m, 1, y16);
+                m += 1;
+            }
+        }
+    }
+}
+
+RqQx32* g_rq_pf_qx[16] = {};
+size_t g_rq_pf_qx_cap[16] = {};
+RqQx32* rq_pf_qx_buf(int dev, size_t need) {
+    if (dev < 0 || dev >= 16) return nullptr;
+    if (g_rq_pf_qx_cap[dev] < need) {
+        if (g_rq_pf_qx[dev]) (void) cudaFree(g_rq_pf_qx[dev]);
+        g_rq_pf_qx[dev] = nullptr, g_rq_pf_qx_cap[dev] = 0;
+        const size_t cap = std::max(need, (size_t) 65536);
+        if (cudaMalloc(&g_rq_pf_qx[dev], cap * sizeof(RqQx32)) == cudaSuccess) g_rq_pf_qx_cap[dev] = cap;
+        else (void) cudaGetLastError();
+    }
+    return g_rq_pf_qx[dev];
+}
+}  // namespace
+
+bool experts_rdna_pf_lownr_gu(const uint8_t* const* eptr, const int* tiles, int n_tiles, int low_rows, int ty,
+                              size_t off_up, const uint16_t* x16, int C, int F, const float* sg, const float* su,
+                              float gcap, float ucap, uint16_t* h16, cudaStream_t s) {
+    if (!g_rq_fast || !rq_type(ty) || !rq_fits(ty, C) || n_tiles <= 0 || low_rows <= 0) return false;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 16 || !g_rq_iq1s_lut[dev]) return false;
+    const int nsub = C >> 5;
+    RqQx32* Q = rq_pf_qx_buf(dev, (size_t) low_rows * nsub);
+    if (!Q) return false;
+    rq_quant_f16_contig_kernel<<<dim3((unsigned) ((nsub + 31) / 32), (unsigned) low_rows), 32, 0, s>>>(x16, low_rows, C, Q);
+    const size_t rb = mv_row_bytes(ty, C);
+    const unsigned nblk = rq_nblk(dev, 6);
+    if (ty == kIQ1_S)
+        rq_fast_pf_gu_kernel<kIQ1_S><<<nblk, 128, 0, s>>>(eptr, (const int4*) tiles, n_tiles, off_up, Q,
+                                                          g_rq_iq1s_lut[dev], g_rq_iq2xxs_lut[dev], C, F, rb, sg, su,
+                                                          gcap, ucap, h16);
+    else
+        rq_fast_pf_gu_kernel<kIQ2_XXS><<<nblk, 128, 0, s>>>(eptr, (const int4*) tiles, n_tiles, off_up, Q,
+                                                            g_rq_iq1s_lut[dev], g_rq_iq2xxs_lut[dev], C, F, rb, sg, su,
+                                                            gcap, ucap, h16);
+    check("rq_fast_pf_gu");
+    return true;
+}
+
+bool experts_rdna_pf_lownr_down_f16(const uint8_t* const* eptr, const int* tiles, int n_tiles, int low_rows, int ty,
+                                    size_t off_down, const uint16_t* h16, int C, int F, uint16_t* y16, cudaStream_t s) {
+    if (!g_rq_fast || !rq_type(ty) || !rq_fits(ty, F) || n_tiles <= 0 || low_rows <= 0) return false;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 16 || !g_rq_iq1s_lut[dev]) return false;
+    const int nsub = F >> 5;
+    RqQx32* Q = rq_pf_qx_buf(dev, (size_t) low_rows * nsub);
+    if (!Q) return false;
+    rq_quant_f16_contig_kernel<<<dim3((unsigned) ((nsub + 31) / 32), (unsigned) low_rows), 32, 0, s>>>(h16, low_rows, F, Q);
+    const size_t rb = mv_row_bytes(ty, F);
+    const unsigned nblk = rq_nblk(dev, 6);
+    if (ty == kIQ1_S)
+        rq_fast_pf_down_f16_kernel<kIQ1_S><<<nblk, 128, 0, s>>>(eptr, (const int4*) tiles, n_tiles, off_down, Q,
+                                                                g_rq_iq1s_lut[dev], g_rq_iq2xxs_lut[dev], C, F, rb, y16);
+    else
+        rq_fast_pf_down_f16_kernel<kIQ2_XXS><<<nblk, 128, 0, s>>>(eptr, (const int4*) tiles, n_tiles, off_down, Q,
+                                                                  g_rq_iq1s_lut[dev], g_rq_iq2xxs_lut[dev], C, F, rb, y16);
+    check("rq_fast_pf_down_f16");
+    return true;
+}
+
 #if RQ_PROBE
 // (the tests' probe: a row's gate and up dots as floats - the generic row_dot_pair's, and these kernels' - and the
 //  SwiGLU of each, so that a difference is seen where it is made)

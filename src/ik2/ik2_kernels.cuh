@@ -170,6 +170,18 @@ void experts_rdna_down(const uint8_t* const* eptr, const int* tiles, int n_tiles
 /// y16 [rows][C] (FP16) = h16 . down^T (fast IQ1_S / IQ2_XXS path only; false if unsupported)
 bool experts_rdna_down_f16(const uint8_t* const* eptr, const int* tiles, int n_tiles, int ty, size_t off_down,
                            const uint16_t* h16, int C, int F, uint16_t* y16, cudaStream_t s);
+/// AMD: low-row-count (nr <= 8) coalesced sudot4 IQ1_S / IQ2_XXS prefill kernels (tiles packed at rows [0..low_rows))
+bool experts_rdna_pf_lownr_gu(const uint8_t* const* eptr, const int* tiles, int n_tiles, int low_rows, int ty,
+                              size_t off_up, const uint16_t* x16, int C, int F, const float* sg, const float* su,
+                              float gcap, float ucap, uint16_t* h16, cudaStream_t s);
+bool experts_rdna_pf_lownr_down_f16(const uint8_t* const* eptr, const int* tiles, int n_tiles, int low_rows, int ty,
+                                    size_t off_down, const uint16_t* h16, int C, int F, uint16_t* y16, cudaStream_t s);
+/// AMD: BM=16 high-occupancy (3 WGs/WGP) XOR-swizzled WMMA prefill kernels for nr <= 16 (IQ1_S / IQ2_XXS fast path)
+bool experts_rdna_pf_sm16_gu(const uint8_t* const* eptr, const int* tiles, int n_tiles, int ty, size_t off_up,
+                             const uint16_t* x16, int C, int F, const float* sg, const float* su, float gcap,
+                             float ucap, uint16_t* h16, cudaStream_t s);
+bool experts_rdna_pf_sm16_down_f16(const uint8_t* const* eptr, const int* tiles, int n_tiles, int ty, size_t off_down,
+                                   const uint16_t* h16, int C, int F, uint16_t* y16, cudaStream_t s);
 /// AMD: y [T][ldy] = x [T][K] . W [N][K]^T, BF16 in, F32 sums, T <= 8 (the drafter's block): the weights read once,
 /// a warp's rows sharing each x load.  False (nothing launched): not this shape (K % 8, alignment, T) - the BLAS then.
 bool gemm_bf16_cols(const uint16_t* W, int N, int K, const uint16_t* x, int T, float* y, int ldy, cudaStream_t s);

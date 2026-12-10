@@ -256,6 +256,16 @@ void rp_launch(int ty, dim3 g, cudaStream_t s, A... a) {
 // Off in unit tests / exact mode; enabled via experts_rdna_pf_fast_set(1) + experts_rdna_pf_fast_init().
 __host__ __device__ __forceinline__ __half2 rp_u2h2(uint32_t u) { __half2 h; __builtin_memcpy(&h, &u, 4); return h; }
 __host__ __device__ __forceinline__ uint32_t rp_h22u(__half2 h) { uint32_t u; __builtin_memcpy(&u, &h, 4); return u; }
+#if defined(MAYA_RDNA_WMMA)
+__device__ __forceinline__ maya::kernels::wmma_h16 rp_frag_swiz(const uint4* base_row, int r, int kk) {
+    const uint4 v0 = base_row[(2 * kk) ^ (r & 7)];
+    const uint4 v1 = base_row[(2 * kk + 1) ^ (r & 7)];
+    maya::kernels::wmma_h16 f;
+    __builtin_memcpy((char*) &f, &v0, 16);
+    __builtin_memcpy((char*) &f + 16, &v1, 16);
+    return f;
+}
+#endif
 
 template <int TY, bool GU, int G, bool OUT16 = false>
 __global__ void __launch_bounds__(128)
@@ -266,8 +276,8 @@ experts_rdna_pf_fast_kernel(const uint8_t* const* __restrict__ eptr, const int4*
 #if defined(MAYA_RDNA_WMMA)
     using namespace maya::kernels;
     constexpr int BM = 32 * G, XV = 2 * G;
-    __shared__ __align__(16) uint16_t Xs[BM * kRmLd];
-    __shared__ __align__(16) uint16_t Ws[kRmBN * kRmLd];
+    __shared__ __align__(16) uint4 Xs[BM * 8];
+    __shared__ __align__(16) uint4 Ws[kRmBN * 8];
     __shared__ __align__(16) uint4 Sm[TY == kIQ2_XXS ? 128 : 1];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, mh = warp & 1, nh = warp >> 1;
     if constexpr (TY == kIQ2_XXS) {
@@ -288,9 +298,9 @@ experts_rdna_pf_fast_kernel(const uint8_t* const* __restrict__ eptr, const int4*
     } else {
         wrow = blob + off + (size_t) (blockIdx.x * 128 + tid) * rb;
     }
-    const int xr = tid / (4 / G), xc = (tid % (4 / G)) * 16 * G;
+    const int xr = tid / (4 / G), xc4 = (tid % (4 / G)) * XV;
     const bool xok = xr < nrows;
-    const uint4* xsrc = (const uint4*) (x16 + (size_t) (row0 + (xok ? xr : 0)) * K + xc);
+    const uint4* xsrc = (const uint4*) (x16 + (size_t) (row0 + (xok ? xr : 0)) * K) + xc4;
     const int nk = K / kRmBK;
     const bool sm = nrows <= 16;
     const bool mid3 = (G == 2) && nrows > 32 && nrows <= 48;
@@ -308,15 +318,16 @@ experts_rdna_pf_fast_kernel(const uint8_t* const* __restrict__ eptr, const int4*
     for (int j = 0; j < 4 * G; ++j) acc[j] = wmma_f8{};
     uint32_t bw[rp_nbw<TY>];
     rp_load_blk<TY>(wrow, 0, bw);
+    const int wr_s = tid & 7, xr_s = xr & 7;
     for (int kb = 0; kb < nk / 4; ++kb) {
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
             const int ks = 4 * kb + s;
             lds_sync();
 #pragma unroll
-            for (int i = 0; i < XV; ++i) *(uint4*) (Xs + xr * kRmLd + xc + 8 * i) = xv[i];
+            for (int i = 0; i < XV; ++i) Xs[xr * 8 + ((xc4 + i) ^ xr_s)] = xv[i];
             const float d = half_bits_to_float((uint16_t) bw[0]);
-            uint4* d4 = (uint4*) (Ws + tid * kRmLd);
+            uint4* d4 = Ws + tid * 8;
             if constexpr (TY == kIQ1_S) {
                 const uint32_t qh = (bw[8 + s] >> 16) | (bw[9 + s] << 16);
 #pragma unroll
@@ -330,7 +341,7 @@ experts_rdna_pf_fast_kernel(const uint8_t* const* __restrict__ eptr, const int4*
 #pragma unroll
                     for (int l = 0; l < 4; ++l) {
                         const uint4 g = __ldg(h2lut + (((q >> (8 * l)) & 0xFFu) | (((hh >> (3 * l)) & 7u) << 8)));
-                        d4[4 * sb + l] = make_uint4(
+                        d4[(4 * sb + l) ^ wr_s] = make_uint4(
                             rp_h22u(__hfma2(rp_u2h2(g.x), hdl, hoff)),
                             rp_h22u(__hfma2(rp_u2h2(g.y), hdl, hoff)),
                             rp_h22u(__hfma2(rp_u2h2(g.z), hdl, hoff)),
@@ -348,7 +359,7 @@ experts_rdna_pf_fast_kernel(const uint8_t* const* __restrict__ eptr, const int4*
                     for (int l = 0; l < 4; ++l) {
                         const uint4 g = __ldg(h2lut + ((qw >> (8 * l)) & 0xFFu));
                         const uint4 sm_ = Sm[(aux >> (7 * l)) & 127u];
-                        d4[4 * sb + l] = make_uint4(
+                        d4[(4 * sb + l) ^ wr_s] = make_uint4(
                             rp_h22u(__hmul2(rp_u2h2(g.x ^ sm_.x), hdb)),
                             rp_h22u(__hmul2(rp_u2h2(g.y ^ sm_.y), hdb)),
                             rp_h22u(__hmul2(rp_u2h2(g.z ^ sm_.z), hdb)),
@@ -363,27 +374,29 @@ experts_rdna_pf_fast_kernel(const uint8_t* const* __restrict__ eptr, const int4*
                 for (int i = 0; i < XV; ++i) xv[i] = xok ? xsrc[(ks + 1) * (kRmBK / 8) + i] : make_uint4(0u, 0u, 0u, 0u);
             }
             if (ng == 2) {
+                const int rA = m0 + (lane & 15), rB = m1 + (lane & 15);
 #pragma unroll
                 for (int kk = 0; kk < kRmBK / 16; ++kk) {
-                    const wmma_h16 a0 = rm_frag(Xs + (m0 + (lane & 15)) * kRmLd + kk * 16);
-                    const wmma_h16 a1 = rm_frag(Xs + (m1 + (lane & 15)) * kRmLd + kk * 16);
+                    const wmma_h16 a0 = rp_frag_swiz(Xs + rA * 8, rA, kk);
+                    const wmma_h16 a1 = rp_frag_swiz(Xs + rB * 8, rB, kk);
 #pragma unroll
                     for (int j = 0; j < 4; ++j) {
-                        const int wr = GU ? (j < 2 ? 32 * nh + 16 * j : 64 + 32 * nh + 16 * (j - 2)) : 64 * nh + 16 * j;
-                        const wmma_h16 b = rm_frag(Ws + (wr + (lane & 15)) * kRmLd + kk * 16);
+                        const int wr = (GU ? (j < 2 ? 32 * nh + 16 * j : 64 + 32 * nh + 16 * (j - 2)) : 64 * nh + 16 * j) + (lane & 15);
+                        const wmma_h16 b = rp_frag_swiz(Ws + wr * 8, wr, kk);
                         acc[j] = wmma_f16(a0, b, acc[j]);
                         if (mine1(j)) acc[4 * (G - 1) + j] = wmma_f16(a1, b, acc[4 * (G - 1) + j]);
                     }
                 }
             } else if (ng == 1) {
+                const int rA = m0 + (lane & 15);
 #pragma unroll
                 for (int kk = 0; kk < kRmBK / 16; ++kk) {
-                    const wmma_h16 a0 = rm_frag(Xs + (m0 + (lane & 15)) * kRmLd + kk * 16);
+                    const wmma_h16 a0 = rp_frag_swiz(Xs + rA * 8, rA, kk);
 #pragma unroll
                     for (int j = 0; j < 4; ++j) {
                         if (!mine0(j)) continue;
-                        const int wr = GU ? (j < 2 ? 32 * nh + 16 * j : 64 + 32 * nh + 16 * (j - 2)) : 64 * nh + 16 * j;
-                        acc[j] = wmma_f16(a0, rm_frag(Ws + (wr + (lane & 15)) * kRmLd + kk * 16), acc[j]);
+                        const int wr = (GU ? (j < 2 ? 32 * nh + 16 * j : 64 + 32 * nh + 16 * (j - 2)) : 64 * nh + 16 * j) + (lane & 15);
+                        acc[j] = wmma_f16(a0, rp_frag_swiz(Ws + wr * 8, wr, kk), acc[j]);
                     }
                 }
             }
@@ -421,6 +434,143 @@ experts_rdna_pf_fast_kernel(const uint8_t* const* __restrict__ eptr, const int4*
                         if constexpr (OUT16) ((uint16_t*) y32)[(size_t) (row0 + m) * C + col] = f2h(acc[4 * g + j][i]);
                         else y32[(size_t) (row0 + m) * C + col] = acc[4 * g + j][i];
                     }
+                }
+            }
+        }
+    }
+#else
+    __trap();
+#endif
+}
+
+// High-occupancy BM=16 XOR-swizzled kernel for nrows <= 16 (18.4 KB IQ1_S / 20.5 KB IQ2_XXS -> 3 WGs/WGP!)
+template <int TY, bool GU, bool OUT16 = false>
+__global__ void __launch_bounds__(128, 3)
+experts_rdna_pf_sm16_kernel(const uint8_t* const* __restrict__ eptr, const int4* __restrict__ tiles, size_t off,
+                            size_t rb, const uint16_t* __restrict__ x16, int K, int F, int C,
+                            const float* __restrict__ sg, const float* __restrict__ su, float gcap, float ucap,
+                            uint16_t* __restrict__ h16, float* __restrict__ y32, const uint4* __restrict__ h2lut) {
+#if defined(MAYA_RDNA_WMMA)
+    using namespace maya::kernels;
+    __shared__ __align__(16) uint4 Xs[16 * 8];
+    __shared__ __align__(16) uint4 Ws[kRmBN * 8];
+    __shared__ __align__(16) uint4 Sm[TY == kIQ2_XXS ? 128 : 1];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, mh = warp & 1, nh = warp >> 1;
+    if constexpr (TY == kIQ2_XXS) {
+        const uint32_t s7 = (uint32_t) tid;
+        const uint32_t sg_ = s7 | ((uint32_t) (__builtin_popcount(s7) & 1) << 7);
+        Sm[tid] = make_uint4(((sg_ & 1u) << 15) | ((sg_ & 2u) << 30),
+                             ((sg_ & 4u) << 13) | ((sg_ & 8u) << 28),
+                             ((sg_ & 16u) << 11) | ((sg_ & 32u) << 26),
+                             ((sg_ & 64u) << 9) | ((sg_ & 128u) << 24));
+    }
+    const int4 tl = tiles[blockIdx.y];
+    const int row0 = tl.y, nrows = tl.z;
+    const uint8_t* blob = eptr[tl.x];
+    const uint8_t* wrow;
+    if constexpr (GU) {
+        const int r0 = blockIdx.x * 64;
+        wrow = blob + (tid < 64 ? 0 : off) + (size_t) (r0 + (tid & 63)) * rb;
+    } else {
+        wrow = blob + off + (size_t) (blockIdx.x * 128 + tid) * rb;
+    }
+    const int xr = tid >> 3, xc4 = tid & 7;
+    const bool xok = xr < nrows;
+    const uint4* xsrc = (const uint4*) (x16 + (size_t) (row0 + (xok ? xr : 0)) * K) + xc4;
+    const int nk = K / kRmBK;
+    uint4 xv = xok ? xsrc[0] : make_uint4(0u, 0u, 0u, 0u);
+    wmma_f8 acc0 = wmma_f8{}, acc1 = wmma_f8{};
+    uint32_t bw[rp_nbw<TY>];
+    rp_load_blk<TY>(wrow, 0, bw);
+    const int wr_s = tid & 7, xr_s = xr & 7;
+    const int mr = lane & 15;
+    const int w0 = GU ? (32 * nh + 16 * mh + mr) : (64 * nh + 32 * mh + mr);
+    const int w1 = GU ? (64 + w0) : (w0 + 16);
+    for (int kb = 0; kb < nk / 4; ++kb) {
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int ks = 4 * kb + s;
+            lds_sync();
+            Xs[xr * 8 + (xc4 ^ xr_s)] = xv;
+            const float d = half_bits_to_float((uint16_t) bw[0]);
+            uint4* d4 = Ws + tid * 8;
+            if constexpr (TY == kIQ1_S) {
+                const uint32_t qh = (bw[8 + s] >> 16) | (bw[9 + s] << 16);
+#pragma unroll
+                for (int sb = 0; sb < 2; ++sb) {
+                    const uint32_t q = (bw[2 * s + sb] >> 16) | (bw[2 * s + sb + 1] << 16);
+                    const uint32_t hh = (qh >> (16 * sb)) & 0xFFFFu;
+                    const float dl = d * (float) (2 * (int) ((hh >> 12) & 7u) + 1);
+                    const float d8 = (hh & 0x8000u) ? -IQ1S_DELTA : IQ1S_DELTA;
+                    const __half2 hdl = __half2half2(__float2half(dl));
+                    const __half2 hoff = __half2half2(__float2half(dl * d8));
+#pragma unroll
+                    for (int l = 0; l < 4; ++l) {
+                        const uint4 g = __ldg(h2lut + (((q >> (8 * l)) & 0xFFu) | (((hh >> (3 * l)) & 7u) << 8)));
+                        d4[(4 * sb + l) ^ wr_s] = make_uint4(
+                            rp_h22u(__hfma2(rp_u2h2(g.x), hdl, hoff)),
+                            rp_h22u(__hfma2(rp_u2h2(g.y), hdl, hoff)),
+                            rp_h22u(__hfma2(rp_u2h2(g.z), hdl, hoff)),
+                            rp_h22u(__hfma2(rp_u2h2(g.w), hdl, hoff)));
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int sb = 0; sb < 2; ++sb) {
+                    const int i = 4 * s + 2 * sb;
+                    const uint32_t qw = (bw[i] >> 16) | (bw[i + 1] << 16);
+                    const uint32_t aux = (bw[i + 1] >> 16) | (bw[i + 2] << 16);
+                    const __half2 hdb = __half2half2(__float2half(d * (0.5f + (float) (aux >> 28))));
+#pragma unroll
+                    for (int l = 0; l < 4; ++l) {
+                        const uint4 g = __ldg(h2lut + ((qw >> (8 * l)) & 0xFFu));
+                        const uint4 sm_ = Sm[(aux >> (7 * l)) & 127u];
+                        d4[(4 * sb + l) ^ wr_s] = make_uint4(
+                            rp_h22u(__hmul2(rp_u2h2(g.x ^ sm_.x), hdb)),
+                            rp_h22u(__hmul2(rp_u2h2(g.y ^ sm_.y), hdb)),
+                            rp_h22u(__hmul2(rp_u2h2(g.z ^ sm_.z), hdb)),
+                            rp_h22u(__hmul2(rp_u2h2(g.w ^ sm_.w), hdb)));
+                    }
+                }
+            }
+            lds_sync();
+            if (ks + 1 < nk) {
+                if (s == 3) rp_load_blk<TY>(wrow, kb + 1, bw);
+                xv = xok ? xsrc[(ks + 1) * (kRmBK / 8)] : make_uint4(0u, 0u, 0u, 0u);
+            }
+#pragma unroll
+            for (int kk = 0; kk < kRmBK / 16; ++kk) {
+                const wmma_h16 a0 = rp_frag_swiz(Xs + mr * 8, mr, kk);
+                acc0 = wmma_f16(a0, rp_frag_swiz(Ws + w0 * 8, w0, kk), acc0);
+                acc1 = wmma_f16(a0, rp_frag_swiz(Ws + w1 * 8, w1, kk), acc1);
+            }
+        }
+    }
+    const int hi = lane >> 4;
+    if constexpr (GU) {
+        const int col = blockIdx.x * 64 + 32 * nh + 16 * mh + mr;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int m = wmma_row(i, hi);
+            if (m >= nrows) continue;
+            const int r = row0 + m;
+            const float g_ = acc0[i] * sg[r], u = acc1[i] * su[r];
+            h16[(size_t) r * F + col] =
+                f2h(gcap * tanhf(g_ / gcap) * (1.0f / (1.0f + expf(-g_))) * ucap * tanhf(u / ucap));
+        }
+    } else {
+        const int col0 = blockIdx.x * 128 + 64 * nh + 32 * mh + mr;
+        const int col1 = col0 + 16;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int m = wmma_row(i, hi);
+            if (m < nrows) {
+                if constexpr (OUT16) {
+                    ((uint16_t*) y32)[(size_t) (row0 + m) * C + col0] = f2h(acc0[i]);
+                    ((uint16_t*) y32)[(size_t) (row0 + m) * C + col1] = f2h(acc1[i]);
+                } else {
+                    y32[(size_t) (row0 + m) * C + col0] = acc0[i];
+                    y32[(size_t) (row0 + m) * C + col1] = acc1[i];
                 }
             }
         }
@@ -485,6 +635,18 @@ bool rp_run_down_f16(int ty, dim3 g, cudaStream_t s, A... a) {
     return true;
 }
 
+template <bool GU, bool OUT16, class... A>
+bool rp_run_sm16(int ty, dim3 g, cudaStream_t s, A... a) {
+    if (rp_mode() == 0 || !g_rp_fast || (ty != kIQ1_S && ty != kIQ2_XXS)) return false;
+    int dev = 0;
+    (void) cudaGetDevice(&dev);
+    const uint4* lut = (dev >= 0 && dev < 16) ? (ty == kIQ1_S ? g_rp_iq1s_h2[dev] : g_rp_iq2xxs_h2[dev]) : nullptr;
+    if (!lut) return false;
+    if (ty == kIQ1_S) experts_rdna_pf_sm16_kernel<kIQ1_S, GU, OUT16><<<g, 128, 0, s>>>(a..., lut);
+    else experts_rdna_pf_sm16_kernel<kIQ2_XXS, GU, OUT16><<<g, 128, 0, s>>>(a..., lut);
+    return true;
+}
+
 }  // namespace
 
 void experts_rdna_pf_set(int mode) { g_rp_set = mode < 0 ? -1 : std::min(3, mode); }
@@ -534,7 +696,7 @@ int experts_rdna_tile_rows(int n32, int n64) {
         const char* v = std::getenv("IK2_RDNA_PF_Q");
         return v ? std::max(0, std::min(12, std::atoi(v))) : -1;
     }();
-    const int q = q_env >= 0 ? q_env : (g_rp_fast ? 11 : 9);
+    const int q = q_env >= 0 ? q_env : (g_rp_fast ? 12 : 9);
     g_rp_tr = rp_mode() == 3 || (rp_mode() == 2 && (long long) n64 * 12 <= (long long) n32 * q) ? 64 : 32;
     return g_rp_tr;
 }
