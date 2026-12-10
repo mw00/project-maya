@@ -1336,7 +1336,11 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
 #endif
     const bool    use_cu_dec  = q4g_fitq_has_cu_dec(caps);
     (void) use_cu_dec;
-    const bool    use_tc      = !use_imma && q4g_fitq_has_tc_f16(caps) && (a.tiles != nullptr || a.T > cu_tc_min_t);
+    const bool    v70_split_p8 =
+        (caps != nullptr && caps->cc == 70 && a.tiles == nullptr && a.epi == q4_epi_none &&
+         a.n_lo >= 11 && a.n_lo <= 15 && rot_out <= 1 && (N & 127) == 0 && (K & 255) == 0);
+    const bool    use_tc      = !v70_split_p8 && !use_imma && q4g_fitq_has_tc_f16(caps) &&
+                                (a.tiles != nullptr || a.T > cu_tc_min_t);
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
     const size_t  hip_smem_lim = q4g_fitq_amd_smem_lim(caps);
     const int32_t hip_mma_min  = q4g_fitq_amd_mma_min_t(caps);
@@ -1417,6 +1421,12 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
             act_cap > (32ull * per_row_act + 64ull) ? (act_cap - 32ull * per_row_act - 64ull) : 0ull;
         const int32_t ks_dec = (!use_mma && a.T <= 32) ? q4k_fitq_plan_ks(N, 1, K, caps, part_cap_32, 32) : 1;
 
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        if (v70_split_p8 && a.n_lo == 12 && a.y2 != nullptr) {
+            (void) Q4G(MemsetAsync)(a.y2, 0, 192u, s);
+            q4g_fitq_check_err("fitq_v70_p8_zero");
+        }
+#endif
         for (int32_t t0 = 0; t0 < a.T; t0 += max_t) {
             const int32_t tn = std::min(max_t, a.T - t0);
             q4g_fitq_bump bp{scratch, scratch_floats, act_base};
@@ -1460,7 +1470,7 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
             }
 #endif
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-            if (tn == 1 && use_cu_dec && !use_tc && (rot_out <= 1 || rot_out == 128) && (N & 127) == 0 &&
+            if (!v70_split_p8 && tn == 1 && use_cu_dec && !use_tc && (rot_out <= 1 || rot_out == 128) && (N & 127) == 0 &&
                 (K & 15) == 0) {
                 const int32_t n_slabs = N / 128;
                 const bool    need_sk = (sk_view.acc_i32 != nullptr) && ((int64_t) n_slabs < (int64_t) eff_cu * 2);
@@ -1793,7 +1803,45 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
                 const int32_t tc      = (tn <= 1) ? 1 : (tn <= 2 ? 2 : (tn <= 4 ? 4 : 8));
                 const int32_t n_slabs = N / 128;
                 const int32_t gz      = (tn + tc - 1) / tc;
-                const bool    need_sk = (sk_view.acc_i32 != nullptr) && ((int64_t) n_slabs * (int64_t) gz < (int64_t) eff_cu * 2);
+                if (v70_split_p8) {
+                    q4a_fitq_tc_f16 ta{};
+                    ta.mm      = a;
+                    ta.xq      = xq;
+                    ta.x_scale = x_scale;
+                    ta.x_sum   = x_sum;
+                    ta.t_off   = t0;
+                    ta.t_count = tn;
+                    if (a.n_lo == 12 && a.T <= 8 && a.y2 != nullptr) {
+                        const int32_t tc_s = (tn <= 1) ? 1 : 4;
+                        const int32_t gz_s = (tn + tc_s - 1) / tc_s;
+                        ta.gm              = tc_s;
+                        // Stage 1: hi5 scan for 1..8 tokens
+                        ta.mm.n_lo = 12;
+                        Q4_LAUNCH((q4g_fitq_tc_v70_bn64_entry<false, -1>), dim3((unsigned) n_slabs, 1u, (unsigned) gz_s),
+                                  dim3((unsigned) q4k_fitq_tc_v70_bn64_nt), 512u, s, ta);
+                        // Stage 1.5: seed exact lo3 (1 CTA per token)
+                        ta.mm.n_lo = 13;
+                        Q4_LAUNCH((q4g_fitq_tc_v70_bn64_entry<true, -1>), dim3((unsigned) tn, 1u, 1u),
+                                  dim3((unsigned) q4k_fitq_tc_v70_bn64_nt), 256u, s, ta);
+                        // Stage 2: survivor lo3 + global atomicMax (per token in blockIdx.y)
+                        ta.mm.n_lo          = 14;
+                        const unsigned g2   = (unsigned) std::min<int32_t>(std::max<int32_t>(160 / tn, 40), n_slabs);
+                        const size_t   lds2 = q4k_fitq_align16((size_t) K) + 64u;
+                        Q4_LAUNCH((q4g_fitq_tc_v70_bn64_entry<true, -1>), dim3(g2, (unsigned) tn, 1u),
+                                  dim3((unsigned) q4k_fitq_tc_v70_bn64_nt), lds2, s, ta);
+                        q4g_fitq_check_err("fitq_v70_p8_2stage");
+                    } else {
+                        const int32_t tc_s = (tn <= 1) ? 1 : 4;
+                        const int32_t gz_s = (tn + tc_s - 1) / tc_s;
+                        ta.gm              = tc_s;
+                        Q4_LAUNCH((q4g_fitq_tc_v70_bn64_entry<false, 6>), dim3((unsigned) n_slabs, 1u, (unsigned) gz_s),
+                                  dim3((unsigned) q4k_fitq_tc_v70_bn64_nt), 256u, s, ta);
+                        q4g_fitq_check_err("fitq_v70_p8_multi");
+                    }
+                    continue;
+                }
+                const bool    need_sk = (sk_view.acc_i32 != nullptr) &&
+                                        ((int64_t) n_slabs * (int64_t) gz < (int64_t) eff_cu * 2);
                 const int32_t ks_cu   = need_sk ? q4k_fitq_cu_plan_ks(N, gz, K, caps, sk_view.cap_slabs) : 1;
                 q4a_fitq_cu_dec ca{};
                 ca.mm       = a;

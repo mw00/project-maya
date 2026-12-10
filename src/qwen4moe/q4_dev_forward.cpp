@@ -1156,24 +1156,34 @@ struct runner {
             }
         }
         if (st.n_out > 0) {  // the out rows are the last n_out inputs (q4_dev_backend.cpp asks for no others)
-            const int64_t r0 = T - st.n_out;
+            const int64_t r0     = T - st.n_out;
+            float * const hc_dst = (f.skip_head_mm && f.head_cur != nullptr) ? f.head_cur : B(B_CUR);
             hc_mix(B(B_RES) + r0 * d.D, st.n_out, V.head_norm, V.head_down, V.head_up, q4_wdesc{}, q4_wdesc{}, 0,
-                   B(B_CUR), nullptr);
-            struct head_am_guard {
-                q4_dev_fb * fb;
-                bool        on;
-                head_am_guard(q4_dev_fb * p, bool v) : fb(p), on(v) {
-                    if (on) {
-                        fb->set_head_argmax(true);
-                    }
+                   hc_dst, nullptr);
+            if (!f.skip_head_mm) {
+                if (f.split_head) {
+                    const bool    do_greedy = f.greedy_head && f.head_arg_dev != nullptr && st.n_out <= 8;
+                    const int32_t nlo       = do_greedy ? 12 : 11;
+                    mm(V.output, hc_dst, d.E, st.n_out, f.logits, hp.n_vocab, q4_epi_none, 1.0f, nlo,
+                       do_greedy ? f.head_arg_dev : nullptr, 0, nullptr, q4fast_head);
+                } else {
+                    struct head_am_guard {
+                        q4_dev_fb * fb;
+                        bool        on;
+                        head_am_guard(q4_dev_fb * p, bool v) : fb(p), on(v) {
+                            if (on) {
+                                fb->set_head_argmax(true);
+                            }
+                        }
+                        ~head_am_guard() {
+                            if (on) {
+                                fb->set_head_argmax(false);
+                            }
+                        }
+                    } amg(f.fb, (st.flags & q4_step_argmax) != 0);
+                    mmc(q4fast_head, V.output, hc_dst, d.E, st.n_out, f.logits, hp.n_vocab);
                 }
-                ~head_am_guard() {
-                    if (on) {
-                        fb->set_head_argmax(false);
-                    }
-                }
-            } amg(f.fb, (st.flags & q4_step_argmax) != 0);
-            mmc(q4fast_head, V.output, B(B_CUR), d.E, st.n_out, f.logits, hp.n_vocab);
+            }
         }
         if (f.mtp) {
             mtp_block(B(B_HIN), nullptr);
@@ -1235,12 +1245,23 @@ struct runner {
             hc_mix(row, 1, L.head_norm, L.head_down, L.head_up, q4_wdesc{}, q4_wdesc{}, 0, B(B_CUR), nullptr);
             const q4_wdesc & out_w =
                 f.plan->dev.mtp_output.data != nullptr ? f.plan->dev.mtp_output : f.plan->dev.output;
+            const int32_t out_nlo = (f.split_head && out_w.data == f.plan->dev.output.data) ? 11 : 0;
             if (f.draft_vocab > 0 && f.draft_vocab < out_w.n_out) {
                 q4_wdesc w_sub = out_w;
                 w_sub.n_out    = f.draft_vocab;
-                mmc(q4fast_head, w_sub, B(B_CUR), d.E, 1, f.logits, hp.n_vocab);
+                if (out_nlo != 0) {
+                    mm(w_sub, B(B_CUR), d.E, 1, f.logits, hp.n_vocab, q4_epi_none, 1.0f, out_nlo, nullptr, 0, nullptr,
+                       q4fast_head);
+                } else {
+                    mmc(q4fast_head, w_sub, B(B_CUR), d.E, 1, f.logits, hp.n_vocab);
+                }
             } else {
-                mmc(q4fast_head, out_w, B(B_CUR), d.E, 1, f.logits, hp.n_vocab);
+                if (out_nlo != 0) {
+                    mm(out_w, B(B_CUR), d.E, 1, f.logits, hp.n_vocab, q4_epi_none, 1.0f, out_nlo, nullptr, 0, nullptr,
+                       q4fast_head);
+                } else {
+                    mmc(q4fast_head, out_w, B(B_CUR), d.E, 1, f.logits, hp.n_vocab);
+                }
             }
         }
     }

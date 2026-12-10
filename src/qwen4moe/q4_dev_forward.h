@@ -184,6 +184,11 @@ struct q4_fwd {
     uint32_t                fast = 0;     // q4fast_* classes on the fast GEMV (0: every mm canonical)
     bool                    kernels2 = false;  // rebuilt shared kernels (MAYA_Q4_GPU_KERNELS2; off for GGUF in auto)
     bool                    is_sm70  = false;  // true on CUDA sm_70 (Volta) only
+    bool                    skip_head_mm = false;  // backend runs sharded lm_head across GPUs after forward_step
+    bool                    split_head   = false;  // V.output is repacked in-place as hi4|lo4 split-plane (sm_70)
+    bool                    greedy_head  = false;  // step wants device greedy argmax into head_arg_dev (sm_70)
+    float *                 head_cur     = nullptr;  // [out_cap][E] head input written by hc_mix when skip_head_mm
+    float *                 head_arg_dev = nullptr;  // [8192] device scratch/result for split-plane greedy argmax
     int32_t                 draft_vocab = 0;   // draft-step head prefix rows (0: full n_vocab)
     int32_t                 prefill = -1;     // batched prompt steps (4.7): -1 = with f.fast, 0 / 1 forced
     // the refusal direction (--ablate, q4_steer.h; q4_dev_backend.cpp set_steer): with `ablate` the trunk's two
