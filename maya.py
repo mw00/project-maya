@@ -1914,6 +1914,7 @@ def intel_glm_ask(port: int, key: str, wait_s: float, pause_s: float = 3.0, host
 INTEL_ONEAPI_LINE = "2026.2"   # (the oneAPI line Maya's Intel engine is tested with: compiler 2026.2.1, oneMKL 2026.2.0)
 INTEL_ONEAPI_PAGE = "https://www.intel.com/content/www/us/en/developer/tools/oneapi/base-toolkit-download.html"
 INTEL_ONEMKL_APT = f"intel-oneapi-mkl-sycl-devel-{INTEL_ONEAPI_LINE}"
+INTEL_OCLOC_APT = "intel-ocloc"
 ONEMKL_HOW = ((f"Intel's oneAPI installer (the file the compiler came from, {INTEL_ONEAPI_PAGE}): Modify > add "
                "'Intel oneAPI Math Kernel Library' (component intel.oneapi.win.mkl.devel), no new download") if WIN else
               f"sudo apt-get install --no-install-recommends {INTEL_ONEMKL_APT}   (Intel's apt repository, the one "
@@ -1924,7 +1925,7 @@ ONEAPI_HINT = ("Intel's oneAPI DPC++/C++ compiler is needed to compile the Intel
                 "DPC++/C++ Compiler' and 'Intel oneAPI Math Kernel Library' - one download for both)" if WIN else
                 f"from Intel's apt / dnf repository ({INTEL_ONEAPI_PAGE}): sudo apt-get install "
                 f"--no-install-recommends intel-oneapi-compiler-dpcpp-cpp-{INTEL_ONEAPI_LINE} {INTEL_ONEMKL_APT} - "
-                "with the GPU's runtime: intel-opencl-icd, libze-intel-gpu1, libze1"))
+                f"with the GPU's runtime: intel-opencl-icd, libze-intel-gpu1, libze1, {INTEL_OCLOC_APT}"))
 
 
 def intel_onemkl(env: dict) -> str | None:
@@ -1965,6 +1966,41 @@ def offer_intel_onemkl(pc: dict) -> bool:
         return True
     except Exception as e:                              # (nothing here may stop the setup)
         warn(f"oneMKL's install was not tried ({e}) - going on without it")
+        return False
+
+
+def intel_ocloc(env: dict) -> str | None:
+    """Intel's offline GPU compiler (ocloc) for ahead-of-time Arc kernels on Linux (bundled with oneAPI on Windows)."""
+    return shutil.which("ocloc", path=env.get("PATH"))
+
+
+def offer_intel_ocloc(pc: dict) -> bool:
+    """Linux without intel-ocloc: explain that the engine falls back to spir64 (JIT) without ahead-of-time Arc XMX
+    kernels, and offer to install intel-ocloc when apt has it interactively (same policy as offer_intel_onemkl)."""
+    if WIN:
+        return False
+    warn("Intel's offline GPU compiler (ocloc) is not installed: building portable spir64 (JIT) kernels without "
+         "ahead-of-time Arc XMX targets - long prompts will be slower")
+    say(f"      to add it (optional; then run {ME} --setup again, the engine is compiled once more): "
+        f"sudo apt-get install --no-install-recommends {INTEL_OCLOC_APT}   (Intel's GPU repository)")
+    try:
+        apt = shutil.which("apt-get")
+        if not apt or pc.get("yes") or not sys.stdin.isatty():
+            return False
+        pol = S.out(["apt-cache", "policy", INTEL_OCLOC_APT])
+        if "Candidate: (none)" in pol or INTEL_OCLOC_APT not in pol:
+            return False
+        if S.ask(f"  Install {INTEL_OCLOC_APT} now with apt (asks for the sudo password)? (y/n)",
+                 ["y", "n"], "n", False) != "y":
+            return False
+        cmd = ([] if os.geteuid() == 0 else ["sudo"]) + [apt, "install", "-y", "--no-install-recommends",
+                                                         INTEL_OCLOC_APT]
+        if subprocess.run(cmd).returncode != 0:
+            warn(f"{INTEL_OCLOC_APT}'s install did not finish - building spir64 (JIT) without it")
+            return False
+        return True
+    except Exception as e:
+        warn(f"{INTEL_OCLOC_APT}'s install was not tried ({e}) - building spir64 (JIT) without it")
         return False
 
 
@@ -2054,6 +2090,13 @@ def compile_engine_intel(pc: dict, llama: Path, src: str, soft=False, target: st
         mkl = intel_onemkl(env)
     if mkl:
         ok(f"oneMKL: {mkl} (prompts are read through it)")
+    ocloc = None
+    if not WIN and target == "maya-qwen4moe":
+        ocloc = intel_ocloc(env)
+        if not ocloc and not soft and offer_intel_ocloc(pc):
+            ocloc = intel_ocloc(env)
+        if ocloc:
+            ok(f"ocloc: {ocloc} (ahead-of-time Arc GPU kernels)")
     jobs = max(1, min(8, (os.cpu_count() or 4) // 2))
     if target == "maya":   # (the GLM engine: a longer build, and a longer first start)
         say(f"  Compiling Maya ({target}) for Intel Arc with {comp.name} ... the first build takes about 7 minutes.")
@@ -2066,6 +2109,8 @@ def compile_engine_intel(pc: dict, llama: Path, src: str, soft=False, target: st
     # (-U: oneMKL is looked for anew at every configure - a folder kept from an earlier build may have moved or
     #  gone with an update of oneAPI, and the build would stop at a library that is no longer there)
     conf += ["-UMAYA_MKL_*"]
+    if not WIN:
+        conf += ["-UQ4_SYCL_TARGETS"]
     bad = cmake_steps(conf + [f"-DMAYA_SYCL_ONEMKL={'ON' if mkl else 'OFF'}"], build, env, "build-maya-intel.bat",
                       vcvars=vcvars)
     if bad and mkl:
@@ -2098,6 +2143,8 @@ def compile_engine_intel(pc: dict, llama: Path, src: str, soft=False, target: st
     meta = {"backend": "intel", "src": src, "oneapi": one["root"], "compiler": str(comp), "llama": str(llama),
             "gpu_ids": [g["index"] for g in pc.get("gpus") or []], "lib_dirs": libs or one["lib_dirs"],
             "date": time.strftime("%Y-%m-%d %H:%M"), "targets": others + [target], "onemkl": bool(mkl)}
+    if not WIN and target == "maya-qwen4moe":
+        meta["ocloc"] = bool(ocloc)
     STAMP.write_text(json.dumps(meta, indent=1), encoding="utf-8")
     ok(f"engine compiled: {exe_for_target(target)}" + (" (with oneMKL)" if mkl else " (Maya's own kernels, no oneMKL)"))
     return meta
@@ -4206,11 +4253,16 @@ def build_step(a, pc, llama: Path, target: str = "maya") -> dict:
         if (exe.exists() and not a.rebuild and meta.get("backend") == "intel" and meta.get("src") == src
                 and target in (meta.get("targets") or [])):
             # (built without oneMKL and it is installed now: once more, to use it)
-            if meta.get("onemkl") is not False or not intel_onemkl(
-                    S.oneapi_env(pc["oneapi"], S.find_vcvars(cuda=False) if WIN else None)):
+            env_now = None
+            if meta.get("onemkl") is False or (not WIN and meta.get("ocloc") is False):
+                env_now = S.oneapi_env(pc["oneapi"], S.find_vcvars(cuda=False) if WIN else None)
+            if meta.get("onemkl") is False and env_now and intel_onemkl(env_now):
+                say("  oneMKL is installed now: the engine is compiled once more to use it")
+            elif not WIN and meta.get("ocloc") is False and env_now and intel_ocloc(env_now):
+                say("  ocloc is installed now: the engine is compiled once more with ahead-of-time Arc GPU kernels")
+            else:
                 ok(f"Intel engine already compiled: {exe}")
                 return meta
-            say("  oneMKL is installed now: the engine is compiled once more to use it")
         return compile_engine_intel(pc, llama, src, target=target)
     if pc.get("backend") == "hip":
         # (compiled for this model's GPUs and the other installed models' already: nothing to do - hip_archs_in_use)
