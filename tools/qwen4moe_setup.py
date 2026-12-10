@@ -126,11 +126,11 @@ QUANT_NAMES = ("UD-IQ1_S", "UD-IQ1_M", "UD-IQ2_XXS", "UD-IQ2_XS", "UD-IQ2_S", "U
 NOT_OFFERED = {"BF16": "the owner's decision of 4 Dec 2026: the biggest quant offered is UD-Q8_K_XL - BF16 costs "
                        "113 GB to download and keeps nothing the Q8 files lose.  Not listed anywhere (no picker row, "
                        "no download offer); its files are still fetched when it is asked for by name"}
-# The FITQ quants are built and pinned but held back from every list (the picker, the download offer, the launcher's
-# list, the Models page's catalog) until the owner says they go live: FITQ_LIVE is the one switch (True: offered like
-# the GGUF quants).  MAYA_QWEN4_FITQ=1 in the environment offers them before that (a tester's PC); held or not, a
-# FITQ quant is set up when asked by its name (--model qwen4-fitq-4.0bpw, --qwen4moe-quant FITQ-4.0bpw), as BF16 is.
-FITQ_LIVE = False
+# The FITQ quants are live in every list (the picker, the download offer, the launcher's list, the Models page's
+# catalog): FITQ_LIVE is the one switch (True: offered like the GGUF quants).  MAYA_QWEN4_FITQ=1 in the environment
+# keeps working if FITQ_LIVE is turned off on a branch; held or not, a FITQ quant is set up when asked by its name
+# (--model qwen4-fitq-4.0bpw, --qwen4moe-quant FITQ-4.0bpw), as BF16 is.
+FITQ_LIVE = True
 HELD = {} if FITQ_LIVE or os.environ.get("MAYA_QWEN4_FITQ", "").strip() == "1" else \
     {n: "held back until the owner's go: set up by its name only (MAYA_QWEN4_FITQ=1 lists it)" for n in FITQ_QUANTS}
 # The order every list offers them in: the FITQ quants FIRST (owner, 8 Dec 2026: "we will add this new fitq quant to

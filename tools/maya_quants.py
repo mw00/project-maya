@@ -379,9 +379,13 @@ def qwen4_key(name: str) -> str | None:
 # them).  The quants the setup does not offer (tools/qwen4moe_setup.py NOT_OFFERED, which carries the reason: BF16,
 # the owner's decision of 4 Dec 2026) are left out; they stay in QWEN4_EXPERT_TYPES and QWEN4_NAMES, so a BF16 GGUF
 # of a user's own still resolves, is named, is shown and loads - it is just not offered by the setup or the Models page
-QWEN4_QUANTS = tuple((QWEN4, key, name, f"qwen4-{key}") for key, name in QWEN4_NAMES.items()
-                     if name not in (getattr(_qwen4moe_setup, "NOT_OFFERED", None) or {})
-                     and name not in (getattr(_qwen4moe_setup, "HELD", None) or {}))   # (FITQ: until it goes live)
+_q4_offered = getattr(_qwen4moe_setup, "OFFERED", None)
+QWEN4_QUANTS = (tuple((QWEN4, name.lower(), name, f"qwen4-{name.lower()}") for name in _q4_offered
+                      if name.lower() in QWEN4_NAMES)
+                if _q4_offered is not None else
+                tuple((QWEN4, key, name, f"qwen4-{key}") for key, name in QWEN4_NAMES.items()
+                      if name not in (getattr(_qwen4moe_setup, "NOT_OFFERED", None) or {})
+                      and name not in (getattr(_qwen4moe_setup, "HELD", None) or {})))
 
 
 # Maya's own quants: (family, the setup's key for it, its tier, its setup id).  The key is what the setup and the
