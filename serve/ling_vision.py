@@ -13,9 +13,22 @@ temporarily borrowed VRAM (zero permanent VRAM footprint).
 from __future__ import annotations
 
 import hashlib
+import os
+from pathlib import Path
 from dataclasses import dataclass
 
 from serve import mm3_vision
+
+
+def _env_number(name: str, default, cast):
+    """The env setting's value, or the default when it is unset or not a number."""
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return cast(raw)
+    except ValueError:
+        return default
 
 
 @dataclass(frozen=True)
@@ -116,3 +129,93 @@ class Vision(mm3_vision.Vision):
         if k != len(pictures):
             raise ValueError(f"{len(pictures)} pictures given, {k} image slots in the prompt")
         return out, starts
+
+
+    # --- video: sampled frames, each an image between the image's own markers (maya-ling has no video encoder).
+    # A frame is an image, so at 1280x720 it costs about 880 tokens: 16 frames are ~14k, a fifth of a 64k prompt.
+    # The limits are env-tunable (docs/SETTINGS.md): MAYA_LING_VIDEO_FPS, MAYA_LING_VIDEO_MAX_FRAMES,
+    # MAYA_LING_VIDEO_MAX_MB.
+    VIDEO_FPS = 2.0
+    VIDEO_MAX_FRAMES = 16
+    VIDEO_MAX_BYTES = 512 * 1024 * 1024
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.videos: dict[str, list[str]] = {}
+
+    def video_frames(self, source: str) -> list[str]:
+        """A video's frames as JPEG data URLs, sampled across the whole clip (frames read as images)."""
+        import base64
+        import shutil
+        import subprocess
+        import tempfile
+
+        if not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+            raise ValueError("videos need ffmpeg and ffprobe on this PC (Linux: sudo apt install ffmpeg), "
+                             "then restart Maya")
+        fps = _env_number("MAYA_LING_VIDEO_FPS", self.VIDEO_FPS, float)
+        max_frames = max(1, _env_number("MAYA_LING_VIDEO_MAX_FRAMES", self.VIDEO_MAX_FRAMES, int))
+        max_bytes = max(1, _env_number("MAYA_LING_VIDEO_MAX_MB", self.VIDEO_MAX_BYTES >> 20, int)) << 20
+        data = self._load(source)
+        if len(data) > max_bytes:
+            raise ValueError(f"the video is larger than {max_bytes >> 20} MB")
+        if data[4:8] in (b"ftyp", b"moov", b"mdat", b"wide", b"free", b"skip"):
+            ext = "mp4"
+        elif data[:4] == b"\x1a\x45\xdf\xa3":
+            ext = "webm"
+        elif data[:4] == b"RIFF" and data[8:12] == b"AVI ":
+            ext = "avi"
+        else:
+            raise ValueError("this video's format is not one Maya reads: send MP4, MOV, WebM, MKV or AVI")
+        key = hashlib.sha256(data).hexdigest()[:32]
+        with self.lock:
+            hit = self.videos.get(key)
+            if hit is not None:
+                return hit
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / ("in." + ext)
+            src.write_bytes(data)
+            try:
+                out = subprocess.run(["ffprobe", "-v", "error", "-protocol_whitelist", "file",
+                                      "-show_entries", "format=duration", "-of",
+                                      "default=noprint_wrappers=1:nokey=1", str(src)],
+                                     capture_output=True, text=True, timeout=30).stdout.strip()
+                dur = float(out) if out else 0.0
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                dur = 0.0
+            rate = fps if dur <= 0 else max(max_frames / dur, 0.02)
+            rate = min(max(rate, 0.02), fps)
+            r = subprocess.run(["ffmpeg", "-v", "error", "-protocol_whitelist", "file", "-i", str(src),
+                                "-vf", f"fps={rate:.4f},scale='min(1280,iw)':-2",
+                                "-frames:v", str(max_frames), str(Path(td) / "f%04d.jpg")],
+                               capture_output=True, text=True, timeout=180)
+            if r.returncode != 0:
+                last = (r.stderr.strip().splitlines() or ["ffmpeg failed"])[-1]
+                raise ValueError("the video could not be read: " + last)
+            frames = [f"data:image/jpeg;base64,{base64.b64encode(p.read_bytes()).decode()}"
+                      for p in sorted(Path(td).glob("f*.jpg"))]
+        if not frames:
+            raise ValueError("the video had no frames")
+        with self.lock:
+            self.videos[key] = frames
+            while len(self.videos) > 8:
+                self.videos.pop(next(iter(self.videos)))
+        return frames
+
+    def videos_as_frames(self, messages: list[dict]) -> list[dict]:
+        """Each video item of the conversation -> the frames it sampled, as image items in its place."""
+        out = []
+        for m in messages:
+            content = m.get("content")
+            if not isinstance(content, list):
+                out.append(m)
+                continue
+            items = []
+            for item in content:
+                if isinstance(item, dict) and item.get("type") == "video":
+                    items += [{"type": "image", "source": u}
+                              for u in self.video_frames(item.get("source") or "")]
+                else:
+                    items.append(item)
+            out.append({**m, "content": items})
+        return out
