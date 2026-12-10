@@ -1158,7 +1158,7 @@ static int glm_pack_generate(const Options& o) {
                     (long long) (st.pool_gb * 1024.0), model.geometry().n_expert * (model.geometry().n_layers - model.geometry().dense_lead),
                     (long long) st.pool_slots, st.pool_gb, (long long) st.ram_slots, st.ram_gb, model.has_mtp() ? 1 : 0,
                     model.dflash_ready() ? 1 : 0, model.vision_lend_bytes(), model.cpu_lane_threads(),
-                    model.cpu_lane_threads_max(), model.pcie_share(), !model.tp_on() && model.prefill_chunk_for(256) > 1);
+                    model.cpu_lane_threads_max(), model.pcie_share(), (!model.tp_on() || model.tp_p2p_on()) && model.prefill_chunk_for(256) > 1);
         if (model.ablate_loaded())   // (--ablate: GEN ablate=0|1 turns its projection off / on for the request)
             std::printf("INFO ablate=1 ablate_default=%d\n", o.ablate_default ? 1 : 0);
         // the Monitor's map of each GPU: what each part holds on its card, in bytes (Glm5Model::VramReport) - the

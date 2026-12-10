@@ -372,37 +372,47 @@ __device__ __forceinline__ void rescale_acc_sm70(wmma::fragment<wmma::accumulato
     f.x[2] *= s1; f.x[3] *= s1; f.x[6] *= s1; f.x[7] *= s1;
 }
 
-__global__ void __launch_bounds__(256, 1) v100_mla_attn_64h_kernel(
+template <int MAX_H>
+__global__ void __launch_bounds__((MAX_H / 16) * 64, 1) v100_mla_attn_kernel(
         const float* __restrict__ q_abs, const uint16_t* __restrict__ lat,
         const int* __restrict__ cells_all, const int* __restrict__ n_sel_arr,
         int n_sel_max, int n_head, float scale, float* __restrict__ ctx, bool q8) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
     constexpr int KV = 512, LDS = KV + 8, LDP = 24;
+    constexpr int NWARPS = (MAX_H / 16) * 2;
+    constexpr int NTHR = NWARPS * 32;
+    constexpr int RSTEP = NTHR >> 4;
     extern __shared__ __align__(16) unsigned char sm_raw[];
-    __half* sq = reinterpret_cast<__half*>(sm_raw);               // [64][520] = 66,560 B
-    __half* sl = sq + 64 * LDS;                                   // [16][520] = 16,640 B (total 83,200 B)
-    __shared__ __align__(16) __half ph[64][LDP];                  // 3,072 B
-    __shared__ __align__(16) float scores[8][16][16];             // 8,192 B
-    __shared__ float qi[64], sm[64], denom[64], rescale[64];
+    __half* sq = reinterpret_cast<__half*>(sm_raw);
+    __half* sl = sq + MAX_H * LDS;
+    __shared__ __align__(16) __half ph[MAX_H][LDP];
+    __shared__ __align__(16) float scores[NWARPS][16][16];
+    __shared__ float qi[MAX_H], sm[MAX_H], denom[MAX_H], rescale[MAX_H];
     __shared__ int cells[16];
 
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int t = blockIdx.x, ns = n_sel_arr[t];
     const int* cl = cells_all + (size_t) t * n_sel_max;
 
-    for (int h = warp; h < 64; h += 8) {
-        const float* qr = q_abs + ((size_t) t * n_head + h) * KV;
-        float mx = 0.0f;
-        for (int c = lane; c < KV; c += 32) mx = fmaxf(mx, fabsf(qr[c]));
-        for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-        int ex = 0;
-        if (mx > 0.0f) { frexpf(mx, &ex); ex = max(-60, min(60, 14 - ex)); }
-        const float f = ldexpf(1.0f, ex);
-        if (lane == 0) qi[h] = ldexpf(1.0f, -ex) * scale;
-        for (int c = lane * 2; c < KV; c += 64)
-            *reinterpret_cast<__half2*>(sq + h * LDS + c) = __floats2half2_rn(qr[c] * f, qr[c + 1] * f);
+    for (int h = warp; h < MAX_H; h += NWARPS) {
+        if (h < n_head) {
+            const float* qr = q_abs + ((size_t) t * n_head + h) * KV;
+            float mx = 0.0f;
+            for (int c = lane; c < KV; c += 32) mx = fmaxf(mx, fabsf(qr[c]));
+            for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+            int ex = 0;
+            if (mx > 0.0f) { frexpf(mx, &ex); ex = max(-60, min(60, 14 - ex)); }
+            const float f = ldexpf(1.0f, ex);
+            if (lane == 0) qi[h] = ldexpf(1.0f, -ex) * scale;
+            for (int c = lane * 2; c < KV; c += 64)
+                *reinterpret_cast<__half2*>(sq + h * LDS + c) = __floats2half2_rn(qr[c] * f, qr[c + 1] * f);
+        } else {
+            if (lane == 0) qi[h] = 0.0f;
+            for (int c = lane * 2; c < KV; c += 64)
+                *reinterpret_cast<__half2*>(sq + h * LDS + c) = __floats2half2_rn(0.0f, 0.0f);
+        }
     }
-    if (tid < 64) { sm[tid] = -INFINITY; denom[tid] = 0.0f; }
+    if (tid < MAX_H) { sm[tid] = -INFINITY; denom[tid] = 0.0f; }
     __syncthreads();
 
     const int hg = warp >> 1, dh = warp & 1;
@@ -414,7 +424,7 @@ __global__ void __launch_bounds__(256, 1) v100_mla_attn_64h_kernel(
     for (int s0 = 0; s0 < ns; s0 += 16) {
         if (tid < 16) cells[tid] = s0 + tid < ns ? cl[s0 + tid] : -1;
         __syncthreads();
-        for (int i = tid; i < 16 * (KV / 8); i += 256) {
+        for (int i = tid; i < 16 * (KV / 8); i += NTHR) {
             const int rr = i >> 6, c8 = i & 63, cell = cells[rr];
             *reinterpret_cast<uint4*>(sl + rr * LDS + c8 * 8) =
                 cell < 0 ? make_uint4(0, 0, 0, 0)
@@ -438,9 +448,10 @@ __global__ void __launch_bounds__(256, 1) v100_mla_attn_64h_kernel(
 
         const int sr_loc = tid >> 4, sc = tid & 15;
 #pragma unroll
-        for (int g = 0; g < 4; ++g) {
-            const int sr = g * 16 + sr_loc;
-            float v = (scores[g * 2 + 0][sr_loc][sc] + scores[g * 2 + 1][sr_loc][sc]) * qi[sr];
+        for (int sr0 = 0; sr0 < MAX_H; sr0 += RSTEP) {
+            const int sr = sr0 + sr_loc;
+            const int g = sr >> 4, rl = sr & 15;
+            float v = (scores[g * 2 + 0][rl][sc] + scores[g * 2 + 1][rl][sc]) * qi[sr];
             v = cells[sc] < 0 ? -INFINITY : v;
             float m = v;
 #pragma unroll
@@ -487,7 +498,8 @@ __global__ void __launch_bounds__(256, 1) v100_mla_attn_64h_kernel(
         __syncwarp();
         for (int idx = lane; idx < 256; idx += 32) {
             const int rr = idx >> 4, cc = idx & 15;
-            ctx[((size_t) t * n_head + hg * 16 + rr) * KV + dh * 256 + nt * 16 + cc] = scores[warp][rr][cc];
+            if (hg * 16 + rr < n_head)
+                ctx[((size_t) t * n_head + hg * 16 + rr) * KV + dh * 256 + nt * 16 + cc] = scores[warp][rr][cc];
         }
         __syncwarp();
     }
@@ -520,6 +532,7 @@ __global__ void v100_pack_heads_f16_kernel(const float* __restrict__ src, uint16
 }
 
 constexpr size_t kMla64Smem = (size_t) (64 + 16) * (512 + 8) * sizeof(__half);
+constexpr size_t kMla32Smem = (size_t) (32 + 16) * (512 + 8) * sizeof(__half);
 constexpr int kMaxTileBuf = 8192;
 
 struct V100DevTileBuf {
@@ -586,10 +599,16 @@ unsigned v100_caps(int dev) {
             set_smem((const void*) v100_gemm_iq_kernel<18, 64, 256, 128, 4, 1>, s64w);
             set_smem((const void*) v100_gemm_iq_kernel<22, 64, 256, 128, 4, 1>, s64w);
             if (ok) caps |= 4u;
-            if (cudaFuncSetAttribute((const void*) v100_mla_attn_64h_kernel,
-                                     cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kMla64Smem) == cudaSuccess) {
+            bool mla_ok = cudaFuncSetAttribute((const void*) v100_mla_attn_kernel<64>,
+                                               cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kMla64Smem) == cudaSuccess &&
+                          cudaFuncSetAttribute((const void*) v100_mla_attn_kernel<32>,
+                                               cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kMla32Smem) == cudaSuccess;
+            if (mla_ok) {
 #if !defined(MAYA_USE_HIP)
-                (void) cudaFuncSetAttribute((const void*) v100_mla_attn_64h_kernel,
+                (void) cudaFuncSetAttribute((const void*) v100_mla_attn_kernel<64>,
+                                            cudaFuncAttributePreferredSharedMemoryCarveout,
+                                            cudaSharedmemCarveoutMaxShared);
+                (void) cudaFuncSetAttribute((const void*) v100_mla_attn_kernel<32>,
                                             cudaFuncAttributePreferredSharedMemoryCarveout,
                                             cudaSharedmemCarveoutMaxShared);
 #endif
@@ -735,12 +754,16 @@ bool gemm_iq_f16_grouped(int ty, const void* W, size_t expert_bytes, int n_out, 
 bool mla_attn_wmma(const float* q_abs, const uint16_t* lat, const int* cells, const int* n_sel, int n_sel_max,
                    int n_head, int kv_lora, float scale, int T, float* ctx, void* stream, bool lat_q8) {
     if (T <= 0) return true;
-    if (kv_lora != 512 || n_head != 64) return false;
+    if (kv_lora != 512 || n_head <= 0 || n_head > 64) return false;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || (v100_caps(dev) & 8u) == 0) return false;
     cudaStream_t s = (cudaStream_t) stream;
-    v100_mla_attn_64h_kernel<<<(unsigned) T, 256, kMla64Smem, s>>>(
-        q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8);
+    if (n_head <= 32)
+        v100_mla_attn_kernel<32><<<(unsigned) T, 128, kMla32Smem, s>>>(
+            q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8);
+    else
+        v100_mla_attn_kernel<64><<<(unsigned) T, 256, kMla64Smem, s>>>(
+            q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8);
     return cudaGetLastError() == cudaSuccess;
 }
 
@@ -1013,6 +1036,288 @@ __global__ void __launch_bounds__(128) v100_kda_prep_kernel(const glmf::KdaPrepA
 #endif
 }
 
+// ============================================================================
+// Volta (sm_70) direct GPU-to-GPU P2P all-reduce kernels (Lever 3)
+// ============================================================================
+__device__ __forceinline__ unsigned v_ld_acq_sys_u32(const unsigned* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    unsigned r;
+    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(r) : "l"(p) : "memory");
+    return r;
+#else
+    return *(const volatile unsigned*) p;
+#endif
+}
+__device__ __forceinline__ void v_st_rel_sys_u32(unsigned* p, unsigned v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+#else
+    *(volatile unsigned*) p = v;
+#endif
+}
+__device__ __forceinline__ float4 v_ldcv_f4(const float4* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    float4 r;
+    asm volatile("ld.global.cv.v4.f32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(r.x), "=f"(r.y), "=f"(r.z), "=f"(r.w) : "l"(p) : "memory");
+    return r;
+#else
+    return *p;
+#endif
+}
+__device__ __forceinline__ uint4 v_ldcv_u4(const uint4* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    uint4 r;
+    asm volatile("ld.global.cv.v4.u32 {%0,%1,%2,%3}, [%4];"
+                 : "=r"(r.x), "=r"(r.y), "=r"(r.z), "=r"(r.w) : "l"(p) : "memory");
+    return r;
+#else
+    return *p;
+#endif
+}
+__device__ __forceinline__ uint16_t v_f32_to_bf16(float x) {
+    uint32_t u = __float_as_uint(x);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t) ((u >> 16) | 0x0040u);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (uint16_t) (u >> 16);
+}
+__device__ __forceinline__ float v_bf16_to_f32(uint16_t b) {
+    return __uint_as_float((uint32_t) b << 16);
+}
+__device__ __forceinline__ uint4 v_f4x2_to_bf16_u4(float4 a, float4 b) {
+    uint4 o;
+    o.x = (uint32_t) v_f32_to_bf16(a.x) | ((uint32_t) v_f32_to_bf16(a.y) << 16);
+    o.y = (uint32_t) v_f32_to_bf16(a.z) | ((uint32_t) v_f32_to_bf16(a.w) << 16);
+    o.z = (uint32_t) v_f32_to_bf16(b.x) | ((uint32_t) v_f32_to_bf16(b.y) << 16);
+    o.w = (uint32_t) v_f32_to_bf16(b.z) | ((uint32_t) v_f32_to_bf16(b.w) << 16);
+    return o;
+}
+__device__ __forceinline__ void v_bf16_u4_to_f4x2(uint4 v, float4& a, float4& b) {
+    a.x = v_bf16_to_f32((uint16_t) (v.x & 0xffffu));
+    a.y = v_bf16_to_f32((uint16_t) (v.x >> 16));
+    a.z = v_bf16_to_f32((uint16_t) (v.y & 0xffffu));
+    a.w = v_bf16_to_f32((uint16_t) (v.y >> 16));
+    b.x = v_bf16_to_f32((uint16_t) (v.z & 0xffffu));
+    b.y = v_bf16_to_f32((uint16_t) (v.z >> 16));
+    b.z = v_bf16_to_f32((uint16_t) (v.w & 0xffffu));
+    b.w = v_bf16_to_f32((uint16_t) (v.w >> 16));
+}
+
+// 1-block decode P2P all-reduce (16 KB for E=4096): device-side seq counter (CUDA-graph-capturable),
+// 4-slot ring, coalesced float4 posted PCIe writes, L1-bypass __ldcv reads, deterministic 0..n-1 sum order.
+__global__ void __launch_bounds__(256) v100_tp_ar_f32_kernel(TpArDesc d, float* __restrict__ buf) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    const int tid = threadIdx.x;
+    const int rank = d.rank, n = d.n, n4 = d.n_elem >> 2, stride4 = d.stride >> 2;
+    __shared__ unsigned s_seq;
+    if (tid == 0) {
+        const unsigned seq = *d.d_seq + 1u;
+        *d.d_seq = seq;
+        s_seq = seq;
+    }
+    __syncthreads();
+    const unsigned seq = s_seq;
+    const int slot = (int) (seq & 3u);
+    float4* buf4 = reinterpret_cast<float4*>(buf);
+
+    // Fast path for E <= 4096 (n4 <= 1024): keep local values in 4 float4 registers (0 self re-reads).
+    float4 loc[4];
+    const bool fast4 = n4 <= 1024;
+    if (fast4) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int idx = tid + k * 256;
+            if (idx < n4) {
+                const float4 v = buf4[idx];
+                loc[k] = v;
+                for (int p = 0; p < n; ++p)
+                    if (p != rank)
+                        reinterpret_cast<float4*>(d.peer_recv[p])[(size_t) (slot * n + rank) * stride4 + idx] = v;
+            }
+        }
+    } else {
+        for (int idx = tid; idx < n4; idx += 256) {
+            const float4 v = buf4[idx];
+            for (int p = 0; p < n; ++p)
+                if (p != rank)
+                    reinterpret_cast<float4*>(d.peer_recv[p])[(size_t) (slot * n + rank) * stride4 + idx] = v;
+        }
+    }
+    __syncthreads();
+    if (tid < n && tid != rank) {
+        v_st_rel_sys_u32(d.peer_flag[tid] + (size_t) (slot * n + rank) * 16, seq);
+    }
+    __syncwarp();
+    if (tid < n && tid != rank) {
+        const unsigned* fl = d.peer_flag[rank] + (size_t) (slot * n + tid) * 16;
+        const long long t0 = clock64();
+        while ((int) (v_ld_acq_sys_u32(fl) - seq) < 0)
+            if (clock64() - t0 > (1ll << 33)) break;
+    }
+    __syncthreads();
+
+    const float4* my_recv = reinterpret_cast<const float4*>(d.peer_recv[rank]);
+    if (fast4) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int idx = tid + k * 256;
+            if (idx < n4) {
+                float4 acc = (rank == 0) ? loc[k] : v_ldcv_f4(my_recv + (size_t) (slot * n + 0) * stride4 + idx);
+                for (int p = 1; p < n; ++p) {
+                    const float4 q = (rank == p) ? loc[k] : v_ldcv_f4(my_recv + (size_t) (slot * n + p) * stride4 + idx);
+                    acc.x += q.x; acc.y += q.y; acc.z += q.z; acc.w += q.w;
+                }
+                buf4[idx] = acc;
+            }
+        }
+    } else {
+        for (int idx = tid; idx < n4; idx += 256) {
+            const float4 self = buf4[idx];
+            float4 acc = (rank == 0) ? self : v_ldcv_f4(my_recv + (size_t) (slot * n + 0) * stride4 + idx);
+            for (int p = 1; p < n; ++p) {
+                const float4 q = (rank == p) ? self : v_ldcv_f4(my_recv + (size_t) (slot * n + p) * stride4 + idx);
+                acc.x += q.x; acc.y += q.y; acc.z += q.z; acc.w += q.w;
+            }
+            buf4[idx] = acc;
+        }
+    }
+#endif
+}
+
+// 1-warp P2P barrier for multi-block prefill reduce-scatter / all-gather (advances *d_seq by 1).
+__global__ void __launch_bounds__(32) v100_tp_barrier_kernel(TpArRowsDesc d) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    const int tid = threadIdx.x;
+    const int rank = d.rank, n = d.n;
+    __threadfence_system();
+    __syncwarp();
+    unsigned seq = 0;
+    if (tid == 0) {
+        seq = *d.d_seq + 1u;
+        *d.d_seq = seq;
+    }
+    seq = __shfl_sync(0xffffffffu, seq, 0);
+    const int fslot = (int) (seq & 3u);
+    if (tid < n && tid != rank) {
+        v_st_rel_sys_u32(d.peer_flag[tid] + (size_t) (fslot * n + rank) * 16, seq);
+    }
+    __syncwarp();
+    if (tid < n && tid != rank) {
+        const unsigned* fl = d.peer_flag[rank] + (size_t) (fslot * n + tid) * 16;
+        const long long t0 = clock64();
+        while ((int) (v_ld_acq_sys_u32(fl) - seq) < 0)
+            if (clock64() - t0 > (1ll << 33)) break;
+    }
+    __syncwarp();
+#endif
+}
+
+// Prefill P2P AR Phase 0 (BF16): locally pack F32 buf [T, E] -> BF16 local_src [T, E] at full HBM2 speed.
+__global__ void __launch_bounds__(256) v100_tp_pack_bf16_kernel(const float4* __restrict__ src, uint4* __restrict__ dst,
+                                                                size_t n8) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    const size_t tid = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t stride = (size_t) gridDim.x * blockDim.x;
+    for (size_t i = tid; i < n8; i += stride) dst[i] = v_f4x2_to_bf16_u4(src[2 * i], src[2 * i + 1]);
+#endif
+}
+
+// Prefill P2P AR Phase 2: reduce owned slice locally from HBM2 in strict 0..n-1 order, write identical value to buf and local peer_ag[rank][slot][rank].
+template <bool USE_BF16>
+__global__ void __launch_bounds__(256) v100_tp_rs_reduce_local_kernel(TpArRowsDesc d, float* __restrict__ buf, int T) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    const int rank = d.rank, n = d.n, E = d.E, slot = d.slot;
+    const size_t slice_elems = (size_t) d.slice_cap * (size_t) E;
+    const int r0 = (T * rank) / n, r1 = (T * (rank + 1)) / n;
+    const size_t ne = (size_t) (r1 - r0) * (size_t) E;
+    const size_t tid = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t stride = (size_t) gridDim.x * blockDim.x;
+    float4* own4 = reinterpret_cast<float4*>(buf + (size_t) r0 * E);
+    if constexpr (USE_BF16) {
+        const uint16_t* rs_base = reinterpret_cast<const uint16_t*>(d.peer_rs[rank]);
+        const uint4* self8 = reinterpret_cast<const uint4*>(reinterpret_cast<const uint16_t*>(d.local_src) + (size_t) r0 * E);
+        uint4* ag_self8 = reinterpret_cast<uint4*>(reinterpret_cast<uint16_t*>(d.peer_ag[rank]) +
+                                                   (size_t) (slot * n + rank) * slice_elems);
+        const size_t n8 = ne >> 3;
+        for (size_t i = tid; i < n8; i += stride) {
+            float4 a0, b0;
+            if (rank == 0) {
+                v_bf16_u4_to_f4x2(self8[i], a0, b0);
+            } else {
+                const uint4* rp = reinterpret_cast<const uint4*>(rs_base + (size_t) (slot * n + 0) * slice_elems);
+                v_bf16_u4_to_f4x2(v_ldcv_u4(rp + i), a0, b0);
+            }
+            for (int p = 1; p < n; ++p) {
+                float4 ap, bp;
+                if (rank == p) {
+                    v_bf16_u4_to_f4x2(self8[i], ap, bp);
+                } else {
+                    const uint4* rp = reinterpret_cast<const uint4*>(rs_base + (size_t) (slot * n + p) * slice_elems);
+                    v_bf16_u4_to_f4x2(v_ldcv_u4(rp + i), ap, bp);
+                }
+                a0.x += ap.x; a0.y += ap.y; a0.z += ap.z; a0.w += ap.w;
+                b0.x += bp.x; b0.y += bp.y; b0.z += bp.z; b0.w += bp.w;
+            }
+            const uint4 packed = v_f4x2_to_bf16_u4(a0, b0);
+            float4 ao, bo;
+            v_bf16_u4_to_f4x2(packed, ao, bo);
+            own4[2 * i] = ao;
+            own4[2 * i + 1] = bo;
+            ag_self8[i] = packed;
+        }
+    } else {
+        const float* rs_base = reinterpret_cast<const float*>(d.peer_rs[rank]);
+        float4* ag_self4 = reinterpret_cast<float4*>(reinterpret_cast<float*>(d.peer_ag[rank]) +
+                                                     (size_t) (slot * n + rank) * slice_elems);
+        const size_t n4 = ne >> 2;
+        for (size_t i = tid; i < n4; i += stride) {
+            float4 acc = (rank == 0) ? own4[i]
+                                     : v_ldcv_f4(reinterpret_cast<const float4*>(rs_base + (size_t) (slot * n + 0) * slice_elems) + i);
+            for (int p = 1; p < n; ++p) {
+                const float4 q = (rank == p) ? own4[i]
+                                             : v_ldcv_f4(reinterpret_cast<const float4*>(rs_base + (size_t) (slot * n + p) * slice_elems) + i);
+                acc.x += q.x; acc.y += q.y; acc.z += q.z; acc.w += q.w;
+            }
+            own4[i] = acc;
+            ag_self4[i] = acc;
+        }
+    }
+#endif
+}
+
+// Prefill P2P AR Phase 4: unpack peers' reduced slices from local peer_ag[rank][slot][p] into buf.
+template <bool USE_BF16>
+__global__ void __launch_bounds__(256) v100_tp_ag_pull_kernel(TpArRowsDesc d, float* __restrict__ buf, int T) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    const int rank = d.rank, n = d.n, E = d.E, slot = d.slot;
+    const size_t slice_elems = (size_t) d.slice_cap * (size_t) E;
+    const size_t tid = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t stride = (size_t) gridDim.x * blockDim.x;
+    for (int p = 0; p < n; ++p) {
+        if (p == rank) continue;
+        const int r0 = (T * p) / n, r1 = (T * (p + 1)) / n;
+        const size_t ne = (size_t) (r1 - r0) * (size_t) E;
+        float4* dst4 = reinterpret_cast<float4*>(buf + (size_t) r0 * E);
+        if constexpr (USE_BF16) {
+            const uint4* src8 = reinterpret_cast<const uint4*>(reinterpret_cast<const uint16_t*>(d.peer_ag[rank]) +
+                                                               (size_t) (slot * n + p) * slice_elems);
+            const size_t n8 = ne >> 3;
+            for (size_t i = tid; i < n8; i += stride) {
+                float4 a, b;
+                v_bf16_u4_to_f4x2(v_ldcv_u4(src8 + i), a, b);
+                dst4[2 * i] = a;
+                dst4[2 * i + 1] = b;
+            }
+        } else {
+            const float4* src4 = reinterpret_cast<const float4*>(reinterpret_cast<const float*>(d.peer_ag[rank]) +
+                                                                 (size_t) (slot * n + p) * slice_elems);
+            const size_t n4 = ne >> 2;
+            for (size_t i = tid; i < n4; i += stride) dst4[i] = v_ldcv_f4(src4 + i);
+        }
+    }
+#endif
+}
+
 static void v100_preload_decode_kernels() {
 #if !defined(MAYA_USE_HIP)
     // Eagerly load every sm_70 decode kernel on the current device so CUDA 12.x lazy module loading never
@@ -1031,6 +1336,13 @@ static void v100_preload_decode_kernels() {
     preload((const void*) v100_mvc_q6_kernel<7, 2>);
     preload((const void*) v100_mvc_q6_kernel<8, 2>);
     preload((const void*) v100_kda_prep_kernel);
+    preload((const void*) v100_tp_ar_f32_kernel);
+    preload((const void*) v100_tp_barrier_kernel);
+    preload((const void*) v100_tp_pack_bf16_kernel);
+    preload((const void*) v100_tp_rs_reduce_local_kernel<true>);
+    preload((const void*) v100_tp_ag_pull_kernel<true>);
+    preload((const void*) v100_tp_rs_reduce_local_kernel<false>);
+    preload((const void*) v100_tp_ag_pull_kernel<false>);
     (void) cudaFuncSetAttribute((const void*) v100_mv_q6_kernel<2>, cudaFuncAttributePreferredSharedMemoryCarveout,
                                 cudaSharedmemCarveoutMaxL1);
     (void) cudaFuncSetAttribute((const void*) v100_mv_q6_kernel<4>, cudaFuncAttributePreferredSharedMemoryCarveout,
@@ -1110,6 +1422,70 @@ bool kda_prep(const glmf::KdaPrepArgs& a, void* stream) {
     cudaStream_t s = (cudaStream_t) stream;
     if (cudaGetDevice(&dev) != cudaSuccess || !is_sm70_ready(dev, s)) return false;
     v100_kda_prep_kernel<<<dim3((unsigned) a.n_head, 11), 128, 0, s>>>(a);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool tp_ar_f32(const TpArDesc& d, float* buf, void* stream) {
+    if (d.n < 2 || d.n > 8 || d.n_elem <= 0 || (d.n_elem & 3) != 0 || d.d_seq == nullptr || buf == nullptr) return false;
+    int dev = 0;
+    cudaStream_t s = (cudaStream_t) stream;
+    if (cudaGetDevice(&dev) != cudaSuccess || !is_sm70_ready(dev, s)) return false;
+    v100_tp_ar_f32_kernel<<<1, 256, 0, s>>>(d, buf);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool tp_ar_rows(const TpArRowsDesc& d, float* buf, int T, void* stream) {
+    if (T <= 0) return true;
+    if (d.n < 2 || d.n > 8 || d.E <= 0 || (d.E & 7) != 0 || d.d_seq == nullptr || buf == nullptr) return false;
+    if (!d.use_f32 && d.local_src == nullptr) return false;
+    const int max_slice = (T + d.n - 1) / d.n;
+    if (max_slice > d.slice_cap) return false;
+    int dev = 0;
+    cudaStream_t s = (cudaStream_t) stream;
+    if (cudaGetDevice(&dev) != cudaSuccess || !is_sm70_ready(dev, s)) return false;
+    const size_t elem_b = d.use_f32 ? sizeof(float) : sizeof(uint16_t);
+    const size_t slice_elems = (size_t) d.slice_cap * (size_t) d.E;
+    const unsigned nb = 128;
+    // Phase 0: pack to contiguous BF16 locally at HBM2 bandwidth (720 GB/s).
+    const char* my_src = reinterpret_cast<const char*>(d.use_f32 ? (const void*) buf : d.local_src);
+    if (!d.use_f32) {
+        v100_tp_pack_bf16_kernel<<<nb, 256, 0, s>>>(reinterpret_cast<const float4*>(buf),
+                                                    reinterpret_cast<uint4*>(d.local_src),
+                                                    ((size_t) T * (size_t) d.E) >> 3);
+    }
+    // Phase 1: Ring-ordered DMA Reduce-Scatter (full-duplex ~9-10 GB/s per GPU across PCIe/UPI).
+    for (int step = 1; step < d.n; ++step) {
+        const int p = (d.rank + step) % d.n;
+        const int r0 = (T * p) / d.n, r1 = (T * (p + 1)) / d.n;
+        const size_t bytes = (size_t) (r1 - r0) * (size_t) d.E * elem_b;
+        if (bytes == 0) continue;
+        char* dst = reinterpret_cast<char*>(d.peer_rs[p]) + (size_t) (d.slot * d.n + d.rank) * slice_elems * elem_b;
+        const char* src = my_src + (size_t) r0 * (size_t) d.E * elem_b;
+        cudaMemcpyPeerAsync(dst, d.peer_dev[p], src, d.peer_dev[d.rank], bytes, s);
+    }
+    v100_tp_barrier_kernel<<<1, 32, 0, s>>>(d);
+    // Phase 2: Local HBM2 reduction of owned slice in deterministic 0..n-1 order.
+    if (d.use_f32) v100_tp_rs_reduce_local_kernel<false><<<nb, 256, 0, s>>>(d, buf, T);
+    else v100_tp_rs_reduce_local_kernel<true><<<nb, 256, 0, s>>>(d, buf, T);
+    // Phase 3: Ring-ordered DMA All-Gather of reduced owned slice.
+    {
+        const int r0 = (T * d.rank) / d.n, r1 = (T * (d.rank + 1)) / d.n;
+        const size_t bytes = (size_t) (r1 - r0) * (size_t) d.E * elem_b;
+        if (bytes > 0) {
+            const char* src = reinterpret_cast<const char*>(d.peer_ag[d.rank]) +
+                              (size_t) (d.slot * d.n + d.rank) * slice_elems * elem_b;
+            for (int step = 1; step < d.n; ++step) {
+                const int p = (d.rank + step) % d.n;
+                char* dst = reinterpret_cast<char*>(d.peer_ag[p]) +
+                            (size_t) (d.slot * d.n + d.rank) * slice_elems * elem_b;
+                cudaMemcpyPeerAsync(dst, d.peer_dev[p], src, d.peer_dev[d.rank], bytes, s);
+            }
+        }
+    }
+    v100_tp_barrier_kernel<<<1, 32, 0, s>>>(d);
+    // Phase 4: Local HBM2 unpack of peers' reduced slices into buf.
+    if (d.use_f32) v100_tp_ag_pull_kernel<false><<<nb, 256, 0, s>>>(d, buf, T);
+    else v100_tp_ag_pull_kernel<true><<<nb, 256, 0, s>>>(d, buf, T);
     return cudaGetLastError() == cudaSuccess;
 }
 

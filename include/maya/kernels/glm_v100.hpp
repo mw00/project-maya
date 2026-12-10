@@ -49,4 +49,33 @@ bool mv_q6_k(const glmf::MvJob* jobs, int n, const int* skip, void* stream);
 bool mvc_q6_k(const glmf::MvJob* jobs, int n, int nc, const int* skip, void* stream);
 bool kda_prep(const glmf::KdaPrepArgs& a, void* stream);
 
+/// Volta sm_70 direct GPU-to-GPU P2P all-reduce descriptors and launchers (deterministic rank order 0..n-1).
+struct TpArDesc {
+    float* peer_recv[8] = {};      // per rank p: [4 slots][n ranks][stride] floats on GPU p
+    unsigned* peer_flag[8] = {};   // per rank p: [4 slots][n ranks][16] unsigned on GPU p (64B stride)
+    unsigned* d_seq = nullptr;     // local device sequence counter (graph-capturable: no changing host args)
+    int rank = 0;
+    int n = 0;
+    int n_elem = 0;                // must be multiple of 4
+    int stride = 0;                // floats per rank slot (multiple of 4)
+};
+
+struct TpArRowsDesc {
+    void* peer_rs[8] = {};         // per rank p: [2 slots][n ranks][slice_cap * E] (uint16_t bf16 or float)
+    void* peer_ag[8] = {};         // per rank p: [2 slots][n ranks][slice_cap * E] (uint16_t bf16 or float)
+    void* local_src = nullptr;     // local GPU pack buffer [4096 * E] uint16_t (for BF16 DMA RS)
+    unsigned* peer_flag[8] = {};   // per rank p: [4 slots][n ranks][16] unsigned on GPU p
+    unsigned* d_seq = nullptr;     // local device call counter (incremented per barrier)
+    int peer_dev[8] = {};          // CUDA device id per rank (for cudaMemcpyPeerAsync ring DMA)
+    int rank = 0;
+    int n = 0;
+    int E = 0;                     // row width (multiple of 8)
+    int slice_cap = 0;             // max rows per rank slice
+    int slot = 0;                  // double-buffer slot (0 or 1, host-tracked in lockstep across ranks)
+    bool use_f32 = false;          // false: BF16 2-stage RS+AG (default, 2x PCIe speed, full F32 range); true: F32
+};
+
+bool tp_ar_f32(const TpArDesc& d, float* buf, void* stream);
+bool tp_ar_rows(const TpArRowsDesc& d, float* buf, int T, void* stream);
+
 }  // namespace maya::kernels::glm_v100

@@ -27,5 +27,7 @@ bool pack_heads_f16(const float*, uint16_t*, int, int, int, void*) { return fals
 bool mv_q6_k(const glmf::MvJob*, int, const int*, void*) { return false; }
 bool mvc_q6_k(const glmf::MvJob*, int, int, const int*, void*) { return false; }
 bool kda_prep(const glmf::KdaPrepArgs&, void*) { return false; }
+bool tp_ar_f32(const TpArDesc&, float*, void*) { return false; }
+bool tp_ar_rows(const TpArRowsDesc&, float*, int, void*) { return false; }
 
 }  // namespace maya::kernels::glm_v100
