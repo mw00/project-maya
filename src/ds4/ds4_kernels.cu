@@ -1598,7 +1598,7 @@ __global__ void __launch_bounds__(kThreads) index_score_kernel(const float* __re
     o[i] = s;
 }
 
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
 template <int HD>
 __global__ void __launch_bounds__(kThreads) index_score_sdot4_kernel(
     const float* __restrict__ q, const float* __restrict__ w, const uint8_t* __restrict__ kc, int heads, int n,
@@ -4924,7 +4924,7 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
         }
     }
     const dim3 grid(cdiv(n, kThreads), T);
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
     if (kfmt == kKvFp4p && hd == 128 && heads > 0 && heads <= 32) {
         static const bool sdot4_env = [] {
             const char* e = std::getenv("DS4_INDEX_SDOT4");
