@@ -150,6 +150,18 @@ class q4_dev_ops {
     virtual void embed(const q4_launch & l, const q4a_head & a)        = 0;  // 4.13: token rows, hc copies
     virtual void mtp_in(const q4_launch & l, const q4a_head & a)       = 0;  // 4.11
     virtual void draft_pick(const q4_launch & l, const q4a_head & a)   = 0;  // 4.11
+    // Optional HIP multi-GPU fast path: exact IEEE FP32 argmax + finite check over `n_rows` logit rows (`n_vocab`
+    // floats each), writing int32 token IDs (-1 if any float in that row is NaN or +/-inf) to `out_dev`.
+    virtual bool argmax_rows(const q4_launch & l, const float * logits, int32_t n_rows, int32_t n_vocab,
+                             void * scratch, int32_t * out_dev) {
+        (void) l;
+        (void) logits;
+        (void) n_rows;
+        (void) n_vocab;
+        (void) scratch;
+        (void) out_dev;
+        return false;
+    }
     virtual void decode_rows(const q4_launch & l, const q4a_mm & a)    = 0;  // 4.1 (tests): whole rows of a.w into a.y
     virtual void selftest(const q4_launch & l, const q4a_selftest & a) = 0;  // G0 (tests): gpu/q4k_selftest.h
 };

@@ -665,5 +665,9 @@ void q4s_head_check(sycl::queue & q);  // at context creation (rule R4)
 void q4g_embed(q4g_stream_t s, const q4a_head & a);
 void q4g_mtp_in(q4g_stream_t s, const q4a_head & a);
 void q4g_draft_pick(q4g_stream_t s, const q4a_head & a);
+#    if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+void q4g_hip_argmax_rows(q4g_stream_t s, const float * logits, int32_t n_rows, int32_t n_vocab, void * scratch,
+                         int32_t * out_dev);
+#    endif
 void q4g_head_check();  // at context creation (rule R4)
 #endif

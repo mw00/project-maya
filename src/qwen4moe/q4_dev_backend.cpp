@@ -694,9 +694,10 @@ class dev_backend final : public q4::backend {
         info_.experts_total = (uint64_t) hp.n_layer * hp.n_expert;
         info_.experts_vram  = n_tier[0];
         info_.experts_ram   = n_tier[1];
-        info_.embd_input    = true;
-        info_.mtp           = mtp_;
-        info_.verify_window = win_cap_;
+        info_.embd_input         = true;
+        info_.mtp                = mtp_;
+        info_.verify_window      = win_cap_;
+        info_.fast_greedy_argmax = (n_dev_ > 1 && di0.backend == "hip" && !opt.repeatable && argmax_scratch_ != nullptr);
         if (mtp_ && n_dev_ == 1) {
             info_.description += ", MTP block";
         }
@@ -1124,13 +1125,20 @@ class dev_backend final : public q4::backend {
         if (!taps_.empty()) {
             taps_[(size_t) seq].assign(tap_ids_.size(), std::vector<float>());
         }
-        const int64_t      V   = info_.n_vocab;
-        const bool         all = opt.logits == q4::logits_mode::all;
-        int64_t            cap = std::min<int64_t>(Tc_, opt.chunk > 0 ? opt.chunk : Tc_);
-        std::vector<float> rows;
+        const int64_t        V           = info_.n_vocab;
+        const bool           all         = opt.logits == q4::logits_mode::all;
+        const bool           want_argmax = opt.argmax_out != nullptr && opt.logits_out == nullptr &&
+                                           info_.fast_greedy_argmax && opt.logits != q4::logits_mode::none;
+        int64_t              cap         = std::min<int64_t>(Tc_, opt.chunk > 0 ? opt.chunk : Tc_);
+        std::vector<float>   rows;
+        std::vector<int32_t> argmax_rows;
         if (all) {
             cap = std::min<int64_t>(cap, out_cap_);
-            rows.resize((size_t) (in.n * V));
+            if (want_argmax) {
+                argmax_rows.resize((size_t) in.n, -1);
+            } else {
+                rows.resize((size_t) (in.n * V));
+            }
         }
 
         // Decide whether to use multi-GPU pipelined micro-batching for this append.
@@ -1138,8 +1146,8 @@ class dev_backend final : public q4::backend {
         // on for short steps is no reason to read a prompt one card at a time: pipe_step_prep switches it off there)
         const bool any_host_sel = parts_[0].f.host_sel;
         const bool can_pipe = n_dev_ > 1 && pipe_mb_env_ != 0 && pipe_slots_ >= 2 && hop_cap_ > 0 && !all &&
-                              !opt.verify_window && !any_host_sel && !(ablate_on && q4::ablate_capture_on()) &&
-                              tap_ids_.empty();
+                              !want_argmax && !opt.verify_window && !any_host_sel &&
+                              !(ablate_on && q4::ablate_capture_on()) && tap_ids_.empty();
         int64_t pipe_mb = 0;
         if (can_pipe) {
             if (opt.chunk > 0) {
@@ -1296,13 +1304,25 @@ class dev_backend final : public q4::backend {
                 run_step(st);
                 parts_[0].f.before_ple = nullptr;
                 if (n_out > 0) {
-                    float * dst = all ? rows.data() + done * V : (rows.resize((size_t) V), rows.data());
-                    ops_->copy(parts_[(size_t) head_dev_].L, dst, parts_[(size_t) head_dev_].f.logits,
-                               (size_t) (n_out * V) * sizeof(float));
-                    // On HIP, copying into pageable std::vector memory synchronously drains head_dev_.L,
-                    // which has already waited on every upstream device via copy_peer.
-                    if (n_dev_ > 1 && parts_[0].di.backend == "hip" && tap_ids_.empty() && !swap_on_) {
-                        hip_head_synced = true;
+                    if (want_argmax) {
+                        int32_t * dst = all ? (argmax_rows.data() + done)
+                                            : (argmax_rows.resize(1, -1), argmax_rows.data());
+                        const dev_part & hp_dev = parts_[(size_t) head_dev_];
+                        ops_->argmax_rows(hp_dev.L, hp_dev.f.logits, n_out, (int32_t) V, argmax_scratch_,
+                                          argmax_out_dev_);
+                        ops_->copy(hp_dev.L, dst, argmax_out_dev_, (size_t) n_out * sizeof(int32_t));
+                        if (tap_ids_.empty() && !swap_on_) {
+                            hip_head_synced = true;
+                        }
+                    } else {
+                        float * dst = all ? rows.data() + done * V : (rows.resize((size_t) V), rows.data());
+                        ops_->copy(parts_[(size_t) head_dev_].L, dst, parts_[(size_t) head_dev_].f.logits,
+                                   (size_t) (n_out * V) * sizeof(float));
+                        // On HIP, copying into pageable std::vector memory synchronously drains head_dev_.L,
+                        // which has already waited on every upstream device via copy_peer.
+                        if (n_dev_ > 1 && parts_[0].di.backend == "hip" && tap_ids_.empty() && !swap_on_) {
+                            hip_head_synced = true;
+                        }
                     }
                 }
                 for (size_t k = 0; k < tap_ids_.size(); ++k) {
@@ -1324,13 +1344,13 @@ class dev_backend final : public q4::backend {
                 res.n_done = done;
                 if (n_dev_ > 1 && done < in.n) {
                     // Non-pipelined multi-GPU steps reuse rec_slots[0] and B_RES across chunks.
-                    if (n_dev_ > 1 && parts_[0].di.backend == "hip" && tap_ids_.empty() && !swap_on_) {
-                if (!hip_head_synced) {
-                    ops_->sync(parts_[(size_t) head_dev_].L);
-                }
-            } else {
-                sync_all();
-            }
+                    if (parts_[0].di.backend == "hip" && tap_ids_.empty() && !swap_on_) {
+                        if (!hip_head_synced) {
+                            ops_->sync(parts_[(size_t) head_dev_].L);
+                        }
+                    } else {
+                        sync_all();
+                    }
                 }
                 if (snap_i < opt.snap_at.size() && len0 + done == opt.snap_at[snap_i]) {
                     res.snaps.push_back(rp_take(seq));
@@ -1359,6 +1379,9 @@ class dev_backend final : public q4::backend {
             win_seq_  = seq;
             win_len0_ = len0;
             win_len1_ = len0 + in.n;
+        }
+        if (res.n_done == in.n && opt.argmax_out != nullptr && want_argmax) {
+            *opt.argmax_out = std::move(argmax_rows);
         }
         if (res.n_done == in.n && opt.logits_out != nullptr) {
             if (opt.logits == q4::logits_mode::none) {
@@ -2946,6 +2969,12 @@ class dev_backend final : public q4::backend {
             pt.f.dev_f32 = static_cast<float *>(take(pt, b_f32, "the step's routing weights"));
             if (pt.has_head) {
                 pt.f.logits = static_cast<float *>(take(pt, b_logit, "the logits rows"));
+                if (n_dev_ > 1 && pt.di.backend == "hip" && !opt_.repeatable) {
+                    argmax_scratch_ =
+                        take(pt, (uint64_t) out_cap_ * 64ull * 16ull, "the multi-GPU greedy argmax scratch");
+                    argmax_out_dev_ = static_cast<int32_t *>(
+                        take(pt, (uint64_t) out_cap_ * sizeof(int32_t), "the multi-GPU greedy argmax output"));
+                }
             }
             const std::vector<uint64_t> b_bufs =
                 q4_dev_forward_bufs(m_, Tc_, opt_.n_ctx, pt.has_mtp, pt.has_ple, pt.f.attn_slots_max);
@@ -3094,6 +3123,8 @@ class dev_backend final : public q4::backend {
         plan_             = q4w_plan();
         draft_buf_        = nullptr;
         mtp_pool_save_    = nullptr;
+        argmax_scratch_   = nullptr;
+        argmax_out_dev_   = nullptr;
         total_slot_bytes_ = 0;
     }
 
@@ -4899,8 +4930,10 @@ class dev_backend final : public q4::backend {
     std::vector<dev_part>            parts_;
     uint64_t                         total_slot_bytes_ = 0;
     std::map<uint64_t, int>          mtp_graphs_;
-    uint8_t *                        draft_buf_     = nullptr;
-    uint8_t *                        mtp_pool_save_ = nullptr;
+    uint8_t *                        draft_buf_      = nullptr;
+    uint8_t *                        mtp_pool_save_  = nullptr;
+    void *                           argmax_scratch_ = nullptr;
+    int32_t *                        argmax_out_dev_ = nullptr;
     q4w_plan                         plan_;
     std::unique_ptr<q4_expert_tiers> tiers_;
     std::unique_ptr<q4_kv_pages>     pages_;
