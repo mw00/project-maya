@@ -496,6 +496,413 @@ rq_down_kernel(const uint8_t* const* __restrict__ blob, const int* __restrict__ 
     }
 }
 
+// ---- Fast RDNA3 sudot4 + persistent LDS IQ1_S / IQ2_XXS expert path (IK2_RDNA_IQ_FAST) ----
+// Pre-quantizes active token/hidden rows to per-32 int8 (Qx32) once per launch, loads the 16 KB IQ1_S / 2 KB IQ2_XXS
+// int8 grid table into LDS once per workgroup (6 * n_wgp persistent workgroups), and uses __builtin_amdgcn_sudot4
+// (8 instructions per 32-weight sub-block). NM=1, 2, 4 execute the exact same dot order so off == on bit-for-bit.
+// Off in unit tests and exact/repeatable mode; enabled via experts_rdna_iq_fast_set(1) + experts_rdna_iq_fast_init().
+struct RqQx32 {
+    uint4 q0, q1;
+    float sc, xsum, pad0, pad1;
+};
+
+__device__ __forceinline__ int32_t rq_sdot4(uint32_t a, uint32_t b, int32_t c) {
+#if defined(MAYA_RDNA_WMMA) && !defined(MAYA_HIP_WAVE64)
+    return __builtin_amdgcn_sudot4(true, (int) a, true, (int) b, c, false);
+#else
+    int32_t s = c;
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+        s += (int32_t) (int8_t) (a >> (8 * i)) * (int32_t) (int8_t) (b >> (8 * i));
+    return s;
+#endif
+}
+
+__device__ __forceinline__ RqQx32 rq_pack_f32_32(const float* xp) {
+    float4 fv[8];
+    float am = 0.0f, s = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        __builtin_memcpy(&fv[k], xp + 4 * k, 16);
+        s += (fv[k].x + fv[k].y) + (fv[k].z + fv[k].w);
+        am = fmaxf(am, fmaxf(fmaxf(fabsf(fv[k].x), fabsf(fv[k].y)), fmaxf(fabsf(fv[k].z), fabsf(fv[k].w))));
+    }
+    const float sc = am * (1.0f / 127.0f);
+    const float inv = sc > 0.0f ? (127.0f / am) : 0.0f;
+    uint32_t q[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int i0 = __float2int_rn(fv[k].x * inv) & 0xFF;
+        const int i1 = __float2int_rn(fv[k].y * inv) & 0xFF;
+        const int i2 = __float2int_rn(fv[k].z * inv) & 0xFF;
+        const int i3 = __float2int_rn(fv[k].w * inv) & 0xFF;
+        q[k] = (uint32_t) (i0 | (i1 << 8) | (i2 << 16) | (i3 << 24));
+    }
+    RqQx32 out;
+    out.q0 = make_uint4(q[0], q[1], q[2], q[3]);
+    out.q1 = make_uint4(q[4], q[5], q[6], q[7]);
+    out.sc = sc, out.xsum = s, out.pad0 = 0.0f, out.pad1 = 0.0f;
+    return out;
+}
+
+__device__ __forceinline__ RqQx32 rq_pack_f16_32(const uint16_t* xp) {
+    float4 fv[8];
+    float am = 0.0f, s = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        uint4 u;
+        __builtin_memcpy(&u, xp + 8 * k, 16);
+        const float2 a = u32_to_f2(u.x), b = u32_to_f2(u.y), c = u32_to_f2(u.z), d = u32_to_f2(u.w);
+        fv[2 * k] = make_float4(a.x, a.y, b.x, b.y);
+        fv[2 * k + 1] = make_float4(c.x, c.y, d.x, d.y);
+        s += ((a.x + a.y) + (b.x + b.y)) + ((c.x + c.y) + (d.x + d.y));
+        am = fmaxf(am, fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(b.x), fabsf(b.y))));
+        am = fmaxf(am, fmaxf(fmaxf(fabsf(c.x), fabsf(c.y)), fmaxf(fabsf(d.x), fabsf(d.y))));
+    }
+    const float sc = am * (1.0f / 127.0f);
+    const float inv = sc > 0.0f ? (127.0f / am) : 0.0f;
+    uint32_t q[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int i0 = __float2int_rn(fv[k].x * inv) & 0xFF;
+        const int i1 = __float2int_rn(fv[k].y * inv) & 0xFF;
+        const int i2 = __float2int_rn(fv[k].z * inv) & 0xFF;
+        const int i3 = __float2int_rn(fv[k].w * inv) & 0xFF;
+        q[k] = (uint32_t) (i0 | (i1 << 8) | (i2 << 16) | (i3 << 24));
+    }
+    RqQx32 out;
+    out.q0 = make_uint4(q[0], q[1], q[2], q[3]);
+    out.q1 = make_uint4(q[4], q[5], q[6], q[7]);
+    out.sc = sc, out.xsum = s, out.pad0 = 0.0f, out.pad1 = 0.0f;
+    return out;
+}
+
+__global__ void rq_quant_f32_picks_kernel(const uint8_t* const* __restrict__ blob, const int* __restrict__ tok_g,
+                                          int G, const float* __restrict__ x, int C, RqQx32* __restrict__ Q) {
+    const int grp = blockIdx.y;
+    if (grp >= G || (uintptr_t) blob[grp] <= 1u) return;
+    const int nsub = C >> 5;
+    const int sb = blockIdx.x * 32 + threadIdx.x;
+    if (sb >= nsub) return;
+    const int tk = tok_g[grp];
+    Q[(size_t) grp * nsub + sb] = rq_pack_f32_32(x + (size_t) tk * C + (size_t) sb * 32);
+}
+
+__global__ void rq_quant_f32_win_kernel(const uint8_t* const* __restrict__ blob, const int* __restrict__ n_g,
+                                        const int* __restrict__ tok_g, int G, const float* __restrict__ x, int C,
+                                        RqQx32* __restrict__ Q) {
+    const int t = blockIdx.y;
+    const int nsub = C >> 5;
+    const int sb = blockIdx.x * 32 + threadIdx.x;
+    if (sb >= nsub) return;
+    bool used = false;
+    for (int g = 0; g < G; ++g) {
+        if ((uintptr_t) blob[g] <= 1u) continue;
+        const int ng = n_g[g];
+        for (int m = 0; m < ng; ++m)
+            if (tok_g[g * kGroupMax + m] == t) {
+                used = true;
+                break;
+            }
+        if (used) break;
+    }
+    if (!used) return;
+    Q[(size_t) t * nsub + sb] = rq_pack_f32_32(x + (size_t) t * C + (size_t) sb * 32);
+}
+
+__global__ void rq_quant_f16_picks_kernel(const uint8_t* const* __restrict__ blob, int G, const uint16_t* __restrict__ h,
+                                          int F, RqQx32* __restrict__ Q) {
+    const int grp = blockIdx.y;
+    if (grp >= G || (uintptr_t) blob[grp] <= 1u) return;
+    const int nsub = F >> 5;
+    const int sb = blockIdx.x * 32 + threadIdx.x;
+    if (sb >= nsub) return;
+    Q[(size_t) grp * nsub + sb] = rq_pack_f16_32(h + (size_t) grp * F + (size_t) sb * 32);
+}
+
+__global__ void rq_quant_f16_win_kernel(const uint8_t* const* __restrict__ blob, const int* __restrict__ n_g,
+                                        const int* __restrict__ row_g, int G, const uint16_t* __restrict__ h, int F,
+                                        RqQx32* __restrict__ Q) {
+    const int grp = blockIdx.y;
+    if (grp >= G || (uintptr_t) blob[grp] <= 1u) return;
+    const int ng = n_g[grp];
+    const int nsub = F >> 5;
+    const int sb = blockIdx.x * 32 + threadIdx.x;
+    if (sb >= nsub) return;
+    for (int m = 0; m < ng; ++m) {
+        const int slot = row_g[grp * kGroupMax + m];
+        Q[(size_t) slot * nsub + sb] = rq_pack_f16_32(h + (size_t) slot * F + (size_t) sb * 32);
+    }
+}
+
+template <int TY, int NM>
+__device__ __forceinline__ void rq_fast_sub(const RqRaw& r, const uint2* Gs1, const uint2* Gs2, const RqQx32 (&qx)[NM],
+                                            float* acc) {
+    if constexpr (TY == kIQ1_S) {
+        const uint2 g0 = Gs1[((r.a >> 0) & 0xFFu) | (((r.b >> 0) & 7u) << 8)];
+        const uint2 g1 = Gs1[((r.a >> 8) & 0xFFu) | (((r.b >> 3) & 7u) << 8)];
+        const uint2 g2 = Gs1[((r.a >> 16) & 0xFFu) | (((r.b >> 6) & 7u) << 8)];
+        const uint2 g3 = Gs1[((r.a >> 24) & 0xFFu) | (((r.b >> 9) & 7u) << 8)];
+        const float dl = h2f((uint16_t) r.c) * (float) (2 * (int) ((r.b >> 12) & 7u) + 1);
+        const float delta = (r.b & 0x8000u) ? -IQ1S_DELTA : IQ1S_DELTA;
+#pragma unroll
+        for (int m = 0; m < NM; ++m) {
+            int32_t isum = 0;
+            isum = rq_sdot4(g0.x, qx[m].q0.x, isum);
+            isum = rq_sdot4(g0.y, qx[m].q0.y, isum);
+            isum = rq_sdot4(g1.x, qx[m].q0.z, isum);
+            isum = rq_sdot4(g1.y, qx[m].q0.w, isum);
+            isum = rq_sdot4(g2.x, qx[m].q1.x, isum);
+            isum = rq_sdot4(g2.y, qx[m].q1.y, isum);
+            isum = rq_sdot4(g3.x, qx[m].q1.z, isum);
+            isum = rq_sdot4(g3.y, qx[m].q1.w, isum);
+            const float dot = fmaf(qx[m].sc, (float) isum, delta * qx[m].xsum);
+            acc[m] = fmaf(dl, dot, acc[m]);
+        }
+    } else {
+        const float sc = h2f((uint16_t) r.c) * (0.5f + (float) (r.b >> 28)) * 0.25f;
+        uint32_t sw[8];
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint2 g = Gs2[(r.a >> (8 * l)) & 0xFFu];
+            const uint32_t s7 = (r.b >> (7 * l)) & 127u;
+            const uint32_t sg = s7 | ((uint32_t) (__builtin_popcount(s7) & 1) << 7);
+            sw[2 * l + 0] = rq_sgn4(g.x, sg);
+            sw[2 * l + 1] = rq_sgn4(g.y, sg >> 4);
+        }
+#pragma unroll
+        for (int m = 0; m < NM; ++m) {
+            int32_t isum = 0;
+            isum = rq_sdot4(sw[0], qx[m].q0.x, isum);
+            isum = rq_sdot4(sw[1], qx[m].q0.y, isum);
+            isum = rq_sdot4(sw[2], qx[m].q0.z, isum);
+            isum = rq_sdot4(sw[3], qx[m].q0.w, isum);
+            isum = rq_sdot4(sw[4], qx[m].q1.x, isum);
+            isum = rq_sdot4(sw[5], qx[m].q1.y, isum);
+            isum = rq_sdot4(sw[6], qx[m].q1.z, isum);
+            isum = rq_sdot4(sw[7], qx[m].q1.w, isum);
+            acc[m] = fmaf(sc * qx[m].sc, (float) isum, acc[m]);
+        }
+    }
+}
+
+struct RqFastGu {
+    int qidx;
+    float sg, su;
+    uint16_t* h;
+};
+
+template <int TYG, int TYU, int NM>
+__device__ __forceinline__ void rq_fast_gu_pass(const uint8_t* wg, const uint8_t* wu, size_t rbg, size_t rbu, int r0,
+                                                int C, int F, const RqQx32* Q, const uint2* Gs1, const uint2* Gs2,
+                                                const RqFastGu* mem, int live, float gcap, float ucap) {
+    constexpr int R = 2;
+    const int lane = threadIdx.x & 31;
+    const int nsub = C >> 5;
+    float acc[2][R][NM];
+#pragma unroll
+    for (int q = 0; q < 2; ++q)
+#pragma unroll
+        for (int j = 0; j < R; ++j)
+#pragma unroll
+            for (int m = 0; m < NM; ++m) acc[q][j][m] = 0.0f;
+
+    for (int sb0 = 0; sb0 < nsub; sb0 += 32) {
+        const int sb = sb0 + lane;
+        if (sb < nsub) {
+            RqQx32 qx[NM];
+#pragma unroll
+            for (int m = 0; m < NM; ++m) qx[m] = Q[(size_t) mem[m].qidx * nsub + sb];
+            RqRaw rg[R], ru[R];
+#pragma unroll
+            for (int j = 0; j < R; ++j) {
+                const int r = min(r0 + j, F - 1);
+                rg[j] = rq_load<TYG>(wg + (size_t) r * rbg, sb);
+                ru[j] = rq_load<TYU>(wu + (size_t) r * rbu, sb);
+            }
+#pragma unroll
+            for (int j = 0; j < R; ++j) {
+                rq_fast_sub<TYG, NM>(rg[j], Gs1, Gs2, qx, acc[0][j]);
+                rq_fast_sub<TYU, NM>(ru[j], Gs1, Gs2, qx, acc[1][j]);
+            }
+        }
+    }
+    float vg = 0.0f, vu = 0.0f, sgl = 1.0f, sul = 1.0f;
+    uint16_t* hp = mem[0].h;
+    bool wr = false;
+#pragma unroll
+    for (int j = 0; j < R; ++j)
+#pragma unroll
+        for (int m = 0; m < NM; ++m) {
+            const float tg = rq_wsum(acc[0][j][m]), tu = rq_wsum(acc[1][j][m]);
+            if (lane == j * NM + m) {
+                vg = tg, vu = tu, sgl = mem[m].sg, sul = mem[m].su;
+                hp = mem[m].h + (r0 + j), wr = r0 + j < F && m < live;
+            }
+        }
+    if (wr) {
+        const float g = vg * sgl, u = vu * sul;
+        *hp = f2h(gcap * tanhf(g / gcap) * (1.0f / (1.0f + expf(-g))) * ucap * tanhf(u / ucap));
+    }
+}
+
+template <int TYG, int TYU>
+__global__ void __launch_bounds__(128)
+rq_fast_gu_kernel(const uint8_t* const* __restrict__ blob, const int* __restrict__ n_g, const int* __restrict__ tok_g,
+                  const int* __restrict__ row_g, const int* __restrict__ orow, int G, size_t eb0,
+                  const RqQx32* __restrict__ Q, const uint2* __restrict__ i8lut1, const uint2* __restrict__ i8lut2,
+                  int C, int F, size_t rbg, size_t rbu, const float* __restrict__ sg, const float* __restrict__ su,
+                  float gcap, float ucap, uint16_t* __restrict__ h, int h_ld) {
+    constexpr bool has1 = (TYG == kIQ1_S || TYU == kIQ1_S);
+    constexpr bool has2 = (TYG == kIQ2_XXS || TYU == kIQ2_XXS);
+    __shared__ uint2 Gs1[has1 ? 2048 : 1];
+    __shared__ uint2 Gs2[has2 ? 256 : 1];
+    const int tid = threadIdx.x;
+    if constexpr (has1)
+        for (int i = tid; i < 2048; i += 128) Gs1[i] = __ldg(i8lut1 + i);
+    if constexpr (has2)
+        for (int i = tid; i < 256; i += 128) Gs2[i] = __ldg(i8lut2 + i);
+    __syncthreads();
+
+    constexpr int R = 2;
+    const int warp = tid >> 5;
+    const int tiles_per_exp = (F + R - 1) / R;
+    const int total_tiles = G * tiles_per_exp;
+    const int w_stride = gridDim.x * 4;
+
+    for (int t = blockIdx.x * 4 + warp; t < total_tiles; t += w_stride) {
+        const int grp = t / tiles_per_exp;
+        const int n = n_g ? n_g[grp] : 1;
+        const uint8_t* bl = blob[grp];
+        if (n <= 0 || (uintptr_t) bl <= 1u) continue;
+        const int r0 = (t - grp * tiles_per_exp) * R;
+        auto member = [&](int m) {
+            RqFastGu g;
+            const int slot = n_g ? row_g[grp * kGroupMax + m] : grp;
+            g.qidx = n_g ? tok_g[grp * kGroupMax + m] : grp;
+            g.sg = sg ? sg[slot] : 1.0f, g.su = su ? su[slot] : 1.0f;
+            g.h = h + (size_t) (n_g ? slot : (orow ? orow[grp] : grp)) * h_ld;
+            return g;
+        };
+        for (int m = 0; m < n;) {
+            const int left = n - m;
+            if (left >= 3) {
+                const RqFastGu mem[4] = {member(m), member(m + 1), member(m + 2), member(min(m + 3, n - 1))};
+                rq_fast_gu_pass<TYG, TYU, 4>(bl, bl + eb0, rbg, rbu, r0, C, F, Q, Gs1, Gs2, mem, min(left, 4), gcap, ucap);
+                m += 4;
+            } else if (left >= 2) {
+                const RqFastGu mem[2] = {member(m), member(m + 1)};
+                rq_fast_gu_pass<TYG, TYU, 2>(bl, bl + eb0, rbg, rbu, r0, C, F, Q, Gs1, Gs2, mem, 2, gcap, ucap);
+                m += 2;
+            } else {
+                const RqFastGu mem[1] = {member(m)};
+                rq_fast_gu_pass<TYG, TYU, 1>(bl, bl + eb0, rbg, rbu, r0, C, F, Q, Gs1, Gs2, mem, 1, gcap, ucap);
+                m += 1;
+            }
+        }
+    }
+}
+
+struct RqFastDn {
+    int qidx;
+    float* y;
+};
+
+template <int TY, int NM>
+__device__ __forceinline__ void rq_fast_down_pass(const uint8_t* w, size_t rbd, int r0, int C, int F,
+                                                  const RqQx32* Q, const uint2* Gs1, const uint2* Gs2,
+                                                  const RqFastDn* mem, int live) {
+    constexpr int R = 4;
+    const int lane = threadIdx.x & 31;
+    const int nsub = F >> 5;
+    float acc[R][NM];
+#pragma unroll
+    for (int j = 0; j < R; ++j)
+#pragma unroll
+        for (int m = 0; m < NM; ++m) acc[j][m] = 0.0f;
+
+    for (int sb0 = 0; sb0 < nsub; sb0 += 32) {
+        const int sb = sb0 + lane;
+        if (sb < nsub) {
+            RqQx32 qx[NM];
+#pragma unroll
+            for (int m = 0; m < NM; ++m) qx[m] = Q[(size_t) mem[m].qidx * nsub + sb];
+            RqRaw raw[R];
+#pragma unroll
+            for (int j = 0; j < R; ++j) raw[j] = rq_load<TY>(w + (size_t) min(r0 + j, C - 1) * rbd, sb);
+#pragma unroll
+            for (int j = 0; j < R; ++j) rq_fast_sub<TY, NM>(raw[j], Gs1, Gs2, qx, acc[j]);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < R; ++j)
+#pragma unroll
+        for (int m = 0; m < NM; ++m) {
+            const float v = rq_wsum(acc[j][m]);
+            if (lane == 0 && r0 + j < C && m < live) mem[m].y[r0 + j] = v;
+        }
+}
+
+template <int TY>
+__global__ void __launch_bounds__(128)
+rq_fast_down_kernel(const uint8_t* const* __restrict__ blob, const int* __restrict__ n_g, const int* __restrict__ row_g,
+                    int G, size_t off_down, const RqQx32* __restrict__ Q, const uint2* __restrict__ i8lut1,
+                    const uint2* __restrict__ i8lut2, int C, int F, size_t rb, float* __restrict__ y) {
+    constexpr bool has1 = (TY == kIQ1_S);
+    __shared__ uint2 Gs1[has1 ? 2048 : 1];
+    __shared__ uint2 Gs2[!has1 ? 256 : 1];
+    const int tid = threadIdx.x;
+    if constexpr (has1)
+        for (int i = tid; i < 2048; i += 128) Gs1[i] = __ldg(i8lut1 + i);
+    else
+        for (int i = tid; i < 256; i += 128) Gs2[i] = __ldg(i8lut2 + i);
+    __syncthreads();
+
+    constexpr int R = 4;
+    const int warp = tid >> 5;
+    const int tiles_per_exp = (C + R - 1) / R;
+    const int total_tiles = G * tiles_per_exp;
+    const int w_stride = gridDim.x * 4;
+
+    for (int t = blockIdx.x * 4 + warp; t < total_tiles; t += w_stride) {
+        const int grp = t / tiles_per_exp;
+        const int n = n_g ? n_g[grp] : 1;
+        const uint8_t* bl = blob[grp];
+        if (n <= 0 || (uintptr_t) bl <= 1u) continue;
+        const uint8_t* w = bl + off_down;
+        const int r0 = (t - grp * tiles_per_exp) * R;
+        auto member = [&](int m) {
+            RqFastDn d;
+            const int slot = n_g ? row_g[grp * kGroupMax + m] : grp;
+            d.qidx = slot;
+            d.y = y + (size_t) slot * C;
+            return d;
+        };
+        for (int m = 0; m < n;) {
+            const int left = n - m;
+            if (left >= 3) {
+                const RqFastDn mem[4] = {member(m), member(m + 1), member(m + 2), member(min(m + 3, n - 1))};
+                rq_fast_down_pass<TY, 4>(w, rb, r0, C, F, Q, Gs1, Gs2, mem, min(left, 4));
+                m += 4;
+            } else if (left >= 2) {
+                const RqFastDn mem[2] = {member(m), member(m + 1)};
+                rq_fast_down_pass<TY, 2>(w, rb, r0, C, F, Q, Gs1, Gs2, mem, 2);
+                m += 2;
+            } else {
+                const RqFastDn mem[1] = {member(m)};
+                rq_fast_down_pass<TY, 1>(w, rb, r0, C, F, Q, Gs1, Gs2, mem, 1);
+                m += 1;
+            }
+        }
+    }
+}
+
+int g_rq_fast = 0;
+uint2* g_rq_iq1s_lut[16] = {};
+uint2* g_rq_iq2xxs_lut[16] = {};
+RqQx32* g_rq_qx[16] = {};
+int g_rq_wgp[16] = {};
+
 int g_rq_on = -1;
 bool rq_on() {
 #if defined(MAYA_HIP_WAVE64)
@@ -517,6 +924,40 @@ bool rq_fits(int ty, int K) {
 }  // namespace
 
 void experts_rdna_iq_set(int on) { g_rq_on = on; }
+void experts_rdna_iq_fast_set(int on) {
+    g_rq_fast = on;
+    const bool pf_off = getenv("IK2_RDNA_PF_FAST") && !atoi(getenv("IK2_RDNA_PF_FAST"));
+    experts_rdna_pf_fast_set(on && !pf_off ? 1 : 0);
+}
+void experts_rdna_iq_fast_init() {
+#if !defined(MAYA_HIP_WAVE64)
+    experts_rdna_pf_fast_init();
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return;
+    if (g_rq_qx[dev]) return;
+    cudaDeviceProp dp{};
+    if (cudaGetDeviceProperties(&dp, dev) != cudaSuccess) return;
+    // RDNA3 / 3.5 / 4 only (gfx11xx / gfx12xx have v_dot4_i32_iu8)
+    if (dp.major < 11) return;
+    uint2 *l1 = nullptr, *l2 = nullptr;
+    RqQx32* qx = nullptr;
+    if (cudaMalloc(&l1, 2048 * sizeof(uint2)) != cudaSuccess ||
+        cudaMalloc(&l2, 256 * sizeof(uint2)) != cudaSuccess ||
+        cudaMalloc(&qx, (size_t) 64 * 256 * sizeof(RqQx32)) != cudaSuccess) {
+        if (l1) cudaFree(l1);
+        if (l2) cudaFree(l2);
+        if (qx) cudaFree(qx);
+        (void) cudaGetLastError();
+        return;
+    }
+    cudaMemcpy(l1, ik2_iq::host::iq1s_grid, 2048 * sizeof(uint2), cudaMemcpyHostToDevice);
+    cudaMemcpy(l2, ik2_iq::host::iq2xxs_grid, 256 * sizeof(uint2), cudaMemcpyHostToDevice);
+    g_rq_iq1s_lut[dev] = l1;
+    g_rq_iq2xxs_lut[dev] = l2;
+    g_rq_qx[dev] = qx;
+    g_rq_wgp[dev] = std::max(1, dp.multiProcessorCount);
+#endif
+}
 
 // the launches: false = not these kernels' (the caller's generic ones run)
 static bool rq_gu(const uint8_t* const* blob, const int* n, const int* tok, const int* row, const int* orow, int G,
@@ -527,6 +968,32 @@ static bool rq_gu(const uint8_t* const* blob, const int* n, const int* tok, cons
 #if !RQ_IQ2GU
     if (ty_gate == kIQ2_XXS || ty_up == kIQ2_XXS) return false;
 #endif
+    if (g_rq_fast && rq_type(ty_gate) && rq_type(ty_up) && G > 0 && G <= 64 && C <= 8192) {
+        int dev = 0;
+        cudaGetDevice(&dev);
+        if (dev >= 0 && dev < 16 && g_rq_qx[dev]) {
+            const int nsub = C >> 5;
+            if (!n) {
+                rq_quant_f32_picks_kernel<<<dim3((unsigned) ((nsub + 31) / 32), (unsigned) G), 32, 0, s>>>(
+                    blob, tok, G, x, C, g_rq_qx[dev]);
+            } else {
+                rq_quant_f32_win_kernel<<<dim3((unsigned) ((nsub + 31) / 32), 8u), 32, 0, s>>>(
+                    blob, n, tok, G, x, C, g_rq_qx[dev]);
+            }
+            const size_t rbg = mv_row_bytes(ty_gate, C), rbu = mv_row_bytes(ty_up, C);
+            const unsigned nblk = (unsigned) (g_rq_wgp[dev] * 6);
+#define IK2_RQF_GU(TG, TU) \
+    rq_fast_gu_kernel<TG, TU><<<nblk, 128, 0, s>>>(blob, n, tok, row, orow, G, eb0, g_rq_qx[dev], g_rq_iq1s_lut[dev], \
+                                                   g_rq_iq2xxs_lut[dev], C, F, rbg, rbu, sg, su, gcap, ucap, h, h_ld)
+            if (ty_gate == kIQ1_S && ty_up == kIQ1_S) IK2_RQF_GU(kIQ1_S, kIQ1_S);
+            else if (ty_gate == kIQ2_XXS && ty_up == kIQ2_XXS) IK2_RQF_GU(kIQ2_XXS, kIQ2_XXS);
+            else if (ty_gate == kIQ1_S) IK2_RQF_GU(kIQ1_S, kIQ2_XXS);
+            else IK2_RQF_GU(kIQ2_XXS, kIQ1_S);
+#undef IK2_RQF_GU
+            check("rq_fast_gu");
+            return true;
+        }
+    }
     const int rw = kRqW * rq_rg(ty_gate);
     const dim3 g((unsigned) ((F + rw - 1) / rw), (unsigned) G);
     const size_t rbg = mv_row_bytes(ty_gate, C), rbu = mv_row_bytes(ty_up, C);
@@ -545,6 +1012,30 @@ static bool rq_gu(const uint8_t* const* blob, const int* n, const int* tok, cons
 static bool rq_down(const uint8_t* const* blob, const int* n, const int* row, int G, int ty_down, size_t off_down,
                     const uint16_t* h, int C, int F, float* y, cudaStream_t s) {
     if (!rq_on() || !rq_fits(ty_down, F)) return false;
+    if (g_rq_fast && rq_type(ty_down) && G > 0 && G <= 64 && F <= 8192) {
+        int dev = 0;
+        cudaGetDevice(&dev);
+        if (dev >= 0 && dev < 16 && g_rq_qx[dev]) {
+            const int nsub = F >> 5;
+            if (!n) {
+                rq_quant_f16_picks_kernel<<<dim3((unsigned) ((nsub + 31) / 32), (unsigned) G), 32, 0, s>>>(
+                    blob, G, h, F, g_rq_qx[dev]);
+            } else {
+                rq_quant_f16_win_kernel<<<dim3((unsigned) ((nsub + 31) / 32), (unsigned) G), 32, 0, s>>>(
+                    blob, n, row, G, h, F, g_rq_qx[dev]);
+            }
+            const size_t rb = mv_row_bytes(ty_down, F);
+            const unsigned nblk = (unsigned) (g_rq_wgp[dev] * 6);
+            if (ty_down == kIQ1_S)
+                rq_fast_down_kernel<kIQ1_S><<<nblk, 128, 0, s>>>(blob, n, row, G, off_down, g_rq_qx[dev],
+                                                                 g_rq_iq1s_lut[dev], g_rq_iq2xxs_lut[dev], C, F, rb, y);
+            else
+                rq_fast_down_kernel<kIQ2_XXS><<<nblk, 128, 0, s>>>(blob, n, row, G, off_down, g_rq_qx[dev],
+                                                                   g_rq_iq1s_lut[dev], g_rq_iq2xxs_lut[dev], C, F, rb, y);
+            check("rq_fast_down");
+            return true;
+        }
+    }
     const int rw = kRqW * rq_rd(ty_down);
     const dim3 g((unsigned) ((C + rw - 1) / rw), (unsigned) G);
     const size_t rb = mv_row_bytes(ty_down, F);

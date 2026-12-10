@@ -10121,8 +10121,186 @@ static bool q6k_cols_fits(int type, int K, const float* x, int T) {
     static const bool q6 = !(getenv("IK2_Q6_COLS") && !atoi(getenv("IK2_Q6_COLS")));
     return q6 && type == kQ6_K && T >= 1 && T <= 8 && K <= 8192 && (K & 255) == 0 && ((uintptr_t) x & 3) == 0;
 }
+#ifdef MAYA_USE_HIP
+// Fast vectorized RDNA3 Q6_K matvec (16 lanes/block, 2 blocks/wave32, direct float4 loads from x, no x-repack).
+// T=1 and T=2..8 use the exact same weight decode and FMA accumulation order so off == on bit-for-bit.
+static int g_q6_rdna = 0;   // (0 in unit tests / exact mode; set to 1 by maya-ik2 in fast mode unless IK2_Q6_RDNA=0)
+void q6k_rdna_set(int on) { g_q6_rdna = on; }
+
+template <int WARPS, int R>
+__global__ void __launch_bounds__(WARPS * 32)
+mv_q6k_rdna_t1_kernel(const uint8_t* __restrict__ W, int N, int K, const float* __restrict__ x, float* __restrict__ y) {
+    const int row0 = (blockIdx.x * WARPS + (threadIdx.x >> 5)) * R;
+    if (row0 >= N) return;
+    const int lane = threadIdx.x & 31;
+    const int blk = lane >> 4;
+    const int n   = (lane >> 3) & 1;
+    const int j4  = lane & 7;
+    const int sh  = (j4 >> 2) * 8;
+    const int nb  = K >> 8;
+    const size_t rb = (size_t) nb * 210;
+
+    float acc[R];
+#pragma unroll
+    for (int i = 0; i < R; ++i) acc[i] = 0.0f;
+
+    for (int bi0 = 0; bi0 < nb; bi0 += 2) {
+        const int bi = bi0 + blk;
+        if (bi < nb) {
+            const float* xp = x + bi * 256 + n * 128 + j4 * 4;
+            const float4 x0 = __ldg((const float4*) (xp + 0));
+            const float4 x1 = __ldg((const float4*) (xp + 32));
+            const float4 x2 = __ldg((const float4*) (xp + 64));
+            const float4 x3 = __ldg((const float4*) (xp + 96));
+#pragma unroll
+            for (int i = 0; i < R; ++i) {
+                const int row = min(row0 + i, N - 1);
+                const uint8_t* b = W + (size_t) row * rb + (size_t) bi * 210;
+                const uint32_t l0 = ld4u(b + n * 64 + j4 * 4);
+                const uint32_t l1 = ld4u(b + n * 64 + 32 + j4 * 4);
+                const uint32_t qh = ld4u(b + 128 + n * 32 + j4 * 4);
+                const uint32_t sc_lo = ld4u(b + 192 + n * 8);
+                const uint32_t sc_hi = ld4u(b + 192 + n * 8 + 4);
+                const float dv = h2f(ld2u(b + 208));
+                const float s0 = dv * (float) (int8_t) ((sc_lo >> (sh + 0)) & 0xFFu);
+                const float s1 = dv * (float) (int8_t) ((sc_lo >> (sh + 16)) & 0xFFu);
+                const float s2 = dv * (float) (int8_t) ((sc_hi >> (sh + 0)) & 0xFFu);
+                const float s3 = dv * (float) (int8_t) ((sc_hi >> (sh + 16)) & 0xFFu);
+                float a = acc[i];
+                a = fmaf(s0 * (float) ((int) (((l0 >> 0) & 0xFu) | (((qh >> 0) & 3u) << 4)) - 32), x0.x, a);
+                a = fmaf(s0 * (float) ((int) (((l0 >> 8) & 0xFu) | (((qh >> 8) & 3u) << 4)) - 32), x0.y, a);
+                a = fmaf(s0 * (float) ((int) (((l0 >> 16) & 0xFu) | (((qh >> 16) & 3u) << 4)) - 32), x0.z, a);
+                a = fmaf(s0 * (float) ((int) (((l0 >> 24) & 0xFu) | (((qh >> 24) & 3u) << 4)) - 32), x0.w, a);
+                a = fmaf(s1 * (float) ((int) (((l1 >> 0) & 0xFu) | (((qh >> 2) & 3u) << 4)) - 32), x1.x, a);
+                a = fmaf(s1 * (float) ((int) (((l1 >> 8) & 0xFu) | (((qh >> 10) & 3u) << 4)) - 32), x1.y, a);
+                a = fmaf(s1 * (float) ((int) (((l1 >> 16) & 0xFu) | (((qh >> 18) & 3u) << 4)) - 32), x1.z, a);
+                a = fmaf(s1 * (float) ((int) (((l1 >> 24) & 0xFu) | (((qh >> 26) & 3u) << 4)) - 32), x1.w, a);
+                a = fmaf(s2 * (float) ((int) (((l0 >> 4) & 0xFu) | (((qh >> 4) & 3u) << 4)) - 32), x2.x, a);
+                a = fmaf(s2 * (float) ((int) (((l0 >> 12) & 0xFu) | (((qh >> 12) & 3u) << 4)) - 32), x2.y, a);
+                a = fmaf(s2 * (float) ((int) (((l0 >> 20) & 0xFu) | (((qh >> 20) & 3u) << 4)) - 32), x2.z, a);
+                a = fmaf(s2 * (float) ((int) (((l0 >> 28) & 0xFu) | (((qh >> 28) & 3u) << 4)) - 32), x2.w, a);
+                a = fmaf(s3 * (float) ((int) (((l1 >> 4) & 0xFu) | (((qh >> 6) & 3u) << 4)) - 32), x3.x, a);
+                a = fmaf(s3 * (float) ((int) (((l1 >> 12) & 0xFu) | (((qh >> 14) & 3u) << 4)) - 32), x3.y, a);
+                a = fmaf(s3 * (float) ((int) (((l1 >> 20) & 0xFu) | (((qh >> 22) & 3u) << 4)) - 32), x3.z, a);
+                a = fmaf(s3 * (float) ((int) (((l1 >> 28) & 0xFu) | (((qh >> 30) & 3u) << 4)) - 32), x3.w, a);
+                acc[i] = a;
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < R; ++i) {
+        float v = acc[i];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if (lane == 0 && row0 + i < N) y[row0 + i] = v;
+    }
+}
+
+template <int WARPS, int R, int TT>
+__global__ void __launch_bounds__(WARPS * 32)
+mv_q6k_rdna_mt_kernel(const uint8_t* __restrict__ W, int N, int K, const float* __restrict__ x, int x_ld, int T,
+                      float* __restrict__ y, int y_ld) {
+    const int row0 = (blockIdx.x * WARPS + (threadIdx.x >> 5)) * R;
+    if (row0 >= N) return;
+    const int lane = threadIdx.x & 31;
+    const int blk = lane >> 4;
+    const int n   = (lane >> 3) & 1;
+    const int j4  = lane & 7;
+    const int sh  = (j4 >> 2) * 8;
+    const int nb  = K >> 8;
+    const size_t rb = (size_t) nb * 210;
+
+    float acc[R][TT];
+#pragma unroll
+    for (int i = 0; i < R; ++i)
+#pragma unroll
+        for (int t = 0; t < TT; ++t) acc[i][t] = 0.0f;
+
+    for (int bi0 = 0; bi0 < nb; bi0 += 2) {
+        const int bi = bi0 + blk;
+        if (bi < nb) {
+            float w[R][16];
+#pragma unroll
+            for (int i = 0; i < R; ++i) {
+                const int row = min(row0 + i, N - 1);
+                const uint8_t* b = W + (size_t) row * rb + (size_t) bi * 210;
+                const uint32_t l0 = ld4u(b + n * 64 + j4 * 4);
+                const uint32_t l1 = ld4u(b + n * 64 + 32 + j4 * 4);
+                const uint32_t qh = ld4u(b + 128 + n * 32 + j4 * 4);
+                const uint32_t sc_lo = ld4u(b + 192 + n * 8);
+                const uint32_t sc_hi = ld4u(b + 192 + n * 8 + 4);
+                const float dv = h2f(ld2u(b + 208));
+                const float s0 = dv * (float) (int8_t) ((sc_lo >> (sh + 0)) & 0xFFu);
+                const float s1 = dv * (float) (int8_t) ((sc_lo >> (sh + 16)) & 0xFFu);
+                const float s2 = dv * (float) (int8_t) ((sc_hi >> (sh + 0)) & 0xFFu);
+                const float s3 = dv * (float) (int8_t) ((sc_hi >> (sh + 16)) & 0xFFu);
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    const int c8 = c * 8;
+                    w[i][0 + c]  = s0 * (float) ((int) (((l0 >> (c8 + 0)) & 0xFu) | (((qh >> (c8 + 0)) & 3u) << 4)) - 32);
+                    w[i][4 + c]  = s1 * (float) ((int) (((l1 >> (c8 + 0)) & 0xFu) | (((qh >> (c8 + 2)) & 3u) << 4)) - 32);
+                    w[i][8 + c]  = s2 * (float) ((int) (((l0 >> (c8 + 4)) & 0xFu) | (((qh >> (c8 + 4)) & 3u) << 4)) - 32);
+                    w[i][12 + c] = s3 * (float) ((int) (((l1 >> (c8 + 4)) & 0xFu) | (((qh >> (c8 + 6)) & 3u) << 4)) - 32);
+                }
+            }
+#pragma unroll
+            for (int t = 0; t < TT; ++t) {
+                if (t >= T) break;
+                const float* xp = x + (size_t) t * x_ld + bi * 256 + n * 128 + j4 * 4;
+                const float4 x0 = __ldg((const float4*) (xp + 0));
+                const float4 x1 = __ldg((const float4*) (xp + 32));
+                const float4 x2 = __ldg((const float4*) (xp + 64));
+                const float4 x3 = __ldg((const float4*) (xp + 96));
+#pragma unroll
+                for (int i = 0; i < R; ++i) {
+                    float a = acc[i][t];
+                    a = fmaf(w[i][0], x0.x, a); a = fmaf(w[i][1], x0.y, a); a = fmaf(w[i][2], x0.z, a); a = fmaf(w[i][3], x0.w, a);
+                    a = fmaf(w[i][4], x1.x, a); a = fmaf(w[i][5], x1.y, a); a = fmaf(w[i][6], x1.z, a); a = fmaf(w[i][7], x1.w, a);
+                    a = fmaf(w[i][8], x2.x, a); a = fmaf(w[i][9], x2.y, a); a = fmaf(w[i][10], x2.z, a); a = fmaf(w[i][11], x2.w, a);
+                    a = fmaf(w[i][12], x3.x, a); a = fmaf(w[i][13], x3.y, a); a = fmaf(w[i][14], x3.z, a); a = fmaf(w[i][15], x3.w, a);
+                    acc[i][t] = a;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < R; ++i)
+#pragma unroll
+        for (int t = 0; t < TT; ++t) {
+            if (t >= T) break;
+            float v = acc[i][t];
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            if (lane == 0 && row0 + i < N) y[(size_t) t * y_ld + row0 + i] = v;
+        }
+}
+#endif
+
 static void q6k_cols(const uint8_t* W, int N, int K, const float* x, int x_ld, int T, float* y, int y_ld,
                      cudaStream_t s) {
+#ifdef MAYA_USE_HIP
+#if !defined(MAYA_HIP_WAVE64)
+    if (g_q6_rdna && ((uintptr_t) x & 15) == 0 && (x_ld & 3) == 0) {
+        if (T == 1) {
+            if (N > 65536) {
+                MAYA_LAUNCH((unsigned) ((N + 3) / 4), 128, s, mv_q6k_rdna_t1_kernel<4, 1>)(W, N, K, x, y);
+            } else {
+                MAYA_LAUNCH((unsigned) ((N + 15) / 16), 128, s, mv_q6k_rdna_t1_kernel<4, 4>)(W, N, K, x, y);
+            }
+            check("mv_q6k_rdna_t1");
+            return;
+        }
+        const unsigned g = (unsigned) ((N + 7) / 8);
+        if (T <= 2) MAYA_LAUNCH(g, 128, s, mv_q6k_rdna_mt_kernel<4, 2, 2>)(W, N, K, x, x_ld, T, y, y_ld);
+        else if (T <= 4) MAYA_LAUNCH(g, 128, s, mv_q6k_rdna_mt_kernel<4, 2, 4>)(W, N, K, x, x_ld, T, y, y_ld);
+        else if (T <= 5) MAYA_LAUNCH(g, 128, s, mv_q6k_rdna_mt_kernel<4, 2, 5>)(W, N, K, x, x_ld, T, y, y_ld);
+        else if (T <= 6) MAYA_LAUNCH(g, 128, s, mv_q6k_rdna_mt_kernel<4, 2, 6>)(W, N, K, x, x_ld, T, y, y_ld);
+        else MAYA_LAUNCH(g, 128, s, mv_q6k_rdna_mt_kernel<4, 2, 8>)(W, N, K, x, x_ld, T, y, y_ld);
+        check("mv_q6k_rdna_mt");
+        return;
+    }
+#endif
+#endif
     float* xq = q6k_cols_scratch();
     MAYA_LAUNCH(dim3((unsigned) ((K + 255) / 256), (unsigned) T), 256, s, q6k_cols_x_kernel)(x, x_ld, K, xq);
     constexpr int WW = 4, RR = 2;

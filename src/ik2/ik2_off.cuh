@@ -200,6 +200,7 @@ struct HipMailLayout {
     size_t aux = 0;         // per-slot offset: float/int aux [max(E, 2 * max_t * K)]
     size_t rows = 0;        // per-slot offset: float rows [max_t * K * C] (or [max_t * C] in summed mode)
     size_t slot = 0;        // bytes per slot
+    size_t trace = 0;       // optional in-graph wall_clock64 trace buffer [n_slots * 8 + 2]
     size_t total = 0;       // total allocation bytes
 };
 HipMailLayout hip_mail_layout(int n_slots, int C, int E, int K, int max_t);
@@ -218,8 +219,8 @@ void hip_mail_combine_conv_sum(const uint8_t* const* blob, const float* y, const
                                int K, int C, float* hist, const float* w, const float* res, float* out, cudaStream_t s);
 void hip_mail_pub_win(const uint8_t* const* blob, const int* n_g, const int* row_g, int GM, const float* y, int G,
                       int C, float* slot_rows, uint32_t* y_word, const uint32_t* gen_d, cudaStream_t s);
-void hip_mail_pub_win_sum(const uint8_t* const* blob, const int* n_g, const int* row_g, int GM, const float* wt,
-                          const float* y, int T, int K, int C, float* slot_rows, uint32_t* y_word,
+void hip_mail_pub_win_sum(const uint8_t* const* blob, const int* n_g, const int* row_g, int GM, const int* inv,
+                          const float* wt, const float* y, int T, int K, int C, float* slot_rows, uint32_t* y_word,
                           const uint32_t* gen_d, cudaStream_t s);
 void hip_mail_take_win(const uint8_t* const* blob, const int* n_g, const int* row_g, int GM, const float* slot_rows,
                        const uint32_t* y_word, const uint32_t* gen_d, uint32_t* err_d, int G, int C, float* y,
@@ -227,6 +228,68 @@ void hip_mail_take_win(const uint8_t* const* blob, const int* n_g, const int* ro
 void hip_mail_combine_win_sum(const uint8_t* const* blob, const int* n_g, const int* row_g, int GM, const float* y,
                               const int* inv, const float* wt, const float* slot_rows, const uint32_t* y_word,
                               const uint32_t* gen_d, uint32_t* err_d, int T, int K, int C, float* out, cudaStream_t s);
+/// FP16 mailbox transport variants (IK2_HIP_MAIL_F16=1: FP16 both ways; =2: FP16 x rounded in-place + int32 associative y).
+void hip_mail_send_f16(float* x, const float* aux, int n_x, int n_aux, uint16_t* slot_x16, float* slot_aux,
+                       uint32_t* x_word, const uint32_t* gen_d, bool round_x, cudaStream_t s);
+void hip_mail_recv_f16(const uint16_t* slot_x16, const float* slot_aux, const uint32_t* x_word, const uint32_t* gen_d,
+                       uint32_t* err_d, int n_x, int n_aux, float* dst_x, float* dst_aux, cudaStream_t s);
+void hip_mail_pub_tok_sum_f16(const uint8_t* const* blob, const float* wt, const float* y, int K, int C,
+                              uint16_t* slot_rows16, uint32_t* y_word, const uint32_t* gen_d, cudaStream_t s);
+void hip_mail_combine_conv_sum_f16(const uint8_t* const* blob, const float* y, const int* inv, const float* wt,
+                                   const uint16_t* slot_rows16, const uint32_t* y_word, const uint32_t* gen_d,
+                                   uint32_t* err_d, int K, int C, float* hist, const float* w, const float* res,
+                                   float* out, cudaStream_t s);
+void hip_mail_pub_win_sum_f16(const uint8_t* const* blob, const int* n_g, const int* row_g, int GM, const int* inv,
+                              const float* wt, const float* y, int T, int K, int C, uint16_t* slot_rows16,
+                              uint32_t* y_word, const uint32_t* gen_d, cudaStream_t s);
+void hip_mail_combine_win_sum_f16(const uint8_t* const* blob, const int* n_g, const int* row_g, int GM, const float* y,
+                                  const int* inv, const float* wt, const uint16_t* slot_rows16, const uint32_t* y_word,
+                                  const uint32_t* gen_d, uint32_t* err_d, int T, int K, int C, float* out,
+                                  cudaStream_t s);
+/// Partition-invariant associative int32 fixed-point MoE sum (off == mtp == on == hot regardless of XTX/Halo split).
+void hip_mail_pub_tok_sum_i32(const uint8_t* const* blob, const float* wt, const float* y, int K, int C,
+                              int32_t* slot_rows, uint32_t* y_word, const uint32_t* gen_d, cudaStream_t s);
+void hip_mail_combine_conv_sum_i32(const uint8_t* const* blob, const float* y, const int* inv, const float* wt,
+                                   const int32_t* slot_rows, const uint32_t* y_word, const uint32_t* gen_d,
+                                   uint32_t* err_d, int K, int C, float* hist, const float* w, const float* res,
+                                   float* out, cudaStream_t s);
+void hip_mail_pub_win_sum_i32(const uint8_t* const* blob, const int* n_g, const int* row_g, int GM, const int* inv,
+                              const float* wt, const float* y, int T, int K, int C, int32_t* slot_rows,
+                              uint32_t* y_word, const uint32_t* gen_d, cudaStream_t s);
+void hip_mail_combine_win_sum_i32(const uint8_t* const* blob, const int* n_g, const int* row_g, int GM, const float* y,
+                                  const int* inv, const float* wt, const int32_t* slot_rows, const uint32_t* y_word,
+                                  const uint32_t* gen_d, uint32_t* err_d, int T, int K, int C, float* out,
+                                  cudaStream_t s);
+void moe_rows_combine_masked_i32(const float* y, const int* inv, const float* wtr, int T, int K, int C,
+                                 int32_t* out_i32, cudaStream_t s);
+void add_i32_to_f32_scale(float* dst_and_i32, const int32_t* peer_i32, size_t n, cudaStream_t s);
+/// Planar Q8_0 mailbox transport (IK2_HIP_MAIL_Q8=1: Q8 both ways; =2: Q8 x rounded in-place + int32 associative y).
+void hip_mail_send_q8(float* x, const float* aux, int n_x, int n_aux, uint8_t* slot_xq8, float* slot_aux,
+                      uint32_t* x_word, const uint32_t* gen_d, bool round_x, cudaStream_t s);
+void hip_mail_recv_q8(const uint8_t* slot_xq8, const float* slot_aux, const uint32_t* x_word, const uint32_t* gen_d,
+                      uint32_t* err_d, int n_x, int n_aux, float* dst_x, float* dst_aux, cudaStream_t s);
+void hip_mail_pub_tok_sum_q8(const uint8_t* const* blob, const float* wt, const float* y, int K, int C,
+                             uint8_t* slot_rowsq8, uint32_t* y_word, const uint32_t* gen_d, cudaStream_t s);
+void hip_mail_combine_conv_sum_q8(const uint8_t* const* blob, const float* y, const int* inv, const float* wt,
+                                  const uint8_t* slot_rowsq8, const uint32_t* y_word, const uint32_t* gen_d,
+                                  uint32_t* err_d, int K, int C, float* hist, const float* w, const float* res,
+                                  float* out, cudaStream_t s);
+void hip_mail_pub_win_sum_q8(const uint8_t* const* blob, const int* n_g, const int* row_g, int GM, const int* inv,
+                             const float* wt, const float* y, int T, int K, int C, uint8_t* slot_rowsq8,
+                             uint32_t* y_word, const uint32_t* gen_d, cudaStream_t s);
+void hip_mail_combine_win_sum_q8(const uint8_t* const* blob, const int* n_g, const int* row_g, int GM, const float* y,
+                                 const int* inv, const float* wt, const uint8_t* slot_rowsq8, const uint32_t* y_word,
+                                 const uint32_t* gen_d, uint32_t* err_d, int T, int K, int C, float* out,
+                                 cudaStream_t s);
+/// Planar Q8_0 transport for prompt prefill over USB4 (IK2_PF1_Q8=1): [n] int8 followed by [n/32] FP16 scales
+/// (1.0625 B/val: ~2x smaller than FP16, ~3.76x smaller than F32; n must be a multiple of 32).
+inline size_t q8p_bytes(size_t n) { return n + (n >> 5) * 2; }
+void quant_f16_to_q8p(const uint16_t* x16, size_t n, uint8_t* out_q8p, cudaStream_t s);
+void dequant_q8p_to_f16(const uint8_t* q8p, size_t n, uint16_t* out_x16, cudaStream_t s);
+void moe_rows_combine_masked_q8p(const float* y, const int* inv, const float* wtr, int T, int K, int C,
+                                 uint8_t* out_q8p, cudaStream_t s);
+void add_q8p_to_f32(float* dst, const uint8_t* q8p, size_t n, cudaStream_t s);
+void hip_mail_stamp(uint64_t* dst, cudaStream_t s);
 #endif
 
 }  // namespace ik2::k

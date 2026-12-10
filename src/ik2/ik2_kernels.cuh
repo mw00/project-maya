@@ -152,6 +152,12 @@ void attn_flash_rdna_set(int mode);
 /// AMD: a token's and a verify window's IQ1_S / IQ2_XXS experts on ik2_rdna_iq.inc's kernels (the generic kernels'
 /// rows to the bit; on by default, IK2_RDNA_IQ_ROWS=0: the generic kernels).  on 0 / 1: set, -1: the default again.
 void experts_rdna_iq_set(int on);
+/// AMD: fast RDNA3 sudot4 + LDS IQ1_S / IQ2_XXS expert path (off in tests / exact mode; initialized per GPU before
+/// graph capture via experts_rdna_iq_fast_init).
+void experts_rdna_iq_fast_set(int on);
+void experts_rdna_iq_fast_init();
+/// AMD: fast vectorized RDNA3 Q6_K matvec (16 lanes/block, direct float4 loads from x, no x-repack).
+void q6k_rdna_set(int on);
 /// h16 [rows][F] = SwiGLU(x16 . gate^T * sg[row], x16 . up^T * su[row]) (softcaps gcap / ucap), x16 [rows][C]
 void experts_rdna_gu(const uint8_t* const* eptr, const int* tiles, int n_tiles, int ty, size_t off_up,
                      const uint16_t* x16, int C, int F, const float* sg, const float* su, float gcap, float ucap,
