@@ -120,6 +120,7 @@ struct q4w_tensor {
     int                     layer = -1;  // -1: a global tensor (embedding, output, head, PLE table)
     bool                    experts = false;     // a 3-D routed expert tensor (per-expert tiers of its layer)
     bool                    dense8  = false;     // raw 2-D BF16 converted at load to T_I8G128 (MAYA_Q4_GPU_DENSE8)
+    bool                    bp4_head = false;    // FITQ plain8 output.weight split in-place into [hi4 | lo4] planes
     uint64_t                expert_bytes = 0;    // experts: bytes of one expert (n_out * row_bytes)
     bool                    slots = false;       // experts: per-expert device slots and a table of their pointers
                                                  // (not every expert resident, or too large for one allocation)
@@ -162,6 +163,7 @@ struct q4w_options {
     // up. false (a backend that does not place by use): only the tensors with an expert outside VRAM, as before
     bool                  expert_tables_partial = true;
     bool                  dense8        = false;  // convert eligible raw 2-D BF16 dense tensors to T_I8G128 at load
+    bool                  bp4_head      = false;  // split FITQ plain8 output.weight in-place into [hi4 | lo4] planes
     std::string           backend = "GPU";  // named when a type has no decoder (3.4): "tensor <name>: type <type> is
                                             // not supported by the <backend> backend"
 };
@@ -192,6 +194,9 @@ struct q4w_plan {
     std::deque<std::vector<q4_fitq_slice_desc>> host_fitq;  // the host copies of T_FITQ slice descriptors
     std::vector<uint64_t>                       max_alloc;  // per-device max allocation limit (0: no limit)
     std::vector<std::pair<int, void *>>         allocs;     // device allocations of q4w_upload (dev, pointer)
+    const uint8_t *                             bp4_head_dptr      = nullptr;
+    int32_t                                     bp4_head_n_out     = 0;
+    float                                       bp4_head_max_lo_n2 = 0.0f;
 
     q4w_plan()                              = default;
     q4w_plan(q4w_plan &&)                   = default;

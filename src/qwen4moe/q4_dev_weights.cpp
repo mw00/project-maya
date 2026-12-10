@@ -536,6 +536,28 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
             }
         }
     }
+    if (opt.bp4_head && w.output != nullptr && w.output->fq != nullptr && !w.output_tied) {
+        const q4::fitq_matrix_desc & md = w.output->fq->slice(0);
+        if (md.code < 0 && md.rot_out <= 1 && md.rows_map == nullptr && md.in_perm == nullptr &&
+            md.n_in > 0 && (md.n_in & 15) == 0 && md.n_out > 0 &&
+            md.off_streams + (uint64_t) md.n_out * (uint64_t) md.n_in <= md.span_bytes) {
+            int span_uses = 0;
+            for (const q4w_tensor & o : p.tensors) {
+                if (o.kind == q4w_kind::raw && !o.experts && o.is_fitq() && o.t != nullptr &&
+                    o.t->fq->slice(0).span_base == md.span_base) {
+                    ++span_uses;
+                }
+            }
+            if (span_uses == 1) {
+                for (q4w_tensor & e : p.tensors) {
+                    if (e.kind == q4w_kind::raw && !e.experts && e.t == w.output) {
+                        e.bp4_head = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
 
     // ---- the types the device decoders read
     for (const q4w_tensor & e : p.tensors) {
@@ -1161,6 +1183,85 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
                     auto                         it = fitq_span_dev.find(md.span_base);
                     if (it != fitq_span_dev.end()) {
                         e.dptr = it->second;
+                    } else if (e.bp4_head) {
+                        const uint64_t N          = (uint64_t) md.n_out;
+                        const uint64_t K          = (uint64_t) md.n_in;
+                        const uint64_t row_half   = K / 2;
+                        const uint64_t half_bytes = N * row_half;
+                        const uint64_t stream_end = md.off_streams + N * K;
+                        if (md.off_streams > 0) {
+                            st.put(e.dptr, md.span_base, md.off_streams);
+                        }
+                        if (stream_end < md.span_bytes) {
+                            st.put(e.dptr + stream_end, md.span_base + stream_end, md.span_bytes - stream_end);
+                        }
+                        const uint8_t * const src_base  = md.span_base + md.off_streams;
+                        const uint64_t        k8_n      = K / 8;
+                        const uint64_t        chunk_r   = 4096;
+                        const unsigned        hw        = std::max(1u, std::thread::hardware_concurrency());
+                        const int             nt        = (int) std::min<unsigned>(hw, 16u);
+                        std::vector<uint8_t>  hi_buf((size_t) (std::min(N, chunk_r) * row_half));
+                        std::vector<uint8_t>  lo_buf((size_t) (std::min(N, chunk_r) * row_half));
+                        double                max_sq    = 0.0;
+                        for (uint64_t r0 = 0; r0 < N; r0 += chunk_r) {
+                            const uint64_t      rn = std::min(chunk_r, N - r0);
+                            std::vector<double> t_max((size_t) nt, 0.0);
+                            auto pack_range = [&](int ti, uint64_t a, uint64_t b) {
+                                double local_max = 0.0;
+                                for (uint64_t rr = a; rr < b; ++rr) {
+                                    const uint8_t * srow = src_base + (r0 + rr) * K;
+                                    uint32_t *      hdst = reinterpret_cast<uint32_t *>(hi_buf.data() + rr * row_half);
+                                    uint32_t *      ldst = reinterpret_cast<uint32_t *>(lo_buf.data() + rr * row_half);
+                                    double          sq   = 0.0;
+                                    for (uint64_t g = 0; g < k8_n; ++g) {
+                                        const uint8_t * p8 = srow + g * 8;
+                                        uint32_t        hw32 = 0, lw32 = 0;
+                                        for (int j = 0; j < 4; ++j) {
+                                            const uint32_t q0 = p8[j];
+                                            const uint32_t q4 = p8[j + 4];
+                                            const uint32_t l0 = q0 & 15u;
+                                            const uint32_t l4 = q4 & 15u;
+                                            hw32 |= (((q0 >> 4) | ((q4 >> 4) << 4)) << (8 * j));
+                                            lw32 |= ((l0 | (l4 << 4)) << (8 * j));
+                                            const double d0 = (double) l0 - 7.5;
+                                            const double d4 = (double) l4 - 7.5;
+                                            sq += d0 * d0 + d4 * d4;
+                                        }
+                                        hdst[g] = hw32;
+                                        ldst[g] = lw32;
+                                    }
+                                    if (sq > local_max) {
+                                        local_max = sq;
+                                    }
+                                }
+                                t_max[(size_t) ti] = local_max;
+                            };
+                            if (nt <= 1 || rn < 256) {
+                                pack_range(0, 0, rn);
+                            } else {
+                                std::vector<std::thread> pool;
+                                pool.reserve((size_t) nt);
+                                for (int ti = 0; ti < nt; ++ti) {
+                                    const uint64_t a = (rn * (uint64_t) ti) / (uint64_t) nt;
+                                    const uint64_t b = (rn * (uint64_t) (ti + 1)) / (uint64_t) nt;
+                                    pool.emplace_back(pack_range, ti, a, b);
+                                }
+                                for (auto & th : pool) {
+                                    th.join();
+                                }
+                            }
+                            for (double v : t_max) {
+                                if (v > max_sq) {
+                                    max_sq = v;
+                                }
+                            }
+                            st.put(e.dptr + md.off_streams + r0 * row_half, hi_buf.data(), rn * row_half);
+                            st.put(e.dptr + md.off_streams + half_bytes + r0 * row_half, lo_buf.data(), rn * row_half);
+                        }
+                        p.bp4_head_dptr      = e.dptr;
+                        p.bp4_head_n_out     = md.n_out;
+                        p.bp4_head_max_lo_n2 = (float) std::sqrt(max_sq) + 0.5f;
+                        fitq_span_dev.emplace(md.span_base, e.dptr);
                     } else {
                         st.put(e.dptr, md.span_base, md.span_bytes);
                         fitq_span_dev.emplace(md.span_base, e.dptr);
@@ -1345,6 +1446,9 @@ void q4w_release(q4_dev_ops & ops, q4w_plan & p) {
         e.dfitq  = nullptr;
         e.expert_ptrs.clear();
     }
-    p.dev      = q4w_views{};
-    p.uploaded = false;
+    p.dev               = q4w_views{};
+    p.bp4_head_dptr     = nullptr;
+    p.bp4_head_n_out    = 0;
+    p.bp4_head_max_lo_n2 = 0.0f;
+    p.uploaded          = false;
 }

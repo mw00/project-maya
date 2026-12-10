@@ -38,6 +38,7 @@ enum : int32_t {
     q4_step_tok_rows   = 8,   // (G1) off_embd holds the token rows, decoded on the host (the table stays there, 3.3)
     q4_step_window     = 16,  // record intermediate state snapshots after inputs 0 .. T-2 on the device
     q4_step_win_rows   = 32,  // a window's norms run one token at a time (devices whose fast norm changes with the row count)
+    q4_step_argmax     = 64,  // device-side greedy argmax over output head (skips full logit D2H)
 };
 
 // Built by the host, copied to the device once per step at the start of the record; the arrays follow it, 16-byte

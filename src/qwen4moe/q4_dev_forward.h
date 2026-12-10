@@ -102,6 +102,15 @@ class q4_dev_fb {
         (void) dev;
         (void) floats;
     }
+    // Optional in-place 4-bit bit-plane output head and device greedy argmax (HIP gfx1151 fast path).
+    virtual void set_bp4_head(int dev, const uint8_t * dptr, int32_t n_out, float max_lo_n2, void * ctrl) {
+        (void) dev;
+        (void) dptr;
+        (void) n_out;
+        (void) max_lo_n2;
+        (void) ctrl;
+    }
+    virtual void set_head_argmax(bool on) { (void) on; }
 };
 
 // The weight classes whose GEMV may take the fast path (q4_fwd::fast; G3's dp4a path, not bit-exact): each class is

@@ -698,7 +698,9 @@ class dev_backend final : public q4::backend {
         info_.embd_input         = true;
         info_.mtp                = mtp_;
         info_.verify_window      = win_cap_;
-        info_.fast_greedy_argmax = (n_dev_ > 1 && di0.backend == "hip" && !opt.repeatable && argmax_scratch_ != nullptr);
+        info_.fast_greedy_argmax =
+            ((n_dev_ > 1 && di0.backend == "hip" && !opt.repeatable && argmax_scratch_ != nullptr) ||
+             (n_dev_ == 1 && bp4_ctrl_ != nullptr));
         if (mtp_ && n_dev_ == 1) {
             info_.description += ", MTP block";
         }
@@ -1141,7 +1143,8 @@ class dev_backend final : public q4::backend {
         const int64_t        V           = info_.n_vocab;
         const bool           all         = opt.logits == q4::logits_mode::all;
         const bool           want_argmax = opt.argmax_out != nullptr && opt.logits_out == nullptr &&
-                                           info_.fast_greedy_argmax && opt.logits != q4::logits_mode::none;
+                                           info_.fast_greedy_argmax && opt.logits != q4::logits_mode::none &&
+                                           (bp4_ctrl_ == nullptr || !all || in.n <= 16);
         int64_t              cap         = std::min<int64_t>(Tc_, opt.chunk > 0 ? opt.chunk : Tc_);
         std::vector<float>   rows;
         std::vector<int32_t> argmax_rows;
@@ -1252,9 +1255,11 @@ class dev_backend final : public q4::backend {
                     si.embd = in.embd + done * (int64_t) info_.n_embd;
                     si.pos  = in.pos + 4 * done;
                 }
+                const bool step_bp4_am = want_argmax && bp4_ctrl_ != nullptr && n_out > 0 && n_out <= 16;
                 si.n_out  = n_out;
                 si.slot   = seq;
-                si.flags  = (opt_.repeatable ? q4_step_repeatable : 0) | (opt.verify_window ? q4_step_window : 0);
+                si.flags  = (opt_.repeatable ? q4_step_repeatable : 0) | (opt.verify_window ? q4_step_window : 0) |
+                            (step_bp4_am ? q4_step_argmax : 0);
                 wait_rec_events();
                 uint8_t *  rec       = host_rec(0);
                 const bool defer_ple = builder_->layout().dims.ple && T >= 32 && ple_dev_ == 0 && parts_[0].has_ple &&
@@ -1314,7 +1319,7 @@ class dev_backend final : public q4::backend {
                     ev_rec_up = ops_->event_record(parts_[0].L);
                 }
                 const auto t_step = std::chrono::steady_clock::now();
-                const bool stage_argmax = want_argmax && n_out > 0;
+                const bool stage_argmax = want_argmax && n_out > 0 && bp4_ctrl_ == nullptr;
                 run_step(st, stage_argmax);
                 parts_[0].f.before_ple = nullptr;
                 if (n_out > 0) {
@@ -1322,7 +1327,9 @@ class dev_backend final : public q4::backend {
                         int32_t * dst = all ? (argmax_rows.data() + done)
                                             : (argmax_rows.resize(1, -1), argmax_rows.data());
                         const dev_part & hp_dev = parts_[(size_t) head_dev_];
-                        ops_->copy(hp_dev.L, dst, argmax_out_dev_, (size_t) n_out * sizeof(int32_t));
+                        const void *     am_src = step_bp4_am ? static_cast<const void *>(bp4_ctrl_)
+                                                              : static_cast<const void *>(argmax_out_dev_);
+                        ops_->copy(hp_dev.L, dst, am_src, (size_t) n_out * sizeof(int32_t));
                         if (tap_ids_.empty() && !swap_on_) {
                             hip_head_synced = true;
                         }
@@ -2796,6 +2803,13 @@ class dev_backend final : public q4::backend {
         wo.embd         = 0;
         wo.backend      = dis[0].backend;
         wo.dense8       = q4_gpu_dense8_active(q4_gpu_dense8_env(), m_.file().is_fitq(), opt_.repeatable);
+        {
+            const char * e       = std::getenv("MAYA_Q4_GPU_BP_HEAD");
+            const bool   bp4_env = (e == nullptr || std::atoi(e) != 0);
+            wo.bp4_head = bp4_env && n_dev_ == 1 && !opt_.repeatable && (fast_mask_ & q4fast_head) != 0 &&
+                          m_.file().is_fitq() && dis[0].backend == "hip" &&
+                          dis[0].arch.compare(0, 7, "gfx1151") == 0;
+        }
         wo.layer_counts = layer_counts;
         // experts are traded between VRAM and RAM across the layers of a device: a layer wholly in VRAM needs its
         // table too, or it can never give one up
@@ -3018,6 +3032,11 @@ class dev_backend final : public q4::backend {
                     argmax_out_dev_ = static_cast<int32_t *>(
                         take(pt, (uint64_t) out_cap_ * sizeof(int32_t), "the multi-GPU greedy argmax output"));
                 }
+                if (n_dev_ == 1 && plan_.bp4_head_dptr != nullptr && fb_ != nullptr) {
+                    bp4_ctrl_ = static_cast<uint8_t *>(take(pt, 512, "the bit-plane head control"));
+                    ops_->fill(pt.L, bp4_ctrl_, 0, 512);
+                    fb_->set_bp4_head(d, plan_.bp4_head_dptr, plan_.bp4_head_n_out, plan_.bp4_head_max_lo_n2, bp4_ctrl_);
+                }
             }
             const std::vector<uint64_t> b_bufs =
                 q4_dev_forward_bufs(m_, Tc_, opt_.n_ctx, pt.has_mtp, pt.has_ple, pt.f.attn_slots_max);
@@ -3124,6 +3143,7 @@ class dev_backend final : public q4::backend {
             if (fb_ != nullptr) {
                 try {
                     fb_->reserve_tc(pt.dev, q4_tc_budget{});
+                    fb_->set_bp4_head(pt.dev, nullptr, 0, 0.0f, nullptr);
                 } catch (...) {
                 }
             }
@@ -3179,6 +3199,7 @@ class dev_backend final : public q4::backend {
         mtp_pool_save_    = nullptr;
         argmax_scratch_   = nullptr;
         argmax_out_dev_   = nullptr;
+        bp4_ctrl_         = nullptr;
         total_slot_bytes_ = 0;
     }
 
@@ -5010,6 +5031,7 @@ class dev_backend final : public q4::backend {
     uint8_t *                        mtp_pool_save_  = nullptr;
     void *                           argmax_scratch_ = nullptr;
     int32_t *                        argmax_out_dev_ = nullptr;
+    uint8_t *                        bp4_ctrl_       = nullptr;
     q4w_plan                         plan_;
     std::unique_ptr<q4_expert_tiers> tiers_;
     std::unique_ptr<q4_kv_pages>     pages_;

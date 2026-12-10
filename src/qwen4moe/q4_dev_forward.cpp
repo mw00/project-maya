@@ -1071,6 +1071,20 @@ struct runner {
             const int64_t r0 = T - st.n_out;
             hc_mix(B(B_RES) + r0 * d.D, st.n_out, V.head_norm, V.head_down, V.head_up, q4_wdesc{}, q4_wdesc{}, 0,
                    B(B_CUR), nullptr);
+            struct head_am_guard {
+                q4_dev_fb * fb;
+                bool        on;
+                head_am_guard(q4_dev_fb * p, bool v) : fb(p), on(v) {
+                    if (on) {
+                        fb->set_head_argmax(true);
+                    }
+                }
+                ~head_am_guard() {
+                    if (on) {
+                        fb->set_head_argmax(false);
+                    }
+                }
+            } amg(f.fb, (st.flags & q4_step_argmax) != 0);
             mmc(q4fast_head, V.output, B(B_CUR), d.E, st.n_out, f.logits, hp.n_vocab);
         }
         if (f.mtp) {
