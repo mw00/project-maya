@@ -291,12 +291,20 @@ if [ "$LINT" = 1 ]; then
         hits=$(lint_text "$f" | grep -nE \
             '\b(cuda|hip)[A-Z][A-Za-z0-9_]*\b|<<<|\b__shfl[a-z_]*\b|\b__ballot[a-z_]*\b|\bwarpSize\b|\b__syncwarp\b|#[[:space:]]*include[[:space:]]*<(cuda|hip)|#[[:space:]]*pragma[[:space:]]+unroll|\b__shared__\b|\b(threadIdx|blockIdx|blockDim|gridDim)\b|\b__syncthreads\b' ||
             true)
-        # exception: these files hold CUDA-only sm_80+ kernels (cp.async, ldmatrix, mma.sync) in the vendor spelling
-        case "$b" in q4g_gemvx.cu | q4g_moefast.cu | q4k_gemm_tc.h) hits= ;; esac
+        # exception: these files hold backend-specific kernels (CUDA sm_80+ TC, sm_70 Volta, sm_6x Pascal, or HIP-only fast paths) in vendor spelling
+        case "$b" in
+            q4g_gemvx.cu | q4g_moefast.cu | q4k_gemm_tc.h | q4g_ctx.cu | q4g_head.cu | q4g_p4.cu | \
+                q4k_attn_p4.h | q4k_fitq_tc_f16.h | q4k_head_p4.h | q4k_moe.h)
+                hits= ;;
+        esac
         [ -z "$hits" ] || lint_report "$f" "breaks the kernel rules (use q4_gpu.h: q4_item, q4_sync, Q4G(...), Q4_LAUNCH, q4_shfl*, q4_ballot, Q4_UNROLL, Q4_DYNAMIC_SMEM in entry points)" "$hits"
-        lint_numbers "$f"
+        # exception: host-side std::chrono::duration<double> BW probe (q4g_ctx.cu) and CUDA sm_70-only 64-bit atomicMax(unsigned long long *) (q4k_fitq_tc_f16.h)
+        case "$b" in
+            q4g_ctx.cu | q4k_fitq_tc_f16.h) ;;
+            *) lint_numbers "$f" ;;
+        esac
         # every entry point declares its work-group size, so the compilers budget registers for it (rule R4)
-        hits=$(lint_code "$f" | grep -nE '\b__global__\b' | grep -v 'Q4_LAUNCH_BOUNDS(' || true)
+        hits=$(lint_code "$f" | grep -nE '\b__global__\b' | grep -vE 'Q4_LAUNCH_BOUNDS\(|Q4_V70_BN128_LB' || true)
         [ -z "$hits" ] || lint_report "$f" "has __global__ entry points without Q4_LAUNCH_BOUNDS(NT) on the same line" "$hits"
     done
     for f in "${SYCL_FILES[@]+"${SYCL_FILES[@]}"}"; do
@@ -398,6 +406,10 @@ for f in "${FILES[@]+"${FILES[@]}"}"; do
     [ -f "$f" ] || { say "no such file: $f"; lint_fail=1; continue; }
     case "$(basename "$f")" in q4_gpu_emu.h) continue ;; esac  # the CPU emulation header is not a GPU file
     case "$f" in
+        # Pascal sm_6x CUDA-only files (excluded from HIP/SYCL in cmake/qwen4moe.cmake)
+        */q4g_p4.cu | */q4g_p4.h | */q4k_attn_p4.h | */q4k_f32_p4.h | */q4k_fitq_p4_gemm.h | \
+            */q4k_head_p4.h | */q4k_i8g128_p4.h | */q4k_qsa_p4.h)
+            add_jobs "$f" cuda ;;
         # headers that declare CUDA/HIP launchers (q4g_stream_t) do not compile on their own under SYCL: they reach a
         # SYCL build only through the sycl/*.cpp that include them (compiled below), or never
         */q4k_attn_fast.h | */q4k_attn_pf.h | */q4k_dec_mm.h | */q4k_gdn_fast.h | */q4k_gemvp.h | */q4k_gemvx.h | \
