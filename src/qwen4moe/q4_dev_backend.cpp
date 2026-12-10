@@ -27,6 +27,7 @@
 #include "q4_cal.h"
 #include "q4_fitq_scratch.h"
 #include "q4_dev_forward.h"
+#include "q4_dev_hcfast.h"
 #include "q4_fitq.h"
 #include "q4_dev_lane_fitq.h"
 #include "q4_dev_tiers.h"
@@ -941,7 +942,8 @@ class dev_backend final : public q4::backend {
         seqs_[(size_t) dst].miss_floor  = seqs_[(size_t) src].miss_floor;
         seqs_[(size_t) dst].hit_streak  = seqs_[(size_t) src].hit_streak;
         if (win_seq_ == dst) {
-            win_seq_ = -1;
+            win_seq_           = -1;
+            win_committed_len_ = -1;
         }
         upload_pages(false);
     }
@@ -1056,7 +1058,8 @@ class dev_backend final : public q4::backend {
             }
         }
         if (win_seq_ == seq) {
-            win_seq_ = -1;
+            win_seq_           = -1;
+            win_committed_len_ = -1;
         }
         if (!taps_.empty()) {
             taps_[(size_t) seq].clear();
@@ -1145,7 +1148,8 @@ class dev_backend final : public q4::backend {
             }
             return res;
         }
-        win_seq_ = -1;
+        win_seq_           = -1;
+        win_committed_len_ = -1;
         if (!pages_->reserve(seq, len0 + in.n)) {
             throw error("append: no room in the KV pages");
         }
@@ -1204,8 +1208,10 @@ class dev_backend final : public q4::backend {
             }
         }
 
-        size_t snap_i    = 0;
-        int    ev_rec_up    = -1;
+        size_t  snap_i          = 0;
+        int32_t win_commit_keep = 0;
+        bool    win_commit_used = false;
+        int     ev_rec_up       = -1;
         int    ev_ple_up    = -1;
         int    ev_slot_free = -1;
         struct rec_ev_guard {
@@ -1341,7 +1347,13 @@ class dev_backend final : public q4::backend {
                 }
                 const auto t_step       = std::chrono::steady_clock::now();
                 const bool stage_argmax = want_argmax && !split_head_ && n_out > 0 && bp4_ctrl_ == nullptr;
-                run_step(st, stage_argmax);
+                const bool step_win_commit =
+                    n_dev_ == 1 && !split_head_ && opt.verify_window && want_argmax && win_commit_dev_ != nullptr &&
+                    parts_[0].f.win != nullptr && parts_[0].graphs && T >= 2 && T <= 8 && n_out == T && in.n == T &&
+                    !parts_[0].f.host_sel && !lane_step(parts_[0], (int32_t) T) &&
+                    !(parts_[0].f.ablate && q4::ablate_capture_on()) &&
+                    (attn_layers_.size() + mtp_layers_.size()) <= 16;
+                run_step(st, stage_argmax, step_win_commit);
                 parts_[0].f.before_ple = nullptr;
                 if (n_out > 0) {
                     if (want_argmax) {
@@ -1355,9 +1367,17 @@ class dev_backend final : public q4::backend {
                             }
                         } else {
                             const dev_part & hp_dev = parts_[(size_t) head_dev_];
-                            const void *     am_src = step_bp4_am ? static_cast<const void *>(bp4_ctrl_)
+                            if (step_win_commit) {
+                                int32_t tmp[20];
+                                ops_->copy(hp_dev.L, tmp, win_commit_dev_, (size_t) (n_out + 1) * sizeof(int32_t));
+                                std::memcpy(dst, tmp, (size_t) n_out * sizeof(int32_t));
+                                win_commit_keep = tmp[n_out];
+                                win_commit_used = true;
+                            } else {
+                                const void * am_src = step_bp4_am ? static_cast<const void *>(bp4_ctrl_)
                                                                   : static_cast<const void *>(argmax_out_dev_);
-                            ops_->copy(hp_dev.L, dst, am_src, (size_t) n_out * sizeof(int32_t));
+                                ops_->copy(hp_dev.L, dst, am_src, (size_t) n_out * sizeof(int32_t));
+                            }
                             if (tap_ids_.empty() && !swap_on_) {
                                 hip_head_synced = true;
                             }
@@ -1412,7 +1432,7 @@ class dev_backend final : public q4::backend {
                     break;
                 }
             }
-            if (n_dev_ > 1 && parts_[0].di.backend == "hip" && tap_ids_.empty() && !swap_on_) {
+            if (parts_[0].di.backend == "hip" && tap_ids_.empty() && !swap_on_) {
                 if (!hip_head_synced) {
                     ops_->sync(parts_[(size_t) head_dev_].L);
                 }
@@ -1431,6 +1451,8 @@ class dev_backend final : public q4::backend {
             win_seq_  = seq;
             win_len0_ = len0;
             win_len1_ = len0 + in.n;
+            win_committed_len_ =
+                (win_commit_used && win_commit_keep >= 1 && win_commit_keep <= in.n) ? (len0 + win_commit_keep) : -1;
         }
         if (res.n_done == in.n && opt.argmax_out != nullptr && want_argmax) {
             *opt.argmax_out = std::move(argmax_rows);
@@ -1509,7 +1531,8 @@ class dev_backend final : public q4::backend {
         S.cells.truncate(it->second.pos);
         pages_->truncate(seq, it->second.pos);
         if (win_seq_ == seq) {
-            win_seq_ = -1;
+            win_seq_           = -1;
+            win_committed_len_ = -1;
         }
         upload_pages(false);
     }
@@ -1523,38 +1546,42 @@ class dev_backend final : public q4::backend {
             throw error("window_keep: length " + std::to_string(len) + " is outside the active verify window (" +
                         std::to_string(win_len0_) + ", " + std::to_string(win_len1_) + "]");
         }
-        const int64_t len0 = win_len0_;
-        const int64_t len1 = win_len1_;
-        win_seq_           = -1;
+        const int64_t len0      = win_len0_;
+        const int64_t len1      = win_len1_;
+        const int64_t committed = win_committed_len_;
+        win_seq_                = -1;
+        win_committed_len_      = -1;
         if (len == len1) {
             return;
         }
-        const int64_t snap = len - len0 - 1;
-        for (const dev_part & pt : parts_) {
-            ops_->copy(pt.L, slot_ptr(pt, seq), pt.f.win + (uint64_t) snap * pt.sl.slot_bytes,
-                       (size_t) pt.sl.slot_bytes);
-        }
-        const int64_t kp = (int64_t) m_.hp().kpool;
-        const int64_t r  = kp > 0 ? len % kp : 0;
-        if (r > 0) {
-            const uint64_t rb      = kraw_row_bytes();
-            auto           fix_qsa = [&](int32_t il) {
-                if (!plan_.dev.layers[(size_t) il].qsa) {
-                    return;
-                }
-                const dev_part & pt = owner_of(il);
-                if (pt.sl.pool[(size_t) il] == q4_none) {
-                    throw error("GPU backend: the state block has no room for layer " + std::to_string(il) +
-                                "'s unfinished pool");
-                }
-                ops_->copy(pt.L, slot_ptr(pt, seq) + pt.sl.pool[(size_t) il],
-                           kraw_ptr(pt, seq, il) + (uint64_t) (len - r) * rb, (size_t) ((uint64_t) r * rb));
-            };
-            for (int32_t il : attn_layers_) {
-                fix_qsa(il);
+        if (len != committed) {
+            const int64_t snap = len - len0 - 1;
+            for (const dev_part & pt : parts_) {
+                ops_->copy(pt.L, slot_ptr(pt, seq), pt.f.win + (uint64_t) snap * pt.sl.slot_bytes,
+                           (size_t) pt.sl.slot_bytes);
             }
-            for (int32_t il : mtp_layers_) {
-                fix_qsa(il);
+            const int64_t kp = (int64_t) m_.hp().kpool;
+            const int64_t r  = kp > 0 ? len % kp : 0;
+            if (r > 0) {
+                const uint64_t rb      = kraw_row_bytes();
+                auto           fix_qsa = [&](int32_t il) {
+                    if (!plan_.dev.layers[(size_t) il].qsa) {
+                        return;
+                    }
+                    const dev_part & pt = owner_of(il);
+                    if (pt.sl.pool[(size_t) il] == q4_none) {
+                        throw error("GPU backend: the state block has no room for layer " + std::to_string(il) +
+                                    "'s unfinished pool");
+                    }
+                    ops_->copy(pt.L, slot_ptr(pt, seq) + pt.sl.pool[(size_t) il],
+                               kraw_ptr(pt, seq, il) + (uint64_t) (len - r) * rb, (size_t) ((uint64_t) r * rb));
+                };
+                for (int32_t il : attn_layers_) {
+                    fix_qsa(il);
+                }
+                for (int32_t il : mtp_layers_) {
+                    fix_qsa(il);
+                }
             }
         }
         seqs_[(size_t) seq].cells.truncate(len);
@@ -2860,12 +2887,18 @@ class dev_backend final : public q4::backend {
             const bool   bp4_env  = (e == nullptr || std::atoi(e) != 0);
             const char * ef       = std::getenv("MAYA_Q4_GPU_FITQ_FAST");
             const bool   fitq_env = (ef == nullptr || std::atoi(ef) != 0);
-            const bool   bp4_arch = (dis[0].backend == "hip" && dis[0].arch.compare(0, 7, "gfx1151") == 0) ||
+            const bool   bp4_arch = (dis[0].backend == "hip" &&
+                                     (dis[0].arch.compare(0, 7, "gfx1151") == 0 ||
+                                      dis[0].arch.compare(0, 7, "gfx1100") == 0)) ||
                                     (dis[0].backend == "cuda" && dis[0].cc >= 61 && dis[0].cc < 70 &&
                                      m_.hp().n_embd <= 4096) ||
                                     dis[0].backend == "sycl";
             wo.bp4_head = bp4_env && fitq_env && n_dev_ == 1 && !opt_.repeatable && (fast_mask_ & q4fast_head) != 0 &&
                           m_.file().is_fitq() && bp4_arch;
+            const char * mq     = std::getenv("MAYA_Q4_GPU_MTP_Q4");
+            const bool   mq_env = (mq == nullptr || std::atoi(mq) != 0);
+            wo.mtp_q4 = mq_env && mtp_ && n_dev_ == 1 && !opt_.repeatable && (fast_mask_ & q4fast_head) != 0 &&
+                        dis[0].backend == "hip" && dis[0].arch.compare(0, 7, "gfx1100") == 0;
         }
         wo.layer_counts = layer_counts;
         // experts are traded between VRAM and RAM across the layers of a device: a layer wholly in VRAM needs its
@@ -3131,6 +3164,11 @@ class dev_backend final : public q4::backend {
                     bp4_ctrl_ = static_cast<uint8_t *>(take(pt, 512, "the bit-plane head control"));
                     ops_->fill(pt.L, bp4_ctrl_, 0, 512);
                     fb_->set_bp4_head(d, plan_.bp4_head_dptr, plan_.bp4_head_n_out, plan_.bp4_head_max_lo_n2, bp4_ctrl_);
+                }
+                if (n_dev_ == 1 && !opt_.repeatable && win_cap_ >= 2 && pt.di.backend == "hip" &&
+                    pt.di.arch.compare(0, 7, "gfx1100") == 0) {
+                    win_commit_dev_ = static_cast<int32_t *>(take(pt, 256, "the verify-window commit output"));
+                    ops_->fill(pt.L, win_commit_dev_, 0, 256);
                 }
             }
             const std::vector<uint64_t> b_bufs =
@@ -3555,6 +3593,7 @@ class dev_backend final : public q4::backend {
         argmax_scratch_   = nullptr;
         argmax_out_dev_   = nullptr;
         bp4_ctrl_         = nullptr;
+        win_commit_dev_   = nullptr;
         total_slot_bytes_ = 0;
     }
 
@@ -3633,6 +3672,12 @@ class dev_backend final : public q4::backend {
         wo.embd    = 0;
         wo.backend = dis[0].backend;
         wo.dense8  = q4_gpu_dense8_active(q4_gpu_dense8_env(), m_.file().is_fitq(), opt.repeatable);
+        {
+            const char * mq     = std::getenv("MAYA_Q4_GPU_MTP_Q4");
+            const bool   mq_env = (mq == nullptr || std::atoi(mq) != 0);
+            wo.mtp_q4 = mq_env && opt.mtp && dis.size() == 1 && !opt.repeatable && dis[0].backend == "hip" &&
+                        dis[0].arch.compare(0, 7, "gfx1100") == 0;
+        }
         uint64_t all = 0, experts = 0, usable = 0;
         try {
             const q4w_plan p = q4w_make_plan(m_, wo);
@@ -4639,23 +4684,62 @@ class dev_backend final : public q4::backend {
 
     // ---- execution -----------------------------------------------------------------------------------------------
 
-    void run_stage(dev_part & pt, const q4_step & st, bool do_argmax = false) {
+    void run_stage(dev_part & pt, const q4_step & st, bool do_argmax = false, bool do_win_commit = false) {
+        static_assert(offsetof(q4_step, n0) == 4, "q4_step::n0 must be at byte offset 4");
         const bool host_lane = lane_step(pt, st.T);
         const bool small     = st.T <= q4_sel_log_rows;
         if (!small) {
             spare_scratch_out(pt, st.T);
         }
         small_scope scratch(pt, small);
+        auto        emit_win_commit = [&]() {
+            if (!do_win_commit) {
+                return;
+            }
+            q4a_win_commit wc{};
+            wc.rec            = pt.f.rec;
+            wc.argmax_in      = (st.flags & q4_step_argmax) != 0 ? reinterpret_cast<const int32_t *>(bp4_ctrl_)
+                                                                 : argmax_out_dev_;
+            wc.out_buf        = win_commit_dev_;
+            wc.slot_dst       = slot_ptr(pt, st.slot);
+            wc.win_base       = pt.f.win;
+            wc.slot_bytes     = pt.sl.slot_bytes;
+            wc.off_tok        = st.off_tok;
+            wc.T              = st.T;
+            wc.kpool          = (int32_t) m_.hp().kpool;
+            wc.kraw_row_bytes = (uint32_t) kraw_row_bytes();
+            wc.n_qsa          = 0;
+            auto add_qsa      = [&](int32_t il) {
+                if (!plan_.dev.layers[(size_t) il].qsa) {
+                    return;
+                }
+                if (pt.sl.pool[(size_t) il] == q4_none || wc.n_qsa >= 16) {
+                    return;
+                }
+                wc.pool_off[wc.n_qsa]  = pt.sl.pool[(size_t) il];
+                wc.kraw_base[wc.n_qsa] = kraw_ptr(pt, st.slot, il);
+                ++wc.n_qsa;
+            };
+            for (int32_t il : attn_layers_) {
+                add_qsa(il);
+            }
+            for (int32_t il : mtp_layers_) {
+                add_qsa(il);
+            }
+            q4_dev_window_commit(*ops_, pt.L, wc);
+        };
         if (!pt.graphs || st.T > 8 || pt.f.host_sel || host_lane || (pt.f.ablate && q4::ablate_capture_on())) {
             q4_dev_forward_step(pt.f, st);
             if (do_argmax) {
                 ops_->argmax_rows(pt.L, pt.f.logits, st.n_out, (int32_t) info_.n_vocab, argmax_scratch_,
                                   argmax_out_dev_);
             }
+            emit_win_commit();
             return;
         }
         const uint64_t key = (uint64_t) (uint32_t) st.T | (uint64_t) (uint32_t) st.n_out << 8 |
                              (uint64_t) (uint32_t) st.flags << 16 | (uint64_t) (uint32_t) st.slot << 32 |
+                             (do_win_commit ? 1ull << 61 : 0ull) |
                              ((do_argmax || pt.f.greedy_head) ? 1ull << 62 : 0ull) | (pt.f.ablate ? 1ull << 63 : 0ull);
         auto it = pt.graphs_map.find(key);
         if (it == pt.graphs_map.end()) {
@@ -4666,6 +4750,7 @@ class dev_backend final : public q4::backend {
                     ops_->argmax_rows(pt.L, pt.f.logits, st.n_out, (int32_t) info_.n_vocab, argmax_scratch_,
                                       argmax_out_dev_);
                 }
+                emit_win_commit();
             } catch (...) {
                 try {
                     ops_->graph_free(ops_->graph_end(pt.L));
@@ -4808,14 +4893,15 @@ class dev_backend final : public q4::backend {
         }
     }
 
-    void run_step(const q4_step & st, bool do_argmax = false) {
+    void run_step(const q4_step & st, bool do_argmax = false, bool do_win_commit = false) {
         const size_t hop_bytes = (size_t) st.T * (size_t) m_.hp().hc_dim() * sizeof(float);
         for (int d = 0; d < n_dev_; ++d) {
             if (d > 0) {
                 ops_->copy_peer(d, q4_dev_forward_res(parts_[(size_t) d].f), d - 1,
                                 q4_dev_forward_res(parts_[(size_t) (d - 1)].f), hop_bytes);
             }
-            run_stage(parts_[(size_t) d], st, do_argmax && d == head_dev_ && st.n_out > 0);
+            run_stage(parts_[(size_t) d], st, do_argmax && d == head_dev_ && st.n_out > 0,
+                      do_win_commit && d == head_dev_ && st.n_out > 0);
         }
     }
 
@@ -5314,7 +5400,9 @@ class dev_backend final : public q4::backend {
         }
         const bool     is_pascal = (hp_dev.di.backend == "cuda" && hp_dev.di.cc >= 60 && hp_dev.di.cc < 70);
         const bool     fuse_pick =
-            pick != nullptr && ((n_dev_ > 1 && (hp_dev.di.backend == "hip" || hp_dev.di.cc == 70)) || is_pascal);
+            pick != nullptr &&
+            ((n_dev_ > 1 && (hp_dev.di.backend == "hip" || hp_dev.di.cc == 70)) || is_pascal ||
+             (hp_dev.di.backend == "hip" && hp_dev.di.arch.compare(0, 7, "gfx1100") == 0));
         const uint64_t dv_tag    = (uint64_t) (uint32_t) (hp_dev.f.draft_vocab >> 7);
         const uint64_t base_key  = ((uint64_t) (uint32_t) st.slot & 0xffffull) |
                                    (((uint64_t) (uint32_t) parity & 1ull) << 16) |
@@ -5405,7 +5493,8 @@ class dev_backend final : public q4::backend {
 
     void clear(int32_t s) {
         if (win_seq_ == s) {
-            win_seq_ = -1;
+            win_seq_           = -1;
+            win_committed_len_ = -1;
         }
         seqs_[(size_t) s].cells.clear();
         seqs_[(size_t) s].recent_toks.clear();
@@ -5502,6 +5591,7 @@ class dev_backend final : public q4::backend {
     int32_t                          win_cap_  = 0;
     int32_t                          win_seq_  = -1;
     int64_t                          win_len0_ = 0, win_len1_ = 0;
+    int64_t                          win_committed_len_ = -1;
     uint32_t                         kv_type_   = q4::T_F16;
     uint32_t                         fast_mask_ = 0;
     int32_t                          prefill_   = -1;
@@ -5600,6 +5690,7 @@ class dev_backend final : public q4::backend {
     void *                           argmax_scratch_ = nullptr;
     int32_t *                        argmax_out_dev_ = nullptr;
     uint8_t *                        bp4_ctrl_       = nullptr;
+    int32_t *                        win_commit_dev_ = nullptr;
     q4w_plan                         plan_;
     std::unique_ptr<q4_expert_tiers> tiers_;
     std::unique_ptr<q4_kv_pages>     pages_;

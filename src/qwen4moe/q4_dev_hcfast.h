@@ -37,6 +37,22 @@ inline int q4_moe_bf16_mode() {
     return mode;
 }
 
+struct q4a_win_commit {
+    const uint8_t * rec            = nullptr;
+    const int32_t * argmax_in      = nullptr;
+    int32_t *       out_buf        = nullptr;  // [0..T-1]: argmax ids, [T]: committed keep (1..T)
+    uint8_t *       slot_dst       = nullptr;
+    const uint8_t * win_base       = nullptr;
+    uint64_t        slot_bytes     = 0;
+    uint32_t        off_tok        = 0;
+    int32_t         T              = 0;
+    int32_t         kpool          = 0;
+    uint32_t        kraw_row_bytes = 0;
+    int32_t         n_qsa          = 0;
+    uint64_t        pool_off[16]   = {};
+    const uint8_t * kraw_base[16]  = {};
+};
+
 class q4_dev_hcfast_ops {
   public:
     virtual ~q4_dev_hcfast_ops() = default;
@@ -62,6 +78,8 @@ class q4_dev_hcfast_ops {
     virtual bool fitq_moe_down_hc(const q4_launch &, const q4a_moe & /*a*/, const float * /*hc_inj*/) {
         return false;
     }
+    virtual bool window_commit(const q4_launch &, const q4a_win_commit & /*a*/) { return false; }
+    virtual void set_head_hi4(bool /*on*/) {}
 };
 
 inline bool q4_dev_moe_pf_up(q4_dev_ops & ops, const q4_launch & l, const q4a_moe & a) {
@@ -156,4 +174,17 @@ inline bool q4_dev_fitq_moe_down_hc(q4_dev_ops & ops, const q4_launch & l, const
         return f->fitq_moe_down_hc(l, a, hc_inj);
     }
     return false;
+}
+
+inline bool q4_dev_window_commit(q4_dev_ops & ops, const q4_launch & l, const q4a_win_commit & a) {
+    if (auto * f = dynamic_cast<q4_dev_hcfast_ops *>(&ops)) {
+        return f->window_commit(l, a);
+    }
+    return false;
+}
+
+inline void q4_dev_set_head_hi4(q4_dev_ops & ops, bool on) {
+    if (auto * f = dynamic_cast<q4_dev_hcfast_ops *>(&ops)) {
+        f->set_head_hi4(on);
+    }
 }

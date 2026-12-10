@@ -1957,6 +1957,75 @@ Q4_DEV void q4k_fitq_amd_plain8_bp4_full(const q4_item & it, const q4a_fitq_amd_
     }
 }
 
+// Path A-hi4: Compact 4-bit hi_plane-only draft logits for built-in MTP drafting (halves head bandwidth).
+template <int NT, int TC>
+Q4_DEV void q4k_fitq_amd_plain8_bp4_hi4(const q4_item & it, const q4a_fitq_amd_bp4 & a) {
+    static_assert(NT == 256, "q4k_fitq_amd_plain8_bp4_hi4: NT must be 256");
+    const int32_t N        = a.mm.w.n_out;
+    const int32_t K        = a.mm.w.n_in;
+    const int32_t tid      = it.tid();
+    const int32_t local_t0 = it.by() * TC;
+    const int32_t log_r    = it.bx() * 32 + (tid >> 3);
+    const int32_t kl       = tid & 7;
+    if (log_r >= N || local_t0 >= a.t_count || a.mm.w.data == nullptr) {
+        return;
+    }
+    const uint8_t * const    base     = a.mm.w.data;
+    const q4_fitq_slice_desc d        = a.mm.w.fitq[0];
+    const int32_t            tc_n     = (a.t_count - local_t0) < TC ? (a.t_count - local_t0) : TC;
+    const int32_t            k4_n     = K >> 2;
+    const int32_t            u4_n     = K >> 5;
+    const uint64_t           row_half = (uint64_t) (K >> 1);
+    const uint8_t * const    hi_row   = base + d.off_streams + (uint64_t) log_r * row_half;
+    const int32_t * const    xq_base  = a.xq + (int64_t) local_t0 * k4_n;
+
+    int32_t acc_hi[TC];
+    Q4_UNROLL for (int ti = 0; ti < TC; ++ti) {
+        acc_hi[ti] = 0;
+    }
+    for (int32_t u4 = kl; u4 < u4_n; u4 += 8) {
+        const uint4   hv = *q4_amd_as_global_u4(hi_row + (uint64_t) u4 * 16ull);
+        const int32_t k4 = u4 << 3;
+        Q4_UNROLL for (int ti = 0; ti < TC; ++ti) {
+            if (ti < tc_n) {
+                const int4 x0 = *reinterpret_cast<const int4 *>(xq_base + (int64_t) ti * k4_n + k4);
+                const int4 x1 = *reinterpret_cast<const int4 *>(xq_base + (int64_t) ti * k4_n + k4 + 4);
+                acc_hi[ti]    = q4k_bp4_dp32(hv, x0, x1, acc_hi[ti]);
+            }
+        }
+    }
+    if ((K & 16) != 0 && kl == 0) {
+        const uint2   hv = *reinterpret_cast<const uint2 *>(hi_row + (uint64_t) u4_n * 16ull);
+        const int32_t k4 = u4_n << 3;
+        Q4_UNROLL for (int ti = 0; ti < TC; ++ti) {
+            if (ti < tc_n) {
+                const int4 x0 = *reinterpret_cast<const int4 *>(xq_base + (int64_t) ti * k4_n + k4);
+                int32_t    sh = acc_hi[ti];
+                sh            = q4_dp4a((int32_t) (hv.x & 0x0f0f0f0fu), x0.x, sh);
+                sh            = q4_dp4a((int32_t) ((hv.x >> 4) & 0x0f0f0f0fu), x0.y, sh);
+                sh            = q4_dp4a((int32_t) (hv.y & 0x0f0f0f0fu), x0.z, sh);
+                sh            = q4_dp4a((int32_t) ((hv.y >> 4) & 0x0f0f0f0fu), x0.w, sh);
+                acc_hi[ti]    = sh;
+            }
+        }
+    }
+    const uint16_t * const s_row_ptr = reinterpret_cast<const uint16_t *>(base + d.off_s_row);
+    const float            sr        = q4_f16_to_f32(s_row_ptr[log_r]);
+    Q4_UNROLL for (int ti = 0; ti < TC; ++ti) {
+        if (ti < tc_n) {
+            int32_t sh = acc_hi[ti];
+            sh += q4_shfl_xor(it, sh, 4);
+            sh += q4_shfl_xor(it, sh, 2);
+            sh += q4_shfl_xor(it, sh, 1);
+            if (kl == 0) {
+                const int32_t rid = local_t0 + ti;
+                const float   val = (16.0f * (float) sh - 120.5f * (float) a.x_sum[rid]) * (a.x_scale[rid] * sr);
+                q4k_fitq_store_epi(a.mm, log_r, a.t_off + rid, val);
+            }
+        }
+    }
+}
+
 // Path B, Kernel 0: Compute ||xq[t]||_2 and initialize q4_bp4_ctrl per output token.
 Q4_DEV void q4k_fitq_amd_bp4_prep(const q4_item & it, unsigned char * lds, const q4a_fitq_amd_bp4 & a) {
     const int32_t rid = it.bx();

@@ -738,7 +738,7 @@ Q4_DEV void q4k_gdn_wy_mat_tc(const q4_item & it, unsigned char * lds, const q4a
         const float * rqp    = xq + (size_t) r * cd + i0 + col0;
         {
             float kv[16];
-#if defined(__gfx1151__)
+#if defined(__gfx1151__) || defined(__gfx1100__)
             if (r < Cc && col0 + 16 <= ks_lim) {
                 const float4 * p4 = reinterpret_cast<const float4 *>(rkp);
                 Q4_UNROLL
@@ -772,7 +772,7 @@ Q4_DEV void q4k_gdn_wy_mat_tc(const q4_item & it, unsigned char * lds, const q4a
         }
         {
             float qv[16];
-#if defined(__gfx1151__)
+#if defined(__gfx1151__) || defined(__gfx1100__)
             if (r < Cc && col0 + 16 <= ks_lim) {
                 const float4 * p4 = reinterpret_cast<const float4 *>(rqp);
                 Q4_UNROLL

@@ -1282,6 +1282,20 @@ struct runner {
             const q4_wdesc & out_w =
                 f.plan->dev.mtp_output.data != nullptr ? f.plan->dev.mtp_output : f.plan->dev.output;
             const int32_t out_nlo = (f.split_head && out_w.data == f.plan->dev.output.data) ? 11 : 0;
+            struct head_hi4_guard {
+                q4_dev_ops * ops;
+                bool         on;
+                head_hi4_guard(q4_dev_ops * p, bool v) : ops(p), on(v) {
+                    if (on) {
+                        q4_dev_set_head_hi4(*ops, true);
+                    }
+                }
+                ~head_hi4_guard() {
+                    if (on) {
+                        q4_dev_set_head_hi4(*ops, false);
+                    }
+                }
+            } hi4g(f.ops, f.fast != 0 && f.kernels2 && !f.split_head && out_w.type == q4::T_FITQ);
             if (f.draft_vocab > 0 && f.draft_vocab < out_w.n_out) {
                 q4_wdesc w_sub = out_w;
                 w_sub.n_out    = f.draft_vocab;

@@ -125,6 +125,10 @@ template <int TC> __global__ void Q4_LAUNCH_BOUNDS(q4k_dec_nt) q4k_dec_q8_0_w1_h
     q4k_dec_q8_0_w1_hip<TC>(q4_item(), a);
 }
 
+template <int TC> __global__ void Q4_LAUNCH_BOUNDS(q4k_dec_nt) q4k_dec_q4_0_w1_hip_entry(const q4a_mm a) {
+    q4k_dec_q4_0_w1_hip<TC>(q4_item(), a);
+}
+
 namespace {
 bool q4g_dec_hip_is_gfx1151() {
     int dev = 0;
@@ -137,7 +141,8 @@ bool q4g_dec_hip_is_gfx1151() {
     }
     q4g_device_prop_t p{};
     const bool        ok = Q4G(GetDeviceProperties)(&p, dev) == Q4G(Success) &&
-                    std::strncmp(p.gcnArchName, "gfx1151", 7) == 0;
+                    (std::strncmp(p.gcnArchName, "gfx1151", 7) == 0 ||
+                     std::strncmp(p.gcnArchName, "gfx1100", 7) == 0);
     cache[dev] = ok ? 2 : 1;
     return ok;
 }
@@ -1069,6 +1074,20 @@ void q4g_dec_mm(q4g_stream_t s, const q4a_mm & a, int scale_cu) {
             default: k = &q4k_dec_q8_0_entry<8, 8>; break;
         }
         Q4_LAUNCH(k, dim3((unsigned) a.w.n_out), dim3((unsigned) q4k_dec_nt), lds, s, a);
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+    } else if (a.w.type == q4::T_Q4_0) {
+        void (*kw)(const q4a_mm) = nullptr;
+        switch (tc) {
+            case 1: kw = &q4k_dec_q4_0_w1_hip_entry<1>; break;
+            case 2: kw = &q4k_dec_q4_0_w1_hip_entry<2>; break;
+            case 4: kw = &q4k_dec_q4_0_w1_hip_entry<4>; break;
+            default: kw = &q4k_dec_q4_0_w1_hip_entry<8>; break;
+        }
+        const unsigned grid = (unsigned) ((a.w.n_out + 7) / 8);
+        Q4_LAUNCH(kw, dim3(grid), dim3((unsigned) q4k_dec_nt), 0u, s, a);
+        Q4G_CHECK(Q4G(GetLastError)());
+        return;
+#endif
     } else {
         throw q4::error("q4g_dec_mm: unsupported type");
     }

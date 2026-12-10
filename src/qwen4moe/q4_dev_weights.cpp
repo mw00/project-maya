@@ -541,6 +541,17 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
             }
         }
     }
+    if (opt.mtp_q4 && opt.mtp) {
+        for (q4w_tensor & e : p.tensors) {
+            if (e.kind == q4w_kind::raw && !e.experts && !e.is_fitq() && e.t != nullptr && e.t->type == q4::T_Q8_0 &&
+                e.t->n_dims >= 2 && e.t->ne[0] > 0 && (e.t->ne[0] % 32) == 0 &&
+                (e.t == w.mtp_output || e.layer == (int) hp.n_layer) && e.t != w.output && e.t != w.tok_embd &&
+                e.t != w.mtp_tok_embd) {
+                e.mtp_q4 = true;
+                e.bytes  = (uint64_t) e.t->nrows() * ((uint64_t) (e.t->ne[0] / 32) * 18ull);
+            }
+        }
+    }
     if (opt.bp4_head && w.output != nullptr && w.output->fq != nullptr && !w.output_tied) {
         const q4::fitq_matrix_desc & md = w.output->fq->slice(0);
         if (md.code < 0 && md.rot_out <= 1 && md.rows_map == nullptr && md.in_perm == nullptr &&
@@ -1351,6 +1362,43 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
                     st.put(e.dptr, qbuf.data(), e.bytes);
                     continue;
                 }
+                if (e.mtp_q4) {
+                    const int64_t  nrows = e.t->nrows();
+                    const int64_t  n_in  = e.t->ne[0];
+                    const uint64_t srb   = (uint64_t) (n_in / 32) * 34ull;
+                    const uint64_t drb   = (uint64_t) (n_in / 32) * 18ull;
+                    const int64_t  chunk = 4096;
+                    const unsigned hw    = std::max(1u, std::thread::hardware_concurrency());
+                    const int      nt    = (int) std::min<unsigned>(hw, 16u);
+                    std::vector<uint8_t> qbuf((size_t) ((uint64_t) std::min(nrows, chunk) * drb), 0u);
+                    const uint8_t *      src = reinterpret_cast<const uint8_t *>(e.t->data);
+                    for (int64_t r0 = 0; r0 < nrows; r0 += chunk) {
+                        const int64_t rn = std::min(chunk, nrows - r0);
+                        auto quant_chunk = [&](int64_t a, int64_t b) {
+                            std::vector<float> frow((size_t) n_in);
+                            for (int64_t rr = a; rr < b; ++rr) {
+                                q4::dequantize_row(q4::T_Q8_0, src + (uint64_t) (r0 + rr) * srb, frow.data(), n_in);
+                                q4::quantize_row(q4::T_Q4_0, frow.data(), qbuf.data() + (uint64_t) rr * drb, n_in);
+                            }
+                        };
+                        if (nt <= 1 || rn < 256) {
+                            quant_chunk(0, rn);
+                        } else {
+                            std::vector<std::thread> pool;
+                            pool.reserve((size_t) nt);
+                            for (int ti = 0; ti < nt; ++ti) {
+                                const int64_t a = (rn * ti) / nt;
+                                const int64_t b = (rn * (ti + 1)) / nt;
+                                pool.emplace_back(quant_chunk, a, b);
+                            }
+                            for (auto & th : pool) {
+                                th.join();
+                            }
+                        }
+                        st.put(e.dptr + (uint64_t) r0 * drb, qbuf.data(), (uint64_t) rn * drb);
+                    }
+                    continue;
+                }
                 st.put(e.dptr, e.t->data, e.bytes);
                 continue;
             }
@@ -1439,6 +1487,9 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
             if (e->dense8) {
                 v.type      = q4::T_I8G128;
                 v.row_bytes = q4_i8g128_row_bytes(v.n_in);
+            } else if (e->mtp_q4) {
+                v.type      = q4::T_Q4_0;
+                v.row_bytes = (uint64_t) (v.n_in / 32) * 18ull;
             }
         } else if (e->dtable != nullptr) {
             v.experts = static_cast<const uint8_t * const *>(e->dtable);
