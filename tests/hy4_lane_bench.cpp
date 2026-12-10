@@ -57,7 +57,7 @@ void fill(std::vector<uint8_t>& w, int type, std::mt19937_64& rng) {
 
 int main(int argc, char** argv) {
     std::string fmt = "iq2_xxs", dump;
-    int tokens = 1, calls = 400, n_exp = 96, threads = -1, q4x = 0;
+    int tokens = 1, calls = 400, n_exp = 96, threads = -1, q4x = 0, K = 16, place = 0;
     for (int i = 1; i + 1 < argc; i += 2) {
         const std::string a = argv[i];
         if (a == "--format") fmt = argv[i + 1];
@@ -67,13 +67,17 @@ int main(int argc, char** argv) {
         else if (a == "--threads") threads = std::atoi(argv[i + 1]);
         else if (a == "--dump") dump = argv[i + 1];
         else if (a == "--q4x") q4x = std::atoi(argv[i + 1]);
+        else if (a == "--k") K = std::atoi(argv[i + 1]);
+        else if (a == "--place") place = std::atoi(argv[i + 1]);
     }
     const int type = type_of(fmt);
     if (type < 0) {
         std::fprintf(stderr, "unknown format %s\n", fmt.c_str());
         return 2;
     }
-    const int E = 1536, F = 1536, K = 16;
+    const int E = 1536, F = 1536;
+    if (K < 1) K = 1;
+    if (K > n_exp) K = n_exp;
     hy4::CpuExperts ex;
     std::string err;
     if (!ex.init(type, type, E, F, err)) {
@@ -98,6 +102,12 @@ int main(int argc, char** argv) {
         for (int e = 0; e < n_exp; ++e) ex.q4x_make(e);
     }
     hy4::Lane lane(threads);
+    if (place && lane.nodes() > 1) {
+        std::atomic<bool> stop{false};
+        std::vector<int> all_e(n_exp);
+        for (int e = 0; e < n_exp; ++e) all_e[(size_t) e] = e;
+        hy4::place_experts(ex, all_e, lane.nodes(), stop);
+    }
     // the calls' entries and activations, fixed by the seed (the same in every run)
     std::vector<std::vector<hy4::CpuEntry>> ent((size_t) calls);
     std::vector<std::vector<float>> xs((size_t) calls);
@@ -140,8 +150,8 @@ int main(int argc, char** argv) {
                 (double) (q4x ? 2 * ex.q4x_gu + ex.q4x_d : 2 * ex.g_stride + ex.d_stride);
     }
     const double mean = sum / calls;
-    std::printf("%s%s tokens %d threads %d: mean %.3f ms (best %.3f), %.1f GB/s mean, hash %016llx\n", fmt.c_str(),
-                q4x ? " q4x" : "", tokens,
+    std::printf("%s%s k %d tokens %d threads %d: mean %.3f ms (best %.3f), %.1f GB/s mean, hash %016llx\n", fmt.c_str(),
+                q4x ? " q4x" : "", K, tokens,
                 lane.threads() + 1, 1e3 * mean, 1e3 * best, bytes / mean / 1e9, (unsigned long long) h);
     return 0;
 }
