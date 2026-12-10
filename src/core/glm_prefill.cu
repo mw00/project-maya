@@ -27,6 +27,7 @@
 #include "maya/core/prefill_chunks.hpp"
 #include "maya/core/prefill_gaps.hpp"
 #include "maya/core/progress.hpp"
+#include "maya/cuda_compat/pascal_gemm.hpp"
 #include "maya/kernels/cpu/exl3_cpu.hpp"
 #include "maya/kernels/cpu/kq_avx512.hpp"
 #include "maya/kernels/dequant_bf16.hpp"
@@ -39,6 +40,7 @@
 #include "maya/prefill/moe_fused_rdna4.hpp"
 #endif
 #include "maya/prefill/moe_mmq.hpp"
+#include "maya/prefill/moe_pascal.hpp"
 
 #include "ggml.h"
 
@@ -71,6 +73,7 @@ namespace maya::core {
 
 namespace gb = maya::kernels::glmb;
 namespace mmq = maya::prefill::mmq;
+namespace pas = maya::prefill::pascal;
 
 // The floats a prompt token's residual rows hold that the next part reads: Flash's four mHC streams (4 x n_embd),
 // GLM-5.3's one (n_embd - glm-dsa writes and reads T x n_embd of R, glm_prefill_dsa.cu).  The split's hand-over copies
@@ -153,6 +156,25 @@ constexpr size_t kMmqSlab = (size_t) 16 << 20;
 // prestaging (PrefillState::pbuf): the buffer's slots on one GPU, the chunk from which it is carved, and the fewest
 // predicted rows an expert is prestaged for (below that it may not be routed at all)
 constexpr int kPreSlots = 160, kPreMinRows = 4;
+// kSplitAutoChunk: the chunk a split's parts pipeline when --prefill is auto (prefill_setup)
+constexpr int kSplitAutoChunk = 1024;
+// The prompt path's Tesla P100 tuning (the staging ring's depth, kSplitAutoChunk) applies only when every GPU this
+// process sees is compute capability 6.0, as the Pascal kernels do; any other card keeps upstream's values (measured
+// on 4x P100 only)
+static bool pascal_prompt_tuning() {
+    static const bool on = [] {
+        int n = 0;
+        if (cudaGetDeviceCount(&n) != cudaSuccess || n <= 0) return false;
+        for (int d = 0; d < n; ++d) {
+            int major = 0, minor = 0;
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d);
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, d);
+            if (major != 6 || minor != 0) return false;
+        }
+        return true;
+    }();
+    return on;
+}
 // resident experts routed by at most kLightRows rows of a chunk take the light kernels (gf::rows_experts) instead of
 // MMQ (MAYA_GLM_PREFILL_LIGHT overrides, 0 = MMQ only); their {slot, r0, nr} ride the bounds array from kLightOff
 constexpr int kLightRows = 32, kLightOff = 6144, kLightMax = (8192 - kLightOff) / 3;
@@ -639,7 +661,7 @@ void x3_run_blas(const X3Lane& L, const uint8_t* blob, int a, int nrows, int r0)
                 blas_ck(cublasGemmEx(L.blas, CUBLAS_OP_T, CUBLAS_OP_N, nff, n, E, &one,
                                      L.w16 + (size_t) r * nff * E, CUDA_R_16F, E, Xr, CUDA_R_16F, E, &zero,
                                      GU + (size_t) c0 * E + (size_t) r * nff, CUDA_R_32F, E,
-                                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                                     CUBLAS_COMPUTE_32F, MAYA_F16_GEMM_ALGO(CUBLAS_GEMM_DEFAULT_TENSOR_OP, n)),
                         "gemm exl3 gate/up");
             }
         }
@@ -651,7 +673,7 @@ void x3_run_blas(const X3Lane& L, const uint8_t* blob, int a, int nrows, int r0)
                                         H16, s);
             blas_ck(cublasGemmEx(L.blas, CUBLAS_OP_T, CUBLAS_OP_N, E, n, nff, &one, L.w16, CUDA_R_16F, nff,
                                  H16, CUDA_R_16F, nff, &zero, GU + (size_t) c0 * E, CUDA_R_32F, E,
-                                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                                 CUBLAS_COMPUTE_32F, MAYA_F16_GEMM_ALGO(CUBLAS_GEMM_DEFAULT_TENSOR_OP, n)),
                     "gemm exl3 down");
         }
         x3::rows_rot_out(GU, E, nrows, E, mat(2).svh, s);
@@ -665,7 +687,7 @@ void x3_run_blas(const X3Lane& L, const uint8_t* blob, int a, int nrows, int r0)
         x3::rows_f16(L.x, E, L.row_tok + r0 + a + c0, n, E, X16, s);
         blas_ck(cublasGemmEx(L.blas, CUBLAS_OP_T, CUBLAS_OP_N, 2 * nff, n, E, &one, L.w16, CUDA_R_16F, E,
                              X16, CUDA_R_16F, E, &zero, GU + (size_t) c0 * E, CUDA_R_32F, E, CUBLAS_COMPUTE_32F,
-                             CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                             MAYA_F16_GEMM_ALGO(CUBLAS_GEMM_DEFAULT_TENSOR_OP, n)),
                 "gemm exl3 gate/up");
     }
     gb::swiglu_rows(GU, GU, nrows, nff, L.limit, s, 2 * nff);
@@ -676,7 +698,7 @@ void x3_run_blas(const X3Lane& L, const uint8_t* blob, int a, int nrows, int r0)
         x3::rows_f16(GU + (size_t) c0 * E, E, nullptr, n, nff, H16, s);
         blas_ck(cublasGemmEx(L.blas, CUBLAS_OP_T, CUBLAS_OP_N, E, n, nff, &one, L.w16, CUDA_R_16F, nff, H16,
                              CUDA_R_16F, nff, &zero, GU + (size_t) c0 * E, CUDA_R_32F, E, CUBLAS_COMPUTE_32F,
-                             CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                             MAYA_F16_GEMM_ALGO(CUBLAS_GEMM_DEFAULT_TENSOR_OP, n)),
                 "gemm exl3 down");
     }
 }
@@ -814,23 +836,27 @@ struct Glm5Model::PrefillState {
     int64_t w16_mmq_elems = 0;   // its size before the FP16 expert products' room (the Volta FP16 rule's test)
     float* w32 = nullptr;
     int64_t w32_elems = 0;
-    // non-resident experts: a ring of NG staging groups of GE slots each (the layer's slot stride apart)
-    static constexpr int NG = 3, GE = 4;
+    // non-resident experts: a ring of NG() staging groups of GE slots each (the layer's slot stride apart)
+    // (3 -> 6 on a Tesla P100: the copy stream ran at most NG * GE experts ahead of the layer's compute, which starts
+    // with the resident experts - the staged copies stalled behind that; 4x P100, 4K prompt: 9 groups alone
+    // 202 -> 213 tok/s, 6 beside the prestage buffer 213 -> 217).  NGMax sizes the event arrays
+    static constexpr int NGMax = 6, GE = 4;
+    static int NG() { return pascal_prompt_tuning() ? NGMax : 3; }
     uint8_t* gbuf = nullptr;
     size_t gstride = 0;
     // pinned: the disk reads' landing ring, nland slots of gstride - deep enough that the reader runs a layer's disk
     // experts ahead of the groups that use them (12 slots kept the reader and the GPU waiting on each other: a 16k
     // prompt on Mercury read the NVMe at ~0.7 of its ~2.9 GB/s); MAYA_GLM_PREFILL_LAND=<slots>, at least NG * GE
     uint8_t* gpin = nullptr;
-    int nland = NG * GE;
-    cudaEvent_t ev_ready[NG] = {}, ev_free[NG] = {};
+    int nland = NG() * GE;
+    cudaEvent_t ev_ready[NGMax] = {}, ev_free[NGMax] = {};
     // DUAL-LINK PROMPT (MAYA_GLM_DUAL_PREFILL=1, a two-GPU split whose halves run one after the other): the idle
     // other GPU stages every second expert of a group - host -> its own (idle) gbuf over ITS PCIe link, then peer to
     // peer into this gbuf over NVLink - so a group arrives through both links.  help: that GPU while this half runs
     // (prefill_run sets it), ev_hready: its copies of group b landed (events on its device)
     Glm5Model* help = nullptr;
     int help_dev = -1;
-    cudaEvent_t ev_hready[NG] = {};
+    cudaEvent_t ev_hready[NGMax] = {};
     uint64_t staged_help = 0;
     cudaEvent_t ev_hidle = nullptr;   // (on this GPU) its compute stream's queued work, before it helps the other
     // THE WAITING PART COMPUTES (MAYA_GLM_PREFILL_CALC=1, Glm5Model::calc_prefill_ready: two parts whose halves run
@@ -872,7 +898,7 @@ struct Glm5Model::PrefillState {
     } cb;
     bool cb_used = false;            // this part computed a share since its own half: its iota is to be set up again
     int* cplan_h = nullptr;          // 4096 base + 4096 bounds
-    cudaEvent_t cev_plan = nullptr, cev_t0 = nullptr, cev_ready[NG] = {}, cev_free[NG] = {}, cev_done[kCalcPieces] = {};
+    cudaEvent_t cev_plan = nullptr, cev_t0 = nullptr, cev_ready[NGMax] = {}, cev_free[NGMax] = {}, cev_done[kCalcPieces] = {};
     cudaEvent_t ev_turn = nullptr;   // (prefill_run) a half's start: this part's other streams wait for its compute stream
     // the calculating part's buffers for chunks of T tokens and ring slots of `stride`, in this part's carve: the
     // arena (rows + layer scratch) and, when the ring fits there, gbuf - what is idle until this part's own half.
@@ -887,7 +913,7 @@ struct Glm5Model::PrefillState {
         if (cb.T == Tn && cb.stride == stride && cb.space == space) return true;
         cb = CalcBufs{};
         const size_t ring_one = (size_t) GE * stride;
-        const bool ring_in_gbuf = gbuf != nullptr && gbuf_bytes >= (size_t) NG * ring_one;
+        const bool ring_in_gbuf = gbuf != nullptr && gbuf_bytes >= (size_t) NG() * ring_one;
         const auto lay = [&](uint8_t* base, int W, int ng) {
             Carve c{base};
             CalcBufs b;
@@ -909,7 +935,7 @@ struct Glm5Model::PrefillState {
         };
         // the window: every row the share could have (T x K), at least the chunk's T (one expert's most), as space allows;
         // the ring: NG groups, else 2
-        for (int ng = NG; ng >= 2; --ng) {
+        for (int ng = NG(); ng >= 2; --ng) {
             const auto fixed = lay(nullptr, 0, ng).second;
             if (fixed + (size_t) Tn * E * sizeof(float) > space) continue;
             const size_t rows = (space - fixed) / ((size_t) E * sizeof(float));
@@ -1420,7 +1446,10 @@ bool Glm5Model::prefill_setup(std::string& err) {
     // MAYA_GLM_PREFILL_MB=<MB> fixes what may be lent.
     const std::string mode = prefill_mode();
     const bool is_auto = mode == "auto";
-    const int64_t auto_max = n_parts_ == 1 ? 32768 : 8192;
+    // a split's parts pipeline chunks, so on a P100 split auto stops at kSplitAutoChunk: 8192 cut a 4K prompt into ONE
+    // chunk that no part overlaps with another, and its buffers took 2.3 GB of the pool (4x P100: 4K prompt 162-205
+    // tok/s, 1024 254); other cards keep 8192
+    const int64_t auto_max = n_parts_ == 1 ? 32768 : pascal_prompt_tuning() ? kSplitAutoChunk : 8192;
     const int64_t ceiling = is_auto ? auto_max : (int64_t) std::atoll(mode.c_str());
     // the pool to come: `per` slots a layer over the tier layers, as fast_setup sizes it from the same free VRAM
     size_t dev_free = 0, dev_total = 0;
@@ -1447,7 +1476,7 @@ bool Glm5Model::prefill_setup(std::string& err) {
     const char* pct_env = getenv("MAYA_PREFILL_LEND_PCT");
     const char* mb_env = getenv("MAYA_GLM_PREFILL_MB");
     const size_t fixed_bytes = mb_env ? (size_t) (std::atof(mb_env) * 1048576.0) : SIZE_MAX;
-    const size_t gbuf = has_moe ? glmd::mmq_group_ring_bytes(PrefillState::NG, PrefillState::GE, gstride) : 0;   // glm-dsa B15.2: a 512-B tail a group
+    const size_t gbuf = has_moe ? glmd::mmq_group_ring_bytes(PrefillState::NG(), PrefillState::GE, gstride) : 0;   // glm-dsa B15.2: a 512-B tail a group
     // the prestage buffer (the ring): one GPU (a split's parts hold most of their experts); MAYA_GLM_PRESTAGE=<slots>
     int ring_max = has_moe && (n_parts_ == 1 || glmpfs::split_prestage(g.arch == GlmArch::GlmDsa, n_parts_)) ? kPreSlots : 0;   // glm-dsa B9.9: a glm-dsa split's parts too
     if (const char* v = getenv("MAYA_GLM_PRESTAGE")) ring_max = has_moe ? std::max(0, std::atoi(v)) : 0;
@@ -1598,7 +1627,7 @@ bool Glm5Model::prefill_setup(std::string& err) {
         // the landing ring: ~3% of the free RAM per device (it is pinned before the RAM tier measures what is left,
         // so it comes out of that tier), 12 to 96 slots; halved while the pinning fails.  96 slots let the second
         // GPU of a split read ahead through a whole layer (2x V100, 30 GB RAM: its disk waits 31 s -> 3-6 s, +1%)
-        constexpr int kMinLand = PrefillState::NG * PrefillState::GE;
+        const int kMinLand = PrefillState::NG() * PrefillState::GE;
         int want = (int) std::min<int64_t>(96, std::max<int64_t>(kMinLand, (int64_t) (0.03 * (double) avail_ram_bytes() /
                                                                                       (double) gstride)));
         // On an APU these pinned pages compete with the expert pool. A small
@@ -1668,7 +1697,7 @@ bool Glm5Model::prefill_setup(std::string& err) {
             events_ok = false;
         }
     };
-    for (int b = 0; b < PrefillState::NG; ++b) {
+    for (int b = 0; b < PrefillState::NG(); ++b) {
         create_event(S->ev_ready[b], cudaEventDisableTiming);
         create_event(S->ev_free[b], cudaEventDisableTiming);
     }
@@ -1832,7 +1861,7 @@ size_t glm_prefill_lend_bytes(const Glm5Geometry& g, size_t T, bool has_kda, boo
     if (const char* v = getenv("MAYA_GLM_PREFILL_SUB")) sub_env = std::clamp(std::atoi(v), 16, 8192);
     const auto pu = chunk_bytes(g, T, has_kda, has_dsa, has_dense, has_moe, max_pools, sub_env, mtp, kv_stage);
     const auto ws = weight_scratch(g, has_dsa);
-    const size_t gbuf = has_moe ? glmd::mmq_group_ring_bytes(Glm5Model::PrefillState::NG, Glm5Model::PrefillState::GE,
+    const size_t gbuf = has_moe ? glmd::mmq_group_ring_bytes(Glm5Model::PrefillState::NG(), Glm5Model::PrefillState::GE,
                                                             gstride) : 0;
     return prefill_layout_bytes(pu.first + pu.second, ws.first, ws.second, kPfWorkspace, gbuf);
 }
@@ -1939,7 +1968,7 @@ bool Glm5Model::prefill_lend(std::string& err) {
     }
     // the borrowed memory holds expert bytes: what the prompt path reads before writing is set up again
     mmq::iota(S->iota, (int64_t) S->T_bound * g_.n_exp_used + mmq::IDS_PAD, F->cs);
-    for (int b = 0; b < PrefillState::NG; ++b) cudaEventRecord(S->ev_free[b], F->cs);
+    for (int b = 0; b < PrefillState::NG(); ++b) cudaEventRecord(S->ev_free[b], F->cs);
     if (S->ev_pfree) cudaEventRecord(S->ev_pfree, F->cs);
     S->pre_layer = -1;
     if (!glmfast::cuda_ok(cudaStreamSynchronize(F->cs), "glm prefill lend", err)) return false;
@@ -2255,7 +2284,7 @@ void Glm5Model::prefill_destroy() {
     if (S->kv_free) cudaEventDestroy(S->kv_free);
     S->mq.reset();
     if (S->blas) cublasDestroy(S->blas);
-    for (int b = 0; b < PrefillState::NG; ++b) {
+    for (int b = 0; b < PrefillState::NG(); ++b) {
         if (S->ev_ready[b]) cudaEventDestroy(S->ev_ready[b]);
         if (S->ev_free[b]) cudaEventDestroy(S->ev_free[b]);
         if (S->ev_hready[b]) cudaEventDestroy(S->ev_hready[b]);
@@ -2264,7 +2293,7 @@ void Glm5Model::prefill_destroy() {
     // (MAYA_GLM_PREFILL_CALC's: every event of this part's lives on this GPU)
     for (cudaEvent_t e : {S->ev_xh, S->ev_cpart, S->ev_ca0, S->ev_a1, S->cev_plan, S->cev_t0, S->ev_turn})
         if (e) cudaEventDestroy(e);
-    for (int b = 0; b < PrefillState::NG; ++b) {
+    for (int b = 0; b < PrefillState::NG(); ++b) {
         if (S->cev_ready[b]) cudaEventDestroy(S->cev_ready[b]);
         if (S->cev_free[b]) cudaEventDestroy(S->cev_free[b]);
     }
@@ -2454,10 +2483,29 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 S->lt->f16(X16, w16_buf, Y + r0, Tn, n, Kd, ldy, beta);
                 continue;
             }
+#else
+            // compute < 6.1 (no tensor cores): cuBLAS's FP16 x FP16 -> F32 runs at the FP32 rate; the HFMA2 kernel
+            // is 1.8x that on the big projections (MAYA_GLM_PREFILL_PASCAL_DENSE=0 keeps cuBLAS)
+            if (beta == 0.0f) {
+                pas::Dense dd;
+                dd.w = S->w16;
+                dd.n = n;
+                dd.k = Kd;
+                dd.x = X16;
+                dd.ld_x = ldx;
+                dd.t = Tn;
+                dd.y = Y + r0;
+                dd.ld_y = ldy;
+                if (pas::dense_usable(dd)) {
+                    pas::dense_run(dd, s);
+                    continue;
+                }
+            }
 #endif
             const cublasStatus_t st = cublasGemmEx(S->blas, CUBLAS_OP_T, CUBLAS_OP_N, n, Tn, Kd, &one, w16_buf,
                                                    CUDA_R_16F, Kd, X16, CUDA_R_16F, ldx, &beta, Y + r0, CUDA_R_32F, ldy,
-                                                   CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                                                   CUBLAS_COMPUTE_32F,
+                                                   MAYA_F16_GEMM_ALGO(CUBLAS_GEMM_DEFAULT_TENSOR_OP, Tn));
             gemm_fail(st, "gemm f16", w16_buf, X16, Y + r0, n, Tn, Kd, Kd, ldx, ldy);
             blas_ck(st, "gemm f16");
         }
@@ -3609,11 +3657,15 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         // after the MMQ product's, which sees them as empty
         static const int light_env = [] {   // (stable products: none - only a resident expert can take them)
             const char* v = getenv("MAYA_GLM_PREFILL_LIGHT");
-            return v ? std::atoi(v) : prefill_stable() ? 0 : kLightRows;
+            return v ? std::atoi(v) : prefill_stable() ? 0 : kLightRows;   // (the Pascal expert product overrides this default below)
         }();
+        // (the Pascal expert product takes every expert unless MAYA_GLM_PREFILL_LIGHT says otherwise: it decodes
+        // a weight tile once for up to 64 rows, the light kernels' cost per row stays high)
         const auto lt_ok = [](int t) { return t == 16 || t == 18 || t == 19; };
         static const int light_layer = getenv("MAYA_GLM_PREFILL_LIGHT_LAYER") ? std::atoi(getenv("MAYA_GLM_PREFILL_LIGHT_LAYER")) : -1;
-        const int light_rows = lt_ok(Ly.gu_type) && lt_ok(Ly.d_type) && (light_layer < 0 || il == light_layer) ? light_env : 0;
+        static const bool light_set = getenv("MAYA_GLM_PREFILL_LIGHT") != nullptr;
+        const int light_pick = !light_set && pas::usable(Ly.gu_type, Ly.d_type, E, nff) ? 0 : light_env;
+        const int light_rows = lt_ok(Ly.gu_type) && lt_ok(Ly.d_type) && (light_layer < 0 || il == light_layer) ? light_pick : 0;
         int n_light = 0, rows_mmq = 0;
         int b_pre = -1, rows_pre = 0, max_pre = 0;   // the prestaged set: its bounds, rows and largest expert
         const int pre_n = S->pre_layer == il ? (int) S->pre_e.size() : 0;
@@ -4183,6 +4235,8 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 }
             }
         };
+        // Pascal (no dp4a): FP32 activations against weights decoded to shared memory, in place of MMQ's emulated dots
+        const bool pascal_mm = pas::usable(Ly.gu_type, Ly.d_type, E, nff);
 #if defined(MAYA_HIP_PREFILL_FUSED)
         // X is rounded once per token; the fused GU epilogue writes rounded H.
         // The shared scratch reserves the larger of the two activation formats.
@@ -4220,6 +4274,40 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                         continue;
                     }
 #endif
+                    if (pascal_mm) {
+                        float* GU = M.OUTP + (size_t) o * E;
+                        pas::Product gp;
+                        gp.w = wbase + (size_t) i0 * stride;
+                        gp.type = Ly.gu_type;
+                        gp.w_rows = 2 * nff;
+                        gp.w_cols = E;
+                        gp.expert_bytes = stride;
+                        gp.n = i1 - i0;
+                        gp.x = S->x;
+                        gp.ld_x = E;
+                        gp.row_map = M.row_tok + r0;
+                        gp.bounds = d_bounds + i0;
+                        gp.max_rows = max_rows;
+                        gp.dst = GU - (size_t) a * (2 * nff);
+                        gp.ld_dst = 2 * nff;
+                        gp.f16 = pas::f16_default();
+                        pas::run(gp, s);
+                        gb::swiglu_rows(GU, GU, nrows, nff, g.swiglu_exp, s, 2 * nff);   // (h in each row's first n_ff floats)
+                        pas::Product dp = gp;
+                        dp.w = wbase + (size_t) i0 * stride + Ly.down_off;
+                        dp.type = Ly.d_type;
+                        dp.w_rows = E;
+                        dp.w_cols = nff;
+                        dp.x = GU - (size_t) a * (2 * nff);
+                        dp.ld_x = 2 * nff;
+                        dp.row_map = nullptr;
+                        dp.dst = M.OUTP + (size_t) (o - a) * E;
+                        dp.ld_dst = E;
+                        pas::run(dp, s);
+                        S->mark("moe_pascal", s);
+                        i0 = i1;
+                        continue;
+                    }
                     float* GU = M.OUTP + (size_t) o * E;   // 2 * n_ff == n_embd: the set's own OUTP rows hold its gate/up
                     if (wmma && !wmma_fell_back) {
                         // the FP16 tensor-core products: the part's rows gathered from S->x into Xq (the q8_1 sizing
@@ -4373,7 +4461,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 x3::rows_f16(S->x, E, M.row_tok + r0 + a + c0, n, E, X16, s);
                 blas_ck(cublasGemmEx(S->blas, CUBLAS_OP_T, CUBLAS_OP_N, 2 * nff, n, E, &one, S->w16, CUDA_R_16F, E,
                                      X16, CUDA_R_16F, E, &zero, G2 + (size_t) c0 * ldg, CUDA_R_32F, ldg,
-                                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                                     CUBLAS_COMPUTE_32F, MAYA_F16_GEMM_ALGO(CUBLAS_GEMM_DEFAULT_TENSOR_OP, n)),
                         "gemm q gate/up");
             }
             gb::swiglu_rows(G2, G2, nrows, nff, g.swiglu_exp, s, 2 * nff);
@@ -4384,7 +4472,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 x3::rows_f16(G2 + (size_t) c0 * ldg, ldg, nullptr, n, nff, H16, s);
                 blas_ck(cublasGemmEx(S->blas, CUBLAS_OP_T, CUBLAS_OP_N, E, n, nff, &one, S->w16, CUDA_R_16F, nff, H16,
                                      CUDA_R_16F, nff, &zero, GU + (size_t) c0 * E, CUDA_R_32F, E, CUBLAS_COMPUTE_32F,
-                                     CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                                     MAYA_F16_GEMM_ALGO(CUBLAS_GEMM_DEFAULT_TENSOR_OP, n)),
                         "gemm q down");
             }
         };
@@ -4524,13 +4612,13 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         const int ev_base = (int) S->sn;
         for (size_t gi = 0; gi < groups.size(); ++gi) {
             const Group& gr = groups[gi];
-            const int b = (int) (gi % PrefillState::NG);
+            const int b = (int) (gi % PrefillState::NG());
             uint8_t* gdst = S->gbuf + glmd::mmq_group_offset(b, PrefillState::GE, P.stride);   // glm-dsa B15.2
             if (S->stages) S->stage_mark(F->copy);   // the lane's last copy is in: from here it waits for the ring
             cudaStreamWaitEvent(F->copy, S->ev_free[b], 0);
             Glm5Model* const H = S->help;
             bool h_used = false;
-            const size_t h_stride = H != nullptr ? H->pf_->gbuf_bytes / ((size_t) PrefillState::NG * PrefillState::GE) : 0;
+            const size_t h_stride = H != nullptr ? H->pf_->gbuf_bytes / ((size_t) PrefillState::NG() * PrefillState::GE) : 0;
             if (S->stages) S->stage_mark(F->copy);   // the group's staging slot is free
             const int dk0 = dk;
             for (int j = 0; j < gr.n; ++j) {
@@ -5376,7 +5464,7 @@ bool Glm5Model::dual_prefill_ready() {
     for (Glm5Model* m : {this, B}) {
         Glm5Model* o = m == this ? B : this;
         cudaSetDevice(o->dev_);
-        for (int b = 0; b < PrefillState::NG; ++b)
+        for (int b = 0; b < PrefillState::NG(); ++b)
             if (cudaEventCreateWithFlags(&m->pf_->ev_hready[b], cudaEventDisableTiming) != cudaSuccess) {
                 cudaSetDevice(dev_);
                 return false;
@@ -5423,7 +5511,7 @@ bool Glm5Model::calc_prefill_ready() {
         ev(S->cev_plan, cudaEventDisableTiming);
         ev(S->cev_t0, 0);
         ev(S->ev_turn, cudaEventDisableTiming);
-        for (int b = 0; b < PrefillState::NG; ++b) {
+        for (int b = 0; b < PrefillState::NG(); ++b) {
             ev(S->cev_ready[b], cudaEventDisableTiming);
             ev(S->cev_free[b], cudaEventDisableTiming);
         }
