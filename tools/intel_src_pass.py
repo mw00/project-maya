@@ -411,7 +411,7 @@ LINE_PATCH = {
 }
 # maya-hy4's AMD-only conditions (KEEP_AMD above): AMD's device names (gcnArchName), occupancy attribute, register pins
 # and the K-quants' minimum forms its ROCm build chose; Intel takes NVIDIA's plain side
-KEEP_AMD.update({"src/hy4/hy4_kernels.cu": (1287, 3509), "src/hy4/hy4_model.cu": (3253, 3370),
+KEEP_AMD.update({"src/hy4/hy4_kernels.cu": (1287, 3509), "src/hy4/hy4_model.cu": (3310, 3427),
                  "src/hy4/hy4_vision.cu": (425,), "src/ds4/ds4_iq.cu": (512, 530, 2169, 2515)})
 
 
