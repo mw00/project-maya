@@ -33,41 +33,61 @@ constexpr int q4k_attn_p4_hd  = 256;
 
 Q4_HD size_t q4k_attn_p4_lds() {
     // s_KV[16][256] float (16384 B) + s_p[8][4][16] float (2048 B) + s_kr[16] + s_vr[16] ptrs (256 B) + s_cp[16*3]
+    // + s_raw[16*272] (4352 B for coalesced uint4 Q8_0 staging)
     return (size_t) q4k_attn_p4_bk * (size_t) q4k_attn_p4_hd * sizeof(float) +
            8u * 4u * (size_t) q4k_attn_p4_bk * sizeof(float) +
-           2u * (size_t) q4k_attn_p4_bk * sizeof(void *) + (size_t) q4k_attn_p4_bk * 3u * sizeof(int32_t) + 64u;
+           2u * (size_t) q4k_attn_p4_bk * sizeof(void *) + (size_t) q4k_attn_p4_bk * 3u * sizeof(int32_t) +
+           (size_t) q4k_attn_p4_bk * 272u + 80u;
 }
 
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610 && __CUDA_ARCH__ < 700
 
 static __device__ __forceinline__ void q4k_attnp4_load_tile(
-    float * s_kv, const uint8_t * const * rows, uint32_t kt, int tid) {
+    float * s_kv, uint8_t * s_raw, const uint8_t * const * rows, uint32_t kt, int tid) {
     // 256 threads load 16 rows x 256 floats:
     //   row = tid >> 4 (0..15), seg = tid & 15 (0..15 -> 16 elements starting at seg*16)
     const int             r   = tid >> 4;
     const int             seg = tid & 15;
     const int             d0  = seg << 4;
-    const uint8_t * const src = rows[r];
     float * const         dst = s_kv + r * 256 + d0;
-    if (src == nullptr) {
-        Q4_UNROLL for (int i = 0; i < 16; ++i) {
-            dst[i] = 0.0f;
-        }
-        return;
-    }
     if (kt == q4a_kv_q8_0) {
-        const int       blk = seg >> 1;        // 0..7 (each Q8_0 block = 32 elems = 2 segs of 16)
-        const int       hlf = (seg & 1) << 4;  // 0 or 16
-        const uint8_t * bp  = src + blk * 34;
+        // Coalesced uint4 staging of all 16 Q8_0 rows (16 x 272 B = 272 x uint4, 16-byte aligned).
+        uint4 * const raw4 = reinterpret_cast<uint4 *>(s_raw);
+        for (int idx = tid; idx < 272; idx += q4k_attn_p4_nt) {
+            const int             rr  = (idx * 3856) >> 16;  // exact idx / 17 for 0..271
+            const int             c16 = idx - rr * 17;
+            const uint8_t * const sp  = rows[rr];
+            raw4[idx]                 = (sp != nullptr) ? reinterpret_cast<const uint4 *>(sp)[c16]
+                                                        : make_uint4(0u, 0u, 0u, 0u);
+        }
+        __syncthreads();
+        if (rows[r] == nullptr) {
+            Q4_UNROLL for (int i = 0; i < 16; ++i) {
+                dst[i] = 0.0f;
+            }
+            return;
+        }
+        const int        blk = seg >> 1;        // 0..7 (each Q8_0 block = 32 elems = 2 segs of 16)
+        const int        hlf = (seg & 1) << 4;  // 0 or 16
+        const uint8_t *  bp  = s_raw + r * 272 + blk * 34;
         const uint16_t * hp2 = reinterpret_cast<const uint16_t *>(bp);
-        const float     sc  = q4_f16_to_f32(hp2[0]);
+        const float      sc  = q4_f16_to_f32(hp2[0]);
         const uint16_t * qp2 = reinterpret_cast<const uint16_t *>(bp + 2 + hlf);
         Q4_UNROLL for (int i = 0; i < 8; ++i) {
             const uint16_t v2 = qp2[i];
             dst[2 * i + 0]    = (float) (int8_t) (v2 & 0xffu) * sc;
             dst[2 * i + 1]    = (float) (int8_t) (v2 >> 8) * sc;
         }
-    } else if (kt == q4a_kv_f16) {
+        return;
+    }
+    const uint8_t * const src = rows[r];
+    if (src == nullptr) {
+        Q4_UNROLL for (int i = 0; i < 16; ++i) {
+            dst[i] = 0.0f;
+        }
+        return;
+    }
+    if (kt == q4a_kv_f16) {
         const uint16_t * hp = reinterpret_cast<const uint16_t *>(src) + d0;
         Q4_UNROLL for (int i = 0; i < 16; ++i) {
             dst[i] = q4_f16_to_f32(hp[i]);
@@ -108,9 +128,10 @@ Q4_DEV void q4k_attn_p4_pf(const q4_item & it, unsigned char * lds, const q4a_at
     unsigned char *  p    = lds;
     float * const    s_kv = q4_lds_take<float>(p, (size_t) q4k_attn_p4_bk * 256u);
     float * const    s_p  = q4_lds_take<float>(p, 8u * 4u * (size_t) q4k_attn_p4_bk);
-    const uint8_t ** s_kr = q4_lds_take<const uint8_t *>(p, q4k_attn_p4_bk);
-    const uint8_t ** s_vr = q4_lds_take<const uint8_t *>(p, q4k_attn_p4_bk);
-    int32_t * const  s_cp = q4_lds_take<int32_t>(p, (size_t) q4k_attn_p4_bk * 3u);
+    const uint8_t ** s_kr  = q4_lds_take<const uint8_t *>(p, q4k_attn_p4_bk);
+    const uint8_t ** s_vr  = q4_lds_take<const uint8_t *>(p, q4k_attn_p4_bk);
+    int32_t * const  s_cp  = q4_lds_take<int32_t>(p, (size_t) q4k_attn_p4_bk * 3u);
+    uint8_t * const  s_raw = reinterpret_cast<uint8_t *>(q4_lds_take<uint4>(p, (size_t) q4k_attn_p4_bk * 17u));
 
     // Check if all tokens in this BQ=4 CTA use dense causal attention (either kp == 0, or QSA selected all pools).
     bool dense_causal = true;
@@ -180,7 +201,7 @@ Q4_DEV void q4k_attn_p4_pf(const q4_item & it, unsigned char * lds, const q4a_at
             q4_sync(it);
 
             // Load K tile into s_kv[16][256]
-            q4k_attnp4_load_tile(s_kv, s_kr, kt, tid);
+            q4k_attnp4_load_tile(s_kv, s_raw, s_kr, kt, tid);
             q4_sync(it);
 
             // QK^T for all 4 heads per warp in 1 pass over s_kv; store probabilities in wp_smem[4][16] to avoid spills.
@@ -260,7 +281,7 @@ Q4_DEV void q4k_attn_p4_pf(const q4_item & it, unsigned char * lds, const q4a_at
 
             q4_sync(it);
             // Load V tile into s_kv[16][256]
-            q4k_attnp4_load_tile(s_kv, s_vr, kt, tid);
+            q4k_attnp4_load_tile(s_kv, s_raw, s_vr, kt, tid);
             q4_sync(it);
 
             // PV accumulate for all 4 heads in 1 pass over s_kv
@@ -336,7 +357,7 @@ Q4_DEV void q4k_attn_p4_pf(const q4_item & it, unsigned char * lds, const q4a_at
             }
             q4_sync(it);
 
-            q4k_attnp4_load_tile(s_kv, s_kr, kt, tid);
+            q4k_attnp4_load_tile(s_kv, s_raw, s_kr, kt, tid);
             q4_sync(it);
 
             float sc[q4k_attn_p4_bk];
@@ -374,7 +395,7 @@ Q4_DEV void q4k_attn_p4_pf(const q4_item & it, unsigned char * lds, const q4a_at
             mv = mn;
 
             q4_sync(it);
-            q4k_attnp4_load_tile(s_kv, s_vr, kt, tid);
+            q4k_attnp4_load_tile(s_kv, s_raw, s_vr, kt, tid);
             q4_sync(it);
 
             Q4_UNROLL for (int j = 0; j < q4k_attn_p4_bk; ++j) {
