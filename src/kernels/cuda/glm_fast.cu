@@ -7,6 +7,7 @@
 // glm_pack_test pins on the real model.
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/kernels/glm_batch.hpp"   // mla_decode_v70 (Volta)
+#include "maya/kernels/glm_v100.hpp"
 #include "maya/kernels/exl3.hpp"
 #if defined(MAYA_USE_HIP)
 #include "maya/kernels/glm_expert_bench.hpp"
@@ -6689,8 +6690,10 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
                 mvc_launch<12>(b, acc, nc, s);
             else if (T == 13)
                 mvc_launch<13>(b, acc, nc, s);
-            else if (T == 14)
-                mvc_launch<14>(b, acc, nc, s);
+            else if (T == 14) {
+                if (!maya::kernels::glm_v100::mvc_q6_k(b.j, b.n, nc, g_skip, s))
+                    mvc_launch<14>(b, acc, nc, s);
+            }
 #if !defined(MAYA_USE_HIP)
             else if (use_bf16_w1) {
                 const int nw = (nc + 1) / 2;
@@ -6773,6 +6776,7 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
                 }
             if (m == 0) continue;
             b.n = m;
+            if (T == 14 && maya::kernels::glm_v100::mv_q6_k(b.j, b.n, g_skip, s)) continue;
 #if !defined(MAYA_USE_HIP)
             if (pr > 0) {
                 if (pr == 2) mv_q6_p100_kernel<2><<<acc, 256, xs_bytes, s>>>(b);
@@ -7091,6 +7095,10 @@ void embed_streams(const float* emb, float* R, int n_embd, cudaStream_t s) {
 }
 
 void kda_prep(const KdaPrepArgs& a, cudaStream_t s) {
+    if (maya::kernels::glm_v100::kda_prep(a, s)) {
+        launch_check("kda_prep v100");
+        return;
+    }
     kda_prep_kernel<<<dim3(a.n_head, 11), 128, 0, s>>>(a);   // 3 conv roles + 2 x 4 gate quarters
     launch_check("kda_prep");
 }
