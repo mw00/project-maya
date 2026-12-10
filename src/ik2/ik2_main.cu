@@ -2763,6 +2763,9 @@ void pfx_exp(const Model& M, const Layer& Ly, int l, int e, int cnt_e, int st_e)
 void pfx_take(Work& X, int e, int cnt_e, int st_e, int C);
 void pfx_end();
 
+#ifdef MAYA_USE_HIP
+static const uint8_t* hip_lent_ptr(size_t key);
+#endif
 void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq16, const int* top, const float* w,
                      const float* r_in, float* h_out, Work& W, ExpertCache& EC, double& t_exp,
                      bool defer_add = false, bool* did_defer = nullptr, int ps_ovr = -1, float* tmp_ovr = nullptr) {
@@ -2854,6 +2857,10 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
 #endif
                 const int ks = s < 0 && g_offs.keep ? g_offs.keep_loc[(size_t) l * c.E + e] : -1;
                 if (s >= 0) X.slot_ptrs[e] = P.at(s), X.hit_exps.push_back(e);
+#ifdef MAYA_USE_HIP
+                else if (const uint8_t* lp = hip_lent_ptr((size_t) l * c.E + e))
+                    X.slot_ptrs[e] = (uint8_t*) lp, X.hit_exps.push_back(e);
+#endif
                 else if (ks >= 0) {   // (a kept staging slot: read in place, as the tier's)
                     const auto& sk = g_offs.stage[g_offs.pool[l]];
                     X.slot_ptrs[e] = sk.data + (size_t) ks * sk.sb, X.hit_exps.push_back(e);
@@ -3638,6 +3645,8 @@ struct TwoGpu {
     bool hip_mail = false, hip_mail_sum = false, hip_mail_fix = false, hip_mail_trace = false;
     int hip_mail_f16 = 0;   // 0=F32, 1=FP16 both ways, 2=FP16 x (rounded in-place) + int32 associative y
     int hip_mail_q8 = 0;    // 0=off, 1=Q8 both ways, 2=Q8 x (rounded in-place) + int32 associative y
+    std::vector<const uint8_t*> tab_h;     // [n_layer * E] authoritative peer VRAM pointers (unmasked by lending)
+    std::vector<const uint8_t*> tab_dev;   // [n_layer * E] last uploaded masked peer table on device
     unsigned char *hmail_h = nullptr, *hmail_d0 = nullptr, *hmail_d1 = nullptr;
     k::HipMailLayout hml;
     uint32_t hmail_gen = 0;
@@ -4355,8 +4364,15 @@ bool pf1_pick(int l, const Config& c, const std::vector<int>& cnt, const ExpertC
 #endif
     skip.assign(c.E, 0);
     int n = 0;
-    for (int e = 0; e < c.E; ++e)
-        if (cnt[e] && EC.loc[(size_t) l * c.E + e] < 0 && g_two.own[(size_t) l * c.E + e]) skip[e] = 1, ++n;
+    for (int e = 0; e < c.E; ++e) {
+        const size_t key = (size_t) l * c.E + e;
+        if (cnt[e] && EC.loc[key] < 0
+#ifdef MAYA_USE_HIP
+            && !hip_lent_ptr(key)
+#endif
+            && g_two.own[key])
+            skip[e] = 1, ++n;
+    }
     return n > 0;
 }
 
@@ -4509,9 +4525,13 @@ void pf1_ensure_tab(const Model& M, int l) {
     Pf1& P = g_pf1;
     if ((int) P.tab.size() <= l) P.tab.assign(M.c.n_layer, {});
     if (P.tab[l].empty()) {
-        DevScope on(g_two.dev);
-        P.tab[l].assign(M.c.E, nullptr);
-        CU(cudaMemcpy(P.tab[l].data(), g_two.tab[l], (size_t) M.c.E * sizeof(void*), cudaMemcpyDeviceToHost));
+        if (g_two.tab_h.size() == (size_t) M.c.n_layer * M.c.E) {
+            P.tab[l].assign(g_two.tab_h.data() + (size_t) l * M.c.E, g_two.tab_h.data() + (size_t) (l + 1) * M.c.E);
+        } else {
+            DevScope on(g_two.dev);
+            P.tab[l].assign(M.c.E, nullptr);
+            CU(cudaMemcpy(P.tab[l].data(), g_two.tab[l], (size_t) M.c.E * sizeof(void*), cudaMemcpyDeviceToHost));
+        }
     }
 }
 
@@ -4818,8 +4838,15 @@ void pf1_run(const Model& M, int l, int T, const uint16_t* xq16, const Work& W, 
     }
     DevScope on(g_two.dev);
     if (P.tab[l].empty()) {
-        P.tab[l].assign(c.E, nullptr);
-        CU(cudaMemcpy(P.tab[l].data(), g_two.tab[l], (size_t) c.E * sizeof(void*), cudaMemcpyDeviceToHost));
+#ifdef MAYA_USE_HIP
+        if (g_two.tab_h.size() == (size_t) c.n_layer * c.E) {
+            P.tab[l].assign(g_two.tab_h.data() + (size_t) l * c.E, g_two.tab_h.data() + (size_t) (l + 1) * c.E);
+        } else
+#endif
+        {
+            P.tab[l].assign(c.E, nullptr);
+            CU(cudaMemcpy(P.tab[l].data(), g_two.tab[l], (size_t) c.E * sizeof(void*), cudaMemcpyDeviceToHost));
+        }
     }
 #ifdef MAYA_USE_HIP
     CU(cudaStreamWaitEvent(P.s, ev_in_use, 0));
@@ -6123,6 +6150,9 @@ struct WorkLendRegion {
     size_t bytes = 0, keep = 0, top = 0;   // (top: the lowest byte lent)
     const char* name = "";
     bool own = false;   // (the headroom's block: no prompt buffer - its experts stay through prompts)
+#ifdef MAYA_USE_HIP
+    bool short_safe = false;   // (only rows < kWlKeep touched on short prompts T <= kWlKeep)
+#endif
 };
 struct WorkLendSlot {
     int key = 0, reg = 0;   // l * E + e; its region
@@ -6149,6 +6179,13 @@ struct WorkLend {
     uint64_t hr_grows = 0, hr_drops = 0;
 };
 WorkLend g_wl;
+#ifdef MAYA_USE_HIP
+static const uint8_t* hip_lent_ptr(size_t key) {
+    if (g_lend.on && key < g_lend.ptr.size() && g_lend.ptr[key]) return g_lend.ptr[key];
+    if (g_wl.on && key < g_wl.ptr.size() && g_wl.ptr[key]) return g_wl.ptr[key];
+    return nullptr;
+}
+#endif
 constexpr int kHrQuiet = 3;
 constexpr int kWlBatch = 16;   // experts a batch where the tokens' fetches share the bus (a prompt waits for the one in flight)
 constexpr int kWlKeep = 128;   // rows of a work buffer a token or window may use (windows: 8 tokens at most)
@@ -6162,13 +6199,13 @@ void off_tables(Model& M) {
     for (int l = 0; l < c.n_layer; ++l) {
         const auto& P = EC.pools[EC.layer_pool[l]];
         for (int e = 0; e < c.E; ++e) {
-            const int s = EC.loc[(size_t) l * c.E + e];
-            tab[(size_t) l * c.E + e] = s >= 0 && s < P.n_active ? P.at(s)
-                                        : g_two.on && g_held[(size_t) l * c.E + e] ? (const uint8_t*) k::kHeldElsewhere
-                                                                                      : nullptr;
-            if (!tab[(size_t) l * c.E + e] && g_lend.on)   // (never on two GPUs: lend_init)
-                tab[(size_t) l * c.E + e] = g_lend.ptr[(size_t) l * c.E + e];
-            if (!tab[(size_t) l * c.E + e] && g_wl.on) tab[(size_t) l * c.E + e] = g_wl.ptr[(size_t) l * c.E + e];
+            const size_t key = (size_t) l * c.E + e;
+            const int s = EC.loc[key];
+            const uint8_t* p = s >= 0 && s < P.n_active ? P.at(s) : nullptr;
+            if (!p && g_lend.on) p = g_lend.ptr[key];
+            if (!p && g_wl.on) p = g_wl.ptr[key];
+            if (!p && g_two.on && g_held[key]) p = (const uint8_t*) k::kHeldElsewhere;
+            tab[key] = p;
         }
     }
     for (int l = 0; l < c.n_layer; ++l)   // (on the compute stream: after whatever still reads them)
@@ -6184,6 +6221,38 @@ void off_tables(Model& M) {
                                cudaMemcpyHostToDevice, g_s));
     }
     CU(cudaStreamSynchronize(g_s));   // (tab is the source until then)
+#ifdef MAYA_USE_HIP
+    if (g_two.on && g_n_peer == 1 && g_offs_all_gpu && g_peer[0].tab_h.size() == (size_t) c.n_layer * c.E) {
+        TwoGpu& T = g_peer[0];
+        if (T.tab_dev.size() != T.tab_h.size()) T.tab_dev.assign(T.tab_h.size(), (const uint8_t*) (uintptr_t) 1);
+        static std::vector<const uint8_t*> pmask;
+        pmask.resize(c.E);
+        bool synced = false;
+        for (int l = 0; l < c.n_layer; ++l) {
+            bool diff = false;
+            const size_t base = (size_t) l * c.E;
+            for (int e = 0; e < c.E; ++e) {
+                const size_t key = base + e;
+                const bool lent = (g_lend.on && g_lend.ptr[key]) || (g_wl.on && g_wl.ptr[key]);
+                const uint8_t* want = lent ? nullptr : T.tab_h[key];
+                pmask[e] = want;
+                if (want != T.tab_dev[key]) diff = true;
+            }
+            if (!diff) continue;
+            if (!synced) {
+                CU(cudaSetDevice(T.dev));
+                CU(cudaStreamSynchronize(T.s));
+                synced = true;
+            }
+            CU(cudaMemcpyAsync(T.tab[l], pmask.data(), (size_t) c.E * sizeof(void*), cudaMemcpyHostToDevice, T.s));
+            std::copy(pmask.begin(), pmask.end(), T.tab_dev.begin() + (ptrdiff_t) base);
+        }
+        if (synced) {
+            CU(cudaStreamSynchronize(T.s));
+            CU(cudaSetDevice(0));
+        }
+    }
+#endif
     g_offs.tick = EC.tick;
 }
 
@@ -6438,6 +6507,10 @@ bool two_setup_one(Model& M, ExpertCache& EC, const std::vector<int>& cand, cons
     const double t0 = now();
     const uint64_t b0 = EC.bytes_up;
     T.tab.assign(c.n_layer, nullptr), T.bias.assign(c.n_layer, nullptr);
+#ifdef MAYA_USE_HIP
+    T.tab_h.assign((size_t) nE, nullptr);
+    T.tab_dev.assign((size_t) nE, nullptr);
+#endif
     for (auto& v : T.sc) v.assign(c.n_layer, nullptr);
     std::vector<float> hb(E);
 #if defined(MAYA_USE_HIP) && defined(__linux__)
@@ -6513,6 +6586,10 @@ bool two_setup_one(Model& M, ExpertCache& EC, const std::vector<int>& cand, cons
         }
         T.tab[l] = dalloc<const uint8_t*>(E);
         CU(cudaMemcpy(T.tab[l], tab.data(), (size_t) E * sizeof(void*), cudaMemcpyHostToDevice));
+#ifdef MAYA_USE_HIP
+        std::copy(tab.begin(), tab.end(), T.tab_h.begin() + (ptrdiff_t) ((size_t) l * E));
+        std::copy(tab.begin(), tab.end(), T.tab_dev.begin() + (ptrdiff_t) ((size_t) l * E));
+#endif
         for (int r = 0; r < 3; ++r)
             if (!Ly.scale[r].empty()) T.sc[r][l] = dev_f32(Ly.scale[r]);
         CU(cudaMemcpy(hb.data(), Ly.probs_b, (size_t) E * 4, cudaMemcpyDeviceToHost));
@@ -7029,16 +7106,62 @@ void hfetch_setup(const Model& M) {
 }
 #endif
 
+#ifdef MAYA_USE_HIP
+static bool hip_peer_1to0_ok() {
+    static int probed = 0;
+    static bool ok = false;
+    if (probed) return ok;
+    probed = 1;
+    if (!g_two.on || g_n_peer != 1) return false;
+    const size_t nb = 1ull << 20;
+    std::vector<uint32_t> pat(nb / 4), back(nb / 4);
+    for (size_t i = 0; i < pat.size(); ++i) pat[i] = (uint32_t) (i * 2654435761u ^ 0xA5A55A5Au);
+    uint8_t *d0 = nullptr, *d1 = nullptr;
+    cudaStream_t st = nullptr;
+    bool cp_ok = false;
+    {
+        DevScope g1(g_peer[0].dev);
+        if (cudaMalloc(&d1, nb) == cudaSuccess && cudaMemcpy(d1, pat.data(), nb, cudaMemcpyHostToDevice) == cudaSuccess)
+            cp_ok = true;
+    }
+    size_t wrong = pat.size();
+    if (cp_ok) {
+        DevScope g0(0);
+        if (cudaMalloc(&d0, nb) == cudaSuccess && cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking) == cudaSuccess &&
+            cudaMemset(d0, 0, nb) == cudaSuccess &&
+            cudaMemcpyPeerAsync(d0, 0, d1, g_peer[0].dev, nb, st) == cudaSuccess &&
+            cudaStreamSynchronize(st) == cudaSuccess &&
+            cudaMemcpy(back.data(), d0, nb, cudaMemcpyDeviceToHost) == cudaSuccess) {
+            wrong = 0;
+            for (size_t i = 0; i < pat.size(); ++i) wrong += back[i] != pat[i];
+        }
+        if (st) (void) cudaStreamDestroy(st);
+        if (d0) (void) cudaFree(d0);
+    }
+    if (d1) { DevScope g1(g_peer[0].dev); (void) cudaFree(d1); }
+    (void) cudaGetLastError();
+    ok = (wrong == 0);
+    return ok;
+}
+#endif
+
 // (at load, after the tier: the buffers that can lend - every full visit's K and V in VRAM, no KV streaming)
 void lend_init(Model& M) {
     const Config& c = M.c;
+    if (g_lend.on) return;
     if (getenv("IK2_LEND") && !std::atoi(getenv("IK2_LEND"))) return;
     if (getenv("IK2_LEND_ROOM")) kLendRoom = std::max(kLendGuard + 8, std::atoi(getenv("IK2_LEND_ROOM")));
     if (!g_off || g_kv_swing >= 0) return;
     // (--parallel never meets it: its slots need every expert resident, no offload; multi-GPU lends GPU 0's own
     //  uncached misses into GPU 0's unused KV rows, skipping IK2_PART in lend_grow)
-    // (two GPUs or more: only when asked, IK2_LEND=1 - the default there stays as it was)
+    // (two GPUs or more: only when asked, IK2_LEND=1 - except 2-GPU HIP all-GPU split where GPU 1 -> GPU 0 peer DMA
+    //  lends hot peer experts into GPU 0's unused KV rows without touching GPU 1's copy)
+#ifdef MAYA_USE_HIP
+    const bool hip_peer_lend = g_two.on && g_n_peer == 1 && g_offs_all_gpu && !g_peer[0].tab_h.empty() && hip_peer_1to0_ok();
+    if (g_two.want && !hip_peer_lend && !(getenv("IK2_LEND") && std::atoi(getenv("IK2_LEND")) > 0)) return;
+#else
     if (g_two.want && !(getenv("IK2_LEND") && std::atoi(getenv("IK2_LEND")) > 0)) return;
+#endif
     const size_t KD = (size_t) c.KV * c.D;
     for (const auto& Vi : M.V) {
         if (Vi.kv_host) return;
@@ -7066,14 +7189,30 @@ void lend_issue(Model& M) {
     if (!g_lend.on || g_lend.pending) return;
     const Config& c = M.c;
     ExpertCache& EC = g_dev[0].EC;
+#ifdef MAYA_USE_HIP
+    const bool hip_peer = g_two.on && g_n_peer == 1 && g_offs_all_gpu && !g_peer[0].tab_h.empty();
+    const int batch_max = hip_peer ? 32 : kLendBatch;
+#else
+    const int batch_max = kLendBatch;
+#endif
     int n = 0;
     for (auto& sl : g_lend.slots) {
         if (sl.state != 0) continue;
-        const uint64_t bu = EC.bytes_up;   // (the upload figures: the cache's own copies only)
-        EC.copy_in(M.L[sl.key / c.E], sl.key % c.E, g_lend.buf[sl.buf] + sl.lo, g_lend.st);
-        EC.bytes_up = bu;
+#ifdef MAYA_USE_HIP
+        if (hip_peer) {
+            const uint8_t* src = g_peer[0].tab_h[(size_t) sl.key];
+            if (!src) continue;
+            CU(cudaMemcpyPeerAsync(g_lend.buf[sl.buf] + sl.lo, 0, src, g_peer[0].dev, M.L[sl.key / c.E].slot_bytes,
+                                   g_lend.st));
+        } else
+#endif
+        {
+            const uint64_t bu = EC.bytes_up;   // (the upload figures: the cache's own copies only)
+            EC.copy_in(M.L[sl.key / c.E], sl.key % c.E, g_lend.buf[sl.buf] + sl.lo, g_lend.st);
+            EC.bytes_up = bu;
+        }
         sl.state = 1;
-        if (++n == kLendBatch) break;
+        if (++n == batch_max) break;
     }
     if (!n) return;
     CU(cudaEventRecord(g_lend.ready, g_lend.st));
@@ -7147,13 +7286,23 @@ void lend_grow(Model& M, int end) {
         for (size_t i = 0; i < val.size(); ++i) val[i] = heat[i];
     }
     std::vector<int> cand;
-    for (int key = 0; key < c.n_layer * c.E; ++key)
-#ifdef MAYA_USE_SYCL
-        if (!(g_wl.on && g_wl.placed[key]))   // (in a work buffer's rows already)
+#ifdef MAYA_USE_HIP
+    const bool hip_peer = g_two.on && g_n_peer == 1 && g_offs_all_gpu && !g_peer[0].tab_h.empty();
+#endif
+    for (int key = 0; key < c.n_layer * c.E; ++key) {
+#if defined(MAYA_USE_SYCL) || defined(MAYA_USE_HIP)
+        if (g_wl.on && g_wl.placed[key]) continue;   // (in a work buffer's rows already)
+#endif
+#ifdef MAYA_USE_HIP
+        if (hip_peer) {
+            if (EC.loc[key] < 0 && !g_lend.placed[key] && g_peer[0].tab_h[(size_t) key]) cand.push_back(key);
+            continue;
+        }
 #endif
         if (EC.loc[key] < 0 && !g_lend.placed[key] && !(g_offs.keep && g_offs.keep_loc[(size_t) key] >= 0)
             && !(g_two.on && g_held[(size_t) key]) && !(g_pfetch && g_fby[(size_t) key]))
             cand.push_back(key);   // (not kept, peer-held, or peer-fetched experts)
+    }
     if (g_tier_rank.size() == (size_t) c.n_layer * c.E)   // (the tier's whole-layer order: the next in it first)
         std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return g_tier_rank[a] < g_tier_rank[b]; });
     else
@@ -7171,7 +7320,7 @@ void lend_grow(Model& M, int end) {
             const size_t lo = (g_lend.top[b] - sb) & ~(size_t) 255;
             if (lo >= lo_min && (best < 0 || lo > best_lo)) best = (int) b, best_lo = lo;
         }
-        if (best < 0) break;
+        if (best < 0) continue;
         LendSlot sl;
         sl.key = key, sl.buf = best, sl.lo = best_lo, sl.pos_lo = (int) (best_lo / g_lend.row_bytes);
         g_lend.top[best] = best_lo;
@@ -7246,10 +7395,17 @@ void wl_init(Model& M) {
     const char* hm = getenv("IK2_HEADROOM_MB");
     const bool hr = hm && *hm && std::atof(hm) >= 0;
     if (we && *we && !std::atoi(we) && !hr) return;
+#ifdef MAYA_USE_HIP
+    const bool hip_peer_wl = g_two.on && g_n_peer == 1 && g_offs_all_gpu && !g_peer[0].tab_h.empty() && hip_peer_1to0_ok();
+    if (!g_off || (g_two.want && !hip_peer_wl) || dual() || g_kv_streaming || g_par > 1 || (!hip_peer_wl && g_off_draft) || g_off_measure) return;
+#else
     if (!g_off || g_two.want || dual() || g_kv_streaming || g_par > 1 || g_off_draft || g_off_measure) return;
+#endif
     bool lend = we && std::atoi(we) > 0;
 #if defined(MAYA_USE_SYCL)
     if (!(we && *we)) lend = true;   // (Intel: on by itself, both decode modes)
+#elif defined(MAYA_USE_HIP)
+    if (!(we && *we) && hip_peer_wl) lend = true;   // (2-GPU HIP all-GPU split: reclaim 8K prompt scratch during decode)
 #elif !defined(MAYA_USE_HIP)
     // (NVIDIA, Linux and Windows, the bus-fetch decode mode: on by itself - measured on Linux +8 to +10% decode
     //  there, the prompts as they were; lane parity measured within its noise, so there and on AMD by IK2_WLEND=1.
@@ -7262,20 +7418,33 @@ void wl_init(Model& M) {
     if (Tm <= 2 * R) return;
     size_t sb_min = ~(size_t) 0;
     for (const Layer& Ly : M.L) sb_min = std::min(sb_min, Ly.slot_bytes);
-    auto add = [&](const char* name, void* p, size_t bytes, size_t keep) {
+    auto add = [&](const char* name, void* p, size_t bytes, size_t keep, bool short_safe = false) {
         if (!lend || !p || bytes < keep + sb_min + 512) return;
         WorkLendRegion r;
         r.p = (uint8_t*) p, r.bytes = bytes, r.keep = keep, r.name = name;
         r.top = bytes;
+#ifdef MAYA_USE_HIP
+        r.short_safe = short_safe;
+#else
+        (void) short_safe;
+#endif
         g_wl.reg.push_back(r);
         g_wl.room += bytes - keep;
     };
-    add("h", W.h, Tb * row, R * row), add("r", W.r, Tb * row, R * row), add("tmp", W.tmp, Tb * row, R * row);
-    add("res", W.res, Tm * row, R * row), add("a", W.a, Tm * row, R * row), add("xq", W.xq, Tm * row, R * row);
-    add("xk", W.xk, Tm * row, R * row), add("xv", W.xv, Tm * row, R * row), add("lp_pre", W.lp_pre, Tm * row, R * row);
-    add("y32", W.y32, std::max<size_t>(64, Tb) * row, R * row);
     const size_t n_blk = (size_t) (c.n_layer / c.block + 1);
-    for (size_t b = 0; b < n_blk; ++b) add("blocks", W.blocks + b * Tb * C, Tb * row, R * row);   // ([n_blk][blk_ld][C])
+    for (size_t b = 0; b < n_blk; ++b) add("blocks", W.blocks + b * Tb * C, Tb * row, R * row, true);   // ([n_blk][blk_ld][C])
+    add("h", W.h, Tb * row, R * row, true), add("r", W.r, Tb * row, R * row, true), add("tmp", W.tmp, Tb * row, R * row, true);
+#ifdef MAYA_USE_HIP
+    if (hip_peer_wl) {
+        if (W.xq16_sup) add("xq16_sup", W.xq16_sup, Tb * C * 2, 0, true);
+    }
+#endif
+    add("res", W.res, Tm * row, R * row, true), add("a", W.a, Tm * row, R * row, true), add("xq", W.xq, Tm * row, R * row, true);
+    add("xk", W.xk, Tm * row, R * row, true), add("xv", W.xv, Tm * row, R * row, true), add("lp_pre", W.lp_pre, Tm * row, R * row, true);
+#ifdef MAYA_USE_HIP
+    if (!hip_peer_wl) {
+#endif
+    add("y32", W.y32, std::max<size_t>(64, Tb) * row, R * row, false);
     if (c.n_pass > 1) {   // (their parts follow one another by the rows a forward has: a token's are the first)
         const size_t nb = (size_t) ((c.core1 - c.core0) / c.block);
         add("lp_bank", W.lp_bank, nb * Tm * row, nb * R * row);
@@ -7286,6 +7455,9 @@ void wl_init(Model& M) {
     // (the attention's scores: a token's over the whole context, the first term of lg_cap)
     add("lg", W.lg, W.lg_cap * 4, ((size_t) 8 * c.H * (size_t) W.ctx + (size_t) 8 * c.H * 128 * 130) * 4);
     add("gu32", W.gu32, W.gu32_bytes, std::max<size_t>(W.gu32_bytes / Tm * R, (size_t) 16 << 20));
+#ifdef MAYA_USE_HIP
+    }
+#endif
     if (g_wl.reg.empty() && !hr) return;
     if (hr) g_wl.hr_on = true, g_wl.hr_floor = (size_t) (std::atof(hm) * 1048576.0), g_wl.hr_quiet = kHrQuiet;
     g_wl.ptr.assign((size_t) c.n_layer * c.E, nullptr);
@@ -7322,14 +7494,30 @@ void wl_issue(Model& M) {
     if (g_wl.pending) return;
     const Config& c = M.c;
     ExpertCache& EC = g_dev[0].EC;
+#ifdef MAYA_USE_HIP
+    const bool hip_peer = g_two.on && g_n_peer == 1 && g_offs_all_gpu && !g_peer[0].tab_h.empty();
+    const int batch_max = hip_peer ? 32 : (g_lane ? kLendBatch : kWlBatch);
+#else
+    const int batch_max = g_lane ? kLendBatch : kWlBatch;
+#endif
     int n = 0;
     for (auto& sl : g_wl.slots) {
         if (sl.state != 0) continue;
-        const uint64_t bu = EC.bytes_up;
-        EC.copy_in(M.L[sl.key / c.E], sl.key % c.E, g_wl.reg[sl.reg].p + sl.lo, g_wl.st);
-        EC.bytes_up = bu;
+#ifdef MAYA_USE_HIP
+        if (hip_peer) {
+            const uint8_t* src = g_peer[0].tab_h[(size_t) sl.key];
+            if (!src) continue;
+            CU(cudaMemcpyPeerAsync(g_wl.reg[sl.reg].p + sl.lo, 0, src, g_peer[0].dev, M.L[sl.key / c.E].slot_bytes,
+                                   g_wl.st));
+        } else
+#endif
+        {
+            const uint64_t bu = EC.bytes_up;
+            EC.copy_in(M.L[sl.key / c.E], sl.key % c.E, g_wl.reg[sl.reg].p + sl.lo, g_wl.st);
+            EC.bytes_up = bu;
+        }
         sl.state = 1;
-        if (++n == (g_lane ? kLendBatch : kWlBatch)) break;   // (lane parity: the bus is idle beside the tokens)
+        if (++n == batch_max) break;   // (lane parity: the bus is idle beside the tokens)
     }
     if (!n) return;
     CU(cudaEventRecord(g_wl.ready, g_wl.st));
@@ -7439,11 +7627,13 @@ void hr_check(Model& M, bool first) {
 }
 
 // a prompt chunk's start: every lent expert given back - the tables first, in stream order, then the rows are the chunk's
-void wl_back(Model& M) {
+void wl_back(Model& M, int T_chunk = 1 << 30) {
     if (!g_wl.on) return;
-    g_wl.filled = false;
     hr_check(M, false);
-    if (g_wl.slots.empty()) return;
+    if (g_wl.slots.empty()) {
+        g_wl.filled = false;
+        return;
+    }
     const double t0 = now();
     wl_land(M, true);
     if (g_wl.check) {
@@ -7451,9 +7641,20 @@ void wl_back(Model& M) {
         std::fprintf(stderr, "work lending: %zu experts given back before a prompt chunk; check: %llu compared, %llu differ\n",
                      g_wl.slots.size(), (unsigned long long) g_wl.n_checked, (unsigned long long) g_wl.n_bad);
     }
+#ifdef MAYA_USE_HIP
+    const bool keep_short = T_chunk <= kWlKeep && g_two.on && g_n_peer == 1 && g_offs_all_gpu;
+#else
+    (void) T_chunk;
+    const bool keep_short = false;
+#endif
     std::vector<WorkLendSlot> stay;
     for (const auto& sl : g_wl.slots) {
-        if (g_wl.reg[sl.reg].own) {
+        const WorkLendRegion& rg = g_wl.reg[sl.reg];
+        if (rg.own
+#ifdef MAYA_USE_HIP
+            || (keep_short && rg.short_safe)
+#endif
+        ) {
             stay.push_back(sl);
             continue;
         }
@@ -7462,8 +7663,13 @@ void wl_back(Model& M) {
     const bool any = stay.size() != g_wl.slots.size();
     g_wl.slots.swap(stay);
     for (auto& r : g_wl.reg)
-        if (!r.own) r.top = r.bytes;
-    if (any) g_offs.tick = ~0ull, off_tables(M);
+        if (!r.own
+#ifdef MAYA_USE_HIP
+            && !(keep_short && r.short_safe)
+#endif
+        )
+            r.top = r.bytes;
+    if (any) g_wl.filled = false, g_offs.tick = ~0ull, off_tables(M);
     g_wl.t_host += now() - t0;
 }
 
@@ -7481,10 +7687,22 @@ inline void wl_token(Model& M) {
         ExpertCache& EC = g_dev[0].EC;
         const size_t nE = (size_t) c.n_layer * c.E;
         std::vector<int> cand;
-        for (int key = 0; key < (int) nE; ++key)
+#ifdef MAYA_USE_HIP
+        const bool hip_peer = g_two.on && g_n_peer == 1 && g_offs_all_gpu && !g_peer[0].tab_h.empty();
+#endif
+        for (int key = 0; key < (int) nE; ++key) {
+#ifdef MAYA_USE_HIP
+            if (hip_peer) {
+                if (EC.loc[key] < 0 && !g_wl.placed[key] && !(g_lend.placed.size() == nE && g_lend.placed[key]) &&
+                    g_peer[0].tab_h[(size_t) key])
+                    cand.push_back(key);
+                continue;
+            }
+#endif
             if (EC.loc[key] < 0 && !g_wl.placed[key] && !(g_lend.placed.size() == nE && g_lend.placed[key]) &&
                 !(g_offs.keep && g_offs.keep_loc[(size_t) key] >= 0))   // (a kept staging slot has it)
                 cand.push_back(key);
+        }
         if (g_tier_rank.size() == nE)
             std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return g_tier_rank[a] < g_tier_rank[b]; });
         else if (g_lend.value.size() == nE)
@@ -9990,6 +10208,9 @@ struct SpecCtl {
         for (int b = 0; b <= kBlockMax; ++b) c[b] = prior[b];
     }
     void took_width(int B, double t) {
+#ifdef MAYA_USE_HIP
+        if (g_lend.pending || g_wl.pending) return;
+#endif
         if (seen[B]++ == 0) return;
         c[B] = seen[B] == 2 ? t : 0.8 * c[B] + 0.2 * t;
         double r = 0;
@@ -10030,6 +10251,9 @@ struct SpecCtl {
         return best;
     }
     void took_plain(double t) {
+#ifdef MAYA_USE_HIP
+        if (g_lend.pending || g_wl.pending) { ++plain, ++plain_run; return; }
+#endif
         if (fresh_plain > 0) {   // (a depth's first plain tokens: the gate's alone - the widths' estimate as before)
             p_now = fresh_plain == kFreshPlain ? t : std::min(p_now, t), --fresh_plain;
         } else {
@@ -10074,6 +10298,9 @@ struct SpecCtl {
     }
     bool held() const { return gate && adapt && (fresh_plain > 0 || (lost && plain_run < look)); }
     void measured(int B, int acc, double t) {
+#ifdef MAYA_USE_HIP
+        if (g_lend.pending || g_wl.pending) return;
+#endif
         if (!gate || !adapt || t <= 0 || p_now <= 0) return;
         if (!lost) n_wide = t >= B * p_now ? n_wide + 1 : 0;
         if (seen[B] < 2) return;   // (a width's first step is not its time)
@@ -10598,7 +10825,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             return;
         }
     }
-    wl_back(M);   // (the work buffers' rows are this chunk's)
+    wl_back(M, T);   // (the work buffers' rows are this chunk's)
     if (T > 1 && !(T <= 8 && g_group && g_group_attn)) kv_swing(M, true, pos0);   // (run_layer_attn's staged chunks)
     if (out_mode == OutMode::kCand) out_mode = OutMode::kLogits, g_cand.n = -1;   // (this path: the logits)
     use_dev(M.L[0].dev);
@@ -11363,7 +11590,7 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
     const Config& c = M.c;
     const int C = c.C;
     lend_check(M, pos0 + T);
-    wl_back(M);
+    wl_back(M, T);
     kv_swing(M, true, pos0);
     use_dev(M.L[0].dev);
     off_keep_sync(c.E);
@@ -12428,16 +12655,26 @@ void hot_round(const Model& M, bool heat) {
             for (int i = 0; i < nE; ++i) {
                 if (ECp.layer_pool[(size_t) i / E] != (int) pool) continue;
                 if (g_lend.placed.size() == (size_t) nE && g_lend.placed[(size_t) i]) continue;
-#ifdef MAYA_USE_SYCL   // (in a work buffer's rows already: left where it is)
+#if defined(MAYA_USE_SYCL) || defined(MAYA_USE_HIP)
                 if (g_wl.on && g_wl.placed[(size_t) i]) continue;
+#endif
+#ifdef MAYA_USE_SYCL   // (in a work buffer's rows already: left where it is)
                 if (keep_core && g_hot.where[(size_t) i] >= 0 && vis_l[(size_t) i / E] > 1) continue;
+#endif
+#ifdef MAYA_USE_HIP
+                if (g_hot.peer_swap) {
+                    const int8_t w = g_hot.where[(size_t) i];
+                    if (w == 1) ram.push_back(i);
+                    else if (w == 0) res.push_back(i);
+                    continue;
+                }
 #endif
                 (g_hot.where[(size_t) i] < 0 ? ram : res).push_back(i);
             }
             deal(Sp);
         }
         g_lend.value.assign(Sp.begin(), Sp.end());   // (the lent rows take the next most picked by these scores)
-#ifdef MAYA_USE_SYCL   // (and not by the load's order)
+#if defined(MAYA_USE_SYCL) || defined(MAYA_USE_HIP)
         g_tier_rank.clear();
 #endif
     } else
@@ -12446,15 +12683,22 @@ void hot_round(const Model& M, bool heat) {
 #ifdef MAYA_USE_HIP
             if (g_hot.peer_swap) {
                 for (int e = 0; e < E; ++e) {
-                    const int8_t w = g_hot.where[(size_t) l * E + e];
-                    if (w == 1) ram.push_back(l * E + e);
-                    else if (w == 0) res.push_back(l * E + e);
+                    const size_t key = (size_t) l * E + e;
+                    if (g_lend.placed.size() == (size_t) nE && g_lend.placed[key]) continue;
+                    if (g_wl.on && g_wl.placed[key]) continue;
+                    const int8_t w = g_hot.where[key];
+                    if (w == 1) ram.push_back((int) key);
+                    else if (w == 0) res.push_back((int) key);
                 }
             } else
 #endif
             for (int e = 0; e < E; ++e) (g_hot.where[(size_t) l * E + e] < 0 ? ram : res).push_back(l * E + e);
             deal(g_hot.score);
         }
+#ifdef MAYA_USE_HIP
+    if (!g_hot.pool && g_hot.peer_swap && !g_hot.score.empty())
+        g_lend.value.assign(g_hot.score.begin(), g_hot.score.end()), g_tier_rank.clear();
+#endif
     std::stable_sort(pl.begin(), pl.end(), [](const auto& a, const auto& b) { return std::get<0>(a) > std::get<0>(b); });
     if (pl.size() > g_hot.max_swaps) pl.resize(g_hot.max_swaps);
     g_hot.plan.clear();
@@ -12486,6 +12730,18 @@ void hot_tables(Model& M, const std::vector<char>& touched) {
         for (int l = 0; l < c.n_layer; ++l) {
             if (!touched[(size_t) l]) continue;
             const uint8_t* const* src = g_hot.ptab[(size_t) p].data() + (size_t) l * E;
+#ifdef MAYA_USE_HIP
+            if (p == 0 && (g_lend.on || g_wl.on)) {
+                for (int e = 0; e < E; ++e) {
+                    const size_t key = (size_t) l * E + e;
+                    const bool lent = (g_lend.on && g_lend.ptr[key]) || (g_wl.on && g_wl.ptr[key]);
+                    row[(size_t) e] = lent ? nullptr : src[e];
+                }
+                CU(cudaMemcpy(T.tab[(size_t) l], row.data(), (size_t) E * sizeof(void*), cudaMemcpyHostToDevice));
+                if (T.tab_dev.size() == (size_t) nE)
+                    std::copy(row.begin(), row.end(), T.tab_dev.begin() + (ptrdiff_t) ((size_t) l * E));
+            } else
+#endif
             CU(cudaMemcpy(T.tab[(size_t) l], src, (size_t) E * sizeof(void*), cudaMemcpyHostToDevice));
             // (prompts on every GPU read a held expert's bytes through their own copy of this table: kept as now)
             if (p < kMaxPeers && g_pfx.by[p] && (size_t) l < g_pfx.by[p]->tab.size())
@@ -12649,6 +12905,12 @@ size_t hot_do(Model& M, size_t n) {
     const int E = c.E;
     ExpertCache& EC = g_dev[0].EC;
     const double t0 = now();
+#ifdef MAYA_USE_HIP
+    if (g_hot.peer_swap) {
+        if (g_lend.on && g_lend.pending) lend_land(M, true);
+        if (g_wl.on && g_wl.pending) wl_land(M, true);
+    }
+#endif
     for (int d = 0; d <= g_n_peer; ++d) {
         CU(cudaSetDevice(d ? g_peer[d - 1].dev : 0));
         CU(cudaDeviceSynchronize());
@@ -12662,11 +12924,13 @@ size_t hot_do(Model& M, size_t n) {
 #ifdef MAYA_USE_HIP
         if (g_hot.peer_swap) {
             if (g_hot.where[(size_t) h] != 1 || g_hot.where[(size_t) cd] != 0) continue;
-            const int l = h / E;
-            if (cd / E != l || !g_hot.bounce || !g_hot.bounce2) continue;
-            Layer& Ly = M.L[(size_t) l];
+            if ((g_lend.placed.size() == (size_t) c.n_layer * E && g_lend.placed[(size_t) h]) ||
+                (g_wl.on && g_wl.placed[(size_t) h])) continue;
+            const int lh = h / E, lc = cd / E;
+            if (EC.layer_pool[(size_t) lh] != EC.layer_pool[(size_t) lc] || !g_hot.bounce || !g_hot.bounce2) continue;
+            Layer& Ly = M.L[(size_t) lh];
             const size_t sb = Ly.slot_bytes;
-            auto& P = EC.pools[(size_t) EC.layer_pool[(size_t) l]];
+            auto& P = EC.pools[(size_t) EC.layer_pool[(size_t) lh]];
             const int s = EC.loc[(size_t) cd];
             uint8_t* dst0 = P.at(s);
             TwoGpu& T = g_peer[0];
@@ -12691,10 +12955,11 @@ size_t hot_do(Model& M, size_t n) {
             CU(cudaStreamSynchronize(T.s));
             EC.loc[(size_t) h] = s, EC.loc[(size_t) cd] = -1, P.owner[(size_t) s] = h;
             pt[(size_t) cd] = dst1, pt[(size_t) h] = nullptr;
+            if (T.tab_h.size() == (size_t) c.n_layer * E) T.tab_h[(size_t) cd] = dst1, T.tab_h[(size_t) h] = nullptr;
             T.own[(size_t) cd] = 1, T.own[(size_t) h] = 0;
             g_held[(size_t) cd] = 1, g_held[(size_t) h] = 0;
             g_hot.where[(size_t) h] = 0, g_hot.where[(size_t) cd] = 1;
-            touched[(size_t) l] = 1;
+            touched[(size_t) lh] = 1, touched[(size_t) lc] = 1;
             done.emplace_back(h, cd);
             continue;
         }
@@ -12811,6 +13076,8 @@ void hot_init(Model& M, const std::string& model, const std::vector<double>& pro
             }
             if (n0 > 0 && n1 > 0) g_hot.peer_swap = true, any = true;
         }
+        if (g_hot.peer_swap && !(getenv("IK2_HOT_POOL") && !std::atoi(getenv("IK2_HOT_POOL"))))
+            g_hot.pool = true;
     }
 #endif
     if (!any) {
@@ -14989,7 +15256,7 @@ int main(int argc, char** argv) {
     const size_t room = (size_t) (getenv("IK2_ROOM_MB") ? std::atof(getenv("IK2_ROOM_MB")) : 256.0) << 20;
 #else
 #ifdef MAYA_USE_HIP
-    const double def_room = (d == 0 && g_hip_peer_covers) ? 512.0 : 1024.0;
+    const double def_room = (d == 0 && g_hip_peer_covers) ? (g_off_draft ? 768.0 : 512.0) : 1024.0;
     const size_t room = g_fast_want ? (size_t) 256 << 20
                       : g_off_want ? (size_t) (getenv("IK2_ROOM_MB") ? std::atof(getenv("IK2_ROOM_MB")) : def_room) << 20
                                    : (size_t) 2 << 30;
@@ -16050,8 +16317,27 @@ int main(int argc, char** argv) {
                         "experts; a prompt reads them in place%s\n", n_keep, keep_b / 1073741824.0,
                         g_lane ? " (lane parity decodes here: IK2_RECENT=0 gives the tier its room back)" : "");
         }
+#ifdef MAYA_USE_HIP
+        lend_init(M);
+#endif
         wl_init(M);   // (after the decode mode: by itself in the bus-fetch mode)
         hot_init(M, model, off_value);   // (IK2_HOT: after every choice above - the tier then follows the answers)
+#ifdef MAYA_USE_HIP
+        if (g_two.on && g_n_peer == 1 && g_offs_all_gpu && (g_lend.on || g_wl.on)) {
+            const double t_pre = now();
+            if (g_lend.on) {
+                lend_grow(M, 8192);
+                while (g_lend.pending) { lend_land(M, true); lend_issue(M); }
+            }
+            if (g_wl.on) {
+                wl_token(M);
+                while (g_wl.pending) { wl_land(M, true); wl_issue(M); }
+            }
+            std::printf("lending pre-fill: %zu KV + %zu work-buffer experts landed in %.2f s\n",
+                        g_lend.slots.size(), g_wl.slots.size(), now() - t_pre);
+            std::fflush(stdout);
+        }
+#endif
     }
     if (g_fast_want && d == 0) {   // the resident path: every expert in now, and where each is on the device
         auto blocks = [](const Mat& m) { return m.raw || m.q8 || m.nseg; };   // (kept as the GGUF's blocks: whole, planar or in parts)
