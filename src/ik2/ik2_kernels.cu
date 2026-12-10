@@ -10,6 +10,10 @@
 
 #include <string>
 #include <type_traits>
+#if !defined(_WIN32)
+#include <dirent.h>
+#include <sys/stat.h>
+#endif
 #endif
 
 #include <algorithm>
@@ -7908,6 +7912,63 @@ void moe_rows_combine(const float* y32, const int* inv, const float* wtr, int T,
     MAYA_LAUNCH(T, 256, s, moe_rows_combine_kernel)(y32, inv, wtr, K, C, out);
     check("moe_rows_combine");
 }
+
+#ifdef MAYA_USE_HIP
+template <bool F16Out>
+__global__ void moe_rows_combine_masked_kernel(const float* __restrict__ y, const int* __restrict__ inv,
+                                               const float* __restrict__ wtr, int K, int C, void* __restrict__ out) {
+    const int t = blockIdx.x;
+    int r[16];
+    const int kk = K < 16 ? K : 16;
+    int nr = 0;
+    for (int k = 0; k < kk; ++k) {
+        const int v = inv[(size_t) t * K + k];
+        if (v < 0) continue;
+        int j = nr++;
+        while (j > 0 && r[j - 1] > v) r[j] = r[j - 1], --j;
+        r[j] = v;
+    }
+    for (int c4 = threadIdx.x; c4 < C / 4; c4 += blockDim.x) {
+        float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int k = 0; k < nr; ++k) {
+            const float w = wtr[r[k]];
+            const float4 v = ((const float4*) (y + (size_t) r[k] * C))[c4];
+            a.x = fmaf(w, v.x, a.x), a.y = fmaf(w, v.y, a.y), a.z = fmaf(w, v.z, a.z), a.w = fmaf(w, v.w, a.w);
+        }
+        if constexpr (F16Out) {
+            uint16_t* o = (uint16_t*) out + (size_t) t * C + (size_t) c4 * 4;
+            uint2 h2;
+            h2.x = (uint32_t) f2h(a.x) | ((uint32_t) f2h(a.y) << 16);
+            h2.y = (uint32_t) f2h(a.z) | ((uint32_t) f2h(a.w) << 16);
+            *(uint2*) o = h2;
+        } else {
+            ((float4*) ((float*) out + (size_t) t * C))[c4] = a;
+        }
+    }
+}
+__global__ void add_f16_to_f32_kernel(const float* __restrict__ a, const uint16_t* __restrict__ b, size_t n,
+                                      float* __restrict__ y) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = a[i] + h2f(b[i]);
+}
+void moe_rows_combine_masked(const float* y32, const int* inv, const float* wtr, int T, int K, int C, float* out,
+                             cudaStream_t s) {
+    if (T <= 0) return;
+    MAYA_LAUNCH(T, 256, s, moe_rows_combine_masked_kernel<false>)(y32, inv, wtr, K, C, out);
+    check("moe_rows_combine_masked");
+}
+void moe_rows_combine_masked_f16(const float* y32, const int* inv, const float* wtr, int T, int K, int C, uint16_t* out,
+                                 cudaStream_t s) {
+    if (T <= 0) return;
+    MAYA_LAUNCH(T, 256, s, moe_rows_combine_masked_kernel<true>)(y32, inv, wtr, K, C, out);
+    check("moe_rows_combine_masked_f16");
+}
+void add_f16_to_f32(const float* a, const uint16_t* b, size_t n, float* y, cudaStream_t s) {
+    if (!n) return;
+    MAYA_LAUNCH(grid(n), kBlk, s, add_f16_to_f32_kernel)(a, b, n, y);
+    check("add_f16_to_f32");
+}
+#endif
 
 #ifdef MAYA_USE_HIP
 #include "ik2_rdna.inc"   // (AMD: the matrix-core kernels)

@@ -187,4 +187,46 @@ void off_fetch_split(const uint8_t* const* blob, int K, const OffFetch* fl, cons
                      OffFetch* hl, cudaStream_t s);
 #endif
 
+#ifdef MAYA_USE_HIP
+/// AMD coherent host-memory mailbox for multi-GPU split (e.g. XTX over USB4 + Gorgon Halo unified memory):
+/// one dedicated slot per visit (n_slots = n_visit) with system-scope atomic gen handshakes, zero cross-device
+/// hipStreamWaitEvent, and full static HIP graph capture on both GPUs.
+struct HipMailLayout {
+    size_t err = 0;         // header offset: uint32_t err word (128 B after gen at offset 0)
+    size_t slots_off = 0;   // byte offset of slot 0
+    size_t x_word = 0;      // per-slot offset: uint32_t x ready gen
+    size_t y_word = 0;      // per-slot offset: uint32_t y ready gen
+    size_t x = 0;           // per-slot offset: float x [max_t * C]
+    size_t aux = 0;         // per-slot offset: float/int aux [max(E, 2 * max_t * K)]
+    size_t rows = 0;        // per-slot offset: float rows [max_t * K * C] (or [max_t * C] in summed mode)
+    size_t slot = 0;        // bytes per slot
+    size_t total = 0;       // total allocation bytes
+};
+HipMailLayout hip_mail_layout(int n_slots, int C, int E, int K, int max_t);
+void hip_mail_send(const float* x, const float* aux, int n_x, int n_aux, float* slot_x, float* slot_aux,
+                   uint32_t* x_word, const uint32_t* gen_d, cudaStream_t s);
+void hip_mail_recv(const float* slot_x, const float* slot_aux, const uint32_t* x_word, const uint32_t* gen_d,
+                   uint32_t* err_d, int n_x, int n_aux, float* dst_x, float* dst_aux, cudaStream_t s);
+void hip_mail_pub_tok(const uint8_t* const* blob, const float* y, int K, int C, float* slot_rows, uint32_t* y_word,
+                      const uint32_t* gen_d, cudaStream_t s);
+void hip_mail_pub_tok_sum(const uint8_t* const* blob, const float* wt, const float* y, int K, int C, float* slot_rows,
+                          uint32_t* y_word, const uint32_t* gen_d, cudaStream_t s);
+void hip_mail_take_tok(const uint8_t* const* blob, const float* slot_rows, const uint32_t* y_word,
+                       const uint32_t* gen_d, uint32_t* err_d, int K, int C, float* y, cudaStream_t s);
+void hip_mail_combine_conv_sum(const uint8_t* const* blob, const float* y, const int* inv, const float* wt,
+                               const float* slot_rows, const uint32_t* y_word, const uint32_t* gen_d, uint32_t* err_d,
+                               int K, int C, float* hist, const float* w, const float* res, float* out, cudaStream_t s);
+void hip_mail_pub_win(const uint8_t* const* blob, const int* n_g, const int* row_g, int GM, const float* y, int G,
+                      int C, float* slot_rows, uint32_t* y_word, const uint32_t* gen_d, cudaStream_t s);
+void hip_mail_pub_win_sum(const uint8_t* const* blob, const int* n_g, const int* row_g, int GM, const float* wt,
+                          const float* y, int T, int K, int C, float* slot_rows, uint32_t* y_word,
+                          const uint32_t* gen_d, cudaStream_t s);
+void hip_mail_take_win(const uint8_t* const* blob, const int* n_g, const int* row_g, int GM, const float* slot_rows,
+                       const uint32_t* y_word, const uint32_t* gen_d, uint32_t* err_d, int G, int C, float* y,
+                       cudaStream_t s);
+void hip_mail_combine_win_sum(const uint8_t* const* blob, const int* n_g, const int* row_g, int GM, const float* y,
+                              const int* inv, const float* wt, const float* slot_rows, const uint32_t* y_word,
+                              const uint32_t* gen_d, uint32_t* err_d, int T, int K, int C, float* out, cudaStream_t s);
+#endif
+
 }  // namespace ik2::k

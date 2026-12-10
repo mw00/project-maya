@@ -851,4 +851,372 @@ void off_lane_wait(LaneState* ls, const LaneDone* done, int C, float* y, cudaStr
     MAYA_LAUNCH(1, 256, s, off_lane_wait_kernel)(ls, done, C, y);
 }
 
+#ifdef MAYA_USE_HIP
+namespace {
+
+constexpr uintptr_t kHipHeldElsewhere = 1;
+constexpr uint64_t kHipMailTimeoutTicks = 2000000000ULL;   // ~20-25 s on RDNA wall_clock64 (~80-100 MHz)
+
+__device__ __forceinline__ bool hip_mail_wait_word(const uint32_t* word, const uint32_t* gen_d, uint32_t* err_d) {
+    __shared__ int ok_sh;
+    if (threadIdx.x == 0) {
+        const uint32_t g = __hip_atomic_load(const_cast<uint32_t*>(gen_d), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+        const uint64_t t0 = wall_clock64();
+        int ok = 1;
+        while (__hip_atomic_load(const_cast<uint32_t*>(word), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != g) {
+            if (wall_clock64() - t0 > kHipMailTimeoutTicks) {
+                __hip_atomic_store(err_d, g, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                ok = 0;
+                break;
+            }
+            __builtin_amdgcn_s_sleep(2);
+        }
+        ok_sh = ok;
+    }
+    __syncthreads();
+    return ok_sh != 0;
+}
+
+__device__ __forceinline__ void hip_mail_signal_word(uint32_t* word, const uint32_t* gen_d) {
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const uint32_t g = __hip_atomic_load(const_cast<uint32_t*>(gen_d), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+        __hip_atomic_store(word, g, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+}
+
+__device__ __forceinline__ void copy_f32_blk(const float* __restrict__ src, float* __restrict__ dst, int n) {
+    if ((n & 3) == 0 && (((uintptr_t) src & 15u) == 0) && (((uintptr_t) dst & 15u) == 0)) {
+        const float4* s4 = (const float4*) src;
+        float4* d4 = (float4*) dst;
+        const int n4 = n >> 2;
+        for (int i = threadIdx.x; i < n4; i += blockDim.x) d4[i] = s4[i];
+    } else {
+        for (int i = threadIdx.x; i < n; i += blockDim.x) dst[i] = src[i];
+    }
+}
+
+__global__ void __launch_bounds__(256)
+hip_mail_send_kernel(const float* __restrict__ x, const float* __restrict__ aux, int n_x, int n_aux,
+                     float* __restrict__ slot_x, float* __restrict__ slot_aux, uint32_t* x_word,
+                     const uint32_t* gen_d) {
+    copy_f32_blk(x, slot_x, n_x);
+    copy_f32_blk(aux, slot_aux, n_aux);
+    hip_mail_signal_word(x_word, gen_d);
+}
+
+__global__ void __launch_bounds__(256)
+hip_mail_recv_kernel(const float* __restrict__ slot_x, const float* __restrict__ slot_aux, const uint32_t* x_word,
+                     const uint32_t* gen_d, uint32_t* err_d, int n_x, int n_aux, float* __restrict__ dst_x,
+                     float* __restrict__ dst_aux) {
+    if (!hip_mail_wait_word(x_word, gen_d, err_d)) return;
+    copy_f32_blk(slot_x, dst_x, n_x);
+    copy_f32_blk(slot_aux, dst_aux, n_aux);
+}
+
+__global__ void __launch_bounds__(256)
+hip_mail_pub_tok_kernel(const uint8_t* const* __restrict__ blob, const float* __restrict__ y, int K, int C,
+                        float* __restrict__ slot_rows, uint32_t* y_word, const uint32_t* gen_d) {
+    for (int s = 0; s < K; ++s) {
+        const uint8_t* bp = blob[s];
+        if (!bp || (uintptr_t) bp == kHipHeldElsewhere) continue;
+        copy_f32_blk(y + (size_t) s * C, slot_rows + (size_t) s * C, C);
+    }
+    hip_mail_signal_word(y_word, gen_d);
+}
+
+__global__ void __launch_bounds__(256)
+hip_mail_pub_tok_sum_kernel(const uint8_t* const* __restrict__ blob, const float* __restrict__ wt,
+                            const float* __restrict__ y, int K, int C, float* __restrict__ slot_rows,
+                            uint32_t* y_word, const uint32_t* gen_d) {
+    __shared__ int own_idx[kOffMaxK];
+    __shared__ float own_wt[kOffMaxK];
+    __shared__ int n_own;
+    if (threadIdx.x == 0) {
+        int n = 0;
+        for (int s = 0; s < K && s < kOffMaxK; ++s) {
+            const uint8_t* bp = blob[s];
+            if (bp && (uintptr_t) bp != kHipHeldElsewhere) {
+                own_idx[n] = s;
+                own_wt[n] = wt[s];
+                ++n;
+            }
+        }
+        n_own = n;
+    }
+    __syncthreads();
+    const int n = n_own;
+    if (n > 0) {
+        for (int c = threadIdx.x; c < C; c += blockDim.x) {
+            float a = 0.0f;
+            for (int j = 0; j < n; ++j) a += own_wt[j] * y[(size_t) own_idx[j] * C + c];
+            slot_rows[c] = a;
+        }
+    }
+    hip_mail_signal_word(y_word, gen_d);
+}
+
+__global__ void __launch_bounds__(256)
+hip_mail_take_tok_kernel(const uint8_t* const* __restrict__ blob, const float* __restrict__ slot_rows,
+                         const uint32_t* y_word, const uint32_t* gen_d, uint32_t* err_d, int K, int C,
+                         float* __restrict__ y) {
+    __shared__ int any_peer;
+    if (threadIdx.x == 0) {
+        int a = 0;
+        for (int s = 0; s < K; ++s)
+            if ((uintptr_t) blob[s] == kHipHeldElsewhere) { a = 1; break; }
+        any_peer = a;
+    }
+    __syncthreads();
+    if (!any_peer) return;
+    if (!hip_mail_wait_word(y_word, gen_d, err_d)) return;
+    for (int s = 0; s < K; ++s) {
+        if ((uintptr_t) blob[s] != kHipHeldElsewhere) continue;
+        copy_f32_blk(slot_rows + (size_t) s * C, y + (size_t) s * C, C);
+    }
+}
+
+__global__ void __launch_bounds__(128)
+hip_mail_combine_conv_sum_kernel(const uint8_t* const* __restrict__ blob, const float* __restrict__ y,
+                                 const int* __restrict__ inv, const float* __restrict__ wt,
+                                 const float* __restrict__ slot_rows, const uint32_t* y_word, const uint32_t* gen_d,
+                                 uint32_t* err_d, int K, int C, float* __restrict__ hist,
+                                 const float* __restrict__ w, const float* __restrict__ res, float* __restrict__ out) {
+    __shared__ int any_peer;
+    if (threadIdx.x == 0) {
+        int a = 0;
+        for (int k = 0; k < K; ++k)
+            if ((uintptr_t) blob[inv[k]] == kHipHeldElsewhere) { a = 1; break; }
+        any_peer = a;
+    }
+    __syncthreads();
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    float a = 0.0f;
+    if (c < C) {
+        for (int k = 0; k < K; ++k) {
+            const int s = inv[k];
+            if ((uintptr_t) blob[s] != kHipHeldElsewhere) a += wt[k] * y[(size_t) s * C + c];
+        }
+    }
+    if (any_peer) {
+        if (!hip_mail_wait_word(y_word, gen_d, err_d)) return;
+        if (c < C) a += slot_rows[c];
+    }
+    if (c >= C) return;
+    const float h0 = hist[c], h1 = hist[(size_t) C + c], h2 = hist[(size_t) 2 * C + c];
+    const float* wc = w + (size_t) c * 4;
+    float b = wc[0] * h0 + wc[1] * h1 + wc[2] * h2 + wc[3] * a;
+    if (res) b += res[c];
+    out[c] = b;
+    hist[c] = h1;
+    hist[(size_t) C + c] = h2;
+    hist[(size_t) 2 * C + c] = a;
+}
+
+__global__ void __launch_bounds__(256)
+hip_mail_pub_win_kernel(const uint8_t* const* __restrict__ blob, const int* __restrict__ n_g,
+                        const int* __restrict__ row_g, int GM, const float* __restrict__ y, int G, int C,
+                        float* __restrict__ slot_rows, uint32_t* y_word, const uint32_t* gen_d) {
+    for (int grp = 0; grp < G; ++grp) {
+        const int n = n_g[grp];
+        if (n <= 0) break;
+        const uint8_t* bp = blob[grp];
+        if (!bp || (uintptr_t) bp == kHipHeldElsewhere) continue;
+        for (int m = 0; m < n; ++m) {
+            const size_t s = (size_t) row_g[grp * GM + m];
+            copy_f32_blk(y + s * C, slot_rows + s * C, C);
+        }
+    }
+    hip_mail_signal_word(y_word, gen_d);
+}
+
+__global__ void __launch_bounds__(256)
+hip_mail_pub_win_sum_kernel(const uint8_t* const* __restrict__ blob, const int* __restrict__ n_g,
+                            const int* __restrict__ row_g, int GM, const float* __restrict__ wt,
+                            const float* __restrict__ y, int T, int K, int C, float* __restrict__ slot_rows,
+                            uint32_t* y_word, const uint32_t* gen_d) {
+    __shared__ uint64_t own_mask;
+    if (threadIdx.x == 0) {
+        uint64_t msk = 0;
+        const int G = T * K;
+        for (int grp = 0; grp < G; ++grp) {
+            const int n = n_g[grp];
+            if (n <= 0) break;
+            const uint8_t* bp = blob[grp];
+            if (!bp || (uintptr_t) bp == kHipHeldElsewhere) continue;
+            for (int m = 0; m < n; ++m) {
+                const int s = row_g[grp * GM + m];
+                if (s >= 0 && s < 64) msk |= (1ULL << s);
+            }
+        }
+        own_mask = msk;
+    }
+    __syncthreads();
+    const uint64_t msk = own_mask;
+    if (msk != 0) {
+        for (int t = 0; t < T; ++t) {
+            const uint64_t tm = (msk >> (t * K)) & ((1ULL << K) - 1ULL);
+            if (!tm) continue;
+            float* dst = slot_rows + (size_t) t * C;
+            for (int c = threadIdx.x; c < C; c += blockDim.x) {
+                float a = 0.0f;
+                for (int k = 0; k < K; ++k) {
+                    if (tm & (1ULL << k)) {
+                        const int s = t * K + k;
+                        a += wt[s] * y[(size_t) s * C + c];
+                    }
+                }
+                dst[c] = a;
+            }
+        }
+    }
+    hip_mail_signal_word(y_word, gen_d);
+}
+
+__global__ void __launch_bounds__(256)
+hip_mail_take_win_kernel(const uint8_t* const* __restrict__ blob, const int* __restrict__ n_g,
+                         const int* __restrict__ row_g, int GM, const float* __restrict__ slot_rows,
+                         const uint32_t* y_word, const uint32_t* gen_d, uint32_t* err_d, int G, int C,
+                         float* __restrict__ y) {
+    __shared__ int any_peer;
+    if (threadIdx.x == 0) {
+        int a = 0;
+        for (int grp = 0; grp < G; ++grp) {
+            const int n = n_g[grp];
+            if (n <= 0) break;
+            if ((uintptr_t) blob[grp] == kHipHeldElsewhere) { a = 1; break; }
+        }
+        any_peer = a;
+    }
+    __syncthreads();
+    if (!any_peer) return;
+    if (!hip_mail_wait_word(y_word, gen_d, err_d)) return;
+    for (int grp = 0; grp < G; ++grp) {
+        const int n = n_g[grp];
+        if (n <= 0) break;
+        if ((uintptr_t) blob[grp] != kHipHeldElsewhere) continue;
+        for (int m = 0; m < n; ++m) {
+            const size_t s = (size_t) row_g[grp * GM + m];
+            copy_f32_blk(slot_rows + s * C, y + s * C, C);
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256)
+hip_mail_combine_win_sum_kernel(const uint8_t* const* __restrict__ blob, const int* __restrict__ n_g,
+                                const int* __restrict__ row_g, int GM, const float* __restrict__ y,
+                                const int* __restrict__ inv, const float* __restrict__ wt,
+                                const float* __restrict__ slot_rows, const uint32_t* y_word, const uint32_t* gen_d,
+                                uint32_t* err_d, int T, int K, int C, float* __restrict__ out) {
+    __shared__ uint64_t peer_mask;
+    if (threadIdx.x == 0) {
+        uint64_t msk = 0;
+        const int G = T * K;
+        for (int grp = 0; grp < G; ++grp) {
+            const int n = n_g[grp];
+            if (n <= 0) break;
+            if ((uintptr_t) blob[grp] != kHipHeldElsewhere) continue;
+            for (int m = 0; m < n; ++m) {
+                const int s = row_g[grp * GM + m];
+                if (s >= 0 && s < 64) msk |= (1ULL << s);
+            }
+        }
+        peer_mask = msk;
+    }
+    __syncthreads();
+    const int t = blockIdx.y;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint64_t tm = (peer_mask >> (t * K)) & ((1ULL << K) - 1ULL);
+    float a = 0.0f;
+    if (c < C) {
+        for (int k = 0; k < K; ++k) {
+            const int s = inv[t * K + k];
+            if (!(tm & (1ULL << k))) a += wt[t * K + k] * y[(size_t) s * C + c];
+        }
+    }
+    if (tm != 0) {
+        if (!hip_mail_wait_word(y_word, gen_d, err_d)) return;
+        if (c < C) a += slot_rows[(size_t) t * C + c];
+    }
+    if (c < C) out[(size_t) t * C + c] = a;
+}
+
+}  // namespace
+
+HipMailLayout hip_mail_layout(int n_slots, int C, int E, int K, int max_t) {
+    const size_t line = 128;
+    const auto up = [line](size_t b) { return (b + line - 1) / line * line; };
+    HipMailLayout m;
+    m.err = line;
+    m.slots_off = 2 * line;
+    m.x_word = 0;
+    m.y_word = line;
+    m.x = 2 * line;
+    m.aux = up(m.x + (size_t) max_t * C * 4);
+    const size_t aux_b = std::max((size_t) E, (size_t) 2 * max_t * K) * 4;
+    m.rows = up(m.aux + aux_b);
+    m.slot = up(m.rows + (size_t) max_t * K * C * 4);
+    m.total = m.slots_off + m.slot * (size_t) n_slots;
+    return m;
+}
+
+void hip_mail_send(const float* x, const float* aux, int n_x, int n_aux, float* slot_x, float* slot_aux,
+                   uint32_t* x_word, const uint32_t* gen_d, cudaStream_t s) {
+    MAYA_LAUNCH(1, 256, s, hip_mail_send_kernel)(x, aux, n_x, n_aux, slot_x, slot_aux, x_word, gen_d);
+}
+
+void hip_mail_recv(const float* slot_x, const float* slot_aux, const uint32_t* x_word, const uint32_t* gen_d,
+                   uint32_t* err_d, int n_x, int n_aux, float* dst_x, float* dst_aux, cudaStream_t s) {
+    MAYA_LAUNCH(1, 256, s, hip_mail_recv_kernel)(slot_x, slot_aux, x_word, gen_d, err_d, n_x, n_aux, dst_x, dst_aux);
+}
+
+void hip_mail_pub_tok(const uint8_t* const* blob, const float* y, int K, int C, float* slot_rows, uint32_t* y_word,
+                      const uint32_t* gen_d, cudaStream_t s) {
+    MAYA_LAUNCH(1, 256, s, hip_mail_pub_tok_kernel)(blob, y, K, C, slot_rows, y_word, gen_d);
+}
+
+void hip_mail_pub_tok_sum(const uint8_t* const* blob, const float* wt, const float* y, int K, int C, float* slot_rows,
+                          uint32_t* y_word, const uint32_t* gen_d, cudaStream_t s) {
+    MAYA_LAUNCH(1, 256, s, hip_mail_pub_tok_sum_kernel)(blob, wt, y, K, C, slot_rows, y_word, gen_d);
+}
+
+void hip_mail_take_tok(const uint8_t* const* blob, const float* slot_rows, const uint32_t* y_word,
+                       const uint32_t* gen_d, uint32_t* err_d, int K, int C, float* y, cudaStream_t s) {
+    MAYA_LAUNCH(1, 256, s, hip_mail_take_tok_kernel)(blob, slot_rows, y_word, gen_d, err_d, K, C, y);
+}
+
+void hip_mail_combine_conv_sum(const uint8_t* const* blob, const float* y, const int* inv, const float* wt,
+                               const float* slot_rows, const uint32_t* y_word, const uint32_t* gen_d, uint32_t* err_d,
+                               int K, int C, float* hist, const float* w, const float* res, float* out,
+                               cudaStream_t s) {
+    MAYA_LAUNCH((unsigned) ((C + 127) / 128), 128, s, hip_mail_combine_conv_sum_kernel)(
+        blob, y, inv, wt, slot_rows, y_word, gen_d, err_d, K, C, hist, w, res, out);
+}
+
+void hip_mail_pub_win(const uint8_t* const* blob, const int* n_g, const int* row_g, int GM, const float* y, int G,
+                      int C, float* slot_rows, uint32_t* y_word, const uint32_t* gen_d, cudaStream_t s) {
+    MAYA_LAUNCH(1, 256, s, hip_mail_pub_win_kernel)(blob, n_g, row_g, GM, y, G, C, slot_rows, y_word, gen_d);
+}
+
+void hip_mail_pub_win_sum(const uint8_t* const* blob, const int* n_g, const int* row_g, int GM, const float* wt,
+                          const float* y, int T, int K, int C, float* slot_rows, uint32_t* y_word,
+                          const uint32_t* gen_d, cudaStream_t s) {
+    MAYA_LAUNCH(1, 256, s, hip_mail_pub_win_sum_kernel)(blob, n_g, row_g, GM, wt, y, T, K, C, slot_rows, y_word, gen_d);
+}
+
+void hip_mail_take_win(const uint8_t* const* blob, const int* n_g, const int* row_g, int GM, const float* slot_rows,
+                       const uint32_t* y_word, const uint32_t* gen_d, uint32_t* err_d, int G, int C, float* y,
+                       cudaStream_t s) {
+    MAYA_LAUNCH(1, 256, s, hip_mail_take_win_kernel)(blob, n_g, row_g, GM, slot_rows, y_word, gen_d, err_d, G, C, y);
+}
+
+void hip_mail_combine_win_sum(const uint8_t* const* blob, const int* n_g, const int* row_g, int GM, const float* y,
+                              const int* inv, const float* wt, const float* slot_rows, const uint32_t* y_word,
+                              const uint32_t* gen_d, uint32_t* err_d, int T, int K, int C, float* out, cudaStream_t s) {
+    MAYA_LAUNCH(dim3((unsigned) ((C + 255) / 256), (unsigned) T), 256, s, hip_mail_combine_win_sum_kernel)(
+        blob, n_g, row_g, GM, y, inv, wt, slot_rows, y_word, gen_d, err_d, T, K, C, out);
+}
+#endif
+
 }  // namespace ik2::k

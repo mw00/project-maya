@@ -124,6 +124,12 @@ void moe_rows_combine(const float* y32, const int* inv, const float* wtr, int T,
                       cudaStream_t s);
 
 #ifdef MAYA_USE_HIP
+/// AMD multi-GPU prompt split: moe_rows_combine skipping negative inv entries (picks owned by another GPU).
+void moe_rows_combine_masked(const float* y32, const int* inv, const float* wtr, int T, int K, int C, float* out,
+                             cudaStream_t s);
+void moe_rows_combine_masked_f16(const float* y32, const int* inv, const float* wtr, int T, int K, int C, uint16_t* out,
+                                 cudaStream_t s);
+void add_f16_to_f32(const float* a, const uint16_t* b, size_t n, float* y, cudaStream_t s);
 /// AMD, RDNA 3 / 3.5 / 4 (ik2_rdna.inc): the prompt's routed experts of a layer in three launches from their blocks.
 /// Rows: a token's pick each, grouped by expert in expert order; tiles: int4 {expert, first row, rows <= 32, 0} over
 /// them; eptr [E]: an expert's blocks (gate, then up at off_up / down at off_down, as a cache slot holds them).
@@ -164,6 +170,17 @@ bool q8_f16_cols(const int8_t* q, const uint16_t* d, int N, int K, const uint16_
                  cudaStream_t s);
 /// (a measurement: the rows a warp of q8_f16_cols takes - 2, 4, 8; 0: the default)
 void q8_f16_cols_rows(int r);
+/// AMD: whether rocBLAS has Tensile kernels for the current device's arch (false when missing, e.g. gfx1100 on a
+/// gfx1151-only ROCm install, or IK2_HIP_RDNA_GEMM=1 -> use our own RDNA WMMA/tiled GEMM kernels below).
+bool hip_blas_ok();
+/// AMD: Y [T][N] (ldy) = beta * Y + X [T][K] FP16 . W [N][K]^T FP16, F32 sums (RDNA WMMA, arbitrary N/K/T).
+void rdna_gemm_f16(const uint16_t* W, int N, int K, const uint16_t* X, int T, float* Y, int ldy, float beta,
+                   cudaStream_t s);
+/// AMD: Y [T][N] (ldy) = X [T][K] BF16 . W [N][K]^T BF16, F32 sums (arbitrary N/K/T, e.g. drafter write_context).
+void rdna_gemm_bf16(const uint16_t* W, int N, int K, const uint16_t* X, int T, float* Y, int ldy, cudaStream_t s);
+/// AMD: C [N][M] (ldc) = B [N][K] F32 . A [M][K]^T F32 (matches cublasSgemm(OP_T, OP_N, M, N, K, 1, A, lda, B, ldb, 0, C, ldc)).
+void rdna_gemm_f32_nt(const float* A, int lda, const float* B, int ldb, int M, int N, int K, float* C, int ldc,
+                      cudaStream_t s);
 #endif
 
 /// o *= sigmoid(g), n values.

@@ -577,6 +577,10 @@ void gemm_bf(Drafter* d, const uint16_t* W, int N, int K, const uint16_t* X, int
 #ifdef MAYA_USE_HIP   // (AMD: the BLAS's kernels for 8 rows read the weights at a fifth of the bus - the drafter's
                         //  block on a kernel of ours, the weights read once; the drafts only, never an answer)
     if (k::gemm_bf16_cols(W, N, K, X, T, Y, ldy, d->s)) return;
+    if (!k::hip_blas_ok()) {
+        k::rdna_gemm_bf16(W, N, K, X, T, Y, ldy, d->s);
+        return;
+    }
 #endif
     const float one = 1.0f, zero = 0.0f;
     cb(cublasGemmEx(d->blas, CUBLAS_OP_T, CUBLAS_OP_N, N, T, K, &one, W, CUDA_R_16BF, K, X, CUDA_R_16BF, K, &zero, Y,
@@ -586,6 +590,10 @@ void gemm_bf(Drafter* d, const uint16_t* W, int N, int K, const uint16_t* X, int
 void gemm_h(Drafter* d, const uint16_t* W, int N, int K, const void* X, int T, float* Y, int ldy) {
 #ifdef MAYA_USE_HIP   // (AMD: no FP16-in F32-out product in the BLAS - the kernel of gemm_bf, reading FP16; drafts only)
     if (k::gemm_f16_cols(W, N, K, (const uint16_t*) X, T, Y, ldy, d->s)) return;
+    if (!k::hip_blas_ok()) {
+        k::rdna_gemm_f16(W, N, K, (const uint16_t*) X, T, Y, ldy, 0.0f, d->s);
+        return;
+    }
 #endif
     const float one = 1.0f, zero = 0.0f;
     cb(cublasGemmEx(d->blas, CUBLAS_OP_T, CUBLAS_OP_N, N, T, K, &one, W, CUDA_R_16F, K, X, CUDA_R_16F, K, &zero, Y,
@@ -975,11 +983,16 @@ void fold_impl(Drafter* d, const uint16_t* lm_f16, const int8_t* q8, const uint1
         else
             MAYA_LAUNCH((unsigned) ((elems + 255) / 256), 256, d->s, q8p_f32_kernel)(q8 + (size_t) r0 * C,
                                                                                q8d + (size_t) r0 * C / 32, elems, dlm);
-        cb(cublasSgemm(d->blas, CUBLAS_OP_T, CUBLAS_OP_N, m, R, C, &one, dlm, C, dht, C, &zero, dfw, m), "fold w");
 #ifdef MAYA_USE_HIP
+        if (!k::hip_blas_ok()) {
+            k::rdna_gemm_f32_nt(dlm, C, dht, C, m, R, C, dfw, m, d->s);
+        } else {
+            cb(cublasSgemm(d->blas, CUBLAS_OP_T, CUBLAS_OP_N, m, R, C, &one, dlm, C, dht, C, &zero, dfw, m), "fold w");
+        }
         MAYA_LAUNCH((unsigned) m, kFoldGemvThreads, d->s, fold_gemv_kernel)(dlm, C, dhb, dfb);
         cu(cudaGetLastError(), "fold b");
 #else
+        cb(cublasSgemm(d->blas, CUBLAS_OP_T, CUBLAS_OP_N, m, R, C, &one, dlm, C, dht, C, &zero, dfw, m), "fold w");
         cb(cublasSgemv(d->blas, CUBLAS_OP_T, C, m, &one, dlm, C, dhb, 1, &zero, dfb, 1), "fold b");
 #endif
         if (d->shortlist)

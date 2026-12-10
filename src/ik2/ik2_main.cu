@@ -120,6 +120,91 @@ static inline int munmap(void*, size_t) { return 0; }
 
 namespace {
 
+#ifdef MAYA_USE_HIP
+// AMD multi-GPU logical-to-physical device map (populated before streams are created so the fastest
+// GPU that fits dense weights + KV + reserve acts as logical GPU 0 regardless of HIP_VISIBLE_DEVICES order).
+int g_phys_dev[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+int g_log_dev[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+int g_hip_n_vis = 0;
+inline int phys_dev(int d) { return (d >= 0 && d < 8) ? g_phys_dev[d] : d; }
+inline int log_dev(int p) { return (p >= 0 && p < 8) ? g_log_dev[p] : p; }
+inline cudaError_t ik2_raw_set_device(int p) { return cudaSetDevice(p); }
+inline cudaError_t ik2_raw_get_device(int* p) { return cudaGetDevice(p); }
+inline cudaError_t ik2_raw_get_props(cudaDeviceProp* pr, int p) { return cudaGetDeviceProperties(pr, p); }
+inline cudaError_t ik2_raw_get_attr(int* v, hipDeviceAttribute_t a, int p) { return cudaDeviceGetAttribute(v, a, p); }
+inline cudaError_t ik2_raw_can_peer(int* ok, int a, int b) { return cudaDeviceCanAccessPeer(ok, a, b); }
+inline cudaError_t ik2_raw_enable_peer(int b, unsigned f) { return cudaDeviceEnablePeerAccess(b, f); }
+inline cudaError_t ik2_raw_disable_peer(int b) { return cudaDeviceDisablePeerAccess(b); }
+inline cudaError_t ik2_raw_memcpy_peer(void* d, int dd, const void* s, int sd, size_t n) {
+    return cudaMemcpyPeer(d, dd, s, sd, n);
+}
+inline cudaError_t ik2_raw_memcpy_peer_async(void* d, int dd, const void* s, int sd, size_t n, cudaStream_t st) {
+    return cudaMemcpyPeerAsync(d, dd, s, sd, n, st);
+}
+inline cudaError_t ik2_raw_pci_bus_id(char* b, int len, int p) { return cudaDeviceGetPCIBusId(b, len, p); }
+
+inline cudaError_t ik2_map_set_device(int d) { return ik2_raw_set_device(phys_dev(d)); }
+inline cudaError_t ik2_map_get_device(int* d) {
+    int p = 0;
+    const cudaError_t e = ik2_raw_get_device(&p);
+    if (e == cudaSuccess && d) *d = log_dev(p);
+    return e;
+}
+inline cudaError_t ik2_map_get_props(cudaDeviceProp* pr, int d) { return ik2_raw_get_props(pr, phys_dev(d)); }
+inline cudaError_t ik2_map_get_attr(int* v, hipDeviceAttribute_t a, int d) { return ik2_raw_get_attr(v, a, phys_dev(d)); }
+inline cudaError_t ik2_map_can_peer(int* ok, int a, int b) { return ik2_raw_can_peer(ok, phys_dev(a), phys_dev(b)); }
+inline cudaError_t ik2_map_enable_peer(int b, unsigned f) { return ik2_raw_enable_peer(phys_dev(b), f); }
+inline cudaError_t ik2_map_disable_peer(int b) { return ik2_raw_disable_peer(phys_dev(b)); }
+inline cudaError_t ik2_map_memcpy_peer(void* d, int dd, const void* s, int sd, size_t n) {
+    return ik2_raw_memcpy_peer(d, phys_dev(dd), s, phys_dev(sd), n);
+}
+inline cudaError_t ik2_map_memcpy_peer_async(void* d, int dd, const void* s, int sd, size_t n, cudaStream_t st) {
+    return ik2_raw_memcpy_peer_async(d, phys_dev(dd), s, phys_dev(sd), n, st);
+}
+inline cudaError_t ik2_map_pci_bus_id(char* b, int len, int d) { return ik2_raw_pci_bus_id(b, len, phys_dev(d)); }
+
+#undef cudaSetDevice
+#define cudaSetDevice ik2_map_set_device
+#undef cudaGetDevice
+#define cudaGetDevice ik2_map_get_device
+#undef cudaGetDeviceProperties
+#define cudaGetDeviceProperties ik2_map_get_props
+#undef cudaDeviceGetAttribute
+#define cudaDeviceGetAttribute ik2_map_get_attr
+#undef cudaDeviceCanAccessPeer
+#define cudaDeviceCanAccessPeer ik2_map_can_peer
+#undef cudaDeviceEnablePeerAccess
+#define cudaDeviceEnablePeerAccess ik2_map_enable_peer
+#undef cudaDeviceDisablePeerAccess
+#define cudaDeviceDisablePeerAccess ik2_map_disable_peer
+#undef cudaMemcpyPeer
+#define cudaMemcpyPeer ik2_map_memcpy_peer
+#undef cudaMemcpyPeerAsync
+#define cudaMemcpyPeerAsync ik2_map_memcpy_peer_async
+#undef cudaDeviceGetPCIBusId
+#define cudaDeviceGetPCIBusId ik2_map_pci_bus_id
+
+size_t hip_apu_mem_room(size_t fr) {
+#if defined(__linux__)
+    if (FILE* mi = std::fopen("/proc/meminfo", "r")) {
+        char line[256];
+        unsigned long long tot_kb = 0, av_kb = 0;
+        while (std::fgets(line, sizeof line, mi)) {
+            std::sscanf(line, "MemTotal: %llu kB", &tot_kb);
+            std::sscanf(line, "MemAvailable: %llu kB", &av_kb);
+        }
+        std::fclose(mi);
+        const size_t margin = std::max<size_t>((size_t) 8 << 30, (size_t) (tot_kb * 1024 / 10));
+        const size_t room = av_kb * 1024 > margin ? (size_t) (av_kb * 1024 - margin) : 0;
+        if (av_kb && room < fr) fr = room;
+    }
+#endif
+    return fr;
+}
+#else
+inline int phys_dev(int d) { return d; }
+#endif
+
 namespace k = ik2::k;
 // A fatal error ends the engine at once: stdout and stderr are flushed, then out WITHOUT std::exit - its flush of every
 // stdio stream takes stdin's lock, which the --serve reader thread holds while it waits for input, and its static
@@ -463,6 +548,10 @@ T* dalloc(size_t n, int line = __builtin_LINE()) {
 // Y [T][N] (ldy) = X [T][K] FP16 . W [N][K]^T FP16, F32 sums
 void gemm16(const uint16_t* W, int N, int Kd, const uint16_t* X, int T, float* Y, int ldy, float beta = 0.0f) {
 #ifdef MAYA_USE_HIP
+    if (!k::hip_blas_ok()) {
+        k::rdna_gemm_f16(W, N, Kd, X, T, Y, ldy, beta, g_s);
+        return;
+    }
     // (AMD: hipBLASLt's kernel for the shape measured once on this GPU and kept in the store - hipBLAS's own pick for
     //  these FP16 shapes on gfx11 is its generic kernel, ~5x slower; fewer than kMinRows rows: hipBLAS)
     if (beta == 0.0f && maya::ds4::lt::gemm(g_s, W, N, Kd, X, Kd, T, Y, ldy)) return;
@@ -2176,10 +2265,18 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
         // softmax rows (with the relative bias and the sink) -> lg16: the bias as one small GEMM (K = d_rel) first
         auto attn_probs = [&](int Tq, int nk_s, int ts, int k0_s) {
             if (W.relb && extent <= W.relb_ext) {
-                const float one_f = 1.0f, zero_f = 0.0f;
-                CB(cublasGemmEx(g_blas, CUBLAS_OP_T, CUBLAS_OP_N, extent, Tq * c.H, c.d_rel, &one_f, Ly.rel_proj,
-                                CUDA_R_32F, c.d_rel, r_p + (size_t) ts * HR, CUDA_R_32F, c.d_rel, &zero_f, W.relb,
-                                CUDA_R_32F, extent, CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT));
+#ifdef MAYA_USE_HIP
+                if (!k::hip_blas_ok()) {
+                    k::rdna_gemm_f32_nt(Ly.rel_proj, c.d_rel, r_p + (size_t) ts * HR, c.d_rel, extent, Tq * c.H,
+                                        c.d_rel, W.relb, extent, g_s);
+                } else
+#endif
+                {
+                    const float one_f = 1.0f, zero_f = 0.0f;
+                    CB(cublasGemmEx(g_blas, CUBLAS_OP_T, CUBLAS_OP_N, extent, Tq * c.H, c.d_rel, &one_f, Ly.rel_proj,
+                                    CUDA_R_32F, c.d_rel, r_p + (size_t) ts * HR, CUDA_R_32F, c.d_rel, &zero_f, W.relb,
+                                    CUDA_R_32F, extent, CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT));
+                }
                 k::attn_probs_bias_f16(W.lg, lg16, c.H, Tq, nk_s, pos0 + ts, k0_s, qk_scale, W.relb, extent, window,
                                        sink_p + (size_t) ts * c.H, g_s);
             } else {
@@ -2211,10 +2308,18 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
             if (!g_n_sm) CU(cudaDeviceGetAttribute(&g_n_sm, cudaDevAttrMultiProcessorCount, Ly.dev));
             for (int ts = 0; ts < T; ts += Work::kRelbRows) {
                 const int Tq = std::min(Work::kRelbRows, T - ts);
-                const float one_f = 1.0f, zero_f = 0.0f;
-                CB(cublasGemmEx(g_blas, CUBLAS_OP_T, CUBLAS_OP_N, extent, Tq * c.H, c.d_rel, &one_f, Ly.rel_proj,
-                                CUDA_R_32F, c.d_rel, r_p + (size_t) ts * HR, CUDA_R_32F, c.d_rel, &zero_f, W.relb,
-                                CUDA_R_32F, extent, CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT));
+#ifdef MAYA_USE_HIP
+                if (!k::hip_blas_ok()) {
+                    k::rdna_gemm_f32_nt(Ly.rel_proj, c.d_rel, r_p + (size_t) ts * HR, c.d_rel, extent, Tq * c.H,
+                                        c.d_rel, W.relb, extent, g_s);
+                } else
+#endif
+                {
+                    const float one_f = 1.0f, zero_f = 0.0f;
+                    CB(cublasGemmEx(g_blas, CUBLAS_OP_T, CUBLAS_OP_N, extent, Tq * c.H, c.d_rel, &one_f, Ly.rel_proj,
+                                    CUDA_R_32F, c.d_rel, r_p + (size_t) ts * HR, CUDA_R_32F, c.d_rel, &zero_f, W.relb,
+                                    CUDA_R_32F, extent, CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT));
+                }
                 const int k_lo = Ly.sliding ? std::max(0, pos0 + ts - c.window + 1) : 0;
                 const int ns = k::attn_flash_splits(Tq, c.H, pos0 + ts + Tq - k_lo, g_n_sm);
                 if (g_kv_fp8)
@@ -2650,6 +2755,12 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
     if (p1) pf1_run(M, l, T, xq16, W, p1skip, gidx, sg, su, wtr);
     const bool px = !p1 && g_off && !g_ep && !g_tp && pfx_plan(M, l, T, W.cnt, EC, W);
     if (px) pfx_begin(M, l, T, xq16, gidx, sg, su);
+#ifdef MAYA_USE_HIP
+    if (p1) {
+        for (int i = 0; i < S; ++i)
+            if (p1skip[top[i]]) inv[i] = -1;
+    }
+#endif
 
     // the experts on a GPU: d -1 all of them (one GPU), else the ones it owns (IK2_EP), into X.tmp
     auto exec = [&](int d, Work& X, ExpertCache& XC, const uint16_t* xin) {
@@ -2832,12 +2943,15 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                 int* th = R.tiles_h[ps];
                 const int half = std::max(1, ring_n / 2);
                 int n32 = 0, n64 = 0;
-                for (int e = 0; e < c.E; ++e) n32 += (W.cnt[e] + 31) / 32, n64 += (W.cnt[e] + 63) / 64;
+                for (int e = 0; e < c.E; ++e) {
+                    if (p1 && p1skip[e]) continue;
+                    n32 += (W.cnt[e] + 31) / 32, n64 += (W.cnt[e] + 63) / 64;
+                }
                 const int tr = k::experts_rdna_tile_rows(n32, n64);
                 std::vector<int> b_end;   // (batch b: the used experts [b_end[b-1], b_end[b]) of `used`)
                 std::vector<int> used;
                 for (int e = 0, m = 0; e < c.E; ++e) {
-                    if (!W.cnt[e]) continue;
+                    if (!W.cnt[e] || (p1 && p1skip[e])) continue;
                     if (!X.slot_ptrs[e] && m == half) b_end.push_back((int) used.size()), m = 0;
                     used.push_back(e);
                     if (!X.slot_ptrs[e]) ++m;
@@ -2850,7 +2964,7 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                             issue_ring();
                         }
                 };
-                MAYA_LAUNCH(S, 256, g_s, gather_f16_16_kernel)(xin, X.gidx, S, C, R.x16);
+                if (!used.empty()) MAYA_LAUNCH(S, 256, g_s, gather_f16_16_kernel)(xin, X.gidx, S, C, R.x16);
                 issue_batch(0);
                 int nt = 0;
                 for (size_t b = 0; b < b_end.size(); ++b) {
@@ -2880,7 +2994,8 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                         for (int i = i0; i < b_end[b]; ++i)
                             if (X.miss_pos[used[i]] >= 0) CU(cudaEventRecord(rf[X.miss_pos[used[i]]], g_s));
                 }
-                k::moe_rows_combine(R.y32, X.inv, X.wtr, T, c.K, C, X.tmp, g_s);
+                if (p1) k::moe_rows_combine_masked(R.y32, X.inv, X.wtr, T, c.K, C, X.tmp, g_s);
+                else k::moe_rows_combine(R.y32, X.inv, X.wtr, T, c.K, C, X.tmp, g_s);
                 if (n_miss) CU(cudaMemsetAsync(st.tag, 0xff, (size_t) ring_n * 4, g_s));   // (no decode copy left there)
                 X.pf_layers[l % Work::kPfRing] = -1;
                 return;
@@ -3333,6 +3448,14 @@ struct TwoGpu {
     k::OffFetch* afl = nullptr;
     cudaEvent_t ev_af = nullptr, ev_ad = nullptr;
     bool apend = false;
+#ifdef MAYA_USE_HIP
+    bool hip_mail = false, hip_mail_sum = false;
+    unsigned char *hmail_h = nullptr, *hmail_d0 = nullptr, *hmail_d1 = nullptr;
+    k::HipMailLayout hml;
+    uint32_t hmail_gen = 0;
+    FastGraph tok_graph;
+    FastGraph blk_graph[ik2::draft::kBlock + 1];
+#endif
 };
 // (a peer's table: an expert it fetches into its staging when a token picks it - off_peer_plan's mark)
 const uint8_t* const kFetchHere = (const uint8_t*) (uintptr_t) 2;
@@ -3881,6 +4004,15 @@ void two_mail_check() {
                 " waited more than " + std::to_string(k::kMailWaitNs / 1000000) + " ms for GPU " + std::to_string(T.dev) +
                 " - its work stopped or failed; the answers would not be its rows");
     }
+#elif defined(MAYA_USE_HIP)
+    for (int p = 0; p < g_n_peer; ++p) {
+        const TwoGpu& T = g_peer[p];
+        if (!T.hip_mail) continue;
+        const uint32_t n = __atomic_load_n(reinterpret_cast<const uint32_t*>(T.hmail_h + T.hml.err), __ATOMIC_ACQUIRE);
+        if (n)
+            die("two GPUs, coherent mailbox (IK2_HIP_MAIL=1): step " + std::to_string(n) +
+                " timed out waiting for peer GPU " + std::to_string(T.dev));
+    }
 #endif
 }
 // ---- IK2_PF_GPU1=1 (two GPUs): the experts a prompt chunk needs that GPU 0's tier lacks run on GPU 1, which holds
@@ -3901,6 +4033,25 @@ struct Pf1 {
     float* y0 = nullptr;      // GPU 0's: GPU 1's sums on their way back (peer copies, g_two.link.all_peer)
     std::vector<std::vector<const uint8_t*>> tab;   // per layer: GPU 1's blocks (host copy)
     uint64_t n_run = 0, n_exps = 0;
+#ifdef MAYA_USE_HIP
+    int* inv = nullptr;
+    int* inv_h[2] = {};
+    int* tiles = nullptr;
+    int* tiles_h[2] = {};
+    const uint8_t** eptr = nullptr;
+    const uint8_t** eptr_h[2] = {};
+    uint16_t* rx16 = nullptr;
+    uint16_t* rh16 = nullptr;
+    float* ry32 = nullptr;
+    size_t r_rows = 0;
+    int r_E = 0;
+    bool zc = false;          // integrated peer APU reads hx / writes hy directly (zero copy)
+    bool f16_ret = false;     // IK2_PF1_F16=1: return summed [T][C] in FP16
+    uint16_t* hx_d1 = nullptr;
+    float* hy_d1 = nullptr;
+    uint16_t* hy16 = nullptr;
+    uint16_t* hy16_d1 = nullptr;
+#endif
 } g_pf1;
 
 // (GPU 0 <-> GPU 1 directly when the engine's link test passed peer copies between them (NVLink); IK2_PF_HOST=1: through the host)
@@ -3954,8 +4105,13 @@ bool pf1_peer() {
 }
 
 bool pf1_pick(int l, const Config& c, const std::vector<int>& cnt, const ExpertCache& EC, int T, std::vector<char>& skip) {
+#ifdef MAYA_USE_HIP
+    static const bool en = !(getenv("IK2_PF_GPU1") && !std::atoi(getenv("IK2_PF_GPU1")));
+    if (!en || !g_two.on || T < 2) return false;
+#else
     static const bool en = getenv("IK2_PF_GPU1") && std::atoi(getenv("IK2_PF_GPU1"));
     if (!en || !g_two.on || T < 32) return false;
+#endif
     skip.assign(c.E, 0);
     int n = 0;
     for (int e = 0; e < c.E; ++e)
@@ -4003,23 +4159,121 @@ void pf1_run(const Model& M, int l, int T, const uint16_t* xq16, const Work& W, 
             CU(cudaFreeHost(P.hx));
             CU(cudaFreeHost(P.hy));
         }
+#ifdef MAYA_USE_HIP
+        if (P.hy16) { CU(cudaFreeHost(P.hy16)); P.hy16 = nullptr; }
+        if (P.inv) CU(cudaFree(P.inv));
+        if (P.tiles) CU(cudaFree(P.tiles));
+        if (P.eptr) CU(cudaFree((void*) P.eptr));
+        if (P.rx16) CU(cudaFree(P.rx16));
+        if (P.rh16) CU(cudaFree(P.rh16));
+        if (P.ry32) CU(cudaFree(P.ry32));
+        for (int i = 0; i < 2; ++i) {
+            if (P.inv_h[i]) CU(cudaFreeHost(P.inv_h[i]));
+            if (P.tiles_h[i]) CU(cudaFreeHost(P.tiles_h[i]));
+            if (P.eptr_h[i]) CU(cudaFreeHost((void*) P.eptr_h[i]));
+        }
+        P.f16_ret = getenv("IK2_PF1_F16") && std::atoi(getenv("IK2_PF1_F16"));
+        cudaDeviceProp dp1{};
+        CU(cudaGetDeviceProperties(&dp1, g_two.dev));
+        const unsigned hfl = cudaHostAllocPortable | (dp1.integrated ? cudaHostAllocMapped : 0);
+        CU(cudaHostAlloc((void**) &P.hx, (size_t) P.cap * C * 2, hfl));
+        CU(cudaHostAlloc((void**) &P.hy, (size_t) P.cap * C * 4, hfl));
+        if (P.f16_ret) CU(cudaHostAlloc((void**) &P.hy16, (size_t) P.cap * C * 2, hfl));
+        P.zc = false;
+        if (dp1.integrated && !pf1_peer() && !(getenv("IK2_PF1_ZC") && !std::atoi(getenv("IK2_PF1_ZC")))) {
+            void *dhx = nullptr, *dhy = nullptr, *dhy16 = nullptr;
+            bool ok = cudaHostGetDevicePointer(&dhx, P.hx, 0) == cudaSuccess &&
+                      cudaHostGetDevicePointer(&dhy, P.hy, 0) == cudaSuccess;
+            if (ok && P.f16_ret) ok = cudaHostGetDevicePointer(&dhy16, P.hy16, 0) == cudaSuccess;
+            if (ok) {
+                P.hx_d1 = (uint16_t*) dhx, P.hy_d1 = (float*) dhy, P.hy16_d1 = (uint16_t*) dhy16, P.zc = true;
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+        P.r_rows = rows, P.r_E = c.E;
+        const size_t nt = rows / 32 + (size_t) c.E + 1;
+        P.inv = dalloc<int>(rows);
+        P.tiles = dalloc<int>(nt * 4);
+        CU(cudaMalloc((void**) &P.eptr, (size_t) c.E * sizeof(void*)));
+        P.rx16 = dalloc<uint16_t>(rows * C), P.rh16 = dalloc<uint16_t>(rows * F), P.ry32 = dalloc<float>(rows * C);
+        for (int i = 0; i < 2; ++i) {
+            CU(cudaHostAlloc((void**) &P.inv_h[i], rows * 4, cudaHostAllocPortable));
+            CU(cudaHostAlloc((void**) &P.tiles_h[i], nt * 16, cudaHostAllocPortable));
+            CU(cudaHostAlloc((void**) &P.eptr_h[i], (size_t) c.E * sizeof(void*), cudaHostAllocPortable));
+        }
+#else
         CU(cudaHostAlloc((void**) &P.hx, (size_t) P.cap * C * 2, cudaHostAllocPortable));
         CU(cudaHostAlloc((void**) &P.hy, (size_t) P.cap * C * 4, cudaHostAllocPortable));
+#endif
     }
     if (!P.ev_in) CU(cudaEventCreateWithFlags(&P.ev_in, cudaEventDisableTiming));   // (GPU 0's)
-    if (P.tab[l].empty()) {
-        P.tab[l].assign(c.E, nullptr);
-        CU(cudaMemcpy(P.tab[l].data(), g_two.tab[l], (size_t) c.E * sizeof(void*), cudaMemcpyDeviceToHost));
-    }
-    // (peer copies are driven by the SOURCE GPU's stream: on 2x RTX 2080 Ti with NVLink a peer copy on the destination's stream
-    //  arrives partly wrong between ~256 KB and ~3 MB - measured, tools in the session notes; g_s is GPU 0's, and GPU 1's stream
-    //  has finished with P.x16 for the layer before: pf1_add made g_s wait for its event)
     const bool peer = pf1_peer();
     if (peer) CU(cudaMemcpyPeerAsync(P.x16, g_two.dev, xq16, 0, (size_t) T * C * 2, g_s));
     else CU(cudaMemcpyAsync(P.hx, xq16, (size_t) T * C * 2, cudaMemcpyDeviceToHost, g_s));
     CU(cudaEventRecord(P.ev_in, g_s));
     DevScope on(g_two.dev);
+    if (P.tab[l].empty()) {
+        P.tab[l].assign(c.E, nullptr);
+        CU(cudaMemcpy(P.tab[l].data(), g_two.tab[l], (size_t) c.E * sizeof(void*), cudaMemcpyDeviceToHost));
+    }
     CU(cudaStreamWaitEvent(P.s, P.ev_in, 0));
+#ifdef MAYA_USE_HIP
+    if (k::experts_rdna_available(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, F)) {
+        const int ps = l & 1;
+        const uint16_t* xin1 = peer ? P.x16 : (P.zc ? P.hx_d1 : P.x16);
+        if (!peer && !P.zc) CU(cudaMemcpyAsync(P.x16, P.hx, (size_t) T * C * 2, cudaMemcpyHostToDevice, P.s));
+        int* inv1 = P.inv_h[ps];
+        const int* inv0 = W.inv_h[ps];
+        // Build masked inv1: keep only picks owned by GPU 1 (skip[e]), -1 for GPU 0's picks.
+        // We know row r belongs to expert e iff W.start[e] <= r < W.start[e + 1]; map row -> own flag in O(S).
+        std::vector<char> row_own((size_t) S, 0);
+        int n32 = 0, n64 = 0;
+        for (int e = 0; e < c.E; ++e) {
+            if (!skip[e]) continue;
+            const int cnt_e = W.cnt[e];
+            if (!cnt_e) continue;
+            std::memset(row_own.data() + W.start[e], 1, (size_t) cnt_e);
+            n32 += (cnt_e + 31) / 32, n64 += (cnt_e + 63) / 64;
+        }
+        for (int i = 0; i < S; ++i) inv1[i] = row_own[(size_t) inv0[i]] ? inv0[i] : -1;
+        const int tr = k::experts_rdna_tile_rows(n32, n64);
+        int* th = P.tiles_h[ps];
+        int nt = 0;
+        for (int e = 0; e < c.E; ++e) {
+            P.eptr_h[ps][e] = skip[e] && W.cnt[e] ? P.tab[l][e] : nullptr;
+            if (!skip[e] || !W.cnt[e]) continue;
+            ++P.n_exps;
+            for (int m0 = 0; m0 < W.cnt[e]; m0 += tr, ++nt)
+                th[4 * nt] = e, th[4 * nt + 1] = W.start[e] + m0, th[4 * nt + 2] = std::min(tr, W.cnt[e] - m0),
+                th[4 * nt + 3] = 0;
+        }
+        CU(cudaMemcpyAsync(P.gidx, gidx, (size_t) S * 4, cudaMemcpyHostToDevice, P.s));
+        CU(cudaMemcpyAsync(P.inv, inv1, (size_t) S * 4, cudaMemcpyHostToDevice, P.s));
+        CU(cudaMemcpyAsync(P.sg, sg, (size_t) S * 4, cudaMemcpyHostToDevice, P.s));
+        CU(cudaMemcpyAsync(P.su, su, (size_t) S * 4, cudaMemcpyHostToDevice, P.s));
+        CU(cudaMemcpyAsync(P.wtr, wtr, (size_t) S * 4, cudaMemcpyHostToDevice, P.s));
+        CU(cudaMemcpyAsync(P.tiles, th, (size_t) nt * 16, cudaMemcpyHostToDevice, P.s));
+        CU(cudaMemcpyAsync(P.eptr, P.eptr_h[ps], (size_t) c.E * sizeof(void*), cudaMemcpyHostToDevice, P.s));
+        MAYA_LAUNCH(S, 256, P.s, gather_f16_16_kernel)(xin1, P.gidx, S, C, P.rx16);
+        k::experts_rdna_gu(P.eptr, P.tiles, nt, Ly.ty[0], Ly.eb[0], P.rx16, C, F, P.sg, P.su, c.gate_cap, c.up_cap,
+                           P.rh16, P.s);
+        k::experts_rdna_down(P.eptr, P.tiles, nt, Ly.ty[2], Ly.eb[0] + Ly.eb[1], P.rh16, C, F, P.ry32, P.s);
+        if (P.f16_ret && !peer) {
+            uint16_t* dst16 = P.zc ? P.hy16_d1 : (uint16_t*) P.tmp;
+            k::moe_rows_combine_masked_f16(P.ry32, P.inv, P.wtr, T, c.K, C, dst16, P.s);
+            if (!P.zc) CU(cudaMemcpyAsync(P.hy16, dst16, (size_t) T * C * 2, cudaMemcpyDeviceToHost, P.s));
+        } else {
+            float* dst32 = (!peer && P.zc) ? P.hy_d1 : P.tmp;
+            k::moe_rows_combine_masked(P.ry32, P.inv, P.wtr, T, c.K, C, dst32, P.s);
+            if (peer) CU(cudaMemcpyPeerAsync(P.y0, 0, P.tmp, g_two.dev, (size_t) T * C * 4, P.s));
+            else if (!P.zc) CU(cudaMemcpyAsync(P.hy, P.tmp, (size_t) T * C * 4, cudaMemcpyDeviceToHost, P.s));
+        }
+        ++P.n_run;
+        CU(cudaEventRecord(P.ev_done, P.s));
+        return;
+    }
+#endif
     if (!peer) CU(cudaMemcpyAsync(P.x16, P.hx, (size_t) T * C * 2, cudaMemcpyHostToDevice, P.s));
     CU(cudaMemcpyAsync(P.gidx, gidx, (size_t) S * 4, cudaMemcpyHostToDevice, P.s));
     CU(cudaMemcpyAsync(P.sg, sg, (size_t) S * 4, cudaMemcpyHostToDevice, P.s));
@@ -4062,6 +4316,13 @@ void pf1_add(Work& W, int T, int C) {
         k::add(W.tmp, P.y0, (size_t) T * C, W.tmp, g_s);   // (GPU 1's sums already on GPU 0)
         return;
     }
+#ifdef MAYA_USE_HIP
+    if (P.f16_ret && P.hy16) {
+        CU(cudaMemcpyAsync(W.y32, P.hy16, (size_t) T * C * 2, cudaMemcpyHostToDevice, g_s));
+        k::add_f16_to_f32(W.tmp, (const uint16_t*) W.y32, (size_t) T * C, W.tmp, g_s);
+        return;
+    }
+#endif
     CU(cudaMemcpyAsync(W.y32, P.hy, (size_t) T * C * 4, cudaMemcpyHostToDevice, g_s));
     k::add(W.tmp, W.y32, (size_t) T * C, W.tmp, g_s);
 }
@@ -4845,6 +5106,14 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
 #if !defined(MAYA_GPU_PORTABLE)   // (the ring is NVIDIA's: g_two.mail stays false in a HIP build)
                 if (g_peer[p].mail) two_send_mail(M, l, W, exp_tc, g_peer[p]);
                 else
+#elif defined(MAYA_USE_HIP)
+                if (g_peer[p].hip_mail) {
+                    TwoGpu& T = g_peer[p];
+                    unsigned char* sl = T.hmail_d0 + T.hml.slots_off + (size_t) vis * T.hml.slot;
+                    k::hip_mail_send(W.xq, W.rlog, C, c.E, (float*) (sl + T.hml.x), (float*) (sl + T.hml.aux),
+                                     (uint32_t*) (sl + T.hml.x_word), (const uint32_t*) T.hmail_d0, g_s);
+                    continue;
+                }
 #endif
                 two_send(M, l, W, exp_tc, g_peer[p]);
             }
@@ -4973,14 +5242,38 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                                       c.gate_cap, c.up_cap, W.h16, g_s);
             k::experts_down(W.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
         }
-        if (g_two.on)
+        if (g_two.on) {
+#ifdef MAYA_USE_HIP
+            if (g_n_peer == 1 && g_peer[0].hip_mail && g_peer[0].hip_mail_sum) {
+                TwoGpu& T = g_peer[0];
+                unsigned char* sl = T.hmail_d0 + T.hml.slots_off + (size_t) vis * T.hml.slot;
+                const bool ab = abl::cur();
+                k::hip_mail_combine_conv_sum(W.blob, W.y32, W.inv, W.wt, (const float*) (sl + T.hml.rows),
+                                             (const uint32_t*) (sl + T.hml.y_word), (const uint32_t*) T.hmail_d0,
+                                             (uint32_t*) (T.hmail_d0 + T.hml.err), c.K, C, Ly.h_mlp, Ly.sc_mlp,
+                                             ab ? nullptr : W.r, W.h, g_s);
+                if (ab) abl_write(W.h, W.r, 1, C);
+                if (g_ahead.nl >= 0) CU(cudaStreamWaitEvent(g_s, g_ahead.ev_top, 0));
+                continue;
+            }
+#endif
             for (int p = 0; p < g_n_peer; ++p) {
 #if !defined(MAYA_GPU_PORTABLE)
                 if (g_peer[p].mail) two_take_mail(M, W, l, p);
                 else
+#elif defined(MAYA_USE_HIP)
+                if (g_peer[p].hip_mail) {
+                    TwoGpu& T = g_peer[p];
+                    unsigned char* sl = T.hmail_d0 + T.hml.slots_off + (size_t) vis * T.hml.slot;
+                    k::hip_mail_take_tok(W.blob, (const float*) (sl + T.hml.rows),
+                                         (const uint32_t*) (sl + T.hml.y_word), (const uint32_t*) T.hmail_d0,
+                                         (uint32_t*) (T.hmail_d0 + T.hml.err), c.K, C, W.y32, g_s);
+                    continue;
+                }
 #endif
                 two_take(M, W, l, p);
             }
+        }
         if (g_ahead.nl >= 0) CU(cudaStreamWaitEvent(g_s, g_ahead.ev_top, 0));   // (its reads of W.xq done)
         combine_write(W, Ly, c.K, C, abl::cur());
     }
@@ -5234,6 +5527,15 @@ bool two_setup(Model& M, ExpertCache& EC, const std::vector<double>& value) {
 size_t two_room(int cls0, bool whole_gib, size_t* free_out) {
     size_t fr = 0, tot = 0;
     CU(mem_info(&fr, &tot));
+#ifdef MAYA_USE_HIP
+    {
+        int dv = 0;
+        CU(cudaGetDevice(&dv));
+        cudaDeviceProp dp{};
+        CU(cudaGetDeviceProperties(&dp, dv));
+        if (dp.integrated) fr = hip_apu_mem_room(fr);
+    }
+#endif
     const size_t keep = (size_t) (getenv("IK2_ROOM1_MB") ? std::atof(getenv("IK2_ROOM1_MB")) : 256.0) * 1048576.0 +
                         ((size_t) 8 << 20);
     size_t room = fr > keep ? fr - keep : 0;
@@ -5251,16 +5553,20 @@ size_t two_room(int cls0, bool whole_gib, size_t* free_out) {
 // after all is read and pinned after it (split_pin_rest).  The number marked (g_split_unpin).
 int g_split_unpin = 0;
 int split_unpin_plan(Model& M, const std::vector<double>& value) {
-#if defined(_WIN32) || defined(MAYA_GPU_PORTABLE)
+#if defined(_WIN32) || defined(MAYA_USE_SYCL)
     (void) M, (void) value;
     return 0;
 #else
     const Config& c = M.c;
     const char* sp = getenv("IK2_SPLIT_PIN");
     const char* pv = getenv("IK2_PFX");
+#ifdef MAYA_USE_HIP
+    if (!g_two.want || c.n_pass != 1 || g_ep || g_tp || (sp && *sp && std::atoi(sp))) return 0;
+#else
     if (!g_two.want || c.n_pass != 1 || g_ep || g_tp || (sp && *sp && std::atoi(sp)) || (pv && *pv && !std::atoi(pv)) ||
         (getenv("IK2_PF_GPU1") && std::atoi(getenv("IK2_PF_GPU1"))))
         return 0;
+#endif
     const int E = c.E, nE = c.n_layer * E;
     auto unheld = [&](int i) { return !M.L[(size_t) i / E].nopin[(size_t) (i % E)]; };
     size_t all = 0;
@@ -5268,7 +5574,15 @@ int split_unpin_plan(Model& M, const std::vector<double>& value) {
     for (int i = 0; i < nE; ++i)
         if (unheld(i)) all += M.L[(size_t) i / E].slot_bytes, cand.push_back(i);
     const size_t av = host_ram_avail();
-    if (!(sp && *sp) && (!av || all + ((size_t) 2 << 30) <= av)) return 0;
+    bool any_peer_apu = false;
+#ifdef MAYA_USE_HIP
+    for (int d = 1; d <= std::min(g_peer_want, kMaxPeers); ++d) {
+        cudaDeviceProp dp{};
+        CU(cudaGetDeviceProperties(&dp, d));
+        if (dp.integrated) any_peer_apu = true;
+    }
+#endif
+    if (!any_peer_apu && !(sp && *sp) && (!av || all + ((size_t) 2 << 30) <= av)) return 0;
     auto val = [&](int i) { return value.empty() ? 1.0 : value[(size_t) i] + 1.0; };
     if (g_tier_rank.size() == (size_t) nE)   // (two_setup's order: the next in the tier's, else picks a byte)
         std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return g_tier_rank[a] < g_tier_rank[b]; });
@@ -5349,16 +5663,76 @@ bool two_setup_one(Model& M, ExpertCache& EC, const std::vector<int>& cand, cons
     T.tab.assign(c.n_layer, nullptr), T.bias.assign(c.n_layer, nullptr);
     for (auto& v : T.sc) v.assign(c.n_layer, nullptr);
     std::vector<float> hb(E);
+#if defined(MAYA_USE_HIP) && defined(__linux__)
+    uint8_t* pstage = nullptr;
+    size_t pstage_b = 0;
+    if (g_split_unpin) {
+        for (int l = 0; l < c.n_layer; ++l) pstage_b = std::max(pstage_b, (size_t) per[l] * M.L[l].slot_bytes);
+        if (pstage_b) {
+            if (cudaHostAlloc((void**) &pstage, pstage_b, cudaHostAllocPortable) != cudaSuccess) {
+                (void) cudaGetLastError();
+                pstage = nullptr, pstage_b = 0;
+            }
+        }
+    }
+    const size_t pg_sz = (size_t) sysconf(_SC_PAGESIZE);
+#endif
     for (int l = 0; l < c.n_layer; ++l) {
         Layer& Ly = M.L[l];
         std::vector<const uint8_t*> tab(E, nullptr);
         uint8_t* blk = per[l] ? dalloc<uint8_t>((size_t) per[l] * Ly.slot_bytes) : nullptr;
-        int j = 0;
-        for (int e = 0; e < E; ++e) {
-            if (!T.own[(size_t) l * E + e]) continue;
-            uint8_t* dst = blk + (size_t) j++ * Ly.slot_bytes;
-            EC.copy_in(Ly, e, dst, T.s);
-            tab[e] = dst;
+#if defined(MAYA_USE_HIP) && defined(__linux__)
+        if (pstage && per[l] > 0 && !Ly.nopin.empty() && Ly.fh[0]) {
+            std::vector<int> own_e;
+            own_e.reserve((size_t) per[l]);
+            for (int e = 0; e < E; ++e)
+                if (T.own[(size_t) l * E + e]) {
+                    tab[e] = blk + (size_t) own_e.size() * Ly.slot_bytes;
+                    own_e.push_back(e);
+                }
+            const int n_own = (int) own_e.size();
+            const int nt = std::min(n_own, 8);
+            std::vector<std::thread> th;
+            th.reserve((size_t) nt);
+            for (int t = 0; t < nt; ++t) {
+                const int i0 = n_own * t / nt, i1 = n_own * (t + 1) / nt;
+                th.emplace_back([&, i0, i1]() {
+                    for (int i = i0; i < i1; ++i) {
+                        const int e = own_e[(size_t) i];
+                        uint8_t* dst = pstage + (size_t) i * Ly.slot_bytes;
+                        if (Ly.nopin[(size_t) e]) {
+                            size_t off = 0;
+                            for (int r = 0; r < 3; off += Ly.eb[r], ++r)
+                                std::memcpy(dst + off, Ly.fh[r] + (size_t) e * Ly.fstride[r], Ly.eb[r]);
+                        } else if (Ly.host_contig) {
+                            std::memcpy(dst, Ly.host[0] + (size_t) e * Ly.slot_bytes, Ly.slot_bytes);
+                        } else {
+                            size_t off = 0;
+                            for (int r = 0; r < 3; off += Ly.eb[r], ++r)
+                                std::memcpy(dst + off, Ly.host[r] + (size_t) e * Ly.stride[r], Ly.eb[r]);
+                        }
+                    }
+                });
+            }
+            for (auto& w : th) w.join();
+            CU(cudaMemcpyAsync(blk, pstage, (size_t) n_own * Ly.slot_bytes, cudaMemcpyHostToDevice, T.s));
+            CU(cudaStreamSynchronize(T.s));
+            for (int r = 0; r < 3; ++r) {
+                if (!Ly.fh[r] || !Ly.fstride[r]) continue;
+                const uintptr_t a = (uintptr_t) Ly.fh[r] & ~(pg_sz - 1);
+                const size_t len = ((uintptr_t) Ly.fh[r] + (size_t) E * Ly.fstride[r] - a);
+                ::madvise((void*) a, len, MADV_DONTNEED);
+            }
+        } else
+#endif
+        {
+            int j = 0;
+            for (int e = 0; e < E; ++e) {
+                if (!T.own[(size_t) l * E + e]) continue;
+                uint8_t* dst = blk + (size_t) j++ * Ly.slot_bytes;
+                EC.copy_in(Ly, e, dst, T.s);
+                tab[e] = dst;
+            }
         }
         T.tab[l] = dalloc<const uint8_t*>(E);
         CU(cudaMemcpy(T.tab[l], tab.data(), (size_t) E * sizeof(void*), cudaMemcpyHostToDevice));
@@ -5368,6 +5742,9 @@ bool two_setup_one(Model& M, ExpertCache& EC, const std::vector<int>& cand, cons
         T.bias[l] = dev_f32(hb);
     }
     CU(cudaStreamSynchronize(T.s));
+#if defined(MAYA_USE_HIP) && defined(__linux__)
+    if (pstage) CU(cudaFreeHost(pstage));
+#endif
     EC.bytes_up = b0;
     const int S = std::max(64, K);
     T.xq = dalloc<float>(C), T.rlog = dalloc<float>(E), T.route_d = dalloc<int>(2 * S);
@@ -5388,7 +5765,7 @@ bool two_setup_one(Model& M, ExpertCache& EC, const std::vector<int>& cand, cons
     const char* hp = getenv("IK2_PEER");
     std::string err;
     const size_t yb = (size_t) K * C * 4;
-    if (!T.link.setup({0, T.dev}, {0, 1, 1, 0}, {(void*) T.y_in, (void*) T.y32}, (size_t) S * C * 4, {g_dev[0].s, T.s},
+    if (!T.link.setup({phys_dev(0), phys_dev(T.dev)}, {0, 1, 1, 0}, {(void*) T.y_in, (void*) T.y32}, (size_t) S * C * 4, {g_dev[0].s, T.s},
                       hs && std::atoi(hs), hp && std::atoi(hp), yb, yb, "IK2_HOST_STAGE", err))
         die(err);
     CU(cudaSetDevice(0));
@@ -5411,6 +5788,23 @@ bool two_setup_one(Model& M, ExpertCache& EC, const std::vector<int>& cand, cons
         CU(cudaSetDevice(0));   // (the caller left GPU 0 current: back there)
     }
 #endif
+#ifdef MAYA_USE_HIP
+    if (!g_lane && !g_mpart.on && g_peer_want == 1 && !(getenv("IK2_HIP_MAIL") && !std::atoi(getenv("IK2_HIP_MAIL")))) {
+        T.hml = k::hip_mail_layout(c.n_visit, C, c.E, K, kTwoWin);
+        if (hipHostMalloc((void**) &T.hmail_h, T.hml.total, hipHostMallocCoherent | hipHostMallocMapped) == hipSuccess) {
+            std::memset(T.hmail_h, 0, T.hml.total);
+            CU(cudaSetDevice(0));
+            CU(cudaHostGetDevicePointer((void**) &T.hmail_d0, T.hmail_h, 0));
+            CU(cudaSetDevice(T.dev));
+            CU(cudaHostGetDevicePointer((void**) &T.hmail_d1, T.hmail_h, 0));
+            CU(cudaSetDevice(0));
+            T.hip_mail = true;
+            T.hip_mail_sum = getenv("IK2_HIP_MAIL_SUM") ? std::atoi(getenv("IK2_HIP_MAIL_SUM")) != 0 : false;
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+#endif
     std::printf("%s: GPU %d (%s) holds %d experts (%.1f GiB, %.0f%% of the profile's picks), copied in %.1f s; "
                 "%s; GPUs of %s\nINFO hand-offs between GPUs: %s\n", g_peer_want == 1 ? "two GPUs" : "the split", T.dev,
                 p1.name, T.n_exp, used / 1073741824.0, 100.0 * v_own / v_all, now() - t0,
@@ -5420,7 +5814,12 @@ bool two_setup_one(Model& M, ExpertCache& EC, const std::vector<int>& cand, cons
                                                : "a token's experts on every GPU, every prompt on GPU 0"),
                 cls0 == cls1 ? "one kind (one GPU's answers)" : "two kinds (each GPU's own kernels; the split kept "
                                                                 "in whole GiB, so it repeats from start to start)",
-                (T.mail ? "through host memory both map (IK2_PEER_DIRECT_SIGNAL=1: a ring of " + std::to_string(k::kMailSlots) +
+                (
+#ifdef MAYA_USE_HIP
+                    T.hip_mail ? (std::string("coherent host mailbox (") + std::to_string(c.n_visit) + " visit slots, " +
+                                  (T.hip_mail_sum ? "summed return" : "exact row return") + ")") :
+#endif
+                    T.mail ? "through host memory both map (IK2_PEER_DIRECT_SIGNAL=1: a ring of " + std::to_string(k::kMailSlots) +
                                                                 " slots)"
                                           : T.link.say).c_str());
     std::fflush(stdout);
@@ -7060,6 +7459,61 @@ bool lane_init(Model& M, const std::string& want, int threads) {
     return true;
 }
 
+#ifdef MAYA_USE_HIP
+void two_peer_tok_launches(const Model& M, TwoGpu& T) {
+    const Config& c = M.c;
+    const int C = c.C;
+    int* rtop = T.route_d;
+    float* rw = (float*) (T.route_d + c.K);
+    const uint32_t* gen_d = (const uint32_t*) T.hmail_d1;
+    uint32_t* err_d = (uint32_t*) (T.hmail_d1 + T.hml.err);
+    for (int vis = 0; vis < c.n_visit; ++vis) {
+        const int l = M.V[vis].l;
+        const Layer& Ly = M.L[l];
+        unsigned char* sl = T.hmail_d1 + T.hml.slots_off + (size_t) vis * T.hml.slot;
+        k::hip_mail_recv((const float*) (sl + T.hml.x), (const float*) (sl + T.hml.aux),
+                         (const uint32_t*) (sl + T.hml.x_word), gen_d, err_d, C, c.E, T.xq, T.rlog, T.s);
+        k::route_token(T.rlog, T.bias[l], c.E, c.K, c.route_scale, T.ftab.empty() ? T.tab[l] : T.ftab[l], T.sc[0][l],
+                       T.sc[1][l], T.sc[2][l], rtop, rw, T.blob, T.tok, T.inv, T.sg, T.su, T.wt, T.s, T.xq, C, nullptr);
+        peer_fetch(M, l, T, T.blob, rtop);
+        k::experts_gate_up_swiglu(T.blob, T.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], T.xq, C, c.F, T.sg, T.su,
+                                  c.gate_cap, c.up_cap, T.h16, T.s);
+        k::experts_down(T.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], T.h16, C, c.F, T.y32, T.s);
+        if (T.hip_mail_sum)
+            k::hip_mail_pub_tok_sum(T.blob, T.wt, T.y32, c.K, C, (float*) (sl + T.hml.rows),
+                                    (uint32_t*) (sl + T.hml.y_word), gen_d, T.s);
+        else
+            k::hip_mail_pub_tok(T.blob, T.y32, c.K, C, (float*) (sl + T.hml.rows),
+                                (uint32_t*) (sl + T.hml.y_word), gen_d, T.s);
+    }
+}
+void hip_mail_begin_tok(const Model& M) {
+    if (!g_two.on || g_n_peer != 1 || !g_peer[0].hip_mail) return;
+    TwoGpu& T = g_peer[0];
+    const uint32_t gen = ++T.hmail_gen;
+    __atomic_store_n(reinterpret_cast<uint32_t*>(T.hmail_h), gen, __ATOMIC_RELEASE);
+    DevScope on(T.dev);
+    if (g_graph && !g_kv_streaming) {
+        if (!T.tok_graph.exec && !g_graph_full) {
+            CU(cudaStreamBeginCapture(T.s, cudaStreamCaptureModeThreadLocal));
+            two_peer_tok_launches(M, T);
+            CU(cudaStreamEndCapture(T.s, &T.tok_graph.graph));
+            graph_exec(T.tok_graph);
+        }
+        if (T.tok_graph.exec) CU(cudaGraphLaunch(T.tok_graph.exec, T.s));
+        else two_peer_tok_launches(M, T);
+    } else {
+        two_peer_tok_launches(M, T);
+    }
+}
+void hip_mail_end() {
+    if (!g_two.on || g_n_peer != 1 || !g_peer[0].hip_mail) return;
+    TwoGpu& T = g_peer[0];
+    DevScope on(T.dev);
+    CU(cudaStreamSynchronize(T.s));
+}
+#endif
+
 // one token through the resident path: its logits appended to logits_out (kLogits) or its argmax (kArgmax)
 void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>& logits_out,
                 std::vector<int>* argmax_out) {
@@ -7088,6 +7542,9 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
         g_fgraph_slot = g_slot_cur, g_fgraph_abl = abl::cur();
     }
     if (!g_graph || g_kv_streaming) {   // (streamed visits: the copies follow the position - launched as they go)
+#ifdef MAYA_USE_HIP
+        hip_mail_begin_tok(M);
+#endif
         fast_token_launches(M, W, out_mode);
     } else {
         FastGraph& G = g_fgraph[(int) out_mode];
@@ -7097,6 +7554,9 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
             CU(cudaStreamEndCapture(g_s, &G.graph));
             graph_exec(G);
         }
+#ifdef MAYA_USE_HIP
+        hip_mail_begin_tok(M);
+#endif
         if (G.exec) CU(cudaGraphLaunch(G.exec, g_s));
         else fast_token_launches(M, W, out_mode);
     }
@@ -7117,6 +7577,9 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
     }
 #endif
     CU(cudaStreamSynchronize(g_s));
+#ifdef MAYA_USE_HIP
+    hip_mail_end();
+#endif
     two_mail_check();
     if (out_mode == OutMode::kArgmax) {
         argmax_out->assign(1, W.argmax_h[0]);
@@ -7742,6 +8205,15 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
 #if !defined(MAYA_GPU_PORTABLE)
                 if (g_peer[p].mail) two_send_win_mail(M, l, W, T, use_tc, g_peer[p]);
                 else
+#elif defined(MAYA_USE_HIP)
+                if (g_peer[p].hip_mail) {
+                    TwoGpu& G = g_peer[p];
+                    unsigned char* sl = G.hmail_d0 + G.hml.slots_off + (size_t) vis * G.hml.slot;
+                    k::hip_mail_send(W.xq, (const float*) W.route_d, T * C, 2 * S, (float*) (sl + G.hml.x),
+                                     (float*) (sl + G.hml.aux), (uint32_t*) (sl + G.hml.x_word),
+                                     (const uint32_t*) G.hmail_d0, g_s);
+                    continue;
+                }
 #endif
                 two_send_win(M, l, W, T, use_tc, g_peer[p]);
             }
@@ -7780,14 +8252,41 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
             }
             k::part_take_win(src, whole, g_mpart.nf, S, g_mpart.Cd, C, g_blk.blob, g_blk.n, g_blk.row, k::kGroupMax, rtop,
                              g_fhold_d + (size_t) l * c.E, kPartBy, W.y32, g_s);
-        } else if (g_two.on)
+        } else if (g_two.on) {
+#ifdef MAYA_USE_HIP
+            if (g_n_peer == 1 && g_peer[0].hip_mail && g_peer[0].hip_mail_sum) {
+                TwoGpu& G = g_peer[0];
+                unsigned char* sl = G.hmail_d0 + G.hml.slots_off + (size_t) vis * G.hml.slot;
+                k::hip_mail_combine_win_sum(g_blk.blob, g_blk.n, g_blk.row, k::kGroupMax, W.y32, g_blk.inv, g_blk.wt,
+                                            (const float*) (sl + G.hml.rows), (const uint32_t*) (sl + G.hml.y_word),
+                                            (const uint32_t*) G.hmail_d0, (uint32_t*) (G.hmail_d0 + G.hml.err), T,
+                                            c.K, C, W.tmp, g_s);
+                wp_lap(T, 4);
+                ab = abl::cur();
+                k::conv_block(W.tmp, C, Ly.h_mlp, Ly.sc_mlp, nullptr, 0, 0, T, C, ab ? nullptr : W.r, C, W.h, C,
+                              Ly.rec_old[3], Ly.rec_x[3], g_s);
+                if (ab) abl_write(W.h, W.r, T, C);
+                continue;
+            }
+#endif
             for (int p = 0; p < g_n_peer; ++p) {
 #if !defined(MAYA_GPU_PORTABLE)
                 if (g_peer[p].mail) two_take_win_mail(M, W, T, l, p);
                 else
+#elif defined(MAYA_USE_HIP)
+                if (g_peer[p].hip_mail) {
+                    TwoGpu& G = g_peer[p];
+                    unsigned char* sl = G.hmail_d0 + G.hml.slots_off + (size_t) vis * G.hml.slot;
+                    k::hip_mail_take_win(g_blk.blob, g_blk.n, g_blk.row, k::kGroupMax,
+                                         (const float*) (sl + G.hml.rows), (const uint32_t*) (sl + G.hml.y_word),
+                                         (const uint32_t*) G.hmail_d0, (uint32_t*) (G.hmail_d0 + G.hml.err), S, C,
+                                         W.y32, g_s);
+                    continue;
+                }
 #endif
                 two_take_win(M, W, T, l, p);
             }
+        }
         // (the experts' combine and the conv after it stay two launches: as one - a thread a channel, walking the
         //  tokens' picks - it took 9.4 us where the two take 7)
         k::moe_combine_f32(W.y32, g_blk.inv, g_blk.wt, T, c.K, C, W.tmp, false, g_s);
@@ -7828,6 +8327,52 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
     }
 }
 
+#ifdef MAYA_USE_HIP
+void two_peer_win_launches(const Model& M, TwoGpu& G, int T) {
+    const Config& c = M.c;
+    const int C = c.C, S = T * c.K;
+    const uint32_t* gen_d = (const uint32_t*) G.hmail_d1;
+    uint32_t* err_d = (uint32_t*) (G.hmail_d1 + G.hml.err);
+    for (int vis = 0; vis < c.n_visit; ++vis) {
+        const int l = M.V[vis].l;
+        const Layer& Ly = M.L[l];
+        unsigned char* sl = G.hmail_d1 + G.hml.slots_off + (size_t) vis * G.hml.slot;
+        k::hip_mail_recv((const float*) (sl + G.hml.x), (const float*) (sl + G.hml.aux),
+                         (const uint32_t*) (sl + G.hml.x_word), gen_d, err_d, T * C, 2 * S, G.wx,
+                         (float*) G.wroute, G.s);
+        k::group_route(G.wroute, (const float*) (G.wroute + S), S, c.K, G.tab[l], G.sc[0][l], G.sc[1][l], G.sc[2][l],
+                       G.wblob, G.wn, G.wtok, G.wrow, G.sg, G.su, G.wt, G.inv, G.s);
+        two_run_win_experts(Ly, c, G, T, S, false);
+        if (G.hip_mail_sum)
+            k::hip_mail_pub_win_sum(G.wblob, G.wn, G.wrow, k::kGroupMax, G.wt, G.y32, T, c.K, C,
+                                    (float*) (sl + G.hml.rows), (uint32_t*) (sl + G.hml.y_word), gen_d, G.s);
+        else
+            k::hip_mail_pub_win(G.wblob, G.wn, G.wrow, k::kGroupMax, G.y32, S, C, (float*) (sl + G.hml.rows),
+                                (uint32_t*) (sl + G.hml.y_word), gen_d, G.s);
+    }
+}
+void hip_mail_begin_win(const Model& M, int T) {
+    if (!g_two.on || g_n_peer != 1 || !g_peer[0].hip_mail) return;
+    TwoGpu& G = g_peer[0];
+    const uint32_t gen = ++G.hmail_gen;
+    __atomic_store_n(reinterpret_cast<uint32_t*>(G.hmail_h), gen, __ATOMIC_RELEASE);
+    DevScope on(G.dev);
+    if (g_graph && !g_kv_streaming && !g_wprof) {
+        FastGraph& PG = G.blk_graph[T];
+        if (!PG.exec && !g_graph_full) {
+            CU(cudaStreamBeginCapture(G.s, cudaStreamCaptureModeThreadLocal));
+            two_peer_win_launches(M, G, T);
+            CU(cudaStreamEndCapture(G.s, &PG.graph));
+            graph_exec(PG);
+        }
+        if (PG.exec) CU(cudaGraphLaunch(PG.exec, G.s));
+        else two_peer_win_launches(M, G, T);
+    } else {
+        two_peer_win_launches(M, G, T);
+    }
+}
+#endif
+
 // The window tok [T] at positions pos0 .. pos0 + T - 1 through the block path: argmax_out [T] (kArgmax) or logits_out
 // [T][n_vocab] appended (kLogits).  The convs' records then hold the window (block_rollback takes it back).
 void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std::vector<float>& logits_out,
@@ -7847,6 +8392,9 @@ void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std
     }
     if (!g_graph || g_kv_streaming || g_wprof) {   // (the swing visit's rows move between RAM and VRAM: no recorded
                                                    //  pointers; IK2_WIN_PROF waits inside the launches)
+#ifdef MAYA_USE_HIP
+        hip_mail_begin_win(M, T);
+#endif
         fast_block_launches(M, W, T, out_mode);
     } else {
         if (g_bgraph_abl != abl::cur()) {   // (--ablate: the windows' graphs hold the launches of one setting)
@@ -7862,10 +8410,16 @@ void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std
             CU(cudaStreamEndCapture(g_s, &G.graph));
             graph_exec(G);
         }
+#ifdef MAYA_USE_HIP
+        hip_mail_begin_win(M, T);
+#endif
         if (G.exec) CU(cudaGraphLaunch(G.exec, g_s));
         else fast_block_launches(M, W, T, out_mode);
     }
     CU(cudaStreamSynchronize(g_s));
+#ifdef MAYA_USE_HIP
+    hip_mail_end();
+#endif
     if (g_wprof && T <= 8) {
         wp_lap(T, 5);
         ++g_wp_n[T];
@@ -9483,9 +10037,8 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             dump_f("blk." + std::to_string(vis) + ".out", W.h, TC);
             continue;
         }
-#ifdef MAYA_USE_HIP   // (AMD, the offload path: a short prompt the resident path's way too - its sums are other bits there
-                      //  than the matrix cores'; a tier expert read in VRAM, the others where they are pinned)
-        const bool rg_off = g_off && !g_offs.tab;
+#ifdef MAYA_USE_HIP   // (AMD, the offload path: a short prompt the resident path's way too - not on a split where peer experts are unpinned)
+        const bool rg_off = g_off && !g_offs.tab && !g_two.on;
 #else
         const bool rg_off = false;
 #endif
@@ -10486,10 +11039,7 @@ void check_hardware(int n_gpu, bool serve) {
     if (n_gpu > 2 && old_two)
         refuse("--gpus " + std::to_string(n_gpu) + " with IK2_EP=1 / IK2_TP=1: the older modes are two GPUs only "
                "(without them: the split over all " + std::to_string(n_gpu) + ")");
-#ifdef MAYA_USE_HIP   // (the split runs GPU 0 on the offload path, not checked on AMD yet)
-    if (n_gpu >= 2 && !force)
-        refuse("--gpus " + std::to_string(n_gpu) + ": " + (n_gpu == 2 ? "two" : "several") +
-               " AMD GPUs are not supported yet" + run_anyway);
+#ifdef MAYA_USE_HIP   // (AMD: multi-GPU split supported on RDNA 3 / 3.5 / 4)
 #endif
 #ifdef MAYA_USE_SYCL   // (Intel: one GPU and the offload path - the compat layer has no second device)
     if (n_gpu >= 2) refuse("--gpus " + std::to_string(n_gpu) + ": more than one Intel GPU is not supported yet");
@@ -11264,6 +11814,87 @@ int main(int argc, char** argv) {
         g_peer_want = n_gpu - 1;
         n_gpu = 1;
     }
+#ifdef MAYA_USE_HIP
+    if (g_two.want && !(getenv("IK2_HIP_NO_REORDER") && std::atoi(getenv("IK2_HIP_NO_REORDER")))) {
+        const int n_tot = std::min(1 + g_peer_want, 8);
+        g_hip_n_vis = n_tot;
+        struct DevProbe {
+            int phys = 0;
+            bool integrated = false;
+            size_t free_b = 0;
+            double bw_gbs = 0.0;
+            std::string name, arch;
+        };
+        std::vector<DevProbe> pr(n_tot);
+        const size_t probe_b = (size_t) 32 << 20;
+        for (int p = 0; p < n_tot; ++p) {
+            pr[p].phys = p;
+            CU(ik2_raw_set_device(p));
+            cudaDeviceProp dp{};
+            CU(ik2_raw_get_props(&dp, p));
+            pr[p].integrated = dp.integrated != 0;
+            pr[p].name = dp.name;
+            pr[p].arch = dp.gcnArchName;
+            pr[p].arch = pr[p].arch.substr(0, pr[p].arch.find(':'));
+            size_t fr = 0, tot = 0;
+            CU(cudaMemGetInfo(&fr, &tot));
+            if (pr[p].integrated) fr = hip_apu_mem_room(fr);
+            pr[p].free_b = fr;
+            void *a = nullptr, *b = nullptr;
+            cudaStream_t st = nullptr;
+            cudaEvent_t t0 = nullptr, t1 = nullptr;
+            if (cudaMalloc(&a, probe_b) == cudaSuccess && cudaMalloc(&b, probe_b) == cudaSuccess &&
+                cudaStreamCreate(&st) == cudaSuccess && cudaEventCreate(&t0) == cudaSuccess &&
+                cudaEventCreate(&t1) == cudaSuccess) {
+                (void) cudaMemsetAsync(a, 1, probe_b, st);
+                (void) cudaMemcpyAsync(b, a, probe_b, cudaMemcpyDeviceToDevice, st);
+                (void) cudaMemcpyAsync(b, a, probe_b, cudaMemcpyDeviceToDevice, st);
+                (void) cudaStreamSynchronize(st);
+                float best_ms = 1e30f;
+                for (int r = 0; r < 5; ++r) {
+                    (void) cudaEventRecord(t0, st);
+                    (void) cudaMemcpyAsync(b, a, probe_b, cudaMemcpyDeviceToDevice, st);
+                    (void) cudaEventRecord(t1, st);
+                    (void) cudaEventSynchronize(t1);
+                    float ms = 0;
+                    if (cudaEventElapsedTime(&ms, t0, t1) == cudaSuccess && ms > 0 && ms < best_ms) best_ms = ms;
+                }
+                if (best_ms < 1e29f) pr[p].bw_gbs = (2.0 * (double) probe_b) / ((double) best_ms * 1e6);
+            }
+            (void) cudaGetLastError();
+            if (t0) cudaEventDestroy(t0);
+            if (t1) cudaEventDestroy(t1);
+            if (st) cudaStreamDestroy(st);
+            if (a) cudaFree(a);
+            if (b) cudaFree(b);
+        }
+        const size_t min_primary = (size_t) ((getenv("IK2_HIP_PRIMARY_MIN_GB") ? std::atof(getenv("IK2_HIP_PRIMARY_MIN_GB")) : 10.0) * 1073741824.0);
+        int best = 0;
+        double best_bw = -1.0;
+        for (int p = 0; p < n_tot; ++p) {
+            if (pr[p].free_b < min_primary) continue;
+            if (pr[p].bw_gbs > best_bw) best_bw = pr[p].bw_gbs, best = p;
+        }
+        std::vector<int> order;
+        order.push_back(best);
+        std::vector<int> rest;
+        for (int p = 0; p < n_tot; ++p)
+            if (p != best) rest.push_back(p);
+        std::stable_sort(rest.begin(), rest.end(), [&](int a, int b) { return pr[a].free_b > pr[b].free_b; });
+        order.insert(order.end(), rest.begin(), rest.end());
+        for (int i = 0; i < n_tot; ++i) g_phys_dev[i] = order[i], g_log_dev[order[i]] = i;
+        CU(cudaSetDevice(0));
+        std::printf("split (AMD): measured ");
+        for (int p = 0; p < n_tot; ++p)
+            std::printf("%sHIP%d (%s, %s, %.0f GB/s, %.1f GiB%s)", p ? ", " : "", p, pr[p].name.c_str(),
+                        pr[p].arch.c_str(), pr[p].bw_gbs, pr[p].free_b / 1073741824.0,
+                        pr[p].integrated ? ", integrated" : "");
+        std::printf(" -> primary HIP%d (dense/KV/hot experts), peer%s", g_phys_dev[0], n_tot > 2 ? "s" : "");
+        for (int i = 1; i < n_tot; ++i) std::printf(" HIP%d", g_phys_dev[i]);
+        std::printf("\n");
+        std::fflush(stdout);
+    }
+#endif
 #ifdef MAYA_USE_HIP
     {   // (AMD: the GEMMs' measured kernels - lt-picks.txt beside the GGUF, or IK2_LT_STORE's file; empty: none kept)
         const char* ls = std::getenv("IK2_LT_STORE");
@@ -12269,6 +12900,9 @@ int main(int argc, char** argv) {
         CU(cudaGetDevice(&dv));
         CU(cudaDeviceGetAttribute(&same, cudaDevAttrCanUseHostPointerForRegisteredMem, dv));
         pin_later = same && host_register_works();
+#ifdef MAYA_USE_HIP
+        if (!pin_later && g_two.want) pin_later = true;   // (AMD split: peer GPUs hold the rest out of RAM via split_unpin_plan)
+#endif
     }
 #else
     // (Windows: the GPU does not read a registered range at its own address - each run of experts registered has a
@@ -12786,7 +13420,11 @@ int main(int argc, char** argv) {
         for (int& n : st_per) n = std::max(c.K, n);
         size_t st_i = 0;
 #else
+#ifdef MAYA_USE_HIP
+        const int n_st = std::max(c.K, getenv("IK2_STAGE") ? std::atoi(getenv("IK2_STAGE")) : (g_two.want ? c.K : 2 * c.K));
+#else
         const int n_st = std::max(c.K, getenv("IK2_STAGE") ? std::atoi(getenv("IK2_STAGE")) : 2 * c.K);
+#endif
 #endif
         for (size_t sb : sizes) {
 #ifdef MAYA_USE_SYCL
@@ -13317,6 +13955,17 @@ int main(int argc, char** argv) {
                 }
             }
             CU(cudaStreamSynchronize(g_cs));
+#if defined(MAYA_USE_HIP) && defined(__linux__)
+            if (g_two.want && pin_later) {
+                const size_t pg_sz = (size_t) sysconf(_SC_PAGESIZE);
+                for (int l = 0; l < c.n_layer; ++l)
+                    for (int r = 0; r < 3; ++r)
+                        if (M.L[l].fh[r] && M.L[l].fstride[r]) {
+                            const uintptr_t a = (uintptr_t) M.L[l].fh[r] & ~(pg_sz - 1);
+                            ::madvise((void*) a, (uintptr_t) M.L[l].fh[r] + (size_t) c.E * M.L[l].fstride[r] - a, MADV_DONTNEED);
+                        }
+            }
+#endif
             ++EC.tick;   // (taken in the tick the first prefetch uses, they would all count as in use: none evictable)
             // the profile also seeds the prefetch's picture of which experts a pass uses (W.use, as 100k picks a
             // layer): without it the first long-enough request prefetches all 18k experts
@@ -13969,7 +14618,13 @@ int main(int argc, char** argv) {
             // (IK2_PART: the graph by default - its hand-offs one by one cost more than the parts save; Small on 3x
             //  V100 16.9 tok/s as one graph, 14.4 one by one, 15.2 whole experts one by one)
             const char* tg = getenv("IK2_TWO_GRAPH");
+#ifdef MAYA_USE_HIP
+            const bool hip_mail_ok = g_n_peer == 1 && g_peer[0].hip_mail;
+            g_graph = g_graph && (hip_mail_ok ? !(tg && *tg && !std::atoi(tg))
+                                              : (peer_all && (tg && *tg ? std::atoi(tg) != 0 : g_mpart.on)));
+#else
             g_graph = g_graph && peer_all && (tg && *tg ? std::atoi(tg) != 0 : g_mpart.on);
+#endif
             if (g_lane && g_split_lane_auto && !g_pfetch) {   // (GPU 0 fetches every miss: the calibration's figures)
                 std::vector<char> tier((size_t) c.n_layer * c.E, 0);
                 for (int i = 0; i < c.n_layer * c.E; ++i) tier[(size_t) i] = EC.loc[(size_t) i] >= 0;
