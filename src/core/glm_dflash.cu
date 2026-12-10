@@ -18,14 +18,18 @@
 // the ring's positions above P - window.
 #include "maya/core/glm_dflash.hpp"
 
+#ifndef MAYA_DFLASH_STANDALONE
 #include "glm_fast_state.hpp"
+#include "maya/core/glm_verify_commit.hpp"
+#include "maya/kernels/iq_kernels.hpp"
+#endif
 #include "maya/artifact/gguf_reader.hpp"
 #include "maya/core/glm_model.hpp"
-#include "maya/core/glm_verify_commit.hpp"
 #include "maya/kernels/glm_fast.hpp"
-#include "maya/kernels/iq_kernels.hpp"
 
+#ifndef MAYA_DFLASH_STANDALONE
 #include "ggml.h"
+#endif
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -443,15 +447,18 @@ __global__ void __launch_bounds__(256) attn_split_kernel(const float* __restrict
     __shared__ float mrun[kAttnQ], lrun[kAttnQ], corr[kAttnQ];
     __shared__ long long kp[kAttnKeys];   // the key's position, -1 a block key, -2 none
     __shared__ int kslot[kAttnKeys];      // ring or block slot for kp[t], avoiding 64-bit % per element
-    const int t = threadIdx.x, kvh = blockIdx.x, G = n_head / n_kv, nq = G * rows, kvd = n_kv * kHeadDim;
+    const int t = threadIdx.x, G = n_head / n_kv, nq = G * rows, kvd = n_kv * kHeadDim;
+    const int q_tiles = (nq + kAttnQ - 1) / kAttnQ;
+    const int kvh = (int) blockIdx.x / q_tiles, qt = (int) blockIdx.x % q_tiles;
+    const int q_base = qt * kAttnQ, nq_pad = q_tiles * kAttnQ;
     const int64_t lo0 = np - window + 1 > 0 ? np - window + 1 : 0;
     const int nc = np > lo0 ? (int) (np - lo0) : 0, nk = nc + rows;
     const int k0 = blockIdx.y * ps, k1 = min(nk, k0 + ps);
-    // query q = g x rows + i: head kvh x G + g at row i
+    // query qg = q_base + q = g x rows + i: head kvh x G + g at row i
     for (int e = t; e < kAttnQ * kHeadDim; e += blockDim.x) {
-        const int q = e / kHeadDim, d = e % kHeadDim;
+        const int q = e / kHeadDim, d = e % kHeadDim, qg = q_base + q;
         qs[q * (kHeadDim + 1) + d] =
-            q < nq ? Q[((size_t) (q % rows) * n_head + kvh * G + q / rows) * kHeadDim + d] : 0.0f;
+            qg < nq ? Q[((size_t) (qg % rows) * n_head + kvh * G + qg / rows) * kHeadDim + d] : 0.0f;
     }
     if (t < kAttnQ) {
         mrun[t] = -INFINITY;
@@ -527,10 +534,10 @@ __global__ void __launch_bounds__(256) attn_split_kernel(const float* __restrict
         const long long pos = kp[j];
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
-            const int q = (t >> 4) + 16 * r;
+            const int q = (t >> 4) + 16 * r, qg = q_base + q;
             float sv = -INFINITY;
             // row i reads the context at or past its own window's start
-            if (q < nq && pos != -2 && (pos == -1 || pos >= np + q % rows - window + 1)) {
+            if (qg < nq && pos != -2 && (pos == -1 || pos >= np + qg % rows - window + 1)) {
                 float a = 0.0f;
 #pragma unroll 8
                 for (int e = 0; e < kHeadDim; ++e) a += qs[q * (kHeadDim + 1) + e] * ks[j * (kHeadDim + 1) + e];
@@ -560,7 +567,7 @@ __global__ void __launch_bounds__(256) attn_split_kernel(const float* __restrict
         }
     }
     __syncthreads();
-    float* P = part + ((size_t) blockIdx.y * n_kv + kvh) * kAttnQ * kAttnPart;
+    float* P = part + (((size_t) blockIdx.y * n_kv + kvh) * nq_pad + q_base) * kAttnPart;
 #pragma unroll
     for (int r = 0; r < 16; ++r) P[(size_t) (qh * 16 + r) * kAttnPart + 2 + d] = acc[r];
     if (t < kAttnQ) {
@@ -575,13 +582,14 @@ __global__ void attn_merge_kernel(const float* __restrict__ part, int splits, in
                                   const DraftDyn* __restrict__ dyn = nullptr) {
     const int h = blockIdx.x, i = blockIdx.y, d = threadIdx.x, G = n_head / n_kv;
     const int kvh = h / G, q = (h % G) * rows + i;
+    const int nq_pad = ((G * rows + kAttnQ - 1) / kAttnQ) * kAttnQ;
     const int ns = dyn != nullptr ? dyn->splits : splits;
     float M = -INFINITY;
-    for (int s = 0; s < ns; ++s) M = fmaxf(M, part[(((size_t) s * n_kv + kvh) * kAttnQ + q) * kAttnPart]);
+    for (int s = 0; s < ns; ++s) M = fmaxf(M, part[(((size_t) s * n_kv + kvh) * nq_pad + q) * kAttnPart]);
     float L = 0.0f, a = 0.0f;
     if (M != -INFINITY)
         for (int s = 0; s < ns; ++s) {
-            const float* P = part + (((size_t) s * n_kv + kvh) * kAttnQ + q) * kAttnPart;
+            const float* P = part + (((size_t) s * n_kv + kvh) * nq_pad + q) * kAttnPart;
             if (P[0] == -INFINITY) continue;
             const float f = __expf(P[0] - M);
             L += f * P[1];
@@ -795,6 +803,19 @@ __global__ void walk_kernel(const int* __restrict__ cand, const float* __restric
     }
 }
 
+// GPU-side block embedding lookup: row 0 = anchor, rows 1..B-1 = mask_tok.
+__global__ void dflash_embed_block_kernel(const uint8_t* __restrict__ emb_d, int emb_type, int n_vocab,
+                                          int mask_tok, int anchor, int E, float* __restrict__ out,
+                                          const DraftDyn* __restrict__ dyn = nullptr) {
+    const int row = blockIdx.x;
+    const int tok = (row == 0) ? (dyn != nullptr ? dyn->anchor : anchor) : mask_tok;
+    const int safe_tok = (tok >= 0 && tok < n_vocab) ? tok : 0;
+    float* dst = out + (size_t) row * E;
+    for (int e = threadIdx.x; e < E; e += blockDim.x) {
+        dst[e] = tab_at(emb_d, emb_type, E, safe_tok, e);
+    }
+}
+
 // MAYA_GLM_DFLASH_DUMP=<dir> (debug): a draft's first layer, stage by stage, as <dir>/<name>.f32 (synchronous)
 void dump(const char* name, const float* dev, size_t n, cudaStream_t s) {
     static const char* dir = getenv("MAYA_GLM_DFLASH_DUMP");
@@ -894,9 +915,15 @@ struct GlmDflash::Impl {
     bool graph_disabled = false;
 #endif
     std::vector<float> mask_row;
+    const uint8_t* emb_d = nullptr;    // optional device-resident target token_embd table
+    int emb_d_type = 0;
+    int emb_d_vocab = 0;
     int head_mma = -1;                 // the head's several columns on the tensor cores (-1: not decided yet)
     const void* head_mma_w = nullptr;  // ... for this head's weights
     int head_type = 0;
+    GlmDflash::HeadMvFn head_mv_fn = nullptr;
+    const void* head_custom_w = nullptr;
+    int head_custom_type = 0;
     cudaEvent_t head_ev[2] = {nullptr, nullptr};
     std::vector<float> head_t[2];      // the head's ms: dp4a, tensor cores
     int head_try = 0;                  // the variant the pending draft timed
@@ -920,12 +947,26 @@ struct GlmDflash::Impl {
 
 GlmDflash::GlmDflash() : d_(new Impl) {}
 
+static bool g_dflash_gpu_stage_default = false;
+
+void GlmDflash::set_default_gpu_stage(bool on) { g_dflash_gpu_stage_default = on; }
+
+void GlmDflash::set_dev_emb(const void* emb_d, int emb_type, int n_vocab) {
+    d_->emb_d = (const uint8_t*) emb_d;
+    d_->emb_d_type = emb_type;
+    d_->emb_d_vocab = n_vocab;
+}
+
+void GlmDflash::set_head_mv_fn(HeadMvFn fn, const void* custom_w, int custom_type) {
+    d_->head_mv_fn = fn;
+    d_->head_custom_w = custom_w;
+    d_->head_custom_type = custom_type;
+}
+
 static bool dflash_gpu_stage() {
-    static const bool on = [] {
-        const char* v = getenv("MAYA_GLM_DFLASH_GPU_STAGE");
-        return v != nullptr && std::atoi(v) != 0;
-    }();
-    return on;
+    const char* v = getenv("MAYA_GLM_DFLASH_GPU_STAGE");
+    if (v != nullptr && v[0] != '\0') return std::atoi(v) != 0;
+    return g_dflash_gpu_stage_default;
 }
 
 GlmDflash::~GlmDflash() {
@@ -959,6 +1000,7 @@ GlmDflash::~GlmDflash() {
 }
 
 int GlmDflash::dev() const { return d_->dev; }
+void GlmDflash::set_head_mma(int mode) { d_->head_mma = mode < 0 ? -1 : (mode ? 1 : 0); }
 
 // The drafter's stream at the device's highest priority: a round's drafts gate every draft token's entry into the
 // pipelined window, and at the round's start the head's card is still running the layer a cancelled token was in
@@ -1192,6 +1234,8 @@ bool GlmDflash::load(const std::string& path, int dev, std::string& err) {
         return false;
     // ---- the buffers (the block's rows: up to block; the injection's: kInjRows)
     const int B = m.block, R = kInjRows, KE = m.K * m.E;
+    const int max_qt = ((m.n_head / m.n_kv) * B + kAttnQ - 1) / kAttnQ;
+    const int max_nq_pad = max_qt * kAttnQ;
     const size_t f4 = sizeof(float);
     const size_t need = al((size_t) R * KE * f4) + al((size_t) R * m.q8(KE)) + 2 * al((size_t) R * m.E * f4) +
                         al((size_t) R * m.q8(m.E)) + 2 * al((size_t) R * kvd * f4) +
@@ -1202,7 +1246,7 @@ bool GlmDflash::load(const std::string& path, int dev, std::string& err) {
                         al((size_t) B * m.q8(qd)) + al((size_t) B * m.q8(m.n_ff)) + al((size_t) B * m.top_k * f4) +
                         al((size_t) B * m.top_k * sizeof(int)) + al((size_t) B * kTopKSlices * m.top_k * f4) +
                         al((size_t) B * kTopKSlices * m.top_k * sizeof(int)) + al((size_t) B * sizeof(int)) + al((size_t) B * f4) +
-                        al((size_t) kAttnSplits * m.n_kv * kAttnQ * kAttnPart * f4) + al(sizeof(DraftDyn));
+                        al((size_t) kAttnSplits * m.n_kv * max_nq_pad * kAttnPart * f4) + al(sizeof(DraftDyn));
     if (!ck(cudaMalloc(&m.buf, need), "buffers", err)) return false;
     m.buf_bytes = need;
     uint8_t* p = (uint8_t*) m.buf;
@@ -1246,7 +1290,7 @@ bool GlmDflash::load(const std::string& path, int dev, std::string& err) {
     m.part_id = (int*) tb((size_t) B * kTopKSlices * m.top_k * sizeof(int));
     m.tok = (int*) tb((size_t) B * sizeof(int));
     m.conf = tf((size_t) B);
-    m.attn_part = tf((size_t) kAttnSplits * m.n_kv * kAttnQ * kAttnPart);
+    m.attn_part = tf((size_t) kAttnSplits * m.n_kv * max_nq_pad * kAttnPart);
     m.dyn_d = (DraftDyn*) tb(sizeof(DraftDyn));
     if ((size_t) (p - (uint8_t*) m.buf) > need) {
         err = "glm dflash: the buffers overflowed their estimate";
@@ -1460,16 +1504,30 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_m
     if (n_max < 1) return true;
     const int B = n_max + 1, E = m.E, qd = m.n_head * kHeadDim, kvd = m.n_kv * kHeadDim, cd = m.cdyn;
     cudaSetDevice(m.dev);
-    const ggml_type_traits* tt = ggml_get_type_traits((ggml_type) emb_type);
-    if (tt == nullptr || tt->to_float == nullptr || emb == nullptr) {
-        err = "glm dflash: no embedding dequantizer";
+    const bool use_dev_emb = (m.emb_d != nullptr);
+#ifndef MAYA_DFLASH_STANDALONE
+    const ggml_type_traits* tt = nullptr;
+    size_t row_b = 0;
+    if (!use_dev_emb) {
+        tt = ggml_get_type_traits((ggml_type) emb_type);
+        if (tt == nullptr || tt->to_float == nullptr || emb == nullptr) {
+            err = "glm dflash: no embedding dequantizer";
+            return false;
+        }
+        row_b = ggml_row_size((ggml_type) emb_type, E);
+        if (m.mask_row.empty()) {
+            m.mask_row.resize((size_t) E);
+            tt->to_float(emb + (size_t) m.mask_tok * row_b, m.mask_row.data(), E);
+        }
+    }
+#else
+    (void) emb;
+    (void) emb_type;
+    if (!use_dev_emb) {
+        err = "glm dflash: standalone build requires set_dev_emb()";
         return false;
     }
-    const size_t row_b = ggml_row_size((ggml_type) emb_type, E);
-    if (m.mask_row.empty()) {
-        m.mask_row.resize((size_t) E);
-        tt->to_float(emb + (size_t) m.mask_tok * row_b, m.mask_row.data(), E);
-    }
+#endif
     // (x: the float rows xq was quantized from, w.n_in apart - what F32 / BF16 weights read: xf_for)
     const auto job = [](const Impl::Mat& w, const void* xq, const float* x, float* y) {
         gf::MvJob j{w.w, xq, xf_for(w.type, x), y, nullptr, 1.0f, w.type, w.n_in, w.n_out};
@@ -1487,13 +1545,13 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_m
     const int64_t lo0 = std::max<int64_t>(0, n_past - m.window + 1);
     const int nk_max = (int) (n_past - lo0) + B;
     const size_t smem = (size_t) nk_max * sizeof(float);
-    // the split attention when a kv head's queries fit one block (MAYA_GLM_DFLASH_ATTN=0: attn_kernel, for A/B);
-    // the keys in splits of whole chunks, about kAttnSplits of them
+    // the split attention (supports arbitrary G*B via query tiling; MAYA_GLM_DFLASH_ATTN=0: attn_kernel, for A/B)
     static const bool split_opt = [] {
         const char* v = getenv("MAYA_GLM_DFLASH_ATTN");
         return v == nullptr || std::atoi(v) != 0;
     }();
-    const bool split = split_opt && (m.n_head / m.n_kv) * B <= kAttnQ;
+    const int q_tiles = ((m.n_head / m.n_kv) * B + kAttnQ - 1) / kAttnQ;
+    const bool split = split_opt;
     const int chunks = (nk_max + kAttnKeys - 1) / kAttnKeys;
     const int per_split = (chunks + kAttnSplits - 1) / kAttnSplits * kAttnKeys;
     const int splits = (nk_max + per_split - 1) / per_split;
@@ -1532,13 +1590,14 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_m
     // MAYA_GLM_DFLASH_HEAD_MMA=0/1 forces either
     bool timed = false;
     if (n >= 5) {
-        if (m.head_mma_w != jh.w) {   // a new head: decide again
+        if (m.head_mma_w != jh.w) {   // a new head: decide again unless explicitly configured via set_head_mma()
             m.head_mma_w = jh.w;
-            m.head_mma = -1;
-            m.head_t[0].clear();
-            m.head_t[1].clear();
-            const char* v = getenv("MAYA_GLM_DFLASH_HEAD_MMA");
-            if (v != nullptr && v[0]) m.head_mma = std::atoi(v) != 0 ? 1 : 0;
+            if (m.head_mma < 0) {
+                m.head_t[0].clear();
+                m.head_t[1].clear();
+                const char* v = getenv("MAYA_GLM_DFLASH_HEAD_MMA");
+                if (v != nullptr && v[0]) m.head_mma = std::atoi(v) != 0 ? 1 : 0;
+            }
         }
         if (m.head_mma < 0 && n == m.block - 1) {
             if (m.head_ev[0] == nullptr) {
@@ -1564,19 +1623,37 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_m
     // emb_h (and dyn_h) may still feed the previous draft's copy: wait for that copy alone (the whole stream would wait
     // for the injection queued just before - the host then enqueued the draft ~0.3 ms late each round)
     if (m.emb_ev == nullptr) cudaEventCreateWithFlags(&m.emb_ev, cudaEventDisableTiming);
-    cudaEventSynchronize(m.emb_ev);
-    tt->to_float(emb + (size_t) anchor * row_b, m.emb_h, E);
-    for (int t = 1; t < B; ++t) std::memcpy(m.emb_h + (size_t) t * E, m.mask_row.data(), (size_t) E * sizeof(float));
-    cudaMemcpyAsync(m.h, m.emb_h, (size_t) B * E * sizeof(float), cudaMemcpyHostToDevice, s);
-    if (can_graph) {
-        *m.dyn_h = DraftDyn{n_past, anchor, per_split, splits};
-        cudaMemcpyAsync(m.dyn_d, m.dyn_h, sizeof(DraftDyn), cudaMemcpyHostToDevice, s);
+    if (use_dev_emb) {
+        if (can_graph) {
+            cudaEventSynchronize(m.emb_ev);
+            *m.dyn_h = DraftDyn{n_past, anchor, per_split, splits};
+            cudaMemcpyAsync(m.dyn_d, m.dyn_h, sizeof(DraftDyn), cudaMemcpyHostToDevice, s);
+            cudaEventRecord(m.emb_ev, s);
+        } else {
+            dflash_embed_block_kernel<<<B, 256, 0, s>>>(m.emb_d, m.emb_d_type, m.emb_d_vocab, m.mask_tok, anchor, E, m.h,
+                                                        nullptr);
+        }
+    } else {
+#ifndef MAYA_DFLASH_STANDALONE
+        cudaEventSynchronize(m.emb_ev);
+        tt->to_float(emb + (size_t) anchor * row_b, m.emb_h, E);
+        for (int t = 1; t < B; ++t) std::memcpy(m.emb_h + (size_t) t * E, m.mask_row.data(), (size_t) E * sizeof(float));
+        cudaMemcpyAsync(m.h, m.emb_h, (size_t) B * E * sizeof(float), cudaMemcpyHostToDevice, s);
+        if (can_graph) {
+            *m.dyn_h = DraftDyn{n_past, anchor, per_split, splits};
+            cudaMemcpyAsync(m.dyn_d, m.dyn_h, sizeof(DraftDyn), cudaMemcpyHostToDevice, s);
+        }
+        cudaEventRecord(m.emb_ev, s);
+#endif
     }
-    cudaEventRecord(m.emb_ev, s);
 
 #if !defined(MAYA_USE_HIP)
     if (can_graph) {
         const auto emit_pre = [&](int il, const DraftDyn* dyn) -> bool {
+            if (il == 0 && use_dev_emb) {
+                dflash_embed_block_kernel<<<B, 256, 0, s>>>(m.emb_d, m.emb_d_type, m.emb_d_vocab, m.mask_tok, anchor, E,
+                                                            m.h, dyn);
+            }
             const auto& Ly = m.L[(size_t) il];
             rms_rows_q8_1_kernel<<<B, 256, 0, s>>>(m.h, E, Ly.attn_norm, m.eps, E, m.x, E, (BlkQ8_1*) m.xq);
             gf::MvJob jc = cols(job(Ly.attn_conv, m.xq, m.x, m.cbuf), B, m.q8(E), cd);
@@ -1596,7 +1673,7 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_m
         const auto emit_post = [&](int il, const DraftDyn* dyn) -> bool {
             const auto& Ly = m.L[(size_t) il];
             const size_t lay = (size_t) il * m.ring * kvd;
-            attn_split_kernel<<<dim3(m.n_kv, dyn != nullptr ? kAttnSplits : splits), 256, 0, s>>>(
+            attn_split_kernel<<<dim3(m.n_kv * q_tiles, dyn != nullptr ? kAttnSplits : splits), 256, 0, s>>>(
                 m.q, m.Kr + lay, m.Vr + lay, m.kv_pos, m.kb, m.vb, B, m.n_head, m.n_kv, n_past, m.ring, m.window,
                 scale, per_split, m.attn_part, dyn);
             const bool need_o_xf = xf_for(Ly.o.type, m.a) != nullptr;
@@ -1624,7 +1701,12 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_m
         };
         const auto emit_tail = [&](const DraftDyn* dyn) -> bool {
             rms_rows_q8_1_kernel<<<n, 256, 0, s>>>(m.h + E, E, m.out_norm, m.eps, E, m.x, E, (BlkQ8_1*) m.xq);
-            const bool head_ok = gf::mv(&jh, 1, s);
+            bool head_ok = false;
+            if (m.head_mv_fn != nullptr && m.head_custom_w != nullptr) {
+                head_ok = m.head_mv_fn(m.head_custom_w, m.head_custom_type, m.xq, (int64_t) m.q8(E),
+                                       m.x, m.logits, E, m.V, n, jh.approx, s);
+            }
+            if (!head_ok) head_ok = gf::mv(&jh, 1, s);
             gf::MvJob jg = cols(job(m.sel_hidden, m.xq, m.x, m.sg), n, m.q8(E), m.rank);
             if (!head_ok || !gf::mv(&jg, 1, s)) {
                 err = "glm dflash: the head / the selector gate (head type " + std::to_string(head.type) + ")";
@@ -1756,7 +1838,7 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_m
         const size_t lay = (size_t) il * m.ring * kvd;
         if (m.inj_pending) cudaStreamWaitEvent(s, m.ev_kv[(size_t) il], 0);   // (this layer's context rows: inject)
         if (split) {
-            attn_split_kernel<<<dim3(m.n_kv, splits), 256, 0, s>>>(m.q, m.Kr + lay, m.Vr + lay, m.kv_pos, m.kb, m.vb,
+            attn_split_kernel<<<dim3(m.n_kv * q_tiles, splits), 256, 0, s>>>(m.q, m.Kr + lay, m.Vr + lay, m.kv_pos, m.kb, m.vb,
                                                                   B, m.n_head, m.n_kv, n_past, m.ring, m.window, scale,
                                                                   per_split, m.attn_part);
             const bool need_o_xf = xf_for(Ly.o.type, m.a) != nullptr;
@@ -1852,7 +1934,13 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_m
         cudaSetDevice(m.dev);
     }
     if (timed) cudaEventRecord(m.head_ev[0], s);
-    const bool head_ok = gf::mv(&jh, 1, s) && hi_ok;
+    bool head_ok = false;
+    if (!hsplit && m.head_mv_fn != nullptr && m.head_custom_w != nullptr) {
+        head_ok = m.head_mv_fn(m.head_custom_w, m.head_custom_type, m.xq, (int64_t) m.q8(E),
+                               m.x, m.logits, E, m.V, n, jh.approx, s);
+    }
+    if (!head_ok) head_ok = gf::mv(&jh, 1, s);
+    head_ok = head_ok && hi_ok;
     if (timed) cudaEventRecord(m.head_ev[1], s);
     m.head_timed = timed;
     gf::MvJob jg = cols(job(m.sel_hidden, m.xq, m.x, m.sg), n, m.q8(E), m.rank);
@@ -2037,6 +2125,7 @@ struct DraftAhead {
 };
 }  // namespace
 
+#ifndef MAYA_DFLASH_STANDALONE
 // ---------------------------------------------------------------- the trunk's side (Glm5Model members)
 bool Glm5Model::dflash_load(const std::string& path, int dev, std::string& err) {
     dflash_.reset(new GlmDflash());
@@ -2510,5 +2599,6 @@ bool Glm5Model::decode_dflash(maya::kernels::SamplerParams& sp, int64_t max_new,
                      ph_end / rounds);
     return true;
 }
+#endif  // MAYA_DFLASH_STANDALONE
 
 }  // namespace maya::core

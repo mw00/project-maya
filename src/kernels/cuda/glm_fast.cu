@@ -1858,6 +1858,215 @@ __global__ void __launch_bounds__(MMA_W * 32) mvc_mma_q4_K(const MAYA_GRID_CONST
 #endif
 }
 
+// ---- several columns of a Q5_K matrix on the tensor cores (sm_80+, mma.sync m16n8k32 s8): identical block geometry to
+// Q4_K with the 5th bit from qh[32] (values in [0, 31], valid signed int8).  Reads each 176-byte super-block once for
+// up to 8*NT columns.
+template<int NT>
+__global__ void __launch_bounds__(MMA_W * 32) mvc_mma_q5_K(const MAYA_GRID_CONSTANT MvBatch b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(MAYA_USE_HIP)
+    if (b.skip != nullptr && *b.skip) return;
+    constexpr int kCols = 8 * NT;
+    __shared__ float red[MMA_W][16][kCols + 1];
+    const int bid = blockIdx.x;
+    int ji = 0;
+    while (ji < b.n - 1 && bid >= b.blk_end[ji]) ++ji;
+    const MvJob& J = b.j[ji];
+    const int blk0 = ji ? b.blk_end[ji - 1] : 0;
+    const int row0 = (bid - blk0) * 16;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
+    const int nb = J.n_in / 256, ncol = J.ncol, ntiles = (ncol + 7) / 8;
+    const size_t rb = (size_t) nb * sizeof(block_q5_K);
+    const block_q5_K* wa = (const block_q5_K*) ((const uint8_t*) J.w + (size_t) min(row0 + g, J.n_out - 1) * rb);
+    const block_q5_K* wb = (const block_q5_K*) ((const uint8_t*) J.w + (size_t) min(row0 + g + 8, J.n_out - 1) * rb);
+    const uint8_t* xq = (const uint8_t*) J.xq;
+    const block_q8_1* xg[NT];
+    const block_q8_1* xs0[NT];
+    const block_q8_1* xs1[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        xg[t] = (const block_q8_1*) (xq + (int64_t) min(8 * t + g, ncol - 1) * J.xq_cstride);
+        xs0[t] = (const block_q8_1*) (xq + (int64_t) min(8 * t + 2 * tig, ncol - 1) * J.xq_cstride);
+        xs1[t] = (const block_q8_1*) (xq + (int64_t) min(8 * t + 2 * tig + 1, ncol - 1) * J.xq_cstride);
+    }
+    float acc[NT][4];
+#pragma unroll
+    for (int t = 0; t < NT; ++t)
+#pragma unroll
+        for (int k = 0; k < 4; ++k) acc[t][k] = 0.0f;
+    for (int kb = warp; kb < nb; kb += MMA_W) {
+        int2 qa[4], qb[4];
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            qa[p] = __ldcs((const int2*) (wa[kb].qs + 32 * p + 8 * tig));
+            qb[p] = __ldcs((const int2*) (wb[kb].qs + 32 * p + 8 * tig));
+        }
+        const int2 qha = __ldcs((const int2*) (wa[kb].qh + 8 * tig));
+        const int2 qhb = __ldcs((const int2*) (wb[kb].qh + 8 * tig));
+        const float2 dma = __half22float2(wa[kb].dm), dmb = __half22float2(wb[kb].dm);
+        const int* sa = (const int*) wa[kb].scales;
+        const int* sb = (const int*) wb[kb].scales;
+        const int a0s = sa[0], a1s = sa[1], a2s = sa[2], b0s = sb[0], b1s = sb[1], b2s = sb[2];
+        const int sc_a[2] = {a0s & 0x3f3f3f3f, (a2s & 0x0f0f0f0f) | ((a0s >> 2) & 0x30303030)};
+        const int mn_a[2] = {a1s & 0x3f3f3f3f, ((a2s >> 4) & 0x0f0f0f0f) | ((a1s >> 2) & 0x30303030)};
+        const int sc_b[2] = {b0s & 0x3f3f3f3f, (b2s & 0x0f0f0f0f) | ((b0s >> 2) & 0x30303030)};
+        const int mn_b[2] = {b1s & 0x3f3f3f3f, ((b2s >> 4) & 0x0f0f0f0f) | ((b1s >> 2) & 0x30303030)};
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int p = j >> 1, sh = 4 * (j & 1), by = 8 * (j & 3);
+            const int a0 = ((qa[p].x >> sh) & 0x0f0f0f0f) | (((qha.x >> j) << 4) & 0x10101010);
+            const int a2 = ((qa[p].y >> sh) & 0x0f0f0f0f) | (((qha.y >> j) << 4) & 0x10101010);
+            const int a1 = ((qb[p].x >> sh) & 0x0f0f0f0f) | (((qhb.x >> j) << 4) & 0x10101010);
+            const int a3 = ((qb[p].y >> sh) & 0x0f0f0f0f) | (((qhb.y >> j) << 4) & 0x10101010);
+            const float fa = dma.x * (float) ((sc_a[j >> 2] >> by) & 0xff), ma = dma.y * (float) ((mn_a[j >> 2] >> by) & 0xff);
+            const float fb = dmb.x * (float) ((sc_b[j >> 2] >> by) & 0xff), mb = dmb.y * (float) ((mn_b[j >> 2] >> by) & 0xff);
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                if constexpr (NT > 1) { if (t >= ntiles) break; }
+                const block_q8_1* xb = xg[t] + kb * 8 + j;
+                const int b0 = ((const int*) xb->qs)[2 * tig], b1 = ((const int*) xb->qs)[2 * tig + 1];
+                int c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+                asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                             "{%0,%1,%2,%3};\n"
+                             : "+r"(c0), "+r"(c1), "+r"(c2), "+r"(c3)
+                             : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+                int sq = __dp4a(b1, 0x01010101, __dp4a(b0, 0x01010101, 0));
+                sq += __shfl_xor_sync(0xffffffffu, sq, 1);
+                sq += __shfl_xor_sync(0xffffffffu, sq, 2);
+                const float s0 = (float) __shfl_sync(0xffffffffu, sq, 8 * tig), s1 = (float) __shfl_sync(0xffffffffu, sq, 8 * tig + 4);
+                const float d0 = __low2float(xs0[t][kb * 8 + j].ds), d1 = __low2float(xs1[t][kb * 8 + j].ds);
+                acc[t][0] += d0 * (fa * (float) c0 - ma * s0);
+                acc[t][1] += d1 * (fa * (float) c1 - ma * s1);
+                acc[t][2] += d0 * (fb * (float) c2 - mb * s0);
+                acc[t][3] += d1 * (fb * (float) c3 - mb * s1);
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        red[warp][g][8 * t + 2 * tig] = acc[t][0];
+        red[warp][g][8 * t + 2 * tig + 1] = acc[t][1];
+        red[warp][g + 8][8 * t + 2 * tig] = acc[t][2];
+        red[warp][g + 8][8 * t + 2 * tig + 1] = acc[t][3];
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < 16 * kCols; i += blockDim.x) {
+        const int rr = i / kCols, cc = i % kCols;
+        if (cc >= ncol || row0 + rr >= J.n_out) continue;
+        float v = 0.0f;
+#pragma unroll
+        for (int w = 0; w < MMA_W; ++w) v += red[w][rr][cc];
+        J.y[cc * J.y_cstride + row0 + rr] = J.alpha * v + (J.bias ? J.bias[row0 + rr] : 0.0f);
+    }
+#endif
+}
+
+// ---- several columns of a Q6_K matrix on the tensor cores (sm_80+, mma.sync m16n8k16 s8): Q6_K has one int8 scale per
+// 16 elements (16 scales per 256-value super-block), matching m16n8k16 exactly so each 16-element sub-block gets its
+// exact scale with zero approximation while reading each 210-byte super-block once for all 8*NT columns.
+template<int NT>
+__global__ void __launch_bounds__(MMA_W * 32) mvc_mma_q6_K(const MAYA_GRID_CONSTANT MvBatch b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(MAYA_USE_HIP)
+    if (b.skip != nullptr && *b.skip) return;
+    constexpr int kCols = 8 * NT;
+    __shared__ float red[MMA_W][16][kCols + 1];
+    const int bid = blockIdx.x;
+    int ji = 0;
+    while (ji < b.n - 1 && bid >= b.blk_end[ji]) ++ji;
+    const MvJob& J = b.j[ji];
+    const int blk0 = ji ? b.blk_end[ji - 1] : 0;
+    const int row0 = (bid - blk0) * 16;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
+    const int nb = J.n_in / 256, ncol = J.ncol, ntiles = (ncol + 7) / 8;
+    const size_t rb = (size_t) nb * sizeof(block_q6_K);
+    const block_q6_K* wa = (const block_q6_K*) ((const uint8_t*) J.w + (size_t) min(row0 + g, J.n_out - 1) * rb);
+    const block_q6_K* wb = (const block_q6_K*) ((const uint8_t*) J.w + (size_t) min(row0 + g + 8, J.n_out - 1) * rb);
+    const uint8_t* xq = (const uint8_t*) J.xq;
+    const block_q8_1* xg[NT];
+    const block_q8_1* xs0[NT];
+    const block_q8_1* xs1[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        xg[t] = (const block_q8_1*) (xq + (int64_t) min(8 * t + g, ncol - 1) * J.xq_cstride);
+        xs0[t] = (const block_q8_1*) (xq + (int64_t) min(8 * t + 2 * tig, ncol - 1) * J.xq_cstride);
+        xs1[t] = (const block_q8_1*) (xq + (int64_t) min(8 * t + 2 * tig + 1, ncol - 1) * J.xq_cstride);
+    }
+    float acc[NT][4];
+#pragma unroll
+    for (int t = 0; t < NT; ++t)
+#pragma unroll
+        for (int k = 0; k < 4; ++k) acc[t][k] = 0.0f;
+    for (int kb = warp; kb < nb; kb += MMA_W) {
+        const float da = __half2float(wa[kb].d), db = __half2float(wb[kb].d);
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const uint8_t* qla = wa[kb].ql + 64 * h;
+            const uint8_t* qha = wa[kb].qh + 32 * h;
+            const int8_t* sca = wa[kb].scales + 8 * h;
+            const uint8_t* qlb = wb[kb].ql + 64 * h;
+            const uint8_t* qhb = wb[kb].qh + 32 * h;
+            const int8_t* scb = wb[kb].scales + 8 * h;
+            const int la0 = get_int_b2(qla, tig), la1 = get_int_b2(qla, 4 + tig);
+            const int la2 = get_int_b2(qla, 8 + tig), la3 = get_int_b2(qla, 12 + tig);
+            const int ha0 = get_int_b2(qha, tig), ha1 = get_int_b2(qha, 4 + tig);
+            const int lb0 = get_int_b2(qlb, tig), lb1 = get_int_b2(qlb, 4 + tig);
+            const int lb2 = get_int_b2(qlb, 8 + tig), lb3 = get_int_b2(qlb, 12 + tig);
+            const int hb0 = get_int_b2(qhb, tig), hb1 = get_int_b2(qhb, 4 + tig);
+#pragma unroll
+            for (int qt = 0; qt < 4; ++qt) {
+                const int j = 4 * h + qt;
+                const int nsh = qt >= 2 ? 4 : 0;
+                const int hsh = 2 * qt;
+                const int qla_lo = (qt & 1) ? la2 : la0, qla_hi = (qt & 1) ? la3 : la1;
+                const int qlb_lo = (qt & 1) ? lb2 : lb0, qlb_hi = (qt & 1) ? lb3 : lb1;
+                const int a0_lo = __vsubss4(((qla_lo >> nsh) & 0x0f0f0f0f) | (((ha0 >> hsh) << 4) & 0x30303030), 0x20202020);
+                const int a1_lo = __vsubss4(((qlb_lo >> nsh) & 0x0f0f0f0f) | (((hb0 >> hsh) << 4) & 0x30303030), 0x20202020);
+                const int a0_hi = __vsubss4(((qla_hi >> nsh) & 0x0f0f0f0f) | (((ha1 >> hsh) << 4) & 0x30303030), 0x20202020);
+                const int a1_hi = __vsubss4(((qlb_hi >> nsh) & 0x0f0f0f0f) | (((hb1 >> hsh) << 4) & 0x30303030), 0x20202020);
+                const float sa0 = da * (float) sca[2 * qt], sa1 = da * (float) sca[2 * qt + 1];
+                const float sb0 = db * (float) scb[2 * qt], sb1 = db * (float) scb[2 * qt + 1];
+#pragma unroll
+                for (int t = 0; t < NT; ++t) {
+                    if constexpr (NT > 1) { if (t >= ntiles) break; }
+                    const block_q8_1* xb = xg[t] + kb * 8 + j;
+                    const int b0 = ((const int*) xb->qs)[tig], b1 = ((const int*) xb->qs)[4 + tig];
+                    int c0 = 0, c1 = 0, c2 = 0, c3 = 0;
+                    int e0 = 0, e1 = 0, e2 = 0, e3 = 0;
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, "
+                                 "{%0,%1,%2,%3};\n"
+                                 : "+r"(c0), "+r"(c1), "+r"(c2), "+r"(c3)
+                                 : "r"(a0_lo), "r"(a1_lo), "r"(b0));
+                    asm volatile("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, "
+                                 "{%0,%1,%2,%3};\n"
+                                 : "+r"(e0), "+r"(e1), "+r"(e2), "+r"(e3)
+                                 : "r"(a0_hi), "r"(a1_hi), "r"(b1));
+                    const float d0 = __low2float(xs0[t][kb * 8 + j].ds), d1 = __low2float(xs1[t][kb * 8 + j].ds);
+                    acc[t][0] += d0 * (sa0 * (float) c0 + sa1 * (float) e0);
+                    acc[t][1] += d1 * (sa0 * (float) c1 + sa1 * (float) e1);
+                    acc[t][2] += d0 * (sb0 * (float) c2 + sb1 * (float) e2);
+                    acc[t][3] += d1 * (sb0 * (float) c3 + sb1 * (float) e3);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        red[warp][g][8 * t + 2 * tig] = acc[t][0];
+        red[warp][g][8 * t + 2 * tig + 1] = acc[t][1];
+        red[warp][g + 8][8 * t + 2 * tig] = acc[t][2];
+        red[warp][g + 8][8 * t + 2 * tig + 1] = acc[t][3];
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < 16 * kCols; i += blockDim.x) {
+        const int rr = i / kCols, cc = i % kCols;
+        if (cc >= ncol || row0 + rr >= J.n_out) continue;
+        float v = 0.0f;
+#pragma unroll
+        for (int w = 0; w < MMA_W; ++w) v += red[w][rr][cc];
+        J.y[cc * J.y_cstride + row0 + rr] = J.alpha * v + (J.bias ? J.bias[row0 + rr] : 0.0f);
+    }
+#endif
+}
+
 // ---- several columns, register-blocked dp4a (any device; bit for bit the single-column kernel's sums): a warp takes
 // MVC_R rows at once, each lane decodes its weight call of every row ONCE (DecW<T>) and loads each column's values for
 // the call ONCE (DecW<T>::load_x) for all of them - NC columns, a compile-time 2 / 4 / 8 / 16 (the job's ncol rounded
@@ -6620,13 +6829,13 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
     // 926 against 609 / 634 / 574).  Q8_0 at 8 columns: 3090 2312 against 1133, but 5060 Ti 1625 against 1725 (dp4a at
     // the memory's speed there) - a caller that may run on either times both (GlmDflash's head)
     if (tiled && mma_arch()) {
-        for (const int T : {12, 8}) {
+        for (const int T : {12, 13, 14, 8}) {
             MvBatch b{};
             b.skip = g_skip;
             int acc = 0, m = 0, max_nc = 0;
             for (int i = 0; i < n; ++i)
                 if (!done[i] && jobs[i].approx && jobs[i].type == T && jobs[i].ncol >= 5 &&
-                    jobs[i].n_in % (T == 12 ? 256 : 32) == 0) {
+                    jobs[i].n_in % (T == 8 ? 32 : 256) == 0) {
                     b.j[m] = jobs[i];
                     max_nc = max_nc > jobs[i].ncol ? max_nc : jobs[i].ncol;
                     acc += (jobs[i].n_out + 15) / 16;
@@ -6638,9 +6847,15 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
             if (T == 12) {
                 if (max_nc <= 8) mvc_mma_q4_K<1><<<acc, MMA_W * 32, 0, s>>>(b);
                 else mvc_mma_q4_K<2><<<acc, MMA_W * 32, 0, s>>>(b);
-            }
-            else
+            } else if (T == 13) {
+                if (max_nc <= 8) mvc_mma_q5_K<1><<<acc, MMA_W * 32, 0, s>>>(b);
+                else mvc_mma_q5_K<2><<<acc, MMA_W * 32, 0, s>>>(b);
+            } else if (T == 14) {
+                if (max_nc <= 8) mvc_mma_q6_K<1><<<acc, MMA_W * 32, 0, s>>>(b);
+                else mvc_mma_q6_K<2><<<acc, MMA_W * 32, 0, s>>>(b);
+            } else {
                 mvc_mma_q8_0<<<acc, MMA_W * 32, 0, s>>>(b);
+            }
         }
     }
     if (tiled) {
