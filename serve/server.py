@@ -4972,19 +4972,26 @@ class Service:
                 self.fifo.leave(place)
 
     @staticmethod
-    def lowered_think_budget(budget: int, max_new, forced: int = 1) -> tuple[int, int | None]:
+    def lowered_think_budget(budget: int, max_new, forced: int = 1, *,
+                             reserve_answer: bool = False) -> tuple[int, int | None]:
         """-> (budget, soft) for a request whose output limit is `max_new` (None or 0: none): `forced` tokens of the
         close count toward that limit (</think>: 1; Inkling 2's segment end, message opening and text segment: 3).  A
         limit of THINK_TINY_LIMIT or less lowers the budget (a side request such as a title must still get an answer:
-        a reserve is kept for it); a larger one is the client's cap on the whole output and leaves it.  Otherwise
-        `soft` is the budget at which the reasoning is closed at its next sentence or line end, and `budget` the hard
-        one THINK_GRACE tokens later (at most half the room the limit leaves after it; no room: no soft, #613)."""
+        a reserve is kept for it); a larger one is the client's cap on the whole output and leaves it unless
+        `reserve_answer` is set (Qwen4: keeps a quarter of `max_new`, 512..8192 tokens, so a client's `max_tokens` at
+        or below the thinking budget still closes the thinking and leaves room for the answer) or
+        MAYA_GLM_ANSWER_RESERVE is on.  Otherwise `soft` is the budget at which the reasoning is closed at its next
+        sentence or line end, and `budget` the hard one THINK_GRACE tokens later (at most half the room the limit
+        leaves after it; no room: no soft, #613)."""
         if max_new and int(max_new) <= THINK_TINY_LIMIT:
             reserve_floor = max(0, int(os.environ.get("MAYA_GLM_THINK_RESERVE", "1024") or 1024))
             reserve = max(int(max_new) // 4, min(reserve_floor, max(1, int(max_new) // 2)))
             return max(1, min(budget, int(max_new) - reserve - forced)), None
         if max_new and (os.environ.get("MAYA_GLM_ANSWER_RESERVE") or "").strip().lower() in ("1", "true", "on", "yes"):
             reserve = min(max(int(max_new) * 2 // 5, 512), 2048)
+            budget = max(1, min(budget, int(max_new) - reserve - forced))
+        elif max_new and reserve_answer:
+            reserve = min(max(int(max_new) // 4, 512), 8192)
             budget = max(1, min(budget, int(max_new) - reserve - forced))
         room = (int(max_new) - budget - forced) // 2 if max_new else THINK_GRACE
         grace = max(0, min(THINK_GRACE, room))
@@ -5640,7 +5647,8 @@ class Service:
                 if budgeted:
                     # Inkling: the forced close is its segment's end, the next message's opening and the text segment
                     think_budget, soft = self.lowered_think_budget(
-                        think_budget, max_new, len(self.think_close_ids) + 1 if ink_think else 1)
+                        think_budget, max_new, len(self.think_close_ids) + 1 if ink_think else 1,
+                        reserve_answer=bool(getattr(self.template, "qwen4", False)))
                 if ink_think:
                     # (the engine closes the segment in its decode, GEN's think_*: StrataEngine.sampling_keys; the
                     #  forced tokens are the segment's end and the next message's opening, then its pick among `after`:
@@ -5794,6 +5802,11 @@ class Service:
                                 print(f"[maya] thinking reached its budget ({think_budget} tokens"
                                       f"{f', {soft} + {think_budget - soft} without a sentence end' if soft else ''})"
                                       ": closed, answering", flush=True)
+                            elif soft and soft < n <= think_budget and \
+                                    qwen4moe_chat.engine_closes_thinking(self.template, sampling,
+                                                                         getattr(self.engine, "info", None)):
+                                print(f"[maya] thinking reached its budget ({soft} tokens): closed at the end of a "
+                                      f"sentence or line, {n - 1 - soft} tokens later; answering", flush=True)
                             # #1286: GLM closed at its budget (the hard one, or at a sentence's end past the soft
                             # one) goes on with its working in the answer and closes it again itself - that second
                             # </think> ends the thinking (OutputParser.late_close).  GLM's text tag only (DeepSeek's
