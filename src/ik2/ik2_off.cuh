@@ -208,6 +208,16 @@ void hip_mail_send(const float* x, const float* aux, int n_x, int n_aux, float* 
                    uint32_t* x_word, const uint32_t* gen_d, cudaStream_t s);
 void hip_mail_recv(const float* slot_x, const float* slot_aux, const uint32_t* x_word, const uint32_t* gen_d,
                    uint32_t* err_d, int n_x, int n_aux, float* dst_x, float* dst_aux, cudaStream_t s);
+void hip_mail_send_route(const float* x, const float* logits, const float* bias, int C, int E, int K, float scale,
+                         const uint8_t* const* tab, const float* sg_t, const float* su_t, const float* sd_t, int* top,
+                         float* w, const uint8_t** blob, int* tok, int* inv, float* sg, float* su, float* wt,
+                         uint32_t* heat, int heat_off, float* slot_x, float* slot_aux, uint32_t* x_word,
+                         const uint32_t* gen_d, cudaStream_t s);
+void hip_mail_recv_route(const float* slot_x, const float* slot_aux, const uint32_t* x_word, const uint32_t* gen_d,
+                         uint32_t* err_d, int C, int E, int K, float scale, const float* bias,
+                         const uint8_t* const* tab, const float* sg_t, const float* su_t, const float* sd_t,
+                         float* dst_x, int* top, float* w, const uint8_t** blob, int* tok, int* inv, float* sg,
+                         float* su, float* wt, cudaStream_t s);
 void hip_mail_pub_tok(const uint8_t* const* blob, const float* y, int K, int C, float* slot_rows, uint32_t* y_word,
                       const uint32_t* gen_d, cudaStream_t s);
 void hip_mail_pub_tok_sum(const uint8_t* const* blob, const float* wt, const float* y, int K, int C, float* slot_rows,

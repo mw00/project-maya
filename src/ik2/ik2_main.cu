@@ -942,6 +942,9 @@ void mv1c(const Mat& m, const float* x, float* y, const k::MvConv& c0, const k::
         k::mv_q8p_conv(m.q8, m.q8d, m.N, m.K, x, y, c0, c1, g_s);
         return;
     }
+#ifdef MAYA_USE_HIP
+    if ((c0.n || c1.n) && k::mv_blocks_conv(m.type, m.raw, m.N, m.K, x, y, c0, c1, g_s)) return;
+#endif
     k::mv_blocks(m.type, m.raw, m.N, m.K, x, y, g_s);
     for (const k::MvConv* cv : {&c0, &c1})
         if (cv->n) k::conv4_res(y + cv->r0, cv->hist, cv->w, cv->dyn, cv->heads, 1, cv->n, cv->res, cv->y, g_s);
@@ -5735,7 +5738,15 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                                k::MvConv{HD, KD, Ly.h_k, Ly.sc_k, nullptr, 0, nullptr, W.kconv},
                                k::MvConv{HD + KD, KD, Ly.h_v, Ly.sc_v, nullptr, 0, nullptr, W.vconv}, g_s,
                                k::MvAlt{W.xk, HD, KD}, k::MvAlt{W.xv, HD + KD, KD});
-            } else {
+            }
+#ifdef MAYA_USE_HIP
+            else if (!m.nseg && k::mv_blocks_conv(m.type, m.raw, m.N, m.K, W.xq, W.qkv,
+                                                  k::MvConv{HD, KD, Ly.h_k, Ly.sc_k, nullptr, 0, nullptr, W.kconv},
+                                                  k::MvConv{HD + KD, KD, Ly.h_v, Ly.sc_v, nullptr, 0, nullptr, W.vconv},
+                                                  g_s, k::MvAlt{W.xk, HD, KD}, k::MvAlt{W.xv, HD + KD, KD})) {
+            }
+#endif
+            else {
                 mv1(mat_rows(m, 0, HD), W.xq, W.qkv);
                 mv1c(mat_rows(m, HD, KD), W.xk, k_p, k::MvConv{0, KD, Ly.h_k, Ly.sc_k, nullptr, 0, nullptr, W.kconv});
                 mv1c(mat_rows(m, HD + KD, KD), W.xv, v_p,
@@ -5868,6 +5879,26 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
         static const int exp_mma = getenv("IK2_EXPERT_MMA") ? atoi(getenv("IK2_EXPERT_MMA")) : 1;
 #endif
         const bool exp_tc = exp_mma && !g_lane && k::experts_mma_fits(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, c.F);
+#ifdef MAYA_USE_HIP
+        const bool hip_skip_plan = g_off && g_offs_all_gpu && !g_lane && !g_mpart.on && !g_ahead.on;
+#if !defined(MAYA_HIP_WAVE64)
+        const bool hip_fuse_sr = g_two.on && g_n_peer == 1 && g_peer[0].hip_mail && !g_peer[0].hip_mail_q8 &&
+                                 !g_peer[0].hip_mail_f16 && !g_peer[0].hip_mail_trace && !exp_tc && c.E <= 512 &&
+                                 c.K <= k::kOffMaxK && (C & 3) == 0;
+#else
+        const bool hip_fuse_sr = false;
+#endif
+        if (hip_fuse_sr) {
+            TwoGpu& T = g_peer[0];
+            unsigned char* sl = T.hmail_d0 + T.hml.slots_off + (size_t) vis * T.hml.slot;
+            k::hip_mail_send_route(W.xq, W.rlog, Ly.probs_b, C, c.E, c.K, c.route_scale,
+                                   Ly.tab_tok ? Ly.tab_tok : Ly.tab_blob, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2],
+                                   rtop, rw, W.blob, W.tok, W.inv, W.sg, W.su, W.wt,
+                                   hip_skip_plan ? g_offs.heat : nullptr, l * c.E,
+                                   (float*) (sl + T.hml.x), (float*) (sl + T.hml.aux),
+                                   (uint32_t*) (sl + T.hml.x_word), (const uint32_t*) T.hmail_d0, g_s);
+        } else {
+#endif
         if (g_two.on)   // (two GPUs: GPU 1's picks there, beside GPU 0's - through the ring when IK2_PEER_DIRECT_SIGNAL=1)
             for (int p = 0; p < g_n_peer; ++p) {   // (more: each further GPU's picks there too)
 #if !defined(MAYA_GPU_PORTABLE)   // (the ring is NVIDIA's: g_two.mail stays false in a HIP build)
@@ -5898,7 +5929,14 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
             }
         k::route_token(W.rlog, Ly.probs_b, c.E, c.K, c.route_scale, Ly.tab_tok ? Ly.tab_tok : Ly.tab_blob, Ly.tab_sc[0],
                        Ly.tab_sc[1], Ly.tab_sc[2], rtop, rw, W.blob, W.tok, W.inv, W.sg, W.su, W.wt, g_s, W.xq, C,
-                       exp_tc ? (uint16_t*) W.gu32 : nullptr);
+                       exp_tc ? (uint16_t*) W.gu32 : nullptr
+#ifdef MAYA_USE_HIP
+                       , hip_skip_plan ? g_offs.heat : nullptr, l * c.E
+#endif
+        );
+#ifdef MAYA_USE_HIP
+        }
+#endif
 #ifdef MAYA_USE_SYCL
         bool xp_done = false;   // (IK2_HFETCH: the visit's experts queued with its copies)
 #endif
@@ -5963,6 +6001,9 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                 CU(cudaStreamWaitEvent(g_s, g_ahead.ev_d, 0));
                 g_ahead.pend = false;
             }
+#ifdef MAYA_USE_HIP
+            if (!hip_skip_plan)
+#endif
             k::off_fetch_plan(W.blob, rtop, c.K, l * c.E, g_offs.host[l], g_offs.tab ? 0 : Ly.slot_bytes, st, g_offs.fl, g_offs.cnt,
                               g_offs.heat, g_s);
 #ifdef MAYA_USE_SYCL
@@ -8485,6 +8526,14 @@ void two_peer_tok_launches(const Model& M, TwoGpu& T) {
         unsigned char* sl = T.hmail_d1 + T.hml.slots_off + (size_t) vis * T.hml.slot;
         uint64_t* ts = T.hip_mail_trace ? ((uint64_t*) (T.hmail_d1 + T.hml.trace) + (size_t) vis * 8) : nullptr;
         if (ts) k::hip_mail_stamp(ts + 4, T.s);
+#if !defined(MAYA_HIP_WAVE64)
+        if (!T.hip_mail_q8 && !T.hip_mail_f16 && !ts && c.E <= 512 && c.K <= k::kOffMaxK && (C & 3) == 0) {
+            k::hip_mail_recv_route((const float*) (sl + T.hml.x), (const float*) (sl + T.hml.aux),
+                                   (const uint32_t*) (sl + T.hml.x_word), gen_d, err_d, C, c.E, c.K, c.route_scale,
+                                   T.bias[l], T.ftab.empty() ? T.tab[l] : T.ftab[l], T.sc[0][l], T.sc[1][l], T.sc[2][l],
+                                   T.xq, rtop, rw, T.blob, T.tok, T.inv, T.sg, T.su, T.wt, T.s);
+        } else {
+#endif
         if (T.hip_mail_q8)
             k::hip_mail_recv_q8((const uint8_t*) (sl + T.hml.x), (const float*) (sl + T.hml.aux),
                                 (const uint32_t*) (sl + T.hml.x_word), gen_d, err_d, C, c.E, T.xq, T.rlog, T.s);
@@ -8497,6 +8546,9 @@ void two_peer_tok_launches(const Model& M, TwoGpu& T) {
         if (ts) k::hip_mail_stamp(ts + 5, T.s);
         k::route_token(T.rlog, T.bias[l], c.E, c.K, c.route_scale, T.ftab.empty() ? T.tab[l] : T.ftab[l], T.sc[0][l],
                        T.sc[1][l], T.sc[2][l], rtop, rw, T.blob, T.tok, T.inv, T.sg, T.su, T.wt, T.s, T.xq, C, nullptr);
+#if !defined(MAYA_HIP_WAVE64)
+        }
+#endif
         peer_fetch(M, l, T, T.blob, rtop);
         k::experts_gate_up_swiglu(T.blob, T.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], T.xq, C, c.F, T.sg, T.su,
                                   c.gate_cap, c.up_cap, T.h16, T.s);
@@ -9069,10 +9121,17 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
                 k::mv_q8p_cols(m.q8, m.q8d, N, m.K, W.xq, C, T, W.qkv, N, g_s, k::MvAlt{W.xk, HD, KD},
                                k::MvAlt{W.xv, HD + KD, KD});
             } else if (ex) {
-                exact_rows(m, 0, HD, W.xq, C, T, W.qkv, N);
-                exact_rows(m, HD, KD, W.xk, C, T, W.qkv + HD, N);
-                exact_rows(m, HD + KD, KD, W.xv, C, T, W.qkv + HD + KD, N);
-                exact_rows(m, HD + 2 * KD, N - HD - 2 * KD, W.xq, C, T, W.qkv + HD + 2 * KD, N);
+#ifdef MAYA_USE_HIP
+                if (!m.nseg && m.raw && k::mv_blocks_rows_alt(m.type, m.raw, N, C, W.xq, C, T, W.qkv, N, g_s,
+                                                              k::MvAlt{W.xk, HD, KD}, k::MvAlt{W.xv, HD + KD, KD})) {
+                } else
+#endif
+                {
+                    exact_rows(m, 0, HD, W.xq, C, T, W.qkv, N);
+                    exact_rows(m, HD, KD, W.xk, C, T, W.qkv + HD, N);
+                    exact_rows(m, HD + KD, KD, W.xv, C, T, W.qkv + HD + KD, N);
+                    exact_rows(m, HD + 2 * KD, N - HD - 2 * KD, W.xq, C, T, W.qkv + HD + 2 * KD, N);
+                }
             } else if (!sep) {
                 tile_rows(m, 0, N, W.x16, T, W.qkv, N);
             } else {
@@ -9235,14 +9294,49 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
         k::mv_f16_rows(Ly.router16, c.E, C, W.xq, C, T, W.rlog, c.E, g_s);
         int* rtop = W.route_d;
         float* rw = (float*) (W.route_d + S);
-        k::route_rows(W.rlog, Ly.probs_b, T, c.E, c.K, c.route_scale, rtop, rw, g_s);
         // (IK2_PART_WIN: grouped against the token table - kFetchHere for the experts in parts - and those planned in
         //  parts on every GPU, their copies beside the rest; a window's part groups past the slots: whole below)
         const bool wpart = g_two.on && part_win();
+#ifdef MAYA_USE_HIP
+        const bool hip_skip_wplan = g_off && g_offs_all_gpu && !wpart;
+#endif
+        k::route_rows(W.rlog, Ly.probs_b, T, c.E, c.K, c.route_scale, rtop, rw, g_s
+#ifdef MAYA_USE_HIP
+                      , hip_skip_wplan ? g_offs.heat : nullptr, l * c.E
+#endif
+        );
+#ifdef MAYA_USE_HIP
+        if (g_two.on && !wpart) {
+            for (int p = 0; p < g_n_peer; ++p) {
+                if (!g_peer[p].hip_mail) continue;
+                TwoGpu& G = g_peer[p];
+                unsigned char* sl = G.hmail_d0 + G.hml.slots_off + (size_t) vis * G.hml.slot;
+                uint64_t* ts = G.hip_mail_trace ? ((uint64_t*) (G.hmail_d0 + G.hml.trace) + (size_t) vis * 8) : nullptr;
+                if (ts) k::hip_mail_stamp(ts + 0, g_s);
+                if (G.hip_mail_q8)
+                    k::hip_mail_send_q8(W.xq, (const float*) W.route_d, T * C, 2 * S, (uint8_t*) (sl + G.hml.x),
+                                        (float*) (sl + G.hml.aux), (uint32_t*) (sl + G.hml.x_word),
+                                        (const uint32_t*) G.hmail_d0, G.hip_mail_q8 == 2, g_s);
+                else if (G.hip_mail_f16)
+                    k::hip_mail_send_f16(W.xq, (const float*) W.route_d, T * C, 2 * S, (uint16_t*) (sl + G.hml.x),
+                                         (float*) (sl + G.hml.aux), (uint32_t*) (sl + G.hml.x_word),
+                                         (const uint32_t*) G.hmail_d0, G.hip_mail_f16 == 2, g_s);
+                else
+                    k::hip_mail_send(W.xq, (const float*) W.route_d, T * C, 2 * S, (float*) (sl + G.hml.x),
+                                     (float*) (sl + G.hml.aux), (uint32_t*) (sl + G.hml.x_word),
+                                     (const uint32_t*) G.hmail_d0, g_s);
+                if (ts) k::hip_mail_stamp(ts + 1, g_s);
+            }
+        }
+#endif
         k::group_route(rtop, rw, S, c.K, wpart ? Ly.tab_tok : Ly.tab_blob, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2],
                        g_blk.blob, g_blk.n, g_blk.tok, g_blk.row, g_blk.sg, g_blk.su, g_blk.wt, g_blk.inv, g_s);
         if (wpart) part_win_plan(M, l, 0, g_mpart.g0, g_s, g_blk.blob, g_blk.n, g_blk.row, rtop, S);
-        if (g_off) {   // (the offload path: the groups the tier does not hold copied into the window's staging)
+        if (g_off
+#ifdef MAYA_USE_HIP
+            && !hip_skip_wplan
+#endif
+        ) {   // (the offload path: the groups the tier does not hold copied into the window's staging)
             const int n_fl = (S + k::kOffMaxK - 1) / k::kOffMaxK;
             k::off_fetch_plan_win(g_blk.blob, g_blk.n, g_blk.row, k::kGroupMax, rtop, S, l * c.E, g_offs.host[l],
                                   g_offs.tab ? 0 : Ly.slot_bytes, g_offs.wstage[g_offs.pool[l]], g_offs.flw, n_fl,
@@ -9272,26 +9366,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
                 if (g_peer[p].mail) two_send_win_mail(M, l, W, T, use_tc, g_peer[p]);
                 else
 #elif defined(MAYA_USE_HIP)
-                if (g_peer[p].hip_mail) {
-                    TwoGpu& G = g_peer[p];
-                    unsigned char* sl = G.hmail_d0 + G.hml.slots_off + (size_t) vis * G.hml.slot;
-                    uint64_t* ts = G.hip_mail_trace ? ((uint64_t*) (G.hmail_d0 + G.hml.trace) + (size_t) vis * 8) : nullptr;
-                    if (ts) k::hip_mail_stamp(ts + 0, g_s);
-                    if (G.hip_mail_q8)
-                        k::hip_mail_send_q8(W.xq, (const float*) W.route_d, T * C, 2 * S, (uint8_t*) (sl + G.hml.x),
-                                            (float*) (sl + G.hml.aux), (uint32_t*) (sl + G.hml.x_word),
-                                            (const uint32_t*) G.hmail_d0, G.hip_mail_q8 == 2, g_s);
-                    else if (G.hip_mail_f16)
-                        k::hip_mail_send_f16(W.xq, (const float*) W.route_d, T * C, 2 * S, (uint16_t*) (sl + G.hml.x),
-                                             (float*) (sl + G.hml.aux), (uint32_t*) (sl + G.hml.x_word),
-                                             (const uint32_t*) G.hmail_d0, G.hip_mail_f16 == 2, g_s);
-                    else
-                        k::hip_mail_send(W.xq, (const float*) W.route_d, T * C, 2 * S, (float*) (sl + G.hml.x),
-                                         (float*) (sl + G.hml.aux), (uint32_t*) (sl + G.hml.x_word),
-                                         (const uint32_t*) G.hmail_d0, g_s);
-                    if (ts) k::hip_mail_stamp(ts + 1, g_s);
-                    continue;
-                }
+                if (g_peer[p].hip_mail) continue;   // (sent immediately after route_rows above)
 #endif
                 two_send_win(M, l, W, T, use_tc, g_peer[p]);
             }
@@ -18166,7 +18241,12 @@ int main(int argc, char** argv) {
             const OutMode om = all ? OutMode::kLogits : (!last ? OutMode::kNone : ((gen > 0 || drafter) ? OutMode::kArgmax : OutMode::kNone));
             std::vector<float> lo;
             std::vector<int> ag;
+#ifdef MAYA_USE_HIP
+            const bool dump_fast = all && getenv("IK2_DUMP_FAST") && std::atoi(getenv("IK2_DUMP_FAST"));
+            forward(M, prompt.data() + p0, n, g_depth + p0, all, om, (all && !dump_fast) ? dump : std::string(), lo, &ag, t_exp);
+#else
             forward(M, prompt.data() + p0, n, g_depth + p0, all, om, all ? dump : std::string(), lo, &ag, t_exp);
+#endif
             if (all) logits.insert(logits.end(), lo.begin(), lo.end());
             else if (last && !ag.empty()) first_best = ag[0];
             if (drafter) {

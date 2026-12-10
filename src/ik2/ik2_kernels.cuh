@@ -472,6 +472,12 @@ void q8_tile(const int8_t* q, const uint16_t* d, int N, int K, const uint16_t* x
              cudaStream_t s);
 void mv_q8p_conv(const int8_t* q, const uint16_t* d, int N, int K, const float* x, float* y, const MvConv& c0,
                  const MvConv& c1, cudaStream_t s, const MvAlt& a0 = MvAlt{}, const MvAlt& a1 = MvAlt{});
+#ifdef MAYA_USE_HIP
+bool mv_blocks_conv(int type, const uint8_t* W, int N, int K, const float* x, float* y, const MvConv& c0,
+                    const MvConv& c1, cudaStream_t s, const MvAlt& a0 = MvAlt{}, const MvAlt& a1 = MvAlt{});
+bool mv_blocks_rows_alt(int type, const uint8_t* W, int N, int K, const float* x, int x_ld, int T, float* y, int y_ld,
+                        cudaStream_t s, const MvAlt& a0, const MvAlt& a1);
+#endif
 void decode_q8p_f16(const int8_t* q, const uint16_t* d, size_t n, uint16_t* out, cudaStream_t s);
 /// y [N] = W [N][K] . x [K] for a small dense matrix kept in FP16 (the sinks, a full layer's dynamic taps, the
 /// router): F32 sums, a warp a row.
@@ -488,7 +494,7 @@ void route_gather(const int* top, const float* w, const uint8_t* const* tab, con
 void route_token(const float* logits, const float* bias, int E, int K, float scale, const uint8_t* const* tab,
                  const float* sg_t, const float* su_t, const float* sd_t, int* top, float* w, const uint8_t** blob,
                  int* tok, int* inv, float* sg, float* su, float* wt, cudaStream_t s, const float* x = nullptr,
-                 int width = 0, uint16_t* x_limbs = nullptr);
+                 int width = 0, uint16_t* x_limbs = nullptr, uint32_t* heat = nullptr, int heat_off = 0);
 /// prep_qkv_r_f16 / _fp8 of one token whose position is at pos (device): the cache slot from it, and with log_scale
 /// (a full layer) q's and r's tau.  q16 (given): an FP16 copy of the clipped q, [H][D] (attn_decode_mma's).
 /// sink_w (given): the token's sinks in the same launch, sink_y [H] = sink_w [H][sink_k] (FP16) . sink_x (mv_f16's).
@@ -740,7 +746,7 @@ void prep_qkv_r_f16_block(float* q, int q_ld, const float* q_clip, const float* 
                           const float* sink_x, int sink_k, float* sink_y);
 /// route() for a window, a block a token (the same picks and weights to the bit).
 void route_rows(const float* logits, const float* bias, int T, int E, int K, float scale, int* top, float* w,
-                cudaStream_t s);
+                cudaStream_t s, uint32_t* heat = nullptr, int heat_off = 0);
 /// experts_block_gu / _down over Q8_0 experts (a block's sum scaled in FP32: the int8 values exact).
 void experts_block_gu_q8(const uint8_t* const* blob, const int* n, const int* tok, const int* row, int G, int T,
                          size_t off_up, int C, int F, const uint16_t* limbs, const float* sg, const float* su,

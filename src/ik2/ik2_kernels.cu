@@ -5329,7 +5329,7 @@ __global__ void route_token_kernel(const float* __restrict__ logits, const float
                                    float scale, const uint8_t* const* __restrict__ tab, const float* __restrict__ sg_t,
                                    const float* __restrict__ su_t, const float* __restrict__ sd_t, int* top, float* w,
                                    const uint8_t** blob, int* tok, int* inv, float* sg, float* su, float* wt,
-                                   const float* x, int width, uint16_t* x_limbs) {
+                                   const float* x, int width, uint16_t* x_limbs, uint32_t* heat, int heat_off) {
     if (blockIdx.x) {   // (the blocks after the first: x = hi + lo in FP16, [2][width] - experts_gate_up_swiglu_mma's input)
         const int i = (blockIdx.x - 1) * blockDim.x + threadIdx.x;
         if (i < width) {
@@ -5376,6 +5376,7 @@ __global__ void route_token_kernel(const float* __restrict__ logits, const float
         sg[pos] = sg_t ? sg_t[e] : 1.0f;
         su[pos] = su_t ? su_t[e] : 1.0f;
         wt[pos] = wk * (sd_t ? sd_t[e] : 1.0f);
+        if (heat) atomicAdd(heat + heat_off + e, 1u);
     }
 }
 
@@ -7682,7 +7683,7 @@ __global__ void experts_down_mem_kernel(const uint8_t* const* blob, const int* n
 
 // route() for a window, a block of E threads a token (route_token_kernel's picks: the same weights to the bit)
 __global__ void route_rows_kernel(const float* __restrict__ logits, const float* __restrict__ bias, int E, int K,
-                                  float scale, int* top, float* w) {
+                                  float scale, int* top, float* w, uint32_t* heat, int heat_off) {
     MAYA_SHARED_DYN(float, rr_sm);
     float* val = rr_sm;
     uint32_t* picked = (uint32_t*) (rr_sm + E);
@@ -7712,7 +7713,10 @@ __global__ void route_rows_kernel(const float* __restrict__ logits, const float*
         sig[K] = sum;
     }
     __syncthreads();
-    if (pick) top[(size_t) t * K + pos] = e, w[(size_t) t * K + pos] = sl / (sig[K] + 1e-20f) * scale;
+    if (pick) {
+        top[(size_t) t * K + pos] = e, w[(size_t) t * K + pos] = sl / (sig[K] + 1e-20f) * scale;
+        if (heat) atomicAdd(heat + heat_off + e, 1u);
+    }
 }
 
 // a lane's part of a Q8_0 block of its two rows (34 bytes: the FP16 scale, 32 int8): the scales, and the values
@@ -10165,11 +10169,17 @@ static bool q6k_cols_fits(int type, int K, const float* x, int T) {
 static int g_q6_rdna = 0;   // (0 in unit tests / exact mode; set to 1 by maya-ik2 in fast mode unless IK2_Q6_RDNA=0)
 void q6k_rdna_set(int on) { g_q6_rdna = on; }
 
-template <int WARPS, int R>
+template <int WARPS, int R, bool HAS_CONV = false, bool HAS_ALT = false>
 __global__ void __launch_bounds__(WARPS * 32)
-mv_q6k_rdna_t1_kernel(const uint8_t* __restrict__ W, int N, int K, const float* __restrict__ x, float* __restrict__ y) {
+mv_q6k_rdna_t1_kernel(const uint8_t* __restrict__ W, int N, int K, const float* __restrict__ x, float* __restrict__ y,
+                      MvConv c0 = MvConv{}, MvConv c1 = MvConv{}, MvAlt a0 = MvAlt{}, MvAlt a1 = MvAlt{}) {
     const int row0 = (blockIdx.x * WARPS + (threadIdx.x >> 5)) * R;
     if (row0 >= N) return;
+    const float* xin = x;
+    if constexpr (HAS_ALT) {
+        if ((unsigned) (row0 - a0.r0) < (unsigned) a0.n) xin = a0.x;
+        else if ((unsigned) (row0 - a1.r0) < (unsigned) a1.n) xin = a1.x;
+    }
     const int lane = threadIdx.x & 31;
     const int blk = lane >> 4;
     const int n   = (lane >> 3) & 1;
@@ -10185,7 +10195,7 @@ mv_q6k_rdna_t1_kernel(const uint8_t* __restrict__ W, int N, int K, const float* 
     for (int bi0 = 0; bi0 < nb; bi0 += 2) {
         const int bi = bi0 + blk;
         if (bi < nb) {
-            const float* xp = x + bi * 256 + n * 128 + j4 * 4;
+            const float* xp = xin + bi * 256 + n * 128 + j4 * 4;
             const float4 x0 = __ldg((const float4*) (xp + 0));
             const float4 x1 = __ldg((const float4*) (xp + 32));
             const float4 x2 = __ldg((const float4*) (xp + 64));
@@ -10230,16 +10240,97 @@ mv_q6k_rdna_t1_kernel(const uint8_t* __restrict__ W, int N, int K, const float* 
         float v = acc[i];
 #pragma unroll
         for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-        if (lane == 0 && row0 + i < N) y[row0 + i] = v;
+        if (lane == 0 && row0 + i < N) {
+            if constexpr (HAS_CONV) {
+                if (!mv_conv_row(c0, row0 + i, v) && !mv_conv_row(c1, row0 + i, v)) y[row0 + i] = v;
+            } else {
+                y[row0 + i] = v;
+            }
+        }
     }
 }
 
-template <int WARPS, int R, int TT>
+// Vectorized RDNA3 FP16 matvec (4 warps per row = 128 threads/block for high CU occupancy on N=384 router;
+// T=1 and T=2..8 share exact FMA and fixed 4-warp reduction order -> off == on bit-for-bit).
+__global__ void __launch_bounds__(128)
+mv_f16_rdna_t1_4w_kernel(const uint16_t* __restrict__ W, int N, int K, const float* __restrict__ x,
+                         float* __restrict__ y) {
+    const int row = blockIdx.x;
+    if (row >= N) return;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const uint4* w8 = (const uint4*) (W + (size_t) row * K);
+    const float4* x4 = (const float4*) x;
+    const int n8 = K >> 3;
+    float a = 0.0f;
+    for (int i = tid; i < n8; i += 128) {
+        const uint4 w = __ldg(w8 + i);
+        const float4 xa = __ldg(x4 + i * 2);
+        const float4 xb = __ldg(x4 + i * 2 + 1);
+        const float2 f0 = u32_to_f2(w.x), f1 = u32_to_f2(w.y), f2 = u32_to_f2(w.z), f3 = u32_to_f2(w.w);
+        a = fmaf(f0.x, xa.x, a); a = fmaf(f0.y, xa.y, a);
+        a = fmaf(f1.x, xa.z, a); a = fmaf(f1.y, xa.w, a);
+        a = fmaf(f2.x, xb.x, a); a = fmaf(f2.y, xb.y, a);
+        a = fmaf(f3.x, xb.z, a); a = fmaf(f3.y, xb.w, a);
+    }
+    a = wsum(a);
+    __shared__ float ws[4];
+    if (lane == 0) ws[warp] = a;
+    __syncthreads();
+    if (tid == 0) y[row] = (ws[0] + ws[1]) + (ws[2] + ws[3]);
+}
+
+template <int TT>
+__global__ void __launch_bounds__(128)
+mv_f16_rdna_mt_4w_kernel(const uint16_t* __restrict__ W, int N, int K, const float* __restrict__ x, int x_ld, int T,
+                         float* __restrict__ y, int y_ld) {
+    const int row = blockIdx.x;
+    if (row >= N) return;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const uint4* w8 = (const uint4*) (W + (size_t) row * K);
+    const int n8 = K >> 3;
+    const int x4_ld = x_ld >> 2;
+    const float4* x4 = (const float4*) x;
+    float acc[TT];
+#pragma unroll
+    for (int t = 0; t < TT; ++t) acc[t] = 0.0f;
+    for (int i = tid; i < n8; i += 128) {
+        const uint4 w = __ldg(w8 + i);
+        const float2 f0 = u32_to_f2(w.x), f1 = u32_to_f2(w.y), f2 = u32_to_f2(w.z), f3 = u32_to_f2(w.w);
+#pragma unroll
+        for (int t = 0; t < TT; ++t) {
+            if (t >= T) break;
+            const float4 xa = __ldg(x4 + (size_t) t * x4_ld + i * 2);
+            const float4 xb = __ldg(x4 + (size_t) t * x4_ld + i * 2 + 1);
+            float a = acc[t];
+            a = fmaf(f0.x, xa.x, a); a = fmaf(f0.y, xa.y, a);
+            a = fmaf(f1.x, xa.z, a); a = fmaf(f1.y, xa.w, a);
+            a = fmaf(f2.x, xb.x, a); a = fmaf(f2.y, xb.y, a);
+            a = fmaf(f3.x, xb.z, a); a = fmaf(f3.y, xb.w, a);
+            acc[t] = a;
+        }
+    }
+    __shared__ float ws[TT][4];
+#pragma unroll
+    for (int t = 0; t < TT; ++t) {
+        if (t >= T) break;
+        const float a = wsum(acc[t]);
+        if (lane == 0) ws[t][warp] = a;
+    }
+    __syncthreads();
+    if (tid < T) y[(size_t) tid * y_ld + row] = (ws[tid][0] + ws[tid][1]) + (ws[tid][2] + ws[tid][3]);
+}
+
+template <int WARPS, int R, int TT, bool HAS_ALT = false>
 __global__ void __launch_bounds__(WARPS * 32)
 mv_q6k_rdna_mt_kernel(const uint8_t* __restrict__ W, int N, int K, const float* __restrict__ x, int x_ld, int T,
-                      float* __restrict__ y, int y_ld) {
+                      float* __restrict__ y, int y_ld, MvAlt a0 = MvAlt{}, MvAlt a1 = MvAlt{}) {
     const int row0 = (blockIdx.x * WARPS + (threadIdx.x >> 5)) * R;
     if (row0 >= N) return;
+    const float* xin = x;
+    if constexpr (HAS_ALT) {
+        if ((unsigned) (row0 - a0.r0) < (unsigned) a0.n) xin = a0.x;
+        else if ((unsigned) (row0 - a1.r0) < (unsigned) a1.n) xin = a1.x;
+    }
     const int lane = threadIdx.x & 31;
     const int blk = lane >> 4;
     const int n   = (lane >> 3) & 1;
@@ -10284,7 +10375,7 @@ mv_q6k_rdna_mt_kernel(const uint8_t* __restrict__ W, int N, int K, const float* 
 #pragma unroll
             for (int t = 0; t < TT; ++t) {
                 if (t >= T) break;
-                const float* xp = x + (size_t) t * x_ld + bi * 256 + n * 128 + j4 * 4;
+                const float* xp = xin + (size_t) t * x_ld + bi * 256 + n * 128 + j4 * 4;
                 const float4 x0 = __ldg((const float4*) (xp + 0));
                 const float4 x1 = __ldg((const float4*) (xp + 32));
                 const float4 x2 = __ldg((const float4*) (xp + 64));
@@ -10320,10 +10411,12 @@ static void q6k_cols(const uint8_t* W, int N, int K, const float* x, int x_ld, i
 #if !defined(MAYA_HIP_WAVE64)
     if (g_q6_rdna && ((uintptr_t) x & 15) == 0 && (x_ld & 3) == 0) {
         if (T == 1) {
-            if (N > 65536) {
-                MAYA_LAUNCH((unsigned) ((N + 3) / 4), 128, s, mv_q6k_rdna_t1_kernel<4, 1>)(W, N, K, x, y);
+            if (N <= 12544) {
+                MAYA_LAUNCH((unsigned) ((N + 1) / 2), 64, s, mv_q6k_rdna_t1_kernel<2, 1, false, false>)(W, N, K, x, y);
+            } else if (N > 65536) {
+                MAYA_LAUNCH((unsigned) ((N + 3) / 4), 128, s, mv_q6k_rdna_t1_kernel<4, 1, false, false>)(W, N, K, x, y);
             } else {
-                MAYA_LAUNCH((unsigned) ((N + 15) / 16), 128, s, mv_q6k_rdna_t1_kernel<4, 4>)(W, N, K, x, y);
+                MAYA_LAUNCH((unsigned) ((N + 15) / 16), 128, s, mv_q6k_rdna_t1_kernel<4, 4, false, false>)(W, N, K, x, y);
             }
             check("mv_q6k_rdna_t1");
             return;
@@ -10442,6 +10535,56 @@ void mv_q8p_conv(const int8_t* q, const uint16_t* d, int N, int K, const float* 
 void mv_q8p(const int8_t* q, const uint16_t* d, int N, int K, const float* x, float* y, cudaStream_t s) {
     mv_q8p_conv(q, d, N, K, x, y, MvConv{}, MvConv{}, s);
 }
+#ifdef MAYA_USE_HIP
+bool mv_blocks_conv(int type, const uint8_t* W, int N, int K, const float* x, float* y, const MvConv& c0,
+                    const MvConv& c1, cudaStream_t s, const MvAlt& a0, const MvAlt& a1) {
+#if !defined(MAYA_HIP_WAVE64)
+    if (N <= 0) return true;
+    const bool has_alt = a0.n > 0 || a1.n > 0;
+    if (g_q6_rdna && q6k_cols_fits(type, K, x, 1) && (((uintptr_t) x | (uintptr_t) a0.x | (uintptr_t) a1.x) & 15) == 0) {
+        if (has_alt) {
+            if (((a0.r0 | a0.n | a1.r0 | a1.n) & 3) != 0) return false;
+            if (N <= 12544) {
+                MAYA_LAUNCH((unsigned) ((N + 1) / 2), 64, s, mv_q6k_rdna_t1_kernel<2, 1, true, true>)(W, N, K, x, y, c0, c1, a0, a1);
+            } else {
+                MAYA_LAUNCH((unsigned) ((N + 15) / 16), 128, s, mv_q6k_rdna_t1_kernel<4, 4, true, true>)(W, N, K, x, y, c0, c1, a0, a1);
+            }
+            check("mv_q6k_rdna_t1_conv_alt");
+            return true;
+        }
+        if (N <= 12544) {
+            MAYA_LAUNCH((unsigned) ((N + 1) / 2), 64, s, mv_q6k_rdna_t1_kernel<2, 1, true, false>)(W, N, K, x, y, c0, c1);
+        } else if (N > 65536) {
+            MAYA_LAUNCH((unsigned) ((N + 3) / 4), 128, s, mv_q6k_rdna_t1_kernel<4, 1, true, false>)(W, N, K, x, y, c0, c1);
+        } else {
+            MAYA_LAUNCH((unsigned) ((N + 15) / 16), 128, s, mv_q6k_rdna_t1_kernel<4, 4, true, false>)(W, N, K, x, y, c0, c1);
+        }
+        check("mv_q6k_rdna_t1_conv");
+        return true;
+    }
+#endif
+    return false;
+}
+bool mv_blocks_rows_alt(int type, const uint8_t* W, int N, int K, const float* x, int x_ld, int T, float* y, int y_ld,
+                        cudaStream_t s, const MvAlt& a0, const MvAlt& a1) {
+#if !defined(MAYA_HIP_WAVE64)
+    if (N <= 0 || T <= 0) return true;
+    if (g_q6_rdna && T >= 2 && T <= 8 && q6k_cols_fits(type, K, x, T) &&
+        (((uintptr_t) x | (uintptr_t) a0.x | (uintptr_t) a1.x) & 15) == 0 && (x_ld & 3) == 0 &&
+        (((a0.r0 | a0.n | a1.r0 | a1.n) & 1) == 0)) {
+        const unsigned g = (unsigned) ((N + 7) / 8);
+        if (T <= 2) MAYA_LAUNCH(g, 128, s, mv_q6k_rdna_mt_kernel<4, 2, 2, true>)(W, N, K, x, x_ld, T, y, y_ld, a0, a1);
+        else if (T <= 4) MAYA_LAUNCH(g, 128, s, mv_q6k_rdna_mt_kernel<4, 2, 4, true>)(W, N, K, x, x_ld, T, y, y_ld, a0, a1);
+        else if (T <= 5) MAYA_LAUNCH(g, 128, s, mv_q6k_rdna_mt_kernel<4, 2, 5, true>)(W, N, K, x, x_ld, T, y, y_ld, a0, a1);
+        else if (T <= 6) MAYA_LAUNCH(g, 128, s, mv_q6k_rdna_mt_kernel<4, 2, 6, true>)(W, N, K, x, x_ld, T, y, y_ld, a0, a1);
+        else MAYA_LAUNCH(g, 128, s, mv_q6k_rdna_mt_kernel<4, 2, 8, true>)(W, N, K, x, x_ld, T, y, y_ld, a0, a1);
+        check("mv_q6k_rdna_mt_alt");
+        return true;
+    }
+#endif
+    return false;
+}
+#endif
 void decode_q8p_f16(const int8_t* q, const uint16_t* d, size_t n, uint16_t* out, cudaStream_t s) {
     if (!n) return;
     MAYA_LAUNCH(grid(n), kBlk, s, decode_q8p_f16_kernel)(q, d, n, out);
@@ -10450,6 +10593,13 @@ void decode_q8p_f16(const int8_t* q, const uint16_t* d, size_t n, uint16_t* out,
 
 void mv_f16(const uint16_t* W, int N, int K, const float* x, float* y, cudaStream_t s) {
     if (N <= 0) return;
+#if defined(MAYA_USE_HIP) && !defined(MAYA_HIP_WAVE64)
+    if (g_q6_rdna && (K & 7) == 0 && (((uintptr_t) W & 15) == 0) && (((uintptr_t) x & 15) == 0)) {
+        MAYA_LAUNCH((unsigned) N, 128, s, mv_f16_rdna_t1_4w_kernel)(W, N, K, x, y);
+        check("mv_f16_rdna_t1");
+        return;
+    }
+#endif
     MAYA_LAUNCH((unsigned) ((N + 3) / 4), 128, s, mv_f16_kernel<4>)(W, N, K, x, y);
     check("mv_f16");
 }
@@ -10469,7 +10619,7 @@ void route_gather(const int* top, const float* w, const uint8_t* const* tab, con
 void route_token(const float* logits, const float* bias, int E, int K, float scale, const uint8_t* const* tab,
                  const float* sg_t, const float* su_t, const float* sd_t, int* top, float* w, const uint8_t** blob,
                  int* tok, int* inv, float* sg, float* su, float* wt, cudaStream_t s, const float* x, int width,
-                 uint16_t* x_limbs) {
+                 uint16_t* x_limbs, uint32_t* heat, int heat_off) {
     if (E > 1024 || K > E) {   // (more experts than a block's threads: the two kernels)
         if (x_limbs) to_f16_limbs(x, (size_t) width, x_limbs, s);
         route(logits, bias, 1, E, K, scale, top, w, s);
@@ -10479,7 +10629,8 @@ void route_token(const float* logits, const float* bias, int E, int K, float sca
     const unsigned nt = (unsigned) ((E + 31) / 32 * 32);
     const unsigned blocks = 1 + (x_limbs ? (width + nt - 1) / nt : 0);
     MAYA_LAUNCH_DYN(blocks, nt, (size_t) (E + nt / 32 + K + 1) * sizeof(float), s, route_token_kernel)(
-        logits, bias, E, K, scale, tab, sg_t, su_t, sd_t, top, w, blob, tok, inv, sg, su, wt, x, width, x_limbs);
+        logits, bias, E, K, scale, tab, sg_t, su_t, sd_t, top, w, blob, tok, inv, sg, su, wt, x, width, x_limbs,
+        heat, heat_off);
     check("route_token");
 }
 
@@ -10889,6 +11040,19 @@ void rollback_block(const ConvRec* recs, int n_recs, int n, cudaStream_t s) {
 void mv_f16_rows(const uint16_t* W, int N, int K, const float* x, int x_ld, int T, float* y, int y_ld,
                  cudaStream_t s) {
     if (N <= 0 || T <= 0) return;
+#if defined(MAYA_USE_HIP) && !defined(MAYA_HIP_WAVE64)
+    if (g_q6_rdna && T <= 8 && (K & 7) == 0 && (((uintptr_t) W & 15) == 0) && (((uintptr_t) x & 15) == 0) &&
+        (x_ld & 3) == 0) {
+        if (T == 1) MAYA_LAUNCH((unsigned) N, 128, s, mv_f16_rdna_t1_4w_kernel)(W, N, K, x, y);
+        else if (T <= 2) MAYA_LAUNCH((unsigned) N, 128, s, mv_f16_rdna_mt_4w_kernel<2>)(W, N, K, x, x_ld, T, y, y_ld);
+        else if (T <= 4) MAYA_LAUNCH((unsigned) N, 128, s, mv_f16_rdna_mt_4w_kernel<4>)(W, N, K, x, x_ld, T, y, y_ld);
+        else if (T <= 5) MAYA_LAUNCH((unsigned) N, 128, s, mv_f16_rdna_mt_4w_kernel<5>)(W, N, K, x, x_ld, T, y, y_ld);
+        else if (T <= 6) MAYA_LAUNCH((unsigned) N, 128, s, mv_f16_rdna_mt_4w_kernel<6>)(W, N, K, x, x_ld, T, y, y_ld);
+        else MAYA_LAUNCH((unsigned) N, 128, s, mv_f16_rdna_mt_4w_kernel<8>)(W, N, K, x, x_ld, T, y, y_ld);
+        check("mv_f16_rdna_mt");
+        return;
+    }
+#endif
     MAYA_LAUNCH(dim3((unsigned) ((N + 3) / 4), (unsigned) T), 128, s, mv_f16_rows_kernel<4>)(W, N, K, x, x_ld, y, y_ld);
     check("mv_f16_rows");
 }
@@ -10964,7 +11128,7 @@ void attn_res_jobs_block(const ResStates& states, int n, const float* q, int nq,
 }
 
 void route_rows(const float* logits, const float* bias, int T, int E, int K, float scale, int* top, float* w,
-                cudaStream_t s) {
+                cudaStream_t s, uint32_t* heat, int heat_off) {
     if (T <= 0) return;
     if (E > 1024 || K > E || K > kRouteMax) {
         route(logits, bias, T, E, K, scale, top, w, s);
@@ -10972,7 +11136,7 @@ void route_rows(const float* logits, const float* bias, int T, int E, int K, flo
     }
     const unsigned nt = (unsigned) ((E + 31) / 32 * 32);
     MAYA_LAUNCH_DYN((unsigned) T, nt, (size_t) (E + nt / 32 + K + 1) * sizeof(float), s, route_rows_kernel)(logits, bias, E, K,
-                                                                                               scale, top, w);
+                                                                                               scale, top, w, heat, heat_off);
     check("route_rows");
 }
 void experts_block_gu_q8(const uint8_t* const* blob, const int* n, const int* tok, const int* row, int G, int T,
