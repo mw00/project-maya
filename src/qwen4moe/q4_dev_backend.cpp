@@ -3532,6 +3532,20 @@ class dev_backend final : public q4::backend {
             } catch (...) {
             }
         }
+        for (size_t d = 0; d < lanes_.size(); ++d) {
+            q4_fwd_lane & l = lanes_[d];
+            for (void * p : {(void *) l.sel_pin, (void *) l.cur_pin, (void *) l.rows_pin}) {
+                if (p != nullptr) {
+                    try {
+                        ops_->release((int) d, p, q4_mem::host_pinned);
+                    } catch (...) {
+                    }
+                }
+            }
+            l.sel_pin  = nullptr;
+            l.cur_pin  = nullptr;
+            l.rows_pin = nullptr;
+        }
         plan_             = q4w_plan();
         draft_buf_        = nullptr;
         mtp_pool_save_    = nullptr;
@@ -4453,12 +4467,39 @@ class dev_backend final : public q4::backend {
             }
         }
         lanes_.assign((size_t) n_dev_, q4_fwd_lane());
+        const int64_t lane_k0 = m_.hp().n_expert_used.empty()
+                                    ? 1
+                                    : (int64_t) *std::max_element(m_.hp().n_expert_used.begin(),
+                                                                  m_.hp().n_expert_used.end());
+        const int64_t lane_E  = (int64_t) m_.hp().n_embd;
         for (int d = 0; d < n_dev_; ++d) {
             q4_fwd_lane & l = lanes_[(size_t) d];
             l.pool          = lane_pool_.get();
             l.signs         = &lane_signs_;
             l.t_max         = 8;  // the per-slot steps (decode, a verify window); a prompt chunk groups its slots by
                                   // expert on the device and reads each expert once
+            if (parts_[(size_t) d].di.backend == "sycl") {
+                try {
+                    l.sel_pin = static_cast<int32_t *>(
+                        ops_->alloc(d, (size_t) (8 * lane_k0) * sizeof(int32_t), q4_mem::host_pinned));
+                    l.cur_pin = static_cast<float *>(
+                        ops_->alloc(d, (size_t) (8 * lane_E) * sizeof(float), q4_mem::host_pinned));
+                    l.rows_pin = static_cast<float *>(
+                        ops_->alloc(d, (size_t) (8 * lane_k0 * lane_E) * sizeof(float), q4_mem::host_pinned));
+                } catch (...) {
+                    for (void * p : {(void *) l.sel_pin, (void *) l.cur_pin, (void *) l.rows_pin}) {
+                        if (p != nullptr) {
+                            try {
+                                ops_->release(d, p, q4_mem::host_pinned);
+                            } catch (...) {
+                            }
+                        }
+                    }
+                    l.sel_pin  = nullptr;
+                    l.cur_pin  = nullptr;
+                    l.rows_pin = nullptr;
+                }
+            }
             parts_[(size_t) d].f.lane = &l;
         }
         auto th = [&] { return std::to_string(lane_pool_->size()) + " threads"; };

@@ -813,7 +813,7 @@ void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, in
                     vram_ring_bytes_ = need_bytes;
                     ring_in_vram_    = true;
                     ring_dev_        = 0;
-                    const uint64_t want_dma = std::max<uint64_t>(sb, std::min<uint64_t>(64ull << 20, need_bytes));
+                    const uint64_t want_dma = std::max<uint64_t>(sb, std::min<uint64_t>(256ull << 20, need_bytes));
                     dma_buf_         = static_cast<uint8_t *>(pin(want_dma));
                     dma_bytes_       = want_dma;
                     ring_slots_      = n_slots;

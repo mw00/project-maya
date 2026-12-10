@@ -992,8 +992,19 @@ struct runner {
             return 0;
         }
         const auto t0 = std::chrono::steady_clock::now();
-        ln->sel.resize((size_t) (T * k0));
-        f.ops->copy(f.L, ln->sel.data(), f.dev_i32, (size_t) (T * k0) * sizeof(int32_t));
+        const bool use_pin = (ln->sel_pin != nullptr && ln->cur_pin != nullptr);
+        int32_t *  sel_p   = nullptr;
+        if (use_pin) {
+            // Queue both small D2H copies (router picks + pre-computed FFN input) together: ONE device sync per layer.
+            f.ops->copy(f.L, ln->sel_pin, f.dev_i32, (size_t) (T * k0) * sizeof(int32_t));
+            f.ops->copy(f.L, ln->cur_pin, B(B_CUR), (size_t) (T * d.E) * sizeof(float));
+            f.ops->sync(f.L);
+            sel_p = ln->sel_pin;
+        } else {
+            ln->sel.resize((size_t) (T * k0));
+            f.ops->copy(f.L, ln->sel.data(), f.dev_i32, (size_t) (T * k0) * sizeof(int32_t));
+            sel_p = ln->sel.data();
+        }
         ln->slots.clear();
         ln->at.clear();
         auto host_signs = [&](q4_fitq_slice_desc & sd) {
@@ -1006,7 +1017,7 @@ struct runner {
         };
         for (int64_t t = 0; t < T; ++t) {
             for (int64_t j = 0; j < k_il; ++j) {
-                const int32_t x = ln->sel[(size_t) (t * k0 + j)];
+                const int32_t x = sel_p[(size_t) (t * k0 + j)];
                 if (x < 0 || x >= e.n_expert || f.tiers->tier(il, x) != q4w_tier::ram) {
                     continue;
                 }
@@ -1029,12 +1040,20 @@ struct runner {
             ln->s_read += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             return 0;
         }
-        ln->cur.resize((size_t) (T * d.E));
-        ln->rows.resize((size_t) (T * k0 * d.E));
-        f.ops->copy(f.L, ln->cur.data(), B(B_CUR), (size_t) (T * d.E) * sizeof(float));
+        float * cur_p  = ln->cur_pin;
+        float * rows_p = ln->rows_pin;
+        if (!use_pin) {
+            ln->cur.resize((size_t) (T * d.E));
+            f.ops->copy(f.L, ln->cur.data(), B(B_CUR), (size_t) (T * d.E) * sizeof(float));
+            cur_p = ln->cur.data();
+        }
+        if (rows_p == nullptr) {
+            ln->rows.resize((size_t) (T * k0 * d.E));
+            rows_p = ln->rows.data();
+        }
         for (size_t i = 0; i < ln->slots.size(); ++i) {
-            ln->slots[i].x = ln->cur.data() + (size_t) (ln->at[i] / k0) * (size_t) d.E;
-            ln->slots[i].d = ln->rows.data() + (size_t) ln->at[i] * (size_t) d.E;
+            ln->slots[i].x = cur_p + (size_t) (ln->at[i] / k0) * (size_t) d.E;
+            ln->slots[i].d = rows_p + (size_t) ln->at[i] * (size_t) d.E;
         }
         e.gate_up.experts = static_cast<const uint8_t * const *>(gt);
         e.down.experts    = static_cast<const uint8_t * const *>(dt);
@@ -1049,7 +1068,8 @@ struct runner {
         const auto t0 = std::chrono::steady_clock::now();
         q4_lane_fitq_slots(ln->slots.data(), (int32_t) ln->slots.size(), ln->pool);
         const auto t1 = std::chrono::steady_clock::now();
-        f.ops->copy(f.L, B(B_DOWN), ln->rows.data(), (size_t) (T * k0 * d.E) * sizeof(float));
+        const float * const rows_p = ln->rows_pin != nullptr ? ln->rows_pin : ln->rows.data();
+        f.ops->copy(f.L, B(B_DOWN), rows_p, (size_t) (T * k0 * d.E) * sizeof(float));
         ln->n_slots += ln->slots.size();
         ln->n_layers += 1;
         ln->s_cpu += std::chrono::duration<double>(t1 - t0).count();

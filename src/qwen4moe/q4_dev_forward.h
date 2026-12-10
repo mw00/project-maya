@@ -158,6 +158,9 @@ struct q4_fwd_lane {
     // a layer's scratch: the selection [T][k0], the input rows [T][n_embd], the down rows [T * k0][n_embd]
     std::vector<int32_t>           sel;
     std::vector<float>             cur, rows;
+    int32_t *                      sel_pin  = nullptr;  // optional pinned USM buffers (SYCL: 1-sync D2H + async H2D)
+    float *                        cur_pin  = nullptr;
+    float *                        rows_pin = nullptr;
     std::vector<q4_lane_fitq_slot> slots;
     std::vector<int64_t>           at;           // per slot: its row t * k0 + j
     // since the backend was made: slots computed on the host, MoE layers that had some, and the seconds spent
