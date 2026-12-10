@@ -215,6 +215,8 @@ struct q4_fwd {
     uint8_t *       state = nullptr;      // [n_slots] state blocks of sl->slot_bytes
     uint8_t *       win = nullptr;        // verify-window snapshots [win_cap - 1] blocks of sl->slot_bytes
     uint8_t *       pages = nullptr;
+    uint8_t *       ram_pages = nullptr;  // hybrid KV: pinned/mapped RAM pool for page p >= vram_pages
+    int32_t         vram_pages = 0;       // pages [0 .. vram_pages-1] in `pages`, [vram_pages..] in `ram_pages`
     const int32_t * page_tab = nullptr;   // [n_slots][max_pages]
     int32_t *       dev_i32 = nullptr;    // [q4_dev_forward_ints]: the chosen experts [T_cap][k0], the picked
                                           // pools [T_cap][n_top_max], their counts [T_cap]

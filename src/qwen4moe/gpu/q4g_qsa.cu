@@ -10,7 +10,9 @@
 //   q4g_qsa_select_pf(s, a, max_pools, ...) Ampere sm_80+ Tensor-Core score + fast 256-thread top-k
 //   q4g_qsa_check()                        at context creation (rule R4)
 
+#include "q4g_p4.h"
 #include "q4k_qsa.h"
+#include "q4k_qsa_p4.h"
 #include "q4k_sm75_tc_check.h"
 
 #include <atomic>
@@ -122,6 +124,9 @@ bool q4g_qsa_tc_supported(const q4a_qsa_sel & a, bool kernels2) {
     if (a.kv.kv_type != q4a_kv_q8_0 && a.kv.kv_type != q4a_kv_f16) {
         return false;
     }
+    if (q4g_p4_compiled() && q4g_p4_cur_dev() && a.idim == 128) {
+        return true;
+    }
     static q4g_cuda_cap_cache c_q8;
     static q4g_cuda_cap_cache c_f16;
     const bool                k_q8 = a.kv.kv_type == q4a_kv_q8_0;
@@ -227,6 +232,23 @@ void q4g_qsa_select_pf(q4g_stream_t s, const q4a_qsa_sel & a0, int max_pools, fl
     const int      ta_raw = score_buf != nullptr && ta_buf >= q4a_attn_ta ? ta_buf : q4a_attn_ta;
     const int      ta     = ta_raw & ~(Q4_QSA_TC_BM - 1);
     float * const  sb     = score_buf != nullptr && ta_buf >= q4a_attn_ta ? score_buf : a0.score;
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    if (q4g_p4_compiled() && q4g_p4_cur_dev() && a0.idim == 128) {
+        const unsigned gx_p4 = (unsigned) (q4a_kpool_pad(max_pools) / q4k_qsa_p4_bn);
+        for (int t0 = 0; t0 < a0.seq.T_cap; t0 += ta) {
+            q4a_qsa_sel a = a0;
+            const int   n = a0.seq.T_cap - t0 < ta ? a0.seq.T_cap - t0 : ta;
+            a.t0          = t0;
+            a.score       = sb;
+            const unsigned gy_p4 = (unsigned) ((n + q4k_qsa_p4_bm - 1) / q4k_qsa_p4_bm);
+            (void) q4g_p4_qsa_score(s, a, gx_p4, gy_p4);
+            Q4_LAUNCH(q4k_qsa_topk_fast_entry<q4g_qsa_topk_fast_nt>, dim3((unsigned) n, 1u, 1u),
+                      dim3((unsigned) q4g_qsa_topk_fast_nt), q4k_qsa_topk_fast_lds(), s, a);
+            Q4G_CHECK(Q4G(GetLastError)());
+        }
+        return;
+    }
+#endif
     for (int t0 = 0; t0 < a0.seq.T_cap; t0 += ta) {
         q4a_qsa_sel a = a0;
         const int   n = a0.seq.T_cap - t0 < ta ? a0.seq.T_cap - t0 : ta;

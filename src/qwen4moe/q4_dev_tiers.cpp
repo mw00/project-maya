@@ -15,6 +15,9 @@
 #include <numeric>
 #include <sstream>
 #include <thread>
+#if defined(__linux__)
+#    include <sys/mman.h>
+#endif
 
 namespace {
 
@@ -57,7 +60,25 @@ struct copy_job {
     uint64_t        n;
 };
 
-void run_copies(const std::vector<copy_job> & jobs, int threads) {
+void drop_src_cache(const uint8_t * src, uint64_t n) {
+#if defined(__linux__)
+    // Release clean file-backed mmap pages of experts copied into pinned RAM so Linux does not hold two copies
+    // of 10+ GiB of weights simultaneously and push host services into swap.
+    const uintptr_t p0 = ((uintptr_t) src + 4095u) & ~(uintptr_t) 4095u;
+    const uintptr_t p1 = ((uintptr_t) src + (uintptr_t) n) & ~(uintptr_t) 4095u;
+    if (p1 > p0) {
+        (void) ::madvise(reinterpret_cast<void *>(p0), (size_t) (p1 - p0), MADV_DONTNEED);
+#    ifdef MADV_PAGEOUT
+        (void) ::madvise(reinterpret_cast<void *>(p0), (size_t) (p1 - p0), MADV_PAGEOUT);
+#    endif
+    }
+#else
+    (void) src;
+    (void) n;
+#endif
+}
+
+void run_copies(const std::vector<copy_job> & jobs, int threads, bool drop_mmap) {
     uint64_t total = 0;
     for (const copy_job & j : jobs) {
         total += j.n;
@@ -66,14 +87,20 @@ void run_copies(const std::vector<copy_job> & jobs, int threads) {
     if (nt <= 1 || jobs.size() < 2) {
         for (const copy_job & j : jobs) {
             std::memcpy(j.dst, j.src, (size_t) j.n);
+            if (drop_mmap) {
+                drop_src_cache(j.src, j.n);
+            }
         }
         return;
     }
     std::vector<std::thread> th;
     for (int t = 0; t < nt; ++t) {
-        th.emplace_back([&jobs, t, nt]() {
+        th.emplace_back([&jobs, t, nt, drop_mmap]() {
             for (size_t i = (size_t) t; i < jobs.size(); i += (size_t) nt) {
                 std::memcpy(jobs[i].dst, jobs[i].src, (size_t) jobs[i].n);
+                if (drop_mmap) {
+                    drop_src_cache(jobs[i].src, jobs[i].n);
+                }
             }
         });
     }
@@ -147,6 +174,9 @@ q4_mem_knobs q4_mem_knobs_env() {
     k.experts_vram_pct = env_int("MAYA_Q4_GPU_EXPERTS_VRAM", 0, 100, -1);
     k.experts_ram_pct  = env_int("MAYA_Q4_GPU_EXPERTS_RAM", 0, 100, -1);
     k.kv_ram           = env_int("MAYA_Q4_GPU_KV_RAM", 0, 1, -1);
+    k.kv_vram_ctx      = env_int("MAYA_Q4_GPU_KV_VRAM_CTX", 0, 1048576, -1);
+    k.mtp_vram         = env_int("MAYA_Q4_GPU_MTP_VRAM", 0, 1, -1);
+    k.drop_mmap        = env_int("MAYA_Q4_GPU_DROP_MMAP", 0, 1, -1);
     k.expert_tables    = env_int("MAYA_Q4_GPU_EXPERT_TABLES", 0, 1, 0) == 1;
     if (const char * p = std::getenv("MAYA_Q4_EXPERT_PROFILE")) {
         k.profile = p;
@@ -269,6 +299,9 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
     };
 
     // pass 1: every expert in VRAM; what the weights take besides the routed experts, and the experts as slots
+    const bool is_pascal = (di.backend == "cuda" && di.cc >= 60 && di.cc < 70);
+    wo.pin_mtp_vram      = (k.mtp_vram >= 0) ? (k.mtp_vram == 1) : is_pascal;
+    wo.drop_mmap         = (k.drop_mmap >= 0) ? (k.drop_mmap == 1) : is_pascal;
     wo.budget.clear();
     wo.ram_experts = UINT64_MAX;
     wo.hot.clear();
@@ -296,23 +329,46 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
     const uint64_t w_fixed = sub0(total, whole) + tabs;  // (`whole`: the expert tensors' part of `total`)
     const uint64_t w_all   = total;
 
-    // the KV pages: in VRAM below a 64K context; from 64K up in RAM when they must, or when the plan says the experts
-    // they would bring back cost more than the pages do (q4_kv_to_ram); MAYA_Q4_GPU_KV_RAM=1 moves them always
+    // the KV pages: MAYA_Q4_GPU_KV_VRAM_CTX=<N> keeps N positions' pages in VRAM and streams the rest from pinned RAM;
+    // otherwise all pages in VRAM below 64K, or in RAM from 64K up when VRAM is short / MAYA_Q4_GPU_KV_RAM=1.
     const uint64_t room_kv = sub0(s.usable, need.fixed + need.kv);
     const uint32_t k_used  = m.hp().n_expert_used.empty() ? 1u : (uint32_t) m.hp().n_expert_used[0];
-    if (k.kv_ram >= 0) {
-        s.kv_ram = k.kv_ram == 1 && need.kv > 0;
+    uint64_t       kv_vram_bytes = need.kv;
+    uint64_t       kv_ram_bytes  = 0;
+    if (di.backend == "cuda" && di.cc >= 60 && di.cc < 70 && k.kv_vram_ctx >= 0 && need.kv > 0 &&
+        need.kv_total_pages > 0 && need.kv_page_bytes > 0) {
+        const int32_t want_pg = k.kv_vram_ctx == 0
+                                    ? 0
+                                    : (int32_t) std::min<int64_t>(
+                                          need.kv_total_pages,
+                                          ((int64_t) k.kv_vram_ctx + need.kv_page_cells - 1) / need.kv_page_cells);
+        s.kv_vram_pages = want_pg;
+        s.kv_ram_pages  = need.kv_total_pages - want_pg;
+        s.kv_ram        = (s.kv_vram_pages == 0 && s.kv_ram_pages > 0);
+        kv_vram_bytes   = (uint64_t) s.kv_vram_pages * need.kv_page_bytes;
+        kv_ram_bytes    = (uint64_t) s.kv_ram_pages * need.kv_page_bytes;
+        s.kraw_ram      = (s.kv_ram_pages > 0 && need.kraw > 0);
     } else {
-        s.kv_ram = need.n_ctx >= 65536 && need.kv > 0 && room_kv < w_all &&
-                   need.kv <= pin_left(need.fixed + std::min(sub0(s.usable, need.fixed), w_all)) / 2 &&
-                   q4_kv_to_ram(need.kv, w_all - room_kv, s.usable < need.fixed + need.kv + w_fixed, need.n_seq, k_used,
-                                m.hp().n_expert, need.t_cap, need.chunk_reads);
+        if (k.kv_ram >= 0) {
+            s.kv_ram = k.kv_ram == 1 && need.kv > 0;
+        } else {
+            s.kv_ram = need.n_ctx >= 65536 && need.kv > 0 && room_kv < w_all &&
+                       need.kv <= pin_left(need.fixed + std::min(sub0(s.usable, need.fixed), w_all)) / 2 &&
+                       q4_kv_to_ram(need.kv, w_all - room_kv, s.usable < need.fixed + need.kv + w_fixed, need.n_seq,
+                                    k_used, m.hp().n_expert, need.t_cap, need.chunk_reads);
+        }
+        s.kv_vram_pages = s.kv_ram ? 0 : need.kv_total_pages;
+        s.kv_ram_pages  = s.kv_ram ? need.kv_total_pages : 0;
+        kv_vram_bytes   = s.kv_ram ? 0 : need.kv;
+        kv_ram_bytes    = s.kv_ram ? need.kv : 0;
+        s.kraw_ram      = false;
     }
-    const uint64_t dev_other = need.fixed + (s.kv_ram ? 0 : need.kv);
+    const uint64_t pin_kv_bytes = kv_ram_bytes + (s.kraw_ram ? need.kraw : 0);
+    const uint64_t dev_other    = sub0(need.fixed, s.kraw_ram ? need.kraw : 0) + kv_vram_bytes;
     if (s.usable < dev_other + w_fixed) {
         if (!di.integrated) {
             throw error("GPU backend: the device has " + mib(s.usable) + " for this backend; the state, scratch" +
-                        std::string(s.kv_ram ? "" : " and KV pages") + " need " + mib(dev_other) +
+                        std::string(kv_vram_bytes == 0 ? "" : " and KV pages") + " need " + mib(dev_other) +
                         " and the weights besides the routed experts " + mib(w_fixed) +
                         " (a shorter context, fewer parallel sequences or the q8 KV cache need less)");
         }
@@ -332,7 +388,13 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
                       (di.integrated ? " (integrated: min(GPU free - reserve, MemAvailable - max(8 GiB, 8 % of RAM)))"
                                      : " (free less the reserve)") +
                       (k.vram_cap > 0 ? ", capped by MAYA_Q4_GPU_VRAM_MIB" : ""));
-    if (s.kv_ram) {
+    if (s.kv_vram_pages > 0 && s.kv_ram_pages > 0) {
+        s.notes.push_back("KV pages hybrid: " + std::to_string(s.kv_vram_pages) + " in VRAM (" + mib(kv_vram_bytes) +
+                          ", " + std::to_string((int64_t) s.kv_vram_pages * need.kv_page_cells) + " positions) + " +
+                          std::to_string(s.kv_ram_pages) + " in RAM (" + mib(kv_ram_bytes) +
+                          ", pinned, streamed by GPU)" +
+                          (s.kraw_ram ? "; QSA raw keys in RAM (" + mib(need.kraw) + ")" : ""));
+    } else if (s.kv_ram) {
         s.notes.push_back("KV pages in RAM: " + mib(need.kv) + " (pinned, read in place by the GPU)");
     }
     if (budget >= w_all && k.experts_vram_pct < 0) {  // every expert in VRAM
@@ -358,7 +420,7 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
     if (k.experts_ram_pct >= 0) {
         want = std::min(want, o / 100 * (uint64_t) k.experts_ram_pct + (o % 100) * k.experts_ram_pct / 100);
     }
-    uint64_t ram = sub0(s.pin_budget, s.kv_ram ? need.kv : 0);
+    uint64_t ram = sub0(s.pin_budget, pin_kv_bytes);
     ram          = sub0(ram, ram / 16);  // the rest of the process's pinned memory
     if (std::min(ram, want) < o) {
         s.ring = ring_bound(m.hp(), q, need.t_cap);
@@ -385,6 +447,9 @@ q4_mem_split_multi q4_mem_plan_multi(const q4::model & m, q4w_options wo, const 
     s.usable.resize((size_t) n_dev, 0);
     s.budget.assign((size_t) n_dev, UINT64_MAX);
     s.kv_ram.assign((size_t) n_dev, false);
+    s.kv_vram_pages.assign((size_t) n_dev, 0);
+    s.kv_ram_pages.assign((size_t) n_dev, 0);
+    s.kraw_ram.assign((size_t) n_dev, false);
     s.pin_budget = q4::os::pin_budget_for(mi).bytes;
     bool any_integrated = false;
     for (int d = 0; d < n_dev; ++d) {
@@ -442,6 +507,11 @@ q4_mem_split_multi q4_mem_plan_multi(const q4::model & m, q4w_options wo, const 
         }
         if (s.kv_ram[(size_t) d]) {
             pin_kv_used += nd.kv;
+            s.kv_vram_pages[(size_t) d] = 0;
+            s.kv_ram_pages[(size_t) d]  = nd.kv_total_pages;
+        } else {
+            s.kv_vram_pages[(size_t) d] = nd.kv_total_pages;
+            s.kv_ram_pages[(size_t) d]  = 0;
         }
         const uint64_t dev_other = nd.fixed + (s.kv_ram[(size_t) d] ? 0 : nd.kv);
         if (s.usable[(size_t) d] < dev_other + w_fixed[(size_t) d]) {
@@ -724,7 +794,7 @@ void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, in
     for (const auto & c : chunks) {
         ram_bytes_ += c.second;
     }
-    run_copies(jobs, threads_);
+    run_copies(jobs, threads_, plan_.drop_mmap);
     for (size_t x = 0; x < n_all; ++x) {
         ++n_[(int) tier_[x]];
     }
@@ -1266,13 +1336,15 @@ int q4_expert_tiers::rebalance(const q4_launch & l, int il, const int32_t * sel,
         if (skip) {
             continue;
         }
-        // the coldest VRAM-held expert of the same sizes: this layer first, then the other layers of the device
-        int     best_l = -1;
-        int64_t best_e = -1;
-        float   best_h = 0.0f;
+        // the coldest VRAM-held expert of the same sizes: this layer first, then the other layers of the device.
+        // Never evict pinned MTP layer experts (il >= plan_.n_layer) when plan_.pin_mtp_vram is active.
+        const bool pin_mtp = plan_.pin_mtp_vram && (plan_.n_planned > plan_.n_layer);
+        int        best_l  = -1;
+        int64_t    best_e  = -1;
+        float      best_h  = 0.0f;
         for (uint32_t off = 0; off < n_planned_; ++off) {
             const int ib = (int) (((uint32_t) il + off) % n_planned_);
-            if (layer_tabs_[(size_t) ib].empty()) {
+            if (layer_tabs_[(size_t) ib].empty() || (pin_mtp && (uint32_t) ib >= plan_.n_layer)) {
                 continue;
             }
             const size_t y0 = (size_t) ib * n_expert_;
@@ -1468,7 +1540,7 @@ void q4_expert_tiers::prepare(const q4_launch & l, int il, const int32_t * sel, 
         slot_used_[(size_t) best]  = calls_;
         where_[x0 + (size_t) e]    = best;
     }
-    run_copies(jobs, threads_);
+    run_copies(jobs, threads_, plan_.drop_mmap);
     for (size_t ti = 0; ti < tabs_.size(); ++ti) {
         if (dirty[ti]) {
             write_table(q4_launch{tabs_[ti].dev, q4_queue_compute}, tabs_[ti]);

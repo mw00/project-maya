@@ -449,6 +449,9 @@ class dev_backend final : public q4::backend {
         win_cap_ = opt.verify_window;
         if (const char * e = std::getenv("MAYA_Q4_GPU_WINDOW")) {
             win_cap_ = std::atoi(e);
+        } else if (n_dev_ == 1 && dis[0].backend == "cuda" && dis[0].cc >= 60 && dis[0].cc < 70 &&
+                   dis[0].mem_total <= (9ull << 30) && win_cap_ > 4) {
+            win_cap_ = 4;  // 8 GB Pascal: saves ~260 MiB of verify snapshots for +130 VRAM experts
         }
         win_cap_ = std::min<int32_t>(win_cap_, std::min<int32_t>(16, Tc_));
         if (win_cap_ < 2) {
@@ -699,9 +702,10 @@ class dev_backend final : public q4::backend {
         info_.mtp                = mtp_;
         info_.verify_window      = win_cap_;
         info_.fast_greedy_argmax =
-            (((n_dev_ > 1 || di0.caps.sched_units() >= 32) && di0.backend == "hip" && !opt.repeatable &&
-              argmax_scratch_ != nullptr) ||
-             (n_dev_ == 1 && bp4_ctrl_ != nullptr) || split_head_);
+            ((((n_dev_ > 1 || di0.caps.sched_units() >= 32) && di0.backend == "hip") ||
+              (di0.backend == "cuda" && di0.cc >= 60 && di0.cc < 70)) &&
+             !opt.repeatable && argmax_scratch_ != nullptr) ||
+            (n_dev_ == 1 && bp4_ctrl_ != nullptr) || split_head_;
         if (mtp_ && n_dev_ == 1) {
             info_.description += ", MTP block";
         }
@@ -900,10 +904,9 @@ class dev_backend final : public q4::backend {
         const uint64_t rb   = kraw_row_bytes();
         const size_t  cp    = sizeof(int32_t) * 3u * (size_t) info_.n_ctx;
         for (dev_part & pt : parts_) {
-            if (pt.f.pages != nullptr) {
+            if (pt.f.pages != nullptr || pt.f.ram_pages != nullptr) {
                 for (const auto & pr : pairs) {
-                    ops_->copy(pt.L, pt.f.pages + (uint64_t) pr.second * pt.kl.page_bytes,
-                               pt.f.pages + (uint64_t) pr.first * pt.kl.page_bytes, (size_t) pt.kl.page_bytes);
+                    ops_->copy(pt.L, page_addr(pt, pr.second), page_addr(pt, pr.first), (size_t) pt.kl.page_bytes);
                 }
             }
             ops_->copy(pt.L, slot_ptr(pt, dst), slot_ptr(pt, src), (size_t) pt.sl.slot_bytes);
@@ -1924,9 +1927,12 @@ class dev_backend final : public q4::backend {
 
     // The prompt workspace of a device (q4_dev_tc_budget), when this start can run a prompt-sized tensor-core step on
     // it: a CUDA or HIP device, a chunk above 8 inputs, the batched prompt path on, not exact mode.
-    q4_tc_budget tc_need(bool is_head, bool has_mtp, const std::string & backend) const {
-        if ((backend != "cuda" && backend != "hip") || Tc_ <= 8 || opt_.repeatable || prefill_ == 0) {
+    q4_tc_budget tc_need(bool is_head, bool has_mtp, const q4_dev_info & di) const {
+        if ((di.backend != "cuda" && di.backend != "hip") || Tc_ <= 8 || opt_.repeatable || prefill_ == 0) {
             return {};
+        }
+        if (di.backend == "cuda" && di.cc > 0 && di.cc < 70) {
+            return {};  // Pascal has no tensor cores; reserve_tc allocates nothing
         }
         if (const char * e = std::getenv("MAYA_Q4_GPU_GEMMTC")) {
             if (std::atoi(e) == 0) {
@@ -1965,7 +1971,7 @@ class dev_backend final : public q4::backend {
         if (m_.file().is_fitq()) {
             fixed += 4 * fitq_scratch_floats(hp, Tc_, (int64_t) k0, &parts_[(size_t) d].di.caps) + 256;
         }
-        fixed += tc_need(is_head, has_mtp, parts_[(size_t) d].di.backend).bytes();
+        fixed += tc_need(is_head, has_mtp, parts_[(size_t) d].di).bytes();
         fixed += (64ull << 20);
         return fixed;
     }
@@ -1975,9 +1981,13 @@ class dev_backend final : public q4::backend {
         const uint64_t      T  = (uint64_t) Tc_;
         const uint64_t      k0 = hp.n_expert_used.empty() ? 1 : hp.n_expert_used[0];
         q4_mem_need         n;
-        n.n_ctx = opt_.n_ctx;
-        n.kv    = kv_bytes;
-        n.t_cap = Tc_;
+        n.n_ctx          = opt_.n_ctx;
+        n.kv             = kv_bytes;
+        n.kv_page_bytes  = pt.has_attn ? pt.kl.page_bytes : 0;
+        n.kv_page_cells  = pt.kl.page_cells > 0 ? pt.kl.page_cells : 256;
+        n.kv_total_pages = pt.has_attn ? (int32_t) ((int64_t) n_s_ * max_pg_) : 0;
+        n.kraw           = pt.kraw_need;
+        n.t_cap          = Tc_;
         n.n_seq = std::max<int32_t>(1, n_s_);
         n.chunk_reads = prefill_ != 0 && !opt_.repeatable && q4_dev_forward_tables_batched(m_);
         const uint64_t win_bytes = win_cap_ >= 2 ? pt.sl.slot_bytes * (uint64_t) (win_cap_ - 1) : 0;
@@ -2004,7 +2014,7 @@ class dev_backend final : public q4::backend {
         if (m_.file().is_fitq()) {
             n.fixed += 4 * fitq_scratch_floats(hp, Tc_, (int64_t) k0, &pt.di.caps) + 256;
         }
-        n.fixed += tc_need(pt.has_head, pt.has_mtp, pt.di.backend).bytes();
+        n.fixed += tc_need(pt.has_head, pt.has_mtp, pt.di).bytes();
         n.fixed += (64ull << 20);
         return n;
     }
@@ -2018,12 +2028,18 @@ class dev_backend final : public q4::backend {
         return q4::row_bytes(kv_type_, (int64_t) m_.hp().indexer_head_size);
     }
 
+    uint8_t * page_addr(const dev_part & pt, int32_t pg) const {
+        return (pt.f.ram_pages != nullptr && pg >= pt.f.vram_pages)
+                   ? pt.f.ram_pages + (uint64_t) (pg - pt.f.vram_pages) * pt.kl.page_bytes
+                   : pt.f.pages + (uint64_t) pg * pt.kl.page_bytes;
+    }
+
     uint8_t * page_ptr(const dev_part & pt, int32_t slot, int64_t cell) const {
         const int32_t pg = pages_->page(slot, cell);
         if (pg < 0) {
             throw error("GPU backend: a cell of the sequence has no KV page");
         }
-        return pt.f.pages + (uint64_t) pg * pt.kl.page_bytes;
+        return page_addr(pt, pg);
     }
 
     void put_geometry(st_writer & w) const {
@@ -2842,21 +2858,30 @@ class dev_backend final : public q4::backend {
         wo.expert_tables_partial = swap_on_;
 
         std::vector<bool>        kv_ram((size_t) n_dev_, false);
+        std::vector<int32_t>     kv_vram_pages((size_t) n_dev_, 0);
+        std::vector<int32_t>     kv_ram_pages((size_t) n_dev_, 0);
+        std::vector<bool>        kraw_ram((size_t) n_dev_, false);
         std::vector<uint32_t>    hot;
         std::vector<std::string> notes;
         if (n_dev_ == 1) {
             wo.layer_counts.clear();
             const q4_mem_split ms =
                 q4_mem_plan(m_, wo, dis[0], opt_.vram_reserve + extra, opt_.ram_experts, needs[0], knobs, plan_);
-            kv_ram[0] = ms.kv_ram;
-            hot       = ms.hot;
-            notes     = ms.notes;
+            kv_ram[0]        = ms.kv_ram;
+            kv_vram_pages[0] = ms.kv_vram_pages;
+            kv_ram_pages[0]  = ms.kv_ram_pages;
+            kraw_ram[0]      = ms.kraw_ram;
+            hot              = ms.hot;
+            notes            = ms.notes;
         } else {
             const q4_mem_split_multi ms = q4_mem_plan_multi(m_, wo, dis, opt_.vram_reserve + extra, opt_.ram_experts,
                                                             needs, knobs, plan_);
-            kv_ram = ms.kv_ram;
-            hot    = ms.hot;
-            notes  = ms.notes;
+            kv_ram        = ms.kv_ram;
+            kv_vram_pages = ms.kv_vram_pages;
+            kv_ram_pages  = ms.kv_ram_pages;
+            kraw_ram      = ms.kraw_ram;
+            hot           = ms.hot;
+            notes         = ms.notes;
         }
 
         try {
@@ -2956,10 +2981,16 @@ class dev_backend final : public q4::backend {
                 kraw_at                 = align_up(kraw_at + (uint64_t) opt_.n_ctx * kraw_row_bytes(), 256);
             }
             if (kraw_at > 0) {
-                pt.kraw_slot   = align_up(kraw_at, 256);
-                pt.f.kraw      = static_cast<uint8_t *>(take(pt, pt.kraw_slot * (uint64_t) n_s_, "the indexer keys"));
+                pt.kraw_slot          = align_up(kraw_at, 256);
+                const uint64_t kraw_b = pt.kraw_slot * (uint64_t) n_s_;
+                if (kraw_ram[(size_t) d]) {
+                    pt.f.kraw = static_cast<uint8_t *>(tiers_->map_alloc(kraw_b));
+                    std::memset(pt.f.kraw, 0, (size_t) kraw_b);
+                } else {
+                    pt.f.kraw = static_cast<uint8_t *>(take(pt, kraw_b, "the indexer keys"));
+                    ops_->fill(pt.L, pt.f.kraw, 0, (size_t) kraw_b);
+                }
                 pt.f.kraw_slot = pt.kraw_slot;
-                ops_->fill(pt.L, pt.f.kraw, 0, (size_t) (pt.kraw_slot * (uint64_t) n_s_));
             }
             pt.f.kraw_off = pt.kraw_off;
 
@@ -3041,10 +3072,29 @@ class dev_backend final : public q4::backend {
                 ops_->fill(pt.L, pt.f.win, 0, (size_t) b_win);
             }
             if (pt.has_attn && kv_bytes[(size_t) d] > 0) {
-                pt.f.pages = static_cast<uint8_t *>(kv_ram[(size_t) d]
-                                                        ? tiers_->map_alloc(kv_bytes[(size_t) d])
-                                                        : take(pt, kv_bytes[(size_t) d], "the KV pages"));
-                pt.f.page_tab = static_cast<int32_t *>(take(pt, b_ptab, "the KV page table"));
+                const int32_t vp = kv_vram_pages[(size_t) d];
+                const int32_t rp = kv_ram_pages[(size_t) d];
+                if (vp > 0 && rp > 0) {
+                    pt.f.pages      = static_cast<uint8_t *>(take(pt, (uint64_t) vp * pt.kl.page_bytes, "the VRAM KV pages"));
+                    pt.f.ram_pages  = static_cast<uint8_t *>(tiers_->map_alloc((uint64_t) rp * pt.kl.page_bytes));
+                    pt.f.vram_pages = vp;
+                    pages_->set_ordered(true);
+                } else {
+                    pt.f.pages = static_cast<uint8_t *>(kv_ram[(size_t) d]
+                                                            ? tiers_->map_alloc(kv_bytes[(size_t) d])
+                                                            : take(pt, kv_bytes[(size_t) d], "the KV pages"));
+                    pt.f.ram_pages  = nullptr;
+                    pt.f.vram_pages = kv_ram[(size_t) d] ? 0 : vp;
+                }
+                if (pt.di.backend == "cuda" && pt.di.cc >= 60 && pt.di.cc < 70 && pt.f.ram_pages != nullptr) {
+                    uint64_t *     ptab_raw = static_cast<uint64_t *>(take(pt, b_ptab + 16, "the KV page table"));
+                    const uint64_t hdr[2]   = {(uint64_t) (uintptr_t) pt.f.ram_pages,
+                                               (uint64_t) (uint32_t) pt.f.vram_pages};
+                    ops_->copy(pt.L, ptab_raw, hdr, sizeof(hdr));
+                    pt.f.page_tab = reinterpret_cast<int32_t *>(ptab_raw + 2);
+                } else {
+                    pt.f.page_tab = static_cast<int32_t *>(take(pt, b_ptab, "the KV page table"));
+                }
                 upload_pages_dev(pt, true);
                 pt.f.cell_pos = static_cast<int32_t *>(take(pt, cpos, "the sequences' cell positions"));
                 ops_->fill(pt.L, pt.f.cell_pos, 0, (size_t) cpos);
@@ -3053,11 +3103,13 @@ class dev_backend final : public q4::backend {
             pt.f.dev_f32 = static_cast<float *>(take(pt, b_f32, "the step's routing weights"));
             if (pt.has_head) {
                 pt.f.logits = static_cast<float *>(take(pt, b_logit, "the logits rows"));
-                if ((n_dev_ > 1 || pt.di.caps.sched_units() >= 32) && pt.di.backend == "hip" && !opt_.repeatable) {
+                const bool is_pascal = (pt.di.backend == "cuda" && pt.di.cc >= 60 && pt.di.cc < 70);
+                if ((((n_dev_ > 1 || pt.di.caps.sched_units() >= 32) && pt.di.backend == "hip") || is_pascal) &&
+                    !opt_.repeatable) {
                     argmax_scratch_ =
-                        take(pt, (uint64_t) out_cap_ * 64ull * 16ull, "the HIP greedy argmax scratch");
+                        take(pt, (uint64_t) out_cap_ * 64ull * 16ull, "the greedy argmax scratch");
                     argmax_out_dev_ = static_cast<int32_t *>(
-                        take(pt, (uint64_t) out_cap_ * sizeof(int32_t), "the HIP greedy argmax output"));
+                        take(pt, (uint64_t) out_cap_ * sizeof(int32_t), "the greedy argmax output"));
                 }
                 if (n_dev_ == 1 && plan_.bp4_head_dptr != nullptr && fb_ != nullptr) {
                     bp4_ctrl_ = static_cast<uint8_t *>(take(pt, 512, "the bit-plane head control"));
@@ -3125,9 +3177,13 @@ class dev_backend final : public q4::backend {
                              "the short steps' expert columns"));
                     pt.t_small = q4_sel_log_rows;
                 }
-                if (pt.has_attn && !kv_ram[(size_t) d] && foot > 0 && pt.kl.page_bytes >= foot) {
-                    // every page of the attention cache as a block: lent while no sequence holds it
-                    for (int64_t pg = 0; pg < (int64_t) n_s_ * max_pg_; ++pg) {
+                const int64_t vram_kv_pg = kv_ram[(size_t) d]
+                                               ? 0
+                                               : (kv_vram_pages[(size_t) d] > 0 ? (int64_t) kv_vram_pages[(size_t) d]
+                                                                                : (int64_t) n_s_ * max_pg_);
+                if (pt.has_attn && vram_kv_pg > 0 && foot > 0 && pt.kl.page_bytes >= foot) {
+                    // every VRAM page of the attention cache as a block: lent while no sequence holds it
+                    for (int64_t pg = 0; pg < vram_kv_pg; ++pg) {
                         pt.kv_block.push_back(
                             tiers_->spare_add(d, pt.f.pages + (uint64_t) pg * pt.kl.page_bytes, pt.kl.page_bytes, 1));
                     }
@@ -3147,7 +3203,7 @@ class dev_backend final : public q4::backend {
             if (m_.file().is_fitq()) {
                 fb_->reserve_fitq(d, fitq_scratch_floats(hp, Tc_, k0, &pt.di.caps));
             }
-            const q4_tc_budget tcb = tc_need(pt.has_head, pt.has_mtp, pt.di.backend);
+            const q4_tc_budget tcb = tc_need(pt.has_head, pt.has_mtp, pt.di);
             if (tcb.bytes() > 0) {
                 try {
                     fb_->reserve_tc(d, tcb);
@@ -4006,6 +4062,9 @@ class dev_backend final : public q4::backend {
     // short look at the other side every so often, and changes side when the look was faster. Both sides give the
     // same bits, so this can never change an answer.
     void lane_go_online() {
+        if (!parts_.empty() && parts_[0].di.backend == "cuda" && parts_[0].di.cc >= 60 && parts_[0].di.cc < 70) {
+            return;  // Pascal PCIe zero-copy expert reads stay 2.5-3x slower than host AVX2 even at 80% VRAM hits
+        }
         lane_online_ = true;
         for (auto & row : live_) {
             for (lane_live & L : row) {
@@ -4059,9 +4118,23 @@ class dev_backend final : public q4::backend {
         if (!tiers_ || tiers_->n_ram() == 0) {
             return "no expert is held in RAM";
         }
+        const bool is_pascal =
+            !parts_.empty() && parts_[0].di.backend == "cuda" && parts_[0].di.cc >= 60 && parts_[0].di.cc < 70;
         for (uint32_t il = 0; il < plan_.n_planned && il < plan_.host.layers.size(); ++il) {
             const q4w_layer & H = plan_.host.layers[il];
             const q4w_layer & D = plan_.dev.layers[il];
+            if (is_pascal && il >= plan_.n_layer && H.gate_up_exps.type != q4::T_FITQ) {
+                bool any_ram = false;
+                for (size_t e = 0; e < H.expert_tier.size(); ++e) {
+                    if (tiers_->tier((int) il, (int64_t) e) == q4w_tier::ram) {
+                        any_ram = true;
+                        break;
+                    }
+                }
+                if (!any_ram) {
+                    continue;  // separate non-FITQ MTP block is 100% resident in VRAM; trunk FITQ layers still use CPU lane
+                }
+            }
             for (size_t e = 0; e < H.expert_tier.size(); ++e) {
                 if (tiers_->tier((int) il, (int64_t) e) == q4w_tier::file) {  // (VRAM and RAM trade places with use)
                     continue;
@@ -5177,7 +5250,9 @@ class dev_backend final : public q4::backend {
             q4_dev_mtp_step(hp_dev.f, st, h[parity], h[parity ^ 1]);
             return false;
         }
-        const bool     fuse_pick = pick != nullptr && n_dev_ > 1 && (hp_dev.di.backend == "hip" || hp_dev.di.cc == 70);
+        const bool     is_pascal = (hp_dev.di.backend == "cuda" && hp_dev.di.cc >= 60 && hp_dev.di.cc < 70);
+        const bool     fuse_pick =
+            pick != nullptr && ((n_dev_ > 1 && (hp_dev.di.backend == "hip" || hp_dev.di.cc == 70)) || is_pascal);
         const uint64_t dv_tag    = (uint64_t) (uint32_t) (hp_dev.f.draft_vocab >> 7);
         const uint64_t base_key  = ((uint64_t) (uint32_t) st.slot & 0xffffull) |
                                    (((uint64_t) (uint32_t) parity & 1ull) << 16) |

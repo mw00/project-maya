@@ -3,6 +3,7 @@
 // gpu/q4g_dec_mm.cu - CUDA / HIP / emulation entry points and launchers for coalesced T = 1..8 exact FP32 dense
 // decode GEMVs (F32, BF16, Q5_K, Q8_0) and fused Q5_K shared-expert gate+up+SwiGLU (gpu/q4k_dec_mm.h).
 //
+#include "q4g_p4.h"
 #include "q4k_dec_mm.h"
 #include "q4k_i8g128_imma.h"
 #include "q4k_i8g128_imma_check.h"
@@ -1514,6 +1515,12 @@ void q4g_i8g128_imma_prepare(q4_gpu_caps * caps) {
 #endif
 }
 
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+static bool q4g_i8g128_p4_capable(const q4_gpu_caps * caps) {
+    return caps != nullptr && caps->cc >= 61 && caps->cc < 70 && q4g_p4_compiled();
+}
+#endif
+
 bool q4g_i8g128_imma_mm_supported(q4g_stream_t s, const q4a_mm & a, const q4_gpu_caps * caps) {
 #if Q4K_I8G128_IMMA_HOST_ENABLED
     if (a.w.type != q4::T_I8G128 || a.w.data == nullptr || a.y == nullptr || a.cols != nullptr || a.tiles != nullptr ||
@@ -1524,6 +1531,11 @@ bool q4g_i8g128_imma_mm_supported(q4g_stream_t s, const q4a_mm & a, const q4_gpu
         a.w.row_bytes < q4_i8g128_row_bytes(a.w.n_in)) {
         return false;
     }
+#    if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    if (q4g_i8g128_p4_capable(caps) && a.T >= 16) {
+        return true;
+    }
+#    endif
     return q4g_i8g128_imma_ready(s, caps);
 #else
     (void) s;
@@ -1543,6 +1555,18 @@ void q4g_i8g128_imma_mm(q4g_stream_t s, const q4a_mm & a, const uint8_t * xq, co
     if (xq == nullptr || ((uintptr_t) xq & 15u) != 0u) {
         throw q4::error("q4g_i8g128_imma_mm: unaligned or null xq");
     }
+#    if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    if (q4g_i8g128_p4_capable(caps)) {
+        q4a_i8g128_imma_gemm ga{};
+        ga.mm    = a;
+        ga.xq    = xq;
+        ga.xq_rb = q4_i8g128_row_bytes(a.w.n_in);
+        ga.gm    = 1;
+        if (q4g_p4_i8g128_mm(s, ga)) {
+            return;
+        }
+    }
+#    endif
     const q4k_i8_imma_tile tile = q4k_i8g128_imma_plan_tile(a.w.n_out, a.T, caps);
     q4a_i8g128_imma_gemm   ga{};
     ga.mm    = a;
@@ -1571,6 +1595,11 @@ bool q4g_i8g128_imma_hc_mix4_supported(q4g_stream_t s, const q4a_hc_mix & a, con
         a.w_up.row_bytes < q4_i8g128_row_bytes(a.w_up.n_in)) {
         return false;
     }
+#    if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    if (q4g_i8g128_p4_capable(caps) && a.T >= 16) {
+        return true;
+    }
+#    endif
     return q4g_i8g128_imma_ready(s, caps);
 #else
     (void) s;
@@ -1582,10 +1611,21 @@ bool q4g_i8g128_imma_hc_mix4_supported(q4g_stream_t s, const q4a_hc_mix & a, con
 
 void q4g_i8g128_imma_hc_mix4(q4g_stream_t s, const q4a_hc_mix & a, const uint8_t * xq, const q4_gpu_caps * caps) {
 #if Q4K_I8G128_IMMA_HOST_ENABLED
-    (void) caps;
     if (xq == nullptr || ((uintptr_t) xq & 15u) != 0u) {
         throw q4::error("q4g_i8g128_imma_hc_mix4: unaligned or null xq");
     }
+#    if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    if (q4g_i8g128_p4_capable(caps)) {
+        q4a_i8g128_imma_hc_mix4 ma{};
+        ma.mix   = a;
+        ma.xq    = xq;
+        ma.xq_rb = q4_i8g128_row_bytes(a.w_up.n_in);
+        if (q4g_p4_i8g128_hc_mix4(s, ma)) {
+            return;
+        }
+    }
+#    endif
+    (void) caps;
     q4a_i8g128_imma_hc_mix4 ma{};
     ma.mix   = a;
     ma.xq    = xq;

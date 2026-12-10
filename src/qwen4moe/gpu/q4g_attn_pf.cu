@@ -2,6 +2,7 @@
 //
 // gpu/q4g_attn_pf.cu - CUDA entry points and launchers for tiled causal WMMA prompt Flash Attention (gpu/q4k_attn_pf.h).
 
+#include "q4g_p4.h"
 #include "q4k_attn_pf.h"
 
 namespace {
@@ -25,6 +26,9 @@ bool q4g_attn_pf_supported(const q4a_attn & a, bool kernels2) {
     static q4g_cuda_cap_cache c_f32;
     static q4g_cuda_cap_cache c_other;
     static q4g_cuda_cap_cache c_fast;
+    if (q4g_p4_compiled() && q4g_p4_cur_dev()) {
+        return true;
+    }
     if (a.kv.kv_type == q4a_kv_f32) {
         return c_f32.query(&q4k_attn_pf_entry<Q4_ATTNPF_NT, true, false>, 70, q4k_attn_pf_lds<true, false>());
     }
@@ -63,6 +67,11 @@ bool q4g_attn_pf_supported(const q4a_attn & a, bool kernels2) {
 
 void q4g_attn_pf(q4g_stream_t s, const q4a_attn & a, bool kernels2) {
     (void) q4k_attn_args_check(a, 1);
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    if (q4g_p4_compiled() && q4g_p4_cur_dev() && q4g_p4_attn_pf(s, a)) {
+        return;
+    }
+#endif
     const unsigned n_qblk = (unsigned) ((a.seq.T_cap + Q4_ATTNPF_BQ - 1) / Q4_ATTNPF_BQ);
     if (a.kv.kv_type == q4a_kv_f32) {
         auto *       k   = &q4k_attn_pf_entry<Q4_ATTNPF_NT, true, false>;

@@ -331,6 +331,7 @@ uint64_t q4_kv_row_bytes(uint32_t kv_type, int32_t hd);
 class q4_kv_pages {
   public:
     q4_kv_pages(int32_t n_pages, int32_t page_cells, int32_t n_slots, int32_t max_pages);
+    void set_ordered(bool on);  // keep lowest page ids first (Pascal hybrid VRAM+RAM KV only)
 
     // Pages for cells [0, n_cells) of the slot; false, changing nothing, when the pool or the table is short.
     bool reserve(int32_t slot, int64_t n_cells);
@@ -350,6 +351,7 @@ class q4_kv_pages {
 
   private:
     int32_t              page_cells_, n_slots_, max_pages_;
+    bool                 ordered_ = false;
     std::vector<int32_t> tab_, count_, free_;
     uint64_t             version_ = 0;
 };

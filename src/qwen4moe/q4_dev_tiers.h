@@ -39,6 +39,9 @@ struct q4_mem_knobs {
     int                   experts_vram_pct = -1;  // -1: as the budget allows
     int                   experts_ram_pct  = -1;  // -1: as the pin budget allows
     int                   kv_ram           = -1;  // -1: auto; 0 never; 1 always
+    int                   kv_vram_ctx      = -1;  // -1: unset; >= 0: positions whose KV pages stay in VRAM (rest in RAM)
+    int                   mtp_vram         = -1;  // -1: auto (Pascal only); 0 off; 1 pin MTP layer experts in VRAM
+    int                   drop_mmap        = -1;  // -1: auto (Pascal only); 0 off; 1 drop clean mmap cache after copy
     bool                  expert_tables    = false;  // q4w_options::expert_tables
     std::string           profile, profile_out;
 
@@ -53,8 +56,12 @@ q4_mem_knobs q4_mem_knobs_env();
 
 // What the backend needs on the device besides the weights.
 struct q4_mem_need {
-    uint64_t fixed = 0;  // state slots, record, scratch, logits, tables (alignment included)
-    uint64_t kv    = 0;  // the KV pages of every sequence at the full context
+    uint64_t fixed         = 0;  // state slots, record, scratch, logits, tables (alignment included)
+    uint64_t kv            = 0;  // the KV pages of every sequence at the full context
+    uint64_t kv_page_bytes = 0;  // bytes of one KV page (0 if no attention layers)
+    int32_t  kv_page_cells = 256;
+    int32_t  kv_total_pages = 0; // total KV pages allocated across all slots (n_seq * max_pages)
+    uint64_t kraw          = 0;  // indexer raw keys (included in fixed; moved to RAM alongside hybrid KV)
     int64_t  n_ctx = 0;
     int64_t  t_cap = 0;  // inputs of one step (the drive ring holds at most t_cap * k experts of a layer; 0: no bound)
     int64_t  n_seq = 1;  // sequences the KV pages are for (a token reads the pages of its own sequence only)
@@ -109,7 +116,10 @@ struct q4_mem_split {
     uint64_t                 pin_budget  = 0;  // pinned host memory the engine may hold (q4_os.h pin_budget; an
                                                // integrated GPU: less what the device side takes of the same RAM)
     uint64_t                 ring        = 0;  // of it, kept for the drive tier's ring (before the RAM tier)
-    bool                     kv_ram      = false;
+    bool                     kv_ram        = false;
+    int32_t                  kv_vram_pages = 0;  // pages in VRAM (0..kv_vram_pages-1)
+    int32_t                  kv_ram_pages  = 0;  // overflow pages in pinned RAM (kv_vram_pages..)
+    bool                     kraw_ram      = false;  // indexer raw keys placed in pinned RAM
     std::vector<uint32_t>    hot;              // the hot order the plan took (q4w_options::hot)
     std::vector<std::string> notes;            // INFO lines
 };
@@ -127,6 +137,9 @@ struct q4_mem_split_multi {
     uint64_t                 pin_budget  = 0;
     uint64_t                 ring        = 0;
     std::vector<bool>        kv_ram;
+    std::vector<int32_t>     kv_vram_pages;
+    std::vector<int32_t>     kv_ram_pages;
+    std::vector<bool>        kraw_ram;
     std::vector<uint32_t>    hot;
     std::vector<std::string> notes;
 };

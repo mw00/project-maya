@@ -107,11 +107,17 @@ template <int NT> Q4_DEV void q4k_qsa_tail(const q4_item & it, unsigned char * l
         uint8_t *      dst_pl = (on && c >= c0) ? q4a_pool_raw_key(a.st, st.slot, c % a.kp, a.kv.kv_type, n) : nullptr;
         if (dst_ka != nullptr) {
             q4k_kv_store(it, buf, dst_ka, a.kv.kv_type, n);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 600 && __CUDA_ARCH__ < 700
+            if (dst_pl != nullptr) {
+                q4k_kv_store(it, buf, dst_pl, a.kv.kv_type, n);
+            }
+#else
             if (dst_pl != nullptr) {
                 for (uint64_t bi = (uint64_t) l; bi < rbytes; bi += 16u) {
                     dst_pl[bi] = dst_ka[bi];
                 }
             }
+#endif
         } else if (dst_pl != nullptr) {
             q4k_kv_store(it, buf, dst_pl, a.kv.kv_type, n);
         }

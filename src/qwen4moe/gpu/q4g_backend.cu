@@ -24,6 +24,7 @@
 #include "q4a_attn.h"
 #include "q4a_selftest.h"
 #include "q4g_ctx.h"
+#include "q4g_p4.h"
 #include "q4k_decode.h"
 #include "q4k_attn.h"
 #include "q4k_attn_fast.h"
@@ -992,6 +993,31 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             }
             pf_span   pf(*this, l, PF_GEMV, a.T > 8);
             const int n_cu = gpu_caps(l.dev).n_cu;
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+            if (a.T >= 16 && q4g_p4_compiled() && q4g_p4_cur_dev() && q4g_p4_i8g128_f32x_mm(s, a)) {
+                return;
+            }
+            static const bool p4_dec_dp4a = []() {
+                const char * e = std::getenv("MAYA_Q4_P4_DEC_DP4A");
+                return e == nullptr || std::atoi(e) != 0;
+            }();
+            if (p4_dec_dp4a && (tls().fast || tls().fast_cls == q4fast_gdn) &&
+                any_fast_.load(std::memory_order_relaxed) && a.T <= 8 &&
+                tls().fast_cls != q4fast_router && tls().fast_cls != q4fast_head &&
+                q4g_p4_compiled() && q4g_p4_cur_dev()) {
+                const size_t   smem = gpu_caps(l.dev).smem_per_block;
+                const uint64_t rb   = q4_i8g128_row_bytes(a.w.n_in);
+                const uint64_t rfl  = rb / sizeof(float);
+                if (q4g_dec_i8g128_fused_supported(a, smem)) {
+                    q4g_dec_i8g128_fused(s, a, n_cu);
+                } else {
+                    uint8_t * xq = reinterpret_cast<uint8_t *>(q8_buf(l.dev, rfl * (uint64_t) a.T));
+                    q4g_quant_i8g128(s, a.x, a.ldx, a.T, a.w.n_in, xq);
+                    q4g_dec_i8g128(s, a, xq, n_cu);
+                }
+                return;
+            }
+#endif
 #if (defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)) && !defined(Q4_GPU_EMU)
             for (int32_t t0 = 0; t0 < a.T; t0 += 8) {
                 q4a_mm k = a;
@@ -1367,6 +1393,30 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         }
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
         ensure_hc_xn_materialized(l);
+#endif
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        {
+            static const bool p4_dec_dp4a = []() {
+                const char * e = std::getenv("MAYA_Q4_P4_DEC_DP4A");
+                return e == nullptr || std::atoi(e) != 0;
+            }();
+            if (p4_dec_dp4a && (tls().fast || tls().fast_cls == q4fast_gdn) &&
+                any_fast_.load(std::memory_order_relaxed) &&
+                tls().fast_cls != q4fast_router && tls().fast_cls != q4fast_head &&
+                q4g_p4_compiled() && q4g_p4_cur_dev() && q4g_dec_i8g128_multi_supported(a, n)) {
+                const auto & caps = gpu_caps(l.dev);
+                if (q4g_dec_i8g128_fused_supported(a[0], caps.smem_per_block)) {
+                    q4g_dec_i8g128_multi_fused(s_cur, a, n, caps.n_cu);
+                } else {
+                    const uint64_t rb  = q4_i8g128_row_bytes(a[0].w.n_in);
+                    const uint64_t rfl = rb / sizeof(float);
+                    uint8_t *      xq  = reinterpret_cast<uint8_t *>(q8_buf(l.dev, rfl * (uint64_t) a[0].T));
+                    q4g_quant_i8g128(s_cur, a[0].x, a[0].ldx, a[0].T, a[0].w.n_in, xq);
+                    q4g_dec_i8g128_multi(s_cur, a, n, xq, caps.n_cu);
+                }
+                return;
+            }
+        }
 #endif
 #if (defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)) && !defined(Q4_GPU_EMU)
         if (tls().kernels2 && decmm_ && multi_ && (tls().fast || tls().fast_cls == q4fast_gdn) &&
@@ -2331,6 +2381,14 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                      int32_t * out_dev) override {
         q4g_hip_argmax_rows(st(l), logits, n_rows, n_vocab, scratch, out_dev);
         return true;
+    }
+#elif defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    bool argmax_rows(const q4_launch & l, const float * logits, int32_t n_rows, int32_t n_vocab, void * scratch,
+                     int32_t * out_dev) override {
+        if (q4g_p4_compiled() && q4g_p4_cur_dev()) {
+            return q4g_p4_argmax_rows(st(l), logits, n_rows, n_vocab, scratch, out_dev);
+        }
+        return false;
     }
 #endif
 #undef Q4G_NOT_BUILT

@@ -32,6 +32,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <numeric>
 #include <string>
@@ -953,6 +954,16 @@ q4_kv_pages::q4_kv_pages(int32_t n_pages, int32_t page_cells, int32_t n_slots, i
     }
 }
 
+void q4_kv_pages::set_ordered(bool on) {
+    if (ordered_ == on) {
+        return;
+    }
+    ordered_ = on;
+    if (ordered_) {
+        std::make_heap(free_.begin(), free_.end(), std::greater<int32_t>());
+    }
+}
+
 bool q4_kv_pages::reserve(int32_t slot, int64_t n_cells) {
     if (slot < 0 || slot >= n_slots_ || n_cells < 0) {
         fail("q4_kv_pages: bad slot or length");
@@ -969,6 +980,9 @@ bool q4_kv_pages::reserve(int32_t slot, int64_t n_cells) {
         return false;
     }
     for (int32_t k = have; k < (int32_t) need; ++k) {
+        if (ordered_) {
+            std::pop_heap(free_.begin(), free_.end(), std::greater<int32_t>());
+        }
         tab_[(size_t) slot * (size_t) max_pages_ + (size_t) k] = free_.back();
         free_.pop_back();
     }
@@ -989,6 +1003,9 @@ void q4_kv_pages::truncate(int32_t slot, int64_t n_cells) {
     for (int32_t k = have - 1; k >= (int32_t) keep; --k) {
         int32_t & e = tab_[(size_t) slot * (size_t) max_pages_ + (size_t) k];
         free_.push_back(e);
+        if (ordered_) {
+            std::push_heap(free_.begin(), free_.end(), std::greater<int32_t>());
+        }
         e = -1;
     }
     have = (int32_t) keep;

@@ -294,7 +294,9 @@ struct runner {
         k.pages      = f.pages;
         k.page_bytes = f.kl->page_bytes;
         k.page_cells = f.kl->page_cells;
-        k.page_tab   = f.page_tab;
+        k.page_tab   = (f.ram_pages != nullptr)
+                           ? reinterpret_cast<const int32_t *>((uintptr_t) f.page_tab | 1ull)
+                           : f.page_tab;
         k.max_pages  = f.max_pages;
         k.k_off      = f.kl->k_off[(size_t) il];
         k.v_off      = f.kl->v_off[(size_t) il];

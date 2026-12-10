@@ -19,6 +19,8 @@
 #include "q4k_fitq_imma_check.h"
 #include "q4k_fitq_mma_amd.h"
 #include "q4k_fitq_moe_grp.h"
+#include "q4g_p4.h"
+#include "q4k_fitq_p4_gemm.h"
 #include "q4k_fitq_rot_a8.h"
 #include "q4k_fitq_tc_f16.h"
 
@@ -334,12 +336,12 @@ bool q4g_fitq_cu_dec_capable_cur() {
             return s == 2;
         }
     }
-    const bool ok = q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_cu_slab128_t1_entry<0>, 70, q4k_fitq_cu_slab_lds(1)) &&
-                    q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_cu_slab128_t1_entry<512>, 70, q4k_fitq_cu_slab_lds(1, 512)) &&
-                    q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_cu_slab128_entry<2>, 70, q4k_fitq_cu_slab_lds(2)) &&
-                    q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_cu_slab128_entry<4>, 70, q4k_fitq_cu_slab_lds(4)) &&
-                    q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_cu_slab128_entry<8>, 70, q4k_fitq_cu_slab_lds(8)) &&
-                    q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_cu_moe_grp_entry<2>, 70, q4k_fitq_cu_moe_grp_lds(2));
+    const bool ok = q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_cu_slab128_t1_entry<0>, 61, q4k_fitq_cu_slab_lds(1)) &&
+                    q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_cu_slab128_t1_entry<512>, 61, q4k_fitq_cu_slab_lds(1, 512)) &&
+                    q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_cu_slab128_entry<2>, 61, q4k_fitq_cu_slab_lds(2)) &&
+                    q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_cu_slab128_entry<4>, 61, q4k_fitq_cu_slab_lds(4)) &&
+                    q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_cu_slab128_entry<8>, 61, q4k_fitq_cu_slab_lds(8)) &&
+                    q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_cu_moe_grp_entry<2>, 61, q4k_fitq_cu_moe_grp_lds(2));
     if (dev < 64) {
         cache[dev].store(ok ? 2 : 1, std::memory_order_release);
     }
@@ -1799,6 +1801,22 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
             }
 #endif
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+            if (tn >= 16 && use_cu_dec && !use_tc && caps != nullptr && caps->cc >= 61 && caps->cc < 70 &&
+                q4g_p4_compiled() && (rot_out <= 1 || rot_out == 128) && (N & 127) == 0 && (K & 15) == 0) {
+                const int32_t n_slabs = N >> 7;
+                const int32_t n_nt    = (tn + 63) >> 6;
+                q4a_fitq_p4_gemm pa{};
+                pa.mm      = a;
+                pa.xq      = xq;
+                pa.x_scale = x_scale;
+                pa.x_sum   = x_sum;
+                pa.t_off   = t0;
+                pa.t_count = tn;
+                pa.grouped = 0;
+                if (q4g_p4_fitq_dense_mm(s, pa, n_slabs, n_nt)) {
+                    continue;
+                }
+            }
             if (use_cu_dec && !use_tc && (rot_out <= 1 || rot_out == 128) && (N & 127) == 0 && (K & 15) == 0) {
                 const int32_t tc      = (tn <= 1) ? 1 : (tn <= 2 ? 2 : (tn <= 4 ? 4 : 8));
                 const int32_t n_slabs = N / 128;
@@ -1907,10 +1925,17 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
     const int32_t  tstride      = (tile_max == 128) ? 128 : 64;
     const uint64_t per_tile_act =
         (uint64_t) tstride * (q4g_fitq_align4((uint64_t) (K / 4)) + (big_k ? q4g_fitq_align4((uint64_t) K) : 0ull) + 8ull);
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    const bool use_p4_grp = q4g_fitq_has_cu_dec(caps) && caps != nullptr && caps->cc >= 61 && caps->cc < 70 &&
+                            q4g_p4_compiled() && (rot_out <= 1 || rot_out == 128) && (N & 127) == 0 && (K & 15) == 0 &&
+                            a.T >= 16;
+#else
+    const bool use_p4_grp = false;
+#endif
     const bool     direct_out =
         use_imma ? true
                  : (use_tc ? (rot_out <= 1 || (rot_out == 128 && (N & 127) == 0))
-                           : ((use_hip && rot_out <= 1) || use_hip_fused));
+                           : ((use_hip && rot_out <= 1) || use_hip_fused || use_p4_grp));
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
     const bool grp_use_v70 = use_tc && q4g_fitq_tc_v70_capable_cur();
 #else
@@ -1921,8 +1946,12 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
     if (scratch == nullptr || work_cap < per_tile + 64ull) {
         throw q4::error("q4g_fitq_mm_fast: insufficient FITQ device scratch for grouped prefill");
     }
+    // On Pascal, leave up to 32 MiB (8M floats) of unused FITQ scratch tail for ping-pong DMA staging of RAM experts.
+    const uint64_t p4_stage_res =
+        (use_p4_grp && work_cap > (12ull << 20)) ? std::min<uint64_t>(8ull << 20, work_cap / 2ull) : 0ull;
+    const uint64_t tile_budget = work_cap > (p4_stage_res + 64ull) ? (work_cap - p4_stage_res - 64ull) : (work_cap - 64ull);
     int32_t max_bt = (int32_t) std::min<uint64_t>((uint64_t) a.n_tiles,
-                                                  std::min<uint64_t>(65535ull, (work_cap - 64ull) / per_tile));
+                                                  std::min<uint64_t>(65535ull, tile_budget / per_tile));
     if (max_bt < 1) {
         max_bt = 1;
     }
@@ -2055,6 +2084,16 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
                 q4g_fitq_check_err("fitq_mma_amd_grouped_fin");
             }
             continue;
+        }
+#endif
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        if (use_p4_grp) {
+            const uint64_t st_pos = (bp.pos + 63ull) & ~63ull;
+            float *        st_ptr = (st_pos < bp.cap) ? (bp.base + st_pos) : nullptr;
+            const uint64_t st_flt = (st_pos < bp.cap) ? (bp.cap - st_pos) : 0ull;
+            if (q4g_p4_fitq_grouped_mm(s, a, xq, x_scale, x_sum, t0, bt, st_ptr, st_flt)) {
+                continue;
+            }
         }
 #endif
         int32_t * part_i32 = bp.take<int32_t>((uint64_t) tot_rows * (uint64_t) N);

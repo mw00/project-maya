@@ -164,6 +164,8 @@ struct q4w_options {
     bool                  expert_tables_partial = true;
     bool                  dense8        = false;  // convert eligible raw 2-D BF16 dense tensors to T_I8G128 at load
     bool                  bp4_head      = false;  // split FITQ plain8 output.weight in-place into [hi4 | lo4] planes
+    bool                  pin_mtp_vram  = false;  // keep MTP layer routed experts resident in VRAM (Pascal / opt-in)
+    bool                  drop_mmap     = false;  // release clean mmap page-cache copies after upload (Pascal / opt-in)
     std::string           backend = "GPU";  // named when a type has no decoder (3.4): "tensor <name>: type <type> is
                                             // not supported by the <backend> backend"
 };
@@ -188,7 +190,9 @@ struct q4w_plan {
     uint64_t                ram_bytes  = 0;  // routed experts in the RAM tier
     uint64_t                file_bytes = 0;  // routed experts left in the file
     uint64_t                host_bytes = 0;  // the PLE table and a host-side token embedding
-    bool                    uploaded   = false;
+    bool                    pin_mtp_vram = false;
+    bool                    drop_mmap    = false;
+    bool                    uploaded     = false;
 
     std::deque<std::vector<float>>              host_vecs;  // the host copies of the vec tensors (stable addresses)
     std::deque<std::vector<q4_fitq_slice_desc>> host_fitq;  // the host copies of T_FITQ slice descriptors

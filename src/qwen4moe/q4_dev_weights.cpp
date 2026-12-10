@@ -16,6 +16,9 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#if defined(__linux__)
+#    include <sys/mman.h>
+#endif
 
 namespace {
 
@@ -386,7 +389,9 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
                 : !opt.layer_counts.empty() ? (int) opt.layer_counts.size()
                 : !opt.split.empty()        ? (int) opt.split.size()
                                             : 1;
-    p.n_layer = hp.n_layer;
+    p.n_layer      = hp.n_layer;
+    p.pin_mtp_vram = opt.pin_mtp_vram;
+    p.drop_mmap    = opt.drop_mmap;
     if (!opt.split.empty() && (int) opt.split.size() != p.n_dev) {
         throw error("q4w_make_plan: " + std::to_string(opt.split.size()) + " split proportions for " +
                     std::to_string(p.n_dev) + " devices");
@@ -735,11 +740,21 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
         }
     }
 
-    // routed experts in hot order (opt.hot), else by index (6.2): expert 0 of every layer of the device, then expert 1
+    // routed experts in hot order (opt.hot), else by index (6.2): expert 0 of every layer of the device, then expert 1.
+    // When pin_mtp_vram is enabled (Pascal default / MAYA_Q4_GPU_MTP_VRAM=1), place MTP layer experts in VRAM first.
     std::vector<uint32_t> order;
     {
         const uint64_t       n_all = (uint64_t) p.n_planned * hp.n_expert;
         std::vector<uint8_t> seen((size_t) n_all, 0);
+        if (opt.pin_mtp_vram && p.n_planned > p.n_layer) {
+            for (uint32_t il = p.n_layer; il < p.n_planned; ++il) {
+                for (uint32_t e = 0; e < hp.n_expert; ++e) {
+                    const uint32_t x = il * hp.n_expert + e;
+                    seen[x]          = 1;
+                    order.push_back(x);
+                }
+            }
+        }
         for (uint32_t x : opt.hot) {
             if (x < n_all && !seen[x]) {
                 seen[x] = 1;
@@ -1360,6 +1375,42 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
             }
         }
         st.finish();
+#if defined(__linux__)
+        // Drop clean file-backed mmap pages of tensors already uploaded to VRAM (Pascal default / MAYA_Q4_GPU_DROP_MMAP=1)
+        // so constrained-RAM hosts do not hold a duplicate 5-6 GiB copy in page cache.
+        if (p.drop_mmap) {
+            auto drop_vram_src = [](const uint8_t * src, uint64_t n) {
+                if (src == nullptr || n < 8192) {
+                    return;
+                }
+                const uintptr_t p0 = ((uintptr_t) src + 4095u) & ~(uintptr_t) 4095u;
+                const uintptr_t p1 = ((uintptr_t) src + (uintptr_t) n) & ~(uintptr_t) 4095u;
+                if (p1 > p0) {
+                    (void) ::madvise(reinterpret_cast<void *>(p0), (size_t) (p1 - p0), MADV_DONTNEED);
+#    ifdef MADV_PAGEOUT
+                    (void) ::madvise(reinterpret_cast<void *>(p0), (size_t) (p1 - p0), MADV_PAGEOUT);
+#    endif
+                }
+            };
+            for (const q4w_tensor & e : p.tensors) {
+                if (e.dev < 0 || e.t == nullptr) {
+                    continue;
+                }
+                if (!e.experts) {
+                    drop_vram_src(e.t->data, e.t->nbytes);
+                } else if (!e.slots) {
+                    drop_vram_src(e.t->data, e.bytes);
+                } else if (e.layer >= 0 && (size_t) e.layer < p.host.layers.size()) {
+                    const q4w_layer & L = p.host.layers[(size_t) e.layer];
+                    for (size_t x = 0; x < L.expert_tier.size(); ++x) {
+                        if (L.expert_tier[x] == q4w_tier::vram) {
+                            drop_vram_src(e.expert_host_src(x), e.expert_size(x));
+                        }
+                    }
+                }
+            }
+        }
+#endif
     }
 
     // the device views
