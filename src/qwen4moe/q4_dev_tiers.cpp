@@ -1721,6 +1721,24 @@ void q4_expert_tiers::prepare(const q4_launch & l, int il, const int32_t * sel, 
     };
 
     if (ring_in_vram_) {
+        if (n_hits_call > 0 && n_hits_call <= 16 && miss.size() >= 16) {
+            std::vector<int32_t> all_u;
+            all_u.reserve(miss.size() + (size_t) n_hits_call);
+            for (int64_t s = 0; s < n; ++s) {
+                const size_t x = x0 + (size_t) sel[s];
+                if ((tier_[x] == q4w_tier::file || (tier_[x] == q4w_tier::ram && !unpinned_.empty() && unpinned_[x] != 0)) &&
+                    std::find(all_u.begin(), all_u.end(), sel[s]) == all_u.end()) {
+                    all_u.push_back(sel[s]);
+                }
+            }
+            if ((int32_t) all_u.size() <= ring_slots_) {
+                for (int32_t e : all_u) {
+                    evict_ring(x0 + (size_t) e);
+                }
+                miss        = std::move(all_u);
+                n_hits_call = 0;
+            }
+        }
         const int32_t n_miss = (int32_t) miss.size();
         if (n_miss > ring_slots_) {
             throw error("q4_expert_tiers: the staging ring has no free slot (" + std::to_string(ring_slots_) + " slots)");
@@ -1793,16 +1811,34 @@ void q4_expert_tiers::prepare(const q4_launch & l, int il, const int32_t * sel, 
                 where_[x0 + (size_t) e]    = best;
             }
             const size_t copy_bytes = (size_t) std::min<uint64_t>(slot_bytes_, layer_bytes_[(size_t) il]);
+            std::vector<copy_job> jobs;
             for (int32_t b0 = 0; b0 < n_miss; b0 += batch_slots) {
                 const int32_t b1 = std::min(n_miss, b0 + batch_slots);
-                for (int32_t i = b0; i < b1; ++i) {
-                    const int32_t e   = miss[(size_t) i];
-                    uint8_t *     dst = dma_buf_ + (uint64_t) (i - b0) * slot_bytes_;
-                    for (size_t ti : layer_tabs_[(size_t) il]) {
-                        const table & tb = tabs_[ti];
-                        std::memcpy(dst + tb.off, src_for(tb, (size_t) e), (size_t) tb.t->expert_size((size_t) e));
+                if (b1 - b0 >= 8) {
+                    jobs.clear();
+                    for (int32_t i = b0; i < b1; ++i) {
+                        const int32_t e   = miss[(size_t) i];
+                        uint8_t *     dst = dma_buf_ + (uint64_t) (i - b0) * slot_bytes_;
+                        for (size_t ti : layer_tabs_[(size_t) il]) {
+                            const table & tb = tabs_[ti];
+                            jobs.push_back({dst + tb.off, src_for(tb, (size_t) e), tb.t->expert_size((size_t) e)});
+                        }
                     }
-                    ops_.copy(l, slot_[(size_t) picked[(size_t) i]], dst, copy_bytes);
+                    run_copies(jobs, threads_);
+                    for (int32_t i = b0; i < b1; ++i) {
+                        uint8_t * dst = dma_buf_ + (uint64_t) (i - b0) * slot_bytes_;
+                        ops_.copy(l, slot_[(size_t) picked[(size_t) i]], dst, copy_bytes);
+                    }
+                } else {
+                    for (int32_t i = b0; i < b1; ++i) {
+                        const int32_t e   = miss[(size_t) i];
+                        uint8_t *     dst = dma_buf_ + (uint64_t) (i - b0) * slot_bytes_;
+                        for (size_t ti : layer_tabs_[(size_t) il]) {
+                            const table & tb = tabs_[ti];
+                            std::memcpy(dst + tb.off, src_for(tb, (size_t) e), (size_t) tb.t->expert_size((size_t) e));
+                        }
+                        ops_.copy(l, slot_[(size_t) picked[(size_t) i]], dst, copy_bytes);
+                    }
                 }
                 if (b1 < n_miss) {
                     ops_.sync(l);

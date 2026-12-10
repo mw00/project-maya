@@ -2858,10 +2858,13 @@ class dev_backend final : public q4::backend {
         {
             const char * e        = std::getenv("MAYA_Q4_GPU_BP_HEAD");
             const bool   bp4_env  = (e == nullptr || std::atoi(e) != 0);
+            const char * ef       = std::getenv("MAYA_Q4_GPU_FITQ_FAST");
+            const bool   fitq_env = (ef == nullptr || std::atoi(ef) != 0);
             const bool   bp4_arch = (dis[0].backend == "hip" && dis[0].arch.compare(0, 7, "gfx1151") == 0) ||
                                     (dis[0].backend == "cuda" && dis[0].cc >= 61 && dis[0].cc < 70 &&
-                                     m_.hp().n_embd <= 4096);
-            wo.bp4_head = bp4_env && n_dev_ == 1 && !opt_.repeatable && (fast_mask_ & q4fast_head) != 0 &&
+                                     m_.hp().n_embd <= 4096) ||
+                                    dis[0].backend == "sycl";
+            wo.bp4_head = bp4_env && fitq_env && n_dev_ == 1 && !opt_.repeatable && (fast_mask_ & q4fast_head) != 0 &&
                           m_.file().is_fitq() && bp4_arch;
         }
         wo.layer_counts = layer_counts;

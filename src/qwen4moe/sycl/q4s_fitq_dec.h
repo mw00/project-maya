@@ -647,3 +647,491 @@ inline void q4s_fitq_dec_slab128_body(const q4_item & it, unsigned char * lds, c
                                        a.ldy_moe, nullptr);
     }
 }
+
+// ============================================================================================================
+// In-place 4-bit bit-plane plain8 output head (rot_out <= 1) + 2-stage Cauchy-Schwarz greedy argmax (SYCL).
+// Reuses q4_dev_weights.cpp's [hi_plane (N*K/2) | lo_plane (N*K/2)] split (zero extra VRAM):
+//   - Path A (plain8_bp4_full): exact full logits, 0-ULP bit-identical to plain8_mv (sampled/KLD/PPL/MTP/T>16).
+//   - Path B (bp4_prep -> bp4_stage1 -> bp4_seed -> bp4_stage2 -> bp4_fin): reads only hi_plane (half DRAM) +
+//     exact lo_plane for Cauchy-Schwarz survivors (~0.01-0.08% of vocab), 100% exact greedy argmax.
+// Works for both Q4_SYCL_SG == 16 and Q4_SYCL_SG == 32, zero FP64.
+// ============================================================================================================
+
+constexpr int32_t q4s_bp4_max_t = 16;
+constexpr int     q4s_bp4_nt    = 256;
+
+struct q4s_bp4_ctrl {
+    int32_t  out_argmax[q4s_bp4_max_t];  // offset 0: final argmax token id per output row (-1: non-finite/fallback)
+    float    x_norm2[q4s_bp4_max_t];
+    float    thresh[q4s_bp4_max_t];
+    uint32_t non_finite[q4s_bp4_max_t];
+    uint64_t best_seed[q4s_bp4_max_t];
+    uint64_t best_exact[q4s_bp4_max_t];
+};
+
+static_assert(sizeof(q4s_bp4_ctrl) <= 512, "q4s_bp4_ctrl must fit in 512 bytes");
+static_assert(offsetof(q4s_bp4_ctrl, out_argmax) == 0, "q4s_bp4_ctrl::out_argmax must be at offset 0");
+
+struct q4a_fitq_sycl_bp4 {
+    q4a_mm          mm{};
+    const int32_t * xq         = nullptr;
+    const float *   x_scale    = nullptr;
+    const int32_t * x_sum      = nullptr;
+    int32_t *       dot_hi_buf = nullptr;  // aliases mm.y (f.logits) in argmax mode
+    q4s_bp4_ctrl *  ctrl       = nullptr;
+    int32_t         t_off      = 0;
+    int32_t         t_count    = 0;
+    int32_t         full_n_out = 0;        // full matrix N (used for lo_plane offset even when mm.w.n_out < N)
+    float           max_lo_n2  = 0.0f;     // max_r ||lo_r - 7.5||_2 + 0.5
+};
+
+inline int32_t q4s_bp4_dp32(sycl::uint4 pv, sycl::int4 x0, sycl::int4 x1, int32_t acc) {
+    acc = q4_dp4a((int32_t) (pv.x() & 0x0f0f0f0fu), x0.x(), acc);
+    acc = q4_dp4a((int32_t) ((pv.x() >> 4) & 0x0f0f0f0fu), x0.y(), acc);
+    acc = q4_dp4a((int32_t) (pv.y() & 0x0f0f0f0fu), x0.z(), acc);
+    acc = q4_dp4a((int32_t) ((pv.y() >> 4) & 0x0f0f0f0fu), x0.w(), acc);
+    acc = q4_dp4a((int32_t) (pv.z() & 0x0f0f0f0fu), x1.x(), acc);
+    acc = q4_dp4a((int32_t) ((pv.z() >> 4) & 0x0f0f0f0fu), x1.y(), acc);
+    acc = q4_dp4a((int32_t) (pv.w() & 0x0f0f0f0fu), x1.z(), acc);
+    acc = q4_dp4a((int32_t) ((pv.w() >> 4) & 0x0f0f0f0fu), x1.w(), acc);
+    return acc;
+}
+
+inline uint64_t q4s_bp4_pack(float v, int32_t r) {
+    if (v == 0.0f) {
+        v = 0.0f;  // canonicalize -0.0f to +0.0f so ties follow lowest row id
+    }
+    const uint32_t u   = sycl::bit_cast<uint32_t>(v);
+    const uint32_t ord = (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+    return ((uint64_t) ord << 32) | (uint64_t) (0xFFFFFFFFu - (uint32_t) r);
+}
+
+inline void q4s_bp4_atomic_or_u32(uint32_t * p, uint32_t v) {
+    sycl::atomic_ref<uint32_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                     sycl::access::address_space::global_space>(*p)
+        .fetch_or(v);
+}
+
+inline void q4s_bp4_atomic_max_u64(uint64_t * p, uint64_t v) {
+    sycl::atomic_ref<uint64_t, sycl::memory_order::relaxed, sycl::memory_scope::device,
+                     sycl::access::address_space::global_space>(*p)
+        .fetch_max(v);
+}
+
+// Path A: Exact full logits from [hi_plane | lo_plane] (0-ULP bit-identical to plain8_mv).
+// Grid: (ceil(N / (256 / Q4_SYCL_SG)), ceil(t_count / TC), 1), NT = 256.
+template <int TC>
+inline void q4s_fitq_plain8_bp4_full_body(const q4_item & it, const q4a_fitq_sycl_bp4 & a) {
+    constexpr int rows_per_wg = q4s_bp4_nt / Q4_SYCL_SG;
+    const int32_t N           = a.mm.w.n_out;
+    const int32_t K           = a.mm.w.n_in;
+    const int32_t sgi         = q4_warp_id(it);
+    const int32_t ln          = (int32_t) q4_lane(it);
+    const int32_t log_r       = it.bx() * rows_per_wg + sgi;
+    const int32_t local_t0    = it.by() * TC;
+    if (log_r >= N || local_t0 >= a.t_count || a.mm.w.data == nullptr) {
+        return;
+    }
+    const uint8_t * const    base     = a.mm.w.data;
+    const q4_fitq_slice_desc d        = a.mm.w.fitq[0];
+    const int32_t            tc_n     = (a.t_count - local_t0) < TC ? (a.t_count - local_t0) : TC;
+    const int32_t            k4_n     = K >> 2;
+    const int32_t            u4_n     = K >> 5;
+    const uint64_t           row_half = (uint64_t) (K >> 1);
+    const uint8_t * const    hi_row   = base + d.off_streams + (uint64_t) log_r * row_half;
+    const uint8_t * const    lo_row =
+        base + d.off_streams + (uint64_t) a.full_n_out * row_half + (uint64_t) log_r * row_half;
+    const int32_t * const xq_base = a.xq + (int64_t) local_t0 * k4_n;
+
+    int32_t acc_hi[TC];
+    int32_t acc_lo[TC];
+    Q4_UNROLL for (int ti = 0; ti < TC; ++ti) {
+        acc_hi[ti] = 0;
+        acc_lo[ti] = 0;
+    }
+    for (int32_t u4 = ln; u4 < u4_n; u4 += Q4_SYCL_SG) {
+        const sycl::uint4 hv = *reinterpret_cast<const sycl::uint4 *>(hi_row + (uint64_t) u4 * 16ull);
+        const sycl::uint4 lv = *reinterpret_cast<const sycl::uint4 *>(lo_row + (uint64_t) u4 * 16ull);
+        const int32_t     k4 = u4 << 3;
+        Q4_UNROLL for (int ti = 0; ti < TC; ++ti) {
+            if (ti < tc_n) {
+                const sycl::int4 x0 = *reinterpret_cast<const sycl::int4 *>(xq_base + (int64_t) ti * k4_n + k4);
+                const sycl::int4 x1 = *reinterpret_cast<const sycl::int4 *>(xq_base + (int64_t) ti * k4_n + k4 + 4);
+                acc_hi[ti]          = q4s_bp4_dp32(hv, x0, x1, acc_hi[ti]);
+                acc_lo[ti]          = q4s_bp4_dp32(lv, x0, x1, acc_lo[ti]);
+            }
+        }
+    }
+    if ((K & 16) != 0 && ln == 0) {
+        const sycl::uint2 hv = *reinterpret_cast<const sycl::uint2 *>(hi_row + (uint64_t) u4_n * 16ull);
+        const sycl::uint2 lv = *reinterpret_cast<const sycl::uint2 *>(lo_row + (uint64_t) u4_n * 16ull);
+        const int32_t     k4 = u4_n << 3;
+        Q4_UNROLL for (int ti = 0; ti < TC; ++ti) {
+            if (ti < tc_n) {
+                const sycl::int4 x0 = *reinterpret_cast<const sycl::int4 *>(xq_base + (int64_t) ti * k4_n + k4);
+                int32_t          sh = acc_hi[ti];
+                int32_t          sl = acc_lo[ti];
+                sh                  = q4_dp4a((int32_t) (hv.x() & 0x0f0f0f0fu), x0.x(), sh);
+                sh                  = q4_dp4a((int32_t) ((hv.x() >> 4) & 0x0f0f0f0fu), x0.y(), sh);
+                sh                  = q4_dp4a((int32_t) (hv.y() & 0x0f0f0f0fu), x0.z(), sh);
+                sh                  = q4_dp4a((int32_t) ((hv.y() >> 4) & 0x0f0f0f0fu), x0.w(), sh);
+                sl                  = q4_dp4a((int32_t) (lv.x() & 0x0f0f0f0fu), x0.x(), sl);
+                sl                  = q4_dp4a((int32_t) ((lv.x() >> 4) & 0x0f0f0f0fu), x0.y(), sl);
+                sl                  = q4_dp4a((int32_t) (lv.y() & 0x0f0f0f0fu), x0.z(), sl);
+                sl                  = q4_dp4a((int32_t) ((lv.y() >> 4) & 0x0f0f0f0fu), x0.w(), sl);
+                acc_hi[ti]          = sh;
+                acc_lo[ti]          = sl;
+            }
+        }
+    }
+    const auto             sg        = it.ndi.get_sub_group();
+    const uint16_t * const s_row_ptr = reinterpret_cast<const uint16_t *>(base + d.off_s_row);
+    const float            sr        = ln == 0 ? q4_f16_to_f32(s_row_ptr[log_r]) : 0.0f;
+    Q4_UNROLL for (int ti = 0; ti < TC; ++ti) {
+        if (ti < tc_n) {
+            const int32_t sh = sycl::reduce_over_group(sg, acc_hi[ti], sycl::plus<int32_t>());
+            const int32_t sl = sycl::reduce_over_group(sg, acc_lo[ti], sycl::plus<int32_t>());
+            if (ln == 0) {
+                const int32_t rid       = local_t0 + ti;
+                const int32_t exact_sum = (sh << 4) + sl - (a.x_sum[rid] << 7);
+                const float   val       = (float) exact_sum * (a.x_scale[rid] * sr);
+                q4k_fitq_store_epi(a.mm, log_r, a.t_off + rid, val);
+            }
+        }
+    }
+}
+
+// Path B, Kernel 0: Compute ||xq[rid]||_2 and zero per-row control fields.
+// Grid: (t_count, 1, 1), NT = 256, SLM = (256 / Q4_SYCL_SG) * sizeof(int32_t).
+inline void q4s_fitq_bp4_prep_body(const q4_item & it, unsigned char * lds, const q4a_fitq_sycl_bp4 & a) {
+    const int32_t rid = it.bx();
+    const int32_t tid = it.tid();
+    if (rid >= a.t_count) {
+        return;
+    }
+    const int32_t         k4_n   = a.mm.w.n_in >> 2;
+    const int32_t * const xq_row = a.xq + (int64_t) rid * k4_n;
+    int32_t               sq     = 0;
+    for (int32_t k4 = tid; k4 < k4_n; k4 += q4s_bp4_nt) {
+        const int32_t v = xq_row[k4];
+        sq              = q4_dp4a(v, v, sq);
+    }
+    const auto        sg   = it.ndi.get_sub_group();
+    sq                     = sycl::reduce_over_group(sg, sq, sycl::plus<int32_t>());
+    int32_t * const   s_sq = reinterpret_cast<int32_t *>(lds);
+    const int32_t     sgi  = q4_warp_id(it);
+    const int32_t     ln   = (int32_t) q4_lane(it);
+    constexpr int32_t nsg  = q4s_bp4_nt / Q4_SYCL_SG;
+    if (ln == 0) {
+        s_sq[sgi] = sq;
+    }
+    q4_sync(it);
+    if (tid == 0) {
+        int32_t tot = 0;
+        for (int32_t w = 0; w < nsg; ++w) {
+            tot += s_sq[w];
+        }
+        a.ctrl->x_norm2[rid]    = sycl::sqrt((float) tot);
+        a.ctrl->thresh[rid]     = -3.402823466e+38f;
+        a.ctrl->best_seed[rid]  = 0ull;
+        a.ctrl->best_exact[rid] = 0ull;
+        a.ctrl->non_finite[rid] = sycl::isfinite(a.x_scale[rid]) ? 0u : 1u;
+    }
+}
+
+// Path B, Kernel 1: Read ONLY hi_plane (half DRAM, coalesced 256B/512B loads), store dot_hi, track best midpoint seed.
+// Grid: (ceil(N / (256 / Q4_SYCL_SG)), ceil(t_count / TC), 1), NT = 256, SLM = TC * rows_per_wg * sizeof(uint64_t).
+template <int TC>
+inline void q4s_fitq_bp4_stage1_body(const q4_item & it, unsigned char * lds, const q4a_fitq_sycl_bp4 & a) {
+    constexpr int rows_per_wg = q4s_bp4_nt / Q4_SYCL_SG;
+    const int32_t N           = a.mm.w.n_out;
+    const int32_t K           = a.mm.w.n_in;
+    const int32_t tid         = it.tid();
+    const int32_t sgi         = q4_warp_id(it);
+    const int32_t ln          = (int32_t) q4_lane(it);
+    const int32_t local_t0    = it.by() * TC;
+    const int32_t log_r       = it.bx() * rows_per_wg + sgi;
+    if (local_t0 >= a.t_count || a.mm.w.data == nullptr) {
+        return;
+    }
+    const int32_t    tc_n   = (a.t_count - local_t0) < TC ? (a.t_count - local_t0) : TC;
+    uint64_t * const s_best = reinterpret_cast<uint64_t *>(lds);
+    if (ln == 0) {
+        Q4_UNROLL for (int ti = 0; ti < TC; ++ti) {
+            s_best[ti * rows_per_wg + sgi] = 0ull;
+        }
+    }
+    if (log_r < N) {
+        const uint8_t * const    base     = a.mm.w.data;
+        const q4_fitq_slice_desc d        = a.mm.w.fitq[0];
+        const int32_t            k4_n     = K >> 2;
+        const int32_t            u4_n     = K >> 5;
+        const uint64_t           row_half = (uint64_t) (K >> 1);
+        const uint8_t * const    hi_row   = base + d.off_streams + (uint64_t) log_r * row_half;
+        const int32_t * const    xq_base  = a.xq + (int64_t) local_t0 * k4_n;
+
+        int32_t acc[TC];
+        Q4_UNROLL for (int ti = 0; ti < TC; ++ti) {
+            acc[ti] = 0;
+        }
+        if constexpr (TC == 1) {
+            int32_t s  = 0;
+            int32_t u4 = ln;
+            for (; u4 + Q4_SYCL_SG < u4_n; u4 += 2 * Q4_SYCL_SG) {
+                const sycl::uint4 h0  = *reinterpret_cast<const sycl::uint4 *>(hi_row + (uint64_t) u4 * 16ull);
+                const sycl::uint4 h1  = *reinterpret_cast<const sycl::uint4 *>(hi_row + (uint64_t) (u4 + Q4_SYCL_SG) * 16ull);
+                const int32_t     k4a = u4 << 3;
+                const int32_t     k4b = (u4 + Q4_SYCL_SG) << 3;
+                const sycl::int4  xa0 = *reinterpret_cast<const sycl::int4 *>(xq_base + k4a);
+                const sycl::int4  xa1 = *reinterpret_cast<const sycl::int4 *>(xq_base + k4a + 4);
+                const sycl::int4  xb0 = *reinterpret_cast<const sycl::int4 *>(xq_base + k4b);
+                const sycl::int4  xb1 = *reinterpret_cast<const sycl::int4 *>(xq_base + k4b + 4);
+                s                     = q4s_bp4_dp32(h0, xa0, xa1, s);
+                s                     = q4s_bp4_dp32(h1, xb0, xb1, s);
+            }
+            for (; u4 < u4_n; u4 += Q4_SYCL_SG) {
+                const sycl::uint4 h0  = *reinterpret_cast<const sycl::uint4 *>(hi_row + (uint64_t) u4 * 16ull);
+                const int32_t     k4a = u4 << 3;
+                const sycl::int4  xa0 = *reinterpret_cast<const sycl::int4 *>(xq_base + k4a);
+                const sycl::int4  xa1 = *reinterpret_cast<const sycl::int4 *>(xq_base + k4a + 4);
+                s                     = q4s_bp4_dp32(h0, xa0, xa1, s);
+            }
+            acc[0] = s;
+        } else {
+            for (int32_t u4 = ln; u4 < u4_n; u4 += Q4_SYCL_SG) {
+                const sycl::uint4 hv = *reinterpret_cast<const sycl::uint4 *>(hi_row + (uint64_t) u4 * 16ull);
+                const int32_t     k4 = u4 << 3;
+                Q4_UNROLL for (int ti = 0; ti < TC; ++ti) {
+                    if (ti < tc_n) {
+                        const sycl::int4 x0 = *reinterpret_cast<const sycl::int4 *>(xq_base + (int64_t) ti * k4_n + k4);
+                        const sycl::int4 x1 = *reinterpret_cast<const sycl::int4 *>(xq_base + (int64_t) ti * k4_n + k4 + 4);
+                        acc[ti]             = q4s_bp4_dp32(hv, x0, x1, acc[ti]);
+                    }
+                }
+            }
+        }
+        if ((K & 16) != 0 && ln == 0) {
+            const sycl::uint2 hv = *reinterpret_cast<const sycl::uint2 *>(hi_row + (uint64_t) u4_n * 16ull);
+            const int32_t     k4 = u4_n << 3;
+            Q4_UNROLL for (int ti = 0; ti < TC; ++ti) {
+                if (ti < tc_n) {
+                    const sycl::int4 x0 = *reinterpret_cast<const sycl::int4 *>(xq_base + (int64_t) ti * k4_n + k4);
+                    int32_t          sh = acc[ti];
+                    sh                  = q4_dp4a((int32_t) (hv.x() & 0x0f0f0f0fu), x0.x(), sh);
+                    sh                  = q4_dp4a((int32_t) ((hv.x() >> 4) & 0x0f0f0f0fu), x0.y(), sh);
+                    sh                  = q4_dp4a((int32_t) (hv.y() & 0x0f0f0f0fu), x0.z(), sh);
+                    sh                  = q4_dp4a((int32_t) ((hv.y() >> 4) & 0x0f0f0f0fu), x0.w(), sh);
+                    acc[ti]             = sh;
+                }
+            }
+        }
+        const auto             sg        = it.ndi.get_sub_group();
+        const uint16_t * const s_row_ptr = reinterpret_cast<const uint16_t *>(base + d.off_s_row);
+        const float            sr        = ln == 0 ? q4_f16_to_f32(s_row_ptr[log_r]) : 0.0f;
+        Q4_UNROLL for (int ti = 0; ti < TC; ++ti) {
+            if (ti < tc_n) {
+                const int32_t sh = sycl::reduce_over_group(sg, acc[ti], sycl::plus<int32_t>());
+                if (ln == 0) {
+                    const int32_t rid = local_t0 + ti;
+                    a.dot_hi_buf[(int64_t) (a.t_off + rid) * a.mm.ldy + log_r] = sh;
+                    const float mid = (16.0f * (float) sh - 120.5f * (float) a.x_sum[rid]) * (a.x_scale[rid] * sr);
+                    if (!sycl::isfinite(mid)) {
+                        q4s_bp4_atomic_or_u32(&a.ctrl->non_finite[rid], 1u);
+                    } else {
+                        s_best[ti * rows_per_wg + sgi] = q4s_bp4_pack(mid, log_r);
+                    }
+                }
+            }
+        }
+    }
+    q4_sync(it);
+    if (tid < tc_n) {
+        uint64_t wg_best = 0ull;
+        for (int i = 0; i < rows_per_wg; ++i) {
+            const uint64_t v = s_best[tid * rows_per_wg + i];
+            if (v > wg_best) {
+                wg_best = v;
+            }
+        }
+        const int32_t rid = local_t0 + tid;
+        if (wg_best > a.ctrl->best_seed[rid]) {
+            q4s_bp4_atomic_max_u64(&a.ctrl->best_seed[rid], wg_best);
+        }
+    }
+}
+
+// Path B, Kernel 2: Exact lo_plane evaluation of the best midpoint seed row to establish a tight threshold.
+// Grid: (t_count, 1, 1), NT = 64, SLM = (64 / Q4_SYCL_SG) * sizeof(int32_t).
+inline void q4s_fitq_bp4_seed_body(const q4_item & it, unsigned char * lds, const q4a_fitq_sycl_bp4 & a) {
+    const int32_t rid = it.bx();
+    const int32_t tid = it.tid();
+    if (rid >= a.t_count || a.mm.w.data == nullptr) {
+        return;
+    }
+    const int32_t  N      = a.mm.w.n_out;
+    const int32_t  K      = a.mm.w.n_in;
+    const uint64_t pk_s   = a.ctrl->best_seed[rid];
+    int32_t        r_seed = (pk_s != 0ull) ? (int32_t) (0xFFFFFFFFu - (uint32_t) pk_s) : 0;
+    if (r_seed < 0 || r_seed >= N) {
+        r_seed = 0;
+    }
+    const uint8_t * const    base     = a.mm.w.data;
+    const q4_fitq_slice_desc d        = a.mm.w.fitq[0];
+    const int32_t            k4_n     = K >> 2;
+    const int32_t            u4_n     = K >> 5;
+    const uint64_t           row_half = (uint64_t) (K >> 1);
+    const uint8_t * const    lo_row =
+        base + d.off_streams + (uint64_t) a.full_n_out * row_half + (uint64_t) r_seed * row_half;
+    const int32_t * const xq_row = a.xq + (int64_t) rid * k4_n;
+
+    int32_t dlo = 0;
+    for (int32_t u4 = tid; u4 < u4_n; u4 += 64) {
+        const sycl::uint4 pv = *reinterpret_cast<const sycl::uint4 *>(lo_row + (uint64_t) u4 * 16ull);
+        const sycl::int4  x0 = *reinterpret_cast<const sycl::int4 *>(xq_row + (u4 << 3));
+        const sycl::int4  x1 = *reinterpret_cast<const sycl::int4 *>(xq_row + (u4 << 3) + 4);
+        dlo                  = q4s_bp4_dp32(pv, x0, x1, dlo);
+    }
+    if ((K & 16) != 0 && tid == 0) {
+        const sycl::uint2 pv = *reinterpret_cast<const sycl::uint2 *>(lo_row + (uint64_t) u4_n * 16ull);
+        const sycl::int4  x0 = *reinterpret_cast<const sycl::int4 *>(xq_row + (u4_n << 3));
+        dlo                  = q4_dp4a((int32_t) (pv.x() & 0x0f0f0f0fu), x0.x(), dlo);
+        dlo                  = q4_dp4a((int32_t) ((pv.x() >> 4) & 0x0f0f0f0fu), x0.y(), dlo);
+        dlo                  = q4_dp4a((int32_t) (pv.y() & 0x0f0f0f0fu), x0.z(), dlo);
+        dlo                  = q4_dp4a((int32_t) ((pv.y() >> 4) & 0x0f0f0f0fu), x0.w(), dlo);
+    }
+    const auto        sg    = it.ndi.get_sub_group();
+    dlo                     = sycl::reduce_over_group(sg, dlo, sycl::plus<int32_t>());
+    int32_t * const   s_dlo = reinterpret_cast<int32_t *>(lds);
+    constexpr int32_t nsg   = 64 / Q4_SYCL_SG;
+    if (q4_lane(it) == 0) {
+        s_dlo[q4_warp_id(it)] = dlo;
+    }
+    q4_sync(it);
+    if (tid == 0) {
+        int32_t tot = 0;
+        for (int32_t w = 0; w < nsg; ++w) {
+            tot += s_dlo[w];
+        }
+        const uint16_t * const s_row_ptr = reinterpret_cast<const uint16_t *>(base + d.off_s_row);
+        const float            sr        = q4_f16_to_f32(s_row_ptr[r_seed]);
+        const int32_t          dh        = a.dot_hi_buf[(int64_t) (a.t_off + rid) * a.mm.ldy + r_seed];
+        const int32_t          exact_sum = (dh << 4) + tot - (a.x_sum[rid] << 7);
+        const float            val       = (float) exact_sum * (a.x_scale[rid] * sr);
+        if (!sycl::isfinite(val)) {
+            q4s_bp4_atomic_or_u32(&a.ctrl->non_finite[rid], 1u);
+        } else {
+            a.ctrl->thresh[rid]     = val;
+            a.ctrl->best_exact[rid] = q4s_bp4_pack(val, r_seed);
+        }
+    }
+}
+
+// Path B, Kernel 3: Cauchy-Schwarz survivor scan + exact lo_plane refinement per subgroup.
+// Grid: (64, t_count, 1), NT = 256.
+inline void q4s_fitq_bp4_stage2_body(const q4_item & it, const q4a_fitq_sycl_bp4 & a) {
+    const int32_t rid = it.by();
+    const int32_t tid = it.tid();
+    if (rid >= a.t_count || a.mm.w.data == nullptr) {
+        return;
+    }
+    const int32_t            N         = a.mm.w.n_out;
+    const int32_t            K         = a.mm.w.n_in;
+    const uint8_t * const    base      = a.mm.w.data;
+    const q4_fitq_slice_desc d         = a.mm.w.fitq[0];
+    const uint16_t * const   s_row_ptr = reinterpret_cast<const uint16_t *>(base + d.off_s_row);
+    const int32_t * const    dh_row    = a.dot_hi_buf + (int64_t) (a.t_off + rid) * a.mm.ldy;
+    const int32_t            k4_n      = K >> 2;
+    const int32_t            u4_n      = K >> 5;
+    const uint64_t           row_half  = (uint64_t) (K >> 1);
+    const uint8_t * const    lo_base   = base + d.off_streams + (uint64_t) a.full_n_out * row_half;
+    const int32_t * const    xq_row    = a.xq + (int64_t) rid * k4_n;
+    const auto               sg        = it.ndi.get_sub_group();
+    const int32_t            ln        = (int32_t) q4_lane(it);
+    const float              xs        = a.x_scale[rid];
+    const int32_t            xsum_i    = a.x_sum[rid];
+    const float              xsum_f    = (float) xsum_i;
+    const float              rad_k     = a.max_lo_n2 * a.ctrl->x_norm2[rid];
+    float                    thresh    = a.ctrl->thresh[rid];
+    uint64_t                 best_loc  = 0ull;
+
+    const int32_t stride = 64 * q4s_bp4_nt;
+    for (int32_t r0 = it.bx() * q4s_bp4_nt; r0 < N; r0 += stride) {
+        const int32_t r    = r0 + tid;
+        const bool    in_b = (r < N);
+        int32_t       dh   = 0;
+        float         sc   = 0.0f;
+        bool          hit  = false;
+        if (in_b) {
+            dh              = dh_row[r];
+            const float sr  = q4_f16_to_f32(s_row_ptr[r]);
+            sc              = xs * sr;
+            const float mid = (16.0f * (float) dh - 120.5f * xsum_f) * sc;
+            const float rad = rad_k * sycl::fabs(sc);
+            const float ub  = mid + rad + 1e-3f * sycl::fabs(mid) + 1e-3f * rad + 1e-4f;
+            if (!sycl::isfinite(mid) || !sycl::isfinite(ub)) {
+                q4s_bp4_atomic_or_u32(&a.ctrl->non_finite[rid], 1u);
+            } else {
+                hit = (ub >= thresh);
+            }
+        }
+        uint32_t mask = sycl::reduce_over_group(sg, hit ? (1u << (uint32_t) ln) : 0u, sycl::bit_or<uint32_t>());
+        while (mask != 0u) {
+            const uint32_t src = sycl::ctz(mask);
+            mask &= (mask - 1u);
+            const int32_t         r_s    = sycl::select_from_group(sg, r, src);
+            const int32_t         dh_s   = sycl::select_from_group(sg, dh, src);
+            const float           sc_s   = sycl::select_from_group(sg, sc, src);
+            const uint8_t * const lo_row = lo_base + (uint64_t) r_s * row_half;
+            int32_t               dlo    = 0;
+            for (int32_t u4 = ln; u4 < u4_n; u4 += Q4_SYCL_SG) {
+                const sycl::uint4 pv = *reinterpret_cast<const sycl::uint4 *>(lo_row + (uint64_t) u4 * 16ull);
+                const sycl::int4  x0 = *reinterpret_cast<const sycl::int4 *>(xq_row + (u4 << 3));
+                const sycl::int4  x1 = *reinterpret_cast<const sycl::int4 *>(xq_row + (u4 << 3) + 4);
+                dlo                  = q4s_bp4_dp32(pv, x0, x1, dlo);
+            }
+            if ((K & 16) != 0 && ln == 0) {
+                const sycl::uint2 pv = *reinterpret_cast<const sycl::uint2 *>(lo_row + (uint64_t) u4_n * 16ull);
+                const sycl::int4  x0 = *reinterpret_cast<const sycl::int4 *>(xq_row + (u4_n << 3));
+                dlo                  = q4_dp4a((int32_t) (pv.x() & 0x0f0f0f0fu), x0.x(), dlo);
+                dlo                  = q4_dp4a((int32_t) ((pv.x() >> 4) & 0x0f0f0f0fu), x0.y(), dlo);
+                dlo                  = q4_dp4a((int32_t) (pv.y() & 0x0f0f0f0fu), x0.z(), dlo);
+                dlo                  = q4_dp4a((int32_t) ((pv.y() >> 4) & 0x0f0f0f0fu), x0.w(), dlo);
+            }
+            dlo = sycl::reduce_over_group(sg, dlo, sycl::plus<int32_t>());
+            if (ln == 0) {
+                const int32_t exact_sum = (dh_s << 4) + dlo - (xsum_i << 7);
+                const float   val       = (float) exact_sum * sc_s;
+                if (!sycl::isfinite(val)) {
+                    q4s_bp4_atomic_or_u32(&a.ctrl->non_finite[rid], 1u);
+                } else {
+                    const uint64_t pk = q4s_bp4_pack(val, r_s);
+                    if (pk > best_loc) {
+                        best_loc = pk;
+                    }
+                    if (val > thresh) {
+                        thresh = val;
+                    }
+                }
+            }
+            thresh = sycl::group_broadcast(sg, thresh, 0);
+        }
+    }
+    if (ln == 0 && best_loc > a.ctrl->best_exact[rid]) {
+        q4s_bp4_atomic_max_u64(&a.ctrl->best_exact[rid], best_loc);
+    }
+}
+
+// Path B, Kernel 4: Unpack final argmax token IDs into ctrl->out_argmax[0..t_count-1].
+// Grid: (1, 1, 1), NT = 32.
+inline void q4s_fitq_bp4_fin_body(const q4_item & it, const q4a_fitq_sycl_bp4 & a) {
+    const int32_t rid = it.tid();
+    if (rid >= a.t_count) {
+        return;
+    }
+    const uint64_t pk = a.ctrl->best_exact[rid];
+    if (a.ctrl->non_finite[rid] != 0u || pk == 0ull) {
+        a.ctrl->out_argmax[rid] = -1;
+    } else {
+        a.ctrl->out_argmax[rid] = (int32_t) (0xFFFFFFFFu - (uint32_t) pk);
+    }
+}

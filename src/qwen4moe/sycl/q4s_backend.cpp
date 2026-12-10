@@ -64,6 +64,9 @@ void        q4s_argmax_rows(sycl::queue & q, const float * logits, int32_t n_row
 // FITQ 1.0 launchers (sycl/q4s_fitq.cpp): canonical (--repeatable) + fast A8 dp4a / INT8 XMX
 void        q4s_fitq_mm(sycl::queue & q, const q4a_mm & a, float * scratch, uint64_t scratch_floats,
                         const q4_gpu_caps * caps, bool fast);
+void        q4s_fitq_mm_bp4(sycl::queue & q, const q4a_mm & a, float * scratch, uint64_t scratch_floats,
+                            const q4_gpu_caps * caps, int32_t full_n_out, float max_lo_n2, void * ctrl_dev,
+                            bool do_argmax);
 void        q4s_fitq_mm_fast_swiglu_bf16(sycl::queue & q, const q4a_mm & a, float * scratch, uint64_t scratch_floats,
                                          const q4_gpu_caps * caps);
 void        q4s_fitq_moe_up(sycl::queue & q, const q4a_moe & a, float * scratch, uint64_t scratch_floats,
@@ -450,6 +453,23 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
     void     set_prompt_fast(bool on) override { prompt_fast_ = on; }
     void     set_fast_class(uint32_t cls) override { fast_cls_ = cls; }
+    void     set_bp4_head(int dev, const uint8_t * dptr, int32_t n_out, float max_lo_n2, void * ctrl) override {
+        if (dev < 0) {
+            return;
+        }
+        const size_t idx = (size_t) dev;
+        if (idx >= bp4_head_dptr_.size()) {
+            bp4_head_dptr_.resize(idx + 1, nullptr);
+            bp4_head_n_out_.resize(idx + 1, 0);
+            bp4_head_max_lo_n2_.resize(idx + 1, 0.0f);
+            bp4_ctrl_.resize(idx + 1, nullptr);
+        }
+        bp4_head_dptr_[idx]      = dptr;
+        bp4_head_n_out_[idx]     = n_out;
+        bp4_head_max_lo_n2_[idx] = max_lo_n2;
+        bp4_ctrl_[idx]           = ctrl;
+    }
+    void     set_head_argmax(bool on) override { head_argmax_ = on; }
     void set_kernels2(bool on) override {
         kernels2_ = on;
         k2_ever_on_ |= on;
@@ -514,10 +534,20 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 const bool          use_fast =
                     fitq_fast_ && (fast_ || (a.T > 8 && prompt_fast_) || ((fast_cls_ & q4fast_gdn) != 0 && any_fast_));
                 const q4_gpu_caps & gc       = gpu_caps(l.dev);
+                const bool          use_bp4  = a.tiles == nullptr && l.dev >= 0 &&
+                                      (size_t) l.dev < bp4_head_dptr_.size() &&
+                                      bp4_head_dptr_[(size_t) l.dev] != nullptr &&
+                                      a.w.data == bp4_head_dptr_[(size_t) l.dev];
                 const uint64_t      min_f    = q4_fitq_mm_min_floats(a.T, a.w.n_in, a.w.n_out, a.w.fitq_rot_out,
-                                                                     a.tiles != nullptr, use_fast, &gc);
+                                                                     a.tiles != nullptr, use_fast || use_bp4, &gc);
                 uint64_t            cap_f    = 0;
                 float *             buf      = fitq_buf(l.dev, min_f, cap_f);
+                if (use_bp4) {
+                    q4s_fitq_mm_bp4(q, a, buf, cap_f, &gc, bp4_head_n_out_[(size_t) l.dev],
+                                    bp4_head_max_lo_n2_[(size_t) l.dev], bp4_ctrl_[(size_t) l.dev],
+                                    use_fast && head_argmax_);
+                    return;
+                }
                 q4s_fitq_mm(q, a, buf, cap_f, &gc, use_fast);
             });
             return;
@@ -1508,9 +1538,14 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     std::vector<uint64_t> q8_n_;
     std::vector<float *>  fitq_;
     std::vector<uint64_t> fitq_n_;
-    std::vector<void *>   tc_;
-    std::vector<size_t>   tc_n_;
-    bool                  pf_x_valid_ = false;
+    std::vector<void *>           tc_;
+    std::vector<size_t>           tc_n_;
+    std::vector<const uint8_t *>  bp4_head_dptr_;
+    std::vector<int32_t>          bp4_head_n_out_;
+    std::vector<float>            bp4_head_max_lo_n2_;
+    std::vector<void *>           bp4_ctrl_;
+    bool                          head_argmax_   = false;
+    bool                          pf_x_valid_    = false;
     int                   pf_x_dev_   = -1;
     const float *         pf_x_ptr_   = nullptr;
     const int32_t *       pf_x_cols_  = nullptr;
