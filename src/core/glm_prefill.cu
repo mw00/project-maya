@@ -32,6 +32,7 @@
 #include "maya/kernels/dequant_bf16.hpp"
 #include "maya/kernels/exl3.hpp"
 #include "maya/kernels/glm_batch.hpp"
+#include "maya/kernels/glm_v100.hpp"
 #include "maya/kernels/iq_kernels.hpp"
 #include "maya/platform/env_switch.hpp"
 #if defined(MAYA_USE_HIP)
@@ -339,21 +340,30 @@ bool wmma_env_on() {
     }();
     return want;
 }
+bool wmma_v100_enabled() {
+    if (!maya::kernels::glm_v100::compiled()) return false;
+    static const bool want = [] {
+        const char* v = getenv("MAYA_PF_WMMA");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return want;
+}
+bool v100_cur_wmma_on() {
+    if (!wmma_v100_enabled()) return false;
+    int dev = 0;
+    return cudaGetDevice(&dev) == cudaSuccess && maya::kernels::glm_v100::gemm_iq_f16_grouped_supported(dev);
+}
 bool moe_wmma_on(int gu_type, int d_type, int E, int nff) {
 #if defined(MAYA_USE_HIP)
     (void) gu_type; (void) d_type; (void) E; (void) nff;
     return false;
 #else
-    if (!wmma_env_on()) return false;
-    // the gate/up product's K is E (its tile is 256 values wide); the down product's K is n_ff, where the IQ4_NL and
-    // Q2_0 kernels work on 32- and 64-value blocks (K % 128) and the IQ3_*/IQ2_S half-superblock decoders on
-    // 128-value halves of a 256-value superblock (K % 256)
-    const bool gu_ok = (gu_type == 18 || gu_type == 21 || gu_type == 22 || gu_type == 23) && E % 256 == 0;
-    const bool dn_ok = (d_type == 20 || d_type == 42) ? nff % 128 == 0
-                                                      : (d_type == 18 || d_type == 21 || d_type == 22) && nff % 256 == 0;
-    if (!gu_ok || !dn_ok) return false;
+    const bool env_on = wmma_env_on();
+    const bool v100_on = wmma_v100_enabled();
+    if (!env_on && !v100_on) return false;
     static thread_local int probed = -1;
     static thread_local bool ok = false;
+    static thread_local bool ok_v100 = false;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return false;
     if (dev != probed) {
@@ -362,11 +372,23 @@ bool moe_wmma_on(int gu_type, int d_type, int E, int nff) {
         int major = 0, minor = 0;
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-        ok = major == 7 && minor == 0 && maya::kernels::gemm_iq_f16_grouped_supported(dev);
+        ok_v100 = v100_on && maya::kernels::glm_v100::gemm_iq_f16_grouped_supported(dev);
+        ok = ok_v100 || (env_on && major == 7 && minor == 0 && maya::kernels::gemm_iq_f16_grouped_supported(dev));
         probed = dev;
-        if (ok) std::fprintf(stderr, "glm prefill: Volta grouped-WMMA prompt experts on (CUDA%d)\n", dev);
+        if (ok) std::fprintf(stderr, "glm prefill: Volta grouped-WMMA prompt experts on (CUDA%d%s)\n",
+                             dev, ok_v100 ? ", v100-iq" : "");
     }
-    return ok;
+    if (!ok) return false;
+    // the gate/up product's K is E (its tile is 256 values wide); the down product's K is n_ff, where the IQ4_NL and
+    // Q2_0 kernels work on 32- and 64-value blocks (K % 128) and the IQ3_*/IQ2_S/IQ2_XXS half-superblock decoders on
+    // 128-value halves of a 256-value superblock (K % 256)
+    const bool gu_ok = ((ok_v100 && gu_type == 16) || gu_type == 18 || gu_type == 21 || gu_type == 22 || gu_type == 23) &&
+                       E % 256 == 0;
+    const bool dn_ok = (d_type == 20 || d_type == 42) ? nff % 128 == 0
+                                                      : ((ok_v100 && d_type == 16) || d_type == 18 || d_type == 21 ||
+                                                         d_type == 22) &&
+                                                            nff % 256 == 0;
+    return gu_ok && dn_ok;
 #endif
 }
 // whether MMQ multiplies an expert matrix of this type here: an instance for it, and on a V100 its sm_70 code (B14.2)
@@ -433,7 +455,9 @@ DenseBufs carve_dense(Carve& c, size_t T, const Glm5Geometry& g) {
 // tokens) and the light kernels' most; never more than the chunk routes.
 // (MAYA_GLM_PREFILL_WINDOW=<rows> sets it, at least the floor; 0 = every routed row, the layout before the window)
 int moe_window_rows(size_t T, const Glm5Geometry& g) {
-    const size_t all = T * (size_t) g.n_exp_used, floor = std::max(T, (size_t) kLightMax * kLightRows);
+    const size_t all = T * (size_t) g.n_exp_used;
+    const size_t floor = v100_cur_wmma_on() ? std::max(T, (size_t) 16384)
+                                            : std::max(T, (size_t) kLightMax * kLightRows);
     static const long long env = [] {
         const char* v = getenv("MAYA_GLM_PREFILL_WINDOW");
         return v ? std::atoll(v) : -1LL;
@@ -480,7 +504,7 @@ MoeBufs carve_moe(Carve& c, size_t T, size_t sub, const Glm5Geometry& g) {
         h_bytes = std::max(h_bytes, maya::prefill::rdna4::act_bytes(W, g.n_ff_exp));
     }
 #endif
-    if (wmma_env_on()) {   // the WMMA branch's FP16 activation windows (a part's rows, at most W): 2 bytes a value
+    if (wmma_env_on() || v100_cur_wmma_on()) {   // the WMMA branch's FP16 activation windows (a part's rows, at most W): 2 bytes a value
                            // where the q8_1 layout reserves 1.125 (block_q8_1_mmq is 144 bytes per 128 values)
         x_bytes = std::max(x_bytes, (size_t) W * (size_t) g.n_embd * 2);
         h_bytes = std::max(h_bytes, (size_t) W * (size_t) g.n_ff_exp * 2);
@@ -787,6 +811,8 @@ struct Glm5Model::PrefillState {
     size_t region_bytes = 0;
     int T_bound = 0;                 // the chunk the pointers are carved for (<= T)
     int sub = kSub;                  // ... and its mixer sub-batch (mixer_sub)
+    int sub_kda = kSub;              // Volta: independent KDA sub-batch within S->uni
+    int sub_dense = kSub;            // Volta: independent dense-FFN sub-batch within S->uni
     size_t need = 0;                 // ... and the bytes of the region that layout uses
     uint64_t dropped = 0;            // experts the lending evicted from VRAM (cumulative)
     uint64_t moved = 0;              // ... of which a lent slot's expert took a colder one's slot instead
@@ -1420,8 +1446,8 @@ bool Glm5Model::prefill_setup(std::string& err) {
     // MAYA_GLM_PREFILL_MB=<MB> fixes what may be lent.
     const std::string mode = prefill_mode();
     const bool is_auto = mode == "auto";
-    const int64_t auto_max = n_parts_ == 1 ? 32768 : 8192;
-    const int64_t ceiling = is_auto ? auto_max : (int64_t) std::atoll(mode.c_str());
+    int64_t auto_max = n_parts_ == 1 ? 32768 : 8192;
+    int64_t ceiling = is_auto ? auto_max : (int64_t) std::atoll(mode.c_str());
     // the pool to come: `per` slots a layer over the tier layers, as fast_setup sizes it from the same free VRAM
     size_t dev_free = 0, dev_total = 0;
     cudaMemGetInfo(&dev_free, &dev_total);
@@ -1444,6 +1470,14 @@ bool Glm5Model::prefill_setup(std::string& err) {
     avail -= std::min(avail, mmq_scratch_reserve());
     int64_t per = std::min<int64_t>(g.n_expert, (int64_t) (avail / std::max<size_t>(1, blob_sum)));
     while (per > 0 && (size_t) per * stride_sum > avail) --per;
+    // Volta multi-GPU resident split: cap auto chunks to 2048 so the prompt workspace (with W=2048) fits in free
+    // VRAM without evicting experts (complete_pool stays true) while 8K runs in 4x2048 chunks across all V100s.
+    const bool v100_res_split = is_auto && n_parts_ >= 2 && g.mhc() &&
+                                maya::kernels::glm_v100::is_sm70_device(dev_) && per >= g.n_expert;
+    if (v100_res_split && ceiling > 2048) {
+        auto_max = 2048;
+        ceiling = 2048;
+    }
     const char* pct_env = getenv("MAYA_PREFILL_LEND_PCT");
     const char* mb_env = getenv("MAYA_GLM_PREFILL_MB");
     const size_t fixed_bytes = mb_env ? (size_t) (std::atof(mb_env) * 1048576.0) : SIZE_MAX;
@@ -1467,7 +1501,7 @@ bool Glm5Model::prefill_setup(std::string& err) {
         size_t bufs = pu.first + pu.second + (size_t) w16_elems * 2 + (size_t) w32_elems * 4 + ws_bytes + gbuf + 4096;
         if (const char* v = getenv("MAYA_GLM_VISION_LEND_MB"); v != nullptr && dev_ == 0)
             bufs = std::max(bufs, (size_t) std::max(0LL, std::atoll(v)) << 20);
-        const size_t margin = std::max<size_t>((size_t) 1 << 30, 2 * stride_sum);
+        const size_t margin = std::max<size_t>(v100_res_split ? ((size_t) 384 << 20) : ((size_t) 1 << 30), 2 * stride_sum);
         const int tail = (int) ((bufs + stride_sum - 1) / stride_sum);
         complete = avail > margin &&
                    glmfast::complete_pool_slots(avail - margin, stride_sum, g.n_expert, gf::kSpares, tail) > 0;
@@ -1845,7 +1879,8 @@ bool Glm5Model::prefill_carve(int Tn, int64_t end) {
     const Glm5Geometry& g = g_;
     const size_t T = (size_t) Tn, E = (size_t) g.n_embd;
     S->sub = mixer_sub(T, g, S->has_kda, S->has_dsa, S->has_dense, S->has_moe, S->max_pools, S->sub_env);
-    S->w16_elems = (Tn > S->sub || Tn > S->sh_sub()) ? S->w16_max_elems : S->w16_base_elems;
+    S->sub_kda = S->sub;
+    S->sub_dense = S->sub;
     // KV streaming: the stage holds the positions up to the prompt's end (whole pages), not the whole context - at 1M
     // positions the whole one is 1 GB a part, which every prompt would take from the expert pool
     size_t stage = (size_t) kv_stage_bytes_;
@@ -1855,6 +1890,30 @@ bool Glm5Model::prefill_carve(int Tn, int64_t end) {
     }
     S->kv_stage_rows = kv_ != nullptr && stage > 0 ? (int64_t) (stage / (size_t) (kv_->row_bytes + kv_->kpe_row_bytes)) : 0;
     const auto [pers, uni] = prefill_bytes_for(T, stage);
+    if (S->sub_env == 0 && v100_cur_wmma_on()) {
+        if (S->has_kda) {
+            int ts = S->sub;
+            for (int t2 = 2 * ts; t2 <= 4096 && (size_t) t2 <= T; t2 *= 2) {
+                Carve k;
+                carve_kda(k, (size_t) t2, g);
+                if (k.off > uni) break;
+                ts = t2;
+            }
+            S->sub_kda = ts;
+        }
+        if (S->has_dense) {
+            int ts = S->sub;
+            for (int t2 = 2 * ts; t2 <= 4096 && (size_t) t2 <= T; t2 *= 2) {
+                Carve d;
+                carve_dense(d, (size_t) t2, g);
+                if (d.off > uni) break;
+                ts = t2;
+            }
+            S->sub_dense = ts;
+        }
+    }
+    S->w16_elems = (Tn > std::min({S->sub, S->sub_kda, S->sub_dense}) || Tn > S->sh_sub()) ? S->w16_max_elems
+                                                                                           : S->w16_base_elems;
     Carve c{S->region};
     S->arena = c.take<uint8_t>(pers + uni);
     S->w16 = c.take<uint16_t>((size_t) S->w16_elems);
@@ -2403,7 +2462,8 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
     const auto sgemm_bf16_x16 = [&](const uint16_t* W, int N, int Kd, const float* xs, const uint16_t* x16, int ldx,
                                     float* Y, int ldy, int Tn, float alpha) {
 #if !defined(MAYA_USE_HIP)
-        if (prefill_bf16_tc_on() && Tn > 0 && (int64_t) N * Kd <= 2 * S->w32_elems) {
+        if ((prefill_bf16_tc_on() || (g.mhc() && maya::kernels::glm_v100::is_sm70_device(dev_))) &&
+            Tn > 0 && (int64_t) N * Kd <= 2 * S->w32_elems) {
             uint16_t* w16 = (uint16_t*) S->w32;
             gb::bf16_to_f16(W, w16, (int64_t) N * Kd, s);
             const cublasStatus_t st = cublasGemmEx(S->blas, CUBLAS_OP_T, CUBLAS_OP_N, N, Tn, Kd, &alpha, w16,
@@ -2469,26 +2529,40 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
     };
     const auto pre_cache_exl3 = [&](const WSlot* const* ws, const int* Ns, const int* Ks, int m,
                                     const uint16_t** out_ptrs, uint16_t*& scr_ptr, int64_t& scr_elems) {
+        const bool v100_q = maya::kernels::glm_v100::is_sm70_device(dev_);
         int64_t need_all = 0;
-        bool ok_exl3[8] = {};
+        uint8_t kind[8] = {};  // 0: skip, 1: exl3, 2: bf16/quantized (Volta)
         int max_K = 128;
+        bool has_uncached = false;
         for (int i = 0; i < m; ++i) {
             out_ptrs[i] = nullptr;
-            if (ws[i] != nullptr && ws[i]->q != nullptr && ws[i]->type == maya::kernels::exl3::kTypeEXL3 &&
-                Ns[i] % 128 == 0 && Ks[i] % 128 == 0) {
-                ok_exl3[i] = true;
+            if (ws[i] == nullptr || ws[i]->q == nullptr) continue;
+            if (ws[i]->type == maya::kernels::exl3::kTypeEXL3 && Ns[i] % 128 == 0 && Ks[i] % 128 == 0) {
+                kind[i] = 1;
                 need_all += (int64_t) Ns[i] * Ks[i];
+                max_K = std::max(max_K, Ks[i]);
+            } else if (v100_q) {
+                kind[i] = 2;
+                need_all += (int64_t) Ns[i] * Ks[i];
+                max_K = std::max(max_K, Ks[i]);
+            } else {
+                has_uncached = true;
                 max_K = std::max(max_K, Ks[i]);
             }
         }
-        const int64_t reserve = need_all <= S->w16_elems ? 0 : (int64_t) 128 * max_K;
+        const int64_t reserve = (!has_uncached && need_all <= S->w16_elems) ? 0 : (int64_t) 256 * max_K;
         int64_t off = 0;
         for (int i = 0; i < m; ++i) {
-            if (!ok_exl3[i]) continue;
+            if (!kind[i]) continue;
             const int64_t sz = (int64_t) Ns[i] * Ks[i];
             if (off + sz + reserve <= S->w16_elems) {
                 uint16_t* dst = S->w16 + off;
-                maya::kernels::exl3::reconstruct_rows(*(const maya::kernels::exl3::Mat*) ws[i]->q, dst, false, s);
+                if (kind[i] == 1)
+                    maya::kernels::exl3::reconstruct_rows(*(const maya::kernels::exl3::Mat*) ws[i]->q, dst, false, s);
+                else if (ws[i]->type == gf::kTypeBF16)
+                    gb::bf16_to_f16((const uint16_t*) ws[i]->q, dst, sz, s);
+                else
+                    glmpf::dequant16(ws[i]->type, ws[i]->q, 0, Ns[i], Ks[i], dst, s);
                 out_ptrs[i] = dst;
                 off += sz;
             }
@@ -3170,9 +3244,10 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         }
         uint16_t* const lat = kv_host != nullptr ? (uint16_t*) S->kv_stage : (uint16_t*) (state_ + dsa_lat_[(size_t) il]);
 
-        // ---- the mixer, in sub-batches of S->sub tokens (the recurrences carry their state across)
+        // ---- the mixer, in sub-batches of msub tokens (the recurrences carry their state across)
         if (g.arch == GlmArch::GlmDsa && !Ly.recr) { pio.skip_output = skip_output; if (!glmpf::dsa_layer(pio, il, err)) return false; if (glmfast::prefill_submit()) glmfast::submit_queued(s); } else {   // glm-dsa B9.6 (+ Windows HIP's MAYA_GLM_PREFILL_FLUSH kick, as below)
-        const bool w16_c = prefill_w16_cache_on() && T > S->sub;
+        const int msub = Ly.recr ? S->sub_kda : S->sub;
+        const bool w16_c = prefill_w16_cache_on() && T > msub;
         const uint16_t* kda_pre[4] = {};
         uint16_t* kda_scratch = S->w16;
         int64_t kda_scratch_elems = S->w16_elems;
@@ -3192,8 +3267,8 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             const int dKs[5] = {E, E, g.q_lora, g.q_lora, g.n_head * g.v_head};
             pre_cache_exl3(dws, dNs, dKs, 5, dsa_pre, dsa_scratch, dsa_scratch_elems);
         }
-        for (int t0 = 0; t0 < T; t0 += S->sub) {
-            const int tn = std::min(S->sub, T - t0);
+        for (int t0 = 0; t0 < T; t0 += msub) {
+            const int tn = std::min(msub, T - t0);
             const float* xs = S->x + (size_t) t0 * E;
             const uint16_t* x16 = S->x16 + (size_t) t0 * E;
             float* mixer = S->mixer + (size_t) t0 * E;
@@ -3225,7 +3300,16 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                     return n == 4 || n == 8 ? n : 0;
                 }();
                 float* Sl = state_ + kda_S_[(size_t) il];
-                if (kda_split > 0) {
+                static const bool kda_v100_on = [] {
+                    const char* v = getenv("MAYA_GLM_KDA_V100");
+                    return v == nullptr || std::atoi(v) != 0;
+                }();
+                if (kda_v100_on && kda_split > 0 && getenv("MAYA_GLM_KDA_SPLIT_CHECK") == nullptr &&
+                    maya::kernels::glm_v100::kda_rec_split(B.conv[0], B.conv[1], B.conv[2], B.g1, Ly.dt_bias, Ly.ssm_a,
+                                                           g.kda_lb, B.beta, Sl, B.g2, Ly.ssm_norm, g.norm_eps, g.n_head,
+                                                           tn, B.out16, s)) {
+                    // Volta 8-token tiled warp-shuffle KDA recurrence
+                } else if (kda_split > 0) {
                     static const bool chk = getenv("MAYA_GLM_KDA_SPLIT_CHECK") != nullptr;
                     const size_t sn = (size_t) g.n_head * 128 * 128, on = (size_t) tn * DI;
                     float* rs = nullptr;
@@ -3315,8 +3399,8 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                     hgemm_cached(dsa_pre[3], Ly.idx_q_b_x, g.idx_heads * g.idx_key, g.q_lora, B.qr16, g.q_lora, B.iq,
                                  g.idx_heads * g.idx_key, tn, dsa_scratch, dsa_scratch_elems);
                 else
-                    sgemm_bf16(Ly.idx_q_b, g.idx_heads * g.idx_key, g.q_lora, B.qr, g.q_lora, B.iq,
-                               g.idx_heads * g.idx_key, tn, 1.0f);
+                    sgemm_bf16_x16(Ly.idx_q_b, g.idx_heads * g.idx_key, g.q_lora, B.qr, B.qr16, g.q_lora, B.iq,
+                                   g.idx_heads * g.idx_key, tn, 1.0f);
                 S->mark("dsa_proj", s);
                 const int max_vis = (pt + tn) / kp;
                 // dsa_score + dsa_select in one pass where it runs (MAYA_GLM_PROMPT_DSA): the same cells
@@ -3351,7 +3435,25 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 } else
 #endif
 #if !defined(MAYA_USE_HIP)
-                if (prefill_bf16_tc_on() && (int64_t) g.qk_nope <= 2 * (int64_t) g.v_head) {
+                static const bool mla_v100_env = [] {
+                    const char* v = getenv("MAYA_GLM_MLA_V100");
+                    return v == nullptr || std::atoi(v) != 0;
+                }();
+                const bool v100_mla = mla_v100_env && g.mhc() && maya::kernels::glm_v100::is_sm70_device(dev_) &&
+                                      (int64_t) g.qk_nope <= 2 * (int64_t) g.v_head &&
+                                      2 * S->w32_elems >= (int64_t) g.n_head * g.kv_lora * std::max(g.qk_nope, g.v_head);
+                if (v100_mla) {
+                    uint16_t* const hp_q = (uint16_t*) B.attn;
+                    uint16_t* const mla_w16 = (uint16_t*) S->w32;
+                    maya::kernels::glm_v100::bf16_to_f16(Ly.k_b, mla_w16, (int64_t) g.n_head * g.kv_lora * g.qk_nope, s);
+                    maya::kernels::glm_v100::pack_heads_f16(B.q, hp_q, tn, g.n_head, g.qk_nope, s);
+                    blas_ck(cublasGemmStridedBatchedEx(
+                                S->blas, CUBLAS_OP_T, CUBLAS_OP_N, g.kv_lora, tn, g.qk_nope, &one, mla_w16, CUDA_R_16F,
+                                g.qk_nope, (long long) g.kv_lora * g.qk_nope, hp_q, CUDA_R_16F, g.qk_nope,
+                                (long long) tn * g.qk_nope, &zero, B.q_abs, CUDA_R_32F, g.n_head * g.kv_lora,
+                                g.kv_lora, g.n_head, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                            "q_abs v100 f16");
+                } else if (prefill_bf16_tc_on() && (int64_t) g.qk_nope <= 2 * (int64_t) g.v_head) {
                     uint16_t* const hp_q = (uint16_t*) B.attn;
                     pack_heads_bf16(B.q, hp_q, tn, g.n_head, g.qk_nope, s);
                     blas_ck(cublasGemmStridedBatchedEx(
@@ -3382,6 +3484,13 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                                        B.n_sel, g.n_sel_max(), g.n_head, g.kv_lora, 1.0f / std::sqrt((float) g.qk_nope), tn,
                                        B.ctx, s, lat_q8_);
                 else
+#else
+                if (v100_mla &&
+                    maya::kernels::glm_v100::mla_attn_wmma(B.q_abs, lat, B.cells, B.n_sel, g.n_sel_max(), g.n_head,
+                                                           g.kv_lora, 1.0f / std::sqrt((float) g.qk_nope), tn, B.ctx, s,
+                                                           lat_q8_)) {
+                    // Volta FP16-TC sparse MLA attention
+                } else
 #endif
                 gb::mla_attn(B.q_abs, lat, B.cells, B.n_sel, g.n_sel_max(), g.n_head,
                              g.kv_lora, 1.0f / std::sqrt((float) g.qk_nope), tn, B.ctx, s, lat_q8_);
@@ -3400,7 +3509,18 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 } else
 #endif
 #if !defined(MAYA_USE_HIP)
-                if (prefill_bf16_tc_on()) {
+                if (v100_mla) {
+                    uint16_t* const hp_c = (uint16_t*) B.q_abs;
+                    uint16_t* const mla_w16 = (uint16_t*) S->w32;
+                    maya::kernels::glm_v100::bf16_to_f16(Ly.v_b, mla_w16, (int64_t) g.n_head * g.v_head * g.kv_lora, s);
+                    maya::kernels::glm_v100::pack_heads_f16(B.ctx, hp_c, tn, g.n_head, g.kv_lora, s);
+                    blas_ck(cublasGemmStridedBatchedEx(
+                                S->blas, CUBLAS_OP_T, CUBLAS_OP_N, g.v_head, tn, g.kv_lora, &one, mla_w16, CUDA_R_16F,
+                                g.kv_lora, (long long) g.v_head * g.kv_lora, hp_c, CUDA_R_16F, g.kv_lora,
+                                (long long) tn * g.kv_lora, &zero, B.attn, CUDA_R_32F, g.n_head * g.v_head, g.v_head,
+                                g.n_head, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                            "mla out v100 f16");
+                } else if (prefill_bf16_tc_on()) {
                     uint16_t* const hp_c = (uint16_t*) B.q_abs;
                     pack_heads_bf16(B.ctx, hp_c, tn, g.n_head, g.kv_lora, s);
                     blas_ck(cublasGemmStridedBatchedEx(
@@ -3433,7 +3553,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
 #if defined(MAYA_USE_HIP)
                     if (!f16)   // with the FP16 products q_abs holds FP16 / the packed context
 #else
-                    if (!prefill_bf16_tc_on())
+                    if (!prefill_bf16_tc_on() && !v100_mla)
 #endif
                     dump_row("pf_qabs-" + Ls, B.q_abs, g.n_head * g.kv_lora, tn - 1);
                     dump_row("pf_ctx-" + Ls, B.ctx, g.n_head * g.kv_lora, tn - 1);
@@ -3492,8 +3612,8 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         }
 
         if (!Ly.moe) {
-            for (int t0 = 0; t0 < T; t0 += S->sub) {
-                const int tn = std::min(S->sub, T - t0);
+            for (int t0 = 0; t0 < T; t0 += S->sub_dense) {
+                const int tn = std::min(S->sub_dense, T - t0);
                 Carve c{S->uni};
                 DenseBufs B = carve_dense(c, (size_t) tn, g);
                 const uint16_t* x16 = S->x16 + (size_t) t0 * E;
@@ -3613,7 +3733,8 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         }();
         const auto lt_ok = [](int t) { return t == 16 || t == 18 || t == 19; };
         static const int light_layer = getenv("MAYA_GLM_PREFILL_LIGHT_LAYER") ? std::atoi(getenv("MAYA_GLM_PREFILL_LIGHT_LAYER")) : -1;
-        const int light_rows = lt_ok(Ly.gu_type) && lt_ok(Ly.d_type) && (light_layer < 0 || il == light_layer) ? light_env : 0;
+        const int light_rows = !v100_cur_wmma_on() && lt_ok(Ly.gu_type) && lt_ok(Ly.d_type) &&
+                               (light_layer < 0 || il == light_layer) ? light_env : 0;
         int n_light = 0, rows_mmq = 0;
         int b_pre = -1, rows_pre = 0, max_pre = 0;   // the prestaged set: its bounds, rows and largest expert
         const int pre_n = S->pre_layer == il ? (int) S->pre_e.size() : 0;
@@ -4226,19 +4347,32 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                         // covers W * E halves), the FP32 gate/up split through the clamped swiglu into Hq (its q8_1
                         // sizing covers W * n_ff halves), the down back into the window's OUTP rows.  The bounds are
                         // the set's from a and the activations start a rows back, as in the MMQ products' trick.
-                        auto* x16 = reinterpret_cast<uint16_t*>(M.Xq) - (size_t) a * E;
-                        auto* h16 = reinterpret_cast<uint16_t*>(M.Hq) - (size_t) a * nff;
-                        maya::kernels::exl3::rows_f16(S->x, E, M.row_tok + r0 + a, nrows, E, x16 + (size_t) a * E, s);
-                        if (!maya::kernels::gemm_iq_f16_grouped(Ly.gu_type, wbase + (size_t) i0 * stride, stride,
-                                2 * nff, E, x16, E, d_bounds + i0, i1 - i0, max_rows, GU - (size_t) a * (2 * nff),
-                                2 * nff, s)) {
+                        auto* x16 = reinterpret_cast<uint16_t*>(M.Xq) - (int64_t) a * E;
+                        auto* h16 = reinterpret_cast<uint16_t*>(M.Hq) - (int64_t) a * nff;
+                        maya::kernels::exl3::rows_f16(S->x, E, M.row_tok + r0 + a, nrows, E, x16 + (int64_t) a * E, s);
+                        const int avg_rows = std::max(1, nrows / std::max(1, i1 - i0));
+                        const bool gu_ok =
+                            maya::kernels::glm_v100::gemm_iq_f16_grouped(
+                                Ly.gu_type, wbase + (size_t) i0 * stride, stride, 2 * nff, E, x16, E,
+                                d_bounds + i0, i1 - i0, max_rows, GU - (int64_t) a * (2 * nff), 2 * nff, s, avg_rows,
+                                hb + i0) ||
+                            maya::kernels::gemm_iq_f16_grouped(
+                                Ly.gu_type, wbase + (size_t) i0 * stride, stride, 2 * nff, E, x16, E,
+                                d_bounds + i0, i1 - i0, max_rows, GU - (int64_t) a * (2 * nff), 2 * nff, s);
+                        if (!gu_ok) {
                             wmma_fell_back = true;
                             std::fprintf(stderr, "glm prefill: grouped WMMA rejected the gate/up shape, MMQ from here\n");
                         } else {
-                            gb::swiglu_rows_h16(GU, h16 + (size_t) a * nff, nrows, nff, g.swiglu_exp, s);
-                            if (!maya::kernels::gemm_iq_f16_grouped(Ly.d_type, wbase + (size_t) i0 * stride + Ly.down_off,
-                                    stride, E, nff, h16, nff, d_bounds + i0, i1 - i0, max_rows,
-                                    M.OUTP + (size_t) (o - a) * E, E, s)) {
+                            gb::swiglu_rows_h16(GU, h16 + (int64_t) a * nff, nrows, nff, g.swiglu_exp, s);
+                            float* Ydn = M.OUTP + ((int64_t) o - (int64_t) a) * E;
+                            const bool dn_ok =
+                                maya::kernels::glm_v100::gemm_iq_f16_grouped(
+                                    Ly.d_type, wbase + (size_t) i0 * stride + Ly.down_off, stride, E, nff, h16, nff,
+                                    d_bounds + i0, i1 - i0, max_rows, Ydn, E, s, avg_rows, hb + i0) ||
+                                maya::kernels::gemm_iq_f16_grouped(
+                                    Ly.d_type, wbase + (size_t) i0 * stride + Ly.down_off, stride, E, nff, h16, nff,
+                                    d_bounds + i0, i1 - i0, max_rows, Ydn, E, s);
+                            if (!dn_ok) {
                                 wmma_fell_back = true;
                                 std::fprintf(stderr, "glm prefill: grouped WMMA rejected the down shape, MMQ from here\n");
                             } else {
@@ -4350,7 +4484,8 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             return blas_dev[dev] - 1;
 #endif
         }();
-        const bool use_blas = blas_rows > 0 && !Ly.exl3 && mmq::to_f16_supported(Ly.gu_type) &&
+        const bool use_blas = blas_rows > 0 && !(wmma && !wmma_fell_back && getenv("MAYA_GLM_PREFILL_BLAS") == nullptr) &&
+                              !Ly.exl3 && mmq::to_f16_supported(Ly.gu_type) &&
                               mmq::to_f16_supported(Ly.d_type) && S->w16_mmq_elems >= (int64_t) 2 * nff * E + E;
         const auto run_blas_q = [&](const uint8_t* blob, int a, int nrows, int r0) {
             namespace x3 = maya::kernels::exl3;
@@ -5205,8 +5340,26 @@ int64_t Glm5Model::prefill_floor(int64_t nn, int call_min) const {
         return s;
     }();
     if (split_next_ == nullptr) return 1;
-    return std::max(maya::core::prefill_floor_chunks(nn, call_min, 256),
-                    maya::core::prefill_floor_chunks(nn, set.n, set.min_tokens));
+    int64_t fl = std::max(maya::core::prefill_floor_chunks(nn, call_min, 256),
+                          maya::core::prefill_floor_chunks(nn, set.n, set.min_tokens));
+    // Volta resident multi-GPU split: pipeline 2K as 3x~704 and 8K as 4x2048 when MAYA_GLM_PREFILL_MIN_CHUNKS is unset.
+    if (set.n <= 1 && g_.mhc() && nn >= 1024 && maya::kernels::glm_v100::is_sm70_device(dev_)) {
+        int res_parts = 0;
+        for (const Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
+            if (m->fast_ == nullptr) continue;
+            int nm = 0;
+            for (int il = m->l0_; il < m->l1_; ++il)
+                if (m->fast_->L[(size_t) il].moe) ++nm;
+            if (m->fast_->all_resident || m->fast_->complete ||
+                (nm > 0 && m->fast_->pool_slots >= (int64_t) nm * g_.n_expert))
+                ++res_parts;
+        }
+        if (res_parts >= 2) {
+            const int want_c = nn <= 2560 ? 3 : 4;
+            fl = std::max(fl, maya::core::prefill_floor_chunks(nn, want_c, 512));
+        }
+    }
+    return fl;
 }
 
 bool Glm5Model::prefill(const std::vector<int32_t>& tokens, std::string& err, int32_t next_token) {

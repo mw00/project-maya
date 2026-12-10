@@ -1,0 +1,42 @@
+// include/maya/kernels/glm_v100.hpp - dedicated Volta (sm_70) kernels for GLM-5.3-Flash.
+//
+// Compiled ONLY when sm_70 is in CMAKE_CUDA_ARCHITECTURES (with CUDA_ARCHITECTURES "70"); all other builds
+// (RTX sm_75+, CUDA 13+, HIP, SYCL) link glm_v100_stub.cpp so non-Volta binaries have zero added device code.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+namespace maya::kernels::glm_v100 {
+
+/// True when this binary was linked with the sm_70 Volta kernel TU (false on stubs / HIP / SYCL / CUDA 13+).
+bool compiled() noexcept;
+
+/// True when CUDA device `dev` is Volta (compute capability 7.0) and this binary includes the Volta kernels.
+bool is_sm70_device(int dev) noexcept;
+
+/// True when device `dev` (sm_70) has the dynamic shared memory attributes configured for Volta grouped WMMA.
+bool gemm_iq_f16_grouped_supported(int dev) noexcept;
+
+/// Volta FP16 tensor-core grouped expert GEMM for IQ2_XXS (16), IQ3_XXS (18), and IQ2_S (22).
+/// When h_bounds is provided, compacts non-empty tiles into 4 exact per-expert row buckets
+/// (<=16: BM16, 17..32: BM32, 33..64: BM64, >64: BM64xMT4) with zero wasted thread blocks.
+/// Returns false without launching if unsupported.
+bool gemm_iq_f16_grouped(int ggml_type, const void* W, size_t expert_bytes, int n_out, int K, const void* X, int ldx,
+                         const int32_t* bounds, int n_experts, int max_rows, float* Y, int ldy, void* stream,
+                         int avg_rows = 0, const int32_t* h_bounds = nullptr);
+
+/// Volta FP16 tensor-core sparse MLA prompt attention (kv_lora == 512, n_head % 16 == 0, FP16 high+low split).
+bool mla_attn_wmma(const float* q_abs, const uint16_t* lat, const int* cells, const int* n_sel, int n_sel_max,
+                   int n_head, int kv_lora, float scale, int T, float* ctx, void* stream, bool lat_q8);
+
+/// Volta 8-token tiled warp-shuffle KDA prompt recurrence (same FP32 math as kda_rec_split, 1 barrier per 8 tokens).
+bool kda_rec_split(float* q, float* k, float* v, float* g1_raw, const float* dt_bias, const float* ssm_a,
+                   float lower_bound, const float* beta_raw, float* state, const float* g2_raw, const float* norm_w,
+                   float eps, int n_head, int T, void* out16, void* stream);
+
+/// Volta BF16 -> FP16 weight conversion and head-packed F32 -> FP16 activation packing for FP16-TC MLA GEMMs.
+bool bf16_to_f16(const uint16_t* src, uint16_t* dst, int64_t n, void* stream);
+bool pack_heads_f16(const float* src, uint16_t* dst, int T, int n_head, int D, void* stream);
+
+}  // namespace maya::kernels::glm_v100

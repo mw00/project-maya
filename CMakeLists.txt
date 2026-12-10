@@ -326,7 +326,8 @@ if(MAYA_ENABLE_SYCL)
   # (EXL3 is not part of the Intel build yet: its entry points answer "not here", src/platform/sycl_glm_exl3_none.cpp)
   add_library(glm_sycl_kernels STATIC EXCLUDE_FROM_ALL ${_glm_sycl_kernels} src/kernels/ngram.cpp
                                                        src/ngram/ple_reader.cpp src/platform/sycl_glm_exl3_none.cpp
-                                                       src/platform/sycl_glm_prompt_attn.cpp)
+                                                       src/platform/sycl_glm_prompt_attn.cpp
+                                                       src/kernels/cuda/glm_v100_stub.cpp)
   # (the prompt attention's Intel form reads the latent rows as the engine's kernel does: the copy's glm_lat8.cuh)
   set_source_files_properties(src/platform/sycl_glm_prompt_attn.cpp PROPERTIES
                               INCLUDE_DIRECTORIES ${_glm_sycl_src}/src/kernels/cuda)
@@ -895,7 +896,30 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
                           src/kernels/ngram.cpp
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
-  target_link_libraries(maya_kernels PUBLIC maya_core maya_artifact)
+  # Dedicated Volta (sm_70) GLM kernel library: compiled ONLY for sm_70 when 70 is in the CUDA arch list (CUDA < 13);
+  # all other builds (RTX sm_75+, CUDA 13+, HIP) link the plain C++ no-op stub so non-Volta SASS is untouched.
+  set(_maya_has_sm70 OFF)
+  if(MAYA_ENABLE_CUDA AND CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 13.0)
+    foreach(_a IN LISTS _maya_archs)
+      string(REGEX REPLACE "-.*$" "" _base "${_a}")
+      if(_base STREQUAL "70" OR _base STREQUAL "all" OR _base STREQUAL "all-major")
+        set(_maya_has_sm70 ON)
+        break()
+      endif()
+    endforeach()
+  endif()
+  if(_maya_has_sm70)
+    add_library(maya_glm_v100 STATIC src/kernels/cuda/glm_v100.cu)
+    target_include_directories(maya_glm_v100 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                             PRIVATE third_party/ggml src/kernels/cuda)
+    target_link_libraries(maya_glm_v100 PUBLIC ${_maya_gpu_runtime_target})
+    set_target_properties(maya_glm_v100 PROPERTIES CUDA_ARCHITECTURES "70")
+    message(STATUS "Maya: Volta (sm_70) dedicated GLM kernels enabled (maya_glm_v100)")
+  else()
+    add_library(maya_glm_v100 STATIC src/kernels/cuda/glm_v100_stub.cpp)
+    target_include_directories(maya_glm_v100 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  endif()
+  target_link_libraries(maya_kernels PUBLIC maya_core maya_artifact maya_glm_v100)
   if(MAYA_BUILD_TESTS AND (MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP))
     add_executable(glm_layer_graph_test tests/glm_layer_graph_test.cu)
     target_link_libraries(glm_layer_graph_test PRIVATE maya_kernels ${_maya_gpu_runtime_target})
