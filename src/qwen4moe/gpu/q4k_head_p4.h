@@ -54,6 +54,23 @@ struct q4a_p4_bp_scratch {
 
 constexpr int q4k_p4_bp_nt = 256;
 
+static __device__ __forceinline__ int32_t q4k_p4_dp4a(int32_t a, int32_t b, int32_t c) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610
+    // sm_60 (Tesla P100) has no hardware dp4a: four PTX vmad.s32.s32.s32 (same form as include/maya/kernels/dp4a.hpp).
+    int32_t r = c;
+    asm("vmad.s32.s32.s32 %0, %1.b0, %2.b0, %0;\n\t"
+        "vmad.s32.s32.s32 %0, %1.b1, %2.b1, %0;\n\t"
+        "vmad.s32.s32.s32 %0, %1.b2, %2.b2, %0;\n\t"
+        "vmad.s32.s32.s32 %0, %1.b3, %2.b3, %0;"
+        : "+r"(r) : "r"(a), "r"(b));
+    return r;
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+    return __dp4a(a, b, c);
+#else
+    return q4_dp4a(a, b, c);
+#endif
+}
+
 static __device__ __forceinline__ int32_t q4k_p4_bp_raw_row(
     int32_t row, int32_t d_row_blk, const int32_t * d_rows_map) {
     if (d_row_blk <= 0) {
@@ -87,14 +104,14 @@ static __device__ __forceinline__ int32_t q4k_p4_bp_exact_row_warp(
         const int32_t w6 = (int32_t) ((((hv.w & 0x0F0F0F0Fu) << 4) | (lv.w & 0x0F0F0F0Fu)) ^ 0x80808080u);
         const int32_t w7 = (int32_t) (((hv.w & 0xF0F0F0F0u) | ((lv.w >> 4) & 0x0F0F0F0Fu)) ^ 0x80808080u);
 
-        acc = __dp4a(w0, xv0.x, acc);
-        acc = __dp4a(w1, xv0.y, acc);
-        acc = __dp4a(w2, xv0.z, acc);
-        acc = __dp4a(w3, xv0.w, acc);
-        acc = __dp4a(w4, xv1.x, acc);
-        acc = __dp4a(w5, xv1.y, acc);
-        acc = __dp4a(w6, xv1.z, acc);
-        acc = __dp4a(w7, xv1.w, acc);
+        acc = q4k_p4_dp4a(w0, xv0.x, acc);
+        acc = q4k_p4_dp4a(w1, xv0.y, acc);
+        acc = q4k_p4_dp4a(w2, xv0.z, acc);
+        acc = q4k_p4_dp4a(w3, xv0.w, acc);
+        acc = q4k_p4_dp4a(w4, xv1.x, acc);
+        acc = q4k_p4_dp4a(w5, xv1.y, acc);
+        acc = q4k_p4_dp4a(w6, xv1.z, acc);
+        acc = q4k_p4_dp4a(w7, xv1.w, acc);
     }
     acc += q4_shfl_xor(it, acc, 16);
     acc += q4_shfl_xor(it, acc, 8);
@@ -182,14 +199,14 @@ static __device__ __forceinline__ void q4k_p4_bp_head_full_body(
                                                      : (a.xq + (int64_t) (x_row0 + t) * k4 + xoff);
                     const int4 xv0 = *reinterpret_cast<const int4 *>(xp);
                     const int4 xv1 = *reinterpret_cast<const int4 *>(xp + 4);
-                    pacc[t]        = __dp4a(w0, xv0.x, pacc[t]);
-                    pacc[t]        = __dp4a(w1, xv0.y, pacc[t]);
-                    pacc[t]        = __dp4a(w2, xv0.z, pacc[t]);
-                    pacc[t]        = __dp4a(w3, xv0.w, pacc[t]);
-                    pacc[t]        = __dp4a(w4, xv1.x, pacc[t]);
-                    pacc[t]        = __dp4a(w5, xv1.y, pacc[t]);
-                    pacc[t]        = __dp4a(w6, xv1.z, pacc[t]);
-                    pacc[t]        = __dp4a(w7, xv1.w, pacc[t]);
+                    pacc[t]        = q4k_p4_dp4a(w0, xv0.x, pacc[t]);
+                    pacc[t]        = q4k_p4_dp4a(w1, xv0.y, pacc[t]);
+                    pacc[t]        = q4k_p4_dp4a(w2, xv0.z, pacc[t]);
+                    pacc[t]        = q4k_p4_dp4a(w3, xv0.w, pacc[t]);
+                    pacc[t]        = q4k_p4_dp4a(w4, xv1.x, pacc[t]);
+                    pacc[t]        = q4k_p4_dp4a(w5, xv1.y, pacc[t]);
+                    pacc[t]        = q4k_p4_dp4a(w6, xv1.z, pacc[t]);
+                    pacc[t]        = q4k_p4_dp4a(w7, xv1.w, pacc[t]);
                 }
             }
         }
@@ -225,7 +242,7 @@ static __device__ __forceinline__ void q4k_p4_bp_x_l2_body(
     int32_t         s2  = 0;
     for (int32_t i = lane; i < k4; i += 32) {
         const int32_t v = xp[i];
-        s2              = __dp4a(v, v, s2);
+        s2              = q4k_p4_dp4a(v, v, s2);
     }
     s2 += q4_shfl_xor(it, s2, 16);
     s2 += q4_shfl_xor(it, s2, 8);
@@ -322,14 +339,14 @@ static __device__ __forceinline__ void q4k_p4_bp_stage1_body(
                                                      : (a.xq + (int64_t) t * k4 + xoff);
                     const int4 xv0 = *reinterpret_cast<const int4 *>(xp);
                     const int4 xv1 = *reinterpret_cast<const int4 *>(xp + 4);
-                    pacc[t]        = __dp4a(h0, xv0.x, pacc[t]);
-                    pacc[t]        = __dp4a(h1, xv0.y, pacc[t]);
-                    pacc[t]        = __dp4a(h2, xv0.z, pacc[t]);
-                    pacc[t]        = __dp4a(h3, xv0.w, pacc[t]);
-                    pacc[t]        = __dp4a(h4, xv1.x, pacc[t]);
-                    pacc[t]        = __dp4a(h5, xv1.y, pacc[t]);
-                    pacc[t]        = __dp4a(h6, xv1.z, pacc[t]);
-                    pacc[t]        = __dp4a(h7, xv1.w, pacc[t]);
+                    pacc[t]        = q4k_p4_dp4a(h0, xv0.x, pacc[t]);
+                    pacc[t]        = q4k_p4_dp4a(h1, xv0.y, pacc[t]);
+                    pacc[t]        = q4k_p4_dp4a(h2, xv0.z, pacc[t]);
+                    pacc[t]        = q4k_p4_dp4a(h3, xv0.w, pacc[t]);
+                    pacc[t]        = q4k_p4_dp4a(h4, xv1.x, pacc[t]);
+                    pacc[t]        = q4k_p4_dp4a(h5, xv1.y, pacc[t]);
+                    pacc[t]        = q4k_p4_dp4a(h6, xv1.z, pacc[t]);
+                    pacc[t]        = q4k_p4_dp4a(h7, xv1.w, pacc[t]);
                 }
             }
         }
