@@ -361,12 +361,12 @@ class dev_backend final : public q4::backend {
         // RDNA 3+ cards (gfx11+ and not integrated), keeping RDNA 1/2 (gfx10*) and integrated APUs off unless
         // overridden by MAYA_Q4_GPU_GRAPHS. Keeping this per-device lets heterogeneous HIP splits (e.g. integrated
         // APU + discrete RDNA 3) use HIP graphs on the discrete card without forcing them onto the APU.
-        auto hip_graphs_default = [](const q4_dev_info & di) -> bool {
+        auto hip_graphs_default = [this](const q4_dev_info & di) -> bool {
             if (di.backend != "hip" || di.arch.rfind("gfx1", 0) != 0) {
                 return true;
             }
             if (di.integrated) {
-                return false;
+                return n_dev_ == 1 && di.arch.compare(0, 7, "gfx1151") == 0;
             }
             return di.arch.size() >= 5 && di.arch.rfind("gfx10", 0) != 0 &&
                    di.arch[4] >= '1' && di.arch[4] <= '9';
