@@ -500,7 +500,7 @@ Q4_DEV void q4k_fitq_mma_amd_dense128x128(const q4_item & it, unsigned char * ld
 #    endif
 
 #    if defined(Q4_FITQ_AMD_I8_WMMA) && Q4_FITQ_AMD_I8_WMMA == 11
-#        if defined(__gfx1151__)
+#        if (defined(__gfx1151__) || defined(__gfx1100__))
         Q4_UNROLL
 #        else
         Q4_UNROLL_N(1)
@@ -777,7 +777,7 @@ Q4_DEV void q4k_fitq_mma11_slab128_packed_fast(const q4_item & it, int32_t * xs_
 
     // Prologue: load x(kb0) and raw weights for (kb0, p=0) in parallel
     const int32_t kb0 = kb_of(0);
-#    if defined(__gfx1151__)
+#    if (defined(__gfx1151__) || defined(__gfx1100__))
     auto load_tile_w32 = [&](q4_amd_gptr_u32 w, uint32_t & r0, uint32_t & r1, uint32_t & r2, uint32_t & r3) {
         if constexpr (CODE == 2) {
             r0 = w[row];
@@ -858,7 +858,7 @@ Q4_DEV void q4k_fitq_mma11_slab128_packed_fast(const q4_item & it, int32_t * xs_
         const int32_t * const xcur    = cur ? xs_buf1 : xs_buf0;
 
         // Pass p = 0: prefetch raw weights for (kb, p=1) overlapped with decode + WMMAs of p=0
-#    if defined(__gfx1151__)
+#    if (defined(__gfx1151__) || defined(__gfx1100__))
         uint32_t nr0 = 0u, nr1 = 0u, nr2 = 0u, nr3 = 0u;
         load_tile_w32(q4_amd_as_global_u32(streams + (uint64_t) (kt_base + 2 + hi) * (uint64_t) tb_u), nr0, nr1, nr2,
                       nr3);
@@ -873,7 +873,7 @@ Q4_DEV void q4k_fitq_mma11_slab128_packed_fast(const q4_item & it, int32_t * xs_
 #    endif
         {
             uint32_t q0, q1, q2, q3;
-#    if defined(__gfx1151__)
+#    if (defined(__gfx1151__) || defined(__gfx1100__))
             decode_tile_w32(r0, r1, r2, r3, q0, q1, q2, q3);
 #    else
             q4k_fitq_amd_decode_row4_raw<CODE>(row, c0, c1, f0, f1, f2, q0, q1, q2, q3);
@@ -886,7 +886,7 @@ Q4_DEV void q4k_fitq_mma11_slab128_packed_fast(const q4_item & it, int32_t * xs_
         q4_fitq_u4 nxt_x    = {0u, 0u, 0u, 0u};
         if (has_next) {
             const int32_t kbn = kb_of(ki + 1);
-#    if defined(__gfx1151__)
+#    if (defined(__gfx1151__) || defined(__gfx1100__))
             load_tile_w32(q4_amd_as_global_u32(streams + (uint64_t) ((kbn << 2) + hi) * (uint64_t) tb_u), r0, r1, r2,
                           r3);
 #    else
@@ -903,7 +903,7 @@ Q4_DEV void q4k_fitq_mma11_slab128_packed_fast(const q4_item & it, int32_t * xs_
 #    endif
         {
             uint32_t q0, q1, q2, q3;
-#    if defined(__gfx1151__)
+#    if (defined(__gfx1151__) || defined(__gfx1100__))
             decode_tile_w32(nr0, nr1, nr2, nr3, q0, q1, q2, q3);
 #    else
             q4k_fitq_amd_decode_row4_raw<CODE>(row, nc0, nc1, nf0, nf1, nf2, q0, q1, q2, q3);
