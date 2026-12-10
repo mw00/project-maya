@@ -11,6 +11,7 @@
 #include "q4_threads.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 
@@ -276,6 +277,84 @@ std::string q4_row_index::check() const {
         return "count " + std::to_string(size_) + " for " + std::to_string(n) + " entries";
     }
     return {};
+}
+
+// ================================================================================================================
+// q4_ple_prefault
+
+namespace {
+
+// the table's bytes (FITQ: each shard's rows and scales), one span at a time:
+//   mode 0 adds up their bytes, 1 asks the OS to read them ahead, 2 reads one byte of every page in file order and
+//   returns early (with 0) once *stop is set
+uint64_t ple_spans(const q4_ple_table & t, int mode, uint64_t page, const std::atomic_bool * stop) {
+    uint64_t total = 0;
+    auto     one   = [&](const uint8_t * p, uint64_t n) {
+        if (p == nullptr || n == 0) {
+            return true;
+        }
+        total += n;
+        if (mode == 1) {
+            will_need(p, n);
+        } else if (mode == 2) {
+            const uint64_t a    = (uint64_t) (uintptr_t) p;
+            uint8_t        sink = 0;
+            for (uint64_t o = (page - a % page) % page; o < n; o += page) {
+                if (o % (page * 4096) < page && stop->load(std::memory_order_relaxed)) {
+                    return false;  // looked at once every 4096 pages
+                }
+                sink ^= *(const volatile uint8_t *) (p + o);
+            }
+            (void) sink;
+        }
+        return true;
+    };
+    if (t.fitq != nullptr) {
+        for (const q4::fitq_table_shard & sh : t.fitq->shards) {
+            if (!one(sh.data, sh.n_rows * sh.row_bytes) ||
+                !one((const uint8_t *) sh.scale, sh.scale != nullptr ? sh.n_rows * 2 : 0)) {
+                return 0;
+            }
+        }
+    } else if (!one(t.data, t.n_rows * t.row_bytes)) {
+        return 0;
+    }
+    return total;
+}
+
+}  // namespace
+
+void q4_ple_prefault::start(const q4_ple_table & t) {
+#if defined(Q4_PLE_MADVISE) && defined(_SC_PHYS_PAGES)
+    if (th_.joinable()) {
+        return;
+    }
+    const char * e     = std::getenv("MAYA_Q4_PLE_PREFAULT");
+    const bool   force = e != nullptr && (std::strcmp(e, "1") == 0 || std::strcmp(e, "on") == 0);
+    if (e != nullptr && (std::strcmp(e, "0") == 0 || std::strcmp(e, "off") == 0)) {
+        return;
+    }
+    const long     pages = sysconf(_SC_PHYS_PAGES);
+    const long     psize = sysconf(_SC_PAGESIZE);
+    const uint64_t total = ple_spans(t, 0, 4096, nullptr);
+    if (total == 0 || pages <= 0 || psize <= 0 || (!force && total > (uint64_t) pages * (uint64_t) psize / 4)) {
+        return;
+    }
+    const uint64_t page = (uint64_t) psize;
+    th_                 = std::thread([this, t, page] {
+        ple_spans(t, 1, page, &stop_);  // the hint first: the kernel reads ahead in big requests
+        ple_spans(t, 2, page, &stop_);  // then a read of every page, as the hint may be cut short
+    });
+#else
+    (void) t;
+#endif
+}
+
+q4_ple_prefault::~q4_ple_prefault() {
+    stop_.store(true, std::memory_order_relaxed);
+    if (th_.joinable()) {
+        th_.join();
+    }
 }
 
 // ================================================================================================================

@@ -279,6 +279,7 @@ class q4_step_builder {
     q4_rope_params          rp_;
     q4_ple_params           pp_;
     q4_ple_table            tab_;    // the model's PLE table (resolved once; data nullptr without PLE)
+    q4_ple_prefault         prefault_;  // reads tab_ into the page cache when there is no row cache
     int32_t                 kpool_ = 0;
     std::vector<int32_t>    pin_;    // input positions of the step being built (reused across steps)
     std::vector<uint32_t>   rows_;   // PLE rows of the step being built

@@ -87,6 +87,28 @@ class q4_row_index {
     uint32_t              size_  = 0;
 };
 
+// Reads the mapped PLE table into the page cache on a background thread. Without a row cache (the GPU backend's
+// default) every step decodes its rows straight from the mapping, so with a cold page cache (the first start after a
+// reboot, or once other files pushed the table out) most rows of every token wait on a disk read on the critical
+// path, and the table only warms up as it is used: 10 GB of FITQ table at a few hundred rows a token takes far longer
+// than any run. The read changes no value. MAYA_Q4_PLE_PREFAULT: 0 / off never, 1 / on always; otherwise on
+// when the table is at most a quarter of the RAM. The mapping must outlive it; the destructor stops the read and waits for it.
+class q4_ple_prefault {
+  public:
+    q4_ple_prefault() = default;
+    ~q4_ple_prefault();
+
+    q4_ple_prefault(const q4_ple_prefault &)             = delete;
+    q4_ple_prefault & operator=(const q4_ple_prefault &) = delete;
+
+    // starts the read of t's rows (and FITQ scales); does nothing when called again or when it is off
+    void start(const q4_ple_table & t);
+
+  private:
+    std::atomic_bool stop_{ false };
+    std::thread      th_;
+};
+
 class q4_ple_cache {
   public:
     static constexpr uint32_t direct = 0xffffffffu;  // a row read from the mapping (no slot)

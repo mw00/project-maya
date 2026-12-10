@@ -388,6 +388,9 @@ q4_step_builder::q4_step_builder(const q4::model & m, int32_t T_cap, bool mtp, c
                 fail("the PLE cache was made for another table");
             }
         }
+        if (ple_ == nullptr) {
+            prefault_.start(tab_);  // every row of every step comes from the mapping: have it in memory
+        }
     }
     if (opt_.n_slots < 0) {
         fail("n_slots " + std::to_string(opt_.n_slots));

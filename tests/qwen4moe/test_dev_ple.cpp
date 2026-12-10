@@ -13,6 +13,9 @@
 //   decode    one-input steps after prefetch_next of four candidates: every row of the step is a hit
 //   types     tables of F32, F16, BF16, Q8_0, Q5_1, IQ4_NL, IQ1_S and IQ1_M rows of random bytes (NaN and Inf scales):
 //             bit for bit with dequantize_row and the scale at every capacity; the counters add up
+//   prefault  q4_ple_prefault reads a flat table and a two-shard FITQ table (rows and scales) of a file that is not
+//             in the page cache into it; MAYA_Q4_PLE_PREFAULT=0 reads nothing; stopping a read of 16 GB (sparse) waits
+//             for no more than one stretch of it
 //   offsets   sparse files the size of the real tables (160,003,584 rows of 128 values in IQ4_NL, Q5_1, Q8_0 and
 //             BF16, 11.5 to 41 GB): the rows across every 4 GiB boundary come back through the cache and straight
 //             from the mapping
@@ -20,6 +23,7 @@
 
 #include "q4_dev_ple.h"
 #include "q4_dev_step.h"
+#include "q4_fitq.h"
 #include "q4_gguf.h"
 #include "q4_model.h"
 #include "q4_quant.h"
@@ -31,6 +35,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <map>
@@ -537,6 +542,174 @@ void test_types() {
     std::printf("types: %zu rows of 8 table types (random bytes) bit for bit through the cache\n", n_rows_checked);
 }
 
+#if defined(Q4_TEST_MMAP)
+// the share of the pages of [p, p + n) in the page cache (-1 when mincore fails)
+double resident_share(const void * p, uint64_t n) {
+    const uint64_t page = (uint64_t) sysconf(_SC_PAGESIZE);
+    const uint64_t a    = (uint64_t) reinterpret_cast<uintptr_t>(p);
+    const uint64_t a0   = a / page * page;  // mincore wants a page-aligned start
+    const uint64_t np   = (a + n - a0 + page - 1) / page;
+    std::vector<unsigned char> v((size_t) np);
+    if (::mincore(reinterpret_cast<void *>((uintptr_t) a0), (size_t) (np * page), v.data()) != 0) {
+        return -1.0;
+    }
+    uint64_t in = 0;
+    for (unsigned char b : v) {
+        in += (b & 1u);
+    }
+    return (double) in / (double) np;
+}
+
+// waits up to 20 s for the whole of [p, p + n) to be in the page cache
+bool wait_resident(const void * p, uint64_t n) {
+    for (int i = 0; i < 2000; ++i) {
+        if (resident_share(p, n) >= 1.0) {
+            return true;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    return false;
+}
+#endif
+
+// q4_ple_prefault: a cold table ends up in the page cache, and a stop does not wait for the whole read.
+void test_prefault() {
+#if defined(Q4_TEST_MMAP) && defined(POSIX_FADV_DONTNEED)
+    const uint64_t    bytes = 48ull << 20;
+    const std::string path  = (std::filesystem::temp_directory_path() / "q4_test_dev_ple_prefault.bin").string();
+    int               fd    = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+    CHECK(fd >= 0);
+    if (fd < 0) {
+        return;
+    }
+    {
+        std::mt19937         rng(77);
+        std::vector<uint8_t> buf(1u << 20);
+        for (uint64_t o = 0; o < bytes; o += buf.size()) {
+            for (uint8_t & b : buf) {
+                b = (uint8_t) rng();
+            }
+            CHECK(::pwrite(fd, buf.data(), buf.size(), (off_t) o) == (ssize_t) buf.size());
+        }
+        CHECK(::fsync(fd) == 0);
+    }
+    void * map = ::mmap(nullptr, (size_t) bytes, PROT_READ, MAP_SHARED, fd, 0);
+    CHECK(map != MAP_FAILED);
+    if (map == MAP_FAILED) {
+        ::close(fd);
+        std::filesystem::remove(path);
+        return;
+    }
+    const uint8_t * base = static_cast<const uint8_t *>(map);
+    const char *    old  = std::getenv("MAYA_Q4_PLE_PREFAULT");
+    const std::string keep = old != nullptr ? old : "";
+    auto evict = [&]() {
+        (void) ::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+        return resident_share(base, bytes);
+    };
+    // the flat (GGUF) table: 32 MB of 136-byte rows from byte 4096
+    q4_ple_table flat;
+    flat.data      = base + 4096;
+    flat.row_bytes = 136;
+    flat.n_rows    = (32ull << 20) / 136;
+    flat.type      = q4::T_Q8_0;
+    flat.head_dim  = 128;
+    const uint64_t flat_n = flat.n_rows * flat.row_bytes;
+    // a FITQ table of two shards: rows of 72 bytes, then 64; each shard's scales after its rows
+    q4::fitq_table_desc fd2;
+    fd2.head_dim = 128;
+    q4::fitq_table_shard a, b;
+    a.n_rows = 100000; a.row_bytes = 72; a.data = base + (4ull << 20);
+    a.scale  = reinterpret_cast<const uint16_t *>(a.data + a.n_rows * a.row_bytes);
+    b.row_start = a.n_rows;
+    b.n_rows = 150000; b.row_bytes = 64; b.data = base + (16ull << 20);
+    b.scale  = reinterpret_cast<const uint16_t *>(b.data + b.n_rows * b.row_bytes);
+    fd2.shards = { a, b };
+    fd2.total_rows = a.n_rows + b.n_rows;
+    fd2.max_row_bytes = 72;
+    q4_ple_table fq;
+    fq.fitq      = &fd2;
+    fq.n_rows    = fd2.total_rows;
+    fq.row_bytes = 8 + 72;
+    fq.head_dim  = 128;
+
+    const double cold = evict();
+    if (cold < 0.0 || cold > 0.5) {
+        std::printf("prefault: skipped (the page cache keeps the file here: %.2f resident)\n", cold);
+    } else {
+        ::setenv("MAYA_Q4_PLE_PREFAULT", "0", 1);
+        {
+            q4_ple_prefault off;
+            off.start(flat);
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        }
+        const double after_off = resident_share(flat.data, flat_n);
+        CHECKF(after_off < 0.5, "off: %.2f resident", after_off);
+        ::setenv("MAYA_Q4_PLE_PREFAULT", "1", 1);
+        {
+            q4_ple_prefault on;
+            on.start(flat);
+            CHECK(wait_resident(flat.data, flat_n));
+        }
+        evict();
+        {
+            q4_ple_prefault on;
+            on.start(fq);
+            CHECK(wait_resident(a.data, a.n_rows * a.row_bytes));
+            CHECK(wait_resident(a.scale, a.n_rows * 2));
+            CHECK(wait_resident(b.data, b.n_rows * b.row_bytes));
+            CHECK(wait_resident(b.scale, b.n_rows * 2));
+        }
+        std::printf("prefault: a flat and a two-shard FITQ table read into the page cache (cold %.2f); off reads %.2f\n",
+                    cold, after_off);
+    }
+    ::munmap(map, (size_t) bytes);
+    ::close(fd);
+    std::filesystem::remove(path);
+
+    // stop: a 16 GB sparse table, the prefault dropped at once
+    const std::string big = (std::filesystem::temp_directory_path() / "q4_test_dev_ple_prefault_big.bin").string();
+    const uint64_t    bb  = 16ull << 30;
+    fd                    = ::open(big.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+    void * bm             = MAP_FAILED;
+    if (fd >= 0 && ::ftruncate(fd, (off_t) bb) == 0) {
+        bm = ::mmap(nullptr, (size_t) bb, PROT_READ, MAP_SHARED, fd, 0);
+    }
+    if (bm == MAP_FAILED) {
+        std::printf("prefault: stop skipped (no sparse mapping of 16 GB)\n");
+    } else {
+        q4_ple_table t;
+        t.data      = static_cast<const uint8_t *>(bm);
+        t.row_bytes = 256;
+        t.n_rows    = bb / 256;
+        t.type      = q4::T_BF16;
+        t.head_dim  = 128;
+        ::setenv("MAYA_Q4_PLE_PREFAULT", "1", 1);  // on whatever the RAM
+        const auto t0 = std::chrono::steady_clock::now();
+        {
+            q4_ple_prefault p;
+            p.start(t);
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        CHECKF(s < 5.0, "stop took %.2f s", s);
+        std::printf("prefault: a 16 GB read stopped after %.2f s\n", s);
+        ::munmap(bm, (size_t) bb);
+    }
+    if (fd >= 0) {
+        ::close(fd);
+    }
+    std::filesystem::remove(big);
+    if (old != nullptr) {
+        ::setenv("MAYA_Q4_PLE_PREFAULT", keep.c_str(), 1);
+    } else {
+        ::unsetenv("MAYA_Q4_PLE_PREFAULT");
+    }
+#else
+    std::printf("prefault: skipped (no POSIX mapping here)\n");
+#endif
+}
+
 // Sparse files the size of the real tables (160,003,584 rows of 128 values: IQ4_NL 72 B rows, 11.5 GB; Q5_1 96 B,
 // 15.4 GB; Q8_0 136 B, 21.8 GB; BF16 256 B, 41 GB): random rows at the start, the end and across every 4 GiB
 // boundary come back through the cache and straight from the mapping with the bits of dequantize_row.
@@ -624,6 +797,7 @@ int main() {
         test_index();
         test_cache_model();
         test_types();
+        test_prefault();
         test_big_offsets();
         test_decode_prefetch();
         test_records();
