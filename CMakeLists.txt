@@ -945,7 +945,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     add_library(maya_glm_v100 STATIC src/kernels/cuda/glm_v100.cu)
     target_include_directories(maya_glm_v100 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                                              PRIVATE third_party/ggml src/kernels/cuda)
-    target_link_libraries(maya_glm_v100 PUBLIC ${_maya_gpu_runtime_target})
+    target_link_libraries(maya_glm_v100 PUBLIC ${_maya_gpu_runtime_target} PRIVATE maya_kernels)
     set_target_properties(maya_glm_v100 PROPERTIES CUDA_ARCHITECTURES "70")
     message(STATUS "Maya: Volta (sm_70) dedicated GLM kernels enabled (maya_glm_v100)")
   else()
