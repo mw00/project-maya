@@ -1,7 +1,9 @@
 // src/nb43/nb43_kernels.cu - Fused Blackwell (sm_120a) CUDA kernels for Nanbeige4.3-3B Looped Transformer.
 #include "nb43_kernels.cuh"
 
+#if !defined(MAYA_USE_HIP)
 #include <cuda_bf16.h>
+#endif
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cmath>
@@ -968,6 +970,23 @@ __global__ void f32_to_f16_kernel(const float* __restrict__ src, __half* __restr
     if (i < n) dst[i] = __float2half(src[i]);
 }
 
+__device__ __forceinline__ uint16_t f32_to_bf16_rn(float f) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(MAYA_USE_HIP)
+    const __nv_bfloat16 b = __float2bfloat16(f);
+    return *reinterpret_cast<const uint16_t*>(&b);
+#else
+    uint32_t u = __float_as_uint(f);
+    if ((u & 0x7f800000u) == 0x7f800000u && (u & 0x007fffffu) != 0u) return (uint16_t) ((u >> 16) | 0x0040u);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (uint16_t) (u >> 16);
+#endif
+}
+
+__global__ void f32_to_bf16_kernel(const float* __restrict__ src, uint16_t* __restrict__ dst, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = f32_to_bf16_rn(src[i]);
+}
+
 __global__ void f16_to_f32_kernel(const __half* __restrict__ src, float* __restrict__ dst, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = __half2float(src[i]);
@@ -997,6 +1016,15 @@ __global__ void swiglu_f16_kernel(const float* __restrict__ gate, const float* _
     if (i < n) {
         const float g = gate[i];
         out_f16[i] = __float2half((g / (1.0f + __expf(-g))) * up[i]);
+    }
+}
+
+__global__ void swiglu_bf16_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                   uint16_t* __restrict__ out_bf16, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) {
+        const float g = gate[i];
+        out_bf16[i] = f32_to_bf16_rn((g / (1.0f + __expf(-g))) * up[i]);
     }
 }
 
@@ -1039,6 +1067,27 @@ __global__ void __launch_bounds__(256) resid_rms_f16_kernel(
     }
     const float inv = rsqrtf(block_sum_256(ss, red) / (float) E + eps);
     for (int e = threadIdx.x; e < E; e += blockDim.x) xr[e] = __float2half(hr[e] * inv * w[e]);
+}
+
+__global__ void __launch_bounds__(256) resid_rms_bf16_kernel(
+    float* __restrict__ h, const float* __restrict__ add, const float* __restrict__ w,
+    float eps, int E, uint16_t* __restrict__ out_bf16) {
+    __shared__ float red[8];
+    const int b = blockIdx.x;
+    float* hr = h + (size_t) b * E;
+    const float* ar = add != nullptr ? add + (size_t) b * E : nullptr;
+    uint16_t* xr = out_bf16 + (size_t) b * E;
+    float ss = 0.0f;
+    for (int e = threadIdx.x; e < E; e += blockDim.x) {
+        float v = hr[e];
+        if (ar != nullptr) {
+            v += ar[e];
+            hr[e] = v;
+        }
+        ss += v * v;
+    }
+    const float inv = rsqrtf(block_sum_256(ss, red) / (float) E + eps);
+    for (int e = threadIdx.x; e < E; e += blockDim.x) xr[e] = f32_to_bf16_rn(hr[e] * inv * w[e]);
 }
 
 }  // namespace
@@ -1181,6 +1230,10 @@ void launch_f32_to_f16(const float* src, __half* dst, int64_t n, cudaStream_t s)
     f32_to_f16_kernel<<<(int) ((n + 255) / 256), 256, 0, s>>>(src, dst, n);
 }
 
+void launch_f32_to_bf16(const float* src, uint16_t* dst, int64_t n, cudaStream_t s) {
+    f32_to_bf16_kernel<<<(int) ((n + 255) / 256), 256, 0, s>>>(src, dst, n);
+}
+
 void launch_f16_to_f32(const __half* src, float* dst, int64_t n, cudaStream_t s) {
     f16_to_f32_kernel<<<(int) ((n + 255) / 256), 256, 0, s>>>(src, dst, n);
 }
@@ -1198,6 +1251,10 @@ void launch_swiglu_f16(const float* gate, const float* up, __half* out_f16, int6
     swiglu_f16_kernel<<<(int) ((n + 255) / 256), 256, 0, s>>>(gate, up, out_f16, n);
 }
 
+void launch_swiglu_bf16(const float* gate, const float* up, uint16_t* out_bf16, int64_t n, cudaStream_t s) {
+    swiglu_bf16_kernel<<<(int) ((n + 255) / 256), 256, 0, s>>>(gate, up, out_bf16, n);
+}
+
 void launch_resid_add(float* h, const float* add, int64_t n, cudaStream_t s) {
     resid_add_kernel<<<(int) ((n + 255) / 256), 256, 0, s>>>(h, add, n);
 }
@@ -1209,6 +1266,11 @@ void launch_rms_norm_f32(const float* h, const float* w, float eps, int B, int E
 void launch_resid_rms_f16(float* h, const float* add, const float* w, float eps, int B, int E,
                           __half* out_f16, cudaStream_t s) {
     resid_rms_f16_kernel<<<B, 256, 0, s>>>(h, add, w, eps, E, out_f16);
+}
+
+void launch_resid_rms_bf16(float* h, const float* add, const float* w, float eps, int B, int E,
+                           uint16_t* out_bf16, cudaStream_t s) {
+    resid_rms_bf16_kernel<<<B, 256, 0, s>>>(h, add, w, eps, E, out_bf16);
 }
 
 }  // namespace maya::nb43

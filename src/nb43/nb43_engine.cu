@@ -376,6 +376,12 @@ Nb43Engine::~Nb43Engine() {
 bool Nb43Engine::load(const std::string& gguf_path, const Nb43Options& opt, std::string& err) {
     opt_ = opt;
     if (!ck_cu(cudaSetDevice(opt_.dev), "cudaSetDevice", err)) return false;
+    {
+        cudaDeviceProp dev_prop{};
+        if (cudaGetDeviceProperties(&dev_prop, opt_.dev) == cudaSuccess && dev_prop.major < 8) {
+            opt_.use_bw_kernels = false;
+        }
+    }
     if (!ck_cu(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking), "cudaStreamCreate", err)) return false;
 
     std::unique_ptr<maya::GgufFile> gf_file;
@@ -541,35 +547,49 @@ bool Nb43Engine::load(const std::string& gguf_path, const Nb43Options& opt, std:
         }
     }
 
-    // Optional Blackwell sm_120a load-time 16-byte-aligned Q6_K repack (lossless: 210B -> 224B).
-    // Repacks all blk.* Q6_K matrices + lm_head into contiguous aligned BlkQ6K_Fast blocks on device.
+    // Optional sm_80+/sm_120a load-time 16-byte-aligned Q6_K repack (lossless: 210B -> 224B).
+    // Repacks lm_head (highest priority) + blk.* Q6_K matrices within available VRAM budget.
+    // (Q8_0 stays on raw weights via glmf::mvc_mma_q8_0, which already runs m16n8k32 TC MMA with 0 extra VRAM.)
     lm_head_raw_ = lm_head_;
     if (opt_.use_bw_kernels) {
-        std::vector<Nb43Mat*> q6_mats;
-        if (lm_head_.type == 14) q6_mats.push_back(&lm_head_);
+        std::vector<Nb43Mat*> fast_mats;
+        auto maybe_add = [&](Nb43Mat* m) {
+            if (m->type == 14 && (m->n_in % 256) == 0) fast_mats.push_back(m);
+        };
+        auto fast_bytes = [](const Nb43Mat* m) -> size_t {
+            const int64_t nb = ((int64_t) m->n_in * m->n_out) / 256;
+            return align256((size_t) nb * sizeof(bw::BlkQ6K_Fast));
+        };
+        maybe_add(&lm_head_);
         for (auto& L : layers_) {
-            if (L.wq.type == 14) q6_mats.push_back(&L.wq);
-            if (L.wk.type == 14) q6_mats.push_back(&L.wk);
-            if (L.wv.type == 14) q6_mats.push_back(&L.wv);
-            if (L.wo.type == 14) q6_mats.push_back(&L.wo);
-            if (L.wgate.type == 14) q6_mats.push_back(&L.wgate);
-            if (L.wup.type == 14) q6_mats.push_back(&L.wup);
-            if (L.wdown.type == 14) q6_mats.push_back(&L.wdown);
+            maybe_add(&L.wq);
+            maybe_add(&L.wk);
+            maybe_add(&L.wv);
+            maybe_add(&L.wo);
+            maybe_add(&L.wgate);
+            maybe_add(&L.wup);
+            maybe_add(&L.wdown);
         }
         size_t need_fast = 0;
-        for (Nb43Mat* m : q6_mats) {
-            const int64_t nb = ((int64_t) m->n_in * m->n_out) / 256;
-            need_fast += align256((size_t) nb * sizeof(bw::BlkQ6K_Fast));
+        for (Nb43Mat* m : fast_mats) need_fast += fast_bytes(m);
+        size_t fv_now = 0, tv_now = 0;
+        if (need_fast > 0 && query_free_vram_bytes(opt_.dev, fv_now, tv_now)) {
+            const size_t reserve = (size_t) opt_.vram_reserve_mib * 1024 * 1024;
+            const size_t kv_scr_need = kv_bytes_ + (size_t) 320 * 1024 * 1024 + reserve;
+            while (!fast_mats.empty() && (need_fast + kv_scr_need > fv_now)) {
+                need_fast -= fast_bytes(fast_mats.back());
+                fast_mats.pop_back();
+            }
         }
         if (need_fast > 0) {
             if (!ck_cu(cudaMalloc(&q6k_fast_arena_, need_fast), "cudaMalloc q6k_fast", err)) return false;
             q6k_fast_bytes_ = need_fast;
             uint8_t* fp = (uint8_t*) q6k_fast_arena_;
-            for (Nb43Mat* m : q6_mats) {
+            for (Nb43Mat* m : fast_mats) {
                 const int64_t nb = ((int64_t) m->n_in * m->n_out) / 256;
                 bw::launch_repack_q6k(m->w, (bw::BlkQ6K_Fast*) fp, nb, stream_);
                 m->w_fast = fp;
-                fp += align256((size_t) nb * sizeof(bw::BlkQ6K_Fast));
+                fp += fast_bytes(m);
             }
             if (!ck_cu(cudaStreamSynchronize(stream_), "repack q6k sync", err)) return false;
         }
@@ -680,14 +700,25 @@ bool Nb43Engine::load(const std::string& gguf_path, const Nb43Options& opt, std:
         }
         dflash_->set_dev_emb(tok_embd_.w, tok_embd_.type, cfg_.n_vocab);
         dflash_->set_head_mma(opt_.use_mma ? 1 : 0);
-        if (opt_.use_bw_kernels && opt_.use_mma && lm_head_.w_fast != nullptr && lm_head_.type == 14) {
-            auto bw_head_fn = [](const void* w, int w_type, const void* xq, int64_t xq_cstride,
-                                 float* y, int n_in, int n_out, int ncol, bool approx, cudaStream_t s) -> bool {
-                if (!approx || ncol < 5 || ncol > 8) return false;
-                bw::BwJob j{w, y, w_type, n_in, n_out};
-                return bw::launch_mma_bn(&j, 1, xq, xq_cstride, ncol, s);
-            };
-            dflash_->set_head_mv_fn(bw_head_fn, lm_head_.w_fast, bw::kTypeQ6K_Fast);
+        if (opt_.use_bw_kernels && opt_.use_mma) {
+            const void* custom_w = nullptr;
+            int custom_type = 0;
+            if (lm_head_.type == 14 && lm_head_.w_fast != nullptr) {
+                custom_w = lm_head_.w_fast;
+                custom_type = bw::kTypeQ6K_Fast;
+            } else if (lm_head_.type == 30) {
+                custom_w = lm_head_.w;
+                custom_type = 30;
+            }
+            if (custom_w != nullptr) {
+                auto bw_head_fn = [](const void* w, int w_type, const void* xq, int64_t xq_cstride,
+                                     const float* xf, float* y, int n_in, int n_out, int ncol, bool approx, cudaStream_t s) -> bool {
+                    if (!approx || ncol < 5 || ncol > 8) return false;
+                    bw::BwJob j{w, y, w_type, n_in, n_out};
+                    return bw::launch_mma_bn(&j, 1, xq, xq_cstride, xf, ncol, s);
+                };
+                dflash_->set_head_mv_fn(bw_head_fn, custom_w, custom_type);
+            }
         }
         head_slot_.type = lm_head_raw_.type;
         head_slot_.q = lm_head_raw_.w;
@@ -731,23 +762,24 @@ bool Nb43Engine::dispatch_mv(const Nb43Mat* mats, float* const* ys, int n_jobs,
                              cudaStream_t s) const {
     // Hybrid Blackwell dispatch:
     //   - B=1 (and exact B=2..4 / --no-mma): glmf::mv on raw ggml weights (~807-943 GB/s on RTX 5080 GDDR7).
-    //   - B=5..8 (DFlash2 verify MMA): balanced-warp sm_120a MMA (NW=6 for nb=12/42, NW=8 for nb=24, aligned BlkQ6K_Fast).
+    //   - B=5..8 (DFlash2 verify MMA): balanced-warp sm_80+/sm_120a MMA (Q4_K, aligned Q6_K_Fast, raw BF16);
+    //     Q5_K and Q8_0 stay on glmf::mv (which already runs m16n8k32 TC MMA with 0 extra VRAM).
     if (opt_.use_bw_kernels && allow_mma && B >= 5 && B <= 8 && n_jobs > 0 && n_jobs <= 3) {
         const int t0 = mats[0].type;
-        const bool is_q6f = (t0 == 14 && mats[0].w_fast != nullptr);
-        // Route Q4_K (1.51x-1.53x faster) and Q6_K_Fast (1.37x faster) to bw MMA; Q5_K (nb=24) stays on glmf::mv (522 GB/s).
-        bool all_bw = (t0 == 12 || is_q6f);
+        const bool is_q6f  = (t0 == 14 && mats[0].w_fast != nullptr);
+        const bool is_bf16 = (t0 == 30 && xf != nullptr);
+        bool all_bw = (t0 == 12 || is_q6f || is_bf16);
         for (int i = 1; i < n_jobs && all_bw; ++i) {
             if (mats[i].type != t0 || mats[i].n_in != mats[0].n_in) all_bw = false;
             if (is_q6f && mats[i].w_fast == nullptr) all_bw = false;
         }
         if (all_bw) {
             bw::BwJob bj[3];
+            const int bw_t = is_q6f ? bw::kTypeQ6K_Fast : t0;
             for (int i = 0; i < n_jobs; ++i) {
-                bj[i] = {is_q6f ? mats[i].w_fast : mats[i].w, ys[i],
-                         is_q6f ? bw::kTypeQ6K_Fast : mats[i].type, mats[i].n_in, mats[i].n_out};
+                bj[i] = {is_q6f ? mats[i].w_fast : mats[i].w, ys[i], bw_t, mats[i].n_in, mats[i].n_out};
             }
-            if (bw::launch_mma_bn(bj, n_jobs, xq, xqs, B, s)) return true;
+            if (bw::launch_mma_bn(bj, n_jobs, xq, xqs, is_bf16 ? xf : nullptr, B, s)) return true;
         }
     }
     gf::MvJob jobs[3];
@@ -966,14 +998,28 @@ bool Nb43Engine::prefill_chunk_cublas(const int32_t* toks, int T, int pos0, bool
         return true;
     };
 
+    auto gemm_bf16 = [&](const Nb43Mat& M, const uint16_t* X_bf16, float* Y_f32) -> bool {
+        if (!bw::launch_gemm_bf16_f32(reinterpret_cast<const uint16_t*>(M.w), X_bf16, Y_f32, T, M.n_out, M.n_in, stream_)) {
+            err = "nb43: bw_gemm_bf16_f32 failed";
+            return false;
+        }
+        return true;
+    };
+
+    uint16_t* x_bf16 = reinterpret_cast<uint16_t*>(x_f16_);
     for (int il = 0; il < cfg_.n_layer; ++il) {
         const int pl = il % cfg_.n_layer_phys;
         const auto& L = layers_[(size_t) pl];
         if (stage_taps && tap_stage_ != nullptr && tap_map_[il] >= 0) {
             launch_tap_copy_rows(h_, T, E, tap_stage_, tap_ring_, tap_K_, tap_map_[il], pos0, stream_);
         }
-        launch_resid_rms_f16(h_, nullptr, L.attn_norm, cfg_.rms_eps, T, E, x_f16_, stream_);
-        if (!gemm_w(L.wq, x_f16_, q_) || !gemm_w(L.wk, x_f16_, k_) || !gemm_w(L.wv, x_f16_, v_)) return false;
+        if (opt_.use_bw_kernels && L.wq.type == 30 && L.wk.type == 30 && L.wv.type == 30) {
+            launch_resid_rms_bf16(h_, nullptr, L.attn_norm, cfg_.rms_eps, T, E, x_bf16, stream_);
+            if (!gemm_bf16(L.wq, x_bf16, q_) || !gemm_bf16(L.wk, x_bf16, k_) || !gemm_bf16(L.wv, x_bf16, v_)) return false;
+        } else {
+            launch_resid_rms_f16(h_, nullptr, L.attn_norm, cfg_.rms_eps, T, E, x_f16_, stream_);
+            if (!gemm_w(L.wq, x_f16_, q_) || !gemm_w(L.wk, x_f16_, k_) || !gemm_w(L.wv, x_f16_, v_)) return false;
+        }
 
         uint8_t* k_lay = (uint8_t*) kv_k_ + (size_t) il * kv_layer_stride_bytes_;
         uint8_t* v_lay = (uint8_t*) kv_v_ + (size_t) il * kv_layer_stride_bytes_;
@@ -985,13 +1031,27 @@ bool Nb43Engine::prefill_chunk_cublas(const int32_t* toks, int T, int pos0, bool
             launch_gqa_prefill_attn(q_, k_lay, v_lay, opt_.kv_mode, T, pos0, cfg_.n_head, cfg_.n_kv, scale, a_, stream_);
         }
 
-        launch_f32_to_f16(a_, x_f16_, (int64_t) T * qd, stream_);
-        if (!gemm_w(L.wo, x_f16_, o_)) return false;
-        launch_resid_rms_f16(h_, o_, L.ffn_norm, cfg_.rms_eps, T, E, x_f16_, stream_);
-
-        if (!gemm_w(L.wgate, x_f16_, gate_) || !gemm_w(L.wup, x_f16_, up_)) return false;
-        launch_swiglu_f16(gate_, up_, x_f16_, (int64_t) T * F, stream_);
-        if (!gemm_w(L.wdown, x_f16_, o_)) return false;
+        if (opt_.use_bw_kernels && L.wo.type == 30) {
+            launch_f32_to_bf16(a_, x_bf16, (int64_t) T * qd, stream_);
+            if (!gemm_bf16(L.wo, x_bf16, o_)) return false;
+        } else {
+            launch_f32_to_f16(a_, x_f16_, (int64_t) T * qd, stream_);
+            if (!gemm_w(L.wo, x_f16_, o_)) return false;
+        }
+        if (opt_.use_bw_kernels && L.wgate.type == 30 && L.wup.type == 30) {
+            launch_resid_rms_bf16(h_, o_, L.ffn_norm, cfg_.rms_eps, T, E, x_bf16, stream_);
+            if (!gemm_bf16(L.wgate, x_bf16, gate_) || !gemm_bf16(L.wup, x_bf16, up_)) return false;
+        } else {
+            launch_resid_rms_f16(h_, o_, L.ffn_norm, cfg_.rms_eps, T, E, x_f16_, stream_);
+            if (!gemm_w(L.wgate, x_f16_, gate_) || !gemm_w(L.wup, x_f16_, up_)) return false;
+        }
+        if (opt_.use_bw_kernels && L.wdown.type == 30) {
+            launch_swiglu_bf16(gate_, up_, x_bf16, (int64_t) T * F, stream_);
+            if (!gemm_bf16(L.wdown, x_bf16, o_)) return false;
+        } else {
+            launch_swiglu_f16(gate_, up_, x_f16_, (int64_t) T * F, stream_);
+            if (!gemm_w(L.wdown, x_f16_, o_)) return false;
+        }
         launch_resid_add(h_, o_, (int64_t) T * E, stream_);
 
         if ((il + 1) % cfg_.n_layer_phys == 0 && (il + 1) < cfg_.n_layer && !cfg_.skip_loop_final_norm) {
@@ -1380,14 +1440,15 @@ bool Nb43Engine::profile_breakdown(std::string& err) {
         const float* pending_add = nullptr;
         for (int il = 0; il < cfg_.n_layer; ++il) {
             const auto& L = layers_[(size_t) (il % cfg_.n_layer_phys)];
+            const bool need_qkv_xf = xf_for_type(L.wq.type, x_) || xf_for_type(L.wk.type, x_) || xf_for_type(L.wv.type, x_);
             auto& le = lev[(size_t) il];
             le.qkv_t = L.wq.type;
             le.wo_t = L.wo.type;
             le.n1 = mark();
             if (il == cfg_.n_layer_phys && !cfg_.skip_loop_final_norm)
-                launch_interloop_norm_q8_1(h_, pending_add, output_norm_, L.attn_norm, cfg_.rms_eps, B, E, nullptr, xq_, nullptr, 0, 0, 0, 0, nullptr, stream_);
+                launch_interloop_norm_q8_1(h_, pending_add, output_norm_, L.attn_norm, cfg_.rms_eps, B, E, need_qkv_xf ? x_ : nullptr, xq_, nullptr, 0, 0, 0, 0, nullptr, stream_);
             else
-                launch_resid_rms_q8_1(h_, pending_add, L.attn_norm, cfg_.rms_eps, B, E, nullptr, xq_, nullptr, 0, 0, 0, 0, nullptr, stream_);
+                launch_resid_rms_q8_1(h_, pending_add, L.attn_norm, cfg_.rms_eps, B, E, need_qkv_xf ? x_ : nullptr, xq_, nullptr, 0, 0, 0, 0, nullptr, stream_);
             le.qkv = mark();
             {
                 const Nb43Mat qkv_m[3] = {L.wq, L.wk, L.wv};
@@ -1399,13 +1460,14 @@ bool Nb43Engine::profile_breakdown(std::string& err) {
             uint8_t* v_lay = (uint8_t*) kv_v_ + (size_t) il * kv_layer_stride_bytes_;
             launch_rope_norm_kv_store(q_, k_, v_, k_lay, v_lay, opt_.kv_mode, B, cfg_.n_head, cfg_.n_kv, cfg_.rope_theta, n_past_, nullptr, stream_);
             le.asp = mark();
+            const bool need_o_xf = xf_for_type(L.wo.type, a_) != nullptr;
             if (direct_attn) {
-                launch_gqa_decode_direct_q8_1(q_, k_lay, v_lay, opt_.kv_mode, B, cfg_.n_head, cfg_.n_kv, scale, n_past_, nullptr, nullptr, aq_, stream_);
+                launch_gqa_decode_direct_q8_1(q_, k_lay, v_lay, opt_.kv_mode, B, cfg_.n_head, cfg_.n_kv, scale, n_past_, nullptr, need_o_xf ? a_ : nullptr, aq_, stream_);
                 le.amg = mark();
             } else {
                 launch_gqa_decode_split(q_, k_lay, v_lay, opt_.kv_mode, B, cfg_.n_head, cfg_.n_kv, scale, n_past_, splits, per_split, nullptr, attn_part_, stream_);
                 le.amg = mark();
-                launch_gqa_decode_merge_q8_1(attn_part_, B, cfg_.n_head, splits, nullptr, nullptr, aq_, stream_);
+                launch_gqa_decode_merge_q8_1(attn_part_, B, cfg_.n_head, splits, nullptr, need_o_xf ? a_ : nullptr, aq_, stream_);
             }
             le.wo = mark();
             {
@@ -1413,7 +1475,8 @@ bool Nb43Engine::profile_breakdown(std::string& err) {
                 dispatch_mv(&L.wo, wo_y, 1, aq_, a_, aq_cs, B, opt_.use_mma, stream_);
             }
             le.n2 = mark();
-            launch_resid_rms_q8_1(h_, o_, L.ffn_norm, cfg_.rms_eps, B, E, nullptr, xq_, nullptr, 0, 0, 0, 0, nullptr, stream_);
+            const bool need_gu_xf = xf_for_type(L.wgate.type, x_) || xf_for_type(L.wup.type, x_);
+            launch_resid_rms_q8_1(h_, o_, L.ffn_norm, cfg_.rms_eps, B, E, need_gu_xf ? x_ : nullptr, xq_, nullptr, 0, 0, 0, 0, nullptr, stream_);
             le.gu = mark();
             {
                 const Nb43Mat gu_m[2] = {L.wgate, L.wup};
@@ -1421,7 +1484,7 @@ bool Nb43Engine::profile_breakdown(std::string& err) {
                 dispatch_mv(gu_m, gu_y, 2, xq_, x_, xq_cs, B, opt_.use_mma, stream_);
             }
             le.swi = mark();
-            launch_swiglu_q8_1(gate_, up_, B, F, nullptr, actq_, stream_);
+            launch_swiglu_q8_1(gate_, up_, B, F, xf_for_type(L.wdown.type, act_) ? act_ : nullptr, actq_, stream_);
             le.dn = mark();
             {
                 float* const dn_y[1] = {o_};
@@ -1431,7 +1494,7 @@ bool Nb43Engine::profile_breakdown(std::string& err) {
             pending_add = o_;
         }
         const int ev_head0 = mark();
-        launch_resid_rms_q8_1(h_, pending_add, output_norm_, cfg_.rms_eps, B, E, nullptr, xq_, nullptr, 0, 0, 0, 0, nullptr, stream_);
+        launch_resid_rms_q8_1(h_, pending_add, output_norm_, cfg_.rms_eps, B, E, xf_for_type(lm_head_.type, x_) ? x_ : nullptr, xq_, nullptr, 0, 0, 0, 0, nullptr, stream_);
         {
             float* const hd_y[1] = {logits_};
             dispatch_mv(&lm_head_, hd_y, 1, xq_, x_, xq_cs, B, opt_.use_mma, stream_);

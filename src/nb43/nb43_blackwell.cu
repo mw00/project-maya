@@ -1,6 +1,9 @@
 // src/nb43/nb43_blackwell.cu - Blackwell (sm_120a) optimized GEMV, aligned Q6_K, MMA, and FP16 Tensor Core GEMM.
 #include "nb43_blackwell.cuh"
 
+#if !defined(MAYA_USE_HIP)
+#include <cuda_bf16.h>
+#endif
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
@@ -475,6 +478,64 @@ __global__ void __launch_bounds__(NW * 32) bw_mma_q6k_fast_kernel(
 #endif
 }
 
+// Balanced-warp sm_80+/sm_120a Tensor Core MMA for raw GGUF BF16 weights (zero repack, 128-bit uint4 __ldcs loads).
+// Uses mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 with on-the-fly FP32->BF16 activation conversion.
+template<int NW>
+__global__ void __launch_bounds__(NW * 32) bw_mma_bf16_kernel(
+    const BwBatch b, const float* __restrict__ xf, int ncol) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(MAYA_USE_HIP)
+    __shared__ float red[NW][16][9];
+    const int bid = blockIdx.x;
+    int ji = 0;
+    while (ji < b.n - 1 && bid >= b.blk_end[ji]) ++ji;
+    const BwJob& J = b.j[ji];
+    const int blk0 = ji ? b.blk_end[ji - 1] : 0;
+    const int row0 = (bid - blk0) * 16;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, tig = lane & 3;
+    const int n_in = J.n_in;
+    const int nb32 = n_in >> 5;
+    const uint16_t* wa = reinterpret_cast<const uint16_t*>(J.w) + (size_t) min(row0 + g, J.n_out - 1) * n_in;
+    const uint16_t* wb = reinterpret_cast<const uint16_t*>(J.w) + (size_t) min(row0 + g + 8, J.n_out - 1) * n_in;
+    const float* xg = xf + (size_t) min(g, ncol - 1) * n_in;
+
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    for (int kb = warp; kb < nb32; kb += NW) {
+        const int k0 = kb * 32 + 8 * tig;
+        const uint4 wa4 = __ldcs(reinterpret_cast<const uint4*>(wa + k0));
+        const uint4 wb4 = __ldcs(reinterpret_cast<const uint4*>(wb + k0));
+        const float4 x0 = *reinterpret_cast<const float4*>(xg + k0);
+        const float4 x1 = *reinterpret_cast<const float4*>(xg + k0 + 4);
+        const __nv_bfloat162 b0h = __floats2bfloat162_rn(x0.x, x0.y);
+        const __nv_bfloat162 b1h = __floats2bfloat162_rn(x0.z, x0.w);
+        const __nv_bfloat162 b2h = __floats2bfloat162_rn(x1.x, x1.y);
+        const __nv_bfloat162 b3h = __floats2bfloat162_rn(x1.z, x1.w);
+        const uint32_t xb0 = *reinterpret_cast<const uint32_t*>(&b0h);
+        const uint32_t xb1 = *reinterpret_cast<const uint32_t*>(&b1h);
+        const uint32_t xb2 = *reinterpret_cast<const uint32_t*>(&b2h);
+        const uint32_t xb3 = *reinterpret_cast<const uint32_t*>(&b3h);
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                     : "+f"(acc0), "+f"(acc1), "+f"(acc2), "+f"(acc3)
+                     : "r"(wa4.x), "r"(wb4.x), "r"(wa4.y), "r"(wb4.y), "r"(xb0), "r"(xb1));
+        asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                     : "+f"(acc0), "+f"(acc1), "+f"(acc2), "+f"(acc3)
+                     : "r"(wa4.z), "r"(wb4.z), "r"(wa4.w), "r"(wb4.w), "r"(xb2), "r"(xb3));
+    }
+    red[warp][g][2 * tig]         = acc0;
+    red[warp][g][2 * tig + 1]     = acc1;
+    red[warp][g + 8][2 * tig]     = acc2;
+    red[warp][g + 8][2 * tig + 1] = acc3;
+    __syncthreads();
+    for (int i = threadIdx.x; i < 128; i += blockDim.x) {
+        const int rr = i >> 3, cc = i & 7;
+        if (cc >= ncol || row0 + rr >= J.n_out) continue;
+        float v = 0.0f;
+#pragma unroll
+        for (int w = 0; w < NW; ++w) v += red[w][rr][cc];
+        J.y[(size_t) cc * J.n_out + row0 + rr] = v;
+    }
+#endif
+}
+
 // ---------------------------------------------------------------- Fast BlkQ6K_Fast -> FP16 Dequant
 __global__ void __launch_bounds__(128) dequant_q6k_fast_f16_kernel(
     const BlkQ6K_Fast* __restrict__ w, int64_t n_blocks, __half* __restrict__ dst) {
@@ -502,21 +563,22 @@ __global__ void __launch_bounds__(128) dequant_q6k_fast_f16_kernel(
     }
 }
 
-// ---------------------------------------------------------------- Native sm_80+/sm_120a Tensor Core FP16->FP32 GEMM
+// ---------------------------------------------------------------- Native sm_80+/sm_120a Tensor Core FP16/BF16->FP32 GEMM
 // 3-stage cp.async.cg pipeline with SINGLE __syncthreads() per K-tile + L2-friendly N-major grid swizzle
 // (blockIdx.x = token tile, blockIdx.y = weight-row tile -> all token tiles share W_nk hot in RTX 5080's 48 MB L2!).
 //   - BM=128, BN=64,  BK=32 (STAGES=3, 45 KB static smem -> 2 CTAs/SM): used for T < 128 or narrow N
 //   - BM=128, BN=128, BK=32 (STAGES=3, 60 KB dyn smem -> 2x W_nk reuse, 32 MMAs/barrier): used for T >= 128
-__global__ void __launch_bounds__(256) bw_gemm_f16_f32_128x64_kernel(
-    const __half* __restrict__ W_nk, const __half* __restrict__ X_tk, float* __restrict__ Y_tn,
+template<bool IS_BF16>
+__global__ void __launch_bounds__(256) bw_gemm_128x64_kernel(
+    const uint16_t* __restrict__ W_nk, const uint16_t* __restrict__ X_tk, float* __restrict__ Y_tn,
     int T, int N, int K) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(MAYA_USE_HIP)
     constexpr int BM = 128, BN = 64, BK = 32, STAGES = 3;
-    constexpr int SA_LD = BK + 8;  // 40 halves = 80B (16B aligned, bank-conflict-free)
+    constexpr int SA_LD = BK + 8;  // 40 b16 = 80B (16B aligned, bank-conflict-free)
     constexpr int SB_LD = BK + 8;
 
-    __shared__ __align__(16) __half sA[STAGES][BM * SA_LD];
-    __shared__ __align__(16) __half sB[STAGES][BN * SB_LD];
+    __shared__ __align__(16) uint16_t sA[STAGES][BM * SA_LD];
+    __shared__ __align__(16) uint16_t sB[STAGES][BN * SB_LD];
 
     // Swizzled grid: blockIdx.x = token tile (n0), blockIdx.y = output row tile (m0) -> W_nk stays hot in L2!
     const int n0 = blockIdx.x * BN;
@@ -609,12 +671,21 @@ __global__ void __launch_bounds__(256) bw_gemm_f16_f32_128x64_kernel(
             for (int im = 0; im < 2; ++im) {
 #pragma unroll
                 for (int in = 0; in < 4; ++in) {
-                    asm volatile(
-                        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                        : "+f"(acc[im][in][0]), "+f"(acc[im][in][1]), "+f"(acc[im][in][2]), "+f"(acc[im][in][3])
-                        : "r"(a_frag[im][0]), "r"(a_frag[im][1]), "r"(a_frag[im][2]), "r"(a_frag[im][3]),
-                          "r"(b_frag[in][0]), "r"(b_frag[in][1]));
+                    if constexpr (IS_BF16) {
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                            : "+f"(acc[im][in][0]), "+f"(acc[im][in][1]), "+f"(acc[im][in][2]), "+f"(acc[im][in][3])
+                            : "r"(a_frag[im][0]), "r"(a_frag[im][1]), "r"(a_frag[im][2]), "r"(a_frag[im][3]),
+                              "r"(b_frag[in][0]), "r"(b_frag[in][1]));
+                    } else {
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                            : "+f"(acc[im][in][0]), "+f"(acc[im][in][1]), "+f"(acc[im][in][2]), "+f"(acc[im][in][3])
+                            : "r"(a_frag[im][0]), "r"(a_frag[im][1]), "r"(a_frag[im][2]), "r"(a_frag[im][3]),
+                              "r"(b_frag[in][0]), "r"(b_frag[in][1]));
+                    }
                 }
             }
         }
@@ -644,19 +715,20 @@ __global__ void __launch_bounds__(256) bw_gemm_f16_f32_128x64_kernel(
 }
 
 // High-intensity 128x128x32 3-stage cp.async Tensor Core GEMM (60 KB dynamic smem, 1 barrier/K-tile, 64 MMAs/warp/K-tile!)
-__global__ void __launch_bounds__(256) bw_gemm_f16_f32_128x128_kernel(
-    const __half* __restrict__ W_nk, const __half* __restrict__ X_tk, float* __restrict__ Y_tn,
+template<bool IS_BF16>
+__global__ void __launch_bounds__(256) bw_gemm_128x128_kernel(
+    const uint16_t* __restrict__ W_nk, const uint16_t* __restrict__ X_tk, float* __restrict__ Y_tn,
     int T, int N, int K) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(MAYA_USE_HIP)
     constexpr int BM = 128, BN = 128, BK = 32, STAGES = 3;
-    constexpr int SA_LD = BK + 8;  // 40 halves = 80B
+    constexpr int SA_LD = BK + 8;  // 40 b16 = 80B
     constexpr int SB_LD = BK + 8;
     constexpr int SA_SZ = BM * SA_LD;
     constexpr int SB_SZ = BN * SB_LD;
 
-    extern __shared__ __half smem[];
-    __half* sA = smem;
-    __half* sB = smem + STAGES * SA_SZ;
+    extern __shared__ uint16_t smem[];
+    uint16_t* sA = smem;
+    uint16_t* sB = smem + STAGES * SA_SZ;
 
     const int n0 = blockIdx.x * BN;
     const int m0 = blockIdx.y * BM;
@@ -679,8 +751,8 @@ __global__ void __launch_bounds__(256) bw_gemm_f16_f32_128x128_kernel(
     const int col_l  = (tid & 3) * 8; // 0, 8, 16, 24
 
     auto issue_tile = [&](int stage, int k0) {
-        __half* a_st = sA + stage * SA_SZ;
-        __half* b_st = sB + stage * SB_SZ;
+        uint16_t* a_st = sA + stage * SA_SZ;
+        uint16_t* b_st = sB + stage * SB_SZ;
         uint32_t dst_a0 = static_cast<uint32_t>(__cvta_generic_to_shared(&a_st[row_l0 * SA_LD + col_l]));
         uint32_t dst_a1 = static_cast<uint32_t>(__cvta_generic_to_shared(&a_st[row_l1 * SA_LD + col_l]));
         if (m0 + row_l0 < N) {
@@ -730,8 +802,8 @@ __global__ void __launch_bounds__(256) bw_gemm_f16_f32_128x128_kernel(
             issue_tile((ki + 2) % STAGES, (ki + 2) * BK);
         }
 
-        const __half* a_st = sA + cur * SA_SZ;
-        const __half* b_st = sB + cur * SB_SZ;
+        const uint16_t* a_st = sA + cur * SA_SZ;
+        const uint16_t* b_st = sB + cur * SB_SZ;
 #pragma unroll
         for (int ks = 0; ks < 2; ++ks) {
             const int koff = ks * 16;
@@ -765,12 +837,21 @@ __global__ void __launch_bounds__(256) bw_gemm_f16_f32_128x128_kernel(
                 }
 #pragma unroll
                 for (int im = 0; im < 2; ++im) {
-                    asm volatile(
-                        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                        : "+f"(acc[im][in][0]), "+f"(acc[im][in][1]), "+f"(acc[im][in][2]), "+f"(acc[im][in][3])
-                        : "r"(a_frag[im][0]), "r"(a_frag[im][1]), "r"(a_frag[im][2]), "r"(a_frag[im][3]),
-                          "r"(b_frag[cur_b][0]), "r"(b_frag[cur_b][1]));
+                    if constexpr (IS_BF16) {
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                            : "+f"(acc[im][in][0]), "+f"(acc[im][in][1]), "+f"(acc[im][in][2]), "+f"(acc[im][in][3])
+                            : "r"(a_frag[im][0]), "r"(a_frag[im][1]), "r"(a_frag[im][2]), "r"(a_frag[im][3]),
+                              "r"(b_frag[cur_b][0]), "r"(b_frag[cur_b][1]));
+                    } else {
+                        asm volatile(
+                            "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                            : "+f"(acc[im][in][0]), "+f"(acc[im][in][1]), "+f"(acc[im][in][2]), "+f"(acc[im][in][3])
+                            : "r"(a_frag[im][0]), "r"(a_frag[im][1]), "r"(a_frag[im][2]), "r"(a_frag[im][3]),
+                              "r"(b_frag[cur_b][0]), "r"(b_frag[cur_b][1]));
+                    }
                 }
             }
         }
@@ -1051,11 +1132,21 @@ bool launch_gemv_b1(const BwJob* jobs, int n_jobs, const void* xq, cudaStream_t 
     return true;
 }
 
-bool launch_mma_bn(const BwJob* jobs, int n_jobs, const void* xq, int64_t xq_cstride, int B, cudaStream_t s) {
+bool launch_mma_bn(const BwJob* jobs, int n_jobs, const void* xq, int64_t xq_cstride,
+                   const float* xf, int B, cudaStream_t s) {
+#if defined(MAYA_USE_HIP)
+    (void) jobs; (void) n_jobs; (void) xq; (void) xq_cstride; (void) xf; (void) B; (void) s;
+    return false;
+#else
     if (n_jobs <= 0 || n_jobs > 3 || B < 5 || B > 8) return false;
     const int type = jobs[0].type;
     const int n_in = jobs[0].n_in;
-    if ((type != 12 && type != 13 && type != kTypeQ6K_Fast) || (n_in % 256) != 0) return false;
+    const bool is_bf16 = (type == 30);
+    if (is_bf16) {
+        if (xf == nullptr || (n_in % 128) != 0) return false;
+    } else if ((type != 12 && type != 13 && type != kTypeQ6K_Fast) || xq == nullptr || (n_in % 256) != 0) {
+        return false;
+    }
 
     BwBatch b{};
     b.n = n_jobs;
@@ -1066,11 +1157,20 @@ bool launch_mma_bn(const BwJob* jobs, int n_jobs, const void* xq, int64_t xq_cst
         acc += (jobs[i].n_out + 15) / 16;
         b.blk_end[i] = acc;
     }
-    const int nb = n_in / 256;
+
+    if (is_bf16) {
+        const int nb32 = n_in / 32;
+        if ((nb32 % 8) == 0)      bw_mma_bf16_kernel<8><<<acc, 8 * 32, 0, s>>>(b, xf, B);
+        else if ((nb32 % 6) == 0) bw_mma_bf16_kernel<6><<<acc, 6 * 32, 0, s>>>(b, xf, B);
+        else                      bw_mma_bf16_kernel<4><<<acc, 4 * 32, 0, s>>>(b, xf, B);
+        return true;
+    }
+
     const auto* xqp = reinterpret_cast<const uint8_t*>(xq);
+    const int nb = n_in / 256;
     // Per-type optimal warp count on RTX 5080 (measured by --bw-test):
     //   - Q6_K_Fast: NW=4 (highest SM occupancy with Q6_K register footprint; 635 GB/s = 1.37x vs glmf on 419 MB Head!)
-    //   - Q4_K / Q5_K: largest exact divisor <= 8 (nb=24 -> NW=8, nb=12/42 -> NW=6 -> 658-688 GB/s = 1.51x-1.53x!)
+    //   - Q4_K / Q5_K: largest exact divisor <= 8 (nb=24 -> NW=8, nb=12/42 -> NW=6 -> 658-688 GB/s = 1.51x-1.56x!)
     if (type == kTypeQ6K_Fast) {
         if ((nb % 4) == 0)      bw_mma_q6k_fast_kernel<4><<<acc, 4 * 32, 0, s>>>(b, xqp, xq_cstride, B);
         else if ((nb % 6) == 0) bw_mma_q6k_fast_kernel<6><<<acc, 6 * 32, 0, s>>>(b, xqp, xq_cstride, B);
@@ -1086,35 +1186,48 @@ bool launch_mma_bn(const BwJob* jobs, int n_jobs, const void* xq, int64_t xq_cst
         else                 bw_mma_q5k_kernel<4><<<acc, 4 * 32, 0, s>>>(b, xqp, xq_cstride, B);
     }
     return true;
+#endif
 }
 
 void launch_dequant_q6k_fast_f16(const BlkQ6K_Fast* w, int64_t n_blocks, __half* dst, cudaStream_t s) {
     dequant_q6k_fast_f16_kernel<<<(int) ((n_blocks + 3) / 4), 128, 0, s>>>(w, n_blocks, dst);
 }
 
-bool launch_gemm_f16_f32(const __half* W_nk, const __half* X_tk, float* Y_tn, int T, int N, int K, cudaStream_t s) {
+namespace {
+template<bool IS_BF16>
+bool launch_gemm_b16_f32_impl(const uint16_t* W_nk, const uint16_t* X_tk, float* Y_tn, int T, int N, int K, cudaStream_t s) {
 #if defined(MAYA_USE_HIP)
     (void) W_nk; (void) X_tk; (void) Y_tn; (void) T; (void) N; (void) K; (void) s;
     return false;
 #else
     if (T <= 0 || N <= 0 || K <= 0 || (K % 32) != 0) return false;
     if (T >= 128 && N >= 2048) {
-        constexpr size_t kSmem128 = 3u * (128u * 40u + 128u * 40u) * sizeof(__half);  // 61,440 bytes
+        constexpr size_t kSmem128 = 3u * (128u * 40u + 128u * 40u) * sizeof(uint16_t);  // 61,440 bytes
         static bool attr_ok = [] {
-            return cudaFuncSetAttribute(bw_gemm_f16_f32_128x128_kernel,
+            return cudaFuncSetAttribute(bw_gemm_128x128_kernel<IS_BF16>,
                                         cudaFuncAttributeMaxDynamicSharedMemorySize,
                                         (int) kSmem128) == cudaSuccess;
         }();
         if (attr_ok) {
             dim3 grid((T + 127) / 128, (N + 127) / 128);
-            bw_gemm_f16_f32_128x128_kernel<<<grid, 256, kSmem128, s>>>(W_nk, X_tk, Y_tn, T, N, K);
+            bw_gemm_128x128_kernel<IS_BF16><<<grid, 256, kSmem128, s>>>(W_nk, X_tk, Y_tn, T, N, K);
             return true;
         }
     }
     dim3 grid((T + 63) / 64, (N + 127) / 128);
-    bw_gemm_f16_f32_128x64_kernel<<<grid, 256, 0, s>>>(W_nk, X_tk, Y_tn, T, N, K);
+    bw_gemm_128x64_kernel<IS_BF16><<<grid, 256, 0, s>>>(W_nk, X_tk, Y_tn, T, N, K);
     return true;
 #endif
+}
+}  // namespace
+
+bool launch_gemm_f16_f32(const __half* W_nk, const __half* X_tk, float* Y_tn, int T, int N, int K, cudaStream_t s) {
+    return launch_gemm_b16_f32_impl<false>(reinterpret_cast<const uint16_t*>(W_nk),
+                                           reinterpret_cast<const uint16_t*>(X_tk), Y_tn, T, N, K, s);
+}
+
+bool launch_gemm_bf16_f32(const uint16_t* W_nk, const uint16_t* X_tk, float* Y_tn, int T, int N, int K, cudaStream_t s) {
+    return launch_gemm_b16_f32_impl<true>(W_nk, X_tk, Y_tn, T, N, K, s);
 }
 
 bool launch_flash_attn_prefill(const float* Q, const void* kv_k, const void* kv_v, int kv_mode,

@@ -55,6 +55,20 @@ float next_f32(uint64_t& st) {
     return (float) ((next_u64(st) >> 40) * (1.0 / (double) (1ULL << 24))) * 2.0f - 1.0f;
 }
 
+uint16_t f32_to_bf16_bits(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, 4);
+    u += 0x7fffu + ((u >> 16) & 1u);
+    return (uint16_t) (u >> 16);
+}
+
+float bf16_bits_to_f32(uint16_t b) {
+    uint32_t u = (uint32_t) b << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+
 void fill_random_blocks(int type, std::vector<uint8_t>& buf, int n_in, int n_out, uint64_t& rng) {
     const size_t rb = gf::row_bytes(type, n_in);
     buf.resize((size_t) n_out * rb);
@@ -62,7 +76,10 @@ void fill_random_blocks(int type, std::vector<uint8_t>& buf, int n_in, int n_out
 
     for (int r = 0; r < n_out; ++r) {
         uint8_t* row = buf.data() + (size_t) r * rb;
-        if (type == 8) {  // Q8_0: half d (2B) + int8_t qs[32] (32B) = 34B
+        if (type == 30) {  // BF16: uint16_t[n_in]
+            uint16_t* dst = reinterpret_cast<uint16_t*>(row);
+            for (int c = 0; c < n_in; ++c) dst[c] = f32_to_bf16_bits(0.05f * next_f32(rng));
+        } else if (type == 8) {  // Q8_0: half d (2B) + int8_t qs[32] (32B) = 34B
             for (int b = 0; b < nb; ++b) {
                 uint8_t* blk = row + (size_t) b * 34u;
                 __half d = __float2half(0.02f * (0.25f + std::fabs(next_f32(rng))));
@@ -238,22 +255,31 @@ int run_mma_test(int dev) {
 int run_bw_test(int dev) {
     cudaSetDevice(dev);
     std::printf("maya-nb43 --bw-test on %s\n", gpu_banner(dev).c_str());
+    {
+        cudaDeviceProp p{};
+        if (cudaGetDeviceProperties(&p, dev) == cudaSuccess && p.major < 8) {
+            std::printf("bw-test skipped: sm_%d%d < sm_80 (Blackwell/Ampere Tensor Core kernels auto-disabled)\n",
+                        p.major, p.minor);
+            return 0;
+        }
+    }
     cudaStream_t s = nullptr;
     cudaStreamCreate(&s);
     uint64_t rng = 0x55AA33CC77EE1199ULL;
     bool all_ok = true;
 
-    // 1. Test B=1 streaming GEMV & B=8 balanced MMA against glmf::mv exact (using COLD 128 MB rotation to defeat 48 MB L2!)
+    // 1. Test B=1 streaming GEMV & B=8 balanced MMA against glmf::mv (Q4_K, Q5_K, Q6_K_Fast, raw BF16)
     struct Case { const char* name; int type; int n_in; int n_out; int ncol; };
     const Case cases[] = {
-        {"Q4_K 3072x21504 B=1 (Gate+Up)", 12,  3072, 21504, 1},
-        {"Q4_K 10752x3072 B=1 (Down)",    12, 10752,  3072, 1},
-        {"Q5_K 6144x3072  B=1 (Wo)",      13,  6144,  3072, 1},
+        {"Q4_K 3072x21504 B=1 (Gate+Up)", 12,  3072,  21504, 1},
+        {"Q4_K 10752x3072 B=1 (Down)",    12, 10752,   3072, 1},
+        {"Q5_K 6144x3072  B=1 (Wo)",      13,  6144,   3072, 1},
         {"Q6_K 3072x166144 B=1 (Head)",   14,  3072, 166144, 1},
-        {"Q4_K 3072x21504 B=8 (Gate+Up)", 12,  3072, 21504, 8},
-        {"Q4_K 10752x3072 B=8 (Down)",    12, 10752,  3072, 8},
-        {"Q5_K 6144x3072  B=8 (Wo)",      13,  6144,  3072, 8},
+        {"Q4_K 3072x21504 B=8 (Gate+Up)", 12,  3072,  21504, 8},
+        {"Q4_K 10752x3072 B=8 (Down)",    12, 10752,   3072, 8},
+        {"Q5_K 6144x3072  B=8 (Wo)",      13,  6144,   3072, 8},
         {"Q6_K 3072x166144 B=8 (Head)",   14,  3072, 166144, 8},
+        {"BF16 3072x21504 B=8 (Gate+Up)", 30,  3072,  21504, 8},
     };
     for (const Case& tc : cases) {
         std::vector<uint8_t> w_h;
@@ -284,17 +310,23 @@ int run_bw_test(int dev) {
         cudaMalloc(&y_ref_d, y_bytes);
         cudaMalloc(&y_bw_d, y_bytes);
         cudaMemcpy(x_d, x_h.data(), x_h.size() * sizeof(float), cudaMemcpyHostToDevice);
-        for (int c = 0; c < tc.ncol; ++c)
-            gf::quantize_q8_1(x_d + (size_t) c * tc.n_in, (uint8_t*) xq_d + (size_t) c * xq_stride, tc.n_in, s);
+        if (tc.type != 30) {
+            for (int c = 0; c < tc.ncol; ++c)
+                gf::quantize_q8_1(x_d + (size_t) c * tc.n_in, (uint8_t*) xq_d + (size_t) c * xq_stride, tc.n_in, s);
+        }
 
-        gf::MvJob j_ref{w_d, xq_d, nullptr, y_ref_d, nullptr, 1.0f, tc.type, tc.n_in, tc.n_out,
-                        tc.ncol, (int64_t) xq_stride, 0, (int64_t) tc.n_out, tc.ncol >= 5};
+        const bool is_bf16 = (tc.type == 30);
+        gf::MvJob j_ref{w_d, is_bf16 ? nullptr : xq_d, is_bf16 ? x_d : nullptr, y_ref_d, nullptr, 1.0f,
+                        tc.type, tc.n_in, tc.n_out, tc.ncol, (int64_t) xq_stride, is_bf16 ? tc.n_in : 0,
+                        (int64_t) tc.n_out, !is_bf16 && tc.ncol >= 5};
         bw::BwJob j_bw{bw_w, y_bw_d, bw_type, tc.n_in, tc.n_out};
 
-        gf::mv(&j_ref, 1, s);
-        if (tc.ncol == 1) bw::launch_gemv_b1(&j_bw, 1, xq_d, s);
-        else bw::launch_mma_bn(&j_bw, 1, xq_d, (int64_t) xq_stride, tc.ncol, s);
-        cudaStreamSynchronize(s);
+        const bool ok_ref = gf::mv(&j_ref, 1, s);
+        const bool ok_bw = (tc.ncol == 1)
+                               ? bw::launch_gemv_b1(&j_bw, 1, xq_d, s)
+                               : bw::launch_mma_bn(&j_bw, 1, is_bf16 ? nullptr : xq_d, (int64_t) xq_stride,
+                                                   is_bf16 ? x_d : nullptr, tc.ncol, s);
+        const cudaError_t sync_err = cudaStreamSynchronize(s);
 
         std::vector<float> y_ref((size_t) tc.ncol * tc.n_out), y_bw((size_t) tc.ncol * tc.n_out);
         cudaMemcpy(y_ref.data(), y_ref_d, y_bytes, cudaMemcpyDeviceToHost);
@@ -316,7 +348,8 @@ int run_bw_test(int dev) {
         cudaEventRecord(e1, s);
         for (int i = 0; i < 10; ++i) {
             if (tc.ncol == 1) bw::launch_gemv_b1(&j_bw, 1, xq_d, s);
-            else bw::launch_mma_bn(&j_bw, 1, xq_d, (int64_t) xq_stride, tc.ncol, s);
+            else bw::launch_mma_bn(&j_bw, 1, is_bf16 ? nullptr : xq_d, (int64_t) xq_stride,
+                                   is_bf16 ? x_d : nullptr, tc.ncol, s);
         }
         cudaEventRecord(e2, s);
         cudaEventSynchronize(e2);
@@ -325,7 +358,8 @@ int run_bw_test(int dev) {
         ms_ref /= 10.0f; ms_bw /= 10.0f;
         cudaEventDestroy(e0); cudaEventDestroy(e1); cudaEventDestroy(e2);
 
-        const bool pass = (cos_sim > 0.999999 && max_abs < 1e-3);
+        const bool pass = ok_ref && ok_bw && (sync_err == cudaSuccess) &&
+                          (is_bf16 ? (cos_sim > 0.99995 && max_abs < 5e-2) : (cos_sim > 0.999999 && max_abs < 1e-3));
         if (!pass) all_ok = false;
         std::printf("  %-30s | err=%.2e cos=%.8f | glmf=%.3fms (%.0f GB/s) bw=%.3fms (%.0f GB/s, %.2fx) | %s\n",
                     tc.name, max_abs, cos_sim,
@@ -336,7 +370,7 @@ int run_bw_test(int dev) {
         cudaFree(x_d); cudaFree(xq_d); cudaFree(y_ref_d); cudaFree(y_bw_d);
     }
 
-    // 2. Test native sm_120a FP16->FP32 Tensor Core GEMM (512 x 10752 x 3072)
+    // 2. Test native sm_80+/sm_120a FP16->FP32 and BF16->FP32 Tensor Core GEMM (512 x 10752 x 3072)
     {
         const int T = 512, N = 10752, K = 3072;
         std::vector<__half> W_h((size_t) N * K), X_h((size_t) T * K);
@@ -374,6 +408,45 @@ int run_bw_test(int dev) {
         if (!pass) all_ok = false;
         std::printf("  %-30s | err=%.2e | %.3f ms (%.1f TFLOP/s) | %s\n",
                     "FP16->FP32 MMA GEMM 512x10752", max_abs, ms, tflops, pass ? "PASS" : "FAIL");
+        cudaEventDestroy(e0); cudaEventDestroy(e1);
+        cudaFree(W_d); cudaFree(X_d); cudaFree(Y_d);
+    }
+    {
+        const int T = 512, N = 10752, K = 3072;
+        std::vector<uint16_t> W_h((size_t) N * K), X_h((size_t) T * K);
+        for (auto& v : W_h) v = f32_to_bf16_bits(0.05f * next_f32(rng));
+        for (auto& v : X_h) v = f32_to_bf16_bits(0.5f * next_f32(rng));
+        uint16_t* W_d = nullptr; uint16_t* X_d = nullptr; float* Y_d = nullptr;
+        cudaMalloc(&W_d, W_h.size() * sizeof(uint16_t));
+        cudaMalloc(&X_d, X_h.size() * sizeof(uint16_t));
+        cudaMalloc(&Y_d, (size_t) T * N * sizeof(float));
+        cudaMemcpy(W_d, W_h.data(), W_h.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
+        cudaMemcpy(X_d, X_h.data(), X_h.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
+        bw::launch_gemm_bf16_f32(W_d, X_d, Y_d, T, N, K, s);
+        cudaStreamSynchronize(s);
+
+        std::vector<float> Y_h((size_t) T * N);
+        cudaMemcpy(Y_h.data(), Y_d, Y_h.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        double max_abs = 0.0;
+        for (int sp = 0; sp < 64; ++sp) {
+            const int t = (sp * 73) % T, n = (sp * 997) % N;
+            double ref = 0.0;
+            for (int k = 0; k < K; ++k)
+                ref += (double) bf16_bits_to_f32(X_h[(size_t) t * K + k]) * (double) bf16_bits_to_f32(W_h[(size_t) n * K + k]);
+            max_abs = std::max(max_abs, std::fabs(ref - (double) Y_h[(size_t) t * N + n]));
+        }
+        cudaEvent_t e0, e1;
+        cudaEventCreate(&e0); cudaEventCreate(&e1);
+        cudaEventRecord(e0, s);
+        for (int i = 0; i < 10; ++i) bw::launch_gemm_bf16_f32(W_d, X_d, Y_d, T, N, K, s);
+        cudaEventRecord(e1, s);
+        cudaEventSynchronize(e1);
+        float ms = 0; cudaEventElapsedTime(&ms, e0, e1); ms /= 10.0f;
+        const double tflops = 2.0 * (double) T * N * K / (ms * 1e9);
+        const bool pass = (max_abs < 1e-3);
+        if (!pass) all_ok = false;
+        std::printf("  %-30s | err=%.2e | %.3f ms (%.1f TFLOP/s) | %s\n",
+                    "BF16->FP32 MMA GEMM 512x10752", max_abs, ms, tflops, pass ? "PASS" : "FAIL");
         cudaEventDestroy(e0); cudaEventDestroy(e1);
         cudaFree(W_d); cudaFree(X_d); cudaFree(Y_d);
     }
@@ -552,6 +625,7 @@ void print_usage() {
         "maya-nb43 - Nanbeige4.3-3B Looped Transformer CUDA engine for Project Maya\n"
         "Usage:\n"
         "  maya-nb43 --mma-test [--dev 0]\n"
+        "  maya-nb43 --bw-test [--dev 0]\n"
         "  maya-nb43 --model <model.gguf> [options]\n"
         "Options:\n"
         "  --draft <dflash2.gguf>   Enable native CUDA DFlash2 speculative decoding\n"
@@ -560,7 +634,8 @@ void print_usage() {
         "  --dev <id>               CUDA device index (default 0)\n"
         "  --no-graph               Disable CUDA Graph capture\n"
         "  --no-mma                 Disable sm_80+/sm_120a Tensor Core MMA on multi-col GEMV\n"
-        "  --no-cublas              Disable dynamic cuBLAS FP16 prefill\n"
+        "  --no-bw                  Disable sm_80+/sm_120a Blackwell kernels (use glmf::mv + cuBLAS)\n"
+        "  --no-cublas              Disable Tensor Core prefill GEMM\n"
         "  --prefill-chunk <N>      Prefill chunk size (default 128)\n"
         "  --dflash-pmin <F>        DFlash2 selector min confidence (default 0.0)\n"
         "  --dflash-nmax <N>        DFlash2 max draft tokens per step (default 7)\n"

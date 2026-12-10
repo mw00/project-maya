@@ -54,10 +54,10 @@ public:
     /// Force the draft output head's multi-col GEMV mode (-1 = auto probe, 0 = dp4a, 1 = Tensor Core MMA).
     /// Setting 0 or 1 upfront enables 3-part CUDA graph capture on the very first draft round without 12 probe rounds.
     void set_head_mma(int mode);
-    /// Optional custom matvec launcher for the target's output head (e.g. Blackwell sm_120a aligned Q6_K MMA).
+    /// Optional custom matvec launcher for the target's output head (e.g. sm_80+/sm_120a aligned Q6_K or BF16 MMA).
     /// Returning false falls back to the standard glmf::mv head path.
     using HeadMvFn = bool (*)(const void* w, int w_type, const void* xq, int64_t xq_cstride,
-                              float* y, int n_in, int n_out, int ncol, bool approx, cudaStream_t s);
+                              const float* xf, float* y, int n_in, int n_out, int ncol, bool approx, cudaStream_t s);
     void set_head_mv_fn(HeadMvFn fn, const void* custom_w, int custom_type);
     /// Call before load() to force device-side target-layer staging (zero PCIe round-trip for single-GPU engines).
     static void set_default_gpu_stage(bool on);

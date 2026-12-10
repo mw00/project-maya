@@ -1704,7 +1704,7 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_m
             bool head_ok = false;
             if (m.head_mv_fn != nullptr && m.head_custom_w != nullptr) {
                 head_ok = m.head_mv_fn(m.head_custom_w, m.head_custom_type, m.xq, (int64_t) m.q8(E),
-                                       m.logits, E, m.V, n, jh.approx, s);
+                                       m.x, m.logits, E, m.V, n, jh.approx, s);
             }
             if (!head_ok) head_ok = gf::mv(&jh, 1, s);
             gf::MvJob jg = cols(job(m.sel_hidden, m.xq, m.x, m.sg), n, m.q8(E), m.rank);
@@ -1937,7 +1937,7 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_m
     bool head_ok = false;
     if (!hsplit && m.head_mv_fn != nullptr && m.head_custom_w != nullptr) {
         head_ok = m.head_mv_fn(m.head_custom_w, m.head_custom_type, m.xq, (int64_t) m.q8(E),
-                               m.logits, E, m.V, n, jh.approx, s);
+                               m.x, m.logits, E, m.V, n, jh.approx, s);
     }
     if (!head_ok) head_ok = gf::mv(&jh, 1, s);
     head_ok = head_ok && hi_ok;

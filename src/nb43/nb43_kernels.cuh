@@ -86,8 +86,9 @@ void launch_argmax_rows(const float* logits, int B, int V, int* out_ids, cudaStr
 // Dequantize a ggml weight matrix W [n_out, n_in] to row-major FP16 [n_out, n_in] for cuBLAS Tensor Core prefill.
 bool launch_dequant_to_f16(const void* w, int type, int n_in, int n_out, __half* dst, cudaStream_t s);
 
-// Convert FP32 [rows, cols] -> FP16 [rows, cols] and vice versa (for cuBLAS FP16 prefill).
+// Convert FP32 [rows, cols] -> FP16 / BF16 [rows, cols] and FP16 -> FP32 (for Tensor Core prefill).
 void launch_f32_to_f16(const float* src, __half* dst, int64_t n, cudaStream_t s);
+void launch_f32_to_bf16(const float* src, uint16_t* dst, int64_t n, cudaStream_t s);
 void launch_f16_to_f32(const __half* src, float* dst, int64_t n, cudaStream_t s);
 
 // Standalone helper: capture target hidden rows into DFlash2 staging during prefill chunks.
@@ -97,8 +98,9 @@ void launch_tap_copy_rows(const float* h, int T, int E, float* tap_stage, int ta
 // Standalone SwiGLU FP32 (for cuBLAS FP16 prefill path).
 void launch_swiglu_f32(const float* gate, const float* up, float* out, int64_t n, cudaStream_t s);
 
-// Fused SwiGLU -> FP16 (eliminates separate f32_to_f16 pass during Tensor Core prefill).
+// Fused SwiGLU -> FP16 / BF16 (eliminates separate f32_to_f16/bf16 pass during Tensor Core prefill).
 void launch_swiglu_f16(const float* gate, const float* up, __half* out_f16, int64_t n, cudaStream_t s);
+void launch_swiglu_bf16(const float* gate, const float* up, uint16_t* out_bf16, int64_t n, cudaStream_t s);
 
 // Standalone residual add (h += add) for prefill path.
 void launch_resid_add(float* h, const float* add, int64_t n, cudaStream_t s);
@@ -106,8 +108,10 @@ void launch_resid_add(float* h, const float* add, int64_t n, cudaStream_t s);
 // Standalone RMSNorm FP32 (for prefill path).
 void launch_rms_norm_f32(const float* h, const float* w, float eps, int B, int E, float* out, cudaStream_t s);
 
-// Fused optional residual add (h += add) + RMSNorm -> FP16 (for Tensor Core prefill path).
+// Fused optional residual add (h += add) + RMSNorm -> FP16 / BF16 (for Tensor Core prefill path).
 void launch_resid_rms_f16(float* h, const float* add, const float* w, float eps, int B, int E,
                           __half* out_f16, cudaStream_t s);
+void launch_resid_rms_bf16(float* h, const float* add, const float* w, float eps, int B, int E,
+                           uint16_t* out_bf16, cudaStream_t s);
 
 }  // namespace maya::nb43
