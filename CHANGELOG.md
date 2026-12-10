@@ -21,7 +21,7 @@ Qwen4-35B-A3B (`maya-qwen4moe`) launches **FITQ 4.0 bpw** across NVIDIA (Pascal 
 - **Automatic drafter choice:** setup uses Maya's separate Q8_0 MTP drafter (`MTP/mtp-Qwen4-35B-A3B-20261207-Q8_0.gguf`) when the whole model fits in VRAM (or unified memory) alongside it, and defaults to the built-in MTP layer inside `model.fitq` otherwise (downloading no extra drafter file so VRAM stays free for routed experts). `--qwen4moe-mtp q8` and `--qwen4moe-mtp builtin` select either explicitly and persist across re-setups.
 - **Measured speeds (`./maya.sh --bench`, FITQ 4.0 bpw, 128K `q8` KV):**
   - **Community testers (quoted with permission):**
-    - **1× NVIDIA RTX 3090 24 GB** (tested by @needmorevram): **195.6 tok/s** decode (drafting on: built-in MTP block + lookup, 82% accepted), **5,438 tok/s** 2K prompt, **5,256 tok/s** 8K prompt.
+    - **1× NVIDIA RTX 3090 24 GB** (tested by @needmorevram): **195.6 tok/s** decode (drafting on: Q8_0 MTP file + lookup, 82% accepted), **5,438 tok/s** 2K prompt, **5,256 tok/s** 8K prompt.
     - **2× NVIDIA RTX PRO 4000 Blackwell** (tested by @bastoker): **203–206 tok/s** decode (drafting on: Q8_0 MTP file + lookup, 80% accepted), **6,624–7,278 tok/s** 2K prompt, **7,977–8,117 tok/s** 8K prompt.
   - **Relative comparisons on our machines (percentages/ratios only; FITQ 4.0 bpw vs `UD-IQ4_XS` on v1.2.9 unless noted):**
     - **1× Tesla V100 32 GB** (CUDA, Linux): **+59.6%** 2K prompt, **+77.5%** 8K prompt, **+52.5%** decode (drafting off), **+36.5%** decode (drafting on: Q8_0 MTP file + lookup, 74% accepted; **+24.9%** over drafting off).
