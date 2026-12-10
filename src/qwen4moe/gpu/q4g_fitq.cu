@@ -3510,6 +3510,7 @@ bool q4g_fitq_moe_pf_up(q4g_stream_t s, const q4a_moe & a, float * scratch, uint
         }
     }
 #    else
+    const bool use_v70_f32_swiglu = false;
     if (!q4g_fitq_has_mma_amd() || q4g_fitq_amd_smem_lim(caps) < q4k_fitq_mma_amd_slab128_lds() ||
         w.fitq_rot_out != 128 || (N & 127) != 0 || (K & 63) != 0) {
         return false;
