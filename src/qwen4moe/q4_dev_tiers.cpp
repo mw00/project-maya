@@ -1770,7 +1770,7 @@ void q4_expert_tiers::prepare(const q4_launch & l, int il, const int32_t * sel, 
                         jobs.push_back({dst + tb.off, src_for(tb, (size_t) e), tb.t->expert_size((size_t) e)});
                     }
                 }
-                run_copies(jobs, threads_);
+                run_copies(jobs, threads_, false);
                 ops_.copy(l, vram_ring_ + (uint64_t) b0 * slot_bytes_, dma_buf_,
                           (size_t) ((uint64_t) (b1 - b0) * slot_bytes_));
                 if (b1 < n_miss) {
@@ -1824,7 +1824,7 @@ void q4_expert_tiers::prepare(const q4_launch & l, int il, const int32_t * sel, 
                             jobs.push_back({dst + tb.off, src_for(tb, (size_t) e), tb.t->expert_size((size_t) e)});
                         }
                     }
-                    run_copies(jobs, threads_);
+                    run_copies(jobs, threads_, false);
                     for (int32_t i = b0; i < b1; ++i) {
                         uint8_t * dst = dma_buf_ + (uint64_t) (i - b0) * slot_bytes_;
                         ops_.copy(l, slot_[(size_t) picked[(size_t) i]], dst, copy_bytes);
