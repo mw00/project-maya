@@ -202,7 +202,7 @@ void q4s_qsa_select_impl(sycl::queue & q, const q4a_qsa_sel & a0, int max_pools,
 
 void q4s_qsa_select(sycl::queue & q, const q4a_qsa_sel & a0, int max_pools, int ta) {
     (void) q4k_qsa_sel_check(a0, max_pools, ta);
-    q4s_qsa_select_impl(q, a0, max_pools, ta, nullptr, true);
+    q4s_qsa_select_impl(q, a0, max_pools, ta, nullptr, false);
 }
 
 void q4s_qsa_select_pf(sycl::queue & q, const q4a_qsa_sel & a0, int max_pools, float * score_buf, int ta_buf) {

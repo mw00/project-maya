@@ -920,10 +920,10 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         if ((any_fast_ || (kernels2_ && prompt_fast_)) && q4s_hc_combine_norm_supported(c, n)) {
             sycl::queue & q = queue(l);
             pf_span       sp(q, PF_HC_COMB);
-            if (!any_fast_ && kernels2_) {
+            if (kernels2_) {
                 ++k2_launches_;
             }
-            q4s_run("hc_combine_norm", [&] { q4s_hc_combine_norm(q, c, n); });
+            q4s_run("hc_combine_norm", [&] { q4s_hc_combine_norm(q, c, n, kernels2_); });
             return;
         }
         q4a_hc h{};
@@ -1255,7 +1255,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         sycl::queue & q = queue(l);
         pf_span       sp(q, PF_QSA_SEL);
         q4s_run("qsa_score", [&] {
-            if (a.sel.seq.T_cap > q4a_attn_ta && a.sel.ld_score > 0) {
+            if (kernels2_ && a.sel.seq.T_cap > q4a_attn_ta && a.sel.ld_score > 0) {
                 const size_t  row_b   = (size_t) a.sel.ld_score * sizeof(float);
                 const size_t  cur_tc  = (size_t) l.dev < tc_n_.size() ? tc_n_[(size_t) l.dev] : 0u;
                 const size_t  budget  = std::max<size_t>(cur_tc, 4u << 20);
@@ -1266,6 +1266,7 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                     const size_t need = (size_t) want_ta * row_b;
                     void *       buf  = tc_scratch(l.dev, need);
                     if (buf != nullptr && tc_n_[(size_t) l.dev] >= need) {
+                        ++k2_launches_;
                         q4s_qsa_select_pf(q, a.sel, a.max_pools, static_cast<float *>(buf), want_ta);
                         return;
                     }

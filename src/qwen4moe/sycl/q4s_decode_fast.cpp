@@ -558,10 +558,10 @@ bool q4s_hc_combine_norm_supported(const q4a_hc_combine & c, const q4a_norm & n)
            c.inject != nullptr && n.y != nullptr;
 }
 
-void q4s_hc_combine_norm(sycl::queue & q, const q4a_hc_combine & c, const q4a_norm & n) {
+void q4s_hc_combine_norm(sycl::queue & q, const q4a_hc_combine & c, const q4a_norm & n, bool allow_one_wg) {
     q4a_check_hc_combine(c);
     q4a_check_norm(n);
-    const bool   one_wg = (c.hc == 4 && c.T > 8);
+    const bool   one_wg = (allow_one_wg && c.hc == 4 && c.T > 8);
     const size_t gx     = (size_t) (one_wg ? c.T : n.rows);
     q.submit([&](sycl::handler & h) {
         q4s_lds_acc lds(q4s_lds_size(16u * sizeof(float)), h);
