@@ -909,7 +909,7 @@ class Fit(unittest.TestCase):
             self.assertTrue(any(s.startswith("context: 32768 tokens (recommended") for s in said))
             self.assertFalse([s for s in said if re.search(r"8.bit|16.bit|F16|q8|--kv", s)], said)
             # (the model reaches 1M: one plain line on what keeps this card below it)
-            self.assertEqual(len([s for s in said if "a context above 32K needs more VRAM than this card has free" in s]), 1)
+            self.assertEqual(len([s for s in said if "a context above 512K needs more VRAM than this card has free" in s]), 1)
             del said[:]
             f = maya.hy4_fit_step(args(), {"gpus": [card(8)]}, "maya-xs", prev_ctx=4096)   # (the setup before's)
             self.assertEqual(f["context"], 4096)
@@ -920,8 +920,8 @@ class Fit(unittest.TestCase):
             self.assertTrue(any("not been run end to end yet" in s for s in said))
             with self.assertRaisesRegex(Failed, "needs about 6.5 GB of free VRAM"):
                 maya.hy4_fit_step(args(), {"gpus": [card(6)]}, "maya-xs")
-            with self.assertRaisesRegex(Failed, "--context 32768"):
-                maya.hy4_fit_step(args(context=131072), {"gpus": [card(8)]}, "maya-xs")
+            with self.assertRaisesRegex(Failed, "--context 524288"):
+                maya.hy4_fit_step(args(context=1048576), {"gpus": [card(8)]}, "maya-xs")
             with with_manifest(manifest()), self.assertRaisesRegex(Failed, "not available yet"):
                 maya.hy4_fit_step(args(), {"gpus": [card(24)]}, "maya-s")
 
