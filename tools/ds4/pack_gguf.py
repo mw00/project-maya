@@ -19,8 +19,10 @@ from there when it is present.  Nor a vision tower: vision_pack.py makes it from
 present; without it the engine reads text only.
 
 A quant that leaves the two Engram tables out (v1.1.16's Maya-S; Maya's quants hold them since) takes them from a set
-of GGUF files that holds them, beside it: --engram, else ../Engram/ (unsloth's MXFP8 shard of them, where setups before
-v1.1.17 put it) when it is whole.
+of GGUF files that holds them, beside it: --engram (a .gguf file or folder), else ../Engram/ (unsloth's MXFP8 shard of
+them, where setups before v1.1.17 put it) when it is whole.  An explicit --engram against a quant that already holds
+Engram embedding tables replaces those tables (and drops shards left empty), e.g. pairing Maya-S's trunk with a smaller
+IQ4_NL Engram GGUF.
 """
 from __future__ import annotations
 
@@ -354,16 +356,17 @@ def short(g: Gguf):
 
 
 def engram_set(model: pathlib.Path, explicit: str | None):
-    """The Engram tables' GGUF set for a quant that leaves them out: (its folder, its files read), or (None, []).
-    explicit (--engram): that folder, whole; else the first whole one of ENGRAM_SETS beside the quant or in its
-    folder - one not whole yet (its download still running) is passed over."""
+    """The Engram tables' GGUF set: (its file or folder, its files read), or (None, []).
+    explicit (--engram): a single .gguf file or a folder, whole; else the first whole one of ENGRAM_SETS beside the
+    quant or in its folder - one not whole yet (its download still running) is passed over."""
     dirs = ([pathlib.Path(explicit).expanduser().resolve()] if explicit else
             [d for n in ENGRAM_SETS for d in (model / n, model.parent / n)])
     for d in dirs:
-        paths = sorted(d.glob("*.gguf")) if d.is_dir() else []
+        paths = [d] if explicit and d.is_file() else (sorted(d.glob("*.gguf")) if d.is_dir() else [])
         if not paths:
             if explicit:
-                raise SystemExit("%s: no .gguf files (--engram: the folder of the Engram tables' GGUF set)" % d)
+                raise SystemExit("%s: no .gguf files (--engram: a .gguf file or folder of the Engram tables' GGUF set)"
+                                 % d)
             continue
         try:
             egs = [Gguf(p) for p in paths]
@@ -427,8 +430,9 @@ def main() -> int:
     ap.add_argument("--out", help="default: <model>/maya-ds4")
     ap.add_argument("--vision", help="vision_pack.py's folder (default: <model>/../vision; taken when it is there)")
     ap.add_argument("--drafter", help="the DSpark drafter's .json (drafter_pack.py's; default <model>/../dspark/dspark.json)")
-    ap.add_argument("--engram", help="the folder of the Engram tables' GGUF set, for a quant that leaves them out "
-                                     "(default: <model>/../Engram, when it is whole)")
+    ap.add_argument("--engram", help="a .gguf file or folder of the Engram tables' GGUF set: fills missing Engram "
+                                     "tables, or replaces existing engram_embd tables when given explicitly "
+                                     "(default: <model>/../Engram, when lacking and whole)")
     ap.add_argument("--shards", nargs="+", help="the GGUF's files in --model (default: every .gguf there - one "
                                                 "model's; the setup names them: a folder may hold an earlier layout)")
     ap.add_argument("--without", nargs="+", default=[],
@@ -482,8 +486,13 @@ def main() -> int:
     else:
         eg_dir, egs = engram_set(model, a.engram) if lacking or a.engram else (None, [])
     eg_from = {}
+    replaced = set()
     if eg_dir is not None:
         eshards = [g.path for g in egs]
+        eg_has_hash = any(
+            any(x in k for x in (".engram.offsets", ".engram.primes", ".ple.head_offsets", ".ple.head_vocab_sizes"))
+            for g in egs for k in g.kv
+        )
         for g in egs:
             for k, v in g.kv.items():
                 if ".engram." in k or ".ple." in k or k.endswith(".embedding_length_per_layer_input"):
@@ -496,24 +505,57 @@ def main() -> int:
         ple_to_engram(kv)
         for g in egs:
             split_ple(g, kv)
+        have_dims = {t[0]: t[2] for g in gs for t in g.tensors}
         for p, g in zip(eshards, egs):
             # (what the quant's shards hold under another name stays the quant's: a set's folded kv / gate beside
             #  a quant's own wkv / q / k would be the same tensors twice)
             alias = {"engram_kv": "engram_wkv", "engram_gate": "engram_q"}
-            picked = [t for t in g.tensors if re.match(r"blk\.\d+\.engram_", t[0]) and t[0] not in have and
-                      not any(t[0].endswith(".%s.weight" % x) and t[0].replace(x, y) in have for x, y in alias.items())]
+            picked = []
+            for t in g.tensors:
+                name = t[0]
+                if not re.match(r"blk\.\d+\.engram_", name):
+                    continue
+                if name not in have:
+                    if any(name.endswith(".%s.weight" % x) and name.replace(x, y) in have for x, y in alias.items()):
+                        continue
+                    picked.append(t)
+                elif a.engram and name.endswith(".engram_embd.weight"):
+                    # explicit --engram replaces the quant's own Engram embedding tables after checking shape match
+                    want = have_dims[name]
+                    if len(t[2]) != 2 or t[2][0] != want[0] or (not eg_has_hash and t[2] != want):
+                        raise SystemExit("%s: %s shape %s does not match the quant's %s" % (p.name, name, t[2], want))
+                    if name in replaced:
+                        raise SystemExit("%s: duplicate %s in --engram" % (p.name, name))
+                    picked.append(t)
+                    replaced.add(name)
             if picked:
                 g.tensors = picked
                 eg_from[p] = g
+        if replaced:
+            for g in gs:
+                g.tensors = [t for t in g.tensors if t[0] not in replaced]
+            gs = [g for g in gs if g.tensors]
+            have -= replaced
+        if a.engram and not eg_from:
+            raise SystemExit("%s: no Engram tensors used (--engram)" % eg_dir)
     for il in kv.get("%s.engram.layers" % arch, []):
         for alts in parts:
             nms = ["blk.%d.%s.weight" % (il, p) for p in alts]
             if not any(nm in have or any(t[0] == nm for g in eg_from.values() for t in g.tensors) for nm in nms):
                 raise SystemExit("%s: missing - not in the quant's shards nor in an Engram set (--engram, or "
                                  "<model>/../Engram/: unsloth's UD-Q8_K_XL shard of the Engram tables)" % nms[0])
-    rel = lambda p: os.path.relpath(p, model).replace(os.sep, "/")  # noqa: E731
+
+    def rel_path(p: pathlib.Path, what: str = "file") -> str:
+        try:
+            r = os.path.relpath(p, model).replace(os.sep, "/")
+        except ValueError:     # (Windows: another drive)
+            raise SystemExit("%s: the %s must be on the model's drive" % (p, what))
+        if " " in r:
+            raise SystemExit("%s: the %s's path relative to the model has a space" % (p, what))
+        return r
+
     gs_all = gs + list(eg_from.values())
-    names = [g.path.name for g in gs] + [rel(p) for p in eg_from]
+    names = [g.path.name for g in gs] + [rel_path(p, "Engram file") for p in eg_from]
 
     tensors, unknown = [], []
     for fi, g in enumerate(gs_all):
@@ -584,7 +626,7 @@ def main() -> int:
             print("DSpark geometry not in the GGUF, taken from %s: %s" %
                   (src, ", ".join("%s %s" % (k, fill[k]) for k in DSPARK_KEYS if k in fill)))
     if drafter_in:
-        files.append(rel(drafter.with_suffix(".bin")))
+        files.append(rel_path(drafter.with_suffix(".bin"), "drafter file"))
         groups = int(kv["%s.attention.output_group_count" % kv["general.architecture"]])
         for name, dt, off, nb, shape in dinfo["tensors"]:
             if name.endswith(".attn.wo_a.weight"):   # (one entry a group, as the trunk's)
