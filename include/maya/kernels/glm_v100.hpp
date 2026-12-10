@@ -7,6 +7,11 @@
 #include <cstddef>
 #include <cstdint>
 
+namespace maya::kernels::glmf {
+struct MvJob;
+struct KdaPrepArgs;
+}  // namespace maya::kernels::glmf
+
 namespace maya::kernels::glm_v100 {
 
 /// True when this binary was linked with the sm_70 Volta kernel TU (false on stubs / HIP / SYCL / CUDA 13+).
@@ -38,5 +43,10 @@ bool kda_rec_split(float* q, float* k, float* v, float* g1_raw, const float* dt_
 /// Volta BF16 -> FP16 weight conversion and head-packed F32 -> FP16 activation packing for FP16-TC MLA GEMMs.
 bool bf16_to_f16(const uint16_t* src, uint16_t* dst, int64_t n, void* stream);
 bool pack_heads_f16(const float* src, uint16_t* dst, int T, int n_head, int D, void* stream);
+
+/// Volta sm_70 decode kernels (bit-identical math to glm_fast.cu; return false to fall back).
+bool mv_q6_k(const glmf::MvJob* jobs, int n, const int* skip, void* stream);
+bool mvc_q6_k(const glmf::MvJob* jobs, int n, int nc, const int* skip, void* stream);
+bool kda_prep(const glmf::KdaPrepArgs& a, void* stream);
 
 }  // namespace maya::kernels::glm_v100

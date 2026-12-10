@@ -24,5 +24,8 @@ bool kda_rec_split(float*, float*, float*, float*, const float*, const float*, f
 
 bool bf16_to_f16(const uint16_t*, uint16_t*, int64_t, void*) { return false; }
 bool pack_heads_f16(const float*, uint16_t*, int, int, int, void*) { return false; }
+bool mv_q6_k(const glmf::MvJob*, int, const int*, void*) { return false; }
+bool mvc_q6_k(const glmf::MvJob*, int, int, const int*, void*) { return false; }
+bool kda_prep(const glmf::KdaPrepArgs&, void*) { return false; }
 
 }  // namespace maya::kernels::glm_v100

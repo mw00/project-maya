@@ -30,6 +30,7 @@
 #include "maya/kernels/router_sigmoid.hpp"
 #include "maya/kernels/native_mmvq.hpp"
 #include "maya/kernels/iq_kernels.hpp"
+#include "maya/kernels/glm_v100.hpp"
 
 #include "maya/core/glm_split_devices.hpp"
 #include "maya/platform/env_switch.hpp"
@@ -1722,9 +1723,12 @@ static std::vector<int> glm_search_bounds(const std::string& pack_dir, int64_t m
     // hops): Maya-L over 9 GPUs measured ~0.78 ms a layer on a 5060 Ti and ~0.59 on the 3090 (2.1x its bandwidth),
     // ~0.4 ms of it fixed - priced by reads alone the 3090 took 10 layers and paced every draft (5.9 ms a kept draft;
     // 8 layers: 4.9 ms, 57.1 / 58.9 -> 61.6 / 63.1 tok/s).  MAYA_GLM_SPLIT_LAYER_MS overrides it
+    bool all_v100 = !devs.empty() && (g.arch != GlmArch::GlmDsa || getenv("MAYA_GLM_SPLIT_CARDS") == nullptr);
+    for (int d : devs) all_v100 = all_v100 && maya::kernels::glm_v100::is_sm70_device(d);
     const double layer_fixed = !df_pipe ? 0.0
                                : getenv("MAYA_GLM_SPLIT_LAYER_MS") ? std::atof(getenv("MAYA_GLM_SPLIT_LAYER_MS"))
-                                                                     : 0.4;
+                               : all_v100                          ? 0.0
+                                                                   : 0.4;
     // each layer's routes per expert: the usage file (opt-in), else the pack's routing profile
     std::vector<std::vector<double>> cnt((size_t) L + 1);
     {
@@ -1921,14 +1925,18 @@ static std::vector<int> glm_search_bounds(const std::string& pack_dir, int64_t m
         ev.clear();
         double sum = 0, slow = 0;
         bool ok = true;
+        double spill = 0.0;
         for (int i = 0; i < n; ++i) {
             const int lb = i == 0 ? 0 : b[(size_t) i - 1], le = i + 1 < n ? b[(size_t) i] : L;
             ev.push_back(stage(i, lb, le));
             sum += ev.back().ms;
             slow = std::max(slow, ev.back().ms);
             ok = ok && ev.back().ok;
+            if (ev.back().routes > 0 && ev.back().per < g.n_expert)
+                spill += (double) (le - lb) * (double) (g.n_expert - ev.back().per);
         }
         obj = pipelined ? slow : df_pipe ? (sum + kDfKept * slow) / (1.0 + kDfKept) : sum;
+        if (all_v100 && df_pipe) obj += 0.05 * spill;
         tie = pipelined ? sum : slow;
         return ok;
     };
@@ -3055,6 +3063,7 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
     dev_ = dev;
     pack_dir_ = pack_dir;
     cudaSetDevice(dev_);
+    (void) maya::kernels::glm_v100::is_sm70_device(dev_);
     // 1. the shard names come from native_experts.txt's header; the shards sit NEXT TO the pack
     std::vector<std::string> shard_names;
     if (!pack_shard_names(pack_dir, shard_names, err)) return false;

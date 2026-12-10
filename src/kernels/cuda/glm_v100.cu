@@ -2,6 +2,7 @@
 //
 // Compiled with CUDA_ARCHITECTURES "70" ONLY. Non-Volta builds link glm_v100_stub.cpp.
 #include "maya/kernels/glm_v100.hpp"
+#include "maya/kernels/glm_fast.hpp"
 #include "maya/kernels/iq_kernels.hpp"
 #include "glm_lat8.cuh"
 
@@ -14,10 +15,12 @@
 #include "ggml-common.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 
 namespace maya::kernels::glm_v100 {
 namespace {
@@ -69,7 +72,9 @@ __global__ void v100_init_luts_kernel() {
 
         g_sgn256_xor[tid] = sgn8_to_xor((uint32_t) tid);
     }
-    if (tid < 128) g_sgn_xor[tid] = sgn8_to_xor(ksigns_iq2xs[tid]);
+    if (tid < 128) {
+        g_sgn_xor[tid] = sgn8_to_xor(ksigns_iq2xs[tid]);
+    }
     for (int i = tid; i < 1024; i += blockDim.x) {
         const uint64_t g64 = iq2s_grid[i];
         __half2 h[4];
@@ -527,10 +532,17 @@ V100DevTileBuf& v100_tile_buf(int dev) {
     return bufs[dev & 63];
 }
 
+static std::atomic<unsigned> g_v100_per_dev[64]{};
+static void v100_preload_decode_kernels();
+
 unsigned v100_caps(int dev) {
-    static thread_local unsigned per_dev[64];
+    static std::mutex init_mu;
     if (dev < 0 || dev >= 64) return 0;
-    if (!(per_dev[dev] & 1u)) {
+    unsigned cached = g_v100_per_dev[dev].load(std::memory_order_acquire);
+    if (cached & 1u) return cached;
+    std::lock_guard<std::mutex> lk(init_mu);
+    cached = g_v100_per_dev[dev].load(std::memory_order_relaxed);
+    if (!(cached & 1u)) {
         unsigned caps = 1u;
         int major = 0, minor = 0;
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
@@ -544,6 +556,7 @@ unsigned v100_caps(int dev) {
             v100_init_luts_kernel<<<1, 256>>>();
             cudaDeviceSynchronize();
             bool ok = cudaGetLastError() == cudaSuccess;
+            v100_preload_decode_kernels();
             auto set_smem = [&](const void* fn, size_t bytes) {
                 if (cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) bytes) != cudaSuccess) {
                     (void) cudaGetLastError();
@@ -586,9 +599,19 @@ unsigned v100_caps(int dev) {
             }
             if (prev_dev != dev) cudaSetDevice(prev_dev);
         }
-        per_dev[dev] = caps;
+        g_v100_per_dev[dev].store(caps, std::memory_order_release);
+        cached = caps;
     }
-    return per_dev[dev];
+    return cached;
+}
+
+inline bool is_sm70_ready(int dev, cudaStream_t s) {
+    if (dev < 0 || dev >= 64) return false;
+    const unsigned cached = g_v100_per_dev[dev].load(std::memory_order_acquire);
+    if (cached & 1u) return (cached & 2u) != 0;
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone) return false;
+    return (v100_caps(dev) & 2u) != 0;
 }
 
 template <int TY>
@@ -740,6 +763,353 @@ bool pack_heads_f16(const float* src, uint16_t* dst, int T, int n_head, int D, v
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || !is_sm70_device(dev)) return false;
     v100_pack_heads_f16_kernel<<<2048, 256, 0, (cudaStream_t) stream>>>(src, dst, T, n_head, D);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+// ============================================================================
+// Volta (sm_70) decode kernels (Lever 2): bit-identical math to glm_fast.cu
+// ============================================================================
+namespace {
+
+unsigned v100_decode_mask() {
+    static const unsigned mask = [] {
+        const char* v = getenv("MAYA_V100_DECODE");
+        if (v != nullptr && std::atoi(v) == 0) return 0u;
+        const char* m = getenv("MAYA_V100_DECODE_MASK");
+        if (m != nullptr && m[0] != '\0') return (unsigned) std::strtoul(m, nullptr, 0);
+        return 0x3fu;
+    }();
+    return mask;
+}
+bool v100_decode_enabled(unsigned bit) { return (v100_decode_mask() & bit) != 0u; }
+
+__device__ __forceinline__ int v_dp4a_s(int a, int b, int c) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    return __dp4a(a, b, c);
+#else
+    (void) a; (void) b; return c;
+#endif
+}
+
+__device__ __forceinline__ int v_q6_m32(int q) { return (q + 0x60606060) ^ (int) 0x80808080u; }
+__device__ __forceinline__ int v_mul_s16(int a, int b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    int r;
+    asm("mul.wide.s16 %0, %1, %2;" : "=r"(r) : "h"((short) a), "h"((short) b));
+    return r;
+#else
+    return a * b;
+#endif
+}
+__device__ __forceinline__ float v_i2f_s22(int p) { return __int_as_float(p + 0x4B400000) - 12582912.0f; }
+__device__ __forceinline__ int v_get_int_b2(const void* x, int i32) {
+    const uint16_t* p = reinterpret_cast<const uint16_t*>(x);
+    return (int) p[2 * i32] | ((int) p[2 * i32 + 1] << 16);
+}
+__device__ __forceinline__ float v_dsigmoid(float x) { return 1.0f / (1.0f + __expf(-x)); }
+__device__ __forceinline__ float v_mv_out(float alpha, float s, float bias) {
+    return __fadd_rn(__fmul_rn(alpha, s), bias);
+}
+
+__device__ __forceinline__ float v_warp_sum(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+
+__device__ __forceinline__ float v_block_sum_seq(float v, float* sred) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    v = v_warp_sum(v);
+    __syncthreads();
+    if (lane == 0) sred[warp] = v;
+    __syncthreads();
+    float t = 0.0f;
+    for (int i = 0; i < nw; ++i) t += sred[i];
+    return t;
+}
+
+struct V100MvBatch {
+    glmf::MvJob j[glmf::kMaxMvJobs];
+    int blk_end[glmf::kMaxMvJobs];
+    int n;
+    const int* skip;
+};
+
+// Direct L1 1-column Q6_K GEMV (zero smem, zero shuffles, q6_m32 + i2f_s22(mul_s16), bit-identical to mv_kernel_t<14>).
+template <int NW>
+__global__ void __launch_bounds__(NW * 32) v100_mv_q6_kernel(const V100MvBatch b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    if (b.skip != nullptr && *b.skip) return;
+    const int bid = blockIdx.x;
+    int ji = 0;
+    while (ji < b.n - 1 && bid >= b.blk_end[ji]) ++ji;
+    const glmf::MvJob& J = b.j[ji];
+    const int blk0 = ji ? b.blk_end[ji - 1] : 0;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = (bid - blk0) * NW + warp;
+    if (row >= J.n_out) return;
+    const size_t rb = (size_t) (J.n_in / 256) * sizeof(block_q6_K);
+    const block_q6_K* wp = reinterpret_cast<const block_q6_K*>(reinterpret_cast<const uint8_t*>(J.w) + (size_t) row * rb);
+    const block_q8_1* xg = reinterpret_cast<const block_q8_1*>(J.xq);
+    const int nblk = J.n_in / 256;
+    const int bo = 4 * (lane / 16) + (lane % 16) / 8, ui = lane & 7;
+    const int so = 8 * (lane / 16) + (lane % 16) / 4, vs = 2 * ((lane % 16) / 8), qi = 8 * (lane / 16) + ui;
+    float acc = 0.0f;
+    for (int kbx = 0; kbx < nblk; ++kbx) {
+        const block_q8_1* bx = xg + kbx * 8 + bo;
+        const float dx0 = __low2float(__ldg(&bx[0].ds)), dx2 = __low2float(__ldg(&bx[2].ds));
+        const int u0 = __ldg(&reinterpret_cast<const int*>(bx[0].qs)[ui]);
+        const int u2 = __ldg(&reinterpret_cast<const int*>(bx[2].qs)[ui]);
+        const block_q6_K* blk = wp + kbx;
+        const int vl = v_get_int_b2(blk->ql, lane);
+        const int vh = v_get_int_b2(blk->qh, qi) >> vs;
+        const int sc0 = blk->scales[so], sc1 = blk->scales[so + 4];
+        const int v0 = v_q6_m32((vl & 0x0f0f0f0f) | ((vh << 4) & 0x30303030));
+        const int v1 = v_q6_m32(((vl >> 4) & 0x0f0f0f0f) | (vh & 0x30303030));
+        float sf = 0.0f;
+        sf += dx0 * v_i2f_s22(v_mul_s16(v_dp4a_s(v0, u0, 0), sc0));
+        sf += dx2 * v_i2f_s22(v_mul_s16(v_dp4a_s(v1, u2, 0), sc1));
+        acc += __half2float(blk->d) * sf;
+    }
+    const float v = v_warp_sum(acc);
+    if (lane == 0) J.y[row] = v_mv_out(J.alpha, v, J.bias ? J.bias[row] : 0.0f);
+#endif
+}
+
+// Multi-column Q6_K GEMV (nc = 2..8, e.g. DFlash2 7-column lm_head): smem-staged X + R=2 rows/warp + direct L1 Q6_K.
+template <int NC, int R>
+__global__ void __launch_bounds__(256) v100_mvc_q6_kernel(const V100MvBatch b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    if (b.skip != nullptr && *b.skip) return;
+    extern __shared__ int s_x[];
+    const int bid = blockIdx.x;
+    int ji = 0;
+    while (ji < b.n - 1 && bid >= b.blk_end[ji]) ++ji;
+    const glmf::MvJob& J = b.j[ji];
+    const int blk0 = ji ? b.blk_end[ji - 1] : 0;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int xw_col = (J.n_in / 32) * (int) (sizeof(block_q8_1) / 4);
+    const uint8_t* xbase = reinterpret_cast<const uint8_t*>(J.xq);
+    for (int c = 0; c < NC; ++c) {
+        const int* src = reinterpret_cast<const int*>(xbase + (size_t) c * J.xq_cstride);
+        int* dst = s_x + c * xw_col;
+        for (int i = tid; i < xw_col; i += 256) dst[i] = src[i];
+    }
+    __syncthreads();
+    const int row0 = ((bid - blk0) * 8 + warp) * R;
+    if (row0 >= J.n_out) return;
+    const size_t rb = (size_t) (J.n_in / 256) * sizeof(block_q6_K);
+    const block_q6_K* wp[R];
+    float acc[R][NC];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        wp[r] = reinterpret_cast<const block_q6_K*>(reinterpret_cast<const uint8_t*>(J.w) +
+                                                    (size_t) min(row0 + r, J.n_out - 1) * rb);
+#pragma unroll
+        for (int c = 0; c < NC; ++c) acc[r][c] = 0.0f;
+    }
+    const int nblk = J.n_in / 256;
+    const int bo = 4 * (lane / 16) + (lane % 16) / 8, ui = lane & 7;
+    const int so = 8 * (lane / 16) + (lane % 16) / 4, vs = 2 * ((lane % 16) / 8), qi = 8 * (lane / 16) + ui;
+    for (int kbx = 0; kbx < nblk; ++kbx) {
+        int v0[R], v1[R], sc0[R], sc1[R];
+        float d[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const block_q6_K* blk = wp[r] + kbx;
+            const int vl = v_get_int_b2(blk->ql, lane);
+            const int vh = v_get_int_b2(blk->qh, qi) >> vs;
+            sc0[r] = blk->scales[so];
+            sc1[r] = blk->scales[so + 4];
+            v0[r] = v_q6_m32((vl & 0x0f0f0f0f) | ((vh << 4) & 0x30303030));
+            v1[r] = v_q6_m32(((vl >> 4) & 0x0f0f0f0f) | (vh & 0x30303030));
+            d[r] = __half2float(blk->d);
+        }
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const block_q8_1* bx = reinterpret_cast<const block_q8_1*>(s_x + c * xw_col) + kbx * 8 + bo;
+            const float dx0 = __low2float(bx[0].ds), dx2 = __low2float(bx[2].ds);
+            const int u0 = reinterpret_cast<const int*>(bx[0].qs)[ui];
+            const int u2 = reinterpret_cast<const int*>(bx[2].qs)[ui];
+#pragma unroll
+            for (int r = 0; r < R; ++r) {
+                float sf = 0.0f;
+                sf += dx0 * v_i2f_s22(v_mul_s16(v_dp4a_s(v0[r], u0, 0), sc0[r]));
+                sf += dx2 * v_i2f_s22(v_mul_s16(v_dp4a_s(v1[r], u2, 0), sc1[r]));
+                acc[r][c] += d[r] * sf;
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        if (row0 + r >= J.n_out) continue;
+        const float bias = J.bias ? J.bias[row0 + r] : 0.0f;
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const float v = v_warp_sum(acc[r][c]);
+            if (lane == 0) J.y[(size_t) c * J.y_cstride + row0 + r] = v_mv_out(J.alpha, v, bias);
+        }
+    }
+#endif
+}
+
+// Volta kda_prep: vectorized 64-bit uint2 BF16 loads into smem with bit-identical stride-32 sum.
+__global__ void __launch_bounds__(128) v100_kda_prep_kernel(const glmf::KdaPrepArgs a) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int h = blockIdx.x, role = blockIdx.y;
+    constexpr int HD = 128;
+    const int d_inner = a.n_head * HD;
+    __shared__ float sred[4];
+    __shared__ float sv[HD];
+    if (role < 3) {
+        const int c = h * HD + tid;
+        const int hist = a.d_conv - 1;
+        float* st = a.conv_state + (size_t) role * d_inner * hist + (size_t) hist * c;
+        const float* w = a.conv_w[role] + (size_t) a.d_conv * c;
+        const float xp = a.proj[role][c];
+        float acc = 0.0f;
+        for (int tap = 0; tap < hist; ++tap) acc += w[tap] * st[tap];
+        acc += w[hist] * xp;
+        float y = acc / (1.0f + __expf(-acc));
+        for (int j = 0; j + 1 < hist; ++j) st[j] = st[j + 1];
+        st[hist - 1] = xp;
+        if (role < 2) {
+            const float ss = v_block_sum_seq(y * y, sred);
+            y = y * rsqrtf(ss + 1e-6f);
+        }
+        a.out[role][c] = y;
+        return;
+    }
+    const bool is_g1 = role < 7;
+    const int quarter = (role - 3) & 3;
+    const float* in = is_g1 ? a.fa : a.ga;
+    const uint16_t* W = is_g1 ? a.f_b : a.g_b;
+    sv[tid] = in[tid];
+    __syncthreads();
+    const float x0 = sv[lane], x1 = sv[lane + 32], x2 = sv[lane + 64], x3 = sv[lane + 96];
+    __shared__ uint16_t sw[4][HD];
+    const int rbase = quarter * 32 + warp * 8;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const int c = h * HD + rbase + r;
+        *reinterpret_cast<uint2*>(&sw[warp][4 * lane]) = *reinterpret_cast<const uint2*>(W + (size_t) c * HD + 4 * lane);
+        __syncwarp();
+        float acc = 0.0f;
+        acc += __uint_as_float((uint32_t) sw[warp][lane] << 16) * x0;
+        acc += __uint_as_float((uint32_t) sw[warp][lane + 32] << 16) * x1;
+        acc += __uint_as_float((uint32_t) sw[warp][lane + 64] << 16) * x2;
+        acc += __uint_as_float((uint32_t) sw[warp][lane + 96] << 16) * x3;
+        acc = v_warp_sum(acc);
+        if (lane == 0) {
+            if (is_g1) {
+                const float v = acc + a.dt_bias[c];
+                a.g1[c] = a.lower_bound * v_dsigmoid(-v * a.ssm_a[h]);
+            } else {
+                a.g2[c] = acc;
+            }
+        }
+    }
+#endif
+}
+
+static void v100_preload_decode_kernels() {
+#if !defined(MAYA_USE_HIP)
+    // Eagerly load every sm_70 decode kernel on the current device so CUDA 12.x lazy module loading never
+    // triggers cudaErrorStreamCaptureUnsupported inside KDA/DSA CUDA graph capture.
+    auto preload = [](const void* fn) {
+        cudaFuncAttributes attr{};
+        if (cudaFuncGetAttributes(&attr, fn) != cudaSuccess) (void) cudaGetLastError();
+    };
+    preload((const void*) v100_mv_q6_kernel<2>);
+    preload((const void*) v100_mv_q6_kernel<4>);
+    preload((const void*) v100_mvc_q6_kernel<2, 2>);
+    preload((const void*) v100_mvc_q6_kernel<3, 2>);
+    preload((const void*) v100_mvc_q6_kernel<4, 2>);
+    preload((const void*) v100_mvc_q6_kernel<5, 2>);
+    preload((const void*) v100_mvc_q6_kernel<6, 2>);
+    preload((const void*) v100_mvc_q6_kernel<7, 2>);
+    preload((const void*) v100_mvc_q6_kernel<8, 2>);
+    preload((const void*) v100_kda_prep_kernel);
+    (void) cudaFuncSetAttribute((const void*) v100_mv_q6_kernel<2>, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                cudaSharedmemCarveoutMaxL1);
+    (void) cudaFuncSetAttribute((const void*) v100_mv_q6_kernel<4>, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                cudaSharedmemCarveoutMaxL1);
+    (void) cudaGetLastError();
+#endif
+}
+
+}  // namespace
+
+bool mv_q6_k(const glmf::MvJob* jobs, int n, const int* skip, void* stream) {
+    if (!v100_decode_enabled(1u) || n <= 0 || n > glmf::kMaxMvJobs) return false;
+    int dev = 0;
+    cudaStream_t s = (cudaStream_t) stream;
+    if (cudaGetDevice(&dev) != cudaSuccess || !is_sm70_ready(dev, s)) return false;
+    int total_rows = 0;
+    for (int i = 0; i < n; ++i) {
+        if (jobs[i].type != 14 || jobs[i].ncol != 1 || jobs[i].n_in <= 0 || (jobs[i].n_in % 256) != 0) return false;
+        total_rows += jobs[i].n_out;
+    }
+    if (total_rows < 256) return false;
+    // NW=2 (64 thr) maximizes HBM2 BW on large projections (kda_proj, lm_head, shexp_gu); NW=4 (128 thr) avoids
+    // wave-tail on 4096-row wide-K projections (kda_out, dsa_out).
+    const bool use_nw4 = total_rows <= 4096 && jobs[0].n_in >= 8192;
+    const int per = use_nw4 ? 4 : 2;
+    V100MvBatch b{};
+    b.skip = skip;
+    b.n = n;
+    int acc = 0;
+    for (int i = 0; i < n; ++i) {
+        b.j[i] = jobs[i];
+        acc += (jobs[i].n_out + per - 1) / per;
+        b.blk_end[i] = acc;
+    }
+    if (use_nw4) v100_mv_q6_kernel<4><<<acc, 128, 0, s>>>(b);
+    else v100_mv_q6_kernel<2><<<acc, 64, 0, s>>>(b);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool mvc_q6_k(const glmf::MvJob* jobs, int n, int nc, const int* skip, void* stream) {
+    if (!v100_decode_enabled(2u) || n <= 0 || n > glmf::kMaxMvJobs || nc < 2 || nc > 8) return false;
+    int dev = 0;
+    cudaStream_t s = (cudaStream_t) stream;
+    if (cudaGetDevice(&dev) != cudaSuccess || !is_sm70_ready(dev, s)) return false;
+    int max_in = 0;
+    for (int i = 0; i < n; ++i) {
+        if (jobs[i].type != 14 || jobs[i].ncol != nc || jobs[i].n_in <= 0 || (jobs[i].n_in % 256) != 0) return false;
+        max_in = std::max(max_in, jobs[i].n_in);
+    }
+    const size_t xs_bytes = (size_t) nc * (size_t) (max_in / 32) * sizeof(block_q8_1);
+    if (xs_bytes > 48 * 1024) return false;
+    V100MvBatch b{};
+    b.skip = skip;
+    b.n = n;
+    int acc = 0;
+    for (int i = 0; i < n; ++i) {
+        b.j[i] = jobs[i];
+        acc += (jobs[i].n_out + 15) / 16;
+        b.blk_end[i] = acc;
+    }
+    switch (nc) {
+        case 2: v100_mvc_q6_kernel<2, 2><<<acc, 256, xs_bytes, s>>>(b); break;
+        case 3: v100_mvc_q6_kernel<3, 2><<<acc, 256, xs_bytes, s>>>(b); break;
+        case 4: v100_mvc_q6_kernel<4, 2><<<acc, 256, xs_bytes, s>>>(b); break;
+        case 5: v100_mvc_q6_kernel<5, 2><<<acc, 256, xs_bytes, s>>>(b); break;
+        case 6: v100_mvc_q6_kernel<6, 2><<<acc, 256, xs_bytes, s>>>(b); break;
+        case 7: v100_mvc_q6_kernel<7, 2><<<acc, 256, xs_bytes, s>>>(b); break;
+        case 8: v100_mvc_q6_kernel<8, 2><<<acc, 256, xs_bytes, s>>>(b); break;
+        default: return false;
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
+bool kda_prep(const glmf::KdaPrepArgs& a, void* stream) {
+    if (!v100_decode_enabled(32u) || a.head_dim != 128 || a.n_head <= 0) return false;
+    int dev = 0;
+    cudaStream_t s = (cudaStream_t) stream;
+    if (cudaGetDevice(&dev) != cudaSuccess || !is_sm70_ready(dev, s)) return false;
+    v100_kda_prep_kernel<<<dim3((unsigned) a.n_head, 11), 128, 0, s>>>(a);
     return cudaGetLastError() == cudaSuccess;
 }
 
