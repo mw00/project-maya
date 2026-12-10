@@ -2258,7 +2258,7 @@ if(MAYA_NATIVE_EXPERTS)
     target_sources(maya_kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp src/kernels/cpu/iq_avx512.cpp
                                              src/kernels/cpu/iq_avx2.cpp src/kernels/cpu/kq_avx512.cpp
                                              src/kernels/cpu/iq_avx512_one.cpp src/kernels/cpu/iq2v_rows.cpp
-                                             src/kernels/cpu/iq3v_rows.cpp)
+                                             src/kernels/cpu/iq3v_rows.cpp src/kernels/cpu/iq_avx1.cpp)
   else()
     target_sources(maya_kernels_cpu PRIVATE src/kernels/cpu/native_expert.cpp)
   endif()
@@ -2268,6 +2268,7 @@ if(MAYA_NATIVE_EXPERTS)
     set_source_files_properties(src/kernels/cpu/kq_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
     # Match the non-MSVC no-contraction mode: IQ1_M's subnormal-scale parity checks need it too.
     set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/fp:strict")
+    set_source_files_properties(src/kernels/cpu/iq_avx1.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX;/fp:strict")
     set_source_files_properties(src/kernels/cpu/iq_avx512_one.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
     # (the second-generation IQ2 rows: VEX encodings throughout - without /arch the compiler's own SSE code beside
     #  them cost a third of their speed on Golden Cove.  Their AVX-512 forms are compiled on their own under
@@ -2291,6 +2292,9 @@ if(MAYA_NATIVE_EXPERTS)
     set_source_files_properties(src/kernels/cpu/iq_avx512.cpp PROPERTIES COMPILE_OPTIONS
                                 "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mf16c;-mfma;-ffp-contract=off")
     set_source_files_properties(src/kernels/cpu/iq_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
+    # the 128-bit rows for AVX without AVX2 (Sandy / Ivy Bridge; run only where cpu_avx1_ok() says so): no FMA, no
+    # contraction - ggml-cpu's __AVX__ dots multiply and add apart; F16C only in the instances CPUID allows
+    set_source_files_properties(src/kernels/cpu/iq_avx1.cpp PROPERTIES COMPILE_OPTIONS "-mavx;-msse4.1;-mssse3;-mf16c;-ffp-contract=off")
     # the one-token IQ2_XXS rows: VBMI's multishift and BMI2's pdep (run only where cpu_avx512_ok() and BMI2 say so)
     set_source_files_properties(src/kernels/cpu/iq_avx512_one.cpp PROPERTIES COMPILE_OPTIONS
                                 "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vbmi;-mbmi2;-mf16c;-mfma;-ffp-contract=off")
@@ -2321,6 +2325,16 @@ if(MAYA_NATIVE_EXPERTS)
       add_executable(native_rows_exact_test src/kernels/cpu/native_rows_exact_test.cpp)
       target_link_libraries(native_rows_exact_test PRIVATE maya_kernels_cpu)
       add_test(NAME native_rows_exact_test COMMAND native_rows_exact_test)
+      # the 128-bit rows for AVX without AVX2 (iq_avx1: IQ2_XXS / IQ3_XXS / IQ3_S / IQ2_S / IQ4_XS / Q4_K / Q5_K) bit for
+      # bit against ggml-cpu's dot: edge
+      # scales, subnormal sums, row ranges, the lane's split calls (passes with a note on any other CPU); --pack <dir>
+      # adds a native pack's real expert rows, --bench times them against ggml's dot loop on one thread
+      if(NOT WIN32)   # (pread)
+        add_executable(iq_avx1_rows_test src/kernels/cpu/iq_avx1_rows_test.cpp)
+        target_link_libraries(iq_avx1_rows_test PRIVATE maya_kernels_cpu)
+        add_test(NAME iq_avx1_rows_test COMMAND iq_avx1_rows_test)
+        set_tests_properties(iq_avx1_rows_test PROPERTIES TIMEOUT 300)
+      endif()
       # DeepSeek's CPU-lane IQ1_S rows (src/ds4/ds4_iq_cpu.cpp) bit for bit against ggml-cpu's dot: the form without pdep
       # (AMD Zen / Zen+ / Zen 2's default) forced on any CPU, and the measured choice
       add_executable(ds4_iq1_rows_test tests/ds4_iq1_rows_test.cpp src/ds4/ds4_iq_cpu.cpp)
