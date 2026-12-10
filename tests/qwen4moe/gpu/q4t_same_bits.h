@@ -580,9 +580,10 @@ inline int check_tables(rig & r, const char * what) {
             if (t == q4w_tier::file) {
                 continue;
             }
-            const uint8_t * a  = r.tiers->expert(x.dtable, e);
-            const uint64_t  sz = x.expert_size(e);
-            int             f  = tab[e] != a ? 1 : 0;
+            const uint8_t * a       = r.tiers->expert(x.dtable, e);
+            const uint64_t  sz      = x.expert_size(e);
+            const bool      unp_ram = t == q4w_tier::ram && r.tiers->has_unpinned();
+            int             f       = tab[e] != (unp_ram ? nullptr : a) ? 1 : 0;
             if (x.lane_dtable != nullptr) {
                 f += lane[e] != (t == q4w_tier::ram ? nullptr : a) ? 1 : 0;
             }

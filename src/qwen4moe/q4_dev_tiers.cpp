@@ -803,11 +803,20 @@ void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, in
         if (file_max == 0) {
             break;
         }
-        const int32_t  n_slots    = (int32_t) std::max<int64_t>(1, std::min<int64_t>(file_max, (int64_t) T_cap * k_max));
-        const uint64_t need_bytes = sb * (uint64_t) n_slots;
+        const int32_t n_slots = (int32_t) std::max<int64_t>(1, std::min<int64_t>(file_max, (int64_t) T_cap * k_max));
         if (wsl2_unpin && plan.n_dev == 1) {
             try {
-                const q4_dev_info di = ops_.info(0);
+                // Cross-layer swaps can move WSL2 unpinned experts into any layer up to n_expert_; size the VRAM
+                // staging ring to cover that when free VRAM allows, falling back to initial file_max if VRAM is tight.
+                const int64_t  want_max   = (int64_t) std::min<uint64_t>(n_expert_, n_unpinned_ + (uint64_t) file_max);
+                const int32_t  vram_slots = (int32_t) std::max<int64_t>(1, std::min<int64_t>(want_max, (int64_t) T_cap * k_max));
+                const q4_dev_info di      = ops_.info(0);
+                int32_t        use_slots  = vram_slots;
+                uint64_t       need_bytes = sb * (uint64_t) use_slots;
+                if (di.mem_free <= need_bytes + (32ull << 20) && use_slots > n_slots) {
+                    use_slots  = n_slots;
+                    need_bytes = sb * (uint64_t) use_slots;
+                }
                 if (di.mem_free > need_bytes + (32ull << 20)) {
                     vram_ring_       = static_cast<uint8_t *>(ops_.alloc(0, (size_t) need_bytes, q4_mem::device));
                     vram_ring_bytes_ = need_bytes;
@@ -816,11 +825,11 @@ void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, in
                     const uint64_t want_dma = std::max<uint64_t>(sb, std::min<uint64_t>(256ull << 20, need_bytes));
                     dma_buf_         = static_cast<uint8_t *>(pin(want_dma));
                     dma_bytes_       = want_dma;
-                    ring_slots_      = n_slots;
+                    ring_slots_      = use_slots;
                     slot_bytes_      = sb;
                     ring_bytes_      = need_bytes;
-                    slot_.reserve((size_t) n_slots);
-                    for (int32_t i = 0; i < n_slots; ++i) {
+                    slot_.reserve((size_t) use_slots);
+                    for (int32_t i = 0; i < use_slots; ++i) {
                         slot_.push_back(vram_ring_ + (uint64_t) i * sb);
                     }
                     slot_owner_.assign((size_t) ring_slots_, -1);
@@ -1377,6 +1386,18 @@ bool q4_expert_tiers::swap_pair(const q4_launch & l, int ia, uint32_t a, int ib,
         }
     }
     const bool a_unp = !unpinned_.empty() && unpinned_[xa] != 0;
+    if (a_unp && ib != ia && ring_slots_ > 0) {
+        const size_t y0 = (size_t) ib * n_expert_;
+        int32_t      nr = 0;
+        for (uint32_t e = 0; e < n_expert_; ++e) {
+            if (tier_[y0 + e] == q4w_tier::file || unpinned_[y0 + e] != 0) {
+                ++nr;
+            }
+        }
+        if (nr >= ring_slots_) {
+            return false;  // moving an unpinned expert into layer ib would exceed its staging ring capacity
+        }
+    }
     if (a_unp) {
         evict_ring(xa);
     }
@@ -1487,12 +1508,24 @@ int q4_expert_tiers::rebalance(const q4_launch & l, int il, const int32_t * sel,
         int        best_l  = -1;
         int64_t    best_e  = -1;
         float      best_h  = 0.0f;
+        const bool a_unp = !unpinned_.empty() && unpinned_[x0 + a] != 0;
         for (uint32_t off = 0; off < n_planned_; ++off) {
             const int ib = (int) (((uint32_t) il + off) % n_planned_);
             if (layer_tabs_[(size_t) ib].empty() || (pin_mtp && (uint32_t) ib >= plan_.n_layer)) {
                 continue;
             }
             const size_t y0 = (size_t) ib * n_expert_;
+            if (a_unp && ib != il && ring_slots_ > 0) {
+                int32_t nr = 0;
+                for (uint32_t e = 0; e < n_expert_; ++e) {
+                    if (tier_[y0 + e] == q4w_tier::file || unpinned_[y0 + e] != 0) {
+                        ++nr;
+                    }
+                }
+                if (nr >= ring_slots_) {
+                    continue;  // keep layer ib within staging ring capacity on WSL2 unpinned tier
+                }
+            }
             for (uint32_t b = 0; b < n_expert_; ++b) {
                 if (tier_[y0 + b] != q4w_tier::vram || (best_e >= 0 && heat_[y0 + b] >= best_h) ||
                     (!staged_in_.empty() && staged_in_[y0 + b] >= 0) ||  // (a staged copy has no slot of its own)
@@ -1643,7 +1676,7 @@ void q4_expert_tiers::write_table(const q4_launch & l, table & t) {
     }
 }
 
-void q4_expert_tiers::prepare(const q4_launch & l, int il, const int32_t * sel, int64_t n) {
+void q4_expert_tiers::prepare(const q4_launch & l, int il, const int32_t * sel, int64_t n, bool count_picks) {
     if (il < 0 || (uint32_t) il >= n_planned_) {
         throw error("q4_expert_tiers: layer " + std::to_string(il) + " is not planned");
     }
@@ -1653,7 +1686,9 @@ void q4_expert_tiers::prepare(const q4_launch & l, int il, const int32_t * sel, 
         if (sel[s] < 0 || (uint32_t) sel[s] >= n_expert_) {
             throw error("q4_expert_tiers: expert " + std::to_string(sel[s]) + " is out of range");
         }
-        ++counts_[x0 + (size_t) sel[s]];
+        if (count_picks) {
+            ++counts_[x0 + (size_t) sel[s]];
+        }
     }
     if (ring_slots_ == 0 || layer_tabs_[(size_t) il].empty()) {
         return;

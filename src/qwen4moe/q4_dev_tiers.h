@@ -182,7 +182,7 @@ class q4_expert_tiers {
     // The routing of planned layer il for one step (sel: n expert ids): counted; every drive-tier expert among them
     // is put into the ring (after the queue l is drained: the ring's slots are reused) and its table entries written.
     // Then every selected expert of the layer has a device address until the next prepare.
-    void prepare(const q4_launch & l, int il, const int32_t * sel, int64_t n);
+    void prepare(const q4_launch & l, int il, const int32_t * sel, int64_t n, bool count_picks = true);
 
     // The device address of expert e of an expert table (q4_wdesc::experts of the device views); throws for a table
     // these tiers do not hold or an expert with no address.

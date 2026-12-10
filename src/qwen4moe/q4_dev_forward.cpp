@@ -814,7 +814,11 @@ struct runner {
                     std::memcpy(sel.data() + t * k_il, tmp.data() + t * k0, (size_t) k_il * sizeof(int32_t));
                 }
             }
-            f.tiers->prepare(f.L, il, sel.data(), (int64_t) sel.size());
+            // On WSL2 unpinned RAM, sel_log records the step's picks for note_picks/note_counts too; skip counting
+            // them again inside prepare() so expert-profile counts are not doubled.
+            const bool count_picks =
+                !(f.sel_log && (uint32_t) il < hp.n_layer_all && T <= f.T_cap && f.tiers->has_unpinned());
+            f.tiers->prepare(f.L, il, sel.data(), (int64_t) sel.size(), count_picks);
         }
         if (f.sel_log && T <= q4_sel_log_rows && (uint32_t) il < hp.n_layer_all) {
             // placement by use: this layer's picks into the log (device to device, queued with the step)
