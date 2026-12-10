@@ -24698,6 +24698,7 @@ struct Model::Impl {
                     pen_row(h_pen + (size_t) (r.r0 + t) * (size_t) h, toks, r.p0 + 1 + t, h);
             }
             CK(cudaMemcpyAsync(pen, h_pen, (size_t) T * (size_t) h * sizeof(int32_t), cudaMemcpyHostToDevice, hd.st));
+            hr = pen;   // (the rows' device buffer: sample_tokens reads them - without it, a penalised round has none)
         }
         maya::kernels::sample_tokens(hd.logits, T, g.vocab, hr, h, sp, d_ints + 16, hd.st);
         CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st));
@@ -24906,6 +24907,7 @@ struct Model::Impl {
                 std::fprintf(stderr, "ds4 sample: the penalty rows did not go up\n");
                 return out;
             }
+            hr = pen;   // (the rows' device buffer: sample_tokens reads them - without it, a penalised row has none)
         }
         maya::kernels::sample_tokens(d.logits, n, g.vocab, hr, h, sp, d.tok, d.st);
         int buf[kWin];
