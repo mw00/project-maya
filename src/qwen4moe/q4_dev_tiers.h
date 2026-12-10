@@ -370,6 +370,9 @@ class q4_expert_tiers {
     uint64_t                              moves_[2] = {0, 0};  // swaps of this period, of the one before
     double                                lead_mult_ = 1.0;
     std::vector<uint8_t>                  swap_tmp_;
+    uint8_t *                             swap_pin_       = nullptr;
+    size_t                                swap_pin_bytes_ = 0;
+    bool                                  use_swap_pin_   = false;
     uint64_t                              picks_[2] = {0, 0}, swaps_ = 0;
     double                                swap_s_ = 0.0, upload_s_ = 0.0;  // measured: all swaps, their bus part
 };

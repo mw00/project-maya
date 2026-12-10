@@ -78,6 +78,7 @@ class q4_dev_hcfast_ops {
     virtual bool fitq_moe_down_hc(const q4_launch &, const q4a_moe & /*a*/, const float * /*hc_inj*/) {
         return false;
     }
+    virtual bool fitq_moe_down_split(const q4_launch &, const q4a_moe & /*a*/, int /*phase*/) { return false; }
     virtual bool window_commit(const q4_launch &, const q4a_win_commit & /*a*/) { return false; }
     virtual void set_head_hi4(bool /*on*/) {}
 };
@@ -172,6 +173,13 @@ inline bool q4_dev_hc_up_mix_recomp(q4_dev_ops & ops, const q4_launch & l, const
 inline bool q4_dev_fitq_moe_down_hc(q4_dev_ops & ops, const q4_launch & l, const q4a_moe & a, const float * hc_inj) {
     if (auto * f = dynamic_cast<q4_dev_hcfast_ops *>(&ops)) {
         return f->fitq_moe_down_hc(l, a, hc_inj);
+    }
+    return false;
+}
+
+inline bool q4_dev_fitq_moe_down_split(q4_dev_ops & ops, const q4_launch & l, const q4a_moe & a, int phase) {
+    if (auto * f = dynamic_cast<q4_dev_hcfast_ops *>(&ops)) {
+        return f->fitq_moe_down_split(l, a, phase);
     }
     return false;
 }

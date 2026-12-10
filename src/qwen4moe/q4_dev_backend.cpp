@@ -719,6 +719,33 @@ class dev_backend final : public q4::backend {
             info_.description += "; " + n;
         }
         try {
+#if defined(__linux__)
+            is_wsl2_sycl_ =
+                (q4::os::query_memory().wsl == 2 && n_dev_ == 1 && !parts_.empty() && parts_[0].di.backend == "sycl");
+            if (is_wsl2_sycl_) {
+                try {
+                    if (swap_on_) {
+                        const size_t n_rows = (size_t) q4_dev_forward_sel_rows_ints(m_);
+                        sel_pin_ =
+                            static_cast<int32_t *>(ops_->alloc(0, n_rows * sizeof(int32_t), q4_mem::host_pinned));
+                    }
+                    if (mtp_) {
+                        draft_pin_ = static_cast<uint8_t *>(ops_->alloc(0, 64, q4_mem::host_pinned));
+                    }
+                } catch (...) {
+                    for (void * p : {(void *) sel_pin_, (void *) draft_pin_}) {
+                        if (p != nullptr) {
+                            try {
+                                ops_->release(0, p, q4_mem::host_pinned);
+                            } catch (...) {
+                            }
+                        }
+                    }
+                    sel_pin_   = nullptr;
+                    draft_pin_ = nullptr;
+                }
+            }
+#endif
             if (swap_on_) {  // every log row reads "no pick" until a step writes it
                 clear_sel_logs();
             }
@@ -789,6 +816,20 @@ class dev_backend final : public q4::backend {
                 }
                 p = nullptr;
             }
+        }
+        if (sel_pin_ != nullptr) {
+            try {
+                ops_->release(0, sel_pin_, q4_mem::host_pinned);
+            } catch (...) {
+            }
+            sel_pin_ = nullptr;
+        }
+        if (draft_pin_ != nullptr) {
+            try {
+                ops_->release(0, draft_pin_, q4_mem::host_pinned);
+            } catch (...) {
+            }
+            draft_pin_ = nullptr;
         }
         for (dev_part & pt : parts_) {
             for (void * p : pt.allocs) {
@@ -1246,8 +1287,10 @@ class dev_backend final : public q4::backend {
         try {
             int64_t done = 0;
             bool    hip_head_synced = false;
+            bool    wsl_step_synced = false;
             while (done < in.n) {
                 hip_head_synced = false;
+                wsl_step_synced = false;
                 const int64_t seg_end = snap_i < opt.snap_at.size() ? (opt.snap_at[snap_i] - len0) : in.n;
                 const int64_t seg_n   = seg_end - done;
                 if (can_pipe && pipe_mb > 0 && seg_n > pipe_mb) {
@@ -1355,6 +1398,15 @@ class dev_backend final : public q4::backend {
                     (attn_layers_.size() + mtp_layers_.size()) <= 16;
                 run_step(st, stage_argmax, step_win_commit);
                 parts_[0].f.before_ple = nullptr;
+                const bool pre_read_sel = is_wsl2_sycl_ && n_dev_ == 1 && swap_on_ && !use_paused_ && tiers_ &&
+                                          tiers_->n_ram() > 0 && sel_pin_ != nullptr && T <= q4_sel_log_rows &&
+                                          n_out > 0 && tap_ids_.empty() && !lend_check_ && !parts_[0].scratch_out &&
+                                          !split_head_ && !sharded_head_;
+                if (pre_read_sel) {
+                    small_scope  layout(parts_[0], true);
+                    const size_t n_rows = (size_t) q4_dev_forward_sel_rows_ints(m_);
+                    ops_->copy(parts_[0].L, sel_pin_, q4_dev_forward_sel_log(parts_[0].f), n_rows * sizeof(int32_t));
+                }
                 if (n_out > 0) {
                     if (want_argmax) {
                         int32_t * dst = all ? (argmax_rows.data() + done)
@@ -1381,6 +1433,9 @@ class dev_backend final : public q4::backend {
                             if (tap_ids_.empty() && !swap_on_) {
                                 hip_head_synced = true;
                             }
+                            if (is_wsl2_sycl_ && n_dev_ == 1 && tap_ids_.empty()) {
+                                wsl_step_synced = true;
+                            }
                         }
                     } else {
                         float * dst = all ? rows.data() + done * V : (rows.resize((size_t) V), rows.data());
@@ -1393,6 +1448,9 @@ class dev_backend final : public q4::backend {
                             // which has already waited on every upstream device via copy_peer.
                             if (n_dev_ > 1 && parts_[0].di.backend == "hip" && tap_ids_.empty() && !swap_on_) {
                                 hip_head_synced = true;
+                            }
+                            if (is_wsl2_sycl_ && n_dev_ == 1 && tap_ids_.empty()) {
+                                wsl_step_synced = true;
                             }
                         }
                     }
@@ -1409,7 +1467,7 @@ class dev_backend final : public q4::backend {
                 {
                     const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_step).count();
                     lane_note(0, T, took);
-                    use_step(T, took);
+                    use_step(T, took, pre_read_sel && wsl_step_synced);
                 }
                 done += T;
                 counters_.inputs += (uint64_t) T;
@@ -1436,7 +1494,7 @@ class dev_backend final : public q4::backend {
                 if (!hip_head_synced) {
                     ops_->sync(parts_[(size_t) head_dev_].L);
                 }
-            } else {
+            } else if (!(is_wsl2_sycl_ && n_dev_ == 1 && wsl_step_synced && tap_ids_.empty())) {
                 sync_all();
             }
         } catch (...) {
@@ -1805,13 +1863,34 @@ class dev_backend final : public q4::backend {
                     ops_->fill(hp_dev.L, draft_buf_, 0, sizeof(int32_t));
                     ops_->draft_pick(hp_dev.L, ha);
                 }
-                uint8_t res_h[48];
-                ops_->copy(hp_dev.L, res_h, draft_buf_, sizeof(res_h));
-                {
-                    // the drafter block's picks count as use too (its experts are placed like the trunk's)
-                    const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_step).count();
+                uint8_t    res_h[48];
+                const bool fast_mtp_read = is_wsl2_sycl_ && swap_on_ && !use_paused_ && tiers_ && tiers_->n_ram() > 0 &&
+                                           sel_pin_ != nullptr && draft_pin_ != nullptr && !lend_check_ &&
+                                           !hp_dev.scratch_out && m_.hp().n_layer < m_.hp().n_layer_all;
+                if (fast_mtp_read) {
+                    const int64_t k0     = m_.hp().n_expert_used.empty() ? 1 : m_.hp().n_expert_used[0];
+                    const size_t  il_mtp = (size_t) m_.hp().n_layer;
+                    small_scope   layout(hp_dev, true);
+                    int32_t * const log_mtp =
+                        q4_dev_forward_sel_log(hp_dev.f) + il_mtp * q4_sel_log_rows * (size_t) k0;
+                    ops_->copy(hp_dev.L, draft_pin_, draft_buf_, sizeof(res_h));
+                    ops_->copy(hp_dev.L, sel_pin_, log_mtp, (size_t) k0 * sizeof(int32_t));
+                    ops_->sync(hp_dev.L);
+                    ops_->fill(hp_dev.L, log_mtp, 0xff, (size_t) k0 * sizeof(int32_t));
+                    std::memcpy(res_h, draft_pin_, sizeof(res_h));
+                    const double took =
+                        std::chrono::duration<double>(std::chrono::steady_clock::now() - t_step).count();
                     lane_note(1, 1, took);
-                    use_step(1, took);
+                    use_step_mtp(hp_dev, took);
+                } else {
+                    ops_->copy(hp_dev.L, res_h, draft_buf_, sizeof(res_h));
+                    {
+                        // the drafter block's picks count as use too (its experts are placed like the trunk's)
+                        const double took =
+                            std::chrono::duration<double>(std::chrono::steady_clock::now() - t_step).count();
+                        lane_note(1, 1, took);
+                        use_step(1, took);
+                    }
                 }
                 int32_t stop_v = 0, pick_tok = 0;
                 float   pick_p = 0.0f;
@@ -3815,6 +3894,11 @@ class dev_backend final : public q4::backend {
             tiers_->spare_out_ids(pt.L, ids);
             pt.scratch_out = true;
         }
+        if (is_wsl2_sycl_ && T >= 256 && pt.f.lane != nullptr && pt.f.lane->layer_graphs.size() > 1) {
+            // Reclaim multi-T Level Zero decode command graphs before large prompt chunks so GDDR6 stays below WDDM
+            // eviction thresholds during 2K/8K prompt reads.
+            pt.f.lane->drop_graphs(ops_.get());
+        }
     }
 
     // The cache pages a sequence took since the last look are needed back, the ones it gave up can be lent. Called
@@ -3909,7 +3993,7 @@ class dev_backend final : public q4::backend {
     }
 
     // T: the step's inputs; step: the seconds it took (queued work and the read of its results)
-    void use_step(int64_t T, double step) {
+    void use_step(int64_t T, double step, bool sel_pre_copied = false) {
         if (!swap_on_ || !tiers_ || tiers_->n_ram() == 0 || use_paused_) {
             return;
         }
@@ -3949,13 +4033,40 @@ class dev_backend final : public q4::backend {
             }
             small_scope     layout(pt, !chunk);  // (a short step's log is in the small set's layout)
             int32_t * const log = q4_dev_forward_sel_log(pt.f);
-            ops_->copy(pt.L, sel_host_.data(), log, n * sizeof(int32_t));  // (done when it returns)
-            ops_->fill(pt.L, log, 0xff, n * sizeof(int32_t));
+            if (!chunk && sel_pre_copied && sel_pin_ != nullptr) {
+                const size_t n_rows = (size_t) q4_dev_forward_sel_rows_ints(m_);
+                std::memcpy(sel_host_.data(), sel_pin_, n_rows * sizeof(int32_t));
+                ops_->fill(pt.L, log, 0xff, n_rows * sizeof(int32_t));
+            } else if (!chunk && is_wsl2_sycl_) {
+                const size_t n_rows = (size_t) q4_dev_forward_sel_rows_ints(m_);
+                ops_->copy(pt.L, sel_host_.data(), log, n_rows * sizeof(int32_t));
+                ops_->fill(pt.L, log, 0xff, n_rows * sizeof(int32_t));
+            } else {
+                ops_->copy(pt.L, sel_host_.data(), log, n * sizeof(int32_t));  // (done when it returns)
+                ops_->fill(pt.L, log, 0xff, n * sizeof(int32_t));
+            }
+            bool need_ch = false;
             if (n_ch > 0) {  // a chunk on the per-slot path left its selections, a layer each (rows past T: no pick)
-                chunk_host_.resize(n_ch);
-                int32_t * const cl = q4_dev_forward_sel_chunk(pt.f);
-                ops_->copy(pt.L, chunk_host_.data(), cl, n_ch * sizeof(int32_t));
-                ops_->fill(pt.L, cl, 0xff, n_ch * sizeof(int32_t));
+                need_ch = !is_wsl2_sycl_;
+                if (!need_ch) {
+                    for (uint32_t il = 0; il < hp.n_layer && il < plan_.layer_dev.size(); ++il) {
+                        if (&parts_[(size_t) plan_.layer_dev[il]] != &pt) {
+                            continue;
+                        }
+                        const int32_t * cnt = sel_host_.data() + (size_t) q4_dev_forward_sel_rows_ints(m_) +
+                                              (size_t) il * (size_t) hp.n_expert;
+                        if (cnt[0] < 0) {
+                            need_ch = true;
+                            break;
+                        }
+                    }
+                }
+                if (need_ch) {
+                    chunk_host_.resize(n_ch);
+                    int32_t * const cl = q4_dev_forward_sel_chunk(pt.f);
+                    ops_->copy(pt.L, chunk_host_.data(), cl, n_ch * sizeof(int32_t));
+                    ops_->fill(pt.L, cl, 0xff, n_ch * sizeof(int32_t));
+                }
             }
             for (uint32_t il = 0; il < hp.n_layer_all && il < plan_.layer_dev.size(); ++il) {
                 if (&parts_[(size_t) plan_.layer_dev[il]] != &pt) {
@@ -3964,7 +4075,7 @@ class dev_backend final : public q4::backend {
                 if (chunk) {
                     int32_t * const cnt = sel_host_.data() + (size_t) q4_dev_forward_sel_rows_ints(m_) +
                                           (size_t) il * (size_t) hp.n_expert;
-                    if (cnt[0] < 0 && n_ch > 0) {
+                    if (cnt[0] < 0 && need_ch) {
                         // the per-slot path: count its selection here
                         const int32_t * sl   = chunk_host_.data() + (size_t) il * (size_t) Tc_ * (size_t) k0;
                         const int64_t   k_il = std::min<int64_t>(k0, il < hp.n_expert_used.size() ? hp.n_expert_used[il] : k0);
@@ -4072,6 +4183,56 @@ class dev_backend final : public q4::backend {
         }
     }
 
+    // Fast single-layer use_step for MTP draft steps on WSL2 SYCL where sel_pin_ already holds layer n_layer's picks.
+    void use_step_mtp(dev_part & pt, double step) {
+        const q4::hparams & hp     = m_.hp();
+        const uint32_t      il_mtp = hp.n_layer;
+        const int64_t       k0     = hp.n_expert_used.empty() ? 1 : hp.n_expert_used[0];
+        const int64_t       k_il   = std::min<int64_t>(k0, il_mtp < hp.n_expert_used.size() ? hp.n_expert_used[il_mtp] : k0);
+        const uint64_t      v0 = tiers_->picks_vram(), o0 = tiers_->picks_other();
+        if (il_mtp < plan_.layer_dev.size() && &parts_[(size_t) plan_.layer_dev[il_mtp]] == &pt && sel_pin_[0] >= 0) {
+            for (int64_t j = k_il; j < k0; ++j) {
+                sel_pin_[j] = -1;
+            }
+            tiers_->note_picks((int) il_mtp, sel_pin_, k0);
+            const uint64_t dv     = tiers_->picks_vram() - v0, d_o = tiers_->picks_other() - o0;
+            const double   budget = dv + d_o > 0 ? step * (double) d_o / (double) (dv + d_o) : 0.0;
+            if (budget > 0.0) {
+                tiers_->rebalance(pt.L, (int) il_mtp, sel_pin_, k0, budget);
+            }
+        }
+        use_win_[0] += tiers_->picks_vram() - v0;
+        use_win_[1] += tiers_->picks_other() - o0;
+        const uint64_t every = (uint64_t) std::max<int64_t>(1, (int64_t) hp.n_expert / std::max<int64_t>(k0, 1)) * 16;
+        ++use_steps_;
+        if (use_steps_ % 64 == 0) {
+            if (const char * e = std::getenv("MAYA_Q4_GPU_RAM_EXPERTS_STATS"); e != nullptr && std::atoi(e) >= 2) {
+                std::fprintf(stderr,
+                             "maya-qwen4moe: expert picks, steps %llu to %llu: %.1f%% served from VRAM, %llu swaps so far\n",
+                             (unsigned long long) (use_steps_ - 63), (unsigned long long) use_steps_,
+                             use_win_[0] + use_win_[1] > 0
+                                 ? 100.0 * (double) use_win_[0] / (double) (use_win_[0] + use_win_[1])
+                                 : 100.0,
+                             (unsigned long long) tiers_->swaps());
+            }
+            use_win_[0] = use_win_[1] = 0;
+        }
+        if (use_steps_ % std::max<uint64_t>(1, every / 8) == 0) {
+            tiers_->judge();
+        }
+        if (use_steps_ % every == 0) {
+            tiers_->cool();
+        }
+        if (!tiers_->profile_out.empty() && use_steps_ >= std::max<uint64_t>(every, 2 * profile_at_)) {
+            profile_at_ = use_steps_;
+            std::string why;
+            if (!tiers_->profile_save(&why)) {
+                std::fprintf(stderr, "maya-qwen4moe: WARNING: the expert use profile was not written: %s\n", why.c_str());
+                tiers_->profile_out.clear();
+            }
+        }
+    }
+
     // ---- RAM-held FITQ experts: read by the device over the bus, or computed by the host --------------------------
     //
     // A routed expert the plan left in the RAM tier can reach a step two ways: the device reads its weights from host
@@ -4108,11 +4269,12 @@ class dev_backend final : public q4::backend {
     // bits, so each step size takes the side that is faster for it).
     void set_lane_steps(const bool * on) {
         lane_any_ = false;
+        const bool wsl_mtp_gpu = is_wsl2_sycl_ && !parts_.empty() && parts_[0].graphs;
         for (int t = 1; t <= 8; ++t) {
             lane_t_[t] = on[t];
             lane_any_  = lane_any_ || on[t];
             lane_side_[0][t] = on[t];
-            lane_side_[1][t] = on[1];  // a draft step is a step of one input
+            lane_side_[1][t] = wsl_mtp_gpu ? false : on[1];  // a draft step is a step of one input
         }
     }
     void set_lane(bool on) {
@@ -4144,6 +4306,9 @@ class dev_backend final : public q4::backend {
         if (!parts_.empty() && parts_[0].di.backend == "cuda" && parts_[0].di.cc >= 60 && parts_[0].di.cc < 70) {
             return;  // Pascal PCIe zero-copy expert reads stay 2.5-3x slower than host AVX2 even at 80% VRAM hits
         }
+        if (is_wsl2_sycl_) {
+            return;  // WSL2 SYCL per-layer graphs capture on first use per step size; keep the start measurement
+        }
         lane_online_ = true;
         for (auto & row : live_) {
             for (lane_live & L : row) {
@@ -4154,7 +4319,7 @@ class dev_backend final : public q4::backend {
     }
 
     void lane_note(int kind, int64_t T, double seconds) {
-        if (!lane_online_ || T < 1 || T > 8) {
+        if (!lane_online_ || T < 1 || T > 8 || (is_wsl2_sycl_ && kind == 1)) {
             return;
         }
         lane_live & L    = live_[kind][T];
@@ -4548,6 +4713,18 @@ class dev_backend final : public q4::backend {
                     l.rows_pin = nullptr;
                 }
             }
+#if defined(__linux__)
+            {
+                const char * sd_env = std::getenv("MAYA_Q4_WSL2_SPLIT_DOWN");
+                const bool   sd_on  = (sd_env == nullptr || std::atoi(sd_env) != 0);
+                const char * lg_env = std::getenv("MAYA_Q4_WSL2_LAYER_GRAPHS");
+                const bool   lg_on  = (lg_env == nullptr || std::atoi(lg_env) != 0);
+                const bool   wsl_sy = (q4::os::query_memory().wsl == 2 && parts_[(size_t) d].di.backend == "sycl");
+                l.wsl2_sycl_fast    = sd_on && wsl_sy && l.rows_pin != nullptr;
+                l.layer_graphs_ok   = lg_on && wsl_sy && parts_[(size_t) d].graphs &&
+                                      l.sel_pin != nullptr && l.cur_pin != nullptr && l.rows_pin != nullptr;
+            }
+#endif
             parts_[(size_t) d].f.lane = &l;
         }
         auto th = [&] { return std::to_string(lane_pool_->size()) + " threads"; };
@@ -5401,7 +5578,7 @@ class dev_backend final : public q4::backend {
         const bool     is_pascal = (hp_dev.di.backend == "cuda" && hp_dev.di.cc >= 60 && hp_dev.di.cc < 70);
         const bool     fuse_pick =
             pick != nullptr &&
-            ((n_dev_ > 1 && (hp_dev.di.backend == "hip" || hp_dev.di.cc == 70)) || is_pascal ||
+            ((n_dev_ > 1 && (hp_dev.di.backend == "hip" || hp_dev.di.cc == 70)) || is_pascal || is_wsl2_sycl_ ||
              (hp_dev.di.backend == "hip" && hp_dev.di.arch.compare(0, 7, "gfx1100") == 0));
         const uint64_t dv_tag    = (uint64_t) (uint32_t) (hp_dev.f.draft_vocab >> 7);
         const uint64_t base_key  = ((uint64_t) (uint32_t) st.slot & 0xffffull) |
@@ -5446,6 +5623,9 @@ class dev_backend final : public q4::backend {
                 }
             }
             pt.graphs_map.clear();
+        }
+        for (q4_fwd_lane & l : lanes_) {
+            l.drop_graphs(ops_.get());
         }
         for (const auto & g : mtp_graphs_) {
             try {
@@ -5736,6 +5916,9 @@ class dev_backend final : public q4::backend {
     bool                             lane_online_ = false;
     bool                             lane_t_[9] = {};    // [T]: steps of T inputs (1 .. 8) leave them to the host
     bool                             lane_any_  = false;
+    bool                             is_wsl2_sycl_ = false;
+    int32_t *                        sel_pin_      = nullptr;
+    uint8_t *                        draft_pin_    = nullptr;
     std::string                      ram_note_;    // what was decided, for the start line
 };
 
