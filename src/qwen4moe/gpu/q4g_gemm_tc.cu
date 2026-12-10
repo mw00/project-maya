@@ -233,6 +233,13 @@ __global__ void Q4_LAUNCH_BOUNDS(Q4_TC_NT) q4k_tc_hc_down_hip_bf16_entry(
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_tc_hc_down_hip_bf16<WTYPE>(q4_item(), lds, a0, a1, x16, ldk);
 }
+
+template <int BM, int BN>
+__global__ void Q4_LAUNCH_BOUNDS(Q4_TC_NT)
+    q4k_tc_hgemm_hip_i8g128_entry(const q4a_tc_gemm a, const uint8_t * xq, uint64_t xq_rb) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_tc_hgemm_hip_i8g128<BM, BN>(q4_item(), lds, a, xq, xq_rb);
+}
 #endif
 
 template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_tc_hcmix_entry(const q4a_tc_hcmix a) {
@@ -1146,6 +1153,60 @@ void q4g_hc_up_mix_hip_bf16_direct(q4g_stream_t s, const q4a_hc_mix & a, const u
     }
     Q4G_CHECK(Q4G(GetLastError)());
 }
+
+void q4g_gemm_tc_hip_i8g128(q4g_stream_t s, const q4a_mm & a, const uint8_t * xq, const q4_gpu_caps * caps) {
+    if (a.T <= 0 || a.w.n_out <= 0) {
+        return;
+    }
+    const int      eff_cu = (caps != nullptr && caps->n_cu > 0) ? caps->n_cu : 0;
+    const uint64_t xq_rb  = q4_i8g128_row_bytes(a.w.n_in);
+    q4a_tc_gemm    ga{};
+    ga.mm      = a;
+    ga.row_off = 0;
+    ga.n_rows  = a.w.n_out;
+    ga.ldk     = a.w.n_in;
+    ga.swz     = q4g_tc_swizzle_for_caps(caps, true);
+
+    q4g_tc_tile tile{64, 64};
+    if (eff_cu > 0 && eff_cu <= 48) {
+        // On 40-CU gfx1151, 128x64 / 64x128 halves VGPRs (~128 vs 200 -> 2x occupancy) and overlaps g+1 prefetch.
+        if (ga.n_rows >= 128 && ga.mm.T >= 64) {
+            tile = {128, 64};
+        } else if (ga.mm.T >= 128) {
+            tile = {64, 128};
+        }
+    } else if (eff_cu > 0) {
+        tile = q4g_tc_pick_tile(ga.n_rows, ga.mm.T, eff_cu, true);
+    } else if (ga.n_rows >= 128 && ga.mm.T >= 128) {
+        tile = {128, 128};
+    } else if (ga.n_rows >= 128) {
+        tile = {128, 64};
+    } else if (ga.mm.T >= 128) {
+        tile = {64, 128};
+    }
+    if (tile.bm == 128 && tile.bn == 128) {
+        auto *       k  = &q4k_tc_hgemm_hip_i8g128_entry<128, 128>;
+        const dim3   gr((unsigned) ((ga.n_rows + 127) / 128), (unsigned) ((ga.mm.T + 127) / 128), 1u);
+        const size_t sm = q4k_tc_hgemm_hip_i8g128_lds<128, 128>();
+        Q4_LAUNCH(k, gr, dim3(Q4_TC_NT), sm, s, ga, xq, xq_rb);
+    } else if (tile.bm == 128 && tile.bn == 64) {
+        auto *       k  = &q4k_tc_hgemm_hip_i8g128_entry<128, 64>;
+        const dim3   gr((unsigned) ((ga.n_rows + 127) / 128), (unsigned) ((ga.mm.T + 63) / 64), 1u);
+        const size_t sm = q4k_tc_hgemm_hip_i8g128_lds<128, 64>();
+        Q4_LAUNCH(k, gr, dim3(Q4_TC_NT), sm, s, ga, xq, xq_rb);
+    } else if (tile.bm == 64 && tile.bn == 128) {
+        auto *       k  = &q4k_tc_hgemm_hip_i8g128_entry<64, 128>;
+        const dim3   gr((unsigned) ((ga.n_rows + 63) / 64), (unsigned) ((ga.mm.T + 127) / 128), 1u);
+        const size_t sm = q4k_tc_hgemm_hip_i8g128_lds<64, 128>();
+        Q4_LAUNCH(k, gr, dim3(Q4_TC_NT), sm, s, ga, xq, xq_rb);
+    } else {
+        auto *       k  = &q4k_tc_hgemm_hip_i8g128_entry<64, 64>;
+        const dim3   gr((unsigned) ((ga.n_rows + 63) / 64), (unsigned) ((ga.mm.T + 63) / 64), 1u);
+        const size_t sm = q4k_tc_hgemm_hip_i8g128_lds<64, 64>();
+        Q4_LAUNCH(k, gr, dim3(Q4_TC_NT), sm, s, ga, xq, xq_rb);
+    }
+    Q4G_CHECK(Q4G(GetLastError)());
+}
 #endif
 
 void q4g_gemm_tc_check() {
@@ -1255,6 +1316,10 @@ void q4g_gemm_tc_check() {
                          "q4k_tc_mix4_hip_bf16_direct<I8G128,true>");
         q4g_check_kernel(&q4k_tc_hc_down_hip_bf16_entry<q4::T_BF16>, Q4_TC_NT, "q4k_tc_hc_down_hip_bf16<BF16>");
         q4g_check_kernel(&q4k_tc_hc_down_hip_bf16_entry<q4::T_I8G128>, Q4_TC_NT, "q4k_tc_hc_down_hip_bf16<I8G128>");
+        q4g_check_kernel(&q4k_tc_hgemm_hip_i8g128_entry<128, 128>, Q4_TC_NT, "q4k_tc_hgemm_hip_i8g128<128,128>");
+        q4g_check_kernel(&q4k_tc_hgemm_hip_i8g128_entry<128, 64>, Q4_TC_NT, "q4k_tc_hgemm_hip_i8g128<128,64>");
+        q4g_check_kernel(&q4k_tc_hgemm_hip_i8g128_entry<64, 128>, Q4_TC_NT, "q4k_tc_hgemm_hip_i8g128<64,128>");
+        q4g_check_kernel(&q4k_tc_hgemm_hip_i8g128_entry<64, 64>, Q4_TC_NT, "q4k_tc_hgemm_hip_i8g128<64,64>");
     }
 #endif
 }

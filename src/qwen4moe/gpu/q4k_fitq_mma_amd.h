@@ -500,7 +500,11 @@ Q4_DEV void q4k_fitq_mma_amd_dense128x128(const q4_item & it, unsigned char * ld
 #    endif
 
 #    if defined(Q4_FITQ_AMD_I8_WMMA) && Q4_FITQ_AMD_I8_WMMA == 11
+#        if defined(__gfx1151__)
+        Q4_UNROLL
+#        else
         Q4_UNROLL_N(1)
+#        endif
         for (int seg = 0; seg < 4; ++seg) {
             q4_fitq_i4 bf[2];
             Q4_UNROLL for (int ni = 0; ni < 2; ++ni) {
@@ -773,9 +777,71 @@ Q4_DEV void q4k_fitq_mma11_slab128_packed_fast(const q4_item & it, int32_t * xs_
 
     // Prologue: load x(kb0) and raw weights for (kb0, p=0) in parallel
     const int32_t kb0 = kb_of(0);
+#    if defined(__gfx1151__)
+    auto load_tile_w32 = [&](q4_amd_gptr_u32 w, uint32_t & r0, uint32_t & r1, uint32_t & r2, uint32_t & r3) {
+        if constexpr (CODE == 2) {
+            r0 = w[row];
+            r1 = (row < 8) ? w[16 + row] : 0u;
+            r2 = 0u;
+            r3 = 0u;
+        } else if constexpr (CODE == 3) {
+            r0 = (row < 12) ? w[row] : 0u;
+            r1 = w[12 + row];
+            r2 = 0u;
+            r3 = 0u;
+        } else if constexpr (CODE == 4) {
+            r0 = w[row];
+            r1 = w[16 + row];
+            r2 = 0u;
+            r3 = 0u;
+        } else if constexpr (CODE == 5) {
+            r0                 = w[row];
+            q4_amd_gptr_u32 wf = w + 16 + 3 * (row >> 1);
+            r1                 = wf[0];
+            r2                 = wf[1];
+            r3                 = (row & 1) ? wf[2] : 0u;
+        } else {
+            r0             = w[row];
+            const uint2 fv = *q4_amd_as_global_u2(w + 16 + (row << 1));
+            r1             = fv.x;
+            r2             = fv.y;
+            r3             = 0u;
+        }
+    };
+    auto decode_tile_w32 = [&](uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3, uint32_t & q0, uint32_t & q1,
+                               uint32_t & q2, uint32_t & q3) {
+        if constexpr (CODE == 2) {
+            const int32_t  s0  = row == 0 ? 748 : (48 * row - 20);
+            const int32_t  wi  = s0 >> 5;
+            const int32_t  w1i = wi + 1 < 24 ? wi + 1 : 0;
+            const int32_t  w2i = wi + 2 < 24 ? wi + 2 : wi - 22;
+            auto           p24 = [&](int32_t idx) -> uint32_t {
+                const uint32_t a = q4_shfl(it, r0, (hi << 4) | (idx & 15));
+                const uint32_t b = q4_shfl(it, r1, (hi << 4) | (idx & 7));
+                return idx < 16 ? a : b;
+            };
+            q4k_fitq_amd_decode_row4_raw<2>(row, p24(wi), p24(w1i), p24(w2i), 0u, 0u, q0, q1, q2, q3);
+        } else if constexpr (CODE == 3) {
+            const int32_t  s0  = row == 0 ? 366 : (24 * row - 18);
+            const int32_t  wi  = s0 >> 5;
+            const int32_t  w1i = wi + 1 < 12 ? wi + 1 : 0;
+            const int32_t  w2i = wi + 2 < 12 ? wi + 2 : wi - 10;
+            const uint32_t c0  = q4_shfl(it, r0, (hi << 4) | wi);
+            const uint32_t c1  = q4_shfl(it, r0, (hi << 4) | w1i);
+            const uint32_t f0  = q4_shfl(it, r0, (hi << 4) | w2i);
+            q4k_fitq_amd_decode_row4_raw<3>(row, c0, c1, f0, r1, 0u, q0, q1, q2, q3);
+        } else {
+            const uint32_t c0 = q4_shfl(it, r0, (hi << 4) | ((row - 1) & 15));
+            q4k_fitq_amd_decode_row4_raw<CODE>(row, c0, r0, r1, r2, r3, q0, q1, q2, q3);
+        }
+    };
+    uint32_t r0 = 0u, r1 = 0u, r2 = 0u, r3 = 0u;
+    load_tile_w32(q4_amd_as_global_u32(streams + (uint64_t) ((kb0 << 2) + hi) * (uint64_t) tb_u), r0, r1, r2, r3);
+#    else
     uint32_t      c0 = 0u, c1 = 0u, f0 = 0u, f1 = 0u, f2 = 0u;
     q4k_fitq_amd_load_row4_raw<CODE>(q4_amd_as_global_u32(streams + (uint64_t) ((kb0 << 2) + hi) * (uint64_t) tb_u),
                                      row, c0, c1, f0, f1, f2);
+#    endif
     {
         q4_fitq_u4 xv0 = {0u, 0u, 0u, 0u};
         if (x_ok) {
@@ -792,16 +858,26 @@ Q4_DEV void q4k_fitq_mma11_slab128_packed_fast(const q4_item & it, int32_t * xs_
         const int32_t * const xcur    = cur ? xs_buf1 : xs_buf0;
 
         // Pass p = 0: prefetch raw weights for (kb, p=1) overlapped with decode + WMMAs of p=0
+#    if defined(__gfx1151__)
+        uint32_t nr0 = 0u, nr1 = 0u, nr2 = 0u, nr3 = 0u;
+        load_tile_w32(q4_amd_as_global_u32(streams + (uint64_t) (kt_base + 2 + hi) * (uint64_t) tb_u), nr0, nr1, nr2,
+                      nr3);
+#    else
         uint32_t nc0 = 0u, nc1 = 0u, nf0 = 0u, nf1 = 0u, nf2 = 0u;
         q4k_fitq_amd_load_row4_raw<CODE>(
             q4_amd_as_global_u32(streams + (uint64_t) (kt_base + 2 + hi) * (uint64_t) tb_u), row, nc0, nc1, nf0, nf1,
             nf2);
+#    endif
 #    if defined(__HIP_DEVICE_COMPILE__)
         __builtin_amdgcn_sched_barrier(0);
 #    endif
         {
             uint32_t q0, q1, q2, q3;
+#    if defined(__gfx1151__)
+            decode_tile_w32(r0, r1, r2, r3, q0, q1, q2, q3);
+#    else
             q4k_fitq_amd_decode_row4_raw<CODE>(row, c0, c1, f0, f1, f2, q0, q1, q2, q3);
+#    endif
             run_wmma_pair(xcur, 0, q0, q1, q2, q3);
         }
 
@@ -810,9 +886,14 @@ Q4_DEV void q4k_fitq_mma11_slab128_packed_fast(const q4_item & it, int32_t * xs_
         q4_fitq_u4 nxt_x    = {0u, 0u, 0u, 0u};
         if (has_next) {
             const int32_t kbn = kb_of(ki + 1);
+#    if defined(__gfx1151__)
+            load_tile_w32(q4_amd_as_global_u32(streams + (uint64_t) ((kbn << 2) + hi) * (uint64_t) tb_u), r0, r1, r2,
+                          r3);
+#    else
             q4k_fitq_amd_load_row4_raw<CODE>(
                 q4_amd_as_global_u32(streams + (uint64_t) ((kbn << 2) + hi) * (uint64_t) tb_u), row, c0, c1, f0, f1,
                 f2);
+#    endif
             if (x_ok) {
                 nxt_x = xg[kbn << 2];
             }
@@ -822,7 +903,11 @@ Q4_DEV void q4k_fitq_mma11_slab128_packed_fast(const q4_item & it, int32_t * xs_
 #    endif
         {
             uint32_t q0, q1, q2, q3;
+#    if defined(__gfx1151__)
+            decode_tile_w32(nr0, nr1, nr2, nr3, q0, q1, q2, q3);
+#    else
             q4k_fitq_amd_decode_row4_raw<CODE>(row, nc0, nc1, nf0, nf1, nf2, q0, q1, q2, q3);
+#    endif
             run_wmma_pair(xcur, 1, q0, q1, q2, q3);
         }
 

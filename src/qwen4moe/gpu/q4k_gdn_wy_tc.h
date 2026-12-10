@@ -738,10 +738,29 @@ Q4_DEV void q4k_gdn_wy_mat_tc(const q4_item & it, unsigned char * lds, const q4a
         const float * rqp    = xq + (size_t) r * cd + i0 + col0;
         {
             float kv[16];
+#if defined(__gfx1151__)
+            if (r < Cc && col0 + 16 <= ks_lim) {
+                const float4 * p4 = reinterpret_cast<const float4 *>(rkp);
+                Q4_UNROLL
+                for (int j = 0; j < 4; ++j) {
+                    const float4 f = p4[j];
+                    kv[4 * j + 0]  = f.x;
+                    kv[4 * j + 1]  = f.y;
+                    kv[4 * j + 2]  = f.z;
+                    kv[4 * j + 3]  = f.w;
+                }
+            } else {
+                Q4_UNROLL
+                for (int j = 0; j < 16; ++j) {
+                    kv[j] = (r < Cc && col0 + j < ks_lim) ? rkp[j] : 0.0f;
+                }
+            }
+#else
             Q4_UNROLL
             for (int j = 0; j < 16; ++j) {
                 kv[j] = (r < Cc && col0 + j < ks_lim) ? rkp[j] : 0.0f;
             }
+#endif
             uint16_t * dst_k = smA + (size_t) r * Q4_GDN_TC_KSTR + col0;
             q4k_gdn_amd_quant_row4_16(it, kv, seg, dst_k, &scA[r]);
             if (write_kq) {
@@ -753,10 +772,29 @@ Q4_DEV void q4k_gdn_wy_mat_tc(const q4_item & it, unsigned char * lds, const q4a
         }
         {
             float qv[16];
+#if defined(__gfx1151__)
+            if (r < Cc && col0 + 16 <= ks_lim) {
+                const float4 * p4 = reinterpret_cast<const float4 *>(rqp);
+                Q4_UNROLL
+                for (int j = 0; j < 4; ++j) {
+                    const float4 f = p4[j];
+                    qv[4 * j + 0]  = f.x;
+                    qv[4 * j + 1]  = f.y;
+                    qv[4 * j + 2]  = f.z;
+                    qv[4 * j + 3]  = f.w;
+                }
+            } else {
+                Q4_UNROLL
+                for (int j = 0; j < 16; ++j) {
+                    qv[j] = (r < Cc && col0 + j < ks_lim) ? rqp[j] : 0.0f;
+                }
+            }
+#else
             Q4_UNROLL
             for (int j = 0; j < 16; ++j) {
                 qv[j] = (r < Cc && col0 + j < ks_lim) ? rqp[j] : 0.0f;
             }
+#endif
             uint16_t * dst_q = smB + (size_t) r * Q4_GDN_TC_KSTR + col0;
             q4k_gdn_amd_quant_row4_16(it, qv, seg, dst_q, &scB[r]);
             if (write_kq) {

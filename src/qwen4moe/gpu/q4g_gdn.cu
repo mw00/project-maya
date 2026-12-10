@@ -245,7 +245,11 @@ void q4g_gdn_wy_tc(q4g_stream_t s, const q4a_gdn & a, float * wy_buf, uint64_t w
     // caps->cache_bytes() carries the L3/MALL size from KFD topology (e.g. 32 MiB on gfx1151, 96 MiB on gfx1100,
     // 256 MiB on gfx942); take 3/4 of it when >= 16 MiB, falling back to 24 MiB when L3 is unavailable.
     const size_t   cache_bytes = caps != nullptr ? caps->cache_bytes() : 0u;
-    const uint64_t mall_budget = cache_bytes >= (16ULL << 20) ? ((uint64_t) cache_bytes * 3ULL) / 4ULL : (24ULL << 20);
+    const int      eff_cu_hip  = caps != nullptr ? caps->n_cu : 0;
+    const uint64_t mall_budget =
+        (cache_bytes == (32ULL << 20) && eff_cu_hip > 0 && eff_cu_hip <= 48)
+            ? (30ULL << 20)  // gfx1151 (32 MiB MALL): 16 chunks = 29.1 MiB -> 2 balanced passes (16+16) instead of 3 (13+13+6)
+            : (cache_bytes >= (16ULL << 20) ? ((uint64_t) cache_bytes * 3ULL) / 4ULL : (24ULL << 20));
     const int      mall_ch     = (int) std::max<uint64_t>(1u, mall_budget / ch_bytes);
     if (max_ch > mall_ch) {
         max_ch = mall_ch;
