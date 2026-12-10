@@ -902,6 +902,7 @@ class Fit(unittest.TestCase):
             for p in quiet:
                 st.enter_context(p)
             st.enter_context(patch.object(maya, "gpu_used_mib", return_value={0: 400}))
+            st.enter_context(patch.object(maya, "mem_gb", return_value=(16.0, 12.0)))
             f = maya.hy4_fit_step(args(), {"gpus": [card(8)]}, "maya-xs")
             self.assertEqual((f["layout"], f["context"]), ("8gb", 32768))
             self.assertTrue(any("8gb layout" in s and "chunks of 256" in s for s in said))
@@ -909,7 +910,7 @@ class Fit(unittest.TestCase):
             self.assertTrue(any(s.startswith("context: 32768 tokens (recommended") for s in said))
             self.assertFalse([s for s in said if re.search(r"8.bit|16.bit|F16|q8|--kv", s)], said)
             # (the model reaches 1M: one plain line on what keeps this card below it)
-            self.assertEqual(len([s for s in said if "a context above 512K needs more VRAM than this card has free" in s]), 1)
+            self.assertEqual(len([s for s in said if "a context above 32K needs more VRAM than this card has free" in s]), 1)
             del said[:]
             f = maya.hy4_fit_step(args(), {"gpus": [card(8)]}, "maya-xs", prev_ctx=4096)   # (the setup before's)
             self.assertEqual(f["context"], 4096)
@@ -920,8 +921,14 @@ class Fit(unittest.TestCase):
             self.assertTrue(any("not been run end to end yet" in s for s in said))
             with self.assertRaisesRegex(Failed, "needs about 6.5 GB of free VRAM"):
                 maya.hy4_fit_step(args(), {"gpus": [card(6)]}, "maya-xs")
-            with self.assertRaisesRegex(Failed, "--context 524288"):
-                maya.hy4_fit_step(args(context=1048576), {"gpus": [card(8)]}, "maya-xs")
+            with self.assertRaisesRegex(Failed, "--context 32768"):
+                maya.hy4_fit_step(args(context=131072), {"gpus": [card(8)]}, "maya-xs")
+            with patch.object(maya, "mem_gb", return_value=(192.0, 180.0)):
+                del said[:]
+                maya.hy4_fit_step(args(), {"gpus": [card(8)]}, "maya-xs")
+                self.assertEqual(len([s for s in said if "a context above 512K needs more VRAM than this card has free" in s]), 1)
+                with self.assertRaisesRegex(Failed, "--context 524288"):
+                    maya.hy4_fit_step(args(context=1048576), {"gpus": [card(8)]}, "maya-xs")
             with with_manifest(manifest()), self.assertRaisesRegex(Failed, "not available yet"):
                 maya.hy4_fit_step(args(), {"gpus": [card(24)]}, "maya-s")
 
@@ -930,7 +937,8 @@ class Fit(unittest.TestCase):
         that runs there with its exact command (none where no smaller one fits, or for the smallest)."""
         with patch.object(maya, "fail", fail), patch.object(maya, "ok", lambda *a: None), \
                 patch.object(maya, "warn", lambda *a: None), patch.object(maya, "say", lambda *a: None), \
-                patch.object(maya, "gpu_used_mib", return_value={0: 400}):
+                patch.object(maya, "gpu_used_mib", return_value={0: 400}), \
+                patch.object(maya, "mem_gb", return_value=(16.0, 12.0)):
             with self.assertRaises(Failed) as e:
                 maya.hy4_fit_step(args(), {"gpus": [card(8)]}, "maya-s")
             said = str(e.exception)
@@ -966,7 +974,7 @@ class Fit(unittest.TestCase):
         with contextlib.ExitStack() as st, tempfile.TemporaryDirectory() as tmp:
             for p in (patch.object(maya, "fail", fail), patch.object(maya, "ok", note), patch.object(maya, "warn", note),
                       patch.object(maya, "say", note), patch.object(maya, "gpu_used_mib", return_value={0: 400}),
-                      with_manifest(man)):
+                      patch.object(maya, "mem_gb", return_value=(16.0, 12.0)), with_manifest(man)):
                 st.enter_context(p)
             st.callback(maya._HY4_HUB.clear)
             small, large = {"gpus": [card(8)]}, {"gpus": [card(24)]}
@@ -993,7 +1001,8 @@ class Fit(unittest.TestCase):
                 self.assertEqual(maya.file_url(m, NGRAM), "https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF/"
                                                           f"resolve/abc/Maya-XS/{NGRAM}")
         with with_manifest(MANIFEST), hub(False), patch.object(maya, "fail", fail), patch.object(maya, "ok", note), \
-                patch.object(maya, "gpu_used_mib", return_value={0: 400}):
+                patch.object(maya, "gpu_used_mib", return_value={0: 400}), \
+                patch.object(maya, "mem_gb", return_value=(16.0, 12.0)):
             n = len(asked)                                            # (nothing uploaded at all: --model-dir's way)
             self.assertEqual(maya.hy4_fit_step(args(), {"gpus": [card(8)]}, "maya-xs")["layout"], "8gb")
             self.assertEqual(len(asked), n)
