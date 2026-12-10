@@ -815,19 +815,29 @@ bool q4g_hc_down_v70_bf16_supported(const q4a_mm & a0, const q4a_mm & a1) {
 void q4g_hc_down_v70_bf16(q4g_stream_t s, const q4a_mm & a0, const q4a_mm & a1, const q4g_tc_bufs & b,
                           const q4_gpu_caps * caps) {
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-    const int32_t ldk = q4k_tc_ldk(a0.w.n_in);
-    q4a_tc_x      xa{};
-    xa.x      = a0.x;
-    xa.ldx    = a0.ldx;
-    xa.n_in   = a0.w.n_in;
-    xa.ldk    = ldk;
-    xa.T      = a0.T;
-    xa.x16    = b.x16;
-    xa.x16_lo = nullptr;
-    xa.inv_cs = b.inv_cs;
-    auto * kx = &q4k_tc_x_entry<Q4_TC_NT, false>;
-    Q4_LAUNCH(kx, dim3((unsigned) a0.T, 1u, 1u), dim3((unsigned) Q4_TC_NT), 16 * sizeof(float), s, xa);
-    Q4G_CHECK(Q4G(GetLastError)());
+    static const bool hcd_dir_on = []() {
+        const char * e = std::getenv("MAYA_Q4_V70_HCD_DIR");
+        return e == nullptr || e[0] == '\0' || e[0] != '0';
+    }();
+    const bool direct_x = hcd_dir_on && caps != nullptr && caps->cc == 70 &&
+                          ((uintptr_t) a0.x & 15u) == 0u && (a0.ldx & 7) == 0 && (a0.w.n_in & 31) == 0;
+    const int32_t ldk = direct_x ? a0.ldx : q4k_tc_ldk(a0.w.n_in);
+    if (!direct_x) {
+        q4a_tc_x xa{};
+        xa.x      = a0.x;
+        xa.ldx    = a0.ldx;
+        xa.n_in   = a0.w.n_in;
+        xa.ldk    = ldk;
+        xa.T      = a0.T;
+        xa.x16    = b.x16;
+        xa.x16_lo = nullptr;
+        xa.inv_cs = b.inv_cs;
+        auto * kx = &q4k_tc_x_entry<Q4_TC_NT, false>;
+        Q4_LAUNCH(kx, dim3((unsigned) a0.T, 1u, 1u), dim3((unsigned) Q4_TC_NT), 16 * sizeof(float), s, xa);
+        Q4G_CHECK(Q4G(GetLastError)());
+    }
+    const uint16_t * const x16_p = direct_x ? nullptr : b.x16;
+    const float * const    ics_p = direct_x ? nullptr : b.inv_cs;
     const int  eff_cu = (caps != nullptr && caps->n_cu > 0) ? caps->n_cu : 32;
     const int  ctas64 = ((a0.w.n_out + 127) / 128) * ((a0.T + 63) / 64);
     const bool use32  = (a0.T <= 32) || (ctas64 < eff_cu);
@@ -836,13 +846,13 @@ void q4g_hc_down_v70_bf16(q4g_stream_t s, const q4a_mm & a0, const q4a_mm & a1, 
         const size_t sm = q4k_tc_v70_hc_down_bf16_lds<32>();
         auto *       kd = (a0.w.type == q4::T_I8G128) ? &q4k_tc_hc_down_v70_bf16_entry<true, 32>
                                                       : &q4k_tc_hc_down_v70_bf16_entry<false, 32>;
-        Q4_LAUNCH(kd, gr, dim3((unsigned) Q4_TC_NT), sm, s, a0, a1, b.x16, b.inv_cs, ldk);
+        Q4_LAUNCH(kd, gr, dim3((unsigned) Q4_TC_NT), sm, s, a0, a1, x16_p, ics_p, ldk);
     } else {
         const dim3   gr((unsigned) ((a0.w.n_out + 127) / 128), (unsigned) ((a0.T + 63) / 64), 1u);
         const size_t sm = q4k_tc_v70_hc_down_bf16_lds<64>();
         auto *       kd = (a0.w.type == q4::T_I8G128) ? &q4k_tc_hc_down_v70_bf16_entry<true, 64>
                                                       : &q4k_tc_hc_down_v70_bf16_entry<false, 64>;
-        Q4_LAUNCH(kd, gr, dim3((unsigned) Q4_TC_NT), sm, s, a0, a1, b.x16, b.inv_cs, ldk);
+        Q4_LAUNCH(kd, gr, dim3((unsigned) Q4_TC_NT), sm, s, a0, a1, x16_p, ics_p, ldk);
     }
     Q4G_CHECK(Q4G(GetLastError)());
 #else
