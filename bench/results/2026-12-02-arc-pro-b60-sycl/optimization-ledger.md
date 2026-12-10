@@ -2178,3 +2178,105 @@ What is left:
 4. Nothing of this merge is left to the person. The performance steps wait for their word before any commit.
 
 The claims of this section are read back from the files by `a0/audit.py` (`a0/audit.txt`).
+
+## Two B60s on a prompt and in the decode: the ring in two buffers, the handing measured as a default and left opt-in, and the limit measured (2026-12-10)
+
+**Why.** The list above named what was left: the two-card prompt path, `MAYA_GLM_SPEC_ENQUEUE_PAR` the default once its agreement
+was shown, and the word on committing. On 2026-12-09 the person agreed to a plan that put both behind the merge ("sounds like a
+solid plan. Please do that."); the merge's commits and push are on that word. The performance steps had a word of their own on
+2026-12-10 ("great commit it then", said to a recommendation to commit the ring in two buffers and not the handing's default):
+entry 34 is committed, and entry 35 was built and measured as the default, taken out of the tree, and is not. The artifacts are in
+the goal's folder, `G019-two-cards-as-fast-as-one/a0` (below `a0/`); its record is `a0/README.md`, whose first section, "What was
+found", is the summary, and every bench row of the night is in one table, `a0/prestage-two-buffers/all-rows.md`, written from
+the bench's files by `rows-table.py`.
+
+**What was reached** (`maya.py --bench`, GLM-5.3-Flash Maya-XS, the handing on unless said, one healthy start a cell):
+
+| | decode, tokens/s | 2K | 8K |
+| --- | ---: | ---: | ---: |
+| as the set-up configures two cards today (24 / 21, no ring, the handing off) | 17.4 to 17.5 | 166 to 170 | 404 to 411 |
+| 14 layers on the x4 card first, `MAYA_GLM_PRESTAGE=32` | 17.1 | 267 | 521 |
+| 19 layers on the x4 card first, `MAYA_GLM_PRESTAGE=320` | 20.9 | 218 to 220 | 483 to 495 |
+| the one x8 card | 12.6 to 12.8 | 236 to 242 | 546 to 548 |
+
+The plan asked for 8K at 550 and 2K at 230 tokens/s. **2K passes (267) and 8K does not**: 527 is the highest 8K of the
+two-card rows in fifty-five starts, 521 in the row that also reads 267. At 2K two cards now read 10 to 13 percent faster than
+the one x8 card, at 8K 5 percent behind it. Against today's cut the 19 / 26 row is better on all three numbers (a fifth more
+decode, 28 to 33 percent more at 2K, 18 to 23 percent more at 8K); whether the set-up gives two cards that cut and that ring is
+the person's to decide - a change to the set-up's rule, not this section's.
+
+### 34. The prestage ring in two buffers (`MAYA_GLM_PRESTAGE_BUFS`) (2026-12-10)
+
+With one buffer a layer's prestage copies wait until the layer before has read it, so they hide behind that one layer's
+attention alone; with two, each of half the ring's slots, they wait for the layer before that and run beside a whole layer. At the
+ring of 320 on both sides, one engine, healthy starts a pair: the x4 card first at 19 / 26 - 2K 184 -> 218 to 220 tokens/s, 8K
+466 -> 483 to 495; the x8 card first at 27 / 18 - 2K 164 -> 190 to 193, 8K 435 -> 461 to 468; the decode unmoved. The known-answer
+patterns of GLM on the two B60s: the engine with two buffers gives the same answer text as the engine from before the change in
+15 of 15 (12 pass, the same three failing in both). Two at a ring of 256 slots or more, `1` as it was. Sources:
+`src/core/glm_prefill.cu` and its twin, one rule of the fixups pass and its test; the row in `docs/SETTINGS.md` and the
+changelog. Committed on 2026-12-10 on the person's word, in one commit of eight paths on `c58d6b5d` with its rule and test, its
+row, the changelog's bullet and the inventory's row: the commit that carries this section.
+
+### 35. The handing of entry 33 as the default: built, measured, taken back out (2026-12-10)
+
+The condition entry 33 named - its agreement on this tree's engine - was shown for GLM-5.3-Flash on the two B60s, on an engine
+built with the handing on when the variable is out of its environment (`c86a85634e4b`, the build exit 0 in 1891 s; the Intel build's
+source pass clean over the tree): 15 of 15 answer texts identical with the setting at `0` and with that engine's default, 13 passed
+either way, none lost. By the bench, every healthy start: 16.6 to 18.3 -> 20.2 to 20.9 tokens/s at 24 / 21, 17.7 to 17.9 -> 19.3 to
+20.3 with the x8 card first at 27, and 20.5 -> 20.9 at 19 / 26 - nothing to speak of, since the cut that decodes best does not need
+it.
+
+**The default is not in the tree.** Its switch is Maya's engine's, in `src/core/glm_fast_path.cu` under no conditional of the
+preprocessor, so a default there would have been the CUDA and HIP builds' too, and it was never run on either; at 19 / 26 with the
+ring of 320 it is worth 0.4 tokens/s (20.5 against 20.9, inside what two starts of one arrangement differ); and `docs/INTEL_ARC.md`
+still says "off by default". On the person's word the default was taken back out on 2026-12-10: the source, its twin and
+`sycl/tests/enqueue_par.py` are `c58d6b5d`'s again, and the row in `docs/SETTINGS.md` and the changelog's bullet say off by
+default. Entry 33's "kept as opt-in" stands. What was built is kept as the diffs of that moment
+(`a0/commit-the-two-buffers/fastpath.diff` and `docs.diff`). Where a default of the port's own is wanted in the shared source, the
+way is a rule in the twin, as `RING_DEPTH` makes the staging ring 24 groups (`sycl/tools/fixups.d/src/core/glm_prefill.dp.py`).
+
+**The limit, measured.** A prompt's two parts run one after the other, and the fast card's layers cost it the same however few it
+holds: 312 to 329 ms at 8K with 27 to 43 of them on the x8 card as the first part, 325 to 333 on the one card. Every layer moved to
+the x4 card is time added: the best sums of the two parts are 14.82 to 14.91 s (the x8 card first with 35 to 39 layers) against
+the one card's 14.62 to 14.70. The engine's own way of overlapping the cards, the chunk pipeline, loses more (331 and 275 against
+404 tokens/s at 8K). By the bench's clock a two-card row carries 0.55 to 0.89 s outside the parts in 41 of its 42 healthy rows (the median 0.73;
+one 1.09), the one card 0.30 to 0.32. What
+a layer is (the engine's per-layer trace of a 16,742-token prompt, `a0/trace/`, recomputed by `trace-table.py`): in the 19 / 26
+arrangement's parts 57 percent attention and router and 40 percent MoE, on the one card 65 and 30; the attention is the same on
+both cards (in the second chunk a DSA layer takes 555 to 582 ms before its routing is known, a KDA layer 107 to 116). The x4 card's extra is its link: with
+14 layers its pool holds every expert and its layers cost 289 ms; with 17 to 24 it stages through a link that drops packets, at
+358 to 536 ms a layer. The x8 card's layer ends when its staging lane's last copy lands, 132 to 141 ms after the routing. No lever
+in the ring beyond 320 (its buffers are borrowed out of the expert pool while the prompt runs), the mixer's sub-batch set by hand, a
+loan set by hand, or the chunk pipeline.
+
+**The decode's round, measured** (the engine's own profile, `MAYA_GLM_PROF=16`, `a0/decode/profiles.json`). In the 19 / 26
+arrangement 62.58 of 63.88 ms a position are the two cards' stream time one after the other; 23.78 of it are waits for experts
+outside VRAM (15.53 for the CPU lane, 8.25 for fetches). A layer costs 1.43 ms on the x4 card's 19 layers and 1.37 on the x8
+card's 26 - and 1.37 on the one card's 45 - so the split lifts the host's bound (107.29 ms a position on one card for 61.73 of
+stream time) and shortens nothing. 45 tokens/s is a round of 22 ms with 38 ms of kernels in it: out of reach for this decode on
+these cards.
+
+**The machine.** The x4 card sits behind a root port whose counters read 2,210,900 bad TLPs at 05:00 UTC since boot (the x8
+card's: one); two starts of the night were halved while counting the same work, and such a row is repeated before anything is
+read from it. The x4 card drives the display; both cards ran at 2400 MHz.
+
+**What is in the tree, and what is left.**
+
+1. Committed on 2026-12-10 on the person's word: the ring in two buffers (entry 34), one commit of eight paths on `c58d6b5d` -
+   its source and twin, the rule of the fixups pass and its test, its row in `docs/SETTINGS.md`, the changelog's bullet, the
+   inventory's row and this section. Not committed, and out of the tree: the handing as the default (entry 35). The commit is not
+   pushed: the word was "commit".
+2. The push of the merge is done (2026-12-10 08:30:57 UTC, by `git push` over ssh to the fork, a fast-forward of
+   `sycl-arc-pro-b60` from `ea5ac5fb` to `c58d6b5d`): #1519 reads `MERGEABLE` at that head and its description names
+   v1.2.9; on `mw00/project-maya` two workflows started by the request wait at `action_required`, for a maintainer's
+   approval. The night before, the move was refused to the API's credential - the `gh` login's token, which has no
+   `workflow` scope; git over https on this machine uses that token too, the ssh key none.
+3. The set-up's cut and ring for two cards on this machine: the person's call (above).
+4. What could beat one card on a prompt, by the measurements: the DSA attention (555 to 582 ms a DSA layer, the largest single
+   item, the same on both cards); a ring size a card; and expert-parallel layers - both cards computing one layer's experts
+   together - since a layer split adds time for every layer it moves.
+5. Not this section's, seen while it ran: `glm slots: setting the conversation aside failed (cannot write .../slots/...bin.tmp)`
+   is printed by every bench start; the x4 card's link errors are the kernel's, not the engine's; the streaming decode path's
+   lost card is still without a cause.
+
+The claims of this section are read back from the files by `a0/audit.py` (`a0/audit.txt`).

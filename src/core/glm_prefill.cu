@@ -1014,14 +1014,14 @@ struct Glm5Model::PrefillState {
     // slots that every layer reuses (one slot serves each layer: worth ~a slot per layer of the pool it is borrowed
     // from, for the cost of one).  The plan computes the ones its routing hit from there and splits the rest between
     // the CPU and PCIe as before; copies still in flight at the plan count against the PCIe side.
-    int NP = 0;                           // slots (of the largest MoE layer stride)
+    int NP = 0, pre_buf = 0;              // slots (of the largest MoE layer stride) | the buffer the latest prestage filled
     size_t pbuf_bytes = 0;
-    uint8_t* pbuf = nullptr;              // carved for chunks of kPreMinT tokens and more
+    uint8_t* pbuf = nullptr;              // carved for chunks of kPreMinT tokens and more; NP / nbuf slots a buffer (a layer deep or two)
     int pre_layer = -1;                   // the layer whose experts pbuf holds (or is receiving)
     std::vector<int> pre_e;               // ... in slot order
-    static constexpr int kPreEv = 8;      // an event every kPreEv copies: how far they are at the plan
+    static constexpr int kPreEv = 8, kPreBufSlots = 128;   // an event every kPreEv copies: how far they are at the plan; a buffer's least slots
     std::vector<cudaEvent_t> ev_pdone;
-    cudaEvent_t ev_pready = nullptr, ev_pfree = nullptr, ev_pstart = nullptr;
+    cudaEvent_t ev_pready[2] = {}, ev_pfree[2] = {}, ev_pstart = nullptr;   // a buffer's copies landed, its reader done
     // MAYA_GLM_PRESTAGE_ADAPT=1 (experimental): how many a layer prestages, in experts per chunk token by mixer
     // (KDA, DSA), learned from its lanes - the copy stream idle before the plan: more; the CPU done before copies the
     // plan could not move to it: fewer (0: unset).  Off: every layer fills the buffer
@@ -1689,9 +1689,9 @@ bool Glm5Model::prefill_setup(std::string& err) {
     if (S->NP > 0) {
         S->ev_pdone.assign((size_t) (S->NP + PrefillState::kPreEv - 1) / PrefillState::kPreEv, nullptr);
         for (auto& e : S->ev_pdone) create_event(e, cudaEventDisableTiming);
-        create_event(S->ev_pready, 0);   // (timed, flags 0: the controller reads when the copies landed)
+        for (cudaEvent_t& e : S->ev_pready) create_event(e, 0);   // (timed: the controller reads when the copies landed)
         create_event(S->ev_pstart, 0);
-        create_event(S->ev_pfree, cudaEventDisableTiming);
+        for (cudaEvent_t& e : S->ev_pfree) create_event(e, cudaEventDisableTiming);
     }
     if (!events_ok) {
         cudaGetLastError();
@@ -1940,7 +1940,7 @@ bool Glm5Model::prefill_lend(std::string& err) {
     // the borrowed memory holds expert bytes: what the prompt path reads before writing is set up again
     mmq::iota(S->iota, (int64_t) S->T_bound * g_.n_exp_used + mmq::IDS_PAD, F->cs);
     for (int b = 0; b < PrefillState::NG; ++b) cudaEventRecord(S->ev_free[b], F->cs);
-    if (S->ev_pfree) cudaEventRecord(S->ev_pfree, F->cs);
+    for (cudaEvent_t e : S->ev_pfree) if (e) cudaEventRecord(e, F->cs);
     S->pre_layer = -1;
     if (!glmfast::cuda_ok(cudaStreamSynchronize(F->cs), "glm prefill lend", err)) return false;
     S->lent = true;
@@ -2243,9 +2243,9 @@ void Glm5Model::prefill_destroy() {
     if (S->ev_c1) cudaEventDestroy(S->ev_c1);
     for (auto e : S->ev_pdone)
         if (e) cudaEventDestroy(e);
-    if (S->ev_pready) cudaEventDestroy(S->ev_pready);
+    for (cudaEvent_t e : S->ev_pready) if (e) cudaEventDestroy(e);
     if (S->ev_pstart) cudaEventDestroy(S->ev_pstart);
-    if (S->ev_pfree) cudaEventDestroy(S->ev_pfree);
+    for (cudaEvent_t e : S->ev_pfree) if (e) cudaEventDestroy(e);
     if (S->xs) cudaStreamDestroy(S->xs);
     if (S->kv_ss) {
         cudaStreamSynchronize(S->kv_ss);
@@ -2759,7 +2759,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
     int pred_layer = -1, pred0 = 0;   // the predicted segment: its layer, first index and experts (ascending)
     std::vector<int> pred_e;
     // ---- PRESTAGING: layer il's predicted experts -> pbuf on the copy stream, behind what it carries (the layer
-    //      before's staged groups) and once the layer before has read pbuf (ev_pfree)
+    //      before's staged groups) and once the buffer it takes has been read (that buffer's ev_pfree)
     const auto next_moe = [&](int il) {
         while (il < l1_ && !F->L[(size_t) il].moe) ++il;
         return il;
@@ -2851,6 +2851,21 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         return pf_cpu && F->cpu_pool && F->cpu_c_ms > 0.0 && F->cpu_p_ms > pf_cpu_gate * F->cpu_c_ms &&
                (size_t) il < F->cpu_fmt.size() && F->cpu_fmt[(size_t) il].n_ff > 0;
     };
+    // the prestage buffer's layers deep (nbuf): its NP slots in as many buffers of equal size, each with its own
+    // landed and read events, and every prestage fills the next.  One: a layer's copies wait for the layer before to
+    // have read the buffer, so they run beside this layer's attention alone, and where they take longer than that the
+    // layer shows the difference.  Two: they wait for the layer before that, and run beside a whole layer's kernels
+    // and the attention after it.  MAYA_GLM_PRESTAGE_BUFS=1: as it was; two only while the ring holds two buffers of
+    // kPreBufSlots slots.  Measured on the SYCL port (two Arc Pro B60s, GLM-5.3-Flash, MAYA_GLM_PRESTAGE=320, one
+    // healthy start a side): a 2K prompt 184 -> 218 to 220 tokens/s with 19 layers on the first card and 164 -> 190 to
+    // 193 with 18 on the second, an 8K prompt 466 -> 483 to 495 and 435 -> 461 to 468, the decode the same.
+    static const int prestage_bufs = [] {
+        const char* v = getenv("MAYA_GLM_PRESTAGE_BUFS");
+        return v ? std::min(2, std::max(1, std::atoi(v))) : 2;
+    }();
+    const auto nbuf = [&] {
+        return std::max(1, std::min(prestage_bufs, S->NP / PrefillState::kPreBufSlots));
+    };
     // (an integrated helper computes every expert the tier holds, in place: a read-ahead has nothing to stage.  A
     // discrete one in "helper" leaves the tier's experts to this GPU, and they keep theirs)
     const auto prestage = [&](int il) {
@@ -2894,8 +2909,10 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         }
         // the layer's count: the buffer's, or (MAYA_GLM_PRESTAGE_ADAPT=1) what its mixer's window took before
         static const bool adapt = getenv("MAYA_GLM_PRESTAGE_ADAPT") != nullptr && std::atoi(getenv("MAYA_GLM_PRESTAGE_ADAPT")) != 0;
-        const int cap = std::min(S->NP, (int) std::min<size_t>((size_t) glmd::mmq_slots_fit(S->pbuf_bytes, P.stride),   // glm-dsa B15.2
-                                                                S->ev_pdone.size() * PrefillState::kPreEv));
+        const int nb = nbuf();
+        const size_t pbuf_bytes = S->pbuf_bytes / (size_t) nb;   // (a buffer's)
+        const int cap = std::min(S->NP / nb, (int) std::min<size_t>((size_t) glmd::mmq_slots_fit(pbuf_bytes, P.stride),   // glm-dsa B15.2
+                                                                    S->ev_pdone.size() * PrefillState::kPreEv));
         const double rate = S->pre_rate[Ly.recr ? 0 : 1];
         int want = !adapt || rate <= 0.0 ? cap : std::max(std::min(cap, 16), std::min(cap, (int) std::lround(rate * T)));
         // glm-dsa L1-2: a split's part prestages in proportion to the chunk - the buffer is sized for its largest chunk,
@@ -2919,22 +2936,27 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         if (n == 0) return;
         std::partial_sort(cand.begin(), cand.begin() + n, cand.end(),
                           [](const Cand& a, const Cand& b) { return a.pred > b.pred; });
-        cudaStreamWaitEvent(F->copy, S->ev_pfree, 0);
+        // the next buffer: the one the layer before that read, its reader having recorded its ev_pfree (with one buffer,
+        // the layer before's)
+        const int b = nb > 1 ? 1 - S->pre_buf : 0;
+        uint8_t* const pbuf = S->pbuf + (size_t) b * pbuf_bytes;
+        cudaStreamWaitEvent(F->copy, S->ev_pfree[b], 0);
         cudaEventRecord(S->ev_pstart, F->copy);
         for (int j = 0; j < n; ++j) {
-            cudaMemcpyAsync(S->pbuf + (size_t) j * P.stride, RC.slot((size_t) cand[(size_t) j].rs), Ly.blob,
+            cudaMemcpyAsync(pbuf + (size_t) j * P.stride, RC.slot((size_t) cand[(size_t) j].rs), Ly.blob,
                             cudaMemcpyHostToDevice, F->copy);
             if ((j + 1) % PrefillState::kPreEv == 0 || j + 1 == n)
                 cudaEventRecord(S->ev_pdone[(size_t) j / PrefillState::kPreEv], F->copy);
             S->pre_e.push_back(cand[(size_t) j].e);
         }
-        glmd::mmq_zero_gaps(S->pbuf, n, P.stride, Ly.blob, S->pbuf_bytes, F->copy);   // glm-dsa B15.2
-        cudaEventRecord(S->ev_pready, F->copy);
+        glmd::mmq_zero_gaps(pbuf, n, P.stride, Ly.blob, pbuf_bytes, F->copy);   // glm-dsa B15.2
+        cudaEventRecord(S->ev_pready[b], F->copy);
         if (S->trace) {
             cudaEventRecord(S->tr[(size_t) il].pre, F->copy);
             S->tr[(size_t) il].pre_n = n;
         }
         S->pre_layer = il;
+        S->pre_buf = b;
         S->pre_issued += (uint64_t) n;
     };
 
@@ -3648,7 +3670,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         const int light_rows = lt_ok(Ly.gu_type) && lt_ok(Ly.d_type) && (light_layer < 0 || il == light_layer) ? light_env : 0;
         int n_light = 0, rows_mmq = 0;
         int b_pre = -1, rows_pre = 0, max_pre = 0;   // the prestaged set: its bounds, rows and largest expert
-        const int pre_n = S->pre_layer == il ? (int) S->pre_e.size() : 0;
+        const int pre_n = S->pre_layer == il ? (int) S->pre_e.size() : 0, pre_b = S->pre_buf;   // (and its buffer)
         if (S->stages) S->ct_pre += (uint64_t) pre_n;
         int* h_light = S->h_bounds + kLightOff;
         {
@@ -4548,12 +4570,14 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         }
         S->mark("moe_resident", s);
         if (S->pre_layer == il) {
+            const int pb = S->pre_buf;
             if (rows_pre > 0) {
-                cudaStreamWaitEvent(s, S->ev_pready, 0);
-                run_any(S->pbuf, (int) S->pre_e.size(), P.stride, M.bounds + b_pre, S->h_bounds + b_pre, rows_res);
+                cudaStreamWaitEvent(s, S->ev_pready[pb], 0);
+                run_any(S->pbuf + (size_t) pb * (S->pbuf_bytes / (size_t) nbuf()), (int) S->pre_e.size(), P.stride,
+                        M.bounds + b_pre, S->h_bounds + b_pre, rows_res);
                 S->pre_rows += (uint64_t) rows_pre;
             }
-            cudaEventRecord(S->ev_pfree, s);   // (the next layer's prestage overwrites pbuf after this)
+            cudaEventRecord(S->ev_pfree[pb], s);   // (the prestage that takes this buffer again overwrites it after this)
             S->pre_layer = -1;
             S->mark("moe_prestaged", s);
         }
@@ -4657,9 +4681,10 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             t.crows = cpu_nrows;
             t.dl = t.dcpu = 0.0;
         }
-        // the next MoE layer's prestage: its copies run once this layer's are done - during the next mixer.  With
-        // CPU experts it is queued after their outputs' upload, on the same stream: an upload on a stream of its own
-        // waited out the whole prestage (one copy engine a direction), and the combine with it
+        // the next MoE layer's prestage: its copies run once the buffer they take has been read (one buffer: once
+        // this layer's are done, during the next mixer; two: beside this layer's kernels already).  With CPU experts
+        // it is queued after their outputs' upload, on the same stream: an upload on a stream of its own waited out the
+        // whole prestage (one copy engine a direction), and the combine with it
         if (cpu_nrows == 0) prestage(next_moe(il + 1));
         if (cpu_nrows > 0) {
             namespace kc = maya::kernels::cpu;
@@ -4852,9 +4877,9 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 const double dl = std::chrono::duration<double, std::milli>(tend - tp).count();
                 cudaEventSynchronize(S->ev_c1);
                 float landed = 0.0f, pc = 0.0f, pt = 0.0f;
-                if (cudaEventElapsedTime(&landed, S->ev_c0, S->ev_pready) == cudaSuccess &&
+                if (cudaEventElapsedTime(&landed, S->ev_c0, S->ev_pready[pre_b]) == cudaSuccess &&
                     cudaEventElapsedTime(&pc, S->ev_c0, S->ev_c1) == cudaSuccess &&
-                    cudaEventElapsedTime(&pt, S->ev_pstart, S->ev_pready) == cudaSuccess) {
+                    cudaEventElapsedTime(&pt, S->ev_pstart, S->ev_pready[pre_b]) == cudaSuccess) {
                     const double cm = pt / pre_n;   // (the copies ran back to back from ev_pstart)
                     if (S->stages) S->ct_pre_ms += (double) pt;
                     if (cm > 0.2 && cm < 20.0) S->copy_ms = S->copy_ms > 0.0 ? 0.8 * S->copy_ms + 0.2 * cm : cm;

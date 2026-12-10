@@ -59,44 +59,47 @@ BLAS_DEFAULT = (
     "            return port_rows;\n")
 
 COPY_LANE = (
-    # The anchor is the tool's own text for the wait, `cudaStreamWaitEvent(F->copy, S->ev_pfree, 0)` in glm_prefill.cu:
+    # The anchor is the tool's own text for the wait, `cudaStreamWaitEvent(F->copy, S->ev_pfree[b], 0)` in glm_prefill.cu:
     # a unit rule runs first, on the raw output (fixups.py, 1), and the port's wait is pass 28's, written after it.
     # Anchored on the finished form (2026-12-04), the rule matched the committed twin and no clean run: stale at the
-    # regeneration of 2026-12-05.
+    # regeneration of 2026-12-05.  The prestage's buffer is two layers deep since 2026-12-10 (maya's nbuf there), so
+    # the lane waits for the one buffer, its copies land in it and its mark is that buffer's landed event.  The tool
+    # writes five of these pairs with other line breaks in a run of one unit and in a full one (COPY_LANE_WRAPPED in
+    # apply): those are matched a token at a time.
     (
-        "        (F->copy)->ext_oneapi_submit_barrier({*S->ev_pfree});\n"
+        "        (F->copy)->ext_oneapi_submit_barrier({*S->ev_pfree[b]});\n"
         "        dpct::sync_barrier(S->ev_pstart, F->copy);\n"
         "#pragma unroll\n"
         "        for (int j = 0; j < n; ++j) {\n",
         "        maya::gpuport::CopyLane* const clane = F->copy_lane();   // the card's copy engine, beside the kernels (maya/sycl_copy_lane.hpp)\n"
         "        if (clane) {   // the lane waits for the buffer itself; the copy stream stays out of the prestaging (maya/sycl_copy_lane.hpp)\n"
-        "            clane->wait_for(*S->ev_pfree);\n"
+        "            clane->wait_for(*S->ev_pfree[b]);\n"
         "        } else {\n"
-        "            maya::gpuport::stream_wait_event(F->copy, S->ev_pfree);\n"
+        "            maya::gpuport::stream_wait_event(F->copy, S->ev_pfree[b]);\n"
         "            dpct::sync_barrier(S->ev_pstart, F->copy);\n"
         "        }\n"
         "#pragma unroll\n"
         "        for (int j = 0; j < n; ++j) {\n"
     ),
     (
-        "            F->copy->memcpy(S->pbuf + (size_t)j * P.stride,\n"
+        "            F->copy->memcpy(pbuf + (size_t)j * P.stride,\n"
         "                            RC.slot((size_t)cand[(size_t)j].rs), Ly.blob);\n"
         "            if ((j + 1) % PrefillState::kPreEv == 0 || j + 1 == n)\n"
         "                dpct::sync_barrier(\n"
         "                    S->ev_pdone[(size_t)j / PrefillState::kPreEv], F->copy);\n"
         "            S->pre_e.push_back(cand[(size_t) j].e);\n"
         "        }\n"
-        "        glmd::mmq_zero_gaps(S->pbuf, n, P.stride, Ly.blob, S->pbuf_bytes, F->copy);   // glm-dsa B15.2\n"
-        "        dpct::sync_barrier(S->ev_pready, F->copy);\n"
+        "        glmd::mmq_zero_gaps(pbuf, n, P.stride, Ly.blob, pbuf_bytes, F->copy);   // glm-dsa B15.2\n"
+        "        dpct::sync_barrier(S->ev_pready[b], F->copy);\n"
         "        if (S->trace) {\n"
         "            dpct::sync_barrier(S->tr[(size_t)il].pre, F->copy);\n"
         "            S->tr[(size_t) il].pre_n = n;\n"
         "        }\n",
         "            if (clane)\n"
-        "                clane->copy(S->pbuf + (size_t)j * P.stride,\n"
+        "                clane->copy(pbuf + (size_t)j * P.stride,\n"
         "                            RC.slot((size_t)cand[(size_t)j].rs), Ly.blob);\n"
         "            else\n"
-        "                F->copy->memcpy(S->pbuf + (size_t)j * P.stride,\n"
+        "                F->copy->memcpy(pbuf + (size_t)j * P.stride,\n"
         "                                RC.slot((size_t)cand[(size_t)j].rs), Ly.blob);\n"
         "            if ((j + 1) % PrefillState::kPreEv == 0 || j + 1 == n) {\n"
         "                if (clane)   // the plan's poll asks a mark's state as it asked an event's\n"
@@ -108,10 +111,10 @@ COPY_LANE = (
         "            S->pre_e.push_back(cand[(size_t) j].e);\n"
         "        }\n"
         "        if (clane) {   // the compute stream waits for this mark where it runs the prestaged batches (sycl_copy_lane.hpp)\n"
-        "            *S->ev_pready = clane->mark();\n"
+        "            *S->ev_pready[b] = clane->mark();\n"
         "        } else {\n"
-        "            glmd::mmq_zero_gaps(S->pbuf, n, P.stride, Ly.blob, S->pbuf_bytes, F->copy);   // glm-dsa B15.2\n"
-        "            dpct::sync_barrier(S->ev_pready, F->copy);\n"
+        "            glmd::mmq_zero_gaps(pbuf, n, P.stride, Ly.blob, pbuf_bytes, F->copy);   // glm-dsa B15.2\n"
+        "            dpct::sync_barrier(S->ev_pready[b], F->copy);\n"
         "            if (S->trace) dpct::sync_barrier(S->tr[(size_t)il].pre, F->copy);\n"
         "        }\n"
         "        if (S->trace) S->tr[(size_t) il].pre_n = n;\n"
@@ -165,26 +168,29 @@ COPY_LANE = (
     ),
     (
         "            if (rows_pre > 0) {\n"
-        "                s->ext_oneapi_submit_barrier({*S->ev_pready});\n"
-        "                run_any(S->pbuf, (int) S->pre_e.size(), P.stride, M.bounds + b_pre, S->h_bounds + b_pre, rows_res);\n",
+        "                s->ext_oneapi_submit_barrier({*S->ev_pready[pb]});\n"
+        "                run_any(S->pbuf + (size_t) pb * (S->pbuf_bytes / (size_t) nbuf()), (int) S->pre_e.size(), P.stride,\n"
+        "                        M.bounds + b_pre, S->h_bounds + b_pre, rows_res);\n",
         "            if (rows_pre > 0) {\n"
-        "                maya::gpuport::stream_wait_event(s, S->ev_pready);   // with the copy lane: its mark, the compute stream's own wait\n"
+        "                maya::gpuport::stream_wait_event(s, S->ev_pready[pb]);   // with the copy lane: its mark, the compute stream's own wait\n"
         "                if (F->lane) {   // the product's gaps are zeroed here then, behind that wait\n"
-        "                    glmd::mmq_zero_gaps(S->pbuf, (int) S->pre_e.size(), P.stride, Ly.blob, S->pbuf_bytes, s);   // glm-dsa B15.2\n"
+        "                    glmd::mmq_zero_gaps(S->pbuf + (size_t) pb * (S->pbuf_bytes / (size_t) nbuf()), (int) S->pre_e.size(), P.stride, Ly.blob, S->pbuf_bytes / (size_t) nbuf(), s);   // glm-dsa B15.2\n"
         "                    if (S->trace) dpct::sync_barrier(S->tr[(size_t) il].pre, s);\n"
         "                }\n"
-        "                run_any(S->pbuf, (int) S->pre_e.size(), P.stride, M.bounds + b_pre, S->h_bounds + b_pre, rows_res);\n"
+        "                run_any(S->pbuf + (size_t) pb * (S->pbuf_bytes / (size_t) nbuf()), (int) S->pre_e.size(), P.stride,\n"
+        "                        M.bounds + b_pre, S->h_bounds + b_pre, rows_res);\n"
     ),
     (
         "                float landed = 0.0f, pc = 0.0f, pt = 0.0f;\n"
-        "                if (DPCT_CHECK_ERROR(\n"
-        "                        landed =\n"
-        "                            (S->ev_pready->get_profiling_info<\n"
-        "                                 sycl::info::event_profiling::command_end>() -\n"
-        "                             S->ev_c0->get_profiling_info<\n"
-        "                                 sycl::info::event_profiling::\n"
-        "                                     command_start>()) /\n"
-        "                            1000000.0f) == 0 &&\n"
+        "                if (DPCT_CHECK_ERROR(landed =\n"
+        "                                         (S->ev_pready[pre_b]\n"
+        "                                              ->get_profiling_info<\n"
+        "                                                  sycl::info::event_profiling::\n"
+        "                                                      command_end>() -\n"
+        "                                          S->ev_c0->get_profiling_info<\n"
+        "                                              sycl::info::event_profiling::\n"
+        "                                                  command_start>()) /\n"
+        "                                         1000000.0f) == 0 &&\n"
         "                    DPCT_CHECK_ERROR(\n"
         "                        pc = (S->ev_c1->get_profiling_info<\n"
         "                                  sycl::info::event_profiling::command_end>() -\n"
@@ -192,19 +198,20 @@ COPY_LANE = (
         "                                  sycl::info::event_profiling::\n"
         "                                      command_start>()) /\n"
         "                             1000000.0f) == 0 &&\n"
-        "                    DPCT_CHECK_ERROR(\n"
-        "                        pt = (S->ev_pready->get_profiling_info<\n"
-        "                                  sycl::info::event_profiling::command_end>() -\n"
-        "                              S->ev_pstart->get_profiling_info<\n"
-        "                                  sycl::info::event_profiling::\n"
-        "                                      command_start>()) /\n"
-        "                             1000000.0f) == 0) {\n",
+        "                    DPCT_CHECK_ERROR(pt = (S->ev_pready[pre_b]\n"
+        "                                               ->get_profiling_info<\n"
+        "                                                   sycl::info::event_profiling::\n"
+        "                                                       command_end>() -\n"
+        "                                           S->ev_pstart->get_profiling_info<\n"
+        "                                               sycl::info::event_profiling::\n"
+        "                                                   command_start>()) /\n"
+        "                                          1000000.0f) == 0) {\n",
         "                float landed = 0.0f, pc = 0.0f, pt = 0.0f;\n"
         "                // cudaEventElapsedTime does not wait; the profiling read does, until the event has completed. This reader\n"
         "                // runs behind the next layer's prestaging, so it stood there for those copies' whole span, then failed\n"
-        "                if (maya::gpuport::elapsed_ms(*S->ev_c0, *S->ev_pready, landed) &&\n"
+        "                if (maya::gpuport::elapsed_ms(*S->ev_c0, *S->ev_pready[pre_b], landed) &&\n"
         "                    maya::gpuport::elapsed_ms(*S->ev_c0, *S->ev_c1, pc) &&\n"
-        "                    maya::gpuport::elapsed_ms(*S->ev_pstart, *S->ev_pready, pt)) {\n"
+        "                    maya::gpuport::elapsed_ms(*S->ev_pstart, *S->ev_pready[pre_b], pt)) {\n"
     ),
     (
         "                        S->ms_disk += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - td).count();\n",
@@ -248,6 +255,8 @@ EXPERT_H16 = (
 # against 74. Measured on the x8 B60 (2026-12-05, two 8K prompts, the second, the attention kernel, the copy lane
 # and maya's BF16 route on): with three groups 15747 ms, with eight 15233, with 25 (the depth first tried) 14567;
 # a linear-attention layer 275, 262 and 240 ms.
+COPY_LANE_WRAPPED = frozenset((0, 1, 4, 7, 8))   # COPY_LANE's pairs the tool writes with other line breaks in a run of
+# one unit and in a full one: the prestage's wait and copies, the staged groups' copies, its reader, its timing
 RING_DEPTH = (
     "    static constexpr int NG = 3, GE = 4;\n",
     "    static constexpr int NG = 24, GE = 4;   // the port: a layer's staged experts in flight (fixups.d: RING_DEPTH)\n",
@@ -364,7 +373,9 @@ def apply(edit, sub, replaced, calls):
     # is over (a short kernel on another queue began 63.6 ms late, when a waiting queue passed the lane's mark). So a
     # staged group's copies go to the lane, and the copy stream waits for it right before the marks the group's kernels
     # wait for. The prestaging's copies go to the lane too, and the copy stream stays out of them: the compute stream
-    # waits for the lane's mark at the batches that read the prestaged experts, and zeroes their gaps there. The
+    # waits for the lane's mark at the batches that read the prestaged experts, and zeroes their gaps there.  The
+    # buffer is two layers deep (maya's nbuf, 2026-12-10): the lane waits for the one it is about to fill, and the
+    # mark it leaves is that buffer's landed event.
     # layer-end reader of the copies' time stood in a wait as the tool wrote it (get_profiling_info returns when the
     # event has; the streams have no profiling, so the read then failed): it reads events that have completed now
     # (maya::gpuport::elapsed_ms). A slot of a node-split class stays on the stream (glmtier::h2d_plain says which).
@@ -372,5 +383,25 @@ def apply(edit, sub, replaced, calls):
     # The chunk line's disk wait is the prompt thread's wait in a staged group for the disk reader's landings. Its field
     # was never fed: it read 0 ms while a prompt of 8K tokens stood 4.7 s in that wait (2026-12-04, the profile's own
     # line said 4679), and between two marks of the lane the wait is not to be told from the lane's own time.
-    for old, new in COPY_LANE:
-        edit(replaced(old, new))
+    def wrapped(old, new):   # (COPY_LANE_WRAPPED: the tool's line breaks differ between a run of one unit and a full one)
+        done, form = spread(new), spread(old)
+
+        def rule(s):
+            if done.search(s):
+                return s
+            m = form.search(s)
+            if not m:
+                raise SystemExit(f"fixups: neither what the tool writes of {new.strip().splitlines()[-1]} nor the "
+                                 "port's text is in the twin: the rule is stale")
+            a, b = m.start(), m.end()
+            while a < b and s[a].isspace():   # the block's first and last characters: the whitespace around them is its
+                a += 1
+            while b > a and s[b - 1].isspace():   # neighbours' and stays, a line at a time
+                b -= 1
+            nl = s.rfind("\n", m.start(), a)
+            a = nl + 1 if nl >= 0 else m.start()
+            b = s.index("\n", b) + 1
+            return s[:a] + new + s[b:]
+        return rule
+    for k, (old, new) in enumerate(COPY_LANE):
+        edit(wrapped(old, new) if k in COPY_LANE_WRAPPED else replaced(old, new))

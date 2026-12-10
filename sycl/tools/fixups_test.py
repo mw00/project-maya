@@ -2133,26 +2133,29 @@ class EngineHostCode(unittest.TestCase):
         # has the lane wait for the buffer and the compute stream wait for the lane's mark at the batches that read it;
         # the copy stream, made to wait for the lane after every few copies, stood in the next layer's way. The
         # layer-end reader of the copies' time reads only events that have completed (maya::gpuport::elapsed_ms): the
-        # tool's read of them waits for the event.
+        # tool's read of them waits for the event.  The prestage's buffer is two layers deep (maya's nbuf, 2026-12-10):
+        # the lane waits for the one buffer, its copies land in it, and its mark is that buffer's landed event.
         pairs = runpy.run_path(str(TOOLS / "fixups.d/src/core/glm_prefill.dp.py"))["COPY_LANE"]
         first, again, fixed = self.with_fragment(
             self.MIN_CHUNKS + self.BLAS_DEV + self.COPY_LANE + self.EXPERT_H16 + self.RING_DEPTH + self.WARM_GEMM + "".join(self.tool_batch(*p) for p in self.PRODUCTS)
             + self.bf16_calls(), "src/core/glm_prefill.dp.cpp")
         self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
         prestage = "".join(new for old, new in pairs[:2])
-        self.assertIn("clane->wait_for(*S->ev_pfree);", prestage)
+        self.assertIn("clane->wait_for(*S->ev_pfree[b]);", prestage)
         self.assertIn("*S->ev_pdone[(size_t) j / PrefillState::kPreEv] = clane->mark();", prestage)
-        self.assertIn("*S->ev_pready = clane->mark();", prestage)
+        self.assertIn("*S->ev_pready[b] = clane->mark();", prestage)
         self.assertNotIn("stream_wait_lane", prestage)
         self.assertIn(
-            "                maya::gpuport::stream_wait_event(s, S->ev_pready);", fixed)
+            "                maya::gpuport::stream_wait_event(s, S->ev_pready[pb]);", fixed)
         self.assertIn(
-            "glmd::mmq_zero_gaps(S->pbuf, (int) S->pre_e.size(), P.stride, Ly.blob, S->pbuf_bytes, s);", fixed)
+            "glmd::mmq_zero_gaps(S->pbuf + (size_t) pb * (S->pbuf_bytes / (size_t) nbuf()), (int) S->pre_e.size(), "
+            "P.stride, Ly.blob, S->pbuf_bytes / (size_t) nbuf(), s);", fixed)
         self.assertIn(
-            "if (maya::gpuport::elapsed_ms(*S->ev_c0, *S->ev_pready, landed) &&\n"
+            "if (maya::gpuport::elapsed_ms(*S->ev_c0, *S->ev_pready[pre_b], landed) &&\n"
             "                    maya::gpuport::elapsed_ms(*S->ev_c0, *S->ev_c1, pc) &&\n"
-            "                    maya::gpuport::elapsed_ms(*S->ev_pstart, *S->ev_pready, pt)) {", fixed)
+            "                    maya::gpuport::elapsed_ms(*S->ev_pstart, *S->ev_pready[pre_b], pt)) {", fixed)
         self.assertNotIn("ev_pready->get_profiling_info<", fixed)
+        self.assertNotRegex(fixed, r"S->ev_pready\[pre_b\]\s*->get_profiling_info")
         self.assertIn("S->ms_disk += waited_ms;\n"
                       "                        S->ct_disk_ms += waited_ms;", fixed)
         for kept, n in (("static const int port_rows = [] {\n", 1), ("return 128;\n", 1), ("return port_rows;\n", 1),

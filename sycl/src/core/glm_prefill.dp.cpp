@@ -96,8 +96,7 @@ __dpct_inline__ void dt_hash_kernel(const uint32_t *v, int64_t n,
         z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
         acc += z ^ (z >> 31);
     }
-    dpct::atomic_fetch_add<sycl::access::address_space::generic_space>(out,
-                                                                       acc);
+    dpct::atomic_fetch_add<sycl::access::address_space::generic_space>(out, acc);
 }
 static unsigned long long dt_hash(const float *d, int64_t n,
                                   dpct::queue_ptr s) {
@@ -1195,15 +1194,16 @@ struct Glm5Model::PrefillState {
     // slots that every layer reuses (one slot serves each layer: worth ~a slot per layer of the pool it is borrowed
     // from, for the cost of one).  The plan computes the ones its routing hit from there and splits the rest between
     // the CPU and PCIe as before; copies still in flight at the plan count against the PCIe side.
-    int NP = 0;                           // slots (of the largest MoE layer stride)
+    int NP = 0, pre_buf = 0;              // slots (of the largest MoE layer stride) | the buffer the latest prestage filled
     size_t pbuf_bytes = 0;
-    uint8_t* pbuf = nullptr;              // carved for chunks of kPreMinT tokens and more
+    uint8_t* pbuf = nullptr;              // carved for chunks of kPreMinT tokens and more; NP / nbuf slots a buffer (a layer deep or two)
     int pre_layer = -1;                   // the layer whose experts pbuf holds (or is receiving)
     std::vector<int> pre_e;               // ... in slot order
-    static constexpr int kPreEv = 8;      // an event every kPreEv copies: how far they are at the plan
+    static constexpr int kPreEv = 8, kPreBufSlots = 128;   // an event every kPreEv copies: how far they are at the plan; a buffer's least slots
     std::vector<dpct::event_ptr> ev_pdone;
-    dpct::event_ptr ev_pready = nullptr, ev_pfree = nullptr,
-                    ev_pstart = nullptr;
+    dpct::event_ptr ev_pready[2] = {}, ev_pfree[2] = {},
+                    ev_pstart =
+                        nullptr; // a buffer's copies landed, its reader done
     // MAYA_GLM_PRESTAGE_ADAPT=1 (experimental): how many a layer prestages, in experts per chunk token by mixer
     // (KDA, DSA), learned from its lanes - the copy stream idle before the plan: more; the CPU done before copies the
     // plan could not move to it: fewer (0: unset).  Off: every layer fills the buffer
@@ -1951,9 +1951,11 @@ bool Glm5Model::prefill_setup(std::string &err) try {
     if (S->NP > 0) {
         S->ev_pdone.assign((size_t) (S->NP + PrefillState::kPreEv - 1) / PrefillState::kPreEv, nullptr);
         for (auto& e : S->ev_pdone) create_event(e, 0);
-        create_event(S->ev_pready, 0);   // (timed, flags 0: the controller reads when the copies landed)
+        for (dpct::event_ptr &e : S->ev_pready) create_event(
+            e, 0); // (timed: the controller reads when the copies landed)
         create_event(S->ev_pstart, 0);
-        create_event(S->ev_pfree, 0);
+        for (dpct::event_ptr &e : S->ev_pfree)
+            create_event(e, 0);
     }
     if (!events_ok) {
         /* DPCT1026: The call to cudaGetLastError was removed because this functionality is redundant in SYCL. */
@@ -2217,7 +2219,7 @@ bool Glm5Model::prefill_lend(std::string &err) try {
     mmq::iota(S->iota, (int64_t) S->T_bound * g_.n_exp_used + mmq::IDS_PAD, F->cs);
     for (int b = 0; b < PrefillState::NG; ++b)
         dpct::sync_barrier(S->ev_free[b], F->cs);
-    if (S->ev_pfree) dpct::sync_barrier(S->ev_pfree, F->cs);
+    for (dpct::event_ptr e : S->ev_pfree) if (e) dpct::sync_barrier(e, F->cs);
     S->pre_layer = -1;
     if (!glmfast::cuda_ok(DPCT_CHECK_ERROR(F->cs->wait()), "glm prefill lend",
                           err)) return false;
@@ -2321,16 +2323,15 @@ bool Glm5Model::lend_tail(size_t limit, uint64_t &moved, uint64_t &dropped,
         const auto flush = [&]() {
             if (nu == 0 || !ok) return;
             /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-            ok =
-                glmfast::cuda_ok(
-                    DPCT_CHECK_ERROR(F->cs->memcpy(F->upd_key_d, F->upd_key_h,
-                                                   (size_t)nu * sizeof(int))),
-                    "glm lending keys", err) &&
-                /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-                glmfast::cuda_ok(DPCT_CHECK_ERROR(F->cs->memcpy(
-                                     F->upd_val_d, F->upd_val_h,
-                                     (size_t)nu * sizeof(unsigned long long))),
-                                 "glm lending values", err);
+            ok = glmfast::cuda_ok(
+                     DPCT_CHECK_ERROR(F->cs->memcpy(F->upd_key_d, F->upd_key_h,
+                                                    (size_t)nu * sizeof(int))),
+                     "glm lending keys", err) &&
+                 /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
+                 glmfast::cuda_ok(DPCT_CHECK_ERROR(F->cs->memcpy(
+                                      F->upd_val_d, F->upd_val_h,
+                                      (size_t)nu * sizeof(unsigned long long))),
+                                  "glm lending values", err);
             if (ok) {
                 gf::tab_update(F->tab, F->upd_key_d, F->upd_val_d, nu, F->cs);
                 /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
@@ -2562,9 +2563,9 @@ void Glm5Model::prefill_destroy() {
     if (S->ev_c1) dpct::destroy_event(S->ev_c1);
     for (auto e : S->ev_pdone)
         if (e) dpct::destroy_event(e);
-    if (S->ev_pready) dpct::destroy_event(S->ev_pready);
+    for (dpct::event_ptr e : S->ev_pready) if (e) dpct::destroy_event(e);
     if (S->ev_pstart) dpct::destroy_event(S->ev_pstart);
-    if (S->ev_pfree) dpct::destroy_event(S->ev_pfree);
+    for (dpct::event_ptr e : S->ev_pfree) if (e) dpct::destroy_event(e);
     if (S->xs) dpct::get_current_device().destroy_queue(S->xs);
     if (S->kv_ss) {
         S->kv_ss->wait();
@@ -3104,7 +3105,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
     int pred_layer = -1, pred0 = 0;   // the predicted segment: its layer, first index and experts (ascending)
     std::vector<int> pred_e;
     // ---- PRESTAGING: layer il's predicted experts -> pbuf on the copy stream, behind what it carries (the layer
-    //      before's staged groups) and once the layer before has read pbuf (ev_pfree)
+    //      before's staged groups) and once the buffer it takes has been read (that buffer's ev_pfree)
     const auto next_moe = [&](int il) {
         while (il < l1_ && !F->L[(size_t) il].moe) ++il;
         return il;
@@ -3197,6 +3198,21 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
         return pf_cpu && F->cpu_pool && F->cpu_c_ms > 0.0 && F->cpu_p_ms > pf_cpu_gate * F->cpu_c_ms &&
                (size_t) il < F->cpu_fmt.size() && F->cpu_fmt[(size_t) il].n_ff > 0;
     };
+    // the prestage buffer's layers deep (nbuf): its NP slots in as many buffers of equal size, each with its own
+    // landed and read events, and every prestage fills the next.  One: a layer's copies wait for the layer before to
+    // have read the buffer, so they run beside this layer's attention alone, and where they take longer than that the
+    // layer shows the difference.  Two: they wait for the layer before that, and run beside a whole layer's kernels
+    // and the attention after it.  MAYA_GLM_PRESTAGE_BUFS=1: as it was; two only while the ring holds two buffers of
+    // kPreBufSlots slots.  Measured on the SYCL port (two Arc Pro B60s, GLM-5.3-Flash, MAYA_GLM_PRESTAGE=320, one
+    // healthy start a side): a 2K prompt 184 -> 218 to 220 tokens/s with 19 layers on the first card and 164 -> 190 to
+    // 193 with 18 on the second, an 8K prompt 466 -> 483 to 495 and 435 -> 461 to 468, the decode the same.
+    static const int prestage_bufs = [] {
+        const char* v = getenv("MAYA_GLM_PRESTAGE_BUFS");
+        return v ? std::min(2, std::max(1, std::atoi(v))) : 2;
+    }();
+    const auto nbuf = [&] {
+        return std::max(1, std::min(prestage_bufs, S->NP / PrefillState::kPreBufSlots));
+    };
     // (an integrated helper computes every expert the tier holds, in place: a read-ahead has nothing to stage.  A
     // discrete one in "helper" leaves the tier's experts to this GPU, and they keep theirs)
     /* DPCT1110: The total declared local variable size in device function operator() exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
@@ -3242,8 +3258,10 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
         }
         // the layer's count: the buffer's, or (MAYA_GLM_PRESTAGE_ADAPT=1) what its mixer's window took before
         static const bool adapt = getenv("MAYA_GLM_PRESTAGE_ADAPT") != nullptr && std::atoi(getenv("MAYA_GLM_PRESTAGE_ADAPT")) != 0;
-        const int cap = std::min(S->NP, (int) std::min<size_t>((size_t) glmd::mmq_slots_fit(S->pbuf_bytes, P.stride),   // glm-dsa B15.2
-                                                                S->ev_pdone.size() * PrefillState::kPreEv));
+        const int nb = nbuf();
+        const size_t pbuf_bytes = S->pbuf_bytes / (size_t) nb;   // (a buffer's)
+        const int cap = std::min(S->NP / nb, (int) std::min<size_t>((size_t) glmd::mmq_slots_fit(pbuf_bytes, P.stride),   // glm-dsa B15.2
+                                                                    S->ev_pdone.size() * PrefillState::kPreEv));
         const double rate = S->pre_rate[Ly.recr ? 0 : 1];
         int want = !adapt || rate <= 0.0
                        ? cap
@@ -3270,21 +3288,25 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
         if (n == 0) return;
         std::partial_sort(cand.begin(), cand.begin() + n, cand.end(),
                           [](const Cand& a, const Cand& b) { return a.pred > b.pred; });
+        // the next buffer: the one the layer before that read, its reader having recorded its ev_pfree (with one buffer,
+        // the layer before's)
+        const int b = nb > 1 ? 1 - S->pre_buf : 0;
+        uint8_t* const pbuf = S->pbuf + (size_t) b * pbuf_bytes;
         maya::gpuport::CopyLane* const clane = F->copy_lane();   // the card's copy engine, beside the kernels (maya/sycl_copy_lane.hpp)
         if (clane) {   // the lane waits for the buffer itself; the copy stream stays out of the prestaging (maya/sycl_copy_lane.hpp)
-            clane->wait_for(*S->ev_pfree);
+            clane->wait_for(*S->ev_pfree[b]);
         } else {
-            maya::gpuport::stream_wait_event(F->copy, S->ev_pfree);
+            maya::gpuport::stream_wait_event(F->copy, S->ev_pfree[b]);
             dpct::sync_barrier(S->ev_pstart, F->copy);
         }
 #pragma unroll
         for (int j = 0; j < n; ++j) {
             /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
             if (clane)
-                clane->copy(S->pbuf + (size_t)j * P.stride,
+                clane->copy(pbuf + (size_t)j * P.stride,
                             RC.slot((size_t)cand[(size_t)j].rs), Ly.blob);
             else
-                F->copy->memcpy(S->pbuf + (size_t)j * P.stride,
+                F->copy->memcpy(pbuf + (size_t)j * P.stride,
                                 RC.slot((size_t)cand[(size_t)j].rs), Ly.blob);
             if ((j + 1) % PrefillState::kPreEv == 0 || j + 1 == n) {
                 if (clane)   // the plan's poll asks a mark's state as it asked an event's
@@ -3296,14 +3318,15 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
             S->pre_e.push_back(cand[(size_t) j].e);
         }
         if (clane) {   // the compute stream waits for this mark where it runs the prestaged batches (sycl_copy_lane.hpp)
-            *S->ev_pready = clane->mark();
+            *S->ev_pready[b] = clane->mark();
         } else {
-            glmd::mmq_zero_gaps(S->pbuf, n, P.stride, Ly.blob, S->pbuf_bytes, F->copy);   // glm-dsa B15.2
-            dpct::sync_barrier(S->ev_pready, F->copy);
+            glmd::mmq_zero_gaps(pbuf, n, P.stride, Ly.blob, pbuf_bytes, F->copy);   // glm-dsa B15.2
+            dpct::sync_barrier(S->ev_pready[b], F->copy);
             if (S->trace) dpct::sync_barrier(S->tr[(size_t)il].pre, F->copy);
         }
         if (S->trace) S->tr[(size_t) il].pre_n = n;
         S->pre_layer = il;
+        S->pre_buf = b;
         S->pre_issued += (uint64_t) n;
     };
 
@@ -3408,8 +3431,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
                                 sycl::info::event_profiling::command_start>()) /
                            1000000.0f) == 0;
         /* DPCT1093: The "C->dev_" device may be not the one intended for use. Adjust the selected device if needed. */
-        dpct::select_device(
-            C->dev_); // (the other lane's events are on its GPU)
+        dpct::select_device(C->dev_); // (the other lane's events are on its GPU)
         ok = ok &&
              DPCT_CHECK_ERROR(
                  tb = (C->pf_->cev_done[PrefillState::kCalcPieces - 1]
@@ -3534,8 +3556,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
         bool ok = true, live = false;
         std::string err;
         double ms = 0.0;
-        dpct::event_ptr ev =
-            nullptr; // the call's inputs copied down (on S->xs)
+        dpct::event_ptr ev = nullptr; // the call's inputs copied down (on S->xs)
         float* ffn = nullptr;
         int64_t n = 0;
         int nh = 0, nrows = 0, slot = 0;
@@ -3573,7 +3594,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
                 auto H_ffn_ct0 = H.ffn;
                 auto H_n_ct2 = H.n;
 
-                cgh.parallel_for<dpct_kernel_name<class add_f32_kernel_bf7f73>>(
+                cgh.parallel_for<dpct_kernel_name<class add_f32_kernel_a97aa3>>(
                     sycl::nd_range<3>(
                         sycl::range(1, 1,
                                     (unsigned)std::min<int64_t>(
@@ -3724,15 +3745,10 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
                         std::vector<float> a1(sn), a2(sn);
                         std::vector<sycl::half> o1(on), o2(on);
                         s->wait();
-                        dpct::get_in_order_queue().memcpy(a1.data(), Sl,
-                                                          sn * 4).wait();
-                        dpct::get_in_order_queue().memcpy(a2.data(), rs,
-                                                          sn * 4).wait();
-                        dpct::get_in_order_queue().memcpy(o1.data(), B.out16,
-                                                          on * 2).wait();
-                        dpct::get_in_order_queue()
-                            .memcpy(o2.data(), ro, on * 2)
-                            .wait();
+                        dpct::get_in_order_queue().memcpy(a1.data(), Sl, sn * 4).wait();
+                        dpct::get_in_order_queue().memcpy(a2.data(), rs, sn * 4).wait();
+                        dpct::get_in_order_queue().memcpy(o1.data(), B.out16, on * 2).wait();
+                        dpct::get_in_order_queue().memcpy(o2.data(), ro, on * 2).wait();
                         double ns = 0, ds = 0, no = 0, dd = 0;
                         for (size_t i = 0; i < sn; ++i) { const double d = a1[i] - a2[i]; ns += d * d; ds += (double) a2[i] * a2[i]; }
                         for (size_t i = 0; i < on; ++i) {
@@ -4138,7 +4154,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
         const int light_rows = lt_ok(Ly.gu_type) && lt_ok(Ly.d_type) && (light_layer < 0 || il == light_layer) ? light_env : 0;
         int n_light = 0, rows_mmq = 0;
         int b_pre = -1, rows_pre = 0, max_pre = 0;   // the prestaged set: its bounds, rows and largest expert
-        const int pre_n = S->pre_layer == il ? (int) S->pre_e.size() : 0;
+        const int pre_n = S->pre_layer == il ? (int) S->pre_e.size() : 0, pre_b = S->pre_buf;   // (and its buffer)
         if (S->stages) S->ct_pre += (uint64_t) pre_n;
         int* h_light = S->h_bounds + kLightOff;
         {
@@ -4224,8 +4240,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
             auto& lc = S->last_cnt[(size_t) il];
             lc.resize((size_t) NE);
 #pragma unroll
-            for (int e = 0; e < NE; ++e)
-                lc[(size_t)e] = std::abs(S->h_counts[e]);
+            for (int e = 0; e < NE; ++e) lc[(size_t)e] = std::abs(S->h_counts[e]);
         }
         // RAM-tier experts first (DMA), disk ones last (their reads overlap the earlier groups)
         std::stable_partition(staged.begin(), staged.end(), [](const Staged& x) { return x.ram != nullptr; });
@@ -4536,8 +4551,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
                 const int j = ncx - 1 - (job >> 1), m = job & 1, r0 = r_of[(size_t) j];
                 const kc::Exl3Part p = part(j, m);
 #pragma unroll
-                for (int r = r0; r < r0 + S->h_counts[cpu_set[(size_t)j].e];
-                     ++r)
+                for (int r = r0; r < r0 + S->h_counts[cpu_set[(size_t)j].e]; ++r)
                     xsum(r)[m] = kc::exl3_cpu_prepare(p, S->x_h + (size_t) S->rt_h[r] * E, xh(r, m));
             });
             // expert j's rows through the kNB bands from b0 of matrix m (k = the matrix's inputs; out(r): the row's
@@ -5104,18 +5118,20 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
         }
         S->mark("moe_resident", s);
         if (S->pre_layer == il) {
+            const int pb = S->pre_buf;
             if (rows_pre > 0) {
-                maya::gpuport::stream_wait_event(s, S->ev_pready);   // with the copy lane: its mark, the compute stream's own wait
+                maya::gpuport::stream_wait_event(s, S->ev_pready[pb]);   // with the copy lane: its mark, the compute stream's own wait
                 if (F->lane) {   // the product's gaps are zeroed here then, behind that wait
-                    glmd::mmq_zero_gaps(S->pbuf, (int) S->pre_e.size(), P.stride, Ly.blob, S->pbuf_bytes, s);   // glm-dsa B15.2
+                    glmd::mmq_zero_gaps(S->pbuf + (size_t) pb * (S->pbuf_bytes / (size_t) nbuf()), (int) S->pre_e.size(), P.stride, Ly.blob, S->pbuf_bytes / (size_t) nbuf(), s);   // glm-dsa B15.2
                     if (S->trace) dpct::sync_barrier(S->tr[(size_t) il].pre, s);
                 }
-                run_any(S->pbuf, (int) S->pre_e.size(), P.stride, M.bounds + b_pre, S->h_bounds + b_pre, rows_res);
+                run_any(S->pbuf + (size_t) pb * (S->pbuf_bytes / (size_t) nbuf()), (int) S->pre_e.size(), P.stride,
+                        M.bounds + b_pre, S->h_bounds + b_pre, rows_res);
                 S->pre_rows += (uint64_t) rows_pre;
             }
-            dpct::sync_barrier(
-                S->ev_pfree,
-                s); // (the next layer's prestage overwrites pbuf after this)
+            dpct::sync_barrier(S->ev_pfree[pb],
+                               s); // (the prestage that takes this buffer again
+                                   // overwrites it after this)
             S->pre_layer = -1;
             S->mark("moe_prestaged", s);
         }
@@ -5239,9 +5255,10 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
             t.crows = cpu_nrows;
             t.dl = t.dcpu = 0.0;
         }
-        // the next MoE layer's prestage: its copies run once this layer's are done - during the next mixer.  With
-        // CPU experts it is queued after their outputs' upload, on the same stream: an upload on a stream of its own
-        // waited out the whole prestage (one copy engine a direction), and the combine with it
+        // the next MoE layer's prestage: its copies run once the buffer they take has been read (one buffer: once
+        // this layer's are done, during the next mixer; two: beside this layer's kernels already).  With CPU experts
+        // it is queued after their outputs' upload, on the same stream: an upload on a stream of its own waited out the
+        // whole prestage (one copy engine a direction), and the combine with it
         if (cpu_nrows == 0) prestage(next_moe(il + 1));
         if (cpu_nrows > 0) {
             namespace kc = maya::kernels::cpu;
@@ -5464,9 +5481,9 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
                 float landed = 0.0f, pc = 0.0f, pt = 0.0f;
                 // cudaEventElapsedTime does not wait; the profiling read does, until the event has completed. This reader
                 // runs behind the next layer's prestaging, so it stood there for those copies' whole span, then failed
-                if (maya::gpuport::elapsed_ms(*S->ev_c0, *S->ev_pready, landed) &&
+                if (maya::gpuport::elapsed_ms(*S->ev_c0, *S->ev_pready[pre_b], landed) &&
                     maya::gpuport::elapsed_ms(*S->ev_c0, *S->ev_c1, pc) &&
-                    maya::gpuport::elapsed_ms(*S->ev_pstart, *S->ev_pready, pt)) {
+                    maya::gpuport::elapsed_ms(*S->ev_pstart, *S->ev_pready[pre_b], pt)) {
                     const double cm = pt / pre_n;   // (the copies ran back to back from ev_pstart)
                     if (S->stages) S->ct_pre_ms += (double) pt;
                     if (cm > 0.2 && cm < 20.0) S->copy_ms = S->copy_ms > 0.0 ? 0.8 * S->copy_ms + 0.2 * cm : cm;
@@ -5557,16 +5574,14 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
                     for (int j = 0; j < gn; ++j) hb[j + 1] =
                         hb[j] + S->h_counts[calc_set[i + (size_t)j].e];
                     /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-                    s->memcpy(M.bounds + off, hb,
-                              (size_t)(gn + 1) * sizeof(int));
+                    s->memcpy(M.bounds + off, hb, (size_t)(gn + 1) * sizeof(int));
 #pragma unroll
                     for (int j = 0; j < gn; ++j)
                         /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
                         s->memcpy(S->gbuf + (size_t)j * P.stride,
                                   calc_set[i + (size_t)j].ram, Ly.blob);
                     x3_run_set(xc, S->gbuf, gn, P.stride, M.bounds + off, hb, S->h_base[calc_set[i].e]);
-                    s->wait(); // (gbuf and the host bounds again for the next
-                               // group)
+                    s->wait(); // (gbuf and the host bounds again for the next group)
                 }
                 cflush();
                 std::vector<float> a((size_t) T * E), b((size_t) T * E);
@@ -5604,7 +5619,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
                     auto S_ffn_ct0 = S->ffn;
 
                     cgh.parallel_for<
-                        dpct_kernel_name<class add_f32_kernel_34c693>>(
+                        dpct_kernel_name<class add_f32_kernel_522ab0>>(
                         sycl::nd_range<3>(
                             sycl::range(1, 1,
                                         (unsigned)std::min<int64_t>(
@@ -6132,8 +6147,7 @@ bool Glm5Model::dual_prefill_ready() try {
         /* DPCT1093: The "o->dev_" device may be not the one intended for use. Adjust the selected device if needed. */
         dpct::select_device(o->dev_);
         for (int b = 0; b < PrefillState::NG; ++b)
-            if (DPCT_CHECK_ERROR(m->pf_->ev_hready[b] = new sycl::event()) !=
-                0) {
+            if (DPCT_CHECK_ERROR(m->pf_->ev_hready[b] = new sycl::event()) != 0) {
                 /* DPCT1093: The "dev_" device may be not the one intended for use. Adjust the selected device if needed. */
                 dpct::select_device(dev_);
                 return false;
