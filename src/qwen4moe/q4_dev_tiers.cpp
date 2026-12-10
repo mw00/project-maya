@@ -1458,7 +1458,9 @@ bool q4_expert_tiers::swap_pair(const q4_launch & l, int ia, uint32_t a, int ib,
                 off += (size_t) rup(sb, 256);
             }
             ops_.sync(l);
-            upload += std::chrono::duration<double>(clk::now() - u0).count();
+            // This batched sync moves two experts over the bus (D2H b + H2D a); upload_s_ tracks the one-expert bus
+            // time used by rebalance()/judge() as the denominator of swap_s_ / upload_s_.
+            upload += 0.5 * std::chrono::duration<double>(clk::now() - u0).count();
             off = 0;
             for (size_t k = 0; k < ta.size(); ++k) {
                 table &         A    = tabs_[ta[k]];

@@ -47,8 +47,15 @@ bool is_wsl2_linux() {
 void wsl2_sycl_env_init() {
     // On WSL2 Level Zero V2, immediate command lists stall SYCL command graphs and add per-launch overhead;
     // batched command lists (UR_L0_USE_IMMEDIATE_COMMANDLISTS=0) match Windows graph and launch behaviour.
-    if (is_wsl2_linux() && std::getenv("UR_L0_USE_IMMEDIATE_COMMANDLISTS") == nullptr) {
-        ::setenv("UR_L0_USE_IMMEDIATE_COMMANDLISTS", "0", 0);
+    // Keeping copies on the compute engine (UR_L0_USE_COPY_ENGINE=0) avoids cross-engine /dev/dxg handoffs
+    // between CCS and the blitter engine on every per-layer D2D/D2H copy and expert swap.
+    if (is_wsl2_linux()) {
+        if (std::getenv("UR_L0_USE_IMMEDIATE_COMMANDLISTS") == nullptr) {
+            ::setenv("UR_L0_USE_IMMEDIATE_COMMANDLISTS", "0", 0);
+        }
+        if (std::getenv("UR_L0_USE_COPY_ENGINE") == nullptr) {
+            ::setenv("UR_L0_USE_COPY_ENGINE", "0", 0);
+        }
     }
 }
 
@@ -235,7 +242,7 @@ uint64_t free_memory(const sycl::device & d, uint64_t total, bool is_integrated)
         if (dx_free > (1ull << 30)) {
             // Reserve a small WSL2 Level Zero runtime margin inside the live WDDM budget so GDDR6 is never
             // evicted to shared system RAM when Windows apps (DWM/browser) share the adapter.
-            const uint64_t rt_pad = 256ull << 20;
+            const uint64_t rt_pad = 192ull << 20;
             const uint64_t capped = std::min(dx_free, total);
             return capped > rt_pad ? capped - rt_pad : capped;
         }
