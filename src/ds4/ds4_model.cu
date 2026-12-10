@@ -18387,6 +18387,8 @@ struct Model::Impl {
         uint16_t* emb = nullptr;
         int32_t* idx = nullptr;
         float* w = nullptr;
+        int* d_idx = nullptr;    // (its own on the device: two groups in flight both wrote d_ints - the later
+        float* d_conf = nullptr; //  group's uploads overwrote the earlier one's answers before they were read back)
         int n = 0, T = 0;
         bool live = false;
     };
@@ -18445,9 +18447,15 @@ struct Model::Impl {
         while (k < dstage.size() && dstage[k].live) ++k;
         if (k == dstage.size()) {   // (a stage a group: the rounds reuse the ones taken)
             DraftStage s;
+            // (the device rows too: two groups in flight both wrote the shared d_ints / d_confv, and the later
+            //  group's uploads overwrote the earlier one's answers before draft_multi_take read them back -
+            //  which made a greedy round's tokens differ by how many groups it happened to hold)
             if (!halloc(s.emb, (size_t) kWin * g.dim, err) || !halloc(s.idx, (size_t) kWin * kPicks, err) ||
                 !halloc(s.w, (size_t) kWin * kPicks, err))
                 return -1;
+            Dev& hd = devs[(size_t) head_dev];
+            cudaSetDevice(hd.id);
+            if (!dalloc(hd, s.d_idx, 64, err) || !dalloc(hd, s.d_conf, kWin, err)) return -1;
             dstage.push_back(s);
             k = dstage.size() - 1;
         }
@@ -18501,6 +18509,9 @@ struct Model::Impl {
         uint16_t* const h_eb = st != nullptr ? st->emb : h_emb;   // (the deferred group's rows its own: the next
         int32_t* const h_ix = st != nullptr ? st->idx : h_idx;    //  group's uploads would overwrite the shared ones
         float* const h_ww = st != nullptr ? st->w : h_w;          //  while this group's copies are in flight)
+        int* const d_ix = st != nullptr ? st->d_idx : d_ints;      // (its answers' device rows its own too: the
+        float* const d_cf = st != nullptr ? st->d_conf : d_confv;  //  next group's copies would land on the shared
+                                                                   //  ones while these are still in flight)
         WinPlan dp;   // (the rows: conversation sv[c]'s block at rows c * T .., its positions pos ..)
         dp.nrow = NR;
         int tk[kWin];
@@ -18653,24 +18664,24 @@ struct Model::Impl {
             }
             cudaSetDevice(hd.id);
         } else {
-            CK(cudaMemcpyAsync(d_ints, h_ix, (size_t) n * W * 4, cudaMemcpyHostToDevice, hd.st));
+            CK(cudaMemcpyAsync(d_ix, h_ix, (size_t) n * W * 4, cudaMemcpyHostToDevice, hd.st));
             maya::kernels::SamplerParams sp;
             sp.greedy = true;
             sp.temperature = 0.0f;
             for (int c = 0; c < n; ++c)
                 for (int i = 0; i < T; ++i) {
                     float* row = hd.logits + (size_t) (c * T + i) * V;
-                    int* ic = d_ints + (size_t) c * W;
+                    int* ic = d_ix + (size_t) c * W;
                     if (markov_q8) markov_add_q8(row, d_mk_embed, d_mk_head_q8, ic + i, V, R, hd.st);
                     else markov_add(row, d_mk_embed, d_mk_head, ic + i, V, R, hd.st);
                     maya::kernels::sample_tokens(row, 1, V, nullptr, 0, sp, ic + i + 1, hd.st);
                 }
         }
         for (int c = 0; c < n; ++c)
-            confidence(hd.x + (size_t) c * T * D, d_mk_embed, d_ints + (size_t) c * W, d_conf, T, D, R, d_confv + (size_t) c * T,
+            confidence(hd.x + (size_t) c * T * D, d_mk_embed, d_ix + (size_t) c * W, d_conf, T, D, R, d_cf + (size_t) c * T,
                        hd.st);
-        CK(cudaMemcpyAsync(h_ix, d_ints, (size_t) n * W * 4, cudaMemcpyDeviceToHost, hd.st));
-        CK(cudaMemcpyAsync(h_ww, d_confv, (size_t) NR * 4, cudaMemcpyDeviceToHost, hd.st));
+        CK(cudaMemcpyAsync(h_ix, d_ix, (size_t) n * W * 4, cudaMemcpyDeviceToHost, hd.st));
+        CK(cudaMemcpyAsync(h_ww, d_cf, (size_t) NR * 4, cudaMemcpyDeviceToHost, hd.st));
         if (st != nullptr) {   // (the deferred group: draft_multi_take waits the head stream once for them all and
             st->n = n;         //  unpacks; a group's launch overlaps the one before it on the GPU)
             st->T = T;
