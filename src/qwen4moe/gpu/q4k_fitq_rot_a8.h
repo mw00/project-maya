@@ -146,7 +146,11 @@ Q4_DEV void q4k_fitq_ld4_swiglu_bf16(const uint16_t * gp, const uint16_t * up, b
 // When SWIGLU_BF16 is true, x_row points to compact BF16 gate[0..511] followed by up[512..1023].
 template <bool SWIGLU_BF16 = false>
 Q4_DEV void q4k_fitq_rot_a8_warp512_one(const q4_item & it, const float * x_row, int32_t * xq_row, float * scale_out,
-                                        int32_t * sum_out, const q4_fitq_slice_desc & d) {
+                                        int32_t * sum_out, const q4_fitq_slice_desc & d
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+                                        , bool swiglu_f32 = false
+#endif
+) {
     const int lane = (int) q4_lane(it);
     const int base = lane << 4;
     float     v[16];
@@ -154,6 +158,38 @@ Q4_DEV void q4k_fitq_rot_a8_warp512_one(const q4_item & it, const float * x_row,
     const int      sb  = (lane & 1) << 4;
 
     if constexpr (SWIGLU_BF16) {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+        if (swiglu_f32) {
+            const float * const gx = x_row;
+            const float * const ux = x_row + 512;
+            if (d.in_perm == nullptr) {
+                const bool a16 = (((uintptr_t) gx) & 15u) == 0u;
+                Q4_UNROLL for (int g = 0; g < 4; ++g) {
+                    float g0, g1, g2, g3, u0, u1, u2, u3;
+                    q4k_fitq_ld4_x(gx + base + g * 4, a16, g0, g1, g2, g3);
+                    q4k_fitq_ld4_x(ux + base + g * 4, a16, u0, u1, u2, u3);
+                    const float x0 = q4x_silu(g0) * u0;
+                    const float x1 = q4x_silu(g1) * u1;
+                    const float x2 = q4x_silu(g2) * u2;
+                    const float x3 = q4x_silu(g3) * u3;
+                    v[g * 4 + 0] = ((sw >> (sb + g * 4 + 0)) & 1u) ? -x0 : x0;
+                    v[g * 4 + 1] = ((sw >> (sb + g * 4 + 1)) & 1u) ? -x1 : x1;
+                    v[g * 4 + 2] = ((sw >> (sb + g * 4 + 2)) & 1u) ? -x2 : x2;
+                    v[g * 4 + 3] = ((sw >> (sb + g * 4 + 3)) & 1u) ? -x3 : x3;
+                }
+            } else {
+                Q4_UNROLL for (int k = 0; k < 16; ++k) {
+                    const int col = d.in_perm[base + k];
+                    float     x   = q4x_silu(gx[col]) * ux[col];
+                    if ((sw >> (sb + k)) & 1u) {
+                        x = -x;
+                    }
+                    v[k] = x;
+                }
+            }
+        } else
+#endif
+        {
         const uint16_t * const gx = reinterpret_cast<const uint16_t *>(x_row);
         const uint16_t * const ux = gx + 512;
         if (d.in_perm == nullptr) {
@@ -175,6 +211,7 @@ Q4_DEV void q4k_fitq_rot_a8_warp512_one(const q4_item & it, const float * x_row,
                 }
                 v[k] = x;
             }
+        }
         }
     } else if (d.in_perm == nullptr) {
         const bool a16 = (((uintptr_t) x_row) & 15u) == 0u;
@@ -296,6 +333,11 @@ Q4_DEV void q4k_fitq_rot_a8_w512(const q4_item & it, unsigned char * /*lds*/, co
         const int k4  = 128;             // 512 / 4
         auto row_ptr = [&](int64_t row_i) -> const float * {
             if constexpr (SWIGLU_BF16) {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+                if (a.swiglu_bf16 == 2) {
+                    return a.x + row_i * a.ldx;
+                }
+#endif
                 return reinterpret_cast<const float *>(reinterpret_cast<const uint16_t *>(a.x) + row_i * a.ldx);
             } else {
                 return a.x + row_i * a.ldx;
@@ -341,10 +383,18 @@ Q4_DEV void q4k_fitq_rot_a8_w512(const q4_item & it, unsigned char * /*lds*/, co
             return;
         }
         const int     src_col = a.cols != nullptr ? a.cols[c0 + j] : (c0 + j);
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+        const int     dst_row = lti * (a.k0 == 128 ? 128 : 64) + j;
+#else
         const int     dst_row = lti * 64 + j;
+#endif
         const float * x_row   = row_ptr(src_col);
         q4k_fitq_rot_a8_warp512_one<SWIGLU_BF16>(it, x_row, a.xq + (int64_t) dst_row * k4, a.x_scale + dst_row,
-                                                 a.x_sum + dst_row, a.fitq[e]);
+                                                 a.x_sum + dst_row, a.fitq[e]
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+                                                 , a.swiglu_bf16 == 2
+#endif
+        );
     }
 }
 

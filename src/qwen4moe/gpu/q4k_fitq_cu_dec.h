@@ -66,6 +66,22 @@ inline int32_t q4k_fitq_cu_plan_ks(int32_t N, int32_t n_slots, int32_t K, const 
     if (n_slabs <= 0 || n_slots <= 0 || active > (int64_t) max_slabs) {
         return 1;
     }
+    if (caps != nullptr && caps->cc == 70) {
+        // V100 cu_slab128_t1 runs 4 CTAs/SM (REG:64 -> 320 CTAs across 80 SMs). Fill up to 4 CTAs/SM with
+        // power-of-2-friendly K-splits (min 8 K-tiles = 128 elements per CTA) to saturate HBM2 bandwidth.
+        int32_t ks = q4k_fitq_plan_ks_core(active, n_kt, 8, 16, 4, q4k_fitq_cu_slab_lds(8), caps);
+        if (ks > 1 && n_kt >= 16 && (n_kt % ks) != 0) {
+            // Round down to nearest divisor of n_kt when it still fills >= 256 CTAs (even load across SMs).
+            int32_t d = ks;
+            while (d > 1 && (n_kt % d) != 0) {
+                --d;
+            }
+            if (d >= 2 && active * d >= (int64_t) caps->n_cu * 3) {
+                ks = d;
+            }
+        }
+        return ks;
+    }
     return q4k_fitq_plan_ks_core(active, n_kt, 8, 16, 2, q4k_fitq_cu_slab_lds(8), caps);
 }
 
@@ -133,7 +149,88 @@ static __device__ __forceinline__ void q4k_fitq_cu_decode_row4(const q4_item & i
             q3                = 4u * cv3 + 3u * ((u1 >> 4) & 0x0F0F0F0Fu);
         }
     } else {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+        const int32_t hb = kh << 4;
+        if constexpr (CODE == 3) {
+            const uint32_t r0  = (rr < 12) ? w[rr] : 0u;
+            const uint32_t r1  = w[12 + rr];
+            const int32_t  s0  = (rr == 0) ? 366 : (24 * rr - 18);
+            const int32_t  wi  = s0 >> 5;
+            const int32_t  bo  = s0 & 31;
+            const int32_t  w1i = wi + 1 < 12 ? wi + 1 : 0;
+            const int32_t  w2i = wi + 2 < 12 ? wi + 2 : wi - 10;
+            const uint32_t w0  = q4_shfl(it, r0, hb | wi);
+            const uint32_t w1  = q4_shfl(it, r0, hb | w1i);
+            const uint32_t w2  = q4_shfl(it, r0, hb | w2i);
+            const uint32_t p0  = bo ? ((w0 << bo) | (w1 >> (32 - bo))) : w0;
+            const uint32_t p1  = bo ? ((w1 << bo) | (w2 >> (32 - bo))) : w1;
+            const uint32_t x0  = p0 >> 8;
+            const uint32_t x1  = ((p0 << 6) | (p1 >> 26)) >> 8;
+            const uint32_t x2  = ((p0 << 12) | (p1 >> 20)) >> 8;
+            const uint32_t x3  = ((p0 << 18) | (p1 >> 14)) >> 8;
+            const uint32_t a0  = x0 * 0xA4B0A0D3u;
+            const uint32_t a1  = x1 * 0x56A38BFBu;
+            const uint32_t a2  = x2 * 0x67BC822Du;
+            const uint32_t a3  = x3 * 0xED744423u;
+            q0 = (a0 & 0x0F0F0F0Fu) + ((a0 >> 4) & 0x0F0F0F0Fu) + 4u * (r1 & 0x03030303u);
+            q1 = (a1 & 0x0F0F0F0Fu) + ((a1 >> 4) & 0x0F0F0F0Fu) + 4u * ((r1 >> 2) & 0x03030303u);
+            q2 = (a2 & 0x0F0F0F0Fu) + ((a2 >> 4) & 0x0F0F0F0Fu) + 4u * ((r1 >> 4) & 0x03030303u);
+            q3 = (a3 & 0x0F0F0F0Fu) + ((a3 >> 4) & 0x0F0F0F0Fu) + 4u * ((r1 >> 6) & 0x03030303u);
+        } else if constexpr (CODE == 0 || CODE == 1 || CODE == 2) {
+            uint32_t x0, x1, x2, x3;
+            if constexpr (CODE == 0) {
+                const uint32_t c1 = w[rr];
+                const uint32_t c0 = q4_shfl(it, c1, hb | ((rr - 1) & 15));
+                x0                = (c0 << 8) | (c1 >> 24);
+                x1                = (c0 << 16) | (c1 >> 16);
+                x2                = (c0 << 24) | (c1 >> 8);
+                x3                = c1;
+            } else {
+                constexpr int32_t nw  = (CODE == 2) ? 24 : 20;
+                const uint32_t    r0  = w[rr];
+                const uint32_t    r1  = (rr < (nw - 16)) ? w[16 + rr] : 0u;
+                const int32_t     s0  = (CODE == 2) ? (rr == 0 ? 748 : (48 * rr - 20)) : (rr == 0 ? 618 : (40 * rr - 22));
+                const int32_t     wi  = s0 >> 5;
+                const int32_t     bo  = s0 & 31;
+                const int32_t     w1i = wi + 1 < nw ? wi + 1 : 0;
+                const int32_t     w2i = wi + 2 < nw ? wi + 2 : (wi + 2 - nw);
+                auto pick = [&](int32_t idx) -> uint32_t {
+                    const uint32_t lo = q4_shfl(it, r0, hb | (idx & 15));
+                    const uint32_t hi = q4_shfl(it, r1, hb | (idx & 7));
+                    return idx < 16 ? lo : hi;
+                };
+                const uint32_t w0 = pick(wi);
+                const uint32_t w1 = pick(w1i);
+                const uint32_t w2 = pick(w2i);
+                const uint32_t p0 = bo ? ((w0 << bo) | (w1 >> (32 - bo))) : w0;
+                const uint32_t p1 = bo ? ((w1 << bo) | (w2 >> (32 - bo))) : w1;
+                if constexpr (CODE == 2) {
+                    const uint32_t p2 = w2 << bo;
+                    x0                = p0;
+                    x1                = (p0 << 12) | (p1 >> 20);
+                    x2                = (p0 << 24) | (p1 >> 8);
+                    x3                = (p1 << 4) | (p2 >> 28);
+                } else {
+                    x0 = p0;
+                    x1 = (p0 << 10) | (p1 >> 22);
+                    x2 = (p0 << 20) | (p1 >> 12);
+                    x3 = (p0 << 30) | (p1 >> 2);
+                }
+            }
+            const uint32_t m0 = x0 * 0x229C08B7u;
+            const uint32_t m1 = x1 * 0x1721C301u;
+            const uint32_t m2 = x2 * 0x1CBE79B1u;
+            const uint32_t m3 = x3 * 0xEF93FDEDu;
+            q0                = (m0 & 0x87878787u) * 0x11u + m0;
+            q1                = (m1 & 0x87878787u) * 0x11u + m1;
+            q2                = (m2 & 0x87878787u) * 0x11u + m2;
+            q3                = (m3 & 0x87878787u) * 0x11u + m3;
+        } else {
+            q4k_fitq_decode_row4<CODE>(w, rr, q0, q1, q2, q3);
+        }
+#else
         q4k_fitq_decode_row4<CODE>(w, rr, q0, q1, q2, q3);
+#endif
     }
 }
 
@@ -444,6 +541,37 @@ Q4_DEV void q4k_fitq_cu_slab128(const q4_item & it, unsigned char * lds, const q
             Q4_UNROLL for (int t = 0; t < TC; ++t) {
                 pacc[t] = 0;
             }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+            if constexpr (TC == 1) {
+                if ((K & 255) == 0) {
+                    const int32_t * const x0p = xq_ptr + (int64_t) x_row_eff * k4;
+                    for (int32_t k = sub * 16; k < K; k += 256) {
+                        const uint4   qa = *reinterpret_cast<const uint4 *>(wp + k);
+                        const uint4   qb = *reinterpret_cast<const uint4 *>(wp + k + 128);
+                        const int4    xa = *reinterpret_cast<const int4 *>(x0p + (k >> 2));
+                        const int4    xb = *reinterpret_cast<const int4 *>(x0p + ((k + 128) >> 2));
+                        pacc[0] = __dp4a((int32_t) (qa.x ^ 0x80808080u), xa.x, pacc[0]);
+                        pacc[0] = __dp4a((int32_t) (qa.y ^ 0x80808080u), xa.y, pacc[0]);
+                        pacc[0] = __dp4a((int32_t) (qa.z ^ 0x80808080u), xa.z, pacc[0]);
+                        pacc[0] = __dp4a((int32_t) (qa.w ^ 0x80808080u), xa.w, pacc[0]);
+                        pacc[0] = __dp4a((int32_t) (qb.x ^ 0x80808080u), xb.x, pacc[0]);
+                        pacc[0] = __dp4a((int32_t) (qb.y ^ 0x80808080u), xb.y, pacc[0]);
+                        pacc[0] = __dp4a((int32_t) (qb.z ^ 0x80808080u), xb.z, pacc[0]);
+                        pacc[0] = __dp4a((int32_t) (qb.w ^ 0x80808080u), xb.w, pacc[0]);
+                    }
+                } else {
+                    for (int32_t k = sub * 16; k < K; k += 128) {
+                        const uint4   qv = *reinterpret_cast<const uint4 *>(wp + k);
+                        const int4    xv = *reinterpret_cast<const int4 *>(xq_ptr + (int64_t) x_row_eff * k4 + (k >> 2));
+                        pacc[0]          = __dp4a((int32_t) (qv.x ^ 0x80808080u), xv.x, pacc[0]);
+                        pacc[0]          = __dp4a((int32_t) (qv.y ^ 0x80808080u), xv.y, pacc[0]);
+                        pacc[0]          = __dp4a((int32_t) (qv.z ^ 0x80808080u), xv.z, pacc[0]);
+                        pacc[0]          = __dp4a((int32_t) (qv.w ^ 0x80808080u), xv.w, pacc[0]);
+                    }
+                }
+            } else
+#endif
+            {
             for (int32_t k = sub * 16; k < K; k += 128) {
                 const uint4   qv = *reinterpret_cast<const uint4 *>(wp + k);
                 const int32_t w0 = (int32_t) (qv.x ^ 0x80808080u);
@@ -459,6 +587,7 @@ Q4_DEV void q4k_fitq_cu_slab128(const q4_item & it, unsigned char * lds, const q
                         pacc[t]       = __dp4a(w3, xv.w, pacc[t]);
                     }
                 }
+            }
             }
             Q4_UNROLL for (int t = 0; t < TC; ++t) {
                 pacc[t] += q4_shfl_xor(it, pacc[t], 4);

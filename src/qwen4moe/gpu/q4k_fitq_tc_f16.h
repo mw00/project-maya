@@ -972,24 +972,51 @@ static __device__ __forceinline__ void q4k_fitq_tc_v70_bn64_kloop(
     const q4_item & it, int32_t K, int32_t n_kt, int32_t n_k32, int32_t code, int32_t tb,
     const uint8_t * base, uint64_t d_off_str, int32_t my_raw_r0, const int32_t * x_base,
     int32_t tok, int32_t col8, int32_t wid, int32_t rr, int32_t kh, int32_t wm, int32_t wn,
-    int32_t a_row_off, int32_t b_row_off, bool narrow, bool col1_on,
-    __half * ws_lds, __half * xh_lds, float (&c)[2][2][8], int32_t (&acc)[2][2][8]) {
+    int32_t a_row_off, int32_t b_row_off, bool narrow, bool col1_on, bool wide,
+    int32_t col_n, int32_t m_valid, int32_t d_r_base, int32_t d_c_base, int32_t r_base,
+    const q4a_fitq_tc_f16 & a, int32_t log_m0, int32_t N, int32_t col_base, int32_t out_col0,
+    __half * ws_lds, __half * xh_lds, float (&c)[2][4][8]) {
+    const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+    auto fold_ptr = [&](int32_t t_abs) -> int32_t * {
+        if (a.direct_out != 0) {
+            const int32_t oc = out_col0 + t_abs;
+            const int32_t ct = (a.mm.cols != nullptr) ? a.mm.cols[oc] : oc;
+            return reinterpret_cast<int32_t *>(a.mm.y) + (int64_t) ct * a.mm.ldy + log_m0;
+        }
+        return reinterpret_cast<int32_t *>(a.part_f32) + (int64_t) (col_base + t_abs) * N + log_m0;
+    };
     auto decode_stage = [&](int buf, int32_t kt, int32_t k_abs,
-                            uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3, uint2 xv) {
+                            uint32_t r0, uint32_t r1, uint32_t r2, uint32_t r3, uint4 xv) {
         __half * const ws_b = ws_lds + buf * (128 * 32);
-        __half * const xh_b = xh_lds + buf * (64 * 32);
         q4k_fitq_v70_decode_store<CODE>(it, code, my_raw_r0 >= 0 && kt < n_kt, rr, kh, r0, r1, r2, r3, ws_b,
                                         wid * 16 + rr);
-        const bool  xok = (x_base != nullptr && (k_abs + col8) < K);
-        const uint4 z   = make_uint4(0u, 0u, 0u, 0u);
-        *reinterpret_cast<uint4 *>(xh_b + q4k_fitq_v70_swz32(tok, col8 >> 3)) =
-            xok ? q4k_fitq_u8x8_to_h8(xv.x ^ 0x80808080u, xv.y ^ 0x80808080u) : z;
+        if (wide) {
+            __half * const xh_b = xh_lds + buf * (128 * 32);
+            const bool     xok  = (x_base != nullptr && (k_abs + col8) < K);
+            *reinterpret_cast<uint4 *>(xh_b + q4k_fitq_v70_swz32(tok, (col8 >> 3) + 0)) =
+                xok ? q4k_fitq_u8x8_to_h8(xv.x ^ 0x80808080u, xv.y ^ 0x80808080u) : zero4;
+            *reinterpret_cast<uint4 *>(xh_b + q4k_fitq_v70_swz32(tok, (col8 >> 3) + 1)) =
+                xok ? q4k_fitq_u8x8_to_h8(xv.z ^ 0x80808080u, xv.w ^ 0x80808080u) : zero4;
+        } else {
+            __half * const xh_b = xh_lds + buf * (64 * 32);
+            const bool     xok  = (x_base != nullptr && (k_abs + col8) < K);
+            *reinterpret_cast<uint4 *>(xh_b + q4k_fitq_v70_swz32(tok, col8 >> 3)) =
+                xok ? q4k_fitq_u8x8_to_h8(xv.x ^ 0x80808080u, xv.y ^ 0x80808080u) : zero4;
+        }
     };
 
     {
         uint32_t r0, r1, r2, r3;
         q4k_fitq_v70_prefetch_tile<CODE>(code, tb, base, d_off_str, K, n_kt, my_raw_r0, kh, rr, r0, r1, r2, r3);
-        const uint2 xv = (x_base != nullptr && col8 < K) ? *reinterpret_cast<const uint2 *>(x_base) : make_uint2(0u, 0u);
+        uint4 xv = zero4;
+        if (x_base != nullptr && col8 < K) {
+            if (wide) {
+                xv = *reinterpret_cast<const uint4 *>(x_base);
+            } else {
+                const uint2 x2 = *reinterpret_cast<const uint2 *>(x_base);
+                xv             = make_uint4(x2.x, x2.y, 0u, 0u);
+            }
+        }
         decode_stage(0, kh, 0, r0, r1, r2, r3, xv);
     }
     q4_sync(it);
@@ -998,51 +1025,138 @@ static __device__ __forceinline__ void q4k_fitq_tc_v70_bn64_kloop(
         const int      cur    = ks & 1;
         const int      nxt    = cur ^ 1;
         const __half * ws_cur = ws_lds + cur * (128 * 32);
-        const __half * xh_cur = xh_lds + cur * (64 * 32);
+        const __half * xh_cur = xh_lds + cur * (wide ? (128 * 32) : (64 * 32));
 
         uint32_t      r0 = 0u, r1 = 0u, r2 = 0u, r3 = 0u;
-        uint2         xv_n   = make_uint2(0u, 0u);
+        uint4         xv_n   = zero4;
         const int32_t k_nxt  = (ks + 1) * 32;
         const int32_t kt_nxt = (ks + 1) * 2 + kh;
         if (ks + 1 < n_k32) {
             q4k_fitq_v70_prefetch_tile<CODE>(code, tb, base, d_off_str, K, n_kt, my_raw_r0, kt_nxt, rr, r0, r1, r2, r3);
             if (x_base != nullptr && (k_nxt + col8) < K) {
-                xv_n = *reinterpret_cast<const uint2 *>(x_base + (k_nxt >> 2));
+                if (wide) {
+                    xv_n = *reinterpret_cast<const uint4 *>(x_base + (k_nxt >> 2));
+                } else {
+                    const uint2 x2 = *reinterpret_cast<const uint2 *>(x_base + (k_nxt >> 2));
+                    xv_n           = make_uint4(x2.x, x2.y, 0u, 0u);
+                }
             }
         }
 
-        Q4_UNROLL for (int kc = 0; kc < 4; ++kc) {
-            const uint4 a0 = *reinterpret_cast<const uint4 *>(ws_cur + q4k_fitq_v70_swz32(wm + 0 + a_row_off, kc));
-            const uint4 b0 = *reinterpret_cast<const uint4 *>(xh_cur + q4k_fitq_v70_swz32(wn + 0 + b_row_off, kc));
-            q4k_fitq_v70_mma884(c[0][0][0], c[0][0][1], c[0][0][2], c[0][0][3], c[0][0][4], c[0][0][5], c[0][0][6], c[0][0][7], a0.x, a0.y, b0.x, b0.y);
-            q4k_fitq_v70_mma884(c[0][0][0], c[0][0][1], c[0][0][2], c[0][0][3], c[0][0][4], c[0][0][5], c[0][0][6], c[0][0][7], a0.z, a0.w, b0.z, b0.w);
-            if (!narrow) {
+        if (wide) {
+            #pragma unroll 1
+            for (int kc = 0; kc < 4; ++kc) {
+                const uint4 a0 = *reinterpret_cast<const uint4 *>(ws_cur + q4k_fitq_v70_swz32(wm + 0 + a_row_off, kc));
                 const uint4 a1 = *reinterpret_cast<const uint4 *>(ws_cur + q4k_fitq_v70_swz32(wm + 16 + a_row_off, kc));
-                q4k_fitq_v70_mma884(c[1][0][0], c[1][0][1], c[1][0][2], c[1][0][3], c[1][0][4], c[1][0][5], c[1][0][6], c[1][0][7], a1.x, a1.y, b0.x, b0.y);
-                q4k_fitq_v70_mma884(c[1][0][0], c[1][0][1], c[1][0][2], c[1][0][3], c[1][0][4], c[1][0][5], c[1][0][6], c[1][0][7], a1.z, a1.w, b0.z, b0.w);
-                if (col1_on) {
-                    const uint4 b1 = *reinterpret_cast<const uint4 *>(xh_cur + q4k_fitq_v70_swz32(wn + 16 + b_row_off, kc));
-                    q4k_fitq_v70_mma884(c[0][1][0], c[0][1][1], c[0][1][2], c[0][1][3], c[0][1][4], c[0][1][5], c[0][1][6], c[0][1][7], a0.x, a0.y, b1.x, b1.y);
-                    q4k_fitq_v70_mma884(c[1][1][0], c[1][1][1], c[1][1][2], c[1][1][3], c[1][1][4], c[1][1][5], c[1][1][6], c[1][1][7], a1.x, a1.y, b1.x, b1.y);
-                    q4k_fitq_v70_mma884(c[0][1][0], c[0][1][1], c[0][1][2], c[0][1][3], c[0][1][4], c[0][1][5], c[0][1][6], c[0][1][7], a0.z, a0.w, b1.z, b1.w);
-                    q4k_fitq_v70_mma884(c[1][1][0], c[1][1][1], c[1][1][2], c[1][1][3], c[1][1][4], c[1][1][5], c[1][1][6], c[1][1][7], a1.z, a1.w, b1.z, b1.w);
+                Q4_UNROLL for (int j = 0; j < 4; ++j) {
+                    if (wn + j * 16 < col_n) {
+                        const uint4 bj = *reinterpret_cast<const uint4 *>(xh_cur + q4k_fitq_v70_swz32(wn + j * 16 + b_row_off, kc));
+                        q4k_fitq_v70_mma884(c[0][j][0], c[0][j][1], c[0][j][2], c[0][j][3], c[0][j][4], c[0][j][5], c[0][j][6], c[0][j][7], a0.x, a0.y, bj.x, bj.y);
+                        q4k_fitq_v70_mma884(c[1][j][0], c[1][j][1], c[1][j][2], c[1][j][3], c[1][j][4], c[1][j][5], c[1][j][6], c[1][j][7], a1.x, a1.y, bj.x, bj.y);
+                        q4k_fitq_v70_mma884(c[0][j][0], c[0][j][1], c[0][j][2], c[0][j][3], c[0][j][4], c[0][j][5], c[0][j][6], c[0][j][7], a0.z, a0.w, bj.z, bj.w);
+                        q4k_fitq_v70_mma884(c[1][j][0], c[1][j][1], c[1][j][2], c[1][j][3], c[1][j][4], c[1][j][5], c[1][j][6], c[1][j][7], a1.z, a1.w, bj.z, bj.w);
+                    }
                 }
-            } else if (col1_on) {
-                const uint4 b1 = *reinterpret_cast<const uint4 *>(xh_cur + q4k_fitq_v70_swz32(16 + b_row_off, kc));
-                q4k_fitq_v70_mma884(c[0][1][0], c[0][1][1], c[0][1][2], c[0][1][3], c[0][1][4], c[0][1][5], c[0][1][6], c[0][1][7], a0.x, a0.y, b1.x, b1.y);
-                q4k_fitq_v70_mma884(c[0][1][0], c[0][1][1], c[0][1][2], c[0][1][3], c[0][1][4], c[0][1][5], c[0][1][6], c[0][1][7], a0.z, a0.w, b1.z, b1.w);
+            }
+        } else {
+            #pragma unroll 1
+            for (int kc = 0; kc < 4; ++kc) {
+                const uint4 a0 = *reinterpret_cast<const uint4 *>(ws_cur + q4k_fitq_v70_swz32(wm + 0 + a_row_off, kc));
+                const uint4 b0 = *reinterpret_cast<const uint4 *>(xh_cur + q4k_fitq_v70_swz32(wn + 0 + b_row_off, kc));
+                q4k_fitq_v70_mma884(c[0][0][0], c[0][0][1], c[0][0][2], c[0][0][3], c[0][0][4], c[0][0][5], c[0][0][6], c[0][0][7], a0.x, a0.y, b0.x, b0.y);
+                q4k_fitq_v70_mma884(c[0][0][0], c[0][0][1], c[0][0][2], c[0][0][3], c[0][0][4], c[0][0][5], c[0][0][6], c[0][0][7], a0.z, a0.w, b0.z, b0.w);
+                if (!narrow) {
+                    const uint4 a1 = *reinterpret_cast<const uint4 *>(ws_cur + q4k_fitq_v70_swz32(wm + 16 + a_row_off, kc));
+                    q4k_fitq_v70_mma884(c[1][0][0], c[1][0][1], c[1][0][2], c[1][0][3], c[1][0][4], c[1][0][5], c[1][0][6], c[1][0][7], a1.x, a1.y, b0.x, b0.y);
+                    q4k_fitq_v70_mma884(c[1][0][0], c[1][0][1], c[1][0][2], c[1][0][3], c[1][0][4], c[1][0][5], c[1][0][6], c[1][0][7], a1.z, a1.w, b0.z, b0.w);
+                    if (col1_on) {
+                        const uint4 b1 = *reinterpret_cast<const uint4 *>(xh_cur + q4k_fitq_v70_swz32(wn + 16 + b_row_off, kc));
+                        q4k_fitq_v70_mma884(c[0][1][0], c[0][1][1], c[0][1][2], c[0][1][3], c[0][1][4], c[0][1][5], c[0][1][6], c[0][1][7], a0.x, a0.y, b1.x, b1.y);
+                        q4k_fitq_v70_mma884(c[1][1][0], c[1][1][1], c[1][1][2], c[1][1][3], c[1][1][4], c[1][1][5], c[1][1][6], c[1][1][7], a1.x, a1.y, b1.x, b1.y);
+                        q4k_fitq_v70_mma884(c[0][1][0], c[0][1][1], c[0][1][2], c[0][1][3], c[0][1][4], c[0][1][5], c[0][1][6], c[0][1][7], a0.z, a0.w, b1.z, b1.w);
+                        q4k_fitq_v70_mma884(c[1][1][0], c[1][1][1], c[1][1][2], c[1][1][3], c[1][1][4], c[1][1][5], c[1][1][6], c[1][1][7], a1.z, a1.w, b1.z, b1.w);
+                    }
+                } else if (col1_on) {
+                    const uint4 b1 = *reinterpret_cast<const uint4 *>(xh_cur + q4k_fitq_v70_swz32(16 + b_row_off, kc));
+                    q4k_fitq_v70_mma884(c[0][1][0], c[0][1][1], c[0][1][2], c[0][1][3], c[0][1][4], c[0][1][5], c[0][1][6], c[0][1][7], a0.x, a0.y, b1.x, b1.y);
+                    q4k_fitq_v70_mma884(c[0][1][0], c[0][1][1], c[0][1][2], c[0][1][3], c[0][1][4], c[0][1][5], c[0][1][6], c[0][1][7], a0.z, a0.w, b1.z, b1.w);
+                }
             }
         }
 
         if constexpr (FOLD) {
-            if (((ks + 1) & 31) == 0 || ks + 1 == n_k32) {
-                Q4_UNROLL for (int i = 0; i < 2; ++i) {
-                    Q4_UNROLL for (int j = 0; j < 2; ++j) {
-                        Q4_UNROLL for (int e = 0; e < 8; ++e) {
-                            acc[i][j][e] += __float2int_rn(c[i][j][e]);
-                            c[i][j][e] = 0.0f;
+            if (((ks + 1) & 31) == 0 && ks + 1 < n_k32) {
+                const bool      first_fold = (ks == 31);
+                int32_t * const c_lds      = reinterpret_cast<int32_t *>(ws_lds);
+                const int       n_halves   = wide ? 2 : 1;
+                q4_sync(it);
+                for (int half = 0; half < n_halves; ++half) {
+                    if (wide) {
+                        if ((wid & 1) == half) {
+                            Q4_UNROLL for (int i = 0; i < 2; ++i) {
+                                Q4_UNROLL for (int j = 0; j < 4; ++j) {
+                                    const int32_t r0 = wm + i * 16 + d_r_base;
+                                    const int32_t c0 = j * 16 + d_c_base;
+                                    c_lds[(c0 + 0) * 128 + (r0 + 0)] = __float2int_rn(c[i][j][0]);
+                                    c_lds[(c0 + 1) * 128 + (r0 + 0)] = __float2int_rn(c[i][j][1]);
+                                    c_lds[(c0 + 0) * 128 + (r0 + 2)] = __float2int_rn(c[i][j][2]);
+                                    c_lds[(c0 + 1) * 128 + (r0 + 2)] = __float2int_rn(c[i][j][3]);
+                                    c_lds[(c0 + 4) * 128 + (r0 + 0)] = __float2int_rn(c[i][j][4]);
+                                    c_lds[(c0 + 5) * 128 + (r0 + 0)] = __float2int_rn(c[i][j][5]);
+                                    c_lds[(c0 + 4) * 128 + (r0 + 2)] = __float2int_rn(c[i][j][6]);
+                                    c_lds[(c0 + 5) * 128 + (r0 + 2)] = __float2int_rn(c[i][j][7]);
+                                    Q4_UNROLL for (int e = 0; e < 8; ++e) {
+                                        c[i][j][e] = 0.0f;
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        Q4_UNROLL for (int i = 0; i < 2; ++i) {
+                            if (i == 0 || !narrow) {
+                                Q4_UNROLL for (int j = 0; j < 2; ++j) {
+                                    if (j == 0 || col1_on) {
+                                        const int32_t r0 = wm + i * 16 + d_r_base;
+                                        const int32_t c0 = wn + j * 16 + d_c_base;
+                                        c_lds[(c0 + 0) * 128 + (r0 + 0)] = __float2int_rn(c[i][j][0]);
+                                        c_lds[(c0 + 1) * 128 + (r0 + 0)] = __float2int_rn(c[i][j][1]);
+                                        c_lds[(c0 + 0) * 128 + (r0 + 2)] = __float2int_rn(c[i][j][2]);
+                                        c_lds[(c0 + 1) * 128 + (r0 + 2)] = __float2int_rn(c[i][j][3]);
+                                        c_lds[(c0 + 4) * 128 + (r0 + 0)] = __float2int_rn(c[i][j][4]);
+                                        c_lds[(c0 + 5) * 128 + (r0 + 0)] = __float2int_rn(c[i][j][5]);
+                                        c_lds[(c0 + 4) * 128 + (r0 + 2)] = __float2int_rn(c[i][j][6]);
+                                        c_lds[(c0 + 5) * 128 + (r0 + 2)] = __float2int_rn(c[i][j][7]);
+                                        Q4_UNROLL for (int e = 0; e < 8; ++e) {
+                                            c[i][j][e] = 0.0f;
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
+                    q4_sync(it);
+                    const int32_t h_off = half * 64;
+                    const int32_t h_n   = (col_n - h_off) < 64 ? (col_n - h_off) : 64;
+                    for (int32_t t = wid; t < h_n; t += 8) {
+                        int4      dv  = *reinterpret_cast<const int4 *>(c_lds + t * 128 + r_base);
+                        int32_t * dst = fold_ptr(h_off + t) + r_base;
+                        if (r_base + 3 < m_valid && (((uintptr_t) dst) & 15u) == 0u) {
+                            if (!first_fold) {
+                                const int4 prev = *reinterpret_cast<const int4 *>(dst);
+                                dv.x += prev.x;
+                                dv.y += prev.y;
+                                dv.z += prev.z;
+                                dv.w += prev.w;
+                            }
+                            *reinterpret_cast<int4 *>(dst) = dv;
+                        } else {
+                            if (r_base + 0 < m_valid) dst[0] = first_fold ? dv.x : (dst[0] + dv.x);
+                            if (r_base + 1 < m_valid) dst[1] = first_fold ? dv.y : (dst[1] + dv.y);
+                            if (r_base + 2 < m_valid) dst[2] = first_fold ? dv.z : (dst[2] + dv.z);
+                            if (r_base + 3 < m_valid) dst[3] = first_fold ? dv.w : (dst[3] + dv.w);
+                        }
+                    }
+                    q4_sync(it);
                 }
             }
         }
@@ -1056,10 +1170,10 @@ static __device__ __forceinline__ void q4k_fitq_tc_v70_bn64_kloop(
 
 #endif  // CUDA == 700
 
-// Volta native HMMA.884 kernel for BM=128, BN=64, BK=32, NT=256 (8 warps, 32 KiB SMEM -> 2 CTAs/SM = 16 warps/SM).
-// Supports dense (grouped==0) and grouped MoE (grouped==1, including shared-input k0_div > 0), with in-register int32
-// folding (FOLD=true -> zero fold_buf scratch, 1 launch for all grouped MoE tiles) and dynamic 8x1 warp remap when
-// col_n <= 32 (all 8 warps active on narrow grouped MoE tiles).
+// Volta native HMMA.884 kernel for BM=128, BN=64/128, BK=32, NT=256 (8 warps, 32 KiB SMEM -> 2 CTAs/SM = 16 warps/SM).
+// Supports dense (grouped==0) and grouped MoE (grouped==1, including shared-input k0_div > 0 and 128-token tiles),
+// with in-place output-buffer int32 folding (zero fold_buf scratch, 1 launch for all grouped MoE tiles) and dynamic
+// 8x1 warp remap when col_n <= 32 (all 8 warps active on narrow grouped MoE tiles).
 template <int NT, bool FOLD, int CODE = -2>
 Q4_DEV void q4k_fitq_tc_v70_bn64_impl(const q4_item & it, unsigned char * lds, const q4a_fitq_tc_f16 & a) {
     static_assert(NT == 256, "q4k_fitq_tc_v70_bn64: requires NT == 256 (8 warps)");
@@ -1114,7 +1228,7 @@ Q4_DEV void q4k_fitq_tc_v70_bn64_impl(const q4_item & it, unsigned char * lds, c
         }
         base     = a.mm.w.experts != nullptr ? a.mm.w.experts[e] : nullptr;
         dp       = a.mm.w.fitq + e;
-        col_base = lti * 64;
+        col_base = lti * (a.m_count == 128 ? 128 : 64);
         col_n    = nc;
         out_col0 = c0;
     }
@@ -1131,9 +1245,10 @@ Q4_DEV void q4k_fitq_tc_v70_bn64_impl(const q4_item & it, unsigned char * lds, c
         return;
     }
     const int32_t m_valid = (N - log_m0) < 128 ? (N - log_m0) : 128;
+    const bool    wide    = (col_n > 64);
     const bool    narrow  = (col_n <= 32);
     const int32_t wm      = narrow ? (wid * 16) : ((wid >> 1) * 32);
-    const int32_t wn      = narrow ? 0 : ((wid & 1) * 32);
+    const int32_t wn      = wide ? ((wid & 1) * 64) : (narrow ? 0 : ((wid & 1) * 32));
 
     const uint64_t d_off_str = dp->off_streams;
     int32_t        my_raw_r0 = -1;
@@ -1148,8 +1263,8 @@ Q4_DEV void q4k_fitq_tc_v70_bn64_impl(const q4_item & it, unsigned char * lds, c
         }
     }
 
-    const int32_t tok      = tid >> 2;          // 0..63
-    const int32_t col8     = (tid & 3) << 3;    // 0, 8, 16, 24
+    const int32_t tok      = wide ? (tid >> 1) : (tid >> 2);
+    const int32_t col8     = wide ? ((tid & 1) << 4) : ((tid & 3) << 3);
     const int32_t x_row_st = (tok < col_n)
                                  ? ((a.grouped != 0 && a.k0_div > 0) ? (a.mm.cols[out_col0 + tok] / a.k0_div)
                                                                      : (col_base + tok))
@@ -1167,55 +1282,23 @@ Q4_DEV void q4k_fitq_tc_v70_bn64_impl(const q4_item & it, unsigned char * lds, c
     const int32_t a_row_off = (lane & 3) + ((lane & 16) ? 4 : 0) + ((lane & 4) ? 8 : 0);
     const int32_t b_row_off = (lane & 3) + ((lane & 16) ? 4 : 0) + ((lane & 8) ? 8 : 0);
     const bool    col1_on   = (wn + 16 < col_n);
+    const int32_t d_r_base  = (lane & 1) + ((lane & 16) ? 4 : 0) + ((lane & 4) ? 8 : 0);
+    const int32_t d_c_base  = ((lane & 2) ? 2 : 0) + ((lane & 8) ? 8 : 0);
+    const int32_t r_base    = lane << 2;
 
-    float   c[2][2][8];
-    int32_t acc[2][2][8];
-    (void) acc;
+    float c[2][4][8];
     Q4_UNROLL for (int i = 0; i < 2; ++i) {
-        Q4_UNROLL for (int j = 0; j < 2; ++j) {
+        Q4_UNROLL for (int j = 0; j < 4; ++j) {
             Q4_UNROLL for (int e = 0; e < 8; ++e) {
                 c[i][j][e] = 0.0f;
-                if constexpr (FOLD) {
-                    acc[i][j][e] = 0;
-                }
             }
         }
     }
 
     q4k_fitq_tc_v70_bn64_kloop<FOLD, CODE>(it, K, n_kt, n_k32, code, tb, base, d_off_str, my_raw_r0, x_base, tok,
-                                           col8, wid, rr, kh, wm, wn, a_row_off, b_row_off, narrow, col1_on, ws_lds,
-                                           xh_lds, c, acc);
-    q4_sync(it);
-
-    // One-pass int32 epilogue: c_lds[64][128] = 32 KiB (statically unrolled so c/acc stay 100% in registers!)
-    const int32_t   d_r_base = (lane & 1) + ((lane & 16) ? 4 : 0) + ((lane & 4) ? 8 : 0);
-    const int32_t   d_c_base = ((lane & 2) ? 2 : 0) + ((lane & 8) ? 8 : 0);
-    int32_t * const c_lds    = reinterpret_cast<int32_t *>(lds);
-    Q4_UNROLL for (int i = 0; i < 2; ++i) {
-        if (i == 0 || !narrow) {
-            Q4_UNROLL for (int j = 0; j < 2; ++j) {
-                if (j == 0 || col1_on) {
-                    const int32_t r0 = wm + i * 16 + d_r_base;
-                    const int32_t c0 = wn + j * 16 + d_c_base;
-                    auto val = [&](int e) -> int32_t {
-                        if constexpr (FOLD) {
-                            return acc[i][j][e];
-                        } else {
-                            return __float2int_rn(c[i][j][e]);
-                        }
-                    };
-                    c_lds[(c0 + 0) * 128 + (r0 + 0)] = val(0);
-                    c_lds[(c0 + 1) * 128 + (r0 + 0)] = val(1);
-                    c_lds[(c0 + 0) * 128 + (r0 + 2)] = val(2);
-                    c_lds[(c0 + 1) * 128 + (r0 + 2)] = val(3);
-                    c_lds[(c0 + 4) * 128 + (r0 + 0)] = val(4);
-                    c_lds[(c0 + 5) * 128 + (r0 + 0)] = val(5);
-                    c_lds[(c0 + 4) * 128 + (r0 + 2)] = val(6);
-                    c_lds[(c0 + 5) * 128 + (r0 + 2)] = val(7);
-                }
-            }
-        }
-    }
+                                           col8, wid, rr, kh, wm, wn, a_row_off, b_row_off, narrow, col1_on, wide,
+                                           col_n, m_valid, d_r_base, d_c_base, r_base, a, log_m0, N, col_base,
+                                           out_col0, ws_lds, xh_lds, c);
     q4_sync(it);
 
     int32_t ep_strip_raw_r0 = -1;
@@ -1229,9 +1312,8 @@ Q4_DEV void q4k_fitq_tc_v70_bn64_impl(const q4_item & it, unsigned char * lds, c
             ep_strip_raw_r0            = (d_rb > 0) ? (rb * d_rb + (lr - lb * d_rb)) : lr;
         }
     }
-    const uint16_t * const s_row_ptr       = reinterpret_cast<const uint16_t *>(base + dp->off_s_row);
+    const uint16_t * const s_row_ptr = reinterpret_cast<const uint16_t *>(base + dp->off_s_row);
     const int32_t          rr_in_st  = (lane & 3) << 2;
-    const int32_t          r_base    = lane << 2;
     const int32_t          raw_base  = ep_strip_raw_r0 >= 0 ? (ep_strip_raw_r0 + rr_in_st) : -1;
     float                  sr0 = 0.0f, sr1 = 0.0f, sr2 = 0.0f, sr3 = 0.0f;
     if (raw_base >= 0) {
@@ -1253,46 +1335,129 @@ Q4_DEV void q4k_fitq_tc_v70_bn64_impl(const q4_item & it, unsigned char * lds, c
         sign_mask = (out_signs[raw_base >> 5] >> (raw_base & 31)) & 0xFu;
     }
 
-    for (int32_t t = wid; t < col_n; t += 8) {
-        const int4    dv    = *reinterpret_cast<const int4 *>(c_lds + t * 128 + r_base);
-        const int32_t x_idx = (a.grouped != 0 && a.k0_div > 0)
-                                  ? (a.mm.cols[out_col0 + t] / a.k0_div)
-                                  : (col_base + t);
-        const float   xs     = a.x_scale[x_idx];
-        const float   xsum_f = (float) a.x_sum[x_idx];
-        const float   us     = unit * xs;
-        const float   bias   = centre_s8 * xsum_f;
-
-        float v0, v1, v2, v3;
-        q4k_fitq_epi_128_warp32(it, lane, dv.x, dv.y, dv.z, dv.w, bias, us, sr0, sr1, sr2, sr3,
-                                fused_128, sign_mask, v0, v1, v2, v3);
-
-        if (fused_128) {
-            const int32_t oc = out_col0 + t;
-            if (a.mm.epi == q4_epi_bf16) {
-                q4k_fitq_store_epi4_bf16(a.mm, log_m0 + r_base, oc, v0, v1, v2, v3);
-            } else {
-                q4k_fitq_store_epi(a.mm, log_m0 + r_base + 0, oc, v0);
-                q4k_fitq_store_epi(a.mm, log_m0 + r_base + 1, oc, v1);
-                q4k_fitq_store_epi(a.mm, log_m0 + r_base + 2, oc, v2);
-                q4k_fitq_store_epi(a.mm, log_m0 + r_base + 3, oc, v3);
-            }
-        } else if (a.direct_out != 0) {
-            const int32_t oc = out_col0 + t;
-            if (a.mm.epi == q4_epi_bf16 && r_base + 3 < m_valid) {
-                q4k_fitq_store_epi4_bf16(a.mm, log_m0 + r_base, oc, v0, v1, v2, v3);
-            } else {
-                if (r_base + 0 < m_valid) q4k_fitq_store_epi(a.mm, log_m0 + r_base + 0, oc, v0);
-                if (r_base + 1 < m_valid) q4k_fitq_store_epi(a.mm, log_m0 + r_base + 1, oc, v1);
-                if (r_base + 2 < m_valid) q4k_fitq_store_epi(a.mm, log_m0 + r_base + 2, oc, v2);
-                if (r_base + 3 < m_valid) q4k_fitq_store_epi(a.mm, log_m0 + r_base + 3, oc, v3);
+    int32_t * const c_lds      = reinterpret_cast<int32_t *>(lds);
+    const bool      has_folded = FOLD && (n_k32 > 32);
+    const int       n_halves   = wide ? 2 : 1;
+    for (int half = 0; half < n_halves; ++half) {
+        if (wide) {
+            if ((wid & 1) == half) {
+                Q4_UNROLL for (int i = 0; i < 2; ++i) {
+                    Q4_UNROLL for (int j = 0; j < 4; ++j) {
+                        const int32_t r0 = wm + i * 16 + d_r_base;
+                        const int32_t c0 = j * 16 + d_c_base;
+                        c_lds[(c0 + 0) * 128 + (r0 + 0)] = __float2int_rn(c[i][j][0]);
+                        c_lds[(c0 + 1) * 128 + (r0 + 0)] = __float2int_rn(c[i][j][1]);
+                        c_lds[(c0 + 0) * 128 + (r0 + 2)] = __float2int_rn(c[i][j][2]);
+                        c_lds[(c0 + 1) * 128 + (r0 + 2)] = __float2int_rn(c[i][j][3]);
+                        c_lds[(c0 + 4) * 128 + (r0 + 0)] = __float2int_rn(c[i][j][4]);
+                        c_lds[(c0 + 5) * 128 + (r0 + 0)] = __float2int_rn(c[i][j][5]);
+                        c_lds[(c0 + 4) * 128 + (r0 + 2)] = __float2int_rn(c[i][j][6]);
+                        c_lds[(c0 + 5) * 128 + (r0 + 2)] = __float2int_rn(c[i][j][7]);
+                    }
+                }
             }
         } else {
-            float * dst = a.part_f32 + (int64_t) (col_base + t) * N + log_m0 + r_base;
-            if (r_base + 0 < m_valid) dst[0] = v0;
-            if (r_base + 1 < m_valid) dst[1] = v1;
-            if (r_base + 2 < m_valid) dst[2] = v2;
-            if (r_base + 3 < m_valid) dst[3] = v3;
+            Q4_UNROLL for (int i = 0; i < 2; ++i) {
+                if (i == 0 || !narrow) {
+                    Q4_UNROLL for (int j = 0; j < 2; ++j) {
+                        if (j == 0 || col1_on) {
+                            const int32_t r0 = wm + i * 16 + d_r_base;
+                            const int32_t c0 = wn + j * 16 + d_c_base;
+                            c_lds[(c0 + 0) * 128 + (r0 + 0)] = __float2int_rn(c[i][j][0]);
+                            c_lds[(c0 + 1) * 128 + (r0 + 0)] = __float2int_rn(c[i][j][1]);
+                            c_lds[(c0 + 0) * 128 + (r0 + 2)] = __float2int_rn(c[i][j][2]);
+                            c_lds[(c0 + 1) * 128 + (r0 + 2)] = __float2int_rn(c[i][j][3]);
+                            c_lds[(c0 + 4) * 128 + (r0 + 0)] = __float2int_rn(c[i][j][4]);
+                            c_lds[(c0 + 5) * 128 + (r0 + 0)] = __float2int_rn(c[i][j][5]);
+                            c_lds[(c0 + 4) * 128 + (r0 + 2)] = __float2int_rn(c[i][j][6]);
+                            c_lds[(c0 + 5) * 128 + (r0 + 2)] = __float2int_rn(c[i][j][7]);
+                        }
+                    }
+                }
+            }
+        }
+        q4_sync(it);
+
+        const int32_t h_off = half * 64;
+        const int32_t h_n   = (col_n - h_off) < 64 ? (col_n - h_off) : 64;
+        for (int32_t t = wid; t < h_n; t += 8) {
+            const int32_t t_abs = h_off + t;
+            int4          dv    = *reinterpret_cast<const int4 *>(c_lds + t * 128 + r_base);
+            if (has_folded) {
+                const int32_t * prev_p = nullptr;
+                if (a.direct_out != 0) {
+                    const int32_t oc = out_col0 + t_abs;
+                    const int32_t ct = (a.mm.cols != nullptr) ? a.mm.cols[oc] : oc;
+                    prev_p           = reinterpret_cast<const int32_t *>(a.mm.y) + (int64_t) ct * a.mm.ldy + log_m0 + r_base;
+                } else {
+                    prev_p = reinterpret_cast<const int32_t *>(a.part_f32) + (int64_t) (col_base + t_abs) * N + log_m0 + r_base;
+                }
+                if (r_base + 3 < m_valid && (((uintptr_t) prev_p) & 15u) == 0u) {
+                    const int4 prev = *reinterpret_cast<const int4 *>(prev_p);
+                    dv.x += prev.x;
+                    dv.y += prev.y;
+                    dv.z += prev.z;
+                    dv.w += prev.w;
+                } else {
+                    if (r_base + 0 < m_valid) dv.x += prev_p[0];
+                    if (r_base + 1 < m_valid) dv.y += prev_p[1];
+                    if (r_base + 2 < m_valid) dv.z += prev_p[2];
+                    if (r_base + 3 < m_valid) dv.w += prev_p[3];
+                }
+            }
+            const int32_t x_idx = (a.grouped != 0 && a.k0_div > 0)
+                                      ? (a.mm.cols[out_col0 + t_abs] / a.k0_div)
+                                      : (col_base + t_abs);
+            const float   xs     = a.x_scale[x_idx];
+            const float   xsum_f = (float) a.x_sum[x_idx];
+            const float   us     = unit * xs;
+            const float   bias   = centre_s8 * xsum_f;
+
+            float v0, v1, v2, v3;
+            q4k_fitq_epi_128_warp32(it, lane, dv.x, dv.y, dv.z, dv.w, bias, us, sr0, sr1, sr2, sr3,
+                                    fused_128, sign_mask, v0, v1, v2, v3);
+
+            if (fused_128) {
+                const int32_t oc = out_col0 + t_abs;
+                if (a.mm.epi == q4_epi_bf16) {
+                    q4k_fitq_store_epi4_bf16(a.mm, log_m0 + r_base, oc, v0, v1, v2, v3);
+                } else if (a.mm.epi == q4_epi_none) {
+                    const int32_t ct  = (a.mm.cols != nullptr) ? a.mm.cols[oc] : oc;
+                    float *       dst = a.mm.y + (int64_t) ct * a.mm.ldy + log_m0 + r_base;
+                    if ((((uintptr_t) dst) & 15u) == 0u) {
+                        *reinterpret_cast<float4 *>(dst) = make_float4(v0, v1, v2, v3);
+                    } else {
+                        dst[0] = v0;
+                        dst[1] = v1;
+                        dst[2] = v2;
+                        dst[3] = v3;
+                    }
+                } else {
+                    q4k_fitq_store_epi(a.mm, log_m0 + r_base + 0, oc, v0);
+                    q4k_fitq_store_epi(a.mm, log_m0 + r_base + 1, oc, v1);
+                    q4k_fitq_store_epi(a.mm, log_m0 + r_base + 2, oc, v2);
+                    q4k_fitq_store_epi(a.mm, log_m0 + r_base + 3, oc, v3);
+                }
+            } else if (a.direct_out != 0) {
+                const int32_t oc = out_col0 + t_abs;
+                if (a.mm.epi == q4_epi_bf16 && r_base + 3 < m_valid) {
+                    q4k_fitq_store_epi4_bf16(a.mm, log_m0 + r_base, oc, v0, v1, v2, v3);
+                } else {
+                    if (r_base + 0 < m_valid) q4k_fitq_store_epi(a.mm, log_m0 + r_base + 0, oc, v0);
+                    if (r_base + 1 < m_valid) q4k_fitq_store_epi(a.mm, log_m0 + r_base + 1, oc, v1);
+                    if (r_base + 2 < m_valid) q4k_fitq_store_epi(a.mm, log_m0 + r_base + 2, oc, v2);
+                    if (r_base + 3 < m_valid) q4k_fitq_store_epi(a.mm, log_m0 + r_base + 3, oc, v3);
+                }
+            } else {
+                float * dst = a.part_f32 + (int64_t) (col_base + t_abs) * N + log_m0 + r_base;
+                if (r_base + 0 < m_valid) dst[0] = v0;
+                if (r_base + 1 < m_valid) dst[1] = v1;
+                if (r_base + 2 < m_valid) dst[2] = v2;
+                if (r_base + 3 < m_valid) dst[3] = v3;
+            }
+        }
+        if (half + 1 < n_halves) {
+            q4_sync(it);
         }
     }
 #else
@@ -1552,18 +1717,28 @@ Q4_DEV void q4k_fitq_tc_v70_bn128_impl(const q4_item & it, unsigned char * lds, 
     const int32_t b_row_off = (lane & 3) + ((lane & 16) ? 4 : 0) + ((lane & 8) ? 8 : 0);
     const bool    warp_on   = (wn < col_n);
 
-    float   c[2][4][8];
-    int32_t acc[2][4][8];
+    float c[2][4][8];
     Q4_UNROLL for (int i = 0; i < 2; ++i) {
         Q4_UNROLL for (int j = 0; j < 4; ++j) {
             Q4_UNROLL for (int e = 0; e < 8; ++e) {
                 c[i][j][e] = 0.0f;
-                if constexpr (FOLD) {
-                    acc[i][j][e] = 0;
-                }
             }
         }
     }
+
+    const int32_t   d_r_base = (lane & 1) + ((lane & 16) ? 4 : 0) + ((lane & 4) ? 8 : 0);
+    const int32_t   d_c_base = ((lane & 2) ? 2 : 0) + ((lane & 8) ? 8 : 0);
+    int32_t * const c_lds    = reinterpret_cast<int32_t *>(lds);  // 64 * 128 * 4 = 32 KiB
+    const int32_t   r_base   = lane << 2;
+    const int       n_halves = (col_n > 64) ? 2 : 1;
+    auto fold_ptr = [&](int32_t t_abs) -> int32_t * {
+        if (a.direct_out != 0) {
+            const int32_t oc = out_col0 + t_abs;
+            const int32_t ct = (a.mm.cols != nullptr) ? a.mm.cols[oc] : oc;
+            return reinterpret_cast<int32_t *>(a.mm.y) + (int64_t) ct * a.mm.ldy + log_m0;
+        }
+        return reinterpret_cast<int32_t *>(a.part_f32) + (int64_t) (col_base + t_abs) * N + log_m0;
+    };
 
     const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
     auto store_x = [&](int buf, int32_t k_abs, uint4 xv) {
@@ -1618,7 +1793,8 @@ Q4_DEV void q4k_fitq_tc_v70_bn128_impl(const q4_item & it, unsigned char * lds, 
         }
 
         if (warp_on) {
-            Q4_UNROLL for (int kc = 0; kc < 4; ++kc) {
+            #pragma unroll 1
+            for (int kc = 0; kc < 4; ++kc) {
                 const uint4 a0 = *reinterpret_cast<const uint4 *>(ws_cur + q4k_fitq_v70_swz32(wm + 0 + a_row_off, kc));
                 const uint4 a1 = *reinterpret_cast<const uint4 *>(ws_cur + q4k_fitq_v70_swz32(wm + 16 + a_row_off, kc));
                 Q4_UNROLL for (int j = 0; j < 4; ++j) {
@@ -1632,14 +1808,52 @@ Q4_DEV void q4k_fitq_tc_v70_bn128_impl(const q4_item & it, unsigned char * lds, 
         }
 
         if constexpr (FOLD) {
-            if (((ks + 1) & 31) == 0 || ks + 1 == n_k32) {
-                Q4_UNROLL for (int i = 0; i < 2; ++i) {
-                    Q4_UNROLL for (int j = 0; j < 4; ++j) {
-                        Q4_UNROLL for (int e = 0; e < 8; ++e) {
-                            acc[i][j][e] += __float2int_rn(c[i][j][e]);
-                            c[i][j][e] = 0.0f;
+            if (((ks + 1) & 31) == 0 && ks + 1 < n_k32) {
+                const bool first_fold = (ks == 31);
+                q4_sync(it);
+                for (int half = 0; half < n_halves; ++half) {
+                    if ((wid & 1) == half && warp_on) {
+                        Q4_UNROLL for (int i = 0; i < 2; ++i) {
+                            Q4_UNROLL for (int j = 0; j < 4; ++j) {
+                                const int32_t r0 = wm + i * 16 + d_r_base;
+                                const int32_t c0 = j * 16 + d_c_base;
+                                c_lds[(c0 + 0) * 128 + (r0 + 0)] = __float2int_rn(c[i][j][0]);
+                                c_lds[(c0 + 1) * 128 + (r0 + 0)] = __float2int_rn(c[i][j][1]);
+                                c_lds[(c0 + 0) * 128 + (r0 + 2)] = __float2int_rn(c[i][j][2]);
+                                c_lds[(c0 + 1) * 128 + (r0 + 2)] = __float2int_rn(c[i][j][3]);
+                                c_lds[(c0 + 4) * 128 + (r0 + 0)] = __float2int_rn(c[i][j][4]);
+                                c_lds[(c0 + 5) * 128 + (r0 + 0)] = __float2int_rn(c[i][j][5]);
+                                c_lds[(c0 + 4) * 128 + (r0 + 2)] = __float2int_rn(c[i][j][6]);
+                                c_lds[(c0 + 5) * 128 + (r0 + 2)] = __float2int_rn(c[i][j][7]);
+                                Q4_UNROLL for (int e = 0; e < 8; ++e) {
+                                    c[i][j][e] = 0.0f;
+                                }
+                            }
                         }
                     }
+                    q4_sync(it);
+                    const int32_t h_off = half * 64;
+                    const int32_t h_n   = (col_n - h_off) < 64 ? (col_n - h_off) : 64;
+                    for (int32_t t = wid; t < h_n; t += 8) {
+                        int4          dv  = *reinterpret_cast<const int4 *>(c_lds + t * 128 + r_base);
+                        int32_t *     dst = fold_ptr(h_off + t) + r_base;
+                        if (r_base + 3 < m_valid && (((uintptr_t) dst) & 15u) == 0u) {
+                            if (!first_fold) {
+                                const int4 prev = *reinterpret_cast<const int4 *>(dst);
+                                dv.x += prev.x;
+                                dv.y += prev.y;
+                                dv.z += prev.z;
+                                dv.w += prev.w;
+                            }
+                            *reinterpret_cast<int4 *>(dst) = dv;
+                        } else {
+                            if (r_base + 0 < m_valid) dst[0] = first_fold ? dv.x : (dst[0] + dv.x);
+                            if (r_base + 1 < m_valid) dst[1] = first_fold ? dv.y : (dst[1] + dv.y);
+                            if (r_base + 2 < m_valid) dst[2] = first_fold ? dv.z : (dst[2] + dv.z);
+                            if (r_base + 3 < m_valid) dst[3] = first_fold ? dv.w : (dst[3] + dv.w);
+                        }
+                    }
+                    q4_sync(it);
                 }
             }
         }
@@ -1660,13 +1874,9 @@ Q4_DEV void q4k_fitq_tc_v70_bn128_impl(const q4_item & it, unsigned char * lds, 
     q4_sync(it);
 
     const int32_t          ep_strip_raw_r0 = strip_raw_r0(lane >> 2);
-    const int32_t          d_r_base        = (lane & 1) + ((lane & 16) ? 4 : 0) + ((lane & 4) ? 8 : 0);
-    const int32_t          d_c_base        = ((lane & 2) ? 2 : 0) + ((lane & 8) ? 8 : 0);
-    int32_t * const        c_lds           = reinterpret_cast<int32_t *>(lds);  // 64 * 128 * 4 = 32 KiB
     const uint16_t * const s_row_ptr       = reinterpret_cast<const uint16_t *>(base + dp->off_s_row);
-    const int32_t          rr_in_st  = (lane & 3) << 2;
-    const int32_t          r_base    = lane << 2;
-    const int32_t          raw_base  = ep_strip_raw_r0 >= 0 ? (ep_strip_raw_r0 + rr_in_st) : -1;
+    const int32_t          rr_in_st        = (lane & 3) << 2;
+    const int32_t          raw_base        = ep_strip_raw_r0 >= 0 ? (ep_strip_raw_r0 + rr_in_st) : -1;
     float                  sr0 = 0.0f, sr1 = 0.0f, sr2 = 0.0f, sr3 = 0.0f;
     if (raw_base >= 0) {
         if (r_base + 0 < m_valid) sr0 = q4_f16_to_f32(s_row_ptr[raw_base + 0]);
@@ -1687,28 +1897,21 @@ Q4_DEV void q4k_fitq_tc_v70_bn128_impl(const q4_item & it, unsigned char * lds, 
         sign_mask = (out_signs[raw_base >> 5] >> (raw_base & 31)) & 0xFu;
     }
 
-    const int n_halves = (col_n > 64) ? 2 : 1;
+    const bool has_folded = FOLD && (n_k32 > 32);
     for (int half = 0; half < n_halves; ++half) {
         if ((wid & 1) == half && warp_on) {
             Q4_UNROLL for (int i = 0; i < 2; ++i) {
                 Q4_UNROLL for (int j = 0; j < 4; ++j) {
                     const int32_t r0 = wm + i * 16 + d_r_base;
                     const int32_t c0 = j * 16 + d_c_base;
-                    auto val = [&](int e) -> int32_t {
-                        if constexpr (FOLD) {
-                            return acc[i][j][e];
-                        } else {
-                            return __float2int_rn(c[i][j][e]);
-                        }
-                    };
-                    c_lds[(c0 + 0) * 128 + (r0 + 0)] = val(0);
-                    c_lds[(c0 + 1) * 128 + (r0 + 0)] = val(1);
-                    c_lds[(c0 + 0) * 128 + (r0 + 2)] = val(2);
-                    c_lds[(c0 + 1) * 128 + (r0 + 2)] = val(3);
-                    c_lds[(c0 + 4) * 128 + (r0 + 0)] = val(4);
-                    c_lds[(c0 + 5) * 128 + (r0 + 0)] = val(5);
-                    c_lds[(c0 + 4) * 128 + (r0 + 2)] = val(6);
-                    c_lds[(c0 + 5) * 128 + (r0 + 2)] = val(7);
+                    c_lds[(c0 + 0) * 128 + (r0 + 0)] = __float2int_rn(c[i][j][0]);
+                    c_lds[(c0 + 1) * 128 + (r0 + 0)] = __float2int_rn(c[i][j][1]);
+                    c_lds[(c0 + 0) * 128 + (r0 + 2)] = __float2int_rn(c[i][j][2]);
+                    c_lds[(c0 + 1) * 128 + (r0 + 2)] = __float2int_rn(c[i][j][3]);
+                    c_lds[(c0 + 4) * 128 + (r0 + 0)] = __float2int_rn(c[i][j][4]);
+                    c_lds[(c0 + 5) * 128 + (r0 + 0)] = __float2int_rn(c[i][j][5]);
+                    c_lds[(c0 + 4) * 128 + (r0 + 2)] = __float2int_rn(c[i][j][6]);
+                    c_lds[(c0 + 5) * 128 + (r0 + 2)] = __float2int_rn(c[i][j][7]);
                 }
             }
         }
@@ -1717,8 +1920,23 @@ Q4_DEV void q4k_fitq_tc_v70_bn128_impl(const q4_item & it, unsigned char * lds, 
         const int32_t h_off = half * 64;
         const int32_t h_n   = (col_n - h_off) < 64 ? (col_n - h_off) : 64;
         for (int32_t t = wid; t < h_n; t += 8) {
-            const int32_t t_abs  = h_off + t;
-            const int4    dv     = *reinterpret_cast<const int4 *>(c_lds + t * 128 + r_base);
+            const int32_t t_abs = h_off + t;
+            int4          dv    = *reinterpret_cast<const int4 *>(c_lds + t * 128 + r_base);
+            if (has_folded) {
+                const int32_t * prev_p = fold_ptr(t_abs) + r_base;
+                if (r_base + 3 < m_valid && (((uintptr_t) prev_p) & 15u) == 0u) {
+                    const int4 prev = *reinterpret_cast<const int4 *>(prev_p);
+                    dv.x += prev.x;
+                    dv.y += prev.y;
+                    dv.z += prev.z;
+                    dv.w += prev.w;
+                } else {
+                    if (r_base + 0 < m_valid) dv.x += prev_p[0];
+                    if (r_base + 1 < m_valid) dv.y += prev_p[1];
+                    if (r_base + 2 < m_valid) dv.z += prev_p[2];
+                    if (r_base + 3 < m_valid) dv.w += prev_p[3];
+                }
+            }
             const float   xs     = a.x_scale[col_base + t_abs];
             const float   xsum_f = (float) a.x_sum[col_base + t_abs];
             const float   us     = unit * xs;
@@ -1730,10 +1948,23 @@ Q4_DEV void q4k_fitq_tc_v70_bn128_impl(const q4_item & it, unsigned char * lds, 
 
             if (fused_128) {
                 const int32_t oc = out_col0 + t_abs;
-                q4k_fitq_store_epi(a.mm, log_m0 + r_base + 0, oc, v0);
-                q4k_fitq_store_epi(a.mm, log_m0 + r_base + 1, oc, v1);
-                q4k_fitq_store_epi(a.mm, log_m0 + r_base + 2, oc, v2);
-                q4k_fitq_store_epi(a.mm, log_m0 + r_base + 3, oc, v3);
+                if (a.mm.epi == q4_epi_none) {
+                    const int32_t ct  = (a.mm.cols != nullptr) ? a.mm.cols[oc] : oc;
+                    float *       dst = a.mm.y + (int64_t) ct * a.mm.ldy + log_m0 + r_base;
+                    if ((((uintptr_t) dst) & 15u) == 0u) {
+                        *reinterpret_cast<float4 *>(dst) = make_float4(v0, v1, v2, v3);
+                    } else {
+                        dst[0] = v0;
+                        dst[1] = v1;
+                        dst[2] = v2;
+                        dst[3] = v3;
+                    }
+                } else {
+                    q4k_fitq_store_epi(a.mm, log_m0 + r_base + 0, oc, v0);
+                    q4k_fitq_store_epi(a.mm, log_m0 + r_base + 1, oc, v1);
+                    q4k_fitq_store_epi(a.mm, log_m0 + r_base + 2, oc, v2);
+                    q4k_fitq_store_epi(a.mm, log_m0 + r_base + 3, oc, v3);
+                }
             } else if (a.direct_out != 0) {
                 const int32_t oc = out_col0 + t_abs;
                 if (r_base + 0 < m_valid) q4k_fitq_store_epi(a.mm, log_m0 + r_base + 0, oc, v0);

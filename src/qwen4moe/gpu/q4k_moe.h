@@ -438,6 +438,38 @@ template <int NT>
 Q4_DEV void q4k_moe_scan(const q4_item & it, unsigned char * lds, const q4a_moe & a) {
     static_assert(NT % 64 == 0 && NT <= Q4_NT_MAX, "q4k_moe_scan: 64 to Q4_NT_MAX threads, a multiple of 64");
     (void) lds;
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 700
+    __shared__ int32_t s_n;
+    if (it.tid() == 0) {
+        const int tmax = (a.zero_counts == 2) ? 128 : 64;
+        int64_t   off  = 0;
+        int32_t   n    = 0;
+        for (int e = 0; e < a.n_expert; ++e) {
+            const int c = a.counts[e];
+            a.counts[e] = (int32_t) off;
+            for (int k = 0; k < c; k += tmax) {
+                if (n < a.n_tiles) {
+                    a.tiles[(int64_t) n * 3 + 0] = e;
+                    a.tiles[(int64_t) n * 3 + 1] = (int32_t) (off + k);
+                    a.tiles[(int64_t) n * 3 + 2] = c - k < tmax ? c - k : tmax;
+                }
+                ++n;
+            }
+            off += c;
+        }
+        if (a.n_tiles_used != nullptr) {
+            *a.n_tiles_used = n;
+        }
+        s_n = n;
+    }
+    q4_sync(it);
+    const int32_t n = s_n;
+    for (int32_t k = n + it.tid(); k < a.n_tiles; k += NT) {
+        a.tiles[(int64_t) k * 3 + 0] = -1;
+        a.tiles[(int64_t) k * 3 + 1] = 0;
+        a.tiles[(int64_t) k * 3 + 2] = 0;
+    }
+#else
     if (it.tid() != 0) {
         return;
     }
@@ -464,6 +496,7 @@ Q4_DEV void q4k_moe_scan(const q4_item & it, unsigned char * lds, const q4a_moe 
     if (a.n_tiles_used != nullptr) {
         *a.n_tiles_used = n;
     }
+#endif
 }
 
 // grid (T): bucket[counts[e]++] = the slot, so the slots of one expert sit together in the order the atomics gave

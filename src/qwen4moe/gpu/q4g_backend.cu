@@ -99,7 +99,8 @@ void q4g_pf_check();
 void q4g_fitq_mm(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_t scratch_floats, const q4_gpu_caps * caps,
                  bool fast);
 void q4g_fitq_mm_fast_swiglu_bf16(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_t scratch_floats,
-                                  const q4_gpu_caps * caps);
+                                  const q4_gpu_caps * caps, int32_t tile_max = 64);
+bool q4g_fitq_v70_tile128_ok(const q4a_moe & a, const q4_gpu_caps * caps);
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
 void q4g_fitq_mm_bp4_hip(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_t scratch_floats,
                          const q4_gpu_caps * caps, int32_t full_n_out, float max_lo_n2, void * ctrl_dev,
@@ -1891,6 +1892,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         }
         const q4_gpu_caps & gc        = gpu_caps(l.dev);
         const bool          down_bf16 = (q4_moe_bf16_mode() >= 2) && q4g_fitq_moe_pf_down_can_bf16(e, &gc);
+        const bool          v70_t128  = q4g_fitq_v70_tile128_ok(e, &gc);
         q4a_mm              a{};
         a.w       = e.down;
         a.x       = e.act;
@@ -1901,14 +1903,14 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         a.epi     = down_bf16 ? q4_epi_bf16 : q4_epi_none;
         a.cols    = e.bucket;
         a.tiles   = e.tiles;
-        a.n_tiles = e.n_tiles;
+        a.n_tiles = v70_t128 ? std::min<int32_t>(e.n_tiles, e.n_expert + (e.T * e.k_il) / 128) : e.n_tiles;
         const uint64_t min_f =
             q4_fitq_mm_min_floats(a.T, a.w.n_in, a.w.n_out, a.w.fitq_rot_out, true, true, &gc);
         uint64_t cap_f = 0;
         float *  buf   = fitq_buf(l.dev, min_f, cap_f);
         {
             pf_span pf(*this, l, PF_GEMM_GROUP, true);
-            q4g_fitq_mm_fast_swiglu_bf16(st(l), a, buf, cap_f, &gc);
+            q4g_fitq_mm_fast_swiglu_bf16(st(l), a, buf, cap_f, &gc, v70_t128 ? 128 : 64);
         }
         q4a_fb c = comb;
         c.op     = down_bf16 ? q4fb_moe_comb_bf16 : q4fb_moe_comb;
@@ -2020,6 +2022,15 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
     void moe_scan(const q4_launch & l, const q4a_moe & a) override {
         pf_span pf(*this, l, PF_MOE_DISP, a.T > 8);
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        if (fitq_fast_ && (tls().fast || tls().prompt_fast) && q4_moe_bf16_mode() >= 1 &&
+            q4g_fitq_v70_tile128_ok(a, &gpu_caps(l.dev))) {
+            q4a_moe a128    = a;
+            a128.zero_counts = 2;
+            q4g_moe_scan(st(l), a128);
+            return;
+        }
+#endif
         q4g_moe_scan(st(l), a);
     }
     void moe_fill(const q4_launch & l, const q4a_moe & a) override {

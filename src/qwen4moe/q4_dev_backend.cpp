@@ -2905,6 +2905,7 @@ class dev_backend final : public q4::backend {
             pt.f           = q4_fwd();
             pt.f.fast      = fast_mask_;
             pt.f.kernels2  = kernels2_on;
+            pt.f.is_sm70   = (pt.di.cc == 70);
             pt.f.prefill   = prefill_;
             pt.f.host_sel  = host_sel;
             pt.f.sel_log   = swap_on_;
