@@ -651,6 +651,15 @@ size_t sampler::filter(const float * src) {
         }
         have1 = true;
     }
+    return cut(n, sorted, have1, total1, lmax);
+}
+
+// Steps 4-6 over cand_[0, n): in better() order when sorted (else id order), with the weights at temperature 1
+// when have1 (their sum total1), lmax the largest logit among them.
+size_t sampler::cut(size_t n, bool sorted, bool have1, uint64_t total1, float lmax) {
+    cand *     c     = cand_.data();
+    const bool use_p = p_.top_p < 1.0f;
+    const bool use_m = p_.min_p > 0.0f;
 
     // step 4: top_p, at temperature 1
     if (use_p) {
@@ -715,6 +724,22 @@ size_t sampler::filter(const float * src) {
     return n;
 }
 
+int32_t sampler::draw(size_t n) {
+    const uint64_t target = sampling_detail::mulhi64(rng_.next(), wsum_);  // uniform in [0, wsum_)
+    ++draws_;
+    const cand * c   = cand_.data();
+    uint64_t     run = 0;
+    int32_t      id  = c[n - 1].id;
+    for (size_t j = 0; j < n; ++j) {
+        run += c[j].w;
+        if (run > target) {
+            id = c[j].id;
+            break;
+        }
+    }
+    return id;
+}
+
 int32_t sampler::sample(const float * logits, logprob_out * lp) {
     const float * src = adjusted(logits);
     int32_t       id  = -1;
@@ -723,24 +748,39 @@ int32_t sampler::sample(const float * logits, logprob_out * lp) {
     } else {
         const size_t n = filter(src);
         if (n > 0) {
-            const uint64_t target = sampling_detail::mulhi64(rng_.next(), wsum_);  // uniform in [0, wsum_)
-            ++draws_;
-            const cand * c   = cand_.data();
-            uint64_t     run = 0;
-            id               = c[n - 1].id;
-            for (size_t j = 0; j < n; ++j) {
-                run += c[j].w;
-                if (run > target) {
-                    id = c[j].id;
-                    break;
-                }
-            }
+            id = draw(n);
         }
     }
     if (lp != nullptr) {
         fill_lp(src, id, *lp);
     }
     return id;
+}
+
+int32_t sampler::top_need() const {
+    const int32_t k = p_.top_k;
+    return !greedy_ && !adjust_ && k > 0 && k < n_vocab_ && (size_t) k <= kHeapMaxK ? k : 0;
+}
+
+// filter()'s step 3 with the heap reads the row's k best in better() order, sorts them and takes the first as lmax;
+// a row whose logits are all finite gives these very candidates, so steps 4-6 and the draw run on the same input.
+int32_t sampler::sample_top(const top_logit * t, size_t n) {
+    if (greedy_ || adjust_) {
+        bad("sample_top: the request needs the whole row");
+    }
+    cand * c = cand_.data();
+    size_t m = 0;
+    for (size_t j = 0; j < n && m < cand_.size(); ++j) {
+        const float v = finite_top(t[j].v);
+        if (v > -kInf && t[j].id >= 0 && t[j].id < n_vocab_) {
+            c[m++] = cand{ v, t[j].id, 0 };
+        }
+    }
+    if (m == 0) {
+        return -1;
+    }
+    const size_t k = cut(m, /*sorted=*/true, /*have1=*/false, 0, c[0].logit);
+    return k > 0 ? draw(k) : -1;
 }
 
 void sampler::logprobs(const float * logits, int32_t id, logprob_out & out) { fill_lp(adjusted(logits), id, out); }

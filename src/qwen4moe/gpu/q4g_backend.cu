@@ -2406,6 +2406,11 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     void embed(const q4_launch & l, const q4a_head & a) override { q4g_embed(st(l), a); }
     void mtp_in(const q4_launch & l, const q4a_head & a) override { q4g_mtp_in(st(l), a); }
     void draft_pick(const q4_launch & l, const q4a_head & a) override { q4g_draft_pick(st(l), a); }
+    bool top_rows(const q4_launch & l, const float * logits, int32_t n_rows, int32_t n_vocab, int32_t k, void * scratch,
+                  void * out_dev) override {
+        q4g_row_top(st(l), logits, n_rows, n_vocab, k, scratch, out_dev);
+        return true;
+    }
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
     bool argmax_rows(const q4_launch & l, const float * logits, int32_t n_rows, int32_t n_vocab, void * scratch,
                      int32_t * out_dev) override {
