@@ -12052,10 +12052,13 @@ struct Model::Impl {
                         xq_tok[nq++] = t;
                     }
                 }
-            for (int q = 0; q < nq; ++q)   // (DS4_LANE_PAR_QUANT's list; xq_tok is DS4_LANE_XQ's own)
-                qa.push_back({x + (size_t) xq_tok[q] * ldx, x_act_of(xq_tok[q])});
-            const int nqa = (int) qa.size(), nb = fm.gu_blk > 0 ? E / fm.gu_blk : 0;
-            if (par_q && nb > 0 && nqa * nb > 1) {   // (DS4_LANE_PAR_QUANT: jobs of bpb blocks of one row each)
+            // (DS4_LANE_PAR_QUANT only: the XQ path has its own quantizer loop further down, and quantizing
+            //  the same rows twice would race the flow's readers - so this block stays empty unless asked)
+            const int nb = fm.gu_blk > 0 ? E / fm.gu_blk : 0;
+            if (par_q && nb > 0 && nq * nb > 1) {
+                for (int q = 0; q < nq; ++q)
+                    qa.push_back({x + (size_t) xq_tok[q] * ldx, x_act_of(xq_tok[q])});
+                const int nqa = (int) qa.size();
                 const int W = std::max(1, pools[0]->size());
                 const int bpb = std::max(2, (nqa * nb + W - 1) / W), jpt = (nb + bpb - 1) / bpb;
                 pools[0]->run(nqa * jpt, [&](int j) {
@@ -12063,8 +12066,6 @@ struct Model::Impl {
                     gg::iq_cpu_quant(fm.gu_act, qa[(size_t) it].src + (size_t) b0 * fm.gu_blk, cnt * fm.gu_blk,
                                      qa[(size_t) it].dst + (size_t) b0 * fm.gu_blk_bytes);
                 });
-            } else {
-                for (const QaItem& q : qa) gg::iq_cpu_quant(fm.gu_act, q.src, E, q.dst);
             }
         }
         // DS4_LANE_XQ / MAYA_DS4_LANE_XQ=1 (off until measured): the rows' quantization as the flow
