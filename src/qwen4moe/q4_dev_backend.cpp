@@ -3946,6 +3946,9 @@ class dev_backend final : public q4::backend {
             // this part's swaps, within the time the misses of this step are worth
             const uint64_t dv = tiers_->picks_vram() - v0, d_o = tiers_->picks_other() - o0;
             double budget     = dv + d_o > 0 ? step * (double) d_o / (double) (dv + d_o) : 0.0;
+            if (chunk && pt.di.backend == "cuda" && pt.di.cc >= 60 && pt.di.cc < 70 && budget > 0.05) {
+                budget = 0.05;  // Pascal: cap mid-prompt swap churn; counts still train decode & spare_fill
+            }
 
             for (const seen_layer & sl : layers) {
                 if (sl.pt != &pt || budget <= 0.0) {

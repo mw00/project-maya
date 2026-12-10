@@ -1267,11 +1267,25 @@ bool q4_expert_tiers::swap_pair(const q4_launch & l, int ia, uint32_t a, int ib,
         const uint64_t  sb   = A.t->expert_size(a);
         uint8_t * const ram  = const_cast<uint8_t *>(A.addr[a]);  // pinned host memory of the tiers
         uint8_t * const vram = const_cast<uint8_t *>(B.addr[b]);
-        const auto      u0   = clk::now();
-        ops_.copy(l, vram, ram, (size_t) sb);  // a's bytes over the bus, from the pinned RAM slot
-        ops_.sync(l);                          // (the slot is rewritten next)
-        upload += std::chrono::duration<double>(clk::now() - u0).count();
-        std::memcpy(ram, B.t->expert_host_src(b), (size_t) sb);  // b's bytes, as the mapped file has them
+        if (plan_.drop_mmap && B.t->is_fitq()) {
+            // drop_mmap evicted clean mmap pages of VRAM experts, so read b directly from VRAM instead of
+            // page-faulting it back from disk through expert_host_src(b).
+            if (swap_tmp_.size() < (size_t) sb) {
+                swap_tmp_.resize((size_t) sb);
+            }
+            const auto u0 = clk::now();
+            ops_.copy(l, swap_tmp_.data(), vram, (size_t) sb);  // D2H b's exact bytes out of VRAM
+            ops_.copy(l, vram, ram, (size_t) sb);               // H2D a's bytes into VRAM
+            ops_.sync(l);
+            upload += std::chrono::duration<double>(clk::now() - u0).count();
+            std::memcpy(ram, swap_tmp_.data(), (size_t) sb);
+        } else {
+            const auto u0 = clk::now();
+            ops_.copy(l, vram, ram, (size_t) sb);  // a's bytes over the bus, from the pinned RAM slot
+            ops_.sync(l);                          // (the slot is rewritten next)
+            upload += std::chrono::duration<double>(clk::now() - u0).count();
+            std::memcpy(ram, B.t->expert_host_src(b), (size_t) sb);  // b's bytes, as the mapped file has them
+        }
         A.addr[a] = vram;
         B.addr[b] = ram;
     }
