@@ -455,6 +455,11 @@ class dev_backend final : public q4::backend {
             win_cap_ = 4;  // 8 GB Pascal: saves ~260 MiB of verify snapshots for +130 VRAM experts
         }
         win_cap_ = std::min<int32_t>(win_cap_, std::min<int32_t>(16, Tc_));
+        // the verify step's top-k lists in place of whole logits rows (MAYA_Q4_GPU_VERIFY_TOP=0 or off: the rows)
+        if (const char * e = std::getenv("MAYA_Q4_GPU_VERIFY_TOP")) {
+            const std::string v(e);
+            top_on_ = !(v == "0" || v == "off");
+        }
         if (win_cap_ < 2) {
             win_cap_ = 0;
         }
@@ -1142,6 +1147,9 @@ class dev_backend final : public q4::backend {
                 throw error("append: verify window must fit in one step");
             }
         }
+        if (opt.top_out) {
+            opt.top_out->clear();
+        }
         if (in.n == 0) {
             if (opt.logits_out) {
                 opt.logits_out->clear();
@@ -1165,13 +1173,19 @@ class dev_backend final : public q4::backend {
                                            (bp4_ctrl_ == nullptr || !all || in.n <= 16) &&
                                            (!split_head_ || !all || in.n <= 8);
         int64_t              cap         = std::min<int64_t>(Tc_, opt.chunk > 0 ? opt.chunk : Tc_);
+        // the verify step's top-k lists: one step's rows on one head device, every logit finite (else the rows)
+        bool want_top = opt.top_out != nullptr && opt.logits_out != nullptr && !want_argmax && top_ok_ &&
+                        top_out_dev_ != nullptr && opt.top_k >= 1 && opt.top_k <= Q4A_ROW_K && opt.top_k < V &&
+                        opt.logits != q4::logits_mode::none && !sharded_head_ && !split_head_ &&
+                        (!all || in.n <= top_cap_);
+        bool                 top_live = false;  // the rows' top lists are in top_host_
         std::vector<float>   rows;
         std::vector<int32_t> argmax_rows;
         if (all) {
             cap = std::min<int64_t>(cap, out_cap_);
             if (want_argmax) {
                 argmax_rows.resize((size_t) in.n, -1);
-            } else {
+            } else if (!want_top) {
                 rows.resize((size_t) (in.n * V));
             }
         }
@@ -1383,6 +1397,33 @@ class dev_backend final : public q4::backend {
                             }
                         }
                     } else {
+                        if (want_top && (all ? (done == 0 && n_out == in.n) : n_out == 1) && n_out <= top_cap_) {
+                            const dev_part & hp = parts_[(size_t) head_dev_];
+                            if (ops_->top_rows(hp.L, hp.f.logits, (int32_t) n_out, (int32_t) V, opt.top_k,
+                                               top_scratch_, top_out_dev_)) {
+                                top_host_.resize((size_t) n_out * (Q4A_ROW_K + 1));
+                                ops_->copy(hp.L, top_host_.data(), top_out_dev_, top_host_.size() * sizeof(q4a_top));
+                                top_live = true;
+                                for (int64_t r = 0; r < n_out; ++r) {
+                                    if (top_host_[(size_t) r * (Q4A_ROW_K + 1) + Q4A_ROW_K].v != 0.0f) {
+                                        top_live = false;  // a NaN or an infinity: the rows themselves, below
+                                    }
+                                }
+                                if (n_dev_ > 1 && parts_[0].di.backend == "hip" && tap_ids_.empty() && !swap_on_) {
+                                    hip_head_synced = true;
+                                }
+                            } else {
+                                top_ok_ = false;
+                            }
+                        }
+                        if (!top_live && want_top) {
+                            want_top = false;
+                            if (all) {
+                                rows.resize((size_t) (in.n * V));
+                            }
+                        }
+                    }
+                    if (n_out > 0 && !want_argmax && !top_live) {
                         float * dst = all ? rows.data() + done * V : (rows.resize((size_t) V), rows.data());
                         if (sharded_head_) {
                             run_sharded_head(n_out, dst);
@@ -1460,6 +1501,16 @@ class dev_backend final : public q4::backend {
         if (res.n_done == in.n && opt.logits_out != nullptr) {
             if (opt.logits == q4::logits_mode::none) {
                 opt.logits_out->clear();
+            } else if (top_live) {
+                opt.logits_out->clear();
+                const size_t n_rows = top_host_.size() / (Q4A_ROW_K + 1);
+                opt.top_out->resize(n_rows * (size_t) opt.top_k);
+                for (size_t r = 0; r < n_rows; ++r) {
+                    for (int32_t j = 0; j < opt.top_k; ++j) {
+                        const q4a_top & t                              = top_host_[r * (Q4A_ROW_K + 1) + (size_t) j];
+                        (*opt.top_out)[r * (size_t) opt.top_k + (size_t) j] = q4::top_logit{ t.v, t.id };
+                    }
+                }
             } else {
                 *opt.logits_out = std::move(rows);
             }
@@ -3159,6 +3210,13 @@ class dev_backend final : public q4::backend {
                         take(pt, (uint64_t) out_cap_ * 64ull * 16ull, "the greedy argmax scratch");
                     argmax_out_dev_ = static_cast<int32_t *>(
                         take(pt, (uint64_t) out_cap_ * sizeof(int32_t), "the greedy argmax output"));
+                }
+                if (top_on_) {
+                    top_cap_     = std::min<int32_t>(out_cap_, 16);
+                    top_scratch_ = take(pt, (uint64_t) top_cap_ * Q4A_ROW_NB * (Q4A_ROW_K + 1) * sizeof(q4a_top),
+                                        "the verify step's top-k scratch");
+                    top_out_dev_ = static_cast<q4a_top *>(
+                        take(pt, (uint64_t) top_cap_ * (Q4A_ROW_K + 1) * sizeof(q4a_top), "the verify step's top-k lists"));
                 }
                 if (n_dev_ == 1 && plan_.bp4_head_dptr != nullptr && fb_ != nullptr) {
                     bp4_ctrl_ = static_cast<uint8_t *>(take(pt, 512, "the bit-plane head control"));
@@ -5691,6 +5749,12 @@ class dev_backend final : public q4::backend {
     int32_t *                        argmax_out_dev_ = nullptr;
     uint8_t *                        bp4_ctrl_       = nullptr;
     int32_t *                        win_commit_dev_ = nullptr;
+    bool                             top_on_         = true;     // MAYA_Q4_GPU_VERIFY_TOP
+    bool                             top_ok_         = true;     // the device offers top_rows (false once refused)
+    int32_t                          top_cap_        = 0;        // rows top_rows serves in one step
+    void *                           top_scratch_    = nullptr;
+    q4a_top *                        top_out_dev_    = nullptr;
+    std::vector<q4a_top>             top_host_;
     q4w_plan                         plan_;
     std::unique_ptr<q4_expert_tiers> tiers_;
     std::unique_ptr<q4_kv_pages>     pages_;
