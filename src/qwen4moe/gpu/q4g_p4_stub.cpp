@@ -45,3 +45,7 @@ bool q4g_p4_qsa_score(void *, const q4a_qsa_sel &, unsigned, unsigned) {
 bool q4g_p4_argmax_rows(void *, const float *, int32_t, int32_t, void *, int32_t *) {
     return false;
 }
+
+bool q4g_p4_fitq_mm_bp4(void *, const q4a_mm &, float *, uint64_t, int32_t, float, void *, bool) {
+    return false;
+}

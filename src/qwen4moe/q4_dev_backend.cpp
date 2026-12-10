@@ -2846,11 +2846,13 @@ class dev_backend final : public q4::backend {
         wo.backend      = dis[0].backend;
         wo.dense8       = q4_gpu_dense8_active(q4_gpu_dense8_env(), m_.file().is_fitq(), opt_.repeatable);
         {
-            const char * e       = std::getenv("MAYA_Q4_GPU_BP_HEAD");
-            const bool   bp4_env = (e == nullptr || std::atoi(e) != 0);
+            const char * e        = std::getenv("MAYA_Q4_GPU_BP_HEAD");
+            const bool   bp4_env  = (e == nullptr || std::atoi(e) != 0);
+            const bool   bp4_arch = (dis[0].backend == "hip" && dis[0].arch.compare(0, 7, "gfx1151") == 0) ||
+                                    (dis[0].backend == "cuda" && dis[0].cc >= 61 && dis[0].cc < 70 &&
+                                     m_.hp().n_embd <= 4096);
             wo.bp4_head = bp4_env && n_dev_ == 1 && !opt_.repeatable && (fast_mask_ & q4fast_head) != 0 &&
-                          m_.file().is_fitq() && dis[0].backend == "hip" &&
-                          dis[0].arch.compare(0, 7, "gfx1151") == 0;
+                          m_.file().is_fitq() && bp4_arch;
         }
         wo.layer_counts = layer_counts;
         // experts are traded between VRAM and RAM across the layers of a device: a layer wholly in VRAM needs its
@@ -3944,6 +3946,7 @@ class dev_backend final : public q4::backend {
             // this part's swaps, within the time the misses of this step are worth
             const uint64_t dv = tiers_->picks_vram() - v0, d_o = tiers_->picks_other() - o0;
             double budget     = dv + d_o > 0 ? step * (double) d_o / (double) (dv + d_o) : 0.0;
+
             for (const seen_layer & sl : layers) {
                 if (sl.pt != &pt || budget <= 0.0) {
                     continue;

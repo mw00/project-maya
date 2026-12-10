@@ -568,7 +568,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     void set_verify_window(bool on) override { tls().verify_window = on; }
     void set_fast_class(uint32_t cls) override { tls().fast_cls = cls; }
     void set_kernels2(bool on) override { tls().kernels2 = on; }
-#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+#if (defined(Q4_GPU_HIP) || defined(Q4_GPU_CUDA)) && !defined(Q4_GPU_EMU)
     void set_bp4_head(int dev, const uint8_t * dptr, int32_t n_out, float max_lo_n2, void * ctrl) override {
         if (dev < 0) {
             return;
@@ -738,6 +738,14 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 const bp4_head_info & bh = bp4_[(size_t) l.dev];
                 q4g_fitq_mm_bp4_hip(s, a, buf, cap_f, &gc, bh.n_out, bh.max_lo_n2, bh.ctrl, tls().head_argmax);
                 return;
+            }
+#elif defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+            if (q4g_p4_compiled() && q4g_p4_cur_dev() && l.dev >= 0 && (size_t) l.dev < bp4_.size() &&
+                bp4_[(size_t) l.dev].dptr != nullptr && a.w.data == bp4_[(size_t) l.dev].dptr) {
+                const bp4_head_info & bh = bp4_[(size_t) l.dev];
+                if (q4g_p4_fitq_mm_bp4(s, a, buf, cap_f, bh.n_out, bh.max_lo_n2, bh.ctrl, tls().head_argmax)) {
+                    return;
+                }
             }
 #endif
             q4g_fitq_mm(s, a, buf, cap_f, &gc, use_fast);
@@ -2573,11 +2581,13 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         bool     verify_window = false;  // verify-window fast norm over all rows (set_verify_window)
         bool     kernels2      = false;  // rebuilt shared kernels (MAYA_Q4_GPU_KERNELS2)
         uint32_t fast_cls    = 0;      // the class of the next mm calls (q4fast_*; 0: unknown)
+#if (defined(Q4_GPU_HIP) || defined(Q4_GPU_CUDA)) && !defined(Q4_GPU_EMU)
+        bool head_argmax = false;
+#endif
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
         deferred_moe_x moe_x{};
 #endif
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
-        bool head_argmax = false;
         struct hc_bf16_cache {
             float *    x         = nullptr;
             uint16_t * x16       = nullptr;
@@ -2604,7 +2614,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
 #endif
     };
     std::vector<dev_caps> caps_;
-#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+#if (defined(Q4_GPU_HIP) || defined(Q4_GPU_CUDA)) && !defined(Q4_GPU_EMU)
     struct bp4_head_info {
         const uint8_t * dptr      = nullptr;
         int32_t         n_out     = 0;

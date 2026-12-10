@@ -6,10 +6,13 @@
 
 #include "q4g_p4.h"
 
+#include "../q4_fitq_scratch.h"
 #include "q4_gpu.h"
 #include "q4k_attn_p4.h"
 #include "q4k_f32_p4.h"
 #include "q4k_fitq_p4_gemm.h"
+#include "q4k_fitq_rot_a8.h"
+#include "q4k_head_p4.h"
 #include "q4k_i8g128_p4.h"
 #include "q4k_qsa_p4.h"
 
@@ -49,6 +52,52 @@ __global__ void Q4_LAUNCH_BOUNDS(q4k_qsa_p4_nt, 2) q4g_p4_qsa_score_entry(const 
 __global__ void Q4_LAUNCH_BOUNDS(q4k_f32_p4_nt, 2) q4g_p4_i8g128_f32x_gemm_entry(const q4a_mm a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_i8g128_f32x_p4_gemm<q4k_f32_p4_nt>(q4_item(), lds, a);
+}
+
+__global__ void Q4_LAUNCH_BOUNDS(256) q4g_p4_bp_rot_a8_entry(const q4a_fitq_rot_a8 a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_fitq_rot_a8<256>(q4_item(), lds, a);
+}
+
+template <int TC>
+__global__ void Q4_LAUNCH_BOUNDS(q4k_p4_bp_nt, 4) q4g_p4_bp_head_full_entry(const q4a_p4_bp_head a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_p4_bp_head_full_body<TC>(q4_item(), lds, a);
+}
+
+__global__ void Q4_LAUNCH_BOUNDS(q4k_p4_bp_nt, 4)
+q4g_p4_bp_x_l2_entry(const q4a_p4_bp_head a, const q4a_p4_bp_scratch sc) {
+    q4k_p4_bp_x_l2_body(q4_item(), a, sc);
+}
+
+template <int TC>
+__global__ void Q4_LAUNCH_BOUNDS(q4k_p4_bp_nt, 4)
+q4g_p4_bp_stage1_entry(const q4a_p4_bp_head a, const q4a_p4_bp_scratch sc) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_p4_bp_stage1_body<TC>(q4_item(), lds, a, sc);
+}
+
+__global__ void Q4_LAUNCH_BOUNDS(q4k_p4_bp_nt, 4)
+q4g_p4_bp_stage15_entry(const q4a_p4_bp_head a, const q4a_p4_bp_scratch sc, int32_t n_blocks) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_p4_bp_stage15_body(q4_item(), lds, a, sc, n_blocks);
+}
+
+__global__ void Q4_LAUNCH_BOUNDS(q4k_p4_bp_nt, 4)
+q4g_p4_bp_stage2_filter_entry(const q4a_p4_bp_head a, const q4a_p4_bp_scratch sc) {
+    q4k_p4_bp_stage2_filter_body(q4_item(), a, sc);
+}
+
+__global__ void Q4_LAUNCH_BOUNDS(q4k_p4_bp_nt, 4)
+q4g_p4_bp_stage2_exact_entry(const q4a_p4_bp_head a, const q4a_p4_bp_scratch sc) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_p4_bp_stage2_exact_body(q4_item(), lds, a, sc);
+}
+
+__global__ void Q4_LAUNCH_BOUNDS(q4k_p4_bp_nt, 4)
+q4g_p4_bp_stage2_merge_entry(const q4a_p4_bp_head a, const q4a_p4_bp_scratch sc, int32_t * out_ids) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_p4_bp_stage2_merge_body(q4_item(), lds, a, sc, out_ids);
 }
 
 struct q4_p4_am_slot {
@@ -637,5 +686,162 @@ bool q4g_p4_argmax_rows(void * stream_vp, const float * logits, int32_t n_rows, 
     Q4G_CHECK(cudaGetLastError());
     Q4_LAUNCH(q4g_p4_argmax_p2, dim3((unsigned) n_rows, 1u, 1u), dim3((unsigned) q4g_p4_am_nb), 0u, s, sc, out_dev);
     Q4G_CHECK(cudaGetLastError());
+    return true;
+}
+
+bool q4g_p4_fitq_mm_bp4(void * stream_vp, const q4a_mm & a, float * scratch, uint64_t scratch_floats,
+                        int32_t full_n_out, float max_lo_n2, void * ctrl_dev, bool do_argmax) {
+    const q4g_stream_t s = static_cast<q4g_stream_t>(stream_vp);
+    if (!q4g_p4_cur_dev() || a.T <= 0 || a.w.n_out <= 0 || a.w.n_in <= 0 || a.w.n_in > 4096 || scratch == nullptr) {
+        return false;
+    }
+    // Preserve the persistent zero-initialized split-K prefix at the start of fitq_buf!
+    const uint64_t sk_off = (scratch_floats > q4_fitq_splitk_floats(nullptr)) ? q4_fitq_splitk_floats(nullptr) : 0ull;
+    float * const  work   = scratch + sk_off;
+    const uint64_t wcap   = scratch_floats > sk_off ? (scratch_floats - sk_off) : 0ull;
+    const int32_t K = a.w.n_in;
+    const int32_t N = a.w.n_out;
+    const int32_t k4 = K >> 2;
+    const int32_t n_blocks = (N + 127) >> 7;
+    const int32_t surv_cap = std::min<int32_t>(16384, std::max<int32_t>(256, N));
+    const int32_t s2_blocks = std::min<int32_t>(64, std::max<int32_t>(1, n_blocks));
+    auto align16_f = [](uint64_t n) -> uint64_t { return (n + 15ull) & ~15ull; };
+
+    const bool use_am = do_argmax && ctrl_dev != nullptr && a.T <= 16 && a.cols == nullptr && a.tiles == nullptr &&
+                        a.epi == q4_epi_none;
+    const uint64_t am_need =
+        use_am ? (align16_f(8ull * (uint64_t) k4) + 64ull + 3ull * align16_f(8ull * (uint64_t) n_blocks) +
+                  align16_f(8ull * (uint64_t) surv_cap) + 2ull * align16_f(8ull * (uint64_t) s2_blocks) + 256ull)
+               : 0ull;
+    const bool run_am = use_am && wcap >= am_need;
+
+    const int32_t max_chunk = run_am
+                                  ? 8
+                                  : (int32_t) std::min<uint64_t>(
+                                        (uint64_t) a.T,
+                                        std::max<uint64_t>(1ull, std::min<uint64_t>(
+                                                                     64ull, wcap / align16_f((uint64_t) k4 + 8ull))));
+    const size_t rot_lds = ((size_t) K + 512u) * sizeof(float);
+
+    for (int32_t t0 = 0; t0 < a.T; t0 += max_chunk) {
+        const int32_t tn = std::min(max_chunk, a.T - t0);
+        uint64_t      pos = 0;
+        auto take_f = [&](uint64_t n) -> float * {
+            float * p = work + pos;
+            pos += align16_f(n);
+            return p;
+        };
+        int32_t * xq      = reinterpret_cast<int32_t *>(take_f((uint64_t) tn * (uint64_t) k4));
+        float *   x_scale = take_f((uint64_t) tn);
+        int32_t * x_sum   = reinterpret_cast<int32_t *>(take_f((uint64_t) tn));
+
+        q4a_fitq_rot_a8 ra{};
+        ra.x       = a.x;
+        ra.xq      = xq;
+        ra.x_scale = x_scale;
+        ra.x_sum   = x_sum;
+        ra.xh      = nullptr;
+        ra.fitq    = a.w.fitq;
+        ra.cols    = a.cols;
+        ra.K       = K;
+        ra.ldx     = a.ldx;
+        ra.T       = tn;
+        ra.t0      = t0;
+        ra.mode    = 0;
+        Q4_LAUNCH(q4g_p4_bp_rot_a8_entry, dim3((unsigned) tn, 1u, 1u), dim3(256u), rot_lds, s, ra);
+        Q4G_CHECK(cudaGetLastError());
+
+        q4a_p4_bp_head ba{};
+        ba.mm        = a;
+        ba.xq        = xq;
+        ba.x_scale   = x_scale;
+        ba.x_sum     = x_sum;
+        ba.max_lo_n2 = max_lo_n2;
+        ba.raw_n_out = full_n_out > 0 ? full_n_out : N;
+        ba.t_off     = t0;
+        ba.t_count   = tn;
+
+        const int32_t tc = (tn <= 1) ? 1 : (tn <= 2 ? 2 : (tn <= 4 ? 4 : 8));
+        if (run_am) {
+            ba.mm.y = a.y + (int64_t) t0 * a.ldy;
+            q4a_p4_bp_scratch sc{};
+            sc.x_l2       = take_f(8ull);
+            sc.nonfinite  = reinterpret_cast<int32_t *>(take_f(8ull));
+            sc.blk_est    = take_f((uint64_t) tn * (uint64_t) n_blocks);
+            sc.blk_id     = reinterpret_cast<int32_t *>(take_f((uint64_t) tn * (uint64_t) n_blocks));
+            sc.blk_lb     = take_f((uint64_t) tn * (uint64_t) n_blocks);
+            sc.thresh     = take_f(8ull);
+            sc.seed_id    = reinterpret_cast<int32_t *>(take_f(8ull));
+            sc.seed_val   = take_f(8ull);
+            sc.cnt        = reinterpret_cast<uint32_t *>(take_f(8ull));
+            sc.surv       = reinterpret_cast<int32_t *>(take_f((uint64_t) tn * (uint64_t) surv_cap));
+            sc.s2_val     = take_f((uint64_t) tn * (uint64_t) s2_blocks);
+            sc.s2_id      = reinterpret_cast<int32_t *>(take_f((uint64_t) tn * (uint64_t) s2_blocks));
+            sc.max_blocks = n_blocks;
+            sc.surv_cap   = surv_cap;
+            sc.s2_blocks  = s2_blocks;
+
+            const size_t s1_lds = std::max<size_t>(
+                (tc * k4 <= 4096) ? ((size_t) tc * (size_t) k4 * sizeof(int32_t)) : 0u,
+                (size_t) (24 * tc) * sizeof(float));
+            Q4_LAUNCH(q4g_p4_bp_x_l2_entry, dim3(1u, 1u, 1u), dim3((unsigned) q4k_p4_bp_nt), 0u, s, ba, sc);
+            Q4G_CHECK(cudaGetLastError());
+            switch (tc) {
+                case 1:
+                    Q4_LAUNCH(q4g_p4_bp_stage1_entry<1>, dim3((unsigned) n_blocks, 1u, 1u),
+                              dim3((unsigned) q4k_p4_bp_nt), s1_lds, s, ba, sc);
+                    break;
+                case 2:
+                    Q4_LAUNCH(q4g_p4_bp_stage1_entry<2>, dim3((unsigned) n_blocks, 1u, 1u),
+                              dim3((unsigned) q4k_p4_bp_nt), s1_lds, s, ba, sc);
+                    break;
+                case 4:
+                    Q4_LAUNCH(q4g_p4_bp_stage1_entry<4>, dim3((unsigned) n_blocks, 1u, 1u),
+                              dim3((unsigned) q4k_p4_bp_nt), s1_lds, s, ba, sc);
+                    break;
+                default:
+                    Q4_LAUNCH(q4g_p4_bp_stage1_entry<8>, dim3((unsigned) n_blocks, 1u, 1u),
+                              dim3((unsigned) q4k_p4_bp_nt), s1_lds, s, ba, sc);
+                    break;
+            }
+            Q4G_CHECK(cudaGetLastError());
+            Q4_LAUNCH(q4g_p4_bp_stage15_entry, dim3(1u, (unsigned) tn, 1u), dim3((unsigned) q4k_p4_bp_nt),
+                      24u * sizeof(float), s, ba, sc, n_blocks);
+            Q4G_CHECK(cudaGetLastError());
+            const unsigned fgx = (unsigned) ((N + q4k_p4_bp_nt - 1) / q4k_p4_bp_nt);
+            Q4_LAUNCH(q4g_p4_bp_stage2_filter_entry, dim3(fgx, (unsigned) tn, 1u), dim3((unsigned) q4k_p4_bp_nt),
+                      0u, s, ba, sc);
+            Q4G_CHECK(cudaGetLastError());
+            Q4_LAUNCH(q4g_p4_bp_stage2_exact_entry, dim3((unsigned) s2_blocks, (unsigned) tn, 1u),
+                      dim3((unsigned) q4k_p4_bp_nt), 16u * sizeof(float), s, ba, sc);
+            Q4G_CHECK(cudaGetLastError());
+            int32_t * out_ids = static_cast<int32_t *>(ctrl_dev) + t0;
+            Q4_LAUNCH(q4g_p4_bp_stage2_merge_entry, dim3(1u, (unsigned) tn, 1u), dim3((unsigned) q4k_p4_bp_nt),
+                      16u * sizeof(float), s, ba, sc, out_ids);
+            Q4G_CHECK(cudaGetLastError());
+        } else {
+            const unsigned gz       = (unsigned) ((tn + tc - 1) / tc);
+            const size_t   full_lds = (tc * k4 <= 4096) ? ((size_t) tc * (size_t) k4 * sizeof(int32_t)) : 0u;
+            switch (tc) {
+                case 1:
+                    Q4_LAUNCH(q4g_p4_bp_head_full_entry<1>, dim3((unsigned) n_blocks, 1u, gz),
+                              dim3((unsigned) q4k_p4_bp_nt), full_lds, s, ba);
+                    break;
+                case 2:
+                    Q4_LAUNCH(q4g_p4_bp_head_full_entry<2>, dim3((unsigned) n_blocks, 1u, gz),
+                              dim3((unsigned) q4k_p4_bp_nt), full_lds, s, ba);
+                    break;
+                case 4:
+                    Q4_LAUNCH(q4g_p4_bp_head_full_entry<4>, dim3((unsigned) n_blocks, 1u, gz),
+                              dim3((unsigned) q4k_p4_bp_nt), full_lds, s, ba);
+                    break;
+                default:
+                    Q4_LAUNCH(q4g_p4_bp_head_full_entry<8>, dim3((unsigned) n_blocks, 1u, gz),
+                              dim3((unsigned) q4k_p4_bp_nt), full_lds, s, ba);
+                    break;
+            }
+            Q4G_CHECK(cudaGetLastError());
+        }
+    }
     return true;
 }
