@@ -190,12 +190,12 @@ bool Nb43Tokenizer::load_from_gguf(const maya::GgufFile& g, const std::string& g
         err = "nb43 tokenizer: cannot open " + gguf_path;
         return false;
     }
-    auto rd_u32 = [&]() -> uint32_t { uint32_t v = 0; std::fread(&v, 4, 1, fp); return v; };
-    auto rd_u64 = [&]() -> uint64_t { uint64_t v = 0; std::fread(&v, 8, 1, fp); return v; };
+    auto rd_u32 = [&]() -> uint32_t { uint32_t v = 0; if (std::fread(&v, 4, 1, fp) != 1) return 0; return v; };
+    auto rd_u64 = [&]() -> uint64_t { uint64_t v = 0; if (std::fread(&v, 8, 1, fp) != 1) return 0; return v; };
     auto rd_str = [&]() -> std::string {
         const uint64_t n = rd_u64();
         std::string s((size_t) n, '\0');
-        if (n > 0) std::fread(s.data(), 1, (size_t) n, fp);
+        if (n > 0 && std::fread(s.data(), 1, (size_t) n, fp) != (size_t) n) return {};
         return s;
     };
     auto scalar_sz = [](uint32_t t) -> size_t {
@@ -239,8 +239,7 @@ bool Nb43Tokenizer::load_from_gguf(const maya::GgufFile& g, const std::string& g
     };
 
     char magic[4] = {};
-    std::fread(magic, 1, 4, fp);
-    if (std::memcmp(magic, "GGUF", 4) != 0) {
+    if (std::fread(magic, 1, 4, fp) != 4 || std::memcmp(magic, "GGUF", 4) != 0) {
         std::fclose(fp);
         err = "nb43 tokenizer: bad GGUF magic";
         return false;

@@ -35,7 +35,7 @@ std::vector<int32_t> parse_csv_ints(const std::string& s) {
 std::string gpu_banner(int dev) {
     cudaDeviceProp p{};
     if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) return "unknown GPU";
-    char buf[256];
+    char buf[512];
     std::snprintf(buf, sizeof buf, "%s (sm_%d%d, %d SMs, %.1f MiB L2, %.2f GiB VRAM)",
                   p.name, p.major, p.minor, p.multiProcessorCount,
                   (double) p.l2CacheSize / (1024.0 * 1024.0),

@@ -9,7 +9,7 @@ Standalone Blackwell (`sm_120a`) CUDA engine (`maya-nb43`) built inside the `nan
 ### Target GPU
 - **Device**: NVIDIA GeForce RTX 5080 Laptop GPU (Blackwell `sm_120a`, 60 SMs, 48.0 MiB L2 cache, 16,302 MiB total / 15,915 MiB usable GDDR7)
 - **Measured Cold GDDR7 Streaming Bandwidth**: **801–810 GB/s** (measured via `maya-nb43 --bw-test` on a cold 418.7 MB `Q6_K` matrix — 8.7x larger than L2)
-- **Toolchain**: Native Windows CUDA 12.8.93 (`-DCMAKE_CUDA_ARCHITECTURES=120a`), MSVC 2022, Ninja
+- **Toolchain**: Native Windows CUDA 12.8.93 (`-DCMAKE_CUDA_ARCHITECTURES=120a`, MSVC 2022, Ninja) and verified native Linux / WSL2 Ubuntu 24.04 build (CUDA 12.8.93, GCC 13.3.0, Ninja, 0 warnings in `src/nb43/`).
 - **Reference Baseline**: `llama.cpp` `b13132` (`756aea708`, Windows CUDA 12.4 release, `-ngl 99 -fa on`)
 
 ### Model Architecture & Weight Footprint (`Nanbeige4.3-3B-Q4_K_M.gguf`)
