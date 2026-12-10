@@ -33,6 +33,7 @@
 
 #include "maya/core/glm_split_devices.hpp"
 #include "maya/platform/env_switch.hpp"
+#include "maya/core/glm_phase_time.hpp"   // A122: load-phase marks
 
 #include "ggml.h"
 
@@ -1306,6 +1307,7 @@ bool Glm5Model::load_pack_split(const std::string& pack_dir, int64_t max_ctx, co
         std::vector<std::unique_ptr<Glm5Model>> owned((size_t) n);
         std::vector<Glm5Model*> parts((size_t) n, this);
         for (int i = 1; i < n; ++i) owned[(size_t) i].reset(new Glm5Model()), parts[(size_t) i] = owned[(size_t) i].get();
+    MAYA_PHASE("split: spawning the part threads");
         SplitLoad sl(n);
         std::vector<std::string> errs((size_t) n);
         std::vector<char> ok((size_t) n, 0);
@@ -1329,6 +1331,7 @@ bool Glm5Model::load_pack_split(const std::string& pack_dir, int64_t max_ctx, co
             });
         }
         for (auto& t : th) t.join();
+    MAYA_PHASE("split: all parts loaded (threads joined)");
         for (int i = 0; i < n; ++i) {
             parts[(size_t) i]->split_load_ = nullptr;
             parts[(size_t) i]->defer_lane_ = false;
@@ -1352,6 +1355,7 @@ bool Glm5Model::load_pack_split(const std::string& pack_dir, int64_t max_ctx, co
             where += (i ? ", [" : "[") + std::to_string(l0) + ", " + std::to_string(i + 1 < n ? l1 : g_.n_layers) +
                      ") on CUDA" + std::to_string(devs[(size_t) i]);
         }
+    MAYA_PHASE("split: service lanes up, pools finished");
         ram_left_check();
     } else {
     Glm5Model* prev = nullptr;
@@ -3053,6 +3057,7 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
     dev_ = dev;
     pack_dir_ = pack_dir;
     cudaSetDevice(dev_);
+    MAYA_PHASE("load_pack start", dev);
     // 1. the shard names come from native_experts.txt's header; the shards sit NEXT TO the pack
     std::vector<std::string> shard_names;
     if (!pack_shard_names(pack_dir, shard_names, err)) return false;
@@ -3176,6 +3181,7 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
         }
     }
 
+    MAYA_PHASE("step3 experts table parsed", dev_);
     if (!glm_forward_available(g_, err)) return false;   // glm-dsa: glm-dsa stops here until its forward exists
     // 3b. an EXL3 pack (tools/exl3_pack.py's exl3.txt): the model's safetensors join the shards after the GGUF; each
     //     routed expert is nine pieces in them (gate, up, down x trellis, suh, svh), assembled into the usual
@@ -3629,6 +3635,7 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
                              "reads both halves at once\n", dev_, c0, m.n, (double) (run_b * (m.k / 16)) / 1048576.0);
     }
 
+    MAYA_PHASE("step4 dense weights done", dev_);
     // 4b. the NextN (MTP) block on the LAST half of the fast path: its own weights from the shards (the pack never
     //     carried blk.<n_layers>.*), its experts through the tiers like any MoE layer
     // (tensor parallel: from here on this member's geometry has its own heads - the KDA and MLA mixers' state,
@@ -3662,16 +3669,21 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
     // (the pipelined speculative decode is a two-part one: a longer split leaves the block unloaded; one GPU loads it
     // for the one-GPU MTP decode - glm_mtp.cu: by default on the Strix / Gorgon Halo APUs)
     // (glm-dsa too since L1-4: its NextN cache rows and the verify window run glm-dsa's own caches)
+    // A285 stage 1: under tensor parallel the draft block goes on the member that holds the head (member 0), so a TP
+    // verify window has something to draft with.  Opt-in (MAYA_GLM_TP_MTP) and load-only here: mtp_decode_wanted opens
+    // with it too (glm_mtp.cu), and the window it needs is window_tp (glm_tp.cu).
+    const bool tp_mtp = tp_on() && tp_.head && maya::platform::env_switch("MAYA_GLM_TP_MTP");
     const bool mtp_one = l0_ == 0 && mtp_decode_wanted(dev_, n_parts_, g_.arch == GlmArch::GlmDsa);
-    if (fast_mode_ && l1_ == g_.n_layers && (g_.nextn > 0 || mtp_extra) && !tp_on() &&
+    if (fast_mode_ && l1_ == g_.n_layers && (g_.nextn > 0 || mtp_extra) && (!tp_on() || tp_mtp) &&
         !maya::platform::env_switch("MAYA_GLM_NO_MTP") &&
-        (l0_ > 0 || getenv("MAYA_GLM_MTP") != nullptr || mtp_one)) {   // any split: the speculative decode, 2+ parts
+        (l0_ > 0 || getenv("MAYA_GLM_MTP") != nullptr || mtp_one || tp_mtp)) {   // any split: the speculative decode, 2+ parts
         if (!load_mtp(gfs, err)) return false;
         if (mtp_il_ >= 0) lt_ = l1_ + 1;
         // the draft head's vocabulary (the one-GPU MTP decode, decode_spec, decode_spec_pipe, MAYA_GLM_MULTI_MTP)
         if (mtp_il_ >= 0) mtp_vocab_scan(gfs);
     }
 
+    MAYA_PHASE("step4b MTP/dflash done", dev_);
     // 5. the router bias, host-side: the prefetch ranks the next-best experts per layer, and the
     //    ranking needs sigmoid(logits) + this per-layer bias (device-side it stays as it was)
     host_probs_b_.assign((size_t) g_.n_layers * g_.n_expert, 0.0f);
@@ -3909,13 +3921,15 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
     // a DFlash drafter on the part with the head: its weights and ring before the expert pool is sized
     if (!dflash_path_.empty() && !glm_dflash_ok(g_.arch, err)) return false;   // glm-dsa W10: a Flash drafter
     dflash_on_ = fast_mode_ && !dflash_path_.empty();
-    if (!dflash_path_.empty() && l1_ == g_.n_layers) {
+    if (!dflash_path_.empty() && l1_ == g_.n_layers && (!tp_on() || tp_.head)) {
         if (!fast_mode_)
             std::fprintf(stderr, "glm dflash: the draft needs the fast path (MAYA_GLM_SLOW is set) - drafting off\n");
         else if (!dflash_load(dflash_path_, dev_, err))
             return false;
     }
+    MAYA_PHASE("step6 state/KV done, before fast_setup", dev_);
     if (fast_mode_ && !fast_setup(err)) return false;
+    MAYA_PHASE("load_pack done", dev_);
     reset();
     return true;
 }

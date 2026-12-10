@@ -121,20 +121,51 @@ static_assert(sizeof(Q50Block) == 22 && alignof(Q50Block) == 2 &&
 static_assert(sizeof(Q80Block) == 34 && alignof(Q80Block) == 2 && offsetof(Q80Block, qs) == 2);
 static_assert(sizeof(IQ4NLBlock) == 18 && alignof(IQ4NLBlock) == 2 && offsetof(IQ4NLBlock, qs) == 2);
 
+// A233: partner read across the VALU lanes instead of through LDS.  __shfl_xor_sync is a ds_bpermute on
+// AMD (LDS round trip + lgkmcnt wait); the butterfly's partner lane ^ 16/8/4/2/1 can be read with
+// ds_swizzle BitMode (xor 16/8/4 within the 32-lane half) and DPP quad_perm (xor 2 = 0x4E, xor 1 = 0xB1).
+// The same operations on the same values in the same order -> the same bits.  Mechanism from
+// gfx906-kit core/wave32_on_64.h (Apache-2.0), byte-for-byte identical to our own
+// glm_batch.cu:57-72 warp_sum and glm_fast.cu:82-96 warp_sum_lanes; this file simply still had the
+// older shfl form.  Build with -DMAYA_MMVQ_SHUFFLE=1 for the old path (the A/B's control arm).
+#if defined(__HIPCC__) && defined(__gfx906__) && !defined(MAYA_MMVQ_SHUFFLE)
+#define MAYA_MMVQ_DPP_REDUCE 1
+#endif
+
 __device__ __forceinline__ float warp_sum(float x) {
+#if defined(MAYA_MMVQ_DPP_REDUCE)
+    static_assert(WARP == 32, "the DPP/swizzle butterfly is written for a 32-lane logical warp");
+    x += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, x), 0x401f));  // xor 16
+    x += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, x), 0x201f));  // xor 8
+    x += __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, x), 0x101f));  // xor 4
+    x += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, x), 0x4e, 0xf, 0xf, false));  // xor 2
+    x += __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, x), 0xb1, 0xf, 0xf, false));  // xor 1
+    return x;
+#else
 #pragma unroll
     for (int offset = WARP / 2; offset > 0; offset >>= 1) {
         x += __shfl_xor_sync(0xffffffff, x, offset, WARP);
     }
     return x;
+#endif
 }
 
 __device__ __forceinline__ float warp_max(float x) {
+#if defined(MAYA_MMVQ_DPP_REDUCE)
+    static_assert(WARP == 32, "the DPP/swizzle butterfly is written for a 32-lane logical warp");
+    x = fmaxf(x, __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, x), 0x401f)));
+    x = fmaxf(x, __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, x), 0x201f)));
+    x = fmaxf(x, __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, x), 0x101f)));
+    x = fmaxf(x, __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, x), 0x4e, 0xf, 0xf, false)));
+    x = fmaxf(x, __builtin_bit_cast(float, __builtin_amdgcn_update_dpp(0, __builtin_bit_cast(int, x), 0xb1, 0xf, 0xf, false)));
+    return x;
+#else
 #pragma unroll
     for (int offset = WARP / 2; offset > 0; offset >>= 1) {
         x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, offset, WARP));
     }
     return x;
+#endif
 }
 
 __launch_bounds__(QUANT_THREADS, 1)

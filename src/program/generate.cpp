@@ -23,6 +23,7 @@
 #include "maya/core/remote_experts.hpp"
 #include "maya/core/on_device.hpp"
 #include "maya/core/layer.hpp"
+#include "maya/core/glm_phase_time.hpp"   // A122: load-phase marks
 #include "maya/core/layout.hpp"
 #include "maya/core/session.hpp"
 #include "maya/core/weights.hpp"
@@ -1128,10 +1129,12 @@ static int glm_pack_generate(const Options& o) {
         return 1;
     }
     // the layer split across the visible GPUs: MAYA_GLM_SPLIT, else --layer-split (auto | K1,K2,..)
+    MAYA_PHASE("main: load_pack_env begin");
     if (!model.load_pack_env(o.glm_pack, o.max_context, err, o.layer_split)) {
         std::fprintf(stderr, "maya generate: %s\n", err.c_str());
         return 1;
     }
+    MAYA_PHASE("main: model loaded");
     // --ablate: the direction on every part (src/core/glm_ablate.hpp), each conversation by --ablate-default until a
     // request says otherwise
     if (!o.ablate.empty()) {
@@ -2429,6 +2432,20 @@ static int glm_pack_generate(const Options& o) {
             }
             return produced < max_new;
         };
+        {   // A136 marker (log only): the decode path this process runs.  A path without a drafter has no verify
+            // window at all, so MAYA_GLM_WIN_PIPE has no binding site there (the AR arm is a control, not a window arm).
+            static bool once = false;
+            if (!once) {
+                once = true;
+                const bool df = std::strcmp(finish, "cancel") != 0 && model.fast() && model.dflash_ready() && req_spec != 1;
+                const bool mt = !df && std::strcmp(finish, "cancel") != 0 && model.fast() && model.mtp_ready() && req_spec != 1;
+                const char* wp = std::getenv("MAYA_GLM_WIN_PIPE");
+                std::fprintf(stderr, "glm decode path: %s (MAYA_GLM_WIN_PIPE=%s)\n",
+                             df ? "DFlash verify window" : mt ? "MTP verify window"
+                                : "AR token loop - no verify window (WIN_PIPE has no binding site)",
+                             (wp != nullptr && wp[0] != '\0') ? wp : "unset");
+            }
+        }
         if (std::strcmp(finish, "cancel") != 0 && model.fast() && model.dflash_ready() && req_spec != 1) {
             // the DFlash decode: a block of drafts a round, one verify window checks them (same tokens as the loop
             // below for the same samples); --spec T caps a round's window at T tokens
@@ -4245,6 +4262,7 @@ static int glm_pack_generate(const Options& o) {
     // issue #40: a prompt that stopped moving (the GPU idle, a host thread spinning on a flag) waited forever - the
     // server's own stall check counts a spinning thread as work.  A prompt layer or a token is the heartbeat; a big
     // chunk's layer on a slow PC takes seconds, so three minutes of none is a hang.
+    MAYA_PHASE("main: before READY (warm prompt done)");
     start_serve_watchdog(180);
     // the VRAM left on every GPU once everything is loaded.  Below ~256 MiB (a split's later GPUs: 512 - their verify
     // windows' graphs are captured on first use) a later allocation fails, and under Windows' WDDM the driver pages GPU

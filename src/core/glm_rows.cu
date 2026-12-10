@@ -743,12 +743,7 @@ bool Glm5Model::rows_moe_grouped(int il, int n, std::string& err) {
         fast_moe_route(il, io, m, (uint8_t*) W.sh_hq + (size_t) i * W.sh_hq_s, false, 0, no_bias, lane, i, n, 1);
         ++F->expected;
         if (empty) continue;
-        if (skip_empty) {
-            gf::moe_wait_fetch(m, E, K, Ly.blob, s);
-        } else {
-            gf::moe_wait(m, E, s);
-            gf::moe_fetch(m, K, Ly.blob, s);
-        }
+        gf::moe_wait_fetch(m, E, K, Ly.blob, s);   // A160-a: one launch, not two
     }
     const float* sh_out = nullptr;
     if (Ly.sh_down.q != nullptr) {

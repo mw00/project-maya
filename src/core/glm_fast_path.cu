@@ -1242,6 +1242,12 @@ bool Glm5Model::fast_setup(std::string& err) {
             }
         }
     }
+    // A285: under tensor parallel EVERY member runs the verify window (window_tp, glm_tp.cu), so every member takes
+    // the window's buffers and its own recurrent-state backup - not only the member that holds the draft block.  Before
+    // the pool, as the blocks below.  (The member's own mtp_decode_wanted is false there; this is the member's reserve.)
+    if (tp_on() && split_next_ == nullptr && l0_ == 0 && !dflash_on_ && tp_mtp_switch()) {
+        if (!win_reserve(err)) return false;
+    }
     // the one-GPU MTP decode (glm_mtp.cu; load_pack loaded the NextN block for it): the same window, the NextN cache
     // fill's rows, the draft head and the chain's token_embd - before the pool too; without them, token by token
     if (mtp_il_ >= 0 && split_next_ == nullptr && l0_ == 0 && !dflash_on_ &&
@@ -1281,7 +1287,7 @@ bool Glm5Model::fast_setup(std::string& err) {
     // would take them on its first decode step, when the pool holds all but the reserve and the reserve is not all
     // allocatable.  The head group is the parts [0, h) that kda_all walks; h comes from part_/n_parts_ because
     // split_next_ is linked only after every part has loaded.
-    if (!dflash_on_ && g_.nextn > 0 && n_parts_ > 1 && part_ < spec_head_parts(n_parts_, g_.arch == GlmArch::GlmDsa) &&
+    if (!dflash_on_ && g_.nextn > 0 && n_parts_ > 1 && !tp_on() && part_ < spec_head_parts(n_parts_, g_.arch == GlmArch::GlmDsa) &&
         !maya::platform::env_switch("MAYA_GLM_NO_MTP") && !maya::platform::env_switch("MAYA_GLM_NO_SPEC") &&
         !spec_kda_reserve(err))
         return false;
@@ -1966,6 +1972,8 @@ bool Glm5Model::fast_setup(std::string& err) {
                                   (int64_t) std::max(0, later - 1) * (int64_t) pinned_pf.hop;
         const int64_t head_b = ram_headroom_b(F->unified_memory);
         const bool fixed_ram = getenv("MAYA_GLM_RAM_GB") != nullptr;
+        // A268: this instance is one member of a tensor-parallel group and holds every trunk layer
+        const bool tp_all_layers = n_parts_ > 1 && l0_ == 0 && l1_ >= g.n_layers;
         if (budget < 0) {
             if (total < 0) {
                 if (const char* rg = getenv("MAYA_GLM_RAM_GB")) {
@@ -2006,11 +2014,16 @@ bool Glm5Model::fast_setup(std::string& err) {
                     total = std::max<int64_t>(0, avail_kb * 1024 - head_b - unseen_pf);
                 }
                 remaining = total;
-                remaining_layers =
-                    g.n_layers - g.dense_lead + (maya::platform::env_switch("MAYA_GLM_NO_MTP") ? 0 : g.nextn);
+                // A268: a tensor-parallel member holds EVERY layer (l0_ == 0, l1_ >= n_layers), so the layer
+                // share below would hand each of the n_parts_ members the whole machine budget - the group
+                // planned n_parts_ x MAYA_GLM_RAM_GB and pinned three tiers.  The group holds n_parts_ times
+                // the layers of one member: divide by the members.
+                remaining_layers = (tp_all_layers ? n_parts_ : 1) *
+                    (g.n_layers - g.dense_lead + (maya::platform::env_switch("MAYA_GLM_NO_MTP") ? 0 : g.nextn));
             }
             // the last half takes everything left (one device: the NextN block, counted above, is not loaded)
-            budget = l1_ >= g.n_layers ? remaining
+            // (A268: a TP member is never "the last half" - it holds all layers, its share is the member's)
+            budget = (l1_ >= g.n_layers && !tp_all_layers) ? remaining
                                        : std::min<int64_t>(remaining, (int64_t) ((double) remaining * (double) n_moe /
                                                                                  (double) std::max(1, remaining_layers)));
             // a later part: no more than is free now, less what is still to come and half the headroom (a parallel
@@ -2051,6 +2064,25 @@ bool Glm5Model::fast_setup(std::string& err) {
             // allocate")
             cls_cap[c] = std::max<int64_t>(1, (int64_t) (cls_weight[c] / (double) cls_stride[c])) + 16;
             cls_n[c] = std::min<int64_t>(n, cls_cap[c]);
+        }
+        if (tp_all_layers && wsum > 0) {
+            // A268: under TP this member holds all layers and there is no later member to take the rest, so the
+            // tier has to hold EXACTLY the slices the warm-up leaves over.  The cap above comes from the pool's
+            // planned slots (n_main) and can come out below that (the diag line prints both); here it is set to
+            // the number warm_pool_slots() actually yields, and the class is sized again from the budget.
+            std::vector<int64_t> cap_tp(cls_stride.size(), 16);
+            for (int il = l0_; il < lt_; ++il) {
+                if (!F->L[(size_t) il].moe) continue;
+                const int c = F->layer_rc[(size_t) il];
+                if (c < 0) continue;
+                cap_tp[(size_t) c] += std::max<int64_t>(0, (int64_t) g.n_expert -
+                    glmfast::warm_pool_slots(F->unified_memory, F->lp[(size_t) il].n, g.n_expert, gf::kSpares));
+            }
+            for (size_t c = 0; c < cls_n.size(); ++c) {
+                const int64_t n = (int64_t) ((double) budget * cls_weight[c] / wsum / (double) cls_stride[c]);
+                cls_cap[c] = std::max<int64_t>(cls_cap[c], cap_tp[c]);
+                cls_n[c] = std::min<int64_t>(std::max<int64_t>(n, 16), cls_cap[c]);
+            }
         }
         if (balanced_ram) {
             // Preserve the existing 512 MiB upload guard and leave room for the
@@ -2320,6 +2352,24 @@ bool Glm5Model::fast_setup(std::string& err) {
         for (auto& R : F->rc) ram_slots += R.n;
         std::fprintf(stderr, "glm fast: CUDA%d RAM tier %.2f GB pinned, %lld slots\n", dev_,
                      (double) F->ram_bytes / 1073741824.0, (long long) ram_slots);
+        {
+            // A268: one line that says WHY a tier has the size it has - the budget, the class cap and the
+            // experts the pool leaves over (the numbers a "raise MAYA_GLM_RAM_GB" advice needs)
+            int64_t cap_slots = 0, planned_slots = 0, unheld = 0;
+            for (size_t c = 0; c < cls_n.size(); ++c) {
+                cap_slots += cls_cap[c];
+                planned_slots += cls_n[c];
+            }
+            for (int il = l0_; il < lt_; ++il)
+                if (F->L[(size_t) il].moe)
+                    unheld += std::max<int64_t>(0, (int64_t) g.n_expert -
+                        glmfast::warm_pool_slots(F->unified_memory, F->lp[(size_t) il].n, g.n_expert, gf::kSpares));
+            std::fprintf(stderr, "glm fast: CUDA%d RAM plan: budget %.2f GB, cap %lld slot(s), planned %lld, "
+                                 "pinned %lld, experts outside the pool %lld%s\n", dev_,
+                         (double) budget / 1073741824.0, (long long) cap_slots, (long long) planned_slots,
+                         (long long) ram_slots, (long long) unheld,
+                         unheld > (int64_t) ram_slots ? " - SHORT (the rest is read from disk)" : "");
+        }
         if (F->ram_resident) {
             if (balanced_ram)
                 std::fprintf(stderr, "glm fast: CUDA%d RAM-resident mode: mandatory lending/spares reserved; "
@@ -4947,8 +4997,14 @@ bool Glm5Model::fast_warm(std::string& err) {
             jobs.push_back(Job{il, e, P.slot_ptr(j), true});
         }
         next[(size_t) il] = nv;
-        // tensor parallel (this version): every member holds all its slices in VRAM - no RAM tier, no disk reads
-        if (tp_on() && nv < g.n_expert) {
+        // tensor parallel: every member holds all its slices in VRAM - no RAM tier, no disk reads.  MAYA_GLM_TP_RAM=1
+        // restores the A092 arm: the slices that do not fit stay in the RAM tier and are fetched (the layer-split
+        // path right below this loop plans the RAM tier; under GLM-5.3-Flash on 3x32 GB the pool cannot hold them).
+        static const bool tp_ram_arm = [] {
+            const char* v = getenv("MAYA_GLM_TP_RAM");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        if (tp_on() && nv < g.n_expert && !tp_ram_arm) {
             err = "glm tp: CUDA" + std::to_string(dev_) + " holds " + std::to_string(nv) + " of layer " +
                   std::to_string(il) + "'s " + std::to_string(g.n_expert) +
                   " expert slices in VRAM - tensor parallel needs every one there for now (a shorter --max-context, "
@@ -5042,9 +5098,13 @@ bool Glm5Model::fast_warm(std::string& err) {
                     continue;
                 }
                 const uint64_t e = (uint64_t) J.e;
-                pc.push_back(glmwarm::Piece{nl.gate_shard, nl.gate_off + e * Ly.gu_bytes, Ly.gu_bytes, 3 * k});
-                pc.push_back(glmwarm::Piece{nl.up_shard, nl.up_off + e * Ly.gu_bytes, Ly.gu_bytes, 3 * k + 1});
-                pc.push_back(glmwarm::Piece{nl.down_shard, nl.down_off + e * Ly.dn_bytes, Ly.dn_bytes, 3 * k + 2});
+                // A268: a TP member reads the WHOLE expert row from the pack (its slice is cut after the read:
+                // tp_compact); with the compact widths the warm read a third of the row at the wrong offset
+                const uint64_t gu = tp_on() ? Ly.src_gu : Ly.gu_bytes;
+                const uint64_t dn = tp_on() ? Ly.src_dn : Ly.dn_bytes;
+                pc.push_back(glmwarm::Piece{nl.gate_shard, nl.gate_off + e * gu, gu, 3 * k});
+                pc.push_back(glmwarm::Piece{nl.up_shard, nl.up_off + e * gu, gu, 3 * k + 1});
+                pc.push_back(glmwarm::Piece{nl.down_shard, nl.down_off + e * dn, dn, 3 * k + 2});
             }
             glmwarm::read_order(pc);
             for (const glmwarm::Piece& p : pc) piece(p.job);
@@ -5059,6 +5119,11 @@ bool Glm5Model::fast_warm(std::string& err) {
             if (tp_on()) glmfast::tp_compact(F->stage[(size_t) k], F->L[(size_t) J.il], g.n_embd);
             if (J.vram)
                 cudaMemcpyAsync(J.dst, F->stage[(size_t) k], F->L[(size_t) J.il].blob, cudaMemcpyHostToDevice, F->copy);
+            else if (tp_on())
+                // A268: a RAM-tier slot holds the member's COMPACTED slice too.  The piece above reads the whole
+                // expert into the staging for both tiers, so without this copy the slot stayed as the OS left it
+                // (zeros): every expert the pool could not hold was served as zero and the layer lost it.
+                std::memcpy(J.dst, F->stage[(size_t) k], F->L[(size_t) J.il].blob);
             done_bytes += F->L[(size_t) J.il].blob;
         }
         cudaStreamSynchronize(F->copy);
@@ -6006,7 +6071,15 @@ void Glm5Model::fast_service() {
                     const char* v = getenv("MAYA_GLM_STREAM_FETCH");
                     return v == nullptr || std::atoi(v) != 0;
                 }();
-                const bool stream = stream_env && nr > 0 && 3 * rch <= 32 && pack_layers_[(size_t) il].x_cb < 0;
+                // A347 (A302's finding, priced at the pillar): NOT under tensor parallel.  The streaming
+                // response is chunk-wise - each of the 3*rch read jobs sets its own ready bit once ITS chunk is in
+                // the slot, and the device copies a chunk the moment its bit is set.  Under TP the reads collapse into
+                // one job (fast_read_part: "role 0, chunk 0 does the work, every other call returns"), but every no-op
+                // job still sets its bit - the copy then takes bytes of the slot's PREVIOUS content (another expert,
+                // maybe another quant type).  Measured: with streaming Q48||Q176 = KL max 0.090 (A320); with the switch
+                // off the two are byte-identical (md5 7bcf9e33).  Without streaming the answer goes out after the reads,
+                // which is the byte the old path had.
+                const bool stream = stream_env && !tp_on() && nr > 0 && 3 * rch <= 32 && pack_layers_[(size_t) il].x_cb < 0;
                 gf::MoeResponse* Rp = F->resp_h;
                 if (stream) {
                     static bool said = false;
@@ -6274,6 +6347,26 @@ void Glm5Model::fast_read_expert_x3(int il, int e, uint8_t* blob) {
 void Glm5Model::fast_read_part(int il, int e, int role, uint8_t* blob, int chunk, int n_chunks) {
     const auto& Ly = fast_->L[(size_t) il];
     const auto& nl = pack_layers_[(size_t) il];
+    if (tp_on()) {
+        // A268 (A092's fix, restored): a slot holds the member's COMPACTED slice, so the whole expert is read
+        // here and compacted into it.  The caller's per-role/per-chunk calls collapse into one: role 0, chunk 0
+        // does the work, every other call returns (the same shape the warm-up uses).
+        if (role != 0 || chunk != 0) return;
+        static thread_local std::vector<uint8_t> scratch;
+        const size_t need = 2 * Ly.src_gu + Ly.src_dn;
+        if (scratch.size() < need) scratch.resize(need);
+        for (int r = 0; r < 3; ++r) {
+            const Shard& sh = pack_shards_[(size_t) (r == 0 ? nl.gate_shard : r == 1 ? nl.up_shard : nl.down_shard)];
+            const uint64_t so = r == 0   ? nl.gate_off + (uint64_t) e * Ly.src_gu
+                                : r == 1 ? nl.up_off + (uint64_t) e * Ly.src_gu
+                                         : nl.down_off + (uint64_t) e * Ly.src_dn;
+            read_slice(sh, so, r == 2 ? Ly.src_dn : Ly.src_gu,
+                       scratch.data() + (r == 0 ? 0 : r == 1 ? Ly.src_gu : 2 * Ly.src_gu));
+        }
+        glmfast::tp_compact(scratch.data(), Ly, g_.n_embd);
+        std::memcpy(blob, scratch.data(), (size_t) Ly.blob);
+        return;
+    }
     if (nl.x_cb >= 0) {
         // EXL3: the part's three pieces (trellis, suh, svh) from wherever the safetensors keep them; the chunks split
         // the trellis, the scales come with the first
@@ -6790,9 +6883,21 @@ bool Glm5Model::fast_boundary(std::string& err) {
             F->ev_free.push_back(m.ev);
         }
         F->bg.swap(keep);
-        static const int bg_n = [] {
+        // A369 (10.12.): the refill is OFF by default under tensor parallel.  Measured on the guard binary
+        // e06dd9f8, AR, TP3, 3 interlocked rounds x 4 arms (PROMOTE 8 / 0 x STREAM_FETCH 1 / 0):
+        // 26,873 -> 21,667 ms/token = -5,20 ms (-19,4 %), 3/3 rounds, ranges disjoint; fetches 7,23 -> 5,53/tok,
+        // vram hit 97,68 -> 98,29 %, logits BIT-IDENTICAL (KL 0,00, 30 pos x 154.880, K1/K2/K3 md5 17d06a6a) -
+        // A273s KL 0,068 came from the corrupt stream, exactly as A320-4 predicted.  The stream axis itself is
+        // inert under the guard (B == C to the digit), so the switch is the only difference.
+        // NOT under layer split, where it costs +1,96 ms (+9,7 %): there the refill barely runs (0,09 fetches a
+        // token) and the switch only moves experts onto the CPU lane (+3,0 lane experts a token, 2,92 -> 4,26
+        // ms/token).  Under TP3 the refill pays 10,6 H2D promotions a boundary that displace the experts the
+        // next token routes to (A273).  MAYA_GLM_PROMOTE overrides both ways.
+        const bool a369_tp = tp_on();
+        static const int bg_n = [a369_tp] {
             const char* v = getenv("MAYA_GLM_PROMOTE");
-            return v != nullptr ? std::max(0, std::atoi(v)) : 8;
+            if (v != nullptr) return std::max(0, std::atoi(v));
+            return a369_tp ? 0 : 8;
         }();
         // (c) the REFILL: while layers have free VRAM slots - a prompt's lending ends with ~15 a layer free on a 24 GB
         //     card - each such layer promotes its hottest RAM-only experts into them, up to MAYA_GLM_PROMOTE_FILL a
@@ -6802,6 +6907,14 @@ bool Glm5Model::fast_boundary(std::string& err) {
         static const int bg_fill = [] {
             const char* v = getenv("MAYA_GLM_PROMOTE_FILL");
             return v != nullptr ? std::max(0, std::atoi(v)) : 24;
+        }();
+        // A269: MAYA_GLM_PROMOTE_SWAP lets the demotion swap below run without an all-CPU lane.
+        // In TP3 the routes run on the GPUs (route log cpu/tok = 0.000), so lane_all is false and the
+        // swap -- the only move that can evict a cold RESIDENT -- never ran; the pool stayed first-come
+        // mis-placed (A269: 2100 (layer,expert) pairs carried 100 % of the 2225 fetches = 15.14/token).
+        static const bool promote_swap = [] {
+            const char* v = getenv("MAYA_GLM_PROMOTE_SWAP");
+            return v != nullptr && std::atoi(v) != 0;
         }();
         // a pipelined window's boundary comes once for its tokens (not one a token): the budgets for them all
         const int bk = std::max(1, std::min(8, F->bnd_tokens.exchange(0)));
@@ -6897,7 +7010,7 @@ bool Glm5Model::fast_boundary(std::string& err) {
                     }
                     F->bg.push_back(FastState::BgMove{c.il, c.free_slot, c.il * NE + c.e, rc, c.rs, true, ev, F->bnd_seq});
                     ++filled;
-                } else if (lane_all && c.cold_slot >= 0 && glmheat::swap_ok(heat, c.hot, c.cold, bg_ratio, c.il)) {   // glm-dsa B15.8 (off: Maya's rule)
+                } else if ((lane_all || promote_swap) && c.cold_slot >= 0 && glmheat::swap_ok(heat, c.hot, c.cold, bg_ratio, c.il)) {   // glm-dsa B15.8 (off: Maya's rule)
                     int rs = -1;
                     for (int s2 = 0; s2 < R.n && rs < 0; ++s2)
                         if (R.st[(size_t) s2] == FastState::kRFree) rs = s2;
@@ -7354,13 +7467,11 @@ bool Glm5Model::fast_moe_experts(int il, const MoeIo& io, bool pred, int n_ah, c
     // fetch as one launch (gf::moe_wait_fetch): a batched step makes these launches once a row and layer, mostly empty
     const bool skip_empty = rows && glmfast::skip_empty_on();
     const bool empty = F->all_resident || (skip_empty && F->layer_resident(il));
-    if (!empty && skip_empty) {
+    if (!empty) {
+        // A160-a: the wait and the fetch as ONE launch (what a batched row already does): one graph node
+        // instead of two, and the gap between them is gone.  Same kernel as MAYA_GLM_SKIP_EMPTY's.
         gf::moe_wait_fetch(md, g.n_embd, g.n_exp_used, Ly.blob, s);
-    } else if (!empty) {
-        gf::moe_wait(md, g.n_embd, s);
-        if (F->prof_on) F->mark("moe_wait");
-        gf::moe_fetch(md, g.n_exp_used, Ly.blob, s);
-        if (F->prof_on) F->mark("moe_fetch");
+        if (F->prof_on) F->mark("moe_wait_fetch");
     }
     if (pf && pf_at == 1) issue_prefetch();
     // this layer's own prefetched experts (issued one layer ago) must have landed before they are read
@@ -7579,6 +7690,8 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
             if (!fast_dsa(il, p, err)) return false;
         }
         if (tp_on()) tp_all_reduce(F->mixer, s);   // tensor parallel: the members' mixer parts, summed (glm_tp.cu)
+        if (tp_on() && F->prof_on) F->mark("tp_all_reduce");   // A338: the collective is a phase of its
+                                                              // own, not the next mark's
 
         if (deferred) {   // the previous layer's CPU experts, into the streams before they are read again
             gf::moe_cpu_wait_streams(F->md, g.n_embd, F->defer_post, Rc, g.hc, s);
@@ -7627,6 +7740,7 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
                 }
             }
             if (tp_on()) tp_all_reduce(F->ffn, s);   // tensor parallel: the members' FFN parts, summed (glm_tp.cu)
+            if (tp_on() && F->prof_on) F->mark("tp_all_reduce");   // A338
             if (dumps) fast_dump(s, "ffn_out-" + std::to_string(il), F->ffn, g.n_embd);
             return true;
         };

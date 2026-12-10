@@ -650,7 +650,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
     const Glm5Geometry& g = g_;
     cudaStream_t s = F->cs;
     const auto& Ly = F->L[(size_t) il];
-    const int E = g.n_embd, FFs = g.n_ff_exp * g.n_shared;
+    const int E = g.n_embd, FFs = Ly.ff * g.n_shared;
     static const bool prof = getenv("MAYA_GLM_WIN_PROF") != nullptr;
     if (part != 2) {
         gf::MvJob j[3];
@@ -688,7 +688,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
         a.lay = Ly.xl;
         a.k = g.n_exp_used;
         a.n_embd = E;
-        a.n_ff = g.n_ff_exp;
+        a.n_ff = Ly.ff;
         a.limit = g.swiglu_exp;
         return a;
     };
@@ -787,10 +787,8 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                           g.arch == GlmArch::GlmDsa ? gf::kRouteNormHf : gf::kRouteNormClamp);   // glm-dsa L1-4 (B5.1)
             ++F->expected;
             // (every expert in VRAM: the wait and the fetch are no-ops - fast_moe's all_resident, 2 launches a token)
-            if (!F->all_resident) {
-                gf::moe_wait(mt, E, s);
-                gf::moe_fetch(mt, g.n_exp_used, Ly.blob, s);
-            }
+            if (!F->all_resident)
+                gf::moe_wait_fetch(mt, E, g.n_exp_used, Ly.blob, s);   // A160-a: one launch, not two
             if (W.uid != nullptr)
                 cudaMemcpyAsync(W.uid + ((size_t) (il - l0_) * kWinMax + t) * 8, mt.plan_id, 8 * sizeof(int),
                                 cudaMemcpyDeviceToDevice, s);
@@ -804,7 +802,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
             gf::MoeDev mm = tok_dev(t0);
             mm.mt_T = T;
             mm.mt_xq_s = (unsigned int) (W.xq_s / q8);
-            mm.mt_hq_s = (unsigned int) (8 * (g.n_ff_exp / 32));
+            mm.mt_hq_s = (unsigned int) (8 * (Ly.ff / 32));
             mm.mt_sh_hq_s = (unsigned int) (W.sh_hq_s / q8);
             mm.mt_out_s = (unsigned int) E;
             mm.mt_cpu_s = (unsigned int) E;
@@ -816,9 +814,9 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                 return v != nullptr && v[0] != 'a' && std::atoi(v) != 0;
             }();
             mm.mt_dedup = once_env ? 1 : 0;
-            const size_t hq_t = 8 * ((size_t) g.n_ff_exp / 32) * q8;
+            const size_t hq_t = 8 * ((size_t) Ly.ff / 32) * q8;
             const bool sh = Ly.sh_down.q != nullptr;
-            if (!gf::moe_experts_multi(Ly.gu_type, Ly.d_type, mm, g.n_exp_used, E, g.n_ff_exp, g.swiglu_exp,
+            if (!gf::moe_experts_multi(Ly.gu_type, Ly.d_type, mm, g.n_exp_used, E, Ly.ff, g.swiglu_exp,
                                        Ly.down_off, (const uint8_t*) W.xq + (size_t) t0 * W.xq_s,
                                        (uint8_t*) W.whq + (size_t) t0 * hq_t, Ly.sh_down.q, Ly.sh_down.type,
                                        sh ? (const uint8_t*) W.sh_hq + (size_t) t0 * W.sh_hq_s : nullptr, FFs,
@@ -828,16 +826,16 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                     const gf::MoeDev mt = tok_dev(t);
                     uint8_t* hq = (uint8_t*) W.whq + (size_t) t * hq_t;
                     float* so = sh ? W.sh_out + (size_t) t * E : nullptr;
-                    gf::moe_gate_up(Ly.gu_type, mt, g.n_exp_used, E, g.n_ff_exp, g.swiglu_exp,
+                    gf::moe_gate_up(Ly.gu_type, mt, g.n_exp_used, E, Ly.ff, g.swiglu_exp,
                                     (const uint8_t*) W.xq + (size_t) t * W.xq_s, hq, Ly.sh_down.q, Ly.sh_down.type,
                                     sh ? (const uint8_t*) W.sh_hq + (size_t) t * W.sh_hq_s : nullptr, FFs, so, s);
-                    gf::moe_down(Ly.d_type, mt, g.n_exp_used, E, g.n_ff_exp, Ly.down_off, hq, so,
+                    gf::moe_down(Ly.d_type, mt, g.n_exp_used, E, Ly.ff, Ly.down_off, hq, so,
                                  W.ffn + (size_t) t * E, s);
                 }
             }
             if (prof_b) W.mark("moe_experts", s);
             if (lane) lane_wait();
-            if (prof_b) W.mark("moe_cpu_wait", s);
+            if (prof_b && lane) W.mark("moe_cpu_wait", s);   // A338: no empty phase without a lane
             return true;
         }
         const float* sh_out = nullptr;
@@ -886,7 +884,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
             xa.T = T;
             xa.k = g.n_exp_used;
             xa.n_embd = E;
-            xa.n_ff = g.n_ff_exp;
+            xa.n_ff = Ly.ff;
             xa.limit = g.swiglu_exp;
             if (!x3::win_experts(xa, s)) {
                 err = "glm window: the batched EXL3 experts";
@@ -920,7 +918,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
             mw.T = T;
             mw.k = g.n_exp_used;
             mw.n_embd = E;
-            mw.n_ff = g.n_ff_exp;
+            mw.n_ff = Ly.ff;
             mw.limit = g.swiglu_exp;
             mw.down_off = Ly.down_off;
             if (!gf::moe_win_experts(Ly.gu_type, Ly.d_type, mw, s)) {
@@ -931,7 +929,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
         }
         if (prof_b) W.mark("moe_experts", s);
         if (lane) lane_wait();
-        if (prof_b) W.mark("moe_cpu_wait", s);
+        if (prof_b && lane) W.mark("moe_cpu_wait", s);   // A338: no empty phase without a lane
         return true;
     }
     if (part != 0) {
@@ -948,10 +946,8 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                       lane ? F->cpu_plan : 0ull, promote_min, 0, 0, 0, nullptr, 0, 8, 0.0f, 0.0f, 0, true,
                       g.arch == GlmArch::GlmDsa ? gf::kRouteNormHf : gf::kRouteNormClamp);   // glm-dsa L1-4 (B5.1)
         ++F->expected;
-        if (!F->all_resident) {
-            gf::moe_wait(md, E, s);
-            gf::moe_fetch(md, g.n_exp_used, Ly.blob, s);
-        }
+        if (!F->all_resident)
+            gf::moe_wait_fetch(md, E, g.n_exp_used, Ly.blob, s);   // A160-a: one launch, not two
         if (Ly.exl3) {
             // (fast_moe_experts' EXL3 order: the shared expert's down first, then the routed experts over the F32 input)
             if (Ly.sh_down.q != nullptr) {
@@ -962,9 +958,9 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
             x3::moe_gate_up(xa, x, nullptr, s);
             x3::moe_down(xa, nullptr, Ly.sh_down.q != nullptr ? F->sh_out : nullptr, ffn, s);
         } else {
-            gf::moe_gate_up(Ly.gu_type, md, g.n_exp_used, E, g.n_ff_exp, g.swiglu_exp, xq, F->hq, Ly.sh_down.q,
+            gf::moe_gate_up(Ly.gu_type, md, g.n_exp_used, E, Ly.ff, g.swiglu_exp, xq, F->hq, Ly.sh_down.q,
                             Ly.sh_down.type, F->sh_hq, FFs, F->sh_out, s);
-            gf::moe_down(Ly.d_type, md, g.n_exp_used, E, g.n_ff_exp, Ly.down_off, F->hq,
+            gf::moe_down(Ly.d_type, md, g.n_exp_used, E, Ly.ff, Ly.down_off, F->hq,
                          Ly.sh_down.q != nullptr ? F->sh_out : nullptr, ffn, s);
         }
         if (lane) gf::moe_cpu_wait(md, E, ffn, s);
@@ -974,6 +970,20 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
     }
     if (prof) W.mark("moe_tokens", s);
     return true;
+}
+
+static void a285_xdump(const char* tag, int il, const float* x, int n, int E, cudaStream_t s) {
+    // A285 debug (off unless set): A285_XDUMP=<prefix> - every layer's FFN-side input rows, member 0 only, so the
+    // token path's and the window's per-layer inputs can be compared file by file
+    static const char* pre = getenv("A285_XDUMP");
+    if (pre == nullptr || pre[0] == '\0') return;
+    if (cudaStreamSynchronize(s) != cudaSuccess) return;
+    char p[512];
+    std::snprintf(p, sizeof p, "%s-%s-%02d.bin", pre, tag, il);
+    if (FILE* f = std::fopen(p, "wb")) {
+        std::fwrite(x, sizeof(float), (size_t) n * (size_t) E, f);
+        std::fclose(f);
+    }
 }
 
 bool Glm5Model::fast_window_layers(int64_t p0, int T, std::string& err) {
@@ -1091,33 +1101,44 @@ bool Glm5Model::fast_window_layers(int64_t p0, int T, std::string& err) {
             if (!fast_dsa_window(il, p0, t0, n, err)) return false;
         }
         // ---- the FFN-side read (folds the mixer's write in)
+        // A285: tensor parallel - the mixer's share of every row summed over the group first (T * n_embd floats; the
+        // driver's all-reduce of this layer's first collective, glm_tp.cu window_tp)
+        if (tp_on()) tp_all_reduce_n(W.mixer + (size_t) t0 * E, n * E, s);
+        mark("tp_ar_mix");
         hc_rows(il, false, rc_mid[(size_t) k], t0, n);
         mark("hc");
+        if (tp_on() && tp_.rank == 0) a285_xdump("win", il, W.x + (size_t) t0 * E, n, E, s);
         if (!Ly.moe) {
             const void* xq0 = (const uint8_t*) W.xq + (size_t) t0 * W.xq_s;
             const float* x0 = W.x + (size_t) t0 * E;
             gf::MvJob j[2];
             j[0] = {Ly.ffn_gate.q, xq0, x0, W.dg + (size_t) t0 * g.n_ff_dense, nullptr, 1.0f, Ly.ffn_gate.type, E,
-                    g.n_ff_dense};
+                    Ly.ffd};
             j[1] = {Ly.ffn_up.q, xq0, x0, W.du + (size_t) t0 * g.n_ff_dense, nullptr, 1.0f, Ly.ffn_up.type, E,
-                    g.n_ff_dense};
+                    Ly.ffd};
             for (auto& jj : j) cols(jj, n, (int64_t) W.xq_s, E, g.n_ff_dense);
             if (!gf::mv(j, 2, s)) { err = "glm window: dense ffn"; return false; }
             for (int t = t0; t < t0 + n; ++t)
                 gf::swiglu_q8(W.dg + (size_t) t * g.n_ff_dense, W.du + (size_t) t * g.n_ff_dense, g.swiglu_shexp,
-                              g.n_ff_dense, (uint8_t*) W.dhq + (size_t) t * W.dhq_s, s);
+                              Ly.ffd, (uint8_t*) W.dhq + (size_t) t * W.dhq_s, s);
             gf::MvJob dn = {Ly.ffn_down.q, (const uint8_t*) W.dhq + (size_t) t0 * W.dhq_s, nullptr, W.ffn + (size_t) t0 * E,
-                            nullptr, 1.0f, Ly.ffn_down.type, g.n_ff_dense, E};
+                            nullptr, 1.0f, Ly.ffn_down.type, Ly.ffd, E};
             cols(dn, n, (int64_t) W.dhq_s, 0, E);
             if (!gf::mv(&dn, 1, s)) { err = "glm window: dense ffn down"; return false; }
             mark("dense_ffn");
+            if (tp_on()) tp_all_reduce_n(W.ffn + (size_t) t0 * E, n * E, s);   // A285 (the layer's second collective)
             return true;
         }
-        return fast_moe_window(il, t0, n, moe_part, gid, err);
+        if (!fast_moe_window(il, t0, n, moe_part, gid, err)) return false;
+        // A285: a moe part 0 wrote the whole FFN half; part 1 only the routes (the experts are part 2's, post())
+        if (tp_on() && moe_part != 1) tp_all_reduce_n(W.ffn + (size_t) t0 * E, n * E, s);
+        return true;
     };
     const auto post = [&](int il, int t0, int n, int gid) -> bool {
         if (!F->L[(size_t) il].moe) return true;
-        return fast_moe_window(il, t0, n, 2, gid, err);
+        if (!fast_moe_window(il, t0, n, 2, gid, err)) return false;
+        if (tp_on()) tp_all_reduce_n(W.ffn + (size_t) t0 * E, n * E, s);
+        return true;
     };
     mark("start");
     // STAGGERED (a window of 2+ tokens, the batched MoE): the tokens in two groups A, B, one layer's halves
@@ -1127,7 +1148,7 @@ bool Glm5Model::fast_window_layers(int64_t p0, int T, std::string& err) {
     // layer; the routes reach the host in order A(l), B(l), A(l + 1), ..), and each token's arithmetic is the same.
     // MAYA_GLM_WIN_STAGGER=0: all the tokens a layer at a time; auto: window()'s measured choice (win_stagger_mode)
     static const bool batch_env = glmfast::off_by_default_on_amd("MAYA_GLM_WIN_BATCH");   // (fast_moe_window's)
-    const bool stagger = W.stagger_now && batch_env && T >= 2 && !W.per_token && W.mplan_ptr != nullptr;
+    const bool stagger = W.stagger_now && batch_env && T >= 2 && !W.per_token && W.mplan_ptr != nullptr && !tp_on();
     if (stagger) {
         const int ka = (T + 1) / 2, kb = T - ka;
         if (!pre(l0_, 0, ka, 1, 0) || !pre(l0_, ka, kb, 1, 1)) return false;
@@ -1162,6 +1183,9 @@ bool Glm5Model::window(const int32_t* tokens, int T, int32_t* out, std::string& 
         err = "glm window: needs the fast path and 1.." + std::to_string(kWinMax) + " tokens";
         return false;
     }
+    // A285: tensor parallel - the members are a group (tp_peers_), not a split chain: every member runs its slice of
+    // every layer for all T rows, the halves are summed over the group (glm_tp.cu, window_tp)
+    if (tp_on() && split_next_ == nullptr) return window_tp(tokens, T, out, err, sp);
     const Glm5Geometry& g = g_;
     const int E = g.n_embd;
     const size_t hcE = (size_t) g.hc * E;
@@ -2023,8 +2047,8 @@ void Glm5Model::win_prof_report() {
         W.h_setup = W.h_enqueue = W.h_wait = W.h_after = 0;
         W.h_n = 0;
     }
-    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
-        if (m->fast_ == nullptr) continue;
+    const auto one = [](Glm5Model* m) {
+        if (m->fast_ == nullptr) return;
         auto& W = m->fast_->win;
         if (W.n_prof > 0) {
             double tot = 0;
@@ -2045,7 +2069,14 @@ void Glm5Model::win_prof_report() {
                          m->dev_, (double) W.u_distinct / W.u_layers, (double) W.u_picks / W.u_layers,
                          100.0 * (double) W.u_distinct / (double) std::max<int64_t>(1, W.u_picks));
         W.u_layers = W.u_distinct = W.u_picks = 0;
-    }
+    };
+    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) one(m);
+    // A556: over a tensor-parallel group the members are tp_peers_, not a split chain (split_next_ is null), and every
+    // member runs the same window's layers - before, only the head member's block was reported and the others' series
+    // stayed in their FastState for the whole run
+    if (tp_on())
+        for (auto& p : tp_peers_)
+            if (p) one(p.get());
 }
 
 // one part's share of window_commit for a window of more tokens than kept: the recurrent states as they were before
@@ -2142,6 +2173,9 @@ bool Glm5Model::window_commit(int n_keep, std::string& err, bool wait) {
     }
     const int T = fast_->win.T;
     const int64_t p0 = fast_->win.p0;
+    // A285: tensor parallel - every member replays its own recurrent state (the KDA heads are cut, so the replay
+    // reads each member's own projections and needs no collective); no pipelined crew
+    if (tp_on() && split_next_ == nullptr) return tp_window_commit(n_keep, err);
     // a pipelined window's parts each enqueue their own restore and replay on their crew thread, at once (one after
     // the other here, ~0.5 ms of the round on 9 GPUs between the last pick and the next anchor); this waits for the
     // enqueues, so the state is committed in stream order when it returns, as below

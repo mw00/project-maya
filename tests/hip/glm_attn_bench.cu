@@ -60,14 +60,31 @@ template<class T> std::vector<T> host_copy(const T* d, size_t n) {
 // differing words (bitwise) and the reference's / the shape's non-finite values
 struct Diff {
     size_t differ = 0, nonfinite = 0;
+    double max_abs = 0.0, rms = 0.0, rms_ref = 0.0;
 };
 Diff compare(const std::vector<float>& a, const std::vector<float>& b) {
     Diff d;
+    double sq = 0.0, sqr = 0.0;
     for (size_t i = 0; i < a.size(); ++i) {
         d.differ += std::memcmp(&a[i], &b[i], 4) != 0;
         d.nonfinite += !std::isfinite(a[i]) || !std::isfinite(b[i]);
+        const double t = (double) a[i] - (double) b[i];
+        d.max_abs = std::fmax(d.max_abs, std::fabs(t));
+        sq += t * t;
+        sqr += (double) a[i] * (double) a[i];
+    }
+    if (!a.empty()) {
+        d.rms = std::sqrt(sq / (double) a.size());
+        d.rms_ref = std::sqrt(sqr / (double) a.size());
     }
     return d;
+}
+// A055: dump a context to <file> (raw f32) so two processes can be compared offline
+void dump_ctx(const char* file, const std::vector<float>& v) {
+    if (std::FILE* f = std::fopen(file, "wb")) {
+        std::fwrite(v.data(), 4, v.size(), f);
+        std::fclose(f);
+    }
 }
 
 // the median of 7 rounds of `calls` launches; launch(seq) gets one running sequence number over the warm-up and every
@@ -239,6 +256,7 @@ struct MlaInputs {
     uint16_t* lat;
     std::vector<int*> cells;   // disjoint sets (timing cycles them; parity reads set 0)
     size_t touched;            // the latent bytes one pass over every set reads (masked cells read nothing)
+    bool q8 = false;           // A055: INT8 records (544 B a row) instead of FP16 rows - the engine's --kv int8
 };
 uint16_t half_bits(float f) { return std::bit_cast<uint16_t>(__float2half(f)); }
 // pattern: "all" every cell a row; "tail" the select's last 3 positions masked (-1, a context that ends mid-pool);
@@ -258,8 +276,32 @@ MlaInputs mla_inputs(const char* pattern, int sets, uint32_t seed, int n_rows) {
     std::normal_distribution<float> nd(0.f, 1.f);
     std::vector<float> q((size_t) kHeads * kLora);
     for (float& f : q) f = nd(rng);
-    std::vector<uint16_t> lat((size_t) n_rows * kLora);
-    for (uint16_t& h : lat) h = half_bits(nd(rng));
+    std::vector<uint16_t> lat;
+    M.q8 = std::getenv("MAYA_ATTN_Q8") != nullptr;
+    if (M.q8) {                                   // one record a row: 512 int8, then 16 FP16 steps (32 B)
+        const int rec = kLora + 2 * (kLora / 32);
+        std::vector<uint8_t> r((size_t) n_rows * rec, 0);
+        for (int row = 0; row < n_rows; ++row) {
+            std::vector<float> y((size_t) kLora);
+            for (float& f : y) f = __half2float(std::bit_cast<__half>(half_bits(nd(rng))));
+            for (int g = 0; g < kLora / 32; ++g) {
+                float amax = 0.0f;
+                for (int c = 32 * g; c < 32 * g + 32; ++c) amax = std::fmax(amax, std::fabs(y[(size_t) c]));
+                const uint16_t d16 = half_bits(amax / 127.0f);
+                const float d = __half2float(std::bit_cast<__half>(d16));
+                std::memcpy(&r[(size_t) row * rec + kLora + 2 * g], &d16, 2);
+                for (int c = 32 * g; c < 32 * g + 32; ++c) {
+                    const int qv = d > 0.0f ? std::max(-127, std::min(127, (int) std::lrint(y[(size_t) c] / d))) : 0;
+                    r[(size_t) row * rec + c] = (uint8_t) (int8_t) qv;
+                }
+            }
+        }
+        lat.resize(((size_t) n_rows * rec) / 2);
+        std::memcpy(lat.data(), r.data(), r.size());
+    } else {
+        lat.resize((size_t) n_rows * kLora);
+        for (uint16_t& h : lat) h = half_bits(nd(rng));
+    }
     M.q_abs = dev_copy(q);
     M.lat = dev_copy(lat);
     if ((size_t) sets * kSel > (size_t) n_rows) {
@@ -284,7 +326,7 @@ void mla_free(MlaInputs& M) {
     for (void* p : {(void*) M.q_abs, (void*) M.ctx, (void*) M.ref, (void*) M.lat}) check(hipFree(p), "free");
 }
 bool mla_run(const MlaInputs& M, int set, float* ctx, hipStream_t s) {
-    return gf::mla_attend(M.q_abs, M.lat, M.cells[set], kSel, kHeads, kNope, kLora, ctx, s, false);
+    return gf::mla_attend(M.q_abs, M.lat, M.cells[set], kSel, kHeads, kNope, kLora, ctx, s, M.q8);
 }
 bool mla_parity(MlaInputs& M, const char* pattern, const std::vector<std::string>& shapes, std::vector<bool>& exact, hipStream_t s) {
     hb::mla_attn_config("original");
@@ -298,12 +340,18 @@ bool mla_parity(MlaInputs& M, const char* pattern, const std::vector<std::string
         check(hipMemset(M.ctx, 0xff, (size_t) kHeads * kLora * 4), "memset");
         mla_run(M, 0, M.ctx, s);
         check(hipStreamSynchronize(s), "shape");
-        const Diff d = compare(ref, host_copy(M.ctx, (size_t) kHeads * kLora));
+        const auto got = host_copy(M.ctx, (size_t) kHeads * kLora);
+        const Diff d = compare(ref, got);
         const bool pass = d.differ == 0 && d.nonfinite == 0;
         ok &= pass;
         exact[k] = exact[k] && pass;
-        std::printf("parity mla_attend n_sel=%d cells=%-5s %-7s outputs=%d differ=%zu nonfinite=%zu %s\n", kSel, pattern,
-                    sh.c_str(), kHeads * kLora, d.differ, d.nonfinite, pass ? "PASS" : "FAIL");
+        std::printf("parity mla_attend n_sel=%d cells=%-5s %-7s q8=%d outputs=%d differ=%zu nonfinite=%zu "
+                    "max_abs=%.3e rms=%.3e rms_ref=%.3e %s\n", kSel, pattern, sh.c_str(), (int) M.q8, kHeads * kLora,
+                    d.differ, d.nonfinite, d.max_abs, d.rms, d.rms_ref, pass ? "PASS" : "FAIL");
+        if (const char* dd = std::getenv("MAYA_ATTN_DUMP")) {
+            dump_ctx((std::string(dd) + "-ref.bin").c_str(), ref);
+            dump_ctx((std::string(dd) + "-" + sh + (M.q8 ? "-q8" : "") + ".bin").c_str(), got);
+        }
     }
     hb::mla_attn_config(nullptr);
     return ok;

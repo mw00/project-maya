@@ -591,8 +591,29 @@ __device__ __forceinline__ bool walk_chunk(const MlaPrompt& a, int t, int64_t& c
     }
 }
 
+// d186: the QK inner loop's fdot2 form.  Q (qa) is FLOAT here - a.q_abs is a float buffer (l.609/612) - so it must be
+// rounded to half once per (block, warp, head) at load, never per cell; the cache's halves are consumed as pairs where
+// they lie (sL[s*K + 2*lane + 64*jj], 4-byte aligned since K % 32 == 0), so no pack instruction is needed either and
+// the cell's 16 h2f + 16 fma become 8 v_dot2_f32_f16 (two FP16 products per issue, FP32 accumulator).
+// MAYA_GLMD_PF_ATTN=fdot2 selects it; the default f32 is the arithmetic above, unchanged.  Off gfx906 (CUDA builds,
+// other AMD devices) dot2_f16 is the same two h2f+fma, so a request there cannot change a result - only the speed.
+#if defined(__HIP__) && defined(__gfx906__)
+#define MAYA_PF_HAS_DOT2 1
+#else
+#define MAYA_PF_HAS_DOT2 0
+#endif
+
+__device__ __forceinline__ float dot2_f16(const __half2 q, const __half2 k, const float d) {
+#if MAYA_PF_HAS_DOT2
+    return __builtin_amdgcn_fdot2(q, k, d, false);
+#else
+    const float2 qf = __half22float2(q), kf = __half22float2(k);
+    return d + qf.x * kf.x + qf.y * kf.y;
+#endif
+}
+
 // F32 arithmetic over the FP16 / INT8 cache: a block per (row, 16 heads), a warp per 2 heads, online softmax
-template <int R>
+template <int R, bool DOT2>
 __global__ void __launch_bounds__(256) mla_prompt_f32_kernel(const MAYA_GRID_CONSTANT MlaPrompt a) {
     constexpr int CH = 32, HPB = 16;
     extern __shared__ uint16_t smem_f32[];
@@ -603,6 +624,7 @@ __global__ void __launch_bounds__(256) mla_prompt_f32_kernel(const MAYA_GRID_CON
     const int t = blockIdx.x, h0 = blockIdx.y * HPB, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int K = a.kv_lora, NJ = K / 32;
     float qa[2][16], qp[2][R > 0 ? R / 32 : 1], acc[2][16], m[2], l[2];
+    __half2 qa2[2][8], qp2[2][R > 0 ? R / 64 : 1];   // DOT2: the same Q as half pairs at 2*lane + 64*jj
 #pragma unroll
     for (int u = 0; u < 2; ++u) {
         const int h = h0 + warp * 2 + u;
@@ -612,10 +634,24 @@ __global__ void __launch_bounds__(256) mla_prompt_f32_kernel(const MAYA_GRID_CON
             qa[u][j] = j < NJ ? qh[lane + 32 * j] : 0.0f;
             acc[u][j] = 0.0f;
         }
+        if constexpr (DOT2) {
+#pragma unroll
+            for (int jj = 0; jj < 8; ++jj) {
+                const int p = 2 * lane + 64 * jj;
+                qa2[u][jj] = p + 1 < K ? __halves2half2(__float2half_rn(qh[p]), __float2half_rn(qh[p + 1]))
+                                       : __halves2half2(__float2half_rn(0.0f), __float2half_rn(0.0f));
+            }
+        }
         if constexpr (R > 0) {
             const float* qph = a.q + ((size_t) t * a.n_head + h) * a.q_stride + a.q_pe_off;
 #pragma unroll
             for (int j = 0; j < R / 32; ++j) qp[u][j] = qph[lane + 32 * j];
+            if constexpr (DOT2) {
+#pragma unroll
+                for (int jj = 0; jj < R / 64; ++jj)
+                    qp2[u][jj] = __halves2half2(__float2half_rn(qph[2 * lane + 64 * jj]),
+                                                __float2half_rn(qph[2 * lane + 64 * jj + 1]));
+            }
         }
         m[u] = -INFINITY;
         l[u] = 0.0f;
@@ -641,12 +677,26 @@ __global__ void __launch_bounds__(256) mla_prompt_f32_kernel(const MAYA_GRID_CON
             float mine = -INFINITY;   // lane s keeps logit s
             for (int s = 0; s < CH; ++s) {
                 float d = 0.0f;
+                if constexpr (DOT2) {
 #pragma unroll
-                for (int j = 0; j < 16; ++j)
-                    if (j < NJ) d += qa[u][j] * h2f(sL[s * K + lane + 32 * j]);
-                if constexpr (R > 0) {
+                    for (int jj = 0; jj < 8; ++jj) {
+                        const int p = 2 * lane + 64 * jj;
+                        // (p + 1 >= K: the lane has no pair left - its qa2 is 0, so reading pair 0 adds nothing)
+                        d = dot2_f16(qa2[u][jj], *reinterpret_cast<const __half2*>(&sL[s * K + (p + 1 < K ? p : 0)]), d);
+                    }
+                    if constexpr (R > 0) {
 #pragma unroll
-                    for (int j = 0; j < R / 32; ++j) d += qp[u][j] * h2f(sP[s * R + lane + 32 * j]);
+                        for (int jj = 0; jj < R / 64; ++jj)
+                            d = dot2_f16(qp2[u][jj], *reinterpret_cast<const __half2*>(&sP[s * R + 2 * lane + 64 * jj]), d);
+                    }
+                } else {
+#pragma unroll
+                    for (int j = 0; j < 16; ++j)
+                        if (j < NJ) d += qa[u][j] * h2f(sL[s * K + lane + 32 * j]);
+                    if constexpr (R > 0) {
+#pragma unroll
+                        for (int j = 0; j < R / 32; ++j) d += qp[u][j] * h2f(sP[s * R + lane + 32 * j]);
+                    }
                 }
                 d = warp_sum(d);
                 if (lane == s) mine = s_cell[s] >= 0 ? d * a.scale : -INFINITY;
@@ -1751,15 +1801,37 @@ static bool mla_args_ok(const MlaPrompt& a, int max_kv) {
            (a.walk != AttnWalk::DenseMasked || (a.mask && a.mask_words * 32 >= a.p0 + a.T)) && a.T <= 2147483647;
 }
 
+// d186: MAYA_GLMD_PF_ATTN = f32 (default) | fdot2 - the QK inner loop's form (mla_prompt_f32_kernel).  Read once per
+// process; the line is the arm's proof in the engine log.
+static bool mla_pf_dot2() {
+    static const bool on = [] {
+        const char* v = std::getenv("MAYA_GLMD_PF_ATTN");
+        const bool fdot2 = v != nullptr && (std::strcmp(v, "fdot2") == 0 || std::atoi(v) == 1);
+#if !MAYA_PF_HAS_DOT2
+        if (fdot2)
+            std::fprintf(stderr, "glmd_batch mla_prompt_f32: MAYA_GLMD_PF_ATTN=fdot2 on a target without "
+                                 "v_dot2_f32_f16 - the f32 inner loop runs\n");
+#endif
+        std::fprintf(stderr, "glmd_batch mla_prompt_f32: QK inner loop %s (MAYA_GLMD_PF_ATTN=%s)\n",
+                     fdot2 ? "v_dot2_f32_f16" : "f32: h2f + fma", v != nullptr ? v : "unset");
+        return fdot2;
+    }();
+    return on;
+}
+
 bool mla_prompt_f32(const MlaPrompt& a, void* stream) {
     if (a.T <= 0) return true;
     if (!mla_args_ok(a, 512)) return refuse("mla_prompt_f32");
     const dim3 grid((unsigned) a.T, (unsigned) (a.n_head / 16));
     const size_t smem = (size_t) 32 * (a.kv_lora + a.qk_rope) * 2;   // 36,864 B at 512 + 64: no opt-in
-    if (a.qk_rope == 64)
-        mla_prompt_f32_kernel<64><<<grid, 256, smem, (cudaStream_t) stream>>>(a);
-    else
-        mla_prompt_f32_kernel<0><<<grid, 256, smem, (cudaStream_t) stream>>>(a);
+    const bool d2 = mla_pf_dot2();
+    if (a.qk_rope == 64) {
+        if (d2) mla_prompt_f32_kernel<64, true><<<grid, 256, smem, (cudaStream_t) stream>>>(a);
+        else mla_prompt_f32_kernel<64, false><<<grid, 256, smem, (cudaStream_t) stream>>>(a);
+    } else {
+        if (d2) mla_prompt_f32_kernel<0, true><<<grid, 256, smem, (cudaStream_t) stream>>>(a);
+        else mla_prompt_f32_kernel<0, false><<<grid, 256, smem, (cudaStream_t) stream>>>(a);
+    }
     return launch_check("mla_prompt_f32");
 }
 

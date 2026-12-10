@@ -1,0 +1,12 @@
+[
+ {"kernel": "mul_mat_qIL9ggml_type22ELi64ELb0E", "s": "mmq-instance-iq2_s-hip-amdgcn-amd-amdhsa-gfx906.s",
+  "note": "A083 printed 1653 instructions: that grep needed an operand after the opcode and so dropped 6 s_barrier and 2 s_endpgm. 1661 is the same body counted completely (1653+8).",
+  "expect": {"instr": 1661, "vgpr": 77, "spill_bytes": 0, "waitcnt": 106, "vmcnt_nz": 8,
+             "lds_waits": 98, "v_dot4": 256, "waves_per_simd": 3}},
+ {"kernel": "moe_down_win_kernelILi22ELi4ELb0E", "s": "glm_fast-hip-amdgcn-amd-amdhsa-gfx906.s",
+  "note": "A083 called it '233 B Scratch je Lane'; it is VGPRs Spill = 233 B (ScratchSize is 272 B). LDS 9728 B, 64 VGPR, 4 waves/SIMD as documented.",
+  "expect": {"vgpr": 64, "lds_bytes": 9728, "spill_bytes": 233, "waves_per_simd": 4}},
+ {"kernel": "mv_kernel_tILi14E", "s": "glm_fast-hip-amdgcn-amd-amdhsa-gfx906.s",
+  "note": "A082/A044: 23 VGPR, 205 instructions, no spill, 10 waves/SIMD (hardware maximum).",
+  "expect": {"vgpr": 23, "instr": 205, "spill": 0, "waves_per_simd": 10}}
+]
