@@ -318,6 +318,52 @@ struct runner {
         if (n_lo > std::max<int64_t>(d.lo_max, 64)) {  // before any launch writes B_LO
             throw error("GPU backend: an HC down projection of " + std::to_string(n_lo) + " rows exceeds its buffer");
         }
+        if (!normed && f.kernels2 && (f.fast & q4fast_hc) != 0 && Tn <= 8 && d.hc == 4 && d.E == 2048 &&
+            di.data == nullptr && down.type == q4::T_I8G128 && up.type == q4::T_I8G128 &&
+            (inj.data == nullptr || inject == nullptr || inj.type == q4::T_I8G128)) {
+            q4a_norm na{};
+            na.x        = res;
+            na.ldx      = (int32_t) d.E;
+            na.y        = B(B_XN);
+            na.ldy      = (int32_t) d.E;
+            na.rows     = (int32_t) (Tn * d.hc);
+            na.n        = (int32_t) d.E;
+            na.w        = nw.data;
+            na.w_groups = groups_of(nw);
+            na.eps      = hp.f_norm_rms_eps;
+            q4a_mm md   = mka(down, B(B_XN), d.D, Tn, B(B_LO), n_lo);
+            md.epi      = q4_epi_scale_silu_lo;
+            md.alpha    = inv_hc;
+            md.n_lo     = (int32_t) n_lo;
+            q4a_mm mi{};
+            if (inj.data != nullptr && inject != nullptr) {
+                mi       = mka(inj, B(B_XN), d.D, Tn, inject, d.hc);
+                mi.epi   = q4_epi_scale;
+                mi.alpha = inv_hc;
+            }
+            f.fb->set_fast_class(q4fast_hc);
+            f.fb->set_fast(true);
+            if (q4_dev_hc_norm_down_inj(*f.ops, f.L, na, md, mi, B(B_XN))) {
+                q4a_hc h{};
+                h.mix.w_up   = up;
+                h.mix.xn     = B(B_XN);
+                h.mix.ldx    = (int32_t) d.D;
+                h.mix.lo     = B(B_LO);
+                h.mix.ldl    = (int32_t) n_lo;
+                h.mix.mixed  = mixed;
+                h.mix.ldm    = (int32_t) d.E;
+                h.mix.T      = (int32_t) Tn;
+                h.mix.hc     = (int32_t) d.hc;
+                h.mix.n_embd = (int32_t) d.E;
+                if (q4_dev_hc_up_mix_recomp(*f.ops, f.L, h.mix, res, nw.data, groups_of(nw), B(B_XN))) {
+                    return;
+                }
+                // Fallback if up_mix_recomp declined: materialize B_XN via norm and run hc_up_mix.
+                norm(res, d.E, B(B_XN), d.E, Tn * d.hc, d.E, nw, groups_of(nw));
+                f.ops->hc_up_mix(f.L, h);
+                return;
+            }
+        }
         if (!normed) {
             norm(res, d.E, B(B_XN), d.E, Tn * d.hc, d.E, nw, groups_of(nw));
         }
@@ -424,7 +470,7 @@ struct runner {
     }
 
     // ---- gated DeltaNet (G9's kernels; q4_ref.cpp gdn_layer)
-    void gdn(int il, const q4w_layer & L) {
+    bool gdn(int il, const q4w_layer & L, bool fuse_hc_comb = false) {
         const int64_t ldq = d.cd + d.vd, ldb = 2 * d.Hv;
         auto is_dense_fast = [](uint32_t t) { return t == q4::T_BF16 || t == q4::T_I8G128; };
         if (L.qkvz.data != nullptr) {
@@ -448,8 +494,14 @@ struct runner {
                               mka(L.alpha, B(B_CUR), d.E, T, B(B_BA) + d.Hv, ldb)};
             mm_multi(q4fast_gdn, qzba, 4);
         } else {
-            mmc(q4fast_gdn, L.qkv, B(B_CUR), d.E, T, B(B_QKVZ), ldq);
-            mmc(q4fast_gdn, L.z, B(B_CUR), d.E, T, B(B_QKVZ) + d.cd, ldq);
+            if (fuse_hc_comb && f.fast != 0 && T <= 8 && L.qkv.type == q4::T_FITQ && L.z.type == q4::T_FITQ) {
+                q4a_mm qz[2] = {mka(L.qkv, B(B_CUR), d.E, T, B(B_QKVZ), ldq),
+                                mka(L.z, B(B_CUR), d.E, T, B(B_QKVZ) + d.cd, ldq)};
+                mm_multi(q4fast_gdn, qz, 2);
+            } else {
+                mmc(q4fast_gdn, L.qkv, B(B_CUR), d.E, T, B(B_QKVZ), ldq);
+                mmc(q4fast_gdn, L.z, B(B_CUR), d.E, T, B(B_QKVZ) + d.cd, ldq);
+            }
             if (L.ba.data != nullptr) {
                 mmc(q4fast_gdn, L.ba, B(B_CUR), d.E, T, B(B_BA), ldb);
             } else if (f.kernels2 && f.fast != 0 && L.beta.type == L.alpha.type && is_dense_fast(L.beta.type) && T <= 8) {
@@ -499,7 +551,18 @@ struct runner {
             f.ops->gdn_scan(f.L, g);
             f.ops->gdn_out(f.L, g);
         }
+        if (fuse_hc_comb && L.ssm_out.type == q4::T_FITQ && L.ssm_out.fitq_rot_out == 128) {
+            q4a_mm a    = mka(L.ssm_out, B(B_Y), d.vd, T, B(B_RES), d.D);
+            a.epi       = q4_epi_hc_combine;
+            a.n_lo      = (int32_t) d.E;
+            a.col_scale = B(B_INJ);
+            f.fb->set_fast_class(q4fast_gdn);
+            f.fb->set_fast((f.fast & q4fast_gdn) != 0);
+            f.ops->mm(f.L, a);
+            return true;
+        }
         mmc(q4fast_gdn, L.ssm_out, B(B_Y), d.vd, T, B(B_BLK), d.E);
+        return false;
     }
 
     // ---- attention, dense or QSA (q4_ref.cpp attn_layer), on the device (G8): the projections; the prep (q and k
@@ -507,7 +570,7 @@ struct runner {
     // and the unfinished block, then the scores and the top-k; the attention over the kept cells times the gate.
     // kv_only: trunk steps of the MTP drafter block only need the block's KV pages and QSA pools updated (bit-identical
     // to running the full block and discarding h_out).
-    void attn(int il, const q4w_layer & L, bool kv_only = false) {
+    bool attn(int il, const q4w_layer & L, bool kv_only = false, bool fuse_hc_comb = false) {
         const int64_t nh = hp.n_head[(size_t) il], nkvh = hp.n_head_kv[(size_t) il], hd = d.hd;
         const int64_t nq = nh * hd, nkv = nkvh * hd;
         const q4a_kv  kv = kv_of(il);
@@ -604,7 +667,7 @@ struct runner {
             }
         }
         if (kv_only) {
-            return;
+            return false;
         }
         q4a_attn a{};
         a.seq   = q;
@@ -627,13 +690,24 @@ struct runner {
         a.out     = B(B_ATT);
         a.pregate = nullptr;
         f.ops->attn(f.L, a);
+        if (fuse_hc_comb && L.wo.type == q4::T_FITQ && L.wo.fitq_rot_out == 128) {
+            q4a_mm a    = mka(L.wo, B(B_ATT), nq, T, B(B_RES), d.D);
+            a.epi       = q4_epi_hc_combine;
+            a.n_lo      = (int32_t) d.E;
+            a.col_scale = B(B_INJ);
+            f.fb->set_fast_class(q4fast_attn);
+            f.fb->set_fast((f.fast & q4fast_attn) != 0);
+            f.ops->mm(f.L, a);
+            return true;
+        }
         mmc(q4fast_attn, L.wo, B(B_ATT), nq, T, B(B_BLK), d.E);
+        return false;
     }
 
     // ---- MoE (q4_ref.cpp ffn_layer), on the device (G7): the router (softmax, groups, top-k, renormalisation, the
     // shared gate's sigmoid), the routed gate/up + swiglu of the chosen slots, the shared expert (its down product
     // times the gate, q4_epi_col), then the routed down products summed in slot order plus the shared expert
-    void moe(int il, const q4w_layer & L) {
+    bool moe(int il, const q4w_layer & L, bool fuse_hc_comb = false) {
         const int64_t ne = d.ne, k0 = d.k0, nff = hp.n_ff_exp[(size_t) il];
         const int64_t k_il = std::min<int64_t>(k0, hp.n_expert_used[(size_t) il]);
         float * const sgl  = B(B_SG);             // [T] the shared gate's logit
@@ -868,8 +942,17 @@ struct runner {
             if (n_lane > 0) {
                 lane_end(k0);
             }
+            if (fuse_hc_comb && e.down.type == q4::T_FITQ && e.down.fitq_rot_out == 128) {
+                q4a_moe eh = e;
+                eh.out     = B(B_RES);
+                eh.ldo     = (int32_t) d.D;
+                if (q4_dev_fitq_moe_down_hc(*f.ops, f.L, eh, B(B_INJ))) {
+                    return true;
+                }
+            }
             f.ops->moe_down(f.L, e);
         }
+        return false;
     }
 
     // The RAM-held FITQ experts of this layer's step go to the host (q4_fwd_lane): the selection and the input rows
@@ -992,6 +1075,11 @@ struct runner {
         cap_res         = capturing && q4::ablate_capture_res();
         const uint32_t l0 = (uint32_t) std::max<int32_t>(0, f.il0);
         const uint32_t l1 = f.il1 < 0 ? hp.n_layer : (uint32_t) std::min<int32_t>((int32_t) hp.n_layer, f.il1);
+        const bool hip_fuse_hc =
+            (f.kernels2 && T <= 8 && d.hc == 4 && d.E == 2048 &&
+             (f.fast & q4fast_hc) != 0 && (f.fast & q4fast_attn) != 0 &&
+             (f.fast & q4fast_experts) != 0 && !f.ablate && !capturing && f.tap_layers.empty() &&
+             q4_dev_hc_dec_fused_ok(*f.ops, f.L));
         bool pre_normed = false;
         for (uint32_t il = l0; il < l1; ++il) {
             const q4w_layer & L = V.layers[il];
@@ -1015,31 +1103,31 @@ struct runner {
             hc_mix(B(B_RES), T, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inj, L.hc_attn_di,
                    L.hc_attn_n_lo, B(B_CUR), B(B_INJ), pre_normed);
             pre_normed = false;
-            if (L.recr) {
-                gdn((int) il, L);
-            } else {
-                attn((int) il, L);
-            }
+            const bool attn_comb = L.recr ? gdn((int) il, L, hip_fuse_hc) : attn((int) il, L, false, hip_fuse_hc);
             ablate_write(il);  // the attention / GDN write, before it joins the streams
-            hc_combine_norm(L.hc_ffn_norm);
+            if (!attn_comb) {
+                hc_combine_norm(L.hc_ffn_norm);
+            }
             ablate_res();      // (capture, res mode: the residual the FFN mixer reads)
             hc_mix(B(B_RES), T, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di,
-                   L.hc_ffn_n_lo, B(B_CUR), B(B_INJ), true);
-            moe((int) il, L);
+                   L.hc_ffn_n_lo, B(B_CUR), B(B_INJ), !attn_comb);
+            const bool moe_comb = moe((int) il, L, hip_fuse_hc);
             ablate_write(il);  // the MoE write
-            bool fuse_next = (il + 1 < l1) && !V.layers[il + 1].ple;
-            if (fuse_next) {
-                for (size_t k = 0; k < f.tap_layers.size(); ++k) {
-                    if (f.tap_layers[k] == (int32_t) (il + 1)) {
-                        fuse_next = false;
+            if (!moe_comb) {
+                bool fuse_next = (il + 1 < l1) && !V.layers[il + 1].ple;
+                if (fuse_next) {
+                    for (size_t k = 0; k < f.tap_layers.size(); ++k) {
+                        if (f.tap_layers[k] == (int32_t) (il + 1)) {
+                            fuse_next = false;
+                        }
                     }
                 }
-            }
-            if (fuse_next) {
-                hc_combine_norm(V.layers[il + 1].hc_attn_norm);
-                pre_normed = true;
-            } else {
-                hc_combine();
+                if (fuse_next) {
+                    hc_combine_norm(V.layers[il + 1].hc_attn_norm);
+                    pre_normed = true;
+                } else {
+                    hc_combine();
+                }
             }
         }
         if (!f.do_head) {

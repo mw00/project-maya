@@ -243,6 +243,9 @@ struct q4a_fitq_moe_post {
     int32_t                 ldh      = 0;
     int32_t                 lddst    = 0;
     int32_t                 n        = 0;        // n_ff (swiglu) or n_embd (down combine)
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+    const float *           hc_inj   = nullptr;  // HIP-only fused HC combine: dst=res[T][4*n], lddst=4*n
+#endif
 };
 
 // ----------------------------------------------------------------------------------------------------------------
@@ -454,6 +457,18 @@ Q4_DEV void q4k_fitq_store_epi(const q4a_mm & a, int r, int t, float v) {
         reinterpret_cast<uint16_t *>(a.y)[(int64_t) ct * a.ldy + r] = q4_f32_to_bf16(v);
         return;
     }
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+    if (a.epi == q4_epi_hc_combine) {
+        const int32_t E     = a.n_lo;
+        const float * inj   = a.col_scale + (int64_t) ct * 4;
+        float *       res_t = a.y + (int64_t) ct * a.ldy + r;
+        Q4_UNROLL for (int s = 0; s < 4; ++s) {
+            const float winj       = 2.0f * q4x_sigmoid(inj[s]);
+            res_t[(int64_t) s * E] = v * winj + res_t[(int64_t) s * E];
+        }
+        return;
+    }
+#endif
     if (a.epi == q4_epi_scale) {
         v = v * a.alpha;
     } else if (a.epi == q4_epi_col) {
@@ -777,5 +792,17 @@ Q4_DEV void q4k_fitq_moe_down_comb(const q4_item & it, unsigned char * lds, cons
         const float p   = val * wt;
         acc             = (j == 0) ? p : (acc + p);
     }
-    a.dst[(int64_t) t * a.lddst + i] = acc + a.sh[(int64_t) t * a.ldh + i];
+    const float out_v = acc + a.sh[(int64_t) t * a.ldh + i];
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+    if (a.hc_inj != nullptr) {
+        const float * inj   = a.hc_inj + (int64_t) t * 4;
+        float *       res_t = a.dst + (int64_t) t * a.lddst + i;
+        Q4_UNROLL for (int s = 0; s < 4; ++s) {
+            const float winj         = 2.0f * q4x_sigmoid(inj[s]);
+            res_t[(int64_t) s * a.n] = out_v * winj + res_t[(int64_t) s * a.n];
+        }
+        return;
+    }
+#endif
+    a.dst[(int64_t) t * a.lddst + i] = out_v;
 }

@@ -50,6 +50,18 @@ class q4_dev_hcfast_ops {
     virtual bool moe_pf_down_bf16(const q4_launch &, const q4a_moe &, bool /*gu_bf16*/, const q4a_fb & /*comb*/) {
         return false;
     }
+    virtual bool hc_dec_fused_ok(const q4_launch &) { return false; }
+    virtual bool hc_norm_down_inj(const q4_launch &, const q4a_norm & /*n*/, const q4a_mm & /*down*/,
+                                  const q4a_mm & /*inj*/, float * /*rstd_out*/) {
+        return false;
+    }
+    virtual bool hc_up_mix_recomp(const q4_launch &, const q4a_hc_mix & /*m*/, const float * /*res*/,
+                                  const float * /*nw*/, int32_t /*w_groups*/, const float * /*rstd*/) {
+        return false;
+    }
+    virtual bool fitq_moe_down_hc(const q4_launch &, const q4a_moe & /*a*/, const float * /*hc_inj*/) {
+        return false;
+    }
 };
 
 inline bool q4_dev_moe_pf_up(q4_dev_ops & ops, const q4_launch & l, const q4a_moe & a) {
@@ -114,4 +126,34 @@ inline void q4_dev_hc_combine_norm(q4_dev_ops & ops, const q4_launch & l, const 
     h.combine = c;
     ops.hc_combine(l, h);
     ops.norm(l, n);
+}
+
+inline bool q4_dev_hc_dec_fused_ok(q4_dev_ops & ops, const q4_launch & l) {
+    if (auto * f = dynamic_cast<q4_dev_hcfast_ops *>(&ops)) {
+        return f->hc_dec_fused_ok(l);
+    }
+    return false;
+}
+
+inline bool q4_dev_hc_norm_down_inj(q4_dev_ops & ops, const q4_launch & l, const q4a_norm & n, const q4a_mm & down,
+                                    const q4a_mm & inj, float * rstd_out) {
+    if (auto * f = dynamic_cast<q4_dev_hcfast_ops *>(&ops)) {
+        return f->hc_norm_down_inj(l, n, down, inj, rstd_out);
+    }
+    return false;
+}
+
+inline bool q4_dev_hc_up_mix_recomp(q4_dev_ops & ops, const q4_launch & l, const q4a_hc_mix & m, const float * res,
+                                    const float * nw, int32_t w_groups, const float * rstd) {
+    if (auto * f = dynamic_cast<q4_dev_hcfast_ops *>(&ops)) {
+        return f->hc_up_mix_recomp(l, m, res, nw, w_groups, rstd);
+    }
+    return false;
+}
+
+inline bool q4_dev_fitq_moe_down_hc(q4_dev_ops & ops, const q4_launch & l, const q4a_moe & a, const float * hc_inj) {
+    if (auto * f = dynamic_cast<q4_dev_hcfast_ops *>(&ops)) {
+        return f->fitq_moe_down_hc(l, a, hc_inj);
+    }
+    return false;
 }

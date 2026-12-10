@@ -54,6 +54,7 @@ struct q4a_fitq_amd_dec {
     int32_t         comb_ldlane = 0;
     int32_t         comb_ldh    = 0;
     int32_t         comb_lddst  = 0;
+    const float *   comb_inj    = nullptr;  // optional fused HC combine into res[T][4*E] (comb_dst=res, comb_lddst=4*E)
 };
 
 constexpr int q4k_fitq_amd_dec_nt    = 256;
@@ -235,6 +236,18 @@ Q4_DEV void q4k_fitq_amd_epi_128_wave(const q4_item & it, int lane, const int32_
     }
     if (use_epi && mm.epi == q4_epi_bf16) {
         q4k_fitq_store_epi4_bf16(mm, log_r0 + 4 * lane, out_col, vals[0], vals[1], vals[2], vals[3]);
+    } else if (use_epi && mm.epi == q4_epi_hc_combine) {
+        const int32_t ct    = mm.cols != nullptr ? mm.cols[out_col] : out_col;
+        const int32_t E     = mm.n_lo;
+        const float * inj   = mm.col_scale + (int64_t) ct * 4;
+        float *       res_t = mm.y + (int64_t) ct * mm.ldy + log_r0 + 4 * lane;
+        Q4_UNROLL for (int s = 0; s < 4; ++s) {
+            const float winj = 2.0f * q4x_sigmoid(inj[s]);
+            float *     rs   = res_t + (int64_t) s * E;
+            Q4_UNROLL for (int i = 0; i < 4; ++i) {
+                rs[i] = vals[i] * winj + rs[i];
+            }
+        }
     } else {
         Q4_UNROLL for (int i = 0; i < 4; ++i) {
             const int r = 4 * lane + i;
@@ -1154,7 +1167,7 @@ Q4_DEV void q4k_fitq_amd_plain8_slab(const q4_item & it, const uint8_t * base, u
 
 // Fused input-rotation prologue shared by dec512 and slab128 when ROT_K > 0.
 // Computes bit-identical rotated A8 xq slice [k4_lo, k4_hi), scale, and x_sum into LDS (zero DRAM round-trip).
-template <int ROT_K>
+template <int ROT_K, bool SWIGLU_F32 = false>
 Q4_DEV void q4k_fitq_amd_fused_rot_prologue(const q4_item & it, int tid, int wid, int lane, const q4a_fitq_amd_dec & a,
                                             const q4_fitq_slice_desc & d, int32_t local_t0, int32_t tc_n, int32_t lt_m1,
                                             int32_t j_m1, int32_t k4_lo, int32_t k4_hi, int32_t xq_str, int32_t * s_xq,
@@ -1174,8 +1187,8 @@ Q4_DEV void q4k_fitq_amd_fused_rot_prologue(const q4_item & it, int tid, int wid
                     const int32_t xr = a.k0_in > 0 ? (t * a.k0_in + j_m1) : t;
                     x_row            = a.x_in + (int64_t) xr * a.ldx_in;
                 }
-                q4k_fitq_amd_rot512_row(it, lane, x_row, d, s_xq + (int64_t) ti * xq_str, k4_lo, k4_hi, s_xs + ti,
-                                        s_xsum + ti);
+                q4k_fitq_amd_rot512_row<false, SWIGLU_F32>(it, lane, x_row, d, s_xq + (int64_t) ti * xq_str, k4_lo,
+                                                           k4_hi, s_xs + ti, s_xsum + ti);
             }
         }
         q4_sync(it);
@@ -1210,12 +1223,13 @@ Q4_DEV void q4k_fitq_amd_fused_rot_prologue(const q4_item & it, int tid, int wid
 //   mode 1 (MoE):   (N / 128, t_count * k_il, 1)      [TC == 1]
 
 template <int NT, int TC, int ROT_K = 0>
-Q4_DEV void q4k_fitq_amd_dec512(const q4_item & it, unsigned char * lds, const q4a_fitq_amd_dec & a) {
+Q4_DEV void q4k_fitq_amd_dec512(const q4_item & it, unsigned char * lds, const q4a_fitq_amd_dec & a,
+                                int32_t bx0 = 0) {
     static_assert(NT == 512, "q4k_fitq_amd_dec512: NT must be 512");
     static_assert(TC == 1 || TC == 2 || TC == 4 || TC == 8, "q4k_fitq_amd_dec512: TC must be 1, 2, 4, or 8");
 
     const int     tid     = it.tid();
-    const int32_t slab_bx = it.bx();
+    const int32_t slab_bx = it.bx() - bx0;
     const int32_t log_r0  = slab_bx * 128;
 
     int32_t            N        = 0;
@@ -1439,6 +1453,16 @@ Q4_DEV void q4k_fitq_amd_dec512(const q4_item & it, unsigned char * lds, const q
     }
 }
 
+// Fused 2-matrix dec512 launch (e.g. GDN qkv 64 slabs + in_proj_z 32 slabs = 96 slabs = 2.0 WGs/WGP on 48 WGPs):
+// each WG rotates x_in with its own matrix's slice descriptor and runs one zero-atomic dec512 pass (0-bit identical).
+template <int NT, int TC, int ROT_K = 0>
+Q4_DEV void q4k_fitq_amd_dec512_pair(const q4_item & it, unsigned char * lds, const q4a_fitq_amd_dec & a0,
+                                     const q4a_fitq_amd_dec & a1, int32_t s0) {
+    const bool               use1 = (it.bx() >= s0);
+    const q4a_fitq_amd_dec & cur  = use1 ? a1 : a0;
+    q4k_fitq_amd_dec512<NT, TC, ROT_K>(it, lds, cur, use1 ? s0 : 0);
+}
+
 // ----------------------------------------------------------------------------------------------------------------
 // Kernel 3: NT=256 128-row slab decode & verify with scoped-atomic integer split-K (for n_slabs < eff_cu),
 // optional fused input rotation when ROT_K > 0.
@@ -1446,7 +1470,7 @@ Q4_DEV void q4k_fitq_amd_dec512(const q4_item & it, unsigned char * lds, const q
 //   mode 0 (dense): (N / 128, ks, ceil(t_count / TC))
 //   mode 1 (MoE):   (N / 128, ks, t_count * k_il)     [per-slot TC == 1, or device-grouped TC <= 8]
 
-template <int NT, int TC, int ROT_K = 0>
+template <int NT, int TC, int ROT_K = 0, bool SWIGLU_F32 = false>
 Q4_DEV void q4k_fitq_amd_slab128(const q4_item & it, unsigned char * lds, const q4a_fitq_amd_dec & a) {
     static_assert(NT == 256, "q4k_fitq_amd_slab128: NT must be 256");
     static_assert(TC == 1 || TC == 2 || TC == 4 || TC == 8, "q4k_fitq_amd_slab128: TC must be 1, 2, 4, or 8");
@@ -1574,8 +1598,9 @@ Q4_DEV void q4k_fitq_amd_slab128(const q4_item & it, unsigned char * lds, const 
         s_xsum                       = q4_lds_take<int32_t>(lds, 8u);
         unsigned char * s_wp         = lds;
         if (has_expert) {
-            q4k_fitq_amd_fused_rot_prologue<ROT_K>(it, tid, wid, lane, a, d, local_t0, tc_n, lt_m1, j_m1, kt0 << 2,
-                                                   kt1 << 2, max_k4_slice, s_xq, s_xs, s_xsum, s_wp);
+            q4k_fitq_amd_fused_rot_prologue<ROT_K, SWIGLU_F32>(it, tid, wid, lane, a, d, local_t0, tc_n, lt_m1, j_m1,
+                                                               kt0 << 2, kt1 << 2, max_k4_slice, s_xq, s_xs, s_xsum,
+                                                               s_wp);
         }
         xq_base   = s_xq;
         xq_k4_off = kt0 << 2;
@@ -1773,7 +1798,17 @@ Q4_DEV void q4k_fitq_amd_slab128(const q4_item & it, unsigned char * lds, const 
                 const float p = val * wt;
                 acc           = (j == 0) ? p : (acc + p);
             }
-            a.comb_dst[(int64_t) t * a.comb_lddst + i] = acc + a.comb_sh[(int64_t) t * a.comb_ldh + i];
+            const float out_v = acc + a.comb_sh[(int64_t) t * a.comb_ldh + i];
+            if (a.comb_inj != nullptr) {
+                const float * inj   = a.comb_inj + (int64_t) t * 4;
+                float *       res_t = a.comb_dst + (int64_t) t * a.comb_lddst + i;
+                Q4_UNROLL for (int s = 0; s < 4; ++s) {
+                    const float winj       = 2.0f * q4x_sigmoid(inj[s]);
+                    res_t[(int64_t) s * N] = out_v * winj + res_t[(int64_t) s * N];
+                }
+            } else {
+                a.comb_dst[(int64_t) t * a.comb_lddst + i] = out_v;
+            }
         }
     }
 }

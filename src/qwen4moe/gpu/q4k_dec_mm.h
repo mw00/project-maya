@@ -2937,6 +2937,27 @@ Q4_DEV void q4k_dec_mixed_v2_multi(const q4_item & it, unsigned char * lds, cons
     }
 }
 
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+// HIP-only homogeneous T_I8G128 multi-projection decode GEMV: avoids inlining q4k_dec_bf16_v2 and
+// avoids taking references to kernarg structs so LLVM emits 0 B scratch spill (0-bit identical to q4k_dec_i8g128_f32x).
+template <int NT, int G32, int TC>
+Q4_DEV void q4k_dec_i8g128_f32x_multi(const q4_item & it, unsigned char * lds, const q4a_mm & a, const q4a_mm & b,
+                                      const q4a_mm & c, const q4a_mm & d, int s0, int s1, int s2) {
+    const int bx  = it.bx();
+    const int s01 = s0 + s1;
+    const int s02 = s01 + s2;
+    if (bx < s0) {
+        q4k_dec_i8g128_f32x<NT, G32, TC>(it, lds, a, 0);
+    } else if (bx < s01) {
+        q4k_dec_i8g128_f32x<NT, G32, TC>(it, lds, b, s0);
+    } else if (bx < s02) {
+        q4k_dec_i8g128_f32x<NT, G32, TC>(it, lds, c, s01);
+    } else {
+        q4k_dec_i8g128_f32x<NT, G32, TC>(it, lds, d, s02);
+    }
+}
+#endif
+
 // Fused SwiGLU + direct FP32 T_I8G128 shared-expert down GEMV (1x 16-byte load/lane for n_in=512, zero quant).
 template <int NT, int TC>
 Q4_DEV void q4k_dec_i8g128_swiglu_f32(const q4_item & it, unsigned char * lds, const q4a_mm & a, const float * shgu,
@@ -3054,6 +3075,9 @@ inline bool q4g_dec_i8g128_swiglu_f32_supported(const q4a_mm & a, const float * 
 }
 
 void q4g_dec_i8g128_f32x(q4g_stream_t s, const q4a_mm & a, int n_cu);
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+void q4g_dec_i8g128_f32x_multi(q4g_stream_t s, const q4a_mm * a, int n, int n_cu);
+#endif
 void q4g_dec_mixed_v2_multi(q4g_stream_t s, const q4a_mm * a, int n, int n_cu);
 void q4g_dec_i8g128_swiglu_f32(q4g_stream_t s, const q4a_mm & a, const float * shgu, int32_t ld_shgu, int n_cu);
 

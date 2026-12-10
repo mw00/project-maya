@@ -77,6 +77,7 @@ enum : int32_t {
     q4_epi_col           = 2,  // y = v * col_scale[t] (the shared expert's sigmoid gate)
     q4_epi_scale_silu_lo = 3,  // rows < n_lo: y = silu(v * alpha); rows >= n_lo: v * alpha, into y2 when it is set
     q4_epi_bf16          = 4,  // y stored as compact BF16 (uint16_t*) [T][ldy] (fast-mode MoE intermediates only)
+    q4_epi_hc_combine    = 5,  // HIP-only fused HC combine: y=res[T][4*E], ldy=4*E, col_scale=inj[T][4], n_lo=E
 };
 
 // GEMV (T = 1 to 8, gpu/q4k_gemv.h) and GEMM (T > 8, gpu/q4k_gemm.h): y[t][r] = epilogue(row r of w . x[t]).

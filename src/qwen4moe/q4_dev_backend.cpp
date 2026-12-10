@@ -699,7 +699,8 @@ class dev_backend final : public q4::backend {
         info_.mtp                = mtp_;
         info_.verify_window      = win_cap_;
         info_.fast_greedy_argmax =
-            ((n_dev_ > 1 && di0.backend == "hip" && !opt.repeatable && argmax_scratch_ != nullptr) ||
+            (((n_dev_ > 1 || di0.caps.sched_units() >= 32) && di0.backend == "hip" && !opt.repeatable &&
+              argmax_scratch_ != nullptr) ||
              (n_dev_ == 1 && bp4_ctrl_ != nullptr));
         if (mtp_ && n_dev_ == 1) {
             info_.description += ", MTP block";
@@ -3026,11 +3027,11 @@ class dev_backend final : public q4::backend {
             pt.f.dev_f32 = static_cast<float *>(take(pt, b_f32, "the step's routing weights"));
             if (pt.has_head) {
                 pt.f.logits = static_cast<float *>(take(pt, b_logit, "the logits rows"));
-                if (n_dev_ > 1 && pt.di.backend == "hip" && !opt_.repeatable) {
+                if ((n_dev_ > 1 || pt.di.caps.sched_units() >= 32) && pt.di.backend == "hip" && !opt_.repeatable) {
                     argmax_scratch_ =
-                        take(pt, (uint64_t) out_cap_ * 64ull * 16ull, "the multi-GPU greedy argmax scratch");
+                        take(pt, (uint64_t) out_cap_ * 64ull * 16ull, "the HIP greedy argmax scratch");
                     argmax_out_dev_ = static_cast<int32_t *>(
-                        take(pt, (uint64_t) out_cap_ * sizeof(int32_t), "the multi-GPU greedy argmax output"));
+                        take(pt, (uint64_t) out_cap_ * sizeof(int32_t), "the HIP greedy argmax output"));
                 }
                 if (n_dev_ == 1 && plan_.bp4_head_dptr != nullptr && fb_ != nullptr) {
                     bp4_ctrl_ = static_cast<uint8_t *>(take(pt, 512, "the bit-plane head control"));

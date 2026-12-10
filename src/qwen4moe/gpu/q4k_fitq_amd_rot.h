@@ -155,7 +155,8 @@ Q4_DEV bool q4k_fitq_amd_rot_resolve(const q4a_fitq_rot_a8 & a, int32_t row_idx,
 // Reusable single-wave K = rot_in = 512 rotation + A8 quantize helper (0 LDS, 0 barriers, wave32 & wave64).
 // Bit-identical to q4k_fitq_amd_rot512; used both standalone and fused inside dec512/slab128.
 // When SWIGLU_BF16 is true, x_row points to compact BF16 gate[0..511] followed by up[512..1023].
-template <bool SWIGLU_BF16 = false>
+// When SWIGLU_F32 is true, x_row points to FP32 gate[0..511] followed by up[512..1023].
+template <bool SWIGLU_BF16 = false, bool SWIGLU_F32 = false>
 Q4_DEV void q4k_fitq_amd_rot512_row(const q4_item & it, int lane, const float * x_row, const q4_fitq_slice_desc & d,
                                     int32_t * xq_out, int32_t k4_lo, int32_t k4_hi, float * sc_out, int32_t * sm_out) {
     constexpr int rpl  = 512 / Q4_WARP;  // 16 on wave32, 8 on wave64
@@ -174,6 +175,21 @@ Q4_DEV void q4k_fitq_amd_rot512_row(const q4_item & it, int lane, const float * 
             Q4_UNROLL for (int i = 0; i < rpl; ++i) {
                 const int col = d.in_perm[base + i];
                 v[i]          = q4x_silu(q4_bf16_to_f32(gx[col])) * q4_bf16_to_f32(ux[col]);
+            }
+        }
+    } else if constexpr (SWIGLU_F32) {
+        const float * const gx = x_row;
+        const float * const ux = x_row + 512;
+        if (d.in_perm == nullptr) {
+            Q4_UNROLL_N(1)
+            for (int i = 0; i < rpl; ++i) {
+                v[i] = q4x_silu(gx[base + i]) * ux[base + i];
+            }
+        } else {
+            Q4_UNROLL_N(1)
+            for (int i = 0; i < rpl; ++i) {
+                const int col = d.in_perm[base + i];
+                v[i]          = q4x_silu(gx[col]) * ux[col];
             }
         }
     } else if (d.in_perm == nullptr) {
@@ -249,7 +265,7 @@ Q4_DEV void q4k_fitq_amd_rot512_row(const q4_item & it, int lane, const float * 
 //   mode 0: (ceil(T / nw), 1, 1)
 //   mode 1: (ceil((T * k_il) / nw), 1, 1)
 //   mode 2: (bt, 64 / nw, 1)   [nw = 256 / Q4_WARP = 8 on wave32, 4 on wave64]
-template <int NT, bool SWIGLU_BF16 = false>
+template <int NT, bool SWIGLU_BF16 = false, bool SWIGLU_F32 = false>
 Q4_DEV void q4k_fitq_amd_rot512(const q4_item & it, const q4a_fitq_rot_a8 & a) {
     static_assert(NT == 256, "q4k_fitq_amd_rot512: NT must be 256");
     constexpr int nw   = NT / Q4_WARP;
@@ -266,7 +282,7 @@ Q4_DEV void q4k_fitq_amd_rot512(const q4_item & it, const q4a_fitq_rot_a8 & a) {
     if (!q4k_fitq_amd_rot_resolve<SWIGLU_BF16>(a, row_idx, tile_col, x_row, xq_row, sc_out, sm_out, d)) {
         return;
     }
-    q4k_fitq_amd_rot512_row<SWIGLU_BF16>(it, lane, x_row, d, xq_row, 0, 128, sc_out, sm_out);
+    q4k_fitq_amd_rot512_row<SWIGLU_BF16, SWIGLU_F32>(it, lane, x_row, d, xq_row, 0, 128, sc_out, sm_out);
 }
 
 // Reusable 256-thread K = rot_in in {1024, 2048, 4096, 8192} rotation + A8 quantize helper (3 barriers).
