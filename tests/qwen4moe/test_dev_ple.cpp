@@ -19,7 +19,10 @@
 //   offsets   sparse files the size of the real tables (160,003,584 rows of 128 values in IQ4_NL, Q5_1, Q8_0 and
 //             BF16, 11.5 to 41 GB): the rows across every 4 GiB boundary come back through the cache and straight
 //             from the mapping
-// Usage: test_dev_ple (from the repository root, as ctest runs it). Parts that need a missing model skip with a note.
+// Usage: test_dev_ple (from the repository root, as ctest runs it). The records and decode parts read the tiny models
+// of bench/qwen4moe; make them first, as CI does:
+//   python3 tools/qwen4/make_tiny_gguf.py --out bench/qwen4moe --variant all --check tests/qwen4moe/tiny_manifest.json
+// Without them those parts skip with a note naming that command.
 
 #include "q4_dev_ple.h"
 #include "q4_dev_step.h"
@@ -76,6 +79,9 @@ int g_fail = 0;
     } while (0)
 
 const std::string k_dir = "bench/qwen4moe/";
+// what makes the tiny models (the step CI runs before the CPU tests)
+const char * const k_make_tiny =
+    "run python3 tools/qwen4/make_tiny_gguf.py --out bench/qwen4moe --variant all --check tests/qwen4moe/tiny_manifest.json";
 
 // ----------------------------------------------------------------------------------------------------------------
 
@@ -350,7 +356,7 @@ void test_records() {
     for (const char * v : { "full", "wide" }) {
         const std::string path = k_dir + "q4tiny-" + v + ".gguf";
         if (!std::filesystem::exists(path)) {
-            std::printf("records %s: skipped (no %s)\n", v, path.c_str());
+            std::printf("records %s: skipped (no %s: %s)\n", v, path.c_str(), k_make_tiny);
             continue;
         }
         auto               m     = q4::model::load(path);
@@ -436,7 +442,7 @@ void test_records() {
 void test_decode_prefetch() {
     const std::string path = k_dir + "q4tiny-full.gguf";
     if (!std::filesystem::exists(path)) {
-        std::printf("decode: skipped (no %s)\n", path.c_str());
+        std::printf("decode: skipped (no %s: %s)\n", path.c_str(), k_make_tiny);
         return;
     }
     auto               m   = q4::model::load(path);
