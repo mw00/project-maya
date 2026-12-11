@@ -15133,7 +15133,7 @@ def main() -> int:
         sys.stdout.flush()
         os.execve("/bin/sh", ["/bin/sh", str(HERE / "maya.sh"), *sys.argv[1:]], dict(os.environ, MAYA_SH="1"))
     version = maya_version()
-    say(f"Project Maya v{version} - GLM-5.3-Flash, {DS4}, {MM3} or {HY4} on your own GPU(s).")
+    say(f"Project Maya v{version} - {QWEN4_SHOWN}, GLM-5.3-Flash, {DS4}, {MM3}, {HY4}, Inkling 2 or {LING} on your own GPU(s).")
     if a.report:
         return report(version, a.backend, a.config)
     if a.import_model:
