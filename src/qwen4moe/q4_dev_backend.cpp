@@ -450,7 +450,7 @@ class dev_backend final : public q4::backend {
         win_cap_ = opt.verify_window;
         if (const char * e = std::getenv("MAYA_Q4_GPU_WINDOW")) {
             win_cap_ = std::atoi(e);
-        } else if (n_dev_ == 1 && dis[0].backend == "cuda" && dis[0].cc >= 60 && dis[0].cc < 70 &&
+        } else if (n_dev_ == 1 && dis[0].backend == "cuda" && dis[0].cc >= 52 && dis[0].cc < 70 &&
                    dis[0].mem_total <= (9ull << 30) && win_cap_ > 4) {
             win_cap_ = 4;  // 8 GB Pascal: saves ~260 MiB of verify snapshots for +130 VRAM experts
         }
@@ -714,7 +714,7 @@ class dev_backend final : public q4::backend {
         info_.fast_greedy_argmax =
             (((di0.backend == "sycl" ||
                ((n_dev_ > 1 || di0.caps.sched_units() >= 32) && di0.backend == "hip") ||
-               (di0.backend == "cuda" && di0.cc >= 60 && di0.cc < 70)) &&
+               (di0.backend == "cuda" && di0.cc >= 52 && di0.cc < 70)) &&
               !opt.repeatable && argmax_scratch_ != nullptr) ||
              (n_dev_ == 1 && bp4_ctrl_ != nullptr) || split_head_);
         if (mtp_ && n_dev_ == 1) {
@@ -3020,7 +3020,7 @@ class dev_backend final : public q4::backend {
             const bool   bp4_arch = (dis[0].backend == "hip" &&
                                      (dis[0].arch.compare(0, 7, "gfx1151") == 0 ||
                                       dis[0].arch.compare(0, 7, "gfx1100") == 0)) ||
-                                    (dis[0].backend == "cuda" && dis[0].cc >= 61 && dis[0].cc < 70 &&
+                                    (dis[0].backend == "cuda" && dis[0].cc >= 52 && dis[0].cc < 70 &&
                                      m_.hp().n_embd <= 4096) ||
                                     dis[0].backend == "sycl";
             wo.bp4_head = bp4_env && fitq_env && n_dev_ == 1 && !opt_.repeatable && (fast_mask_ & q4fast_head) != 0 &&
@@ -3264,7 +3264,7 @@ class dev_backend final : public q4::backend {
                     pt.f.ram_pages  = nullptr;
                     pt.f.vram_pages = kv_ram[(size_t) d] ? 0 : vp;
                 }
-                if (pt.di.backend == "cuda" && pt.di.cc >= 60 && pt.di.cc < 70 && pt.f.ram_pages != nullptr) {
+                if (pt.di.backend == "cuda" && pt.di.cc >= 52 && pt.di.cc < 70 && pt.f.ram_pages != nullptr) {
                     uint64_t *     ptab_raw = static_cast<uint64_t *>(take(pt, b_ptab + 16, "the KV page table"));
                     const uint64_t hdr[2]   = {(uint64_t) (uintptr_t) pt.f.ram_pages,
                                                (uint64_t) (uint32_t) pt.f.vram_pages};
@@ -3281,7 +3281,7 @@ class dev_backend final : public q4::backend {
             pt.f.dev_f32 = static_cast<float *>(take(pt, b_f32, "the step's routing weights"));
             if (pt.has_head) {
                 pt.f.logits = static_cast<float *>(take(pt, b_logit, "the logits rows"));
-                const bool is_pascal = (pt.di.backend == "cuda" && pt.di.cc >= 60 && pt.di.cc < 70);
+                const bool is_pascal = (pt.di.backend == "cuda" && pt.di.cc >= 52 && pt.di.cc < 70);
                 if ((pt.di.backend == "sycl" ||
                      ((n_dev_ > 1 || pt.di.caps.sched_units() >= 32) && pt.di.backend == "hip") || is_pascal) &&
                     !opt_.repeatable) {
@@ -4188,7 +4188,7 @@ class dev_backend final : public q4::backend {
             // this part's swaps, within the time the misses of this step are worth
             const uint64_t dv = tiers_->picks_vram() - v0, d_o = tiers_->picks_other() - o0;
             double budget     = dv + d_o > 0 ? step * (double) d_o / (double) (dv + d_o) : 0.0;
-            if (chunk && pt.di.backend == "cuda" && pt.di.cc >= 60 && pt.di.cc < 70 && budget > 0.05) {
+            if (chunk && pt.di.backend == "cuda" && pt.di.cc >= 52 && pt.di.cc < 70 && budget > 0.05) {
                 budget = 0.05;  // Pascal: cap mid-prompt swap churn; counts still train decode & spare_fill
             }
 
@@ -4361,7 +4361,7 @@ class dev_backend final : public q4::backend {
     // short look at the other side every so often, and changes side when the look was faster. Both sides give the
     // same bits, so this can never change an answer.
     void lane_go_online() {
-        if (!parts_.empty() && parts_[0].di.backend == "cuda" && parts_[0].di.cc >= 60 && parts_[0].di.cc < 70) {
+        if (!parts_.empty() && parts_[0].di.backend == "cuda" && parts_[0].di.cc >= 52 && parts_[0].di.cc < 70) {
             return;  // Pascal PCIe zero-copy expert reads stay 2.5-3x slower than host AVX2 even at 80% VRAM hits
         }
         if (is_wsl2_sycl_) {
@@ -4421,7 +4421,7 @@ class dev_backend final : public q4::backend {
             return "no expert is held in RAM";
         }
         const bool is_pascal =
-            !parts_.empty() && parts_[0].di.backend == "cuda" && parts_[0].di.cc >= 60 && parts_[0].di.cc < 70;
+            !parts_.empty() && parts_[0].di.backend == "cuda" && parts_[0].di.cc >= 52 && parts_[0].di.cc < 70;
         for (uint32_t il = 0; il < plan_.n_planned && il < plan_.host.layers.size(); ++il) {
             const q4w_layer & H = plan_.host.layers[il];
             const q4w_layer & D = plan_.dev.layers[il];
@@ -5633,7 +5633,7 @@ class dev_backend final : public q4::backend {
             q4_dev_mtp_step(hp_dev.f, st, h[parity], h[parity ^ 1]);
             return false;
         }
-        const bool     is_pascal = (hp_dev.di.backend == "cuda" && hp_dev.di.cc >= 60 && hp_dev.di.cc < 70);
+        const bool     is_pascal = (hp_dev.di.backend == "cuda" && hp_dev.di.cc >= 52 && hp_dev.di.cc < 70);
         const bool     fuse_pick =
             pick != nullptr &&
             ((n_dev_ > 1 && (hp_dev.di.backend == "hip" || hp_dev.di.cc == 70)) || is_pascal || is_wsl2_sycl_ ||

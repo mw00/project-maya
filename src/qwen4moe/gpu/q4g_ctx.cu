@@ -41,7 +41,7 @@ namespace {
 void set_caps(q4_dev_info & d, int major, int minor) {
 #if defined(Q4_GPU_CUDA)
     const int cc = major * 10 + minor;
-    d.dot_i8     = cc >= 61;
+    d.dot_i8     = cc >= 52;
     d.mma_f16    = cc >= 70;
     d.mma_bf16   = cc >= 80;
 #elif defined(Q4_GPU_HIP)

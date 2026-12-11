@@ -336,12 +336,12 @@ bool q4g_fitq_cu_dec_capable_cur() {
             return s == 2;
         }
     }
-    const bool ok = q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_cu_slab128_t1_entry<0>, 61, q4k_fitq_cu_slab_lds(1)) &&
-                    q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_cu_slab128_t1_entry<512>, 61, q4k_fitq_cu_slab_lds(1, 512)) &&
-                    q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_cu_slab128_entry<2>, 61, q4k_fitq_cu_slab_lds(2)) &&
-                    q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_cu_slab128_entry<4>, 61, q4k_fitq_cu_slab_lds(4)) &&
-                    q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_cu_slab128_entry<8>, 61, q4k_fitq_cu_slab_lds(8)) &&
-                    q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_cu_moe_grp_entry<2>, 61, q4k_fitq_cu_moe_grp_lds(2));
+    const bool ok = q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_cu_slab128_t1_entry<0>, 52, q4k_fitq_cu_slab_lds(1)) &&
+                    q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_cu_slab128_t1_entry<512>, 52, q4k_fitq_cu_slab_lds(1, 512)) &&
+                    q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_cu_slab128_entry<2>, 52, q4k_fitq_cu_slab_lds(2)) &&
+                    q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_cu_slab128_entry<4>, 52, q4k_fitq_cu_slab_lds(4)) &&
+                    q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_cu_slab128_entry<8>, 52, q4k_fitq_cu_slab_lds(8)) &&
+                    q4g_cuda_kernel_capable_dev(dev, &q4g_fitq_cu_moe_grp_entry<2>, 52, q4k_fitq_cu_moe_grp_lds(2));
     if (dev < 64) {
         cache[dev].store(ok ? 2 : 1, std::memory_order_release);
     }
@@ -1820,7 +1820,7 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
             }
 #endif
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-            if (tn >= 16 && use_cu_dec && !use_tc && caps != nullptr && caps->cc >= 61 && caps->cc < 70 &&
+            if (tn >= 16 && use_cu_dec && !use_tc && caps != nullptr && caps->cc >= 52 && caps->cc < 70 &&
                 q4g_p4_compiled() && (rot_out <= 1 || rot_out == 128) && (N & 127) == 0 && (K & 15) == 0) {
                 const int32_t n_slabs = N >> 7;
                 const int32_t n_nt    = (tn + 63) >> 6;
@@ -1945,7 +1945,7 @@ void q4g_fitq_mm_fast(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_
     const uint64_t per_tile_act =
         (uint64_t) tstride * (q4g_fitq_align4((uint64_t) (K / 4)) + (big_k ? q4g_fitq_align4((uint64_t) K) : 0ull) + 8ull);
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-    const bool use_p4_grp = q4g_fitq_has_cu_dec(caps) && caps != nullptr && caps->cc >= 61 && caps->cc < 70 &&
+    const bool use_p4_grp = q4g_fitq_has_cu_dec(caps) && caps != nullptr && caps->cc >= 52 && caps->cc < 70 &&
                             q4g_p4_compiled() && (rot_out <= 1 || rot_out == 128) && (N & 127) == 0 && (K & 15) == 0 &&
                             a.T >= 16;
 #else

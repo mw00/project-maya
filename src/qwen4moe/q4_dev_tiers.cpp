@@ -323,7 +323,7 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
     };
 
     // pass 1: every expert in VRAM; what the weights take besides the routed experts, and the experts as slots
-    const bool is_pascal    = (di.backend == "cuda" && di.cc >= 60 && di.cc < 70);
+    const bool is_pascal    = (di.backend == "cuda" && di.cc >= 52 && di.cc < 70);
     const bool is_wsl2_sycl = (mi.wsl == 2 && di.backend == "sycl");
     wo.pin_mtp_vram         = (k.mtp_vram >= 0) ? (k.mtp_vram == 1) : is_pascal;
     wo.drop_mmap            = (k.drop_mmap >= 0) ? (k.drop_mmap == 1) : (is_pascal || is_wsl2_sycl);
@@ -360,7 +360,7 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
     const uint32_t k_used  = m.hp().n_expert_used.empty() ? 1u : (uint32_t) m.hp().n_expert_used[0];
     uint64_t       kv_vram_bytes = need.kv;
     uint64_t       kv_ram_bytes  = 0;
-    if (di.backend == "cuda" && di.cc >= 60 && di.cc < 70 && k.kv_vram_ctx >= 0 && need.kv > 0 &&
+    if (di.backend == "cuda" && di.cc >= 52 && di.cc < 70 && k.kv_vram_ctx >= 0 && need.kv > 0 &&
         need.kv_total_pages > 0 && need.kv_page_bytes > 0) {
         const int32_t want_pg = k.kv_vram_ctx == 0
                                     ? 0

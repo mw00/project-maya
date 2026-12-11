@@ -37,7 +37,7 @@ Q4_HD size_t q4k_i8g128_p4_hc_mix4_lds() {
 template <int NT>
 Q4_DEV void q4k_i8g128_p4_gemm(const q4_item & it, unsigned char * lds, const q4a_i8g128_imma_gemm & a) {
     static_assert(NT == 256, "q4k_i8g128_p4_gemm: requires NT == 256");
-#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610 && __CUDA_ARCH__ < 700
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 520 && __CUDA_ARCH__ < 700
     const int32_t   N      = a.mm.w.n_out;
     const int32_t   K      = a.mm.w.n_in;
     const int32_t   T      = a.mm.T;
@@ -135,7 +135,7 @@ Q4_DEV void q4k_i8g128_p4_gemm(const q4_item & it, unsigned char * lds, const q4
                 const int32_t xa[8]   = {xv0.x, xv0.y, xv0.z, xv0.w, xv1.x, xv1.y, xv1.z, xv1.w};
                 Q4_UNROLL for (int32_t ir = 0; ir < 4; ++ir) {
                     Q4_UNROLL for (int32_t jt = 0; jt < 8; ++jt) {
-                        ig[ir][jt] = __dp4a(wa[ir], xa[jt], ig[ir][jt]);
+                        ig[ir][jt] = q4_dp4a(wa[ir], xa[jt], ig[ir][jt]);
                     }
                 }
             }
@@ -181,7 +181,7 @@ Q4_DEV void q4k_i8g128_p4_gemm(const q4_item & it, unsigned char * lds, const q4
 template <int NT>
 Q4_DEV void q4k_i8g128_p4_hc_mix4(const q4_item & it, unsigned char * lds, const q4a_i8g128_imma_hc_mix4 & a) {
     static_assert(NT == 256, "q4k_i8g128_p4_hc_mix4: requires NT == 256");
-#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610 && __CUDA_ARCH__ < 700
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 520 && __CUDA_ARCH__ < 700
     const int32_t   E      = a.mix.n_embd;
     const int32_t   K      = a.mix.w_up.n_in;
     const int32_t   T      = a.mix.T;
@@ -284,7 +284,7 @@ Q4_DEV void q4k_i8g128_p4_hc_mix4(const q4_item & it, unsigned char * lds, const
                 const int32_t xa[8] = {xv0.x, xv0.y, xv0.z, xv0.w, xv1.x, xv1.y, xv1.z, xv1.w};
                 Q4_UNROLL for (int32_t ir = 0; ir < 4; ++ir) {
                     Q4_UNROLL for (int32_t jt = 0; jt < 8; ++jt) {
-                        ig[ir][jt] = __dp4a(wa[ir], xa[jt], ig[ir][jt]);
+                        ig[ir][jt] = q4_dp4a(wa[ir], xa[jt], ig[ir][jt]);
                     }
                 }
             }
