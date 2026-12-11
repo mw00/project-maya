@@ -13,6 +13,9 @@
 #include <cuda_runtime.h>
 
 #include "maya/gpu_kernel.h"   // (MAYA_SHARED / MAYA_LAUNCH: a block's shared arrays and the launches)
+#ifdef MAYA_USE_HIP
+#include "ik2_kernels.cuh"
+#endif
 
 namespace ik2::k {
 
@@ -218,6 +221,15 @@ void hip_mail_recv_route(const float* slot_x, const float* slot_aux, const uint3
                          const uint8_t* const* tab, const float* sg_t, const float* su_t, const float* sd_t,
                          float* dst_x, int* top, float* w, const uint8_t** blob, int* tok, int* inv, float* sg,
                          float* su, float* wt, cudaStream_t s);
+void hip_mail_send_route_q(const float* x, const float* logits, const float* bias, int C, int E, int K, float scale,
+                           const uint8_t* const* tab, const float* sg_t, const float* su_t, const float* sd_t,
+                           int* top, float* w, const uint8_t** blob, int* tok, int* inv, float* sg, float* su,
+                           float* wt, uint32_t* heat, int heat_off, void* qx_dst, void* slot_x, void* slot_aux,
+                           uint32_t* x_word, const uint32_t* gen_d, cudaStream_t s);
+void hip_mail_recv_route_q(const void* slot_x, const void* slot_aux, const uint32_t* x_word, const uint32_t* gen_d,
+                           uint32_t* err_d, int C, int K, const uint8_t* const* tab, const float* sg_t,
+                           const float* su_t, const float* sd_t, void* qx_dst, int* top, float* w,
+                           const uint8_t** blob, int* tok, int* inv, float* sg, float* su, float* wt, cudaStream_t s);
 void hip_mail_pub_tok(const uint8_t* const* blob, const float* y, int K, int C, float* slot_rows, uint32_t* y_word,
                       const uint32_t* gen_d, cudaStream_t s);
 void hip_mail_pub_tok_sum(const uint8_t* const* blob, const float* wt, const float* y, int K, int C, float* slot_rows,
@@ -263,6 +275,31 @@ void hip_mail_combine_conv_sum_i32(const uint8_t* const* blob, const float* y, c
                                    const int32_t* slot_rows, const uint32_t* y_word, const uint32_t* gen_d,
                                    uint32_t* err_d, int K, int C, float* hist, const float* w, const float* res,
                                    float* out, cudaStream_t s);
+void hip_mail_wait_combine_res_rms_i32(const uint8_t* const* blob, const float* y, const int* inv, const float* wt,
+                                       const int32_t* slot_rows, const uint32_t* y_word, const uint32_t* gen_d,
+                                       uint32_t* err_d, int K, int C, float* hist, const float* w, const float* res,
+                                       float* out, const ResStates& st, int n_prev, const float* q, int nq,
+                                       float res_eps, float rms_eps, const RmsOuts& outs, cudaStream_t s,
+                                       float* save_blk = nullptr);
+/// Pre-allocate HIP fused-router atomic counter before HIP graph capture.
+void hip_mail_fuse_init();
+/// Fused FFN attn_res_rms (nq=1) + MailQx32 pack into qx_dst (local VRAM) and slot_qx (PCIe host mailbox).
+void hip_attn_res_rms_mailq(const ResStates& st, int n, const float* q, float res_eps, float rms_eps, const float* nw,
+                            int C, float* out_xq, void* qx_dst, void* slot_qx, cudaStream_t s);
+/// Fused router16 FP16 matvec (exact mv_f16_rdna_t1_4w order) + last-block top-K + slot_aux + x_word signal.
+void hip_router_send_route_q(const uint16_t* router16, const float* x, float* logits, const float* bias, int C, int E,
+                             int K, float scale, const uint8_t* const* tab, const float* sg_t, const float* su_t,
+                             const float* sd_t, int* top, float* w, const uint8_t** blob, int* tok, int* inv, float* sg,
+                             float* su, float* wt, uint32_t* heat, int heat_off, void* slot_aux, uint32_t* x_word,
+                             const uint32_t* gen_d, int vis, cudaStream_t s);
+/// Single co-resident XTX launch fusing FFN attn_res_rms + MailQx32 + router16 + top-K + slot_aux + x_word (-48 launches/tok).
+bool hip_attn_res_rms_router_send_q(const ResStates& st, int n, const float* q, float res_eps, float rms_eps,
+                                    const float* nw, const uint16_t* router16, float* out_xq, void* qx_dst,
+                                    void* slot_qx, float* logits, const float* bias, int C, int E, int K, float scale,
+                                    const uint8_t* const* tab, const float* sg_t, const float* su_t, const float* sd_t,
+                                    int* top, float* w, const uint8_t** blob, int* tok, int* inv, float* sg, float* su,
+                                    float* wt, uint32_t* heat, int heat_off, void* slot_aux, uint32_t* x_word,
+                                    const uint32_t* gen_d, int vis, cudaStream_t s);
 void hip_mail_pub_win_sum_i32(const uint8_t* const* blob, const int* n_g, const int* row_g, int GM, const int* inv,
                               const float* wt, const float* y, int T, int K, int C, int32_t* slot_rows,
                               uint32_t* y_word, const uint32_t* gen_d, cudaStream_t s);
@@ -283,6 +320,14 @@ void scatter_add_rows_i32(const float* y, const int* idx, const float* wr, int n
 void scatter_add_rows_f16_i32(const uint16_t* y16, const int* idx, const float* wr, int n_rows, int C,
                               int32_t* out_i32, int ld, cudaStream_t s);
 void add_i32_to_f32_scale(float* dst_and_i32, const int32_t* peer_i32, size_t n, cudaStream_t s);
+/// Pure-DMA lossless int24 + local-VRAM overflow list wire (25% less PCIe H2D, bit-exact with int32).
+static constexpr size_t kHipI24OvfBytes = 4096;
+static inline size_t hip_i24_bytes(size_t n) { return n * 3 + kHipI24OvfBytes; }
+void moe_rows_combine_masked_f16_i24(const uint16_t* y16, const int* inv, const float* wtr, int T, int K, int C,
+                                     uint8_t* out_i24, cudaStream_t s);
+void moe_rows_combine_masked_i24(const float* y, const int* inv, const float* wtr, int T, int K, int C,
+                                 uint8_t* out_i24, cudaStream_t s);
+void add_i24_to_f32_scale(float* dst_and_i32, const uint8_t* peer_i24, size_t n, cudaStream_t s);
 /// Planar Q8_0 mailbox transport (IK2_HIP_MAIL_Q8=1: Q8 both ways; =2: Q8 x rounded in-place + int32 associative y).
 void hip_mail_send_q8(float* x, const float* aux, int n_x, int n_aux, uint8_t* slot_xq8, float* slot_aux,
                       uint32_t* x_word, const uint32_t* gen_d, bool round_x, cudaStream_t s);

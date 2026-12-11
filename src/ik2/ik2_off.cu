@@ -946,6 +946,7 @@ hip_mail_send_kernel(const float* __restrict__ x, const float* __restrict__ aux,
     hip_mail_signal_word(x_word, gen_d);
 }
 
+
 __global__ void __launch_bounds__(256)
 hip_mail_recv_kernel(const float* __restrict__ slot_x, const float* __restrict__ slot_aux, const uint32_t* x_word,
                      const uint32_t* gen_d, uint32_t* err_d, int n_x, int n_aux, float* __restrict__ dst_x,
@@ -1029,6 +1030,167 @@ hip_mail_recv_route_kernel(const float* __restrict__ slot_x, const float* __rest
     copy_f32_blk(slot_x, dst_x, C);
     hip_route_inline_512(slot_aux, bias, E, K, scale, tab, sg_t, su_t, sd_t, top, w, blob, tok, inv, sg, su, wt,
                          nullptr, 0);
+}
+
+// Layout-identical to RqQx32 in ik2_rdna_iq.inc (48 bytes = 3 x uint4 per 32-element sub-block).
+struct alignas(16) MailQx32 {
+    uint4 q0;
+    uint4 q1;
+    float sc;
+    float xsum;
+    float pad0;
+    float pad1;
+};
+static_assert(sizeof(MailQx32) == 48, "MailQx32 must match RqQx32");
+
+__device__ __forceinline__ MailQx32 mail_pack_f32_32(const float* xp) {
+    float4 fv[8];
+    float am = 0.0f, s = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        __builtin_memcpy(&fv[k], xp + 4 * k, 16);
+        s += (fv[k].x + fv[k].y) + (fv[k].z + fv[k].w);
+        am = fmaxf(am, fmaxf(fmaxf(fabsf(fv[k].x), fabsf(fv[k].y)), fmaxf(fabsf(fv[k].z), fabsf(fv[k].w))));
+    }
+    const float sc = am * (1.0f / 127.0f);
+    const float inv = sc > 0.0f ? (127.0f / am) : 0.0f;
+    uint32_t q[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int i0 = __float2int_rn(fv[k].x * inv) & 0xFF;
+        const int i1 = __float2int_rn(fv[k].y * inv) & 0xFF;
+        const int i2 = __float2int_rn(fv[k].z * inv) & 0xFF;
+        const int i3 = __float2int_rn(fv[k].w * inv) & 0xFF;
+        q[k] = (uint32_t) (i0 | (i1 << 8) | (i2 << 16) | (i3 << 24));
+    }
+    MailQx32 out;
+    out.q0 = make_uint4(q[0], q[1], q[2], q[3]);
+    out.q1 = make_uint4(q[4], q[5], q[6], q[7]);
+    out.sc = sc, out.xsum = s, out.pad0 = 0.0f, out.pad1 = 0.0f;
+    return out;
+}
+
+__global__ void __launch_bounds__(512)
+hip_mail_send_route_q_kernel(const float* __restrict__ x, const float* __restrict__ logits,
+                             const float* __restrict__ bias, int C, int E, int K, float scale,
+                             const uint8_t* const* __restrict__ tab, const float* __restrict__ sg_t,
+                             const float* __restrict__ su_t, const float* __restrict__ sd_t, int* top, float* w,
+                             const uint8_t** blob, int* tok, int* inv, float* sg, float* su, float* wt, uint32_t* heat,
+                             int heat_off, MailQx32* __restrict__ qx_dst, MailQx32* __restrict__ slot_qx,
+                             int* __restrict__ slot_aux, uint32_t* x_word, const uint32_t* gen_d) {
+    __shared__ uint4 sh_qx[768];
+    __shared__ float sh_wmax[16];
+    __shared__ int sh_widx[16];
+    __shared__ float sh_sig[kOffMaxK + 1];
+    __shared__ int sh_top[kOffMaxK];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int nsub = C >> 5;
+    MailQx32* sh_m = (MailQx32*) sh_qx;
+    for (int sb = tid; sb < nsub; sb += 512) sh_m[sb] = mail_pack_f32_32(x + (size_t) sb * 32);
+    __syncthreads();
+    const int n4 = nsub * 3;
+    uint4* qx_dst4 = (uint4*) qx_dst;
+    uint4* slot_qx4 = (uint4*) slot_qx;
+    for (int i = tid; i < n4; i += 512) {
+        const uint4 v4 = sh_qx[i];
+        qx_dst4[i] = v4;
+        slot_qx4[i] = v4;
+    }
+
+    // Fast K-step parallel top-K (exact tie-breaking: larger val, or equal val & smaller index)
+    const int e = tid;
+    const float sl = e < E ? 1.0f / (1.0f + expf(-__ldg(logits + e))) : 0.0f;
+    float v = e < E ? sl + __ldg(bias + e) : -INFINITY;
+    for (int k = 0; k < K; ++k) {
+        float bv = v;
+        int bi = e;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) bv = ov, bi = oi;
+        }
+        if (lane == 0) sh_wmax[warp] = bv, sh_widx[warp] = bi;
+        __syncthreads();
+        if (warp == 0) {
+            float gv = lane < 16 ? sh_wmax[lane] : -INFINITY;
+            int gi = lane < 16 ? sh_widx[lane] : 1 << 30;
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, gv, o);
+                const int oi = __shfl_xor_sync(0xffffffffu, gi, o);
+                if (ov > gv || (ov == gv && oi < gi)) gv = ov, gi = oi;
+            }
+            if (lane == 0) sh_top[k] = gi;
+        }
+        __syncthreads();
+        if (e == sh_top[k]) v = -INFINITY;
+    }
+    // Sort sh_top[0..K-1] into ascending expert-index order (matches hip_route_inline_512 order bit-exact!)
+    if (tid == 0) {
+        for (int i = 1; i < K; ++i) {
+            const int key = sh_top[i];
+            int j = i - 1;
+            while (j >= 0 && sh_top[j] > key) sh_top[j + 1] = sh_top[j], --j;
+            sh_top[j + 1] = key;
+        }
+    }
+    __syncthreads();
+    if (tid < K) {
+        const int ek = sh_top[tid];
+        sh_sig[tid] = 1.0f / (1.0f + expf(-__ldg(logits + ek)));
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float sum = 0.0f;
+        for (int k = 0; k < K; ++k) sum += sh_sig[k];
+        sh_sig[K] = sum;
+    }
+    __syncthreads();
+    if (tid < K) {
+        const int ek = sh_top[tid];
+        const float wk = sh_sig[tid] / (sh_sig[K] + 1e-20f) * scale;
+        top[tid] = ek;
+        w[tid] = wk;
+        slot_aux[tid] = ek;
+        ((float*) (slot_aux + K))[tid] = wk;
+        blob[tid] = tab[ek];
+        tok[tid] = 0;
+        inv[tid] = tid;
+        sg[tid] = sg_t ? sg_t[ek] : 1.0f;
+        su[tid] = su_t ? su_t[ek] : 1.0f;
+        wt[tid] = wk * (sd_t ? sd_t[ek] : 1.0f);
+        if (heat) atomicAdd(heat + heat_off + ek, 1u);
+    }
+    hip_mail_signal_word(x_word, gen_d);
+}
+
+
+__global__ void __launch_bounds__(512)
+hip_mail_recv_route_q_kernel(const uint4* __restrict__ slot_qx4, const int* __restrict__ slot_aux,
+                             const uint32_t* x_word, const uint32_t* gen_d, uint32_t* err_d, int C, int K,
+                             const uint8_t* const* __restrict__ tab, const float* __restrict__ sg_t,
+                             const float* __restrict__ su_t, const float* __restrict__ sd_t,
+                             uint4* __restrict__ qx_dst4, int* top, float* w, const uint8_t** blob, int* tok, int* inv,
+                             float* sg, float* su, float* wt) {
+    if (!hip_mail_wait_word(x_word, gen_d, err_d)) return;
+    const int tid = threadIdx.x;
+    if ((tid & 31) == 0)
+        (void) __hip_atomic_load(const_cast<uint32_t*>(x_word), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    const int n4 = (C >> 5) * 3;
+    for (int i = tid; i < n4; i += 512) qx_dst4[i] = slot_qx4[i];
+    if (tid < K) {
+        const int e = slot_aux[tid];
+        const float wk = ((const float*) (slot_aux + K))[tid];
+        top[tid] = e;
+        w[tid] = wk;
+        blob[tid] = tab[e];
+        tok[tid] = 0;
+        inv[tid] = tid;
+        sg[tid] = sg_t ? sg_t[e] : 1.0f;
+        su[tid] = su_t ? su_t[e] : 1.0f;
+        wt[tid] = wk * (sd_t ? sd_t[e] : 1.0f);
+    }
 }
 #endif
 
@@ -1360,6 +1522,38 @@ void hip_mail_recv_route(const float* slot_x, const float* slot_aux, const uint3
 #endif
 }
 
+void hip_mail_send_route_q(const float* x, const float* logits, const float* bias, int C, int E, int K, float scale,
+                           const uint8_t* const* tab, const float* sg_t, const float* su_t, const float* sd_t,
+                           int* top, float* w, const uint8_t** blob, int* tok, int* inv, float* sg, float* su,
+                           float* wt, uint32_t* heat, int heat_off, void* qx_dst, void* slot_x, void* slot_aux,
+                           uint32_t* x_word, const uint32_t* gen_d, cudaStream_t s) {
+#if !defined(MAYA_HIP_WAVE64)
+    MAYA_LAUNCH(1, 512, s, hip_mail_send_route_q_kernel)(
+        x, logits, bias, C, E, K, scale, tab, sg_t, su_t, sd_t, top, w, blob, tok, inv, sg, su, wt, heat, heat_off,
+        (MailQx32*) qx_dst, (MailQx32*) slot_x, (int*) slot_aux, x_word, gen_d);
+#else
+    (void) x; (void) logits; (void) bias; (void) C; (void) E; (void) K; (void) scale; (void) tab; (void) sg_t;
+    (void) su_t; (void) sd_t; (void) top; (void) w; (void) blob; (void) tok; (void) inv; (void) sg; (void) su;
+    (void) wt; (void) heat; (void) heat_off; (void) qx_dst; (void) slot_x; (void) slot_aux; (void) x_word;
+    (void) gen_d; (void) s;
+#endif
+}
+
+void hip_mail_recv_route_q(const void* slot_x, const void* slot_aux, const uint32_t* x_word, const uint32_t* gen_d,
+                           uint32_t* err_d, int C, int K, const uint8_t* const* tab, const float* sg_t,
+                           const float* su_t, const float* sd_t, void* qx_dst, int* top, float* w,
+                           const uint8_t** blob, int* tok, int* inv, float* sg, float* su, float* wt, cudaStream_t s) {
+#if !defined(MAYA_HIP_WAVE64)
+    MAYA_LAUNCH(1, 512, s, hip_mail_recv_route_q_kernel)(
+        (const uint4*) slot_x, (const int*) slot_aux, x_word, gen_d, err_d, C, K, tab, sg_t, su_t, sd_t,
+        (uint4*) qx_dst, top, w, blob, tok, inv, sg, su, wt);
+#else
+    (void) slot_x; (void) slot_aux; (void) x_word; (void) gen_d; (void) err_d; (void) C; (void) K; (void) tab;
+    (void) sg_t; (void) su_t; (void) sd_t; (void) qx_dst; (void) top; (void) w; (void) blob; (void) tok; (void) inv;
+    (void) sg; (void) su; (void) wt; (void) s;
+#endif
+}
+
 void hip_mail_pub_tok(const uint8_t* const* blob, const float* y, int K, int C, float* slot_rows, uint32_t* y_word,
                       const uint32_t* gen_d, cudaStream_t s) {
     MAYA_LAUNCH(1, 256, s, hip_mail_pub_tok_kernel)(blob, y, K, C, slot_rows, y_word, gen_d);
@@ -1485,6 +1679,7 @@ hip_mail_send_f16_kernel(float* __restrict__ x, const float* __restrict__ aux, i
     copy_f32_blk(aux, slot_aux, n_aux);
     hip_mail_signal_word(x_word, gen_d);
 }
+
 
 __global__ void __launch_bounds__(256)
 hip_mail_recv_f16_kernel(const uint16_t* __restrict__ slot_x16, const float* __restrict__ slot_aux,
@@ -1876,6 +2071,887 @@ hip_mail_combine_conv_sum_i32_vec_kernel(const uint8_t* const* __restrict__ blob
     h4[(size_t) 2 * C4 + c4] = af;
 }
 
+#if !defined(MAYA_HIP_WAVE64)
+__device__ __forceinline__ float mail_wsum(float a) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+    return a;
+}
+__device__ __forceinline__ float mail_wmax(float a) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    return a;
+}
+
+// Single-block fused wait + associative-i32 combine + conv4 + residual + next-layer attn_res_rms (T=1, C <= 4608).
+// Eliminates 96 kernel launches/tok on XTX (48 combine + 48 attn_res_vec4) and keeps W.h in registers.
+__global__ void __launch_bounds__(576)
+hip_mail_wait_combine_res_rms_i32_kernel(const uint8_t* const* __restrict__ blob, const float* __restrict__ y,
+                                         const int* __restrict__ inv, const float* __restrict__ wt,
+                                         const int32_t* __restrict__ slot_rows, const uint32_t* y_word,
+                                         const uint32_t* gen_d, uint32_t* err_d, int K, int C,
+                                         float* __restrict__ hist, const float* __restrict__ w,
+                                         const float* __restrict__ res, float* __restrict__ out, ResStates st,
+                                         int n_prev, const float* __restrict__ q, int nq, float res_eps, float rms_eps,
+                                         RmsOuts outs, float* __restrict__ save_blk) {
+    constexpr int BT = 576;
+    constexpr int NW = BT / 32;   // 18
+    __shared__ int loc_s[kOffMaxK];
+    __shared__ float loc_w[kOffMaxK];
+    __shared__ int loc_n, any_peer;
+    __shared__ float sh_red[NW][kResMax * 4];
+    __shared__ float sc[3][kResMax];
+    __shared__ float rs_rms[3];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+
+    if (tid == 0) {
+        int ln = 0, a = 0;
+        for (int k = 0; k < K && k < kOffMaxK; ++k) {
+            const int s = inv[k];
+            if ((uintptr_t) blob[s] == kHipHeldElsewhere) a = 1;
+            else { loc_s[ln] = s; loc_w[ln] = wt[k]; ++ln; }
+        }
+        loc_n = ln;
+        any_peer = a;
+    }
+    __syncthreads();
+
+    const int C4 = C >> 2, d4_0 = tid, d4_1 = tid + BT;
+    const bool in0 = d4_0 < C4, in1 = d4_1 < C4;
+    const int ln = loc_n, ap = any_peer;
+    const float4* y4 = (const float4*) y;
+    const float4 zero4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+    // Pre-wait work (100% hidden while Halo computes its experts!):
+    // (1) XTX local expert int32 sums; (2) q0/q1 loads; (3) previous states st[0..n_prev-1] dots.
+    int32_t loc_a0[4] = {}, loc_a1[4] = {};
+    if (in0) {
+        for (int j = 0; j < ln; ++j) {
+            const float wj = loc_w[j];
+            const float4 v = y4[(size_t) loc_s[j] * C4 + d4_0];
+            loc_a0[0] += hip_f32_to_i32(wj * v.x);
+            loc_a0[1] += hip_f32_to_i32(wj * v.y);
+            loc_a0[2] += hip_f32_to_i32(wj * v.z);
+            loc_a0[3] += hip_f32_to_i32(wj * v.w);
+        }
+    }
+    if (in1) {
+        for (int j = 0; j < ln; ++j) {
+            const float wj = loc_w[j];
+            const float4 v = y4[(size_t) loc_s[j] * C4 + d4_1];
+            loc_a1[0] += hip_f32_to_i32(wj * v.x);
+            loc_a1[1] += hip_f32_to_i32(wj * v.y);
+            loc_a1[2] += hip_f32_to_i32(wj * v.z);
+            loc_a1[3] += hip_f32_to_i32(wj * v.w);
+        }
+    }
+    const int n = n_prev + 1;
+    float4 q0[3] = {}, q1[3] = {};
+    if (in0) {
+        q0[0] = __ldg((const float4*) q + d4_0);
+        if (nq > 1) q0[1] = __ldg((const float4*) (q + C) + d4_0);
+        if (nq > 2) q0[2] = __ldg((const float4*) (q + 2 * C) + d4_0);
+    }
+    if (in1) {
+        q1[0] = __ldg((const float4*) q + d4_1);
+        if (nq > 1) q1[1] = __ldg((const float4*) (q + C) + d4_1);
+        if (nq > 2) q1[2] = __ldg((const float4*) (q + 2 * C) + d4_1);
+    }
+    for (int i0 = 0; i0 < n_prev; i0 += 4) {
+        float4 xa[4], xb[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int idx = min(i0 + j, n_prev - 1);
+            const float4* x4 = (const float4*) st.st[idx];
+            xa[j] = in0 ? __ldg(x4 + d4_0) : zero4;
+            xb[j] = in1 ? __ldg(x4 + d4_1) : zero4;
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int i = i0 + j;
+            if (i >= n_prev) break;
+            float sum_sq = 0.0f, qd0 = 0.0f, qd1 = 0.0f, qd2 = 0.0f;
+            if (in0) {
+                const float4 xv0 = xa[j];
+                sum_sq += xv0.x * xv0.x + xv0.y * xv0.y + xv0.z * xv0.z + xv0.w * xv0.w;
+                qd0 += xv0.x * q0[0].x + xv0.y * q0[0].y + xv0.z * q0[0].z + xv0.w * q0[0].w;
+                if (nq > 1) qd1 += xv0.x * q0[1].x + xv0.y * q0[1].y + xv0.z * q0[1].z + xv0.w * q0[1].w;
+                if (nq > 2) qd2 += xv0.x * q0[2].x + xv0.y * q0[2].y + xv0.z * q0[2].z + xv0.w * q0[2].w;
+            }
+            if (in1) {
+                const float4 xv1 = xb[j];
+                sum_sq += xv1.x * xv1.x + xv1.y * xv1.y + xv1.z * xv1.z + xv1.w * xv1.w;
+                qd0 += xv1.x * q1[0].x + xv1.y * q1[0].y + xv1.z * q1[0].z + xv1.w * q1[0].w;
+                if (nq > 1) qd1 += xv1.x * q1[1].x + xv1.y * q1[1].y + xv1.z * q1[1].z + xv1.w * q1[1].w;
+                if (nq > 2) qd2 += xv1.x * q1[2].x + xv1.y * q1[2].y + xv1.z * q1[2].z + xv1.w * q1[2].w;
+            }
+            sum_sq = mail_wsum(sum_sq);
+            qd0 = mail_wsum(qd0);
+            if (nq > 1) qd1 = mail_wsum(qd1);
+            if (nq > 2) qd2 = mail_wsum(qd2);
+            if (lane == 0) {
+                sh_red[warp][i * 4 + 0] = sum_sq;
+                sh_red[warp][i * 4 + 1] = qd0;
+                sh_red[warp][i * 4 + 2] = qd1;
+                sh_red[warp][i * 4 + 3] = qd2;
+            }
+        }
+    }
+
+    // Now wait for Halo y_word (all local XTX work above is already finished!)
+    if (ap) {
+        if (tid == 0) {
+            const uint32_t want = __hip_atomic_load(gen_d, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+            uint64_t spins = 0;
+            while (__hip_atomic_load(y_word, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != want) {
+                if (++spins > 50000000ull) {
+                    __hip_atomic_store(err_d, 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                    break;
+                }
+                __builtin_amdgcn_s_sleep(2);
+            }
+        }
+        __syncthreads();
+        if (lane == 0)
+            (void) __hip_atomic_load(const_cast<uint32_t*>(y_word), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+    }
+
+    const int4* sr4 = (const int4*) slot_rows;
+    float4* h4 = (float4*) hist;
+    const float4* w4 = (const float4*) w;
+    const float4* res4 = (const float4*) res;
+    float4* out4 = (float4*) out;
+
+    auto finish_comb = [&](int c4, const int32_t loc_a[4]) -> float4 {
+        int32_t a0 = loc_a[0], a1 = loc_a[1], a2 = loc_a[2], a3 = loc_a[3];
+        if (ap) {
+            using v4i32 = int __attribute__((ext_vector_type(4)));
+            const v4i32 sv = __builtin_nontemporal_load((const v4i32*) (sr4 + c4));
+            a0 += sv[0]; a1 += sv[1]; a2 += sv[2]; a3 += sv[3];
+        }
+        const float4 af = make_float4((float) a0 * kHipFixInv, (float) a1 * kHipFixInv,
+                                      (float) a2 * kHipFixInv, (float) a3 * kHipFixInv);
+        const float4 h0 = h4[c4];
+        const float4 h1 = h4[(size_t) C4 + c4];
+        const float4 h2 = h4[(size_t) 2 * C4 + c4];
+        const float4 wc0 = w4[(size_t) c4 * 4 + 0];
+        const float4 wc1 = w4[(size_t) c4 * 4 + 1];
+        const float4 wc2 = w4[(size_t) c4 * 4 + 2];
+        const float4 wc3 = w4[(size_t) c4 * 4 + 3];
+        float b0 = wc0.x * h0.x + wc0.y * h1.x + wc0.z * h2.x + wc0.w * af.x;
+        float b1 = wc1.x * h0.y + wc1.y * h1.y + wc1.z * h2.y + wc1.w * af.y;
+        float b2 = wc2.x * h0.z + wc2.y * h1.z + wc2.z * h2.z + wc2.w * af.z;
+        float b3 = wc3.x * h0.w + wc3.y * h1.w + wc3.z * h2.w + wc3.w * af.w;
+        if (res4) {
+            const float4 rv = res4[c4];
+            b0 += rv.x; b1 += rv.y; b2 += rv.z; b3 += rv.w;
+        }
+        const float4 bv = make_float4(b0, b1, b2, b3);
+        out4[c4] = bv;
+        if (save_blk) ((float4*) save_blk)[c4] = bv;
+        h4[c4] = h1;
+        h4[(size_t) C4 + c4] = h2;
+        h4[(size_t) 2 * C4 + c4] = af;
+        return bv;
+    };
+
+    const float4 new_h0 = in0 ? finish_comb(d4_0, loc_a0) : zero4;
+    const float4 new_h1 = in1 ? finish_comb(d4_1, loc_a1) : zero4;
+
+    // Only the new state (i = n_prev) needs its dot products now!
+    {
+        float sum_sq = 0.0f, qd0 = 0.0f, qd1 = 0.0f, qd2 = 0.0f;
+        if (in0) {
+            sum_sq += new_h0.x * new_h0.x + new_h0.y * new_h0.y + new_h0.z * new_h0.z + new_h0.w * new_h0.w;
+            qd0 += new_h0.x * q0[0].x + new_h0.y * q0[0].y + new_h0.z * q0[0].z + new_h0.w * q0[0].w;
+            if (nq > 1) qd1 += new_h0.x * q0[1].x + new_h0.y * q0[1].y + new_h0.z * q0[1].z + new_h0.w * q0[1].w;
+            if (nq > 2) qd2 += new_h0.x * q0[2].x + new_h0.y * q0[2].y + new_h0.z * q0[2].z + new_h0.w * q0[2].w;
+        }
+        if (in1) {
+            sum_sq += new_h1.x * new_h1.x + new_h1.y * new_h1.y + new_h1.z * new_h1.z + new_h1.w * new_h1.w;
+            qd0 += new_h1.x * q1[0].x + new_h1.y * q1[0].y + new_h1.z * q1[0].z + new_h1.w * q1[0].w;
+            if (nq > 1) qd1 += new_h1.x * q1[1].x + new_h1.y * q1[1].y + new_h1.z * q1[1].z + new_h1.w * q1[1].w;
+            if (nq > 2) qd2 += new_h1.x * q1[2].x + new_h1.y * q1[2].y + new_h1.z * q1[2].z + new_h1.w * q1[2].w;
+        }
+        sum_sq = mail_wsum(sum_sq);
+        qd0 = mail_wsum(qd0);
+        if (nq > 1) qd1 = mail_wsum(qd1);
+        if (nq > 2) qd2 = mail_wsum(qd2);
+        if (lane == 0) {
+            sh_red[warp][n_prev * 4 + 0] = sum_sq;
+            sh_red[warp][n_prev * 4 + 1] = qd0;
+            sh_red[warp][n_prev * 4 + 2] = qd1;
+            sh_red[warp][n_prev * 4 + 3] = qd2;
+        }
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float ss = 0.0f, d0 = 0.0f, d1 = 0.0f, d2 = 0.0f;
+        if (lane < n) {
+#pragma unroll
+            for (int ww = 0; ww < NW; ++ww) {
+                ss += sh_red[ww][lane * 4 + 0];
+                d0 += sh_red[ww][lane * 4 + 1];
+                d1 += sh_red[ww][lane * 4 + 2];
+                d2 += sh_red[ww][lane * 4 + 3];
+            }
+        }
+        const float r = (lane < n) ? rsqrtf(ss / (float) C + res_eps) : 0.0f;
+        const float inv_sqrt_c = rsqrtf((float) C);
+        const float raw[3] = {d0 * r * inv_sqrt_c, d1 * r * inv_sqrt_c, d2 * r * inv_sqrt_c};
+#pragma unroll
+        for (int qi = 0; qi < 3; ++qi) {
+            if (qi >= nq) break;
+            const float s_i = (lane < n) ? raw[qi] : -INFINITY;
+            const float m = mail_wmax(s_i);
+            const float e_i = (lane < n) ? expf(s_i - m) : 0.0f;
+            const float sum = mail_wsum(e_i);
+            if (lane < n) sc[qi][lane] = (e_i / sum) * r;
+        }
+    }
+    __syncthreads();
+
+    float4 o0[3] = {}, o1[3] = {};
+    for (int i0 = 0; i0 < n; i0 += 4) {
+        float4 xa[4], xb[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int idx = min(i0 + j, n - 1);
+            if (idx == n_prev) {
+                xa[j] = new_h0;
+                xb[j] = new_h1;
+            } else {
+                const float4* x4 = (const float4*) st.st[idx];
+                xa[j] = in0 ? __ldg(x4 + d4_0) : zero4;
+                xb[j] = in1 ? __ldg(x4 + d4_1) : zero4;
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int i = i0 + j;
+            if (i >= n) break;
+#pragma unroll
+            for (int qi = 0; qi < 3; ++qi) {
+                if (qi >= nq) break;
+                const float w_qi = sc[qi][i];
+                if (in0) {
+                    o0[qi].x += w_qi * xa[j].x; o0[qi].y += w_qi * xa[j].y;
+                    o0[qi].z += w_qi * xa[j].z; o0[qi].w += w_qi * xa[j].w;
+                }
+                if (in1) {
+                    o1[qi].x += w_qi * xb[j].x; o1[qi].y += w_qi * xb[j].y;
+                    o1[qi].z += w_qi * xb[j].z; o1[qi].w += w_qi * xb[j].w;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int qi = 0; qi < 3; ++qi) {
+        if (qi >= nq) break;
+        float sq = 0.0f;
+        if (in0) sq += o0[qi].x * o0[qi].x + o0[qi].y * o0[qi].y + o0[qi].z * o0[qi].z + o0[qi].w * o0[qi].w;
+        if (in1) sq += o1[qi].x * o1[qi].x + o1[qi].y * o1[qi].y + o1[qi].z * o1[qi].z + o1[qi].w * o1[qi].w;
+        sq = mail_wsum(sq);
+        if (lane == 0) sh_red[warp][qi] = sq;
+    }
+    __syncthreads();
+    if (warp == 0) {
+#pragma unroll
+        for (int qi = 0; qi < 3; ++qi) {
+            if (qi >= nq) break;
+            float s_tot = (lane < NW) ? sh_red[lane][qi] : 0.0f;
+            s_tot = mail_wsum(s_tot);
+            if (lane == 0) rs_rms[qi] = rsqrtf(s_tot / (float) C + rms_eps);
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int qi = 0; qi < 3; ++qi) {
+        if (qi >= nq) break;
+        const float rs = rs_rms[qi];
+        const float4* nw4 = (const float4*) outs.w[qi];
+        float4* y32_4 = (float4*) outs.y32[qi];
+        if (in0 && y32_4) {
+            const float4 ww = nw4 ? __ldg(nw4 + d4_0) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+            y32_4[d4_0] = make_float4(o0[qi].x * rs * ww.x, o0[qi].y * rs * ww.y,
+                                      o0[qi].z * rs * ww.z, o0[qi].w * rs * ww.w);
+        }
+        if (in1 && y32_4) {
+            const float4 ww = nw4 ? __ldg(nw4 + d4_1) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+            y32_4[d4_1] = make_float4(o1[qi].x * rs * ww.x, o1[qi].y * rs * ww.y,
+                                      o1[qi].z * rs * ww.z, o1[qi].w * rs * ww.w);
+        }
+    }
+}
+#endif
+
+#if !defined(MAYA_HIP_WAVE64)
+static __device__ __forceinline__ float2 mail_u32_to_f2(uint32_t u) {
+    __half2 h;
+    __builtin_memcpy(&h, &u, 4);
+    return __half22float2(h);
+}
+
+__global__ void __launch_bounds__(576)
+hip_attn_res_rms_mailq_kernel(ResStates st, int n, const float* __restrict__ q, float res_eps, float rms_eps,
+                              const float* __restrict__ nw, int C, float* __restrict__ out_xq,
+                              MailQx32* __restrict__ qx_dst, MailQx32* __restrict__ slot_qx) {
+    constexpr int NW = 18;
+    __shared__ float sh_red[NW][kResMax * 2];
+    __shared__ float sc[kResMax];
+    __shared__ float rs_rms;
+    __shared__ float4 sh_x4[1152];
+    __shared__ uint4 sh_qx[768];
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int C4 = C >> 2;
+    const int d4_0 = tid;
+    const int d4_1 = tid + 576;
+    const bool in0 = d4_0 < C4;
+    const bool in1 = d4_1 < C4;
+    const float4 zero4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    const float4 q0 = in0 ? __ldg((const float4*) q + d4_0) : zero4;
+    const float4 q1 = in1 ? __ldg((const float4*) q + d4_1) : zero4;
+    for (int i0 = 0; i0 < n; i0 += 4) {
+        float4 xa[4], xb[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int idx = min(i0 + j, n - 1);
+            const float4* x4 = (const float4*) st.st[idx];
+            xa[j] = in0 ? __ldg(x4 + d4_0) : zero4;
+            xb[j] = in1 ? __ldg(x4 + d4_1) : zero4;
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int i = i0 + j;
+            if (i >= n) break;
+            float sum_sq = 0.0f, qd0 = 0.0f;
+            if (in0) {
+                const float4 xv0 = xa[j];
+                sum_sq += xv0.x * xv0.x + xv0.y * xv0.y + xv0.z * xv0.z + xv0.w * xv0.w;
+                qd0 += xv0.x * q0.x + xv0.y * q0.y + xv0.z * q0.z + xv0.w * q0.w;
+            }
+            if (in1) {
+                const float4 xv1 = xb[j];
+                sum_sq += xv1.x * xv1.x + xv1.y * xv1.y + xv1.z * xv1.z + xv1.w * xv1.w;
+                qd0 += xv1.x * q1.x + xv1.y * q1.y + xv1.z * q1.z + xv1.w * q1.w;
+            }
+            sum_sq = mail_wsum(sum_sq);
+            qd0 = mail_wsum(qd0);
+            if (lane == 0) {
+                sh_red[warp][i * 2 + 0] = sum_sq;
+                sh_red[warp][i * 2 + 1] = qd0;
+            }
+        }
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float ss = 0.0f, d0 = 0.0f;
+        if (lane < n) {
+#pragma unroll
+            for (int ww = 0; ww < NW; ++ww) {
+                ss += sh_red[ww][lane * 2 + 0];
+                d0 += sh_red[ww][lane * 2 + 1];
+            }
+        }
+        const float r = (lane < n) ? rsqrtf(ss / (float) C + res_eps) : 0.0f;
+        const float raw = d0 * r * rsqrtf((float) C);
+        const float s_i = (lane < n) ? raw : -INFINITY;
+        const float m = mail_wmax(s_i);
+        const float e_i = (lane < n) ? expf(s_i - m) : 0.0f;
+        const float sum = mail_wsum(e_i);
+        if (lane < n) sc[lane] = (e_i / sum) * r;
+    }
+    __syncthreads();
+    float4 o0 = zero4, o1 = zero4;
+    for (int i0 = 0; i0 < n; i0 += 4) {
+        float4 xa[4], xb[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int idx = min(i0 + j, n - 1);
+            const float4* x4 = (const float4*) st.st[idx];
+            xa[j] = in0 ? __ldg(x4 + d4_0) : zero4;
+            xb[j] = in1 ? __ldg(x4 + d4_1) : zero4;
+        }
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int i = i0 + j;
+            if (i >= n) break;
+            const float w_i = sc[i];
+            if (in0) {
+                o0.x += w_i * xa[j].x; o0.y += w_i * xa[j].y;
+                o0.z += w_i * xa[j].z; o0.w += w_i * xa[j].w;
+            }
+            if (in1) {
+                o1.x += w_i * xb[j].x; o1.y += w_i * xb[j].y;
+                o1.z += w_i * xb[j].z; o1.w += w_i * xb[j].w;
+            }
+        }
+    }
+    float sq = 0.0f;
+    if (in0) sq += o0.x * o0.x + o0.y * o0.y + o0.z * o0.z + o0.w * o0.w;
+    if (in1) sq += o1.x * o1.x + o1.y * o1.y + o1.z * o1.z + o1.w * o1.w;
+    sq = mail_wsum(sq);
+    if (lane == 0) sh_red[warp][0] = sq;
+    __syncthreads();
+    if (warp == 0) {
+        float s_tot = (lane < NW) ? sh_red[lane][0] : 0.0f;
+        s_tot = mail_wsum(s_tot);
+        if (lane == 0) rs_rms = rsqrtf(s_tot / (float) C + rms_eps);
+    }
+    __syncthreads();
+    const float rs = rs_rms;
+    const float4* nw4 = (const float4*) nw;
+    float4* y32_4 = (float4*) out_xq;
+    if (in0) {
+        const float4 ww = nw4 ? __ldg(nw4 + d4_0) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+        const float4 yv = make_float4(o0.x * rs * ww.x, o0.y * rs * ww.y, o0.z * rs * ww.z, o0.w * rs * ww.w);
+        y32_4[d4_0] = yv;
+        sh_x4[d4_0] = yv;
+    }
+    if (in1) {
+        const float4 ww = nw4 ? __ldg(nw4 + d4_1) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+        const float4 yv = make_float4(o1.x * rs * ww.x, o1.y * rs * ww.y, o1.z * rs * ww.z, o1.w * rs * ww.w);
+        y32_4[d4_1] = yv;
+        sh_x4[d4_1] = yv;
+    }
+    __syncthreads();
+    const int nsub = C >> 5;
+    MailQx32* sh_m = (MailQx32*) sh_qx;
+    const float* sh_x = (const float*) sh_x4;
+    if (tid < nsub) sh_m[tid] = mail_pack_f32_32(sh_x + (size_t) tid * 32);
+    __syncthreads();
+    const int n4 = nsub * 3;
+    uint4* qx_dst4 = (uint4*) qx_dst;
+    uint4* slot_qx4 = (uint4*) slot_qx;
+    for (int i = tid; i < n4; i += 576) {
+        const uint4 v4 = sh_qx[i];
+        qx_dst4[i] = v4;
+        slot_qx4[i] = v4;
+    }
+    __threadfence_system();
+}
+
+__global__ void __launch_bounds__(512)
+hip_router_send_route_q_kernel(const uint16_t* __restrict__ W, const float* __restrict__ x, float* __restrict__ logits,
+                               const float* __restrict__ bias, int C, int E, int K, float scale,
+                               const uint8_t* const* __restrict__ tab, const float* __restrict__ sg_t,
+                               const float* __restrict__ su_t, const float* __restrict__ sd_t, int* top, float* w,
+                               const uint8_t** blob, int* tok, int* inv, float* sg, float* su, float* wt,
+                               uint32_t* heat, int heat_off, int* __restrict__ slot_aux, uint32_t* x_word,
+                               const uint32_t* gen_d, uint32_t* __restrict__ done_cnt) {
+    const int tid = threadIdx.x;
+    const int g = tid >> 7;        // 0..3 (4 rows per 512-thread block!)
+    const int stid = tid & 127;    // 0..127 (4 warps per row, bit-exact with mv_f16_rdna_t1_4w_kernel)
+    const int swarp = stid >> 5;   // 0..3
+    const int lane = stid & 31;
+    const int row = blockIdx.x * 4 + g;
+    __shared__ float ws[4][4];
+    __shared__ int sh_last;
+    if (row < E) {
+        const uint4* w8 = (const uint4*) (W + (size_t) row * C);
+        const float4* x4 = (const float4*) x;
+        const int n8 = C >> 3;
+        float a = 0.0f;
+        for (int i = stid; i < n8; i += 128) {
+            const uint4 wv = __ldg(w8 + i);
+            const float4 xa = __ldg(x4 + i * 2);
+            const float4 xb = __ldg(x4 + i * 2 + 1);
+            const float2 f0 = mail_u32_to_f2(wv.x), f1 = mail_u32_to_f2(wv.y);
+            const float2 f2 = mail_u32_to_f2(wv.z), f3 = mail_u32_to_f2(wv.w);
+            a = fmaf(f0.x, xa.x, a); a = fmaf(f0.y, xa.y, a);
+            a = fmaf(f1.x, xa.z, a); a = fmaf(f1.y, xa.w, a);
+            a = fmaf(f2.x, xb.x, a); a = fmaf(f2.y, xb.y, a);
+            a = fmaf(f3.x, xb.z, a); a = fmaf(f3.y, xb.w, a);
+        }
+        a = mail_wsum(a);
+        if (lane == 0) ws[g][swarp] = a;
+    }
+    __syncthreads();
+    if (stid == 0 && row < E) {
+        const float yv = (ws[g][0] + ws[g][1]) + (ws[g][2] + ws[g][3]);
+        __hip_atomic_store(logits + row, yv, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        const uint32_t prev = __hip_atomic_fetch_add(done_cnt, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        if (prev + 1u == (uint32_t) gridDim.x) {
+            *done_cnt = 0u;
+            sh_last = 1;
+        } else {
+            sh_last = 0;
+        }
+    }
+    __syncthreads();
+    if (!sh_last) return;
+
+    __shared__ float sh_wmax[16];
+    __shared__ int sh_widx[16];
+    __shared__ float sh_sig[kOffMaxK + 1];
+    __shared__ int sh_top[kOffMaxK];
+    const int warp = tid >> 5;
+    const int e = tid;
+    const float lg = e < E ? __hip_atomic_load(logits + e, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) : 0.0f;
+    const float sl = e < E ? 1.0f / (1.0f + expf(-lg)) : 0.0f;
+    float v = e < E ? sl + __ldg(bias + e) : -INFINITY;
+    for (int k = 0; k < K; ++k) {
+        float bv = v;
+        int bi = e;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (ov > bv || (ov == bv && oi < bi)) bv = ov, bi = oi;
+        }
+        if (lane == 0) sh_wmax[warp] = bv, sh_widx[warp] = bi;
+        __syncthreads();
+        if (warp == 0) {
+            float gv = lane < 16 ? sh_wmax[lane] : -INFINITY;
+            int gi = lane < 16 ? sh_widx[lane] : (1 << 30);
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, gv, o);
+                const int oi = __shfl_xor_sync(0xffffffffu, gi, o);
+                if (ov > gv || (ov == gv && oi < gi)) gv = ov, gi = oi;
+            }
+            if (lane == 0) sh_top[k] = gi;
+        }
+        __syncthreads();
+        if (e == sh_top[k]) v = -INFINITY;
+    }
+    if (tid == 0) {
+        for (int i = 1; i < K; ++i) {
+            const int key = sh_top[i];
+            int j = i - 1;
+            while (j >= 0 && sh_top[j] > key) sh_top[j + 1] = sh_top[j], --j;
+            sh_top[j + 1] = key;
+        }
+    }
+    __syncthreads();
+    if (tid < K) {
+        const int ek = sh_top[tid];
+        const float lg = __hip_atomic_load(logits + ek, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        sh_sig[tid] = 1.0f / (1.0f + expf(-lg));
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float sum = 0.0f;
+        for (int k = 0; k < K; ++k) sum += sh_sig[k];
+        sh_sig[K] = sum;
+    }
+    __syncthreads();
+    if (tid < K) {
+        const int ek = sh_top[tid];
+        const float wk = sh_sig[tid] / (sh_sig[K] + 1e-20f) * scale;
+        top[tid] = ek;
+        w[tid] = wk;
+        slot_aux[tid] = ek;
+        ((float*) (slot_aux + K))[tid] = wk;
+        blob[tid] = tab[ek];
+        tok[tid] = 0;
+        inv[tid] = tid;
+        sg[tid] = sg_t ? sg_t[ek] : 1.0f;
+        su[tid] = su_t ? su_t[ek] : 1.0f;
+        wt[tid] = wk * (sd_t ? sd_t[ek] : 1.0f);
+        if (heat) atomicAdd(heat + heat_off + ek, 1u);
+    }
+    hip_mail_signal_word(x_word, gen_d);
+}
+
+__global__ void __launch_bounds__(576)
+hip_attn_res_rms_router_send_q_kernel(ResStates st, int n, const float* __restrict__ q, float res_eps, float rms_eps,
+                                      const float* __restrict__ nw, const uint16_t* __restrict__ W,
+                                      float* __restrict__ out_xq, MailQx32* __restrict__ qx_dst,
+                                      MailQx32* __restrict__ slot_qx, float* __restrict__ logits,
+                                      const float* __restrict__ bias, int C, int E, int K, float scale,
+                                      const uint8_t* const* __restrict__ tab, const float* __restrict__ sg_t,
+                                      const float* __restrict__ su_t, const float* __restrict__ sd_t, int* top,
+                                      float* w, const uint8_t** blob, int* tok, int* inv, float* sg, float* su,
+                                      float* wt, uint32_t* heat, int heat_off, int* __restrict__ slot_aux,
+                                      uint32_t* x_word, const uint32_t* gen_d, uint32_t* __restrict__ sync2) {
+    constexpr int NW = 18;
+    __shared__ float sh_red[NW][kResMax * 2];
+    __shared__ float sc[kResMax];
+    __shared__ float rs_rms;
+    __shared__ float4 sh_x4[1152];
+    __shared__ uint4 sh_qx[768];
+    __shared__ float ws[4][4];
+    __shared__ int sh_last;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    uint32_t* ready_gen_p = sync2 + 0;
+    uint32_t* done_cnt = sync2 + 1;
+
+    if (blockIdx.x == 0) {
+        const int C4 = C >> 2;
+        const int d4_0 = tid;
+        const int d4_1 = tid + 576;
+        const bool in0 = d4_0 < C4;
+        const bool in1 = d4_1 < C4;
+        const float4 zero4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        const float4 q0 = in0 ? __ldg((const float4*) q + d4_0) : zero4;
+        const float4 q1 = in1 ? __ldg((const float4*) q + d4_1) : zero4;
+        for (int i0 = 0; i0 < n; i0 += 4) {
+            float4 xa[4], xb[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int idx = min(i0 + j, n - 1);
+                const float4* x4 = (const float4*) st.st[idx];
+                xa[j] = in0 ? __ldg(x4 + d4_0) : zero4;
+                xb[j] = in1 ? __ldg(x4 + d4_1) : zero4;
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int i = i0 + j;
+                if (i >= n) break;
+                float sum_sq = 0.0f, qd0 = 0.0f;
+                if (in0) {
+                    const float4 xv0 = xa[j];
+                    sum_sq += xv0.x * xv0.x + xv0.y * xv0.y + xv0.z * xv0.z + xv0.w * xv0.w;
+                    qd0 += xv0.x * q0.x + xv0.y * q0.y + xv0.z * q0.z + xv0.w * q0.w;
+                }
+                if (in1) {
+                    const float4 xv1 = xb[j];
+                    sum_sq += xv1.x * xv1.x + xv1.y * xv1.y + xv1.z * xv1.z + xv1.w * xv1.w;
+                    qd0 += xv1.x * q1.x + xv1.y * q1.y + xv1.z * q1.z + xv1.w * q1.w;
+                }
+                sum_sq = mail_wsum(sum_sq);
+                qd0 = mail_wsum(qd0);
+                if (lane == 0) {
+                    sh_red[warp][i * 2 + 0] = sum_sq;
+                    sh_red[warp][i * 2 + 1] = qd0;
+                }
+            }
+        }
+        __syncthreads();
+        if (warp == 0) {
+            float ss = 0.0f, d0 = 0.0f;
+            if (lane < n) {
+#pragma unroll
+                for (int ww = 0; ww < NW; ++ww) {
+                    ss += sh_red[ww][lane * 2 + 0];
+                    d0 += sh_red[ww][lane * 2 + 1];
+                }
+            }
+            const float r = (lane < n) ? rsqrtf(ss / (float) C + res_eps) : 0.0f;
+            const float raw = d0 * r * rsqrtf((float) C);
+            const float s_i = (lane < n) ? raw : -INFINITY;
+            const float m = mail_wmax(s_i);
+            const float e_i = (lane < n) ? expf(s_i - m) : 0.0f;
+            const float sum = mail_wsum(e_i);
+            if (lane < n) sc[lane] = (e_i / sum) * r;
+        }
+        __syncthreads();
+        float4 o0 = zero4, o1 = zero4;
+        for (int i0 = 0; i0 < n; i0 += 4) {
+            float4 xa[4], xb[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int idx = min(i0 + j, n - 1);
+                const float4* x4 = (const float4*) st.st[idx];
+                xa[j] = in0 ? __ldg(x4 + d4_0) : zero4;
+                xb[j] = in1 ? __ldg(x4 + d4_1) : zero4;
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int i = i0 + j;
+                if (i >= n) break;
+                const float w_i = sc[i];
+                if (in0) {
+                    o0.x += w_i * xa[j].x; o0.y += w_i * xa[j].y;
+                    o0.z += w_i * xa[j].z; o0.w += w_i * xa[j].w;
+                }
+                if (in1) {
+                    o1.x += w_i * xb[j].x; o1.y += w_i * xb[j].y;
+                    o1.z += w_i * xb[j].z; o1.w += w_i * xb[j].w;
+                }
+            }
+        }
+        float sq = 0.0f;
+        if (in0) sq += o0.x * o0.x + o0.y * o0.y + o0.z * o0.z + o0.w * o0.w;
+        if (in1) sq += o1.x * o1.x + o1.y * o1.y + o1.z * o1.z + o1.w * o1.w;
+        sq = mail_wsum(sq);
+        if (lane == 0) sh_red[warp][0] = sq;
+        __syncthreads();
+        if (warp == 0) {
+            float s_tot = (lane < NW) ? sh_red[lane][0] : 0.0f;
+            s_tot = mail_wsum(s_tot);
+            if (lane == 0) rs_rms = rsqrtf(s_tot / (float) C + rms_eps);
+        }
+        __syncthreads();
+        const float rs = rs_rms;
+        const float4* nw4 = (const float4*) nw;
+        float4* y32_4 = (float4*) out_xq;
+        if (in0) {
+            const float4 ww = nw4 ? __ldg(nw4 + d4_0) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+            const float4 yv = make_float4(o0.x * rs * ww.x, o0.y * rs * ww.y, o0.z * rs * ww.z, o0.w * rs * ww.w);
+            y32_4[d4_0] = yv;
+            sh_x4[d4_0] = yv;
+        }
+        if (in1) {
+            const float4 ww = nw4 ? __ldg(nw4 + d4_1) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+            const float4 yv = make_float4(o1.x * rs * ww.x, o1.y * rs * ww.y, o1.z * rs * ww.z, o1.w * rs * ww.w);
+            y32_4[d4_1] = yv;
+            sh_x4[d4_1] = yv;
+        }
+        __syncthreads();
+        const int nsub = C >> 5;
+        MailQx32* sh_m = (MailQx32*) sh_qx;
+        const float* sh_x = (const float*) sh_x4;
+        if (tid < nsub) sh_m[tid] = mail_pack_f32_32(sh_x + (size_t) tid * 32);
+        __syncthreads();
+        const int n4 = nsub * 3;
+        uint4* qx_dst4 = (uint4*) qx_dst;
+        uint4* slot_qx4 = (uint4*) slot_qx;
+        for (int i = tid; i < n4; i += 576) {
+            const uint4 v4 = sh_qx[i];
+            qx_dst4[i] = v4;
+            slot_qx4[i] = v4;
+        }
+        __threadfence_system();
+        __syncthreads();
+        if (tid == 0) {
+            const uint32_t g = __hip_atomic_load(const_cast<uint32_t*>(gen_d), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+            __hip_atomic_store(ready_gen_p, g, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        }
+        __syncthreads();
+    } else {
+        if (tid == 0) {
+            const uint32_t g = __hip_atomic_load(const_cast<uint32_t*>(gen_d), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+            while (__hip_atomic_load(ready_gen_p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) != g) {
+                __builtin_amdgcn_s_sleep(1);
+            }
+        }
+        __syncthreads();
+        if (lane == 0)
+            (void) __hip_atomic_load(ready_gen_p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+        const int C4 = C >> 2;
+        const float4* x4_g = (const float4*) out_xq;
+        if (tid < C4) sh_x4[tid] = x4_g[tid];
+        if (tid + 576 < C4) sh_x4[tid + 576] = x4_g[tid + 576];
+        __syncthreads();
+    }
+
+    const int n8 = C >> 3;
+    const int g = tid >> 7;
+    const int stid = tid & 127;
+    const int swarp = stid >> 5;
+    for (int base = blockIdx.x * 4; base < E; base += gridDim.x * 4) {
+        const int row = base + g;
+        if (tid < 512 && row < E) {
+            const uint4* w8 = (const uint4*) (W + (size_t) row * C);
+            float a = 0.0f;
+            for (int i = stid; i < n8; i += 128) {
+                const uint4 wv = __ldg(w8 + i);
+                const float4 xa = sh_x4[i * 2];
+                const float4 xb = sh_x4[i * 2 + 1];
+                const float2 f0 = mail_u32_to_f2(wv.x), f1 = mail_u32_to_f2(wv.y);
+                const float2 f2 = mail_u32_to_f2(wv.z), f3 = mail_u32_to_f2(wv.w);
+                a = fmaf(f0.x, xa.x, a); a = fmaf(f0.y, xa.y, a);
+                a = fmaf(f1.x, xa.z, a); a = fmaf(f1.y, xa.w, a);
+                a = fmaf(f2.x, xb.x, a); a = fmaf(f2.y, xb.y, a);
+                a = fmaf(f3.x, xb.z, a); a = fmaf(f3.y, xb.w, a);
+            }
+            a = mail_wsum(a);
+            if (lane == 0) ws[g][swarp] = a;
+        }
+        __syncthreads();
+        if (tid < 512 && stid == 0 && row < E) {
+            const float yv = (ws[g][0] + ws[g][1]) + (ws[g][2] + ws[g][3]);
+            __hip_atomic_store(logits + row, yv, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        const uint32_t prev = __hip_atomic_fetch_add(done_cnt, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        if (prev + 1u == (uint32_t) gridDim.x) {
+            *done_cnt = 0u;
+            sh_last = 1;
+        } else {
+            sh_last = 0;
+        }
+    }
+    __syncthreads();
+    if (!sh_last) return;
+
+    __shared__ float sh_wmax[16];
+    __shared__ int sh_widx[16];
+    __shared__ float sh_sig[kOffMaxK + 1];
+    __shared__ int sh_top[kOffMaxK];
+    const int e = tid;
+    const float lg = e < E ? __hip_atomic_load(logits + e, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT) : 0.0f;
+    const float sl = e < E ? 1.0f / (1.0f + expf(-lg)) : 0.0f;
+    float v = e < E ? sl + __ldg(bias + e) : -INFINITY;
+    for (int k = 0; k < K; ++k) {
+        if (tid < 512) {
+            float bv = v;
+            int bi = e;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                if (ov > bv || (ov == bv && oi < bi)) bv = ov, bi = oi;
+            }
+            if (lane == 0) sh_wmax[warp] = bv, sh_widx[warp] = bi;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            float gv = lane < 16 ? sh_wmax[lane] : -INFINITY;
+            int gi = lane < 16 ? sh_widx[lane] : (1 << 30);
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, gv, o);
+                const int oi = __shfl_xor_sync(0xffffffffu, gi, o);
+                if (ov > gv || (ov == gv && oi < gi)) gv = ov, gi = oi;
+            }
+            if (lane == 0) sh_top[k] = gi;
+        }
+        __syncthreads();
+        if (e == sh_top[k]) v = -INFINITY;
+    }
+    if (tid == 0) {
+        for (int i = 1; i < K; ++i) {
+            const int key = sh_top[i];
+            int j = i - 1;
+            while (j >= 0 && sh_top[j] > key) sh_top[j + 1] = sh_top[j], --j;
+            sh_top[j + 1] = key;
+        }
+    }
+    __syncthreads();
+    if (tid < K) {
+        const int ek = sh_top[tid];
+        const float lgk = __hip_atomic_load(logits + ek, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+        sh_sig[tid] = 1.0f / (1.0f + expf(-lgk));
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float sum = 0.0f;
+        for (int k = 0; k < K; ++k) sum += sh_sig[k];
+        sh_sig[K] = sum;
+    }
+    __syncthreads();
+    if (tid < K) {
+        const int ek = sh_top[tid];
+        const float wk = sh_sig[tid] / (sh_sig[K] + 1e-20f) * scale;
+        top[tid] = ek;
+        w[tid] = wk;
+        slot_aux[tid] = ek;
+        ((float*) (slot_aux + K))[tid] = wk;
+        blob[tid] = tab[ek];
+        tok[tid] = 0;
+        inv[tid] = tid;
+        sg[tid] = sg_t ? sg_t[ek] : 1.0f;
+        su[tid] = su_t ? su_t[ek] : 1.0f;
+        wt[tid] = wk * (sd_t ? sd_t[ek] : 1.0f);
+        if (heat) atomicAdd(heat + heat_off + ek, 1u);
+    }
+    hip_mail_signal_word(x_word, gen_d);
+}
+
+#endif
+
 __global__ void __launch_bounds__(128)
 hip_mail_combine_conv_sum_i32_kernel(const uint8_t* const* __restrict__ blob, const float* __restrict__ y,
                                      const int* __restrict__ inv, const float* __restrict__ wt,
@@ -2031,8 +3107,9 @@ hip_mail_combine_win_sum_i32_vec_kernel(const uint8_t* const* __restrict__ blob,
         a3 += hip_f32_to_i32(wj * v.w);
     }
     if (hp) {
-        const int4 p = sr4[c4];
-        a0 += p.x; a1 += p.y; a2 += p.z; a3 += p.w;
+        using v4i32 = int __attribute__((ext_vector_type(4)));
+        const v4i32 p = __builtin_nontemporal_load((const v4i32*) (sr4 + c4));
+        a0 += p[0]; a1 += p[1]; a2 += p[2]; a3 += p[3];
     }
     out4[c4] = make_float4((float) a0 * kHipFixInv, (float) a1 * kHipFixInv,
                            (float) a2 * kHipFixInv, (float) a3 * kHipFixInv);
@@ -2282,6 +3359,97 @@ add_i32_to_f32_scale_vec_kernel(float* __restrict__ dst_and_i32, const int32_t* 
                                              (float) (a.z + b.z) * kHipFixInv, (float) (a.w + b.w) * kHipFixInv);
 }
 
+static constexpr int32_t kHipI24Sentinel = -8388608;
+static constexpr uint32_t kHipI24MaxOvf = 510u;
+
+__device__ __forceinline__ uint32_t hip_i24_enc(int32_t v, uint32_t idx, uint32_t* ovf) {
+    if (v >= -8388607 && v <= 8388607) return (uint32_t) v & 0xFFFFFFu;
+    const uint32_t k = atomicAdd(ovf, 1u);
+    if (k < kHipI24MaxOvf) {
+        ovf[2u + 2u * k] = idx;
+        ovf[3u + 2u * k] = (uint32_t) v;
+    }
+    return 0x800000u;
+}
+
+__device__ __forceinline__ int32_t hip_i24_fix(int32_t v, uint32_t idx, const uint32_t* ovf) {
+    if (v != kHipI24Sentinel) return v;
+    const uint32_t cnt = min(ovf[0], kHipI24MaxOvf);
+    for (uint32_t k = 0; k < cnt; ++k) {
+        if (ovf[2u + 2u * k] == idx) return (int32_t) ovf[3u + 2u * k];
+    }
+    return v;
+}
+
+template <bool F16>
+__global__ void __launch_bounds__(256)
+moe_rows_combine_masked_i24_vec_kernel(const void* __restrict__ y_in, const int* __restrict__ inv,
+                                       const float* __restrict__ wtr, int T, int K, int C, uint8_t* __restrict__ out) {
+    const int t = blockIdx.x;
+    int r[16];
+    const int kk = K < 16 ? K : 16;
+    int nr = 0;
+    for (int k = 0; k < kk; ++k) {
+        const int v = inv[(size_t) t * K + k];
+        if (v >= 0) r[nr++] = v;
+    }
+    uint32_t* dst3 = (uint32_t*) (out + (size_t) t * C * 3);
+    uint32_t* ovf = (uint32_t*) (out + (size_t) T * C * 3);
+    const uint32_t row_base = (uint32_t) ((size_t) t * C);
+    for (int c4 = threadIdx.x; c4 < (C >> 2); c4 += blockDim.x) {
+        int4 a = make_int4(0, 0, 0, 0);
+        for (int k = 0; k < nr; ++k) {
+            const float w = wtr[r[k]];
+            if constexpr (F16) {
+                const uint2 h4 = ((const uint2*) ((const uint16_t*) y_in + (size_t) r[k] * C))[c4];
+                a.x += hip_f32_to_i32(w * __half2float(__ushort_as_half((uint16_t) (h4.x & 0xffffu))));
+                a.y += hip_f32_to_i32(w * __half2float(__ushort_as_half((uint16_t) (h4.x >> 16))));
+                a.z += hip_f32_to_i32(w * __half2float(__ushort_as_half((uint16_t) (h4.y & 0xffffu))));
+                a.w += hip_f32_to_i32(w * __half2float(__ushort_as_half((uint16_t) (h4.y >> 16))));
+            } else {
+                const float4 v = ((const float4*) ((const float*) y_in + (size_t) r[k] * C))[c4];
+                a.x += hip_f32_to_i32(w * v.x);
+                a.y += hip_f32_to_i32(w * v.y);
+                a.z += hip_f32_to_i32(w * v.z);
+                a.w += hip_f32_to_i32(w * v.w);
+            }
+        }
+        const uint32_t idx0 = row_base + (uint32_t) (c4 << 2);
+        const uint32_t p0 = hip_i24_enc(a.x, idx0 + 0u, ovf);
+        const uint32_t p1 = hip_i24_enc(a.y, idx0 + 1u, ovf);
+        const uint32_t p2 = hip_i24_enc(a.z, idx0 + 2u, ovf);
+        const uint32_t p3 = hip_i24_enc(a.w, idx0 + 3u, ovf);
+        dst3[3 * c4 + 0] = p0 | (p1 << 24);
+        dst3[3 * c4 + 1] = (p1 >> 8) | (p2 << 16);
+        dst3[3 * c4 + 2] = (p2 >> 16) | (p3 << 8);
+    }
+}
+
+__global__ void __launch_bounds__(256)
+add_i24_to_f32_scale_vec_kernel(float* __restrict__ dst_and_i32, const uint8_t* __restrict__ peer_i24, size_t n4) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    const uint32_t* src3 = (const uint32_t*) peer_i24;
+    const uint32_t u0 = src3[3 * i + 0];
+    const uint32_t u1 = src3[3 * i + 1];
+    const uint32_t u2 = src3[3 * i + 2];
+    int32_t b0 = ((int32_t) (u0 << 8)) >> 8;
+    int32_t b1 = ((int32_t) (((u0 >> 24) | (u1 << 8)) << 8)) >> 8;
+    int32_t b2 = ((int32_t) (((u1 >> 16) | (u2 << 16)) << 8)) >> 8;
+    int32_t b3 = ((int32_t) u2) >> 8;
+    if (b0 == kHipI24Sentinel || b1 == kHipI24Sentinel || b2 == kHipI24Sentinel || b3 == kHipI24Sentinel) {
+        const uint32_t* ovf = (const uint32_t*) (peer_i24 + n4 * 12);
+        const uint32_t idx0 = (uint32_t) (i << 2);
+        b0 = hip_i24_fix(b0, idx0 + 0u, ovf);
+        b1 = hip_i24_fix(b1, idx0 + 1u, ovf);
+        b2 = hip_i24_fix(b2, idx0 + 2u, ovf);
+        b3 = hip_i24_fix(b3, idx0 + 3u, ovf);
+    }
+    const int4 a = ((const int4*) dst_and_i32)[i];
+    ((float4*) dst_and_i32)[i] = make_float4((float) (a.x + b0) * kHipFixInv, (float) (a.y + b1) * kHipFixInv,
+                                             (float) (a.z + b2) * kHipFixInv, (float) (a.w + b3) * kHipFixInv);
+}
+
 __device__ __forceinline__ void copy_f32_to_q8_grid(float* __restrict__ src, uint8_t* __restrict__ dst_q8, int n,
                                                     bool round_src) {
     const int n_blk = n >> 5;
@@ -2334,6 +3502,7 @@ hip_mail_send_q8_kernel(float* __restrict__ x, const float* __restrict__ aux, in
     copy_f32_blk(aux, slot_aux, n_aux);
     hip_mail_signal_word(x_word, gen_d);
 }
+
 
 __global__ void __launch_bounds__(256)
 hip_mail_recv_q8_copy_kernel(const uint8_t* __restrict__ slot_xq8, const float* __restrict__ slot_aux, int n_x,
@@ -2670,6 +3839,25 @@ void hip_mail_combine_conv_sum_i32(const uint8_t* const* blob, const float* y, c
         blob, y, inv, wt, slot_rows, K, C, hist, w, res, out);
 }
 
+void hip_mail_wait_combine_res_rms_i32(const uint8_t* const* blob, const float* y, const int* inv, const float* wt,
+                                       const int32_t* slot_rows, const uint32_t* y_word, const uint32_t* gen_d,
+                                       uint32_t* err_d, int K, int C, float* hist, const float* w, const float* res,
+                                       float* out, const ResStates& st, int n_prev, const float* q, int nq,
+                                       float res_eps, float rms_eps, const RmsOuts& outs, cudaStream_t s,
+                                       float* save_blk) {
+#if !defined(MAYA_HIP_WAVE64)
+    MAYA_LAUNCH(1, 576, s, hip_mail_wait_combine_res_rms_i32_kernel)(
+        blob, y, inv, wt, slot_rows, y_word, gen_d, err_d, K, C, hist, w, res, out, st, n_prev, q, nq, res_eps,
+        rms_eps, outs, save_blk);
+#else
+    hip_mail_combine_conv_sum_i32(blob, y, inv, wt, slot_rows, y_word, gen_d, err_d, K, C, hist, w, res, out, s);
+    if (save_blk) cudaMemcpyAsync(save_blk, out, (size_t) C * 4, cudaMemcpyDeviceToDevice, s);
+    ResStates st2 = st;
+    st2.st[n_prev] = out;
+    attn_res_rms_f16(st2, n_prev + 1, q, nq, 1, C, res_eps, rms_eps, outs, s);
+#endif
+}
+
 void hip_mail_pub_win_sum_i32(const uint8_t* const* blob, const int* n_g, const int* row_g, int GM, const int* inv,
                               const float* wt, const float* y, int T, int K, int C, int32_t* slot_rows,
                               uint32_t* y_word, const uint32_t* gen_d, cudaStream_t s) {
@@ -2759,6 +3947,26 @@ void add_i32_to_f32_scale(float* dst_and_i32, const int32_t* peer_i32, size_t n,
     MAYA_LAUNCH((unsigned) ((n + 255) / 256), 256, s, add_i32_to_f32_scale_kernel)(dst_and_i32, peer_i32, n);
 }
 
+void moe_rows_combine_masked_f16_i24(const uint16_t* y16, const int* inv, const float* wtr, int T, int K, int C,
+                                     uint8_t* out_i24, cudaStream_t s) {
+    if (T <= 0) return;
+    (void) cudaMemsetAsync(out_i24 + (size_t) T * C * 3, 0, 4, s);
+    MAYA_LAUNCH((unsigned) T, 256, s, moe_rows_combine_masked_i24_vec_kernel<true>)(y16, inv, wtr, T, K, C, out_i24);
+}
+
+void moe_rows_combine_masked_i24(const float* y, const int* inv, const float* wtr, int T, int K, int C,
+                                 uint8_t* out_i24, cudaStream_t s) {
+    if (T <= 0) return;
+    (void) cudaMemsetAsync(out_i24 + (size_t) T * C * 3, 0, 4, s);
+    MAYA_LAUNCH((unsigned) T, 256, s, moe_rows_combine_masked_i24_vec_kernel<false>)(y, inv, wtr, T, K, C, out_i24);
+}
+
+void add_i24_to_f32_scale(float* dst_and_i32, const uint8_t* peer_i24, size_t n, cudaStream_t s) {
+    if (n == 0) return;
+    const size_t n4 = n >> 2;
+    MAYA_LAUNCH((unsigned) ((n4 + 255) / 256), 256, s, add_i24_to_f32_scale_vec_kernel)(dst_and_i32, peer_i24, n4);
+}
+
 void hip_mail_send_q8(float* x, const float* aux, int n_x, int n_aux, uint8_t* slot_xq8, float* slot_aux,
                       uint32_t* x_word, const uint32_t* gen_d, bool round_x, cudaStream_t s) {
     if (n_x > 4608) {
@@ -2816,6 +4024,106 @@ void hip_mail_combine_win_sum_q8(const uint8_t* const* blob, const int* n_g, con
 
 void hip_mail_stamp(uint64_t* dst, cudaStream_t s) {
     MAYA_LAUNCH(1, 32, s, hip_mail_stamp_kernel)(dst);
+}
+
+#if !defined(MAYA_HIP_WAVE64)
+static uint32_t* g_hip_rs_cnt[16] = {};
+static uint32_t* g_hip_rs_sync[16] = {};
+static int g_hip_rs_wgp[16] = {};
+static int g_hip_rs_maxb[16] = {};
+static uint32_t* hip_rs_cnt_for(int vis) {
+    int dev = 0;
+    (void) cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 16) dev = 0;
+    if (!g_hip_rs_cnt[dev]) {
+        if (cudaMalloc(&g_hip_rs_cnt[dev], 128 * sizeof(uint32_t)) == cudaSuccess)
+            (void) cudaMemset(g_hip_rs_cnt[dev], 0, 128 * sizeof(uint32_t));
+    }
+    if (!g_hip_rs_sync[dev]) {
+        if (cudaMalloc(&g_hip_rs_sync[dev], 128 * 2 * sizeof(uint32_t)) == cudaSuccess)
+            (void) cudaMemset(g_hip_rs_sync[dev], 0, 128 * 2 * sizeof(uint32_t));
+    }
+    if (!g_hip_rs_wgp[dev]) {
+        cudaDeviceProp dp{};
+        if (cudaGetDeviceProperties(&dp, dev) == cudaSuccess) g_hip_rs_wgp[dev] = std::max(1, dp.multiProcessorCount);
+    }
+    return g_hip_rs_cnt[dev] + (vis & 127);
+}
+#endif
+
+void hip_mail_fuse_init() {
+#if !defined(MAYA_HIP_WAVE64)
+    (void) hip_rs_cnt_for(0);
+#endif
+}
+
+bool hip_attn_res_rms_router_send_q(const ResStates& st, int n, const float* q, float res_eps, float rms_eps,
+                                    const float* nw, const uint16_t* router16, float* out_xq, void* qx_dst,
+                                    void* slot_qx, float* logits, const float* bias, int C, int E, int K, float scale,
+                                    const uint8_t* const* tab, const float* sg_t, const float* su_t, const float* sd_t,
+                                    int* top, float* w, const uint8_t** blob, int* tok, int* inv, float* sg, float* su,
+                                    float* wt, uint32_t* heat, int heat_off, void* slot_aux, uint32_t* x_word,
+                                    const uint32_t* gen_d, int vis, cudaStream_t s) {
+#if !defined(MAYA_HIP_WAVE64)
+    if (vis < 0 || vis >= 128 || E <= 0 || E > 512) return false;
+    int dev = 0;
+    (void) cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 16) return false;
+    (void) hip_rs_cnt_for(vis);
+    if (!g_hip_rs_sync[dev] || g_hip_rs_wgp[dev] <= 0) return false;
+    int mb = g_hip_rs_maxb[dev];
+    if (mb == 0) {
+        int tmp = 0;
+        if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&tmp, hip_attn_res_rms_router_send_q_kernel, 576, 0) !=
+            hipSuccess)
+            tmp = -1;
+        g_hip_rs_maxb[dev] = tmp > 0 ? tmp : -1;
+        mb = g_hip_rs_maxb[dev];
+    }
+    if (mb < 1) return false;
+    const unsigned nblk = (unsigned) std::min(g_hip_rs_wgp[dev], (E + 3) / 4);
+    MAYA_LAUNCH(nblk, 576, s, hip_attn_res_rms_router_send_q_kernel)(
+        st, n, q, res_eps, rms_eps, nw, router16, out_xq, (MailQx32*) qx_dst, (MailQx32*) slot_qx, logits, bias, C, E,
+        K, scale, tab, sg_t, su_t, sd_t, top, w, blob, tok, inv, sg, su, wt, heat, heat_off, (int*) slot_aux, x_word,
+        gen_d, g_hip_rs_sync[dev] + vis * 2);
+    return true;
+#else
+    (void) st; (void) n; (void) q; (void) res_eps; (void) rms_eps; (void) nw; (void) router16; (void) out_xq;
+    (void) qx_dst; (void) slot_qx; (void) logits; (void) bias; (void) C; (void) E; (void) K; (void) scale;
+    (void) tab; (void) sg_t; (void) su_t; (void) sd_t; (void) top; (void) w; (void) blob; (void) tok; (void) inv;
+    (void) sg; (void) su; (void) wt; (void) heat; (void) heat_off; (void) slot_aux; (void) x_word; (void) gen_d;
+    (void) vis; (void) s;
+    return false;
+#endif
+}
+
+void hip_attn_res_rms_mailq(const ResStates& st, int n, const float* q, float res_eps, float rms_eps, const float* nw,
+                            int C, float* out_xq, void* qx_dst, void* slot_qx, cudaStream_t s) {
+#if !defined(MAYA_HIP_WAVE64)
+    MAYA_LAUNCH(1, 576, s, hip_attn_res_rms_mailq_kernel)(
+        st, n, q, res_eps, rms_eps, nw, C, out_xq, (MailQx32*) qx_dst, (MailQx32*) slot_qx);
+#else
+    (void) st; (void) n; (void) q; (void) res_eps; (void) rms_eps; (void) nw;
+    (void) C; (void) out_xq; (void) qx_dst; (void) slot_qx; (void) s;
+#endif
+}
+
+void hip_router_send_route_q(const uint16_t* router16, const float* x, float* logits, const float* bias, int C, int E,
+                             int K, float scale, const uint8_t* const* tab, const float* sg_t, const float* su_t,
+                             const float* sd_t, int* top, float* w, const uint8_t** blob, int* tok, int* inv, float* sg,
+                             float* su, float* wt, uint32_t* heat, int heat_off, void* slot_aux, uint32_t* x_word,
+                             const uint32_t* gen_d, int vis, cudaStream_t s) {
+#if !defined(MAYA_HIP_WAVE64)
+    uint32_t* cnt = hip_rs_cnt_for(vis);
+    MAYA_LAUNCH((unsigned) ((E + 3) / 4), 512, s, hip_router_send_route_q_kernel)(
+        router16, x, logits, bias, C, E, K, scale, tab, sg_t, su_t, sd_t, top, w, blob, tok, inv, sg, su, wt, heat,
+        heat_off, (int*) slot_aux, x_word, gen_d, cnt);
+#else
+    (void) router16; (void) x; (void) logits; (void) bias; (void) C; (void) E; (void) K; (void) scale;
+    (void) tab; (void) sg_t; (void) su_t; (void) sd_t; (void) top; (void) w; (void) blob; (void) tok;
+    (void) inv; (void) sg; (void) su; (void) wt; (void) heat; (void) heat_off; (void) slot_aux;
+    (void) x_word; (void) gen_d; (void) vis; (void) s;
+#endif
 }
 #endif
 

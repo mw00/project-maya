@@ -800,7 +800,7 @@ __device__ __forceinline__ void rq_fast_gu_pass(const uint8_t* wg, const uint8_t
     }
 }
 
-template <int TYG, int TYU>
+template <int TYG, int TYU, bool SHARED_Q = false>
 __global__ void __launch_bounds__(128)
 rq_fast_gu_kernel(const uint8_t* const* __restrict__ blob, const int* __restrict__ n_g, const int* __restrict__ tok_g,
                   const int* __restrict__ row_g, const int* __restrict__ orow, int G, size_t eb0,
@@ -848,7 +848,7 @@ rq_fast_gu_kernel(const uint8_t* const* __restrict__ blob, const int* __restrict
         auto member = [&](int m) {
             RqFastGu g;
             const int slot = n_g ? row_g[grp * kGroupMax + m] : grp;
-            g.qidx = n_g ? tok_g[grp * kGroupMax + m] : grp;
+            g.qidx = SHARED_Q ? 0 : (n_g ? tok_g[grp * kGroupMax + m] : grp);
             g.sg = sg ? sg[slot] : 1.0f, g.su = su ? su[slot] : 1.0f;
             g.h = h + (size_t) (n_g ? slot : (orow ? orow[grp] : grp)) * h_ld;
             return g;
@@ -1023,10 +1023,653 @@ rq_fast_down_kernel(const uint8_t* const* __restrict__ blob, const int* __restri
     }
 }
 
+__device__ __forceinline__ int32_t rq_f32_to_i32(float v) {
+    return __float2int_rn(fmaxf(-2.0e9f, fminf(2.0e9f, v * 16384.0f)));
+}
+
+template <int TYG, int TYU, bool Q_LDS>
+__global__ void __launch_bounds__(512)
+rq_fast_gu_q_t1_kernel(const uint8_t* const* __restrict__ blob, int G, size_t eb0, const RqQx32* __restrict__ Qx,
+                       const uint2* __restrict__ i8lut1, const uint2* __restrict__ i8lut2, int C, int F, size_t rbg,
+                       size_t rbu, const float* __restrict__ sg, const float* __restrict__ su, float gcap, float ucap,
+                       RqQx32* __restrict__ Qh) {
+    __shared__ int act[64];
+    __shared__ int n_act;
+    const int tid = threadIdx.x;
+    if (tid == 0) {
+        int na = 0;
+        for (int g = 0; g < G; ++g)
+            if ((uintptr_t) blob[g] > 1u) act[na++] = g;
+        n_act = na;
+    }
+    __syncthreads();
+    const int na = n_act;
+    if (na == 0) return;
+
+    constexpr bool has1 = (TYG == kIQ1_S || TYU == kIQ1_S);
+    constexpr bool has2 = (TYG == kIQ2_XXS || TYU == kIQ2_XXS);
+    __shared__ uint2 Gs1[has1 ? 2048 : 1];
+    __shared__ uint2 Gs2[has2 ? 256 : 1];
+    __shared__ RqQx32 Qs[Q_LDS ? 144 : 1];
+    __shared__ uint16_t sm_h[32];
+    if constexpr (has1)
+        for (int i = tid; i < 2048; i += 512) Gs1[i] = __ldg(i8lut1 + i);
+    if constexpr (has2)
+        for (int i = tid; i < 256; i += 512) Gs2[i] = __ldg(i8lut2 + i);
+    if constexpr (Q_LDS) {
+        const int nsub_q = C >> 5;
+        const uint4* src = (const uint4*) Qx;
+        uint4* dst = (uint4*) Qs;
+        for (int i = tid; i < nsub_q * 3; i += 512) dst[i] = src[i];
+    }
+    __syncthreads();
+
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int nsub = C >> 5;
+    const int full = nsub & ~31;
+    const int tail = nsub & 31;
+    const int fsub = F >> 5;
+    const int tot = na * fsub;
+    for (int bt = blockIdx.x; bt < tot; bt += gridDim.x) {
+        const int ai = bt / fsub;
+        const int sb_f = bt - ai * fsub;
+        const int grp = act[ai];
+        const int r0 = sb_f * 32 + warp * 2;
+        const uint8_t* wg = blob[grp];
+        const uint8_t* wu = wg + eb0;
+        float acc[2][2][1] = {};
+        for (int sb0 = 0; sb0 < full; sb0 += 32) {
+            const int sb = sb0 + lane;
+            RqQx32 qx[1];
+            if constexpr (Q_LDS) qx[0] = Qs[sb];
+            else qx[0] = Qx[sb];
+            const RqRaw rg0 = rq_load<TYG>(wg + (size_t) r0 * rbg, sb);
+            const RqRaw ru0 = rq_load<TYU>(wu + (size_t) r0 * rbu, sb);
+            const RqRaw rg1 = rq_load<TYG>(wg + (size_t) (r0 + 1) * rbg, sb);
+            const RqRaw ru1 = rq_load<TYU>(wu + (size_t) (r0 + 1) * rbu, sb);
+            rq_fast_sub<TYG, 1>(rg0, Gs1, Gs2, qx, acc[0][0]);
+            rq_fast_sub<TYU, 1>(ru0, Gs1, Gs2, qx, acc[1][0]);
+            rq_fast_sub<TYG, 1>(rg1, Gs1, Gs2, qx, acc[0][1]);
+            rq_fast_sub<TYU, 1>(ru1, Gs1, Gs2, qx, acc[1][1]);
+        }
+        if (tail > 0 && tail <= 16) {
+            const int j_t = lane >> 4;
+            const int lk = lane & 15;
+            const int sb = full + lk;
+            const float g1 = __shfl_xor_sync(0xffffffffu, acc[0][1][0], 16);
+            const float u1 = __shfl_xor_sync(0xffffffffu, acc[1][1][0], 16);
+            float tg[1] = {(j_t == 0) ? acc[0][0][0] : g1};
+            float tu[1] = {(j_t == 0) ? acc[1][0][0] : u1};
+            if (lk < tail) {
+                RqQx32 qx[1];
+                if constexpr (Q_LDS) qx[0] = Qs[sb];
+                else qx[0] = Qx[sb];
+                const int r = r0 + j_t;
+                rq_fast_sub<TYG, 1>(rq_load<TYG>(wg + (size_t) r * rbg, sb), Gs1, Gs2, qx, tg);
+                rq_fast_sub<TYU, 1>(rq_load<TYU>(wu + (size_t) r * rbu, sb), Gs1, Gs2, qx, tu);
+            }
+            const float g1o = __shfl_xor_sync(0xffffffffu, tg[0], 16);
+            const float u1o = __shfl_xor_sync(0xffffffffu, tu[0], 16);
+            if (lane < tail) {
+                acc[0][0][0] = tg[0];
+                acc[0][1][0] = g1o;
+                acc[1][0][0] = tu[0];
+                acc[1][1][0] = u1o;
+            }
+        } else if (tail > 0) {
+            const int sb = full + lane;
+            if (sb < nsub) {
+                RqQx32 qx[1];
+                if constexpr (Q_LDS) qx[0] = Qs[sb];
+                else qx[0] = Qx[sb];
+                rq_fast_sub<TYG, 1>(rq_load<TYG>(wg + (size_t) r0 * rbg, sb), Gs1, Gs2, qx, acc[0][0]);
+                rq_fast_sub<TYU, 1>(rq_load<TYU>(wu + (size_t) r0 * rbu, sb), Gs1, Gs2, qx, acc[1][0]);
+                rq_fast_sub<TYG, 1>(rq_load<TYG>(wg + (size_t) (r0 + 1) * rbg, sb), Gs1, Gs2, qx, acc[0][1]);
+                rq_fast_sub<TYU, 1>(rq_load<TYU>(wu + (size_t) (r0 + 1) * rbu, sb), Gs1, Gs2, qx, acc[1][1]);
+            }
+        }
+        const float vg0 = rq_wsum(acc[0][0][0]), vu0 = rq_wsum(acc[1][0][0]);
+        const float vg1 = rq_wsum(acc[0][1][0]), vu1 = rq_wsum(acc[1][1][0]);
+        if (lane < 2) {
+            const float vg = lane == 0 ? vg0 : vg1;
+            const float vu = lane == 0 ? vu0 : vu1;
+            const float sgl = sg ? sg[grp] : 1.0f;
+            const float sul = su ? su[grp] : 1.0f;
+            const float g = vg * sgl, u = vu * sul;
+            sm_h[warp * 2 + lane] = f2h(gcap * tanhf(g / gcap) * (1.0f / (1.0f + expf(-g))) * ucap * tanhf(u / ucap));
+        }
+        __syncthreads();
+        if (tid == 0) Qh[(size_t) grp * fsub + sb_f] = rq_pack_f16_32(sm_h);
+        __syncthreads();
+    }
+}
+
+template <int TY>
+__global__ void __launch_bounds__(512)
+rq_fast_down_t1_kernel(const uint8_t* const* __restrict__ blob, int G, size_t off_down, const RqQx32* __restrict__ Qh,
+                       const uint2* __restrict__ i8lut1, const uint2* __restrict__ i8lut2, int C, int F, size_t rb,
+                       float* __restrict__ y) {
+    __shared__ int act[64];
+    __shared__ int n_act;
+    const int tid = threadIdx.x;
+    if (tid == 0) {
+        int na = 0;
+        for (int g = 0; g < G; ++g)
+            if ((uintptr_t) blob[g] > 1u) act[na++] = g;
+        n_act = na;
+    }
+    __syncthreads();
+    const int na = n_act;
+    if (na == 0) return;
+
+    constexpr bool has1 = (TY == kIQ1_S);
+    __shared__ uint2 Gs1[has1 ? 2048 : 1];
+    __shared__ uint2 Gs2[!has1 ? 256 : 1];
+    if constexpr (has1)
+        for (int i = tid; i < 2048; i += 512) Gs1[i] = __ldg(i8lut1 + i);
+    else
+        for (int i = tid; i < 256; i += 512) Gs2[i] = __ldg(i8lut2 + i);
+    __syncthreads();
+
+    constexpr int R = 4;
+    const int warp = tid >> 5;
+    const int tiles_per_exp = (C + R - 1) / R;
+    const int total_tiles = na * tiles_per_exp;
+    const int w_stride = gridDim.x * 16;
+    for (int t = blockIdx.x * 16 + warp; t < total_tiles; t += w_stride) {
+        const int ai = t / tiles_per_exp;
+        const int grp = act[ai];
+        const uint8_t* w = blob[grp] + off_down;
+        const int r0 = (t - ai * tiles_per_exp) * R;
+        const RqFastDn mem[1] = {{grp, y + (size_t) grp * C}};
+        rq_fast_down_pass<TY, 1>(w, rb, r0, C, F, Qh, Gs1, Gs2, mem, 1);
+    }
+}
+
+template <int TY>
+__global__ void __launch_bounds__(512)
+rq_fast_down_pub_i32_t1_kernel(const uint8_t* const* __restrict__ blob, const float* __restrict__ wt, int G,
+                               size_t off_down, const RqQx32* __restrict__ Qh, const uint2* __restrict__ i8lut1,
+                               const uint2* __restrict__ i8lut2, int C, int F, size_t rb,
+                               int32_t* __restrict__ slot_rows, uint32_t* __restrict__ done_cnt,
+                               uint32_t* __restrict__ y_word, const uint32_t* __restrict__ gen_d) {
+    __shared__ int act[64];
+    __shared__ float act_wt[64];
+    __shared__ int n_act;
+    const int tid = threadIdx.x;
+    if (tid == 0) {
+        int na = 0;
+        for (int g = 0; g < G; ++g)
+            if ((uintptr_t) blob[g] > 1u) {
+                act[na] = g;
+                act_wt[na] = wt[g];
+                ++na;
+            }
+        n_act = na;
+    }
+    __syncthreads();
+    const int na = n_act;
+    if (na > 0) {
+        constexpr bool has1 = (TY == kIQ1_S);
+        __shared__ uint2 Gs1[has1 ? 2048 : 1];
+        __shared__ uint2 Gs2[!has1 ? 256 : 1];
+        if constexpr (has1)
+            for (int i = tid; i < 2048; i += 512) Gs1[i] = __ldg(i8lut1 + i);
+        else
+            for (int i = tid; i < 256; i += 512) Gs2[i] = __ldg(i8lut2 + i);
+        __syncthreads();
+
+        constexpr int R = 4;
+        const int warp = tid >> 5;
+        const int lane = tid & 31;
+        const int nsub = F >> 5;
+        const int full = nsub & ~31;
+        const int tail = nsub & 31;
+        const int ntiles = (C + R - 1) / R;
+        const int stride = gridDim.x * 16;
+        for (int t = blockIdx.x * 16 + warp; t < ntiles; t += stride) {
+            const int r0 = t * R;
+            int32_t acc_i[R] = {};
+            for (int ai = 0; ai < na; ++ai) {
+                const int grp = act[ai];
+                const float wj = act_wt[ai];
+                const uint8_t* w = blob[grp] + off_down;
+                const RqQx32* Qa = Qh + (size_t) grp * nsub;
+                float acc[R][1] = {};
+                for (int sb0 = 0; sb0 < full; sb0 += 32) {
+                    const int sb = sb0 + lane;
+                    const RqQx32 qx[1] = {Qa[sb]};
+                    RqRaw raw[R];
+#pragma unroll
+                    for (int j = 0; j < R; ++j) raw[j] = rq_load<TY>(w + (size_t) min(r0 + j, C - 1) * rb, sb);
+#pragma unroll
+                    for (int j = 0; j < R; ++j) rq_fast_sub<TY, 1>(raw[j], Gs1, Gs2, qx, acc[j]);
+                }
+                if (tail > 0 && tail <= 8) {
+                    const int j_t = lane >> 3;
+                    const int lk = lane & 7;
+                    const int sb = full + lk;
+                    const float a0 = __shfl_sync(0xffffffffu, acc[0][0], lk);
+                    const float a1 = __shfl_sync(0xffffffffu, acc[1][0], lk);
+                    const float a2 = __shfl_sync(0xffffffffu, acc[2][0], lk);
+                    const float a3 = __shfl_sync(0xffffffffu, acc[3][0], lk);
+                    float td[1] = {(j_t == 0) ? a0 : (j_t == 1) ? a1 : (j_t == 2) ? a2 : a3};
+                    if (lk < tail) {
+                        const RqQx32 qx[1] = {Qa[sb]};
+                        rq_fast_sub<TY, 1>(rq_load<TY>(w + (size_t) min(r0 + j_t, C - 1) * rb, sb), Gs1, Gs2, qx, td);
+                    }
+#pragma unroll
+                    for (int j = 0; j < R; ++j) {
+                        const float v = __shfl_sync(0xffffffffu, td[0], (j << 3) | lk);
+                        if (lane < tail) acc[j][0] = v;
+                    }
+                } else if (tail > 0) {
+                    const int sb = full + lane;
+                    if (sb < nsub) {
+                        const RqQx32 qx[1] = {Qa[sb]};
+                        RqRaw raw[R];
+#pragma unroll
+                        for (int j = 0; j < R; ++j) raw[j] = rq_load<TY>(w + (size_t) min(r0 + j, C - 1) * rb, sb);
+#pragma unroll
+                        for (int j = 0; j < R; ++j) rq_fast_sub<TY, 1>(raw[j], Gs1, Gs2, qx, acc[j]);
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < R; ++j) {
+                    const float v = rq_wsum(acc[j][0]);
+                    if (lane == 0) acc_i[j] += rq_f32_to_i32(wj * v);
+                }
+            }
+            if (lane == 0) {
+                if (r0 + 3 < C && (((uintptr_t) (slot_rows + r0) & 15u) == 0))
+                    *(int4*) (slot_rows + r0) = make_int4(acc_i[0], acc_i[1], acc_i[2], acc_i[3]);
+                else {
+#pragma unroll
+                    for (int j = 0; j < R; ++j)
+                        if (r0 + j < C) slot_rows[r0 + j] = acc_i[j];
+                }
+            }
+        }
+    }
+    if ((tid & 31) == 0) __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        const uint32_t prev = atomicAdd(done_cnt, 1u);
+        if (prev + 1u == (uint32_t) gridDim.x) {
+            *done_cnt = 0u;
+            const uint32_t g = __hip_atomic_load(const_cast<uint32_t*>(gen_d), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+            __hip_atomic_store(y_word, g, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+    }
+}
+
+struct alignas(16) RqHaloAct {
+    int n_act;
+    int pad[3];
+    const uint8_t* blob[64];
+    float sg[64];
+    float su[64];
+    float wt[64];
+};
+
+static constexpr uint64_t kRqMailTimeoutTicks = 1500000000ULL;
+
+template <int TYG, int TYU, int TYD>
+__global__ void __launch_bounds__(512)
+rq_fast_halo_layer_i32_t1_kernel(const RqQx32* __restrict__ slot_qx, const int* __restrict__ slot_aux,
+                                 const uint32_t* x_word, const uint32_t* gen_d, uint32_t* err_d, int K,
+                                 const uint8_t* const* __restrict__ tab, const float* __restrict__ sg_t,
+                                 const float* __restrict__ su_t, const float* __restrict__ sd_t, size_t eb0,
+                                 size_t off_down, int C, int F, size_t rbg, size_t rbu, size_t rbd, float gcap,
+                                 float ucap, const uint2* __restrict__ i8lut1, const uint2* __restrict__ i8lut2,
+                                 RqQx32* __restrict__ Qx_dev, RqQx32* __restrict__ Qh_dev,
+                                 RqHaloAct* __restrict__ halo_act, uint32_t* __restrict__ sync4,
+                                 int32_t* __restrict__ slot_rows, uint32_t* y_word) {
+    constexpr bool has1 = (TYG == kIQ1_S || TYU == kIQ1_S || TYD == kIQ1_S);
+    constexpr bool has2 = (TYG == kIQ2_XXS || TYU == kIQ2_XXS || TYD == kIQ2_XXS);
+    __shared__ uint2 Gs1[has1 ? 2048 : 1];
+    __shared__ uint2 Gs2[has2 ? 256 : 1];
+    __shared__ union {
+        RqQx32 qx[144];
+        RqQx32 qh[160];
+    } Qsm;
+    __shared__ const uint8_t* sh_blob[32];
+    __shared__ float sh_sg[32];
+    __shared__ float sh_su[32];
+    __shared__ float sh_wt[32];
+    __shared__ int sh_na;
+    __shared__ uint32_t sh_gen;
+    __shared__ int sh_go;
+
+    const int tid = threadIdx.x;
+    // Pre-load LUTs into LDS while XTX is still running attention (100% hidden latency!)
+    if constexpr (has1)
+        for (int i = tid; i < 2048; i += 512) Gs1[i] = __ldg(i8lut1 + i);
+    if constexpr (has2)
+        for (int i = tid; i < 256; i += 512) Gs2[i] = __ldg(i8lut2 + i);
+
+    uint32_t* ready_gen_p = sync4 + 0;
+    uint32_t* bar_gu_p = sync4 + 1;
+    uint32_t* gu_done_gen_p = sync4 + 2;
+    uint32_t* bar_dn_p = sync4 + 3;
+    const int nsub_c = C >> 5;
+    const int n4_q = nsub_c * 3;
+
+    if (blockIdx.x == 0) {
+        if (tid == 0) {
+            const uint32_t g = __hip_atomic_load(const_cast<uint32_t*>(gen_d), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+            const uint64_t t0 = wall_clock64();
+            int ok = 1;
+            while (__hip_atomic_load(const_cast<uint32_t*>(x_word), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM) != g) {
+                if (wall_clock64() - t0 > kRqMailTimeoutTicks) {
+                    __hip_atomic_store(err_d, g, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                    ok = 0;
+                    break;
+                }
+                __builtin_amdgcn_s_sleep(2);
+            }
+            sh_gen = g;
+            sh_go = ok;
+            if (ok) {
+                const uint32_t* aux_u = (const uint32_t*) slot_aux;
+                int na = 0;
+                for (int k = 0; k < K; ++k) {
+                    const int ek = (int) __hip_atomic_load(const_cast<uint32_t*>(aux_u + k), __ATOMIC_RELAXED,
+                                                           __HIP_MEMORY_SCOPE_SYSTEM);
+                    const uint8_t* bp = tab[ek];
+                    if ((uintptr_t) bp > 1u) {
+                        const uint32_t wbits = __hip_atomic_load(const_cast<uint32_t*>(aux_u + K + k), __ATOMIC_RELAXED,
+                                                                 __HIP_MEMORY_SCOPE_SYSTEM);
+                        const float wk = __uint_as_float(wbits);
+                        const float sgl = sg_t ? sg_t[ek] : 1.0f;
+                        const float sul = su_t ? su_t[ek] : 1.0f;
+                        const float wtl = wk * (sd_t ? sd_t[ek] : 1.0f);
+                        sh_blob[na] = bp;
+                        sh_sg[na] = sgl;
+                        sh_su[na] = sul;
+                        sh_wt[na] = wtl;
+                        halo_act->blob[na] = bp;
+                        halo_act->sg[na] = sgl;
+                        halo_act->su[na] = sul;
+                        halo_act->wt[na] = wtl;
+                        ++na;
+                    }
+                }
+                sh_na = na;
+                halo_act->n_act = na;
+                if (na == 0) {
+                    __hip_atomic_store(y_word, g, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+                    __threadfence();
+                    __hip_atomic_store(ready_gen_p, g | 0x80000000u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+                    sh_go = 0;
+                }
+            } else {
+                __threadfence();
+                __hip_atomic_store(ready_gen_p, g | 0x80000000u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            }
+        }
+        __syncthreads();
+        if (!sh_go) return;
+        using v4u32 = unsigned int __attribute__((ext_vector_type(4)));
+        const v4u32* src4 = (const v4u32*) slot_qx;
+        uint4* qx4 = (uint4*) Qx_dev;
+        uint4* qs4 = (uint4*) Qsm.qx;
+        for (int i = tid; i < n4_q; i += 512) {
+            const v4u32 raw = __builtin_nontemporal_load(src4 + i);
+            const uint4 v = make_uint4(raw[0], raw[1], raw[2], raw[3]);
+            qs4[i] = v;
+            qx4[i] = v;
+        }
+        if ((tid & 31) == 0) __threadfence();
+        __syncthreads();
+        if (tid == 0) {
+            __hip_atomic_store(ready_gen_p, sh_gen, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        }
+        __syncthreads();
+    } else {
+        if (tid == 0) {
+            const uint32_t g = __hip_atomic_load(const_cast<uint32_t*>(gen_d), __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+            sh_gen = g;
+            uint32_t rv = 0;
+            while (true) {
+                rv = __hip_atomic_load(ready_gen_p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+                if ((rv & 0x7fffffffu) == g) break;
+                __builtin_amdgcn_s_sleep(1);
+            }
+            sh_go = (rv & 0x80000000u) ? 0 : 1;
+            if (sh_go) sh_na = halo_act->n_act;
+        }
+        __syncthreads();
+        if (!sh_go) return;
+        if ((tid & 31) == 0)
+            (void) __hip_atomic_load(ready_gen_p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+        const int na = sh_na;
+        if (tid < na) {
+            sh_blob[tid] = halo_act->blob[tid];
+            sh_sg[tid] = halo_act->sg[tid];
+            sh_su[tid] = halo_act->su[tid];
+            sh_wt[tid] = halo_act->wt[tid];
+        }
+        const uint4* qx4 = (const uint4*) Qx_dev;
+        uint4* qs4 = (uint4*) Qsm.qx;
+        for (int i = tid; i < n4_q; i += 512) qs4[i] = qx4[i];
+        __syncthreads();
+    }
+
+    const int na = sh_na;
+    const uint32_t gen = sh_gen;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    uint16_t* h16_dev = (uint16_t*) (Qh_dev + 64 * 128);
+
+    // Phase 1: Warp-parallel GU -> h16_dev (eliminates 25-40% GU block-tile tail imbalance & tid==0 serial pack stall)
+    {
+        const int full = nsub_c & ~31;
+        const int tail = nsub_c & 31;
+        const int r_tiles = F >> 1;
+        const int tot_w = na * r_tiles;
+        const int w_stride = gridDim.x * 16;
+        for (int wt = blockIdx.x * 16 + warp; wt < tot_w; wt += w_stride) {
+            const int ai = wt / r_tiles;
+            const int r0 = (wt - ai * r_tiles) * 2;
+            const uint8_t* wg = sh_blob[ai];
+            const uint8_t* wu = wg + eb0;
+            float acc[2][2][1] = {};
+            for (int sb0 = 0; sb0 < full; sb0 += 32) {
+                const int sb = sb0 + lane;
+                const RqQx32 qx[1] = {Qsm.qx[sb]};
+                const RqRaw rg0 = rq_load<TYG>(wg + (size_t) r0 * rbg, sb);
+                const RqRaw ru0 = rq_load<TYU>(wu + (size_t) r0 * rbu, sb);
+                const RqRaw rg1 = rq_load<TYG>(wg + (size_t) (r0 + 1) * rbg, sb);
+                const RqRaw ru1 = rq_load<TYU>(wu + (size_t) (r0 + 1) * rbu, sb);
+                rq_fast_sub<TYG, 1>(rg0, Gs1, Gs2, qx, acc[0][0]);
+                rq_fast_sub<TYU, 1>(ru0, Gs1, Gs2, qx, acc[1][0]);
+                rq_fast_sub<TYG, 1>(rg1, Gs1, Gs2, qx, acc[0][1]);
+                rq_fast_sub<TYU, 1>(ru1, Gs1, Gs2, qx, acc[1][1]);
+            }
+            if (tail > 0 && tail <= 16) {
+                const int j_t = lane >> 4;
+                const int lk = lane & 15;
+                const int sb = full + lk;
+                const float g1 = __shfl_xor_sync(0xffffffffu, acc[0][1][0], 16);
+                const float u1 = __shfl_xor_sync(0xffffffffu, acc[1][1][0], 16);
+                float tg[1] = {(j_t == 0) ? acc[0][0][0] : g1};
+                float tu[1] = {(j_t == 0) ? acc[1][0][0] : u1};
+                if (lk < tail) {
+                    const RqQx32 qx[1] = {Qsm.qx[sb]};
+                    const int r = r0 + j_t;
+                    rq_fast_sub<TYG, 1>(rq_load<TYG>(wg + (size_t) r * rbg, sb), Gs1, Gs2, qx, tg);
+                    rq_fast_sub<TYU, 1>(rq_load<TYU>(wu + (size_t) r * rbu, sb), Gs1, Gs2, qx, tu);
+                }
+                const float g1o = __shfl_xor_sync(0xffffffffu, tg[0], 16);
+                const float u1o = __shfl_xor_sync(0xffffffffu, tu[0], 16);
+                if (lane < tail) {
+                    acc[0][0][0] = tg[0];
+                    acc[0][1][0] = g1o;
+                    acc[1][0][0] = tu[0];
+                    acc[1][1][0] = u1o;
+                }
+            } else if (tail > 0) {
+                const int sb = full + lane;
+                if (sb < nsub_c) {
+                    const RqQx32 qx[1] = {Qsm.qx[sb]};
+                    rq_fast_sub<TYG, 1>(rq_load<TYG>(wg + (size_t) r0 * rbg, sb), Gs1, Gs2, qx, acc[0][0]);
+                    rq_fast_sub<TYU, 1>(rq_load<TYU>(wu + (size_t) r0 * rbu, sb), Gs1, Gs2, qx, acc[1][0]);
+                    rq_fast_sub<TYG, 1>(rq_load<TYG>(wg + (size_t) (r0 + 1) * rbg, sb), Gs1, Gs2, qx, acc[0][1]);
+                    rq_fast_sub<TYU, 1>(rq_load<TYU>(wu + (size_t) (r0 + 1) * rbu, sb), Gs1, Gs2, qx, acc[1][1]);
+                }
+            }
+            const float vg0 = rq_wsum(acc[0][0][0]), vu0 = rq_wsum(acc[1][0][0]);
+            const float vg1 = rq_wsum(acc[0][1][0]), vu1 = rq_wsum(acc[1][1][0]);
+            if (lane < 2) {
+                const float vg = lane == 0 ? vg0 : vg1;
+                const float vu = lane == 0 ? vu0 : vu1;
+                const float sgl = sh_sg[ai];
+                const float sul = sh_su[ai];
+                const float g = vg * sgl, u = vu * sul;
+                h16_dev[(size_t) ai * F + r0 + lane] =
+                    f2h(gcap * tanhf(g / gcap) * (1.0f / (1.0f + expf(-g))) * ucap * tanhf(u / ucap));
+            }
+        }
+    }
+
+    // Fast on-chip grid barrier between GU and Down (all blocks co-resident; per-warp fence/acquire for dual-CU WGP)
+    if (lane == 0) __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+        const uint32_t arr = __hip_atomic_fetch_add(bar_gu_p, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+        if (arr == (uint32_t) gridDim.x) {
+            *bar_gu_p = 0u;
+            __hip_atomic_store(gu_done_gen_p, gen, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+        } else {
+            while (__hip_atomic_load(gu_done_gen_p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) != gen) {
+                __builtin_amdgcn_s_sleep(1);
+            }
+        }
+    }
+    __syncthreads();
+    if (lane == 0)
+        (void) __hip_atomic_load(gu_done_gen_p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+    __syncthreads();
+
+    // Parallel LDS Qh pack: all <= 160 sub-blocks (na <= 5 at F=1024, ~95% of layers) packed simultaneously into
+    // Qsm.qh (26.7 KB LDS -> guarantees 2 blocks/WGP = 40 co-resident blocks); na > 5 falls back cleanly to Qh_dev.
+    const int nsub_f = F >> 5;
+    const int tot_qh = na * nsub_f;
+    const bool qh_lds = (tot_qh <= 160);
+    if (qh_lds) {
+        for (int i = tid; i < tot_qh; i += 512) Qsm.qh[i] = rq_pack_f16_32(h16_dev + (size_t) i * 32);
+    } else {
+        for (int i = blockIdx.x * 512 + tid; i < tot_qh; i += gridDim.x * 512)
+            Qh_dev[i] = rq_pack_f16_32(h16_dev + (size_t) i * 32);
+        if (lane == 0) __threadfence();
+        __syncthreads();
+        if (tid == 0) {
+            const uint32_t arr = __hip_atomic_fetch_add(bar_gu_p, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+            if (arr == (uint32_t) gridDim.x) {
+                *bar_gu_p = 0u;
+                __hip_atomic_store(gu_done_gen_p, gen | 0x80000000u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            } else {
+                while (__hip_atomic_load(gu_done_gen_p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) != (gen | 0x80000000u))
+                    __builtin_amdgcn_s_sleep(1);
+            }
+        }
+        __syncthreads();
+        if (lane == 0)
+            (void) __hip_atomic_load(gu_done_gen_p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    __syncthreads();
+
+    // Phase 2: Down -> associative int32 sum -> slot_rows (Gs1/Gs2 AND Qsm.qh HOT in LDS!)
+    {
+        constexpr int R = 4;
+        const int full = nsub_f & ~31;
+        const int tail = nsub_f & 31;
+        const int ntiles = (C + R - 1) / R;
+        const int stride = gridDim.x * 16;
+        for (int t = blockIdx.x * 16 + warp; t < ntiles; t += stride) {
+            const int r0 = t * R;
+            int32_t acc_i[R] = {};
+            for (int ai = 0; ai < na; ++ai) {
+                const float wj = sh_wt[ai];
+                const uint8_t* w = sh_blob[ai] + off_down;
+                const RqQx32* Qa = (qh_lds ? Qsm.qh : Qh_dev) + (size_t) ai * nsub_f;
+                float acc[R][1] = {};
+                for (int sb0 = 0; sb0 < full; sb0 += 32) {
+                    const int sb = sb0 + lane;
+                    const RqQx32 qx[1] = {Qa[sb]};
+                    RqRaw raw[R];
+#pragma unroll
+                    for (int j = 0; j < R; ++j) raw[j] = rq_load<TYD>(w + (size_t) min(r0 + j, C - 1) * rbd, sb);
+#pragma unroll
+                    for (int j = 0; j < R; ++j) rq_fast_sub<TYD, 1>(raw[j], Gs1, Gs2, qx, acc[j]);
+                }
+                if (tail > 0 && tail <= 8) {
+                    const int j_t = lane >> 3;
+                    const int lk = lane & 7;
+                    const int sb = full + lk;
+                    const float a0 = __shfl_sync(0xffffffffu, acc[0][0], lk);
+                    const float a1 = __shfl_sync(0xffffffffu, acc[1][0], lk);
+                    const float a2 = __shfl_sync(0xffffffffu, acc[2][0], lk);
+                    const float a3 = __shfl_sync(0xffffffffu, acc[3][0], lk);
+                    float td[1] = {(j_t == 0) ? a0 : (j_t == 1) ? a1 : (j_t == 2) ? a2 : a3};
+                    if (lk < tail) {
+                        const RqQx32 qx[1] = {Qa[sb]};
+                        rq_fast_sub<TYD, 1>(rq_load<TYD>(w + (size_t) min(r0 + j_t, C - 1) * rbd, sb), Gs1, Gs2, qx, td);
+                    }
+#pragma unroll
+                    for (int j = 0; j < R; ++j) {
+                        const float v = __shfl_sync(0xffffffffu, td[0], (j << 3) | lk);
+                        if (lane < tail) acc[j][0] = v;
+                    }
+                } else if (tail > 0) {
+                    const int sb = full + lane;
+                    if (sb < nsub_f) {
+                        const RqQx32 qx[1] = {Qa[sb]};
+                        RqRaw raw[R];
+#pragma unroll
+                        for (int j = 0; j < R; ++j) raw[j] = rq_load<TYD>(w + (size_t) min(r0 + j, C - 1) * rbd, sb);
+#pragma unroll
+                        for (int j = 0; j < R; ++j) rq_fast_sub<TYD, 1>(raw[j], Gs1, Gs2, qx, acc[j]);
+                    }
+                }
+#pragma unroll
+                for (int j = 0; j < R; ++j) {
+                    const float v = rq_wsum(acc[j][0]);
+                    if (lane == 0) acc_i[j] += rq_f32_to_i32(wj * v);
+                }
+            }
+            if (lane == 0) {
+                if (r0 + 3 < C && (((uintptr_t) (slot_rows + r0) & 15u) == 0))
+                    *(int4*) (slot_rows + r0) = make_int4(acc_i[0], acc_i[1], acc_i[2], acc_i[3]);
+                else {
+#pragma unroll
+                    for (int j = 0; j < R; ++j)
+                        if (r0 + j < C) slot_rows[r0 + j] = acc_i[j];
+                }
+            }
+        }
+    }
+    if (lane == 0) __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        const uint32_t prev = __hip_atomic_fetch_add(bar_dn_p, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+        if (prev + 1u == (uint32_t) gridDim.x) {
+            *bar_dn_p = 0u;
+            __hip_atomic_store(y_word, gen, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+        }
+    }
+}
+
 int g_rq_fast = 0;
 uint2* g_rq_iq1s_lut[16] = {};
 uint2* g_rq_iq2xxs_lut[16] = {};
 RqQx32* g_rq_qx[16] = {};
+RqQx32* g_rq_qh[16] = {};
+uint32_t* g_rq_pub_cnt[16] = {};
+RqHaloAct* g_rq_halo_act[16] = {};
+uint32_t* g_rq_halo_sync[16] = {};
 int g_rq_wgp[16] = {};
 
 int g_rq_on = -1;
@@ -1066,21 +1709,37 @@ void experts_rdna_iq_fast_init() {
     // RDNA3 / 3.5 / 4 only (gfx11xx / gfx12xx have v_dot4_i32_iu8)
     if (dp.major < 11) return;
     uint2 *l1 = nullptr, *l2 = nullptr;
-    RqQx32* qx = nullptr;
+    RqQx32 *qx = nullptr, *qh = nullptr;
+    uint32_t *pcnt = nullptr, *hsync = nullptr;
+    RqHaloAct* hact = nullptr;
     if (cudaMalloc(&l1, 2048 * sizeof(uint2)) != cudaSuccess ||
         cudaMalloc(&l2, 256 * sizeof(uint2)) != cudaSuccess ||
-        cudaMalloc(&qx, (size_t) 64 * 256 * sizeof(RqQx32)) != cudaSuccess) {
+        cudaMalloc(&qx, (size_t) 64 * 256 * sizeof(RqQx32)) != cudaSuccess ||
+        cudaMalloc(&qh, (size_t) 64 * 256 * sizeof(RqQx32)) != cudaSuccess ||
+        cudaMalloc(&pcnt, 64 * sizeof(uint32_t)) != cudaSuccess ||
+        cudaMalloc(&hact, 128 * sizeof(RqHaloAct)) != cudaSuccess ||
+        cudaMalloc(&hsync, 128 * 4 * sizeof(uint32_t)) != cudaSuccess) {
         if (l1) cudaFree(l1);
         if (l2) cudaFree(l2);
         if (qx) cudaFree(qx);
+        if (qh) cudaFree(qh);
+        if (pcnt) cudaFree(pcnt);
+        if (hact) cudaFree(hact);
+        if (hsync) cudaFree(hsync);
         (void) cudaGetLastError();
         return;
     }
+    cudaMemset(pcnt, 0, 64 * sizeof(uint32_t));
+    cudaMemset(hsync, 0, 128 * 4 * sizeof(uint32_t));
     cudaMemcpy(l1, ik2_iq::host::iq1s_grid, 2048 * sizeof(uint2), cudaMemcpyHostToDevice);
     cudaMemcpy(l2, ik2_iq::host::iq2xxs_grid, 256 * sizeof(uint2), cudaMemcpyHostToDevice);
     g_rq_iq1s_lut[dev] = l1;
     g_rq_iq2xxs_lut[dev] = l2;
     g_rq_qx[dev] = qx;
+    g_rq_qh[dev] = qh;
+    g_rq_pub_cnt[dev] = pcnt;
+    g_rq_halo_act[dev] = hact;
+    g_rq_halo_sync[dev] = hsync;
     g_rq_wgp[dev] = std::max(1, dp.multiProcessorCount);
 #endif
 }
@@ -1089,6 +1748,164 @@ static unsigned rq_nblk(int dev, int def_mul) {
     static const int env_mul = getenv("IK2_RQ_NBLK") ? atoi(getenv("IK2_RQ_NBLK")) : 0;
     const int mul = env_mul > 0 ? env_mul : def_mul;
     return (unsigned) std::max(8, g_rq_wgp[dev] * mul);
+}
+
+void* experts_rdna_iq_fast_qx_ptr(int dev) {
+    return (g_rq_fast && dev >= 0 && dev < 16) ? (void*) g_rq_qx[dev] : nullptr;
+}
+bool experts_rdna_iq_fast_fits_gu(int ty_gate, int ty_up, int C) {
+    return g_rq_fast && rq_on() && rq_type(ty_gate) && rq_type(ty_up) && rq_fits(ty_gate, C) && rq_fits(ty_up, C) &&
+           C <= 8192;
+}
+bool experts_rdna_iq_fast_fits_down(int ty_down, int F) {
+    return g_rq_fast && rq_on() && rq_type(ty_down) && rq_fits(ty_down, F) && F <= 8192;
+}
+bool experts_rdna_iq_fast_gu_q_t1(const uint8_t* const* blob, int G, int ty_gate, int ty_up, size_t eb0, int C, int F,
+                                  const float* sg, const float* su, float gcap, float ucap, cudaStream_t s) {
+    if (!experts_rdna_iq_fast_fits_gu(ty_gate, ty_up, C) || G <= 0 || G > 64 || (F & 31) != 0) return false;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 16 || !g_rq_qx[dev] || !g_rq_qh[dev]) return false;
+    const size_t rbg = mv_row_bytes(ty_gate, C), rbu = mv_row_bytes(ty_up, C);
+    const unsigned nblk = rq_nblk(dev, 2);
+    const bool q_lds = (C <= 4608);
+#define IK2_RQF_GUQ(TG, TU, QL) \
+    rq_fast_gu_q_t1_kernel<TG, TU, QL><<<nblk, 512, 0, s>>>(blob, G, eb0, g_rq_qx[dev], g_rq_iq1s_lut[dev], \
+                                                            g_rq_iq2xxs_lut[dev], C, F, rbg, rbu, sg, su, gcap, ucap, \
+                                                            g_rq_qh[dev])
+    if (q_lds) {
+        if (ty_gate == kIQ1_S && ty_up == kIQ1_S) IK2_RQF_GUQ(kIQ1_S, kIQ1_S, true);
+        else if (ty_gate == kIQ2_XXS && ty_up == kIQ2_XXS) IK2_RQF_GUQ(kIQ2_XXS, kIQ2_XXS, true);
+        else if (ty_gate == kIQ1_S) IK2_RQF_GUQ(kIQ1_S, kIQ2_XXS, true);
+        else IK2_RQF_GUQ(kIQ2_XXS, kIQ1_S, true);
+    } else {
+        if (ty_gate == kIQ1_S && ty_up == kIQ1_S) IK2_RQF_GUQ(kIQ1_S, kIQ1_S, false);
+        else if (ty_gate == kIQ2_XXS && ty_up == kIQ2_XXS) IK2_RQF_GUQ(kIQ2_XXS, kIQ2_XXS, false);
+        else if (ty_gate == kIQ1_S) IK2_RQF_GUQ(kIQ1_S, kIQ2_XXS, false);
+        else IK2_RQF_GUQ(kIQ2_XXS, kIQ1_S, false);
+    }
+#undef IK2_RQF_GUQ
+    check("rq_fast_gu_q_t1");
+    return true;
+}
+bool experts_rdna_iq_fast_down_preq_t1(const uint8_t* const* blob, int G, int ty_down, size_t off_down, int C, int F,
+                                       float* y, cudaStream_t s) {
+    if (!experts_rdna_iq_fast_fits_down(ty_down, F) || G <= 0 || G > 64) return false;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 16 || !g_rq_qh[dev]) return false;
+    const size_t rb = mv_row_bytes(ty_down, F);
+    const unsigned nblk = rq_nblk(dev, 2);
+    if (ty_down == kIQ1_S)
+        rq_fast_down_t1_kernel<kIQ1_S><<<nblk, 512, 0, s>>>(blob, G, off_down, g_rq_qh[dev], g_rq_iq1s_lut[dev],
+                                                            g_rq_iq2xxs_lut[dev], C, F, rb, y);
+    else
+        rq_fast_down_t1_kernel<kIQ2_XXS><<<nblk, 512, 0, s>>>(blob, G, off_down, g_rq_qh[dev], g_rq_iq1s_lut[dev],
+                                                              g_rq_iq2xxs_lut[dev], C, F, rb, y);
+    check("rq_fast_down_preq_t1");
+    return true;
+}
+bool experts_rdna_iq_fast_down_pub_i32_t1(const uint8_t* const* blob, const float* wt, int G, int ty_down,
+                                          size_t off_down, int C, int F, int32_t* slot_rows, uint32_t* y_word,
+                                          const uint32_t* gen_d, int vis, cudaStream_t s) {
+    if (!experts_rdna_iq_fast_fits_down(ty_down, F) || G <= 0 || G > 64) return false;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 16 || !g_rq_qh[dev] || !g_rq_pub_cnt[dev]) return false;
+    const size_t rb = mv_row_bytes(ty_down, F);
+    const unsigned nblk = rq_nblk(dev, 2);
+    uint32_t* cnt = g_rq_pub_cnt[dev] + (vis & 63);
+    if (ty_down == kIQ1_S)
+        rq_fast_down_pub_i32_t1_kernel<kIQ1_S><<<nblk, 512, 0, s>>>(blob, wt, G, off_down, g_rq_qh[dev],
+                                                                    g_rq_iq1s_lut[dev], g_rq_iq2xxs_lut[dev], C, F, rb,
+                                                                    slot_rows, cnt, y_word, gen_d);
+    else
+        rq_fast_down_pub_i32_t1_kernel<kIQ2_XXS><<<nblk, 512, 0, s>>>(blob, wt, G, off_down, g_rq_qh[dev],
+                                                                      g_rq_iq1s_lut[dev], g_rq_iq2xxs_lut[dev], C, F, rb,
+                                                                      slot_rows, cnt, y_word, gen_d);
+    check("rq_fast_down_pub_i32_t1");
+    return true;
+}
+
+template <int TYG, int TYU, int TYD>
+static bool rq_launch_halo_layer(int dev, const void* slot_qx, const void* slot_aux, const uint32_t* x_word,
+                                 const uint32_t* gen_d, uint32_t* err_d, int K, const uint8_t* const* tab,
+                                 const float* sg_t, const float* su_t, const float* sd_t, size_t eb0, size_t off_down,
+                                 int C, int F, size_t rbg, size_t rbu, size_t rbd, float gcap, float ucap,
+                                 int32_t* slot_rows, uint32_t* y_word, int vis, cudaStream_t s) {
+    static int s_max_b[16] = {};
+    int max_b = s_max_b[dev];
+    if (max_b == 0) {
+        int mb = 0;
+        if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&mb, rq_fast_halo_layer_i32_t1_kernel<TYG, TYU, TYD>, 512, 0) !=
+            hipSuccess)
+            mb = -1;
+        s_max_b[dev] = mb > 0 ? mb : -1;
+        max_b = s_max_b[dev];
+    }
+    if (max_b < 1) return false;
+    static const int env_mul = getenv("IK2_HALO_FUSE_MUL") ? atoi(getenv("IK2_HALO_FUSE_MUL")) : 2;
+    const int mul = std::max(1, std::min(env_mul > 0 ? env_mul : 2, max_b));
+    const unsigned nblk = (unsigned) (g_rq_wgp[dev] * mul);
+    rq_fast_halo_layer_i32_t1_kernel<TYG, TYU, TYD><<<nblk, 512, 0, s>>>(
+        (const RqQx32*) slot_qx, (const int*) slot_aux, x_word, gen_d, err_d, K, tab, sg_t, su_t, sd_t, eb0, off_down,
+        C, F, rbg, rbu, rbd, gcap, ucap, g_rq_iq1s_lut[dev], g_rq_iq2xxs_lut[dev], g_rq_qx[dev], g_rq_qh[dev],
+        g_rq_halo_act[dev] + vis, g_rq_halo_sync[dev] + vis * 4, slot_rows, y_word);
+    check("rq_fast_halo_layer_i32_t1");
+    return true;
+}
+
+bool experts_rdna_iq_fast_halo_layer_i32_t1(const void* slot_qx, const void* slot_aux, const uint32_t* x_word,
+                                            const uint32_t* gen_d, uint32_t* err_d, int K,
+                                            const uint8_t* const* tab, const float* sg_t, const float* su_t,
+                                            const float* sd_t, int ty_gate, int ty_up, int ty_down, size_t eb0,
+                                            size_t off_down, int C, int F, float gcap, float ucap, int32_t* slot_rows,
+                                            uint32_t* y_word, int vis, cudaStream_t s) {
+    if (!experts_rdna_iq_fast_fits_gu(ty_gate, ty_up, C) || !experts_rdna_iq_fast_fits_down(ty_down, F) ||
+        K <= 0 || K > 32 || (size_t) K * (size_t) F * 2 > (size_t) 64 * 128 * sizeof(RqQx32) || C > 4608 ||
+        (C & 31) != 0 || (F & 31) != 0 || vis < 0 || vis >= 128)
+        return false;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 16 || !g_rq_qx[dev] || !g_rq_qh[dev] || !g_rq_halo_act[dev] || !g_rq_halo_sync[dev])
+        return false;
+    const size_t rbg = mv_row_bytes(ty_gate, C), rbu = mv_row_bytes(ty_up, C), rbd = mv_row_bytes(ty_down, F);
+#define IK2_HL(TG, TU, TD)                                                                                           \
+    rq_launch_halo_layer<TG, TU, TD>(dev, slot_qx, slot_aux, x_word, gen_d, err_d, K, tab, sg_t, su_t, sd_t, eb0,   \
+                                     off_down, C, F, rbg, rbu, rbd, gcap, ucap, slot_rows, y_word, vis, s)
+    if (ty_down == kIQ1_S) {
+        if (ty_gate == kIQ1_S && ty_up == kIQ1_S) return IK2_HL(kIQ1_S, kIQ1_S, kIQ1_S);
+        if (ty_gate == kIQ2_XXS && ty_up == kIQ2_XXS) return IK2_HL(kIQ2_XXS, kIQ2_XXS, kIQ1_S);
+        if (ty_gate == kIQ1_S) return IK2_HL(kIQ1_S, kIQ2_XXS, kIQ1_S);
+        return IK2_HL(kIQ2_XXS, kIQ1_S, kIQ1_S);
+    } else {
+        if (ty_gate == kIQ1_S && ty_up == kIQ1_S) return IK2_HL(kIQ1_S, kIQ1_S, kIQ2_XXS);
+        if (ty_gate == kIQ2_XXS && ty_up == kIQ2_XXS) return IK2_HL(kIQ2_XXS, kIQ2_XXS, kIQ2_XXS);
+        if (ty_gate == kIQ1_S) return IK2_HL(kIQ1_S, kIQ2_XXS, kIQ2_XXS);
+        return IK2_HL(kIQ2_XXS, kIQ1_S, kIQ2_XXS);
+    }
+#undef IK2_HL
+}
+bool experts_rdna_iq_fast_gu_preq(const uint8_t* const* blob, int G, int ty_gate, int ty_up, size_t eb0, int C, int F,
+                                  const float* sg, const float* su, float gcap, float ucap, uint16_t* h,
+                                  cudaStream_t s) {
+    if (!experts_rdna_iq_fast_fits_gu(ty_gate, ty_up, C) || G <= 0 || G > 64) return false;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 16 || !g_rq_qx[dev]) return false;
+    const size_t rbg = mv_row_bytes(ty_gate, C), rbu = mv_row_bytes(ty_up, C);
+    const unsigned nblk = rq_nblk(dev, 6);
+#define IK2_RQF_GU_PREQ(TG, TU) \
+    rq_fast_gu_kernel<TG, TU, true><<<nblk, 128, 0, s>>>(blob, nullptr, nullptr, nullptr, nullptr, G, eb0, \
+                                                         g_rq_qx[dev], g_rq_iq1s_lut[dev], g_rq_iq2xxs_lut[dev], \
+                                                         C, F, rbg, rbu, sg, su, gcap, ucap, h, F)
+    if (ty_gate == kIQ1_S && ty_up == kIQ1_S) IK2_RQF_GU_PREQ(kIQ1_S, kIQ1_S);
+    else if (ty_gate == kIQ2_XXS && ty_up == kIQ2_XXS) IK2_RQF_GU_PREQ(kIQ2_XXS, kIQ2_XXS);
+    else if (ty_gate == kIQ1_S) IK2_RQF_GU_PREQ(kIQ1_S, kIQ2_XXS);
+    else IK2_RQF_GU_PREQ(kIQ2_XXS, kIQ1_S);
+#undef IK2_RQF_GU_PREQ
+    check("rq_fast_gu_preq");
+    return true;
 }
 
 // the launches: false = not these kernels' (the caller's generic ones run)
