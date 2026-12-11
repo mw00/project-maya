@@ -1308,7 +1308,8 @@
     "key:launches",
     "setting:graphs",
     "setting:MAYA_MM3_GRAPH",
-    "setting:IK2_GRAPH"
+    "setting:IK2_GRAPH",
+    "flag:ds4/--graphs-check"
    ],
    "status": "planned: GPU backend (G12), 3A (CUDA graphs for decode)",
    "cuda": "shared code; the CUDA backend is not built yet (4.1-4.6)",

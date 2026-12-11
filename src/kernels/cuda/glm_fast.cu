@@ -8580,10 +8580,18 @@ bool moe_win_experts(int gu_type, int d_type, const MoeWin& w, cudaStream_t s, b
 }
 
 // (a launch hook a capturing engine (ds4's graphs) installs; undefined - a null - without it: a plain launch.  The
-//  kernel's argument travels by value; the hook takes its address and its size.  Weak: the GLM engines that never
-//  install it link as before, the plain launch theirs)
-extern "C" __attribute__((weak)) void (*glmf_launch_hook)(const void* kernel, dim3 grid, dim3 block, size_t smem,
-                                                          cudaStream_t s, const void* arg, int bytes);
+//  kernel's argument travels by value; the hook takes its address and its size.  Installed through the setter below
+//  rather than a weak symbol, so that both sides build on MSVC too (a weak symbol is GNU-only): the GLM engines that
+//  never install it keep the null and launch as before)
+namespace {
+void (*glmf_launch_hook)(const void* kernel, dim3 grid, dim3 block, size_t smem, cudaStream_t s, const void* arg,
+                         int bytes) = nullptr;
+}  // namespace
+// (ds4's kernels point the hook above at their journaling launch at start - a function a weak variable is not: this
+//  setter's own body only stores the pointer, so the call at moe_win_group still goes through the stored bytes)
+extern "C" void glmf_install_launch_hook(void (*h)(const void*, dim3, dim3, size_t, cudaStream_t, const void*, int)) {
+    glmf_launch_hook = h;
+}
 
 void moe_win_group(const MoeWin& w, cudaStream_t s, bool par) {
     if (glmf_launch_hook != nullptr) {

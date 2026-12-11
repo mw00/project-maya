@@ -99,9 +99,15 @@ void glmf_hook(const void* kernel, dim3 grid, dim3 block, size_t smem, cudaStrea
         (void) cudaLaunchKernel(reinterpret_cast<const void*>(k), grid, block, (void**) vp, smem, s);
 }
 }  // namespace
-// (the variable glm_fast.cu's weak declaration refers to - a variable both sides, never a function: a function of
-//  the same name would link over the declaration and the call would go through the function's own bytes)
-extern "C" void (*glmf_launch_hook)(const void*, dim3, dim3, size_t, cudaStream_t, const void*, int) = &glmf_hook;
+// (glm_fast.cu holds the launch-hook pointer and offers this setter; point it at our journaling launch before any
+//  moe_win_group runs.  A namespace-scope initializer, not a weak variable: MSVC has no weak symbols, and this TU is
+//  linked whole (ds4_model.cu references its symbols), so the initializer runs before main)
+extern "C" void glmf_install_launch_hook(void (*h)(const void*, dim3, dim3, size_t, cudaStream_t, const void*, int));
+namespace {
+struct Glmf_Hook_Install {
+    Glmf_Hook_Install() { glmf_install_launch_hook(&glmf_hook); }
+} glmf_hook_install_;
+}  // namespace
 
 namespace {
 
