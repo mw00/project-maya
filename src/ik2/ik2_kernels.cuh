@@ -158,6 +158,10 @@ void experts_rdna_iq_set(int on);
 /// graph capture via experts_rdna_iq_fast_init).
 void experts_rdna_iq_fast_set(int on);
 void experts_rdna_iq_fast_init();
+void* experts_rdna_iq_fast_qx_ptr(int dev);
+bool experts_rdna_iq_fast_fits_gu(int ty_gate, int ty_up, int C);
+bool experts_rdna_iq_fast_gu_preq(const uint8_t* const* blob, int G, int ty_gate, int ty_up, size_t eb0, int C, int F,
+                                  const float* sg, const float* su, float gcap, float ucap, uint16_t* h, cudaStream_t s);
 /// AMD: fast vectorized RDNA3 Q6_K matvec (16 lanes/block, direct float4 loads from x, no x-repack).
 void q6k_rdna_set(int on);
 /// h16 [rows][F] = SwiGLU(x16 . gate^T * sg[row], x16 . up^T * su[row]) (softcaps gcap / ucap), x16 [rows][C]

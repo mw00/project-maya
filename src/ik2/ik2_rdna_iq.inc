@@ -800,7 +800,7 @@ __device__ __forceinline__ void rq_fast_gu_pass(const uint8_t* wg, const uint8_t
     }
 }
 
-template <int TYG, int TYU>
+template <int TYG, int TYU, bool SHARED_Q = false>
 __global__ void __launch_bounds__(128)
 rq_fast_gu_kernel(const uint8_t* const* __restrict__ blob, const int* __restrict__ n_g, const int* __restrict__ tok_g,
                   const int* __restrict__ row_g, const int* __restrict__ orow, int G, size_t eb0,
@@ -848,7 +848,7 @@ rq_fast_gu_kernel(const uint8_t* const* __restrict__ blob, const int* __restrict
         auto member = [&](int m) {
             RqFastGu g;
             const int slot = n_g ? row_g[grp * kGroupMax + m] : grp;
-            g.qidx = n_g ? tok_g[grp * kGroupMax + m] : grp;
+            g.qidx = SHARED_Q ? 0 : (n_g ? tok_g[grp * kGroupMax + m] : grp);
             g.sg = sg ? sg[slot] : 1.0f, g.su = su ? su[slot] : 1.0f;
             g.h = h + (size_t) (n_g ? slot : (orow ? orow[grp] : grp)) * h_ld;
             return g;
@@ -1089,6 +1089,35 @@ static unsigned rq_nblk(int dev, int def_mul) {
     static const int env_mul = getenv("IK2_RQ_NBLK") ? atoi(getenv("IK2_RQ_NBLK")) : 0;
     const int mul = env_mul > 0 ? env_mul : def_mul;
     return (unsigned) std::max(8, g_rq_wgp[dev] * mul);
+}
+
+void* experts_rdna_iq_fast_qx_ptr(int dev) {
+    return (g_rq_fast && dev >= 0 && dev < 16) ? (void*) g_rq_qx[dev] : nullptr;
+}
+bool experts_rdna_iq_fast_fits_gu(int ty_gate, int ty_up, int C) {
+    return g_rq_fast && rq_on() && rq_type(ty_gate) && rq_type(ty_up) && rq_fits(ty_gate, C) && rq_fits(ty_up, C) &&
+           C <= 8192;
+}
+bool experts_rdna_iq_fast_gu_preq(const uint8_t* const* blob, int G, int ty_gate, int ty_up, size_t eb0, int C, int F,
+                                  const float* sg, const float* su, float gcap, float ucap, uint16_t* h,
+                                  cudaStream_t s) {
+    if (!experts_rdna_iq_fast_fits_gu(ty_gate, ty_up, C) || G <= 0 || G > 64) return false;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 16 || !g_rq_qx[dev]) return false;
+    const size_t rbg = mv_row_bytes(ty_gate, C), rbu = mv_row_bytes(ty_up, C);
+    const unsigned nblk = rq_nblk(dev, 6);
+#define IK2_RQF_GU_PREQ(TG, TU) \
+    rq_fast_gu_kernel<TG, TU, true><<<nblk, 128, 0, s>>>(blob, nullptr, nullptr, nullptr, nullptr, G, eb0, \
+                                                         g_rq_qx[dev], g_rq_iq1s_lut[dev], g_rq_iq2xxs_lut[dev], \
+                                                         C, F, rbg, rbu, sg, su, gcap, ucap, h, F)
+    if (ty_gate == kIQ1_S && ty_up == kIQ1_S) IK2_RQF_GU_PREQ(kIQ1_S, kIQ1_S);
+    else if (ty_gate == kIQ2_XXS && ty_up == kIQ2_XXS) IK2_RQF_GU_PREQ(kIQ2_XXS, kIQ2_XXS);
+    else if (ty_gate == kIQ1_S) IK2_RQF_GU_PREQ(kIQ1_S, kIQ2_XXS);
+    else IK2_RQF_GU_PREQ(kIQ2_XXS, kIQ1_S);
+#undef IK2_RQF_GU_PREQ
+    check("rq_fast_gu_preq");
+    return true;
 }
 
 // the launches: false = not these kernels' (the caller's generic ones run)

@@ -13,6 +13,9 @@
 #include <cuda_runtime.h>
 
 #include "maya/gpu_kernel.h"   // (MAYA_SHARED / MAYA_LAUNCH: a block's shared arrays and the launches)
+#ifdef MAYA_USE_HIP
+#include "ik2_kernels.cuh"
+#endif
 
 namespace ik2::k {
 
@@ -218,6 +221,15 @@ void hip_mail_recv_route(const float* slot_x, const float* slot_aux, const uint3
                          const uint8_t* const* tab, const float* sg_t, const float* su_t, const float* sd_t,
                          float* dst_x, int* top, float* w, const uint8_t** blob, int* tok, int* inv, float* sg,
                          float* su, float* wt, cudaStream_t s);
+void hip_mail_send_route_q(const float* x, const float* logits, const float* bias, int C, int E, int K, float scale,
+                           const uint8_t* const* tab, const float* sg_t, const float* su_t, const float* sd_t,
+                           int* top, float* w, const uint8_t** blob, int* tok, int* inv, float* sg, float* su,
+                           float* wt, uint32_t* heat, int heat_off, void* qx_dst, void* slot_x, void* slot_aux,
+                           uint32_t* x_word, const uint32_t* gen_d, cudaStream_t s);
+void hip_mail_recv_route_q(const void* slot_x, const void* slot_aux, const uint32_t* x_word, const uint32_t* gen_d,
+                           uint32_t* err_d, int C, int K, const uint8_t* const* tab, const float* sg_t,
+                           const float* su_t, const float* sd_t, void* qx_dst, int* top, float* w,
+                           const uint8_t** blob, int* tok, int* inv, float* sg, float* su, float* wt, cudaStream_t s);
 void hip_mail_pub_tok(const uint8_t* const* blob, const float* y, int K, int C, float* slot_rows, uint32_t* y_word,
                       const uint32_t* gen_d, cudaStream_t s);
 void hip_mail_pub_tok_sum(const uint8_t* const* blob, const float* wt, const float* y, int K, int C, float* slot_rows,
@@ -263,6 +275,11 @@ void hip_mail_combine_conv_sum_i32(const uint8_t* const* blob, const float* y, c
                                    const int32_t* slot_rows, const uint32_t* y_word, const uint32_t* gen_d,
                                    uint32_t* err_d, int K, int C, float* hist, const float* w, const float* res,
                                    float* out, cudaStream_t s);
+void hip_mail_wait_combine_res_rms_i32(const uint8_t* const* blob, const float* y, const int* inv, const float* wt,
+                                       const int32_t* slot_rows, const uint32_t* y_word, const uint32_t* gen_d,
+                                       uint32_t* err_d, int K, int C, float* hist, const float* w, const float* res,
+                                       float* out, const ResStates& st, int n_prev, const float* q, int nq,
+                                       float res_eps, float rms_eps, const RmsOuts& outs, cudaStream_t s);
 void hip_mail_pub_win_sum_i32(const uint8_t* const* blob, const int* n_g, const int* row_g, int GM, const int* inv,
                               const float* wt, const float* y, int T, int K, int C, int32_t* slot_rows,
                               uint32_t* y_word, const uint32_t* gen_d, cudaStream_t s);

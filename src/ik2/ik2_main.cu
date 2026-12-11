@@ -5837,6 +5837,10 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
     }
     auto blk = [&](int i) { return W.blocks + (size_t) i * W.blk_ld * C; };
     int nb = 0, nb_pre = 0, n_bank = 0;
+#ifdef MAYA_USE_HIP
+    bool hip_pre_normed = false;
+    bool hip_head_normed = false;
+#endif
     for (int vis = 0; vis < c.n_visit; ++vis) {
         const int l = M.V[vis].l;
         Layer& Ly = bind_visit(M, vis);
@@ -5873,6 +5877,11 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                               Ly.sliding ? Ly.attn_norm : Ly.v_in_norm};
         bool sep = !Ly.sliding;
         {
+#ifdef MAYA_USE_HIP
+            if (hip_pre_normed) {
+                hip_pre_normed = false;
+            } else {
+#endif
             k::ResStates st{};
             for (int i = 0; i < nb; ++i) st.st[i] = blk(i);
             st.st[nb] = W.h;
@@ -5888,12 +5897,19 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                 sep = true;
             } else if (l > 0) {
                 k::RmsOuts outs{};
+#ifdef MAYA_USE_HIP
+                for (int j = 0; j < Ly.n_res_q; ++j) outs.w[j] = nw[j], outs.y32[j] = x3[j];
+#else
                 uint16_t* y16[3] = {W.x16, W.xk16, W.xv16};
                 for (int j = 0; j < Ly.n_res_q; ++j) outs.w[j] = nw[j], outs.y16[j] = y16[j], outs.y32[j] = x3[j];
+#endif
                 k::attn_res_rms_f16(st, nb + 1, Ly.res_score, Ly.n_res_q, 1, C, 1e-6f, c.eps, outs, g_s);
             } else {
                 for (int j = 0; j < (sep ? 3 : 1); ++j) k::rms(W.h, nw[j], 1, C, c.eps, x3[j], g_s);
             }
+#ifdef MAYA_USE_HIP
+            }
+#endif
         }
         // the projections, straight over the blocks
         float *q_p, *k_p, *v_p, *r_p, *gate_p, *kd_p = nullptr, *vd_p = nullptr;
@@ -6022,7 +6038,11 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                 k::rms(W.xq, Ly.ffn_norm, 1, C, c.eps, W.xq, g_s);
             } else {
                 k::RmsOuts outs{};
+#ifdef MAYA_USE_HIP
+                outs.w[0] = Ly.ffn_norm, outs.y32[0] = W.xq;
+#else
                 outs.w[0] = Ly.ffn_norm, outs.y16[0] = W.x16, outs.y32[0] = W.xq;
+#endif
                 k::attn_res_rms_f16(st, nb + 1, Ly.ffn_res_score, 1, 1, C, 1e-6f, c.eps, outs, g_s);
             }
         }
@@ -6056,10 +6076,25 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
         const bool hip_fuse_sr = g_two.on && g_n_peer == 1 && g_peer[0].hip_mail && !g_peer[0].hip_mail_q8 &&
                                  !g_peer[0].hip_mail_f16 && !g_peer[0].hip_mail_trace && !exp_tc && c.E <= 512 &&
                                  c.K <= k::kOffMaxK && (C & 3) == 0;
+        static const bool hip_mail_q_en = !(getenv("IK2_HIP_MAIL_Q") && !std::atoi(getenv("IK2_HIP_MAIL_Q")));
+        void* qx0 = hip_fuse_sr && hip_mail_q_en ? k::experts_rdna_iq_fast_qx_ptr(phys_dev(0)) : nullptr;
+        void* qx1 = hip_fuse_sr && hip_mail_q_en ? k::experts_rdna_iq_fast_qx_ptr(phys_dev(g_peer[0].dev)) : nullptr;
+        const bool hip_mail_q = qx0 && qx1 && (C & 31) == 0 &&
+                                k::experts_rdna_iq_fast_fits_gu(Ly.ty[0], Ly.ty[1], C);
 #else
         const bool hip_fuse_sr = false;
+        const bool hip_mail_q = false;
+        void* qx0 = nullptr;
 #endif
-        if (hip_fuse_sr) {
+        if (hip_mail_q) {
+            TwoGpu& T = g_peer[0];
+            unsigned char* sl = T.hmail_d0 + T.hml.slots_off + (size_t) vis * T.hml.slot;
+            k::hip_mail_send_route_q(W.xq, W.rlog, Ly.probs_b, C, c.E, c.K, c.route_scale,
+                                     Ly.tab_tok ? Ly.tab_tok : Ly.tab_blob, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2],
+                                     rtop, rw, W.blob, W.tok, W.inv, W.sg, W.su, W.wt,
+                                     hip_skip_plan ? g_offs.heat : nullptr, l * c.E, qx0, sl + T.hml.x,
+                                     sl + T.hml.aux, (uint32_t*) (sl + T.hml.x_word), (const uint32_t*) T.hmail_d0, g_s);
+        } else if (hip_fuse_sr) {
             TwoGpu& T = g_peer[0];
             unsigned char* sl = T.hmail_d0 + T.hml.slots_off + (size_t) vis * T.hml.slot;
             k::hip_mail_send_route(W.xq, W.rlog, Ly.probs_b, C, c.E, c.K, c.route_scale,
@@ -6235,6 +6270,10 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                                           c.gate_cap, c.up_cap, W.h16, g_s);
             k::experts_down_mma(W.blob, c.K, Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
         } else {
+#ifdef MAYA_USE_HIP
+            if (!hip_mail_q || !k::experts_rdna_iq_fast_gu_preq(W.blob, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], C, c.F,
+                                                                W.sg, W.su, c.gate_cap, c.up_cap, W.h16, g_s))
+#endif
             k::experts_gate_up_swiglu(W.blob, W.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], W.xq, C, c.F, W.sg, W.su,
                                       c.gate_cap, c.up_cap, W.h16, g_s);
             k::experts_down(W.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
@@ -6257,11 +6296,50 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                                                      (const uint32_t*) (sl + T.hml.y_word), (const uint32_t*) T.hmail_d0,
                                                      (uint32_t*) (T.hmail_d0 + T.hml.err), c.K, C, Ly.h_mlp, Ly.sc_mlp,
                                                      ab ? nullptr : W.r, W.h, g_s);
-                else if (T.hip_mail_fix)
+                else if (T.hip_mail_fix) {
+#if !defined(MAYA_HIP_WAVE64)
+                    static const bool fuse_cr = !(getenv("IK2_HIP_FUSE_CR") && !std::atoi(getenv("IK2_HIP_FUSE_CR")));
+                    const bool can_fuse_next = fuse_cr && !ab && !ts && c.n_pass == 1 && (C & 3) == 0 &&
+                                               (C >> 2) <= 1152 && nb < k::kResMax &&
+                                               (((uintptr_t) W.y32 | (uintptr_t) (sl + T.hml.rows) |
+                                                 (uintptr_t) Ly.h_mlp | (uintptr_t) Ly.sc_mlp | (uintptr_t) W.r |
+                                                 (uintptr_t) W.h) & 15u) == 0;
+                    const bool next_is_layer = can_fuse_next && vis + 1 < c.n_visit && M.V[vis + 1].pass == 0 &&
+                                               M.V[vis + 1].l > 0;
+                    const bool next_is_head = can_fuse_next && vis + 1 == c.n_visit && out_mode != OutMode::kNone;
+                    if (next_is_layer) {
+                        const Layer& Ln = M.L[M.V[vis + 1].l];
+                        k::ResStates nst{};
+                        for (int i = 0; i < nb; ++i) nst.st[i] = blk(i);
+                        const float* nnw[3] = {Ln.sliding ? Ln.attn_norm : Ln.q_in_norm,
+                                               Ln.sliding ? Ln.attn_norm : Ln.k_in_norm,
+                                               Ln.sliding ? Ln.attn_norm : Ln.v_in_norm};
+                        k::RmsOuts nouts{};
+                        for (int j = 0; j < Ln.n_res_q; ++j) nouts.w[j] = nnw[j], nouts.y32[j] = x3[j];
+                        k::hip_mail_wait_combine_res_rms_i32(
+                            W.blob, W.y32, W.inv, W.wt, (const int32_t*) (sl + T.hml.rows),
+                            (const uint32_t*) (sl + T.hml.y_word), (const uint32_t*) T.hmail_d0,
+                            (uint32_t*) (T.hmail_d0 + T.hml.err), c.K, C, Ly.h_mlp, Ly.sc_mlp, W.r, W.h, nst, nb,
+                            Ln.res_score, Ln.n_res_q, 1e-6f, c.eps, nouts, g_s);
+                        hip_pre_normed = true;
+                    } else if (next_is_head) {
+                        k::ResStates nst{};
+                        for (int i = 0; i < nb; ++i) nst.st[i] = blk(i);
+                        k::RmsOuts nouts{};
+                        nouts.w[0] = M.out_norm, nouts.y32[0] = W.xq;
+                        k::hip_mail_wait_combine_res_rms_i32(
+                            W.blob, W.y32, W.inv, W.wt, (const int32_t*) (sl + T.hml.rows),
+                            (const uint32_t*) (sl + T.hml.y_word), (const uint32_t*) T.hmail_d0,
+                            (uint32_t*) (T.hmail_d0 + T.hml.err), c.K, C, Ly.h_mlp, Ly.sc_mlp, W.r, W.h, nst, nb,
+                            M.out_res_score, 1, 1e-6f, c.eps, nouts, g_s);
+                        hip_head_normed = true;
+                    } else
+#endif
                     k::hip_mail_combine_conv_sum_i32(W.blob, W.y32, W.inv, W.wt, (const int32_t*) (sl + T.hml.rows),
                                                      (const uint32_t*) (sl + T.hml.y_word), (const uint32_t*) T.hmail_d0,
                                                      (uint32_t*) (T.hmail_d0 + T.hml.err), c.K, C, Ly.h_mlp, Ly.sc_mlp,
                                                      ab ? nullptr : W.r, W.h, g_s);
+                }
                 else
                     k::hip_mail_combine_conv_sum(W.blob, W.y32, W.inv, W.wt, (const float*) (sl + T.hml.rows),
                                                  (const uint32_t*) (sl + T.hml.y_word), (const uint32_t*) T.hmail_d0,
@@ -6295,12 +6373,22 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
     }
     if (out_mode == OutMode::kNone) return;
     {   // the head
+#ifdef MAYA_USE_HIP
+        if (!hip_head_normed) {
+#endif
         k::ResStates st{};
         for (int i = 0; i < nb; ++i) st.st[i] = blk(i);
         st.st[nb] = W.h;
         k::RmsOuts outs{};
+#ifdef MAYA_USE_HIP
+        outs.w[0] = M.out_norm, outs.y32[0] = W.xq;
+#else
         outs.w[0] = M.out_norm, outs.y16[0] = W.x16, outs.y32[0] = W.xq;
+#endif
         k::attn_res_rms_f16(st, nb + 1, M.out_res_score, 1, 1, C, 1e-6f, c.eps, outs, g_s);
+#ifdef MAYA_USE_HIP
+        }
+#endif
         if (g_taps)
             CU(cudaMemcpyAsync(g_taps + (size_t) g_final_tap * g_taps_ld * C, W.xq, Cb, cudaMemcpyDeviceToDevice, g_s));
         mv1(M.out_w, W.xq, W.logits);
@@ -7662,7 +7750,17 @@ void wl_init(Model& M) {
     add("res", W.res, Tm * row, R * row, true), add("a", W.a, Tm * row, R * row, true), add("xq", W.xq, Tm * row, R * row, true);
     add("xk", W.xk, Tm * row, R * row, true), add("xv", W.xv, Tm * row, R * row, true), add("lp_pre", W.lp_pre, Tm * row, R * row, true);
 #ifdef MAYA_USE_HIP
-    if (!hip_peer_wl) {
+    if (hip_peer_wl) {
+        add("y32", W.y32, std::max<size_t>(64, Tb) * row, R * row, true);
+        const size_t lg_keep = g_attn_mma
+            ? (size_t) 56 << 20
+            : ((size_t) 8 * c.H * (size_t) W.ctx + (size_t) 8 * c.H * 128 * 130) * 4;
+        add("lg", W.lg, W.lg_cap * 4, lg_keep, g_attn_mma != 0);
+        add("gu32", W.gu32, W.gu32_bytes, std::max<size_t>(W.gu32_bytes / Tm * R, (size_t) 24 << 20), true);
+        add("ex16", W.ex16, Tb * C * 2, R * C * 2, true);
+        if (!g_off_draft) add("w16", W.w16, (size_t) 2 * c.F * C * 2, 0, false);
+        add("h16", W.h16, std::max<size_t>(64, Tb) * c.F * 2, std::max<size_t>(64, R) * c.F * 2, true);
+    } else {
 #endif
     add("y32", W.y32, std::max<size_t>(64, Tb) * row, R * row, false);
     if (c.n_pass > 1) {   // (their parts follow one another by the rows a forward has: a token's are the first)
@@ -8719,12 +8817,25 @@ void two_peer_tok_launches(const Model& M, TwoGpu& T) {
         uint64_t* ts = T.hip_mail_trace ? ((uint64_t*) (T.hmail_d1 + T.hml.trace) + (size_t) vis * 8) : nullptr;
         if (ts) k::hip_mail_stamp(ts + 4, T.s);
 #if !defined(MAYA_HIP_WAVE64)
-        if (!T.hip_mail_q8 && !T.hip_mail_f16 && !ts && c.E <= 512 && c.K <= k::kOffMaxK && (C & 3) == 0) {
+        const bool hip_fuse_r = !T.hip_mail_q8 && !T.hip_mail_f16 && !ts && c.E <= 512 && c.K <= k::kOffMaxK &&
+                                (C & 3) == 0;
+        static const bool hip_mail_q_en = !(getenv("IK2_HIP_MAIL_Q") && !std::atoi(getenv("IK2_HIP_MAIL_Q")));
+        void* qx0 = hip_fuse_r && hip_mail_q_en ? k::experts_rdna_iq_fast_qx_ptr(phys_dev(0)) : nullptr;
+        void* qx1 = hip_fuse_r && hip_mail_q_en ? k::experts_rdna_iq_fast_qx_ptr(phys_dev(T.dev)) : nullptr;
+        const bool hip_mail_q = qx0 && qx1 && (C & 31) == 0 &&
+                                k::experts_rdna_iq_fast_fits_gu(Ly.ty[0], Ly.ty[1], C);
+        if (hip_mail_q) {
+            k::hip_mail_recv_route_q(sl + T.hml.x, sl + T.hml.aux, (const uint32_t*) (sl + T.hml.x_word), gen_d, err_d,
+                                     C, c.K, T.ftab.empty() ? T.tab[l] : T.ftab[l], T.sc[0][l], T.sc[1][l], T.sc[2][l],
+                                     qx1, rtop, rw, T.blob, T.tok, T.inv, T.sg, T.su, T.wt, T.s);
+        } else if (hip_fuse_r) {
             k::hip_mail_recv_route((const float*) (sl + T.hml.x), (const float*) (sl + T.hml.aux),
                                    (const uint32_t*) (sl + T.hml.x_word), gen_d, err_d, C, c.E, c.K, c.route_scale,
                                    T.bias[l], T.ftab.empty() ? T.tab[l] : T.ftab[l], T.sc[0][l], T.sc[1][l], T.sc[2][l],
                                    T.xq, rtop, rw, T.blob, T.tok, T.inv, T.sg, T.su, T.wt, T.s);
         } else {
+#else
+        const bool hip_mail_q = false;
 #endif
         if (T.hip_mail_q8)
             k::hip_mail_recv_q8((const uint8_t*) (sl + T.hml.x), (const float*) (sl + T.hml.aux),
@@ -8742,8 +8853,10 @@ void two_peer_tok_launches(const Model& M, TwoGpu& T) {
         }
 #endif
         peer_fetch(M, l, T, T.blob, rtop);
-        k::experts_gate_up_swiglu(T.blob, T.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], T.xq, C, c.F, T.sg, T.su,
-                                  c.gate_cap, c.up_cap, T.h16, T.s);
+        if (!hip_mail_q || !k::experts_rdna_iq_fast_gu_preq(T.blob, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], C, c.F,
+                                                            T.sg, T.su, c.gate_cap, c.up_cap, T.h16, T.s))
+            k::experts_gate_up_swiglu(T.blob, T.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], T.xq, C, c.F, T.sg, T.su,
+                                      c.gate_cap, c.up_cap, T.h16, T.s);
         k::experts_down(T.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], T.h16, C, c.F, T.y32, T.s);
         if (ts) k::hip_mail_stamp(ts + 6, T.s);
         if (T.hip_mail_q8 == 1)

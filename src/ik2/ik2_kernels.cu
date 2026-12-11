@@ -454,6 +454,75 @@ __global__ void prep_qkv_r_impl_kernel(float* q, const float* q_clip, const floa
     }
 }
 
+#if defined(MAYA_USE_HIP) && !defined(MAYA_HIP_WAVE64)
+// AMD RDNA3: 4 warps/block (128 threads) for prep_qkv_r + vectorized 128-bit 4-warp sink dot product.
+// Fixed (ws[0]+ws[1])+(ws[2]+ws[3]) reduction order keeps T=1 (off) and T=B+1 (on) bit-identical.
+template <class KV>
+__global__ void __launch_bounds__(128)
+prep_qkv_r_hip_kernel(float* q, const float* q_clip, const float* k_in, KV* kc, const float* v_in, KV* vc,
+                      float* r, const float* r_clip, int T, int H, int KVh, int D, int d_rel, float qk_clip,
+                      float rel_clip, float eps, const int* pos, float alpha, float n_floor, int pos0, int kv_cap,
+                      float k_scale, float v_scale, const int* pos0_d, uint16_t* q16, const uint16_t* sink_w,
+                      const float* sink_x, int sink_k, float* sink_y, int q_ld, int r_ld, int n_prep_blk) {
+    if (pos0_d) pos0 = *pos0_d;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int per_tok = 2 * H + 2 * KVh;
+    if (q_ld <= 0) q_ld = H * D;
+    if (r_ld <= 0) r_ld = H * d_rel;
+    if ((int) blockIdx.x >= n_prep_blk) {
+        const int i = (int) blockIdx.x - n_prep_blk;
+        const int t = i / H, h = i % H;
+        if (!sink_w || t >= T) return;
+        const uint4* w8 = (const uint4*) (sink_w + (size_t) h * sink_k);
+        const float4* x4 = (const float4*) (sink_x + (size_t) t * sink_k);
+        const int n8 = sink_k >> 3;
+        float a = 0.0f;
+        for (int j = tid; j < n8; j += 128) {
+            const uint4 wv = __ldg(w8 + j);
+            const float4 x0 = __ldg(x4 + 2 * j);
+            const float4 x1 = __ldg(x4 + 2 * j + 1);
+            const float2 f0 = u32_to_f2(wv.x), f1 = u32_to_f2(wv.y), f2 = u32_to_f2(wv.z), f3 = u32_to_f2(wv.w);
+            a = fmaf(f0.x, x0.x, a); a = fmaf(f0.y, x0.y, a);
+            a = fmaf(f1.x, x0.z, a); a = fmaf(f1.y, x0.w, a);
+            a = fmaf(f2.x, x1.x, a); a = fmaf(f2.y, x1.y, a);
+            a = fmaf(f3.x, x1.z, a); a = fmaf(f3.y, x1.w, a);
+        }
+        a = wsum(a);
+        __shared__ float ws[4];
+        if (lane == 0) ws[warp] = a;
+        __syncthreads();
+        if (tid == 0) sink_y[(size_t) t * H + h] = (ws[0] + ws[1]) + (ws[2] + ws[3]);
+        return;
+    }
+    const int gid = (int) blockIdx.x * 4 + warp;
+    if (gid >= T * per_tok) return;
+    const int t = gid / per_tok, rem = gid % per_tok;
+    const float tau = pos ? (1.0f + alpha * logf(fmaxf(1.0f, ((float) pos[t] + 1.0f) / n_floor))) : 1.0f;
+    if (rem < H) {
+        const int h = rem;
+        float* qp = q + (size_t) t * q_ld + (size_t) h * D;
+        l2clip_warp(qp, q_clip ? q_clip + (size_t) h * D : nullptr, qp, q16 ? q16 + ((size_t) t * H + h) * D : nullptr,
+                    D, qk_clip, tau);
+    } else if (rem < H + KVh) {
+        const int kv = rem - H;
+        const int slot = kv_cap > 0 ? (pos0 + t) % kv_cap : (pos0 + t);
+        const float* kp = k_in + ((size_t) t * KVh + kv) * D;
+        KV* kdst = kc + ((size_t) slot * KVh + kv) * D;
+        store_k_warp(kp, kdst, D, qk_clip, k_scale);
+    } else if (rem < H + 2 * KVh) {
+        const int kv = rem - H - KVh;
+        const int slot = kv_cap > 0 ? (pos0 + t) % kv_cap : (pos0 + t);
+        const float* vp = v_in + ((size_t) t * KVh + kv) * D;
+        KV* vdst = vc + ((size_t) slot * KVh + kv) * D;
+        store_v_warp(vp, vdst, D, eps, v_scale);
+    } else {
+        const int h = rem - H - 2 * KVh;
+        float* rp = r + (size_t) t * r_ld + (size_t) h * d_rel;
+        l2clip_warp(rp, r_clip ? r_clip + (size_t) h * d_rel : nullptr, rp, nullptr, d_rel, rel_clip, tau);
+    }
+}
+#endif
+
 __global__ void l2clip_kernel(const float* x, const float* scale, int G, int D, float th, const int* pos, float alpha,
                               float n_floor, float* y) {
     MAYA_SHARED(float, sh, 128);
@@ -10411,12 +10480,10 @@ static void q6k_cols(const uint8_t* W, int N, int K, const float* x, int x_ld, i
 #if !defined(MAYA_HIP_WAVE64)
     if (g_q6_rdna && ((uintptr_t) x & 15) == 0 && (x_ld & 3) == 0) {
         if (T == 1) {
-            if (N <= 12544) {
-                MAYA_LAUNCH((unsigned) ((N + 1) / 2), 64, s, mv_q6k_rdna_t1_kernel<2, 1, false, false>)(W, N, K, x, y);
-            } else if (N > 65536) {
+            if (N >= 4096) {
                 MAYA_LAUNCH((unsigned) ((N + 3) / 4), 128, s, mv_q6k_rdna_t1_kernel<4, 1, false, false>)(W, N, K, x, y);
             } else {
-                MAYA_LAUNCH((unsigned) ((N + 15) / 16), 128, s, mv_q6k_rdna_t1_kernel<4, 4, false, false>)(W, N, K, x, y);
+                MAYA_LAUNCH((unsigned) ((N + 1) / 2), 64, s, mv_q6k_rdna_t1_kernel<2, 1, false, false>)(W, N, K, x, y);
             }
             check("mv_q6k_rdna_t1");
             return;
@@ -10544,20 +10611,18 @@ bool mv_blocks_conv(int type, const uint8_t* W, int N, int K, const float* x, fl
     if (g_q6_rdna && q6k_cols_fits(type, K, x, 1) && (((uintptr_t) x | (uintptr_t) a0.x | (uintptr_t) a1.x) & 15) == 0) {
         if (has_alt) {
             if (((a0.r0 | a0.n | a1.r0 | a1.n) & 3) != 0) return false;
-            if (N <= 12544) {
-                MAYA_LAUNCH((unsigned) ((N + 1) / 2), 64, s, mv_q6k_rdna_t1_kernel<2, 1, true, true>)(W, N, K, x, y, c0, c1, a0, a1);
+            if (N >= 4096) {
+                MAYA_LAUNCH((unsigned) ((N + 3) / 4), 128, s, mv_q6k_rdna_t1_kernel<4, 1, true, true>)(W, N, K, x, y, c0, c1, a0, a1);
             } else {
-                MAYA_LAUNCH((unsigned) ((N + 15) / 16), 128, s, mv_q6k_rdna_t1_kernel<4, 4, true, true>)(W, N, K, x, y, c0, c1, a0, a1);
+                MAYA_LAUNCH((unsigned) ((N + 1) / 2), 64, s, mv_q6k_rdna_t1_kernel<2, 1, true, true>)(W, N, K, x, y, c0, c1, a0, a1);
             }
             check("mv_q6k_rdna_t1_conv_alt");
             return true;
         }
-        if (N <= 12544) {
-            MAYA_LAUNCH((unsigned) ((N + 1) / 2), 64, s, mv_q6k_rdna_t1_kernel<2, 1, true, false>)(W, N, K, x, y, c0, c1);
-        } else if (N > 65536) {
+        if (N >= 4096) {
             MAYA_LAUNCH((unsigned) ((N + 3) / 4), 128, s, mv_q6k_rdna_t1_kernel<4, 1, true, false>)(W, N, K, x, y, c0, c1);
         } else {
-            MAYA_LAUNCH((unsigned) ((N + 15) / 16), 128, s, mv_q6k_rdna_t1_kernel<4, 4, true, false>)(W, N, K, x, y, c0, c1);
+            MAYA_LAUNCH((unsigned) ((N + 1) / 2), 64, s, mv_q6k_rdna_t1_kernel<2, 1, true, false>)(W, N, K, x, y, c0, c1);
         }
         check("mv_q6k_rdna_t1_conv");
         return true;
@@ -10639,6 +10704,17 @@ void prep_qkv_r_f16_at(float* q, const float* q_clip, const float* k_in, uint16_
                        float eps, const int* pos, bool log_scale, float alpha, float n_floor, int kv_cap,
                        uint16_t* q16, cudaStream_t s, const uint16_t* sink_w, const float* sink_x, int sink_k,
                        float* sink_y) {
+#if defined(MAYA_USE_HIP) && !defined(MAYA_HIP_WAVE64)
+    if (g_q6_rdna && sink_w && (sink_k & 7) == 0 && (((uintptr_t) sink_w | (uintptr_t) sink_x) & 15) == 0) {
+        const int n_prep = (2 * H + 2 * KV + 3) / 4;
+        MAYA_LAUNCH((unsigned) (n_prep + H), 128, s, prep_qkv_r_hip_kernel<uint16_t>)(
+            q, q_clip, k_in, kc, v_in, vc, r, r_clip, 1, H, KV, D, d_rel, qk_clip, rel_clip, eps,
+            log_scale ? pos : nullptr, alpha, n_floor, 0, kv_cap, 1.0f, 1.0f, pos, q16, sink_w, sink_x, sink_k,
+            sink_y, 0, 0, n_prep);
+        check("prep_qkv_r_f16_at");
+        return;
+    }
+#endif
     MAYA_LAUNCH((unsigned) (2 * H + 2 * KV + (sink_w ? H : 0)), 32, s, prep_qkv_r_impl_kernel<uint16_t>)(
         q, q_clip, k_in, kc, v_in, vc, r, r_clip, 1, H, KV, D, d_rel, qk_clip, rel_clip, eps, log_scale ? pos : nullptr,
         alpha, n_floor, 0, kv_cap, 1.0f, 1.0f, pos, q16, sink_w, sink_x, sink_k, sink_y);
@@ -10649,6 +10725,17 @@ void prep_qkv_r_fp8_at(float* q, const float* q_clip, const float* k_in, uint8_t
                        float eps, const int* pos, bool log_scale, float alpha, float n_floor, int kv_cap,
                        float k_scale, float v_scale, uint16_t* q16, cudaStream_t s, const uint16_t* sink_w,
                        const float* sink_x, int sink_k, float* sink_y) {
+#if defined(MAYA_USE_HIP) && !defined(MAYA_HIP_WAVE64)
+    if (g_q6_rdna && sink_w && (sink_k & 7) == 0 && (((uintptr_t) sink_w | (uintptr_t) sink_x) & 15) == 0) {
+        const int n_prep = (2 * H + 2 * KV + 3) / 4;
+        MAYA_LAUNCH((unsigned) (n_prep + H), 128, s, prep_qkv_r_hip_kernel<uint8_t>)(
+            q, q_clip, k_in, kc, v_in, vc, r, r_clip, 1, H, KV, D, d_rel, qk_clip, rel_clip, eps,
+            log_scale ? pos : nullptr, alpha, n_floor, 0, kv_cap, k_scale, v_scale, pos, q16, sink_w, sink_x, sink_k,
+            sink_y, 0, 0, n_prep);
+        check("prep_qkv_r_fp8_at");
+        return;
+    }
+#endif
     MAYA_LAUNCH((unsigned) (2 * H + 2 * KV + (sink_w ? H : 0)), 32, s, prep_qkv_r_impl_kernel<uint8_t>)(
         q, q_clip, k_in, kc, v_in, vc, r, r_clip, 1, H, KV, D, d_rel, qk_clip, rel_clip, eps, log_scale ? pos : nullptr,
         alpha, n_floor, 0, kv_cap, k_scale, v_scale, pos, q16, sink_w, sink_x, sink_k, sink_y);
@@ -11107,6 +11194,17 @@ void prep_qkv_r_fp8_block(float* q, int q_ld, const float* q_clip, const float* 
                           float qk_clip, float rel_clip, float eps, const int* pos, bool log_scale, float alpha,
                           float n_floor, int kv_cap, float k_scale, float v_scale, uint16_t* q16, cudaStream_t s,
                           const uint16_t* sink_w, const float* sink_x, int sink_k, float* sink_y) {
+#if defined(MAYA_USE_HIP) && !defined(MAYA_HIP_WAVE64)
+    if (g_q6_rdna && sink_w && (sink_k & 7) == 0 && (((uintptr_t) sink_w | (uintptr_t) sink_x) & 15) == 0) {
+        const int n_prep = (T * (2 * H + 2 * KV) + 3) / 4;
+        MAYA_LAUNCH((unsigned) (n_prep + T * H), 128, s, prep_qkv_r_hip_kernel<uint8_t>)(
+            q, q_clip, k_in, kc, v_in, vc, r, r_clip, T, H, KV, D, d_rel, qk_clip, rel_clip, eps,
+            log_scale ? pos : nullptr, alpha, n_floor, 0, kv_cap, k_scale, v_scale, pos, q16, sink_w, sink_x, sink_k,
+            sink_y, q_ld, r_ld, n_prep);
+        check("prep_qkv_r_fp8_block");
+        return;
+    }
+#endif
     MAYA_LAUNCH((unsigned) (T * (2 * H + 2 * KV) + (sink_w ? T * H : 0)), 32, s, prep_qkv_r_impl_kernel<uint8_t>)(
         q, q_clip, k_in, kc, v_in, vc, r, r_clip, T, H, KV, D, d_rel, qk_clip, rel_clip, eps, log_scale ? pos : nullptr,
         alpha, n_floor, 0, kv_cap, k_scale, v_scale, pos, q16, sink_w, sink_x, sink_k, sink_y, q_ld, r_ld);
@@ -11117,6 +11215,17 @@ void prep_qkv_r_f16_block(float* q, int q_ld, const float* q_clip, const float* 
                           float qk_clip, float rel_clip, float eps, const int* pos, bool log_scale, float alpha,
                           float n_floor, int kv_cap, uint16_t* q16, cudaStream_t s, const uint16_t* sink_w,
                           const float* sink_x, int sink_k, float* sink_y) {
+#if defined(MAYA_USE_HIP) && !defined(MAYA_HIP_WAVE64)
+    if (g_q6_rdna && sink_w && (sink_k & 7) == 0 && (((uintptr_t) sink_w | (uintptr_t) sink_x) & 15) == 0) {
+        const int n_prep = (T * (2 * H + 2 * KV) + 3) / 4;
+        MAYA_LAUNCH((unsigned) (n_prep + T * H), 128, s, prep_qkv_r_hip_kernel<uint16_t>)(
+            q, q_clip, k_in, kc, v_in, vc, r, r_clip, T, H, KV, D, d_rel, qk_clip, rel_clip, eps,
+            log_scale ? pos : nullptr, alpha, n_floor, 0, kv_cap, 1.0f, 1.0f, pos, q16, sink_w, sink_x, sink_k,
+            sink_y, q_ld, r_ld, n_prep);
+        check("prep_qkv_r_f16_block");
+        return;
+    }
+#endif
     MAYA_LAUNCH((unsigned) (T * (2 * H + 2 * KV) + (sink_w ? T * H : 0)), 32, s, prep_qkv_r_impl_kernel<uint16_t>)(
         q, q_clip, k_in, kc, v_in, vc, r, r_clip, T, H, KV, D, d_rel, qk_clip, rel_clip, eps, log_scale ? pos : nullptr,
         alpha, n_floor, 0, kv_cap, 1.0f, 1.0f, pos, q16, sink_w, sink_x, sink_k, sink_y, q_ld, r_ld);
