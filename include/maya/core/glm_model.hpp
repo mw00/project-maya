@@ -413,7 +413,9 @@ public:
     bool tp_p2p_on() const;
     bool load_pack_tp(const std::string& pack_dir, int64_t max_ctx, const std::vector<int>& devs, std::string& err);
     bool tp_plan(const std::string& pack_dir, int n, std::vector<TpSlice>& out, std::string& err,
-                 bool shard_head = false);
+                 bool shard_head = false, double* max_member_bytes = nullptr);
+    bool tp_plan_fits(const std::string& pack_dir, int64_t max_ctx, const std::vector<int>& devs, bool& p2p_ok,
+                      bool& fits);
     /// a loaded tensor's TP cut: 0 whole, 1 rows [a0, a1), 2 columns [a0, a1) (elements of ne0), 3 not on this member
     struct TpCut {
         int mode = 0;
