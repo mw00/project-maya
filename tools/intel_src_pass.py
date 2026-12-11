@@ -291,7 +291,10 @@ LINE_PATCH = {
         (4337, "cudaMemcpyFromSymbol(&n, g_wait_timeouts, sizeof n) != cudaSuccess", "true"),
     ),
     "src/ds4/ds4_pdl.cuh": (   # (a kernel through a pointer: none on Intel - pdl_calls makes every call a plain launch)
-        (57, "kernel<<<grid, block, smem, s>>>(std::forward<A>(args)...);",
+        (187, "kernel<<<grid, block, smem, s>>>(std::forward<A>(args)...);",
+         "    static_assert(sizeof...(P) + 1 == 0, \"Intel: a kernel is named at its launch (intel_src_pass.py pdl_calls)\");",
+         True),
+        (197, "kernel<<<grid, block, smem, s>>>(std::forward<A>(args)...);",
          "    static_assert(sizeof...(P) + 1 == 0, \"Intel: a kernel is named at its launch (intel_src_pass.py pdl_calls)\");",
          True),
     ),
