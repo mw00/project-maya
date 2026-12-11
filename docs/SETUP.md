@@ -48,7 +48,7 @@ It first asks which model to set up:
   fit instead, on huge pages split across the CPU sockets' memory - measured no faster than the page cache). Prompts
   go through in chunks of 8192 tokens, also where tensor parallel falls back to one GPU per layer group (the engine's
   own width says `tensor parallel 2 -> 1` in the log, as with the Maya quants; a `--tp` you asked for that the pack's
-  shapes do not split in is an error instead of that fall-back, `MAYA_DS4_TP_FALLBACK=1` takes it back) - before
+  shapes do not split in warns loudly and names the ways out, `MAYA_DS4_TP_ERROR=1` makes it stop at start instead) - before
   v1.1.17 those ran every prompt in windows of 16 tokens,
   an order of magnitude slower on long prompts (a community measurement, 7x RTX 3090, Maya-S read in place: 32K tokens
   99 tokens/s in windows, 1010 in chunks). The GGUFs have no DSpark drafter and no vision tower.

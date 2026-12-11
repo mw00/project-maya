@@ -4222,20 +4222,21 @@ struct Model::Impl {
             }
             tp_uneven = std::strcmp(v, "1") == 0;
         }
-        // MAYA_DS4_TP_FALLBACK=1 (or DS4_TP_FALLBACK): a width --tp asked for and the pack's shapes do not split in
-        // falls back to the widest that does, with the log line below - the layer split at the bottom of it, as it
-        // always did.  Without it that width is an error instead: a group asked for and quietly not formed leaves the
-        // user running a layout they did not choose (the engine's own default width still falls back, the automatic
-        // layout it always was)
-        bool tp_fallback = false;
-        const char* tpf = std::getenv("MAYA_DS4_TP_FALLBACK");
-        if (tpf == nullptr) tpf = std::getenv("DS4_TP_FALLBACK");
-        if (const char* v = tpf) {
+        // A width --tp asked for that the pack's shapes do not split in falls back to the widest that does, with the
+        // log line below - the layer split at the bottom of it, as it always did - and the warning above saying so.
+        // Configs written by earlier setups carry such a --tp (write_config_ds4 put 2 on every two-GPU DeepSeek
+        // config, GGUF quants included), so stopping at start would take them all out until each was re-run through
+        // setup: the fall-back stays the default.  MAYA_DS4_TP_ERROR=1 (or DS4_TP_ERROR) makes it an error instead,
+        // for whoever would rather hear it at start than read a log line.
+        bool tp_error = false;
+        const char* tpe = std::getenv("MAYA_DS4_TP_ERROR");
+        if (tpe == nullptr) tpe = std::getenv("DS4_TP_ERROR");
+        if (const char* v = tpe) {
             if (std::strcmp(v, "1") != 0 && std::strcmp(v, "0") != 0) {
-                err = std::string("DS4_TP_FALLBACK=") + v + ": 1 or 0";
+                err = std::string("DS4_TP_ERROR=") + v + ": 1 or 0";
                 return false;
             }
-            tp_fallback = std::strcmp(v, "1") == 0;
+            tp_error = std::strcmp(v, "1") == 0;
         }
         if (pk.gguf && tp > 1) {
             int blk = 32;
@@ -4277,12 +4278,11 @@ struct Model::Impl {
             while (tp > 1 && ((uneven ? g.ff / blk < tp : (g.ff % tp != 0 || (g.ff / tp) % blk != 0 || (g.ff / tp) % 128 != 0)) ||
                               (!uneven_heads && (g.heads % tp != 0 || g.o_groups % tp != 0))))
                 --tp;
-            // (--tp asked for this width and the shapes do not split in it: an error, not a quiet change of shape - a
-            // reader who missed the one log line below ran a layout they did not ask for, the layer split when nothing
-            // fit.  One GPU picked keeps the fall-back: no group of 2 forms there whatever the shapes, the layout is
-            // the one GPU's either way.  The engine's own default width, and MAYA_DS4_TP_FALLBACK=1, still take the
-            // widest that fits, as before)
-            if (!tp_why.empty() && o.tp_given && !tp_fallback && devs.size() > 1) {
+            // (--tp asked for this width and the shapes do not split in it: warned about loudly, naming the reason
+            // and the ways out, then the widest that fits - so a config written by an earlier setup keeps starting.
+            // MAYA_DS4_TP_ERROR=1 makes it an error instead.  One GPU picked keeps the fall-back: no group of 2 forms
+            // there whatever the shapes, the layout is the one GPU's either way.)
+            if (!tp_why.empty() && o.tp_given && devs.size() > 1) {
                 std::string ways;   // the smaller widths the shapes do take, and the settings that widen what they do
                 for (int w = 2; w <= o.tp; ++w)
                     if ((uneven ? g.ff / blk >= w : (g.ff % w == 0 && (g.ff / w) % blk == 0 && (g.ff / w) % 128 == 0)) &&
@@ -4303,14 +4303,19 @@ struct Model::Impl {
                     err += "DS4_TP_UNEVEN_HEADS=1: the heads over the members that take them; ";
                 if (uneven_takes && !heads_fit && !uneven_heads && !ff_fits)
                     err += "MAYA_DS4_TP_GGUF_UNEVEN=1 with DS4_TP_UNEVEN_HEADS=1; ";
-                err += "MAYA_DS4_TP_FALLBACK=1: the widest that fits - here " + std::to_string(tp) +
-                      (tp > 1 ? "" : ", each GPU its own layers") + ")";
-                return false;
+                while (!err.empty() && err.back() == ' ') err.pop_back();   // (no "; )" when the last way out ends in one)
+                if (!err.empty() && err.back() == ';') err.pop_back();
+                while (!err.empty() && err.back() == ' ') err.pop_back();
+                err += ")";
+                if (tp_error) return false;   // (MAYA_DS4_TP_ERROR=1: hear it at start rather than read it in a log)
+                // (the default: warn, naming the reason and the ways out, then fall back - configs written by earlier
+                //  setups carry such a --tp and must keep starting; the warning says how to make it an error)
+                std::fprintf(stderr, "ds4: WARNING - %s (MAYA_DS4_TP_ERROR=1: make this an error)\n", err.c_str());
+                err.clear();
             }
             if (tp != o.tp)
-                std::fprintf(stderr, "ds4: tensor parallel %d -> %d: %s (%s)%s\n", o.tp, tp, tp_why.c_str(),
-                             tp > 1 ? "the widest that fits" : "each GPU its own layers",
-                             tp_fallback ? " (DS4_TP_FALLBACK)" : "");
+                std::fprintf(stderr, "ds4: tensor parallel %d -> %d: %s (%s)\n", o.tp, tp, tp_why.c_str(),
+                             tp > 1 ? "the widest that fits" : "each GPU its own layers");
             if (uneven && tp > 1) {
                 tp_blk = blk;
                 int f0 = 0, fa = 0, fb = 0;
