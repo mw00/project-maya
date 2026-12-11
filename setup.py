@@ -623,27 +623,74 @@ def nvcc_takes_vs2026(nvcc):
     return v is not None and v >= VS2026_MIN_CUDA    # unknown toolkit: False, the same requirement as CUDA 12.x
 
 
+def _vs_version(s) -> tuple[int, ...]:
+    nums = [int(x) for x in re.findall(r"\d+", str(s or ""))]
+    return tuple(nums) if nums else (0,)
+
+
 def find_vcvars(cuda=True, nvcc=None):
-    """Visual Studio's vcvars64.bat for a build, newest first.
-    CUDA (the default) asks for 2019/2022 only ([16,18)): a newer one (2026 = version 18) installed next to them
-    must not be picked ("unsupported Microsoft Visual Studio version"), and with only a newer one there is none.
-    Given `nvcc` of CUDA 13.2 or newer - the release whose install guide first supports VS 2026's toolset - 2026
-    is taken as well, but an installed older VS stays the pick: such a PC often has a CUDA 12.x toolkit next to
-    the 13.2+ one, and 12.x takes only the older VS - the older one fits every toolkit the PC has.
-    ROCm's clang (the HIP build: cuda=False) takes a newer one too, 2019/2022 first.  A standalone vswhere on PATH
-    is used when the Visual Studio Installer's copy is missing; both use the same component and version filters."""
+    """Visual Studio's vcvars64.bat for a build, highest compatible version first (VS 2022 before VS 2026 when allowed,
+    and VS 2019 last).
+    vswhere -latest sorts by install/update timestamp rather than version, which picks VS 2019 over VS 2022 when 2019
+    was touched more recently (#1678).  We query -all -format json and sort by installationVersion, falling back to
+    per-range -latest queries if JSON output is unavailable.
+    CUDA (the default) takes VS 2022 (17.x) and VS 2019 (16.x), excluding VS 2026 (18.x) unless `nvcc` is CUDA 13.2
+    or newer; even then VS 2022 stays preferred over VS 2026 because a PC often has a CUDA 12.x toolkit beside 13.2+.
+    ROCm's clang (the HIP build: cuda=False) takes VS 2026 too, after VS 2022.  A standalone vswhere on PATH is used
+    when the Visual Studio Installer's copy is missing; both use the same component and version filters."""
     vswhere = Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Microsoft Visual Studio/Installer/vswhere.exe"
     if not vswhere.is_file():
         located = shutil.which("vswhere.exe")
         if not located:
             return None
         vswhere = Path(located)
-    ranges = [["-version", "[16.0,18.0)"]]
+    req = ["-prerelease", "-products", "*", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"]
+
+    def pick_from(entries):
+        by_bucket = {17: [], 18: [], 16: []}
+        for e in entries:
+            if not isinstance(e, dict):
+                continue
+            p = str(e.get("installationPath") or "").strip()
+            if not p:
+                continue
+            v = Path(p) / "VC/Auxiliary/Build/vcvars64.bat"
+            if not v.exists():
+                continue
+            ver = _vs_version(e.get("installationVersion"))
+            major = ver[0]
+            if major == 17:
+                by_bucket[17].append((ver, v))
+            elif major >= 18:
+                by_bucket[18].append((ver, v))
+            elif major == 16:
+                by_bucket[16].append((ver, v))
+        if by_bucket[17]:
+            by_bucket[17].sort(key=lambda x: x[0], reverse=True)
+            return by_bucket[17][0][1]
+        if by_bucket[18] and (not cuda or nvcc_takes_vs2026(nvcc)):
+            by_bucket[18].sort(key=lambda x: x[0], reverse=True)
+            return by_bucket[18][0][1]
+        if by_bucket[16]:
+            by_bucket[16].sort(key=lambda x: x[0], reverse=True)
+            return by_bucket[16][0][1]
+        return None
+
+    raw = out([str(vswhere), "-all", *req, "-format", "json"]).strip()
+    if raw:
+        try:
+            entries = json.loads(raw)
+        except ValueError:
+            entries = None
+        if isinstance(entries, list):
+            return pick_from(entries)
+
+    ranges = [["-version", "[17.0,18.0)"]]
     if not cuda or nvcc_takes_vs2026(nvcc):
         ranges.append(["-version", "[18.0,)"])
+    ranges.append(["-version", "[16.0,17.0)"])
     for versions in ranges:
-        p = out([str(vswhere), "-latest", "-prerelease", "-products", "*", *versions, "-requires",
-                 "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"]).strip()
+        p = out([str(vswhere), "-latest", *req, *versions, "-property", "installationPath"]).strip()
         v = Path(p) / "VC/Auxiliary/Build/vcvars64.bat" if p else None
         if v and v.exists():
             return v

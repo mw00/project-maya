@@ -1022,10 +1022,12 @@ class WindowsHipSetupTests(unittest.TestCase):
         releases = {str(nvcc): "Cuda compilation tools, release 13.4, V13.4.159\n",
                     str(nvcc12): "Cuda compilation tools, release 12.8, V12.8.93\n"}
 
-        def only_2026(cmd):        # nvcc --version answers; vswhere finds VS 2026 only, never the 2019/2022 range
+        def only_2026(cmd):        # nvcc --version answers; vswhere finds VS 2026 only, never 2019/2022
             if cmd[1:] == ["--version"]:
                 return releases.get(cmd[0], "")
-            return "" if "[16.0,18.0)" in cmd else str(vs)
+            if "-format" in cmd:
+                return json.dumps([{"installationPath": str(vs), "installationVersion": "18.0.12345.0"}])
+            return str(vs) if "[18.0,)" in cmd else ""
         with patch.dict(os.environ, {"ProgramFiles(x86)": str(pf)}), patch.object(maya.S, "out", side_effect=only_2026):
             self.assertIsNone(FIND_VCVARS())                         # CUDA, no toolkit given: 2019/2022 only
             self.assertIsNone(FIND_VCVARS(nvcc=str(nvcc12)))          # CUDA 12.8: its release stops at VS 2022

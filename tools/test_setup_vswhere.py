@@ -1,4 +1,5 @@
 """Visual Studio discovery with an Installer copy of vswhere or a standalone one on PATH. No VS/CUDA required."""
+import json
 import os
 from pathlib import Path
 import sys
@@ -20,21 +21,28 @@ class VswhereDiscovery(unittest.TestCase):
         self.standalone = self.root / "Standalone tools/vswhere.exe"
         self.standalone.parent.mkdir(parents=True)
         self.standalone.touch()
+        self.vs2019 = self.root / "Custom install/2019/BuildTools"
         self.vs2022 = self.root / "Custom install/2022/BuildTools"
+        self.vs2022_newer = self.root / "Custom install/2022/Community"
         self.vs2026 = self.root / "Custom install/2026/BuildTools"
-        for install in (self.vs2022, self.vs2026):
+        for install in (self.vs2019, self.vs2022, self.vs2022_newer, self.vs2026):
             vcvars = install / "VC/Auxiliary/Build/vcvars64.bat"
             vcvars.parent.mkdir(parents=True)
             vcvars.touch()
 
-    def find(self, *, installs=None, locator=True, release="12.8", **kwargs):
-        installs = {"[16.0,18.0)": self.vs2022} if installs is None else installs
+    def find(self, *, entries=None, installs=None, locator=True, release="12.8", json_ok=True, **kwargs):
+        if entries is None and installs is None:
+            entries = [{"installationPath": str(self.vs2022), "installationVersion": "17.12.35707.178"}]
 
         def output(cmd):
             if cmd[1:] == ["--version"]:
                 return f"Cuda compilation tools, release {release}, V{release}.0" if release else ""
+            if "-format" in cmd:
+                if not json_ok:
+                    return ""
+                return json.dumps(entries if entries is not None else [])
             version = cmd[cmd.index("-version") + 1]
-            return str(installs[version]) + "\n" if version in installs else ""
+            return str(installs[version]) + "\n" if installs and version in installs else ""
 
         with patch.dict(os.environ, {"ProgramFiles(x86)": str(self.program_files)}), \
                 patch.object(S.shutil, "which", return_value=str(self.standalone) if locator else None) as which, \
@@ -47,8 +55,8 @@ class VswhereDiscovery(unittest.TestCase):
         self.assertEqual(result, self.vs2022 / "VC/Auxiliary/Build/vcvars64.bat")
         which.assert_called_once_with("vswhere.exe")
         self.assertEqual(out.call_args.args[0], [
-            str(self.standalone), "-latest", "-prerelease", "-products", "*", "-version", "[16.0,18.0)",
-            "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-property", "installationPath"])
+            str(self.standalone), "-all", "-prerelease", "-products", "*",
+            "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-format", "json"])
 
     def test_installer_copy_stays_first(self):
         self.default.parent.mkdir(parents=True)
@@ -70,35 +78,83 @@ class VswhereDiscovery(unittest.TestCase):
         self.assertEqual(result, self.vs2022 / "VC/Auxiliary/Build/vcvars64.bat")
         self.assertEqual(out.call_args.args[0][0], str(self.standalone))
 
+    def test_vs2022_preferred_over_more_recently_updated_vs2019(self):
+        # Issue #1678: vswhere lists VS 2019 first (newer installDate) beside VS 2022.
+        entries = [
+            {"installationPath": str(self.vs2019), "installationVersion": "16.11.35130.168",
+             "installDate": "2026-12-01T00:00:00Z"},
+            {"installationPath": str(self.vs2022), "installationVersion": "17.10.35013.160",
+             "installDate": "2025-06-01T00:00:00Z"},
+            {"installationPath": str(self.vs2022_newer), "installationVersion": "17.12.35707.178",
+             "installDate": "2025-01-01T00:00:00Z"},
+        ]
+        result, _, _ = self.find(entries=entries)
+        self.assertEqual(result, self.vs2022_newer / "VC/Auxiliary/Build/vcvars64.bat")
+
+    def test_vs2026_preferred_over_vs2019_when_allowed(self):
+        entries = [
+            {"installationPath": str(self.vs2019), "installationVersion": "16.11.35130.168"},
+            {"installationPath": str(self.vs2026), "installationVersion": "18.0.12345.0"},
+        ]
+        # CUDA 12.8 cannot use VS 2026 -> falls back to VS 2019
+        result, _, _ = self.find(entries=entries, nvcc="nvcc.exe", release="12.8")
+        self.assertEqual(result, self.vs2019 / "VC/Auxiliary/Build/vcvars64.bat")
+        # CUDA 13.2 accepts VS 2026 -> picks VS 2026 over VS 2019
+        result, _, _ = self.find(entries=entries, nvcc="nvcc.exe", release="13.2")
+        self.assertEqual(result, self.vs2026 / "VC/Auxiliary/Build/vcvars64.bat")
+        # HIP (cuda=False) accepts VS 2026 -> picks VS 2026 over VS 2019
+        result, _, _ = self.find(entries=entries, cuda=False)
+        self.assertEqual(result, self.vs2026 / "VC/Auxiliary/Build/vcvars64.bat")
+
     def test_path_lookup_preserves_cuda_version_limits(self):
+        vs2026_only = [{"installationPath": str(self.vs2026), "installationVersion": "18.0.12345.0"}]
         for release in (None, "12.8", "13.0", "13.1", "13.2"):
             with self.subTest(release=release):
-                result, _, out = self.find(installs={"[18.0,)": self.vs2026}, release=release,
-                                           nvcc="nvcc.exe")
+                result, _, _ = self.find(entries=vs2026_only, release=release, nvcc="nvcc.exe")
                 expected = self.vs2026 / "VC/Auxiliary/Build/vcvars64.bat" if release == "13.2" else None
                 self.assertEqual(result, expected)
-                versions = [call.args[0][call.args[0].index("-version") + 1]
-                            for call in out.call_args_list if "-version" in call.args[0]]
-                self.assertEqual(versions, ["[16.0,18.0)", "[18.0,)"] if release == "13.2" else ["[16.0,18.0)"])
 
     def test_unknown_cuda_keeps_2026_excluded(self):
-        result, _, out = self.find(installs={"[18.0,)": self.vs2026})
+        vs2026_only = [{"installationPath": str(self.vs2026), "installationVersion": "18.0.12345.0"}]
+        result, _, out = self.find(entries=vs2026_only)
         self.assertIsNone(result)
         self.assertEqual(out.call_count, 1)
 
     def test_older_vs_stays_preferred_with_new_cuda(self):
-        result, _, out = self.find(installs={"[16.0,18.0)": self.vs2022, "[18.0,)": self.vs2026},
-                                   nvcc="nvcc.exe", release="13.2")
+        entries = [
+            {"installationPath": str(self.vs2026), "installationVersion": "18.0.12345.0"},
+            {"installationPath": str(self.vs2022), "installationVersion": "17.12.35707.178"},
+        ]
+        result, _, out = self.find(entries=entries, nvcc="nvcc.exe", release="13.2")
         self.assertEqual(result, self.vs2022 / "VC/Auxiliary/Build/vcvars64.bat")
-        self.assertEqual(len([call for call in out.call_args_list if "-version" in call.args[0]]), 1)
+        # VS 2022 matched directly: no nvcc --version call needed
+        self.assertEqual(out.call_count, 1)
 
     def test_hip_can_find_vs2026_on_path(self):
-        result, _, out = self.find(installs={"[18.0,)": self.vs2026}, cuda=False)
+        vs2026_only = [{"installationPath": str(self.vs2026), "installationVersion": "18.0.12345.0"}]
+        result, _, out = self.find(entries=vs2026_only, cuda=False)
         self.assertEqual(result, self.vs2026 / "VC/Auxiliary/Build/vcvars64.bat")
         self.assertFalse(any("--version" in call.args[0] for call in out.call_args_list))
 
+    def test_fallback_when_json_unavailable(self):
+        result, _, out = self.find(
+            json_ok=False,
+            installs={"[17.0,18.0)": self.vs2022, "[16.0,17.0)": self.vs2019},
+        )
+        self.assertEqual(result, self.vs2022 / "VC/Auxiliary/Build/vcvars64.bat")
+        versions = [call.args[0][call.args[0].index("-version") + 1]
+                    for call in out.call_args_list if "-version" in call.args[0]]
+        self.assertEqual(versions, ["[17.0,18.0)"])
+
+        # Only VS 2019 installed with fallback
+        result, _, out = self.find(json_ok=False, installs={"[16.0,17.0)": self.vs2019})
+        self.assertEqual(result, self.vs2019 / "VC/Auxiliary/Build/vcvars64.bat")
+        versions = [call.args[0][call.args[0].index("-version") + 1]
+                    for call in out.call_args_list if "-version" in call.args[0]]
+        self.assertEqual(versions, ["[17.0,18.0)", "[16.0,17.0)"])
+
     def test_no_compatible_cpp_install_returns_none(self):
-        result, _, _ = self.find(installs={})
+        result, _, _ = self.find(entries=[])
         self.assertIsNone(result)
 
     def test_missing_vcvars_is_not_accepted(self):
