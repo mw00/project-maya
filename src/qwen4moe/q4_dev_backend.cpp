@@ -3070,8 +3070,9 @@ class dev_backend final : public q4::backend {
         const bool host_sel = tiers_->needs_prepare() || (!tiers_->profile_out.empty() && !swap_on_);
         q4::thread_pool * cpu_pool = nullptr;
         if (tiers_->has_cpu_ram()) {
-            const int nt = opt_.lane_threads > 0 ? opt_.lane_threads : q4::physical_core_count();
-            cpu_pool     = &q4::thread_pool::for_numa_node(tiers_->ram_numa_node(), std::max(1, nt));
+            const int nt  = opt_.lane_threads > 0 ? opt_.lane_threads : q4::physical_core_count();
+            cpu_ram_pool_ = q4::thread_pool::for_numa_node(tiers_->ram_numa_node(), std::max(1, nt));
+            cpu_pool      = cpu_ram_pool_.get();
         }
 
         // Allocate per-device runtime buffers and populate each part's q4_fwd.
@@ -5878,6 +5879,7 @@ class dev_backend final : public q4::backend {
     std::unique_ptr<q4_expert_tiers> tiers_;
     std::unique_ptr<q4_kv_pages>     pages_;
     std::unique_ptr<q4::thread_pool> step_pool_;
+    std::shared_ptr<q4::thread_pool> cpu_ram_pool_;
     std::unique_ptr<q4_ple_cache>    ple_cache_;
     void *                           ple_pin_base_  = nullptr;
     size_t                           ple_pin_bytes_ = 0;
