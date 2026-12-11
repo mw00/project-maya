@@ -18,7 +18,7 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 | GEN keys | 24 | 30 | 18 | 14 | 16 | 18 | 42 |
 
 - The flag counts are the plan's: every engine's and the 264 distinct ones.
-- docs/SETTINGS.md: 740 rows of its setting tables name a setting (ds4 207, hy4 116, ik2 79, maya 233, mm3 44, shared 61); 1 more names none and is not an item (`Models page: Refusal ablation`). 633 of the rows name an environment variable, 94 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (633).
+- docs/SETTINGS.md: 741 rows of its setting tables name a setting (ds4 207, hy4 116, ik2 79, maya 234, mm3 44, shared 61); 1 more names none and is not an item (`Models page: Refusal ablation`). 634 of the rows name an environment variable, 94 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (634).
 - Branches on a family, an engine_kind or an engine's program name: maya.py 143, serve/server.py 19, serve/models.py 52.
 
 Rows: 117 (done 32, partial 23, planned 35, open 3, n/a 24).
@@ -667,7 +667,7 @@ Several conversations at once (--parallel N, READY multi=, GEN rid=); batched ro
 - Flags: `--parallel` (maya, ds4, mm3, ik2)
 - INFO / STAT keys: `active` (maya, ds4, mm3, ik2), `parallel` (ik2)
 - GEN keys: `rid` (maya, ds4, mm3, ik2)
-- docs/SETTINGS.md: 10 rows: `--parallel`, `IK2_PAR_DECODE_PCT`, `MAYA_GLM_MULTI_ROOM, MAYA_GLM_MULTI_BOUNDARY, MAYA_GLM_MULTI_SPEC`, `MAYA_GLM_PREFILL_INTERLEAVE`, `MAYA_GLM_ROWS_ATTN`, `MAYA_GLM_ROWS_BATCH`, `MAYA_GLM_ROWS_SMALL`, `MAYA_GLM_SEQS, MAYA_GLM_SEQ_CTX`, `MAYA_GLM_SPLIT_ROWS`, `MAYA_PAR_MAX`
+- docs/SETTINGS.md: 11 rows: `--parallel`, `IK2_PAR_DECODE_PCT`, `MAYA_GLM_MULTI_ROOM, MAYA_GLM_MULTI_BOUNDARY, MAYA_GLM_MULTI_SPEC`, `MAYA_GLM_PREFILL_INTERLEAVE`, `MAYA_GLM_ROWS_ATTN`, `MAYA_GLM_ROWS_BATCH`, `MAYA_GLM_ROWS_MULTI`, `MAYA_GLM_ROWS_SMALL`, `MAYA_GLM_SEQS, MAYA_GLM_SEQ_CTX`, `MAYA_GLM_SPLIT_ROWS`, `MAYA_PAR_MAX`
 - Branches: 9 in `maya.py:check_parallel`, `maya.py:parallel_ok`
 
 ### part-server
@@ -1522,6 +1522,7 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `MAYA_GLM_EVEN_GROUPS` | maya | maya-internals |
 | `MAYA_GLM_SKIP_EMPTY` | maya | expert-skip |
 | `MAYA_GLM_GROUP_EXPERTS` | maya | maya-internals |
+| `MAYA_GLM_ROWS_MULTI` | maya | parallel |
 | `MAYA_GLM_ROWS_BATCH` | maya | parallel |
 | `MAYA_GLM_ROWS_ATTN` | maya | parallel |
 | `MAYA_GLM_ROWS_SMALL` | maya | parallel |

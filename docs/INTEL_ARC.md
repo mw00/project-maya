@@ -740,8 +740,36 @@ right, and a conversation decodes at 8.7 to 11.4 tokens/s while two run (17.1 an
 14.5 and 19.1 for one alone. On a split a token of each conversation goes through the two cards one behind the
 other, as in Maya's other builds without `MAYA_GLM_SPLIT_ROWS` (the engine's line: "the pipelined decode: a token
 costs the slower part"), so the two share what the pair gives rather than adding to it; the rows of several
-conversations through a split (`MAYA_GLM_SPLIT_ROWS`) were not measured. Each state is 0.25 to 0.26 GB on a card
+conversations through a split (`MAYA_GLM_SPLIT_ROWS`) gain little over it (2026-12-10, Maya-M with an MI50 helper
+beside each card). On the engine's own bench at two, three and four sequences, `4` with `MAYA_GLM_EVEN_GROUPS=1`
+(two groups in flight) gives 33.3, 34.7 and 34.1 tokens/s against 31.7, 33.8 and 32.7 token by token, and `4`
+alone, one group of all, 24.3, 27.3 and 26.7. Through the server, four requests answer 6 % faster together after
+2K prompts (28.7 against 27.0 tokens/s in two pipelined runs), three requests 1.4 to 6.0 %, and two requests and a
+lone one gain nothing clear. Each row keeps its own experts and its wait for them: its experts still go to the
+helper in one call a MoE layer (the engine's one call for several tokens, `MAYA_GLM_LINK_MULTI`, is for a verify
+window of one conversation and needs an integrated helper), and the rows take an expert slot on each card. With the same experts in video memory the step and the token-by-token decode gave the
+same tokens on three of the engine's four bench prompts for 256 tokens, and on the fourth to its 47th token: one
+near-tie in 1,024. Both several-sequence paths part from the single-sequence path at one pool of the experts (eight
+of 33 starts at four sequences, four on each path), and the token-by-token decode once more at two sequences. Each
+state is 0.25 to 0.26 GB on a card
 at 32768 tokens.
+
+**A group's rows go to the helper in one call a MoE layer** (`MAYA_GLM_GROUP_EXPERTS=1 MAYA_GLM_ROWS_MULTI=1`,
+both off by default, and `MAYA_GLM_HELPER_WIN=1` set for a discrete helper; 2026-12-11): each row keeps its own
+plan, so its answer is the call a row's bit for bit. On the engine's bench at four requests (two groups of two
+rows) 35.7 tokens/s against 34.0 with the group call off, 35.1 with the MI50s not kept busy between calls, and at
+three requests 34.7 against 33.1; a lone request is unchanged, one row having nothing to batch. Through the server
+after 2K prompts, with `MAYA_GLM_PROMOTE` at its default 8, one to four requests answer at 19.7, 25.0, 27.5 and
+29.6 tokens/s in all; with `MAYA_GLM_PROMOTE=0`, at 20.9, 26.1, 28.5 and 30.2 (and 21.6, 25.9, 28.1 and 29.4
+after 8K prompts), against 20.2, 24.9, 27.0 and 28.7 at 2K (21.5, 24.9, 26.4 and 27.7 at 8K) on 2026-12-10. The
+difference between `MAYA_GLM_PROMOTE=8` and `0` on repeated short-answer 2K rounds is the borrowed tail's churn:
+each prompt borrows ~2.77 GB of the expert pool per card, `MAYA_GLM_PROMOTE_FILL` refills those slots during decode
+and the next round's `lend_tail` parks them back to RAM over card 0's PCIe x4 link (~0.8 to 1.1 s on the first
+prompt of a round and 2 to 5 % on short decode), whereas on uninterrupted decode adaptation on is 3 to 5 % faster
+(32.4 against 30.7 tokens/s at 512x2 and 30.0 against 29.0 at 2048x2 on the engine's bench). What the group call
+cannot give: the MI50 reads its experts no faster with two rows in flight (221 GB/s against 233 to 241 for a call a
+row), the limit being the dequantising kernel itself; and with two groups in flight a stage takes 56 ms for 41 ms
+of a card's work, the rest the host thread's handing of both groups.
 
 **The setup's list of contexts** does not change with `--parallel` for GLM-5.3-Flash Maya-XS: 8K, 32K (recommended),
 64K and 128K tokens, as for one conversation. (The list that narrows with the number of conversations is Maya's rule

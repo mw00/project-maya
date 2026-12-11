@@ -6718,9 +6718,26 @@ void Glm5Model::fast_service() {
     const bool m_prof = getenv("MAYA_GLM_PROF") != nullptr;
     unsigned long long m_pn[2] = {};
     double m_pr[2] = {}, m_pa[2] = {};
-    const auto multi_open = [&](int first, int end) {   // a layer's first route: its shape and its way
+    // MAYA_GLM_ROWS_MULTI=1: a batched step's group (MAYA_GLM_GROUP_EXPERTS - its rows are routed as a window's
+    // tokens are, win / win_n the row and the group's rows) has its rows' helper experts go to the helper in ONE
+    // call a layer, as MAYA_GLM_LINK_MULTI does a window's tokens (win_helper_multi): a row's answer is the
+    // call-a-row's bit for bit.  One way, not measured (the call a row is n calls against one).  Off: a call a row.
+    static const bool rows_multi = [] {
+        const char* v = getenv("MAYA_GLM_ROWS_MULTI");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    bool m_rows = false;   // the open layer is a batched group's: one call, not among a window's measured shapes
+    unsigned long long r_pn = 0;
+    double r_pr = 0.0, r_pa = 0.0;
+    const auto multi_open = [&](int first, int end, bool rows) {   // a layer's first route: its shape and its way
         m_open = true;
         m_s = nullptr;
+        m_rows = rows;
+        m_t0 = std::chrono::steady_clock::now();
+        if (rows) {   // (a group's rows would take a window's shape: the first row and the count are both tokens')
+            m_cur = true;
+            return;
+        }
         const int key = first * 64 + end;
         for (auto& sh : m_sh) {
             if (sh.key < 0) sh.key = key;
@@ -6728,18 +6745,20 @@ void Glm5Model::fast_service() {
         }
         const int mode = m_mode >= 0 ? m_mode : m_s != nullptr ? m_s->mode : 0;
         m_cur = mode == 1 || (mode < 0 && ((m_s->layers / kMultiBlock) & 1) != 0);
-        m_t0 = std::chrono::steady_clock::now();
     };
     const auto multi_done = [&] {           // a layer's last answer is out
         if (!m_open) return;
         m_open = false;
         const auto now = std::chrono::steady_clock::now();
         if (m_prof) {
-            ++m_pn[m_cur];
-            m_pr[m_cur] += std::chrono::duration<double, std::milli>(m_t1 - m_t0).count();
-            m_pa[m_cur] += std::chrono::duration<double, std::milli>(now - m_t1).count();
+            unsigned long long& n = m_rows ? r_pn : m_pn[m_cur];
+            double& r = m_rows ? r_pr : m_pr[m_cur];
+            double& a = m_rows ? r_pa : m_pa[m_cur];
+            ++n;
+            r += std::chrono::duration<double, std::milli>(m_t1 - m_t0).count();
+            a += std::chrono::duration<double, std::milli>(now - m_t1).count();
         }
-        if (m_mode >= 0 || m_s == nullptr || m_s->mode >= 0) return;
+        if (m_rows || m_mode >= 0 || m_s == nullptr || m_s->mode >= 0) return;
         MShape& sh = *m_s;
         const int b = sh.layers / kMultiBlock;
         sh.blk[b & 1][b >> 1] += std::chrono::duration<double, std::milli>(now - m_t0).count();
@@ -6866,20 +6885,23 @@ void Glm5Model::fast_service() {
         }
         // (the lanes are made at the CPU lane's setup, after this thread started; an EXL3 pack's merged rows with them)
         // A batched rows step's group (MAYA_GLM_GROUP_EXPERTS, win_rows) is held the same way and merged on this part's
-        // own pool - the other part works on its own group meanwhile; not with a helper GPU (it answers per route)
+        // own pool - the other part works on its own group meanwhile; not with a helper GPU (it answers per route, or
+        // in one call a layer: MAYA_GLM_ROWS_MULTI, m_ok below)
         const bool lheld = link_win && rq->win_n > 1 && rq->win_rows == 0 && F->cpu_ans_h != nullptr &&
                            F->helper.pf_cap() >= kWinMax && F->helper.integrated() &&   // (by tier address: the in-place reads)
                            !F->L[(size_t) rq->layer].exl3 &&
                            F->helper.pf_pair_ok(F->L[(size_t) rq->layer].gu_type, F->L[(size_t) rq->layer].d_type) &&
                            !F->helper_failed.load(std::memory_order_acquire);
         // the window call's layers (above): a window of several tokens, native experts, the helper's program has the
-        // call.  A layer keeps one way from its first route to its last answer
-        const bool m_ok = !lheld && (m_mode != 0 || m_prof) && rq->win_n > 1 && rq->win_rows == 0 &&
-                          F->cpu_ans_h != nullptr && F->helper.win_cap() >= kWinMax &&
-                          !F->L[(size_t) rq->layer].exl3 && !F->helper_failed.load(std::memory_order_acquire);
+        // call - and (MAYA_GLM_ROWS_MULTI) a batched group's rows, each with its own plan.  A layer keeps one way
+        // from its first route to its last answer
+        const bool m_ok = !lheld && rq->win_n > 1 &&
+                          (rq->win_rows != 0 ? rows_multi : m_mode != 0 || m_prof) && F->cpu_ans_h != nullptr &&
+                          F->helper.win_cap() >= kWinMax && !F->L[(size_t) rq->layer].exl3 &&
+                          !F->helper_failed.load(std::memory_order_acquire);
         if (m_open && w_held == 0 && rq->layer != m_layer) m_open = false;   // (a layer that never ended: not measured)
         if (m_ok && !m_open && rq->win_n - rq->win >= 2) {   // (two tokens or more)
-            multi_open(rq->win, rq->win_n);
+            multi_open(rq->win, rq->win_n, rq->win_rows != 0);
             m_layer = rq->layer;
         }
         const bool mheld = (m_ok && m_open && m_cur) || (w_held > 0 && w_multi);   // (a layer begun held ends held)
@@ -7322,6 +7344,11 @@ void Glm5Model::fast_service() {
                                      "ms, last route to last answer %.3f ms a layer (this thread's clock)\n", m_pn[w],
                              w == 1 ? "one call a layer" : "a call a token", m_pr[w] / (double) m_pn[w],
                              m_pa[w] / (double) m_pn[w]);
+    if (m_prof && r_pn > 0)
+        std::fprintf(stderr, "glm helper link prof: %llu batched layers with one call a layer (MAYA_GLM_ROWS_MULTI) - "
+                             "first route to last route %.3f ms, last route to last answer %.3f ms a layer (this "
+                             "thread's clock)\n",
+                     r_pn, r_pr / (double) r_pn, r_pa / (double) r_pn);
 }
 
 // a whole EXL3 expert into its blob: the nine pieces sorted by file offset, those less than 64 KB apart read as one
@@ -7531,16 +7558,15 @@ bool Glm5Model::fast_boundary(std::string &err) try {
     const auto flush = [&] {
         if (nu > 0 && ok) {
             /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-            ok =
-                glmfast::cuda_ok(
-                    DPCT_CHECK_ERROR(F->cs->memcpy(F->upd_key_d, F->upd_key_h,
-                                                   (size_t)nu * sizeof(int))),
-                    "glm table keys", err) &&
-                /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-                glmfast::cuda_ok(DPCT_CHECK_ERROR(F->cs->memcpy(
-                                     F->upd_val_d, F->upd_val_h,
-                                     (size_t)nu * sizeof(unsigned long long))),
-                                 "glm table values", err);
+            ok = glmfast::cuda_ok(
+                     DPCT_CHECK_ERROR(F->cs->memcpy(F->upd_key_d, F->upd_key_h,
+                                                    (size_t)nu * sizeof(int))),
+                     "glm table keys", err) &&
+                 /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
+                 glmfast::cuda_ok(DPCT_CHECK_ERROR(F->cs->memcpy(
+                                      F->upd_val_d, F->upd_val_h,
+                                      (size_t)nu * sizeof(unsigned long long))),
+                                  "glm table values", err);
             if (ok) {
                 gf::tab_update(F->tab, F->upd_key_d, F->upd_val_d, nu, F->cs);
                 /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */

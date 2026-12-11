@@ -320,8 +320,10 @@ bool GlmExpertHelper::open(int device, int n_embd, int n_ff,
 #if defined(MAYA_USE_HIP)
     // the window call (win_run; glm_helper_link.hpp kComputeWin): kWinTokens tokens' rows and plans in mapped pinned
     // memory, their quants in device memory.  Not made (no window call: a call a token, as before) when either
-    // allocation fails, without the zero-copy path, or with MAYA_GLM_HELPER_WIN=0
-    if (const char* hw = std::getenv("MAYA_GLM_HELPER_WIN"); zero_copy_ && !(hw != nullptr && hw[0] == '0')) {
+    // allocation fails, or with MAYA_GLM_HELPER_WIN=0; unset, it is the integrated helper's zero-copy path only, and
+    // set to anything else it is asked for on a discrete helper too (mapped pinned memory over PCIe)
+    const char* hw = std::getenv("MAYA_GLM_HELPER_WIN");
+    if (hw == nullptr ? zero_copy_ : hw[0] != '0') {
         const size_t WT = (size_t) hlink::kWinTokens, xb = (size_t) n_embd * sizeof(float);
         const size_t zb = WT * (2 * xb + 8 * sizeof(unsigned long long) + 8 * sizeof(float));
         const size_t qb = WT * ((size_t) (n_embd + 8 * n_ff) / 32 * 36);
