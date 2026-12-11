@@ -641,6 +641,10 @@ struct Model::Impl {
         return e != nullptr && std::atoi(e) != 0;
 #endif
     }();
+    bool hs_pp_on = [] {
+        const char* e = std::getenv("HY4_HS_PINGPONG");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
     bool hs_capturing = false;
     int hs_cap_npool = 0;
     struct HsGraphKey {
@@ -8919,12 +8923,12 @@ struct Model::Impl {
                 mark(l.tpm, gp, l.il, 4);
                 if (ok) all_reduce(l.tpm, gp, gp.latout, (size_t) T * (lat + E), v, false);
                 mark(l.tpm, gp, l.il, 5);
-                ok = ok && mm(gp, l.rup, gp.latout, lat, T, gp.y, E);
+                ok = ok && mm(gp, l.rup, gp.latout, lat, T, gp.y, E, 1.0f, lat_pre && T <= W);
                 k::add(gp.y, sh, (size_t) T * E, s);
                 if (!ok) err = "layer " + std::to_string(l.il) + ": an FFN kernel did not take its shapes";
                 return ok;
             }
-            ok = ok && mm(gp, l.rup, gp.latout, lat, T, gp.y, E);
+            ok = ok && mm(gp, l.rup, gp.latout, lat, T, gp.y, E, 1.0f, lat_pre && T <= W);
             dbg("ffn_moe_up", l.il, gp, gp.y, T, E);
             // the shared expert
             if (!sh_early) {
@@ -10155,6 +10159,150 @@ struct Model::Impl {
         return true;
     }
 
+    // Peer GPU worker loop for half-chunk ping-pong prompt overlap: runs 2 halves (T0, T1) per MoE layer
+    // on disjoint halves of hs_req_p and hs_y so Lead's attention for one half overlaps Peer's cold experts for the other.
+    bool hs_peer_forward_pp(int T0, int T1, std::string& err) {
+        Gpu& gp = G[(size_t) hs_peer];
+        CK(cudaSetDevice(gp.dev));
+        const int lat = g.n_lat, nu = g.n_used;
+        for (int il = g.n_dense_lead; il < g.n_layer; ++il) {
+            Layer& pl = HSL[(size_t) il];
+            for (int h = 0; h < 2; ++h) {
+                if (hs_abort.load(std::memory_order_relaxed)) {
+                    err = "stopped";
+                    return false;
+                }
+                const int Th = h == 0 ? T0 : T1;
+                const size_t r0 = (size_t) h * (size_t) T0;
+                const size_t n_lat = (size_t) Th * lat, n_id = (size_t) Th * nu;
+                const unsigned v = 1u + (unsigned) ((il - g.n_dense_lead) * 2 + h);
+                const float* const req_h = hs_req_p + r0 * (size_t) (lat + 32);
+                float* const y_h = hs_y + r0 * (size_t) lat;
+                k::wait_flag(hs_freq, v, gp.s);
+                const bool wire16 = Th >= 256 && gp.lat16 != nullptr && (pl.tg == iq::kIQ3_XXS || pl.tg == iq::kIQ4_XS);
+                gp.lat16_cur = nullptr;
+                if (wire16) {
+                    const uint16_t* src16 = (const uint16_t*) req_h;
+                    CK(cudaMemcpyAsync(gp.lat16, src16, n_lat * sizeof(uint16_t), cudaMemcpyHostToDevice, gp.s));
+                    CK(cudaMemcpyAsync(gp.ids, src16 + n_lat, n_id * sizeof(int), cudaMemcpyHostToDevice, gp.s));
+                    CK(cudaMemcpyAsync(gp.rw, src16 + n_lat + n_id * 2, n_id * sizeof(float),
+                                       cudaMemcpyHostToDevice, gp.s));
+                    k::f16_to_f32(gp.lat16, gp.lat, n_lat, gp.s);
+                    gp.lat16_cur = gp.lat16;
+                } else {
+                    CK(cudaMemcpyAsync(gp.lat, req_h, n_lat * sizeof(float), cudaMemcpyHostToDevice, gp.s));
+                    CK(cudaMemcpyAsync(gp.ids, req_h + n_lat, n_id * sizeof(int), cudaMemcpyHostToDevice, gp.s));
+                    CK(cudaMemcpyAsync(gp.rw, req_h + n_lat + n_id, n_id * sizeof(float), cudaMemcpyHostToDevice, gp.s));
+                    if (gp.lat16 != nullptr) {
+                        k::to_f16(gp.lat, lat, Th, lat, gp.lat16, lat, gp.s);
+                        gp.lat16_cur = gp.lat16;
+                    }
+                }
+                if (!experts_sets(pl, gp, Th, err, pl.slot_d, nullptr, pl.n_res, false)) {
+                    gp.lat16_cur = nullptr;
+                    return false;
+                }
+                gp.lat16_cur = nullptr;
+                CK(cudaMemcpyAsync(y_h, gp.latout, n_lat * sizeof(float), cudaMemcpyDeviceToHost, gp.s));
+                k::set_flag(hs_fack, v, gp.s);
+                k::submit(gp.s);
+            }
+        }
+        return true;
+    }
+
+    bool hs_pp_ffn_front(Layer& l, Gpu& gp, int h, int T0, int Th, unsigned v, std::string& err) {
+        const int E = g.n_embd, lat = g.n_lat, sf = l.sh_gate.n, nu = g.n_used;
+        const size_t r0 = (size_t) h * (size_t) T0;
+        const size_t n_lat = (size_t) Th * lat, n_id = (size_t) Th * nu;
+        cudaStream_t s = gp.s;
+        float* const x_h = gp.x + r0 * (size_t) g.hc * E;
+        float* const cur_h = gp.cur + r0 * (size_t) E;
+        float* const latout_h = gp.latout + r0 * (size_t) lat;
+        float* const fpost = gp.post + (size_t) (Tc / 2) * (size_t) g.hc;
+        float* const req_h = hs_req_p + r0 * (size_t) (lat + 32);
+
+        k::hc_pre(x_h, Th, g.hc, E, l.hcf_fn, l.hcf_scale, l.hcf_base, g.eps, g.hc_eps, g.hc_mag, gp.xf, fpost, s,
+                  l.ffn_norm, g.eps, hc_el());
+        if (!mm(gp, l.router, gp.xf, E, Th, gp.rl, g.n_expert)) {
+            err = "layer " + std::to_string(l.il) + ": router GEMM failed";
+            return false;
+        }
+        k::router(gp.rl, Th, g.n_expert, l.router_b, nu, g.w_norm, g.w_scale, gp.ids, gp.rw, s);
+        if (!mm(gp, l.rdown, gp.xf, E, Th, gp.lat, lat)) {
+            err = "layer " + std::to_string(l.il) + ": rdown GEMM failed";
+            return false;
+        }
+        const bool wire16 = Th >= 256 && gp.lat16 != nullptr && (l.tg == iq::kIQ3_XXS || l.tg == iq::kIQ4_XS);
+        if (wire16) {
+            k::to_f16(gp.lat, lat, Th, lat, gp.lat16, lat, s);
+            uint16_t* dst16 = (uint16_t*) req_h;
+            CK(cudaMemcpyAsync(dst16, gp.lat16, n_lat * sizeof(uint16_t), cudaMemcpyDeviceToHost, s));
+            CK(cudaMemcpyAsync(dst16 + n_lat, gp.ids, n_id * sizeof(int), cudaMemcpyDeviceToHost, s));
+            CK(cudaMemcpyAsync(dst16 + n_lat + n_id * 2, gp.rw, n_id * sizeof(float), cudaMemcpyDeviceToHost, s));
+        } else {
+            CK(cudaMemcpyAsync(req_h, gp.lat, n_lat * sizeof(float), cudaMemcpyDeviceToHost, s));
+            CK(cudaMemcpyAsync(req_h + n_lat, gp.ids, n_id * sizeof(int), cudaMemcpyDeviceToHost, s));
+            CK(cudaMemcpyAsync(req_h + n_lat + n_id, gp.rw, n_id * sizeof(float), cudaMemcpyDeviceToHost, s));
+        }
+        k::set_flag(hs_freq, v, s);
+        k::submit(s);
+
+        if (!mm_multi(gp, {{&l.sh_gate, gp.gu, (size_t) sf}, {&l.sh_up, gp.gu + (size_t) Th * sf, (size_t) sf}},
+                      gp.xf, E, Th, false)) {
+            err = "layer " + std::to_string(l.il) + ": shared gate/up GEMM failed";
+            return false;
+        }
+        k::swiglu(gp.gu, gp.gu + (size_t) Th * sf, sf, Th, sf, gp.hd, sf, s);
+        if (!mm(gp, l.sh_down, gp.hd, sf, Th, cur_h, E)) {
+            err = "layer " + std::to_string(l.il) + ": shared down GEMM failed";
+            return false;
+        }
+        if (l.n_res > 0) {
+            gp.lat16_cur = nullptr;
+            if (gp.lat16 != nullptr) {
+                if (!wire16) k::to_f16(gp.lat, lat, Th, lat, gp.lat16, lat, s);
+                gp.lat16_cur = gp.lat16;
+            }
+            float* const saved_lo = gp.latout;
+            gp.latout = latout_h;
+            const bool ok_e = experts_sets(l, gp, Th, err, l.slot_d);
+            gp.latout = saved_lo;
+            gp.lat16_cur = nullptr;
+            if (!ok_e) return false;
+        }
+        return true;
+    }
+
+    bool hs_pp_ffn_back(Layer& l, Gpu& gp, int h, int T0, int Th, unsigned v, std::string& err) {
+        const int E = g.n_embd, lat = g.n_lat;
+        const size_t r0 = (size_t) h * (size_t) T0;
+        const size_t n_lat = (size_t) Th * lat;
+        cudaStream_t s = gp.s;
+        float* const x_h = gp.x + r0 * (size_t) g.hc * E;
+        float* const cur_h = gp.cur + r0 * (size_t) E;
+        float* const latout_h = gp.latout + r0 * (size_t) lat;
+        float* const cpo_h = gp.cpo + r0 * (size_t) lat;
+        float* const fpost = gp.post + (size_t) (Tc / 2) * (size_t) g.hc;
+        const float* const y_h = hs_y + r0 * (size_t) lat;
+
+        k::wait_flag(hs_fack, v, s);
+        if (l.n_res == 0) {
+            CK(cudaMemcpyAsync(latout_h, y_h, n_lat * sizeof(float), cudaMemcpyHostToDevice, s));
+        } else {
+            CK(cudaMemcpyAsync(cpo_h, y_h, n_lat * sizeof(float), cudaMemcpyHostToDevice, s));
+            k::add(latout_h, cpo_h, n_lat, s);
+        }
+        if (!mm(gp, l.rup, latout_h, lat, Th, gp.y, E)) {
+            err = "layer " + std::to_string(l.il) + ": rup GEMM failed";
+            return false;
+        }
+        k::add(gp.y, cur_h, (size_t) Th * E, s);
+        k::hc_post_norm(x_h, Th, g.hc, E, gp.y, fpost, l.post_ffn, g.eps, s);
+        sst().experts += (int64_t) Th * g.n_used;
+        return true;
+    }
+
     bool window_run(const int* ids, int T, int64_t p0, int want, float* logits_out, std::string& err) {
         if (!win_begin(ids, T, p0, err)) return false;
         const int E = g.n_embd, hc = g.hc;
@@ -10318,6 +10466,102 @@ struct Model::Impl {
                     return true;
                 }
             }
+        }
+        // Helper split half-chunk ping-pong prompt overlap: splits prompt chunk T into two halves (T0, T1) so
+        // Lead's dense attention for one half overlaps Peer's cold routed experts for the other across all MoE layers.
+        if (hs_pp_on && hs_on && T > ta() && ((T + 1) / 2) <= ta() && !prof && !wprof && !do_hs_prof &&
+            !dump && !inject && g.n_dense_lead < g.n_layer) {
+            const int T0 = T / 2, T1 = T - T0;
+            Gpu& gp = G[(size_t) hs_lead];
+            CK(cudaSetDevice(gp.dev));
+            CK(cudaMemcpyAsync(gp.pos, h_pos, sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, gp.s));
+            CK(cudaMemcpyAsync(gp.cur, h_x, sizeof(float) * T * E, cudaMemcpyHostToDevice, gp.s));
+            k::expand_streams(gp.cur, T, hc, E, gp.x, gp.s);
+
+            *(volatile unsigned*) hs_freq = 0u;
+            *(volatile unsigned*) hs_fack = 0u;
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            hs_win_v0 = 0u;
+            hs_seq = (unsigned) ((g.n_layer - g.n_dense_lead) * 2);
+            hs_err.clear();
+            hs_abort.store(false, std::memory_order_relaxed);
+            hs_crew->start([this, T0, T1](int) {
+                if (!hs_peer_forward_pp(T0, T1, hs_err)) {
+                    *(volatile unsigned*) hs_fack = hs_seq + 0x40000000u;
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                }
+            });
+            hs_running = true;
+
+            auto run_attn_half = [&](Layer& l, int h) -> bool {
+                const int r0 = h * T0, Th = h == 0 ? T0 : T1;
+                float* const sx = gp.x;
+                int* const sp = gp.pos;
+                gp.x = sx + (size_t) r0 * hc * E;
+                gp.pos = sp + r0;
+                bool ok_h = true;
+                if (l.eg >= 0 && !engram(l, gp, Th, err, r0)) ok_h = false;
+                if (ok_h && !attention(l, gp, Th, p0 + r0, err)) ok_h = false;
+                gp.x = sx;
+                gp.pos = sp;
+                return ok_h;
+            };
+            // Lead dense layers (L[0 .. n_dense_lead-1]) on XTX alone
+            for (int il = 0; il < g.n_dense_lead; ++il) {
+                Layer& l = L[(size_t) il];
+                for (int h = 0; h < 2; ++h) {
+                    const int r0 = h * T0, Th = h == 0 ? T0 : T1;
+                    float* const sx = gp.x;
+                    int* const sp = gp.pos;
+                    gp.x = sx + (size_t) r0 * hc * E;
+                    gp.pos = sp + r0;
+                    const bool ok_d = (l.eg < 0 || engram(l, gp, Th, err, r0)) &&
+                                      attention(l, gp, Th, p0 + r0, err) && ffn(l, gp, Th, err);
+                    gp.x = sx;
+                    gp.pos = sp;
+                    if (!ok_d) { hs_stop(false); return false; }
+                }
+            }
+            // MoE layers (L[n_dense_lead .. n_layer-1]) with half-chunk ping-pong overlap
+            const int d0 = g.n_dense_lead;
+            if (!run_attn_half(L[(size_t) d0], 0) || !hs_pp_ffn_front(L[(size_t) d0], gp, 0, T0, T0, 1u, err)) {
+                hs_stop(false);
+                return false;
+            }
+            for (int il = d0; il < g.n_layer; ++il) {
+                Layer& l = L[(size_t) il];
+                const unsigned v0 = 1u + (unsigned) ((il - d0) * 2);
+                const unsigned v1 = v0 + 1u;
+                // Overlaps Lead attention(il, h=1) with Peer cold experts(il, h=0)
+                if (!run_attn_half(l, 1) || !hs_pp_ffn_back(l, gp, 0, T0, T0, v0, err) ||
+                    !hs_pp_ffn_front(l, gp, 1, T0, T1, v1, err)) {
+                    hs_stop(false);
+                    return false;
+                }
+                if (il + 1 < g.n_layer) {
+                    // Overlaps Lead attention(il+1, h=0) with Peer cold experts(il, h=1)
+                    if (!run_attn_half(L[(size_t) (il + 1)], 0)) { hs_stop(false); return false; }
+                }
+                if (!hs_pp_ffn_back(l, gp, 1, T0, T1, v1, err)) { hs_stop(false); return false; }
+                if (il + 1 < g.n_layer) {
+                    if (!hs_pp_ffn_front(L[(size_t) (il + 1)], gp, 0, T0, T0, v1 + 1u, err)) {
+                        hs_stop(false);
+                        return false;
+                    }
+                }
+            }
+            if (!head_tail(ids, T, p0, want, logits_out, err)) { hs_stop(false); return false; }
+            CK(cudaStreamSynchronize(gp.s));
+            hs_stop(true);
+            if (!hs_err.empty() && hs_err != "stopped") {
+                err = hs_err;
+                return false;
+            }
+            if (k::errors()) {
+                err = "a kernel failed (above)";
+                return false;
+            }
+            return true;
         }
         start_hs_peer(false);
 
