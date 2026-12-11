@@ -2324,6 +2324,11 @@ bool Glm5Model::prefill_return(std::string& err) {
                 if (F->helper.insert(key, R.slot((size_t) rs), ly.blob, R.stride, err)) {
                     R.st[(size_t) rs] = FastState::kRHelper;
                     changed = true;
+                } else if (F->helper.linked()) {
+                    // All link-insert preconditions passed above, so failure means the helper died or errored.
+                    F->mark_helper_failed(err);
+                    F->helper_ok(err);
+                    return false;
                 }
             }
         }
@@ -2524,6 +2529,8 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                              const float* const* next_img) {
     FastState* F = fast_;
     PrefillState* S = pf_;
+    // Sticky failure check: refuse later prompts once the helper link has failed.
+    if (F != nullptr && F->helper.device() >= 0 && !F->helper_ok(err)) return false;
     const Glm5Geometry& g = g_;
     const cudaStream_t s = F->cs;
     const int E = g.n_embd, DI = g.d_inner(), HD = g.kda_head_dim, K = g.n_exp_used;
@@ -3388,7 +3395,9 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             pipe_hlp_ms += H.ms;
         }
         if (!H.ok) {
-            err = H.err.empty() ? "glm prefill: the linked helper's prompt experts failed" : H.err;
+            if (H.err.empty()) H.err = "glm prefill: the linked helper's prompt experts failed";
+            F->mark_helper_failed(H.err);   // Idempotent fallback if the worker exited before marking.
+            F->helper_ok(err);
             return false;
         }
         const unsigned grid = (unsigned) std::min<int64_t>(4096, (H.n + 255) / 256);
@@ -4315,11 +4324,14 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 if (cudaEventSynchronize(hpp->ev) != cudaSuccess) {
                     hpp->ok = false;
                     hpp->err = "glm prefill: the linked helper's inputs did not come down";
+                    F->mark_helper_failed(hpp->err);
                     return;
                 }
                 std::lock_guard<std::mutex> lk(*mx);
-                hpp->ok = F->helper.pf_post(gu, dty, doff, lim, dsa, Tc, K, nh, nr, r0c, hpp->err, sl, xlp) &&
+                hpp->ok = !F->helper_fault_hit(hpp->err) &&
+                          F->helper.pf_post(gu, dty, doff, lim, dsa, Tc, K, nh, nr, r0c, hpp->err, sl, xlp) &&
                           F->helper.pf_wait(hpp->err, &hpp->ms);
+                if (!hpp->ok) F->mark_helper_failed(hpp->err);
                 if (hpp->ok && F->helper.pf_local() && hpp->mixer != nullptr && S->xs_in != nullptr &&
                     hpp->ev_in != nullptr) {
                     const size_t nb = (size_t) hpp->n * (hpp->out_fp16 ? sizeof(uint16_t) : sizeof(float));
