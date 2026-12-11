@@ -303,8 +303,8 @@ static __device__ __forceinline__ void q4k_p4_bp_stage1_body(
         xs_arr[t]   = (t < tn) ? a.x_scale[t] : 0.0f;
         xsum_arr[t] = (t < tn) ? (float) a.x_sum[t] : 0.0f;
         xl2_arr[t]  = (t < tn) ? sc.x_l2[t] : 0.0f;
-        best_est[t] = -INFINITY;
-        best_lb[t]  = -INFINITY;
+        best_est[t] = q4_neg_inf();
+        best_lb[t]  = q4_neg_inf();
         best_id[t]  = N;
     }
     int32_t any_nf = 0;
@@ -424,9 +424,9 @@ static __device__ __forceinline__ void q4k_p4_bp_stage1_body(
 
     if (tid < tn) {
         const int32_t t   = tid;
-        float         ve  = -INFINITY;
+        float         ve  = q4_neg_inf();
         int32_t       id  = N;
-        float         vlb = -INFINITY;
+        float         vlb = q4_neg_inf();
         for (int w = 0; w < 8; ++w) {
             const float   we  = s_est[t * 8 + w];
             const int32_t wid_v = s_id[t * 8 + w];
@@ -460,9 +460,9 @@ static __device__ __forceinline__ void q4k_p4_bp_stage15_body(
     const int32_t N    = a.mm.w.n_out;
     const int64_t base_idx = (int64_t) t * sc.max_blocks;
 
-    float   ve  = -INFINITY;
+    float   ve  = q4_neg_inf();
     int32_t id  = N;
-    float   vlb = -INFINITY;
+    float   vlb = q4_neg_inf();
     for (int32_t b = tid; b < n_blocks; b += q4k_p4_bp_nt) {
         const float   be  = sc.blk_est[base_idx + b];
         const int32_t bid = sc.blk_id[base_idx + b];
@@ -498,9 +498,9 @@ static __device__ __forceinline__ void q4k_p4_bp_stage15_body(
     q4_sync(it);
 
     if (wid == 0) {
-        float   ge  = (lane < 8) ? s_est[lane] : -INFINITY;
+        float   ge  = (lane < 8) ? s_est[lane] : q4_neg_inf();
         int32_t gid = (lane < 8) ? s_id[lane] : N;
-        float   glb = (lane < 8) ? s_lb[lane] : -INFINITY;
+        float   glb = (lane < 8) ? s_lb[lane] : q4_neg_inf();
         Q4_UNROLL for (int off = 4; off >= 1; off >>= 1) {
             const float   oe  = q4_shfl_xor(it, ge, off);
             const int32_t oid = q4_shfl_xor(it, gid, off);
@@ -630,7 +630,7 @@ static __device__ __forceinline__ void q4k_p4_bp_stage2_exact_body(
     const int32_t              d_row_blk  = d.row_block;
     const int32_t * const      d_rows_map = d.rows_map;
 
-    float   best_v  = -INFINITY;
+    float   best_v  = q4_neg_inf();
     int32_t best_id = N;
 
     const int32_t w_stride = sc.s2_blocks * 8;
@@ -659,7 +659,7 @@ static __device__ __forceinline__ void q4k_p4_bp_stage2_exact_body(
     q4_sync(it);
 
     if (tid == 0) {
-        float   bv  = -INFINITY;
+        float   bv  = q4_neg_inf();
         int32_t bid_v = N;
         for (int w = 0; w < 8; ++w) {
             if (q4k_p4_bp_better(s_v[w], s_id[w], bv, bid_v)) {
@@ -686,7 +686,7 @@ static __device__ __forceinline__ void q4k_p4_bp_stage2_merge_body(
     const int32_t t    = it.by();
     const int32_t N    = a.mm.w.n_out;
 
-    float   bv  = -INFINITY;
+    float   bv  = q4_neg_inf();
     int32_t bid = N;
     if (tid == 0) {
         bv  = sc.seed_val[t];
@@ -718,7 +718,7 @@ static __device__ __forceinline__ void q4k_p4_bp_stage2_merge_body(
     q4_sync(it);
 
     if (tid == 0) {
-        float   gv  = -INFINITY;
+        float   gv  = q4_neg_inf();
         int32_t gid = N;
         for (int w = 0; w < 8; ++w) {
             if (q4k_p4_bp_better(s_v[w], s_id[w], gv, gid)) {
