@@ -117,6 +117,29 @@ class HipSetupTests(unittest.TestCase):
             _, _, _, env = maya.hip_toolchain({"rocm": str(self.rocm)})
         self.assertEqual(env["HIP_DEVICE_LIB_PATH"], str(bitcode))
 
+        # The image build uses the engine's toolchain. Only an incomplete build needs a fresh configure.
+        vb = self.root / "build-vision"
+        vb.mkdir()
+        with patch.dict(os.environ), patch.object(maya, "run"), patch.object(maya, "pick_cmake", return_value="cmake"), \
+                patch.object(maya, "VBUILD", vb), patch.object(maya, "VEXE", vb / "maya-vision"), \
+                patch.object(maya, "VSTAMP", self.root / "vision-stamp.json"), \
+                patch.object(maya, "copy_hip_dlls") as copy_dlls, \
+                patch.object(maya, "cmake_steps", return_value=0) as build:
+            os.environ.pop("HIP_DEVICE_LIB_PATH", None)
+            maya.compile_vision(pc, {}, self.root, "test")
+            conf, _, env = build.call_args.args[:3]
+            self.assertIn(f"-DCMAKE_HIP_COMPILER={clang.resolve().as_posix()}", conf)
+            self.assertEqual(env["HIP_DEVICE_LIB_PATH"], str(bitcode.resolve()))
+            self.assertEqual(env["ROCM_PATH"], pc["rocm"])
+            self.assertNotIn("--fresh", conf)
+            (vb / "CMakeCache.txt").write_text("MAYA_VISION_HIP:BOOL=ON\nCMAKE_HIP_FLAGS_RELEASE:STRING=\n")
+            maya.compile_vision(pc, {}, self.root, "test")
+            self.assertIn("--fresh", build.call_args.args[0])
+            maya.VEXE.touch()
+            self.assertTrue(maya.compile_vision(pc, {}, self.root, "test"))
+            self.assertNotIn("--fresh", build.call_args.args[0])
+            copy_dlls.assert_not_called()
+
     def test_rocm6_refused_unless_allowed(self) -> None:
         with patch.object(maya, "tool_version", return_value=(6, 4)):
             with self.assertRaises(SystemExit):
