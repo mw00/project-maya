@@ -1915,6 +1915,7 @@ attn_decode_mma_kernel(const uint16_t* __restrict__ q16_0, const KVT* __restrict
         if (gr == 0) ml_part[(size_t) w * H + g * R + qb] = make_float2(mb, lb);
     }
 }
+
 // the warps merged with the sink: out [H][D] (times v_inv: an FP8 cache's V scale; times the sigmoid of gate [H][D]
 // if given; out16: an FP16 copy); a block a head, D threads.  A warp's weight (the exp2 of its max less the overall
 // one) is found once and kept in shared memory.
@@ -10319,6 +10320,101 @@ mv_q6k_rdna_t1_kernel(const uint8_t* __restrict__ W, int N, int K, const float* 
     }
 }
 
+__global__ void __launch_bounds__(64)
+mv_q6k_rdna_t1_dual_conv_kernel(const uint8_t* __restrict__ W0, const float* __restrict__ x0, float* __restrict__ y0,
+                                MvConv c0, const uint8_t* __restrict__ W1, const float* __restrict__ x1,
+                                float* __restrict__ y1, MvConv c1, int N, int K, int half_blk) {
+    const bool second = (int) blockIdx.x >= half_blk;
+    const int bx = second ? (int) blockIdx.x - half_blk : (int) blockIdx.x;
+    const uint8_t* W = second ? W1 : W0;
+    const float* xin = second ? x1 : x0;
+    float* y = second ? y1 : y0;
+    const MvConv cv = second ? c1 : c0;
+    const int row = bx * 2 + (threadIdx.x >> 5);
+    if (row >= N) return;
+    const int lane = threadIdx.x & 31;
+    const int blk = lane >> 4;
+    const int n = (lane >> 3) & 1;
+    const int j4 = lane & 7;
+    const int sh = (j4 >> 2) * 8;
+    const int nb = K >> 8;
+    const size_t rb = (size_t) nb * 210;
+    float a = 0.0f;
+    for (int bi0 = 0; bi0 < nb; bi0 += 2) {
+        const int bi = bi0 + blk;
+        if (bi < nb) {
+            const float* xp = xin + bi * 256 + n * 128 + j4 * 4;
+            const float4 xx0 = __ldg((const float4*) (xp + 0));
+            const float4 xx1 = __ldg((const float4*) (xp + 32));
+            const float4 xx2 = __ldg((const float4*) (xp + 64));
+            const float4 xx3 = __ldg((const float4*) (xp + 96));
+            const uint8_t* b = W + (size_t) row * rb + (size_t) bi * 210;
+            const uint32_t l0 = ld4u(b + n * 64 + j4 * 4);
+            const uint32_t l1 = ld4u(b + n * 64 + 32 + j4 * 4);
+            const uint32_t qh = ld4u(b + 128 + n * 32 + j4 * 4);
+            const uint32_t sc_lo = ld4u(b + 192 + n * 8);
+            const uint32_t sc_hi = ld4u(b + 192 + n * 8 + 4);
+            const float dv = h2f(ld2u(b + 208));
+            const float s0 = dv * (float) (int8_t) ((sc_lo >> (sh + 0)) & 0xFFu);
+            const float s1 = dv * (float) (int8_t) ((sc_lo >> (sh + 16)) & 0xFFu);
+            const float s2 = dv * (float) (int8_t) ((sc_hi >> (sh + 0)) & 0xFFu);
+            const float s3 = dv * (float) (int8_t) ((sc_hi >> (sh + 16)) & 0xFFu);
+            a = fmaf(s0 * (float) ((int) (((l0 >> 0) & 0xFu) | (((qh >> 0) & 3u) << 4)) - 32), xx0.x, a);
+            a = fmaf(s0 * (float) ((int) (((l0 >> 8) & 0xFu) | (((qh >> 8) & 3u) << 4)) - 32), xx0.y, a);
+            a = fmaf(s0 * (float) ((int) (((l0 >> 16) & 0xFu) | (((qh >> 16) & 3u) << 4)) - 32), xx0.z, a);
+            a = fmaf(s0 * (float) ((int) (((l0 >> 24) & 0xFu) | (((qh >> 24) & 3u) << 4)) - 32), xx0.w, a);
+            a = fmaf(s1 * (float) ((int) (((l1 >> 0) & 0xFu) | (((qh >> 2) & 3u) << 4)) - 32), xx1.x, a);
+            a = fmaf(s1 * (float) ((int) (((l1 >> 8) & 0xFu) | (((qh >> 10) & 3u) << 4)) - 32), xx1.y, a);
+            a = fmaf(s1 * (float) ((int) (((l1 >> 16) & 0xFu) | (((qh >> 18) & 3u) << 4)) - 32), xx1.z, a);
+            a = fmaf(s1 * (float) ((int) (((l1 >> 24) & 0xFu) | (((qh >> 26) & 3u) << 4)) - 32), xx1.w, a);
+            a = fmaf(s2 * (float) ((int) (((l0 >> 4) & 0xFu) | (((qh >> 4) & 3u) << 4)) - 32), xx2.x, a);
+            a = fmaf(s2 * (float) ((int) (((l0 >> 12) & 0xFu) | (((qh >> 12) & 3u) << 4)) - 32), xx2.y, a);
+            a = fmaf(s2 * (float) ((int) (((l0 >> 20) & 0xFu) | (((qh >> 20) & 3u) << 4)) - 32), xx2.z, a);
+            a = fmaf(s2 * (float) ((int) (((l0 >> 28) & 0xFu) | (((qh >> 28) & 3u) << 4)) - 32), xx2.w, a);
+            a = fmaf(s3 * (float) ((int) (((l1 >> 4) & 0xFu) | (((qh >> 6) & 3u) << 4)) - 32), xx3.x, a);
+            a = fmaf(s3 * (float) ((int) (((l1 >> 12) & 0xFu) | (((qh >> 14) & 3u) << 4)) - 32), xx3.y, a);
+            a = fmaf(s3 * (float) ((int) (((l1 >> 20) & 0xFu) | (((qh >> 22) & 3u) << 4)) - 32), xx3.z, a);
+            a = fmaf(s3 * (float) ((int) (((l1 >> 28) & 0xFu) | (((qh >> 30) & 3u) << 4)) - 32), xx3.w, a);
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+    if (lane == 0) {
+        if (!mv_conv_row(cv, row, a)) y[row] = a;
+    }
+}
+
+__global__ void __launch_bounds__(128)
+mv_f16_rdna_t1_4w_dual_kernel(const uint16_t* __restrict__ W0, const float* __restrict__ x0, float* __restrict__ y0,
+                              const uint16_t* __restrict__ W1, const float* __restrict__ x1, float* __restrict__ y1,
+                              int N, int K) {
+    const bool second = (int) blockIdx.x >= N;
+    const int row = second ? (int) blockIdx.x - N : (int) blockIdx.x;
+    const uint16_t* W = second ? W1 : W0;
+    const float* x = second ? x1 : x0;
+    float* y = second ? y1 : y0;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const uint4* w8 = (const uint4*) (W + (size_t) row * K);
+    const float4* x4 = (const float4*) x;
+    const int n8 = K >> 3;
+    float a = 0.0f;
+    for (int i = tid; i < n8; i += 128) {
+        const uint4 w = __ldg(w8 + i);
+        const float4 xa = __ldg(x4 + i * 2);
+        const float4 xb = __ldg(x4 + i * 2 + 1);
+        const float2 f0 = u32_to_f2(w.x), f1 = u32_to_f2(w.y), f2 = u32_to_f2(w.z), f3 = u32_to_f2(w.w);
+        a = fmaf(f0.x, xa.x, a); a = fmaf(f0.y, xa.y, a);
+        a = fmaf(f1.x, xa.z, a); a = fmaf(f1.y, xa.w, a);
+        a = fmaf(f2.x, xb.x, a); a = fmaf(f2.y, xb.y, a);
+        a = fmaf(f3.x, xb.z, a); a = fmaf(f3.y, xb.w, a);
+    }
+    a = wsum(a);
+    __shared__ float ws[4];
+    if (lane == 0) ws[warp] = a;
+    __syncthreads();
+    if (tid == 0) y[row] = (ws[0] + ws[1]) + (ws[2] + ws[3]);
+}
+
 // Vectorized RDNA3 FP16 matvec (4 warps per row = 128 threads/block for high CU occupancy on N=384 router;
 // T=1 and T=2..8 share exact FMA and fixed 4-warp reduction order -> off == on bit-for-bit).
 __global__ void __launch_bounds__(128)
@@ -10629,6 +10725,34 @@ bool mv_blocks_conv(int type, const uint8_t* W, int N, int K, const float* x, fl
     }
 #endif
     return false;
+}
+bool mv_blocks_conv_dual(int type, const uint8_t* W0, const float* x0, float* y0, const MvConv& c0,
+                         const uint8_t* W1, const float* x1, float* y1, const MvConv& c1, int N, int K, cudaStream_t s) {
+#if !defined(MAYA_HIP_WAVE64)
+    if (N <= 0) return true;
+    if (g_q6_rdna && q6k_cols_fits(type, K, x0, 1) && q6k_cols_fits(type, K, x1, 1) &&
+        (((uintptr_t) x0 | (uintptr_t) x1) & 15) == 0) {
+        const int half_blk = (N + 1) / 2;
+        MAYA_LAUNCH((unsigned) (2 * half_blk), 64, s, mv_q6k_rdna_t1_dual_conv_kernel)(
+            W0, x0, y0, c0, W1, x1, y1, c1, N, K, half_blk);
+        check("mv_q6k_rdna_t1_dual_conv");
+        return true;
+    }
+#endif
+    return false;
+}
+void mv_f16_dual(const uint16_t* W0, const float* x0, float* y0, const uint16_t* W1, const float* x1, float* y1,
+                 int N, int K, cudaStream_t s) {
+    if (N <= 0) return;
+#if !defined(MAYA_HIP_WAVE64)
+    if (g_q6_rdna && (K & 7) == 0 && (((uintptr_t) W0 | (uintptr_t) W1 | (uintptr_t) x0 | (uintptr_t) x1) & 15) == 0) {
+        MAYA_LAUNCH((unsigned) (2 * N), 128, s, mv_f16_rdna_t1_4w_dual_kernel)(W0, x0, y0, W1, x1, y1, N, K);
+        check("mv_f16_rdna_t1_dual");
+        return;
+    }
+#endif
+    mv_f16(W0, N, K, x0, y0, s);
+    mv_f16(W1, N, K, x1, y1, s);
 }
 bool mv_blocks_rows_alt(int type, const uint8_t* W, int N, int K, const float* x, int x_ld, int T, float* y, int y_ld,
                         cudaStream_t s, const MvAlt& a0, const MvAlt& a1) {

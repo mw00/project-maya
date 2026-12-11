@@ -160,8 +160,27 @@ void experts_rdna_iq_fast_set(int on);
 void experts_rdna_iq_fast_init();
 void* experts_rdna_iq_fast_qx_ptr(int dev);
 bool experts_rdna_iq_fast_fits_gu(int ty_gate, int ty_up, int C);
+bool experts_rdna_iq_fast_fits_down(int ty_down, int F);
 bool experts_rdna_iq_fast_gu_preq(const uint8_t* const* blob, int G, int ty_gate, int ty_up, size_t eb0, int C, int F,
                                   const float* sg, const float* su, float gcap, float ucap, uint16_t* h, cudaStream_t s);
+/// AMD: fused T=1 GU -> Q_h (NT=512, 16 warps x R=2 = 32 F rows -> direct RqQx32 pack, skips h16 + quant_f16 launch)
+bool experts_rdna_iq_fast_gu_q_t1(const uint8_t* const* blob, int G, int ty_gate, int ty_up, size_t eb0, int C, int F,
+                                  const float* sg, const float* su, float gcap, float ucap, cudaStream_t s);
+/// AMD: T=1 Down reading pre-quantized Q_h from experts_rdna_iq_fast_gu_q_t1 (NT=512, T1_ONLY, writes y32)
+bool experts_rdna_iq_fast_down_preq_t1(const uint8_t* const* blob, int G, int ty_down, size_t off_down, int C, int F,
+                                       float* y, cudaStream_t s);
+/// AMD: fused T=1 Down + associative int32 weighted sum -> slot_rows + atomic y_word signal (Halo critical path)
+bool experts_rdna_iq_fast_down_pub_i32_t1(const uint8_t* const* blob, const float* wt, int G, int ty_down,
+                                          size_t off_down, int C, int F, int32_t* slot_rows, uint32_t* y_word,
+                                          const uint32_t* gen_d, int vis, cudaStream_t s);
+/// AMD: single co-resident Halo layer kernel (pre-loads Gs1/Gs2 during XTX attention, waits x_word, runs GU->Qh,
+/// on-chip grid barrier, runs Down->slot_rows->y_word in 1 launch/layer; bit-exact with separate t1 kernels)
+bool experts_rdna_iq_fast_halo_layer_i32_t1(const void* slot_qx, const void* slot_aux, const uint32_t* x_word,
+                                            const uint32_t* gen_d, uint32_t* err_d, int K,
+                                            const uint8_t* const* tab, const float* sg_t, const float* su_t,
+                                            const float* sd_t, int ty_gate, int ty_up, int ty_down, size_t eb0,
+                                            size_t off_down, int C, int F, float gcap, float ucap, int32_t* slot_rows,
+                                            uint32_t* y_word, int vis, cudaStream_t s);
 /// AMD: fast vectorized RDNA3 Q6_K matvec (16 lanes/block, direct float4 loads from x, no x-repack).
 void q6k_rdna_set(int on);
 /// h16 [rows][F] = SwiGLU(x16 . gate^T * sg[row], x16 . up^T * su[row]) (softcaps gcap / ucap), x16 [rows][C]
@@ -491,6 +510,10 @@ void mv_q8p_conv(const int8_t* q, const uint16_t* d, int N, int K, const float* 
 #ifdef MAYA_USE_HIP
 bool mv_blocks_conv(int type, const uint8_t* W, int N, int K, const float* x, float* y, const MvConv& c0,
                     const MvConv& c1, cudaStream_t s, const MvAlt& a0 = MvAlt{}, const MvAlt& a1 = MvAlt{});
+bool mv_blocks_conv_dual(int type, const uint8_t* W0, const float* x0, float* y0, const MvConv& c0,
+                         const uint8_t* W1, const float* x1, float* y1, const MvConv& c1, int N, int K, cudaStream_t s);
+void mv_f16_dual(const uint16_t* W0, const float* x0, float* y0, const uint16_t* W1, const float* x1, float* y1,
+                 int N, int K, cudaStream_t s);
 bool mv_blocks_rows_alt(int type, const uint8_t* W, int N, int K, const float* x, int x_ld, int T, float* y, int y_ld,
                         cudaStream_t s, const MvAlt& a0, const MvAlt& a1);
 #endif

@@ -4341,6 +4341,8 @@ struct Pf1 {
     bool steal_ok = false;
     int steal_n_slots = 0;
     size_t steal_slot_b = 0;
+    uint8_t* steal_pool = nullptr;
+    size_t steal_pool_b = 0;
     uint8_t* steal_buf[kStealSlots] = {};
     int steal_slot_l[kStealSlots] = {};
     int steal_slot_e[kStealSlots] = {};
@@ -4649,27 +4651,37 @@ void pf1_steal_init(const Model& M) {
     for (int l = 0; l < M.c.n_layer; ++l)
         max_eb = std::max(max_eb, M.L[l].eb[0] + M.L[l].eb[1] + M.L[l].eb[2]);
     if (!max_eb) return;
-    const size_t scratch_b = (size_t) Pf1::kStealMaxRows * (6 * (size_t) M.c.C + 2 * (size_t) M.c.F);
+    const size_t slot_stride = (max_eb + 255u) & ~(size_t) 255u;
+    const size_t rx_b = ((size_t) Pf1::kStealMaxRows * M.c.C * 2 + 255u) & ~(size_t) 255u;
+    const size_t rh_b = ((size_t) Pf1::kStealMaxRows * M.c.F * 2 + 255u) & ~(size_t) 255u;
+    const size_t ry_b = ((size_t) Pf1::kStealMaxRows * M.c.C * 4 + 255u) & ~(size_t) 255u;
+    const size_t scratch_b = rx_b + rh_b + ry_b;
     size_t fr = 0, tot = 0;
     int n_slots = 0;
     {
         DevScope g0(0);
-        const size_t min_free = scratch_b + (288ull << 20);
-        if (cudaMemGetInfo(&fr, &tot) != cudaSuccess || fr < min_free + 4 * max_eb) {
+        const size_t min_free = scratch_b + (304ull << 20);
+        if (cudaMemGetInfo(&fr, &tot) != cudaSuccess || fr < min_free + 4 * slot_stride) {
             (void) cudaGetLastError();
             return;
         }
-        n_slots = std::min(Pf1::kStealSlots, (int) ((fr - min_free) / max_eb));
+        n_slots = std::min(Pf1::kStealSlots, (int) ((fr - min_free) / slot_stride));
         bool ok = true;
-        for (int i = 0; i < n_slots; ++i) {
-            if (cudaMalloc(&P.steal_buf[i], max_eb) != cudaSuccess) { ok = false; break; }
-            P.steal_slot_l[i] = -1;
-            P.steal_slot_e[i] = -1;
+        const size_t pool_b = (size_t) n_slots * slot_stride + scratch_b;
+        if (cudaMalloc(&P.steal_pool, pool_b) != cudaSuccess) ok = false;
+        if (ok) {
+            P.steal_pool_b = pool_b;
+            for (int i = 0; i < n_slots; ++i) {
+                P.steal_buf[i] = P.steal_pool + (size_t) i * slot_stride;
+                P.steal_slot_l[i] = -1;
+                P.steal_slot_e[i] = -1;
+            }
+            uint8_t* sc_base = P.steal_pool + (size_t) n_slots * slot_stride;
+            P.steal_rx16 = (uint16_t*) sc_base;
+            P.steal_rh16 = (uint16_t*) (sc_base + rx_b);
+            P.steal_ry32 = (float*) (sc_base + rx_b + rh_b);
         }
         if (ok && cudaMalloc((void**) &P.steal_eptr, (size_t) n_slots * sizeof(void*)) != cudaSuccess) ok = false;
-        if (ok && cudaMalloc(&P.steal_rx16, (size_t) Pf1::kStealMaxRows * M.c.C * 2) != cudaSuccess) ok = false;
-        if (ok && cudaMalloc(&P.steal_rh16, (size_t) Pf1::kStealMaxRows * M.c.F * 2) != cudaSuccess) ok = false;
-        if (ok && cudaMalloc(&P.steal_ry32, (size_t) Pf1::kStealMaxRows * M.c.C * 4) != cudaSuccess) ok = false;
         if (ok) {
             const uint8_t* hptrs[Pf1::kStealSlots] = {};
             for (int i = 0; i < n_slots; ++i) hptrs[i] = P.steal_buf[i];
@@ -5981,6 +5993,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
 #ifdef MAYA_USE_HIP
     bool hip_pre_normed = false;
     bool hip_head_normed = false;
+    bool hip_blk_saved = false;
 #endif
     for (int vis = 0; vis < c.n_visit; ++vis) {
         const int l = M.V[vis].l;
@@ -6086,10 +6099,24 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
             mv1(m, W.xq, W.qkv);
             q_p = W.qkv, r_p = q_p + HD, gate_p = r_p + HR;
             k_p = W.kk, v_p = W.vv, kd_p = W.dyn, vd_p = W.dyn + (size_t) c.KV * 4;
+#ifdef MAYA_USE_HIP
+            k::mv_f16_dual(Ly.sc_k_dyn16, W.xk, kd_p, Ly.sc_v_dyn16, W.xv, vd_p, c.KV * 4, C, g_s);
+            if (!Ly.wk.nseg && !Ly.wv.nseg && Ly.wk.type == Ly.wv.type && Ly.wk.N == KD && Ly.wv.N == KD &&
+                Ly.wk.K == C && Ly.wv.K == C &&
+                k::mv_blocks_conv_dual(Ly.wk.type, Ly.wk.raw, W.xk, k_p,
+                                       k::MvConv{0, KD, Ly.h_k, Ly.sc_k, kd_p, c.KV, nullptr, W.kconv},
+                                       Ly.wv.raw, W.xv, v_p,
+                                       k::MvConv{0, KD, Ly.h_v, Ly.sc_v, vd_p, c.KV, nullptr, W.vconv}, KD, C, g_s)) {
+            } else {
+                mv1c(Ly.wk, W.xk, k_p, k::MvConv{0, KD, Ly.h_k, Ly.sc_k, kd_p, c.KV, nullptr, W.kconv});
+                mv1c(Ly.wv, W.xv, v_p, k::MvConv{0, KD, Ly.h_v, Ly.sc_v, vd_p, c.KV, nullptr, W.vconv});
+            }
+#else
             k::mv_f16(Ly.sc_k_dyn16, c.KV * 4, C, W.xk, kd_p, g_s);
             k::mv_f16(Ly.sc_v_dyn16, c.KV * 4, C, W.xv, vd_p, g_s);
             mv1c(Ly.wk, W.xk, k_p, k::MvConv{0, KD, Ly.h_k, Ly.sc_k, kd_p, c.KV, nullptr, W.kconv});
             mv1c(Ly.wv, W.xv, v_p, k::MvConv{0, KD, Ly.h_v, Ly.sc_v, vd_p, c.KV, nullptr, W.vconv});
+#endif
         }
         // the clips, the token's K and V into the cache at its position, the attention
         const int extent = Ly.sliding ? c.extent_swa : c.extent;
@@ -6162,12 +6189,75 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
         // the output projection with its short conv (and the stream added, but where a block starts: there the
         // stream joins the blocks and starts again)
         const bool first = l % c.block == 0;
+#ifdef MAYA_USE_HIP
+        if (first) {
+            if (!hip_blk_saved) CU(cudaMemcpyAsync(blk(nb), W.h, Cb, cudaMemcpyDeviceToDevice, g_s));
+            hip_blk_saved = false;
+        }
+#else
         if (first) CU(cudaMemcpyAsync(blk(nb), W.h, Cb, cudaMemcpyDeviceToDevice, g_s));
+#endif
         const bool ab = abl::cur();   // (--ablate: the conv's output alone, projected, then the stream added)
         mv1c(Ly.wo, W.o, W.tmp, k::MvConv{0, C, Ly.h_attn, Ly.sc_attn, nullptr, 0, first || ab ? nullptr : W.h, W.r});
         if (ab) abl_write(W.r, first ? nullptr : W.h, 1, C);
         if (first) ++nb;
         // the MoE: its input, the router and the picks' tables on the device, the experts
+#ifdef MAYA_USE_HIP
+        const bool hip_skip_plan = g_off && g_offs_all_gpu && !g_lane && !g_mpart.on && !g_ahead.on;
+#if !defined(MAYA_HIP_WAVE64)
+        const bool hip_fuse_sr = g_two.on && g_n_peer == 1 && g_peer[0].hip_mail && !g_peer[0].hip_mail_q8 &&
+                                 !g_peer[0].hip_mail_f16 && !g_peer[0].hip_mail_trace && c.E <= 512 &&
+                                 c.K <= k::kOffMaxK && (C & 3) == 0;
+        static const bool hip_mail_q_en = !(getenv("IK2_HIP_MAIL_Q") && !std::atoi(getenv("IK2_HIP_MAIL_Q")));
+        static const bool hip_fuse_rs_en = !(getenv("IK2_HIP_FUSE_RS") && !std::atoi(getenv("IK2_HIP_FUSE_RS")));
+        void* qx0 = hip_fuse_sr && hip_mail_q_en ? k::experts_rdna_iq_fast_qx_ptr(phys_dev(0)) : nullptr;
+        void* qx1 = hip_fuse_sr && hip_mail_q_en ? k::experts_rdna_iq_fast_qx_ptr(phys_dev(g_peer[0].dev)) : nullptr;
+        const bool hip_mail_q_base = qx0 && qx1 && (C & 31) == 0 &&
+                                     k::experts_rdna_iq_fast_fits_gu(Ly.ty[0], Ly.ty[1], C);
+#else
+        const bool hip_fuse_sr = false;
+        const bool hip_fuse_rs_en = false;
+        const bool hip_mail_q_base = false;
+        void* qx0 = nullptr;
+#endif
+        const bool hip_fuse_rs = hip_fuse_rs_en && hip_mail_q_base && !msg && !g_ahead.on && (C & 7) == 0 &&
+                                 (C >> 2) <= 1152 && nb < k::kResMax &&
+                                 (((uintptr_t) W.xq | (uintptr_t) Ly.ffn_res_score | (uintptr_t) Ly.router16) & 15u) == 0 &&
+                                 (!Ly.ffn_norm || (((uintptr_t) Ly.ffn_norm & 15u) == 0));
+        int* rtop = W.route_d;
+        float* rw = (float*) (W.route_d + c.K);
+        if (hip_fuse_rs) {
+            TwoGpu& T = g_peer[0];
+            unsigned char* sl = T.hmail_d0 + T.hml.slots_off + (size_t) vis * T.hml.slot;
+            k::ResStates st{};
+            for (int i = 0; i < nb; ++i) st.st[i] = blk(i);
+            st.st[nb] = W.r;
+            g_ahead.nl = -1;
+            static const bool hip_fuse_rs2_en = getenv("IK2_HIP_FUSE_RS2") && std::atoi(getenv("IK2_HIP_FUSE_RS2")) != 0;
+            if (!hip_fuse_rs2_en ||
+                !k::hip_attn_res_rms_router_send_q(st, nb + 1, Ly.ffn_res_score, 1e-6f, c.eps, Ly.ffn_norm,
+                                                   Ly.router16, W.xq, qx0, sl + T.hml.x, W.rlog, Ly.probs_b, C, c.E,
+                                                   c.K, c.route_scale, Ly.tab_tok ? Ly.tab_tok : Ly.tab_blob,
+                                                   Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], rtop, rw, W.blob, W.tok,
+                                                   W.inv, W.sg, W.su, W.wt, hip_skip_plan ? g_offs.heat : nullptr,
+                                                   l * c.E, sl + T.hml.aux, (uint32_t*) (sl + T.hml.x_word),
+                                                   (const uint32_t*) T.hmail_d0, vis, g_s)) {
+                k::hip_attn_res_rms_mailq(st, nb + 1, Ly.ffn_res_score, 1e-6f, c.eps, Ly.ffn_norm, C, W.xq, qx0,
+                                          sl + T.hml.x, g_s);
+                k::hip_router_send_route_q(Ly.router16, W.xq, W.rlog, Ly.probs_b, C, c.E, c.K, c.route_scale,
+                                           Ly.tab_tok ? Ly.tab_tok : Ly.tab_blob, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2],
+                                           rtop, rw, W.blob, W.tok, W.inv, W.sg, W.su, W.wt,
+                                           hip_skip_plan ? g_offs.heat : nullptr, l * c.E, sl + T.hml.aux,
+                                           (uint32_t*) (sl + T.hml.x_word), (const uint32_t*) T.hmail_d0, vis, g_s);
+            }
+        }
+        const bool exp_tc = !hip_fuse_rs && [&]() {
+            static const int exp_mma = getenv("IK2_EXPERT_MMA") ? atoi(getenv("IK2_EXPERT_MMA")) : 0;
+            return exp_mma && !g_lane && k::experts_mma_fits(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, c.F);
+        }();
+        const bool hip_mail_q = hip_mail_q_base && !exp_tc;
+        if (!hip_fuse_rs) {
+#endif
         {
             k::ResStates st{};
             for (int i = 0; i < nb; ++i) st.st[i] = blk(i);
@@ -6202,6 +6292,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
             CU(cudaEventRecord(g_ahead.ev_top, g_ahead.s));
         }
         k::mv_f16(Ly.router16, c.E, C, W.xq, W.rlog, g_s);
+#ifndef MAYA_USE_HIP
         int* rtop = W.route_d;
         float* rw = (float*) (W.route_d + c.K);
         // (NVFP4 experts go through the tensor cores, their input as two FP16 limbs the router's launch writes)
@@ -6211,22 +6302,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
         static const int exp_mma = getenv("IK2_EXPERT_MMA") ? atoi(getenv("IK2_EXPERT_MMA")) : 1;
 #endif
         const bool exp_tc = exp_mma && !g_lane && k::experts_mma_fits(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, c.F);
-#ifdef MAYA_USE_HIP
-        const bool hip_skip_plan = g_off && g_offs_all_gpu && !g_lane && !g_mpart.on && !g_ahead.on;
-#if !defined(MAYA_HIP_WAVE64)
-        const bool hip_fuse_sr = g_two.on && g_n_peer == 1 && g_peer[0].hip_mail && !g_peer[0].hip_mail_q8 &&
-                                 !g_peer[0].hip_mail_f16 && !g_peer[0].hip_mail_trace && !exp_tc && c.E <= 512 &&
-                                 c.K <= k::kOffMaxK && (C & 3) == 0;
-        static const bool hip_mail_q_en = !(getenv("IK2_HIP_MAIL_Q") && !std::atoi(getenv("IK2_HIP_MAIL_Q")));
-        void* qx0 = hip_fuse_sr && hip_mail_q_en ? k::experts_rdna_iq_fast_qx_ptr(phys_dev(0)) : nullptr;
-        void* qx1 = hip_fuse_sr && hip_mail_q_en ? k::experts_rdna_iq_fast_qx_ptr(phys_dev(g_peer[0].dev)) : nullptr;
-        const bool hip_mail_q = qx0 && qx1 && (C & 31) == 0 &&
-                                k::experts_rdna_iq_fast_fits_gu(Ly.ty[0], Ly.ty[1], C);
 #else
-        const bool hip_fuse_sr = false;
-        const bool hip_mail_q = false;
-        void* qx0 = nullptr;
-#endif
         if (hip_mail_q) {
             TwoGpu& T = g_peer[0];
             unsigned char* sl = T.hmail_d0 + T.hml.slots_off + (size_t) vis * T.hml.slot;
@@ -6235,7 +6311,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                                      rtop, rw, W.blob, W.tok, W.inv, W.sg, W.su, W.wt,
                                      hip_skip_plan ? g_offs.heat : nullptr, l * c.E, qx0, sl + T.hml.x,
                                      sl + T.hml.aux, (uint32_t*) (sl + T.hml.x_word), (const uint32_t*) T.hmail_d0, g_s);
-        } else if (hip_fuse_sr) {
+        } else if (hip_fuse_sr && !exp_tc) {
             TwoGpu& T = g_peer[0];
             unsigned char* sl = T.hmail_d0 + T.hml.slots_off + (size_t) vis * T.hml.slot;
             k::hip_mail_send_route(W.xq, W.rlog, Ly.probs_b, C, c.E, c.K, c.route_scale,
@@ -6282,6 +6358,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
 #endif
         );
 #ifdef MAYA_USE_HIP
+        }
         }
 #endif
 #ifdef MAYA_USE_SYCL
@@ -6412,12 +6489,21 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
             k::experts_down_mma(W.blob, c.K, Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
         } else {
 #ifdef MAYA_USE_HIP
+            static const bool rq_fuse_t1 = getenv("IK2_RQ_FUSE_T1") && std::atoi(getenv("IK2_RQ_FUSE_T1")) != 0;
+            if (hip_mail_q && rq_fuse_t1 && k::experts_rdna_iq_fast_fits_down(Ly.ty[2], c.F) &&
+                k::experts_rdna_iq_fast_gu_q_t1(W.blob, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], C, c.F, W.sg, W.su,
+                                                c.gate_cap, c.up_cap, g_s) &&
+                k::experts_rdna_iq_fast_down_preq_t1(W.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], C, c.F, W.y32, g_s)) {
+            } else {
             if (!hip_mail_q || !k::experts_rdna_iq_fast_gu_preq(W.blob, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], C, c.F,
                                                                 W.sg, W.su, c.gate_cap, c.up_cap, W.h16, g_s))
 #endif
             k::experts_gate_up_swiglu(W.blob, W.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], W.xq, C, c.F, W.sg, W.su,
                                       c.gate_cap, c.up_cap, W.h16, g_s);
             k::experts_down(W.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
+#ifdef MAYA_USE_HIP
+            }
+#endif
         }
         if (g_two.on) {
 #ifdef MAYA_USE_HIP
@@ -6449,7 +6535,8 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                                                M.V[vis + 1].l > 0;
                     const bool next_is_head = can_fuse_next && vis + 1 == c.n_visit && out_mode != OutMode::kNone;
                     if (next_is_layer) {
-                        const Layer& Ln = M.L[M.V[vis + 1].l];
+                        const int next_l = M.V[vis + 1].l;
+                        const Layer& Ln = M.L[next_l];
                         k::ResStates nst{};
                         for (int i = 0; i < nb; ++i) nst.st[i] = blk(i);
                         const float* nnw[3] = {Ln.sliding ? Ln.attn_norm : Ln.q_in_norm,
@@ -6457,12 +6544,14 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                                                Ln.sliding ? Ln.attn_norm : Ln.v_in_norm};
                         k::RmsOuts nouts{};
                         for (int j = 0; j < Ln.n_res_q; ++j) nouts.w[j] = nnw[j], nouts.y32[j] = x3[j];
+                        float* save_b = (next_l % c.block == 0) ? blk(nb) : nullptr;
                         k::hip_mail_wait_combine_res_rms_i32(
                             W.blob, W.y32, W.inv, W.wt, (const int32_t*) (sl + T.hml.rows),
                             (const uint32_t*) (sl + T.hml.y_word), (const uint32_t*) T.hmail_d0,
                             (uint32_t*) (T.hmail_d0 + T.hml.err), c.K, C, Ly.h_mlp, Ly.sc_mlp, W.r, W.h, nst, nb,
-                            Ln.res_score, Ln.n_res_q, 1e-6f, c.eps, nouts, g_s);
+                            Ln.res_score, Ln.n_res_q, 1e-6f, c.eps, nouts, g_s, save_b);
                         hip_pre_normed = true;
+                        hip_blk_saved = (save_b != nullptr);
                     } else if (next_is_head) {
                         k::ResStates nst{};
                         for (int i = 0; i < nb; ++i) nst.st[i] = blk(i);
@@ -7093,6 +7182,7 @@ bool two_setup_one(Model& M, ExpertCache& EC, const std::vector<int>& cand, cons
             CU(cudaSetDevice(0));
             CU(cudaHostGetDevicePointer((void**) &T.hmail_d0, T.hmail_h, 0));
             k::experts_rdna_iq_fast_init();
+            k::hip_mail_fuse_init();
             CU(cudaSetDevice(T.dev));
             CU(cudaHostGetDevicePointer((void**) &T.hmail_d1, T.hmail_h, 0));
             k::experts_rdna_iq_fast_init();
@@ -7601,6 +7691,7 @@ void lend_init(Model& M) {
     //  lends hot peer experts into GPU 0's unused KV rows without touching GPU 1's copy)
 #ifdef MAYA_USE_HIP
     const bool hip_peer_lend = g_two.on && g_n_peer == 1 && g_offs_all_gpu && !g_peer[0].tab_h.empty() && hip_peer_1to0_ok();
+    if (hip_peer_lend && !getenv("IK2_LEND_ROOM")) kLendRoom = 2048;
     if (g_two.want && !hip_peer_lend && !(getenv("IK2_LEND") && std::atoi(getenv("IK2_LEND")) > 0)) return;
 #else
     if (g_two.want && !(getenv("IK2_LEND") && std::atoi(getenv("IK2_LEND")) > 0)) return;
@@ -7893,15 +7984,17 @@ void wl_init(Model& M) {
     add("xk", W.xk, Tm * row, R * row, true), add("xv", W.xv, Tm * row, R * row, true), add("lp_pre", W.lp_pre, Tm * row, R * row, true);
 #ifdef MAYA_USE_HIP
     if (hip_peer_wl) {
-        add("y32", W.y32, std::max<size_t>(64, Tb) * row, R * row, true);
+        add("y32", W.y32, std::max<size_t>(64, Tb) * row, R * row, true, row, (int) R);
         const size_t lg_keep = g_attn_mma
-            ? (size_t) 56 << 20
+            ? (size_t) (g_off_draft ? 56 : 16) << 20
             : ((size_t) 8 * c.H * (size_t) W.ctx + (size_t) 8 * c.H * 128 * 130) * 4;
         add("lg", W.lg, W.lg_cap * 4, lg_keep, g_attn_mma != 0);
         add("gu32", W.gu32, W.gu32_bytes, std::max<size_t>(W.gu32_bytes / Tm * R, (size_t) 24 << 20), true);
         add("ex16", W.ex16, Tb * C * 2, R * C * 2, true);
         if (!g_off_draft) add("w16", W.w16, (size_t) 2 * c.F * C * 2, 0, false);
         add("h16", W.h16, std::max<size_t>(64, Tb) * c.F * 2, std::max<size_t>(64, R) * c.F * 2, true);
+        if (g_pf1.steal_ok && g_pf1.steal_pool && g_pf1.steal_pool_b > 0)
+            add("steal_pool", g_pf1.steal_pool, g_pf1.steal_pool_b, 0, true);
     } else {
 #endif
     add("y32", W.y32, std::max<size_t>(64, Tb) * row, R * row, false);
@@ -8143,6 +8236,9 @@ void wl_back(Model& M, int T_chunk = 1 << 30) {
     }
 #endif
     if (any) g_wl.filled = false, g_offs.tick = ~0ull, off_tables(M);
+#ifdef MAYA_USE_HIP
+    if (hip_keep && !keep_short) pf1_steal_reset_cache();
+#endif
     g_wl.t_host += now() - t0;
 }
 
@@ -8958,6 +9054,7 @@ void two_peer_tok_launches(const Model& M, TwoGpu& T) {
         unsigned char* sl = T.hmail_d1 + T.hml.slots_off + (size_t) vis * T.hml.slot;
         uint64_t* ts = T.hip_mail_trace ? ((uint64_t*) (T.hmail_d1 + T.hml.trace) + (size_t) vis * 8) : nullptr;
         if (ts) k::hip_mail_stamp(ts + 4, T.s);
+        static const bool rq_fuse_t1 = getenv("IK2_RQ_FUSE_T1") && std::atoi(getenv("IK2_RQ_FUSE_T1")) != 0;
 #if !defined(MAYA_HIP_WAVE64)
         const bool hip_fuse_r = !T.hip_mail_q8 && !T.hip_mail_f16 && !ts && c.E <= 512 && c.K <= k::kOffMaxK &&
                                 (C & 3) == 0;
@@ -8966,6 +9063,18 @@ void two_peer_tok_launches(const Model& M, TwoGpu& T) {
         void* qx1 = hip_fuse_r && hip_mail_q_en ? k::experts_rdna_iq_fast_qx_ptr(phys_dev(T.dev)) : nullptr;
         const bool hip_mail_q = qx0 && qx1 && (C & 31) == 0 &&
                                 k::experts_rdna_iq_fast_fits_gu(Ly.ty[0], Ly.ty[1], C);
+        static const bool halo_fuse_layer = !(getenv("IK2_HALO_FUSE_LAYER") && !std::atoi(getenv("IK2_HALO_FUSE_LAYER")));
+        if (hip_mail_q && rq_fuse_t1 && halo_fuse_layer && T.hip_mail_fix && !ts && T.hip_mail_q8 != 1 &&
+            T.hip_mail_f16 != 1 && (!g_pfetch || T.stage.empty()) &&
+            k::experts_rdna_iq_fast_halo_layer_i32_t1(sl + T.hml.x, sl + T.hml.aux,
+                                                      (const uint32_t*) (sl + T.hml.x_word), gen_d, err_d, c.K,
+                                                      T.ftab.empty() ? T.tab[l] : T.ftab[l], T.sc[0][l], T.sc[1][l],
+                                                      T.sc[2][l], Ly.ty[0], Ly.ty[1], Ly.ty[2], Ly.eb[0],
+                                                      Ly.eb[0] + Ly.eb[1], C, c.F, c.gate_cap, c.up_cap,
+                                                      (int32_t*) (sl + T.hml.rows), (uint32_t*) (sl + T.hml.y_word),
+                                                      vis, T.s)) {
+            continue;
+        }
         if (hip_mail_q) {
             k::hip_mail_recv_route_q(sl + T.hml.x, sl + T.hml.aux, (const uint32_t*) (sl + T.hml.x_word), gen_d, err_d,
                                      C, c.K, T.ftab.empty() ? T.tab[l] : T.ftab[l], T.sc[0][l], T.sc[1][l], T.sc[2][l],
@@ -8995,6 +9104,15 @@ void two_peer_tok_launches(const Model& M, TwoGpu& T) {
         }
 #endif
         peer_fetch(M, l, T, T.blob, rtop);
+        if (hip_mail_q && rq_fuse_t1 && T.hip_mail_fix && !ts && T.hip_mail_q8 != 1 && T.hip_mail_f16 != 1 &&
+            k::experts_rdna_iq_fast_fits_down(Ly.ty[2], c.F) &&
+            k::experts_rdna_iq_fast_gu_q_t1(T.blob, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], C, c.F, T.sg, T.su,
+                                            c.gate_cap, c.up_cap, T.s) &&
+            k::experts_rdna_iq_fast_down_pub_i32_t1(T.blob, T.wt, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], C, c.F,
+                                                    (int32_t*) (sl + T.hml.rows), (uint32_t*) (sl + T.hml.y_word),
+                                                    gen_d, vis, T.s)) {
+            continue;
+        }
         if (!hip_mail_q || !k::experts_rdna_iq_fast_gu_preq(T.blob, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], C, c.F,
                                                             T.sg, T.su, c.gate_cap, c.up_cap, T.h16, T.s))
             k::experts_gate_up_swiglu(T.blob, T.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], T.xq, C, c.F, T.sg, T.su,
@@ -14561,6 +14679,8 @@ int main(int argc, char** argv) {
             else if (!lane0 && drafting != "on" && drafting != "auto")
                 off_why = "with the experts in host memory the verify window is mode A's (plain decoding)";
 #endif
+            const size_t fixed = dense_b + kv_b + reserve + (size_t) 48 * c.H * (size_t) ctx;
+            tier_room = fr0 > fixed ? fr0 - fixed : 0;
 #ifdef MAYA_USE_HIP
             if (g_two.want && g_peer_want >= 1) {
                 size_t peer_room_sum = 0;
@@ -14574,11 +14694,10 @@ int main(int argc, char** argv) {
                         peer_room_sum += pf > (1ULL << 30) ? pf - (1ULL << 30) : 0;
                     }
                 }
-                if (peer_room_sum >= exp_b + (4ULL << 30)) g_hip_peer_covers = true;
+                const size_t need_peer = exp_b > tier_room ? exp_b - tier_room : 0;
+                if (peer_room_sum >= need_peer + (4ULL << 30)) g_hip_peer_covers = true;
             }
 #endif
-            const size_t fixed = dense_b + kv_b + reserve + (size_t) 48 * c.H * (size_t) ctx;
-            tier_room = fr0 > fixed ? fr0 - fixed : 0;
             std::vector<size_t> sizes;   // (the window's staging: kOffWin slots a slot size)
             for (const auto& e : exp_layer) {
                 const size_t sb = (e.second / c.E + 255) / 256 * 256;
@@ -15830,7 +15949,7 @@ int main(int argc, char** argv) {
     const size_t room = (size_t) (getenv("IK2_ROOM_MB") ? std::atof(getenv("IK2_ROOM_MB")) : 256.0) << 20;
 #else
 #ifdef MAYA_USE_HIP
-    const double def_room = (d == 0 && g_hip_peer_covers) ? (g_off_draft ? 768.0 : 640.0) : 1024.0;
+    const double def_room = (d == 0 && g_hip_peer_covers) ? (g_off_draft ? 768.0 : 600.0) : 1024.0;
     const size_t room = g_fast_want ? (size_t) 256 << 20
                       : g_off_want ? (size_t) (getenv("IK2_ROOM_MB") ? std::atof(getenv("IK2_ROOM_MB")) : def_room) << 20
                                    : (size_t) 2 << 30;
@@ -16892,6 +17011,10 @@ int main(int argc, char** argv) {
                         g_lane ? " (lane parity decodes here: IK2_RECENT=0 gives the tier its room back)" : "");
         }
 #ifdef MAYA_USE_HIP
+        if (g_two.on && g_n_peer == 1 && g_offs_all_gpu && !g_peer[0].tab_h.empty()) {
+            static const bool steal_on = !(getenv("IK2_PF1_STEAL") && !std::atoi(getenv("IK2_PF1_STEAL")));
+            if (steal_on) pf1_steal_init(M);
+        }
         lend_init(M);
 #endif
         wl_init(M);   // (after the decode mode: by itself in the bus-fetch mode)
@@ -16900,7 +17023,7 @@ int main(int argc, char** argv) {
         if (g_two.on && g_n_peer == 1 && g_offs_all_gpu && (g_lend.on || g_wl.on)) {
             const double t_pre = now();
             if (g_lend.on) {
-                lend_grow(M, 8192);
+                lend_grow(M, 2048);
                 while (g_lend.pending) { lend_land(M, true); lend_issue(M); }
             }
             if (g_wl.on) {
