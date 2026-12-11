@@ -623,6 +623,13 @@ struct Model::Impl {
     std::string hs_err;
     uint8_t* hs_swap = nullptr;          // pinned [32 * hs_blob] for hot_rebalance swaps
     size_t hs_blob = 0;
+    // GPU-event profiler for helper split (HY4_HS_PROF=1, zero mid-layer syncs): [0] T==1, [1] 1<T<=W
+    bool hs_prof = std::getenv("HY4_HS_PROF") != nullptr && std::atoi(std::getenv("HY4_HS_PROF")) != 0;
+    cudaEvent_t hs_ev[44][6] = {};       // Lead events: 0=layer0, 1=attn1, 2=pub1, 3=hot1, 4=wait1, 5=ffn1
+    cudaEvent_t hs_ev_end = nullptr;     // Lead head_tail end
+    cudaEvent_t hs_pev[44][3] = {};      // Peer events: 0=wait0, 1=pull1, 2=pub1
+    double hs_pt[2][9] = {};             // 0=attn, 1=rdown+pub, 2=sh+hot, 3=wait, 4=rup+post, 5=head, 6=peer_exp, 7=wall, 8=queue
+    long hs_pn[2] = {0, 0};
     // the layer split's hand-offs from G[a] to G[b]: xfer[a * G.size() + b] (peer_setup) - kXPeer a peer copy (peer
     // access on, a test copy arrived right), kXDriver the same call without peer access (the driver's own route, its
     // test copy right), kXHost through pinned host memory (hand_off)
@@ -1305,6 +1312,29 @@ struct Model::Impl {
         for (Gpu& gp : G)
             for (void* p : {(void*) gp.hs_ids, (void*) gp.hs_stage, (void*) gp.hs_pmap})
                 if (p) cudaFreeHost(p);
+        if (hs_prof && (hs_pn[0] > 0 || hs_pn[1] > 0)) {
+            for (int b = 0; b < 2; ++b) {
+                if (hs_pn[b] == 0) continue;
+                const double inv = 1.0 / (double) hs_pn[b];
+                std::fprintf(stderr,
+                             "HS_PROF %s (n=%ld): wall=%.2fms | queue=%.2fms | attn=%.2fms rdown+pub=%.2fms "
+                             "sh+hot=%.2fms wait_halo=%.2fms rup+post=%.2fms head=%.2fms | peer_exp=%.2fms\n",
+                             b == 0 ? "T==1" : "T>1 ", hs_pn[b], hs_pt[b][7] * inv, hs_pt[b][8] * inv,
+                             hs_pt[b][0] * inv, hs_pt[b][1] * inv, hs_pt[b][2] * inv, hs_pt[b][3] * inv,
+                             hs_pt[b][4] * inv, hs_pt[b][5] * inv, hs_pt[b][6] * inv);
+            }
+        }
+        if (hs_prof && hs_on) {
+            cudaSetDevice(G[(size_t) hs_lead].dev);
+            for (int i = 0; i < 44; ++i)
+                for (int k = 0; k < 6; ++k)
+                    if (hs_ev[i][k]) cudaEventDestroy(hs_ev[i][k]);
+            if (hs_ev_end) cudaEventDestroy(hs_ev_end);
+            cudaSetDevice(G[(size_t) hs_peer].dev);
+            for (int i = 0; i < 44; ++i)
+                for (int k = 0; k < 3; ++k)
+                    if (hs_pev[i][k]) cudaEventDestroy(hs_pev[i][k]);
+        }
         for (void* p : {(void*) hs_req_tok, (void*) hs_req_p, (void*) hs_y, (void*) hs_freq, (void*) hs_fack,
                         (void*) hs_swap})
             if (p) cudaFreeHost(p);
@@ -1983,7 +2013,11 @@ struct Model::Impl {
     // bits), a Tc x n_lat F16 buffer more a GPU.  Not with tensor parallel.  Off by default
     const bool lat16_on = [] {
         const char* e = std::getenv("HY4_LAT16");
+#if defined(MAYA_USE_HIP)
+        return e == nullptr || std::atoi(e) != 0;   // AMD: enables native RDNA3 WMMA expert prefill & FP16 helper wire
+#else
         return e != nullptr && std::atoi(e) != 0;
+#endif
     }();
     const bool ix_check = std::getenv("HY4_IX_CHECK") != nullptr;
     std::atomic<long long> ix_chk[4] = {};   // (tokens, tokens with another pick, picks, other picks)
@@ -4109,6 +4143,15 @@ struct Model::Impl {
         for (int il = g.n_dense_lead; il < g.n_layer; ++il) hs_blob = std::max(hs_blob, L[(size_t) il].blob);
         if (hot.on && hs_blob > 0) CK(cudaMallocHost(&hs_swap, hs_blob * 32));
         hs_crew = std::make_unique<Crew>(1, 0.025);
+        if (hs_prof && g.n_layer <= 44) {
+            CK(cudaSetDevice(G[(size_t) hs_lead].dev));
+            for (int i = 0; i < g.n_layer; ++i)
+                for (int k = 0; k < 6; ++k) CK(cudaEventCreate(&hs_ev[i][k]));
+            CK(cudaEventCreate(&hs_ev_end));
+            CK(cudaSetDevice(G[(size_t) hs_peer].dev));
+            for (int i = 0; i < g.n_layer; ++i)
+                for (int k = 0; k < 3; ++k) CK(cudaEventCreate(&hs_pev[i][k]));
+        }
         return true;
     }
 
@@ -8574,6 +8617,7 @@ struct Model::Impl {
                 if (T <= W) {
                     float* req = hs_req_tok + (size_t) l.il * (size_t) W * (size_t) (lat + 32);
                     k::publish_req(gp.lat, gp.ids, gp.rw, T, lat, nu, req, hs_freq, hsv, s);
+                    if (hs_prof && l.il < 44) cudaEventRecord(hs_ev[l.il][2], s);
                     ok = ok && mm_multi(gp, {{&l.sh_gate, gp.gu, (size_t) sf},
                                              {&l.sh_up, gp.gu + (size_t) T * sf, (size_t) sf}},
                                         gp.xf, E, T, xf_pre);
@@ -8583,9 +8627,20 @@ struct Model::Impl {
                     sh_early = true;
                 } else {
                     const size_t n_lat = (size_t) T * lat, n_id = (size_t) T * nu;
-                    CK(cudaMemcpyAsync(hs_req_p, gp.lat, n_lat * sizeof(float), cudaMemcpyDeviceToHost, s));
-                    CK(cudaMemcpyAsync(hs_req_p + n_lat, gp.ids, n_id * sizeof(int), cudaMemcpyDeviceToHost, s));
-                    CK(cudaMemcpyAsync(hs_req_p + n_lat + n_id, gp.rw, n_id * sizeof(float), cudaMemcpyDeviceToHost, s));
+                    const bool wire16 = T >= 256 && gp.lat16 != nullptr && (l.tg == iq::kIQ3_XXS || l.tg == iq::kIQ4_XS);
+                    if (wire16) {
+                        k::to_f16(gp.lat, lat, T, lat, gp.lat16, lat, s);
+                        uint16_t* dst16 = (uint16_t*) hs_req_p;
+                        CK(cudaMemcpyAsync(dst16, gp.lat16, n_lat * sizeof(uint16_t), cudaMemcpyDeviceToHost, s));
+                        CK(cudaMemcpyAsync(dst16 + n_lat, gp.ids, n_id * sizeof(int), cudaMemcpyDeviceToHost, s));
+                        CK(cudaMemcpyAsync(dst16 + n_lat + n_id * 2, gp.rw, n_id * sizeof(float),
+                                           cudaMemcpyDeviceToHost, s));
+                    } else {
+                        CK(cudaMemcpyAsync(hs_req_p, gp.lat, n_lat * sizeof(float), cudaMemcpyDeviceToHost, s));
+                        CK(cudaMemcpyAsync(hs_req_p + n_lat, gp.ids, n_id * sizeof(int), cudaMemcpyDeviceToHost, s));
+                        CK(cudaMemcpyAsync(hs_req_p + n_lat + n_id, gp.rw, n_id * sizeof(float),
+                                           cudaMemcpyDeviceToHost, s));
+                    }
                     k::set_flag(hs_freq, hsv, s);
                     k::submit(s);
                     ok = ok && mm_multi(gp, {{&l.sh_gate, gp.gu, (size_t) sf},
@@ -8648,7 +8703,8 @@ struct Model::Impl {
                 // (HY4_LAT16: the latent rows in F16 once for every set of the layer - VRAM's and the streamed passes')
                 gp.lat16_cur = nullptr;
                 if (gp.lat16 != nullptr && l.tpm < 0) {
-                    k::to_f16(gp.lat, lat, T, lat, gp.lat16, lat, s);
+                    if (!(hs_l && T >= 256 && (l.tg == iq::kIQ3_XXS || l.tg == iq::kIQ4_XS)))
+                        k::to_f16(gp.lat, lat, T, lat, gp.lat16, lat, s);
                     gp.lat16_cur = gp.lat16;
                 }
                 if (!(hs_l && l.n_res == 0)) ok = ok && experts_sets(l, gp, T, err, slot);
@@ -8709,10 +8765,14 @@ struct Model::Impl {
                 ok = ok && routed_token(l, gp, T, nullptr, gp.latout, gp.fxs.eptr, fx.mode == 2 ? gp.fxs.who : nullptr);
             } else if (!routed_early && hs_l) {
                 if (l.n_res == 0) {
+                    if (hs_prof && l.il < 44) cudaEventRecord(hs_ev[l.il][3], s);
                     k::wait_pull(hs_fack, hsv, gp.latout, hs_y, (size_t) T * lat, s);
+                    if (hs_prof && l.il < 44) cudaEventRecord(hs_ev[l.il][4], s);
                 } else {
                     ok = ok && routed_token(l, gp, T, slot, gp.latout, nullptr, nullptr, nullptr, false);
+                    if (hs_prof && l.il < 44) cudaEventRecord(hs_ev[l.il][3], s);
                     k::wait_pull_add(hs_fack, hsv, hs_y, gp.latout, (size_t) T * lat, s);
+                    if (hs_prof && l.il < 44) cudaEventRecord(hs_ev[l.il][4], s);
                 }
             } else if (!routed_early) {
                 ok = ok && routed_token(l, gp, T, slot, gp.latout, nullptr, nullptr,
@@ -9949,21 +10009,37 @@ struct Model::Impl {
             const unsigned v = v0 + 1u + (unsigned) (il - g.n_dense_lead);
             if (T <= W) {
                 const float* req = hs_req_tok + (size_t) il * (size_t) W * (size_t) (lat + 32);
+                if (hs_prof && il < 44) cudaEventRecord(hs_pev[il][0], gp.s);
                 k::wait_pull_req(hs_freq, v, req, gp.lat, gp.ids, gp.rw, T, lat, nu, gp.s);
+                if (hs_prof && il < 44) cudaEventRecord(hs_pev[il][1], gp.s);
                 if (!routed_token(pl, gp, T, pl.slot_d, gp.latout)) {
                     err = "helper split peer routed_token failed at layer " + std::to_string(il);
                     return false;
                 }
                 k::publish_1blk(gp.latout, hs_y, n_lat, hs_fack, v, gp.s);
+                if (hs_prof && il < 44) cudaEventRecord(hs_pev[il][2], gp.s);
             } else {
                 k::wait_flag(hs_freq, v, gp.s);
-                CK(cudaMemcpyAsync(gp.lat, hs_req_p, n_lat * sizeof(float), cudaMemcpyHostToDevice, gp.s));
-                CK(cudaMemcpyAsync(gp.ids, hs_req_p + n_lat, n_id * sizeof(int), cudaMemcpyHostToDevice, gp.s));
-                CK(cudaMemcpyAsync(gp.rw, hs_req_p + n_lat + n_id, n_id * sizeof(float), cudaMemcpyHostToDevice, gp.s));
+                const bool wire16 = T >= 256 && gp.lat16 != nullptr && (pl.tg == iq::kIQ3_XXS || pl.tg == iq::kIQ4_XS);
                 gp.lat16_cur = nullptr;
-                if (gp.lat16 != nullptr) {
-                    k::to_f16(gp.lat, lat, T, lat, gp.lat16, lat, gp.s);
+                if (wire16) {
+                    const uint16_t* src16 = (const uint16_t*) hs_req_p;
+                    CK(cudaMemcpyAsync(gp.lat16, src16, n_lat * sizeof(uint16_t), cudaMemcpyHostToDevice, gp.s));
+                    CK(cudaMemcpyAsync(gp.ids, src16 + n_lat, n_id * sizeof(int), cudaMemcpyHostToDevice, gp.s));
+                    CK(cudaMemcpyAsync(gp.rw, src16 + n_lat + n_id * 2, n_id * sizeof(float),
+                                       cudaMemcpyHostToDevice, gp.s));
+                    // Also populate gp.lat so any cold expert with <=8 rows (set_light) reads valid FP32 rows.
+                    k::f16_to_f32(gp.lat16, gp.lat, n_lat, gp.s);
                     gp.lat16_cur = gp.lat16;
+                } else {
+                    CK(cudaMemcpyAsync(gp.lat, hs_req_p, n_lat * sizeof(float), cudaMemcpyHostToDevice, gp.s));
+                    CK(cudaMemcpyAsync(gp.ids, hs_req_p + n_lat, n_id * sizeof(int), cudaMemcpyHostToDevice, gp.s));
+                    CK(cudaMemcpyAsync(gp.rw, hs_req_p + n_lat + n_id, n_id * sizeof(float), cudaMemcpyHostToDevice,
+                                       gp.s));
+                    if (gp.lat16 != nullptr) {
+                        k::to_f16(gp.lat, lat, T, lat, gp.lat16, lat, gp.s);
+                        gp.lat16_cur = gp.lat16;
+                    }
                 }
                 if (!experts_sets(pl, gp, T, err, pl.slot_d, nullptr, pl.n_res, false)) {
                     gp.lat16_cur = nullptr;
@@ -10021,6 +10097,8 @@ struct Model::Impl {
             }
             CK(cudaEventRecord(fx.pe0, G[0].s));
         }
+        const bool do_hs_prof = hs_prof && hs_on && T <= W && g.n_layer <= 44;
+        const double hsp_t0 = do_hs_prof ? now_s() : 0.0;
         int cur = -1;
         for (Layer& l : L) {
             Gpu& gp = G[(size_t) l.gpu];
@@ -10045,6 +10123,7 @@ struct Model::Impl {
                 }
                 cur = l.gpu;
             }
+            if (do_hs_prof) cudaEventRecord(hs_ev[l.il][0], gp.s);
             const size_t nx = (size_t) T * hc * E;
             if (inject && l.il > 0) {   // (the layer's input: the reference's own)
                 const float* r = ref_rows("l_out-" + std::to_string(l.il - 1), nx, T);
@@ -10085,6 +10164,7 @@ struct Model::Impl {
             if (l.eg >= 0) lap("engram");
             if (inject && l.eg >= 0) ref_cmp("engram_out", l.il, gp, gp.x, nx, T);
             if (!attention(l, gp, T, p0, err)) { hs_stop(false); return false; }
+            if (do_hs_prof) cudaEventRecord(hs_ev[l.il][1], gp.s);
             lap(l.swa ? "attention, window" : "attention, indexed");
             if (inject) {
                 ref_cmp("attn_out", l.il, gp, gp.y, (size_t) T * E, T);
@@ -10096,6 +10176,7 @@ struct Model::Impl {
                 }
             }
             if (!ffn(l, gp, T, err)) { hs_stop(false); return false; }
+            if (do_hs_prof) cudaEventRecord(hs_ev[l.il][5], gp.s);
             lap(l.dense ? "ffn, dense" : "ffn, experts");
             if (inject) {
                 ref_cmp("ffn_out", l.il, gp, gp.y, (size_t) T * E, T);
@@ -10119,8 +10200,34 @@ struct Model::Impl {
             hs_stop(false);
             return false;
         }
+        if (do_hs_prof) cudaEventRecord(hs_ev_end, hg.s);
+        const double hsp_tq = do_hs_prof ? (now_s() - hsp_t0) * 1e3 : 0.0;
         CK(cudaStreamSynchronize(hg.s));
         hs_stop(true);
+        if (do_hs_prof) {
+            const int b = T == 1 ? 0 : 1;
+            hs_pt[b][7] += (now_s() - hsp_t0) * 1e3;
+            hs_pt[b][8] += hsp_tq;
+            float ms = 0.0f;
+            for (int i = 0; i < g.n_layer; ++i) {
+                if (cudaEventElapsedTime(&ms, hs_ev[i][0], hs_ev[i][1]) == cudaSuccess) hs_pt[b][0] += ms;
+                if (i >= g.n_dense_lead) {
+                    if (cudaEventElapsedTime(&ms, hs_ev[i][1], hs_ev[i][2]) == cudaSuccess) hs_pt[b][1] += ms;
+                    if (cudaEventElapsedTime(&ms, hs_ev[i][2], hs_ev[i][3]) == cudaSuccess) hs_pt[b][2] += ms;
+                    if (cudaEventElapsedTime(&ms, hs_ev[i][3], hs_ev[i][4]) == cudaSuccess) hs_pt[b][3] += ms;
+                    if (cudaEventElapsedTime(&ms, hs_ev[i][4], hs_ev[i][5]) == cudaSuccess) hs_pt[b][4] += ms;
+                } else {
+                    if (cudaEventElapsedTime(&ms, hs_ev[i][1], hs_ev[i][5]) == cudaSuccess) hs_pt[b][4] += ms;
+                }
+            }
+            if (cudaEventElapsedTime(&ms, hs_ev[g.n_layer - 1][5], hs_ev_end) == cudaSuccess) hs_pt[b][5] += ms;
+            CK(cudaSetDevice(G[(size_t) hs_peer].dev));
+            CK(cudaStreamSynchronize(G[(size_t) hs_peer].s));
+            for (int i = g.n_dense_lead; i < g.n_layer; ++i)
+                if (cudaEventElapsedTime(&ms, hs_pev[i][1], hs_pev[i][2]) == cudaSuccess) hs_pt[b][6] += ms;
+            CK(cudaSetDevice(hg.dev));
+            ++hs_pn[b];
+        }
         if (hs_on) {
             if (!hs_err.empty() && hs_err != "stopped") {
                 err = hs_err;

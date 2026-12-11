@@ -294,6 +294,7 @@ void gather_f16(const float* x, size_t ldx, const int* idx, int n, int k, uint16
 void swiglu_gu16(const uint16_t* gu, int n, int ff, float limit, uint16_t* h, size_t ldh, cudaStream_t s);
 /// dst[i] = the F32 of BF16 src[i] (exact), n values
 void bf16_to_f32(const uint16_t* src, float* dst, size_t n, cudaStream_t s);
+void f16_to_f32(const uint16_t* src, float* dst, size_t n, cudaStream_t s);
 /// A chunk's expert entries sorted by expert for ds4_iq's sets: entry e = t n_used + j of ids; bounds[x .. x + 1] the
 /// sorted rows of expert x (n_exp + 1 values), tok[r] the token of sorted row r, row_of[e] the sorted row of entry e
 /// (slot non-null: the bounds over the n_slots slots, an entry without one left out - row_of -1, its weight zeroed when

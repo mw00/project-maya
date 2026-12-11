@@ -2491,7 +2491,8 @@ inline bool f16_rows_form(const void* src, size_t lds, const void* dst, size_t l
 __global__ void __launch_bounds__(1024) moe_sort_kernel(const int* __restrict__ ids, int n_ent, int n_exp,
                                                         int* __restrict__ bounds, int* __restrict__ tok,
                                                         int* __restrict__ row_of, int n_used,
-                                                        const int* __restrict__ slot, float* __restrict__ w) {
+                                                        const int* __restrict__ slot, float* __restrict__ w,
+                                                        int pack_idx) {
     __shared__ int cnt[1024];
     for (int e = threadIdx.x; e < n_exp; e += blockDim.x) cnt[e] = 0;
     __syncthreads();
@@ -2519,28 +2520,71 @@ __global__ void __launch_bounds__(1024) moe_sort_kernel(const int* __restrict__ 
             continue;
         }
         const int r = atomicAdd(&cnt[s], 1);
-        tok[r] = i / n_used;
+        tok[r] = pack_idx ? i : (i / n_used);
         row_of[i] = r;
     }
 #if defined(MAYA_USE_HIP)
-    // AMD: the scatter's order within an expert is the order its threads' atomics land in, which differs from one
-    // run to the next there - and the expert kernels' sums of a row depend a little on the rows beside it (their
-    // tiles), so two starts gave two answers.  Each expert's rows put in token order (a token routes to an expert
-    // once: its rank among the expert's tokens is its row) - the same rows every run
-    __syncthreads();
-    for (int i = threadIdx.x; i < n_ent; i += blockDim.x) {
-        const int s = slot ? slot[ids[i]] : ids[i];
-        if (s < 0) continue;
-        const int t = i / n_used, b0 = bounds[s], b1 = cnt[s];   // (cnt: each expert's end after the scatter)
-        int rank = 0;
-        for (int r = b0; r < b1; ++r) rank += tok[r] < t ? 1 : 0;
-        row_of[i] = b0 + rank;
+    if (!pack_idx) {
+        // Fallback for T > 4096: deterministic ascending token order within each expert
+        __syncthreads();
+        for (int i = threadIdx.x; i < n_ent; i += blockDim.x) {
+            const int s = slot ? slot[ids[i]] : ids[i];
+            if (s < 0) continue;
+            const int t = i / n_used, b0 = bounds[s], b1 = cnt[s];
+            int rank = 0;
+            for (int r = b0; r < b1; ++r) rank += tok[r] < t ? 1 : 0;
+            row_of[i] = b0 + rank;
+        }
+        __syncthreads();
+        for (int i = threadIdx.x; i < n_ent; i += blockDim.x)
+            if (row_of[i] >= 0) tok[row_of[i]] = i / n_used;
     }
-    __syncthreads();
-    for (int i = threadIdx.x; i < n_ent; i += blockDim.x)
-        if (row_of[i] >= 0) tok[row_of[i]] = i / n_used;
 #endif
 }
+#if defined(MAYA_USE_HIP)
+// Multi-block O(N log^2 N) bitonic sort per expert: deterministic ascending token order across all CUs (T <= 4096).
+__global__ void __launch_bounds__(256) moe_sort_order_kernel(const int* __restrict__ bounds, int* __restrict__ tok,
+                                                             int* __restrict__ row_of, int n_used) {
+    const int s = (int) blockIdx.x;
+    const int b0 = bounds[s], b1 = bounds[s + 1], n = b1 - b0;
+    if (n <= 0) return;
+    const int tid = (int) threadIdx.x;
+    if (n == 1) {
+        if (tid == 0) {
+            const int idx = tok[b0];
+            tok[b0] = idx / n_used;
+            row_of[idx] = b0;
+        }
+        return;
+    }
+    __shared__ int sh[4096];
+    int m = 1;
+    while (m < n) m <<= 1;
+    for (int i = tid; i < m; i += 256) sh[i] = i < n ? tok[b0 + i] : 0x7fffffff;
+    __syncthreads();
+    for (int k = 2; k <= m; k <<= 1) {
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int i = tid; i < m; i += 256) {
+                const int ixj = i ^ j;
+                if (ixj > i) {
+                    const int a = sh[i], b = sh[ixj];
+                    const bool asc = (i & k) == 0;
+                    if ((asc && a > b) || (!asc && a < b)) {
+                        sh[i] = b;
+                        sh[ixj] = a;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+    }
+    for (int i = tid; i < n; i += 256) {
+        const int idx = sh[i];
+        tok[b0 + i] = idx / n_used;
+        row_of[idx] = b0 + i;
+    }
+}
+#endif
 __global__ void moe_combine_kernel(const float* __restrict__ y, const int* __restrict__ row_of,
                                    const float* __restrict__ w, int n_used, int n, float* __restrict__ out, int acc) {
     const int t = blockIdx.y, i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -4059,6 +4103,10 @@ __global__ void bf16_f32_kernel(const uint16_t* __restrict__ src, float* __restr
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = bf16f(src[i]);
 }
+__global__ void f16_f32_kernel(const __half* __restrict__ src, float* __restrict__ dst, size_t n) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = __half2float(src[i]);
+}
 }  // namespace
 void gather_f16(const float* x, size_t ldx, const int* idx, int n, int k, uint16_t* dst, cudaStream_t s) {
     if (n <= 0) return;
@@ -4074,6 +4122,11 @@ void bf16_to_f32(const uint16_t* src, float* dst, size_t n, cudaStream_t s) {
     if (n == 0) return;
     bf16_f32_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, s>>>(src, dst, n);
     check("bf16_to_f32");
+}
+void f16_to_f32(const uint16_t* src, float* dst, size_t n, cudaStream_t s) {
+    if (n == 0) return;
+    f16_f32_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, s>>>((const __half*) src, dst, n);
+    check("f16_to_f32");
 }
 void to_f16(const float* src, size_t lds, int rows, int n, uint16_t* dst, size_t ldd, cudaStream_t s) {
     const size_t total = (size_t) rows * n;
@@ -4095,7 +4148,14 @@ void moe_sort(const int* ids, int T, int n_used, int n_exp, int* bounds, int* to
         g_err.fetch_add(1);
         return;
     }
-    moe_sort_kernel<<<1, 1024, 0, s>>>(ids, T * n_used, slot ? n_slots : n_exp, bounds, tok, row_of, n_used, slot, w);
+    const int n_bins = slot ? n_slots : n_exp;
+#if defined(MAYA_USE_HIP)
+    const int fast = T <= 4096 ? 1 : 0;
+    moe_sort_kernel<<<1, 1024, 0, s>>>(ids, T * n_used, n_bins, bounds, tok, row_of, n_used, slot, w, fast);
+    if (fast && n_bins > 0) moe_sort_order_kernel<<<(unsigned) n_bins, 256, 0, s>>>(bounds, tok, row_of, n_used);
+#else
+    moe_sort_kernel<<<1, 1024, 0, s>>>(ids, T * n_used, n_bins, bounds, tok, row_of, n_used, slot, w, 0);
+#endif
     check("moe_sort");
 }
 void moe_combine(const float* y, const int* row_of, const float* w, int T, int n_used, int n, float* out,
