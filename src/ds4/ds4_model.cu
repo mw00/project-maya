@@ -23943,9 +23943,8 @@ struct Model::Impl {
             kns.push_back(k);
         }
         if (kns.size() != m.cap.size()) {
-            if (graphs_debug()) {   // (the whole graph to a dot file - its kernel names say what the orphans are)
-                cudaGraphDebugDotPrint(m.g, "/mnt/volumes/ad-jointmodel-bd-ga/yezeguang/gbuild1205/graph_dbg.dot",
-                                       1 /* cudaGraphDebugDotFlagsVerbose: the nodes' kernels by name */);
+            if (graphs_debug()) {   // (the orphans named below; no dot file - a bring-up tool writes no file, and
+                                    //  the kernel names this block prints say what they are)
                 std::fprintf(stderr, "ds4: graphs match: %zu journal entries, %zu kernel nodes; the nodes the "
                              "journal does not carry:\n", m.cap.size(), kns.size());
                 std::vector<char> seen(m.cap.size(), 0);
