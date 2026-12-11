@@ -4,6 +4,17 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.2.13 - 2026-12-11
+
+Small fix release for Windows Intel Arc builds and the Monitor dashboard on AMD GPUs, Thunderbolt eGPUs and built-in APUs.
+
+### Fixes
+- **Windows Intel Arc (`icx`) engine builds:** in v1.2.12, compiling the AVX1 CPU kernel (`src/kernels/cpu/iq_avx1.cpp`) with Intel oneAPI DPC++ (`icx.exe`) or `clang-cl` on Windows stopped with an F16C target-feature error because `/arch:AVX` does not enable F16C under LLVM-based Windows compilers. The build now adds `/clang:-mf16c` for `/arch:AVX` CPU kernel sources under `IntelLLVM` and `Clang` (alongside the existing `/arch:AVX2` and `/arch:AVX512` extensions), restoring fresh Windows Intel Arc installs and updates while leaving real MSVC (`cl.exe`) builds unchanged.
+- **Dashboard Monitor on AMD GPUs, Thunderbolt eGPUs and built-in APUs:** fixes the Monitor's "What fills the GPUs" panel and Hardware cards on Linux AMD systems:
+  - Recognises Thunderbolt and USB4 PCIe tunnel hops and reads the Thunderbolt generation from `/sys/bus/thunderbolt`, reporting the real bottleneck (for example, `Thunderbolt 5 · Gen4 x4`) instead of a placeholder `Gen1 x4` link while still catching slower root ports or dock slots.
+  - Detects built-in AMD APUs (such as AMD Gorgon Halo), displays them as `Built-in` instead of an internal fabric PCIe link, and counts both VRAM carve-out and shared GTT memory so per-GPU bars and panel totals add up without attributing shared-memory overhead to other programs.
+  - Uses backend-aware labels (`HIP and the rest` on AMD, `SYCL and the rest` on Intel, `CUDA and the rest` on NVIDIA), resolves AMD card names when sysfs omits `product_name`, and cleans up multi-GPU VRAM and mixed power-limit subtitles. NVIDIA telemetry paths are unchanged.
+
 ## v1.2.12 - 2026-12-11
 
 Multi-model speed and community release adding AMD Gorgon Halo + RX 7900 XTX multi-GPU splitting for **Inkling 2 Small**, **GLM-5.3-Flash** speed-ups and automatic 3-GPU tensor parallelism on NVIDIA Tesla V100, faster **Qwen4-35B-A3B** FITQ on Intel Arc (WSL2), faster **DeepSeek-V4.1-Flash** decode, opt-in controls for **Hy4-Flash**, **MiniMax-M3.1** and the server, fixes for NVIDIA Pascal and AMD RX 7900 XTX, and 47 community pull requests.
