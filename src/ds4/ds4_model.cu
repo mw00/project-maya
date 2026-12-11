@@ -23760,11 +23760,15 @@ struct Model::Impl {
         return v;
     }
     unsigned graphs_win_n = 0;   // (the decode-step windows graphs have run)
+    unsigned graphs_launched = 0;   // (the cudaGraphLaunch calls that answered a window - a capture's
+                                    //  first run and every bucket hit alike: a check's proof that its
+                                    //  replayed stretch really replayed, not two eager runs)
     // the same-state check's runtime arm (Model::graphs_arm): graphs off for the reference stretch, on - the
     // counter reset so a set MAX_WIN counts the checked stretch alone - for the replayed one
     void graphs_arm(bool on) {
         graphs_armed = on;
         graphs_win_n = 0;
+        graphs_launched = 0;
     }
     // the fill's entries against the bucket's: the shape must hold - the same kernels in the same order, each
     // static site's own grid and parameter list unchanged (a shape that moves is a site misjudged static, and the
@@ -24376,6 +24380,7 @@ struct Model::Impl {
                     if (m.x == nullptr) continue;
                     cudaSetDevice(devs[(size_t) m.dev].id);
                     CK(cudaGraphLaunch(m.x, devs[(size_t) m.dev].st));
+                    ++graphs_launched;
                 }
                 return true;
             }
@@ -24475,8 +24480,10 @@ struct Model::Impl {
             GraphMem& m = w->mem[(size_t) di];
             if (m.jr.e.empty()) continue;   // (a device with no work of this window: no graph of it)
             cudaSetDevice(devs[(size_t) di].id);   // (its member's context for the instantiate and the match)
-            const cudaError_t ie = cudaGetLastError();
-            if (m.g == nullptr || m.jr.bad || cudaGraphInstantiateWithFlags(&m.x, m.g, 0) != cudaSuccess) {
+            (void) cudaGetLastError();   // (clear what ran before, so ie below is this call's alone - it was read
+                                         //  before the instantiate and so always reported the previous call's state)
+            const cudaError_t ie = cudaGraphInstantiateWithFlags(&m.x, m.g, 0);
+            if (m.g == nullptr || m.jr.bad || ie != cudaSuccess) {
                 if (graphs_debug())
                     std::fprintf(stderr, "ds4: graphs: member %d's graph would not instantiate: %s\n", di,
                                  m.g == nullptr ? "the capture returned no graph"
@@ -24502,6 +24509,7 @@ struct Model::Impl {
                     if (mm.x == nullptr) continue;
                     cudaSetDevice(devs[(size_t) dj].id);
                     CK(cudaGraphLaunch(mm.x, devs[(size_t) dj].st));
+                    ++graphs_launched;
                 }
                 disarm("a captured launch would not match its journal entry");
                 return true;
@@ -24524,6 +24532,7 @@ struct Model::Impl {
             if (m.x == nullptr) continue;
             cudaSetDevice(devs[(size_t) di].id);
             CK(cudaGraphLaunch(m.x, devs[(size_t) di].st));
+            ++graphs_launched;
         }
         if (w_was_recap && graphs_recaps > kGraphReCap)
             disarm("a shape that keeps leaving its buckets");
@@ -27278,6 +27287,13 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, int64_t n_pos, std::str
 }
 std::string Model::slot_identity() const { return p_->slot_identity(); }
 void Model::graphs_arm(bool on) { p_->graphs_arm(on); }
+unsigned Model::graphs_windows() const {
+#if defined(MAYA_USE_HIP)
+    return 0;   // (this cut's graphs are CUDA's: the HIP form launches as it always did)
+#else
+    return p_->graphs_launched;
+#endif
+}
 void Model::save_profile() const { p_->save_profile(); }
 const Stats& Model::stats() const { return p_->st; }
 std::string Model::describe() const { return p_->describe(); }

@@ -392,6 +392,13 @@ public:
     /// opens what it allowed.
     void graphs_arm(bool on);
 
+    /// (MAYA_DS4_GRAPHS) the decode windows a graph has run in this model since the last graphs_arm - 0 when the
+    /// switch is off, the shape is not covered, or graphs disarmed.  A same-state check reads it to prove its
+    /// replayed stretch really replayed: a stretch that disarmed midway answers from eager windows alone, and its
+    /// two token streams agreeing says nothing about the graphs (--graphs-check fails on that, rather than print
+    /// IDENTICAL for two eager runs).
+    unsigned graphs_windows() const;
+
     /// The vision tower: the token every position of an image's span carries (-1: no tower).
     int image_token() const;
     /// An image's pixels (RGB rows, width x height, both multiples of the patch size: the server's resize) -> the

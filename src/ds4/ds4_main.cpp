@@ -4702,10 +4702,22 @@ int main(int argc, char** argv) {
         m.graphs_arm(true);
         std::vector<int> replayed_toks;
         if (!stretch(replayed_toks)) return 1;
+        // (the check's own honesty: a replayed stretch that never ran a graph - the switch uncovered here, a disarm
+        //  midway, a shape below the gate - decoded eager both times, and its two streams agreeing proves nothing.
+        //  Said as such, and failed, rather than printed as IDENTICAL for two eager runs)
+        const unsigned graph_wins = m.graphs_windows();
         m.graphs_arm(false);
         size_t at = 0;
         while (at < eager_toks.size() && at < replayed_toks.size() && eager_toks[at] == replayed_toks[at]) ++at;
         const bool same = at == eager_toks.size() && at == replayed_toks.size();
+        if (graph_wins == 0) {
+            std::fprintf(stderr, "graphs check: VACUOUS - the replayed stretch ran no graph (the switch uncovered "
+                                 "here, a disarm, or too few windows), so both stretches were eager and the "
+                                 "comparison says nothing (%zu tokens)\n", replayed_toks.size());
+            std::printf("GC VACUOUS %zu %zu\n", eager_toks.size(), replayed_toks.size());
+            std::fflush(stdout);
+            return 1;
+        }
         std::string verdict = same ? std::string("eager and replayed identical")
                                    : "DIVERGED: first at " + std::to_string(at) + ", eager " +
                                          std::to_string(at < eager_toks.size() ? eager_toks[at] : -1) + ", replayed " +
