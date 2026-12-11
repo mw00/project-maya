@@ -1356,6 +1356,60 @@ def gpu_oom_line(tail: str) -> str:
     return ""
 
 
+# GLM link mode: helper lifecycle and error lines written to engine stderr (not server stdout). Forwarding them
+# with the "[maya] " prefix puts helper health status and error details into the container log for each run.
+HELPER_RELAY = ("glm helper link: started ", "glm helper link: ready ", "glm helper link: FAILED: ")
+
+
+# Shared prefix between the stderr line and engine ERR response (see src/core/glm_helper_health.hpp).
+HELPER_FAILED_PREFIX = "glm helper link: FAILED: "
+
+
+class HelperRelay:
+    """Tails the engine log from `offset` and prints matching HELPER_RELAY lines to stdout.
+
+    A background poller thread runs continuously while `drain()` performs a mutex-serialized synchronous catch-up
+    before returning engine errors or stopping the engine so FAILED lines appear before HTTP error responses without
+    duplicate output.
+    """
+
+    def __init__(self, log_path: str, offset: int, proc, poll: float = 0.5):
+        self.log_path = log_path
+        self.pos = offset
+        self.proc = proc
+        self.poll = poll
+        self.carry = b""
+        self.lock = threading.Lock()
+
+    def drain(self) -> None:
+        with self.lock:
+            try:
+                with open(self.log_path, "rb") as f:
+                    f.seek(self.pos)
+                    chunk = f.read()
+            except OSError:
+                return
+            self.pos += len(chunk)
+            *lines, self.carry = (self.carry + chunk).split(b"\n")
+            for raw in lines:
+                line = raw.decode("utf-8", "replace").strip()
+                if line.startswith(HELPER_RELAY):
+                    print("[maya] " + line, flush=True)
+
+    def run(self) -> None:
+        while True:
+            ended = self.proc.poll() is not None
+            self.drain()
+            if ended:
+                break
+            time.sleep(self.poll)
+
+
+def relay_helper_lines(log_path: str, offset: int, proc, poll: float = 0.5) -> None:
+    """Run a standalone HelperRelay poller loop for callers without a StrataEngine."""
+    HelperRelay(log_path, offset, proc, poll).run()
+
+
 class StrataEngine:
     """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
@@ -1385,6 +1439,9 @@ class StrataEngine:
         self.proc = subprocess.Popen([exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=self.log, text=True, encoding="utf-8", bufsize=1, env=env)
         track_spawned(self.proc)
+        self.helper_relay = HelperRelay(log, log_start, self.proc) if log else None
+        if self.helper_relay is not None:
+            threading.Thread(target=self.helper_relay.run, daemon=True).start()
         self.max_context = 0
         self.can_stop = False            # the engine honours a STOP line mid-request (READY <ctx> stop)
         self.can_pause = False           # ... and PAUSE: a STOP that keeps the state with what was written (fair slices)
@@ -1449,6 +1506,8 @@ class StrataEngine:
         if self.max_context <= 0:
             # its output closed: it is gone, even before the OS says so (as _pump) - alive() is False at once, not
             # only after the process is reaped (a busy CI runner saw it alive right after a failed restart)
+            if self.helper_relay is not None:
+                self.helper_relay.drain()
             self.ended = True
             raise RuntimeError("the engine exited before it was ready" + (f" (see {log})" if log else ""))
         # (#1026) a start that came out short of its VRAM reserve (maya-ds4: INFO reserve_short=<MiB>) - the engine
@@ -1500,6 +1559,16 @@ class StrataEngine:
         else:
             args += ["--max-context", str(int(n))]
         self.spawn = (exe, args, cwd, log, env)
+
+    def engine_error(self, text: str) -> Exception:
+        """Convert an engine ERR line to an exception after draining helper log lines.
+
+        Helper failures prefixed with HELPER_FAILED_PREFIX map to EngineFault (HTTP 422, or 503 once output has
+        started) rather than ValueError (HTTP 400).
+        """
+        if getattr(self, "helper_relay", None) is not None:
+            self.helper_relay.drain()
+        return EngineFault(text) if text.startswith(HELPER_FAILED_PREFIX) else ValueError(text)
 
     def stop(self, timeout: float = 60.0):
         """Ask the engine to end (QUIT: it frees its GPU memory itself), and end it if it does not in time - then wait
@@ -1715,6 +1784,8 @@ class StrataEngine:
             self.proc.wait(timeout=20)
         except (OSError, subprocess.TimeoutExpired):
             pass
+        if getattr(self, "helper_relay", None) is not None:
+            self.helper_relay.drain()
         wait_gpu_release(self.proc.pid)
         with self._routes_lock:                         # requests still waiting on the dead one: it is gone
             for q in self._routes.values():
@@ -2124,7 +2195,7 @@ class StrataEngine:
                 elif line.startswith("ERR"):
                     done = True
                     self._done_after_err()        # (maya-ds4 / maya-mm3 end the request with a DONE after it)
-                    raise ValueError(line[4:].strip())
+                    raise self.engine_error(line[4:].strip())
         finally:
             if not done:                                  # the consumer stopped early: stop the engine, drain to DONE
                 if self.can_stop:
@@ -2223,7 +2294,7 @@ class StrataEngine:
             if got.startswith(expect):
                 return got.strip()
             if got.startswith("ERR"):
-                raise ValueError(got[4:].strip())
+                raise self.engine_error(got[4:].strip())
 
     def wrap(self):
         """The server is stopping: a request still thinking closes its reasoning at the next token and answers."""
@@ -2345,7 +2416,7 @@ class StrataEngine:
                     return
                 elif line.startswith("ERR "):
                     done = True
-                    raise ValueError(line.split(None, 2)[2].strip() if len(f) > 2 else "engine error")
+                    raise self.engine_error(line.split(None, 2)[2].strip() if len(f) > 2 else "engine error")
         finally:
             if not done:                                  # the consumer stopped early: stop this request, drain it
                 try:
@@ -2413,6 +2484,8 @@ class StrataEngine:
         one it holds, so it gets MAYA_ENGINE_QUIT_S seconds (50; llama-swap's unloadTimeout should exceed it)."""
         wait = float(os.environ.get("MAYA_ENGINE_QUIT_S", "50") or 50)
         self._ask_end()
+        if getattr(self, "helper_relay", None) is not None:
+            self.helper_relay.drain()
         try:
             if self.can_stop:                           # a request in flight ends at its next step first: QUIT
                 self.proc.stdin.write("STOP\n")         # alone lets it run to max_tokens before the engine ends
@@ -2436,6 +2509,9 @@ class StrataEngine:
         except Exception:
             print(f"[maya] the engine did not end within {wait:.0f} s: stopped", flush=True)
             self.proc.kill()
+        finally:
+            if getattr(self, "helper_relay", None) is not None:
+                self.helper_relay.drain()
 
 
 PICTURE_DIR_PREFIXES = ("maya-vision-", "maya-ds4-pictures-", "maya-hy4-pictures-", "maya-mm3-pictures-",
