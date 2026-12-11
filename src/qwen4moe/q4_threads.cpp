@@ -389,8 +389,15 @@ void thread_pool::wait_async() {
     }
     if (!p_->workers.empty()) {
         p_->run_chunks();
-        std::unique_lock<std::mutex> lk(p_->mtx);
-        p_->cv_done.wait(lk, [&] { return p_->active == 0; });
+        for (int sp = 0; sp < 250000 && p_->active.load(std::memory_order_acquire) > 0; ++sp) {
+            impl::cpu_relax();
+        }
+        if (p_->active.load(std::memory_order_acquire) > 0) {
+            std::unique_lock<std::mutex> lk(p_->mtx);
+            p_->caller_waiting.store(true, std::memory_order_seq_cst);
+            p_->cv_done.wait(lk, [&] { return p_->active.load(std::memory_order_seq_cst) == 0; });
+            p_->caller_waiting.store(false, std::memory_order_seq_cst);
+        }
         p_->fn         = nullptr;
         p_->async_fn   = nullptr;
         p_->async_live = false;
