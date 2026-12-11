@@ -4937,10 +4937,25 @@ def linked_downloads(m: dict, d: Path, missing: list) -> dict:
     return out
 
 
-def offer_download(a, quant: str, d: Path, shards: list, m: dict | None = None) -> bool:
-    """Shows what would be downloaded - the source, the size, the exact commands - and downloads only after a yes
-    (or --download-model).  False: nothing was downloaded."""
-    m = m or glm_downloads()[quant]
+def check_build_disk_space(exe: Path, rebuild: bool = False) -> None:
+    """Check free disk space on ROOT before building the engine (build/ + third_party/llama.cpp need ~5-15 GB)."""
+    if not rebuild and exe.exists():
+        return
+    try:
+        free = shutil.disk_usage(existing(ROOT)).free / 1e9
+    except OSError:
+        return
+    if free < 3:
+        fail(f"not enough free space in {ROOT} to build the engine: only {free:.1f} GB free (need at least 3 GB)",
+             "free some space on the install drive before running setup")
+    if free < 10:
+        warn(f"low disk space in {ROOT}: {free:.1f} GB free (building the engine and third_party/llama.cpp needs "
+             "about 5-15 GB)")
+
+
+def _download_check_and_confirm(a, quant: str, d: Path, shards: list, m: dict, *, before_build: bool = False):
+    """Print download summary, verify disk space and HF token, and confirm interactively (default 'n').
+    Returns (proceed, missing, urls, curl, token)."""
     missing = [s for s in shards if file_incomplete(m, s)]
     urls = {s: file_url(m, hf_name(m, s)) for s in shards}
     on_disk = sum(s.stat().st_size for s in shards if s.exists()) / 1e9
@@ -5004,12 +5019,62 @@ def offer_download(a, quant: str, d: Path, shards: list, m: dict | None = None) 
         fail(f"{m['repo']} is gated and no Hugging Face token was found",
              f"accept its terms at https://huggingface.co/{m['repo']}, then set HF_TOKEN (a read token from "
              f"https://huggingface.co/settings/tokens) or run `hf auth login`, and run {ME} again")
-    if not a.download_model and ask(f"  Download about {remaining:.0f} GB now with these commands? (y/n)",
-                                    ["y", "n"], "n", False) != "y":
+    prompt = (f"  Download about {remaining:.0f} GB after building the engine? (y/n; Enter skips)" if before_build else
+              f"  Download about {remaining:.0f} GB now with these commands? (y/n; Enter skips)")
+    if not getattr(a, "download_model", False) and ask(prompt, ["y", "n"], "n", False) != "y":
         say()
         say(f"Nothing was downloaded. When the files are in place, run {ME} again "
             f"({ME} --download-model downloads them without asking).")
+        return False, missing, urls, curl, token
+    return True, missing, urls, curl, token
+
+
+def preflight_download(a, quant: str, d: Path, shards: list, m: dict | None = None, *, exe: Path | None = None) -> bool:
+    """Step 2.5 (before compiling): check build disk space, missing model disk space, HF token, and confirm
+    interactive downloads upfront so a 20-40 minute build is not wasted when disk/token is missing or download is
+    declined.  Returns False to stop setup before compiling.  When `--yes` is set without `--download-model`, keeps
+    the compile-only path so scripts/tests that build without downloading still work."""
+    if exe is not None:
+        check_build_disk_space(exe, bool(getattr(a, "rebuild", False)))
+    if getattr(a, "yes", False) and not getattr(a, "download_model", False):
+        return True
+    m = m or glm_downloads()[quant]
+    missing = [s for s in shards if file_incomplete(m, s)]
+    if not missing:
+        return True
+    ok_go, missing, _, _, _ = _download_check_and_confirm(a, quant, d, shards, m, before_build=True)
+    if not ok_go:
         return False
+    confirmed = getattr(a, "_download_confirmed", None)
+    if confirmed is None:
+        confirmed = set()
+        try:
+            a._download_confirmed = confirmed
+        except AttributeError:
+            confirmed = None
+    if confirmed is not None:
+        confirmed.add((str(d), tuple(s.name for s in missing)))
+    return True
+
+
+def offer_download(a, quant: str, d: Path, shards: list, m: dict | None = None) -> bool:
+    """Shows what would be downloaded - the source, the size, the exact commands - and downloads only after a yes
+    (or --download-model).  False: nothing was downloaded."""
+    m = m or glm_downloads()[quant]
+    missing = [s for s in shards if file_incomplete(m, s)]
+    key = (str(d), tuple(s.name for s in missing))
+    confirmed = getattr(a, "_download_confirmed", None)
+    if confirmed and key in confirmed:
+        confirmed.discard(key)
+        urls = {s: file_url(m, hf_name(m, s)) for s in shards}
+        curl = shutil.which("curl")
+        if curl and m.get("gated") and not curl_drops_auth(curl):
+            curl = None
+        token = hf_token() if m.get("gated") else None
+    else:
+        ok_go, missing, urls, curl, token = _download_check_and_confirm(a, quant, d, shards, m, before_build=False)
+        if not ok_go:
+            return False
     d.mkdir(parents=True, exist_ok=True)
     if curl:
         fetch_files(m, shards, missing, urls)
@@ -9061,6 +9126,13 @@ def _set_up(a, prev: dict) -> Path | None:
     ok("drafting: off on Intel GPUs for now (plain decoding)" if intel else
        g53_drafting_line(pc, choice, draft) if g53_choice(choice) else
        "drafting: " + ("a DFlash2 drafter (downloaded with the model)" if draft == "dflash2" else "the MTP block"))
+    if choice[0] == "download":
+        m_pre = glm_downloads()[choice[1]]
+        d_pre = intel_model_dir(a) or download_dir(models, choice[1])
+        if not preflight_download(a, choice[1], d_pre, local_shards(m_pre, d_pre), m_pre, exe=EXE):
+            return None
+    else:
+        check_build_disk_space(EXE, bool(getattr(a, "rebuild", False)))
     llama = tools_step(a)                              # 3
     meta = build_step(a, pc, llama)                    # 4
     mixed_builds(a, pc, llama, "maya")                 # (an NVIDIA card beside an AMD GPU: its engine too)
@@ -10199,6 +10271,23 @@ def set_up_ds4(a, prev: dict) -> Path | None:
               Path(inst["models_dir"]) if inst.get("models_dir") else ROOT.parent / "Maya-data" / "models")
     d = ds4_dir(a, models, prev, quant)
     ok(f"model folder: {d}")
+    check_build_disk_space(DS4_EXE, bool(getattr(a, "rebuild", False)))
+    if not (getattr(a, "yes", False) and not getattr(a, "download_model", False)):
+        m_pre = ds4_gguf_model(quant) if gguf else ds4_model(quant)
+        if not (gguf and ds4_earlier(m_pre, d)):
+            if gguf:
+                ot = ds4_own_table(quant) if quant not in DS4_ABL + DS4_MAYA else None
+                if ot and ot in m_pre["files"] and not (
+                        (d / ot).is_file() and (d / ot).stat().st_size == m_pre["files"][ot]):
+                    m_pre = ds4_trim_files(m_pre, [ot])
+                else:
+                    ot = None
+                if (ot or quant == "maya-xs" or (quant in DS4_ABL and m_pre.get("table"))) and \
+                        not ds4_abl_engram_there(d, models):
+                    m_pre = dict(m_pre, also_gb=ds4_abl_engram_gb(),
+                                 also_what="Maya's Q6_K n-gram tables, downloaded after it")
+            if not preflight_download(a, Q.shown("deepseek", quant), d, [d / n for n in m_pre["files"]], m_pre):
+                return None
     llama = tools_step(a, PY_PACKAGES + ["tokenizers"])   # 3 (the pack's Engram token map normalizes with it)
     meta = build_step(a, pc, llama, "maya-ds4")      # 4
     mixed_builds(a, pc, llama, "maya-ds4")           # (an NVIDIA card beside an AMD GPU: its engine too)
@@ -10832,6 +10921,20 @@ def set_up_mm3(a, prev: dict) -> Path | None:
               Path(inst["models_dir"]) if inst.get("models_dir") else ROOT.parent / "Maya-data" / "models")
     d = mm3_dir(a, models, prev, quant)
     ok(f"model folder: {d}")
+    if own:
+        check_build_disk_space(MM3_EXE, bool(getattr(a, "rebuild", False)))
+    else:
+        m_pre = mm3_gguf_entry(quant) if gguf else mm3_models()[0]
+        pre_files = [d / n for n in m_pre["files"]]
+        earlier_ok = False
+        if gguf and m_pre.get("earlier_names"):
+            old_f = [d / n for n in m_pre["earlier_names"]]
+            earlier_ok = len(old_f) == len(pre_files) and all(
+                o.is_file() and o.stat().st_size == sz for o, sz in zip(old_f, m_pre["files"].values()))
+        if not earlier_ok and not preflight_download(a, name, d, pre_files, m_pre, exe=MM3_EXE):
+            return None
+        elif earlier_ok:
+            check_build_disk_space(MM3_EXE, bool(getattr(a, "rebuild", False)))
     llama = tools_step(a)                              # 3
     meta = build_step(a, pc, llama, "maya-mm3")        # 4
     files = mm3_gguf_model_step(a, d, quant) if gguf else mm3_own_step(d) if own else mm3_model_step(a, d)   # 5
@@ -12527,6 +12630,13 @@ def set_up_hy4(a, prev: dict) -> Path | None:
                  "slower: parts of the model are then read from the SSD")
     d = hy4_dir(a, models, prev, quant, fit["layout"])
     ok(f"model folder: {d}")
+    if hy4_published(quant, fit["layout"]):
+        m_pre = hy4_entry(quant, fit["layout"])
+        pre_files = [d / n for n in m_pre["files"]]
+        if not preflight_download(a, Q.shown("hy4", quant, m_pre["download_gb"]), d, pre_files, m_pre, exe=HY4_EXE):
+            return None
+    else:
+        check_build_disk_space(HY4_EXE, bool(getattr(a, "rebuild", False)))
     llama = tools_step(a)                              # 3
     meta = build_step(a, pc, llama, "maya-hy4")        # 4
     files = hy4_model_step(a, d, quant, fit["layout"], models)   # 5
@@ -13122,6 +13232,8 @@ def set_up_qwen(a, prev: dict) -> Path | None:
               Path(inst["models_dir"]) if inst.get("models_dir") else ROOT.parent / "Maya-data" / "models")
     d = qwen_dir(a, models, prev, quant)
     ok(f"model folder: {d}")
+    if not preflight_download(a, Q.shown("qwen", quant, m["download_gb"]), d, [d / n for n in m["files"]], m, exe=EXE):
+        return None
     llama = tools_step(a)                              # 3
     meta = build_step(a, pc, llama)                    # 4
     files = qwen_model_step(a, d, quant, models)       # 5
@@ -13675,6 +13787,9 @@ def set_up_ik2(a, prev: dict) -> Path | None:
                f"{context_label(ctx)} context; no drafting while it is above 1; the engine starts fewer where the "
                "VRAM left beside the model does not hold them all, and says so")
     ok(f"model folder: {d}")
+    ik2_files = [d / m["gguf"]] + [d / n for n in m["files"] if n != m["gguf"]]
+    if not preflight_download(a, Q.shown("ik2", a.ik2_quant, m["download_gb"]), d, ik2_files, m, exe=IK2_EXE):
+        return None
     llama = tools_step(a)                              # 3
     meta = build_step(a, pc, llama, "maya-ik2")        # 4
     if not IK2_EXE.exists():
@@ -14065,6 +14180,13 @@ def set_up_ling(a, prev: dict) -> Path | None:
                                "first start on this PC whether drafting makes answers faster, and keeps the result"
                        }[drafting])
     ok(f"model folder: {d}")
+    if key is not None and ling_published(key):
+        m_pre = ling_entry(key)
+        if not preflight_download(a, Q.shown("ling", key, m_pre["download_gb"]), d,
+                                  [d / n for n in m_pre["files"]], m_pre, exe=LING_EXE):
+            return None
+    else:
+        check_build_disk_space(LING_EXE, bool(getattr(a, "rebuild", False)))
 
     llama = tools_step(a)                              # 3
     meta = build_step(a, pc, llama, "maya-ling")       # 4
@@ -14213,6 +14335,40 @@ def qwen4_choose_quant(a, prev: dict, man: dict, vrams: list, ram_gb: float, ctx
                              "where the memory does not hold it):"],
                   rows, names.index(default), a.yes)
     return names[pick].lower()
+
+
+def preflight_qwen4_before_build(a, man: dict, key: str, d: Path, options: dict, backend: str) -> bool:
+    """Step 2.5 for Qwen4-35B-A3B: check build disk space, model disk shortfall, and interactive download confirmation
+    before compiling maya-qwen4moe."""
+    check_build_disk_space(QWEN4_EXE, bool(getattr(a, "rebuild", False)))
+    if getattr(a, "yes", False) and not getattr(a, "download_model", False):
+        return True
+    try:
+        p = Q4S.plan(man, key, d, options["table"], options["mtp"], options["vision"], options["drafting"],
+                     backend, frozenset({Q4S.MMPROJ_FLAG}))
+    except Q4S.Refused as e:
+        fail(e.why, e.hint)
+    need = Q4S.need_bytes(p)
+    if need:
+        free = shutil.disk_usage(existing(d)).free
+        short = Q4S.disk_shortfall(p, free)
+        if short > 0:
+            fail(f"not enough free space in {existing(d)}: the download needs about {need / 1e9 + 3:.0f} GB, "
+                 f"{free / 1e9:.0f} GB are free ({short:.0f} GB short)",
+                 f"free some space, or put the model on another drive: {ME} --setup --models-dir " +
+                 (r"D:\Maya-models" if WIN else "/path/on/nvme"))
+    kind = "FITQ" if p.get("format") == "fitq" else "GGUF"
+    for folder, files, m in Q4S.groups(p, f"{QWEN4_SHOWN} in {Q4S.maker_of(p['name'])}'s {kind} quant {p['name']} ({Q4S.LICENSE})"):
+        roles = {w.role for w in p["wants"] if w.local in files}
+        if not (roles & {"part", "table"}):
+            continue
+        what = Q4S.shown(key, m["download_gb"]) if "part" in roles else "the engram table"
+        if "part" not in roles:
+            m["about"] = (f"the {p['table_type']} engram table of {QWEN4_SHOWN} (read in place of "
+                          "the quant's own last file)")
+        if not preflight_download(a, what, folder, files, m):
+            return False
+    return True
 
 
 def qwen4_files_step(a, man: dict, key: str, d: Path, options: dict, flags: frozenset, backend: str):
@@ -14526,6 +14682,11 @@ def set_up_qwen4moe(a, prev: dict) -> Path | None:
         said = ("inside model.fitq", "the Q8_0 MTP file" if mtp == "q8" else "the MTP layer inside model.fitq", said[2])
     ok("engram table: %s; MTP: %s; pictures: %s" % said)
     ok(f"model folder: {d}")
+    if own is None:
+        if not preflight_qwen4_before_build(a, man, key, d, options, pc.get("backend", "cuda")):
+            return None
+    else:
+        check_build_disk_space(QWEN4_EXE, bool(getattr(a, "rebuild", False)))
 
     llama = tools_step(a)                              # 3
     meta = build_step(a, pc, llama, "maya-qwen4moe")   # 4
