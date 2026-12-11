@@ -1299,5 +1299,85 @@ class VisionBackendSwitch(unittest.TestCase):
         self.assertIn("-DMAYA_VISION_HIP=OFF", conf)
 
 
+class LinuxRocmTensileTests(unittest.TestCase):
+    """Linux ROCm rocBLAS Tensile library pre-flight check in check_hip_pc."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.rocm = self.root / "rocm"
+        (self.rocm / "llvm/bin").mkdir(parents=True)
+        (self.rocm / "llvm/bin/clang++").touch()
+        (self.rocm / "lib").mkdir()
+        (self.rocm / "lib/libhipblas.so").touch()
+
+    def test_subdir_and_flat_layouts(self):
+        lib = self.rocm / "lib/rocblas/library"
+        (lib / "gfx1151").mkdir(parents=True)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ROCBLAS_TENSILE_LIBPATH", None)
+            self.assertEqual(maya.rocm_tensile_missing(self.rocm, ["gfx1151"]), ([], lib))
+            self.assertEqual(maya.rocm_tensile_missing(self.rocm, ["gfx1151", "gfx1100"]), (["gfx1100"], lib))
+            (lib / "TensileLibrary_lazy_GFX1100.dat").touch()
+            self.assertEqual(maya.rocm_tensile_missing(self.rocm, ["gfx1151", "gfx1100"]), ([], lib))
+
+    def test_missing_dir_or_generic_dir_does_not_flag(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ROCBLAS_TENSILE_LIBPATH", None)
+            self.assertEqual(maya.rocm_tensile_missing(self.rocm, ["gfx1100"]), ([], None))
+            lib = self.rocm / "lib/rocblas/library"
+            lib.mkdir(parents=True)
+            (lib / "TensileLibrary.dat").touch()
+            self.assertEqual(maya.rocm_tensile_missing(self.rocm, ["gfx1100"]), ([], None))
+
+    def test_distro_and_core_subpaths_and_env_override(self):
+        distro = self.rocm / "lib/x86_64-linux-gnu/rocblas/library"
+        distro.mkdir(parents=True)
+        (distro / "Kernels.so-000-gfx1201.hsaco").touch()
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ROCBLAS_TENSILE_LIBPATH", None)
+            self.assertEqual(maya.rocm_tensile_missing(self.rocm, ["gfx1201", "gfx1100"]), (["gfx1100"], distro))
+        overlay = self.root / "overlay"
+        overlay.mkdir()
+        (overlay / "Kernels.so-000-gfx1100.hsaco").touch()
+        (overlay / "gfx1201").mkdir()
+        with patch.dict(os.environ, {"ROCBLAS_TENSILE_LIBPATH": str(overlay)}):
+            self.assertEqual(maya.rocm_tensile_missing(self.rocm, ["gfx1201", "gfx1100"]), ([], overlay))
+
+    def test_check_hip_pc_warns_when_chosen_arch_lacks_tensile(self):
+        lib = self.rocm / "core-7.14/lib/rocblas/library"
+        (lib / "gfx1151").mkdir(parents=True)
+        overlay = self.root / "overlay"
+        overlay.mkdir()
+        (overlay / "TensileLibrary_gfx1100.dat").touch()
+        (overlay / "gfx1151").mkdir()
+        gpus = [
+            {"index": 0, "arch": "gfx1151", "vendor": "amd", "name": "Radeon 8065S", "vram_gb": 160},
+            {"index": 1, "arch": "gfx1100", "vendor": "amd", "name": "RX 7900 XTX", "vram_gb": 24},
+        ]
+        warns = []
+        a = SimpleNamespace(backend="hip", gpu=None, gpus="0,1", no_vision=False, env=[],
+                            port=8099, host=None, api_key=None, gguf_dir=None, check=True, yes=True)
+        env = {"ROCM_PATH": str(self.rocm), "MAYA_SH": "1"}
+        with patch.object(maya, "ROOT", self.root), patch.object(maya, "WIN", False), \
+                patch.object(maya.sys, "platform", "linux"), \
+                patch.dict(os.environ, env, clear=False), \
+                patch.object(maya.S, "amd_gpus", return_value=gpus), \
+                patch.object(maya.S, "is_wsl", return_value=False), \
+                patch.object(maya.S, "cpu_info", return_value=("test CPU", True, True)), \
+                patch.object(maya, "mem_gb", return_value=(192, 128)), \
+                patch.object(maya, "tool_version", return_value=(7, 14)), \
+                patch.object(maya.shutil, "which", return_value="/usr/bin/c++"), \
+                patch.object(maya, "warn", side_effect=warns.append):
+            os.environ.pop("ROCBLAS_TENSILE_LIBPATH", None)
+            maya.check_hip_pc(a)
+            self.assertTrue(any("gfx1100" in w and "ROCBLAS_TENSILE_LIBPATH" in w for w in warns), warns)
+            warns.clear()
+            a.env = [f"ROCBLAS_TENSILE_LIBPATH={overlay}"]
+            maya.check_hip_pc(a)
+            self.assertFalse(any("ROCBLAS_TENSILE_LIBPATH" in w for w in warns), warns)
+
+
 if __name__ == "__main__":
     unittest.main()

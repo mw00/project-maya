@@ -1351,6 +1351,45 @@ def rocm_devices_missing(archs) -> list:
     return missing
 
 
+def rocm_tensile_missing(root: Path, archs, libpath: str | None = None) -> tuple[list[str], Path | None]:
+    """Linux: of these GPU architectures, those missing from ROCm's rocBLAS Tensile library directory (matching
+    `src/ik2/ik2_rdna.inc`'s layout: `<arch>/` subdirs or `*<arch>*` files).  Returns `(missing, checked_dir)`.
+    When no rocblas/library directory is found, or the directory does not use per-arch `gfx*` entries, returns
+    `([], None)` so distro/custom layouts are never falsely flagged."""
+    override = (libpath if libpath is not None else os.environ.get("ROCBLAS_TENSILE_LIBPATH") or "").strip()
+    if override:
+        cands = [Path(override)]
+    else:
+        cands = [root / "lib/rocblas/library", root / "lib64/rocblas/library"]
+        if (root / "lib").is_dir():
+            cands += [q / "rocblas/library" for q in sorted((root / "lib").glob("*-linux-gnu"))]
+        cands += [q / "lib/rocblas/library" for q in sorted(root.glob("core-*"))]
+    dirs, seen_dirs = [], set()
+    for d in cands:
+        try:
+            if d.is_dir():
+                r = d.resolve()
+                if r not in seen_dirs:
+                    seen_dirs.add(r)
+                    dirs.append(d)
+        except OSError:
+            continue
+    if not dirs:
+        return [], None
+    present = set()
+    for d in dirs:
+        try:
+            for e in d.iterdir():
+                for m in re.findall(r"gfx[0-9a-f]+", e.name.lower()):
+                    present.add(m)
+        except OSError:
+            continue
+    if not present:
+        return [], None
+    missing = [a for a in dict.fromkeys(archs) if str(a).lower() not in present]
+    return missing, dirs[0]
+
+
 def hip_info(bindir) -> str | None:
     """ROCm's hipInfo (on Windows: lists the GPUs as HIP numbers them, with their architecture)."""
     p = Path(bindir) / "hipInfo.exe" if bindir else None
@@ -1534,6 +1573,14 @@ def check_hip_pc(a, installed=False, text_only=True) -> dict:
             warn("ROCm older than 7 (MAYA_HIP_ALLOW_ROCM6=1): untested, the build or the engine may fail")
         if not shutil.which("c++"):
             fail("a C++ compiler is needed", "Ubuntu/Debian: sudo apt install build-essential")
+        env_lib = parse_env(getattr(a, "env", None) or []).get("ROCBLAS_TENSILE_LIBPATH")
+        missing_tensile, libdir = rocm_tensile_missing(root, [g["arch"] for g in chosen], env_lib)
+        if missing_tensile:
+            pkgs = " ".join(f"amdrocm-blas*-{arch}" for arch in missing_tensile)
+            warn(f"ROCm's rocBLAS Tensile library ({libdir}) has no kernels for {', '.join(missing_tensile)}: "
+                 f"engines that use hipBLAS/rocBLAS will fail at launch on that GPU - install the missing ROCm BLAS "
+                 f"package (e.g. `sudo apt install {pkgs}` or `rocblas`), or set ROCBLAS_TENSILE_LIBPATH to a library "
+                 f"folder that includes {', '.join(missing_tensile)}")
     cpu, avx2, avx512 = S.cpu_info()
     if not avx2:
         # as on CUDA (#32): the CPU expert lane falls back to ggml's own kernels (src/kernels/cpu/expert_layout.cpp)
