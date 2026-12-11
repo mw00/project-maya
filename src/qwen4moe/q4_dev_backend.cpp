@@ -399,7 +399,7 @@ class dev_backend final : public q4::backend {
         if ((di0.backend == "cuda" || di0.backend == "hip") && opt.n_ubatch == 512) {
             if (n_dev_ > 1 && !m_.file().is_fitq() && min_avail >= (24ULL << 30)) {
                 Tc_ = 4096;
-            } else if (min_avail >= (16ULL << 30)) {
+            } else if (min_avail >= (6ULL << 30)) {
                 Tc_ = 2048;
             }
         } else if (di0.backend == "sycl" && opt.n_ubatch == 512) {
