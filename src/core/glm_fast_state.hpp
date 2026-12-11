@@ -8,6 +8,7 @@
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/kernels/glm_kv_stream.hpp"
 #include "maya/kernels/cpu/native_expert.hpp"
+#include "glm_helper_health.hpp"
 #include "glm_memory.hpp"
 #include "glm_layer_graphs.hpp"
 
@@ -971,6 +972,20 @@ struct Glm5Model::FastState {
     uint64_t helper_swaps = 0;
     std::atomic<bool> helper_failed{false};
     std::string helper_error;
+    // Test-only fault injection (MAYA_GLM_HELPER_FAULT_INJECT=<n>, disabled unless positive).
+    glmhh::Fault helper_fault{std::getenv("MAYA_GLM_HELPER_FAULT_INJECT")};
+    // Records the first helper failure, logs "glm helper link: FAILED: <error>" once to stderr, and stays sticky.
+    void mark_helper_failed(const std::string& why) {
+        glmhh::mark_failed(helper_failed, helper_error, why);
+    }
+    // Returns true on the injected fault call and writes the diagnostic reason into `why`.
+    bool helper_fault_hit(std::string& why) {
+        if (!helper_fault.hit()) return false;
+        why = "injected helper fault (MAYA_GLM_HELPER_FAULT_INJECT=" + std::to_string(helper_fault.at) + ")";
+        return true;
+    }
+    // Returns false with the prefixed helper error once any helper call has failed.
+    bool helper_ok(std::string& err) const { return glmhh::ok(helper_failed, helper_error, err); }
     std::atomic<uint64_t> helper_experts{0}, helper_routes{0}, helper_us{0};
     // MAYA_GLM_HELPER_OVERLAP=1: a route's helper call runs beside its CPU-lane experts (enqueue, the CPU lane, wait)
     // instead of before them.  The routes that had both, their CPU-lane time (beside the helper), the time then spent
@@ -1232,7 +1247,7 @@ struct Glm5Model::FastState {
         return e;
     }
     bool route_ok(std::string& err) const {
-        if (helper_failed.load(std::memory_order_acquire)) { err = helper_error; return false; }
+        if (!helper_ok(err)) return false;
         const int e = route_error_h ? *route_error_h : 0;
         if (e == 0) return true;
         const char* kind = (e % 4 == 1) ? "decode" : (e % 4 == 2) ? "predicted" : "lookahead";
