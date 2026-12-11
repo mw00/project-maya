@@ -788,7 +788,7 @@ class _Amd:
                 n = f.read().strip()
                 if n:
                     return n
-        except (OSError, TypeError):
+        except (OSError, TypeError, UnicodeDecodeError):
             pass
         id_name = _amdgpu_id_name(self.dev)
         if id_name:
