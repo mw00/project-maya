@@ -64,7 +64,8 @@ const DRAFTS = {auto: "auto", mtp: "MTP", dflash2: "DFlash2", dspark: "DSpark", 
 const size = (b) => (b >= 1e8 ? `${fmt(b / 1e9, b < 1e10 ? 1 : 0)} GB` : null);
 // where a model computes, as its card and Details say it: Qwen4-35B-A3B's engine by its command (qwen4moeBackend), the
 // others by the setup's backend
-const backendOf = (m) => (m.family === "qwen4moe" ? qwen4moeBackend(m.command && m.command.args) : m.backend === "hip" ? "HIP" : "CUDA");
+export const backendOf = (m) => (m.family === "qwen4moe" ? qwen4moeBackend(m.command && m.command.args)
+  : m.backend === "hip" ? "HIP" : m.backend === "intel" ? "Intel Arc (SYCL)" : m.backend === "metal" ? "Metal" : "CUDA");
 const setUpOn = (w) => {
   const d = w ? new Date(String(w).replace(" ", "T")) : null;
   return d && !Number.isNaN(d.getTime()) ? `set up ${d.toLocaleDateString([], {month: "short", day: "numeric"})}` : null;
@@ -1172,8 +1173,8 @@ function Download() {
 // Qwen4-35B-A3B's rows (the catalog's family qwen4moe: unsloth's GGUFs, the ids qwen4-<key> - tools/maya_quants.py
 // QWEN4_QUANTS) under a heading of their own: no pack is built for them, the engine reads the files in place
 const qwen4moeRow = (c) => c.family === "qwen4moe";
-export const QWEN4MOE_DOWNLOADS = "unsloth's GGUFs under unsloth's names (none is a Maya quant): the " +
-  "same download and checks, then the engine reads the files in place (no pack). Text only, one answer at a time for now.";
+export const QWEN4MOE_DOWNLOADS = "FITQ and GGUF quants (including unsloth's and ISTA-DASLab's): the " +
+  "same download and checks, then the engine reads the files in place (no pack). One answer at a time for now.";
 
 // ------------------------------------------------------------------ files no model uses (POST /api/models/leftovers)
 async function deleteLeftover(x) {

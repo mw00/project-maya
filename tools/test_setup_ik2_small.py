@@ -552,7 +552,7 @@ class ModelsPage(unittest.TestCase):
         self.assertIn("inkling-2-mini-maya-l", rows)                  # (Mini's as before)
         hip = {r["id"] for r in P.catalog(ROOT, glm_sizes={}, cfg={"backend": "hip"}, ccs=[], other_sizes={})}
         self.assertEqual(("inkling-2-small" in hip, "inkling-2-mini-maya-l" in hip),
-                         (sys.platform.startswith("linux"), False))
+                         (sys.platform.startswith("linux"), sys.platform.startswith("linux")))
         cmd = P.setup_command("inkling-2-small", None)
         self.assertEqual(cmd[cmd.index("--model") + 1], "inkling-2-small")
 

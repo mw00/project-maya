@@ -1366,6 +1366,9 @@ console.log(JSON.stringify(out));""".replace("HEALTH", json.dumps(health)).repla
 const md = await import(web + "/models.js");
 const out = {be: [[], ["--serve", "--backend", "cuda"], ["--backend", "hip"], ["--backend", "sycl"], ["--backend"], undefined]
   .map((a) => md.qwen4moeBackend(a)),
+  beOf: [{family: "ik2", backend: "cuda"}, {family: "ik2", backend: "hip"}, {family: "ik2", backend: "intel"},
+         {family: "glm", backend: "metal"}, {family: "qwen4moe", command: {args: ["--backend", "sycl"]}}]
+    .map((x) => md.backendOf(x)),
   opts: [[["auto", "mtp", "none"], "auto"], [["none"], "auto"], [["none"], "none"], [["auto", "mtp", "none"], "mtp"]]
     .map(([d, now]) => md.qwen4moeDraftOptions({draft: d}, now).map((o) => o.id + ":" + o.label)),
   flag: ["auto", "mtp", "none"].map((d) => md.qwen4moeDraftFlag(d)), downloads: md.QWEN4MOE_DOWNLOADS};
@@ -1403,6 +1406,7 @@ out.defaults = md.QWEN4MOE_KV_BYTES;
 out.intel = tabs({...m, backend: "intel", choices: {draft: ["none"], images: false, kv: ["q8", "f16"]}}, m.settings);
 console.log(JSON.stringify(out));""", fields=True)
         self.assertEqual(got["be"], ["CPU", "CUDA", "HIP", "SYCL", "CPU", "CPU"])
+        self.assertEqual(got["beOf"], ["CUDA", "HIP", "Intel Arc (SYCL)", "Metal", "SYCL"])
         self.assertEqual(got["opts"], [["auto:Auto", "mtp:MTP", "none:Off"], ["auto:Auto", "none:Off"], ["none:Off"],
                                        ["auto:Auto", "mtp:MTP", "none:Off"]])
         self.assertEqual(got["flag"], ["auto", "mtp", "off"])
@@ -1461,9 +1465,9 @@ console.log(JSON.stringify(out));""", fields=True)
         self.assertIn('if (m.family === "ling") return lingFields(m, d, s, ch, gpus);\n'
                       '  if (m.family === "qwen4moe") return qwen4moeFields(m, d, s, ch, gpus);', js)
         self.assertIn('if (m.family === "ik2") return ik2Fields(m, d, ch);\n  if (m.family === "ling") return lingFields(', js)
-        # (its card: text only, and where it computes - the other models' CUDA / HIP as before)
+        # (its card: text only, and where it computes - CUDA / HIP / Intel Arc / Metal)
         self.assertIn('m.family === "ling" || m.family === "qwen4moe" ? "text only"', js)
-        self.assertIn('m.family === "qwen4moe" ? qwen4moeBackend(m.command && m.command.args) : m.backend === "hip" ? "HIP" : "CUDA"', js)
+        self.assertIn('m.backend === "intel" ? "Intel Arc (SYCL)" : m.backend === "metal" ? "Metal" : "CUDA"', js)
         self.assertEqual(js.count("[backendOf(m), size(m.size), setUpOn(m.written)]"), 2)
         # (its downloads: the catalog's family - maya_quants' - and its ids, qwen4-<key>, Qwen4's own to the page)
         self.assertIn(f'const qwen4moeRow = (c) => c.family === "{Q.QWEN4}";', js)

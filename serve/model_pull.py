@@ -63,18 +63,15 @@ def _offered(fam: str, key: str, backend: str, ccs: list) -> bool:
     if fam == Q.QWEN4:                                 # (maya-qwen4moe: CUDA, HIP and SYCL; not on the Mac)
         return (sys.platform.startswith("linux") or sys.platform == "win32") and \
             (backend in ("hip", "intel") or not ccs or max(ccs) >= QWEN4_MIN_CC)
-    if backend == "intel":                             # (the Intel backend: Inkling-2-Mini only for now - and Qwen4)
-        return fam == "ik2" and not Q.ik2_small_key(key)
+    if backend == "intel":                             # (the Intel backend: Qwen4, Inkling-2-Mini, Hy4, GLM Maya-XS)
+        return (fam == "ik2" and not Q.ik2_small_key(key)) or fam == "hy4" or (fam == "glm" and key == "Maya-XS-IQ1_S")
     if fam in ("deepseek", "minimax") and backend != "hip" and ccs:   # (their EXL3 quants and DeepSeek's GGUFs:
         return max(ccs) >= EXL3_MIN_CC                                  # maya-ds4's / maya-mm3's kernels, V100 on)
     if fam == "qwen" and backend != "hip" and ccs:                     # (unsloth's Qwen GGUF: the setup's check_pc)
         return max(ccs) >= QWEN_MIN_CC
-    if fam == "ik2" and Q.ik2_small_key(key):          # (Inkling-2-Small: NVIDIA, Linux / Windows; AMD, Linux)
+    if fam == "ik2":                                   # (Inkling-2-Mini / Small: NVIDIA Linux/Win; AMD Linux)
         return (backend == "hip" and sys.platform.startswith("linux")) or backend == "cuda" and \
             (sys.platform.startswith("linux") or sys.platform == "win32") and (not ccs or max(ccs) >= IK2_MIN_CC)
-    if fam == "ik2":                                   # (Inkling-2-Mini: NVIDIA, Linux / Windows - check_pc)
-        return backend == "cuda" and (sys.platform.startswith("linux") or sys.platform == "win32") and \
-            (not ccs or max(ccs) >= IK2_MIN_CC)
     return True
 
 
@@ -86,7 +83,9 @@ def _note(fam: str, key: str, backend: str) -> str:
         out.append("reads pictures; about 150 GB of VRAM and RAM together: one or more NVIDIA GPUs of 12 GB or more "
                    "(Linux; one on Windows), an AMD one (Linux) or a Ryzen AI Max with 192 GB")
     elif fam == "ik2":
-        out.append("text only; an NVIDIA GPU of 8 GB or more (Linux or Windows) or an AMD one of 12 GB or more (Linux)")
+        out.append(("text only; " if backend == "intel" else "reads pictures; ") +
+                   "an NVIDIA GPU of 8 GB or more (Linux or Windows), an AMD one of 12 GB or more (Linux), "
+                   "or a discrete Intel Arc GPU (Windows or WSL2)")
     elif fam == Q.QWEN4:                               # (unsloth's GGUF of Qwen4-35B-A3B, read in place)
         if Q.QWEN4_NAMES.get(key) in Q.QWEN4_FITQ_BITS:   # (a FITQ quant: one file with its drafter and table)
             out.append("FITQ format: its MTP layer and n-gram table are in the one model file")
@@ -186,8 +185,9 @@ def catalog(root: Path, glm_sizes: dict | None = None, cfg: dict | None = None, 
     sizes = glm_sizes if glm_sizes is not None else _glm_sizes()
     backend = (cfg or {}).get("backend") or "cuda"
     ccs = _nvidia_ccs(backend) if ccs is None else ccs
-    # Hy4-Flash (maya-hy4): the sizes that are uploaded, on NVIDIA from V100 on only (no AMD or Mac engine yet)
-    hy4 = _hy4_downloads() if backend not in ("hip", "metal", "intel") and (not ccs or max(ccs) >= HY4_MIN_CC) else {}
+    # Hy4-Flash (maya-hy4): the sizes that are uploaded, on NVIDIA from V100 on, AMD HIP and Intel Arc (not Metal)
+    hy4 = _hy4_downloads() if backend != "metal" and (
+        backend in ("hip", "intel") or not ccs or max(ccs) >= HY4_MIN_CC) else {}
     # Ling-3.2-air (maya-ling): the sizes the setup can download - on NVIDIA from V100 on under Linux or Windows, and
     # on AMD under Linux (the setup's own check says which AMD GPUs)
     lin, win = sys.platform.startswith("linux"), sys.platform == "win32"
@@ -222,13 +222,18 @@ def catalog(root: Path, glm_sizes: dict | None = None, cfg: dict | None = None, 
         if fam == "hy4":
             if key in hy4:
                 out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "maya", "by": "Maya",
-                            "note": "text only", "installed": (fam, key) in have,
+                            "note": "experimental on Intel GPUs; text only" if backend == "intel" else "reads pictures",
+                            "installed": (fam, key) in have,
                             "size_gb": round(float(hy4[key]["download_gb"]), 1) if hy4[key].get("download_gb") else None})
             continue
-        out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "maya", "by": "Maya", "note": "",
+        if backend == "intel" and not (fam == "glm" and key == "Maya-XS-IQ1_S"):
+            continue
+        out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "maya", "by": "Maya",
+                    "note": "experimental on Intel GPUs; text only" if backend == "intel" else "",
                     "installed": (fam, key) in have, "size_gb": sizes.get(key)})
-    out.append({"id": "cyber-frost", "family": "qwen", "name": Q.shown("qwen", "q5_k_m"), "group": "maya",
-                "by": "peasantsmith", "note": "", "installed": ("qwen", "q5_k_m") in have, "size_gb": None})
+    if backend != "intel":
+        out.append({"id": "cyber-frost", "family": "qwen", "name": Q.shown("qwen", "q5_k_m"), "group": "maya",
+                    "by": "peasantsmith", "note": "", "installed": ("qwen", "q5_k_m") in have, "size_gb": None})
     extra = other_sizes if other_sizes is not None else (_other_sizes() if glm_sizes is None else {})
     ident, fam, key, by = IK2_MAYA                     # (Inkling-2-Mini in Maya's GGUF: where the setup offers it)
     if _offered(fam, key, backend, ccs):
