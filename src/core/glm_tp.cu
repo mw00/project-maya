@@ -454,7 +454,7 @@ void glmfast::tp_compact(uint8_t* b, const Glm5Model::FastState::Layer& Ly, int 
 // holds the head).  FFN width per layer: equal shares of the down projection's blocks; where they do not divide, the
 // short shares go to the members holding the most bytes so far (the head counted), so the experts spread evenly.
 bool Glm5Model::tp_plan(const std::string& pack_dir, int n, std::vector<TpSlice>& out, std::string& err,
-                        bool shard_head) {
+                        bool shard_head, double* max_member_bytes) {
     const Glm5Geometry& g = g_;
     if (g.arch == GlmArch::GlmDsa || !g.mhc()) {
         err = "glm tp: tensor parallel covers GLM-5.3-Flash for now (not this architecture)";
@@ -586,14 +586,66 @@ bool Glm5Model::tp_plan(const std::string& pack_dir, int n, std::vector<TpSlice>
         }
     }
     std::string sh;
+    double max_b = 0.0;
     for (int m = 0; m < n; ++m) {
+        max_b = std::max(max_b, bytes[(size_t) m]);
         char b[96];
         std::snprintf(b, sizeof b, "%s%d heads, %.1f GB of experts%s", m ? "; " : "", out[(size_t) m].h1 - out[(size_t) m].h0,
                       bytes[(size_t) m] / 1e9, m == 0 ? " + the head" : "");
         sh += b;
     }
-    std::fprintf(stderr, "glm tp: %d members - %s\n", n, sh.c_str());
+    if (max_member_bytes != nullptr) *max_member_bytes = max_b;
+    else std::fprintf(stderr, "glm tp: %d members - %s\n", n, sh.c_str());
     return true;
+}
+
+bool Glm5Model::tp_plan_fits(const std::string& pack_dir, int64_t max_ctx, const std::vector<int>& devs,
+                             bool& p2p_ok, bool& fits) {
+    p2p_ok = false;
+    fits = false;
+    const int n = (int) devs.size();
+    if (n < 2 || n > 8) return false;
+    // Check bidirectional P2P capability across every ordered pair.
+    bool all_p2p = true;
+    for (int i = 0; i < n && all_p2p; ++i) {
+        for (int j = 0; j < n && all_p2p; ++j) {
+            if (i == j) continue;
+            int can = 0;
+            if (cudaDeviceCanAccessPeer(&can, devs[(size_t) i], devs[(size_t) j]) != cudaSuccess || !can)
+                all_p2p = false;
+        }
+    }
+    (void) cudaGetLastError();
+    p2p_ok = all_p2p;
+    if (!p2p_ok) return false;
+    std::string perr;
+    Glm5Geometry gtmp;
+    if (!glm_pack_geometry_full(pack_dir, gtmp, perr)) return false;
+    const Glm5Geometry saved = g_;
+    g_ = gtmp;
+    std::vector<TpSlice> plan;
+    double max_exp_b = 0.0;
+    const bool plan_ok = tp_plan(pack_dir, n, plan, perr, true, &max_exp_b);
+    g_ = saved;
+    if (!plan_ok) return false;
+    size_t min_free = ~(size_t) 0;
+    int cur = 0;
+    (void) cudaGetDevice(&cur);
+    for (int d : devs) {
+        size_t fr = 0, tot = 0;
+        if (cudaSetDevice(d) != cudaSuccess || cudaMemGetInfo(&fr, &tot) != cudaSuccess) {
+            (void) cudaGetLastError();
+            (void) cudaSetDevice(cur);
+            return false;
+        }
+        min_free = std::min(min_free, fr);
+    }
+    (void) cudaSetDevice(cur);
+    // Fixed per-GPU overhead on top of experts + sharded head: sharded/replicated dense (~2.8 GB for n=3),
+    // INT8 KV + KDA state (~0.38 GB @ 32K), activations + P2P buffers + CUDA context (~0.7 GB), plus 256 MB margin.
+    const double fixed_b = 3.2e9 + (double) std::max<int64_t>(max_ctx, 0) * 12500.0 + 256e6;
+    fits = (max_exp_b + fixed_b) <= (double) min_free;
+    return fits;
 }
 
 // ---------------------------------------------------------------- the load
