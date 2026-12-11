@@ -16,10 +16,11 @@ set(_maya_hip_community gfx1101 gfx1200)
 set(_maya_hip_unvalidated gfx1010 gfx1011 gfx1012 gfx1102 gfx1103 gfx1030 gfx1031 gfx1034 gfx1150)   # gfx1103: Radeon 780M iGPU, opt-in, portable kernels (no WMMA)
 # gfx908 (AMD Instinct MI100, CDNA1) is wave64, not wave32: it runs through the hip_compat layer's logical-32-lane
 # half-wavefront warp mapping (see hip_compat/intrinsics.hpp). Experimental; validated on a 4x MI100 box.
+# gfx90a (AMD Instinct MI200 / MI210, CDNA2) is wave64 too and takes the same path; validated on one MI210 (16/16 parity set).
 # gfx942 (AMD Instinct MI300X / MI325X, CDNA3) is wave64 too and takes the same path; experimental, run on one MI325X.
 # gfx942 (AMD Instinct MI300X / MI325X, CDNA3) is wave64 too and takes the same path; experimental, run on one MI325X.
 # gfx950 (AMD Instinct MI350X / MI355X, CDNA4) likewise; experimental, run on one MI350X.
-set(_maya_hip_wave64 gfx908 gfx906 gfx942 gfx950)   # gfx906 (MI50 / MI60 / Radeon Pro VII, Vega 20): same wave64 compat path
+set(_maya_hip_wave64 gfx908 gfx90a gfx906 gfx942 gfx950)   # gfx906 (MI50 / MI60 / Radeon Pro VII, Vega 20): same wave64 compat path
 # CMake hands HIP a ';' list, but a -DCMAKE_HIP_ARCHITECTURES typed by hand (or ROCm's own Windows tooling) may use
 # spaces, which foreach(IN LISTS) would otherwise treat as one element.
 string(REPLACE " " ";" _maya_hip_norm "${CMAKE_HIP_ARCHITECTURES}")
