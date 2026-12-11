@@ -671,5 +671,85 @@ class SmallerFile(unittest.TestCase):
         self.assertEqual(M.ik2_size(cfg), "small-iq1s")
 
 
+class AmdTwoGpuSplit(unittest.TestCase):
+    """Inkling 2 Small on two AMD GPUs (e.g. RX 7900 XTX + Gorgon Halo on Sun, or two discrete RDNA 3/4 cards)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def test_ik2_fit_allows_two_amd_gpus_for_small_only(self):
+        self.assertEqual(F.max_gpus("hip", False, "small"), 2)
+        self.assertEqual(F.max_gpus("hip", False, "small-iq1s"), 2)
+        self.assertEqual(F.max_gpus("hip", False, "mini"), 1)
+        xtx = {"arch": "gfx1100", "vram_gb": 24.0}
+        halo = {"arch": "gfx1151", "vram_gb": 0.5, "unified_memory": True, "memory_gb": 168.3}
+        self.assertIsNone(F.unsupported("hip", False, 2, [xtx, halo], 187.0, model="small"))
+        self.assertIsNone(F.unsupported("hip", False, 2, [xtx, {"arch": "gfx1201", "vram_gb": 32.0}], 128.0, model="small"))
+        self.assertIn("one or two GPUs", F.unsupported("hip", False, 3, [], 187.0, model="small"))
+        self.assertIn("RDNA 3", F.unsupported("hip", False, 2, [xtx, {"arch": "gfx1030", "vram_gb": 16.0}], 187.0, model="small"))
+        self.assertIsNone(F.drafting_off_reason(None, 24.0, 65536, "fp8", hip=True, apu=False, gpus2=True, model="small"))
+
+    def test_write_config_and_setup_write_two_gpu_amd_split(self):
+        d = self.root / "models/Inkling-2-Small"
+        d.mkdir(parents=True)
+        gguf = d / "Inkling-2-Small-IQ2_XXS-mix-00001-of-00004.gguf"
+        gguf.write_bytes(b"g")
+        tok = d / "maya-ik2/tokenizer"
+        tok.mkdir(parents=True)
+        mtp = d / "Inkling-2-Small-MTP-BF16.gguf"
+        xtx = {"index": 1, "arch": "gfx1100", "name": "AMD Radeon RX 7900 XTX", "vram_gb": 24.0}
+        halo = {"index": 0, "arch": "gfx1151", "name": "AMD Radeon 8065S", "vram_gb": 0.5,
+                "unified_memory": True, "memory_gb": 168.3}
+        pc = {"gpus": [xtx, halo], "backend": "hip"}
+        prof = self.root / "small.bin"
+        prof.write_bytes(b"p")
+        with patch.object(maya, "ROOT", self.root), patch.object(maya, "IK2_SMALL_PROFILE", prof), \
+                patch.object(maya, "write_run_script", lambda p, port: p.with_name("run-" + p.stem + ".sh")):
+            path = maya.write_config_ik2(small(), pc, {}, gguf, tok, 65536, self.root / "models", d, None, mtp)
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(cfg["backend"], "hip")
+        self.assertEqual(cfg["gpu"], [1, 0])
+        self.assertEqual(cfg["args"][cfg["args"].index("--gpus") + 1], "2")
+        self.assertEqual(cfg["env"]["IK2_WARM"], str(prof))
+
+        # Full set_up_ik2 verdict and quant pick on Sun's discrete + APU pair
+        raw_pc = {"gpus": [dict(xtx), {"index": 0, "arch": "gfx1151", "name": "AMD Radeon 8065S", "vram_gb": 0.5}],
+                  "backend": "hip"}
+        said, seen = [], {}
+        with patch.object(maya, "ROOT", self.root), patch.object(maya, "WIN", False), \
+                patch.object(maya, "check_pc", return_value=raw_pc), \
+                patch.object(maya, "mem_gb", return_value=(187.0, 170.0)), \
+                patch.object(maya, "choose_context", lambda a, prev, opts, rec: 65536), \
+                patch.object(maya, "ik2_dir", return_value=d), \
+                patch.object(maya, "tools_step", return_value=d), \
+                patch.object(maya, "build_step", return_value={}), \
+                patch.object(maya, "ik2_model_step", return_value=gguf), \
+                patch.object(maya, "ik2_drafter_step", return_value=mtp), \
+                patch.object(maya, "ik2_tokenizer_step", return_value=tok), \
+                patch.object(maya, "ik2_vision_step", return_value=None), \
+                patch.object(maya, "write_config_ik2",
+                             lambda a, pc_, *r: seen.update(gpus=pc_["gpus"], quant=a.ik2_quant) or path), \
+                patch.object(maya.IK2_EXE.__class__, "exists", lambda self: True), \
+                patch.object(maya, "ok", said.append), patch.object(maya, "warn"), patch.object(maya, "step"):
+            maya.set_up_ik2(small(backend="hip", yes=True), {})
+        self.assertEqual([g["index"] for g in seen["gpus"]], [1, 0])
+        self.assertEqual(seen["quant"], Q.IK2_SMALL_QUANT)
+        self.assertTrue(any("two GPUs:" in s and "every expert in VRAM across the two cards" in s for s in said), said)
+
+    def test_models_page_verdict_uses_both_amd_gpus(self):
+        from serve import models as M
+        cfg = {"backend": "hip", "gpu": [1, 0], "installer": {"family": "ik2", "ik2_quant": Q.IK2_SMALL_QUANT}}
+        gpus = [
+            {"index": 0, "arch": "gfx1151", "vram_gb": 0.5},
+            {"index": 1, "arch": "gfx1100", "vram_gb": 24.0},
+        ]
+        with patch.object(M, "machine_gpus", return_value=gpus), patch.object(M, "hy4_ram_gb", return_value=187.0):
+            v = M.ik2_small_verdicts(cfg, 24.0, [65536])
+        self.assertEqual(v["fp8"]["65536"][0], "fast")
+        self.assertIn("across the two cards", v["fp8"]["65536"][1])
+
+
 if __name__ == "__main__":
     unittest.main()

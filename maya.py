@@ -1472,7 +1472,69 @@ def vs_2026(vcvars) -> bool:
     return vcvars is not None and any(p.isdigit() and 18 <= int(p) < 1000 for p in PureWindowsPath(str(vcvars)).parts)
 
 
-def check_hip_pc(a, installed=False, text_only=True) -> dict:
+def choose_hip_gpus(a, usable: list, ik2: bool = False) -> list:
+    """Interactive AMD GPU picker when two or more supported AMD GPUs are present and neither --gpu nor --gpus was
+    given.  Discrete GPUs sort ahead of unified-memory APUs (and larger VRAM first); for Inkling 2 Mini (1 GPU on
+    AMD) offers each single card; for Inkling 2 Small (Linux) and multi-GPU families recommends the split pair (or all
+    cards) with single-card choices alongside it."""
+    ordered = sorted(usable, key=lambda g: (hip_unified_memory(g), -float(g.get("vram_gb") or 0), g["index"]))
+    best_one = max(usable, key=lambda g: (float(mem_gb()[0]) if hip_unified_memory(g) else float(g.get("vram_gb") or 0),
+                                          -g["index"]))
+    auto = bool(getattr(a, "yes", False) or getattr(a, "check", False))
+    if ik2:
+        rdna = [g for g in ordered if str(g.get("arch") or "").startswith(IK2F.AMD_ARCHS)]
+        pool = rdna if rdna else ordered
+        if not ik2_small(a) or len(pool) < 2 or WIN:
+            # Inkling 2 Mini on AMD: one GPU (prefer discrete >= 24 GB if resident, else largest memory)
+            rec_one = next((g for g in pool if not hip_unified_memory(g) and float(g.get("vram_gb") or 0) >= 24.0),
+                           best_one if best_one in pool else pool[0])
+            if len(pool) == 1:
+                return [pool[0]]
+            opts = [[g] for g in pool]
+            rec = next((i for i, gs in enumerate(opts) if gs[0]["index"] == rec_one["index"]), 0)
+            labels = [f"{gpu_label(g)} only" for g in pool]
+            intro = [f"{ik2_shown(a)} on AMD runs on one GPU: pick which card to use."]
+            pick = choose("Which GPU?", intro,
+                          [(lab, "recommended" if i == rec else None, None) for i, lab in enumerate(labels)],
+                          rec, auto)
+            return opts[pick]
+        two = pool[:2]
+        opts = [two, [best_one if best_one in pool else pool[0]]]
+        if opts[1][0]["index"] != pool[0]["index"]:
+            opts.append([pool[0]])
+        labels = [
+            f"{gpu_label(two[0])} + {gpu_label(two[1])} together - the second holds the experts the first does not",
+            *(f"{gpu_label(gs[0])} only" for gs in opts[1:]),
+        ]
+        intro = [f"{ik2_shown(a)} on AMD runs on one GPU or splits across two: the first holds the dense weights, "
+                 "the cache and hot experts,",
+                 "the second holds the remaining experts (a discrete card + APU pair runs faster than the APU alone)."]
+        pick = choose("Which GPUs?", intro,
+                      [(lab, "recommended" if i == 0 else None, None) for i, lab in enumerate(labels)],
+                      0, auto)
+        return opts[pick]
+
+    def label(gs):
+        if len(gs) > 2:
+            return (f"all {len(gs)} together: GPUs " + ", ".join(str(g["index"]) for g in gs) +
+                    f" ({sum(float(g.get('vram_gb') or 0) for g in gs):.0f} GB of VRAM)")
+        if len(gs) == 2:
+            return f"{gpu_label(gs[0])} + {gpu_label(gs[1])} together"
+        return f"{gpu_label(gs[0])} only"
+
+    opts = ([ordered[:MAX_GPUS]] if len(ordered) > 2 else []) + [ordered[:2], [ordered[0]]]
+    if best_one["index"] != ordered[0]["index"]:
+        opts.append([best_one])
+    labels = [label(gs) for gs in opts]
+    intro = ["Maya can run on one AMD GPU, or split the model across multiple AMD GPUs (putting a discrete card first "
+             "and a unified-memory APU second when both are present)."]
+    pick = choose("Which GPUs?", intro,
+                  [(lab, "recommended" if i == 0 else None, None) for i, lab in enumerate(labels)],
+                  0, auto)
+    return opts[pick]
+
+
+def check_hip_pc(a, installed=False, text_only=True, ik2: bool = False) -> dict:
     """a.gpus_before: the GPUs this model's config ran on - a setup again without --gpu / --gpus keeps them."""
     if not WIN and (not sys.platform.startswith("linux") or S.is_wsl()):
         fail("Maya's HIP backend runs on native Linux or Windows")
@@ -1525,19 +1587,22 @@ def check_hip_pc(a, installed=False, text_only=True) -> dict:
                 fail(f"GPU {i} is not a supported AMD card")
         # A mixed pair puts the discrete GPU first and the unified-memory APU last.
         chosen = sorted(picked, key=lambda g: (hip_unified_memory(g), -g["vram_gb"]))
-    else:
-        one = next((g for g in usable if g["index"] == a.gpu), None) if a.gpu is not None else max(
-            usable, key=lambda g: g["vram_gb"])
+    elif a.gpu is not None:
+        one = next((g for g in usable if g["index"] == a.gpu), None)
         if one is None:
             fail(f"GPU {a.gpu} is not a supported AMD card")
         chosen = [one]
+    elif len(usable) >= 2:
+        chosen = choose_hip_gpus(a, usable, ik2=ik2)
+    else:
+        chosen = [usable[0]]
     if WIN:
         # no ROCm SDK, or Maya's without the library kernels (rocm-sdk-device-<arch>) for a chosen GPU: offered once,
         # then checked again with ROCm there (its hipInfo numbers the GPUs as HIP does)
         missing = sorted({g["arch"] for g in chosen}) if root is None else rocm_devices_missing(g["arch"] for g in chosen)
         if missing and not installed and (root is None or not getattr(a, "check", False)):   # (--check: says so below)
             install_rocm(a, chosen)
-            return check_hip_pc(a, installed=True)
+            return check_hip_pc(a, installed=True, text_only=text_only, ik2=ik2)
         if root is None:
             fail("AMD's ROCm SDK for Windows was not found after its install", f"run {ME} again")
         if missing:
@@ -2519,7 +2584,9 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
         return check_intel_pc(a, glm=True) if family == "qwen4moe" else check_intel_pc(a)
     if a.backend == "hip":
         # (Inkling 2, Ling, Qwen4: pictures on AMD too)
-        return check_hip_pc(a, text_only=not (mm3 or hy4 or ik2 or family in ("ling", "qwen4moe")))
+        if ik2:
+            return check_hip_pc(a, text_only=False, ik2=True)
+        return check_hip_pc(a, text_only=not (mm3 or hy4 or family in ("ling", "qwen4moe")))
     if a.backend == "metal":
         if family != "glm":
             fail(f"Maya's setup runs GLM-5.3-Flash only on a Mac (not {ds4 and DS4 or mm3 and MM3 or hy4 and HY4 or family == 'qwen4moe' and QWEN4_SHOWN or QWEN_SHOWN})",
@@ -13565,6 +13632,10 @@ def ik2_vision_step(a, pc: dict, meta: dict, llama: Path, d: Path) -> dict | Non
     return {"exe": str(VEXE), "mmproj": str(files[0]), "gpu": True}
 
 
+def _ik2_gpu_gb(g: dict) -> float:
+    return float(g.get("ik2_vram_gb") or g.get("memory_gb") or g.get("vram_gb") or 0)
+
+
 def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, models: Path, d: Path,
                      vision: dict | None = None, drafter: Path | None = None) -> Path:
     """maya-inkling-2-mini.json and its start script.  A setup again keeps what the config before says that this one
@@ -13577,7 +13648,7 @@ def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, m
     cfg_path = ROOT / f"{Q.config_stem('ik2', Q.IK2_SMALL_QUANT if small else Q.IK2_QUANT)}.json"
     old = read_json(cfg_path)
     args = ["--model", str(gguf), "--max-context", str(ctx)]
-    ngpu = len(pc.get("gpus") or []) if pc.get("backend") != "hip" else 1
+    ngpu = len(pc.get("gpus") or []) if (pc.get("backend") != "hip" or small) else 1
     two = ngpu == 2
     args += ["--gpus", str(ngpu)] if ngpu >= 2 else []   # (the split: the config's GPUs, the larger first; Small: N)
     how = ik2_drafting(a)
@@ -13605,14 +13676,13 @@ def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, m
     env.setdefault("IK2_KV", IK2F.DEFAULT_KV)
     # (a card that does not hold every expert: the offload path's VRAM tier starts from Maya's profile of the
     #  experts Inkling-2-Mini picks most - data/expert-profile-ik2mini.bin; where every expert fits, none)
-    vram = float(pc["gpus"][0].get("vram_gb") or 0) if pc.get("gpus") else 0.0
-    vram1 = float(pc["gpus"][1].get("vram_gb") or 0) if two else 0.0
+    vram = _ik2_gpu_gb(pc["gpus"][0]) if pc.get("gpus") else 0.0
     profile = IK2_SMALL_PROFILE if small else IK2_PROFILE   # (Inkling-2-Small: its own, where Maya has one)
     seed = str(profile)
-    vrams = [float(g.get("vram_gb") or 0) for g in pc["gpus"]] if ngpu >= 2 else [vram]
-    # (Inkling-2-Small on a Ryzen AI Max APU: every expert stays in its memory - the warm would only copy all 18,432
-    #  of them again, from the files, at the start; Inkling-2-Mini's as in v1.1.84)
-    apu_small = small and any(g.get("unified_memory") or hip_unified_memory(g) for g in pc.get("gpus") or [])
+    vrams = [_ik2_gpu_gb(g) for g in pc["gpus"]] if ngpu >= 2 else [vram]
+    # (Inkling-2-Small on a single Ryzen AI Max APU: every expert stays in its memory - the warm would only copy all
+    #  18,432 of them again, from the files, at the start; a 2-GPU discrete + APU split warms the discrete GPU's tier)
+    apu_small = small and ngpu == 1 and any(g.get("unified_memory") or hip_unified_memory(g) for g in pc.get("gpus") or [])
     intel = pc.get("backend") == "intel"
     if intel:   # (the Arc card through Level Zero, the kernels the driver compiled kept between starts, its memory read)
         for k, v in (("ONEAPI_DEVICE_SELECTOR", "level_zero:gpu"), ("SYCL_CACHE_PERSISTENT", "1"),
@@ -13687,14 +13757,20 @@ def set_up_ik2(a, prev: dict) -> Path | None:
     amd = pc.get("backend") == "hip"
     intel = pc.get("backend") == "intel"               # (a discrete Arc card: check_intel_pc's)
     apu = False
-    if amd:   # (AMD, Linux: RDNA 3 / 3.5 / 4 - a card from 12 GB, the offload path under 24; an APU's memory is the RAM)
-        g = dict(pc["gpus"][0])
-        if hip_unified_memory(g):
-            ram = mem_gb()[0]
-            g.update(unified_memory=True, memory_gb=apu_memory(vram, ram, not WIN) - apu_margin_gb(ram))
-            vram = g["memory_gb"]
+    if amd:   # (AMD, Linux: RDNA 3 / 3.5 / 4 - a card from 12 GB, or two for Small, or an APU whose memory is the RAM)
+        ram = mem_gb()[0]
+        amd_cards = []
+        for raw_g in pc["gpus"]:
+            g = dict(raw_g)
+            if hip_unified_memory(g):
+                g.update(unified_memory=True,
+                         memory_gb=apu_memory(float(g.get("vram_gb") or 0), ram, not WIN) - apu_margin_gb(ram))
+            amd_cards.append(g)
+        pc["gpus"] = amd_cards
+        if amd_cards[0].get("unified_memory"):
+            vram = amd_cards[0]["memory_gb"]
             apu = True
-        why = IK2F.unsupported("hip", WIN, len(pc["gpus"]), [g], mem_gb()[0], model=ik2_size(a))
+        why = IK2F.unsupported("hip", WIN, len(amd_cards), amd_cards, ram, model=ik2_size(a))
         if why:
             fail(why)
     else:   # (Windows: the card as CUDA gets it, measured - the figure the engine plans with)
@@ -13721,7 +13797,8 @@ def set_up_ik2(a, prev: dict) -> Path | None:
     models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
               Path(inst["models_dir"]) if inst.get("models_dir") else ROOT.parent / "Maya-data" / "models")
     d = ik2_dir(a, models, prev)
-    fits = ik2_small_fits([vram] + ([float(g.get("vram_gb") or 0) for g in pc["gpus"][1:]] if not amd else []),
+    multi_ok = len(pc["gpus"]) >= 2 and (not amd or small)
+    fits = ik2_small_fits([vram] + ([_ik2_gpu_gb(g) for g in pc["gpus"][1:]] if multi_ok else []),
                           mem_gb()[0], apu) if small else True
     a.ik2_quant = ik2_quant_pick(a, d, prev, fits)    # (Maya's Maya-L; an install of unsloth's keeps it)
     size = ik2_size(a)                                 # (Small: its file set's own figures)
@@ -13744,8 +13821,8 @@ def set_up_ik2(a, prev: dict) -> Path | None:
     ok(f"context: {ctx} tokens" + (" (recommended for this card's VRAM)" if ctx == rec else "") +
        (f"; its cache: {kv_gb:.1f} GB ({kv.upper()}), about {fit['kv_ram_gib']:.0f} GB of it in RAM (KV streaming)"
         if fit.get("kv_streamed") else f"; its cache: {kv_gb:.1f} GB of VRAM ({kv.upper()})"))
-    vram1 = float(pc["gpus"][1].get("vram_gb") or 0) if len(pc["gpus"]) >= 2 and not amd else 0.0
-    vrams = [float(g.get("vram_gb") or 0) for g in pc["gpus"]] if vram1 else [vram]   # (Small: two or more)
+    vram1 = _ik2_gpu_gb(pc["gpus"][1]) if multi_ok else 0.0
+    vrams = [vram] + [_ik2_gpu_gb(g) for g in pc["gpus"][1:]] if multi_ok else [vram]   # (Small: two or more)
     if len(vrams) > 2:   # (Inkling-2-Small on three cards or more: the first, then each next with more experts)
         word, line = IK2F.verdict_gpus(vrams, mem_gb()[0], ctx, kv, size)
         (ok if word == "fast" else warn)(f"{len(vrams)} GPUs at {context_label(ctx)}: {line}" +

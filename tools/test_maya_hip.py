@@ -53,9 +53,37 @@ class HipSetupTests(unittest.TestCase):
 
     def test_selects_larger_supported_discrete_card(self):
         self.a.gpu = None
-        pc = maya.check_pc(self.a)
-        self.assertEqual(pc["gpus"], [self.gpus[1]])
+        # Two supported AMD cards: recommends both together (larger first); picking option 1 selects the larger card alone.
+        with patch.object(maya, "choose", return_value=0) as ch:
+            pc = maya.check_pc(self.a)
+        self.assertEqual(pc["gpus"], [self.gpus[1], self.gpus[0]])
+        self.assertEqual(ch.call_args.args[0], "Which GPUs?")
         self.assertEqual(maya.EXE, self.root / "build-hip/maya")
+        with patch.object(maya, "choose", return_value=1):
+            pc = maya.check_pc(self.a)
+        self.assertEqual(pc["gpus"], [self.gpus[1]])
+
+    def test_choose_hip_gpus_discrete_and_apu_pair(self):
+        # Sun layout: 0 = Gorgon Halo (gfx1151 APU), 1 = RX 7900 XTX (gfx1100 24 GB)
+        sun = [
+            {"index": 0, "arch": "gfx1151", "vendor": "amd", "name": "AMD Radeon 8065S", "vram_gb": 0.5},
+            {"index": 1, "arch": "gfx1100", "vendor": "amd", "name": "AMD Radeon RX 7900 XTX", "vram_gb": 24.0},
+        ]
+        a = SimpleNamespace(backend="hip", gpu=None, gpus=None, no_vision=False, env=[],
+                            port=8099, host=None, api_key=None, gguf_dir=None, yes=True, check=False,
+                            ik2_quant=maya.Q.IK2_SMALL_QUANT)
+        with patch.object(maya.S, "amd_gpus", return_value=sun), patch.object(maya, "say"):
+            # Inkling 2 Small recommends discrete + APU split [1, 0]
+            pc_small = maya.check_pc(a, "ik2")
+            self.assertEqual([g["index"] for g in pc_small["gpus"]], [1, 0])
+            # Inkling 2 Mini stays 1-GPU on AMD, recommending the 24 GB discrete card [1]
+            a.ik2_quant = maya.Q.IK2_QUANT
+            pc_mini = maya.check_pc(a, "ik2")
+            self.assertEqual([g["index"] for g in pc_mini["gpus"]], [1])
+            # General multi-GPU family (e.g. Hy4/GLM) also recommends [1, 0]
+            a.ik2_quant = None
+            pc_hy4 = maya.check_pc(a, "hy4")
+            self.assertEqual([g["index"] for g in pc_hy4["gpus"]], [1, 0])
 
     def test_versioned_llvm_slot_is_found(self) -> None:
         """Gentoo's versioned LLVM slots count as ROCm's compiler."""

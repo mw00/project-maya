@@ -229,9 +229,16 @@ def ik2_small_verdicts(cfg: dict, vram: float, ctxs) -> dict | None:
         return None
     ids = gpus_of(cfg) or [0]
     hip = cfg.get("backend") == "hip"
-    cards = {g.get("index"): float(g.get("vram_gb") or 0) for g in machine_gpus("hip" if hip else "cuda")}
-    vrams = [vram] + [cards.get(i) or vram for i in ids[1:]] if not hip else [vram]
+    gpus_map = {g.get("index"): g for g in machine_gpus("hip" if hip else "cuda")}
     ram, apu = hy4_ram_gb() or 0.0, ik2_apu(cfg)
+
+    def _card_gb(i):
+        g = gpus_map.get(i)
+        if hip and ik2_apu(cfg, g) and ram:
+            return max(float((g or {}).get("vram_gb") or 0), ram) - max(8.0, 0.1 * ram)
+        return float((g or {}).get("vram_gb") or 0) or vram
+
+    vrams = [vram] + [_card_gb(i) for i in ids[1:]]
     z = ik2_size(cfg)                                  # (its file set's figures: IQ2_XXS-mix or IQ1_S-mix)
     return {kv: {str(c): list(IK2F.verdict(vram, ram, c, kv, apu, z) if len(vrams) == 1 or apu else
                               IK2F.verdict_gpus(vrams, ram, c, kv, z)) for c in ctxs} for kv in IK2F.KV_BYTES}
