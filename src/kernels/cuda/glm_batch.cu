@@ -812,6 +812,302 @@ __global__ void __launch_bounds__(256) mla_attn_kernel(const float* __restrict__
 }
 
 #if !defined(MAYA_USE_HIP)
+// The same attention in F32 with register tiles, for GPUs without tensor cores (Pascal): block = (token, all 64 heads),
+// 8 warps, one block an SM (~230 registers a thread).  A token's latent rows are read once for its 64 heads instead of
+// once for each 16, and both products are tiled as small GEMMs instead of a warp reduction a (head, cell):
+//  - per chunk of FA_C = 128 cells, QK: S[c][h] = scale * Q[h] . L[c] with k in slices of FA_KS = 32 staged as F32
+//    (Qs[k][h], Ls[k][c]); a thread owns 4 heads x 8 cells (cells 4 cq + 64 g);
+//  - the online softmax per head in F32 (warp w owns heads 8w..8w+7, lane the cells lane + 32 i);
+//  - PV: O[h][col] += P[c][h] L[c][col] with the cells in slices of FA_CS = 4 staged as F32; a thread owns 8 heads (its
+//    warp's) x 16 columns (4 float4: lane + 32 j) in 128 registers.
+// The next slice's global loads are issued before the current slice's FMAs (register prefetch).  The QK staging and the
+// S / PV buffers share one union (S is written after the QK loop): 43.5 KB, under the 48 KB Pascal gives a block.  The
+// same F32 arithmetic as mla_attn_kernel, summed in another order: rel L2 ~1e-6 against it.  64 heads, kv_lora 512.
+// INT8 latent records (MAYA_GLM_KV_INT8) are decoded with lat8_f8 below in F32 and integer instructions - the same
+// floats as lat8_h4 / lat8_h8 then lat_f, without their FP16 multiplies (1/64 of the F32 rate on Pascal: the 16-head
+// kernel took 1.8x as long with INT8 latents as with FP16 ones).  P40, 1024 tokens x 2048 cells: FP16 latents 99 ->
+// 52 ms, INT8 179 -> 55 ms.
+namespace fa {
+constexpr int H = 64, KV = 512, C = 128, KS = 32, CS = 4, SLD = H + 4, QLD = H + 4, LLD = C + 4;
+struct Smem {
+    union {
+        struct { float Qs[KS * QLD]; float Ls[KS * LLD]; } qk;
+        struct { float S[C * SLD]; float Lp[CS * KV]; } pv;
+    } u;
+    float m[H], l[H];
+    int cell[C];   // the chunk's cells (-1: none - past n_sel, or a slot the selection left empty)
+};
+static_assert(sizeof(Smem) <= 48 * 1024, "the tiled F32 attention must fit the 48 KB of shared memory Pascal gives");
+}  // namespace fa
+// values [8 c8, 8 c8 + 8) of an INT8 latent record as F32: w the 8 codes, dbits their block's FP16 scale.  The same
+// floats as lat8_h8 then lat_f, bit for bit (every finite scale and code checked): the code as a float via its byte
+// in 2^23's mantissa, the exact product q * d (8 x 11 bits), then rounded to nearest even at FP16's 10 mantissa bits.
+// A scale for which the product could be FP16-subnormal (a subnormal scale) or overflow FP16 (|d| > 511) takes the
+// conversion through FP16 instead.
+__device__ __forceinline__ void lat8_f8(uint2 w, uint32_t dbits, float* o) {
+    const float d = __half2float(__ushort_as_half((unsigned short) dbits));
+    const bool fast = (dbits & 0x7C00u) != 0 && fabsf(d) <= 511.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t u = (i < 4 ? w.x : w.y) ^ 0x80808080u;   // q + 128 a byte
+        const float p = (__uint_as_float(__byte_perm(u, 0x4B000000u, 0x7540u | (uint32_t) (i & 3))) - 8388736.0f) * d;
+        if (fast) {
+            const uint32_t b = __float_as_uint(p);
+            o[i] = __uint_as_float((b + 0x0FFFu + ((b >> 13) & 1u)) & 0xFFFFE000u);
+        } else {
+            o[i] = __half2float(__float2half_rn(p));
+        }
+    }
+}
+// The register budget: __launch_bounds__(256, 1) alone was capped at 128 registers (and ~1 KB of spills: slower than the
+// 16-head kernel, 2x P40 prompts 2K 137 -> 125, 8K 207 -> 172) under Pascal's -Xptxas -dlcm=ca; __maxnreg__ (nvcc
+// 12.4+) keeps the ~235 it needs.  256 threads.  An older nvcc builds the kernel but leaves it off by default
+// (MAYA_GLM_PREFILL_ATTN_TILED=1 still takes it).
+#if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 4))
+#define MAYA_FA_BOUNDS __maxnreg__(255)
+constexpr bool kFaDefault = true;
+#else
+#define MAYA_FA_BOUNDS __launch_bounds__(256, 1)
+constexpr bool kFaDefault = false;
+#endif
+template <bool Q8>
+__global__ void MAYA_FA_BOUNDS mla_attn_f32t_kernel(const float* __restrict__ q_abs,
+                                                               const uint16_t* __restrict__ lat,
+                                                               const int* __restrict__ cells_all,
+                                                               const int* __restrict__ n_sel_arr, int n_sel_max,
+                                                               float scale, float* __restrict__ ctx) {
+    using namespace fa;
+    constexpr int NG = C / 64;              // a thread's cell float4 groups: cells 4 cq + 64 g
+    constexpr int QPT = H * KS / 4 / 256;   // Q float4 a thread a slice
+    constexpr int LPT = C * KS / 8 / 256;   // latent uint4 a thread a QK slice
+    constexpr int PPT = CS * KV / 8 / 256;  // latent uint4 a thread a PV slice
+    static_assert(QPT >= 1 && LPT >= 1 && PPT >= 1 && C % 64 == 0, "fa shape");
+    extern __shared__ __align__(16) unsigned char fa_raw[];
+    Smem& sm = *reinterpret_cast<Smem*>(fa_raw);
+    const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int ns = n_sel_arr[t];
+    const int* cl = cells_all + (size_t) t * n_sel_max;
+    const float* q = q_abs + (size_t) t * H * KV;
+    const int cq = lane & 15, hq = 2 * warp + (lane >> 4);
+    float acc[8][16];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+#pragma unroll
+        for (int j = 0; j < 16; ++j) acc[i][j] = 0.0f;
+    if (tid < H) {
+        sm.m[tid] = -INFINITY;
+        sm.l[tid] = 0.0f;
+    }
+    for (int s0 = 0; s0 < ns; s0 += C) {
+        // (read only after the QK loop's barriers; the previous chunk's last reads were before its PV)
+        if (tid < C) sm.cell[tid] = s0 + tid < ns ? __ldg(cl + s0 + tid) : -1;
+        // ---- QK
+        int lcell[LPT];
+#pragma unroll
+        for (int r = 0; r < LPT; ++r) {
+            const int c = (tid + 256 * r) / (KS / 8);
+            lcell[r] = s0 + c < ns ? __ldg(cl + s0 + c) : -1;
+        }
+        float4 qpre[QPT];
+        uint4 lpre[LPT];   // FP16 rows: 8 values
+        uint2 lw[LPT];     // INT8 records: 8 codes and their scale
+        uint32_t ld[LPT];
+        const auto load_slice = [&](int k0) {
+#pragma unroll
+            for (int r = 0; r < QPT; ++r) {
+                const int i = tid + 256 * r, h = i / (KS / 4), k4 = (i % (KS / 4)) * 4;
+                qpre[r] = __ldg(reinterpret_cast<const float4*>(q + (size_t) h * KV + k0 + k4));
+            }
+#pragma unroll
+            for (int r = 0; r < LPT; ++r) {
+                const int k8 = ((tid + 256 * r) % (KS / 8)) * 8;
+                if constexpr (Q8) {
+                    const uint8_t* rec = lat8_rec(lat, KV, lcell[r] >= 0 ? lcell[r] : 0);
+                    lw[r] = lcell[r] >= 0 ? __ldg(reinterpret_cast<const uint2*>(rec + k0 + k8)) : make_uint2(0u, 0u);
+                    ld[r] = __ldg(reinterpret_cast<const unsigned short*>(rec + KV) + ((k0 + k8) >> 5));
+                } else {
+                    lpre[r] = lcell[r] >= 0
+                                  ? __ldg(reinterpret_cast<const uint4*>(lat + (size_t) lcell[r] * KV + k0 + k8))
+                                  : make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+        };
+        float sacc[4][4 * NG];
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int j = 0; j < 4 * NG; ++j) sacc[i][j] = 0.0f;
+        load_slice(0);
+        for (int k0 = 0; k0 < KV; k0 += KS) {
+            __syncthreads();   // (the previous slice consumed / the previous chunk's PV done with the union)
+#pragma unroll
+            for (int r = 0; r < QPT; ++r) {
+                const int i = tid + 256 * r, h = i / (KS / 4), k4 = (i % (KS / 4)) * 4;
+                sm.u.qk.Qs[(k4 + 0) * QLD + h] = qpre[r].x;
+                sm.u.qk.Qs[(k4 + 1) * QLD + h] = qpre[r].y;
+                sm.u.qk.Qs[(k4 + 2) * QLD + h] = qpre[r].z;
+                sm.u.qk.Qs[(k4 + 3) * QLD + h] = qpre[r].w;
+            }
+#pragma unroll
+            for (int r = 0; r < LPT; ++r) {
+                const int i = tid + 256 * r, c = i / (KS / 8), k8 = (i % (KS / 8)) * 8;
+                float f[8];
+                if constexpr (Q8) {
+                    lat8_f8(lw[r], ld[r], f);
+                } else {
+                    const __half2* h2 = reinterpret_cast<const __half2*>(&lpre[r]);
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const float2 x = __half22float2(h2[e]);
+                        f[2 * e] = x.x;
+                        f[2 * e + 1] = x.y;
+                    }
+                }
+#pragma unroll
+                for (int e = 0; e < 8; ++e) sm.u.qk.Ls[(k8 + e) * LLD + c] = f[e];
+            }
+            __syncthreads();
+            if (k0 + KS < KV) load_slice(k0 + KS);   // (in flight during the slice's FMAs)
+#pragma unroll 8
+            for (int k = 0; k < KS; ++k) {
+                const float4 a = *reinterpret_cast<const float4*>(&sm.u.qk.Qs[k * QLD + 4 * hq]);
+                const float av[4] = {a.x, a.y, a.z, a.w};
+#pragma unroll
+                for (int g = 0; g < NG; ++g) {
+                    const float4 b = *reinterpret_cast<const float4*>(&sm.u.qk.Ls[k * LLD + 4 * cq + 64 * g]);
+                    const float bv[4] = {b.x, b.y, b.z, b.w};
+#pragma unroll
+                    for (int i = 0; i < 4; ++i)
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) sacc[i][4 * g + j] += av[i] * bv[j];
+                }
+            }
+        }
+        __syncthreads();   // (every warp done with Qs / Ls: S overlays them)
+#pragma unroll
+        for (int g = 0; g < NG; ++g)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int c = 4 * cq + 64 * g + j;
+                const bool ok = sm.cell[c] >= 0;   // (as mla_attn_kernel: an empty slot inside n_sel is masked too)
+                float4 o;
+                o.x = ok ? sacc[0][4 * g + j] * scale : -INFINITY;
+                o.y = ok ? sacc[1][4 * g + j] * scale : -INFINITY;
+                o.z = ok ? sacc[2][4 * g + j] * scale : -INFINITY;
+                o.w = ok ? sacc[3][4 * g + j] * scale : -INFINITY;
+                *reinterpret_cast<float4*>(&sm.u.pv.S[c * SLD + 4 * hq]) = o;
+            }
+        // ---- the first PV slice's latent rows in flight during the softmax
+        const int cmax = min(C, ns - s0);
+        uint4 ppre[PPT];
+        uint2 pw[PPT];
+        uint32_t pd[PPT];
+        const auto load_cells = [&](int c0) {
+#pragma unroll
+            for (int r = 0; r < PPT; ++r) {
+                const int i = tid + 256 * r, c = i >> 6, k8 = (i & 63) * 8;
+                const int cell = s0 + c0 + c < ns ? __ldg(cl + s0 + c0 + c) : -1;
+                if constexpr (Q8) {
+                    const uint8_t* rec = lat8_rec(lat, KV, cell >= 0 ? cell : 0);
+                    pw[r] = cell >= 0 ? __ldg(reinterpret_cast<const uint2*>(rec + k8)) : make_uint2(0u, 0u);
+                    pd[r] = __ldg(reinterpret_cast<const unsigned short*>(rec + KV) + (k8 >> 5));
+                } else {
+                    ppre[r] = cell >= 0 ? __ldg(reinterpret_cast<const uint4*>(lat + (size_t) cell * KV + k8))
+                                        : make_uint4(0u, 0u, 0u, 0u);
+                }
+            }
+        };
+        load_cells(0);
+        __syncthreads();
+        // ---- online softmax: warp w owns heads 8w..8w+7, lane the cells lane + 32 i
+#pragma unroll
+        for (int hh = 0; hh < 8; ++hh) {
+            const int h = 8 * warp + hh;
+            float v[C / 32];
+            float mx = -INFINITY;
+#pragma unroll
+            for (int i = 0; i < C / 32; ++i) {
+                v[i] = sm.u.pv.S[(lane + 32 * i) * SLD + h];
+                mx = fmaxf(mx, v[i]);
+            }
+            const float m_old = sm.m[h];
+            const float m_new = fmaxf(m_old, warp_max(mx));
+            float l = 0.0f;
+#pragma unroll
+            for (int i = 0; i < C / 32; ++i) {
+                const float e = (v[i] == -INFINITY) ? 0.0f : expf(v[i] - m_new);
+                sm.u.pv.S[(lane + 32 * i) * SLD + h] = e;
+                l += e;
+            }
+            l = warp_sum(l);
+            const float sc = (m_old == -INFINITY) ? 0.0f : expf(m_old - m_new);
+            __syncwarp();
+            if (lane == 0) {
+                sm.l[h] = sm.l[h] * sc + l;
+                sm.m[h] = m_new;
+            }
+#pragma unroll
+            for (int j = 0; j < 16; ++j) acc[hh][j] *= sc;   // (the warp's own heads: every lane has the same sc)
+        }
+        // ---- PV in cell slices of CS
+        for (int c0 = 0; c0 < cmax; c0 += CS) {
+            if (c0 > 0) __syncthreads();   // (Lp consumed)
+#pragma unroll
+            for (int r = 0; r < PPT; ++r) {
+                const int i = tid + 256 * r, c = i >> 6, k8 = (i & 63) * 8;
+                float f[8];
+                if constexpr (Q8) {
+                    lat8_f8(pw[r], pd[r], f);
+                } else {
+                    const __half2* h2 = reinterpret_cast<const __half2*>(&ppre[r]);
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const float2 x = __half22float2(h2[e]);
+                        f[2 * e] = x.x;
+                        f[2 * e + 1] = x.y;
+                    }
+                }
+                *reinterpret_cast<float4*>(&sm.u.pv.Lp[c * KV + k8]) = make_float4(f[0], f[1], f[2], f[3]);
+                *reinterpret_cast<float4*>(&sm.u.pv.Lp[c * KV + k8 + 4]) = make_float4(f[4], f[5], f[6], f[7]);
+            }
+            __syncthreads();   // (Lp staged; on the first slice also every warp's softmax written)
+            if (c0 + CS < cmax) load_cells(c0 + CS);
+#pragma unroll 2
+            for (int c = 0; c < CS; ++c) {
+                const float4 p0 = *reinterpret_cast<const float4*>(&sm.u.pv.S[(c0 + c) * SLD + 8 * warp]);
+                const float4 p1 = *reinterpret_cast<const float4*>(&sm.u.pv.S[(c0 + c) * SLD + 8 * warp + 4]);
+                const float pv[8] = {p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float4 lv = *reinterpret_cast<const float4*>(&sm.u.pv.Lp[c * KV + 4 * (lane + 32 * j)]);
+#pragma unroll
+                    for (int hh = 0; hh < 8; ++hh) {
+                        acc[hh][4 * j + 0] += pv[hh] * lv.x;
+                        acc[hh][4 * j + 1] += pv[hh] * lv.y;
+                        acc[hh][4 * j + 2] += pv[hh] * lv.z;
+                        acc[hh][4 * j + 3] += pv[hh] * lv.w;
+                    }
+                }
+            }
+        }
+        // (the next chunk's first barrier guards the union)
+    }
+    __syncwarp();
+#pragma unroll
+    for (int hh = 0; hh < 8; ++hh) {
+        const int h = 8 * warp + hh;
+        const float L = sm.l[h];
+        const float inv = L > 0.0f ? 1.0f / L : 0.0f;
+        float* o = ctx + ((size_t) t * H + h) * KV;
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            *reinterpret_cast<float4*>(o + 4 * (lane + 32 * j)) = make_float4(
+                acc[hh][4 * j] * inv, acc[hh][4 * j + 1] * inv, acc[hh][4 * j + 2] * inv, acc[hh][4 * j + 3] * inv);
+    }
+}
+#endif
+
+#if !defined(MAYA_USE_HIP)
 // The same attention on the tensor cores (sm_70+): block = (token, 16 heads), 8 warps.  The token's cells are walked
 // in chunks of 32: their latent rows go to FP16 in shared memory, the scores S = Q16 . L^T come from the tensor cores
 // (two 16-cell tiles, the K = 512 split in four quarters across the warps and summed), the softmax is the online one
@@ -2815,6 +3111,39 @@ bool mla_decode_v70(const float* q_abs, const uint16_t* lat, const int* cells, i
 #endif
 }
 
+#if !defined(MAYA_USE_HIP)
+// MAYA_GLM_PREFILL_ATTN_CHECK=1 (debug): the chosen kernel's ctx against the 16-head F32 kernel's, one line a call
+static void attn_check_f32(const float* q_abs, const uint16_t* lat, const int* cells, const int* n_sel, int n_sel_max,
+                           int n_head, float scale, int T, const float* ctx, cudaStream_t s, bool lat_q8) {
+    const size_t n = (size_t) T * n_head * 512;
+    float* ref = nullptr;
+    if (cudaMalloc(&ref, n * sizeof(float)) == cudaSuccess) {
+        mla_attn_kernel<<<dim3((unsigned) T, (unsigned) (n_head / MB_HG)), 256, kF32Smem, s>>>(
+            q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ref, lat_q8);
+        std::vector<float> A(n), B(n);
+        cudaStreamSynchronize(s);
+        cudaMemcpy(A.data(), ctx, n * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(B.data(), ref, n * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaFree(ref);
+        double num = 0, den = 0, worst = 0;
+        for (size_t r = 0; r < (size_t) T * n_head; ++r) {
+            double rn = 0, rd = 0;
+            for (int j = 0; j < 512; ++j) {
+                const double d = (double) A[r * 512 + j] - B[r * 512 + j];
+                rn += d * d;
+                rd += (double) B[r * 512 + j] * B[r * 512 + j];
+            }
+            num += rn;
+            den += rd;
+            worst = std::max(worst, std::sqrt(rn / std::max(1e-30, rd)));
+        }
+        std::fprintf(stderr, "glm_batch attention check: %d tokens, rel L2 %.3e, worst head %.3e\n", T,
+                     std::sqrt(num / std::max(1e-30, den)), worst);
+    }
+    cudaGetLastError();
+}
+#endif
+
 void mla_attn(const float* q_abs, const uint16_t* lat, const int* cells, const int* n_sel, int n_sel_max, int n_head,
               int kv_lora, float scale, int T, float* ctx, cudaStream_t s, bool lat_q8) {
     if (T <= 0) return;
@@ -2916,33 +3245,31 @@ void mla_attn(const float* q_abs, const uint16_t* lat, const int* cells, const i
         else
             mla_attn_tc_kernel<<<grid, 256, kTcSmem, s>>>(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8);
         check("mla_attn_tc");
-        if (check_tc) {
-            const size_t n = (size_t) T * n_head * 512;
-            float* ref = nullptr;
-            if (cudaMalloc(&ref, n * sizeof(float)) == cudaSuccess) {
-                mla_attn_kernel<<<grid, 256, kF32Smem, s>>>(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ref, lat_q8);
-                std::vector<float> A(n), B(n);
-                cudaStreamSynchronize(s);
-                cudaMemcpy(A.data(), ctx, n * sizeof(float), cudaMemcpyDeviceToHost);
-                cudaMemcpy(B.data(), ref, n * sizeof(float), cudaMemcpyDeviceToHost);
-                cudaFree(ref);
-                double num = 0, den = 0, worst = 0;
-                for (size_t r = 0; r < (size_t) T * n_head; ++r) {
-                    double rn = 0, rd = 0;
-                    for (int j = 0; j < 512; ++j) {
-                        const double d = (double) A[r * 512 + j] - B[r * 512 + j];
-                        rn += d * d;
-                        rd += (double) B[r * 512 + j] * B[r * 512 + j];
-                    }
-                    num += rn;
-                    den += rd;
-                    worst = std::max(worst, std::sqrt(rn / std::max(1e-30, rd)));
-                }
-                std::fprintf(stderr, "glm_batch attention check: %d tokens, rel L2 %.3e, worst head %.3e\n", T,
-                             std::sqrt(num / std::max(1e-30, den)), worst);
-            }
-            cudaGetLastError();
+        if (check_tc) attn_check_f32(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, T, ctx, s, lat_q8);
+        return;
+    }
+    // GPUs without tensor cores (Pascal; or MAYA_GLM_PREFILL_ATTN=f32): the register-tiled F32 kernel, 64 heads a
+    // block (FP16 or INT8 latents), by default where nvcc gave it its registers (kFaDefault); MAYA_GLM_PREFILL_ATTN_TILED
+    // =0: the 16-head F32 kernel below, =1: the tiled one whatever the build
+    static const bool want_tiled = [] {
+        const char* v = getenv("MAYA_GLM_PREFILL_ATTN_TILED");
+        return v == nullptr ? kFaDefault : std::atoi(v) != 0;
+    }();
+    if (want_tiled && n_head == fa::H) {
+        static bool said[16] = {};
+        if (!said[dev]) {
+            said[dev] = true;
+            std::fprintf(stderr, "glm_batch: CUDA%d prompt attention: the tiled F32 kernel, 64 heads a block "
+                                 "(MAYA_GLM_PREFILL_ATTN_TILED=0: 16)\n", dev);
         }
+        if (lat_q8)
+            mla_attn_f32t_kernel<true><<<(unsigned) T, 256, sizeof(fa::Smem), s>>>(q_abs, lat, cells, n_sel, n_sel_max,
+                                                                                   scale, ctx);
+        else
+            mla_attn_f32t_kernel<false><<<(unsigned) T, 256, sizeof(fa::Smem), s>>>(q_abs, lat, cells, n_sel, n_sel_max,
+                                                                                    scale, ctx);
+        check("mla_attn_f32t");
+        if (check_tc) attn_check_f32(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, T, ctx, s, lat_q8);
         return;
     }
 #endif
