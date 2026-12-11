@@ -252,7 +252,18 @@ q4g_ops_base::q4g_ops_base(const std::vector<int> & devices) : p_(new impl) {
             di.n_cu          = gi.n_sm;
             di.mem_total     = gi.total_mem;
             di.max_alloc     = gi.total_mem;
+#if defined(Q4_GPU_CUDA)
+            {
+                int integ = 0;
+                if (cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, d.rt) == cudaSuccess) {
+                    di.integrated = integ != 0;
+                } else {
+                    di.integrated = gi.integrated;
+                }
+            }
+#else
             di.integrated    = gi.integrated;
+#endif
             di.graphs        = true;
             di.lds_max       = gi.smem_per_block;
             di.cc            = gi.cc;

@@ -213,6 +213,11 @@ struct q4_fwd {
     // copies its expert selection [T][k0] into the device log q4_dev_forward_sel_log() at its planned layer (a copy
     // on the device: the step stays captured and nothing waits). The backend reads the log after the step.
     bool                    sel_log = false;
+    q4::thread_pool *       pool  = nullptr;  // host CPU thread pool for RAM-tier routed experts (or none)
+    // Reusable pinned host staging buffers for CPU RAM-tier routed experts (owned by dev_backend, sized for T_cap).
+    int32_t *               cpu_sel  = nullptr;  // [T_cap * k0]
+    float *                 cpu_cur  = nullptr;  // [T_cap * n_embd]
+    float *                 cpu_lane = nullptr;  // [T_cap * k0 * n_embd]
     // device memory
     uint8_t *       rec = nullptr;        // the step record on the device
     uint8_t *       state = nullptr;      // [n_slots] state blocks of sl->slot_bytes

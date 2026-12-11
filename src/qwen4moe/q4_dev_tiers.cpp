@@ -5,7 +5,11 @@
 
 #include "q4_dev_tiers.h"
 
+#include "cpu/q4_cpu.h"
+#include "q4_threads.h"
+
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <chrono>
@@ -202,6 +206,7 @@ q4_mem_knobs q4_mem_knobs_env() {
     k.mtp_vram         = env_int("MAYA_Q4_GPU_MTP_VRAM", 0, 1, -1);
     k.drop_mmap        = env_int("MAYA_Q4_GPU_DROP_MMAP", 0, 1, -1);
     k.expert_tables    = env_int("MAYA_Q4_GPU_EXPERT_TABLES", 0, 1, 0) == 1;
+    k.cpu_ram_experts  = env_int("MAYA_Q4_CPU_RAM_EXPERTS", 0, 1, -1);
     if (const char * p = std::getenv("MAYA_Q4_EXPERT_PROFILE")) {
         k.profile = p;
     }
@@ -656,8 +661,8 @@ q4_mem_split_multi q4_mem_plan_multi(const q4::model & m, q4w_options wo, const 
 // ---------------------------------------------------------------------------------------------------------------
 
 q4_expert_tiers::q4_expert_tiers(q4_dev_ops & ops, q4w_plan & plan, int32_t T_cap, const std::vector<uint32_t> & hot,
-                                 int n_threads, uint64_t pin_cap)
-    : ops_(ops), plan_(plan), pin_cap_(pin_cap) {
+                                 int n_threads, uint64_t pin_cap, bool cpu_ram_lane) :
+    ops_(ops), plan_(plan), cpu_ram_lane_(cpu_ram_lane), pin_cap_(pin_cap) {
     try {
         build(T_cap, hot, n_threads);
     } catch (...) {
@@ -698,6 +703,7 @@ void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, in
         tb.dtable = t.dtable;
         tb.lane_dtable = t.lane_dtable;
         tb.addr.assign(n_expert_, nullptr);
+        tb.host_addr.assign(n_expert_, nullptr);
         for (size_t x = 0; x < t.expert_ptrs.size() && x < n_expert_; ++x) {
             tb.addr[x] = t.expert_ptrs[x];
         }
@@ -904,9 +910,9 @@ void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, in
             table &        tb = tabs_[ti];
             const uint64_t sb = tb.t->expert_size(e);
             jobs.push_back({at + sub_off, tb.t->expert_host_src(e), sb});
-            if (wsl2_unpin) {
+            if (wsl2_unpin || cpu_ram_lane_) {
                 tb.host_addr[e] = at + sub_off;
-                tb.addr[e]      = nullptr;  // never hand an unpinned host pointer to GPU kernels
+                tb.addr[e]      = nullptr;  // never hand an unpinned/CPU-lane host pointer to GPU kernels
             } else {
                 tb.addr[e] = at + sub_off;
             }
@@ -1932,4 +1938,215 @@ const uint8_t * q4_expert_tiers::expert(const void * t, int64_t e) const {
                     std::to_string(tabs_[it->second].layer) + " has no device address (not prepared)");
     }
     return p;
+}
+
+bool q4_expert_tiers::compute_cpu_ram(int il, const q4w_layer & L, const int32_t * sel, int64_t T, int64_t k0,
+                                      int64_t k_il, const float * cur_h, int64_t E, int64_t nff, float * lane_h,
+                                      q4::thread_pool * pool) const {
+    if (!has_cpu_ram() || L.down_exps.experts == nullptr || T <= 0 || k_il <= 0) {
+        return false;
+    }
+    const auto it_dn = by_table_.find(L.down_exps.experts);
+    if (it_dn == by_table_.end()) {
+        return false;
+    }
+    const table & dn_tab = tabs_[it_dn->second];
+    const bool    merged = L.gate_up_exps.experts != nullptr;
+    const table * gu_tab = nullptr;
+    const table * gt_tab = nullptr;
+    const table * up_tab = nullptr;
+    if (merged) {
+        const auto it = by_table_.find(L.gate_up_exps.experts);
+        if (it == by_table_.end()) {
+            return false;
+        }
+        gu_tab = &tabs_[it->second];
+    } else {
+        const auto itg = by_table_.find(L.gate_exps.experts);
+        const auto itu = by_table_.find(L.up_exps.experts);
+        if (itg == by_table_.end() || itu == by_table_.end()) {
+            return false;
+        }
+        gt_tab = &tabs_[itg->second];
+        up_tab = &tabs_[itu->second];
+    }
+
+    // Group active CPU-lane slots by expert id
+    struct grp {
+        int32_t              e = 0;
+        std::vector<int32_t> slots;  // slot = t * k0 + j
+        std::vector<int32_t> toks;   // t
+        int64_t              s0 = 0; // first packed slot in act_buf
+    };
+    std::vector<int32_t> exp_to_grp(n_expert_, -1);
+    std::vector<grp>     grps;
+    int64_t              total_slots = 0;
+    for (int64_t t = 0; t < T; ++t) {
+        for (int64_t j = 0; j < k_il; ++j) {
+            const int32_t e = sel[t * k0 + j];
+            if (e < 0 || (uint32_t) e >= n_expert_) {
+                continue;
+            }
+            if (dn_tab.addr[(size_t) e] != nullptr || dn_tab.host_addr[(size_t) e] == nullptr) {
+                continue;  // resident in VRAM or not in RAM tier
+            }
+            int32_t gi = exp_to_grp[(size_t) e];
+            if (gi < 0) {
+                gi                     = (int32_t) grps.size();
+                exp_to_grp[(size_t) e] = gi;
+                grps.push_back(grp{e, {}, {}, 0});
+            }
+            grps[(size_t) gi].slots.push_back((int32_t) (t * k0 + j));
+            grps[(size_t) gi].toks.push_back((int32_t) t);
+            ++total_slots;
+        }
+    }
+    if (total_slots == 0) {
+        return false;
+    }
+    int64_t packed = 0;
+    for (grp & g : grps) {
+        g.s0 = packed;
+        packed += (int64_t) g.slots.size();
+    }
+
+    const q4::cpu::lane & ln     = q4::cpu::default_lane();
+    const uint32_t        gt_ty  = merged ? L.gate_up_exps.type : L.gate_exps.type;
+    const uint32_t        up_ty  = merged ? L.gate_up_exps.type : L.up_exps.type;
+    const uint32_t        dn_ty  = L.down_exps.type;
+    const uint64_t        gt_rb  = merged ? L.gate_up_exps.row_bytes : L.gate_exps.row_bytes;
+    const uint64_t        up_rb  = merged ? L.gate_up_exps.row_bytes : L.up_exps.row_bytes;
+    const uint64_t        dn_rb  = L.down_exps.row_bytes;
+
+    const q4::cpu::act_format fmt_gt = q4::cpu::act_format_of(gt_ty);
+    const q4::cpu::act_format fmt_up = q4::cpu::act_format_of(up_ty);
+    const q4::cpu::act_format fmt_dn = q4::cpu::act_format_of(dn_ty);
+
+    q4::cpu::act_rows x_gt, x_up;
+    x_gt.set(ln, fmt_gt, cur_h, E, T, E, pool);
+    const q4::cpu::act_rows * x_up_p = &x_gt;
+    if (fmt_up != fmt_gt) {
+        x_up.set(ln, fmt_up, cur_h, E, T, E, pool);
+        x_up_p = &x_up;
+    }
+
+    auto run_for = [&](int64_t n_tasks, const std::function<void(int64_t, int64_t)> & fn) {
+        if (pool != nullptr && pool->size() > 1 && n_tasks > 1) {
+            pool->parallel_for(n_tasks, fn, 1);
+        } else {
+            fn(0, n_tasks);
+        }
+    };
+
+    const q4::cpu::gemm_fn gemm_gt = gt_ty < q4::cpu::wt::COUNT ? ln.k.type[gt_ty].gemm : nullptr;
+    const q4::cpu::gemm_fn gemm_up = up_ty < q4::cpu::wt::COUNT ? ln.k.type[up_ty].gemm : nullptr;
+    const q4::cpu::gemm_fn gemm_dn = dn_ty < q4::cpu::wt::COUNT ? ln.k.type[dn_ty].gemm : nullptr;
+
+    // Pass 1: Gate + Up + SwiGLU -> act_buf[total_slots * nff]
+    std::vector<float> act_buf((size_t) (total_slots * nff));
+    constexpr int64_t  k_ff_tile  = 16;
+    const int64_t      n_ff_tiles = (nff + k_ff_tile - 1) / k_ff_tile;
+    const int64_t      n_p1       = (int64_t) grps.size() * n_ff_tiles;
+    run_for(n_p1, [&](int64_t b0, int64_t b1) {
+        std::vector<q4::cpu::act_row> sub_gt, sub_up;
+        std::vector<float>            yg, yu;
+        for (int64_t idx = b0; idx < b1; ++idx) {
+            const grp &     g      = grps[(size_t) (idx / n_ff_tiles)];
+            const int64_t   r0     = (idx % n_ff_tiles) * k_ff_tile;
+            const int64_t   nr     = std::min(k_ff_tile, nff - r0);
+            const int64_t   m      = (int64_t) g.slots.size();
+            const uint8_t * g_base = merged ? gu_tab->host_addr[(size_t) g.e] : gt_tab->host_addr[(size_t) g.e];
+            const uint8_t * u_base = merged ? (gu_tab->host_addr[(size_t) g.e] + (uint64_t) nff * gt_rb)
+                                            : up_tab->host_addr[(size_t) g.e];
+            if (m == 1) {
+                const q4::cpu::act_row & ag  = x_gt.row(g.toks[0]);
+                const q4::cpu::act_row & au  = x_up_p->row(g.toks[0]);
+                float *                  dst = act_buf.data() + g.s0 * nff + r0;
+                for (int64_t r = 0; r < nr; ++r) {
+                    const float gv = q4::cpu::vec_dot(ln, gt_ty, g_base + (uint64_t) (r0 + r) * gt_rb, ag, E);
+                    const float uv = q4::cpu::vec_dot(ln, up_ty, u_base + (uint64_t) (r0 + r) * up_rb, au, E);
+                    dst[r]         = (gv / (1.0f + std::exp(-gv))) * uv;
+                }
+            } else {
+                sub_gt.resize((size_t) m);
+                sub_up.resize((size_t) m);
+                for (int64_t k = 0; k < m; ++k) {
+                    sub_gt[(size_t) k] = x_gt.row(g.toks[(size_t) k]);
+                    sub_up[(size_t) k] = x_up_p->row(g.toks[(size_t) k]);
+                }
+                yg.resize((size_t) (m * nr));
+                yu.resize((size_t) (m * nr));
+                if (gemm_gt != nullptr) {
+                    gemm_gt(g_base + (uint64_t) r0 * gt_rb, (size_t) gt_rb, nr, sub_gt.data(), m, E, yg.data(), nr);
+                } else {
+                    for (int64_t r = 0; r < nr; ++r) {
+                        for (int64_t k = 0; k < m; ++k) {
+                            yg[(size_t) (k * nr + r)] =
+                                q4::cpu::vec_dot(ln, gt_ty, g_base + (uint64_t) (r0 + r) * gt_rb, sub_gt[(size_t) k], E);
+                        }
+                    }
+                }
+                if (gemm_up != nullptr) {
+                    gemm_up(u_base + (uint64_t) r0 * up_rb, (size_t) up_rb, nr, sub_up.data(), m, E, yu.data(), nr);
+                } else {
+                    for (int64_t r = 0; r < nr; ++r) {
+                        for (int64_t k = 0; k < m; ++k) {
+                            yu[(size_t) (k * nr + r)] =
+                                q4::cpu::vec_dot(ln, up_ty, u_base + (uint64_t) (r0 + r) * up_rb, sub_up[(size_t) k], E);
+                        }
+                    }
+                }
+                for (int64_t k = 0; k < m; ++k) {
+                    float * dst = act_buf.data() + (g.s0 + k) * nff + r0;
+                    for (int64_t r = 0; r < nr; ++r) {
+                        const float gv = yg[(size_t) (k * nr + r)];
+                        dst[r]         = (gv / (1.0f + std::exp(-gv))) * yu[(size_t) (k * nr + r)];
+                    }
+                }
+            }
+        }
+    });
+
+    // Pass 2: Down -> lane_h[slot * E + r]
+    q4::cpu::act_rows a_dn;
+    a_dn.set(ln, fmt_dn, act_buf.data(), nff, total_slots, nff, pool);
+    constexpr int64_t k_e_tile  = 32;
+    const int64_t     n_e_tiles = (E + k_e_tile - 1) / k_e_tile;
+    const int64_t     n_p2      = (int64_t) grps.size() * n_e_tiles;
+    run_for(n_p2, [&](int64_t b0, int64_t b1) {
+        std::vector<float> yd;
+        for (int64_t idx = b0; idx < b1; ++idx) {
+            const grp &     g      = grps[(size_t) (idx / n_e_tiles)];
+            const int64_t   r0     = (idx % n_e_tiles) * k_e_tile;
+            const int64_t   nr     = std::min(k_e_tile, E - r0);
+            const int64_t   m      = (int64_t) g.slots.size();
+            const uint8_t * d_base = dn_tab.host_addr[(size_t) g.e];
+            if (m == 1) {
+                const q4::cpu::act_row & ad  = a_dn.row(g.s0);
+                float *                  dst = lane_h + (int64_t) g.slots[0] * E + r0;
+                for (int64_t r = 0; r < nr; ++r) {
+                    dst[r] = q4::cpu::vec_dot(ln, dn_ty, d_base + (uint64_t) (r0 + r) * dn_rb, ad, nff);
+                }
+            } else {
+                yd.resize((size_t) (m * nr));
+                if (gemm_dn != nullptr) {
+                    gemm_dn(d_base + (uint64_t) r0 * dn_rb, (size_t) dn_rb, nr, a_dn.rows() + g.s0, m, nff, yd.data(),
+                            nr);
+                } else {
+                    for (int64_t r = 0; r < nr; ++r) {
+                        for (int64_t k = 0; k < m; ++k) {
+                            yd[(size_t) (k * nr + r)] =
+                                q4::cpu::vec_dot(ln, dn_ty, d_base + (uint64_t) (r0 + r) * dn_rb, a_dn.row(g.s0 + k), nff);
+                        }
+                    }
+                }
+                for (int64_t k = 0; k < m; ++k) {
+                    std::memcpy(lane_h + (int64_t) g.slots[(size_t) k] * E + r0, yd.data() + k * nr,
+                                (size_t) nr * sizeof(float));
+                }
+            }
+        }
+    });
+    (void) il;
+    return true;
 }

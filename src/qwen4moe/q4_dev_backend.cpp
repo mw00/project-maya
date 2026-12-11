@@ -715,6 +715,9 @@ class dev_backend final : public q4::backend {
         if (mtp_ && n_dev_ == 1) {
             info_.description += ", MTP block";
         }
+        if (tiers_->has_cpu_ram() && cpu_pool_) {
+            info_.description += ", CPU RAM-expert lane (" + std::to_string(cpu_pool_->size()) + " threads)";
+        }
         for (const std::string & n : notes) {
             info_.description += "; " + n;
         }
@@ -790,6 +793,18 @@ class dev_backend final : public q4::backend {
                 p = nullptr;
             }
         }
+        auto release_pin = [&](void *& p) {
+            if (p != nullptr) {
+                try {
+                    ops_->release(0, p, q4_mem::host_pinned);
+                } catch (...) {
+                }
+                p = nullptr;
+            }
+        };
+        release_pin(reinterpret_cast<void *&>(cpu_sel_));
+        release_pin(reinterpret_cast<void *&>(cpu_cur_));
+        release_pin(reinterpret_cast<void *&>(cpu_lane_));
         for (dev_part & pt : parts_) {
             for (void * p : pt.allocs) {
                 try {
@@ -2942,7 +2957,13 @@ class dev_backend final : public q4::backend {
                              : ""));
         }
         validate_gpu_weights(plan_.dev);
-        tiers_.reset(new q4_expert_tiers(*ops_, plan_, Tc_, hot, opt_.lane_threads));
+        const bool cpu_ram_lane =
+            !m_.file().is_fitq() && ((knobs.cpu_ram_experts == 1) ||
+                              (knobs.cpu_ram_experts < 0 && !dis[0].integrated && dis[0].backend != "emu" && !opt_.repeatable));
+        tiers_.reset(new q4_expert_tiers(*ops_, plan_, Tc_, hot, opt_.lane_threads, UINT64_MAX, cpu_ram_lane));
+        if (tiers_->has_cpu_ram() && !cpu_pool_) {
+            cpu_pool_.reset(new q4::thread_pool(opt_.lane_threads > 0 ? opt_.lane_threads : 0));
+        }
         // Placement by use has work only when an expert is outside VRAM: with every expert in VRAM no pick is logged,
         // nothing is counted and the profile kept beside the store is left as it is.
         if (swap_on_ && tiers_->n_ram() == 0) {
@@ -2967,7 +2988,23 @@ class dev_backend final : public q4::backend {
         profile_at_ = 0;
         // the picks reach the host through the selection log when experts are placed by use: only the drive/unpinned
         // staging ring (or a profile asked for without it) needs them inside the step
-        const bool host_sel = tiers_->needs_prepare() || (!tiers_->profile_out.empty() && !swap_on_);
+        const bool host_sel = tiers_->needs_prepare() || tiers_->has_cpu_ram() || (!tiers_->profile_out.empty() && !swap_on_);
+        if (tiers_->has_cpu_ram() && dis[0].backend != "emu" && n_dev_ == 1) {
+            const int64_t k0_pin = std::max<int64_t>(1, k0);
+            const int64_t E_pin  = (int64_t) hp.n_embd;
+            try {
+                cpu_sel_ = static_cast<int32_t *>(
+                    ops_->alloc(0, (size_t) ((int64_t) Tc_ * k0_pin) * sizeof(int32_t), q4_mem::host_pinned));
+                cpu_cur_ = static_cast<float *>(
+                    ops_->alloc(0, (size_t) ((int64_t) Tc_ * E_pin) * sizeof(float), q4_mem::host_pinned));
+                cpu_lane_ = static_cast<float *>(
+                    ops_->alloc(0, (size_t) ((int64_t) Tc_ * k0_pin * E_pin) * sizeof(float), q4_mem::host_pinned));
+            } catch (...) {
+                if (cpu_sel_ != nullptr) { ops_->release(0, cpu_sel_, q4_mem::host_pinned); cpu_sel_ = nullptr; }
+                if (cpu_cur_ != nullptr) { ops_->release(0, cpu_cur_, q4_mem::host_pinned); cpu_cur_ = nullptr; }
+                if (cpu_lane_ != nullptr) { ops_->release(0, cpu_lane_, q4_mem::host_pinned); cpu_lane_ = nullptr; }
+            }
+        }
 
         // Allocate per-device runtime buffers and populate each part's q4_fwd.
         const uint64_t b_ptab  = sizeof(int32_t) * (uint64_t) n_s_ * (uint64_t) max_pg_;
@@ -3007,6 +3044,10 @@ class dev_backend final : public q4::backend {
             pt.f.prefill   = prefill_;
             pt.f.host_sel  = host_sel;
             pt.f.sel_log   = swap_on_;
+            pt.f.pool      = cpu_pool_.get();
+            pt.f.cpu_sel   = cpu_sel_;
+            pt.f.cpu_cur   = cpu_cur_;
+            pt.f.cpu_lane  = cpu_lane_;
 
             // Raw indexer keys for QSA layers owned by this device.
             uint64_t kraw_at = 0;
@@ -5693,6 +5734,10 @@ class dev_backend final : public q4::backend {
     int32_t *                        win_commit_dev_ = nullptr;
     q4w_plan                         plan_;
     std::unique_ptr<q4_expert_tiers> tiers_;
+    std::shared_ptr<q4::thread_pool> cpu_pool_;
+    int32_t *                        cpu_sel_  = nullptr;
+    float *                          cpu_cur_  = nullptr;
+    float *                          cpu_lane_ = nullptr;
     std::unique_ptr<q4_kv_pages>     pages_;
     std::unique_ptr<q4::thread_pool> step_pool_;
     std::unique_ptr<q4_step_builder> builder_;
