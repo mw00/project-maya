@@ -397,7 +397,7 @@ class dev_backend final : public q4::backend {
         }
         Tc_ = (int32_t) std::min<uint32_t>(opt.n_ubatch, 12288);
         if ((di0.backend == "cuda" || di0.backend == "hip") && opt.n_ubatch == 512) {
-            if (min_avail >= (16ULL << 30)) {
+            if (min_avail >= (6ULL << 30)) {
                 Tc_ = 2048;
             }
         } else if (di0.backend == "sycl" && opt.n_ubatch == 512) {
