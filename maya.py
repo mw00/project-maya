@@ -10044,8 +10044,8 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
         args += ["--threads", "on"]
     # (--tp follows the GPUs chosen now: the config before's is kept only for the same GPUs - #436, two GPUs -> one
     #  kept --tp 2 and the engine failed later - and, on a GGUF, only where the config before made a wider group work,
-    #  MAYA_DS4_TP_GGUF_UNEVEN in its env: a --tp the pack's shapes do not split in is an engine error now, not a
-    #  quiet fall-back to the layer split)
+    #  MAYA_DS4_TP_GGUF_UNEVEN in its env: a --tp the pack's shapes do not split in warns loudly now, then falls
+    #  back - writing the width that actually runs keeps that warning out of the log for a config this setup wrote)
     same_gpus = tp_keepable(old, pc)
     kept = keep_args(old.get("args") or [], args, (("--tp",) if same_gpus and gguf_tp else ()) +
                      ("--prefill-chunk", "--reserve-mib", "--vram-experts", "--cpu-threads", "--threads", "--dspark",

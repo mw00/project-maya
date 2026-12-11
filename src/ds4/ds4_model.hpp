@@ -63,7 +63,8 @@ struct Options {
     bool tp_given = false;            // (--tp on the command line: its width is taken as asked for - the pack's shapes
                                       // not splitting in it is an error, not a silent fall-back to a narrower width or
                                       // the layer split; the engine's own default width still falls back, with a log
-                                      // line, the automatic layout it always was - MAYA_DS4_TP_FALLBACK=1 opts back in)
+                                      // line plus a warning naming the reason, the automatic layout it always was -
+                                      // MAYA_DS4_TP_ERROR=1 makes an asked-for width stop at start instead)
     bool threads = false;             // a host thread per GPU enqueues its layers (the hand-offs host-mapped)
     // prompts in chunks of this many tokens through each layer at once (threads): the GEMMs on the tensor cores, the
     // CPU lane's experts streamed to the GPUs a chunk at a time instead of computed on the host; 0: windows of 16;
