@@ -154,6 +154,7 @@ private:
                    bool exl3 = false);
     bool link_post(std::string& err);            // sends the request the control block holds
     bool link_wait(std::string& err);            // waits for its answer (status 0) or the program's end
+    void close_link_prompt();
     void close_link();
     // the prompt exchange: its host mapping (pf_), as this process's GPU sees it (pf_dev_), its layout and fd
     uint8_t* pf_ = nullptr;

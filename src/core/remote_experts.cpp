@@ -1077,9 +1077,22 @@ bool GlmExpertHelper::open_link(int n_embd, int n_ff, const std::vector<std::pai
             pf_ = (uint8_t*) hlink::xchg_alloc(xb, pf_fd_);
             if (pf_ != nullptr) {
                 pf_bytes_ = xb;
-                pf_cap_ = cap;
-                args.push_back("--xchg");
-                args.push_back(std::to_string(pf_fd_) + ":" + std::to_string(pf_bytes_) + ":" + std::to_string(cap));
+                // Pin on the lead before the helper maps these pages, just like the shared expert tier.
+                void* dp = nullptr;
+                auto rc = cudaHostRegister(pf_, xb, cudaHostRegisterPortable | cudaHostRegisterMapped);
+                pf_registered_ = rc == cudaSuccess;
+                if (pf_registered_) rc = cudaHostGetDevicePointer(&dp, pf_, 0);
+                if (rc == cudaSuccess) {
+                    pf_dev_ = (uint8_t*) dp;
+                    pf_cap_ = cap;
+                    args.push_back("--xchg");
+                    args.push_back(std::to_string(pf_fd_) + ":" + std::to_string(xb) + ":" + std::to_string(cap));
+                } else {
+                    std::fprintf(stderr, "glm helper link: prompt exchange (%d tokens): %s: %s - prompts stream as before\n",
+                                 cap, pf_registered_ ? "get device pointer" : "register", cudaGetErrorString(rc));
+                    (void) cudaGetLastError();
+                    close_link_prompt();
+                }
             }
         }
     }
@@ -1127,22 +1140,10 @@ bool GlmExpertHelper::open_link(int n_embd, int n_ff, const std::vector<std::pai
         integrated_ = false;
         if (pf_ != nullptr) std::fprintf(stderr, "glm helper link: a discrete helper GPU - its experts go to its VRAM, prompts "
                                                  "stream as before\n");
-        pf_cap_ = 0;
-    }
-    // the exchange as this GPU reads it (out is added into the FFN in place; x and the plan are copied down into it)
-    if (pf_ != nullptr && pf_cap_ > 0) {
-        void* dp = nullptr;
-        if (cudaHostRegister(pf_, pf_bytes_, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess &&
-            cudaHostGetDevicePointer(&dp, pf_, 0) == cudaSuccess) {
-            pf_registered_ = true;
-            pf_dev_ = (uint8_t*) dp;
-            std::fprintf(stderr, "glm helper link: prompt exchange %.2f GB (chunks up to %d tokens): the helper computes "
-                                 "its own experts' prompt rows\n", pf_bytes_ / 1073741824.0, pf_cap_);
-        } else {
-            (void) cudaGetLastError();
-            pf_cap_ = 0;
-            std::fprintf(stderr, "glm helper link: the prompt exchange did not register - prompts stream as before\n");
-        }
+        close_link_prompt();
+    } else if (pf_cap_ > 0) {
+        std::fprintf(stderr, "glm helper link: prompt exchange %.2f GB (chunks up to %d tokens): the helper computes "
+                             "its own experts' prompt rows\n", pf_bytes_ / 1073741824.0, pf_cap_);
     }
     return true;
 #else
@@ -1197,6 +1198,19 @@ bool GlmExpertHelper::link_wait(std::string& err) {
 #endif
 }
 
+void GlmExpertHelper::close_link_prompt() {
+#ifdef __linux__
+    if (pf_registered_) cudaHostUnregister(pf_);
+    if (pf_ != nullptr) munmap(pf_, pf_bytes_);
+    if (pf_fd_ >= 0) ::close(pf_fd_);
+#endif
+    pf_ = pf_dev_ = nullptr;
+    pf_bytes_ = 0;
+    pf_cap_ = 0;
+    pf_fd_ = -1;
+    pf_registered_ = false;
+}
+
 void GlmExpertHelper::close_link() {
 #ifdef __linux__
     if (ctl_ != nullptr && child_ >= 0) {
@@ -1219,15 +1233,8 @@ void GlmExpertHelper::close_link() {
     }
     if (ctl_ != nullptr) munmap(ctl_, sizeof(hlink::Ctl));
     if (ctl_fd_ >= 0) ::close(ctl_fd_);
-    if (pf_registered_) cudaHostUnregister(pf_);
-    if (pf_ != nullptr) munmap(pf_, pf_bytes_);
-    if (pf_fd_ >= 0) ::close(pf_fd_);
 #endif
-    pf_ = pf_dev_ = nullptr;
-    pf_bytes_ = 0;
-    pf_cap_ = 0;
-    pf_fd_ = -1;
-    pf_registered_ = false;
+    close_link_prompt();
     ctl_ = nullptr;
     ctl_fd_ = -1;
     child_ = -1;
