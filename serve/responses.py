@@ -371,8 +371,11 @@ def new_response(model, req, response_id=None, status="in_progress"):
 
 def response_usage(data, prompt_tokens):
     pt, ot = data.get("prompt_tokens", prompt_tokens), data["completion_tokens"]
+    reused = min(data.get("reused") or 0, pt)
     return {"input_tokens": pt, "output_tokens": ot, "total_tokens": pt + ot,
-            "input_tokens_details": {"cached_tokens": data.get("reused") or 0, "cache_write_tokens": 0},
+            # the kept conversation state held `reused` of them; the other `pt - reused` this request read fresh and
+            # wrote into it (#1618, OpenAI's cache_write_tokens)
+            "input_tokens_details": {"cached_tokens": reused, "cache_write_tokens": pt - reused},
             "output_tokens_details": {"reasoning_tokens": data.get("reasoning_tokens", 0)}}
 
 

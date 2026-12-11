@@ -282,7 +282,7 @@ def timings(rec: dict, predicted_n: int) -> dict:
 def openai_usage(rec: dict, completion: int) -> dict:
     n = len(rec["ids"])
     return {"prompt_tokens": n, "completion_tokens": completion, "total_tokens": n + completion,
-            "prompt_tokens_details": {"cached_tokens": rec["reused"]}}
+            "prompt_tokens_details": {"cached_tokens": rec["reused"], "cache_write_tokens": n - rec["reused"]}}
 
 
 def openai_reply(rec: dict, message: dict, finish: str, completion: int | None = None, logprobs=None) -> dict:
@@ -367,7 +367,7 @@ def response_object(status: str, output: list, usage, tools=(), effort=None) -> 
 def responses_usage(rec: dict, reasoning: int) -> dict:
     n, g = len(rec["ids"]), done_of(rec)["generated"]
     return {"input_tokens": n, "output_tokens": g, "total_tokens": n + g,
-            "input_tokens_details": {"cached_tokens": rec["reused"], "cache_write_tokens": 0},
+            "input_tokens_details": {"cached_tokens": rec["reused"], "cache_write_tokens": n - rec["reused"]},
             "output_tokens_details": {"reasoning_tokens": reasoning}}
 
 

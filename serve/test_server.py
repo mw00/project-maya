@@ -2658,6 +2658,8 @@ class UsageAndStatus(unittest.TestCase):
         b = self.chat("/v1/chat/completions")
         u, t = b["usage"], b["timings"]
         self.assertEqual(u["prompt_tokens_details"]["cached_tokens"], ClockedEngine.REUSED)
+        # the fresh part is reported as written into the kept state (#1618)
+        self.assertEqual(u["prompt_tokens_details"]["cache_write_tokens"], u["prompt_tokens"] - ClockedEngine.REUSED)
         self.assertEqual(t["cache_n"], ClockedEngine.REUSED)
         self.assertEqual(t["prompt_n"] + t["cache_n"], u["prompt_tokens"])
         self.assertEqual(t["predicted_n"], u["completion_tokens"])
@@ -2667,6 +2669,8 @@ class UsageAndStatus(unittest.TestCase):
     def test_openai_stream(self):
         last = self.chat("/v1/chat/completions", stream=True)[-1]
         self.assertEqual(last["usage"]["prompt_tokens_details"]["cached_tokens"], ClockedEngine.REUSED)
+        self.assertEqual(last["usage"]["prompt_tokens_details"]["cache_write_tokens"],
+                         last["usage"]["prompt_tokens"] - ClockedEngine.REUSED)
         self.assertEqual(last["timings"]["cache_n"], ClockedEngine.REUSED)
 
     def test_anthropic(self):

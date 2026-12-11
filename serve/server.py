@@ -7416,10 +7416,13 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             finish = "tool_calls" if calls and x["finish"] == "stop" else {"cancel": "stop"}.get(x["finish"], x["finish"])
             last = chunk({}, finish)
             pt = x.get("prompt_tokens", len(ids))     # after MCP rounds: the last round's prompt
+            reused = min(x.get("reused") or 0, pt)
             last["usage"] = {"prompt_tokens": pt, "completion_tokens": x["completion_tokens"],
                              "total_tokens": pt + x["completion_tokens"],
-                             # the part of the prompt the conversation cache already held (OpenAI's field)
-                             "prompt_tokens_details": {"cached_tokens": x.get("reused") or 0}}
+                             # the part of the prompt the conversation cache already held (OpenAI's cached_tokens),
+                             # and the fresh part this request read and the kept state now holds (#1618)
+                             "prompt_tokens_details": {"cached_tokens": reused,
+                                                       "cache_write_tokens": pt - reused}}
             if x.get("timings"):
                 last["timings"] = x["timings"]          # llama.cpp's field: the speed its clients show
             yield last
