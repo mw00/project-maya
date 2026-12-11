@@ -110,8 +110,12 @@ def view(report: list[dict], cards: list[dict] | None, engine_pid, vision_pid=No
             other = sum(held) if None not in held else max(0, used - own - (enc or 0))
             rest = max(0, used - engine - (enc or 0) - other)
         else:                                            # (it can't: what the parts did not explain at the start -
-            rest = max(0, start - engine - (vision if lent else 0))   # other programs then among it)
-            other = max(0, used - engine - rest - (vision - inside))
+            if start < engine:                           # an APU whose start total was the small carve-out, not GTT
+                rest = max(0, used - engine - (vision - inside))
+                other = 0
+            else:
+                rest = max(0, start - engine - (vision if lent else 0))   # other programs then among it)
+                other = max(0, used - engine - rest - (vision - inside))
         parts.update(vision=vision, rest=rest, other=other)
         over = sum(parts.values()) - total               # (never wider than the card: what NVML rounds, trimmed)
         for key in ("other", "rest"):

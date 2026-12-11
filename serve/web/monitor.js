@@ -372,7 +372,34 @@ const GPU_PARTS = [
 const GPU_PLAIN_FROM = 5;
 const gpuKey = (g) => String(g.index != null ? g.index : `d${g.dev}`);
 const gpuLabel = (g) => `GPU ${g.index ?? g.dev}`;
-const gpuName = (g) => (g.name || "").replace(/^NVIDIA /, "").replace(/^GeForce /, "").replace(/^AMD /, "").replace(/^Radeon /, "");
+export const gpuName = (g) => {
+  const raw = g.name || "";
+  const short = raw.replace(/^NVIDIA /, "").replace(/^GeForce /, "").replace(/^AMD /, "").replace(/^Radeon (?=[A-Za-z])/, "");
+  return short || raw;
+};
+export function gpuRestLabel(m) {
+  const be = String(((m || {}).hardware_static || {}).gpu_backend || ((m || {}).engine || {}).backend || "").toLowerCase();
+  if (be === "hip" || be === "amd") return "HIP and the rest";
+  if (be === "intel" || be === "sycl") return "SYCL and the rest";
+  if (be === "cuda" || be === "nvidia") return "CUDA and the rest";
+  const name = String(((m || {}).hardware_static || {}).gpu_name || "");
+  if (/\b(AMD|Radeon)\b/i.test(name)) return "HIP and the rest";
+  if (/\bIntel\b/i.test(name)) return "SYCL and the rest";
+  return "CUDA and the rest";
+}
+export function gpuLinkLabel(r) {
+  if (!r) return null;
+  if (r.integrated) return "Built-in";
+  const gen = r.pcie_gen_max || r.pcie_gen;
+  if (!gen) return null;
+  const width = r.pcie_width ? ` x${r.pcie_width}` : "";
+  const mb = r.pcie_rx_mb == null ? "" : ` · ${rate(r.pcie_rx_mb)}`;
+  if (r.pcie_tb) {
+    const tb = r.pcie_tb_gen ? `Thunderbolt ${r.pcie_tb_gen}` : "Thunderbolt";
+    return `${tb} · Gen${gen}${width}${mb}`;
+  }
+  return `PCIe Gen${gen}${width}${mb}`;
+}
 const gpuGb = (b) => `${gb(b, b < GIB ? 2 : 1)} GB`;
 const gpuList = (gs) => gs.length === 1 ? gpuLabel(gs[0])
   : `GPUs ${gs.slice(0, -1).map((g) => g.index ?? g.dev).join(", ")} and ${gs[gs.length - 1].index ?? gs[gs.length - 1].dev}`;
@@ -386,22 +413,27 @@ function gpuLayers(g, eng) {
 }
 // the KV cache streams from RAM only beyond its VRAM window (DeepSeek's engine: a window as long as the context)
 const kvWindow = (eng, ctx) => (+eng.kv_resident > 0 && +eng.kv_resident < ctx ? +eng.kv_resident : 0);
-function gpuSegs(g, eng) {
+function gpuSegs(g, eng, restLabel = "CUDA and the rest") {
   const p = g.parts || {}, draft = eng.dflash ? "DFlash2" : +eng.mtp ? "MTP" : dsparkEngine(eng) ? "DSpark" : "";
   return GPU_PARTS.filter((d) => (p[d.key] || 0) > 0 || d.key === "pool" || d.key === "kv")
-    .map((d) => ({key: d.key, bytes: p[d.key] || 0, label: d.key === "drafter" && draft ? `Drafter (${draft})` : d.label}))
+    .map((d) => ({key: d.key, bytes: p[d.key] || 0,
+                  label: d.key === "drafter" && draft ? `Drafter (${draft})` : d.key === "rest" ? restLabel : d.label}))
     .concat([{key: "free", label: "Free", bytes: g.free || 0}]);
 }
-// a GPU's NVML readings under its bar: load, power, temperature (warm from 80 °C, hot from 87) and PCIe link
+// a GPU's readings under its bar: load, power, temperature (warm from 80 °C, hot from 87) and link (PCIe, TB or built-in)
 function GpuStats({r}) {
   if (!r) return null;
   const gen = r.pcie_gen_max || r.pcie_gen, mb = r.pcie_rx_mb;
+  const width = r.pcie_width ? ` x${r.pcie_width}` : "";
   const heat = r.temp >= 87 ? "is-hot" : r.temp >= 80 ? "is-warm" : "";
+  const link = r.integrated ? html`<span><b>Built-in</b></span>`
+    : gen && r.pcie_tb ? html`<span><b>${r.pcie_tb_gen ? `Thunderbolt ${r.pcie_tb_gen}` : "Thunderbolt"}</b> · Gen${gen}${width}${mb == null ? "" : ` · ${rate(mb)}`}</span>`
+    : gen ? html`<span>PCIe <b>Gen${gen}</b>${width}${mb == null ? "" : ` · ${rate(mb)}`}</span>` : null;
   return html`<span class="gpustat num">
     ${r.util != null ? html`<span><b>${fmt(r.util)}%</b> load</span>` : null}
     ${r.power != null ? html`<span><b>${fmt(r.power)}</b>${r.power_limit ? ` / ${fmt(r.power_limit)}` : ""} W</span>` : null}
     ${r.temp != null ? html`<span class=${heat}><b>${fmt(r.temp)}</b> °C</span>` : null}
-    ${gen ? html`<span>PCIe <b>Gen${gen}</b>${r.pcie_width ? ` x${r.pcie_width}` : ""}${mb == null ? "" : ` · ${rate(mb)}`}</span>` : null}</span>`;
+    ${link}</span>`;
 }
 function gpuDetail(g, segs, m) {
   const eng = m.engine || {}, live = m.live || {}, last = (m.requests || [])[0];
@@ -459,9 +491,10 @@ function GpuMap({m}) {
   }
   if (!map || !map.length) return null;
   const eng = m.engine || {}, live = m.live || {}, one = map.length === 1, fold = !one && !plain;
+  const restLabel = gpuRestLabel(m);
   const byIndex = Object.fromEntries(reads.map((r) => [String(r.index), r]));
   const rows = map.map((g) => ({g, key: gpuKey(g), read: one ? null : byIndex[String(g.index)],
-                                segs: plain ? [{key: "used", label: "In use", bytes: g.parts.used}, {key: "free", label: "Free", bytes: g.free}] : gpuSegs(g, eng)}));
+                                segs: plain ? [{key: "used", label: "In use", bytes: g.parts.used}, {key: "free", label: "Free", bytes: g.free}] : gpuSegs(g, eng, restLabel)}));
   const isOpen = (r) => !plain && (one || r.key === open);
   const sum = (f) => map.reduce((a, g) => a + (f(g) || 0), 0);
   const total = sum((g) => g.total), used = sum((g) => g.total - (g.free || 0));
@@ -556,20 +589,26 @@ function Hardware({m, gpuEach}) {
   const multi = gpus.length > 1, each = multi && !gpuEach;
   const per = (f) => gpus.map((g) => `GPU ${g.index} ${f(g)}`.replace(/ /g, " ")).join(" · ");
   const gen = hw.gpu_pcie_gen_max || hw.gpu_pcie_gen;
-  const link = (g) => `Gen${g.pcie_gen_max || g.pcie_gen || "?"}${g.pcie_width ? ` x${g.pcie_width}` : ""}`;
+  const link = (g) => g.integrated ? "Built-in"
+    : g.pcie_tb ? `${g.pcie_tb_gen ? `TB${g.pcie_tb_gen}` : "TB"} Gen${g.pcie_gen_max || g.pcie_gen || "?"}${g.pcie_width ? ` x${g.pcie_width}` : ""}`
+    : `Gen${g.pcie_gen_max || g.pcie_gen || "?"}${g.pcie_width ? ` x${g.pcie_width}` : ""}`;
   const sameLink = gpus.every((g) => link(g) === link(gpus[0]));
+  const tbLabel = hw.gpu_pcie_tb ? (hw.gpu_pcie_tb_gen ? `Thunderbolt ${hw.gpu_pcie_tb_gen}` : "Thunderbolt") : "";
   const big = hw.disk_read_mb != null && hw.disk_read_mb >= 1000;
+  const limN = gpus.filter((g) => g.power_limit != null).length;
   const v = {
     gpu: [hw.gpu_util == null ? null : fmt(hw.gpu_util), "%", each ? per((g) => (g.util == null ? "–" : `${fmt(g.util)}%`)) : multi ? `mean of ${gpus.length} cards` : st.gpu_name || ""],
     vram: [hw.gpu_mem_used == null ? null : gb(hw.gpu_mem_used), hw.gpu_mem_total ? `/ ${gb(hw.gpu_mem_total, 0)} GB` : "GB",
-           each ? per((g) => (g.mem_used == null ? "–" : `${gb(g.mem_used)} GB`)) : (multi ? `${gpus.length} cards · ` : "") + (eng.expert_slots ? `${fmt(eng.expert_slots)} experts cached` : "")],
+           each ? per((g) => (g.mem_used == null ? "–" : `${gb(g.mem_used)} GB`)) : [multi ? `${gpus.length} cards` : "", eng.expert_slots ? `${fmt(eng.expert_slots)} experts cached` : ""].filter(Boolean).join(" · ")],
     temp: [hw.gpu_temp == null ? null : fmt(hw.gpu_temp), "°C", each ? per((g) => (g.temp == null ? "–" : `${fmt(g.temp)}°`)) : multi ? `hottest of ${gpus.length} cards` : ""],
     power: [hw.gpu_power == null ? null : fmt(hw.gpu_power), "W",
             each ? per((g) => (g.power == null ? "–" : `${fmt(g.power)}${g.power_limit ? `/${fmt(g.power_limit)}` : ""} W`))
-                 : hw.gpu_power_limit ? `of ${fmt(hw.gpu_power_limit)} W limit${multi ? ` (all ${gpus.length} cards)` : ""}` : ""],
-    pcie: [gen ? `Gen${gen}` : null, hw.gpu_pcie_width ? `x${hw.gpu_pcie_width}` : "",
-           each ? per((g) => `${sameLink ? "" : `${link(g)} `}${rate(g.pcie_rx_mb)}`)
-                : hw.gpu_pcie_rx_mb == null ? "" : `to GPU ${rate(hw.gpu_pcie_rx_mb)}` + (hw.gpu_pcie_gen && gen && hw.gpu_pcie_gen < gen ? ` · idle Gen${hw.gpu_pcie_gen}` : "")],
+                 : hw.gpu_power_limit ? `of ${fmt(hw.gpu_power_limit)} W limit${multi ? (limN === gpus.length ? ` (all ${gpus.length} cards)` : ` (${limN} of ${gpus.length} cards)`) : ""}` : ""],
+    pcie: !gen && hw.gpu_integrated
+      ? ["Built-in", "", "shared memory"]
+      : [gen ? `Gen${gen}` : null, hw.gpu_pcie_width ? `x${hw.gpu_pcie_width}` : "",
+         each ? per((g) => `${sameLink ? "" : `${link(g)} `}${g.pcie_rx_mb == null ? "" : rate(g.pcie_rx_mb)}`.trim())
+              : [tbLabel, hw.gpu_pcie_rx_mb == null ? "" : `to GPU ${rate(hw.gpu_pcie_rx_mb)}` + (hw.gpu_pcie_gen && gen && hw.gpu_pcie_gen < gen ? ` · idle Gen${hw.gpu_pcie_gen}` : "")].filter(Boolean).join(" · ")],
     cpu: [hw.cpu == null ? null : fmt(hw.cpu), "%", st.threads ? `${st.cores ? `${st.cores} cores · ` : ""}${st.threads} threads` : ""],
     cputemp: [hw.cpu_temp == null ? null : fmt(hw.cpu_temp), "°C", hw.cpu_temp == null ? "no CPU sensor" : "the hottest sensor"],
     ram: [hw.ram_used == null ? null : gb(hw.ram_used), hw.ram_total ? `/ ${gb(hw.ram_total, 0)} GB` : "GB", eng.ram_gb ? `${fmt(+eng.ram_gb, 1)} GB pinned for experts` : ""],
@@ -577,9 +616,13 @@ function Hardware({m, gpuEach}) {
       : [big ? fmt(hw.disk_read_mb / 1024, 2) : fmt(hw.disk_read_mb, hw.disk_read_mb < 10 ? 1 : 0), big ? "GB/s" : "MB/s",
          hw.disk_write_mb == null ? "" : `write ${fmt(hw.disk_write_mb, 1)} MB/s`],
   };
+  const nonNvidia = gpuRestLabel(m) !== "CUDA and the rest";
+  const tipOf = (x) => (x.key === "gpu" && nonNvidia
+    ? "The GPU's busy counter: the share of time any GPU kernel is running. While Maya answers it may read 100% while waiting for experts from RAM or the CPU. Power shows how hard it really works."
+    : x.tip);
   const max = {vram: hw.gpu_mem_total, temp: 90, power: hw.gpu_power_limit, ram: hw.ram_total};
   return html`<h2 class="mon__h2">Hardware</h2>
-    <div class="hw">${METRICS.map((x) => html`<div class="card hw__card" title=${x.tip}>
+    <div class="hw">${METRICS.map((x) => html`<div class="card hw__card" title=${tipOf(x)}>
       <span class="stat__label">${x.label}</span><${Num} v=${v[x.key][0]} unit=${v[x.key][1]}/>
       <span class=${`hw__sub${each && ["gpu", "vram", "temp", "power", "pcie"].includes(x.key) ? " is-each" : ""}`}>${v[x.key][2]}</span>
       <${Spark} values=${h[x.series]} max=${x.max || max[x.key]} tone=${x.tone || ""}/></div>`)}</div>`;
