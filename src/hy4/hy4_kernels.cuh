@@ -341,6 +341,35 @@ void set_flag(unsigned* flag, unsigned v, cudaStream_t s);
 /// dst = a (na words) | b (nb) | c (nc), 4-byte words; split3 the other way
 void pack3(const void* a, size_t na, const void* b, size_t nb, const void* c, size_t nc, void* dst, cudaStream_t s);
 void split3(const void* src, void* a, size_t na, void* b, size_t nb, void* c, size_t nc, cudaStream_t s);
+/// Heterogeneous Lead + Expert-Helper mailbox (single-block coherent zero-copy for token windows):
+/// publish_req: Lead writes (lat[T*lat_dim], ids[T*nu], rw[T*nu]) to mapped host `dst` and sets *flag = v.
+/// wait_pull_req: Helper waits for *flag >= v and pulls (lat, ids, rw) with fresh loads.
+/// publish_1blk: Helper writes n floats to mapped host `dst` and sets *flag = v (single block, no counter atomic).
+/// wait_pull_add: Lead waits for *flag >= v, pulls n floats from mapped host `src` with fresh loads, and adds into `dst_add`.
+void publish_req(const float* lat, const int* ids, const float* rw, int T, int lat_dim, int nu, float* dst,
+                 unsigned* flag, unsigned v, cudaStream_t s);
+void wait_pull_req(const unsigned* flag, unsigned v, const float* src, float* lat, int* ids, float* rw, int T,
+                   int lat_dim, int nu, cudaStream_t s);
+void publish_1blk(const float* src, float* dst, size_t n, unsigned* flag, unsigned v, cudaStream_t s);
+void wait_pull_add(const unsigned* flag, unsigned v, const float* src, float* dst_add, size_t n, cudaStream_t s);
+#if defined(MAYA_USE_HIP)
+/// Native RDNA3/4 WMMA FP16 and FP32 GEMMs (src/hy4/hy4_rdna.inc): eliminates missing-arch rocBLAS/hipBLASLt overlay.
+bool hip_blas_ok();
+bool rdna_wmma_gpu();
+bool rdna_gemm_f16_tn(const uint16_t* W, int ldW, int N, int K, const uint16_t* X, int ldX, int T, float* Y, int ldY,
+                      float alpha, float beta, cudaStream_t s, int batch = 1, long long strideW = 0,
+                      long long strideX = 0, long long strideY = 0);
+bool rdna_gemm_f16_nn(const uint16_t* A, int ldA, int N, int K, const uint16_t* X, int ldX, int T, float* Y, int ldY,
+                      float alpha, float beta, cudaStream_t s);
+bool rdna_gemm_f32_tn(const float* W, int ldW, int N, int K, const float* X, int ldX, int T, float* Y, int ldY,
+                      float alpha, float beta, cudaStream_t s, int batch = 1, long long strideW = 0,
+                      long long strideX = 0, long long strideY = 0);
+bool rdna_gemm_f32_nn(const float* A, int ldA, int N, int K, const float* X, int ldX, int T, float* Y, int ldY,
+                      float alpha, float beta, cudaStream_t s, int batch = 1, long long strideA = 0,
+                      long long strideX = 0, long long strideY = 0);
+bool rdna_gemm_bf16_tn(const uint16_t* W, int ldW, int N, int K, const uint16_t* X, int ldX, int T, float* Y, int ldY,
+                       float alpha, float beta, cudaStream_t s);
+#endif
 /// A prompt chunk's sums in F16 (tensor parallel): each row of E values to F16 times 2^-s (s >= 0, the smallest that
 /// brings its largest under 2^15: no overflow), the factor 2^s in sc[row]; unpack16 back (h * sc)
 void pack16_rows(const float* x, int rows, int E, uint16_t* h, float* sc, cudaStream_t s);

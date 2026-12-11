@@ -1,6 +1,11 @@
 // src/hy4/hy4_kernels.cu - maya-hy4's own kernels (hy4_kernels.cuh).  Correctness first: plain F32 arithmetic on the
 // CUDA cores, the latent cache in F16 as the reference keeps it; the reference is AngelSlim's hy4-flash graph
 // (src/models/hy-v4-flash.cpp of their hy4-flash patch).
+#include <string>
+#if defined(MAYA_USE_HIP) && !defined(_WIN32)
+#include <dirent.h>
+#include <sys/stat.h>
+#endif
 #include "hy4_kernels.cuh"
 #include "maya/kernels/fresh_load.hpp"
 #include "maya/kernels/lane_xor.hpp"   // warp sums in registers on RDNA
@@ -4400,5 +4405,122 @@ std::string first_fault() {
     return g_fault;
 }
 void set_mix_out(float* p) { g_mix_out = p; }
+
+namespace {
+
+__global__ void __launch_bounds__(256)
+publish_req_kernel(const float4* __restrict__ lat4, size_t n_lat4,
+                   const float4* __restrict__ ids4, size_t n_ids4,
+                   const float4* __restrict__ rw4, size_t n_rw4,
+                   float4* __restrict__ dst4, unsigned* flag, unsigned v) {
+    const size_t tot = n_lat4 + n_ids4 + n_rw4;
+    for (size_t i = threadIdx.x; i < tot; i += blockDim.x) {
+        const float4 val = i < n_lat4 ? lat4[i] : (i < n_lat4 + n_ids4 ? ids4[i - n_lat4] : rw4[i - n_lat4 - n_ids4]);
+        dst4[i] = val;
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        *(volatile unsigned*) flag = v;
+        __threadfence_system();
+    }
+}
+
+__global__ void __launch_bounds__(256)
+wait_pull_req_kernel(const unsigned* flag, unsigned v, const float4* __restrict__ src4,
+                     float4* __restrict__ lat4, size_t n_lat4,
+                     float4* __restrict__ ids4, size_t n_ids4,
+                     float4* __restrict__ rw4, size_t n_rw4) {
+    wait_for(flag, v);
+    const size_t tot = n_lat4 + n_ids4 + n_rw4;
+    for (size_t i = threadIdx.x; i < tot; i += blockDim.x) {
+        const float4 val = maya::kernels::ld_fresh_v(src4 + i);
+        if (i < n_lat4) lat4[i] = val;
+        else if (i < n_lat4 + n_ids4) ids4[i - n_lat4] = val;
+        else rw4[i - n_lat4 - n_ids4] = val;
+    }
+}
+
+__global__ void __launch_bounds__(256)
+publish_1blk_kernel(const float4* __restrict__ src4, float4* __restrict__ dst4, size_t n4, unsigned* flag, unsigned v) {
+    for (size_t i = threadIdx.x; i < n4; i += blockDim.x) dst4[i] = src4[i];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        *(volatile unsigned*) flag = v;
+        __threadfence_system();
+    }
+}
+
+__global__ void __launch_bounds__(256)
+wait_pull_add_kernel(const unsigned* flag, unsigned v, const float4* __restrict__ src4, float4* __restrict__ dst4,
+                     size_t n4) {
+    wait_for(flag, v);
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (size_t) gridDim.x * blockDim.x) {
+        const float4 a = maya::kernels::ld_fresh_v(src4 + i);
+        float4 b = dst4[i];
+        b.x += a.x;
+        b.y += a.y;
+        b.z += a.z;
+        b.w += a.w;
+        dst4[i] = b;
+    }
+}
+
+}  // namespace
+
+void publish_req(const float* lat, const int* ids, const float* rw, int T, int lat_dim, int nu, float* dst,
+                 unsigned* flag, unsigned v, cudaStream_t s) {
+    const size_t nl = (size_t) T * (size_t) lat_dim, ni = (size_t) T * (size_t) nu;
+    if ((nl & 3) || (ni & 3)) {
+        std::fprintf(stderr, "maya-hy4 publish_req: unaligned sizes (%zu, %zu)\n", nl, ni);
+        g_err.fetch_add(1);
+        return;
+    }
+    publish_req_kernel<<<1, 256, 0, s>>>((const float4*) lat, nl / 4, (const float4*) ids, ni / 4,
+                                         (const float4*) rw, ni / 4, (float4*) dst, flag, v);
+    check("publish_req");
+    submit(s);
+}
+
+void wait_pull_req(const unsigned* flag, unsigned v, const float* src, float* lat, int* ids, float* rw, int T,
+                   int lat_dim, int nu, cudaStream_t s) {
+    const size_t nl = (size_t) T * (size_t) lat_dim, ni = (size_t) T * (size_t) nu;
+    if ((nl & 3) || (ni & 3)) {
+        std::fprintf(stderr, "maya-hy4 wait_pull_req: unaligned sizes (%zu, %zu)\n", nl, ni);
+        g_err.fetch_add(1);
+        return;
+    }
+    wait_pull_req_kernel<<<1, 256, 0, s>>>(flag, v, (const float4*) src, (float4*) lat, nl / 4, (float4*) ids, ni / 4,
+                                           (float4*) rw, ni / 4);
+    check("wait_pull_req");
+}
+
+void publish_1blk(const float* src, float* dst, size_t n, unsigned* flag, unsigned v, cudaStream_t s) {
+    if (n & 3) {
+        std::fprintf(stderr, "maya-hy4 publish_1blk: unaligned size %zu\n", n);
+        g_err.fetch_add(1);
+        return;
+    }
+    publish_1blk_kernel<<<1, 256, 0, s>>>((const float4*) src, (float4*) dst, n / 4, flag, v);
+    check("publish_1blk");
+    submit(s);
+}
+
+void wait_pull_add(const unsigned* flag, unsigned v, const float* src, float* dst_add, size_t n, cudaStream_t s) {
+    if (n & 3) {
+        std::fprintf(stderr, "maya-hy4 wait_pull_add: unaligned size %zu\n", n);
+        g_err.fetch_add(1);
+        return;
+    }
+    const size_t n4 = n / 4;
+    const int blocks = (int) std::max<size_t>(1, std::min<size_t>(pull_blocks(), (n4 + 255) / 256));
+    wait_pull_add_kernel<<<blocks, 256, 0, s>>>(flag, v, (const float4*) src, (float4*) dst_add, n4);
+    check("wait_pull_add");
+}
+
+#if defined(MAYA_USE_HIP)
+#include "hy4_rdna.inc"
+#endif
 
 }  // namespace hy4::k
