@@ -29,7 +29,7 @@ Q4_HD size_t q4k_i8g128_f32x_p4_lds() {
 template <int NT>
 Q4_DEV void q4k_i8g128_f32x_p4_gemm(const q4_item & it, unsigned char * lds, const q4a_mm & a) {
     static_assert(NT == 256, "q4k_i8g128_f32x_p4_gemm: requires NT == 256");
-#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610 && __CUDA_ARCH__ < 700
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 520 && __CUDA_ARCH__ < 700
     const int32_t   N      = a.w.n_out;
     const int32_t   K      = a.w.n_in;
     const int32_t   T      = a.T;

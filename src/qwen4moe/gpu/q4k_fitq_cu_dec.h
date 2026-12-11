@@ -85,7 +85,7 @@ inline int32_t q4k_fitq_cu_plan_ks(int32_t N, int32_t n_slots, int32_t K, const 
     return q4k_fitq_plan_ks_core(active, n_kt, 8, 16, 2, q4k_fitq_cu_slab_lds(8), caps);
 }
 
-#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 520
 
 // Fast branchless 4-step row decoder using warp shuffle for c0 = w[(rr - 1) & 15] on Q3 codes (4, 5, 6).
 // All 32 lanes of the warp must execute together: lanes 0..15 (kh=0) share one tile, lanes 16..31 (kh=1) share another.
@@ -258,10 +258,10 @@ static __device__ __forceinline__ void q4k_fitq_cu_slab_kloop(
             const int32_t w3 = (int32_t) (qv.w ^ 0x80808080u);
             Q4_UNROLL for (int t = 0; t < TC; ++t) {
                 const int4 xv = *reinterpret_cast<const int4 *>(xp[t] + kt * 4);
-                acc[t]        = __dp4a(w0, xv.x, acc[t]);
-                acc[t]        = __dp4a(w1, xv.y, acc[t]);
-                acc[t]        = __dp4a(w2, xv.z, acc[t]);
-                acc[t]        = __dp4a(w3, xv.w, acc[t]);
+                acc[t]        = q4_dp4a(w0, xv.x, acc[t]);
+                acc[t]        = q4_dp4a(w1, xv.y, acc[t]);
+                acc[t]        = q4_dp4a(w2, xv.z, acc[t]);
+                acc[t]        = q4_dp4a(w3, xv.w, acc[t]);
             }
         }
     } else {
@@ -284,10 +284,10 @@ static __device__ __forceinline__ void q4k_fitq_cu_slab_kloop(
                 const int32_t w3 = (int32_t) (q3 ^ 0x80808080u);
                 Q4_UNROLL for (int t = 0; t < TC; ++t) {
                     const int4 xv = *reinterpret_cast<const int4 *>(xp[t] + kt * 4);
-                    acc[t]        = __dp4a(w0, xv.x, acc[t]);
-                    acc[t]        = __dp4a(w1, xv.y, acc[t]);
-                    acc[t]        = __dp4a(w2, xv.z, acc[t]);
-                    acc[t]        = __dp4a(w3, xv.w, acc[t]);
+                    acc[t]        = q4_dp4a(w0, xv.x, acc[t]);
+                    acc[t]        = q4_dp4a(w1, xv.y, acc[t]);
+                    acc[t]        = q4_dp4a(w2, xv.z, acc[t]);
+                    acc[t]        = q4_dp4a(w3, xv.w, acc[t]);
                 }
             }
         }
@@ -436,7 +436,7 @@ Q4_DEV void q4k_fitq_cu_slab128(const q4_item & it, unsigned char * lds, const q
     static_assert(NT == 256, "q4k_fitq_cu_slab128: requires NT == 256");
     static_assert(ROT_K == 0 || (TC == 1 && ROT_K == 512),
                   "q4k_fitq_cu_slab128: fused ROT_K requires TC == 1 and ROT_K == 512");
-#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 520
     const int32_t slab = it.bx();
     const int32_t ks_i = it.by();
     const int32_t z_i  = it.bz();
@@ -552,23 +552,23 @@ Q4_DEV void q4k_fitq_cu_slab128(const q4_item & it, unsigned char * lds, const q
                         const uint4   qb = *reinterpret_cast<const uint4 *>(wp + k + 128);
                         const int4    xa = *reinterpret_cast<const int4 *>(x0p + (k >> 2));
                         const int4    xb = *reinterpret_cast<const int4 *>(x0p + ((k + 128) >> 2));
-                        pacc[0] = __dp4a((int32_t) (qa.x ^ 0x80808080u), xa.x, pacc[0]);
-                        pacc[0] = __dp4a((int32_t) (qa.y ^ 0x80808080u), xa.y, pacc[0]);
-                        pacc[0] = __dp4a((int32_t) (qa.z ^ 0x80808080u), xa.z, pacc[0]);
-                        pacc[0] = __dp4a((int32_t) (qa.w ^ 0x80808080u), xa.w, pacc[0]);
-                        pacc[0] = __dp4a((int32_t) (qb.x ^ 0x80808080u), xb.x, pacc[0]);
-                        pacc[0] = __dp4a((int32_t) (qb.y ^ 0x80808080u), xb.y, pacc[0]);
-                        pacc[0] = __dp4a((int32_t) (qb.z ^ 0x80808080u), xb.z, pacc[0]);
-                        pacc[0] = __dp4a((int32_t) (qb.w ^ 0x80808080u), xb.w, pacc[0]);
+                        pacc[0] = q4_dp4a((int32_t) (qa.x ^ 0x80808080u), xa.x, pacc[0]);
+                        pacc[0] = q4_dp4a((int32_t) (qa.y ^ 0x80808080u), xa.y, pacc[0]);
+                        pacc[0] = q4_dp4a((int32_t) (qa.z ^ 0x80808080u), xa.z, pacc[0]);
+                        pacc[0] = q4_dp4a((int32_t) (qa.w ^ 0x80808080u), xa.w, pacc[0]);
+                        pacc[0] = q4_dp4a((int32_t) (qb.x ^ 0x80808080u), xb.x, pacc[0]);
+                        pacc[0] = q4_dp4a((int32_t) (qb.y ^ 0x80808080u), xb.y, pacc[0]);
+                        pacc[0] = q4_dp4a((int32_t) (qb.z ^ 0x80808080u), xb.z, pacc[0]);
+                        pacc[0] = q4_dp4a((int32_t) (qb.w ^ 0x80808080u), xb.w, pacc[0]);
                     }
                 } else {
                     for (int32_t k = sub * 16; k < K; k += 128) {
                         const uint4   qv = *reinterpret_cast<const uint4 *>(wp + k);
                         const int4    xv = *reinterpret_cast<const int4 *>(xq_ptr + (int64_t) x_row_eff * k4 + (k >> 2));
-                        pacc[0]          = __dp4a((int32_t) (qv.x ^ 0x80808080u), xv.x, pacc[0]);
-                        pacc[0]          = __dp4a((int32_t) (qv.y ^ 0x80808080u), xv.y, pacc[0]);
-                        pacc[0]          = __dp4a((int32_t) (qv.z ^ 0x80808080u), xv.z, pacc[0]);
-                        pacc[0]          = __dp4a((int32_t) (qv.w ^ 0x80808080u), xv.w, pacc[0]);
+                        pacc[0]          = q4_dp4a((int32_t) (qv.x ^ 0x80808080u), xv.x, pacc[0]);
+                        pacc[0]          = q4_dp4a((int32_t) (qv.y ^ 0x80808080u), xv.y, pacc[0]);
+                        pacc[0]          = q4_dp4a((int32_t) (qv.z ^ 0x80808080u), xv.z, pacc[0]);
+                        pacc[0]          = q4_dp4a((int32_t) (qv.w ^ 0x80808080u), xv.w, pacc[0]);
                     }
                 }
             } else
@@ -583,10 +583,10 @@ Q4_DEV void q4k_fitq_cu_slab128(const q4_item & it, unsigned char * lds, const q
                 Q4_UNROLL for (int t = 0; t < TC; ++t) {
                     if (t < tn) {
                         const int4 xv = *reinterpret_cast<const int4 *>(xq_ptr + (int64_t) (x_row_eff + t) * k4 + (k >> 2));
-                        pacc[t]       = __dp4a(w0, xv.x, pacc[t]);
-                        pacc[t]       = __dp4a(w1, xv.y, pacc[t]);
-                        pacc[t]       = __dp4a(w2, xv.z, pacc[t]);
-                        pacc[t]       = __dp4a(w3, xv.w, pacc[t]);
+                        pacc[t]       = q4_dp4a(w0, xv.x, pacc[t]);
+                        pacc[t]       = q4_dp4a(w1, xv.y, pacc[t]);
+                        pacc[t]       = q4_dp4a(w2, xv.z, pacc[t]);
+                        pacc[t]       = q4_dp4a(w3, xv.w, pacc[t]);
                     }
                 }
             }
@@ -663,10 +663,10 @@ Q4_DEV void q4k_fitq_cu_slab128(const q4_item & it, unsigned char * lds, const q
                 const int32_t k4o = k >> 2;
                 Q4_UNROLL for (int t = 0; t < TC; ++t) {
                     const int4 xv = *reinterpret_cast<const int4 *>(xp[t] + k4o);
-                    pacc[t]       = __dp4a(w0, xv.x, pacc[t]);
-                    pacc[t]       = __dp4a(w1, xv.y, pacc[t]);
-                    pacc[t]       = __dp4a(w2, xv.z, pacc[t]);
-                    pacc[t]       = __dp4a(w3, xv.w, pacc[t]);
+                    pacc[t]       = q4_dp4a(w0, xv.x, pacc[t]);
+                    pacc[t]       = q4_dp4a(w1, xv.y, pacc[t]);
+                    pacc[t]       = q4_dp4a(w2, xv.z, pacc[t]);
+                    pacc[t]       = q4_dp4a(w3, xv.w, pacc[t]);
                 }
             }
             Q4_UNROLL for (int t = 0; t < TC; ++t) {
@@ -861,7 +861,7 @@ Q4_HD size_t q4k_fitq_cu_moe_grp_lds(int32_t tc) {
     return q4k_fitq_align16((size_t) tc * 128u * sizeof(int32_t)) + 16u + 96u;
 }
 
-#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 520
 
 template <int TC, int CODE>
 static __device__ __forceinline__ void q4k_fitq_cu_moe_grp_kloop(
@@ -880,10 +880,10 @@ static __device__ __forceinline__ void q4k_fitq_cu_moe_grp_kloop(
             Q4_UNROLL for (int t = 0; t < TC; ++t) {
                 if (t < tn) {
                     const int4 xv = *reinterpret_cast<const int4 *>(xq_k + s_xoff[t]);
-                    acc[t]        = __dp4a(w0, xv.x, acc[t]);
-                    acc[t]        = __dp4a(w1, xv.y, acc[t]);
-                    acc[t]        = __dp4a(w2, xv.z, acc[t]);
-                    acc[t]        = __dp4a(w3, xv.w, acc[t]);
+                    acc[t]        = q4_dp4a(w0, xv.x, acc[t]);
+                    acc[t]        = q4_dp4a(w1, xv.y, acc[t]);
+                    acc[t]        = q4_dp4a(w2, xv.z, acc[t]);
+                    acc[t]        = q4_dp4a(w3, xv.w, acc[t]);
                 }
             }
         }
@@ -909,10 +909,10 @@ static __device__ __forceinline__ void q4k_fitq_cu_moe_grp_kloop(
                 Q4_UNROLL for (int t = 0; t < TC; ++t) {
                     if (t < tn) {
                         const int4 xv = *reinterpret_cast<const int4 *>(xq_k + s_xoff[t]);
-                        acc[t]        = __dp4a(w0, xv.x, acc[t]);
-                        acc[t]        = __dp4a(w1, xv.y, acc[t]);
-                        acc[t]        = __dp4a(w2, xv.z, acc[t]);
-                        acc[t]        = __dp4a(w3, xv.w, acc[t]);
+                        acc[t]        = q4_dp4a(w0, xv.x, acc[t]);
+                        acc[t]        = q4_dp4a(w1, xv.y, acc[t]);
+                        acc[t]        = q4_dp4a(w2, xv.z, acc[t]);
+                        acc[t]        = q4_dp4a(w3, xv.w, acc[t]);
                     }
                 }
             }
@@ -928,7 +928,7 @@ static __device__ __forceinline__ void q4k_fitq_cu_moe_grp_kloop(
 template <int NT, int TC>
 Q4_DEV void q4k_fitq_cu_moe_grp_slab128(const q4_item & it, unsigned char * lds, const q4a_fitq_cu_dec & a) {
     static_assert(NT == 256, "q4k_fitq_cu_moe_grp_slab128: requires NT == 256");
-#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 520
     const int32_t slab = it.bx();
     const int32_t ks_i = it.by();
     const int32_t z_i  = it.bz();
@@ -1141,14 +1141,14 @@ struct q4a_fitq_cu_bp4 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
 
 static __device__ __forceinline__ int32_t q4k_cu_bp4_dp32(uint4 pv, int4 x0, int4 x1, int32_t acc) {
-    acc = __dp4a((int32_t) (pv.x & 0x0f0f0f0fu), x0.x, acc);
-    acc = __dp4a((int32_t) ((pv.x >> 4) & 0x0f0f0f0fu), x0.y, acc);
-    acc = __dp4a((int32_t) (pv.y & 0x0f0f0f0fu), x0.z, acc);
-    acc = __dp4a((int32_t) ((pv.y >> 4) & 0x0f0f0f0fu), x0.w, acc);
-    acc = __dp4a((int32_t) (pv.z & 0x0f0f0f0fu), x1.x, acc);
-    acc = __dp4a((int32_t) ((pv.z >> 4) & 0x0f0f0f0fu), x1.y, acc);
-    acc = __dp4a((int32_t) (pv.w & 0x0f0f0f0fu), x1.z, acc);
-    acc = __dp4a((int32_t) ((pv.w >> 4) & 0x0f0f0f0fu), x1.w, acc);
+    acc = q4_dp4a((int32_t) (pv.x & 0x0f0f0f0fu), x0.x, acc);
+    acc = q4_dp4a((int32_t) ((pv.x >> 4) & 0x0f0f0f0fu), x0.y, acc);
+    acc = q4_dp4a((int32_t) (pv.y & 0x0f0f0f0fu), x0.z, acc);
+    acc = q4_dp4a((int32_t) ((pv.y >> 4) & 0x0f0f0f0fu), x0.w, acc);
+    acc = q4_dp4a((int32_t) (pv.z & 0x0f0f0f0fu), x1.x, acc);
+    acc = q4_dp4a((int32_t) ((pv.z >> 4) & 0x0f0f0f0fu), x1.y, acc);
+    acc = q4_dp4a((int32_t) (pv.w & 0x0f0f0f0fu), x1.z, acc);
+    acc = q4_dp4a((int32_t) ((pv.w >> 4) & 0x0f0f0f0fu), x1.w, acc);
     return acc;
 }
 
@@ -1225,14 +1225,14 @@ Q4_DEV void q4k_fitq_cu_bp4_full(const q4_item & it, const q4a_fitq_cu_bp4 & a) 
                 const int4 x0 = *reinterpret_cast<const int4 *>(xq_base + (int64_t) ti * k4_n + k4);
                 int32_t    sh = acc_hi[ti];
                 int32_t    sl = acc_lo[ti];
-                sh            = __dp4a((int32_t) (hv.x & 0x0f0f0f0fu), x0.x, sh);
-                sh            = __dp4a((int32_t) ((hv.x >> 4) & 0x0f0f0f0fu), x0.y, sh);
-                sh            = __dp4a((int32_t) (hv.y & 0x0f0f0f0fu), x0.z, sh);
-                sh            = __dp4a((int32_t) ((hv.y >> 4) & 0x0f0f0f0fu), x0.w, sh);
-                sl            = __dp4a((int32_t) (lv.x & 0x0f0f0f0fu), x0.x, sl);
-                sl            = __dp4a((int32_t) ((lv.x >> 4) & 0x0f0f0f0fu), x0.y, sl);
-                sl            = __dp4a((int32_t) (lv.y & 0x0f0f0f0fu), x0.z, sl);
-                sl            = __dp4a((int32_t) ((lv.y >> 4) & 0x0f0f0f0fu), x0.w, sl);
+                sh            = q4_dp4a((int32_t) (hv.x & 0x0f0f0f0fu), x0.x, sh);
+                sh            = q4_dp4a((int32_t) ((hv.x >> 4) & 0x0f0f0f0fu), x0.y, sh);
+                sh            = q4_dp4a((int32_t) (hv.y & 0x0f0f0f0fu), x0.z, sh);
+                sh            = q4_dp4a((int32_t) ((hv.y >> 4) & 0x0f0f0f0fu), x0.w, sh);
+                sl            = q4_dp4a((int32_t) (lv.x & 0x0f0f0f0fu), x0.x, sl);
+                sl            = q4_dp4a((int32_t) ((lv.x >> 4) & 0x0f0f0f0fu), x0.y, sl);
+                sl            = q4_dp4a((int32_t) (lv.y & 0x0f0f0f0fu), x0.z, sl);
+                sl            = q4_dp4a((int32_t) ((lv.y >> 4) & 0x0f0f0f0fu), x0.w, sl);
                 acc_hi[ti]    = sh;
                 acc_lo[ti]    = sl;
             }
@@ -1309,10 +1309,10 @@ Q4_DEV void q4k_fitq_cu_bp4_hi4(const q4_item & it, const q4a_fitq_cu_bp4 & a) {
             if (ti < tc_n) {
                 const int4 x0 = *reinterpret_cast<const int4 *>(xq_base + (int64_t) ti * k4_n + k4);
                 int32_t    sh = acc_hi[ti];
-                sh            = __dp4a((int32_t) (hv.x & 0x0f0f0f0fu), x0.x, sh);
-                sh            = __dp4a((int32_t) ((hv.x >> 4) & 0x0f0f0f0fu), x0.y, sh);
-                sh            = __dp4a((int32_t) (hv.y & 0x0f0f0f0fu), x0.z, sh);
-                sh            = __dp4a((int32_t) ((hv.y >> 4) & 0x0f0f0f0fu), x0.w, sh);
+                sh            = q4_dp4a((int32_t) (hv.x & 0x0f0f0f0fu), x0.x, sh);
+                sh            = q4_dp4a((int32_t) ((hv.x >> 4) & 0x0f0f0f0fu), x0.y, sh);
+                sh            = q4_dp4a((int32_t) (hv.y & 0x0f0f0f0fu), x0.z, sh);
+                sh            = q4_dp4a((int32_t) ((hv.y >> 4) & 0x0f0f0f0fu), x0.w, sh);
                 acc_hi[ti]    = sh;
             }
         }
@@ -1351,7 +1351,7 @@ Q4_DEV void q4k_fitq_cu_bp4_prep(const q4_item & it, unsigned char * lds, const 
     int32_t               sq     = 0;
     for (int32_t k4 = tid; k4 < k4_n; k4 += 256) {
         const int32_t v = xq_row[k4];
-        sq              = __dp4a(v, v, sq);
+        sq              = q4_dp4a(v, v, sq);
     }
     sq = q4k_cu_bp4_warp_sum(it, sq);
     int32_t * const s_sq = reinterpret_cast<int32_t *>(lds);
@@ -1461,10 +1461,10 @@ Q4_DEV void q4k_fitq_cu_bp4_stage1(const q4_item & it, unsigned char * lds, cons
                 if (ti < tc_n) {
                     const int4 x0 = *reinterpret_cast<const int4 *>(xq_base + (int64_t) ti * k4_n + k4);
                     int32_t    sh = acc[ti];
-                    sh            = __dp4a((int32_t) (hv.x & 0x0f0f0f0fu), x0.x, sh);
-                    sh            = __dp4a((int32_t) ((hv.x >> 4) & 0x0f0f0f0fu), x0.y, sh);
-                    sh            = __dp4a((int32_t) (hv.y & 0x0f0f0f0fu), x0.z, sh);
-                    sh            = __dp4a((int32_t) ((hv.y >> 4) & 0x0f0f0f0fu), x0.w, sh);
+                    sh            = q4_dp4a((int32_t) (hv.x & 0x0f0f0f0fu), x0.x, sh);
+                    sh            = q4_dp4a((int32_t) ((hv.x >> 4) & 0x0f0f0f0fu), x0.y, sh);
+                    sh            = q4_dp4a((int32_t) (hv.y & 0x0f0f0f0fu), x0.z, sh);
+                    sh            = q4_dp4a((int32_t) ((hv.y >> 4) & 0x0f0f0f0fu), x0.w, sh);
                     acc[ti]       = sh;
                 }
             }
@@ -1543,10 +1543,10 @@ Q4_DEV void q4k_fitq_cu_bp4_seed(const q4_item & it, unsigned char * lds, const 
     if ((K & 16) != 0 && tid == 0) {
         const uint2 pv = *reinterpret_cast<const uint2 *>(lo_row + (uint64_t) u4_n * 16ull);
         const int4  x0 = *reinterpret_cast<const int4 *>(xq_row + (u4_n << 3));
-        dlo            = __dp4a((int32_t) (pv.x & 0x0f0f0f0fu), x0.x, dlo);
-        dlo            = __dp4a((int32_t) ((pv.x >> 4) & 0x0f0f0f0fu), x0.y, dlo);
-        dlo            = __dp4a((int32_t) (pv.y & 0x0f0f0f0fu), x0.z, dlo);
-        dlo            = __dp4a((int32_t) ((pv.y >> 4) & 0x0f0f0f0fu), x0.w, dlo);
+        dlo            = q4_dp4a((int32_t) (pv.x & 0x0f0f0f0fu), x0.x, dlo);
+        dlo            = q4_dp4a((int32_t) ((pv.x >> 4) & 0x0f0f0f0fu), x0.y, dlo);
+        dlo            = q4_dp4a((int32_t) (pv.y & 0x0f0f0f0fu), x0.z, dlo);
+        dlo            = q4_dp4a((int32_t) ((pv.y >> 4) & 0x0f0f0f0fu), x0.w, dlo);
     }
     dlo = q4k_cu_bp4_warp_sum(it, dlo);
     int32_t * const s_dlo = reinterpret_cast<int32_t *>(lds);
@@ -1642,10 +1642,10 @@ Q4_DEV void q4k_fitq_cu_bp4_stage2(const q4_item & it, const q4a_fitq_cu_bp4 & a
             if ((K & 16) != 0 && lane == 0) {
                 const uint2 pv = *reinterpret_cast<const uint2 *>(lo_row + (uint64_t) u4_n * 16ull);
                 const int4  x0 = *reinterpret_cast<const int4 *>(xq_row + (u4_n << 3));
-                dlo            = __dp4a((int32_t) (pv.x & 0x0f0f0f0fu), x0.x, dlo);
-                dlo            = __dp4a((int32_t) ((pv.x >> 4) & 0x0f0f0f0fu), x0.y, dlo);
-                dlo            = __dp4a((int32_t) (pv.y & 0x0f0f0f0fu), x0.z, dlo);
-                dlo            = __dp4a((int32_t) ((pv.y >> 4) & 0x0f0f0f0fu), x0.w, dlo);
+                dlo            = q4_dp4a((int32_t) (pv.x & 0x0f0f0f0fu), x0.x, dlo);
+                dlo            = q4_dp4a((int32_t) ((pv.x >> 4) & 0x0f0f0f0fu), x0.y, dlo);
+                dlo            = q4_dp4a((int32_t) (pv.y & 0x0f0f0f0fu), x0.z, dlo);
+                dlo            = q4_dp4a((int32_t) ((pv.y >> 4) & 0x0f0f0f0fu), x0.w, dlo);
             }
             dlo = q4k_cu_bp4_warp_sum(it, dlo);
             if (lane == 0) {
