@@ -1131,13 +1131,13 @@ rq_fast_gu_q_t1_kernel(const uint8_t* const* __restrict__ blob, int G, size_t eb
         }
         const float vg0 = rq_wsum(acc[0][0][0]), vu0 = rq_wsum(acc[1][0][0]);
         const float vg1 = rq_wsum(acc[0][1][0]), vu1 = rq_wsum(acc[1][1][0]);
-        if (lane == 0) {
+        if (lane < 2) {
+            const float vg = lane == 0 ? vg0 : vg1;
+            const float vu = lane == 0 ? vu0 : vu1;
             const float sgl = sg ? sg[grp] : 1.0f;
             const float sul = su ? su[grp] : 1.0f;
-            const float g0 = vg0 * sgl, u0 = vu0 * sul;
-            const float g1 = vg1 * sgl, u1 = vu1 * sul;
-            sm_h[warp * 2 + 0] = f2h(gcap * tanhf(g0 / gcap) * (1.0f / (1.0f + expf(-g0))) * ucap * tanhf(u0 / ucap));
-            sm_h[warp * 2 + 1] = f2h(gcap * tanhf(g1 / gcap) * (1.0f / (1.0f + expf(-g1))) * ucap * tanhf(u1 / ucap));
+            const float g = vg * sgl, u = vu * sul;
+            sm_h[warp * 2 + lane] = f2h(gcap * tanhf(g / gcap) * (1.0f / (1.0f + expf(-g))) * ucap * tanhf(u / ucap));
         }
         __syncthreads();
         if (tid == 0) Qh[(size_t) grp * fsub + sb_f] = rq_pack_f16_32(sm_h);
@@ -1519,13 +1519,14 @@ rq_fast_halo_layer_i32_t1_kernel(const RqQx32* __restrict__ slot_qx, const int* 
             }
             const float vg0 = rq_wsum(acc[0][0][0]), vu0 = rq_wsum(acc[1][0][0]);
             const float vg1 = rq_wsum(acc[0][1][0]), vu1 = rq_wsum(acc[1][1][0]);
-            if (lane == 0) {
+            if (lane < 2) {
+                const float vg = lane == 0 ? vg0 : vg1;
+                const float vu = lane == 0 ? vu0 : vu1;
                 const float sgl = sh_sg[ai];
                 const float sul = sh_su[ai];
-                const float g0 = vg0 * sgl, u0 = vu0 * sul;
-                const float g1 = vg1 * sgl, u1 = vu1 * sul;
-                sm_h[warp * 2 + 0] = f2h(gcap * tanhf(g0 / gcap) * (1.0f / (1.0f + expf(-g0))) * ucap * tanhf(u0 / ucap));
-                sm_h[warp * 2 + 1] = f2h(gcap * tanhf(g1 / gcap) * (1.0f / (1.0f + expf(-g1))) * ucap * tanhf(u1 / ucap));
+                const float g = vg * sgl, u = vu * sul;
+                sm_h[warp * 2 + lane] =
+                    f2h(gcap * tanhf(g / gcap) * (1.0f / (1.0f + expf(-g))) * ucap * tanhf(u / ucap));
             }
             __syncthreads();
             if (tid == 0) Qh_dev[(size_t) ai * fsub + sb_f] = rq_pack_f16_32(sm_h);
