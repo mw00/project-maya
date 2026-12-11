@@ -460,6 +460,13 @@ class dev_backend final : public q4::backend {
             const std::string v(e);
             top_on_ = !(v == "0" || v == "off");
         }
+        // those lists straight from the bit-plane head, which then reads the lo plane only for candidate rows
+        // (MAYA_Q4_GPU_BP_TOP=0 or off: from the logits rows; stats: also a line on the candidates every 256 steps)
+        if (const char * e = std::getenv("MAYA_Q4_GPU_BP_TOP")) {
+            const std::string v(e);
+            bp4_top_on_    = !(v == "0" || v == "off");
+            bp4_top_stats_ = v == "stats";
+        }
         if (win_cap_ < 2) {
             win_cap_ = 0;
         }
@@ -1297,10 +1304,14 @@ class dev_backend final : public q4::backend {
                     si.pos  = in.pos + 4 * done;
                 }
                 const bool step_bp4_am = want_argmax && bp4_ctrl_ != nullptr && n_out > 0 && n_out <= 16;
+                // the top-k lists from the bit-plane head (the same rows as top_rows below takes)
+                const bool step_bp4_top = want_top && bp4_top_ && n_out > 0 && n_out <= top_cap_ &&
+                                          (all ? (done == 0 && n_out == in.n) : n_out == 1);
                 si.n_out  = n_out;
                 si.slot   = seq;
                 si.flags  = (opt_.repeatable ? q4_step_repeatable : 0) | (opt.verify_window ? q4_step_window : 0) |
-                            (step_bp4_am ? q4_step_argmax : 0);
+                            (step_bp4_am ? q4_step_argmax : 0) | (step_bp4_top ? q4_step_top : 0);
+                parts_[(size_t) head_dev_].f.head_top_k = step_bp4_top ? opt.top_k : 0;
                 wait_rec_events();
                 uint8_t *  rec       = host_rec(0);
                 const bool defer_ple = builder_->layout().dims.ple && T >= 32 && ple_dev_ == 0 && parts_[0].has_ple &&
@@ -1368,7 +1379,8 @@ class dev_backend final : public q4::backend {
                     !(parts_[0].f.ablate && q4::ablate_capture_on()) &&
                     (attn_layers_.size() + mtp_layers_.size()) <= 16;
                 run_step(st, stage_argmax, step_win_commit);
-                parts_[0].f.before_ple = nullptr;
+                parts_[0].f.before_ple                  = nullptr;
+                parts_[(size_t) head_dev_].f.head_top_k = 0;
                 if (n_out > 0) {
                     if (want_argmax) {
                         int32_t * dst = all ? (argmax_rows.data() + done)
@@ -1399,8 +1411,8 @@ class dev_backend final : public q4::backend {
                     } else {
                         if (want_top && (all ? (done == 0 && n_out == in.n) : n_out == 1) && n_out <= top_cap_) {
                             const dev_part & hp = parts_[(size_t) head_dev_];
-                            if (ops_->top_rows(hp.L, hp.f.logits, (int32_t) n_out, (int32_t) V, opt.top_k,
-                                               top_scratch_, top_out_dev_)) {
+                            if (step_bp4_top || ops_->top_rows(hp.L, hp.f.logits, (int32_t) n_out, (int32_t) V,
+                                                               opt.top_k, top_scratch_, top_out_dev_)) {
                                 top_host_.resize((size_t) n_out * (Q4A_ROW_K + 1));
                                 ops_->copy(hp.L, top_host_.data(), top_out_dev_, top_host_.size() * sizeof(q4a_top));
                                 top_live = true;
@@ -1411,6 +1423,9 @@ class dev_backend final : public q4::backend {
                                 }
                                 if (n_dev_ > 1 && parts_[0].di.backend == "hip" && tap_ids_.empty() && !swap_on_) {
                                     hip_head_synced = true;
+                                }
+                                if (step_bp4_top && bp4_top_stats_) {
+                                    bp4_top_note(hp, (int32_t) n_out);
                                 }
                             } else {
                                 top_ok_ = false;
@@ -3222,6 +3237,14 @@ class dev_backend final : public q4::backend {
                     bp4_ctrl_ = static_cast<uint8_t *>(take(pt, 512, "the bit-plane head control"));
                     ops_->fill(pt.L, bp4_ctrl_, 0, 512);
                     fb_->set_bp4_head(d, plan_.bp4_head_dptr, plan_.bp4_head_n_out, plan_.bp4_head_max_lo_n2, bp4_ctrl_);
+                    // (info_ is filled after the placement: the vocabulary comes from the model here)
+                    const int64_t hv = (int64_t) m_.hp().n_vocab;
+                    if (bp4_top_on_ && top_scratch_ != nullptr && top_out_dev_ != nullptr &&
+                        (int64_t) plan_.bp4_head_n_out == hv && hv <= 8ll * Q4A_ROW_NB * 512) {
+                        bp4_cand_ = take(pt, (uint64_t) top_cap_ * (uint64_t) bp4_top_cap * sizeof(q4a_top),
+                                         "the bit-plane head's top-k candidates");
+                        bp4_top_  = fb_->set_bp4_top(d, top_scratch_, bp4_cand_, bp4_top_cap, top_out_dev_);
+                    }
                 }
                 if (n_dev_ == 1 && !opt_.repeatable && win_cap_ >= 2 && pt.di.backend == "hip" &&
                     pt.di.arch.compare(0, 7, "gfx1100") == 0) {
@@ -3651,6 +3674,8 @@ class dev_backend final : public q4::backend {
         argmax_scratch_   = nullptr;
         argmax_out_dev_   = nullptr;
         bp4_ctrl_         = nullptr;
+        bp4_cand_         = nullptr;
+        bp4_top_          = false;
         win_commit_dev_   = nullptr;
         total_slot_bytes_ = 0;
     }
@@ -4742,6 +4767,33 @@ class dev_backend final : public q4::backend {
 
     // ---- execution -----------------------------------------------------------------------------------------------
 
+    // MAYA_Q4_GPU_BP_TOP=stats: the bit-plane head's candidates a row (its control's out_argmax counts them), a line
+    // every 256 top-k steps. A row past bp4_top_cap read its whole logits row instead.
+    void bp4_top_note(const dev_part & hp, int32_t n_out) {
+        int32_t cnt[16] = {};
+        const int32_t n = std::min<int32_t>(n_out, 16);
+        ops_->copy(hp.L, cnt, bp4_ctrl_, (size_t) n * sizeof(int32_t));
+        ++bp4_st_steps_;
+        for (int32_t r = 0; r < n; ++r) {
+            ++bp4_st_rows_;
+            if (cnt[r] > bp4_top_cap) {
+                ++bp4_st_whole_;
+            } else {
+                bp4_st_cand_ += (uint64_t) cnt[r];
+                bp4_st_max_ = std::max(bp4_st_max_, cnt[r]);
+            }
+        }
+        if (bp4_st_steps_ % 256 == 0) {
+            const uint64_t part = bp4_st_rows_ - bp4_st_whole_;
+            std::fprintf(stderr,
+                         "maya-qwen4moe: bp4 top: %llu steps, %llu rows, candidates a row %.1f mean %d max, "
+                         "%llu rows whole\n",
+                         (unsigned long long) bp4_st_steps_, (unsigned long long) bp4_st_rows_,
+                         part > 0 ? (double) bp4_st_cand_ / (double) part : 0.0, bp4_st_max_,
+                         (unsigned long long) bp4_st_whole_);
+        }
+    }
+
     void run_stage(dev_part & pt, const q4_step & st, bool do_argmax = false, bool do_win_commit = false) {
         static_assert(offsetof(q4_step, n0) == 4, "q4_step::n0 must be at byte offset 4");
         const bool host_lane = lane_step(pt, st.T);
@@ -4797,6 +4849,7 @@ class dev_backend final : public q4::backend {
         }
         const uint64_t key = (uint64_t) (uint32_t) st.T | (uint64_t) (uint32_t) st.n_out << 8 |
                              (uint64_t) (uint32_t) st.flags << 16 | (uint64_t) (uint32_t) st.slot << 32 |
+                             ((st.flags & q4_step_top) != 0 ? (uint64_t) (pt.f.head_top_k & 63) << 52 : 0ull) |
                              (do_win_commit ? 1ull << 61 : 0ull) |
                              ((do_argmax || pt.f.greedy_head) ? 1ull << 62 : 0ull) | (pt.f.ablate ? 1ull << 63 : 0ull);
         auto it = pt.graphs_map.find(key);
@@ -5755,6 +5808,16 @@ class dev_backend final : public q4::backend {
     void *                           top_scratch_    = nullptr;
     q4a_top *                        top_out_dev_    = nullptr;
     std::vector<q4a_top>             top_host_;
+    static constexpr int32_t         bp4_top_cap     = 8192;     // candidates a row (more: its whole logits row)
+    bool                             bp4_top_on_     = true;     // MAYA_Q4_GPU_BP_TOP
+    bool                             bp4_top_stats_  = false;    // MAYA_Q4_GPU_BP_TOP=stats
+    bool                             bp4_top_        = false;    // the bit-plane head writes the top-k lists
+    void *                           bp4_cand_       = nullptr;  // [top_cap_][bp4_top_cap] its candidates
+    uint64_t                         bp4_st_steps_   = 0;        // MAYA_Q4_GPU_BP_TOP=stats: steps, rows, ...
+    uint64_t                         bp4_st_rows_    = 0;
+    uint64_t                         bp4_st_cand_    = 0;
+    int32_t                          bp4_st_max_     = 0;
+    uint64_t                         bp4_st_whole_   = 0;
     q4w_plan                         plan_;
     std::unique_ptr<q4_expert_tiers> tiers_;
     std::unique_ptr<q4_kv_pages>     pages_;

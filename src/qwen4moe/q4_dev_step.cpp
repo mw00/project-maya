@@ -537,7 +537,8 @@ q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8
     h.n0    = (int32_t) n0;
     h.slot  = in.slot;
     h.n_out = in.n_out;
-    h.flags = in.flags & (q4_step_mtp | q4_step_repeatable | q4_step_window | q4_step_win_rows | q4_step_argmax);
+    h.flags = in.flags & (q4_step_mtp | q4_step_repeatable | q4_step_window | q4_step_win_rows | q4_step_argmax |
+                         q4_step_top);
     if (embd) {
         h.flags |= q4_step_embd;
     } else if (opt_.tok_rows) {

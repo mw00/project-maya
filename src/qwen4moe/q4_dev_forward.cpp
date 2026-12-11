@@ -1221,6 +1221,20 @@ struct runner {
                             }
                         }
                     } amg(f.fb, (st.flags & q4_step_argmax) != 0);
+                    struct head_top_guard {
+                        q4_dev_fb * fb;
+                        int32_t     k;
+                        head_top_guard(q4_dev_fb * p, int32_t v) : fb(p), k(v) {
+                            if (k > 0) {
+                                fb->set_head_top(k);
+                            }
+                        }
+                        ~head_top_guard() {
+                            if (k > 0) {
+                                fb->set_head_top(0);
+                            }
+                        }
+                    } htg(f.fb, (st.flags & q4_step_top) != 0 ? f.head_top_k : 0);
                     mmc(q4fast_head, V.output, hc_dst, d.E, st.n_out, f.logits, hp.n_vocab);
                 }
             }

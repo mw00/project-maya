@@ -14,6 +14,7 @@
 #pragma once
 
 #include "q4_gpu.h"
+#include "q4a_head.h"  // q4a_top, Q4A_ROW_K, Q4A_ROW_NB: the bit-plane head's top-k lists (Path C)
 #include "q4k_fitq_amd_rot.h"
 #include "q4k_fitq_canon.h"
 #include "q4k_fitq_dp4a.h"
@@ -1846,6 +1847,11 @@ struct q4a_fitq_amd_bp4 {
     int32_t         t_count    = 0;
     int32_t         full_n_out = 0;        // full matrix N (used for lo_plane offset even when mm.w.n_out < N)
     float           max_lo_n2  = 0.0f;     // max_r ||lo_r - 7.5||_2 + 0.5
+    // Path C (exact top-k, below): ctrl->out_argmax[t] counts row t's candidates there
+    q4a_top *       top_lists  = nullptr;  // [t][Q4A_ROW_NB][Q4A_ROW_K + 1] per-share lists (row_top's stage-1 layout)
+    q4a_top *       top_cand   = nullptr;  // [t][top_cap] the candidates' exact (value, row)
+    int32_t         top_k      = 0;
+    int32_t         top_cap    = 0;
 };
 
 Q4_DEV int32_t q4k_bp4_dp32(uint4 pv, int4 x0, int4 x1, int32_t acc) {
@@ -2355,6 +2361,397 @@ Q4_DEV void q4k_fitq_amd_bp4_fin(const q4_item & it, const q4a_fitq_amd_bp4 & a)
         a.ctrl->out_argmax[rid] = -1;
     } else {
         a.ctrl->out_argmax[rid] = (int32_t) (0xFFFFFFFFu - (uint32_t) pk);
+    }
+}
+
+// ============================================================================================================
+// Path C (bp4_prep -> bp4_stage1 -> top_seed1 -> top_seed2 -> top_stage2 -> top_fix -> top_pick, then row_top's
+// merge): the verify step's exact top-k lists (k <= Q4A_ROW_K) without the full logits. Stage 1 reads only the
+// hi_plane as in Path B; k rows chosen by midpoint are evaluated exactly, and the smallest of their k values is a
+// threshold no higher than the row's k-th best value. Every row whose Cauchy-Schwarz upper bound reaches it is
+// evaluated exactly and kept as a candidate when its value does, so the candidates hold the row's top k.
+// The values are Path A's own (the same integer sum times x_scale * s_row), so the lists are the ones row_top
+// takes from Path A's logits. A row whose candidates overflow top_cap, and every row of a step with a value that
+// is not finite, gets its whole logits row (exact, in place over dot_hi) instead: top_pick then picks from that,
+// and a non-finite step's flag sends the host to the rows.
+// ============================================================================================================
+
+Q4_DEV uint64_t q4k_bp4_shfl_xor_u64(const q4_item & it, uint64_t v, int m) {
+    const uint32_t lo = q4_shfl_xor(it, (uint32_t) v, m);
+    const uint32_t hi = q4_shfl_xor(it, (uint32_t) (v >> 32), m);
+    return ((uint64_t) hi << 32) | (uint64_t) lo;
+}
+
+// the largest of the work-group's packs (red: NT / 16 uint64 of group-local memory; ends past a barrier, so red
+// may be written again right away)
+template <int NT>
+Q4_DEV uint64_t q4k_bp4_block_max_u64(const q4_item & it, uint64_t * red, uint64_t v) {
+    for (int m = Q4_WARP / 2; m > 0; m >>= 1) {
+        const uint64_t o = q4k_bp4_shfl_xor_u64(it, v, m);
+        v                = o > v ? o : v;
+    }
+    if (q4_lane(it) == 0) {
+        red[it.tid() / Q4_WARP] = v;
+    }
+    q4_sync(it);
+    uint64_t r = 0ull;
+    for (int w = 0; w < NT / Q4_WARP; ++w) {
+        r = red[w] > r ? red[w] : r;
+    }
+    q4_sync(it);
+    return r;
+}
+
+Q4_DEV int32_t q4k_bp4_row_of(uint64_t pk) { return (int32_t) (0xFFFFFFFFu - (uint32_t) pk); }
+
+// the exact lo_plane dot of row r (the whole wave; every lane returns the sum)
+Q4_DEV int32_t q4k_bp4_lo_dot(const q4_item & it, const uint8_t * lo_row, const int32_t * xq_row, int32_t K) {
+    const int32_t lane = q4_lane(it);
+    const int32_t u4_n = K >> 5;
+    int32_t       dlo  = 0;
+    for (int32_t u4 = lane; u4 < u4_n; u4 += Q4_WARP) {
+        const uint4 pv = *q4_amd_as_global_u4(lo_row + (uint64_t) u4 * 16ull);
+        const int4  x0 = *reinterpret_cast<const int4 *>(xq_row + (u4 << 3));
+        const int4  x1 = *reinterpret_cast<const int4 *>(xq_row + (u4 << 3) + 4);
+        dlo            = q4k_bp4_dp32(pv, x0, x1, dlo);
+    }
+    if ((K & 16) != 0 && lane == 0) {
+        const uint2 pv = *reinterpret_cast<const uint2 *>(lo_row + (uint64_t) u4_n * 16ull);
+        const int4  x0 = *reinterpret_cast<const int4 *>(xq_row + (u4_n << 3));
+        dlo            = q4_dp4a((int32_t) (pv.x & 0x0f0f0f0fu), x0.x, dlo);
+        dlo            = q4_dp4a((int32_t) ((pv.x >> 4) & 0x0f0f0f0fu), x0.y, dlo);
+        dlo            = q4_dp4a((int32_t) (pv.y & 0x0f0f0f0fu), x0.z, dlo);
+        dlo            = q4_dp4a((int32_t) ((pv.y >> 4) & 0x0f0f0f0fu), x0.w, dlo);
+    }
+    return q4_warp_sum_i32(it, dlo);
+}
+
+// Path C, Kernel 1: grid (Q4A_ROW_NB, t); work-group (b, t) lists the k rows of its share with the best midpoints.
+template <int NT>
+Q4_DEV void q4k_fitq_amd_bp4_top_seed1(const q4_item & it, unsigned char * lds, const q4a_fitq_amd_bp4 & a) {
+    static_assert(NT % 64 == 0 && NT <= Q4_NT_MAX, "q4k_fitq_amd_bp4_top_seed1: NT a multiple of 64");
+    const int32_t rid = it.by();
+    if (rid >= a.t_count || a.mm.w.data == nullptr || a.top_k < 1 || a.top_k > Q4A_ROW_K) {
+        return;
+    }
+    const int32_t          N         = a.mm.w.n_out;
+    const uint16_t * const s_row_ptr = reinterpret_cast<const uint16_t *>(a.mm.w.data + a.mm.w.fitq[0].off_s_row);
+    const int32_t * const  dh_row    = a.dot_hi_buf + (int64_t) (a.t_off + rid) * a.mm.ldy;
+    const float            xs        = a.x_scale[rid];
+    const float            xsum_f    = (float) a.x_sum[rid];
+    const int32_t          stride    = it.nbx() * NT;
+    const int32_t          base      = it.bx() * NT + it.tid();
+    uint64_t * const       red       = reinterpret_cast<uint64_t *>(lds);
+    q4a_top * const        out       = a.top_lists + ((int64_t) rid * it.nbx() + it.bx()) * (Q4A_ROW_K + 1);
+    uint64_t               p[8];
+    Q4_UNROLL for (int j = 0; j < 8; ++j) {
+        const int32_t i = base + j * stride;
+        p[j]            = 0ull;
+        if (i < N) {
+            const float mid = (16.0f * (float) dh_row[i] - 120.5f * xsum_f) * (xs * q4_f16_to_f32(s_row_ptr[i]));
+            if (isfinite(mid)) {
+                p[j] = q4k_bp4_pack(mid, i);
+            }
+        }
+    }
+    for (int32_t r = 0; r < a.top_k; ++r) {
+        uint64_t m = p[0];
+        Q4_UNROLL for (int j = 1; j < 8; ++j) {
+            m = p[j] > m ? p[j] : m;
+        }
+        const uint64_t best = q4k_bp4_block_max_u64<NT>(it, red, m);
+        if (it.tid() == 0) {
+            out[r].v  = 0.0f;
+            out[r].id = best != 0ull ? q4k_bp4_row_of(best) : -1;
+        }
+        Q4_UNROLL for (int j = 0; j < 8; ++j) {
+            if (best != 0ull && p[j] == best) {
+                p[j] = 0ull;
+            }
+        }
+    }
+}
+
+// Path C, Kernel 2: grid (t); the k best midpoints of the Q4A_ROW_NB lists are evaluated exactly, and the smallest
+// of the k values is the row's threshold. Also zeroes the candidate count (ctrl->out_argmax), or sets it past
+// top_cap when the row has fewer than k finite midpoints or a value that is not finite (top_fix: the whole row).
+template <int NT>
+Q4_DEV void q4k_fitq_amd_bp4_top_seed2(const q4_item & it, unsigned char * lds, const q4a_fitq_amd_bp4 & a) {
+    static_assert(NT % 64 == 0 && NT * 8 >= Q4A_ROW_NB * Q4A_ROW_K, "q4k_fitq_amd_bp4_top_seed2: 8 entries a thread");
+    const int32_t rid = it.bx();
+    const int32_t tid = it.tid();
+    if (rid >= a.t_count || a.mm.w.data == nullptr || a.top_k < 1 || a.top_k > Q4A_ROW_K) {
+        return;
+    }
+    const int32_t            k         = a.top_k;
+    const int32_t            K         = a.mm.w.n_in;
+    const uint8_t * const    wbase     = a.mm.w.data;
+    const q4_fitq_slice_desc d         = a.mm.w.fitq[0];
+    const uint16_t * const   s_row_ptr = reinterpret_cast<const uint16_t *>(wbase + d.off_s_row);
+    const int32_t * const    dh_row    = a.dot_hi_buf + (int64_t) (a.t_off + rid) * a.mm.ldy;
+    const uint64_t           row_half  = (uint64_t) (K >> 1);
+    const uint8_t * const    lo_base   = wbase + d.off_streams + (uint64_t) a.full_n_out * row_half;
+    const int32_t * const    xq_row    = a.xq + (int64_t) rid * (K >> 2);
+    const float              xs        = a.x_scale[rid];
+    const int32_t            xsum_i    = a.x_sum[rid];
+    const float              xsum_f    = (float) xsum_i;
+    unsigned char *          lp        = lds;
+    uint64_t * const         red       = q4_lds_take<uint64_t>(lp, (size_t) (NT / 16));
+    int32_t * const          s_row     = q4_lds_take<int32_t>(lp, (size_t) Q4A_ROW_K);
+    float * const            s_val     = q4_lds_take<float>(lp, (size_t) Q4A_ROW_K);
+    const q4a_top * const    src       = a.top_lists + (int64_t) rid * Q4A_ROW_NB * (Q4A_ROW_K + 1);
+    const int32_t            tot       = Q4A_ROW_NB * k;
+    uint64_t                 p[8];
+    Q4_UNROLL for (int j = 0; j < 8; ++j) {
+        const int32_t idx = tid + j * NT;
+        p[j]              = 0ull;
+        if (idx < tot) {
+            const int32_t b = idx / k;
+            const int32_t r = src[(int64_t) b * (Q4A_ROW_K + 1) + (idx - b * k)].id;
+            if (r >= 0) {
+                const float mid = (16.0f * (float) dh_row[r] - 120.5f * xsum_f) * (xs * q4_f16_to_f32(s_row_ptr[r]));
+                if (isfinite(mid)) {
+                    p[j] = q4k_bp4_pack(mid, r);
+                }
+            }
+        }
+    }
+    for (int32_t r = 0; r < k; ++r) {
+        uint64_t m = p[0];
+        Q4_UNROLL for (int j = 1; j < 8; ++j) {
+            m = p[j] > m ? p[j] : m;
+        }
+        const uint64_t best = q4k_bp4_block_max_u64<NT>(it, red, m);
+        if (tid == 0) {
+            s_row[r] = best != 0ull ? q4k_bp4_row_of(best) : -1;
+        }
+        Q4_UNROLL for (int j = 0; j < 8; ++j) {
+            if (best != 0ull && p[j] == best) {
+                p[j] = 0ull;
+            }
+        }
+    }
+    q4_sync(it);
+    constexpr int32_t nw  = NT / Q4_WARP;
+    const int32_t     wid = tid / Q4_WARP;
+    for (int32_t r = wid; r < k; r += nw) {
+        const int32_t row = s_row[r];
+        if (row < 0) {
+            if (q4_lane(it) == 0) {
+                s_val[r] = 0.0f;
+            }
+            continue;
+        }
+        const int32_t dlo = q4k_bp4_lo_dot(it, lo_base + (uint64_t) row * row_half, xq_row, K);
+        if (q4_lane(it) == 0) {
+            const int32_t exact_sum = (dh_row[row] << 4) + dlo - (xsum_i << 7);
+            s_val[r]                = (float) exact_sum * (xs * q4_f16_to_f32(s_row_ptr[row]));
+        }
+    }
+    q4_sync(it);
+    if (tid == 0) {
+        bool  whole  = false;
+        float thresh = 3.402823466e+38f;
+        for (int32_t r = 0; r < k; ++r) {
+            if (s_row[r] < 0) {
+                whole = true;
+            } else if (!isfinite(s_val[r])) {
+                whole = true;
+                __hip_atomic_fetch_or(&a.ctrl->non_finite[rid], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            } else if (s_val[r] < thresh) {
+                thresh = s_val[r];
+            }
+        }
+        a.ctrl->thresh[rid]     = thresh;
+        a.ctrl->out_argmax[rid] = whole ? a.top_cap + 1 : 0;
+    }
+}
+
+// Path C, Kernel 3: static grid (64, t) of 256 as Path B's stage 2, at the fixed threshold: every row whose upper
+// bound reaches it is evaluated exactly, and kept (ctrl->out_argmax[t] counts them) when its value does.
+Q4_DEV void q4k_fitq_amd_bp4_top_stage2(const q4_item & it, const q4a_fitq_amd_bp4 & a) {
+    const int32_t rid = it.by();
+    const int32_t tid = it.tid();
+    if (rid >= a.t_count || a.mm.w.data == nullptr || a.ctrl->out_argmax[rid] > a.top_cap) {
+        return;
+    }
+    const int32_t            N         = a.mm.w.n_out;
+    const int32_t            K         = a.mm.w.n_in;
+    const uint8_t * const    base      = a.mm.w.data;
+    const q4_fitq_slice_desc d         = a.mm.w.fitq[0];
+    const uint16_t * const   s_row_ptr = reinterpret_cast<const uint16_t *>(base + d.off_s_row);
+    const int32_t * const    dh_row    = a.dot_hi_buf + (int64_t) (a.t_off + rid) * a.mm.ldy;
+    const uint64_t           row_half  = (uint64_t) (K >> 1);
+    const uint8_t * const    lo_base   = base + d.off_streams + (uint64_t) a.full_n_out * row_half;
+    const int32_t * const    xq_row    = a.xq + (int64_t) rid * (K >> 2);
+    const float              xs        = a.x_scale[rid];
+    const int32_t            xsum_i    = a.x_sum[rid];
+    const float              xsum_f    = (float) xsum_i;
+    const float              rad_k     = a.max_lo_n2 * a.ctrl->x_norm2[rid];
+    const float              thresh    = a.ctrl->thresh[rid];
+    q4a_top * const          cand      = a.top_cand + (int64_t) rid * a.top_cap;
+
+    const int32_t stride = 64 * 256;
+    for (int32_t r0 = it.bx() * 256; r0 < N; r0 += stride) {
+        const int32_t r    = r0 + tid;
+        const bool    in_b = (r < N);
+        int32_t       dh   = 0;
+        float         sc   = 0.0f;
+        bool          hit  = false;
+        if (in_b) {
+            dh              = dh_row[r];
+            const float sr  = q4_f16_to_f32(s_row_ptr[r]);
+            sc              = xs * sr;
+            const float mid = (16.0f * (float) dh - 120.5f * xsum_f) * sc;
+            const float rad = rad_k * fabsf(sc);
+            const float ub  = mid + rad + 1e-3f * fabsf(mid) + 1e-3f * rad + 1e-4f;
+            if (!isfinite(mid) || !isfinite(ub)) {
+                __hip_atomic_fetch_or(&a.ctrl->non_finite[rid], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+            } else {
+                hit = (ub >= thresh);
+            }
+        }
+        q4_mask_t mask = q4_ballot(it, hit);
+        while (mask != 0) {
+            const int src = __builtin_ctzll((uint64_t) mask);
+            mask &= (mask - (q4_mask_t) 1);
+            const int32_t r_s  = q4_shfl(it, r, src);
+            const int32_t dh_s = q4_shfl(it, dh, src);
+            const float   sc_s = q4_shfl(it, sc, src);
+            const int32_t dlo  = q4k_bp4_lo_dot(it, lo_base + (uint64_t) r_s * row_half, xq_row, K);
+            if (q4_lane(it) == 0) {
+                const int32_t exact_sum = (dh_s << 4) + dlo - (xsum_i << 7);
+                const float   val       = (float) exact_sum * sc_s;
+                if (!isfinite(val)) {
+                    __hip_atomic_fetch_or(&a.ctrl->non_finite[rid], 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                } else if (val >= thresh) {
+                    const int32_t at =
+                        __hip_atomic_fetch_add(&a.ctrl->out_argmax[rid], 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+                    if (at < a.top_cap) {
+                        cand[at].v  = val;
+                        cand[at].id = r_s;
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Path C, Kernel 4: static grid (64, t) of 256. When any row of the step holds a value that is not finite, every row
+// gets its whole exact logits row (the host reads the rows then); else a row whose candidates overflowed does. The
+// values are written over dot_hi in place: each row's dot_hi is read by its own lane before its value is written.
+Q4_DEV void q4k_fitq_amd_bp4_top_fix(const q4_item & it, const q4a_fitq_amd_bp4 & a) {
+    const int32_t rid = it.by();
+    const int32_t tid = it.tid();
+    if (rid >= a.t_count || a.mm.w.data == nullptr) {
+        return;
+    }
+    bool any_nf = false;
+    for (int32_t t = 0; t < a.t_count; ++t) {
+        any_nf = any_nf || a.ctrl->non_finite[t] != 0u;
+    }
+    if (!any_nf && a.ctrl->out_argmax[rid] <= a.top_cap) {
+        return;
+    }
+    const int32_t            N         = a.mm.w.n_out;
+    const int32_t            K         = a.mm.w.n_in;
+    const uint8_t * const    base      = a.mm.w.data;
+    const q4_fitq_slice_desc d         = a.mm.w.fitq[0];
+    const uint16_t * const   s_row_ptr = reinterpret_cast<const uint16_t *>(base + d.off_s_row);
+    const int32_t * const    dh_row    = a.dot_hi_buf + (int64_t) (a.t_off + rid) * a.mm.ldy;
+    const uint64_t           row_half  = (uint64_t) (K >> 1);
+    const uint8_t * const    lo_base   = base + d.off_streams + (uint64_t) a.full_n_out * row_half;
+    const int32_t * const    xq_row    = a.xq + (int64_t) rid * (K >> 2);
+    const int32_t            xsum_i    = a.x_sum[rid];
+    const float              xs        = a.x_scale[rid];
+
+    const int32_t stride = 64 * 256;
+    for (int32_t r0 = it.bx() * 256; r0 < N; r0 += stride) {
+        const int32_t r    = r0 + tid;
+        const bool    in_b = (r < N);
+        const int32_t dh   = in_b ? dh_row[r] : 0;
+        const float   sr   = in_b ? q4_f16_to_f32(s_row_ptr[r]) : 0.0f;
+        q4_mask_t     mask = q4_ballot(it, in_b);
+        while (mask != 0) {
+            const int src = __builtin_ctzll((uint64_t) mask);
+            mask &= (mask - (q4_mask_t) 1);
+            const int32_t r_s  = q4_shfl(it, r, src);
+            const int32_t dh_s = q4_shfl(it, dh, src);
+            const float   sr_s = q4_shfl(it, sr, src);
+            const int32_t dlo  = q4k_bp4_lo_dot(it, lo_base + (uint64_t) r_s * row_half, xq_row, K);
+            if (q4_lane(it) == 0) {
+                const int32_t sum = (dh_s << 4) + dlo - (xsum_i << 7);
+                const float   val = (float) sum * (xs * sr_s);
+                q4k_fitq_store_epi(a.mm, r_s, a.t_off + rid, val);
+            }
+        }
+    }
+}
+
+// Path C, Kernel 5: grid (Q4A_ROW_NB, t); work-group (b, t) writes the top k of its share of row t's candidates (or
+// of its whole logits row, after top_fix) in row_top's stage-1 layout, then row_top's stage 2 merges the lists. The
+// pick follows (value descending, row ascending) with -0 equal to +0, the order of row_top (q4k_top_before).
+template <int NT>
+Q4_DEV void q4k_fitq_amd_bp4_top_pick(const q4_item & it, unsigned char * lds, const q4a_fitq_amd_bp4 & a) {
+    static_assert(NT % 64 == 0 && NT <= Q4_NT_MAX, "q4k_fitq_amd_bp4_top_pick: NT a multiple of 64");
+    const int32_t rid = it.by();
+    const int32_t tid = it.tid();
+    if (rid >= a.t_count || a.top_k < 1 || a.top_k > Q4A_ROW_K) {
+        return;
+    }
+    const bool            nf     = a.ctrl->non_finite[rid] != 0u;
+    const int32_t         cnt    = a.ctrl->out_argmax[rid];
+    const bool            whole  = cnt > a.top_cap;
+    const int32_t         n      = nf ? 0 : (whole ? a.mm.w.n_out : cnt);
+    const float * const   y_row  = a.mm.y + (int64_t) (a.t_off + rid) * a.mm.ldy;
+    const q4a_top * const cand   = a.top_cand + (int64_t) rid * a.top_cap;
+    const int32_t         stride = it.nbx() * NT;
+    const int32_t         base   = it.bx() * NT + tid;
+    uint64_t * const      red    = reinterpret_cast<uint64_t *>(lds);
+    q4a_top * const       out    = a.top_lists + ((int64_t) rid * it.nbx() + it.bx()) * (Q4A_ROW_K + 1);
+    uint64_t              p[8];
+    float                 v[8];
+    int32_t               id[8];
+    Q4_UNROLL for (int j = 0; j < 8; ++j) {
+        const int32_t i = base + j * stride;
+        p[j]            = 0ull;
+        v[j]            = 0.0f;
+        id[j]           = -1;
+        if (i < n) {
+            if (whole) {
+                v[j]  = y_row[i];
+                id[j] = i;
+            } else {
+                v[j]  = cand[i].v;
+                id[j] = cand[i].id;
+            }
+            p[j] = q4k_bp4_pack(v[j], id[j]);
+        }
+    }
+    for (int32_t r = 0; r < a.top_k; ++r) {
+        uint64_t m = p[0];
+        Q4_UNROLL for (int j = 1; j < 8; ++j) {
+            m = p[j] > m ? p[j] : m;
+        }
+        const uint64_t best = q4k_bp4_block_max_u64<NT>(it, red, m);
+        if (best == 0ull) {
+            if (tid == 0) {
+                out[r].v  = 0.0f;
+                out[r].id = -1;
+            }
+        } else {
+            Q4_UNROLL for (int j = 0; j < 8; ++j) {
+                if (p[j] == best) {
+                    out[r].v  = v[j];
+                    out[r].id = id[j];
+                    p[j]      = 0ull;
+                }
+            }
+        }
+    }
+    if (tid == 0) {
+        out[Q4A_ROW_K].v  = nf ? 1.0f : 0.0f;
+        out[Q4A_ROW_K].id = 0;
     }
 }
 

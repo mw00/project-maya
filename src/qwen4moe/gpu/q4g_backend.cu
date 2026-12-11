@@ -105,7 +105,8 @@ bool q4g_fitq_v70_tile128_ok(const q4a_moe & a, const q4_gpu_caps * caps);
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
 void q4g_fitq_mm_bp4_hip(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_t scratch_floats,
                          const q4_gpu_caps * caps, int32_t full_n_out, float max_lo_n2, void * ctrl_dev,
-                         bool do_argmax, bool hi4_only = false);
+                         bool do_argmax, bool hi4_only, int32_t top_k, void * top_lists, void * top_cand,
+                         int32_t top_cap, void * top_out);
 #endif
 void q4g_fitq_moe_up(q4g_stream_t s, const q4a_moe & a, float * scratch, uint64_t scratch_floats,
                      const q4_gpu_caps * caps, bool fast);
@@ -578,9 +579,23 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         if ((size_t) dev >= bp4_.size()) {
             bp4_.resize((size_t) dev + 1);
         }
-        bp4_[(size_t) dev] = bp4_head_info{dptr, n_out, max_lo_n2, ctrl};
+        bp4_[(size_t) dev] = bp4_head_info{dptr, n_out, max_lo_n2, ctrl, nullptr, nullptr, 0, nullptr};
     }
     void set_head_argmax(bool on) override { tls().head_argmax = on; }
+#endif
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+    bool set_bp4_top(int dev, void * lists, void * cand, int32_t cap, void * out) override {
+        if (dev < 0 || (size_t) dev >= bp4_.size() || bp4_[(size_t) dev].dptr == nullptr) {
+            return false;
+        }
+        bp4_head_info & bh = bp4_[(size_t) dev];
+        bh.top_lists       = lists;
+        bh.top_cand        = cand;
+        bh.top_cap         = cap;
+        bh.top_out         = out;
+        return lists != nullptr && cand != nullptr && cap > 0 && out != nullptr;
+    }
+    void set_head_top(int32_t k) override { tls().head_top_k = k; }
 #endif
     uint64_t kernels2_launches() const override { return kernels2_launches_.load(std::memory_order_relaxed); }
     void sync(const q4_launch & l) override {
@@ -737,9 +752,11 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
             if (l.dev >= 0 && (size_t) l.dev < bp4_.size() && bp4_[(size_t) l.dev].dptr != nullptr &&
                 a.w.data == bp4_[(size_t) l.dev].dptr) {
-                const bp4_head_info & bh = bp4_[(size_t) l.dev];
-                q4g_fitq_mm_bp4_hip(s, a, buf, cap_f, &gc, bh.n_out, bh.max_lo_n2, bh.ctrl, tls().head_argmax,
-                                    tls().head_hi4 && dev_is_gfx1100(l.dev));
+                const bp4_head_info & bh  = bp4_[(size_t) l.dev];
+                const bool            hi4 = tls().head_hi4 && dev_is_gfx1100(l.dev);
+                const int32_t         tk  = bh.top_out != nullptr ? tls().head_top_k : 0;  // with hi4: refused (throws)
+                q4g_fitq_mm_bp4_hip(s, a, buf, cap_f, &gc, bh.n_out, bh.max_lo_n2, bh.ctrl, tls().head_argmax, hi4,
+                                    tk, bh.top_lists, bh.top_cand, bh.top_cap, bh.top_out);
                 return;
             }
 #elif defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
@@ -2610,6 +2627,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
 #endif
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
         bool head_hi4    = false;
+        int32_t head_top_k = 0;  // set_head_top: the head's exact top-k lists (Path C) of the step being recorded
         struct hc_bf16_cache {
             float *    x         = nullptr;
             uint16_t * x16       = nullptr;
@@ -2643,6 +2661,10 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         int32_t         n_out     = 0;
         float           max_lo_n2 = 0.0f;
         void *          ctrl      = nullptr;
+        void *          top_lists = nullptr;  // set_bp4_top: Path C's lists, candidates and output (HIP)
+        void *          top_cand  = nullptr;
+        int32_t         top_cap   = 0;
+        void *          top_out   = nullptr;
     };
     std::vector<bp4_head_info> bp4_;
 #endif

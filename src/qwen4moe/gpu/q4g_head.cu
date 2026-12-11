@@ -7,6 +7,7 @@
 //   void q4g_mtp_in(q4g_stream_t s, const q4a_head & a);      the MTP block's norms and its eh_proj input rows
 //   void q4g_draft_pick(q4g_stream_t s, const q4a_head & a);  the top-k of one logits row and the draft loop's stop
 //   void q4g_row_top(s, logits, n_rows, n_vocab, k, ...);    the top-k lists of the verify step's logits rows
+//   void q4g_row_top_merge(s, n_rows, k, lists, out);         row_top's stage 2 alone, over lists made elsewhere
 //   void q4g_head_check();                                    at context creation (rule R4): every instance the
 //                                                             launchers use runs NT threads on this device
 //
@@ -138,6 +139,17 @@ void q4g_row_top(q4g_stream_t s, const float * logits, int32_t n_rows, int32_t n
     void (*k2)(int32_t, const q4a_top *, q4a_top *) = &q4k_row_top_p2_entry<q4g_row_top_p2_nt, Q4A_ROW_NB>;
     Q4_LAUNCH(k2, dim3((unsigned) n_rows, 1u, 1u), dim3((unsigned) q4g_row_top_p2_nt),
               q4k_row_top_p2_lds_bytes(q4g_row_top_p2_nt), s, k, (const q4a_top *) sc, out);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
+void q4g_row_top_merge(q4g_stream_t s, int32_t n_rows, int32_t k, const void * lists, void * out_dev) {
+    if (lists == nullptr || out_dev == nullptr || n_rows < 1 || k < 1 || k > Q4A_ROW_K) {
+        throw q4::error("row_top_merge: bad launch (rows " + std::to_string(n_rows) + ", k " + std::to_string(k) + ")");
+    }
+    void (*k2)(int32_t, const q4a_top *, q4a_top *) = &q4k_row_top_p2_entry<q4g_row_top_p2_nt, Q4A_ROW_NB>;
+    Q4_LAUNCH(k2, dim3((unsigned) n_rows, 1u, 1u), dim3((unsigned) q4g_row_top_p2_nt),
+              q4k_row_top_p2_lds_bytes(q4g_row_top_p2_nt), s, k, static_cast<const q4a_top *>(lists),
+              static_cast<q4a_top *>(out_dev));
     Q4G_CHECK(Q4G(GetLastError)());
 }
 

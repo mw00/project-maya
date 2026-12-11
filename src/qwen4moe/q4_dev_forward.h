@@ -111,6 +111,18 @@ class q4_dev_fb {
         (void) ctrl;
     }
     virtual void set_head_argmax(bool on) { (void) on; }
+    // Optional exact top-k lists from the bit-plane head (HIP): the per-share lists (q4k_row_top_scratch_bytes), the
+    // candidates ([rows][cap]) and the output (row_top's layout) of dev's head. false: not offered.
+    virtual bool set_bp4_top(int dev, void * lists, void * cand, int32_t cap, void * out) {
+        (void) dev;
+        (void) lists;
+        (void) cand;
+        (void) cap;
+        (void) out;
+        return false;
+    }
+    // the next head mm writes its rows' top k (k > 0; 0: off) into set_bp4_top's output instead of logits rows
+    virtual void set_head_top(int32_t k) { (void) k; }
 };
 
 // The weight classes whose GEMV may take the fast path (q4_fwd::fast; G3's dp4a path, not bit-exact): each class is
@@ -190,6 +202,7 @@ struct q4_fwd {
     bool                    skip_head_mm = false;  // backend runs sharded lm_head across GPUs after forward_step
     bool                    split_head   = false;  // V.output is repacked in-place as hi4|lo4 split-plane (sm_70)
     bool                    greedy_head  = false;  // step wants device greedy argmax into head_arg_dev (sm_70)
+    int32_t                 head_top_k   = 0;      // q4_step_top: the head's exact top-k lists (q4_dev_fb::set_head_top)
     float *                 head_cur     = nullptr;  // [out_cap][E] head input written by hc_mix when skip_head_mm
     float *                 head_arg_dev = nullptr;  // [8192] device scratch/result for split-plane greedy argmax
     int32_t                 draft_vocab = 0;   // draft-step head prefix rows (0: full n_vocab)
