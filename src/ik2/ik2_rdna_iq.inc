@@ -1330,12 +1330,14 @@ rq_fast_halo_layer_i32_t1_kernel(const RqQx32* __restrict__ slot_qx, const int* 
     constexpr bool has2 = (TYG == kIQ2_XXS || TYU == kIQ2_XXS || TYD == kIQ2_XXS);
     __shared__ uint2 Gs1[has1 ? 2048 : 1];
     __shared__ uint2 Gs2[has2 ? 256 : 1];
-    __shared__ RqQx32 Qs[144];
-    __shared__ uint16_t sm_h[32];
-    __shared__ const uint8_t* sh_blob[64];
-    __shared__ float sh_sg[64];
-    __shared__ float sh_su[64];
-    __shared__ float sh_wt[64];
+    __shared__ union {
+        RqQx32 qx[144];
+        RqQx32 qh[160];
+    } Qsm;
+    __shared__ const uint8_t* sh_blob[32];
+    __shared__ float sh_sg[32];
+    __shared__ float sh_su[32];
+    __shared__ float sh_wt[32];
     __shared__ int sh_na;
     __shared__ uint32_t sh_gen;
     __shared__ int sh_go;
@@ -1412,7 +1414,7 @@ rq_fast_halo_layer_i32_t1_kernel(const RqQx32* __restrict__ slot_qx, const int* 
         using v4u32 = unsigned int __attribute__((ext_vector_type(4)));
         const v4u32* src4 = (const v4u32*) slot_qx;
         uint4* qx4 = (uint4*) Qx_dev;
-        uint4* qs4 = (uint4*) Qs;
+        uint4* qs4 = (uint4*) Qsm.qx;
         for (int i = tid; i < n4_q; i += 512) {
             const v4u32 raw = __builtin_nontemporal_load(src4 + i);
             const uint4 v = make_uint4(raw[0], raw[1], raw[2], raw[3]);
@@ -1450,7 +1452,7 @@ rq_fast_halo_layer_i32_t1_kernel(const RqQx32* __restrict__ slot_qx, const int* 
             sh_wt[tid] = halo_act->wt[tid];
         }
         const uint4* qx4 = (const uint4*) Qx_dev;
-        uint4* qs4 = (uint4*) Qs;
+        uint4* qs4 = (uint4*) Qsm.qx;
         for (int i = tid; i < n4_q; i += 512) qs4[i] = qx4[i];
         __syncthreads();
     }
@@ -1459,23 +1461,24 @@ rq_fast_halo_layer_i32_t1_kernel(const RqQx32* __restrict__ slot_qx, const int* 
     const uint32_t gen = sh_gen;
     const int warp = tid >> 5;
     const int lane = tid & 31;
+    uint16_t* h16_dev = (uint16_t*) (Qh_dev + 64 * 128);
 
-    // Phase 1: GU -> Qh (Gs1/Gs2 + Qs already in LDS)
+    // Phase 1: Warp-parallel GU -> h16_dev (eliminates 25-40% GU block-tile tail imbalance & tid==0 serial pack stall)
     {
         const int full = nsub_c & ~31;
         const int tail = nsub_c & 31;
-        const int fsub = F >> 5;
-        const int tot = na * fsub;
-        for (int bt = blockIdx.x; bt < tot; bt += gridDim.x) {
-            const int ai = bt / fsub;
-            const int sb_f = bt - ai * fsub;
-            const int r0 = sb_f * 32 + warp * 2;
+        const int r_tiles = F >> 1;
+        const int tot_w = na * r_tiles;
+        const int w_stride = gridDim.x * 16;
+        for (int wt = blockIdx.x * 16 + warp; wt < tot_w; wt += w_stride) {
+            const int ai = wt / r_tiles;
+            const int r0 = (wt - ai * r_tiles) * 2;
             const uint8_t* wg = sh_blob[ai];
             const uint8_t* wu = wg + eb0;
             float acc[2][2][1] = {};
             for (int sb0 = 0; sb0 < full; sb0 += 32) {
                 const int sb = sb0 + lane;
-                const RqQx32 qx[1] = {Qs[sb]};
+                const RqQx32 qx[1] = {Qsm.qx[sb]};
                 const RqRaw rg0 = rq_load<TYG>(wg + (size_t) r0 * rbg, sb);
                 const RqRaw ru0 = rq_load<TYU>(wu + (size_t) r0 * rbu, sb);
                 const RqRaw rg1 = rq_load<TYG>(wg + (size_t) (r0 + 1) * rbg, sb);
@@ -1494,7 +1497,7 @@ rq_fast_halo_layer_i32_t1_kernel(const RqQx32* __restrict__ slot_qx, const int* 
                 float tg[1] = {(j_t == 0) ? acc[0][0][0] : g1};
                 float tu[1] = {(j_t == 0) ? acc[1][0][0] : u1};
                 if (lk < tail) {
-                    const RqQx32 qx[1] = {Qs[sb]};
+                    const RqQx32 qx[1] = {Qsm.qx[sb]};
                     const int r = r0 + j_t;
                     rq_fast_sub<TYG, 1>(rq_load<TYG>(wg + (size_t) r * rbg, sb), Gs1, Gs2, qx, tg);
                     rq_fast_sub<TYU, 1>(rq_load<TYU>(wu + (size_t) r * rbu, sb), Gs1, Gs2, qx, tu);
@@ -1510,7 +1513,7 @@ rq_fast_halo_layer_i32_t1_kernel(const RqQx32* __restrict__ slot_qx, const int* 
             } else if (tail > 0) {
                 const int sb = full + lane;
                 if (sb < nsub_c) {
-                    const RqQx32 qx[1] = {Qs[sb]};
+                    const RqQx32 qx[1] = {Qsm.qx[sb]};
                     rq_fast_sub<TYG, 1>(rq_load<TYG>(wg + (size_t) r0 * rbg, sb), Gs1, Gs2, qx, acc[0][0]);
                     rq_fast_sub<TYU, 1>(rq_load<TYU>(wu + (size_t) r0 * rbu, sb), Gs1, Gs2, qx, acc[1][0]);
                     rq_fast_sub<TYG, 1>(rq_load<TYG>(wg + (size_t) (r0 + 1) * rbg, sb), Gs1, Gs2, qx, acc[0][1]);
@@ -1525,12 +1528,9 @@ rq_fast_halo_layer_i32_t1_kernel(const RqQx32* __restrict__ slot_qx, const int* 
                 const float sgl = sh_sg[ai];
                 const float sul = sh_su[ai];
                 const float g = vg * sgl, u = vu * sul;
-                sm_h[warp * 2 + lane] =
+                h16_dev[(size_t) ai * F + r0 + lane] =
                     f2h(gcap * tanhf(g / gcap) * (1.0f / (1.0f + expf(-g))) * ucap * tanhf(u / ucap));
             }
-            __syncthreads();
-            if (tid == 0) Qh_dev[(size_t) ai * fsub + sb_f] = rq_pack_f16_32(sm_h);
-            __syncthreads();
         }
     }
 
@@ -1551,11 +1551,39 @@ rq_fast_halo_layer_i32_t1_kernel(const RqQx32* __restrict__ slot_qx, const int* 
     __syncthreads();
     if (lane == 0)
         (void) __hip_atomic_load(gu_done_gen_p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+    __syncthreads();
 
-    // Phase 2: Down -> associative int32 sum -> slot_rows (Gs1/Gs2 STILL HOT in LDS!)
+    // Parallel LDS Qh pack: all <= 160 sub-blocks (na <= 5 at F=1024, ~95% of layers) packed simultaneously into
+    // Qsm.qh (26.7 KB LDS -> guarantees 2 blocks/WGP = 40 co-resident blocks); na > 5 falls back cleanly to Qh_dev.
+    const int nsub_f = F >> 5;
+    const int tot_qh = na * nsub_f;
+    const bool qh_lds = (tot_qh <= 160);
+    if (qh_lds) {
+        for (int i = tid; i < tot_qh; i += 512) Qsm.qh[i] = rq_pack_f16_32(h16_dev + (size_t) i * 32);
+    } else {
+        for (int i = blockIdx.x * 512 + tid; i < tot_qh; i += gridDim.x * 512)
+            Qh_dev[i] = rq_pack_f16_32(h16_dev + (size_t) i * 32);
+        if (lane == 0) __threadfence();
+        __syncthreads();
+        if (tid == 0) {
+            const uint32_t arr = __hip_atomic_fetch_add(bar_gu_p, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT) + 1u;
+            if (arr == (uint32_t) gridDim.x) {
+                *bar_gu_p = 0u;
+                __hip_atomic_store(gu_done_gen_p, gen | 0x80000000u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            } else {
+                while (__hip_atomic_load(gu_done_gen_p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) != (gen | 0x80000000u))
+                    __builtin_amdgcn_s_sleep(1);
+            }
+        }
+        __syncthreads();
+        if (lane == 0)
+            (void) __hip_atomic_load(gu_done_gen_p, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT);
+    }
+    __syncthreads();
+
+    // Phase 2: Down -> associative int32 sum -> slot_rows (Gs1/Gs2 AND Qsm.qh HOT in LDS!)
     {
         constexpr int R = 4;
-        const int nsub_f = F >> 5;
         const int full = nsub_f & ~31;
         const int tail = nsub_f & 31;
         const int ntiles = (C + R - 1) / R;
@@ -1566,7 +1594,7 @@ rq_fast_halo_layer_i32_t1_kernel(const RqQx32* __restrict__ slot_qx, const int* 
             for (int ai = 0; ai < na; ++ai) {
                 const float wj = sh_wt[ai];
                 const uint8_t* w = sh_blob[ai] + off_down;
-                const RqQx32* Qa = Qh_dev + (size_t) ai * nsub_f;
+                const RqQx32* Qa = (qh_lds ? Qsm.qh : Qh_dev) + (size_t) ai * nsub_f;
                 float acc[R][1] = {};
                 for (int sb0 = 0; sb0 < full; sb0 += 32) {
                     const int sb = sb0 + lane;
@@ -1834,7 +1862,8 @@ bool experts_rdna_iq_fast_halo_layer_i32_t1(const void* slot_qx, const void* slo
                                             size_t off_down, int C, int F, float gcap, float ucap, int32_t* slot_rows,
                                             uint32_t* y_word, int vis, cudaStream_t s) {
     if (!experts_rdna_iq_fast_fits_gu(ty_gate, ty_up, C) || !experts_rdna_iq_fast_fits_down(ty_down, F) ||
-        K <= 0 || K > 64 || C > 4608 || (C & 31) != 0 || (F & 31) != 0 || vis < 0 || vis >= 128)
+        K <= 0 || K > 32 || (size_t) K * (size_t) F * 2 > (size_t) 64 * 128 * sizeof(RqQx32) || C > 4608 ||
+        (C & 31) != 0 || (F & 31) != 0 || vis < 0 || vis >= 128)
         return false;
     int dev = 0;
     cudaGetDevice(&dev);

@@ -3359,6 +3359,97 @@ add_i32_to_f32_scale_vec_kernel(float* __restrict__ dst_and_i32, const int32_t* 
                                              (float) (a.z + b.z) * kHipFixInv, (float) (a.w + b.w) * kHipFixInv);
 }
 
+static constexpr int32_t kHipI24Sentinel = -8388608;
+static constexpr uint32_t kHipI24MaxOvf = 510u;
+
+__device__ __forceinline__ uint32_t hip_i24_enc(int32_t v, uint32_t idx, uint32_t* ovf) {
+    if (v >= -8388607 && v <= 8388607) return (uint32_t) v & 0xFFFFFFu;
+    const uint32_t k = atomicAdd(ovf, 1u);
+    if (k < kHipI24MaxOvf) {
+        ovf[2u + 2u * k] = idx;
+        ovf[3u + 2u * k] = (uint32_t) v;
+    }
+    return 0x800000u;
+}
+
+__device__ __forceinline__ int32_t hip_i24_fix(int32_t v, uint32_t idx, const uint32_t* ovf) {
+    if (v != kHipI24Sentinel) return v;
+    const uint32_t cnt = min(ovf[0], kHipI24MaxOvf);
+    for (uint32_t k = 0; k < cnt; ++k) {
+        if (ovf[2u + 2u * k] == idx) return (int32_t) ovf[3u + 2u * k];
+    }
+    return v;
+}
+
+template <bool F16>
+__global__ void __launch_bounds__(256)
+moe_rows_combine_masked_i24_vec_kernel(const void* __restrict__ y_in, const int* __restrict__ inv,
+                                       const float* __restrict__ wtr, int T, int K, int C, uint8_t* __restrict__ out) {
+    const int t = blockIdx.x;
+    int r[16];
+    const int kk = K < 16 ? K : 16;
+    int nr = 0;
+    for (int k = 0; k < kk; ++k) {
+        const int v = inv[(size_t) t * K + k];
+        if (v >= 0) r[nr++] = v;
+    }
+    uint32_t* dst3 = (uint32_t*) (out + (size_t) t * C * 3);
+    uint32_t* ovf = (uint32_t*) (out + (size_t) T * C * 3);
+    const uint32_t row_base = (uint32_t) ((size_t) t * C);
+    for (int c4 = threadIdx.x; c4 < (C >> 2); c4 += blockDim.x) {
+        int4 a = make_int4(0, 0, 0, 0);
+        for (int k = 0; k < nr; ++k) {
+            const float w = wtr[r[k]];
+            if constexpr (F16) {
+                const uint2 h4 = ((const uint2*) ((const uint16_t*) y_in + (size_t) r[k] * C))[c4];
+                a.x += hip_f32_to_i32(w * __half2float(__ushort_as_half((uint16_t) (h4.x & 0xffffu))));
+                a.y += hip_f32_to_i32(w * __half2float(__ushort_as_half((uint16_t) (h4.x >> 16))));
+                a.z += hip_f32_to_i32(w * __half2float(__ushort_as_half((uint16_t) (h4.y & 0xffffu))));
+                a.w += hip_f32_to_i32(w * __half2float(__ushort_as_half((uint16_t) (h4.y >> 16))));
+            } else {
+                const float4 v = ((const float4*) ((const float*) y_in + (size_t) r[k] * C))[c4];
+                a.x += hip_f32_to_i32(w * v.x);
+                a.y += hip_f32_to_i32(w * v.y);
+                a.z += hip_f32_to_i32(w * v.z);
+                a.w += hip_f32_to_i32(w * v.w);
+            }
+        }
+        const uint32_t idx0 = row_base + (uint32_t) (c4 << 2);
+        const uint32_t p0 = hip_i24_enc(a.x, idx0 + 0u, ovf);
+        const uint32_t p1 = hip_i24_enc(a.y, idx0 + 1u, ovf);
+        const uint32_t p2 = hip_i24_enc(a.z, idx0 + 2u, ovf);
+        const uint32_t p3 = hip_i24_enc(a.w, idx0 + 3u, ovf);
+        dst3[3 * c4 + 0] = p0 | (p1 << 24);
+        dst3[3 * c4 + 1] = (p1 >> 8) | (p2 << 16);
+        dst3[3 * c4 + 2] = (p2 >> 16) | (p3 << 8);
+    }
+}
+
+__global__ void __launch_bounds__(256)
+add_i24_to_f32_scale_vec_kernel(float* __restrict__ dst_and_i32, const uint8_t* __restrict__ peer_i24, size_t n4) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    const uint32_t* src3 = (const uint32_t*) peer_i24;
+    const uint32_t u0 = src3[3 * i + 0];
+    const uint32_t u1 = src3[3 * i + 1];
+    const uint32_t u2 = src3[3 * i + 2];
+    int32_t b0 = ((int32_t) (u0 << 8)) >> 8;
+    int32_t b1 = ((int32_t) (((u0 >> 24) | (u1 << 8)) << 8)) >> 8;
+    int32_t b2 = ((int32_t) (((u1 >> 16) | (u2 << 16)) << 8)) >> 8;
+    int32_t b3 = ((int32_t) u2) >> 8;
+    if (b0 == kHipI24Sentinel || b1 == kHipI24Sentinel || b2 == kHipI24Sentinel || b3 == kHipI24Sentinel) {
+        const uint32_t* ovf = (const uint32_t*) (peer_i24 + n4 * 12);
+        const uint32_t idx0 = (uint32_t) (i << 2);
+        b0 = hip_i24_fix(b0, idx0 + 0u, ovf);
+        b1 = hip_i24_fix(b1, idx0 + 1u, ovf);
+        b2 = hip_i24_fix(b2, idx0 + 2u, ovf);
+        b3 = hip_i24_fix(b3, idx0 + 3u, ovf);
+    }
+    const int4 a = ((const int4*) dst_and_i32)[i];
+    ((float4*) dst_and_i32)[i] = make_float4((float) (a.x + b0) * kHipFixInv, (float) (a.y + b1) * kHipFixInv,
+                                             (float) (a.z + b2) * kHipFixInv, (float) (a.w + b3) * kHipFixInv);
+}
+
 __device__ __forceinline__ void copy_f32_to_q8_grid(float* __restrict__ src, uint8_t* __restrict__ dst_q8, int n,
                                                     bool round_src) {
     const int n_blk = n >> 5;
@@ -3854,6 +3945,26 @@ void add_i32_to_f32_scale(float* dst_and_i32, const int32_t* peer_i32, size_t n,
         return;
     }
     MAYA_LAUNCH((unsigned) ((n + 255) / 256), 256, s, add_i32_to_f32_scale_kernel)(dst_and_i32, peer_i32, n);
+}
+
+void moe_rows_combine_masked_f16_i24(const uint16_t* y16, const int* inv, const float* wtr, int T, int K, int C,
+                                     uint8_t* out_i24, cudaStream_t s) {
+    if (T <= 0) return;
+    (void) cudaMemsetAsync(out_i24 + (size_t) T * C * 3, 0, 4, s);
+    MAYA_LAUNCH((unsigned) T, 256, s, moe_rows_combine_masked_i24_vec_kernel<true>)(y16, inv, wtr, T, K, C, out_i24);
+}
+
+void moe_rows_combine_masked_i24(const float* y, const int* inv, const float* wtr, int T, int K, int C,
+                                 uint8_t* out_i24, cudaStream_t s) {
+    if (T <= 0) return;
+    (void) cudaMemsetAsync(out_i24 + (size_t) T * C * 3, 0, 4, s);
+    MAYA_LAUNCH((unsigned) T, 256, s, moe_rows_combine_masked_i24_vec_kernel<false>)(y, inv, wtr, T, K, C, out_i24);
+}
+
+void add_i24_to_f32_scale(float* dst_and_i32, const uint8_t* peer_i24, size_t n, cudaStream_t s) {
+    if (n == 0) return;
+    const size_t n4 = n >> 2;
+    MAYA_LAUNCH((unsigned) ((n4 + 255) / 256), 256, s, add_i24_to_f32_scale_vec_kernel)(dst_and_i32, peer_i24, n4);
 }
 
 void hip_mail_send_q8(float* x, const float* aux, int n_x, int n_aux, uint8_t* slot_xq8, float* slot_aux,

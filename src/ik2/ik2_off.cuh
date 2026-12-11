@@ -320,6 +320,14 @@ void scatter_add_rows_i32(const float* y, const int* idx, const float* wr, int n
 void scatter_add_rows_f16_i32(const uint16_t* y16, const int* idx, const float* wr, int n_rows, int C,
                               int32_t* out_i32, int ld, cudaStream_t s);
 void add_i32_to_f32_scale(float* dst_and_i32, const int32_t* peer_i32, size_t n, cudaStream_t s);
+/// Pure-DMA lossless int24 + local-VRAM overflow list wire (25% less PCIe H2D, bit-exact with int32).
+static constexpr size_t kHipI24OvfBytes = 4096;
+static inline size_t hip_i24_bytes(size_t n) { return n * 3 + kHipI24OvfBytes; }
+void moe_rows_combine_masked_f16_i24(const uint16_t* y16, const int* inv, const float* wtr, int T, int K, int C,
+                                     uint8_t* out_i24, cudaStream_t s);
+void moe_rows_combine_masked_i24(const float* y, const int* inv, const float* wtr, int T, int K, int C,
+                                 uint8_t* out_i24, cudaStream_t s);
+void add_i24_to_f32_scale(float* dst_and_i32, const uint8_t* peer_i24, size_t n, cudaStream_t s);
 /// Planar Q8_0 mailbox transport (IK2_HIP_MAIL_Q8=1: Q8 both ways; =2: Q8 x rounded in-place + int32 associative y).
 void hip_mail_send_q8(float* x, const float* aux, int n_x, int n_aux, uint8_t* slot_xq8, float* slot_aux,
                       uint32_t* x_word, const uint32_t* gen_d, bool round_x, cudaStream_t s);

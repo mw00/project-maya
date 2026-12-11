@@ -4484,6 +4484,10 @@ bool pf1_use_i32(int T) {
     static const bool q8_force = !g_lane && getenv("IK2_PF1_Q8") && std::atoi(getenv("IK2_PF1_Q8")) != 0;
     return q8_force ? (T < 512) : true;
 }
+bool pf1_use_i24(int T, int C) {
+    static const bool on = !(getenv("IK2_PF1_I24") && !std::atoi(getenv("IK2_PF1_I24")));
+    return on && pf1_use_i32(T) && T >= 512 && (C & 3) == 0 && (size_t) C >= k::kHipI24OvfBytes;
+}
 #endif
 void pf1_ensure(const Model& M, int T) {
     const Config& c = M.c;
@@ -4824,10 +4828,12 @@ void pf1_steal_plan(const Model& M, const Layer& Ly, int l, int T, int ps_ovr, s
     // Pass 2: pick new PCIe steals among remaining Halo experts.
     // On 2x1024 ping-pong, cap each half at n_sl / 2 so mb=0 and mb=1 fill distinct halves of the slot ring without wrap.
     const int cap_this = cap_env >= 0 ? cap_env : ((T <= 1024 && ps_ovr >= 0) ? std::max(4, n_sl / 2) : 99);
+    static const int minr_env = getenv("IK2_STEAL_MINR") ? std::atoi(getenv("IK2_STEAL_MINR")) : 16;
+    const int min_r = std::max(1, minr_env);
     if (!free_slots.empty() && cap_this > 0) {
         std::vector<std::pair<int, int>> cands;
         for (int e = 0; e < E; ++e)
-            if (p1skip[e] && cnt[e] >= 16 && cnt[e] <= max_r && P.tab[l][e]) cands.push_back({cnt[e], e});
+            if (p1skip[e] && cnt[e] >= min_r && cnt[e] <= max_r && P.tab[l][e]) cands.push_back({cnt[e], e});
         std::sort(cands.begin(), cands.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
         const int nf = (int) free_slots.size();
         for (const auto& kv : cands) {
@@ -5253,10 +5259,36 @@ void pf1_run(const Model& M, int l, int T, const uint16_t* xq16, const Work& W, 
                 if (!P.zc) CU(cudaMemcpyAsync(P.hyq8 + q8_off, dstq, k::q8p_bytes((size_t) T * C), cudaMemcpyDeviceToHost, P.s));
             }
         } else if (use_i32) {
+            const bool use_i24 = pf1_use_i24(T, C);
             int32_t* dsti = (int32_t*) (P.zc ? (P.hy_d1 + (size_t) tok_off * C) : P.tmp);
             const int sc_ret = P.sub_chunk_ret;
             P.sub_chunk_ret = 0;
-            if (sc_ret > 0 && !P.zc) {
+            if (use_i24) {
+                uint8_t* dstb = (uint8_t*) dsti;
+                if (sc_ret > 0) {
+                    for (int off = 0; off < T; off += sc_ret) {
+                        const int ts = std::min(sc_ret, T - off);
+                        const size_t off_b = (size_t) off * C * 4;
+                        if (did_ry16)
+                            k::moe_rows_combine_masked_f16_i24((const uint16_t*) P.ry32, P.inv + (size_t) off * c.K,
+                                                               P.wtr, ts, c.K, C, dstb + off_b, P.s);
+                        else
+                            k::moe_rows_combine_masked_i24(P.ry32, P.inv + (size_t) off * c.K, P.wtr, ts, c.K, C,
+                                                           dstb + off_b, P.s);
+                        if (!P.zc)
+                            CU(cudaMemcpyAsync((uint8_t*) P.hy + (size_t) (tok_off + off) * C * 4, dstb + off_b,
+                                               k::hip_i24_bytes((size_t) ts * C), cudaMemcpyDeviceToHost, P.s));
+                    }
+                } else {
+                    if (did_ry16)
+                        k::moe_rows_combine_masked_f16_i24((const uint16_t*) P.ry32, P.inv, P.wtr, T, c.K, C, dstb, P.s);
+                    else
+                        k::moe_rows_combine_masked_i24(P.ry32, P.inv, P.wtr, T, c.K, C, dstb, P.s);
+                    if (!P.zc)
+                        CU(cudaMemcpyAsync((uint8_t*) P.hy + (size_t) tok_off * C * 4, dstb,
+                                           k::hip_i24_bytes((size_t) T * C), cudaMemcpyDeviceToHost, P.s));
+                }
+            } else if (sc_ret > 0 && !P.zc) {
                 for (int off = 0; off < T; off += sc_ret) {
                     const int ts = std::min(sc_ret, T - off);
                     if (did_ry16)
@@ -5407,8 +5439,13 @@ void pf1_add(Work& W, int T, int C) {
         return;
     }
     if (pf1_use_i32(T)) {
-        CU(cudaMemcpyAsync(W.y32, P.hy, (size_t) T * C * 4, cudaMemcpyHostToDevice, g_s));
-        k::add_i32_to_f32_scale(W.tmp, (const int32_t*) W.y32, (size_t) T * C, g_s);
+        if (pf1_use_i24(T, C)) {
+            CU(cudaMemcpyAsync(W.y32, P.hy, k::hip_i24_bytes((size_t) T * C), cudaMemcpyHostToDevice, g_s));
+            k::add_i24_to_f32_scale(W.tmp, (const uint8_t*) W.y32, (size_t) T * C, g_s);
+        } else {
+            CU(cudaMemcpyAsync(W.y32, P.hy, (size_t) T * C * 4, cudaMemcpyHostToDevice, g_s));
+            k::add_i32_to_f32_scale(W.tmp, (const int32_t*) W.y32, (size_t) T * C, g_s);
+        }
         return;
     }
     if (P.f16_ret && P.hy16) {
@@ -5933,8 +5970,58 @@ void pfx_log() {
     X.layers = X.rx_bytes = 0;
 }
 
+#ifdef MAYA_USE_HIP
+static struct HipLprof {
+    bool init = false, on = false, rec = false;
+    int n_vis = 0, tok_cnt = 0;
+    cudaEvent_t ev[64][8]{}, ev_hd{};
+    double sum[8]{}, sl_wq = 0, fu_wq = 0, sl_at = 0, fu_at = 0;
+    void setup(int nv) {
+        if (init) return;
+        init = true;
+        on = getenv("IK2_HIP_LPROF") && std::atoi(getenv("IK2_HIP_LPROF")) != 0;
+        if (!on || nv > 64) { on = false; return; }
+        n_vis = nv;
+        for (int i = 0; i < nv; ++i)
+            for (int k = 0; k < 8; ++k) CU(cudaEventCreate(&ev[i][k]));
+        CU(cudaEventCreate(&ev_hd));
+    }
+    void report(const Model& M, int qpos) {
+        if (!rec) return;
+        rec = false;
+        float dt = 0;
+        for (int i = 0; i < n_vis; ++i) {
+            const bool sl = M.L[M.V[i].l].sliding;
+            for (int k = 0; k < 7; ++k) {
+                cudaEventElapsedTime(&dt, ev[i][k], ev[i][k + 1]);
+                sum[k] += dt;
+                if (k == 0) (sl ? sl_wq : fu_wq) += dt;
+                if (k == 2) (sl ? sl_at : fu_at) += dt;
+            }
+        }
+        cudaEventElapsedTime(&dt, ev[n_vis - 1][7], ev_hd);
+        sum[7] += dt;
+        ++tok_cnt;
+        if (tok_cnt == 16 || tok_cnt == 64 || (tok_cnt > 0 && tok_cnt % 128 == 0)) {
+            const double inv = 1.0 / tok_cnt;
+            double tot = 0;
+            for (int k = 0; k < 8; ++k) tot += sum[k] * inv;
+            std::fprintf(stderr,
+                         "HIP_LPROF(n=%d pos=%d): tot=%.2fms | wqkv=%.2f(sl=%.2f,fu=%.2f) prep=%.2f attn=%.2f(sl=%.2f,fu=%.2f) wo=%.2f route=%.2f loc_exp=%.2f wait_comb=%.2f head=%.2f\n",
+                         tok_cnt, qpos, tot, sum[0] * inv, sl_wq * inv, fu_wq * inv, sum[1] * inv, sum[2] * inv,
+                         sl_at * inv, fu_at * inv, sum[3] * inv, sum[4] * inv, sum[5] * inv, sum[6] * inv, sum[7] * inv);
+        }
+    }
+} g_hip_lprof;
+#endif
+
 // one token's launches: its embedding row in W.emb_h and its position in W.pos_h[0] (pinned host; copied first)
 void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
+#ifdef MAYA_USE_HIP
+    g_hip_lprof.setup(M.c.n_visit);
+    const bool lprof = g_hip_lprof.on && out_mode != OutMode::kNone && !g_graph;
+    if (lprof) g_hip_lprof.rec = true;
+#endif
     const Config& c = M.c;
     const int C = c.C, HD = c.H * c.D, KD = c.KV * c.D, HR = c.H * c.d_rel;
     const size_t Cb = (size_t) C * 4;
@@ -6066,6 +6153,9 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
 #endif
         }
         // the projections, straight over the blocks
+#ifdef MAYA_USE_HIP
+        if (lprof) CU(cudaEventRecord(g_hip_lprof.ev[vis][0], g_s));
+#endif
         float *q_p, *k_p, *v_p, *r_p, *gate_p, *kd_p = nullptr, *vd_p = nullptr;
         // (k's and v's short convs ride their products' launches - mv1c - and the sinks the clips' launch below)
         if (Ly.sliding) {
@@ -6119,6 +6209,9 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
 #endif
         }
         // the clips, the token's K and V into the cache at its position, the attention
+#ifdef MAYA_USE_HIP
+        if (lprof) CU(cudaEventRecord(g_hip_lprof.ev[vis][1], g_s));
+#endif
         const int extent = Ly.sliding ? c.extent_swa : c.extent;
         const int window = Ly.sliding ? c.window : (1 << 30);
         const int P = Ly.sliding ? P_sl : P_full;
@@ -6149,6 +6242,9 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
             k::prep_qkv_r_fp8_at(q_p, Ly.q_clip, W.kconv, Ly.kc8, W.vconv, Ly.vc8, r_p, Ly.r_clip, c.H, c.KV, c.D, c.d_rel,
                                  c.qk_clip, c.rel_clip, c.eps, W.pos, !Ly.sliding, c.alpha, c.n_floor, Ly.kv_cap,
                                  k_scale, v_scale, q16, g_s, Ly.sink16, W.xq, C, W.sink);
+#ifdef MAYA_USE_HIP
+            if (lprof) CU(cudaEventRecord(g_hip_lprof.ev[vis][2], g_s));
+#endif
             if (rung) {
                 ring_parts([&](uint8_t* kr, uint8_t* vr, int b0, int nbk) {
                     k::attn_decode_mma_fp8(q16, r_p, W.sink, kr, vr, ring, c.H, c.KV, W.pos, 0, ns, qk_scale / k_scale,
@@ -6186,6 +6282,9 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                                       qk_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, g_s);
         }
         if (!mma) k::gate_mul_f16(W.o, gate_p, (size_t) HD, W.x16, true, g_s);   // (the tensor cores' merge has it)
+#ifdef MAYA_USE_HIP
+        if (lprof) CU(cudaEventRecord(g_hip_lprof.ev[vis][3], g_s));
+#endif
         // the output projection with its short conv (and the stream added, but where a block starts: there the
         // stream joins the blocks and starts again)
         const bool first = l % c.block == 0;
@@ -6201,6 +6300,9 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
         mv1c(Ly.wo, W.o, W.tmp, k::MvConv{0, C, Ly.h_attn, Ly.sc_attn, nullptr, 0, first || ab ? nullptr : W.h, W.r});
         if (ab) abl_write(W.r, first ? nullptr : W.h, 1, C);
         if (first) ++nb;
+#ifdef MAYA_USE_HIP
+        if (lprof) CU(cudaEventRecord(g_hip_lprof.ev[vis][4], g_s));
+#endif
         // the MoE: its input, the router and the picks' tables on the device, the experts
 #ifdef MAYA_USE_HIP
         const bool hip_skip_plan = g_off && g_offs_all_gpu && !g_lane && !g_mpart.on && !g_ahead.on;
@@ -6483,6 +6585,9 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
         if (xp_done) {
         } else
 #endif
+#ifdef MAYA_USE_HIP
+        if (lprof) CU(cudaEventRecord(g_hip_lprof.ev[vis][5], g_s));
+#endif
         if (exp_tc) {
             k::experts_gate_up_swiglu_mma(W.blob, c.K, Ly.eb[0], (const uint16_t*) W.gu32, C, c.F, W.sg, W.su,
                                           c.gate_cap, c.up_cap, W.h16, g_s);
@@ -6506,6 +6611,9 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
 #endif
         }
         if (g_two.on) {
+#ifdef MAYA_USE_HIP
+            if (lprof) CU(cudaEventRecord(g_hip_lprof.ev[vis][6], g_s));
+#endif
 #ifdef MAYA_USE_HIP
             if (g_n_peer == 1 && g_peer[0].hip_mail && g_peer[0].hip_mail_sum) {
                 TwoGpu& T = g_peer[0];
@@ -6577,6 +6685,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                                                  ab ? nullptr : W.r, W.h, g_s);
                 if (ab) abl_write(W.h, W.r, 1, C);
                 if (ts) k::hip_mail_stamp(ts + 3, g_s);
+                if (lprof) CU(cudaEventRecord(g_hip_lprof.ev[vis][7], g_s));
                 if (g_ahead.nl >= 0) CU(cudaStreamWaitEvent(g_s, g_ahead.ev_top, 0));
                 continue;
             }
@@ -6633,6 +6742,9 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
             k::softcap(W.logits, (size_t) c.n_rows, c.logit_cap, g_s);
             CU(cudaMemcpyAsync(W.logits_h, W.logits, (size_t) c.n_vocab * 4, cudaMemcpyDeviceToHost, g_s));
         }
+#ifdef MAYA_USE_HIP
+        if (lprof) CU(cudaEventRecord(g_hip_lprof.ev_hd, g_s));
+#endif
     }
 }
 
@@ -9258,6 +9370,7 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
     CU(cudaStreamSynchronize(g_s));
 #ifdef MAYA_USE_HIP
     hip_mail_end(c.n_visit);
+    g_hip_lprof.report(M, pos);
 #endif
     two_mail_check();
     if (out_mode == OutMode::kArgmax) {
@@ -12326,8 +12439,13 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
             for (int sc = 0, off = off_mb; off < off_mb + T_mb; ++sc, off += sub_chunk) {
                 const int ts = std::min(sub_chunk, off_mb + T_mb - off);
                 if (pf1_i32) {
-                    CU(cudaMemcpyAsync((int32_t*) W.y32 + (size_t) off * C, (const int32_t*) P.hy + (size_t) off * C,
-                                       (size_t) ts * C * 4, cudaMemcpyHostToDevice, P.s_h2d));
+                    if (pf1_use_i24(T_mb, C))
+                        CU(cudaMemcpyAsync((uint8_t*) W.y32 + (size_t) off * C * 4,
+                                           (const uint8_t*) P.hy + (size_t) off * C * 4,
+                                           k::hip_i24_bytes((size_t) ts * C), cudaMemcpyHostToDevice, P.s_h2d));
+                    else
+                        CU(cudaMemcpyAsync((int32_t*) W.y32 + (size_t) off * C, (const int32_t*) P.hy + (size_t) off * C,
+                                           (size_t) ts * C * 4, cudaMemcpyHostToDevice, P.s_h2d));
                 } else {
                     const size_t qo = k::q8p_bytes((size_t) off * C), ql = k::q8p_bytes((size_t) ts * C);
                     CU(cudaMemcpyAsync(P.q8_d0_ret + qo, P.hyq8 + qo, ql, cudaMemcpyHostToDevice, P.s_h2d));
@@ -12338,8 +12456,12 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
                 const int ts = std::min(sub_chunk, off_mb + T_mb - off);
                 CU(cudaStreamWaitEvent(g_s, P.ev_ret_sc[sc0 + sc], 0));
                 if (pf1_i32) {
-                    k::add_i32_to_f32_scale(W.tmp + (size_t) off * C, (const int32_t*) W.y32 + (size_t) off * C,
-                                            (size_t) ts * C, g_s);
+                    if (pf1_use_i24(T_mb, C))
+                        k::add_i24_to_f32_scale(W.tmp + (size_t) off * C, (const uint8_t*) W.y32 + (size_t) off * C * 4,
+                                                (size_t) ts * C, g_s);
+                    else
+                        k::add_i32_to_f32_scale(W.tmp + (size_t) off * C, (const int32_t*) W.y32 + (size_t) off * C,
+                                                (size_t) ts * C, g_s);
                 } else {
                     const size_t qo = k::q8p_bytes((size_t) off * C);
                     k::add_q8p_to_f32(W.tmp + (size_t) off * C, P.q8_d0_ret + qo, (size_t) ts * C, g_s);
@@ -12365,8 +12487,13 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
                 for (int sc = 0, off = off_mb; off < off_mb + T_mb; ++sc, off += sub_chunk) {
                     const int ts = std::min(sub_chunk, off_mb + T_mb - off);
                     if (pf1_i32) {
-                        CU(cudaMemcpyAsync((int32_t*) W.y32 + (size_t) off * C, (const int32_t*) P.hy + (size_t) off * C,
-                                           (size_t) ts * C * 4, cudaMemcpyHostToDevice, P.s_h2d));
+                        if (pf1_use_i24(T_mb, C))
+                            CU(cudaMemcpyAsync((uint8_t*) W.y32 + (size_t) off * C * 4,
+                                               (const uint8_t*) P.hy + (size_t) off * C * 4,
+                                               k::hip_i24_bytes((size_t) ts * C), cudaMemcpyHostToDevice, P.s_h2d));
+                        else
+                            CU(cudaMemcpyAsync((int32_t*) W.y32 + (size_t) off * C, (const int32_t*) P.hy + (size_t) off * C,
+                                               (size_t) ts * C * 4, cudaMemcpyHostToDevice, P.s_h2d));
                     } else {
                         const size_t qo = k::q8p_bytes((size_t) off * C), ql = k::q8p_bytes((size_t) ts * C);
                         CU(cudaMemcpyAsync(P.q8_d0_ret + qo, P.hyq8 + qo, ql, cudaMemcpyHostToDevice, P.s_h2d));
@@ -12379,8 +12506,12 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
                 if (has_prev) {
                     CU(cudaStreamWaitEvent(g_s, P.ev_ret_sc[sc0 + sc], 0));
                     if (pf1_i32) {
-                        k::add_i32_to_f32_scale(W.tmp + (size_t) off * C, (const int32_t*) W.y32 + (size_t) off * C,
-                                                (size_t) ts * C, g_s);
+                        if (pf1_use_i24(T_mb, C))
+                            k::add_i24_to_f32_scale(W.tmp + (size_t) off * C,
+                                                    (const uint8_t*) W.y32 + (size_t) off * C * 4, (size_t) ts * C, g_s);
+                        else
+                            k::add_i32_to_f32_scale(W.tmp + (size_t) off * C, (const int32_t*) W.y32 + (size_t) off * C,
+                                                    (size_t) ts * C, g_s);
                     } else {
                         const size_t qo = k::q8p_bytes((size_t) off * C);
                         k::add_q8p_to_f32(W.tmp + (size_t) off * C, P.q8_d0_ret + qo, (size_t) ts * C, g_s);
@@ -12487,8 +12618,13 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
                 for (int sc = 0, off = 0; off < T; ++sc, off += sub_chunk) {
                     const int ts = std::min(sub_chunk, T - off);
                     if (pf1_i32) {
-                        CU(cudaMemcpyAsync((int32_t*) W.y32 + (size_t) off * C, (const int32_t*) P.hy + (size_t) off * C,
-                                           (size_t) ts * C * 4, cudaMemcpyHostToDevice, P.s_h2d));
+                        if (pf1_use_i24(T, C))
+                            CU(cudaMemcpyAsync((uint8_t*) W.y32 + (size_t) off * C * 4,
+                                               (const uint8_t*) P.hy + (size_t) off * C * 4,
+                                               k::hip_i24_bytes((size_t) ts * C), cudaMemcpyHostToDevice, P.s_h2d));
+                        else
+                            CU(cudaMemcpyAsync((int32_t*) W.y32 + (size_t) off * C, (const int32_t*) P.hy + (size_t) off * C,
+                                               (size_t) ts * C * 4, cudaMemcpyHostToDevice, P.s_h2d));
                     } else {
                         const size_t qo = k::q8p_bytes((size_t) off * C), ql = k::q8p_bytes((size_t) ts * C);
                         CU(cudaMemcpyAsync(P.q8_d0_ret + qo, P.hyq8 + qo, ql, cudaMemcpyHostToDevice, P.s_h2d));
@@ -12501,8 +12637,12 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
                 if (prev_deferred) {
                     CU(cudaStreamWaitEvent(g_s, P.ev_ret_sc[sc], 0));
                     if (pf1_i32) {
-                        k::add_i32_to_f32_scale(W.tmp + (size_t) off * C, (const int32_t*) W.y32 + (size_t) off * C,
-                                                (size_t) ts * C, g_s);
+                        if (pf1_use_i24(T, C))
+                            k::add_i24_to_f32_scale(W.tmp + (size_t) off * C,
+                                                    (const uint8_t*) W.y32 + (size_t) off * C * 4, (size_t) ts * C, g_s);
+                        else
+                            k::add_i32_to_f32_scale(W.tmp + (size_t) off * C, (const int32_t*) W.y32 + (size_t) off * C,
+                                                    (size_t) ts * C, g_s);
                     } else {
                         const size_t qo = k::q8p_bytes((size_t) off * C);
                         k::add_q8p_to_f32(W.tmp + (size_t) off * C, P.q8_d0_ret + qo, (size_t) ts * C, g_s);
