@@ -20,6 +20,8 @@
 #include "q4_dev_weights.h"
 #include <cstdint>
 #include <functional>
+#include <map>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -167,6 +169,38 @@ struct q4_fwd_lane {
     // reading the selection and the rows back, computing, and uploading
     uint64_t                       n_slots = 0, n_layers = 0;
     double                         s_read = 0.0, s_cpu = 0.0, s_up = 0.0;
+    bool                           wsl2_sycl_fast = false;  // WSL2 SYCL: zero-copy rows_pin + split moe_down overlap
+    // WSL2 SYCL post-only per-layer command graphs (T <= 4): pre[0] + post_lane[0..L-1] (41 graphs/T, ~66 MiB/T)
+    // fuse down_comb + hc_post + next layer attn/GDN + router + D2H copies into 1 graph launch per layer while
+    // keeping mid-layer moe_up/sh_down/moe_down_split(1) eager (overlapped behind CPU q4_lane_fitq_slots).
+    struct layer_graph_set {
+        std::vector<int>     pre;
+        std::vector<int>     mid_lane;
+        std::vector<int>     post_lane;
+        std::vector<uint8_t> split_down;
+    };
+    using layer_graph_key = std::tuple<int32_t, int32_t, uint32_t, int32_t, int32_t, int32_t, uint32_t, uintptr_t>;
+    bool                                       layer_graphs_ok = false;
+    std::map<layer_graph_key, layer_graph_set> layer_graphs;
+
+    void drop_graphs(q4_dev_ops * ops) noexcept {
+        if (ops != nullptr) {
+            auto free_one = [&](int g) {
+                if (g >= 0) {
+                    try {
+                        ops->graph_free(g);
+                    } catch (...) {
+                    }
+                }
+            };
+            for (const auto & kv : layer_graphs) {
+                for (int g : kv.second.pre) { free_one(g); }
+                for (int g : kv.second.mid_lane) { free_one(g); }
+                for (int g : kv.second.post_lane) { free_one(g); }
+            }
+        }
+        layer_graphs.clear();
+    }
 };
 
 struct q4_fwd {

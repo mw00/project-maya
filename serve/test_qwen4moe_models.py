@@ -433,18 +433,24 @@ class Catalog(unittest.TestCase):
             self.assertEqual(model_pull._qwen4_downloads(), {})
 
     @unittest.skipIf(S is None, "tools/qwen4moe_setup.py is not in this tree")
-    def test_the_26_offered_quants_of_the_manifest_in_the_tree(self):
-        got = model_pull._qwen4_downloads()             # (tools/qwen4/download.json: 22 unsloth + 4 ISTA-DASLab)
+    def test_the_27_offered_quants_of_the_manifest_in_the_tree(self):
+        got = model_pull._qwen4_downloads()             # (tools/qwen4/download.json: 1 FITQ + 22 unsloth + 4 ISTA-DASLab)
         self.assertEqual(list(got), [n.lower() for n in S.OFFERED])
-        c = self.cat(rows=got)
-        self.assertEqual(len(c), 26)
+        with mock.patch.object(model_pull, "_qwen4_fitq_runs", return_value=(True, "")):
+            c = self.cat(rows=got)
+        self.assertEqual(len(c), 27)
+        self.assertEqual(next(iter(c)), "qwen4-fitq-4.0bpw")
+        self.assertTrue(c["qwen4-fitq-4.0bpw"]["top"])
+        self.assertTrue(c["qwen4-fitq-4.0bpw"]["recommended"])
+        self.assertEqual(c["qwen4-fitq-4.0bpw"]["by"], "peasantsmith")
+        self.assertEqual(c["qwen4-fitq-4.0bpw"]["size_gb"], 30.2)
         self.assertEqual(c["qwen4-ud-q4_k_xl"]["size_gb"], 36.2)
         self.assertEqual(c["qwen4-ud-q8_k_xl"]["name"], "Qwen4-35B-A3B · UD-Q8_K_XL")   # (the largest offered)
         self.assertEqual(c["qwen4-gsq-rco-iq2_s"]["by"], "ISTA-DASLab")
         self.assertEqual(c["qwen4-gsq-rco-iq2_s"]["size_gb"], 35.1)
         self.assertEqual(c["qwen4-gsq-rco-iq3_s"]["by"], "ISTA-DASLab")
         self.assertEqual(c["qwen4-gsq-rco-iq3_s"]["size_gb"], 38.4)
-        self.assertEqual([r["by"] for r in c.values()], ["unsloth"] * 22 + ["ISTA-DASLab"] * 4)
+        self.assertEqual([r["by"] for r in c.values()], ["peasantsmith"] + ["unsloth"] * 22 + ["ISTA-DASLab"] * 4)
 
     @unittest.skipIf(S is None, "tools/qwen4moe_setup.py is not in this tree")
     def test_bf16_is_not_offered_but_its_files_still_load(self):

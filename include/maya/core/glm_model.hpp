@@ -402,6 +402,7 @@ public:
         int rank = 0, n = 1;
         int h0 = 0, h1 = 0;
         std::vector<int> f0, f1;   // per layer (absolute index)
+        int v0 = 0, v1 = 0;        // output.weight row slice [v0, v1) when sharded (0..0 = whole on head)
         bool head = false;
     };
     TpSlice tp_;
@@ -409,8 +410,12 @@ public:
     struct GlmTpGroup* tpg_ = nullptr;   // the host side (owned by member 0)
     unsigned tp_seq_ = 0;             // this member's all-reduce count (the host counts the same)
     bool tp_on() const { return tp_.n > 1; }
+    bool tp_p2p_on() const;
     bool load_pack_tp(const std::string& pack_dir, int64_t max_ctx, const std::vector<int>& devs, std::string& err);
-    bool tp_plan(const std::string& pack_dir, int n, std::vector<TpSlice>& out, std::string& err);
+    bool tp_plan(const std::string& pack_dir, int n, std::vector<TpSlice>& out, std::string& err,
+                 bool shard_head = false, double* max_member_bytes = nullptr);
+    bool tp_plan_fits(const std::string& pack_dir, int64_t max_ctx, const std::vector<int>& devs, bool& p2p_ok,
+                      bool& fits);
     /// a loaded tensor's TP cut: 0 whole, 1 rows [a0, a1), 2 columns [a0, a1) (elements of ne0), 3 not on this member
     struct TpCut {
         int mode = 0;
@@ -418,8 +423,31 @@ public:
     };
     TpCut tp_cut(const std::string& name) const;
     void tp_all_reduce(float* buf, cudaStream_t s);
+    void tp_all_reduce_rows(float* buf, int T, cudaStream_t s);
+    void tp_run_parallel(const std::function<void(int)>& fn);
     bool fast_token_tp(int32_t token, std::string& err);
+    bool prefill_run_tp(const std::vector<int32_t>& tokens, std::string& err);
     void tp_destroy();
+    std::vector<Glm5Model*> all_parts() {
+        std::vector<Glm5Model*> out;
+        if (tp_on() && !tp_peers_.empty()) {
+            out.push_back(this);
+            for (auto& m : tp_peers_) out.push_back(m.get());
+        } else {
+            for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) out.push_back(m);
+        }
+        return out;
+    }
+    std::vector<const Glm5Model*> all_parts() const {
+        std::vector<const Glm5Model*> out;
+        if (tp_on() && !tp_peers_.empty()) {
+            out.push_back(this);
+            for (const auto& m : tp_peers_) out.push_back(m.get());
+        } else {
+            for (const Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) out.push_back(m);
+        }
+        return out;
+    }
     // parallel split load: parts take the RAM budget in part order, then pin their RAM tiers in part order too
     // (wait_pin / pass_pin); CPU lane setup waits until all have loaded
     struct SplitLoad {

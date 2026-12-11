@@ -2317,6 +2317,11 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         }
 #if defined(Q4_GPU_CUDA) || (defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU))
         if (attnfast_ && any_fast_.load(std::memory_order_relaxed) && q4g_qsa_score_fast_supported(a.sel)) {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+            if (q4g_p4_compiled() && q4g_p4_cur_dev() && q4g_p4_qsa_score_dec(st(l), a.sel, a.max_pools)) {
+                return;
+            }
+#endif
             q4g_qsa_score_fast(st(l), a.sel, a.max_pools);
             return;
         }
@@ -2326,6 +2331,11 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     void attn(const q4_launch & l, const q4a_attn & a) override {
         pf_span pf(*this, l, PF_ATTN, a.seq.T_cap > 8);
         if (attnfast_ && any_fast_.load(std::memory_order_relaxed) && q4g_attn_fast_supported(a)) {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+            if (q4g_p4_compiled() && q4g_p4_cur_dev() && q4g_p4_attn_dec(st(l), a)) {
+                return;
+            }
+#endif
             q4g_attn_fast(st(l), a);
             return;
         }

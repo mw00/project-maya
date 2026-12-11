@@ -387,12 +387,15 @@ class Picker(unittest.TestCase):
         return got
 
     def test_not_listed_until_published(self):
-        got = self.rows()
+        with patch.object(maya, "qwen4_fitq_runs_here", return_value=True):
+            got = self.rows()
         self.assertNotIn("Hy4-Flash", got["rows"])
-        self.assertEqual(got["rows"][-5:], ["Qwen-3.8-Flash-Next", "Qwen4-35B-A3B", "Ling-3.2-air", "Inkling 2 Small",
-                                            "Inkling 2 Mini"])   # (as before, Qwen4-35B-A3B's row after Qwen-3.8's;
-        #  Inkling-2-Mini's preview the last row)
-        self.assertEqual(got["family"], "glm")
+        self.assertEqual(got["rows"][0], "Qwen4-35B-A3B")            # (FITQ live: Qwen4 first and recommended)
+        self.assertEqual(got["rows"][-4:], ["Qwen-3.8-Flash-Next", "Ling-3.2-air", "Inkling 2 Small",
+                                            "Inkling 2 Mini"])       # (Inkling-2-Mini's preview the last row)
+        self.assertEqual(got["family"], "qwen4moe")
+        with patch.object(maya, "qwen4_fitq_runs_here", return_value=False):
+            self.assertEqual(self.rows()["family"], "glm")
 
     def test_listed_once_published(self):
         got = self.rows(man=manifest())

@@ -26,8 +26,8 @@ constexpr int q4k_qsa_p4_bm = 16;
 constexpr int q4k_qsa_p4_bn = 32;
 
 Q4_HD size_t q4k_qsa_p4_lds() {
-    // s_K[32][128] float = 16384 B
-    return (size_t) q4k_qsa_p4_bn * 128u * sizeof(float);
+    // s_K[32][128] float (16384 B) + s_raw[32 * 136] (4352 B for coalesced uint4 Q8_0 staging)
+    return (size_t) q4k_qsa_p4_bn * 128u * sizeof(float) + (size_t) q4k_qsa_p4_bn * 136u;
 }
 
 template <int NT>
@@ -57,10 +57,52 @@ Q4_DEV void q4k_qsa_score_p4(const q4_item & it, unsigned char * lds, const q4a_
     const int      lane = tid & 31;  // 0..31 -> 4 dims (lane + 32*k) & output pool lane
     const uint32_t kt   = a.kv.kv_type;
 
-    float * const s_K = reinterpret_cast<float *>(lds);
+    float * const   s_K   = reinterpret_cast<float *>(lds);
+    uint8_t * const s_raw = lds + (size_t) q4k_qsa_p4_bn * 128u * sizeof(float);
 
-    // Stage 32 pool keys x 128 floats into SMEM (256 threads = 32 pools x 8 segs of 16 elements)
-    {
+    // Stage 32 pool keys x 128 floats into SMEM (256 threads = 32 pools x 8 segs of 16 elements).
+    // For Q8_0 with contiguous 32-pool strips inside a KV page, load via coalesced uint4/uint2 first.
+    const int pools_per_page = a.kv.page_cells / a.kp;
+    if (kt == q4a_kv_q8_0 && pools_per_page >= q4k_qsa_p4_bn && (pools_per_page & (q4k_qsa_p4_bn - 1)) == 0) {
+        const int             n_live = (nv_max - pbase) < q4k_qsa_p4_bn ? (nv_max - pbase) : q4k_qsa_p4_bn;
+        const uint8_t * const base   = q4a_pool_key(a.kv, st.slot, pbase, a.kp, 128);
+        if (n_live == q4k_qsa_p4_bn) {
+            const uint4 * const src4 = reinterpret_cast<const uint4 *>(base);
+            uint4 * const       dst4 = reinterpret_cast<uint4 *>(s_raw);
+            dst4[tid]                = src4[tid];
+            if (tid < 16) {
+                dst4[256 + tid] = src4[256 + tid];
+            }
+        } else {
+            const int           n_u2 = n_live * 17;
+            const uint2 * const src2 = reinterpret_cast<const uint2 *>(base);
+            uint2 * const       dst2 = reinterpret_cast<uint2 *>(s_raw);
+            for (int i = tid; i < n_u2; i += NT) {
+                dst2[i] = src2[i];
+            }
+        }
+        q4_sync(it);
+        const int     p_loc = tid >> 3;
+        const int     seg   = tid & 7;
+        const int     d0    = seg << 4;
+        float * const dst   = s_K + p_loc * 128 + d0;
+        if (p_loc >= n_live) {
+            Q4_UNROLL for (int i = 0; i < 16; ++i) {
+                dst[i] = 0.0f;
+            }
+        } else {
+            const int        blk = seg >> 1;
+            const int        hlf = (seg & 1) << 4;
+            const uint8_t *  bp  = s_raw + p_loc * 136 + blk * 34;
+            const float      sc  = q4_f16_to_f32(*reinterpret_cast<const uint16_t *>(bp));
+            const uint16_t * qp2 = reinterpret_cast<const uint16_t *>(bp + 2 + hlf);
+            Q4_UNROLL for (int i = 0; i < 8; ++i) {
+                const uint16_t v2 = qp2[i];
+                dst[2 * i + 0]    = (float) (int8_t) (v2 & 0xffu) * sc;
+                dst[2 * i + 1]    = (float) (int8_t) (v2 >> 8) * sc;
+            }
+        }
+    } else {
         const int             p_loc   = tid >> 3;
         const int             seg     = tid & 7;
         const int             p       = pbase + p_loc;

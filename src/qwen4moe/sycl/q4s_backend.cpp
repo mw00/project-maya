@@ -73,6 +73,8 @@ void        q4s_fitq_moe_up(sycl::queue & q, const q4a_moe & a, float * scratch,
                             const q4_gpu_caps * caps, bool fast);
 void        q4s_fitq_moe_down(sycl::queue & q, const q4a_moe & a, float * scratch, uint64_t scratch_floats,
                               const q4_gpu_caps * caps, bool fast);
+bool        q4s_fitq_moe_down_split(sycl::queue & q, const q4a_moe & a, float * scratch, uint64_t scratch_floats,
+                                    const q4_gpu_caps * caps, bool fast, int phase);
 bool        q4s_fitq_moe_pf_up(sycl::queue & q, const q4a_moe & a, float * scratch, uint64_t scratch_floats,
                                const q4_gpu_caps * caps, bool fast, bool bf16_out = false);
 bool        q4s_fitq_moe_pf_down_can_bf16(sycl::queue & q, const q4a_moe & a, const q4_gpu_caps * caps);
@@ -1192,6 +1194,35 @@ class q4s_ops final : public q4s_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         });
     }
 
+    bool fitq_moe_down_split(const q4_launch & l, const q4a_moe & a, int phase) override {
+#if defined(__linux__)
+        if (a.down.type != q4::T_FITQ) {
+            return false;
+        }
+        ensure_fitq_checked(l.dev);
+        const bool use_fast = fitq_fast_ && fast_;
+        if (!use_fast || a.T <= 0 || a.T > 8) {
+            return false;
+        }
+        const q4_gpu_caps & gc    = gpu_caps(l.dev);
+        const uint64_t      min_f = q4_fitq_moe_min_floats(a.T, a.k_il, a.n_ff, a.n_embd, use_fast, &gc);
+        if ((size_t) l.dev >= fitq_n_.size() || fitq_n_[(size_t) l.dev] < min_f) {
+            return false;
+        }
+        uint64_t      cap_f = 0;
+        float *       buf   = fitq_buf(l.dev, min_f, cap_f);
+        sycl::queue & q     = queue(l);
+        bool          ok    = false;
+        pf_span       sp(q, PF_MOE_DOWN);
+        q4s_run("moe_down_split", [&] { ok = q4s_fitq_moe_down_split(q, a, buf, cap_f, &gc, use_fast, phase); });
+        return ok;
+#else
+        (void) l;
+        (void) a;
+        (void) phase;
+        return false;
+#endif
+    }
     void moe_down(const q4_launch & l, const q4a_moe & a) override {
         sycl::queue & q = queue(l);
         pf_span sp(q, PF_MOE_DOWN);

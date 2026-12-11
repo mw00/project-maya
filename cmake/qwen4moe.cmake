@@ -546,6 +546,9 @@ if(MAYA_QWEN4MOE)
     endif()
     target_link_options(q4_sycl PUBLIC -fsycl -fsycl-targets=${_q4_sycl_targets} ${_q4_fp_device_link})
     target_link_libraries(q4_sycl PUBLIC q4_core)
+    if(UNIX AND NOT APPLE)
+      target_link_libraries(q4_sycl PUBLIC ${CMAKE_DL_LIBS})
+    endif()
     if(MSVC)  # icx (cl mode) names the SYCL runtime only in objects compiled with -fsycl, but its -fsycl link registers
               # q4_sycl's device images in every program that links q4_sycl, whether the program calls it or not
               # (sycl.lib: the release runtime; a Debug build would need sycld.lib)

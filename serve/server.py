@@ -1457,8 +1457,28 @@ class StrataEngine:
             return True
         if line.startswith("NOTE "):
             print("[maya] " + line[5:].strip(), flush=True)
+            if line.startswith("NOTE reuse-check "):
+                self._reuse_note(line)
             return True
         return False
+
+    def _reuse_note(self, line: str, turns=None) -> None:
+        """MAYA_REUSE_CHECK=1: the engine's reuse-check line (maya-ds4's DS4_REUSE_CHECK=1) read against its
+        request's turns (Service.reuse_turns; one conversation: `turns`, --parallel: by its rid) - the line that says
+        which turn its first difference falls in.  Never raises: it runs on the engine's output thread."""
+        if not reuse_check_on():
+            return
+        try:
+            f = dict(kv.split("=", 1) for kv in line.split()[2:] if "=" in kv)
+            rid = int(f.get("rid", "-1"))
+            if turns is None:
+                turns = self.__dict__.get("_reuse_turns", {}).get(rid)
+            if not turns:
+                return
+            print(reuse_check_text(turns["turns"], turns["n"], int(f["first_diff"]), rid, int(f.get("reused", "-1"))),
+                  flush=True)
+        except Exception as e:   # (a line this server does not know: said, never fatal)
+            print(f"[maya] reuse-check: the engine's line was not read ({type(e).__name__})", flush=True)
 
     def death_note(self) -> str:
         """Why the engine most likely ended, from the end of its log: its own watchdog (issue #29), a GPU's fault it
@@ -1953,6 +1973,8 @@ class StrataEngine:
                     self._parse_stat(line)
                 elif line.startswith("NOTE "):                # what happens to the kept conversations
                     print("[maya] " + line[5:].strip(), flush=True)
+                    if line.startswith("NOTE reuse-check "):  # (MAYA_REUSE_CHECK: this request's own)
+                        self._reuse_note(line, (sampling or {}).get("_turns"))
                 elif line.startswith("DP "):                 # the drafts' split, right before this request's DONE
                     self._parse_dp(line)
                 elif line.startswith("DONE"):
@@ -2079,6 +2101,9 @@ class StrataEngine:
         rid = next(self._rids)
         ends0 = self._asked_end()                         # (_ended_itself: what the server asked of the engine)
         q: queue.Queue = queue.Queue()
+        turns = (sampling or {}).get("_turns")             # (MAYA_REUSE_CHECK: _route reads its reuse-check line)
+        if turns is not None:
+            self.__dict__.setdefault("_reuse_turns", {})[rid] = turns
         with self._routes_lock:
             self._routes[rid] = q
         self._tls.rid = rid
@@ -2209,6 +2234,7 @@ class StrataEngine:
                 if self._routes.get(rid) is q:                # (a restarted engine's table may hold another one)
                     del self._routes[rid]
             self.__dict__.get("_paused", set()).discard(rid)
+            self.__dict__.get("_reuse_turns", {}).pop(rid, None)
             self._tls.rid = None
 
     def pause(self, keep: bool = False):
@@ -3216,6 +3242,81 @@ def deepseek_restore_points_fast(ids, user_id, system_id=None, tail=512, least=N
     return out
 
 
+# MAYA_REUSE_CHECK=1: a long conversation read again from far back although the engine held it.  The DeepSeek
+# engine's DS4_REUSE_CHECK=1 says, for each request, where its prompt first differs from the states it holds
+# (`NOTE reuse-check rid=<id> ... first_diff=<n> ...`); the server names the turn of the conversation as rendered that
+# token falls in - its place among the turns, its role, how deep into it - so a change a client made to its history
+# shows without its text.  Off by default; off, nothing is computed and no line is added.
+def reuse_check_on() -> bool:
+    """MAYA_REUSE_CHECK=1: the reuse-check lines (anything else: off)."""
+    return os.environ.get("MAYA_REUSE_CHECK", "") == "1"
+
+
+def deepseek_turns(ids, openers: dict, tool_head=(), think_end=None) -> list:
+    """The turns of a DeepSeek prompt as the template rendered it -> [(start, role, think_end_at), ...] in order.  A
+    turn opens with its role's special token (openers: id -> role; <｜System｜>, <｜User｜>, <｜Assistant｜>,
+    <｜latest_reminder｜>), the template's own and never a message's text (render_ids).  So the tool results after an
+    answer and a user message after them are one user turn, as DeepSeek renders them (merge_tool_messages), and the
+    prompt's last turn is the open answer's <｜Assistant｜>.  A user turn whose first block is a tool result (its ids
+    start with tool_head, <tool_result>'s leading pieces) is "tool".  think_end_at: an assistant turn's </think> (-1:
+    none).  By list.index, a pass an opener (DeepSeek's tokenizer: 6.5 ms for 190K ids, 399 turns, measured)."""
+    ids = ids if isinstance(ids, list) else list(ids)
+    found = []
+    for oid, role in openers.items():
+        if oid is None:
+            continue
+        i = -1
+        while True:
+            try:
+                i = ids.index(oid, i + 1)
+            except ValueError:
+                break
+            found.append((i, role))
+    found.sort()
+    head, turns = list(tool_head), []
+    for k, (s, role) in enumerate(found):
+        end = found[k + 1][0] if k + 1 < len(found) else len(ids)
+        if role == "user" and head and ids[s + 1:s + 1 + len(head)] == head:
+            role = "tool"
+        te = -1
+        if role == "assistant" and think_end is not None:
+            try:
+                te = ids.index(think_end, s + 1, end)
+            except ValueError:
+                pass
+        turns.append((s, role, te))
+    return turns
+
+
+def turn_at(turns: list, pos: int) -> tuple:
+    """(k, role, into, part) of token `pos` in deepseek_turns' turns: k counts from 1 (0: before the first turn, the
+    BOS), into = pos - its turn's opener, part = "reasoning" (up to its </think>) or "answer" (after it) in an
+    assistant turn that has a </think>, else ""."""
+    k = bisect.bisect_right([t[0] for t in turns], pos)
+    if k == 0:
+        return 0, "start", pos, ""
+    s, role, te = turns[k - 1]
+    part = ("answer" if pos > te else "reasoning") if role == "assistant" and te >= 0 else ""
+    return k, role, pos - s, part
+
+
+def reuse_check_text(turns: list, n: int, first_diff: int, rid=None, reused=None) -> str:
+    """The server's reuse-check line for the engine's: where first_diff (and the reuse the engine took) fall in
+    the conversation as rendered.  Positions, roles and counts only - no text, no token ids."""
+    def where(pos, short=False):
+        if pos >= n:   # (an identical prompt sent again; or a continuation's longer prompt - the server's own call)
+            return f"the end of the {n}-token prompt or past it (no difference inside it)"
+        k, role, into, part = turn_at(turns, pos)
+        return (f"message #{k}{'' if short else f' of {len(turns)}'} (role {role}{', ' + part if part else ''}, "
+                f"{into} tokens into that message)")
+    s = f"[maya] reuse-check: first_diff token {first_diff} = {where(first_diff)}"
+    if reused is not None and reused >= 0:
+        s += f"; reused {reused} = " + (where(reused, True) if reused > 0 else "none")
+    if rid is not None and rid >= 0:
+        s += f"; rid {rid}"
+    return s
+
+
 class Detokenizer:
     """Incremental decode: each token's bytes go through an incremental UTF-8 decoder, which emits the complete
     characters and holds a multi-byte character split across tokens until it is complete (invalid bytes become
@@ -3539,6 +3640,21 @@ class Service:
             return self.tok.encode(prompt + suffix, parse_special=True)
         prompt, plain = unmark_literals(prompt, self.literals)
         return self.tok.encode(prompt + suffix, parse_special=True, plain=plain)
+
+    def reuse_turns(self, ids) -> dict:
+        """MAYA_REUSE_CHECK=1: a DeepSeek prompt's turns (deepseek_turns) for the engine's reuse-check line ->
+        {"n": len(ids), "turns": [...]}.  The openers' ids and <tool_result>'s leading pieces are found once."""
+        spec = getattr(self, "_ds_turn_spec", None)
+        if spec is None:
+            def one(s):
+                v = self.tok.encode(s, parse_special=True)
+                return v[0] if len(v) == 1 else None
+            openers = {one("<｜System｜>"): "system", one("<｜User｜>"): "user", one("<｜Assistant｜>"): "assistant",
+                       one("<｜latest_reminder｜>"): "latest_reminder"}
+            head = list(self.tok.encode("<tool_result>"))
+            spec = self._ds_turn_spec = (openers, head[:-1] or head)   # (its last piece may join the result's text)
+        openers, head = spec
+        return {"n": len(ids), "turns": deepseek_turns(ids, openers, head, self.think_end_id)}
 
     def set_shared(self, defaults) -> dict:
         """The Chat settings every client gets for what it leaves out; {} / None = clients use their own again."""
@@ -4407,6 +4523,13 @@ class Service:
                  "vram_used": "Expert slots in use in VRAM", "vram_slots": "Expert slots in VRAM",
                  "ram_used": "Expert slots in use in RAM", "ram_slots": "Expert slots in RAM"}
     PROM_STAT_COUNTERS = {"eg_lookup_rows", "eg_lookup_hits", "eg_lookup_reads"}
+    # the DeepSeek engine's turns by how many answers shared them (--parallel's STAT, #1352): a round's tokens and time
+    # by the answers in it, a prompt piece's by the answers beside it (0: read alone) - totals since the engine started
+    PROM_TURNS = {"dec_tok": ("maya:decode_tokens_total", "Tokens written in rounds of that many answers", 1),
+                  "dec_ms": ("maya:decode_seconds_total", "Time of the rounds of that many answers", 1000),
+                  "pp_tok": ("maya:read_tokens_total", "Prompt tokens read with that many answers beside", 1),
+                  "pp_ms": ("maya:read_seconds_total", "Time of the prompt pieces read with that many answers beside",
+                            1000)}
 
     def prometheus(self) -> str:
         """GET /metrics/prometheus: the totals and what is running in Prometheus' text format, under llama-server's
@@ -4469,13 +4592,24 @@ class Service:
         rows += [(f"maya:engine_{k}", "counter" if k in self.PROM_STAT_COUNTERS else "gauge", h, stat[k])
                  for k, h in self.PROM_STAT.items()
                  if isinstance(stat.get(k), (int, float)) and not isinstance(stat.get(k), bool)]
+        turns = sorted((name, int(n), v) for k, v in stat.items() for name, _, n in [k.rpartition("_")]
+                       if name in self.PROM_TURNS and n.isdigit() and isinstance(v, (int, float)))
+        for name, n, v in turns:
+            metric, help_, unit = self.PROM_TURNS[name]
+            rows.append((f'{metric}{{answers="{n}"}}', "counter", help_, v / unit))
         for category, values in (("cache", self.responses.stats()), ("jobs", self.response_jobs.stats())):
             gauges = {"entries", "blocks", "bytes", "inflight_bytes", "peak_inflight_bytes", "max_entries",
                       "max_bytes", "ttl_s", "records", "running", "queued", "event_bytes", "readers"}
             rows += [(f"maya:responses_{category}_{key}", "gauge" if key in gauges else "counter",
                       f"Responses {category} {key}", value) for key, value in values.items()]
-        return "".join(f"# HELP {name} {help_}\n# TYPE {name} {kind}\n{name} {value}\n"
-                       for name, kind, help_, value in rows)
+        out, said = [], set()
+        for name, kind, help_, value in rows:   # (a labelled metric's HELP and TYPE once, before its first series)
+            base = name.split("{", 1)[0]
+            if base not in said:
+                said.add(base)
+                out.append(f"# HELP {base} {help_}\n# TYPE {base} {kind}\n")
+            out.append(f"{name} {value}\n")
+        return "".join(out)
 
     def v1_status(self) -> dict:
         """GET /v1/status: what this server is and does, for a client that would rather ask than guess (a front-end
@@ -4633,7 +4767,7 @@ class Service:
                 given["_blocked"] = {**(given["_blocked"] or {}), "_keep": keep + (loop_guard.said_before(asked),)}
         if getattr(self.template, "hy4", False) and getattr(self, "vision", None) is None:
             messages = hy4_tool_pictures_noted(messages)   # (a tool result's picture: a text note, not a 400)
-        ids = self._as_written(self.render_ids(messages, tools, kwargs, prefill))   # (Qwen3.x: the model's own ids)
+        ids = self._as_written(self.render_ids(messages, tools, kwargs, prefill))   # (Qwen3.x / Hy4: the model's own ids)
         self.embeddings.path = None
         media = media_of(messages)
         if media and self.text_only() and getattr(self.template, "glm_dsa", False) and \
@@ -4972,19 +5106,26 @@ class Service:
                 self.fifo.leave(place)
 
     @staticmethod
-    def lowered_think_budget(budget: int, max_new, forced: int = 1) -> tuple[int, int | None]:
+    def lowered_think_budget(budget: int, max_new, forced: int = 1, *,
+                             reserve_answer: bool = False) -> tuple[int, int | None]:
         """-> (budget, soft) for a request whose output limit is `max_new` (None or 0: none): `forced` tokens of the
         close count toward that limit (</think>: 1; Inkling 2's segment end, message opening and text segment: 3).  A
         limit of THINK_TINY_LIMIT or less lowers the budget (a side request such as a title must still get an answer:
-        a reserve is kept for it); a larger one is the client's cap on the whole output and leaves it.  Otherwise
-        `soft` is the budget at which the reasoning is closed at its next sentence or line end, and `budget` the hard
-        one THINK_GRACE tokens later (at most half the room the limit leaves after it; no room: no soft, #613)."""
+        a reserve is kept for it); a larger one is the client's cap on the whole output and leaves it unless
+        `reserve_answer` is set (Qwen4: keeps a quarter of `max_new`, 512..8192 tokens, so a client's `max_tokens` at
+        or below the thinking budget still closes the thinking and leaves room for the answer) or
+        MAYA_GLM_ANSWER_RESERVE is on.  Otherwise `soft` is the budget at which the reasoning is closed at its next
+        sentence or line end, and `budget` the hard one THINK_GRACE tokens later (at most half the room the limit
+        leaves after it; no room: no soft, #613)."""
         if max_new and int(max_new) <= THINK_TINY_LIMIT:
             reserve_floor = max(0, int(os.environ.get("MAYA_GLM_THINK_RESERVE", "1024") or 1024))
             reserve = max(int(max_new) // 4, min(reserve_floor, max(1, int(max_new) // 2)))
             return max(1, min(budget, int(max_new) - reserve - forced)), None
         if max_new and (os.environ.get("MAYA_GLM_ANSWER_RESERVE") or "").strip().lower() in ("1", "true", "on", "yes"):
             reserve = min(max(int(max_new) * 2 // 5, 512), 2048)
+            budget = max(1, min(budget, int(max_new) - reserve - forced))
+        elif max_new and reserve_answer:
+            reserve = min(max(int(max_new) // 4, 512), 8192)
             budget = max(1, min(budget, int(max_new) - reserve - forced))
         room = (int(max_new) - budget - forced) // 2 if max_new else THINK_GRACE
         grace = max(0, min(THINK_GRACE, room))
@@ -5061,8 +5202,23 @@ class Service:
 
     def _note_written(self, ids, produced, emb) -> None:
         """A finished answer's tokens as the engine read and wrote them (prompt + answer up to its end-of-turn token),
-        for _as_written: Qwen3.x templates, text prompts, answers that ended at a stop token.  The last 4 kept."""
-        if not getattr(self.template, "qwen", False) or emb or not produced or produced[-1] not in self.stop_ids or \
+        for _as_written: Qwen3.x always, Hy4 with MAYA_HY4_REPLY_REUSE=1, GLM with MAYA_GLM_REPLY_REUSE=1,
+        IK2 with MAYA_IK2_REPLY_REUSE=1, Ling with MAYA_LING_REPLY_REUSE=1, DS4 with MAYA_DS4_REPLY_REUSE=1,
+        MiniMax with MAYA_MM3_REPLY_REUSE=1, text prompts, answers ended at a stop token.  The last 4 kept."""
+        hy4 = getattr(self.template, "hy4", False)
+        glm = getattr(self.template, "glm_effort", False) or getattr(self.template, "glm_dsa", False)
+        ik2 = getattr(self.template, "inkling", False)
+        ling = getattr(self.template, "ling", False)
+        ds4 = getattr(self.template, "deepseek", False)
+        mm3 = getattr(self.template, "minimax", False)
+        written = getattr(self.template, "qwen", False) or \
+                  (hy4 and os.environ.get("MAYA_HY4_REPLY_REUSE", "0") == "1") or \
+                  (glm and os.environ.get("MAYA_GLM_REPLY_REUSE", "0") == "1") or \
+                  (ik2 and os.environ.get("MAYA_IK2_REPLY_REUSE", "0") == "1") or \
+                  (ling and os.environ.get("MAYA_LING_REPLY_REUSE", "0") == "1") or \
+                  (ds4 and os.environ.get("MAYA_DS4_REPLY_REUSE", "0") == "1") or \
+                  (mm3 and os.environ.get("MAYA_MM3_REPLY_REUSE", "0") == "1")
+        if not written or emb or not produced or produced[-1] not in self.stop_ids or \
                 not hasattr(self.tok, "token_bytes"):
             return
         seq = list(ids) + list(produced)
@@ -5075,7 +5231,7 @@ class Service:
         left the session at the first such spot and the engine read the rest of the answer again (an ISO-8601 parser's
         thinking: 2,055 of 2,134 tokens).  Where the new prompt holds a remembered answer's text byte for byte (and
         the same special tokens), the engine's ids go in its place - the text the model reads is unchanged.  Qwen3.x
-        templates only (_note_written).  Anything unexpected: the prompt as rendered (never a failed request)."""
+        templates for Qwen3.x / Hy4 / GLM / IK2 / Ling / DS4 (_note_written).  Anything unexpected: the prompt as rendered (never a failed request)."""
         try:
             return self._as_written_ids(new)
         except Exception as e:  # noqa: BLE001
@@ -5083,6 +5239,14 @@ class Service:
             return new
 
     def _as_written_ids(self, new: list[int]) -> list[int]:
+        hy4 = getattr(self.template, "hy4", False)
+        glm = getattr(self.template, "glm_effort", False) or getattr(self.template, "glm_dsa", False)
+        ik2 = getattr(self.template, "inkling", False)
+        ling = getattr(self.template, "ling", False)
+        ds4 = getattr(self.template, "deepseek", False)
+        mm3 = getattr(self.template, "minimax", False)
+        family = "hy4" if hy4 else "glm" if glm else "ik2" if ik2 else "ling" if ling else "ds4" if ds4 else "mm3" if mm3 else ""
+        debug = os.environ.get("MAYA_REPLY_REUSE_DEBUG") == "1"
         for plen, seq in getattr(self, "_written", None) or []:
             m = min(len(new), len(seq))
             k = 0
@@ -5091,7 +5255,42 @@ class Service:
             if k == len(seq):
                 return new                    # (it goes on from all of it already)
             if k < plen:
-                continue                      # (it left that conversation before the answer: not this one)
+                # A turn whose head may have been re-tokenized: report it before the text splice is tried.
+                if debug and family:
+                    sp_ids = self._special_ids()
+                    print(f"[maya] {family}: k<plen: old answer re-tokenized, trying the text splice: k={k} plen={plen} "
+                          f"token={new[k] if k < len(new) else None}/{seq[k] if k < len(seq) else None} "
+                          f"special={new[k] in sp_ids if k < len(new) else None}/{seq[k] in sp_ids if k < len(seq) else None} "
+                          f"new={self.tok.decode(new[max(0, k - 40):k + 40])!r} "
+                          f"kept={self.tok.decode(seq[max(0, k - 40):k + 40])!r}", flush=True)
+                # An older answer in the head can come back with different token boundaries: the same text,
+                # other ids before this turn's answer. The text splice below covers that case too.
+                if not family:
+                    continue                  # no answer to compare for this template
+            sp = self._special_ids()
+            if family:
+                # a client may trim the reasoning's whitespace: compare the answer's text without it
+                ei = next((x for x in range(k, len(new)) if new[x] in self.stop_ids), len(new))
+                ej = next((x for x in range(k, len(seq)) if seq[x] in self.stop_ids), len(seq))
+                new_text = re.sub(r"\s+", "", self.tok.decode(new[k:ei]))
+                kept_text = re.sub(r"\s+", "", self.tok.decode(seq[k:ej]))
+                new_special = [t for t in new[k:ei] if t in sp]
+                kept_special = [t for t in seq[k:ej] if t in sp]
+                if ei > k and ej > k and new_text == kept_text and new_special == kept_special:
+                    print(f"[maya] {family}: {ej - k} answer ids kept as written", flush=True)
+                    return seq[:ej] + new[ei:]
+                if debug:
+                    j = next((i for i, (a, b) in enumerate(zip(new_text, kept_text)) if a != b),
+                             min(len(new_text), len(kept_text)))
+                    a = new_text[j] if j < len(new_text) else None
+                    b = kept_text[j] if j < len(kept_text) else None
+                    print(f"[maya] {family}: splice missed: k={k} plen={plen} new_stop={ei} kept_stop={ej} "
+                          f"text={len(new_text)}/{len(kept_text)} first_diff={j} new={a!r} {new_text[max(0, j - 40):j + 40]!r} "
+                          f"kept={b!r} {kept_text[max(0, j - 40):j + 40]!r} "
+                          f"token={new[k] if k < len(new) else None}/{seq[k] if k < len(seq) else None} "
+                          f"special_new={new_special[:8]}({len(new_special)}) "
+                          f"special_kept={kept_special[:8]}({len(kept_special)})", flush=True)
+                continue
             tb = self.tok.token_bytes
             want = b"".join(tb(t) for t in seq[k:])
             got, j = 0, k
@@ -5100,7 +5299,6 @@ class Service:
                 j += 1
             if got != len(want) or b"".join(tb(t) for t in new[k:j]) != want:
                 continue
-            sp = self._special_ids()
             if [t for t in seq[k:] if t in sp] != [t for t in new[k:j] if t in sp]:
                 continue
             return seq + new[j:]
@@ -5285,7 +5483,7 @@ class Service:
             try:
                 for t in gen:
                     if t is not None and t in self.stop_ids:   # (the caller may stop reading right at it)
-                        self._note_written(ids, produced + [t], emb)   # (Qwen3.x: the next history in these ids)
+                        self._note_written(ids, produced + [t], emb)   # (Qwen3.x / Hy4: the next history in these ids)
                     if guard is None:
                         yield t
                     elif t is None:
@@ -5583,7 +5781,8 @@ class Service:
                 if budgeted:
                     # Inkling: the forced close is its segment's end, the next message's opening and the text segment
                     think_budget, soft = self.lowered_think_budget(
-                        think_budget, max_new, len(self.think_close_ids) + 1 if ink_think else 1)
+                        think_budget, max_new, len(self.think_close_ids) + 1 if ink_think else 1,
+                        reserve_answer=bool(getattr(self.template, "qwen4", False)))
                 if ink_think:
                     # (the engine closes the segment in its decode, GEN's think_*: StrataEngine.sampling_keys; the
                     #  forced tokens are the segment's end and the next message's opening, then its pick among `after`:
@@ -5631,6 +5830,12 @@ class Service:
                     pts = self.q4_turns.restore_points(ids, tail, RESTORE_LEAST)
                     if pts:
                         sampling = {**(sampling or {}), "_restore": pts}
+                # MAYA_REUSE_CHECK=1: the prompt's turns, which the engine's reuse-check line is read against
+                # (StrataEngine._reuse_note) - never a client's own `_turns`
+                if sampling and "_turns" in sampling:
+                    sampling = {k: v for k, v in sampling.items() if k != "_turns"}
+                if reuse_check_on() and getattr(self.template, "deepseek", False) and ids:
+                    sampling = {**(sampling or {}), "_turns": self.reuse_turns(ids)}
 
                 def attempts(prompt, left):
                     """The engine's tokens.  When its numbers went non-finite (a NaN or an infinity in a route: the
@@ -5737,6 +5942,11 @@ class Service:
                                 print(f"[maya] thinking reached its budget ({think_budget} tokens"
                                       f"{f', {soft} + {think_budget - soft} without a sentence end' if soft else ''})"
                                       ": closed, answering", flush=True)
+                            elif soft and soft < n <= think_budget and \
+                                    qwen4moe_chat.engine_closes_thinking(self.template, sampling,
+                                                                         getattr(self.engine, "info", None)):
+                                print(f"[maya] thinking reached its budget ({soft} tokens): closed at the end of a "
+                                      f"sentence or line, {n - 1 - soft} tokens later; answering", flush=True)
                             # #1286: GLM closed at its budget (the hard one, or at a sentence's end past the soft
                             # one) goes on with its working in the answer and closes it again itself - that second
                             # </think> ends the thinking (OutputParser.late_close).  GLM's text tag only (DeepSeek's
@@ -8237,7 +8447,8 @@ class Server(ThreadingHTTPServer):
 SERVER_ENV = ("MAYA_ENGINE_STALL_S", "MAYA_REQUEST_QUIET_S", "MAYA_DRAIN_S", "MAYA_HTTP_BACKLOG",
               "MAYA_MAX_BODY_MIB", "MAYA_FAIR_SLICE_S", "MAYA_DS4_KEEP_THINKING",
               "MAYA_SERVER_LOG", "MAYA_GLM_THINK_RESERVE", "MAYA_GLM_ROLE_STOP", "MAYA_LOOP_GUARD", "MAYA_QUEUE_PING_S",
-              "MAYA_UPDATE_CHECK", "MAYA_PACK_TEMPLATE", "MAYA_GLM_ANSWER_RESERVE") + RESPONSE_ENV_KEYS + \
+              "MAYA_UPDATE_CHECK", "MAYA_PACK_TEMPLATE", "MAYA_GLM_ANSWER_RESERVE",
+              "MAYA_REUSE_CHECK") + RESPONSE_ENV_KEYS + \
     tuple(maya_names.read_as(k) for k in ("MAYA_DS4_RESTORE_POINTS", "MAYA_DS4_RESTORE_TAIL"))
 
 

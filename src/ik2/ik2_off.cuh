@@ -289,6 +289,16 @@ void hip_mail_combine_win_sum_i32(const uint8_t* const* blob, const int* n_g, co
                                   cudaStream_t s);
 void moe_rows_combine_masked_i32(const float* y, const int* inv, const float* wtr, int T, int K, int C,
                                  int32_t* out_i32, cudaStream_t s);
+void moe_rows_combine_masked_f16_i32(const uint16_t* y16, const int* inv, const float* wtr, int T, int K, int C,
+                                     int32_t* out_i32, cudaStream_t s);
+void moe_rows_combine_masked_i32_range(const float* y, const int* inv, const float* wtr, int T, int K, int C,
+                                       int row_lo, int row_hi, bool add_out, int32_t* out_i32, cudaStream_t s);
+void moe_rows_combine_masked_f16_i32_range(const uint16_t* y16, const int* inv, const float* wtr, int T, int K, int C,
+                                           int row_lo, int row_hi, bool add_out, int32_t* out_i32, cudaStream_t s);
+void scatter_add_rows_i32(const float* y, const int* idx, const float* wr, int n_rows, int C, int32_t* out_i32, int ld,
+                          cudaStream_t s);
+void scatter_add_rows_f16_i32(const uint16_t* y16, const int* idx, const float* wr, int n_rows, int C,
+                              int32_t* out_i32, int ld, cudaStream_t s);
 void add_i32_to_f32_scale(float* dst_and_i32, const int32_t* peer_i32, size_t n, cudaStream_t s);
 /// Planar Q8_0 mailbox transport (IK2_HIP_MAIL_Q8=1: Q8 both ways; =2: Q8 x rounded in-place + int32 associative y).
 void hip_mail_send_q8(float* x, const float* aux, int n_x, int n_aux, uint8_t* slot_xq8, float* slot_aux,

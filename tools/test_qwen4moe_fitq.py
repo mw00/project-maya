@@ -322,33 +322,60 @@ class Names(unittest.TestCase):
         self.assertNotIn(NAME, Q.QWEN4_EXPERT_TYPES)               # (the GGUF bit tables stay GGUF only)
 
 
-# ------------------------------------------------------------------------------------------------ held back
+# ------------------------------------------------------------------------------------------------ live switch
 class HeldBack(unittest.TestCase):
-    """The owner decides when FITQ goes live: until then no list offers it (the picker, the download offer, the
-    launcher's list, the Models page's catalog); by its name it is set up all the same."""
+    """FITQ is live by default (FITQ_LIVE = True): every list offers it first and recommends it where it fits without
+    setting MAYA_QWEN4_FITQ; MAYA_QWEN4_FITQ=1 keeps working when FITQ_LIVE is False, and setting up by name always
+    works."""
 
     def offered(self, env: dict) -> list:
         code = ("import sys; sys.path[:0] = ['tools']; import maya_quants as Q, qwen4moe_setup as S, json; "
+                "m = S.load_manifest(); "
                 "print(json.dumps([list(S.OFFERED), [k for _f, k, _n, _i in Q.QWEN4_QUANTS], "
-                "S.listed(S.load_manifest()), S.suggested(S.load_manifest(), [32], 64)]))")
+                "S.listed(m), S.suggested(m, [32], 64), S.suggested(m, [12], 32), S.suggested(m, [4], 16)]))")
         e = {k: v for k, v in os.environ.items() if k != "MAYA_QWEN4_FITQ"}
         r = subprocess.run([sys.executable, "-c", code], cwd=ROOT, env={**e, **env}, capture_output=True, text=True,
                            timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         return json.loads(r.stdout)
 
-    def test_held_until_the_switch(self):
-        self.assertFalse(S.FITQ_LIVE)                      # (the owner flips it: one line in qwen4moe_setup.py)
-        offered, catalog, listed, best = self.offered({})
-        self.assertNotIn(NAME, offered)
-        self.assertNotIn(KEY, catalog)
-        self.assertNotIn(NAME, listed)
-        self.assertNotEqual(best, NAME)
-        offered, catalog, listed, best2 = self.offered({"MAYA_QWEN4_FITQ": "1"})
+    def test_live_by_default_without_env_var(self):
+        self.assertTrue(S.FITQ_LIVE)
+        self.assertEqual(S.HELD, {})
+        offered, catalog, listed, best32, best12, best_tiny = self.offered({})
         self.assertEqual(offered[0], NAME)                 # (owner, 8 Dec 2026: the first entry ...)
         self.assertEqual(listed[0], NAME)
-        self.assertIn(KEY, catalog)
-        self.assertEqual(best2, NAME)                      # (... and the recommendation where it fits: one 32 GB card)
+        self.assertEqual(catalog[0], KEY)
+        self.assertEqual(best32, NAME)                     # (... and the recommendation where it fits: 32 GB card)
+        self.assertEqual(best12, NAME)                     # (... small 12 GB card with RAM offload included)
+        self.assertNotEqual(best_tiny, NAME)               # (... falls back to GGUF where it cannot hold in memory)
+
+    def test_env_var_still_works(self):
+        offered, catalog, listed, best32, _best12, _best_tiny = self.offered({"MAYA_QWEN4_FITQ": "1"})
+        self.assertEqual(offered[0], NAME)
+        self.assertEqual(listed[0], NAME)
+        self.assertEqual(catalog[0], KEY)
+        self.assertEqual(best32, NAME)
+        # If FITQ_LIVE were False on a branch, MAYA_QWEN4_FITQ=1 still un-holds it.
+        src = (ROOT / "tools" / "qwen4moe_setup.py").read_text(encoding="utf-8")
+        self.assertIn("FITQ_LIVE = True", src)
+        held_src = src.replace("FITQ_LIVE = True", "FITQ_LIVE = False", 1)
+        code = ("import sys; sys.path[:0] = ['tools']; ns = {'__file__': sys.argv[1], '__name__': 'q4s_tmp'}; "
+                "exec(sys.stdin.read(), ns); import json; print(json.dumps([list(ns['OFFERED']), list(ns['HELD'])]))")
+        base_env = {k: v for k, v in os.environ.items() if k != "MAYA_QWEN4_FITQ"}
+        r_off = subprocess.run([sys.executable, "-c", code, str(ROOT / "tools" / "qwen4moe_setup.py")],
+                               input=held_src, cwd=ROOT, env=base_env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r_off.returncode, 0, r_off.stderr)
+        off_list, off_held = json.loads(r_off.stdout)
+        self.assertNotIn(NAME, off_list)
+        self.assertIn(NAME, off_held)
+        r_on = subprocess.run([sys.executable, "-c", code, str(ROOT / "tools" / "qwen4moe_setup.py")],
+                              input=held_src, cwd=ROOT, env={**base_env, "MAYA_QWEN4_FITQ": "1"},
+                              capture_output=True, text=True, timeout=60)
+        self.assertEqual(r_on.returncode, 0, r_on.stderr)
+        on_list, on_held = json.loads(r_on.stdout)
+        self.assertEqual(on_list[0], NAME)
+        self.assertEqual(on_held, [])
 
     def test_by_its_name_while_held(self):
         p = S.plan(S.load_manifest(), KEY, Path("/m/qwen4moe"), engine_flags=frozenset({S.MMPROJ_FLAG}))
@@ -434,7 +461,7 @@ class ModelPicker(unittest.TestCase):
         def pick(question, intro, opts, default, yes, *x):
             got["rows"], got["default"] = opts, default
             return default
-        offered = (NAME,) + tuple(n for n in S.OFFERED if n != NAME) if live else S.OFFERED
+        offered = (NAME,) + tuple(n for n in S.OFFERED if n != NAME) if live else tuple(n for n in S.OFFERED if n != NAME)
         with mock.patch.object(maya, "choose", pick), mock.patch.object(S, "OFFERED", offered), \
                 mock.patch.object(maya, "qwen4_fitq_runs_here", return_value=runs):
             fam = maya.choose_family(SimpleNamespace(**{**dict(
@@ -444,6 +471,17 @@ class ModelPicker(unittest.TestCase):
         return fam, got["rows"]
 
     def test_first_and_recommended(self):
+        # Default S.OFFERED (no mock on OFFERED): Qwen4 is first and recommended when it runs here.
+        import maya
+        got = {}
+        with mock.patch.object(maya, "choose", lambda q, i, opts, default, yes, *x: got.update(rows=opts) or default), \
+                mock.patch.object(maya, "qwen4_fitq_runs_here", return_value=True):
+            fam0 = maya.choose_family(SimpleNamespace(**dict(
+                model=None, qwen4moe_quant=None, model_dir=None, gguf_dir=None, draft=None, backend="cuda",
+                yes=True, hy4_quant=None, mm3_quant=None, ds4_quant=None, ling_quant=None, ik2_quant=None,
+                qwen_quant=None)), {})
+        self.assertEqual(fam0, "qwen4moe")
+        self.assertEqual((got["rows"][0][0], got["rows"][0][1]), ("Qwen4-35B-A3B", "recommended"))
         fam, rows = self.family(True)
         self.assertEqual(fam, "qwen4moe")
         self.assertEqual((rows[0][0], rows[0][1]), ("Qwen4-35B-A3B", "recommended"))

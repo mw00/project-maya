@@ -32,7 +32,9 @@ inline bool q4g_p4_i8g128_hc_mix4(void *, const q4a_i8g128_imma_hc_mix4 &) { ret
 inline bool q4g_p4_i8g128_f32x_mm(void *, const q4a_mm &) { return false; }
 
 inline bool q4g_p4_attn_pf(void *, const q4a_attn &) { return false; }
+inline bool q4g_p4_attn_dec(void *, const q4a_attn &) { return false; }
 inline bool q4g_p4_qsa_score(void *, const q4a_qsa_sel &, unsigned, unsigned) { return false; }
+inline bool q4g_p4_qsa_score_dec(void *, const q4a_qsa_sel &, int32_t) { return false; }
 inline bool q4g_p4_argmax_rows(void *, const float *, int32_t, int32_t, void *, int32_t *) { return false; }
 inline bool q4g_p4_fitq_mm_bp4(void *, const q4a_mm &, float *, uint64_t, int32_t, float, void *, bool) { return false; }
 
@@ -50,7 +52,9 @@ bool q4g_p4_i8g128_hc_mix4(void * s, const q4a_i8g128_imma_hc_mix4 & ma);
 bool q4g_p4_i8g128_f32x_mm(void * s, const q4a_mm & a);
 
 bool q4g_p4_attn_pf(void * s, const q4a_attn & a);
+bool q4g_p4_attn_dec(void * s, const q4a_attn & a);
 bool q4g_p4_qsa_score(void * s, const q4a_qsa_sel & a, unsigned gx, unsigned gy);
+bool q4g_p4_qsa_score_dec(void * s, const q4a_qsa_sel & a, int32_t max_pools);
 bool q4g_p4_argmax_rows(void * s, const float * logits, int32_t n_rows, int32_t n_vocab, void * scratch,
                         int32_t * out_dev);
 bool q4g_p4_fitq_mm_bp4(void * s, const q4a_mm & a, float * scratch, uint64_t scratch_floats, int32_t full_n_out,

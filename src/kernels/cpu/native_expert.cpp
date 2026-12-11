@@ -6,6 +6,7 @@
 #include "maya/kernels/cpu/iq_avx512.hpp"
 #include "maya/kernels/cpu/iq_avx512_one.hpp"
 #include "maya/kernels/cpu/iq_avx2.hpp"
+#include "maya/kernels/cpu/iq_avx1.hpp"
 #include "maya/kernels/cpu/expert_layout.hpp"
 #include "maya/kernels/cpu/glm_lane_row4.hpp"   // glm-dsa B14.9: MAYA_GLM_LANE_ROW4 lane hooks
 
@@ -30,7 +31,13 @@ void init_once() {
     std::call_once(once, [] { ggml_cpu_init(); });
 }
 
-// iq512_rows / iq256_rows
+// AVX without AVX2 (Sandy / Ivy Bridge): the 128-bit rows (iq_avx1.cpp), unless MAYA_NO_IQ128 is set (ggml-cpu's dots)
+bool iq128_on() {
+    static const bool on = cpu_avx1_ok() && std::getenv("MAYA_NO_IQ128") == nullptr;
+    return on;
+}
+
+// iq512_rows / iq256_rows / iq128_rows
 using RowsFn = void (*)(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int);
 
 // fn's rows against ggml-cpu's own dot, bit for bit: synthetic rows of `type` (random codes, every block's f16 scale
@@ -110,7 +117,9 @@ RowsFn pick_rows(int type) {
     if (!on) return nullptr;
     init_once();
     // AVX-512 where cpu_avx512_ok() (VNNI and VBMI: Ice Lake / Zen 4 and later, which run 512-bit integer code at
-    // full clock); on a Skylake-SP Xeon 6152 the AVX-2 rows were 7-13% faster (glm_cpu_bench, Maya-L, 2-16 tokens)
+    // full clock); on a Skylake-SP Xeon 6152 the AVX-2 rows were 7-13% faster (glm_cpu_bench, Maya-L, 2-16 tokens).
+    // AVX without AVX2 (Sandy / Ivy Bridge): the 128-bit rows of the IQ2 / IQ3 / IQ4_XS / Q4_K / Q5_K types (iq_avx1.cpp, ggml's __AVX__
+    // dots with the decode shared by the tokens)
     const bool avx512 = cpu_avx512_ok() && std::getenv("MAYA_NO_IQ512") == nullptr;
     const bool avx2 = cpu_avx2_ok() && std::getenv("MAYA_NO_IQ256") == nullptr;
     RowsFn fn = nullptr;
@@ -121,10 +130,12 @@ RowsFn pick_rows(int type) {
     } else if (avx2 && iq256_supported(type)) {
         fn = iq256_rows;
         set_q5k = iq256_set_q5k_fused;
+    } else if (iq128_on() && iq128_supported(type)) {   // (ggml's __AVX__ dots' form: no FMA, nothing to set)
+        fn = iq128_rows;
     }
     if (fn == nullptr) return nullptr;
     if (rows_match_ggml(fn, type)) return fn;
-    if (type == GGML_TYPE_Q5_K) {   // a ggml-cpu built without contraction (MSVC): its min term unfused
+    if (type == GGML_TYPE_Q5_K && set_q5k != nullptr) {   // a ggml-cpu built without contraction (MSVC): its min term unfused
         set_q5k(false);
         if (rows_match_ggml(fn, type)) return fn;
         set_q5k(true);
@@ -150,7 +161,8 @@ RowsFn exact_rows(int type) {
 // CPU, like ggml-cpu's own dot (it has no AVX-512 form for these). IQ1_M and IQ2_XS use the same exact AVX2 row backend
 // in both modes, their grid / scale / delta decode kept off the shuffle port (ggml's is bound by it on Broadwell). IQ2_XXS (Maya-S's gate/up) first tries the
 // AVX-512 rows of iq_avx512_one.cpp (VBMI + BMI2: the grid as 2-bit codes in registers, the signs by pdep), checked
-// the same way.  MAYA_GLM_CPU_1T=0 keeps ggml's dot, MAYA_NO_IQ512 the AVX-2 rows.
+// the same way.  On AVX without AVX2 the 128-bit rows (iq_avx1.cpp) at one token too, checked the same way.
+// MAYA_GLM_CPU_1T=0 keeps ggml's dot, MAYA_NO_IQ512 the AVX-2 rows, MAYA_NO_IQ128 ggml's dot on AVX without AVX2.
 RowsFn pick_rows1(int type) {
     static const bool on = [] {
         const char* mt = std::getenv("MAYA_GLM_CPU_MT");
@@ -163,6 +175,13 @@ RowsFn pick_rows1(int type) {
         if (rows_match_ggml(iq512_one_rows, type, {1}, 306)) return iq512_one_rows;
         std::fprintf(stderr, "native experts: the AVX-512 one-token %s rows differ from ggml-cpu's dot in this build - "
                              "not used\n", ggml_type_name((ggml_type) type));
+    }
+    if (iq128_on() && iq128_rows1_supported(type)) {   // (AVX without AVX2: the 128-bit rows at one token too)
+        init_once();
+        if (rows_match_ggml(iq128_rows, type, {1}, 306)) return iq128_rows;
+        std::fprintf(stderr, "native experts: the one-token %s rows (AVX) differ from ggml-cpu's dot in this build - "
+                             "ggml's dot for them\n", ggml_type_name((ggml_type) type));
+        return nullptr;
     }
     if (!iq256_rows1_supported(type)) return nullptr;
     init_once();

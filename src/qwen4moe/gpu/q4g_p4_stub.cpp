@@ -38,7 +38,15 @@ bool q4g_p4_attn_pf(void *, const q4a_attn &) {
     return false;
 }
 
+bool q4g_p4_attn_dec(void *, const q4a_attn &) {
+    return false;
+}
+
 bool q4g_p4_qsa_score(void *, const q4a_qsa_sel &, unsigned, unsigned) {
+    return false;
+}
+
+bool q4g_p4_qsa_score_dec(void *, const q4a_qsa_sel &, int32_t) {
     return false;
 }
 

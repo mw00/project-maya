@@ -2566,11 +2566,186 @@ moe_rows_combine_masked_i32_kernel(const float* __restrict__ y, const int* __res
 }
 
 __global__ void __launch_bounds__(256)
+moe_rows_combine_masked_i32_vec_kernel(const float* __restrict__ y, const int* __restrict__ inv,
+                                       const float* __restrict__ wtr, int K, int C, int32_t* __restrict__ out) {
+    const int t = blockIdx.x;
+    int r[16];
+    const int kk = K < 16 ? K : 16;
+    int nr = 0;
+    for (int k = 0; k < kk; ++k) {
+        const int v = inv[(size_t) t * K + k];
+        if (v >= 0) r[nr++] = v;
+    }
+    int4* dst = (int4*) (out + (size_t) t * C);
+    for (int c4 = threadIdx.x; c4 < (C >> 2); c4 += blockDim.x) {
+        int4 a = make_int4(0, 0, 0, 0);
+        for (int k = 0; k < nr; ++k) {
+            const float w = wtr[r[k]];
+            const float4 v = ((const float4*) (y + (size_t) r[k] * C))[c4];
+            a.x += hip_f32_to_i32(w * v.x);
+            a.y += hip_f32_to_i32(w * v.y);
+            a.z += hip_f32_to_i32(w * v.z);
+            a.w += hip_f32_to_i32(w * v.w);
+        }
+        dst[c4] = a;
+    }
+}
+
+__global__ void __launch_bounds__(256)
+moe_rows_combine_masked_f16_i32_kernel(const uint16_t* __restrict__ y16, const int* __restrict__ inv,
+                                       const float* __restrict__ wtr, int K, int C, int32_t* __restrict__ out) {
+    const int t = blockIdx.y;
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    int32_t a = 0;
+    const int kk = K < 16 ? K : 16;
+    for (int k = 0; k < kk; ++k) {
+        const int r = inv[t * K + k];
+        if (r >= 0) a += hip_f32_to_i32(wtr[r] * __half2float(__ushort_as_half(y16[(size_t) r * C + c])));
+    }
+    out[(size_t) t * C + c] = a;
+}
+
+__global__ void __launch_bounds__(256)
+moe_rows_combine_masked_f16_i32_vec_kernel(const uint16_t* __restrict__ y16, const int* __restrict__ inv,
+                                           const float* __restrict__ wtr, int K, int C, int32_t* __restrict__ out) {
+    const int t = blockIdx.x;
+    int r[16];
+    const int kk = K < 16 ? K : 16;
+    int nr = 0;
+    for (int k = 0; k < kk; ++k) {
+        const int v = inv[(size_t) t * K + k];
+        if (v >= 0) r[nr++] = v;
+    }
+    int4* dst = (int4*) (out + (size_t) t * C);
+    for (int c4 = threadIdx.x; c4 < (C >> 2); c4 += blockDim.x) {
+        int4 a = make_int4(0, 0, 0, 0);
+        for (int k = 0; k < nr; ++k) {
+            const float w = wtr[r[k]];
+            const uint2 h4 = ((const uint2*) (y16 + (size_t) r[k] * C))[c4];
+            a.x += hip_f32_to_i32(w * __half2float(__ushort_as_half((uint16_t) (h4.x & 0xffffu))));
+            a.y += hip_f32_to_i32(w * __half2float(__ushort_as_half((uint16_t) (h4.x >> 16))));
+            a.z += hip_f32_to_i32(w * __half2float(__ushort_as_half((uint16_t) (h4.y & 0xffffu))));
+            a.w += hip_f32_to_i32(w * __half2float(__ushort_as_half((uint16_t) (h4.y >> 16))));
+        }
+        dst[c4] = a;
+    }
+}
+
+template <bool AddOut>
+__global__ void __launch_bounds__(256)
+moe_rows_combine_masked_i32_range_kernel(const float* __restrict__ y, const int* __restrict__ inv,
+                                         const float* __restrict__ wtr, int K, int C, int row_lo, int row_hi,
+                                         int32_t* __restrict__ out) {
+    const int t = blockIdx.x;
+    int r[16];
+    const int kk = K < 16 ? K : 16;
+    int nr = 0;
+    for (int k = 0; k < kk; ++k) {
+        const int v = inv[(size_t) t * K + k];
+        if (v >= row_lo && v < row_hi) r[nr++] = v;
+    }
+    if constexpr (AddOut) {
+        if (nr == 0) return;
+    }
+    int4* dst = (int4*) (out + (size_t) t * C);
+    for (int c4 = threadIdx.x; c4 < (C >> 2); c4 += blockDim.x) {
+        int4 a = AddOut ? dst[c4] : make_int4(0, 0, 0, 0);
+        for (int k = 0; k < nr; ++k) {
+            const float w = wtr[r[k]];
+            const float4 v = ((const float4*) (y + (size_t) (r[k] - row_lo) * C))[c4];
+            a.x += hip_f32_to_i32(w * v.x);
+            a.y += hip_f32_to_i32(w * v.y);
+            a.z += hip_f32_to_i32(w * v.z);
+            a.w += hip_f32_to_i32(w * v.w);
+        }
+        dst[c4] = a;
+    }
+}
+
+template <bool AddOut>
+__global__ void __launch_bounds__(256)
+moe_rows_combine_masked_f16_i32_range_kernel(const uint16_t* __restrict__ y16, const int* __restrict__ inv,
+                                             const float* __restrict__ wtr, int K, int C, int row_lo, int row_hi,
+                                             int32_t* __restrict__ out) {
+    const int t = blockIdx.x;
+    int r[16];
+    const int kk = K < 16 ? K : 16;
+    int nr = 0;
+    for (int k = 0; k < kk; ++k) {
+        const int v = inv[(size_t) t * K + k];
+        if (v >= row_lo && v < row_hi) r[nr++] = v;
+    }
+    if constexpr (AddOut) {
+        if (nr == 0) return;
+    }
+    int4* dst = (int4*) (out + (size_t) t * C);
+    for (int c4 = threadIdx.x; c4 < (C >> 2); c4 += blockDim.x) {
+        int4 a = AddOut ? dst[c4] : make_int4(0, 0, 0, 0);
+        for (int k = 0; k < nr; ++k) {
+            const float w = wtr[r[k]];
+            const uint2 h4 = ((const uint2*) (y16 + (size_t) (r[k] - row_lo) * C))[c4];
+            a.x += hip_f32_to_i32(w * __half2float(__ushort_as_half((uint16_t) (h4.x & 0xffffu))));
+            a.y += hip_f32_to_i32(w * __half2float(__ushort_as_half((uint16_t) (h4.x >> 16))));
+            a.z += hip_f32_to_i32(w * __half2float(__ushort_as_half((uint16_t) (h4.y & 0xffffu))));
+            a.w += hip_f32_to_i32(w * __half2float(__ushort_as_half((uint16_t) (h4.y >> 16))));
+        }
+        dst[c4] = a;
+    }
+}
+
+__global__ void __launch_bounds__(256)
+scatter_add_rows_i32_kernel(const float* __restrict__ y, const int* __restrict__ idx, const float* __restrict__ wr,
+                            int C, int32_t* __restrict__ out, int ld) {
+    const int row = blockIdx.x;
+    const float w = wr[row];
+    const float4* src = (const float4*) (y + (size_t) row * C);
+    int4* dst = (int4*) (out + (size_t) idx[row] * ld);
+    for (int i = threadIdx.x; i < (C >> 2); i += blockDim.x) {
+        const float4 a = src[i];
+        int4 b = dst[i];
+        b.x += hip_f32_to_i32(w * a.x);
+        b.y += hip_f32_to_i32(w * a.y);
+        b.z += hip_f32_to_i32(w * a.z);
+        b.w += hip_f32_to_i32(w * a.w);
+        dst[i] = b;
+    }
+}
+
+__global__ void __launch_bounds__(256)
+scatter_add_rows_f16_i32_kernel(const uint16_t* __restrict__ y16, const int* __restrict__ idx,
+                                const float* __restrict__ wr, int C, int32_t* __restrict__ out, int ld) {
+    const int row = blockIdx.x;
+    const float w = wr[row];
+    const uint2* src = (const uint2*) (y16 + (size_t) row * C);
+    int4* dst = (int4*) (out + (size_t) idx[row] * ld);
+    for (int i = threadIdx.x; i < (C >> 2); i += blockDim.x) {
+        const uint2 h4 = src[i];
+        int4 b = dst[i];
+        b.x += hip_f32_to_i32(w * __half2float(__ushort_as_half((uint16_t) (h4.x & 0xffffu))));
+        b.y += hip_f32_to_i32(w * __half2float(__ushort_as_half((uint16_t) (h4.x >> 16))));
+        b.z += hip_f32_to_i32(w * __half2float(__ushort_as_half((uint16_t) (h4.y & 0xffffu))));
+        b.w += hip_f32_to_i32(w * __half2float(__ushort_as_half((uint16_t) (h4.y >> 16))));
+        dst[i] = b;
+    }
+}
+
+__global__ void __launch_bounds__(256)
 add_i32_to_f32_scale_kernel(float* __restrict__ dst_and_i32, const int32_t* __restrict__ peer_i32, size_t n) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const int32_t a = ((const int32_t*) dst_and_i32)[i] + peer_i32[i];
     dst_and_i32[i] = (float) a * kHipFixInv;
+}
+
+__global__ void __launch_bounds__(256)
+add_i32_to_f32_scale_vec_kernel(float* __restrict__ dst_and_i32, const int32_t* __restrict__ peer_i32, size_t n4) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    const int4 a = ((const int4*) dst_and_i32)[i];
+    const int4 b = ((const int4*) peer_i32)[i];
+    ((float4*) dst_and_i32)[i] = make_float4((float) (a.x + b.x) * kHipFixInv, (float) (a.y + b.y) * kHipFixInv,
+                                             (float) (a.z + b.z) * kHipFixInv, (float) (a.w + b.w) * kHipFixInv);
 }
 
 __device__ __forceinline__ void copy_f32_to_q8_grid(float* __restrict__ src, uint8_t* __restrict__ dst_q8, int n,
@@ -3004,12 +3179,66 @@ void hip_mail_combine_win_sum_i32(const uint8_t* const* blob, const int* n_g, co
 void moe_rows_combine_masked_i32(const float* y, const int* inv, const float* wtr, int T, int K, int C,
                                  int32_t* out_i32, cudaStream_t s) {
     if (T <= 0) return;
+    if ((C & 3) == 0 && (((uintptr_t) y & 15u) == 0) && (((uintptr_t) out_i32 & 15u) == 0)) {
+        MAYA_LAUNCH((unsigned) T, 256, s, moe_rows_combine_masked_i32_vec_kernel)(y, inv, wtr, K, C, out_i32);
+        return;
+    }
     MAYA_LAUNCH(dim3((unsigned) ((C + 255) / 256), (unsigned) T), 256, s, moe_rows_combine_masked_i32_kernel)(
         y, inv, wtr, K, C, out_i32);
 }
 
+void moe_rows_combine_masked_f16_i32(const uint16_t* y16, const int* inv, const float* wtr, int T, int K, int C,
+                                     int32_t* out_i32, cudaStream_t s) {
+    if (T <= 0) return;
+    if ((C & 3) == 0 && (((uintptr_t) y16 & 7u) == 0) && (((uintptr_t) out_i32 & 15u) == 0)) {
+        MAYA_LAUNCH((unsigned) T, 256, s, moe_rows_combine_masked_f16_i32_vec_kernel)(y16, inv, wtr, K, C, out_i32);
+        return;
+    }
+    MAYA_LAUNCH(dim3((unsigned) ((C + 255) / 256), (unsigned) T), 256, s, moe_rows_combine_masked_f16_i32_kernel)(
+        y16, inv, wtr, K, C, out_i32);
+}
+
+void moe_rows_combine_masked_i32_range(const float* y, const int* inv, const float* wtr, int T, int K, int C,
+                                       int row_lo, int row_hi, bool add_out, int32_t* out_i32, cudaStream_t s) {
+    if (T <= 0) return;
+    if (add_out)
+        MAYA_LAUNCH((unsigned) T, 256, s, moe_rows_combine_masked_i32_range_kernel<true>)(
+            y, inv, wtr, K, C, row_lo, row_hi, out_i32);
+    else
+        MAYA_LAUNCH((unsigned) T, 256, s, moe_rows_combine_masked_i32_range_kernel<false>)(
+            y, inv, wtr, K, C, row_lo, row_hi, out_i32);
+}
+
+void moe_rows_combine_masked_f16_i32_range(const uint16_t* y16, const int* inv, const float* wtr, int T, int K, int C,
+                                           int row_lo, int row_hi, bool add_out, int32_t* out_i32, cudaStream_t s) {
+    if (T <= 0) return;
+    if (add_out)
+        MAYA_LAUNCH((unsigned) T, 256, s, moe_rows_combine_masked_f16_i32_range_kernel<true>)(
+            y16, inv, wtr, K, C, row_lo, row_hi, out_i32);
+    else
+        MAYA_LAUNCH((unsigned) T, 256, s, moe_rows_combine_masked_f16_i32_range_kernel<false>)(
+            y16, inv, wtr, K, C, row_lo, row_hi, out_i32);
+}
+
+void scatter_add_rows_i32(const float* y, const int* idx, const float* wr, int n_rows, int C, int32_t* out_i32, int ld,
+                          cudaStream_t s) {
+    if (n_rows <= 0) return;
+    MAYA_LAUNCH((unsigned) n_rows, 256, s, scatter_add_rows_i32_kernel)(y, idx, wr, C, out_i32, ld);
+}
+
+void scatter_add_rows_f16_i32(const uint16_t* y16, const int* idx, const float* wr, int n_rows, int C,
+                              int32_t* out_i32, int ld, cudaStream_t s) {
+    if (n_rows <= 0) return;
+    MAYA_LAUNCH((unsigned) n_rows, 256, s, scatter_add_rows_f16_i32_kernel)(y16, idx, wr, C, out_i32, ld);
+}
+
 void add_i32_to_f32_scale(float* dst_and_i32, const int32_t* peer_i32, size_t n, cudaStream_t s) {
     if (n == 0) return;
+    if ((n & 3u) == 0 && (((uintptr_t) dst_and_i32 & 15u) == 0) && (((uintptr_t) peer_i32 & 15u) == 0)) {
+        const size_t n4 = n >> 2;
+        MAYA_LAUNCH((unsigned) ((n4 + 255) / 256), 256, s, add_i32_to_f32_scale_vec_kernel)(dst_and_i32, peer_i32, n4);
+        return;
+    }
     MAYA_LAUNCH((unsigned) ((n + 255) / 256), 256, s, add_i32_to_f32_scale_kernel)(dst_and_i32, peer_i32, n);
 }
 

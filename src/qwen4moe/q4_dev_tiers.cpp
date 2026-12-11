@@ -323,9 +323,10 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
     };
 
     // pass 1: every expert in VRAM; what the weights take besides the routed experts, and the experts as slots
-    const bool is_pascal = (di.backend == "cuda" && di.cc >= 60 && di.cc < 70);
-    wo.pin_mtp_vram      = (k.mtp_vram >= 0) ? (k.mtp_vram == 1) : is_pascal;
-    wo.drop_mmap         = (k.drop_mmap >= 0) ? (k.drop_mmap == 1) : is_pascal;
+    const bool is_pascal    = (di.backend == "cuda" && di.cc >= 60 && di.cc < 70);
+    const bool is_wsl2_sycl = (mi.wsl == 2 && di.backend == "sycl");
+    wo.pin_mtp_vram         = (k.mtp_vram >= 0) ? (k.mtp_vram == 1) : is_pascal;
+    wo.drop_mmap            = (k.drop_mmap >= 0) ? (k.drop_mmap == 1) : (is_pascal || is_wsl2_sycl);
     wo.budget.clear();
     wo.ram_experts = UINT64_MAX;
     wo.hot.clear();
@@ -437,9 +438,12 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
     wo.ram_experts = UINT64_MAX;
     q4w_plan q     = q4w_make_plan(m, wo);  // every expert outside VRAM in RAM
     uint64_t o     = q.ram_bytes + q.file_bytes;
-    if (mi.wsl == 2 && o > 0) {
-        // Reserve room in VRAM for the WSL2 device staging ring so GPU-read steps (prompts, exact mode) never stream
-        // weights over slow zero-copy /dev/dxg host USM; keep all overflow experts in plain unpinned host RAM.
+    const char * unp_env         = std::getenv("MAYA_Q4_WSL2_UNPIN");
+    const bool   force_unpin     = (unp_env != nullptr && std::atoi(unp_env) != 0);
+    const bool   wsl2_unpin_plan = (mi.wsl == 2 && (di.backend != "sycl" || force_unpin));
+    if (wsl2_unpin_plan && o > 0) {
+        // Reserve room in VRAM for the WSL2 device staging ring when the backend cannot pin host RAM beyond
+        // wsl_pin_cap; SYCL Level Zero pins full host USM on WSL2 and reads it zero-copy at PCIe speed.
         const uint64_t rb = ring_bound(m.hp(), q, need.t_cap);
         const uint64_t rb_pad = rb + (24ull << 20);
         if (rb > 0 && budget > w_fixed + rb_pad + (64ull << 20)) {
@@ -462,6 +466,9 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
         ram = sub0(ram, ram / 16);
         if (std::min(ram, want) < o) {
             s.ring = ring_bound(m.hp(), q, need.t_cap);
+            if (!wsl2_unpin_plan) {
+                ram = sub0(ram, s.ring);
+            }
         }
     } else {
         ram = sub0(s.pin_budget, pin_kv_bytes);
@@ -738,7 +745,14 @@ void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, in
         }
         return sum;
     };
-    const bool wsl2_unpin = (q4::os::query_memory().wsl == 2 && pin_cap_ == UINT64_MAX);
+    const bool   is_wsl2     = (q4::os::query_memory().wsl == 2);
+    const bool   sycl_be     = (plan.n_dev > 0 && ops_.info(0).backend == "sycl");
+    const char * unp_env     = std::getenv("MAYA_Q4_WSL2_UNPIN");
+    const bool   force_unpin = (unp_env != nullptr && std::atoi(unp_env) != 0);
+    // SYCL Level Zero on WSL2 supports full multi-GiB pinned host USM (aligned_alloc_host) with zero-copy GPU reads
+    // and full cached CPU bandwidth, so it stays on the standard pinned RAM tier unless MAYA_Q4_WSL2_UNPIN=1 is set.
+    const bool   wsl2_unpin  = (is_wsl2 && pin_cap_ == UINT64_MAX && (!sycl_be || force_unpin));
+    use_swap_pin_            = (is_wsl2 && sycl_be && plan_.drop_mmap);
     if (wsl2_unpin) {
         unpinned_.assign(n_all, 0);
     }
@@ -746,7 +760,7 @@ void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, in
     std::vector<std::pair<uint8_t *, uint64_t>> chunks;  // the RAM tier's chunks, in hot order
     uint64_t                                    used = 0, cap = 0, left = 0;
     bool                                        pin_ok = true;
-    const uint64_t chunk_lim = wsl2_unpin ? (256ull << 20) : k_chunk;
+    const uint64_t chunk_lim = is_wsl2 ? (256ull << 20) : k_chunk;
     for (uint32_t x : order) {
         left += tier_[x] == q4w_tier::ram ? ex_ram_bytes(x / n_expert_, x % n_expert_) : 0;
     }
@@ -1403,6 +1417,73 @@ bool q4_expert_tiers::swap_pair(const q4_launch & l, int ia, uint32_t a, int ib,
     }
     const auto t0     = clk::now();
     double     upload = 0.0;
+    bool       batched_pin = plan_.drop_mmap && use_swap_pin_ && !ta.empty();
+    size_t     total_pin   = 0;
+    if (batched_pin) {
+        for (size_t k = 0; k < ta.size(); ++k) {
+            if (!tabs_[tb[k]].t->is_fitq()) {
+                batched_pin = false;
+                break;
+            }
+            total_pin += (size_t) rup(tabs_[ta[k]].t->expert_size(a), 256);
+        }
+    }
+    if (batched_pin) {
+        if (swap_pin_bytes_ < total_pin) {
+            if (swap_pin_ != nullptr) {
+                ops_.release(0, swap_pin_, q4_mem::host_pinned);
+                swap_pin_       = nullptr;
+                swap_pin_bytes_ = 0;
+            }
+            const size_t want = std::max<size_t>(total_pin, 4u << 20);
+            try {
+                swap_pin_       = static_cast<uint8_t *>(ops_.alloc(0, want, q4_mem::host_pinned));
+                swap_pin_bytes_ = want;
+            } catch (...) {
+                use_swap_pin_ = false;
+                batched_pin   = false;
+            }
+        }
+        if (batched_pin && swap_pin_ != nullptr) {
+            const auto u0  = clk::now();
+            size_t     off = 0;
+            for (size_t k = 0; k < ta.size(); ++k) {
+                table &         A    = tabs_[ta[k]];
+                table &         B    = tabs_[tb[k]];
+                const uint64_t  sb   = A.t->expert_size(a);
+                uint8_t * const ram  = const_cast<uint8_t *>(host_ptr(A, a));
+                uint8_t * const vram = const_cast<uint8_t *>(B.addr[b]);
+                ops_.copy(l, swap_pin_ + off, vram, (size_t) sb);  // D2H b's exact bytes out of VRAM
+                ops_.copy(l, vram, ram, (size_t) sb);              // H2D a's bytes into VRAM
+                off += (size_t) rup(sb, 256);
+            }
+            ops_.sync(l);
+            // This batched sync moves two experts over the bus (D2H b + H2D a); upload_s_ tracks the one-expert bus
+            // time used by rebalance()/judge() as the denominator of swap_s_ / upload_s_.
+            upload += 0.5 * std::chrono::duration<double>(clk::now() - u0).count();
+            off = 0;
+            for (size_t k = 0; k < ta.size(); ++k) {
+                table &         A    = tabs_[ta[k]];
+                table &         B    = tabs_[tb[k]];
+                const uint64_t  sb   = A.t->expert_size(a);
+                uint8_t * const ram  = const_cast<uint8_t *>(host_ptr(A, a));
+                uint8_t * const vram = const_cast<uint8_t *>(B.addr[b]);
+                std::memcpy(ram, swap_pin_ + off, (size_t) sb);
+                off += (size_t) rup(sb, 256);
+                A.addr[a] = vram;
+                if (a_unp) {
+                    A.host_addr[a] = nullptr;
+                    B.addr[b]      = nullptr;
+                    B.host_addr[b] = ram;
+                } else {
+                    B.addr[b] = ram;
+                }
+            }
+        } else {
+            batched_pin = false;
+        }
+    }
+    if (!batched_pin) {
     for (size_t k = 0; k < ta.size(); ++k) {
         table &         A    = tabs_[ta[k]];
         table &         B    = tabs_[tb[k]];
@@ -1436,6 +1517,7 @@ bool q4_expert_tiers::swap_pair(const q4_launch & l, int ia, uint32_t a, int ib,
         } else {
             B.addr[b] = ram;
         }
+    }
     }
     tier_[xa] = q4w_tier::vram;
     tier_[xb] = q4w_tier::ram;
@@ -1612,6 +1694,14 @@ void q4_expert_tiers::release_all() noexcept {
         vram_ring_       = nullptr;
         vram_ring_bytes_ = 0;
         ring_in_vram_    = false;
+    }
+    if (swap_pin_ != nullptr) {
+        try {
+            ops_.release(0, swap_pin_, q4_mem::host_pinned);
+        } catch (...) {
+        }
+        swap_pin_       = nullptr;
+        swap_pin_bytes_ = 0;
     }
     dma_buf_   = nullptr;
     dma_bytes_ = 0;

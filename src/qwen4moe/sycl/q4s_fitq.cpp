@@ -1053,8 +1053,8 @@ void q4s_fitq_moe_up_fast(sycl::queue & q, const q4a_moe & a, float * scratch, u
     }
 }
 
-void q4s_fitq_moe_down_fast(sycl::queue & q, const q4a_moe & a, float * scratch, uint64_t scratch_floats,
-                            const q4_gpu_caps * caps) {
+bool q4s_fitq_moe_down_fast_impl(sycl::queue & q, const q4a_moe & a, float * scratch, uint64_t scratch_floats,
+                                 const q4_gpu_caps * caps, int phase) {
     q4s_fitq_skip_splitk(scratch, scratch_floats, caps);
     const int32_t  K        = a.n_ff;
     const int32_t  E        = a.n_embd;
@@ -1076,12 +1076,18 @@ void q4s_fitq_moe_down_fast(sycl::queue & q, const q4a_moe & a, float * scratch,
     const int32_t  ks        = use_slab ? 1 : q4k_fitq_plan_ks(E, k_il, K, caps, part_cap8, 8 * k_il);
     const uint64_t need_1    = act_per_t + dn_per_t + (use_slab ? 0ull : (uint64_t) ks * (uint64_t) k_il * (uint64_t) E);
     if (scratch == nullptr || scratch_floats < need_1 + grp_floats + 64ull) {
+        if (phase != 0) {
+            return false;
+        }
         throw q4::error("q4s_fitq_moe_down_fast: insufficient FITQ device scratch");
     }
     int32_t max_t = (int32_t) std::min<uint64_t>(64ull, std::min<uint64_t>((uint64_t) a.T,
                                                                             (scratch_floats - grp_floats - 64ull) / need_1));
     if (max_t < 1) {
         max_t = 1;
+    }
+    if (phase != 0 && (a.T > 8 || max_t < a.T)) {
+        return false;
     }
 
     for (int32_t t0 = 0; t0 < a.T; t0 += max_t) {
@@ -1097,125 +1103,135 @@ void q4s_fitq_moe_down_fast(sycl::queue & q, const q4a_moe & a, float * scratch,
         int32_t *          grp_cnt  = bp.take<int32_t>(4ull);
         int32_t *          part_i32 = use_slab ? nullptr : bp.take<int32_t>((uint64_t) ks * (uint64_t) slots * (uint64_t) E);
 
-        q4a_fitq_rot_a8 ra{};
-        ra.x       = a.act;
-        ra.xq      = xq;
-        ra.x_scale = x_scale;
-        ra.x_sum   = x_sum;
-        ra.fitq    = a.down.fitq;
-        ra.sel     = a.sel;
-        ra.K       = K;
-        ra.ldx     = a.lda;
-        ra.T       = tn;
-        ra.t0      = t0;
-        ra.k0      = a.k0;
-        ra.k_il    = k_il;
-        ra.lsel    = a.lsel;
-        ra.mode    = 1;
-        q4s_fitq_launch_rot_a8(q, ra, rot_in, slots, (size_t) slots, xrot_tmp, caps);
+        if (phase != 2) {
+            q4a_fitq_rot_a8 ra{};
+            ra.x       = a.act;
+            ra.xq      = xq;
+            ra.x_scale = x_scale;
+            ra.x_sum   = x_sum;
+            ra.fitq    = a.down.fitq;
+            ra.sel     = a.sel;
+            ra.K       = K;
+            ra.ldx     = a.lda;
+            ra.T       = tn;
+            ra.t0      = t0;
+            ra.k0      = a.k0;
+            ra.k_il    = k_il;
+            ra.lsel    = a.lsel;
+            ra.mode    = 1;
+            q4s_fitq_launch_rot_a8(q, ra, rot_in, slots, (size_t) slots, xrot_tmp, caps);
 
-        const bool use_slab_run = (tn >= 2) && (ks == 1) && q4s_fitq_use_slab128(E, slots, rot_out, caps);
-        if (use_slab_run) {
-            const bool    do_grp = (tn >= 2 && slots <= q4s_fitq_moe_grp_max && grp_buf != nullptr && grp_cnt != nullptr);
-            const int32_t tc_grp = do_grp ? (tn <= 2 ? 2 : (tn <= 4 ? 4 : 8)) : 1;
-            if (do_grp) {
-                q4a_fitq_moe_grp ga{};
-                ga.sel        = a.sel;
-                ga.experts    = a.down.experts;
-                ga.groups     = grp_buf;
-                ga.groups_cnt = grp_cnt;
-                ga.t_off      = t0;
-                ga.tn         = tn;
-                ga.k_il       = k_il;
-                ga.lsel       = a.lsel;
-                ga.max_grp    = tc_grp;
-                q4s_fitq_launch_moe_grp(q, ga);
-            }
-            q4a_fitq_dec dec{};
-            dec.w          = a.down;
-            dec.xq         = xq;
-            dec.x_scale    = x_scale;
-            dec.x_sum      = x_sum;
-            dec.sel        = a.sel;
-            dec.groups     = do_grp ? grp_buf : nullptr;
-            dec.groups_cnt = do_grp ? grp_cnt : nullptr;
-            dec.y_moe      = down_tmp;
-            dec.ldy_moe    = E;
-            dec.t_off      = t0;
-            dec.t_count    = tn;
-            dec.k_il       = k_il;
-            dec.lsel       = a.lsel;
-            dec.mode       = 1;
-            dec.shared_x   = 0;
-            q4s_fitq_launch_dec_slab128_tc(q, dec, tc_grp, (size_t) n_blocks, (size_t) slots);
-        } else {
-            const bool use_blk128 = q4k_fitq_use_blk128(E, slots, ks, rot_out, caps);
-
-            q4a_fitq_dp4a da{};
-            da.w          = a.down;
-            da.xq         = xq;
-            da.x_scale    = x_scale;
-            da.x_sum      = x_sum;
-            da.part_i32   = use_blk128 ? nullptr : part_i32;
-            da.sel        = a.sel;
-            da.t_off      = t0;
-            da.t_count    = tn;
-            da.k_il       = k_il;
-            da.lsel       = a.lsel;
-            da.ks         = ks;
-            da.total_rows = slots;
-            da.mode       = 1;
-            da.shared_x   = 0;
-            da.y_moe      = down_tmp;
-            da.ldy_moe    = E;
-            if (use_blk128) {
-                q4s_fitq_launch_dp4a_blk128_tc(q, da, 1, (size_t) n_blocks, (size_t) slots);
+            const bool use_slab_run = (tn >= 2) && (ks == 1) && q4s_fitq_use_slab128(E, slots, rot_out, caps);
+            if (use_slab_run) {
+                const bool    do_grp = (tn >= 2 && slots <= q4s_fitq_moe_grp_max && grp_buf != nullptr && grp_cnt != nullptr);
+                const int32_t tc_grp = do_grp ? (tn <= 2 ? 2 : (tn <= 4 ? 4 : 8)) : 1;
+                if (do_grp) {
+                    q4a_fitq_moe_grp ga{};
+                    ga.sel        = a.sel;
+                    ga.experts    = a.down.experts;
+                    ga.groups     = grp_buf;
+                    ga.groups_cnt = grp_cnt;
+                    ga.t_off      = t0;
+                    ga.tn         = tn;
+                    ga.k_il       = k_il;
+                    ga.lsel       = a.lsel;
+                    ga.max_grp    = tc_grp;
+                    q4s_fitq_launch_moe_grp(q, ga);
+                }
+                q4a_fitq_dec dec{};
+                dec.w          = a.down;
+                dec.xq         = xq;
+                dec.x_scale    = x_scale;
+                dec.x_sum      = x_sum;
+                dec.sel        = a.sel;
+                dec.groups     = do_grp ? grp_buf : nullptr;
+                dec.groups_cnt = do_grp ? grp_cnt : nullptr;
+                dec.y_moe      = down_tmp;
+                dec.ldy_moe    = E;
+                dec.t_off      = t0;
+                dec.t_count    = tn;
+                dec.k_il       = k_il;
+                dec.lsel       = a.lsel;
+                dec.mode       = 1;
+                dec.shared_x   = 0;
+                q4s_fitq_launch_dec_slab128_tc(q, dec, tc_grp, (size_t) n_blocks, (size_t) slots);
             } else {
-                q4s_fitq_launch_dp4a_tc(q, da, 1, (size_t) n_strips, (size_t) ks, (size_t) slots);
+                const bool use_blk128 = q4k_fitq_use_blk128(E, slots, ks, rot_out, caps);
 
-                q4a_fitq_fin fa{};
-                fa.w          = a.down;
-                fa.y          = down_tmp;
-                fa.part_i32   = part_i32;
-                fa.x_scale    = x_scale;
-                fa.x_sum      = x_sum;
-                fa.sel        = a.sel;
-                fa.t_off      = t0;
-                fa.t_count    = tn;
-                fa.k_il       = k_il;
-                fa.lsel       = a.lsel;
-                fa.ldy        = E;
-                fa.ks         = ks;
-                fa.total_rows = slots;
-                fa.blk_rows   = blk_rows;
-                fa.mode       = 1;
-                fa.shared_x   = 0;
-                q4s_fitq_launch_fin(q, fa, (size_t) n_blocks, (size_t) slots, blk_rows);
+                q4a_fitq_dp4a da{};
+                da.w          = a.down;
+                da.xq         = xq;
+                da.x_scale    = x_scale;
+                da.x_sum      = x_sum;
+                da.part_i32   = use_blk128 ? nullptr : part_i32;
+                da.sel        = a.sel;
+                da.t_off      = t0;
+                da.t_count    = tn;
+                da.k_il       = k_il;
+                da.lsel       = a.lsel;
+                da.ks         = ks;
+                da.total_rows = slots;
+                da.mode       = 1;
+                da.shared_x   = 0;
+                da.y_moe      = down_tmp;
+                da.ldy_moe    = E;
+                if (use_blk128) {
+                    q4s_fitq_launch_dp4a_blk128_tc(q, da, 1, (size_t) n_blocks, (size_t) slots);
+                } else {
+                    q4s_fitq_launch_dp4a_tc(q, da, 1, (size_t) n_strips, (size_t) ks, (size_t) slots);
+
+                    q4a_fitq_fin fa{};
+                    fa.w          = a.down;
+                    fa.y          = down_tmp;
+                    fa.part_i32   = part_i32;
+                    fa.x_scale    = x_scale;
+                    fa.x_sum      = x_sum;
+                    fa.sel        = a.sel;
+                    fa.t_off      = t0;
+                    fa.t_count    = tn;
+                    fa.k_il       = k_il;
+                    fa.lsel       = a.lsel;
+                    fa.ldy        = E;
+                    fa.ks         = ks;
+                    fa.total_rows = slots;
+                    fa.blk_rows   = blk_rows;
+                    fa.mode       = 1;
+                    fa.shared_x   = 0;
+                    q4s_fitq_launch_fin(q, fa, (size_t) n_blocks, (size_t) slots, blk_rows);
+                }
             }
         }
 
-        q4a_fitq_moe_post pa{};
-        pa.src     = down_tmp;
-        pa.lane    = a.lane;
-        pa.sh      = a.sh;
-        pa.wts     = a.wts;
-        pa.dst     = a.out;
-        pa.experts = a.down.experts;
-        pa.sel     = a.sel;
-        pa.t0      = t0;
-        pa.t_chunk = tn;
-        pa.k0      = a.k0;
-        pa.k_il    = k_il;
-        pa.lsel    = a.lsel;
-        pa.lwt     = a.lwt;
-        pa.ldsrc   = E;
-        pa.ldlane  = a.ldlane;
-        pa.ldh     = a.ldh;
-        pa.lddst   = a.ldo;
-        pa.n       = E;
-        const size_t cgx = (size_t) ((E + q4k_fitq_nt - 1) / q4k_fitq_nt);
-        q4s_fitq_launch_down_comb(q, pa, cgx, (size_t) tn);
+        if (phase != 1) {
+            q4a_fitq_moe_post pa{};
+            pa.src     = down_tmp;
+            pa.lane    = a.lane;
+            pa.sh      = a.sh;
+            pa.wts     = a.wts;
+            pa.dst     = a.out;
+            pa.experts = a.down.experts;
+            pa.sel     = a.sel;
+            pa.t0      = t0;
+            pa.t_chunk = tn;
+            pa.k0      = a.k0;
+            pa.k_il    = k_il;
+            pa.lsel    = a.lsel;
+            pa.lwt     = a.lwt;
+            pa.ldsrc   = E;
+            pa.ldlane  = a.ldlane;
+            pa.ldh     = a.ldh;
+            pa.lddst   = a.ldo;
+            pa.n       = E;
+            const size_t cgx = (size_t) ((E + q4k_fitq_nt - 1) / q4k_fitq_nt);
+            q4s_fitq_launch_down_comb(q, pa, cgx, (size_t) tn);
+        }
     }
+    return true;
+}
+
+void q4s_fitq_moe_down_fast(sycl::queue & q, const q4a_moe & a, float * scratch, uint64_t scratch_floats,
+                            const q4_gpu_caps * caps) {
+    (void) q4s_fitq_moe_down_fast_impl(q, a, scratch, scratch_floats, caps, 0);
 }
 
 template <int TC>
@@ -1546,6 +1562,15 @@ void q4s_fitq_moe_up(sycl::queue & q, const q4a_moe & a, float * scratch, uint64
         const size_t sgx = (size_t) ((nff + q4k_fitq_nt - 1) / q4k_fitq_nt);
         q4s_fitq_launch_swiglu(q, pa, sgx, (size_t) (tn * k_il));
     }
+}
+
+bool q4s_fitq_moe_down_split(sycl::queue & q, const q4a_moe & a, float * scratch, uint64_t scratch_floats,
+                             const q4_gpu_caps * caps, bool fast, int phase) {
+    if (!fast || a.T <= 0 || a.T > 8 || a.k_il <= 0 || a.n_embd <= 0 || (phase != 1 && phase != 2)) {
+        return false;
+    }
+    q4s_fitq_check_w(a.down, "q4s_fitq_moe_down_split");
+    return q4s_fitq_moe_down_fast_impl(q, a, scratch, scratch_floats, caps, phase);
 }
 
 void q4s_fitq_moe_down(sycl::queue & q, const q4a_moe & a, float * scratch, uint64_t scratch_floats,

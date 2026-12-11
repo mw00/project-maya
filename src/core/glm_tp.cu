@@ -13,6 +13,7 @@
 #include "glm_residual.hpp"
 #include "maya/core/glm_model.hpp"
 #include "maya/kernels/glm_fast.hpp"
+#include "maya/kernels/glm_v100.hpp"
 
 #include "ggml.h"
 
@@ -93,6 +94,201 @@ struct GlmTpGroup {
     bool prof = false;
     double t_tok = 0, t_wait = 0, t_sum = 0, t_last = 0;
     uint64_t n_tok = 0, n_ar = 0;
+    // Volta direct GPU-to-GPU P2P all-reduce + sharded head gather (sm_70 only, tested at load)
+    bool p2p_on = false;
+    bool shard_head = false;
+    bool pf_ar_f32 = false;
+    int pf_slice_cap = 0;
+    std::vector<int> devs;
+    float* p2p_recv[8] = {};
+    unsigned* p2p_flag[8] = {};
+    unsigned* p2p_seq[8] = {};
+    void* pf_rs[8] = {};
+    void* pf_ag[8] = {};
+    void* pf_src[8] = {};
+    unsigned* pf_flag[8] = {};
+    unsigned* pf_seq[8] = {};
+    unsigned pf_host_seq[8] = {};
+    cudaEvent_t ev_head[8] = {};
+
+    bool init_p2p(const std::vector<int>& dev_list) {
+        if (const char* v = getenv("MAYA_GLM_TP_P2P"); v != nullptr && std::atoi(v) == 0) return false;
+        if (!maya::kernels::glm_v100::compiled() || (int) dev_list.size() != n || n < 2 || n > 8) return false;
+        for (int d : dev_list)
+            if (!maya::kernels::glm_v100::is_sm70_device(d)) return false;
+        devs = dev_list;
+        // Enable bidirectional peer access on every directed pair.
+        for (int i = 0; i < n; ++i) {
+            cudaSetDevice(devs[(size_t) i]);
+            for (int j = 0; j < n; ++j) {
+                if (i == j) continue;
+                int can = 0;
+                if (cudaDeviceCanAccessPeer(&can, devs[(size_t) i], devs[(size_t) j]) != cudaSuccess || !can) {
+                    destroy_p2p();
+                    return false;
+                }
+                const cudaError_t e = cudaDeviceEnablePeerAccess(devs[(size_t) j], 0);
+                if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) {
+                    (void) cudaGetLastError();
+                    destroy_p2p();
+                    return false;
+                }
+                (void) cudaGetLastError();
+            }
+        }
+        pf_ar_f32 = getenv("MAYA_GLM_TP_PF_AR_F32") != nullptr && std::atoi(getenv("MAYA_GLM_TP_PF_AR_F32")) != 0;
+        pf_slice_cap = (4096 + n - 1) / n;  // covers up to T=4096 chunks
+        const size_t pf_elem_bytes = pf_ar_f32 ? sizeof(float) : sizeof(uint16_t);
+        const size_t pf_buf_bytes = (size_t) 2 * (size_t) n * (size_t) pf_slice_cap * E * pf_elem_bytes;
+        const size_t pf_src_bytes = pf_ar_f32 ? 0 : (size_t) 4096 * E * sizeof(uint16_t);
+        for (int i = 0; i < n; ++i) {
+            cudaSetDevice(devs[(size_t) i]);
+            if (cudaMalloc(&p2p_recv[i], sizeof(float) * 4 * (size_t) n * stride) != cudaSuccess ||
+                cudaMalloc(&p2p_flag[i], sizeof(unsigned) * 4 * (size_t) n * kLine) != cudaSuccess ||
+                cudaMalloc(&p2p_seq[i], sizeof(unsigned)) != cudaSuccess ||
+                cudaMalloc(&pf_rs[i], pf_buf_bytes) != cudaSuccess ||
+                cudaMalloc(&pf_ag[i], pf_buf_bytes) != cudaSuccess ||
+                (pf_src_bytes > 0 && cudaMalloc(&pf_src[i], pf_src_bytes) != cudaSuccess) ||
+                cudaMalloc(&pf_flag[i], sizeof(unsigned) * 4 * (size_t) n * kLine) != cudaSuccess ||
+                cudaMalloc(&pf_seq[i], sizeof(unsigned)) != cudaSuccess ||
+                cudaEventCreateWithFlags(&ev_head[i], cudaEventDisableTiming) != cudaSuccess) {
+                (void) cudaGetLastError();
+                destroy_p2p();
+                return false;
+            }
+            pf_host_seq[i] = 0;
+            cudaMemset(p2p_recv[i], 0, sizeof(float) * 4 * (size_t) n * stride);
+            cudaMemset(p2p_flag[i], 0, sizeof(unsigned) * 4 * (size_t) n * kLine);
+            cudaMemset(p2p_seq[i], 0, sizeof(unsigned));
+            cudaMemset(pf_flag[i], 0, sizeof(unsigned) * 4 * (size_t) n * kLine);
+            cudaMemset(pf_seq[i], 0, sizeof(unsigned));
+            cudaDeviceSynchronize();
+        }
+        // Startup P2P integrity check: 8 consecutive all-reduces wrapping all 4 ring slots twice.
+        std::vector<float*> tbuf((size_t) n, nullptr);
+        std::vector<cudaStream_t> tst((size_t) n, nullptr);
+        bool ok = true;
+        for (int i = 0; i < n && ok; ++i) {
+            cudaSetDevice(devs[(size_t) i]);
+            if (cudaMalloc(&tbuf[(size_t) i], sizeof(float) * E) != cudaSuccess ||
+                cudaStreamCreateWithFlags(&tst[(size_t) i], cudaStreamNonBlocking) != cudaSuccess) {
+                ok = false;
+            }
+        }
+        if (ok) {
+            std::vector<float> h(E);
+            double t_ar = 0.0;
+            for (int it = 0; it < 8 && ok; ++it) {
+                for (int i = 0; i < n; ++i) {
+                    for (size_t k = 0; k < E; ++k) h[k] = (float) (i + 1) * 100.0f + (float) it * 7.0f + (float) (k & 255) * 0.25f;
+                    cudaSetDevice(devs[(size_t) i]);
+                    cudaMemcpy(tbuf[(size_t) i], h.data(), sizeof(float) * E, cudaMemcpyHostToDevice);
+                }
+                const double ta = now_s();
+                for (int i = 0; i < n; ++i) {
+                    cudaSetDevice(devs[(size_t) i]);
+                    maya::kernels::glm_v100::TpArDesc desc = make_ar_desc(i);
+                    if (!maya::kernels::glm_v100::tp_ar_f32(desc, tbuf[(size_t) i], tst[(size_t) i])) ok = false;
+                }
+                for (int i = 0; i < n; ++i) {
+                    cudaSetDevice(devs[(size_t) i]);
+                    if (cudaStreamSynchronize(tst[(size_t) i]) != cudaSuccess) ok = false;
+                }
+                t_ar += now_s() - ta;
+                if (ok) {
+                    for (int i = 0; i < n && ok; ++i) {
+                        cudaSetDevice(devs[(size_t) i]);
+                        cudaMemcpy(h.data(), tbuf[(size_t) i], sizeof(float) * E, cudaMemcpyDeviceToHost);
+                        for (size_t k = 0; k < E; ++k) {
+                            float exp_v = 0.0f;
+                            for (int r = 0; r < n; ++r)
+                                exp_v += (float) (r + 1) * 100.0f + (float) it * 7.0f + (float) (k & 255) * 0.25f;
+                            if (h[k] != exp_v) { ok = false; break; }
+                        }
+                    }
+                }
+            }
+            if (ok && t_ar > 0.5) {
+                std::fprintf(stderr, "glm tp: Volta P2P self-test too slow (%.1f ms for 8 passes) - falling back\n", t_ar * 1e3);
+                ok = false;
+            }
+        }
+        for (int i = 0; i < n; ++i) {
+            cudaSetDevice(devs[(size_t) i]);
+            if (tbuf[(size_t) i]) cudaFree(tbuf[(size_t) i]);
+            if (tst[(size_t) i]) cudaStreamDestroy(tst[(size_t) i]);
+            if (ok) {
+                cudaMemset(p2p_flag[i], 0, sizeof(unsigned) * 4 * (size_t) n * kLine);
+                cudaMemset(p2p_seq[i], 0, sizeof(unsigned));
+                cudaDeviceSynchronize();
+            }
+        }
+        cudaSetDevice(devs[0]);
+        if (!ok) {
+            std::fprintf(stderr, "glm tp: Volta P2P all-reduce self-test failed - falling back to host all-reduce\n");
+            destroy_p2p();
+            return false;
+        }
+        p2p_on = true;
+        shard_head = getenv("MAYA_GLM_TP_SHARD_HEAD") == nullptr || std::atoi(getenv("MAYA_GLM_TP_SHARD_HEAD")) != 0;
+        std::fprintf(stderr, "glm tp: Volta P2P all-reduce verified (8/8 ring passes, %s prefill AR, %s head)\n",
+                     pf_ar_f32 ? "F32" : "BF16", shard_head ? "sharded" : "rank-0");
+        return true;
+    }
+
+    maya::kernels::glm_v100::TpArDesc make_ar_desc(int rank) const {
+        maya::kernels::glm_v100::TpArDesc d{};
+        for (int i = 0; i < n; ++i) {
+            d.peer_recv[i] = p2p_recv[i];
+            d.peer_flag[i] = p2p_flag[i];
+        }
+        d.d_seq = p2p_seq[rank];
+        d.rank = rank;
+        d.n = n;
+        d.n_elem = (int) E;
+        d.stride = (int) stride;
+        return d;
+    }
+
+    maya::kernels::glm_v100::TpArRowsDesc make_pf_ar_desc(int rank) {
+        maya::kernels::glm_v100::TpArRowsDesc d{};
+        for (int i = 0; i < n; ++i) {
+            d.peer_rs[i] = pf_rs[i];
+            d.peer_ag[i] = pf_ag[i];
+            d.peer_flag[i] = pf_flag[i];
+            d.peer_dev[i] = devs[(size_t) i];
+        }
+        d.local_src = pf_src[rank];
+        d.d_seq = pf_seq[rank];
+        d.rank = rank;
+        d.n = n;
+        d.E = (int) E;
+        d.slice_cap = pf_slice_cap;
+        d.slot = (int) (pf_host_seq[rank]++ & 1u);
+        d.use_f32 = pf_ar_f32;
+        return d;
+    }
+
+    void destroy_p2p() {
+        for (int i = 0; i < (int) devs.size() && i < 8; ++i) {
+            cudaSetDevice(devs[(size_t) i]);
+            if (p2p_recv[i]) cudaFree(p2p_recv[i]);
+            if (p2p_flag[i]) cudaFree(p2p_flag[i]);
+            if (p2p_seq[i]) cudaFree(p2p_seq[i]);
+            if (pf_rs[i]) cudaFree(pf_rs[i]);
+            if (pf_ag[i]) cudaFree(pf_ag[i]);
+            if (pf_src[i]) cudaFree(pf_src[i]);
+            if (pf_flag[i]) cudaFree(pf_flag[i]);
+            if (pf_seq[i]) cudaFree(pf_seq[i]);
+            if (ev_head[i]) cudaEventDestroy(ev_head[i]);
+            p2p_recv[i] = nullptr;
+            p2p_flag[i] = p2p_seq[i] = pf_flag[i] = pf_seq[i] = nullptr;
+            pf_rs[i] = pf_ag[i] = pf_src[i] = nullptr;
+            ev_head[i] = nullptr;
+        }
+        p2p_on = false;
+        shard_head = false;
+    }
 
     bool init(int n_members, size_t n_embd, std::string& err) {
         n = n_members;
@@ -181,6 +377,7 @@ struct GlmTpGroup {
         }
         for (auto& t : th) t.join();
         th.clear();
+        destroy_p2p();
         for (void* p : {(void*) part, (void*) sum, (void*) flags, (void*) fin})
             if (p != nullptr) cudaFreeHost(p);
         part = sum = nullptr;
@@ -188,12 +385,23 @@ struct GlmTpGroup {
     }
 };
 
+bool Glm5Model::tp_p2p_on() const { return tpg_ != nullptr && tpg_->p2p_on; }
+
 // ---------------------------------------------------------------- the cuts
 Glm5Model::TpCut Glm5Model::tp_cut(const std::string& n) const {
     TpCut c;
     if (!tp_on()) return c;
-    if (n == "output.weight" || n == "output_norm.weight") {
+    if (n == "output_norm.weight") {
         if (!tp_.head) c.mode = 3;
+        return c;
+    }
+    if (n == "output.weight") {
+        if (!tp_.head) c.mode = 3;
+        else if (tp_.v1 > tp_.v0 && (tp_.v0 > 0 || tp_.v1 < g_.n_vocab)) {
+            c.mode = 1;
+            c.a0 = tp_.v0;
+            c.a1 = tp_.v1;
+        }
         return c;
     }
     if (n.rfind("blk.", 0) != 0) return c;
@@ -245,7 +453,8 @@ void glmfast::tp_compact(uint8_t* b, const Glm5Model::FastState::Layer& Ly, int 
 // Heads: equal shares in units an output projection's quant blocks allow (the last members take the odd ones - member 0
 // holds the head).  FFN width per layer: equal shares of the down projection's blocks; where they do not divide, the
 // short shares go to the members holding the most bytes so far (the head counted), so the experts spread evenly.
-bool Glm5Model::tp_plan(const std::string& pack_dir, int n, std::vector<TpSlice>& out, std::string& err) {
+bool Glm5Model::tp_plan(const std::string& pack_dir, int n, std::vector<TpSlice>& out, std::string& err,
+                        bool shard_head, double* max_member_bytes) {
     const Glm5Geometry& g = g_;
     if (g.arch == GlmArch::GlmDsa || !g.mhc()) {
         err = "glm tp: tensor parallel covers GLM-5.3-Flash for now (not this architecture)";
@@ -307,7 +516,9 @@ bool Glm5Model::tp_plan(const std::string& pack_dir, int n, std::vector<TpSlice>
             out[(size_t) m].n = n;
             out[(size_t) m].h0 = (int) (at * uh);
             out[(size_t) m].h1 = (int) ((at + u) * uh);
-            out[(size_t) m].head = m == 0;
+            out[(size_t) m].head = shard_head || m == 0;
+            out[(size_t) m].v0 = 0;
+            out[(size_t) m].v1 = 0;
             out[(size_t) m].f0.assign((size_t) g.n_layers, 0);
             out[(size_t) m].f1.assign((size_t) g.n_layers, 0);
             at += u;
@@ -317,8 +528,25 @@ bool Glm5Model::tp_plan(const std::string& pack_dir, int n, std::vector<TpSlice>
     std::vector<double> bytes((size_t) n, 0.0);
     {
         const auto it = qtype.find("output.weight");
-        bytes[0] += it == qtype.end() ? 2.0 * g.n_vocab * g.n_embd
-                                      : (double) ggml_row_size((ggml_type) it->second, g.n_embd) * g.n_vocab;
+        const double head_row_b = it == qtype.end() ? 2.0 * g.n_embd
+                                                    : (double) ggml_row_size((ggml_type) it->second, g.n_embd);
+        if (shard_head) {
+            constexpr int64_t uv = 16;
+            const int64_t vb = (g.n_vocab + uv - 1) / uv;
+            const int64_t base = vb / n, extra = vb % n;
+            int64_t vat = 0;
+            for (int m = 0; m < n; ++m) {
+                const int64_t cnt = base + (m < extra ? 1 : 0);
+                const int64_t v0 = vat * uv;
+                const int64_t v1 = std::min<int64_t>(g.n_vocab, (vat + cnt) * uv);
+                out[(size_t) m].v0 = (int) v0;
+                out[(size_t) m].v1 = (int) v1;
+                bytes[(size_t) m] += head_row_b * (double) (v1 - v0);
+                vat += cnt;
+            }
+        } else {
+            bytes[0] += head_row_b * (double) g.n_vocab;
+        }
     }
     for (int il = 0; il < g.n_layers; ++il) {
         const bool moe = il >= g.dense_lead;
@@ -358,14 +586,66 @@ bool Glm5Model::tp_plan(const std::string& pack_dir, int n, std::vector<TpSlice>
         }
     }
     std::string sh;
+    double max_b = 0.0;
     for (int m = 0; m < n; ++m) {
+        max_b = std::max(max_b, bytes[(size_t) m]);
         char b[96];
         std::snprintf(b, sizeof b, "%s%d heads, %.1f GB of experts%s", m ? "; " : "", out[(size_t) m].h1 - out[(size_t) m].h0,
                       bytes[(size_t) m] / 1e9, m == 0 ? " + the head" : "");
         sh += b;
     }
-    std::fprintf(stderr, "glm tp: %d members - %s\n", n, sh.c_str());
+    if (max_member_bytes != nullptr) *max_member_bytes = max_b;
+    else std::fprintf(stderr, "glm tp: %d members - %s\n", n, sh.c_str());
     return true;
+}
+
+bool Glm5Model::tp_plan_fits(const std::string& pack_dir, int64_t max_ctx, const std::vector<int>& devs,
+                             bool& p2p_ok, bool& fits) {
+    p2p_ok = false;
+    fits = false;
+    const int n = (int) devs.size();
+    if (n < 2 || n > 8) return false;
+    // Check bidirectional P2P capability across every ordered pair.
+    bool all_p2p = true;
+    for (int i = 0; i < n && all_p2p; ++i) {
+        for (int j = 0; j < n && all_p2p; ++j) {
+            if (i == j) continue;
+            int can = 0;
+            if (cudaDeviceCanAccessPeer(&can, devs[(size_t) i], devs[(size_t) j]) != cudaSuccess || !can)
+                all_p2p = false;
+        }
+    }
+    (void) cudaGetLastError();
+    p2p_ok = all_p2p;
+    if (!p2p_ok) return false;
+    std::string perr;
+    Glm5Geometry gtmp;
+    if (!glm_pack_geometry_full(pack_dir, gtmp, perr)) return false;
+    const Glm5Geometry saved = g_;
+    g_ = gtmp;
+    std::vector<TpSlice> plan;
+    double max_exp_b = 0.0;
+    const bool plan_ok = tp_plan(pack_dir, n, plan, perr, true, &max_exp_b);
+    g_ = saved;
+    if (!plan_ok) return false;
+    size_t min_free = ~(size_t) 0;
+    int cur = 0;
+    (void) cudaGetDevice(&cur);
+    for (int d : devs) {
+        size_t fr = 0, tot = 0;
+        if (cudaSetDevice(d) != cudaSuccess || cudaMemGetInfo(&fr, &tot) != cudaSuccess) {
+            (void) cudaGetLastError();
+            (void) cudaSetDevice(cur);
+            return false;
+        }
+        min_free = std::min(min_free, fr);
+    }
+    (void) cudaSetDevice(cur);
+    // Fixed per-GPU overhead on top of experts + sharded head: sharded/replicated dense (~2.8 GB for n=3),
+    // INT8 KV + KDA state (~0.38 GB @ 32K), activations + P2P buffers + CUDA context (~0.7 GB), plus 256 MB margin.
+    const double fixed_b = 3.2e9 + (double) std::max<int64_t>(max_ctx, 0) * 12500.0 + 256e6;
+    fits = (max_exp_b + fixed_b) <= (double) min_free;
+    return fits;
 }
 
 // ---------------------------------------------------------------- the load
@@ -397,38 +677,62 @@ bool Glm5Model::load_pack_tp(const std::string& pack_dir, int64_t max_ctx, const
         }
     // GLM-5.3-Flash's geometry is read by load_pack, after this point: the plan needs it first
     if (!glm_pack_geometry_full(pack_dir, g_, err)) return false;
-    std::vector<TpSlice> plan;
-    if (!tp_plan(pack_dir, n, plan, err)) return false;
     auto* G = new GlmTpGroup();
     if (!G->init(n, (size_t) g_.n_embd, err)) {
         G->destroy();
         delete G;
         return false;
     }
+    G->init_p2p(devs);
+    std::vector<TpSlice> plan;
+    if (!tp_plan(pack_dir, n, plan, err, G->shard_head)) {
+        G->destroy();
+        delete G;
+        return false;
+    }
     tpg_ = G;
     const double t0 = now_s();
+    std::vector<Glm5Model*> members((size_t) n, this);
+    for (int m = 1; m < n; ++m) {
+        tp_peers_.emplace_back(new Glm5Model());
+        members[(size_t) m] = tp_peers_.back().get();
+        members[(size_t) m]->profile_path_ = profile_path_;
+    }
     for (int m = 0; m < n; ++m) {
-        Glm5Model* M = this;
-        if (m > 0) {
-            tp_peers_.emplace_back(new Glm5Model());
-            M = tp_peers_.back().get();
-            M->profile_path_ = profile_path_;
+        members[(size_t) m]->tp_ = plan[(size_t) m];
+        members[(size_t) m]->tpg_ = G;
+    }
+    const bool par_load = getenv("MAYA_GLM_PARALLEL_LOAD") == nullptr || std::atoi(getenv("MAYA_GLM_PARALLEL_LOAD")) != 0;
+    std::vector<std::string> lerrs((size_t) n);
+    std::vector<char> lok((size_t) n, 0);
+    if (par_load) {
+        std::vector<std::thread> lth;
+        for (int m = 0; m < n; ++m) {
+            lth.emplace_back([&, m] {
+                lok[(size_t) m] = members[(size_t) m]->load_pack(pack_dir, max_ctx, lerrs[(size_t) m], devs[(size_t) m], 0, 0);
+            });
         }
-        M->tp_ = plan[(size_t) m];
-        M->tpg_ = G;
-        std::string e;
-        if (!M->load_pack(pack_dir, max_ctx, e, devs[(size_t) m], 0, 0)) {
-            err = "glm tp: member " + std::to_string(m) + " (CUDA" + std::to_string(devs[(size_t) m]) + "): " + e;
+        for (auto& t : lth) t.join();
+    } else {
+        for (int m = 0; m < n; ++m)
+            lok[(size_t) m] = members[(size_t) m]->load_pack(pack_dir, max_ctx, lerrs[(size_t) m], devs[(size_t) m], 0, 0);
+    }
+    for (int m = 0; m < n; ++m) {
+        if (!lok[(size_t) m]) {
+            err = "glm tp: member " + std::to_string(m) + " (CUDA" + std::to_string(devs[(size_t) m]) + "): " + lerrs[(size_t) m];
             return false;
         }
-        if (M->fast_ == nullptr) {
+        if (members[(size_t) m]->fast_ == nullptr) {
             err = "glm tp: the fast path is needed (unset MAYA_GLM_SLOW)";
             return false;
         }
     }
+    cudaSetDevice(devs[0]);
     std::fprintf(stderr, "glm tp: %d members loaded in %.0f s (CUDA%d", n, now_s() - t0, devs[0]);
     for (int m = 1; m < n; ++m) std::fprintf(stderr, ", CUDA%d", devs[(size_t) m]);
-    std::fprintf(stderr, ") - host all-reduce, the token path for prompts, no drafting yet\n");
+    std::fprintf(stderr, ") - %s, %s\n",
+                 G->p2p_on ? "Volta P2P all-reduce + graphs + batched prefill" : "host all-reduce, token path for prompts",
+                 G->shard_head ? "sharded head" : "rank-0 head");
     return true;
 }
 
@@ -445,11 +749,33 @@ void Glm5Model::tp_destroy() {
 // ---------------------------------------------------------------- a token
 void Glm5Model::tp_all_reduce(float* buf, cudaStream_t s) {
     GlmTpGroup* G = tpg_;
+    if (G->p2p_on) {
+        const auto desc = G->make_ar_desc(tp_.rank);
+        if (!maya::kernels::glm_v100::tp_ar_f32(desc, buf, s)) {
+            std::fprintf(stderr, "glm tp: rank %d Volta P2P all-reduce launch failed\n", tp_.rank);
+            G->broken = true;
+        }
+        return;
+    }
     const unsigned v = ++tp_seq_;
     const int E = (int) G->E;
     tp_publish_kernel<<<1, 256, 0, s>>>((const float4*) buf, (float4*) (G->part + (size_t) tp_.rank * G->stride), E / 4,
                                         G->flags + (size_t) tp_.rank * kLine, v);
     tp_pull_kernel<<<4, 256, 0, s>>>(G->fin, v, buf, G->sum, E);
+}
+
+void Glm5Model::tp_all_reduce_rows(float* buf, int T, cudaStream_t s) {
+    GlmTpGroup* G = tpg_;
+    if (G == nullptr || !G->p2p_on || T <= 0) return;
+    const auto desc = G->make_pf_ar_desc(tp_.rank);
+    (void) maya::kernels::glm_v100::tp_ar_rows(desc, buf, T, s);
+}
+
+void Glm5Model::tp_run_parallel(const std::function<void(int)>& fn) {
+    GlmTpGroup* G = tpg_;
+    if (G == nullptr) return;
+    G->start(fn);
+    G->wait();
 }
 
 bool Glm5Model::fast_token_tp(int32_t token, std::string& err) {
@@ -484,6 +810,7 @@ bool Glm5Model::fast_token_tp(int32_t token, std::string& err) {
     const double t0 = G->prof ? now_s() : 0.0;
     std::vector<std::string> errs((size_t) n);
     G->fails.store(0);
+    const bool sh_head = G->p2p_on && G->shard_head;
     G->start([&](int i) {
         Glm5Model* m = M[(size_t) i];
         FastState* F = m->fast_;
@@ -494,12 +821,19 @@ bool Glm5Model::fast_token_tp(int32_t token, std::string& err) {
         if (ok && m->tp_.head) {
             glmres::res_head(m->g_, m->state_, m->w_.at("output_norm.weight"), F->head_x, F->head_xq, F->cs);
             const WSlot& ow = m->ws_map_.at("output.weight");
+            const int n_out = sh_head ? (m->tp_.v1 - m->tp_.v0) : g.n_vocab;
             gf::MvJob o = {ow.q, F->head_xq, F->head_x, m->sc_ + m->sc_logits, nullptr, 1.0f, ow.type, g.n_embd,
-                           g.n_vocab};
+                           n_out};
             if (ow.type == 0) o.w = ow.f32;
             if (!gf::mv(&o, 1, F->cs)) {
                 errs[(size_t) i] = "glm fast: output head (type " + std::to_string(ow.type) + ")";
                 ok = false;
+            } else if (sh_head) {
+                if (i > 0) {
+                    cudaMemcpyPeerAsync(M[0]->sc_ + M[0]->sc_logits + m->tp_.v0, M[0]->dev_, m->sc_ + m->sc_logits,
+                                        m->dev_, (size_t) n_out * sizeof(float), F->cs);
+                    cudaEventRecord(G->ev_head[i], F->cs);
+                }
             } else {
                 gf::argmax(m->sc_ + m->sc_logits, g.n_vocab, F->tok, F->cs);
                 cudaMemcpyAsync(F->tok_h, F->tok, sizeof(int), cudaMemcpyDeviceToHost, F->cs);
@@ -508,10 +842,12 @@ bool Glm5Model::fast_token_tp(int32_t token, std::string& err) {
         }
         if (!ok) G->fails.fetch_add(1);
     });
-    // the all-reduces, in the order every member makes them: the mixer's and the FFN's of each layer
+    // the all-reduces: host loop only when P2P AR is off (with Volta P2P AR, GPUs sync directly with 0 host spin)
     bool ok = true;
     const int n_ar = 2 * (l1_ - l0_);
-    for (int k = 0; k < n_ar && ok; ++k) ok = G->reduce(++G->seq);
+    if (!G->p2p_on) {
+        for (int k = 0; k < n_ar && ok; ++k) ok = G->reduce(++G->seq);
+    }
     G->wait();
     for (int i = 0; i < n; ++i)
         if (!errs[(size_t) i].empty()) {
@@ -525,6 +861,12 @@ bool Glm5Model::fast_token_tp(int32_t token, std::string& err) {
     }
     FastState* FT = fast_;
     cudaSetDevice(dev_);
+    if (sh_head) {
+        for (int m = 1; m < n; ++m) cudaStreamWaitEvent(FT->cs, G->ev_head[m], 0);
+        gf::argmax(sc_ + sc_logits, g.n_vocab, FT->tok, FT->cs);
+        cudaMemcpyAsync(FT->tok_h, FT->tok, sizeof(int), cudaMemcpyDeviceToHost, FT->cs);
+        cudaEventRecord(FT->ev_done, FT->cs);
+    }
     cudaError_t done;
     while ((done = cudaEventQuery(FT->ev_done)) == cudaErrorNotReady) std::this_thread::yield();
     if (!glmfast::cuda_ok(done, "glm tp token completion", err)) return false;
@@ -544,6 +886,12 @@ bool Glm5Model::fast_token_tp(int32_t token, std::string& err) {
     }
     for (int m = 1; m < n; ++m) M[(size_t) m]->pos_ = pos_;
     last_tok_ = FT->tok_h[0];
+    for (Glm5Model* m : M)
+        if (m->fast_ && m->fast_->prof_on) {
+            cudaSetDevice(m->dev_);
+            m->fast_->collect();
+        }
+    cudaSetDevice(dev_);
     if (G->prof) {
         G->t_tok += now_s() - t0;
         if (++G->n_tok % 64 == 0) {

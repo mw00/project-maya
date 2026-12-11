@@ -24,10 +24,4 @@
 
 ## Qwen4 engine contributions
 
-<!-- Tick this box only for a change to the Qwen4 engine (src/qwen4moe/, tests/qwen4moe/, tools/qwen4/, docs/qwen4moe/,
-     tools/qwen4moe_*.py, tools/test_qwen4moe_*.py, cmake/qwen4moe.cmake). See CONTRIBUTING.md. -->
-
-- [ ] This pull request changes a file in the Qwen4 engine's paths, and I agree that (a) my contribution is licensed
-  under the Project Maya Attribution License 1.0; (b) I grant Peasant Smith a perpetual, worldwide, non-exclusive,
-  royalty-free, irrevocable licence to use, modify, sublicense and relicense my contribution under any terms; and
-  (c) I have the right to make this contribution.
+Opening or updating a pull request that changes a file in the Qwen4 engine's paths means you agree to the Qwen4 engine contribution terms (see CONTRIBUTING.md); the rest of Project Maya stays MIT.

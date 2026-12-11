@@ -3,7 +3,7 @@
 **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** (Qwen; 35 B parameters, about 3 B active for a token,
 Apache-2.0) runs on its own engine, `maya-qwen4moe` (`src/qwen4moe/`), written from scratch for this model:
 llama.cpp's PR #33626 at commit `c1ba741d` is its specification, and [qwen4moe/SPEC.md](qwen4moe/SPEC.md) gives the
-maths in our words. It reads unsloth's and ISTA-DASLab's GGUF quants in place - the files are not converted and no pack is built.
+maths in our words. It reads Maya's recommended FITQ 4.0 bpw quant ([qwen4moe/FITQ.md](qwen4moe/FITQ.md)) as well as unsloth's and ISTA-DASLab's GGUF quants in place - the files are not converted and no pack is built.
 The engine's own plan and feature list are in [QWEN4MOE_PLAN.md](QWEN4MOE_PLAN.md). Back to the
 [models](MODELS.md).
 
@@ -48,7 +48,14 @@ The engine runs on **NVIDIA GPUs (CUDA, from the V100 / `sm_70` on)**, **AMD Rad
 | Linux / Windows x86-64 CPU | runs without a GPU, or holds overflow experts in RAM when a quant does not fit VRAM |
 | macOS | not supported: the setup says so and stops |
 
+For a source build, `maya-qwen4moe --backends` lists the compiled backends and `--backend` selects one. Check the
+generated config and startup log when diagnosing unexpected CPU execution: the setup's hardware detection and
+the engine's compiled backend selection are separate steps. One hardware/quant qualification does not validate
+every listed backend, quant or full 1M conversation.
+
 ## The files
+
+**Recommended:** [peasantsmith/Qwen4-35B-A3B-FITQ](https://huggingface.co/peasantsmith/Qwen4-35B-A3B-FITQ) (`FITQ-4.0bpw`, setup id `qwen4-fitq-4.0bpw`, 30.2 GB in one `model.fitq` file including its 10.6 GB 4-bit n-gram table and built-in MTP draft layer; see [qwen4moe/FITQ.md](qwen4moe/FITQ.md)).
 
 Unsloth's 23 GGUF quants at one pinned revision of
 [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (`85a51187`), plus four GSQ-RCO quants from
@@ -106,7 +113,8 @@ The folder mirrors the repo - `<quant>/` with the parts, `engram/` and `MTP/` wh
 ## Setting it up
 
 ```sh
-./maya.sh --setup --model qwen4-ud-q4_k_xl                       # UD-Q4_K_XL, 36 GB to download
+./maya.sh --setup --model qwen4-fitq-4.0bpw                      # FITQ 4.0 bpw (recommended), 30.2 GB to download
+./maya.sh --setup --model qwen4-ud-q4_k_xl                       # UD-Q4_K_XL GGUF, 36 GB to download
 ./maya.sh --setup --model qwen4                                  # asks which quant and the context
 ./maya.sh --setup --model qwen4 --qwen4moe-quant UD-Q6_K         # a quant by name
 ./maya.sh --setup --model qwen4 --model-dir /path/to/Qwen4-35B-A3B   # GGUF files you already have
@@ -189,8 +197,11 @@ sizes on every card. The start line shows the state: `scale auto:on` or `scale a
 
 ## Context and memory
 
-The default context is 32K - the engine starts at `min(32768, the trained context)`. The setup and the Models page
-offer 8K to 1M, and past 32K the page says untested: no longer context has been run end to end yet.
+The setup defaults to **128K context and Q8 KV** (`DEFAULT_CONTEXT` and `DEFAULT_KV` in
+`tools/qwen4moe_setup.py`), with choices from 8K to the model's native 1M. The standalone engine's fallback context
+is separate from the setup's explicit `--ctx` argument. A configured limit is not a measured quality result at that
+length; qualify the chosen quant, backend and drafting mode. With several slots, distinguish the per-sequence
+limit from the aggregate cache allocation.
 
 The CPU reference keeps the whole conversation state in FP32: about 47 KB a token (the K and V of the ten attention
 layers, their raw indexer keys and the pooled keys) plus a fixed 63 MiB a conversation (the thirty DeltaNet states,
