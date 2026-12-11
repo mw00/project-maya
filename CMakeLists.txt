@@ -2774,3 +2774,5 @@ if(MAYA_CPU_X86 AND MSVC AND MAYA_ENABLE_SYCL)
     endif()
   endforeach()
 endif()
+
+include(cmake/ds4_grammar.cmake)

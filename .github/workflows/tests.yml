@@ -339,3 +339,21 @@ jobs:
         run: |
           ctest --test-dir "$RUNNER_TEMP/build-emu" -R '^q4_gpu_test_.*_w${{ matrix.width }}$' \
             --parallel 4 --timeout 900 --no-tests=error --output-on-failure
+
+  grammar-windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Python packages
+        run: |
+          python -m venv "$RUNNER_TEMP/grammar-venv"
+          "$RUNNER_TEMP/grammar-venv/Scripts/python.exe" -m pip install --quiet numpy jinja2 regex pyyaml tqdm psutil 'jsonschema>=4.18,<5'
+      - name: Grammar API, native paths and subprocess protocol
+        run: '"$RUNNER_TEMP/grammar-venv/Scripts/python.exe" -m unittest serve.test_grammar -v'
