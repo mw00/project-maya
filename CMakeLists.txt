@@ -407,8 +407,10 @@ if(MAYA_ENABLE_SYCL)
   set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_hy4_sycl_dep} ${_hy4_sycl_in})
   maya_glm_sycl_sources(_hy4_sycl_gpu hy4/hy4_main.cpp hy4/hy4_model.cu hy4/hy4_vision.cu hy4/hy4_kernels.cu
                         hy4/hy4_tp.cpp ds4/ds4_iq.cu ds4/ds4_lt.cu)
-  # (the CPU lane's files as maya-ik2's Intel build compiles them: no GPU header in front)
-  add_library(hy4_sycl_cpu OBJECT EXCLUDE_FROM_ALL src/hy4/hy4_lane.cpp src/ds4/ds4_iq_cpu.cpp src/ds4/ds4_gguf_cpu.cpp)
+  # (the CPU lane's files as maya-ik2's Intel build compiles them: no GPU header in front;
+  #  src/platform/memory.cpp provides maya::platform::lock_resident for --pin-experts/--pin-engram)
+  add_library(hy4_sycl_cpu OBJECT EXCLUDE_FROM_ALL src/hy4/hy4_lane.cpp src/ds4/ds4_iq_cpu.cpp src/ds4/ds4_gguf_cpu.cpp
+              src/platform/memory.cpp)
   target_include_directories(hy4_sycl_cpu PRIVATE include src/hy4 src/mm3 third_party/ggml)
   target_link_libraries(hy4_sycl_cpu PRIVATE maya_sycl_runtime maya_kernels_cpu)
   target_compile_definitions(hy4_sycl_cpu PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
