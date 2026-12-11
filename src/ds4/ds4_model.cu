@@ -23200,7 +23200,6 @@ struct Model::Impl {
         const int HD = g.hd;
         const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
         float* kvr = d.kvr;
-        ring_to_ext(A.win, d.ext, p0, g.win, HD, s2);
         Finish fk;
         fk.w = l.kv_norm;
         fk.eps = g.eps;
@@ -23210,6 +23209,14 @@ struct Model::Impl {
         fk.quant = 1;
         fk.dst = d.ext + (size_t) g.win * HD;
         fk.dst_stride = HD;
+        // (attn_core's DS4_KV_ONE launch does the ring's read, this finish and the write back in one launch, and
+        //  DS4_FIN_FOLD folds q's rotation into that same launch as its blocks past the window's.  This path splits
+        //  the three apart, so it must do q's rotation itself - attn_core's kv_rows was the only place it ran.)
+        const bool qp = d.q_fin_on;
+        d.q_fin_on = false;
+        if (qp && qev != nullptr) CK(cudaStreamWaitEvent(s2, qev, 0));   // (its input is st's q norm / wq_b output)
+        ring_to_ext(A.win, d.ext, p0, g.win, HD, s2);
+        if (qp) finish(d.q, d.q_fin_n, HD, HD, d.q_fin, s2);
         finish(kvr, T, HD, HD, fk, s2);
         ext_to_ring(d.ext, A.win, p0, g.win, T, HD, s2, spec_win ? l.ring_bak : nullptr);
         ckv = nullptr;   // (a layer without the compressor: as attn_core's, which attn_sel leaves unset)
@@ -23631,6 +23638,7 @@ struct Model::Impl {
                     d.q_fin = fr;
                     d.q_fin_n = T * NHL;
                     d.q_fin_on = true;
+                    if (ol) CK(cudaEventRecord(d.ol_q, s));   // (re-record: the rotation reads wq_b's output)
                 } else
                     finish(d.q, T * NHL, HD, HD, fr, s);
             } else if (ma) {   // (DS4_MULTI_ATTN: every row by its own position, one launch)
