@@ -351,8 +351,15 @@ void publish_req(const float* lat, const int* ids, const float* rw, int T, int l
                  unsigned* flag, unsigned v, cudaStream_t s);
 void wait_pull_req(const unsigned* flag, unsigned v, const float* src, float* lat, int* ids, float* rw, int T,
                    int lat_dim, int nu, cudaStream_t s);
+/// Q8_0 compressed token-window request wire: quantizes `lat` once on Lead into both local (q_out, d_out) and compact
+/// mapped host packet (3.4x smaller PCIe write); Helper pulls straight into local (q_out, d_out), skipping q8_rows on both.
+void publish_req_q8(const float* lat, const int* ids, const float* rw, int T, int lat_dim, int nu, float* dst,
+                    unsigned* flag, unsigned v, int8_t* q_out, float* d_out, bool dup, cudaStream_t s);
+void wait_pull_req_q8(const unsigned* flag, unsigned v, const float* src, int8_t* q_out, float* d_out, bool dup,
+                      int* ids, float* rw, int T, int lat_dim, int nu, cudaStream_t s);
 void publish_1blk(const float* src, float* dst, size_t n, unsigned* flag, unsigned v, cudaStream_t s);
-void wait_pull_add(const unsigned* flag, unsigned v, const float* src, float* dst_add, size_t n, cudaStream_t s);
+bool wait_pull_add(const unsigned* flag, unsigned v, const float* src, float* dst_add, size_t n, cudaStream_t s,
+                   Q8Out q8 = {});
 #if defined(MAYA_USE_HIP)
 /// Native RDNA3/4 WMMA FP16 and FP32 GEMMs (src/hy4/hy4_rdna.inc): eliminates missing-arch rocBLAS/hipBLASLt overlay.
 bool hip_blas_ok();

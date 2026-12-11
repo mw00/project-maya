@@ -202,6 +202,116 @@ hy4_rdna_gemm_f16_64_kernel(const uint16_t* __restrict__ W, int ldW, long long s
 #endif
 }
 
+// Fast 128x128x64 swizzled WMMA FP16 GEMM (OP_N, OP_N in cuBLAS col-major):
+//   A is [K][ldA] row-major, X is [T][ldX], Y is [T][ldY]:
+//   Y[t][n] = beta * Y[t][n] + alpha * sum_{k=0..K-1} A[k][n] * X[t][k]
+// Requires: (K & 63) == 0, (N & 7) == 0, (ldA & 7) == 0, (ldX & 7) == 0, 16-byte aligned A and X.
+__global__ void __launch_bounds__(256)
+hy4_rdna_gemm_f16_nn_128_kernel(const uint16_t* __restrict__ A, int ldA,
+                                int N, int K,
+                                const uint16_t* __restrict__ X, int ldX, int T,
+                                float* __restrict__ Y, int ldY,
+                                float alpha, float beta) {
+#if defined(MAYA_RDNA_WMMA)
+    using namespace maya::kernels;
+    constexpr int BM = 128, BN = 128, BK = 64, LD = 72;
+    __shared__ __align__(16) uint16_t Xs[BM * LD];
+    __shared__ __align__(16) uint16_t Ws[BN * LD];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wm = warp & 3, wn = warp >> 2;
+    const int idx = (int) blockIdx.y * (int) gridDim.x + (int) blockIdx.x;
+    const int grp = 8;
+    const int gsize = grp * (int) gridDim.y;
+    const int gid = idx / gsize;
+    const int first_x = gid * grp;
+    const int gw = min(grp, (int) gridDim.x - first_x);
+    const int rem = idx - gid * gsize;
+    const int bx = first_x + (rem % gw), by = rem / gw;
+    const int m0 = by * BM, n0 = bx * BN;
+
+    // X[m][k]: 256 threads load 128 rows x 64 cols (32 vals = 4 uint4s per thread).
+    const int xr = tid >> 1, xc = (tid & 1) * 32;
+    const bool mok = m0 + xr < T;
+    const uint4* xsrc = (const uint4*) (X + (size_t) (m0 + (mok ? xr : 0)) * (size_t) ldX + xc);
+    // A[k][n]: 256 threads load 64 k-rows x 128 n-cols (16 threads/k-row x 16 k-rows x 4 passes = 100% coalesced 256B loads).
+    const int ak0 = tid >> 4, an = (tid & 15) * 8;
+    const bool aok = (n0 + an) < N;
+    const uint4* asrc = (const uint4*) (A + (size_t) ak0 * (size_t) ldA + n0 + an);
+    const int a_rstep = (16 * ldA) >> 3;   // uint4 stride per 16 k-rows
+    const int a_kstep = (BK * ldA) >> 3;   // uint4 stride per BK k-rows
+
+    uint4 xv[4], av[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        xv[i] = mok ? xsrc[i] : make_uint4(0u, 0u, 0u, 0u);
+        av[i] = aok ? asrc[(size_t) i * (size_t) a_rstep] : make_uint4(0u, 0u, 0u, 0u);
+    }
+    wmma_f8 acc[2][4];
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) acc[mi][ni] = wmma_f8{};
+    const int nk = K / BK;
+    const int j_rot = tid & 7;
+    for (int kb = 0; kb < nk; ++kb) {
+        lds_sync();
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            *(uint4*) (Xs + xr * LD + xc + 8 * i) = xv[i];
+            uint16_t tmp[8];
+            *(uint4*) tmp = av[i];
+            const int ak = ak0 + 16 * i;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int jj = (j + j_rot) & 7;
+                Ws[(an + jj) * LD + ak] = tmp[jj];
+            }
+        }
+        lds_sync();
+        if (kb + 1 < nk) {
+            const int xo = (kb + 1) * 8;
+            const size_t ao = (size_t) (kb + 1) * (size_t) a_kstep;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                xv[i] = mok ? xsrc[xo + i] : make_uint4(0u, 0u, 0u, 0u);
+                av[i] = aok ? asrc[ao + (size_t) i * (size_t) a_rstep] : make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+#pragma unroll
+        for (int kk = 0; kk < 4; ++kk) {
+            const wmma_h16 a0 = hy4_rm_frag(Xs + (32 * wm + (lane & 15)) * LD + kk * 16);
+            const wmma_h16 a1 = hy4_rm_frag(Xs + (32 * wm + 16 + (lane & 15)) * LD + kk * 16);
+#pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                const wmma_h16 b = hy4_rm_frag(Ws + (64 * wn + 16 * ni + (lane & 15)) * LD + kk * 16);
+                acc[0][ni] = wmma_f16(a0, b, acc[0][ni]);
+                acc[1][ni] = wmma_f16(a1, b, acc[1][ni]);
+            }
+        }
+    }
+    const int hi = lane >> 4;
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const int col = n0 + 64 * wn + 16 * ni + (lane & 15);
+            if (col >= N) continue;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int row = m0 + 32 * wm + 16 * mi + wmma_row(i, hi);
+                if (row < T) {
+                    float* dst = Y + (size_t) row * (size_t) ldY + col;
+                    const float val = alpha * acc[mi][ni][i];
+                    *dst = beta != 0.0f ? fmaf(beta, *dst, val) : val;
+                }
+            }
+        }
+#else
+    (void) A; (void) ldA; (void) N; (void) K; (void) X; (void) ldX; (void) T; (void) Y; (void) ldY;
+    (void) alpha; (void) beta;
+    __trap();
+#endif
+}
+
 // 64x64x32 WMMA FP16 GEMM (OP_N, OP_N in cuBLAS col-major):
 //   A is [K][ldA] row-major (col-major N x K with lda = ldA), X is [T][ldX], Y is [T][ldY]:
 //   Y[t][n] = beta * Y[t][n] + alpha * sum_{k=0..K-1} A[k][n] * X[t][k]
@@ -569,6 +679,13 @@ bool rdna_gemm_f16_nn(const uint16_t* A, int ldA, int N, int K,
     if (N <= 0 || T <= 0 || K <= 0) return true;
     if (!rdna_wmma_gpu()) return false;
 #if defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA
+    if (T >= 128 && N >= 128 && (K & 63) == 0 && (N & 7) == 0 && (ldA & 7) == 0 && (ldX & 7) == 0 &&
+        (((uintptr_t) A & 15u) == 0) && (((uintptr_t) X & 15u) == 0)) {
+        const dim3 g((unsigned) ((N + 127) / 128), (unsigned) ((T + 127) / 128));
+        hy4_rdna_gemm_f16_nn_128_kernel<<<g, 256, 0, s>>>(A, ldA, N, K, X, ldX, T, Y, ldY, alpha, beta);
+        check("hy4_rdna_gemm_f16_nn_128");
+        return true;
+    }
     const dim3 g((unsigned) ((N + 63) / 64), (unsigned) ((T + 63) / 64));
     hy4_rdna_gemm_f16_nn_64_kernel<<<g, 128, 0, s>>>(A, ldA, N, K, X, ldX, T, Y, ldY, alpha, beta);
     check("hy4_rdna_gemm_f16_nn_64");
