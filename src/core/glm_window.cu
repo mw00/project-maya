@@ -749,6 +749,20 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
     const auto& Ly = F->L[(size_t) il];
     const int E = g.n_embd, FFs = g.n_ff_exp * g.n_shared;
     static const bool prof = getenv("MAYA_GLM_WIN_PROF") != nullptr;
+    const bool batch_env = glmfast::off_by_default_on_amd("MAYA_GLM_WIN_BATCH");
+    static const bool prof_b = getenv("MAYA_GLM_WIN_PROF") != nullptr;
+    static const bool multi_env = [] {
+        const char* v = getenv("MAYA_GLM_WIN_MULTI");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    const bool multi = !batch_env && multi_env && !Ly.exl3 && part == 0 && T > 1;
+#if defined(MAYA_USE_HIP)
+    const bool split_router = W.peer_route_active && part == 0 && t0 == 0 && (batch_env || multi) &&
+                              !W.per_token && W.mplan_ptr != nullptr && T > 1;
+#else
+    constexpr bool split_router = false;
+#endif
+    gf::MvJob j_sh[2];
     if (part != 2) {
         gf::MvJob j[3];
         const void* xq0 = (const uint8_t*) W.xq + (size_t) t0 * W.xq_s;
@@ -768,7 +782,9 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
             j[i].xf_cstride = E;
             j[i].y_cstride = ys[i];
         }
-        if (!gf::mv(j, 3, s)) { err = "glm window: router / shared expert"; return false; }
+        j_sh[0] = j[1];
+        j_sh[1] = j[2];
+        if (!gf::mv(j, split_router ? 1 : 3, s)) { err = "glm window: router / shared expert"; return false; }
         if (prof) W.mark("moe_mv", s);
     }
     gf::MoeDev md = F->md;
@@ -822,18 +838,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
     // default on AMD: the batched experts' kernels are the generic ones, the token path's are RDNA3's (the Halo APUs'
     // expert kernels) - a Radeon 8065S's MTP decode (Maya-S, 256-token answers) ran 26.7 / 25.7 tok/s token by token,
     // 22.7 / 22.3 batched (and 17.2 / 16.5 batched and staggered, below), the same tokens
-    static const bool batch_env = glmfast::off_by_default_on_amd("MAYA_GLM_WIN_BATCH");
-    static const bool prof_b = getenv("MAYA_GLM_WIN_PROF") != nullptr;
-    // ... and with it off (AMD): the routes as the batched MoE takes them (each token its own plan), then every token's
-    // experts on the token path's kernels in one gate/up and one down launch (gf::moe_experts_multi) - each token's
-    // arithmetic its own, the blocks of all the tokens for a chunk of rows side by side, so an expert two of them route
-    // is read from DRAM once (a Radeon 8065S's window layer: ~19 distinct experts of ~24 routed).
-    // MAYA_GLM_WIN_MULTI=0: one token after another (A/B)
-    static const bool multi_env = [] {
-        const char* v = getenv("MAYA_GLM_WIN_MULTI");
-        return v == nullptr || std::atoi(v) != 0;
-    }();
-    const bool multi = !batch_env && multi_env && !Ly.exl3 && part == 0 && T > 1;
+    // (batch_env / prof_b / multi_env / multi moved above for router-first peer wakeup)
     if ((batch_env || multi) && !W.per_token && W.mplan_ptr != nullptr && (T > 1 || part != 0)) {
         const auto tok_dev = [&](int t) {
             gf::MoeDev mt = md;
@@ -934,11 +939,16 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
             pa.cpu_flag = W.mcpu_flag;
             pa.route_error = md.route_error;
             pa.route_err_d = md.route_err_d;
-            pa.sh_gate = W.sh_g;
-            pa.sh_up = W.sh_u;
-            pa.sh_hq = (uint8_t*) W.sh_hq;
+            pa.sh_gate = split_router ? nullptr : W.sh_g;
+            pa.sh_up = split_router ? nullptr : W.sh_u;
+            pa.sh_hq = split_router ? nullptr : (uint8_t*) W.sh_hq;
             pa.sh_hq_bytes = (int) W.sh_hq_s;
             maya::kernels::glm_hip_mb::launch_peer_route(pa, s);
+            if (split_router) {
+                if (!gf::mv(j_sh, 2, s)) { err = "glm window: shared expert gate/up"; return false; }
+                maya::kernels::glm_hip_mb::launch_sh_swiglu_q8(W.sh_g, W.sh_u, (uint8_t*) W.sh_hq, FFs,
+                                                               (int) W.sh_hq_s, g.swiglu_shexp, T, s);
+            }
         } else
 #endif
         {

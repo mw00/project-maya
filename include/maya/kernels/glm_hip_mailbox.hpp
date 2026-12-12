@@ -72,6 +72,8 @@ bool enabled();
 bool route_enabled();
 void launch_set_base(uint32_t* base_seq_d, uint32_t base_seq, cudaStream_t s);
 void launch_peer_route(const PeerRouteArgs& a, cudaStream_t s);
+void launch_sh_swiglu_q8(const float* sh_gate, const float* sh_up, uint8_t* sh_hq,
+                         int n_ff_sh, int sh_hq_bytes, float sh_limit, int T, cudaStream_t s);
 void launch_wait_setup(const PeerMailbox* mb_hlp, const uint32_t* base_seq_d,
                        int layer_idx, int T, int xq_bytes,
                        uint64_t* plan_ptr_d, float* plan_w_d,

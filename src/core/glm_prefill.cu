@@ -1932,7 +1932,12 @@ bool Glm5Model::prefill_carve(int Tn, int64_t end) {
     S->w32 = c.take<float>((size_t) S->w32_elems);
     S->ws = c.take<uint8_t>(S->ws_bytes);
     S->gbuf = S->gbuf_bytes ? c.take<uint8_t>(S->gbuf_bytes) : nullptr;
-    S->pbuf = S->pbuf_bytes && Tn >= kPreMinT ? c.take<uint8_t>(S->pbuf_bytes) : nullptr;   // (a short prompt: none)
+#if defined(MAYA_USE_HIP)
+    const bool skip_pbuf = fast_ != nullptr && fast_->helper.pf_ready();
+#else
+    constexpr bool skip_pbuf = false;
+#endif
+    S->pbuf = S->pbuf_bytes && Tn >= kPreMinT && !skip_pbuf ? c.take<uint8_t>(S->pbuf_bytes) : nullptr;   // (a short prompt: none)
     Carve a{S->arena};
     S->R = a.take<float>(T * 4 * E);
     S->x = a.take<float>(T * E);
@@ -5372,7 +5377,13 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
     //      embedding of the token at p + 1 - an image's row where p + 1 is one of its positions (next_img), as the
     //      trunk read it - so only the cache-writing half of the block runs - eh_proj, the attention norm, kv_a and
     //      the indexer's key/gate - no queries, no attention, no FFN
-    if (mtp_il_ >= 0 && next_ids != nullptr) {
+#if defined(MAYA_USE_HIP)
+    const bool run_mtp_cache = mtp_il_ >= 0 && next_ids != nullptr &&
+                               (mtp_dec_ || n_parts_ > 1 || multi_mtp_setting() > 0);
+#else
+    const bool run_mtp_cache = mtp_il_ >= 0 && next_ids != nullptr;
+#endif
+    if (run_mtp_cache) {
         int Tv = 0;   // rows whose next token is known (all but possibly the prompt's last)
         while (Tv < T && next_ids[Tv] >= 0) ++Tv;
         if (Tv > 0) {

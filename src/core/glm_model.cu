@@ -3910,9 +3910,18 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
     // for the one-GPU MTP decode - glm_mtp.cu: by default on the Strix / Gorgon Halo APUs)
     // (glm-dsa too since L1-4: its NextN cache rows and the verify window run glm-dsa's own caches)
     const bool mtp_one = l0_ == 0 && mtp_decode_wanted(dev_, n_parts_, g_.arch == GlmArch::GlmDsa, auto_helper_dev_ >= 0);
+#if defined(MAYA_USE_HIP)
+    // HIP lead+helper split: keep identical NextN + expert-pool slot layout when drafting is off so
+    // --draft off and --draft on produce bit-identical answers on every prompt.
+    const bool hip_split_match_slots = auto_helper_dev_ >= 0 && n_parts_ == 1 && l0_ == 0 && !dflash_on_ &&
+                                       seq_count() == 1 && g_.arch != GlmArch::GlmDsa;
+#else
+    constexpr bool hip_split_match_slots = false;
+#endif
     if (fast_mode_ && l1_ == g_.n_layers && (g_.nextn > 0 || mtp_extra) && !tp_on() &&
-        !maya::platform::env_switch("MAYA_GLM_NO_MTP") &&
-        (l0_ > 0 || getenv("MAYA_GLM_MTP") != nullptr || mtp_one)) {   // any split: the speculative decode, 2+ parts
+        ((!maya::platform::env_switch("MAYA_GLM_NO_MTP") &&
+          (l0_ > 0 || getenv("MAYA_GLM_MTP") != nullptr || mtp_one)) ||
+         hip_split_match_slots)) {   // any split: the speculative decode, 2+ parts
         if (!load_mtp(gfs, err)) return false;
         if (mtp_il_ >= 0) lt_ = l1_ + 1;
         // the draft head's vocabulary (the one-GPU MTP decode, decode_spec, decode_spec_pipe, MAYA_GLM_MULTI_MTP)

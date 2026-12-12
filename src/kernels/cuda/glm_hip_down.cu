@@ -355,108 +355,75 @@ moe_down_dedup_kernel(glmf::MoeDev d, int k, int n_embd, int n_ff, size_t down_o
 // 3. Tuned RDNA3 DEDUP moe_gate_up (IQ2_XXS, T=2..4, 16 warps, 2.6 KB LDS, 0 spills)
 // -----------------------------------------------------------------------------
 template <int CNT>
-__device__ __forceinline__ void gu_iq2xxs_row(const uint8_t* rptr, int nq, int lane, const uint64_t* s_tab,
-                                              const block_q8_1* xq, unsigned int mt_xq_s, const uint8_t* s_tok,
-                                              float (&out)[CNT]) {
-#pragma unroll
-    for (int m = 0; m < CNT; ++m) out[m] = 0.0f;
-    for (int kb = lane; kb < nq; kb += 32) {
-        const int kbx = kb >> 3;
-        const int iqs = (kb & 7) << 1;
-        const block_iq2_xxs* bq2 = (const block_iq2_xxs*) rptr + kbx;
-        const int q2 = get_int_b2(bq2->qs, iqs);
-        const uint8_t* aux8 = (const uint8_t*) &q2;
-        const uint32_t aux32 = (uint32_t) get_int_b2(bq2->qs, iqs + 1);
-        const int ls = (int) (aux32 >> 27) | 1;
-        const float bd = __half2float(bq2->d);
-        int g0[4], g1[4];
-#pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            const uint64_t gp64 = s_tab[aux8[q]];
-            const uint4 sgn = direct_signs(aux32 >> (7 * q), true);
-            g0[q] = (int) (((uint32_t) gp64 ^ sgn.x) + sgn.y);
-            g1[q] = (int) (((uint32_t) (gp64 >> 32) ^ sgn.z) + sgn.w);
-        }
-#pragma unroll
-        for (int m = 0; m < CNT; ++m) {
-            const block_q8_1* xb = xq + (size_t) s_tok[m] * mt_xq_s + kb;
-            const int* xp = (const int*) xb->qs;
-            int sumi = 0;
-#pragma unroll
-            for (int q = 0; q < 4; ++q) {
-                sumi = __dp4a(g0[q], xp[2 * q + 0], sumi);
-                sumi = __dp4a(g1[q], xp[2 * q + 1], sumi);
-            }
-            out[m] += (bd * __low2float(xb->ds)) * ((sumi * ls) / 8);
-        }
-    }
-#pragma unroll
-    for (int m = 0; m < CNT; ++m) out[m] = warp_sum(out[m]);
-}
-
-template <int CNT>
 __device__ __forceinline__ void gu_iq2xxs_run(const uint8_t* blob, size_t rb, int r0, int nq, int lane, int warp,
                                               int chunk, int n_ff, float limit, const uint64_t* s_tab,
                                               const block_q8_1* xq, unsigned int mt_xq_s,
                                               block_q8_1* hq, unsigned int mt_hq_s,
                                               const uint8_t* s_tok, const uint8_t* s_ei,
                                               float (*sg)[32], float (*su)[32]) {
-    if constexpr (CNT == 1) {
-        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-        const block_q8_1* xp = xq + (size_t) s_tok[0] * mt_xq_s;
-        for (int kb = lane; kb < nq; kb += 32) {
-            const int kbx = kb >> 3;
-            const int iqs = (kb & 7) << 1;
-            const XV xv = load_xv(xp + kb);
-            const auto do_row = [&](const uint8_t* rptr, float& a) {
-                const block_iq2_xxs* bq2 = (const block_iq2_xxs*) rptr + kbx;
-                const int q2 = get_int_b2(bq2->qs, iqs);
-                const uint8_t* aux8 = (const uint8_t*) &q2;
-                const uint32_t aux32 = (uint32_t) get_int_b2(bq2->qs, iqs + 1);
+    float a0[CNT], a1[CNT], a2[CNT], a3[CNT];
+#pragma unroll
+    for (int m = 0; m < CNT; ++m) a0[m] = a1[m] = a2[m] = a3[m] = 0.0f;
+
+    for (int kb = lane; kb < nq; kb += 32) {
+        const int kbx = kb >> 3;
+        const int iqs = (kb & 7) << 1;
+        XV xv[CNT];
+#pragma unroll
+        for (int m = 0; m < CNT; ++m) xv[m] = load_xv(xq + (size_t) s_tok[m] * mt_xq_s + kb);
+
+        const auto do_row = [&](const uint8_t* rptr, float (&a)[CNT]) {
+            const block_iq2_xxs* bq2 = (const block_iq2_xxs*) rptr + kbx;
+            const int q2 = get_int_b2(bq2->qs, iqs);
+            const uint8_t* aux8 = (const uint8_t*) &q2;
+            const uint32_t aux32 = (uint32_t) get_int_b2(bq2->qs, iqs + 1);
+            const int ls = (int) (aux32 >> 27) | 1;
+            const float bd = __half2float(bq2->d);
+            if constexpr (CNT == 1) {
                 int sumi = 0;
 #pragma unroll
                 for (int q = 0; q < 4; ++q) {
                     const uint64_t gp64 = s_tab[aux8[q]];
                     const uint4 sgn = direct_signs(aux32 >> (7 * q), true);
-                    sumi = __dp4a((int) (((uint32_t) gp64 ^ sgn.x) + sgn.y), xv.u[2 * q + 0], sumi);
-                    sumi = __dp4a((int) (((uint32_t) (gp64 >> 32) ^ sgn.z) + sgn.w), xv.u[2 * q + 1], sumi);
+                    sumi = __dp4a((int) (((uint32_t) gp64 ^ sgn.x) + sgn.y), xv[0].u[2 * q + 0], sumi);
+                    sumi = __dp4a((int) (((uint32_t) (gp64 >> 32) ^ sgn.z) + sgn.w), xv[0].u[2 * q + 1], sumi);
                 }
-                const int ls = (int) (aux32 >> 27) | 1;
-                a += (__half2float(bq2->d) * xv.d) * ((sumi * ls) / 8);
-            };
-            do_row(blob + (size_t) (r0 + 0) * rb, a0);
-            do_row(blob + (size_t) (r0 + 1) * rb, a1);
-            do_row(blob + (size_t) (n_ff + r0 + 0) * rb, a2);
-            do_row(blob + (size_t) (n_ff + r0 + 1) * rb, a3);
-        }
-        const float v0 = warp_sum(a0), v1 = warp_sum(a1), v2 = warp_sum(a2), v3 = warp_sum(a3);
-        if (lane == 0) {
-            sg[0][warp * 2 + 0] = v0;
-            sg[0][warp * 2 + 1] = v1;
-            su[0][warp * 2 + 0] = v2;
-            su[0][warp * 2 + 1] = v3;
-        }
-    } else {
-        float tmp[CNT];
-        gu_iq2xxs_row<CNT>(blob + (size_t) (r0 + 0) * rb, nq, lane, s_tab, xq, mt_xq_s, s_tok, tmp);
-        if (lane == 0) {
+                a[0] += (bd * xv[0].d) * ((sumi * ls) / 8);
+            } else {
+                int g0[4], g1[4];
 #pragma unroll
-            for (int m = 0; m < CNT; ++m) sg[m][warp * 2 + 0] = tmp[m];
-        }
-        gu_iq2xxs_row<CNT>(blob + (size_t) (r0 + 1) * rb, nq, lane, s_tab, xq, mt_xq_s, s_tok, tmp);
-        if (lane == 0) {
+                for (int q = 0; q < 4; ++q) {
+                    const uint64_t gp64 = s_tab[aux8[q]];
+                    const uint4 sgn = direct_signs(aux32 >> (7 * q), true);
+                    g0[q] = (int) (((uint32_t) gp64 ^ sgn.x) + sgn.y);
+                    g1[q] = (int) (((uint32_t) (gp64 >> 32) ^ sgn.z) + sgn.w);
+                }
 #pragma unroll
-            for (int m = 0; m < CNT; ++m) sg[m][warp * 2 + 1] = tmp[m];
-        }
-        gu_iq2xxs_row<CNT>(blob + (size_t) (n_ff + r0 + 0) * rb, nq, lane, s_tab, xq, mt_xq_s, s_tok, tmp);
-        if (lane == 0) {
+                for (int m = 0; m < CNT; ++m) {
+                    int sumi = 0;
 #pragma unroll
-            for (int m = 0; m < CNT; ++m) su[m][warp * 2 + 0] = tmp[m];
-        }
-        gu_iq2xxs_row<CNT>(blob + (size_t) (n_ff + r0 + 1) * rb, nq, lane, s_tab, xq, mt_xq_s, s_tok, tmp);
-        if (lane == 0) {
+                    for (int q = 0; q < 4; ++q) {
+                        sumi = __dp4a(g0[q], xv[m].u[2 * q + 0], sumi);
+                        sumi = __dp4a(g1[q], xv[m].u[2 * q + 1], sumi);
+                    }
+                    a[m] += (bd * xv[m].d) * ((sumi * ls) / 8);
+                }
+            }
+        };
+        do_row(blob + (size_t) (r0 + 0) * rb, a0);
+        do_row(blob + (size_t) (r0 + 1) * rb, a1);
+        do_row(blob + (size_t) (n_ff + r0 + 0) * rb, a2);
+        do_row(blob + (size_t) (n_ff + r0 + 1) * rb, a3);
+    }
 #pragma unroll
-            for (int m = 0; m < CNT; ++m) su[m][warp * 2 + 1] = tmp[m];
+    for (int m = 0; m < CNT; ++m) {
+        const float v0 = warp_sum(a0[m]), v1 = warp_sum(a1[m]);
+        const float v2 = warp_sum(a2[m]), v3 = warp_sum(a3[m]);
+        if (lane == 0) {
+            sg[m][warp * 2 + 0] = v0;
+            sg[m][warp * 2 + 1] = v1;
+            su[m][warp * 2 + 0] = v2;
+            su[m][warp * 2 + 1] = v3;
         }
     }
     __syncthreads();

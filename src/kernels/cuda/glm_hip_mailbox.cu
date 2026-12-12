@@ -375,14 +375,37 @@ bool route_enabled() {
     return on;
 }
 
+__global__ void __launch_bounds__(256)
+peer_sh_swiglu_q8_kernel(const float* __restrict__ sh_gate, const float* __restrict__ sh_up,
+                         uint8_t* __restrict__ sh_hq, int n_ff_sh, int sh_hq_bytes, float sh_limit, int T) {
+    const int t = (int) blockIdx.y;
+    const int tid = (int) threadIdx.x;
+    const int i = (int) blockIdx.x * 256 + tid;
+    if (t >= T || i >= n_ff_sh) return;
+    const float g = fminf(sh_gate[(size_t) t * n_ff_sh + i], sh_limit);
+    const float u = fminf(fmaxf(sh_up[(size_t) t * n_ff_sh + i], -sh_limit), sh_limit);
+    block_q8_1* dst = (block_q8_1*) (sh_hq + (size_t) t * sh_hq_bytes) + (i >> 5);
+    mb_q8_1_store_warp((g / (1.0f + expf(-g))) * u, dst, tid & 31);
+}
+
 void launch_set_base(uint32_t* base_seq_d, uint32_t base_seq, cudaStream_t s) {
     peer_set_base_kernel<<<1, 1, 0, s>>>(base_seq_d, base_seq);
 }
 
 void launch_peer_route(const PeerRouteArgs& a, cudaStream_t s) {
     if (a.T < 1 || a.T > kMaxTok) return;
-    const unsigned bx = 1u + (unsigned) ((a.n_ff_sh + 255) / 256);
-    peer_route_multi_kernel<<<dim3(bx, (unsigned) a.T), 256, 0, s>>>(a);
+    const unsigned sh_bx = (a.sh_gate != nullptr && a.sh_up != nullptr && a.sh_hq != nullptr && a.n_ff_sh > 0)
+                               ? (unsigned) ((a.n_ff_sh + 255) / 256)
+                               : 0u;
+    peer_route_multi_kernel<<<dim3(1u + sh_bx, (unsigned) a.T), 256, 0, s>>>(a);
+}
+
+void launch_sh_swiglu_q8(const float* sh_gate, const float* sh_up, uint8_t* sh_hq,
+                         int n_ff_sh, int sh_hq_bytes, float sh_limit, int T, cudaStream_t s) {
+    if (T < 1 || T > kMaxTok || n_ff_sh <= 0) return;
+    const unsigned bx = (unsigned) ((n_ff_sh + 255) / 256);
+    peer_sh_swiglu_q8_kernel<<<dim3(bx, (unsigned) T), 256, 0, s>>>(sh_gate, sh_up, sh_hq, n_ff_sh, sh_hq_bytes,
+                                                                     sh_limit, T);
 }
 
 void launch_wait_setup(const PeerMailbox* mb_hlp, const uint32_t* base_seq_d,

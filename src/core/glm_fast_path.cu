@@ -1256,11 +1256,17 @@ bool Glm5Model::fast_setup(std::string& err) {
     }
     // the one-GPU MTP decode (glm_mtp.cu; load_pack loaded the NextN block for it): the same window, the NextN cache
     // fill's rows, the draft head and the chain's token_embd - before the pool too; without them, token by token
-    if (mtp_il_ >= 0 && split_next_ == nullptr && l0_ == 0 && !dflash_on_ &&
-        mtp_decode_wanted(dev_, n_parts_, g_.arch == GlmArch::GlmDsa, auto_helper_dev_ >= 0)) {
+    const bool mtp_want = mtp_decode_wanted(dev_, n_parts_, g_.arch == GlmArch::GlmDsa, auto_helper_dev_ >= 0);
+#if defined(MAYA_USE_HIP)
+    const bool hip_split_match_slots = auto_helper_dev_ >= 0 && n_parts_ == 1 && l0_ == 0 && !dflash_on_ &&
+                                       seq_count() == 1 && g_.arch != GlmArch::GlmDsa;
+#else
+    constexpr bool hip_split_match_slots = false;
+#endif
+    if (mtp_il_ >= 0 && split_next_ == nullptr && l0_ == 0 && !dflash_on_ && (mtp_want || hip_split_match_slots)) {
         std::string werr;
         if (win_reserve(werr) && mtp_cache_setup(werr)) {
-            mtp_dec_ = true;
+            if (mtp_want) mtp_dec_ = true;
             mtp_draft_setup();
         } else {
             std::fprintf(stderr, "glm mtp: CUDA%d %s - decoding token by token\n", dev_, werr.c_str());
@@ -2021,7 +2027,11 @@ bool Glm5Model::fast_setup(std::string& err) {
                 }
                 remaining = total;
                 remaining_layers =
+#if defined(MAYA_USE_HIP)
+                    g.n_layers - g.dense_lead + (mtp_il_ >= 0 ? g.nextn : 0);
+#else
                     g.n_layers - g.dense_lead + (maya::platform::env_switch("MAYA_GLM_NO_MTP") ? 0 : g.nextn);
+#endif
             }
             // the last half takes everything left (one device: the NextN block, counted above, is not loaded)
             budget = l1_ >= g.n_layers ? remaining
@@ -7743,10 +7753,17 @@ bool Glm5Model::fast_moe(int il, bool& pf_pending, std::string& err, bool cpu_wa
     const auto& Ly = F->L[(size_t) il];
     const int FFs = Ly.ff * g.n_shared;
     gf::MvJob j[gf::kMaxMvJobs];
-    int nj = 3;
-    j[0] = {Ly.router_w, nullptr, F->x, F->rlog, nullptr, 1.0f, Ly.router_type, g.n_embd, g.n_expert};
-    j[1] = {Ly.sh_gate.q, F->xq, F->x, F->sh_g, nullptr, 1.0f, Ly.sh_gate.type, g.n_embd, FFs};
-    j[2] = {Ly.sh_up.q, F->xq, F->x, F->sh_u, nullptr, 1.0f, Ly.sh_up.type, g.n_embd, FFs};
+    int nj = 0;
+    j[nj++] = {Ly.router_w, nullptr, F->x, F->rlog, nullptr, 1.0f, Ly.router_type, g.n_embd, g.n_expert};
+#if defined(MAYA_USE_HIP)
+    const bool split_router = F->win.peer_route_active;
+#else
+    constexpr bool split_router = false;
+#endif
+    if (!split_router) {
+        j[nj++] = {Ly.sh_gate.q, F->xq, F->x, F->sh_g, nullptr, 1.0f, Ly.sh_gate.type, g.n_embd, FFs};
+        j[nj++] = {Ly.sh_up.q, F->xq, F->x, F->sh_u, nullptr, 1.0f, Ly.sh_up.type, g.n_embd, FFs};
+    }
     // the next layer's router on THIS layer's FFN input: its experts, one layer early
     // (only with prefetch on: the prediction costs a router GEMV and a second top-k per layer; glm-dsa request knobs: GEN
     // prefetch_n= for this request, else MAYA_GLM_PREFETCH_N's F->max_pf)
@@ -7858,12 +7875,18 @@ bool Glm5Model::fast_moe_experts(int il, const MoeIo& io, bool pred, int n_ah, c
         pa.cpu_flag = md.cpu_flag;
         pa.route_error = md.route_error;
         pa.route_err_d = md.route_err_d;
-        pa.sh_gate = io.sh_g;
-        pa.sh_up = io.sh_u;
-        pa.sh_hq = (uint8_t*) F->sh_hq;
+        pa.sh_gate = nullptr;
+        pa.sh_up = nullptr;
+        pa.sh_hq = nullptr;
         pa.sh_hq_bytes = (FFs / 32) * 36;
         maya::kernels::glm_hip_mb::launch_peer_route(pa, s);
         if (F->prof_on) F->mark("moe_route");
+        gf::MvJob j_sh[2];
+        j_sh[0] = {Ly.sh_gate.q, io.xq, io.x, const_cast<float*>(io.sh_g), nullptr, 1.0f, Ly.sh_gate.type, g.n_embd, FFs};
+        j_sh[1] = {Ly.sh_up.q, io.xq, io.x, const_cast<float*>(io.sh_u), nullptr, 1.0f, Ly.sh_up.type, g.n_embd, FFs};
+        if (!gf::mv(j_sh, 2, s)) { err = "glm fast: shared expert gate/up"; return false; }
+        maya::kernels::glm_hip_mb::launch_sh_swiglu_q8(io.sh_g, io.sh_u, (uint8_t*) F->sh_hq, FFs,
+                                                       (FFs / 32) * 36, g.swiglu_shexp, 1, s);
     } else
 #endif
     {
