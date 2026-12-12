@@ -1,5 +1,11 @@
 # Intel Arc: Maya's engine on Intel GPUs, with its SYCL backend
 
+> **Looking for Maya's built-in Intel Arc support?** Run `START-MAYA.bat --backend intel` on Windows or
+> `./maya.sh --backend intel` on Linux through WSL2 (setup picks `--backend intel` automatically on a PC with a
+> discrete Arc A/B-series card and no NVIDIA or supported AMD GPU). Built-in Intel Arc support currently covers
+> **Qwen4-35B-A3B**, **Inkling 2 Mini**, and (experimental) **GLM-5.3-Flash · Maya-XS** and **Hy4-Flash · Maya-XS**.
+> Integrated Intel graphics are not supported. See [README.md](../README.md#install) and [docs/SETUP.md](SETUP.md).
+
 Maya's engine has a backend for the Intel Arc Pro B60: `--backend sycl`. It is the CUDA engine's sources migrated
 to SYCL with Intel's SYCLomatic and corrected by a tool of the port's own, built on what Strata's SYCL port (Strata is
 the project Maya forked from) found out about these cards under Linux's `xe` driver. The port is the `sycl` folder of

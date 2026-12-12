@@ -565,6 +565,181 @@ Q4_DEV void q4k_draft_pick_p2(const q4_item & it, unsigned char * lds, const q4a
     }
 }
 
+// ----------------------------------------------------------------------------------------------------------------
+// row_top: the top k of each of n logits rows by (logit descending, id ascending), and whether the row holds a value
+// that is not finite, so the verify step copies k entries a row back to the host instead of n_vocab floats.
+//
+// Stage 1 (q4k_row_top_p1): grid (NB, n_rows); work-group (b, r) writes the sorted top k of its share of row r to
+// scratch[(r * NB + b) * (Q4A_ROW_K + 1) + j], j < k, and at j = Q4A_ROW_K {1, 0} when its share holds a NaN or an
+// infinity, else {0, 0}. Stage 2 (q4k_row_top_p2): grid (n_rows); work-group r merges the NB lists into
+// out[r * (Q4A_ROW_K + 1) + j], j < k, and at j = Q4A_ROW_K {1 or 0, k} for the whole row. The same order as
+// draft_pick (q4k_top_before), so the lists are the ones a sort of the row would give.
+
+Q4_DEV bool q4k_not_finite(float v) { return (q4_as_u32(v) & 0x7f800000u) == 0x7f800000u; }
+
+template <int NT>
+Q4_DEV void q4k_row_top_p1(const q4_item & it, unsigned char * lds, const float * logits, int32_t n_vocab, int32_t k,
+                           q4a_top * scratch) {
+    static_assert(NT % 64 == 0 && NT <= Q4_NT_MAX, "q4k_row_top_p1: 64 to Q4_NT_MAX threads, a multiple of 64");
+    static_assert(NT / 16 >= 16, "q4k_row_top_p1: at least 16 groups of 16 (NT >= 256)");
+    if (k < 1 || k > Q4A_ROW_K || n_vocab < 1) {
+        return;
+    }
+    constexpr int NG     = NT / 16;
+    q4a_top *     tab    = q4_lds_take<q4a_top>(lds, (size_t) (NG + 1 + Q4A_ROW_K));
+    const int     n      = n_vocab;
+    const float * L      = logits + (size_t) it.by() * (size_t) n;
+    q4a_top *     out    = scratch + ((size_t) it.by() * (size_t) it.nbx() + (size_t) it.bx()) * (Q4A_ROW_K + 1);
+    const int     stride = it.nbx() * NT;
+    const int     base   = it.bx() * NT + it.tid();
+    bool          bad    = false;
+
+    if (n <= 8 * stride) {
+        int32_t     i0 = base < n ? base : -1;
+        int32_t     i1 = base + 1 * stride < n ? base + 1 * stride : -1;
+        int32_t     i2 = base + 2 * stride < n ? base + 2 * stride : -1;
+        int32_t     i3 = base + 3 * stride < n ? base + 3 * stride : -1;
+        int32_t     i4 = base + 4 * stride < n ? base + 4 * stride : -1;
+        int32_t     i5 = base + 5 * stride < n ? base + 5 * stride : -1;
+        int32_t     i6 = base + 6 * stride < n ? base + 6 * stride : -1;
+        int32_t     i7 = base + 7 * stride < n ? base + 7 * stride : -1;
+        const float v0 = i0 >= 0 ? L[i0] : 0.0f;
+        const float v1 = i1 >= 0 ? L[i1] : 0.0f;
+        const float v2 = i2 >= 0 ? L[i2] : 0.0f;
+        const float v3 = i3 >= 0 ? L[i3] : 0.0f;
+        const float v4 = i4 >= 0 ? L[i4] : 0.0f;
+        const float v5 = i5 >= 0 ? L[i5] : 0.0f;
+        const float v6 = i6 >= 0 ? L[i6] : 0.0f;
+        const float v7 = i7 >= 0 ? L[i7] : 0.0f;
+        bad = q4k_not_finite(v0) || q4k_not_finite(v1) || q4k_not_finite(v2) || q4k_not_finite(v3) ||
+              q4k_not_finite(v4) || q4k_not_finite(v5) || q4k_not_finite(v6) || q4k_not_finite(v7);
+
+        for (int r = 0; r < k; ++r) {
+            float   tv = v0;
+            int32_t ti = i0;
+            if (q4k_top_before(v1, i1, tv, ti)) { tv = v1; ti = i1; }
+            if (q4k_top_before(v2, i2, tv, ti)) { tv = v2; ti = i2; }
+            if (q4k_top_before(v3, i3, tv, ti)) { tv = v3; ti = i3; }
+            if (q4k_top_before(v4, i4, tv, ti)) { tv = v4; ti = i4; }
+            if (q4k_top_before(v5, i5, tv, ti)) { tv = v5; ti = i5; }
+            if (q4k_top_before(v6, i6, tv, ti)) { tv = v6; ti = i6; }
+            if (q4k_top_before(v7, i7, tv, ti)) { tv = v7; ti = i7; }
+            const q4a_top best = q4k_block_max<NT>(it, tab, tv, ti);
+            if (it.tid() == 0) {
+                out[r] = best;
+            }
+            if (best.id >= 0) {
+                if (i0 == best.id) i0 = -1;
+                if (i1 == best.id) i1 = -1;
+                if (i2 == best.id) i2 = -1;
+                if (i3 == best.id) i3 = -1;
+                if (i4 == best.id) i4 = -1;
+                if (i5 == best.id) i5 = -1;
+                if (i6 == best.id) i6 = -1;
+                if (i7 == best.id) i7 = -1;
+            }
+        }
+    } else {
+        for (int r = 0; r < k; ++r) {
+            float   tv = q4_neg_inf();
+            int32_t ti = -1;
+            for (int i = base; i < n; i += stride) {
+                const float v = L[i];
+                if (r == 0 && q4k_not_finite(v)) {
+                    bad = true;
+                }
+                bool skip = false;
+                for (int p = 0; p < r; ++p) {
+                    if (tab[NG + 1 + p].id == i) {
+                        skip = true;
+                        break;
+                    }
+                }
+                if (!skip && q4k_top_before(v, i, tv, ti)) {
+                    tv = v;
+                    ti = i;
+                }
+            }
+            const q4a_top best = q4k_block_max<NT>(it, tab, tv, ti);
+            if (it.tid() == 0) {
+                tab[NG + 1 + r] = best;
+                out[r]          = best;
+            }
+            q4_sync(it);
+        }
+    }
+    // the share's flag: the largest of 0 / 1 over the work-group (block_max orders by value first)
+    const q4a_top flag = q4k_block_max<NT>(it, tab, bad ? 1.0f : 0.0f, it.tid());
+    if (it.tid() == 0) {
+        out[Q4A_ROW_K].v  = flag.v > 0.5f ? 1.0f : 0.0f;
+        out[Q4A_ROW_K].id = 0;
+    }
+}
+
+template <int NT, int NB>
+Q4_DEV void q4k_row_top_p2(const q4_item & it, unsigned char * lds, int32_t k, const q4a_top * scratch, q4a_top * out) {
+    static_assert((NB & (NB - 1)) == 0 && NB >= 2, "q4k_row_top_p2: NB must be a power of two >= 2");
+    static_assert(NT >= 256 && NT % 64 == 0 && NT <= Q4_NT_MAX, "q4k_row_top_p2: NT >= 256, multiple of 64");
+    static_assert(NB * Q4A_ROW_K <= 4 * NT, "q4k_row_top_p2: at most 4 candidates per thread");
+    static_assert(NB <= NT, "q4k_row_top_p2: one share's flag per thread");
+    if (k < 1 || k > Q4A_ROW_K) {
+        return;
+    }
+    constexpr int   NG  = NT / 16;
+    q4a_top *       tab = q4_lds_take<q4a_top>(lds, (size_t) (NG + 1));
+    const q4a_top * src = scratch + (size_t) it.bx() * NB * (Q4A_ROW_K + 1);
+    q4a_top *       dst = out + (size_t) it.bx() * (Q4A_ROW_K + 1);
+    const int       tot = NB * k;
+    const int       tid = it.tid();
+
+    float   v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+    int32_t i0 = -1, i1 = -1, i2 = -1, i3 = -1;
+    if (tid + 0 * NT < tot) {
+        const int idx = tid + 0 * NT; const int b = idx / k;
+        const q4a_top t = src[(size_t) b * (Q4A_ROW_K + 1) + (idx - b * k)];
+        v0 = t.v; i0 = t.id;
+    }
+    if (tid + 1 * NT < tot) {
+        const int idx = tid + 1 * NT; const int b = idx / k;
+        const q4a_top t = src[(size_t) b * (Q4A_ROW_K + 1) + (idx - b * k)];
+        v1 = t.v; i1 = t.id;
+    }
+    if (tid + 2 * NT < tot) {
+        const int idx = tid + 2 * NT; const int b = idx / k;
+        const q4a_top t = src[(size_t) b * (Q4A_ROW_K + 1) + (idx - b * k)];
+        v2 = t.v; i2 = t.id;
+    }
+    if (tid + 3 * NT < tot) {
+        const int idx = tid + 3 * NT; const int b = idx / k;
+        const q4a_top t = src[(size_t) b * (Q4A_ROW_K + 1) + (idx - b * k)];
+        v3 = t.v; i3 = t.id;
+    }
+
+    for (int r = 0; r < k; ++r) {
+        float   tv = v0;
+        int32_t ti = i0;
+        if (q4k_top_before(v1, i1, tv, ti)) { tv = v1; ti = i1; }
+        if (q4k_top_before(v2, i2, tv, ti)) { tv = v2; ti = i2; }
+        if (q4k_top_before(v3, i3, tv, ti)) { tv = v3; ti = i3; }
+        const q4a_top best = q4k_block_max<NT>(it, tab, tv, ti);
+        if (tid == 0) {
+            dst[r] = best;
+        }
+        if (best.id >= 0) {
+            if (i0 == best.id) i0 = -1;
+            if (i1 == best.id) i1 = -1;
+            if (i2 == best.id) i2 = -1;
+            if (i3 == best.id) i3 = -1;
+        }
+    }
+    const float   fv   = tid < NB ? src[(size_t) tid * (Q4A_ROW_K + 1) + Q4A_ROW_K].v : 0.0f;
+    const q4a_top flag = q4k_block_max<NT>(it, tab, fv, tid);
+    if (tid == 0) {
+        dst[Q4A_ROW_K].v  = flag.v > 0.5f ? 1.0f : 0.0f;
+        dst[Q4A_ROW_K].id = k;
+    }
+}
+
 // the group-local bytes of a draft_pick launch of NT threads (a compile-time size from NT alone, rule R6)
 constexpr size_t q4k_draft_pick_lds_bytes(int nt) {
     return (size_t) (nt / 16) * (size_t) Q4A_DRAFT_K * sizeof(q4a_top);
@@ -575,6 +750,15 @@ constexpr size_t q4k_draft_pick_p1_lds_bytes(int nt) {
 constexpr size_t q4k_draft_pick_p2_lds_bytes(int nt) {
     return (size_t) (nt / 16 + 1 + Q4A_DRAFT_K) * sizeof(q4a_top);
 }
+constexpr size_t q4k_row_top_p1_lds_bytes(int nt) {
+    return (size_t) (nt / 16 + 1 + Q4A_ROW_K) * sizeof(q4a_top);
+}
+constexpr size_t q4k_row_top_p2_lds_bytes(int nt) { return (size_t) (nt / 16 + 1) * sizeof(q4a_top); }
+// the device bytes of row_top's stage-1 lists and of its output, for n_rows rows
+constexpr size_t q4k_row_top_scratch_bytes(int n_rows) {
+    return (size_t) n_rows * Q4A_ROW_NB * (Q4A_ROW_K + 1) * sizeof(q4a_top);
+}
+constexpr size_t q4k_row_top_out_bytes(int n_rows) { return (size_t) n_rows * (Q4A_ROW_K + 1) * sizeof(q4a_top); }
 
 // ----------------------------------------------------------------------------------------------------------------
 // the checks of a launch (host side, before anything is queued): throws q4::error naming what is wrong
@@ -665,6 +849,8 @@ void q4s_head_check(sycl::queue & q);  // at context creation (rule R4)
 void q4g_embed(q4g_stream_t s, const q4a_head & a);
 void q4g_mtp_in(q4g_stream_t s, const q4a_head & a);
 void q4g_draft_pick(q4g_stream_t s, const q4a_head & a);
+void q4g_row_top(q4g_stream_t s, const float * logits, int32_t n_rows, int32_t n_vocab, int32_t k, void * scratch,
+                 void * out_dev);
 #    if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
 void q4g_hip_argmax_rows(q4g_stream_t s, const float * logits, int32_t n_rows, int32_t n_vocab, void * scratch,
                          int32_t * out_dev);

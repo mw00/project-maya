@@ -40,8 +40,13 @@ class HipArchitectureTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("compiler=gfx1100:xnack-;gfx1201;gfx1151;runtime=gfx1100,gfx1201,gfx1151", r.stdout)
 
+    def test_gfx90a_wave64_accepted(self):
+        r = self.probe("gfx90a")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("compiler=gfx90a;runtime=gfx90a", r.stdout)
+
     def test_rejects_unsupported_and_prefix_matches(self):
-        for value in ("gfx12010", "gfx90a", "gfx1100;gfx1036"):
+        for value in ("gfx12010", "gfx900", "gfx1100;gfx1036"):
             with self.subTest(value=value):
                 self.assertNotEqual(self.probe(value).returncode, 0)
 

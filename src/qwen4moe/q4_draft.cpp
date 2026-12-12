@@ -564,6 +564,17 @@ bool spec_decoder::consume_argmax(int32_t tok, int64_t at) {
     return write_token(nullptr, at, tok, /*lp_done=*/true);
 }
 
+bool spec_decoder::consume_top(const top_logit * t, int64_t at) {
+    if (forced_now()) {
+        return write_token(nullptr, at, s_.think_end, /*lp_done=*/true);
+    }
+    const int32_t tok = s_.smp->sample_top(t, (size_t) s_.smp->top_need());
+    if (tok < 0) {
+        throw error(strf("the backend gave an empty top list after input %lld", (long long) at));
+    }
+    return write_token(nullptr, at, tok, /*lp_done=*/true);
+}
+
 bool spec_decoder::forced_now() const {
     return think_open_ && ((s_.think_budget >= 0 && n_gen_ >= s_.think_budget) || (s_.wrap && s_.wrap()));
 }
@@ -900,12 +911,13 @@ void spec_decoder::finish(const std::vector<float> & rows) {
     n_cur_ = kept == k ? std::min<int32_t>(SPEC_MAX - 1, n_cur_ * 2) : std::max<int32_t>(1, (int32_t) kept + 1);
 }
 
-void spec_decoder::finish_argmax(const std::vector<int32_t> & ids) {
+template <class F>
+void spec_decoder::finish_known(size_t got, const char * what, F && step) {
     const size_t k    = prop_.tokens.size();
     const size_t n_in = plan_.input.size();
     const size_t want = k > 0 ? n_in : 1;
-    if (ids.size() != want) {
-        throw error(strf("the backend gave %zu argmax ids for %zu rows", ids.size(), want));
+    if (got != want) {
+        throw error(strf("the backend gave %zu %s for %zu rows", got, what, want));
     }
     const int64_t len0 = (int64_t) s_.live->size();
     s_.live->insert(s_.live->end(), plan_.input.begin(), plan_.input.end());
@@ -917,7 +929,7 @@ void spec_decoder::finish_argmax(const std::vector<int32_t> & ids) {
         if (s_.held) {
             s_.held(*s_.live);
         }
-        consume_argmax(ids[0], len0 + (int64_t) n_in);
+        step((size_t) 0, len0 + (int64_t) n_in);
         return;
     }
     const int si = (int) src_;
@@ -929,7 +941,7 @@ void spec_decoder::finish_argmax(const std::vector<int32_t> & ids) {
     size_t j = 0, kept = 0;
     for (;;) {
         const int64_t at  = len0 + (int64_t) (base_ + 1 + j);
-        const bool    go  = consume_argmax(ids[base_ + j], at);
+        const bool    go  = step(base_ + j, at);
         const bool    hit = j < k && last_tok_ == prop_.tokens[j];
         if (hit) {
             ++kept;
@@ -965,6 +977,18 @@ void spec_decoder::finish_argmax(const std::vector<int32_t> & ids) {
     n_cur_ = kept == k ? std::min<int32_t>(SPEC_MAX - 1, n_cur_ * 2) : std::max<int32_t>(1, (int32_t) kept + 1);
 }
 
+void spec_decoder::finish_argmax(const std::vector<int32_t> & ids) {
+    finish_known(ids.size(), "argmax ids", [&](size_t r, int64_t at) { return consume_argmax(ids[r], at); });
+}
+
+void spec_decoder::finish_top(const std::vector<top_logit> & t) {
+    const size_t K = (size_t) s_.smp->top_need();
+    if (K == 0 || t.size() % K != 0) {
+        throw error(strf("the backend gave %zu top-list entries for lists of %zu", t.size(), K));
+    }
+    finish_known(t.size() / K, "top lists", [&](size_t r, int64_t at) { return consume_top(t.data() + r * K, at); });
+}
+
 void spec_decoder::round() {
     const plan &   p = prepare();
     seq_input      in;
@@ -987,11 +1011,26 @@ void spec_decoder::round() {
         finish_argmax(argmax_rows_);
         return;
     }
-    ao.logits_out    = &rows_;
+    // A plain draw that reads only the row's top_k best (sampler::top_need) may take each row's top list from the
+    // backend instead of the row; the backend gives the rows when it has no lists or a row is not finite.
+    const int32_t top_k = s_.smp->top_need();
+    // (drafts that carry their distributions q take finish()'s rejection sampling, which reads the rows)
+    const bool use_top = top_k > 0 && !s_.want_lp && !s_.shape &&
+                         (prop_.tokens.empty() || prop_.q.size() < prop_.tokens.size() * (size_t) n_vocab_);
+    if (use_top) {
+        ao.top_k   = top_k;
+        ao.top_out = &tops_;
+    }
+    tops_.clear();
+    ao.logits_out = &rows_;
     rows_.clear();
     const clk::time_point t = clk::now();
     s_.be->append(s_.seq, in, ao);
     st_.verify_ms += ms_since(t);
+    if (use_top && !tops_.empty()) {
+        finish_top(tops_);
+        return;
+    }
     finish(rows_);
 }
 

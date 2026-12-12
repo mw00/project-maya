@@ -1,10 +1,13 @@
 // tests/glm_mv_nt_test.cu - the dense GEMV for several activations at once (mv_nt) against the one-activation GEMV
 // (mv), bit for bit: every weight type the decode reads, 2 to 8 activations, a launch of mixed types (the typed and
-// the generic kernels), a scale and a bias.  Synthetic weights from ggml's own quantizers; no model needed.
+// the generic kernels), a scale and a bias, and a head split's row ranges (a native head under MAYA_GLM_HEAD_SPLIT:
+// the whole matrix against its two halves at an offset pointer).  Synthetic weights from ggml's own quantizers; no
+// model needed.
 //
 //   glm_mv_nt_test           the parity checks (ctest; with MAYA_GLM_MV_GENERIC=1 too: the generic kernel only)
 //   glm_mv_nt_test --bench   the time of one Q6_K 4096 x 12288 GEMV (the dense FFN's gate) for 1..8 activations
 //   glm_mv_nt_test --bench-cols <type>   one n-column mv() (the tiled kernels) at 6144 x 6144, 1..16 columns
+//   glm_mv_nt_test --bench-draft   the draft sweep's shape and its split's two shares (MAYA_GLM_MTP_HEAD_SPLIT)
 #include "maya/kernels/glm_fast.hpp"
 
 #include "ggml.h"
@@ -218,6 +221,177 @@ int bench(cudaStream_t s) {
     return 0;
 }
 
+// the head split's row ranges (MAYA_GLM_HEAD_SPLIT, a native head): the whole matrix's outputs against the same
+// matrix read as two ranges of its quantized rows - the offset half's pointer plus its row count - bit for bit
+bool run_head_split(const Weights& w, const Acts& x, int c0, cudaStream_t s) {
+    const int V = w.n_out, nc = V - c0;
+    float *y_full = nullptr, *y_lo = nullptr, *y_hi = nullptr;
+    check(cudaMalloc(&y_full, (size_t) V * sizeof(float)), "outputs");
+    check(cudaMalloc(&y_lo, (size_t) c0 * sizeof(float)), "outputs");
+    check(cudaMalloc(&y_hi, (size_t) nc * sizeof(float)), "outputs");
+    const Job j{w, x, 1.0f, nullptr};
+    const gf::MvJob full = mv_job(j, 0, y_full);
+    gf::MvJob lo = full;
+    lo.y = y_lo;
+    lo.n_out = c0;
+    gf::MvJob hi = full;
+    hi.w = (const uint8_t*) w.d + (size_t) c0 * gf::row_bytes(w.type, w.n_in);
+    hi.y = y_hi;
+    hi.n_out = nc;
+    if (!gf::mv(&full, 1, s) || !gf::mv(&lo, 1, s) || !gf::mv(&hi, 1, s)) {
+        std::fprintf(stderr, "head split (type %d, %d x %d, c0 %d): mv refused the ranges\n", w.type, w.n_in, V, c0);
+        return false;
+    }
+    check(cudaStreamSynchronize(s), "head split");
+    check(cudaGetLastError(), "head split");
+    std::vector<float> f((size_t) V), a((size_t) c0), b((size_t) nc);
+    check(cudaMemcpy(f.data(), y_full, f.size() * 4, cudaMemcpyDeviceToHost), "full");
+    check(cudaMemcpy(a.data(), y_lo, a.size() * 4, cudaMemcpyDeviceToHost), "lo");
+    check(cudaMemcpy(b.data(), y_hi, b.size() * 4, cudaMemcpyDeviceToHost), "hi");
+    size_t bad = 0;
+    for (int i = 0; i < c0; ++i) bad += std::memcmp(&f[(size_t) i], &a[(size_t) i], 4) != 0 || !std::isfinite(f[(size_t) i]);
+    for (int i = 0; i < nc; ++i) bad += std::memcmp(&f[(size_t) c0 + i], &b[(size_t) i], 4) != 0;
+    cudaFree(y_full);
+    cudaFree(y_lo);
+    cudaFree(y_hi);
+    if (bad > 0)
+        std::fprintf(stderr, "head split (type %d, %d x %d, c0 %d): %zu of %d outputs differ\n", w.type, w.n_in, V, c0,
+                     bad, V);
+    return bad == 0;
+}
+
+void bench_shape(const char* name, int n_in, int n_out, std::mt19937& rng, cudaStream_t s) {
+    const Weights w = make_weights(14, n_in, n_out, rng);
+    const Acts x = make_acts(n_in, rng, s);
+    float* y = nullptr;
+    check(cudaMalloc(&y, (size_t) n_out * sizeof(float)), "outputs");
+    const Job j{w, x, 1.0f, nullptr};
+    const gf::MvJob m = mv_job(j, 0, y);
+    cudaEvent_t a, b;
+    check(cudaEventCreate(&a), "event");
+    check(cudaEventCreate(&b), "event");
+    const int reps = n_out > 100000 ? 20 : 100;
+    for (int i = 0; i < 5; ++i) gf::mv(&m, 1, s);
+    check(cudaEventRecord(a, s), "record");
+    for (int i = 0; i < reps; ++i) gf::mv(&m, 1, s);
+    check(cudaEventRecord(b, s), "record");
+    check(cudaEventSynchronize(b), "sync");
+    float ms = 0;
+    check(cudaEventElapsedTime(&ms, a, b), "elapsed");
+    const double us = 1000.0 * ms / reps;
+    std::printf("  %24s %5d x %6d Q6_K: %8.1f us a launch (%.0f GB/s of weights)\n", name, n_in, n_out, us,
+                (double) ((size_t) n_out * gf::row_bytes(14, n_in)) / (us * 1e-6) / 1e9);
+    cudaFree(y);
+    cudaFree(w.d);
+    cudaFree(x.xf);
+    cudaFree(x.xq);
+    cudaEventDestroy(a);
+    cudaEventDestroy(b);
+}
+
+// --bench-draft: the draft sweep's shape (MAYA_GLM_MTP_HEAD_SPLIT): the whole draft vocabulary against the two
+// shares the split sweeps apart - the helper's runs beside this part's on another GPU, so the split's wall is the
+// larger share plus the join's copies
+int bench_draft(cudaStream_t s) {
+    std::mt19937 rng(7);
+    bench_shape("the draft sweep", 4096, 98741, rng, s);
+    bench_shape("its [0, 77440) share", 4096, 77440, rng, s);
+    bench_shape("its [77440..) share", 4096, 20864, rng, s);
+    return 0;
+}
+
+// --head-half: the window pick's helper half as win_head_split stages it: the hi rows on a SECOND device with the
+// slot's q8_1 + float activations staged beside them (a NATIVE half's rows take the q8_1 - mv's rule; the EXL3
+// half this split was written for took the floats alone, and the validation boot's native hi refused exactly
+// that form) - the same rows swept here against the same activations, bit for bit, and the unstaged form
+// documented as refused
+int head_half(cudaStream_t s) {
+    int n_dev = 0;
+    check(cudaGetDeviceCount(&n_dev), "count");
+    if (n_dev < 2) {
+        std::printf("head half: SKIP (one visible device)\n");
+        return 0;
+    }
+    std::mt19937 rng(7);
+    const int E = 4096, rows = 20864;   // the draft vocabulary's hi share at c0 = 77440
+    const Weights w = make_weights(14, E, rows, rng);
+    const Acts x = make_acts(E, rng, s);
+    float* y0 = nullptr;
+    check(cudaMalloc(&y0, (size_t) rows * sizeof(float)), "out");
+    const Job j{w, x, 1.0f, nullptr};
+    const gf::MvJob m0 = mv_job(j, 0, y0);
+    if (!gf::mv(&m0, 1, s)) {
+        std::fprintf(stderr, "head half: mv refused the reference sweep\n");
+        return 1;
+    }
+    float* y1 = nullptr;
+    // (y1 on the helper: the sweep's own destination - allocated on the CURRENT device, so switch first)
+    cudaSetDevice(1);
+    check(cudaMalloc(&y1, (size_t) rows * sizeof(float)), "out");
+    cudaSetDevice(0);
+    // the refused form first: a native half's job without its q8_1
+    gf::MvJob bad{w.d, nullptr, x.xf, y1, nullptr, 1.0f, 14, E, rows};
+    const bool refused = !gf::mv(&bad, 1, s);
+    (void) cudaGetLastError();   // (its note is the point; the next launch clears any stickiness)
+    // the staged form: the rows and BOTH activations on the second device, the sweep there
+    cudaSetDevice(1);
+    cudaStream_t s1 = nullptr;
+    check(cudaStreamCreate(&s1), "stream");
+    void* w1 = nullptr;
+    float* xf1 = nullptr;
+    void* xq1 = nullptr;
+    const size_t hb = (size_t) rows * gf::row_bytes(14, E);
+    const size_t xq_b = (size_t) E / 32 * 36, xf_b = (size_t) E * sizeof(float);
+    check(cudaMalloc(&w1, hb), "hi rows");
+    check(cudaMalloc(&xf1, xf_b), "xf");
+    check(cudaMalloc(&xq1, xq_b), "xq");
+    {
+        std::vector<uint8_t> host((size_t) hb + xf_b + xq_b);
+        check(cudaMemcpy(host.data(), w.d, hb, cudaMemcpyDeviceToHost), "rows out");
+        check(cudaMemcpy(host.data() + hb, x.xf, xf_b, cudaMemcpyDeviceToHost), "xf out");
+        check(cudaMemcpy(host.data() + hb + xf_b, x.xq, xq_b, cudaMemcpyDeviceToHost), "xq out");
+        check(cudaMemcpy(w1, host.data(), hb, cudaMemcpyHostToDevice), "rows in");
+        check(cudaMemcpy(xf1, host.data() + hb, xf_b, cudaMemcpyHostToDevice), "xf in");
+        check(cudaMemcpy(xq1, host.data() + hb + xf_b, xq_b, cudaMemcpyHostToDevice), "xq in");
+    }
+    const gf::MvJob oh{(const void*) w1, xq1, xf1, y1, nullptr, 1.0f, 14, E, rows};
+    const bool ok = gf::mv(&oh, 1, s1);
+    cudaSetDevice(0);
+    check(cudaStreamSynchronize(s1), "helper half");
+    cudaSetDevice(1);
+    check(cudaGetLastError(), "helper half");
+    check(cudaStreamSynchronize(s1), "helper half sync");
+    if (!ok) {
+        std::fprintf(stderr, "head half: the staged sweep on device 1 was refused\n");
+        return 1;
+    }
+    std::vector<float> a((size_t) rows), b((size_t) rows);
+    check(cudaMemcpy(b.data(), y1, b.size() * 4, cudaMemcpyDeviceToHost), "bat");
+    cudaSetDevice(0);
+    check(cudaMemcpy(a.data(), y0, a.size() * 4, cudaMemcpyDeviceToHost), "ref");
+    size_t bad_cnt = 0;
+    for (size_t i = 0; i < a.size(); ++i) bad_cnt += std::memcmp(&a[i], &b[i], 4) != 0 || !std::isfinite(a[i]);
+    cudaFree(y0);
+    cudaSetDevice(1);
+    cudaFree(w1);
+    cudaFree(xf1);
+    cudaFree(xq1);
+    cudaFree(y1);
+    cudaStreamDestroy(s1);
+    cudaSetDevice(0);
+    cudaFree(w.d);
+    cudaFree(x.xf);
+    cudaFree(x.xq);
+    if (bad_cnt > 0) {
+        std::fprintf(stderr, "head half: %zu of %zu outputs differ\n", bad_cnt, a.size());
+        return 1;
+    }
+    std::printf("head half: the q8_1-less native job %s; the staged half on device 1: %zu rows bit for bit\n",
+                refused ? "refused (the boot's failure, reproduced)" : "ACCEPTED (unexpected - the rule moved?)",
+                a.size());
+    return refused ? 0 : 1;
+}
+
 // --bench-cols <type>: one mv() of an n-column job (a verify window's rows, the tiled kernels) against n one-column
 // mv() calls, 6144 x 6144 (GLM-5.3's hidden size), for 1 / 2 / 4 / 8 / 16 columns
 int bench_cols(int type, cudaStream_t s) {
@@ -266,6 +440,8 @@ int main(int argc, char** argv) {
     check(cudaStreamCreate(&s), "stream");
     if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) return bench(s);
     if (argc > 2 && std::strcmp(argv[1], "--bench-cols") == 0) return bench_cols(std::atoi(argv[2]), s);
+    if (argc > 1 && std::strcmp(argv[1], "--bench-draft") == 0) return bench_draft(s);
+    if (argc > 1 && std::strcmp(argv[1], "--head-half") == 0) return head_half(s);
     std::mt19937 rng(1234);
     // every type mv() serves: F32, BF16 (the pack's small and big float rows), the K-quants and Q8_0 (typed kernels),
     // the rest (the generic kernel).  Two row counts: a tail of 4 rows past the last full block of 8, and one block.
@@ -324,6 +500,19 @@ int main(int argc, char** argv) {
         ++cases;
         if (!run_case("one activation", {all[4], all[2]}, 1, s)) ++failed;
     }
+    // the head split's row ranges (a native head under MAYA_GLM_HEAD_SPLIT): the whole matrix against itself read as
+    // two ranges of its quantized rows - the offset half's pointer plus its row count - the property the split's
+    // joined pick needs (any c0, so one past a 128 boundary too)
+    for (const int type : {14, 8, 12, 13}) {
+        const Weights w = make_weights(type, 4096, 2048, rng);
+        for (const int c0 : {1024, 1000}) {
+            ++cases;
+            if (!run_head_split(w, x4096, c0, s)) ++failed;
+        }
+        cudaFree(w.d);
+    }
+    // on mv_kernel_t (the head-split cases above cross the kernels too: c0 = 1000 leaves the low half under the
+    // batch threshold)
     if (failed > 0) {
         std::printf("glm_mv_nt_test: %d of %d cases FAILED\n", failed, cases);
         return 1;

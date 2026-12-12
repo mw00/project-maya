@@ -281,6 +281,13 @@ class spec_decoder {
     bool   consume(const float * row, int64_t at);
     bool   consume_argmax(int32_t tok, int64_t at);
     void   finish_argmax(const std::vector<int32_t> & ids);
+    // The verify step from each row's top list (sampler::sample_top): the backend copied top_need() entries a row
+    // instead of the rows. Only for a request the plain draw serves (no LP row, no start mask, point-mass drafts).
+    bool   consume_top(const top_logit * t, int64_t at);
+    void   finish_top(const std::vector<top_logit> & t);
+    // finish_argmax's and finish_top's round: `got` rows, step(r, at) writes row r's token and says whether to go on
+    template <class F>
+    void   finish_known(size_t got, const char * what, F && step);
     // The rest of a decode step, its token already chosen (sampled, forced, a draft kept, or a residual's draw):
     // the history, the T / LP / STAT lines, the end set and the halt. `lp_done`: lp_ already holds the token's row.
     bool   write_token(const float * row, int64_t at, int32_t tok, bool lp_done);
@@ -329,6 +336,7 @@ class spec_decoder {
     double                          stat_draft0_ = 0.0, stat_verify0_ = 0.0;
     std::vector<float>              rows_;
     std::vector<int32_t>            argmax_rows_;
+    std::vector<top_logit>          tops_;
     std::chrono::steady_clock::time_point t0_;
 };
 

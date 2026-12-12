@@ -1,5 +1,8 @@
 // src/ds4/ds4_iq.cu - a GGUF's low-bit routed experts on the device (see ds4_iq.cuh).  The block layouts and grids are
 // ggml's (ggml-common.h, MIT, third_party/ggml/LICENSE); the sign and grid tricks are llama.cpp's vecdotq.cuh.
+#if defined(MAYA_USE_HIP) && MAYA_HAS_WMMA
+#include <maya/kernels/rdna_wmma.hpp>
+#endif
 #include "ds4_iq.cuh"
 #include "ds4_iq1_codes.hpp"
 #include "ds4_par_exp.h"
@@ -2195,8 +2198,15 @@ static int tc_rows_mult() {   // (set_tc_kernel's RM for this device: DS4_IQ_TC_
     return k;
 #endif
 }
+#if defined(MAYA_USE_HIP) && MAYA_HAS_WMMA
+#include "ds4_rdna_pf.inc"
+#endif
+
 template <int T, bool GU, int EPI = 0>
 void launch_set(const SetArgs& a, dim3 grid, cudaStream_t s) {
+#if defined(MAYA_USE_HIP) && MAYA_HAS_WMMA
+    if (rdna_pf::try_launch<T, GU, EPI>(a, grid.z, s)) return;
+#endif
 #if !defined(MAYA_USE_HIP) || MAYA_HAS_WMMA
     if (tc_ok()) {
         SetArgs b = a;   // (gate / up: FP16 rows when the caller gave them - set_gate_up's x16)

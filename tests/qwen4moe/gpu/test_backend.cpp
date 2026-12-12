@@ -591,6 +591,67 @@ void run_model(const std::string & name, int n_prompt, int n_dec, bool full) {
         CHECK(rg.size() == rc.size() && rc.size() == p.size() * (size_t) V, "%s: prompt rows %zu, cpu %zu",
               name.c_str(), rg.size() / (size_t) V, rc.size() / (size_t) V);
         check_n((std::string(kv) + " prompt rows").c_str(), compare(rg, rc, V), eps);
+        // the verify step's top-k lists (append_options::top_k): each row's best by (logit desc, id asc), the same
+        // entries as a sort of the rows this backend gives without them
+        {
+            int n_lists = 0, n_rows_ret = 0;
+            const int32_t sa = gpu->seq_new(), sb = gpu->seq_new();
+            append(*gpu, sa, p, q4::logits_mode::none);
+            append(*gpu, sb, p, q4::logits_mode::none);
+            const std::vector<int32_t> more = tokens(16, (uint32_t) V, 4242);
+            size_t                     at   = 0;
+            for (int round = 0; round < 6; ++round) {
+                const int     len  = 1 + round % 5;
+                const int32_t topk = round % 3 == 0 ? 20 : (round % 3 == 1 ? 1 : 32);
+                const auto    mode = round == 5 ? q4::logits_mode::last : q4::logits_mode::all;
+                std::vector<int32_t> in_t(more.begin() + (ptrdiff_t) at, more.begin() + (ptrdiff_t) (at + len));
+                at += (size_t) len;
+                const std::vector<float>   ra = append(*gpu, sa, in_t, mode);
+                q4::seq_input              si;
+                si.n      = (int64_t) in_t.size();
+                si.tokens = in_t.data();
+                std::vector<float>         rb;
+                std::vector<q4::top_logit> tb;
+                q4::append_options         ao;
+                ao.logits     = mode;
+                ao.logits_out = &rb;
+                ao.top_k      = topk;
+                ao.top_out    = &tb;
+                gpu->append(sb, si, ao);
+                if (topk >= V) {
+                    continue;
+                }
+                const size_t nr = ra.size() / (size_t) V;
+                if (tb.empty()) {
+                    ++n_rows_ret;
+                    CHECK(rb.size() == ra.size() && std::equal(ra.begin(), ra.end(), rb.begin()),
+                          "%s: rows without top lists differ (round %d)", name.c_str(), round);
+                    continue;
+                }
+                ++n_lists;
+                CHECK(rb.empty() && tb.size() == nr * (size_t) topk, "%s: top lists %zu for %zu rows of k %d",
+                      name.c_str(), tb.size(), nr, topk);
+                for (size_t r = 0; r < nr && tb.size() == nr * (size_t) topk; ++r) {
+                    std::vector<q4::top_logit> want((size_t) V);
+                    for (int64_t i = 0; i < V; ++i) {
+                        want[(size_t) i] = q4::top_logit{ ra[r * (size_t) V + (size_t) i], (int32_t) i };
+                    }
+                    std::partial_sort(want.begin(), want.begin() + topk, want.end(),
+                                      [](const q4::top_logit & x, const q4::top_logit & y) {
+                                          return x.v > y.v || (x.v == y.v && x.id < y.id);
+                                      });
+                    bool same = true;
+                    for (int32_t j = 0; j < topk; ++j) {
+                        const q4::top_logit & g = tb[r * (size_t) topk + (size_t) j];
+                        same = same && g.id == want[(size_t) j].id && g.v == want[(size_t) j].v;
+                    }
+                    CHECK(same, "%s: top list of row %zu differs (round %d, k %d)", name.c_str(), r, round, topk);
+                }
+            }
+            std::printf("  %s KV: top lists %d appends, rows instead %d\n", kv, n_lists, n_rows_ret);
+            gpu->seq_free(sa);
+            gpu->seq_free(sb);
+        }
         // greedy decode from the reference's tokens
         std::vector<float> lc(rc.end() - V, rc.end()), lg;
         std::vector<int32_t> dec;

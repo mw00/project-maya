@@ -162,6 +162,21 @@ class q4_dev_ops {
         (void) out_dev;
         return false;
     }
+    // Optional: the top k (1 .. Q4A_ROW_K) of each of `n_rows` logits rows (`n_vocab` floats each) by (logit
+    // descending, id ascending), as q4a_top entries at out_dev[r * (Q4A_ROW_K + 1) + j], j < k; entry Q4A_ROW_K of a
+    // row holds v = 1 when the row has a NaN or an infinity, else 0. scratch: q4k_row_top_scratch_bytes(n_rows),
+    // out_dev: q4k_row_top_out_bytes(n_rows). false: not offered (the caller copies the rows instead).
+    virtual bool top_rows(const q4_launch & l, const float * logits, int32_t n_rows, int32_t n_vocab, int32_t k,
+                          void * scratch, void * out_dev) {
+        (void) l;
+        (void) logits;
+        (void) n_rows;
+        (void) n_vocab;
+        (void) k;
+        (void) scratch;
+        (void) out_dev;
+        return false;
+    }
     virtual void decode_rows(const q4_launch & l, const q4a_mm & a)    = 0;  // 4.1 (tests): whole rows of a.w into a.y
     virtual void selftest(const q4_launch & l, const q4a_selftest & a) = 0;  // G0 (tests): gpu/q4k_selftest.h
 };

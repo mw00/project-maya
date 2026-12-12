@@ -1284,13 +1284,13 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                     const bool          x_ready = tls().hc_bf16.x == a[0].x && tls().hc_bf16.T == a[0].T &&
                                          tls().hc_bf16.ldk == (int32_t) ldk && tls().hc_bf16.dev == l.dev &&
                                          tls().hc_bf16.x16 == tb.x16;
-                    if (!dev_is_gfx1151(l.dev)) {
+                    if (!dev_is_rdna3(l.dev)) {
                         tls().hc_bf16.x = nullptr;
                     } else if (!x_ready) {
                         ensure_hc_xn_materialized(l);
                     }
                     q4g_hc_down_hip_bf16(s, a[0], a[1], tb, x_ready);
-                    if (dev_is_gfx1151(l.dev) && !x_ready && ldk >= a[0].w.n_in) {
+                    if (dev_is_rdna3(l.dev) && !x_ready && ldk >= a[0].w.n_in) {
                         tls().hc_bf16 = {const_cast<float *>(a[0].x), tb.x16, a[0].T, (int32_t) ldk, a[0].w.n_in,
                                          l.dev, false};
                     }
@@ -1559,7 +1559,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         if (dev_is_rdna3(l.dev) && tls().kernels2 && a.mix.T >= 32 && tls().prompt_fast && gemmtc_ &&
             gemm_env() == 0 && dev_gemm_tc(l.dev) && q4g_hc_mix4_supported(a.mix) &&
             q4g_tc_hip_bf16_direct_ok(a.mix.w_up) && ((uintptr_t) a.mix.lo & 15u) == 0u && (a.mix.ldl & 7) == 0) {
-            const bool xn_bf16 = dev_is_gfx1151(l.dev) && tls().hc_bf16.x == a.mix.xn && tls().hc_bf16.T == a.mix.T &&
+            const bool xn_bf16 = dev_is_rdna3(l.dev) && tls().hc_bf16.x == a.mix.xn && tls().hc_bf16.T == a.mix.T &&
                                  tls().hc_bf16.cols == a.mix.ldx && tls().hc_bf16.ldk >= a.mix.ldx &&
                                  tls().hc_bf16.dev == l.dev && tls().hc_bf16.x16 != nullptr;
             const uint16_t * xn16  = xn_bf16 ? tls().hc_bf16.x16 : nullptr;
@@ -1770,7 +1770,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             if (tls().kernels2 && c.hc == 4 && c.T >= 32 && gemmtc_ && gemm_env() == 0 && dev_gemm_tc(l.dev)) {
                 const int32_t       ldk = q4k_tc_ldk(c.hc * c.n_embd);
                 const q4g_tc_bufs & tb  = tc_buf(l.dev, 0, (uint64_t) c.T * (uint64_t) ldk, 0, 0, 0, false);
-                if (dev_is_gfx1151(l.dev) && ldk >= c.hc * c.n_embd && n.ldy == c.n_embd) {
+                if (dev_is_rdna3(l.dev) && ldk >= c.hc * c.n_embd && n.ldy == c.n_embd) {
                     q4g_hc_combine_norm_bf16_only(st(l), c, n, tb.x16, ldk);
                     tls().hc_bf16 = {n.y, tb.x16, c.T, ldk, c.hc * c.n_embd, l.dev, true};
                 } else {
@@ -2406,6 +2406,11 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     void embed(const q4_launch & l, const q4a_head & a) override { q4g_embed(st(l), a); }
     void mtp_in(const q4_launch & l, const q4a_head & a) override { q4g_mtp_in(st(l), a); }
     void draft_pick(const q4_launch & l, const q4a_head & a) override { q4g_draft_pick(st(l), a); }
+    bool top_rows(const q4_launch & l, const float * logits, int32_t n_rows, int32_t n_vocab, int32_t k, void * scratch,
+                  void * out_dev) override {
+        q4g_row_top(st(l), logits, n_rows, n_vocab, k, scratch, out_dev);
+        return true;
+    }
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
     bool argmax_rows(const q4_launch & l, const float * logits, int32_t n_rows, int32_t n_vocab, void * scratch,
                      int32_t * out_dev) override {

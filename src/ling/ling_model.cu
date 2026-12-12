@@ -594,6 +594,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         CK(cudaStreamCreateWithFlags(&gp.s, cudaStreamNonBlocking));
         CK(cudaStreamCreateWithFlags(&gp.s_copy, cudaStreamNonBlocking));
         CK(cudaStreamCreateWithFlags(&gp.s_d2h, cudaStreamNonBlocking));
+        CK(cudaStreamCreateWithFlags(&gp.s_xfer, cudaStreamNonBlocking));
         CKBLAS(cublasCreate(&gp.blas));
         CKBLAS(cublasSetStream(gp.blas, gp.s));
         CK(cudaEventCreateWithFlags(&gp.ev_xfer, cudaEventDisableTiming));
@@ -1643,6 +1644,7 @@ Model::~Model() {
         set_dev(gp.dev);
         cudaStreamSynchronize(gp.s);
         cudaStreamSynchronize(gp.s_copy);
+        if (gp.s_xfer != nullptr) cudaStreamSynchronize(gp.s_xfer);
         if (gp.graph_exec != nullptr) cudaGraphExecDestroy(gp.graph_exec);
         if (gp.graph != nullptr) cudaGraphDestroy(gp.graph);
         for (int wi = 0; wi < kMaxWin; ++wi) {
@@ -1688,6 +1690,7 @@ Model::~Model() {
         if (gp.ev_norm != nullptr) cudaEventDestroy(gp.ev_norm);
         if (gp.ev_sh != nullptr) cudaEventDestroy(gp.ev_sh);
         if (gp.blas != nullptr) cublasDestroy(gp.blas);
+        if (gp.s_xfer != nullptr) cudaStreamDestroy(gp.s_xfer);
         if (gp.s_d2h != nullptr) cudaStreamDestroy(gp.s_d2h);
         if (gp.s_copy != nullptr) cudaStreamDestroy(gp.s_copy);
         if (gp.s != nullptr) cudaStreamDestroy(gp.s);
@@ -1913,8 +1916,9 @@ void Model::check_route_and_fault(const char* stage) {
         set_dev(gp.dev);
         const cudaError_t le = cudaGetLastError();
         if (le != cudaSuccess) {
+            const char* lk = last_kernel_.load(std::memory_order_relaxed);
             throw GpuFaultError(std::string("CUDA fault in ") + stage + " (last kernel: " +
-                                (last_kernel_.empty() ? stage : last_kernel_) + "): " + cudaGetErrorString(le));
+                                ((lk == nullptr || lk[0] == '\0') ? stage : lk) + "): " + cudaGetErrorString(le));
         }
         CK(cudaMemcpyAsync(gp.h_route_err, gp.d_route_err, sizeof(int), cudaMemcpyDeviceToHost, gp.s));
         CK(cudaStreamSynchronize(gp.s));
@@ -1930,7 +1934,7 @@ void Model::check_route_and_fault(const char* stage) {
 bool Model::read_expert_blob(const Layer& l, int e, uint8_t* dst) const {
     if (l.host_blobs != nullptr) {
         std::memcpy(dst, l.host_blobs + (size_t) e * l.blob, l.blob);
-        ++ram_fetch_picks_;
+        ram_fetch_picks_.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
     const size_t nr = ssd_readers_.size();
@@ -1939,7 +1943,7 @@ bool Model::read_expert_blob(const Layer& l, int e, uint8_t* dst) const {
         ssd_readers_[(size_t) l.gate_file]->read_span(l.gate_file_off + (uint64_t) e * l.eg_stride, l.eg_stride, dst + l.tr[0]) &&
         ssd_readers_[(size_t) l.up_file]->read_span(l.up_file_off + (uint64_t) e * l.eu_stride, l.eu_stride, dst + l.tr[1]) &&
         ssd_readers_[(size_t) l.down_file]->read_span(l.down_file_off + (uint64_t) e * l.ed_stride, l.ed_stride, dst + l.tr[2]);
-    if (ok) ++ssd_fetch_picks_;
+    if (ok) ssd_fetch_picks_.fetch_add(1, std::memory_order_relaxed);
     return ok;
 }
 
@@ -1953,7 +1957,7 @@ void Model::run_cpu_entries(Layer& l, const std::vector<hy4::CpuEntry>& entries,
     const auto t0 = std::chrono::steady_clock::now();
     const int E = c_.n_embd, FE = c_.n_ff_exp;
     if (l.host_blobs != nullptr) {
-        ram_fetch_picks_ += (unsigned long long) entries.size();
+        ram_fetch_picks_.fetch_add((unsigned long long) entries.size(), std::memory_order_relaxed);
         if (o_.lane_parity && par::supported(l.etg) && par::supported(l.etd)) {
             thread_local std::vector<const uint8_t*> gp_v, up_v, dp_v;
             gp_v.resize((size_t) c_.n_expert);
@@ -2284,7 +2288,7 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
         hy::gemv_bf16w((const uint16_t*) l.router_w, (size_t) E, E, c.n_expert, gp.cur, (size_t) E, 1, gp.rlog,
                        (size_t) c.n_expert, 1.0f, s);
 
-    last_kernel_ = "router_grouped";
+    last_kernel_.store("router_grouped", std::memory_order_relaxed);
     k::router_grouped(gp.rlog, l.rb_dev, 1, c.n_expert, NU, c.n_group, c.n_group_used, c.w_norm, c.w_scale, gp.d_ids,
                       gp.d_w, s, gp.d_route_err);
     if (seam) dump_seam_i32(gp, "ffn_moe_topk-" + std::to_string(il), gp.d_ids, (size_t) NU);
@@ -2918,7 +2922,7 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
             hy::gemv_bf16w((const uint16_t*) l.router_w, (size_t) E, E, NE, cur_t, (size_t) E, T, pf_rlog, (size_t) NE,
                            1.0f, s);
         }
-        last_kernel_ = "router_grouped_prefill";
+        last_kernel_.store("router_grouped_prefill", std::memory_order_relaxed);
         k::router_grouped(pf_rlog, l.rb_dev, T, NE, NU, c.n_group, c.n_group_used, c.w_norm, c.w_scale, ids_t, w_t, s, gp.d_route_err);
     }
 
@@ -3136,7 +3140,7 @@ void Model::ffn_moe_prefill_macro(int gi, Layer& l, int il, int B, bool is_last_
                 uint8_t* dst = g.h_pf_stage[buf] + (size_t) b * l.blob;
                 if (l.host_blobs != nullptr) {
                     std::memcpy(dst, l.host_blobs + (size_t) e * l.blob, l.blob);
-                    ++ram_fetch_picks_;
+                    ram_fetch_picks_.fetch_add(1, std::memory_order_relaxed);
                 } else {
                     if (!read_expert_blob(l, e, dst)) rd_ok.store(false);
                 }
@@ -3915,8 +3919,8 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
                                 CK(cudaMemcpyAsync(gp.h_xfer, sp + bo, nb, cudaMemcpyDeviceToHost, gp.s));
                                 CK(cudaStreamSynchronize(gp.s));
                                 set_dev(gn.dev);
-                                CK(cudaMemcpyAsync(dp + bo, gp.h_xfer, nb, cudaMemcpyHostToDevice, gn.s_copy));
-                                CK(cudaStreamSynchronize(gn.s_copy));
+                                CK(cudaMemcpyAsync(dp + bo, gp.h_xfer, nb, cudaMemcpyHostToDevice, gn.s_xfer));
+                                CK(cudaStreamSynchronize(gn.s_xfer));
                             }
                         }
                         {
@@ -4248,7 +4252,7 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
         hy::gemv_f32w((const float*) l.router_w, (size_t) E, E, c.n_expert, gp.cur, (size_t) E, W, gp.rlog, (size_t) c.n_expert, 1.0f, s);
     else
         hy::gemv_bf16w((const uint16_t*) l.router_w, (size_t) E, E, c.n_expert, gp.cur, (size_t) E, W, gp.rlog, (size_t) c.n_expert, 1.0f, s);
-    last_kernel_ = "router_grouped_win";
+    last_kernel_.store("router_grouped_win", std::memory_order_relaxed);
     k::router_grouped(gp.rlog, l.rb_dev, W, c.n_expert, NU, c.n_group, c.n_group_used, c.w_norm, c.w_scale, gp.d_ids, gp.d_w, s, gp.d_route_err);
 
     hy::dup_rows_q8(gp.xq, gp.xd, W, E, gp.x2q, gp.x2d, s);
@@ -4725,10 +4729,10 @@ TierStats Model::stats() const {
         st.cpu_lane += gp.h_stats[4];
         st.admitted += gp.h_stats[5];
     }
-    if (st.cpu_lane == 0) st.cpu_lane = cpu_lane_picks_;
-    st.admitted += cpu_admitted_;
-    st.ram_fetch = ram_fetch_picks_ + st.copied;
-    st.ssd_fetch = ssd_fetch_picks_;
+    if (st.cpu_lane == 0) st.cpu_lane = cpu_lane_picks_.load(std::memory_order_relaxed);
+    st.admitted += cpu_admitted_.load(std::memory_order_relaxed);
+    st.ram_fetch = ram_fetch_picks_.load(std::memory_order_relaxed) + st.copied;
+    st.ssd_fetch = ssd_fetch_picks_.load(std::memory_order_relaxed);
     st.graph_captures = graph_captures_;
     st.launches_per_tok = launches_per_tok_;
     return st;

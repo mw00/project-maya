@@ -6,6 +6,7 @@
 //   void q4g_embed(q4g_stream_t s, const q4a_head & a);       the step's token rows and the hc copies of the residual
 //   void q4g_mtp_in(q4g_stream_t s, const q4a_head & a);      the MTP block's norms and its eh_proj input rows
 //   void q4g_draft_pick(q4g_stream_t s, const q4a_head & a);  the top-k of one logits row and the draft loop's stop
+//   void q4g_row_top(s, logits, n_rows, n_vocab, k, ...);    the top-k lists of the verify step's logits rows
 //   void q4g_head_check();                                    at context creation (rule R4): every instance the
 //                                                             launchers use runs NT threads on this device
 //
@@ -24,6 +25,8 @@ constexpr int q4g_draft_pick_nt    = 512;
 constexpr int q4g_draft_pick_p1_nt = 512;
 constexpr int q4g_draft_pick_p1_nb = 64;
 constexpr int q4g_draft_pick_p2_nt = 256;
+constexpr int q4g_row_top_p1_nt    = 512;
+constexpr int q4g_row_top_p2_nt    = 512;
 
 template <int NT, uint32_t TYPE> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_embed_entry(const q4a_head a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
@@ -48,6 +51,19 @@ template <int NT> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_draft_pick_p1_entry(c
 template <int NT, int NB> __global__ void Q4_LAUNCH_BOUNDS(NT) q4k_draft_pick_p2_entry(const q4a_head a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_draft_pick_p2<NT, NB>(q4_item(), lds, a);
+}
+
+template <int NT>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4k_row_top_p1_entry(const float * logits, int32_t n_vocab, int32_t k,
+                                                          q4a_top * scratch) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_row_top_p1<NT>(q4_item(), lds, logits, n_vocab, k, scratch);
+}
+
+template <int NT, int NB>
+__global__ void Q4_LAUNCH_BOUNDS(NT) q4k_row_top_p2_entry(int32_t k, const q4a_top * scratch, q4a_top * out) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_row_top_p2<NT, NB>(q4_item(), lds, k, scratch, out);
 }
 
 void q4g_embed(q4g_stream_t s, const q4a_head & a) {
@@ -106,6 +122,25 @@ void q4g_draft_pick(q4g_stream_t s, const q4a_head & a) {
     Q4G_CHECK(Q4G(GetLastError)());
 }
 
+void q4g_row_top(q4g_stream_t s, const float * logits, int32_t n_rows, int32_t n_vocab, int32_t k, void * scratch,
+                 void * out_dev) {
+    if (logits == nullptr || scratch == nullptr || out_dev == nullptr || n_rows < 1 || n_vocab < 1 || k < 1 ||
+        k > Q4A_ROW_K) {
+        throw q4::error("row_top: bad launch (rows " + std::to_string(n_rows) + ", n_vocab " +
+                        std::to_string(n_vocab) + ", k " + std::to_string(k) + ")");
+    }
+    q4a_top * sc  = static_cast<q4a_top *>(scratch);
+    q4a_top * out = static_cast<q4a_top *>(out_dev);
+    void (*k1)(const float *, int32_t, int32_t, q4a_top *) = &q4k_row_top_p1_entry<q4g_row_top_p1_nt>;
+    Q4_LAUNCH(k1, dim3((unsigned) Q4A_ROW_NB, (unsigned) n_rows, 1u), dim3((unsigned) q4g_row_top_p1_nt),
+              q4k_row_top_p1_lds_bytes(q4g_row_top_p1_nt), s, logits, n_vocab, k, sc);
+    Q4G_CHECK(Q4G(GetLastError)());
+    void (*k2)(int32_t, const q4a_top *, q4a_top *) = &q4k_row_top_p2_entry<q4g_row_top_p2_nt, Q4A_ROW_NB>;
+    Q4_LAUNCH(k2, dim3((unsigned) n_rows, 1u, 1u), dim3((unsigned) q4g_row_top_p2_nt),
+              q4k_row_top_p2_lds_bytes(q4g_row_top_p2_nt), s, k, (const q4a_top *) sc, out);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
 void q4g_head_check() {
 #define Q4_CASE(T)                                                                                     \
     q4g_check_kernel(&q4k_embed_entry<q4g_embed_nt, q4::T_##T>, q4g_embed_nt, "q4k_embed<" #T ">");
@@ -116,6 +151,8 @@ void q4g_head_check() {
     q4g_check_kernel(&q4k_draft_pick_p1_entry<q4g_draft_pick_p1_nt>, q4g_draft_pick_p1_nt, "q4k_draft_pick_p1");
     q4g_check_kernel(&q4k_draft_pick_p2_entry<q4g_draft_pick_p2_nt, q4g_draft_pick_p1_nb>, q4g_draft_pick_p2_nt,
                      "q4k_draft_pick_p2");
+    q4g_check_kernel(&q4k_row_top_p1_entry<q4g_row_top_p1_nt>, q4g_row_top_p1_nt, "q4k_row_top_p1");
+    q4g_check_kernel(&q4k_row_top_p2_entry<q4g_row_top_p2_nt, Q4A_ROW_NB>, q4g_row_top_p2_nt, "q4k_row_top_p2");
 }
 
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
