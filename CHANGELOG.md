@@ -4,6 +4,51 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.2.14 - 2026-12-12
+
+Multi-model speed, setup and community release adding automatic AMD Gorgon Halo + RX 7900 XTX multi-GPU splitting on stock ROCm for **GLM-5.3-Flash** and **Hy4-Flash**, faster **Inkling 2 Mini** on Intel Arc, faster **Qwen4-35B-A3B** cold starts and AMD RX 7900 XTX prompt reading, AMD multi-GPU setup for **Inkling 2 Small**, 17 community pull requests, and targeted fixes across **Ling-3.2-air**, **Hy4-Flash**, **Qwen4-35B-A3B** and **AMD HIP**.
+
+### GLM-5.3-Flash (`maya`)
+- **New — AMD Gorgon Halo + RX 7900 XTX multi-GPU split (stock ROCm):** automatically splits GLM-5.3-Flash (`Maya-S-v2-IQ2_XXS`) across an AMD Gorgon Halo and an RX 7900 XTX in either GPU order with built-in RDNA3/4 kernels (no `gfx1100` rocBLAS overlay needed) and the same quality as on one GPU (`MAYA_GLM_HIP_SPLIT_HELPER=0` disables). Measured with `./maya.sh --bench` (32K context, *provisional pending final Sun re-bench after the exact-drafting fix*):
+  - Answers (decode): **up to 60 tok/s** (`58.9` median, up to `59.6`) with MTP drafting on, **40.6 tok/s** with drafting off.
+  - Prompt reading: **up to 1,739 tok/s** (`1,673` MTP on / `1,739` off at 8K; `1,187` / `1,254` at 2K).
+  - Gorgon Halo alone: **up to 3.2× faster** prompt reading (`469` vs `148` tok/s) and **+7%** faster answers with MTP on (`31.1` vs `29.1` tok/s) vs v1.2.13.
+- **Opt-in CUDA decode and prefill controls (#1662, #1663, #1664, #1666, #1667 by @jeremiahlangner):** adds `MAYA_GLM_DSA_SELECT_MB`, Volta `sm_70` support for `MAYA_GLM_ROWS_ATTN`, `MAYA_GLM_DSA_SCORE_TC`, sleep-backoff event waits with `MAYA_GLM_KDA_BAK_PARALLEL`, and a `q8_1` activation staging fix with `MAYA_GLM_MTP_HEAD_SPLIT` on native packs (all opt-in switches off by default).
+
+### Hy4-Flash (`maya-hy4`)
+- **Faster AMD Gorgon Halo + RX 7900 XTX multi-GPU split (stock ROCm):** splits Hy4-Flash (`Maya-M`) across both AMD GPUs in parallel on stock ROCm without needing a `gfx1100` rocBLAS overlay, keeping 1M context, vision and the same quality (`HY4_SPLIT_HELPER=0` disables). Measured with `./maya.sh --bench` (1M context) vs v1.2.13 split:
+  - Answers (decode): **up to 79 tok/s** (`73.2` median, up to `79.3` — **+69%** with MTP on, **+77% to +84%** with drafting off; **up to 2×** vs Gorgon Halo alone).
+  - Prompt reading: **up to 1,585 tok/s** (**up to 9.8× faster** at 8K, **6.3× faster** at 2K).
+
+### Inkling 2 (`maya-ik2`)
+- **Faster Inkling 2 Mini on Intel Arc B580 (Windows SYCL):** **+3.7%** faster answers (`32.3` median, up to `33.5` tok/s vs `31.2` in v1.2.13 on `./maya.sh --bench`, 128K FP8 KV) with bit-exact answers, and drops `ONEAPI_DEVICE_SELECTOR` from default Intel configs.
+- **AMD 2-GPU split setup for Inkling 2 Small:** `./maya.sh --setup` now detects discrete + APU AMD pairs and writes a 2-GPU split configuration automatically.
+
+### Qwen4-35B-A3B (`maya-qwen4moe`)
+- **Faster cold starts and verify copy-back:** pre-warms the PLE table at load (#1668 by @Antero128; cold-start answers up to **+32% faster** on Tesla V100: `118.6` vs `90.1` tok/s) and copies back only each verify row's top-k candidates (#1671 by @Antero128), with identical answers.
+- **Faster AMD RX 7900 XTX (`gfx1100`) prompt reading:** extends RDNA3 prompt paths to `gfx1100` (#1660 by @Antero128).
+- **Intel setup cleanup:** drops `ONEAPI_DEVICE_SELECTOR` from default Intel Qwen4 configs while keeping explicit `--env` overrides.
+
+### DeepSeek-V4.1-Flash (`maya-ds4`)
+- **Opt-in CUDA graphs for decode windows (#1590 by @yeze):** `MAYA_DS4_GRAPHS=1` captures and replays decode windows with built-in `--graphs-check` verification (off by default).
+- **Opt-in FLy verification window (#1645 by @Noir-Lime):** `MAYA_DS4_FLY_WINDOW` enables approximate speculative verification after FLy (off by default).
+- **Per-size-class lane spread calibration (#1613 by @router0mail):** learns CPU/GPU pick spread per prompt-size class in `lane-times.txt`.
+- **Uneven `--tp` warning & strict opt-in (#1544 by @yeze):** warns with supported widths when a pack cannot split evenly under `--tp`, and exits with an error under `MAYA_DS4_TP_ERROR=1`.
+
+### Setup, AMD HIP & Fixes
+- **Setup UX improvements:** prefers Visual Studio 2022 over 2019 in `vswhere` (#1678, reported by @shmox75), checks Linux ROCm `rocBLAS` Tensile libraries for selected GPUs (#1514, reported by @omarrabhi-cmd), checks disk space and HF token before building, and aligns Models page backend labels.
+- **Fixed Ling-3.2-air 2-GPU 8K+ unpinned-RAM crash/deadlock** *(reported by @limajri9)*: serialises concurrent lane dispatch, makes shared kernel/fetch diagnostics atomic, and separates non-P2P cross-GPU transfer streams.
+- **Wired Ling-3.2-air `--reserve-gb` / `--vram-reserve-mib` into setup and the Models page** *(reported by @limajri9)*.
+- **Bounded Hy4-Flash load-time weight quantisation by `--cpu-threads`** *(reported by @limajri9)*.
+- **Fixed Qwen4 Pascal-only (`sm_60`/`sm_61`) GPU setup (#1685, reported by @Haukr777):** allows Pascal GPUs on Pascal-only PCs while keeping `sm_70+` priority on mixed rigs.
+- **Fixed Qwen4 `--parallel > 1` with MTP drafting (#1661, reported by @rorait):** warns when combined with drafting, skips unused MTP loads, and reports `spec=none mtp=0 lookup=0`.
+- **Fixed DeepSeek 3-flag attention overlap race (#1507 by @yeze):** fixes deferred `q` rotation synchronisation under `MAYA_DS4_ATTN_OL` + `DS4_KV_ONE` + `DS4_FIN_FOLD`.
+- **Fixed Linux mixed-GPU GLM prompt buffer registration (#1683 by @RenWuJun):** registers pinned host memory on the lead before spawning the helper and cleans up on close.
+- **AMD HIP fixes:** adds `gfx90a` (MI200/MI210, CDNA2) as a wave64 target (#1449 by @IvanRossi), fixes Linux HIP vision encoder builds (#1684 by @RenWuJun), and tolerates non-UTF-8 sysfs `product_name` strings (#1672 by @IvanRossi).
+
+### Contributors
+Thanks to @Antero128 (#1660, #1668, #1671), @Haukr777 (#1685), @IvanRossi (#1449, #1672), @jeremiahlangner (#1662, #1663, #1664, #1666, #1667), @limajri9, @Noir-Lime (#1645), @omarrabhi-cmd (#1514), @RenWuJun (#1683, #1684), @rorait (#1661), @router0mail (#1613), @shmox75 (#1678) and @yeze (#1507, #1544, #1590).
+
 ## v1.2.13 - 2026-12-11
 
 Small fix release for Windows Intel Arc builds and the Monitor dashboard on AMD GPUs, Thunderbolt eGPUs and built-in APUs.
