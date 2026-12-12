@@ -851,6 +851,7 @@ void q4g_mtp_in(q4g_stream_t s, const q4a_head & a);
 void q4g_draft_pick(q4g_stream_t s, const q4a_head & a);
 void q4g_row_top(q4g_stream_t s, const float * logits, int32_t n_rows, int32_t n_vocab, int32_t k, void * scratch,
                  void * out_dev);
+void q4g_row_top_merge(q4g_stream_t s, int32_t n_rows, int32_t k, const void * lists, void * out_dev);
 #    if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
 void q4g_hip_argmax_rows(q4g_stream_t s, const float * logits, int32_t n_rows, int32_t n_vocab, void * scratch,
                          int32_t * out_dev);

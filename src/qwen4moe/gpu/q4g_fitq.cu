@@ -836,6 +836,31 @@ __global__ void Q4_LAUNCH_BOUNDS(32) q4g_fitq_amd_bp4_fin_entry(const q4a_fitq_a
     q4k_fitq_amd_bp4_fin(q4_item(), a);
 }
 
+constexpr int q4g_bp4_top_nt = 512;  // Path C's per-share kernels (top_seed1, top_pick): Q4A_ROW_NB of them a row
+
+__global__ void Q4_LAUNCH_BOUNDS(q4g_bp4_top_nt) q4g_fitq_amd_bp4_top_seed1_entry(const q4a_fitq_amd_bp4 a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_fitq_amd_bp4_top_seed1<q4g_bp4_top_nt>(q4_item(), lds, a);
+}
+
+__global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_amd_dec_nt) q4g_fitq_amd_bp4_top_seed2_entry(const q4a_fitq_amd_bp4 a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_fitq_amd_bp4_top_seed2<q4k_fitq_amd_dec_nt>(q4_item(), lds, a);
+}
+
+__global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_amd_dec_nt) q4g_fitq_amd_bp4_top_stage2_entry(const q4a_fitq_amd_bp4 a) {
+    q4k_fitq_amd_bp4_top_stage2(q4_item(), a);
+}
+
+__global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_amd_dec_nt) q4g_fitq_amd_bp4_top_fix_entry(const q4a_fitq_amd_bp4 a) {
+    q4k_fitq_amd_bp4_top_fix(q4_item(), a);
+}
+
+__global__ void Q4_LAUNCH_BOUNDS(q4g_bp4_top_nt) q4g_fitq_amd_bp4_top_pick_entry(const q4a_fitq_amd_bp4 a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_fitq_amd_bp4_top_pick<q4g_bp4_top_nt>(q4_item(), lds, a);
+}
+
 template <int TC, int ROT_K = 0, bool SWIGLU_F32 = false>
 __global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_amd_dec_nt) q4g_fitq_amd_slab128_entry(const q4a_fitq_amd_dec a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
@@ -3136,9 +3161,17 @@ bool q4g_fitq_v70_tile128_ok(const q4a_moe & a, const q4_gpu_caps * caps) {
 }
 
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+// q4g_head.cu: row_top over logits rows, and its stage 2 alone over stage-1 lists (Path C's top_pick writes them)
+void q4g_row_top(q4g_stream_t s, const float * logits, int32_t n_rows, int32_t n_vocab, int32_t k, void * scratch,
+                 void * out_dev);
+void q4g_row_top_merge(q4g_stream_t s, int32_t n_rows, int32_t k, const void * lists, void * out_dev);
+
+// top_k > 0: the step's exact top-k lists into top_out (row_top's output layout) instead of full logits (Path C),
+// or, when Path C does not take the call, Path A's logits and row_top over them.
 void q4g_fitq_mm_bp4_hip(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_t scratch_floats,
                          const q4_gpu_caps * caps, int32_t full_n_out, float max_lo_n2, void * ctrl_dev,
-                         bool do_argmax, bool hi4_only = false) {
+                         bool do_argmax, bool hi4_only, int32_t top_k, void * top_lists, void * top_cand,
+                         int32_t top_cap, void * top_out) {
     q4g_fitq_check_w(a.w, "q4g_fitq_mm_bp4_hip");
     if (a.T <= 0 || a.w.n_out <= 0) {
         return;
@@ -3156,7 +3189,15 @@ void q4g_fitq_mm_bp4_hip(q4g_stream_t s, const q4a_mm & a, float * scratch, uint
     }
     const bool use_am = do_argmax && ctrl_dev != nullptr && a.T <= q4_bp4_max_t && a.cols == nullptr &&
                         a.tiles == nullptr && a.epi == q4_epi_none && (uint64_t) a.T * per_t <= wcap;
-    const int32_t max_t = use_am ? a.T : (int32_t) std::min<uint64_t>((uint64_t) a.T, std::max<uint64_t>(1ull, wcap / per_t));
+    const bool top_req = top_k > 0 && top_out != nullptr;
+    if (top_req && (top_k > Q4A_ROW_K || top_lists == nullptr || hi4_only || do_argmax)) {
+        throw q4::error("q4g_fitq_mm_bp4_hip: bad top-k request (k " + std::to_string(top_k) + ")");
+    }
+    const bool use_top = top_req && ctrl_dev != nullptr && top_cand != nullptr && top_cap > 0 &&
+                         a.T <= q4_bp4_max_t && a.cols == nullptr && a.tiles == nullptr && a.epi == q4_epi_none &&
+                         (uint64_t) a.T * per_t <= wcap && (full_n_out <= 0 || full_n_out == N) && a.ldy == N &&
+                         (int64_t) N <= 8ll * Q4A_ROW_NB * q4g_bp4_top_nt && N % 32 == 0;
+    const int32_t max_t = (use_am || use_top) ? a.T : (int32_t) std::min<uint64_t>((uint64_t) a.T, std::max<uint64_t>(1ull, wcap / per_t));
     for (int32_t t0 = 0; t0 < a.T; t0 += max_t) {
         const int32_t tn = std::min(max_t, a.T - t0);
         q4g_fitq_bump bp{work, wcap, 0};
@@ -3205,11 +3246,43 @@ void q4g_fitq_mm_bp4_hip(q4g_stream_t s, const q4a_mm & a, float * scratch, uint
             q4g_fitq_check_err("fitq_amd_bp4_stage2");
             Q4_LAUNCH(q4g_fitq_amd_bp4_fin_entry, dim3(1u, 1u, 1u), dim3(32u), 0, s, ba);
             q4g_fitq_check_err("fitq_amd_bp4_fin");
+        } else if (use_top) {
+            ba.top_lists = static_cast<q4a_top *>(top_lists);
+            ba.top_cand  = static_cast<q4a_top *>(top_cand);
+            ba.top_k     = top_k;
+            ba.top_cap   = top_cap;
+            Q4_LAUNCH(q4g_fitq_amd_bp4_prep_entry, dim3((unsigned) tn, 1u, 1u),
+                      dim3((unsigned) q4k_fitq_amd_dec_nt), 8u * sizeof(int32_t), s, ba);
+            q4g_fitq_check_err("fitq_amd_bp4_prep");
+            q4g_fitq_amd_launch_bp4_stage1(s, ba, tc, (unsigned) ((N + 31) / 32), (unsigned) ((tn + tc - 1) / tc));
+            Q4_LAUNCH(q4g_fitq_amd_bp4_top_seed1_entry, dim3((unsigned) Q4A_ROW_NB, (unsigned) tn, 1u),
+                      dim3((unsigned) q4g_bp4_top_nt), (q4g_bp4_top_nt / 16) * sizeof(uint64_t), s, ba);
+            q4g_fitq_check_err("fitq_amd_bp4_top_seed1");
+            Q4_LAUNCH(q4g_fitq_amd_bp4_top_seed2_entry, dim3((unsigned) tn, 1u, 1u),
+                      dim3((unsigned) q4k_fitq_amd_dec_nt),
+                      (q4k_fitq_amd_dec_nt / 16) * sizeof(uint64_t) + 2u * Q4A_ROW_K * sizeof(int32_t), s, ba);
+            q4g_fitq_check_err("fitq_amd_bp4_top_seed2");
+            Q4_LAUNCH(q4g_fitq_amd_bp4_top_stage2_entry, dim3(64u, (unsigned) tn, 1u),
+                      dim3((unsigned) q4k_fitq_amd_dec_nt), 0, s, ba);
+            q4g_fitq_check_err("fitq_amd_bp4_top_stage2");
+            Q4_LAUNCH(q4g_fitq_amd_bp4_top_fix_entry, dim3(64u, (unsigned) tn, 1u),
+                      dim3((unsigned) q4k_fitq_amd_dec_nt), 0, s, ba);
+            q4g_fitq_check_err("fitq_amd_bp4_top_fix");
+            Q4_LAUNCH(q4g_fitq_amd_bp4_top_pick_entry, dim3((unsigned) Q4A_ROW_NB, (unsigned) tn, 1u),
+                      dim3((unsigned) q4g_bp4_top_nt), (q4g_bp4_top_nt / 16) * sizeof(uint64_t), s, ba);
+            q4g_fitq_check_err("fitq_amd_bp4_top_pick");
+            q4g_row_top_merge(s, tn, top_k, top_lists, top_out);
         } else if (hi4_only) {
             q4g_fitq_amd_launch_bp4_hi4(s, ba, tc, (unsigned) ((N + 31) / 32), (unsigned) ((tn + tc - 1) / tc));
         } else {
             q4g_fitq_amd_launch_bp4_full(s, ba, tc, (unsigned) ((N + 31) / 32), (unsigned) ((tn + tc - 1) / tc));
         }
+    }
+    if (top_req && !use_top) {
+        if (a.cols != nullptr || a.ldy != N) {
+            throw q4::error("q4g_fitq_mm_bp4_hip: a top-k request needs contiguous logits rows");
+        }
+        q4g_row_top(s, a.y, a.T, N, top_k, top_lists, top_out);
     }
 }
 #endif
@@ -3936,6 +4009,11 @@ void q4g_fitq_check() {
     q4g_check_kernel(&q4g_fitq_amd_bp4_seed_entry, 64, "q4g_fitq_amd_bp4_seed");
     q4g_check_kernel(&q4g_fitq_amd_bp4_stage2_entry, q4k_fitq_amd_dec_nt, "q4g_fitq_amd_bp4_stage2");
     q4g_check_kernel(&q4g_fitq_amd_bp4_fin_entry, 32, "q4g_fitq_amd_bp4_fin");
+    q4g_check_kernel(&q4g_fitq_amd_bp4_top_seed1_entry, q4g_bp4_top_nt, "q4g_fitq_amd_bp4_top_seed1");
+    q4g_check_kernel(&q4g_fitq_amd_bp4_top_seed2_entry, q4k_fitq_amd_dec_nt, "q4g_fitq_amd_bp4_top_seed2");
+    q4g_check_kernel(&q4g_fitq_amd_bp4_top_stage2_entry, q4k_fitq_amd_dec_nt, "q4g_fitq_amd_bp4_top_stage2");
+    q4g_check_kernel(&q4g_fitq_amd_bp4_top_fix_entry, q4k_fitq_amd_dec_nt, "q4g_fitq_amd_bp4_top_fix");
+    q4g_check_kernel(&q4g_fitq_amd_bp4_top_pick_entry, q4g_bp4_top_nt, "q4g_fitq_amd_bp4_top_pick");
     q4g_check_kernel(&q4g_fitq_amd_slab128_entry<1>, q4k_fitq_amd_dec_nt, "q4g_fitq_amd_slab128<1>");
     q4g_check_kernel(&q4g_fitq_amd_slab128_entry<1, 512, false>, q4k_fitq_amd_dec_nt, "q4g_fitq_amd_slab128<1,512>");
     q4g_check_kernel(&q4g_fitq_amd_slab128_entry<1, 512, true>, q4k_fitq_amd_dec_nt, "q4g_fitq_amd_slab128<1,512,sw>");
