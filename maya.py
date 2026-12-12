@@ -6850,8 +6850,11 @@ def server_command(cfg_path: Path, a) -> tuple:
         cmd += ["--gpu", str(a.gpus or a.gpu)]
     from serve.server import web_ui_setting            # ("web_ui": false: an API-only server, no page to open - #1089)
     web = web_ui_setting(cfg)
-    if web and (WIN or sys.platform == "darwin" or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
-        cmd.append("--open")                           # a desktop: the browser opens when the model is ready
+    # MAYA_NO_OPEN in {1,true,yes} (the environment or the config) opts out of the browser launch entirely: the dashboard
+    # stays served and reachable, but no webbrowser.open() call is ever made (a headless or remote-driven PC, #1089's kin)
+    no_open = (os.environ.get("MAYA_NO_OPEN") or str(cfg.get("MAYA_NO_OPEN") or "")).strip().lower() in {"1", "true", "yes"}
+    if web and not no_open and (WIN or sys.platform == "darwin" or os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        cmd.append("--open")                           # a desktop: the browser opens when the model is ready (unless MAYA_NO_OPEN)
     here = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
     ctx = args[args.index("--max-context") + 1] if "--max-context" in args[:-1] else None
     gpus = str(a.gpus or a.gpu if a.gpus or a.gpu is not None else cfg.get("gpu", 0)).strip("[]").split(",")

@@ -4,6 +4,10 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.1.84 - 2026-12-12
+
+- **`MAYA_NO_OPEN` turns the auto-open off without turning the dashboard off.** `MAYA_NO_OPEN=1` (or `true`/`yes`, in the environment or in the model's config) stops `maya.py` from passing `--open` to the server, so no browser is ever launched when the model is ready - the page is still served and opens by hand. For a PC driven by a tool that already owns its browser, or reached over the network, this replaces the `BROWSER=/bin/true` workaround, which let the launch happen into a dummy. Nothing else changes: `web_ui`, `DISPLAY` and the OS default browser behave as before.
+
 ## v1.1.83 - 2026-11-27
 
 Ling-3.2-air now runs on Windows with NVIDIA cards and on AMD under Linux; Inkling 2 Mini decodes much faster on 8-16 GB cards; and 32 community changes for Hy4-Flash, Inkling 2 Mini, DeepSeek and the server.
