@@ -905,6 +905,43 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                                    W.grp_ptr2 != nullptr && W.fetch_s != nullptr && W.ev_routed != nullptr &&
                                    W.ev_fetched != nullptr;
         if (part != 2) {
+#if defined(MAYA_USE_HIP)
+        if (W.peer_route_active && part == 0 && t0 == 0) {
+            maya::kernels::glm_hip_mb::PeerRouteArgs pa{};
+            pa.mb_lead = F->helper.peer_mb_lead();
+            pa.base_seq_d = F->peer_base_seq_d;
+            pa.layer = il;
+            pa.layer_idx = W.peer_idx;
+            pa.T = T;
+            pa.n_expert = g.n_expert;
+            pa.k = g.n_exp_used;
+            pa.n_embd = E;
+            pa.n_ff_sh = FFs;
+            pa.norm_w = g.norm_w != 0 ? 1 : 0;
+            pa.norm_hf = g.arch == GlmArch::GlmDsa ? 1 : 0;
+            pa.w_scale = g.w_scale;
+            pa.sh_limit = g.swiglu_shexp;
+            pa.logits = W.rlog;
+            pa.bias = Ly.router_bias;
+            pa.xq = (const uint8_t*) W.xq;
+            pa.xq_bytes = (int) W.xq_s;
+            pa.tab = md.tab;
+            pa.helper_ptr = md.helper_ptr;
+            pa.plan_ptr = W.mplan_ptr;
+            pa.plan_w = W.mplan_w;
+            pa.plan_id = W.mplan_id;
+            for (int t = 0; t < T; ++t) pa.cpu_seq[t] = (t == 0) ? md.cpu_seq : (W.cpu_seq_w + 16 * t);
+            pa.cpu_flag = W.mcpu_flag;
+            pa.route_error = md.route_error;
+            pa.route_err_d = md.route_err_d;
+            pa.sh_gate = W.sh_g;
+            pa.sh_up = W.sh_u;
+            pa.sh_hq = (uint8_t*) W.sh_hq;
+            pa.sh_hq_bytes = (int) W.sh_hq_s;
+            maya::kernels::glm_hip_mb::launch_peer_route(pa, s);
+        } else
+#endif
+        {
         if (part == 0) cudaMemsetAsync(W.scr, 0, sizeof(unsigned int), s);
         else cudaMemcpyAsync(scr, W.scr + 8 + gid, sizeof(unsigned int), cudaMemcpyDeviceToDevice, s);
         if (batch_fetch) {
@@ -966,6 +1003,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                     cudaMemcpyAsync(W.uid + ((size_t) (il - l0_) * kWinMax + t) * 8, mt.plan_id, 8 * sizeof(int),
                                     cudaMemcpyDeviceToDevice, s);
             }
+        }
         }
         if (prof_b) W.mark("moe_routes", s);
         }
@@ -1390,13 +1428,34 @@ bool Glm5Model::fast_window_layers(int64_t p0, int T, std::string& err) {
         const bool win_peer = F->all_vram_or_helper && F->helper.peer_ready() && !F->all_resident &&
                               n_parts_ == 1 && !batch_env && multi_env && !W.per_token && W.mplan_ptr != nullptr &&
                               T > 1 && T <= maya::kernels::glm_hip_mb::kMaxTok;
+#if defined(MAYA_USE_HIP)
+        const bool win_peer_route = win_peer && maya::kernels::glm_hip_mb::route_enabled() &&
+                                    F->peer_base_seq_d != nullptr && F->helper_ptr_d != nullptr &&
+                                    g.n_expert <= 512 && g.n_exp_used <= 8 && W.uid == nullptr;
+#else
+        const bool win_peer_route = false;
+#endif
         struct WinPeerGuard {
             FastState::Win& W;
             bool active;
-            ~WinPeerGuard() { if (active) W.peer_active = false; }
+            ~WinPeerGuard() {
+                if (active) {
+                    W.peer_active = false;
+                    W.peer_route_active = false;
+                }
+            }
         } wp_guard{W, win_peer};
         if (win_peer) {
             W.peer_active = true;
+#if defined(MAYA_USE_HIP)
+            if (win_peer_route) {
+                const uint32_t base_seq = F->peer_seq_h + 1u;
+                F->peer_seq_h += (uint32_t) (F->helper.peer_layer_count() * T);
+                W.peer_route_active = true;
+                maya::kernels::glm_hip_mb::launch_set_base(F->peer_base_seq_d, base_seq, s);
+                if (!F->helper.peer_launch(T, base_seq, err)) return false;
+            } else
+#endif
             if (!F->helper.peer_launch(T, (uint32_t) (F->expected + 1), err)) return false;
         }
         static const bool win_graph_env = [] {
@@ -1419,14 +1478,16 @@ bool Glm5Model::fast_window_layers(int64_t p0, int T, std::string& err) {
             e.clear();
             return true;
         };
+        int win_peer_idx = 0;
         for (int il = l0_; il < l1_; ++il) {
             const auto& Ly = F->L[(size_t) il];
+            if (Ly.moe) W.peer_idx = win_peer_idx++;
             if (wgraphs && Ly.recr) {
                 bool replayed = false;
                 const glmfast::LayerGraphs::Key key{F->cpu_plan, W.R[rc_in[(size_t) (il - l0_)]],
                                                     W.R[rc_mid[(size_t) (il - l0_)]], F->all_resident,
                                                     F->all_vram_or_helper, win_peer, T, false, -1, -1.0f, -1};
-                if (!F->win_graphs.enqueue(il, key, s, F->expected, Ly.moe ? (uint64_t) T : 0ull,
+                if (!F->win_graphs.enqueue(il, key, s, F->expected, (Ly.moe && !win_peer_route) ? (uint64_t) T : 0ull,
                                            [&]() { return pre(il, 0, T, 0, 0); }, replayed, err)) {
                     if (!wgraph_fallback(err)) return false;
                     if (!pre(il, 0, T, 0, 0)) return false;
@@ -1446,7 +1507,7 @@ bool Glm5Model::fast_window_layers(int64_t p0, int T, std::string& err) {
                 const glmfast::LayerGraphs::Key key{F->cpu_plan, W.R[rc_in[(size_t) k]],
                                                     W.R[rc_mid[(size_t) k]], F->all_resident,
                                                     F->all_vram_or_helper, win_peer, T, false, -1, -1.0f, -1};
-                if (!F->win_graphs.enqueue(il + 100, key, s, F->expected, Ly.moe ? (uint64_t) T : 0ull,
+                if (!F->win_graphs.enqueue(il + 100, key, s, F->expected, (Ly.moe && !win_peer_route) ? (uint64_t) T : 0ull,
                                            ffn_win, replayed, err)) {
                     if (!wgraph_fallback(err)) return false;
                     if (!ffn_win()) return false;

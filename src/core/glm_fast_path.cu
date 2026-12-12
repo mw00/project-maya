@@ -2704,6 +2704,12 @@ bool Glm5Model::fast_helper_setup(std::string& err) {
             }
             std::string perr;
             (void) F->helper.peer_open(dev_, pdescs, perr);
+            if (F->helper.peer_ready() && F->peer_base_seq_d == nullptr) {
+                if (cudaMalloc((void**) &F->peer_base_seq_d, sizeof(uint32_t)) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    F->peer_base_seq_d = nullptr;
+                }
+            }
         } else {
             (void) cudaGetLastError();
             if (F->helper_ptr_d) { cudaFree(F->helper_ptr_d); F->helper_ptr_d = nullptr; }
@@ -5484,6 +5490,9 @@ void Glm5Model::fast_destroy() {
     }
     if (F->helper_owned_d) cudaFree(F->helper_owned_d);
     if (F->helper_ptr_d) cudaFree(F->helper_ptr_d);
+#if defined(MAYA_USE_HIP)
+    if (F->peer_base_seq_d) cudaFree(F->peer_base_seq_d);
+#endif
     if (F->cpu_ans_h) cudaFreeHost(F->cpu_ans_h);
     if (F->cpu_seq_d) cudaFree(F->cpu_seq_d);
     if (F->dcnt_d) cudaFree(F->dcnt_d);
@@ -7808,9 +7817,48 @@ bool Glm5Model::fast_moe_experts(int il, const MoeIo& io, bool pred, int n_ah, c
     md.pf_n = F->pf_n_buf[il & 1];
     // the CPU lane splits this layer's RAM-tier experts when the CPU has a dot product for its types
     const bool lane = (F->cpu_plan != 0ull || F->helper.device() >= 0) && F->cpu_fmt[(size_t) il].n_ff > 0;
-    fast_moe_route(il, io, md, F->sh_hq, pred, n_ah, ah_bias, lane);
-    if (F->prof_on) F->mark("moe_route");
-    ++F->expected;
+#if defined(MAYA_USE_HIP)
+    if (F->win.peer_route_active && il != mtp_il_) {
+        maya::kernels::glm_hip_mb::PeerRouteArgs pa{};
+        pa.mb_lead = F->helper.peer_mb_lead();
+        pa.base_seq_d = F->peer_base_seq_d;
+        pa.layer = il;
+        pa.layer_idx = F->win.peer_idx;
+        pa.T = 1;
+        pa.n_expert = g.n_expert;
+        pa.k = g.n_exp_used;
+        pa.n_embd = g.n_embd;
+        pa.n_ff_sh = FFs;
+        pa.norm_w = g.norm_w != 0 ? 1 : 0;
+        pa.norm_hf = g.arch == GlmArch::GlmDsa ? 1 : 0;
+        pa.w_scale = g.w_scale;
+        pa.sh_limit = g.swiglu_shexp;
+        pa.logits = io.rlog;
+        pa.bias = Ly.router_bias;
+        pa.xq = (const uint8_t*) io.xq;
+        pa.xq_bytes = (g.n_embd / 32) * 36;
+        pa.tab = md.tab;
+        pa.helper_ptr = md.helper_ptr;
+        pa.plan_ptr = md.plan_ptr;
+        pa.plan_w = md.plan_w;
+        pa.plan_id = md.plan_id;
+        pa.cpu_seq[0] = md.cpu_seq;
+        pa.cpu_flag = md.cpu_flag;
+        pa.route_error = md.route_error;
+        pa.route_err_d = md.route_err_d;
+        pa.sh_gate = io.sh_g;
+        pa.sh_up = io.sh_u;
+        pa.sh_hq = (uint8_t*) F->sh_hq;
+        pa.sh_hq_bytes = (FFs / 32) * 36;
+        maya::kernels::glm_hip_mb::launch_peer_route(pa, s);
+        if (F->prof_on) F->mark("moe_route");
+    } else
+#endif
+    {
+        fast_moe_route(il, io, md, F->sh_hq, pred, n_ah, ah_bias, lane);
+        if (F->prof_on) F->mark("moe_route");
+        ++F->expected;
+    }
     // the side stream copies the next layer's predicted experts while this layer computes.  MAYA_GLM_PREFETCH_AT:
     // when that copy starts - "route" (the default: at once, beside this layer's own PCIe fetch and CPU lane),
     // "fetch" (after this layer's own fetch: the link is free) or "cpu" (after this layer's CPU-lane answer: RAM is
@@ -7993,6 +8041,13 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
     bool deferred = false;   // the previous layer's CPU answer is still out
     const bool peer_mb = F->all_vram_or_helper && F->helper.peer_ready() && !F->all_resident &&
                          n_parts_ == 1 && F->win.pipe_t < 0 && !F->spec_gate && !dumps && !defer;
+#if defined(MAYA_USE_HIP)
+    const bool peer_route_on = peer_mb && maya::kernels::glm_hip_mb::route_enabled() &&
+                               F->peer_base_seq_d != nullptr && F->helper_ptr_d != nullptr &&
+                               g.n_expert <= 512 && g.n_exp_used <= 8;
+#else
+    const bool peer_route_on = false;
+#endif
     const void* const saved_cpu_ans = F->md.cpu_ans;
     struct PeerGuard {
         FastState* F;
@@ -8003,6 +8058,7 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
                 F->md.peer_req = nullptr;
                 F->md.peer_xq = nullptr;
                 F->md.cpu_ans = saved_ans;
+                F->win.peer_route_active = false;
             }
         }
     } peer_guard{F, saved_cpu_ans, peer_mb};
@@ -8011,11 +8067,22 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
         F->md.peer_req = &mbl->req[0];
         F->md.peer_xq = F->xq;
         F->md.cpu_ans = &mbl->ans[0];
+#if defined(MAYA_USE_HIP)
+        if (peer_route_on) {
+            const uint32_t base_seq = F->peer_seq_h + 1u;
+            F->peer_seq_h += (uint32_t) F->helper.peer_layer_count();
+            F->win.peer_route_active = true;
+            maya::kernels::glm_hip_mb::launch_set_base(F->peer_base_seq_d, base_seq, s);
+            if (!F->helper.peer_launch(1, base_seq, err)) return false;
+        } else
+#endif
         if (!F->helper.peer_launch(1, (uint32_t) (F->expected + 1), err)) return false;
     }
     if (F->prof_on) F->mark("start");
+    int peer_idx = 0;
     for (int il = l0_; il < l1_; ++il) {
         const auto& Ly = F->L[(size_t) il];
+        if (Ly.moe) F->win.peer_idx = peer_idx++;
         // a pipelined window's token: is it past a wrong draft by now (its heavy kernels then do nothing).  The
         // window's first token never is (the first wrong draft is token 1 or later): its first layer here clears the
         // flag a cancelled token may have left, and its other layers go without the gate (a host-memory read each)
@@ -8177,7 +8244,7 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
             float *const rc0 = Rc, *const ro0 = Ro;
             const glmfast::LayerGraphs::Key key{F->cpu_plan, Rc,     Ro,     F->all_resident, F->all_vram_or_helper, peer_mb, F->win.pipe_t, ablating(),
                                                 key_pm,      key_mw, key_mf};
-            if (!F->kda_graphs.enqueue(il + 100, key, s, F->expected, Ly.moe ? 1 : 0, ffn_body, replayed, err)) {
+            if (!F->kda_graphs.enqueue(il + 100, key, s, F->expected, (Ly.moe && !peer_route_on) ? 1 : 0, ffn_body, replayed, err)) {
                 if (!graph_fallback(err)) return false;
                 Rc = rc0;   // (the capture ran the host's swaps; nothing ran on the device)
                 Ro = ro0;
@@ -8194,7 +8261,7 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
             float *const rc0 = Rc, *const ro0 = Ro;
             const glmfast::LayerGraphs::Key key{F->cpu_plan, Rc,     Ro,     F->all_resident, F->all_vram_or_helper, peer_mb, F->win.pipe_t, ablating(),
                                                 key_pm,      key_mw, key_mf};
-            if (!F->kda_graphs.enqueue(il, key, s, F->expected, Ly.moe ? 1 : 0, body, replayed, err)) {
+            if (!F->kda_graphs.enqueue(il, key, s, F->expected, (Ly.moe && !peer_route_on) ? 1 : 0, body, replayed, err)) {
                 if (!graph_fallback(err)) return false;
                 Rc = rc0;
                 Ro = ro0;

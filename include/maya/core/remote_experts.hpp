@@ -178,6 +178,7 @@ public:
     bool peer_launch(int T, uint32_t base_seq, std::string& err);
     void peer_abort();
     bool peer_ready() const { return peer_mb_host_ != nullptr && !peer_layers_.empty(); }
+    int peer_layer_count() const { return (int) peer_layers_.size(); }
     maya::kernels::glm_hip_mb::PeerMailbox* peer_mb_host() const { return peer_mb_host_; }
     maya::kernels::glm_hip_mb::PeerMailbox* peer_mb_lead() const { return peer_mb_lead_; }
     void fill_dev_ptrs(std::vector<unsigned long long>& out) const {
