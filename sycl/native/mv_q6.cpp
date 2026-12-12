@@ -63,6 +63,7 @@ struct Job {
 struct Batch {
     Job j[gf::kMaxMvJobs];
     int blk_end[gf::kMaxMvJobs];
+    const int* skip;
     int n;
 };
 
@@ -71,6 +72,7 @@ __dpct_inline__ float mv_out(float alpha, float s, float bias) {
 }
 
 void kernel(const Batch b) {
+    if (b.skip != nullptr && *b.skip) return;
     const auto it = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int bid = int(it.get_group(2));
     int ji = 0;
@@ -89,6 +91,33 @@ void kernel(const Batch b) {
     if (lane == 0) y[row] = mv_out(alpha, v, bias ? bias[row] : 0.0f);
 }
 
+template <int NT>
+void kernel_nt(const Batch b) {
+    const auto it = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    const int bid = int(it.get_group(2));
+    int ji = 0;
+    while (ji < b.n - 1 && bid >= b.blk_end[ji]) ++ji;
+    const int blk0 = ji ? b.blk_end[ji - 1] : 0;
+    const int row = (bid - blk0) * kWarps + int(it.get_local_id(2) >> 5), lane = int(it.get_local_id(2)) & 31;
+    const uint8_t* w = b.j[ji].w;
+    const uint8_t* xq = b.j[ji].xq;
+    float* y = b.j[ji].y;
+    const float* bias = b.j[ji].bias;
+    const float alpha = b.j[ji].alpha;
+    const int n_out = b.j[ji].n_out, n_in = b.j[ji].n_in;
+    if (row >= n_out) return;
+    const uint8_t* rowp = w + (size_t)row * ((size_t)(n_in >> 8) * q6::kBlock);
+    float v[NT];
+    q6::lane_sum_nt<NT>(rowp, xq, n_in, lane, v);
+#pragma unroll
+    for (int t = 0; t < NT; ++t) v[t] = q6::warp_sum(v[t]);
+    if (lane == 0) {
+        const float bv = bias ? bias[row] : 0.0f;
+#pragma unroll
+        for (int t = 0; t < NT; ++t) y[(size_t)t * n_out + row] = mv_out(alpha, v[t], bv);
+    }
+}
+
 bool launch(const Batch& b, int blocks, sycl::queue& q) {
     try {
         q.parallel_for(sycl::nd_range<3>(sycl::range(1, 1, size_t(blocks)) * sycl::range(1, 1, kWarps * 32),
@@ -101,10 +130,43 @@ bool launch(const Batch& b, int blocks, sycl::queue& q) {
     return true;
 }
 
+template <int NT>
+bool launch_nt_one(const Batch& b, int blocks, sycl::queue& q) {
+    try {
+        q.parallel_for(sycl::nd_range<3>(sycl::range(1, 1, size_t(blocks)) * sycl::range(1, 1, kWarps * 32),
+                                         sycl::range(1, 1, kWarps * 32)),
+                       [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] { kernel_nt<NT>(b); });
+    } catch (const sycl::exception& x) {
+        std::fprintf(stderr, "glm fast: the port's %d-row Q6_K kernel is not launched (%s); the twin's kernel is\n", NT, x.what());
+        return false;
+    }
+    return true;
+}
+
+bool launch_nt(const Batch& b, int nt, int blocks, sycl::queue& q) {
+    switch (nt) {
+        case 2: return launch_nt_one<2>(b, blocks, q);
+        case 3: return launch_nt_one<3>(b, blocks, q);
+        case 4: return launch_nt_one<4>(b, blocks, q);
+        case 5: return launch_nt_one<5>(b, blocks, q);
+        case 6: return launch_nt_one<6>(b, blocks, q);
+        case 7: return launch_nt_one<7>(b, blocks, q);
+        case 8: return launch_nt_one<8>(b, blocks, q);
+        default: return false;
+    }
+}
+
+static int mv_q6_asked() {
+    static const int asked = [] {
+        const char* e = getenv("MAYA_SYCL_MV_Q6");
+        return e == nullptr ? 1 : atoi(e);
+    }();
+    return asked;
+}
+
 template <int Take>
 static bool take(const gf::MvJob* jobs, int n, bool* done, const int* skip, const void* stream) {
     if (n <= 0 || n > gf::kMaxMvJobs) return false;
-    const int skip_now = skip ? *skip : 0;   // read once, before any launch
     Batch b = {};
     int taken[gf::kMaxMvJobs], m = 0, blocks = 0;
     for (int i = 0; i < n; ++i) {
@@ -118,14 +180,44 @@ static bool take(const gf::MvJob* jobs, int n, bool* done, const int* skip, cons
         ++m;
     }
     if (m == 0) return false;
+    b.skip = skip;
     b.n = m;
     sycl::queue& q = *gp::q_of(stream);
-    if (!skip_now && !launch(b, blocks, q)) return false;
+    if (!launch(b, blocks, q)) return false;
     for (int i = 0; i < m; ++i) done[taken[i]] = true;
     static bool said = false;
     if (Take && !said) {
         said = true;
         std::fprintf(stderr, "glm fast: the one-column Q6_K mat-vecs run the port's coalesced kernel (native/mv_q6.cpp)\n");
+    }
+    return true;
+}
+
+template <int Take>
+static bool take_nt(const gf::MvJob* jobs, int n, int nt, bool* done, const void* stream) {
+    if (n <= 0 || n > gf::kMaxMvJobs || nt < 2 || nt > 8) return false;
+    Batch b = {};
+    int taken[gf::kMaxMvJobs], m = 0, blocks = 0;
+    for (int i = 0; i < n; ++i) {
+        const gf::MvJob& J = jobs[i];
+        if (done[i] || J.type != 14 || J.ncol != 1 || J.xq == nullptr || J.n_in <= 0 || (J.n_in & 255) != 0 || J.n_out <= 0)
+            continue;
+        b.j[m] = Job{(const uint8_t*)J.w, (const uint8_t*)J.xq, J.y, J.bias, J.alpha, J.n_in, J.n_out};
+        blocks += (J.n_out + kWarps - 1) / kWarps;
+        b.blk_end[m] = blocks;
+        taken[m] = i;
+        ++m;
+    }
+    if (m == 0) return false;
+    b.skip = nullptr;
+    b.n = m;
+    sycl::queue& q = *gp::q_of(stream);
+    if (!launch_nt(b, nt, blocks, q)) return false;
+    for (int i = 0; i < m; ++i) done[taken[i]] = true;
+    static bool said = false;
+    if (Take && !said) {
+        said = true;
+        std::fprintf(stderr, "glm fast: the multi-row Q6_K mat-vecs run the port's coalesced kernel (native/mv_q6.cpp)\n");
     }
     return true;
 }
@@ -136,10 +228,12 @@ bool mv_q6_forced(const kernels::glmf::MvJob* jobs, int n, bool* done, const int
     return maya_sycl_mv::take<0>(jobs, n, done, skip, stream);
 }
 bool mv_q6(const kernels::glmf::MvJob* jobs, int n, bool* done, const int* skip, const void* stream) {
-    static const int asked = [] {
-        const char* e = getenv("MAYA_SYCL_MV_Q6");
-        return e == nullptr ? 1 : atoi(e);
-    }();
-    return asked ? maya_sycl_mv::take<1>(jobs, n, done, skip, stream) : false;
+    return maya_sycl_mv::mv_q6_asked() ? maya_sycl_mv::take<1>(jobs, n, done, skip, stream) : false;
+}
+bool mv_q6_nt_forced(const kernels::glmf::MvJob* jobs, int n, int nt, bool* done, const void* stream) {
+    return maya_sycl_mv::take_nt<0>(jobs, n, nt, done, stream);
+}
+bool mv_q6_nt(const kernels::glmf::MvJob* jobs, int n, int nt, bool* done, const void* stream) {
+    return maya_sycl_mv::mv_q6_asked() ? maya_sycl_mv::take_nt<1>(jobs, n, nt, done, stream) : false;
 }
 }

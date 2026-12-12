@@ -88,4 +88,67 @@ __dpct_inline__ float lane_sum(const uint8_t* rowp, const uint8_t* xq, int n_in,
     if (st < steps) acc = fadd_rn(acc, term<false>(rowp + kBlock * st, xq, st, lane, L));
     return acc;
 }
+
+template <bool Odd, int NT>
+__dpct_inline__ void term_nt(const uint8_t* blk, const uint8_t* xq, size_t xq_stride, int st, int lane, const Lane L,
+                             float (&acc)[NT]) {
+    uint32_t vl, vh;
+    if (!Odd) {
+        vl = *(const uint32_t*)(blk + L.vl);
+        vh = *(const uint32_t*)(blk + L.vh);
+    } else {
+        const auto sg = sycl::ext::oneapi::this_work_item::get_sub_group();
+        const uint32_t A = *(const uint32_t*)(blk + 4 * lane + 2);
+        uint32_t B = sycl::shift_group_right(sg, A, 1);
+        if (lane == 0) B = *(const uint32_t*)(blk - 2);
+        vl = (B >> 16) | (A << 16);
+        const uint32_t C = *(const uint32_t*)(blk + L.vh - 2);
+        uint32_t D = sycl::shift_group_left(sg, C, 1);
+        if ((lane & 7) == 7) D = *(const uint32_t*)(blk + L.vh + 2);
+        vh = (C >> 16) | (D << 16);
+    }
+    vh >>= L.sh;
+    const int8_t* scales = (const int8_t*)(blk + L.sc);
+    const int sc0 = int(scales[0]);
+    const int sc1 = int(scales[4]);
+    const float d = h2f(*(const uint16_t*)(blk + 208));
+    const int vil0 = vl & 0x0f0f0f0f;
+    const int vih0 = (vh << 4) & 0x30303030;
+    const int vi0 = ((vil0 | vih0) + 0x60606060) ^ 0x80808080;
+    const int vil1 = (vl >> 4) & 0x0f0f0f0f;
+    const int vih1 = ((vh >> 4) << 4) & 0x30303030;
+    const int vi1 = ((vil1 | vih1) + 0x60606060) ^ 0x80808080;
+    const size_t off0 = size_t(288) * st + size_t(36) * L.blk;
+    const size_t off1 = off0 + 72;
+    const int q_off = 4 + 4 * (lane & 7);
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        const uint8_t* xqt = xq + size_t(t) * xq_stride;
+        const uint8_t* xb0 = xqt + off0;
+        const uint8_t* xb1 = xqt + off1;
+        const int u0 = *(const int*)(xb0 + q_off);
+        const float d8_0 = h2f(*(const uint16_t*)xb0);
+        const int u1 = *(const int*)(xb1 + q_off);
+        const float d8_1 = h2f(*(const uint16_t*)xb1);
+        float sumf = sycl::fma(d8_0, float(dpct::dp4a(vi0, u0, 0) * sc0), 0.0f);
+        sumf = sycl::fma(d8_1, float(dpct::dp4a(vi1, u1, 0) * sc1), sumf);
+        acc[t] = fadd_rn(acc[t], fmul_rn(d, sumf));
+    }
+}
+
+template <int NT>
+__dpct_inline__ void lane_sum_nt(const uint8_t* rowp, const uint8_t* xq, int n_in, int lane, float (&acc)[NT]) {
+    const Lane L = lane_of(lane);
+    const int steps = n_in >> 8;
+    const size_t xq_stride = size_t(steps) * 288;
+#pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+    int st = 0;
+    for (; st + 1 < steps; st += 2) {
+        const uint8_t* blk = rowp + kBlock * st;
+        term_nt<false, NT>(blk, xq, xq_stride, st, lane, L, acc);
+        term_nt<true, NT>(blk + kBlock, xq, xq_stride, st + 1, lane, L, acc);
+    }
+    if (st < steps) term_nt<false, NT>(rowp + kBlock * st, xq, xq_stride, st, lane, L, acc);
+}
 }  // namespace maya::gpuport::q6

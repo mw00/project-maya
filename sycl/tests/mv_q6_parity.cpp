@@ -51,8 +51,9 @@ struct Input {
     std::vector<float> bias;
     std::vector<uint32_t> y_ref, y_new;
     gf::MvJob job{};
+    int nt = 1;
 
-    Input(const Case& c, uint32_t& seed) {
+    Input(const Case& c, uint32_t& seed, int nt_ = 1) : nt(nt_) {
         const auto next = [&] {
             seed ^= seed << 13;
             seed ^= seed >> 17;
@@ -61,8 +62,8 @@ struct Input {
         };
         const size_t nb = size_t(c.n_in) / 256;
         w.resize(nb * size_t(c.n_out) * sizeof(block_q6_K));
-        xq.resize(nb * 8 * sizeof(block_q8_1));
-        for (size_t b = 0; b < nb * 8; ++b) {
+        xq.resize(size_t(nt) * nb * 8 * sizeof(block_q8_1));
+        for (size_t b = 0; b < size_t(nt) * nb * 8; ++b) {
             block_q8_1* x = (block_q8_1*)(xq.data() + b * sizeof(block_q8_1));
             x->ds[0] = sycl::bit_cast<ggml_half>(uint16_t(0x3c00 + (next() & 0x7f)));   // 1 to 2
             x->ds[1] = sycl::bit_cast<ggml_half>(uint16_t(0x3800 + (next() & 0xff)));
@@ -95,13 +96,15 @@ struct OnDevice {
     uint8_t *w = nullptr, *xq = nullptr;
     float* bias = nullptr;
     uint32_t* y[2] = {nullptr, nullptr};
+    size_t ny = 0;
 };
 
 OnDevice put(sycl::queue& q, const Input& in) {
     OnDevice d;
+    d.ny = size_t(in.nt) * size_t(in.job.n_out);
     d.w = (uint8_t*)sycl::malloc_device(in.w.size(), q);
     d.xq = (uint8_t*)sycl::malloc_device(in.xq.size(), q);
-    for (int k = 0; k < 2; ++k) d.y[k] = (uint32_t*)sycl::malloc_device(size_t(in.job.n_out) * 4, q);
+    for (int k = 0; k < 2; ++k) d.y[k] = (uint32_t*)sycl::malloc_device(d.ny * 4, q);
     if (in.job.bias) d.bias = (float*)sycl::malloc_device(in.bias.size() * 4, q);
     if (!d.w || !d.xq || !d.y[0] || !d.y[1] || (in.job.bias && !d.bias)) {
         sycl::free(d.w, q);
@@ -134,12 +137,12 @@ int fail(const char* what, const Case& c, const char* how) {
 
 // The batch's jobs on the device: the twin's mv into y[0] with the door closed, the port's kernel into y[1], compared
 // bit for bit.  Answer false when something failed.
-bool check(sycl::queue& q, const Case* cases, int n, uint32_t seed) {
+bool check(sycl::queue& q, const Case* cases, int n, uint32_t seed, int nt = 1) {
     bool ok = true;
     std::vector<Input> ins;
     std::vector<gf::MvJob> jobs(n);
     for (int i = 0; i < n; ++i) {
-        ins.emplace_back(cases[i], seed);
+        ins.emplace_back(cases[i], seed, nt);
         jobs[i] = ins.back().job;
     }
     const int count = n;
@@ -152,28 +155,33 @@ bool check(sycl::queue& q, const Case* cases, int n, uint32_t seed) {
         return false;
     }
     for (int i = 0; i < count; ++i) {
+        jobs[i].w = dev[i].w;
+        jobs[i].xq = dev[i].xq;
+        jobs[i].bias = dev[i].bias;
         jobs[i].y = (float*)dev[i].y[0];
-        q.fill(dev[i].y[1], kSentinel, size_t(ins[i].job.n_out));
+        q.fill(dev[i].y[1], kSentinel, dev[i].ny);
     }
-    gf::mv(jobs.data(), count, &q);
+    if (nt == 1) gf::mv(jobs.data(), count, &q);
+    else gf::mv_nt(jobs.data(), count, nt, &q);
     q.wait_and_throw();
     bool done[gf::kMaxMvJobs] = {};
     for (int i = 0; i < count; ++i) jobs[i].y = (float*)dev[i].y[1];
-    const bool took = maya::gpuport::mv_q6_forced(jobs.data(), count, done, nullptr, &q);
+    const bool took = nt == 1 ? maya::gpuport::mv_q6_forced(jobs.data(), count, done, nullptr, &q)
+                              : maya::gpuport::mv_q6_nt_forced(jobs.data(), count, nt, done, &q);
     q.wait_and_throw();
     if (!took) {
-        std::printf("mv_q6_parity: the port's kernel was not launched for a batch it is written for\n");
+        std::printf("mv_q6_parity: the port's kernel (nt=%d) was not launched for a batch it is written for\n", nt);
         ++failures;
         ok = false;
     }
     for (int i = 0; i < count; ++i)
         if (!done[i]) {
-            std::printf("mv_q6_parity: job %d (%d x %d) is not marked done\n", i, cases[i].n_in, cases[i].n_out);
+            std::printf("mv_q6_parity: job %d (nt=%d, %d x %d) is not marked done\n", i, nt, cases[i].n_in, cases[i].n_out);
             ++failures;
             ok = false;
         }
     for (int i = 0; i < count; ++i) {
-        const size_t ny = size_t(ins[i].job.n_out);
+        const size_t ny = dev[i].ny;
         std::vector<uint32_t> ref(ny), got(ny);
         q.memcpy(ref.data(), dev[i].y[0], ny * 4);
         q.memcpy(got.data(), dev[i].y[1], ny * 4);
@@ -188,8 +196,8 @@ bool check(sycl::queue& q, const Case* cases, int n, uint32_t seed) {
             fail("the output buffer did not move", cases[i], "(still the sentinel)");
         if (differ) {
             fail("differs from the twin's kernel", cases[i], "");
-            std::printf("   %zu of %zu outputs differ; the first: row %zu, the twin's %.9g, the port's %.9g\n", differ, ny,
-                        size_t(std::mismatch(ref.begin(), ref.end(), got.begin()).first - ref.begin()),
+            std::printf("   nt=%d: %zu of %zu outputs differ; the first: idx %zu, the twin's %.9g, the port's %.9g\n", nt,
+                        differ, ny, size_t(std::mismatch(ref.begin(), ref.end(), got.begin()).first - ref.begin()),
                         ((const float*)ref.data())[std::mismatch(ref.begin(), ref.end(), got.begin()).first - ref.begin()],
                         ((const float*)got.data())[std::mismatch(ref.begin(), ref.end(), got.begin()).first - ref.begin()]);
         }
@@ -212,7 +220,13 @@ bool doors(sycl::queue& q) {
         return false;
     }
     gf::MvJob jobs[2] = {g.job, o.job};
+    jobs[0].w = dg.w;
+    jobs[0].xq = dg.xq;
+    jobs[0].bias = dg.bias;
     jobs[0].y = (float*)dg.y[1];
+    jobs[1].w = d_o.w;
+    jobs[1].xq = d_o.xq;
+    jobs[1].bias = d_o.bias;
     jobs[1].y = (float*)d_o.y[1];
     q.fill(dg.y[1], kSentinel, size_t(good.n_out));
     q.fill(d_o.y[1], kSentinel, size_t(odd.n_out));
@@ -238,7 +252,7 @@ bool doors(sycl::queue& q) {
     std::fill(done, done + 2, false);
     q.fill(dg.y[1], kSentinel, size_t(good.n_out));
     q.wait_and_throw();
-    gf::MvJob q8 = g.job;   // the same bytes read as Q8_0: the door's word on a type it does not take
+    gf::MvJob q8 = jobs[0];   // the same bytes read as Q8_0: the door's word on a type it does not take
     q8.type = 8;
     took = maya::gpuport::mv_q6_forced(&q8, 1, done, nullptr, &q);
     q.wait_and_throw();
@@ -265,15 +279,43 @@ bool doors(sycl::queue& q) {
         ++failures;
         ok = false;
     }
-    const int one = 1;
-    took = maya::gpuport::mv_q6_forced(jobs, 1, done, &one, &q);
+    int* skip_d = sycl::malloc_device<int>(1, q);
+    const int one = 1, zero = 0;
+    q.memcpy(skip_d, &one, sizeof(int));
+    q.fill(dg.y[1], kSentinel, size_t(good.n_out));
+    q.wait_and_throw();
+    done[0] = false;
+    took = maya::gpuport::mv_q6_forced(jobs, 1, done, skip_d, &q);
     q.wait_and_throw();
     q.memcpy(got.data(), dg.y[1], got.size() * 4);
     q.wait_and_throw();
     if (!took || !done[0] || !std::all_of(got.begin(), got.end(), [](uint32_t v) { return v == kSentinel; })) {
-        std::printf("mv_q6_parity: with a skip flag of 1 the door answered %d, done = %d, and the buffer %s\n", int(took),
+        std::printf("mv_q6_parity: with a device skip flag of 1 the door answered %d, done = %d, and the buffer %s\n", int(took),
                     int(done[0]), std::all_of(got.begin(), got.end(), [](uint32_t v) { return v == kSentinel; }) ? "kept the sentinel"
                                                                                                       : "moved");
+        ++failures;
+        ok = false;
+    }
+    q.memcpy(skip_d, &zero, sizeof(int));
+    q.fill(dg.y[1], kSentinel, size_t(good.n_out));
+    q.wait_and_throw();
+    done[0] = false;
+    took = maya::gpuport::mv_q6_forced(jobs, 1, done, skip_d, &q);
+    q.wait_and_throw();
+    q.memcpy(got.data(), dg.y[1], got.size() * 4);
+    q.wait_and_throw();
+    if (!took || !done[0] || std::all_of(got.begin(), got.end(), [](uint32_t v) { return v == kSentinel; })) {
+        std::printf("mv_q6_parity: with a device skip flag of 0 the door answered %d, done = %d, and the buffer %s\n", int(took),
+                    int(done[0]), std::all_of(got.begin(), got.end(), [](uint32_t v) { return v == kSentinel; }) ? "kept the sentinel"
+                                                                                                      : "moved");
+        ++failures;
+        ok = false;
+    }
+    sycl::free(skip_d, q);
+    done[0] = false;
+    if (maya::gpuport::mv_q6_nt_forced(jobs, 1, 1, done, &q) || maya::gpuport::mv_q6_nt_forced(jobs, 1, 9, done, &q) ||
+        maya::gpuport::mv_q6_nt(jobs, 1, 2, done, &q) || done[0]) {
+        std::printf("mv_q6_parity: mv_q6_nt door accepted an invalid nt or MAYA_SYCL_MV_Q6=0\n");
         ++failures;
         ok = false;
     }
@@ -331,7 +373,7 @@ std::pair<double, double> rate_of(sycl::queue& q, const std::function<void()>& t
     return {a[a.size() / 2], b[b.size() / 2]};
 }
 
-void rate(sycl::queue& q, const char* what, int rows, int cols, int jobs_n) {
+void rate(sycl::queue& q, const char* what, int rows, int cols, int jobs_n, int nt = 1) {
     const Case c{cols, rows, false, 1.0f};
     uint32_t seed = 4242;
     const size_t n = size_t(jobs_n);
@@ -339,7 +381,7 @@ void rate(sycl::queue& q, const char* what, int rows, int cols, int jobs_n) {
     std::vector<gf::MvJob> jobs(n, gf::MvJob{});
     std::vector<OnDevice> dev(n);
     for (int j = 0; j < jobs_n; ++j) {
-        ins.emplace_back(c, seed);
+        ins.emplace_back(c, seed, nt);
         jobs[j] = ins.back().job;
         dev[j] = put(q, ins.back());
     }
@@ -347,14 +389,23 @@ void rate(sycl::queue& q, const char* what, int rows, int cols, int jobs_n) {
     if (!dev[0].w) {
         std::printf("mv_q6_parity: no room on the device for %s (%.0f MB): no rate\n", what, mb);
     } else {
-        for (int j = 0; j < jobs_n; ++j) jobs[j].y = (float*)dev[j].y[0];
+        for (int j = 0; j < jobs_n; ++j) {
+            jobs[j].w = dev[j].w;
+            jobs[j].xq = dev[j].xq;
+            jobs[j].bias = dev[j].bias;
+            jobs[j].y = (float*)dev[j].y[0];
+        }
         const auto [twin, port] = rate_of(
-            q, [&] { gf::mv(jobs.data(), jobs_n, &q); }, [&] {
+            q, [&] {
+                if (nt == 1) gf::mv(jobs.data(), jobs_n, &q);
+                else gf::mv_nt(jobs.data(), jobs_n, nt, &q);
+            }, [&] {
                 bool done[gf::kMaxMvJobs] = {};   // the door marks what it takes: a fresh array a call, or none is launched
-                maya::gpuport::mv_q6_forced(jobs.data(), jobs_n, done, nullptr, &q);
+                if (nt == 1) maya::gpuport::mv_q6_forced(jobs.data(), jobs_n, done, nullptr, &q);
+                else maya::gpuport::mv_q6_nt_forced(jobs.data(), jobs_n, nt, done, &q);
             });
-        std::printf("   %-34s the twin %8.1f us (%5.0f GB/s)   the port %8.1f us (%5.0f GB/s)   %.2fx\n", what, twin, mb / 1e3 / (twin * 1e-6),
-                    port, mb / 1e3 / (port * 1e-6), twin / port);
+        std::printf("   %-34s nt=%d  the twin %8.1f us (%5.0f GB/s)   the port %8.1f us (%5.0f GB/s)   %.2fx\n", what, nt, twin,
+                    mb / 1e3 / (twin * 1e-6), port, mb / 1e3 / (port * 1e-6), twin / port);
     }
     for (int j = 0; j < jobs_n; ++j) take(q, dev[j]);
 }
@@ -387,12 +438,24 @@ int main() {
             const Case three[3] = {{2048, n_out, false, 1.0f}, {6144, n_out + 3, true, 0.7f}, {8192, 2 * n_out, true, 1.0f}};
             check(q, three, 3, seed);
         }
+        for (int nt : {2, 3, 4, 5, 6, 7, 8}) {
+            for (int n_in : {256, 768, 1536, 4096, 8192})
+                for (int n_out : {1, 7, 8, 9, 100, 1024})
+                    for (int variant = 0; variant < 2; ++variant) {
+                        const Case c{n_in, n_out, variant == 1, variant == 1 ? 0.7f : 1.0f};
+                        check(q, &c, 1, seed, nt);
+                    }
+            const Case three[3] = {{2048, 9, false, 1.0f}, {4096, 103, true, 0.7f}, {8192, 512, true, 1.0f}};
+            check(q, three, 3, seed, nt);
+        }
         std::fflush(stdout);
         doors(q);
         std::fflush(stdout);
         if (!failures) {
-            rate(q, "the projections: 3 jobs, 8192 rows x 4096", 8192, 4096, 3);
-            rate(q, "the head: 154880 rows x 4096", 154880, 4096, 1);
+            for (int nt : {1, 2, 4}) {
+                rate(q, "the projections: 3 jobs, 8192 rows x 4096", 8192, 4096, 3, nt);
+                rate(q, "the head: 154880 rows x 4096", 154880, 4096, 1, nt);
+            }
         }
         rc = failures ? 1 : 0;
         std::printf("%s (%d failures)\n", rc ? "mv_q6_parity: FAILED" : "mv_q6_parity: passed", failures);

@@ -8959,6 +8959,7 @@ namespace {
 template <int NT>
 void mv_nt_launch(const MvJob *jobs, int n, bool typed, bool *done,
                   dpct::queue_ptr s) {
+    maya::gpuport::mv_q6_nt(jobs, n, NT, done, s);   // the port's kernel for the multi-row Q6_K jobs takes them
     constexpr int kTyped[] = {14, 8, 12, 13};
     if (typed) {
         for (const int T : kTyped) {

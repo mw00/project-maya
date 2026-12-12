@@ -3356,5 +3356,39 @@ class HostMemoryFreedByRuntime(unittest.TestCase):
         self.assertEqual(twice, fixed)
 
 
+class MultiRowQ6Door(unittest.TestCase):
+    MV_NT = ("template <int NT>\n"
+             "void mv_nt_launch(const MvJob *jobs, int n, bool typed, bool *done,\n"
+             "                  dpct::queue_ptr s) {\n"
+             "    constexpr int kTyped[] = {14, 8, 12, 13};\n"
+             "    if (typed) {}\n"
+             "}\n")
+
+    def test_mv_nt_launch_asks_mv_q6_nt_and_is_idempotent(self):
+        rules = []
+        glm_fast = runpy.run_path(str(TOOLS / "fixups.d/src/kernels/cuda/glm_fast.dp.py"))
+        glm_fast["apply"](rules.append, helpers["sub"], helpers["replaced"], helpers["calls"])
+        mv_nt_rule = [r for r in rules if r.__code__.co_freevars and any(
+            isinstance(c.cell_contents, str) and "mv_q6_nt" in c.cell_contents for c in (r.__closure__ or ()))][0]
+        fixed = mv_nt_rule(self.MV_NT)
+        self.assertEqual(mv_nt_rule(fixed), fixed)
+        self.assertIn("maya::gpuport::mv_q6_nt(jobs, n, NT, done, s);", fixed)
+        with self.assertRaises(SystemExit) as stopped:
+            mv_nt_rule(self.MV_NT.replace("kTyped[] = {14, 8, 12, 13}", "kTyped[] = {14}"))
+        self.assertIn("the rule is stale", str(stopped.exception))
+
+    def test_bring_headers_includes_sycl_mv_q6_for_mv_q6_nt_alone(self):
+        src = "#include <dpct/dpct.hpp>\nvoid f() { maya::gpuport::mv_q6_nt(j, n, 2, d, s); }\n"
+        with scratch_sycl(src) as root:
+            first = run_fixups(root, "src/x.cpp")
+            fixed = (root / "src/x.cpp").read_text()
+            again = run_fixups(root, "src/x.cpp")
+            twice = (root / "src/x.cpp").read_text()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertIn('#include "maya/sycl_mv_q6.hpp"\n', fixed)
+        self.assertEqual(twice, fixed)
+
+
 if __name__ == "__main__":
     unittest.main()

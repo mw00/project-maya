@@ -97,6 +97,16 @@ def apply(edit, sub, replaced, calls):
         "    ext_mv(jobs, n, done, s);   // glm-dsa B10.6/B10.7: the jobs glmd_mv_ext.cuh serves\n",
         "    ext_mv(jobs, n, done, s);   // glm-dsa B10.6/B10.7: the jobs glmd_mv_ext.cuh serves\n"
         "    maya::gpuport::mv_q6(jobs, n, done, g_skip, s);   // the port's kernel for the one-column Q6_K jobs takes them\n"))
+    # The same kernel extended to NT = 2..8 activations (native/mv_q6.cpp): reads and unpacks each Q6_K block once
+    # across all NT rows before mv_nt_launch falls back to the twin's uncoalesced mv_kernel_t_nt<14, NT>.
+    edit(replaced(
+        "void mv_nt_launch(const MvJob *jobs, int n, bool typed, bool *done,\n"
+        "                  dpct::queue_ptr s) {\n"
+        "    constexpr int kTyped[] = {14, 8, 12, 13};\n",
+        "void mv_nt_launch(const MvJob *jobs, int n, bool typed, bool *done,\n"
+        "                  dpct::queue_ptr s) {\n"
+        "    maya::gpuport::mv_q6_nt(jobs, n, NT, done, s);   // the port's kernel for the multi-row Q6_K jobs takes them\n"
+        "    constexpr int kTyped[] = {14, 8, 12, 13};\n"))
     # The port's kernels for the experts a token reads from its own card (native/moe_experts.cpp) are asked for first
     # at the two launchers' doors: a call one takes is launched there and the launcher is done.
     edit(replaced(

@@ -52,9 +52,11 @@ the people who run the engine on this port: what runs, how it is built and start
   - `sycl_kda_chunk.hpp` - the chunked recurrence of the linear-attention layers (`native/kda_chunk.cpp`):
     `kda_rec_chunked()`, the door the twin's `kda_rec_split` asks (`MAYA_SYCL_KDA_CHUNK=1`), and
     `kda_rec_chunked_forced()`, the same naming the chunk size (8 or 16) for the test.
-  - `sycl_mv_q6.hpp` - the one-column Q6_K mat-vec of the fast decode path (the type of Maya-M's dense weights), its
-    row read in coalesced loads (`native/mv_q6.cpp`): `mv_q6()`, the door the twin's `mv` asks before its own
-    kernel (`MAYA_SYCL_MV_Q6=0` keeps the twin's), and `mv_q6_forced()`, the same without the setting, for the test.
+  - `sycl_mv_q6.hpp` - the Q6_K mat-vec of the fast decode path (the type of Maya-M's dense weights), its row read in
+    coalesced loads (`native/mv_q6.cpp`): `mv_q6()` for one column (checking `skip` on-device) and `mv_q6_nt()` for
+    multi-row batches (`nt = 2..8`, reading and unpacking each 210-byte block once across all `nt` activations), the
+    doors the twin's `mv` and `mv_nt_launch` ask before their own kernels (`MAYA_SYCL_MV_Q6=0` keeps the twin's), and
+    `mv_q6_forced()` / `mv_q6_nt_forced()`, the same without the setting, for the test.
   - `sycl_moe.hpp` - the experts a decode token reads from its own card, the twin's `moe_gate_up` and `moe_down` (IQ2_S
     gate and up rows, IQ3_XXS and IQ3_S down rows) with the signs read from tables (`native/moe_experts.cpp`):
     `moe_gate_up()` and `moe_down()`, the doors the twin's two launchers ask before their own kernels
@@ -752,7 +754,16 @@ the tables are plain `const` arrays that device code can index.
   one job and three in a batch, and to the door's word. In the engine on two B60s with an MI50 beside each (Maya-M,
   `--parallel 2`, the layers split at 24): the dense mat-vecs' kernel time a token 26.2 against 19.0 ms by the engine's
   own profile, and a decode of 420 tokens 25.2 against 28.2 tokens/s, three interleaved runs each (39.6 against 35.4 ms
-  a token).
+  a token). Extended to multi-row decode (`mv_q6_nt<2..8>`, 2026-12-12) in the same file and header, hooked into
+  `mv_nt_launch<NT>` (`fixups.d/src/kernels/cuda/glm_fast.dp.py`) and gated by the same `MAYA_SYCL_MV_Q6` switch: each
+  210-byte Q6_K block is loaded and unpacked once across all `nt` activations in the twin's exact rounding order, and
+  `mv_q6`'s `skip` flag is read on-device inside `kernel()` (fixing the host dereference of device `F->spec_skip_d`
+  that crashed `MAYA_GLM_SPEC_CANCEL=1` with `SIGSEGV`). On both B60s `mv_q6_parity` holds `nt = 1..8` and device
+  `skip` to the twin bit for bit (0 failures): at `nt = 2`, 3x 8192x4096 in 250 against 427 us (331 GB/s, 1.71x) and
+  the head in 1502 against 2610 us (346 GB/s, 1.74x); at `nt = 4`, 1.53 to 1.57x. On two B60s with two MI50 helpers
+  (`MAYA_GLM_EVEN_GROUPS=2`), 4-request parallel decode rises from 48.0 to 58.45 tokens/s (+21.8%, all 5 streams
+  token-identical) on synthetic `MAYA_GLM_MULTI_BENCH=4,512,256,32`, from 37.35 to 41.92 (+12.2%) at 2K x 4, and from
+  35.23 to 44.10 (+25.2%) at 8K x 4.
 - The decode token's own experts: `moe_gate_up` and `moe_down` for the experts that sit in the card's own pool
   (2026-12-07): `native/moe_experts.cpp`, behind doors the twin's two launchers ask before their own kernels
   (`MAYA_SYCL_MOE=0` keeps them; on by default, since they give the same bits). Maya-M's routed experts are IQ2_S in the
