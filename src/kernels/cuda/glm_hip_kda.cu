@@ -1,4 +1,4 @@
-// src/kernels/cuda/glm_hip_kda.cu - HIP-only vectorized KDA prep (uint2 BF16 loads, 0-ULP exact) & zero-spill KDA window.
+// src/kernels/cuda/glm_hip_kda.cu - HIP-only zero-spill, 0-ULP bit-exact multi-token KDA window (NT = 2..4).
 #if defined(MAYA_USE_HIP)
 
 #include "maya/kernels/glm_hip_kda.hpp"
@@ -30,28 +30,14 @@ __device__ __forceinline__ float warp_max(float v) {
 __device__ __forceinline__ float block_sum_128(float v, float* sred) {
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     v = warp_sum(v);
+    __syncthreads();
     if (lane == 0) sred[warp] = v;
     __syncthreads();
-    v = warp == 0 ? (lane < 4 ? sred[lane] : 0.0f) : 0.0f;
-    if (warp == 0) v = warp_sum(v);
-    if (threadIdx.x == 0) sred[0] = v;
-    __syncthreads();
-    return sred[0];
-}
-
-__device__ __forceinline__ float block_sum_256(float v, float* sred) {
-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    v = warp_sum(v);
-    if (lane == 0) sred[warp] = v;
-    __syncthreads();
-    v = warp == 0 ? (lane < 8 ? sred[lane] : 0.0f) : 0.0f;
-    if (warp == 0) v = warp_sum(v);
-    if (threadIdx.x == 0) sred[0] = v;
-    __syncthreads();
-    return sred[0];
+    return ((sred[0] + sred[1]) + sred[2]) + sred[3];
 }
 
 __device__ __forceinline__ float dsigmoid(float x) { return 1.0f / (1.0f + __expf(-x)); }
+__device__ __forceinline__ float bf(uint16_t v) { return __uint_as_float((uint32_t) v << 16); }
 
 __device__ __forceinline__ void q8_1_store_warp(float v, block_q8_1_kda* dst, int lane) {
     const float amax = warp_max(fabsf(v));
@@ -62,62 +48,8 @@ __device__ __forceinline__ void q8_1_store_warp(float v, block_q8_1_kda* dst, in
     if (lane == 0) dst->ds = make_half2(d, fmaxf(-65504.0f, fminf(65504.0f, sum)));
 }
 
-// Vectorized T=1 KDA prep: coalesced uint2 BF16 loads (256B/warp) + LDS transpose for 0-ULP bit-exact order.
-__global__ void __launch_bounds__(128) kda_prep_hip_kernel(const glmf::KdaPrepArgs a) {
-    constexpr int HD = 128;
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const int h = blockIdx.x, role = blockIdx.y;
-    const int d_inner = a.n_head * HD;
-    __shared__ float sred[4];
-    __shared__ float sv[HD];
-
-    if (role < 3) {
-        const int c = h * HD + tid;
-        const int hist = a.d_conv - 1;
-        float* st = a.conv_state + (size_t) role * d_inner * hist + (size_t) hist * c;
-        const float* w = a.conv_w[role] + (size_t) a.d_conv * c;
-        const float xp = a.proj[role][c];
-        float acc = 0.0f;
-        for (int tap = 0; tap < hist; ++tap) acc += w[tap] * st[tap];
-        acc += w[hist] * xp;
-        float y = acc / (1.0f + __expf(-acc));
-        for (int j = 0; j + 1 < hist; ++j) st[j] = st[j + 1];
-        st[hist - 1] = xp;
-        if (role < 2) {
-            const float ss = block_sum_128(y * y, sred);
-            y = y * rsqrtf(ss + 1e-6f);
-        }
-        a.out[role][c] = y;
-        return;
-    }
-
-    const bool is_g1 = role < 7;
-    const int quarter = (role - 3) & 3;
-    const float* in = is_g1 ? a.fa : a.ga;
-    const uint16_t* W = is_g1 ? a.f_b : a.g_b;
-    sv[tid] = in[tid];
-    __syncthreads();
-    const float4 xv = *reinterpret_cast<const float4*>(&sv[4 * lane]);
-    const int rbase = quarter * 32 + warp * 8;
-#pragma unroll
-    for (int r = 0; r < 8; ++r) {
-        const int c = h * HD + rbase + r;
-        const uint2 wv = *reinterpret_cast<const uint2*>(W + (size_t) c * HD + 4 * lane);
-        float acc = __uint_as_float(wv.x << 16) * xv.x + __uint_as_float(wv.x & 0xffff0000u) * xv.y +
-                    __uint_as_float(wv.y << 16) * xv.z + __uint_as_float(wv.y & 0xffff0000u) * xv.w;
-        acc = warp_sum(acc);
-        if (lane == 0) {
-            if (is_g1) {
-                const float v = acc + a.dt_bias[c];
-                a.g1[c] = a.lower_bound * dsigmoid(-v * a.ssm_a[h]);
-            } else {
-                a.g2[c] = acc;
-            }
-        }
-    }
-}
-
-// Vectorized & zero-spill multi-token KDA prep (NT = 2..4): compile-time NT eliminates acc[8] scratch spills!
+// Zero-spill, 0-ULP bit-exact multi-token KDA prep (NT = 2..4): compile-time NT keeps acc[NT] in registers
+// while preserving glm_fast.cu's exact lane/reduction order.
 template <int NT>
 __global__ void __launch_bounds__(128) kda_prep_win_hip_kernel(const glmf::KdaPrepArgs a) {
     constexpr int HD = 128;
@@ -163,22 +95,22 @@ __global__ void __launch_bounds__(128) kda_prep_win_hip_kernel(const glmf::KdaPr
     for (int tok = 0; tok < NT; ++tok) sv[tok][tid] = in[(size_t) tok * HD + tid];
     __syncthreads();
 
-    float4 xv[NT];
-#pragma unroll
-    for (int tok = 0; tok < NT; ++tok) xv[tok] = *reinterpret_cast<const float4*>(&sv[tok][4 * lane]);
-
     const int rbase = quarter * 32 + warp * 8;
+    for (int r = rbase; r < rbase + 8; ++r) {
+        const int c = h * HD + r;
+        const uint16_t* wr = W + (size_t) c * HD;
+        float acc[NT];
 #pragma unroll
-    for (int r = 0; r < 8; ++r) {
-        const int c = h * HD + rbase + r;
-        const uint2 wv = *reinterpret_cast<const uint2*>(W + (size_t) c * HD + 4 * lane);
-        const float w0 = __uint_as_float(wv.x << 16);
-        const float w1 = __uint_as_float(wv.x & 0xffff0000u);
-        const float w2 = __uint_as_float(wv.y << 16);
-        const float w3 = __uint_as_float(wv.y & 0xffff0000u);
+        for (int tok = 0; tok < NT; ++tok) acc[tok] = 0.0f;
+#pragma unroll
+        for (int j = lane; j < HD; j += 32) {
+            const float wv = bf(wr[j]);
+#pragma unroll
+            for (int tok = 0; tok < NT; ++tok) acc[tok] += wv * sv[tok][j];
+        }
 #pragma unroll
         for (int tok = 0; tok < NT; ++tok) {
-            const float sum = warp_sum(w0 * xv[tok].x + w1 * xv[tok].y + w2 * xv[tok].z + w3 * xv[tok].w);
+            const float sum = warp_sum(acc[tok]);
             if (lane == 0) {
                 if (is_g1) {
                     const float v = sum + a.dt_bias[c];
@@ -204,7 +136,7 @@ kda_rec_win_hip_kernel(const float* __restrict__ q, const float* __restrict__ k,
     const size_t d_inner = (size_t) n_head * HD;
     __shared__ float sq[HD], sk[HD], sdec[HD], sdel[HD];
     __shared__ float sacc[2][HD];
-    __shared__ float sred[8];
+    __shared__ float sred[4];
     float* Sh = state + (size_t) h * HD * HD;
     float reg[64];
 #pragma unroll
@@ -244,11 +176,16 @@ kda_rec_win_hip_kernel(const float* __restrict__ q, const float* __restrict__ k,
         __syncthreads();
         sacc[half][j] = O;
         __syncthreads();
-        const float o = (sacc[0][j] + sacc[1][j]) * rsqrtf((float) HD);
-        float ss = half == 0 ? o * o : 0.0f;
-        ss = block_sum_256(ss, sred);
-        const float inv = rsqrtf(ss / (float) HD + eps);
+        float o = 0.0f;
         if (half == 0) {
+            o = (sacc[0][j] + sacc[1][j]) * rsqrtf((float) HD);
+            const float wsum = warp_sum(o * o);
+            if (lane == 0) sred[t >> 5] = wsum;
+        }
+        __syncthreads();
+        if (half == 0) {
+            const float ss = ((sred[0] + sred[1]) + sred[2]) + sred[3];
+            const float inv = rsqrtf(ss / (float) HD + eps);
             const float gv = o * inv * nw * dsigmoid(g2[off + j]);
             auto* out_q8 = (block_q8_1_kda*) (out_bytes + (size_t) tok * out_stride_bytes);
             q8_1_store_warp(gv, out_q8 + h * (HD / 32) + (j >> 5), lane);
@@ -270,9 +207,9 @@ bool enabled() {
 }
 
 bool kda_prep(const glmf::KdaPrepArgs& a, cudaStream_t s) {
-    if (!enabled() || a.head_dim != 128 || a.n_head <= 0 || a.d_conv > 5) return false;
-    kda_prep_hip_kernel<<<dim3((unsigned) a.n_head, 11), 128, 0, s>>>(a);
-    return true;
+    (void) a;
+    (void) s;
+    return false;
 }
 
 bool kda_win(const glmf::KdaPrepArgs& a, const float* beta_raw, float* state, const float* norm_w, float eps,

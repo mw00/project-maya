@@ -1383,8 +1383,12 @@ bool Glm5Model::fast_window_layers(int64_t p0, int T, std::string& err) {
             if (il + 1 < l1_ && !pre(il + 1, ka, kb, 1, 1)) return false;
         }
     } else {
+        static const bool multi_env = [] {
+            const char* v = getenv("MAYA_GLM_WIN_MULTI");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
         const bool win_peer = F->all_vram_or_helper && F->helper.peer_ready() && !F->all_resident &&
-                              n_parts_ == 1 && !batch_env && !W.per_token && W.mplan_ptr != nullptr &&
+                              n_parts_ == 1 && !batch_env && multi_env && !W.per_token && W.mplan_ptr != nullptr &&
                               T > 1 && T <= maya::kernels::glm_hip_mb::kMaxTok;
         struct WinPeerGuard {
             FastState::Win& W;
