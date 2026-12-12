@@ -944,7 +944,17 @@ import qwen4moe_detect as QD  # noqa: E402  (tools/)
 QWEN4 = Q4S.MODEL                                  # "Qwen4-35B-A3B" (its folder, --model's family)
 QWEN4_SHOWN = Q4S.SHOWN
 QWEN4_EXE = BUILD / ("maya-qwen4moe.exe" if WIN else "maya-qwen4moe")
-QWEN4_MIN_CC = 70                                  # (NVIDIA from V100 on: the engine's CUDA build starts at sm_70)
+QWEN4_MIN_CC = 70                                  # (Volta+ preferred; Pascal-only rigs drop to QWEN4_PASCAL_MIN_CC)
+QWEN4_PASCAL_MIN_CC = 60                           # (cmake/qwen4moe.cmake builds dedicated Pascal sm_60/sm_61 kernels)
+
+
+def qwen4_min_cc(found: list) -> int:
+    """Minimum CUDA compute capability for maya-qwen4moe on this machine (#1685):
+    keep QWEN4_MIN_CC (70) whenever any sm_70+ GPU is present so mixed rigs never pull Pascal into their build or
+    GPU picker; allow Pascal (60) on Pascal-only machines where cmake/qwen4moe.cmake builds sm_60/sm_61 kernels."""
+    if any(int(g["arch"]) >= QWEN4_MIN_CC for g in found):
+        return QWEN4_MIN_CC
+    return QWEN4_PASCAL_MIN_CC
 FAMILIES =("glm", "deepseek", "minimax", "qwen", "hy4", "ik2")
 SHARD_RE = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 
@@ -2602,19 +2612,19 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
     if not (WIN or sys.platform.startswith("linux")):
         fail("Project Maya runs on Linux and Windows (and on Apple Silicon: --backend metal)",
              "the engine needs an NVIDIA GPU and CUDA")
-    min_cc = ((DS4_GGUF_MIN_CC if gguf else DS4_MIN_CC) if ds4 else (MM3_GGUF_MIN_CC if gguf else mm3_min_cc()) if mm3
-              else QWEN_MIN_CC if family == "qwen" else QWEN4_MIN_CC if family == "qwen4moe" else HY4_MIN_CC if hy4
-              else IK2_MIN_CC if ik2 else MIN_CC)
     if S.is_wsl():
         warn("this is WSL2, which Maya does not support: WSL2's driver pins only about 1 GB of "
              "RAM for the GPU, and Maya's RAM tier pins tens of GB. Use a native Linux install.")
     found = S.gpus()
+    min_cc = ((DS4_GGUF_MIN_CC if gguf else DS4_MIN_CC) if ds4 else (MM3_GGUF_MIN_CC if gguf else mm3_min_cc()) if mm3
+              else QWEN_MIN_CC if family == "qwen" else qwen4_min_cc(found) if family == "qwen4moe" else HY4_MIN_CC if hy4
+              else IK2_MIN_CC if ik2 else MIN_CC)
     if family == "qwen4moe":                           # (maya-qwen4moe computes on the CPU too: a PC with no GPU its
-        usable = [g for g in found if int(g["arch"]) >= QWEN4_MIN_CC]   #  build takes runs it there, slower, not refused)
+        usable = [g for g in found if int(g["arch"]) >= min_cc]   #  build takes runs it there, slower, not refused)
         if not usable:
             warn(f"{QWEN4_SHOWN} computes on this PC's CPU, slower" + (
                 ": its " + " / ".join(gpu_label(g) for g in found) + f" is older than compute capability "
-                f"{QWEN4_MIN_CC / 10:.1f}, which the engine's GPU kernels start at" if found else
+                f"{min_cc / 10:.1f}, which the engine's GPU kernels start at" if found else
                 ": no NVIDIA GPU was found (nvidia-smi did not answer), and no AMD or Intel GPU the engine runs on"))
             select_build_backend("cpu")                 # (build-cpu/, the engine and no other target)
             return {"backend": "cpu", "gpus": []}

@@ -53,6 +53,15 @@ class PascalSetupTests(unittest.TestCase):
                          ("/cuda12/nvcc", (12, 8)))
         self.assertIn("Pascal", maya.toolkit_hint([61]))
 
+    def test_qwen4_pascal_gate(self):
+        p5200 = gpu(0, "61", "Quadro P5200", 16)
+        v100 = gpu(0, "70", "Tesla V100-PCIE-32GB", 32)
+        p400 = gpu(1, "61", "Quadro P400", 2)
+        self.assertEqual(maya.qwen4_min_cc([p5200]), 60)
+        self.assertEqual(maya.qwen4_min_cc([v100, p400]), 70)
+        self.assertEqual(maya.choose_gpus(self.a, [p5200], min_cc=maya.qwen4_min_cc([p5200]), family="qwen4moe"), [p5200])
+        self.assertEqual(maya.choose_gpus(self.a, [v100, p400], min_cc=maya.qwen4_min_cc([v100, p400]), family="qwen4moe"), [v100])
+
     def test_volta_and_newer_unchanged(self):
         self.assertEqual(maya.arch_setting([70]), "70")   # (by name: never "native", which takes every card)
         self.assertEqual(maya.arch_setting([86, 89]), "86;89")

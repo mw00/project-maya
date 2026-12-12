@@ -609,7 +609,7 @@ class Backends(TempDir):
         self.assertIn("no GPU", Q4S.cpu_note(None))
 
     def test_a_pc_with_no_usable_gpu_is_a_cpu_pc(self):
-        # (check_pc for Qwen4: a PC with no NVIDIA card, or none V100-or-newer, is not refused - the CPU computes it)
+        # (check_pc for Qwen4: a PC with no NVIDIA card, or none Pascal-or-newer, is not refused - the CPU computes it)
         said_out = []
         a = args()
         with mock.patch.object(maya.S, "gpus", return_value=[]), \
@@ -617,17 +617,26 @@ class Backends(TempDir):
             pc = maya.check_pc(a, "qwen4moe")
         self.assertEqual((pc["backend"], pc["gpus"]), ("cpu", []))
         self.assertTrue(any("computes on this PC's CPU" in w for w in said_out), said_out)
-        with mock.patch.object(maya.S, "gpus", return_value=[{"index": 0, "arch": "61", "vram_gb": 12.0,
-                                                              "name": "GeForce GTX 1080 Ti"}]), \
+        with mock.patch.object(maya.S, "gpus", return_value=[{"index": 0, "arch": "52", "vram_gb": 12.0,
+                                                              "name": "Tesla M40"}]), \
                 mock.patch.object(maya, "warn", said_out.append):
             pc = maya.check_pc(a, "qwen4moe")
         self.assertEqual(pc["backend"], "cpu")
-        self.assertTrue(any("older than compute capability 7.0" in w for w in said_out), said_out)
+        self.assertTrue(any("older than compute capability 6.0" in w for w in said_out), said_out)
         # (every other family is refused there, as before)
         with mock.patch.object(maya.S, "gpus", return_value=[]):
             got, out = said(maya.check_pc, args(), "qwen")
         self.assertIsInstance(got, SystemExit)
         self.assertIn("no NVIDIA GPU found", out)
+
+    def test_pascal_only_qwen4_uses_cuda_while_mixed_keeps_volta_floor(self):
+        # (#1685: Pascal-only PCs get min_cc=60 and CUDA; mixed sm_70+ + Pascal rigs stay at min_cc=70)
+        p5200 = [{"index": 0, "arch": "61", "vram_gb": 16.0, "name": "Quadro P5200"}]
+        mixed = [{"index": 0, "arch": "70", "vram_gb": 32.0, "name": "Tesla V100"},
+                 {"index": 1, "arch": "61", "vram_gb": 2.0, "name": "Quadro P400"}]
+        self.assertEqual(maya.qwen4_min_cc(p5200), 60)
+        self.assertEqual(maya.qwen4_min_cc(mixed), 70)
+        self.assertEqual(maya.qwen4_min_cc([]), 60)
 
 
 # ---------------------------------------------------------------------------------------------------- options

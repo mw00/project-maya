@@ -50,7 +50,7 @@ GATED = ("abliterated-128g", "abliterated-256g")     # (orcarouter's repo is gat
 EXL3_MIN_CC = 70                                     # (maya.DS4_MIN_CC / mm3_min_cc: the EXL3 quants from V100 on)
 QWEN_MIN_CC = 70                                     # (maya.QWEN_MIN_CC: the Qwen path from V100 on)
 IK2_MIN_CC = 70                                      # (maya.IK2_MIN_CC: maya-ik2's kernels, V100 / RTX 20 on)
-QWEN4_MIN_CC = 70                                    # (maya-qwen4moe's CUDA kernels: sm_70 on, cmake/qwen4moe.cmake)
+QWEN4_MIN_CC = 60                                    # (maya-qwen4moe's CUDA kernels: sm_60/61 Pascal-only and sm_70+, cmake/qwen4moe.cmake)
 
 
 def _offered(fam: str, key: str, backend: str, ccs: list) -> bool:
