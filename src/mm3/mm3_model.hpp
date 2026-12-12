@@ -159,8 +159,9 @@ public:
     bool pipe_tick(const int* ids, const int* seq, const int* pos, int R, int tag, std::string& err);
     bool pipe_take(int& tag, std::vector<float>& logits);
     void pipe_drop();
-    /// (the tensor-parallel path, whose prompt chunks go through its GPU groups as a pipeline: a whole prompt is one
-    /// call) f(tokens of the call done) after each chunk, on the calling thread; false: no further chunk starts - the
+    /// (the tensor-parallel path, whose prompt chunks go through its GPU groups as a pipeline, and a layer split over
+    /// GPUs that copy peer to peer, whose chunks go through its GPUs as one: a whole prompt is one call)
+    /// f(tokens of the call done) after each chunk, on the calling thread; false: no further chunk starts - the
     /// call returns true with done() of its tokens in the cache (the logits only when all are).  set_progress({}) ends
     /// it.  pipelined(): whether a prompt in one call gains from it (else calls of Options::chunk are as good).
     void set_progress(std::function<bool(int)> f);
