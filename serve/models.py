@@ -111,7 +111,7 @@ import ik2_fit as IK2F  # noqa: E402  (tools/) what fits on its card: the setup'
 import ling_fit as LINGF  # noqa: E402  (tools/) Ling-3.2-air unified memory & fit planner
 LING_CONTEXTS = list(LINGF.CONTEXTS)
 IK2_KEYS = ("context", "images", "gpus", "env", "kv", "draft", "parallel")
-LING_KEYS = ("context", "images", "gpus", "env", "kv", "draft", "prefill_chunk", "cpu_threads")
+LING_KEYS = ("context", "images", "gpus", "env", "kv", "draft", "reserve_gb", "prefill_chunk", "cpu_threads")
 LING_OFF = {"parallel": 1}
 LING_NOT_YET = {"parallel": "Answers at once: Ling-3.2-air answers one request at a time for now"}
 IK2_OFF: dict = {}
@@ -687,6 +687,7 @@ def settings_of(cfg: dict) -> dict:
         kv_norm = LINGF.normalize_kv(kv_raw)
         out.update(images=bool(flag(args, "--mmproj")) and flag(args, "--vision") != "off",
                    kv=kv_norm, draft=dr, parallel=1,
+                   reserve_gb=_float(flag(args, "--reserve-gb")),
                    prefill_chunk=_int(flag(args, "--prefill-chunk")), cpu_threads=_int(flag(args, "--cpu-threads")))
         return out
     if family(cfg) == "qwen4moe":                      # (maya-qwen4moe's own defaults where the config names none)
@@ -890,7 +891,7 @@ def apply(cfg: dict, settings: dict) -> dict:
     else:
         out.pop("env", None)
 
-    reserve = _num(s, "reserve_mib", 0, 65536, "VRAM kept free") if fam not in ("minimax", "hy4", "ik2", "qwen4moe") \
+    reserve = _num(s, "reserve_mib", 0, 65536, "VRAM kept free") if fam not in ("minimax", "hy4", "ik2", "qwen4moe", "ling") \
         else None
     if fam == "qwen4moe":
         # (maya-qwen4moe: --max-context above; the GPUs - --gpus counts the cards the config picks, in their order, as
@@ -1025,6 +1026,8 @@ def apply(cfg: dict, settings: dict) -> dict:
         #  config without its vision file keeps a command without --vision)
         if "images" in settings and bool(settings["images"]) != bool(settings_of(cfg).get("images")):
             args = set_flag(args, "--vision", "on" if s.get("images") else "off")
+        v = _dec(s, "reserve_gb", 0, 64, "VRAM kept free")
+        args = set_flag(args, "--reserve-gb", f"{v:g}") if v is not None else drop_flag(args, "--reserve-gb")
         pc = _num(s, "prefill_chunk", 64, 8192, "Prefill chunk")
         args = set_flag(args, "--prefill-chunk", pc) if pc else args
         ct = _num(s, "cpu_threads", 1, 256, "CPU threads")

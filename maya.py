@@ -6343,14 +6343,14 @@ def set_arg(args: list, flag: str, value) -> None:
 def set_vram_reserve(args: list, family: str, mib: int, backend: str | None = None) -> str | None:
     """--vram-reserve-mib N (#1026) as the family's engine takes it, written into its arguments (`args` changed in
     place): GLM-5.3-Flash's and Qwen's `maya` --vram-reserve-mib N (MiB), DeepSeek's maya-ds4 --reserve-mib N (MiB),
-    MiniMax's maya-mm3 and Qwen4's maya-qwen4moe --reserve-gb (GiB) and Hy4-Flash's maya-hy4 --reserve-gb (GB of 10^9
-    bytes).  The flag and
+    MiniMax's maya-mm3, Ling's maya-ling and Qwen4's maya-qwen4moe --reserve-gb (GiB) and Hy4-Flash's maya-hy4
+    --reserve-gb (GB of 10^9 bytes).  The flag and
     value written, for the setup's line; None where the engine has no such setting (Inkling, the Metal engine)."""
     if family in ("glm", "qwen") and backend != "metal":
         flag, value = "--vram-reserve-mib", str(mib)
     elif family == "deepseek":
         flag, value = "--reserve-mib", str(mib)
-    elif family == "minimax":
+    elif family in ("minimax", "ling"):
         flag, value = "--reserve-gb", f"{mib / 1024:.3f}".rstrip("0").rstrip(".")
     elif family == "hy4":
         flag, value = "--reserve-gb", f"{mib * 1048576 / 1e9:.3f}".rstrip("0").rstrip(".")
@@ -14163,6 +14163,10 @@ def write_config_ling(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, 
     if LING_PROFILE.is_file():
         args += ["--profile", str(LING_PROFILE)]
     kept = keep_args([str(x) for x in old.get("args") or []], args, LING_KEPT_FLAGS)
+    if getattr(a, "vram_reserve_mib", None) is not None:   # (#1026: given now, it wins over the config before's)
+        put = set_vram_reserve(args, "ling", a.vram_reserve_mib)
+        kept = [k for k in kept if not k.startswith("--reserve-gb ")]
+        ok(f"VRAM kept free on each GPU: {a.vram_reserve_mib} MiB (--vram-reserve-mib: {put})")
     inst = {"family": "ling", "quant": quant_name, **({"ling_quant": key} if key else {}), "drafting": drafting}
     sampling, effort = Q.model_defaults({"installer": inst})   # (the model's own, every setup)
     cfg = {"exe": str(LING_EXE), "backend": pc.get("backend", "cuda"), "gpu": gpus, "args": args, "cwd": str(ROOT),

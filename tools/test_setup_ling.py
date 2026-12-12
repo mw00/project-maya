@@ -636,6 +636,16 @@ class Steps(unittest.TestCase):
             maya.check_parallel(args(parallel=2), "ling")
         self.assertNotIn("ling", maya.PARALLEL_FAMILIES)
 
+    def test_vram_reserve_mib(self):
+        put = maya.set_vram_reserve(cmd := ["--serve"], "ling", 1536)
+        self.assertEqual(put, "--reserve-gb 1.5")
+        self.assertEqual(cmd, ["--serve", "--reserve-gb", "1.5"])
+        _, cfg = self.write(args(vram_reserve_mib=2048))
+        self.assertEqual(cfg["args"][cfg["args"].index("--reserve-gb") + 1], "2")
+        # a new --vram-reserve-mib wins over the kept one from the previous config
+        _, cfg2 = self.write(args(vram_reserve_mib=512))
+        self.assertEqual(cfg2["args"][cfg2["args"].index("--reserve-gb") + 1], "0.5")
+
     def test_bench_knows_it(self):
         _, cfg = self.write(args())
         self.assertEqual(Path(maya.bench_exe(cfg)).name, maya.LING_EXE.name)
