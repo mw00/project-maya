@@ -2280,3 +2280,189 @@ read from it. The x4 card drives the display; both cards ran at 2400 MHz.
    lost card is still without a cause.
 
 The claims of this section are read back from the files by `a0/audit.py` (`a0/audit.txt`).
+
+## Several requests on the two-B60 split with an MI50 beside each card: the step was there, the helper's one call a layer, each part's layers from a thread of its own (2026-12-10 to 2026-12-11)
+
+**Why.** On 2026-12-10 the person asked for the bench of Maya-M with the MI50s in the full helper mode, at 2K and 8K
+prompts and one to four requests; on what it showed, "from what i understand parallel requests are expected to make
+prefill slower, but should speed up the total decode throughput, especially when nearly the entire model is in vram.
+can you please look into that insane speed dropoff for decode with parallel requests"; then "i see, well, let's add
+a batched decode then for there are multiple requests in parallel"; then "if things are waiting on the helpers, why
+not batch them too? not even 30t/s at ~3TB/s combined memory bandwidth and almost all experts in vram seams WAY to
+low. Please continue on improving the performance"; then "do that"; then "yes, please commit and update my config.
+then continue on making decode with multiple parallel requests faster". The artifacts are in the folders of the goals
+`G020` to `G025`, each under `a0/` (`G020-maya-m-two-helpers-four-requests`, `G021-batched-decode-for-maya-m`,
+`G022-helper-group-call-and-decode-costs`, `G023-helper-and-the-pools-adaptation`,
+`G024-faster-parallel-decode`, `G025-commit-merge-main-update-pr`).
+
+**What was reached** (Maya-M, two B60s under a layer split, an MI50 beside each, `helper_prompt: helper`, through
+the server; tokens/s over all requests, as `G024`'s record's table lists them):
+
+| requests | 2026-12-10, none of the settings | the helper's one call a layer (`MAYA_GLM_ROWS_MULTI=1`) | each part's layers from a thread of its own (`MAYA_GLM_ROWS_ENQUEUE_PAR=1`, `MAYA_GLM_EVEN_GROUPS=2`) |
+| --- | ---: | ---: | ---: |
+| after 2K prompts: 1 | 20.2 | 19.7 | 21.0 |
+| 2 | 24.9 | 25.0 | 31.8 |
+| 3 | 27.0 | 27.5 | 33.5 |
+| 4 | 28.7 | 29.6 | 38.1 |
+| after 8K prompts: 1 | 21.5 | - | 21.1 |
+| 2 | 24.9 | - | 29.6 |
+| 3 | 26.4 | - | 33.6 |
+| 4 | 27.7 | - | 36.2 |
+
+The first column is the server's run of 2026-12-10 with none of the five settings, the middle `G023`'s (2K prompts only;
+`MAYA_GLM_PROMOTE=8`, the default), the last `G024`'s with the six settings of entry 38. On the engine's own bench
+(512-token prompts, 256 new tokens): two requests 30.7 to 42.5 tok/s, three 34.7 to 45.9, four 35.8 to 48.6.
+
+### 36. The step was there: `MAYA_GLM_SPLIT_ROWS` measured with the helpers (2026-12-10)
+
+My answer to the question before this one - that Maya-M's engine had no batched step for several conversations - was
+false. `include/maya/core/glm_arch.hpp` names the two architectures, and Maya-M on this machine (`GLM-5.3-Flash-Maya-M-IQ2_S`,
+`blk.0.hc_attn_*` tensors, the phases `kda_*` and `mla_*` under the profiler) is `Glm5Next`, for which
+`src/core/glm_rows.cu` has the row kernels of the many-stream residual, switched on by `MAYA_GLM_SPLIT_ROWS=k`: I had
+taken the `glm-dsa B...` tags of the engine's comments, which are work-item labels, for this model's architecture.
+Every figure with the path "split-rows" in `G021` is the engine's own step with the setting on.
+
+| sequences | the pipelined decode | one group of all the rows | two even groups (`MAYA_GLM_EVEN_GROUPS=1`) | the even groups against the pipelined decode |
+| --- | ---: | ---: | ---: | ---: |
+| 2 | 31.7 | 24.3 | 33.3 | +5.0 % |
+| 3 | 33.8 | 27.3 | 34.7 | +2.7 % |
+| 4 | 32.7 | 26.7 | 34.1 | +4.3 % |
+
+The engine's bench, four requests, the helpers in the full mode: `base4` (no setting) 30.5; `rows4`
+(`SPLIT_ROWS=4`, `LINK_MULTI=1`) 27.0 and 27.1 without `LINK_MULTI`; `rows2` (`SPLIT_ROWS=2`) 33.9; `rows2-fb` 34.2;
+`base-1985` (no setting, `RESERVE_MB=2071`) 32.7. Two requests: `rows1` 31.6, `base2` 32.9, `rows2one` 24.0; three:
+`rows3` 26.1, `base3` 32.5. One group of all the rows is slower than the pipelined decode with the helpers; two even
+groups are faster by 3 to 5 percent.
+
+### 37. The helper takes a batched group's rows in one call a MoE layer (`MAYA_GLM_ROWS_MULTI`, 2026-12-11)
+
+- **What it is.** One condition in the route thread: `win_helper_multi` opens the engine's existing hold for a verify
+  window's tokens to a batched group's rows. It needs `MAYA_GLM_GROUP_EXPERTS=1`, and `MAYA_GLM_HELPER_WIN=1` on a
+  discrete helper. No new buffer.
+- **It changes no bit.** The helper's own check found every row of 40,000 equal to the single-row call, bit for bit;
+  the engine's five bench sequences are token for token the same with the call off and on.
+- **What it gives.** About 3 percent on its own at four requests (two groups of two rows): 35.1 against 34.0 tok/s,
+  the two MI50s' total time for the same experts down 6.7 and 11.5 percent; with `MAYA_GLM_HELPER_WARM` (automatic for
+  these calls) 35.7, their time down 13 percent. Three requests 34.7 against 33.1. A single request is unchanged
+  (22.0 to 22.3): one row has nothing to batch.
+- **The helper program the server ran dated from December 6** and is slower than one built from the tree: 0.37 and
+  0.41 ms a call against 0.33 and 0.35; 31.7 against 34.0 tok/s at four requests. On the rebuilt program the batched
+  sequence 0 equals its solo run on 256 of 256 tokens (3 of 256 on the old one): the two answer differently and are
+  not to be mixed in a comparison.
+- **`G023`: the reported regression did not exist.** The rebuilt program with `MAYA_GLM_PROMOTE` (default 8) was
+  reported to run the server at about half speed. The two programs (`maya-glm-helper.2026-12-06`, `bb300e62cb69c54c…`,
+  and `.2026-12-11`, `a3b30f5bf6a699e4…`) share the compiler and the linker (`AMD clang 24.0.0git`, `GCC 16.2.1`,
+  `AMD LLD 24.0.0`), a bit-for-bit identical `.hip_fatbin`, and 86 of 87 functions instruction for instruction; the
+  one that differs, `GlmExpertHelper::open`, differs only in the two-line `MAYA_GLM_HELPER_WIN` opt-in, which takes the
+  same branch when it is unset. What slowed `G022`'s runs: `CUDA0` (the B60 with the display on it, PCI
+  `0000:03:00.0`) intermittently ran 2 to 5 times slower even on helper-free dense prefill layers - its `lead` from
+  252 ms to 936 to 1,250, `mixer windows` from 2,600 to 4,450 to 10,449 ms, 2K prefill wall 3.8 to 12.5 s - while
+  `CUDA1` stayed at 3.05 to 3.38 s on every prompt; the journals of the kernel and of the user hold no `xe` line in
+  that window. No C++ source was changed and neither binary was rebuilt.
+
+### 38. Each part's layers are handed to its card from a thread of its own (`MAYA_GLM_ROWS_ENQUEUE_PAR`, 2026-12-11)
+
+- **What it is.** The host hands one part's layers of a batched step from a thread of its own while the other part's
+  layers are handed on the step's thread; off by default, as the rows are. `MAYA_GLM_EVEN_GROUPS=2` makes three
+  requests two groups of one and two rows.
+- **What it gives.** The engine's bench: two requests 30.7 to 42.5 tok/s, three 34.7 to 45.9, four 35.8 to 48.6.
+  Through the server: 21.0 / 31.8 / 33.5 / 38.1 after 2K prompts and 21.1 / 29.6 / 33.6 / 36.2 after 8K (one to four
+  requests) against 20.2 / 24.9 / 27.0 / 28.7 and 21.5 / 24.9 / 26.4 / 27.7 the day before: two requests 28 percent
+  faster after 2K prompts, four 33 percent faster. 80 answers and 0 errors in the runs of `G024`.
+- **The person's configuration** (`local-test-maya-m/config.json`) holds the six settings since 2026-12-11
+  (`SPLIT_ROWS=4 EVEN_GROUPS=2 GROUP_EXPERTS=1 ROWS_MULTI=1 HELPER_WIN=1 ROWS_ENQUEUE_PAR=1`), `--parallel 2`
+  untouched; the backups `config.json.2026-12-07.bak` and `.2026-12-11.bak` beside it.
+- **Committed** as `13171fc8` on the person's word of 2026-12-12 ("Sounds good, please commit it, merge master and
+  update the PR"), one commit of 23 files: the engine's own sources of the step (`src/core/glm_rows.cu` among
+  them) and the MI50 helper's kernel choice (`src/kernels/cuda/glm_fast.cu`, its HIP part), their twins, the port's
+  kernels for a batched group's routed experts (`MAYA_SYCL_MOE`, on by default: `sycl/native/moe_experts.cpp`,
+  `sycl/tests/moe_parity.cpp`), the documents and the Intel build's table. The helper's one call a layer was
+  committed the day before, as `934f49d8`.
+
+## `main` at v1.2.13 merged in; the regeneration's four rules; the gate of the merged tree (2026-12-12)
+
+**Why.** The person's word of 2026-12-12, 01:30 UTC: "Sounds good, please commit it, merge master and update the
+PR." - on `G024`'s record, whose twenty-three files were uncommitted, and on the recommendation to commit them, merge
+`main` and update mw00/project-maya#1519. "master" is `main`. The artifacts are in `G025-commit-merge-main-update-pr/a0/`
+(below: `a0`), whose `README.md` is the record.
+
+**What was reached** (in the order of the commits):
+
+| commit | what |
+| --- | --- |
+| `13171fc8` | `G024`'s work, 23 files in one commit (entry 38) |
+| `ebcb34aa` | `Merge origin/main (b7707968, 2026-12-12, v1.2.13) into the SYCL port`: 441 commits of `main`'s (59 merges), 337 files, none under `sycl/` |
+| `4f9323b9` | the twins regenerated: fourteen of the port's units, four rules that had to learn `main`'s new code, Volta's stub and two CPU files in the port's build |
+
+- **The merge's eight textual conflicts**, each resolved by reading both sides (`a0/resolve*.py`): the changelog (both
+  sides, the port's Unreleased above `main`'s v1.2.13), `docs/SETTINGS.md` (main's longer `MAYA_GLM_PRESTAGE` row and
+  the branch's `MAYA_GLM_PRESTAGE_BUFS` row), `docs/qwen4moe/PARITY.md` (the generated page, rewritten by
+  `parity_inventory.py --write` and clean under `--check`: 117 rows, 1795 items), `maya.py`, `serve/server.py`,
+  `serve/telemetry.py` (three hunks), `serve/web/monitor.js` (five hunks; `node --check` exit 0),
+  `tools/intel_src_pass.py` (`main`'s tables carried to the merged files: `glm_fast.cu`'s KEEP_AMD lines
+  8113/8153/8235/8274/8286 to 8115/8155/8237/8276/8288, 28 LINE_PATCH hints by text; the pass clean, its tests 5 of 5).
+- **`main`'s changes reach 17 of the port's 186 units** between v1.2.9 (`07d488cd`) and v1.2.13 (`b7707968`): three are
+  host units the tool leaves as they are, fourteen had their twins regenerated; beside them came the twin of a header,
+  ten header shadows (two new) and seven links to new files of `main`'s: 32 paths in all. The translator ran over the
+  whole unit list of the configure, twice (186 units, then
+  187 with the Volta stub); after the same eight twins that come out in another form each time were put back (their
+  files unchanged by `main`: `ds4_pcie.dp.hpp`, `ds4_peer_vmm.hpp`, `ds4_rhelper.inc`, `glm_batch.dp.cpp`,
+  `glmd_mixer.dp.cpp` and three tests' twins), the second run's diff against the first's was nil.
+- **Four rules had to learn `main`'s new code.** Two stopped the run, by their stale checks:
+  1. `ds4_pdl.dp.hpp.py`: the launch's argument pack came out twenty times unexpanded where the rule knew eighteen; the
+     count is the tool's, and any count is taken to the pack now.
+  2. `glm_fast.dp.py`: `main`'s fix of a freeze (1447) launches `hc_rows`' batch by the kernel's pointer through
+     `cudaLaunchCooperativeKernel`. The batch leaves the twin in either form; the tool's wrapper of the rows kernel (the
+     same 2304 bytes as a kernel's argument) leaves with it; the twin answers `coop = 1`, as it chose hc's modes before.
+
+  Two let code through that did not build, and the builds named them:
+  3. `glm_prefill.dp.py`: maya's path for Volta (`MAYA_GLM_MLA_V100`) gives the attention's two products by
+     `cublasGemmStridedBatchedEx` with other arguments; no card of the port takes the path, and each call is BLAS's
+     not-supported status there.
+  4. `fixups.py`'s pass 4q and `ds4_iq.dp.py`: `main` passes 36 kernels that are a template's specialization to ds4's
+     `pdl_launch`, and three to a generic lambda, and the tool typed each by `decltype` of the callee - a function
+     template, or the call's own arguments, an `int`. The wrapper's specialization goes as it is; a kernel kept in a
+     `constexpr` name for a persistent grid is an ordinary pointer, and its block count a plain function's.
+
+  Ten tests joined the rules' (160 pass). The rules over the whole tree change nothing, twice.
+- **Measured for the second rule** (`a0/hc-coop/`): on this runtime a launch with `use_root_sync` of a grid the card
+  cannot hold resident is not refused - 1 to 4096 groups of 512 work-items, each accepted at the submit and run to its
+  end. So maya's new fallback on a refused cooperative launch never opens on the port, and what keeps `hc2` and `hc3`
+  off a grid that is not resident is the count `hc_mode` makes before the launch, as it was (`sycl/README.md`).
+- **The port's build takes three files of `main`'s in**: `src/kernels/cuda/glm_v100_stub.cpp` (its kernels for Volta
+  answer false through it, as in every build of maya's that is not sm_70), and in the CPU reference library
+  `iq_avx1.cpp` and `iq1v_rows.cpp`, with the flags the root build gives them.
+- **Maya's Python suites beside `main`'s own tree** (`a0/pysuite-*`): `serve` 1,607 tests on `main`'s tree and 1,655 on
+  the merged one, `tools` 1,874 and 1,967; one test fails on each tree, the same one on both -
+  `test_a_crash_says_its_last_words` and `test_first_run_without_backend_picks_hip_on_an_amd_only_pc` - both `main`'s own.
+- **The tree's checks** on `4f9323b9` (`a0/tree-checks.status`): the rules over the whole tree `0 file(s) changed`;
+  the pipeline's three selftests 3 of 3; the port's script tests 150; the parity map's 31.
+- **The build** (`a0/build-all.status`, 04:25 to 04:57 UTC): every executable of `build-sycl-aot`, 59 steps, 0 errors.
+  The engines `43951d8711b7` (GLM) and `9404762a9b62` (DeepSeek); before the merge `3e9696f5a208` and `7a33b385484e`.
+- **The gate** (`a0/gate/gate-status.log`, 04:57 to 05:29 UTC, on `4f9323b9`): DeepSeek's three tests 3 of 3 (first,
+  then on each B60); the pipeline's selftests 3 of 3; `moe_parity` passed on each B60 (the port's kernels 1.24 to
+  3.68 times the twin's on the 28 pairs it times); the port's label (`ctest -L sycl_glm`) 17 of 17 on each B60; the
+  stream hand-over with both cards named 1 of 1; the QA of both engines through the server 21 of 23 each, `cli-help`
+  and `adv-empty-messages` failing - the same two as in the gate of v1.2.9.
+- **The known-answer patterns**: Maya-M's fifteen, 11 of 15 against the reference's 11 of 15 - the same eleven, the
+  texts alike in all eleven, none lost, none gained (the reference's four failures are its own:
+  `remainder-2027-by-7`, `change-word-problem`, `count-primes-10-to-30`, `count-fruits`); DeepSeek's nineteen,
+  18 of 19, none lost.
+- **The decode, the run-to-run band** (`a0/gate/ab-quiet-status.log`, 05:30 to 05:47 UTC; both arms with
+  `MAYA_SYCL_MOE=1`, 420 tokens, the engine's own clock): the engine from before the merge 32.571, 32.644 and 32.759
+  ms a token; the merged one 32.705, 32.692 and 33.071; drafts 417 of 418 in each; one answer in the six runs. The
+  prompt of the third run on the merged engine took 4,331 ms against 2,740 to 2,768 in the other five.
+
+**Open.**
+
+1. The cooperative launch's refusal, on which maya's fix of the freeze 1447 relies, does not exist on this runtime:
+   measured above. A grid of `hc2` or `hc3` the card cannot hold resident would spin as before the merge; the count
+   `hc_mode` makes first is the port's only guard.
+2. Seen in `G023` and not this section's: the B60 with the display on it (`card0`) ran 2 to 5 times slower on some
+   prompts, prefill and all, and normally again on the next.
+3. The QA's two checks (`cli-help`, `adv-empty-messages`) fail on the server of `main` too, since before this merge;
+   they are the QA script's of 2026-11, not the engines'.
+4. On `mw00/project-maya` the workflows a pull request from the fork starts wait at `action_required`, for a
+   maintainer's approval.
+
+The claims of this section are read back from the files by `a0/audit.py` (`a0/audit.txt`).
