@@ -691,6 +691,8 @@ if(MAYA_BUILD_TESTS)
   # no GPU)
   add_executable(hy4_lane_plan_test tests/hy4_lane_plan_test.cpp)
   add_test(NAME hy4_lane_plan_test COMMAND hy4_lane_plan_test)
+  add_executable(hy4_load_threads_test tests/hy4_load_threads_test.cpp)
+  add_test(NAME hy4_load_threads_test COMMAND hy4_load_threads_test)
   # hy4::Lane::parallel_for thread safety under concurrent callers (e.g. Ling 2-GPU stage_worker threads)
   add_executable(hy4_lane_concurrent_test tests/hy4_lane_concurrent_test.cpp src/hy4/hy4_lane.cpp
                                           src/ds4/ds4_iq_cpu.cpp src/ds4/ds4_gguf_cpu.cpp)

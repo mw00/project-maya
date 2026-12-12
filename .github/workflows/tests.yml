@@ -157,6 +157,10 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_lane_plan_test.cpp -o "$RUNNER_TEMP/hy4_lane_plan_test"
           "$RUNNER_TEMP/hy4_lane_plan_test"
+      - name: Hy4 load-time --cpu-threads bounding (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_load_threads_test.cpp -o "$RUNNER_TEMP/hy4_load_threads_test"
+          "$RUNNER_TEMP/hy4_load_threads_test"
       - name: Hy4 CPU lane concurrent callers (Ling 2-GPU stage_worker race, CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Wno-unused-result -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections -DMAYA_DS4_IQ_ONLY -DDS4_IQ_MIN_FORMS -Iinclude -Isrc/hy4 -Ithird_party/ggml tests/hy4_lane_concurrent_test.cpp src/hy4/hy4_lane.cpp src/kernels/cpu/pool.cpp src/platform/memory.cpp -o "$RUNNER_TEMP/hy4_lane_concurrent_test"

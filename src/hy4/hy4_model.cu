@@ -17,6 +17,7 @@
 #include "hy4_stage_reuse.hpp"
 #include "hy4_tp_pstream.hpp"
 #include "hy4_tp_hot.hpp"
+#include "hy4_load_threads.hpp"
 
 #include "hy4_kernels.cuh"
 #include "hy4_lane.hpp"
@@ -1444,7 +1445,7 @@ struct Model::Impl {
         if (m.type == kBF16 && t_round_bf16 && m.k % 32 == 0 && m.ld * (size_t) m.n * (size_t) m.batch == t->bytes) {
             const size_t rows = (size_t) m.n * m.batch;
             std::vector<uint8_t> q(rows * (size_t) (m.k / 32) * 34);
-            bf16_to_q8_0((const uint16_t*) pk.data(*t), rows, m.k, q.data());
+            bf16_to_q8_0((const uint16_t*) pk.data(*t), rows, m.k, q.data(), load_nt(16));
             m.type = 8;
             m.ld = row_bytes(8, m.k);
             uint8_t* d = nullptr;
@@ -2131,6 +2132,9 @@ struct Model::Impl {
     }
 
     int main_gi = 0;
+    int load_nt(int cap) const {
+        return hy4::load_threads(o.cpu_threads, (int) std::thread::hardware_concurrency(), cap);
+    }
     // The drafts' copy of the output head in Q4_K (ggml's own rounding, the BF16 rows a thread a share): a quarter of the
     // BF16 head's bytes for the drafts' top token - the drafts are checked by the model's own head, so only how often
     // they hold depends on it (HY4_DRAFT_HEAD=q8: Q8_0, half the bytes)
@@ -2146,7 +2150,7 @@ struct Model::Impl {
         }
         std::vector<uint8_t> q(rows * rb);
         const uint16_t* src = (const uint16_t*) pk.data(*t);
-        const int nt = (int) std::max(1u, std::min(32u, std::thread::hardware_concurrency()));
+        const int nt = load_nt(32);
         std::vector<std::thread> th;
         for (int w = 0; w < nt; ++w)
             th.emplace_back([&, w] {
@@ -4037,16 +4041,17 @@ struct Model::Impl {
                     uint8_t* b = host.data() + (size_t) i * l.blob;
                     const size_t e = (size_t) res[(size_t) (s0 + i)];
                     if (q4) {
-                        const int nt = (int) std::max(1u, std::min(64u, std::thread::hardware_concurrency()));
+                        const int nt = load_nt(64);
                         bf16_to_q4_k((const uint16_t*) (sg + e * sgb), (size_t) ff, lat, b + l.tr[0], gb / (size_t) ff, nt);
                         bf16_to_q4_k((const uint16_t*) (su + e * sgb), (size_t) ff, lat, b + l.tr[1], gb / (size_t) ff, nt);
                         bf16_to_q4_k((const uint16_t*) (sd + e * sdb), (size_t) lat, ff, b + l.tr[2], db / (size_t) lat, nt);
                         continue;
                     }
                     if (round) {
-                        bf16_to_q8_0((const uint16_t*) (sg + e * sgb), (size_t) ff, lat, b + l.tr[0]);
-                        bf16_to_q8_0((const uint16_t*) (su + e * sgb), (size_t) ff, lat, b + l.tr[1]);
-                        bf16_to_q8_0((const uint16_t*) (sd + e * sdb), (size_t) lat, ff, b + l.tr[2]);
+                        const int nt = load_nt(16);
+                        bf16_to_q8_0((const uint16_t*) (sg + e * sgb), (size_t) ff, lat, b + l.tr[0], nt);
+                        bf16_to_q8_0((const uint16_t*) (su + e * sgb), (size_t) ff, lat, b + l.tr[1], nt);
+                        bf16_to_q8_0((const uint16_t*) (sd + e * sdb), (size_t) lat, ff, b + l.tr[2], nt);
                         continue;
                     }
                     std::memcpy(b + l.tr[0], sg + e * gb, gb);
@@ -9566,14 +9571,15 @@ struct Model::Impl {
             const size_t vld = bf ? row_bytes(8, KL) : ld;
             std::vector<uint8_t> hv((size_t) df.H * vm * vld), hk((size_t) df.H * KL * row_bytes(8, nope));
             std::vector<float> kf((size_t) nope * KL), tf((size_t) df.H * KL * nope);
+            const int q8_nt = load_nt(16);
             for (int h = 0; h < df.H; ++h) {
                 const uint8_t* v0 = src + dfly_kvb_v_row(h, 0, nope, vm) * ld;
-                if (bf) bf16_to_q8_0((const uint16_t*) v0, (size_t) vm, KL, hv.data() + (size_t) h * vm * vld);
+                if (bf) bf16_to_q8_0((const uint16_t*) v0, (size_t) vm, KL, hv.data() + (size_t) h * vm * vld, q8_nt);
                 else std::memcpy(hv.data() + (size_t) h * vm * vld, v0, (size_t) vm * ld);
                 for (int r = 0; r < nope; ++r) tok_row(type, src + dfly_kvb_k_row(h, r, nope, vm) * ld, KL, kf.data() + (size_t) r * KL);
                 dfly_k_b(kf.data(), nope, KL, tf.data() + (size_t) h * KL * nope);
             }
-            bf16_to_q8_0(nullptr, (size_t) df.H * KL, nope, hk.data(), 16, tf.data());
+            bf16_to_q8_0(nullptr, (size_t) df.H * KL, nope, hk.data(), q8_nt, tf.data());
             uint8_t *dv = nullptr, *dk = nullptr;
             if (!hg.alloc(dv, hv.size(), err) || !hg.alloc(dk, hk.size(), err)) return false;
             CK(cudaMemcpy(dv, hv.data(), hv.size(), cudaMemcpyHostToDevice));
