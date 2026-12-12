@@ -21,6 +21,7 @@
 #include "maya/kernels/glm_fast.hpp"
 #if defined(MAYA_USE_HIP)
 #include "maya/kernels/glm_hip_hc.hpp"
+#include "maya/kernels/glm_hip_kda.hpp"
 #endif
 
 #include "ggml.h"
@@ -249,7 +250,10 @@ void kda_token(Glm5Model::FastState* F, const Glm5Model::FastState::Layer& Ly, c
     k.n_head = g.n_head;
     k.head_dim = g.kda_head_dim;
     k.d_conv = g.d_conv;
-    gf::kda_prep(k, s);
+#if defined(MAYA_USE_HIP)
+    if (!maya::kernels::glm_hip_kda::kda_prep(k, s))
+#endif
+        gf::kda_prep(k, s);
     gf::kda_rec(F->conv[0], F->conv[1], F->conv[2], F->g1, in.beta, S, F->g2, Ly.ssm_norm, g.norm_eps, g.n_head,
                 g.kda_head_dim, gated_q, s);
 }
@@ -1306,8 +1310,13 @@ bool Glm5Model::fast_window_layers(int64_t p0, int T, std::string& err) {
                 kp.dt_bias = Ly.dt_bias; kp.ssm_a = Ly.ssm_a;
                 kp.lower_bound = g.kda_lb;
                 kp.n_head = g.n_head; kp.head_dim = g.kda_head_dim; kp.d_conv = g.d_conv;
-                gf::kda_win(kp, in0.beta, state_ + kda_S_[(size_t) il], Ly.ssm_norm, g.norm_eps, W.kda_tmp,
-                            (uint8_t*) W.gated_q + (size_t) t0 * W.gq_s, W.gq_s, n, s);
+#if defined(MAYA_USE_HIP)
+                if (!maya::kernels::glm_hip_kda::kda_win(kp, in0.beta, state_ + kda_S_[(size_t) il], Ly.ssm_norm,
+                                                         g.norm_eps, W.kda_tmp,
+                                                         (uint8_t*) W.gated_q + (size_t) t0 * W.gq_s, W.gq_s, n, s))
+#endif
+                    gf::kda_win(kp, in0.beta, state_ + kda_S_[(size_t) il], Ly.ssm_norm, g.norm_eps, W.kda_tmp,
+                                (uint8_t*) W.gated_q + (size_t) t0 * W.gq_s, W.gq_s, n, s);
             } else {
                 for (int t = t0; t < t0 + n; ++t)
                     kda_token(F, Ly, g, kda_in(g, base, W.tmax, t), state_ + kda_conv_[(size_t) il],

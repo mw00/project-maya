@@ -355,28 +355,61 @@ moe_down_dedup_kernel(glmf::MoeDev d, int k, int n_embd, int n_ff, size_t down_o
 }
 
 // -----------------------------------------------------------------------------
-// 3. Tuned RDNA3 DEDUP moe_gate_up (IQ2_XXS, T=2..4, CNT=1..4, 0 scratch spills)
+// 3. Tuned RDNA3 DEDUP moe_gate_up (IQ2_XXS, T=2..4, low-VGPR <=56, 0 spills)
 // -----------------------------------------------------------------------------
 template <int CNT>
-__device__ __forceinline__ void gu_iq2xxs_run(const uint8_t* const rows[4], int nq, int lane, int warp, int chunk,
-                                              int n_ff, float limit, const uint64_t* s_tab,
-                                              const block_q8_1* xq, unsigned int mt_xq_s,
-                                              block_q8_1* hq, unsigned int mt_hq_s,
-                                              const uint8_t* s_tok, const uint8_t* s_ei,
-                                              float* sg, float* su) {
-    float acc0[CNT], acc1[CNT], acc2[CNT], acc3[CNT];
+__device__ __forceinline__ void gu_iq2xxs_row(const uint8_t* rptr, int nq, int lane, const uint64_t* s_tab,
+                                              const block_q8_1* xq, unsigned int mt_xq_s, const uint8_t* s_tok,
+                                              float (&out)[CNT]) {
 #pragma unroll
-    for (int m = 0; m < CNT; ++m) acc0[m] = acc1[m] = acc2[m] = acc3[m] = 0.0f;
-
-    const block_q8_1* xp[CNT];
-#pragma unroll
-    for (int m = 0; m < CNT; ++m) xp[m] = xq + (size_t) s_tok[m] * mt_xq_s;
-
+    for (int m = 0; m < CNT; ++m) out[m] = 0.0f;
     for (int kb = lane; kb < nq; kb += 32) {
         const int kbx = kb >> 3;
         const int iqs = (kb & 7) << 1;
-        if constexpr (CNT == 1) {
-            const XV xv = load_xv(xp[0] + kb);
+        const block_iq2_xxs* bq2 = (const block_iq2_xxs*) rptr + kbx;
+        const int q2 = get_int_b2(bq2->qs, iqs);
+        const uint8_t* aux8 = (const uint8_t*) &q2;
+        const uint32_t aux32 = (uint32_t) get_int_b2(bq2->qs, iqs + 1);
+        const int ls = (int) (aux32 >> 27) | 1;
+        const float bd = __half2float(bq2->d);
+        int g0[4], g1[4];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            const uint64_t gp64 = s_tab[aux8[q]];
+            const uint4 sgn = direct_signs(aux32 >> (7 * q), true);
+            g0[q] = (int) (((uint32_t) gp64 ^ sgn.x) + sgn.y);
+            g1[q] = (int) (((uint32_t) (gp64 >> 32) ^ sgn.z) + sgn.w);
+        }
+#pragma unroll
+        for (int m = 0; m < CNT; ++m) {
+            const XV xv = load_xv(xq + (size_t) s_tok[m] * mt_xq_s + kb);
+            int sumi = 0;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                sumi = __dp4a(g0[q], xv.u[2 * q + 0], sumi);
+                sumi = __dp4a(g1[q], xv.u[2 * q + 1], sumi);
+            }
+            out[m] += (bd * xv.d) * ((sumi * ls) / 8);
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < CNT; ++m) out[m] = warp_sum(out[m]);
+}
+
+template <int CNT>
+__device__ __forceinline__ void gu_iq2xxs_run(const uint8_t* blob, size_t rb, int r0, int nq, int lane, int warp,
+                                              int chunk, int n_ff, float limit, const uint64_t* s_tab,
+                                              const block_q8_1* xq, unsigned int mt_xq_s,
+                                              block_q8_1* hq, unsigned int mt_hq_s,
+                                              const uint8_t* s_tok, const uint8_t* s_ei,
+                                              float (*sg)[32], float (*su)[32]) {
+    if constexpr (CNT == 1) {
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        const block_q8_1* xp = xq + (size_t) s_tok[0] * mt_xq_s;
+        for (int kb = lane; kb < nq; kb += 32) {
+            const int kbx = kb >> 3;
+            const int iqs = (kb & 7) << 1;
+            const XV xv = load_xv(xp + kb);
             const auto do_row = [&](const uint8_t* rptr, float& a) {
                 const block_iq2_xxs* bq2 = (const block_iq2_xxs*) rptr + kbx;
                 const int q2 = get_int_b2(bq2->qs, iqs);
@@ -393,66 +426,48 @@ __device__ __forceinline__ void gu_iq2xxs_run(const uint8_t* const rows[4], int 
                 const int ls = (int) (aux32 >> 27) | 1;
                 a += (__half2float(bq2->d) * xv.d) * ((sumi * ls) / 8);
             };
-            do_row(rows[0], acc0[0]);
-            do_row(rows[1], acc1[0]);
-            do_row(rows[2], acc2[0]);
-            do_row(rows[3], acc3[0]);
-        } else {
-            const auto do_row_m = [&](const uint8_t* rptr, float (&a)[CNT]) {
-                const block_iq2_xxs* bq2 = (const block_iq2_xxs*) rptr + kbx;
-                const int q2 = get_int_b2(bq2->qs, iqs);
-                const uint8_t* aux8 = (const uint8_t*) &q2;
-                const uint32_t aux32 = (uint32_t) get_int_b2(bq2->qs, iqs + 1);
-                const int ls = (int) (aux32 >> 27) | 1;
-                const float bd = __half2float(bq2->d);
-                int g0[4], g1[4];
+            do_row(blob + (size_t) (r0 + 0) * rb, a0);
+            do_row(blob + (size_t) (r0 + 1) * rb, a1);
+            do_row(blob + (size_t) (n_ff + r0 + 0) * rb, a2);
+            do_row(blob + (size_t) (n_ff + r0 + 1) * rb, a3);
+        }
+        const float v0 = warp_sum(a0), v1 = warp_sum(a1), v2 = warp_sum(a2), v3 = warp_sum(a3);
+        if (lane == 0) {
+            sg[0][warp * 2 + 0] = v0;
+            sg[0][warp * 2 + 1] = v1;
+            su[0][warp * 2 + 0] = v2;
+            su[0][warp * 2 + 1] = v3;
+        }
+    } else {
+        float tmp[CNT];
+        gu_iq2xxs_row<CNT>(blob + (size_t) (r0 + 0) * rb, nq, lane, s_tab, xq, mt_xq_s, s_tok, tmp);
+        if (lane == 0) {
 #pragma unroll
-                for (int q = 0; q < 4; ++q) {
-                    const uint64_t gp64 = s_tab[aux8[q]];
-                    const uint4 sgn = direct_signs(aux32 >> (7 * q), true);
-                    g0[q] = (int) (((uint32_t) gp64 ^ sgn.x) + sgn.y);
-                    g1[q] = (int) (((uint32_t) (gp64 >> 32) ^ sgn.z) + sgn.w);
-                }
+            for (int m = 0; m < CNT; ++m) sg[m][warp * 2 + 0] = tmp[m];
+        }
+        gu_iq2xxs_row<CNT>(blob + (size_t) (r0 + 1) * rb, nq, lane, s_tab, xq, mt_xq_s, s_tok, tmp);
+        if (lane == 0) {
 #pragma unroll
-                for (int m = 0; m < CNT; ++m) {
-                    const XV xv = load_xv(xp[m] + kb);
-                    int sumi = 0;
+            for (int m = 0; m < CNT; ++m) sg[m][warp * 2 + 1] = tmp[m];
+        }
+        gu_iq2xxs_row<CNT>(blob + (size_t) (n_ff + r0 + 0) * rb, nq, lane, s_tab, xq, mt_xq_s, s_tok, tmp);
+        if (lane == 0) {
 #pragma unroll
-                    for (int q = 0; q < 4; ++q) {
-                        sumi = __dp4a(g0[q], xv.u[2 * q + 0], sumi);
-                        sumi = __dp4a(g1[q], xv.u[2 * q + 1], sumi);
-                    }
-                    a[m] += (bd * xv.d) * ((sumi * ls) / 8);
-                }
-            };
-            do_row_m(rows[0], acc0);
-            do_row_m(rows[1], acc1);
-            do_row_m(rows[2], acc2);
-            do_row_m(rows[3], acc3);
+            for (int m = 0; m < CNT; ++m) su[m][warp * 2 + 0] = tmp[m];
+        }
+        gu_iq2xxs_row<CNT>(blob + (size_t) (n_ff + r0 + 1) * rb, nq, lane, s_tab, xq, mt_xq_s, s_tok, tmp);
+        if (lane == 0) {
+#pragma unroll
+            for (int m = 0; m < CNT; ++m) su[m][warp * 2 + 1] = tmp[m];
         }
     }
-
-#pragma unroll
-    for (int m = 0; m < CNT; ++m) {
-        const float v0 = warp_sum(acc0[m]);
-        const float v1 = warp_sum(acc1[m]);
-        const float v2 = warp_sum(acc2[m]);
-        const float v3 = warp_sum(acc3[m]);
-        if (lane == 0) {
-            sg[warp * 2 + 0] = v0;
-            sg[warp * 2 + 1] = v1;
-            su[warp * 2 + 0] = v2;
-            su[warp * 2 + 1] = v3;
-        }
-        __syncthreads();
-        if (warp == 0) {
-            const float g = fminf(sg[lane], limit);
-            const float u_v = fminf(fmaxf(su[lane], -limit), limit);
-            q8_1_store_warp((g / (1.0f + expf(-g))) * u_v,
-                            hq + (size_t) s_tok[m] * mt_hq_s + (size_t) s_ei[m] * (size_t) (n_ff / 32) + chunk,
-                            lane);
-        }
-        if (m + 1 < CNT) __syncthreads();
+    __syncthreads();
+    if (warp < CNT) {
+        const float g = fminf(sg[warp][lane], limit);
+        const float u_v = fminf(fmaxf(su[warp][lane], -limit), limit);
+        q8_1_store_warp((g / (1.0f + expf(-g))) * u_v,
+                        hq + (size_t) s_tok[warp] * mt_hq_s + (size_t) s_ei[warp] * (size_t) (n_ff / 32) + chunk,
+                        lane);
     }
 }
 
@@ -471,7 +486,7 @@ moe_gate_up_iq2xxs_dedup_kernel(glmf::MoeDev d, int k, int n_embd, int n_ff, flo
     __shared__ int s_cnt;
     __shared__ uint64_t s_ptr;
     __shared__ uint64_t s_tab[256];
-    __shared__ float sg[32], su[32];
+    __shared__ float sg[4][32], su[4][32];
 
     const int n_all = T * k;
     if (tid < n_all) {
@@ -512,22 +527,17 @@ moe_gate_up_iq2xxs_dedup_kernel(glmf::MoeDev d, int k, int n_embd, int n_ff, flo
 
     const uint8_t* blob = (const uint8_t*) s_ptr;
     const size_t rb = (size_t) (n_embd / 256) * sizeof(block_iq2_xxs);
-    const uint8_t* rows[4];
     const int r0 = chunk * 32 + warp * 2;
-    rows[0] = blob + (size_t) (r0 + 0) * rb;
-    rows[1] = blob + (size_t) (r0 + 1) * rb;
-    rows[2] = blob + (size_t) (n_ff + r0 + 0) * rb;
-    rows[3] = blob + (size_t) (n_ff + r0 + 1) * rb;
     const int nq = n_embd / 32;
 
     if (cnt == 1)
-        gu_iq2xxs_run<1>(rows, nq, lane, warp, chunk, n_ff, limit, s_tab, xq, d.mt_xq_s, hq, d.mt_hq_s, s_tok, s_ei, sg, su);
+        gu_iq2xxs_run<1>(blob, rb, r0, nq, lane, warp, chunk, n_ff, limit, s_tab, xq, d.mt_xq_s, hq, d.mt_hq_s, s_tok, s_ei, sg, su);
     else if (cnt == 2)
-        gu_iq2xxs_run<2>(rows, nq, lane, warp, chunk, n_ff, limit, s_tab, xq, d.mt_xq_s, hq, d.mt_hq_s, s_tok, s_ei, sg, su);
+        gu_iq2xxs_run<2>(blob, rb, r0, nq, lane, warp, chunk, n_ff, limit, s_tab, xq, d.mt_xq_s, hq, d.mt_hq_s, s_tok, s_ei, sg, su);
     else if (cnt == 3)
-        gu_iq2xxs_run<3>(rows, nq, lane, warp, chunk, n_ff, limit, s_tab, xq, d.mt_xq_s, hq, d.mt_hq_s, s_tok, s_ei, sg, su);
+        gu_iq2xxs_run<3>(blob, rb, r0, nq, lane, warp, chunk, n_ff, limit, s_tab, xq, d.mt_xq_s, hq, d.mt_hq_s, s_tok, s_ei, sg, su);
     else
-        gu_iq2xxs_run<4>(rows, nq, lane, warp, chunk, n_ff, limit, s_tab, xq, d.mt_xq_s, hq, d.mt_hq_s, s_tok, s_ei, sg, su);
+        gu_iq2xxs_run<4>(blob, rb, r0, nq, lane, warp, chunk, n_ff, limit, s_tab, xq, d.mt_xq_s, hq, d.mt_hq_s, s_tok, s_ei, sg, su);
 }
 
 } // namespace

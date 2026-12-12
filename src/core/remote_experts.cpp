@@ -583,7 +583,7 @@ bool GlmExpertHelper::win_post(int gu_type, int d_type, size_t down_off, float l
             }
             if (ne[t] > 0) std::memcpy(win_h_ + (size_t) t * xb, x[t], xb);
         }
-        g_warm.touch(device_);
+        if (!peer_ready()) g_warm.touch(device_);
         DeviceScope scope(device_);
         if (!scope.ok) { err = scope.error(device_); return false; }
         for (int t = 0; t < T; ++t)
@@ -766,7 +766,7 @@ bool GlmExpertHelper::win_run(int gu_type, int d_type, size_t down_off, float li
         }
         if (c.ne[t] > 0) std::memcpy(win_h_ + (size_t) t * xb, x + (size_t) t * hlink::kMaxEmbd, xb);
     }
-    g_warm.touch(device_);
+    if (!peer_ready()) g_warm.touch(device_);
     DeviceScope scope(device_);
     if (!scope.ok) { err = scope.error(device_); return false; }
     const auto t0 = std::chrono::steady_clock::now();
@@ -936,7 +936,7 @@ bool GlmExpertHelper::start(const maya::kernels::exl3::ExpertLayout* xl, int gu_
         claim.keep = true;
         return true;
     }
-    if (integrated_) g_warm.touch(device_);
+    if (integrated_ && !peer_ready()) g_warm.touch(device_);
     DeviceScope scope(device_);
     if (!scope.ok) { err = scope.error(device_); return false; }
     const auto t0 = std::chrono::steady_clock::now();

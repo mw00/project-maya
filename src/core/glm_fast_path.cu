@@ -26,6 +26,7 @@
 #if defined(MAYA_USE_HIP)
 #include "maya/kernels/glm_hip_hc.hpp"
 #include "maya/kernels/glm_hip_down.hpp"
+#include "maya/kernels/glm_hip_kda.hpp"
 #endif
 #include "maya/core/glm_dsa_split.hpp"   // glm-dsa B6.3
 #include "maya/core/glm_dsa_spec.hpp"   // glm-dsa B11.2 / B11.3
@@ -8095,7 +8096,10 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
             k.n_head = g.n_head;
             k.head_dim = g.kda_head_dim;
             k.d_conv = g.d_conv;
-            gf::kda_prep(k, s);
+#if defined(MAYA_USE_HIP)
+            if (!maya::kernels::glm_hip_kda::kda_prep(k, s))
+#endif
+                gf::kda_prep(k, s);
             if (F->prof_on) F->mark("kda_prep");
             gf::kda_rec(F->conv[0], F->conv[1], F->conv[2], F->g1, pbeta, state_ + kda_S_[(size_t) il], F->g2,
                         Ly.ssm_norm, g.norm_eps, g.n_head, g.kda_head_dim, F->gated_q, s);
