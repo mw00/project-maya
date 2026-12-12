@@ -1071,7 +1071,9 @@ bool GlmExpertHelper::finish(std::string& err, bool split) {
 
 void GlmExpertHelper::peer_abort() {
     if (peer_mb_host_ != nullptr) {
-        __atomic_store_n((uint32_t*) &peer_mb_host_->abort_flag, 1u, __ATOMIC_RELEASE);
+        std::atomic_thread_fence(std::memory_order_release);
+        peer_mb_host_->abort_flag = 1u;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
     }
 }
 
