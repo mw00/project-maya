@@ -3,15 +3,20 @@
 #include "maya/core/expert_cache.hpp"
 #include "maya/core/expert_source.hpp"
 #include "maya/core/glm_helper_link.hpp"
+#include "maya/core/graph.hpp"
 #include "maya/kernels/exl3.hpp"
 #include "maya/kernels/glm_fast.hpp"
+#include "maya/kernels/glm_hip_mailbox.hpp"
 
 #include <cuda_runtime.h>
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -28,7 +33,8 @@ public:
     /// exl3: the experts are an EXL3 pack's (compute_exl3): the helper stream's EXL3 scratch is made here, before
     /// reserve() measures the free VRAM
     bool open(int device, int n_embd, int n_ff,
-              const std::vector<std::pair<void*, size_t>>& regions, std::string& err, bool exl3 = false);
+              const std::vector<std::pair<void*, size_t>>& regions, std::string& err, bool exl3 = false,
+              int lead_device = -1);
     bool reserve(int keys, size_t requested_bytes, std::string& err);
     bool insert(int key, const uint8_t* host, size_t bytes, size_t stride, std::string& err);
     bool replace(int out, int in, const uint8_t* host, std::string& err);
@@ -70,7 +76,10 @@ public:
     /// route's order, its input row x[t].  win_post sends the call, win_wait waits for it and copies each token's
     /// sum into out[t] (tokens with ne[t] == 0: left alone) - compute()'s result for that token, bit for bit (the
     /// same kernels; every token's arithmetic its own).  One call at a time, as enqueue / wait.
-    int win_cap() const { return link_ && ctl_ != nullptr && (ctl_->caps & hlink::kCapWin) ? hlink::kWinTokens : 0; }
+    int win_cap() const {
+        if (link_) return ctl_ != nullptr && (ctl_->caps & hlink::kCapWin) ? hlink::kWinTokens : 0;
+        return win_z_ != nullptr ? hlink::kWinTokens : 0;
+    }
     bool win_post(int gu_type, int d_type, size_t down_off, float limit, int T, const int* ne, const int* keys,
                   const float* w, const float* const* x, std::string& err);
     bool win_wait(int T, const int* ne, float* const* out, std::string& err);
@@ -94,7 +103,34 @@ public:
     /// chunk at most (0: none), the exchange's arrays in this process (pf_out_dev: out as this GPU reads it),
     /// pf_post sends the layer (keys/cnts/rtok/pos/rw/x filled), pf_wait waits for out.
     int pf_cap() const { return pf_cap_; }
+    bool pf_ready() const { return (link_ || pf_local_) && pf_cap_ > 0; }
+    bool pf_local() const { return pf_local_; }
+    bool pf_out_fp16() const {
+        if (!pf_local_) return false;
+        static const bool on = [] {
+            const char* v = std::getenv("MAYA_GLM_PF_OUT_FP16");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        return on;
+    }
+    bool pf_x_quant() const {
+        if (!pf_local_) return false;
+        static const bool on = [] {
+            const char* v = std::getenv("MAYA_GLM_PF_X_QUANT");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        return on;
+    }
+    bool in_tier(const void* p, size_t bytes) const {
+        if (link_) return hlink::in_shared(p, bytes);
+        for (const auto& r : regions_) {
+            const uintptr_t off = (uintptr_t) p - (uintptr_t) r.host;
+            if ((uintptr_t) p >= (uintptr_t) r.host && off <= r.bytes && bytes <= r.bytes - off) return true;
+        }
+        return false;
+    }
     bool pf_pair_ok(int gu, int d) const {   // (the helper has a prompt product for a layer of these expert types)
+        if (pf_local_) return pf_mode(gu, d) >= 0;
         return link_ && ctl_ != nullptr && gu >= 0 && gu < 64 && d >= 0 && d < 64 &&
                hlink::pf_pair_mode(ctl_->pf_types[gu], ctl_->pf_types[d]) >= 0;
     }
@@ -108,7 +144,9 @@ public:
     int pf_slot_cap() const { return pf_cap_ / 2; }
     float* pf_x(int slot = 0) const { return (float*) pf_at(slot, &hlink::PfLayout::x, pf_); }
     const float* pf_out(int slot = 0) const { return (const float*) pf_at(slot, &hlink::PfLayout::out, pf_); }
-    const float* pf_out_dev(int slot = 0) const { return (const float*) pf_at(slot, &hlink::PfLayout::out, pf_dev_); }
+    const float* pf_out_dev(int slot = 0) const {
+        return (const float*) pf_at(slot, &hlink::PfLayout::out, pf_local_ ? pf_lead_dev_ : pf_dev_);
+    }
     int32_t* pf_pos(int slot = 0) const { return (int32_t*) pf_at(slot, &hlink::PfLayout::pos, pf_); }
     float* pf_rw(int slot = 0) const { return (float*) pf_at(slot, &hlink::PfLayout::rw, pf_); }
     int32_t* pf_rtok(int slot = 0) const { return (int32_t*) pf_at(slot, &hlink::PfLayout::rtok, pf_); }
@@ -118,6 +156,9 @@ public:
                  std::string& err, int slot = 0,
                  const maya::kernels::exl3::ExpertLayout* xl = nullptr);
     bool pf_wait(std::string& err, double* helper_ms = nullptr);
+    bool pf_run_local(int gu_type, int d_type, size_t down_off, float limit, bool dsa, int T, int K, int n, int rows,
+                      int r0, const uint8_t* const* blobs, std::string& err, int slot = 0,
+                      double* helper_ms = nullptr);
     /// Helper side (the helper program): the exchange mapped here (registered with this GPU), then one layer's call.
     bool pf_attach(uint8_t* host, size_t bytes, int cap_tokens, std::string& err);
     /// blobs: the n experts' blobs in this process (the helper program translated the lead's addresses); any expert
@@ -131,6 +172,23 @@ public:
     /// helper program: pf_run_x3's scratch and BLAS handle made now (kOpen of an EXL3 pack) rather than at the first
     /// prompt call - the first prompt then waits on no allocation
     bool pf_x3_init(std::string& err);
+
+    /// Direct GPU-to-GPU coherent peer mailbox + 42-layer peer HIP graph (HIP integrated helper only).
+    bool peer_open(int lead_dev, const std::vector<maya::kernels::glm_hip_mb::PeerLayerDesc>& layers, std::string& err);
+    void peer_open_draft(const maya::kernels::glm_hip_mb::PeerLayerDesc& draft_layer);
+    bool peer_launch(int T, uint32_t base_seq, std::string& err);
+    bool peer_launch_draft(uint32_t seq, std::string& err);
+    void peer_abort();
+    bool peer_ready() const { return peer_mb_host_ != nullptr && !peer_layers_.empty(); }
+    bool peer_draft_ready() const { return peer_mb_host_ != nullptr && peer_draft_ready_; }
+    int peer_layer_count() const { return (int) peer_layers_.size(); }
+    maya::kernels::glm_hip_mb::PeerMailbox* peer_mb_host() const { return peer_mb_host_; }
+    maya::kernels::glm_hip_mb::PeerMailbox* peer_mb_lead() const { return peer_mb_lead_; }
+    void fill_dev_ptrs(std::vector<unsigned long long>& out) const {
+        out.assign(slots_.size(), 0ull);
+        for (size_t k = 0; k < slots_.size(); ++k)
+            if (owned_[k] != 0) out[k] = (unsigned long long) slots_[k].device;
+    }
 
 private:
     bool start(const maya::kernels::exl3::ExpertLayout* xl, int gu_type, int d_type, size_t down_off, float limit,
@@ -164,10 +222,39 @@ private:
         return base + b + L.*field;
     }
     uint8_t* pf_dev_ = nullptr;
+    uint8_t* pf_lead_dev_ = nullptr;
+    bool pf_local_ = false;
+    int lead_device_ = -1;
     hlink::PfLayout pf_lay_{0, 0};
     size_t pf_bytes_ = 0;
     int pf_cap_ = 0, pf_fd_ = -1;
     bool pf_registered_ = false;
+    // in-process async window call state
+    int win_pend_T_ = 0, win_pend_experts_ = 0, win_pend_distinct_ = 0, win_pend_way_ = 0;
+    size_t win_pend_bytes_ = 0;
+    int win_pend_ne_[hlink::kWinTokens] = {};
+    bool win_pend_launched_ = false;
+    // in-process async prompt call state (persistent worker thread so lead + helper overlap cleanly)
+    struct PfLocalJob {
+        int gu_type = 0, d_type = 0;
+        size_t down_off = 0;
+        float limit = 0.0f;
+        bool dsa = false;
+        int T = 0, K = 0, n = 0, rows = 0, r0 = 0, slot = 0;
+        std::vector<const uint8_t*> blobs;
+    };
+    std::mutex pf_mtx_;
+    std::condition_variable pf_cv_;
+    std::thread pf_thr_;
+    PfLocalJob pf_job_;
+    bool pf_thr_stop_ = false;
+    bool pf_job_pending_ = false;
+    bool pf_job_done_ = false;
+    bool pf_job_ok_ = true;
+    std::string pf_job_err_;
+    double pf_local_ms_ = 0.0;
+    void pf_worker_loop();
+    void pf_worker_stop();
     // helper side: the prompt scratch (rows a window at most), the window bounds (mapped), the MMQ context
     void* pf_scratch_ = nullptr;
     size_t pf_scratch_bytes_ = 0;
@@ -179,6 +266,8 @@ private:
     // experts' places in the shared tier (mapped, beside the bounds)
     void* pf_fx_ = nullptr;
     int pf_fx_T_ = 0;
+    float* pf_out_vram_ = nullptr;
+    int pf_out_vram_T_ = 0;
     uint64_t* pf_off_h_ = nullptr;
     uint64_t* pf_off_d_ = nullptr;
     void* pf_x3_blas_ = nullptr;      // (pf_run_x3) its BLAS handle, FP16 scratch and rows window
@@ -228,6 +317,26 @@ private:
     unsigned long long win_once_calls_ = 0;
     double win_ms_ = 0, win_post_ms_ = 0;
     std::chrono::steady_clock::time_point win_t0_{};
+    // Direct GPU-to-GPU coherent peer mailbox + per-T 42-layer peer HIP graphs
+    maya::kernels::glm_hip_mb::PeerMailbox* peer_mb_host_ = nullptr;
+    maya::kernels::glm_hip_mb::PeerMailbox* peer_mb_lead_ = nullptr;
+    maya::kernels::glm_hip_mb::PeerMailbox* peer_mb_hlp_ = nullptr;
+    cudaStream_t peer_stream_ = nullptr;
+    uint32_t* peer_base_seq_d_ = nullptr;
+    uint64_t* peer_plan_ptr_d_ = nullptr;
+    float* peer_plan_w_d_ = nullptr;
+    uint8_t* peer_xq_d_ = nullptr;
+    uint8_t* peer_hq_d_ = nullptr;
+    float* peer_out_d_ = nullptr;
+    int* peer_skip_d_ = nullptr;
+    std::vector<maya::kernels::glm_hip_mb::PeerLayerDesc> peer_layers_;
+    maya::kernels::glm_hip_mb::PeerLayerDesc peer_draft_layer_{};
+    bool peer_draft_ready_ = false;
+    CapturedGraph peer_graph_[maya::kernels::glm_hip_mb::kMaxTok + 1];
+    CapturedGraph peer_draft_graph_;
+    bool peer_graph_failed_ = false;
+    void peer_close();
+
     // MAYA_GLM_PROF: each call's host time and its stages' GPU time, summed; printed when the helper closes
     bool prof_ = false;
     cudaEvent_t ev_[6] = {};
@@ -247,7 +356,7 @@ public:
 
     /// Initialise the device before the host expert arena registers
     /// tens of GiB of portable mapped memory with CUDA.
-    static bool preflight(int device, double& free_gib, std::string& err);
+    static bool preflight(int device, double& free_gib, std::string& err, bool allow_dev0 = false);
     bool open(int device, int slots, int64_t layers, int64_t experts,
               const std::vector<std::pair<int32_t, int32_t>>& ranked,
               const ExpertCache& primary, ExpertSource& source,

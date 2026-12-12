@@ -2246,7 +2246,11 @@ bool Glm5Model::load_pack_place(const std::string& pack_dir, int64_t max_ctx, st
         }
         helper = std::atoi(h);
         double free_gib = 0;
+#if defined(MAYA_USE_HIP)
+        if (!RemoteExperts::preflight(helper, free_gib, err, true)) return false;
+#else
         if (!RemoteExperts::preflight(helper, free_gib, err)) return false;
+#endif
         if (spec.empty() || spec == "0") return load_pack(pack_dir, max_ctx, err);
     }
     const auto ints = [](const std::string& s, std::vector<int>& out) {
@@ -2286,6 +2290,60 @@ bool Glm5Model::load_pack_place(const std::string& pack_dir, int64_t max_ctx, st
             if (kv_auto) glm_dsa_kv_fixed(pack_dir, max_ctx, {devs.empty() ? 0 : devs[0]}, {});
             return load_pack(pack_dir, max_ctx, err, devs.empty() ? 0 : devs[0]);
         }
+#if defined(MAYA_USE_HIP)
+        // Heterogeneous HIP Lead (fast discrete GPU) + Integrated Expert Helper (large unified APU):
+        // auto-selected on --layer-split auto when one GPU is discrete and the peer is a larger-memory APU.
+        if (helper < 0 && devs.size() == 2 && g_.mhc() && !std::ifstream(pack_dir + "/exl3.txt").good()) {
+            const char* hsh = getenv("MAYA_GLM_HIP_SPLIT_HELPER");
+            const bool allow = hsh == nullptr || std::atoi(hsh) != 0;
+            if (allow) {
+                int cur = 0;
+                cudaGetDevice(&cur);
+                struct DevCap {
+                    int dev = -1, integrated = 0;
+                    double total = 0, free = 0, bw = 0;
+                    std::string name;
+                } dc[2];
+                for (int i = 0; i < 2; ++i) {
+                    dc[i].dev = devs[(size_t) i];
+                    cudaSetDevice(dc[i].dev);
+                    size_t fr = 0, tot = 0;
+                    if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) cudaGetLastError();
+                    int integ = 0, khz = 0, bits = 0;
+                    if (cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, dc[i].dev) != cudaSuccess) integ = 0;
+                    if (cudaDeviceGetAttribute(&khz, cudaDevAttrMemoryClockRate, dc[i].dev) != cudaSuccess) khz = 0;
+                    if (cudaDeviceGetAttribute(&bits, cudaDevAttrGlobalMemoryBusWidth, dc[i].dev) != cudaSuccess) bits = 0;
+                    cudaDeviceProp prop{};
+                    if (cudaGetDeviceProperties(&prop, dc[i].dev) == cudaSuccess) dc[i].name = prop.name;
+                    cudaGetLastError();
+                    dc[i].integrated = integ;
+                    dc[i].total = (double) tot;
+                    dc[i].free = (double) fr;
+                    dc[i].bw = 2.0 * (double) khz * 1e3 * (double) bits / 8.0;
+                }
+                cudaSetDevice(cur);
+                int li = -1, pi = -1;
+                if (dc[0].integrated == 0 && dc[1].integrated != 0) { li = 0; pi = 1; }
+                else if (dc[1].integrated == 0 && dc[0].integrated != 0) { li = 1; pi = 0; }
+                if (li >= 0 && pi >= 0 &&
+                    dc[pi].total > dc[li].total * 1.5 &&
+                    dc[li].free >= 12.0 * 1073741824.0 &&
+                    (dc[li].bw <= 0.0 || dc[pi].bw <= 0.0 || dc[li].bw > dc[pi].bw * 1.4)) {
+                    double hfree = 0.0;
+                    if (RemoteExperts::preflight(dc[pi].dev, hfree, err, true)) {
+                        auto_helper_dev_ = dc[pi].dev;
+                        std::fprintf(stderr,
+                                     "glm hip split: auto-selected lead CUDA%d (%s, %.1f GiB) + integrated expert "
+                                     "helper CUDA%d (%s, %.1f GiB) (MAYA_GLM_HIP_SPLIT_HELPER=0 to disable)\n",
+                                     dc[li].dev, dc[li].name.c_str(), dc[li].total / 1073741824.0,
+                                     dc[pi].dev, dc[pi].name.c_str(), dc[pi].total / 1073741824.0);
+                        return load_pack(pack_dir, max_ctx, err, dc[li].dev);
+                    }
+                    err.clear();
+                }
+            }
+        }
+#endif
         if (devs.size() == 2 && getenv("MAYA_GLM_DEVS") == nullptr)
             if (const char* d1 = getenv("MAYA_GLM_DEV1")) devs[1] = std::atoi(d1);
         // --layer-split auto: Strata's split search over two to four GPUs (and over more for a DFlash drafter's
@@ -3851,7 +3909,7 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
     // (the pipelined speculative decode is a two-part one: a longer split leaves the block unloaded; one GPU loads it
     // for the one-GPU MTP decode - glm_mtp.cu: by default on the Strix / Gorgon Halo APUs)
     // (glm-dsa too since L1-4: its NextN cache rows and the verify window run glm-dsa's own caches)
-    const bool mtp_one = l0_ == 0 && mtp_decode_wanted(dev_, n_parts_, g_.arch == GlmArch::GlmDsa);
+    const bool mtp_one = l0_ == 0 && mtp_decode_wanted(dev_, n_parts_, g_.arch == GlmArch::GlmDsa, auto_helper_dev_ >= 0);
     if (fast_mode_ && l1_ == g_.n_layers && (g_.nextn > 0 || mtp_extra) && !tp_on() &&
         !maya::platform::env_switch("MAYA_GLM_NO_MTP") &&
         (l0_ > 0 || getenv("MAYA_GLM_MTP") != nullptr || mtp_one)) {   // any split: the speculative decode, 2+ parts

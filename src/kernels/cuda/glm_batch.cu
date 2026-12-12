@@ -2184,15 +2184,17 @@ __device__ __forceinline__ int mla2_wmma_row(int i, int hi) {
 // through WMMA with FP32 accumulation, retaining substantially more precision
 // than a single FP16 attention product. FP16 latents are loaded directly;
 // INT8 records are expanded to the same FP16 tile, shared by QK and PV.
+// Padded sl[16][520] eliminates 16-way LDS bank conflicts; pre[4] prefetches
+// the next 16 cells across QK+softmax+PV (0-ULP identical to unpadded).
 __global__ void __launch_bounds__(256) mla_attn_wmma2_kernel(
         const float* __restrict__ q_abs, const uint16_t* __restrict__ lat,
         const int* __restrict__ cells_all, const int* __restrict__ n_sel_arr,
         int n_sel_max, int n_head, float scale, float* __restrict__ ctx, bool q8) {
-    __shared__ __align__(16) _Float16 sl[16][512];
+    constexpr int SL_LD = 520;
+    __shared__ __align__(16) _Float16 sl[16][SL_LD];
     __shared__ __align__(16) _Float16 ph[16][16], pl[16][16];
     __shared__ float scores[8][16][16], qi[8][16];
     __shared__ float sm[16], denom[16], rescale[16];
-    __shared__ int cells[16];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
     const int t = blockIdx.x, h0 = blockIdx.y * 16, ns = n_sel_arr[t];
     const int* cl = cells_all + (size_t)t * n_sel_max;
@@ -2215,17 +2217,27 @@ __global__ void __launch_bounds__(256) mla_attn_wmma2_kernel(
         }
     mla2_f8 acc[4] = {};
     if (tid < 16) { sm[tid] = -INFINITY; denom[tid] = 0; }
+    uint4 pre[4];
+    const auto issue = [&](int c0) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int i = tid + 256 * k, r = i >> 6, c8 = i & 63;
+            const int cell = c0 + r < ns ? cl[c0 + r] : -1;
+            pre[k] = cell < 0 ? make_uint4(0, 0, 0, 0)
+                : q8 ? lat8_h8(lat8_rec(lat, 512, cell), 512, c8)
+                     : *(const uint4*)(lat + (size_t)cell * 512 + c8 * 8);
+        }
+    };
+    if (ns > 0) issue(0);
     for (int s0 = 0; s0 < ns; s0 += 16) {
         __syncthreads();
-        if (tid < 16) cells[tid] = s0 + tid < ns ? cl[s0 + tid] : -1;
-        __syncthreads();
-        for (int i = tid; i < 16 * 512 / 8; i += 256) {
-            const int r = i / 64, col = (i % 64) * 8, cell = cells[r];
-            *(uint4*)(&sl[r][col]) = cell < 0 ? make_uint4(0, 0, 0, 0)
-                : q8 ? lat8_h8(lat8_rec(lat, 512, cell), 512, col / 8)
-                     : *(const uint4*)(lat + (size_t)cell * 512 + col);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int i = tid + 256 * k, r = i >> 6, c8 = i & 63;
+            *(uint4*)(&sl[r][c8 * 8]) = pre[k];
         }
         __syncthreads();
+        if (s0 + 16 < ns) issue(s0 + 16);
         mla2_f8 dot = {};
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
@@ -2243,7 +2255,8 @@ __global__ void __launch_bounds__(256) mla_attn_wmma2_kernel(
         float v = 0;
 #pragma unroll
         for (int w = 0; w < 8; ++w) v += scores[w][r][col];
-        v = cells[col] < 0 ? -INFINITY : v * scale;
+        const bool valid = s0 + col < ns && cl[s0 + col] >= 0;
+        v = valid ? v * scale : -INFINITY;
         float m = v;
 #pragma unroll
         for (int o = 8; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
@@ -2281,6 +2294,131 @@ __global__ void __launch_bounds__(256) mla_attn_wmma2_kernel(
             const int r = mla2_wmma_row(i, hi);
             const float inv = denom[r] > 0 ? 1 / denom[r] : 0;
             ctx[((size_t)t * n_head + h0 + r) * 512 + wave * 64 + nt * 16 + l16] = acc[nt][i] * inv;
+        }
+}
+
+// 32 heads per block (2x fewer INT8 latent dequants/loads and shared PV loads),
+// per-wave-quarter exponent-scaled FP16 Q + FP16 P with FP32 accumulation and online softmax.
+__global__ void __launch_bounds__(256) mla_attn_wmma2_32h_kernel(
+        const float* __restrict__ q_abs, const uint16_t* __restrict__ lat,
+        const int* __restrict__ cells_all, const int* __restrict__ n_sel_arr,
+        int n_sel_max, int n_head, float scale, float* __restrict__ ctx, bool q8) {
+    constexpr int SL_LD = 520;
+    __shared__ __align__(16) _Float16 sl[16][SL_LD];
+    __shared__ __align__(16) _Float16 p_sm[2][16][16];
+    __shared__ float scores[8][16][16], qi[2][8][16];
+    __shared__ float sm[2][16], denom[2][16], rescale[2][16];
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
+    const int t = blockIdx.x, h0 = blockIdx.y * 32, ns = n_sel_arr[t];
+    const int* cl = cells_all + (size_t)t * n_sel_max;
+
+    mla2_h16 q0[4], q1[4];
+    for (int hg = 0; hg < 2; ++hg) {
+        const float* qr = q_abs + ((size_t)t * n_head + h0 + hg * 16 + l16) * 512 + wave * 64;
+        float mx = 0;
+#pragma unroll
+        for (int k = 0; k < 64; ++k) mx = fmaxf(mx, fabsf(qr[k]));
+        int ex = 0;
+        if (mx > 0) { frexpf(mx, &ex); ex = max(-60, min(60, 14 - ex)); }
+        const float f = ldexpf(1.0f, ex);
+        if (hi == 0) qi[hg][wave][l16] = ldexpf(1.0f, -ex);
+#pragma unroll
+        for (int k = 0; k < 4; ++k)
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const _Float16 hv = (_Float16)(qr[16 * k + j] * f);
+                if (hg == 0) q0[k][j] = hv; else q1[k][j] = hv;
+            }
+    }
+    mla2_f8 acc0[4] = {}, acc1[4] = {};
+    if (tid < 32) { sm[tid >> 4][tid & 15] = -INFINITY; denom[tid >> 4][tid & 15] = 0; }
+    uint4 pre[4];
+    const auto issue = [&](int c0) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int i = tid + 256 * k, r = i >> 6, c8 = i & 63;
+            const int cell = c0 + r < ns ? cl[c0 + r] : -1;
+            pre[k] = cell < 0 ? make_uint4(0, 0, 0, 0)
+                : q8 ? lat8_h8(lat8_rec(lat, 512, cell), 512, c8)
+                     : *(const uint4*)(lat + (size_t)cell * 512 + c8 * 8);
+        }
+    };
+    if (ns > 0) issue(0);
+    for (int s0 = 0; s0 < ns; s0 += 16) {
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int i = tid + 256 * k, r = i >> 6, c8 = i & 63;
+            *(uint4*)(&sl[r][c8 * 8]) = pre[k];
+        }
+        __syncthreads();
+        if (s0 + 16 < ns) issue(s0 + 16);
+        mla2_f8 dot0 = {}, dot1 = {};
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const mla2_h16 b = *(const mla2_h16*)(&sl[l16][wave * 64 + 16 * k]);
+            dot0 = mla2_wmma(q0[k], b, dot0);
+            dot1 = mla2_wmma(q1[k], b, dot1);
+        }
+        const int r = tid >> 4, col = tid & 15;
+        const bool valid = s0 + col < ns && cl[s0 + col] >= 0;
+#pragma unroll
+        for (int hg = 0; hg < 2; ++hg) {
+            const mla2_f8 dt = (hg == 0) ? dot0 : dot1;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int row = mla2_wmma_row(i, hi);
+                scores[wave][row][l16] = dt[i] * qi[hg][wave][row];
+            }
+            __syncthreads();
+            float v = 0;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) v += scores[w][r][col];
+            v = valid ? v * scale : -INFINITY;
+            float m = v;
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+            const float old_m = sm[hg][r], new_m = fmaxf(old_m, m);
+            const float p = v == -INFINITY ? 0 : expf(v - new_m);
+            float sum = p;
+#pragma unroll
+            for (int o = 8; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+            p_sm[hg][r][col] = (_Float16)p;
+            if (col == 0) {
+                const float sc = old_m == -INFINITY ? 0 : expf(old_m - new_m);
+                rescale[hg][r] = sc; denom[hg][r] = denom[hg][r] * sc + sum; sm[hg][r] = new_m;
+            }
+            __syncthreads();
+        }
+        const mla2_h16 a0 = *(const mla2_h16*)p_sm[0][l16];
+        const mla2_h16 a1 = *(const mla2_h16*)p_sm[1][l16];
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int rr = mla2_wmma_row(i, hi);
+                acc0[nt][i] *= rescale[0][rr];
+                acc1[nt][i] *= rescale[1][rr];
+            }
+            mla2_h16 b;
+#pragma unroll
+            for (int k = 0; k < 16; ++k) b[k] = sl[k][wave * 64 + nt * 16 + l16];
+            acc0[nt] = mla2_wmma(a0, b, acc0[nt]);
+            acc1[nt] = mla2_wmma(a1, b, acc1[nt]);
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            asm volatile("" :: "v"(acc0[nt][i]));
+            asm volatile("" :: "v"(acc1[nt][i]));
+            const int r = mla2_wmma_row(i, hi);
+            const float inv0 = denom[0][r] > 0 ? 1 / denom[0][r] : 0;
+            const float inv1 = denom[1][r] > 0 ? 1 / denom[1][r] : 0;
+            ctx[((size_t)t * n_head + h0 + r) * 512 + wave * 64 + nt * 16 + l16] = acc0[nt][i] * inv0;
+            ctx[((size_t)t * n_head + h0 + 16 + r) * 512 + wave * 64 + nt * 16 + l16] = acc1[nt][i] * inv1;
         }
 }
 
@@ -3252,7 +3390,7 @@ void mla_attn_f16q(const uint16_t* q16, const uint16_t* lat, const int* cells, c
 }
 
 bool mla_wmma2_supported() { const int a = mla_wmma2_arch(); return a == 1 || a == 2 || a == 4; }
-bool mla_wmma2_default() { const int a = mla_wmma2_arch(); return a == 1 || a == 4; }
+bool mla_wmma2_default() { const int a = mla_wmma2_arch(); return a == 1 || a == 2 || a == 4; }
 bool mla_mfma_supported() { return mla_wmma2_arch() == 5; }
 
 void mla_attn_wmma2(const float* q_abs, const uint16_t* lat, const int* cells, const int* n_sel, int n_sel_max,
@@ -3266,8 +3404,19 @@ void mla_attn_wmma2(const float* q_abs, const uint16_t* lat, const int* cells, c
     const dim3 grid((unsigned) T, (unsigned) (n_head / 16));
     if (mla_wmma2_arch() == 5)
         mla_attn_mfma_kernel<<<grid, 256, 0, s>>>(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8);
-    else
-        mla_attn_wmma2_kernel<<<grid, 256, 0, s>>>(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8);
+    else {
+        static const bool use_32h = [] {
+            const char* v = std::getenv("MAYA_GLM_MLA_W2_32H");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        if (use_32h && lat_q8 && n_head % 32 == 0) {
+            const dim3 grid32((unsigned) T, (unsigned) (n_head / 32));
+            mla_attn_wmma2_32h_kernel<<<grid32, 256, 0, s>>>(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx,
+                                                             lat_q8);
+        } else {
+            mla_attn_wmma2_kernel<<<grid, 256, 0, s>>>(q_abs, lat, cells, n_sel, n_sel_max, n_head, scale, ctx, lat_q8);
+        }
+    }
     check("mla_attn_wmma2");
 }
 #endif

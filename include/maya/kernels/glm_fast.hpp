@@ -307,6 +307,9 @@ constexpr int kSpares = 3;
 struct MoeDev {
     unsigned long long* tab = nullptr;         // [3 tables, see above]
     const uint8_t* helper_owned = nullptr;      // optional GLM helper ownership, checked before primary admission
+    const unsigned long long* helper_ptr = nullptr; // optional [n_keys] helper device pointers (HIP peer mailbox)
+    void* peer_req = nullptr;                   // optional coherent PeerReq* for direct GPU-to-GPU helper dispatch
+    const void* peer_xq = nullptr;              // optional block_q8_1* activation for direct GPU-to-GPU helper dispatch
     int n_keys = 0;                            // N = n_layers * n_expert
     unsigned long long* scratch = nullptr;     // [8] VRAM slots for fetched experts that could not be promoted
     unsigned long long* plan_ptr = nullptr;    // [8]

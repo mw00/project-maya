@@ -6,8 +6,12 @@
 #include "maya/kernels/s2_expert_grouped.hpp"
 #include "maya/kernels/glm_batch.hpp"
 #include "maya/prefill/moe_mmq.hpp"
+#if defined(MAYA_USE_HIP)
+#include "maya/kernels/glm_hip_down.hpp"
+#endif
 #if defined(MAYA_USE_HIP) && defined(MAYA_HIP_PREFILL_FUSED)
 #include "maya/prefill/moe_fused_rdna4.hpp"
+#include "maya/prefill/moe_rdna_f16.hpp"
 #endif
 
 #include <algorithm>
@@ -132,7 +136,11 @@ struct HelperWarm {
     static int mode() {
         static const int m = [] {
             const char* v = std::getenv("MAYA_GLM_HELPER_WARM");
+#if defined(MAYA_USE_HIP)
+            return v == nullptr ? 1 : v[0] == 'a' ? -1 : std::atoi(v);
+#else
             return v == nullptr || v[0] == 'a' ? -1 : std::atoi(v);
+#endif
         }();
         return m;
     }
@@ -207,8 +215,10 @@ HelperWarm g_warm;
 }  // namespace
 
 bool GlmExpertHelper::open(int device, int n_embd, int n_ff,
-                           const std::vector<std::pair<void*, size_t>>& regions, std::string& err, bool exl3) {
+                           const std::vector<std::pair<void*, size_t>>& regions, std::string& err, bool exl3,
+                           int lead_device) {
     close();
+    lead_device_ = lead_device;
     if (device == kLinkDevice) {
         return open_link(n_embd, n_ff, regions, err, exl3);
     }
@@ -294,6 +304,38 @@ bool GlmExpertHelper::open(int device, int n_embd, int n_ff,
             (void) cudaGetLastError();
             if (blk != nullptr) cudaFreeHost(blk);
             if (q != nullptr) cudaFree(q);
+        }
+    }
+    // In-process integrated HIP helper prompt exchange: allows lead GPU (e.g., RX 7900 XTX) and integrated helper
+    // (e.g., Gorgon Halo) to run staggered half-chunk prompt overlap without spawning a separate helper process.
+    if (integrated_ && lead_device_ >= 0 && lead_device_ != device_) {
+        const char* pv = std::getenv("MAYA_GLM_LINK_PROMPT");
+        const char* tv = std::getenv("MAYA_GLM_LINK_PF_TOKENS");
+        const int cap = tv != nullptr ? std::atoi(tv) : 16384;
+        if (!(pv != nullptr && std::strcmp(pv, "0") == 0) && cap > 0) {
+            const size_t xb = hlink::pf_exchange_bytes((size_t) cap, (size_t) n_embd);
+            void *ph = nullptr, *dh = nullptr, *dl = nullptr;
+            bool mapped_ok = false;
+            if (cudaHostAlloc(&ph, xb, cudaHostAllocPortable | cudaHostAllocMapped) == cudaSuccess &&
+                cudaHostGetDevicePointer(&dh, ph, 0) == cudaSuccess) {
+                DeviceScope lead_scope(lead_device_);
+                if (lead_scope.ok && cudaHostGetDevicePointer(&dl, ph, 0) == cudaSuccess) mapped_ok = true;
+            }
+            if (mapped_ok) {
+                pf_ = (uint8_t*) ph;
+                pf_dev_ = (uint8_t*) dh;
+                pf_lead_dev_ = (uint8_t*) dl;
+                pf_lay_ = hlink::PfLayout((size_t) cap, (size_t) n_embd);
+                pf_bytes_ = xb;
+                pf_cap_ = cap;
+                pf_local_ = true;
+                std::fprintf(stderr, "glm helper: in-process prompt exchange %.2f GiB (chunks up to %d tokens): "
+                                     "CUDA%d computes its own experts' prompt rows\n",
+                             xb / 1073741824.0, cap, device_);
+            } else {
+                (void) cudaGetLastError();
+                if (ph != nullptr) cudaFreeHost(ph);
+            }
         }
     }
 #endif
@@ -497,10 +539,93 @@ bool GlmExpertHelper::win_post(int gu_type, int d_type, size_t down_off, float l
     }
     Claim claim{pending_};
     if (win_cap() <= 0 || T < 1 || T > win_cap()) {
-        err = "GLM expert helper link: no window call for this layer";
+        err = "GLM expert helper: no window call for this layer";
         return false;
     }
     win_t0_ = std::chrono::steady_clock::now();
+    if (!link_) {
+#if defined(MAYA_USE_HIP)
+        namespace gf = maya::kernels::glmf;
+        const int E = n_embd_;
+        constexpr int WT = hlink::kWinTokens;
+        int k = 1, experts = 0, distinct = 0;
+        size_t bytes = 0;
+        bool twice = false;
+        const size_t xb = (size_t) E * sizeof(float);
+        const size_t xqb = (size_t) E / 32 * 36, hqb = (size_t) 8 * n_ff_ / 32 * 36;
+        const size_t o_out = (size_t) WT * xb, o_ptr = 2 * (size_t) WT * xb,
+                     o_w = o_ptr + (size_t) WT * 8 * sizeof(unsigned long long);
+        auto* ph = (unsigned long long*) (win_h_ + o_ptr);
+        auto* wh = (float*) (win_h_ + o_w);
+        for (int t = 0; t < T; ++t) {
+            if (ne[t] < 0 || ne[t] > 8) {
+                err = "GLM expert helper: a window token's route width";
+                return false;
+            }
+            win_pend_ne_[t] = ne[t];
+            k = std::max(k, ne[t]);
+            for (int i = 0; i < 8; ++i) {
+                ph[8 * t + i] = 0ull;
+                wh[8 * t + i] = 0.0f;
+                if (i >= ne[t]) continue;
+                const int key = keys[8 * t + i];
+                if (key < 0 || (size_t) key >= slots_.size() || !owns(key)) {
+                    err = "GLM expert helper: expert not owned by helper";
+                    return false;
+                }
+                ph[8 * t + i] = (unsigned long long) slots_[(size_t) key].device;
+                wh[8 * t + i] = w[8 * t + i];
+                bool seen = false;
+                for (int j = 0; j < 8 * t + i && !seen; ++j) seen = ph[j] == ph[8 * t + i];
+                for (int j = 8 * t; j < 8 * t + i; ++j) twice = twice || ph[j] == ph[8 * t + i];
+                if (!seen) bytes += slots_[(size_t) key].bytes, ++distinct;
+                ++experts;
+            }
+            if (ne[t] > 0) std::memcpy(win_h_ + (size_t) t * xb, x[t], xb);
+        }
+        if (!peer_ready()) g_warm.touch(device_);
+        DeviceScope scope(device_);
+        if (!scope.ok) { err = scope.error(device_); return false; }
+        for (int t = 0; t < T; ++t)
+            if (ne[t] > 0)
+                gf::quantize_q8_1((const float*) (win_z_ + (size_t) t * xb), win_q_ + (size_t) t * xqb, E, stream_);
+        gf::MoeDev mm = plan_;
+        mm.plan_ptr = (unsigned long long*) (win_z_ + o_ptr);
+        mm.plan_w = (float*) (win_z_ + o_w);
+        mm.mt_T = T;
+        mm.mt_xq_s = (unsigned int) (xqb / 36);
+        mm.mt_hq_s = (unsigned int) (hqb / 36);
+        mm.mt_sh_hq_s = 0;
+        mm.mt_out_s = (unsigned int) E;
+        mm.mt_cpu_s = 0;
+        static const int once_env = [] {
+            const char* v = std::getenv("MAYA_GLM_WIN_ONCE");
+            return v == nullptr ? 0 : v[0] == 'a' ? -1 : std::atoi(v) != 0 ? 1 : 0;
+        }();
+        const bool once_can = !twice && distinct < experts && T < (int) (sizeof(win_once_) / sizeof(win_once_[0])) &&
+                              gf::win_dedup_shape(gu_type, d_type, T, k);
+        const int way = !once_can ? 0 : once_env >= 0 ? once_env : 0;
+        mm.mt_dedup = way;
+        win_pend_launched_ = gf::moe_experts_multi(gu_type, d_type, mm, k, E, n_ff_, limit, down_off, win_q_,
+                                                   win_q_ + (size_t) WT * xqb, nullptr, 0, nullptr, 0, nullptr,
+                                                   (float*) (win_z_ + o_out), stream_);
+        win_pend_T_ = T;
+        win_pend_experts_ = experts;
+        win_pend_distinct_ = distinct;
+        win_pend_bytes_ = bytes;
+        win_pend_way_ = way;
+        if (!win_pend_launched_) {
+            (void) cudaStreamSynchronize(stream_);
+            err = "GLM expert helper: the window kernels do not take these expert types";
+            return false;
+        }
+        claim.keep = true;
+        return true;
+#else
+        err = "GLM expert helper: no in-process window call in this build";
+        return false;
+#endif
+    }
     auto* c = (hlink::WinCall*) ctl_->stage;
     float* xr = (float*) (ctl_->stage + hlink::win_x_off());
     int k = 1, experts = 0;
@@ -548,6 +673,33 @@ bool GlmExpertHelper::win_wait(int T, const int* ne, float* const* out, std::str
         return false;
     }
     Claim claim{pending_, false};   // (win_post's: released once the helper program answered)
+    if (!link_) {
+        DeviceScope scope(device_);
+        if (!scope.ok) {
+            claim.idle = cudaStreamSynchronize(stream_) == cudaSuccess;
+            err = scope.error(device_);
+            return false;
+        }
+        const cudaError_t done = cudaStreamSynchronize(stream_);
+        claim.idle = done == cudaSuccess;
+        if (!check(done, "helper window finish", err, device_)) return false;
+        const size_t xb = (size_t) n_embd_ * sizeof(float);
+        const size_t o_out = (size_t) hlink::kWinTokens * xb;
+        for (int t = 0; t < T; ++t)
+            if (ne[t] > 0) std::memcpy(out[t], win_h_ + o_out + (size_t) t * xb, xb);
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - win_t0_).count();
+        g_warm.sample(ms, win_pend_experts_);
+        if (prof_) {
+            if (win_pend_way_) ++win_once_calls_;
+            win_ms_ += ms;
+            ++win_calls_;
+            win_tokens_ += (unsigned long long) T;
+            win_experts_ += (unsigned long long) win_pend_experts_;
+            win_distinct_ += (unsigned long long) win_pend_distinct_;
+            win_bytes_ += (unsigned long long) win_pend_bytes_;
+        }
+        return true;
+    }
     const bool ok = link_wait(err);
     claim.idle = ok;   // (a lost helper program keeps the claim: nothing more goes to it)
     if (!ok) return false;
@@ -614,7 +766,7 @@ bool GlmExpertHelper::win_run(int gu_type, int d_type, size_t down_off, float li
         }
         if (c.ne[t] > 0) std::memcpy(win_h_ + (size_t) t * xb, x + (size_t) t * hlink::kMaxEmbd, xb);
     }
-    g_warm.touch(device_);
+    if (!peer_ready()) g_warm.touch(device_);
     DeviceScope scope(device_);
     if (!scope.ok) { err = scope.error(device_); return false; }
     const auto t0 = std::chrono::steady_clock::now();
@@ -784,6 +936,7 @@ bool GlmExpertHelper::start(const maya::kernels::exl3::ExpertLayout* xl, int gu_
         claim.keep = true;
         return true;
     }
+    if (integrated_ && !peer_ready()) g_warm.touch(device_);
     DeviceScope scope(device_);
     if (!scope.ok) { err = scope.error(device_); return false; }
     const auto t0 = std::chrono::steady_clock::now();
@@ -916,7 +1069,266 @@ bool GlmExpertHelper::finish(std::string& err, bool split) {
     return true;
 }
 
+void GlmExpertHelper::peer_abort() {
+    if (peer_mb_host_ != nullptr) {
+        __atomic_store_n((uint32_t*) &peer_mb_host_->abort_flag, 1u, __ATOMIC_RELEASE);
+    }
+}
+
+void GlmExpertHelper::peer_close() {
+    if (peer_mb_host_ == nullptr && peer_stream_ == nullptr) return;
+    peer_abort();
+    if (device_ >= 0) {
+        DeviceScope scope(device_);
+        if (scope.ok) {
+            if (peer_stream_ != nullptr) (void) cudaStreamSynchronize(peer_stream_);
+            for (int t = 0; t <= maya::kernels::glm_hip_mb::kMaxTok; ++t) peer_graph_[t] = CapturedGraph{};
+            peer_draft_graph_ = CapturedGraph{};
+            if (peer_base_seq_d_ != nullptr) cudaFree(peer_base_seq_d_);
+            if (peer_plan_ptr_d_ != nullptr) cudaFree(peer_plan_ptr_d_);
+            if (peer_plan_w_d_ != nullptr) cudaFree(peer_plan_w_d_);
+            if (peer_xq_d_ != nullptr) cudaFree(peer_xq_d_);
+            if (peer_hq_d_ != nullptr) cudaFree(peer_hq_d_);
+            if (peer_out_d_ != nullptr) cudaFree(peer_out_d_);
+            if (peer_skip_d_ != nullptr) cudaFree(peer_skip_d_);
+            if (peer_stream_ != nullptr) cudaStreamDestroy(peer_stream_);
+        }
+    }
+    if (peer_mb_host_ != nullptr) cudaFreeHost(peer_mb_host_);
+    peer_mb_host_ = peer_mb_lead_ = peer_mb_hlp_ = nullptr;
+    peer_stream_ = nullptr;
+    peer_base_seq_d_ = nullptr;
+    peer_plan_ptr_d_ = nullptr;
+    peer_plan_w_d_ = nullptr;
+    peer_xq_d_ = nullptr;
+    peer_hq_d_ = nullptr;
+    peer_out_d_ = nullptr;
+    peer_skip_d_ = nullptr;
+    peer_draft_ready_ = false;
+    peer_layers_.clear();
+    peer_graph_failed_ = false;
+}
+
+bool GlmExpertHelper::peer_open(int lead_dev, const std::vector<maya::kernels::glm_hip_mb::PeerLayerDesc>& layers,
+                                std::string& err) {
+#if defined(MAYA_USE_HIP)
+    namespace mb = maya::kernels::glm_hip_mb;
+    peer_close();
+    if (!mb::enabled() || link_ || !integrated_ || device_ < 0 || lead_dev < 0 || lead_dev == device_ ||
+        layers.empty() || n_embd_ <= 0 || n_embd_ > maya::kernels::glmf::kMaxEmbd) {
+        return false;
+    }
+    static_assert(sizeof(maya::kernels::glmf::CpuAnswer) % sizeof(float) == 0, "CpuAnswer stride");
+    void* host_p = nullptr;
+    if (hipHostMalloc(&host_p, sizeof(mb::PeerMailbox),
+                      hipHostMallocPortable | hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess) {
+        (void) hipGetLastError();
+        return false;
+    }
+    std::memset(host_p, 0, sizeof(mb::PeerMailbox));
+    peer_mb_host_ = (mb::PeerMailbox*) host_p;
+
+    {
+        DeviceScope ls(lead_dev);
+        void* lp = nullptr;
+        if (!ls.ok || cudaHostGetDevicePointer(&lp, host_p, 0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            peer_close();
+            return false;
+        }
+        peer_mb_lead_ = (mb::PeerMailbox*) lp;
+    }
+
+    DeviceScope hs(device_);
+    void* hp = nullptr;
+    const size_t xq_bytes = (size_t) (n_embd_ / 32) * 36;
+    const size_t hq_bytes = (size_t) 8 * (size_t) (n_ff_ / 32) * 36;
+    if (!hs.ok || cudaHostGetDevicePointer(&hp, host_p, 0) != cudaSuccess ||
+        cudaStreamCreateWithFlags(&peer_stream_, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaMalloc((void**) &peer_base_seq_d_, sizeof(uint32_t)) != cudaSuccess ||
+        cudaMalloc((void**) &peer_plan_ptr_d_, (size_t) mb::kMaxTok * 8 * sizeof(uint64_t)) != cudaSuccess ||
+        cudaMalloc((void**) &peer_plan_w_d_, (size_t) mb::kMaxTok * 8 * sizeof(float)) != cudaSuccess ||
+        cudaMalloc((void**) &peer_xq_d_, (size_t) mb::kMaxTok * xq_bytes) != cudaSuccess ||
+        cudaMalloc((void**) &peer_hq_d_, (size_t) mb::kMaxTok * hq_bytes) != cudaSuccess ||
+        cudaMalloc((void**) &peer_out_d_, (size_t) mb::kMaxTok * (size_t) n_embd_ * sizeof(float)) != cudaSuccess ||
+        cudaMalloc((void**) &peer_skip_d_, sizeof(int)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        peer_close();
+        return false;
+    }
+    peer_mb_hlp_ = (mb::PeerMailbox*) hp;
+    peer_layers_ = layers;
+    std::fprintf(stderr, "glm helper: direct GPU-to-GPU coherent peer mailbox active on CUDA%d (%zu MoE layers, "
+                         "%.0f KB, MAYA_GLM_PEER_MB=0: off)\n",
+                 device_, peer_layers_.size(), (double) sizeof(mb::PeerMailbox) / 1024.0);
+    return true;
+#else
+    (void) lead_dev;
+    (void) layers;
+    (void) err;
+    return false;
+#endif
+}
+
+bool GlmExpertHelper::peer_launch(int T, uint32_t base_seq, std::string& err) {
+#if defined(MAYA_USE_HIP)
+    namespace mb = maya::kernels::glm_hip_mb;
+    namespace gf = maya::kernels::glmf;
+    if (!peer_ready() || T < 1 || T > mb::kMaxTok) {
+        err = "glm helper peer_launch: invalid state or T";
+        return false;
+    }
+    DeviceScope hs(device_);
+    if (!hs.ok) {
+        err = hs.error(device_);
+        return false;
+    }
+    const int xq_bytes = (n_embd_ / 32) * 36;
+    const size_t hq_bytes = (size_t) 8 * (size_t) (n_ff_ / 32) * 36;
+    const auto enqueue_body = [&]() -> bool {
+        gf::set_skip(peer_skip_d_);
+        gf::MoeDev mm = plan_;
+        mm.plan_ptr = (unsigned long long*) peer_plan_ptr_d_;
+        mm.plan_w = peer_plan_w_d_;
+        mm.skip = peer_skip_d_;
+        mm.mt_T = T;
+        mm.mt_xq_s = (unsigned int) (xq_bytes / 36);
+        mm.mt_hq_s = (unsigned int) (hq_bytes / 36);
+        mm.mt_sh_hq_s = 0;
+        mm.mt_out_s = (unsigned int) n_embd_;
+        mm.mt_cpu_s = 0;
+        mm.mt_dedup = 0;
+        for (int idx = 0; idx < (int) peer_layers_.size(); ++idx) {
+            const auto& L = peer_layers_[(size_t) idx];
+            mb::launch_wait_setup(peer_mb_hlp_, peer_base_seq_d_, idx, T, xq_bytes,
+                                  peer_plan_ptr_d_, peer_plan_w_d_, peer_xq_d_, peer_skip_d_, peer_stream_);
+            if (T == 1) {
+                gf::moe_gate_up(L.gu_type, mm, 8, n_embd_, L.n_ff, L.limit, peer_xq_d_, peer_hq_d_,
+                                nullptr, 0, nullptr, 0, nullptr, peer_stream_);
+                if (!maya::kernels::glm_hip_down::moe_down(L.d_type, mm, 8, n_embd_, L.n_ff, L.down_off,
+                                                           peer_hq_d_, nullptr, peer_out_d_, peer_stream_))
+                    gf::moe_down(L.d_type, mm, 8, n_embd_, L.n_ff, L.down_off, peer_hq_d_, nullptr,
+                                 peer_out_d_, peer_stream_);
+            } else {
+                const bool can_dedup = maya::kernels::glm_hip_down::supported(L.d_type, n_embd_, L.n_ff) &&
+                                       maya::kernels::glm_hip_down::moe_gate_up_dedup(
+                                           L.gu_type, mm, 8, n_embd_, L.n_ff, L.limit, peer_xq_d_, peer_hq_d_, peer_stream_);
+                if (can_dedup) {
+                    maya::kernels::glm_hip_down::moe_down_multi(L.d_type, mm, 8, n_embd_, L.n_ff, L.down_off,
+                                                                peer_hq_d_, nullptr, peer_out_d_, peer_stream_);
+                } else if (!gf::moe_experts_multi(L.gu_type, L.d_type, mm, 8, n_embd_, L.n_ff, L.limit, L.down_off,
+                                                  peer_xq_d_, peer_hq_d_, nullptr, 0, nullptr, 0, nullptr,
+                                                  peer_out_d_, peer_stream_)) {
+                    gf::set_skip(nullptr);
+                    err = "glm helper peer_launch: moe_experts_multi unsupported types";
+                    return false;
+                }
+            }
+            mb::launch_signal_done(peer_mb_hlp_, peer_base_seq_d_, idx, T, peer_out_d_, n_embd_, peer_stream_);
+        }
+        gf::set_skip(nullptr);
+        return true;
+    };
+
+    if (!peer_graph_failed_ && !peer_graph_[T].valid()) {
+        std::string gerr;
+        if (peer_graph_[T].begin(peer_stream_, gerr) && enqueue_body() && peer_graph_[T].end(peer_stream_, gerr)) {
+            std::fprintf(stderr, "glm helper: captured 42-layer peer HIP graph for T=%d (%zu nodes)\n",
+                         T, peer_graph_[T].nodes());
+        } else {
+            (void) cudaGetLastError();
+            peer_graph_[T] = CapturedGraph{};
+            peer_graph_failed_ = true;
+            std::fprintf(stderr, "glm helper: peer HIP graph capture failed for T=%d (%s) - using direct launches\n",
+                         T, gerr.c_str());
+        }
+    }
+
+    mb::launch_set_base(peer_base_seq_d_, base_seq, peer_stream_);
+    if (!peer_graph_failed_ && peer_graph_[T].valid()) {
+        return peer_graph_[T].launch(peer_stream_, err);
+    }
+    return enqueue_body();
+#else
+    (void) T;
+    (void) base_seq;
+    (void) err;
+    return false;
+#endif
+}
+
+void GlmExpertHelper::peer_open_draft(const maya::kernels::glm_hip_mb::PeerLayerDesc& draft_layer) {
+    if (peer_mb_host_ == nullptr || draft_layer.n_ff <= 0 || draft_layer.n_ff > n_ff_) return;
+    peer_draft_layer_ = draft_layer;
+    peer_draft_ready_ = true;
+}
+
+bool GlmExpertHelper::peer_launch_draft(uint32_t seq, std::string& err) {
+#if defined(MAYA_USE_HIP)
+    namespace mb = maya::kernels::glm_hip_mb;
+    namespace gf = maya::kernels::glmf;
+    if (!peer_draft_ready()) {
+        err = "glm helper peer_launch_draft: not ready";
+        return false;
+    }
+    DeviceScope hs(device_);
+    if (!hs.ok) {
+        err = hs.error(device_);
+        return false;
+    }
+    const int xq_bytes = (n_embd_ / 32) * 36;
+    const size_t hq_bytes = (size_t) 8 * (size_t) (n_ff_ / 32) * 36;
+    const auto& L = peer_draft_layer_;
+    const auto enqueue_body = [&]() -> bool {
+        gf::set_skip(peer_skip_d_);
+        gf::MoeDev mm = plan_;
+        mm.plan_ptr = (unsigned long long*) peer_plan_ptr_d_;
+        mm.plan_w = peer_plan_w_d_;
+        mm.skip = peer_skip_d_;
+        mm.mt_T = 1;
+        mm.mt_xq_s = (unsigned int) (xq_bytes / 36);
+        mm.mt_hq_s = (unsigned int) (hq_bytes / 36);
+        mm.mt_sh_hq_s = 0;
+        mm.mt_out_s = (unsigned int) n_embd_;
+        mm.mt_cpu_s = 0;
+        mm.mt_dedup = 0;
+        mb::launch_wait_setup(peer_mb_hlp_, peer_base_seq_d_, 0, 1, xq_bytes,
+                              peer_plan_ptr_d_, peer_plan_w_d_, peer_xq_d_, peer_skip_d_, peer_stream_);
+        gf::moe_gate_up(L.gu_type, mm, 8, n_embd_, L.n_ff, L.limit, peer_xq_d_, peer_hq_d_,
+                        nullptr, 0, nullptr, 0, nullptr, peer_stream_);
+        if (!maya::kernels::glm_hip_down::moe_down(L.d_type, mm, 8, n_embd_, L.n_ff, L.down_off,
+                                                   peer_hq_d_, nullptr, peer_out_d_, peer_stream_))
+            gf::moe_down(L.d_type, mm, 8, n_embd_, L.n_ff, L.down_off, peer_hq_d_, nullptr,
+                         peer_out_d_, peer_stream_);
+        mb::launch_signal_done(peer_mb_hlp_, peer_base_seq_d_, 0, 1, peer_out_d_, n_embd_, peer_stream_);
+        gf::set_skip(nullptr);
+        return true;
+    };
+    if (!peer_graph_failed_ && !peer_draft_graph_.valid()) {
+        std::string gerr;
+        if (peer_draft_graph_.begin(peer_stream_, gerr) && enqueue_body() && peer_draft_graph_.end(peer_stream_, gerr)) {
+            std::fprintf(stderr, "glm helper: captured 1-layer draft peer HIP graph (%zu nodes)\n",
+                         peer_draft_graph_.nodes());
+        } else {
+            (void) cudaGetLastError();
+            peer_draft_graph_ = CapturedGraph{};
+        }
+    }
+    mb::launch_set_base(peer_base_seq_d_, seq, peer_stream_);
+    if (!peer_graph_failed_ && peer_draft_graph_.valid()) {
+        return peer_draft_graph_.launch(peer_stream_, err);
+    }
+    return enqueue_body();
+#else
+    (void) seq;
+    (void) err;
+    return false;
+#endif
+}
+
 void GlmExpertHelper::close() {
+    peer_close();
+    pf_worker_stop();
     g_warm.stop();
     if (device_ < 0) return;
     if (link_) {
@@ -950,8 +1362,11 @@ void GlmExpertHelper::close() {
         if (pf_scratch_ != nullptr) cudaFree(pf_scratch_);
         if (pf_bnd_h_ != nullptr) cudaFreeHost(pf_bnd_h_);
         if (pf_fx_ != nullptr) cudaFree(pf_fx_);
+        if (pf_out_vram_ != nullptr) cudaFree(pf_out_vram_);
         if (pf_off_h_ != nullptr) cudaFreeHost(pf_off_h_);
         pf_fx_ = nullptr;
+        pf_out_vram_ = nullptr;
+        pf_out_vram_T_ = 0;
         pf_off_h_ = pf_off_d_ = nullptr;
         pf_fx_T_ = 0;
         delete (maya::prefill::mmq::Context*) pf_mq_;
@@ -960,8 +1375,12 @@ void GlmExpertHelper::close() {
         pf_mq_ = nullptr;
         pf_scratch_bytes_ = 0;
         pf_win_ = 0;
-        pf_ = pf_dev_ = nullptr;
+        if (pf_local_ && pf_ != nullptr) cudaFreeHost(pf_);
+        pf_ = pf_dev_ = pf_lead_dev_ = nullptr;
+        pf_local_ = false;
+        pf_bytes_ = 0;
         pf_cap_ = 0;
+        lead_device_ = -1;
     }
     if (prof_ && calls_ > 0) {
         const double n = (double) calls_, kernels_ms = stage_ms_[2] + stage_ms_[3];
@@ -1244,10 +1663,10 @@ void GlmExpertHelper::close_link() {
 
 RemoteExperts::~RemoteExperts() { close(); }
 
-bool RemoteExperts::preflight(int device, double& free_gib, std::string& err) {
+bool RemoteExperts::preflight(int device, double& free_gib, std::string& err, bool allow_dev0) {
     int count = 0;
     if (!check(cudaGetDeviceCount(&count), "cudaGetDeviceCount", err, device)) return false;
-    if (device < 1 || device >= count) {
+    if (device < (allow_dev0 ? 0 : 1) || device >= count) {
         err = "CUDA" + std::to_string(device) + " experts: CUDA device is not visible";
         return false;
     }
@@ -1512,9 +1931,89 @@ bool RemoteExperts::finish(float* out, std::string& err) {
 
 // ---- the linked helper's prompt exchange (glm_helper_link.hpp PfLayout) ----
 
+void GlmExpertHelper::pf_worker_loop() {
+    for (;;) {
+        PfLocalJob job;
+        {
+            std::unique_lock<std::mutex> lk(pf_mtx_);
+            pf_cv_.wait(lk, [this] { return pf_thr_stop_ || pf_job_pending_; });
+            if (pf_thr_stop_) return;
+            job = std::move(pf_job_);
+            pf_job_pending_ = false;
+        }
+        std::string jerr;
+        double ms = 0.0;
+        const bool ok = pf_run_local(job.gu_type, job.d_type, job.down_off, job.limit, job.dsa, job.T, job.K, job.n,
+                                     job.rows, job.r0, job.blobs.data(), jerr, job.slot, &ms);
+        {
+            std::lock_guard<std::mutex> lk(pf_mtx_);
+            pf_job_ok_ = ok;
+            pf_job_err_ = std::move(jerr);
+            pf_local_ms_ = ms;
+            pf_job_done_ = true;
+        }
+        pf_cv_.notify_one();
+    }
+}
+
+void GlmExpertHelper::pf_worker_stop() {
+    if (!pf_thr_.joinable()) return;
+    {
+        std::lock_guard<std::mutex> lk(pf_mtx_);
+        pf_thr_stop_ = true;
+    }
+    pf_cv_.notify_one();
+    pf_thr_.join();
+    pf_thr_stop_ = false;
+    pf_job_pending_ = false;
+    pf_job_done_ = false;
+}
+
 bool GlmExpertHelper::pf_post(int gu_type, int d_type, size_t down_off, float limit, bool dsa, int T, int K, int n,
                               int rows, int r0, std::string& err, int slot,
                               const maya::kernels::exl3::ExpertLayout* xl) {
+    if (pf_local_) {
+        if (xl != nullptr) {
+            err = "GLM expert helper: in-process EXL3 prompt exchange not enabled";
+            return false;
+        }
+        if (pf_cap_ <= 0 || T > (slot > 0 ? pf_slot_cap() : pf_cap_) || slot < 0 || slot > 2 || K > hlink::kPfMaxK ||
+            n > hlink::kPfMaxExperts) {
+            err = "GLM expert helper: invalid in-process prompt call";
+            return false;
+        }
+        if (!pf_thr_.joinable()) {
+            pf_thr_stop_ = false;
+            pf_thr_ = std::thread([this] { pf_worker_loop(); });
+        }
+        PfLocalJob job;
+        job.gu_type = gu_type;
+        job.d_type = d_type;
+        job.down_off = down_off;
+        job.limit = limit;
+        job.dsa = dsa;
+        job.T = T;
+        job.K = K;
+        job.n = n;
+        job.rows = rows;
+        job.r0 = r0;
+        job.slot = slot;
+        job.blobs.resize((size_t) n);
+        const uint64_t* ptrs = pf_ptrs(slot);
+        for (int i = 0; i < n; ++i) job.blobs[(size_t) i] = (const uint8_t*) (uintptr_t) ptrs[i];
+        {
+            std::lock_guard<std::mutex> lk(pf_mtx_);
+            if (pf_job_pending_ || pf_job_done_) {
+                err = "GLM expert helper: previous in-process prompt call was not waited for";
+                return false;
+            }
+            pf_job_ = std::move(job);
+            pf_job_pending_ = true;
+            pf_job_done_ = false;
+        }
+        pf_cv_.notify_one();
+        return true;
+    }
     if (!link_ || ctl_ == nullptr || pf_cap_ <= 0 || T > (slot > 0 ? pf_slot_cap() : pf_cap_) || slot < 0 || slot > 2 || K > hlink::kPfMaxK || n > hlink::kPfMaxExperts) {
         err = "GLM expert helper link: no prompt exchange for this layer";
         return false;
@@ -1547,9 +2046,30 @@ bool GlmExpertHelper::pf_post(int gu_type, int d_type, size_t down_off, float li
 }
 
 bool GlmExpertHelper::pf_wait(std::string& err, double* helper_ms) {
+    if (pf_local_) {
+        std::unique_lock<std::mutex> lk(pf_mtx_);
+        pf_cv_.wait(lk, [this] { return pf_job_done_; });
+        pf_job_done_ = false;
+        if (helper_ms != nullptr) *helper_ms = pf_local_ms_;
+        if (!pf_job_ok_) {
+            err = pf_job_err_;
+            return false;
+        }
+        return true;
+    }
     if (!link_wait(err)) return false;
     if (helper_ms != nullptr) *helper_ms = ctl_->pf_gpu_ms;
     return true;
+}
+
+bool GlmExpertHelper::pf_run_local(int gu_type, int d_type, size_t down_off, float limit, bool dsa, int T, int K, int n,
+                                   int rows, int r0, const uint8_t* const* blobs, std::string& err, int slot,
+                                   double* helper_ms) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = pf_run(gu_type, d_type, down_off, limit, dsa, T, K, n, rows, r0, blobs, err, slot);
+    if (helper_ms != nullptr)
+        *helper_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return ok;
 }
 
 bool GlmExpertHelper::pf_attach(uint8_t* host, size_t bytes, int cap_tokens, std::string& err) {
@@ -1576,6 +2096,9 @@ bool GlmExpertHelper::pf_attach(uint8_t* host, size_t bytes, int cap_tokens, std
 // the helper's prompt product for a layer's expert types: 1 the fused kernel (gate/up and down), 2 MMQ's gate/up and the
 // fused down, 0 MMQ, -1 none.  pf_type_bits: a type's part of that for kOpen's answer (hlink::Ctl::pf_types).
 static bool pf_fused_here(int n_embd, int n_ff) {
+#if defined(MAYA_USE_HIP)
+#include "maya/kernels/glm_hip_down.hpp"
+#endif
 #if defined(MAYA_USE_HIP) && defined(MAYA_HIP_PREFILL_FUSED)
     static const bool env = [] {
         const char* v = std::getenv("MAYA_GLM_LINK_PF_FUSED");
@@ -1591,6 +2114,9 @@ static bool pf_fused_here(int n_embd, int n_ff) {
 int GlmExpertHelper::pf_type_bits(int t) const {
     namespace mmq = maya::prefill::mmq;
     int bits = mmq::built() && mmq::supported(t) ? hlink::kPfMmq : 0;
+#if defined(MAYA_USE_HIP)
+#include "maya/kernels/glm_hip_down.hpp"
+#endif
 #if defined(MAYA_USE_HIP) && defined(MAYA_HIP_PREFILL_FUSED)
     constexpr int kAny = 16;   // (IQ2_XXS: the fused kernel takes it on either side)
     if (pf_fused_here(n_embd_, n_ff_)) {
@@ -1699,7 +2225,23 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
             ++pp_hn[k];
             pp_hr[k] += c;
         }
-    cudaMemsetAsync(out_d, 0, (size_t) T * E * sizeof(float), s);
+    float* out_acc = out_d;
+    if (pf_local_) {
+        const int cap = std::max(pf_cap_ / 2, T);
+        if (pf_out_vram_ == nullptr || pf_out_vram_T_ < cap) {
+            if (pf_out_vram_ != nullptr) {
+                cudaStreamSynchronize(s);
+                cudaFree(pf_out_vram_);
+                pf_out_vram_ = nullptr;
+            }
+            if (!check(cudaMalloc((void**) &pf_out_vram_, (size_t) cap * (size_t) E * sizeof(float)),
+                       "prompt local out", err, device_))
+                return false;
+            pf_out_vram_T_ = cap;
+        }
+        out_acc = pf_out_vram_;
+    }
+    cudaMemsetAsync(out_acc, 0, (size_t) T * E * sizeof(float), s);
     const size_t gu_bytes = mmq::matrix_bytes(gu_type, 2 * (int64_t) nff, E);
     const size_t dn_bytes = mmq::matrix_bytes(d_type, E, nff);
     const int NB = hlink::kPfMaxExperts + 8192;   // (the bounds table's pieces between two waits)
@@ -1713,6 +2255,8 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
     const bool fused = fmode > 0 && n > 0 && rows > 0;
 #if defined(MAYA_HIP_PREFILL_FUSED)
     namespace rf = maya::prefill::rdna4;
+    namespace rf16 = maya::prefill::rdna_f16;
+    const bool use_f16_moe = fused && fmode == 1 && E == 4096 && nff == 2048 && rf16::supported(gu_type, d_type);
     uint8_t* Xa = nullptr;
     uint8_t* Ha = nullptr;
     int* tiles = nullptr;
@@ -1722,18 +2266,21 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
     int cq = 0;
     if (fused) {
         const int cap = std::max(pf_cap_, T);
+        const size_t xa_stride = std::max(rf::act_bytes(cap, E), (size_t) cap * (size_t) E * sizeof(uint16_t));
+        const size_t ha_stride = std::max(rf::act_bytes(W, nff), (size_t) W * (size_t) nff * sizeof(uint16_t));
         if (pf_fx_ == nullptr || pf_fx_T_ < cap) {
             if (pf_fx_ != nullptr) {
                 cudaStreamSynchronize(s);
                 cudaFree(pf_fx_);
                 pf_fx_ = nullptr;
             }
-            const size_t need = al(rf::act_bytes(cap, E)) + al(rf::act_bytes(W, nff)) +
-                                al((size_t) 2 * ((size_t) (W + 63) / 64 + 512 + 8) * sizeof(int));
+            const size_t need = al(xa_stride) + al(ha_stride) +
+                                al((size_t) 4 * ((size_t) (W + 63) / 64 + 512 + 8) * sizeof(int));
             if (!check(cudaMalloc(&pf_fx_, need), "prompt scratch (fused)", err, device_)) return false;
             pf_fx_T_ = cap;
-            std::fprintf(stderr, "maya-glm-helper: prompt experts through the fused kernel (%.0f MB more scratch; "
-                                 "MAYA_GLM_LINK_PF_FUSED=0: MMQ)\n", need / 1048576.0);
+            std::fprintf(stderr, "maya-glm-helper: prompt experts through %s (%.0f MB more scratch; "
+                                 "MAYA_GLM_LINK_PF_FUSED=0: MMQ)\n",
+                         use_f16_moe ? "the RDNA FP16 WMMA kernel" : "the fused int8 kernel", need / 1048576.0);
         }
         if (pf_off_h_ == nullptr) {
             void* oh = nullptr;
@@ -1745,13 +2292,24 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
             pf_off_d_ = (uint64_t*) od;
         }
         Xa = (uint8_t*) pf_fx_;
-        Ha = Xa + al(rf::act_bytes(pf_fx_T_, E));
-        tiles = (int*) (Ha + al(rf::act_bytes(W, nff)));
+        Ha = Xa + al(std::max(rf::act_bytes(pf_fx_T_, E), (size_t) pf_fx_T_ * (size_t) E * sizeof(uint16_t)));
+        tiles = (int*) (Ha + al(ha_stride));
         cum_h = (int32_t*) (pf_off_h_ + NB);
         cum_d = (const int32_t*) (pf_off_d_ + NB);
         wb = dev_of[0];
         for (int q = 1; q < n; ++q) wb = std::min(wb, dev_of[(size_t) q]);
-        if (fmode == 1) rf::quantize(x_d, T, E, Xa, s);
+        if (fmode == 1) {
+            if (use_f16_moe) {
+                if (pf_local_)
+                    cudaMemcpyAsync(Xa, x_d, (size_t) T * (size_t) E * sizeof(uint16_t), cudaMemcpyDeviceToDevice, s);
+                else
+                    gb::f32_to_f16(x_d, (uint16_t*) Xa, (int64_t) T * E, s);
+            } else if (pf_x_quant()) {
+                cudaMemcpyAsync(Xa, x_d, rf::act_bytes(T, E), cudaMemcpyDeviceToDevice, s);
+            } else {
+                rf::quantize(x_d, T, E, Xa, s);
+            }
+        }
     }
     // a window's pieces in launches of at most 512 experts (a group's rows, H and out start at its first piece)
     const auto fused_run = [&](const std::vector<Piece>& ps, int a, bool gate_up) {
@@ -1767,7 +2325,10 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
                              down_off, limit};
             if (E != 4096 || nff != 2048) geo.n_embd = E, geo.n_ff = nff;
             geo.offs = pf_off_d_ + ps[i0].b;
-            if (gate_up)
+            if (gate_up && use_f16_moe)
+                rf16::experts(wb, 0, geo, np, cum_d + cq, cum_h + cq, tiles, (const uint16_t*) Xa, rtok_d + a + lo,
+                              (uint16_t*) Ha, OUTP + (size_t) lo * E, s);
+            else if (gate_up)
                 rf::experts(wb, 0, geo, np, cum_d + cq, cum_h + cq, tiles, Xa, rtok_d + a + lo, Ha,
                             OUTP + (size_t) lo * E, s);
             else
@@ -1797,7 +2358,7 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
 #if defined(MAYA_HIP_PREFILL_FUSED)
         if (fused && fmode == 1) {
             fused_run(ps, a, true);
-            gb::moe_combine_add(OUTP, r0 + a, r0 + a, r0 + b, pos_d, rw_d, T, K, E, out_d, s);
+            gb::moe_combine_add(OUTP, r0 + a, r0 + a, r0 + b, pos_d, rw_d, T, K, E, out_acc, s);
             a = b;
             if (bp + n + 2 > NB) {   // (the tables are reused from their start)
                 if (!check(cudaStreamSynchronize(s), "prompt window", err, device_)) return false;
@@ -1853,7 +2414,7 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
             D.ld_dst = E;
             mq.run(D, s);
         }
-        gb::moe_combine_add(OUTP, r0 + a, r0 + a, r0 + b, pos_d, rw_d, T, K, E, out_d, s);
+        gb::moe_combine_add(OUTP, r0 + a, r0 + a, r0 + b, pos_d, rw_d, T, K, E, out_acc, s);
         a = b;
         if (2 * (bp + n + 2) > 2 * (hlink::kPfMaxExperts + 8192)) {   // (the bounds table is reused from its start)
             if (!check(cudaStreamSynchronize(s), "prompt window", err, device_)) return false;
@@ -1862,6 +2423,12 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
             cq = 0;
 #endif
         }
+    }
+    if (pf_local_) {
+        if (pf_out_fp16())
+            gb::f32_to_f16(out_acc, (uint16_t*) out_d, (int64_t) T * E, s);
+        else
+            cudaMemcpyAsync(out_d, out_acc, (size_t) T * E * sizeof(float), cudaMemcpyDeviceToDevice, s);
     }
     const auto pp_t1 = std::chrono::steady_clock::now();
     if (!check(cudaStreamSynchronize(s), "prompt layer", err, device_)) return false;
@@ -1950,7 +2517,23 @@ bool GlmExpertHelper::pf_run_x3(const maya::kernels::exl3::ExpertLayout& lay, fl
     }
     const int errs0 = x3::launch_errors();
     cudaStream_t s = stream_;
-    cudaMemsetAsync(out_d, 0, (size_t) T * E * sizeof(float), s);
+    float* out_acc = out_d;
+    if (pf_local_) {
+        const int cap = std::max(pf_cap_ / 2, T);
+        if (pf_out_vram_ == nullptr || pf_out_vram_T_ < cap) {
+            if (pf_out_vram_ != nullptr) {
+                cudaStreamSynchronize(s);
+                cudaFree(pf_out_vram_);
+                pf_out_vram_ = nullptr;
+            }
+            if (!check(cudaMalloc((void**) &pf_out_vram_, (size_t) cap * (size_t) E * sizeof(float)),
+                       "prompt local out", err, device_))
+                return false;
+            pf_out_vram_T_ = cap;
+        }
+        out_acc = pf_out_vram_;
+    }
+    cudaMemsetAsync(out_acc, 0, (size_t) T * E * sizeof(float), s);
     int j = 0, jr = 0;
     for (int a = 0; a < rows;) {
         const int b = std::min(rows, a + W);

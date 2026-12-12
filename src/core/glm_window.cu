@@ -19,6 +19,10 @@
 #include "maya/kernels/exl3.hpp"
 #include "maya/core/glm_req_knobs.hpp"   // glm-dsa request knobs
 #include "maya/kernels/glm_fast.hpp"
+#if defined(MAYA_USE_HIP)
+#include "maya/kernels/glm_hip_hc.hpp"
+#include "maya/kernels/glm_hip_kda.hpp"
+#endif
 
 #include "ggml.h"
 
@@ -48,7 +52,11 @@ namespace {
 static bool win_kda_fused_env() {
     static const bool v = [] {
         const char* e = getenv("MAYA_GLM_WIN_KDA_FUSED");
+#if defined(MAYA_USE_HIP)
+        return e == nullptr || std::atoi(e) != 0;
+#else
         return e != nullptr && std::atoi(e) != 0;
+#endif
     }();
     return v;
 }
@@ -147,7 +155,11 @@ static bool enable_peer_cached(int dst_dev, int src_dev) {
 // MAYA_GLM_WIN_HC_ROWS=1 turns it on on any NVIDIA card, =0 off (A/B).  Not on AMD.
 bool win_hc_rows() {
 #if defined(MAYA_USE_HIP)
-    return false;
+    static const bool on = [] {
+        const char* v = getenv("MAYA_GLM_WIN_HC_ROWS");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
 #else
     static std::atomic<int> cache[64];
     int dev = 0;
@@ -238,7 +250,10 @@ void kda_token(Glm5Model::FastState* F, const Glm5Model::FastState::Layer& Ly, c
     k.n_head = g.n_head;
     k.head_dim = g.kda_head_dim;
     k.d_conv = g.d_conv;
-    gf::kda_prep(k, s);
+#if defined(MAYA_USE_HIP)
+    if (!maya::kernels::glm_hip_kda::kda_prep(k, s))
+#endif
+        gf::kda_prep(k, s);
     gf::kda_rec(F->conv[0], F->conv[1], F->conv[2], F->g1, in.beta, S, F->g2, Ly.ssm_norm, g.norm_eps, g.n_head,
                 g.kda_head_dim, gated_q, s);
 }
@@ -832,6 +847,12 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                 mt.cpu_seq = W.cpu_seq_w + 16 * t;
                 mt.cpu_ans = W.ans_d[t];
             }
+            if (W.peer_active) {
+                auto* mbl = F->helper.peer_mb_lead();
+                mt.peer_req = &mbl->req[t - t0];
+                mt.peer_xq = (const uint8_t*) W.xq + (size_t) t * W.xq_s;
+                mt.cpu_ans = &mbl->ans[t - t0];
+            }
             return mt;
         };
         // the lane's answers for the group's tokens.  With a linked helper (MAYA_GLM_EXPERT_HELPER=link) one launch,
@@ -844,7 +865,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
             return v == nullptr || v[0] == '\0' ? -1 : std::atoi(v) != 0 ? 1 : 0;
         }();
         const auto lane_wait = [&] {
-            const bool rows = (wait_rows_env >= 0 ? wait_rows_env == 1 : F->helper.linked()) && T > 1 &&
+            const bool rows = (wait_rows_env >= 0 ? wait_rows_env == 1 : F->helper.pf_ready()) && T > 1 &&
                               T <= gf::kMaxMvNt && md.cpu_seq != nullptr;
             if (!rows) {
                 for (int t = t0; t < t0 + T; ++t) gf::moe_cpu_wait(tok_dev(t), E, W.ffn + (size_t) t * E, s);
@@ -857,7 +878,12 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                 cw.ans[t - t0] = mt.cpu_ans;
                 cw.out[t - t0] = W.ffn + (size_t) t * E;
             }
-            gf::moe_cpu_wait_rows(cw, T, E, s);
+#if defined(MAYA_USE_HIP)
+            if (W.peer_active)
+                maya::kernels::glm_hip_mb::launch_wait_add_rows(cw, T, E, s);
+            else
+#endif
+                gf::moe_cpu_wait_rows(cw, T, E, s);
         };
         // this layer's scratch claims (word 1 stays sticky): all slots free, or the group's half (words 8 / 9 hold the
         // claim words that leave a group only its own slots free)
@@ -879,6 +905,43 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                                    W.grp_ptr2 != nullptr && W.fetch_s != nullptr && W.ev_routed != nullptr &&
                                    W.ev_fetched != nullptr;
         if (part != 2) {
+#if defined(MAYA_USE_HIP)
+        if (W.peer_route_active && part == 0 && t0 == 0) {
+            maya::kernels::glm_hip_mb::PeerRouteArgs pa{};
+            pa.mb_lead = F->helper.peer_mb_lead();
+            pa.base_seq_d = F->peer_base_seq_d;
+            pa.layer = il;
+            pa.layer_idx = W.peer_idx;
+            pa.T = T;
+            pa.n_expert = g.n_expert;
+            pa.k = g.n_exp_used;
+            pa.n_embd = E;
+            pa.n_ff_sh = FFs;
+            pa.norm_w = g.norm_w != 0 ? 1 : 0;
+            pa.norm_hf = g.arch == GlmArch::GlmDsa ? 1 : 0;
+            pa.w_scale = g.w_scale;
+            pa.sh_limit = g.swiglu_shexp;
+            pa.logits = W.rlog;
+            pa.bias = Ly.router_bias;
+            pa.xq = (const uint8_t*) W.xq;
+            pa.xq_bytes = (int) W.xq_s;
+            pa.tab = md.tab;
+            pa.helper_ptr = md.helper_ptr;
+            pa.plan_ptr = W.mplan_ptr;
+            pa.plan_w = W.mplan_w;
+            pa.plan_id = W.mplan_id;
+            for (int t = 0; t < T; ++t) pa.cpu_seq[t] = (t == 0) ? md.cpu_seq : (W.cpu_seq_w + 16 * t);
+            pa.cpu_flag = W.mcpu_flag;
+            pa.route_error = md.route_error;
+            pa.route_err_d = md.route_err_d;
+            pa.sh_gate = W.sh_g;
+            pa.sh_up = W.sh_u;
+            pa.sh_hq = (uint8_t*) W.sh_hq;
+            pa.sh_hq_bytes = (int) W.sh_hq_s;
+            maya::kernels::glm_hip_mb::launch_peer_route(pa, s);
+        } else
+#endif
+        {
         if (part == 0) cudaMemsetAsync(W.scr, 0, sizeof(unsigned int), s);
         else cudaMemcpyAsync(scr, W.scr + 8 + gid, sizeof(unsigned int), cudaMemcpyDeviceToDevice, s);
         if (batch_fetch) {
@@ -904,7 +967,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                                         cudaMemcpyDeviceToDevice, s);
                 }
             }
-            if (!F->all_resident && !win_all_cpu_now) {
+            if (!F->all_resident && !F->all_vram_or_helper && !win_all_cpu_now) {
                 if (overlap_fetch) {
                     cudaEventRecord(W.ev_routed, s);
                     cudaStreamWaitEvent(W.fetch_s, W.ev_routed, 0);
@@ -932,7 +995,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                     const char* v = getenv("MAYA_GLM_WARM");
                     return v == nullptr || std::atoi(v) != 0;
                 }();
-                if (!F->all_resident && !(F->ram_resident && warm_checked && win_all_cpu_now)) {
+                if (!F->all_resident && !F->all_vram_or_helper && !(F->ram_resident && warm_checked && win_all_cpu_now)) {
                     gf::moe_wait(mt, E, s);
                     gf::moe_fetch(mt, g.n_exp_used, Ly.blob, s);
                 }
@@ -940,6 +1003,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                     cudaMemcpyAsync(W.uid + ((size_t) (il - l0_) * kWinMax + t) * 8, mt.plan_id, 8 * sizeof(int),
                                     cudaMemcpyDeviceToDevice, s);
             }
+        }
         }
         if (prof_b) W.mark("moe_routes", s);
         }
@@ -1136,7 +1200,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                       lane ? F->cpu_plan : 0ull, promote_min, 0, 0, 0, nullptr, 0, 8, 0.0f, 0.0f, 0, true,
                       g.arch == GlmArch::GlmDsa ? gf::kRouteNormHf : gf::kRouteNormClamp);   // glm-dsa L1-4 (B5.1)
         ++F->expected;
-        if (!F->all_resident) {
+        if (!F->all_resident && !F->all_vram_or_helper) {
             gf::moe_wait(md, E, s);
             gf::moe_fetch(md, g.n_exp_used, Ly.blob, s);
         }
@@ -1226,14 +1290,22 @@ bool Glm5Model::fast_window_layers(int64_t p0, int T, std::string& err) {
             h.part = F->part;
             h.counter = F->counter;
             if (!one) {
-                gf::hc(h, s);
+#if defined(MAYA_USE_HIP)
+                if (!maya::kernels::glm_hip_hc::hc(h, s))
+#endif
+                    gf::hc(h, s);
                 continue;
             }
             h.part = W.hc_part + (size_t) t * W.hc_part_n;
             h.counter = (unsigned int*) (W.hc_ctr + (size_t) t * 64);
             hb[t - t0] = h;
         }
-        if (one) gf::hc_rows(hb, n, s);
+        if (one) {
+#if defined(MAYA_USE_HIP)
+            if (!maya::kernels::glm_hip_hc::hc_rows(hb, n, s))
+#endif
+                gf::hc_rows(hb, n, s);
+        }
     };
     static const bool prof = getenv("MAYA_GLM_WIN_PROF") != nullptr;
     const auto mark = [&](const char* nm) {
@@ -1276,8 +1348,13 @@ bool Glm5Model::fast_window_layers(int64_t p0, int T, std::string& err) {
                 kp.dt_bias = Ly.dt_bias; kp.ssm_a = Ly.ssm_a;
                 kp.lower_bound = g.kda_lb;
                 kp.n_head = g.n_head; kp.head_dim = g.kda_head_dim; kp.d_conv = g.d_conv;
-                gf::kda_win(kp, in0.beta, state_ + kda_S_[(size_t) il], Ly.ssm_norm, g.norm_eps, W.kda_tmp,
-                            (uint8_t*) W.gated_q + (size_t) t0 * W.gq_s, W.gq_s, n, s);
+#if defined(MAYA_USE_HIP)
+                if (!maya::kernels::glm_hip_kda::kda_win(kp, in0.beta, state_ + kda_S_[(size_t) il], Ly.ssm_norm,
+                                                         g.norm_eps, W.kda_tmp,
+                                                         (uint8_t*) W.gated_q + (size_t) t0 * W.gq_s, W.gq_s, n, s))
+#endif
+                    gf::kda_win(kp, in0.beta, state_ + kda_S_[(size_t) il], Ly.ssm_norm, g.norm_eps, W.kda_tmp,
+                                (uint8_t*) W.gated_q + (size_t) t0 * W.gq_s, W.gq_s, n, s);
             } else {
                 for (int t = t0; t < t0 + n; ++t)
                     kda_token(F, Ly, g, kda_in(g, base, W.tmax, t), state_ + kda_conv_[(size_t) il],
@@ -1344,8 +1421,101 @@ bool Glm5Model::fast_window_layers(int64_t p0, int T, std::string& err) {
             if (il + 1 < l1_ && !pre(il + 1, ka, kb, 1, 1)) return false;
         }
     } else {
-        for (int il = l0_; il < l1_; ++il)
-            if (!pre(il, 0, T, 0, 0)) return false;
+        static const bool multi_env = [] {
+            const char* v = getenv("MAYA_GLM_WIN_MULTI");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        const bool win_peer = F->all_vram_or_helper && F->helper.peer_ready() && !F->all_resident &&
+                              n_parts_ == 1 && !batch_env && multi_env && !W.per_token && W.mplan_ptr != nullptr &&
+                              T > 1 && T <= maya::kernels::glm_hip_mb::kMaxTok;
+#if defined(MAYA_USE_HIP)
+        const bool win_peer_route = win_peer && maya::kernels::glm_hip_mb::route_enabled() &&
+                                    F->peer_base_seq_d != nullptr && F->helper_ptr_d != nullptr &&
+                                    g.n_expert <= 512 && g.n_exp_used <= 8 && W.uid == nullptr;
+#else
+        const bool win_peer_route = false;
+#endif
+        struct WinPeerGuard {
+            FastState::Win& W;
+            bool active;
+            ~WinPeerGuard() {
+                if (active) {
+                    W.peer_active = false;
+                    W.peer_route_active = false;
+                }
+            }
+        } wp_guard{W, win_peer};
+        if (win_peer) {
+            W.peer_active = true;
+#if defined(MAYA_USE_HIP)
+            if (win_peer_route) {
+                const uint32_t base_seq = F->peer_seq_h + 1u;
+                F->peer_seq_h += (uint32_t) (F->helper.peer_layer_count() * T);
+                W.peer_route_active = true;
+                maya::kernels::glm_hip_mb::launch_set_base(F->peer_base_seq_d, base_seq, s);
+                if (!F->helper.peer_launch(T, base_seq, err)) return false;
+            } else
+#endif
+            if (!F->helper.peer_launch(T, (uint32_t) (F->expected + 1), err)) return false;
+        }
+        static const bool win_graph_env = [] {
+            const char* v = getenv("MAYA_GLM_WIN_GRAPH");
+#if defined(MAYA_USE_HIP) && !defined(_WIN32)
+            return v == nullptr || std::atoi(v) != 0;
+#else
+            return v != nullptr && std::atoi(v) != 0;
+#endif
+        }();
+        bool wgraphs = win_graph_env && !F->win_graph_broken && !prof && !W.per_token &&
+                       cap_d_ == nullptr && !ablating() && (!tp_on() || tp_p2p_on()) &&
+                       glmknob::get(glmknob::GraphsOff, 0) == 0;
+        const auto wgraph_fallback = [&](std::string& e) -> bool {
+            if (!F->win_graphs.capture_failed) return false;
+            F->win_graphs.capture_failed = false;
+            F->win_graph_broken = true;
+            wgraphs = false;
+            std::fprintf(stderr, "glm window graphs: capture failed (%s) - running windows directly\n", e.c_str());
+            e.clear();
+            return true;
+        };
+        int win_peer_idx = 0;
+        for (int il = l0_; il < l1_; ++il) {
+            const auto& Ly = F->L[(size_t) il];
+            if (Ly.moe) W.peer_idx = win_peer_idx++;
+            if (wgraphs && Ly.recr) {
+                bool replayed = false;
+                const glmfast::LayerGraphs::Key key{F->cpu_plan, W.R[rc_in[(size_t) (il - l0_)]],
+                                                    W.R[rc_mid[(size_t) (il - l0_)]], F->all_resident,
+                                                    F->all_vram_or_helper, win_peer, T, false, -1, -1.0f, -1};
+                if (!F->win_graphs.enqueue(il, key, s, F->expected, (Ly.moe && !win_peer_route) ? (uint64_t) T : 0ull,
+                                           [&]() { return pre(il, 0, T, 0, 0); }, replayed, err)) {
+                    if (!wgraph_fallback(err)) return false;
+                    if (!pre(il, 0, T, 0, 0)) return false;
+                }
+            } else if (wgraphs && !Ly.recr) {
+                const int k = il - l0_;
+                hc_rows(il, true, rc_in[(size_t) k], 0, T);
+                mark("hc");
+                if (!fast_dsa_window(il, p0, 0, T, err)) return false;
+                const auto ffn_win = [&]() -> bool {
+                    hc_rows(il, false, rc_mid[(size_t) k], 0, T);
+                    mark("hc");
+                    if (!Ly.moe) return pre(il, 0, T, 0, 0);   // (all DSA layers on GLM-5.3-Flash are MoE)
+                    return fast_moe_window(il, 0, T, 0, 0, err);
+                };
+                bool replayed = false;
+                const glmfast::LayerGraphs::Key key{F->cpu_plan, W.R[rc_in[(size_t) k]],
+                                                    W.R[rc_mid[(size_t) k]], F->all_resident,
+                                                    F->all_vram_or_helper, win_peer, T, false, -1, -1.0f, -1};
+                if (!F->win_graphs.enqueue(il + 100, key, s, F->expected, (Ly.moe && !win_peer_route) ? (uint64_t) T : 0ull,
+                                           ffn_win, replayed, err)) {
+                    if (!wgraph_fallback(err)) return false;
+                    if (!ffn_win()) return false;
+                }
+            } else {
+                if (!pre(il, 0, T, 0, 0)) return false;
+            }
+        }
     }
     // the last layer's write half: R (in the other buffer) = post x ffn + comb . R
     const int rc = rc_in[(size_t) (l1_ - l0_)];

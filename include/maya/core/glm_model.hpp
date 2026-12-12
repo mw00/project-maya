@@ -361,6 +361,7 @@ public:
     // next half continue through its own layers (and, if it is the last, the head).
     int l0_ = 0, l1_ = 0;
     int dev_ = 0;
+    int auto_helper_dev_ = -1;                             // HIP heterogeneous auto-selected integrated helper device
     int n_parts_ = 1;                                      // the devices the layers are split across (the CPU lane's share)
     int part_ = 0;                                         // ... and which of them this one is (0 = the first layers)
     // THE HEAD SPLIT (an EXL3 pack on 3+ parts; MAYA_GLM_HEAD_SPLIT=0: off): a pipelined window's pick on the last
@@ -896,7 +897,7 @@ public:
     /// samples.  On by default on the Strix / Gorgon Halo APUs (gfx115x, mtp_decode_default) - not for a glm-dsa model
     /// (dsa), which takes it only with MAYA_GLM_MTP_DECODE=1; =1 elsewhere, =0 off.  mtp_ready(): this model was set
     /// up for it.
-    static bool mtp_decode_wanted(int dev, int n_parts, bool dsa);
+    static bool mtp_decode_wanted(int dev, int n_parts, bool dsa, bool has_helper = false);
     bool mtp_ready() const;
     bool decode_mtp(maya::kernels::SamplerParams& sp, int64_t max_new, const std::function<bool(int)>& emit,
                     int64_t& produced, std::string& err);

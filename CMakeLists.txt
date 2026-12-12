@@ -944,6 +944,9 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
                           src/kernels/ngram.cpp
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
+  if(MAYA_ENABLE_HIP)
+    target_sources(maya_kernels PRIVATE src/kernels/cuda/glm_hip_rdna.cu src/kernels/cuda/glm_hip_mailbox.cu src/kernels/cuda/glm_hip_hc.cu src/kernels/cuda/glm_hip_down.cu src/kernels/cuda/glm_hip_kda.cu)
+  endif()
   # Dedicated Volta (sm_70) GLM kernel library: compiled ONLY for sm_70 when 70 is in the CUDA arch list (CUDA < 13);
   # all other builds (RTX sm_75+, CUDA 13+, HIP) link the plain C++ no-op stub so non-Volta SASS is untouched.
   set(_maya_has_sm70 OFF)
@@ -2616,6 +2619,9 @@ if(MAYA_NATIVE_EXPERTS)
       src/prefill/ggml_cuda_host.cu
       "${_maya_mmq}/quantize.cu"
       "${_maya_mmq}/convert.cu")
+    if(MAYA_ENABLE_HIP)
+      list(APPEND _maya_mmq_sources src/prefill/moe_rdna_f16.cu)
+    endif()
     target_compile_definitions(maya_engine PRIVATE MAYA_HIP_PREFILL_FUSED=1)
     foreach(_t q2_0 iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_nl iq4_xs q8_0 iq1_s q2_k q3_k q4_k q5_k q6_k q5_0)
       list(APPEND _maya_mmq_sources "${_maya_mmq}/template-instances/mmq-instance-${_t}.cu")
