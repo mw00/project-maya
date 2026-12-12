@@ -2613,7 +2613,7 @@ void test_cpu_backend() {
 // One conversation's reply lines, from the tagged stream.
 struct mreply {
     ids_t                    T;
-    std::vector<std::string> pp, lp, err, order;
+    std::vector<std::string> pp, lp, err, order, dp;
     std::vector<std::string> done;  // the DONE's ten fields (after its rid)
     bool                     ok = false;
 
@@ -2642,7 +2642,7 @@ mlines collect_multi(engine & e, int want_dones, double timeout = 20.0) {
             m.stat.push_back(l.text);
             continue;
         }
-        if ((h != "T" && h != "LP" && h != "PP" && h != "ERR" && h != "DONE") || w.size() < 2 || !digits(w[1])) {
+        if ((h != "T" && h != "LP" && h != "PP" && h != "DP" && h != "ERR" && h != "DONE") || w.size() < 2 || !digits(w[1])) {
             m.other.push_back(l.text);
             continue;
         }
@@ -2656,6 +2656,8 @@ mlines collect_multi(engine & e, int want_dones, double timeout = 20.0) {
             r.pp.push_back(l.text);
         } else if (h == "LP") {
             r.lp.push_back(l.text);
+        } else if (h == "DP") {
+            r.dp.push_back(l.text);
         } else if (h == "ERR") {
             r.err.push_back(l.text);
         } else if (h == "DONE") {
@@ -3079,6 +3081,118 @@ void test_parallel() {
 
 // PROTOCOL.md 1.6 with several conversations: an engine whose requests are all answered watches nothing (an idle
 // engine is not a hang), and a request that comes after an idle is watched from its own start
+void test_parallel_drafting() {
+    for (int n : {2, 4, 8}) {
+        for (int mode : {0, 1, 2}) {  // correct, deliberately wrong, mixed per-request off
+            fake_backend::options bo;
+            bo.n_seq_max = n;
+            bo.mtp = true;
+            bo.draft_wrong = mode == 1;
+            engine e(bo, [n](q4::serve_options & o) {
+                o.parallel = n;
+                o.mtp = true;
+                o.spec = "mtp";
+                o.draft.mtp = true;
+                o.draft.window = 4;
+                o.draft.n_min = 1;
+                o.draft.min_p = 0.0f;
+            });
+            for (int pass = 0; pass < 2; ++pass) {  // reuse each conversation after settling its decoder
+                std::vector<ids_t> prompts;
+                for (int i = 0; i < n; ++i) {
+                    prompts.push_back(prompt_of((uint64_t) (71 + i), (size_t) (11 + i)));
+                    std::string keys = std::string(NO_END) + " rid=" + std::to_string(i + 1);
+                    if (mode == 2 && i % 2 == 0) { keys += " spec=1"; }
+                    e.send(gen_line(24, prompts.back(), keys));
+                }
+                const mlines m = collect_multi(e, n);
+                CHECKF(m.dones == n && m.other.empty(), "draft parallel=%d mode=%d DONEs=%d other=%zu", n, mode, m.dones, m.other.size());
+                for (int i = 0; i < n; ++i) {
+                    const mreply & row = m.by.at(i + 1);
+                    check_multi(row, prompts[(size_t) i].size(), 24, "parallel draft");
+                    CHECK(row.T == q4test::fake_greedy(prompts[(size_t) i], V, 24, no_end()));
+                    if (row.done.size() != 10) { continue; }
+                    const bool off = mode == 2 && i % 2 == 0;
+                    CHECKF(off ? std::stoll(row.done[6]) == 0 : std::stoll(row.done[6]) > 0,
+                           "parallel=%d mode=%d rid=%d offered=%s", n, mode, i + 1, row.done[6].c_str());
+                    CHECK(off ? row.dp.empty() : row.dp.size() == 1);
+                    CHECK(std::stoll(row.done[5]) <= std::stoll(row.done[6]));
+                }
+            }
+            CHECK(e.be.draft_calls > 0);
+        }
+    }
+}
+
+void test_parallel_draft_controls() {
+    const auto enable = [](q4::serve_options & o) {
+        o.parallel = 2; o.mtp = true; o.spec = "mtp"; o.draft.mtp = true;
+        o.draft.window = 4; o.draft.n_min = 1; o.draft.min_p = 0.0f; o.logprobs_max = 3;
+    };
+    for (const char * word : {"STOP 1", "PAUSE 1 keep", "PAUSE 1", "WRAP 1"}) {
+        fake_backend::options bo; bo.n_seq_max = 2; bo.mtp = true;
+        engine e(bo, enable);
+        const ids_t p1 = prompt_of(81, 16), p2 = prompt_of(82, 16);
+        const ids_t g1 = q4test::fake_greedy(p1, V, 60, no_end()), g2 = q4test::fake_greedy(p2, V, 40, no_end());
+        std::atomic<bool> held{false};
+        e.g.close();
+        e.be.on_step = [&e, &held, &p1](int32_t seq, int64_t len, int64_t) {
+            if (seq == 0 && len >= (int64_t) p1.size() && !held.exchange(true)) { e.g.pass(); }
+        };
+        const bool wrap = std::string(word) == "WRAP 1";
+        e.send(gen_line(40, p1, std::string(NO_END) + " rid=1" + (wrap ? " think_end=3" : "")));
+        e.send(gen_line(40, p2, std::string(NO_END) + " rid=2"));
+        CHECK(e.g.wait_held());
+        e.send(word); CHECK(e.pin.wait_drained()); e.g.release();
+        const mlines m = collect_multi(e, 2, 60.0);
+        CHECK(m.dones == 2 && m.other.empty());
+        CHECK(m.by.at(2).finish() == "length" && m.by.at(2).T == g2);
+        const auto & stopped = m.by.at(1);
+        CHECK(stopped.err.empty());
+        if (wrap) {
+            CHECK(stopped.finish() == "length" && stopped.T.size() == 40);
+            CHECK(stopped.T.size() >= 2 && stopped.T[1] == THINK);
+            if (stopped.T.size() >= 2) {
+                ids_t expected{g1[0], THINK};
+                expected = cat(expected, q4test::fake_greedy(cat(p1, expected), V, 38, no_end()));
+                CHECK(stopped.T == expected);
+            }
+        } else {
+            CHECK(stopped.finish() == "cancel" && !stopped.T.empty());
+            CHECK(stopped.T == head(g1, stopped.T.size()));
+            e.be.on_step = nullptr;
+            const ids_t continuation = cat(p1, stopped.T);
+            e.send(gen_line(12, continuation, std::string(NO_END) + " rid=3"));
+            const mlines follow = collect_multi(e, 1);
+            CHECK(follow.by.at(3).finish() == "length");
+            CHECK(cat(stopped.T, follow.by.at(3).T) == head(g1, stopped.T.size() + 12));
+            CHECK(follow.by.at(3).reused() == (int64_t) continuation.size() - 1);
+        }
+        e.be.on_step = nullptr;
+    }
+    for (const char * starts : {"", " starts=40,41,42", " starts=40,41;40,42,43;40"}) {
+        fake_backend::options bo; bo.n_seq_max = 2; bo.mtp = true;
+        const ids_t p1 = prompt_of(85, 13), p2 = prompt_of(86, 18);
+        const std::string keys = std::string(NO_END) + " logprobs=3" + starts;
+        ids_t reference1, reference2;
+        {
+            engine solo(bo, [](q4::serve_options & o) { o.logprobs_max = 3; });
+            reference1 = alone(solo, p1, 24, keys); reference2 = alone(solo, p2, 24, keys);
+        }
+        engine e(bo, enable);
+        e.send(gen_line(24, p1, keys + " rid=1")); e.send(gen_line(24, p2, keys + " rid=2"));
+        const mlines m = collect_multi(e, 2);
+        CHECK(m.dones == 2 && m.other.empty());
+        CHECK(m.by.at(1).T == reference1 && m.by.at(2).T == reference2);
+        for (int rid : {1, 2}) {
+            const auto & row = m.by.at(rid);
+            CHECK(row.err.empty() && row.finish() == "length");
+            CHECK(row.lp.size() == row.T.size());
+            CHECK(row.dp.size() == 1 && row.done.size() == 10 && std::stoll(row.done[6]) > 0);
+        }
+    }
+}
+
 void test_parallel_watchdog() {
     struct hangs {
         std::mutex               m;
@@ -3154,7 +3268,7 @@ int main() {
         {"end set", test_end_set},      {"qwen4 signal", test_qwen4_signal},
         {"cpu backend", test_cpu_backend}, {"watchdog", test_watchdog},
         {"starts", test_starts},       {"modes", test_modes},
-        {"parallel", test_parallel},     {"parallel watchdog", test_parallel_watchdog},
+        {"parallel", test_parallel}, {"parallel draft", test_parallel_drafting}, {"draft controls", test_parallel_draft_controls},     {"parallel watchdog", test_parallel_watchdog},
     };
     for (const part & pt : parts) {
         const int  f0 = g_fail, c0 = g_checks;

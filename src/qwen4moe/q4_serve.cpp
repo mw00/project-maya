@@ -1374,6 +1374,11 @@ struct serve_session::impl {
         int32_t          pending = -1;      // the token written, not yet appended (the batched step)
         bool             fresh   = false;   // logits holds the row to pick from
         uint64_t         used    = 0;       // when this slot was last used
+        std::vector<int32_t> live;          // outlives the decoder that references these inputs
+        std::unique_ptr<spec_decoder> dec;   // this request's verified drafts, never shared across slots
+        bool soft_close = false;
+        int32_t think_prev = -1;
+        int64_t think_written = 0;
     };
     int                                 n_par = 1;  // conversations at once (1: the path above)
     std::vector<std::unique_ptr<mslot>> slots;
@@ -2151,6 +2156,20 @@ struct serve_session::impl {
     // A conversation's request is over: its log line, the DONE (and ERR, in the same flush), its id free again
     void slot_end(mslot & s) {
         const int64_t rid = s.rid;
+        draft_stats dst;
+        if (s.dec) {
+            try {
+                if (s.err.empty()) { s.dec->settle(); }
+                else { s.dec->abandon(); }
+            } catch (const std::exception & e) {
+                s.dec->abandon();
+                try { s.cv->drop(); } catch (...) {}
+                s.err = e.what();
+                s.finish = "cancel";
+            }
+            s.n_gen = s.dec->generated();
+            dst = s.dec->stats();
+        }
         if (s.ph == mslot::ph::decode) {
             s.decode_ms = ms_between(s.t_dec, clk::now());
         }
@@ -2178,14 +2197,18 @@ struct serve_session::impl {
             say("maya-qwen4moe: error: " + one_line(s.err));
             tail = strf("ERR %lld %s\n", (long long) rid, one_line(s.err).c_str());
         }
-        tail += strf("DONE %lld %lld %lld %s %s %s 0 0 %lld %llu %llu\n", (long long) rid, (long long) s.n_gen,
+        if (s.err.empty() && s.dec) { tail += dst.dp_line(std::to_string(rid) + " ") + "\n"; }
+        tail += strf("DONE %lld %lld %lld %s %s %s %llu %llu %lld %llu %llu\n", (long long) rid, (long long) s.n_gen,
                      (long long) s.n, num(s.prompt_ms, 1).c_str(), num(s.decode_ms, 1).c_str(), s.finish.c_str(),
+                     (unsigned long long) dst.kept_all(), (unsigned long long) dst.offered_all(),
                      (long long) s.reused, (unsigned long long) (c1.expert_hits - s.c0.expert_hits),
                      (unsigned long long) (c1.expert_lookups - s.c0.expert_lookups));
         // the rid is free before its DONE is written (5.2): a control line the client sends after it read the DONE
         // cannot be stored for a request that has ended (a client that reuses the rid)
         ch->done_rid(rid);
         emit(tail);
+        s.dec.reset();
+        s.live.clear();
         s.rid       = -1;
         s.ph        = mslot::ph::free;
         s.prepared  = false;
@@ -2207,6 +2230,7 @@ struct serve_session::impl {
         }
         s.pending = -1;
         s.fresh   = false;
+        if (s.dec) { s.dec->abandon(); }  // release its restore point before dropping the conversation
         try {
             s.cv->drop();
         } catch (...) {
@@ -2305,6 +2329,65 @@ struct serve_session::impl {
         s.smp->accept(s.r.ids.data(), s.r.ids.size());
         s.ph    = mslot::ph::decode;
         s.fresh = true;
+        if (s.r.draft.on()) {
+            start_slot_decoder(s);
+            s.fresh = false;  // the decoder owns sampling and appending for this slot
+        }
+    }
+
+    // A speculative slot reuses the same verified decoder and conversation-sync contract as the single path.
+    void start_slot_decoder(mslot & s) {
+        s.live = s.cv->live();
+        s.soft_close = false;
+        s.think_prev = s.live.empty() ? -1 : s.live.back();
+        s.think_written = 0;
+        decode_setup ds;
+        ds.be = &be; ds.seq = s.cv->seq(); ds.live = &s.live; ds.smp = s.smp.get();
+        ds.end_mask = s.end_mask.data(); ds.prompt = s.r.ids.data(); ds.n_prompt = s.r.ids.size();
+        ds.max_new = s.r.max_new; ds.think_budget = s.r.think_budget;
+        ds.think_end = s.r.think_end; ds.think_also = s.r.think_also;
+        ds.want_lp = s.want_lp; ds.cvec = s.cvec_on; ds.ablate = s.ablate_on;
+        ds.draft = s.r.draft; ds.first_pos = s.plan.next_pos; ds.stat_every = opt.stat_every;
+        ds.tag = std::to_string(s.rid) + " ";
+        ds.emit = [this](const std::string & line) { emit(line); };
+        ds.halted = [this, &s]() {
+            s.stopped_by = halted_rid(s.rid);
+            return s.stopped_by != halt::none || out_broken ? 1 : 0;
+        };
+        ds.wrap = [this, &s]() { return s.soft_close || ch->wrap_of(s.rid); };
+        ds.shape = [this, &s](const float * row) -> const float * {
+            if (!s.st_on) { return row; }
+            if (row != s.logits.data()) { s.logits.assign(row, row + n_vocab); }
+            starts_mask(s);
+            return s.logits.data();
+        };
+        ds.wrote = [&s](int32_t token) {
+            ++s.think_written;
+            if (token == s.r.think_end || (s.r.think_also >= 0 && token == s.r.think_also)) {
+                s.think_open = false; s.soft_close = false;
+            } else if (s.think_open && s.r.think_soft >= 0 && s.think_written >= s.r.think_soft &&
+                       (in_table(s.r.think_stop, token) ||
+                        (in_table(s.r.think_weak, token) && !in_table(s.r.think_dig, s.think_prev)))) {
+                s.soft_close = true;
+            }
+            s.think_prev = token;
+            if (s.st_on) { s.st_written.push_back(token); }
+        };
+        ds.stat_extra = [this]() { return kv_stat(); };
+        ds.sync_every = opt.snapshot_written;
+        ds.held = [&s](const std::vector<int32_t> & now) {
+            for (size_t i = s.cv->live().size(); i < now.size(); ++i) { s.cv->written(now[i]); }
+        };
+        s.dec.reset(new spec_decoder(ds));
+        s.dec->begin(s.logits.data());
+    }
+
+    void slot_draft_round(mslot & s) {
+        if (!s.dec->done()) { s.dec->round(); }
+        if (s.dec->done()) {
+            s.finish = s.dec->halt_code() == 0 ? s.dec->finish_word() : "cancel";
+            slot_end(s);
+        }
     }
 
     // One decode step: a token picked from the row, its T (and LP, STAT), then the end checks; else it is held for the
@@ -2384,6 +2467,12 @@ struct serve_session::impl {
                 run_step(s, [&] { prompt_step(s); });
             }
         }
+        for (auto & sp : slots) {
+            mslot & s = *sp;
+            if (s.rid >= 0 && s.ph == mslot::ph::decode && s.dec) {
+                run_step(s, [&] { slot_draft_round(s); });
+            }
+        }
         std::vector<step_input> items;
         std::vector<mslot *>    owners;
         for (auto & sp : slots) {
@@ -2448,6 +2537,8 @@ struct serve_session::impl {
         gen_req            tmp;
         std::vector<field> fs;
         std::string        why = parse_gen(line, n_vocab, opt.logprobs_max, opt.draft, fs, tmp);
+        tmp.draft.mtp = tmp.draft.mtp && opt.draft.mtp;
+        tmp.draft.lookup = tmp.draft.lookup && opt.draft.lookup;
         if (rid < 0) {
             // (no valid numeric rid: no request to end; the engine says so as an engine-wide line, 3.4, and logs it)
             std::string bad_rid;
