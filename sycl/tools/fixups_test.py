@@ -1544,6 +1544,9 @@ class EngineHostCode(unittest.TestCase):
             "                   const float *norm_w, float eps, int n_head, int T,\n"
             "                   void *out16, dpct::queue_ptr s, int kv_split) {\n"
             "    if (T <= 0) return;\n"
+            "#if defined(MAYA_USE_HIP)\n"
+            "    kda_prep_hip_kernel<<<1, 128, 0, s>>>(q, k, g1_raw, dt_bias, ssm_a, lower_bound, n_head, T);\n"
+            "#else\n"
             "    {\n"
             "        auto exp_props = sycl::ext::oneapi::experimental::properties{\n"
             "            sycl::ext::oneapi::experimental::use_root_sync};\n"
@@ -1558,6 +1561,7 @@ class EngineHostCode(unittest.TestCase):
             "                                n_head);\n"
             "            });\n"
             "    }\n"
+            "#endif\n"
             "    if (kv_split == 8)\n"
             "    {\n"
             "        auto exp_props = sycl::ext::oneapi::experimental::properties{\n"
@@ -2097,9 +2101,20 @@ class EngineHostCode(unittest.TestCase):
     GRAPH_WANTED = ("static bool kda_graph_wanted() {\n"
                     "    const char* e = getenv(\"MAYA_GLM_KDA_GRAPH\");\n"
                     "    if (e != nullptr && e[0] != '\\0') return std::atoi(e) != 0;\n"
-                    "#if defined(MAYA_USE_HIP)\n    return false;\n#else\n    static const bool defer = [] {\n"
+                    "#if defined(MAYA_USE_HIP)\n"
+                    "#if defined(_WIN32)\n"
+                    "    return false;\n"
+                    "#else\n"
+                    "    return maya::kernels::glm_hip_hc::enabled();\n"
+                    "#endif\n"
+                    "#else\n"
+                    "    static const bool defer = [] {\n"
                     "        const char* d = getenv(\"MAYA_GLM_DEFER_CPU\");\n"
-                    "        return d != nullptr && std::atoi(d) != 0;\n    }();\n    return !defer;\n#endif\n}\n")
+                    "        return d != nullptr && std::atoi(d) != 0;\n"
+                    "    }();\n"
+                    "    return !defer;\n"
+                    "#endif\n"
+                    "}\n")
     GRAPH_SAID = "// needs direct launches); AMD (HIP) builds keep direct launches unless it is 1.\n"
 
     def test_the_decode_layers_launch_directly_as_in_maya_s_hip_build(self):
@@ -2248,6 +2263,12 @@ class EngineHostCode(unittest.TestCase):
                   "        cs = &dpct::get_in_order_queue(),\n"
                   "        copy = &dpct::get_in_order_queue(),\n"
                   "        ps = &dpct::get_in_order_queue(); // ps: the prefetch side stream\n"
+                  "    dpct::queue_ptr cs_bak =\n"
+                  "        &dpct::get_in_order_queue(); // MAYA_GLM_KDA_BAK_PARALLEL: the\n"
+                  "                                     // recurrent-state backup's side stream\n"
+                  "    dpct::event_ptr ev_bak_go = nullptr,\n"
+                  "                    ev_bak_done =\n"
+                  "                        nullptr; // its ordering against cs (spec_kda_copy)\n"
                   "    dpct::event_ptr ev_hop = nullptr, ev_done = nullptr, ev_pred = nullptr,\n"
                   "                    ev_pf = nullptr, ev_pf_prev = nullptr;\n")
         first, again, fixed = self.with_fragment(queues, "src/core/glm_fast_state.hpp")
@@ -3387,6 +3408,62 @@ class MultiRowQ6Door(unittest.TestCase):
         self.assertEqual(first.returncode, 0, first.stderr)
         self.assertEqual(again.returncode, 0, again.stderr)
         self.assertIn('#include "maya/sycl_mv_q6.hpp"\n', fixed)
+        self.assertEqual(twice, fixed)
+
+    def test_pass21_sees_template_launched_kernel(self):
+        src = (
+            "#include <dpct/dpct.hpp>\n"
+            "template <bool F16>\n"
+            "void k_dev(unsigned *p) { *(volatile unsigned *)p = 1u; }\n"
+            "template <bool F16>\n"
+            "void k_wrap(sycl::queue q, unsigned *p) {\n"
+            "    q.parallel_for(sycl::nd_range<3>({1,1,1},{1,1,1}),\n"
+            "                   [=](sycl::nd_item<3>) { k_dev<F16>(p); });\n"
+            "}\n"
+        )
+        with scratch_sycl(src, twin_path="src/x.dp.cpp") as root:
+            first = run_fixups(root, "src/x.dp.cpp")
+            fixed = (root / "src/x.dp.cpp").read_text()
+            again = run_fixups(root, "src/x.dp.cpp")
+            twice = (root / "src/x.dp.cpp").read_text()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertIn("maya::gpuport::dev_store(", fixed)
+        self.assertEqual(twice, fixed)
+
+    def test_ds4_graphs_takes_hip_noop_stubs(self):
+        rules = []
+        ds4_mod = runpy.run_path(str(TOOLS / "fixups.d/src/ds4/ds4_model.dp.py"))
+        ds4_mod["apply"](rules.append, helpers["sub"], helpers["replaced"], helpers["calls"])
+        src = (
+            "struct Impl {\n"
+            "    struct\n#pragma unroll\n        SeqState { int x; };\n"
+            "    bool f() { return sycl::info::event::command_execution_status>()) ==\n"
+            "                    1 && true; }\n"
+            "    bool graphs_step = false;   // (MAYA_DS4_GRAPHS: this window is a decode step's - step() / verify() - not a prompt's)\n"
+            "#if !defined(MAYA_USE_HIP)\n"
+            "    void graphs_arm(bool) {}\n"
+            "#else\n"
+            "    bool graphs_on = false, graphs_armed = false;\n"
+            "    void graphs_arm(bool) {}\n"
+            "#endif\n"
+            "};\n"
+            "unsigned Model::graphs_windows() const {\n"
+            "#if defined(MAYA_USE_HIP)\n"
+            "    return 0;\n"
+            "#else\n"
+            "    return p_->graphs_launched;\n"
+            "#endif\n"
+            "}\n"
+        )
+        fixed = src
+        for r in rules:
+            fixed = r(fixed)
+        twice = fixed
+        for r in rules:
+            twice = r(twice)
+        self.assertIn("#if 0   // (the SYCL port: no CUDA graphs", fixed)
+        self.assertIn("#if 1   // (the SYCL port: no CUDA graphs", fixed)
         self.assertEqual(twice, fixed)
 
 

@@ -169,8 +169,10 @@ bool idx_score(const IdxScore &a, void *stream) try {
         refuse("idx_score (FP16 keys)");
         return false;
     }
-    const auto kern = a.key_f16 ? idx_score_kernel_wrapper<true>
-                                : idx_score_kernel_wrapper<false>;
+    const auto kern =
+        a.key_f16
+            ? dpct::wrapper_register(idx_score_kernel_wrapper<true>).get()
+            : dpct::wrapper_register(idx_score_kernel_wrapper<false>).get();
     if (smem > 48 * 1024 &&
         /* DPCT1027: The call to cudaFuncSetAttribute was replaced with 0 because SYCL currently does not support corresponding setting. */
         0 != 0) {

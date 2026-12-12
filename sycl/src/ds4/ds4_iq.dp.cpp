@@ -1,5 +1,8 @@
 // src/ds4/ds4_iq.cu - a GGUF's low-bit routed experts on the device (see ds4_iq.cuh).  The block layouts and grids are
 // ggml's (ggml-common.h, MIT, third_party/ggml/LICENSE); the sign and grid tricks are llama.cpp's vecdotq.cuh.
+#if defined(MAYA_USE_HIP) && MAYA_HAS_WMMA
+#include <maya/kernels/rdna_wmma.hpp>
+#endif
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
@@ -3041,8 +3044,15 @@ catch (sycl::exception const &exc) {
             << ", line:" << __LINE__ << std::endl;
   std::exit(1);
 }
+#if defined(MAYA_USE_HIP) && MAYA_HAS_WMMA
+#include "ds4_rdna_pf.inc"
+#endif
+
 template <int T, bool GU, int EPI = 0>
 void launch_set(const SetArgs &a, dpct::dim3 grid, dpct::queue_ptr s) {
+#if defined(MAYA_USE_HIP) && MAYA_HAS_WMMA
+    if (rdna_pf::try_launch<T, GU, EPI>(a, grid.z, s)) return;
+#endif
 #if !defined(MAYA_USE_HIP) || MAYA_HAS_WMMA
     if (tc_ok()) {
         SetArgs b = a;   // (gate / up: FP16 rows when the caller gave them - set_gate_up's x16)

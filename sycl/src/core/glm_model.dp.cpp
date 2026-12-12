@@ -815,6 +815,8 @@ Glm5Model::~Glm5Model() {
     if (d_tok_) sycl::free((void *) d_tok_, dpct::get_in_order_queue());
     // the head split's own (the helper's rows live in w_arena_)
     if (hh_s_) dpct::get_current_device().destroy_queue(hh_s_);
+    if (hh_xq_) sycl::free((void *) hh_xq_, dpct::get_in_order_queue());
+    hh_xq_ = nullptr;
     for (dpct::event_ptr &e : hh_ev_)
         if (e) DPCT_CHECK_ERROR(dpct::destroy_event(e)), e = nullptr;
     for (dpct::event_ptr &e : ht_ev_)
@@ -823,10 +825,12 @@ Glm5Model::~Glm5Model() {
         DPCT_CHECK_ERROR(sycl::free((void *) slot_bounce_, dpct::get_in_order_queue()));
     slot_bounce_ = nullptr;
     if (ht_x_h_) sycl::free((void *) ht_x_h_, dpct::get_in_order_queue());
+    if (ht_xq_h_) sycl::free((void *) ht_xq_h_, dpct::get_in_order_queue());
     if (ht_lg_h_) sycl::free((void *) ht_lg_h_, dpct::get_in_order_queue());
     if (ht_pair_h_) sycl::free((void *) ht_pair_h_, dpct::get_in_order_queue());
     if (ht_pair_d_) sycl::free((void *) ht_pair_d_, dpct::get_in_order_queue());
     hh_s_ = &dpct::get_in_order_queue();
+    ht_xq_h_ = nullptr;
     ht_x_h_ = ht_lg_h_ = nullptr;
     ht_pair_h_ = ht_pair_d_ = nullptr;
     head_helper_ = nullptr;
@@ -1451,14 +1455,21 @@ void Glm5Model::pick_tokens(const float *logits, int T,
 // the last part's side of the head split: the helper and the pinned rows a pick crosses with
 bool Glm5Model::head_split_link(Glm5Model *helper, std::string &err) try {
     if (helper == nullptr || !helper->head_half_ ||
-        helper->hh_s_ == &dpct::get_in_order_queue() || !exl3_) return true;
+        helper->hh_s_ == &dpct::get_in_order_queue()) return true;
     namespace x3 = maya::kernels::exl3;
     /* DPCT1093: The "dev_" device may be not the one intended for use. Adjust the selected device if needed. */
     dpct::select_device(dev_);
     const size_t E = (size_t) g_.n_embd, nc = (size_t) (g_.n_vocab - helper->head_c0_);
+    // the slots' q8_1 activations too: a NATIVE half's rows take them (mv's rule - a quantized type's job without
+    // its q8_1 is refused; EXL3's rows take the floats alone, this split's original shape)
+    const size_t xq_b = E / 32 * 36;
     /* DPCT1048: The original value cudaHostAllocPortable is not meaningful in the migrated code and was removed or replaced with 0. You may need to check the migrated code. */
     if (DPCT_CHECK_ERROR(ht_x_h_ = sycl::malloc_host<float>(
                              kPipeSlots * E, dpct::get_in_order_queue())) !=
+            0 ||
+        /* DPCT1048: The original value cudaHostAllocPortable is not meaningful in the migrated code and was removed or replaced with 0. You may need to check the migrated code. */
+        DPCT_CHECK_ERROR(ht_xq_h_ = (uint8_t *)sycl::malloc_host(
+                             kPipeSlots * xq_b, dpct::get_in_order_queue())) !=
             0 ||
         /* DPCT1048: The original value cudaHostAllocPortable is not meaningful in the migrated code and was removed or replaced with 0. You may need to check the migrated code. */
         DPCT_CHECK_ERROR(ht_lg_h_ = sycl::malloc_host<float>(
@@ -1475,7 +1486,35 @@ bool Glm5Model::head_split_link(Glm5Model *helper, std::string &err) try {
         err = "glm split: the head split's rows did not allocate";
         return false;
     }
+    /* DPCT1093: The "helper->dev_" device may be not the one intended for use. Adjust the selected device if needed. */
+    dpct::select_device(helper->dev_);
+    const bool staged =
+        DPCT_CHECK_ERROR(helper->hh_xq_ = (uint8_t *)sycl::malloc_device(
+                             kPipeSlots * xq_b, dpct::get_in_order_queue())) ==
+        0;
+    /* DPCT1026: The call to cudaGetLastError was removed because this functionality is redundant in SYCL. */
+    /* DPCT1093: The "dev_" device may be not the one intended for use. Adjust the selected device if needed. */
+    dpct::select_device(dev_);
     for (int i = 0; i < kPipeSlots; ++i) ht_ev_[i] = new sycl::event();
+    if (!staged) return true;   // (the helper up but unstaged: every pick takes the whole-head fallback)
+    if (!exl3_) {
+        // a native head: the halves are ranges of the same raw block-rows - this part's own [0, c0) a view of its
+        // whole head (no copy), the helper's [c0, V) its uploaded half (MAYA_GLM_HEAD_SPLIT_CHECK compares the
+        // joined pick with the whole row's at every pick)
+        const WSlot& ow = ws_map_.at("output.weight");
+        const auto ih = helper->ws_map_.find("output.weight.hi");
+        if (ih == helper->ws_map_.end()) {
+            std::fprintf(stderr, "glm split: no head split - CUDA%d loaded no head half\n", helper->dev_);
+            return true;
+        }
+        const maya::core::WSlot lo{nullptr, ow.type, ow.q, ow.n_in, helper->head_c0_};
+        ws_map_["output.weight.lo"] = lo;
+        head_helper_ = helper;
+        head_c0_ = helper->head_c0_;
+        std::fprintf(stderr, "glm split: the head's rows [0, %d) on CUDA%d, [%d, %d) on CUDA%d at once (a pipelined "
+                             "window's pick)\n", head_c0_, dev_, head_c0_, (int) g_.n_vocab, helper->dev_);
+        return true;
+    }
     // the halves' logits are the whole row's bit for bit only while mv takes each in one piece of the inputs, as it
     // takes the whole matrix (every column's sum then the same): checked on both devices, else no split
     const auto it = exl3_mats_.find("output.weight");
@@ -1516,16 +1555,23 @@ bool Glm5Model::load_pack_split(const std::string& pack_dir, int64_t max_ctx, co
     }
     std::string where;
     // the head split's helper (head_half_): of the parts between the first and the last, the one of the fewest
-    // layers, the later on a tie (nearer the last part); 3+ parts with the DFlash drafter only (the pipelined window
-    // is the split's one user - without it the copy would only cost the helper its expert slots)
+    // layers, the later on a tie (nearer the last part).  An explicit MAYA_GLM_HEAD_SPLIT asks for it with or without
+    // the DFlash drafter - the native packs' own opt-in, whose helper pays its expert pool for the head's half either
+    // way; the DEFAULT-ON EXL3 split still needs the drafter (without the pipelined window the copy would only cost
+    // the helper its expert slots)
     int helper = -1;
     {
         const char* hs = getenv("MAYA_GLM_HEAD_SPLIT");
-        if (n >= 3 && !dflash_path_.empty() && (hs == nullptr || std::atoi(hs) != 0))
+        const bool want = hs != nullptr ? std::atoi(hs) != 0 : !dflash_path_.empty();
+        if (n >= 3 && want)
             for (int i = 1; i + 1 < n; ++i) {
                 const int cnt = bounds[(size_t) i] - bounds[(size_t) i - 1];
                 if (helper < 0 || cnt <= bounds[(size_t) helper] - bounds[(size_t) helper - 1]) helper = i;
             }
+        // (an explicit ask that cannot be honored says so - the boot log then proves which arm ran)
+        if (helper < 0 && hs != nullptr && std::atoi(hs) != 0)
+            std::fprintf(stderr, "glm split: no head split - MAYA_GLM_HEAD_SPLIT set, but %d part%s leaves no helper "
+                                 "between the first and the last\n", n, n == 1 ? "" : "s");
     }
     // MAYA_GLM_PARALLEL_LOAD=0: sequential. Parts stay unlinked until loaded (load_pack's reset() walks split_next_)
     const char* pl = getenv("MAYA_GLM_PARALLEL_LOAD");
@@ -2461,7 +2507,11 @@ bool Glm5Model::load_pack_place(const std::string& pack_dir, int64_t max_ctx, st
         } else {
             helper = std::atoi(h);
             double free_gib = 0;
+#if defined(MAYA_USE_HIP)
+            if (!RemoteExperts::preflight(helper, free_gib, err, true)) return false;
+#else
             if (!RemoteExperts::preflight(helper, free_gib, err)) return false;
+#endif
             if (spec.empty() || spec == "0") return load_pack(pack_dir, max_ctx, err);
         }
     }
@@ -2503,6 +2553,60 @@ bool Glm5Model::load_pack_place(const std::string& pack_dir, int64_t max_ctx, st
             if (kv_auto) glm_dsa_kv_fixed(pack_dir, max_ctx, {devs.empty() ? 0 : devs[0]}, {});
             return load_pack(pack_dir, max_ctx, err, devs.empty() ? 0 : devs[0]);
         }
+#if defined(MAYA_USE_HIP)
+        // Heterogeneous HIP Lead (fast discrete GPU) + Integrated Expert Helper (large unified APU):
+        // auto-selected on --layer-split auto when one GPU is discrete and the peer is a larger-memory APU.
+        if (helper < 0 && devs.size() == 2 && g_.mhc() && !std::ifstream(pack_dir + "/exl3.txt").good()) {
+            const char* hsh = getenv("MAYA_GLM_HIP_SPLIT_HELPER");
+            const bool allow = hsh == nullptr || std::atoi(hsh) != 0;
+            if (allow) {
+                int cur = 0;
+                cudaGetDevice(&cur);
+                struct DevCap {
+                    int dev = -1, integrated = 0;
+                    double total = 0, free = 0, bw = 0;
+                    std::string name;
+                } dc[2];
+                for (int i = 0; i < 2; ++i) {
+                    dc[i].dev = devs[(size_t) i];
+                    cudaSetDevice(dc[i].dev);
+                    size_t fr = 0, tot = 0;
+                    if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) (void)0;
+                    int integ = 0, khz = 0, bits = 0;
+                    if (cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, dc[i].dev) != cudaSuccess) integ = 0;
+                    if (cudaDeviceGetAttribute(&khz, cudaDevAttrMemoryClockRate, dc[i].dev) != cudaSuccess) khz = 0;
+                    if (cudaDeviceGetAttribute(&bits, cudaDevAttrGlobalMemoryBusWidth, dc[i].dev) != cudaSuccess) bits = 0;
+                    cudaDeviceProp prop{};
+                    if (cudaGetDeviceProperties(&prop, dc[i].dev) == cudaSuccess) dc[i].name = prop.name;
+                    (void)0;
+                    dc[i].integrated = integ;
+                    dc[i].total = (double) tot;
+                    dc[i].free = (double) fr;
+                    dc[i].bw = 2.0 * (double) khz * 1e3 * (double) bits / 8.0;
+                }
+                cudaSetDevice(cur);
+                int li = -1, pi = -1;
+                if (dc[0].integrated == 0 && dc[1].integrated != 0) { li = 0; pi = 1; }
+                else if (dc[1].integrated == 0 && dc[0].integrated != 0) { li = 1; pi = 0; }
+                if (li >= 0 && pi >= 0 &&
+                    dc[pi].total > dc[li].total * 1.5 &&
+                    dc[li].free >= 12.0 * 1073741824.0 &&
+                    (dc[li].bw <= 0.0 || dc[pi].bw <= 0.0 || dc[li].bw > dc[pi].bw * 1.4)) {
+                    double hfree = 0.0;
+                    if (RemoteExperts::preflight(dc[pi].dev, hfree, err, true)) {
+                        auto_helper_dev_ = dc[pi].dev;
+                        std::fprintf(stderr,
+                                     "glm hip split: auto-selected lead CUDA%d (%s, %.1f GiB) + integrated expert "
+                                     "helper CUDA%d (%s, %.1f GiB) (MAYA_GLM_HIP_SPLIT_HELPER=0 to disable)\n",
+                                     dc[li].dev, dc[li].name.c_str(), dc[li].total / 1073741824.0,
+                                     dc[pi].dev, dc[pi].name.c_str(), dc[pi].total / 1073741824.0);
+                        return load_pack(pack_dir, max_ctx, err, dc[li].dev);
+                    }
+                    err.clear();
+                }
+            }
+        }
+#endif
         if (devs.size() == 2 && getenv("MAYA_GLM_DEVS") == nullptr)
             if (const char* d1 = getenv("MAYA_GLM_DEV1")) devs[1] = std::atoi(d1);
         // --layer-split auto: Strata's split search over two to four GPUs (and over more for a DFlash drafter's
@@ -2846,7 +2950,7 @@ bool Glm5Model::step_layers(int64_t p, std::string &err) try {
 
                 const auto W_ct0 = W("attn_norm.weight");
                 cgh.parallel_for<
-                    dpct_kernel_name<class rms_norm_kernel_2b8d24>>(
+                    dpct_kernel_name<class rms_norm_kernel_1ead9d>>(
                     sycl::nd_range<3>(sycl::range(1, 1, GM_THREADS),
                                       sycl::range(1, 1, GM_THREADS)),
                     exp_props, [=](sycl::nd_item<3> item_ct1) {
@@ -2881,7 +2985,7 @@ bool Glm5Model::step_layers(int64_t p, std::string &err) try {
                     auto g_n_head_ct3 = g.n_head;
 
                     cgh.parallel_for<
-                        dpct_kernel_name<class l2_heads_kernel_579b85>>(
+                        dpct_kernel_name<class l2_heads_kernel_c94109>>(
                         sycl::nd_range<3>(sycl::range(1, 1, blocks(g.n_head)) *
                                               sycl::range(1, 1, GM_THREADS),
                                           sycl::range(1, 1, GM_THREADS)),
@@ -2903,7 +3007,7 @@ bool Glm5Model::step_layers(int64_t p, std::string &err) try {
                     auto g_n_head_ct3 = g.n_head;
 
                     cgh.parallel_for<
-                        dpct_kernel_name<class l2_heads_kernel_d6973b>>(
+                        dpct_kernel_name<class l2_heads_kernel_8e9e95>>(
                         sycl::nd_range<3>(sycl::range(1, 1, blocks(g.n_head)) *
                                               sycl::range(1, 1, GM_THREADS),
                                           sycl::range(1, 1, GM_THREADS)),
@@ -2928,7 +3032,7 @@ bool Glm5Model::step_layers(int64_t p, std::string &err) try {
 
                     const auto W_ct1 = W("ssm_dt.bias");
                     cgh.parallel_for<
-                        dpct_kernel_name<class axpy_kernel_4c9c14>>(
+                        dpct_kernel_name<class axpy_kernel_d74802>>(
                         sycl::nd_range<3>(
                             sycl::range(1, 1, blocks(g.d_inner())) *
                                 sycl::range(1, 1, GM_THREADS),
@@ -2952,7 +3056,7 @@ bool Glm5Model::step_layers(int64_t p, std::string &err) try {
                     auto g_n_head_ct1 = g.n_head;
 
                     cgh.parallel_for<
-                        dpct_kernel_name<class sigmoid_kernel_554ed1>>(
+                        dpct_kernel_name<class sigmoid_kernel_215ede>>(
                         sycl::nd_range<3>(sycl::range(1, 1, blocks(g.n_head)) *
                                               sycl::range(1, 1, GM_THREADS),
                                           sycl::range(1, 1, GM_THREADS)),
@@ -2988,7 +3092,7 @@ bool Glm5Model::step_layers(int64_t p, std::string &err) try {
 
                     const auto W_ct2 = W("attn_q_a_norm.weight");
                     cgh.parallel_for<
-                        dpct_kernel_name<class rms_norm_kernel_b72bdf>>(
+                        dpct_kernel_name<class rms_norm_kernel_b013b2>>(
                         sycl::nd_range<3>(sycl::range(1, 1, GM_THREADS),
                                           sycl::range(1, 1, GM_THREADS)),
                         exp_props, [=](sycl::nd_item<3> item_ct1) {
@@ -3012,7 +3116,7 @@ bool Glm5Model::step_layers(int64_t p, std::string &err) try {
 
                     const auto W_ct3 = W("attn_kv_a_norm.weight");
                     cgh.parallel_for<
-                        dpct_kernel_name<class rms_norm_kernel_e223e8>>(
+                        dpct_kernel_name<class rms_norm_kernel_2b3333>>(
                         sycl::nd_range<3>(sycl::range(1, 1, GM_THREADS),
                                           sycl::range(1, 1, GM_THREADS)),
                         exp_props, [=](sycl::nd_item<3> item_ct1) {
@@ -3042,7 +3146,7 @@ bool Glm5Model::step_layers(int64_t p, std::string &err) try {
 
                     const auto W_ct4 = W("attn_k_b.weight");
                     cgh.parallel_for<
-                        dpct_kernel_name<class q_absorb_kernel_7de807>>(
+                        dpct_kernel_name<class q_absorb_kernel_8ac143>>(
                         sycl::nd_range<3>(
                             sycl::range(1, 1,
                                         blocks((int64_t)g.kv_lora * g.n_head)) *
@@ -3072,7 +3176,7 @@ bool Glm5Model::step_layers(int64_t p, std::string &err) try {
                     const auto W_ct5 = W("indexer.k_norm.weight");
                     const auto W_ct6 = W("indexer.k_norm.bias");
                     cgh.parallel_for<
-                        dpct_kernel_name<class layer_norm_kernel_ff7085>>(
+                        dpct_kernel_name<class layer_norm_kernel_eddc51>>(
                         sycl::nd_range<3>(sycl::range(1, 1, GM_THREADS),
                                           sycl::range(1, 1, GM_THREADS)),
                         exp_props, [=](sycl::nd_item<3> item_ct1) {
@@ -3162,7 +3266,7 @@ bool Glm5Model::step_layers(int64_t p, std::string &err) try {
 
                 const auto W_ct7 = W("ffn_norm.weight");
                 cgh.parallel_for<
-                    dpct_kernel_name<class rms_norm_kernel_a09ff2>>(
+                    dpct_kernel_name<class rms_norm_kernel_ff84ec>>(
                     sycl::nd_range<3>(sycl::range(1, 1, GM_THREADS),
                                       sycl::range(1, 1, GM_THREADS)),
                     exp_props, [=](sycl::nd_item<3> item_ct1) {
@@ -3238,7 +3342,7 @@ bool Glm5Model::step_layers(int64_t p, std::string &err) try {
                                 auto g_n_embd_ct6 = g.n_embd;
 
                                 cgh.parallel_for<dpct_kernel_name<
-                                    class gemv_bias_kernel_6c70cc>>(
+                                    class gemv_bias_kernel_a4a11e>>(
                                     sycl::nd_range<3>(
                                         sycl::range(1, 1,
                                                     gm_blocks(g.n_ff_exp)) *
@@ -3270,7 +3374,7 @@ bool Glm5Model::step_layers(int64_t p, std::string &err) try {
                                 auto g_n_embd_ct6 = g.n_embd;
 
                                 cgh.parallel_for<dpct_kernel_name<
-                                    class gemv_bias_kernel_bf67a2>>(
+                                    class gemv_bias_kernel_e343b2>>(
                                     sycl::nd_range<3>(
                                         sycl::range(1, 1,
                                                     gm_blocks(g.n_ff_exp)) *
@@ -3304,7 +3408,7 @@ bool Glm5Model::step_layers(int64_t p, std::string &err) try {
                                 auto g_n_ff_exp_ct6 = g.n_ff_exp;
 
                                 cgh.parallel_for<dpct_kernel_name<
-                                    class gemv_bias_kernel_f7224f>>(
+                                    class gemv_bias_kernel_3d7cb5>>(
                                     sycl::nd_range<3>(
                                         sycl::range(1, 1, gm_blocks(g.n_embd)) *
                                             sycl::range(1, 1, GM_THREADS),
@@ -3333,7 +3437,7 @@ bool Glm5Model::step_layers(int64_t p, std::string &err) try {
                                 auto g_n_embd_ct3 = g.n_embd;
 
                                 cgh.parallel_for<
-                                    dpct_kernel_name<class axpy_kernel_6441cf>>(
+                                    dpct_kernel_name<class axpy_kernel_b8288b>>(
                                     sycl::nd_range<3>(
                                         sycl::range(1, 1, blocks(g.n_embd)) *
                                             sycl::range(1, 1, GM_THREADS),
@@ -3366,7 +3470,7 @@ bool Glm5Model::step_layers(int64_t p, std::string &err) try {
                     auto A_sc_ffn_ct2 = A + sc_ffn;
                     auto g_n_embd_ct3 = g.n_embd;
 
-                    cgh.parallel_for<dpct_kernel_name<class add_kernel_932fdf>>(
+                    cgh.parallel_for<dpct_kernel_name<class add_kernel_822fe3>>(
                         sycl::nd_range<3>(sycl::range(1, 1, blocks(g.n_embd)) *
                                               sycl::range(1, 1, GM_THREADS),
                                           sycl::range(1, 1, GM_THREADS)),
@@ -3434,7 +3538,7 @@ bool Glm5Model::step_layers(int64_t p, std::string &err) try {
                 auto g_hc_ct3 = g.hc;
 
                 cgh.parallel_for<
-                    dpct_kernel_name<class mean_streams_kernel_cf6835>>(
+                    dpct_kernel_name<class mean_streams_kernel_87a22d>>(
                     sycl::nd_range<3>(sycl::range(1, 1, blocks(g.n_embd)) *
                                           sycl::range(1, 1, GM_THREADS),
                                       sycl::range(1, 1, GM_THREADS)),
@@ -3456,7 +3560,7 @@ bool Glm5Model::step_layers(int64_t p, std::string &err) try {
                 auto g_norm_eps_ct5 = g.norm_eps;
 
                 cgh.parallel_for<
-                    dpct_kernel_name<class rms_norm_kernel_3acb7f>>(
+                    dpct_kernel_name<class rms_norm_kernel_268fbb>>(
                     sycl::nd_range<3>(sycl::range(1, 1, GM_THREADS),
                                       sycl::range(1, 1, GM_THREADS)),
                     exp_props, [=](sycl::nd_item<3> item_ct1) {
@@ -3813,7 +3917,7 @@ bool maya::core::Glm5Model::pack_moe_tail_device(std::string& err, const std::ve
             auto g_n_embd_ct3 = g.n_embd;
 
             cgh.parallel_for<
-                dpct_kernel_name<class maya_core_axpy_kernel_b9274a>>(
+                dpct_kernel_name<class maya_core_axpy_kernel_280821>>(
                 sycl::nd_range<3>(sycl::range(1, 1, blocks(g.n_embd)) *
                                       sycl::range(1, 1, GM_THREADS),
                                   sycl::range(1, 1, GM_THREADS)),
@@ -4257,8 +4361,49 @@ bool maya::core::Glm5Model::load_pack(const std::string &pack_dir,
     }
     // the head split's helper: its copy of the head's columns [head_c0_, n_vocab), then the rows its picks use
     const auto al = [](uint64_t b) { return (b + 255u) & ~(uint64_t) 255u; };
-    if (head_half_ && (!exl3_ || xt.mats.count("output.weight") == 0)) head_half_ = false;
-    if (head_half_) {
+    if (head_half_ && !exl3_) {
+        // a native pack's head split (opt-in: MAYA_GLM_HEAD_SPLIT set, where EXL3's is on by default): the head must
+        // be a raw MMVQ-served quant (its vocab rows are whole, unmodified GGUF block-rows, so the helper takes rows
+        // [c0, V) straight out of the shard); a dequantized or cut head: no split, the last part's pick reads the
+        // whole head, as before.  An explicit ask that cannot be honored says so - the boot log then proves which arm
+        const char* hs_env = getenv("MAYA_GLM_HEAD_SPLIT");
+        const maya::TensorInfo* hm = find_tensor("output.weight");
+        maya::TensorInfo htc;
+        TpCut hcut{};
+        if (hm != nullptr) hcut = tp_shape("output.weight", hm, htc), hm = &htc;
+        if (hs_env == nullptr || std::atoi(hs_env) == 0 || hm == nullptr || dequant_at_load("output.weight") ||
+            hcut.mode != 0 || !maya::kernels::native_mmvq_supported((int) hm->type) || hm->shape.size() != 2 ||
+            hm->shape[0] != (uint64_t) g_.n_embd || hm->shape[1] < 256) {
+            if (hs_env != nullptr && std::atoi(hs_env) != 0) {
+                std::string why = "absent from the shards";
+                if (hm != nullptr) {
+                    why = dequant_at_load("output.weight") ? "dequantized at load"
+                          : hcut.mode != 0             ? "cut by tensor parallel"
+                          : !maya::kernels::native_mmvq_supported((int) hm->type) ? "not an MMVQ-served quant"
+                          : hm->shape.size() != 2 || hm->shape[0] != (uint64_t) g_.n_embd || hm->shape[1] < 256
+                              ? "not the canonical raw 4096-wide head"
+                              : "?";
+                    why += " (type " + std::to_string((int) hm->type) + ")";
+                }
+                std::fprintf(stderr, "glm split: no head split - MAYA_GLM_HEAD_SPLIT set, the head is %s\n",
+                             why.c_str());
+            }
+            head_half_ = false;
+        } else {
+            head_c0_ = (int) (hm->shape[1] / 2 / 128 * 128);
+            const uint64_t nc = (uint64_t) hm->shape[1] - head_c0_;
+            const uint64_t row_b =
+                maya::kernels::native_mmvq_weight_bytes((int) hm->type, (int) hm->shape[0], 1);
+            bytes += al(row_b * nc) + al((uint64_t) kPipeSlots * g_.n_embd * 4) + al((uint64_t) kPipeSlots * nc * 4) +
+                     al(kPipeSlots * 8) +
+                     // a draft's head rows (GlmDflash::split_head)
+                     al((uint64_t) kWinMax * g_.n_embd * 4) + al((uint64_t) kWinMax * nc * 4) + al(kHdCandBytes) +
+                     al(4);
+        }
+    }
+    // (EXL3 without its head in the table: no split; the native block above took care of its own bail)
+    if (head_half_ && exl3_ && xt.mats.count("output.weight") == 0) head_half_ = false;
+    if (head_half_ && exl3_) {
         const Exl3Table::Mat& hm = xt.mats.at("output.weight");
         head_c0_ = hm.n / 2 / 128 * 128;
         const uint64_t nc = (uint64_t) (hm.n - head_c0_);
@@ -4524,7 +4669,7 @@ bool maya::core::Glm5Model::load_pack(const std::string &pack_dir,
         ws_map_[r.name] = maya::core::WSlot{(const float*) ((uint8_t*) w_arena_ + at), 0, nullptr, 0, 0};
         at += (n_up * 4 + 255u) & ~(uint64_t) 255u;
     }
-    if (head_half_) {
+    if (head_half_ && exl3_) {
         // the helper's half of the head: per 16-row slice the tiles of columns [c0, n) (a 2-D copy out of the
         // safetensors mapping), the input scales whole, the output scales from c0; then its rows
         const Exl3Table::Mat& m = xt.mats.at("output.weight");
@@ -4597,6 +4742,59 @@ bool maya::core::Glm5Model::load_pack(const std::string &pack_dir,
         std::fprintf(stderr, "glm pack: CUDA%d holds the head's columns [%d, %d) (%.0f MB): a pipelined window's pick "
                              "reads both halves at once\n", dev_, c0, m.n, (double) (run_b * (m.k / 16)) / 1048576.0);
     }
+    if (head_half_ && !exl3_) {
+        // the helper's half of a native head: the GGUF's whole block-rows [c0, V) straight from the shard (the vocab
+        // rows are unmodified row-major blocks), then its pick rows - the EXL3 half's own set, above
+        const maya::TensorInfo* hm = find_tensor("output.weight");
+        const int c0 = head_c0_, nc = (int) hm->shape[1] - c0;
+        const int si = find_shard_of("output.weight");
+        const size_t row_b = maya::kernels::native_mmvq_weight_bytes((int) hm->type, (int) hm->shape[0], 1);
+        const uint8_t* src =
+            pack_shards_[(size_t) si].base + gfs[(size_t) si]->data_start() + hm->offset + (size_t) c0 * row_b;
+        uint8_t* base = (uint8_t*) w_arena_;
+        uint8_t* hi = base + at;
+        /* DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming in the original code the source host memory is pageable memory. If the memory is not pageable, call wait() on event return by memcpy API to ensure synchronization behavior. */
+        if (DPCT_CHECK_ERROR(dpct::get_in_order_queue().memcpy(
+                hi, src, (size_t)nc * row_b).wait()) != 0) {
+            /* DPCT1009: SYCL reports errors using exceptions and does not use error codes. Please replace the "get_error_string_dummy(...)" with a real error-handling function. */
+            /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
+            err = std::string("pack: the head's half: ") +
+                  maya::gpuport::error_name(0);
+            return false;
+        }
+        at += al((uint64_t) nc * row_b);
+        hh_x_ = (float*) (base + at);
+        at += al((uint64_t) kPipeSlots * g_.n_embd * 4);
+        hh_lg_ = (float*) (base + at);
+        at += al((uint64_t) kPipeSlots * nc * 4);
+        hh_pair_ = (int*) (base + at);
+        at += al(kPipeSlots * 8);
+        hd_x_ = (float*) (base + at);
+        at += al((uint64_t) kWinMax * g_.n_embd * 4);
+        hd_lg_ = (float*) (base + at);
+        at += al((uint64_t) kWinMax * nc * 4);
+        hd_cand_ = base + at;
+        at += al(kHdCandBytes);
+        hh_skip_d_ = (int*) (base + at);
+        at += al(4);
+        dpct::get_in_order_queue().memset(hh_skip_d_, 0, 4).wait();
+        ws_map_["output.weight.hi"] = maya::core::WSlot{nullptr, (int) hm->type, hi, (int64_t) hm->shape[0], nc};
+        int lo = 0, hi_p = 0;
+        /* DPCT1026: The call to cudaDeviceGetStreamPriorityRange was removed because SYCL currently does not support get queue priority range. */
+        /* DPCT1025: The SYCL queue is created ignoring the flag and priority options. */
+        if (DPCT_CHECK_ERROR(
+                hh_s_ = dpct::get_current_device().create_queue(true)) != 0 ||
+            /* DPCT1025: The SYCL queue is created ignoring the flag and priority options. */
+            DPCT_CHECK_ERROR(
+                hd_s_ = dpct::get_current_device().create_queue(true)) != 0) {
+            err = "pack: the head split's stream";
+            return false;
+        }
+        for (int i = 0; i < kPipeSlots; ++i) hh_ev_[i] = new sycl::event();
+        std::fprintf(stderr, "glm pack: CUDA%d holds the head's rows [%d, %d) (%.0f MB): a pipelined window's pick "
+                             "reads both halves at once\n", dev_, c0, (int) hm->shape[1],
+                     (double) ((uint64_t) nc * row_b) / 1048576.0);
+    }
 
     // 4b. the NextN (MTP) block on the LAST half of the fast path: its own weights from the shards (the pack never
     //     carried blk.<n_layers>.*), its experts through the tiers like any MoE layer
@@ -4631,10 +4829,19 @@ bool maya::core::Glm5Model::load_pack(const std::string &pack_dir,
     // (the pipelined speculative decode is a two-part one: a longer split leaves the block unloaded; one GPU loads it
     // for the one-GPU MTP decode - glm_mtp.cu: by default on the Strix / Gorgon Halo APUs)
     // (glm-dsa too since L1-4: its NextN cache rows and the verify window run glm-dsa's own caches)
-    const bool mtp_one = l0_ == 0 && mtp_decode_wanted(dev_, n_parts_, g_.arch == GlmArch::GlmDsa);
+    const bool mtp_one = l0_ == 0 && mtp_decode_wanted(dev_, n_parts_, g_.arch == GlmArch::GlmDsa, auto_helper_dev_ >= 0);
+#if defined(MAYA_USE_HIP)
+    // HIP lead+helper split: keep identical NextN + expert-pool slot layout when drafting is off so
+    // --draft off and --draft on produce bit-identical answers on every prompt.
+    const bool hip_split_match_slots = auto_helper_dev_ >= 0 && n_parts_ == 1 && l0_ == 0 && !dflash_on_ &&
+                                       seq_count() == 1 && g_.arch != GlmArch::GlmDsa;
+#else
+    constexpr bool hip_split_match_slots = false;
+#endif
     if (fast_mode_ && l1_ == g_.n_layers && (g_.nextn > 0 || mtp_extra) && !tp_on() &&
-        !maya::platform::env_switch("MAYA_GLM_NO_MTP") &&
-        (l0_ > 0 || getenv("MAYA_GLM_MTP") != nullptr || mtp_one)) {   // any split: the speculative decode, 2+ parts
+        ((!maya::platform::env_switch("MAYA_GLM_NO_MTP") &&
+          (l0_ > 0 || getenv("MAYA_GLM_MTP") != nullptr || mtp_one)) ||
+         hip_split_match_slots)) {   // any split: the speculative decode, 2+ parts
         if (!load_mtp(gfs, err)) return false;
         if (mtp_il_ >= 0) lt_ = l1_ + 1;
         // the draft head's vocabulary (the one-GPU MTP decode, decode_spec, decode_spec_pipe, MAYA_GLM_MULTI_MTP)

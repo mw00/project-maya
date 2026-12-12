@@ -23,6 +23,11 @@
 #include "maya/kernels/exl3.hpp"
 #include "maya/core/glm_req_knobs.hpp"   // glm-dsa request knobs
 #include "maya/kernels/glm_fast.hpp"
+#if defined(MAYA_USE_HIP)
+#include "maya/kernels/glm_hip_hc.hpp"
+#include "maya/kernels/glm_hip_kda.hpp"
+#include "maya/kernels/glm_hip_mla.hpp"
+#endif
 
 #include "ggml.h"
 
@@ -50,7 +55,11 @@ namespace {
 static bool win_kda_fused_env() {
     static const bool v = [] {
         const char* e = getenv("MAYA_GLM_WIN_KDA_FUSED");
+#if defined(MAYA_USE_HIP)
+        return e == nullptr || std::atoi(e) != 0;
+#else
         return e != nullptr && std::atoi(e) != 0;
+#endif
     }();
     return v;
 }
@@ -167,7 +176,11 @@ catch (sycl::exception const &exc) {
 // MAYA_GLM_WIN_HC_ROWS=1 turns it on on any NVIDIA card, =0 off (A/B).  Not on AMD.
 bool win_hc_rows() {
 #if defined(MAYA_USE_HIP)
-    return false;
+    static const bool on = [] {
+        const char* v = getenv("MAYA_GLM_WIN_HC_ROWS");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
 #else
     static std::atomic<int> cache[64];
     int dev = 0;
@@ -259,7 +272,10 @@ void kda_token(Glm5Model::FastState *F, const Glm5Model::FastState::Layer &Ly,
     k.n_head = g.n_head;
     k.head_dim = g.kda_head_dim;
     k.d_conv = g.d_conv;
-    gf::kda_prep(k, s);
+#if defined(MAYA_USE_HIP)
+    if (!maya::kernels::glm_hip_kda::kda_prep(k, s))
+#endif
+        gf::kda_prep(k, s);
     gf::kda_rec(F->conv[0], F->conv[1], F->conv[2], F->g1, in.beta, S, F->g2, Ly.ssm_norm, g.norm_eps, g.n_head,
                 g.kda_head_dim, gated_q, s);
 }
@@ -738,6 +754,12 @@ bool Glm5Model::fast_dsa_window(int il, int64_t p0, int t0, int T, std::string& 
             }
             // KV streaming: this token's blocks resident before its attention (the next token's resolve runs after it)
             const int* cells = kv_attend_cells(kv_, il, lat, F->cells, n_sel, F->slot_cells, s);
+#if defined(MAYA_USE_HIP)
+            if (batched && maya::kernels::glm_hip_mla::attend_batch(W.q_abs + (size_t) t * ad, 0, lat, &cells, &n_sel, 1,
+                                                                    g.n_head, g.qk_nope, g.kv_lora,
+                                                                    W.ctx + (size_t) t * ad, 0, s, lat_q8_))
+                continue;
+#endif
             if (batched && gf::mla_attend(W.q_abs + (size_t) t * ad, lat, cells, n_sel, g.n_head, g.qk_nope, g.kv_lora,
                                           W.ctx + (size_t) t * ad, s, lat_q8_))
                 continue;
@@ -752,8 +774,19 @@ bool Glm5Model::fast_dsa_window(int il, int64_t p0, int t0, int T, std::string& 
                     (uint8_t*) W.attn_q + (size_t) t * W.aq_s, s, lat_q8_);
         }
     }
-    if (rows && !gf::mla_attend_batch(W.q_abs + (size_t) t0 * ad, ad, lat, W.cells, nsm, nsel.data(), T, g.n_head,
-                                      g.qk_nope, g.kv_lora, W.ctx + (size_t) t0 * ad, ad, s, lat_q8_)) {
+    bool rows_done = false;
+#if defined(MAYA_USE_HIP)
+    if (rows && T <= 4) {
+        const int* cptrs[4];
+        for (int t = 0; t < T; ++t) cptrs[t] = W.cells + (size_t) t * nsm;
+        rows_done = maya::kernels::glm_hip_mla::attend_batch(W.q_abs + (size_t) t0 * ad, ad, lat, cptrs, nsel.data(), T,
+                                                             g.n_head, g.qk_nope, g.kv_lora, W.ctx + (size_t) t0 * ad, ad,
+                                                             s, lat_q8_);
+    }
+#endif
+    if (rows && !rows_done &&
+        !gf::mla_attend_batch(W.q_abs + (size_t) t0 * ad, ad, lat, W.cells, nsm, nsel.data(), T, g.n_head,
+                              g.qk_nope, g.kv_lora, W.ctx + (size_t) t0 * ad, ad, s, lat_q8_)) {
         for (int t = t0; t < t0 + T; ++t) {   // (no tensor-core attention here: per token, as without the rows)
             const int* cells = W.cells + (size_t) (t - t0) * nsm;
             const int n_sel = nsel[(size_t) (t - t0)];
@@ -771,9 +804,14 @@ bool Glm5Model::fast_dsa_window(int il, int64_t p0, int t0, int T, std::string& 
                     (uint8_t*) W.attn_q + (size_t) t * W.aq_s, s, lat_q8_);
         }
     }
-    if (batched)
-        gf::mla_out(W.ctx + (size_t) t0 * ad, ad, Ly.v_b, g.n_head, g.kv_lora, g.v_head, T,
-                    (uint8_t*) W.attn_q + (size_t) t0 * W.aq_s, (int64_t) W.aq_s, s);
+    if (batched) {
+#if defined(MAYA_USE_HIP)
+        if (!maya::kernels::glm_hip_mla::mla_out(W.ctx + (size_t) t0 * ad, ad, Ly.v_b, g.n_head, g.kv_lora, g.v_head, T,
+                                                 (uint8_t*) W.attn_q + (size_t) t0 * W.aq_s, (int64_t) W.aq_s, s))
+#endif
+            gf::mla_out(W.ctx + (size_t) t0 * ad, ad, Ly.v_b, g.n_head, g.kv_lora, g.v_head, T,
+                        (uint8_t*) W.attn_q + (size_t) t0 * W.aq_s, (int64_t) W.aq_s, s);
+    }
     mark("dsa_attn");
     gf::MvJob o = cols({Ly.out.q, (const uint8_t*) W.attn_q + (size_t) t0 * W.aq_s, nullptr, W.mixer + (size_t) t0 * E,
                         nullptr, 1.0f, Ly.out.type, g.n_head * g.v_head, E}, W.aq_s, 0, E);
@@ -797,6 +835,20 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
     const auto& Ly = F->L[(size_t) il];
     const int E = g.n_embd, FFs = g.n_ff_exp * g.n_shared;
     static const bool prof = getenv("MAYA_GLM_WIN_PROF") != nullptr;
+    const bool batch_env = glmfast::off_by_default_on_amd("MAYA_GLM_WIN_BATCH");
+    static const bool prof_b = getenv("MAYA_GLM_WIN_PROF") != nullptr;
+    static const bool multi_env = [] {
+        const char* v = getenv("MAYA_GLM_WIN_MULTI");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    const bool multi = !batch_env && multi_env && !Ly.exl3 && part == 0 && T > 1;
+#if defined(MAYA_USE_HIP)
+    const bool split_router = W.peer_route_active && part == 0 && t0 == 0 && (batch_env || multi) &&
+                              !W.per_token && W.mplan_ptr != nullptr && T > 1;
+#else
+    constexpr bool split_router = false;
+#endif
+    gf::MvJob j_sh[2];
     if (part != 2) {
         gf::MvJob j[3];
         const void* xq0 = (const uint8_t*) W.xq + (size_t) t0 * W.xq_s;
@@ -816,7 +868,15 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
             j[i].xf_cstride = E;
             j[i].y_cstride = ys[i];
         }
-        if (!gf::mv(j, 3, s)) { err = "glm window: router / shared expert"; return false; }
+        j_sh[0] = j[1];
+        j_sh[1] = j[2];
+        bool router_done = false;
+#if defined(MAYA_USE_HIP)
+        if (split_router && j[0].type == gf::kTypeBF16)
+            router_done = maya::kernels::glm_hip_mla::router_bf16(j[0].w, j[0].xf, j[0].xf_cstride, j[0].y,
+                                                                   j[0].y_cstride, j[0].n_out, j[0].n_in, T, s);
+#endif
+        if (!router_done && !gf::mv(j, split_router ? 1 : 3, s)) { err = "glm window: router / shared expert"; return false; }
         if (prof) W.mark("moe_mv", s);
     }
     gf::MoeDev md = F->md;
@@ -871,18 +931,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
     // default on AMD: the batched experts' kernels are the generic ones, the token path's are RDNA3's (the Halo APUs'
     // expert kernels) - a Radeon 8065S's MTP decode (Maya-S, 256-token answers) ran 26.7 / 25.7 tok/s token by token,
     // 22.7 / 22.3 batched (and 17.2 / 16.5 batched and staggered, below), the same tokens
-    static const bool batch_env = glmfast::off_by_default_on_amd("MAYA_GLM_WIN_BATCH");
-    static const bool prof_b = getenv("MAYA_GLM_WIN_PROF") != nullptr;
-    // ... and with it off (AMD): the routes as the batched MoE takes them (each token its own plan), then every token's
-    // experts on the token path's kernels in one gate/up and one down launch (gf::moe_experts_multi) - each token's
-    // arithmetic its own, the blocks of all the tokens for a chunk of rows side by side, so an expert two of them route
-    // is read from DRAM once (a Radeon 8065S's window layer: ~19 distinct experts of ~24 routed).
-    // MAYA_GLM_WIN_MULTI=0: one token after another (A/B)
-    static const bool multi_env = [] {
-        const char* v = getenv("MAYA_GLM_WIN_MULTI");
-        return v == nullptr || std::atoi(v) != 0;
-    }();
-    const bool multi = !batch_env && multi_env && !Ly.exl3 && part == 0 && T > 1;
+    // (batch_env / prof_b / multi_env / multi moved above for router-first peer wakeup)
     if ((batch_env || multi) && !W.per_token && W.mplan_ptr != nullptr && (T > 1 || part != 0)) {
         /* DPCT1110: The total declared local variable size in device function operator() exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
         const auto tok_dev = [&](int t) {
@@ -897,6 +946,12 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                 mt.cpu_seq = W.cpu_seq_w + 16 * t;
                 mt.cpu_ans = W.ans_d[t];
             }
+            if (W.peer_active) {
+                auto* mbl = F->helper.peer_mb_lead();
+                mt.peer_req = &mbl->req[t - t0];
+                mt.peer_xq = (const uint8_t*) W.xq + (size_t) t * W.xq_s;
+                mt.cpu_ans = &mbl->ans[t - t0];
+            }
             return mt;
         };
         // the lane's answers for the group's tokens.  With a linked helper (MAYA_GLM_EXPERT_HELPER=link) one launch,
@@ -910,7 +965,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
         }();
         /* DPCT1110: The total declared local variable size in device function operator() exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
         const auto lane_wait = [&] {
-            const bool rows = (wait_rows_env >= 0 ? wait_rows_env == 1 : F->helper.linked()) && T > 1 &&
+            const bool rows = (wait_rows_env >= 0 ? wait_rows_env == 1 : F->helper.pf_ready()) && T > 1 &&
                               T <= gf::kMaxMvNt && md.cpu_seq != nullptr;
             if (!rows) {
 #pragma unroll
@@ -925,7 +980,12 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                 cw.ans[t - t0] = mt.cpu_ans;
                 cw.out[t - t0] = W.ffn + (size_t) t * E;
             }
-            gf::moe_cpu_wait_rows(cw, T, E, s);
+#if defined(MAYA_USE_HIP)
+            if (W.peer_active)
+                maya::kernels::glm_hip_mb::launch_wait_add_rows(cw, T, E, s);
+            else
+#endif
+                gf::moe_cpu_wait_rows(cw, T, E, s);
         };
         // this layer's scratch claims (word 1 stays sticky): all slots free, or the group's half (words 8 / 9 hold the
         // claim words that leave a group only its own slots free)
@@ -949,6 +1009,48 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
             W.fetch_s != &dpct::get_in_order_queue() &&
             W.ev_routed != nullptr && W.ev_fetched != nullptr;
         if (part != 2) {
+#if defined(MAYA_USE_HIP)
+        if (W.peer_route_active && part == 0 && t0 == 0) {
+            maya::kernels::glm_hip_mb::PeerRouteArgs pa{};
+            pa.mb_lead = F->helper.peer_mb_lead();
+            pa.base_seq_d = F->peer_base_seq_d;
+            pa.layer = il;
+            pa.layer_idx = W.peer_idx;
+            pa.T = T;
+            pa.n_expert = g.n_expert;
+            pa.k = g.n_exp_used;
+            pa.n_embd = E;
+            pa.n_ff_sh = FFs;
+            pa.norm_w = g.norm_w != 0 ? 1 : 0;
+            pa.norm_hf = g.arch == GlmArch::GlmDsa ? 1 : 0;
+            pa.w_scale = g.w_scale;
+            pa.sh_limit = g.swiglu_shexp;
+            pa.logits = W.rlog;
+            pa.bias = Ly.router_bias;
+            pa.xq = (const uint8_t*) W.xq;
+            pa.xq_bytes = (int) W.xq_s;
+            pa.tab = md.tab;
+            pa.helper_ptr = md.helper_ptr;
+            pa.plan_ptr = W.mplan_ptr;
+            pa.plan_w = W.mplan_w;
+            pa.plan_id = W.mplan_id;
+            for (int t = 0; t < T; ++t) pa.cpu_seq[t] = (t == 0) ? md.cpu_seq : (W.cpu_seq_w + 16 * t);
+            pa.cpu_flag = W.mcpu_flag;
+            pa.route_error = md.route_error;
+            pa.route_err_d = md.route_err_d;
+            pa.sh_gate = split_router ? nullptr : W.sh_g;
+            pa.sh_up = split_router ? nullptr : W.sh_u;
+            pa.sh_hq = split_router ? nullptr : (uint8_t*) W.sh_hq;
+            pa.sh_hq_bytes = (int) W.sh_hq_s;
+            maya::kernels::glm_hip_mb::launch_peer_route(pa, s);
+            if (split_router) {
+                if (!gf::mv(j_sh, 2, s)) { err = "glm window: shared expert gate/up"; return false; }
+                maya::kernels::glm_hip_mb::launch_sh_swiglu_q8(W.sh_g, W.sh_u, (uint8_t*) W.sh_hq, FFs,
+                                                               (int) W.sh_hq_s, g.swiglu_shexp, T, s);
+            }
+        } else
+#endif
+        {
         if (part == 0) s->memset(W.scr, 0, sizeof(unsigned int));
         /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
         else s->memcpy(scr, W.scr + 8 + gid, sizeof(unsigned int));
@@ -977,7 +1079,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                                   mt.plan_id, 8 * sizeof(int));
                 }
             }
-            if (!F->all_resident && !win_all_cpu_now) {
+            if (!F->all_resident && !F->all_vram_or_helper && !win_all_cpu_now) {
                 if (overlap_fetch) {
                     dpct::sync_barrier(W.ev_routed, s);
                     maya::gpuport::stream_wait_event(W.fetch_s, W.ev_routed);
@@ -1005,7 +1107,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                     const char* v = getenv("MAYA_GLM_WARM");
                     return v == nullptr || std::atoi(v) != 0;
                 }();
-                if (!F->all_resident && !(F->ram_resident && warm_checked && win_all_cpu_now)) {
+                if (!F->all_resident && !F->all_vram_or_helper && !(F->ram_resident && warm_checked && win_all_cpu_now)) {
                     gf::moe_wait(mt, E, s);
                     gf::moe_fetch(mt, g.n_exp_used, Ly.blob, s);
                 }
@@ -1014,6 +1116,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                     s->memcpy(W.uid + ((size_t)(il - l0_) * kWinMax + t) * 8,
                               mt.plan_id, 8 * sizeof(int));
             }
+        }
         }
         if (prof_b) W.mark("moe_routes", s);
         }
@@ -1210,7 +1313,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                       lane ? F->cpu_plan : 0ull, promote_min, 0, 0, 0, nullptr, 0, 8, 0.0f, 0.0f, 0, true,
                       g.arch == GlmArch::GlmDsa ? gf::kRouteNormHf : gf::kRouteNormClamp);   // glm-dsa L1-4 (B5.1)
         ++F->expected;
-        if (!F->all_resident) {
+        if (!F->all_resident && !F->all_vram_or_helper) {
             gf::moe_wait(md, E, s);
             gf::moe_fetch(md, g.n_exp_used, Ly.blob, s);
         }
@@ -1302,14 +1405,22 @@ bool Glm5Model::fast_window_layers(int64_t p0, int T, std::string& err) {
             h.part = F->part;
             h.counter = F->counter;
             if (!one) {
-                gf::hc(h, s);
+#if defined(MAYA_USE_HIP)
+                if (!maya::kernels::glm_hip_hc::hc(h, s))
+#endif
+                    gf::hc(h, s);
                 continue;
             }
             h.part = W.hc_part + (size_t) t * W.hc_part_n;
             h.counter = (unsigned int*) (W.hc_ctr + (size_t) t * 64);
             hb[t - t0] = h;
         }
-        if (one) gf::hc_rows(hb, n, s);
+        if (one) {
+#if defined(MAYA_USE_HIP)
+            if (!maya::kernels::glm_hip_hc::hc_rows(hb, n, s))
+#endif
+                gf::hc_rows(hb, n, s);
+        }
     };
     static const bool prof = getenv("MAYA_GLM_WIN_PROF") != nullptr;
     const auto mark = [&](const char* nm) {
@@ -1358,8 +1469,13 @@ bool Glm5Model::fast_window_layers(int64_t p0, int T, std::string& err) {
                 kp.dt_bias = Ly.dt_bias; kp.ssm_a = Ly.ssm_a;
                 kp.lower_bound = g.kda_lb;
                 kp.n_head = g.n_head; kp.head_dim = g.kda_head_dim; kp.d_conv = g.d_conv;
-                gf::kda_win(kp, in0.beta, state_ + kda_S_[(size_t) il], Ly.ssm_norm, g.norm_eps, W.kda_tmp,
-                            (uint8_t*) W.gated_q + (size_t) t0 * W.gq_s, W.gq_s, n, s);
+#if defined(MAYA_USE_HIP)
+                if (!maya::kernels::glm_hip_kda::kda_win(kp, in0.beta, state_ + kda_S_[(size_t) il], Ly.ssm_norm,
+                                                         g.norm_eps, W.kda_tmp,
+                                                         (uint8_t*) W.gated_q + (size_t) t0 * W.gq_s, W.gq_s, n, s))
+#endif
+                    gf::kda_win(kp, in0.beta, state_ + kda_S_[(size_t) il], Ly.ssm_norm, g.norm_eps, W.kda_tmp,
+                                (uint8_t*) W.gated_q + (size_t) t0 * W.gq_s, W.gq_s, n, s);
             } else {
 #pragma unroll
                 for (int t = t0; t < t0 + n; ++t)
@@ -1428,8 +1544,101 @@ bool Glm5Model::fast_window_layers(int64_t p0, int T, std::string& err) {
             if (il + 1 < l1_ && !pre(il + 1, ka, kb, 1, 1)) return false;
         }
     } else {
-        for (int il = l0_; il < l1_; ++il)
-            if (!pre(il, 0, T, 0, 0)) return false;
+        static const bool multi_env = [] {
+            const char* v = getenv("MAYA_GLM_WIN_MULTI");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        const bool win_peer = F->all_vram_or_helper && F->helper.peer_ready() && !F->all_resident &&
+                              n_parts_ == 1 && !batch_env && multi_env && !W.per_token && W.mplan_ptr != nullptr &&
+                              T > 1 && T <= maya::kernels::glm_hip_mb::kMaxTok;
+#if defined(MAYA_USE_HIP)
+        const bool win_peer_route = win_peer && maya::kernels::glm_hip_mb::route_enabled() &&
+                                    F->peer_base_seq_d != nullptr && F->helper_ptr_d != nullptr &&
+                                    g.n_expert <= 512 && g.n_exp_used <= 8 && W.uid == nullptr;
+#else
+        const bool win_peer_route = false;
+#endif
+        struct WinPeerGuard {
+            FastState::Win& W;
+            bool active;
+            ~WinPeerGuard() {
+                if (active) {
+                    W.peer_active = false;
+                    W.peer_route_active = false;
+                }
+            }
+        } wp_guard{W, win_peer};
+        if (win_peer) {
+            W.peer_active = true;
+#if defined(MAYA_USE_HIP)
+            if (win_peer_route) {
+                const uint32_t base_seq = F->peer_seq_h + 1u;
+                F->peer_seq_h += (uint32_t) (F->helper.peer_layer_count() * T);
+                W.peer_route_active = true;
+                maya::kernels::glm_hip_mb::launch_set_base(F->peer_base_seq_d, base_seq, s);
+                if (!F->helper.peer_launch(T, base_seq, err)) return false;
+            } else
+#endif
+            if (!F->helper.peer_launch(T, (uint32_t) (F->expected + 1), err)) return false;
+        }
+        static const bool win_graph_env = [] {
+            const char* v = getenv("MAYA_GLM_WIN_GRAPH");
+#if defined(MAYA_USE_HIP) && !defined(_WIN32)
+            return v == nullptr || std::atoi(v) != 0;
+#else
+            return v != nullptr && std::atoi(v) != 0;
+#endif
+        }();
+        bool wgraphs = win_graph_env && !F->win_graph_broken && !prof && !W.per_token &&
+                       cap_d_ == nullptr && !ablating() && (!tp_on() || tp_p2p_on()) &&
+                       glmknob::get(glmknob::GraphsOff, 0) == 0;
+        const auto wgraph_fallback = [&](std::string& e) -> bool {
+            if (!F->win_graphs.capture_failed) return false;
+            F->win_graphs.capture_failed = false;
+            F->win_graph_broken = true;
+            wgraphs = false;
+            std::fprintf(stderr, "glm window graphs: capture failed (%s) - running windows directly\n", e.c_str());
+            e.clear();
+            return true;
+        };
+        int win_peer_idx = 0;
+        for (int il = l0_; il < l1_; ++il) {
+            const auto& Ly = F->L[(size_t) il];
+            if (Ly.moe) W.peer_idx = win_peer_idx++;
+            if (wgraphs && Ly.recr) {
+                bool replayed = false;
+                const glmfast::LayerGraphs::Key key{F->cpu_plan, W.R[rc_in[(size_t) (il - l0_)]],
+                                                    W.R[rc_mid[(size_t) (il - l0_)]], F->all_resident,
+                                                    F->all_vram_or_helper, win_peer, T, false, -1, -1.0f, -1};
+                if (!F->win_graphs.enqueue(il, key, s, F->expected, (Ly.moe && !win_peer_route) ? (uint64_t) T : 0ull,
+                                           [&]() { return pre(il, 0, T, 0, 0); }, replayed, err)) {
+                    if (!wgraph_fallback(err)) return false;
+                    if (!pre(il, 0, T, 0, 0)) return false;
+                }
+            } else if (wgraphs && !Ly.recr) {
+                const int k = il - l0_;
+                hc_rows(il, true, rc_in[(size_t) k], 0, T);
+                mark("hc");
+                if (!fast_dsa_window(il, p0, 0, T, err)) return false;
+                const auto ffn_win = [&]() -> bool {
+                    hc_rows(il, false, rc_mid[(size_t) k], 0, T);
+                    mark("hc");
+                    if (!Ly.moe) return pre(il, 0, T, 0, 0);   // (all DSA layers on GLM-5.3-Flash are MoE)
+                    return fast_moe_window(il, 0, T, 0, 0, err);
+                };
+                bool replayed = false;
+                const glmfast::LayerGraphs::Key key{F->cpu_plan, W.R[rc_in[(size_t) k]],
+                                                    W.R[rc_mid[(size_t) k]], F->all_resident,
+                                                    F->all_vram_or_helper, win_peer, T, false, -1, -1.0f, -1};
+                if (!F->win_graphs.enqueue(il + 100, key, s, F->expected, (Ly.moe && !win_peer_route) ? (uint64_t) T : 0ull,
+                                           ffn_win, replayed, err)) {
+                    if (!wgraph_fallback(err)) return false;
+                    if (!ffn_win()) return false;
+                }
+            } else {
+                if (!pre(il, 0, T, 0, 0)) return false;
+            }
+        }
     }
     // the last layer's write half: R (in the other buffer) = post x ffn + comb . R
     const int rc = rc_in[(size_t) (l1_ - l0_)];
@@ -1485,7 +1694,7 @@ bool Glm5Model::window(const int32_t* tokens, int T, int32_t* out, std::string& 
         // (a window of one token keeps it: nothing to restore; skip copy when win_commit_part left kda_bak_ current)
         const bool cur = m->kda_bak_cur_ && !fresh;
         m->kda_bak_cur_ = false;
-        if (T > 1 && !cur && !m->spec_kda_copy(false)) {
+        if (T > 1 && !cur && !m->spec_kda_copy(false, true)) {
             err = "glm window: the recurrent-state backup did not allocate";
             return false;
         }
@@ -1947,51 +2156,91 @@ catch (sycl::exception const &exc) {
 
 // a pipelined window's pick on the last part with the head split (head_split_ready): the head input out to the
 // helper, its columns [c0, V) there and [0, c0) here at once, then the two argmax pairs joined - or, sampling, the
-// helper's logits copied in beside this half's - into W.tok + sl: the whole row's pick (see head_split_link)
+// helper's logits copied in beside this half's - into W.tok + sl: the whole row's pick (see head_split_link).
+// A NATIVE half's rows take the q8_1 activations (mv's rule: a quantized type's job without them is refused - the
+// EXL3 half this was written for took the floats alone), so the slot's q8_1 is staged beside its floats.  Any miss -
+// no staging, no q8_1, or the helper's half refusing its launch - runs the WHOLE head here instead: the pick is
+// still made, a request never fails on the split
 bool Glm5Model::win_head_split(int t, int sl, const float* hx, float* lg, std::string& err) {
     FastState* F = fast_;
     auto& W = F->win;
     const Glm5Geometry& g = g_;
     const int E = g.n_embd, V = (int) g.n_vocab, c0 = head_c0_, nc = V - c0;
     Glm5Model* h = head_helper_;
-    /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-    F->cs->memcpy(ht_x_h_ + (size_t)sl * E, hx, (size_t)E * sizeof(float));
-    dpct::sync_barrier(ht_ev_[sl], F->cs);
-    // the helper's half on its own stream, skipped with the token past a wrong draft by its own flag (the skip word is
-    // mapped for every device; this device's flag is not the helper's)
-    gf::set_skip(nullptr);
-    /* DPCT1093: The "h->dev_" device may be not the one intended for use. Adjust the selected device if needed. */
-    dpct::select_device(h->dev_);
-    maya::gpuport::stream_wait_event(h->hh_s_, ht_ev_[sl]);
-    if (W.from != nullptr && h->hh_skip_d_ != nullptr) {
-        gf::skip_gate(W.from, t, h->hh_skip_d_, h->hh_s_);
-        gf::set_skip(h->hh_skip_d_);
-    }
-    float* hxd = h->hh_x_ + (size_t) sl * E;
-    float* hlg = h->hh_lg_ + (size_t) sl * nc;
-    int* hpr = h->hh_pair_ + (size_t) sl * 2;
-    /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-    h->hh_s_->memcpy(hxd, ht_x_h_ + (size_t)sl * E, (size_t)E * sizeof(float));
+    const size_t xq_b = (size_t) E / 32 * 36;   // a slot's q8_1 activations (head_xq's own bytes)
     const WSlot& hw = h->ws_map_.at("output.weight.hi");
-    const gf::MvJob oh = {hw.q, nullptr, hxd, hlg, nullptr, 1.0f, hw.type, E, nc};
-    const bool ok_h = gf::mv(&oh, 1, h->hh_s_);
-    if (W.pick_sampled) {
+    const bool hi_xq = hw.type != maya::kernels::exl3::kTypeEXL3 && hw.type != gf::kTypeF32 && hw.type != gf::kTypeBF16;
+    bool ok_h = !hi_xq || (W.head_xq != nullptr && h->hh_xq_ != nullptr && ht_xq_h_ != nullptr);
+    if (ok_h) {
         /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-        h->hh_s_->memcpy(ht_lg_h_ + (size_t)sl * nc, hlg,
-                         (size_t)nc * sizeof(float));
-    } else {
-        gf::argmax_pair(hlg, nc, hpr, h->hh_s_);
+        F->cs->memcpy(ht_x_h_ + (size_t)sl * E, hx, (size_t)E * sizeof(float));
+        if (hi_xq)
+            /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
+            F->cs->memcpy(ht_xq_h_ + (size_t)sl * xq_b,
+                          (const uint8_t *)W.head_xq + (size_t)sl * W.xq_s,
+                          xq_b);
+        dpct::sync_barrier(ht_ev_[sl], F->cs);
+        // the helper's half on its own stream, skipped with the token past a wrong draft by its own flag (the skip word is
+        // mapped for every device; this device's flag is not the helper's)
+        gf::set_skip(nullptr);
+        /* DPCT1093: The "h->dev_" device may be not the one intended for use. Adjust the selected device if needed. */
+        dpct::select_device(h->dev_);
+        maya::gpuport::stream_wait_event(h->hh_s_, ht_ev_[sl]);
+        if (W.from != nullptr && h->hh_skip_d_ != nullptr) {
+            gf::skip_gate(W.from, t, h->hh_skip_d_, h->hh_s_);
+            gf::set_skip(h->hh_skip_d_);
+        }
+        float* hxd = h->hh_x_ + (size_t) sl * E;
+        float* hlg = h->hh_lg_ + (size_t) sl * nc;
+        int* hpr = h->hh_pair_ + (size_t) sl * 2;
         /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-        h->hh_s_->memcpy(ht_pair_h_ + (size_t)sl * 2, hpr, 2 * sizeof(int));
+        h->hh_s_->memcpy(hxd, ht_x_h_ + (size_t)sl * E,
+                         (size_t)E * sizeof(float));
+        const void* hqx = nullptr;
+        if (hi_xq) {
+            hqx = h->hh_xq_ + (size_t) sl * xq_b;
+            /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
+            h->hh_s_->memcpy((void *)hqx, ht_xq_h_ + (size_t)sl * xq_b, xq_b);
+        }
+        const gf::MvJob oh = {hw.q, hqx, hxd, hlg, nullptr, 1.0f, hw.type, E, nc};
+        ok_h = gf::mv(&oh, 1, h->hh_s_);
+        if (W.pick_sampled) {
+            /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
+            h->hh_s_->memcpy(ht_lg_h_ + (size_t)sl * nc, hlg,
+                             (size_t)nc * sizeof(float));
+        } else {
+            gf::argmax_pair(hlg, nc, hpr, h->hh_s_);
+            /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
+            h->hh_s_->memcpy(ht_pair_h_ + (size_t)sl * 2, hpr, 2 * sizeof(int));
+        }
+        dpct::sync_barrier(h->hh_ev_[sl], h->hh_s_);
+        gf::set_skip(nullptr);
+        /* DPCT1093: The "dev_" device may be not the one intended for use. Adjust the selected device if needed. */
+        dpct::select_device(dev_);
+        gf::set_skip(W.from != nullptr ? W.skip_d : nullptr);
     }
-    dpct::sync_barrier(h->hh_ev_[sl], h->hh_s_);
-    gf::set_skip(nullptr);
-    /* DPCT1093: The "dev_" device may be not the one intended for use. Adjust the selected device if needed. */
-    dpct::select_device(dev_);
-    gf::set_skip(W.from != nullptr ? W.skip_d : nullptr);
     if (!ok_h) {
-        err = "glm window: the head's half on CUDA" + std::to_string(h->dev_);
-        return false;
+        // no staged q8_1 for a native half, or the helper's half refused: the whole row here, the unsplit pick -
+        // said once, the request never fails on it
+        static std::atomic<int> said{0};
+        if (!said.exchange(1))
+            std::fprintf(stderr, "glm window: the head's whole row on CUDA%d (the helper's half unavailable)\n", dev_);
+        const WSlot& ow = ws_map_.at("output.weight");
+        gf::MvJob o = {ow.q, W.head_xq ? (const void*) ((uint8_t*) W.head_xq + (size_t) sl * W.xq_s) : nullptr, hx, lg,
+                       nullptr, 1.0f, ow.type, E, V};
+        if (ow.type == 0) o.w = ow.f32;
+        if (!gf::mv(&o, 1, F->cs)) {
+            err = "glm window: output head (type " + std::to_string(ow.type) + ")";
+            return false;   // (the unsplit pick's own failure: a true fatal)
+        }
+        if (W.pick_sampled) {
+            maya::kernels::SamplerParams sp = W.pick_sp;
+            sp.counter += (uint64_t) t;
+            pick_tokens(lg, 1, sp, W.pick_tok + (sl - t), t, W.tok + sl, F->cs);
+        } else {
+            gf::argmax(lg, V, W.tok + sl, F->cs);
+        }
+        return true;
     }
     // this part's half, then the join
     const WSlot& lw = ws_map_.at("output.weight.lo");
@@ -2031,7 +2280,10 @@ bool Glm5Model::win_head_split(int t, int sl, const float* hx, float* lg, std::s
                 pair_h = sycl::malloc_host<int>(3, dpct::get_in_order_queue());
             }
             const WSlot& ow = ws_map_.at("output.weight");
-            const gf::MvJob of = {ow.q, nullptr, hx, clg, nullptr, 1.0f, ow.type, E, V};
+            // (the q8_1 too: the whole row's sums in the halves' own form, bit for bit against the join)
+            const gf::MvJob of = {ow.q, W.head_xq ? (const void*) ((uint8_t*) W.head_xq + (size_t) sl * W.xq_s)
+                                                  : nullptr,
+                                  hx, clg, nullptr, 1.0f, ow.type, E, V};
             gf::set_skip(nullptr);
             gf::mv(&of, 1, F->cs);
             gf::argmax(clg, V, ctok, F->cs);
@@ -2065,6 +2317,118 @@ bool Glm5Model::win_head_split(int t, int sl, const float* hx, float* lg, std::s
     return true;
 }
 
+// MAYA_GLM_MTP_HEAD_SPLIT (A/B): the DRAFT sweep's tail onto the pick helper - fast_mtp calls this before its own
+// launch with its first head job (o0), its n_out taken down to this part's share [0, c0) on success.  The helper's
+// hi half already covers the tail (the draft vocabulary's leading block runs past c0 and every gathered extra sits
+// above it), so NOTHING is uploaded: the helper sweeps its own rows [c0, mtp_dv) on dflash's idle hd_ staging, on
+// its own hd_s_ (behind a window's late picks), and the slice lands back in the SAME logits row - fast_mtp's one
+// argmax over it all is then the unsplit sweep's pick bit for bit (the same weight rows, the same q8_1 bits, the
+// same kernel; a tie across the boundary meets the one argmax's own rule).  Peer copies between peered parts, a
+// pinned hop otherwise - either way the chain never touches the host.  Any miss: false, o0 untouched (the unsplit
+// sweep, as before)
+bool Glm5Model::mtp_head_split(void *o0, dpct::queue_ptr s) try {
+    gf::MvJob* o = (gf::MvJob*) o0;
+    FastState* F = fast_;
+    Glm5Model* h = head_helper_;
+    const int E = g_.n_embd, hi = F->mtp_dv - head_c0_;
+    const auto hw = h->ws_map_.find("output.weight.hi");
+    if (!head_split_ready() || hi <= 0 || hw == h->ws_map_.end() || hw->second.type != o->type || o->type == 0)
+        return false;
+    const size_t xq_b = (size_t) E / 32 * 36, xf_b = (size_t) E * sizeof(float), lg_b = (size_t) hi * sizeof(float);
+    if (hd_ev_in_ == nullptr) {
+        // once: the go / done events on their recording devices, the helper's q8_1 staging, and the hop for the
+        // unpeered case (dflash's hd_x_ / hd_lg_ / hd_s_ ride again - a draft head's own staging, idle on an MTP
+        // recipe; its dflash use and this are different decode modes)
+        /* DPCT1093: The "dev_" device may be not the one intended for use. Adjust the selected device if needed. */
+        dpct::select_device(dev_);
+        hd_ev_in_ = new sycl::event();
+        /* DPCT1093: The "h->dev_" device may be not the one intended for use. Adjust the selected device if needed. */
+        dpct::select_device(h->dev_);
+        if (DPCT_CHECK_ERROR(hd_ev_out_ = new sycl::event()) != 0 ||
+            DPCT_CHECK_ERROR(h->hd_xq_ = (float *)sycl::malloc_device(
+                                 xq_b, dpct::get_in_order_queue())) != 0) {
+            /* DPCT1026: The call to cudaGetLastError was removed because this functionality is redundant in SYCL. */
+            hd_ev_out_ = nullptr; // (no staging: no split, this boot)
+            /* DPCT1093: The "dev_" device may be not the one intended for use. Adjust the selected device if needed. */
+            dpct::select_device(dev_);
+            return false;
+        }
+        hd_pin_ = !(enable_peer_cached(h->dev_, dev_) && enable_peer_cached(dev_, h->dev_));
+        /* DPCT1048: The original value cudaHostAllocPortable is not meaningful in the migrated code and was removed or replaced with 0. You may need to check the migrated code. */
+        if (hd_pin_ &&
+            DPCT_CHECK_ERROR(
+                hd_hop_h_ = (uint8_t *)sycl::malloc_host(
+                    xq_b + xf_b + lg_b, dpct::get_in_order_queue())) != 0) {
+            /* DPCT1026: The call to cudaGetLastError was removed because this functionality is redundant in SYCL. */
+            /* DPCT1093: The "dev_" device may be not the one intended for use. Adjust the selected device if needed. */
+            dpct::select_device(dev_);
+            return false;
+        }
+        /* DPCT1093: The "dev_" device may be not the one intended for use. Adjust the selected device if needed. */
+        dpct::select_device(dev_);
+        std::fprintf(stderr, "glm mtp: CUDA%d drafts its head rows [0, %d) and CUDA%d [%d, %d) at once "
+                             "(MAYA_GLM_MTP_HEAD_SPLIT)\n", dev_, head_c0_, h->dev_, head_c0_, F->mtp_dv);
+    }
+    // the helper's slice: go (this part's activations ready) -> stage -> sweep -> back into the logits row -> done
+    if (hd_pin_) {
+        /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
+        s->memcpy(hd_hop_h_, F->head_xq, xq_b);
+        /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
+        s->memcpy(hd_hop_h_ + xq_b, F->head_x, xf_b);
+    }
+    dpct::sync_barrier(hd_ev_in_, s);
+    /* DPCT1093: The "h->dev_" device may be not the one intended for use. Adjust the selected device if needed. */
+    dpct::select_device(h->dev_);
+    maya::gpuport::stream_wait_event(h->hd_s_, hd_ev_in_);
+    if (hd_pin_) {
+        /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
+        h->hd_s_->memcpy(h->hd_xq_, hd_hop_h_, xq_b);
+        /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
+        h->hd_s_->memcpy(h->hd_x_, hd_hop_h_ + xq_b, xf_b);
+    } else {
+        /* DPCT1124: cudaMemcpyPeerAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
+        dpct::async_dpct_memcpy(h->hd_xq_, h->dev_, F->head_xq, dev_, xq_b,
+                                *(h->hd_s_));
+        /* DPCT1124: cudaMemcpyPeerAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
+        dpct::async_dpct_memcpy(h->hd_x_, h->dev_, F->head_x, dev_, xf_b,
+                                *(h->hd_s_));
+    }
+    gf::MvJob jh{hw->second.q, h->hd_xq_, h->hd_x_, h->hd_lg_, nullptr, 1.0f, o->type, E, hi};
+    if (!gf::mv(&jh, 1, h->hd_s_)) {
+        /* DPCT1093: The "dev_" device may be not the one intended for use. Adjust the selected device if needed. */
+        dpct::select_device(dev_);
+        return false;   // (the helper refused the shape: the unsplit sweep - nothing of it was written)
+    }
+    if (hd_pin_)
+        /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
+        h->hd_s_->memcpy(hd_hop_h_ + xq_b + xf_b, h->hd_lg_, lg_b);
+    else
+        /* DPCT1124: cudaMemcpyPeerAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
+        dpct::async_dpct_memcpy(F->mtp_logits + head_c0_, dev_, h->hd_lg_,
+                                h->dev_, lg_b, *(h->hd_s_));
+    dpct::sync_barrier(hd_ev_out_, h->hd_s_);
+    /* DPCT1093: The "dev_" device may be not the one intended for use. Adjust the selected device if needed. */
+    dpct::select_device(dev_);
+    o->n_out = head_c0_;   // this part's share; the gathered extras stay with it (all above the vocabulary's tail)
+    return true;
+}
+catch (sycl::exception const &exc) {
+  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
+            << ", line:" << __LINE__ << std::endl;
+  std::exit(1);
+}
+
+// the helper's slice back before the pick: the logits row whole again, in stream order (fast_mtp's one argmax)
+void Glm5Model::mtp_head_split_join(dpct::queue_ptr s) {
+    maya::gpuport::stream_wait_event(s, hd_ev_out_);
+    if (hd_pin_) {
+        const size_t xq_b = (size_t) g_.n_embd / 32 * 36, xf_b = (size_t) g_.n_embd * sizeof(float);
+        /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
+        s->memcpy(fast_->mtp_logits + head_c0_, hd_hop_h_ + xq_b + xf_b,
+                  (size_t)(fast_->mtp_dv - head_c0_) * sizeof(float));
+    }
+}
+
 // MAYA_GLM_WIN_THREADS=0: the window's tokens enqueued by the calling thread alone (A/B)
 static bool win_threads_on() {
     static const bool on = [] {
@@ -2094,7 +2458,7 @@ bool Glm5Model::win_pipe_begin_part(bool fresh, std::string &err) try {
     // (a fresh window - the first of a decode, every 8th - backs up whatever the last commit left)
     const bool cur = kda_bak_cur_ && !fresh;
     kda_bak_cur_ = false;
-    if (!cur && !spec_kda_copy(false)) {
+    if (!cur && !spec_kda_copy(false, true)) {
         err = "glm window: the recurrent-state backup did not allocate";
         return false;
     }
@@ -2378,9 +2742,14 @@ bool Glm5Model::win_pipe_pick(int t, int32_t &pick, std::string &err) try {
     const int sl = WT.bank * kPipeMax + t;
     /* DPCT1093: The "tail->dev_" device may be not the one intended for use. Adjust the selected device if needed. */
     dpct::select_device(tail->dev_);
-    dpct::err0 e;
-    while ((e = dpct::sycl_event_query(WT.ev_pick[sl])) == 1)
-        std::this_thread::yield();
+    dpct::err0 e = 1;
+    // (a short spin, then a sleep backoff: the yield-only loop once cost ~700 queries a token, 4-5 ms of API
+    // overhead; the pick gates the next draft's cancel, so ~50-100 us of added latency is the cheaper side)
+    for (int i = 0; e == 1; ++i) {
+        e = dpct::sycl_event_query(WT.ev_pick[sl]);
+        if (i < 8) std::this_thread::yield();
+        else std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
     /* DPCT1093: The "dev_" device may be not the one intended for use. Adjust the selected device if needed. */
     dpct::select_device(dev_);
     if (e != 0 || gf::launch_errors() > 0) {

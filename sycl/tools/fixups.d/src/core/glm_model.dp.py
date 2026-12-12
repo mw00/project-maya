@@ -17,7 +17,11 @@ LINK_BESIDE_SPLIT = (
     "        }\n"
     "        helper = std::atoi(h);\n"
     "        double free_gib = 0;\n"
+    "#if defined(MAYA_USE_HIP)\n"
+    "        if (!RemoteExperts::preflight(helper, free_gib, err, true)) return false;\n"
+    "#else\n"
     "        if (!RemoteExperts::preflight(helper, free_gib, err)) return false;\n"
+    "#endif\n"
     "        if (spec.empty() || spec == \"0\") return load_pack(pack_dir, max_ctx, err);\n"
     "    }\n",
     "            // The SYCL port: beside a layer split as well. Each part opens a link of its own over its own RAM tier\n"
@@ -29,7 +33,11 @@ LINK_BESIDE_SPLIT = (
     "        } else {\n"
     "            helper = std::atoi(h);\n"
     "            double free_gib = 0;\n"
+    "#if defined(MAYA_USE_HIP)\n"
+    "            if (!RemoteExperts::preflight(helper, free_gib, err, true)) return false;\n"
+    "#else\n"
     "            if (!RemoteExperts::preflight(helper, free_gib, err)) return false;\n"
+    "#endif\n"
     "            if (spec.empty() || spec == \"0\") return load_pack(pack_dir, max_ctx, err);\n"
     "        }\n"
     "    }\n")

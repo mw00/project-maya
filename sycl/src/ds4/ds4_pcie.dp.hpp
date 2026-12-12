@@ -12,7 +12,10 @@
 #include "maya/sycl_doorbell.hpp"
 #include <cstddef>
 #include <cstdint>
+
+#include "ds4_pdl.dp.hpp"
 #include <time.h>
+   // (raw_launch / the graphs hook: the lane's pulls journal like every launch)
 
 namespace maya::ds4::pcie {
 
@@ -70,11 +73,10 @@ __dpct_inline__ void pull_nap() {
 // copied from pinned memory into its slot (vram + i stride; copy 0: the kernels read them where they lie - an
 // integrated GPU); then pick i's slot into plan2[i] (the second gate / up's plan: the streamed picks alone) and plan[i]
 // (the down pass and the sum take a streamed expert as a VRAM one); the last block to finish sets the pull's done
-__dpct_inline__ void stream_fetch_kernel(Pull *p, unsigned seq, unsigned *dflag,
-                                         uint8_t *vram, size_t stride, Mats m,
-                                         int copy, unsigned long long *plan,
-                                         unsigned long long *plan2, int k,
-                                         unsigned long long *wplan, int went) {
+void stream_fetch_kernel(Pull* p, unsigned seq, unsigned* dflag, uint8_t* vram,
+                                                           size_t stride, Mats m, int copy, unsigned long long* plan,
+                                                           unsigned long long* plan2, int k, unsigned long long* wplan,
+                                                           int went) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
 auto &s_src = *sycl::ext::oneapi::group_local_memory_for_overwrite<
     unsigned long long[kSlots]>(
@@ -166,7 +168,8 @@ auto &s_src = *sycl::ext::oneapi::group_local_memory_for_overwrite<
     item_ct1.barrier();
     if (tid == 0) {
         /* DPCT1078: Consider replacing memory_order::acq_rel with memory_order::seq_cst for correctness if strong memory order restrictions are needed. */
-        sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::device);
+        sycl::atomic_fence(sycl::memory_order::acq_rel,
+                           sycl::memory_scope::device);
         if (dpct::atomic_fetch_add<sycl::access::address_space::generic_space>(
                 &dflag[kPullCnt], 1u) == item_ct1.get_group_range(2) - 1) {
             dflag[kPullCnt] = 0u;
@@ -196,43 +199,45 @@ auto &s_src = *sycl::ext::oneapi::group_local_memory_for_overwrite<
         }
 }
 
+// Auto generated SYCL kernel wrapper used to migration kernel function pointer.
+void stream_fetch_kernel_wrapper(Pull *p, unsigned int seq, unsigned int *dflag,
+                                 uint8_t *vram, size_t stride, Mats m, int copy,
+                                 unsigned long long *plan,
+                                 unsigned long long *plan2, int k,
+                                 unsigned long long *wplan, int went) {
+    sycl::queue queue = *dpct::kernel_launcher::_que;
+    unsigned int localMemSize = dpct::kernel_launcher::_local_mem_size;
+    sycl::nd_range<3> nr = dpct::kernel_launcher::_nr;
+
+    auto exp_props = sycl::ext::oneapi::experimental::properties{
+        sycl::ext::oneapi::experimental::use_root_sync};
+
+    queue.parallel_for<dpct_kernel_name<class stream_fetch_kernel_>>(
+        nr, exp_props, [=](sycl::nd_item<3> item_ct1) {
+            stream_fetch_kernel(p, seq, dflag, vram, stride, m, copy, plan,
+                                plan2, k, wplan, went);
+        });
+}
+
 inline void stream_fetch(Pull *p, unsigned seq, unsigned *dflag, uint8_t *vram,
                          size_t stride, const Mats &m, bool copy,
                          unsigned long long *plan, unsigned long long *plan2,
                          int k, int blocks, dpct::queue_ptr s) {
-    auto exp_props = sycl::ext::oneapi::experimental::properties{
-        sycl::ext::oneapi::experimental::use_root_sync};
-
-    s->parallel_for<dpct_kernel_name<class stream_fetch_kernel_af03d1>>(
-        sycl::nd_range<3>(sycl::range(1, 1, blocks) * sycl::range(1, 1, 256),
-                          sycl::range(1, 1, 256)),
-        exp_props, [=](sycl::nd_item<3> item_ct1) {
-            stream_fetch_kernel(p, seq, dflag, vram, stride, m, copy ? 1 : 0,
-                                plan, plan2, k, nullptr, 0);
-        });
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: p - the pull's ring slot - and its seq)
+    raw_launch(dpct::wrapper_register(stream_fetch_kernel_wrapper).get(),
+               blocks, 256, 0, s, p, seq, dflag, vram, stride, m, copy ? 1 : 0,
+               plan, plan2, k, (unsigned long long *)nullptr, 0);
 }
 // (a verify window of T tokens) the streamed experts pulled as above, then their entries' slots into its plan
 inline void stream_fetch_win(Pull *p, unsigned seq, unsigned *dflag,
                              uint8_t *vram, size_t stride, const Mats &m,
                              bool copy, unsigned long long *wplan, int T,
                              int blocks, dpct::queue_ptr s) {
-    auto exp_props = sycl::ext::oneapi::experimental::properties{
-        sycl::ext::oneapi::experimental::use_root_sync};
-
-    s->submit([&](sycl::handler &cgh) {
-        auto kSlots_ct9 = kSlots;
-        auto T_ct11 = T * 8;
-
-        cgh.parallel_for<dpct_kernel_name<class stream_fetch_kernel_e66004>>(
-            sycl::nd_range<3>(sycl::range(1, 1, blocks) *
-                                  sycl::range(1, 1, 256),
-                              sycl::range(1, 1, 256)),
-            exp_props, [=](sycl::nd_item<3> item_ct1) {
-                stream_fetch_kernel(p, seq, dflag, vram, stride, m,
-                                    copy ? 1 : 0, nullptr, nullptr, kSlots_ct9,
-                                    wplan, T_ct11);
-            });
-    });
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: p - the pull's ring slot - and its seq)
+    raw_launch(dpct::wrapper_register(stream_fetch_kernel_wrapper).get(),
+               blocks, 256, 0, s, p, seq, dflag, vram, stride, m, copy ? 1 : 0,
+               (unsigned long long *)nullptr, (unsigned long long *)nullptr,
+               kSlots, wplan, T * 8);
 }
 
 }  // namespace maya::ds4::pcie

@@ -8,8 +8,20 @@
 # where they stood, after the state's queues, on an anchor of the tool's own text.
 COPY_LANE_MEMBERS = (
     "        ps = &dpct::get_in_order_queue(); // ps: the prefetch side stream\n"
+    "    dpct::queue_ptr cs_bak =\n"
+    "        &dpct::get_in_order_queue(); // MAYA_GLM_KDA_BAK_PARALLEL: the\n"
+    "                                     // recurrent-state backup's side stream\n"
+    "    dpct::event_ptr ev_bak_go = nullptr,\n"
+    "                    ev_bak_done =\n"
+    "                        nullptr; // its ordering against cs (spec_kda_copy)\n"
     "    dpct::event_ptr ev_hop = nullptr, ev_done = nullptr, ev_pred = nullptr,\n",
     "        ps = &dpct::get_in_order_queue(); // ps: the prefetch side stream\n"
+    "    dpct::queue_ptr cs_bak =\n"
+    "        &dpct::get_in_order_queue(); // MAYA_GLM_KDA_BAK_PARALLEL: the\n"
+    "                                     // recurrent-state backup's side stream\n"
+    "    dpct::event_ptr ev_bak_go = nullptr,\n"
+    "                    ev_bak_done =\n"
+    "                        nullptr; // its ordering against cs (spec_kda_copy)\n"
     "    // The prompt's expert copies by the card's copy engine, beside the kernels (maya/sycl_copy_lane.hpp): asked for once,\n"
     "    // by the prompt's thread, when MAYA_SYCL_COPY_LANE is set (opt-in: the lane drives a driver queue by name through\n"
     "    // Level Zero and was measured on two Arc Pro B60s of one PC). Null when it is not asked for and where there is none\n"

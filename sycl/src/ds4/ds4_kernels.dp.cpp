@@ -50,6 +50,82 @@
 #endif
 
 namespace maya::ds4 {
+
+// ---------------------------------------------------------------- MAYA_DS4_GRAPHS: the launch journal
+// (ds4_pdl.cuh tells the story; this is the hooks' storage - the entries and journals the model reads are declared
+// there, next to the hooks.  These are the limits a journal holds, past which the capture disarms rather than feed a
+// graph it cannot verify)
+namespace graphs {
+
+constexpr size_t kMaxEntries = 8192;      // a window's launches, with room (a T=1 window: ~1,300)
+constexpr size_t kMaxArena = 8 << 20;     // a window's parameter bytes, with room (a T=1 window: ~300 KB)
+
+bool note(void (*kernel)(), dpct::dim3 grid, dpct::dim3 block, size_t smem,
+          int n, const unsigned short *sizes, void *const *vals) {
+    Journal* j = (Journal*) t_journal;
+    if (j == nullptr || j->bad) return t_mode == Mode::kFill;   // nothing around to journal: a fill still suppresses
+    size_t bytes = 0;
+    for (int i = 0; i < n; ++i) bytes += sizes[i];
+    if (n > kMaxArgs || j->e.size() >= kMaxEntries || j->a.size() + bytes > kMaxArena) {
+        j->bad = true;
+        return t_mode == Mode::kFill;
+    }
+    Entry en;
+    en.k = kernel;
+    en.grid = grid;
+    en.block = block;
+    en.smem = smem;
+    en.n = n;
+    en.dyn = t_dyn;
+    en.at = (uint32_t) j->a.size();
+    const size_t a0 = j->a.size();
+    j->a.resize(a0 + bytes);
+    size_t off = a0;
+    for (int i = 0; i < n; ++i) {
+        if (vals[i] != nullptr) std::memcpy(j->a.data() + off, vals[i], sizes[i]);
+        else std::memset(j->a.data() + off, 0, sizes[i]);
+        en.sz[i] = sizes[i];
+        off += sizes[i];
+    }
+    j->e.push_back(en);
+    // a capture journals and lets the launch through into the stream capture; a fill suppresses it (the graph
+    // replays it)
+    return t_mode == Mode::kFill;
+}
+
+}  // namespace graphs
+
+// (glm_fast's moe_win_group - shared GLM kernels, no launch site of ds4's own - reaches the graphs' journal through
+//  this weak hook; a null without ds4's kernels, and the GLM engines launch as they always did.  The eager path
+//  launches through here too, cudaLaunchKernel with the same bytes - the same launch, whichever engine)
+namespace {
+// (glm_fast's moe_win_group - shared GLM kernels, no launch site of ds4's own - reaches the graphs' journal through
+// the weak launch-hook variable glm_fast.cu declares; a null without ds4's kernels, and the GLM engines launch as
+// they always did.  The eager path launches through it too, cudaLaunchKernel with the same bytes - the same launch,
+// whichever engine)
+void glmf_hook(const void *kernel, dpct::dim3 grid, dpct::dim3 block,
+               size_t smem, dpct::queue_ptr s, const void *arg, int bytes) {
+    void (*k)() = nullptr;
+    std::memcpy(&k, &kernel, sizeof k);
+    void* vp[1] = {const_cast<void*>(arg)};
+    const unsigned short sz[1] = {(unsigned short) bytes};
+    if (!graphs::note(k, grid, block, smem, 1, sz, vp))
+        (void)DPCT_CHECK_ERROR(dpct::kernel_launcher::launch(
+            k, grid, block, (void **)vp, smem, s));
+}
+}  // namespace
+// (glm_fast.cu holds the launch-hook pointer and offers this setter; point it at our journaling launch before any
+//  moe_win_group runs.  A namespace-scope initializer, not a weak variable: MSVC has no weak symbols, and this TU is
+//  linked whole (ds4_model.cu references its symbols), so the initializer runs before main)
+extern "C" void
+glmf_install_launch_hook(void (*h)(const void *, dpct::dim3, dpct::dim3, size_t,
+                                   dpct::queue_ptr, const void *, int));
+namespace {
+struct Glmf_Hook_Install {
+    Glmf_Hook_Install() { glmf_install_launch_hook(&glmf_hook); }
+} glmf_hook_install_;
+}  // namespace
+
 namespace {
 
 constexpr int kThreads = 256;
@@ -830,9 +906,8 @@ void hc_pre_norm_kernel_wrapper(const float *__restrict h,
 }
 
 // abliteration (ds4_ablate.hpp): row t of y loses its component along r, y -= scale * r (r . y); a block a row
-__dpct_inline__ void project_out_kernel(float *__restrict__ y,
-                                        const float *__restrict__ r,
-                                        float scale, int dim) {
+void project_out_kernel(float* __restrict__ y, const float* __restrict__ r,
+                                                           float scale, int dim) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     y += (size_t)item_ct1.get_group(2) * dim;
     float dot = 0.0f;
@@ -843,6 +918,23 @@ __dpct_inline__ void project_out_kernel(float *__restrict__ y,
 #pragma unroll
     for (int e = item_ct1.get_local_id(2); e < dim;
          e += item_ct1.get_local_range(2)) y[e] -= a * r[e];
+}
+
+// Auto generated SYCL kernel wrapper used to migration kernel function pointer.
+void project_out_kernel_wrapper(float *__restrict y, const float *__restrict r,
+                                float scale, int dim) {
+    sycl::queue queue = *dpct::kernel_launcher::_que;
+    unsigned int localMemSize = dpct::kernel_launcher::_local_mem_size;
+    sycl::nd_range<3> nr = dpct::kernel_launcher::_nr;
+
+    auto exp_props = sycl::ext::oneapi::experimental::properties{
+        sycl::ext::oneapi::experimental::use_root_sync};
+
+    queue.parallel_for<dpct_kernel_name<class project_out_kernel_>>(
+        nr, exp_props,
+        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+            project_out_kernel(y, r, scale, dim);
+        });
 }
 
 void hc_post_kernel(const float* __restrict__ y, const float* __restrict__ res,
@@ -889,7 +981,7 @@ void hc_post_kernel_wrapper(const float *__restrict y,
 // hc 4, its other warps returning at once (no barrier there).  The old kernels stay as they are: hc_fuse_check
 // (ds4_model.cu) compares the two paths byte for byte
 /* DPCT1110: The total declared local variable size in device function hc_split_pre_norm_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
-__dpct_inline__ void hc_split_pre_norm_kernel(const HcFuse a) {
+void hc_split_pre_norm_kernel(const HcFuse a) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const size_t t = item_ct1.get_group(
         1); // (a window's row t: the old kernels' strides; row 0 as before)
@@ -1004,6 +1096,22 @@ __dpct_inline__ void hc_split_pre_norm_kernel(const HcFuse a) {
         c = c / (col_sum(c) + eps);
     }
     if (on) comb[lane] = c;
+}
+
+// Auto generated SYCL kernel wrapper used to migration kernel function pointer.
+void hc_split_pre_norm_kernel_wrapper(const HcFuse a) {
+    sycl::queue queue = *dpct::kernel_launcher::_que;
+    unsigned int localMemSize = dpct::kernel_launcher::_local_mem_size;
+    sycl::nd_range<3> nr = dpct::kernel_launcher::_nr;
+
+    auto exp_props = sycl::ext::oneapi::experimental::properties{
+        sycl::ext::oneapi::experimental::use_root_sync};
+
+    queue.parallel_for<dpct_kernel_name<class hc_split_pre_norm_kernel_>>(
+        nr, exp_props,
+        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+            hc_split_pre_norm_kernel(a);
+        });
 }
 
 // (DS4_HC_MSN) hc_mix + hc_split_pre_norm in one launch (ds4_kernels.cuh); grid (nmb + 1, T) of 1024 threads, nmb =
@@ -1496,11 +1604,11 @@ __dpct_inline__ void x_copy_block(const float *__restrict__ x, int k, int t,
         ((const sycl::float4 *)(x + (size_t)t * k))[i];
 }
 template <typename TW>
-__dpct_inline__ void
-gemv_f32_pair_kernel(const TW *__restrict__ W0, int n0, float *__restrict__ y0,
-                     const TW *__restrict__ W1, int n1, float *__restrict__ y1,
-                     const float *__restrict__ x, int k, float *xdst = nullptr,
-                     size_t xpitch = 0) {
+void gemv_f32_pair_kernel(const TW* __restrict__ W0, int n0,
+                                                                 float* __restrict__ y0, const TW* __restrict__ W1,
+                                                                 int n1, float* __restrict__ y1,
+                                                                 const float* __restrict__ x, int k,
+                                                                 float* xdst = nullptr, size_t xpitch = 0) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int b0 = (n0 + kThreads / 32 - 1) / (kThreads / 32);
     if (xdst != nullptr &&
@@ -1524,16 +1632,38 @@ gemv_f32_pair_kernel(const TW *__restrict__ W0, int n0, float *__restrict__ y0,
         gate_row(W + (size_t)row * k, (const sycl::float4 *)x, k / 4, lane);
     if (lane == 0) y[row] = acc;
 }
+
+// Auto generated SYCL kernel wrapper used to migration kernel function pointer.
+template <typename TW>
+void gemv_f32_pair_kernel_wrapper(const TW *__restrict W0, int n0,
+                                  float *__restrict y0, const TW *__restrict W1,
+                                  int n1, float *__restrict y1,
+                                  const float *__restrict x, int k,
+                                  float *xdst = nullptr, size_t xpitch = 0) {
+    sycl::queue queue = *dpct::kernel_launcher::_que;
+    unsigned int localMemSize = dpct::kernel_launcher::_local_mem_size;
+    sycl::nd_range<3> nr = dpct::kernel_launcher::_nr;
+
+    auto exp_props = sycl::ext::oneapi::experimental::properties{
+        sycl::ext::oneapi::experimental::use_root_sync};
+
+    queue.parallel_for<dpct_kernel_name<class gemv_f32_pair_kernel_, TW>>(
+        nr, exp_props,
+        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+            gemv_f32_pair_kernel<TW>(W0, n0, y0, W1, n1, y1, x, k, xdst,
+                                     xpitch);
+        });
+}
+
 // (DS4_ROUTER_ROWS=2 with DS4_ROUTE_FUSE: a decode window, T 2 .. kWin) gemv_f32_pair_kernel on a grid of T rows of
 // blocks, blockIdx.y the token - each (token, row) the one-token kernel's code (gate_row: a lane's float4s c = lane +
 // 32 j in order, fmaf, the warp's sum), so the rows kernel's bits too, as upstream's DS4_ROUTER_ROWS=2 for one router
 template <typename TW>
-__dpct_inline__ void
-gemv_f32_pair_tok_kernel(const TW *__restrict__ W0, int n0,
-                         float *__restrict__ y0, const TW *__restrict__ W1,
-                         int n1, float *__restrict__ y1,
-                         const float *__restrict__ x, int k, int ldy,
-                         float *xdst = nullptr, size_t xpitch = 0) {
+void gemv_f32_pair_tok_kernel(const TW* __restrict__ W0, int n0,
+                                                                     float* __restrict__ y0, const TW* __restrict__ W1,
+                                                                     int n1, float* __restrict__ y1,
+                                                                     const float* __restrict__ x, int k, int ldy,
+                                                                     float* xdst = nullptr, size_t xpitch = 0) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int b0 = (n0 + kThreads / 32 - 1) / (kThreads / 32);
     if (xdst != nullptr &&
@@ -1558,6 +1688,31 @@ gemv_f32_pair_tok_kernel(const TW *__restrict__ W0, int n0,
                  k / 4, lane);
     if (lane == 0) y[(size_t) t * ldy + row] = acc;
 }
+
+// Auto generated SYCL kernel wrapper used to migration kernel function pointer.
+template <typename TW>
+void gemv_f32_pair_tok_kernel_wrapper(const TW *__restrict W0, int n0,
+                                      float *__restrict y0,
+                                      const TW *__restrict W1, int n1,
+                                      float *__restrict y1,
+                                      const float *__restrict x, int k, int ldy,
+                                      float *xdst = nullptr,
+                                      size_t xpitch = 0) {
+    sycl::queue queue = *dpct::kernel_launcher::_que;
+    unsigned int localMemSize = dpct::kernel_launcher::_local_mem_size;
+    sycl::nd_range<3> nr = dpct::kernel_launcher::_nr;
+
+    auto exp_props = sycl::ext::oneapi::experimental::properties{
+        sycl::ext::oneapi::experimental::use_root_sync};
+
+    queue.parallel_for<dpct_kernel_name<class gemv_f32_pair_tok_kernel_, TW>>(
+        nr, exp_props,
+        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+            gemv_f32_pair_tok_kernel<TW>(W0, n0, y0, W1, n1, y1, x, k, ldy,
+                                         xdst, xpitch);
+        });
+}
+
 // ... a prompt's rows: a block 8 rows of W for kGemvT tokens, their inputs kGemvK float4s at a time in shared memory.
 // Each (token, row) sums as the one-token kernel does (a lane's float4s c = lane + 32 j in order, then the warp's sum),
 // so the prompt's router logits keep the token path's bits - with W read once per kGemvT tokens, not once a token (a 4K
@@ -1641,11 +1796,12 @@ void gemv_f32_rows_kernel_wrapper(const TW *__restrict W,
 // stays as it is: route_fuse_check (ds4_model.cu) compares the two
 template <typename TW>
 /* DPCT1110: The total declared local variable size in device function gemv_f32_pair_rows_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
-__dpct_inline__ void
-gemv_f32_pair_rows_kernel(const TW *__restrict__ W0, int n0,
-                          float *__restrict__ y0, const TW *__restrict__ W1,
-                          int n1, float *__restrict__ y1,
-                          const float *__restrict__ x, int k, int T, int ldy) {
+void gemv_f32_pair_rows_kernel(const TW *__restrict__ W0, int n0,
+                               float *__restrict__ y0,
+                               const TW *__restrict__ W1, int n1,
+                               float *__restrict__ y1,
+                               const float *__restrict__ x, int k, int T,
+                               int ldy) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
 auto &xs = *sycl::ext::oneapi::group_local_memory_for_overwrite<
     sycl::float4[kGemvT][kGemvK]>(
@@ -1696,6 +1852,28 @@ auto &xs = *sycl::ext::oneapi::group_local_memory_for_overwrite<
             const float s = warp_sum(acc[t]);
             if (lane == 0) y[(size_t) (t0 + t) * ldy + row] = s;
         }
+}
+
+// Auto generated SYCL kernel wrapper used to migration kernel function pointer.
+template <typename TW>
+void gemv_f32_pair_rows_kernel_wrapper(const TW *__restrict W0, int n0,
+                                       float *__restrict y0,
+                                       const TW *__restrict W1, int n1,
+                                       float *__restrict y1,
+                                       const float *__restrict x, int k, int T,
+                                       int ldy) {
+    sycl::queue queue = *dpct::kernel_launcher::_que;
+    unsigned int localMemSize = dpct::kernel_launcher::_local_mem_size;
+    sycl::nd_range<3> nr = dpct::kernel_launcher::_nr;
+
+    auto exp_props = sycl::ext::oneapi::experimental::properties{
+        sycl::ext::oneapi::experimental::use_root_sync};
+
+    queue.parallel_for<dpct_kernel_name<class gemv_f32_pair_rows_kernel_, TW>>(
+        nr, exp_props,
+        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+            gemv_f32_pair_rows_kernel<TW>(W0, n0, y0, W1, n1, y1, x, k, T, ldy);
+        });
 }
 
 // ---------------------------------------------------------------- the router
@@ -1834,11 +2012,8 @@ void swiglu_kernel_wrapper(const float *__restrict g, const float *__restrict u,
 // (DS4_DECODE_TRIM 1) swiglu_kernel's value, then q8_quant_block's ops on it: a warp's lanes are a 32-block of the flat
 // array (blocks of kThreads from 0, n % 32 == 0: a warp all in or all past n).  The old kernel stays as it is:
 // decode_trim_check (ds4_model.cu) compares the two
-__dpct_inline__ void swiglu_q8_kernel(const float *__restrict__ g,
-                                      const float *__restrict__ u, int n,
-                                      float lim, float *__restrict__ h,
-                                      int8_t *__restrict__ q,
-                                      float *__restrict__ qd) {
+void swiglu_q8_kernel(const float* __restrict__ g, const float* __restrict__ u, int n, float lim,
+                                 float* __restrict__ h, int8_t* __restrict__ q, float* __restrict__ qd) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int i = item_ct1.get_group(2) * item_ct1.get_local_range(2) +
                   item_ct1.get_local_id(2);
@@ -1863,8 +2038,28 @@ __dpct_inline__ void swiglu_q8_kernel(const float *__restrict__ g,
                               : 0);
     if ((item_ct1.get_local_id(2) & 31) == 0) qd[i / 32] = sc;
 }
+
+// Auto generated SYCL kernel wrapper used to migration kernel function pointer.
+void swiglu_q8_kernel_wrapper(const float *__restrict g,
+                              const float *__restrict u, int n, float lim,
+                              float *__restrict h, int8_t *__restrict q,
+                              float *__restrict qd) {
+    sycl::queue queue = *dpct::kernel_launcher::_que;
+    unsigned int localMemSize = dpct::kernel_launcher::_local_mem_size;
+    sycl::nd_range<3> nr = dpct::kernel_launcher::_nr;
+
+    auto exp_props = sycl::ext::oneapi::experimental::properties{
+        sycl::ext::oneapi::experimental::use_root_sync};
+
+    queue.parallel_for<dpct_kernel_name<class swiglu_q8_kernel_>>(
+        nr, exp_props,
+        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+            swiglu_q8_kernel(g, u, n, lim, h, q, qd);
+        });
+}
+
 // (DS4_DECODE_TRIM 4) region blockIdx.y's 4-byte words, the grid's x blocks striding over them
-__dpct_inline__ void copy_regions_kernel(const CopyRegions r) {
+void copy_regions_kernel(const CopyRegions r) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int k = item_ct1.get_group(1);
     uint32_t* d = (uint32_t*) r.dst[k];
@@ -1877,6 +2072,21 @@ __dpct_inline__ void copy_regions_kernel(const CopyRegions r) {
          i < n;
          i += (size_t)item_ct1.get_group_range(2) * item_ct1.get_local_range(2))
         d[i] = sr[i];
+}
+
+// Auto generated SYCL kernel wrapper used to migration kernel function pointer.
+void copy_regions_kernel_wrapper(const CopyRegions r) {
+    sycl::queue queue = *dpct::kernel_launcher::_que;
+    unsigned int localMemSize = dpct::kernel_launcher::_local_mem_size;
+    sycl::nd_range<3> nr = dpct::kernel_launcher::_nr;
+
+    auto exp_props = sycl::ext::oneapi::experimental::properties{
+        sycl::ext::oneapi::experimental::use_root_sync};
+
+    queue.parallel_for<dpct_kernel_name<class copy_regions_kernel_>>(
+        nr, exp_props, [=](sycl::nd_item<3> item_ct1) {
+            copy_regions_kernel(r);
+        });
 }
 
 // ---------------------------------------------------------------- the compressor (ratio > 1), a window in order
@@ -5699,7 +5909,7 @@ __dpct_inline__ void route_pair_arrive(const RoutePair &a) {
     maya::gpuport::dev_store((unsigned *)a.pub_cnt, 0u);
 }
 /* DPCT1110: The total declared local variable size in device function route_pair_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
-__dpct_inline__ void route_pair_kernel(const RoutePair a) {
+void route_pair_kernel(const RoutePair a) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     if (item_ct1.get_group(2) == 0) {
         auto &sc =
@@ -5938,9 +6148,24 @@ __dpct_inline__ void route_pair_kernel(const RoutePair a) {
     route_pair_arrive(a);
 }
 
-__dpct_inline__ void publish_kernel(Req *req, int T, unsigned seq, int na0,
-                                    int na1, Resp *resp, int *cpu_any,
-                                    const unsigned *host_done) {
+// Auto generated SYCL kernel wrapper used to migration kernel function pointer.
+void route_pair_kernel_wrapper(const RoutePair a) {
+    sycl::queue queue = *dpct::kernel_launcher::_que;
+    unsigned int localMemSize = dpct::kernel_launcher::_local_mem_size;
+    sycl::nd_range<3> nr = dpct::kernel_launcher::_nr;
+
+    auto exp_props = sycl::ext::oneapi::experimental::properties{
+        sycl::ext::oneapi::experimental::use_root_sync};
+
+    queue.parallel_for<dpct_kernel_name<class route_pair_kernel_>>(
+        nr, exp_props,
+        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+            route_pair_kernel(a);
+        });
+}
+
+void publish_kernel(Req* req, int T, unsigned seq, int na0, int na1, Resp* resp, int* cpu_any,
+                               const unsigned* host_done) {
     pdl_wait();
     pdl_trigger();
     /* DPCT1078: Consider replacing memory_order::acq_rel with memory_order::seq_cst for correctness if strong memory order restrictions are needed. */
@@ -7006,9 +7231,9 @@ __dpct_inline__ void hc_post4(const sycl::float4 v, int t, int e0,
 }
 template <bool F16, bool kPost = false>
 /* DPCT1110: The total declared local variable size in device function ar2_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
-__dpct_inline__ void ar2_kernel(float *x, int n4, float *rows, size_t stride,
-                                unsigned *pflags, int mi, int slot, int slots,
-                                unsigned seq, HcPost hp = HcPost()) {
+void ar2_kernel(float *x, int n4, float *rows, size_t stride, unsigned *pflags,
+                int mi, int slot, int slots, unsigned seq,
+                HcPost hp = HcPost()) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     sycl::float4 *x4 = (sycl::float4 *)x;
     const int per = (n4 + (int)item_ct1.get_group_range(2) - 1) /
@@ -7071,6 +7296,26 @@ __dpct_inline__ void ar2_kernel(float *x, int n4, float *rows, size_t stride,
             }
         }
     }
+}
+
+// Auto generated SYCL kernel wrapper used to migration kernel function pointer.
+template <bool F16, bool kPost = false>
+void ar2_kernel_wrapper(float *x, int n4, float *rows, size_t stride,
+                        unsigned int *pflags, int mi, int slot, int slots,
+                        unsigned int seq, HcPost hp = HcPost()) {
+    sycl::queue queue = *dpct::kernel_launcher::_que;
+    unsigned int localMemSize = dpct::kernel_launcher::_local_mem_size;
+    sycl::nd_range<3> nr = dpct::kernel_launcher::_nr;
+
+    auto exp_props = sycl::ext::oneapi::experimental::properties{
+        sycl::ext::oneapi::experimental::use_root_sync};
+    dpct::has_capability_or_fail(queue.get_device(), {sycl::aspect::fp16});
+
+    queue.parallel_for<dpct_kernel_name<class ar2_kernel_, dpct_kernel_scalar<F16>, dpct_kernel_scalar<kPost>>>(
+        nr, exp_props, [=](sycl::nd_item<3> item_ct1) {
+            ar2_kernel<F16, kPost>(x, n4, rows, stride, pflags, mi, slot, slots,
+                                   seq, hp);
+        });
 }
 
 // a thread a (token, value): every stream's value read before any is written
@@ -7498,6 +7743,7 @@ void route_publish(const float *logits, const float *bias, int n, int k, int T,
                    dpct::queue_ptr s, const float *bias_vl, unsigned vl,
                    int na0, int na1, Resp *resp, int *cpu_any,
                    const unsigned *host_done, unsigned *count, float prior) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: req - the mailbox's ring slot - and the request's sequence)
     if (req == nullptr || host_done == nullptr) resp = nullptr;
     if (resp == nullptr) cpu_any = nullptr;
     const ResidentSkip rs = resident_skip();
@@ -7511,11 +7757,13 @@ void route_publish(const float *logits, const float *bias, int n, int k, int T,
 }
 void route_ahead(const float *logits, const float *bias, int n, int m, int T,
                  Req *req, int off, dpct::queue_ptr s) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: req - the mailbox's ring slot)
     if (req != nullptr && m > 0 && T > 0 && n <= 1024 && off + m <= kAhead)
         pdl_launch(dpct::wrapper_register(route_ahead_kernel_wrapper).get(), T,
                    512, 0, s, logits, bias, n, m, req, off);
 }
 bool route_pair(const RoutePair &a, dpct::queue_ptr s) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the mailbox's ring slot and the request's sequence, both inside)
     if (a.req == nullptr || a.n < 1 || a.n > 1024 || a.k < 1 || a.k > kPicks || a.a_n < 1 || a.a_n > 1024 || a.m < 1 ||
         a.off < 0 || a.off + a.m > kAhead || a.dim < 1 || a.dim > kMaxDim || a.T < 1 || a.T > kWin)
         return false;
@@ -7532,44 +7780,26 @@ bool route_pair(const RoutePair &a, dpct::queue_ptr s) {
         return e != nullptr && std::atoi(e) == 1 ? 1 : 0;
     }();
     if (!pub_env) b.pub_cnt = nullptr;
-    /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
-    {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
-
-        s->parallel_for<dpct_kernel_name<class route_pair_kernel_57ce33>>(
-            sycl::nd_range<3>(sycl::range(1, (unsigned)b.T, 2) *
-                                  sycl::range(1, 1, 512),
-                              sycl::range(1, 1, 512)),
-            exp_props,
-            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
-                route_pair_kernel(b);
-            });
-    }
+    raw_launch(dpct::wrapper_register(route_pair_kernel_wrapper).get(),
+               dpct::dim3(2, (unsigned)b.T), 512, 0, s, b);
     /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
     if (0 !=
         0) return false; // (a routing that did not go in is never published)
     if (b.pub_cnt != nullptr) return true;   // (DS4_PUB_FOLD: published by the launch's last block)
-    {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
-
-        s->parallel_for<dpct_kernel_name<class publish_kernel_7f2c3a>>(
-            sycl::nd_range<3>(sycl::range(1, 1, 1), sycl::range(1, 1, 1)),
-            exp_props, [=](sycl::nd_item<3> item_ct1) {
-                publish_kernel(a.req, a.T, a.seq, a.na0, a.na1, nullptr,
-                               nullptr, nullptr);
-            });
-    }
+    raw_launch(dpct::wrapper_register(publish_kernel_wrapper).get(), 1, 1, 0, s,
+               a.req, a.T, a.seq, a.na0, a.na1, (Resp *)nullptr, (int *)nullptr,
+               (const unsigned *)nullptr);
     /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
     return 0 == 0;
 }
 void wait_seq(const unsigned *seq_ptr, unsigned seq, dpct::queue_ptr s) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the answer's ring slot and the sequence it must reach)
     pdl_launch(dpct::wrapper_register(wait_seq_kernel_wrapper).get(), 1, 32, 0,
                s, seq_ptr, seq);
 }
 void wait_seq_pf(const unsigned *seq_ptr, unsigned seq, const PfSet &pf,
                  unsigned *stop, unsigned tok, int blocks, dpct::queue_ptr s) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the answer's ring slot and the sequence it must reach)
     pdl_launch(dpct::wrapper_register(wait_seq_pf_kernel_wrapper).get(),
                1 + std::max(1, blocks), 256, 0, s, seq_ptr, seq, pf, stop, tok);
 }
@@ -7670,6 +7900,11 @@ bool late_post(float *out, int T, int dim, const float *part, size_t stride,
                const int *flag, const HcPost &hp, dpct::queue_ptr s) {
     if (T < 1 || dim % 4 != 0 || hp.dim != dim || hp.hc < 1 || hp.hc > 8 || hp.res == nullptr || hp.out == nullptr)
         return false;
+    // (MAYA_DS4_GRAPHS: part and flag are the answer's ring slot - resps[slot], a slot a window - the late path's
+    //  site moves with it and the replay re-feeds it; the static contract baked the first window's slot and every
+    //  replay after read a stale one's answer - the DEBUG probe's find, a GSM8K flip now and then and a production
+    //  serve's ring turning fast)
+    graphs::Dyn dyn;
     pdl_launch(dpct::wrapper_register(late_post_kernel_wrapper).get(),
                dpct::dim3(std::max(1, cdiv(dim / 4, kThreads)), T), kThreads, 0,
                s, out, dim / 4, part, stride, flag, hp);
@@ -7678,10 +7913,13 @@ bool late_post(float *out, int T, int dim, const float *part, size_t stride,
 void add_part_rows(float *out, int T, int dim, const float *part, size_t stride,
                    const int *flag, dpct::queue_ptr s) {
     // (dim and stride multiples of 4, out and part 16-byte aligned: a decode row's [D] floats, Resp's part rows)
-    if (T > 0)
+    // (as late_post's: part / flag are the answer's ring slot, a slot a window under graphs)
+    if (T > 0) {
+        graphs::Dyn dyn;
         pdl_launch(dpct::wrapper_register(add_part_rows_kernel_wrapper).get(),
                    dpct::dim3(std::max(1, cdiv(dim / 4, kThreads)), T),
                    kThreads, 0, s, out, dim / 4, part, stride, flag);
+    }
 }
 void helper_take(const Req *req, unsigned seq, int k, int dim,
                  const unsigned long long *tab, int n, unsigned long long *plan,
@@ -7690,21 +7928,25 @@ void helper_take(const Req *req, unsigned seq, int k, int dim,
     auto exp_props = sycl::ext::oneapi::experimental::properties{
         sycl::ext::oneapi::experimental::use_root_sync};
 
-    s->parallel_for<dpct_kernel_name<class helper_take_kernel_f95f1a>>(
+    s->parallel_for<dpct_kernel_name<class helper_take_kernel_1f369a>>(
         sycl::nd_range<3>(sycl::range(1, 1, 256), sycl::range(1, 1, 256)),
         exp_props, [=](sycl::nd_item<3> item_ct1) {
             helper_take_kernel(req, seq, k, dim, tab, n, plan, w, x, ack, quit);
         });
 }
 void signal_seq(unsigned *flag, unsigned seq, dpct::queue_ptr s) {
-    auto exp_props = sycl::ext::oneapi::experimental::properties{
-        sycl::ext::oneapi::experimental::use_root_sync};
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the flag's sequence; the helper path never runs under graphs, the mark
+    {
+        auto exp_props = sycl::ext::oneapi::experimental::properties{
+            sycl::ext::oneapi::experimental::use_root_sync};
 
-  s->parallel_for<dpct_kernel_name<class signal_seq_kernel_facf9d>>(
-    sycl::nd_range<3>(sycl::range(1, 1, 1), sycl::range(1, 1, 1)), 
-exp_props,     [=](sycl::nd_item<3> item_ct1) {
-        signal_seq_kernel(flag, seq);
-    }); }
+        s->parallel_for<dpct_kernel_name<class signal_seq_kernel_43905e>>(
+            sycl::nd_range<3>(sycl::range(1, 1, 1), sycl::range(1, 1, 1)),
+            exp_props, [=](sycl::nd_item<3> item_ct1) {
+                signal_seq_kernel(flag, seq);
+            });
+    } //  costs nothing and keeps the story straight)
+}
 void init_pre(float *pre, int T, dpct::queue_ptr s) {
     pdl_launch(dpct::wrapper_register(init_pre_kernel_wrapper).get(),
                cdiv(T * 8, 128), 128, 0, s, pre, T);
@@ -7719,6 +7961,7 @@ void embed(const uint16_t *rows, int T, float *h, int dim, int hc,
 
 void finish(float *x, int n_vec, int len, long long stride, const Finish &f,
             dpct::queue_ptr s) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: f.pos - the window's RoPE position - and its packed-row destinations)
     if (len > kFinMax * kThreads) {
         std::fprintf(stderr, "ds4 finish: a vector of %d values is more than %d\n", len, kFinMax * kThreads);
         return;
@@ -7744,6 +7987,7 @@ void finish(float *x, int n_vec, int len, long long stride, const Finish &f,
 }
 bool finish_rows(float *x, int n_vec, int len, long long stride,
                  const Finish &f, const FinishRows &r, dpct::queue_ptr s) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: every row's own position)
     if (len > kFinMax * kThreads || f.pdst != nullptr || f.q8 != nullptr || f.vpp < 1 || n_vec > kWin * f.vpp) {
         std::fprintf(stderr, "ds4 finish_rows: %d vectors of %d values (%d a row) not covered\n", n_vec, len, f.vpp);
         return false;
@@ -7795,19 +8039,9 @@ void hc_post_inplace(const float *y, float *h, const float *post,
 }
 void project_out(float *y, const float *r, float scale, int dim, int T,
                  dpct::queue_ptr s) {
-    /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
-    if (T > 0) {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
-
-        s->parallel_for<dpct_kernel_name<class project_out_kernel_81f591>>(
-            sycl::nd_range<3>(sycl::range(1, 1, T) * sycl::range(1, 1, 1024),
-                              sycl::range(1, 1, 1024)),
-            exp_props,
-            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
-                project_out_kernel(y, r, scale, dim);
-            });
-    }
+    if (T > 0)
+        raw_launch(dpct::wrapper_register(project_out_kernel_wrapper).get(), T,
+                   1024, 0, s, y, r, scale, dim);
 }
 void hc_mix_scale(const float *h, int hcdim, int n_mix, int T, float eps,
                   float *mixes, dpct::queue_ptr s) {
@@ -7815,18 +8049,8 @@ void hc_mix_scale(const float *h, int hcdim, int n_mix, int T, float eps,
                kThreads, 0, s, h, hcdim, n_mix, eps, mixes);
 }
 void hc_split_pre_norm(const HcFuse &a, dpct::queue_ptr s, int T) {
-    /* DPCT1049: The work-group size passed to the SYCL kernel may exceed the limit. To get the device limit, query info::device::max_work_group_size. Adjust the work-group size if needed. */
-    auto exp_props = sycl::ext::oneapi::experimental::properties{
-        sycl::ext::oneapi::experimental::use_root_sync};
-
-    s->parallel_for<dpct_kernel_name<class hc_split_pre_norm_kernel_4fa41a>>(
-        sycl::nd_range<3>(sycl::range(1, (unsigned)std::max(1, T), 2) *
-                              sycl::range(1, 1, 1024),
-                          sycl::range(1, 1, 1024)),
-        exp_props,
-        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
-            hc_split_pre_norm_kernel(a);
-        });
+    raw_launch(dpct::wrapper_register(hc_split_pre_norm_kernel_wrapper).get(),
+               dpct::dim3(2, (unsigned)std::max(1, T)), 1024, 0, s, a);
 }
 void hc_msn(const HcMsn &a, dpct::queue_ptr s, int T) {
     if (T > 0) pdl_launch(dpct::wrapper_register(hc_msn_kernel_wrapper).get(),
@@ -8015,53 +8239,17 @@ static bool gemv_f32_pair_t(const TW *W0, int n0, float *y0, const TW *W1,
     const int bx = xc ? (int) cdiv(k / 4, kThreads) : 0;
     if (x_copied != nullptr) *x_copied = xc;
     if (T == 1)
-    {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
-
-        s->parallel_for<
-            dpct_kernel_name<class gemv_f32_pair_kernel_835217, TW>>(
-            sycl::nd_range<3>(sycl::range(1, 1, b0 + b1 + bx) *
-                                  sycl::range(1, 1, kThreads),
-                              sycl::range(1, 1, kThreads)),
-            exp_props,
-            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
-                gemv_f32_pair_kernel<TW>(W0, n0, y0, W1, n1, y1, x, k,
-                                         xc ? xdst : nullptr, xpitch);
-            });
-    } else if (router_rows_env() == 0 ||
-               router_rows_env() ==
-                   2) // (DS4_ROUTER_ROWS 2 / 0: T <= kWin here)
-    {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
-
-        s->parallel_for<
-            dpct_kernel_name<class gemv_f32_pair_tok_kernel_fd2702, TW>>(
-            sycl::nd_range<3>(sycl::range(1, T, b0 + b1 + bx) *
-                                  sycl::range(1, 1, kThreads),
-                              sycl::range(1, 1, kThreads)),
-            exp_props,
-            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
-                gemv_f32_pair_tok_kernel<TW>(W0, n0, y0, W1, n1, y1, x, k, ldy,
-                                             xc ? xdst : nullptr, xpitch);
-            });
-    } else // (=2, a window's rows)
-    {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
-
-        s->parallel_for<
-            dpct_kernel_name<class gemv_f32_pair_rows_kernel_60a320, TW>>(
-            sycl::nd_range<3>(sycl::range(1, cdiv(T, kGemvT), b0 + b1) *
-                                  sycl::range(1, 1, kThreads),
-                              sycl::range(1, 1, kThreads)),
-            exp_props,
-            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
-                gemv_f32_pair_rows_kernel<TW>(W0, n0, y0, W1, n1, y1, x, k, T,
-                                              ldy);
-            });
-    }
+        raw_launch(gemv_f32_pair_kernel_wrapper<TW>,
+                   b0 + b1 + bx, kThreads, 0, s, W0, n0, y0, W1, n1, y1, x, k,
+                   xc ? xdst : nullptr, xpitch);
+    else if (router_rows_env() == 0 || router_rows_env() == 2)   // (DS4_ROUTER_ROWS 2 / 0: T <= kWin here)
+        raw_launch(gemv_f32_pair_tok_kernel_wrapper<TW>,
+                   dpct::dim3(b0 + b1 + bx, T), kThreads, 0, s, W0, n0, y0, W1,
+                   n1, y1, x, k, ldy, xc ? xdst : nullptr, xpitch);
+    else   // (=2, a window's rows)
+        raw_launch(gemv_f32_pair_rows_kernel_wrapper<TW>,
+                   dpct::dim3(b0 + b1, cdiv(T, kGemvT)), kThreads, 0, s, W0, n0,
+                   y0, W1, n1, y1, x, k, T, ldy);
     /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
     return 0 == 0;
 }
@@ -8117,6 +8305,7 @@ bool gemv_f32_pair(GateW W0, int n0, float *y0, GateW W1, int n1, float *y1,
 void route(const float *logits, const float *bias, int n, int k, int T,
            float route_scale, int *idx, float *w, dpct::queue_ptr s,
            const float *bias_vl, const VlBits *vl) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the host-routed path's, too - it never runs under graphs, the mark costs nothing)
     static const VlBits none = {};
     pdl_launch(dpct::wrapper_register(route_kernel_wrapper).get(), T, 512, 0, s,
                logits, bias, n, k, route_scale, idx, w,
@@ -8131,19 +8320,9 @@ void swiglu(const float *g, const float *u, int n, float lim, float *h,
 bool swiglu_q8(const float *g, const float *u, int n, float lim, float *h,
                int8_t *q, float *qd, dpct::queue_ptr s) {
     if (n % 32 != 0 || q == nullptr || qd == nullptr) return false;
-    if (n > 0) {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
-
-        s->parallel_for<dpct_kernel_name<class swiglu_q8_kernel_e18879>>(
-            sycl::nd_range<3>(sycl::range(1, 1, cdiv(n, kThreads)) *
-                                  sycl::range(1, 1, kThreads),
-                              sycl::range(1, 1, kThreads)),
-            exp_props,
-            [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
-                swiglu_q8_kernel(g, u, n, lim, h, q, qd);
-            });
-    }
+    if (n > 0)
+        raw_launch(dpct::wrapper_register(swiglu_q8_kernel_wrapper).get(),
+                   cdiv(n, kThreads), kThreads, 0, s, g, u, n, lim, h, q, qd);
     return true;
 }
 bool copy_regions(const CopyRegions &r, dpct::queue_ptr s) {
@@ -8154,24 +8333,15 @@ bool copy_regions(const CopyRegions &r, dpct::queue_ptr s) {
         most = std::max(most, r.bytes[k] / 4);
     }
     const unsigned bx = (unsigned) std::max<size_t>(1, std::min<size_t>(64, (most + kThreads - 1) / kThreads));
-    {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
-
-        s->parallel_for<dpct_kernel_name<class copy_regions_kernel_a425b5>>(
-            sycl::nd_range<3>(sycl::range(1, (unsigned)r.n, bx) *
-                                  sycl::range(1, 1, kThreads),
-                              sycl::range(1, 1, kThreads)),
-            exp_props, [=](sycl::nd_item<3> item_ct1) {
-                copy_regions_kernel(r);
-            });
-    }
+    raw_launch(dpct::wrapper_register(copy_regions_kernel_wrapper).get(),
+               dpct::dim3(bx, (unsigned)r.n), kThreads, 0, s, r);
     return true;
 }
 
 void compress_win(const float *kv, const float *score, float *kv_state,
                   float *score_state, int ratio, int p0, int T, int d,
                   const float *w, float eps, float *latent, dpct::queue_ptr s) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: p0 - the compressor's window position)
     pdl_launch(dpct::wrapper_register(compress_kernel_wrapper).get(), 1, 512, 0,
                s, kv, score, kv_state, score_state, ratio, p0, T, d, w, eps,
                latent);
@@ -8181,6 +8351,7 @@ void index_score(const float *q, const float *w, const void *k, int heads,
                  int hd, int T, int n, const int *cand, int cand_stride,
                  int blk, const Rows &lim, float *out, long long out_stride,
                  dpct::queue_ptr s, int kfmt, bool tc) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: lim - the rows the query sees - and the grid its length sets)
     if (hd != 128 || heads > 32 || (kfmt != kKvFp4p && kfmt != kKvBf16)) {
         std::fprintf(stderr, "ds4 index_score: %d heads of %d (keys %d) not covered\n", heads, hd, kfmt);
         return;
@@ -8353,6 +8524,7 @@ bool index_score_rows(const float *q, const float *w, const void *const *k_row,
 void topk(const float *vals, long long stride, int T, const Rows &r,
           const int *cand, int cand_stride, int blk, int *out, int out_stride,
           dpct::queue_ptr s, const TopkScratch *sc) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: r - the rows the query sees - and the grid its length sets)
     if (sc != nullptr && T <= sc->T) {   // (a few long rows: spread over segments)
         int nmax = 0, kmax = 0;
         for (int t = 0; t < T; ++t) {
@@ -8400,6 +8572,7 @@ void topk(const float *vals, long long stride, int T, const Rows &r,
 void cand_blocks(const float *score, long long stride, int T, const Rows &r,
                  int blk, float *bm, long long bm_stride, int *out,
                  int out_stride, dpct::queue_ptr s) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: r - the blocks the query sees)
     int nb_max = 1;
     Rows rb = r;
     if (r.gen != 0) {   // (a chunk: the widest query's blocks, made on the device per query)
@@ -9028,6 +9201,7 @@ void sparse_attn(const float *q, const uint16_t *win, const void *ckv,
                  float *out, dpct::queue_ptr s, int ckv_fmt,
                  int heads_per_block, const AttnScratch *scr, const Finish *fin,
                  bool *fin_done) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: a - the window's rows, its first window row and its selection's count)
     if (fin_done != nullptr) *fin_done = false;
     if (d != 512 || (ckv_fmt != kKvFp4 && ckv_fmt != kKvBf16)) {
         std::fprintf(stderr, "ds4 sparse_attn: head dim %d (rows %d) not covered\n", d, ckv_fmt);
@@ -9173,6 +9347,7 @@ bool sparse_attn_rows(const float *q, const uint16_t *win, const AttnCkv &c,
 
 void ring_to_ext(const uint8_t *ring, uint16_t *ext, int64_t p0, int n, int d,
                  dpct::queue_ptr s) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: p0 - the ring row the window starts at)
     pdl_launch(dpct::wrapper_register(ring_to_ext_kernel_wrapper).get(), n,
                kThreads, 0, s, ring, ext, (long long)p0, n, d);
 }
@@ -9198,6 +9373,7 @@ bool kv_rows(uint8_t *ring, uint16_t *ext, int64_t p0, int n, int d, float *x,
              int T, int len, long long stride, const Finish &f, uint8_t *backup,
              dpct::queue_ptr s, float *qx, int nq, long long qstride,
              const Finish *fq) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: p0 - the window's position - f.pos and the q rotation it folds)
     if (d % 32 != 0 || T < 1 || T > n || len > kFinMax * kThreads || f.pdst != nullptr || f.q8 != nullptr || f.vpp < 1)
         return false;
     if (qx != nullptr && (fq == nullptr || nq < 1 || fq->pdst != nullptr || fq->q8 != nullptr || fq->vpp < 1)) return false;
@@ -9209,6 +9385,7 @@ bool kv_rows(uint8_t *ring, uint16_t *ext, int64_t p0, int n, int d, float *x,
 }
 void ext_to_ring(const uint16_t *ext, uint8_t *ring, int64_t p0, int n, int T,
                  int d, dpct::queue_ptr s, uint8_t *backup) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: p0 - the ring rows the window writes)
     if (d % 32 != 0) {
         std::fprintf(stderr, "ds4 ext_to_ring: row of %d not covered\n", d);
         return;
@@ -9313,7 +9490,7 @@ void logprob_rows(const float *logits, int V, int T, const int *hist, int h,
                 std::max(0, std::min(k, kTopLogprobs));
 
             cgh.parallel_for<
-                dpct_kernel_name<class logprob_rows_kernel_a31378>>(
+                dpct_kernel_name<class logprob_rows_kernel_9f1f79>>(
                 sycl::nd_range<3>(sycl::range(1, 1, T) *
                                       sycl::range(1, 1, kLpThreads),
                                   sycl::range(1, 1, kLpThreads)),
@@ -9367,6 +9544,7 @@ void combine(const float *ed, const float *cpu, const float *sh,
 
 void xfer_put(const Xfer &x, unsigned *flag, unsigned seq, unsigned *cnt,
               dpct::queue_ptr s) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the hand-off's sequence and its arrival count)
     const size_t total = xfer_units(x);
     const int blocks = (int) std::max<size_t>(1, std::min<size_t>(64, (total + kThreads - 1) / kThreads));
     pdl_launch(dpct::wrapper_register(xfer_put_kernel_wrapper).get(), blocks,
@@ -9391,6 +9569,7 @@ void win_submit(dpct::queue_ptr s) {
 }
 void xfer_get(const Xfer &x, const unsigned *flag, unsigned seq,
               dpct::queue_ptr s) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the hand-off's sequence)
     const size_t total = xfer_units(x);
     const int blocks = (int) std::max<size_t>(1, std::min<size_t>(64, (total + kThreads - 1) / kThreads));
     pdl_launch(dpct::wrapper_register(xfer_get_kernel_wrapper).get(), blocks,
@@ -9398,11 +9577,13 @@ void xfer_get(const Xfer &x, const unsigned *flag, unsigned seq,
 }
 void wait_flags(const unsigned *flags, int n, int stride, unsigned seq,
                 dpct::queue_ptr s) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the flags' sequences)
     if (n > 0)
         pdl_launch(dpct::wrapper_register(wait_flags_kernel_wrapper).get(), 1,
                    32, 0, s, flags, n, stride, seq);
 }
 void set_flag(unsigned *flag, unsigned v, dpct::queue_ptr s) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the flag's value)
     pdl_launch(dpct::wrapper_register(set_flag_kernel_wrapper).get(), 1, 1, 0,
                s, flag, v);
     win_submit(s);   // (the writer on another GPU waits for this acknowledgement before its next put - #384)
@@ -9413,43 +9594,20 @@ void tab_set(const unsigned long long *pairs, int n, dpct::queue_ptr s) {
 }
 bool allreduce_post(float *x, int n, const ArGroup &a, int mi, unsigned seq,
                     unsigned *cnt, dpct::queue_ptr s, const HcPost &hp) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the collective's sequence and its slot)
     if (a.nm == 2 && a.ar2 > 0 && a.pflags != nullptr && hp.res != nullptr && hp.out != nullptr && hp.dim > 0 &&
         hp.dim % 4 == 0 && hp.hc >= 1 && hp.hc <= 8 && n % hp.dim == 0) {
         const int slot = (int) (seq % (unsigned) a.slots);
         const int n4 = n / 4;
         const int blocks = std::max(1, std::min(kAr2Blocks, cdiv(n4, kThreads)));
         if (a.ar2 == 2)
-        {
-            auto exp_props = sycl::ext::oneapi::experimental::properties{
-                sycl::ext::oneapi::experimental::use_root_sync};
-            dpct::has_capability_or_fail(s->get_device(), {sycl::aspect::fp16});
-
-            s->parallel_for<dpct_kernel_name<class ar2_kernel_5910a6,
-                                             dpct_kernel_scalar<true>,
-                                             dpct_kernel_scalar<true>>>(
-                sycl::nd_range<3>(sycl::range(1, 1, blocks) *
-                                      sycl::range(1, 1, kThreads),
-                                  sycl::range(1, 1, kThreads)),
-                exp_props, [=](sycl::nd_item<3> item_ct1) {
-                    ar2_kernel<true, true>(x, n4, a.data, a.stride, a.pflags,
-                                           mi, slot, a.slots, seq, hp);
-                });
-        } else {
-            auto exp_props = sycl::ext::oneapi::experimental::properties{
-                sycl::ext::oneapi::experimental::use_root_sync};
-            dpct::has_capability_or_fail(s->get_device(), {sycl::aspect::fp16});
-
-            s->parallel_for<dpct_kernel_name<class ar2_kernel_ff5eb9,
-                                             dpct_kernel_scalar<false>,
-                                             dpct_kernel_scalar<true>>>(
-                sycl::nd_range<3>(sycl::range(1, 1, blocks) *
-                                      sycl::range(1, 1, kThreads),
-                                  sycl::range(1, 1, kThreads)),
-                exp_props, [=](sycl::nd_item<3> item_ct1) {
-                    ar2_kernel<false, true>(x, n4, a.data, a.stride, a.pflags,
-                                            mi, slot, a.slots, seq, hp);
-                });
-        }
+            raw_launch(ar2_kernel_wrapper<true, true>,
+                       blocks, kThreads, 0, s, x, n4, a.data, a.stride,
+                       a.pflags, mi, slot, a.slots, seq, hp);
+        else
+            raw_launch(ar2_kernel_wrapper<false, true>,
+                       blocks, kThreads, 0, s, x, n4, a.data, a.stride,
+                       a.pflags, mi, slot, a.slots, seq, hp);
         return true;
     }
     allreduce(x, n, a, mi, seq, cnt, s);
@@ -9457,42 +9615,23 @@ bool allreduce_post(float *x, int n, const ArGroup &a, int mi, unsigned seq,
 }
 void allreduce(float *x, int n, const ArGroup &a, int mi, unsigned seq,
                unsigned *cnt, dpct::queue_ptr s) {
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: the collective's sequence and its slot)
     const int slot = (int) (seq % (unsigned) a.slots);
     if (a.nm == 2 && a.ar2 > 0 && a.pflags != nullptr) {   // (DS4_AR2: the put and the sums in one pipelined launch)
         const int n4 = n / 4;
         const int blocks = std::max(1, std::min(kAr2Blocks, cdiv(n4, kThreads)));
         if (a.ar2 == 2)
-        {
-            auto exp_props = sycl::ext::oneapi::experimental::properties{
-                sycl::ext::oneapi::experimental::use_root_sync};
-            dpct::has_capability_or_fail(s->get_device(), {sycl::aspect::fp16});
-
-            s->/* DPCT1050: The template argument of the dpct_kernel_name could not be deduced. You need to update this code. */
-                parallel_for<dpct_kernel_name<
-                    class ar2_kernel_3b8882, dpct_kernel_scalar<true>>>(
-                    sycl::nd_range<3>(sycl::range(1, 1, blocks) *
-                                          sycl::range(1, 1, kThreads),
-                                      sycl::range(1, 1, kThreads)),
-                    exp_props, [=](sycl::nd_item<3> item_ct1) {
-                        ar2_kernel<true>(x, n4, a.data, a.stride, a.pflags, mi,
-                                         slot, a.slots, seq, HcPost());
-                    });
-        } else {
-            auto exp_props = sycl::ext::oneapi::experimental::properties{
-                sycl::ext::oneapi::experimental::use_root_sync};
-            dpct::has_capability_or_fail(s->get_device(), {sycl::aspect::fp16});
-
-            s->/* DPCT1050: The template argument of the dpct_kernel_name could not be deduced. You need to update this code. */
-                parallel_for<dpct_kernel_name<
-                    class ar2_kernel_b5f71c, dpct_kernel_scalar<false>>>(
-                    sycl::nd_range<3>(sycl::range(1, 1, blocks) *
-                                          sycl::range(1, 1, kThreads),
-                                      sycl::range(1, 1, kThreads)),
-                    exp_props, [=](sycl::nd_item<3> item_ct1) {
-                        ar2_kernel<false>(x, n4, a.data, a.stride, a.pflags, mi,
-                                          slot, a.slots, seq, HcPost());
-                    });
-        }
+            raw_launch(
+                ar2_kernel_wrapper<true>,
+                blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi,
+                slot, a.slots, seq,
+                HcPost()); // (the kernel's defaulted tail, spelled out: a
+                           // function pointer
+        else   //  carries no defaults, and the hook needs the count the kernel itself takes)
+            raw_launch(
+                ar2_kernel_wrapper<false>,
+                blocks, kThreads, 0, s, x, n4, a.data, a.stride, a.pflags, mi,
+                slot, a.slots, seq, HcPost());
         return;
     }
     if (a.nm > 2 && a.sums != nullptr && a.bflags != nullptr) {   // (the reduce-scatter: ar_rs_kernel)

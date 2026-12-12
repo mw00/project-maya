@@ -69,8 +69,14 @@ inline bool cuda_ok(dpct::err0 e, const char *what, std::string &err) {
 }
 inline bool wait_event(dpct::event_ptr ev, const char *what,
                        std::string &err) try {
-    dpct::err0 e;
-    while ((e = dpct::sycl_event_query(ev)) == 1) std::this_thread::yield();
+    // (a short spin for the wait's first microseconds, then a sleep backoff - the yield-only loop once burned a
+    // whole core per draft round while the NextN chain ran)
+    dpct::err0 e = 1;
+    for (int i = 0; e == 1; ++i) {
+        e = dpct::sycl_event_query(ev);
+        if (i < 8) std::this_thread::yield();
+        else std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
     return cuda_ok(e, what, err);
 }
 catch (sycl::exception const &exc) {
@@ -601,6 +607,12 @@ struct Glm5Model::FastState {
         cs = &dpct::get_in_order_queue(),
         copy = &dpct::get_in_order_queue(),
         ps = &dpct::get_in_order_queue(); // ps: the prefetch side stream
+    dpct::queue_ptr cs_bak =
+        &dpct::get_in_order_queue(); // MAYA_GLM_KDA_BAK_PARALLEL: the
+                                     // recurrent-state backup's side stream
+    dpct::event_ptr ev_bak_go = nullptr,
+                    ev_bak_done =
+                        nullptr; // its ordering against cs (spec_kda_copy)
     // The prompt's expert copies by the card's copy engine, beside the kernels (maya/sycl_copy_lane.hpp): asked for once,
     // by the prompt's thread, when MAYA_SYCL_COPY_LANE is set (opt-in: the lane drives a driver queue by name through
     // Level Zero and was measured on two Arc Pro B60s of one PC). Null when it is not asked for and where there is none
@@ -824,6 +836,7 @@ struct Glm5Model::FastState {
     // MAYA_GLM_RESIDENT_SKIP=0 launches them anyway (A/B); on by default on AMD only (glmfast::on_by_default_on_amd).
     bool all_resident = false;
     bool all_in_vram = false;   // every expert in VRAM as of the last boundary, whatever MAYA_GLM_RESIDENT_SKIP says
+    bool all_vram_or_helper = false;   // every expert in VRAM or owned by helper (moe_wait / moe_fetch are no-ops)
     // MAYA_GLM_SKIP_EMPTY=1: the same per layer for the batched rows (glm_rows.cu; the token path keeps the rule
     // above, its layers' launches are in its graphs' key) - layer_res[il]: every expert of layer il in VRAM as of the
     // last boundary, so its routes leave out the wait, the fetch and the CPU lane's wait.  Off: empty.
@@ -842,17 +855,22 @@ struct Glm5Model::FastState {
             }
         }
         bool all = true;
-        for (int il = l0; il < lt && all; ++il) {
+        bool all_vh = true;
+        for (int il = l0; il < lt && (all || all_vh); ++il) {
             if (!L[(size_t) il].moe) continue;
             const int* so = slot_of.data() + (size_t) il * n_expert;
             for (int e = 0; e < n_expert; ++e)
                 if (so[e] < 0) {
                     all = false;
-                    break;
+                    if (!helper.owns(il * n_expert + e)) {
+                        all_vh = false;
+                        break;
+                    }
                 }
         }
         all_in_vram = all;
         all_resident = on && all;
+        all_vram_or_helper = on && all_vh;
     }
     // Every expert a verify window's routes can pick in layers [l0, l1) is, as of the last boundary, in this device's
     // VRAM or the linked helper's own: a route then only looks its experts up - no spare or scratch slot, no fetch, no
@@ -1003,6 +1021,11 @@ struct Glm5Model::FastState {
     std::shared_ptr<glmfast::Workers> cpu_pool;
     GlmExpertHelper helper;   // opt-in, independent expert ownership on the secondary GPU
     uint8_t* helper_owned_d = nullptr;   // primary router excludes these experts from PCIe admission/prefetch
+    unsigned long long* helper_ptr_d = nullptr; // [n_keys] helper device pointers for direct peer mailbox
+#if defined(MAYA_USE_HIP)
+    uint32_t* peer_base_seq_d = nullptr; // lead GPU device base seq for peer_route_multi_kernel (graph-safe)
+    uint32_t peer_seq_h = 0;             // monotonic peer mailbox sequence counter (bypassing fast_service)
+#endif
     uint64_t helper_swaps = 0;
     uint64_t helper_kept = 0, helper_unkept = 0;   // a swap with no tier slot for the incoming expert: the outgoing one kept in a free slot of the tier / left to the pack
     std::atomic<bool> helper_failed{false};
@@ -1117,6 +1140,9 @@ struct Glm5Model::FastState {
         gf::CpuAnswer* ans_h[16] = {};      // host-mapped answer slots for tokens 1.. (token 0: cpu_ans_h)
         void* ans_d[16] = {};
         bool per_token = false;             // the batched MoE off for this pass (the redo after a scratch clash)
+        bool peer_active = false;           // direct GPU-to-GPU peer mailbox active for this window pass
+        bool peer_route_active = false;     // parallel T-token peer_route_multi_kernel active (bypasses fast_service)
+        int peer_idx = 0;                   // 0-based MoE layer index for peer_route_multi_kernel
         bool piped = false;                 // this window is a pipelined one (win_pipe_begin), not window()'s
         int pipe_t = -1;                    // window_pipe: the token whose layers are being enqueued (its KDA inputs
                                             // to kin row pipe_t); -1 otherwise
@@ -1223,6 +1249,8 @@ struct Glm5Model::FastState {
     bool kda_graph_on = false;       // this token's layers go through kda_graphs (fast_layers, MAYA_GLM_KDA_GRAPH)
     bool kda_graph_broken = false;   // a capture failed once: direct launches for this engine's life
     glmfast::LayerGraphs kda_graphs;
+    bool win_graph_broken = false;   // verify-window graph capture failed once: direct launches for this engine's life
+    glmfast::LayerGraphs win_graphs;
     std::vector<dpct::event_ptr> pev;
     std::vector<const char*> pname;
     size_t pn = 0;

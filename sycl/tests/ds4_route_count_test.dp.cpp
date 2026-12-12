@@ -19,9 +19,9 @@ using namespace maya::ds4;
 namespace {
 
 /*
-DPCT1009: SYCL reports errors using exceptions and does not use error codes.
-Please replace the "get_error_string_dummy(...)" with a real error-handling
-function.
+DPCT1009: SYCL reports errors using exceptions and does not use error
+codes. Please replace the "get_error_string_dummy(...)" with a real
+error-handling function.
 */
 #define CK(x)                                                                  \
     do {                                                                       \

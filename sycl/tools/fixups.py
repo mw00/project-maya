@@ -1441,7 +1441,7 @@ def launch_spans(s: str) -> list[tuple[int, int]]:
     return out
 
 
-CALL = r"(?<![\w.])([A-Za-z_]\w*)\s*\("
+CALL = r"(?<![\w.])([A-Za-z_]\w*)(?:\s*<[\w\s,::+-]*>)?\s*\("
 
 
 def which_code(s: str) -> tuple[set[str], set[str]]:
