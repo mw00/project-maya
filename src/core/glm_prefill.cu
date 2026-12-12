@@ -33,6 +33,7 @@
 #include "maya/kernels/exl3.hpp"
 #include "maya/kernels/glm_batch.hpp"
 #include "maya/kernels/glm_v100.hpp"
+#include "maya/kernels/glm_hip_rdna.hpp"
 #include "maya/kernels/iq_kernels.hpp"
 #include "maya/platform/env_switch.hpp"
 #if defined(MAYA_USE_HIP)
@@ -1669,6 +1670,11 @@ bool Glm5Model::prefill_setup(std::string& err) {
     // it is a launch that returns CUBLAS_STATUS_EXECUTION_FAILED with no CUDA error behind it (CUDA0 at 4.53 GB of a
     // 7.53 GB 5060, 110 MB free, failed on every GEMM of the chunk; the same card at 480 MB free ran them).  One
     // small GEMM of each kind now, while the pool is not allocated yet, and the pool's fill cannot take it away.
+#if defined(MAYA_USE_HIP)
+    if (!maya::kernels::glm_hip_rdna::hip_blas_ok()) {
+        std::fprintf(stderr, "glm prefill: CUDA%d using built-in RDNA WMMA GEMMs (no rocBLAS overlay needed)\n", dev_);
+    } else
+#endif
     {
         void *wa = nullptr, *wb = nullptr, *wc = nullptr, *wws = nullptr;
         if (cudaMalloc(&wa, 4096) == cudaSuccess && cudaMalloc(&wb, 4096) == cudaSuccess &&
@@ -2401,6 +2407,11 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
     // Y[t][N] (row stride ldy) = alpha * X[t][K] (F32, row stride ldx) . W[N][K]^T, W BF16 (widened in slices, TF32, or BF16 TC)
     const auto sgemm_bf16 = [&](const uint16_t* W, int N, int Kd, const float* X, int ldx, float* Y, int ldy, int Tn,
                                 float alpha) {
+#if defined(MAYA_USE_HIP)
+        if (maya::kernels::glm_hip_rdna::use_rdna_gemm(S->lt != nullptr) &&
+            maya::kernels::glm_hip_rdna::gemm_bf16_f32_tn(W, Kd, N, Kd, X, ldx, Tn, Y, ldy, alpha, 0.0f, s))
+            return;
+#endif
 #if !defined(MAYA_USE_HIP)
         if (prefill_bf16_tc_on() && Tn > 0 && (int64_t) Tn * Kd <= 2 * S->w32_elems && Tn <= N) {
             uint16_t* xbf = (uint16_t*) S->w32;
@@ -2451,6 +2462,11 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
 #if defined(MAYA_USE_HIP)
         if (S->lt && ldx == Kd) {
             S->lt->f16(X16, W16, Y, Tn, N, Kd, ldy, beta);
+            if (g_.arch == GlmArch::GlmDsa) glmd::f16_guard_after(X16, ldx, Y, ldy, N, Tn, beta, s);
+            return;
+        }
+        if (maya::kernels::glm_hip_rdna::use_rdna_gemm(S->lt != nullptr) &&
+            maya::kernels::glm_hip_rdna::gemm_f16_tn(W16, Kd, N, Kd, X16, ldx, Tn, Y, ldy, false, 1.0f, beta, s)) {
             if (g_.arch == GlmArch::GlmDsa) glmd::f16_guard_after(X16, ldx, Y, ldy, N, Tn, beta, s);
             return;
         }
@@ -2515,6 +2531,11 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
 #if defined(MAYA_USE_HIP)
             if (S->lt && ldx == Kd) {
                 S->lt->f16(X16, w16_buf, Y + r0, Tn, n, Kd, ldy, beta);
+                continue;
+            }
+            if (maya::kernels::glm_hip_rdna::use_rdna_gemm(S->lt != nullptr) &&
+                maya::kernels::glm_hip_rdna::gemm_f16_tn(w16_buf, Kd, n, Kd, X16, ldx, Tn, Y + r0, ldy, false, 1.0f,
+                                                         beta, s)) {
                 continue;
             }
 #endif
@@ -2876,7 +2897,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         return v != nullptr ? std::max(0, std::atoi(v)) : 1024;
     }();
     const auto link_pf_for = [&](int il) {
-        if (!link_pf_on || il < 0 || il >= g.n_layers || !F->helper.linked() || F->helper.pf_cap() < T ||
+        if (!link_pf_on || il < 0 || il >= g.n_layers || !F->helper.pf_ready() || F->helper.pf_cap() < T ||
             K > hlink::kPfMaxK || g.n_expert > hlink::kPfMaxExperts)
             return false;
         const auto& Ly = F->L[(size_t) il];
@@ -3110,7 +3131,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
     const int64_t p0_full = p0;
     const int T_full = T;
     const int TA = std::max(128, (T_full / 2 + 64) / 128 * 128), TB = T_full - TA;   // (A: whole 128-row tiles)
-    bool pipe = pipe_env != 0 && link_pf_on && F->helper.linked() && T_full >= pipe_min && TB > 0 &&
+    bool pipe = pipe_env != 0 && link_pf_on && F->helper.pf_ready() && T_full >= pipe_min && TB > 0 &&
                 TB <= F->helper.pf_slot_cap() && C == nullptr && !S->trace && l0_ == 0 &&
                 l1_ == g.n_layers && split_next_ == nullptr;
     const auto pipe_moe = [&](int il) { return link_pf_for(il) && disk_only(il).empty(); };
@@ -3429,6 +3450,11 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 if (f16) {
                     bf16_to_f16<<<1024, 256, 0, s>>>(Ly.k_b, S->w16, (int64_t) g.n_head * g.kv_lora * g.qk_nope);
                     pack_heads_f16<<<2048, 256, 0, s>>>(B.q, hp_q, tn, g.n_head, g.qk_nope);
+                    if (!(maya::kernels::glm_hip_rdna::use_rdna_gemm(S->lt != nullptr) &&
+                          maya::kernels::glm_hip_rdna::gemm_f16_tn(
+                              S->w16, g.qk_nope, g.kv_lora, g.qk_nope, hp_q, g.qk_nope, tn, B.q_abs,
+                              g.n_head * g.kv_lora, use_f16q, 1.0f, 0.0f, s, g.n_head,
+                              (long long) g.kv_lora * g.qk_nope, (long long) tn * g.qk_nope, g.kv_lora)))
                     blas_ck(hipblasGemmStridedBatchedEx(S->blas, HIPBLAS_OP_T, HIPBLAS_OP_N, g.kv_lora, tn, g.qk_nope, &one,
                                                         S->w16, HIP_R_16F, g.qk_nope, (long long) g.kv_lora * g.qk_nope,
                                                         hp_q, HIP_R_16F, g.qk_nope, (long long) tn * g.qk_nope, &zero,
@@ -3503,6 +3529,11 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 if (f16) {
                     bf16_to_f16<<<1024, 256, 0, s>>>(Ly.v_b, S->w16, (int64_t) g.n_head * g.v_head * g.kv_lora);
                     pack_heads_f16<<<2048, 256, 0, s>>>(B.ctx, hp_c, tn, g.n_head, g.kv_lora);
+                    if (!(maya::kernels::glm_hip_rdna::use_rdna_gemm(S->lt != nullptr) &&
+                          maya::kernels::glm_hip_rdna::gemm_f16_tn(
+                              S->w16, g.kv_lora, g.v_head, g.kv_lora, hp_c, g.kv_lora, tn, B.attn,
+                              g.n_head * g.v_head, false, 1.0f, 0.0f, s, g.n_head,
+                              (long long) g.v_head * g.kv_lora, (long long) tn * g.kv_lora, g.v_head)))
                     blas_ck(hipblasGemmStridedBatchedEx(S->blas, HIPBLAS_OP_T, HIPBLAS_OP_N, g.v_head, tn, g.kv_lora, &one,
                                                         S->w16, HIP_R_16F, g.kv_lora, (long long) g.v_head * g.kv_lora,
                                                         hp_c, HIP_R_16F, g.kv_lora, (long long) tn * g.kv_lora, &zero,
@@ -3928,7 +3959,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         if (link_pf) {
             std::vector<Staged> rest;
             for (const auto& x : staged)
-                (!x.dev && x.ram != nullptr && hlink::in_shared(x.ram, Ly.blob) ? hlp_set : rest).push_back(x);
+                (!x.dev && x.ram != nullptr && F->helper.in_tier(x.ram, Ly.blob) ? hlp_set : rest).push_back(x);
             staged.swap(rest);
         }
         if (glmfast::dt_on()) {   // the plan: which lane computes which expert

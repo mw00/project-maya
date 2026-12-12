@@ -2170,15 +2170,20 @@ bool Glm5Model::fast_setup(std::string& err) {
                                                                           : 0;
 #endif
         const auto pin_tier = [&](FastState::RamClass& R, int64_t n) -> void* {
+            unsigned int pflags = cudaHostAllocPortable;
+#if defined(MAYA_USE_HIP)
+            if (auto_helper_dev_ >= 0 || getenv("MAYA_GLM_EXPERT_HELPER") != nullptr)
+                pflags = cudaHostAllocPortable | cudaHostAllocMapped | hipHostMallocNonCoherent;
+#endif
             if (R.per_part <= 0) {
                 void* q = nullptr;
-                return pin_alloc(&q, (size_t) n * R.stride, cudaHostAllocPortable) == cudaSuccess ? q : nullptr;
+                return pin_alloc(&q, (size_t) n * R.stride, pflags) == cudaSuccess ? q : nullptr;
             }
             R.parts.clear();
             for (int64_t s = 0; s < n; s += R.per_part) {
                 void* q = nullptr;
                 const size_t bytes = (size_t) std::min<int64_t>(R.per_part, n - s) * R.stride;
-                if (pin_alloc(&q, bytes, cudaHostAllocPortable) != cudaSuccess) {
+                if (pin_alloc(&q, bytes, pflags) != cudaSuccess) {
                     for (size_t i = 0; i < R.parts.size(); ++i)
                         pin_free(R.parts[i], (size_t) std::min<int64_t>(R.per_part, n - (int64_t) i * R.per_part) * R.stride);
                     R.parts.clear();
@@ -2583,7 +2588,8 @@ bool Glm5Model::fast_setup_finish(std::string& err) {
     cudaSetDevice(dev_);
     if (!fast_cpu_lane_setup(err)) return false;   // keep the existing CPU pool/calibration for batched prefill
     if (n_parts_ == 1 && split_next_ == nullptr) (void) slot_bounce();   // AMD: at start-up (a split's: at its first switch)
-    if (const char* h = getenv("MAYA_GLM_EXPERT_HELPER"); h != nullptr && h[0] != '\0')
+    const char* h = getenv("MAYA_GLM_EXPERT_HELPER");
+    if ((h != nullptr && h[0] != '\0') || auto_helper_dev_ >= 0)
         if (!fast_helper_setup(err)) return false;
     F->svc = std::thread([this] { fast_service(); });
     const std::vector<int> svc_cpus = cpu_list_env("MAYA_GLM_SVC_CPUS" + std::to_string(dev_));
@@ -2596,8 +2602,10 @@ bool Glm5Model::fast_helper_setup(std::string& err) {
     FastState* F = fast_;
     // the helper's device is its own: not this part's, nor any part's of a layer split (each part opens its own
     // helper there - an integrated one aliases this part's RAM tier - over its own layers [l0_, lt_))
+    const char* henv = getenv("MAYA_GLM_EXPERT_HELPER");
     const int device = maya::core::hlink::wanted() ? maya::core::GlmExpertHelper::kLinkDevice
-                                                     : std::atoi(getenv("MAYA_GLM_EXPERT_HELPER"));
+                     : (henv != nullptr && henv[0] != '\0') ? std::atoi(henv)
+                                                            : auto_helper_dev_;
     const bool a_part = device == dev_ || std::find(split_devs_.begin(), split_devs_.end(), device) != split_devs_.end();
     // an EXL3 pack's experts only with MAYA_GLM_HELPER_EXL3=1 (opt-in, as DS4_HELPER_EXL3): the helper then owns the
     // mul1 (cb 2) layers' experts - those the CPU lane's kernel takes, whose answer the device adds (cpu_fmt below)
@@ -2624,7 +2632,7 @@ bool Glm5Model::fast_helper_setup(std::string& err) {
                              ? "legacy-f32 (v1.1.8's kernels, the weights decoded in FP32: the same bits)"
                              : "the kernels MAYA_GLM_EXL3_DECODE names");
     }
-    if (!F->helper.open(device, g_.n_embd, g_.n_ff_exp, regions, err, exl3_helper)) return false;
+    if (!F->helper.open(device, g_.n_embd, g_.n_ff_exp, regions, err, exl3_helper, dev_)) return false;
     // (an EXL3 layer's experts on the helper: mul1's, not the MTP layer's - the layers whose answer the device adds,
     // cpu_fmt.n_ff > 0 as the CPU lane sets it; the others stay with the trunk's PCIe fetch)
     const auto exl3_ok = [&](const FastState::Layer& ly) { return ly.exl3 && !ly.mtp && ly.xl.cb == 2; };
@@ -2713,15 +2721,16 @@ bool Glm5Model::fast_helper_setup(std::string& err) {
     }
     if (n_parts_ > 1)
         std::fprintf(stderr, "glm helper: CUDA%d owns %d complementary experts in %.2f GiB of %s for part %d's layers "
-                             "[%d, %d); CUDA%d keeps that part's trunk layers; prefill unchanged\n",
+                             "[%d, %d); CUDA%d keeps that part's trunk layers; prefill %s\n",
                      device, resident, (double) F->helper.used() / 1073741824.0,
                      F->helper.integrated() ? "mapped RAM (no extra weight copy)" : "VRAM (auto, 512 MiB headroom)",
-                     part_, l0_, lt_, dev_);
+                     part_, l0_, lt_, dev_, F->helper.pf_ready() ? "in-process exchange" : "unchanged");
     else
         std::fprintf(stderr, "glm helper: CUDA%d owns %d complementary experts in %.2f GiB of %s; "
-                             "CUDA%d keeps all trunk layers and MTP; prefill unchanged\n",
+                             "CUDA%d keeps all trunk layers and MTP; prefill %s\n",
                      device, resident, (double) F->helper.used() / 1073741824.0,
-                     F->helper.integrated() ? "mapped RAM (no extra weight copy)" : "VRAM (auto, 512 MiB headroom)", dev_);
+                     F->helper.integrated() ? "mapped RAM (no extra weight copy)" : "VRAM (auto, 512 MiB headroom)",
+                     dev_, F->helper.pf_ready() ? "in-process exchange" : "unchanged");
     return true;
 }
 

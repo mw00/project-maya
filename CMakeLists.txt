@@ -931,6 +931,9 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
                           src/kernels/ngram.cpp
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
+  if(MAYA_ENABLE_HIP)
+    target_sources(maya_kernels PRIVATE src/kernels/cuda/glm_hip_rdna.cu)
+  endif()
   # Dedicated Volta (sm_70) GLM kernel library: compiled ONLY for sm_70 when 70 is in the CUDA arch list (CUDA < 13);
   # all other builds (RTX sm_75+, CUDA 13+, HIP) link the plain C++ no-op stub so non-Volta SASS is untouched.
   set(_maya_has_sm70 OFF)

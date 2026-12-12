@@ -844,7 +844,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
             return v == nullptr || v[0] == '\0' ? -1 : std::atoi(v) != 0 ? 1 : 0;
         }();
         const auto lane_wait = [&] {
-            const bool rows = (wait_rows_env >= 0 ? wait_rows_env == 1 : F->helper.linked()) && T > 1 &&
+            const bool rows = (wait_rows_env >= 0 ? wait_rows_env == 1 : F->helper.pf_ready()) && T > 1 &&
                               T <= gf::kMaxMvNt && md.cpu_seq != nullptr;
             if (!rows) {
                 for (int t = t0; t < t0 + T; ++t) gf::moe_cpu_wait(tok_dev(t), E, W.ffn + (size_t) t * E, s);
