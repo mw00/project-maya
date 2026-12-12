@@ -160,6 +160,70 @@ __global__ void off_fetch_split_kernel(const uint8_t* const* blob, int K, const 
     for (int j = 0; j < n; ++j) hl->src[j] = fl->src[j], hl->dst[j] = fl->dst[j];
     hl->n = n;
 }
+
+// Intel SYCL fused plan + split: replaces off_fetch_plan + off_fetch_split in a single launch.
+__global__ void off_hfetch_plan_kernel(const uint8_t** blob, const int* __restrict__ top, int K, int key0,
+                                       const uint8_t* host, size_t hstride, OffStage st, OffCount* cnt,
+                                       uint32_t* heat, const uint8_t** held, const uint8_t** got, OffFetch* hl) {
+    const int lane = threadIdx.x;
+    uint32_t seq = 0;
+    if (lane == 0) seq = ++cnt->seq;
+    seq = __shfl_sync(0xffffffffu, seq, 0);
+    if (heat && lane < K) atomicAdd(heat + key0 + top[lane], 1u);
+    int n_copy = 0, n_tier = 0, n_stage = 0;
+    for (int i = 0; i < K; ++i) {
+        if (blob[i]) {
+            if (lane == 0) held[i] = blob[i], got[i] = nullptr, ++n_tier;
+            continue;
+        }
+        const int key = key0 + top[i];
+        int found = -1;
+        for (int b = 0; b < st.n; b += 32) {
+            const int s = b + lane;
+            const unsigned m = __ballot_sync(0xffffffffu, s < st.n && st.tag[s] == key);
+            if (m) {
+                found = b + __ffs(m) - 1;
+                break;
+            }
+        }
+        if (lane == 0) {
+            if (found >= 0) {
+                st.used[found] = seq;
+                const uint8_t* p = st.data + (size_t) found * st.sb;
+                blob[i] = p;
+                held[i] = p;
+                got[i] = nullptr;
+                ++n_stage;
+            } else {
+                int h = *st.hand, s = h;
+                for (int t = 0; t < st.n; ++t) {
+                    s = h;
+                    h = h + 1 == st.n ? 0 : h + 1;
+                    if (st.used[s] != seq) break;
+                }
+                *st.hand = h;
+                st.tag[s] = key;
+                st.used[s] = seq;
+                uint8_t* dst = st.data + (size_t) s * st.sb;
+                blob[i] = dst;
+                held[i] = nullptr;
+                got[i] = dst;
+                hl->src[n_copy] = off_src(host, hstride, top[i]);
+                hl->dst[n_copy] = dst;
+                ++n_copy;
+            }
+        }
+        __syncwarp();
+    }
+    if (lane == 0) {
+        hl->n = n_copy;
+        cnt->picks += (unsigned long long) K;
+        cnt->tier += (unsigned long long) n_tier;
+        cnt->stage += (unsigned long long) n_stage;
+        cnt->fetched += (unsigned long long) n_copy;
+        cnt->bytes += (unsigned long long) n_copy * hstride;
+    }
+}
 #endif
 
 // 4 x 16 bytes in flight a thread: the bus's latency (a microsecond or two) hidden by many reads at once
@@ -772,6 +836,11 @@ void off_fetch_copy(const OffFetch* fl, size_t bytes, int blocks, cudaStream_t s
 void off_fetch_split(const uint8_t* const* blob, int K, const OffFetch* fl, const uint8_t** held, const uint8_t** got,
                      OffFetch* hl, cudaStream_t s) {
     MAYA_LAUNCH(1, 32, s, off_fetch_split_kernel)(blob, K, fl, held, got, hl);
+}
+void off_hfetch_plan(const uint8_t** blob, const int* top, int K, int key0, const uint8_t* host, size_t hstride,
+                     OffStage st, OffCount* cnt, uint32_t* heat, const uint8_t** held, const uint8_t** got,
+                     OffFetch* hl, cudaStream_t s) {
+    MAYA_LAUNCH(1, 32, s, off_hfetch_plan_kernel)(blob, top, K, key0, host, hstride, st, cnt, heat, held, got, hl);
 }
 #endif
 

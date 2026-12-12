@@ -359,4 +359,11 @@ void add_q8p_to_f32(float* dst, const uint8_t* q8p, size_t n, cudaStream_t s);
 void hip_mail_stamp(uint64_t* dst, cudaStream_t s);
 #endif
 
+#ifdef MAYA_USE_SYCL
+/// Intel SYCL fused plan + split (replaces off_fetch_plan + off_fetch_split in one launch).
+void off_hfetch_plan(const uint8_t** blob, const int* top, int K, int key0, const uint8_t* host, size_t hstride,
+                     OffStage st, OffCount* cnt, uint32_t* heat, const uint8_t** held, const uint8_t** got,
+                     OffFetch* hl, cudaStream_t s);
+#endif
+
 }  // namespace ik2::k
