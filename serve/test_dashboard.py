@@ -1160,14 +1160,14 @@ console.log(JSON.stringify(out));""")
         js = (ROOT / "serve/web/models.js").read_text(encoding="utf-8")
         body = js[js.index("function lingFields"):js.index("\n}\n", js.index("function lingFields"))]
         flags = set(re.findall(r'flag=(?:"([^"]+)"|\$\{"([^"]+) ")', body))
-        self.assertEqual({a or b for a, b in flags}, {"--drafting", "--kv", "--prefill-chunk", "--cpu-threads"})
+        self.assertEqual({a or b for a, b in flags}, {"--drafting", "--reserve-gb", "--kv", "--prefill-chunk", "--cpu-threads"})
         self.assertIn("contextRow(", body)                                  # (--max-context)
         self.assertIn("gpus,", body)                                        # (the GPUs row: the layers split over them)
         for word in ("--parallel", "Answers at once", "Images", "--vision", "Tensor", "--tp", "Windows", "AMD", "Mac"):
             self.assertNotIn(word, body)
         # (the server's keys for it are the page's; the other models' fields as they were)
         from serve import models as M
-        sent = {"context", "draft", "gpus", "kv", "prefill_chunk", "cpu_threads"}
+        sent = {"context", "draft", "gpus", "reserve_gb", "kv", "prefill_chunk", "cpu_threads"}
         self.assertTrue(sent <= set(M.LING_KEYS))
         self.assertIn('if (m.family === "ik2") return ik2Fields(m, d, ch);\n  if (m.family === "ling") return lingFields(', js)
 
