@@ -483,7 +483,8 @@
    "covers": [
     "flag:--prefill-chunk",
     "flag:--chunk",
-    "setting:MAYA_GLM_PREFILL_CHUNK"
+    "setting:MAYA_GLM_PREFILL_CHUNK",
+    "key:hy4/attn_sub"
    ],
    "status": "done",
    "qwen4moe": [
