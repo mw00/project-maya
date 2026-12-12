@@ -45,6 +45,7 @@
 #include "ds4_q6k.cuh"
 #include "ds4_pool.hpp"
 #include "ds4_path_policy.hpp"
+#include "ds4_kv_grow_plan.hpp"
 #include "ds4_place.hpp"
 #include "ds4_prefill_stats.hpp"
 #include "ds4_prompt_mem.hpp"
@@ -1003,6 +1004,18 @@ struct Layer {
     std::vector<unsigned> rc_stamp;             // the tick that last used it
     std::vector<cudaEvent_t> rc_ev;             // [slot][member]: the fill's copies done
     unsigned long long* rc_pin = nullptr;       // pinned: [slot][member] the slot's address, then a 0
+    // DS4_KV_GROW (Impl::kg_setup): recent slots past the layer's own rc_n0, in the unused tails of the conversations'
+    // compressed-KV arrays - a strip a conversation.  A strip's slot i is recent slot r0 + i and VRAM slot n_slots +
+    // (r0 + i - rc_n0); member m's part of it lies at base[m] + i * step (the lowest numbers are the nearest to the
+    // conversation's rows and go back first); its last `live` slots are usable - the others lie under the rows the
+    // conversation holds or is about to - and its last `soft` take new fills
+    struct KgStrip {
+        int r0 = 0, cap = 0, live = 0, soft = 0, arr = -1, k = 0;
+        size_t step = 0;
+        std::vector<uint8_t*> base;   // [member]
+    };
+    int rc_n0 = 0;
+    std::vector<KgStrip> kg;
     // a speculative window's backups (trunk layers): the ring rows it replaced, and a compressor's state before it and
     // the window's raw rows (kv, then score) to replay the accepted ones
     uint8_t* ring_bak = nullptr;
@@ -2799,8 +2812,44 @@ struct Model::Impl {
     // VRAM slot s of layer l, member x's part of it: u bytes a slot in its own allocation, the tail's xstep apart
     static uint8_t* sat(const Layer& l, const Layer& x, int s, size_t u) {
         if (!l.maddr.empty()) return l.maddr[(size_t) s];   // (a mixed layer: slot s = expert s, in its class's arena)
+        if (s >= l.n_slots && !l.kg.empty()) {   // (DS4_KV_GROW: a slot in a conversation's KV tail)
+            int i = s - l.n_slots;
+            for (const Layer::KgStrip& k : l.kg) {
+                if (i < k.cap) return k.base[(size_t) x.mi] + (size_t) i * k.step;
+                i -= k.cap;
+            }
+        }
         return s < l.n_main ? x.vram_base + (size_t) s * u : x.xbase + (size_t) (s - l.n_main) * x.xstep;
     }
+    // a layer's recent slot i as a VRAM slot, and back (-1: not a recent slot) - DS4_KV_GROW's lie past n_slots
+    static int rc_slot(const Layer& l, int i) {
+        return l.kg.empty() || i < l.rc_n0 ? l.rc_base + i : l.n_slots + (i - l.rc_n0);
+    }
+    static int rc_index(const Layer& l, int sl) {
+        if (l.rc_n <= 0 || sl < 0) return -1;
+        const int n0 = l.kg.empty() ? l.rc_n : l.rc_n0;
+        if (sl >= l.rc_base && sl < l.rc_base + n0) return sl - l.rc_base;
+        if (!l.kg.empty() && sl >= l.n_slots && sl < l.n_slots + (l.rc_n - l.rc_n0)) return l.rc_n0 + (sl - l.n_slots);
+        return -1;
+    }
+    // (DS4_KV_GROW) whether recent slot i lies in a KV tail's part that is not usable now
+    static bool kg_dead(const Layer& l, int i) {
+        if (l.kg.empty() || i < l.rc_n0) return false;
+        for (const Layer::KgStrip& k : l.kg)
+            if (i >= k.r0 && i < k.r0 + k.cap) return i - k.r0 < k.cap - k.live;
+        return true;
+    }
+    // ... or is about to go back: no new fill
+    static bool kg_closing(const Layer& l, int i) {
+        if (l.kg.empty() || i < l.rc_n0) return false;
+        for (const Layer::KgStrip& k : l.kg)
+            if (i >= k.r0 && i < k.r0 + k.cap) return i - k.r0 < k.cap - k.soft;
+        return true;
+    }
+    // ... and the VRAM slots past n_slots a run of chunks may read: every strip's (the dead ones hold no expert)
+    static int kg_slots(const Layer& l) { return l.kg.empty() ? 0 : l.rc_n - l.rc_n0; }
+    // a run of chunks' VRAM slots: its own, then DS4_KV_GROW's (the first streamed expert's virtual slot)
+    static int pve(const Layer& l) { return l.pv_n + kg_slots(l); }
     // the members of a group of nm that take heads: the most the heads and the wo_a groups split among evenly (64
     // heads and 8 groups: 9 -> 8, 7 or 6 -> 4, 5 -> 4, 3 -> 2); the first members the rest, only their FFN share
     int head_members(int nm) const {
@@ -6749,7 +6798,7 @@ struct Model::Impl {
             // Preserve the original virtual slots, batches and accumulation order.
             const auto picked = [&](int i) {
                 if (!skip_unpicked || bt.il != S.routed_layer || bt.k != S.routed_chunk) return true;
-                const size_t v = (size_t) l0.pv_n + bt.j0 + i;   // (the streamed ones' virtual slots: from pv_n - slots lent
+                const size_t v = (size_t) pve(l0) + bt.j0 + i;   // (the streamed ones' virtual slots: from pv_n - slots lent
                                                                   //  to a prompt's buffers stream too, plan_streams)
                 return S.routed_bounds[v + 1] > S.routed_bounds[v];
             };
@@ -7087,11 +7136,11 @@ struct Model::Impl {
         std::vector<char> is((size_t) l.n_exp, 0);
         int j = 0;
         for (const auto& x : cand) {
-            vs[x.second] = l.pv_n + j++;
+            vs[x.second] = pve(l) + j++;
             is[(size_t) x.second] = 1;
         }
         for (int e : l.host_list)
-            if (!is[(size_t) e]) vs[e] = l.pv_n + j++;
+            if (!is[(size_t) e]) vs[e] = pve(l) + j++;
         for (const auto& x : cand) flow_push(c, l, mi, k, x.second, vs[x.second]);
         c.n_spec = (int) cand.size();
         c.it_spec += cand.size();
@@ -7107,7 +7156,7 @@ struct Model::Impl {
         }
         for (int e : l.host_list) {   // (index order: their virtual slots ascending)
             const int v = vs[e];
-            if (v >= l.pv_n + c.n_spec && b[(size_t) v + 1] > b[(size_t) v]) flow_push(c, l, mi, k, e, v);
+            if (v >= pve(l) + c.n_spec && b[(size_t) v + 1] > b[(size_t) v]) flow_push(c, l, mi, k, e, v);
         }
     }
     // the next (chunk, layer) of the device after (k, il) in the run's order that streams experts (false: none) - a
@@ -7372,14 +7421,14 @@ struct Model::Impl {
             kick(s);
             c.n_comp = i1;
             if (!flow_pump(c, err)) return false;
-            const int v_to = (int) ((int64_t) L0.pv_n * (int64_t) (c.n_comp - lb) / (int64_t) std::max<size_t>(1, n_lay));
+            const int v_to = (int) ((int64_t) pve(L0) * (int64_t) (c.n_comp - lb) / (int64_t) std::max<size_t>(1, n_lay));
             if (!(rh_vt ? rh_p_lead(d, c, L0, vx, b, *rh_vt, v_done, v_to, T, err)
                         : run_vram(d, c, L0, vx, vx, b.data(), v_done, v_to, T, err)))
                 return false;
             v_done = v_to;
         }
-        if (!(rh_vt ? rh_p_lead(d, c, L0, vx, b, *rh_vt, v_done, L0.pv_n, T, err)
-                    : run_vram(d, c, L0, vx, vx, b.data(), v_done, L0.pv_n, T, err)))
+        if (!(rh_vt ? rh_p_lead(d, c, L0, vx, b, *rh_vt, v_done, pve(L0), T, err)
+                    : run_vram(d, c, L0, vx, vx, b.data(), v_done, pve(L0), T, err)))
             return false;
         while (c.base < c.n_comp && c.items.size() > 4096) {   // (done with: read, copied and used)
             flow_unpin(c.items.front());
@@ -7393,9 +7442,17 @@ struct Model::Impl {
     // vram_base and xbase), through run_set with layer l's layout
     bool run_vram(Dev& d, Chunk& c, const Layer& L0, const Layer& l, const Layer& x, const int* b, int i0, int i1, int T,
                   std::string& err) {
-        const int m = std::min(i1, L0.n_main), t0 = std::max(i0, L0.n_main);
+        const int e1 = L0.kg.empty() ? i1 : std::min(i1, L0.n_slots);
+        const int m = std::min(e1, L0.n_main), t0 = std::max(i0, L0.n_main);
         if (i0 < m && !run_set(d, c, l, x.vram_base, 0, unit(x), c.bounds, b, i0, m, T, err)) return false;
-        return t0 >= i1 || run_set(d, c, l, x.xbase, L0.n_main, x.xstep, c.bounds, b, t0, i1, T, err);
+        if (t0 < e1 && !run_set(d, c, l, x.xbase, L0.n_main, x.xstep, c.bounds, b, t0, e1, T, err)) return false;
+        int v0 = L0.n_slots;   // (DS4_KV_GROW: each strip's usable slots, its last ones - a set of its own)
+        for (const Layer::KgStrip& k : L0.kg) {
+            const int a0 = std::max(i0, v0 + k.cap - k.live), a1 = std::min(i1, v0 + k.cap);
+            if (a0 < a1 && !run_set(d, c, l, k.base[(size_t) x.mi], v0, k.step, c.bounds, b, a0, a1, T, err)) return false;
+            v0 += k.cap;
+        }
+        return true;
     }
     // the experts [i0, i1) of a sorted set (blobs at wbase + i * stride; bounds b on the host, d_bounds on the device)
     // over the chunk's rows, in pieces of at most C rows, each added into acc in pick order
@@ -10799,6 +10856,8 @@ struct Model::Impl {
     void reset() {
         if (part_link()) part_mirror(part::kReset, part::Writer());
         pos = 0;
+        if (kg_on && !sqs.empty()) sqs[(size_t) sq_bound].pos = 0;   // (kg_pos: the parked copy is not this conversation's)
+        if (kg_on && sq_bound >= 0 && sq_bound < (int) kg_floor.size()) kg_floor[(size_t) sq_bound] = 0;
         toks.clear();
         ctoks.clear();
         slot_held = false;
@@ -10959,6 +11018,7 @@ struct Model::Impl {
             cudaStreamSynchronize(d.st);
         }
         pos = c.pos;
+        if (kg_on && sq_bound >= 0 && sq_bound < (int) kg_floor.size()) kg_floor[(size_t) sq_bound] = 0;
         toks.resize((size_t) pos);
         ctoks.resize((size_t) pos);
         slot_held = false;
@@ -11125,6 +11185,8 @@ struct Model::Impl {
             const bool& wrote;
             const bool& ok;
             ~FailClosed() {
+                if (!ok && p.kg_on && p.sq_bound >= 0 && p.sq_bound < (int) p.kg_floor.size())
+                    p.kg_floor[(size_t) p.sq_bound] = 0;
                 if (!ok && wrote) p.reset();
             }
         } guard{*this, wrote, ok};
@@ -11160,6 +11222,7 @@ struct Model::Impl {
             err = "the conversation's position is not this prompt's";
             return false;
         }
+        kg_fit(sq_bound, n_pos);   // (DS4_KV_GROW: the slots under the rows this load writes go back first)
         std::vector<int32_t> toks_in((size_t) n);
         std::memcpy(toks_in.data(), data + off, (size_t) n * 4);
         off += (size_t) n * 4;
@@ -13268,7 +13331,7 @@ struct Model::Impl {
                     if (injected) {
                         err = "DS4_FAULT_RC_FILL: injected recent-slot fill failure (nothing was copied)";
                         ok = false;
-                    } else if (!stream_expert(l, m, j.expert, sat(l, x, l.rc_base + j.slot, unit(x)), rc_cs[(size_t) di], err))
+                    } else if (!stream_expert(l, m, j.expert, sat(l, x, rc_slot(l, j.slot), unit(x)), rc_cs[(size_t) di], err))
                         ok = false;
                     cudaEventRecord(l.rc_ev[(size_t) j.slot * l.nm + m], rc_cs[(size_t) di]);
                 }
@@ -13277,9 +13340,9 @@ struct Model::Impl {
                 else {
                     if (injected)
                         std::fprintf(stderr, "ds4: FAULT recent-slot fill: layer %d expert %d slot %d fails at issue\n",
-                                     l.il, j.expert, l.rc_base + j.slot);
+                                     l.il, j.expert, rc_slot(l, j.slot));
                     std::fprintf(stderr, "ds4: recent-slot fill failed, slot left unmapped: layer %d expert %d slot %d: %s\n",
-                                 l.il, j.expert, l.rc_base + j.slot, err.c_str());
+                                 l.il, j.expert, rc_slot(l, j.slot), err.c_str());
                     rc_pending.fetch_sub(1);   // (nothing will store rc_done for it: rc_drain must not count it)
                 }
                 held.erase(held.begin() + (std::ptrdiff_t) i);
@@ -13343,6 +13406,554 @@ struct Model::Impl {
         rc_tick(false);
         tick_flush();
     }
+    // ---- DS4_KV_GROW (MAYA_DS4_KV_GROW=1, opt-in; an EXL3 pack with its CPU-lane experts in RAM, no lend): a
+    // conversation's compressed-KV arrays are allocated for its whole context on every card of their group, and a
+    // conversation mostly fills a small part of them.  The rest holds more recent slots (Hy4's HY4_KV_GROW, here for
+    // groups and several conversations): each trunk layer takes, a conversation, a strip of slots in the tail of one
+    // of that conversation's arrays - the array cut from its end down in cells of U bytes (the group's largest slot
+    // part), a layer's slots every n-th cell (n: the layers sharing the array), so a strip is evenly spaced (the
+    // prompt path's sets take a base and a step) and the cells nearest the rows are spread over the layers.  Nothing
+    // of the KV changes.  Before rows are written near a slot it goes back: its expert out by its table entry (its
+    // RAM parts never left, as any recent slot's), on the devices' streams before the write - at every tick for the
+    // conversations' positions + kKgMargin tokens, and before a run of chunks or a slot load for the position they end
+    // at (kg_fit).  A fill still copying into a slot that goes back is waited for first (kg_pre).  A conversation
+    // that became shorter gives its room again a row of slots at a time.  DS4_CHECK_KV_GROW: every expert going back
+    // against the model file byte for byte (nothing wrote over it while it was mapped), and a line a change.
+    struct KgArr {
+        int q = 0, j = 0, grp = 0, ratio = 1, n = 0, cells = 0, live = 0, soft = 0;
+        size_t top = 0, U = 0;
+    };
+    std::vector<KgArr> kg_arr;
+    std::vector<int64_t> kg_floor;   // [conversation]: rows up to this position are about to be written (kg_fit)
+    bool kg_on = false, kg_tried = false;
+    const bool kg_check = std::getenv("DS4_CHECK_KV_GROW") != nullptr;
+    int64_t kg_backs = 0, kg_gave = 0, kg_waits = 0, kg_late = 0, kg_checked = 0, kg_bad = 0;
+    int64_t kg_idle_filled = 0;
+    int kg_idle_burst = 0;
+    double kg_idle_t0 = 0.0;
+    size_t kg_idle_rr = 0;
+    static int kg_idle_cap() {
+        static const int cap = [] {
+            const char* v = ds4_env("DS4_KV_GROW");
+            if (v == nullptr || !*v) return 0;
+            const int n = std::atoi(v);
+            if (n <= 0) return 0;
+            return n == 1 ? 16 : std::min(n, 128);
+        }();
+        return cap;
+    }
+    static constexpr int64_t kKgMargin = 8192, kKgClose = 24576;
+    uint8_t* kg_ptr(int q, size_t j, int di) const {
+        return sqs.empty() ? srcs[j].ckv[(size_t) di] : sqs[(size_t) q].ckv[j][(size_t) di];
+    }
+    size_t kg_rows(int /*q*/, size_t j) const {   // (alloc_seqs' sizes)
+        return (size_t) srcs[j].cap;
+    }
+    int64_t kg_pos(int q) const {   // (a multi step parks every conversation: its rows count in sqs)
+        if (sqs.empty()) return pos;
+        return q == sq_bound ? std::max(pos, sqs[(size_t) q].pos) : sqs[(size_t) q].pos;
+    }
+    // the cells of an array that stay clear of a conversation of `tokens` tokens
+    int kg_cells(const KgArr& a, int64_t tokens) const {
+        return ::ds4::kv_grow::clear_cells(a.top, a.U, a.cells, a.ratio, ckv_rb(), tokens);
+    }
+    static int kg_strip_n(const KgArr& a, const Layer::KgStrip& s, int cells) {
+        return ::ds4::kv_grow::strip_live(s.cap, s.k, a.n, cells);
+    }
+    // each array's usable and fill-taking cells now (hard, soft); floors as kg_fit left them
+    void kg_plan(std::vector<int>& hard, std::vector<int>& soft) const {
+        hard.resize(kg_arr.size());
+        soft.resize(kg_arr.size());
+        for (size_t i = 0; i < kg_arr.size(); ++i) {
+            const KgArr& a = kg_arr[i];
+            const int64_t need = std::max(kg_pos(a.q), kg_floor[(size_t) a.q]);
+            const int h = kg_cells(a, need + kKgMargin);
+            hard[i] = ::ds4::kv_grow::hysteresis_hard(h, a.live, a.n, a.cells);
+            soft[i] = std::min(hard[i], kg_cells(a, need + kKgClose));
+        }
+    }
+    void kg_setup() {
+        if (kg_tried) return;
+        kg_tried = true;
+        const char* v = ds4_env("DS4_KV_GROW");
+        if (v == nullptr || std::atoi(v) == 0) return;
+        const char* why = nullptr;
+        if (recent_n <= 0 || !o.expert_cache) why = "no recent slots (the expert cache off, or DS4_RECENT=0)";
+        else if (pk.gguf || file_experts) why = "only for an EXL3 pack whose CPU-lane experts are in RAM";
+        else if (exl3_lend_on() || tp_borrow_on() || lent) why = "not with DS4_EXL3_LEND / DS4_TP_BORROW";
+        else if (part_link()) why = "not with part servers";
+        if (why != nullptr) {
+            std::fprintf(stderr, "ds4: DS4_KV_GROW: off - %s\n", why);
+            return;
+        }
+        const int nq = sqs.empty() ? 1 : (int) sqs.size();
+        kg_floor.assign((size_t) nq, 0);
+        int total = 0;
+        double bytes = 0;
+        for (size_t gi = 0; gi < groups.size(); ++gi) {
+            const std::vector<int>& mem = groups[gi].mem;
+            std::vector<Layer*> ls;
+            for (Layer& l : L) {
+                if (l.mtp || l.grp != (int) gi || l.rc_n <= 0 || l.nm != (int) mem.size() || !l.maddr.empty() ||
+                    l.n_main != l.n_slots || l.pv_n != l.n_slots || l.rc_pin == nullptr)
+                    continue;
+                bool same = true;
+                for (int m = 0; m < l.nm; ++m)
+                    same = same && member(l, m).dev == mem[(size_t) m] && member(l, m).vram_tab != nullptr &&
+                           member(l, m).mi == m;
+                if (same) ls.push_back(&l);
+            }
+            if (ls.empty()) continue;
+            size_t U = 0;
+            for (Layer* l : ls)
+                for (int m = 0; m < l->nm; ++m) U = std::max(U, unit(member(*l, m)));
+            U = (U + 255) & ~(size_t) 255;
+            for (int q = 0; q < nq; ++q) {
+                std::vector<size_t> aj, atop;
+                for (size_t j = 0; j < srcs.size(); ++j) {
+                    bool all = true;
+                    for (int di : mem) all = all && kg_ptr(q, j, di) != nullptr;
+                    const size_t top = (kg_rows(q, j) * ckv_rb()) & ~(size_t) 255;
+                    if (all && top >= U) aj.push_back(j), atop.push_back(top);
+                }
+                if (aj.empty()) continue;
+                // each layer one array of this conversation: the one that gives it the most slots
+                std::vector<std::vector<Layer*>> la(aj.size());
+                for (Layer* l : ls) {
+                    size_t best = 0;
+                    for (size_t a = 1; a < aj.size(); ++a)
+                        if ((atop[a] / U) * (la[best].size() + 1) > (atop[best] / U) * (la[a].size() + 1)) best = a;
+                    la[best].push_back(l);
+                }
+                for (size_t a = 0; a < aj.size(); ++a) {
+                    if (la[a].empty()) continue;
+                    KgArr ka;
+                    ka.q = q, ka.j = (int) aj[a], ka.grp = (int) gi, ka.ratio = std::max(1, srcs[aj[a]].ratio);
+                    ka.n = (int) la[a].size(), ka.top = atop[a], ka.U = U, ka.cells = (int) (atop[a] / U);
+                    for (int k = 0; k < ka.n; ++k) {
+                        Layer& l = *la[a][(size_t) k];
+                        Layer::KgStrip s;
+                        const int max_add = std::max(0, 2048 - 1 - l.n_exp - pve(l));   // (c.bounds / bounds_pin hold 2048 ints)
+                        s.cap = std::min(max_add, ka.cells > k ? (ka.cells - k - 1) / ka.n + 1 : 0);
+                        if (s.cap <= 0) continue;
+                        if (l.kg.empty()) l.rc_n0 = l.rc_n;
+                        s.r0 = l.rc_n, s.arr = (int) kg_arr.size(), s.k = k, s.step = (size_t) ka.n * U;
+                        // (slot i of the strip: cell (cap - 1 - i) n + k from the array's end)
+                        for (int m = 0; m < l.nm; ++m)
+                            s.base.push_back(kg_ptr(q, aj[a], mem[(size_t) m]) + ka.top -
+                                             ((size_t) (s.cap - 1) * ka.n + (size_t) k + 1) * U);
+                        l.rc_n += s.cap;
+                        total += s.cap;
+                        bytes += (double) s.cap * (double) l.blob;
+                        l.kg.push_back(std::move(s));
+                    }
+                    kg_arr.push_back(ka);
+                }
+            }
+        }
+        std::string err;
+        for (Layer& l : L) {
+            if (l.kg.empty()) continue;
+            const size_t n = (size_t) l.rc_n, nm = (size_t) l.nm;
+            l.rc_exp.resize(n, -1), l.rc_fill.resize(n, -1), l.rc_land.resize(n, -1);
+            l.rc_lseq.resize(n, 0u), l.rc_lq.resize(n, 0), l.rc_gen.resize(n, 0u), l.rc_stamp.resize(n, 0u);
+            unsigned long long* pin = nullptr;
+            if (!halloc(pin, n * nm + 1, err)) {
+                std::fprintf(stderr, "ds4: DS4_KV_GROW: %s - the engine's state is unknown\n", err.c_str());
+                std::abort();
+            }
+            std::memcpy(pin, l.rc_pin, (size_t) l.rc_n0 * nm * 8);
+            l.rc_ev.resize(n * nm, nullptr);
+            int kg_orig_dev = 0;
+            const bool kg_has_dev = cudaGetDevice(&kg_orig_dev) == cudaSuccess;
+            for (int i = l.rc_n0; i < l.rc_n; ++i)
+                for (int m = 0; m < l.nm; ++m) {
+                    Layer& x = member(l, m);
+                    pin[(size_t) i * nm + (size_t) m] = (unsigned long long) sat(l, x, rc_slot(l, i), unit(x));
+                    cudaSetDevice(devs[(size_t) x.dev].id);
+                    cudaEventCreateWithFlags(&l.rc_ev[(size_t) i * nm + (size_t) m], cudaEventDisableTiming);
+                }
+            if (kg_has_dev) cudaSetDevice(kg_orig_dev);
+            pin[n * nm] = 0ull;
+            l.rc_pin = pin;   // (the old one stays allocated: a few KB, once)
+        }
+        kg_on = total > 0;
+        if (kg_on)
+            std::fprintf(stderr, "ds4: DS4_KV_GROW: up to %d more recent slots (%.2f GB of experts) in the unused tails of "
+                         "%zu compressed-KV arrays of %d conversation%s - each goes back before its conversation's rows reach "
+                         "it (%lld tokens ahead)%s\n", total, bytes / 1e9, kg_arr.size(), nq, nq > 1 ? "s" : "",
+                         (long long) kKgMargin, kg_check ? "; DS4_CHECK_KV_GROW: every one checked on its way back" : "");
+        else
+            std::fprintf(stderr, "ds4: DS4_KV_GROW: off - no layer with recent slots beside a compressed-KV array\n");
+    }
+    // (DS4_CHECK_KV_GROW) recent slot ri's expert e, as VRAM holds it, against the model file
+    bool kg_verify(Layer& l, int ri, int e) {
+        std::vector<uint8_t> reg(l.region_bytes[(size_t) e]), want(l.blob), dev(l.blob);
+        pk.read_at(l.region_file[(size_t) e], l.region_off[(size_t) e], reg.size(), reg.data());
+        repack(l, e, reg.data(), want.data());
+        const int nm = l.nm;
+        if (nm == 1) {
+            cudaSetDevice(devs[(size_t) l.dev].id);
+            cudaMemcpy(dev.data(), (const void*) l.rc_pin[(size_t) ri], l.blob, cudaMemcpyDeviceToHost);
+        } else
+            for (int m = 0; m < nm; ++m) {
+                std::vector<uint8_t> h(member(l, m).hblob);
+                cudaSetDevice(devs[(size_t) member(l, m).dev].id);
+                cudaMemcpy(h.data(), (const void*) l.rc_pin[(size_t) ri * nm + m], member(l, m).hblob, cudaMemcpyDeviceToHost);
+                half_to_blob(l, h.data(), m, dev.data());
+            }
+        bool ok = true;
+        for (int r = 0; r < 3; ++r)
+            ok = ok && std::memcmp(dev.data() + l.lay.trellis[r], want.data() + l.lay.trellis[r], l.piece_bytes[r][0]) == 0 &&
+                 std::memcmp(dev.data() + l.lay.suh[r], want.data() + l.lay.suh[r], l.piece_bytes[r][1]) == 0 &&
+                 std::memcmp(dev.data() + l.lay.svh[r], want.data() + l.lay.svh[r], l.piece_bytes[r][2]) == 0;
+        return ok;
+    }
+    // before a tick: a slot about to go back whose fill is still copying - the fills issued now and waited for (the
+    // tick then drops it: kg_dead); the rows are written only after the tick
+    void kg_pre() {
+        if (!kg_on) return;
+        std::vector<int> hard, soft;
+        kg_plan(hard, soft);
+        bool busy = false;
+        for (Layer& l : L)
+            for (const Layer::KgStrip& s : l.kg) {
+                const int nl = kg_strip_n(kg_arr[(size_t) s.arr], s, hard[(size_t) s.arr]);
+                for (int i = s.cap - s.live; i < s.cap - nl && !busy; ++i) busy = l.rc_fill[(size_t) (s.r0 + i)] >= 0;
+            }
+        if (!busy) return;
+        ++kg_waits;
+        const double t0 = now_ms();
+        copy_flush.store(true, std::memory_order_release);
+        rc_cv.notify_one();
+        while (rc_pending.load() > 0 && now_ms() - t0 < 30000.0) std::this_thread::sleep_for(std::chrono::microseconds(100));
+        copy_flush.store(false, std::memory_order_release);
+        if (rc_pending.load() > 0) {
+            std::fprintf(stderr, "ds4: DS4_KV_GROW: a fill into a slot that goes back to its conversation did not end in "
+                         "%.0f s - the conversation's rows there are unknown\n", (now_ms() - t0) / 1e3);
+            ++kg_late;
+            lend_broken = true;   // fail closed rather than letting KV writes race a stalled DMA fill
+        }
+    }
+    // in a tick (rc_tick, its table entries into tick_upd): the slots that go back, and the ones usable again
+    void kg_apply() {
+        if (!kg_on) return;
+        std::vector<int> hard, soft;
+        kg_plan(hard, soft);
+        for (size_t i = 0; i < kg_arr.size(); ++i) {
+            KgArr& a = kg_arr[i];
+            // (the rows the conversation holds now must lie under every usable cell: the margin's whole point)
+            const size_t used = (size_t) (kg_pos(a.q) / a.ratio + 1) * ckv_rb();
+            if (a.live > 0 && used > a.top - (size_t) a.live * a.U) {
+                ++kg_late;
+                lend_broken = true;   // fail closed: KV rows overwrote still-lent slots
+                std::fprintf(stderr, "ds4: DS4_KV_GROW: LATE - conversation %d at %lld tokens wrote source %d's rows over %d "
+                             "cells still lent (their experts' bytes are gone: answers since then are unknown)\n", a.q,
+                             (long long) kg_pos(a.q), a.j, a.live - kg_cells(a, kg_pos(a.q)));
+            }
+            if (kg_pos(a.q) >= kg_floor[(size_t) a.q]) kg_floor[(size_t) a.q] = 0;
+            if (kg_check && (hard[i] != a.live))
+                std::fprintf(stderr, "ds4 kv grow: conversation %d (%lld tokens) source %d group %d: %d -> %d of %d cells\n",
+                             a.q, (long long) kg_pos(a.q), a.j, a.grp, a.live, hard[i], a.cells);
+            a.live = hard[i];
+            a.soft = soft[i];
+        }
+        for (Layer& l : L)
+            for (Layer::KgStrip& s : l.kg) {
+                const KgArr& a = kg_arr[(size_t) s.arr];
+                const int nl = kg_strip_n(a, s, a.live);
+                for (int i = s.cap - s.live; i < s.cap - nl; ++i) {   // (out: the nearest to the rows first)
+                    const int ri = s.r0 + i, e = l.rc_exp[(size_t) ri];
+                    l.rc_land[(size_t) ri] = -1;
+                    if (e < 0) continue;
+                    if (kg_check) {
+                        const bool ok = kg_verify(l, ri, e);
+                        ++kg_checked;
+                        kg_bad += ok ? 0 : 1;
+                        if (!ok)
+                            std::fprintf(stderr, "ds4 kv grow: layer %d expert %d in slot %d going back: MISMATCH with the "
+                                         "model file\n", l.il, e, rc_slot(l, ri));
+                    }
+                    if (l.slot[(size_t) e] == rc_slot(l, ri)) {
+                        l.slot[(size_t) e] = -1;
+                        for (int m = 0; m < l.nm; ++m) {
+                            Layer& x = member(l, m);
+                            tick_upd[(size_t) x.dev].push_back((unsigned long long) (x.vram_tab + e));
+                            tick_upd[(size_t) x.dev].push_back(0ull);
+                            if (rh_follows(x, e)) {
+                                tick_upd[(size_t) x.dev].push_back((unsigned long long) (x.rh_tab + e));
+                                tick_upd[(size_t) x.dev].push_back(0ull);
+                            }
+                        }
+                    }
+                    l.rc_exp[(size_t) ri] = -1;
+                    ++kg_backs;
+                }
+                if (nl > s.live) kg_gave += nl - s.live;
+                s.live = nl;
+                s.soft = std::min(nl, kg_strip_n(a, s, a.soft));
+            }
+    }
+    // Apply tick_upd[(addr, val)...] synchronously via cudaMemcpy on the legacy stream (0), without touching
+    // tab_bufs() or creating rc_cs.  When sync_st is true, synchronize each touched device's compute stream first so
+    // no earlier kernel can still read the table entries being updated.
+    void kg_sync_upd(bool sync_st) {
+        int orig_dev = 0;
+        const bool has_dev = cudaGetDevice(&orig_dev) == cudaSuccess;
+        for (size_t di = 0; di < tick_upd.size(); ++di) {
+            const std::vector<unsigned long long>& u = tick_upd[di];
+            if (u.empty()) continue;
+            cudaSetDevice(devs[di].id);
+            if (sync_st) cudaStreamSynchronize(devs[di].st);
+            for (size_t k = 0; k + 1 < u.size(); k += 2) {
+                const unsigned long long val = u[k + 1];
+                const cudaError_t ce = cudaMemcpy((void*) u[k], &val, sizeof(val), cudaMemcpyHostToDevice);
+                if (ce != cudaSuccess) {
+                    std::fprintf(stderr, "ds4: DS4_KV_GROW: table update failed on device %d: %s\n",
+                                 devs[di].id, cudaGetErrorString(ce));
+                    std::abort();
+                }
+            }
+        }
+        if (has_dev) cudaSetDevice(orig_dev);
+    }
+    // before rows up to position p_end of conversation q are written outside the windows (a run of chunks, a slot
+    // load): the slots under them back now
+    void kg_fit(int q, int64_t p_end) {
+        if (!kg_on || q < 0 || q >= (int) kg_floor.size()) return;
+        kg_floor[(size_t) q] = std::max(kg_floor[(size_t) q], p_end);
+        std::vector<int> hard, soft;
+        kg_plan(hard, soft);
+        bool any = false;
+        for (size_t i = 0; i < kg_arr.size(); ++i) any = any || hard[i] < kg_arr[i].live;
+        if (!any) return;   // (nothing under them: the next tick sees the floor)
+        if (rc_cs.empty()) {
+            // (kg_idle_step ran before the first decode tick: no rc_cs / rc_loop yet, so give slots back on the
+            //  legacy stream without creating non-blocking copy streams ahead of the first decode (#609))
+            tick_begin();
+            kg_apply();
+            kg_sync_upd(win_now.load(std::memory_order_acquire) > 0 || st.tokens > 0 || pos > 0);
+            return;
+        }
+        kg_pre();
+        tick_begin();
+        rc_tick(false);
+        tick_flush();
+    }
+    void kg_idle_pause() {
+        kg_idle_burst = 0;
+        kg_idle_t0 = 0.0;
+    }
+    // MAYA_DS4_KV_GROW (opt-in, off by default): between requests (and right after READY), fill empty usable
+    // KV-grow slots with the hottest non-resident RAM experts (by live heat, seeded from expert-profile.bin at load),
+    // farthest from the KV rows first so the hottest experts survive longest as conversations grow.  Copies run in
+    // bounded synchronous batches (cap experts per step, default 16) on the legacy stream (0), never creating
+    // non-blocking copy streams ahead of the first decode (#609), yielding immediately whenever a request arrives.
+    bool kg_idle_step() {
+        const int cap = kg_idle_cap();
+        if (cap <= 0 || recent_n <= 0 || lent || lend_held.load(std::memory_order_relaxed) || broken()) {
+            kg_idle_pause();
+            return false;
+        }
+        if (!kg_tried) kg_setup();
+        if (!kg_on) {
+            kg_idle_pause();
+            return false;
+        }
+        const bool need_st_sync = win_now.load(std::memory_order_acquire) > 0 || st.tokens > 0 || pos > 0;
+        if (!rc_cs.empty()) kg_pre();
+        tick_begin();
+        kg_apply();
+        kg_sync_upd(need_st_sync);
+        struct LayerCand {
+            size_t li = 0;
+            std::vector<int> slots;   // empty usable KV-grow slots, farthest from KV rows first
+            std::vector<int> exps;    // eligible non-resident RAM experts, hottest first
+            size_t next = 0;
+        };
+        std::vector<LayerCand> cands;
+        cands.reserve(L.size());
+        for (size_t li = 0; li < L.size(); ++li) {
+            Layer& l = L[li];
+            if (l.mtp || l.rc_n <= 0 || l.rc_pin == nullptr || !l.maddr.empty()) continue;
+            std::vector<std::pair<int, int>> sl;   // (priority, ri): built-in recent (-1) first, then kg (dist_from_end)
+            const int n0 = l.kg.empty() ? l.rc_n : l.rc_n0;
+            for (int ri = 0; ri < n0; ++ri) {
+                if (l.rc_exp[(size_t) ri] < 0 && l.rc_fill[(size_t) ri] < 0 && l.rc_land[(size_t) ri] < 0)
+                    sl.emplace_back(-1, ri);
+            }
+            if (!l.kg.empty() && l.rc_n > l.rc_n0) {
+                for (const Layer::KgStrip& s : l.kg) {
+                    for (int i = s.cap - 1; i >= s.cap - s.soft; --i) {
+                        const int ri = s.r0 + i;
+                        if (l.rc_exp[(size_t) ri] < 0 && l.rc_fill[(size_t) ri] < 0 && l.rc_land[(size_t) ri] < 0 &&
+                            !kg_closing(l, ri))
+                            sl.emplace_back(s.cap - 1 - i, ri);
+                    }
+                }
+            }
+            if (sl.empty()) continue;
+            std::stable_sort(sl.begin(), sl.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            std::vector<uint8_t> filling((size_t) l.n_exp, 0);
+            for (int i = 0; i < l.rc_n; ++i) {
+                const int fe = l.rc_fill[(size_t) i];
+                if (fe >= 0 && fe < l.n_exp) filling[(size_t) fe] = 1;
+            }
+            std::vector<int> exps;
+            for (int e = 0; e < l.n_exp; ++e) {
+                if (l.slot[(size_t) e] >= 0 || e == l.sw_in || filling[(size_t) e] || helper_owned(l, e)) continue;
+                if ((size_t) e >= l.hh.size() || l.hh[(size_t) e].empty() || l.hh[(size_t) e][0] == nullptr) continue;
+                exps.push_back(e);
+            }
+            if (exps.empty()) continue;
+            const size_t pbase = (size_t) l.il * (size_t) g.n_exp;
+            const bool has_prof = pbase + (size_t) l.n_exp <= prof_load.size();
+            std::stable_sort(exps.begin(), exps.end(), [&](int a, int b) {
+                const float ha = (size_t) a < l.heat.size() ? l.heat[(size_t) a] : 0.0f;
+                const float hb = (size_t) b < l.heat.size() ? l.heat[(size_t) b] : 0.0f;
+                if (ha != hb) return ha > hb;
+                if (has_prof) {
+                    const uint32_t pa = prof_load[pbase + (size_t) a], pb = prof_load[pbase + (size_t) b];
+                    if (pa != pb) return pa > pb;
+                }
+                return a < b;
+            });
+            LayerCand lc;
+            lc.li = li;
+            const size_t take = std::min(sl.size(), exps.size());
+            lc.slots.reserve(take);
+            for (size_t k = 0; k < take; ++k) lc.slots.push_back(sl[k].second);
+            exps.resize(take);
+            lc.exps = std::move(exps);
+            cands.push_back(std::move(lc));
+        }
+        struct Pick {
+            size_t li;
+            int v;
+            int e;
+            bool ok = true;
+        };
+        std::vector<Pick> batch;
+        batch.reserve((size_t) cap);
+        if (!cands.empty()) {
+            size_t start = kg_idle_rr % cands.size();
+            bool progressed = true;
+            while ((int) batch.size() < cap && progressed) {
+                progressed = false;
+                for (size_t step = 0; step < cands.size() && (int) batch.size() < cap; ++step) {
+                    const size_t ci = (start + step) % cands.size();
+                    LayerCand& lc = cands[ci];
+                    if (lc.next >= lc.slots.size()) continue;
+                    if (kg_idle_burst == 0 && batch.empty()) kg_idle_t0 = now_ms();
+                    batch.push_back({lc.li, lc.slots[lc.next], lc.exps[lc.next], true});
+                    ++lc.next;
+                    kg_idle_rr = ci + 1;
+                    progressed = true;
+                }
+                start = kg_idle_rr % cands.size();
+            }
+        }
+        bool had_err = false;
+        if (!batch.empty()) {
+            int orig_dev = 0;
+            const bool has_dev = cudaGetDevice(&orig_dev) == cudaSuccess;
+            std::vector<uint8_t> touched(devs.size(), 0);
+            std::string err;
+            for (Pick& p : batch) {
+                Layer& l = L[p.li];
+                for (int m = 0; m < l.nm && p.ok; ++m) {
+                    const Layer& x = member(l, m);
+                    const int di = x.dev;
+                    if (cudaSetDevice(devs[(size_t) di].id) != cudaSuccess) {
+                        p.ok = false;
+                        err = "cudaSetDevice failed";
+                        break;
+                    }
+                    touched[(size_t) di] = 1;
+                    if (!stream_expert(l, m, p.e, sat(l, x, rc_slot(l, p.v), unit(x)), 0, err)) p.ok = false;
+                }
+                if (!p.ok) {
+                    had_err = true;
+                    std::fprintf(stderr, "ds4: DS4_KV_GROW: idle copy failed, slot left unmapped: layer %d expert %d slot %d: %s\n",
+                                 l.il, p.e, rc_slot(l, p.v), err.c_str());
+                    (void) cudaGetLastError();
+                }
+            }
+            for (size_t di = 0; di < devs.size(); ++di) {
+                if (!touched[di]) continue;
+                cudaSetDevice(devs[di].id);
+                const cudaError_t se = cudaStreamSynchronize(0);
+                if (se != cudaSuccess) {
+                    had_err = true;
+                    std::fprintf(stderr, "ds4: DS4_KV_GROW: idle stream 0 sync failed on device %d: %s\n",
+                                 devs[di].id, cudaGetErrorString(se));
+                    for (Pick& p : batch) {
+                        Layer& l = L[p.li];
+                        for (int m = 0; m < l.nm; ++m)
+                            if (member(l, m).dev == (int) di) p.ok = false;
+                    }
+                }
+            }
+            unsigned now = rc_clock.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (now == 0u) now = rc_clock.fetch_add(1, std::memory_order_relaxed) + 1;
+            tick_begin();
+            for (const Pick& p : batch) {
+                if (!p.ok) continue;
+                Layer& l = L[p.li];
+                l.slot[(size_t) p.e] = rc_slot(l, p.v);
+                l.rc_exp[(size_t) p.v] = p.e;
+                l.rc_stamp[(size_t) p.v] = now;
+                if (l.nm == 1) set_vm(l, p.e, rc_slot(l, p.v));
+                const int nm = l.nm;
+                for (int m = 0; m < nm; ++m) {
+                    Layer& x = member(l, m);
+                    tick_upd[(size_t) x.dev].push_back((unsigned long long) (x.vram_tab + p.e));
+                    tick_upd[(size_t) x.dev].push_back(l.rc_pin[(size_t) p.v * nm + m]);
+                    if (rh_follows(x, p.e)) {
+                        tick_upd[(size_t) x.dev].push_back((unsigned long long) (x.rh_tab + p.e));
+                        tick_upd[(size_t) x.dev].push_back(l.rc_pin[(size_t) p.v * nm + m]);
+                    }
+                }
+                ++kg_idle_filled;
+                ++kg_idle_burst;
+                if (check_swaps) {
+                    const bool ok = kg_verify(l, p.v, p.e);
+                    std::fprintf(stderr, "ds4 recent: layer %d expert %d in slot %d: %s\n", l.il, p.e, rc_slot(l, p.v),
+                                 ok ? "matches the model file" : "MISMATCH");
+                }
+            }
+            if (has_dev) cudaSetDevice(orig_dev);
+            kg_sync_upd(need_st_sync);
+        }
+        bool more_avail = false;
+        if (!had_err) {
+            for (const LayerCand& lc : cands)
+                if (lc.next < lc.slots.size()) {
+                    more_avail = true;
+                    break;
+                }
+        }
+        if (!more_avail && kg_idle_burst > 0) {
+            int live = 0, held = 0, rc_tot = 0, rc_held = 0;
+            for (const Layer& l : L) {
+                if (!l.mtp && l.rc_n > 0) {
+                    const int n0 = l.kg.empty() ? l.rc_n : l.rc_n0;
+                    rc_tot += n0;
+                    for (int ri = 0; ri < n0; ++ri) rc_held += l.rc_exp[(size_t) ri] >= 0;
+                }
+                for (const Layer::KgStrip& s : l.kg) {
+                    live += s.live;
+                    for (int i = s.cap - s.live; i < s.cap; ++i) held += l.rc_exp[(size_t) (s.r0 + i)] >= 0;
+                }
+            }
+            std::fprintf(stderr, "ds4: DS4_KV_GROW: pre-filled %d empty slots at idle in %.0f ms (%d/%d recent, %d/%d usable "
+                                 "KV-grow slots hold an expert)\n",
+                         kg_idle_burst, now_ms() - kg_idle_t0, rc_held, rc_tot, held, live);
+            kg_idle_burst = 0;
+            kg_idle_t0 = 0.0;
+        }
+        return more_avail;
+    }
     void rc_tick(bool start_fills = true) {
         if (recent_n <= 0 || lent) return;   // (the tail lent: the recent slots under the buffers are the run's)
         const double t_tick = now_ms();
@@ -13361,6 +13972,7 @@ struct Model::Impl {
                 cudaSetDevice(devs[di].id);
                 cudaStreamCreateWithFlags(&rc_cs[di], cudaStreamNonBlocking);
             }
+            kg_setup();   // (DS4_KV_GROW: its slots are recent slots - before their offsets and the fill thread)
             int off = 0;
             for (Layer& l : L) {
                 l.rc_off = off;
@@ -13370,6 +13982,7 @@ struct Model::Impl {
             for (int i = 0; i < off; ++i) rc_done[(size_t) i].store(0u);
             rc_th = std::thread([this] { rc_loop(); });
         }
+        kg_apply();
         const unsigned now = rc_clock.fetch_add(1, std::memory_order_relaxed) + 1;
         std::vector<std::vector<unsigned long long>>& upd = tick_upd;
         std::vector<RcJob>& jobs = tick_jobs;
@@ -13392,7 +14005,7 @@ struct Model::Impl {
                 if (e < 0) continue;
                 l.rc_land[(size_t) i] = -1;
                 const int old = l.rc_exp[(size_t) i];
-                if (old >= 0 && l.slot[(size_t) old] == l.rc_base + i) {   // (its bytes are gone either way)
+                if (old >= 0 && l.slot[(size_t) old] == rc_slot(l, i)) {   // (its bytes are gone either way)
                     l.slot[(size_t) old] = -1;
                     set_tab(old, -1);
                 }
@@ -13402,10 +14015,10 @@ struct Model::Impl {
                 if (*(volatile const unsigned*) &P->done != l.rc_lseq[(size_t) i] || P->bad[q] != 0u ||
                     l.slot[(size_t) e] >= 0)
                     continue;
-                l.slot[(size_t) e] = l.rc_base + i;
+                l.slot[(size_t) e] = rc_slot(l, i);
                 l.rc_exp[(size_t) i] = e;
                 l.rc_stamp[(size_t) i] = now;
-                if (nm == 1) set_vm(l, e, l.rc_base + i);
+                if (nm == 1) set_vm(l, e, rc_slot(l, i));
                 set_tab(e, i);
                 ++rc_lands;
                 if (check_swaps) {   // DS4_CHECK_SWAPS: the landed slot against the model file, byte for byte
@@ -13416,7 +14029,7 @@ struct Model::Impl {
                     for (int r = 0; r < 3; ++r)
                         ok = ok && std::memcmp(dev.data() + l.lay.trellis[r], want.data() + l.lay.trellis[r],
                                                mx_part_bytes(l, r)) == 0;
-                    std::fprintf(stderr, "ds4 landing: layer %d expert %d in slot %d: %s\n", l.il, e, l.rc_base + i,
+                    std::fprintf(stderr, "ds4 landing: layer %d expert %d in slot %d: %s\n", l.il, e, rc_slot(l, i),
                                  ok ? "matches the model file" : "MISMATCH");
                 }
             }
@@ -13425,10 +14038,11 @@ struct Model::Impl {
                 if (e < 0 || rc_done[(size_t) (l.rc_off + i)].load(std::memory_order_acquire) != l.rc_gen[(size_t) i]) continue;
                 l.rc_fill[(size_t) i] = -1;
                 if (l.slot[(size_t) e] >= 0) continue;
-                l.slot[(size_t) e] = l.rc_base + i;
+                if (kg_dead(l, i)) continue;   // (DS4_KV_GROW: the slot went back to its conversation meanwhile)
+                l.slot[(size_t) e] = rc_slot(l, i);
                 l.rc_exp[(size_t) i] = e;
                 l.rc_stamp[(size_t) i] = now;
-                if (nm == 1) set_vm(l, e, l.rc_base + i);
+                if (nm == 1) set_vm(l, e, rc_slot(l, i));
                 set_tab(e, i);
                 ++rc_fills_done;
                 if (check_swaps && l.lay.fmt == gg::kFmtMXFP4 && nm == 1) {   // (a GGUF's: its blob, as a landing's)
@@ -13439,7 +14053,7 @@ struct Model::Impl {
                     for (int r = 0; r < 3; ++r)
                         ok = ok && std::memcmp(dev.data() + l.lay.trellis[r], want.data() + l.lay.trellis[r],
                                                mx_part_bytes(l, r)) == 0;
-                    std::fprintf(stderr, "ds4 recent: layer %d expert %d in slot %d: %s\n", l.il, e, l.rc_base + i,
+                    std::fprintf(stderr, "ds4 recent: layer %d expert %d in slot %d: %s\n", l.il, e, rc_slot(l, i),
                                  ok ? "matches the model file" : "MISMATCH");
                 } else if (check_swaps) {   // DS4_CHECK_SWAPS: the slot against the model file, byte for byte
                     std::vector<uint8_t> reg(l.region_bytes[(size_t) e]), want(l.blob), dev(l.blob);
@@ -13461,7 +14075,7 @@ struct Model::Impl {
                         ok = ok && std::memcmp(dev.data() + l.lay.trellis[r], want.data() + l.lay.trellis[r], l.piece_bytes[r][0]) == 0 &&
                              std::memcmp(dev.data() + l.lay.suh[r], want.data() + l.lay.suh[r], l.piece_bytes[r][1]) == 0 &&
                              std::memcmp(dev.data() + l.lay.svh[r], want.data() + l.lay.svh[r], l.piece_bytes[r][2]) == 0;
-                    std::fprintf(stderr, "ds4 recent: layer %d expert %d in slot %d: %s\n", l.il, e, l.rc_base + i,
+                    std::fprintf(stderr, "ds4 recent: layer %d expert %d in slot %d: %s\n", l.il, e, rc_slot(l, i),
                                  ok ? "matches the model file" : "MISMATCH");
                 }
             }
@@ -13486,10 +14100,11 @@ struct Model::Impl {
                 if (filling) continue;
                 int v = -1;   // an empty slot, else the least recently used one not filling
                 for (int i = 0; i < l.rc_n && v < 0; ++i)
-                    if (l.rc_fill[(size_t) i] < 0 && l.rc_land[(size_t) i] < 0 && l.rc_exp[(size_t) i] < 0) v = i;
+                    if (l.rc_fill[(size_t) i] < 0 && l.rc_land[(size_t) i] < 0 && l.rc_exp[(size_t) i] < 0 && !kg_closing(l, i))
+                        v = i;
                 if (v < 0)
                     for (int i = 0; i < l.rc_n; ++i)
-                        if (l.rc_fill[(size_t) i] < 0 && l.rc_land[(size_t) i] < 0 &&
+                        if (l.rc_fill[(size_t) i] < 0 && l.rc_land[(size_t) i] < 0 && !kg_closing(l, i) &&
                             (v < 0 || l.rc_stamp[(size_t) i] < l.rc_stamp[(size_t) v]))
                             v = i;
                 if (v < 0) break;
@@ -13701,6 +14316,7 @@ struct Model::Impl {
         tick_jobs.clear();
     }
     void cache_tick(int T) {
+        kg_pre();
         tick_begin();
         rc_tick();
         hr_tick(T);   // (DS4_HELPER_RECENT: before the swaps, whose queue takes this window's CPU-lane hits)
@@ -13898,7 +14514,7 @@ struct Model::Impl {
                 int cold = -1;   // (of the layer's own slots: a recent slot's expert stays)
                 for (int e = 0; e < l.n_exp; ++e) {
                     const int sl = l.slot[(size_t) e];
-                    if (sl >= 0 && !(l.rc_n > 0 && sl >= l.rc_base && sl < l.rc_base + l.rc_n) &&
+                    if (sl >= 0 && rc_index(l, sl) < 0 &&
                         (cold < 0 || l.heat[(size_t) e] < l.heat[(size_t) cold]))
                         cold = e;
                 }
@@ -17196,8 +17812,8 @@ struct Model::Impl {
                                 st.ahead_cold_hit += (fl[e] >> 3) & 1;
                             }
                             picks.push_back({e, t * kPicks + i});
-                        } else if (l.rc_n > 0 && l.slot[(size_t) e] >= l.rc_base && l.slot[(size_t) e] < l.rc_base + l.rc_n)
-                            l.rc_stamp[(size_t) (l.slot[(size_t) e] - l.rc_base)] = rc_clock.load(std::memory_order_relaxed);
+                        } else if (const int ri = rc_index(l, l.slot[(size_t) e]); ri >= 0)
+                            l.rc_stamp[(size_t) ri] = rc_clock.load(std::memory_order_relaxed);
                     }
                 }
                 if (rtrace != nullptr) {
@@ -20539,7 +21155,7 @@ struct Model::Impl {
             route(c.glog + (size_t) r0 * 1024, l.gate_bias, l.n_exp, l.k_exp, nr, g.route_scale,
                   c.ridx + (size_t) r0 * kPicks, c.rw + (size_t) r0 * kPicks, s, l.gate_bias_vl, vl ? &vb : nullptr);
         }
-        const int n_vs = L0.pv_n + (int) L0.host_list.size();
+        const int n_vs = pve(L0) + (int) L0.host_list.size();
         CK(cudaMemcpyAsync(l.vs_dev, l.vs_pin, (size_t) l.n_exp * 4, cudaMemcpyHostToDevice, s));   // (this member's)
         moe_sort(c.ridx, T, l.k_exp, l.vs_dev, n_vs, c.bounds, c.row_tok, c.pos, s);
         CK(cudaMemcpyAsync(c.bounds_pin, c.bounds, (size_t) (n_vs + 1) * 4, cudaMemcpyDeviceToHost, s));
@@ -20570,7 +21186,7 @@ struct Model::Impl {
         CK(cudaStreamSynchronize(s));
         std::vector<int> b(c.bounds_pin, c.bounds_pin + n_vs + 1);
         // pv_n is this run's resident prefix: slots lent to buffers are streamed, not hits.
-        if (S.collect_prefill && !S.prefill.add_bounds(b.data(), (size_t) n_vs, (size_t) L0.pv_n)) {
+        if (S.collect_prefill && !S.prefill.add_bounds(b.data(), (size_t) n_vs, (size_t) pve(L0))) {
             err = "invalid prefill routing bounds for statistics";
             return false;
         }
@@ -20584,7 +21200,7 @@ struct Model::Impl {
                             cudaMemcpyDeviceToHost));
             CK(cudaMemcpy(gb.data(), l.gate_bias, gb.size() * 4, cudaMemcpyDeviceToHost));
             std::lock_guard<std::mutex> lk(dump_mu);
-            const int64_t hdr[8] = {l.il, p0, T, l.k_exp, l.n_exp, n_vs, L0.pv_n, kPicks};
+            const int64_t hdr[8] = {l.il, p0, T, l.k_exp, l.n_exp, n_vs, pve(L0), kPicks};
             std::fwrite(hdr, 8, 8, dump_r);
             std::fwrite(ri.data(), 4, np, dump_r);
             std::fwrite(L0.vs_pin, 4, (size_t) l.n_exp, dump_r);
@@ -20644,27 +21260,27 @@ struct Model::Impl {
         for (size_t q = S.kp; q < S.b.size() && S.b[q].il == L0.il && S.b[q].k == wp.k; ++q) ++nb;
         int v_done = 0;
         if (rhp) {   // (the lead's experts but the helper's, then its sums added; no streamed batches: host_list empty)
-            if (!rh_p_lead(d, c, L0, l, b, rh_vt, 0, L0.pv_n, T, err) || !rh_p_join(d, c, L0, l, b, rh_vt, rh_sq, T, err))
+            if (!rh_p_lead(d, c, L0, l, b, rh_vt, 0, pve(L0), T, err) || !rh_p_join(d, c, L0, l, b, rh_vt, rh_sq, T, err))
                 return false;
-            v_done = L0.pv_n;
+            v_done = pve(L0);
             nb = 0;
         }
         for (int bi = 0; bi < nb; ++bi) {
             const Batch& bt = S.b[S.kp];
             const int half = (int) (S.kp % P);
             CK(cudaStreamWaitEvent(s, c.filled[half], 0));
-            const int v0 = L0.pv_n + bt.j0;
+            const int v0 = pve(L0) + bt.j0;
             if (!run_set(d, c, l, c.ring + (size_t) half * (c.ring_n / P) * c.ring_stride, v0, c.ring_stride, c.bounds,
                          b.data(), v0, v0 + bt.n, T, err))
                 return false;
             CK(cudaEventRecord(c.freed[half], s));
             ++S.kp;
             if (!copy_ahead(d, c, S, di, err)) return false;
-            const int v_to = (int) ((int64_t) L0.pv_n * (bi + 1) / nb);
+            const int v_to = (int) ((int64_t) pve(L0) * (bi + 1) / nb);
             if (!run_vram(d, c, L0, l, l, b.data(), v_done, v_to, T, err)) return false;
             v_done = v_to;
         }
-        if (!run_vram(d, c, L0, l, l, b.data(), v_done, L0.pv_n, T, err)) return false;
+        if (!run_vram(d, c, L0, l, l, b.data(), v_done, pve(L0), T, err)) return false;
         if (xsum) moe_x_finish(c.acc, c.acc64, (size_t) T * D, s);
         if (nm > 1) chunk_allreduce(d, c, ab, mi, T * D, s);
         ablate(d, c.acc, T, wp, s);
@@ -20691,12 +21307,12 @@ struct Model::Impl {
             if (l.mtp || l.vs_pin == nullptr) continue;
             l.host_list.clear();
             for (int e = 0; e < l.n_exp; ++e)
-                if (l.slot[(size_t) e] < 0 || l.slot[(size_t) e] >= l.pv_n) l.host_list.push_back(e);
+                if (l.slot[(size_t) e] < 0 || l.slot[(size_t) e] >= pve(l)) l.host_list.push_back(e);
             for (int m = 0; m < l.nm; ++m) {   // (a group's members: each its own copy)
                 Layer& x = member(l, m);
                 int j = 0;
                 for (int e = 0; e < l.n_exp; ++e)
-                    x.vs_pin[e] = l.slot[(size_t) e] >= 0 && l.slot[(size_t) e] < l.pv_n ? l.slot[(size_t) e] : l.pv_n + j++;
+                    x.vs_pin[e] = l.slot[(size_t) e] >= 0 && l.slot[(size_t) e] < pve(l) ? l.slot[(size_t) e] : pve(l) + j++;
             }
         }
     }
@@ -23023,6 +23639,14 @@ struct Model::Impl {
             if (ln_one || ln_land) rc_drain();
         } else if (!borrow_begin(per, err))
             return false;
+        kg_fit(sq_bound, pos + n);   // (DS4_KV_GROW: the slots under the rows this run writes go back first)
+        struct KgFloorGuard {
+            Model::Impl* p;
+            int q;
+            ~KgFloorGuard() {
+                if (p->kg_on && q >= 0 && q < (int) p->kg_floor.size()) p->kg_floor[(size_t) q] = 0;
+            }
+        } kg_floor_guard{this, sq_bound};
         const double trc_lent = now_ms();
         plan_streams();
         // the states the layers keep on the way: feed_marks' restore points inside the run, then feed_mark's state
@@ -23405,6 +24029,7 @@ struct Model::Impl {
             n_logits = 0;
         }
         pos += took;
+        if (kg_on && sq_bound >= 0 && sq_bound < (int) kg_floor.size()) kg_floor[(size_t) sq_bound] = 0;
         st.tokens += took;
         const double trc_head = now_ms();
         if (settle) settle_learn();
@@ -26851,6 +27476,18 @@ struct Model::Impl {
                                  "%.2f streamed experts landed a tick\n",
                          (long long) rc_ticks, rc_tick_ms / rc_ticks, (double) rc_fills_started / rc_ticks,
                          (double) rc_fills_done / rc_ticks, (double) rc_lands / rc_ticks);
+        if (kg_on) {
+            int live = 0, cap = 0, held = 0;
+            for (const Layer& l : L)
+                for (const Layer::KgStrip& s : l.kg) {
+                    live += s.live, cap += s.cap;
+                    for (int i = s.cap - s.live; i < s.cap; ++i) held += l.rc_exp[(size_t) (s.r0 + i)] >= 0;
+                }
+            std::fprintf(stderr, "DS4_KV_GROW: %d of %d slots usable now, %d hold an expert; %lld experts went back, %lld "
+                                 "slots given again, %lld idle pre-fills, %lld waits for a fill, %lld checked (%lld MISMATCH), %lld LATE\n",
+                         live, cap, held, (long long) kg_backs, (long long) kg_gave, (long long) kg_idle_filled,
+                         (long long) kg_waits, (long long) kg_checked, (long long) kg_bad, (long long) kg_late);
+        }
         if (std::getenv("DS4_CPU_STATS") != nullptr && cpu_calls > 0) {
             const int thr = cpu_threads();
             for (int i = 0; i < 4; ++i)
@@ -27468,6 +28105,8 @@ unsigned Model::graphs_windows() const {
 #endif
 }
 void Model::save_profile() const { p_->save_profile(); }
+bool Model::kg_idle_step() { return p_->kg_idle_step(); }
+void Model::kg_idle_pause() { p_->kg_idle_pause(); }
 const Stats& Model::stats() const { return p_->st; }
 std::string Model::describe() const { return p_->describe(); }
 std::vector<std::string> Model::info_lines() const { return p_->info_lines(); }
