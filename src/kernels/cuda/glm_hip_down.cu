@@ -190,7 +190,7 @@ moe_down_hip_kernel(glmf::MoeDev d, int k, int n_embd, int n_ff, size_t down_off
 template <int TD, int CNT>
 __device__ __forceinline__ void down_dedup_step(const uint8_t* row, int nq, int lane, const uint32_t* tab,
                                                 const block_q8_1* hq, unsigned int mt_hq_s,
-                                                const uint8_t* tok, const uint8_t* slot, const float* w,
+                                                const uint8_t* tok, const uint8_t* slot,
                                                 float s_part_w[4][8]) {
     float acc[CNT];
 #pragma unroll
@@ -269,7 +269,7 @@ __device__ __forceinline__ void down_dedup_step(const uint8_t* row, int nq, int 
 #pragma unroll
     for (int m = 0; m < CNT; ++m) {
         const float v = warp_sum(acc[m]);
-        if (lane == 0) s_part_w[tok[m]][slot[m]] = w[m] * v;
+        if (lane == 0) s_part_w[tok[m]][slot[m]] = v;
     }
 }
 
@@ -286,7 +286,6 @@ moe_down_dedup_kernel(glmf::MoeDev d, int k, int n_embd, int n_ff, size_t down_o
     __shared__ uint8_t s_cnt[32];
     __shared__ uint8_t s_tok[32][4];
     __shared__ uint8_t s_slot[32][4];
-    __shared__ float s_w[32][4];
     __shared__ int s_nu;
     __shared__ uint32_t s_tab[TD == 18 ? 256 : 1];
     __shared__ float s_part[8][4][8];
@@ -299,7 +298,6 @@ moe_down_dedup_kernel(glmf::MoeDev d, int k, int n_embd, int n_ff, size_t down_o
             for (int e = 0; e < k; ++e) {
                 const uint64_t p = d.plan_ptr[t * 8 + e];
                 if (p == 0ull) continue;
-                const float w = d.plan_w[t * 8 + e];
                 int u = 0;
                 for (; u < nu; ++u) {
                     if (s_uptr[u] == p) break;
@@ -313,7 +311,6 @@ moe_down_dedup_kernel(glmf::MoeDev d, int k, int n_embd, int n_ff, size_t down_o
                 if (c < 4) {
                     s_tok[u][c] = (uint8_t) t;
                     s_slot[u][c] = (uint8_t) e;
-                    s_w[u][c] = w;
                     s_cnt[u] = (uint8_t) (c + 1);
                 }
             }
@@ -333,19 +330,21 @@ moe_down_dedup_kernel(glmf::MoeDev d, int k, int n_embd, int n_ff, size_t down_o
         const uint8_t* row = (const uint8_t*) s_uptr[u] + down_off + (size_t) r * drb;
         const int cnt = s_cnt[u];
         if (cnt == 1)
-            down_dedup_step<TD, 1>(row, nq, lane, tab, hq, d.mt_hq_s, s_tok[u], s_slot[u], s_w[u], s_part[warp]);
+            down_dedup_step<TD, 1>(row, nq, lane, tab, hq, d.mt_hq_s, s_tok[u], s_slot[u], s_part[warp]);
         else if (cnt == 2)
-            down_dedup_step<TD, 2>(row, nq, lane, tab, hq, d.mt_hq_s, s_tok[u], s_slot[u], s_w[u], s_part[warp]);
+            down_dedup_step<TD, 2>(row, nq, lane, tab, hq, d.mt_hq_s, s_tok[u], s_slot[u], s_part[warp]);
         else if (cnt == 3)
-            down_dedup_step<TD, 3>(row, nq, lane, tab, hq, d.mt_hq_s, s_tok[u], s_slot[u], s_w[u], s_part[warp]);
+            down_dedup_step<TD, 3>(row, nq, lane, tab, hq, d.mt_hq_s, s_tok[u], s_slot[u], s_part[warp]);
         else
-            down_dedup_step<TD, 4>(row, nq, lane, tab, hq, d.mt_hq_s, s_tok[u], s_slot[u], s_w[u], s_part[warp]);
+            down_dedup_step<TD, 4>(row, nq, lane, tab, hq, d.mt_hq_s, s_tok[u], s_slot[u], s_part[warp]);
     }
 
     if (lane == 0) {
         for (int t = 0; t < T; ++t) {
             float sum = 0.0f;
-            for (int e = 0; e < k; ++e) sum += s_part[warp][t][e];
+            for (int e = 0; e < k; ++e) {
+                if (d.plan_ptr[t * 8 + e] != 0ull) sum += d.plan_w[t * 8 + e] * s_part[warp][t][e];
+            }
             if (d.cpu_flag != nullptr && d.cpu_flag[t]) sum += d.cpu_part[(size_t) t * d.mt_cpu_s + r];
             out[(size_t) t * d.mt_out_s + r] = sum + (sh_out != nullptr ? sh_out[(size_t) t * d.mt_out_s + r] : 0.0f);
         }

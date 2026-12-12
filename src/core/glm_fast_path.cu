@@ -7986,7 +7986,7 @@ static bool kda_graph_wanted() {
 #if defined(_WIN32)
     return false;
 #else
-    return true;
+    return maya::kernels::glm_hip_hc::enabled();
 #endif
 #else
     static const bool defer = [] {
