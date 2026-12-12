@@ -39,6 +39,7 @@
 #if defined(MAYA_USE_HIP)
 #include "maya/prefill/gemm.hpp"
 #include "maya/prefill/moe_fused_rdna4.hpp"
+#include "maya/prefill/moe_rdna_f16.hpp"
 #endif
 #include "maya/prefill/moe_mmq.hpp"
 
@@ -495,14 +496,15 @@ MoeBufs carve_moe(Carve& c, size_t T, size_t sub, const Glm5Geometry& g) {
 #if defined(MAYA_HIP_PREFILL_FUSED)
     const bool fused = g.n_embd == 4096 && g.n_ff_exp == 2048 &&
                        maya::prefill::rdna4::available();
-    if (fused) b.tiles = c.take<int>(2 * ((W + 63) / 64 + g.n_expert));
+    if (fused) b.tiles = c.take<int>(4 * ((W + 63) / 64 + g.n_expert));
 #endif
     size_t x_bytes = mmq::q8_bytes((int64_t) W, g.n_embd);
     size_t h_bytes = mmq::q8_bytes((int64_t) W, g.n_ff_exp);
 #if defined(MAYA_HIP_PREFILL_FUSED)
     if (fused) {
         x_bytes = std::max(x_bytes, maya::prefill::rdna4::act_bytes(T, g.n_embd));
-        h_bytes = std::max(h_bytes, maya::prefill::rdna4::act_bytes(W, g.n_ff_exp));
+        h_bytes = std::max(h_bytes, std::max(maya::prefill::rdna4::act_bytes(W, g.n_ff_exp),
+                                             (size_t) W * (size_t) g.n_ff_exp * sizeof(uint16_t)));
     }
 #endif
     if (wmma_env_on() || v100_cur_wmma_on()) {   // the WMMA branch's FP16 activation windows (a part's rows, at most W): 2 bytes a value
@@ -3683,6 +3685,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
 #if defined(MAYA_HIP_PREFILL_FUSED)
         const bool fused = E == 4096 && nff == 2048 &&
                            maya::prefill::rdna4::supported(Ly.gu_type, Ly.d_type);
+        const bool fused_f16 = fused && maya::prefill::rdna_f16::supported(Ly.gu_type, Ly.d_type);
         bool fused_x_ready = false;
 #endif
         if (link_pf) {   // (the linked helper's x: straight into the prompt exchange)
@@ -3694,7 +3697,12 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 return false;
             }
 #if defined(MAYA_HIP_PREFILL_FUSED)
-            if (fused && F->helper.pf_x_quant()) {
+            if (fused_f16 && F->helper.pf_local()) {
+                cudaEventRecord(S->ev_x, s);
+                cudaStreamWaitEvent(S->xs, S->ev_x, 0);
+                cudaMemcpyAsync(F->helper.pf_x(slot), S->x16, (size_t) T * (size_t) E * sizeof(uint16_t),
+                                cudaMemcpyDeviceToHost, S->xs);
+            } else if (fused && F->helper.pf_x_quant()) {
                 maya::prefill::rdna4::quantize(S->x, T, E, M.Xq, s);
                 fused_x_ready = true;
                 cudaEventRecord(S->ev_x, s);
@@ -4398,16 +4406,23 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
 #if defined(MAYA_HIP_PREFILL_FUSED)
                     if (fused) {
                         namespace rf = maya::prefill::rdna4;
-                        if (!fused_x_ready) {
-                            rf::quantize(S->x, T, E, M.Xq, s);
-                            fused_x_ready = true;
-                        }
                         const rf::Geometry geo{Ly.gu_type, Ly.d_type,
                             Ly.gu_bytes / (size_t) nff, Ly.dn_bytes / (size_t) E,
                             Ly.gu_bytes, Ly.down_off, g.swiglu_exp};
-                        rf::experts(wbase + (size_t) i0 * stride, stride, geo, i1 - i0,
-                                    d_bounds + i0, hb + i0, M.tiles, M.Xq, M.row_tok + r0 + a, M.Hq,
-                                    M.OUTP + (size_t) o * E, s);
+                        if (fused_f16) {
+                            maya::prefill::rdna_f16::experts(
+                                wbase + (size_t) i0 * stride, stride, geo, i1 - i0,
+                                d_bounds + i0, hb + i0, M.tiles, S->x16, M.row_tok + r0 + a,
+                                (uint16_t*) M.Hq, M.OUTP + (size_t) o * E, s);
+                        } else {
+                            if (!fused_x_ready) {
+                                rf::quantize(S->x, T, E, M.Xq, s);
+                                fused_x_ready = true;
+                            }
+                            rf::experts(wbase + (size_t) i0 * stride, stride, geo, i1 - i0,
+                                        d_bounds + i0, hb + i0, M.tiles, M.Xq, M.row_tok + r0 + a, M.Hq,
+                                        M.OUTP + (size_t) o * E, s);
+                        }
                         S->mark("moe_fused", s);
                         i0 = i1;
                         continue;

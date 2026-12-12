@@ -2603,6 +2603,7 @@ if(MAYA_NATIVE_EXPERTS)
     set(_maya_mmq_sources
       src/prefill/moe_mmq.cu
       src/prefill/moe_fused_rdna4.cu
+      src/prefill/moe_rdna_f16.cu
       src/prefill/ggml_cuda_host.cu
       "${_maya_mmq}/quantize.cu"
       "${_maya_mmq}/convert.cu")

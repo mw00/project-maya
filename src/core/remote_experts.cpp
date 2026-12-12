@@ -8,6 +8,7 @@
 #include "maya/prefill/moe_mmq.hpp"
 #if defined(MAYA_USE_HIP) && defined(MAYA_HIP_PREFILL_FUSED)
 #include "maya/prefill/moe_fused_rdna4.hpp"
+#include "maya/prefill/moe_rdna_f16.hpp"
 #endif
 
 #include <algorithm>
@@ -1975,6 +1976,8 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
     const bool fused = fmode > 0 && n > 0 && rows > 0;
 #if defined(MAYA_HIP_PREFILL_FUSED)
     namespace rf = maya::prefill::rdna4;
+    namespace rf16 = maya::prefill::rdna_f16;
+    const bool use_f16_moe = fused && fmode == 1 && E == 4096 && nff == 2048 && rf16::supported(gu_type, d_type);
     uint8_t* Xa = nullptr;
     uint8_t* Ha = nullptr;
     int* tiles = nullptr;
@@ -1984,18 +1987,21 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
     int cq = 0;
     if (fused) {
         const int cap = std::max(pf_cap_, T);
+        const size_t xa_stride = std::max(rf::act_bytes(cap, E), (size_t) cap * (size_t) E * sizeof(uint16_t));
+        const size_t ha_stride = std::max(rf::act_bytes(W, nff), (size_t) W * (size_t) nff * sizeof(uint16_t));
         if (pf_fx_ == nullptr || pf_fx_T_ < cap) {
             if (pf_fx_ != nullptr) {
                 cudaStreamSynchronize(s);
                 cudaFree(pf_fx_);
                 pf_fx_ = nullptr;
             }
-            const size_t need = al(rf::act_bytes(cap, E)) + al(rf::act_bytes(W, nff)) +
-                                al((size_t) 2 * ((size_t) (W + 63) / 64 + 512 + 8) * sizeof(int));
+            const size_t need = al(xa_stride) + al(ha_stride) +
+                                al((size_t) 4 * ((size_t) (W + 63) / 64 + 512 + 8) * sizeof(int));
             if (!check(cudaMalloc(&pf_fx_, need), "prompt scratch (fused)", err, device_)) return false;
             pf_fx_T_ = cap;
-            std::fprintf(stderr, "maya-glm-helper: prompt experts through the fused kernel (%.0f MB more scratch; "
-                                 "MAYA_GLM_LINK_PF_FUSED=0: MMQ)\n", need / 1048576.0);
+            std::fprintf(stderr, "maya-glm-helper: prompt experts through %s (%.0f MB more scratch; "
+                                 "MAYA_GLM_LINK_PF_FUSED=0: MMQ)\n",
+                         use_f16_moe ? "the RDNA FP16 WMMA kernel" : "the fused int8 kernel", need / 1048576.0);
         }
         if (pf_off_h_ == nullptr) {
             void* oh = nullptr;
@@ -2007,17 +2013,23 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
             pf_off_d_ = (uint64_t*) od;
         }
         Xa = (uint8_t*) pf_fx_;
-        Ha = Xa + al(rf::act_bytes(pf_fx_T_, E));
-        tiles = (int*) (Ha + al(rf::act_bytes(W, nff)));
+        Ha = Xa + al(std::max(rf::act_bytes(pf_fx_T_, E), (size_t) pf_fx_T_ * (size_t) E * sizeof(uint16_t)));
+        tiles = (int*) (Ha + al(ha_stride));
         cum_h = (int32_t*) (pf_off_h_ + NB);
         cum_d = (const int32_t*) (pf_off_d_ + NB);
         wb = dev_of[0];
         for (int q = 1; q < n; ++q) wb = std::min(wb, dev_of[(size_t) q]);
         if (fmode == 1) {
-            if (pf_x_quant())
+            if (use_f16_moe) {
+                if (pf_local_)
+                    cudaMemcpyAsync(Xa, x_d, (size_t) T * (size_t) E * sizeof(uint16_t), cudaMemcpyDeviceToDevice, s);
+                else
+                    gb::f32_to_f16(x_d, (uint16_t*) Xa, (int64_t) T * E, s);
+            } else if (pf_x_quant()) {
                 cudaMemcpyAsync(Xa, x_d, rf::act_bytes(T, E), cudaMemcpyDeviceToDevice, s);
-            else
+            } else {
                 rf::quantize(x_d, T, E, Xa, s);
+            }
         }
     }
     // a window's pieces in launches of at most 512 experts (a group's rows, H and out start at its first piece)
@@ -2034,7 +2046,10 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
                              down_off, limit};
             if (E != 4096 || nff != 2048) geo.n_embd = E, geo.n_ff = nff;
             geo.offs = pf_off_d_ + ps[i0].b;
-            if (gate_up)
+            if (gate_up && use_f16_moe)
+                rf16::experts(wb, 0, geo, np, cum_d + cq, cum_h + cq, tiles, (const uint16_t*) Xa, rtok_d + a + lo,
+                              (uint16_t*) Ha, OUTP + (size_t) lo * E, s);
+            else if (gate_up)
                 rf::experts(wb, 0, geo, np, cum_d + cq, cum_h + cq, tiles, Xa, rtok_d + a + lo, Ha,
                             OUTP + (size_t) lo * E, s);
             else
