@@ -21,6 +21,7 @@
 //   MAYA_Q4_GPU_EXPERT_TABLES=1    every routed expert read through its table, even with all of them in VRAM
 //   MAYA_Q4_EXPERT_PROFILE=FILE    the hot order from a profile (see q4_expert_profile_write)
 //   MAYA_Q4_EXPERT_PROFILE_OUT=FILE  the routing counts of the run are written there when the backend closes
+//   MAYA_PREFILL_LEND_PCT=P        prefill room lending: 0 = off, 1..100 = max percent of lendable slab (default 100)
 #pragma once
 
 #include "q4_dev.h"
@@ -43,6 +44,7 @@ struct q4_mem_knobs {
     int                   mtp_vram         = -1;  // -1: auto (Pascal only); 0 off; 1 pin MTP layer experts in VRAM
     int                   drop_mmap        = -1;  // -1: auto (Pascal only); 0 off; 1 drop clean mmap cache after copy
     bool                  expert_tables    = false;  // q4w_options::expert_tables
+    int                   prefill_lend_pct = 100;  // 0 = off; 1..100 = lendable expert-pool slab for prefill scratch
     std::string           profile, profile_out;
 
     uint64_t cap_for(int dev) const {
@@ -270,6 +272,17 @@ class q4_expert_tiers {
     bool     has_unpinned() const { return n_unpinned_ > 0; }
     bool     needs_prepare() const { return ring_slots_ > 0; }
     bool     ring_in_vram() const { return ring_in_vram_; }
+
+    // Prefill room lending: pack hottest RAM-tier experts into a caller-owned contiguous VRAM slab during decode;
+    // lend() repoints their device table entries back to their pinned RAM copies so prefill can use the slab as
+    // scratch; reclaim() copies them back to VRAM and restores the VRAM table entries for decode.
+    uint32_t init_lend_pool(const q4_launch & l, uint8_t * slab, uint64_t slab_bytes,
+                            const std::vector<uint32_t> & hot);
+    void     lend(const q4_launch & l);
+    void     reclaim(const q4_launch & l);
+    uint32_t n_lent_pool() const { return (uint32_t) lend_entries_.size(); }
+    uint64_t lend_pool_bytes() const { return lend_bytes_; }
+    bool     is_lent() const { return lent_; }
     uint32_t n_vram() const { return n_[0]; }
     uint32_t n_ram() const { return n_[1]; }
     uint32_t n_file() const { return n_[2]; }
@@ -375,4 +388,16 @@ class q4_expert_tiers {
     bool                                  use_swap_pin_   = false;
     uint64_t                              picks_[2] = {0, 0}, swaps_ = 0;
     double                                swap_s_ = 0.0, upload_s_ = 0.0;  // measured: all swaps, their bus part
+    // prefill room lending pool (caller-owned VRAM slab holding extra hot experts during decode)
+    struct lend_entry {
+        uint32_t                     il       = 0;
+        uint32_t                     e        = 0;
+        uint64_t                     vram_off = 0;
+        std::vector<const uint8_t *> ram_ptrs;  // one per table in layer_tabs_[il]
+    };
+    uint8_t *                             lend_slab_  = nullptr;
+    uint64_t                              lend_bytes_ = 0;
+    bool                                  lent_       = false;
+    std::vector<lend_entry>               lend_entries_;
+    std::vector<size_t>                   lend_dirty_tabs_;
 };

@@ -720,6 +720,10 @@ class dev_backend final : public q4::backend {
         if (mtp_ && n_dev_ == 1) {
             info_.description += ", MTP block";
         }
+        if (lend_active_) {
+            info_.description += ", prefill lend " + std::to_string(tiers_->n_lent_pool()) + " experts (" +
+                                 fmt_mib(tiers_->lend_pool_bytes()) + ")";
+        }
         for (const std::string & n : notes) {
             info_.description += "; " + n;
         }
@@ -3041,6 +3045,23 @@ class dev_backend final : public q4::backend {
         std::vector<bool>        kraw_ram((size_t) n_dev_, false);
         std::vector<uint32_t>    hot;
         std::vector<std::string> notes;
+        Tc_decode_               = std::min<int32_t>(Tc_, 64);
+        bool use_lend            = false;
+        if (n_dev_ == 1 && knobs.prefill_lend_pct > 0 && knobs.experts_vram_pct < 0 && Tc_ > Tc_decode_) {
+            wo.layer_counts.clear();
+            q4w_plan probe;
+            (void) q4_mem_plan(m_, wo, dis[0], opt_.vram_reserve + extra, opt_.ram_experts, needs[0], knobs, probe);
+            uint64_t n_off = 0;
+            for (const q4w_layer & L : probe.host.layers) {
+                for (q4w_tier t : L.expert_tier) {
+                    n_off += t != q4w_tier::vram ? 1 : 0;
+                }
+            }
+            use_lend = n_off > 0;
+            if (use_lend) {
+                needs[0].fixed += scratch_bytes_for(parts_[0], Tc_decode_);
+            }
+        }
         if (n_dev_ == 1) {
             wo.layer_counts.clear();
             const q4_mem_split ms =
@@ -3310,7 +3331,32 @@ class dev_backend final : public q4::backend {
             }
             const std::vector<uint64_t> b_bufs =
                 q4_dev_forward_bufs(m_, Tc_, opt_.n_ctx, pt.has_mtp, pt.has_ple, pt.f.attn_slots_max);
-            {
+            if (use_lend && d == 0 && !m_.file().is_fitq()) {
+                const std::vector<uint64_t> b_dec =
+                    q4_dev_forward_bufs(m_, Tc_decode_, opt_.n_ctx, pt.has_mtp, pt.has_ple, pt.f.attn_slots_max);
+                buf_decode_.clear();
+                for (uint64_t n : b_dec) {
+                    buf_decode_.push_back(static_cast<float *>(take(pt, n * sizeof(float), "the decode scratch")));
+                }
+                lend_bytes_ = scratch_bytes_for(pt, Tc_);
+                lend_slab_  = static_cast<uint8_t *>(take(pt, lend_bytes_, "the lendable prefill scratch"));
+                buf_prefill_.clear();
+                uint64_t off = 0;
+                for (uint64_t n : b_bufs) {
+                    buf_prefill_.push_back(reinterpret_cast<float *>(lend_slab_ + off));
+                    off += align_up(n * sizeof(float), 256);
+                }
+                const uint64_t pool_bytes = lend_bytes_ * (uint64_t) knobs.prefill_lend_pct / 100u;
+                if (tiers_->init_lend_pool(pt.L, lend_slab_, pool_bytes, hot) > 0) {
+                    lend_active_ = true;
+                    lent_        = false;
+                    pt.f.buf     = buf_decode_;
+                } else {
+                    lend_active_ = false;
+                    lent_        = true;
+                    pt.f.buf     = buf_prefill_;
+                }
+            } else {
                 // (the forty-odd step buffers share allocations: one each would be rounded up to the device
                 // allocator's granule forty times over, which the plan does not count)
                 std::vector<uint64_t> bytes;
@@ -3732,6 +3778,12 @@ class dev_backend final : public q4::backend {
         bp4_ctrl_         = nullptr;
         win_commit_dev_   = nullptr;
         total_slot_bytes_ = 0;
+        lend_slab_        = nullptr;
+        lend_bytes_       = 0;
+        buf_decode_.clear();
+        buf_prefill_.clear();
+        lend_active_      = false;
+        lent_             = false;
     }
 
     // Several buffers in as few allocations as the device's largest allocation allows, each at a 256-byte-aligned
@@ -5128,7 +5180,31 @@ class dev_backend final : public q4::backend {
         }
     }
 
+    uint64_t scratch_bytes_for(const dev_part & pt, int32_t T) const {
+        uint64_t total = 0;
+        for (uint64_t n : q4_dev_forward_bufs(m_, T, opt_.n_ctx, pt.has_mtp, pt.has_ple, pt.f.attn_slots_max)) {
+            total += align_up(n * sizeof(float), 256);
+        }
+        return total;
+    }
+
+    void set_lent(bool want) {
+        if (!lend_active_ || want == lent_) {
+            return;
+        }
+        if (want) {
+            tiers_->lend(parts_[0].L);
+            parts_[0].f.buf = buf_prefill_;
+            lent_           = true;
+        } else {
+            tiers_->reclaim(parts_[0].L);
+            parts_[0].f.buf = buf_decode_;
+            lent_           = false;
+        }
+    }
+
     void run_step(const q4_step & st, bool do_argmax = false, bool do_win_commit = false) {
+        set_lent(st.T > Tc_decode_);
         const size_t hop_bytes = (size_t) st.T * (size_t) m_.hp().hc_dim() * sizeof(float);
         for (int d = 0; d < n_dev_; ++d) {
             if (d > 0) {
@@ -5825,7 +5901,12 @@ class dev_backend final : public q4::backend {
     q4_dev_fb *                      fb_ = nullptr;
     int                              n_dev_ = 1, head_dev_ = 0, ple_dev_ = -1;
     int                              pipe_slots_ = 1, pipe_mb_env_ = -1;
-    int32_t                          Tc_ = 1, hop_cap_ = 0, n_s_ = 1, page_cells_ = 256, max_pg_ = 1, out_cap_ = 1;
+    int32_t                          Tc_ = 1, Tc_decode_ = 1, hop_cap_ = 0, n_s_ = 1, page_cells_ = 256, max_pg_ = 1, out_cap_ = 1;
+    uint8_t *                        lend_slab_   = nullptr;
+    uint64_t                         lend_bytes_  = 0;
+    std::vector<float *>             buf_decode_, buf_prefill_;
+    bool                             lend_active_ = false;
+    bool                             lent_        = false;
     int32_t                          win_cap_  = 0;
     int32_t                          win_seq_  = -1;
     int64_t                          win_len0_ = 0, win_len1_ = 0;

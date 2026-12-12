@@ -202,6 +202,7 @@ q4_mem_knobs q4_mem_knobs_env() {
     k.mtp_vram         = env_int("MAYA_Q4_GPU_MTP_VRAM", 0, 1, -1);
     k.drop_mmap        = env_int("MAYA_Q4_GPU_DROP_MMAP", 0, 1, -1);
     k.expert_tables    = env_int("MAYA_Q4_GPU_EXPERT_TABLES", 0, 1, 0) == 1;
+    k.prefill_lend_pct = env_int("MAYA_PREFILL_LEND_PCT", 0, 100, 100);
     if (const char * p = std::getenv("MAYA_Q4_EXPERT_PROFILE")) {
         k.profile = p;
     }
@@ -2022,4 +2023,122 @@ const uint8_t * q4_expert_tiers::expert(const void * t, int64_t e) const {
                     std::to_string(tabs_[it->second].layer) + " has no device address (not prepared)");
     }
     return p;
+}
+
+uint32_t q4_expert_tiers::init_lend_pool(const q4_launch & l, uint8_t * slab, uint64_t slab_bytes,
+                                         const std::vector<uint32_t> & hot) {
+    lend_slab_  = slab;
+    lend_bytes_ = 0;
+    lent_       = false;
+    lend_entries_.clear();
+    lend_dirty_tabs_.clear();
+    if (slab == nullptr || slab_bytes == 0 || n_[1] == 0) {
+        return 0;
+    }
+    const size_t n_all = (size_t) n_planned_ * n_expert_;
+    std::vector<uint32_t> order;
+    if (hot.size() == n_all) {
+        order = hot;
+    } else {
+        order.resize(n_all);
+        std::iota(order.begin(), order.end(), 0u);
+    }
+    std::vector<uint8_t> dirty(tabs_.size(), 0);
+    uint64_t             at = 0;
+    for (uint32_t x : order) {
+        if (x >= n_all || tier_[x] != q4w_tier::ram) {
+            continue;
+        }
+        const uint32_t il = x / n_expert_;
+        const uint32_t e  = x % n_expert_;
+        const uint64_t lb = layer_bytes_[il];
+        if (lb == 0 || layer_tabs_[il].empty()) {
+            continue;
+        }
+        if (at + lb > slab_bytes) {
+            continue;
+        }
+        lend_entry ent;
+        ent.il       = il;
+        ent.e        = e;
+        ent.vram_off = at;
+        ent.ram_ptrs.reserve(layer_tabs_[il].size());
+        bool ok = true;
+        for (size_t ti : layer_tabs_[il]) {
+            const uint8_t * rp = tabs_[ti].addr[e];
+            if (rp == nullptr) {
+                ok = false;
+                break;
+            }
+            ent.ram_ptrs.push_back(rp);
+        }
+        if (!ok) {
+            continue;
+        }
+        for (size_t k = 0; k < layer_tabs_[il].size(); ++k) {
+            const size_t ti = layer_tabs_[il][k];
+            table &      tb = tabs_[ti];
+            uint8_t *    vp = slab + at + tb.off;
+            ops_.copy(l, vp, ent.ram_ptrs[k], (size_t) tb.eb);
+            tb.addr[e] = vp;
+            dirty[ti]  = 1;
+        }
+        tier_[x] = q4w_tier::vram;
+        for (q4w_views * v : {&plan_.host, &plan_.dev}) {
+            if (il < v->layers.size() && e < v->layers[il].expert_tier.size()) {
+                v->layers[il].expert_tier[e] = q4w_tier::vram;
+            }
+        }
+        --n_[1];
+        ++n_[0];
+        at += lb;
+        lend_entries_.push_back(std::move(ent));
+    }
+    if (lend_entries_.empty()) {
+        return 0;
+    }
+    lend_bytes_ = at;
+    for (size_t ti = 0; ti < tabs_.size(); ++ti) {
+        if (dirty[ti]) {
+            lend_dirty_tabs_.push_back(ti);
+            write_table(l, tabs_[ti]);
+        }
+    }
+    ops_.sync(l);
+    return (uint32_t) lend_entries_.size();
+}
+
+void q4_expert_tiers::lend(const q4_launch & l) {
+    if (lend_entries_.empty() || lent_) {
+        return;
+    }
+    for (const lend_entry & ent : lend_entries_) {
+        const auto & ltabs = layer_tabs_[ent.il];
+        for (size_t k = 0; k < ltabs.size(); ++k) {
+            tabs_[ltabs[k]].addr[ent.e] = ent.ram_ptrs[k];
+        }
+    }
+    for (size_t ti : lend_dirty_tabs_) {
+        write_table(l, tabs_[ti]);
+    }
+    lent_ = true;
+}
+
+void q4_expert_tiers::reclaim(const q4_launch & l) {
+    if (lend_entries_.empty() || !lent_) {
+        return;
+    }
+    for (const lend_entry & ent : lend_entries_) {
+        const auto & ltabs = layer_tabs_[ent.il];
+        for (size_t k = 0; k < ltabs.size(); ++k) {
+            table &   tb = tabs_[ltabs[k]];
+            uint8_t * vp = lend_slab_ + ent.vram_off + tb.off;
+            ops_.copy(l, vp, ent.ram_ptrs[k], (size_t) tb.eb);
+            tb.addr[ent.e] = vp;
+        }
+    }
+    for (size_t ti : lend_dirty_tabs_) {
+        write_table(l, tabs_[ti]);
+    }
+    lent_ = false;
 }
