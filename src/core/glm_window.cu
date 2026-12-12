@@ -1947,7 +1947,11 @@ bool Glm5Model::win_pipe_part(int k, int t, std::string& err) {
     if (prev == nullptr) {
         cudaMemcpyAsync(W.emb + (size_t) sl * E, W.emb_h + (size_t) sl * E, (size_t) E * sizeof(float),
                         cudaMemcpyHostToDevice, F->cs);
-        gf::embed_streams(W.emb + (size_t) sl * E, m->state_, E, F->cs);
+        // glm-dsa L1-4: the part's input row through the same seam the token path and the batched window use.  On a
+        // plain (hc 1) residual the arena is [0, 2E) residual pair + the first carried DSA layer's latent cache:
+        // gf::embed_streams writes 4 * E floats unconditionally (the mHC convention), spilling 2E floats - whole
+        // record rows at the front of that cache, on every pipelined token.  glmres::res_embed writes hc * E.
+        glmres::res_embed(m->g_, W.emb + (size_t) sl * E, m->state_, F->cs);
     } else {
         cudaStreamWaitEvent(F->cs, prev->fast_->win.ev_tok[sl], 0);
         if (float* pbuf = get_p2p_buf(prev->dev_, m->dev_)) {
@@ -1983,7 +1987,10 @@ bool Glm5Model::win_pipe_part(int k, int t, std::string& err) {
     float* hx = W.head_x + (size_t) sl * E;
     void* hq = (uint8_t*) W.head_xq + (size_t) sl * W.xq_s;
     float* lg = W.logits + (size_t) sl * g.n_vocab;
-    gf::head_prep(m->state_, m->w_.at("output_norm.weight"), g.norm_eps, E, hx, hq, F->cs);
+    // glm-dsa L1-4: the plain residual's head (rms_q8 over the first n_embd; mHC keeps head_prep), as the batched
+    // window's head at window()'s tail and the token path's res_head - head_prep hard-refuses n_embd > 4096
+    // (its kernel's __shared__ float sm[4096]) and the glm-dsa packs carry n_embd 6144.
+    glmres::res_head(m->g_, m->state_, m->w_.at("output_norm.weight"), hx, hq, F->cs);
     const WSlot& ow = m->ws_map_.at("output.weight");
     if (m->head_split_ready()) {
         if (!m->win_head_split(t, sl, hx, lg, err)) return false;
