@@ -2447,7 +2447,14 @@ PR." - on `G024`'s record, whose twenty-three files were uncommitted, and on the
 - **The known-answer patterns**: Maya-M's fifteen, 11 of 15 against the reference's 11 of 15 - the same eleven, the
   texts alike in all eleven, none lost, none gained (the reference's four failures are its own:
   `remainder-2027-by-7`, `change-word-problem`, `count-primes-10-to-30`, `count-fruits`); DeepSeek's nineteen,
-  18 of 19, none lost.
+  18 of 19, none lost. For Maya-M this was read twice, and the first reading was not the comparison the gate is
+  designed for. At the gate the reference's answers were a file: those the engine `67b18405afd7` gave at the gate of
+  v1.2.9, taken over with the gate's scripts (byte for byte but for the goal folder's name in one path), so no
+  reference engine was started while the status line named the engine from before the merge as "the one from
+  before". That engine (`3e9696f5a208`) was run on the fifteen afterwards, 06:10 to 06:15 UTC, against the merged
+  engine's answers on file: 11 of 15 against 11 of 15, the same eleven, the texts alike in all eleven, none lost,
+  none gained. So the merged engine answers as the engine from before the merge, and as the engine of 2026-12-08.
+  DeepSeek's reference is the engine from before the merge, started in the gate.
 - **The decode, the run-to-run band** (`a0/gate/ab-quiet-status.log`, 05:30 to 05:47 UTC; both arms with
   `MAYA_SYCL_MOE=1`, 420 tokens, the engine's own clock): the engine from before the merge 32.571, 32.644 and 32.759
   ms a token; the merged one 32.705, 32.692 and 33.071; drafts 417 of 418 in each; one answer in the six runs. The
