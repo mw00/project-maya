@@ -1014,6 +1014,7 @@ struct Glm5Model::PrefillState {
     uint64_t staged_ram = 0, staged_vram = 0, staged_disk = 0, rows_resident = 0, rows_staged = 0, disk_issued = 0;
     // the prompt's CPU experts: x and the rows' tokens down, the outputs up, on their own stream
     cudaStream_t xs = nullptr;
+    cudaStream_t xs_in = nullptr;
     cudaEvent_t ev_x = nullptr, ev_out = nullptr;
     float* x_h = nullptr;
     size_t x_h_n = 0;
@@ -1897,7 +1898,11 @@ bool Glm5Model::prefill_carve(int Tn, int64_t end) {
     }
     S->kv_stage_rows = kv_ != nullptr && stage > 0 ? (int64_t) (stage / (size_t) (kv_->row_bytes + kv_->kpe_row_bytes)) : 0;
     const auto [pers, uni] = prefill_bytes_for(T, stage);
-    if (S->sub_env == 0 && v100_cur_wmma_on()) {
+    if (S->sub_env == 0 && (v100_cur_wmma_on()
+#if defined(MAYA_USE_HIP)
+                            || true
+#endif
+                            )) {
         if (S->has_kda) {
             int ts = S->sub;
             for (int t2 = 2 * ts; t2 <= 4096 && (size_t) t2 <= T; t2 *= 2) {
@@ -2300,6 +2305,7 @@ void Glm5Model::prefill_destroy() {
         for (cudaEvent_t e : {t.start, t.plan, t.pre, t.c1, t.end})
             if (e) cudaEventDestroy(e);
     if (S->xs) cudaStreamSynchronize(S->xs);
+    if (S->xs_in) cudaStreamSynchronize(S->xs_in);
     if (S->x_h) cudaFreeHost(S->x_h);
     if (S->rt_h) cudaFreeHost(S->rt_h);
     if (S->out_h) cudaFreeHost(S->out_h);
@@ -2313,6 +2319,7 @@ void Glm5Model::prefill_destroy() {
     if (S->ev_pstart) cudaEventDestroy(S->ev_pstart);
     if (S->ev_pfree) cudaEventDestroy(S->ev_pfree);
     if (S->xs) cudaStreamDestroy(S->xs);
+    if (S->xs_in) cudaStreamDestroy(S->xs_in);
     if (S->kv_ss) {
         cudaStreamSynchronize(S->kv_ss);
         cudaStreamDestroy(S->kv_ss);
@@ -2559,7 +2566,11 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
     };
     const auto pre_cache_exl3 = [&](const WSlot* const* ws, const int* Ns, const int* Ks, int m,
                                     const uint16_t** out_ptrs, uint16_t*& scr_ptr, int64_t& scr_elems) {
+#if defined(MAYA_USE_HIP)
+        const bool v100_q = true;
+#else
         const bool v100_q = maya::kernels::glm_v100::is_sm70_device(dev_);
+#endif
         int64_t need_all = 0;
         uint8_t kind[8] = {};  // 0: skip, 1: exl3, 2: bf16/quantized (Volta)
         int max_K = 128;
@@ -3193,7 +3204,10 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         bool ok = true, live = false;
         std::string err;
         double ms = 0.0;
-        cudaEvent_t ev = nullptr;   // the call's inputs copied down (on S->xs)
+        cudaEvent_t ev = nullptr;      // the call's inputs copied down (on S->xs)
+        cudaEvent_t ev_in = nullptr;   // the call's output copied up (on S->xs_in)
+        bool in_copied = false;
+        bool out_fp16 = false;
         float* ffn = nullptr;
         float* mixer = nullptr;     // idle staging buffer on lead GPU for SDMA H2D copy-in
         int64_t n = 0;
@@ -3201,6 +3215,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         ~HlpPend() {
             if (th.joinable()) th.join();
             if (ev != nullptr) cudaEventDestroy(ev);
+            if (ev_in != nullptr) cudaEventDestroy(ev_in);
         }
     } hp[3];
     std::mutex link_mx;   // (one helper call at a time: the control block holds one)
@@ -3221,15 +3236,16 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         }
         const unsigned grid = (unsigned) std::min<int64_t>(4096, (H.n + 255) / 256);
         if (F->helper.pf_local() && H.mixer != nullptr) {
-            if (F->helper.pf_out_fp16()) {
-                cudaMemcpyAsync(H.mixer, F->helper.pf_out(H.slot), (size_t) H.n * sizeof(uint16_t),
-                                cudaMemcpyHostToDevice, s);
-                add_f16_to_f32_kernel<<<grid, 256, 0, s>>>(H.ffn, (const uint16_t*) H.mixer, H.n);
+            if (H.in_copied) {
+                cudaStreamWaitEvent(s, H.ev_in, 0);
             } else {
-                cudaMemcpyAsync(H.mixer, F->helper.pf_out(H.slot), (size_t) H.n * sizeof(float),
-                                cudaMemcpyHostToDevice, s);
-                add_f32_kernel<<<grid, 256, 0, s>>>(H.ffn, H.mixer, H.n);
+                const size_t nb = (size_t) H.n * (H.out_fp16 ? sizeof(uint16_t) : sizeof(float));
+                cudaMemcpyAsync(H.mixer, F->helper.pf_out(H.slot), nb, cudaMemcpyHostToDevice, s);
             }
+            if (H.out_fp16)
+                add_f16_to_f32_kernel<<<grid, 256, 0, s>>>(H.ffn, (const uint16_t*) H.mixer, H.n);
+            else
+                add_f32_kernel<<<grid, 256, 0, s>>>(H.ffn, H.mixer, H.n);
         } else {
             add_f32_kernel<<<grid, 256, 0, s>>>(H.ffn, F->helper.pf_out_dev(H.slot), H.n);
         }
@@ -4093,9 +4109,28 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             H.ok = true;
             H.err.clear();
             H.ms = 0.0;
+            H.in_copied = false;
+            H.out_fp16 = F->helper.pf_out_fp16();
+            H.mixer = S->mixer;
+            H.n = (int64_t) T * E;
+            H.slot = slot;
             if (H.ev == nullptr && cudaEventCreateWithFlags(&H.ev, cudaEventDisableTiming) != cudaSuccess) {
                 err = "glm prefill: the linked helper's event did not create";
                 return false;
+            }
+            if (F->helper.pf_local()) {
+                if (S->xs_in == nullptr) {
+                    if (cudaStreamCreateWithFlags(&S->xs_in, cudaStreamNonBlocking) != cudaSuccess) {
+                        cudaGetLastError();
+                        S->xs_in = nullptr;
+                    }
+                }
+                if (H.ev_in == nullptr && S->xs_in != nullptr) {
+                    if (cudaEventCreateWithFlags(&H.ev_in, cudaEventDisableTiming) != cudaSuccess) {
+                        cudaGetLastError();
+                        H.ev_in = nullptr;
+                    }
+                }
             }
             cudaEventRecord(S->ev_x, s);   // (the scatter is done up to here)
             cudaStreamWaitEvent(S->xs, S->ev_x, 0);
@@ -4128,6 +4163,15 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 std::lock_guard<std::mutex> lk(*mx);
                 hpp->ok = F->helper.pf_post(gu, dty, doff, lim, dsa, Tc, K, nh, nr, r0c, hpp->err, sl, xlp) &&
                           F->helper.pf_wait(hpp->err, &hpp->ms);
+                if (hpp->ok && F->helper.pf_local() && hpp->mixer != nullptr && S->xs_in != nullptr &&
+                    hpp->ev_in != nullptr) {
+                    const size_t nb = (size_t) hpp->n * (hpp->out_fp16 ? sizeof(uint16_t) : sizeof(float));
+                    if (cudaMemcpyAsync(hpp->mixer, F->helper.pf_out(sl), nb, cudaMemcpyHostToDevice, S->xs_in) ==
+                            cudaSuccess &&
+                        cudaEventRecord(hpp->ev_in, S->xs_in) == cudaSuccess) {
+                        hpp->in_copied = true;
+                    }
+                }
             });
         }
         S->mark("plan", s);
