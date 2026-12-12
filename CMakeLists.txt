@@ -775,12 +775,24 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/ds4_multi_attn_plan_test.cpp")
   target_link_libraries(ds4_multi_attn_plan_test PRIVATE maya_warnings)
   add_test(NAME ds4_multi_attn_plan_test COMMAND ds4_multi_attn_plan_test)
 endif()
+# CPU-only deterministic miss-stream split, independent of CUDA availability.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/ds4_miss_stream_test.cpp")
+  add_executable(ds4_miss_stream_test EXCLUDE_FROM_ALL tests/ds4_miss_stream_test.cpp)
+  target_link_libraries(ds4_miss_stream_test PRIVATE maya_warnings)
+  add_test(NAME ds4_miss_stream_test COMMAND ds4_miss_stream_test)
+endif()
 # DeepSeek's prompt-path and memory rules (src/ds4/ds4_prompt_mem.hpp; pure functions, CPU only, so a build without
 # the suite builds it by name)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/ds4_prompt_mem_test.cpp")
   add_executable(ds4_prompt_mem_test EXCLUDE_FROM_ALL tests/ds4_prompt_mem_test.cpp)
   target_link_libraries(ds4_prompt_mem_test PRIVATE maya_warnings)
   add_test(NAME ds4_prompt_mem_test COMMAND ds4_prompt_mem_test)
+endif()
+# DS4_DSPARK_SAMPLE=1's speculative sampling rule is exact, and the multi-draft record (src/ds4/ds4_draft_q.hpp); CPU only.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/ds4_dspark_sample_test.cpp")
+  add_executable(ds4_dspark_sample_test EXCLUDE_FROM_ALL tests/ds4_dspark_sample_test.cpp)
+  target_link_libraries(ds4_dspark_sample_test PRIVATE maya_warnings)
+  add_test(NAME ds4_dspark_sample_test COMMAND ds4_dspark_sample_test)
 endif()
 # DeepSeek CPU-row startup selection policy and native-experts OFF symbol (no GPU or ggml dependency).
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/ds4_cpu_prepare_rows_test.cpp")
@@ -1389,6 +1401,18 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     target_link_libraries(ds4_gguf_test PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target})
     if(MAYA_ENABLE_HIP)
       target_link_libraries(ds4_gguf_test PRIVATE maya_mmq)
+    endif()
+    # MAYA_DS4_Q8MV_NC32: the wide (17 to 32 columns) Q8_0 GEMV against two calls of at most 16, bit for bit, and its times
+    # (CUDA, compute capability 8.0+; needs a GPU, no model; built by name)
+    if(MAYA_ENABLE_CUDA)
+      add_executable(ds4_q8mv_nc32_test EXCLUDE_FROM_ALL tests/ds4_q8mv_nc32_test.cu src/ds4/ds4_gguf.cu
+                                        src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_iq.cu src/ds4/ds4_iq_cpu.cpp
+                                        src/ds4/ds4_kernels.cu src/ds4/ds4_lane_parity.cpp src/ds4/ds4_host_ar.cpp)
+      target_include_directories(ds4_q8mv_nc32_test PRIVATE ${_maya_gpu_include_directories} third_party/ggml)
+      if(NOT MSVC)
+        target_compile_options(ds4_q8mv_nc32_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-ffp-contract=off>)
+      endif()
+      target_link_libraries(ds4_q8mv_nc32_test PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target})
     endif()
     # route_publish's count (issue #501): a host-free layer's routes counted on the device, the picks bit for bit as
     # without it (needs a GPU, no model)

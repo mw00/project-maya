@@ -33,6 +33,7 @@
 #include "ds4_lane_wave.hpp"
 #include "ds4_peer_cuda_compat.cuh"  // (the HIP names the peer all-reduce uses, on CUDA)
 #include "ds4_peer_vmm.hpp"          // (MAYA_DS4_PEER_VMM: peer access per allocation, not per context)
+#include "ds4_draft_q.hpp"          // (DS4_DSPARK_SAMPLE with --parallel: which q a conversation's drafts were drawn from)
 #include "ds4_lt.hpp"
 #include "ds4_marks.hpp"
 #include "ds4_markov_q8.hpp"
@@ -53,6 +54,8 @@
 #include "ds4_tp_kind.hpp"
 #include "ds4_store.hpp"
 #include "ds4_vision.cuh"
+#define DS4_MISS_STREAM_SIDECAR 1
+#include "ds4_miss_stream.inc"   // (DS4_MISS_STREAM: some CPU-lane experts of a request on a helper GPU)
 #include "maya/kernels/cpu/exl3_cpu.hpp"
 #include "maya/kernels/exl3.hpp"
 #include "maya/kernels/f16_bits.hpp"
@@ -640,6 +643,18 @@ struct Dev {
     unsigned* pf_stop = nullptr;
     unsigned pf_tok = 0;
     int pf_blocks = 0;
+    struct MbState {
+        float *h = nullptr, *h2 = nullptr, *mix = nullptr;
+        float *a_pre = nullptr, *a_post = nullptr, *a_comb = nullptr;
+        float *f_pre = nullptr, *f_post = nullptr, *f_comb = nullptr, *pre = nullptr;
+        float *glog_a = nullptr, *rw = nullptr, *moe_out = nullptr, *sh_out = nullptr, *ed = nullptr;
+        int *ridx = nullptr, *grp_start = nullptr, *grp_ent = nullptr, *n_groups = nullptr, *cpu_any = nullptr;
+        unsigned long long *plan_ptr = nullptr, *grp_ptr = nullptr;
+        unsigned* hc_cnt = nullptr;
+    } mb;
+    cudaStream_t st_b = nullptr, st2_b = nullptr;
+    cudaEvent_t hc_go_b = nullptr, hc_done_b = nullptr, ev_front_a = nullptr, ev_front_b = nullptr, ev_done_b = nullptr;
+    bool mb_ready = false;
     size_t free0 = 0, total = 0, weights = 0, experts = 0, caches = 0, scratch = 0;
     // (#1026) the VRAM this PC's start and requests allocate after the experts' plan (measured, kept in
     // <pack>/vram-late.txt): kept free beside the reserve, so the reserve is what stays free; late_kept: the file's
@@ -667,6 +682,19 @@ struct Dev {
     // (DS4_MULTI_ATTN) the window's rows' indexer keys, a conversation's own array a row (index_score_rows):
     // the pinned rows the host fills, d_ikrow their upload
     const void** h_ikrow = nullptr, ** d_ikrow = nullptr;
+    int n_p2p = 0;
+    int p2p_h[kMaxP2p] = {-1, -1, -1, -1};
+    int h_to_p2p[kMaxHlpSlots] = {-1, -1, -1, -1, -1, -1, -1, -1};
+    cudaStream_t st_p2p = nullptr;
+    cudaEvent_t ev_p2p_go = nullptr;
+    cudaEvent_t ev_p2p_done = nullptr;
+    unsigned* p2p_host_seq = nullptr;
+    unsigned* p2p_dev_seq = nullptr;
+    P2pTimeoutRec* p2p_timeout = nullptr;
+    float* p2p_out[kMaxP2p] = {};
+    unsigned* p2p_flags[kMaxP2p] = {};
+    P2pStepMeta* p2p_meta = nullptr;
+    P2pStepScratch* p2p_scratch = nullptr;
     // the expert profile's routes of the host-free layers this device leads ([nl + n_mtp][n_exp], route_publish's
     // count): such a layer's picks never reach the host, where the profile is counted (issue #501: the DSpark blocks,
     // every expert of theirs in VRAM, were never counted); added to the profile when it is saved
@@ -950,6 +978,11 @@ struct Layer {
     std::vector<uint8_t*> helper;               // expert -> its blob in the helper GPU's pool (DS4_HELPER), or null:
                                                 //   chosen among those without a VRAM slot, never one after (cache_queue)
     unsigned long long* helper_tab = nullptr;   // the same on the helper GPU (0: not its; null: none of the layer's)
+    // (several helpers) htabs[h]: that helper's table (null: none of the layer's experts); hown[e]: the helper that
+    // holds expert e (255: none); helper_tab: the first non-null of htabs, the marker that the layer has helper jobs
+    std::vector<unsigned long long*> htabs;
+    std::vector<uint8_t> hown;
+    uint8_t* hown_dev = nullptr;
     // the helper's recent slots (DS4_HELPER_RECENT): hr_n blobs of its pool from hr_base, each a copy of a CPU-lane
     // expert the layer used lately (hr_exp: -1 none; hr_fill: the expert a fill is bringing, -1 none) - its file parts
     // stay where they are, so one goes out by its table entry alone, the least recently used first (hr_stamp: the tick
@@ -1114,12 +1147,14 @@ struct Group {
 };
 
 constexpr int kMaxL = 64;   // layers (the trunk's and the drafter's) a window plan covers
+static_assert(kWin <= gf::kMaxWinTokens, "expert grouping must cover every window row");
+static_assert(kRing >= 2 * kMaxL, "TBO requires two mailbox slots per layer");
 
 // what a window's layers need from the host, decided before they run (threads enqueue the layers concurrently): the
 // mailbox seq of each layer (async: the device publishes its routing), the indexer's selection sizes and the candidate
 // blocks as each layer sees them, the window's hand-off seq
 struct WinPlan {
-    bool par = false, async = false;
+    bool par = false, async = false, p2p = false;
     unsigned win = 0;
     int k = 0;              // (a run of chunks) the chunk's index: its hand-off slot k % 2
     // (a run of chunks) the chunk's rows whose states before them the layers keep: row snap_t[i] into the layers'
@@ -1135,6 +1170,7 @@ struct WinPlan {
     int rseq[kWin] = {};
     int64_t rpos[kWin] = {};
     unsigned seq[kMaxL] = {};
+    uint8_t p2p_mask[kMaxL] = {};
     int topk[kMaxL][kWin] = {}, cand[kMaxL][kWin] = {};
 };
 
@@ -1363,6 +1399,7 @@ struct Model::Impl {
     };
     // the prior a layer's routing takes now: none where every expert is in VRAM (the same bonus for all would only
     // round the scores differently)
+    bool multi_tbo_now = false;   // (DS4_MULTI_TBO: this step's window split between the two micro-batches)
     float prior_for(const Layer& l) const { return prior_now > 0.0f && l.n_vram < l.n_exp ? prior_now : 0.0f; }
     // verify windows run: for the DSpark drafter's drafts, or for prompt lookup's (Options::lookup) without it
     bool spec_bufs() const { return g.n_mtp > 0 || o.lookup; }
@@ -1375,6 +1412,11 @@ struct Model::Impl {
     // verify()'s rule - a point at the draft for the drafter's argmax; and the chain they were drawn with (verify()
     // checks it is its own)
     maya::kernels::SpecList* d_specq = nullptr;
+    // DS4_DSPARK_SAMPLE=1 with --parallel (draft_multi): the q of each sampled conversation's drafts - a block of
+    // g.d_block kept lists a conversation (d_mq[seq * d_block + i] is draft i's), on the head device.  They wait there
+    // for the conversation's verify, which copies them to where its rows are; mq_rec says whose they are (ds4_draft_q.hpp)
+    maya::kernels::SpecList* d_mq = nullptr;
+    std::vector<DraftQRec> mq_rec;   // [conversation]
     std::vector<maya::kernels::SpecList> h_specq = std::vector<maya::kernels::SpecList>(kWin);
     bool drafts_q = false;
     float dq_temp = 0.0f, dq_top_p = 1.0f, dq_min_p = 0.0f;
@@ -1418,7 +1460,7 @@ struct Model::Impl {
     // drafts a round either way); DS4_DSPARK_QTEMP=f: those draws at f x the request's temperature (any q keeps the
     // rule exact); DS4_DSPARK_MAX=n: at most n drafts a round; DS4_DSPARK_DUMP=file: the drafter's inputs and outputs
     // (tools/ds4/dspark_ref.py checks them against DeepSeek's checkpoint)
-    bool sample_drafts = std::getenv("DS4_DSPARK_SAMPLE") != nullptr && std::atoi(std::getenv("DS4_DSPARK_SAMPLE")) != 0;
+    bool sample_drafts = ds4_env("DS4_DSPARK_SAMPLE") != nullptr && std::atoi(ds4_env("DS4_DSPARK_SAMPLE")) != 0;
     float q_temp_scale = std::getenv("DS4_DSPARK_QTEMP") ? (float) std::atof(std::getenv("DS4_DSPARK_QTEMP")) : 1.0f;
     int max_drafts = std::getenv("DS4_DSPARK_MAX") ? std::atoi(std::getenv("DS4_DSPARK_MAX")) : 0;
     // DS4_DSPARK_LAZY=0: the drafter's head, markov steps and confidences on every row of its block (else only the
@@ -1731,30 +1773,57 @@ struct Model::Impl {
     // waits for that flag and adds the sums into its answer (helper_answer) - no CUDA call on the service thread, which
     // the devices wait on.  A CUDA error on it, or no answer in kHelperWaitMs: the CPU lane takes its picks from then
     // on (helper_dead; st.helper_fallback)
-    int helper_id = -1;
+    // one helper GPU (DS4_HELPER=a,b,c: each its own pool, stream, scratch, flags and answers - all on this class)
+    struct HelperCtx {
+        int idx = 0;                                  // its place in hlp (Layer::htabs / hown index by it)
+        int id = -1;                                  // its CUDA device
+        size_t cap = 0, used = 0;
+        size_t prof = 0;                              // (of used: profiled experts; the rest recent slots or reserved slack)
+        int n = 0;                                    // experts it holds
+        uint8_t* pool = nullptr;
+        cudaStream_t st = nullptr;
+        unsigned long long* plan = nullptr;           // device [kWin][kPicks]: a request's picks it holds (0: not its)
+        float *w = nullptr, *x = nullptr, *h = nullptr;   // device: their weights, the tokens' x, h
+        // (a window of T > 1: its picks grouped by expert, each read once for its tokens - gg::win_experts' scratch)
+        float *hw = nullptr, *part = nullptr;         // [kWin * kPicks][n_ff], [..][dim]
+        unsigned long long* grp_ptr = nullptr;        // [kWin * kPicks]
+        int *grp_start = nullptr, *grp_ent = nullptr, *n_groups = nullptr;
+        std::vector<void*> allocs;                    // (its device memory: the pool, its scratch, the layers' tables)
+        unsigned* flags = nullptr;                    // host-mapped: [kRing] took, [kRing] answered (the seq), then quit
+        float* res = nullptr;                         // host-mapped [kRing][kWin][dim]: a token's weighted sum of its picks
+        bool integrated = false;                      // an integrated GPU's pool is host RAM: reserved in the RAM budgets
+        uint64_t pending = 0;                         // ... until its upload has filled it
+        bool p2p = false;
+        int p2p_idx = -1;
+        P2pHelHdr* p2p_hdr = nullptr;
+        unsigned* p2p_x_seq = nullptr;
+        float* p2p_x = nullptr;
+        size_t p2p_x_stride = 0;
+        uint64_t* p2p_state = nullptr;
+    };
+    std::deque<HelperCtx> hlp;
+    bool helper_cfg() const { return !hlp.empty() && hlp[0].id >= 0; }
+    size_t helper_cap_total() const {
+        size_t s = 0;
+        for (const HelperCtx& H : hlp) s += H.cap;
+        return s;
+    }
+    // (its table of a layer: none when it holds none of its experts; the cross-engine helper's one marker for helper 0)
+    static unsigned long long* htab_of(const Layer& l, const HelperCtx& H) {
+        return (size_t) H.idx < l.htabs.size() ? l.htabs[(size_t) H.idx] : (H.idx == 0 ? l.helper_tab : nullptr);
+    }
+    static bool helper_owned_by(const Layer& l, int e, const HelperCtx& H) {
+        return !l.helper.empty() && l.helper[(size_t) e] != nullptr &&
+               (l.hown.empty() || (int) l.hown[(size_t) e] == H.idx);
+    }
     bool helper_shared = false;   // opt-in: helper GPU also owns DSpark blocks, never target layers
-    size_t helper_cap = 0, helper_used = 0;
-    size_t helper_prof = 0;                       // (of helper_used: profiled experts; the rest recent slots or reserved slack)
-    int helper_n = 0;                             // experts it holds
+    int helper_n = 0;             // experts all helpers hold
     std::atomic<bool> helper_dead{false};
-    uint8_t* helper_pool = nullptr;
-    cudaStream_t helper_st = nullptr;
-    unsigned long long* helper_plan = nullptr;    // device [kWin][kPicks]: a request's picks it holds (0: not its)
-    float *helper_w = nullptr, *helper_x = nullptr, *helper_h = nullptr;   // device: their weights, the tokens' x, h
-    // (a window of T > 1: its picks grouped by expert, each read once for its tokens - gg::win_experts' scratch)
-    float *helper_hw = nullptr, *helper_part = nullptr;                    // [kWin * kPicks][n_ff], [..][dim]
-    unsigned long long* helper_grp_ptr = nullptr;                          // [kWin * kPicks]
-    int *helper_grp_start = nullptr, *helper_grp_ent = nullptr, *helper_n_groups = nullptr;
-    std::vector<void*> helper_allocs;             // (its device memory: the pool, its scratch, the layers' tables)
-    unsigned* helper_flags = nullptr;             // host-mapped: [kRing] took, [kRing] answered (the seq), then quit
-    float* helper_res = nullptr;                  // host-mapped [kRing][kWin][dim]: a token's weighted sum of its picks
     static constexpr double kHelperWaitMs = 10000.0;
     static constexpr double kHelperIdleMs = 5000.0;   // (its stream's work, waited for at a check's end and teardown)
     bool helper_keep = false;                     // its stream did not finish at the end: no memory freed under it
     // an integrated helper's pool is host RAM: reserved from helper_open on in every load-time RAM budget (ram_room),
     // until its upload has filled it (an allocation alone may not commit the pages ram_avail would see)
-    uint64_t helper_pending = 0;
-    bool helper_integrated = false;
     // its stream's requests in seq order (a take waits for its own: one later than one still to come would hold the
     // stream - the devices' threads enqueue their layers at once in threads mode), from the window's plan, by its own
     // thread (helper_loop) beside the devices' threads
@@ -1763,6 +1832,8 @@ struct Model::Impl {
         unsigned seq;
         int T;
         bool tables = false;   // (not a request: the recent slots' table updates the last tick made - hr_tables)
+        bool p2p = false;
+        uint8_t p2p_mask = 0u;
     };
     std::mutex hq_mu;
     std::condition_variable hq_cv;
@@ -1777,7 +1848,18 @@ struct Model::Impl {
     // at a window's end: the host's l.helper at the tick, the helper's table by a 'tables' job the tick puts in hq
     // before the next window's requests (helper_tables, on the helper's stream before their takes)
     int hr_want = 0, hr_need = 2, hr_win = 8, hr_fills = 2;   // (helper_parse: whole numbers in range, else refused)
-    static constexpr int kHrQueued = 8;   // fills queued or under way at most (the rest wait for a later tick)
+    // fills queued or under way at most (the rest wait for a later tick); DS4_HELPER_RECENT_QUEUE (default 8, 1-256)
+    static int hr_queue_env() {
+        const char* v = ds4_env("DS4_HELPER_RECENT_QUEUE");
+        return v != nullptr ? std::clamp(std::atoi(v), 1, 256) : 8;
+    }
+    const int kHrQueued = hr_queue_env();
+    // DS4_HELPER_RECENT_DMA=1: a fill DMA'd from its pinned RAM copy, no stage
+    static bool hr_dma_env() {
+        const char* v = ds4_env("DS4_HELPER_RECENT_DMA");
+        return v != nullptr && std::atoi(v) != 0;
+    }
+    const bool hr_dma = hr_dma_env();
     unsigned hr_clock = 0;
     struct HrFill {
         int layer = 0, slot = 0, e = 0;
@@ -1794,21 +1876,128 @@ struct Model::Impl {
     uint8_t* hr_stage = nullptr;     // pinned: a fill's blob on its way
     size_t hr_host = 0;              // the recent slots' pinned host bytes (the staging, the layers' mirrors)
     std::atomic<bool> hr_busy{false};      // a fill's copy that did not finish: no more fills, the stage and pool kept
+    // DS4_HELPER_RECENT_RR=1: hr_tick's layers from a rotating start (hr_rr_cur), so a full fill queue (kHrQueued)
+    // does not always turn away the same late layers; hr_tick's scratch is the decode thread's
+    const bool hr_rr = [] {
+        const char* v = ds4_env("DS4_HELPER_RECENT_RR");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    size_t hr_rr_cur = 0;
+    std::vector<int> hr_cnt_buf, hr_want_buf;
+    std::vector<char> hr_seen_buf;
     std::atomic<bool> hr_tab_rec{true};    // the last 'tables' job has run (recorded hr_tab_ev); false while queued
     std::vector<int> hr_tables;      // (hq_mu) the layers whose hr_mirror the next 'tables' job copies
     std::thread helper_th;
+    // DS4_MISS_STREAM=1 (off by default; ds4_miss_stream.inc): a request's CPU-lane experts that have a pinned RAM copy
+    // split between the CPU lane and a helper GPU (DS4_MISS_STREAM_HELPER: its place in the helpers' list, else the
+    // newest architecture), which copies each over its link into a transient VRAM slot and computes it there - by the
+    // fixed costs DS4_MISS_STREAM_CPU_MS / _GPU_MS, from DS4_MISS_STREAM_MIN (2) distinct experts on; _FORCE=1: all of
+    // them (tests).  The sums are the GPU's, not the CPU lane's: not bit for bit.  A job that does not end cleanly in
+    // kMissWaitMs: the CPU lane computes its experts, no more jobs, and (ms_busy) no RAM-tier slot changes its expert
+    // and no RAM copy is freed, since a copy still under way may read them
+    // DS4_MISS_STREAM=<n> | all: up to kMaxMsLinks helpers at once, a link each (its own state, worker and split cost;
+    // DS4_MISS_STREAM_HELPER=<i>[,<i>..]: these helpers in this order, DS4_MISS_STREAM_GPU_MS=<ms>[,<ms>..]: a link each).
+    // A link whose job does not end cleanly stops alone; the others and the CPU lane go on (ms_busy: any of them)
+    static constexpr int kMaxMsLinks = 4;
+    struct MsLink {
+        std::shared_ptr<ds4_miss_stream::State> S;
+        std::thread th;
+        int helper = -1;       // its place in hlp
+        double gpu_ms = 0.42;  // the split's cost of an expert on it
+        double fixed_ms = 0.0; // ... and of a job on it before its first expert (DS4_MISS_STREAM_FIXED_MS)
+        std::vector<std::pair<int, int>> picks;   // (expert, t * kPicks + i): the request's picks it took
+        unsigned seq = 0, tmask = 0;
+        bool sent = false;     // the request has a job on it
+        double wait_ms = 0.0;
+    };
+    // DS4_MISS_STREAM_STATS=<n>: the links' counts said every n jobs (1: every 1000) - a run that is killed never
+    // reaches the end's; they are said when a job does not answer, whatever this is
+    int ms_stats_n = 0;
+    // DS4_MISS_STREAM_SLOTS=<n> (6; 2 .. 8): a link's transient weight slots - its copy engine runs that many experts
+    // ahead of its kernels, which share the GPU with the helper's own.  Past two, only out of VRAM that is free
+    // beyond kMissHeadroom: a GPU short of it gets fewer, said
+    int ms_slots = 6;
+    static constexpr size_t kMissHeadroom = (size_t) 256 << 20;
+    void ms_stats_say() const {
+        for (const MsLink& lk : ms_links) {
+            const ds4_miss_stream::State& S = *lk.S;
+            const uint64_t jobs = S.stat_layers.load();
+            // (avg_job_ms: the worker's time in a job, from taking it to its end on the device; ms_per_exp: that
+            //  an expert; avg_wait_ms: what the service thread still waited after its own part)
+            const uint64_t ge = S.stat_gpu_exp.load();
+            const double job_ms = (double) S.stat_job_ns.load() / 1e6;
+            std::fprintf(stderr, "ds4: miss-stream[h=%d GPU %d] stats: layers=%llu gpu_exp=%llu fallbacks=%llu "
+                                 "avg_job_ms=%.3f ms_per_exp=%.3f avg_wait_ms=%.3f slots=%d%s\n",
+                         lk.helper, S.dev_id, (unsigned long long) jobs, (unsigned long long) ge,
+                         (unsigned long long) S.stat_fallbacks.load(), jobs > 0 ? job_ms / (double) jobs : 0.0,
+                         ge > 0 ? job_ms / (double) ge : 0.0, jobs > 0 ? lk.wait_ms / (double) jobs : 0.0,
+                         S.ring_n,
+                         S.busy.load() ? " (takes no more jobs)" : "");
+            if (S.busy.load())   // (the job it stopped at: whether its worker ever came back)
+                std::fprintf(stderr, "ds4: miss-stream[h=%d GPU %d]: its last job %s %s\n", lk.helper, S.dev_id,
+                             S.done.load(std::memory_order_acquire) == lk.seq ? "ended, at" : "has not ended: at",
+                             ds4_miss_stream::stage_name(S.stage.load(std::memory_order_relaxed)));
+        }
+        std::fprintf(stderr, "ds4: miss-stream stats: layers=%llu cpu_exp=%llu links=%zu\n",
+                     (unsigned long long) ms_stat_layers, (unsigned long long) ms_stat_cpu_exp, ms_links.size());
+    }
+    std::vector<MsLink> ms_links;   // (set at load before the service thread starts, then its alone)
+    int ms_want = 0, ms_min = 2, ms_force = 0;
+    double ms_cpu_ms = 0.25;
+    std::vector<double> ms_gpu_ms, ms_fixed_ms;   // (ms_take: the links that take jobs)
+    std::atomic<bool> ms_busy{false};
+    bool ms_keep = false;   // (the end) a link busy: the RAM copies stay
+    static constexpr double kMissWaitMs = 5000.0;
+    static constexpr size_t kMissReserve = (size_t) 64 << 20;   // off its helper's pool: the slots and scratch
+    std::vector<ds4_miss_stream::SplitEntry> ms_ent;
+    uint64_t ms_stat_layers = 0, ms_stat_cpu_exp = 0;
     // DS4_WARM_CAP_GB=<n>: the load's host share of the experts - read ahead into the page cache, or copied - at most n GB
     // (with DS4_HELPER required: the pool, this and the margin are the run's budget, named, not what RAM looks free)
     double warm_cap = -1;
     uint64_t ram_room() const {
         const uint64_t a = ram_avail();
-        return a == ~uint64_t{0} ? a : a > helper_pending ? a - helper_pending : 0;
+        uint64_t pend = 0;
+        for (const HelperCtx& H : hlp) pend += H.pending;
+        return a == ~uint64_t{0} ? a : a > pend ? a - pend : 0;
     }
     // the last request the service thread answered (host-mapped): how far behind it is, for the device's own answers
     // (DS4_SELF_ANSWER=0: the device always waits for the service thread's, as before)
     unsigned* lane_done = nullptr;
     bool self_answer = std::getenv("DS4_SELF_ANSWER") == nullptr || std::atoi(std::getenv("DS4_SELF_ANSWER")) != 0;
     unsigned seq_issued = 0;
+    int p2p_mode = 0;
+    // a request's rows the P2P helper path takes at most, and the rows a slot of its x and output rings holds: a
+    // window of more stays on the host path (plan_window)
+    static constexpr int kP2pRows = kWin < 32 ? kWin : 32;
+    int p2p_verify_force = -1;
+    std::atomic<bool> p2p_ready{false};
+    int p2p_hown_batch_mode = 0;
+    uint8_t* p2p_hown_stage = nullptr;
+    size_t p2p_hown_stride = 0;
+    cudaEvent_t p2p_hown_ev = nullptr;
+    bool p2p_hown_ev_armed = false;
+    std::atomic<uint8_t> slot_p2p[kRing]{};
+    unsigned p2p_last_seq = 0;
+    struct P2pHelperStat {
+        std::atomic<uint64_t> p2p_steps{0};
+        std::atomic<uint64_t> host_steps{0};
+        std::atomic<uint64_t> fb_no_peer{0};
+        std::atomic<uint64_t> fb_helper_dead{0};
+        std::atomic<uint64_t> fb_non_mxfp4{0};
+        std::atomic<uint64_t> fb_not_ready{0};
+        std::atomic<uint64_t> fb_topology{0};
+        std::atomic<uint64_t> fb_mode_off{0};
+        std::atomic<uint64_t> fb_gate{0};
+    };
+    P2pHelperStat p2p_stat[2][kMaxHlpSlots];
+    std::atomic<uint64_t> p2p_ce_x_copies[2]{};
+    std::atomic<uint64_t> p2p_stamp_copies[2]{};
+    std::atomic<uint64_t> p2p_hdr_steps[2]{};
+    std::atomic<uint64_t> p2p_hlp_masked[2][kMaxHlpSlots]{};
+    std::atomic<uint64_t> p2p_timeouts[2]{};
+    uint64_t p2p_flag_to_ns = 2000000000ULL;
+    uint64_t p2p_hdr_to_ns = 10000000000ULL;
+    uint64_t p2p_host_to_ns = 15000000000ULL;
     std::atomic<int> layer_of[kRing];
     std::thread service;
     std::atomic<bool> quit{false};
@@ -1816,7 +2005,7 @@ struct Model::Impl {
     // a window of one through moe_gate_up / moe_down (DS4_MOE_TOKEN=0: win_experts, whose down rows run
     // before the wait for the CPU lane - the same bits, no faster)
     bool moe_token_path = std::getenv("DS4_MOE_TOKEN") == nullptr || std::atoi(std::getenv("DS4_MOE_TOKEN")) != 0;
-    int async_max_t = std::getenv("DS4_ASYNC_T") ? std::atoi(std::getenv("DS4_ASYNC_T")) : 16;   // windows up to this (16 = every window: a row's bits no longer depend on its window's size; 8 before - windows of 9-16 took the host-routed path, another rounding)
+    int async_max_t = std::getenv("DS4_ASYNC_T") ? std::atoi(std::getenv("DS4_ASYNC_T")) : kWin;   // all windows by default
     // a layer on one GPU with every expert in its VRAM leaves the host out of its decode: no CPU lane part to wait
     // for, so no mailbox seq and no wait - each wait is a round trip through the host (on Windows HIP, ~1 ms a
     // layer).  DS4_HOST_FREE=0: every layer through the host as before (the same tokens either way)
@@ -1844,6 +2033,15 @@ struct Model::Impl {
     // launches everywhere, as before - opt-in until measured (and built) on the cards it is for.  DS4_HC_FUSE's split
     // (with the pre norm) keeps its own launch
     int hc_ms = 0;
+    // DS4_TBO=1 (off by default): a verify window of T rows split in two micro-batches that run on two streams of the
+    // one GPU, so one's GEMVs run while the other waits for the CPU lane (layer_tbo_front / layer_tbo_back); one GPU,
+    // a GGUF's MXFP4 experts.  DS4_TBO_MIN_T=<N>: the smallest window it splits (default 5; 0 or less: none).  Read
+    // here, before the streams and the second batch's buffers are made: off, none is made
+    bool tbo_env = ds4_env("DS4_TBO") != nullptr && std::atoi(ds4_env("DS4_TBO")) != 0;
+    // DS4_MULTI_TBO=1 (with DS4_TBO=1; off by default): a --parallel step's window of several conversations splits between
+    // the two micro-batches at a conversation's end, each half attending to its own conversations (step_runs)
+    bool multi_tbo_env = ds4_env("DS4_MULTI_TBO") != nullptr && std::atoi(ds4_env("DS4_MULTI_TBO")) != 0;
+    int tbo_min_t = 5;
     // DS4_HEAD_COLS=<1..16>: a GGUF head's activations a pass (head_share; 8 by default, 4 before)
     int head_cols_gguf = 8;
     bool hc_mix_split_on(bool side, int T) const {
@@ -2132,9 +2330,14 @@ struct Model::Impl {
     // (DS4_HELPER) an integrated helper's pool, committed beside the layer devices' experts: all of DS4_HELPER_GB until
     // the pool is allocated, then what it took - which the OS's own count has by then, DS4_COMMIT_CAP_GB's never
     double helper_commit() const {
-        if (helper_id < 0 || !helper_integrated) return 0.0;
-        if (helper_pool == nullptr) return (double) helper_cap;
-        return std::getenv("DS4_COMMIT_CAP_GB") != nullptr ? (double) helper_used : 0.0;
+        if (!helper_cfg()) return 0.0;
+        double sum = 0.0;
+        const bool capped = std::getenv("DS4_COMMIT_CAP_GB") != nullptr;
+        for (const HelperCtx& H : hlp) {
+            if (!H.integrated) continue;
+            sum += H.pool == nullptr ? (double) H.cap : capped ? (double) H.used : 0.0;
+        }
+        return sum;
     }
     // a device whose allocations Windows charges to the commit: an integrated GPU (DS4_COMMIT_CAP_GB: any, tests)
     bool commit_charged(const Dev& d) const {
@@ -2626,11 +2829,13 @@ struct Model::Impl {
         hr_cv.notify_all();
         if (hr_th.joinable()) hr_th.join();
         if (hr_busy.load()) helper_keep = true;   // (a copy that did not finish: its stage and the pool stay)
+        ms_close();   // (DS4_MISS_STREAM: its worker ends, or is left with its own memory - ms_keep)
+        p2p_print_stats();
         helper_close();   // (before any memory its stream reads or writes goes: the requests, its flags and answers)
         if (hr_st != nullptr && !helper_keep) {   // (after the helper's stream: its last 'tables' job's hr_tab_ev)
             int cur = 0;
             cudaGetDevice(&cur);
-            if (cudaSetDevice(helper_id) == cudaSuccess) {
+            if (cudaSetDevice(hlp[0].id) == cudaSuccess) {
                 if (hr_fill_ev) cudaEventDestroy(hr_fill_ev);
                 if (hr_tab_ev) cudaEventDestroy(hr_tab_ev);
                 cudaStreamDestroy(hr_st);
@@ -2655,7 +2860,8 @@ struct Model::Impl {
         if (store)   // (the RAM store goes after this body: a run's copies still queued out of its slots end first)
             for (auto& c : chunks)
                 if (c) c->io.reset();
-        for (size_t i = 0; i < ram_chunks.size(); ++i) {
+        // (a copy out of them that never ended - a recent slot's fill, DS4_MISS_STREAM's - may still read them)
+        for (size_t i = 0; !(helper_keep || ms_keep) && i < ram_chunks.size(); ++i) {
             if (i < zc_chunk.size() && zc_chunk[i]) cudaHostUnregister(ram_chunks[i]);
             os::anon_free(ram_chunks[i], ram_chunk_bytes[i]);
         }
@@ -2674,8 +2880,22 @@ struct Model::Impl {
         if (rc_th.joinable()) rc_th.join();
         for (Dev& d : devs) {
             cudaSetDevice(d.id);
+            if (&d == &devs[0] && p2p_hown_ev) {
+                if (p2p_hown_ev_armed) (void) cudaEventSynchronize(p2p_hown_ev);
+                cudaEventDestroy(p2p_hown_ev);
+            }
             for (void* p : d.allocs) cudaFree(p);
+            if (d.ev_done_b) cudaEventDestroy(d.ev_done_b);
+            if (d.ev_front_b) cudaEventDestroy(d.ev_front_b);
+            if (d.ev_front_a) cudaEventDestroy(d.ev_front_a);
+            if (d.hc_done_b) cudaEventDestroy(d.hc_done_b);
+            if (d.hc_go_b) cudaEventDestroy(d.hc_go_b);
+            if (d.st2_b) cudaStreamDestroy(d.st2_b);
+            if (d.st_b) cudaStreamDestroy(d.st_b);
             if (d.st) cudaStreamDestroy(d.st);
+            if (d.ev_p2p_done) cudaEventDestroy(d.ev_p2p_done);
+            if (d.ev_p2p_go) cudaEventDestroy(d.ev_p2p_go);
+            if (d.st_p2p) cudaStreamDestroy(d.st_p2p);
             if (d.ev) cudaEventDestroy(d.ev);
         }
         if (!helper_keep)
@@ -3001,6 +3221,968 @@ struct Model::Impl {
                                  (vmm_why.empty() ? std::string("no room") : vmm_why) + ")").c_str() : "");
         p2p_todo.clear();
     }
+    bool p2p_on() const {
+        if (!p2p_ready.load(std::memory_order_relaxed)) return false;
+        if (helper_dead.load(std::memory_order_relaxed)) return false;
+        if (rh_cmp != 0 || rh_lead || helper_shared || devs.size() != 1 || helper_n == 0) return false;
+        if (p2p_verify_force >= 0) return p2p_verify_force != 0;
+        return p2p_mode == 1;
+    }
+
+    int p2p_arm_idx() const {
+        if (p2p_verify_force >= 0) return p2p_verify_force != 0 ? 1 : 0;
+        return p2p_on() ? 1 : 0;
+    }
+
+    uint8_t layer_peer_mask(const Layer& l) const {
+        if (devs.empty()) return 0u;
+        const Dev& d0 = devs[0];
+        uint8_t mask = 0u;
+        for (int pp = 0; pp < d0.n_p2p; ++pp) {
+            const HelperCtx& H = hlp[(size_t) d0.p2p_h[pp]];
+            if (htab_of(l, H) != nullptr) mask |= (uint8_t) (1u << pp);
+        }
+        return mask;
+    }
+
+    bool layer_p2p(const Layer& l, int T, bool wp_p2p, bool lead, uint8_t peer_mask) const {
+        if (!wp_p2p || !lead || l.helper_tab == nullptr || l.hown_dev == nullptr || peer_mask == 0u) return false;
+        if (T > kP2pRows) return false;   // (the plan's own rule, again: no request of more rows reaches the rings)
+        if (l.lay.fmt != gg::kFmtMXFP4) return false;
+        if (T == 1 && moe_token_path && !rh_late_on() && lane_class(l.il) >= 0 && ln_zc_nowait && zc_layer_full(l))
+            return false;
+        return true;
+    }
+
+    uint64_t p2p_device_timeout_count() const {
+        if (devs.empty() || devs[0].p2p_timeout == nullptr) return 0;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        uint64_t cnt = 0;
+        for (int idx = 0; idx <= devs[0].n_p2p && idx <= kMaxP2p; ++idx)
+            if (devs[0].p2p_timeout[idx].fired != 0u) ++cnt;
+        return cnt;
+    }
+
+    void p2p_dump_timeouts() const {
+        if (devs.empty() || devs[0].p2p_timeout == nullptr) return;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        for (int idx = 0; idx <= devs[0].n_p2p && idx <= kMaxP2p; ++idx) {
+            const volatile P2pTimeoutRec& r = devs[0].p2p_timeout[idx];
+            if (r.fired != 0u) {
+                const int slot = (int) r.slot;
+                const int current_layer = slot >= 0 && slot < kRing ? layer_of[slot].load(std::memory_order_acquire) : -1;
+                std::fprintf(stderr,
+                    "ds4: p2p-timeout-rec[%d] kind=%u gpu=CUDA%d peer=%d slot=%d current_layer=%d want_seq=%u got=%u elapsed_ms=%.1f\n",
+                    idx, (unsigned) r.kind, (int) r.gpu_id, (int) r.peer_idx, slot, current_layer,
+                    (unsigned) r.want_seq, (unsigned) r.got_val, (double) r.elapsed_ns / 1e6);
+            }
+        }
+    }
+
+    bool p2p_push_x(Dev& d, int T, int slot, unsigned sq, uint8_t peer_mask, cudaStream_t s, std::string& err) {
+        if (d.n_p2p <= 0 || d.st_p2p == nullptr || peer_mask == 0u) return true;
+        const int arm = p2p_arm_idx();
+        d.p2p_host_seq[slot] = sq;
+        CK(cudaEventRecord(d.ev_p2p_go, s));
+        CK(cudaStreamWaitEvent(d.st_p2p, d.ev_p2p_go, 0));
+        CK(cudaMemcpyAsync(d.p2p_dev_seq + slot, d.p2p_host_seq + slot, sizeof(unsigned), cudaMemcpyHostToDevice,
+                           d.st_p2p));
+        const size_t bytes = (size_t) T * (size_t) g.dim * sizeof(float);
+        int x_cnt = 0;
+        for (int pp = 0; pp < d.n_p2p; ++pp) {
+            if (((peer_mask >> pp) & 1u) == 0u) continue;
+            const HelperCtx& H = hlp[(size_t) d.p2p_h[pp]];
+            const cudaError_t xe = cudaMemcpyPeerAsync(H.p2p_x + (size_t) slot * kP2pRows * H.p2p_x_stride, H.id,
+                                                       d.x, d.id, bytes, d.st_p2p);
+            if (xe != cudaSuccess) {
+                p2p_dump_timeouts();
+                err = std::string("cudaMemcpyPeerAsync(p2p_x): ") + cudaGetErrorString(xe);
+                return false;
+            }
+            const cudaError_t pe = cudaMemcpyPeerAsync(H.p2p_x_seq + slot, H.id, d.p2p_dev_seq + slot, d.id,
+                                                       sizeof(unsigned), d.st_p2p);
+            if (pe != cudaSuccess) {
+                p2p_dump_timeouts();
+                err = std::string("cudaMemcpyPeerAsync(p2p_x_seq): ") + cudaGetErrorString(pe);
+                return false;
+            }
+            ++x_cnt;
+        }
+        CK(cudaEventRecord(d.ev_p2p_done, d.st_p2p));
+        p2p_ce_x_copies[arm].fetch_add((uint64_t) x_cnt, std::memory_order_relaxed);
+        p2p_stamp_copies[arm].fetch_add((uint64_t) x_cnt, std::memory_order_relaxed);
+        p2p_hdr_steps[arm].fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+
+    bool p2p_wait_x(Dev& d, cudaStream_t s, std::string& err) {
+        if (d.n_p2p <= 0 || d.ev_p2p_done == nullptr) return true;
+        CK(cudaStreamWaitEvent(s, d.ev_p2p_done, 0));
+        return true;
+    }
+
+    void p2p_count_step(const Layer& l, bool used_p2p, uint8_t peer_mask) {
+        if (hlp.empty()) return;
+        const int arm = p2p_arm_idx();
+        const bool dead = helper_dead.load(std::memory_order_relaxed);
+        const bool ready = p2p_ready.load(std::memory_order_relaxed);
+        const bool topo_ok = (rh_cmp == 0 && !rh_lead && !helper_shared && devs.size() == 1 && helper_n > 0);
+        const bool mxfp4 = (l.lay.fmt == gg::kFmtMXFP4);
+        for (size_t hi = 0; hi < hlp.size() && hi < (size_t) kMaxHlpSlots; ++hi) {
+            P2pHelperStat& st = p2p_stat[arm][hi];
+            if (used_p2p && hlp[hi].p2p && hlp[hi].p2p_idx >= 0 && ((peer_mask >> hlp[hi].p2p_idx) & 1u) != 0u) {
+                st.p2p_steps.fetch_add(1, std::memory_order_relaxed);
+            } else if (used_p2p && hlp[hi].p2p) {
+                continue;
+            } else {
+                st.host_steps.fetch_add(1, std::memory_order_relaxed);
+                if (!hlp[hi].p2p) st.fb_no_peer.fetch_add(1, std::memory_order_relaxed);
+                else if (dead) st.fb_helper_dead.fetch_add(1, std::memory_order_relaxed);
+                else if (!mxfp4) st.fb_non_mxfp4.fetch_add(1, std::memory_order_relaxed);
+                else if (!ready) st.fb_not_ready.fetch_add(1, std::memory_order_relaxed);
+                else if (!topo_ok) st.fb_topology.fetch_add(1, std::memory_order_relaxed);
+                else if (p2p_mode == 0) st.fb_mode_off.fetch_add(1, std::memory_order_relaxed);
+                else st.fb_gate.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    void p2p_print_stats() const {
+        if (hlp.empty()) return;
+        for (int arm = 1; arm >= 0; --arm) {
+            uint64_t any = 0;
+            for (size_t hi = 0; hi < hlp.size() && hi < (size_t) kMaxHlpSlots; ++hi)
+                any += p2p_stat[arm][hi].p2p_steps.load(std::memory_order_relaxed) +
+                       p2p_stat[arm][hi].host_steps.load(std::memory_order_relaxed);
+            if (any == 0) continue;
+            const char* aname = arm ? "ON" : "OFF";
+            const uint64_t dev_to = arm == 1 ? p2p_device_timeout_count() : 0ULL;
+            const uint64_t tot_to = p2p_timeouts[arm].load(std::memory_order_relaxed) + dev_to;
+            std::fprintf(stderr,
+                "ds4: p2p-ce arm=%s ce_x_copies=%llu stamp_copies=%llu p2p_hdr_steps=%llu timeouts=%llu\n",
+                aname,
+                (unsigned long long) p2p_ce_x_copies[arm].load(std::memory_order_relaxed),
+                (unsigned long long) p2p_stamp_copies[arm].load(std::memory_order_relaxed),
+                (unsigned long long) p2p_hdr_steps[arm].load(std::memory_order_relaxed),
+                (unsigned long long) tot_to);
+            for (size_t hi = 0; hi < hlp.size() && hi < (size_t) kMaxHlpSlots; ++hi) {
+                const P2pHelperStat& st = p2p_stat[arm][hi];
+                const uint64_t masked = p2p_hlp_masked[arm][hi].load(std::memory_order_relaxed);
+                std::fprintf(stderr,
+                    "ds4: p2p-stats helper=%zu CUDA%d p2p_mode=%s arm=%s p2p_steps=%llu host_steps=%llu masked_steps=%llu timeouts=%llu "
+                    "fallbacks(no_peer=%llu,helper_dead=%llu,non_mxfp4=%llu,not_ready=%llu,topology=%llu,mode_off=%llu,gate=%llu)\n",
+                    hi, hlp[hi].id, hlp[hi].p2p ? "p2p" : "host", aname,
+                    (unsigned long long) st.p2p_steps.load(std::memory_order_relaxed),
+                    (unsigned long long) st.host_steps.load(std::memory_order_relaxed),
+                    (unsigned long long) masked,
+                    (unsigned long long) tot_to,
+                    (unsigned long long) st.fb_no_peer.load(std::memory_order_relaxed),
+                    (unsigned long long) st.fb_helper_dead.load(std::memory_order_relaxed),
+                    (unsigned long long) st.fb_non_mxfp4.load(std::memory_order_relaxed),
+                    (unsigned long long) st.fb_not_ready.load(std::memory_order_relaxed),
+                    (unsigned long long) st.fb_topology.load(std::memory_order_relaxed),
+                    (unsigned long long) st.fb_mode_off.load(std::memory_order_relaxed),
+                    (unsigned long long) st.fb_gate.load(std::memory_order_relaxed));
+            }
+        }
+    }
+
+    int helper_owner_at(const Layer& l, int e) const {
+        if (l.helper.empty() || l.helper[(size_t) e] == nullptr) return -1;
+        return !l.hown.empty() ? (int) l.hown[(size_t) e] : 0;
+    }
+
+    void p2p_sync_hown(int il = -1, cudaStream_t s_override = nullptr) {
+        if (!p2p_ready.load(std::memory_order_relaxed) || devs.empty()) return;
+        Dev& d0 = devs[0];
+        int cur = 0;
+        cudaGetDevice(&cur);
+        cudaSetDevice(d0.id);
+        cudaStream_t st_u = s_override != nullptr ? s_override : d0.st;
+        const int i0 = il >= 0 ? il : 0;
+        const int i1 = il >= 0 ? il + 1 : (int) L.size();
+        std::vector<uint8_t> buf;
+        for (int i = i0; i < i1; ++i) {
+            Layer& l = L[(size_t) i];
+            if (l.hown_dev == nullptr || l.n_exp <= 0) continue;
+            buf.resize((size_t) l.n_exp);
+            for (int e = 0; e < l.n_exp; ++e) {
+                const int ho = helper_owner_at(l, e);
+                buf[(size_t) e] = (ho >= 0 && ho < (int) hlp.size()) ? (uint8_t) ho : (uint8_t) 255;
+            }
+            cudaMemcpyAsync(l.hown_dev, buf.data(), (size_t) l.n_exp, cudaMemcpyHostToDevice, st_u);
+        }
+        if (s_override == nullptr) cudaStreamSynchronize(st_u);
+        cudaSetDevice(cur);
+    }
+    void p2p_sync_hown_batch(const std::vector<int>& layers) {
+        if (!p2p_ready.load(std::memory_order_relaxed) || devs.empty() || layers.empty() || !p2p_hown_stage) return;
+        auto checked = [](cudaError_t e) {
+            if (e != cudaSuccess) {
+                std::fprintf(stderr, "ds4: p2p hown batch: %s\n", cudaGetErrorString(e));
+                std::abort();
+            }
+        };
+        int cur = 0;
+        checked(cudaGetDevice(&cur));
+        Dev& d0 = devs[0];
+        checked(cudaSetDevice(d0.id));
+        if (p2p_hown_ev_armed) checked(cudaEventSynchronize(p2p_hown_ev));
+        for (int il : layers) {
+            Layer& l = L[(size_t) il];
+            if (!l.hown_dev || l.n_exp <= 0) continue;
+            uint8_t* dst = p2p_hown_stage + (size_t) il * p2p_hown_stride;
+            for (int e = 0; e < l.n_exp; ++e) {
+                const int ho = helper_owner_at(l, e);
+                dst[e] = (ho >= 0 && ho < (int) hlp.size()) ? (uint8_t) ho : (uint8_t) 255;
+            }
+            checked(cudaMemcpyAsync(l.hown_dev, dst, (size_t) l.n_exp, cudaMemcpyHostToDevice, d0.st));
+        }
+        if (p2p_hown_batch_mode == 1) {
+            checked(cudaEventRecord(p2p_hown_ev, d0.st));
+            if (d0.st_b) checked(cudaStreamWaitEvent(d0.st_b, p2p_hown_ev, 0));
+            p2p_hown_ev_armed = true;
+        } else {
+            checked(cudaStreamSynchronize(d0.st));
+            p2p_hown_ev_armed = false;
+        }
+        checked(cudaSetDevice(cur));
+    }
+
+    P2pPub make_p2p_pub(const Layer& l, int slot, uint8_t peer_mask) const {
+        P2pPub pub{};
+        const Dev& d0 = devs[0];
+        if (d0.n_p2p <= 0 || d0.p2p_meta == nullptr || l.hown_dev == nullptr || peer_mask == 0u) return pub;
+        pub.meta = d0.p2p_meta + slot;
+        pub.scratch = d0.p2p_scratch + slot;
+        pub.hown = l.hown_dev;
+        pub.nh = std::min((int) hlp.size(), kMaxHlpSlots);
+        pub.n_p2p = d0.n_p2p;
+        pub.peer_mask = peer_mask;
+        for (int hi = 0; hi < pub.nh; ++hi) pub.h_to_p2p[hi] = d0.h_to_p2p[hi];
+        for (int pp = 0; pp < d0.n_p2p; ++pp) {
+            const HelperCtx& H = hlp[(size_t) d0.p2p_h[pp]];
+            pub.hdr[pp] = H.p2p_hdr + slot;
+        }
+        return pub;
+    }
+
+    gg::P2pWait make_p2p_wait(int slot, unsigned sq) const {
+        const Dev& d0 = devs[0];
+        gg::P2pWait pw{};
+        pw.h_tmask = d0.p2p_meta[slot].h_tmask;
+        pw.host_cpu = &d0.p2p_meta[slot].host_cpu;
+        pw.host_hlp = &d0.p2p_meta[slot].host_hlp;
+        pw.peer_mask_dev = &d0.p2p_meta[slot].peer_mask;
+        pw.host_seq = &resps[slot].seq;
+        pw.host_done = lane_done;
+        pw.seq = sq;
+        pw.k_ring_half = kRing / 2;
+        pw.n_p2p = d0.n_p2p;
+        pw.slot = slot;
+        pw.gpu_id = d0.id;
+        for (int pp = 0; pp < d0.n_p2p; ++pp) pw.p2p_flags[pp] = d0.p2p_flags[pp] + slot;
+        pw.timeout = (gg::P2pTimeoutSlot*) d0.p2p_timeout;
+        pw.flag_timeout_ns = p2p_flag_to_ns;
+        pw.host_timeout_ns = p2p_host_to_ns;
+        return pw;
+    }
+
+    gg::P2pComb make_p2p_comb(int slot) const {
+        const Dev& d0 = devs[0];
+        gg::P2pComb pc{};
+        pc.h_tmask = d0.p2p_meta[slot].h_tmask;
+        pc.host_cpu = &d0.p2p_meta[slot].host_cpu;
+        pc.nh = std::min((int) hlp.size(), gg::kP2pMaxHlp);
+        for (int hi = 0; hi < pc.nh; ++hi) {
+            const HelperCtx& H = hlp[(size_t) hi];
+            if (H.p2p && H.p2p_idx >= 0) {
+                pc.h_ptr[hi] = d0.p2p_out[H.p2p_idx] + (size_t) slot * kP2pRows * (size_t) g.dim;
+                pc.h_stride[hi] = (size_t) g.dim;
+            } else {
+                pc.h_ptr[hi] = H.res + (size_t) slot * kWin * (size_t) g.dim;
+                pc.h_stride[hi] = (size_t) g.dim;
+            }
+        }
+        return pc;
+    }
+
+    P2pWaitArgs make_wait_seq_p2p(int slot, unsigned sq) const {
+        const Dev& d0 = devs[0];
+        P2pWaitArgs pw{};
+        pw.meta = d0.p2p_meta + slot;
+        pw.host_seq = &resps[slot].seq;
+        pw.host_done = lane_done;
+        pw.seq = sq;
+        pw.k_ring_half = kRing / 2;
+        pw.n_p2p = d0.n_p2p;
+        pw.slot = slot;
+        pw.gpu_id = d0.id;
+        for (int pp = 0; pp < d0.n_p2p; ++pp) pw.p2p_flags[pp] = d0.p2p_flags[pp] + slot;
+        pw.timeout = d0.p2p_timeout;
+        pw.flag_timeout_ns = p2p_flag_to_ns;
+        pw.host_timeout_ns = p2p_host_to_ns;
+        return pw;
+    }
+
+    void wait_lane_done_p2p() {
+        if (p2p_last_seq == 0u || lane_done == nullptr) return;
+        const unsigned target = p2p_last_seq;
+        p2p_last_seq = 0u;
+        uint32_t spin = 0u;
+        const auto t0 = std::chrono::steady_clock::now();
+        unsigned got = 0u;
+        const double limit_ms = (double) p2p_host_to_ns / 1e6;
+        while ((int) ((got = *(volatile const unsigned*) lane_done) - target) < 0) {
+            cpu_relax();
+            if ((++spin & 4095u) == 0u) {
+                const double ms =
+                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                if (ms >= limit_ms) {
+                    p2p_timeouts[p2p_arm_idx()].fetch_add(1, std::memory_order_relaxed);
+                    std::fprintf(stderr,
+                        "ds4: FATAL P2P HOST TIMEOUT wait_lane_done_p2p want_seq=%u got=%u elapsed_ms=%.1f\n",
+                        target, got, ms);
+                    p2p_dump_timeouts();
+                    std::abort();
+                }
+            }
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+    }
+
+    bool p2p_open(std::string& err) {
+        if (const char* v = ds4_env("DS4_P2P_HELPER")) p2p_mode = std::atoi(v) != 0 ? 1 : 0;
+        if (const char* tv = ds4_env("DS4_P2P_TIMEOUT_MS")) {
+            const long long ms = std::atoll(tv);
+            if (ms > 0) {
+                p2p_flag_to_ns = (uint64_t) ms * 1000000ULL;
+                p2p_hdr_to_ns = std::max<uint64_t>(p2p_flag_to_ns, 10000000000ULL);
+                p2p_host_to_ns = std::max<uint64_t>(p2p_flag_to_ns, 15000000000ULL);
+            }
+        }
+        const bool want_verify = ds4_env("DS4_P2P_VERIFY") != nullptr && std::atoi(ds4_env("DS4_P2P_VERIFY")) != 0;
+        const bool want_init = (p2p_mode == 1) || want_verify;
+        if (!want_init || devs.size() != 1 || helper_n == 0 || helper_shared || rh_lead || !pk.gguf) return true;
+        Dev& d0 = devs[0];
+        int cur = 0;
+        cudaGetDevice(&cur);
+        d0.n_p2p = 0;
+        for (int hi = 0; hi < kMaxHlpSlots; ++hi) d0.h_to_p2p[hi] = -1;
+        for (size_t hi = 0; hi < hlp.size() && d0.n_p2p < kMaxP2p; ++hi) {
+            HelperCtx& H = hlp[hi];
+            int c01 = 0, c10 = 0;
+            if (cudaDeviceCanAccessPeer(&c01, d0.id, H.id) != cudaSuccess ||
+                cudaDeviceCanAccessPeer(&c10, H.id, d0.id) != cudaSuccess || c01 == 0 || c10 == 0) {
+                (void) cudaGetLastError();
+                std::fprintf(stderr, "ds4: p2p-helper: CUDA%d has no P2P with CUDA%d - keeping host path\n", H.id,
+                             d0.id);
+                continue;
+            }
+            bool pe_ok = true;
+            cudaSetDevice(d0.id);
+            cudaError_t e0 = cudaDeviceEnablePeerAccess(H.id, 0);
+            if (e0 != cudaSuccess) (void) cudaGetLastError();
+            if (e0 != cudaSuccess && e0 != cudaErrorPeerAccessAlreadyEnabled) pe_ok = false;
+            cudaSetDevice(H.id);
+            cudaError_t e1 = cudaDeviceEnablePeerAccess(d0.id, 0);
+            if (e1 != cudaSuccess) (void) cudaGetLastError();
+            if (e1 != cudaSuccess && e1 != cudaErrorPeerAccessAlreadyEnabled) pe_ok = false;
+            if (!pe_ok) {
+                std::fprintf(stderr, "ds4: p2p-helper: CUDA%d peer enable failed - keeping host path\n", H.id);
+                continue;
+            }
+            const size_t x_stride = (size_t) ((g.dim + 3) & ~3);
+            const size_t x_bytes = (size_t) kRing * kP2pRows * x_stride * sizeof(float);
+            const size_t hdr_bytes = (size_t) kRing * sizeof(P2pHelHdr);
+            const size_t xsq_bytes = (size_t) kRing * sizeof(unsigned);
+            const size_t st_bytes = 2 * ((size_t) kRing * sizeof(uint64_t));   // (two words a slot)
+            const size_t out_bytes = (size_t) kRing * kP2pRows * (size_t) g.dim * sizeof(float);
+            const size_t fl_bytes = (size_t) kRing * sizeof(unsigned);
+            void *ph = nullptr, *px = nullptr, *pxs = nullptr, *pst = nullptr, *po = nullptr, *pf = nullptr;
+            cudaSetDevice(H.id);
+            bool aok = cudaMalloc(&ph, align256(hdr_bytes)) == cudaSuccess &&
+                       cudaMemset(ph, 0, hdr_bytes) == cudaSuccess &&
+                       cudaMalloc(&px, align256(x_bytes)) == cudaSuccess &&
+                       cudaMalloc(&pxs, align256(xsq_bytes)) == cudaSuccess &&
+                       cudaMemset(pxs, 0, xsq_bytes) == cudaSuccess &&
+                       cudaMalloc(&pst, align256(st_bytes)) == cudaSuccess &&
+                       cudaMemset(pst, 0, st_bytes) == cudaSuccess &&
+                       cudaStreamSynchronize(nullptr) == cudaSuccess;
+            if (!aok) (void) cudaGetLastError();
+            cudaSetDevice(d0.id);
+            if (aok) {
+                aok = cudaMalloc(&po, align256(out_bytes)) == cudaSuccess &&
+                      cudaMemset(po, 0, out_bytes) == cudaSuccess &&
+                      cudaMalloc(&pf, align256(fl_bytes)) == cudaSuccess &&
+                      cudaMemset(pf, 0, fl_bytes) == cudaSuccess &&
+                      cudaStreamSynchronize(nullptr) == cudaSuccess;
+                if (!aok) (void) cudaGetLastError();
+            }
+            if (!aok) {
+                cudaSetDevice(H.id);
+                if (ph) cudaFree(ph);
+                if (px) cudaFree(px);
+                if (pxs) cudaFree(pxs);
+                if (pst) cudaFree(pst);
+                cudaSetDevice(d0.id);
+                if (po) cudaFree(po);
+                if (pf) cudaFree(pf);
+                std::fprintf(stderr, "ds4: p2p-helper: CUDA%d buffer alloc failed - keeping host path\n", H.id);
+                continue;
+            }
+            H.allocs.push_back(ph);
+            H.allocs.push_back(px);
+            H.allocs.push_back(pxs);
+            H.allocs.push_back(pst);
+            d0.allocs.push_back(po);
+            d0.allocs.push_back(pf);
+            const int pp = d0.n_p2p++;
+            H.p2p = true;
+            H.p2p_idx = pp;
+            H.p2p_hdr = (P2pHelHdr*) ph;
+            H.p2p_x = (float*) px;
+            H.p2p_x_seq = (unsigned*) pxs;
+            H.p2p_x_stride = x_stride;
+            H.p2p_state = (uint64_t*) pst;
+            d0.p2p_h[pp] = (int) hi;
+            d0.h_to_p2p[hi] = pp;
+            d0.p2p_out[pp] = (float*) po;
+            d0.p2p_flags[pp] = (unsigned*) pf;
+        }
+        if (d0.n_p2p == 0) {
+            cudaSetDevice(cur);
+            return true;
+        }
+        static_assert(sizeof(P2pTimeoutRec) == sizeof(gg::P2pTimeoutSlot), "P2pTimeoutRec ABI");
+        cudaSetDevice(d0.id);
+        void *pm = nullptr, *ps = nullptr, *phs = nullptr, *pds = nullptr, *pto = nullptr;
+        const size_t to_bytes = (size_t) (kMaxP2p + 1) * sizeof(P2pTimeoutRec);
+        bool dok = cudaStreamCreateWithFlags(&d0.st_p2p, cudaStreamNonBlocking) == cudaSuccess &&
+                   cudaEventCreateWithFlags(&d0.ev_p2p_go, cudaEventDisableTiming) == cudaSuccess &&
+                   cudaEventCreateWithFlags(&d0.ev_p2p_done, cudaEventDisableTiming) == cudaSuccess &&
+                   cudaHostAlloc(&phs, align256((size_t) kRing * sizeof(unsigned)), cudaHostAllocPortable) == cudaSuccess &&
+                   cudaHostAlloc(&pto, align256(to_bytes), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+                   cudaMalloc(&pds, align256((size_t) kRing * sizeof(unsigned))) == cudaSuccess &&
+                   cudaMemset(pds, 0, (size_t) kRing * sizeof(unsigned)) == cudaSuccess &&
+                   cudaMalloc(&pm, align256((size_t) kRing * sizeof(P2pStepMeta))) == cudaSuccess &&
+                   cudaMemset(pm, 0, (size_t) kRing * sizeof(P2pStepMeta)) == cudaSuccess &&
+                   cudaMalloc(&ps, align256((size_t) kRing * sizeof(P2pStepScratch))) == cudaSuccess &&
+                   cudaMemset(ps, 0, (size_t) kRing * sizeof(P2pStepScratch)) == cudaSuccess &&
+                   cudaStreamSynchronize(nullptr) == cudaSuccess;
+        if (dok) {
+            std::memset(phs, 0, (size_t) kRing * sizeof(unsigned));
+            std::memset(pto, 0, to_bytes);
+            host_allocs.push_back(phs);
+            host_allocs.push_back(pto);
+            d0.allocs.push_back(pds);
+            d0.allocs.push_back(pm);
+            d0.allocs.push_back(ps);
+            d0.p2p_host_seq = (unsigned*) phs;
+            d0.p2p_dev_seq = (unsigned*) pds;
+            d0.p2p_timeout = (P2pTimeoutRec*) pto;
+            d0.p2p_meta = (P2pStepMeta*) pm;
+            d0.p2p_scratch = (P2pStepScratch*) ps;
+        } else {
+            if (phs) cudaFreeHost(phs);
+            if (pto) cudaFreeHost(pto);
+            if (pds) cudaFree(pds);
+            if (pm) cudaFree(pm);
+            if (ps) cudaFree(ps);
+        }
+        for (Layer& l : L) {
+            if (!dok || l.n_exp <= 0 || l.helper_tab == nullptr) continue;
+            void* hd = nullptr;
+            if (cudaMalloc(&hd, align256((size_t) l.n_exp)) != cudaSuccess) {
+                dok = false;
+                break;
+            }
+            d0.allocs.push_back(hd);
+            l.hown_dev = (uint8_t*) hd;
+        }
+        cudaSetDevice(cur);
+        if (!dok) {
+            (void) cudaGetLastError();
+            err = "ds4: p2p-helper: CUDA0 metadata allocation failed";
+            return false;
+        }
+        if (const char* v = ds4_env("DS4_P2P_HOWN_BATCH")) p2p_hown_batch_mode = std::clamp(std::atoi(v), 0, 2);
+        if (p2p_hown_batch_mode) {
+            for (const Layer& l : L) p2p_hown_stride = std::max(p2p_hown_stride, (size_t) std::max(0, l.n_exp));
+            cudaSetDevice(d0.id);
+            if (!p2p_hown_stride || cudaHostAlloc((void**) &p2p_hown_stage, L.size() * p2p_hown_stride,
+                                                  cudaHostAllocDefault) != cudaSuccess ||
+                cudaEventCreateWithFlags(&p2p_hown_ev, cudaEventDisableTiming) != cudaSuccess) {
+                if (p2p_hown_stage) cudaFreeHost(p2p_hown_stage);
+                p2p_hown_stage = nullptr;
+                err = "ds4: p2p hown batch allocation failed";
+                cudaSetDevice(cur);
+                return false;
+            }
+            host_allocs.push_back(p2p_hown_stage);
+            cudaSetDevice(cur);
+            std::fprintf(stderr, "ds4: p2p hown batch mode %d\n", p2p_hown_batch_mode);
+        }
+        p2p_ready.store(true, std::memory_order_relaxed);
+        p2p_sync_hown(-1);
+        std::string names;
+        for (int pp = 0; pp < d0.n_p2p; ++pp)
+            names += (pp ? "," : "") + std::string("CUDA") + std::to_string(hlp[(size_t) d0.p2p_h[pp]].id);
+        std::fprintf(stderr, "ds4: p2p-helper: ready on %d/%zu helpers (%s -> CUDA%d, %.1f MiB/helper)%s\n",
+                     d0.n_p2p, hlp.size(), names.c_str(), d0.id,
+                     ((size_t) kRing * kP2pRows * (size_t) g.dim * sizeof(float)) / 1048576.0,
+                     " (DS4_P2P_HELPER, CE+vec4)");
+        if (want_verify && !p2p_verify(err)) return false;
+        return true;
+    }
+
+    bool p2p_verify(std::string& err) {
+        if (!p2p_ready.load(std::memory_order_relaxed) || devs.empty() || hlp.empty()) return true;
+        Dev& d0 = devs[0];
+        const int D = g.dim, FF = g.ff;
+        std::vector<int> test_layers;
+        std::vector<std::string> seen_fmt;
+        for (int il = 0; il < g.nl; ++il) {
+            const Layer& l = L[(size_t) il];
+            if (l.helper_tab == nullptr || l.lay.fmt != gg::kFmtMXFP4) continue;
+            std::string fmt;
+            for (int r = 0; r < 3; ++r) fmt += std::string(r ? "/" : "") + gg::type_name(gg::expert_type(l.lay, r));
+            if (std::find(seen_fmt.begin(), seen_fmt.end(), fmt) != seen_fmt.end()) continue;
+            int has_p2p = 0, has_cpu = 0, has_vram = 0;
+            for (int e = 0; e < l.n_exp; ++e) {
+                if (l.slot[(size_t) e] >= 0) has_vram = 1;
+                else {
+                    const int ho = helper_owner_at(l, e);
+                    if (ho >= 0 && hlp[(size_t) ho].p2p) has_p2p = 1;
+                    else if (ho < 0) has_cpu = 1;
+                }
+            }
+            if (has_p2p && has_cpu && has_vram) {
+                seen_fmt.push_back(fmt);
+                test_layers.push_back(il);
+            }
+        }
+        if (test_layers.empty()) {
+            err = "p2p_verify: no eligible MXFP4 layer found";
+            return false;
+        }
+        int cur = 0;
+        cudaGetDevice(&cur);
+        std::vector<float> hx((size_t) kWin * D), hsh((size_t) kWin * D), hglog((size_t) kWin * 1024);
+        std::vector<float> out_a((size_t) kWin * D), out_b((size_t) kWin * D);
+        std::vector<float> hbuf_a((size_t) hlp.size() * kWin * D), hbuf_b((size_t) hlp.size() * kWin * D);
+        int64_t cases = 0, hlp_byte_diffs = 0, out_byte_diffs = 0;
+        std::fprintf(stderr, "ds4: p2p-verify: Phase 1 starting (%zu formats)...\n", seen_fmt.size());
+        std::fflush(stderr);
+        for (int il : test_layers) {
+            Layer& l = L[(size_t) il];
+            std::vector<int> exp_vram, exp_cpu;
+            std::vector<std::vector<int>> exp_h(hlp.size());
+            for (int e = 0; e < l.n_exp; ++e) {
+                if (l.slot[(size_t) e] >= 0) exp_vram.push_back(e);
+                else {
+                    const int ho = helper_owner_at(l, e);
+                    if (ho >= 0 && ho < (int) hlp.size()) exp_h[(size_t) ho].push_back(e);
+                    else exp_cpu.push_back(e);
+                }
+            }
+            for (int T : {1, 3, 6, 12}) {
+                if (T > kP2pRows) continue;
+                for (int mode = 0; mode < 2; ++mode) {
+                    const Layer* nx1 = il + 1 < g.nl ? &L[(size_t) il + 1] : nullptr;
+                    if (mode == 1 && !route_fusable(l, nx1, 1, D)) continue;
+                    for (int t = 0; t < T; ++t) {
+                        for (int i = 0; i < D; ++i) {
+                            hx[(size_t) t * D + i] = 0.05f * std::sin((0.37f + 0.11f * t) * (i + 1));
+                            hsh[(size_t) t * D + i] = 0.02f * std::cos((0.19f + 0.07f * t) * (i + 1));
+                        }
+                        for (int e = 0; e < 1024; ++e) hglog[(size_t) t * 1024 + e] = -100.0f;
+                        if (T > 1 && t == 1) {
+                            for (int p = 0; p < std::min((int) exp_vram.size(), l.k_exp); ++p)
+                                hglog[(size_t) t * 1024 + exp_vram[(size_t) p]] = 40.0f - (float) p;
+                        } else {
+                            int pi = 0;
+                            if (!exp_vram.empty()) hglog[(size_t) t * 1024 + exp_vram[0]] = 45.0f - (float) (pi++);
+                            for (size_t hi = 0; hi < hlp.size() && pi < l.k_exp; ++hi) {
+                                if (!exp_h[hi].empty() && !(T > 1 && t == 2 && hi != 0))
+                                    hglog[(size_t) t * 1024 + exp_h[hi][0]] = 45.0f - (float) (pi++);
+                            }
+                            for (size_t ci = 0; ci < exp_cpu.size() && pi < l.k_exp; ++ci)
+                                hglog[(size_t) t * 1024 + exp_cpu[ci]] = 45.0f - (float) (pi++);
+                            for (size_t vi = 1; vi < exp_vram.size() && pi < l.k_exp; ++vi)
+                                hglog[(size_t) t * 1024 + exp_vram[vi]] = 45.0f - (float) (pi++);
+                        }
+                    }
+                    auto run_arm = [&](bool is_b, std::vector<float>& out_v, std::vector<float>& hbuf_v,
+                                       std::vector<uint64_t>& tmasks) -> bool {
+                        const unsigned sq = ++seq_issued;
+                        const int slot = (int) (sq % kRing);
+                        const uint8_t step_pm = is_b ? layer_peer_mask(l) : 0u;
+                        layer_of[slot].store(il, std::memory_order_release);
+                        slot_p2p[slot].store(is_b ? 1 : 0, std::memory_order_release);
+                        {
+                            std::lock_guard<std::mutex> lk(hq_mu);
+                            hq.push_back({il, sq, T, false, is_b, step_pm});
+                        }
+                        hq_cv.notify_one();
+                        cudaSetDevice(d0.id);
+                        cudaMemcpyAsync(d0.x, hx.data(), (size_t) T * D * sizeof(float), cudaMemcpyHostToDevice, d0.st);
+                        cudaMemcpyAsync(d0.sh_out, hsh.data(), (size_t) T * D * sizeof(float), cudaMemcpyHostToDevice, d0.st);
+                        cudaMemcpyAsync(d0.glog, hglog.data(), (size_t) T * 1024 * sizeof(float), cudaMemcpyHostToDevice, d0.st);
+                        std::string push_err;
+                        if (is_b) {
+                            p2p_verify_force = 1;
+                            if (!p2p_push_x(d0, T, slot, sq, step_pm, d0.st, push_err)) {
+                                p2p_verify_force = -1;
+                                return false;
+                            }
+                        } else {
+                            p2p_verify_force = 0;
+                        }
+                        const P2pPub pub = is_b ? make_p2p_pub(l, slot, step_pm) : P2pPub{};
+                        if (mode == 1) {
+                            cudaMemcpyAsync(d0.glog_a, hglog.data(), (size_t) T * 1024 * sizeof(float),
+                                            cudaMemcpyHostToDevice, d0.st);
+                            RoutePair rp{};
+                            rp.logits = d0.glog; rp.bias = l.gate_bias; rp.n = l.n_exp; rp.k = l.k_exp;
+                            rp.route_scale = g.route_scale; rp.vram = rh_vtab(l); rp.x = d0.x; rp.dim = D;
+                            rp.idx = d0.ridx; rp.w = d0.rw; rp.plan_ptr = d0.plan_ptr; rp.req = reqs + slot;
+                            rp.seq = sq; rp.na0 = 1; rp.a_logits = d0.glog_a; rp.a_bias = nx1->gate_bias;
+                            rp.a_n = nx1->n_exp; rp.m = 1; rp.T = T; rp.p2p = pub;
+                            if (!route_pair(rp, d0.st)) {
+                                p2p_verify_force = -1;
+                                return false;
+                            }
+                        } else {
+                            route_publish(d0.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, rh_vtab(l),
+                                          d0.x, D, d0.ridx, d0.rw, d0.plan_ptr, reqs + slot, sq, d0.st, l.gate_bias_vl,
+                                          0u, 0, 0, nullptr, d0.cpu_any, lane_done, nullptr, is_b ? &pub : nullptr);
+                        }
+                        if (T == 1) {
+                            x3::MoeArgs ma{};
+                            ma.plan_ptr = d0.plan_ptr; ma.plan_w = d0.rw;
+                            ma.cpu_part = resps[slot].part[0]; ma.cpu_flag = &resps[slot].cpu[0];
+                            ma.lay = l.lay; if (l.n_cls > 1) ma.mix = l.mix;
+                            ma.k = l.k_exp; ma.n_embd = D; ma.n_ff = FF; ma.limit = g.lim;
+                            gg::moe_gate_up(ma, d0.x, d0.xg, d0.st);
+                            if (is_b) {
+                                wait_seq_p2p(make_wait_seq_p2p(slot, sq), d0.st);
+                                gg::moe_down_p2p(ma, d0.xg, d0.sh_out, d0.moe_out, make_p2p_comb(slot), d0.st);
+                            } else {
+                                wait_seq(&resps[slot].seq, sq, d0.st);
+                                gg::moe_down(ma, d0.xg, d0.sh_out, d0.moe_out, d0.st);
+                            }
+                        } else {
+                            gf::MoeWin mw{};
+                            mw.plan_ptr = d0.plan_ptr; mw.T = T; mw.k = l.k_exp;
+                            mw.grp_ptr = d0.grp_ptr; mw.grp_start = d0.grp_start;
+                            mw.grp_ent = d0.grp_ent; mw.n_groups = d0.n_groups;
+                            gf::moe_win_group(mw, d0.st);
+                            x3::WinArgs wa{};
+                            wa.grp_ptr = d0.grp_ptr; wa.grp_start = d0.grp_start;
+                            wa.grp_ent = d0.grp_ent; wa.n_groups = d0.n_groups;
+                            wa.plan_ptr = d0.plan_ptr; wa.plan_w = d0.rw;
+                            wa.cpu_part = &resps[slot].part[0][0]; wa.cpu_stride = kMaxDim;
+                            wa.cpu_flag = resps[slot].cpu;
+                            wa.wait_ptr = &resps[slot].seq; wa.wait_val = sq;
+                            wa.x = d0.x; wa.x_stride = (size_t) D; wa.h = d0.xg; wa.part = d0.ed;
+                            wa.sh_out = d0.sh_out; wa.out = d0.moe_out; wa.out_stride = (size_t) D;
+                            wa.lay = l.lay; if (l.n_cls > 1) wa.mix = l.mix;
+                            wa.T = T; wa.k = l.k_exp; wa.n_embd = D; wa.n_ff = FF; wa.limit = g.lim;
+                            if (is_b) {
+                                if (!gg::win_experts_p2p(wa, make_p2p_wait(slot, sq), make_p2p_comb(slot), d0.st)) {
+                                    p2p_verify_force = -1;
+                                    return false;
+                                }
+                            } else {
+                                if (!gg::win_experts(wa, d0.st)) {
+                                    p2p_verify_force = -1;
+                                    return false;
+                                }
+                            }
+                        }
+                        if (is_b && !p2p_wait_x(d0, d0.st, push_err)) {
+                            p2p_verify_force = -1;
+                            return false;
+                        }
+                        p2p_verify_force = -1;
+                        cudaError_t se = cudaStreamSynchronize(d0.st);
+                        if (se != cudaSuccess) {
+                            std::fprintf(stderr,
+                                "ds4: p2p-verify d0 sync failed il=%d T=%d mode=%d is_b=%d sq=%u slot=%d: %s\n",
+                                il, T, mode, is_b ? 1 : 0, sq, slot, cudaGetErrorString(se));
+                            p2p_dump_timeouts();
+                            return false;
+                        }
+                        uint32_t lspin = 0u;
+                        const auto lt0 = std::chrono::steady_clock::now();
+                        unsigned lgot = 0u;
+                        const double llimit_ms = (double) p2p_host_to_ns / 1e6;
+                        while ((int) ((lgot = *(volatile const unsigned*) lane_done) - sq) < 0) {
+                            cpu_relax();
+                            if ((++lspin & 4095u) == 0u) {
+                                const double lms =
+                                    std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - lt0).count();
+                                if (lms >= llimit_ms) {
+                                    p2p_timeouts[is_b ? 1 : 0].fetch_add(1, std::memory_order_relaxed);
+                                    std::fprintf(stderr,
+                                        "ds4: FATAL P2P HOST TIMEOUT p2p_verify_lane_done il=%d T=%d mode=%d is_b=%d slot=%d want_seq=%u got=%u elapsed_ms=%.1f\n",
+                                        il, T, mode, is_b ? 1 : 0, slot, sq, lgot, lms);
+                                    p2p_dump_timeouts();
+                                    std::abort();
+                                }
+                            }
+                        }
+                        for (const HelperCtx& H : hlp) {
+                            cudaSetDevice(H.id);
+                            cudaError_t he = cudaStreamSynchronize(H.st);
+                            if (he != cudaSuccess) {
+                                std::fprintf(stderr,
+                                    "ds4: p2p-verify helper CUDA%d sync failed il=%d T=%d mode=%d is_b=%d sq=%u slot=%d: %s\n",
+                                    H.id, il, T, mode, is_b ? 1 : 0, sq, slot, cudaGetErrorString(he));
+                                p2p_dump_timeouts();
+                                return false;
+                            }
+                        }
+                        cudaSetDevice(d0.id);
+                        std::atomic_thread_fence(std::memory_order_acquire);
+                        cudaMemcpy(out_v.data(), d0.moe_out, (size_t) T * D * sizeof(float), cudaMemcpyDeviceToHost);
+                        tmasks.assign(hlp.size(), 0ull);
+                        for (int t = 0; t < T; ++t)
+                            for (int i = 0; i < l.k_exp; ++i) {
+                                const int e = reqs[slot].ids[t][i];
+                                if (e < 0) continue;
+                                const int ho = helper_owner_at(l, e);
+                                if (ho >= 0 && ho < (int) hlp.size()) tmasks[(size_t) ho] |= (1ull << t);
+                            }
+                        for (size_t hi = 0; hi < hlp.size(); ++hi) {
+                            const HelperCtx& H = hlp[hi];
+                            if (is_b && H.p2p) {
+                                cudaMemcpy(hbuf_v.data() + hi * kWin * D,
+                                           d0.p2p_out[H.p2p_idx] + (size_t) slot * kP2pRows * D,
+                                           (size_t) T * D * sizeof(float), cudaMemcpyDeviceToHost);
+                            } else {
+                                std::memcpy(hbuf_v.data() + hi * kWin * D,
+                                            H.res + (size_t) slot * kWin * D, (size_t) T * D * sizeof(float));
+                            }
+                        }
+                        slot_p2p[slot].store(0, std::memory_order_release);
+                        return true;
+                    };
+                    std::vector<uint64_t> tm_a, tm_b;
+                    if (!run_arm(false, out_a, hbuf_a, tm_a) || !run_arm(true, out_b, hbuf_b, tm_b)) {
+                        cudaSetDevice(cur);
+                        err = "p2p_verify: execution failed";
+                        return false;
+                    }
+                    ++cases;
+                    if (tm_a != tm_b) {
+                        cudaSetDevice(cur);
+                        err = "p2p_verify: tmask mismatch between A and B";
+                        return false;
+                    }
+                    for (size_t hi = 0; hi < hlp.size(); ++hi) {
+                        for (int t = 0; t < T; ++t) {
+                            if (((tm_a[hi] >> t) & 1u) == 0u) continue;
+                            const float* pa = hbuf_a.data() + (hi * kWin + (size_t) t) * D;
+                            const float* pb = hbuf_b.data() + (hi * kWin + (size_t) t) * D;
+                            if (std::memcmp(pa, pb, (size_t) D * sizeof(float)) != 0) ++hlp_byte_diffs;
+                        }
+                    }
+                    if (std::memcmp(out_a.data(), out_b.data(), (size_t) T * D * sizeof(float)) != 0)
+                        ++out_byte_diffs;
+                }
+            }
+        }
+        std::fprintf(stderr, "ds4: p2p-verify: %lld cases (%zu formats), helper_token_diffs=%lld, out_diffs=%lld\n",
+                     (long long) cases, seen_fmt.size(), (long long) hlp_byte_diffs, (long long) out_byte_diffs);
+        if (hlp_byte_diffs != 0 || out_byte_diffs != 0) {
+            cudaSetDevice(cur);
+            err = "p2p_verify FAILED: helper or lead output differed";
+            return false;
+        }
+        // (phases 2 and 3) what a difference is: the first step's whose hidden rows differ said once a phase - how
+        // many values, how far apart, where - and a control beside every comparison: the host path run twice.  The
+        // two arms of a step run on different ticks, and a tick may map a recent slot or switch a swap in between
+        // them, which moves an expert to other arithmetic: the control differs then too, the P2P path or not
+        auto diff_say = [](const char* phase, int step, int T, const std::vector<float>& a, const std::vector<float>& b,
+                           size_t row) {
+            size_t n = 0, first = a.size();
+            double md = 0.0, ma = 0.0;
+            for (size_t i = 0; i < a.size() && i < b.size(); ++i) {
+                ma = std::max(ma, (double) std::fabs(a[i]));
+                if (std::memcmp(&a[i], &b[i], sizeof(float)) == 0) continue;
+                if (first == a.size()) first = i;
+                ++n;
+                md = std::max(md, std::fabs((double) a[i] - (double) b[i]));
+            }
+            if (first == a.size()) return;
+            std::fprintf(stderr, "ds4: p2p-verify-%s: first difference at step %d (T %d): %zu of %zu hidden values, max "
+                                 "|a-b| %.3g (max |a| %.3g), first in row %zu at %zu: %.9g vs %.9g\n",
+                         phase, step, T, n, a.size(), md, ma, row > 0 ? first / row : 0, row > 0 ? first % row : first,
+                         (double) a[first], (double) b[first]);
+        };
+        int64_t stress_aa_diffs = 0, p3_aa_diffs = 0;   // (the control: host path against host path)
+        const int64_t moves0[3] = {st.hr_maps, st.hr_evicts, st.swaps};
+        // Phase 2: full-model multi-step stress test, windows of 6, 12, 3 and 1 rows, across >kRing wraps
+        int stress_steps = 160;
+        if (const char* vs = ds4_env("DS4_P2P_VERIFY_STEPS")) stress_steps = std::max(0, std::atoi(vs));
+        int64_t stress_h_diffs = 0, stress_logit_diffs = 0;
+        int64_t stress_layer_steps = 0;
+        if (stress_steps > 0) {
+            const int ts_pat[4] = {6, 12, 3, 1};
+            std::vector<float> h_a, h_b, lg_a, lg_b, h_c, lg_c;
+            const size_t Hsz = (size_t) g.hc * (size_t) D;
+            std::string ferr;
+            for (int si = 0; si < stress_steps; ++si) {
+                const int T = std::min(ts_pat[si & 3], kP2pRows);
+                std::vector<int> toks((size_t) T);
+                for (int t = 0; t < T; ++t) toks[(size_t) t] = (100 + si * 17 + t * 31) % g.vocab;
+                auto run_fwd = [&](bool is_b, std::vector<float>& hv, std::vector<float>& lgv) -> bool {
+                    reset();
+                    p2p_verify_force = is_b ? 1 : 0;
+                    const bool ok = forward(toks.data(), T, T, ferr);
+                    p2p_verify_force = -1;
+                    if (!ok) return false;
+                    cudaSetDevice(d0.id);
+                    cudaStreamSynchronize(d0.st);
+                    hv.resize((size_t) T * Hsz);
+                    lgv.resize((size_t) T * (size_t) g.vocab);
+                    cudaMemcpy(hv.data(), d0.h, hv.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                    cudaMemcpy(lgv.data(), d0.logits, lgv.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                    return true;
+                };
+                if (!run_fwd(false, h_a, lg_a) || !run_fwd(false, h_c, lg_c) || !run_fwd(true, h_b, lg_b)) {
+                    reset();
+                    cudaSetDevice(cur);
+                    err = "p2p_verify stress forward failed: " + ferr;
+                    return false;
+                }
+                stress_layer_steps += 40;
+                if (std::memcmp(h_a.data(), h_c.data(), h_a.size() * sizeof(float)) != 0) {
+                    if (stress_aa_diffs == 0) diff_say("control", si, T, h_a, h_c, Hsz);
+                    ++stress_aa_diffs;
+                }
+                if (std::memcmp(h_a.data(), h_b.data(), h_a.size() * sizeof(float)) != 0) {
+                    if (stress_h_diffs == 0) diff_say("stress", si, T, h_a, h_b, Hsz);
+                    ++stress_h_diffs;
+                }
+                if (std::memcmp(lg_a.data(), lg_b.data(), lg_a.size() * sizeof(float)) != 0) ++stress_logit_diffs;
+            }
+            reset();
+        }
+        // Phase 3: HR=1 post-W steps + layers where a P2P helper has 0 static experts
+        int zero_static_h0 = 0, zero_static_h1 = 0, hr_fill_ok = 0;
+        int64_t p3_h_diffs = 0, p3_logit_diffs = 0;
+        int p3_steps = 0;
+        if (helper_n > 0) {
+            for (int il = 0; il < g.nl; ++il) {
+                const Layer& l = L[(size_t) il];
+                if (l.helper_tab == nullptr || l.lay.fmt != gg::kFmtMXFP4) continue;
+                int cnt[kMaxHlpSlots] = {};
+                for (int e = 0; e < l.n_exp; ++e) {
+                    const int ho = helper_owner_at(l, e);
+                    if (ho >= 0 && ho < kMaxHlpSlots) ++cnt[ho];
+                }
+                if (d0.n_p2p > 0 && cnt[d0.p2p_h[0]] == 0) ++zero_static_h0;
+                if (d0.n_p2p > 1 && cnt[d0.p2p_h[1]] == 0) ++zero_static_h1;
+            }
+            if (hr_want > 0) {
+                std::string ferr3;
+                std::vector<float> h3_a, h3_b, lg3_a, lg3_b, h3_c, lg3_c;
+                const size_t Hsz3 = (size_t) g.hc * (size_t) D;
+                reset();
+                for (int wi = 0; wi < 6; ++wi) {
+                    const int Tw = std::min((wi & 1) ? 3 : 6, kP2pRows);
+                    std::vector<int> toks((size_t) Tw);
+                    for (int t = 0; t < Tw; ++t) toks[(size_t) t] = (700 + wi * 29 + t * 13) % g.vocab;
+                    p2p_verify_force = 1;
+                    if (!forward(toks.data(), Tw, Tw, ferr3)) {
+                        p2p_verify_force = -1;
+                        reset();
+                        cudaSetDevice(cur);
+                        err = "p2p_verify phase3 W-pass failed: " + ferr3;
+                        return false;
+                    }
+                    p2p_verify_force = -1;
+                }
+                const auto hwt0 = std::chrono::steady_clock::now();
+                for (;;) {
+                    size_t qn = 0;
+                    bool inf = false;
+                    {
+                        std::lock_guard<std::mutex> lk(hr_mu);
+                        qn = hr_q.size();
+                        inf = false;
+                    }
+                    if (qn == 0 && !inf) break;
+                    if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - hwt0).count() > 5000.0)
+                        break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                hr_tick(1);
+                for (const Layer& l : L)
+                    for (int e : l.hr_exp)
+                        if (e >= 0) ++hr_fill_ok;
+                const int post_ts[8] = {6, 12, 3, 1, 6, 3, 1, 3};
+                for (int pi = 0; pi < 8; ++pi) {
+                    const int T = std::min(post_ts[pi], kP2pRows);
+                    std::vector<int> toks((size_t) T);
+                    for (int t = 0; t < T; ++t) toks[(size_t) t] = (1200 + pi * 23 + t * 19) % g.vocab;
+                    auto run3 = [&](bool is_b, std::vector<float>& hv, std::vector<float>& lgv) -> bool {
+                        reset();
+                        p2p_verify_force = is_b ? 1 : 0;
+                        const bool ok = forward(toks.data(), T, T, ferr3);
+                        p2p_verify_force = -1;
+                        if (!ok) return false;
+                        cudaSetDevice(d0.id);
+                        cudaStreamSynchronize(d0.st);
+                        hv.resize((size_t) T * Hsz3);
+                        lgv.resize((size_t) T * (size_t) g.vocab);
+                        cudaMemcpy(hv.data(), d0.h, hv.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                        cudaMemcpy(lgv.data(), d0.logits, lgv.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                        return true;
+                    };
+                    if (!run3(false, h3_a, lg3_a) || !run3(false, h3_c, lg3_c) || !run3(true, h3_b, lg3_b)) {
+                        reset();
+                        cudaSetDevice(cur);
+                        err = "p2p_verify phase3 post-W failed: " + ferr3;
+                        return false;
+                    }
+                    ++p3_steps;
+                    if (std::memcmp(h3_a.data(), h3_c.data(), h3_a.size() * sizeof(float)) != 0) {
+                        if (p3_aa_diffs == 0) diff_say("hr-control", pi, T, h3_a, h3_c, Hsz3);
+                        ++p3_aa_diffs;
+                    }
+                    if (std::memcmp(h3_a.data(), h3_b.data(), h3_a.size() * sizeof(float)) != 0) {
+                        if (p3_h_diffs == 0) diff_say("hr", pi, T, h3_a, h3_b, Hsz3);
+                        ++p3_h_diffs;
+                    }
+                    if (std::memcmp(lg3_a.data(), lg3_b.data(), lg3_a.size() * sizeof(float)) != 0) ++p3_logit_diffs;
+                }
+                reset();
+            }
+        }
+        cudaSetDevice(cur);
+        const uint64_t p3_to = p2p_device_timeout_count() + p2p_timeouts[0].load(std::memory_order_relaxed) +
+                               p2p_timeouts[1].load(std::memory_order_relaxed);
+        std::fprintf(stderr,
+                     "ds4: p2p-verify-stress: %d steps (~%lld layer steps, windows of 6/12/3/1 rows), h_diffs=%lld, logit_diffs=%lld\n"
+                     "ds4: p2p-verify-hr: hr_want=%d zero_static=(H0:%d,H1:%d) hr_slots=%d post_w_steps=%d h_diffs=%lld logit_diffs=%lld timeouts=%llu\n",
+                     stress_steps, (long long) stress_layer_steps, (long long) stress_h_diffs,
+                     (long long) stress_logit_diffs, hr_want, zero_static_h0, zero_static_h1, hr_fill_ok,
+                     p3_steps, (long long) p3_h_diffs, (long long) p3_logit_diffs, (unsigned long long) p3_to);
+        std::fprintf(stderr, "ds4: p2p-verify-control: the host path run twice differed in %lld stress steps and %lld hr "
+                             "steps; meanwhile %lld recent slots mapped, %lld let go, %lld swaps switched in\n",
+                     (long long) stress_aa_diffs, (long long) p3_aa_diffs, (long long) (st.hr_maps - moves0[0]),
+                     (long long) (st.hr_evicts - moves0[1]), (long long) (st.swaps - moves0[2]));
+        if (stress_h_diffs != 0 || stress_logit_diffs != 0 || p3_h_diffs != 0 || p3_logit_diffs != 0 || p3_to != 0) {
+            err = "p2p_verify stress/hr FAILED: output differed or timeout occurred";
+            return false;
+        }
+        return true;
+    }
+
     template <class T>
     bool halloc(T*& p, size_t n, std::string& err) {
         void* v = nullptr;
@@ -3915,6 +5097,7 @@ struct Model::Impl {
             err = "DS4_HELPER_DRAFT: not with DS4_RHELPER (MAYA_MIXED_HELPER)";
             return false;
         }
+        if ((rh_lead || rh_serve) && hlp.empty()) hlp.resize(1);   // (the cross-engine helper: one HelperCtx, id -1 on the lead)
         if (const char* v = ds4_env("DS4_WARM_CAP_GB")) warm_cap = std::max(0.0, std::atof(v)) * 1e9;
         devs.resize(ids.size());
         if (prof_on) {
@@ -3970,7 +5153,17 @@ struct Model::Impl {
                                          "(other programs: nvidia-smi lists them) - what they hold is not planned for "
                                          "experts\n", d.id, (tot - fr) / 1e9, tot / 1e9);
             }
-            if (!x3::prepare(d.st) || (pk.gguf && !gg::prepare(d.st))) {
+            if (ids.size() == 1 && tbo_env) {
+                CK(cudaStreamCreateWithPriority(&d.st_b, cudaStreamNonBlocking, greatest));
+                CK(cudaStreamCreateWithPriority(&d.st2_b, cudaStreamNonBlocking, greatest));
+                CK(cudaEventCreateWithFlags(&d.hc_go_b, cudaEventDisableTiming));
+                CK(cudaEventCreateWithFlags(&d.hc_done_b, cudaEventDisableTiming));
+                CK(cudaEventCreateWithFlags(&d.ev_front_a, cudaEventDisableTiming));
+                CK(cudaEventCreateWithFlags(&d.ev_front_b, cudaEventDisableTiming));
+                CK(cudaEventCreateWithFlags(&d.ev_done_b, cudaEventDisableTiming));
+            }
+            if (!x3::prepare(d.st) || (pk.gguf && !gg::prepare(d.st)) ||
+                (d.st_b != nullptr && (!x3::prepare(d.st_b) || (pk.gguf && !gg::prepare(d.st_b))))) {
                 err = "exl3 scratch on CUDA" + std::to_string(d.id);
                 return false;
             }
@@ -4114,6 +5307,18 @@ struct Model::Impl {
                 std::fprintf(stderr, "ds4: a window's HC mix and split in one launch %s (DS4_HC_MIX_SPLIT=%d)\n",
                              hc_ms == 2 ? "on the side stream too" : "where they run on the layer's stream", hc_ms);
         }
+        if (const char* v = ds4_env("DS4_TBO_MIN_T")) {
+            const int mt = std::atoi(v);
+            tbo_min_t = mt > 0 ? std::max(2, mt) : kWin + 1;
+        }
+        if (tbo_env)
+            std::fprintf(stderr, "ds4: DS4_TBO=1: verify windows of %d to %d rows run as two micro-batches on two "
+                                 "streams%s\n", tbo_min_t, kWin,
+                         ids.size() == 1 ? "" : " - not here (one GPU only): no effect");
+        if (multi_tbo_env)
+            std::fprintf(stderr, "ds4: DS4_MULTI_TBO=1: a --parallel step's window of two or more conversations splits "
+                                 "between its two micro-batches%s\n",
+                         tbo_env ? "" : " - needs DS4_TBO=1: no effect");
         if (const char* v = ds4_env("DS4_MARKOV_Q8")) {   // (MAYA_DS4_MARKOV_Q8)
             if (std::strcmp(v, "1") != 0 && std::strcmp(v, "0") != 0) {
                 err = std::string("DS4_MARKOV_Q8=") + v + ": 1 or 0";
@@ -4204,9 +5409,10 @@ struct Model::Impl {
                                      "in VRAM with %g more on its routing score, weights unchanged (changes the "
                                      "answers; prompts route as before)\n", route_prior, route_prior);
         }
-        if (helper_id >= 0 && !helper_open(err)) return false;
+        if (helper_cfg() && !ms_config(err)) return false;   // (before the pools: its room off its helper's)
+        if (helper_cfg() && !helper_open(err)) return false;
         if (helper_shared) {
-            for (Dev& d : devs) if (d.id == helper_id) {
+            for (Dev& d : devs) if (d.id == hlp[0].id) {
                 CK(cudaSetDevice(d.id));
                 CK(mem_info(&d.free0, &d.total));   // early chunk/split estimates must see the reserved helper pool too
             }
@@ -4661,9 +5867,9 @@ struct Model::Impl {
                 for (const Layer& l : L) {
                     const auto& mem = groups[(size_t) l.grp].mem;
                     bool shares = false;
-                    for (int d : mem) shares = shares || devs[(size_t) d].id == helper_id;
+                    for (int d : mem) shares = shares || devs[(size_t) d].id == hlp[0].id;
                     if (!l.mtp && shares) { err = "DS4_HELPER_SHARED: helper GPU must have zero target layers (DS4_SPLIT)"; return false; }
-                    if (l.mtp && devs[(size_t) l.dev].id == helper_id) has_draft = true;
+                    if (l.mtp && devs[(size_t) l.dev].id == hlp[0].id) has_draft = true;
                 }
                 if (!has_draft) { err = "DS4_HELPER_SHARED: place DSpark blocks on the helper using DS4_DRAFT_GPU"; return false; }
             }
@@ -4861,7 +6067,7 @@ struct Model::Impl {
                       dalloc(d, d.sh_out, W * D, err) && dalloc(d, d.cpu_part, W * D, err) &&
                       dalloc(d, d.freqs_win, 64, err) && dalloc(d, d.freqs_comp, 64, err) &&
                       dalloc(d, d.topk, W * topk_stride(), err) && dalloc(d, d.cand, W * cand_stride(), err) &&
-                      dalloc(d, d.tok, 16, err) && dalloc(d, d.emb_rows, W * D, err) &&
+                      dalloc(d, d.tok, kWin, err) && dalloc(d, d.emb_rows, W * D, err) &&
                       dalloc(d, d.ext, ((size_t) g.win + W) * g.hd, err) && dalloc(d, d.xe, P * D, err) &&
                       dalloc(d, d.xg, P * g.ff, err) && dalloc(d, d.xu, P * g.ff, err) && dalloc(d, d.xhh, P * g.ff, err) &&
                       dalloc(d, d.ed, P * D, err) && dalloc(d, d.plan_ptr, P, err) && dalloc(d, d.cpu_any, 1, err) &&
@@ -4898,9 +6104,31 @@ struct Model::Impl {
                 !hmap(d.hand_flag, 32, err) || !dalloc(d, d.grp_ptr, P, err) || !dalloc(d, d.grp_start, P + 1, err) ||
                 !dalloc(d, d.grp_ent, P, err) || !dalloc(d, d.n_groups, 4, err))
                 return false;
+            if (devs.size() == 1 && di == 0 && d.st_b != nullptr) {
+                auto& m = d.mb;
+                bool mok = dalloc(d, m.h, W * H * D, err) && dalloc(d, m.h2, W * H * D, err) &&
+                           dalloc(d, m.mix, W * 32, err) && dalloc(d, m.a_pre, W * 8, err) &&
+                           dalloc(d, m.a_post, W * 8, err) && dalloc(d, m.a_comb, W * 64, err) &&
+                           dalloc(d, m.f_pre, W * 8, err) && dalloc(d, m.f_post, W * 8, err) &&
+                           dalloc(d, m.f_comb, W * 64, err) && dalloc(d, m.pre, W * 8, err) &&
+                           dalloc(d, m.glog_a, 2 * W * 1024, err) && dalloc(d, m.rw, W * kPicks, err) &&
+                           dalloc(d, m.moe_out, W * D, err) && dalloc(d, m.sh_out, W * D, err) &&
+                           dalloc(d, m.ed, P * D, err) && dalloc(d, m.ridx, W * kPicks, err) &&
+                           dalloc(d, m.plan_ptr, P, err) && dalloc(d, m.grp_ptr, P, err) &&
+                           dalloc(d, m.grp_start, P + 1, err) && dalloc(d, m.grp_ent, P, err) &&
+                           dalloc(d, m.n_groups, 4, err) && dalloc(d, m.cpu_any, 1, err) &&
+                           dalloc(d, m.hc_cnt, 2 * W, err);
+                if (!mok) return false;
+                CK(cudaMemset(m.cpu_any, 0, sizeof(int)));
+                CK(cudaMemset(m.hc_cnt, 0, 2 * W * sizeof(unsigned)));
+                d.mb_ready = true;
+            }
             if (g.n_mtp > 0 && !dalloc(d, d.tap, (size_t) tap_cap * D, err)) return false;
             if (g.n_mtp > 0 && (int) di == head_dev && !dalloc(d, d_confv, kWin, err)) return false;
-            if (spec_bufs() && (int) di == head_dev && (!dalloc(d, d_ints, 64, err) || !dalloc(d, d_specq, kWin, err)))
+            if (sample_drafts && g.n_mtp > 0 && (int) di == head_dev &&
+                !dalloc(d, d_mq, (size_t) std::max(1, o.seqs) * (size_t) g.d_block, err))   // (--parallel's sampled drafts' q)
+                return false;
+            if (spec_bufs() && (int) di == head_dev && (!dalloc(d, d_ints, 3 * kWin, err) || !dalloc(d, d_specq, kWin, err)))
                 return false;
             CK(cudaEventCreateWithFlags(&d.ev_out, cudaEventDisableTiming));
             cudaSetDevice(d.id);
@@ -5279,22 +6507,26 @@ struct Model::Impl {
                 room += std::max(0.0, (double) fr - (double) keep_b(d)) * o.vram_experts;
             }
             for (const Layer& l : L) all += (double) l.blob * l.n_exp;
-            const double need = std::max(0.0, all - room - (double) helper_cap);   // (DS4_HELPER: its pool's)
+            const double need = std::max(0.0, all - room - (double) helper_cap_total());   // (DS4_HELPER: its pool's)
             uint64_t avail = ram_room();
             const uint64_t hr_est = hr_host_estimate();   // (DS4_HELPER_RECENT: its stage and mirrors, pinned)
             if (avail != ~uint64_t{0}) avail = avail > hr_est ? avail - hr_est : 0;
             warm_bytes = avail > ram_margin() ? std::min<uint64_t>(avail - ram_margin(), (uint64_t) need) : 0;
             if (avail == ~uint64_t{0}) warm_bytes = (uint64_t) need;
             if (warm_cap >= 0) warm_bytes = std::min<uint64_t>(warm_bytes, (uint64_t) warm_cap);
-            if (helper_id >= 0)
+            if (helper_cfg()) {
+                uint64_t pend = 0;
+                for (const HelperCtx& H : hlp) pend += H.pending;
                 std::fprintf(stderr, "ds4: host budget with the helper: its pool %.1f GB (reserved while unfilled: %.1f), "
                                      "its flags and answers %.0f MB pinned%s, the experts read ahead or copied <= %.1f "
                                      "GB (DS4_WARM_CAP_GB), %.0f GB margin; RAM available %.1f GB\n",
-                             helper_cap / 1e9, helper_pending / 1e9, (4096.0 + (double) kRing * kWin * g.dim * 4) / 1e6,
+                             helper_cap_total() / 1e9, pend / 1e9,
+                             (double) hlp.size() * (4096.0 + (double) kRing * kWin * g.dim * 4) / 1e6,
                              hr_est > 0 ? (", its recent slots' " + std::to_string((hr_est + (1 << 20) - 1) >> 20) +
                                            " MB pinned").c_str()
                                         : "",
                              warm_bytes / 1e9, ram_margin() / 1e9, ram_avail() / 1e9);
+            }
             std::fprintf(stderr,
                          "ds4: the experts VRAM leaves over (~%.1f GB) are read in place from the model's files%s "
                          "(%.1f GB of RAM free to keep them: the most-routed %.1f GB read ahead; prompts in chunks of %d)\n",
@@ -5330,7 +6562,7 @@ struct Model::Impl {
         // the experts: VRAM slots in what each device has left (after the PCIe lane's staging slots), the rest on the host
         if (!lane_alloc(err)) return false;
         if (!place_experts(err)) return false;
-        if (helper_id >= 0 && !helper_select(err)) return false;
+        if (helper_cfg() && !helper_select(err)) return false;
         if (!load_experts(err)) return false;
         if (!lent_ram_init(err)) return false;
         // (MAYA_MIXED_HELPER: the other engine's experts - after the loads, which would copy a helper's into its pool)
@@ -5563,6 +6795,7 @@ struct Model::Impl {
             if (helper_n > 0 && !rh_lead && ds4_env("DS4_HELPER_CHECK") != nullptr) helper_check();   // (before the lane runs)
             if (helper_n > 0 && !rh_lead) helper_th = std::thread([this] { helper_loop(); });
             if (helper_n > 0 && hr_want > 0 && !hr_open(err)) return false;
+            ms_open();   // (DS4_MISS_STREAM: before the service thread, which uses it)
             const int core = !cores.empty() && !cores[0].empty() ? cores[0][0] : -1;
             service = std::thread([this, core] {
                 if (core >= 0) pin_self(core);
@@ -5653,6 +6886,7 @@ struct Model::Impl {
         reset();
         blas_warm_start();
         p2p_place();
+        if (!p2p_open(err)) return false;
         if ((part_srv || !o.remote_part.empty()) && !par) {
             err = "the pool runs with --threads on";
             return false;
@@ -6628,7 +7862,7 @@ struct Model::Impl {
         if (pool != nullptr) {   // (the readers' pool runs items on the device's own thread too: its device kept)
             int cur = 0;
             const bool got = cudaGetDevice(&cur) == cudaSuccess;
-            const bool copied = helper_copy(helper_id, si, pool, l.blob);
+            const bool copied = helper_copy(hlp[l.hown.empty() ? 0 : (size_t) l.hown[(size_t) e]].id, si, pool, l.blob);
             if (!got || cudaSetDevice(cur) != cudaSuccess || !copied) return false;
             if (l.nm > 1) {
                 thread_local std::vector<uint8_t> half;
@@ -7242,7 +8476,7 @@ struct Model::Impl {
                         j.left = &it.left;
                         j.bad = &it.bad;
                         j.dmem = it.hsrc + l.lay.trellis[r] + mx_read_off(l, it.mi, r);
-                        j.ddev = helper_id;
+                        j.ddev = hlp[l.hown.empty() ? 0 : (size_t) l.hown[(size_t) it.e]].id;   // (several helpers: the expert's own)
                         if (r == 2 && it.dpart) {   // (DS4_FLOW_DOWN_PART: the member's columns, where copied)
                             down_cut(l, it.mi, j.cpitch, j.coff, j.clen);
                             j.crows = (size_t) g.dim;
@@ -8004,7 +9238,7 @@ struct Model::Impl {
     template <class UC>
     void tp_auto_plan(int gi, const std::vector<double>& mroom, bool charged, const UC& ucount) {
         const int nm = (int) groups[(size_t) gi].mem.size();
-        if (nm < 2 || (int) mroom.size() != nm || charged || helper_id >= 0 || !pk.gguf || ffn_blk <= 0 ||
+        if (nm < 2 || (int) mroom.size() != nm || charged || helper_cfg() || !pk.gguf || ffn_blk <= 0 ||
             tp_shares_off() || !tp_shares().empty())
             return;
         const int unit_v = std::max(ffn_blk, 128);
@@ -8129,7 +9363,10 @@ struct Model::Impl {
             CK(mem_info(&fr, &tot));
             const double room_e = std::max(0.0, (double) fr - (double) keep_b(d)) * o.vram_experts;
             const size_t need = lay_chunk(c, chunk, nullptr, 2);
-            if (!mixed && room_e >= 2.0 * (double) need) continue;   // (the chunk default's bound: at most half the room)
+            // (DS4_BORROW=1 asked for lending: the chunk shrinks to the lent tail's size below, the room stays lent)
+            const char* bv = std::getenv("DS4_BORROW");
+            const bool force_borrow = bv != nullptr && std::atoi(bv) != 0;
+            if (!mixed && (force_borrow || room_e >= 2.0 * (double) need)) continue;   // (the chunk default's bound: at most half the room)
             c.borrow = false;
             uint8_t* rows = nullptr;
             if (!dalloc(d, rows, need, err)) return false;
@@ -8382,6 +9619,20 @@ struct Model::Impl {
                 std::vector<std::vector<double>> sh(L.size());
                 using Top = std::pair<double, int>;   // (the next expert's share a byte, layer)
                 std::priority_queue<Top> pq;
+                // DS4_VRAM_MIN_A_LAYER=N: each layer's N most-routed experts first, then the queue as before - the
+                // prompt path's borrowed tail is the fewest slots any layer holds, so one thin layer caps the chunk.
+                // N is lowered until the floors fit the budget
+                const char* vm = ds4_env("DS4_VRAM_MIN_A_LAYER");
+                const int vmin_asked = vm != nullptr ? std::max(0, std::atoi(vm)) : 0;
+                int vmin = vmin_asked;
+                while (vmin > 0) {
+                    double fl = 0;
+                    for (const Layer& l : L)
+                        if (l.grp == (int) gi && !l.mtp && l.n_cls == 1 && !away(l.il))
+                            fl += (double) ucount(l) * std::min(vmin, l.n_exp);
+                    if (fl <= budget) break;
+                    --vmin;
+                }
                 for (Layer& l : L) {
                     if (l.grp != (int) gi || l.mtp || l.n_cls > 1) continue;
                     l.n_vram = 0;
@@ -8393,9 +9644,15 @@ struct Model::Impl {
                     for (int e = 0; e < l.n_exp; ++e)
                         s.push_back(0.9 * (sum > 0 ? p[e] / sum : 1.0 / l.n_exp) + 0.1 / l.n_exp);
                     std::sort(s.begin(), s.end(), std::greater<double>());
-                    pq.push({s[0] / ucount(l), l.il});
+                    l.n_vram = std::min(vmin, l.n_exp);
+                    if (l.n_vram < l.n_exp) pq.push({s[(size_t) l.n_vram] / ucount(l), l.il});
                 }
                 double used = 0;
+                for (const Layer& l : L)
+                    if (l.grp == (int) gi && !l.mtp && l.n_cls == 1) used += (double) ucount(l) * l.n_vram;
+                if (vmin_asked > 0)
+                    std::fprintf(stderr, "ds4: group %zu: %d experts a layer in VRAM first (DS4_VRAM_MIN_A_LAYER=%d)\n",
+                                 gi, vmin, vmin_asked);
                 while (!pq.empty()) {
                     const int il = pq.top().second;
                     pq.pop();
@@ -8929,7 +10186,8 @@ struct Model::Impl {
                                    cudaGetErrorString(cudaGetLastError());
                     if (ok && !(ok = read_mx(l, e, stage))) why = "reading it from the model's file";
                     if (ok && jobs[i].help) {
-                        const cudaError_t ce = cudaSetDevice(helper_id) == cudaSuccess
+                        const int hid = hlp[l.hown.empty() ? 0 : (size_t) l.hown[(size_t) e]].id;
+                        const cudaError_t ce = cudaSetDevice(hid) == cudaSuccess
                             ? cudaMemcpy(l.helper[(size_t) e], stage, l.blob, cudaMemcpyHostToDevice) : cudaGetLastError();
                         if (!(ok = ce == cudaSuccess)) why = std::string("the copy to the helper GPU: ") + cudaGetErrorString(ce);
                     }
@@ -8964,10 +10222,12 @@ struct Model::Impl {
             return false;
         }
         if (helper_n > 0) {   // (the helper's pool filled: what it takes of the host RAM is ram_avail's to see now)
-            helper_pending = 0;
             const uint64_t av = ram_avail();
-            std::fprintf(stderr, "ds4: helper CUDA%d: %d experts in (%.1f GB); RAM available %.1f GB\n", helper_id,
-                         helper_n, helper_prof / 1e9, av == ~uint64_t{0} ? 0.0 : av / 1e9);
+            for (HelperCtx& H : hlp) {
+                H.pending = 0;
+                std::fprintf(stderr, "ds4: helper CUDA%d: %d experts in (%.1f GB); RAM available %.1f GB\n", H.id, H.n,
+                             H.prof / 1e9, av == ~uint64_t{0} ? 0.0 : av / 1e9);
+            }
         }
         // as load_experts in place: the VRAM experts' pages leave the cache, the most-routed of the others (the
         // profile's share of their layer, then by index) are read once, up to warm_bytes, so the cache starts with them
@@ -9694,7 +10954,7 @@ struct Model::Impl {
         bool one = false;
         const char* why = "off (v1.1.27's path: not NVIDIA + one GPU)";
 #if !defined(MAYA_USE_HIP)
-        one = devs.size() == 1 && groups.size() == 1 && groups[0].mem.size() == 1 && helper_id < 0;
+        one = devs.size() == 1 && groups.size() == 1 && groups[0].mem.size() == 1 && !helper_cfg();
         if (one) {
             cudaDeviceProp pr{};
             one = cudaGetDeviceProperties(&pr, devs[0].id) == cudaSuccess && pr.integrated == 0;
@@ -10226,8 +11486,9 @@ struct Model::Impl {
                     }
                     if (helper_owned(l, e)) {
                         repack(l, e, region.data(), stage);
-                        cudaSetDevice(helper_id);
-                        cur_dev = helper_id;
+                        const int hid = hlp[l.hown.empty() ? 0 : (size_t) l.hown[(size_t) e]].id;
+                        cudaSetDevice(hid);
+                        cur_dev = hid;
                         if (cudaMemcpy(l.helper[(size_t) e], stage, l.blob, cudaMemcpyHostToDevice) != cudaSuccess) {
                             std::lock_guard<std::mutex> lk(emu);
                             ferr = "uploading helper layer " + std::to_string(l.il) + " expert " + std::to_string(e);
@@ -13709,6 +14970,7 @@ struct Model::Impl {
     }
     // (DS4_COPY_SWAP) the moves read in, switched while nothing reads the copies (between windows)
     void cs_switch() {
+        if (ms_busy.load(std::memory_order_acquire)) return;   // (DS4_MISS_STREAM: a copy may still read a slot)
         std::vector<CSwap> rd;
         {
             std::lock_guard<std::mutex> lk(cs_mu);
@@ -13739,7 +15001,7 @@ struct Model::Impl {
                 cs_q.pop_front();
             }
             const Layer& l = L[(size_t) c.layer];
-            bool ok = true;
+            bool ok = !ms_busy.load(std::memory_order_acquire);   // (never switched in then: nothing read)
             for (int r = 0; r < 3 && ok; ++r) {
                 const size_t nb = (size_t) (mx_n(r) / NH) * mx_row_b(l, r);
                 for (int X = 0; X < NH && ok; ++X)
@@ -13752,6 +15014,12 @@ struct Model::Impl {
         }
     }
     void swap_tick(int T) {
+        // (DS4_MISS_STREAM, a job that never ended: its copies may still read the RAM copies their experts had - no
+        //  slot changes its expert from now on, no new move starts; the recent slots only read them)
+        if (ms_busy.load(std::memory_order_acquire)) {
+            for (Layer& l : L) l.cpu_hits.clear();   // (cache_queue's to take: not kept for good)
+            return;
+        }
         if (copy_swap && copy_mode) {
             cs_switch();
             cs_since += T;
@@ -13794,6 +15062,7 @@ struct Model::Impl {
     }
     // the moves that landed, switched in (between windows: nothing reads the tables or the tier meanwhile)
     void cache_switch() {
+        if (ms_busy.load(std::memory_order_acquire)) return;   // (cache_drain's too: the moves land, none switches)
         std::vector<Swap> ready;
         std::vector<RamSwap> rready;
         {
@@ -15879,9 +17148,9 @@ struct Model::Impl {
     // DS4_HELPER=<visible GPU> with DS4_HELPER_GB=<its pool, GB>: both or neither (no default size: the pool is the
     // run's to name), the GPU taken off the layer devices before any of them is set up - one --gpus names is refused
     bool helper_parse(int ndev, std::vector<int>& ids, std::string& err) {
-        const char* hv = ds4_env("DS4_HELPER");
+        const char* hvs = ds4_env("DS4_HELPER");
         const char* gv = ds4_env("DS4_HELPER_GB");
-        if (hv == nullptr && gv == nullptr) {
+        if (hvs == nullptr && gv == nullptr) {
             for (const char* k : {"DS4_HELPER_RECENT", "DS4_HELPER_RECENT_NEED", "DS4_HELPER_RECENT_WIN",
                                   "DS4_HELPER_RECENT_FILLS"})
                 if (ds4_env(k) != nullptr) {
@@ -15890,15 +17159,39 @@ struct Model::Impl {
                 }
             return true;
         }
-        char *he = nullptr, *ge = nullptr;
-        const long id = hv != nullptr ? std::strtol(hv, &he, 10) : -1;
-        const double gb = gv != nullptr ? std::strtod(gv, &ge) : 0.0;
-        if (hv == nullptr || gv == nullptr || he == hv || *he != 0 || ge == gv || *ge != 0 || id < 0 || id >= ndev ||
-            !(gb > 0.0 && gb <= 1024.0)) {
+        // DS4_HELPER=<GPU>[,<GPU>...] with DS4_HELPER_GB=<GB>[,<GB>...]: one pool a GPU; the experts the layer devices lack
+        // go to the helpers in proportion to their pools (helper_select)
+        auto split = [](const char* s) {
+            std::vector<std::string> out(1);
+            for (; *s != 0; ++s) {
+                if (*s == ',') out.emplace_back();
+                else out.back() += *s;
+            }
+            return out;
+        };
+        std::vector<long> idl;
+        std::vector<double> gbl;
+        bool good = hvs != nullptr && gv != nullptr;
+        if (good) {
+            const std::vector<std::string> a = split(hvs), b = split(gv);
+            good = a.size() == b.size() && a.size() <= 8;
+            for (size_t i = 0; good && i < a.size(); ++i) {
+                char *he = nullptr, *ge = nullptr;
+                const long id = std::strtol(a[i].c_str(), &he, 10);
+                const double gb = std::strtod(b[i].c_str(), &ge);
+                good = !a[i].empty() && !b[i].empty() && *he == 0 && *ge == 0 && id >= 0 && id < ndev && gb > 0.0 &&
+                       gb <= 1024.0 && std::find(idl.begin(), idl.end(), id) == idl.end();
+                idl.push_back(id);
+                gbl.push_back(gb);
+            }
+        }
+        if (!good) {
             err = "DS4_HELPER=<visible GPU, 0.." + std::to_string(ndev - 1) +
-                  "> and DS4_HELPER_GB=<its experts' pool, GB> go together";
+                  ">[,<GPU>...] and DS4_HELPER_GB=<its experts' pool, GB>[,<GB>...] go together (one pool a GPU, "
+                  "the GPUs distinct)";
             return false;
         }
+        const size_t nh = idl.size();
         if (!pk.gguf && (ds4_env("DS4_HELPER_EXL3") == nullptr || std::strcmp(ds4_env("DS4_HELPER_EXL3"), "1") != 0)) {
             err = "DS4_HELPER: EXL3 requires opt-in DS4_HELPER_EXL3=1";
             return false;
@@ -15913,14 +17206,22 @@ struct Model::Impl {
             err = "DS4_HELPER_SHARED: requires EXL3, TP2 and loaded DSpark blocks";
             return false;
         }
-        if (!helper_shared && std::find(o.gpus.begin(), o.gpus.end(), (int) id) != o.gpus.end()) {
-            err = "DS4_HELPER: CUDA" + std::to_string(id) + " is one of the layer devices (--gpus)";
+        const bool has_rhelper = (ds4_env("DS4_RHELPER") != nullptr && *ds4_env("DS4_RHELPER") != 0) ||
+                                 (ds4_env("DS4_RHELPER_SERVE") != nullptr && *ds4_env("DS4_RHELPER_SERVE") != 0);
+        if (nh > 1 && (helper_shared || has_rhelper)) {
+            err = "DS4_HELPER: several GPUs: not with DS4_HELPER_SHARED or DS4_RHELPER";
             return false;
         }
-        if (!helper_shared) ids.erase(std::remove(ids.begin(), ids.end(), (int) id), ids.end());
-        else if (std::find(ids.begin(), ids.end(), (int) id) == ids.end()) {
-            err = "DS4_HELPER_SHARED: helper GPU must be selected for the drafter";
-            return false;
+        for (const long id : idl) {
+            if (!helper_shared && std::find(o.gpus.begin(), o.gpus.end(), (int) id) != o.gpus.end()) {
+                err = "DS4_HELPER: CUDA" + std::to_string(id) + " is one of the layer devices (--gpus)";
+                return false;
+            }
+            if (!helper_shared) ids.erase(std::remove(ids.begin(), ids.end(), (int) id), ids.end());
+            else if (std::find(ids.begin(), ids.end(), (int) id) == ids.end()) {
+                err = "DS4_HELPER_SHARED: helper GPU must be selected for the drafter";
+                return false;
+            }
         }
         if (ids.empty()) {
             err = "DS4_HELPER: no layer device left";
@@ -15946,13 +17247,13 @@ struct Model::Impl {
             const char* v = ds4_env(k.name);
             if (v == nullptr) continue;
             const size_t n = std::strlen(v);
-            bool good = n >= 1 && n <= 2;
+            bool ok = n >= 1 && n <= 2;
             int x = 0;
-            for (size_t i = 0; good && i < n; ++i) {
-                good = v[i] >= '0' && v[i] <= '9';
+            for (size_t i = 0; ok && i < n; ++i) {
+                ok = v[i] >= '0' && v[i] <= '9';
                 x = x * 10 + (v[i] - '0');
             }
-            if (!good || x < k.lo || x > k.hi) {
+            if (!ok || x < k.lo || x > k.hi) {
                 err = std::string(k.name) + "=" + v + ": a whole number " + std::to_string(k.lo) + " .. " +
                       std::to_string(k.hi);
                 return false;
@@ -15969,80 +17270,91 @@ struct Model::Impl {
             err = "DS4_HELPER_RECENT: EXL3 helpers currently support the static pool only";
             return false;
         }
-        helper_id = (int) id;
-        helper_cap = (size_t) (gb * 1e9) & ~(size_t) 255;
+        // (several helpers: the recent slots are helper 0's - its pool, stream, stage and table)
+        hlp.clear();
+        for (size_t i = 0; i < nh; ++i) {
+            hlp.emplace_back();
+            hlp.back().idx = (int) i;
+            hlp.back().id = (int) idl[i];
+            hlp.back().cap = (size_t) (gbl[i] * 1e9) & ~(size_t) 255;
+        }
         return true;
     }
 
     // its stream (the expert kernels' scratch for it) and buffers, the pool's size checked and (an integrated GPU's)
     // reserved - first, before the experts' VRAM and the RAM budgets (the read-ahead's, the RAM tier's, the hand-offs')
     bool helper_open(std::string& err) {
+        for (HelperCtx& H : hlp)
+            if (!helper_open_one(H, err)) return false;
+        return true;
+    }
+    bool helper_open_one(HelperCtx& H, std::string& err) {
         int cur = 0;
         cudaGetDevice(&cur);
         const uint64_t avail0 = ram_avail();
-        bool ok = cudaSetDevice(helper_id) == cudaSuccess;
+        bool ok = cudaSetDevice(H.id) == cudaSuccess;
         size_t fr = 0, tot = 0;
         cudaDeviceProp pr{};
-        ok = ok && mem_info(&fr, &tot) == cudaSuccess && cudaGetDeviceProperties(&pr, helper_id) == cudaSuccess;
-        ok = ok && cudaStreamCreateWithFlags(&helper_st, cudaStreamNonBlocking) == cudaSuccess &&
-             (pk.gguf ? gg::prepare(helper_st) : x3::prepare(helper_st));
+        ok = ok && mem_info(&fr, &tot) == cudaSuccess && cudaGetDeviceProperties(&pr, H.id) == cudaSuccess;
+        ok = ok && cudaStreamCreateWithFlags(&H.st, cudaStreamNonBlocking) == cudaSuccess &&
+             (pk.gguf ? gg::prepare(H.st) : x3::prepare(H.st));
         auto dev = [&](size_t b) -> void* {
             void* p = nullptr;
             if (!ok || cudaMalloc(&p, align256(b)) != cudaSuccess) {
                 ok = false;
                 return nullptr;
             }
-            helper_allocs.push_back(p);
+            H.allocs.push_back(p);
             return p;
         };
         const size_t D = (size_t) g.dim, FF = (size_t) g.ff;
-        helper_plan = (unsigned long long*) dev((size_t) kWin * kPicks * 8);
-        helper_w = (float*) dev((size_t) kWin * kPicks * 4);
-        helper_x = (float*) dev((size_t) kWin * D * 4);
-        helper_h = (float*) dev((size_t) kPicks * FF * 4);
-        ok = ok && cudaMemset(helper_h, 0, (size_t) kPicks * FF * 4) == cudaSuccess;   // (a skipped pick's row: quantized too)
+        H.plan = (unsigned long long*) dev((size_t) kWin * kPicks * 8);
+        H.w = (float*) dev((size_t) kWin * kPicks * 4);
+        H.x = (float*) dev((size_t) kWin * D * 4);
+        H.h = (float*) dev((size_t) kPicks * FF * 4);
+        ok = ok && cudaMemset(H.h, 0, (size_t) kPicks * FF * 4) == cudaSuccess;   // (a skipped pick's row: quantized too)
         const size_t WE = (size_t) kWin * kPicks;
-        helper_hw = (float*) dev(WE * FF * 4);
-        helper_part = (float*) dev(WE * D * 4);
-        helper_grp_ptr = (unsigned long long*) dev(WE * 8);
-        helper_grp_start = (int*) dev((WE + 1) * 4);
-        helper_grp_ent = (int*) dev(WE * 4);
-        helper_n_groups = (int*) dev(4);
+        H.hw = (float*) dev(WE * FF * 4);
+        H.part = (float*) dev(WE * D * 4);
+        H.grp_ptr = (unsigned long long*) dev(WE * 8);
+        H.grp_start = (int*) dev((WE + 1) * 4);
+        H.grp_ent = (int*) dev(WE * 4);
+        H.n_groups = (int*) dev(4);
         void* m = nullptr;
         if (ok && !helper_fail("flags") &&
             cudaHostAlloc(&m, 4096 + (size_t) kRing * kWin * D * 4, cudaHostAllocMapped | cudaHostAllocPortable) ==
                 cudaSuccess) {
             host_allocs.push_back(m);
             std::memset(m, 0, 4096);
-            helper_flags = (unsigned*) m;
-            helper_res = (float*) ((uint8_t*) m + 4096);
+            H.flags = (unsigned*) m;
+            H.res = (float*) ((uint8_t*) m + 4096);
         } else ok = false;
         cudaSetDevice(cur);
         if (!ok) {
-            err = "DS4_HELPER: CUDA" + std::to_string(helper_id) + " (" + std::to_string(fr >> 20) +
+            err = "DS4_HELPER: CUDA" + std::to_string(H.id) + " (" + std::to_string(fr >> 20) +
                   " MiB free): its stream, scratch or flags";
             return false;
         }
-        if (helper_cap > fr) {
-            err = "DS4_HELPER_GB: " + std::to_string(helper_cap >> 20) + " MiB, CUDA" + std::to_string(helper_id) +
+        if (H.cap > fr) {
+            err = "DS4_HELPER_GB: " + std::to_string(H.cap >> 20) + " MiB, CUDA" + std::to_string(H.id) +
                   " has " + std::to_string(fr >> 20) + " MiB free";
             return false;
         }
         if (helper_shared) {
             // Allocate the full requested budget before layer/expert placement. Every later mem_info sees it,
             // including the drafter's independent pool; no optimistic free0 reservation can be counted twice.
-            cudaSetDevice(helper_id);
-            const bool allocated = !helper_fail("pool") && cudaMalloc((void**) &helper_pool, helper_cap) == cudaSuccess;
+            cudaSetDevice(H.id);
+            const bool allocated = !helper_fail("pool") && cudaMalloc((void**) &H.pool, H.cap) == cudaSuccess;
             cudaSetDevice(cur);
             if (!allocated) { err = "DS4_HELPER_SHARED: cannot reserve its requested expert pool"; return false; }
-            helper_allocs.push_back(helper_pool);
+            H.allocs.push_back(H.pool);
         }
-        helper_integrated = pr.integrated != 0;
-        if (helper_integrated) helper_pending = helper_cap;
+        H.integrated = pr.integrated != 0;
+        if (H.integrated) H.pending = H.cap;
         std::fprintf(stderr,
                      "ds4: helper CUDA%d (%s%s): no target layers, up to %.1f GB of experts the layer devices' VRAM leaves over "
                      "(DS4_HELPER_GB; %.1f of its %.1f GB free)%s; RAM available %.1f GB\n",
-                     helper_id, pr.name, pr.integrated ? ", integrated" : "", helper_cap / 1e9, fr / 1e9, tot / 1e9,
+                     H.id, pr.name, pr.integrated ? ", integrated" : "", H.cap / 1e9, fr / 1e9, tot / 1e9,
                      pr.integrated ? ", reserved from the host RAM budgets until filled" : "",
                      avail0 == ~uint64_t{0} ? 0.0 : avail0 / 1e9);
         return true;
@@ -16086,47 +17398,70 @@ struct Model::Impl {
             if (da != db) return da;
             return a.share > b.share;
         });
+        const size_t nh = hlp.size();
         // DS4_HELPER_RECENT: hr_want slots of each layer it takes experts of, carved first (the profile's coldest of
-        // its pool give way) - all of them inside DS4_HELPER_GB, refused before any upload if they do not fit
+        // its pool give way) - all of them inside DS4_HELPER_GB, refused before any upload if they do not fit (with
+        // several helpers the recent slots are the first helper's, in its pool)
         size_t hr_bytes = 0;
         if (hr_want > 0)
             for (const Layer& l : L)
                 if (helper_layer(l)) hr_bytes += align256(l.blob) * (size_t) hr_want;
-        if (hr_bytes >= helper_cap) {
+        if (hr_bytes >= hlp[0].cap) {
             err = "DS4_HELPER_RECENT=" + std::to_string(hr_want) + ": its slots (" + std::to_string(hr_bytes >> 20) +
-                  " MiB) do not fit DS4_HELPER_GB (" + std::to_string(helper_cap >> 20) + " MiB)";
+                  " MiB) do not fit DS4_HELPER_GB (" + std::to_string(hlp[0].cap >> 20) + " MiB)";
             return false;
         }
+        // The hottest first, each to the helper with room whose pool holds the least routing share for its size, so every
+        // layer's picks split across the helpers in proportion to their pools and none is the straggler
         double took = 0, left = 0;
-        std::vector<std::pair<const Cand*, size_t>> at;   // (the expert, its offset in the pool)
+        std::vector<double> took_h(nh, 0.0);
+        struct At {
+            const Cand* c;
+            size_t h, off;   // (the helper, the expert's offset in its pool)
+        };
+        std::vector<At> at;
         for (const Cand& x : c) {
             const size_t b = align256(L[(size_t) x.layer].blob);
-            if (helper_used + b > helper_cap - hr_bytes) {
+            size_t best = nh;
+            double best_load = 0.0;
+            for (size_t h = 0; h < nh; ++h) {
+                if (hlp[h].used + b > hlp[h].cap - (h == 0 ? hr_bytes : 0)) continue;
+                const double load = took_h[h] / (double) hlp[h].cap;
+                if (best == nh || load < best_load) {
+                    best = h;
+                    best_load = load;
+                }
+            }
+            if (best == nh) {
                 left += x.share;
                 continue;
             }
-            at.push_back({&x, helper_used});
-            helper_used += b;
+            at.push_back({&x, best, hlp[best].used});
+            hlp[best].used += b;
+            took_h[best] += x.share;
             took += x.share;
         }
-        helper_prof = helper_used;   // (the profile's experts' bytes; the pool is these and the recent slots)
-        helper_used += hr_bytes;
+        for (HelperCtx& H : hlp) H.prof = H.used;   // (the profile's experts' bytes; the pool is these and the recent slots)
+        hlp[0].used += hr_bytes;
         // Shared mode reserved its entire budget before placement; account for unused pool space too.
-        if (helper_shared) helper_used = helper_cap;
+        if (helper_shared) hlp[0].used = hlp[0].cap;
         int cur = 0;
         cudaGetDevice(&cur);
-        bool ok = cudaSetDevice(helper_id) == cudaSuccess;
-        if (ok && helper_used > 0 && helper_pool == nullptr) {   // shared pool was reserved before placement
-            ok = !helper_fail("pool") && cudaMalloc((void**) &helper_pool, helper_used) == cudaSuccess;
-            if (ok) helper_allocs.push_back(helper_pool);
+        bool ok = true;
+        for (HelperCtx& H : hlp) {
+            ok = ok && cudaSetDevice(H.id) == cudaSuccess;
+            if (ok && H.used > 0 && H.pool == nullptr) {   // (a shared pool was reserved before placement)
+                ok = !helper_fail("pool") && cudaMalloc((void**) &H.pool, H.used) == cudaSuccess;
+                if (ok) H.allocs.push_back(H.pool);
+            }
         }
         if (ok && hr_bytes > 0) {   // (the recent slots: after the profile's, each layer's hr_want blobs in a row)
-            size_t off = helper_prof;
+            size_t off = hlp[0].prof;
             for (Layer& l : L) {
                 if (!helper_layer(l)) continue;
                 if (l.helper.empty()) l.helper.assign((size_t) l.n_exp, nullptr);
                 l.hr_n = hr_want;
-                l.hr_base = helper_pool + off;
+                l.hr_base = hlp[0].pool + off;
                 off += align256(l.blob) * (size_t) hr_want;
                 l.hr_exp.assign((size_t) hr_want, -1);
                 l.hr_fill.assign((size_t) hr_want, -1);
@@ -16134,37 +17469,55 @@ struct Model::Impl {
                 l.hr_slot.assign((size_t) l.n_exp, -1);
             }
         }
-        for (const auto& a : at) {
-            Layer& l = L[(size_t) a.first->layer];
+        for (const At& a : at) {
+            Layer& l = L[(size_t) a.c->layer];
             if (!ok) break;
             if (l.helper.empty()) l.helper.assign((size_t) l.n_exp, nullptr);
-            l.helper[(size_t) a.first->e] = helper_pool + a.second;
+            if (l.hown.empty()) l.hown.assign((size_t) l.n_exp, 255);
+            l.helper[(size_t) a.c->e] = hlp[a.h].pool + a.off;
+            l.hown[(size_t) a.c->e] = (uint8_t) a.h;
+            ++hlp[a.h].n;
             ++helper_n;
         }
         for (Layer& l : L) {
             if (!ok || l.helper.empty()) continue;
-            std::vector<unsigned long long> t((size_t) l.n_exp, 0ull);
-            for (int e = 0; e < l.n_exp; ++e) t[(size_t) e] = (unsigned long long) l.helper[(size_t) e];
-            void* p = nullptr;
-            ok = cudaMalloc(&p, align256(t.size() * 8)) == cudaSuccess;
-            if (!ok) break;
-            helper_allocs.push_back(p);
-            ok = cudaMemcpy(p, t.data(), t.size() * 8, cudaMemcpyHostToDevice) == cudaSuccess;
-            l.helper_tab = (unsigned long long*) p;
-            if (ok && l.hr_n > 0) {   // (its pinned mirror: the table the next 'tables' job copies, recent slots too)
-                void* m = nullptr;
-                ok = cudaHostAlloc(&m, t.size() * 8, cudaHostAllocPortable) == cudaSuccess;
+            l.htabs.assign(nh, nullptr);
+            for (size_t h = 0; ok && h < nh; ++h) {   // (its table: its experts' blobs, 0 for the others)
+                HelperCtx& H = hlp[h];
+                std::vector<unsigned long long> t((size_t) l.n_exp, 0ull);
+                bool any = false;
+                for (int e = 0; e < l.n_exp; ++e)
+                    if (l.helper[(size_t) e] != nullptr && (l.hown.empty() || (size_t) l.hown[(size_t) e] == h)) {
+                        t[(size_t) e] = (unsigned long long) l.helper[(size_t) e];
+                        any = true;
+                    }
+                if (!any && !(h == 0 && l.hr_n > 0)) continue;   // (none of the layer's experts: no table, no jobs)
+                ok = cudaSetDevice(H.id) == cudaSuccess;
+                void* p = nullptr;
+                ok = ok && cudaMalloc(&p, align256(t.size() * 8)) == cudaSuccess;
                 if (!ok) break;
-                host_allocs.push_back(m);
-                std::memcpy(m, t.data(), t.size() * 8);
-                l.hr_mirror = (unsigned long long*) m;
-                hr_host += t.size() * 8;
+                H.allocs.push_back(p);
+                ok = cudaMemcpy(p, t.data(), t.size() * 8, cudaMemcpyHostToDevice) == cudaSuccess;
+                l.htabs[h] = (unsigned long long*) p;
+                if (ok && h == 0 && l.hr_n > 0) {   // (its pinned mirror: the table the next 'tables' job copies, recent slots too)
+                    void* m = nullptr;
+                    ok = cudaHostAlloc(&m, t.size() * 8, cudaHostAllocPortable) == cudaSuccess;
+                    if (!ok) break;
+                    host_allocs.push_back(m);
+                    std::memcpy(m, t.data(), t.size() * 8);
+                    l.hr_mirror = (unsigned long long*) m;
+                    hr_host += t.size() * 8;
+                }
             }
+            for (size_t h = 0; h < nh; ++h)
+                if (l.htabs[h] != nullptr) {   // (the marker: the layer has helper jobs)
+                    l.helper_tab = l.htabs[h];
+                    break;
+                }
         }
         cudaSetDevice(cur);
         if (!ok) {
-            err = "DS4_HELPER: its " + std::to_string(helper_used >> 20) + " MiB pool or the layers' tables on CUDA" +
-                  std::to_string(helper_id);
+            err = "DS4_HELPER: its pool or the layers' tables on a helper GPU (" + std::to_string(nh) + " helpers)";
             return false;
         }
         int tp_layers = 0, tp_experts = 0;
@@ -16182,24 +17535,46 @@ struct Model::Impl {
             }
         }
         st.helper_held = helper_n;
-        if (tp_uneven)
+        if (tp_uneven) {
+            if (nh == 1)
+                std::fprintf(stderr,
+                             "ds4: helper CUDA%d: %d of its layers tensor-parallel, %d of its experts theirs - each "
+                             "pick's whole expert added once, on the group's lead before the all-reduce "
+                             "(DS4_TP_GGUF_UNEVEN)\n",
+                             hlp[0].id, tp_layers, tp_experts);
+            else
+                std::fprintf(stderr,
+                             "ds4: %zu helper GPUs: %d of their layers tensor-parallel, %d of their experts theirs - "
+                             "each pick's whole expert added once, on the group's lead before the all-reduce "
+                             "(DS4_TP_GGUF_UNEVEN)\n",
+                             nh, tp_layers, tp_experts);
+        }
+        for (const HelperCtx& H : hlp)
             std::fprintf(stderr,
-                         "ds4: helper CUDA%d: %d of its layers tensor-parallel, %d of its experts theirs - each pick's "
-                         "whole expert added once, on the group's lead before the all-reduce (DS4_TP_GGUF_UNEVEN)\n",
-                         helper_id, tp_layers, tp_experts);
-        std::fprintf(stderr,
-                     "ds4: helper CUDA%d holds %d experts (%.1f of %.1f GB): %.1f%% of the routing the layer devices' "
-                     "VRAM leaves over, by the profile (each layer's share)\n",
-                     helper_id, helper_n, helper_prof / 1e9, helper_cap / 1e9,
-                     took + left > 0 ? 100.0 * took / (took + left) : 0.0);
+                         "ds4: helper CUDA%d holds %d experts (%.1f of %.1f GB): %.1f%% of the routing the layer devices' "
+                         "VRAM leaves over, by the profile (each layer's share)\n",
+                         H.id, H.n, H.prof / 1e9, H.cap / 1e9,
+                         took + left > 0 ? 100.0 * took_h[(size_t) H.idx] / (took + left) : 0.0);
+        if (nh > 1)
+            std::fprintf(stderr, "ds4: %zu helper GPUs hold %d experts: %.1f%% of the routing the layer devices' VRAM "
+                                 "leaves over (DS4_HELPER)\n", nh, helper_n,
+                         took + left > 0 ? 100.0 * took / (took + left) : 0.0);
         if (hr_bytes > 0) {
             int layers = 0;
             for (const Layer& l : L) layers += l.hr_n > 0;
+            if (hr_rr)
+                std::fprintf(stderr, "ds4: the recent slots' tick starts after the last layer that got a fill when the "
+                                     "fill queue was full (DS4_HELPER_RECENT_RR)\n");
             std::fprintf(stderr,
                          "ds4: helper CUDA%d recent slots: %d a layer on %d layers (%.2f GB of its pool), each a "
                          "CPU-lane expert the layer used %d times in its last %d ticks, %d new a layer a tick at most "
                          "(DS4_HELPER_RECENT)\n",
-                         helper_id, hr_want, layers, hr_bytes / 1e9, hr_need, hr_win, hr_fills);
+                         hlp[0].id, hr_want, layers, hr_bytes / 1e9, hr_need, hr_win, hr_fills);
+            if (kHrQueued != 8)
+                std::fprintf(stderr, "ds4: recent-slot fills queued at most %d (DS4_HELPER_RECENT_QUEUE)\n", kHrQueued);
+            if (hr_dma)
+                std::fprintf(stderr, "ds4: recent-slot fills DMA'd from the pinned RAM copy where an expert has one "
+                                     "(DS4_HELPER_RECENT_DMA)\n");
         }
         return true;
     }
@@ -16218,13 +17593,13 @@ struct Model::Impl {
         }
         int cur = 0;
         cudaGetDevice(&cur);
-        bool ok = cudaSetDevice(helper_id) == cudaSuccess;
+        bool ok = cudaSetDevice(hlp[0].id) == cudaSuccess;
         for (int il : ls) {
             const Layer& l = L[(size_t) il];
             ok = ok && cudaMemcpyAsync(l.helper_tab, l.hr_mirror, (size_t) l.n_exp * 8, cudaMemcpyHostToDevice,
-                                       helper_st) == cudaSuccess;
+                                       hlp[0].st) == cudaSuccess;
         }
-        ok = ok && cudaEventRecord(hr_tab_ev, helper_st) == cudaSuccess;
+        ok = ok && cudaEventRecord(hr_tab_ev, hlp[0].st) == cudaSuccess;
         if (ok) {
             const double t0 = now_ms();
             cudaError_t q;
@@ -16236,7 +17611,7 @@ struct Model::Impl {
             st.helper_dead = 1;
             if (!helper_dead.exchange(true))
                 std::fprintf(stderr, "ds4: helper CUDA%d: a launch failed - the CPU lane takes its picks from now on\n",
-                             helper_id);
+                             hlp[0].id);
         }
         hr_tab_rec.store(true, std::memory_order_release);
         cudaSetDevice(cur);
@@ -16251,7 +17626,7 @@ struct Model::Impl {
         int cur = 0;
         cudaGetDevice(&cur);
         void* m = nullptr;
-        bool ok = cudaSetDevice(helper_id) == cudaSuccess &&
+        bool ok = cudaSetDevice(hlp[0].id) == cudaSuccess &&
                   cudaStreamCreateWithFlags(&hr_st, cudaStreamNonBlocking) == cudaSuccess &&
                   cudaEventCreateWithFlags(&hr_fill_ev, cudaEventDisableTiming) == cudaSuccess &&
                   cudaEventCreateWithFlags(&hr_tab_ev, cudaEventDisableTiming) == cudaSuccess &&
@@ -16259,7 +17634,7 @@ struct Model::Impl {
         cudaSetDevice(cur);
         if (!ok) {
             err = "DS4_HELPER_RECENT: its stream, events or " + std::to_string(maxb >> 20) +
-                  " MiB pinned stage on CUDA" + std::to_string(helper_id);
+                  " MiB pinned stage on CUDA" + std::to_string(hlp[0].id);
             return false;
         }
         host_allocs.push_back(m);
@@ -16284,15 +17659,24 @@ struct Model::Impl {
             }
             const Layer& l = L[(size_t) f.layer];
             f.ok = false;
-            if (!helper_dead.load(std::memory_order_relaxed) && !hr_busy.load() && read_mx(l, f.e, hr_stage)) {
+            // (from the pinned RAM copy as the prompt path's DS4_FLOW_COPY_DMA, else through the stage)
+            const bool dma =
+                hr_dma && copy_mode && cp_dma && NH == 1 && l.nm == 1 && !l.ram.empty() && l.ram[(size_t) f.e] >= 0;
+            if (!helper_dead.load(std::memory_order_relaxed) && !hr_busy.load() && (dma || read_mx(l, f.e, hr_stage))) {
                 int cur = 0;
                 cudaGetDevice(&cur);
                 // (the copy once submitted reads the stage until it ends: its end is waited for by its event - or, if
                 //  the event could not be recorded, by the stream itself - bounded; any end but a clean one stops the
                 //  fills and keeps the stage and the pool)
-                const bool submitted = cudaSetDevice(helper_id) == cudaSuccess &&
-                                       cudaMemcpyAsync(l.hr_base + (size_t) f.slot * align256(l.blob), hr_stage, l.blob,
-                                                       cudaMemcpyHostToDevice, hr_st) == cudaSuccess;
+                uint8_t* const to = l.hr_base + (size_t) f.slot * align256(l.blob);
+                bool submitted = cudaSetDevice(hlp[0].id) == cudaSuccess;
+                if (submitted && dma) {
+                    const uint8_t* from = ram_part[(size_t) l.ram[(size_t) f.e]][0];
+                    for (int r = 0; r < 3 && submitted; ++r)
+                        submitted = cudaMemcpyAsync(to + l.lay.trellis[r], from + cp_lay[(size_t) l.il][(size_t) r],
+                                                    mx_part_bytes(l, r), cudaMemcpyHostToDevice, hr_st) == cudaSuccess;
+                } else if (submitted)
+                    submitted = cudaMemcpyAsync(to, hr_stage, l.blob, cudaMemcpyHostToDevice, hr_st) == cudaSuccess;
                 const bool recorded = submitted && cudaEventRecord(hr_fill_ev, hr_st) == cudaSuccess;
                 if (submitted) {
                     const double t0 = now_ms();
@@ -16310,7 +17694,7 @@ struct Model::Impl {
                         hr_busy.store(true);
                         std::fprintf(stderr, "ds4: helper CUDA%d recent slots: a fill's copy did not end cleanly (%s) "
                                              "- no more fills, its memory kept\n",
-                                     helper_id, q == cudaErrorNotReady ? "still under way" : cudaGetErrorString(q));
+                                     hlp[0].id, q == cudaErrorNotReady ? "still under way" : cudaGetErrorString(q));
                     }
                 } else
                     (void) cudaGetLastError();   // (nothing submitted: the stage is free again)
@@ -16324,7 +17708,7 @@ struct Model::Impl {
     // (DS4_HELPER_RECENT) its pinned host bytes before the pool is chosen: the stage (the largest blob of a layer that
     // gets recent slots) and each such layer's table mirror
     uint64_t hr_host_estimate() const {
-        if (hr_want <= 0 || helper_id < 0) return 0;
+        if (hr_want <= 0 || !helper_cfg()) return 0;
         uint64_t maxb = 0, mirrors = 0;
         for (const Layer& l : L)
             if (helper_layer(l)) {
@@ -16364,7 +17748,7 @@ struct Model::Impl {
         if (free_mirrors) {   // (not yet done: wait a tick; an error - the device, the copy, the event - helper_dead)
             int cur = 0;
             cudaGetDevice(&cur);
-            cudaError_t q = cudaSetDevice(helper_id);
+            cudaError_t q = cudaSetDevice(hlp[0].id);
             if (q == cudaSuccess) q = cudaEventQuery(hr_tab_ev);
             cudaSetDevice(cur);
             free_mirrors = q == cudaSuccess;
@@ -16374,7 +17758,7 @@ struct Model::Impl {
                 if (!helper_dead.exchange(true))
                     std::fprintf(stderr, "ds4: helper CUDA%d: a launch failed - the CPU lane takes its picks from now "
                                          "on\n",
-                                 helper_id);
+                                 hlp[0].id);
                 return;
             }
         }
@@ -16402,6 +17786,7 @@ struct Model::Impl {
             }
             uint8_t* at = l.hr_base + (size_t) f.slot * align256(l.blob);
             l.helper[(size_t) f.e] = at;
+            if (!l.hown.empty()) l.hown[(size_t) f.e] = 0;   // (recent slots live on helper 0)
             l.hr_slot[(size_t) f.e] = f.slot;
             l.hr_exp[(size_t) f.slot] = f.e;
             l.hr_stamp[(size_t) f.slot] = hr_clock;
@@ -16415,20 +17800,30 @@ struct Model::Impl {
             queued = (int) hr_q.size();
         }
         std::vector<HrFill> fills;
-        for (Layer& l : L) {
+        // (DS4_HELPER_RECENT_RR: every layer still has its turn each tick - only the order turns)
+        const size_t nL = L.size();
+        const size_t rr0 = hr_rr && hr_rr_cur < nL ? hr_rr_cur : 0;
+        size_t rr_last = nL;   // the last layer a fill was queued for
+        bool rr_full = false;  // a layer was turned away by the full queue
+        for (size_t li = 0; li < nL; ++li) {
+            Layer& l = L[(rr0 + li) % nL];
             if (l.hr_n <= 0) continue;
             l.hr_hist.push_back(l.cpu_hits);   // (this window's CPU-lane experts: cache_queue takes them after this)
             while ((int) l.hr_hist.size() > hr_win) l.hr_hist.pop_front();
             if (!o.expert_cache || cache_ths.empty()) l.cpu_hits.clear();   // (no cache_queue to take them)
+            if (queued >= kHrQueued) rr_full = true;
             if (!free_mirrors || hr_busy.load() || queued >= kHrQueued || lend_held.load(std::memory_order_relaxed))
                 continue;   // (none while a prompt's room is kept between its parts: its experts go back to VRAM)
-            std::vector<int> n((size_t) l.n_exp, 0);
+            std::vector<int>& n = hr_cnt_buf;
+            n.assign((size_t) l.n_exp, 0);
             for (const auto& h : l.hr_hist) {
-                std::vector<char> seen((size_t) l.n_exp, 0);   // (a window's tokens: one use of an expert a tick)
+                std::vector<char>& seen = hr_seen_buf;   // (a window's tokens: one use of an expert a tick)
+                seen.assign((size_t) l.n_exp, 0);
                 for (int e : h)
                     if (e >= 0 && e < l.n_exp && !seen[(size_t) e]) seen[(size_t) e] = 1, ++n[(size_t) e];
             }
-            std::vector<int> want;
+            std::vector<int>& want = hr_want_buf;
+            want.clear();
             for (int e = 0; e < l.n_exp; ++e)
                 if (n[(size_t) e] >= hr_need && l.slot[(size_t) e] < 0 && !helper_owned(l, e) && e != l.sw_in &&
                     !hr_filling(l, e))
@@ -16442,6 +17837,7 @@ struct Model::Impl {
                 if (l.hr_exp[(size_t) s] >= 0) {   // (out by its table entry alone: its file parts are where they were)
                     const int v = l.hr_exp[(size_t) s];
                     l.helper[(size_t) v] = nullptr;
+                    if (!l.hown.empty()) l.hown[(size_t) v] = 255;   // (no helper holds it)
                     l.hr_slot[(size_t) v] = -1;
                     l.hr_mirror[(size_t) v] = 0ull;
                     l.hr_exp[(size_t) s] = -1;
@@ -16452,8 +17848,11 @@ struct Model::Impl {
                 fills.push_back({l.il, s, u, false});
                 ++made;
                 ++queued;
+                rr_last = (size_t) l.il;
+                if (queued >= kHrQueued) rr_full = true;
             }
         }
+        if (hr_rr && rr_full && rr_last < nL) hr_rr_cur = (rr_last + 1) % nL;
         if (!fills.empty()) {
             {
                 std::lock_guard<std::mutex> lk(hr_mu);
@@ -16464,6 +17863,10 @@ struct Model::Impl {
         if (!changed.empty()) {
             std::sort(changed.begin(), changed.end());
             changed.erase(std::unique(changed.begin(), changed.end()), changed.end());
+            if (p2p_ready.load(std::memory_order_relaxed)) {
+                if (p2p_hown_batch_mode) p2p_sync_hown_batch(changed);
+                else for (int cl : changed) p2p_sync_hown(cl);
+            }
             hr_tab_rec.store(false, std::memory_order_release);
             {
                 std::lock_guard<std::mutex> lk(hq_mu);
@@ -16486,10 +17889,19 @@ struct Model::Impl {
         {
             std::lock_guard<std::mutex> lk(hq_mu);
             for (int il = il0; il < il1; ++il)
-                if (L[(size_t) il].helper_tab != nullptr) hq.push_back({il, wp.seq[il], T});
+                if (L[(size_t) il].helper_tab != nullptr) hq.push_back({il, wp.seq[il], T, false, wp.p2p, wp.p2p_mask[il]});
         }
         hq_cv.notify_one();
     }
+    void helper_window_one(int il, unsigned sq, int T, uint8_t pm) {
+        if (sq == 0 || helper_dead.load(std::memory_order_relaxed) || L[(size_t) il].helper_tab == nullptr) return;
+        {
+            std::lock_guard<std::mutex> lk(hq_mu);
+            hq.push_back({il, sq, T, false, true, pm});
+        }
+        hq_cv.notify_one();
+    }
+
     void helper_loop() {
         for (;;) {
             HelperJob j;
@@ -16502,7 +17914,21 @@ struct Model::Impl {
             }
             if (helper_dead.load(std::memory_order_relaxed)) continue;
             if (j.tables) helper_tables();
-            else helper_enqueue(L[(size_t) j.il], (int) (j.seq % kRing), j.seq, j.T);
+            else {   // (a request: each helper that holds experts of the layer takes its share)
+                const Layer& hl = L[(size_t) j.il];
+                for (HelperCtx& H : hlp) {
+                    if (htab_of(hl, H) == nullptr) {
+                        if (j.p2p && H.p2p && H.p2p_idx >= 0)
+                            p2p_hlp_masked[p2p_arm_idx()][H.p2p_idx].fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    if (j.p2p && H.p2p && H.p2p_idx >= 0 && ((j.p2p_mask >> H.p2p_idx) & 1u) == 0u) {
+                        p2p_hlp_masked[p2p_arm_idx()][H.p2p_idx].fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    helper_enqueue(H, hl, (int) (j.seq % kRing), j.seq, j.T, false, j.p2p, j.p2p_mask);
+                }
+            }
         }
     }
 
@@ -16513,38 +17939,55 @@ struct Model::Impl {
     // A window of T > 1 (a draft's verify) goes through gg::win_experts instead - its picks grouped by expert, each
     // read once for its tokens, every token's sum the per-token kernels' bit for bit (WinArgs' contract; the load
     // check compares the two) - unless `tokens` (the check's per-token run)
-    void helper_enqueue(const Layer& l, int slot, unsigned sq, int T, bool tokens = false) {
+    void helper_enqueue(HelperCtx& H, const Layer& l, int slot, unsigned sq, int T, bool tokens = false,
+                        bool p2p_req = false, uint8_t p2p_mask = 0u) {
         int cur = 0;
         cudaGetDevice(&cur);
         const int e0 = gg::launch_errors(), ex0 = x3::launch_errors();
-        bool ok = cudaSetDevice(helper_id) == cudaSuccess;
+        bool ok = cudaSetDevice(H.id) == cudaSuccess;
         if (ok) {
             const size_t D = (size_t) g.dim;
-            helper_take(reqs + slot, sq, l.k_exp, g.dim, l.helper_tab, l.n_exp, helper_plan, helper_w, helper_x,
-                        helper_flags + slot, helper_flags + 2 * kRing, helper_st);
+            const bool p2p_item = p2p_req && H.p2p && H.p2p_idx >= 0 && ((p2p_mask >> H.p2p_idx) & 1u) != 0u &&
+                                  l.lay.fmt == gg::kFmtMXFP4 && !devs.empty();
+            const float* hx_in = p2p_item ? (H.p2p_x + (size_t) slot * kP2pRows * H.p2p_x_stride) : H.x;
+            const size_t hx_stride = p2p_item ? H.p2p_x_stride : D;
+            if (p2p_item) {
+                P2pTimeoutRec* trec = (devs[0].p2p_timeout != nullptr && H.p2p_idx >= 0)
+                                          ? (devs[0].p2p_timeout + 1 + H.p2p_idx)
+                                          : nullptr;
+                p2p_helper_take(H.p2p_hdr + slot, H.p2p_x_seq + slot, H.p2p_x + (size_t) slot * kP2pRows * H.p2p_x_stride,
+                                H.p2p_x_stride, sq, l.k_exp, g.dim, htab_of(l, H), l.n_exp, H.plan, H.w,
+                                H.p2p_state + 2 * (size_t) slot, devs[0].p2p_flags[H.p2p_idx] + slot, H.flags + slot,
+                                H.flags + 2 * kRing, slot, H.id, H.p2p_idx, trec, p2p_hdr_to_ns, p2p_flag_to_ns,
+                                H.st);
+            } else {
+                helper_take(reqs + slot, sq, l.k_exp, g.dim, htab_of(l, H), l.n_exp, H.plan, H.w, H.x,
+                        H.flags + slot, H.flags + 2 * kRing, H.st);
+            }
             if (rh_serve) rh_mark(0);
             if (T > 1 && !tokens) {
                 gf::MoeWin mw;
-                mw.plan_ptr = helper_plan;
+                mw.plan_ptr = H.plan;
                 mw.T = T;
                 mw.k = l.k_exp;
-                mw.grp_ptr = helper_grp_ptr;
-                mw.grp_start = helper_grp_start;
-                mw.grp_ent = helper_grp_ent;
-                mw.n_groups = helper_n_groups;
-                gf::moe_win_group(mw, helper_st);
+                mw.grp_ptr = H.grp_ptr;
+                mw.grp_start = H.grp_start;
+                mw.grp_ent = H.grp_ent;
+                mw.n_groups = H.n_groups;
+                gf::moe_win_group(mw, H.st);
                 x3::WinArgs wa;
-                wa.grp_ptr = helper_grp_ptr;
-                wa.grp_start = helper_grp_start;
-                wa.grp_ent = helper_grp_ent;
-                wa.n_groups = helper_n_groups;
-                wa.plan_ptr = helper_plan;
-                wa.plan_w = helper_w;
-                wa.x = helper_x;
-                wa.x_stride = D;
-                wa.h = helper_hw;
-                wa.part = helper_part;
-                wa.out = rh_dout != nullptr ? rh_dout : helper_res + (size_t) slot * kWin * D;
+                wa.grp_ptr = H.grp_ptr;
+                wa.grp_start = H.grp_start;
+                wa.grp_ent = H.grp_ent;
+                wa.n_groups = H.n_groups;
+                wa.plan_ptr = H.plan;
+                wa.plan_w = H.w;
+                wa.x = hx_in;
+                wa.x_stride = hx_stride;
+                wa.h = H.hw;
+                wa.part = H.part;
+                wa.out = p2p_item ? (devs[0].p2p_out[H.p2p_idx] + (size_t) slot * kP2pRows * D)
+                                  : (rh_dout != nullptr ? rh_dout : H.res + (size_t) slot * kWin * D);
                 wa.out_stride = D;
                 wa.lay = l.lay;
                 if (l.n_cls > 1) wa.mix = l.mix;   // (a mixed layer: each expert's class's layout)
@@ -16553,24 +17996,43 @@ struct Model::Impl {
                 wa.n_embd = g.dim;
                 wa.n_ff = g.ff;
                 wa.limit = g.lim;   // (no CPU part, no shared expert, no wait: the helper's sums alone)
-                ok = l.lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, helper_st) : x3::win_experts(wa, helper_st);
+                if (p2p_item && l.lay.fmt == gg::kFmtMXFP4) {
+                    gg::P2pComb hpc{};
+                    hpc.p2p_state = H.p2p_state + 2 * (size_t) slot;
+                    hpc.p2p_seq = sq;
+                    ok = gg::win_experts_p2p(wa, gg::P2pWait{}, hpc, H.st);
+                } else {
+                    ok = l.lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, H.st) : x3::win_experts(wa, H.st);
+                }
             }
             for (int t = 0; ok && (T == 1 || tokens) && t < T; ++t) {
                 x3::MoeArgs ma;
-                ma.plan_ptr = helper_plan + (size_t) t * kPicks;
-                ma.plan_w = helper_w + (size_t) t * kPicks;
+                ma.plan_ptr = H.plan + (size_t) t * kPicks;
+                ma.plan_w = H.w + (size_t) t * kPicks;
                 ma.lay = l.lay;
                 if (l.n_cls > 1) ma.mix = l.mix;
                 ma.k = l.k_exp;
                 ma.n_embd = g.dim;
                 ma.n_ff = g.ff;
                 ma.limit = g.lim;
+                const float* tx = hx_in + (size_t) t * hx_stride;
+                float* tout = p2p_item ? (devs[0].p2p_out[H.p2p_idx] + ((size_t) slot * kP2pRows + (size_t) t) * D)
+                                       : (rh_dout != nullptr ? rh_dout + (size_t) t * D
+                                                             : H.res + ((size_t) slot * kWin + (size_t) t) * D);
                 if (l.lay.fmt == gg::kFmtMXFP4) {
-                    gg::moe_gate_up(ma, helper_x + (size_t) t * D, helper_h, helper_st);
-                    gg::moe_down(ma, helper_h, nullptr, (rh_dout != nullptr ? rh_dout + (size_t) t * D : helper_res + ((size_t) slot * kWin + (size_t) t) * D), helper_st);
+                    gg::moe_gate_up(ma, tx, H.h, H.st);
+                    if (p2p_item) {
+                        gg::P2pComb hpc{};
+                        hpc.p2p_state = H.p2p_state + 2 * (size_t) slot;
+                        hpc.p2p_seq = sq;
+                        hpc.p2p_tok = t;
+                        gg::moe_down_p2p(ma, H.h, nullptr, tout, hpc, H.st);
+                    } else {
+                        gg::moe_down(ma, H.h, nullptr, tout, H.st);
+                    }
                 } else {
-                    x3::moe_gate_up(ma, helper_x + (size_t) t * D, helper_h, helper_st);
-                    x3::moe_down(ma, helper_h, nullptr, (rh_dout != nullptr ? rh_dout + (size_t) t * D : helper_res + ((size_t) slot * kWin + (size_t) t) * D), helper_st);
+                    x3::moe_gate_up(ma, tx, H.h, H.st);
+                    x3::moe_down(ma, H.h, nullptr, tout, H.st);
                 }
             }
             // (its answer's flag only after every launch went in: a failed one leaves the flag down, so the service
@@ -16578,8 +18040,11 @@ struct Model::Impl {
             ok = ok && cudaGetLastError() == cudaSuccess && gg::launch_errors() == e0 && x3::launch_errors() == ex0;
             if (rh_serve) rh_mark(1);
             if (ok && rh_dout != nullptr)   // (MAYA_MIXED_HELPER hot: the sums out by DMA, then the flag)
-                ok = cudaMemcpyAsync(rh_hres + (size_t) slot * kWin * D, rh_dout, (size_t) T * D * 4, cudaMemcpyDeviceToHost, helper_st) == cudaSuccess;
-            if (ok) signal_seq(helper_flags + kRing + slot, sq, helper_st);
+                ok = cudaMemcpyAsync(rh_hres + (size_t) slot * kWin * D, rh_dout, (size_t) T * D * 4, cudaMemcpyDeviceToHost, H.st) == cudaSuccess;
+            if (ok) {
+                if (p2p_item) p2p_signal_seq(devs[0].p2p_flags[H.p2p_idx] + slot, sq, H.p2p_state + 2 * (size_t) slot, H.st);
+                else signal_seq(H.flags + kRing + slot, sq, H.st);
+            }
             ok = ok && cudaGetLastError() == cudaSuccess;
         }
         cudaSetDevice(cur);
@@ -16587,19 +18052,56 @@ struct Model::Impl {
         st.helper_dead = 1;
         if (!helper_dead.exchange(true))
             std::fprintf(stderr, "ds4: helper CUDA%d: a launch failed - the CPU lane takes its picks from now on\n",
-                         helper_id);
+                         H.id);
     }
 
-    // (the service thread, after its own part of request seq) the helper's: its flag waited for - it took the request
-    // (no picks of its own: the slot is free again), or answered it - no CUDA call; each token's sum then added into the
-    // answer.  Failed or late (kHelperWaitMs): its picks on the CPU lane, now and from then on
-    void helper_answer(const Layer& l, const Req& r, Resp& rp, unsigned seq, int T,
-                       const std::vector<std::pair<int, int>>& hp, std::vector<Ent>& ents) {
+    // (DS4_P2P_HELPER, a helper that is not on the peer path: the lead's combine reads its sums from H.res) its picks
+    // on the CPU lane, weighted and summed per token into H.res where its own answer would have been
+    void helper_fallback_into_res(HelperCtx& H, const Layer& l, const Req& r, unsigned seq, int T,
+                                  const std::vector<std::pair<int, int>>& hp, std::vector<Ent>& ents) {
+        const int slot = (int) (seq % kRing);
+        const size_t D = (size_t) g.dim;
+        uint64_t tmask = 0;
+        for (const auto& pk_ : hp) tmask |= 1ull << (pk_.second / kPicks);
+        float wv[kWin * kPicks];
+        int tok_of[kWin * kPicks];
+        int nslots = 0;
+        ents.clear();
+        for (size_t a = 0; a < hp.size();) {
+            Ent en;
+            en.e = hp[a].first;
+            en.slot0 = nslots;
+            en.n = 0;
+            while (a < hp.size() && hp[a].first == en.e && en.n < kc::kExl3CpuMaxN) {
+                const int t = hp[a].second / kPicks, i = hp[a].second % kPicks;
+                en.tok[en.n++] = t;
+                tok_of[nslots] = t;
+                wv[nslots] = r.w[t][i];
+                ++nslots;
+                ++a;
+            }
+            ents.push_back(en);
+        }
+        cpu_experts(l, &r.x[0][0], ents, (size_t) kMaxDim);
+        for (int t = 0; t < T; ++t) {
+            if (!((tmask >> t) & 1u)) continue;
+            float* o = H.res + ((size_t) slot * kWin + (size_t) t) * D;
+            for (size_t e = 0; e < D; ++e) o[e] = 0.0f;
+            for (int sl = 0; sl < nslots; ++sl) {
+                if (tok_of[sl] != t) continue;
+                const float* y = c_yd.data() + (size_t) sl * D;
+                for (size_t e = 0; e < D; ++e) o[e] += wv[sl] * y[e];
+            }
+        }
+    }
+    // (the service thread) the helper's flag for request seq waited for: false when it failed or was late (helper_dead
+    // is set then); an empty request - none of the helper's picks - waits for its take of the request only
+    bool helper_wait(HelperCtx& H, Resp& rp, unsigned seq, int T, bool empty) {
         const int slot = (int) (seq % kRing);
         // (a cold lead, DS4_RHELPER_COLD: a request with none of the helper's experts needs nothing from it - its take
         //  of the request is not waited for; it sees a later request in the slot and leaves this one)
-        if (rh_cold && rh_lead && hp.empty()) return;
-        const volatile unsigned* f = helper_flags + (hp.empty() ? 0 : kRing) + slot;
+        if (rh_cold && rh_lead && empty) return true;
+        const volatile unsigned* f = H.flags + (empty ? 0 : kRing) + slot;
         const double t0 = now_ms();
         bool ok = true;
         // (a helper in another engine: its flags only rise, and the lead's GPU reads its sums itself (rh_direct) without
@@ -16615,12 +18117,19 @@ struct Model::Impl {
         st.helper_ms += now_ms() - t0;
         if (!ok && !helper_dead.exchange(true))
             std::fprintf(stderr, "ds4: helper CUDA%d: no answer to request %u in %.0f ms - the CPU lane takes its picks "
-                                 "from now on\n", helper_id, seq, now_ms() - t0);
+                                 "from now on\n", H.id, seq, now_ms() - t0);
         if (!ok) st.helper_dead = 1;
-        if (hp.empty()) {
-            if (!ok && rh_lead) rh_fallback_flag(rp, slot, seq, T);
-            return;
-        }
+        if (empty && !ok && rh_lead) rh_fallback_flag(rp, slot, seq, T);
+        return ok;
+    }
+    // (the service thread, after its own part of request seq) the helper's: its flag waited for - it took the request
+    // (no picks of its own: the slot is free again), or answered it - no CUDA call; each token's sum then added into the
+    // answer.  Failed or late (kHelperWaitMs): its picks on the CPU lane, now and from then on
+    void helper_answer(HelperCtx& H, const Layer& l, const Req& r, Resp& rp, unsigned seq, int T,
+                       const std::vector<std::pair<int, int>>& hp, std::vector<Ent>& ents) {
+        const bool ok = helper_wait(H, rp, seq, T, hp.empty());
+        if (hp.empty()) return;
+        const int slot = (int) (seq % kRing);
         const size_t D = (size_t) g.dim;
         unsigned tmask = 0;
         for (const auto& pk_ : hp) tmask |= 1u << (pk_.second / kPicks);
@@ -16628,7 +18137,7 @@ struct Model::Impl {
         if (ok && rh_cmp != 2) {
             for (int t = 0; t < T; ++t) {
                 if (!((tmask >> t) & 1u)) continue;
-                const float* y = helper_res + ((size_t) slot * kWin + (size_t) t) * D;
+                const float* y = H.res + ((size_t) slot * kWin + (size_t) t) * D;
                 float* o = rp.part[t];
                 if (rp.cpu[t])
                     for (size_t e = 0; e < D; ++e) o[e] += y[e];
@@ -16718,7 +18227,7 @@ struct Model::Impl {
         std::vector<double> want(D);
         for (int t = 0; t < T; ++t) {
             if (!((tmask >> t) & 1u)) continue;
-            const float* y = helper_res + ((size_t) slot * kWin + (size_t) t) * D;
+            const float* y = hlp[0].res + ((size_t) slot * kWin + (size_t) t) * D;
             std::fill(want.begin(), want.end(), 0.0);
             int sl_of[kPicks], m = 0;
             for (int sl = 0; sl < nslots; ++sl) {
@@ -16821,12 +18330,15 @@ struct Model::Impl {
     // the largest output, or not answered: the helper off (helper_dead) - STAT says so
     static constexpr double kHelperTol = 1e-3;
     void helper_check() {
+        for (HelperCtx& H : hlp) helper_check_one(H);
+    }
+    void helper_check_one(HelperCtx& H) {
         std::vector<std::string> seen;
         const int E = g.dim, slot = kRing - 1;
         const unsigned seq = 0x40000000u + (unsigned) slot;   // (not a seq decode reaches before the slot is reset)
         bool all_ok = true;
         for (const Layer& l : L) {
-            if (l.helper_tab == nullptr) continue;
+            if (htab_of(l, H) == nullptr) continue;
             std::string fmt;
             for (int r = 0; r < 3; ++r)
                 fmt += std::string(r ? "/" : "") + (pk.gguf ? std::string(gg::type_name(gg::expert_type(l.lay, r)))
@@ -16835,7 +18347,7 @@ struct Model::Impl {
             if (std::find(seen.begin(), seen.end(), fmt) != seen.end()) continue;
             seen.push_back(fmt);
             std::vector<int> own, other;   // (experts it holds; one it does not)
-            for (int e = 0; e < l.n_exp; ++e) (helper_owned(l, e) ? own : other).push_back(e);
+            for (int e = 0; e < l.n_exp; ++e) (helper_owned_by(l, e, H) ? own : other).push_back(e);
             if (own.empty()) continue;
             // a window of 4 tokens (decode's T = 1 runs H's per-token kernels; a draft's verify window the grouped
             // ones): token 0 one pick of its own (weight 1, position 0); token 1 two of its own (positions 1 and k - 1,
@@ -16869,20 +18381,20 @@ struct Model::Impl {
             }
             r.T = T;
             auto send = [&](unsigned sq, bool tokens) {   // (published as the device would: then the take may read it)
-                helper_flags[slot] = helper_flags[kRing + slot] = 0u;
+                H.flags[slot] = H.flags[kRing + slot] = 0u;
                 std::atomic_thread_fence(std::memory_order_seq_cst);
                 *(volatile unsigned*) &r.seq = sq;
-                helper_enqueue(l, slot, sq, T, tokens);
+                helper_enqueue(H, l, slot, sq, T, tokens);
                 const double t0 = now_ms();
-                while (*(volatile unsigned*) &helper_flags[kRing + slot] != sq && now_ms() - t0 < kHelperWaitMs &&
+                while (*(volatile unsigned*) &H.flags[kRing + slot] != sq && now_ms() - t0 < kHelperWaitMs &&
                        !helper_dead.load())
                     std::this_thread::sleep_for(std::chrono::microseconds(50));
-                const bool got = *(volatile unsigned*) &helper_flags[kRing + slot] == sq &&
-                                 *(volatile unsigned*) &helper_flags[slot] == sq;
+                const bool got = *(volatile unsigned*) &H.flags[kRing + slot] == sq &&
+                                 *(volatile unsigned*) &H.flags[slot] == sq;
                 std::atomic_thread_fence(std::memory_order_acquire);
                 return got;
             };
-            const float* res = helper_res + (size_t) slot * kWin * (size_t) E;
+            const float* res = H.res + (size_t) slot * kWin * (size_t) E;
             bool answered = send(seq, false);
             std::vector<float> grouped;   // (read only once its answer is in: a late kernel may still write the rows)
             if (answered) grouped.assign(res, res + (size_t) T * E);
@@ -16899,7 +18411,7 @@ struct Model::Impl {
                 std::vector<float> want((size_t) E, 0.0f);
                 for (int i = 0; i < k; ++i) {
                     const int e = r.ids[t][i];
-                    if (e < 0 || !helper_owned(l, e)) continue;
+                    if (e < 0 || !helper_owned_by(l, e, H)) continue;
                     std::vector<Ent> ents(1);
                     ents[0].e = e;
                     ents[0].n = 1;
@@ -16923,7 +18435,7 @@ struct Model::Impl {
             // A recoverable helper failure must use retained CPU weights, without consuming a stale GPU sum.
             // Exercise both an empty CPU response and accumulation into an existing CPU contribution.
             bool fallback_ok = true;
-            if (!pk.gguf && answered && helper_idle()) {
+            if (!pk.gguf && answered && helper_idle(H)) {
                 const auto saved_st = st;
                 const bool saved_dead = helper_dead.exchange(true);
                 auto rp = std::make_unique<Resp>();
@@ -16932,12 +18444,12 @@ struct Model::Impl {
                     rp->cpu[t] = t & 1;
                     for (int j = 0; j < E; ++j) rp->part[t][j] = (t & 1) ? 0.125f : NAN;
                     for (int i = 0; i < k; ++i)
-                        if (r.ids[t][i] >= 0 && helper_owned(l, r.ids[t][i]))
+                        if (r.ids[t][i] >= 0 && helper_owned_by(l, r.ids[t][i], H))
                             hp.emplace_back(r.ids[t][i], t * kPicks + i);
                 }
                 std::sort(hp.begin(), hp.end());
                 std::vector<Ent> ents;
-                helper_answer(l, r, *rp, seq + 2 * kRing, T, hp, ents);
+                helper_answer(H, l, r, *rp, seq + 2 * kRing, T, hp, ents);
                 for (int t = 0; t < T; ++t) {
                     double mx = 0;
                     for (int j = 0; j < E; ++j)
@@ -16959,23 +18471,23 @@ struct Model::Impl {
             all_ok = all_ok && ok;
             std::fprintf(stderr, "ds4: helper check: %s (layer %d): CUDA%d vs the CPU lane, %d tokens, 6 picks of its "
                                  "own and %s: %s%lld of %lld outputs bit-identical, max |diff| %.3g (%.3g of the largest)\n",
-                         fmt.c_str(), l.il, helper_id, T, !other.empty() && k > 3 ? "one not" : "none other",
+                         fmt.c_str(), l.il, H.id, T, !other.empty() && k > 3 ? "one not" : "none other",
                          !answered ? "NO ANSWER - " : !finite ? "NOT FINITE - " : worst_rel > kHelperTol ? "TOO FAR - " : "",
                          (long long) same, (long long) outs, worst, worst_rel);
             std::fprintf(stderr, "ds4: helper check: %s (layer %d): CUDA%d's window of %d grouped against per token: "
                                  "%s%lld of %lld outputs bit-identical\n",
-                         fmt.c_str(), l.il, helper_id, T, !answered ? "NO ANSWER - " : win_ok ? "" : "NOT IDENTICAL - ",
+                         fmt.c_str(), l.il, H.id, T, !answered ? "NO ANSWER - " : win_ok ? "" : "NOT IDENTICAL - ",
                          (long long) win_same, (long long) T * E);
             // the slot as decode expects it, once the stream is done with it (unanswered: told to quit first, waited
             // for kHelperIdleMs; still busy - its take may still read the slot - the slot is left alone)
-            if (!answered) *(volatile unsigned*) (helper_flags + 2 * kRing) = 1u;
-            if (helper_idle()) {
+            if (!answered) *(volatile unsigned*) (H.flags + 2 * kRing) = 1u;
+            if (helper_idle(H)) {
                 std::memset((void*) &r, 0, sizeof r);
-                helper_flags[slot] = helper_flags[kRing + slot] = 0u;
+                H.flags[slot] = H.flags[kRing + slot] = 0u;
             } else {
                 all_ok = false;
                 std::fprintf(stderr, "ds4: helper check: CUDA%d's stream did not finish - request slot %d left to it\n",
-                             helper_id, slot);
+                             H.id, slot);
             }
             if (!ok || !all_ok) break;
         }
@@ -16988,14 +18500,14 @@ struct Model::Impl {
     }
 
     // its stream done within kHelperIdleMs (a query at a time: no wait that a stalled device could hold)
-    bool helper_idle() {
+    bool helper_idle(HelperCtx& H) {
         std::atomic_thread_fence(std::memory_order_seq_cst);
         int cur = 0;
         cudaGetDevice(&cur);
-        cudaSetDevice(helper_id);
+        cudaSetDevice(H.id);
         const double t0 = now_ms();
         cudaError_t q;
-        while ((q = cudaStreamQuery(helper_st)) == cudaErrorNotReady && now_ms() - t0 < kHelperIdleMs)
+        while ((q = cudaStreamQuery(H.st)) == cudaErrorNotReady && now_ms() - t0 < kHelperIdleMs)
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         cudaSetDevice(cur);
         if (q != cudaSuccess && q != cudaErrorNotReady) (void) cudaGetLastError();
@@ -17004,19 +18516,395 @@ struct Model::Impl {
 
     // (after the service thread) its stream's work done before its memory goes - a take still waiting on a request no
     // device publishes ends on the quit flag; one that still does not finish: the memory kept, the process ends with it
+    // ---- DS4_MISS_STREAM (ds4_miss_stream.inc)
+    // (load, before helper_open) its settings and its links' helpers - DS4_MISS_STREAM=<n> | all: the n newest
+    // architectures of them (the most SMs first among equals), or DS4_MISS_STREAM_HELPER's list as given; each one's
+    // pool kMissReserve smaller, so its slots and scratch fit
+    bool ms_config(std::string& err) {
+        const char* v = ds4_env("DS4_MISS_STREAM");
+        const bool all = v != nullptr && std::strcmp(v, "all") == 0;
+        ms_want = all ? kMaxMsLinks : v != nullptr ? std::clamp(std::atoi(v), 0, kMaxMsLinks) : 0;
+        if (!ms_want) return true;
+        if (const char* m = ds4_env("DS4_MISS_STREAM_MIN")) ms_min = std::clamp(std::atoi(m), 1, kWin * kPicks);
+        if (const char* f = ds4_env("DS4_MISS_STREAM_FORCE")) ms_force = std::atoi(f) != 0;
+        if (const char* f = ds4_env("DS4_MISS_STREAM_SLOTS")) ms_slots = std::clamp(std::atoi(f), 2, ds4_miss_stream::kMaxRing);
+        if (const char* f = ds4_env("DS4_MISS_STREAM_STATS")) {
+            const int n = std::atoi(f);
+            ms_stats_n = n == 1 ? 1000 : std::max(0, n);
+        }
+        if (const char* c = ds4_env("DS4_MISS_STREAM_CPU_MS")) ms_cpu_ms = std::atof(c);
+        if (!(ms_cpu_ms > 0.0)) {
+            err = "DS4_MISS_STREAM_CPU_MS: a positive time in ms";
+            return false;
+        }
+        auto list = [](const char* s) {   // (a comma list's fields)
+            std::vector<std::string> out;
+            for (std::string f; s != nullptr;) {
+                const char* c = std::strchr(s, ',');
+                out.push_back(c != nullptr ? std::string(s, c) : std::string(s));
+                s = c != nullptr ? c + 1 : nullptr;
+            }
+            return out;
+        };
+        struct Cand {
+            int h, major, minor, sms;
+        };
+        std::vector<Cand> cand;
+        for (size_t i = 0; i < hlp.size(); ++i) {
+            cudaDeviceProp pr{};
+            if (hlp[i].id < 0 || cudaGetDeviceProperties(&pr, hlp[i].id) != cudaSuccess || pr.integrated) continue;
+            cand.push_back({(int) i, pr.major, pr.minor, pr.multiProcessorCount});
+        }
+        (void) cudaGetLastError();
+        std::vector<Cand> take;
+        if (const char* h = ds4_env("DS4_MISS_STREAM_HELPER"); h != nullptr && std::atoi(h) >= 0) {
+            for (const std::string& f : list(h)) {
+                char* end = nullptr;
+                const long x = std::strtol(f.c_str(), &end, 10);
+                if (f.empty() || *end != 0 || x < 0 || x >= (long) hlp.size()) {
+                    err = std::string("DS4_MISS_STREAM_HELPER=") + h + ": places in the helpers' list, 0 .. " +
+                          std::to_string(hlp.size() - 1);
+                    return false;
+                }
+                bool dup = false;
+                for (const Cand& c : take) dup = dup || c.h == (int) x;
+                for (const Cand& c : cand)
+                    if (!dup && c.h == (int) x && (int) take.size() < kMaxMsLinks) take.push_back(c);
+            }
+        } else {
+            std::stable_sort(cand.begin(), cand.end(), [](const Cand& a, const Cand& b) {
+                return std::tie(b.major, b.minor, b.sms) < std::tie(a.major, a.minor, a.sms);
+            });
+            for (const Cand& c : cand)
+                if ((int) take.size() < ms_want) take.push_back(c);
+        }
+        if (take.empty()) {
+            std::fprintf(stderr, "ds4: miss-stream off: no helper GPU for it (DS4_MISS_STREAM)\n");
+            ms_want = 0;
+            return true;
+        }
+        const std::vector<std::string> gm = list(ds4_env("DS4_MISS_STREAM_GPU_MS"));
+        // DS4_MISS_STREAM_FIXED_MS=<ms>[,<ms>..] (0): what a job on a link costs whatever it holds - its rows in, its
+        // sums out, the worker's wake - so the split does not give a link one expert that the CPU lane would have
+        // finished sooner (ds4_miss_stream.inc's split)
+        const std::vector<std::string> fm = list(ds4_env("DS4_MISS_STREAM_FIXED_MS"));
+        for (size_t k = 0; k < take.size(); ++k) {
+            const int arch = take[k].major * 10 + take[k].minor;
+            double g_ms = arch >= 120 ? 0.42 : arch >= 80 ? 0.60 : 1.60;
+            if (!gm.empty()) {   // (one time: every link's; else a link's own, the list's last for the rest)
+                g_ms = std::atof(gm[std::min(k, gm.size() - 1)].c_str());
+                if (!(g_ms > 0.0)) {
+                    err = "DS4_MISS_STREAM_GPU_MS: positive times in ms, one or a link each";
+                    return false;
+                }
+            }
+            double f_ms = 0.0;
+            if (!fm.empty()) {
+                const std::string& fs = fm[std::min(k, fm.size() - 1)];
+                char* end = nullptr;
+                f_ms = std::strtod(fs.c_str(), &end);
+                if (fs.empty() || *end != 0 || !(f_ms >= 0.0)) {
+                    err = "DS4_MISS_STREAM_FIXED_MS: times in ms, 0 or more, one or a link each";
+                    return false;
+                }
+            }
+            MsLink lk;
+            lk.helper = take[k].h;
+            lk.gpu_ms = g_ms;
+            lk.fixed_ms = f_ms;
+            ms_links.push_back(std::move(lk));
+            HelperCtx& H = hlp[(size_t) take[k].h];
+            if (!helper_shared && H.cap > 2 * kMissReserve) H.cap = (H.cap - kMissReserve) & ~(size_t) 255;
+        }
+        return true;
+    }
+    // (load, the experts placed, before the service thread) each link's streams and buffers on its helper, then its
+    // worker; what a link needs missing: said, and that link off
+    void ms_open() {
+        if (!ms_want) return;
+        size_t maxb = 0;
+        for (const Layer& l : L)
+            if (l.lay.fmt == gg::kFmtMXFP4 && l.nm == 1 && l.n_cls <= 1) maxb = std::max(maxb, align256(l.blob));
+        // (the layouts its layers' experts come in: one of each kernel choice - the format and each role's type)
+        std::vector<const Layer*> kinds;
+        for (const Layer& l : L) {
+            if (l.lay.fmt != gg::kFmtMXFP4 || l.nm != 1 || l.n_cls > 1) continue;
+            bool seen = false;
+            for (const Layer* k : kinds)
+                seen = seen || (std::memcmp(k->lay.gg_type, l.lay.gg_type, sizeof l.lay.gg_type) == 0 &&
+                                std::memcmp(k->lay.k2, l.lay.k2, sizeof l.lay.k2) == 0 && k->lay.cb == l.lay.cb);
+            if (!seen) kinds.push_back(&l);
+        }
+        std::vector<MsLink> made;
+        for (MsLink& lk : ms_links) {
+            std::string why;
+            if (!pk.gguf || !copy_mode || NH != 1 || rh_lead || rh_serve || maxb == 0 || g.dim > kMaxDim)
+                why = "it takes a GGUF's experts copied into RAM on one node (copy mode), helpers of this engine";
+            else
+                lk.S = ds4_miss_stream::open(hlp[(size_t) lk.helper].id, lk.helper, maxb, g.dim, g.ff, why, ms_slots,
+                                             kMissHeadroom);
+            if (lk.S == nullptr) {
+                std::fprintf(stderr, "ds4: miss-stream off on helper %d: %s\n", lk.helper, why.c_str());
+                continue;
+            }
+            // (every kernel its jobs launch, once, now: a first launch beside the helper's waiting take kernel would
+            //  not end under CUDA's lazy module loading - ds4_miss_stream.inc's warm)
+            bool warmed = true;
+            for (const Layer* k : kinds) warmed = warmed && ds4_miss_stream::warm(*lk.S, k->lay, g.dim, g.ff, g.lim);
+            if (!warmed) {
+                std::fprintf(stderr, "ds4: miss-stream off on helper %d: its kernels' first launches did not go in\n",
+                             lk.helper);
+                ds4_miss_stream::release(*lk.S);
+                continue;
+            }
+            lk.picks.reserve((size_t) kWin * kPicks);
+            lk.S->job.exps.reserve((size_t) kWin * kPicks);
+            made.push_back(std::move(lk));
+        }
+        ms_links = std::move(made);
+        ms_ent.reserve((size_t) kWin * kPicks);
+        for (size_t k = 0; k < ms_links.size(); ++k) {
+            MsLink& lk = ms_links[k];
+            char short_of[96] = "";
+            if (lk.S->ring_n < ms_slots)
+                std::snprintf(short_of, sizeof short_of, " (of %d asked: its free VRAM past %.0f MiB)", ms_slots,
+                              (double) kMissHeadroom / 1048576.0);
+            std::fprintf(stderr, "ds4: miss-stream on helper %d (GPU %d), %dx%.1f MiB%s, min=%d, force=%d (cpu %.2f ms, gpu "
+                                 "%.2f ms an expert, fixed=%.2f ms a job; link %zu of %zu; warmed %zu kernel tuples; "
+                                 "DS4_MISS_STREAM)\n",
+                         lk.helper, lk.S->dev_id, lk.S->ring_n, (double) maxb / 1048576.0, short_of, ms_min, ms_force,
+                         ms_cpu_ms, lk.gpu_ms, lk.fixed_ms, k + 1, ms_links.size(), kinds.size());
+            lk.th = std::thread(ds4_miss_stream::worker, lk.S);
+        }
+    }
+    // (the end, the service thread joined) the counts; each link's worker joined and its memory freed - or, after a
+    // job of its that never ended, the worker left with the memory it owns (nothing of the engine's:
+    // ds4_miss_stream.inc) and the RAM copies kept (ms_keep)
+    void ms_close() {
+        if (ms_links.empty()) return;
+        uint64_t gpu_exp = 0, fallbacks = 0;
+        for (MsLink& lk : ms_links) {
+            ds4_miss_stream::State& S = *lk.S;
+            const uint64_t jobs = S.stat_layers.load();
+            gpu_exp += S.stat_gpu_exp.load();
+            fallbacks += S.stat_fallbacks.load();
+            const double job_ms = (double) S.stat_job_ns.load() / 1e6;
+            std::fprintf(stderr, "ds4: miss-stream[h=%d GPU %d] stats: layers=%llu gpu_exp=%llu fallbacks=%llu "
+                                 "avg_job_ms=%.3f ms_per_exp=%.3f avg_wait_ms=%.3f slots=%d\n",
+                         lk.helper, S.dev_id, (unsigned long long) jobs, (unsigned long long) S.stat_gpu_exp.load(),
+                         (unsigned long long) S.stat_fallbacks.load(), jobs > 0 ? job_ms / (double) jobs : 0.0,
+                         S.stat_gpu_exp.load() > 0 ? job_ms / (double) S.stat_gpu_exp.load() : 0.0,
+                         jobs > 0 ? lk.wait_ms / (double) jobs : 0.0, S.ring_n);
+            {
+                std::lock_guard<std::mutex> g_(S.mu);
+                S.quit = true;
+            }
+            S.cv.notify_all();
+            if (S.busy.load()) {
+                ms_keep = true;
+                if (lk.th.joinable()) lk.th.detach();
+            } else {
+                if (lk.th.joinable()) lk.th.join();
+                ds4_miss_stream::release(S);
+            }
+            lk.S.reset();
+        }
+        std::fprintf(stderr, "ds4: miss-stream stats: layers=%llu gpu_exp=%llu cpu_exp=%llu fallbacks=%llu links=%zu\n",
+                     (unsigned long long) ms_stat_layers, (unsigned long long) gpu_exp,
+                     (unsigned long long) ms_stat_cpu_exp, (unsigned long long) fallbacks, ms_links.size());
+        ms_links.clear();
+    }
+    // (the service thread, a request's CPU-lane picks sorted by expert) the experts the split gives the links that
+    // still answer: out of `picks` into their link's, their rows and RAM copies into its job, the jobs to the
+    // workers - all at once.  false: none
+    bool ms_take(const Layer& l, const Req& r, int T, std::vector<std::pair<int, int>>& picks) {
+        for (MsLink& lk : ms_links) lk.sent = false;
+        if (!copy_mode || !cp_dma || NH != 1 || l.ram.empty() || l.lay.fmt != gg::kFmtMXFP4 || l.nm != 1 || l.n_cls > 1 ||
+            T > ds4_miss_stream::kJobRows || (lane_par && lane_par_layer(l)) || (store && store->covers(l.il)))
+            return false;
+        int act[kMaxMsLinks], na = 0;   // (the links that take jobs: the split's)
+        ms_gpu_ms.clear();
+        ms_fixed_ms.clear();
+        for (size_t k = 0; k < ms_links.size(); ++k) {
+            MsLink& lk = ms_links[k];
+            if (lk.S->busy.load(std::memory_order_relaxed) || align256(l.blob) > lk.S->buf_bytes) continue;
+            act[na++] = (int) k;
+            ms_gpu_ms.push_back(lk.gpu_ms);
+            ms_fixed_ms.push_back(lk.fixed_ms);
+            lk.S->job.exps.clear();
+            lk.picks.clear();
+            lk.tmask = 0;
+        }
+        if (na == 0) return false;
+        ms_ent.clear();
+        for (size_t a = 0; a < picks.size();) {   // (an expert once, whatever its rows: the CPU lane's entries split it)
+            size_t b = a;
+            while (b < picks.size() && picks[b].first == picks[a].first) ++b;
+            const int e = picks[a].first;
+            ms_ent.push_back({(int) (b - a), l.ram[(size_t) e] >= 0 && b - a <= (size_t) ds4_miss_stream::kRows &&
+                                                 !(l.hr_n > 0 && hr_filling(l, e))});
+            a = b;
+        }
+        const std::vector<int> to = ds4_miss_stream::split(ms_ent, ms_gpu_ms, ms_cpu_ms, ms_min, ms_force != 0,
+                                                           ms_fixed_ms);
+        size_t keep = 0, a = 0, n_gpu = 0;
+        for (size_t q = 0; q < ms_ent.size(); ++q) {
+            const size_t b = a + (size_t) ms_ent[q].rows;
+            if (to[q] < 0) {
+                for (; a < b; ++a) picks[keep++] = picks[a];
+                continue;
+            }
+            MsLink& lk = ms_links[(size_t) act[to[q]]];
+            ds4_miss_stream::ExpItem ex;
+            const uint8_t* from = ram_part[(size_t) l.ram[(size_t) picks[a].first]][0];
+            for (int q3 = 0; q3 < 3; ++q3) ex.src[q3] = from + cp_lay[(size_t) l.il][(size_t) q3];
+            ex.n_tok = 0;
+            for (; a < b; ++a) {
+                const int t = picks[a].second / kPicks, i = picks[a].second % kPicks;
+                ex.tok[ex.n_tok] = t;
+                ex.w[ex.n_tok++] = r.w[t][i];
+                lk.tmask |= 1u << t;
+                lk.picks.push_back(picks[a]);
+            }
+            lk.S->job.exps.push_back(ex);
+            ++n_gpu;
+        }
+        picks.resize(keep);
+        ms_stat_cpu_exp += ms_ent.size() - n_gpu;
+        if (n_gpu == 0) return false;
+        ++ms_stat_layers;
+        if (ms_stats_n > 0 && ms_stat_layers % (uint64_t) ms_stats_n == 0) ms_stats_say();
+        const size_t D = (size_t) g.dim;
+        for (int k = 0; k < na; ++k) {
+            MsLink& lk = ms_links[(size_t) act[k]];
+            ds4_miss_stream::State& S = *lk.S;
+            ds4_miss_stream::Job& j = S.job;
+            if (j.exps.empty()) continue;
+            j.T = T;
+            j.dim = g.dim;
+            j.ff = g.ff;
+            j.limit = g.lim;
+            j.lay = l.lay;
+            for (int q3 = 0; q3 < 3; ++q3) j.role_bytes[q3] = mx_part_bytes(l, q3);
+            // (each expert's rows, after one another, into the link's own pinned buffer: the request's slot is the
+            //  ring's again once it is answered, and the device rounds and computes these rows alone)
+            j.rows = 0;
+            for (ds4_miss_stream::ExpItem& ex : j.exps) {
+                ex.off = j.rows;
+                for (int n = 0; n < ex.n_tok; ++n)
+                    std::memcpy(S.hx + (size_t) (ex.off + n) * D, r.x[ex.tok[n]], D * sizeof(float));
+                j.rows += ex.n_tok;
+            }
+            S.stat_layers.fetch_add(1, std::memory_order_relaxed);
+            S.stat_gpu_exp.fetch_add(j.exps.size(), std::memory_order_relaxed);
+            lk.seq = ds4_miss_stream::submit(S);
+            lk.sent = true;
+        }
+        return true;
+    }
+    // (the service thread, after its own part of the request) each link's sums waited for - kMissWaitMs for them all -
+    // and added into the answer; a link with no clean answer by then: busy for good (ms_busy: the RAM tier's guards),
+    // and its picks on the CPU lane now (as a helper's that failed) - the other links go on
+    void ms_answer(const Layer& l, const Req& r, Resp& rp, int T, std::vector<Ent>& ents) {
+        const size_t D = (size_t) g.dim;
+        const double t0 = now_ms();
+        for (MsLink& lk : ms_links) {
+            if (!lk.sent) continue;
+            ds4_miss_stream::State& S = *lk.S;
+            bool ok = true;
+            for (unsigned n = 0; S.done.load(std::memory_order_acquire) != lk.seq; ++n) {
+                if ((n & 1023) == 0 && now_ms() - t0 > kMissWaitMs) {
+                    ok = false;
+                    break;
+                }
+                cpu_relax();
+            }
+            ok = ok && S.ok.load(std::memory_order_relaxed);
+            lk.wait_ms += now_ms() - t0;
+            if (ok) {   // (the job is the worker's no more: each expert's rows added into their tokens' sums)
+                for (const ds4_miss_stream::ExpItem& ex : S.job.exps)
+                    for (int n = 0; n < ex.n_tok; ++n) {
+                        const int t = ex.tok[n];
+                        const float* y = S.hout + (size_t) (ex.off + n) * D;
+                        float* o = rp.part[t];
+                        if (rp.cpu[t])
+                            for (size_t e = 0; e < D; ++e) o[e] += y[e];
+                        else
+                            for (size_t e = 0; e < D; ++e) o[e] = y[e];
+                        rp.cpu[t] = 1;
+                    }
+                continue;
+            }
+            ms_busy.store(true, std::memory_order_release);
+            S.busy.store(true, std::memory_order_release);
+            S.stat_fallbacks.fetch_add(1, std::memory_order_relaxed);
+            std::fprintf(stderr, "ds4: miss-stream CUDA%d: no clean answer in %.0f ms - the CPU lane takes its experts from "
+                                 "now on, its memory and the RAM copies kept, no more RAM-tier moves\n",
+                         S.dev_id, now_ms() - t0);
+            {   // (what the job was at: read without the worker's leave - it may still be in it)
+                const bool ended = S.done.load(std::memory_order_acquire) == lk.seq;
+                const int sg = S.stage.load(std::memory_order_relaxed), ei = S.stage_exp.load(std::memory_order_relaxed);
+                const int ce = S.cuda_err.load(std::memory_order_relaxed);
+                const size_t ne = S.job.exps.size();
+                const int rows = ei >= 0 && (size_t) ei < ne ? S.job.exps[(size_t) ei].n_tok : 0;
+                std::fprintf(stderr, "ds4: miss-stream CUDA%d: layer %d, %d rows, %zu experts: the job %s at %s, expert %d "
+                                     "(%d rows; types %d %d %d)%s%s\n",
+                             S.dev_id, l.il, S.job.rows, ne, ended ? "failed" : "has not ended, last seen",
+                             ds4_miss_stream::stage_name(sg), ei, rows, l.lay.gg_type[0], l.lay.gg_type[1],
+                             l.lay.gg_type[2], ce != 0 ? ": " : "", ce != 0 ? cudaGetErrorString((cudaError_t) ce) : "");
+                ms_stats_say();
+            }
+            float wv[kWin * kPicks];
+            int tok_of[kWin * kPicks];
+            int nslots = 0;
+            ents.clear();
+            for (size_t a = 0; a < lk.picks.size();) {
+                Ent en;
+                en.e = lk.picks[a].first;
+                en.slot0 = nslots;
+                en.n = 0;
+                while (a < lk.picks.size() && lk.picks[a].first == en.e && en.n < kc::kExl3CpuMaxN) {
+                    const int t = lk.picks[a].second / kPicks, i = lk.picks[a].second % kPicks;
+                    en.tok[en.n++] = t;
+                    tok_of[nslots] = t;
+                    wv[nslots] = r.w[t][i];
+                    ++nslots;
+                    ++a;
+                }
+                ents.push_back(en);
+            }
+            cpu_experts(l, &r.x[0][0], ents, (size_t) kMaxDim);
+            for (int t = 0; t < T; ++t) {
+                if (!((lk.tmask >> t) & 1u)) continue;
+                float* o = rp.part[t];
+                if (!rp.cpu[t])
+                    for (size_t e = 0; e < D; ++e) o[e] = 0.0f;
+                for (int sl = 0; sl < nslots; ++sl) {
+                    if (tok_of[sl] != t) continue;
+                    const float* y = c_yd.data() + (size_t) sl * D;
+                    for (size_t e = 0; e < D; ++e) o[e] += wv[sl] * y[e];
+                }
+                rp.cpu[t] = 1;
+            }
+        }
+    }
+
     void helper_close() {
-        if (helper_st == nullptr) return;   // (helper_open's own failure: what it made, its flags maybe not)
-        if (helper_flags != nullptr) *(volatile unsigned*) (helper_flags + 2 * kRing) = 1u;
-        if (!helper_idle()) {
-            std::fprintf(stderr, "ds4: helper CUDA%d: its stream did not finish - its memory kept\n", helper_id);
+        for (HelperCtx& H : hlp) helper_close_one(H);
+    }
+    void helper_close_one(HelperCtx& H) {
+        if (H.st == nullptr) return;   // (helper_open's own failure: what it made, its flags maybe not)
+        if (H.flags != nullptr) *(volatile unsigned*) (H.flags + 2 * kRing) = 1u;
+        if (!helper_idle(H)) {
+            std::fprintf(stderr, "ds4: helper CUDA%d: its stream did not finish - its memory kept\n", H.id);
             helper_keep = true;
             return;
         }
         if (helper_keep) return;   // (kept already: a recent slot's fill still copying into it - DS4_HELPER_RECENT)
-        for (void* p : helper_allocs) cudaFree(p);
-        helper_allocs.clear();
-        cudaStreamDestroy(helper_st);
-        helper_st = nullptr;
+        for (void* p : H.allocs) cudaFree(p);
+        H.allocs.clear();
+        cudaStreamDestroy(H.st);
+        H.st = nullptr;
     }
 
     // the decode path's host side: each published routing in turn - its CPU lane experts (if any) into the answer's
@@ -17073,7 +18961,7 @@ struct Model::Impl {
         uint64_t gate_seen = 0;
         bool deep = false;
         std::vector<Ent> ents, hents;
-        std::vector<std::pair<int, int>> hpicks;   // (expert, t * kPicks + i), the helper's
+        std::vector<std::vector<std::pair<int, int>>> hpv(hlp.size());   // (expert, t * kPicks + i), a helper's each
         while (!quit.load(std::memory_order_relaxed)) {
             if (deep) gate_seen = gate.epoch();   // (before the look at the ring: a poke after it ends the sleep at once)
             Req& r = reqs[next % kRing];
@@ -17125,7 +19013,7 @@ struct Model::Impl {
                 // the helper's (DS4_HELPER: a layer with experts in its pool, while it works) - its own lane: not the
                 // CPU lane's cache hits, RAM tier, disk skip or stream
                 const bool hon = l.helper_tab != nullptr && !helper_dead.load(std::memory_order_relaxed);
-                hpicks.clear();
+                for (auto& hq_ : hpv) hq_.clear();
                 const bool in_range = !l.mtp && li >= disk_skip_from && li < disk_skip_to && li < g.nl;
                 const bool dsk_rule = disk_skip_w > 0.0f && in_range;
                 // (DISK_SKIP_AUTO: skipping now; its counts only then - the routed experts computed either way, of them
@@ -17173,7 +19061,7 @@ struct Model::Impl {
                         if (l.slot[(size_t) e] < 0 || (rh_hot && hon && helper_owned(l, e))) {
                             if (held_out(l, e)) ++st.lend_picks;   // (its slot under a prompt's kept room)
                             if (hon && l.helper[(size_t) e] != nullptr) {
-                                hpicks.push_back({e, t * kPicks + i});
+                                hpv[l.hown.empty() ? 0 : (size_t) l.hown[(size_t) e]].push_back({e, t * kPicks + i});
                                 if (l.hr_n > 0 && l.hr_slot[(size_t) e] >= 0) {   // (a recent slot's: its stamp)
                                     ++st.hr_hits;
                                     std::lock_guard<std::mutex> lk(hr_mu);
@@ -17243,6 +19131,8 @@ struct Model::Impl {
                     else lane_take_win(l, ln_cls[(size_t) lc], picks, lt, next, r.ids, T);
                 }
                 std::sort(picks.begin(), picks.end());
+                // (DS4_MISS_STREAM: the experts its split gives the helper GPU leave the CPU lane's picks here)
+                const bool ms_sent = !ms_links.empty() && !picks.empty() && ms_take(l, r, T, picks);
                 for (size_t a = 0; a < picks.size();) {
                     Ent en;
                     en.e = picks[a].first;
@@ -17326,9 +19216,31 @@ struct Model::Impl {
                     if (l.mtp) st.draft_cpu += nslots;
                 }
                 if (lc >= 0) lane_answer(ln_cls[(size_t) lc], lt);
-                if (hon) {
-                    std::sort(hpicks.begin(), hpicks.end());
-                    helper_answer(l, r, rp, next, T, hpicks, hents);
+                if (ms_sent) ms_answer(l, r, rp, T, hents);
+                const bool p2p_req = slot_p2p[next % kRing].load(std::memory_order_acquire) != 0 &&
+                                     l.lay.fmt == gg::kFmtMXFP4;
+                if (hon && p2p_req) {
+                    for (size_t hi = 0; hi < hlp.size(); ++hi) {
+                        HelperCtx& Hh = hlp[hi];
+                        if (htab_of(l, Hh) == nullptr) continue;
+                        if (Hh.p2p) {
+                            st.helper_experts += (int64_t) hpv[hi].size();
+                            continue;
+                        }
+                        const bool ok0 = helper_wait(Hh, rp, next, T, hpv[hi].empty());
+                        if (hpv[hi].empty()) continue;
+                        st.helper_experts += (int64_t) hpv[hi].size();
+                        if (!ok0) {
+                            std::sort(hpv[hi].begin(), hpv[hi].end());
+                            helper_fallback_into_res(Hh, l, r, next, T, hpv[hi], hents);
+                        }
+                    }
+                } else if (hon) {   // (each helper with experts of the layer: its picks, its flag, its sums added into the answer)
+                    for (size_t hi = 0; hi < hlp.size(); ++hi) {
+                        if (htab_of(l, hlp[hi]) == nullptr) continue;
+                        std::sort(hpv[hi].begin(), hpv[hi].end());
+                        helper_answer(hlp[hi], l, r, rp, next, T, hpv[hi], hents);
+                    }
                 }
             }
             std::atomic_thread_fence(std::memory_order_release);
@@ -18508,6 +20420,36 @@ struct Model::Impl {
 
     // a GGUF's matrices (BF16 / MXFP4) to its own kernels, EXL3 ones to x3's
     static bool mv_any(const x3::MvJob* j, int n, cudaStream_t s, const gg::PreQ8* pre = nullptr) {
+        int max_cols = 0;
+        for (int i = 0; i < n; ++i) max_cols = std::max(max_cols, j[i].ncol);
+        if (max_cols > x3::kMaxMvCols) {
+            if (n > x3::kMaxMvJobs) return false;
+            for (int base = 0; base < max_cols; base += x3::kMaxMvCols) {
+                x3::MvJob part[x3::kMaxMvJobs];
+                int count = 0;
+                for (int i = 0; i < n; ++i) {
+                    if (j[i].ncol <= base) continue;
+                    x3::MvJob& q = part[count++];
+                    q = j[i];
+                    if (q.xf != nullptr) q.xf += (size_t) base * q.xf_cs;
+                    if (q.xq != nullptr) q.xq = (const uint8_t*) q.xq + (size_t) base * q.xq_cs;
+                    if (q.y != nullptr) q.y += (size_t) base * q.y_cs;
+                    q.ncol = std::min(x3::kMaxMvCols, j[i].ncol - base);
+                }
+                gg::PreQ8 sliced;
+                const gg::PreQ8* use_pre = nullptr;
+                if (pre != nullptr && pre->x != nullptr && pre->q != nullptr && pre->d != nullptr && pre->rows > base) {
+                    sliced = *pre;
+                    sliced.x += (size_t) base * pre->k;
+                    sliced.q += (size_t) base * pre->k;
+                    sliced.d += (size_t) base * (pre->k / 32);
+                    sliced.rows = std::min(x3::kMaxMvCols, pre->rows - base);
+                    use_pre = &sliced;
+                }
+                if (!mv_any(part, count, s, use_pre)) return false;
+            }
+            return true;
+        }
         bool g = false;
         for (int i = 0; i < n; ++i) g = g || j[i].m->fmt != 0;
         return g ? (pre != nullptr ? gg::mv(j, n, s, pre) : gg::mv(j, n, s)) : x3::mv(j, n, s);
@@ -18690,6 +20632,7 @@ struct Model::Impl {
             return part_draft(y, out, conf, err, temperature, top_p, top_k, min_p, seed, counter, max_n, conf_min,
                               cum_min, min_n);
         const double t0 = now_ms();
+        if (sq_bound >= 0 && (size_t) sq_bound < mq_rec.size()) mq_rec[(size_t) sq_bound].clear();   // (its q is d_specq's now)
         // (with penalties the drafts are the drafter's argmax: its own draws know no history - verify() is as exact.
         //  And in a round its caller weighs against a proposal of its own, min_n > 0 - the prompt lookup's, taken
         //  where it starts with the drafter's first draft: the argmax there too, so that choice hangs on no draw and
@@ -18746,6 +20689,7 @@ struct Model::Impl {
             if (host_free(L[(size_t) il])) continue;
             dp.seq[il] = ++seq_issued;
             layer_of[dp.seq[il] % kRing].store(il, std::memory_order_release);
+            slot_p2p[dp.seq[il] % kRing].store(0, std::memory_order_release);
         }
         // (DS4_HELPER_DRAFT: a block with experts in the helper's pool - its requests to the helper's thread, as a
         //  trunk window's; without them the service thread waited for a helper that was never asked)
@@ -18999,8 +20943,9 @@ struct Model::Impl {
     // [y, noise x (block - 1)] at its own positions; the n blocks' rows through the DSpark blocks together - each
     // block's rows attending to its own conversation's drafter ring and to its own block (step_multi's rows, a run a
     // conversation) - and the trunk's head for all of them; then each conversation's markov chain and confidences, as
-    // draft_() makes them for one.  The drafter's argmax only (no sampled drafts).  draft_() itself is not used here:
-    // one conversation drafts exactly as before.
+    // draft_() makes them for one.  The drafter's argmax, or with DS4_DSPARK_SAMPLE=1 a sampled conversation's draws from
+    // its distribution through its own chain (a Model::DraftChain).  draft_() itself is not used here: one conversation
+    // drafts exactly as before.
     bool can_draft_multi(const int* sv, int n) const {
         const int T = g.d_block;
         if (g.n_mtp == 0 || sqs.empty() || n < 2 || T < 1 || n * T > kWin || n * (T + 1) > kWin + 2 ||
@@ -19014,7 +20959,7 @@ struct Model::Impl {
         return true;
     }
     bool draft_multi(const int* sv, const int* ys, int n, std::vector<std::vector<int>>& out,
-                     std::vector<std::vector<float>>& conf, std::string& err) {
+                     std::vector<std::vector<float>>& conf, std::string& err, const Model::DraftChain* ch = nullptr) {
         out.assign((size_t) std::max(0, n), {});
         conf.assign((size_t) std::max(0, n), {});
         if (!can_draft_multi(sv, n)) {
@@ -19024,7 +20969,7 @@ struct Model::Impl {
         const double t0 = now_ms();
         drafts_q = false;
         seq_park();   // (every conversation's position in sqs)
-        const bool ok = draft_multi_(sv, ys, n, out, conf, err);
+        const bool ok = draft_multi_(sv, ys, n, out, conf, err, ch);
         seq_unpark();
         for (int c = 0; c < n && max_drafts > 0; ++c)
             if ((int) out[(size_t) c].size() > max_drafts) {
@@ -19036,7 +20981,7 @@ struct Model::Impl {
         return ok;
     }
     bool draft_multi_(const int* sv, const int* ys, int n, std::vector<std::vector<int>>& out,
-                      std::vector<std::vector<float>>& conf, std::string& err) {
+                      std::vector<std::vector<float>>& conf, std::string& err, const Model::DraftChain* ch) {
         PriorScope ps(prior_now, route_prior);
         const int T = g.d_block, D = g.dim, H = g.hc, V = g.vocab, R = g.d_rank, NR = n * T;
         WinPlan dp;   // (the rows: conversation sv[c]'s block at rows c * T .., its positions pos ..)
@@ -19062,6 +21007,7 @@ struct Model::Impl {
             if (host_free(L[(size_t) il])) continue;
             dp.seq[il] = ++seq_issued;
             layer_of[dp.seq[il] % kRing].store(il, std::memory_order_release);
+            slot_p2p[dp.seq[il] % kRing].store(0, std::memory_order_release);
         }
         // (DS4_HELPER_DRAFT: the blocks' requests to the helper's thread, as draft_'s - a window of NR rows, as the
         //  trunk's multi window of T rows is)
@@ -19148,7 +21094,24 @@ struct Model::Impl {
         }
         // the drafter's final norm and the trunk's head for every row, on every member of the head group
         const std::vector<int>& hg = groups[(size_t) hd.grp].mem;
-        const bool mk = mk_split;
+        // (DS4_DSPARK_SAMPLE=1: a sampled conversation's drafts drawn from the drafter's distribution through its own
+        //  chain - draft_()'s draws, q kept in d_mq for its verify; the others the argmax as before.  A split head's
+        //  rows are not whole: with a draw they are gathered, as draft_() does)
+        std::vector<char> smp((size_t) n, 0);
+        bool any_smp = false;
+        if (sample_drafts) {
+            if (mq_rec.size() < sqs.size()) mq_rec.resize(sqs.size());
+            for (int c = 0; c < n; ++c) {
+                DraftQRec& rec = mq_rec[(size_t) sv[c]];
+                rec.clear();
+                if (ch == nullptr || !(ch[c].temperature > 0.0f) || d_mq == nullptr) continue;
+                smp[(size_t) c] = 1;
+                any_smp = true;
+                rec.arm((int64_t) sqs[(size_t) sv[c]].pos, ch[c].temperature, ch[c].top_p, ch[c].top_k, ch[c].min_p,
+                        ch[c].seed, ch[c].counter);
+            }
+        }
+        const bool mk = mk_split && !any_smp;   // (sampled drafts: the lead's whole rows, gathered - draft_()'s rule)
         for (int m = (int) hg.size() - 1; m >= 0; --m) {
             Dev& e = devs[(size_t) hg[(size_t) m]];
             cudaSetDevice(e.id);
@@ -19166,6 +21129,20 @@ struct Model::Impl {
         }
         // each conversation's markov chain: its tokens at d_ints + c * (block + 1) (its y first), its rows c * block ..
         const int W = T + 1;
+        // conversation c's draft i drawn from the drafter's distribution through its chain, as draft_() draws it: the
+        // chain's counter + i on its seed's own stream; its q kept at d_mq[seq * T + i] for the verify
+        const auto draw = [&](int c, int i) {
+            maya::kernels::SamplerParams dsp;
+            dsp.greedy = false;
+            dsp.temperature = ch[c].temperature * (q_temp_scale > 0.0f ? q_temp_scale : 1.0f);
+            dsp.top_p = ch[c].top_p;
+            dsp.top_k = ch[c].top_k;
+            dsp.min_p = ch[c].min_p;
+            dsp.seed = ch[c].seed;
+            dsp.counter = ch[c].counter + (uint64_t) i;
+            maya::kernels::sample_draft(hd.logits + (size_t) (c * T + i) * V, 1, V, dsp, d_mq + (size_t) sv[c] * T + i,
+                                        d_ints + (size_t) c * W + i + 1, hd.st);
+        };
         for (int c = 0; c < n; ++c) h_idx[(size_t) c * W] = ys[c];
         if (mk) {   // (over the group, as draft_(): each member its rows of the bias, every member the global argmax)
             const int nm = (int) hg.size();
@@ -19204,7 +21181,8 @@ struct Model::Impl {
                     int* ic = d_ints + (size_t) c * W;
                     if (markov_q8) markov_add_q8(row, d_mk_embed, d_mk_head_q8, ic + i, V, R, hd.st);
                     else markov_add(row, d_mk_embed, d_mk_head, ic + i, V, R, hd.st);
-                    maya::kernels::sample_tokens(row, 1, V, nullptr, 0, sp, ic + i + 1, hd.st);
+                    if (smp[(size_t) c]) draw(c, i);
+                    else maya::kernels::sample_tokens(row, 1, V, nullptr, 0, sp, ic + i + 1, hd.st);
                 }
         }
         for (int c = 0; c < n; ++c)
@@ -19218,6 +21196,10 @@ struct Model::Impl {
                 out[(size_t) c].push_back(h_idx[(size_t) c * W + i + 1]);
                 conf[(size_t) c].push_back(h_w[(size_t) c * T + i]);
             }
+        if (any_smp)   // (the drafts drawn, for the verify's q)
+            for (int c = 0; c < n; ++c)
+                if (smp[(size_t) c])
+                    mq_rec[(size_t) sv[c]].ids.assign(h_idx + (size_t) c * W + 1, h_idx + (size_t) c * W + 1 + T);
         return true;
     }
 
@@ -19431,8 +21413,8 @@ struct Model::Impl {
             sp.logit_bias = cur_bias;
             int h = 0;
             const int* hr = pen_rows(p0 + 1, T, sp, h);
-            maya::kernels::sample_tokens(hd.logits, T, V, hr, h, sp, d_ints + 16, hd.st);   // (the T rows at once)
-            CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st));
+            maya::kernels::sample_tokens(hd.logits, T, V, hr, h, sp, d_ints + kWin, hd.st);
+            CK(cudaMemcpyAsync(h_idx, d_ints + kWin, (size_t) T * 4, cudaMemcpyDeviceToHost, hd.st));
             if (!peer_ok()) return false;
             CK(cudaStreamSynchronize(hd.st));
             while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
@@ -19455,7 +21437,7 @@ struct Model::Impl {
                                    cudaMemcpyHostToDevice, hd.st));
             }
             for (int i = 0; i < n; ++i) h_idx[i] = drafts[(size_t) i];
-            CK(cudaMemcpyAsync(d_ints + 32, h_idx, (size_t) n * 4, cudaMemcpyHostToDevice, hd.st));
+            CK(cudaMemcpyAsync(d_ints + 2 * kWin, h_idx, (size_t) n * 4, cudaMemcpyHostToDevice, hd.st));
             maya::kernels::SamplerParams sp;
             sp.greedy = false;
             sp.temperature = temperature;
@@ -19467,8 +21449,8 @@ struct Model::Impl {
             sp.logit_bias = cur_bias;
             int h = 0;
             const int* hr = pen_rows(p0 + 1, n, sp, h);
-            maya::kernels::sample_verify(hd.logits, n, V, sp, d_specq, d_ints + 32, d_ints + 16, hd.st, hr, h);
-            CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st));
+            maya::kernels::sample_verify(hd.logits, n, V, sp, d_specq, d_ints + 2 * kWin, d_ints + kWin, hd.st, hr, h);
+            CK(cudaMemcpyAsync(h_idx, d_ints + kWin, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st));
             if (!peer_ok()) return false;
             CK(cudaStreamSynchronize(hd.st));
             while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
@@ -23408,6 +25390,7 @@ struct Model::Impl {
         st.tokens += took;
         const double trc_head = now_ms();
         if (settle) settle_learn();
+        wait_lane_done_p2p();
         cache_tick(took);
         const double trc_tick = now_ms();
         // (a part with more to come: the next part reads on, and the last one seeds the drafter - its last chunk's
@@ -23473,13 +25456,84 @@ struct Model::Impl {
         return true;
     }
 
+    void plan_window_tbo(int64_t p0, int T, int TA, WinPlan& wp_a, WinPlan& wp_b) {
+        const bool multi = wp_a.nrow > 0;
+        wp_b.nrow = multi ? T - TA : 0;
+        if (multi) {
+            for (int t = TA; t < T; ++t) {
+                wp_b.rseq[t - TA] = wp_a.rseq[t];
+                wp_b.rpos[t - TA] = wp_a.rpos[t];
+            }
+            wp_a.nrow = TA;
+        }
+        wp_a.par = wp_b.par = false;
+        wp_a.async = wp_b.async = !sync_decode && (T <= async_max_t);
+        wp_a.p2p = wp_b.p2p = wp_a.async && TA <= kP2pRows && T - TA <= kP2pRows && p2p_on();
+        wp_a.vl = 0;
+        for (int t = 0; t < T && !multi && !imgs.empty(); ++t)
+            if (in_image(p0 + t)) wp_a.vl |= 1u << t;
+        wp_b.vl = wp_a.vl >> TA;
+        wp_a.vl &= (TA >= 32 ? ~0u : ((1u << TA) - 1u));
+        for (int il = 0; il < g.nl; ++il) {
+            const Layer& l = L[(size_t) il];
+            if (l.ratio > 0) {
+                const int R = l.ratio;
+                int n[kWin], k[kWin], clen_max = 0;
+                for (int t = 0; t < T; ++t) {
+                    n[t] = (int) (((multi ? wp_a.rpos[t] : p0 + t) + 1) / R);
+                    k[t] = std::min(g.ix_topk, n[t]);
+                    clen_max = std::max(clen_max, n[t]);
+                }
+                if (l.ix_src) {
+                    for (int t = 0; t < T; ++t) wp_a.cand[il][t] = cur_cand_n[t];
+                    if (clen_max > 0 && l.cand_src)
+                        for (int t = 0; t < T; ++t)
+                            cur_cand_n[t] = std::min(g.cand_topk, (n[t] + g.cand_blk - 1) / g.cand_blk);
+                    for (int t = 0; t < T; ++t) cur_topk_n[t] = k[t];
+                }
+                for (int t = 0; t < T; ++t) wp_a.topk[il][t] = cur_topk_n[t];
+                if (multi) for (int t = TA; t < T; ++t) {
+                    if (l.ix_src) wp_b.cand[il][t - TA] = wp_a.cand[il][t];
+                    wp_b.topk[il][t - TA] = wp_a.topk[il][t];
+                }
+            }
+            wp_a.seq[il] = 0;
+            wp_b.seq[il] = 0;
+            if (wp_a.async && !host_free(l) && !away(il)) {
+                const uint8_t pm = wp_a.p2p ? layer_peer_mask(l) : 0u;
+                wp_a.seq[il] = ++seq_issued;
+                wp_a.p2p_mask[il] = pm;
+                layer_of[wp_a.seq[il] % kRing].store(il, std::memory_order_release);
+                slot_p2p[wp_a.seq[il] % kRing].store(wp_a.p2p ? 1 : 0, std::memory_order_release);
+                wp_b.seq[il] = ++seq_issued;
+                wp_b.p2p_mask[il] = pm;
+                layer_of[wp_b.seq[il] % kRing].store(il, std::memory_order_release);
+                slot_p2p[wp_b.seq[il] % kRing].store(wp_b.p2p ? 1 : 0, std::memory_order_release);
+                if (wp_b.p2p) p2p_last_seq = wp_b.seq[il];
+            }
+        }
+    }
+
+    void helper_window_tbo(int TA, int TB, const WinPlan& wp_a, const WinPlan& wp_b) {
+        if (helper_dead.load(std::memory_order_relaxed)) return;
+        {
+            std::lock_guard<std::mutex> lk(hq_mu);
+            for (int il = 0; il < g.nl; ++il)
+                if (L[(size_t) il].helper_tab != nullptr) {
+                    hq.push_back({il, wp_a.seq[il], TA});
+                    hq.push_back({il, wp_b.seq[il], TB});
+                }
+        }
+        hq_cv.notify_one();
+    }
+
     // the window's plan, in window order (the indexer's and the candidate source's sizes carry from window to window)
     // (wp.nrow > 0: a multi step's rows, row t at wp.rpos[t] - decoded tokens, never a picture's)
     void plan_window(int64_t p0, int T, WinPlan& wp) {
         wp.par = par;
-        // (a multi step's rows always on the async path, whatever their count: its verify windows reach 16 rows,
-        //  and the host-routed path's sums for them were not its own decode's - the answers drifted from alone; DS4_ASYNC_T, now 16, covers one request's windows)
+        // A multi step always uses the async path; by default DS4_ASYNC_T covers all single-request windows too.
         wp.async = par || (!sync_decode && (T <= async_max_t || wp.nrow > 0));
+        wp.p2p = wp.async && !par && T <= kP2pRows && p2p_on();   // (more rows than its rings' slots hold: the host path)
         wp.vl = 0;
         for (int t = 0; t < T && !imgs.empty() && wp.nrow == 0; ++t)
             if (in_image(p0 + t)) wp.vl |= 1u << t;
@@ -23504,7 +25558,10 @@ struct Model::Impl {
             wp.seq[il] = 0;
             if (wp.async && !host_free(l) && !away(il)) {
                 wp.seq[il] = ++seq_issued;
+                wp.p2p_mask[il] = wp.p2p ? layer_peer_mask(l) : 0u;
                 layer_of[wp.seq[il] % kRing].store(il, std::memory_order_release);
+                slot_p2p[wp.seq[il] % kRing].store(wp.p2p ? 1 : 0, std::memory_order_release);
+                if (wp.p2p) p2p_last_seq = wp.seq[il];
             }
         }
     }
@@ -23531,7 +25588,7 @@ struct Model::Impl {
         } else
             split128(g.vocab, nm, mi, v0, vn);
     }
-    // the head over `rows` (<= 16) normed rows xn on member mi of the head group (device d): its share of each row's
+    // the head over `rows` (<= kWin) normed rows xn on member mi of the head group (device d): its share of each row's
     // logits (columns [v0, v0 + vn), head_cols); the lead gathers the others' into d.logits (rows V apart) - two
     // slots by seq (Vmax apart, the widest share's), a member reusing one once the lead acknowledged it.  gather
     // false: each member keeps its share (the drafter's markov steps over the group, mk_split)
@@ -23600,16 +25657,17 @@ struct Model::Impl {
 
     // the DSpark drafter's taps: the streams' mean entering target layer il, on device d (after the last seeding read
     // h_taps)
-    bool tap(Dev& d, int il, int T, std::string& err) {
+    bool tap(Dev& d, int il, int T, std::string& err, int r0 = 0, const float* h_src = nullptr, cudaStream_t st_ov = nullptr) {
         const auto it = std::find(g.d_targets.begin(), g.d_targets.end(), il);
         if (g.n_mtp == 0 || it == g.d_targets.end()) return true;
         const size_t j = (size_t) (it - g.d_targets.begin()), nt = g.d_targets.size();
         const int D = g.dim;
+        cudaStream_t ts = st_ov != nullptr ? st_ov : d.st;
         cudaSetDevice(d.id);
-        hc_mean(d.h, T, g.hc, D, d.tap, D, d.st);
-        if (!wait_seed(d.st, err)) return false;
-        CK(cudaMemcpy2DAsync(h_taps + j * D, nt * D * 4, d.tap, (size_t) D * 4, (size_t) D * 4, (size_t) T,
-                             cudaMemcpyDeviceToHost, d.st));
+        hc_mean(h_src != nullptr ? h_src : d.h, T, g.hc, D, d.tap, D, ts);
+        if (!wait_seed(ts, err)) return false;
+        CK(cudaMemcpy2DAsync(h_taps + ((size_t) r0 * nt + j) * D, nt * D * 4, d.tap, (size_t) D * 4, (size_t) D * 4,
+                             (size_t) T, cudaMemcpyDeviceToHost, ts));
         return true;
     }
 
@@ -23658,8 +25716,24 @@ struct Model::Impl {
         for (int t = 0; t < T; ++t)   // (h_emb is written again by the next window, after this one's last sync)
             std::memcpy(h_emb + (size_t) t * D, emb_row(p0 + t, tk[t]), (size_t) D * 2);
         wplan.nrow = 0;
-        plan_window(p0, T, wplan);
-        if (helper_n > 0 && wplan.async) helper_window(T, wplan);   // (DS4_HELPER: its share, in seq order)
+        bool use_tbo = !par && tbo_env && T >= tbo_min_t && T <= kWin && devs.size() == 1 && devs[0].mb_ready &&
+                       !part_link() && !rh_lead && !hc_fuse && acc_dump == nullptr && dump_l == nullptr && dump_h == nullptr &&
+                       !ln_win && !prof_on && !sync_decode && T <= async_max_t && g.nl > 0;
+        if (use_tbo) {
+            for (int il = 0; il < g.nl; ++il) {
+                const Layer& lx = L[(size_t) il];
+                if (away(il) || lx.nm != 1 || lx.lay.fmt != gg::kFmtMXFP4) { use_tbo = false; break; }
+            }
+        }
+        WinPlan wplan_b;
+        const int tbo_ta = use_tbo ? (T + 1) / 2 : 0;
+        if (use_tbo) {
+            plan_window_tbo(p0, T, tbo_ta, wplan, wplan_b);
+            if (helper_n > 0 && wplan.async && !wplan.p2p) helper_window_tbo(tbo_ta, T - tbo_ta, wplan, wplan_b);
+        } else {
+            plan_window(p0, T, wplan);
+            if (helper_n > 0 && wplan.async && !wplan.p2p) helper_window(T, wplan);   // (DS4_HELPER: its share, in seq order)
+        }
         prof_clear(false);   // (a window that failed midway leaves its marks: they would chain onto this one's)
         prof_window = prof_on;   // (every decode window - the verify windows too: the T==1-only gate left DSpark's
                                  //  rare resting steps the whole profile, see prof_mark)
@@ -23670,6 +25744,8 @@ struct Model::Impl {
             if (!graphs_run(p0, T, err)) return false;   // the threads form, every member's own graph)
         } else if (par) {
             if (!forward_par(p0, T, err)) return false;
+        } else if (use_tbo) {
+            if (!forward_serial_tbo(p0, T, tbo_ta, wplan_b, err)) return false;
         } else if (!forward_serial(p0, T, err)) return false;
         st.layer_ms += now_ms() - tl;
         if (part_link() && !part_window_out(p0, T, tk, logits_rows, seed_rows, err)) {
@@ -23688,6 +25764,7 @@ struct Model::Impl {
         prof_collect(false);
         pos += T;
         st.tokens += T;
+        wait_lane_done_p2p();
         cache_tick(T);
         if (seed_rows != 0 && !part_link() && !seed_drafter(p0, seed_rows < 0 ? T : seed_rows, 0, err)) return false;
         if (graphs_armed && graphs_on && !part_link()) {
@@ -23702,6 +25779,404 @@ struct Model::Impl {
             }
         }
         return true;
+    }
+
+    struct MbStreamScope {
+        Dev& d;
+        cudaStream_t saved_st;
+        float* saved_sh;
+        MbStreamScope(Dev& dev, cudaStream_t s, float* sh)
+            : d(dev), saved_st(dev.st), saved_sh(dev.sh_out) {
+            d.st = s;
+            d.sh_out = sh;
+        }
+        ~MbStreamScope() {
+            d.st = saved_st;
+            d.sh_out = saved_sh;
+        }
+    };
+
+    // Attention runs in strictly serialized fronts; row data and persistent index selections
+    // are addressed locally by attn_multi but occupy each half's global row slice.
+    struct MbRowScope {
+        Dev& d;
+        float *x, *qr, *kvr, *ckr, *cgr, *q, *o;
+        int *topk, *cand;
+        MbRowScope(Dev& dev, int r, int dim, int ql, int hd, int hq, size_t ts, size_t cs)
+            : d(dev), x(dev.x), qr(dev.qr), kvr(dev.kvr), ckr(dev.ckr), cgr(dev.cgr), q(dev.q), o(dev.o),
+              topk(dev.topk), cand(dev.cand) {
+            d.x += (size_t) r * dim; d.qr += (size_t) r * ql;
+            d.kvr += (size_t) r * hd; d.ckr += (size_t) r * hd; d.cgr += (size_t) r * hd;
+            d.q += (size_t) r * hq; d.o += (size_t) r * hq;
+            d.topk += (size_t) r * ts; d.cand += (size_t) r * cs;
+        }
+        ~MbRowScope() {
+            d.x = x; d.qr = qr; d.kvr = kvr; d.ckr = ckr; d.cgr = cgr; d.q = q; d.o = o;
+            d.topk = topk; d.cand = cand;
+        }
+    };
+
+    bool layer_tbo_front(Layer& L0, int64_t p0, int T, int r0, const WinPlan& wp_attn, const WinPlan& wp_m,
+                         bool is_b, std::string& err, const MaPlan* mp = nullptr, int snap0 = 0) {
+        Layer& l = member(L0, 0);
+        Dev& d = devs[(size_t) l.dev];
+        cudaSetDevice(d.id);
+        cudaStream_t s = is_b ? d.st_b : d.st;
+        cudaStream_t s2 = is_b ? d.st2_b : d.st2;
+        cudaEvent_t hc_go = is_b ? d.hc_go_b : d.hc_go;
+        cudaEvent_t hc_done = is_b ? d.hc_done_b : d.hc_done;
+        float*& h = is_b ? d.mb.h : d.h;
+        float*& h2 = is_b ? d.mb.h2 : d.h2;
+        float* mix = is_b ? d.mb.mix : d.mix;
+        float* a_pre = is_b ? d.mb.a_pre : d.a_pre;
+        float* a_post = is_b ? d.mb.a_post : d.a_post;
+        float* a_comb = is_b ? d.mb.a_comb : d.a_comb;
+        float* f_pre = is_b ? d.mb.f_pre : d.f_pre;
+        float* f_post = is_b ? d.mb.f_post : d.f_post;
+        float* f_comb = is_b ? d.mb.f_comb : d.f_comb;
+        float* pre = is_b ? d.mb.pre : d.pre;
+        float* glog_a = is_b ? d.mb.glog_a : d.glog_a;
+        float* rw = is_b ? d.mb.rw : d.rw;
+        float* sh_out = is_b ? d.mb.sh_out : d.sh_out;
+        float* ed = is_b ? d.mb.ed : d.ed;
+        float* moe_out = is_b ? d.mb.moe_out : d.moe_out;
+        int* ridx = is_b ? d.mb.ridx : d.ridx;
+        unsigned long long* plan_ptr = is_b ? d.mb.plan_ptr : d.plan_ptr;
+        unsigned long long* grp_ptr = is_b ? d.mb.grp_ptr : d.grp_ptr;
+        int* grp_start = is_b ? d.mb.grp_start : d.grp_start;
+        int* grp_ent = is_b ? d.mb.grp_ent : d.grp_ent;
+        int* n_groups = is_b ? d.mb.n_groups : d.n_groups;
+        int* cpu_any = is_b ? d.mb.cpu_any : d.cpu_any;
+        unsigned* hc_cnt = is_b ? d.mb.hc_cnt : d.hc_cnt;
+
+        MbStreamScope sc(d, s, sh_out);
+        const bool hs = hc_side();
+        cudaStream_t hcs = hs ? s2 : s;
+        const bool ms = hc_mix_split_on(hs, T);
+        unsigned* hcc = hc_cnt + (hs ? kWin : 0);
+        const int D = g.dim, H = g.hc, HD = g.hd, NHL = l.ahn, HQ = NHL * HD, OG = l.ogn, FF = l.ffn;
+        const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
+        if (l.eg >= 0) {
+            const int cols = (pk.eg_ngram - 1) * pk.eg_heads, ehd = pk.eg_hd;
+            const size_t per = (size_t) cols * (ehd + ehd / 32);
+            eg_finish(*eg_win[(size_t) l.eg]);
+            uint8_t* src = h_eg + (size_t) l.eg * eg_cap * per + (size_t) r0 * per;
+            for (int t = 0; t < T; ++t)
+                CK(cudaMemcpyAsync(d.eg_rows + (size_t) t * cols * ehd, src + (size_t) t * per, (size_t) cols * ehd,
+                                   cudaMemcpyHostToDevice, s));
+            uint8_t* sc_p = d.eg_rows + (size_t) T * cols * ehd;
+            for (int t = 0; t < T; ++t)
+                CK(cudaMemcpyAsync(sc_p + (size_t) t * cols * (ehd / 32), src + (size_t) t * per + (size_t) cols * ehd,
+                                   (size_t) cols * (ehd / 32), cudaMemcpyHostToDevice, s));
+            engram_dequant(d.eg_rows, sc_p, T * cols, ehd, d.eg_x, s, (int) eg_q6k[(size_t) l.eg]);
+            if (!mv(d, {job(l.eg_wkv, d.eg_x, d.eg_kv, T, (size_t) cols * ehd, (size_t) (H + 1) * D)}, err)) return false;
+            engram_gate(h, d.eg_kv, l.eg_w, H, D, T, g.eps, s);
+        }
+        if (hs) {
+            CK(cudaEventRecord(hc_go, s));
+            CK(cudaStreamWaitEvent(s2, hc_go, 0));
+        }
+        if (ms)
+            hc_mix_split(h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, mix, hcc, l.hca_scale, l.hca_base, H,
+                         g.sinkhorn, g.hc_eps, a_pre, a_post, a_comb, hcs);
+        else
+            hc_mix(h, l.hca_fn, H * D, (2 + H) * H, T, g.eps, mix, hcs);
+        if (!ms) hc_split(mix, l.hca_scale, l.hca_base, H, g.sinkhorn, g.hc_eps, T, a_pre, a_post, a_comb, hcs);
+        if (hs) CK(cudaEventRecord(hc_done, s2));
+
+        float* x_r = d.x + (size_t) r0 * D;
+        float* qr_r = d.qr + (size_t) r0 * g.q_lora;
+        float* kvr_r = d.kvr + (size_t) r0 * HD;
+        float* ckr_r = d.ckr + (size_t) r0 * HD;
+        float* cgr_r = d.cgr + (size_t) r0 * HD;
+        float* q_r = d.q + (size_t) r0 * HQ;
+        float* o_r = d.o + (size_t) r0 * HQ;
+
+        hc_pre_norm(h, pre, l.attn_norm, D, H, T, g.eps, x_r, s);
+        {
+            x3::MvJob j[4];
+            const int nj = attn_in_jobs(l, x_r, qr_r, kvr_r, ckr_r, cgr_r, T, j);
+            if (!mv_n(d, j, nj, err, nullptr)) return false;
+        }
+        Finish fq;
+        fq.w = l.q_norm;
+        fq.eps = g.eps;
+        const bool qr8 = (decode_trim & 2) && T <= kWin;
+        gg::PreQ8 qrp;
+        if (qr8) {
+            fq.q8 = d.qrq8;
+            fq.q8d = d.qrd8;
+            qrp.x = qr_r;
+            qrp.q = d.qrq8;
+            qrp.d = d.qrd8;
+            qrp.k = g.q_lora;
+            qrp.rows = T;
+        }
+        finish(qr_r, T, g.q_lora, g.q_lora, fq, s);
+        if (NHL > 0) {
+            x3::MvJob jb = job(l.wq_b, qr_r, q_r, T, g.q_lora, HQ);
+            if (!mv_n(d, &jb, 1, err, qr8 ? &qrp : nullptr)) return false;
+            Finish fr;
+            fr.rd = g.rd;
+            fr.pos = (int) p0;
+            fr.vpp = NHL;
+            fr.freqs = freqs;
+            if (mp != nullptr) {
+                FinishRows fp;
+                for (int t = 0; t < T; ++t) fp.pos[t] = (int) wp_m.rpos[t];
+                if (!finish_rows(q_r, T * NHL, HD, HD, fr, fp, s)) {
+                    err = "DS4_MULTI_TBO: q's rotation refused";
+                    return false;
+                }
+            } else finish(q_r, T * NHL, HD, HD, fr, s);
+        }
+        if (mp != nullptr) {
+            MbRowScope rows(d, r0, D, g.q_lora, HD, HQ, topk_stride(), cand_stride());
+            if (!attn_multi(L0, 0, *mp, wp_m, err, r0, snap0)) return false;
+        } else if (!attn_core(l, 0, d, p0, T, r0, wp_attn, attn_bound(l), err)) return false;
+        if (NHL > 0) {
+            x3::MvJob j[16];
+            const int per = HQ / OG;
+            for (int gi = 0; gi < OG; ++gi)
+                j[gi] = job(l.wo_a[gi], o_r + (size_t) gi * per, d.oa + (size_t) gi * g.o_lora, T, HQ, (size_t) OG * g.o_lora);
+            if (!mv_n(d, j, OG, err)) return false;
+            if (!mv(d, {job(l.wo_b, d.oa, d.ao, T, (size_t) OG * g.o_lora, D)}, err)) return false;
+        } else CK(cudaMemsetAsync(d.ao, 0, (size_t) T * D * sizeof(*d.ao), s));
+        if (hs) CK(cudaStreamWaitEvent(s, hc_done, 0));
+        ablate(d, d.ao, T, wp_m, s);
+        hc_post(d.ao, h, a_post, a_comb, D, H, T, h2, s);
+        std::swap(h, h2);
+
+        if (hs) {
+            CK(cudaEventRecord(hc_go, s));
+            CK(cudaStreamWaitEvent(s2, hc_go, 0));
+        }
+        if (ms)
+            hc_mix_split(h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, mix, hcc, l.hcf_scale, l.hcf_base, H,
+                         g.sinkhorn, g.hc_eps, f_pre, f_post, f_comb, hcs);
+        else
+            hc_mix(h, l.hcf_fn, H * D, (2 + H) * H, T, g.eps, mix, hcs);
+        if (!ms) hc_split(mix, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps, T, f_pre, f_post, f_comb, hcs);
+        if (hs) CK(cudaEventRecord(hc_done, s2));
+        hc_pre_norm(h, a_pre, l.ffn_norm, D, H, T, g.eps, d.x, s);
+
+        if (l.n_exp > 0) {
+            const unsigned sq = wp_m.seq[l.il];
+            const int slot = (int) (sq % kRing);
+            const bool lead = sq != 0;
+            const uint8_t tbo_pm = wp_m.p2p_mask[l.il];
+            const bool tbo_p2p = layer_p2p(l, T, wp_m.p2p, lead, tbo_pm);
+            if (tbo_p2p && !p2p_push_x(d, T, slot, sq, tbo_pm, s, err)) return false;
+            const bool rf_t = T == 1 || (route_fuse_win && T <= kWin);
+            const Layer* nx1 = route_fuse && rf_t && !l.mtp && lead && ahead_mode == 1 ? ahead_layer(L0, 1) : nullptr;
+            const int m1 = nx1 != nullptr ? std::max(1, std::min(kAhead1, nx1->k_exp + ahead_extra)) : 0;
+            Req* const preq = reqs + slot;
+            RoutePair rp;
+            if (nx1 != nullptr) {
+                rp.logits = d.glog;
+                rp.bias = l.gate_bias;
+                rp.n = l.n_exp;
+                rp.k = l.k_exp;
+                rp.route_scale = g.route_scale;
+                rp.vram = rh_vtab(l);
+                rp.x = d.x;
+                rp.dim = D;
+                rp.idx = ridx;
+                rp.w = rw;
+                rp.plan_ptr = plan_ptr;
+                rp.req = preq;
+                rp.vl = wp_m.vl;
+                rp.bias_vl = rp.vl != 0 ? l.gate_bias_vl : nullptr;
+                rp.seq = sq;
+                rp.na0 = m1;
+                rp.a_logits = glog_a;
+                rp.a_bias = nx1->gate_bias;
+                rp.a_n = nx1->n_exp;
+                rp.m = m1;
+                rp.T = T;
+                if (tbo_p2p) rp.p2p = make_p2p_pub(l, slot, tbo_pm);
+            }
+            if (lead && l.helper_tab != nullptr) p2p_count_step(l, tbo_p2p, tbo_pm);
+            if (route_fusable(l, nx1, m1, D)) {
+                if (!gemv_f32_pair(l.gate_w, l.n_exp, d.glog, nx1->gate_w, nx1->n_exp, glog_a, d.x, D, s, T, 1024) ||
+                    !route_pair(rp, s)) {
+                    err = "the fused router stage: a launch did not go in";
+                    return false;
+                }
+            } else {
+                gemv_f32(l.gate_w, d.x, l.n_exp, D, T, d.glog, 1024, s);
+                int na[2] = {0, 0};
+                for (int a = 1; lead && a <= std::min(2, ahead_mode); ++a) {
+                    const Layer* nx = ahead_layer(L0, a);
+                    if (nx == nullptr) break;
+                    const int m = a == 1 ? std::max(1, std::min(kAhead1, nx->k_exp + ahead_extra))
+                                         : std::min(kPicks, nx->k_exp);
+                    float* gl = glog_a + (size_t) (a - 1) * kWin * 1024;
+                    gemv_f32(nx->gate_w, d.x, nx->n_exp, D, T, gl, 1024, s);
+                    route_ahead(gl, nx->gate_bias, nx->n_exp, m, T, preq, (a - 1) * kAhead1, s);
+                    na[a - 1] = m;
+                }
+                const P2pPub tbo_pub = tbo_p2p ? make_p2p_pub(l, slot, tbo_pm) : P2pPub{};
+                route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, rh_vtab(l), d.x, D, ridx, rw,
+                              plan_ptr, lead ? preq : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0u : wp_m.vl,
+                              na[0], na[1], lead && self_answer && tbo_pub.meta == nullptr ? resps + slot : nullptr, cpu_any,
+                              lane_done, sq == 0 && host_free(l) ? dev_count(d, l.il) : nullptr,
+                              tbo_pub.meta != nullptr ? &tbo_pub : nullptr);
+            }
+            if (wp_m.p2p && lead) helper_window_one(l.il, sq, T, tbo_pm);
+            {
+                x3::MvJob js[2] = {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)};
+                if (!mv_n(d, js, 2, err, nullptr)) return false;
+            }
+            if (!shared_down(d, l, T, FF, err)) return false;
+            gf::MoeWin mw;
+            mw.plan_ptr = plan_ptr;
+            mw.T = T;
+            mw.k = l.k_exp;
+            mw.grp_ptr = grp_ptr;
+            mw.grp_start = grp_start;
+            mw.grp_ent = grp_ent;
+            mw.n_groups = n_groups;
+            gf::moe_win_group(mw, s);
+            x3::WinArgs wa;
+            wa.grp_ptr = grp_ptr;
+            wa.grp_start = grp_start;
+            wa.grp_ent = grp_ent;
+            wa.n_groups = n_groups;
+            wa.plan_ptr = plan_ptr;
+            wa.plan_w = rw;
+            wa.x = d.x;
+            wa.x_stride = (size_t) D;
+            wa.h = d.xg;
+            wa.part = ed;
+            wa.sh_out = sh_out;
+            wa.out = moe_out;
+            wa.out_stride = (size_t) D;
+            wa.lay = l.lay;
+            if (l.n_cls > 1) wa.mix = l.mix;
+            wa.T = T;
+            wa.k = l.k_exp;
+            wa.n_embd = D;
+            wa.n_ff = FF;
+            wa.limit = g.lim;
+            if (!gg::win_experts_front(wa, s)) {
+                err = "gguf win_experts_front failed";
+                return false;
+            }
+            if (tbo_p2p && !p2p_wait_x(d, s, err)) return false;
+        } else {
+            x3::MvJob j12[2] = {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)};
+            if (!mv_n(d, j12, 2, err, nullptr)) return false;
+            swiglu(d.sg, d.su, T * FF, g.lim, d.sh, s);
+            x3::MvJob j2 = job(l.s2, d.sh, moe_out, T, FF, D);
+            if (!mv_n(d, &j2, 1, err, nullptr)) return false;
+        }
+        return true;
+    }
+
+    bool layer_tbo_back(Layer& L0, int T, const WinPlan& wp_m, bool is_b, std::string& err) {
+        Layer& l = member(L0, 0);
+        Dev& d = devs[(size_t) l.dev];
+        cudaSetDevice(d.id);
+        cudaStream_t s = is_b ? d.st_b : d.st;
+        cudaEvent_t hc_done = is_b ? d.hc_done_b : d.hc_done;
+        float*& h = is_b ? d.mb.h : d.h;
+        float*& h2 = is_b ? d.mb.h2 : d.h2;
+        float* f_pre = is_b ? d.mb.f_pre : d.f_pre;
+        float* f_post = is_b ? d.mb.f_post : d.f_post;
+        float* f_comb = is_b ? d.mb.f_comb : d.f_comb;
+        float* pre = is_b ? d.mb.pre : d.pre;
+        float* rw = is_b ? d.mb.rw : d.rw;
+        float* sh_out = is_b ? d.mb.sh_out : d.sh_out;
+        float* ed = is_b ? d.mb.ed : d.ed;
+        float* moe_out = is_b ? d.mb.moe_out : d.moe_out;
+        unsigned long long* plan_ptr = is_b ? d.mb.plan_ptr : d.plan_ptr;
+        const int D = g.dim, H = g.hc, FF = l.ffn;
+        const bool hs = hc_side();
+        if (l.n_exp > 0) {
+            const unsigned sq = wp_m.seq[l.il];
+            const int slot = (int) (sq % kRing);
+            const bool lead = sq != 0;
+            x3::WinArgs wa;
+            wa.plan_ptr = plan_ptr;
+            wa.plan_w = rw;
+            wa.cpu_part = lead ? &resps[slot].part[0][0] : nullptr;
+            wa.cpu_stride = kMaxDim;
+            wa.cpu_flag = lead ? resps[slot].cpu : nullptr;
+            if (lead && lane_picks != nullptr) {
+                wa.cpu_picks = lane_pick_member(slot, 0);
+                wa.cpu_pick_stride = (size_t) D;
+                wa.cpu_pmask = resps[slot].pmask;
+            }
+            wa.wait_ptr = lead ? &resps[slot].seq : nullptr;
+            wa.wait_val = sq;
+            wa.part = ed;
+            wa.sh_out = sh_out;
+            wa.out = moe_out;
+            wa.out_stride = (size_t) D;
+            wa.T = T;
+            wa.k = l.k_exp;
+            wa.n_embd = D;
+            wa.n_ff = FF;
+            if (layer_p2p(l, T, wp_m.p2p, lead, wp_m.p2p_mask[l.il])) {
+                if (!gg::win_experts_back_p2p(wa, make_p2p_wait(slot, sq), make_p2p_comb(slot), s)) {
+                    err = "gguf win_experts_back_p2p failed";
+                    return false;
+                }
+            } else if (!gg::win_experts_back(wa, s)) {
+                err = "gguf win_experts_back failed";
+                return false;
+            }
+            if (!is_b) st.experts += (int64_t) T * l.k_exp;
+            else st.experts += (int64_t) T * l.k_exp;
+        }
+        if (hs) CK(cudaStreamWaitEvent(s, hc_done, 0));
+        ablate(d, moe_out, T, wp_m, s);
+        hc_post(moe_out, h, f_post, f_comb, D, H, T, h2, s);
+        std::swap(h, h2);
+        CK(cudaMemcpyAsync(pre, f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
+        return true;
+    }
+
+    bool forward_serial_tbo(int64_t p0, int T, int TA, const WinPlan& wp_b, std::string& err,
+                            const MaPlan* mp_a = nullptr, const MaPlan* mp_b = nullptr, int split = 0) {
+        const int TB = T - TA;
+        const int D = g.dim, H = g.hc;
+        Dev& d = devs[0];
+        cudaSetDevice(d.id);
+        CK(cudaMemcpyAsync(d.emb_rows, h_emb, (size_t) T * D * 2, cudaMemcpyHostToDevice, d.st));
+        embed(d.emb_rows, TA, d.h, D, H, d.st);
+        init_pre(d.pre, TA, d.st);
+        CK(cudaEventRecord(d.ev_front_a, d.st));
+        CK(cudaStreamWaitEvent(d.st_b, d.ev_front_a, 0));
+        embed(d.emb_rows + (size_t) TA * D, TB, d.mb.h, D, H, d.st_b);
+        init_pre(d.mb.pre, TB, d.st_b);
+
+        for (int il = 0; il < g.nl; ++il) {
+            Layer& L0 = L[(size_t) il];
+            if (il > 0) {
+                CK(cudaStreamWaitEvent(d.st, d.ev_front_b, 0));
+            }
+            if (!tap(d, il, TA, err, 0, d.h, d.st)) return false;
+            if (!layer_tbo_front(L0, p0, TA, 0, wplan, wplan, false, err, mp_a, 0)) return false;
+            CK(cudaEventRecord(d.ev_front_a, d.st));
+
+            if (il > 0) {
+                if (!layer_tbo_back(L[(size_t) il - 1], TB, wp_b, true, err)) return false;
+            }
+            CK(cudaStreamWaitEvent(d.st_b, d.ev_front_a, 0));
+            if (!tap(d, il, TB, err, TA, d.mb.h, d.st_b)) return false;
+            if (!layer_tbo_front(L0, p0 + TA, TB, TA, wplan, wp_b, true, err, mp_b, split)) return false;
+            CK(cudaEventRecord(d.ev_front_b, d.st_b));
+
+            if (!layer_tbo_back(L0, TA, wplan, false, err)) return false;
+        }
+        if (!layer_tbo_back(L[(size_t) g.nl - 1], TB, wp_b, true, err)) return false;
+        CK(cudaEventRecord(d.ev_done_b, d.st_b));
+        CK(cudaStreamWaitEvent(d.st, d.ev_done_b, 0));
+        CK(cudaMemcpyAsync(d.h + (size_t) TA * H * D, d.mb.h, (size_t) TB * H * D * 4, cudaMemcpyDeviceToDevice, d.st));
+        CK(cudaMemcpyAsync(d.pre + (size_t) TA * 8, d.mb.pre, (size_t) TB * 8 * 4, cudaMemcpyDeviceToDevice, d.st));
+        return head_rows_dev(0, T, err);
     }
 
     // one thread: the layers device after device, the hand-offs through pinned memory and events
@@ -24878,7 +27353,7 @@ struct Model::Impl {
     // nsel[t] and the compressed KV it selects from to ckv (a layer without them: neither touched)
     bool attn_sel(Layer& l, int mi, Dev& d, int64_t p0, int T, int r0, const WinPlan& wp, const AttnSeq& A,
                   std::string& err, int snap, int* nsel, const void*& ckv, cudaStream_t s_ = nullptr,
-                  cudaEvent_t qev = nullptr, bool skip_indexer = false) {
+                  cudaEvent_t qev = nullptr, bool skip_indexer = false, int bak0 = 0) {
         cudaStream_t s = s_ != nullptr ? s_ : d.st;   // (MAYA_DS4_ATTN_OL: the chain on st2 beside the q side)
         const int D = g.dim, HD = g.hd;
         const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
@@ -24915,31 +27390,29 @@ struct Model::Impl {
                         CK(cudaMemcpyAsync(d.latent, ckr, (size_t) T * HD * 4, cudaMemcpyDeviceToDevice, s));
                 } else {
                     if (spec_win && l.c_snap != nullptr) {   // to replay the accepted rows if drafts are rejected
+                        const bool snap_state = wp.par || wp.nrow > 0 || r0 == 0;
                         const size_t ns = (size_t) R * HD * 4, nr = (size_t) T * HD * 4;
                         float* sn = l.c_snap + (size_t) snap * 2 * R * HD;
-                        float* rows = l.c_rows + (size_t) r0 * HD;
+                        float* rows = l.c_rows + (size_t) (bak0 + r0) * HD;
                         if (decode_trim & 4) {   // (DS4_DECODE_TRIM 4: the four in one kernel)
                             CopyRegions cr;
-                            cr.dst[0] = sn;
-                            cr.src[0] = A.c_kv;
-                            cr.bytes[0] = ns;
-                            cr.dst[1] = sn + (size_t) R * HD;
-                            cr.src[1] = A.c_score;
-                            cr.bytes[1] = ns;
-                            cr.dst[2] = rows;
-                            cr.src[2] = ckr;
-                            cr.bytes[2] = nr;
-                            cr.dst[3] = rows + (size_t) kWin * HD;
-                            cr.src[3] = cgr;
-                            cr.bytes[3] = nr;
-                            cr.n = 4;
+                            int rk = 0;
+                            if (snap_state) {
+                                cr.dst[rk] = sn; cr.src[rk] = A.c_kv; cr.bytes[rk++] = ns;
+                                cr.dst[rk] = sn + (size_t) R * HD; cr.src[rk] = A.c_score; cr.bytes[rk++] = ns;
+                            }
+                            cr.dst[rk] = rows; cr.src[rk] = ckr; cr.bytes[rk++] = nr;
+                            cr.dst[rk] = rows + (size_t) kWin * HD; cr.src[rk] = cgr; cr.bytes[rk++] = nr;
+                            cr.n = rk;
                             if (!copy_regions(cr, s)) {
                                 err = "DS4_DECODE_TRIM: the snapshot copies refused";
                                 return false;
                             }
                         } else {
-                            CK(cudaMemcpyAsync(sn, A.c_kv, ns, cudaMemcpyDeviceToDevice, s));
-                            CK(cudaMemcpyAsync(sn + (size_t) R * HD, A.c_score, ns, cudaMemcpyDeviceToDevice, s));
+                            if (snap_state) {
+                                CK(cudaMemcpyAsync(sn, A.c_kv, ns, cudaMemcpyDeviceToDevice, s));
+                                CK(cudaMemcpyAsync(sn + (size_t) R * HD, A.c_score, ns, cudaMemcpyDeviceToDevice, s));
+                            }
                             CK(cudaMemcpyAsync(rows, ckr, nr, cudaMemcpyDeviceToDevice, s));
                             CK(cudaMemcpyAsync(rows + (size_t) kWin * HD, cgr, nr, cudaMemcpyDeviceToDevice, s));
                         }
@@ -25304,7 +27777,8 @@ struct Model::Impl {
         }
         return true;
     }
-    bool attn_multi(Layer& L0, int mi, const MaPlan& mp, const WinPlan& wp, std::string& err) {
+    bool attn_multi(Layer& L0, int mi, const MaPlan& mp, const WinPlan& wp, std::string& err, int bak0 = 0,
+                    int snap0 = 0) {
         Layer& l = member(L0, mi);
         Dev& d = devs[(size_t) l.dev];
         cudaStream_t s = d.st;
@@ -25315,7 +27789,7 @@ struct Model::Impl {
         for (int k = 0; k < mp.nrun; ++k) {
             const MaRun& u = mp.run[k];
             rr.ring[k] = attn_seq(L0, mi, u.seq).win;
-            rr.bak[k] = spec_win ? l.ring_bak + (size_t) u.r0 * win_rb() : nullptr;
+            rr.bak[k] = spec_win ? l.ring_bak + (size_t) (bak0 + u.r0) * win_rb() : nullptr;
             rr.p0[k] = l.mtp ? (long long) g.win : (long long) u.p0;   // (a block's ring: its rows as they lie)
             rr.e0[k] = u.e0;
             rr.T[k] = u.n;
@@ -25349,7 +27823,10 @@ struct Model::Impl {
         // the ix_src layer's indexer chains one call the window's runs where they share the parts - every run's
         // rows the same side of the candidates' cap, and the tensor cores' kernel off (its one base); the rounds
         // that do not their per-run chains, as before, as a non-ix_src layer's always do
-        bool sel_multi = l.ix_src && l.ratio > 0 && !l.mtp && d.h_ikrow != nullptr && index_rows_ok();
+        // (DS4_MULTI_TBO: the two halves run on two streams and would share the batched chain's pointer rows -
+        //  each run keeps its own chain then)
+        bool sel_multi = !multi_tbo_now && l.ix_src && l.ratio > 0 && !l.mtp && d.h_ikrow != nullptr &&
+                         index_rows_ok();
         if (sel_multi) {
             bool r_any = false, r_all = true;
             for (int k = 0; k < mp.nrun; ++k) {
@@ -25366,8 +27843,8 @@ struct Model::Impl {
         for (int k = 0; k < mp.nrun; ++k) {
             const MaRun& u = mp.run[k];
             const void* c = nullptr;
-            if (!attn_sel(l, mi, d, u.p0, u.n, u.r0, wp, attn_seq(L0, mi, u.seq), err, k, ar.nsel + u.r0, c, nullptr,
-                          nullptr, sel_multi))
+            if (!attn_sel(l, mi, d, u.p0, u.n, u.r0, wp, attn_seq(L0, mi, u.seq), err, snap0 + k, ar.nsel + u.r0, c,
+                          nullptr, nullptr, sel_multi, bak0))
                 return false;
             for (int i = 0; i < u.n; ++i) ck.ckv[u.r0 + i] = c;
         }
@@ -25741,6 +28218,9 @@ struct Model::Impl {
             const unsigned sq = wp.seq[l.il];
             const int slot = (int) (sq % kRing);
             const bool lead = mi == 0 && sq != 0;   // (sq 0: a host-free layer - no mailbox, no wait)
+            const uint8_t lay_pm = wp.p2p_mask[l.il];
+            const bool lay_p2p = layer_p2p(l, T, wp.p2p, lead, lay_pm);
+            if (lay_p2p && l.n_exp > 0 && !p2p_push_x(d, T, slot, sq, lay_pm, s, err)) return false;
             // (DS4_ROUTE_FUSE: a decoded token's lead with one layer of lookahead and a next layer to guess - the two
             //  gates in one launch, the routing and the guesses in another; =2 a window's rows too; every other case as
             //  before)
@@ -25775,7 +28255,12 @@ struct Model::Impl {
                 rp.m = m1;
                 rp.T = T;
                 rp.pub_cnt = d.pub_cnt;   // (route_pair uses it only with DS4_PUB_FOLD=1)
+                if (lay_p2p) {   // (DS4_P2P_HELPER: its headers go out with publish_kernel - no folded publish)
+                    rp.p2p = make_p2p_pub(l, slot, lay_pm);
+                    rp.pub_cnt = nullptr;
+                }
             }
+            if (lead && l.helper_tab != nullptr) p2p_count_step(l, lay_p2p, lay_pm);
             if (route_fusable(l, nx1, m1, D)) {   // (a GEMV not gone in reaches no routing; a routing, no publish)
                 // (DS4_X_EARLY: x into the request by the GEMV launch's extra blocks; not MAYA_MIXED_HELPER's lead)
                 const bool xe = x_early && !rh_lead && wp.nrow == 0;
@@ -25802,12 +28287,14 @@ struct Model::Impl {
                     route_ahead(gl, nx->gate_bias, nx->n_exp, m, T, preq, (a - 1) * kAhead1, s);
                     na[a - 1] = m;
                 }
+                const P2pPub lay_pub = lay_p2p ? make_p2p_pub(l, slot, lay_pm) : P2pPub{};
                 route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, rh_vtab(l), d.x, D, d.ridx, d.rw,
                               d.plan_ptr, lead ? preq : nullptr, sq, s, l.gate_bias_vl, l.mtp ? 0u : wp.vl,
-                              na[0], na[1], lead && self_answer ? resps + slot : nullptr, d.cpu_any,
+                              na[0], na[1], lead && self_answer && lay_pub.meta == nullptr ? resps + slot : nullptr, d.cpu_any,
                               lane_done, mi == 0 && sq == 0 && host_free(l) ? dev_count(d, l.il) : nullptr,
-                              prior_for(l));
+                              lay_pub.meta != nullptr ? &lay_pub : nullptr, prior_for(l));
             }
+            if (wp.p2p && lead) helper_window_one(l.il, sq, T, lay_pm);
             if (rh_mir() && lead && !rh_req_out(slot, T, s, err)) return false;
             {
                 x3::MvJob js[2] = {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)};
@@ -25863,15 +28350,21 @@ struct Model::Impl {
                     gg::moe_gate_up(m2, d.x, d.xg, s);
                 }
                 const bool rhd = rh_mir() && lead && rh_direct_on(l);
-                if ((lead || lane_m) && !zc_nowait && !rhd && !late) wait_seq(&resps[slot].seq, sq, s);
+                const bool use_p2p_t1 = lay_p2p && !zc_nowait && !rhd && !late;
+                if (use_p2p_t1) wait_seq_p2p(make_wait_seq_p2p(slot, sq), s);
+                else if ((lead || lane_m) && !zc_nowait && !rhd && !late) wait_seq(&resps[slot].seq, sq, s);
                 if (rh_mir() && lead) {   // (MAYA_MIXED_HELPER's lead: the answer in by DMA, read from this GPU)
                     if (!(rhd ? rh_help_in(slot, sq, T, s, err) : rh_resp_in(slot, T, s, err))) return false;
                     ma.cpu_part = rh_dresp->part[0];
                     ma.cpu_flag = rhd ? rh_ones : &rh_dresp->cpu[0];
                 }
                 prof_mark(d, 4);
-                if (mx) gg::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
-                else x3::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
+                if (mx) {
+                    if (use_p2p_t1)
+                        gg::moe_down_p2p(ma, d.xg, d.sh_out, d.moe_out, make_p2p_comb(slot), s);
+                    else
+                        gg::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
+                } else x3::moe_down(ma, d.xg, d.sh_out, d.moe_out, s);
             } else {   // each distinct expert read once for the window's tokens
                 // the PCIe lane (a layer that streams, ln_win): the window's experts the host streams pulled into this
                 // GPU's slots, their entries into the plan - the grouping below takes them as VRAM ones
@@ -25913,9 +28406,9 @@ struct Model::Impl {
                 if (rh_mir() && lead) {   // (MAYA_MIXED_HELPER's lead: the answer waited for, in by DMA, read here)
                     const bool rhd = rh_direct_on(l);
                     if (rhd && rh_late_on()) {   // (DS4_RHELPER_LATE: its sums read in place, waited for after this GPU's own)
-                        wa.wait_ptr = helper_flags + kRing + slot;
+                        wa.wait_ptr = hlp[0].flags + kRing + slot;
                         wa.wait_val = sq;
-                        wa.cpu_part = helper_res + (size_t) slot * kWin * (size_t) D;
+                        wa.cpu_part = hlp[0].res + (size_t) slot * kWin * (size_t) D;
                         wa.cpu_stride = (size_t) D;
                         wa.cpu_flag = rh_ones;
                     } else {
@@ -25940,11 +28433,17 @@ struct Model::Impl {
                 wa.n_embd = D;
                 wa.n_ff = FF;
                 wa.limit = g.lim;
-                if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s) : x3::win_experts(wa, s))) {
+                if (lay_p2p) {
+                    if (!gg::win_experts_p2p(wa, make_p2p_wait(slot, sq), make_p2p_comb(slot), s)) {
+                        err = "gguf win_experts_p2p failed";
+                        return false;
+                    }
+                } else if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s) : x3::win_experts(wa, s))) {
                     err = "exl3 win_experts failed";
                     return false;
                 }
             }
+            if (lay_p2p && !p2p_wait_x(d, s, err)) return false;
             if (mi == 0) st.experts += (int64_t) T * l.k_exp;
             if (mi == 0 && l.mtp) st.draft_experts += (int64_t) T * l.k_exp;
             if (nm > 1) window_allreduce(d, d.moe_out, T * D, mi, ag, s);
@@ -26575,8 +29074,26 @@ struct Model::Impl {
         const int D = g.dim;
         for (int t = 0; t < T; ++t)
             std::memcpy(h_emb + (size_t) t * D, embed_pinned + (size_t) tk[t] * D, (size_t) D * 2);
-        plan_window(0, T, wp);
-        if (helper_n > 0 && wp.async) helper_window(T, wp);
+        const MaSplit split = ma_split(lens, n);
+        MaPlan mp_a, mp_b;
+        bool use_multi_tbo = multi_tbo_env && tbo_env && multi_attn && !par && n >= 2 && split.split > 0 &&
+                             T >= tbo_min_t && T <= async_max_t && devs.size() == 1 && devs[0].mb_ready &&
+                             !part_link() && !rh_lead && !hc_fuse && acc_dump == nullptr && dump_l == nullptr &&
+                             dump_h == nullptr && !ln_win && !prof_on && !sync_decode && g.nl > 0 &&
+                             ma_plan(wp.rseq, wp.rpos, split.ta, g.win, false, mp_a) &&
+                             ma_plan(wp.rseq + split.ta, wp.rpos + split.ta, split.tb, g.win, false, mp_b);
+        if (use_multi_tbo) for (int il = 0; il < g.nl; ++il) {
+            const Layer& lx = L[(size_t) il];
+            if (away(il) || lx.nm != 1 || lx.lay.fmt != gg::kFmtMXFP4) { use_multi_tbo = false; break; }
+        }
+        WinPlan wp_b;
+        if (use_multi_tbo) {
+            plan_window_tbo(0, T, split.ta, wp, wp_b);
+            if (helper_n > 0 && wp.async && !wp.p2p) helper_window_tbo(split.ta, split.tb, wp, wp_b);
+        } else {
+            plan_window(0, T, wp);
+            if (helper_n > 0 && wp.async && !wp.p2p) helper_window(T, wp);
+        }
         prof_clear(false);   // (a step that failed midway leaves its marks: they would chain onto this one's)
         prof_window = prof_on;   // (the multi steps and their verify windows too: the C8 form's own six-segment rows)
         prof_T = T;
@@ -26587,7 +29104,10 @@ struct Model::Impl {
         spec_win = spec;
         {
             PriorScope ps(prior_now, route_prior);   // (a multi step's rows are decoded tokens or verify windows)
-            ok = par ? forward_par(0, T, err) : forward_serial(0, T, err);
+            multi_tbo_now = use_multi_tbo;
+            ok = use_multi_tbo ? forward_serial_tbo(0, T, split.ta, wp_b, err, &mp_a, &mp_b, split.split) :
+                 (par ? forward_par(0, T, err) : forward_serial(0, T, err));
+            multi_tbo_now = false;
         }
         spec_win = false;
         st.layer_ms += now_ms() - tl;
@@ -26615,6 +29135,7 @@ struct Model::Impl {
             prof_collect(false);
             for (int i = 0; i < n; ++i) sqs[(size_t) sv[i]].pos += lens[i];
             st.tokens += T;
+            wait_lane_done_p2p();
             const double ht_tick_start = host_timing ? now_ms() : 0;
             cache_tick(T);
             if (host_timing) ht_tick = now_ms() - ht_tick_start;
@@ -26683,13 +29204,13 @@ struct Model::Impl {
             sp.logit_bias = cur_bias;
             int h = 0;
             const int* hr = pen_rows(r.p0 + 1, r.n, sp, h, &q.toks);
-            maya::kernels::sample_tokens(lg, r.n, V, hr, h, sp, d_ints + 16, hd.st);
-            CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) r.n * 4, cudaMemcpyDeviceToHost, hd.st));
+            maya::kernels::sample_tokens(lg, r.n, V, hr, h, sp, d_ints + kWin, hd.st);
+            CK(cudaMemcpyAsync(h_idx, d_ints + kWin, (size_t) r.n * 4, cudaMemcpyDeviceToHost, hd.st));
             CK(cudaStreamSynchronize(hd.st));
             while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
             if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), 0.0f, lg, hd);
             next = h_idx[m];
-        } else {   // (the drafter's argmax: q a point at each draft - verify()'s rule)
+        } else {   // (the drafts draft_multi drew from q: their q; else the drafter's argmax, q a point at each draft - verify()'s rule)
             maya::kernels::SamplerParams sp;
             sp.greedy = false;
             sp.temperature = temperature;
@@ -26700,19 +29221,28 @@ struct Model::Impl {
             sp.counter = counter;
             sp.logit_bias = cur_bias;
             if (n > 0) {
+                // (DS4_DSPARK_SAMPLE=1: drafts draft_multi drew through this very chain keep the q they were drawn from)
+                const bool own = r.seq >= 0 && (size_t) r.seq < mq_rec.size() &&
+                                 mq_rec[(size_t) r.seq].take(r.p0, temperature, top_p, top_k, min_p, seed, counter, drafts, n);
                 for (int k = 0; k < n; ++k) {
-                    h_specq[(size_t) k].n = 1;
-                    h_specq[(size_t) k].ids[0] = drafts[(size_t) k];
-                    h_specq[(size_t) k].p[0] = 1.0;
+                    if (!own) {
+                        h_specq[(size_t) k].n = 1;
+                        h_specq[(size_t) k].ids[0] = drafts[(size_t) k];
+                        h_specq[(size_t) k].p[0] = 1.0;
+                    }
                     h_idx[k] = drafts[(size_t) k];
                 }
-                CK(cudaMemcpyAsync(d_specq, h_specq.data(), (size_t) n * sizeof(maya::kernels::SpecList),
-                                   cudaMemcpyHostToDevice, hd.st));
-                CK(cudaMemcpyAsync(d_ints + 32, h_idx, (size_t) n * 4, cudaMemcpyHostToDevice, hd.st));
+                if (own)
+                    CK(cudaMemcpyAsync(d_specq, d_mq + (size_t) r.seq * g.d_block,
+                                       (size_t) n * sizeof(maya::kernels::SpecList), cudaMemcpyDeviceToDevice, hd.st));
+                else
+                    CK(cudaMemcpyAsync(d_specq, h_specq.data(), (size_t) n * sizeof(maya::kernels::SpecList),
+                                       cudaMemcpyHostToDevice, hd.st));
+                CK(cudaMemcpyAsync(d_ints + 2 * kWin, h_idx, (size_t) n * 4, cudaMemcpyHostToDevice, hd.st));
                 int h = 0;
                 const int* hr = pen_rows(r.p0 + 1, n, sp, h, &q.toks);
-                maya::kernels::sample_verify(lg, n, V, sp, d_specq, d_ints + 32, d_ints + 16, hd.st, hr, h);
-                CK(cudaMemcpyAsync(h_idx, d_ints + 16, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st));
+                maya::kernels::sample_verify(lg, n, V, sp, d_specq, d_ints + 2 * kWin, d_ints + kWin, hd.st, hr, h);
+                CK(cudaMemcpyAsync(h_idx, d_ints + kWin, (size_t) n * 4, cudaMemcpyDeviceToHost, hd.st));
                 CK(cudaStreamSynchronize(hd.st));
                 while (m < n && h_idx[m] == drafts[(size_t) m]) ++m;
                 if (fly_cfg().window > 0 && m < n) m = fly_apply(m, n, h_idx, drafts.data(), temperature, lg, hd);
@@ -26916,13 +29446,19 @@ struct Model::Impl {
                       cpu_threads());
         v.push_back(b);
         // The helper is allocated separately from Dev::experts, including its recent-expert slots.
-        const size_t helper_bytes = helper_pool != nullptr ? helper_used : 0;
+        size_t helper_bytes = 0;
+        for (const HelperCtx& H : hlp) helper_bytes += H.pool != nullptr ? H.used : 0;
         if (helper_bytes > 0) {
             std::snprintf(b, sizeof b, "INFO helper_gpu=%d helper_slots=%d helper_allocated_bytes=%zu",
-                          helper_id, helper_n, helper_bytes);
+                          hlp[0].id, helper_n, helper_bytes);
             v.push_back(b);
         }
-        bool helper_reported = false;
+        auto helper_bytes_of = [&](int id) -> size_t {
+            for (const HelperCtx& H : hlp)
+                if (H.id == id) return H.pool != nullptr ? H.used : 0;
+            return 0;
+        };
+        std::vector<int> helper_reported_ids;
         // the Monitor's map of each GPU (serve/gpu_map.py, the GLM engine's VRAM lines): what each part holds on the
         // card, in bytes - the dense weights (the drafter's blocks apart), the KV caches, the window's buffers, the
         // drafter's blocks (their weights, a share estimated, and experts), the routed experts' slots, the vision
@@ -26962,31 +29498,39 @@ struct Model::Impl {
             const size_t v_pool = vdev && vis_room != nullptr && vis_src == kVisTail ? std::min(vis, d.experts - mtp_exp) : 0;
             char pci[32] = "-";
             if (cudaDeviceGetPCIBusId(pci, sizeof pci, d.id) != cudaSuccess) std::snprintf(pci, sizeof pci, "-");
+            const size_t hb = helper_bytes_of(d.id);
             std::snprintf(b, sizeof b,
                           "VRAM dev=%d pci=%s total=%zu free=%zu weights=%zu kv=%zu kv_ram=0 act=%zu drafter=%zu window=0 "
                           "pool=%zu helper=%zu tail=0 borrow=0 vision=0 vision_own=%zu prompt=%zu tp=%zu tp_n=%zu slots=%lld ctx=%lld "
                           "layers=%d-%d",
                           d.id, pci, tot, fr, d.weights - mtp_dense - tp_w, d.caches - tp_kv, d.scratch, mtp_dense + mtp_exp,
-                          d.experts - mtp_exp - v_pool, d.id == helper_id ? helper_bytes : 0, vis, d.prompt - v_prompt,
+                          d.experts - mtp_exp - v_pool, hb, vis, d.prompt - v_prompt,
                           tp_w + tp_kv, tn, slots,
                           (long long) o.max_context, a, z);
             v.push_back(b);
-            helper_reported = helper_reported || d.id == helper_id;
+            if (hb > 0) helper_reported_ids.push_back(d.id);
         }
-        // A dedicated helper can be outside --gpus and have no target Dev row.
-        if (helper_bytes > 0 && !helper_reported) {
+        // Dedicated helpers sit outside --gpus and have no target Dev row.
+        if (helper_bytes > 0) {
             int previous = 0;
             cudaGetDevice(&previous);
-            size_t fr = 0, tot = 0;
-            if (cudaSetDevice(helper_id) == cudaSuccess && mem_info(&fr, &tot) == cudaSuccess) {
-                char pci[32] = "-";
-                if (cudaDeviceGetPCIBusId(pci, sizeof pci, helper_id) != cudaSuccess)
-                    std::snprintf(pci, sizeof pci, "-");
-                std::snprintf(b, sizeof b, "VRAM dev=%d pci=%s total=%zu free=%zu weights=0 kv=0 kv_ram=0 act=0 drafter=0 "
-                                          "window=0 pool=0 helper=%zu tail=0 borrow=0 vision=0 vision_own=0 prompt=0 "
-                                          "tp=0 tp_n=1 slots=0 ctx=%lld layers=-1--1",
-                              helper_id, pci, tot, fr, helper_bytes, (long long) o.max_context);
-                v.push_back(b);
+            for (const HelperCtx& H : hlp) {
+                const size_t hb = H.pool != nullptr ? H.used : 0;
+                if (hb == 0 || std::find(helper_reported_ids.begin(), helper_reported_ids.end(), H.id) !=
+                                   helper_reported_ids.end())
+                    continue;
+                size_t fr = 0, tot = 0;
+                if (cudaSetDevice(H.id) == cudaSuccess && mem_info(&fr, &tot) == cudaSuccess) {
+                    char pci[32] = "-";
+                    if (cudaDeviceGetPCIBusId(pci, sizeof pci, H.id) != cudaSuccess)
+                        std::snprintf(pci, sizeof pci, "-");
+                    std::snprintf(b, sizeof b,
+                                  "VRAM dev=%d pci=%s total=%zu free=%zu weights=0 kv=0 kv_ram=0 act=0 drafter=0 "
+                                  "window=0 pool=0 helper=%zu tail=0 borrow=0 vision=0 vision_own=0 prompt=0 "
+                                  "tp=0 tp_n=1 slots=0 ctx=%lld layers=-1--1",
+                                  H.id, pci, tot, fr, hb, (long long) o.max_context);
+                    v.push_back(b);
+                }
             }
             cudaSetDevice(previous);
         }
@@ -27409,8 +29953,8 @@ int Model::pipe_sample(int slot, int row, float t, float tp, int tk, float mp, u
 }
 bool Model::can_draft_multi(const int* seqs, int n) const { return p_->can_draft_multi(seqs, n); }
 bool Model::draft_multi(const int* seqs, const int* ys, int n, std::vector<std::vector<int>>& d,
-                        std::vector<std::vector<float>>& c, std::string& err) {
-    return p_->draft_multi(seqs, ys, n, d, c, err);
+                        std::vector<std::vector<float>>& c, std::string& err, const DraftChain* chains) {
+    return p_->draft_multi(seqs, ys, n, d, c, err, chains);
 }
 bool Model::verify_multi(int i, const std::vector<int>& d, float t, float tp, int tk, float mp, uint64_t seed,
                          uint64_t counter, int& accepted, int& next, std::string& err) {
@@ -27494,5 +30038,8 @@ Model::Tiers Model::tiers() const {
     t.disk_gb = std::max(0, t.cpu - t.ram) * t.cpu_blob / 1e9;
     return t;
 }
+
+// (the DeepSeek experts' geometry - dim 5120, ff 2304 - a job of more than 1.5 s late, the first 3 said)
+int miss_stream_selftest(int dev, bool warm) { return ds4_miss_stream::selftest(dev, warm, 5120, 2304, 1500, 3); }
 
 }  // namespace maya::ds4

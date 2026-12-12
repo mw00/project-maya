@@ -151,6 +151,10 @@ int main() {
     check_plan({1}, {0}, win, false);
     check_plan({1, 1, 1, 1}, {0, 5, 127, 128}, win, false);
     check_plan(std::vector<int>(16, 1), std::vector<long long>(16, 70000), win, false);
+    check_plan(std::vector<int>(32, 1), std::vector<long long>(32, 70000), win, false);
+    check_plan({17, 15}, {120, 70000}, win, false);
+    check_plan({32}, {3}, win, false);
+    check_plan({17, 15}, {120, 70000}, win, true);
     // verify windows (spec rows), a long one, a window that crosses position 128
     check_plan({3, 3, 3, 3}, {10, 200, 125, 4096}, win, false);
     check_plan({9, 1}, {120, 7}, win, false);
@@ -216,6 +220,20 @@ int main() {
         assert(ma_spans(p, same, 1, sp) == 2 && sp[0].cls == 0 && sp[1].cls == 2);   // (run 0 too long: alone)
         assert(ma_spans(p, none, 16, sp) == 2 && sp[0].cls == 0 && sp[1].cls == 0);
         assert(ma_spans(p, mixed, 16, sp) == 2);
+    }
+    {
+        int lens[32];
+        std::fill(lens, lens + 32, 1);
+        assert(ma_split(lens, 1).split == 0);
+        for (int n : {2, 4, 8, 16, 32}) {
+            const MaSplit s = ma_split(lens, n);
+            assert(s.split == n / 2 && s.ta == n / 2 && s.tb == n / 2);
+        }
+        const int uneven[] = {2, 3, 2, 2};
+        const MaSplit s = ma_split(uneven, 4);
+        assert(s.split == 2 && s.ta == 5 && s.tb == 4);
+        const int invalid[] = {1, 0};
+        assert(ma_split(invalid, 2).split == 0);
     }
     std::printf("ds4_multi_attn_plan_test: ok\n");
     return 0;

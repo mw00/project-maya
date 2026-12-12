@@ -28,6 +28,7 @@
 // (ds4_logprobs.hpp; INFO logprobs=20 says the engine has them).
 #include "ds4_evt.hpp"
 #include "ds4_logprobs.hpp"
+#include "ds4_limits.hpp"
 #include "ds4_marks.hpp"
 #include "ds4_gguf.cuh"       // (--pack-info: the types the kernels take, asked of them)
 #include "ds4_iq.cuh"
@@ -36,6 +37,7 @@
 #include "ds4_watchdog.hpp"
 #include "maya/core/vram_mark.hpp"
 #include "maya/platform/env_alias.hpp"
+#include "maya/platform/env_switch.hpp"
 #include "maya/platform/idle_gate.hpp"
 #include "maya/spec/draft_policy.hpp"
 #include "maya/spec/suffix_drafter.hpp"
@@ -350,7 +352,17 @@ float dspark_cum_default() {
 // comparing rounds that drafted.  MAYA_DS4_LOOKUP_TRUST=0: every round drafts first (a request's lookup_trust=0|1 key
 // over it)
 struct Lookup {
-    maya::spec::SuffixDrafter sfx;
+    struct Lane {
+        maya::spec::SuffixDrafter sfx;
+        bool valid = false;
+        bool ablate = false;
+        Lane(int min_match, size_t cap) : sfx(min_match, 64, cap) {}
+    };
+    std::vector<std::unique_ptr<Lane>> lanes;
+    int min_match_ = 3;
+    size_t cap_ = 0;
+    size_t cur_lane_ = 0;
+    bool log_ = false;
     maya::spec::DraftPolicy policy;   // (over the engine's life: the round times are this PC's)
     std::vector<int32_t> buf;
     long long windows = 0, offered = 0, accepted = 0;   // the lookup's own rounds and drafts
@@ -358,11 +370,19 @@ struct Lookup {
     double draft_ms = 0.0;                               // a draft()'s time (EMA)
     int t_mtp = 1;                                       // the last drafted window's tokens (trust's comparison)
     int trust_req = -1;                                  // the request's lookup_trust key (-1: MAYA_DS4_LOOKUP_TRUST)
-    Lookup(int min_match, int max_t, size_t cap) : sfx(min_match, 64, cap), policy(max_t), buf((size_t) max_t) {}
-    void start(const std::vector<int32_t>& ctx) {   // a request's history: what the state has consumed
-        sfx.reset();
-        sfx.append(ctx.data(), ctx.size());
+    Lookup(int min_match, int max_t, size_t cap, int nseq = 1, bool log = false)
+        : lanes((size_t) std::max(1, nseq)),
+          min_match_(min_match),
+          cap_(cap),
+          log_(log),
+          policy(max_t),
+          buf((size_t) max_t) {
+        lanes[0] = std::make_unique<Lane>(min_match_, cap_);
     }
+    maya::spec::SuffixDrafter& sfx() { return lanes[cur_lane_]->sfx; }
+    const maya::spec::SuffixDrafter& sfx() const { return lanes[cur_lane_]->sfx; }
+    void append(int32_t tok) { lanes[cur_lane_]->sfx.append(tok); }
+    void start(const std::vector<int32_t>& ctx, int seq = 0, bool ablate = false);
 };
 
 // DS4_ROUND_LOG=<file>: a line a decoding round that drafted (appended) - the tag (ids: the CLI's run, p<n>: a
@@ -430,19 +450,97 @@ static bool reuse_check_on() {
     return on;
 }
 
+inline bool lk_reuse_on() {
+    static const bool on = maya::platform::env_switch_value(ds4_env("DS4_LK_REUSE"));
+    return on;
+}
+
+inline bool lk_reuse_check_on() {
+    static const bool on = maya::platform::env_switch_value(ds4_env("DS4_LK_REUSE_CHECK"));
+    return on;
+}
+
+inline void Lookup::start(const std::vector<int32_t>& ctx, int seq, bool ablate) {
+    const bool reuse = lk_reuse_on();
+    const bool check = lk_reuse_check_on();
+    if (!reuse) {
+        cur_lane_ = 0;
+        Lane& ln = *lanes[0];
+        const double t0 = now_ms();
+        ln.sfx.reset();
+        ln.sfx.append(ctx.data(), ctx.size());
+        ln.valid = false;
+        const double dt = now_ms() - t0;
+        if (log_ || check) {
+            std::fprintf(stderr, "ds4: lookup rebuild seq=%d ctx=%zu in %.3f ms\n", seq, ctx.size(), dt);
+        }
+        return;
+    }
+    cur_lane_ = (seq >= 0 && (size_t) seq < lanes.size()) ? (size_t) seq : 0;
+    if (!lanes[cur_lane_]) lanes[cur_lane_] = std::make_unique<Lane>(min_match_, cap_);
+    Lane& ln = *lanes[cur_lane_];
+    const size_t old_n = ln.sfx.size();
+    const bool was_valid = ln.valid;
+    const bool old_ablate = ln.ablate;
+    const double t0 = now_ms();
+    size_t kept = 0;
+    if (was_valid && old_ablate == ablate) {
+        kept = ln.sfx.restart(ctx.data(), ctx.size());
+    } else {
+        ln.sfx.reset();
+        ln.sfx.append(ctx.data(), ctx.size());
+    }
+    const bool reused = was_valid && old_ablate == ablate && old_n > 0 && kept == old_n;
+    const char* reason = !was_valid ? "cold" : old_ablate != ablate ? "ablate" : "diverged";
+    ln.ablate = ablate;
+    ln.valid = true;
+    const double dt = now_ms() - t0;
+    if (log_ || check) {
+        if (reused) {
+            std::fprintf(stderr, "ds4: lookup reuse seq=%d old=%zu added=%zu ctx=%zu in %.3f ms\n", seq, old_n,
+                         ctx.size() - old_n, ctx.size(), dt);
+        } else {
+            std::fprintf(stderr, "ds4: lookup rebuild seq=%d reason=%s old=%zu ctx=%zu in %.3f ms\n", seq, reason,
+                         old_n, ctx.size(), dt);
+        }
+    }
+    if (check) {
+        const double tr0 = now_ms();
+        maya::spec::SuffixDrafter ref(min_match_, 64, cap_);
+        ref.append(ctx.data(), ctx.size());
+        const double tr = now_ms() - tr0;
+        bool exact = ln.sfx.same(ref);
+        if (exact) {
+            maya::spec::SuffixDrafter a = ln.sfx;
+            maya::spec::SuffixDrafter b = ref;
+            std::vector<int32_t> pa(64, 0), pb(64, 0);
+            const int na = a.propose(64, pa.data()), nb = b.propose(64, pb.data());
+            exact = na == nb && a.last_match() == b.last_match();
+            for (int i = 0; exact && i < na; ++i) exact = pa[(size_t) i] == pb[(size_t) i];
+        }
+        std::fprintf(stderr,
+                     "ds4: lookup check seq=%d mode=%s old=%zu ctx=%zu exact=%d reuse_ms=%.3f rebuild_ms=%.3f\n", seq,
+                     reused ? "reuse" : "rebuild", old_n, ctx.size(), exact ? 1 : 0, dt, tr);
+        if (!exact) {
+            std::fprintf(stderr, "maya-ds4: lookup reuse state mismatch at seq=%d ctx=%zu\n", seq, ctx.size());
+            std::abort();
+        }
+    }
+}
+
 // DS4_DRAFT_COST=1 (MAYA_DS4_DRAFT_COST): DSpark's window by what a verified row costs on this PC, in place of the
 // fixed cut on the product of the confidences (MAYA_DS4_DSPARK_CUM) - the cost-aware window of
 // maya/spec/draft_policy.hpp.  Under the floor on each draft's own confidence (dspark_conf), a request alone verifies
 // the drafts that commit the most tokens a millisecond at the measured round time of its window's rows; with
 // --parallel the windows of a step are planned together at the measured time of a step of that many requests by its
 // rows in all, so a request's extra rows are charged for the time they add to the others' tokens too, and a request
-// whose drafts are likelier to hold may take more than an even share of the 16 rows.  Every draft is still verified:
+// whose drafts are likelier to hold may take more than an even share of the model's window rows. Every draft is still verified:
 // the same tokens, only the speed moves.  A request's own dspark_cum key keeps the fixed cut for it.  Off by default
 // (opt-in until measured on GPUs: a choice made from timings)
 struct DraftCost {
     maya::spec::DraftPolicy alone;                 // a request alone (and the drafter's acceptance table for all)
     std::vector<maya::spec::DraftPolicy> shared;   // --parallel: steps of n requests at [n - 2], by their rows in all
-    explicit DraftCost(int max_t) : alone(max_t), shared(7, maya::spec::DraftPolicy(max_t)) {}
+    explicit DraftCost(int max_t) : alone(max_t), shared(max_t - 1, maya::spec::DraftPolicy(max_t)) {}
     std::string text() const {   // (the log's line: the measured round times by rows, ms (rounds))
         std::string s = "alone " + alone.cost_text();
         for (size_t i = 0; i < shared.size(); ++i)
@@ -471,15 +569,15 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
         std::vector<float> conf;
         // (the lookup's proposal first: with one, the drafter makes its first row even past the cut - the lazy head
         //  would skip it at a cut first draft, leaving none to weigh the lookup against; past it, the lazy cut)
-        const int k = lk != nullptr ? lk->sfx.propose(std::min(room, m.verify_max()) - 1, lk->buf.data()) : 0;
+        const int k = lk != nullptr ? lk->sfx().propose(std::min(room, m.verify_max()) - 1, lk->buf.data()) : 0;
         // a trusted lookup (Lookup, above): its window verified alone, no draft this round
         static const bool trust_on = [] {
             const char* e = ds4_env("DS4_LOOKUP_TRUST");
             return e == nullptr || std::atoi(e) != 0;
         }();
         const bool trust = k > 0 && (lk->trust_req < 0 ? trust_on : lk->trust_req != 0);
-        if (trust && lk->draft_ms > 0.0 && lk->policy.trust(lk->t_mtp, k, lk->sfx.last_match())) {
-            match = lk->sfx.last_match();
+        if (trust && lk->draft_ms > 0.0 && lk->policy.trust(lk->t_mtp, k, lk->sfx().last_match())) {
+            match = lk->sfx().last_match();
             const int t = lk->policy.choose(lk->t_mtp, k, match).t;
             const std::vector<int> lw(lk->buf.begin(), lk->buf.begin() + (t - 1));
             int acc = 0, next = -1;
@@ -530,7 +628,7 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
         bool from_lk = false;
         if (lk != nullptr) lk->t_mtp = keep + 1;
         if (lk != nullptr && !drafts.empty() && !m.drafts_sampled()) {
-            match = lk->sfx.last_match();
+            match = lk->sfx().last_match();
             if (k > 0 && lk->buf[0] == drafts[0]) {
                 const maya::spec::DraftPolicy::Pick pk = lk->policy.choose(keep + 1, k, match);
                 if (pk.lookup) {
@@ -570,8 +668,8 @@ bool round(maya::ds4::Model& m, int tok, int room, bool spec, float conf_min, fl
     // lookup's drafts alone, where the policy expects more committed tokens a millisecond from them than from a plain
     // step - each a point to verify(), as beside DSpark
     if (lk != nullptr && !drafter && room > 1) {
-        const int k = lk->sfx.propose(std::min(room, m.verify_max()) - 1, lk->buf.data());
-        match = lk->sfx.last_match();
+        const int k = lk->sfx().propose(std::min(room, m.verify_max()) - 1, lk->buf.data());
+        match = lk->sfx().last_match();
         maya::spec::DraftPolicy::Pick pk;
         if (k > 0) pk = lk->policy.choose(1, k, match);
         if (pk.lookup && pk.t > 1) {
@@ -2140,7 +2238,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         maya::ds4::LogprobRow tok_lp;
         std::vector<maya::ds4::LogprobRow> got_lp;
         if (r.logprobs >= 0) tok_lp = lp_take(m, 1).back();
-        if (lk) lk->start(m.tokens());
+        if (lk) lk->start(m.tokens(), m.seq_bound(), m.ablating());
         const long long lk_w0 = lk ? lk->windows : 0, lk_o0 = lk ? lk->offered : 0, lk_a0 = lk ? lk->accepted : 0,
                         lk_t0 = lk ? lk->trusted : 0;
         // STAT for the Monitor every 8 tokens and at the end, over this answer so far: the GLM engine's keys (speed, the
@@ -2171,7 +2269,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if (r.logprobs >= 0) lp_out(-1, tok, tok_lp);
             beat();
             ++produced;
-            if (lk) lk->sfx.append(tok);
+            if (lk) lk->append(tok);
             if (in_think && tok == r.think_end) in_think = false;   // (closed: by the model, or by the budget)
             else if (in_think && r.soft_check(tok, produced)) r.soft_hit = true;   // (#746: closed like the budget)
             if (produced % 8 == 0) stat_line();
@@ -2423,6 +2521,26 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                             std::isfinite(r.pen_freq) ? r.pen_freq : 0.0f,
                             std::isfinite(r.pen_present) ? r.pen_present : 0.0f);
             m.set_logit_bias(r.bias);
+        };
+        // a drafting conversation's chain for Model::draft_multi: with DS4_DSPARK_SAMPLE=1 its drafts are drawn from the
+        // drafter's distribution through it, and its verify_multi (same chain, same counter) keeps each by min(1, p / q).
+        // None - the drafter's argmax - for a greedy request, or one with penalties (the drafter's draws know no history;
+        // verify is as exact either way: Model::set_pen's rule for whether they are on)
+        const auto draft_chain = [](const Req& r, unsigned long long counter) {
+            maya::ds4::Model::DraftChain c;
+            const int pn = r.pen_n < 0 ? INT_MAX : r.pen_n;
+            const bool pen = pn > 0 && ((std::isfinite(r.pen_repeat) && r.pen_repeat > 0.0f && r.pen_repeat != 1.0f) ||
+                                        (std::isfinite(r.pen_freq) && r.pen_freq != 0.0f) ||
+                                        (std::isfinite(r.pen_present) && r.pen_present != 0.0f));
+            if (r.temperature > 0.0f && !pen) {
+                c.temperature = r.temperature;
+                c.top_p = r.top_p;
+                c.top_k = r.top_k;
+                c.min_p = r.min_p;
+                c.seed = r.seed;
+                c.counter = counter;
+            }
+            return c;
         };
         // a request's next token: the thinking budget closes its reasoning (as one conversation's round at the budget)
         const auto close_think = [](const Act& a) {
@@ -2741,7 +2859,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     beat();
                     ++a.produced;
                     ++busy_n;
-                    if (lk && lk_owner == a.r.rid) lk->sfx.append(a.tok);
+                    if (lk && lk_owner == a.r.rid) lk->append(a.tok);
                     if (a.in_think && a.tok == a.r.think_end) a.in_think = false;
                     else if (a.in_think && a.r.soft_check(a.tok, a.produced)) a.r.soft_hit = true;
                     bool eos_tok = false;
@@ -2819,8 +2937,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 // (the prompt lookup alone only: its history follows one request)
                 Lookup* L = a.r.lookup == 0 || acts.size() > 1 ? nullptr : lk;
                 if (L != nullptr && lk_owner != a.r.rid) {   // (its history: what it consumed, then the token written)
-                    L->start(m.tokens());
-                    L->sfx.append(a.tok);
+                    L->start(m.tokens(), a.seq, m.ablating());
+                    L->append(a.tok);
                     lk_owner = a.r.rid;
                 }
                 penalties(a.r);
@@ -2868,6 +2986,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 std::vector<std::vector<float>> confs((size_t) nn);
                 std::vector<char> tried((size_t) nn, 0), closing((size_t) nn, 0);
                 std::vector<int> rooms((size_t) nn, 1), dsv, dys, dix;   // (the ones that draft: conversation, y, index)
+                std::vector<maya::ds4::Model::DraftChain> dch;           // (and each one's chain: draft_chain)
                 std::vector<int> room_all((size_t) nn, 1);   // (DS4_DRAFT_COST: the room past the even share)
                 bool any = false, failed = false, stepped = false;
                 for (int i = 0; i < nn; ++i) {
@@ -2884,10 +3003,12 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     dsv.push_back(a.seq);
                     dys.push_back(a.tok);
                     dix.push_back(i);
+                    dch.push_back(draft_chain(a.r, a.counter));
                 }
                 // their drafts: in one drafter pass where they fit one (Model::draft_multi), else passes in groups of
                 // what one holds, the last of a group that still does not fit drafting alone (as nd == 1 does)
-                // (the drafter's argmax either way: verify_multi takes each draft as a point)
+                // (the drafter's argmax - or, with DS4_DSPARK_SAMPLE=1, a sampled request's draws from its distribution,
+                //  verify_multi keeping those by their q: every other draft is taken as a point)
                 const int nd = (int) dsv.size();
                 const bool one_pass = nd > 1 && m.can_draft_multi(dsv.data(), nd);
                 int cap = 0;   // (the conversations one drafter pass holds: n * T <= the window, n * (T + 1) <= it + 2)
@@ -2899,7 +3020,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 } else if (one_pass) {
                     std::vector<std::vector<int>> dd;
                     std::vector<std::vector<float>> cc;
-                    failed = !m.draft_multi(dsv.data(), dys.data(), nd, dd, cc, err);
+                    failed = !m.draft_multi(dsv.data(), dys.data(), nd, dd, cc, err, dch.data());
                     for (int j = 0; j < nd && !failed; ++j) {
                         drafts[(size_t) dix[(size_t) j]] = std::move(dd[(size_t) j]);
                         confs[(size_t) dix[(size_t) j]] = std::move(cc[(size_t) j]);
@@ -2911,7 +3032,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                         if (n >= 2) {
                             std::vector<std::vector<int>> dd;
                             std::vector<std::vector<float>> cc;
-                            failed = !m.draft_multi(&dsv[(size_t) j0], &dys[(size_t) j0], n, dd, cc, err);
+                            failed = !m.draft_multi(&dsv[(size_t) j0], &dys[(size_t) j0], n, dd, cc, err,
+                                                    &dch[(size_t) j0]);
                             for (int j = 0; j < n && !failed; ++j) {
                                 drafts[(size_t) dix[(size_t) (j0 + j)]] = std::move(dd[(size_t) j]);
                                 confs[(size_t) dix[(size_t) (j0 + j)]] = std::move(cc[(size_t) j]);
@@ -4261,6 +4383,10 @@ int main(int argc, char** argv) {
             std::printf("maya-ds4 %s (build %s)\n", MAYA_RELEASE, MAYA_BUILD_ID);
             return 0;
         }
+        else if (a == "--miss-stream-selftest" || a == "--miss-stream-selftest-cold") {   // (a GPU, no model)
+            const bool warm = a == "--miss-stream-selftest";
+            return maya::ds4::miss_stream_selftest(std::atoi(val(a.c_str()).c_str()), warm);
+        }
         else if (a == "--ids") {   // (@FILE: the ids from a file - a long prompt's are more than one argument may hold)
             ids_s = val("--ids");
             if (!ids_s.empty() && ids_s[0] == '@') {
@@ -4293,7 +4419,7 @@ int main(int argc, char** argv) {
         else if (a == "--part-from") o.part_from = (int) num("--part-from", 1, 1000, true);   // the pool: a part's first layer
         else if (a == "--part-serve") part_port = (int) num("--part-serve", 1, 65535, true);  // the pool: serve as a part
         else if (a == "--mixed-plan") mixed_plan = true;   // (serve/mixed_gpus.py: how many layers this GPU takes)
-        else if (a == "--parallel") o.seqs = (int) num("--parallel", 1, 8, true);   // (--serve: conversations at once)
+        else if (a == "--parallel") o.seqs = (int) num("--parallel", 1, maya::ds4::kWin, true);
         else if (a == "--multi-check") multi_check = true;   // (tests: --parallel's rows against each alone)
         else if (a == "--parts-check") parts_check = true;   // (tests: a prompt in parts against one call)
         else if (a == "--marks-check") marks_check = true;   // (tests: restore points kept in one read, or stopping at each)
@@ -4330,7 +4456,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (multi_check && (o.seqs < 2 || ids_s.empty())) {
-        std::fprintf(stderr, "--multi-check needs --parallel 2..8 and --ids\n");
+        std::fprintf(stderr, "--multi-check needs --parallel 2..%d and --ids\n", maya::ds4::kWin);
         return 2;
     }
     if (sampler_n > 0 && ids_s.empty()) {
@@ -4426,8 +4552,13 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "maya-ds4: warning: --dspark on, but this pack has no DSpark drafter blocks (mtp.* tensors): "
                              "decoding with prompt lookup only (no drafter)\n");
     std::unique_ptr<Lookup> lk;   // (prompt lookup beside DSpark, or alone: one policy over every request of this run)
-    if (suffix_draft > 0)
-        lk = std::make_unique<Lookup>(suffix_draft, m.verify_max(), (size_t) m.max_context() + 4096);
+    if (suffix_draft > 0) {
+        lk = std::make_unique<Lookup>(suffix_draft, m.verify_max(), (size_t) m.max_context() + 4096, m.seq_count(),
+                                      o.verbose);
+        if (lk_reuse_on() || lk_reuse_check_on())
+            std::fprintf(stderr, "ds4: MAYA_DS4_LK_REUSE=%d%s\n", lk_reuse_on() ? 1 : 0,
+                         lk_reuse_check_on() ? " (check=1)" : "");
+    }
     std::unique_ptr<DraftCost> dc;   // (DS4_DRAFT_COST: DSpark's window by this PC's measured cost, over the run)
     if (const char* v = ds4_env("DS4_DRAFT_COST"); v != nullptr && std::atoi(v) != 0 && m.draft_block() > 0) {
         dc = std::make_unique<DraftCost>(m.verify_max());
@@ -4739,7 +4870,7 @@ int main(int argc, char** argv) {
         int tok = m.sample(temp, 1.0f, temp > 0 ? 64 : 1, 0.0f, cli_seed, counter++);
         std::vector<int> got;
         round_log().tag = "ids";   // (DS4_ROUND_LOG)
-        if (lk) lk->start(m.tokens());
+        if (lk) lk->start(m.tokens(), m.seq_bound(), m.ablating());
         const long long lk_w0 = lk ? lk->windows : 0, lk_o0 = lk ? lk->offered : 0, lk_a0 = lk ? lk->accepted : 0,
                         lk_t0 = lk ? lk->trusted : 0;
         for (;;) {
@@ -4750,7 +4881,7 @@ int main(int argc, char** argv) {
             out.push_back(tok);
             std::printf("%d,", tok);
             std::fflush(stdout);
-            if (lk) lk->sfx.append(tok);
+            if (lk) lk->append(tok);
             if (tok == 1 || (int) out.size() >= n) break;
             if (got.empty()) {
                 int off = 0, acc = 0;

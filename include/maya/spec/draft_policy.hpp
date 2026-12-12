@@ -35,7 +35,7 @@ namespace maya::spec {
 
 class DraftPolicy {
 public:
-    static constexpr int kMaxT = 16;   // (maya-ds4's verify windows; the GLM paths pass 8 at most)
+    static constexpr int kMaxT = 32;   // verify rows supported by the cost tables (maya-ds4's windows; the GLM paths pass 8 at most)
     static constexpr int kBuckets = 4;
     static constexpr int kBands = 3;   // the cost-aware window's context bands (< 8K, < 64K, longer)
 
