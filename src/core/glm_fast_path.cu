@@ -25,6 +25,7 @@
 #include "maya/core/glm_model.hpp"
 #if defined(MAYA_USE_HIP)
 #include "maya/kernels/glm_hip_hc.hpp"
+#include "maya/kernels/glm_hip_down.hpp"
 #endif
 #include "maya/core/glm_dsa_split.hpp"   // glm-dsa B6.3
 #include "maya/core/glm_dsa_spec.hpp"   // glm-dsa B11.2 / B11.3
@@ -7892,8 +7893,12 @@ bool Glm5Model::fast_moe_experts(int il, const MoeIo& io, bool pred, int n_ah, c
     gf::moe_gate_up(Ly.gu_type, md, g.n_exp_used, g.n_embd, Ly.ff, g.swiglu_exp, io.xq, F->hq,
                     sh_apart ? nullptr : Ly.sh_down.q, Ly.sh_down.type, F->sh_hq, FFs, F->sh_out, s);
     if (F->prof_on) F->mark("moe_gate_up");
-    gf::moe_down(Ly.d_type, md, g.n_exp_used, g.n_embd, Ly.ff, Ly.down_off, F->hq,
-                 Ly.sh_down.q != nullptr ? F->sh_out : nullptr, io.ffn, s);
+#if defined(MAYA_USE_HIP)
+    if (!maya::kernels::glm_hip_down::moe_down(Ly.d_type, md, g.n_exp_used, g.n_embd, Ly.ff, Ly.down_off, F->hq,
+                                               Ly.sh_down.q != nullptr ? F->sh_out : nullptr, io.ffn, s))
+#endif
+        gf::moe_down(Ly.d_type, md, g.n_exp_used, g.n_embd, Ly.ff, Ly.down_off, F->hq,
+                     Ly.sh_down.q != nullptr ? F->sh_out : nullptr, io.ffn, s);
     if (F->prof_on) F->mark("moe_down");
     }
     // the CPU lane's experts last: the device's own down rows ran while the CPU worked (none: all in VRAM)

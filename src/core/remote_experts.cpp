@@ -6,6 +6,9 @@
 #include "maya/kernels/s2_expert_grouped.hpp"
 #include "maya/kernels/glm_batch.hpp"
 #include "maya/prefill/moe_mmq.hpp"
+#if defined(MAYA_USE_HIP)
+#include "maya/kernels/glm_hip_down.hpp"
+#endif
 #if defined(MAYA_USE_HIP) && defined(MAYA_HIP_PREFILL_FUSED)
 #include "maya/prefill/moe_fused_rdna4.hpp"
 #include "maya/prefill/moe_rdna_f16.hpp"
@@ -1185,6 +1188,7 @@ bool GlmExpertHelper::peer_launch(int T, uint32_t base_seq, std::string& err) {
         gf::MoeDev mm = plan_;
         mm.plan_ptr = (unsigned long long*) peer_plan_ptr_d_;
         mm.plan_w = peer_plan_w_d_;
+        mm.skip = peer_skip_d_;
         mm.mt_T = T;
         mm.mt_xq_s = (unsigned int) (xq_bytes / 36);
         mm.mt_hq_s = (unsigned int) (hq_bytes / 36);
@@ -1199,12 +1203,20 @@ bool GlmExpertHelper::peer_launch(int T, uint32_t base_seq, std::string& err) {
             if (T == 1) {
                 gf::moe_gate_up(L.gu_type, mm, 8, n_embd_, L.n_ff, L.limit, peer_xq_d_, peer_hq_d_,
                                 nullptr, 0, nullptr, 0, nullptr, peer_stream_);
-                gf::moe_down(L.d_type, mm, 8, n_embd_, L.n_ff, L.down_off, peer_hq_d_, nullptr,
-                             peer_out_d_, peer_stream_);
+                if (!maya::kernels::glm_hip_down::moe_down(L.d_type, mm, 8, n_embd_, L.n_ff, L.down_off,
+                                                           peer_hq_d_, nullptr, peer_out_d_, peer_stream_))
+                    gf::moe_down(L.d_type, mm, 8, n_embd_, L.n_ff, L.down_off, peer_hq_d_, nullptr,
+                                 peer_out_d_, peer_stream_);
             } else {
-                if (!gf::moe_experts_multi(L.gu_type, L.d_type, mm, 8, n_embd_, L.n_ff, L.limit, L.down_off,
-                                           peer_xq_d_, peer_hq_d_, nullptr, 0, nullptr, 0, nullptr,
-                                           peer_out_d_, peer_stream_)) {
+                const bool can_dedup = maya::kernels::glm_hip_down::supported(L.d_type, n_embd_, L.n_ff) &&
+                                       maya::kernels::glm_hip_down::moe_gate_up_dedup(
+                                           L.gu_type, mm, 8, n_embd_, L.n_ff, L.limit, peer_xq_d_, peer_hq_d_, peer_stream_);
+                if (can_dedup) {
+                    maya::kernels::glm_hip_down::moe_down_multi(L.d_type, mm, 8, n_embd_, L.n_ff, L.down_off,
+                                                                peer_hq_d_, nullptr, peer_out_d_, peer_stream_);
+                } else if (!gf::moe_experts_multi(L.gu_type, L.d_type, mm, 8, n_embd_, L.n_ff, L.limit, L.down_off,
+                                                  peer_xq_d_, peer_hq_d_, nullptr, 0, nullptr, 0, nullptr,
+                                                  peer_out_d_, peer_stream_)) {
                     gf::set_skip(nullptr);
                     err = "glm helper peer_launch: moe_experts_multi unsupported types";
                     return false;
@@ -2006,6 +2018,9 @@ bool GlmExpertHelper::pf_attach(uint8_t* host, size_t bytes, int cap_tokens, std
 // the helper's prompt product for a layer's expert types: 1 the fused kernel (gate/up and down), 2 MMQ's gate/up and the
 // fused down, 0 MMQ, -1 none.  pf_type_bits: a type's part of that for kOpen's answer (hlink::Ctl::pf_types).
 static bool pf_fused_here(int n_embd, int n_ff) {
+#if defined(MAYA_USE_HIP)
+#include "maya/kernels/glm_hip_down.hpp"
+#endif
 #if defined(MAYA_USE_HIP) && defined(MAYA_HIP_PREFILL_FUSED)
     static const bool env = [] {
         const char* v = std::getenv("MAYA_GLM_LINK_PF_FUSED");
@@ -2021,6 +2036,9 @@ static bool pf_fused_here(int n_embd, int n_ff) {
 int GlmExpertHelper::pf_type_bits(int t) const {
     namespace mmq = maya::prefill::mmq;
     int bits = mmq::built() && mmq::supported(t) ? hlink::kPfMmq : 0;
+#if defined(MAYA_USE_HIP)
+#include "maya/kernels/glm_hip_down.hpp"
+#endif
 #if defined(MAYA_USE_HIP) && defined(MAYA_HIP_PREFILL_FUSED)
     constexpr int kAny = 16;   // (IQ2_XXS: the fused kernel takes it on either side)
     if (pf_fused_here(n_embd_, n_ff_)) {
