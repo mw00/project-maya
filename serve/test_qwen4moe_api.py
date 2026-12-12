@@ -591,14 +591,14 @@ class ChatCompletions(_Api):
                 self.assertEqual(masked(out), openai_reply(rec, msg, "tool_calls"))
 
     def test_stop_strings(self):
-        """A stop string in the answer: the text before it, finish stop - and the engine STOPped (a long tail was still
+        """A stop string in the answer: the text before it, finish stop - and the engine PAUSEd with keep (a long tail was still
         to come), its call ending as cancel."""
         before, tail = "Hello, world! ", " ".join(["more"] * 300)
         script = self.ids("Hi</think>" + before + "STOP-HERE " + tail + END)
         self.answer("Hi</think>" + before + "STOP-HERE " + tail + END)
         out, rec = self.chat(case_request("basic-user", stop=["STOP-HERE"]))
         self.check_gen(rec, self.thinking(), golden="basic-user")
-        self.assertEqual((rec["finish"], rec["controls"]), ("cancel", ["STOP"]))
+        self.assertEqual((rec["finish"], rec["controls"]), ("cancel", ["PAUSE keep"]))
         # (the answer counts the tokens up to the one that completed the stop string)
         counted = next(k for k in range(len(script)) if "STOP-HERE" in W.tok.decode(script[:k]))
         self.assertEqual(written(rec)[:counted], script[:counted])
@@ -1019,7 +1019,7 @@ class ModelApi(_Api):
 
 # ------------------------------------------------------------------------------------------------ the loop guard
 class LoopGuard(_Api):
-    """A block repeated in the answer (thinking off): the server STOPs the engine, drops the repeats it held back and
+    """A block repeated in the answer (thinking off): the server PAUSEs the engine with keep, drops the repeats it held back and
     calls the engine again from what it kept, with a repetition penalty for a while; a second loop ends the answer."""
     BLOCK = "The cat sat on the mat. "
 
@@ -1045,7 +1045,7 @@ class LoopGuard(_Api):
 
     def check_penalised(self, first: dict, second: dict):
         self.check_gen(first, "", golden="effort-off")
-        self.assertEqual((first["finish"], first["controls"]), ("cancel", ["STOP"]))
+        self.assertEqual((first["finish"], first["controls"]), ("cancel", ["PAUSE keep"]))
         keys = f" penalty_repeat={loop_guard.LOOP_PENALTY!r} penalty_last_n={loop_guard.penalty_window(self.period)}"
         self.check_gen(second, keys, max_new=2 * self.period + loop_guard.PENALTY_EXTRA)
 
@@ -1077,8 +1077,8 @@ class LoopGuard(_Api):
         out, (first, second) = self.ask()
         self.check_penalised(first, second)
         kept = self.kept(first, second)
-        # (STOPped at its loop - or, on a slow machine, at its max_new before the STOP landed)
-        self.assertIn((second["finish"], second["controls"]), (("cancel", ["STOP"]), ("length", [])))
+        # (PAUSEd with keep at its loop - or, on a slow machine, at its max_new before the pause landed)
+        self.assertIn((second["finish"], second["controls"]), (("cancel", ["PAUSE keep"]), ("length", [])))
         for key, more in (("detected", 2), ("penalised", 1), ("stopped", 1)):
             self.assertEqual(W.svc.loop_guard_counts[key] - counts[key], more, key)
         # the second call's text up to its own loop: the server sent what it had not held back
