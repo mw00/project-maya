@@ -84,8 +84,9 @@ __device__ __forceinline__ void store_elem(void* base, size_t off, float val, fl
     }
 }
 
-// Fast 128x128x64 swizzled WMMA FP16 GEMM (OP_T, OP_N in cuBLAS col-major):
+// Fast 128x128x64 XOR-swizzled WMMA FP16 GEMM (OP_T, OP_N in cuBLAS col-major):
 //   Y[b][t][n] = beta * Y + alpha * sum_{k=0..K-1} W[b][n][k] * X[b][t][k]
+// Uses exactly 32 KB LDS (2 blocks/WGP = 2x occupancy on RDNA3) with 0 bank conflicts.
 // Requires: (K & 63) == 0, (ldW & 7) == 0, (ldX & 7) == 0, 16-byte aligned W and X.
 template<bool Out16>
 __global__ void __launch_bounds__(256)
@@ -96,9 +97,9 @@ glm_rdna_gemm_f16_128_kernel(const uint16_t* __restrict__ W, int ldW, long long 
                              float alpha, float beta) {
 #if defined(MAYA_RDNA_WMMA)
     using namespace maya::kernels;
-    constexpr int BM = 128, BN = 128, BK = 64, LD = 72;
-    __shared__ __align__(16) uint16_t Xs[BM * LD];
-    __shared__ __align__(16) uint16_t Ws[BN * LD];
+    constexpr int BM = 128, BN = 128, BK = 64;
+    __shared__ __align__(16) uint4 Xs[BM * 8];   // 16 KB
+    __shared__ __align__(16) uint4 Ws[BN * 8];   // 16 KB (total 32 KB -> 2 workgroups/WGP)
     const int batch = (int) blockIdx.z;
     const uint16_t* Wb = W + (size_t) batch * (size_t) strideW;
     const uint16_t* Xb = X + (size_t) batch * (size_t) strideX;
@@ -115,10 +116,10 @@ glm_rdna_gemm_f16_128_kernel(const uint16_t* __restrict__ W, int ldW, long long 
     const int rem = idx - gid * gsize;
     const int bx = first_x + (rem % gw), by = rem / gw;
     const int m0 = by * BM, n0 = bx * BN;
-    const int r = tid >> 1, c = (tid & 1) * 32;
+    const int r = tid >> 1, c4 = (tid & 1) * 4, rs = r & 7;
     const bool mok = m0 + r < T, nok = n0 + r < N;
-    const uint4* xsrc = (const uint4*) (Xb + (size_t) (m0 + (mok ? r : 0)) * (size_t) ldX + c);
-    const uint4* wsrc = (const uint4*) (Wb + (size_t) (n0 + (nok ? r : 0)) * (size_t) ldW + c);
+    const uint4* xsrc = (const uint4*) (Xb + (size_t) (m0 + (mok ? r : 0)) * (size_t) ldX) + c4;
+    const uint4* wsrc = (const uint4*) (Wb + (size_t) (n0 + (nok ? r : 0)) * (size_t) ldW) + c4;
 
     uint4 xv[4], wv[4];
 #pragma unroll
@@ -131,13 +132,22 @@ glm_rdna_gemm_f16_128_kernel(const uint16_t* __restrict__ W, int ldW, long long 
     for (int mi = 0; mi < 2; ++mi)
 #pragma unroll
         for (int ni = 0; ni < 4; ++ni) acc[mi][ni] = wmma_f8{};
+    const auto frag_swiz = [](const uint4* row4, int rr, int kk) __attribute__((always_inline)) {
+        wmma_h16 v;
+        const int s = rr & 7;
+        const uint4 a = row4[(2 * kk) ^ s];
+        const uint4 b = row4[(2 * kk + 1) ^ s];
+        __builtin_memcpy(&v, &a, 16);
+        __builtin_memcpy(((char*) &v) + 16, &b, 16);
+        return v;
+    };
     const int nk = K / BK;
     for (int kb = 0; kb < nk; ++kb) {
         lds_sync();
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            *(uint4*) (Xs + r * LD + c + 8 * i) = xv[i];
-            *(uint4*) (Ws + r * LD + c + 8 * i) = wv[i];
+            Xs[r * 8 + ((c4 + i) ^ rs)] = xv[i];
+            Ws[r * 8 + ((c4 + i) ^ rs)] = wv[i];
         }
         lds_sync();
         if (kb + 1 < nk) {
@@ -148,13 +158,16 @@ glm_rdna_gemm_f16_128_kernel(const uint16_t* __restrict__ W, int ldW, long long 
                 wv[i] = nok ? wsrc[o + i] : make_uint4(0u, 0u, 0u, 0u);
             }
         }
+        const int rA0 = 32 * wm + (lane & 15);
+        const int rA1 = 32 * wm + 16 + (lane & 15);
 #pragma unroll
         for (int kk = 0; kk < 4; ++kk) {
-            const wmma_h16 a0 = rm_frag(Xs + (32 * wm + (lane & 15)) * LD + kk * 16);
-            const wmma_h16 a1 = rm_frag(Xs + (32 * wm + 16 + (lane & 15)) * LD + kk * 16);
+            const wmma_h16 a0 = frag_swiz(Xs + rA0 * 8, rA0, kk);
+            const wmma_h16 a1 = frag_swiz(Xs + rA1 * 8, rA1, kk);
 #pragma unroll
             for (int ni = 0; ni < 4; ++ni) {
-                const wmma_h16 b = rm_frag(Ws + (64 * wn + 16 * ni + (lane & 15)) * LD + kk * 16);
+                const int rB = 64 * wn + 16 * ni + (lane & 15);
+                const wmma_h16 b = frag_swiz(Ws + rB * 8, rB, kk);
                 acc[0][ni] = wmma_f16(a0, b, acc[0][ni]);
                 acc[1][ni] = wmma_f16(a1, b, acc[1][ni]);
             }

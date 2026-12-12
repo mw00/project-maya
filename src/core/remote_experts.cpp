@@ -2155,7 +2155,7 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
     // the scratch for a window of W rows (MAYA_GLM_LINK_PF_WIN, default 8192): q8 x, gate/up, q8 h, the rows' out
     if (pf_win_ == 0) {
         const char* wv = std::getenv("MAYA_GLM_LINK_PF_WIN");
-        int W = wv != nullptr ? std::atoi(wv) : 8192;
+        int W = wv != nullptr ? std::atoi(wv) : (pf_local_ ? 24576 : 8192);
         W = (std::max(W, 256) + 255) & ~255;
         const size_t need = al(mmq::q8_bytes(W, E)) + al((size_t) W * 2 * nff * sizeof(float)) +
                             al(mmq::q8_bytes(W, nff)) + al((size_t) W * E * sizeof(float)) +

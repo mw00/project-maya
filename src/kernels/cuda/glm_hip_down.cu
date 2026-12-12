@@ -33,8 +33,9 @@ __device__ __forceinline__ XV load_xv(const block_q8_1* b) {
 }
 
 __device__ __forceinline__ int get_int_b2(const void* x, int i32) {
-    const uint16_t* x16 = (const uint16_t*) x;
-    return (int) ((uint32_t) x16[2 * i32] | ((uint32_t) x16[2 * i32 + 1] << 16));
+    int v;
+    __builtin_memcpy(&v, (const uint8_t*) x + 4 * i32, 4);
+    return v;
 }
 
 __device__ __forceinline__ uint4 direct_signs(unsigned b, bool parity) {
@@ -149,10 +150,17 @@ moe_down_hip_kernel(glmf::MoeDev d, int k, int n_embd, int n_ff, size_t down_off
 
     __shared__ unsigned long long s_ptr[8];
     __shared__ float s_w[8];
-    __shared__ uint32_t s_tab[TD == 18 ? 256 : 1];
+    __shared__ uint32_t s_tab[TD == 18 ? 256 : 2048];
 
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    if constexpr (TD == 18) s_tab[tid] = iq3xxs_grid[tid];
+    if constexpr (TD == 18) {
+        s_tab[tid] = iq3xxs_grid[tid];
+    } else {
+        const uint4* src4 = (const uint4*) iq2s_grid;
+        uint4* dst4 = (uint4*) s_tab;
+        dst4[tid] = src4[tid];
+        dst4[tid + 256] = src4[tid + 256];
+    }
     if (tid < 8) {
         s_ptr[tid] = tid < k ? d.plan_ptr[tid] : 0ull;
         s_w[tid] = tid < k ? d.plan_w[tid] : 0.0f;
@@ -162,7 +170,7 @@ moe_down_hip_kernel(glmf::MoeDev d, int k, int n_embd, int n_ff, size_t down_off
     const int r = rb0 * 8 + warp;
     if (r >= n_embd) return;
     const size_t drb = down_row_bytes<TD>(n_ff);
-    const uint32_t* tab = (TD == 18) ? s_tab : (const uint32_t*) iq2s_grid;
+    const uint32_t* tab = s_tab;
     const int nq = n_ff / 32;
 
     float sum = 0.0f;
@@ -287,10 +295,17 @@ moe_down_dedup_kernel(glmf::MoeDev d, int k, int n_embd, int n_ff, size_t down_o
     __shared__ uint8_t s_tok[32][4];
     __shared__ uint8_t s_slot[32][4];
     __shared__ int s_nu;
-    __shared__ uint32_t s_tab[TD == 18 ? 256 : 1];
+    __shared__ uint32_t s_tab[TD == 18 ? 256 : 2048];
     __shared__ float s_part[8][4][8];
 
-    if constexpr (TD == 18) s_tab[tid] = iq3xxs_grid[tid];
+    if constexpr (TD == 18) {
+        s_tab[tid] = iq3xxs_grid[tid];
+    } else {
+        const uint4* src4 = (const uint4*) iq2s_grid;
+        uint4* dst4 = (uint4*) s_tab;
+        dst4[tid] = src4[tid];
+        dst4[tid + 256] = src4[tid + 256];
+    }
     ((float*) s_part)[tid] = 0.0f;
     if (tid == 0) {
         int nu = 0;
@@ -322,7 +337,7 @@ moe_down_dedup_kernel(glmf::MoeDev d, int k, int n_embd, int n_ff, size_t down_o
     const int r = (int) blockIdx.x * 8 + warp;
     if (r >= n_embd) return;
     const size_t drb = down_row_bytes<TD>(n_ff);
-    const uint32_t* tab = (TD == 18) ? s_tab : (const uint32_t*) iq2s_grid;
+    const uint32_t* tab = s_tab;
     const int nq = n_ff / 32;
     const int nu = s_nu;
 
@@ -374,9 +389,11 @@ __device__ __forceinline__ void gu_iq2xxs_run(const uint8_t* blob, size_t rb, in
 
         const auto do_row = [&](const uint8_t* rptr, float (&a)[CNT]) {
             const block_iq2_xxs* bq2 = (const block_iq2_xxs*) rptr + kbx;
-            const int q2 = get_int_b2(bq2->qs, iqs);
+            uint2 qa;
+            __builtin_memcpy(&qa, (const uint8_t*) bq2->qs + 4 * iqs, 8);
+            const int q2 = (int) qa.x;
             const uint8_t* aux8 = (const uint8_t*) &q2;
-            const uint32_t aux32 = (uint32_t) get_int_b2(bq2->qs, iqs + 1);
+            const uint32_t aux32 = qa.y;
             const int ls = (int) (aux32 >> 27) | 1;
             const float bd = __half2float(bq2->d);
             if constexpr (CNT == 1) {
