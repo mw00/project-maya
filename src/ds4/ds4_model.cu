@@ -24699,7 +24699,10 @@ struct Model::Impl {
         return true;
     }
 #else
+    bool graphs_on = false, graphs_armed = false;
     bool graphs_want(int64_t, int) { return false; }   // (HIP: no graphs this cut, the hooks stay inert)
+    void graphs_arm(bool) {}
+    bool graphs_run(int64_t, int, std::string&) { return false; }
 #endif  // !MAYA_USE_HIP
 
     // threads: each device's thread enqueues its layers (a group's members each their share) at once, the
