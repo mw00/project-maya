@@ -2378,6 +2378,8 @@ the first read of the chat 16.7 -> 17.7 s.
 
 | Setting | Default | |
 | --- | --- | --- |
+| `MAYA_DS4_FUSED_TAILS` | off | `1`: read two already queued warm text continuations in one expert pass when their combined rows fit a chunk. Attention, KV and supported restore points remain per conversation. Applies to GGUF expert flow on one GPU or a contiguous two-GPU layer split. The different batching can change floating-point results and generated tokens. See [two-tail prefill](DS4_FUSED_TAILS.md). |
+| `MAYA_DS4_FUSED_TAILS_TRACE` | off | `1`: log why a queued pair declined fusion. Successful passes log request IDs, prompt rows, streamed expert bytes, and per-conversation restore marks. |
 | `MAYA_DS4_RESTORE_POINTS` | 4 | `N` (1-16): the server asks for the points, and the engine keeps up to N a conversation besides its three - the least recently used gives way, the shared start last - in RAM, in every conversation it holds and in every kept conversation's slot; `0`: no GEN line carries them, the engine as before |
 | `MAYA_DS4_RESTORE_TAIL` | 512 | how many tokens before the prompt's end the tail point sits; `0`: no tail point |
 | `MAYA_DS4_RESTORE_TAIL_AUTO` | 1 | the engine leaves the tail point out where it measured its cost higher than reading its tokens again (above); `0`: kept on every read, as before |
