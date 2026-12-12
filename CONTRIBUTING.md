@@ -61,15 +61,14 @@ Every merged change ships in a release (`CHANGELOG.md`), with credit.
 ## Qwen4 engine contributions
 
 The Qwen4 engine (`maya-qwen4moe`) is not MIT: it is under the Project Maya Attribution License 1.0, whose text is in
-`src/qwen4moe/LICENSE` (see [LICENSES.md](LICENSES.md)). A pull request that changes a file in the engine's paths —
-`src/qwen4moe/`, `tests/qwen4moe/`, `tools/qwen4/`, `docs/qwen4moe/`, `tools/qwen4moe_*.py`,
-`tools/test_qwen4moe_*.py`, `cmake/qwen4moe.cmake` — is accepted only if its description ticks the box that says the
-contributor agrees that:
+`src/qwen4moe/LICENSE` (see [LICENSES.md](LICENSES.md)). By opening or updating a pull request that changes a file in
+the engine's paths — `src/qwen4moe/`, `tests/qwen4moe/`, `tools/qwen4/`, `docs/qwen4moe/`, `tools/qwen4moe_*.py`,
+`tools/test_qwen4moe_*.py`, `cmake/qwen4moe.cmake` — the contributor agrees that:
 
 - (a) the contribution is licensed under the Project Maya Attribution License 1.0;
 - (b) they grant Peasant Smith a perpetual, worldwide, non-exclusive, royalty-free, irrevocable licence to use,
   modify, sublicense and relicense the contribution under any terms; and
 - (c) they have the right to make the contribution.
 
-The box is the last section of the pull request template. Tick it only when the pull request changes one of those
-paths.
+This applies automatically, with no extra step. It covers only files in those paths; contributions to the rest of
+Project Maya stay under the MIT License.

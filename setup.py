@@ -984,6 +984,37 @@ def amd_gpus(hipinfo=None):
     return found
 
 
+def amd_drm_cards(drm=None) -> list:
+    """AMD GPUs visible under /sys/class/drm (vendor 0x1002), even when KFD (/sys/class/kfd) exposes no GPU node
+    (e.g. the legacy radeon driver, a kernel without CONFIG_HSA_AMD, or a container without /sys/class/kfd)."""
+    if WIN and drm is None:
+        return []
+    base = Path(drm or "/sys/class/drm")
+    found = []
+    if not base.is_dir():
+        return found
+    for card in sorted(p for p in base.iterdir() if re.fullmatch(r"card\d+", p.name)):
+        dev = card / "device"
+        try:
+            if int((dev / "vendor").read_text().strip(), 16) != 0x1002:
+                continue
+            did = f"{int((dev / 'device').read_text().strip(), 16):04x}"
+        except (OSError, ValueError):
+            continue
+        try:
+            name = (dev / "product_name").read_text().strip()
+        except OSError:
+            name = ""
+        try:
+            drv = (dev / "driver").resolve().name
+        except OSError:
+            drv = ""
+        arch = AMD_DEVICE_ARCHS.get(did, "")
+        found.append({"card": card.name, "device": did, "arch": arch, "driver": drv,
+                      "name": name or AMD_NAMES.get(arch) or (f"AMD Radeon ({arch})" if arch else f"AMD GPU (1002:{did})")})
+    return found
+
+
 # ------------------------------------------------------------------------------------------------ the engine
 def driver_major(gpu):
     try:

@@ -17,10 +17,10 @@
 #include <cstdint>
 
 constexpr int q4k_attn_fast_nt    = 256;
-#if defined(Q4_GPU_CUDA)
+#if defined(Q4_GPU_CUDA) || (defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU))
 constexpr int q4k_attn_fast_chunk = 16;
 #else
-constexpr int q4k_attn_fast_chunk = 32;  // the split the HIP and SYCL verify windows reproduce
+constexpr int q4k_attn_fast_chunk = 32;  // the split the SYCL verify windows reproduce
 #endif
 
 Q4A_HD int32_t q4k_attn_fast_ns(int32_t n_kept, int32_t slots_max = q4a_attn_slots) {
@@ -139,15 +139,16 @@ Q4_DEV void q4k_attn_fast(const q4_item & it, unsigned char * lds, const q4a_att
             const int b_id = lane >> 2;
             const int sub8 = (lane & 3) * 8;
             const int eoff = b_id * 32 + sub8;
+            constexpr int n_r4 = (q4k_attn_fast_chunk + 7) / 8;
             Q4_UNROLL
-            for (int r4 = 0; r4 < 4; ++r4) {
+            for (int r4 = 0; r4 < n_r4; ++r4) {
                 const int jj = r4 * 8 + w32;
                 if (jj < nc) {
                     const int cell = cl[jj];
                     if (cell >= 0) {
                         const uint8_t * krow = q4a_k_row(a.kv, st.slot, cell, g);
                         const uint8_t * bp   = krow + (size_t) b_id * 34u;
-                        const float     d    = q4_f16_to_f32((uint16_t) q4d_le16(bp));
+                        const float     d    = q4_f16_to_f32(*reinterpret_cast<const uint16_t *>(bp));
                         const uint32_t  qw0  = q4q_ld32h(bp + 2 + sub8);
                         const uint32_t  qw1  = q4q_ld32h(bp + 6 + sub8);
                         const float     k0   = (float) (int) (int8_t) (qw0 & 0xffu);
@@ -244,7 +245,11 @@ Q4_DEV void q4k_attn_fast(const q4_item & it, unsigned char * lds, const q4a_att
             const int h = g16;
             float     m = ninf;
             if (h < grp) {
-                m = q4_max(xs[h * 32 + l16], xs[h * 32 + l16 + 16]);
+                if constexpr (q4k_attn_fast_chunk <= 16) {
+                    m = xs[h * 32 + l16];
+                } else {
+                    m = q4_max(xs[h * 32 + l16], xs[h * 32 + l16 + 16]);
+                }
             }
             m = q4_max16(it, m);
             if (h < grp && l16 == 0) {
@@ -256,7 +261,7 @@ Q4_DEV void q4k_attn_fast(const q4_item & it, unsigned char * lds, const q4a_att
             continue;
         }
         if (tid < grp * 32) {
-#if defined(Q4_GPU_CUDA)
+#if defined(Q4_GPU_CUDA) || (defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU))
             xs[tid] = cl[tid & 31] >= 0 ? __expf(xs[tid] - mc[tid >> 5]) : 0.0f;
 #else
             xs[tid] = cl[tid & 31] >= 0 ? q4x_expf(xs[tid] - mc[tid >> 5]) : 0.0f;
@@ -272,7 +277,7 @@ Q4_DEV void q4k_attn_fast(const q4_item & it, unsigned char * lds, const q4a_att
                     ls[h] = lc;
                 } else {
                     const float m2  = q4_max(ms[h], mc[h]);
-#if defined(Q4_GPU_CUDA)
+#if defined(Q4_GPU_CUDA) || (defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU))
                     const float fa_ = __expf(ms[h] - m2);
                     const float fb_ = __expf(mc[h] - m2);
 #else
@@ -298,7 +303,7 @@ Q4_DEV void q4k_attn_fast(const q4_item & it, unsigned char * lds, const q4a_att
                     float vv;
                     if constexpr (hip_q8_g8) {
                         const uint8_t * bp = q4a_v_row(a.kv, st.slot, cell, g) + (size_t) (tid >> 5) * 34u;
-                        vv = q4_f16_to_f32((uint16_t) q4d_le16(bp)) * (float) (int) (int8_t) bp[2 + (tid & 31)];
+                        vv = q4_f16_to_f32(*reinterpret_cast<const uint16_t *>(bp)) * (float) (int) (int8_t) bp[2 + (tid & 31)];
                     } else if constexpr (KT_C != 0xffffffffu) {
                         vv = q4k_kv_val<KT_C>(vr[jj], tid);
                     } else {
@@ -384,7 +389,7 @@ Q4_DEV void q4k_attn_fast_merge(const q4_item & it, unsigned char * lds, const q
         m = q4_max(m, base[(int64_t) s * (256 + 2) + 256]);
     }
     if (tid < ns) {
-#if defined(Q4_GPU_CUDA)
+#if defined(Q4_GPU_CUDA) || (defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU))
         wv[tid] = __expf(base[(int64_t) tid * (256 + 2) + 256] - m);
 #else
         wv[tid] = q4x_expf(base[(int64_t) tid * (256 + 2) + 256] - m);
@@ -404,7 +409,7 @@ Q4_DEV void q4k_attn_fast_merge(const q4_item & it, unsigned char * lds, const q
     if (a.pregate) {
         a.pregate[row + tid] = att;
     }
-#if defined(Q4_GPU_CUDA)
+#if defined(Q4_GPU_CUDA) || (defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU))
     a.out[row + tid] = att * (1.0f / (1.0f + __expf(-a.gate[row + tid])));
 #else
     a.out[row + tid] = att * q4x_sigmoid(a.gate[row + tid]);
@@ -518,7 +523,7 @@ inline bool q4g_router_fast_supported(const q4a_router & a) {
     return a.T >= 1 && a.T <= 8 && a.ne == 256 && a.k0 >= 1 && a.k0 <= 16 && a.n_groups <= 1;
 }
 
-#if defined(Q4_GPU_CUDA)
+#if defined(Q4_GPU_CUDA) || (defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU))
 inline bool q4g_attn_prep_fast_supported(const q4a_attn_prep & a) {
     return a.seq.T_cap >= 1 && a.seq.T_cap <= 8 && a.kv.hd == 256 && a.kv.kv_type == q4a_kv_q8_0 &&
            (a.idim == 0 || a.idim == 128) && (a.n_rot == 0 || a.n_rot == 64 || a.n_rot == 128 || a.n_rot == 256);
@@ -535,6 +540,223 @@ inline bool q4g_qsa_pool_fast_supported(const q4a_qsa_pool & a) {
 void q4g_qsa_pool_fast(q4g_stream_t s, const q4a_qsa_pool & a, int pools_cap);
 #endif
 
+// Single-WG multi-token logit-select router (MAYA_Q4_GPU_KERNELS2): 8 tokens per 256-thread WG (one 32-lane
+// sub-group per token, portable wave32 and wave64), zero LDS, zero barriers, vectorized 16-byte loads of 8
+// logits/lane, top-k selected directly on logits, expf evaluated only on the k0 picks.
+template <int NT>
+Q4_DEV void q4k_router_v2(const q4_item & it, const q4a_router & a) {
+    static_assert(NT == 32 || NT == 256, "q4k_router_v2: NT is 32 or 256");
+    const int  tid    = it.tid();
+    const int  g32    = tid >> 5;
+    const int  lane32 = tid & 31;
+    const int  t      = it.bx() * (NT / 32) + g32;
+    const bool live   = t < a.T;
+    const int  k_il   = a.k_il > 0 ? a.k_il : a.k0;
+    const int  ld     = a.ld > 0 ? a.ld : a.ne;
+
+    float lv[8];
+    if (live) {
+        const float * row = a.logits + (int64_t) t * ld;
+        const bool    a16 = ((uintptr_t) row & 15u) == 0u;
+        if (a16) {
+            const q4f_w4 u0 = q4f_ld16(row + 4 * lane32);
+            const q4f_w4 u1 = q4f_ld16(row + 128 + 4 * lane32);
+            lv[0] = q4_as_f32(u0.v[0]); lv[1] = q4_as_f32(u0.v[1]);
+            lv[2] = q4_as_f32(u0.v[2]); lv[3] = q4_as_f32(u0.v[3]);
+            lv[4] = q4_as_f32(u1.v[0]); lv[5] = q4_as_f32(u1.v[1]);
+            lv[6] = q4_as_f32(u1.v[2]); lv[7] = q4_as_f32(u1.v[3]);
+        } else {
+            const float * p0 = row + 4 * lane32;
+            const float * p1 = row + 128 + 4 * lane32;
+            lv[0] = p0[0]; lv[1] = p0[1]; lv[2] = p0[2]; lv[3] = p0[3];
+            lv[4] = p1[0]; lv[5] = p1[1]; lv[6] = p1[2]; lv[7] = p1[3];
+        }
+    } else {
+        Q4_UNROLL
+        for (int k = 0; k < 8; ++k) {
+            lv[k] = q4_neg_inf();
+        }
+    }
+
+    int32_t my_sel   = 0;
+    float   my_logit = q4_neg_inf();
+    float   max_l    = q4_neg_inf();
+    for (int j = 0; j < a.k0; ++j) {
+        q4m_pick best;
+        best.v = lv[0];
+        best.i = 4 * lane32;
+        Q4_UNROLL
+        for (int k = 1; k < 4; ++k) {
+            q4m_pick o;
+            o.v  = lv[k];
+            o.i  = 4 * lane32 + k;
+            best = q4m_pick_better(best, o);
+        }
+        Q4_UNROLL
+        for (int k = 0; k < 4; ++k) {
+            q4m_pick o;
+            o.v  = lv[4 + k];
+            o.i  = 128 + 4 * lane32 + k;
+            best = q4m_pick_better(best, o);
+        }
+        Q4_UNROLL
+        for (int off = 16; off >= 1; off >>= 1) {
+            q4m_pick o;
+            o.v  = q4_shfl_xor(it, best.v, off);
+            o.i  = q4_shfl_xor(it, best.i, off);
+            best = q4m_pick_better(best, o);
+        }
+        if (j == 0) {
+            max_l = best.v;
+        }
+        const int bi  = best.i;
+        const int hit = (bi < 128) ? (((bi >> 2) == lane32) ? (bi & 3) : -1)
+                                   : ((((bi - 128) >> 2) == lane32) ? (4 + (bi & 3)) : -1);
+        Q4_UNROLL
+        for (int k = 0; k < 8; ++k) {
+            if (k == hit) {
+                lv[k] = q4_neg_inf();
+            }
+        }
+        if (lane32 == j) {
+            my_sel   = bi;
+            my_logit = best.v;
+        }
+    }
+
+    const float my_w   = (live && lane32 < a.k0) ? q4x_expf(my_logit - max_l) : 0.0f;
+    const float wsum   = q4_sum16(it, lane32 < 16 ? my_w : 0.0f);
+    const float wclamp = q4_max(wsum, q4m_weight_sum_floor);
+
+    if (live && lane32 < a.k0) {
+        a.wts[(int64_t) t * a.k0 + lane32] = my_w / wclamp;
+        a.sel[(int64_t) t * a.k0 + lane32] = my_sel;
+    }
+    if (live && a.counts != nullptr && lane32 < k_il && lane32 < a.k0) {
+        q4_atomic_add(&a.counts[my_sel], 1);
+    }
+    if (live && lane32 == 0) {
+        a.sg[t] = q4x_sigmoid(a.sg_logit[t]);
+    }
+}
+
+// Fast 1-token-per-CTA 256-thread bitonic top-8 logit-select router for small T (T <= 8, ne == 256, k0 <= 8):
+// 8 warps sort 32 logits each in parallel -> 64 candidates in 512 B SMEM -> 2-warp bitonic merge -> 1-warp merge.
+// Mathematically bit-identical to q4k_router_v2 under the q4m_pick_better total order.
+Q4_DEV void q4k_router_v2_top8(const q4_item & it, unsigned char * lds, const q4a_router & a) {
+    const int t = it.bx();
+    if (t >= a.T) {
+        return;
+    }
+    const int       tid  = it.tid();
+    const int       wid  = tid >> 5;
+    const int       lane = tid & 31;
+    const int       k_il = a.k_il > 0 ? a.k_il : a.k0;
+    const int       ld   = a.ld > 0 ? a.ld : a.ne;
+    float * const   sm_v = q4_lds_take<float>(lds, 64);
+    int32_t * const sm_i = q4_lds_take<int32_t>(lds, 64);
+
+    q4m_pick p;
+    p.v = a.logits[(int64_t) t * ld + tid];
+    p.i = tid;
+
+    auto bstep = [&](int stride, bool want_desc) {
+        q4m_pick o;
+        o.v = q4_shfl_xor(it, p.v, stride);
+        o.i = q4_shfl_xor(it, p.i, stride);
+        // Branchless strict total order identical to q4m_pick_better(p, o).
+        const bool o_better = (o.v > p.v) | ((!(o.v < p.v)) & (o.i < p.i));
+        const bool take_hi  = (((lane & stride) == 0) == want_desc);
+        const bool do_swap  = (o_better == take_hi);
+        p.v                 = do_swap ? o.v : p.v;
+        p.i                 = do_swap ? o.i : p.i;
+    };
+
+    // Stage 1: 8 warps bitonic-sort 32 elements each in descending q4m_pick_better order (15 steps)
+    bstep(1, (lane & 2) == 0);
+    bstep(2, (lane & 4) == 0);
+    bstep(1, (lane & 4) == 0);
+    bstep(4, (lane & 8) == 0);
+    bstep(2, (lane & 8) == 0);
+    bstep(1, (lane & 8) == 0);
+    bstep(8, (lane & 16) == 0);
+    bstep(4, (lane & 16) == 0);
+    bstep(2, (lane & 16) == 0);
+    bstep(1, (lane & 16) == 0);
+    bstep(16, true);
+    bstep(8, true);
+    bstep(4, true);
+    bstep(2, true);
+    bstep(1, true);
+
+    if (lane < 8) {
+        const int dst = wid * 8 + ((wid & 1) ? (7 - lane) : lane);
+        sm_v[dst]     = p.v;
+        sm_i[dst]     = p.i;
+    }
+    q4_sync(it);
+
+    // Stage 2: 2 warps merge 32 candidates each (pairs of [desc 8, asc 8] are already 16-bitonic -> 9 steps)
+    if (wid < 2) {
+        const int src = wid * 32 + lane;
+        p.v           = sm_v[src];
+        p.i           = sm_i[src];
+        const bool d16 = (lane & 16) == 0;
+        bstep(8, d16);
+        bstep(4, d16);
+        bstep(2, d16);
+        bstep(1, d16);
+        bstep(16, true);
+        bstep(8, true);
+        bstep(4, true);
+        bstep(2, true);
+        bstep(1, true);
+        if (lane < 8) {
+            const int dst = (wid == 0) ? lane : (32 + (7 - lane));
+            sm_v[dst]     = p.v;
+            sm_i[dst]     = p.i;
+        }
+    }
+    q4_sync(it);
+
+    // Stage 3: warp 0 merges 16 candidates ([desc 8, asc 8] -> 4 steps) and writes weights
+    if (wid == 0) {
+        if (lane < 16) {
+            const int src = (lane < 8) ? lane : (32 + (lane - 8));
+            p.v           = sm_v[src];
+            p.i           = sm_i[src];
+        } else {
+            p.v = q4_neg_inf();
+            p.i = 256 + lane;
+        }
+        bstep(8, true);
+        bstep(4, true);
+        bstep(2, true);
+        bstep(1, true);
+
+        const float max_l  = q4_shfl(it, p.v, 0);
+        const float my_w   = (lane < a.k0) ? q4x_expf(p.v - max_l) : 0.0f;
+        const float wsum   = q4_sum16(it, lane < 16 ? my_w : 0.0f);
+        const float wclamp = q4_max(wsum, q4m_weight_sum_floor);
+
+        if (lane < a.k0) {
+            a.wts[(int64_t) t * a.k0 + lane] = my_w / wclamp;
+            a.sel[(int64_t) t * a.k0 + lane] = p.i;
+        }
+        if (a.counts != nullptr && lane < k_il && lane < a.k0) {
+            q4_atomic_add(&a.counts[p.i], 1);
+        }
+        if (lane == 0) {
+            a.sg[t] = q4x_sigmoid(a.sg_logit[t]);
+        }
+    }
+}
+
+inline bool q4g_router_v2_supported(const q4a_router & a) {
+    return a.T >= 1 && a.ne == 256 && a.k0 >= 1 && a.k0 <= 16 && a.n_groups <= 1;
+}
+
 void q4g_attn_fast(q4g_stream_t s, const q4a_attn & a);
 void q4g_router_fast(q4g_stream_t s, const q4a_router & a);
+void q4g_router_v2(q4g_stream_t s, const q4a_router & a);
 void q4g_attn_fast_check();

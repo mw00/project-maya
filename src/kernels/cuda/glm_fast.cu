@@ -7,6 +7,7 @@
 // glm_pack_test pins on the real model.
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/kernels/glm_batch.hpp"   // mla_decode_v70 (Volta)
+#include "maya/kernels/glm_v100.hpp"
 #include "maya/kernels/exl3.hpp"
 #if defined(MAYA_USE_HIP)
 #include "maya/kernels/glm_expert_bench.hpp"
@@ -2557,7 +2558,8 @@ __global__ void __launch_bounds__(HC_THREADS) hc_kernel(const MAYA_GRID_CONSTANT
     if (tid == 0) a.part[(size_t) b * 25 + 24] = ss;
     __threadfence();
     __syncthreads();
-    if (tid == 0) s_last = atomicAdd(a.counter, 1u) == gridDim.x - 1;
+    if (tid == 0)
+        s_last = (atomicAdd((unsigned long long*) a.counter, 1ull) + 1ull) % (unsigned long long) gridDim.x == 0ull;
     __syncthreads();
     if (!s_last) return;
 
@@ -2565,7 +2567,6 @@ __global__ void __launch_bounds__(HC_THREADS) hc_kernel(const MAYA_GRID_CONSTANT
     __shared__ float smix[HC_MIX + 1];
     __shared__ float s_pre[4];
     __shared__ float s_mixed[4096];
-    if (tid == 0) *a.counter = 0;
     if (tid < 25) {
         float acc = 0.0f;
         for (int bb = 0; bb < (int) gridDim.x; ++bb) acc += __ldcg(&a.part[(size_t) bb * 25 + tid]);
@@ -6689,8 +6690,10 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
                 mvc_launch<12>(b, acc, nc, s);
             else if (T == 13)
                 mvc_launch<13>(b, acc, nc, s);
-            else if (T == 14)
-                mvc_launch<14>(b, acc, nc, s);
+            else if (T == 14) {
+                if (!maya::kernels::glm_v100::mvc_q6_k(b.j, b.n, nc, g_skip, s))
+                    mvc_launch<14>(b, acc, nc, s);
+            }
 #if !defined(MAYA_USE_HIP)
             else if (use_bf16_w1) {
                 const int nw = (nc + 1) / 2;
@@ -6773,6 +6776,7 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
                 }
             if (m == 0) continue;
             b.n = m;
+            if (T == 14 && maya::kernels::glm_v100::mv_q6_k(b.j, b.n, g_skip, s)) continue;
 #if !defined(MAYA_USE_HIP)
             if (pr > 0) {
                 if (pr == 2) mv_q6_p100_kernel<2><<<acc, 256, xs_bytes, s>>>(b);
@@ -6955,22 +6959,31 @@ void quantize_q8_1(const float* x, void* xq, int n, cudaStream_t s) {
 // parameter block, so its registers can differ), since hc_rows' rows must all be resident for their grid barriers;
 // kept per device (a split's GPUs can differ)
 constexpr int kHcDevs = 64;
-static int hc_mode(const HcArgs& a, int* cap_rows = nullptr) {
-    static int mode = -1;
-    static std::atomic<int> caps[kHcDevs];   // per device: its cap + 1 (0: not asked yet)
+static std::atomic<int> g_hc_modes[kHcDevs];   // per device: 0 = unprobed, 1..3 = hc mode
+static std::atomic<int> g_hc_caps[kHcDevs];    // per device: its cap + 1 (0: not asked yet)
+
+static int hc_cur_dev() {
     int dev = 0;
-    if (mode < 0 || cap_rows != nullptr) cudaGetDevice(&dev);
-    if (mode < 0) {
-        int sms = 0, per = 0, per3 = 0;
+    cudaGetDevice(&dev);
+    return dev;
+}
+
+static int hc_mode(const HcArgs& a, int* cap_rows = nullptr) {
+    const int dev = hc_cur_dev();
+    int mode = (dev >= 0 && dev < kHcDevs) ? g_hc_modes[dev].load(std::memory_order_relaxed) : 1;
+    if (mode == 0) {
+        int sms = 0, coop = 0, per = 0, per3 = 0;
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, dev);
         cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, hc2_kernel, HC_THREADS, 0);
         cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per3, hc3_kernel, HC_THREADS, 0);
-        mode = (getenv("MAYA_GLM_HC1") == nullptr && per * sms >= a.n_embd / HC2_EB) ? 2 : 1;
+        mode = (coop != 0 && getenv("MAYA_GLM_HC1") == nullptr && per * sms >= a.n_embd / HC2_EB) ? 2 : 1;
         if (mode == 2 && getenv("MAYA_GLM_HC2") == nullptr && a.n_embd == 4096 && per3 * sms >= a.n_embd / HC2_EB)
             mode = 3;
+        g_hc_modes[dev].store(mode, std::memory_order_relaxed);
     }
     if (cap_rows != nullptr) {
-        int c1 = dev >= 0 && dev < kHcDevs ? caps[dev].load(std::memory_order_relaxed) : 1;   // (past 64: one a row)
+        int c1 = dev >= 0 && dev < kHcDevs ? g_hc_caps[dev].load(std::memory_order_relaxed) : 1;   // (past 64: one a row)
         if (c1 == 0) {
             int sms = 0, per3r = 0;
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
@@ -6979,11 +6992,46 @@ static int hc_mode(const HcArgs& a, int* cap_rows = nullptr) {
                 per3r = 0;   // (unknown: one launch a row)
             }
             c1 = per3r * sms + 1;
-            caps[dev].store(c1, std::memory_order_relaxed);
+            g_hc_caps[dev].store(c1, std::memory_order_relaxed);
         }
         *cap_rows = c1 - 1;
     }
     return mode;
+}
+
+#if defined(MAYA_USE_HIP)
+static bool hc_stream_capturing(cudaStream_t s) {
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    return cudaStreamIsCapturing(s, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone;
+}
+#endif
+
+// freeze-1447: a grid-wide spin barrier is only sound when the whole grid is coresident - a normal launch
+// guarantees nothing about block scheduling order or SM availability (the residency check above runs once at
+// boot and cannot see kernels co-resident at launch time; measured: 29 of 32 hc3 blocks resident, 11 SMs,
+// the barrier spun forever). cudaLaunchCooperativeKernel brings up the grid only when every block is
+// coresident, so the spin barrier can never wait on a block that was never scheduled; if the grid cannot be
+// coresident the launch is refused and we fall back to hc_kernel below, the barrier-free reference path.
+static bool coop_barrier_launch(void const* fn, dim3 grid, void** args, cudaStream_t s, char const* who,
+                                bool is_rows = false) {
+#if defined(MAYA_USE_HIP)
+    // HIP graph capture does not reliably support hipLaunchCooperativeKernel and a failed call invalidates capture.
+    if (hc_stream_capturing(s)) return false;
+#endif
+    cudaError_t const err = cudaLaunchCooperativeKernel(fn, grid, dim3(HC_THREADS), args, 0, s);
+    if (err == cudaSuccess) return true;
+    cudaGetLastError();
+    const int dev = hc_cur_dev();
+    if (dev >= 0 && dev < kHcDevs) {
+        if (is_rows) g_hc_caps[dev].store(1, std::memory_order_relaxed);
+        else g_hc_modes[dev].store(1, std::memory_order_relaxed);
+    }
+    static std::atomic<int> said{0};
+    if (!said.exchange(1))
+        std::fprintf(stderr, "glm hc: %s cooperative launch refused (%s) - the spin barrier cannot run on a"
+                             " partly resident grid; taking the barrier-free path (said once)\n",
+                     who, cudaGetErrorString(err));
+    return false;
 }
 
 void hc_rows(const HcArgs* a, int n, cudaStream_t s) {
@@ -6998,24 +7046,24 @@ void hc_rows(const HcArgs* a, int n, cudaStream_t s) {
     if (one) {
         HcBatch b;
         for (int i = 0; i < n; ++i) b.a[i] = a[i];
-        hc3_rows_kernel<<<dim3(a[0].n_embd / HC2_EB, n), HC_THREADS, 0, s>>>(b);
-        launch_check("hc3_rows");
-        return;
+        void* args[] = { &b };
+        if (coop_barrier_launch((void const*) hc3_rows_kernel, dim3(a[0].n_embd / HC2_EB, n), args, s, "hc3_rows", true))
+            return;   // freeze-1447: refused => fall through to one barrier-free launch a row
     }
     for (int i = 0; i < n; ++i) hc(a[i], s);
 }
 
 void hc(const HcArgs& a, cudaStream_t s) {
     const int mode = hc_mode(a);
-    if (mode == 3) {
-        hc3_kernel<<<a.n_embd / HC2_EB, HC_THREADS, 0, s>>>(a);
-        launch_check("hc3");
-        return;
+    if (mode == 3 && a.n_embd == 4096) {
+        HcArgs aa = a;
+        void* args[] = { &aa };
+        if (coop_barrier_launch((void const*) hc3_kernel, dim3(a.n_embd / HC2_EB), args, s, "hc3")) return;
     }
-    if (mode == 2 && a.n_embd % HC2_EB == 0) {
-        hc2_kernel<<<a.n_embd / HC2_EB, HC_THREADS, 0, s>>>(a);
-        launch_check("hc2");
-        return;
+    if (mode == 2 && a.n_embd % HC2_EB == 0) {   // freeze-1447: hc2's barriers need the same guarantee
+        HcArgs aa = a;
+        void* args[] = { &aa };
+        if (coop_barrier_launch((void const*) hc2_kernel, dim3(a.n_embd / HC2_EB), args, s, "hc2")) return;
     }
     if (a.n_embd > 4096) {   // hc_kernel's s_mixed[4096] (mHC only: glm-dsa has no hyper-connections)
         shape_refused("hc", a.n_embd);
@@ -7047,6 +7095,10 @@ void embed_streams(const float* emb, float* R, int n_embd, cudaStream_t s) {
 }
 
 void kda_prep(const KdaPrepArgs& a, cudaStream_t s) {
+    if (maya::kernels::glm_v100::kda_prep(a, s)) {
+        launch_check("kda_prep v100");
+        return;
+    }
     kda_prep_kernel<<<dim3(a.n_head, 11), 128, 0, s>>>(a);   // 3 conv roles + 2 x 4 gate quarters
     launch_check("kda_prep");
 }

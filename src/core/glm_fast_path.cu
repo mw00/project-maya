@@ -70,7 +70,7 @@
 #include <mutex>
 #include <thread>
 #include <vector>
-#include <bit>
+// (popcount via glmfast::popcount32 for C++17 nvcc compatibility)
 #ifndef _WIN32
 #include <unistd.h>
 #else
@@ -6051,7 +6051,7 @@ void Glm5Model::set_read_chunks(int n) {
 
 Glm5Model::FastStats Glm5Model::fast_stats() const {
     FastStats s;
-    for (const Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
+    for (const Glm5Model* m : all_parts()) {
         const FastState* F = m->fast_;
         if (F == nullptr) continue;
         s.hits += F->hits.load();
@@ -6087,7 +6087,7 @@ std::vector<Glm5Model::VramReport> Glm5Model::vram_report() const {
     std::vector<VramReport> out;
     int cur = 0;
     cudaGetDevice(&cur);
-    for (const Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
+    for (const Glm5Model* m : all_parts()) {
         const FastState* F = m->fast_;
         VramReport r;
         r.dev = m->dev_;
@@ -6563,7 +6563,7 @@ void Glm5Model::fast_service() {
             const unsigned int miss = rq->miss_mask, fetch = rq->fetch_mask, promo = rq->promo_mask;
             const unsigned int cpu = rq->cpu_mask;   // the CPU lane's experts: not in VRAM, computed below
             const unsigned int skip = rq->skip_mask;   // DISK SKIP: left out of this token (neither hit nor read)
-            if (skip != 0u) F->disk_skips.fetch_add((uint64_t) std::popcount(skip), std::memory_order_relaxed);
+            if (skip != 0u) F->disk_skips.fetch_add((uint64_t) glmfast::popcount32(skip), std::memory_order_relaxed);
             // a provisional route (gf::ProvLog: a pipelined window's token past its first) - pad_ = (serial << 4) | t:
             // its bookkeeping waits for the window's keep.  A route that is not of the pending window applies it first
             const unsigned int ptag = (unsigned int) rq->pad_;
@@ -6628,14 +6628,14 @@ void Glm5Model::fast_service() {
                     }
                     F->pred_n.fetch_add(1, std::memory_order_relaxed);
                     F->pred_overlap.fetch_add(ov, std::memory_order_relaxed);
-                    F->pred_miss.fetch_add((uint64_t) std::popcount((unsigned) (fetch | miss)), std::memory_order_relaxed);
+                    F->pred_miss.fetch_add((uint64_t) glmfast::popcount32((unsigned) (fetch | miss)), std::memory_order_relaxed);
                     F->pred_miss_hit.fetch_add(mh, std::memory_order_relaxed);
                 }
                 if (il + 1 < (int) F->pred_of.size())
                     for (int i = 0; i < K; ++i) F->pred_of[(size_t) il + 1][(size_t) i] = rq->pred[i];
             }
-            F->ram_hits.fetch_add((uint64_t) std::popcount((unsigned) (fetch)), std::memory_order_relaxed);
-            F->misses.fetch_add((uint64_t) std::popcount((unsigned) (fetch | miss | cpu)), std::memory_order_relaxed);
+            F->ram_hits.fetch_add((uint64_t) glmfast::popcount32((unsigned) (fetch)), std::memory_order_relaxed);
+            F->misses.fetch_add((uint64_t) glmfast::popcount32((unsigned) (fetch | miss | cpu)), std::memory_order_relaxed);
             // (a provisional route reads nothing ahead: what the lookahead reads stays in the RAM tier)
             if (F->n_ahead > 0 && pt == 0) fast_ahead_route(il, ids, miss, rq->ahead);
             if (miss != 0) {
@@ -8229,7 +8229,7 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
     float* Ro = state_ + (int64_t) g.hc * g.n_embd;
     // the decode layers as CUDA graphs (kda_graph_wanted): a graphs=0 request, the spec gate, profiling, dumps,
     // prefetch, lookahead and the DFlash capture launch directly; so does an engine whose capture once failed
-    bool graphs = kda_graph_wanted() && !tp_on() && !F->kda_graph_broken && (F->win.pipe_t < 8) && !F->spec_gate &&
+    bool graphs = kda_graph_wanted() && (!tp_on() || tp_p2p_on()) && !F->kda_graph_broken && (F->win.pipe_t < 8) && !F->spec_gate &&
                   !F->prof_on && !dumps && F->max_pf == 0 && F->n_ahead == 0 &&
                   getenv("GLM_DUMP_H") == nullptr && glmknob::get(glmknob::GraphsOff, 0) == 0;
     // the route kernel's per-request arguments, in the graphs' key (fast_moe_route reads the same values)
@@ -8356,7 +8356,10 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
         } else {
             if (!fast_dsa(il, p, err)) return false;
         }
-        if (tp_on()) tp_all_reduce(F->mixer, s);   // tensor parallel: the members' mixer parts, summed (glm_tp.cu)
+        if (tp_on()) {
+            tp_all_reduce(F->mixer, s);   // tensor parallel: the members' mixer parts, summed (glm_tp.cu)
+            if (F->prof_on) F->mark("tp_ar");
+        }
 
         if (deferred) {   // the previous layer's CPU experts, into the streams before they are read again
             gf::moe_cpu_wait_streams(F->md, g.n_embd, F->defer_post, Rc, g.hc, s);
@@ -8404,7 +8407,10 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
                     deferred = true;
                 }
             }
-            if (tp_on()) tp_all_reduce(F->ffn, s);   // tensor parallel: the members' FFN parts, summed (glm_tp.cu)
+            if (tp_on()) {
+                tp_all_reduce(F->ffn, s);   // tensor parallel: the members' FFN parts, summed (glm_tp.cu)
+                if (F->prof_on) F->mark("tp_ar");
+            }
             if (dumps) fast_dump(s, "ffn_out-" + std::to_string(il), F->ffn, g.n_embd);
             return true;
         };
@@ -10136,7 +10142,7 @@ void Glm5Model::snap_pool_copy(bool restore) {
 
 bool Glm5Model::snapshot_save() {
     ckpt_join();   // (ckpt_save_snapshot may still be copying the snapshot this overwrites)
-    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
+    for (Glm5Model* m : all_parts()) {
         if (m->fast_ == nullptr) return false;
         const Glm5Geometry& g = m->g_;
         const size_t run = (size_t) m->lay_.kda_run();   // glm-dsa B4.1
@@ -10166,9 +10172,9 @@ bool Glm5Model::snapshot_save() {
 }
 
 bool Glm5Model::snapshot_restore() {
-    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get())
+    for (Glm5Model* m : all_parts())
         if (m->fast_ == nullptr || m->snap_pos_ < 0) return false;
-    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
+    for (Glm5Model* m : all_parts()) {
         const Glm5Geometry& g = m->g_;
         const size_t run = (size_t) m->lay_.kda_run();   // glm-dsa B4.1
         cudaSetDevice(m->dev_);
@@ -10217,7 +10223,7 @@ bool Glm5Model::ckpt_save_snapshot(int slot, std::string& err) {
         return false;
     }
     std::vector<Glm5Model*> ms;
-    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
+    for (Glm5Model* m : all_parts()) {
         if (m->fast_ == nullptr || m->snap_pos_ < 0 || m->snap_pos_ != snap_pos_ ||
             (m->snap_ == nullptr && m->snap_pool_ == nullptr)) {
             err = "checkpoint: no snapshot to copy";
@@ -10297,7 +10303,7 @@ bool Glm5Model::ckpt_save_at(int slot, int64_t at, std::string& err) {
         err = "checkpoint: no slot";
         return false;
     }
-    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get())
+    for (Glm5Model* m : all_parts())
         if (m->fast_ == nullptr) {
             err = "checkpoint: needs the fast path";
             return false;
@@ -10306,7 +10312,7 @@ bool Glm5Model::ckpt_save_at(int slot, int64_t at, std::string& err) {
         err = "checkpoint: no state at position " + std::to_string(at) + " (now " + std::to_string(pos_) + ")";
         return false;
     }
-    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
+    for (Glm5Model* m : all_parts()) {
         const Glm5Geometry& g = m->g_;
         const int64_t p = at >= 0 ? at : m->pos_;
         const size_t run = (size_t) g.d_inner() * g.kda_head_dim + (size_t) 3 * g.d_inner() * (g.d_conv - 1);
@@ -10347,13 +10353,13 @@ bool Glm5Model::ckpt_save_at(int slot, int64_t at, std::string& err) {
 
 bool Glm5Model::ckpt_restore(int slot, std::string& err) {
     ckpt_join();
-    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get())
+    for (Glm5Model* m : all_parts())
         if (m->fast_ == nullptr || slot < 0 || (int) m->ckpt_pos_.size() <= slot || m->ckpt_pos_[(size_t) slot] < 0 ||
             m->ckpt_pos_[(size_t) slot] != ckpt_pos_[(size_t) slot]) {
             err = "checkpoint: slot " + std::to_string(slot) + " holds none";
             return false;
         }
-    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
+    for (Glm5Model* m : all_parts()) {
         const Glm5Geometry& g = m->g_;
         const size_t run = (size_t) g.d_inner() * g.kda_head_dim + (size_t) 3 * g.d_inner() * (g.d_conv - 1);
         int n_rec = 0;
@@ -10451,7 +10457,7 @@ float* Glm5Model::slot_bounce() {
 
 uint64_t Glm5Model::slot_save(const std::string& path, std::string& err) {
     std::vector<Glm5Model*> halves;
-    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
+    for (Glm5Model* m : all_parts()) {
         if (m->fast_ == nullptr || m->snap_pos_ < 0 || m->snap_pos_ != snap_pos_) {
             err = "no snapshot to save";
             return 0;
@@ -10545,8 +10551,7 @@ bool Glm5Model::slot_load(const std::string& path, int64_t n_pos, std::string& e
     uint64_t magic = 0;
     uint32_t nh = 0;
     int64_t n = 0;
-    std::vector<Glm5Model*> halves;
-    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) halves.push_back(m);
+    std::vector<Glm5Model*> halves = all_parts();
     GlmStateFingerprint fp{};   // glm-dsa B4.2: v2 is Flash's (no fingerprint), v3 must match this model's
     const bool v2 = get(&magic, 8) && magic == kGlmSlotMagicV2 && !lay_.glm_dsa();
     const bool v3 = !v2 && magic == kGlmSlotMagicV3 && get(fp.data(), sizeof(fp)) && fp == state_fp();   // glm-dsa B15.3
@@ -10637,7 +10642,7 @@ bool Glm5Model::slot_load(const std::string& path, int64_t n_pos, std::string& e
 // and any allocation failure is caught (the caller falls back to the disk path).
 uint64_t Glm5Model::slot_save(std::vector<uint8_t>& data, std::string& err) {
     std::vector<Glm5Model*> halves;
-    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
+    for (Glm5Model* m : all_parts()) {
         if (m->fast_ == nullptr || m->snap_pos_ < 0 || m->snap_pos_ != snap_pos_) {
             err = "no snapshot to save";
             return 0;
@@ -10749,8 +10754,7 @@ bool Glm5Model::slot_load(const std::vector<uint8_t>& data, int64_t n_pos, std::
     uint64_t magic = 0;
     uint32_t nh = 0;
     int64_t n = 0;
-    std::vector<Glm5Model*> halves;
-    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) halves.push_back(m);
+    std::vector<Glm5Model*> halves = all_parts();
     if (!get(&magic, 8) || !get(&nh, 4) || !get(&n, 8) || magic != kSlotMagic || nh != halves.size() || n != n_pos ||
         n <= 0 || n > max_ctx_) {
         err = "not a slot of this model";

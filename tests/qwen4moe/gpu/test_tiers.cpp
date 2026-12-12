@@ -49,6 +49,7 @@
 #include "gpu/q4g_qsa.cu"
 #include "gpu/q4g_selftest.cu"
 #include "gpu/q4g_pfil.cu"
+#include "gpu/q4g_fitq.cu"
 #include "gpu/q4g_backend.cu"
 #else
 #include "q4_dev_forward.h"
@@ -201,17 +202,31 @@ void test_budget() {
           "hot order of a profile");
     bool threw = false;
     try {
-        q4_expert_hot_order(path, 4, 4);
+        q4_expert_hot_order(path, 3, 5);
     } catch (const std::exception &) {
         threw = true;
     }
-    CHECK(threw, "a profile of another shape is refused");
+    CHECK(threw, "a profile of another expert count is refused");
+    // a start that plans more layers than the file holds (the MTP block, drafting turned on) or fewer reads the
+    // layers it plans; the rows of the others are written back as they were
+    const std::vector<uint32_t> h4 = q4_expert_hot_order(path, 4, 4);
+    CHECK(h4.size() == 16 && h4[0] == 1 * 4 + 2 && h4[1] == 0 * 4 + 3 && h4[2] == 2 * 4 + 3, "a profile of fewer layers");
+    const std::vector<uint32_t> h2 = q4_expert_hot_order(path, 2, 4);
+    CHECK(h2.size() == 8 && h2[0] == 1 * 4 + 2 && h2[1] == 0 * 4 + 3 && h2[2] == 0 * 4 + 0, "a profile of more layers");
+    std::vector<uint64_t> c2(2 * 4, 0);
+    c2[1 * 4 + 2] = 7;
+    q4_expert_profile_write(path, 2, 4, c2, {q4_profile_row{2, 3, 5}}, 3);
+    const std::vector<uint32_t> h3 = q4_expert_hot_order(path, 3, 4);
+    CHECK(h3.size() == 12 && h3[0] == 1 * 4 + 2 && h3[1] == 2 * 4 + 3, "the unplanned layer's rows are kept");
     std::remove(path.c_str());
     std::printf("profile: ok\n");
 }
 
-// ---- where the KV pages go (q4_mem_plan, host only): with VRAM short of the experts, in RAM from a 64K context up,
-// in VRAM below it (the experts then go to RAM); MAYA_Q4_GPU_KV_RAM=0 keeps them in VRAM
+// ---- where the KV pages go (q4_mem_plan, host only): in VRAM below a 64K context; from 64K up they go to RAM only
+// when they must (the weights that have to be on the device do not fit beside them) or when the plan says the experts
+// they would bring back cost more bus traffic a token than the pages (q4_kv_to_ram: many sequences, a large
+// shortfall). A small shortfall with one sequence sends a few experts to RAM instead. MAYA_Q4_GPU_KV_RAM=0|1 decides
+// by hand.
 void test_kv_place() {
     std::unique_ptr<q4::model> m = q4::model::load("bench/qwen4moe/q4tiny-full.gguf");
     q4w_options                wo;
@@ -220,24 +235,65 @@ void test_kv_place() {
     for (uint64_t x : q4w_make_plan(*m, wo).dev_bytes) {
         w += x;
     }
+    // the rule by itself: bytes of pages, bytes that do not fit, must, sequences, experts picked of how many, the
+    // chunk, whether a chunk reads a RAM-held expert once
+    CHECK(!q4_kv_to_ram(0, 100, true, 1, 8, 256, 1, false), "no pages: nothing to move");
+    CHECK(q4_kv_to_ram(1000, 0, true, 1, 8, 256, 1, false), "the pages must go");
+    CHECK(!q4_kv_to_ram(1000, 0, false, 1, 8, 256, 1, false), "everything fits");
+    // experts read once a pick (the per-slot path), tokens one by one
+    CHECK(!q4_kv_to_ram(1000, 10, false, 1, 8, 256, 1, false), "a few experts short, one sequence: the experts go");
+    CHECK(!q4_kv_to_ram(1000, 1000, false, 16, 8, 256, 1, false), "16 sequences: 1000 * 8 / 256 = 31 against 62");
+    CHECK(q4_kv_to_ram(1000, 1000, false, 64, 8, 256, 1, false), "64 sequences: 31 against 15: the pages go");
+    // ... in prompt chunks: the pages are read once a chunk, the experts still once a pick: the pages go
+    CHECK(!q4_kv_to_ram(1000, 10, false, 1, 8, 256, 2048, false), "per pick, chunk 2048, ten bytes short: 0.3 against 0.5");
+    CHECK(q4_kv_to_ram(1000, 100, false, 1, 8, 256, 2048, false), "... a hundred short: 3.1 against 0.5: the pages go");
+    CHECK(q4_kv_to_ram(11220, 4976, false, 16, 8, 256, 2048, false), "two 24 GB cards, GGUF: the pages go");
+    // experts read once a chunk too (the batched path through tables): the bytes that return against one sequence
+    CHECK(!q4_kv_to_ram(11220, 610, false, 16, 8, 256, 2048, true), "two 24 GB cards, FITQ: 610 against 701, they stay");
+    CHECK(q4_kv_to_ram(11220, 2000, false, 16, 8, 256, 2048, true), "... a larger shortfall: 2000 against 701");
+    CHECK(!q4_kv_to_ram(1000, 900, false, 1, 8, 256, 2048, true), "one sequence: never more than its own pages");
     q4_dev_info di;  // discrete
     q4_mem_need need;
     need.fixed  = 1 << 20;
     need.kv     = w / 4;
     di.mem_free = need.fixed + w + need.kv / 4;  // room for the weights, not for the KV pages too
     q4_mem_knobs k;
-    for (int64_t ctx : {65536, 32768}) {
+    for (int64_t ctx : {65536, 32768}) {  // one sequence, a small shortfall: the pages stay, experts go to RAM
         need.n_ctx = ctx;
         q4w_plan           p;
         const q4_mem_split s = q4_mem_plan(*m, wo, di, 0, 0, need, k, p);
-        CHECK(s.kv_ram == (ctx >= 65536), "n_ctx %lld: KV pages in %s", (long long) ctx, s.kv_ram ? "RAM" : "VRAM");
-        CHECK((p.ram_bytes + p.file_bytes > 0) == (ctx < 65536), "n_ctx %lld: experts outside VRAM: %llu bytes",
-              (long long) ctx, (unsigned long long) (p.ram_bytes + p.file_bytes));
+        CHECK(!s.kv_ram, "n_ctx %lld, one sequence: KV pages in %s", (long long) ctx, s.kv_ram ? "RAM" : "VRAM");
+        CHECK(p.ram_bytes + p.file_bytes > 0, "n_ctx %lld: no expert outside VRAM", (long long) ctx);
+    }
+    {  // the same shortfall with many sequences (a token reads one of them): the pages go, from 64K only
+        q4_mem_need many = need;
+        many.n_seq       = 4096;
+        for (int64_t ctx : {65536, 32768}) {
+            many.n_ctx = ctx;
+            q4w_plan           p;
+            const q4_mem_split s = q4_mem_plan(*m, wo, di, 0, 0, many, k, p);
+            CHECK(s.kv_ram == (ctx >= 65536), "n_ctx %lld, 4096 sequences: KV pages in %s", (long long) ctx,
+                  s.kv_ram ? "RAM" : "VRAM");
+            CHECK((p.ram_bytes + p.file_bytes > 0) == (ctx < 65536), "n_ctx %lld, 4096 sequences: experts outside "
+                  "VRAM: %llu bytes", (long long) ctx, (unsigned long long) (p.ram_bytes + p.file_bytes));
+        }
+    }
+    {  // pages larger than the device: they must go
+        q4_mem_need big = need;
+        big.kv          = 4 * w;
+        big.n_ctx       = 65536;
+        q4w_plan p;
+        CHECK(q4_mem_plan(*m, wo, di, 0, 0, big, k, p).kv_ram, "pages that cannot fit go to RAM");
+        CHECK(p.ram_bytes + p.file_bytes == 0, "... and every expert stays in VRAM");
     }
     k.kv_ram   = 0;
     need.n_ctx = 65536;
     q4w_plan p;
     CHECK(!q4_mem_plan(*m, wo, di, 0, 0, need, k, p).kv_ram, "MAYA_Q4_GPU_KV_RAM=0 at 64K");
+    k.kv_ram = 1;
+    q4w_plan p1;
+    CHECK(q4_mem_plan(*m, wo, di, 0, 0, need, k, p1).kv_ram, "MAYA_Q4_GPU_KV_RAM=1 at 64K");
+    k.kv_ram = 0;
     std::printf("kv place: ok\n");
 
     // the drive tier's ring is kept from the pin budget before the RAM tier, only when experts are left to the drive

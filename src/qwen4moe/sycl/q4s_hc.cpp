@@ -24,6 +24,7 @@ constexpr int q4s_hc_combine_nt = 256;
 
 // the kernels' names: q4s_hc_check looks them up
 template <int NT, uint32_t TYPE> class q4s_k_hc_up_mix;
+template <int NT> class q4s_k_hc_mix_gate;
 template <int NT> class q4s_k_hc_combine;
 
 namespace {
@@ -64,6 +65,21 @@ void q4s_hc_up_mix(sycl::queue & q, const q4a_hc_mix & a) {
     }
 }
 
+void q4s_hc_mix_gate(sycl::queue & q, const q4a_hc_mix_gate & a) {
+    if (a.T <= 0 || a.n_embd <= 0 || a.hc <= 0) {
+        return;
+    }
+    const size_t tot = (size_t) a.T * (size_t) a.n_embd;
+    q.submit([&](sycl::handler & h) {
+        q4s_lds_acc lds(q4s_lds_size(0), h);
+        h.parallel_for<q4s_k_hc_mix_gate<q4s_hc_mix_nt>>(
+            q4s_range((tot + q4s_hc_mix_nt - 1) / q4s_hc_mix_nt, 1, 1, q4s_hc_mix_nt),
+            [=](sycl::nd_item<3> ndi) Q4S_KERNEL(q4s_hc_mix_nt) {
+                q4k_hc_mix_gate<q4s_hc_mix_nt>(q4_item(ndi), q4s_lds_ptr(lds), a);
+            });
+    });
+}
+
 void q4s_hc_combine(sycl::queue & q, const q4a_hc_combine & a) {
     q4a_check_hc_combine(a);
     q4s_hc_combine_t<q4s_hc_combine_nt>(q, a);
@@ -75,4 +91,5 @@ void q4s_hc_check(sycl::queue & q) {
     Q4_WTYPES(Q4_CASE)
 #undef Q4_CASE
     q4s_check_kernel<q4s_k_hc_combine<q4s_hc_combine_nt>>(q, q4s_hc_combine_nt, "q4k_hc_combine<256>");
+    q4s_check_kernel<q4s_k_hc_mix_gate<q4s_hc_mix_nt>>(q, q4s_hc_mix_nt, "q4k_hc_mix_gate<256>");
 }

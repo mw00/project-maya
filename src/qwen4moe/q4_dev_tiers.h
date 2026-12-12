@@ -39,6 +39,9 @@ struct q4_mem_knobs {
     int                   experts_vram_pct = -1;  // -1: as the budget allows
     int                   experts_ram_pct  = -1;  // -1: as the pin budget allows
     int                   kv_ram           = -1;  // -1: auto; 0 never; 1 always
+    int                   kv_vram_ctx      = -1;  // -1: unset; >= 0: positions whose KV pages stay in VRAM (rest in RAM)
+    int                   mtp_vram         = -1;  // -1: auto (Pascal only); 0 off; 1 pin MTP layer experts in VRAM
+    int                   drop_mmap        = -1;  // -1: auto (Pascal only); 0 off; 1 drop clean mmap cache after copy
     bool                  expert_tables    = false;  // q4w_options::expert_tables
     std::string           profile, profile_out;
 
@@ -53,11 +56,52 @@ q4_mem_knobs q4_mem_knobs_env();
 
 // What the backend needs on the device besides the weights.
 struct q4_mem_need {
-    uint64_t fixed = 0;  // state slots, record, scratch, logits, tables (alignment included)
-    uint64_t kv    = 0;  // the KV pages of every sequence at the full context
+    uint64_t fixed         = 0;  // state slots, record, scratch, logits, tables (alignment included)
+    uint64_t kv            = 0;  // the KV pages of every sequence at the full context
+    uint64_t kv_page_bytes = 0;  // bytes of one KV page (0 if no attention layers)
+    int32_t  kv_page_cells = 256;
+    int32_t  kv_total_pages = 0; // total KV pages allocated across all slots (n_seq * max_pages)
+    uint64_t kraw          = 0;  // indexer raw keys (included in fixed; moved to RAM alongside hybrid KV)
     int64_t  n_ctx = 0;
     int64_t  t_cap = 0;  // inputs of one step (the drive ring holds at most t_cap * k experts of a layer; 0: no bound)
+    int64_t  n_seq = 1;  // sequences the KV pages are for (a token reads the pages of its own sequence only)
+    bool     chunk_reads = false;  // a prompt chunk reads a RAM-held expert once (the batched path through tables)
 };
+
+// Whether a device's KV pages go to RAM when VRAM cannot hold them and every weight (from a 64K context; below it
+// they stay in VRAM, as before). The whole KV cache used to go as soon as one expert did not fit. Now it goes only
+// when it must (the weights that have to be on the device do not fit beside it), or when the plan says the experts
+// it would bring back cost more bus traffic than the pages would, for a token of a prompt chunk of t_chunk inputs:
+//   pages:   a chunk reads the pages of its own sequence once: (kv / n_seq) / t_chunk a token at the full context;
+//   experts: of the bytes `back` that return to VRAM,
+//            - read once a chunk when the forward takes experts through their tables on the batched prompt path
+//              (`chunk_reads`; q4_dev_forward_tables_batched): back / t_chunk a token;
+//            - read once a pick on the per-slot path: a token picks k of a layer's n_expert experts in every layer,
+//              so back * k / n_expert a token (use spread evenly: the most it can be, experts being placed by use).
+// `shortfall`: the weight bytes that do not fit beside the pages; `must`: the pages cannot stay whatever is moved.
+// The pages' figure is the least they can cost (measured, they are read more often than once a chunk), so "the
+// experts cost less than the pages" holds with room to spare where the rule says so. Measured with 24 GB of each
+// of two cards, 16 sequences of 131K, a 29.5K-token prompt: FITQ (chunk reads) 42.5 s with the pages in RAM against
+// 15.9 s with 384 experts there instead; UD-Q4_K_XL (per pick) 53 s with the pages in RAM against 397 s with 2,427
+// experts there instead. On the per-pick path the rule therefore moves the pages as it always did in the cases
+// measured; it changes with the forward (q4_dev_forward_tables_batched), not with a model name.
+inline bool q4_kv_to_ram(uint64_t kv, uint64_t shortfall, bool must, int64_t n_seq, uint32_t k_used, uint32_t n_expert,
+                         int64_t t_chunk, bool chunk_reads) {
+    if (kv == 0) {
+        return false;
+    }
+    if (must) {
+        return true;
+    }
+    if (shortfall == 0 || n_expert == 0) {
+        return false;
+    }
+    const long double t     = (long double) (t_chunk > 0 ? t_chunk : 1);
+    const long double back  = (long double) (shortfall < kv ? shortfall : kv);
+    const long double exp_t = chunk_reads ? back / t : back * (long double) k_used / (long double) n_expert;
+    const long double kv_t  = (long double) kv / (long double) (n_seq > 0 ? n_seq : 1) / t;
+    return exp_t > kv_t;
+}
 
 // Device bytes the backend may take: discrete: free - reserve; integrated: min(free, MemAvailable - max(8 GiB, 8 %
 // of RAM)) (no further reserve). Then the knobs' cap.
@@ -72,7 +116,10 @@ struct q4_mem_split {
     uint64_t                 pin_budget  = 0;  // pinned host memory the engine may hold (q4_os.h pin_budget; an
                                                // integrated GPU: less what the device side takes of the same RAM)
     uint64_t                 ring        = 0;  // of it, kept for the drive tier's ring (before the RAM tier)
-    bool                     kv_ram      = false;
+    bool                     kv_ram        = false;
+    int32_t                  kv_vram_pages = 0;  // pages in VRAM (0..kv_vram_pages-1)
+    int32_t                  kv_ram_pages  = 0;  // overflow pages in pinned RAM (kv_vram_pages..)
+    bool                     kraw_ram      = false;  // indexer raw keys placed in pinned RAM
     std::vector<uint32_t>    hot;              // the hot order the plan took (q4w_options::hot)
     std::vector<std::string> notes;            // INFO lines
 };
@@ -90,6 +137,9 @@ struct q4_mem_split_multi {
     uint64_t                 pin_budget  = 0;
     uint64_t                 ring        = 0;
     std::vector<bool>        kv_ram;
+    std::vector<int32_t>     kv_vram_pages;
+    std::vector<int32_t>     kv_ram_pages;
+    std::vector<bool>        kraw_ram;
     std::vector<uint32_t>    hot;
     std::vector<std::string> notes;
 };
@@ -100,10 +150,19 @@ q4_mem_split_multi q4_mem_plan_multi(const q4::model & m, q4w_options wo, const 
 
 // The hot order of a profile file (q4w_options::hot); empty when path is empty. A profile is text: a first line
 // "q4-expert-profile <planned layers> <experts>", then "<layer> <expert> <count>" lines (any order; missing: 0). The
-// order: count descending, ties by index order (expert-major). Throws q4::error for a file that does not fit.
+// order: count descending, ties by index order (expert-major). Throws q4::error for a file that is not a profile
+// of this model's expert count. The file's layer count need not be the planned one: a profile holds every layer of
+// the model (the MTP block's too), a start reads the layers it plans. Paths are UTF-8.
+struct q4_profile_row {
+    uint32_t layer = 0, expert = 0;
+    uint64_t count = 0;
+};
 std::vector<uint32_t> q4_expert_hot_order(const std::string & path, uint32_t n_planned, uint32_t n_expert);
+// counts: [n_planned * n_expert]; `more`: rows of layers past the planned ones, written as they are; n_layers: the
+// layer count the header names at least (the model's, MTP block included). Written beside the file and renamed.
 void q4_expert_profile_write(const std::string & path, uint32_t n_planned, uint32_t n_expert,
-                             const std::vector<uint64_t> & counts);
+                             const std::vector<uint64_t> & counts, const std::vector<q4_profile_row> & more = {},
+                             uint32_t n_layers = 0);
 
 // The RAM and drive tiers of an uploaded plan (one device), and the routing counts.
 class q4_expert_tiers {
@@ -123,7 +182,7 @@ class q4_expert_tiers {
     // The routing of planned layer il for one step (sel: n expert ids): counted; every drive-tier expert among them
     // is put into the ring (after the queue l is drained: the ring's slots are reused) and its table entries written.
     // Then every selected expert of the layer has a device address until the next prepare.
-    void prepare(const q4_launch & l, int il, const int32_t * sel, int64_t n);
+    void prepare(const q4_launch & l, int il, const int32_t * sel, int64_t n, bool count_picks = true);
 
     // The device address of expert e of an expert table (q4_wdesc::experts of the device views); throws for a table
     // these tiers do not hold or an expert with no address.
@@ -132,10 +191,89 @@ class q4_expert_tiers {
     // pinned mapped host memory the device reads in place (the KV pages in RAM); freed with the tiers
     void * map_alloc(uint64_t bytes);
 
-    bool     has_drive() const { return ring_slots_ > 0; }
+    // The CPU lane's view of the tables (q4_dev_lane_fitq.h): a FITQ expert tensor has a second device table in
+    // the plan (q4w_tensor::lane_dtable), kept equal to the first but with the RAM tier's entries empty. A step
+    // that hands that table to the kernels leaves the RAM-held experts to the host (an empty entry is "not on this
+    // device": the kernels skip the slot and the down pass reads its row from the lane buffer), while a step that
+    // hands them the first table has the device read those experts from host memory. lane_table() is the second
+    // table of `table` (nullptr when the tensor has none, or for a table that is not of these tiers); tier() is
+    // where expert e of planned layer il lives; for a RAM-tier expert, expert() is also its host address.
+    const void * lane_table(const void * table) const;
+    q4w_tier     tier(int il, int64_t e) const;
+
+    // PLACEMENT BY USE WHILE RUNNING. The most used experts belong in VRAM, and use shifts with what is being
+    // written, so the tiers keep a count of the picks and move experts as it changes:
+    //   note_picks  counts the picks of planned layer il in one step (sel: n expert ids; an id out of range, such
+    //               as the filler of an unwritten log row, is skipped) for the profile and for the recent use;
+    //   rebalance   for the RAM-held experts among those picks, swaps one with the least recently used VRAM-held
+    //               expert of the same byte sizes, of its own layer or, when that layer has none cold enough, of
+    //               any layer on the same device, when its recent use is ahead by more than a swap costs in picks
+    //               (the measured time of a swap over the measured time the bus takes for one expert). The two
+    //               experts trade places exactly: the VRAM slot takes the hot one, its RAM slot the other, the
+    //               tables are rewritten. A layer that is used more thus ends up with more of its experts in VRAM.
+    //               No weight changes, so no answer does. The queue must be idle (after a step). Stops when
+    //               budget_s seconds are used; returns the swaps done;
+    //   cool        halves the recent use (the caller's rhythm), so that old use fades.
+    // The device reads an expert's bytes wherever they are, so a swap is invisible to the kernels and to a captured
+    // graph (their argument is the table, whose address stays).
+    void     note_picks(int il, const int32_t * sel, int64_t n);
+    void     note_counts(int il, const int32_t * per_expert, int64_t n_expert);  // a prompt chunk's picks, by expert
+    int      rebalance(const q4_launch & l, int il, const int32_t * sel, int64_t n, double budget_s);
+    void     cool();
+    // judge       whether the last swaps paid: the picks that hit VRAM because an expert was moved in, less the picks
+    //             that missed because its partner was moved out, against what the swaps cost in picks. When they did
+    //             not pay, the lead a swap needs is doubled; when they paid several times over, it is halved (never
+    //             below the plain cost). The caller's rhythm; a model whose VRAM is too small for its conversation
+    //             would otherwise keep trading experts that are about equally used.
+    void     judge();
+    double   lead_factor() const { return lead_mult_; }
+    uint64_t picks_vram() const { return picks_[0]; }  // picks served from VRAM since the tiers were made
+    uint64_t picks_other() const { return picks_[1]; } // ... from RAM or the drive
+    uint64_t swaps() const { return swaps_; }
+    double   swap_seconds() const { return swap_s_; }
+    double   swap_bus_seconds() const { return upload_s_; }  // of those, the experts crossing the bus
+    // SPARE VRAM LENT TO EXPERTS. Device memory the backend holds for something else and is not using now (pages of
+    // the attention cache the context has not reached, the prompt chunks' scratch while single tokens are decoded)
+    // can hold copies of RAM-held experts meanwhile. The backend names such memory in blocks:
+    //   spare_add    a block (its device, address and bytes; `group` is the caller's own tag); it starts out of use;
+    //   spare_in     the block may hold experts from now on;
+    //   spare_out    the block is needed back: every expert staged in it goes back to its RAM copy (which never
+    //                moved), the tables are rewritten, and the block holds nothing. spare_out_group does it for
+    //                every block of a group on a device with one rewrite of the tables;
+    //   spare_fill   stages the hottest RAM-held experts of the device's layers into the free room of its blocks
+    //                (one plain copy an expert over the bus), within budget_s seconds; rebalance() also stages a
+    //                hot expert there before it looks for a swap partner.
+    // A staged expert counts as held in VRAM. Its bytes are the same wherever they are read from, so staging and
+    // taking back change no answer. Blocks are filled front to back and emptied whole.
+    int      spare_add(int dev, uint8_t * ptr, uint64_t bytes, int group);
+    void     spare_in(int id);
+    void     spare_out(const q4_launch & l, int id);
+    void     spare_in_group(int dev, int group);
+    void     spare_out_group(const q4_launch & l, int dev, int group);
+    void     spare_out_ids(const q4_launch & l, const std::vector<int> & ids);  // several blocks, one table write
+    // reads every staged expert of the device back and compares it with its RAM copy: the number that differ (tests)
+    uint64_t spare_check(const q4_launch & l, int dev);
+    uint64_t spare_stagings() const { return n_stagings_; }       // experts staged since the start
+    bool     spare_live(int id) const { return id >= 0 && (size_t) id < spare_.size() && spare_[(size_t) id].live; }
+    int      spare_fill(const q4_launch & l, int dev, double budget_s);
+    uint64_t spare_staged() const { return n_staged_; }           // experts staged now
+    uint64_t spare_staged_bytes() const { return staged_bytes_; } // their bytes
+    uint64_t spare_live_bytes() const;                            // bytes of the blocks in use
+    // the most bytes one expert of a layer on `dev` takes in a block (every tensor of it, aligned)
+    uint64_t expert_footprint_max(int dev) const;
+
+    // the profile's counts of `path` added to the routing counts at half weight (a start that goes on from what
+    // earlier sessions learned); a file that does not fit these tiers is ignored
+    void     seed_counts(const std::string & path);
+
+    bool     has_drive() const { return n_[2] > 0; }
+    bool     has_unpinned() const { return n_unpinned_ > 0; }
+    bool     needs_prepare() const { return ring_slots_ > 0; }
+    bool     ring_in_vram() const { return ring_in_vram_; }
     uint32_t n_vram() const { return n_[0]; }
     uint32_t n_ram() const { return n_[1]; }
     uint32_t n_file() const { return n_[2]; }
+    uint32_t n_unpinned() const { return n_unpinned_; }
     uint64_t ram_bytes() const { return ram_bytes_; }    // the RAM tier's pinned bytes
     uint64_t ring_bytes() const { return ring_bytes_; }  // the drive tier's ring
     uint64_t map_bytes() const { return map_bytes_; }    // map_alloc's
@@ -144,6 +282,9 @@ class q4_expert_tiers {
     uint64_t hits() const { return hits_; }              // of those, already in the ring
     const std::vector<uint64_t> & counts() const { return counts_; }  // [n_planned * n_expert] routing counts
     std::string profile_out;  // when set, the routing counts are written there as a profile when the tiers close
+    uint32_t    profile_layers = 0;  // ... naming this many layers at least (the model's, with the MTP block)
+    // writes the profile now (the caller decides how often); false and why when it cannot be written
+    bool        profile_save(std::string * why) const;
 
   private:
     struct table {
@@ -153,8 +294,15 @@ class q4_expert_tiers {
         uint64_t                    eb = 0;  // bytes of one expert
         uint64_t                    off = 0;  // offset in a RAM block / ring slot of one expert
         void *                      dtable = nullptr;
-        std::vector<const uint8_t *> addr;  // per expert: its device address (nullptr: none)
+        void *                      lane_dtable = nullptr;  // the same with the RAM tier's entries empty (FITQ)
+        std::vector<const uint8_t *> addr;       // per expert: its device address (nullptr: none)
+        std::vector<const uint8_t *> host_addr;  // WSL2 unpinned RAM tier: host address (empty on other OSes)
     };
+    const uint8_t * host_ptr(const table & t, size_t e) const {
+        return (!t.host_addr.empty() && t.host_addr[e] != nullptr) ? t.host_addr[e] : t.addr[e];
+    }
+    void   evict_ring(size_t x);
+    void * alloc_host_plain(uint64_t bytes);
     void   write_table(const q4_launch & l, table & t);
     void   build(int32_t T_cap, const std::vector<uint32_t> & hot, int n_threads);
     void * pin(uint64_t bytes);  // pinned mapped host memory, within pin_cap_
@@ -169,11 +317,20 @@ class q4_expert_tiers {
     std::vector<std::vector<size_t>>      layer_tabs_;  // per planned layer: its tables
     std::vector<uint64_t>                 layer_bytes_;  // per planned layer: one expert's bytes (all its tables)
     std::vector<q4w_tier>                 tier_;         // [n_planned * n_expert]
+    std::vector<uint8_t>                  unpinned_;     // WSL2: 1 iff expert lives in plain unpinned host RAM
     std::vector<std::pair<void *, uint64_t>> mapped_;    // host_mapped allocations and their bytes
+    std::vector<std::pair<void *, uint64_t>> host_mem_;  // WSL2: plain unpinned host RAM chunks
     uint64_t                              pin_cap_ = UINT64_MAX, pinned_ = 0;
     uint32_t                              n_[3] = {0, 0, 0};
+    uint32_t                              n_unpinned_ = 0;
     uint64_t                              ram_bytes_ = 0, ring_bytes_ = 0, map_bytes_ = 0;
-    // the drive ring
+    // the staging ring (pinned host memory on native OSes; device VRAM + pinned DMA buffer on WSL2)
+    bool                                  ring_in_vram_    = false;
+    int                                   ring_dev_        = 0;
+    uint8_t *                             vram_ring_       = nullptr;
+    uint64_t                              vram_ring_bytes_ = 0;
+    uint8_t *                             dma_buf_         = nullptr;
+    uint64_t                              dma_bytes_       = 0;
     int32_t                               ring_slots_ = 0;
     uint64_t                              slot_bytes_ = 0;
     std::vector<uint8_t *>                slot_;        // [ring_slots_]
@@ -183,4 +340,39 @@ class q4_expert_tiers {
     uint64_t                              calls_ = 0, lookups_ = 0, hits_ = 0;
     int                                   threads_ = 1;
     std::vector<uint64_t>                 counts_;
+    // spare VRAM
+    struct spare_block {
+        int                   dev = 0, group = 0;
+        uint8_t *             ptr = nullptr;
+        uint64_t              bytes = 0, used = 0;
+        bool                  live = false;
+        std::vector<uint32_t> held;  // il * n_expert + e of the experts staged in it
+    };
+    bool     stage_one(const q4_launch & l, uint32_t x, std::vector<uint8_t> & dirty);
+    void     unstage_block(spare_block & b, std::vector<uint8_t> & dirty);
+    bool     stage_over(const q4_launch & l, uint32_t x, std::vector<uint8_t> & dirty,
+                        std::vector<std::pair<float, uint32_t>> & cold, bool & cold_made);
+    std::vector<uint64_t> spare_full_for_;  // [device]: no block has room for this many bytes (stage_one)
+    void     write_dirty(const q4_launch & l, const std::vector<uint8_t> & dirty);
+    uint64_t footprint(uint32_t x) const;
+    std::vector<spare_block>              spare_;
+    std::vector<int32_t>                  staged_in_;   // [n_planned * n_expert] its block, -1: not staged
+    std::unordered_map<uint32_t, std::vector<const uint8_t *>> home_;  // a staged expert's RAM addresses, per table
+    uint64_t                              n_staged_ = 0, staged_bytes_ = 0, n_stagings_ = 0;
+    std::vector<q4_profile_row>           carried_;  // the profile's rows of layers this start does not plan
+    // placement by use
+    bool     same_sizes(int ia, uint32_t a, int ib, uint32_t b) const;
+    bool     swap_pair(const q4_launch & l, int ia, uint32_t a_ram, int ib, uint32_t b_vram);
+    std::vector<float>                    heat_;        // [n_planned * n_expert] recent use
+    std::vector<uint8_t>                  moved_;       // [same] 0; 1, 2: moved in, out since the last judge; 3, 4:
+                                                        // the same, in the period before
+    int64_t                               gain_ = 0;    // picks won less picks lost by the moves marked
+    uint64_t                              moves_[2] = {0, 0};  // swaps of this period, of the one before
+    double                                lead_mult_ = 1.0;
+    std::vector<uint8_t>                  swap_tmp_;
+    uint8_t *                             swap_pin_       = nullptr;
+    size_t                                swap_pin_bytes_ = 0;
+    bool                                  use_swap_pin_   = false;
+    uint64_t                              picks_[2] = {0, 0}, swaps_ = 0;
+    double                                swap_s_ = 0.0, upload_s_ = 0.0;  // measured: all swaps, their bus part
 };

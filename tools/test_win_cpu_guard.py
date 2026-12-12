@@ -141,5 +141,56 @@ class Injection(unittest.TestCase):
         self.assertEqual(warned, [])
 
 
+class StaleMsvcCache(unittest.TestCase):
+    """#1367: a CMakeCache.txt pinning cl.exe from a different Visual Studio install or toolset is cleared before
+    reconfiguring so INCLUDE/LIB and cl.exe never come from two VS installations."""
+
+    VS2022 = r"C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat"
+    VS2026_CL = "C:/Program Files (x86)/Microsoft Visual Studio/18/BuildTools/VC/Tools/MSVC/14.51.35615/bin/Hostx64/x64/cl.exe"
+    VS2022_CL = "C:/Program Files/Microsoft Visual Studio/2022/Community/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64/cl.exe"
+    VS2022_1452_CL = "C:/Program Files/Microsoft Visual Studio/2022/Community/VC/Tools/MSVC/14.52.36000/bin/Hostx64/x64/cl.exe"
+
+    def _make_build(self, cxx_compiler: str) -> Path:
+        import shutil
+        import tempfile
+        b = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, b, True)
+        (b / "CMakeCache.txt").write_text(
+            f"CMAKE_CXX_COMPILER:FILEPATH={cxx_compiler}\n"
+            f"CMAKE_C_COMPILER:FILEPATH={cxx_compiler}\n",
+            encoding="utf-8",
+        )
+        (b / "CMakeFiles").mkdir()
+        (b / "CMakeFiles" / "stamp.txt").write_text("stale", encoding="utf-8")
+        return b
+
+    def test_mismatched_vs_install_is_cleared(self):
+        b = self._make_build(self.VS2026_CL)
+        self.assertIsNotNone(maya.stale_msvc_cache(b, self.VS2022))
+        with patch.object(maya, "say"):
+            cleared = maya.clear_stale_msvc_cache(b, self.VS2022)
+        self.assertTrue(cleared)
+        self.assertFalse((b / "CMakeCache.txt").exists())
+        self.assertFalse((b / "CMakeFiles").exists())
+
+    def test_matching_vs_install_is_kept(self):
+        b = self._make_build(self.VS2022_CL)
+        self.assertIsNone(maya.stale_msvc_cache(b, self.VS2022))
+        self.assertFalse(maya.clear_stale_msvc_cache(b, self.VS2022))
+        self.assertTrue((b / "CMakeCache.txt").exists())
+        self.assertTrue((b / "CMakeFiles").exists())
+
+    def test_mismatched_vcvars_ver_toolset_is_cleared(self):
+        b = self._make_build(self.VS2022_1452_CL)
+        self.assertIsNotNone(maya.stale_msvc_cache(b, self.VS2022, " -vcvars_ver=14.44"))
+        self.assertIsNone(maya.stale_msvc_cache(b, self.VS2022, " -vcvars_ver=14.52"))
+
+    def test_non_msvc_or_explicit_compiler_is_untouched(self):
+        b_clang = self._make_build("C:/Program Files/AMD/ROCm/7.2/lib/llvm/bin/clang++.exe")
+        self.assertIsNone(maya.stale_msvc_cache(b_clang, self.VS2022))
+        b_vs = self._make_build(self.VS2026_CL)
+        self.assertIsNone(maya.stale_msvc_cache(b_vs, self.VS2022, "", ["-DCMAKE_CXX_COMPILER=clang++.exe"]))
+
+
 if __name__ == "__main__":
     unittest.main()

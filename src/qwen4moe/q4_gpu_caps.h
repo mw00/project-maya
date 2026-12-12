@@ -6,9 +6,13 @@
 // launchers (sycl/q4s_*.cpp). Host-only C++17 with no vendor headers.
 //
 // Shared environment switches:
-//   MAYA_Q4_GPU_N_SM_OVERRIDE=<N>   test-only override of effective unit count (SMs / CUs / Xe-cores)
-//   MAYA_Q4_GPU_SCALE=off|auto|on   enable adaptive >80-unit scaling paths (default: off; flips to auto after
-//                                   RTX 5090 verification; GPUs <= 80 units stay bit-identical to v1.2.6 in auto)
+//   MAYA_Q4_GPU_N_SM_OVERRIDE=<N>     test-only override of effective unit count (SMs / CUs / Xe-cores)
+//   MAYA_Q4_GPU_SCALE=auto|off|on     adaptive launch sizing from the device's unit count (default: auto = active
+//                                     above 80 units only, so GPUs <= 80 units keep the fixed sizes; off = fixed
+//                                     sizes on every GPU; on = adaptive sizing on any GPU)
+//   MAYA_Q4_GPU_KERNELS2=auto|off|on  enable rebuilt shared kernels (default: auto = on for FITQ, off for GGUF)
+//   MAYA_Q4_GPU_DENSE8=auto|off|on    enable 8-bit group-128 dense weights (default: auto = on for FITQ, off for GGUF,
+//                                     never active under --repeatable)
 
 #pragma once
 
@@ -32,13 +36,11 @@ inline const char * q4_gpu_scale_mode_name(q4_gpu_scale_mode m) {
     return "off";
 }
 
-// Reads MAYA_Q4_GPU_SCALE (off | auto | on). Default is off until high-SM (>80) scaling is verified on RTX 5090.
+// Reads MAYA_Q4_GPU_SCALE (auto | off | on). Default (unset or empty) is auto: adaptive sizing above 80 units,
+// fixed sizes at 80 units or below. Any other value that is not auto / on / 1 selects off, the fixed sizes.
 inline q4_gpu_scale_mode q4_gpu_scale_env() {
     const char * e = std::getenv("MAYA_Q4_GPU_SCALE");
-    if (e == nullptr || *e == '\0') {
-        return q4_gpu_scale_mode::off;
-    }
-    if (std::strcmp(e, "auto") == 0) {
+    if (e == nullptr || *e == '\0' || std::strcmp(e, "auto") == 0) {
         return q4_gpu_scale_mode::auto_mode;
     }
     if (std::strcmp(e, "on") == 0 || std::strcmp(e, "1") == 0) {
@@ -60,20 +62,110 @@ inline int q4_gpu_n_sm_override_env() {
     return v > 4096 ? 4096 : v;
 }
 
+// Reads MAYA_Q4_FITQ_TC_MIN_T=<N> (optional override for FITQ dense matrix-unit cross-over T). Returns 0 when unset.
+inline int q4_fitq_tc_min_t_env() {
+    const char * e = std::getenv("MAYA_Q4_FITQ_TC_MIN_T");
+    if (e == nullptr || *e == '\0') {
+        return 0;
+    }
+    const int v = std::atoi(e);
+    return v > 0 ? v : 0;
+}
+
+// Reads MAYA_Q4_GPU_KERNELS2 (auto | off | on). Default is auto (= on for FITQ models, off for GGUF models so
+// GGUF stays bit-identical to v1.2.8). Reuses q4_gpu_scale_mode for off/auto/on.
+inline q4_gpu_scale_mode q4_gpu_kernels2_env() {
+    const char * e = std::getenv("MAYA_Q4_GPU_KERNELS2");
+    if (e == nullptr || *e == '\0' || std::strcmp(e, "auto") == 0) {
+        return q4_gpu_scale_mode::auto_mode;
+    }
+    if (std::strcmp(e, "off") == 0 || std::strcmp(e, "0") == 0) {
+        return q4_gpu_scale_mode::off;
+    }
+    if (std::strcmp(e, "on") == 0 || std::strcmp(e, "1") == 0) {
+        return q4_gpu_scale_mode::on;
+    }
+    return q4_gpu_scale_mode::auto_mode;
+}
+
+inline bool q4_gpu_kernels2_active(q4_gpu_scale_mode mode, bool is_fitq, bool repeatable) {
+    if (repeatable || mode == q4_gpu_scale_mode::off) {
+        return false;
+    }
+    if (mode == q4_gpu_scale_mode::on) {
+        return true;
+    }
+    return is_fitq;
+}
+
+// Reads MAYA_Q4_GPU_DENSE8 (auto | off | on). Default is auto (= on for FITQ models, off for GGUF models,
+// never active under --repeatable). Reuses q4_gpu_scale_mode for off/auto/on.
+inline q4_gpu_scale_mode q4_gpu_dense8_env() {
+    const char * e = std::getenv("MAYA_Q4_GPU_DENSE8");
+    if (e == nullptr || *e == '\0' || std::strcmp(e, "auto") == 0) {
+        return q4_gpu_scale_mode::auto_mode;
+    }
+    if (std::strcmp(e, "off") == 0 || std::strcmp(e, "0") == 0) {
+        return q4_gpu_scale_mode::off;
+    }
+    if (std::strcmp(e, "on") == 0 || std::strcmp(e, "1") == 0) {
+        return q4_gpu_scale_mode::on;
+    }
+    return q4_gpu_scale_mode::auto_mode;
+}
+
+inline bool q4_gpu_dense8_active(q4_gpu_scale_mode mode, bool is_fitq, bool repeatable) {
+    if (repeatable || mode == q4_gpu_scale_mode::off) {
+        return false;
+    }
+    if (mode == q4_gpu_scale_mode::on) {
+        return true;
+    }
+    return is_fitq;
+}
+
+// Reads MAYA_Q4_GPU_DRAFT_VOCAB: unset / "auto" -> -1 (adaptive prefix when kernels2 active),
+// "0" / "off" -> 0 (disabled, always full n_vocab), positive N -> explicit prefix length.
+inline int32_t q4_gpu_draft_vocab_env() {
+    const char * e = std::getenv("MAYA_Q4_GPU_DRAFT_VOCAB");
+    if (e == nullptr || *e == '\0' || std::strcmp(e, "auto") == 0) {
+        return -1;
+    }
+    if (std::strcmp(e, "off") == 0 || std::strcmp(e, "0") == 0) {
+        return 0;
+    }
+    const int v = std::atoi(e);
+    return v > 0 ? (int32_t) v : 0;
+}
+
 struct q4_gpu_caps {
-    int               n_cu           = 0;      // effective compute units / SMs (after MAYA_Q4_GPU_N_SM_OVERRIDE)
-    int               hw_n_cu        = 0;      // real hardware compute units / SMs reported by the runtime
-    int               warp           = 32;     // sub-group / warp width (16, 32, or 64)
-    int               cc             = 0;      // CUDA compute capability major * 10 + minor (e.g. 70, 86, 120); 0 off CUDA
-    int               cc_major       = 0;      // CUDA compute capability major; 0 off CUDA
-    int               cc_minor       = 0;      // CUDA compute capability minor; 0 off CUDA
-    size_t            smem_per_block = 0;      // default per-block shared memory / LDS, bytes
-    size_t            smem_per_sm    = 0;      // max shared memory per SM / CU, bytes
-    size_t            smem_optin     = 0;      // max opt-in shared memory per work-group, bytes
-    size_t            l2_bytes       = 0;      // L2 / LLC / MALL cache size, bytes (0 when unknown)
-    bool              has_sm80_mma   = false;  // true on CUDA cc >= 80 with sm_80+ MMA support
-    q4_gpu_scale_mode scale_mode     = q4_gpu_scale_mode::off;
-    bool              scale_enabled  = false;  // true when adaptive scaling is active on this device
+    int               n_cu              = 0;      // effective compute units (SMs / CUs / Xe-cores; after MAYA_Q4_GPU_N_SM_OVERRIDE)
+    int               hw_n_cu           = 0;      // real hardware compute units (SMs / CUs / Xe-cores)
+    int               hw_n_wgp          = 0;      // HIP RDNA dual-CU WGP count in WGP mode (0 on CUDA, CDNA, SYCL, or CU-mode RDNA)
+    int               hw_n_sub_units    = 0;      // raw sub-units before grouping (SYCL EUs/XVEs; 0 when 1:1 with hw_n_cu)
+    int               lanes_per_cu      = 0;      // FP32 SIMD lanes per unit (64 on Volta/Turing/A100/AMD-CU; 128 on Ampere86+/Ada/Hopper/Blackwell/Xe)
+    int               warp              = 32;     // sub-group / warp width (16, 32, or 64)
+    int               cc                = 0;      // CUDA compute capability major * 10 + minor (e.g. 70, 86, 120); 0 off CUDA
+    int               cc_major          = 0;      // CUDA compute capability major; 0 off CUDA
+    int               cc_minor          = 0;      // CUDA compute capability minor; 0 off CUDA
+    size_t            smem_per_block    = 0;      // default per-block shared memory / LDS, bytes
+    size_t            smem_per_sm       = 0;      // max shared memory per SM / CU / Xe-core, bytes
+    size_t            smem_optin        = 0;      // max opt-in shared memory per work-group, bytes
+    size_t            l2_bytes          = 0;      // L2 cache size, bytes (0 when unknown)
+    size_t            llc_bytes         = 0;      // last-level on-chip cache (max of L2 and L3/MALL/Infinity Cache), bytes
+    uint32_t          mem_bw_gbps       = 0;      // theoretical peak memory bandwidth in GB/s from bus width & clock (0 when unknown)
+    bool              has_sm80_mma      = false;  // true on CUDA cc >= 80 with sm_80+ MMA support
+    bool              has_hmma884       = false;  // probed per device: mma.sync.aligned.m8n8k4 available & built
+    bool              has_hmma1688      = false;  // probed per device: mma.sync.aligned.m16n8k8 + ldmatrix available & built
+    bool              fitq_cu_dec       = false;  // probed per device: CUDA FITQ slab128 decode entry valid
+    bool              fitq_tc_f16       = false;  // probed per device: CUDA FITQ FP16 TC entry valid & SMEM fits
+    bool              fitq_tc_f16_str72 = false;  // probed per device: CUDA FITQ FP16 TC STR=72 opt-in SMEM set ok
+    int8_t            fitq_imma_state   = 0;      // FITQ IMMA per-device state: 0=n/a, 1=fallback, 2=on, 3=off, 4=force_unchecked
+    int8_t            i8g128_imma_state = 0;      // T_I8G128 IMMA per-device state: 0=n/a, 1=fallback, 2=on, 3=off, 4=force_unchecked
+    int8_t            sm75_tc_state     = 0;      // HMMA1688 TC per-device state: 0=n/a, 1=fallback, 2=on, 3=off, 4=force_unchecked
+    int               fitq_tc_min_t     = 0;      // dense FITQ matrix-unit cross-over T (derived from caps or env)
+    q4_gpu_scale_mode scale_mode        = q4_gpu_scale_mode::off;
+    bool              scale_enabled     = false;  // true when adaptive scaling is active on this device
 
     bool n_cu_overridden() const { return hw_n_cu > 0 && n_cu != hw_n_cu; }
 
@@ -81,9 +173,74 @@ struct q4_gpu_caps {
     // (0 keeps v1.2.6 fixed launch heuristics unchanged).
     int scale_n_cu() const { return scale_enabled ? n_cu : 0; }
 
-    // True when high-unit (>80 CU/SM) scaling branches should activate on this device.
+    // True when high-unit (>80 CU/SM/Xe) scaling branches should activate on this device.
     bool high_cu() const { return scale_enabled && n_cu > 80; }
+
+    // Workgroup-scheduling units for large-WG (NT=512, 16-wave) grid-fill decisions:
+    //   CUDA: SMs (4 schedulers); HIP RDNA WGP mode: WGPs (4 SIMD32 schedulers = 2 CUs);
+    //   HIP CDNA: CUs (4 SIMD16 schedulers); SYCL: Xe-cores (8 XVEs / 16 EUs).
+    int sched_units() const {
+        if (hw_n_wgp > 0 && hw_n_cu > 0) {
+            return n_cu_overridden() ? (n_cu + 1) / 2 : hw_n_wgp;
+        }
+        return n_cu;
+    }
+
+    // Effective on-chip cache capacity for GEMM CTA swizzle and GDN MALL budgeting.
+    size_t cache_bytes() const { return llc_bytes > 0u ? llc_bytes : l2_bytes; }
+
+    // Fast decode attention partial-slot count for a model with `nkv` KV heads per full-attention layer.
+    // Each slot launches `nkv` work-groups per token, so one block of `base_slots` (64) launches `64 * nkv` WGs.
+    // Below or at 80 units (or with scaling off): keeps `base_slots` (64). Above 80 units: scales in whole blocks
+    // of `base_slots` (up to 4 blocks = 256 slots) only when `n_cu` exceeds the current grid by > 25%, avoiding
+    // over-splitting on 82..132-unit GPUs where 128 WGs already saturate the card.
+    int32_t attn_slots(int32_t nkv, int32_t base_slots = 64) const {
+        if (!high_cu()) {
+            return base_slots;
+        }
+        const int32_t eff_nkv   = nkv > 0 ? nkv : 1;
+        const int32_t per_block = base_slots * eff_nkv;
+        int32_t       blocks    = (n_cu + per_block - per_block / 4) / per_block;
+        if (blocks < 1) {
+            blocks = 1;
+        } else if (blocks > 4) {
+            blocks = 4;
+        }
+        return base_slots * blocks;
+    }
 };
+
+// Resolves AMD HIP compute-unit and WGP counts from the ISA family and runtime/topology counts.
+// RDNA (gfx10/gfx11/gfx12) runs in dual-CU WGP mode by default, where hipDeviceProp::multiProcessorCount reports
+// WGPs (half of physical CUs). CDNA/GCN (gfx9) always reports active CUs (and must keep `rt_mp` so partitioned
+// MI300X XCPs do not over-report full-package physical CUs). `phys_cu` is the physical CU count from KFD topology
+// or hipDeviceAttributePhysicalMultiProcessorCount (0 when unavailable).
+inline void q4_gpu_hip_resolve_units(const char * arch, int rt_mp, int phys_cu, int & out_cu, int & out_wgp) {
+    out_cu  = rt_mp > 0 ? rt_mp : 0;
+    out_wgp = 0;
+    if (rt_mp <= 0 || arch == nullptr) {
+        return;
+    }
+    const bool is_rdna = (std::strncmp(arch, "gfx10", 5) == 0) || (std::strncmp(arch, "gfx11", 5) == 0) ||
+                         (std::strncmp(arch, "gfx12", 5) == 0);
+    if (!is_rdna) {
+        return;
+    }
+    if (phys_cu > 0 && phys_cu == rt_mp) {
+        // Explicitly running in CU mode (1 CU per multiprocessor).
+        out_cu  = rt_mp;
+        out_wgp = 0;
+        return;
+    }
+    if (phys_cu > 0 && phys_cu == 2 * rt_mp) {
+        out_wgp = rt_mp;
+        out_cu  = phys_cu;
+        return;
+    }
+    // Fallback when physical CU count is unavailable (e.g. Windows HIP SDK): RDNA defaults to WGP mode (2 CUs/WGP).
+    out_wgp = rt_mp;
+    out_cu  = 2 * rt_mp;
+}
 
 // Normalizes hardware-probed fields and applies MAYA_Q4_GPU_N_SM_OVERRIDE and MAYA_Q4_GPU_SCALE.
 inline q4_gpu_caps q4_gpu_caps_finalize(q4_gpu_caps c) {
@@ -101,8 +258,28 @@ inline q4_gpu_caps q4_gpu_caps_finalize(q4_gpu_caps c) {
     if (c.smem_optin < c.smem_per_block) {
         c.smem_optin = c.smem_per_block;
     }
+    if (c.llc_bytes < c.l2_bytes) {
+        c.llc_bytes = c.l2_bytes;
+    }
+    if (c.lanes_per_cu <= 0) {
+        if (c.cc > 0) {
+            c.lanes_per_cu = (c.cc == 61 || c.cc >= 86) ? 128 : 64;
+        } else if (c.hw_n_wgp > 0) {
+            c.lanes_per_cu = 64;  // 64 FP32 lanes per RDNA CU (128 per WGP)
+        } else if (c.hw_n_sub_units > 0 && c.hw_n_cu > 0) {
+            const int per  = c.hw_n_sub_units / c.hw_n_cu;
+            c.lanes_per_cu = per > 0 ? per * (per >= 16 ? 8 : 16) : 128;
+        }
+    }
     if (c.cc >= 80) {
         c.has_sm80_mma = true;
+    }
+    const int tc_env = q4_fitq_tc_min_t_env();
+    if (tc_env > 0) {
+        c.fitq_tc_min_t = tc_env;
+    } else if (c.fitq_tc_min_t <= 0) {
+        // Derived from matrix-unit tile width: CUDA WMMA uses a 16-token fragment (T > 16), HIP/SYCL use 32-token tiles.
+        c.fitq_tc_min_t = (c.cc >= 70) ? 16 : 32;
     }
     c.scale_mode    = q4_gpu_scale_env();
     c.scale_enabled = (c.scale_mode == q4_gpu_scale_mode::on) ||

@@ -50,6 +50,9 @@ template <int NT, uint32_t TYPE> void q4s_gemm_f16_tc(sycl::queue & q, const q4a
 }  // namespace
 
 bool q4s_gemm_supported(uint32_t type) {
+    if (type == q4::T_I8G128) {
+        return true;
+    }
     int qk = 0, bytes = 0;
     return q4d_block_of(type, qk, bytes);
 }

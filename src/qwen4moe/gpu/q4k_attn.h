@@ -508,7 +508,7 @@ inline uint64_t q4k_attn_prep_check(const q4a_attn_prep & a) {
     q4k_attn_kv_check(a.kv, "attn_prep");
     const int      maxn = a.kv.hd > a.idim ? a.kv.hd : a.idim;
     const uint64_t lds  = 16u * (uint64_t) maxn * 4u;  // 16 groups of 16 (NT = 256)
-    if (a.nh <= 0 || a.n_rot < 0 || a.n_rot > a.kv.hd || a.n_rot % 2 != 0 ||
+    if (a.nh < 0 || a.n_rot < 0 || a.n_rot > a.kv.hd || a.n_rot % 2 != 0 ||
         (a.ih > 0 && (a.idim < a.n_rot || (a.kv.kv_type == q4a_kv_q8_0 && a.idim % 32 != 0))) || lds > Q4_LDS_MAX ||
         a.seq.T_cap <= 0) {
         throw q4::error("attn_prep: bad shape (nh " + std::to_string(a.nh) + ", hd " + std::to_string(a.kv.hd) +

@@ -14,11 +14,17 @@
 //                      [--vs KV]
 // Prints one line per setting and "RESULT: ok" when every setting equals the reference; --vs KV: the next tokens of
 // a reference run with another KV type, against the first.
+//
+//        q4_real_tiers --same-bits [--only CASE] [--gguf-dir DIR] [--gguf NAME] [--lean]
+// The cases of tests/qwen4moe/gpu/q4t_same_bits.h (placement by use, the drafter block's K/V-only step, the draft
+// head's prefix, RAM-held experts computed by the host) on the device, on models the test writes itself and the
+// tiny GGUF models of DIR (default bench/qwen4moe); needs no model file. Add -Itests/qwen4moe/gpu to the build line.
 
 #include "q4_backend.h"
 #include "q4_dev.h"
 #include "q4_model.h"
 #include "q4o.h"
+#include "gpu/q4t_same_bits.h"
 
 #include <algorithm>
 #include <chrono>
@@ -99,6 +105,31 @@ struct setting {
 }  // namespace
 
 int main(int argc, char ** argv) {
+    if (argc >= 2 && std::string(argv[1]) == "--same-bits") {
+        bool                skip_no_dev = false;
+        std::vector<char *> fwd;
+        fwd.push_back(argv[0]);
+        for (int i = 2; i < argc; ++i) {
+            if (std::string(argv[i]) == "--skip-if-no-device") {
+                skip_no_dev = true;
+            } else {
+                fwd.push_back(argv[i]);
+            }
+        }
+        if (skip_no_dev) {
+            try {
+                auto ops = q4::make_gpu_dev_ops(q4::gpu_backend_options{});
+                if (!ops || ops->n_devices() <= 0) {
+                    std::printf("q4_real_tiers --same-bits: skipped (no GPU device available)\n");
+                    return 77;
+                }
+            } catch (const std::exception & e) {
+                std::printf("q4_real_tiers --same-bits: skipped (%s)\n", e.what());
+                return 77;
+            }
+        }
+        return q4sb::run_all((int) fwd.size(), fwd.data(), 1, 2);  // (a device is fast: every setting)
+    }
     if (argc < 3) {
         std::fprintf(stderr, "usage: q4_real_tiers MODEL.gguf GOLDEN.q4o [--kv f16|q8|f32] [--prompt N] [--dec N] "
                              "[--fast] [--only NAME]... [--vs KV]\n");

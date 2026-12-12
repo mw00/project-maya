@@ -392,7 +392,8 @@ enum cudaDeviceAttr {
     cudaDevAttrMultiProcessorCount,
     cudaDevAttrMaxSharedMemoryPerBlockOptin,
     cudaDevAttrIntegrated,
-    cudaDevAttrCanUseHostPointerForRegisteredMem
+    cudaDevAttrCanUseHostPointerForRegisteredMem,
+    cudaDevAttrCooperativeLaunch = 8   // (6, 7 reserved in glm/maya_glm_sycl.h)
 };
 // (the engines' kernel classes go by NVIDIA's numbers: an Intel GPU takes the newest plain C++ class, 8.0; a
 //  "multiprocessor" - what the split counts are sized by - is taken as 8 execution units)
@@ -409,6 +410,7 @@ inline cudaError_t cudaDeviceGetAttribute(int* v, cudaDeviceAttr a, int) {
         case cudaDevAttrMaxSharedMemoryPerBlockOptin: *v = (int) d.get_info<sycl::info::device::local_mem_size>(); break;
         case cudaDevAttrIntegrated: *v = d.get_info<sycl::info::device::host_unified_memory>() ? 1 : 0; break;
         case cudaDevAttrCanUseHostPointerForRegisteredMem: *v = 0; break;   // (nothing is registered: cudaHostRegister)
+        case cudaDevAttrCooperativeLaunch: *v = 0; break;                   // (no grid-wide cooperative launch on SYCL)
     }
     return cudaSuccess;
 }
@@ -651,5 +653,8 @@ inline cudaError_t cudaDriverGetVersion(int* v) {
 }
 inline cudaError_t cudaDeviceGetPCIBusId(char* bus, int len, int) {
     if (len > 0) bus[0] = 0;
+    return cudaErrorNotSupported;
+}
+inline cudaError_t cudaLaunchCooperativeKernel(const void*, dim3, dim3, void**, size_t = 0, cudaStream_t = nullptr) {
     return cudaErrorNotSupported;
 }

@@ -352,8 +352,19 @@ class HipSetupTests(unittest.TestCase):
         self.assertIn("-DMAYA_ENABLE_CUDA=OFF", conf)
         self.assertIn("-DMAYA_PREFILL_MMQ=ON", conf)
         self.assertIn("-DCMAKE_HIP_ARCHITECTURES=gfx1100", conf)     # the chosen card's (#255)
+        self.assertIn("-DQ4_HIP_ARCHITECTURES=gfx1100", conf)        # qwen4moe targets only the chosen card(s) (#1614)
         self.assertEqual(env["ROCM_PATH"], str(self.rocm))
         self.assertEqual(meta["backend"], "hip")
+
+    def test_hip_build_passes_q4_hip_architectures_for_multiple_archs(self):
+        pc = dict(maya.check_pc(self.a), archs=["gfx1100", "gfx1151"])
+        maya.BUILD.mkdir()
+        with patch.object(maya, "pick_cmake", return_value="cmake"), \
+                patch.object(maya, "cmake_steps", return_value=None) as build:
+            maya.compile_engine_hip(pc, self.root / "llama", "source-sha", target="maya-qwen4moe")
+        conf = build.call_args.args[0]
+        self.assertIn("-DCMAKE_HIP_ARCHITECTURES=gfx1100;gfx1151", conf)
+        self.assertIn("-DQ4_HIP_ARCHITECTURES=gfx1100;gfx1151", conf)
 
     def test_refresh_compiles_a_target_the_new_source_has_not_built(self):
         # #664: after a git pull, starting GLM compiled build-hip/maya and stamped the new source with targets
@@ -791,6 +802,106 @@ class HipSetupTests(unittest.TestCase):
                     patch.object(maya.shutil, "which", return_value=None):
                 self.assertEqual(maya.installed_hip_info(), str(Path(d) / "AMD/ROCm/7.2/bin/hipInfo.exe"))
 
+    def test_amd_drm_cards_reads_sysfs_vendor_and_driver(self):
+        with tempfile.TemporaryDirectory() as d:
+            drm = Path(d) / "drm"
+            drv_amd = Path(d) / "drivers/amdgpu"
+            drv_rad = Path(d) / "drivers/radeon"
+            drv_amd.mkdir(parents=True)
+            drv_rad.mkdir(parents=True)
+            # AMD card with known PCI id (744c -> gfx1100) and amdgpu driver
+            c0 = drm / "card0/device"
+            c0.mkdir(parents=True)
+            (c0 / "vendor").write_text("0x1002\n")
+            (c0 / "device").write_text("0x744c\n")
+            (c0 / "driver").symlink_to(drv_amd)
+            # AMD card with unknown PCI id and legacy radeon driver
+            c1 = drm / "card1/device"
+            c1.mkdir(parents=True)
+            (c1 / "vendor").write_text("0x1002\n")
+            (c1 / "device").write_text("0x67df\n")
+            (c1 / "driver").symlink_to(drv_rad)
+            # Intel card: ignored
+            c2 = drm / "card2/device"
+            c2.mkdir(parents=True)
+            (c2 / "vendor").write_text("0x8086\n")
+            (c2 / "device").write_text("0xe20b\n")
+            # AMD APU with known PCI id (1586 -> gfx1151, not in AMD_NAMES) and amdgpu driver
+            c3 = drm / "card3/device"
+            c3.mkdir(parents=True)
+            (c3 / "vendor").write_text("0x1002\n")
+            (c3 / "device").write_text("0x1586\n")
+            (c3 / "driver").symlink_to(drv_amd)
+            # Connector symlink directory (card0-DP-1): ignored
+            (drm / "card0-DP-1/device").mkdir(parents=True)
+            cards = maya.S.amd_drm_cards(drm)
+        self.assertEqual([(c["card"], c["device"], c["arch"], c["driver"], c["name"]) for c in cards],
+                         [("card0", "744c", "gfx1100", "amdgpu", "AMD Radeon RX 7900 series (gfx1100)"),
+                          ("card1", "67df", "", "radeon", "AMD GPU (1002:67df)"),
+                          ("card3", "1586", "gfx1151", "amdgpu", "AMD Radeon (gfx1151)")])
+
+    def test_check_pc_reports_unsupported_amd_gpu(self):
+        # An AMD-only Linux PC whose card is not in HIP_ARCHS falls back to backend="cuda" in first_run_backend();
+        # check_pc must name the detected AMD card and say it is not supported by Maya's HIP build.
+        rx7800 = {"index": 0, "arch": "gfx1101", "vendor": "amd", "name": "AMD Radeon RX 7800 XT", "vram_gb": 16}
+        a = SimpleNamespace(backend="cuda", gpu=None, gpus=None, no_vision=False, env=[], check=False, yes=True)
+        for family in ("qwen", "hy4"):
+            with self.subTest(family=family), \
+                    patch.object(maya.S, "gpus", return_value=[]), \
+                    patch.object(maya.S, "amd_gpus", return_value=[rx7800]), \
+                    patch.object(maya, "fail", side_effect=SystemExit(1)) as stop:
+                with self.assertRaises(SystemExit):
+                    maya.check_pc(a, family)
+            msg, hint = stop.call_args.args[:2]
+            self.assertIn("no NVIDIA GPU found", msg)
+            self.assertIn("gfx1101", msg)
+            self.assertIn("not supported by Maya's HIP build", msg)
+            self.assertIn("docs/AMD_MAYA.md", hint)
+
+    def test_check_pc_reports_supported_amd_gpu_when_backend_is_cuda(self):
+        a = SimpleNamespace(backend="cuda", gpu=None, gpus=None, no_vision=False, env=[], check=False, yes=True)
+        with patch.object(maya.S, "gpus", return_value=[]), \
+                patch.object(maya.S, "amd_gpus", return_value=[self.gpus[0]]), \
+                patch.object(maya, "fail", side_effect=SystemExit(1)) as stop:
+            with self.assertRaises(SystemExit):
+                maya.check_pc(a, "hy4")
+        msg, hint = stop.call_args.args[:2]
+        self.assertIn("supported AMD GPU is present", msg)
+        self.assertIn("gfx1100", msg)
+        self.assertIn("--backend hip", hint)
+
+    def test_check_pc_and_hip_report_missing_kfd_when_drm_lists_amd_gpu(self):
+        drm_card = [{"card": "card1", "device": "744c", "arch": "gfx1100", "driver": "amdgpu",
+                     "name": "AMD Radeon RX 7900 series (gfx1100)"}]
+        for backend in ("cuda", "hip"):
+            a = SimpleNamespace(backend=backend, gpu=None, gpus=None, no_vision=False, env=[], check=False, yes=True)
+            with self.subTest(backend=backend), \
+                    patch.object(maya.S, "gpus", return_value=[]), \
+                    patch.object(maya.S, "amd_gpus", return_value=[]), \
+                    patch.object(maya.S, "amd_drm_cards", return_value=drm_card), \
+                    patch.object(maya, "fail", side_effect=SystemExit(1)) as stop:
+                with self.assertRaises(SystemExit):
+                    maya.check_pc(a, "hy4")
+            msg, hint = stop.call_args.args[:2]
+            self.assertIn("/sys/class/drm", msg)
+            self.assertIn("/sys/class/kfd/kfd/topology/nodes", msg)
+            self.assertIn("CONFIG_HSA_AMD", hint)
+
+    def test_existing_cpu_config_runs_first_run_backend_on_amd_pc(self):
+        # A saved CPU-only Qwen4 config must not pin subsequent setups on an AMD PC to backend="cuda".
+        cpu_cfg = self.root / "maya-qwen4-ud-iq1_s.json"
+        cpu_cfg.write_text(json.dumps({"backend": "cpu", "exe": str(self.root / "build-cpu/maya-qwen4moe")}))
+        with patch.object(maya, "configs", return_value=[cpu_cfg]), \
+                patch.dict(os.environ, MAYA_SH="1"), \
+                patch.object(sys, "argv", ["maya.py", "--check", "--model", "hy4-flash-maya-xs"]), \
+                patch.object(maya.S, "gpus", return_value=[]), \
+                patch.object(maya.S, "amd_gpus", return_value=[self.gpus[0]]), \
+                patch.object(maya, "apple_silicon", return_value=False), \
+                patch.object(maya, "check_pc", return_value={"backend": "hip", "gpus": [self.gpus[0]]}) as check, \
+                patch.object(maya, "hy4_fit_step", return_value=None):
+            self.assertEqual(maya.main(), 0)
+        self.assertEqual(check.call_args.args[0].backend, "hip")
+
 
 class ConfigsTests(unittest.TestCase):
     def test_dashboard_settings_beside_a_config_are_not_a_config(self):
@@ -1040,7 +1151,8 @@ class WindowsHipSetupTests(unittest.TestCase):
                      f"-DCMAKE_HIP_COMPILER={root}/lib/llvm/bin/clang++.exe",
                      f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root}",
                      "-DMAYA_ENABLE_HIP=ON", "-DMAYA_ENABLE_CUDA=OFF", "-DMAYA_PREFILL_MMQ=ON",
-                     "-DMAYA_PORTABLE=ON", "-DCMAKE_HIP_ARCHITECTURES=gfx1151"):
+                     "-DMAYA_PORTABLE=ON", "-DCMAKE_HIP_ARCHITECTURES=gfx1151",
+                     "-DQ4_HIP_ARCHITECTURES=gfx1151"):
             self.assertIn(want, conf)
         if " " not in root:
             self.assertIn(f"-DCMAKE_HIP_FLAGS=--rocm-path={root} --rocm-device-lib-path={root}/lib/llvm/amdgcn/bitcode",

@@ -2890,13 +2890,46 @@ void test_parallel() {
         bo.n_seq_max = 2;
         engine      e(bo, [](q4::serve_options & o) { o.parallel = 2; });
         const ids_t p = prompt_of(61, 12);
-        // a GEN with no rid: an engine-wide ERR, and the mode goes on
+        // a GEN with no rid: an engine-wide ERR (and logged to stderr), and the mode goes on
         e.send(gen_line(4, p, NO_END));
         CHECK(e.pin.wait_drained());
         mlines m0 = collect_multi(e, 1, 2.0);
         CHECK(m0.dones == 0);
         CHECKF(m0.other.size() == 1 && m0.other[0] == "ERR this engine runs several conversations: GEN needs rid=<id>",
                "%s", m0.other.empty() ? "" : m0.other[0].c_str());
+        {
+            bool logged = false;
+            for (const auto & l : e.plog.all()) {
+                if (l.text.find("refused a request:") != std::string::npos &&
+                    l.text.find("GEN needs rid=<id>") != std::string::npos) {
+                    logged = true;
+                }
+            }
+            CHECKF(logged, "missing rid refusal was not logged to stderr");
+        }
+        // non-numeric, negative and empty rid= values: refused on stdout with the bad token named and logged to stderr
+        for (const char * bad : {"rid=w", "rid=-1", "rid="}) {
+            e.send(gen_line(4, p, std::string(NO_END) + " " + bad));
+            CHECK(e.pin.wait_drained());
+            mlines mbad = collect_multi(e, 1, 0.5);
+            const std::string want =
+                std::string("ERR this engine runs several conversations: GEN needs rid=<id> (a whole number, 0 up; got '") +
+                bad + "')";
+            CHECK(mbad.dones == 0);
+            CHECKF(mbad.other.size() == 1 && mbad.other[0] == want, "got '%s', want '%s'",
+                   mbad.other.empty() ? "" : mbad.other[0].c_str(), want.c_str());
+            bool logged = false;
+            for (const auto & l : e.plog.all()) {
+                if (l.text.find("refused a request:") != std::string::npos && l.text.find(bad) != std::string::npos) {
+                    logged = true;
+                }
+            }
+            CHECKF(logged, "bad %s refusal was not logged to stderr", bad);
+        }
+        // a single valid numeric rid=0 with the other slot idle answers at once
+        e.send(gen_line(4, p, std::string(NO_END) + " rid=0"));
+        mlines m0ok = collect_multi(e, 1);
+        check_multi(m0ok.by[0], p.size(), 4, "single rid=0 after bad rid refusals");
         e.send(gen_line(4, p, std::string(NO_END) + " rid=1"));
         mlines ma = collect_multi(e, 1);
         check_multi(ma.by[1], p.size(), 4, "after a GEN with no rid");
@@ -3058,6 +3091,31 @@ void test_parallel_watchdog() {
     mlines m2 = collect_multi(e, 1);
     CHECKF(m2.by[2].finish() == "length", "the second: %s", m2.by[2].finish().c_str());
     CHECKF(h->size() == 0, "%zu watchdog lines for a request after an idle", h->size());
+    // rid=0 (tools/maya_bench.py's id) is watched like any other id: a held step triggers the watchdog once
+    gate held;
+    held.close();
+    e.be.on_step = [&held, &p](int32_t, int64_t len, int64_t) {
+        if (len == (int64_t) p.size() + 3) {
+            held.pass();
+        }
+    };
+    e.send(gen_line(8, p, std::string(NO_END) + " rid=0"));
+    CHECK(held.wait_held());
+    std::this_thread::sleep_for(std::chrono::milliseconds(800));
+    held.release();
+    mlines m0 = collect_multi(e, 1);
+    CHECKF(m0.by[0].finish() == "length", "rid=0 held: %s", m0.by[0].finish().c_str());
+    CHECKF(h->size() == 1, "%zu watchdog lines for held rid=0", h->size());
+    if (h->size() == 1) {
+        std::lock_guard<std::mutex> lk(h->m);
+        const std::string &         l = h->lines[0];
+        CHECKF(l.find("issue #29") != std::string::npos && l.find("request 0 ") != std::string::npos &&
+                   l.rfind("maya-qwen4moe: ", 0) == 0,
+               "%s", l.c_str());
+    }
+    e.be.on_step = nullptr;
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));  // (idle after rid=0: no second firing)
+    CHECKF(h->size() == 1, "%zu watchdog lines while idle after rid=0", h->size());
 }
 
 }  // namespace

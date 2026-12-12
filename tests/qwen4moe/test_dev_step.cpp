@@ -17,7 +17,9 @@
 
 #include "gpu/q4a_common.h"
 #include "q4_dev.h"
+#include "q4_dev_forward.h"
 #include "q4_dev_step.h"
+#include "q4_dev_weights.h"
 #include "q4_gguf.h"
 #include "q4_model.h"
 #include "q4_quant.h"
@@ -1132,6 +1134,179 @@ void test_wait_and_arena() {
     CHECK(throws([&] { a.take(8, 3); }));
 }
 
+void test_tc_budget() {
+    const std::string path = "bench/qwen4moe/q4tiny-full.gguf";
+    if (!std::ifstream(path)) {
+        return;
+    }
+    auto               m       = q4::model::load(path);
+    const q4_tc_budget b_small = q4_dev_tc_budget(*m, 8, 64, true, false);
+    CHECK(b_small.bytes() == 0);
+    const q4_tc_budget b_nohead = q4_dev_tc_budget(*m, 2048, 131072, false, false);
+    const q4_tc_budget b_2048   = q4_dev_tc_budget(*m, 2048, 131072, true, false);
+    CHECK(b_2048.w16 == (32ULL << 20));  // clamped at 32M uint16s (64 MiB each for w16 and w16_lo)
+    CHECK(b_2048.x16 >= b_2048.x16_lo && b_2048.x16_lo > 0);
+    CHECK(b_2048.wr >= b_nohead.wr && b_2048.wr <= 32768ULL);
+    CHECK(b_2048.cs > 0 && b_2048.hcg > 0);
+    const uint64_t expect_bytes = (2u * b_2048.w16 + b_2048.x16 + b_2048.x16_lo) * sizeof(uint16_t) +
+                                  (b_2048.wr + b_2048.cs + b_2048.hcg) * sizeof(float);
+    CHECK(b_2048.bytes() == expect_bytes);
+    const q4_tc_budget b_mtp = q4_dev_tc_budget(*m, 2048, 131072, true, true);
+    CHECK(b_mtp.x16_lo >= b_2048.x16_lo);
+    CHECK(b_mtp.bytes() >= b_2048.bytes());
+    std::printf("tc_budget: T=2048 ctx=131072 -> %.1f MiB (non-head %.1f MiB, with MTP %.1f MiB)\n",
+                (double) b_2048.bytes() / (1024.0 * 1024.0), (double) b_nohead.bytes() / (1024.0 * 1024.0),
+                (double) b_mtp.bytes() / (1024.0 * 1024.0));
+}
+
+void test_slab_upload() {
+    const std::string path = "bench/qwen4moe/q4tiny-full.gguf";
+    if (!std::ifstream(path)) {
+        return;
+    }
+    auto m = q4::model::load(path);
+    struct slab_ops : poll_ops {
+        uint64_t max_alloc_bytes = 1ULL << 30;
+        size_t   dev_allocs      = 0;
+        size_t   live_dev_allocs = 0;
+        uint64_t largest_dev     = 0;
+        q4_dev_info info(int) const override {
+            q4_dev_info di;
+            di.max_alloc = max_alloc_bytes;
+            return di;
+        }
+        void * alloc(int, size_t n, q4_mem kind) override {
+            if (kind == q4_mem::device) {
+                ++dev_allocs;
+                ++live_dev_allocs;
+                largest_dev = std::max<uint64_t>(largest_dev, (uint64_t) n);
+            }
+            return ::operator new(n);
+        }
+        void release(int, void * p, q4_mem kind) override {
+            if (kind == q4_mem::device && p != nullptr) {
+                --live_dev_allocs;
+            }
+            ::operator delete(p);
+        }
+        void copy(const q4_launch &, void * dst, const void * src, size_t n) override { std::memcpy(dst, src, n); }
+    };
+
+    // Case 1: split-tier tables with large max_alloc -> all raw matrices, experts, and tables pack into 1 raw slab
+    // (plus 1 vector pool), matching p.dev_bytes[0] with zero per-tensor fragmentation.
+    q4w_options wo;
+    wo.expert_tables = true;
+    q4w_plan p       = q4w_make_plan(*m, wo);
+    size_t   n_exp_tensors = 0;
+    size_t   n_res_total   = 0;
+    uint64_t max_item      = 0;
+    for (q4w_layer & L : p.host.layers) {
+        for (size_t x = 0; x < L.expert_tier.size(); ++x) {
+            if ((x & 1u) != 0) {
+                L.expert_tier[x] = q4w_tier::ram;
+            }
+        }
+    }
+    for (const q4w_tensor & e : p.tensors) {
+        if (e.kind == q4w_kind::raw) {
+            if (e.experts && e.slots) {
+                ++n_exp_tensors;
+                const uint64_t stride = (e.expert_bytes + 255u) & ~uint64_t{255};
+                max_item              = std::max(max_item, stride);
+                for (q4w_tier t : p.host.layers[(size_t) e.layer].expert_tier) {
+                    n_res_total += (t == q4w_tier::vram ? 1u : 0u);
+                }
+            } else {
+                max_item = std::max<uint64_t>(max_item, (e.bytes + 255u) & ~uint64_t{255});
+            }
+        }
+    }
+    CHECK(n_exp_tensors > 0 && n_res_total > 2 * n_exp_tensors);
+
+    slab_ops ops1;
+    q4w_upload(ops1, p);
+    bool has_vec = false;
+    for (const q4w_tensor & e : p.tensors) {
+        if (e.kind == q4w_kind::vec) {
+            has_vec = true;
+        }
+    }
+    CHECK(ops1.dev_allocs == (has_vec ? 2u : 1u));
+    for (const q4w_tensor & e : p.tensors) {
+        if (e.kind != q4w_kind::raw) {
+            continue;
+        }
+        if (!e.experts || !e.slots) {
+            CHECK(e.dptr != nullptr);
+            CHECK(std::memcmp(e.dptr, e.t->data, (size_t) e.bytes) == 0);
+            continue;
+        }
+        const auto &   tiers  = p.host.layers[(size_t) e.layer].expert_tier;
+        const uint64_t stride = (e.expert_bytes + 255u) & ~uint64_t{255};
+        uint8_t *      base   = nullptr;
+        uint64_t       k      = 0;
+        for (size_t x = 0; x < tiers.size(); ++x) {
+            if (tiers[x] == q4w_tier::vram) {
+                CHECK(e.expert_ptrs[x] != nullptr);
+                if (base == nullptr) {
+                    base = e.expert_ptrs[x];
+                }
+                CHECK(e.expert_ptrs[x] == base + k * stride);
+                CHECK(std::memcmp(e.expert_ptrs[x], e.t->data + (uint64_t) x * e.expert_bytes,
+                                  (size_t) e.expert_bytes) == 0);
+                ++k;
+            } else {
+                CHECK(e.expert_ptrs[x] == nullptr);
+            }
+        }
+        CHECK(e.dtable != nullptr);
+        std::vector<uint64_t> tab(tiers.size(), 0);
+        std::memcpy(tab.data(), e.dtable, tiers.size() * sizeof(uint64_t));
+        for (size_t x = 0; x < tiers.size(); ++x) {
+            CHECK(tab[x] == (uint64_t) (uintptr_t) e.expert_ptrs[x]);
+        }
+    }
+    q4w_release(ops1, p);
+    CHECK(ops1.live_dev_allocs == 0);
+
+    // Case 2: tight max_alloc (2 * max_item) -> splits cleanly into multiple bounded slabs <= max_alloc, byte-exact.
+    q4w_plan p2 = q4w_make_plan(*m, wo);
+    for (q4w_layer & L : p2.host.layers) {
+        for (size_t x = 0; x < L.expert_tier.size(); ++x) {
+            if ((x & 1u) != 0) {
+                L.expert_tier[x] = q4w_tier::ram;
+            }
+        }
+    }
+    slab_ops ops2;
+    ops2.max_alloc_bytes = 2u * max_item;
+    q4w_upload(ops2, p2);
+    CHECK(ops2.largest_dev <= ops2.max_alloc_bytes);
+    CHECK(ops2.dev_allocs > ops1.dev_allocs && ops2.dev_allocs < n_res_total);
+    for (const q4w_tensor & e : p2.tensors) {
+        if (e.kind != q4w_kind::raw) {
+            continue;
+        }
+        if (!e.experts || !e.slots) {
+            CHECK(e.dptr != nullptr);
+            CHECK(std::memcmp(e.dptr, e.t->data, (size_t) e.bytes) == 0);
+            continue;
+        }
+        const auto & tiers = p2.host.layers[(size_t) e.layer].expert_tier;
+        for (size_t x = 0; x < tiers.size(); ++x) {
+            if (tiers[x] == q4w_tier::vram) {
+                CHECK(e.expert_ptrs[x] != nullptr);
+                CHECK(std::memcmp(e.expert_ptrs[x], e.t->data + (uint64_t) x * e.expert_bytes,
+                                  (size_t) e.expert_bytes) == 0);
+            }
+        }
+    }
+    q4w_release(ops2, p2);
+    CHECK(ops2.live_dev_allocs == 0);
+    std::printf("slab_upload: %zu resident experts across %zu tensors -> %zu allocs (tight max_alloc -> %zu, max %.1f KiB)\n",
+                n_res_total, n_exp_tensors, ops1.dev_allocs, ops2.dev_allocs, (double) ops2.largest_dev / 1024.0);
+}
+
 }  // namespace
 
 int main() {
@@ -1142,6 +1317,8 @@ int main() {
         test_cells();
         test_wait_and_arena();
         test_state_kv();
+        test_tc_budget();
+        test_slab_upload();
         test_builder_inputs();
         test_rope_and_inputs(&n_vals);
     } catch (const std::exception & ex) {

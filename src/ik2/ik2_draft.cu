@@ -419,6 +419,10 @@ struct Drafter {
     const int8_t* head_q8 = nullptr;      // the target's head as planar Q8_0 (set_head_q8): the base logits through it
     const uint16_t* head_q8d = nullptr;
     bool head_tiles = true;               // its product on the tensor cores (q8_tile: sm_80 on), else mv_q8p_cols
+#ifdef MAYA_USE_HIP
+    const uint8_t* head_raw = nullptr;    // the target's quantized head blocks (e.g. Q6_K): zero-copy base logits
+    int head_raw_type = 0;
+#endif
     int* shortlist = nullptr;
     float* shortlist_scores = nullptr;
     cublasHandle_t blas;
@@ -577,6 +581,10 @@ void gemm_bf(Drafter* d, const uint16_t* W, int N, int K, const uint16_t* X, int
 #ifdef MAYA_USE_HIP   // (AMD: the BLAS's kernels for 8 rows read the weights at a fifth of the bus - the drafter's
                         //  block on a kernel of ours, the weights read once; the drafts only, never an answer)
     if (k::gemm_bf16_cols(W, N, K, X, T, Y, ldy, d->s)) return;
+    if (!k::hip_blas_ok()) {
+        k::rdna_gemm_bf16(W, N, K, X, T, Y, ldy, d->s);
+        return;
+    }
 #endif
     const float one = 1.0f, zero = 0.0f;
     cb(cublasGemmEx(d->blas, CUBLAS_OP_T, CUBLAS_OP_N, N, T, K, &one, W, CUDA_R_16BF, K, X, CUDA_R_16BF, K, &zero, Y,
@@ -586,6 +594,10 @@ void gemm_bf(Drafter* d, const uint16_t* W, int N, int K, const uint16_t* X, int
 void gemm_h(Drafter* d, const uint16_t* W, int N, int K, const void* X, int T, float* Y, int ldy) {
 #ifdef MAYA_USE_HIP   // (AMD: no FP16-in F32-out product in the BLAS - the kernel of gemm_bf, reading FP16; drafts only)
     if (k::gemm_f16_cols(W, N, K, (const uint16_t*) X, T, Y, ldy, d->s)) return;
+    if (!k::hip_blas_ok()) {
+        k::rdna_gemm_f16(W, N, K, (const uint16_t*) X, T, Y, ldy, 0.0f, d->s);
+        return;
+    }
 #endif
     const float one = 1.0f, zero = 0.0f;
     cb(cublasGemmEx(d->blas, CUBLAS_OP_T, CUBLAS_OP_N, N, T, K, &one, W, CUDA_R_16F, K, X, CUDA_R_16F, K, &zero, Y,
@@ -923,8 +935,9 @@ Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cuda
 }
 
 namespace {
-// the fold, the head's rows a chunk at a time as F32 from lm_f16 (FP16 [n_rows][C]) or from planar Q8_0 (q8, q8d)
-void fold_impl(Drafter* d, const uint16_t* lm_f16, const int8_t* q8, const uint16_t* q8d, int n_rows) {
+// the fold, the head's rows a chunk at a time as F32 from lm_f16 (FP16 [n_rows][C]), planar Q8_0, or raw blocks
+void fold_impl(Drafter* d, const uint16_t* lm_f16, const int8_t* q8, const uint16_t* q8d, int raw_type,
+               const uint8_t* raw, int n_rows) {
     const int C = d->C, R = d->R;
     if (!d->sub_h.empty() && lm_f16 && (int) d->sub_h.size() < n_rows) {   // (the draft vocabulary's rows of the head)
         Track kept(&d->mem);
@@ -958,6 +971,8 @@ void fold_impl(Drafter* d, const uint16_t* lm_f16, const int8_t* q8, const uint1
     cu(cudaMemcpy(dhb, hb.data(), hb.size() * sizeof(float), cudaMemcpyHostToDevice), "fold");
     const int chunk = std::min(kFoldChunk, std::max(1, n_rows));
     float* dlm = dalloc<float>((size_t) chunk * C);
+    uint16_t* dlm16 = raw ? dalloc<uint16_t>((size_t) chunk * C) : nullptr;
+    const size_t raw_rb = raw ? (size_t) C / k::block_values(raw_type) * k::block_bytes(raw_type) : 0;
     float* dfw = dalloc<float>((size_t) R * chunk);
     float* dfb = dalloc<float>(chunk);
     {
@@ -972,14 +987,22 @@ void fold_impl(Drafter* d, const uint16_t* lm_f16, const int8_t* q8, const uint1
         const size_t elems = (size_t) m * C;
         if (lm_f16)
             MAYA_LAUNCH((unsigned) ((elems + 255) / 256), 256, d->s, f16_to_f32_kernel)(lm_f16 + (size_t) r0 * C, elems, dlm);
-        else
+        else if (raw) {
+            k::decode_f16(raw_type, raw + (size_t) r0 * raw_rb, elems, dlm16, d->s);
+            MAYA_LAUNCH((unsigned) ((elems + 255) / 256), 256, d->s, f16_to_f32_kernel)(dlm16, elems, dlm);
+        } else
             MAYA_LAUNCH((unsigned) ((elems + 255) / 256), 256, d->s, q8p_f32_kernel)(q8 + (size_t) r0 * C,
                                                                                q8d + (size_t) r0 * C / 32, elems, dlm);
-        cb(cublasSgemm(d->blas, CUBLAS_OP_T, CUBLAS_OP_N, m, R, C, &one, dlm, C, dht, C, &zero, dfw, m), "fold w");
 #ifdef MAYA_USE_HIP
+        if (!k::hip_blas_ok()) {
+            k::rdna_gemm_f32_nt(dlm, C, dht, C, m, R, C, dfw, m, d->s);
+        } else {
+            cb(cublasSgemm(d->blas, CUBLAS_OP_T, CUBLAS_OP_N, m, R, C, &one, dlm, C, dht, C, &zero, dfw, m), "fold w");
+        }
         MAYA_LAUNCH((unsigned) m, kFoldGemvThreads, d->s, fold_gemv_kernel)(dlm, C, dhb, dfb);
         cu(cudaGetLastError(), "fold b");
 #else
+        cb(cublasSgemm(d->blas, CUBLAS_OP_T, CUBLAS_OP_N, m, R, C, &one, dlm, C, dht, C, &zero, dfw, m), "fold w");
         cb(cublasSgemv(d->blas, CUBLAS_OP_T, C, m, &one, dlm, C, dhb, 1, &zero, dfb, 1), "fold b");
 #endif
         if (d->shortlist)
@@ -990,6 +1013,7 @@ void fold_impl(Drafter* d, const uint16_t* lm_f16, const int8_t* q8, const uint1
         k::to_f16(dfb, (size_t) m, d->fold_b + r0, d->s);
     }
     cu(cudaStreamSynchronize(d->s), "fold");
+    if (dlm16) cudaFree(dlm16);
     cudaFree(dht), cudaFree(dhb), cudaFree(dlm), cudaFree(dfw), cudaFree(dfb);
     d->vram += ((size_t) R + 1) * n_rows * 2 + (size_t) (kBlock - 1) * n_rows * 4;
     const bool want_i8 = !(getenv("IK2_DRAFT_FOLD") && std::string(getenv("IK2_DRAFT_FOLD")) == "f16");
@@ -1028,8 +1052,11 @@ void fold_impl(Drafter* d, const uint16_t* lm_f16, const int8_t* q8, const uint1
 }
 }  // namespace
 
-void fold(Drafter* d, const uint16_t* lm_f16, int n_rows) { fold_impl(d, lm_f16, nullptr, nullptr, n_rows); }
-void fold_q8(Drafter* d, const int8_t* q8, const uint16_t* q8d, int n_rows) { fold_impl(d, nullptr, q8, q8d, n_rows); }
+void fold(Drafter* d, const uint16_t* lm_f16, int n_rows) { fold_impl(d, lm_f16, nullptr, nullptr, 0, nullptr, n_rows); }
+void fold_q8(Drafter* d, const int8_t* q8, const uint16_t* q8d, int n_rows) { fold_impl(d, nullptr, q8, q8d, 0, nullptr, n_rows); }
+#ifdef MAYA_USE_HIP
+void fold_raw(Drafter* d, int type, const uint8_t* raw, int n_rows) { fold_impl(d, nullptr, nullptr, nullptr, type, raw, n_rows); }
+#endif
 
 void write_context(Drafter* d, const float* taps, int ld, int r0, int m, int pos0) {
     const int C = d->C, KD = d->KV * 128;
@@ -1152,13 +1179,20 @@ void propose_launches(Drafter* d, int anchor, const float* anchor_h, int P, cons
     k::add(d->x, d->res, TC, d->res, d->s);
     k::rms(d->res, d->norm, T, C, d->eps, d->h, d->s);   // the draft hidden, rows 1 .. 7 used
     // base logits of rows 1 .. 7 through the target's head
-    k::to_f16(d->h + C, (size_t) proposals * C, (uint16_t*) d->x16, d->s);
-    if (d->head_q8 && !d->head_tiles)
-        k::mv_q8p_cols(d->head_q8, d->head_q8d, n_rows, C, d->h + C, C, proposals, d->base, n_rows, d->s);
-    else if (d->head_q8)
-        k::q8_tile(d->head_q8, d->head_q8d, n_rows, C, (const uint16_t*) d->x16, proposals, d->base, n_rows, d->s);
-    else
-        gemm_h(d, lm_f16, n_rows, C, d->x16, proposals, d->base, n_rows);
+#ifdef MAYA_USE_HIP
+    if (d->head_raw) {
+        k::mv_blocks_rows(d->head_raw_type, d->head_raw, n_rows, C, d->h + C, C, proposals, d->base, n_rows, d->s);
+    } else
+#endif
+    {
+        k::to_f16(d->h + C, (size_t) proposals * C, (uint16_t*) d->x16, d->s);
+        if (d->head_q8 && !d->head_tiles)
+            k::mv_q8p_cols(d->head_q8, d->head_q8d, n_rows, C, d->h + C, C, proposals, d->base, n_rows, d->s);
+        else if (d->head_q8)
+            k::q8_tile(d->head_q8, d->head_q8d, n_rows, C, (const uint16_t*) d->x16, proposals, d->base, n_rows, d->s);
+        else
+            gemm_h(d, lm_f16, n_rows, C, d->x16, proposals, d->base, n_rows);
+    }
     const int shortlist_n = (n_vocab + 31) / 32;
     if (d->shortlist)
         MAYA_LAUNCH(dim3((n_vocab + 127) / 128, proposals), 128, d->s, draft_shortlist)(
@@ -1191,7 +1225,12 @@ void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_
     // (IK2_DRAFT_GRAPH=0: its launches one by one.  A drafter of ~75 short launches a step: queueing them took the
     //  host 0.75 ms of a 2.7 ms step, the GPU waiting in between; recorded, a step is its kernels' 2.1 ms)
     static const bool graph_on = !(getenv("IK2_DRAFT_GRAPH") && !atoi(getenv("IK2_DRAFT_GRAPH")));
-    const bool can = graph_on && d->q8 && d->head_q8 && d->head_tiles && !d->shortlist && proposals >= 1 &&
+#ifdef MAYA_USE_HIP
+    const bool head_graph_ok = (d->head_q8 != nullptr) || (d->head_raw != nullptr);
+#else
+    const bool head_graph_ok = d->head_q8 && d->head_tiles;
+#endif
+    const bool can = graph_on && d->q8 && head_graph_ok && !d->shortlist && proposals >= 1 &&
                      proposals < kBlock && (2 * d->R + 2 * d->C) % 256 == 0 &&
                      (!d->graph_anchor || (d->graph_anchor == anchor_h && d->graph_rows == n_rows &&
                                            d->graph_vocab == n_vocab)) &&
@@ -1260,6 +1299,12 @@ void set_head_q8(Drafter* d, const int8_t* q8, const uint16_t* q8d) {
     d->head_tiles = major >= 8;   // (no mma.sync m16n8k16 before Ampere)
 #endif
 }
+#ifdef MAYA_USE_HIP
+void set_head_raw(Drafter* d, int type, const uint8_t* raw) {
+    d->head_raw = raw;
+    d->head_raw_type = type;
+}
+#endif
 
 namespace {
 // save_context / load_context: each layer's K then V rows of positions pos - w .. pos - 1 (w = min(pos, cap)), in

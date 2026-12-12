@@ -27,18 +27,47 @@
     X(Q4_K) X(Q5_K) X(Q6_K) X(Q8_0) X(IQ4_XS) X(IQ3_S) X(IQ3_XXS) X(IQ2_XXS) X(IQ2_XS) X(IQ2_S) X(IQ1_M) X(IQ1_S)  \
     X(BF16) X(F16) X(F32) X(MXFP4) X(Q4_0) X(Q4_1) X(Q5_0) X(Q5_1) X(Q2_K) X(Q3_K) X(IQ4_NL) X(F8_E4M3) X(NVFP4)
 
+// Per-slice device metadata for FITQ 1.0 matrices (both 2-D and 3-D routed experts). Plain POD struct read by host and
+// every GPU compiler with zero vendor headers. All byte offsets are relative to the slice's contiguous span base
+// pointer (w.data for a 2-D weight, w.experts[e] for a 3-D routed expert).
+struct q4_fitq_slice_desc {
+    const uint32_t * in_signs      = nullptr;     // device pointer [ceil(n_in/32)], nullptr iff rot_in == 1
+    const int32_t *  rows_map      = nullptr;     // device pointer [n_out/row_block], nullptr if identity
+    const int32_t *  in_perm       = nullptr;     // device pointer [n_in], nullptr if identity
+    uint64_t         off_streams   = 0;           // byte offset of packed streams or plain8 u8 inside slice span
+    uint64_t         off_s_row     = 0;           // byte offset of fp16 s_row[raw_n_out] inside slice span
+    uint64_t         off_out_signs = UINT64_MAX;  // byte offset of u32 out_signs inside slice span (UINT64_MAX: none)
+    float            unit          = 1.0f;        // record unit (1.0f for plain8)
+    int32_t          centre256     = 32768;       // code centre * 256 (32768 for plain8)
+    int32_t          rot_in        = 1;           // power of 2 dividing n_in (1..4096)
+    int32_t          rot_out       = 1;           // power of 2 dividing n_out (1..128)
+    int32_t          raw_n_out     = 0;           // stored output rows in the underlying FITQ record
+    int32_t          row_block     = 0;           // rows_map block size (0 if rows_map == nullptr)
+    int8_t           code          = -1;          // -1 = plain8, 0..6 = t2..t6
+    uint8_t          shared_in     = 0;           // 1 when all slices of a 3-D expert tensor share in_signs & rot_in
+    uint8_t          pad_[2]       = {0, 0};
+};
+
 // One weight on a device: n_out rows of n_in values of `type`, in the GGUF block layout. A 2-D weight has
 // expert_stride == 0 and experts == nullptr; a 3-D expert tensor [n_expert][n_out][n_in] has its expert e at
 // data + e * expert_stride when every expert is resident, else at experts[e] (a device table filled by the expert
 // tiers of the design's 6.2; nullptr: expert e is not on this device and its rows come from the CPU lane).
+// For T_FITQ (0x120), `fitq` points to device q4_fitq_slice_desc[1] (2-D) or [n_expert] (3-D, variable-span experts
+// addressed through `experts[e]`).
 struct q4_wdesc {
-    const uint8_t *         data          = nullptr;  // row 0 (2-D), or expert 0 when expert_stride != 0
-    const uint8_t * const * experts       = nullptr;  // expert tiers: device table [n_expert], nullptr = not resident
-    uint64_t                row_bytes     = 0;        // q4::row_bytes(type, n_in)
-    uint64_t                expert_stride = 0;        // bytes between experts of a 3-D tensor
-    uint32_t                type          = 0;        // ggml type id (q4_gguf.h T_*)
-    int32_t                 n_in = 0, n_out = 0;      // values per row, rows
-    float                   scale = 1.0f;             // F8_E4M3 per-tensor scale, applied after the dot
+    const uint8_t *            data          = nullptr;  // row 0 (2-D), or expert 0 when expert_stride != 0
+    const uint8_t * const *    experts       = nullptr;  // expert tiers: device table [n_expert], nullptr = not resident
+    uint64_t                   row_bytes     = 0;        // q4::row_bytes(type, n_in)
+    uint64_t                   expert_stride = 0;        // bytes between experts of a 3-D tensor
+    uint32_t                   type          = 0;        // ggml type id (q4_gguf.h T_*)
+    int32_t                    n_in = 0, n_out = 0;      // values per row, rows
+    float                      scale = 1.0f;             // F8_E4M3 per-tensor scale, applied after the dot
+    const q4_fitq_slice_desc * fitq           = nullptr;  // T_FITQ only: device slice descriptor(s)
+    int32_t                    fitq_rot_in    = 1;        // T_FITQ host-readable rot_in (power of 2)
+    int32_t                    fitq_rot_out   = 1;        // T_FITQ host-readable rot_out (power of 2)
+    uint8_t                    fitq_shared_in = 0;        // T_FITQ 3-D: 1 if all slices share in_signs & rot_in
+    uint8_t                    fitq_code_mask = 0;        // T_FITQ bitmask of present codes: bit (code + 1) for code in [-1..6]
+    int8_t                     fitq_dom_code  = -2;       // T_FITQ most frequent slice code ([-1..6]), or -2 if unset
 };
 
 // q4a_mm::epi, the epilogue of a GEMV / GEMM (4.2): what is stored for the dot product v of row r, column t
@@ -47,6 +76,8 @@ enum : int32_t {
     q4_epi_scale         = 1,  // y = v * alpha
     q4_epi_col           = 2,  // y = v * col_scale[t] (the shared expert's sigmoid gate)
     q4_epi_scale_silu_lo = 3,  // rows < n_lo: y = silu(v * alpha); rows >= n_lo: v * alpha, into y2 when it is set
+    q4_epi_bf16          = 4,  // y stored as compact BF16 (uint16_t*) [T][ldy] (fast-mode MoE intermediates only)
+    q4_epi_hc_combine    = 5,  // HIP-only fused HC combine: y=res[T][4*E], ldy=4*E, col_scale=inj[T][4], n_lo=E
 };
 
 // GEMV (T = 1 to 8, gpu/q4k_gemv.h) and GEMM (T > 8, gpu/q4k_gemm.h): y[t][r] = epilogue(row r of w . x[t]).

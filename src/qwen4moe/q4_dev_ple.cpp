@@ -4,6 +4,7 @@
 
 #include "q4_dev_ple.h"
 
+#include "q4_fitq.h"
 #include "q4_gguf.h"
 #include "q4_model.h"
 #include "q4_quant.h"
@@ -38,6 +39,51 @@ void will_need(const uint8_t * p, uint64_t n) {
 #endif
 }
 
+// Copies one row from the backing table (GGUF flat array or FITQ sharded table) into a cache slot of t.row_bytes.
+void copy_table_row(const q4_ple_table & t, uint64_t row, uint8_t * dst) {
+    if (t.fitq == nullptr) {
+        std::memcpy(dst, t.data + row * t.row_bytes, (size_t) t.row_bytes);
+        return;
+    }
+    uint32_t si = 0;
+    uint64_t lr = 0;
+    t.fitq->locate(row, si, lr);
+    const q4::fitq_table_shard & sh = t.fitq->shards[si];
+    const uint16_t               sc = sh.scale != nullptr ? sh.scale[lr] : 0u;
+    const uint16_t               z  = 0u;
+    std::memcpy(dst + 0, &si, 4);
+    std::memcpy(dst + 4, &sc, 2);
+    std::memcpy(dst + 6, &z, 2);
+    std::memcpy(dst + 8, sh.data + lr * sh.row_bytes, (size_t) sh.row_bytes);
+    if (8 + sh.row_bytes < t.row_bytes) {
+        std::memset(dst + 8 + sh.row_bytes, 0, (size_t) (t.row_bytes - 8 - sh.row_bytes));
+    }
+}
+
+void hint_table_row(const q4_ple_table & t, uint64_t row) {
+    if (t.fitq == nullptr) {
+        will_need(t.data + row * t.row_bytes, t.row_bytes);
+        return;
+    }
+    uint32_t si = 0;
+    uint64_t lr = 0;
+    t.fitq->locate(row, si, lr);
+    const q4::fitq_table_shard & sh = t.fitq->shards[si];
+    if (sh.scale != nullptr) {
+        will_need(reinterpret_cast<const uint8_t *>(sh.scale + lr), 2);
+    }
+    will_need(sh.data + lr * sh.row_bytes, sh.row_bytes);
+}
+
+bool slot_equals_row(const q4_ple_table & t, uint64_t row, const uint8_t * slot_ptr) {
+    if (t.fitq == nullptr) {
+        return std::memcmp(slot_ptr, t.data + row * t.row_bytes, (size_t) t.row_bytes) == 0;
+    }
+    std::vector<uint8_t> tmp((size_t) t.row_bytes);
+    copy_table_row(t, row, tmp.data());
+    return std::memcmp(slot_ptr, tmp.data(), (size_t) t.row_bytes) == 0;
+}
+
 }  // namespace
 
 // ================================================================================================================
@@ -47,6 +93,22 @@ q4_ple_table q4_ple_table_of(const q4::model & m) {
     const q4::gguf_tensor * tab = m.w().ple_tok_embd;
     if (!m.hp().has_ple() || tab == nullptr) {
         fail("the model has no PLE table");
+    }
+    if (tab->type == q4::T_FITQ_TABLE) {
+        if (tab->fqt == nullptr || tab->fqt->total_rows == 0 ||
+            tab->fqt->total_rows > (uint64_t) std::numeric_limits<uint32_t>::max() || tab->fqt->head_dim < 1) {
+            fail("the FITQ PLE table's descriptor is not usable");
+        }
+        q4_ple_table t;
+        t.data      = nullptr;
+        t.fitq      = tab->fqt;
+        t.n_rows    = tab->fqt->total_rows;
+        t.type      = q4::T_FITQ_TABLE;
+        t.head_dim  = tab->fqt->head_dim;
+        t.row_bytes = 8ull + tab->fqt->max_row_bytes;  // [u32 shard_idx | u16 scale | u16 pad | raw row bytes]
+        t.has_scale = m.w().ple_tok_embd_scale != nullptr;
+        t.scale     = m.w().ple_scale;
+        return t;
     }
     if (!q4::quant_can_dequantize(tab->type)) {
         fail(std::string("the PLE table's type ") + q4::type_name(tab->type) + " cannot be decoded");
@@ -67,12 +129,33 @@ q4_ple_table q4_ple_table_of(const q4::model & m) {
 }
 
 void q4_ple_decode(const q4_ple_table & t, const uint8_t * src, float * dst) {
-    q4::dequantize_row(t.type, src, dst, t.head_dim);
+    if (t.fitq != nullptr) {
+        uint32_t si = 0;
+        uint16_t sc = 0;
+        std::memcpy(&si, src + 0, 4);
+        std::memcpy(&sc, src + 4, 2);
+        t.fitq->decode_shard_row(si, sc, src + 8, dst);
+    } else {
+        q4::dequantize_row(t.type, src, dst, t.head_dim);
+    }
     if (t.has_scale) {
         for (int32_t i = 0; i < t.head_dim; ++i) {
             dst[i] = dst[i] * t.scale;
         }
     }
+}
+
+void q4_ple_decode_row(const q4_ple_table & t, uint64_t row, float * dst) {
+    if (t.fitq != nullptr) {
+        t.fitq->decode_row(row, dst);
+        if (t.has_scale) {
+            for (int32_t i = 0; i < t.head_dim; ++i) {
+                dst[i] = dst[i] * t.scale;
+            }
+        }
+        return;
+    }
+    q4_ple_decode(t, t.data + row * t.row_bytes, dst);
 }
 
 // ================================================================================================================
@@ -218,7 +301,7 @@ uint64_t q4_ple_cache::default_budget() {
 }
 
 q4_ple_cache::q4_ple_cache(const q4_ple_table & t, uint64_t cap_rows, bool background) : t_(t) {
-    if (t_.data == nullptr || t_.n_rows == 0 || t_.row_bytes == 0 || t_.head_dim < 1) {
+    if ((t_.data == nullptr && t_.fitq == nullptr) || t_.n_rows == 0 || t_.row_bytes == 0 || t_.head_dim < 1) {
         fail("an empty table");
     }
     if (cap_rows >= t_.n_rows) {
@@ -263,7 +346,7 @@ void q4_ple_cache::background_load() {
     for (uint64_t r = 0; r < cap_ && !stop_.load(std::memory_order_relaxed); ++r) {
         uint8_t want = st_empty;
         if (wst_[(size_t) r].compare_exchange_strong(want, st_loading, std::memory_order_acquire)) {
-            std::memcpy(slab_.data() + r * rb, t_.data + r * rb, (size_t) rb);
+            copy_table_row(t_, r, slab_.data() + r * rb);
             wst_[(size_t) r].store(st_ready, std::memory_order_release);
             std::lock_guard<std::mutex> lk(mu_);
             c_.rows_bg += 1;
@@ -303,12 +386,12 @@ void q4_ple_cache::load_rows(const std::vector<uint32_t> & slots, q4::thread_poo
         for (int64_t i = b; i < e; ++i) {
             const uint32_t s   = slots[(size_t) i];
             const uint32_t row = idx_.row_of(s);  // stable: the slot is loading, so nobody evicts it
-            std::memcpy(slab_.data() + (uint64_t) s * rb, t_.data + (uint64_t) row * rb, (size_t) rb);
+            copy_table_row(t_, row, slab_.data() + (uint64_t) s * rb);
         }
     };
     if (slots.size() > 1) {
         for (uint32_t s : slots) {
-            will_need(t_.data + (uint64_t) idx_.row_of(s) * rb, rb);
+            hint_table_row(t_, idx_.row_of(s));
         }
     }
     if (pool != nullptr && slots.size() > 1) {
@@ -335,7 +418,7 @@ void q4_ple_cache::pin_whole(const uint32_t * rows, size_t n, uint32_t * slots, 
             if (batch) {
                 mine.push_back(r);
             } else {
-                std::memcpy(slab_.data() + (uint64_t) r * rb, t_.data + (uint64_t) r * rb, (size_t) rb);
+                copy_table_row(t_, r, slab_.data() + (uint64_t) r * rb);
                 wst_[r].store(st_ready, std::memory_order_release);
                 std::lock_guard<std::mutex> lk(mu_);
                 c_.rows_read += 1;
@@ -350,12 +433,12 @@ void q4_ple_cache::pin_whole(const uint32_t * rows, size_t n, uint32_t * slots, 
         const auto copy = [&](int64_t b, int64_t e) {
             for (int64_t i = b; i < e; ++i) {
                 const uint64_t r = mine[(size_t) i];
-                std::memcpy(slab_.data() + r * rb, t_.data + r * rb, (size_t) rb);
+                copy_table_row(t_, r, slab_.data() + r * rb);
                 wst_[(size_t) r].store(st_ready, std::memory_order_release);
             }
         };
         for (uint32_t r : mine) {
-            will_need(t_.data + (uint64_t) r * rb, rb);
+            hint_table_row(t_, r);
         }
         if (pool != nullptr && mine.size() > 1) {
             pool->parallel_for((int64_t) mine.size(), copy, 1);
@@ -496,7 +579,12 @@ void q4_ple_cache::gather(const uint32_t * rows, size_t n, float * dst, bool pre
     pin(rows, n, slots.data(), prefetch, prefetch ? pool : nullptr);
     const auto decode = [&](int64_t b, int64_t e) {
         for (int64_t i = b; i < e; ++i) {
-            q4_ple_decode(t_, row_data(rows[i], slots[(size_t) i]), dst + (size_t) i * (size_t) t_.head_dim);
+            float * out = dst + (size_t) i * (size_t) t_.head_dim;
+            if (t_.fitq != nullptr && slots[(size_t) i] == direct) {
+                q4_ple_decode_row(t_, rows[i], out);
+            } else {
+                q4_ple_decode(t_, row_data(rows[i], slots[(size_t) i]), out);
+            }
         }
     };
     try {
@@ -554,8 +642,7 @@ std::string q4_ple_cache::check() const {
     if (whole_) {
         for (uint64_t r = 0; r < cap_; ++r) {
             const uint8_t st = wst_[(size_t) r].load(std::memory_order_acquire);
-            if (st == st_ready &&
-                std::memcmp(slab_.data() + r * t_.row_bytes, t_.data + r * t_.row_bytes, (size_t) t_.row_bytes) != 0) {
+            if (st == st_ready && !slot_equals_row(t_, r, slab_.data() + r * t_.row_bytes)) {
                 return "row " + std::to_string(r) + " differs from the table";
             }
         }
@@ -585,8 +672,7 @@ std::string q4_ple_cache::check() const {
         if (row == q4_row_index::none || idx_.find(row) != s) {
             return "slot " + std::to_string(s) + " is not indexed";
         }
-        if (st_[s] == st_ready && std::memcmp(slab_.data() + (uint64_t) s * t_.row_bytes,
-                                              t_.data + (uint64_t) row * t_.row_bytes, (size_t) t_.row_bytes) != 0) {
+        if (st_[s] == st_ready && !slot_equals_row(t_, row, slab_.data() + (uint64_t) s * t_.row_bytes)) {
             return "slot " + std::to_string(s) + " (row " + std::to_string(row) + ") differs from the table";
         }
     }

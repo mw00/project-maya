@@ -13,6 +13,7 @@
 #include "q4g_ctx.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cinttypes>
 #include <cstdint>
 #include <cstdio>
@@ -72,6 +73,23 @@ bool read_u64(const std::string & path, uint64_t & v) {
     std::fclose(f);
     v = ok ? x : 0;
     return ok;
+}
+#endif
+
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+// Tiny streaming-read probe used once at heterogeneous multi-GPU startup to measure each device's actual memory
+// bandwidth (APUs do not report memory clock/bus width reliably). Never compiled on CUDA or CPU emulation.
+__global__ void Q4_LAUNCH_BOUNDS(256) q4g_hip_bw_probe_kernel(float * out, const uint4 * in, size_t n4) {
+    const size_t idx    = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t stride = (size_t) gridDim.x * blockDim.x;
+    uint32_t     acc    = 0u;
+    for (size_t i = idx; i < n4; i += stride) {
+        const uint4 v = in[i];
+        acc ^= v.x ^ v.y ^ v.z ^ v.w;
+    }
+    if (idx < 256u) {
+        out[idx] = (float) (acc & 0xffffu);
+    }
 }
 #endif
 
@@ -241,6 +259,9 @@ q4g_ops_base::q4g_ops_base(const std::vector<int> & devices) : p_(new impl) {
             di.smem_per_sm   = gi.smem_per_sm;
             di.smem_optin    = gi.smem_optin;
             di.l2_bytes      = gi.l2_bytes;
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+            di.clock_khz     = pr.clockRate > 0 ? (uint32_t) pr.clockRate : 0u;
+#endif
             di.caps          = gi.caps;
             set_caps(di, pr.major, pr.minor);
 #if defined(__linux__) && !defined(Q4_GPU_EMU)
@@ -253,12 +274,12 @@ q4g_ops_base::q4g_ops_base(const std::vector<int> & devices) : p_(new impl) {
                 Q4G_CTX(Q4G(StreamCreateWithFlags)(&d.q[k], Q4G(StreamNonBlocking)));
             }
 
-            // the probe: the warp the kernels were compiled for must be the device's
+            // the probe: the warp the kernels were compiled for must be the device's, plus compiled ISA feature bits
             int * dout = nullptr;
-            Q4G_CTX(Q4G(Malloc)(reinterpret_cast<void **>(&dout), 2 * sizeof(int)));
-            int  hout[2] = { 0, 0 };
+            Q4G_CTX(Q4G(Malloc)(reinterpret_cast<void **>(&dout), 3 * sizeof(int)));
+            int  hout[3] = { 0, 0, 0 };
             auto probe   = [&] {
-                Q4G_CTX(Q4G(MemsetAsync)(dout, 0, 2 * sizeof(int), d.q[q4_queue_compute]));
+                Q4G_CTX(Q4G(MemsetAsync)(dout, 0, 3 * sizeof(int), d.q[q4_queue_compute]));
                 Q4_LAUNCH(q4g_probe_kernel, dim3(1), dim3(64), 0, d.q[q4_queue_compute], dout);
                 Q4G_CTX(Q4G(GetLastError)());
                 Q4G_CTX(Q4G(MemcpyAsync)(hout, dout, sizeof hout, Q4G(MemcpyDeviceToHost), d.q[q4_queue_compute]));
@@ -277,7 +298,73 @@ q4g_ops_base::q4g_ops_base(const std::vector<int> & devices) : p_(new impl) {
                                 "), the kernels were built for " + std::to_string(hout[0]) +
                                 ": rebuild for this architecture without a wave64 override");
             }
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+            q4g_cuda_record_probe_isa_bits(d.rt, hout[2]);
+            di.caps.has_hmma884  = (di.cc >= 70 && di.cc < 75) && ((hout[2] & q4g_probe_isa_hmma884) != 0);
+            di.caps.has_hmma1688 = (di.cc >= 75 && di.cc < 80) && ((hout[2] & q4g_probe_isa_hmma1688) != 0);
+#endif
         }
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+        // For heterogeneous HIP multi-GPU sets, measure each device's actual memory read bandwidth once (~1-2 ms
+        // total) so the layer splitter adapts dynamically to the host's hardware without hardcoded device constants.
+        if (ids.size() > 1) {
+            bool hetero = false;
+            for (size_t i = 1; i < ids.size(); ++i) {
+                const q4_dev_info & a = p_->devs[0].info;
+                const q4_dev_info & b = p_->devs[i].info;
+                if (a.integrated != b.integrated || a.arch != b.arch || a.caps.hw_n_cu != b.caps.hw_n_cu ||
+                    a.mem_total != b.mem_total) {
+                    hetero = true;
+                    break;
+                }
+            }
+            if (hetero) {
+                for (size_t i = 0; i < ids.size(); ++i) {
+                    impl::dev_ctx & d = p_->devs[i];
+                    p_->use((int) i);
+                    // Exceed on-chip LLC so the probe measures true main-memory / VRAM bandwidth, not cache.
+                    const size_t llc        = d.info.caps.cache_bytes();
+                    const size_t k_bw_bytes = std::min<size_t>(std::max<size_t>(64ull << 20, llc * 2u), 256ull << 20);
+                    const size_t k_bw_n4    = k_bw_bytes / sizeof(uint4);
+                    uint4 * dbuf = nullptr;
+                    float * dout = nullptr;
+                    if (Q4G(Malloc)(reinterpret_cast<void **>(&dbuf), k_bw_bytes) == Q4G(Success) &&
+                        Q4G(Malloc)(reinterpret_cast<void **>(&dout), 256 * sizeof(float)) == Q4G(Success)) {
+                        (void) Q4G(MemsetAsync)(dbuf, 0, k_bw_bytes, d.q[q4_queue_compute]);
+                        const dim3 grid(std::max(1, d.info.caps.sched_units() * 4));
+                        const dim3 block(256);
+                        // Warm up long enough for discrete eGPUs to leave idle P-state clocks (~10-15 ms).
+                        for (int w = 0; w < 12; ++w) {
+                            Q4_LAUNCH(q4g_hip_bw_probe_kernel, grid, block, 0, d.q[q4_queue_compute], dout, dbuf,
+                                      k_bw_n4);
+                        }
+                        (void) Q4G(StreamSynchronize)(d.q[q4_queue_compute]);
+                        const auto t0 = std::chrono::steady_clock::now();
+                        constexpr int k_iters = 16;
+                        for (int it = 0; it < k_iters; ++it) {
+                            Q4_LAUNCH(q4g_hip_bw_probe_kernel, grid, block, 0, d.q[q4_queue_compute], dout, dbuf,
+                                      k_bw_n4);
+                        }
+                        if (Q4G(StreamSynchronize)(d.q[q4_queue_compute]) == Q4G(Success)) {
+                            const double sec =
+                                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                            if (sec > 1e-7) {
+                                d.info.measured_bw_gbps = ((double) k_bw_bytes * (double) k_iters) / sec / 1e9;
+                            }
+                        }
+                    } else {
+                        (void) Q4G(GetLastError)();
+                    }
+                    if (dout != nullptr) {
+                        (void) Q4G(Free)(dout);
+                    }
+                    if (dbuf != nullptr) {
+                        (void) Q4G(Free)(dbuf);
+                    }
+                }
+            }
+        }
+#endif
         // peer access between the devices that offer it (copies work without it, through the host)
         for (size_t i = 0; i < ids.size(); ++i) {
             for (size_t j = 0; j < ids.size(); ++j) {

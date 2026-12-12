@@ -279,6 +279,8 @@ class spec_decoder {
 
   private:
     bool   consume(const float * row, int64_t at);
+    bool   consume_argmax(int32_t tok, int64_t at);
+    void   finish_argmax(const std::vector<int32_t> & ids);
     // The rest of a decode step, its token already chosen (sampled, forced, a draft kept, or a residual's draw):
     // the history, the T / LP / STAT lines, the end set and the halt. `lp_done`: lp_ already holds the token's row.
     bool   write_token(const float * row, int64_t at, int32_t tok, bool lp_done);
@@ -326,6 +328,7 @@ class spec_decoder {
     uint64_t                        stat_rounds0_ = 0;
     double                          stat_draft0_ = 0.0, stat_verify0_ = 0.0;
     std::vector<float>              rows_;
+    std::vector<int32_t>            argmax_rows_;
     std::chrono::steady_clock::time_point t0_;
 };
 

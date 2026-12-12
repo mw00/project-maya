@@ -200,6 +200,21 @@ int main() {
         CHECK(hy4::mtp_block_bytes(bf16, 0, 0) == bf16 * 0.56);
         CHECK(hy4::mtp_block_bytes(bf16, 0, 1.8e9) == bf16 * 0.56 - 1.8e9);
         CHECK(hy4::mtp_block_bytes(q + cache, q, 1e12) == q);
+        // Start-up log line (#1295): distinguish pure BF16, pre-quantized Q3_K, and mixed blocks
+        CHECK(hy4::mtp_load_info(20, 0, false, "BF16", 2.9) ==
+              "INFO the MTP block (drafts): its BF16 matrices rounded to Q8_0 in 2.9 s");
+        CHECK(hy4::mtp_load_info(17, 0, true, "BF16", 19.4) ==
+              "INFO the MTP block (drafts): its BF16 matrices rounded to Q8_0, its routed experts to Q4_K (HY4_MTP_Q4K) in 19.4 s");
+        CHECK(hy4::mtp_load_info(0, 20, false, "Q3_K", 1.5) ==
+              "INFO the MTP block (drafts): loaded as quantized (routed experts Q3_K, no BF16 tensors rounded) in 1.5 s");
+        CHECK(hy4::mtp_load_info(0, 20, false, "", 1.5) ==
+              "INFO the MTP block (drafts): loaded as quantized (no BF16 tensors rounded) in 1.5 s");
+        CHECK(hy4::mtp_load_info(3, 17, false, "Q3_K", 1.8) ==
+              "INFO the MTP block (drafts): its 3 remaining BF16 tensors rounded to Q8_0 (17 quantized kept) in 1.8 s");
+        CHECK(hy4::mtp_load_info(1, 19, false, "Q3_K", 1.6) ==
+              "INFO the MTP block (drafts): its 1 remaining BF16 tensor rounded to Q8_0 (19 quantized kept) in 1.6 s");
+        CHECK(hy4::mtp_load_info(0, 17, true, "BF16", 17.2) ==
+              "INFO the MTP block (drafts): its remaining BF16 routed experts rounded to Q4_K (HY4_MTP_Q4K) (17 quantized kept) in 17.2 s");
     }
     {   // three roomy cards: 4096, tensor parallel, the pass on its own scratch - asked for the base, then the largest
         Rig r{32.0, 17.0, 4.6, 0.83, 1.15, 3, 1 << 30, 1 << 30, ""};

@@ -2937,7 +2937,7 @@
   {
    "path": "UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf",
    "size": 27838636640,
-   "sha256": "763bd7a23d043d632ed6b98554fd29d9dfd9d2e89634c6bb805ddf1a3a4c954a",
+   "sha256": "22db74d363c3e30d1c5d6aee2a73cecbf845cb4d072119bafe2b942cd26639a3",
    "kind": "gguf",
    "gguf": {"version": 3, "header_bytes": 11006548, "alignment": 32, "data_offset": 11006560, "n_kv": 70, "n_tensors": 911, "tensor_bytes": 27827630080, "data_size": 27827630080, "layout": "ok"},
    "split": {"no": 0, "count": 2, "tensors_count": 912},

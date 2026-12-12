@@ -209,9 +209,12 @@ class Names(TempDir):
         man = real_manifest()
         self.assertTrue(Q4S.published(man))
         self.assertEqual(Q4S.DEFAULT_MTP, "q8")
-        self.assertEqual(Q4S.listed(man), list(Q4S.OFFERED))
-        self.assertEqual(len(Q4S.OFFERED), 26)
-        for name in Q4S.OFFERED:
+        self.assertEqual(Q4S.OFFERED[0], "FITQ-4.0bpw")
+        self.assertEqual(len(Q4S.OFFERED), 27)
+        gguf = [n for n in Q4S.OFFERED if n not in Q4S.FITQ_QUANTS]
+        self.assertEqual(Q4S.listed(man), gguf)
+        self.assertEqual(len(gguf), 26)
+        for name in gguf:
             key = name.lower()
             with self.subTest(quant=name):
                 a = args(model=f"qwen4-{key}")
@@ -1400,11 +1403,12 @@ class IntelAndMixed(TempDir):
 
         def pick(question, intro, opts, default, yes, *x):
             rows[:] = opts
-            return len(opts) - 1
-        with mock.patch.object(maya, "choose", pick), mock.patch.object(maya, "intel_glm_cfg", return_value=False):
+            return 0 if any(o[0] == "Qwen4-35B-A3B" for o in opts) else len(opts) - 1
+        with mock.patch.object(maya, "choose", pick), mock.patch.object(maya, "intel_glm_cfg", return_value=False), \
+                mock.patch.object(maya, "qwen4_fitq_runs_here", return_value=True):
             self.assertEqual(maya.choose_intel_model(args(backend="intel"), {}), maya.QWEN4)
-            self.assertEqual(len(rows), 3)                            # (Qwen4-35B-A3B computes on Intel now)
-            self.assertEqual(rows[-1][0], "Qwen4-35B-A3B")
+            self.assertEqual(len(rows), 3)                            # (Qwen4-35B-A3B first on Intel with FITQ live)
+            self.assertEqual(rows[0][0], "Qwen4-35B-A3B")
             with mock.patch.object(Q4S, "ENGINE_BACKENDS", ("cpu", "hip")):
                 self.assertEqual(maya.choose_intel_model(args(backend="intel"), {}), maya.INTEL_GLM_QUANT)
                 self.assertEqual(len(rows), 2)                        # (a build without the SYCL kernels: not offered)

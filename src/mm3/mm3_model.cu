@@ -412,6 +412,7 @@ struct Model::Impl {
     static constexpr float kDecay = 0.95f, kPromote = 1.8f;
     static constexpr int kMaxPending = 4;
     uint8_t* pool = nullptr;         // the pinned pool
+    uint8_t* plain_pool = nullptr;   // overflow pool in plain RAM when pinning caps out under budget
     std::unique_ptr<CpuLane> lane;
     std::unique_ptr<Draft> draftm;   // the DSpark draft (on the head's GPU)
     double draft_plan = 0.0;         // plan_memory's room for it (bytes: the draft, its taps, a margin)
@@ -550,6 +551,7 @@ struct Model::Impl {
             cudaFree(owned[i]);
         }
         if (pool) cudaFreeHost(pool);
+        if (plain_pool) std::free(plain_pool);
         if (kv_host) cudaFreeHost(kv_host);
         for (auto& d : D) {
             cudaSetDevice(d.id);
@@ -854,6 +856,8 @@ struct Model::Impl {
     // RAM a load leaves free (the OS, the page cache's working set, the engine's own threads): a tenth of the RAM,
     // 4 to 16 GB (8 when the RAM is not known)
     static double ram_headroom() {
+        if (const char* h = ::mm3::env("MM3_RAM_HEADROOM_GB"))
+            return std::max(0.0, std::atof(h)) * (1u << 30);
         const double t = (double) os::ram_total();
         return t > 0 ? std::min(16.0, std::max(4.0, t / 10.0 / (1u << 30))) * (1u << 30) : 8.0 * (1u << 30);
     }
@@ -1740,16 +1744,45 @@ struct Model::Impl {
                 if ((double) (want + b) > budget) break;
                 want += b;
             }
+            const size_t nw_budget = nw;
             CK(cudaSetDevice(D[0].id));
+            size_t fail_want = 0;
             while (want > 0 && cudaHostAlloc((void**) &pool, want, cudaHostAllocPortable) != cudaSuccess) {
                 pool = nullptr;
                 cudaGetLastError();
+                fail_want = want;
                 const size_t next = want / 4 * 3;
                 if (next < total / 8) {
                     want = 0;
                     break;
                 }
                 while (nw > 0 && want > next) want -= L[(size_t) cand[--nw].li].blob;
+            }
+            if (pool != nullptr && fail_want > want) {
+                size_t lo_nw = nw, lo_want = want;
+                size_t hi_nw = cand.size();
+                while (hi_nw > lo_nw && lo_want >= fail_want) --hi_nw;
+                // Find upper bound nw that corresponds to fail_want
+                size_t acc_w = want;
+                for (hi_nw = nw; hi_nw < cand.size() && acc_w < fail_want; ++hi_nw)
+                    acc_w += L[(size_t) cand[hi_nw].li].blob;
+                for (int step = 0; step < 4 && hi_nw - lo_nw > 16; ++step) {
+                    const size_t mid_nw = lo_nw + (hi_nw - lo_nw) / 2;
+                    size_t mid_want = lo_want;
+                    for (size_t i = lo_nw; i < mid_nw; ++i) mid_want += L[(size_t) cand[i].li].blob;
+                    uint8_t* try_pool = nullptr;
+                    if (cudaHostAlloc((void**) &try_pool, mid_want, cudaHostAllocPortable) == cudaSuccess) {
+                        cudaFreeHost(pool);
+                        pool = try_pool;
+                        lo_nw = mid_nw;
+                        lo_want = mid_want;
+                    } else {
+                        cudaGetLastError();
+                        hi_nw = mid_nw;
+                    }
+                }
+                nw = lo_nw;
+                want = lo_want;
             }
             if (want == 0 || pool == nullptr) {
                 pool = nullptr;
@@ -1768,6 +1801,31 @@ struct Model::Impl {
                     off += l.blob;
                     todo.push_back({cand[i].li, cand[i].e});
                 }
+                size_t nw_plain = nw, plain_want = 0;
+                if (nw < nw_budget) {
+                    for (size_t i = nw; i < nw_budget; ++i) {
+                        plain_want += L[(size_t) cand[i].li].blob;
+                        ++nw_plain;
+                    }
+                    while (plain_want > 0 && (plain_pool = (uint8_t*) std::malloc(plain_want)) == nullptr) {
+                        const size_t next = plain_want / 4 * 3;
+                        while (nw_plain > nw && plain_want > next)
+                            plain_want -= L[(size_t) cand[--nw_plain].li].blob;
+                        if (nw_plain <= nw) { plain_want = 0; break; }
+                    }
+                    if (plain_pool != nullptr) {
+                        size_t off2 = 0;
+                        for (size_t i = nw; i < nw_plain; ++i) {
+                            Layer& l = L[(size_t) cand[i].li];
+                            l.host_blob[(size_t) cand[i].e] = plain_pool + off2;
+                            off2 += l.blob;
+                            todo.push_back({cand[i].li, cand[i].e});
+                        }
+                    } else {
+                        nw_plain = nw;
+                        plain_want = 0;
+                    }
+                }
                 std::atomic<size_t> next{0};
                 std::vector<std::thread> th;
                 const unsigned nt = std::max(1u, std::min(32u, std::thread::hardware_concurrency()));
@@ -1782,7 +1840,12 @@ struct Model::Impl {
                 for (auto& t : th) t.join();
                 st.pinned_gb = (double) want / (1u << 30);
                 st.pooled = (long) todo.size();
-                if (nw < cand.size())
+                if (plain_want > 0)
+                    info.push_back("RAM pool: " + std::to_string(nw) + " pinned (" + std::to_string(want >> 30) +
+                                   " GB) + " + std::to_string(nw_plain - nw) + " plain RAM (" +
+                                   std::to_string(plain_want >> 30) + " GB) of " + std::to_string(cand.size()) +
+                                   " experts outside VRAM" + (nw_plain < cand.size() ? "; the rest from the model's files" : ""));
+                else if (nw < cand.size())
                     info.push_back("pinned pool: " + std::to_string(nw) + " of the " + std::to_string(cand.size()) +
                                    " experts outside VRAM (" + std::to_string(want >> 30) + " GB: the RAM to spare), the "
                                    "most routed; the rest from the model's files");
