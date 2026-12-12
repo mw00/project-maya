@@ -6411,7 +6411,7 @@ bool mv_rdna_device() {
     if (cached_device != device) {
         hipDeviceProp_t prop{};
         if (hipGetDeviceProperties(&prop, device) != hipSuccess) return false;
-        on = std::strncmp(prop.gcnArchName, mode > 0 ? "gfx11" : "gfx115", mode > 0 ? 5 : 6) == 0 ||
+        on = std::strncmp(prop.gcnArchName, "gfx11", 5) == 0 ||
              std::strncmp(prop.gcnArchName, "gfx12", 5) == 0;
         cached_device = device;
         note_mv(device, on);

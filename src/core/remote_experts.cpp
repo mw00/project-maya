@@ -592,7 +592,7 @@ bool GlmExpertHelper::win_post(int gu_type, int d_type, size_t down_off, float l
         mm.mt_cpu_s = 0;
         static const int once_env = [] {
             const char* v = std::getenv("MAYA_GLM_WIN_ONCE");
-            return v == nullptr ? 0 : v[0] == 'a' ? -1 : std::atoi(v) != 0 ? 1 : 0;
+            return v == nullptr ? 1 : v[0] == 'a' ? -1 : std::atoi(v) != 0 ? 1 : 0;
         }();
         const bool once_can = !twice && distinct < experts && T < (int) (sizeof(win_once_) / sizeof(win_once_[0])) &&
                               gf::win_dedup_shape(gu_type, d_type, T, k);
@@ -1095,8 +1095,11 @@ void GlmExpertHelper::close() {
         if (pf_scratch_ != nullptr) cudaFree(pf_scratch_);
         if (pf_bnd_h_ != nullptr) cudaFreeHost(pf_bnd_h_);
         if (pf_fx_ != nullptr) cudaFree(pf_fx_);
+        if (pf_out_vram_ != nullptr) cudaFree(pf_out_vram_);
         if (pf_off_h_ != nullptr) cudaFreeHost(pf_off_h_);
         pf_fx_ = nullptr;
+        pf_out_vram_ = nullptr;
+        pf_out_vram_T_ = 0;
         pf_off_h_ = pf_off_d_ = nullptr;
         pf_fx_T_ = 0;
         delete (maya::prefill::mmq::Context*) pf_mq_;
@@ -1942,7 +1945,23 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
             ++pp_hn[k];
             pp_hr[k] += c;
         }
-    cudaMemsetAsync(out_d, 0, (size_t) T * E * sizeof(float), s);
+    float* out_acc = out_d;
+    if (pf_local_) {
+        const int cap = std::max(pf_cap_ / 2, T);
+        if (pf_out_vram_ == nullptr || pf_out_vram_T_ < cap) {
+            if (pf_out_vram_ != nullptr) {
+                cudaStreamSynchronize(s);
+                cudaFree(pf_out_vram_);
+                pf_out_vram_ = nullptr;
+            }
+            if (!check(cudaMalloc((void**) &pf_out_vram_, (size_t) cap * (size_t) E * sizeof(float)),
+                       "prompt local out", err, device_))
+                return false;
+            pf_out_vram_T_ = cap;
+        }
+        out_acc = pf_out_vram_;
+    }
+    cudaMemsetAsync(out_acc, 0, (size_t) T * E * sizeof(float), s);
     const size_t gu_bytes = mmq::matrix_bytes(gu_type, 2 * (int64_t) nff, E);
     const size_t dn_bytes = mmq::matrix_bytes(d_type, E, nff);
     const int NB = hlink::kPfMaxExperts + 8192;   // (the bounds table's pieces between two waits)
@@ -1994,7 +2013,12 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
         cum_d = (const int32_t*) (pf_off_d_ + NB);
         wb = dev_of[0];
         for (int q = 1; q < n; ++q) wb = std::min(wb, dev_of[(size_t) q]);
-        if (fmode == 1) rf::quantize(x_d, T, E, Xa, s);
+        if (fmode == 1) {
+            if (pf_x_quant())
+                cudaMemcpyAsync(Xa, x_d, rf::act_bytes(T, E), cudaMemcpyDeviceToDevice, s);
+            else
+                rf::quantize(x_d, T, E, Xa, s);
+        }
     }
     // a window's pieces in launches of at most 512 experts (a group's rows, H and out start at its first piece)
     const auto fused_run = [&](const std::vector<Piece>& ps, int a, bool gate_up) {
@@ -2040,7 +2064,7 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
 #if defined(MAYA_HIP_PREFILL_FUSED)
         if (fused && fmode == 1) {
             fused_run(ps, a, true);
-            gb::moe_combine_add(OUTP, r0 + a, r0 + a, r0 + b, pos_d, rw_d, T, K, E, out_d, s);
+            gb::moe_combine_add(OUTP, r0 + a, r0 + a, r0 + b, pos_d, rw_d, T, K, E, out_acc, s);
             a = b;
             if (bp + n + 2 > NB) {   // (the tables are reused from their start)
                 if (!check(cudaStreamSynchronize(s), "prompt window", err, device_)) return false;
@@ -2096,7 +2120,7 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
             D.ld_dst = E;
             mq.run(D, s);
         }
-        gb::moe_combine_add(OUTP, r0 + a, r0 + a, r0 + b, pos_d, rw_d, T, K, E, out_d, s);
+        gb::moe_combine_add(OUTP, r0 + a, r0 + a, r0 + b, pos_d, rw_d, T, K, E, out_acc, s);
         a = b;
         if (2 * (bp + n + 2) > 2 * (hlink::kPfMaxExperts + 8192)) {   // (the bounds table is reused from its start)
             if (!check(cudaStreamSynchronize(s), "prompt window", err, device_)) return false;
@@ -2105,6 +2129,12 @@ bool GlmExpertHelper::pf_run(int gu_type, int d_type, size_t down_off, float lim
             cq = 0;
 #endif
         }
+    }
+    if (pf_local_) {
+        if (pf_out_fp16())
+            gb::f32_to_f16(out_acc, (uint16_t*) out_d, (int64_t) T * E, s);
+        else
+            cudaMemcpyAsync(out_d, out_acc, (size_t) T * E * sizeof(float), cudaMemcpyDeviceToDevice, s);
     }
     const auto pp_t1 = std::chrono::steady_clock::now();
     if (!check(cudaStreamSynchronize(s), "prompt layer", err, device_)) return false;
@@ -2193,7 +2223,23 @@ bool GlmExpertHelper::pf_run_x3(const maya::kernels::exl3::ExpertLayout& lay, fl
     }
     const int errs0 = x3::launch_errors();
     cudaStream_t s = stream_;
-    cudaMemsetAsync(out_d, 0, (size_t) T * E * sizeof(float), s);
+    float* out_acc = out_d;
+    if (pf_local_) {
+        const int cap = std::max(pf_cap_ / 2, T);
+        if (pf_out_vram_ == nullptr || pf_out_vram_T_ < cap) {
+            if (pf_out_vram_ != nullptr) {
+                cudaStreamSynchronize(s);
+                cudaFree(pf_out_vram_);
+                pf_out_vram_ = nullptr;
+            }
+            if (!check(cudaMalloc((void**) &pf_out_vram_, (size_t) cap * (size_t) E * sizeof(float)),
+                       "prompt local out", err, device_))
+                return false;
+            pf_out_vram_T_ = cap;
+        }
+        out_acc = pf_out_vram_;
+    }
+    cudaMemsetAsync(out_acc, 0, (size_t) T * E * sizeof(float), s);
     int j = 0, jr = 0;
     for (int a = 0; a < rows;) {
         const int b = std::min(rows, a + W);

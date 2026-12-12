@@ -102,6 +102,23 @@ public:
     /// pf_post sends the layer (keys/cnts/rtok/pos/rw/x filled), pf_wait waits for out.
     int pf_cap() const { return pf_cap_; }
     bool pf_ready() const { return (link_ || pf_local_) && pf_cap_ > 0; }
+    bool pf_local() const { return pf_local_; }
+    bool pf_out_fp16() const {
+        if (!pf_local_) return false;
+        static const bool on = [] {
+            const char* v = std::getenv("MAYA_GLM_PF_OUT_FP16");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        return on;
+    }
+    bool pf_x_quant() const {
+        if (!pf_local_) return false;
+        static const bool on = [] {
+            const char* v = std::getenv("MAYA_GLM_PF_X_QUANT");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        return on;
+    }
     bool in_tier(const void* p, size_t bytes) const {
         if (link_) return hlink::in_shared(p, bytes);
         for (const auto& r : regions_) {
@@ -229,6 +246,8 @@ private:
     // experts' places in the shared tier (mapped, beside the bounds)
     void* pf_fx_ = nullptr;
     int pf_fx_T_ = 0;
+    float* pf_out_vram_ = nullptr;
+    int pf_out_vram_T_ = 0;
     uint64_t* pf_off_h_ = nullptr;
     uint64_t* pf_off_d_ = nullptr;
     void* pf_x3_blas_ = nullptr;      // (pf_run_x3) its BLAS handle, FP16 scratch and rows window

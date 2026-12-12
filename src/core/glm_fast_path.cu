@@ -1252,7 +1252,7 @@ bool Glm5Model::fast_setup(std::string& err) {
     // the one-GPU MTP decode (glm_mtp.cu; load_pack loaded the NextN block for it): the same window, the NextN cache
     // fill's rows, the draft head and the chain's token_embd - before the pool too; without them, token by token
     if (mtp_il_ >= 0 && split_next_ == nullptr && l0_ == 0 && !dflash_on_ &&
-        mtp_decode_wanted(dev_, n_parts_, g_.arch == GlmArch::GlmDsa)) {
+        mtp_decode_wanted(dev_, n_parts_, g_.arch == GlmArch::GlmDsa, auto_helper_dev_ >= 0)) {
         std::string werr;
         if (win_reserve(werr) && mtp_cache_setup(werr)) {
             mtp_dec_ = true;
@@ -6020,8 +6020,8 @@ void Glm5Model::fast_service() {
     };
     MShape m_sh[kMultiShapes];
     MShape* m_s = nullptr;                  // the open layer's shape (null: none left - a call a token)
-    const int m_mode = multi_env;           // -1 measured a shape, 0 a call a token, 1 one call a layer
-    bool m_cur = multi_env == 1;            // this layer's way (set at its first route)
+    const int m_mode = multi_env >= 0 ? multi_env : (F->helper.pf_local() ? 1 : -1);   // -1 measured a shape, 0 a call a token, 1 one call a layer
+    bool m_cur = m_mode == 1;               // this layer's way (set at its first route)
     bool m_open = false, w_multi = false;   // inside a layer's routes; the held window goes to win_helper_multi
     int m_layer = -1;                       // the open layer
     std::chrono::steady_clock::time_point m_t0{}, m_t1{};   // the layer's first route here; its last route here
@@ -7857,7 +7857,11 @@ static bool kda_graph_wanted() {
     const char* e = getenv("MAYA_GLM_KDA_GRAPH");
     if (e != nullptr && e[0] != '\0') return std::atoi(e) != 0;
 #if defined(MAYA_USE_HIP)
+#if defined(_WIN32)
     return false;
+#else
+    return true;
+#endif
 #else
     static const bool defer = [] {
         const char* d = getenv("MAYA_GLM_DEFER_CPU");

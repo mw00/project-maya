@@ -881,7 +881,7 @@ public:
     /// samples.  On by default on the Strix / Gorgon Halo APUs (gfx115x, mtp_decode_default) - not for a glm-dsa model
     /// (dsa), which takes it only with MAYA_GLM_MTP_DECODE=1; =1 elsewhere, =0 off.  mtp_ready(): this model was set
     /// up for it.
-    static bool mtp_decode_wanted(int dev, int n_parts, bool dsa);
+    static bool mtp_decode_wanted(int dev, int n_parts, bool dsa, bool has_helper = false);
     bool mtp_ready() const;
     bool decode_mtp(maya::kernels::SamplerParams& sp, int64_t max_new, const std::function<bool(int)>& emit,
                     int64_t& produced, std::string& err);

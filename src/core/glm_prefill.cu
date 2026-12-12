@@ -526,28 +526,20 @@ MoeBufs carve_moe(Carve& c, size_t T, size_t sub, const Glm5Geometry& g) {
 // ones than the mixers; MAYA_GLM_PREFILL_SH_SUB overrides, sub_env sets it
 int shexp_sub(int sub_env) {
     if (sub_env > 0) return sub_env;
-#if defined(MAYA_USE_HIP)
-    return kSub;
-#else
     static const int v = [] {
         const char* e = getenv("MAYA_GLM_PREFILL_SH_SUB");
         return e ? std::clamp(std::atoi(e), 16, 8192) : kShSub;
     }();
     return v;
-#endif
 }
 
 // the mixers' and the dense FFN's sub-batch for chunks of T tokens: kSub, doubled (up to 4096) while their buffers
 // stay within what the chunk's MoE buffers take of the union anyway - no extra memory, fewer and larger GEMMs, and
 // each projection dequantized to FP16 once a sub-batch instead of once every 256 tokens (a 14.8K chunk: 58 -> 4).
-// sub_env (MAYA_GLM_PREFILL_SUB, 16-8192) sets every sub-batch instead; HIP keeps kSub without it.
+// sub_env (MAYA_GLM_PREFILL_SUB, 16-8192) sets every sub-batch instead.
 int mixer_sub(size_t T, const Glm5Geometry& g, bool kda, bool dsa, bool dense, bool moe, int max_pools, int sub_env) {
     if (sub_env > 0) return sub_env;
     if (dsa && g.arch == GlmArch::GlmDsa) return (int) std::min<size_t>(T, glmpf::kSubBatch);   // glm-dsa B9.1
-#if defined(MAYA_USE_HIP)
-    (void) T; (void) g; (void) kda; (void) dsa; (void) dense; (void) moe; (void) max_pools;
-    return kSub;
-#else
     size_t room = 0;
     if (moe) { Carve m; carve_moe(m, T, kSub, g); room = m.off; }
     int ts = kSub;
@@ -560,7 +552,6 @@ int mixer_sub(size_t T, const Glm5Geometry& g, bool kda, bool dsa, bool dense, b
         ts = t2;
     }
     return ts;
-#endif
 }
 
 void blas_ck(cublasStatus_t st, const char* what) {
@@ -744,6 +735,10 @@ void x3_run_set(const X3Lane& L, const uint8_t* wbase, int n_exp, size_t stride,
 __global__ void add_f32_kernel(float* __restrict__ y, const float* __restrict__ a, int64_t n) {
     for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
         y[i] += a[i];
+}
+__global__ void add_f16_to_f32_kernel(float* __restrict__ y, const uint16_t* __restrict__ a, int64_t n) {
+    for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        y[i] += __half2float(__ushort_as_half(a[i]));
 }
 
 }  // namespace
@@ -1449,7 +1444,7 @@ bool Glm5Model::prefill_setup(std::string& err) {
     // MAYA_GLM_PREFILL_MB=<MB> fixes what may be lent.
     const std::string mode = prefill_mode();
     const bool is_auto = mode == "auto";
-    int64_t auto_max = n_parts_ == 1 ? 32768 : 8192;
+    int64_t auto_max = (n_parts_ == 1 && auto_helper_dev_ < 0) ? 32768 : 8192;
     int64_t ceiling = is_auto ? auto_max : (int64_t) std::atoll(mode.c_str());
     // the pool to come: `per` slots a layer over the tier layers, as fast_setup sizes it from the same free VRAM
     size_t dev_free = 0, dev_total = 0;
@@ -1487,7 +1482,8 @@ bool Glm5Model::prefill_setup(std::string& err) {
     const size_t fixed_bytes = mb_env ? (size_t) (std::atof(mb_env) * 1048576.0) : SIZE_MAX;
     const size_t gbuf = has_moe ? glmd::mmq_group_ring_bytes(PrefillState::NG, PrefillState::GE, gstride) : 0;   // glm-dsa B15.2: a 512-B tail a group
     // the prestage buffer (the ring): one GPU (a split's parts hold most of their experts); MAYA_GLM_PRESTAGE=<slots>
-    int ring_max = has_moe && ((n_parts_ == 1 && !tp_on()) || glmpfs::split_prestage(g.arch == GlmArch::GlmDsa, n_parts_)) ? kPreSlots : 0;   // glm-dsa B9.9: a glm-dsa split's parts too
+    int ring_max = has_moe && ((n_parts_ == 1 && !tp_on() && auto_helper_dev_ < 0) ||
+                               glmpfs::split_prestage(g.arch == GlmArch::GlmDsa, n_parts_)) ? kPreSlots : 0;   // glm-dsa B9.9: a glm-dsa split's parts too
     if (const char* v = getenv("MAYA_GLM_PRESTAGE")) ring_max = has_moe ? std::max(0, std::atoi(v)) : 0;
     const bool ring_set = getenv("MAYA_GLM_PRESTAGE") != nullptr;   // (glm-dsa L1-2: an explicit buffer is kept whole)
     // A COMPLETE pool to come (fast_setup: every expert and the spares in each layer's main slots, this path's buffers
@@ -2480,7 +2476,15 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
     };
     const auto sgemm_bf16_x16 = [&](const uint16_t* W, int N, int Kd, const float* xs, const uint16_t* x16, int ldx,
                                     float* Y, int ldy, int Tn, float alpha) {
-#if !defined(MAYA_USE_HIP)
+#if defined(MAYA_USE_HIP)
+        if (maya::kernels::glm_hip_rdna::use_rdna_gemm(S->lt != nullptr) &&
+            Tn > 0 && (int64_t) N * Kd <= 2 * S->w32_elems) {
+            uint16_t* w16 = (uint16_t*) S->w32;
+            gb::bf16_to_f16(W, w16, (int64_t) N * Kd, s);
+            if (maya::kernels::glm_hip_rdna::gemm_f16_tn(w16, Kd, N, Kd, x16, ldx, Tn, Y, ldy, false, alpha, 0.0f, s))
+                return;
+        }
+#else
         if ((prefill_bf16_tc_on() || (g.mhc() && maya::kernels::glm_v100::is_sm70_device(dev_))) &&
             Tn > 0 && (int64_t) N * Kd <= 2 * S->w32_elems) {
             uint16_t* w16 = (uint16_t*) S->w32;
@@ -3189,6 +3193,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         double ms = 0.0;
         cudaEvent_t ev = nullptr;   // the call's inputs copied down (on S->xs)
         float* ffn = nullptr;
+        float* mixer = nullptr;     // idle staging buffer on lead GPU for SDMA H2D copy-in
         int64_t n = 0;
         int nh = 0, nrows = 0, slot = 0;
         ~HlpPend() {
@@ -3212,8 +3217,20 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             err = H.err.empty() ? "glm prefill: the linked helper's prompt experts failed" : H.err;
             return false;
         }
-        add_f32_kernel<<<(unsigned) std::min<int64_t>(4096, (H.n + 255) / 256), 256, 0, s>>>(
-            H.ffn, F->helper.pf_out_dev(H.slot), H.n);
+        const unsigned grid = (unsigned) std::min<int64_t>(4096, (H.n + 255) / 256);
+        if (F->helper.pf_local() && H.mixer != nullptr) {
+            if (F->helper.pf_out_fp16()) {
+                cudaMemcpyAsync(H.mixer, F->helper.pf_out(H.slot), (size_t) H.n * sizeof(uint16_t),
+                                cudaMemcpyHostToDevice, s);
+                add_f16_to_f32_kernel<<<grid, 256, 0, s>>>(H.ffn, (const uint16_t*) H.mixer, H.n);
+            } else {
+                cudaMemcpyAsync(H.mixer, F->helper.pf_out(H.slot), (size_t) H.n * sizeof(float),
+                                cudaMemcpyHostToDevice, s);
+                add_f32_kernel<<<grid, 256, 0, s>>>(H.ffn, H.mixer, H.n);
+            }
+        } else {
+            add_f32_kernel<<<grid, 256, 0, s>>>(H.ffn, F->helper.pf_out_dev(H.slot), H.n);
+        }
         S->cpu_experts += (uint64_t) H.nh;
         S->cpu_rows += (uint64_t) H.nrows;
         S->ms_cpu += H.ms;
@@ -3619,18 +3636,6 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         // GPU runs the shared expert and the router)
         const bool calc_on = calc_half && Ly.moe && Ly.exl3;
         const bool link_pf = !calc_on && link_pf_for(il);
-        if (link_pf) {   // (the linked helper's x: straight into the prompt exchange)
-            if (S->xs == nullptr &&
-                !(cudaStreamCreateWithFlags(&S->xs, cudaStreamNonBlocking) == cudaSuccess &&
-                  cudaEventCreateWithFlags(&S->ev_x, cudaEventDisableTiming) == cudaSuccess &&
-                  cudaEventCreateWithFlags(&S->ev_out, cudaEventDisableTiming) == cudaSuccess)) {
-                err = "glm prefill: the linked helper's copy stream did not start";
-                return false;
-            }
-            cudaEventRecord(S->ev_x, s);
-            cudaStreamWaitEvent(S->xs, S->ev_x, 0);
-            cudaMemcpyAsync(F->helper.pf_x(slot), S->x, (size_t) T * E * sizeof(float), cudaMemcpyDeviceToHost, S->xs);
-        }
         if (Ly.moe && !link_pf && (cpu_lane(il) || calc_on)) {
             if (!cpu_bufs(0)) {
                 err = "glm prefill: the CPU experts' host buffers did not allocate";
@@ -3675,6 +3680,36 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         Carve c{S->uni};
         MoeBufs M = carve_moe(c, (size_t) T, (size_t) S->sh_sub(), g);
         const int nff = Ly.ff, FF = nff * g.n_shared, NE = g.n_expert;
+#if defined(MAYA_HIP_PREFILL_FUSED)
+        const bool fused = E == 4096 && nff == 2048 &&
+                           maya::prefill::rdna4::supported(Ly.gu_type, Ly.d_type);
+        bool fused_x_ready = false;
+#endif
+        if (link_pf) {   // (the linked helper's x: straight into the prompt exchange)
+            if (S->xs == nullptr &&
+                !(cudaStreamCreateWithFlags(&S->xs, cudaStreamNonBlocking) == cudaSuccess &&
+                  cudaEventCreateWithFlags(&S->ev_x, cudaEventDisableTiming) == cudaSuccess &&
+                  cudaEventCreateWithFlags(&S->ev_out, cudaEventDisableTiming) == cudaSuccess)) {
+                err = "glm prefill: the linked helper's copy stream did not start";
+                return false;
+            }
+#if defined(MAYA_HIP_PREFILL_FUSED)
+            if (fused && F->helper.pf_x_quant()) {
+                maya::prefill::rdna4::quantize(S->x, T, E, M.Xq, s);
+                fused_x_ready = true;
+                cudaEventRecord(S->ev_x, s);
+                cudaStreamWaitEvent(S->xs, S->ev_x, 0);
+                cudaMemcpyAsync(F->helper.pf_x(slot), M.Xq, maya::prefill::rdna4::act_bytes(T, E),
+                                cudaMemcpyDeviceToHost, S->xs);
+            } else
+#endif
+            {
+                cudaEventRecord(S->ev_x, s);
+                cudaStreamWaitEvent(S->xs, S->ev_x, 0);
+                cudaMemcpyAsync(F->helper.pf_x(slot), S->x, (size_t) T * E * sizeof(float), cudaMemcpyDeviceToHost,
+                                S->xs);
+            }
+        }
         const int shs = S->sh_sub();
         const uint16_t* sh_pre[3] = {};
         uint16_t* sh_scratch = S->w16;
@@ -4347,13 +4382,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 }
             }
         };
-#if defined(MAYA_HIP_PREFILL_FUSED)
-        // X is rounded once per token; the fused GU epilogue writes rounded H.
-        // The shared scratch reserves the larger of the two activation formats.
-        const bool fused = E == 4096 && nff == 2048 &&
-                           maya::prefill::rdna4::supported(Ly.gu_type, Ly.d_type);
-        bool fused_x_ready = false;
-#endif
+        // (fused & fused_x_ready initialized above right after carve_moe)
         // one expert set through gate/up, swiglu and down: its rows [r0 + hb[0], r0 + hb[n_exp]) of the sorted order
         // (hb: the set's bounds on the host, d_bounds the same on the device), in parts of at most W rows
         const auto run_set = [&](const uint8_t* wbase, int n_exp, size_t stride, const int* d_bounds, const int* hb,
@@ -5033,6 +5062,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         if (hlp_nrows > 0) {   // the linked helper's weighted sum, read in place from the exchange (hlp_finish)
             H.live = true;
             H.ffn = S->ffn;
+            H.mixer = S->mixer;
             H.n = (int64_t) T * E;
             H.nh = (int) hlp_set.size();   // (the chunk line's "cpu" counts: the helper's experts, rows and time)
             H.nrows = hlp_nrows;
