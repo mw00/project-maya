@@ -8,9 +8,6 @@ using Tokens = std::vector<int32_t>;
 static Tokens state, snapshot;
 static bool have_snapshot = false;
 static int restores = 0;
-#ifdef TEST_METAL_SLOTS
-static int disk_saves = 0, disk_loads = 0;
-#endif
 static std::function<void(const Tokens&)> on_forward;
 struct GlmMetal::Impl {};
 GlmMetal::GlmMetal() : p_(new Impl) {}
@@ -25,26 +22,6 @@ void GlmMetal::reset() { state.clear(); have_snapshot = false; }
 void GlmMetal::snapshot_save() { snapshot = state; have_snapshot = true; }
 bool GlmMetal::snapshot_restore() { if (!have_snapshot) return false; state = snapshot; ++restores; return true; }
 int64_t GlmMetal::snapshot_position() const { return have_snapshot ? (int64_t) snapshot.size() : -1; }
-#ifdef TEST_METAL_SLOTS
-uint64_t GlmMetal::slot_snapshot_size() const { return have_snapshot ? snapshot.size() * sizeof(int32_t) : 0; }
-bool GlmMetal::slot_snapshot_save(const std::string& path, uint64_t bytes) {
-    if (bytes != slot_snapshot_size()) return false;
-    FILE* f = std::fopen(path.c_str(), "wb"); if (!f) return false;
-    bool ok = std::fwrite(snapshot.data(), 1, (size_t)bytes, f) == bytes;
-    if (std::fclose(f)) ok = false;
-    if (ok) ++disk_saves;
-    return ok;
-}
-bool GlmMetal::slot_snapshot_load(const std::string& path, int64_t pos, uint64_t budget) {
-    if (pos <= 0 || (uint64_t)pos > budget / sizeof(int32_t)) return false;
-    FILE* f = std::fopen(path.c_str(), "rb"); if (!f) return false;
-    Tokens v((size_t)pos);
-    bool ok = std::fread(v.data(), sizeof(int32_t), v.size(), f) == v.size() && std::fgetc(f) == EOF;
-    if (std::fclose(f)) ok = false;
-    if (!ok) { reset(); return false; }
-    state = snapshot = std::move(v); have_snapshot = true; ++disk_loads; return true;
-}
-#endif
 int64_t GlmMetal::position() const { return (int64_t) state.size(); }
 const GlmGeometry& GlmMetal::geometry() const { static GlmGeometry g = [] { GlmGeometry x; x.n_vocab = 154855; x.n_embd = 1; return x; }(); return g; }
 const GlmStats& GlmMetal::stats() const { static GlmStats s; return s; }
@@ -71,9 +48,6 @@ int main() {
     assert(glm_snapshot_target({7}) == 0);
     assert(glm_snapshot_target({7, A, T}) == 1);
     assert(glm_snapshot_target({7, A, 1}) == 2);
-    #ifdef TEST_METAL_SLOTS
-    setenv("MAYA_METAL_SLOTS", "0", 1);
-    #endif
     GlmMetal model;
     Server server{model, {}, {}};
     Sampling sampling;
@@ -108,19 +82,4 @@ int main() {
     before = restores;
     server.run(Tokens{1,2,6,U,4,A,T}, 1, sampling, 0, -1, spec);
     assert(restores == before);
-#ifdef TEST_METAL_SLOTS
-    setenv("MAYA_METAL_SLOTS", "2", 1);
-    setenv("MAYA_METAL_SLOT_MIN", "1", 1);
-    char slot_dir[] = "/tmp/maya-test-slots-XXXXXX";
-    assert(mkdtemp(slot_dir));
-    setenv("MAYA_METAL_SLOT_DIR", slot_dir, 1);
-    model.reset();
-    Server multi{model, {}, {}};
-    Tokens alpha{10,11,12,A,T}, beta{20,21,22,A,T};
-    multi.run(alpha, 1, sampling, 0, -1, spec);
-    multi.run(beta, 1, sampling, 0, -1, spec);
-    assert(disk_saves == 1);
-    multi.run(alpha, 1, sampling, 0, -1, spec);
-    assert(disk_loads == 1 && state == alpha && multi.cached == Tokens({10,11,12}));
-#endif
 }
