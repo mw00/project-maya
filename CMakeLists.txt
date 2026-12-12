@@ -691,6 +691,13 @@ if(MAYA_BUILD_TESTS)
   # no GPU)
   add_executable(hy4_lane_plan_test tests/hy4_lane_plan_test.cpp)
   add_test(NAME hy4_lane_plan_test COMMAND hy4_lane_plan_test)
+  # hy4::Lane::parallel_for thread safety under concurrent callers (e.g. Ling 2-GPU stage_worker threads)
+  add_executable(hy4_lane_concurrent_test tests/hy4_lane_concurrent_test.cpp src/hy4/hy4_lane.cpp
+                                          src/ds4/ds4_iq_cpu.cpp src/ds4/ds4_gguf_cpu.cpp)
+  target_include_directories(hy4_lane_concurrent_test PRIVATE include src/hy4 third_party/ggml)
+  target_link_libraries(hy4_lane_concurrent_test PRIVATE maya_kernels_cpu Threads::Threads)
+  target_compile_definitions(hy4_lane_concurrent_test PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
+  add_test(NAME hy4_lane_concurrent_test COMMAND hy4_lane_concurrent_test)
   # maya-hy4's HY4_TP_FFN0_FAST: mode parsing and shared-expert overlap mutual-exclusion invariants (src/hy4/hy4_tp_ffn0.hpp;
   # no GPU)
   add_executable(hy4_tp_ffn0_test tests/hy4_tp_ffn0_test.cpp)
