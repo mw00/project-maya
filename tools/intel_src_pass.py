@@ -268,7 +268,7 @@ DEVICE_TABLE = re.compile(r"^__device__[ \t]+(?:__align__[ \t]*\((\d+)\)[ \t]*)?
 KEEP_AMD = {"src/kernels/cuda/glm_batch.cu": (1823, 2953), "src/kernels/cuda/glmd_batch.cu": (1691, 1883),
             "src/kernels/cuda/glmd_dec.cu": (271,), "src/kernels/cuda/glmd_volta_idx.cu": (23,),
             "src/kernels/cuda/glm_fast.cu": (11, 37, 1463, 2331, 5350, 5366, 5386, 5419, 5439, 5467, 5477, 5506, 5527, 5556,
-                                             6375, 6580, 6915, 6931, 7972, 8061, 8101, 8183, 8222, 8234)}
+                                             6375, 6580, 6915, 6931, 7972, 8063, 8103, 8185, 8224, 8236)}
 # single lines Intel reads differently, in the copy only: (line, text the line must hold today, Intel's text).  A
 # directive or comment line is replaced whole (any line with a fourth entry), in any other line only the named text.  A line
 # is found by its text where the entries name every line that holds it (patch_sites: then the number is a hint); a

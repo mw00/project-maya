@@ -989,6 +989,13 @@ public:
     bool split_rows_ok() const;
     bool multi_issue_rows(const int* seqs, const int32_t* tokens, const maya::kernels::SamplerParams* sps, int n,
                           std::string& err);
+    /// MAYA_GLM_ROWS_ENQUEUE_PAR=1: the later parts' layers handed by a worker thread a part (the crew, glm_rows.cu).
+    /// split_rows_wait_seq: the crew's handing of the group that holds sequence s is over (multi_take's first wait);
+    /// split_rows_drain: every group's (before the pipelined path's issue and a boundary).
+    void split_rows_crew_destroy();
+    bool split_rows_wait_seq(int s, std::string& err);
+    bool split_rows_drain(std::string& err);
+    void* split_rows_crew_ = nullptr;   // SplitRowsCrew, on the first part
     // ---- several conversations drafting with the NextN block at once (src/core/glm_mtp_rows.cu,
     // MAYA_GLM_MULTI_MTP=<drafts>, off by default).  A conversation's WINDOW - its last written token and its drafts
     // - goes through the split's batched rows as consecutive rows of one group; the last part's head picks every

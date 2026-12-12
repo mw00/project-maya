@@ -243,6 +243,7 @@ catch (sycl::exception const &exc) {
 }
 
 bool Glm5Model::multi_issue(int s, int32_t token, const maya::kernels::SamplerParams& sp, std::string& err) {
+    if (!split_rows_drain(err)) return false;   // MAYA_GLM_ROWS_ENQUEUE_PAR: no group's handing in flight
     if (s < 0 || s >= seq_count() || seq_.empty()) {
         err = "glm multi: no sequence " + std::to_string(s);
         return false;
@@ -328,6 +329,7 @@ bool Glm5Model::multi_issue(int s, int32_t token, const maya::kernels::SamplerPa
 }
 
 int Glm5Model::multi_take(int s, std::string& err) {
+    if (!split_rows_wait_seq(s, err)) return -1;   // MAYA_GLM_ROWS_ENQUEUE_PAR: its group's handing is over
     Glm5Model* tail = this;
     while (tail->split_next_) tail = tail->split_next_.get();
     SeqCtx& ct = tail->seq_[(size_t) s];
@@ -349,6 +351,7 @@ int Glm5Model::multi_take(int s, std::string& err) {
 }
 
 bool Glm5Model::multi_boundary(std::string& err) {
+    if (!split_rows_drain(err)) return false;   // MAYA_GLM_ROWS_ENQUEUE_PAR: no group's handing in flight
     for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
         /* DPCT1093: The "m->dev_" device may be not the one intended for use. Adjust the selected device if needed. */
         dpct::select_device(m->dev_);

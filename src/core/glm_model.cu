@@ -637,6 +637,8 @@ bool Glm5Geometry::from_gguf(const maya::GgufFile& g, Glm5Geometry& out, std::st
 Glm5Model::~Glm5Model() {
     ckpt_join();
     tp_destroy();   // tensor parallel: the other members and the host side first (glm_tp.cu)
+    split_rows_crew_destroy();   // the crews' workers hold every part's address: joined before the tail parts are freed
+    rows_crew_destroy();
     if (split_next_) split_next_.reset();   // the tail half first (its service thread, its device)
     cudaSetDevice(dev_);   // every free below belongs to this half's device
     if (abl_r_ != nullptr) cudaFree(abl_r_);   // (--ablate: this part's copy of the direction)

@@ -6,6 +6,7 @@
 
 namespace maya::kernels::glmf {
 struct MoeDev;
+struct MoeWin;
 }
 
 namespace maya::gpuport {
@@ -29,4 +30,8 @@ bool moe_down_forced(int d_type, const maya::kernels::glmf::MoeDev& d, int k, in
                      const void* hq, const float* sh_out, float* out, const void* stream);
 bool moe_down(int d_type, const maya::kernels::glmf::MoeDev& d, int k, int n_embd, int n_ff, size_t down_off,
               const void* hq, const float* sh_out, float* out, const void* stream);
+bool moe_win_experts_forced(int gu_type, int d_type, const maya::kernels::glmf::MoeWin& w, const void* stream,
+                            bool par_group = false);
+bool moe_win_experts(int gu_type, int d_type, const maya::kernels::glmf::MoeWin& w, const void* stream,
+                     bool par_group = false);
 }  // namespace maya::gpuport

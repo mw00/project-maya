@@ -64,3 +64,12 @@ def apply(edit, sub, replaced, calls):
         "    if (maya::gpuport::moe_down(d_type, d, k, n_embd, n_ff, down_off, hq, sh_out, out, s)) {   // as above\n"
         "        launch_check(\"moe_down\");\n        return;\n    }\n"
         "#if defined(MAYA_USE_HIP)\n"))
+    edit(replaced(
+        "bool moe_win_experts(int gu_type, int d_type, const MoeWin &w,\n"
+        "                     dpct::queue_ptr s, bool par_group) {\n"
+        "    if (w.T < 1 || w.T > kMaxWinTokens || w.k > 8 || w.n_ff % GU_ROWS != 0 || w.n_embd % DOWN_ROWS != 0) return false;\n",
+        "bool moe_win_experts(int gu_type, int d_type, const MoeWin &w,\n"
+        "                     dpct::queue_ptr s, bool par_group) {\n"
+        "    if (w.T < 1 || w.T > kMaxWinTokens || w.k > 8 || w.n_ff % GU_ROWS != 0 || w.n_embd % DOWN_ROWS != 0) return false;\n"
+        "    if (maya::gpuport::moe_win_experts(gu_type, d_type, w, s, par_group)) {\n"
+        "        launch_check(\"moe_win_experts\");\n        return true;\n    }\n"))

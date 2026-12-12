@@ -532,6 +532,135 @@ void rate(sycl::queue& q, int k, int d_type) {
     sycl::free(flag, q);
 }
 
+static void check_win(sycl::queue& q, int T, int k_hit, int d_type, bool par_group, bool with_sh, bool with_cpu,
+                      uint32_t& seed) {
+    constexpr int E = 4096, F = 2048;
+    Rng r{seed++};
+    const int n_pool = 6;
+    std::vector<Expert> ex;
+    ex.reserve(n_pool);
+    for (int e = 0; e < n_pool; ++e) ex.push_back(expert(E, F, d_type, false, r));
+    std::vector<block_q8_1> hx(size_t(T) * (E / 32));
+    for (auto& b : hx) q8_1(&b, r);
+    std::vector<float> hsh(size_t(T) * E), hcpu(size_t(T) * E);
+    for (float& v : hsh) v = float(int(r.next() % 201) - 100) * 0.01f;
+    for (float& v : hcpu) v = float(int(r.next() % 201) - 100) * 0.01f;
+    std::vector<int> hflag(T, with_cpu ? 1 : 0);
+    std::vector<float> hw(size_t(T) * 8, 0.0f);
+    std::vector<unsigned long long> hp(size_t(T) * 8, 0ull);
+    std::vector<uint8_t*> d_ex(n_pool, nullptr);
+    for (int e = 0; e < n_pool; ++e) d_ex[e] = (uint8_t*)sycl::malloc_device(ex[e].blob.size(), q);
+    for (int t = 0; t < T; ++t) {
+        for (int i = 0; i < k_hit; ++i) {
+            const int pick = int(r.next() % n_pool);
+            hp[t * 8 + i] = (unsigned long long)(uintptr_t)d_ex[pick];
+            hw[t * 8 + i] = 0.05f + 0.1f * float(i + 1);
+        }
+    }
+    const size_t xq_stride = size_t(E / 32) * sizeof(block_q8_1);
+    auto* d_xq = (block_q8_1*)sycl::malloc_device(size_t(T) * xq_stride, q);
+    auto* d_hq_ref = (block_q8_1*)sycl::malloc_device(size_t(T) * 8 * (F / 32) * sizeof(block_q8_1), q);
+    auto* d_hq_new = (block_q8_1*)sycl::malloc_device(size_t(T) * 8 * (F / 32) * sizeof(block_q8_1), q);
+    auto* d_part_ref = (float*)sycl::malloc_device(size_t(T) * 8 * E * sizeof(float), q);
+    auto* d_part_new = (float*)sycl::malloc_device(size_t(T) * 8 * E * sizeof(float), q);
+    auto* d_out_ref = (float*)sycl::malloc_device(size_t(T) * E * sizeof(float), q);
+    auto* d_out_new = (float*)sycl::malloc_device(size_t(T) * E * sizeof(float), q);
+    auto* d_sh = (float*)sycl::malloc_device(size_t(T) * E * sizeof(float), q);
+    auto* d_cpu = (float*)sycl::malloc_device(size_t(T) * E * sizeof(float), q);
+    auto* d_flag = (int*)sycl::malloc_device(size_t(T) * sizeof(int), q);
+    auto* d_ptr = (unsigned long long*)sycl::malloc_device(size_t(T) * 8 * sizeof(unsigned long long), q);
+    auto* d_w = (float*)sycl::malloc_device(size_t(T) * 8 * sizeof(float), q);
+    auto* d_gp = (unsigned long long*)sycl::malloc_device(size_t(T) * 8 * sizeof(unsigned long long), q);
+    auto* d_gs = (int*)sycl::malloc_device((size_t(T) * 8 + 1) * sizeof(int), q);
+    auto* d_ge = (int*)sycl::malloc_device(size_t(T) * 8 * sizeof(int), q);
+    auto* d_ng = (int*)sycl::malloc_device(sizeof(int), q);
+    for (int e = 0; e < n_pool; ++e) q.memcpy(d_ex[e], ex[e].blob.data(), ex[e].blob.size());
+    q.memcpy(d_xq, hx.data(), size_t(T) * xq_stride);
+    q.memcpy(d_sh, hsh.data(), hsh.size() * sizeof(float));
+    q.memcpy(d_cpu, hcpu.data(), hcpu.size() * sizeof(float));
+    q.memcpy(d_flag, hflag.data(), hflag.size() * sizeof(int));
+    q.memcpy(d_ptr, hp.data(), hp.size() * sizeof(unsigned long long));
+    q.memcpy(d_w, hw.data(), hw.size() * sizeof(float));
+    q.memset(d_out_ref, 0x5a, size_t(T) * E * sizeof(float));
+    q.memset(d_out_new, 0xa5, size_t(T) * E * sizeof(float));
+    q.wait_and_throw();
+
+    gf::MoeWin wr{};
+    wr.plan_ptr = d_ptr;
+    wr.plan_w = d_w;
+    wr.cpu_part = d_cpu;
+    wr.cpu_flag = d_flag;
+    wr.xq = d_xq;
+    wr.xq_stride = xq_stride;
+    wr.hq = d_hq_ref;
+    wr.part = d_part_ref;
+    wr.sh_out = with_sh ? d_sh : nullptr;
+    wr.out = d_out_ref;
+    wr.out_stride = E;
+    wr.grp_ptr = d_gp;
+    wr.grp_start = d_gs;
+    wr.grp_ent = d_ge;
+    wr.n_groups = d_ng;
+    wr.T = T;
+    wr.k = 8;
+    wr.n_embd = E;
+    wr.n_ff = F;
+    wr.limit = 7.0f;
+    wr.down_off = ex[0].down_off;
+
+    gf::MoeWin wn = wr;
+    wn.hq = d_hq_new;
+    wn.part = d_part_new;
+    wn.out = d_out_new;
+
+    const bool r_ref = gf::moe_win_experts(22, d_type, wr, &q, par_group);
+    const bool r_new = gp::moe_win_experts_forced(22, d_type, wn, &q, par_group);
+    std::vector<uint32_t> o_ref(size_t(T) * E), o_new(size_t(T) * E);
+    q.memcpy(o_ref.data(), d_out_ref, o_ref.size() * 4);
+    q.memcpy(o_new.data(), d_out_new, o_new.size() * 4);
+    q.wait_and_throw();
+    if (!r_ref || !r_new) {
+        ++failures;
+        std::printf("moe_parity: win T=%d k=%d d=%d par=%d did not launch (ref %d new %d)\n", T, k_hit, d_type, par_group, r_ref, r_new);
+    } else {
+        size_t diff = 0, first = 0;
+        for (size_t i = 0; i < o_ref.size(); ++i)
+            if (o_ref[i] != o_new[i]) {
+                if (!diff) first = i;
+                ++diff;
+            }
+        if (diff) {
+            ++failures;
+            std::printf("moe_parity: win T=%d k=%d d=%d par=%d differs: %zu of %zu words, first at %zu (0x%08x vs 0x%08x)\n",
+                        T, k_hit, d_type, par_group, diff, o_ref.size(), first, o_ref[first], o_new[first]);
+        }
+    }
+    if (!failures && !par_group && with_sh && with_cpu) {
+        const auto rt = rate_of(
+            q, [&] { gf::moe_win_experts(22, d_type, wr, &q, false); },
+            [&] { gp::moe_win_experts_forced(22, d_type, wn, &q, false); });
+        std::printf("   win T=%d k=%d/8 %s: the twin %7.1f us, the port %7.1f us, %.2fx\n", T, k_hit,
+                    d_type == 18 ? "IQ3_XXS" : "IQ3_S", rt.first, rt.second, rt.first / rt.second);
+    }
+    for (uint8_t* p : d_ex) sycl::free(p, q);
+    sycl::free(d_xq, q);
+    sycl::free(d_hq_ref, q);
+    sycl::free(d_hq_new, q);
+    sycl::free(d_part_ref, q);
+    sycl::free(d_part_new, q);
+    sycl::free(d_out_ref, q);
+    sycl::free(d_out_new, q);
+    sycl::free(d_sh, q);
+    sycl::free(d_cpu, q);
+    sycl::free(d_flag, q);
+    sycl::free(d_ptr, q);
+    sycl::free(d_w, q);
+    sycl::free(d_gp, q);
+    sycl::free(d_gs, q);
+    sycl::free(d_ge, q);
+    sycl::free(d_ng, q);
+}
+
 }  // namespace
 
 int main() {
@@ -575,6 +704,11 @@ int main() {
             rate(q, 8, 18);
             rate(q, 3, 21);
         }
+        for (int T : {2, 4, 6, 8})
+            for (int d_type : {18, 21}) {
+                check_win(q, T, 2, d_type, false, true, true, seed);
+                check_win(q, T, 3, d_type, true, false, false, seed);
+            }
         rc = failures ? 1 : 0;
         std::printf("%s (%d failures)\n", rc ? "moe_parity: FAILED" : "moe_parity: passed", failures);
     } catch (const sycl::exception& x) {

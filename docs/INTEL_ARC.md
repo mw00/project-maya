@@ -771,6 +771,42 @@ cannot give: the MI50 reads its experts no faster with two rows in flight (221 G
 row), the limit being the dequantising kernel itself; and with two groups in flight a stage takes 56 ms for 41 ms
 of a card's work, the rest the host thread's handing of both groups.
 
+**Each part's layers handed from a thread of its own** (`MAYA_GLM_ROWS_ENQUEUE_PAR=1`, off by default as the rows
+are; Maya's engine, measured on the port; 2026-12-11): with two groups of rows in flight the host thread handed
+the first part of group A, then A's later part, then B's first and B's later: a stage took 56 ms for 41 ms of a
+card's work, and the ceiling with the 15 ms of handing removed was two rows per 41 ms, 48.8 tokens/s. A worker
+thread now hands every later part, starting when the first part's handing is over. Each card still gets its
+launches from one thread in one order, a token is read only once the last part has handed its layers and
+written it, and the tokens are the same: the four streams and the solo run of the bench, 256 of 256 each. The
+engine's bench (512-token prompts, tokens/s over all requests): four requests in two groups of two rows 35.8 ->
+48.6, two in two of one row 30.7 -> 42.5, three 34.7 -> 37.6 as two groups and -> 45.9 as three of one row
+(`MAYA_GLM_EVEN_GROUPS=2`). Through the server, `MAYA_GLM_PROMOTE` at its default: after 2K prompts one to four
+requests answer at 21.0, 31.8, 33.5 and 38.1 tokens/s in all (25.0, 27.5 and 29.6 at two to four with the group call
+alone), after 8K at 21.1, 29.6, 33.6 and 36.2 (G022 with `MAYA_GLM_PROMOTE=0`: 21.6, 25.9, 28.1 and
+29.4). What the step is now: the time G022's profile gave a card's own work on the rows - one row per 23 to
+24 ms of a card at two requests and at four in four groups of one row, two rows per 41 ms at four in two groups
+- so the host's handing no longer adds to it. Measured and left out on this split: the NextN windows with
+drafting (`MAYA_GLM_MULTI_MTP`: 39.7 against 48.8 tokens/s at four requests on the parallel enqueue, 36.9
+against 36.0 without it; through the server 25.4, 28.3, 31.9 against 31.5, 31.0, 36.8 at two to four requests),
+`MAYA_GLM_GU22_TUNED` on the MI50 (48.8, 48.7, 46.9 against 45.6, 48.3, 46.7: no difference the bench
+resolves), `MAYA_GLM_WIN_ONCE` (0.47 to 0.94 of the production window call's speed in the expert bench), the CPU
+lane at 2 threads a part instead of 7 (40.5 against 46.9 to 48.8), four requests in four groups of one row
+(41.3 against 46.9 to 48.8), and - before the parallel enqueue - `MAYA_GLM_ROWS_ATTN`, `MAYA_GLM_ROWS_SMALL` and
+`MAYA_GLM_ROWS_BATCH` together (25.0 against 35.7).
+
+**The MI50's expert kernels are bound by their arithmetic, not by its memory** (2026-12-11,
+`hip_expert_kernel_bench --sweep` on gfx906): each of the five production shapes the bench times dequantises
+1.0 to 1.2 T weights a second whatever its bits a weight - IQ2_XXS gate/up (2.06 bits) 134M weights in 
+112.6 us, IQ3_S gate/up (3.44 bits) 134M in 133.2 us, IQ2_S down (2.56 bits) 67M in 65.0 us, IQ2_XS
+down (2.38 bits) 67M in 61.8 us, IQ3_XXS down (3.25 bits) 67M in 60.8 us - at 307 to
+433 GB/s of the card's 1 TB/s. A faster helper needs fewer instructions a weight, not more
+bandwidth. Of the bench's variants one is faster on this card: IQ3_XXS down with the grid in local memory and
+direct loads, 64.6 -> 60.0 us in the first run of the bench and 64.7 -> 60.8 us in its
+last for eight experts (the time down 6 to 7 percent), bit-identical, now what the HIP build
+dispatches for those rows on gfx906 (the down rows of 34 of Maya-M's 42 MoE layers; `MAYA_HIP_EXPERTS_LEGACY=1`
+turns every tuned dispatch off). The other side of the link got faster the same day: a batched group's routed
+experts on the card run the port's own kernels (`native/moe_experts.cpp`'s `win_*`), 1.56 to 2.24 against
+the twin's time at 2 to 8 rows and the same bits (`moe_parity`).
 **The setup's list of contexts** does not change with `--parallel` for GLM-5.3-Flash Maya-XS: 8K, 32K (recommended),
 64K and 128K tokens, as for one conversation. (The list that narrows with the number of conversations is Maya's rule
 for the GLM-5.3 (744B) quants, which count a conversation's cache at 1.96 GB for 32768 tokens: on one 24 GB card up

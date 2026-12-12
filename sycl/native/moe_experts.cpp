@@ -421,6 +421,220 @@ static int asked() {
     const char* e = getenv("MAYA_SYCL_MOE");
     return e == nullptr ? 1 : atoi(e);
 }
+
+static constexpr int kWinEnt = gf::kMaxWinTokens * 8;
+
+static void win_group_kernel(const gf::MoeWin w) {
+    const auto it = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    if (it.get_local_id(2) != 0) return;
+    unsigned long long uniq[kWinEnt];
+    int cnt[kWinEnt];
+    int ent_g[kWinEnt];
+    int ng = 0;
+    for (int t = 0; t < w.T; ++t) {
+        for (int i = 0; i < w.k; ++i) {
+            const int e = t * 8 + i;
+            const unsigned long long p = w.plan_ptr[e];
+            if (p == 0ull) {
+                ent_g[e] = -1;
+                continue;
+            }
+            int g = 0;
+            for (; g < ng; ++g)
+                if (uniq[g] == p) break;
+            if (g == ng) {
+                uniq[ng] = p;
+                cnt[ng] = 0;
+                ++ng;
+            }
+            ent_g[e] = g;
+            ++cnt[g];
+        }
+    }
+    int pos = 0;
+    for (int g = 0; g < ng; ++g) {
+        w.grp_ptr[g] = uniq[g];
+        w.grp_start[g] = pos;
+        pos += cnt[g];
+        cnt[g] = w.grp_start[g];
+    }
+    w.grp_start[ng] = pos;
+    for (int t = 0; t < w.T; ++t) {
+        for (int i = 0; i < w.k; ++i) {
+            const int e = t * 8 + i;
+            const int g = ent_g[e];
+            if (g >= 0) w.grp_ent[cnt[g]++] = e;
+        }
+    }
+    *w.n_groups = ng;
+}
+
+static void win_group_par_kernel(const gf::MoeWin w) {
+    const auto it = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    const auto grp = sycl::ext::oneapi::this_work_item::get_work_group<3>();
+    auto& ptrs = *sycl::ext::oneapi::group_local_memory_for_overwrite<unsigned long long[kWinEnt]>(grp);
+    auto& first = *sycl::ext::oneapi::group_local_memory_for_overwrite<int[kWinEnt]>(grp);
+    const int e = int(it.get_local_id(2));
+    const int ne = w.T * 8;
+    const unsigned long long p = (e < ne && (e & 7) < w.k) ? w.plan_ptr[e] : 0ull;
+    ptrs[e] = p;
+    it.barrier();
+    int f = -1;
+    if (p != 0ull) {
+        f = e;
+        for (int j = 0; j < e; ++j)
+            if (ptrs[j] == p) {
+                f = j;
+                break;
+            }
+    }
+    first[e] = f;
+    it.barrier();
+    if (f >= 0) {
+        int start = 0, pos = 0;
+        for (int j = 0; j < ne; ++j) start += first[j] >= 0 && first[j] < f;
+        for (int j = 0; j < e; ++j) pos += first[j] == f;
+        w.grp_ent[start + pos] = e;
+        if (f == e) {
+            int g = 0;
+            for (int j = 0; j < e; ++j) g += first[j] == j;
+            w.grp_ptr[g] = p;
+            w.grp_start[g] = start;
+        }
+    }
+    if (e == 0) {
+        int ng = 0, tot = 0;
+        for (int j = 0; j < ne; ++j) {
+            ng += first[j] == j;
+            tot += first[j] >= 0;
+        }
+        w.grp_start[ng] = tot;
+        *w.n_groups = ng;
+    }
+}
+
+static void win_gu_22_kernel(const gf::MoeWin w) {
+    const auto it = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    const int g = int(it.get_group(1));
+    if (g >= *w.n_groups) return;
+    const unsigned long long ptr = w.grp_ptr[g];
+    if (ptr == 0ull) return;
+    uint32_t* mem = stage<22>(it);
+    const auto grp = sycl::ext::oneapi::this_work_item::get_work_group<3>();
+    auto& sg = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[32]>(grp);
+    auto& su = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[32]>(grp);
+    const int chunk = int(it.get_group(2));
+    const int warp = int(it.get_local_id(2)) >> 5, lane = int(it.get_local_id(2)) & 31;
+    const size_t rb = (size_t)(w.n_embd >> 8) * sizeof(block_iq2_s);
+    const uint8_t* blob = (const uint8_t*)ptr;
+    const int r0 = chunk * 32 + warp * 2;
+    const uint8_t* rows[4] = {blob + (size_t)r0 * rb, blob + (size_t)(r0 + 1) * rb,
+                              blob + ((size_t)w.n_ff + r0) * rb, blob + ((size_t)w.n_ff + r0 + 1) * rb};
+    const int m0 = w.grp_start[g], m1 = w.grp_start[g + 1];
+    for (int m = m0; m < m1; ++m) {
+        const int ent = w.grp_ent[m];
+        const int t = ent / 8;
+        const auto* xq = (const block_q8_1*)((const uint8_t*)w.xq + (size_t)t * w.xq_stride);
+        float s[4];
+        rows_dot4<22>(rows, xq, w.n_embd, lane, mem, s);
+        if (lane == 0) {
+            sg[2 * warp] = s[0];
+            sg[2 * warp + 1] = s[1];
+            su[2 * warp] = s[2];
+            su[2 * warp + 1] = s[3];
+        }
+        it.barrier();
+        if (warp == 0) {
+            const float gv = sycl::fmin(sg[lane], w.limit);
+            const float uv = sycl::fmin(sycl::fmax(su[lane], -w.limit), w.limit);
+            q8_1_store_warp((gv / (1.0f + sycl::native::exp(-gv))) * uv,
+                            (block_q8_1*)w.hq + (size_t)ent * (w.n_ff / 32) + chunk, lane);
+        }
+        it.barrier();
+    }
+}
+
+template <int T>
+static void win_down_kernel(const gf::MoeWin w) {
+    const auto it = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    const int g = int(it.get_group(1));
+    if (g >= *w.n_groups) return;
+    const unsigned long long ptr = w.grp_ptr[g];
+    if (ptr == 0ull) return;
+    uint32_t* mem = stage<T>(it);
+    const int warp = int(it.get_local_id(2)) >> 5, lane = int(it.get_local_id(2)) & 31;
+    const int r0 = (int(it.get_group(2)) * (kDnThreads / 32) + warp) * 4;
+    using B = std::conditional_t<T == 18, block_iq3_xxs, block_iq3_s>;
+    const size_t drb = (size_t)(w.n_ff >> 8) * sizeof(B);
+    const uint8_t* base = (const uint8_t*)ptr + w.down_off;
+    const uint8_t* rows[4] = {base + (size_t)(r0 + 0) * drb, base + (size_t)(r0 + 1) * drb,
+                              base + (size_t)(r0 + 2) * drb, base + (size_t)(r0 + 3) * drb};
+    const int m0 = w.grp_start[g], m1 = w.grp_start[g + 1];
+    for (int m = m0; m < m1; ++m) {
+        const int ent = w.grp_ent[m];
+        float s[4];
+        rows_dot4<T>(rows, (const block_q8_1*)w.hq + (size_t)ent * (w.n_ff / 32), w.n_ff, lane, mem, s);
+        if (lane < 4) w.part[(size_t)ent * (size_t)w.n_embd + r0 + lane] = s[lane];
+    }
+}
+
+static void win_combine_kernel(const gf::MoeWin w) {
+    const auto it = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    const int t = int(it.get_group(1));
+    const int j = int(it.get_group(2)) * 256 + int(it.get_local_id(2));
+    if (j >= w.n_embd) return;
+    float m = 0.0f;
+    const int base = t * 8;
+    for (int i = 0; i < w.k; ++i) {
+        const int e = base + i;
+        const float p = w.plan_ptr[e] != 0ull ? w.part[(size_t)e * (size_t)w.n_embd + j] : 0.0f;
+        m += w.plan_w[e] * p;
+    }
+    if (w.cpu_flag != nullptr && w.cpu_flag[t] != 0) m += w.cpu_part[(size_t)t * (size_t)w.n_embd + j];
+    w.out[(size_t)t * w.out_stride + j] = m + (w.sh_out != nullptr ? w.sh_out[(size_t)t * (size_t)w.n_embd + j] : 0.0f);
+}
+
+template <bool Say>
+static bool win_experts(int gu_type, int d_type, const gf::MoeWin& w, const void* stream, bool par_group) {
+    if (gu_type != 22 || (d_type != 18 && d_type != 21)) return false;
+    if (w.T <= 0 || w.T > gf::kMaxWinTokens || w.k <= 0 || w.k > kMaxK) return false;
+    if (w.n_embd <= 0 || (w.n_embd & 255) != 0 || w.n_ff <= 0 || (w.n_ff & 255) != 0) return false;
+    if (!w.plan_ptr || !w.plan_w || !w.xq || !w.hq || !w.part || !w.out || !w.grp_ptr || !w.grp_start || !w.grp_ent ||
+        !w.n_groups)
+        return false;
+    sycl::queue& q = *gp::q_of(stream);
+    const int G = w.T * w.k;
+    try {
+        if (par_group) {
+            const sycl::nd_range<3> nrg(sycl::range<3>(1, 1, kWinEnt), sycl::range<3>(1, 1, kWinEnt));
+            q.parallel_for(nrg, [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] { win_group_par_kernel(w); });
+        } else {
+            const sycl::nd_range<3> nrg(sycl::range<3>(1, 1, 32), sycl::range<3>(1, 1, 32));
+            q.parallel_for(nrg, [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] { win_group_kernel(w); });
+        }
+        const sycl::nd_range<3> nrgu(sycl::range<3>(1, size_t(G), size_t(w.n_ff / 32)) * sycl::range<3>(1, 1, kGuThreads),
+                                     sycl::range<3>(1, 1, kGuThreads));
+        q.parallel_for(nrgu, [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] { win_gu_22_kernel(w); });
+        const sycl::nd_range<3> nrdn(sycl::range<3>(1, size_t(G), size_t(w.n_embd / 32)) * sycl::range<3>(1, 1, kDnThreads),
+                                     sycl::range<3>(1, 1, kDnThreads));
+        if (d_type == 18)
+            q.parallel_for(nrdn, [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] { win_down_kernel<18>(w); });
+        else
+            q.parallel_for(nrdn, [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] { win_down_kernel<21>(w); });
+        const sycl::nd_range<3> nrc(sycl::range<3>(1, size_t(w.T), size_t((w.n_embd + 255) / 256)) * sycl::range<3>(1, 1, 256),
+                                    sycl::range<3>(1, 1, 256));
+        q.parallel_for(nrc, [=](sycl::nd_item<3>) { win_combine_kernel(w); });
+    } catch (const sycl::exception& x) {
+        std::fprintf(stderr, "glm fast: the port's grouped expert kernel is not launched (%s); the twin's kernel is\n", x.what());
+        return false;
+    }
+    static bool said = false;
+    if (Say && !said) {
+        said = true;
+        std::fprintf(stderr, "glm fast: the grouped experts on the card run the port's kernels (native/moe_experts.cpp)\n");
+    }
+    return true;
+}
 }  // namespace maya_sycl_moe
 
 namespace maya::gpuport {
@@ -444,5 +658,12 @@ bool moe_down(int d_type, const kernels::glmf::MoeDev& d, int k, int n_embd, int
               const float* sh_out, float* out, const void* stream) {
     static const int a = maya_sycl_moe::asked();
     return a ? maya_sycl_moe::down<true>(d_type, d, k, n_embd, n_ff, down_off, hq, sh_out, out, stream) : false;
+}
+bool moe_win_experts_forced(int gu_type, int d_type, const kernels::glmf::MoeWin& w, const void* stream, bool par_group) {
+    return maya_sycl_moe::win_experts<false>(gu_type, d_type, w, stream, par_group);
+}
+bool moe_win_experts(int gu_type, int d_type, const kernels::glmf::MoeWin& w, const void* stream, bool par_group) {
+    static const int a = maya_sycl_moe::asked();
+    return a ? maya_sycl_moe::win_experts<true>(gu_type, d_type, w, stream, par_group) : false;
 }
 }  // namespace maya::gpuport
