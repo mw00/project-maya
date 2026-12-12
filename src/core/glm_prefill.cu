@@ -1997,10 +1997,24 @@ bool Glm5Model::prefill_lend(std::string& err) {
     // while a VRAM reserve big enough to matter on CUDA1 (it lends 3021 MB of a 3048 MB maximum) would halve its
     // chunk - which is exactly what the flatten-to-smallest rule then spreads to all four parts.
     const uint64_t dropped_before = S->dropped;
-    if (!lend_tail(S->need + kMmqSlab, S->moved, S->dropped, err)) return false;
+    size_t mmq_slab = kMmqSlab;
+#if defined(MAYA_HIP_PREFILL_FUSED)
+    if (F->helper.pf_ready()) {
+        bool all_fused = true;
+        for (int il = l0_; il < l1_; ++il) {
+            const auto& ly = F->L[(size_t) il];
+            if (ly.moe && !experts_fused(g_, ly.gu_type, ly.d_type)) {
+                all_fused = false;
+                break;
+            }
+        }
+        if (all_fused) mmq_slab = 0;
+    }
+#endif
+    if (!lend_tail(S->need + mmq_slab, S->moved, S->dropped, err)) return false;
     {
         const size_t base = (size_t) (S->region + S->need);
-        const size_t end = std::min((size_t) (S->region + S->need + kMmqSlab), F->lend_end);
+        const size_t end = std::min((size_t) (S->region + S->need + mmq_slab), F->lend_end);
         const size_t nbytes = end > base ? end - base : 0;
         mmq::pool_slab(dev_, nbytes > 0 ? (void*) base : nullptr, nbytes);
         static bool said[8] = {};

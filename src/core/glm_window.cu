@@ -22,6 +22,7 @@
 #if defined(MAYA_USE_HIP)
 #include "maya/kernels/glm_hip_hc.hpp"
 #include "maya/kernels/glm_hip_kda.hpp"
+#include "maya/kernels/glm_hip_mla.hpp"
 #endif
 
 #include "ggml.h"
@@ -690,6 +691,12 @@ bool Glm5Model::fast_dsa_window(int il, int64_t p0, int t0, int T, std::string& 
             }
             // KV streaming: this token's blocks resident before its attention (the next token's resolve runs after it)
             const int* cells = kv_attend_cells(kv_, il, lat, F->cells, n_sel, F->slot_cells, s);
+#if defined(MAYA_USE_HIP)
+            if (batched && maya::kernels::glm_hip_mla::attend_batch(W.q_abs + (size_t) t * ad, 0, lat, &cells, &n_sel, 1,
+                                                                    g.n_head, g.qk_nope, g.kv_lora,
+                                                                    W.ctx + (size_t) t * ad, 0, s, lat_q8_))
+                continue;
+#endif
             if (batched && gf::mla_attend(W.q_abs + (size_t) t * ad, lat, cells, n_sel, g.n_head, g.qk_nope, g.kv_lora,
                                           W.ctx + (size_t) t * ad, s, lat_q8_))
                 continue;
@@ -704,8 +711,19 @@ bool Glm5Model::fast_dsa_window(int il, int64_t p0, int t0, int T, std::string& 
                     (uint8_t*) W.attn_q + (size_t) t * W.aq_s, s, lat_q8_);
         }
     }
-    if (rows && !gf::mla_attend_batch(W.q_abs + (size_t) t0 * ad, ad, lat, W.cells, nsm, nsel.data(), T, g.n_head,
-                                      g.qk_nope, g.kv_lora, W.ctx + (size_t) t0 * ad, ad, s, lat_q8_)) {
+    bool rows_done = false;
+#if defined(MAYA_USE_HIP)
+    if (rows && T <= 4) {
+        const int* cptrs[4];
+        for (int t = 0; t < T; ++t) cptrs[t] = W.cells + (size_t) t * nsm;
+        rows_done = maya::kernels::glm_hip_mla::attend_batch(W.q_abs + (size_t) t0 * ad, ad, lat, cptrs, nsel.data(), T,
+                                                             g.n_head, g.qk_nope, g.kv_lora, W.ctx + (size_t) t0 * ad, ad,
+                                                             s, lat_q8_);
+    }
+#endif
+    if (rows && !rows_done &&
+        !gf::mla_attend_batch(W.q_abs + (size_t) t0 * ad, ad, lat, W.cells, nsm, nsel.data(), T, g.n_head,
+                              g.qk_nope, g.kv_lora, W.ctx + (size_t) t0 * ad, ad, s, lat_q8_)) {
         for (int t = t0; t < t0 + T; ++t) {   // (no tensor-core attention here: per token, as without the rows)
             const int* cells = W.cells + (size_t) (t - t0) * nsm;
             const int n_sel = nsel[(size_t) (t - t0)];
@@ -723,9 +741,14 @@ bool Glm5Model::fast_dsa_window(int il, int64_t p0, int t0, int T, std::string& 
                     (uint8_t*) W.attn_q + (size_t) t * W.aq_s, s, lat_q8_);
         }
     }
-    if (batched)
-        gf::mla_out(W.ctx + (size_t) t0 * ad, ad, Ly.v_b, g.n_head, g.kv_lora, g.v_head, T,
-                    (uint8_t*) W.attn_q + (size_t) t0 * W.aq_s, (int64_t) W.aq_s, s);
+    if (batched) {
+#if defined(MAYA_USE_HIP)
+        if (!maya::kernels::glm_hip_mla::mla_out(W.ctx + (size_t) t0 * ad, ad, Ly.v_b, g.n_head, g.kv_lora, g.v_head, T,
+                                                 (uint8_t*) W.attn_q + (size_t) t0 * W.aq_s, (int64_t) W.aq_s, s))
+#endif
+            gf::mla_out(W.ctx + (size_t) t0 * ad, ad, Ly.v_b, g.n_head, g.kv_lora, g.v_head, T,
+                        (uint8_t*) W.attn_q + (size_t) t0 * W.aq_s, (int64_t) W.aq_s, s);
+    }
     mark("dsa_attn");
     gf::MvJob o = cols({Ly.out.q, (const uint8_t*) W.attn_q + (size_t) t0 * W.aq_s, nullptr, W.mixer + (size_t) t0 * E,
                         nullptr, 1.0f, Ly.out.type, g.n_head * g.v_head, E}, W.aq_s, 0, E);
@@ -784,7 +807,13 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
         }
         j_sh[0] = j[1];
         j_sh[1] = j[2];
-        if (!gf::mv(j, split_router ? 1 : 3, s)) { err = "glm window: router / shared expert"; return false; }
+        bool router_done = false;
+#if defined(MAYA_USE_HIP)
+        if (split_router && j[0].type == gf::kTypeBF16)
+            router_done = maya::kernels::glm_hip_mla::router_bf16(j[0].w, j[0].xf, j[0].xf_cstride, j[0].y,
+                                                                   j[0].y_cstride, j[0].n_out, j[0].n_in, T, s);
+#endif
+        if (!router_done && !gf::mv(j, split_router ? 1 : 3, s)) { err = "glm window: router / shared expert"; return false; }
         if (prof) W.mark("moe_mv", s);
     }
     gf::MoeDev md = F->md;

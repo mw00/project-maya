@@ -27,6 +27,7 @@
 #include "maya/kernels/glm_hip_hc.hpp"
 #include "maya/kernels/glm_hip_down.hpp"
 #include "maya/kernels/glm_hip_kda.hpp"
+#include "maya/kernels/glm_hip_mla.hpp"
 #endif
 #include "maya/core/glm_dsa_split.hpp"   // glm-dsa B6.3
 #include "maya/core/glm_dsa_spec.hpp"   // glm-dsa B11.2 / B11.3
@@ -7701,8 +7702,29 @@ bool Glm5Model::fast_dsa(int il, int64_t p, std::string& err) {
     if (F->prof_on && cells != F->cells) F->mark("kv_resolve");
     // (with the profiler on, mla() marks its own steps)
     const gf::MlaMarks mla_marks = {[](void* f, const char* nm) { static_cast<FastState*>(f)->mark(nm); }, F};
-    gf::mla(F->q, Ly.k_b, Ly.v_b, lat, cells, n_sel, g.n_head, g.qk_nope, g.kv_lora, g.v_head, F->attn_q, s, lat_q8_,
-            F->prof_on ? &mla_marks : nullptr, true);
+    bool hip_mla_done = false;
+#if defined(MAYA_USE_HIP)
+    if (maya::kernels::glm_hip_mla::enabled() && g.kv_lora == 512 && (g.v_head & 31) == 0) {
+        if (float* sp = maya::kernels::glm_hip_mla::scratch_pair(dev_, g.n_head)) {
+            float* qa = sp;
+            float* ctx = sp + (size_t) g.n_head * g.kv_lora;
+            gf::mla_q_abs(F->q, 0, Ly.k_b, g.n_head, g.qk_nope, g.kv_lora, 1, qa, 0, s);
+            if (F->prof_on) F->mark("mla_q_abs");
+            if (maya::kernels::glm_hip_mla::attend_batch(qa, 0, lat, &cells, &n_sel, 1, g.n_head, g.qk_nope,
+                                                         g.kv_lora, ctx, 0, s, lat_q8_)) {
+                if (F->prof_on) F->mark("mla_attend");
+                if (maya::kernels::glm_hip_mla::mla_out(ctx, 0, Ly.v_b, g.n_head, g.kv_lora, g.v_head, 1, F->attn_q,
+                                                        0, s)) {
+                    if (F->prof_on) F->mark("mla_out");
+                    hip_mla_done = true;
+                }
+            }
+        }
+    }
+#endif
+    if (!hip_mla_done)
+        gf::mla(F->q, Ly.k_b, Ly.v_b, lat, cells, n_sel, g.n_head, g.qk_nope, g.kv_lora, g.v_head, F->attn_q, s, lat_q8_,
+                F->prof_on ? &mla_marks : nullptr, true);
     gf::MvJob o = {Ly.out.q, F->attn_q, nullptr, F->mixer, nullptr, 1.0f, Ly.out.type,
                    g.n_head * g.v_head, g.n_embd};
     if (!gf::mv(&o, 1, s)) { err = "glm fast: dsa output"; return false; }
@@ -7781,7 +7803,13 @@ bool Glm5Model::fast_moe(int il, bool& pf_pending, std::string& err, bool cpu_wa
         ah_bias[d] = La.router_bias;
         ++n_ah;
     }
-    if (!gf::mv(j, nj, s)) { err = "glm fast: router / shared expert"; return false; }
+    bool router_done = false;
+#if defined(MAYA_USE_HIP)
+    if (split_router && nj == 1 && j[0].type == gf::kTypeBF16)
+        router_done = maya::kernels::glm_hip_mla::router_bf16(j[0].w, j[0].xf, g.n_embd, j[0].y, g.n_expert,
+                                                               j[0].n_out, j[0].n_in, 1, s);
+#endif
+    if (!router_done && !gf::mv(j, nj, s)) { err = "glm fast: router / shared expert"; return false; }
     if (F->prof_on) F->mark("router_shexp_mv");
     moe_defer_wait_ = !cpu_wait;
     const bool ok = fast_moe_experts(il, {F->x, F->xq, F->rlog, F->sh_g, F->sh_u, F->ffn}, pred, n_ah, ah_bias,
