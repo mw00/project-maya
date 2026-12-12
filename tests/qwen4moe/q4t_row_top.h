@@ -255,6 +255,18 @@ inline bool rt_case(q4_dev_ops & ops, row_top_report & rep, int32_t n, int32_t k
     rep.check(untouched, tag + ": entries k .. Q4A_ROW_K - 1 of each row untouched");
     rep.check(rt_all_canary(out_tail.data(), out_tail.size()), tag + ": nothing written past the output");
     rep.check(rt_all_canary(sc_tail.data(), sc_tail.size()), tag + ": nothing written past the scratch");
+    // Greedy verification uses a separate reduction. Check it against the CPU-verified
+    // top row, including ties, non-finite rows and vocabularies smaller than a block.
+    if (ops.argmax_rows(L, b.logits, rows, n, b.scratch, static_cast<int32_t *>(b.out))) {
+        std::vector<int32_t> ids((size_t) rows);
+        ops.copy(L, ids.data(), b.out, ids.size() * sizeof(int32_t));
+        ops.sync(L);
+        for (int r = 0; r < rows; ++r) {
+            const q4a_top * g = got.data() + (size_t) r * (Q4A_ROW_K + 1);
+            rep.check(ids[(size_t) r] == (g[Q4A_ROW_K].v != 0.0f ? -1 : g[0].id),
+                      tag + " row " + std::to_string(r) + ": greedy argmax");
+        }
+    }
     return true;
 }
 

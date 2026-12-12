@@ -495,8 +495,17 @@ struct runner {
                               mka(L.beta, B(B_CUR), d.E, T, B(B_BA), ldb),
                               mka(L.alpha, B(B_CUR), d.E, T, B(B_BA) + d.Hv, ldb)};
             mm_multi(q4fast_gdn, qzba, 4);
+        } else if (f.fast != 0 && T <= 8 && L.ba.data == nullptr &&
+                   L.qkv.type == q4::T_FITQ && L.z.type == q4::T_FITQ &&
+                   (L.beta.type == q4::T_BF16 || L.beta.type == q4::T_I8G128) &&
+                   (L.alpha.type == q4::T_BF16 || L.alpha.type == q4::T_I8G128)) {
+            q4a_mm qzba[4] = {mka(L.qkv, B(B_CUR), d.E, T, B(B_QKVZ), ldq),
+                              mka(L.z, B(B_CUR), d.E, T, B(B_QKVZ) + d.cd, ldq),
+                              mka(L.beta, B(B_CUR), d.E, T, B(B_BA), ldb),
+                              mka(L.alpha, B(B_CUR), d.E, T, B(B_BA) + d.Hv, ldb)};
+            mm_multi(q4fast_gdn, qzba, 4);
         } else {
-            if (fuse_hc_comb && f.fast != 0 && T <= 8 && L.qkv.type == q4::T_FITQ && L.z.type == q4::T_FITQ) {
+            if (f.fast != 0 && T <= 8 && L.qkv.type == q4::T_FITQ && L.z.type == q4::T_FITQ) {
                 q4a_mm qz[2] = {mka(L.qkv, B(B_CUR), d.E, T, B(B_QKVZ), ldq),
                                 mka(L.z, B(B_CUR), d.E, T, B(B_QKVZ) + d.cd, ldq)};
                 mm_multi(q4fast_gdn, qz, 2);
@@ -709,7 +718,8 @@ struct runner {
     // ---- MoE (q4_ref.cpp ffn_layer), on the device (G7): the router (softmax, groups, top-k, renormalisation, the
     // shared gate's sigmoid), the routed gate/up + swiglu of the chosen slots, the shared expert (its down product
     // times the gate, q4_epi_col), then the routed down products summed in slot order plus the shared expert
-    bool moe(int il, const q4w_layer & L, bool fuse_hc_comb = false) {
+    bool moe(int il, const q4w_layer & L, bool fuse_hc_comb = false, const q4w_vec * next_hc_norm = nullptr,
+             bool * did_next_norm = nullptr) {
         const int64_t ne = d.ne, k0 = d.k0, nff = hp.n_ff_exp[(size_t) il];
         const int64_t k_il = std::min<int64_t>(k0, hp.n_expert_used[(size_t) il]);
         float * const sgl  = B(B_SG);             // [T] the shared gate's logit
@@ -757,6 +767,15 @@ struct runner {
         r.wts          = f.dev_f32;
         r.sg           = sg;
         r.k_il         = (int32_t) k_il;
+        if (T <= 8 && (f.fast & q4fast_experts) != 0 &&
+            L.gate_up_exps.type == q4::T_FITQ && L.gate_up_exps.fitq != nullptr &&
+            L.gate_up_exps.fitq_shared_in != 0 && L.gate_up_exps.fitq_rot_in == (int32_t) d.E &&
+            (d.E == 2048 || d.E == 4096)) {
+            r.rot_x    = B(B_CUR);
+            r.rot_ldx  = (int32_t) d.E;
+            r.rot_fitq = L.gate_up_exps.fitq;
+            r.rot_k    = (int32_t) d.E;
+        }
         f.ops->router(f.L, r);
         q4a_moe e{};
         if (L.gate_up_exps.data != nullptr || L.gate_up_exps.experts != nullptr) {  // q4a_moe_merged
@@ -974,6 +993,34 @@ struct runner {
             if (split_down && q4_dev_fitq_moe_down_split(*f.ops, f.L, e, 2)) {
                 return false;
             }
+            if (next_hc_norm != nullptr && e.down.type == q4::T_FITQ && e.down.fitq_rot_out == 128 &&
+                d.hc == 4 && d.E == 2048 && T <= 8) {
+                q4a_hc_combine hc{};
+                hc.res    = B(B_RES);
+                hc.ldr    = (int32_t) d.D;
+                hc.blk    = B(B_BLK);
+                hc.ldb    = (int32_t) d.E;
+                hc.inject = B(B_INJ);
+                hc.T      = (int32_t) T;
+                hc.hc     = (int32_t) d.hc;
+                hc.n_embd = (int32_t) d.E;
+                q4a_norm hn{};
+                hn.x        = B(B_RES);
+                hn.ldx      = (int32_t) d.E;
+                hn.y        = B(B_XN);
+                hn.ldy      = (int32_t) d.E;
+                hn.rows     = (int32_t) (T * d.hc);
+                hn.n        = (int32_t) d.E;
+                hn.w        = next_hc_norm->data;
+                hn.w_groups = groups_of(*next_hc_norm);
+                hn.eps      = hp.f_norm_rms_eps;
+                if (q4_dev_fitq_moe_down_hc_norm(*f.ops, f.L, e, hc, hn)) {
+                    if (did_next_norm != nullptr) {
+                        *did_next_norm = true;
+                    }
+                    return true;
+                }
+            }
             if (fuse_hc_comb && e.down.type == q4::T_FITQ && e.down.fitq_rot_out == 128) {
                 q4a_moe eh = e;
                 eh.out     = B(B_RES);
@@ -1168,9 +1215,23 @@ struct runner {
             ablate_res();      // (capture, res mode: the residual the FFN mixer reads)
             hc_mix(B(B_RES), T, L.hc_ffn_norm, L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_inj, L.hc_ffn_di,
                    L.hc_ffn_n_lo, B(B_CUR), B(B_INJ), !attn_comb);
-            const bool moe_comb = moe((int) il, L, hip_fuse_hc);
+            bool can_fuse_next_norm = (!hip_fuse_hc && !f.ablate && !capturing && (il + 1 < l1) &&
+                                       !V.layers[il + 1].ple && T <= 8 && d.hc == 4 && d.E == 2048);
+            if (can_fuse_next_norm) {
+                for (size_t k = 0; k < f.tap_layers.size(); ++k) {
+                    if (f.tap_layers[k] == (int32_t) (il + 1)) {
+                        can_fuse_next_norm = false;
+                    }
+                }
+            }
+            bool       did_next_norm = false;
+            const bool moe_comb      = moe((int) il, L, hip_fuse_hc,
+                                           can_fuse_next_norm ? &V.layers[il + 1].hc_attn_norm : nullptr,
+                                           &did_next_norm);
             ablate_write(il);  // the MoE write
-            if (!moe_comb) {
+            if (did_next_norm) {
+                pre_normed = true;
+            } else if (!moe_comb) {
                 bool fuse_next = (il + 1 < l1) && !V.layers[il + 1].ple;
                 if (fuse_next) {
                     for (size_t k = 0; k < f.tap_layers.size(); ++k) {

@@ -549,6 +549,11 @@ void q4g_tc_launch_hgemm_x22(q4g_stream_t s, const q4a_tc_gemm & g, int scale_n_
     q4g_tc_tile tile{64, 64};
     if (scale_n_cu > 0) {
         tile = q4g_tc_pick_tile(g.n_rows, g.mm.T, scale_n_cu, allow_128);
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        if (tile.bm == 64 && tile.bn == 128 && q4g_tc_tile_count(g.n_rows, g.mm.T, 64, 128) < 2 * scale_n_cu) {
+            tile = {64, 64};
+        }
+#endif
     } else if (allow_128 && g.n_rows >= 128 && g.mm.T >= 128) {
         tile = {128, 128};
     } else if (g.n_rows >= 128) {

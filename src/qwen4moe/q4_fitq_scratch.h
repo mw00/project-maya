@@ -38,19 +38,23 @@ inline int32_t q4_fitq_splitk_max_tc(const q4_gpu_caps * caps) {
     return (caps != nullptr && caps->cc > 0) ? 8 : 16;
 }
 
+constexpr uint64_t q4_fitq_moe_grp_floats = 1024ull;  // 4 KB persistent slot for MoE up->down group tile reuse
+
 // Fixed prefix of the per-instance FITQ scratch buffer reserved for self-zeroing atomic split-K accumulators
-// (cap_slabs * max_tc * 128 int32_t) and done counters (cap_slabs uint32_t), measured in 32-bit float units.
+// (cap_slabs * max_tc * 128 int32_t), done counters (cap_slabs uint32_t), and MoE group cache, in 32-bit float units.
 inline uint64_t q4_fitq_splitk_floats(const q4_gpu_caps * caps) {
     const uint64_t cap_slabs  = (uint64_t) q4_fitq_splitk_cap_slabs(caps);
     const uint64_t max_tc     = (uint64_t) q4_fitq_splitk_max_tc(caps);
     const uint64_t acc_floats = q4_fitq_align4(cap_slabs * max_tc * 128ull);
     const uint64_t cnt_floats = q4_fitq_align4(cap_slabs);
-    return acc_floats + cnt_floats;
+    return acc_floats + cnt_floats + q4_fitq_moe_grp_floats;
 }
 
 struct q4_fitq_splitk_view {
     int32_t *  acc_i32         = nullptr;
     uint32_t * done_cnt        = nullptr;
+    int32_t *  moe_grp         = nullptr;
+    uint64_t   moe_grp_floats  = 0;
     int32_t    cap_slabs       = 0;
     int32_t    max_tc          = 0;
     uint64_t   reserved_floats = 0;
@@ -64,12 +68,14 @@ inline q4_fitq_splitk_view q4_fitq_carve_splitk(float * scratch, uint64_t scratc
     const int32_t       max_tc     = q4_fitq_splitk_max_tc(caps);
     const uint64_t      acc_floats = q4_fitq_align4((uint64_t) cap_slabs * (uint64_t) max_tc * 128ull);
     const uint64_t      cnt_floats = q4_fitq_align4((uint64_t) cap_slabs);
-    const uint64_t      total      = acc_floats + cnt_floats;
+    const uint64_t      total      = acc_floats + cnt_floats + q4_fitq_moe_grp_floats;
     if (scratch == nullptr || scratch_floats < total) {
         return v;
     }
     v.acc_i32         = reinterpret_cast<int32_t *>(scratch);
     v.done_cnt        = reinterpret_cast<uint32_t *>(scratch + acc_floats);
+    v.moe_grp         = reinterpret_cast<int32_t *>(scratch + acc_floats + cnt_floats);
+    v.moe_grp_floats  = q4_fitq_moe_grp_floats;
     v.cap_slabs       = cap_slabs;
     v.max_tc          = max_tc;
     v.reserved_floats = total;

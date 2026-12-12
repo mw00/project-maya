@@ -162,7 +162,8 @@ __global__ void Q4_LAUNCH_BOUNDS(32) q4k_attn_prep_fast_entry(const q4a_attn_pre
 }
 
 // Fast QSA pool scoring for idim = 128, ih = 4, Q8_0 KV, T <= 8:
-// 64 threads/block = 4 half-warps (4 pools/block), sharing iq[4][128] in LDS and decoding Q8_0 once across all 4 heads.
+// 64 threads/block = 4 half-warps (4 pools/iteration), sharing iq[4][128] in LDS and decoding Q8_0 once across all 4 heads.
+// Grid-strided over p so small contexts never launch tens of thousands of idle CTAs, while long contexts reuse LDS qs.
 __global__ void Q4_LAUNCH_BOUNDS(64) q4k_qsa_score_fast_entry(const q4a_qsa_sel a) {
     Q4_DYNAMIC_SMEM(float, qs);
     const q4_item   it;
@@ -173,8 +174,8 @@ __global__ void Q4_LAUNCH_BOUNDS(64) q4k_qsa_score_fast_entry(const q4a_qsa_sel 
         return;
     }
     const int pad = q4a_kpool_pad(st.n_pools);
-    const int p   = it.bx() * 4 + (it.tid() >> 4);
-    if (p >= pad) {
+    const int p0  = it.bx() * 4 + (it.tid() >> 4);
+    if (p0 >= pad) {
         return;
     }
     for (int i = it.tid(); i < 4 * 128; i += 64) {
@@ -182,50 +183,57 @@ __global__ void Q4_LAUNCH_BOUNDS(64) q4k_qsa_score_fast_entry(const q4a_qsa_sel 
     }
     q4_sync(it);
 
-    const int     nv   = q4a_pools_visible(st.n_pools, st.n0 + t, a.kp);
-    const int     lane = it.tid() & 15;
-    float *       row  = a.score + (int64_t) y * a.ld_score;
-    if (p >= nv) {
-        if (lane == 0) {
-            row[p] = q4k_ninf();
+    const int nv     = q4a_pools_visible(st.n_pools, st.n0 + t, a.kp);
+    const int lane   = it.tid() & 15;
+    const int blk    = lane >> 2;
+    const int sub    = lane & 3;
+    const int stride = it.nbx() * 4;
+    float *   row    = a.score + (int64_t) y * a.ld_score;
+
+    for (int p = p0; p < pad; p += stride) {
+        // The padded pool count and stride are multiples of four. Skip whole blocks
+        // together; both half-warps must still participate in the final q4_sum16.
+        if ((p & ~3) >= nv) {
+            if (lane == 0) {
+                row[p] = q4k_ninf();
+            }
+            continue;
         }
-        return;
-    }
+        float kv[8] = {};
+        if (p < nv) {
+            const uint8_t *  key = q4a_pool_key(a.kv, st.slot, p, a.kp, 128);
+            const uint8_t *  bp  = key + blk * 34;
+            const float      d   = q4d_f16(*reinterpret_cast<const uint16_t *>(bp));
+            const uint16_t * qp  = reinterpret_cast<const uint16_t *>(bp + 2 + sub * 8);
+            Q4_UNROLL
+            for (int m = 0; m < 4; ++m) {
+                const uint16_t qw = qp[m];
+                kv[2 * m]         = (float) (int8_t) (qw & 0xffu) * d;
+                kv[2 * m + 1]     = (float) (int8_t) (qw >> 8) * d;
+            }
+        }
 
-    const uint8_t *  key = q4a_pool_key(a.kv, st.slot, p, a.kp, 128);
-    const int        blk = lane >> 2;
-    const int        sub = lane & 3;
-    const uint8_t *  bp  = key + blk * 34;
-    const float      d   = q4d_f16(*reinterpret_cast<const uint16_t *>(bp));
-    const uint16_t * qp  = reinterpret_cast<const uint16_t *>(bp + 2 + sub * 8);
-    float            kv[8];
-    Q4_UNROLL
-    for (int m = 0; m < 4; ++m) {
-        const uint16_t qw = qp[m];
-        kv[2 * m]         = (float) (int8_t) (qw & 0xffu) * d;
-        kv[2 * m + 1]     = (float) (int8_t) (qw >> 8) * d;
-    }
-
-    float s = 0.0f;
-    Q4_UNROLL
-    for (int h = 0; h < 4; ++h) {
-        const float * qh  = qs + h * 128 + lane * 8;
-        const q4f_w4  q0  = q4f_ld16(qh);
-        const q4f_w4  q1  = q4f_ld16(qh + 4);
-        float         acc = 0.0f;
-        acc = q4x_fma(q4_as_f32(q0.v[0]), kv[0], acc);
-        acc = q4x_fma(q4_as_f32(q0.v[1]), kv[1], acc);
-        acc = q4x_fma(q4_as_f32(q0.v[2]), kv[2], acc);
-        acc = q4x_fma(q4_as_f32(q0.v[3]), kv[3], acc);
-        acc = q4x_fma(q4_as_f32(q1.v[0]), kv[4], acc);
-        acc = q4x_fma(q4_as_f32(q1.v[1]), kv[5], acc);
-        acc = q4x_fma(q4_as_f32(q1.v[2]), kv[6], acc);
-        acc = q4x_fma(q4_as_f32(q1.v[3]), kv[7], acc);
-        const float dh = q4_sum16(it, acc);
-        s              = s + q4_max(dh, 0.0f) * a.wgt;
-    }
-    if (lane == 0) {
-        row[p] = s + 0.0f;
+        float s = 0.0f;
+        Q4_UNROLL
+        for (int h = 0; h < 4; ++h) {
+            const float * qh  = qs + h * 128 + lane * 8;
+            const q4f_w4  q0  = q4f_ld16(qh);
+            const q4f_w4  q1  = q4f_ld16(qh + 4);
+            float         acc = 0.0f;
+            acc = q4x_fma(q4_as_f32(q0.v[0]), kv[0], acc);
+            acc = q4x_fma(q4_as_f32(q0.v[1]), kv[1], acc);
+            acc = q4x_fma(q4_as_f32(q0.v[2]), kv[2], acc);
+            acc = q4x_fma(q4_as_f32(q0.v[3]), kv[3], acc);
+            acc = q4x_fma(q4_as_f32(q1.v[0]), kv[4], acc);
+            acc = q4x_fma(q4_as_f32(q1.v[1]), kv[5], acc);
+            acc = q4x_fma(q4_as_f32(q1.v[2]), kv[6], acc);
+            acc = q4x_fma(q4_as_f32(q1.v[3]), kv[7], acc);
+            const float dh = q4_sum16(it, acc);
+            s              = s + q4_max(dh, 0.0f) * a.wgt;
+        }
+        if (lane == 0) {
+            row[p] = p < nv ? s + 0.0f : q4k_ninf();
+        }
     }
 }
 
@@ -290,12 +298,118 @@ __global__ void Q4_LAUNCH_BOUNDS(64) q4k_qsa_pool_dec_entry(const q4a_qsa_pool a
     q4k_qsa_pool<64>(q4_item(), lds, a);
 }
 
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+// 8-warp (256-thread) parallel Q8_0 pool builder for idim == 128:
+// loads 8 consecutive pool cells in parallel (8x MLP hiding DRAM latency), stages into 4 KB SMEM, and sums in exact
+// ascending m = 0..kp-1 order (0-ULP bit-exact to q4k_qsa_pool).
+__global__ void Q4_LAUNCH_BOUNDS(256) q4k_qsa_pool_q8_dec_entry(const q4a_qsa_pool a) {
+    const q4_item   it;
+    const q4_step & st = *a.seq.step;
+    const int       p  = st.pool0 + it.bx();
+    if (p >= st.n_pools) {
+        return;
+    }
+    const int tid = it.tid();  // 0..255
+    const int w   = tid >> 5;  // 0..7
+    const int l   = tid & 31;  // 0..31
+    const int kp  = a.kp;
+    Q4_DYNAMIC_SMEM(float, sm_buf);  // 8 * 128 floats = 4 KB
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int mb = 0; mb < kp; mb += 8) {
+        const int m = mb + w;
+        if (m < kp) {
+            const int c = p * kp + m;
+            float *   dst_w = sm_buf + w * 128;
+            if (c < st.n0) {
+                const uint8_t * row = q4a_pool_raw_key(a.st, st.slot, c % kp, q4a_kv_q8_0, 128);
+                Q4_UNROLL for (int k = 0; k < 4; ++k) {
+                    const uint8_t * b  = row + k * 34;
+                    const float     dh = q4_f16_to_f32(*reinterpret_cast<const uint16_t *>(b));
+                    dst_w[k * 32 + l]  = (float) (int8_t) b[2 + l] * dh;
+                }
+            } else {
+                const float * src = a.kraw + (int64_t) (c - st.n0) * a.ldk;
+                Q4_UNROLL for (int k = 0; k < 4; ++k) {
+                    const float x    = src[k * 32 + l];
+                    float       amax = q4_fabsf(x);
+                    Q4_UNROLL for (int off = 16; off >= 1; off >>= 1) {
+                        const float o = q4_shfl_xor(it, amax, off);
+                        amax          = amax > o ? amax : o;
+                    }
+                    const float    d  = amax / 127.0f;
+                    const float    id = d != 0.0f ? 1.0f / d : 0.0f;
+                    const uint16_t h  = q4_f32_to_f16(d);
+                    const float    dh = q4_f16_to_f32(h);
+                    const uint8_t  q  = (uint8_t) ((uint32_t) q4k_trunc_i32(q4x_roundf(x * id)) & 0xffu);
+                    dst_w[k * 32 + l] = (float) (int8_t) q * dh;
+                }
+            }
+        }
+        q4_sync(it);
+        if (w == 0) {
+            const int cnt = (kp - mb < 8) ? (kp - mb) : 8;
+            for (int j = 0; j < cnt; ++j) {
+                const float * src_w = sm_buf + j * 128;
+                Q4_UNROLL for (int k = 0; k < 4; ++k) {
+                    const float v = src_w[k * 32 + l];
+                    acc[k]        = (mb == 0 && j == 0) ? v : (acc[k] + v);
+                }
+            }
+        }
+        if (mb + 8 < kp) {
+            q4_sync(it);
+        }
+    }
+    if (w == 0) {
+        const float inv_kp = 1.0f / (float) kp;
+        Q4_UNROLL for (int k = 0; k < 4; ++k) {
+            sm_buf[k * 32 + l] = acc[k] * inv_kp;
+        }
+    }
+    q4_sync(it);
+    q4k_norm_rope16(it, sm_buf, 128, tid < 16, a.eps, a.k_norm,
+                    a.n_rot > 0 ? q4a_rope_pool_rows(a.seq) + (int64_t) (p - st.pool0) * a.n_rot : nullptr,
+                    a.n_rot);
+    if (w == 0) {
+        uint8_t * dst = q4a_pool_key(a.kv, st.slot, p, kp, 128);
+        Q4_UNROLL for (int k = 0; k < 4; ++k) {
+            const float x    = sm_buf[k * 32 + l];
+            float       amax = q4_fabsf(x);
+            Q4_UNROLL for (int off = 16; off >= 1; off >>= 1) {
+                const float o = q4_shfl_xor(it, amax, off);
+                amax          = amax > o ? amax : o;
+            }
+            const float    d  = amax / 127.0f;
+            const float    id = d != 0.0f ? 1.0f / d : 0.0f;
+            const uint16_t h  = q4_f32_to_f16(d);
+            const uint8_t  q  = (uint8_t) ((uint32_t) q4k_trunc_i32(q4x_roundf(x * id)) & 0xffu);
+            uint8_t *      b  = dst + k * 34;
+            if (l == 0) {
+                *reinterpret_cast<uint16_t *>(b) = h;
+            }
+            b[2 + l] = q;
+        }
+    }
+}
+#endif
+
 void q4g_qsa_pool_fast(q4g_stream_t s, const q4a_qsa_pool & a, int pools_cap) {
     const uint64_t lds = q4k_qsa_pool_check(a, pools_cap);
     if (pools_cap > 0) {
-        auto * kp = &q4k_qsa_pool_dec_entry;
-        Q4_LAUNCH(kp, dim3((unsigned) ((pools_cap + 3) / 4), 1u, 1u), dim3(64u), (size_t) lds, s, a);
-        Q4G_CHECK(Q4G(GetLastError)());
+        const int max_new = (a.kp > 0 && a.seq.T_cap > 0) ? ((a.seq.T_cap + a.kp - 1) / a.kp + 1) : pools_cap;
+        const int eff_cap = max_new < pools_cap ? max_new : pools_cap;
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+        if (a.kv.kv_type == q4a_kv_q8_0 && a.idim == 128) {
+            auto * kp = &q4k_qsa_pool_q8_dec_entry;
+            Q4_LAUNCH(kp, dim3((unsigned) eff_cap, 1u, 1u), dim3(256u), 8u * 128u * sizeof(float), s, a);
+            Q4G_CHECK(Q4G(GetLastError)());
+        } else
+#endif
+        {
+            auto * kp = &q4k_qsa_pool_dec_entry;
+            Q4_LAUNCH(kp, dim3((unsigned) ((eff_cap + 3) / 4), 1u, 1u), dim3(64u), (size_t) lds, s, a);
+            Q4G_CHECK(Q4G(GetLastError)());
+        }
     }
     auto * k = &q4k_qsa_tail_fast_entry;
     Q4_LAUNCH(k, dim3((unsigned) a.seq.T_cap, 1u, 1u), dim3(32u), 0, s, a);
@@ -314,12 +428,15 @@ __global__ void Q4_LAUNCH_BOUNDS(512) q4k_qsa_topk_dec_entry(const q4a_qsa_sel a
     q4k_qsa_topk<512>(q4_item(), lds, a);
 }
 
-void q4g_qsa_score_fast(q4g_stream_t s, const q4a_qsa_sel & a0, int32_t max_pools) {
+void q4g_qsa_score_fast(q4g_stream_t s, const q4a_qsa_sel & a0, int32_t max_pools, int n_cu) {
     q4a_qsa_sel a = a0;
     a.t0          = 0;
-    const int32_t pad = q4a_kpool_pad(max_pools);
-    auto *        k   = &q4k_qsa_score_fast_entry;
-    Q4_LAUNCH(k, dim3((unsigned) ((pad + 3) / 4), (unsigned) a.seq.T_cap, 1u), dim3(64u), 4u * 128u * sizeof(float), s, a);
+    const int32_t pad     = q4a_kpool_pad(max_pools);
+    const int32_t full_gx = (pad + 3) / 4;
+    const int32_t cap_gx  = (n_cu > 0 ? n_cu * 2 : full_gx);
+    const int32_t gx      = full_gx < cap_gx ? full_gx : cap_gx;
+    auto *        k       = &q4k_qsa_score_fast_entry;
+    Q4_LAUNCH(k, dim3((unsigned) gx, (unsigned) a.seq.T_cap, 1u), dim3(64u), 4u * 128u * sizeof(float), s, a);
     Q4G_CHECK(Q4G(GetLastError)());
     auto * kt = &q4k_qsa_topk_dec_entry;
     Q4_LAUNCH(kt, dim3((unsigned) a0.seq.T_cap, 1u, 1u), dim3(512u), (size_t) q4k_topk_lds, s, a);
@@ -343,7 +460,7 @@ void q4g_attn_fast(q4g_stream_t s, const q4a_attn & a0) {
         if (grp == 8) {
             if (a.kv.kv_type == q4a_kv_q8_0) {
                 k = &q4k_attn_fast_entry<q4k_attn_fast_nt, 8, q4a_kv_q8_0>;
-#if defined(Q4_GPU_HIP)
+#if (defined(Q4_GPU_HIP) || defined(Q4_GPU_CUDA)) && !defined(Q4_GPU_EMU)
                 lds = q4k_al16(8u * 256u * 4u) + q4k_al16(8u * 32u * 4u) + q4k_al16(32u * 4u) +
                       q4k_al16(6u * 8u * 4u);
 #endif
@@ -524,5 +641,8 @@ void q4g_attn_fast_check() {
     q4g_check_kernel(&q4k_attn_prep_fast_entry, 32, "q4k_attn_prep_fast");
     q4g_check_kernel(&q4k_qsa_score_fast_entry, 64, "q4k_qsa_score_fast");
     q4g_check_kernel(&q4k_qsa_tail_fast_entry, 32, "q4k_qsa_tail_fast");
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    q4g_check_kernel(&q4k_qsa_pool_q8_dec_entry, 256, "q4k_qsa_pool_q8_dec");
+#endif
 #endif
 }
