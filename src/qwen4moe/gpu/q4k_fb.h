@@ -45,8 +45,11 @@ template <int OP> Q4_DEV void q4fb_elementwise(const q4_item & it, const q4a_fb 
             a.yi[((int64_t) s.slot * a.n_ctx + s.n0 + r) * 3 + i] = pin[i];
         }
     } else if (OP == q4fb_moe_x) {  // r: slot (s = r / k0 is its input)
-        if (i < a.n && r < s.T * a.k_il) {
-            a.y[(int64_t) r * a.n + i] = a.a[(int64_t) (r / a.k0) * a.n + i];
+        if (i < a.n) {
+            const int64_t n_slots = (int64_t) s.T * a.k_il;
+            for (int64_t rr = r; rr < n_slots; rr += it.nby()) {
+                a.y[rr * a.n + i] = a.a[(rr / a.k0) * a.n + i];
+            }
         }
     } else if (OP == q4fb_moe_comb) {  // r: input; the slots in slot order (mul then add, as the reference sums them)
         if (i < a.n && r < s.T) {

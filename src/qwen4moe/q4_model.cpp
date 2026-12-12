@@ -522,7 +522,10 @@ std::string type_upper(uint32_t type) {
 // loader, a file holding a tensor the architecture never asks for is refused (done_getting_tensors).
 class binder {
 public:
-    binder(const gguf_model_file & f, const std::string & path) : f_(f), path_(path) {}
+    binder(const gguf_model_file & f, const std::string & path,
+           const gguf_model_file * dense_ov = nullptr, const gguf_model_file * head_ov = nullptr,
+           const gguf_model_file * mtp_ov = nullptr, const std::string & mtp_prefix = {})
+        : f_(f), path_(path), dense_ov_(dense_ov), head_ov_(head_ov), mtp_ov_(mtp_ov), mtp_prefix_(mtp_prefix) {}
 
     bool has(const std::string & name) const { return f_.tensor(name) != nullptr; }
 
@@ -536,6 +539,19 @@ public:
                 throw error(path_ + ": missing tensor " + name);
             }
             return nullptr;
+        }
+        const gguf_tensor * ov = nullptr;
+        if (mtp_ov_ != nullptr && !mtp_prefix_.empty() && name.compare(0, mtp_prefix_.size(), mtp_prefix_) == 0) {
+            ov = mtp_ov_->tensor(name);
+        } else if (head_ov_ != nullptr && name == "output.weight") {
+            ov = head_ov_->tensor(name);
+        } else if (dense_ov_ != nullptr && name.find("_exps.") == std::string::npos &&
+                   name != "token_embd.weight" && name != "output.weight" &&
+                   name != "per_layer_token_embd.weight") {
+            ov = dense_ov_->tensor(name);
+        }
+        if (ov != nullptr) {
+            t = ov;
         }
         int64_t want_n = 1;
         for (int64_t d : shape) {
@@ -605,6 +621,10 @@ public:
 private:
     const gguf_model_file & f_;
     std::string             path_;
+    const gguf_model_file * dense_ov_ = nullptr;
+    const gguf_model_file * head_ov_  = nullptr;
+    const gguf_model_file * mtp_ov_   = nullptr;
+    std::string             mtp_prefix_;
     std::set<std::string>   used_;
 };
 
@@ -1250,9 +1270,22 @@ std::unique_ptr<model> model::load(const model_files & files, const load_options
     // ---------------------------------------------------------------------------------------------------------
     // tensors
 
+    if (!files.dense_gguf.empty()) {
+        m->dense_file_ = gguf_model_file::open_file(files.dense_gguf);
+        m->notes_.push_back("dense weight overlay " + files.dense_gguf);
+    }
+    if (!files.head_gguf.empty()) {
+        m->head_file_ = gguf_model_file::open_file(files.head_gguf);
+        m->notes_.push_back("head weight overlay " + files.head_gguf);
+    }
+    if (!files.mtp_gguf.empty()) {
+        m->mtp_ov_file_ = gguf_model_file::open_file(files.mtp_gguf);
+        m->notes_.push_back("MTP layer overlay " + files.mtp_gguf);
+    }
     model_tensors & w = m->w_;
     w.layers.resize(hp.n_layer_all);
-    binder b(f, path);
+    const std::string mtp_pfx = "blk." + std::to_string(hp.n_layer) + ".";
+    binder b(f, path, m->dense_file_.get(), m->head_file_.get(), m->mtp_ov_file_.get(), mtp_pfx);
 
     // nextn_flags: a file without blk.0's first HC norm is MTP-only, one without the first nextn.eh_proj trunk-only
     const bool has_trunk = !(hp.n_nextn > 0 && !b.has(wname(blk(0, "hc_attn_norm"))));

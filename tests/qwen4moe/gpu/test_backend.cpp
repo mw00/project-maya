@@ -998,13 +998,18 @@ void test_budget(const std::string & name) {
 //   - Pipelined multi-chunk prompt vs 1-GPU single-step (bit-for-bit!)
 //   - state_io cross-device portability: save on 2-GPU -> load on 1-GPU and save on 1-GPU -> load on 2-GPU
 //   - Restore points (rp_take / seq_restore), verify window (window_keep), MTP draft_p, hybrid VRAM+RAM tiers
-void test_multi_gpu(const std::string & name) {
+void test_multi_gpu(const std::string & name, bool require_mtp = false) {
     int n_emu = 0;
     CHECK(hipGetDeviceCount(&n_emu) == hipSuccess, "multi: hipGetDeviceCount");
     if (n_emu < 2) {
+        CHECK(!require_mtp, "multi MTP: at least two emulated devices are required");
         return;
     }
     std::unique_ptr<q4::model> m  = q4::model::load("bench/qwen4moe/" + name + ".gguf");
+    if (require_mtp && !m->has_mtp()) {
+        CHECK(false, "multi MTP: %s has no MTP block", name.c_str());
+        return;
+    }
     const q4::hparams &        hp = m->hp();
     const int64_t              V  = hp.n_vocab;
     std::vector<int32_t>       prompt(8);
@@ -1040,6 +1045,7 @@ void test_multi_gpu(const std::string & name) {
     std::vector<float>   p1;
     if (m->has_mtp()) {
         g1->draft_p(s1, cur, 3, 0.0f, d1, p1);
+        CHECK(d1.size() == 3 && p1.size() == 3, "multi MTP: reference did not produce three drafts/confidences");
     }
     std::printf("  multi: 1-GPU ref ready\n");
 
@@ -1085,6 +1091,17 @@ void test_multi_gpu(const std::string & name) {
         const int32_t s2b = g2->seq_new();
         g1->seq_read(s1b, st_2gpu.data(), st_2gpu.size());
         g2->seq_read(s2b, st_1gpu.data(), st_1gpu.size());
+        if (m->has_mtp()) {
+            const auto check_drafts = [&](q4::backend & b, int32_t seq) {
+                std::vector<int32_t> drafts;
+                std::vector<float>   probs;
+                b.draft_p(seq, cur, 3, 0.0f, drafts, probs);
+                CHECK(drafts == d1 && probs == p1, "multi MTP after cross-device seq_read differs from reference");
+            };
+            check_drafts(*g1, s1b);
+            check_drafts(*g2, s2b);
+            std::printf("  multi MTP: cross-device seq_read drafts/confidences ok\n");
+        }
         const std::vector<float> a1 = append(*g1, s1b, {cur}, q4::logits_mode::last);
         const std::vector<float> a2 = append(*g2, s2b, {cur}, q4::logits_mode::last);
         CHECK(compare(a1, a2, V).same, "multi cross-device state_io next token differs");
@@ -1104,6 +1121,20 @@ void test_multi_gpu(const std::string & name) {
         g2->seq_restore(s2r, rp.id);
         const std::vector<float> r_again = append(*g2, s2r, p_rest, q4::logits_mode::last);
         CHECK(compare(r_again, r1_prompt, V).same, "multi 2-GPU restore differs from 1-GPU");
+        if (m->has_mtp()) {
+            const int32_t sr = g1->seq_new();
+            append(*g1, sr, prompt, q4::logits_mode::none);
+            std::vector<int32_t> expected_drafts, drafts;
+            std::vector<float> expected_probs, probs;
+            g1->draft_p(sr, tok1[0], 3, 0.0f, expected_drafts, expected_probs);
+            g2->draft_p(s2r, tok1[0], 3, 0.0f, drafts, probs);
+            CHECK(expected_drafts.size() == 3 && expected_probs.size() == 3,
+                  "multi MTP: fresh prompt reference did not produce three drafts/confidences");
+            CHECK(drafts == expected_drafts && probs == expected_probs,
+                  "multi MTP after restore differs from fresh prompt reference");
+            std::printf("  multi MTP: restore drafts/confidences ok\n");
+            g1->seq_free(sr);
+        }
         q4::append_options vo;
         vo.logits                  = q4::logits_mode::last;
         vo.verify_window           = true;
@@ -1116,6 +1147,13 @@ void test_multi_gpu(const std::string & name) {
         const std::vector<float> after_win = append(*g2, s2r, {tok1[1]}, q4::logits_mode::last);
         std::vector<float>       want_row(r1_dec.begin() + V, r1_dec.begin() + 2 * V);
         CHECK(compare(after_win, want_row, V).same, "multi 2-GPU window_keep differs from 1-GPU");
+        if (m->has_mtp()) {
+            std::vector<int32_t> drafts;
+            std::vector<float> probs;
+            g2->draft_p(s2r, tok1[2], 3, 0.0f, drafts, probs);
+            CHECK(drafts == d1 && probs == p1, "multi MTP after window_keep differs from uninterrupted reference");
+            std::printf("  multi MTP: window_keep drafts/confidences ok\n");
+        }
         g2->rp_free(rp.id);
         g2->seq_free(s2r);
     }
@@ -3388,16 +3426,19 @@ void test_sm75_tc() {
 int main(int argc, char ** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     // q4tiny-sparse first, with a prompt of 20 (2 pools picked of 5): every check then runs over the pool picks
-    bool                     multi_only      = false;
-    bool                     separate_mtp    = false;
+    bool                     multi_only       = false;
+    bool                     separate_mtp     = false;
     bool                     verify_norm_only = false;
-    bool                     kernels2_only    = false;
-    bool                     i8g128_imma_only = false;
+    bool                     kernels2_only         = false;
+    bool                     i8g128_imma_only      = false;
     bool                     repeatable_scale_only = false;
+    bool                     require_mtp           = false;
     std::vector<std::string> names;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--multi-only") {
             multi_only = true;
+        } else if (std::string(argv[i]) == "--require-mtp") {
+            require_mtp = true;
         } else if (std::string(argv[i]) == "--separate-mtp") {
             separate_mtp = true;
         } else if (std::string(argv[i]) == "--verify-norm-only") {
@@ -3463,7 +3504,7 @@ int main(int argc, char ** argv) {
 #if defined(Q4_GPU_EMU)
     if (multi_only) {
         try {
-            test_multi_gpu(names[0]);
+            test_multi_gpu(names[0], require_mtp);
         } catch (const std::exception & e) {
             CHECK(false, "multi: %s", e.what());
         }

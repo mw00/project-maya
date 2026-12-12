@@ -310,7 +310,7 @@ void q4fb_launch(q4g_stream_t s, const q4a_fb & a) {
             Q4FB_ELEM(q4fb_tap, a.n, Tc)
             Q4FB_ELEM(q4fb_mtp_cat, (int64_t) 2 * a.n, Tc * a.hc)
             Q4FB_ELEM(q4fb_cell_pos, 3, Tc)
-            Q4FB_ELEM(q4fb_moe_x, a.n, Tc * std::max(a.k_il, 1))
+            Q4FB_ELEM(q4fb_moe_x, a.n, std::min<int64_t>(Tc * std::max(a.k_il, 1), 65535))
             Q4FB_ELEM(q4fb_moe_comb, a.n, Tc)
             Q4FB_ELEM(q4fb_moe_comb_bf16, a.n, Tc)
 #undef Q4FB_ELEM
@@ -688,6 +688,14 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 q4g_sm75_tc_prepare(&gc);
             }
         }
+    }
+
+    void set_tc_scratch(int dev, uint8_t * ptr, uint64_t bytes) override {
+        if ((size_t) dev >= tc_slab_.size()) {
+            tc_slab_.resize((size_t) dev + 1);
+            tc_view_.resize((size_t) dev + 1);
+        }
+        tc_slab_[(size_t) dev] = {ptr, bytes};
     }
 
     void fb(const q4_launch & l, const q4a_fb & a) override {
@@ -2710,11 +2718,52 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     uint32_t              prec2_    = fast_prec2_env();  // the classes whose fast GEMV runs at prec 2 (bit-for-bit closer)
     const q4g_tc_bufs & tc_buf(int dev, uint64_t need_w16, uint64_t need_x16, uint64_t need_wr, uint64_t need_cs,
                                uint64_t need_hcg, bool need_lo = true) {
+        const uint64_t w16_cap = need_w16 > (32ULL << 20) ? (32ULL << 20) : need_w16;
+        const uint64_t wr_cap  = need_wr > 32768ULL ? 32768ULL : need_wr;
+        if ((size_t) dev < tc_slab_.size() && tc_slab_[(size_t) dev].ptr != nullptr) {
+            auto rup = [](uint64_t n) { return (n + 255ULL) & ~255ULL; };
+            uint64_t off = 0;
+            q4g_tc_bufs v{};
+            uint8_t * const base = tc_slab_[(size_t) dev].ptr;
+            auto take_u16 = [&](uint64_t n) -> uint16_t * {
+                if (n == 0) {
+                    return nullptr;
+                }
+                uint16_t * p = reinterpret_cast<uint16_t *>(base + off);
+                off += rup(n * sizeof(uint16_t));
+                return p;
+            };
+            auto take_f32 = [&](uint64_t n) -> float * {
+                if (n == 0) {
+                    return nullptr;
+                }
+                float * p = reinterpret_cast<float *>(base + off);
+                off += rup(n * sizeof(float));
+                return p;
+            };
+            // Place x16 + inv_cs first at offset 0 so pf_tc's cached X_f16 stays at a stable address across calls.
+            v.x16        = take_u16(need_x16);
+            v.cap_x16    = need_x16;
+            v.inv_cs     = take_f32(need_cs);
+            v.cap_cs     = need_cs;
+            v.x16_lo     = need_lo ? take_u16(need_x16) : nullptr;
+            v.cap_x16_lo = need_lo ? need_x16 : 0;
+            v.w16        = take_u16(w16_cap);
+            v.w16_lo     = need_lo ? take_u16(w16_cap) : nullptr;
+            v.cap_w16    = w16_cap;
+            v.inv_wr     = take_f32(wr_cap);
+            v.cap_wr     = wr_cap;
+            v.hc_gate    = take_f32(need_hcg);
+            v.cap_hcg    = need_hcg;
+            if (off <= tc_slab_[(size_t) dev].bytes) {
+                tc_view_[(size_t) dev] = v;
+                return tc_view_[(size_t) dev];
+            }
+        }
         if ((size_t) dev >= tc_.size()) {
             tc_.resize((size_t) dev + 1);
         }
         q4g_tc_bufs &  b       = tc_[(size_t) dev];
-        const uint64_t w16_cap = need_w16 > (32ULL << 20) ? (32ULL << 20) : need_w16;
         if (b.cap_w16 < w16_cap) {
             release(dev, b.w16, q4_mem::device);
             release(dev, b.w16_lo, q4_mem::device);
@@ -2739,7 +2788,6 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             b.x16_lo     = static_cast<uint16_t *>(alloc(dev, (size_t) need_x16 * sizeof(uint16_t), q4_mem::device));
             b.cap_x16_lo = need_x16;
         }
-        const uint64_t wr_cap = need_wr > 32768ULL ? 32768ULL : need_wr;
         if (b.cap_wr < wr_cap) {
             release(dev, b.inv_wr, q4_mem::device);
             b.inv_wr = nullptr;
@@ -2772,7 +2820,13 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         out_cap = fitq_n_[(size_t) dev];
         return fitq_[(size_t) dev];
     }
+    struct tc_slab {
+        uint8_t * ptr   = nullptr;
+        uint64_t  bytes = 0;
+    };
     std::vector<q4g_tc_bufs> tc_;
+    std::vector<tc_slab>     tc_slab_;
+    std::vector<q4g_tc_bufs> tc_view_;
     std::vector<float *>  q8_;
     std::vector<uint64_t> q8_n_;
     std::vector<uint8_t>  fast_dev_;   // 1: fast scratch reserved for this device

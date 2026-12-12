@@ -309,9 +309,9 @@ void q4g_attn_prep_fast(q4g_stream_t s, const q4a_attn_prep & a) {
     Q4G_CHECK(Q4G(GetLastError)());
 }
 
-__global__ void Q4_LAUNCH_BOUNDS(512) q4k_qsa_topk_dec_entry(const q4a_qsa_sel a) {
+__global__ void Q4_LAUNCH_BOUNDS(256) q4k_qsa_topk_dec_entry(const q4a_qsa_sel a) {
     Q4_DYNAMIC_SMEM(unsigned char, lds);
-    q4k_qsa_topk<512>(q4_item(), lds, a);
+    q4k_qsa_topk_fast<256>(q4_item(), lds, a);
 }
 
 void q4g_qsa_score_fast(q4g_stream_t s, const q4a_qsa_sel & a0, int32_t max_pools) {
@@ -322,7 +322,7 @@ void q4g_qsa_score_fast(q4g_stream_t s, const q4a_qsa_sel & a0, int32_t max_pool
     Q4_LAUNCH(k, dim3((unsigned) ((pad + 3) / 4), (unsigned) a.seq.T_cap, 1u), dim3(64u), 4u * 128u * sizeof(float), s, a);
     Q4G_CHECK(Q4G(GetLastError)());
     auto * kt = &q4k_qsa_topk_dec_entry;
-    Q4_LAUNCH(kt, dim3((unsigned) a0.seq.T_cap, 1u, 1u), dim3(512u), (size_t) q4k_topk_lds, s, a);
+    Q4_LAUNCH(kt, dim3((unsigned) a0.seq.T_cap, 1u, 1u), dim3(256u), q4k_qsa_topk_fast_lds(), s, a);
     Q4G_CHECK(Q4G(GetLastError)());
 }
 #endif

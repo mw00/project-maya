@@ -148,6 +148,46 @@ void q4g_moef_q4k_down(q4g_stream_t s, const q4a_moe & a) {
     Q4G_CHECK(Q4G(GetLastError)());
 }
 
+template <int G32>
+__global__ void Q4_LAUNCH_BOUNDS(Q4_GEMV_NT) q4k_moef_bf16_up_entry(const q4a_moe a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_moef_bf16_up<G32>(q4_item(), lds, a);
+}
+
+template <int G32>
+__global__ void Q4_LAUNCH_BOUNDS(Q4_GEMV_NT) q4k_moef_bf16_down_entry(const q4a_moe a) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_moef_bf16_down<G32>(q4_item(), lds, a);
+}
+
+void q4g_moef_bf16_up(q4g_stream_t s, const q4a_moe & a) {
+    const int      n4  = a.n_embd >> 2;
+    const int      g32 = n4 >= 256 ? 4 : (n4 >= 128 ? 2 : 1);
+    const int      rpb = 8 / g32;
+    const unsigned gx  = (unsigned) ((a.n_ff + rpb - 1) / rpb);
+    const unsigned gy  = (unsigned) (a.T * a.k_il);
+    const size_t   lds = 32u * sizeof(float);
+    auto *         k   = g32 == 1 ? &q4k_moef_bf16_up_entry<1>
+                       : g32 == 2 ? &q4k_moef_bf16_up_entry<2>
+                                  : &q4k_moef_bf16_up_entry<4>;
+    Q4_LAUNCH(k, dim3(gx, gy, 1u), dim3((unsigned) Q4_GEMV_NT), lds, s, a);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
+void q4g_moef_bf16_down(q4g_stream_t s, const q4a_moe & a) {
+    const int      n4  = a.n_ff >> 2;
+    const int      g32 = n4 >= 256 ? 4 : (n4 >= 128 ? 2 : 1);
+    const int      rpb = 8 / g32;
+    const unsigned gx  = (unsigned) ((a.n_embd + rpb - 1) / rpb);
+    const unsigned gy  = (unsigned) a.T;
+    const size_t   lds = 16u * sizeof(float);
+    auto *         k   = g32 == 1 ? &q4k_moef_bf16_down_entry<1>
+                       : g32 == 2 ? &q4k_moef_bf16_down_entry<2>
+                                  : &q4k_moef_bf16_down_entry<4>;
+    Q4_LAUNCH(k, dim3(gx, gy, 1u), dim3((unsigned) Q4_GEMV_NT), lds, s, a);
+    Q4G_CHECK(Q4G(GetLastError)());
+}
+
 #if defined(Q4_GPU_CUDA)
 // A lane owns the same 32-value segments as the canonical expert dot. Each distinct
 // IQ4 code maps to its own shared-memory bank, including when lanes request different
@@ -244,6 +284,12 @@ void q4g_moef_check() {
     q4g_check_kernel(&q4k_moef_q4k_down_entry<1>, Q4_GEMV_NT, "q4k_moef_q4k_down<1>");
     q4g_check_kernel(&q4k_moef_q4k_down_entry<2>, Q4_GEMV_NT, "q4k_moef_q4k_down<2>");
     q4g_check_kernel(&q4k_moef_q4k_down_entry<4>, Q4_GEMV_NT, "q4k_moef_q4k_down<4>");
+    q4g_check_kernel(&q4k_moef_bf16_up_entry<1>, Q4_GEMV_NT, "q4k_moef_bf16_up<1>");
+    q4g_check_kernel(&q4k_moef_bf16_up_entry<2>, Q4_GEMV_NT, "q4k_moef_bf16_up<2>");
+    q4g_check_kernel(&q4k_moef_bf16_up_entry<4>, Q4_GEMV_NT, "q4k_moef_bf16_up<4>");
+    q4g_check_kernel(&q4k_moef_bf16_down_entry<1>, Q4_GEMV_NT, "q4k_moef_bf16_down<1>");
+    q4g_check_kernel(&q4k_moef_bf16_down_entry<2>, Q4_GEMV_NT, "q4k_moef_bf16_down<2>");
+    q4g_check_kernel(&q4k_moef_bf16_down_entry<4>, Q4_GEMV_NT, "q4k_moef_bf16_down<4>");
 #if defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)
 #define Q4_CASE_CU(T)                                                                                                   \
     q4g_check_kernel(&q4k_moevf_gu_swiglu_cu_entry<q4k_moef_gu_cu_nt, q4::T_##T, 1>, q4k_moef_gu_cu_nt,                 \

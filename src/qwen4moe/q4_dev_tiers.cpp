@@ -5,7 +5,11 @@
 
 #include "q4_dev_tiers.h"
 
+#include "cpu/q4_cpu.h"
+#include "q4_threads.h"
+
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <chrono>
@@ -22,9 +26,397 @@
 #    include <malloc.h>
 #endif
 
+#if defined(__linux__)
+#    include <sys/syscall.h>
+#    include <unistd.h>
+#endif
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#    include <immintrin.h>
+#endif
+
 namespace {
 
 using q4::error;
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+static bool bf16_avx2_fma_ok() {
+    static const bool ok = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    return ok;
+}
+
+__attribute__((target("avx2,fma"))) static inline float hsum256_ps(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    lo        = _mm_add_ps(lo, hi);
+    __m128 sh = _mm_movehdup_ps(lo);
+    lo        = _mm_add_ps(lo, sh);
+    sh        = _mm_movehl_ps(sh, lo);
+    lo        = _mm_add_ss(lo, sh);
+    return _mm_cvtss_f32(lo);
+}
+
+__attribute__((target("avx2,fma"))) static inline __m256 load_bf16x8(const uint8_t * p) {
+    return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *) p)), 16));
+}
+
+// 4 rows x 1 token AVX2+FMA BF16 GEMV: loads x once per 4 weight rows, 4 independent FMA accumulators
+__attribute__((target("avx2,fma"))) static void bf16_gemv_4x1_avx2(const uint8_t * w, size_t rb, int64_t nr,
+                                                                   const float * x, int64_t n, float * y) {
+    int64_t r = 0;
+    for (; r + 4 <= nr; r += 4) {
+        const uint8_t * w0 = w + (size_t) (r + 0) * rb;
+        const uint8_t * w1 = w + (size_t) (r + 1) * rb;
+        const uint8_t * w2 = w + (size_t) (r + 2) * rb;
+        const uint8_t * w3 = w + (size_t) (r + 3) * rb;
+        __m256          c0 = _mm256_setzero_ps(), c1 = c0, c2 = c0, c3 = c0;
+        int64_t         i  = 0;
+        for (; i + 8 <= n; i += 8) {
+            if ((i & 31) == 0 && i + 64 < n) {
+                _mm_prefetch(reinterpret_cast<const char *>(w0 + 2 * i + 128), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char *>(w1 + 2 * i + 128), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char *>(w2 + 2 * i + 128), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char *>(w3 + 2 * i + 128), _MM_HINT_T0);
+            }
+            const __m256 vx = _mm256_loadu_ps(x + i);
+            c0              = _mm256_fmadd_ps(load_bf16x8(w0 + 2 * i), vx, c0);
+            c1              = _mm256_fmadd_ps(load_bf16x8(w1 + 2 * i), vx, c1);
+            c2              = _mm256_fmadd_ps(load_bf16x8(w2 + 2 * i), vx, c2);
+            c3              = _mm256_fmadd_ps(load_bf16x8(w3 + 2 * i), vx, c3);
+        }
+        float s0 = hsum256_ps(c0), s1 = hsum256_ps(c1), s2 = hsum256_ps(c2), s3 = hsum256_ps(c3);
+        for (; i < n; ++i) {
+            auto bf = [](const uint8_t * p) {
+                uint16_t u;
+                std::memcpy(&u, p, 2);
+                uint32_t v = (uint32_t) u << 16;
+                float    f;
+                std::memcpy(&f, &v, 4);
+                return f;
+            };
+            const float xv = x[i];
+            s0 += bf(w0 + 2 * i) * xv;
+            s1 += bf(w1 + 2 * i) * xv;
+            s2 += bf(w2 + 2 * i) * xv;
+            s3 += bf(w3 + 2 * i) * xv;
+        }
+        y[r + 0] = s0;
+        y[r + 1] = s1;
+        y[r + 2] = s2;
+        y[r + 3] = s3;
+    }
+    for (; r < nr; ++r) {
+        const uint8_t * wr = w + (size_t) r * rb;
+        __m256          c0 = _mm256_setzero_ps(), c1 = c0;
+        int64_t         i  = 0;
+        for (; i + 16 <= n; i += 16) {
+            c0 = _mm256_fmadd_ps(load_bf16x8(wr + 2 * i), _mm256_loadu_ps(x + i), c0);
+            c1 = _mm256_fmadd_ps(load_bf16x8(wr + 2 * (i + 8)), _mm256_loadu_ps(x + i + 8), c1);
+        }
+        float s = hsum256_ps(_mm256_add_ps(c0, c1));
+        for (; i + 8 <= n; i += 8) {
+            s += hsum256_ps(_mm256_mul_ps(load_bf16x8(wr + 2 * i), _mm256_loadu_ps(x + i)));
+        }
+        for (; i < n; ++i) {
+            uint16_t u;
+            std::memcpy(&u, wr + 2 * i, 2);
+            uint32_t v = (uint32_t) u << 16;
+            float    f;
+            std::memcpy(&f, &v, 4);
+            s += f * x[i];
+        }
+        y[r] = s;
+    }
+}
+
+// Fused 4 gate + 4 up rows x 1 token AVX2+FMA BF16 GEMV + SiLU: loads x once for 8 rows, 8 independent FMA chains
+__attribute__((target("avx2,fma"))) static void bf16_gate_up_silu_4x1_avx2(const uint8_t * wg, size_t rbg,
+                                                                           const uint8_t * wu, size_t rbu, int64_t nr,
+                                                                           const float * x, int64_t n, float * y) {
+    int64_t r = 0;
+    for (; r + 4 <= nr; r += 4) {
+        const uint8_t * g0 = wg + (size_t) (r + 0) * rbg;
+        const uint8_t * g1 = wg + (size_t) (r + 1) * rbg;
+        const uint8_t * g2 = wg + (size_t) (r + 2) * rbg;
+        const uint8_t * g3 = wg + (size_t) (r + 3) * rbg;
+        const uint8_t * u0 = wu + (size_t) (r + 0) * rbu;
+        const uint8_t * u1 = wu + (size_t) (r + 1) * rbu;
+        const uint8_t * u2 = wu + (size_t) (r + 2) * rbu;
+        const uint8_t * u3 = wu + (size_t) (r + 3) * rbu;
+        __m256          cg0 = _mm256_setzero_ps(), cg1 = cg0, cg2 = cg0, cg3 = cg0;
+        __m256          cu0 = cg0, cu1 = cg0, cu2 = cg0, cu3 = cg0;
+        int64_t         i = 0;
+        for (; i + 8 <= n; i += 8) {
+            if ((i & 31) == 0 && i + 64 < n) {
+                _mm_prefetch(reinterpret_cast<const char *>(g0 + 2 * i + 128), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char *>(g1 + 2 * i + 128), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char *>(g2 + 2 * i + 128), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char *>(g3 + 2 * i + 128), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char *>(u0 + 2 * i + 128), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char *>(u1 + 2 * i + 128), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char *>(u2 + 2 * i + 128), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char *>(u3 + 2 * i + 128), _MM_HINT_T0);
+            }
+            const __m256 vx = _mm256_loadu_ps(x + i);
+            cg0             = _mm256_fmadd_ps(load_bf16x8(g0 + 2 * i), vx, cg0);
+            cg1             = _mm256_fmadd_ps(load_bf16x8(g1 + 2 * i), vx, cg1);
+            cg2             = _mm256_fmadd_ps(load_bf16x8(g2 + 2 * i), vx, cg2);
+            cg3             = _mm256_fmadd_ps(load_bf16x8(g3 + 2 * i), vx, cg3);
+            cu0             = _mm256_fmadd_ps(load_bf16x8(u0 + 2 * i), vx, cu0);
+            cu1             = _mm256_fmadd_ps(load_bf16x8(u1 + 2 * i), vx, cu1);
+            cu2             = _mm256_fmadd_ps(load_bf16x8(u2 + 2 * i), vx, cu2);
+            cu3             = _mm256_fmadd_ps(load_bf16x8(u3 + 2 * i), vx, cu3);
+        }
+        float sg[4] = {hsum256_ps(cg0), hsum256_ps(cg1), hsum256_ps(cg2), hsum256_ps(cg3)};
+        float su[4] = {hsum256_ps(cu0), hsum256_ps(cu1), hsum256_ps(cu2), hsum256_ps(cu3)};
+        for (; i < n; ++i) {
+            auto bf = [](const uint8_t * p) {
+                uint16_t u;
+                std::memcpy(&u, p, 2);
+                uint32_t v = (uint32_t) u << 16;
+                float    f;
+                std::memcpy(&f, &v, 4);
+                return f;
+            };
+            const float xv = x[i];
+            sg[0] += bf(g0 + 2 * i) * xv; sg[1] += bf(g1 + 2 * i) * xv;
+            sg[2] += bf(g2 + 2 * i) * xv; sg[3] += bf(g3 + 2 * i) * xv;
+            su[0] += bf(u0 + 2 * i) * xv; su[1] += bf(u1 + 2 * i) * xv;
+            su[2] += bf(u2 + 2 * i) * xv; su[3] += bf(u3 + 2 * i) * xv;
+        }
+        for (int k = 0; k < 4; ++k) {
+            y[r + k] = (sg[k] / (1.0f + std::exp(-sg[k]))) * su[k];
+        }
+    }
+    if (r < nr) {
+        float gtmp[4], utmp[4];
+        const int64_t rem = nr - r;
+        bf16_gemv_4x1_avx2(wg + (size_t) r * rbg, rbg, rem, x, n, gtmp);
+        bf16_gemv_4x1_avx2(wu + (size_t) r * rbu, rbu, rem, x, n, utmp);
+        for (int64_t k = 0; k < rem; ++k) {
+            y[r + k] = (gtmp[k] / (1.0f + std::exp(-gtmp[k]))) * utmp[k];
+        }
+    }
+}
+
+// 8 rows x 1 token AVX2+FMA BF16 GEMV: loads x once per 8 weight rows, 8 independent FMA accumulators
+__attribute__((target("avx2,fma"))) static void bf16_gemv_8x1_avx2(const uint8_t * w, size_t rb, int64_t nr,
+                                                                   const float * x, int64_t n, float * y) {
+    int64_t r = 0;
+    for (; r + 8 <= nr; r += 8) {
+        const uint8_t * w0 = w + (size_t) (r + 0) * rb;
+        const uint8_t * w1 = w + (size_t) (r + 1) * rb;
+        const uint8_t * w2 = w + (size_t) (r + 2) * rb;
+        const uint8_t * w3 = w + (size_t) (r + 3) * rb;
+        const uint8_t * w4 = w + (size_t) (r + 4) * rb;
+        const uint8_t * w5 = w + (size_t) (r + 5) * rb;
+        const uint8_t * w6 = w + (size_t) (r + 6) * rb;
+        const uint8_t * w7 = w + (size_t) (r + 7) * rb;
+        __m256          c0 = _mm256_setzero_ps(), c1 = c0, c2 = c0, c3 = c0;
+        __m256          c4 = c0, c5 = c0, c6 = c0, c7 = c0;
+        int64_t         i = 0;
+        for (; i + 8 <= n; i += 8) {
+            if ((i & 31) == 0 && i + 64 < n) {
+                _mm_prefetch(reinterpret_cast<const char *>(w0 + 2 * i + 128), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char *>(w1 + 2 * i + 128), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char *>(w2 + 2 * i + 128), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char *>(w3 + 2 * i + 128), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char *>(w4 + 2 * i + 128), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char *>(w5 + 2 * i + 128), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char *>(w6 + 2 * i + 128), _MM_HINT_T0);
+                _mm_prefetch(reinterpret_cast<const char *>(w7 + 2 * i + 128), _MM_HINT_T0);
+            }
+            const __m256 vx = _mm256_loadu_ps(x + i);
+            c0              = _mm256_fmadd_ps(load_bf16x8(w0 + 2 * i), vx, c0);
+            c1              = _mm256_fmadd_ps(load_bf16x8(w1 + 2 * i), vx, c1);
+            c2              = _mm256_fmadd_ps(load_bf16x8(w2 + 2 * i), vx, c2);
+            c3              = _mm256_fmadd_ps(load_bf16x8(w3 + 2 * i), vx, c3);
+            c4              = _mm256_fmadd_ps(load_bf16x8(w4 + 2 * i), vx, c4);
+            c5              = _mm256_fmadd_ps(load_bf16x8(w5 + 2 * i), vx, c5);
+            c6              = _mm256_fmadd_ps(load_bf16x8(w6 + 2 * i), vx, c6);
+            c7              = _mm256_fmadd_ps(load_bf16x8(w7 + 2 * i), vx, c7);
+        }
+        float s[8] = {hsum256_ps(c0), hsum256_ps(c1), hsum256_ps(c2), hsum256_ps(c3),
+                      hsum256_ps(c4), hsum256_ps(c5), hsum256_ps(c6), hsum256_ps(c7)};
+        for (; i < n; ++i) {
+            auto bf = [](const uint8_t * p) {
+                uint16_t u;
+                std::memcpy(&u, p, 2);
+                uint32_t v = (uint32_t) u << 16;
+                float    f;
+                std::memcpy(&f, &v, 4);
+                return f;
+            };
+            const float xv = x[i];
+            s[0] += bf(w0 + 2 * i) * xv; s[1] += bf(w1 + 2 * i) * xv;
+            s[2] += bf(w2 + 2 * i) * xv; s[3] += bf(w3 + 2 * i) * xv;
+            s[4] += bf(w4 + 2 * i) * xv; s[5] += bf(w5 + 2 * i) * xv;
+            s[6] += bf(w6 + 2 * i) * xv; s[7] += bf(w7 + 2 * i) * xv;
+        }
+        for (int k = 0; k < 8; ++k) {
+            y[r + k] = s[k];
+        }
+    }
+    if (r < nr) {
+        bf16_gemv_4x1_avx2(w + (size_t) r * rb, rb, nr - r, x, n, y + r);
+    }
+}
+
+// 4 rows x up to 4 tokens AVX2+FMA BF16 GEMM (handles m = 2, 3, 4+ directly without falling back to 1-tok dot!)
+__attribute__((target("avx2,fma"))) static void bf16_gemm_avx2(const uint8_t * w, size_t rb, int64_t nr,
+                                                               const q4::cpu::act_row * a, int64_t nt, int64_t n,
+                                                               float * y, int64_t ys) {
+    int64_t t = 0;
+    for (; t + 4 <= nt; t += 4) {
+        const float * x0 = a[t + 0].x;
+        const float * x1 = a[t + 1].x;
+        const float * x2 = a[t + 2].x;
+        const float * x3 = a[t + 3].x;
+        int64_t       r  = 0;
+        for (; r + 2 <= nr; r += 2) {
+            const uint8_t * w0  = w + (size_t) (r + 0) * rb;
+            const uint8_t * w1  = w + (size_t) (r + 1) * rb;
+            __m256          a00 = _mm256_setzero_ps(), a01 = a00, a02 = a00, a03 = a00;
+            __m256          a10 = a00, a11 = a00, a12 = a00, a13 = a00;
+            int64_t         i   = 0;
+            for (; i + 8 <= n; i += 8) {
+                const __m256 vw0 = load_bf16x8(w0 + 2 * i);
+                const __m256 vw1 = load_bf16x8(w1 + 2 * i);
+                const __m256 vx0 = _mm256_loadu_ps(x0 + i);
+                const __m256 vx1 = _mm256_loadu_ps(x1 + i);
+                const __m256 vx2 = _mm256_loadu_ps(x2 + i);
+                const __m256 vx3 = _mm256_loadu_ps(x3 + i);
+                a00              = _mm256_fmadd_ps(vw0, vx0, a00);
+                a01              = _mm256_fmadd_ps(vw0, vx1, a01);
+                a02              = _mm256_fmadd_ps(vw0, vx2, a02);
+                a03              = _mm256_fmadd_ps(vw0, vx3, a03);
+                a10              = _mm256_fmadd_ps(vw1, vx0, a10);
+                a11              = _mm256_fmadd_ps(vw1, vx1, a11);
+                a12              = _mm256_fmadd_ps(vw1, vx2, a12);
+                a13              = _mm256_fmadd_ps(vw1, vx3, a13);
+            }
+            y[(t + 0) * ys + r + 0] = hsum256_ps(a00);
+            y[(t + 1) * ys + r + 0] = hsum256_ps(a01);
+            y[(t + 2) * ys + r + 0] = hsum256_ps(a02);
+            y[(t + 3) * ys + r + 0] = hsum256_ps(a03);
+            y[(t + 0) * ys + r + 1] = hsum256_ps(a10);
+            y[(t + 1) * ys + r + 1] = hsum256_ps(a11);
+            y[(t + 2) * ys + r + 1] = hsum256_ps(a12);
+            y[(t + 3) * ys + r + 1] = hsum256_ps(a13);
+        }
+        for (; r < nr; ++r) {
+            const uint8_t * w0  = w + (size_t) r * rb;
+            __m256          a00 = _mm256_setzero_ps(), a01 = a00, a02 = a00, a03 = a00;
+            for (int64_t i = 0; i + 8 <= n; i += 8) {
+                const __m256 vw0 = load_bf16x8(w0 + 2 * i);
+                a00              = _mm256_fmadd_ps(vw0, _mm256_loadu_ps(x0 + i), a00);
+                a01              = _mm256_fmadd_ps(vw0, _mm256_loadu_ps(x1 + i), a01);
+                a02              = _mm256_fmadd_ps(vw0, _mm256_loadu_ps(x2 + i), a02);
+                a03              = _mm256_fmadd_ps(vw0, _mm256_loadu_ps(x3 + i), a03);
+            }
+            y[(t + 0) * ys + r] = hsum256_ps(a00);
+            y[(t + 1) * ys + r] = hsum256_ps(a01);
+            y[(t + 2) * ys + r] = hsum256_ps(a02);
+            y[(t + 3) * ys + r] = hsum256_ps(a03);
+        }
+    }
+    const int64_t rem = nt - t;
+    if (rem == 3) {
+        const float * x0 = a[t + 0].x;
+        const float * x1 = a[t + 1].x;
+        const float * x2 = a[t + 2].x;
+        int64_t       r  = 0;
+        for (; r + 2 <= nr; r += 2) {
+            const uint8_t * w0  = w + (size_t) (r + 0) * rb;
+            const uint8_t * w1  = w + (size_t) (r + 1) * rb;
+            __m256          a00 = _mm256_setzero_ps(), a01 = a00, a02 = a00;
+            __m256          a10 = a00, a11 = a00, a12 = a00;
+            for (int64_t i = 0; i + 8 <= n; i += 8) {
+                const __m256 vw0 = load_bf16x8(w0 + 2 * i);
+                const __m256 vw1 = load_bf16x8(w1 + 2 * i);
+                const __m256 vx0 = _mm256_loadu_ps(x0 + i);
+                const __m256 vx1 = _mm256_loadu_ps(x1 + i);
+                const __m256 vx2 = _mm256_loadu_ps(x2 + i);
+                a00              = _mm256_fmadd_ps(vw0, vx0, a00);
+                a01              = _mm256_fmadd_ps(vw0, vx1, a01);
+                a02              = _mm256_fmadd_ps(vw0, vx2, a02);
+                a10              = _mm256_fmadd_ps(vw1, vx0, a10);
+                a11              = _mm256_fmadd_ps(vw1, vx1, a11);
+                a12              = _mm256_fmadd_ps(vw1, vx2, a12);
+            }
+            y[(t + 0) * ys + r + 0] = hsum256_ps(a00);
+            y[(t + 1) * ys + r + 0] = hsum256_ps(a01);
+            y[(t + 2) * ys + r + 0] = hsum256_ps(a02);
+            y[(t + 0) * ys + r + 1] = hsum256_ps(a10);
+            y[(t + 1) * ys + r + 1] = hsum256_ps(a11);
+            y[(t + 2) * ys + r + 1] = hsum256_ps(a12);
+        }
+        for (; r < nr; ++r) {
+            const uint8_t * w0  = w + (size_t) r * rb;
+            __m256          a00 = _mm256_setzero_ps(), a01 = a00, a02 = a00;
+            for (int64_t i = 0; i + 8 <= n; i += 8) {
+                const __m256 vw0 = load_bf16x8(w0 + 2 * i);
+                a00              = _mm256_fmadd_ps(vw0, _mm256_loadu_ps(x0 + i), a00);
+                a01              = _mm256_fmadd_ps(vw0, _mm256_loadu_ps(x1 + i), a01);
+                a02              = _mm256_fmadd_ps(vw0, _mm256_loadu_ps(x2 + i), a02);
+            }
+            y[(t + 0) * ys + r] = hsum256_ps(a00);
+            y[(t + 1) * ys + r] = hsum256_ps(a01);
+            y[(t + 2) * ys + r] = hsum256_ps(a02);
+        }
+    } else if (rem == 2) {
+        const float * x0 = a[t + 0].x;
+        const float * x1 = a[t + 1].x;
+        int64_t       r  = 0;
+        for (; r + 4 <= nr; r += 4) {
+            const uint8_t * w0  = w + (size_t) (r + 0) * rb;
+            const uint8_t * w1  = w + (size_t) (r + 1) * rb;
+            const uint8_t * w2  = w + (size_t) (r + 2) * rb;
+            const uint8_t * w3  = w + (size_t) (r + 3) * rb;
+            __m256          a00 = _mm256_setzero_ps(), a01 = a00;
+            __m256          a10 = a00, a11 = a00;
+            __m256          a20 = a00, a21 = a00;
+            __m256          a30 = a00, a31 = a00;
+            for (int64_t i = 0; i + 8 <= n; i += 8) {
+                const __m256 vx0 = _mm256_loadu_ps(x0 + i);
+                const __m256 vx1 = _mm256_loadu_ps(x1 + i);
+                const __m256 vw0 = load_bf16x8(w0 + 2 * i);
+                const __m256 vw1 = load_bf16x8(w1 + 2 * i);
+                const __m256 vw2 = load_bf16x8(w2 + 2 * i);
+                const __m256 vw3 = load_bf16x8(w3 + 2 * i);
+                a00              = _mm256_fmadd_ps(vw0, vx0, a00);
+                a01              = _mm256_fmadd_ps(vw0, vx1, a01);
+                a10              = _mm256_fmadd_ps(vw1, vx0, a10);
+                a11              = _mm256_fmadd_ps(vw1, vx1, a11);
+                a20              = _mm256_fmadd_ps(vw2, vx0, a20);
+                a21              = _mm256_fmadd_ps(vw2, vx1, a21);
+                a30              = _mm256_fmadd_ps(vw3, vx0, a30);
+                a31              = _mm256_fmadd_ps(vw3, vx1, a31);
+            }
+            y[(t + 0) * ys + r + 0] = hsum256_ps(a00);
+            y[(t + 1) * ys + r + 0] = hsum256_ps(a01);
+            y[(t + 0) * ys + r + 1] = hsum256_ps(a10);
+            y[(t + 1) * ys + r + 1] = hsum256_ps(a11);
+            y[(t + 0) * ys + r + 2] = hsum256_ps(a20);
+            y[(t + 1) * ys + r + 2] = hsum256_ps(a21);
+            y[(t + 0) * ys + r + 3] = hsum256_ps(a30);
+            y[(t + 1) * ys + r + 3] = hsum256_ps(a31);
+        }
+        for (; r < nr; ++r) {
+            const uint8_t * w0  = w + (size_t) r * rb;
+            __m256          a00 = _mm256_setzero_ps(), a01 = a00;
+            for (int64_t i = 0; i + 8 <= n; i += 8) {
+                const __m256 vw0 = load_bf16x8(w0 + 2 * i);
+                a00              = _mm256_fmadd_ps(vw0, _mm256_loadu_ps(x0 + i), a00);
+                a01              = _mm256_fmadd_ps(vw0, _mm256_loadu_ps(x1 + i), a01);
+            }
+            y[(t + 0) * ys + r] = hsum256_ps(a00);
+            y[(t + 1) * ys + r] = hsum256_ps(a01);
+        }
+    } else if (rem == 1) {
+        bf16_gemv_4x1_avx2(w, rb, nr, a[t].x, n, y + t * ys);
+    }
+}
+#endif
 
 constexpr uint64_t k_al    = 256;           // the plan's alignment (q4_dev_weights.cpp)
 constexpr uint64_t k_chunk = 1ull << 30;    // pinned chunks of the RAM tier and the ring, at most
@@ -202,6 +594,8 @@ q4_mem_knobs q4_mem_knobs_env() {
     k.mtp_vram         = env_int("MAYA_Q4_GPU_MTP_VRAM", 0, 1, -1);
     k.drop_mmap        = env_int("MAYA_Q4_GPU_DROP_MMAP", 0, 1, -1);
     k.expert_tables    = env_int("MAYA_Q4_GPU_EXPERT_TABLES", 0, 1, 0) == 1;
+    k.prefill_lend_pct = env_int("MAYA_PREFILL_LEND_PCT", 0, 100, 100);
+    k.cpu_ram_experts  = env_int("MAYA_Q4_CPU_RAM_EXPERTS", 0, 1, -1);
     if (const char * p = std::getenv("MAYA_Q4_EXPERT_PROFILE")) {
         k.profile = p;
     }
@@ -432,6 +826,30 @@ q4_mem_split q4_mem_plan(const q4::model & m, q4w_options wo, const q4_dev_info 
     // pass 2: the experts in hot order within the budget; the RAM tier within the pin budget, less the drive tier's
     // ring when experts are left to the drive (q4_expert_tiers pins the ring before the RAM tier can be short of it)
     wo.hot = q4_expert_hot_order(k.profile, p1.n_planned, m.hp().n_expert);
+    // Prioritize compact MTP layer experts (e.g. Q4_K_M MTP overlay <= 512 MiB) in VRAM so drafting runs 100% on GPU!
+    if (p1.n_planned > m.hp().n_layer && wo.hot.size() == (size_t) p1.n_planned * m.hp().n_expert) {
+        const uint32_t mtp_il = m.hp().n_layer;
+        uint64_t       mtp_eb = 0;
+        for (const q4w_tensor & t : p1.tensors) {
+            if (t.experts && t.slots && t.layer == (int) mtp_il) {
+                mtp_eb += t.bytes;
+            }
+        }
+        if (mtp_eb > 0 && mtp_eb <= (512ULL << 20)) {
+            const uint32_t        ne = m.hp().n_expert;
+            std::vector<uint32_t> reordered;
+            reordered.reserve(wo.hot.size());
+            for (uint32_t e = 0; e < ne; ++e) {
+                reordered.push_back(mtp_il * ne + e);
+            }
+            for (uint32_t x : wo.hot) {
+                if (x / ne != mtp_il) {
+                    reordered.push_back(x);
+                }
+            }
+            wo.hot = std::move(reordered);
+        }
+    }
     p1     = q4w_plan();
     s.hot  = wo.hot;
     wo.budget.assign(1, budget);
@@ -663,8 +1081,8 @@ q4_mem_split_multi q4_mem_plan_multi(const q4::model & m, q4w_options wo, const 
 // ---------------------------------------------------------------------------------------------------------------
 
 q4_expert_tiers::q4_expert_tiers(q4_dev_ops & ops, q4w_plan & plan, int32_t T_cap, const std::vector<uint32_t> & hot,
-                                 int n_threads, uint64_t pin_cap)
-    : ops_(ops), plan_(plan), pin_cap_(pin_cap) {
+                                 int n_threads, uint64_t pin_cap, int dev, bool cpu_ram_lane) :
+    ops_(ops), plan_(plan), dev_(dev), cpu_ram_lane_(cpu_ram_lane), pin_cap_(pin_cap) {
     try {
         build(T_cap, hot, n_threads);
     } catch (...) {
@@ -705,6 +1123,7 @@ void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, in
         tb.dtable = t.dtable;
         tb.lane_dtable = t.lane_dtable;
         tb.addr.assign(n_expert_, nullptr);
+        tb.host_addr.assign(n_expert_, nullptr);
         for (size_t x = 0; x < t.expert_ptrs.size() && x < n_expert_; ++x) {
             tb.addr[x] = t.expert_ptrs[x];
         }
@@ -904,10 +1323,8 @@ void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, in
     }
 
     // the RAM tier's copies from the mapped file, and its table entries
-    if (wsl2_unpin) {
-        for (table & tb : tabs_) {
-            tb.host_addr.assign(n_expert_, nullptr);
-        }
+    for (table & tb : tabs_) {
+        tb.host_addr.assign(n_expert_, nullptr);
     }
     std::vector<copy_job> jobs;
     for (const placed_t & p : placed) {
@@ -918,12 +1335,8 @@ void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, in
             table &        tb = tabs_[ti];
             const uint64_t sb = tb.t->expert_size(e);
             jobs.push_back({at + sub_off, tb.t->expert_host_src(e), sb});
-            if (wsl2_unpin) {
-                tb.host_addr[e] = at + sub_off;
-                tb.addr[e]      = nullptr;  // never hand an unpinned host pointer to GPU kernels
-            } else {
-                tb.addr[e] = at + sub_off;
-            }
+            tb.host_addr[e] = at + sub_off;
+            tb.addr[e]      = (wsl2_unpin || cpu_ram_lane_) ? nullptr : (at + sub_off);
             sub_off += rup(sb, k_al);
         }
     }
@@ -931,8 +1344,14 @@ void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, in
         ram_bytes_ += c.second;
     }
     run_copies(jobs, threads_, plan_.drop_mmap);
-    for (size_t x = 0; x < n_all; ++x) {
-        ++n_[(int) tier_[x]];
+    for (uint32_t il = 0; il < n_planned_; ++il) {  // (a stage's plan holds only its layers)
+        const q4w_layer & L = plan.host.layers[il];
+        if (L.expert_tier.size() != (size_t) n_expert_) {
+            continue;
+        }
+        for (size_t e = 0; e < n_expert_; ++e) {
+            ++n_[(int) tier_[il * n_expert_ + e]];
+        }
     }
     // the plan says what the tiers hold now
     for (uint32_t il = 0; il < n_planned_; ++il) {
@@ -946,10 +1365,49 @@ void q4_expert_tiers::build(int32_t T_cap, const std::vector<uint32_t> & hot, in
         }
     }
     for (table & tb : tabs_) {
+        try {
+            tb.dtable_pin = static_cast<const uint8_t **>(pin(16u * tb.addr.size() * sizeof(const uint8_t *)));
+        } catch (...) {
+            tb.dtable_pin = nullptr;
+        }
         write_table(q4_launch{tb.dev, q4_queue_compute}, tb);
     }
     for (int d = 0; d < plan.n_dev; ++d) {
         ops_.sync(q4_launch{d, q4_queue_compute});
+    }
+
+    // Dynamic LRU hot-expert VRAM cache: active when CPU RAM lane is on and we have both VRAM and RAM experts.
+    const char * lru_env = std::getenv("MAYA_Q4_EXPERT_LRU");
+    lru_on_ = cpu_ram_lane_ && n_[0] > 0 && n_[1] > 0 && (lru_env == nullptr || std::atoi(lru_env) != 0);
+    if (lru_on_) {
+        lru_ts_.assign((size_t) n_planned_ * n_expert_, 0);
+        lru_hits_.assign((size_t) n_planned_ * n_expert_, 0);
+        lru_is_lent_.assign((size_t) n_planned_ * n_expert_, 0);
+        lru_vram_.assign(n_planned_, {});
+        lru_ev_done_.assign(n_planned_, -1);
+        pf_counts_.assign((size_t) n_planned_ * n_expert_, 0);
+        try {
+            pf_cnt_pin_ = static_cast<int32_t *>(pin((uint64_t) n_planned_ * n_expert_ * sizeof(int32_t)));
+            std::memset(pf_cnt_pin_, 0, (size_t) n_planned_ * n_expert_ * sizeof(int32_t));
+        } catch (...) {
+            pf_cnt_pin_ = nullptr;
+        }
+        uint64_t max_lb = 0;
+        for (uint32_t il = 0; il < n_planned_; ++il) {
+            if (layer_tabs_[il].empty()) {
+                continue;
+            }
+            max_lb = std::max(max_lb, layer_bytes_[il]);
+            const table & t0 = tabs_[layer_tabs_[il][0]];
+            for (uint32_t e = 0; e < n_expert_; ++e) {
+                if (t0.addr[e] != nullptr) {
+                    lru_vram_[il].push_back(e);
+                }
+            }
+        }
+        if (max_lb == 0) {
+            lru_on_ = false;
+        }
     }
 }
 
@@ -1685,7 +2143,30 @@ void * q4_expert_tiers::alloc_host_plain(uint64_t bytes) {
     return p;
 }
 
+int q4_expert_tiers::ram_numa_node() const {
+#if defined(__linux__) && defined(__NR_get_mempolicy)
+    if (!mapped_.empty() && mapped_[0].first != nullptr) {
+        int node = -1;
+        // MPOL_F_NODE (1) | MPOL_F_ADDR (2) = 3
+        if (syscall(__NR_get_mempolicy, &node, nullptr, 0UL, mapped_[0].first, 3UL) == 0 && node >= 0) {
+            return node;
+        }
+    }
+#endif
+    return -1;
+}
+
 void q4_expert_tiers::release_all() noexcept {
+    for (int s = 0; s < 2; ++s) {
+        if (pf_pre_ev_[s] >= 0) {
+            try { ops_.event_free(pf_pre_ev_[s]); } catch (...) {}
+            pf_pre_ev_[s] = -1;
+        }
+    }
+    if (pf_last_comp_ev_ >= 0) {
+        try { ops_.event_free(pf_last_comp_ev_); } catch (...) {}
+        pf_last_comp_ev_ = -1;
+    }
     if (vram_ring_ != nullptr) {
         try {
             ops_.release(ring_dev_, vram_ring_, q4_mem::device);
@@ -1707,7 +2188,7 @@ void q4_expert_tiers::release_all() noexcept {
     dma_bytes_ = 0;
     for (auto it = mapped_.rbegin(); it != mapped_.rend(); ++it) {
         try {
-            ops_.release(0, it->first, q4_mem::host_mapped);
+            ops_.release(dev_, it->first, q4_mem::host_mapped);
         } catch (...) {
         }
     }
@@ -1728,7 +2209,7 @@ void * q4_expert_tiers::pin(uint64_t bytes) {
     if (pin_cap_ != UINT64_MAX && pinned_ + n > pin_cap_) {
         throw error("q4_expert_tiers: " + mib(n) + " more would pass the pin cap of " + mib(pin_cap_));
     }
-    void * p = ops_.alloc(0, (size_t) n, q4_mem::host_mapped);
+    void * p = ops_.alloc(dev_, (size_t) n, q4_mem::host_mapped);
     mapped_.emplace_back(p, n);
     pinned_ += n;
     return p;
@@ -1739,7 +2220,7 @@ void q4_expert_tiers::unpin(void * p) {
         if (it->first == p) {
             pinned_ -= it->second;
             mapped_.erase(it);
-            ops_.release(0, p, q4_mem::host_mapped);
+            ops_.release(dev_, p, q4_mem::host_mapped);
             return;
         }
     }
@@ -1752,8 +2233,15 @@ void * q4_expert_tiers::map_alloc(uint64_t bytes) {
 }
 
 void q4_expert_tiers::write_table(const q4_launch & l, table & t) {
-    // a pageable source: the copy is done when it returns, ordered after the work queued on l
-    ops_.copy(l, t.dtable, t.addr.data(), t.addr.size() * sizeof(const uint8_t *));
+    const size_t bytes = t.addr.size() * sizeof(const uint8_t *);
+    if (t.dtable_pin != nullptr) {
+        const uint8_t ** dst = t.dtable_pin + (size_t) (t.dtable_slot & 15u) * t.addr.size();
+        t.dtable_slot        = (t.dtable_slot + 1u) & 15u;
+        std::memcpy(dst, t.addr.data(), bytes);
+        ops_.copy(l, t.dtable, dst, bytes);
+    } else {
+        ops_.copy(l, t.dtable, t.addr.data(), bytes);
+    }
     if (t.lane_dtable != nullptr) {
         std::vector<const uint8_t *> a = t.addr;
         const size_t                 x0 = (size_t) t.layer * n_expert_;
@@ -1762,7 +2250,7 @@ void q4_expert_tiers::write_table(const q4_launch & l, table & t) {
                 a[e] = nullptr;
             }
         }
-        ops_.copy(l, t.lane_dtable, a.data(), a.size() * sizeof(const uint8_t *));
+        ops_.copy(l, t.lane_dtable, a.data(), bytes);
     }
 }
 
@@ -2022,4 +2510,964 @@ const uint8_t * q4_expert_tiers::expert(const void * t, int64_t e) const {
                     std::to_string(tabs_[it->second].layer) + " has no device address (not prepared)");
     }
     return p;
+}
+
+uint32_t q4_expert_tiers::init_lend_pool(const q4_launch & l, uint8_t * slab, uint64_t slab_bytes,
+                                         const std::vector<uint32_t> & hot) {
+    lend_slab_  = slab;
+    lend_bytes_ = 0;
+    lent_       = false;
+    lend_entries_.clear();
+    lend_dirty_tabs_.clear();
+    if (slab == nullptr || slab_bytes == 0 || n_[1] == 0) {
+        return 0;
+    }
+    const size_t n_all = (size_t) n_planned_ * n_expert_;
+    std::vector<uint32_t> order;
+    if (hot.size() == n_all) {
+        order = hot;
+    } else {
+        order.reserve(n_all);
+        for (uint32_t e = 0; e < n_expert_; ++e) {
+            for (uint32_t il = 0; il < n_planned_; ++il) {
+                order.push_back(il * n_expert_ + e);
+            }
+        }
+    }
+    std::vector<uint8_t> dirty(tabs_.size(), 0);
+    uint64_t             at = 0;
+    for (uint32_t x : order) {
+        if (x >= n_all || tier_[x] != q4w_tier::ram) {
+            continue;
+        }
+        const uint32_t il = x / n_expert_;
+        const uint32_t e  = x % n_expert_;
+        const uint64_t lb = layer_bytes_[il];
+        if (lb == 0 || layer_tabs_[il].empty()) {
+            continue;
+        }
+        if (at + lb > slab_bytes) {
+            continue;
+        }
+        lend_entry ent;
+        ent.il       = il;
+        ent.e        = e;
+        ent.vram_off = at;
+        ent.ram_ptrs.reserve(layer_tabs_[il].size());
+        bool ok = true;
+        for (size_t ti : layer_tabs_[il]) {
+            const uint8_t * rp = tabs_[ti].host_addr[e] != nullptr ? tabs_[ti].host_addr[e] : tabs_[ti].addr[e];
+            if (rp == nullptr) {
+                ok = false;
+                break;
+            }
+            ent.ram_ptrs.push_back(rp);
+        }
+        if (!ok) {
+            continue;
+        }
+        for (size_t k = 0; k < layer_tabs_[il].size(); ++k) {
+            const size_t ti = layer_tabs_[il][k];
+            table &      tb = tabs_[ti];
+            uint8_t *    vp = slab + at + tb.off;
+            ops_.copy(l, vp, ent.ram_ptrs[k], (size_t) tb.eb);
+            tb.addr[e] = vp;
+            dirty[ti]  = 1;
+        }
+        tier_[x] = q4w_tier::vram;
+        for (q4w_views * v : {&plan_.host, &plan_.dev}) {
+            if (il < v->layers.size() && e < v->layers[il].expert_tier.size()) {
+                v->layers[il].expert_tier[e] = q4w_tier::vram;
+            }
+        }
+        --n_[1];
+        ++n_[0];
+        at += lb;
+        if (!lru_is_lent_.empty()) {
+            lru_is_lent_[(size_t) ent.il * n_expert_ + ent.e] = 1;
+        }
+        lend_entries_.push_back(std::move(ent));
+    }
+    if (lend_entries_.empty()) {
+        return 0;
+    }
+    lend_bytes_ = at;
+    for (size_t ti = 0; ti < tabs_.size(); ++ti) {
+        if (dirty[ti]) {
+            lend_dirty_tabs_.push_back(ti);
+            write_table(l, tabs_[ti]);
+        }
+    }
+    ops_.sync(l);
+    return (uint32_t) lend_entries_.size();
+}
+
+void q4_expert_tiers::lend(const q4_launch & l) {
+    if (lend_entries_.empty() || lent_) {
+        return;
+    }
+    for (const lend_entry & ent : lend_entries_) {
+        const auto & ltabs = layer_tabs_[ent.il];
+        for (size_t k = 0; k < ltabs.size(); ++k) {
+            tabs_[ltabs[k]].addr[ent.e] = (cpu_ram_lane_ && !gpu_pf_ram_) ? nullptr : ent.ram_ptrs[k];
+        }
+    }
+    for (size_t ti : lend_dirty_tabs_) {
+        write_table(l, tabs_[ti]);
+    }
+    lent_ = true;
+}
+
+void q4_expert_tiers::reclaim(const q4_launch & l) {
+    for (int s = 0; s < 2; ++s) {
+        if (pf_pre_ev_[s] >= 0) {
+            ops_.event_free(pf_pre_ev_[s]);
+            pf_pre_ev_[s] = -1;
+        }
+    }
+    pf_pre_il_ = -1;
+    if (pf_last_comp_ev_ >= 0) {
+        ops_.event_free(pf_last_comp_ev_);
+        pf_last_comp_ev_ = -1;
+    }
+    if (lend_entries_.empty() || !lent_) {
+        return;
+    }
+    bool have_pf = false;
+    if (lru_on_ && pf_counts_dirty_ && pf_cnt_pin_ != nullptr) {
+        ops_.sync(l);
+        for (size_t i = 0; i < pf_counts_.size(); ++i) {
+            pf_counts_[i] += (uint64_t) std::max<int32_t>(0, pf_cnt_pin_[i]);
+            pf_cnt_pin_[i] = 0;
+        }
+        pf_counts_dirty_ = false;
+        have_pf          = true;
+        // Reassign lend_entries_ per layer to the hottest RAM experts from prefill counts BEFORE copying into lend_slab_!
+        std::vector<std::vector<size_t>> by_il(n_planned_);
+        for (size_t idx = 0; idx < lend_entries_.size(); ++idx) {
+            if (lend_entries_[idx].il < n_planned_) {
+                by_il[lend_entries_[idx].il].push_back(idx);
+            }
+        }
+        for (uint32_t il = 0; il < n_planned_; ++il) {
+            const auto & lidxs = by_il[il];
+            const auto & ltabs = layer_tabs_[il];
+            if (lidxs.empty() || ltabs.empty()) {
+                continue;
+            }
+            const table & t0 = tabs_[ltabs[0]];
+            std::vector<std::pair<uint64_t, uint32_t>> cands;
+            cands.reserve(n_expert_);
+            for (uint32_t e = 0; e < n_expert_; ++e) {
+                if (t0.addr[e] == nullptr && t0.host_addr[e] != nullptr) {
+                    cands.emplace_back(pf_counts_[(size_t) il * n_expert_ + e], e);
+                }
+            }
+            if (cands.size() < lidxs.size()) {
+                continue;
+            }
+            std::sort(cands.begin(), cands.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+            for (size_t idx : lidxs) {
+                lru_is_lent_[(size_t) il * n_expert_ + lend_entries_[idx].e] = 0;
+            }
+            for (size_t s = 0; s < lidxs.size(); ++s) {
+                lend_entry &   ent   = lend_entries_[lidxs[s]];
+                const uint32_t new_e = cands[s].second;
+                ent.e                = new_e;
+                ent.ram_ptrs.resize(ltabs.size());
+                for (size_t k = 0; k < ltabs.size(); ++k) {
+                    ent.ram_ptrs[k] = tabs_[ltabs[k]].host_addr[new_e];
+                }
+                lru_is_lent_[(size_t) il * n_expert_ + new_e] = 1;
+            }
+        }
+    }
+    for (const lend_entry & ent : lend_entries_) {
+        const auto & ltabs = layer_tabs_[ent.il];
+        for (size_t k = 0; k < ltabs.size(); ++k) {
+            table &   tb = tabs_[ltabs[k]];
+            uint8_t * vp = lend_slab_ + ent.vram_off + tb.off;
+            ops_.copy(l, vp, ent.ram_ptrs[k], (size_t) tb.eb);
+            tb.addr[ent.e] = vp;
+        }
+    }
+    for (size_t ti : lend_dirty_tabs_) {
+        write_table(l, tabs_[ti]);
+    }
+    lent_ = false;
+    // Warm non-lent VRAM slots with the remaining hottest experts seen during prefill so decode starts at high hit rate!
+    if (have_pf) {
+        const q4_launch l_copy{dev_, q4_queue_copy};
+        for (uint32_t il = 0; il < n_planned_; ++il) {
+            const auto & ltabs = layer_tabs_[il];
+            auto &       vlist = lru_vram_[il];
+            if (ltabs.empty() || vlist.empty()) {
+                continue;
+            }
+            table & t0 = tabs_[ltabs[0]];
+            std::vector<std::pair<uint64_t, uint32_t>> hot_ram;
+            std::vector<std::pair<uint64_t, size_t>>   cold_vram;
+            for (uint32_t e = 0; e < n_expert_; ++e) {
+                const size_t x = (size_t) il * n_expert_ + e;
+                if (t0.addr[e] == nullptr && t0.host_addr[e] != nullptr && !lru_is_lent_[x] && pf_counts_[x] > 0) {
+                    hot_ram.emplace_back(pf_counts_[x], e);
+                }
+            }
+            for (size_t idx = 0; idx < vlist.size(); ++idx) {
+                const uint32_t ve = vlist[idx];
+                const size_t   vx = (size_t) il * n_expert_ + ve;
+                if (!lru_is_lent_[vx]) {
+                    cold_vram.emplace_back(pf_counts_[vx], idx);
+                }
+            }
+            if (hot_ram.empty() || cold_vram.empty()) {
+                continue;
+            }
+            std::sort(hot_ram.begin(), hot_ram.end(), [](const auto & a, const auto & b) { return a.first > b.first; });
+            std::sort(cold_vram.begin(), cold_vram.end(), [](const auto & a, const auto & b) { return a.first < b.first; });
+            const size_t n_swap = std::min<size_t>(std::min(hot_ram.size(), cold_vram.size()), 64);
+            size_t       did    = 0;
+            for (size_t s = 0; s < n_swap; ++s) {
+                if (hot_ram[s].first <= cold_vram[s].first) {
+                    break;
+                }
+                const uint32_t miss_e     = hot_ram[s].second;
+                const size_t   victim_idx = cold_vram[s].second;
+                const uint32_t evict_e    = vlist[victim_idx];
+                for (size_t ti : ltabs) {
+                    table &         tb       = tabs_[ti];
+                    uint8_t *       vram_ptr = const_cast<uint8_t *>(tb.addr[evict_e]);
+                    const uint8_t * miss_ram = tb.host_addr[miss_e];
+                    ops_.copy(l_copy, vram_ptr, miss_ram, (size_t) tb.eb);
+                    tb.addr[miss_e]  = vram_ptr;
+                    tb.addr[evict_e] = nullptr;
+                    if (tb.host_addr[evict_e] == nullptr) {
+                        tb.host_addr[evict_e] = tb.t->t->data + (uint64_t) evict_e * tb.eb;
+                    }
+                }
+                vlist[victim_idx]                          = miss_e;
+                lru_ts_[(size_t) il * n_expert_ + miss_e]  = ++lru_clock_;
+                ++did;
+            }
+            if (did > 0) {
+                for (size_t ti : ltabs) {
+                    write_table(l_copy, tabs_[ti]);
+                }
+                if (lru_ev_done_[il] >= 0) {
+                    ops_.event_free(lru_ev_done_[il]);
+                }
+                lru_ev_done_[il] = ops_.event_record(l_copy);
+            }
+        }
+        std::fill(pf_counts_.begin(), pf_counts_.end(), 0);
+    }
+}
+
+void q4_expert_tiers::record_pf_counts(const q4_launch & l, int il, const int32_t * dev_counts) {
+    if (!lru_on_ || pf_cnt_pin_ == nullptr || dev_counts == nullptr || il < 0 || (uint32_t) il >= n_planned_) {
+        return;
+    }
+    int32_t * dst = pf_cnt_pin_ + (size_t) il * n_expert_;
+    // Fold previous chunk's counts (already finished on GPU before this chunk started) before overwriting
+    if (pf_counts_dirty_) {
+        for (uint32_t e = 0; e < n_expert_; ++e) {
+            pf_counts_[(size_t) il * n_expert_ + e] += (uint64_t) std::max<int32_t>(0, dst[e]);
+        }
+    }
+    ops_.copy(l, dst, dev_counts, (size_t) n_expert_ * sizeof(int32_t));
+    pf_counts_dirty_ = true;
+}
+
+void q4_expert_tiers::set_gpu_pf_ram(const q4_launch & l, bool on) {
+    if (!cpu_ram_lane_ || gpu_pf_ram_ == on) {
+        return;
+    }
+    gpu_pf_ram_ = on;
+    for (table & tb : tabs_) {
+        bool dirty = false;
+        for (uint32_t e = 0; e < n_expert_; ++e) {
+            if (on) {
+                if (tb.addr[e] == nullptr && tb.host_addr[e] != nullptr) {
+                    tb.addr[e] = tb.host_addr[e];
+                    dirty      = true;
+                }
+            } else {
+                if (tb.host_addr[e] != nullptr && tb.addr[e] == tb.host_addr[e]) {
+                    tb.addr[e] = nullptr;
+                    dirty      = true;
+                }
+            }
+        }
+        if (dirty) {
+            write_table(l, tb);
+        }
+    }
+}
+
+void q4_expert_tiers::lru_wait(const q4_launch & l, int il) {
+    if (!lru_on_ || il < 0 || (uint32_t) il >= lru_ev_done_.size()) {
+        return;
+    }
+    const int ev = lru_ev_done_[(size_t) il];
+    if (ev >= 0) {
+        ops_.event_wait(l, ev);
+        ops_.event_free(ev);
+        lru_ev_done_[(size_t) il] = -1;
+    }
+}
+
+void q4_expert_tiers::lru_update(const q4_launch & l, int il, const int32_t * sel, int64_t T, int64_t k0,
+                                 int64_t k_il) {
+    if (!lru_on_ || lent_ || gpu_pf_ram_ || T <= 0 || T > 8 || il < 0 || (uint32_t) il >= n_planned_) {
+        return;
+    }
+    const auto & ltabs = layer_tabs_[(size_t) il];
+    auto &       vlist = lru_vram_[(size_t) il];
+    if (ltabs.empty() || vlist.empty()) {
+        return;
+    }
+    table & t0 = tabs_[ltabs[0]];
+    ++lru_clock_;
+    int32_t promotes[2] = {-1, -1};
+    int     n_prom      = 0;
+    for (int64_t t = 0; t < T; ++t) {
+        for (int64_t j = 0; j < k_il; ++j) {
+            const int32_t e = sel[t * k0 + j];
+            if (e < 0 || (uint32_t) e >= n_expert_) {
+                continue;
+            }
+            const size_t x = (size_t) il * n_expert_ + (size_t) e;
+            if (t0.addr[(size_t) e] != nullptr) {
+                lru_ts_[x] = lru_clock_;
+            } else if (t0.host_addr[(size_t) e] != nullptr && !lru_is_lent_[x]) {
+                ++lru_hits_[x];
+                if (lru_hits_[x] >= 2 && n_prom < 1) {
+                    promotes[n_prom++] = e;
+                }
+            }
+        }
+    }
+    if (n_prom == 0) {
+        return;
+    }
+    const q4_launch l_copy{dev_, q4_queue_copy};
+    bool            started = false;
+    for (int pi = 0; pi < n_prom; ++pi) {
+        size_t   victim_idx = vlist.size();
+        uint64_t min_ts     = UINT64_MAX;
+        for (size_t idx = 0; idx < vlist.size(); ++idx) {
+            const uint32_t ve = vlist[idx];
+            const size_t   vx = (size_t) il * n_expert_ + ve;
+            if (lru_is_lent_[vx] || lru_ts_[vx] == lru_clock_) {
+                continue;
+            }
+            if (lru_ts_[vx] < min_ts) {
+                min_ts     = lru_ts_[vx];
+                victim_idx = idx;
+            }
+        }
+        if (victim_idx >= vlist.size()) {
+            break;
+        }
+        if (!started) {
+            const int ev_go = ops_.event_record(l);
+            ops_.event_wait(l_copy, ev_go);
+            ops_.event_free(ev_go);
+            started = true;
+        }
+        const uint32_t evict_e = vlist[victim_idx];
+        const uint32_t miss_e  = (uint32_t) promotes[pi];
+        for (size_t ti : ltabs) {
+            table &         tb       = tabs_[ti];
+            uint8_t *       vram_ptr = const_cast<uint8_t *>(tb.addr[evict_e]);
+            const uint8_t * miss_ram = tb.host_addr[miss_e];
+            ops_.copy(l_copy, vram_ptr, miss_ram, (size_t) tb.eb);
+            tb.addr[miss_e]  = vram_ptr;
+            tb.addr[evict_e] = nullptr;
+            if (tb.host_addr[evict_e] == nullptr) {
+                tb.host_addr[evict_e] = tb.t->t->data + (uint64_t) evict_e * tb.eb;
+            }
+        }
+        vlist[victim_idx]                            = miss_e;
+        lru_ts_[(size_t) il * n_expert_ + miss_e]    = lru_clock_;
+        lru_hits_[(size_t) il * n_expert_ + miss_e]  = 0;
+        lru_hits_[(size_t) il * n_expert_ + evict_e] = 0;
+    }
+    if (started) {
+        for (size_t ti : ltabs) {
+            write_table(l_copy, tabs_[ti]);
+        }
+        if (lru_ev_done_[(size_t) il] >= 0) {
+            ops_.event_free(lru_ev_done_[(size_t) il]);
+        }
+        lru_ev_done_[(size_t) il] = ops_.event_record(l_copy);
+    }
+}
+
+void q4_expert_tiers::prefetch_ram_experts_pf(const q4_launch & l, int il, const q4w_layer & L, uint8_t * stage_vram,
+                                              uint64_t stage_bytes) {
+    if (!has_cpu_ram() || stage_vram == nullptr || stage_bytes == 0 || il < 0 || (uint32_t) il >= n_planned_) {
+        return;
+    }
+    // Discard any unconsumed prefetch events
+    for (int s = 0; s < 2; ++s) {
+        if (pf_pre_ev_[s] >= 0) {
+            ops_.event_free(pf_pre_ev_[s]);
+            pf_pre_ev_[s] = -1;
+        }
+    }
+    pf_pre_il_ = -1;
+    std::vector<size_t> sel_tabs;
+    auto add_tab = [&](const void * dtab) {
+        if (dtab == nullptr) {
+            return;
+        }
+        auto it = by_table_.find(dtab);
+        if (it != by_table_.end()) {
+            sel_tabs.push_back(it->second);
+        }
+    };
+    if (L.gate_up_exps.experts != nullptr) {
+        add_tab(L.gate_up_exps.experts);
+    } else {
+        add_tab(L.gate_exps.experts);
+        add_tab(L.up_exps.experts);
+    }
+    if (sel_tabs.empty()) {
+        return;
+    }
+    const table & t0 = tabs_[sel_tabs[0]];
+    std::vector<uint32_t> ram_e;
+    ram_e.reserve(n_expert_);
+    for (uint32_t e = 0; e < n_expert_; ++e) {
+        if (t0.addr[e] == nullptr && t0.host_addr[e] != nullptr) {
+            ram_e.push_back(e);
+        }
+    }
+    if (ram_e.empty()) {
+        return;
+    }
+    uint64_t eb_pass = 0;
+    for (size_t ti : sel_tabs) {
+        eb_pass += rup(tabs_[ti].eb, k_al);
+    }
+    if (eb_pass == 0 || stage_bytes < eb_pass) {
+        return;
+    }
+    const bool      dbl        = stage_bytes >= 2 * eb_pass && ram_e.size() > 1;
+    const uint64_t  half_bytes = dbl ? ((stage_bytes / 2u) & ~(k_al - 1u)) : stage_bytes;
+    const size_t    B          = std::max<size_t>(1, (size_t) (half_bytes / eb_pass));
+    uint8_t * const bufs[2]    = {stage_vram, dbl ? (stage_vram + half_bytes) : stage_vram};
+    const q4_launch l_copy{dev_, q4_queue_copy};
+
+    // Wait only for the previous layer's MoE compute (not for this layer's Attention/GDN!) so DMA overlaps Attention/GDN.
+    if (pf_last_comp_ev_ >= 0) {
+        ops_.event_wait(l_copy, pf_last_comp_ev_);
+        ops_.event_free(pf_last_comp_ev_);
+        pf_last_comp_ev_ = -1;
+    } else {
+        const int ev = ops_.event_record(l);
+        ops_.event_wait(l_copy, ev);
+        ops_.event_free(ev);
+    }
+    const size_t n_pre = dbl && ram_e.size() > B ? 2u : 1u;
+    for (size_t bi = 0; bi < n_pre; ++bi) {
+        const size_t i0  = bi * B;
+        const size_t i1  = std::min(ram_e.size(), i0 + B);
+        uint64_t     off = 0;
+        for (size_t i = i0; i < i1; ++i) {
+            const uint32_t e = ram_e[i];
+            for (size_t ti : sel_tabs) {
+                table &   tb  = tabs_[ti];
+                uint8_t * dst = bufs[bi] + off;
+                ops_.copy(l_copy, dst, tb.host_addr[e], (size_t) tb.eb);
+                off += rup(tb.eb, k_al);
+            }
+        }
+        pf_pre_ev_[bi] = ops_.event_record(l_copy);
+    }
+    pf_pre_il_ = il;
+}
+
+void q4_expert_tiers::stage_ram_experts_pf(const q4_launch & l, int il, const q4w_layer & L, uint8_t * stage_vram,
+                                           uint64_t stage_bytes, bool down_pass, const std::function<void()> & fn) {
+    if (!has_cpu_ram() || stage_vram == nullptr || stage_bytes == 0 || il < 0 || (uint32_t) il >= n_planned_) {
+        return;
+    }
+    lru_wait(l, il);
+    std::vector<size_t> sel_tabs;
+    auto add_tab = [&](const void * dtab) {
+        if (dtab == nullptr) {
+            return;
+        }
+        auto it = by_table_.find(dtab);
+        if (it != by_table_.end()) {
+            sel_tabs.push_back(it->second);
+        }
+    };
+    if (down_pass) {
+        add_tab(L.down_exps.experts);
+    } else if (L.gate_up_exps.experts != nullptr) {
+        add_tab(L.gate_up_exps.experts);
+    } else {
+        add_tab(L.gate_exps.experts);
+        add_tab(L.up_exps.experts);
+    }
+    if (sel_tabs.empty()) {
+        return;
+    }
+    const table & t0 = tabs_[sel_tabs[0]];
+    std::vector<uint32_t> ram_e;
+    ram_e.reserve(n_expert_);
+    for (uint32_t e = 0; e < n_expert_; ++e) {
+        if (t0.addr[e] == nullptr && t0.host_addr[e] != nullptr) {
+            ram_e.push_back(e);
+        }
+    }
+    if (ram_e.empty()) {
+        return;
+    }
+    uint64_t eb_pass = 0;
+    for (size_t ti : sel_tabs) {
+        eb_pass += rup(tabs_[ti].eb, k_al);
+    }
+    if (eb_pass == 0 || stage_bytes < eb_pass) {
+        return;
+    }
+    // Double-buffer across q4_queue_copy (DMA) and q4_queue_compute (Tensor Cores) when >= 2 experts fit!
+    const bool      dbl       = stage_bytes >= 2 * eb_pass && ram_e.size() > 1;
+    const uint64_t  half_bytes = dbl ? ((stage_bytes / 2u) & ~(k_al - 1u)) : stage_bytes;
+    const size_t    B          = std::max<size_t>(1, (size_t) (half_bytes / eb_pass));
+    uint8_t * const bufs[2]    = {stage_vram, dbl ? (stage_vram + half_bytes) : stage_vram};
+    const q4_launch l_copy{dev_, q4_queue_copy};
+
+    std::vector<std::vector<const uint8_t *>> saved(sel_tabs.size());
+    for (size_t k = 0; k < sel_tabs.size(); ++k) {
+        saved[k] = tabs_[sel_tabs[k]].addr;
+    }
+    std::vector<std::pair<size_t, size_t>> batches;
+    for (size_t i0 = 0; i0 < ram_e.size(); i0 += B) {
+        batches.emplace_back(i0, std::min(ram_e.size(), i0 + B));
+    }
+    auto enqueue_dma = [&](size_t bi, int slot) {
+        uint64_t off = 0;
+        for (size_t i = batches[bi].first; i < batches[bi].second; ++i) {
+            const uint32_t e = ram_e[i];
+            for (size_t ti : sel_tabs) {
+                table &   tb  = tabs_[ti];
+                uint8_t * dst = bufs[slot] + off;
+                ops_.copy(l_copy, dst, tb.host_addr[e], (size_t) tb.eb);
+                off += rup(tb.eb, k_al);
+            }
+        }
+    };
+    auto set_batch_addrs = [&](size_t bi, int slot) {
+        for (size_t ti : sel_tabs) {
+            std::fill(tabs_[ti].addr.begin(), tabs_[ti].addr.end(), nullptr);
+        }
+        uint64_t off = 0;
+        for (size_t i = batches[bi].first; i < batches[bi].second; ++i) {
+            const uint32_t e = ram_e[i];
+            for (size_t ti : sel_tabs) {
+                table & tb = tabs_[ti];
+                tb.addr[e] = bufs[slot] + off;
+                off += rup(tb.eb, k_al);
+            }
+        }
+        for (size_t ti : sel_tabs) {
+            write_table(l, tabs_[ti]);
+        }
+    };
+
+    int ev_dma[2]  = {-1, -1};
+    int ev_comp[2] = {-1, -1};
+    bool pre_hit[2] = {false, false};
+    if (!down_pass && pf_pre_il_ == il) {
+        for (int s = 0; s < 2; ++s) {
+            if (pf_pre_ev_[s] >= 0) {
+                ev_dma[s]     = pf_pre_ev_[s];
+                pf_pre_ev_[s] = -1;
+                pre_hit[s]    = true;
+            }
+        }
+        pf_pre_il_ = -1;
+    }
+    if (!pre_hit[0]) {
+        // Ensure q4_queue_copy waits for any prior compute work using stage_vram before batch 0 DMA
+        const int ev_start = ops_.event_record(l);
+        ops_.event_wait(l_copy, ev_start);
+        ops_.event_free(ev_start);
+        enqueue_dma(0, 0);
+        ev_dma[0] = ops_.event_record(l_copy);
+    }
+
+    for (size_t bi = 0; bi < batches.size(); ++bi) {
+        const int cur  = dbl ? (int) (bi & 1u) : 0;
+        const int next = dbl ? (1 - cur) : 0;
+        // Start DMA of batch bi+1 on q4_queue_copy BEFORE compute of batch bi starts on q4_queue_compute!
+        // (Skip if batch 1 was already prefetched during Attention/GDN.)
+        if (dbl && bi + 1 < batches.size() && !(bi == 0 && pre_hit[1])) {
+            if (ev_comp[next] >= 0) {
+                ops_.event_wait(l_copy, ev_comp[next]);
+                ops_.event_free(ev_comp[next]);
+                ev_comp[next] = -1;
+            }
+            enqueue_dma(bi + 1, next);
+            ev_dma[next] = ops_.event_record(l_copy);
+        }
+        // Compute waits for batch bi's DMA to finish, then runs Tensor Cores while batch bi+1 DMAs!
+        ops_.event_wait(l, ev_dma[cur]);
+        ops_.event_free(ev_dma[cur]);
+        ev_dma[cur] = -1;
+        set_batch_addrs(bi, cur);
+        fn();
+        if (dbl && bi + 2 < batches.size()) {
+            ev_comp[cur] = ops_.event_record(l);
+        } else if (!dbl && bi + 1 < batches.size()) {
+            const int ev_c = ops_.event_record(l);
+            ops_.event_wait(l_copy, ev_c);
+            ops_.event_free(ev_c);
+            enqueue_dma(bi + 1, 0);
+            ev_dma[0] = ops_.event_record(l_copy);
+        }
+    }
+    for (int s = 0; s < 2; ++s) {
+        if (ev_dma[s] >= 0) ops_.event_free(ev_dma[s]);
+        if (ev_comp[s] >= 0) ops_.event_free(ev_comp[s]);
+    }
+    if (down_pass) {
+        if (pf_last_comp_ev_ >= 0) {
+            ops_.event_free(pf_last_comp_ev_);
+        }
+        pf_last_comp_ev_ = ops_.event_record(l);
+    }
+    for (size_t k = 0; k < sel_tabs.size(); ++k) {
+        tabs_[sel_tabs[k]].addr = std::move(saved[k]);
+        write_table(l, tabs_[sel_tabs[k]]);
+    }
+}
+
+bool q4_expert_tiers::compute_cpu_ram(int il, const q4w_layer & L, const int32_t * sel, int64_t T, int64_t k0,
+                                      int64_t k_il, const float * cur_h, int64_t E, int64_t nff, float * lane_h,
+                                      q4::thread_pool * pool) const {
+    if (!has_cpu_ram() || L.down_exps.experts == nullptr || T <= 0 || k_il <= 0) {
+        return false;
+    }
+    const auto it_dn = by_table_.find(L.down_exps.experts);
+    if (it_dn == by_table_.end()) {
+        return false;
+    }
+    const table & dn_tab = tabs_[it_dn->second];
+    const bool    merged = L.gate_up_exps.experts != nullptr;
+    const table * gu_tab = nullptr;
+    const table * gt_tab = nullptr;
+    const table * up_tab = nullptr;
+    if (merged) {
+        const auto it = by_table_.find(L.gate_up_exps.experts);
+        if (it == by_table_.end()) {
+            return false;
+        }
+        gu_tab = &tabs_[it->second];
+    } else {
+        const auto itg = by_table_.find(L.gate_exps.experts);
+        const auto itu = by_table_.find(L.up_exps.experts);
+        if (itg == by_table_.end() || itu == by_table_.end()) {
+            return false;
+        }
+        gt_tab = &tabs_[itg->second];
+        up_tab = &tabs_[itu->second];
+    }
+
+    // Group active CPU-lane slots by expert id
+    struct grp {
+        int32_t              e = 0;
+        std::vector<int32_t> slots;  // slot = t * k0 + j
+        std::vector<int32_t> toks;   // t
+        int64_t              s0 = 0; // first packed slot in act_buf
+    };
+    std::vector<int32_t> exp_to_grp(n_expert_, -1);
+    std::vector<grp>     grps;
+    int64_t              total_slots = 0;
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    // Ultra-fast zero-allocation path for T == 1 BF16 decode (no act_rows, no std::vector heap allocs per layer!)
+    if (T == 1 && k_il <= 16 && bf16_avx2_fma_ok() && L.down_exps.type == q4::T_BF16 &&
+        (merged ? L.gate_up_exps.type == q4::T_BF16
+                : (L.gate_exps.type == q4::T_BF16 && L.up_exps.type == q4::T_BF16))) {
+        int32_t ram_e[16], ram_slot[16];
+        int     n_ram = 0;
+        for (int64_t j = 0; j < k_il; ++j) {
+            const int32_t e = sel[j];
+            if (e < 0 || (uint32_t) e >= n_expert_) {
+                continue;
+            }
+            if (dn_tab.addr[(size_t) e] != nullptr || dn_tab.host_addr[(size_t) e] == nullptr) {
+                continue;
+            }
+            ram_e[n_ram]    = e;
+            ram_slot[n_ram] = (int32_t) j;
+            ++n_ram;
+        }
+        if (n_ram == 0) {
+            return false;
+        }
+        const size_t act_need = (size_t) (n_ram * nff);
+        if (cpu_act_buf_.size() < act_need) {
+            cpu_act_buf_.resize(act_need);
+        }
+        float * const  act_data = cpu_act_buf_.data();
+        const uint64_t gt_rb    = merged ? L.gate_up_exps.row_bytes : L.gate_exps.row_bytes;
+        const uint64_t up_rb    = merged ? L.gate_up_exps.row_bytes : L.up_exps.row_bytes;
+        const uint64_t dn_rb    = L.down_exps.row_bytes;
+        auto run_for1 = [&](int64_t n_tasks, const std::function<void(int64_t, int64_t)> & fn) {
+            if (pool != nullptr && pool->size() > 1 && n_tasks > 1) {
+                pool->parallel_for(n_tasks, fn, 1);
+            } else {
+                fn(0, n_tasks);
+            }
+        };
+        constexpr int64_t k_ff_tile  = 8;
+        const int64_t     n_ff_tiles = (nff + k_ff_tile - 1) / k_ff_tile;
+        run_for1((int64_t) n_ram * n_ff_tiles, [&](int64_t b0, int64_t b1) {
+            for (int64_t idx = b0; idx < b1; ++idx) {
+                const int       gi     = (int) (idx / n_ff_tiles);
+                const int32_t   e      = ram_e[gi];
+                const int64_t   r0     = (idx % n_ff_tiles) * k_ff_tile;
+                const int64_t   nr     = std::min(k_ff_tile, nff - r0);
+                const uint8_t * g_base = merged ? gu_tab->host_addr[(size_t) e] : gt_tab->host_addr[(size_t) e];
+                const uint8_t * u_base = merged ? (gu_tab->host_addr[(size_t) e] + (uint64_t) nff * gt_rb)
+                                                : up_tab->host_addr[(size_t) e];
+                bf16_gate_up_silu_4x1_avx2(g_base + (uint64_t) r0 * gt_rb, (size_t) gt_rb,
+                                           u_base + (uint64_t) r0 * up_rb, (size_t) up_rb, nr, cur_h, E,
+                                           act_data + (int64_t) gi * nff + r0);
+            }
+        });
+        constexpr int64_t k_e_tile  = 16;
+        const int64_t     n_e_tiles = (E + k_e_tile - 1) / k_e_tile;
+        run_for1((int64_t) n_ram * n_e_tiles, [&](int64_t b0, int64_t b1) {
+            for (int64_t idx = b0; idx < b1; ++idx) {
+                const int       gi     = (int) (idx / n_e_tiles);
+                const int32_t   e      = ram_e[gi];
+                const int64_t   r0     = (idx % n_e_tiles) * k_e_tile;
+                const int64_t   nr     = std::min(k_e_tile, E - r0);
+                const uint8_t * d_base = dn_tab.host_addr[(size_t) e];
+                bf16_gemv_8x1_avx2(d_base + (uint64_t) r0 * dn_rb, (size_t) dn_rb, nr,
+                                   act_data + (int64_t) gi * nff, nff, lane_h + (int64_t) ram_slot[gi] * E + r0);
+            }
+        });
+        return true;
+    }
+#endif
+
+    for (int64_t t = 0; t < T; ++t) {
+        for (int64_t j = 0; j < k_il; ++j) {
+            const int32_t e = sel[t * k0 + j];
+            if (e < 0 || (uint32_t) e >= n_expert_) {
+                continue;
+            }
+            if (dn_tab.addr[(size_t) e] != nullptr || dn_tab.host_addr[(size_t) e] == nullptr) {
+                continue;  // resident in VRAM or not in RAM tier
+            }
+            int32_t gi = exp_to_grp[(size_t) e];
+            if (gi < 0) {
+                gi                     = (int32_t) grps.size();
+                exp_to_grp[(size_t) e] = gi;
+                grps.push_back(grp{e, {}, {}, 0});
+            }
+            grps[(size_t) gi].slots.push_back((int32_t) (t * k0 + j));
+            grps[(size_t) gi].toks.push_back((int32_t) t);
+            ++total_slots;
+        }
+    }
+    if (total_slots == 0) {
+        return false;
+    }
+    int64_t packed = 0;
+    for (grp & g : grps) {
+        g.s0 = packed;
+        packed += (int64_t) g.slots.size();
+    }
+
+    const q4::cpu::lane & ln     = q4::cpu::default_lane();
+    const uint32_t        gt_ty  = merged ? L.gate_up_exps.type : L.gate_exps.type;
+    const uint32_t        up_ty  = merged ? L.gate_up_exps.type : L.up_exps.type;
+    const uint32_t        dn_ty  = L.down_exps.type;
+    const uint64_t        gt_rb  = merged ? L.gate_up_exps.row_bytes : L.gate_exps.row_bytes;
+    const uint64_t        up_rb  = merged ? L.gate_up_exps.row_bytes : L.up_exps.row_bytes;
+    const uint64_t        dn_rb  = L.down_exps.row_bytes;
+
+    const q4::cpu::act_format fmt_gt = q4::cpu::act_format_of(gt_ty);
+    const q4::cpu::act_format fmt_up = q4::cpu::act_format_of(up_ty);
+    const q4::cpu::act_format fmt_dn = q4::cpu::act_format_of(dn_ty);
+
+    q4::cpu::act_rows x_gt, x_up;
+    x_gt.set(ln, fmt_gt, cur_h, E, T, E, pool);
+    const q4::cpu::act_rows * x_up_p = &x_gt;
+    if (fmt_up != fmt_gt) {
+        x_up.set(ln, fmt_up, cur_h, E, T, E, pool);
+        x_up_p = &x_up;
+    }
+
+    auto run_for = [&](int64_t n_tasks, const std::function<void(int64_t, int64_t)> & fn) {
+        if (pool != nullptr && pool->size() > 1 && n_tasks > 1) {
+            pool->parallel_for(n_tasks, fn, 1);
+        } else {
+            fn(0, n_tasks);
+        }
+    };
+
+    const q4::cpu::gemm_fn gemm_gt = gt_ty < q4::cpu::wt::COUNT ? ln.k.type[gt_ty].gemm : nullptr;
+    const q4::cpu::gemm_fn gemm_up = up_ty < q4::cpu::wt::COUNT ? ln.k.type[up_ty].gemm : nullptr;
+    const q4::cpu::gemm_fn gemm_dn = dn_ty < q4::cpu::wt::COUNT ? ln.k.type[dn_ty].gemm : nullptr;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    const bool bf16_fast = bf16_avx2_fma_ok();
+#else
+    const bool bf16_fast = false;
+#endif
+
+    // Pass 1: Gate + Up + SwiGLU -> act_buf[total_slots * nff] (reusable buffer, zero per-layer alloc)
+    const size_t act_need = (size_t) (total_slots * nff);
+    if (cpu_act_buf_.size() < act_need) {
+        cpu_act_buf_.resize(act_need);
+    }
+    float * const act_data = cpu_act_buf_.data();
+    constexpr int64_t  k_ff_tile  = 16;
+    const int64_t      n_ff_tiles = (nff + k_ff_tile - 1) / k_ff_tile;
+    const int64_t      n_p1       = (int64_t) grps.size() * n_ff_tiles;
+    run_for(n_p1, [&](int64_t b0, int64_t b1) {
+        std::vector<q4::cpu::act_row> sub_gt, sub_up;
+        std::vector<float>            yg, yu;
+        for (int64_t idx = b0; idx < b1; ++idx) {
+            const grp &     g      = grps[(size_t) (idx / n_ff_tiles)];
+            const int64_t   r0     = (idx % n_ff_tiles) * k_ff_tile;
+            const int64_t   nr     = std::min(k_ff_tile, nff - r0);
+            const int64_t   m      = (int64_t) g.slots.size();
+            const uint8_t * g_base = merged ? gu_tab->host_addr[(size_t) g.e] : gt_tab->host_addr[(size_t) g.e];
+            const uint8_t * u_base = merged ? (gu_tab->host_addr[(size_t) g.e] + (uint64_t) nff * gt_rb)
+                                            : up_tab->host_addr[(size_t) g.e];
+            if (m == 1) {
+                const q4::cpu::act_row & ag  = x_gt.row(g.toks[0]);
+                const q4::cpu::act_row & au  = x_up_p->row(g.toks[0]);
+                float *                  dst = act_data + g.s0 * nff + r0;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                if (bf16_fast && gt_ty == q4::T_BF16 && up_ty == q4::T_BF16) {
+                    float gtmp[k_ff_tile], utmp[k_ff_tile];
+                    bf16_gemv_4x1_avx2(g_base + (uint64_t) r0 * gt_rb, (size_t) gt_rb, nr, ag.x, E, gtmp);
+                    bf16_gemv_4x1_avx2(u_base + (uint64_t) r0 * up_rb, (size_t) up_rb, nr, au.x, E, utmp);
+                    for (int64_t r = 0; r < nr; ++r) {
+                        const float gv = gtmp[r];
+                        dst[r]         = (gv / (1.0f + std::exp(-gv))) * utmp[r];
+                    }
+                    continue;
+                }
+#endif
+                for (int64_t r = 0; r < nr; ++r) {
+                    const float gv = q4::cpu::vec_dot(ln, gt_ty, g_base + (uint64_t) (r0 + r) * gt_rb, ag, E);
+                    const float uv = q4::cpu::vec_dot(ln, up_ty, u_base + (uint64_t) (r0 + r) * up_rb, au, E);
+                    dst[r]         = (gv / (1.0f + std::exp(-gv))) * uv;
+                }
+            } else {
+                sub_gt.resize((size_t) m);
+                sub_up.resize((size_t) m);
+                for (int64_t k = 0; k < m; ++k) {
+                    sub_gt[(size_t) k] = x_gt.row(g.toks[(size_t) k]);
+                    sub_up[(size_t) k] = x_up_p->row(g.toks[(size_t) k]);
+                }
+                yg.resize((size_t) (m * nr));
+                yu.resize((size_t) (m * nr));
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                if (bf16_fast && gt_ty == q4::T_BF16) {
+                    bf16_gemm_avx2(g_base + (uint64_t) r0 * gt_rb, (size_t) gt_rb, nr, sub_gt.data(), m, E, yg.data(), nr);
+                } else
+#endif
+                if (gemm_gt != nullptr) {
+                    gemm_gt(g_base + (uint64_t) r0 * gt_rb, (size_t) gt_rb, nr, sub_gt.data(), m, E, yg.data(), nr);
+                } else {
+                    for (int64_t r = 0; r < nr; ++r) {
+                        for (int64_t k = 0; k < m; ++k) {
+                            yg[(size_t) (k * nr + r)] =
+                                q4::cpu::vec_dot(ln, gt_ty, g_base + (uint64_t) (r0 + r) * gt_rb, sub_gt[(size_t) k], E);
+                        }
+                    }
+                }
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                if (bf16_fast && up_ty == q4::T_BF16) {
+                    bf16_gemm_avx2(u_base + (uint64_t) r0 * up_rb, (size_t) up_rb, nr, sub_up.data(), m, E, yu.data(), nr);
+                } else
+#endif
+                if (gemm_up != nullptr) {
+                    gemm_up(u_base + (uint64_t) r0 * up_rb, (size_t) up_rb, nr, sub_up.data(), m, E, yu.data(), nr);
+                } else {
+                    for (int64_t r = 0; r < nr; ++r) {
+                        for (int64_t k = 0; k < m; ++k) {
+                            yu[(size_t) (k * nr + r)] =
+                                q4::cpu::vec_dot(ln, up_ty, u_base + (uint64_t) (r0 + r) * up_rb, sub_up[(size_t) k], E);
+                        }
+                    }
+                }
+                for (int64_t k = 0; k < m; ++k) {
+                    float * dst = act_data + (g.s0 + k) * nff + r0;
+                    for (int64_t r = 0; r < nr; ++r) {
+                        const float gv = yg[(size_t) (k * nr + r)];
+                        dst[r]         = (gv / (1.0f + std::exp(-gv))) * yu[(size_t) (k * nr + r)];
+                    }
+                }
+            }
+        }
+    });
+
+    // Pass 2: Down -> lane_h[slot * E + r]
+    q4::cpu::act_rows a_dn;
+    a_dn.set(ln, fmt_dn, act_data, nff, total_slots, nff, pool);
+    constexpr int64_t k_e_tile  = 32;
+    const int64_t     n_e_tiles = (E + k_e_tile - 1) / k_e_tile;
+    const int64_t     n_p2      = (int64_t) grps.size() * n_e_tiles;
+    run_for(n_p2, [&](int64_t b0, int64_t b1) {
+        std::vector<float> yd;
+        for (int64_t idx = b0; idx < b1; ++idx) {
+            const grp &     g      = grps[(size_t) (idx / n_e_tiles)];
+            const int64_t   r0     = (idx % n_e_tiles) * k_e_tile;
+            const int64_t   nr     = std::min(k_e_tile, E - r0);
+            const int64_t   m      = (int64_t) g.slots.size();
+            const uint8_t * d_base = dn_tab.host_addr[(size_t) g.e];
+            if (m == 1) {
+                const q4::cpu::act_row & ad  = a_dn.row(g.s0);
+                float *                  dst = lane_h + (int64_t) g.slots[0] * E + r0;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                if (bf16_fast && dn_ty == q4::T_BF16) {
+                    bf16_gemv_4x1_avx2(d_base + (uint64_t) r0 * dn_rb, (size_t) dn_rb, nr, ad.x, nff, dst);
+                    continue;
+                }
+#endif
+                for (int64_t r = 0; r < nr; ++r) {
+                    dst[r] = q4::cpu::vec_dot(ln, dn_ty, d_base + (uint64_t) (r0 + r) * dn_rb, ad, nff);
+                }
+            } else {
+                yd.resize((size_t) (m * nr));
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                if (bf16_fast && dn_ty == q4::T_BF16) {
+                    bf16_gemm_avx2(d_base + (uint64_t) r0 * dn_rb, (size_t) dn_rb, nr, a_dn.rows() + g.s0, m, nff,
+                                   yd.data(), nr);
+                } else
+#endif
+                if (gemm_dn != nullptr) {
+                    gemm_dn(d_base + (uint64_t) r0 * dn_rb, (size_t) dn_rb, nr, a_dn.rows() + g.s0, m, nff, yd.data(),
+                            nr);
+                } else {
+                    for (int64_t r = 0; r < nr; ++r) {
+                        for (int64_t k = 0; k < m; ++k) {
+                            yd[(size_t) (k * nr + r)] =
+                                q4::cpu::vec_dot(ln, dn_ty, d_base + (uint64_t) (r0 + r) * dn_rb, a_dn.row(g.s0 + k), nff);
+                        }
+                    }
+                }
+                for (int64_t k = 0; k < m; ++k) {
+                    std::memcpy(lane_h + (int64_t) g.slots[(size_t) k] * E + r0, yd.data() + k * nr,
+                                (size_t) nr * sizeof(float));
+                }
+            }
+        }
+    });
+    (void) il;
+    return true;
 }
