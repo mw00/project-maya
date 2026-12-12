@@ -7343,7 +7343,13 @@ bool Glm5Model::fast_boundary(std::string& err) {
                 const int want = std::max(1, nfree);
                 std::array<Cand, 8> top{};
                 int ntop = 0;
+#if defined(MAYA_USE_HIP)
+                // Integrated helper refills lent slots synchronously in prefill_return (static profile order);
+                // disabling async mid-decode refill keeps T=1 / T=3 and PEER_ROUTE partitions bit-exact.
+                const bool hlp_refill = false;
+#else
                 const bool hlp_refill = F->helper.integrated() && nfree > 0;
+#endif
                 for (int e = 0; e < NE; ++e) {
                     const size_t key = (size_t) il * NE + e;
                     if (F->slot_of[key] >= 0) continue;

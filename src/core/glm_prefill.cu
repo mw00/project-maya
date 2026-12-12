@@ -2195,7 +2195,12 @@ bool Glm5Model::lend_tail(size_t limit, uint64_t& moved, uint64_t& dropped, std:
             // colder than it (a device copy) - the prompt costs the decode its coldest experts, not whichever sat in
             // the borrowed tail (a chat turn used to drop up to ~145 warm experts to disk)
             std::vector<std::pair<uint64_t, int>> cold;   // (count << 32 | recency rank, slot)
-            if (!lend_drop)
+#if defined(MAYA_USE_HIP)
+            const bool skip_reloc = lend_drop || F->helper.integrated();
+#else
+            const bool skip_reloc = lend_drop;
+#endif
+            if (!skip_reloc)
                 for (int s = 0; s < P.n_main; ++s)
                     if (P.st[(size_t) s] == FastState::kResident && P.key[(size_t) s] >= 0)
                         cold.push_back({(uint64_t) F->cnt[(size_t) il * NE + P.key[(size_t) s]], s});
@@ -2313,6 +2318,98 @@ bool Glm5Model::prefill_return(std::string& err) {
                     return false;
             }
         }
+#if defined(MAYA_USE_HIP)
+        // Deterministically restore lent VRAM slots in static profile order before decode resumes so the
+        // lead/helper expert partition never drifts across prompts, drafting modes, or async DMA timing.
+        {
+            int nu = 0;
+            bool ok = true;
+            const auto flush = [&] {
+                if (!ok || nu == 0) return;
+                if (!glmfast::cuda_ok(cudaMemcpyAsync(F->upd_key_d, F->upd_key_h, (size_t) nu * sizeof(int),
+                                                      cudaMemcpyHostToDevice, F->copy), "glm return table keys", err) ||
+                    !glmfast::cuda_ok(cudaMemcpyAsync(F->upd_val_d, F->upd_val_h, (size_t) nu * sizeof(unsigned long long),
+                                                      cudaMemcpyHostToDevice, F->copy), "glm return table vals", err)) {
+                    ok = false;
+                    return;
+                }
+                gf::tab_update(F->tab, F->upd_key_d, F->upd_val_d, nu, F->copy);
+                if (!glmfast::cuda_ok(cudaStreamSynchronize(F->copy), "glm return table sync", err)) ok = false;
+                nu = 0;
+            };
+            const auto upd = [&](size_t k, unsigned long long v) {
+                if (!ok) return;
+                if (nu == FastState::kMaxUpd) flush();
+                if (!ok) return;
+                F->upd_key_h[nu] = (int) k;
+                F->upd_val_h[nu] = v;
+                ++nu;
+            };
+            bool copied = false;
+            for (int il = l0_; il < lt_ && ok; ++il) {
+                const auto& ly = F->L[(size_t) il];
+                if (!ly.moe || ly.exl3) continue;
+                const int rc = F->layer_rc[(size_t) il];
+                if (rc < 0) continue;
+                auto& P = F->lp[(size_t) il];
+                auto& R = F->rc[(size_t) rc];
+                std::vector<int> free_slots;
+                for (int s = 0; s < P.n; ++s) {
+                    if (P.st[(size_t) s] != FastState::kFree) continue;
+                    bool took_spare = false;
+                    for (int j = 0; j < gf::kSpares; ++j) {
+                        if (P.spare[j] < 0) {
+                            P.spare[j] = s;
+                            P.st[(size_t) s] = FastState::kSpare;
+                            P.key[(size_t) s] = -1;
+                            upd(F->spare_key(il, j), (unsigned long long) P.slot_ptr(s));
+                            took_spare = true;
+                            break;
+                        }
+                    }
+                    if (!took_spare) free_slots.push_back(s);
+                }
+                if (free_slots.empty()) continue;
+                std::vector<int> cands;
+                cands.reserve((size_t) NE);
+                for (int e = 0; e < NE; ++e) {
+                    const int key = il * NE + e;
+                    if (F->slot_of[(size_t) key] >= 0) continue;
+                    const int rs = F->ram_of[(size_t) key];
+                    if (rs < 0 || (R.st[(size_t) rs] != FastState::kRHelper && R.st[(size_t) rs] != FastState::kRHold))
+                        continue;
+                    cands.push_back(e);
+                }
+                std::stable_sort(cands.begin(), cands.end(), [&](int a, int b) {
+                    const uint32_t ua = F->usage.empty() ? 0u : F->usage[(size_t) (il * NE + a)];
+                    const uint32_t ub = F->usage.empty() ? 0u : F->usage[(size_t) (il * NE + b)];
+                    return ua != ub ? ua > ub : a < b;
+                });
+                const size_t nref = std::min(free_slots.size(), cands.size());
+                for (size_t i = 0; i < nref && ok; ++i) {
+                    const int s = free_slots[i];
+                    const int e = cands[i];
+                    const int key = il * NE + e;
+                    const int rs = F->ram_of[(size_t) key];
+                    if (!glmfast::cuda_ok(cudaMemcpyAsync(P.slot_ptr(s), R.slot((size_t) rs), ly.blob,
+                                                          cudaMemcpyHostToDevice, F->copy), "glm return refill", err)) {
+                        ok = false;
+                        break;
+                    }
+                    P.st[(size_t) s] = FastState::kResident;
+                    P.key[(size_t) s] = e;
+                    P.tick[(size_t) s] = F->clock;
+                    F->slot_of[(size_t) key] = s;
+                    upd(F->tab_key((size_t) key), (unsigned long long) P.slot_ptr(s));
+                    copied = true;
+                }
+            }
+            flush();
+            if (!ok) return false;
+            if (copied && !glmfast::cuda_ok(cudaStreamSynchronize(F->copy), "glm return refill sync", err))
+                return false;
+        }
+#endif
     }
     F->check_resident(l0_, lt_, g_.n_expert);
     S->lent = false;
