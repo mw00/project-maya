@@ -597,7 +597,7 @@ bool GlmExpertHelper::win_post(int gu_type, int d_type, size_t down_off, float l
         mm.mt_cpu_s = 0;
         static const int once_env = [] {
             const char* v = std::getenv("MAYA_GLM_WIN_ONCE");
-            return v == nullptr ? 1 : v[0] == 'a' ? -1 : std::atoi(v) != 0 ? 1 : 0;
+            return v == nullptr ? 0 : v[0] == 'a' ? -1 : std::atoi(v) != 0 ? 1 : 0;
         }();
         const bool once_can = !twice && distinct < experts && T < (int) (sizeof(win_once_) / sizeof(win_once_[0])) &&
                               gf::win_dedup_shape(gu_type, d_type, T, k);
@@ -1066,7 +1066,183 @@ bool GlmExpertHelper::finish(std::string& err, bool split) {
     return true;
 }
 
+void GlmExpertHelper::peer_abort() {
+    if (peer_mb_host_ != nullptr) {
+        __atomic_store_n((uint32_t*) &peer_mb_host_->abort_flag, 1u, __ATOMIC_RELEASE);
+    }
+}
+
+void GlmExpertHelper::peer_close() {
+    if (peer_mb_host_ == nullptr && peer_stream_ == nullptr) return;
+    peer_abort();
+    if (device_ >= 0) {
+        DeviceScope scope(device_);
+        if (scope.ok) {
+            if (peer_stream_ != nullptr) (void) cudaStreamSynchronize(peer_stream_);
+            for (int t = 0; t <= maya::kernels::glm_hip_mb::kMaxTok; ++t) peer_graph_[t] = CapturedGraph{};
+            if (peer_base_seq_d_ != nullptr) cudaFree(peer_base_seq_d_);
+            if (peer_plan_ptr_d_ != nullptr) cudaFree(peer_plan_ptr_d_);
+            if (peer_plan_w_d_ != nullptr) cudaFree(peer_plan_w_d_);
+            if (peer_xq_d_ != nullptr) cudaFree(peer_xq_d_);
+            if (peer_hq_d_ != nullptr) cudaFree(peer_hq_d_);
+            if (peer_skip_d_ != nullptr) cudaFree(peer_skip_d_);
+            if (peer_stream_ != nullptr) cudaStreamDestroy(peer_stream_);
+        }
+    }
+    if (peer_mb_host_ != nullptr) cudaFreeHost(peer_mb_host_);
+    peer_mb_host_ = peer_mb_lead_ = peer_mb_hlp_ = nullptr;
+    peer_stream_ = nullptr;
+    peer_base_seq_d_ = nullptr;
+    peer_plan_ptr_d_ = nullptr;
+    peer_plan_w_d_ = nullptr;
+    peer_xq_d_ = nullptr;
+    peer_hq_d_ = nullptr;
+    peer_skip_d_ = nullptr;
+    peer_layers_.clear();
+    peer_graph_failed_ = false;
+}
+
+bool GlmExpertHelper::peer_open(int lead_dev, const std::vector<maya::kernels::glm_hip_mb::PeerLayerDesc>& layers,
+                                std::string& err) {
+#if defined(MAYA_USE_HIP)
+    namespace mb = maya::kernels::glm_hip_mb;
+    peer_close();
+    if (!mb::enabled() || link_ || !integrated_ || device_ < 0 || lead_dev < 0 || lead_dev == device_ ||
+        layers.empty() || n_embd_ <= 0 || n_embd_ > maya::kernels::glmf::kMaxEmbd) {
+        return false;
+    }
+    static_assert(sizeof(maya::kernels::glmf::CpuAnswer) % sizeof(float) == 0, "CpuAnswer stride");
+    void* host_p = nullptr;
+    if (hipHostMalloc(&host_p, sizeof(mb::PeerMailbox),
+                      hipHostMallocPortable | hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess) {
+        (void) hipGetLastError();
+        return false;
+    }
+    std::memset(host_p, 0, sizeof(mb::PeerMailbox));
+    peer_mb_host_ = (mb::PeerMailbox*) host_p;
+
+    {
+        DeviceScope ls(lead_dev);
+        void* lp = nullptr;
+        if (!ls.ok || cudaHostGetDevicePointer(&lp, host_p, 0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            peer_close();
+            return false;
+        }
+        peer_mb_lead_ = (mb::PeerMailbox*) lp;
+    }
+
+    DeviceScope hs(device_);
+    void* hp = nullptr;
+    const size_t xq_bytes = (size_t) (n_embd_ / 32) * 36;
+    const size_t hq_bytes = (size_t) 8 * (size_t) (n_ff_ / 32) * 36;
+    if (!hs.ok || cudaHostGetDevicePointer(&hp, host_p, 0) != cudaSuccess ||
+        cudaStreamCreateWithFlags(&peer_stream_, cudaStreamNonBlocking) != cudaSuccess ||
+        cudaMalloc((void**) &peer_base_seq_d_, sizeof(uint32_t)) != cudaSuccess ||
+        cudaMalloc((void**) &peer_plan_ptr_d_, (size_t) mb::kMaxTok * 8 * sizeof(uint64_t)) != cudaSuccess ||
+        cudaMalloc((void**) &peer_plan_w_d_, (size_t) mb::kMaxTok * 8 * sizeof(float)) != cudaSuccess ||
+        cudaMalloc((void**) &peer_xq_d_, (size_t) mb::kMaxTok * xq_bytes) != cudaSuccess ||
+        cudaMalloc((void**) &peer_hq_d_, (size_t) mb::kMaxTok * hq_bytes) != cudaSuccess ||
+        cudaMalloc((void**) &peer_skip_d_, sizeof(int)) != cudaSuccess) {
+        (void) cudaGetLastError();
+        peer_close();
+        return false;
+    }
+    peer_mb_hlp_ = (mb::PeerMailbox*) hp;
+    peer_layers_ = layers;
+    std::fprintf(stderr, "glm helper: direct GPU-to-GPU coherent peer mailbox active on CUDA%d (%zu MoE layers, "
+                         "%.0f KB, MAYA_GLM_PEER_MB=0: off)\n",
+                 device_, peer_layers_.size(), (double) sizeof(mb::PeerMailbox) / 1024.0);
+    return true;
+#else
+    (void) lead_dev;
+    (void) layers;
+    (void) err;
+    return false;
+#endif
+}
+
+bool GlmExpertHelper::peer_launch(int T, uint32_t base_seq, std::string& err) {
+#if defined(MAYA_USE_HIP)
+    namespace mb = maya::kernels::glm_hip_mb;
+    namespace gf = maya::kernels::glmf;
+    if (!peer_ready() || T < 1 || T > mb::kMaxTok) {
+        err = "glm helper peer_launch: invalid state or T";
+        return false;
+    }
+    if (integrated_) g_warm.touch(device_);
+    DeviceScope hs(device_);
+    if (!hs.ok) {
+        err = hs.error(device_);
+        return false;
+    }
+    const int xq_bytes = (n_embd_ / 32) * 36;
+    const size_t hq_bytes = (size_t) 8 * (size_t) (n_ff_ / 32) * 36;
+    const auto enqueue_body = [&]() -> bool {
+        gf::set_skip(peer_skip_d_);
+        gf::MoeDev mm = plan_;
+        mm.plan_ptr = (unsigned long long*) peer_plan_ptr_d_;
+        mm.plan_w = peer_plan_w_d_;
+        mm.mt_T = T;
+        mm.mt_xq_s = (unsigned int) (xq_bytes / 36);
+        mm.mt_hq_s = (unsigned int) (hq_bytes / 36);
+        mm.mt_sh_hq_s = 0;
+        mm.mt_out_s = (unsigned int) (sizeof(gf::CpuAnswer) / sizeof(float));
+        mm.mt_cpu_s = 0;
+        mm.mt_dedup = 0;
+        for (int idx = 0; idx < (int) peer_layers_.size(); ++idx) {
+            const auto& L = peer_layers_[(size_t) idx];
+            mb::launch_wait_setup(peer_mb_hlp_, peer_base_seq_d_, idx, T, xq_bytes,
+                                  peer_plan_ptr_d_, peer_plan_w_d_, peer_xq_d_, peer_skip_d_, peer_stream_);
+            if (T == 1) {
+                gf::moe_gate_up(L.gu_type, mm, 8, n_embd_, L.n_ff, L.limit, peer_xq_d_, peer_hq_d_,
+                                nullptr, 0, nullptr, 0, nullptr, peer_stream_);
+                gf::moe_down(L.d_type, mm, 8, n_embd_, L.n_ff, L.down_off, peer_hq_d_, nullptr,
+                             peer_mb_hlp_->ans[0].part, peer_stream_);
+            } else {
+                if (!gf::moe_experts_multi(L.gu_type, L.d_type, mm, 8, n_embd_, L.n_ff, L.limit, L.down_off,
+                                           peer_xq_d_, peer_hq_d_, nullptr, 0, nullptr, 0, nullptr,
+                                           peer_mb_hlp_->ans[0].part, peer_stream_)) {
+                    gf::set_skip(nullptr);
+                    err = "glm helper peer_launch: moe_experts_multi unsupported types";
+                    return false;
+                }
+            }
+            mb::launch_signal_done(peer_mb_hlp_, peer_base_seq_d_, idx, T, peer_stream_);
+        }
+        gf::set_skip(nullptr);
+        return true;
+    };
+
+    if (!peer_graph_failed_ && !peer_graph_[T].valid()) {
+        std::string gerr;
+        if (peer_graph_[T].begin(peer_stream_, gerr) && enqueue_body() && peer_graph_[T].end(peer_stream_, gerr)) {
+            std::fprintf(stderr, "glm helper: captured 42-layer peer HIP graph for T=%d (%zu nodes)\n",
+                         T, peer_graph_[T].nodes());
+        } else {
+            (void) cudaGetLastError();
+            peer_graph_[T] = CapturedGraph{};
+            peer_graph_failed_ = true;
+            std::fprintf(stderr, "glm helper: peer HIP graph capture failed for T=%d (%s) - using direct launches\n",
+                         T, gerr.c_str());
+        }
+    }
+
+    mb::launch_set_base(peer_base_seq_d_, base_seq, peer_stream_);
+    if (!peer_graph_failed_ && peer_graph_[T].valid()) {
+        return peer_graph_[T].launch(peer_stream_, err);
+    }
+    return enqueue_body();
+#else
+    (void) T;
+    (void) base_seq;
+    (void) err;
+    return false;
+#endif
+}
+
 void GlmExpertHelper::close() {
+    peer_close();
     pf_worker_stop();
     g_warm.stop();
     if (device_ < 0) return;

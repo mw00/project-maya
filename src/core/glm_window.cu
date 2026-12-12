@@ -840,6 +840,12 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                 mt.cpu_seq = W.cpu_seq_w + 16 * t;
                 mt.cpu_ans = W.ans_d[t];
             }
+            if (W.peer_active) {
+                auto* mbl = F->helper.peer_mb_lead();
+                mt.peer_req = &mbl->req[t - t0];
+                mt.peer_xq = (const uint8_t*) W.xq + (size_t) t * W.xq_s;
+                mt.cpu_ans = &mbl->ans[t - t0];
+            }
             return mt;
         };
         // the lane's answers for the group's tokens.  With a linked helper (MAYA_GLM_EXPERT_HELPER=link) one launch,
@@ -1352,6 +1358,18 @@ bool Glm5Model::fast_window_layers(int64_t p0, int T, std::string& err) {
             if (il + 1 < l1_ && !pre(il + 1, ka, kb, 1, 1)) return false;
         }
     } else {
+        const bool win_peer = F->all_vram_or_helper && F->helper.peer_ready() && !F->all_resident &&
+                              n_parts_ == 1 && !batch_env && !W.per_token && W.mplan_ptr != nullptr &&
+                              T > 1 && T <= maya::kernels::glm_hip_mb::kMaxTok;
+        struct WinPeerGuard {
+            FastState::Win& W;
+            bool active;
+            ~WinPeerGuard() { if (active) W.peer_active = false; }
+        } wp_guard{W, win_peer};
+        if (win_peer) {
+            W.peer_active = true;
+            if (!F->helper.peer_launch(T, (uint32_t) (F->expected + 1), err)) return false;
+        }
         for (int il = l0_; il < l1_; ++il)
             if (!pre(il, 0, T, 0, 0)) return false;
     }

@@ -18,6 +18,7 @@ public:
         const float* other = nullptr;
         bool all_resident = false;   // fast_moe leaves its wait / fetch launches out then: another graph
         bool all_vh = false;         // every expert in VRAM or helper: leaves wait / fetch out
+        bool peer_mb = false;        // direct GPU-to-GPU peer mailbox active
         int pipe_t = -1;
         bool abl = false;            // --ablate: the projecting conversation's layers carry its launches
         // the route kernel's per-request arguments (a captured graph holds them): GEN promote_min= (-1: not named)
@@ -27,7 +28,8 @@ public:
         int miss_from = -1;
         bool operator==(const Key& b) const {
             return cpu_plan == b.cpu_plan && residual == b.residual && other == b.other &&
-                   all_resident == b.all_resident && all_vh == b.all_vh && pipe_t == b.pipe_t && abl == b.abl &&
+                   all_resident == b.all_resident && all_vh == b.all_vh && peer_mb == b.peer_mb &&
+                   pipe_t == b.pipe_t && abl == b.abl &&
                    promote_min == b.promote_min && miss_w == b.miss_w && miss_from == b.miss_from;
         }
     };
@@ -39,6 +41,7 @@ public:
         const float* other = nullptr;
         bool all_resident = false;
         bool all_vh = false;
+        bool peer_mb = false;
         int pipe_t = -1;
         bool abl = false;
         int promote_min = -1;
@@ -55,6 +58,7 @@ public:
             if (promote_min != b.promote_min) return promote_min < b.promote_min;
             if (miss_w != b.miss_w) return miss_w < b.miss_w;
             if (miss_from != b.miss_from) return miss_from < b.miss_from;
+            if (peer_mb != b.peer_mb) return peer_mb < b.peer_mb;
             if (all_vh != b.all_vh) return all_vh < b.all_vh;
             return all_resident < b.all_resident;
         }
@@ -67,8 +71,8 @@ public:
     bool enqueue(int layer, Key key, cudaStream_t stream, uint64_t& expected, uint64_t requests,
                  const std::function<bool()>& body, bool& replayed, std::string& err) {
         replayed = false;
-        const GraphId gid{layer, key.cpu_plan, key.residual, key.other, key.all_resident, key.all_vh, key.pipe_t, key.abl,
-                          key.promote_min, key.miss_w, key.miss_from};
+        const GraphId gid{layer, key.cpu_plan, key.residual, key.other, key.all_resident, key.all_vh, key.peer_mb,
+                          key.pipe_t, key.abl, key.promote_min, key.miss_w, key.miss_from};
         auto it = entries_.find(gid);
         if (it != entries_.end()) {
             if (!it->second.graph.launch(stream, err)) return false;

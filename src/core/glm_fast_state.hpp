@@ -955,6 +955,7 @@ struct Glm5Model::FastState {
     std::shared_ptr<glmfast::Workers> cpu_pool;
     GlmExpertHelper helper;   // opt-in, independent expert ownership on the secondary GPU
     uint8_t* helper_owned_d = nullptr;   // primary router excludes these experts from PCIe admission/prefetch
+    unsigned long long* helper_ptr_d = nullptr; // [n_keys] helper device pointers for direct peer mailbox
     uint64_t helper_swaps = 0;
     std::atomic<bool> helper_failed{false};
     std::string helper_error;
@@ -1065,6 +1066,7 @@ struct Glm5Model::FastState {
         gf::CpuAnswer* ans_h[16] = {};      // host-mapped answer slots for tokens 1.. (token 0: cpu_ans_h)
         void* ans_d[16] = {};
         bool per_token = false;             // the batched MoE off for this pass (the redo after a scratch clash)
+        bool peer_active = false;           // direct GPU-to-GPU peer mailbox active for this window pass
         bool piped = false;                 // this window is a pipelined one (win_pipe_begin), not window()'s
         int pipe_t = -1;                    // window_pipe: the token whose layers are being enqueued (its KDA inputs
                                             // to kin row pipe_t); -1 otherwise

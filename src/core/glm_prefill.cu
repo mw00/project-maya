@@ -2304,6 +2304,14 @@ bool Glm5Model::prefill_return(std::string& err) {
             if (!glmfast::cuda_ok(cudaMemcpy(F->helper_owned_d, F->helper.owners().data(), (size_t) F->n_keys,
                                              cudaMemcpyHostToDevice), "glm return helper ownership", err))
                 return false;
+            if (F->helper_ptr_d != nullptr) {
+                std::vector<unsigned long long> hptrs;
+                F->helper.fill_dev_ptrs(hptrs);
+                if (!glmfast::cuda_ok(cudaMemcpy(F->helper_ptr_d, hptrs.data(),
+                                                 (size_t) F->n_keys * sizeof(unsigned long long), cudaMemcpyHostToDevice),
+                                      "glm return helper pointers", err))
+                    return false;
+            }
         }
     }
     F->check_resident(l0_, lt_, g_.n_expert);

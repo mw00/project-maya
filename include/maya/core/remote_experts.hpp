@@ -3,8 +3,10 @@
 #include "maya/core/expert_cache.hpp"
 #include "maya/core/expert_source.hpp"
 #include "maya/core/glm_helper_link.hpp"
+#include "maya/core/graph.hpp"
 #include "maya/kernels/exl3.hpp"
 #include "maya/kernels/glm_fast.hpp"
+#include "maya/kernels/glm_hip_mailbox.hpp"
 
 #include <cuda_runtime.h>
 
@@ -171,6 +173,19 @@ public:
     /// prompt call - the first prompt then waits on no allocation
     bool pf_x3_init(std::string& err);
 
+    /// Direct GPU-to-GPU coherent peer mailbox + 42-layer peer HIP graph (HIP integrated helper only).
+    bool peer_open(int lead_dev, const std::vector<maya::kernels::glm_hip_mb::PeerLayerDesc>& layers, std::string& err);
+    bool peer_launch(int T, uint32_t base_seq, std::string& err);
+    void peer_abort();
+    bool peer_ready() const { return peer_mb_host_ != nullptr && !peer_layers_.empty(); }
+    maya::kernels::glm_hip_mb::PeerMailbox* peer_mb_host() const { return peer_mb_host_; }
+    maya::kernels::glm_hip_mb::PeerMailbox* peer_mb_lead() const { return peer_mb_lead_; }
+    void fill_dev_ptrs(std::vector<unsigned long long>& out) const {
+        out.assign(slots_.size(), 0ull);
+        for (size_t k = 0; k < slots_.size(); ++k)
+            if (owned_[k] != 0) out[k] = (unsigned long long) slots_[k].device;
+    }
+
 private:
     bool start(const maya::kernels::exl3::ExpertLayout* xl, int gu_type, int d_type, size_t down_off, float limit,
                int ne, const int* keys, const float* weights, const float* x, float* out, std::string& err);
@@ -297,6 +312,22 @@ private:
     unsigned long long win_once_calls_ = 0;
     double win_ms_ = 0, win_post_ms_ = 0;
     std::chrono::steady_clock::time_point win_t0_{};
+    // Direct GPU-to-GPU coherent peer mailbox + per-T 42-layer peer HIP graphs
+    maya::kernels::glm_hip_mb::PeerMailbox* peer_mb_host_ = nullptr;
+    maya::kernels::glm_hip_mb::PeerMailbox* peer_mb_lead_ = nullptr;
+    maya::kernels::glm_hip_mb::PeerMailbox* peer_mb_hlp_ = nullptr;
+    cudaStream_t peer_stream_ = nullptr;
+    uint32_t* peer_base_seq_d_ = nullptr;
+    uint64_t* peer_plan_ptr_d_ = nullptr;
+    float* peer_plan_w_d_ = nullptr;
+    uint8_t* peer_xq_d_ = nullptr;
+    uint8_t* peer_hq_d_ = nullptr;
+    int* peer_skip_d_ = nullptr;
+    std::vector<maya::kernels::glm_hip_mb::PeerLayerDesc> peer_layers_;
+    CapturedGraph peer_graph_[maya::kernels::glm_hip_mb::kMaxTok + 1];
+    bool peer_graph_failed_ = false;
+    void peer_close();
+
     // MAYA_GLM_PROF: each call's host time and its stages' GPU time, summed; printed when the helper closes
     bool prof_ = false;
     cudaEvent_t ev_[6] = {};

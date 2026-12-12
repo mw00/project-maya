@@ -11,6 +11,7 @@
 #include "maya/kernels/exl3.hpp"
 #if defined(MAYA_USE_HIP)
 #include "maya/kernels/glm_expert_bench.hpp"
+#include "maya/kernels/glm_hip_mailbox.hpp"
 #include <cstring>
 #endif
 #include "maya/kernels/glmd_random_route.hpp"   // glm-dsa B15.7
@@ -4477,8 +4478,9 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
         bad = a.fast && a.d.route_err_d != nullptr ? (*a.d.route_err_d != 0 ? 1 : 0)
                                                    : (a.d.route_error != nullptr && *a.d.route_error != 0 ? 1 : 0);
     // ROUTE_FAST: the FFN input out to the request's slot now (this route's slot: seq is this kernel's to advance),
-    // its PCIe writes beside the selection instead of after the plan - whether or not the CPU lane takes an expert
-    if (a.fast) {
+    // its PCIe writes beside the selection instead of after the plan - whether or not the CPU lane takes an expert.
+    // When direct GPU-to-GPU peer mailbox is active (peer_req != nullptr), skip the 16 KB FP32 rq->x write entirely.
+    if (a.fast && a.d.peer_req == nullptr) {
         MoeRequest* rq0 = ring_entry(a.d.ring, *a.d.seq + 1, a.d.ring_n, a.d.ring_stride);
         for (int e = tid; e < a.n_embd; e += ROUTE_THREADS) rq0->x[e] = a.x[e];
     }
@@ -4613,10 +4615,23 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
             __threadfence_system();
             rq->seq = seq;
             __threadfence_system();
+#if defined(MAYA_USE_HIP)
+            if (a.d.peer_req != nullptr) {
+                auto* pr = (maya::kernels::glm_hip_mb::PeerReq*) a.d.peer_req;
+                pr->ne = 0;
+                __threadfence_system();
+                pr->seq = seq;
+                __threadfence_system();
+            }
+#endif
         }
         return;
     }
     __shared__ unsigned int s_fetch, s_promo, s_cpu, s_skip;
+    __shared__ int s_pne;
+    __shared__ int s_peer_ok;
+    __shared__ unsigned long long s_pptr[8];
+    __shared__ float s_pw[8];
     __shared__ unsigned long long s_pp[8], s_cs[8];
     __shared__ int s_npf, s_pfid[8];
     __shared__ unsigned long long s_pfptr[8];
@@ -4703,6 +4718,8 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
             inv = (float) (!a.norm_w ? 1.0 : kExt && a.norm_mode == kRouteNormHf ? 1.0 / (sum + 1e-20) : 1.0 / fmax(sum, 6.103515625e-5))   /* glm-dsa B5.1 */;
         }
         unsigned int mask = 0, fetch = 0, promo = 0, cpu = 0, skip = 0;
+        int pne = 0;
+        bool peer_all_helper = (a.d.peer_req != nullptr && a.d.helper_ptr != nullptr && a.d.peer_xq != nullptr);
         // RESIDENT_SKIP_W / _TOPK: the experts the token goes without, wherever they live (not for a token past a wrong
         // draft: that one already leaves out everything it can).  Rank = the weight order, ties by route order.
         unsigned int drop = 0;
@@ -4774,7 +4791,18 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
                 // A helper resident is claimed BEFORE PCIe quotas, promotion or disk skipping.
                 // cpu_src stays zero: the host resolves this key in the helper's own cache.
                 cpu |= 1u << i;
+                if (peer_all_helper) {
+                    const unsigned long long hp = a.d.helper_ptr[key];
+                    if (hp != 0ull && pne < 8) {
+                        s_pptr[pne] = hp;
+                        s_pw[pne] = w;
+                        ++pne;
+                    } else {
+                        peer_all_helper = false;
+                    }
+                }
             } else if (ptr == 0ull) {
+                peer_all_helper = false;
                 src = s_rtab[i];
                 if (src != 0ull && ((host_set >> i) & 1u)) {
                     // to the host: a null plan entry (the expert kernels skip it), no spare, no fetch
@@ -4893,6 +4921,8 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
         }
         *a.d.pf_n = npf;
         s_npf = npf;
+        s_pne = peer_all_helper ? pne : 0;
+        s_peer_ok = peer_all_helper ? 1 : 0;
         const unsigned int seq = *a.d.seq + 1;
         *a.d.seq = seq;
         s_seq = seq;
@@ -4919,6 +4949,35 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
         a.d.fetch_src[tid] = on ? s_fsrc[tid] : 0ull;
     }
     MoeRequest* rq = ring_entry(a.d.ring, s_seq, a.d.ring_n, a.d.ring_stride);
+#if defined(MAYA_USE_HIP)
+    if (a.d.peer_req != nullptr) {
+        auto* pr = (maya::kernels::glm_hip_mb::PeerReq*) a.d.peer_req;
+        const int pne_v = s_peer_ok ? s_pne : 0;
+        if (pne_v > 0) {
+            const int nwords = (a.n_embd / 32) * 9;   // sizeof(block_q8_1) == 36 == 9 uint32s
+            const unsigned int* xsrc = (const unsigned int*) a.d.peer_xq;
+            unsigned int* xdst = (unsigned int*) pr->xq;
+            for (int w = tid; w < nwords; w += ROUTE_THREADS) xdst[w] = xsrc[w];
+            if (tid < 8) {
+                pr->ptr[tid] = tid < pne_v ? s_pptr[tid] : 0ull;
+                pr->w[tid] = tid < pne_v ? s_pw[tid] : 0.0f;
+            }
+        }
+        if (tid == 0) pr->ne = pne_v;
+        __threadfence_system();
+        __syncthreads();
+        if (tid == 0) {
+            pr->seq = s_seq;
+            __threadfence_system();
+        }
+        if (s_peer_ok) {
+            if (tid == 0) s_cpu = 0u;   // handled GPU-to-GPU; fast_service only tracks LFU & processed++
+            __syncthreads();
+        } else if (s_cpu != 0u) {
+            for (int e = tid; e < a.n_embd; e += ROUTE_THREADS) rq->x[e] = a.x[e];
+        }
+    } else
+#endif
     if (s_cpu != 0u && !a.fast)
         for (int e = tid; e < a.n_embd; e += ROUTE_THREADS) rq->x[e] = a.x[e];
     // the request's fields before x: put together in shared memory by thread 0, then out over PCIe in 8-byte words by

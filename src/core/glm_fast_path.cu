@@ -2683,6 +2683,28 @@ bool Glm5Model::fast_helper_setup(std::string& err) {
         !glmfast::cuda_ok(cudaMemcpy(F->helper_owned_d, F->helper.owners().data(), (size_t) F->n_keys,
                                     cudaMemcpyHostToDevice), "GLM helper ownership upload", err)) return false;
     F->md.helper_owned = F->helper_owned_d;
+#if defined(MAYA_USE_HIP)
+    if (F->helper.integrated() && !exl3_ && n_parts_ == 1) {
+        std::vector<unsigned long long> hptrs;
+        F->helper.fill_dev_ptrs(hptrs);
+        if (cudaMalloc((void**) &F->helper_ptr_d, (size_t) F->n_keys * sizeof(unsigned long long)) == cudaSuccess &&
+            cudaMemcpy(F->helper_ptr_d, hptrs.data(), (size_t) F->n_keys * sizeof(unsigned long long),
+                       cudaMemcpyHostToDevice) == cudaSuccess) {
+            F->md.helper_ptr = F->helper_ptr_d;
+            std::vector<maya::kernels::glm_hip_mb::PeerLayerDesc> pdescs;
+            for (int il = l0_; il < l1_; ++il) {
+                const auto& ly = F->L[(size_t) il];
+                if (!ly.moe || ly.exl3) continue;
+                pdescs.push_back({ly.gu_type, ly.d_type, ly.down_off, ly.ff, g_.swiglu_exp});
+            }
+            std::string perr;
+            (void) F->helper.peer_open(dev_, pdescs, perr);
+        } else {
+            (void) cudaGetLastError();
+            if (F->helper_ptr_d) { cudaFree(F->helper_ptr_d); F->helper_ptr_d = nullptr; }
+        }
+    }
+#endif
     F->check_resident(l0_, lt_, g_.n_expert);
     win_lanes_stop();   // verify-window requests use the helper too, not the optional CPU window lanes
     if (F->cpu_ans_h == nullptr) {
@@ -2942,8 +2964,19 @@ bool Glm5Model::fast_helper_adapt(std::string& err) {
         }
         ++F->helper_swaps;
     }
-    return swaps.empty() || glmfast::cuda_ok(cudaMemcpy(F->helper_owned_d, F->helper.owners().data(),
-                         (size_t) F->n_keys, cudaMemcpyHostToDevice), "helper adapted ownership", err);
+    if (swaps.empty()) return true;
+    if (!glmfast::cuda_ok(cudaMemcpy(F->helper_owned_d, F->helper.owners().data(),
+                                     (size_t) F->n_keys, cudaMemcpyHostToDevice), "helper adapted ownership", err))
+        return false;
+    if (F->helper_ptr_d != nullptr) {
+        std::vector<unsigned long long> hptrs;
+        F->helper.fill_dev_ptrs(hptrs);
+        if (!glmfast::cuda_ok(cudaMemcpy(F->helper_ptr_d, hptrs.data(),
+                                         (size_t) F->n_keys * sizeof(unsigned long long), cudaMemcpyHostToDevice),
+                              "helper adapted pointers", err))
+            return false;
+    }
+    return true;
 }
 
 // EXL3 on the CPU lane, one (token, expert) entry's rows: the gate and up inputs xh = H(x * suh) and their 128-value
@@ -5445,6 +5478,7 @@ void Glm5Model::fast_destroy() {
         F->helper.close();
     }
     if (F->helper_owned_d) cudaFree(F->helper_owned_d);
+    if (F->helper_ptr_d) cudaFree(F->helper_ptr_d);
     if (F->cpu_ans_h) cudaFreeHost(F->cpu_ans_h);
     if (F->cpu_seq_d) cudaFree(F->cpu_seq_d);
     if (F->dcnt_d) cudaFree(F->dcnt_d);
@@ -7731,8 +7765,10 @@ void Glm5Model::fast_moe_route(int il, const MoeIo& io, const gf::MoeDev& md, vo
     static const int near_n = getenv("MAYA_GLM_ROUTE_LOG") != nullptr ? 16 : 0;   // the route log's near misses
     // a pipelined window's token past its first, while its skip is armed: a provisional route (gf::ProvLog)
     const bool prov = F->prov_d != nullptr && F->win.pipe_t > 0 && F->win.from != nullptr && il != mtp_il_;
+    gf::MoeDev md_r = md;
+    if (md_r.peer_req != nullptr) md_r.peer_xq = io.xq;
     gf::moe_route(io.rlog, Ly.router_bias, g.n_expert, g.n_exp_used, g.w_scale, g.norm_w != 0, il, io.x,
-                  g.n_embd, md, io.sh_g, io.sh_u, g.swiglu_shexp, FFs, sh_hq, F->cs,
+                  g.n_embd, md_r, io.sh_g, io.sh_u, g.swiglu_shexp, FFs, sh_hq, F->cs,
                   pred ? F->plog : nullptr, pred ? F->L[(size_t) il + 1].router_bias : nullptr,
                   pred ? F->max_pf : 0, n_ah > 0 ? F->alog : nullptr, ah_bias, n_ah,
                   il == mtp_il_ ? mtp_skip_from() : glmfast::trunk_skip_from(il), lane ? F->cpu_plan : 0ull, promote_min,
@@ -7935,6 +7971,28 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
         return false;
     }
     bool deferred = false;   // the previous layer's CPU answer is still out
+    const bool peer_mb = F->all_vram_or_helper && F->helper.peer_ready() && !F->all_resident &&
+                         n_parts_ == 1 && F->win.pipe_t < 0 && !F->spec_gate && !dumps && !defer;
+    const void* const saved_cpu_ans = F->md.cpu_ans;
+    struct PeerGuard {
+        FastState* F;
+        const void* saved_ans;
+        bool active;
+        ~PeerGuard() {
+            if (active) {
+                F->md.peer_req = nullptr;
+                F->md.peer_xq = nullptr;
+                F->md.cpu_ans = saved_ans;
+            }
+        }
+    } peer_guard{F, saved_cpu_ans, peer_mb};
+    if (peer_mb) {
+        auto* mbl = F->helper.peer_mb_lead();
+        F->md.peer_req = &mbl->req[0];
+        F->md.peer_xq = F->xq;
+        F->md.cpu_ans = &mbl->ans[0];
+        if (!F->helper.peer_launch(1, (uint32_t) (F->expected + 1), err)) return false;
+    }
     if (F->prof_on) F->mark("start");
     for (int il = l0_; il < l1_; ++il) {
         const auto& Ly = F->L[(size_t) il];
@@ -8088,7 +8146,7 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
         if (graphs && !layer_cap && !Ly.recr && dsa_ffn_graphs) {
             bool replayed = false;
             float *const rc0 = Rc, *const ro0 = Ro;
-            const glmfast::LayerGraphs::Key key{F->cpu_plan, Rc,     Ro,     F->all_resident, F->all_vram_or_helper, F->win.pipe_t, ablating(),
+            const glmfast::LayerGraphs::Key key{F->cpu_plan, Rc,     Ro,     F->all_resident, F->all_vram_or_helper, peer_mb, F->win.pipe_t, ablating(),
                                                 key_pm,      key_mw, key_mf};
             if (!F->kda_graphs.enqueue(il + 100, key, s, F->expected, Ly.moe ? 1 : 0, ffn_body, replayed, err)) {
                 if (!graph_fallback(err)) return false;
@@ -8105,7 +8163,7 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
         if (graphs && !layer_cap_k && Ly.recr) {
             bool replayed = false;
             float *const rc0 = Rc, *const ro0 = Ro;
-            const glmfast::LayerGraphs::Key key{F->cpu_plan, Rc,     Ro,     F->all_resident, F->all_vram_or_helper, F->win.pipe_t, ablating(),
+            const glmfast::LayerGraphs::Key key{F->cpu_plan, Rc,     Ro,     F->all_resident, F->all_vram_or_helper, peer_mb, F->win.pipe_t, ablating(),
                                                 key_pm,      key_mw, key_mf};
             if (!F->kda_graphs.enqueue(il, key, s, F->expected, Ly.moe ? 1 : 0, body, replayed, err)) {
                 if (!graph_fallback(err)) return false;
