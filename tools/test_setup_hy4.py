@@ -1691,19 +1691,21 @@ class Drafts(unittest.TestCase):
                       patch.object(maya, "cuda_room_bytes",
                                    return_value={f"0000:0{i + 1}:00.0": room for i in range(gpus)})):
                 st.enter_context(p)
-        with st, with_manifest(man), patch.object(maya, "ROOT", root), patch.object(maya, "fail", fail), \
-                patch.object(maya, "hy4_dfly2_gib", gib_f), \
-                patch.object(maya, "step", lambda *a: None), patch.object(maya, "say", lambda *a: said.extend(a)), \
-                patch.object(maya, "ok", said.append), patch.object(maya, "warn", said.append), \
-                patch.object(maya, "check_pc", lambda a, fam: pc), \
-                patch.object(maya, "gpu_used_mib", return_value={i: used for i in range(gpus)}), \
-                patch.object(maya, "choose", choose or (lambda q, i, o, default, yes, *r: default)), \
-                patch.object(maya, "mem_gb", return_value=(64.0, 60.0)), \
-                patch.object(maya, "tools_step", lambda a: Path("llama")), \
-                patch.object(maya, "build_step", lambda a, pc, llama, target: {"lib_dirs": []}), \
-                patch.object(maya, "rotational", return_value=False), patch.object(maya, "configs", return_value=[]), \
-                patch.object(maya, "run", run), patch.object(maya, "write_run_script", lambda p, port: "run"), \
-                patch.object(maya, "hy4_mtp_gib", lambda chunk=1024: 3.95),                 patch.object(maya, "offer_download", offer):
+        for p in (with_manifest(man), patch.object(maya, "ROOT", root), patch.object(maya, "fail", fail),
+                  patch.object(maya, "hy4_dfly2_gib", gib_f),
+                  patch.object(maya, "step", lambda *a: None), patch.object(maya, "say", lambda *a: said.extend(a)),
+                  patch.object(maya, "ok", said.append), patch.object(maya, "warn", said.append),
+                  patch.object(maya, "check_pc", lambda a, fam: pc),
+                  patch.object(maya, "gpu_used_mib", return_value={i: used for i in range(gpus)}),
+                  patch.object(maya, "choose", choose or (lambda q, i, o, default, yes, *r: default)),
+                  patch.object(maya, "mem_gb", return_value=(64.0, 60.0)),
+                  patch.object(maya, "tools_step", lambda a: Path("llama")),
+                  patch.object(maya, "build_step", lambda a, pc, llama, target: {"lib_dirs": []}),
+                  patch.object(maya, "rotational", return_value=False), patch.object(maya, "configs", return_value=[]),
+                  patch.object(maya, "run", run), patch.object(maya, "write_run_script", lambda p, port: "run"),
+                  patch.object(maya, "hy4_mtp_gib", lambda chunk=1024: 3.95), patch.object(maya, "offer_download", offer)):
+            st.enter_context(p)
+        with st:
             a = args(model="hy4-flash-maya-xs", model_dir=str(d), no_vision=True, **({"yes": False} if choose else {}),
                      **kw)
             maya.model_option(a)
