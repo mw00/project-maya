@@ -995,6 +995,9 @@ Q4T_CASE(imma_cpu_int_ref_all_codes_and_shapes) {
         c_dp4a.smem_per_block = 49152;
         c_dp4a.has_sm80_mma   = false;
         a.y                   = d_y_dp4a.p;
+        // Each simulated device starts with a zeroed split-K prefix, as in reserve_fitq().
+        // Changing n_cu can turn the previous device's activation storage into accumulators.
+        d_scr.fill_bytes(0);
         run_fitq_mm_dev(a, d_scr.p, 262144ull, &c_dp4a, true);
         const std::vector<float> y_dp4a = d_y_dp4a.download();
 
@@ -1005,6 +1008,7 @@ Q4T_CASE(imma_cpu_int_ref_all_codes_and_shapes) {
         c36.l2_bytes       = 4u << 20;
         c36.has_sm80_mma   = true;
         a.y                = d_y_36.p;
+        d_scr.fill_bytes(0);
         run_fitq_mm_dev(a, d_scr.p, 262144ull, &c36, true);
         const std::vector<float> y_36 = d_y_36.download();
 
@@ -1012,6 +1016,7 @@ Q4T_CASE(imma_cpu_int_ref_all_codes_and_shapes) {
         c170.n_cu          = 170;
         c170.l2_bytes      = 96u << 20;
         a.y                = d_y_170.p;
+        d_scr.fill_bytes(0);
         run_fitq_mm_dev(a, d_scr.p, 262144ull, &c170, true);
         const std::vector<float> y_170 = d_y_170.download();
 
@@ -1045,6 +1050,72 @@ Q4T_CASE(imma_cpu_int_ref_all_codes_and_shapes) {
         q4t::check_bits(lbl, yex.data(), exact_ref.data(), exact_ref.size());
     }
 }
+
+Q4T_CASE(imma_short_window_repeated_slots) {
+#    if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    int dev = 0;
+    Q4G_CHECK(Q4G(GetDevice)(&dev));
+    if (q4g_query_device(dev).caps.cc < 80) {
+        return;
+    }
+#    endif
+    // Repeating a slot within each token must not overflow the four-column
+    // reduction workspace of a short verify window.
+    q4t::dev_buf<int32_t>        sel(std::vector<int32_t>(8, 3)), count(1);
+    q4t::dev_buf<q4k_imma_gtile> tiles(8);
+    q4a_fitq_imma_group         a{};
+    a.sel      = sel.p;
+    a.tiles    = tiles.p;
+    a.n_tiles  = count.p;
+    a.t_count  = 4;
+    a.lsel     = 2;
+    a.k_il     = 2;
+    a.shared_x = 1;
+    q4g_fitq_launch_imma_group(nullptr, a, "repeated slots");
+    Q4G_CHECK(Q4G(DeviceSynchronize)());
+    const auto groups = tiles.download();
+    Q4T_CHECK(count.download()[0] == 2, "eight slots need two short tiles");
+    for (int i = 0; i < 2; ++i) {
+        const auto & g = groups[i];
+        Q4T_CHECK(g.expert == 3 && g.count == 4, "bounded expert group");
+        for (int j = 0; j < 4; ++j) {
+            const int slot = 4 * i + j;
+            Q4T_CHECK(g.x_row[j] == slot / 2 && g.y_row[j] == slot, "preserve input and output slot order");
+        }
+    }
+}
+
+#    if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+Q4T_CASE(imma_fused_router_nonfinite_slots) {
+    int dev = 0;
+    Q4G_CHECK(Q4G(GetDevice)(&dev));
+    if (q4g_query_device(dev).caps.cc < 80) {
+        return;
+    }
+    // An invalid logit must not be indistinguishable from a removed candidate.
+    q4t::dev_buf<float> logits(std::vector<float>(2 * 256, NAN)), sg_in(std::vector<float>(2, 0.0f)), sg(2), wts(16);
+    constexpr unsigned  words = 16 * sizeof(q4k_imma_gtile) / sizeof(int32_t);
+    q4t::dev_buf<int32_t> sel(16), grp(words + 1);
+    q4a_router a{};
+    a.T        = 2;
+    a.ne       = 256;
+    a.k0       = 8;
+    a.k_il     = 8;
+    a.logits   = logits.p;
+    a.sel      = sel.p;
+    a.wts      = wts.p;
+    a.sg_logit = sg_in.p;
+    a.sg       = sg.p;
+    Q4_LAUNCH(q4g_fitq_router_top8_imma_group_entry, dim3(1), dim3(256), q4k_fitq_imma_group_lds(), nullptr, a,
+              grp.p, words);
+    Q4G_CHECK(Q4G(DeviceSynchronize)());
+    const auto ids = sel.download();
+    Q4T_CHECK(grp.download()[words] == 8, "one group for each distinct selection");
+    for (int j = 0; j < 16; ++j) {
+        Q4T_CHECK(ids[j] == j % 8, "break ties by id without reusing a removed candidate");
+    }
+}
+#    endif
 
 Q4T_CASE(imma_moe_verify_grouped_and_unit_override) {
 #    if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)

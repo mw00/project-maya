@@ -314,6 +314,35 @@ void fitq_decode_ring_u8(int8_t code, const uint32_t * words, int32_t n_vals, ui
         throw error("fitq_decode_ring_u8: invalid arguments");
     }
     const int32_t n_steps = n_vals / 4;
+    if (code == 4 && (n_vals == 256 || n_vals == 128)) {
+        const int32_t    ng   = n_vals >> 4;
+        const int32_t    gmsk = ng - 1;
+        const uint32_t * wf   = words + ng;
+        for (int32_t g = 0; g < ng; ++g) {
+            const uint32_t wp    = words[(g - 1) & gmsk];
+            const uint32_t wc    = words[g];
+            const uint32_t fw    = wf[g];
+            const uint32_t xs[4] = {
+                (wp << 8) | (wc >> 24),
+                (wp << 16) | (wc >> 16),
+                (wp << 24) | (wc >> 8),
+                wc,
+            };
+            for (int32_t s = 0; s < 4; ++s) {
+                const uint32_t x  = xs[s];
+                const uint32_t a  = x * k_split_k0[s];
+                const uint32_t cv = (a & 0x0F0F0F0Fu) + ((a >> 4) & 0x0F0F0F0Fu) + ((x * k_split_k1[s]) & 0x0F0F0F0Fu);
+                const uint32_t f  = (fw >> (2 * s)) & 0x03030303u;
+                const uint32_t r  = cv + (f << 2);
+                const int32_t  o  = (g << 4) + (s << 2);
+                out_q[o + 0]      = (uint8_t) (r & 0xFFu);
+                out_q[o + 1]      = (uint8_t) ((r >> 8) & 0xFFu);
+                out_q[o + 2]      = (uint8_t) ((r >> 16) & 0xFFu);
+                out_q[o + 3]      = (uint8_t) ((r >> 24) & 0xFFu);
+            }
+        }
+        return;
+    }
     if (ci->fine_bits > 0) {
         const int32_t    bc = n_steps * ci->kS_c;
         const int32_t    wc = (bc + 31) / 32;

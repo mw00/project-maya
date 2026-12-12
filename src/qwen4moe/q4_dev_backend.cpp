@@ -711,11 +711,13 @@ class dev_backend final : public q4::backend {
         info_.embd_input         = true;
         info_.mtp                = mtp_;
         info_.verify_window      = win_cap_;
+        // A sharded head skips the local logits projection. Only the split
+        // head has a greedy reduction across its shards.
         info_.fast_greedy_argmax =
             (((di0.backend == "sycl" ||
                ((n_dev_ > 1 || di0.caps.sched_units() >= 32) && di0.backend == "hip") ||
-               (di0.backend == "cuda" && di0.cc >= 60 && di0.cc < 70)) &&
-              !opt.repeatable && argmax_scratch_ != nullptr) ||
+               (di0.backend == "cuda" && di0.cc >= 60)) &&
+              !opt.repeatable && !sharded_head_ && argmax_scratch_ != nullptr) ||
              (n_dev_ == 1 && bp4_ctrl_ != nullptr) || split_head_);
         if (mtp_ && n_dev_ == 1) {
             info_.description += ", MTP block";
@@ -836,6 +838,7 @@ class dev_backend final : public q4::backend {
             }
             draft_pin_ = nullptr;
         }
+        rps_.clear();
         for (dev_part & pt : parts_) {
             for (void * p : pt.allocs) {
                 try {
@@ -899,17 +902,27 @@ class dev_backend final : public q4::backend {
             }
         }
         b.restore_points = (uint64_t) rps_.size() * total_slot_bytes_;
+        uint64_t device_points = 0;
+        for (const auto & entry : rps_) {
+            const auto & slots = entry.second.dev_state;
+            for (size_t d = 0; d < slots.size(); ++d) {
+                if (slots[d]) {
+                    device_points += parts_[d].sl.slot_bytes;
+                }
+            }
+        }
         for (const dev_part & pt : parts_) {
             b.vram_used += pt.alloc_bytes;
         }
         for (uint64_t x : plan_.dev_bytes) {
             b.vram_used += x;
         }
+        b.vram_used += device_points;
+        b.ram_used = b.restore_points - device_points + tiers_->ram_bytes() + tiers_->map_bytes();
         if (tiers_->ring_in_vram()) {
             b.vram_used += tiers_->ring_bytes();
-            b.ram_used = b.restore_points + tiers_->ram_bytes() + tiers_->map_bytes();
         } else {
-            b.ram_used = b.restore_points + tiers_->ram_bytes() + tiers_->ring_bytes() + tiers_->map_bytes();
+            b.ram_used += tiers_->ring_bytes();
         }
         return b;
     }
@@ -987,6 +1000,7 @@ class dev_backend final : public q4::backend {
         seqs_[(size_t) dst].draft_vocab = seqs_[(size_t) src].draft_vocab;
         seqs_[(size_t) dst].miss_floor  = seqs_[(size_t) src].miss_floor;
         seqs_[(size_t) dst].hit_streak  = seqs_[(size_t) src].hit_streak;
+        seqs_[(size_t) dst].miss_streak = seqs_[(size_t) src].miss_streak;
         if (win_seq_ == dst) {
             win_seq_           = -1;
             win_committed_len_ = -1;
@@ -1350,7 +1364,8 @@ class dev_backend final : public q4::backend {
                                        parts_[0].f.plan != nullptr && !parts_[0].f.plan->dev.layers.empty() &&
                                        !parts_[0].f.plan->dev.layers[0].ple && step_pool_ != nullptr &&
                                        step_pool_->size() > 1 && !lane_step(parts_[0], (int32_t) T);
-                const q4_step st       = builder_->build(S.cells, si, rec, defer_ple);
+                const bool    compact_step = (n_dev_ == 1 && T <= 8 && !defer_ple);
+                const q4_step st           = builder_->build(S.cells, si, rec, defer_ple, compact_step);
                 bool          ple_live = defer_ple && builder_->start_ple_async(T, rec);
                 struct ple_async_guard {
                     q4_step_builder * b;
@@ -1379,7 +1394,7 @@ class dev_backend final : public q4::backend {
                     if (async_copy) {
                         ev_slot_free = ops_->event_record(parts_[0].L);
                     }
-                    parts_[0].f.before_ple = [&]() {
+                    parts_[0].f.before_ple = [&, async_copy]() {
                         if (ple_live) {
                             ple_live = false;
                             builder_->wait_ple_async(T, rec);
@@ -1585,10 +1600,30 @@ class dev_backend final : public q4::backend {
         rp_t r;
         r.pos = len;
         r.state.resize((size_t) n_dev_);
+        r.dev_state.reserve((size_t) n_dev_);
+        const uint64_t keep = std::max<uint64_t>(opt_.vram_reserve, 512ull << 20);
+        const auto     knobs = q4_mem_knobs_env();
         for (int d = 0; d < n_dev_; ++d) {
             const dev_part & pt = parts_[(size_t) d];
-            r.state[(size_t) d].resize((size_t) pt.sl.slot_bytes);
-            ops_->copy(pt.L, r.state[(size_t) d].data(), slot_ptr(pt, seq), (size_t) pt.sl.slot_bytes);
+            // Own each allocation before queueing its copy: a later copy or insertion can throw.
+            r.dev_state.emplace_back(nullptr, slot_deleter{ops_.get(), pt.dev});
+            auto & slot = r.dev_state.back();
+            if (pt.di.backend == "cuda" && !pt.di.integrated && !knobs.cap_for(pt.dev) && pt.sl.slot_bytes > 0) {
+                const uint64_t avail = ops_->info(pt.dev).mem_free;
+                if (avail >= keep && avail - keep >= pt.sl.slot_bytes) {
+                    try {
+                        slot.reset(ops_->alloc(pt.dev, (size_t) pt.sl.slot_bytes, q4_mem::device));
+                    } catch (const q4::error &) {
+                        // Available memory can change between the probe and the allocation. Use host storage.
+                    }
+                }
+            }
+            if (slot) {
+                ops_->copy(pt.L, slot.get(), slot_ptr(pt, seq), (size_t) pt.sl.slot_bytes);
+            } else {
+                r.state[(size_t) d].resize((size_t) pt.sl.slot_bytes);
+                ops_->copy(pt.L, r.state[(size_t) d].data(), slot_ptr(pt, seq), (size_t) pt.sl.slot_bytes);
+            }
         }
         const int32_t id = next_rp_++;
         rps_[id]         = std::move(r);
@@ -1613,7 +1648,11 @@ class dev_backend final : public q4::backend {
         }
         for (int d = 0; d < n_dev_; ++d) {
             const dev_part & pt = parts_[(size_t) d];
-            ops_->copy(pt.L, slot_ptr(pt, seq), it->second.state[(size_t) d].data(), (size_t) pt.sl.slot_bytes);
+            if ((size_t) d < it->second.dev_state.size() && it->second.dev_state[(size_t) d] != nullptr) {
+                ops_->copy(pt.L, slot_ptr(pt, seq), it->second.dev_state[(size_t) d].get(), (size_t) pt.sl.slot_bytes);
+            } else {
+                ops_->copy(pt.L, slot_ptr(pt, seq), it->second.state[(size_t) d].data(), (size_t) pt.sl.slot_bytes);
+            }
         }
         if (!it->second.pool) {
             const int64_t        pos = it->second.pos;
@@ -1714,6 +1753,19 @@ class dev_backend final : public q4::backend {
             throw error("no restore point " + std::to_string(rp));
         }
         const rp_t & r = it->second;
+        std::vector<std::vector<uint8_t>> tmp_host((size_t) n_dev_);
+        auto host_state = [&](int d) -> const std::vector<uint8_t> & {
+            if (!r.state[(size_t) d].empty()) {
+                return r.state[(size_t) d];
+            }
+            if (tmp_host[(size_t) d].empty() && (size_t) d < r.dev_state.size() && r.dev_state[(size_t) d] != nullptr) {
+                const dev_part & pt = parts_[(size_t) d];
+                tmp_host[(size_t) d].resize((size_t) pt.sl.slot_bytes);
+                ops_->copy(pt.L, tmp_host[(size_t) d].data(), r.dev_state[(size_t) d].get(), (size_t) pt.sl.slot_bytes);
+                ops_->sync(pt.L);
+            }
+            return tmp_host[(size_t) d];
+        };
         st_writer    w{out};
         w.u32(k_fixed_magic);
         w.u32(k_fixed_version);
@@ -1722,18 +1774,18 @@ class dev_backend final : public q4::backend {
         w.u32((uint32_t) gdn_layers_.size());
         for (int32_t il : gdn_layers_) {
             const dev_part & pt = owner_of(il);
-            put_slot_bytes(w, r.state[(size_t) pt.dev], pt.sl.conv[(size_t) il], m_.hp().gdn_conv_state_floats());
-            put_slot_bytes(w, r.state[(size_t) pt.dev], pt.sl.ssm[(size_t) il], m_.hp().gdn_ssm_state_floats());
+            put_slot_bytes(w, host_state(pt.dev), pt.sl.conv[(size_t) il], m_.hp().gdn_conv_state_floats());
+            put_slot_bytes(w, host_state(pt.dev), pt.sl.ssm[(size_t) il], m_.hp().gdn_ssm_state_floats());
         }
         if (ple_dev_ >= 0) {
             const dev_part & pt = parts_[(size_t) ple_dev_];
-            put_slot_bytes(w, r.state[(size_t) pt.dev], pt.sl.ple_hist, m_.hp().ple_state_floats());
+            put_slot_bytes(w, host_state(pt.dev), pt.sl.ple_hist, m_.hp().ple_state_floats());
         } else {
             w.u64(0);
         }
         {
             const dev_part & pt = parts_[(size_t) head_dev_];
-            put_slot_bytes(w, r.state[(size_t) pt.dev], pt.sl.last_h, m_.hp().hc_dim());
+            put_slot_bytes(w, host_state(pt.dev), pt.sl.last_h, m_.hp().hc_dim());
         }
     }
 
@@ -1895,9 +1947,11 @@ class dev_backend final : public q4::backend {
                 si.n_out      = 1;
                 si.slot       = seq;
                 si.flags      = opt_.repeatable ? q4_step_repeatable : 0;
-                uint8_t *     rec = host_rec(0);
-                const q4_step st  = builder_->build(S.cells, si, rec);
-                upload_step_record(hp_dev, st, rec, hp_dev.L, hp_dev.rec_slots[0]);
+                uint8_t *     rec            = host_rec(0);
+                const bool    skip_ple_draft = builder_->layout().dims.ple;
+                const bool    compact_draft  = (n_dev_ == 1);
+                const q4_step st             = builder_->build(S.cells, si, rec, skip_ple_draft, compact_draft);
+                upload_step_record(hp_dev, st, rec, hp_dev.L, hp_dev.rec_slots[0], skip_ple_draft);
                 const auto t_step = std::chrono::steady_clock::now();
                 q4a_head ha{};
                 ha.logits  = hp_dev.f.logits;
@@ -1913,6 +1967,10 @@ class dev_backend final : public q4::backend {
                 if (!run_mtp_step(hp_dev, st, i & 1, &ha)) {
                     ops_->fill(hp_dev.L, draft_buf_, 0, sizeof(int32_t));
                     ops_->draft_pick(hp_dev.L, ha);
+                }
+                // Overlap host PLE decode for this token while the GPU runs the MTP draft step.
+                if (skip_ple_draft) {
+                    builder_->predecode_last_ple();
                 }
                 uint8_t    res_h[48];
                 const bool fast_mtp_read = is_wsl2_sycl_ && swap_on_ && !use_paused_ && tiers_ && tiers_->n_ram() > 0 &&
@@ -2020,11 +2078,23 @@ class dev_backend final : public q4::backend {
         int32_t              draft_vocab = 0;
         int32_t              miss_floor  = 0;
         int32_t              hit_streak  = 0;
+        int32_t              miss_streak = 0;
+    };
+    struct slot_deleter {
+        q4_dev_ops * ops;
+        int          dev;
+        void operator()(void * p) const noexcept {
+            try {
+                ops->release(dev, p, q4_mem::device);
+            } catch (...) {
+            }
+        }
     };
     struct rp_t {
         int64_t                           pos  = 0;
         bool                              pool = true;
-        std::vector<std::vector<uint8_t>> state;  // per device
+        std::vector<std::vector<uint8_t>> state;      // per device (host fallback or rp_read)
+        std::vector<std::unique_ptr<void, slot_deleter>> dev_state;  // empty for deserialized points
     };
 
     void sync_all() const {
@@ -3006,6 +3076,17 @@ class dev_backend final : public q4::backend {
             needs[(size_t) d]    = dev_need(pt, lay.bytes, kv_bytes[(size_t) d]);
         }
 
+        // Only IMMA consumers understand the repacked streams. Resolve the normal startup checks
+        // before uploading those weights; a disabled class or failed probe needs the file layout.
+        auto reserve_mm = [&](int d) {
+            if (fast_mask_ != 0) {
+                fb_->reserve_fast(d, fast_scratch_floats(hp, Tc_, k0));
+            }
+            if (m_.file().is_fitq()) {
+                fb_->reserve_fitq(d, fitq_scratch_floats(hp, Tc_, k0, &parts_[(size_t) d].di.caps));
+            }
+        };
+        bool mm_reserved = false;
         // Memory & weight plan (single-device uses existing q4_mem_plan verbatim; multi-device uses q4_mem_plan_multi).
         q4w_options wo;
         wo.mtp          = mtp_;
@@ -3022,13 +3103,31 @@ class dev_backend final : public q4::backend {
                                       dis[0].arch.compare(0, 7, "gfx1100") == 0)) ||
                                     (dis[0].backend == "cuda" && dis[0].cc >= 61 && dis[0].cc < 70 &&
                                      m_.hp().n_embd <= 4096) ||
+                                    (dis[0].backend == "cuda" && dis[0].cc >= 75) ||
                                     dis[0].backend == "sycl";
             wo.bp4_head = bp4_env && fitq_env && n_dev_ == 1 && !opt_.repeatable && (fast_mask_ & q4fast_head) != 0 &&
                           m_.file().is_fitq() && bp4_arch;
+            const char * rp     = std::getenv("MAYA_Q4_FITQ_REPACK");
+            const bool   rp_env = (rp == nullptr || *rp == '\0' || std::atoi(rp) != 0);
+            if (rp_env && fitq_env && m_.file().is_fitq() && (fast_mask_ & q4_fast_default) == q4_fast_default &&
+                std::all_of(dis.begin(), dis.end(), [](const q4_dev_info & di) {
+                    return di.backend == "cuda" && di.caps.has_sm80_mma;
+                })) {
+                wo.fitq_repack = true;
+                for (int d = 0; d < n_dev_; ++d) {
+                    reserve_mm(d);
+                    const auto state = ops_->info(d).caps.fitq_imma_state;
+                    if (state != 2 && state != 4) {
+                        wo.fitq_repack = false;
+                    }
+                }
+                mm_reserved = true;
+            }
             const char * mq     = std::getenv("MAYA_Q4_GPU_MTP_Q4");
             const bool   mq_env = (mq == nullptr || std::atoi(mq) != 0);
             wo.mtp_q4 = mq_env && mtp_ && n_dev_ == 1 && !opt_.repeatable && (fast_mask_ & q4fast_head) != 0 &&
-                        dis[0].backend == "hip" && dis[0].arch.compare(0, 7, "gfx1100") == 0;
+                        (dis[0].backend == "cuda" ||
+                         (dis[0].backend == "hip" && dis[0].arch.compare(0, 7, "gfx1100") == 0));
         }
         wo.layer_counts = layer_counts;
         // experts are traded between VRAM and RAM across the layers of a device: a layer wholly in VRAM needs its
@@ -3281,9 +3380,9 @@ class dev_backend final : public q4::backend {
             pt.f.dev_f32 = static_cast<float *>(take(pt, b_f32, "the step's routing weights"));
             if (pt.has_head) {
                 pt.f.logits = static_cast<float *>(take(pt, b_logit, "the logits rows"));
-                const bool is_pascal = (pt.di.backend == "cuda" && pt.di.cc >= 60 && pt.di.cc < 70);
+                const bool is_cuda_cc60 = (pt.di.backend == "cuda" && pt.di.cc >= 60);
                 if ((pt.di.backend == "sycl" ||
-                     ((n_dev_ > 1 || pt.di.caps.sched_units() >= 32) && pt.di.backend == "hip") || is_pascal) &&
+                     ((n_dev_ > 1 || pt.di.caps.sched_units() >= 32) && pt.di.backend == "hip") || is_cuda_cc60) &&
                     !opt_.repeatable) {
                     argmax_scratch_ =
                         take(pt, (uint64_t) out_cap_ * 64ull * 16ull, "the greedy argmax scratch");
@@ -3388,11 +3487,8 @@ class dev_backend final : public q4::backend {
                     mtp_pool_save_    = static_cast<uint8_t *>(take(pt, pb, "the MTP pool save"));
                 }
             }
-            if (fast_mask_ != 0) {
-                fb_->reserve_fast(d, fast_scratch_floats(hp, Tc_, k0));
-            }
-            if (m_.file().is_fitq()) {
-                fb_->reserve_fitq(d, fitq_scratch_floats(hp, Tc_, k0, &pt.di.caps));
+            if (!mm_reserved) {
+                reserve_mm(d);
             }
             const q4_tc_budget tcb = tc_need(pt.has_head, pt.has_mtp, pt.di);
             if (tcb.bytes() > 0) {
@@ -3812,8 +3908,9 @@ class dev_backend final : public q4::backend {
         {
             const char * mq     = std::getenv("MAYA_Q4_GPU_MTP_Q4");
             const bool   mq_env = (mq == nullptr || std::atoi(mq) != 0);
-            wo.mtp_q4 = mq_env && opt.mtp && dis.size() == 1 && !opt.repeatable && dis[0].backend == "hip" &&
-                        dis[0].arch.compare(0, 7, "gfx1100") == 0;
+            wo.mtp_q4 = mq_env && opt.mtp && dis.size() == 1 && !opt.repeatable &&
+                        (dis[0].backend == "cuda" ||
+                         (dis[0].backend == "hip" && dis[0].arch.compare(0, 7, "gfx1100") == 0));
         }
         uint64_t all = 0, experts = 0, usable = 0;
         try {
@@ -5633,10 +5730,10 @@ class dev_backend final : public q4::backend {
             q4_dev_mtp_step(hp_dev.f, st, h[parity], h[parity ^ 1]);
             return false;
         }
-        const bool     is_pascal = (hp_dev.di.backend == "cuda" && hp_dev.di.cc >= 60 && hp_dev.di.cc < 70);
         const bool     fuse_pick =
             pick != nullptr &&
-            ((n_dev_ > 1 && (hp_dev.di.backend == "hip" || hp_dev.di.cc == 70)) || is_pascal || is_wsl2_sycl_ ||
+            (hp_dev.di.backend == "cuda" ||
+             (n_dev_ > 1 && hp_dev.di.backend == "hip") || is_wsl2_sycl_ ||
              (hp_dev.di.backend == "hip" && hp_dev.di.arch.compare(0, 7, "gfx1100") == 0));
         const uint64_t dv_tag    = (uint64_t) (uint32_t) (hp_dev.f.draft_vocab >> 7);
         const uint64_t base_key  = ((uint64_t) (uint32_t) st.slot & 0xffffull) |
@@ -5740,6 +5837,7 @@ class dev_backend final : public q4::backend {
         seqs_[(size_t) s].draft_vocab = 0;
         seqs_[(size_t) s].miss_floor  = 0;
         seqs_[(size_t) s].hit_streak  = 0;
+        seqs_[(size_t) s].miss_streak = 0;
         pages_->truncate(s, 0);
         upload_pages(false);
         for (const dev_part & pt : parts_) {
@@ -5753,6 +5851,15 @@ class dev_backend final : public q4::backend {
     void upload_step_record(const dev_part & pt, const q4_step & st, const uint8_t * rec, const q4_launch & l,
                             uint8_t * dst, bool skip_ple = false) {
         const q4_step_layout & lay = builder_->layout();
+        if (n_dev_ == 1 && st.off_out != lay.off_out) {
+            const size_t cbytes = (size_t) st.off_out + (size_t) st.n_out * sizeof(int32_t);
+            ops_->copy(l, dst, rec, cbytes);
+            if (pt.has_mtp && lay.dims.mtp_embd && (st.flags & q4_step_embd) == 0 && (st.flags & q4_step_tok_rows) != 0) {
+                ops_->copy(l, dst + lay.off_mtp_embd, rec + lay.off_mtp_embd,
+                           (size_t) st.T * (size_t) lay.dims.n_embd * sizeof(float));
+            }
+            return;
+        }
         if (!skip_ple && (st.T <= 0 || (n_dev_ == 1 && st.T * 2 >= lay.dims.T_cap))) {
             ops_->copy(l, dst, rec, lay.bytes);
             return;
@@ -5882,10 +5989,17 @@ class dev_backend final : public q4::backend {
         }
         if (S.draft_vocab > 0 && S.draft_vocab < V && norm_last) {
             if (last >= S.draft_vocab) {
-                S.miss_floor = std::max(S.miss_floor, round_step(last + 1));
+                ++S.miss_streak;
+                if (S.miss_streak >= 2) {
+                    S.miss_floor = std::max(S.miss_floor, round_step(last + 1));
+                }
                 S.hit_streak = 0;
-            } else if (S.miss_floor > 0) {
-                if (++S.hit_streak >= 64) {
+            } else {
+                ++S.hit_streak;
+                if (S.hit_streak >= 8) {
+                    S.miss_streak = 0;
+                }
+                if (S.miss_floor > 0 && S.hit_streak >= 16) {
                     S.miss_floor = 0;
                     S.hit_streak = 0;
                 }

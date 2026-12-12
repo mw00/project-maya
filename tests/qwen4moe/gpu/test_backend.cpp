@@ -106,6 +106,11 @@
 #include <string>
 #include <utility>
 #include <vector>
+#if defined(_WIN32)
+#    include <process.h>
+#else
+#    include <unistd.h>
+#endif
 
 namespace {
 
@@ -397,8 +402,13 @@ void run_kept(const std::string & name, q4::model & m, const q4::gpu_backend_opt
     if (tmp == nullptr || *tmp == '\0') {
         tmp = std::getenv("TMP");
     }
+#if defined(_WIN32)
+    const auto pid = ::_getpid();
+#else
+    const auto pid = ::getpid();
+#endif
     const std::string file = std::string(tmp != nullptr && *tmp != '\0' ? tmp : "/tmp") + "/q4-kept-" +
-                             std::to_string((unsigned long) ::getpid()) + ".q4slots";
+                             std::to_string(pid) + ".q4slots";
     std::remove(file.c_str());
     q4::convo_options o;
     o.points_max = 4;
