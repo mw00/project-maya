@@ -377,6 +377,29 @@ bool rdna_gemm_f32_nn(const float* A, int ldA, int N, int K, const float* X, int
                       long long strideX = 0, long long strideY = 0);
 bool rdna_gemm_bf16_tn(const uint16_t* W, int ldW, int N, int K, const uint16_t* X, int ldX, int T, float* Y, int ldY,
                        float alpha, float beta, cudaStream_t s);
+#else
+inline bool hip_blas_ok() { return true; }
+inline bool rdna_wmma_gpu() { return false; }
+inline bool rdna_gemm_f16_tn(const uint16_t*, int, int, int, const uint16_t*, int, int, float*, int, float, float,
+                             cudaStream_t, int = 1, long long = 0, long long = 0, long long = 0) {
+    return false;
+}
+inline bool rdna_gemm_f16_nn(const uint16_t*, int, int, int, const uint16_t*, int, int, float*, int, float, float,
+                             cudaStream_t) {
+    return false;
+}
+inline bool rdna_gemm_f32_tn(const float*, int, int, int, const float*, int, int, float*, int, float, float,
+                             cudaStream_t, int = 1, long long = 0, long long = 0, long long = 0) {
+    return false;
+}
+inline bool rdna_gemm_f32_nn(const float*, int, int, int, const float*, int, int, float*, int, float, float,
+                             cudaStream_t, int = 1, long long = 0, long long = 0, long long = 0) {
+    return false;
+}
+inline bool rdna_gemm_bf16_tn(const uint16_t*, int, int, int, const uint16_t*, int, int, float*, int, float, float,
+                              cudaStream_t) {
+    return false;
+}
 #endif
 /// A prompt chunk's sums in F16 (tensor parallel): each row of E values to F16 times 2^-s (s >= 0, the smallest that
 /// brings its largest under 2^15: no overflow), the factor 2^s in sc[row]; unpack16 back (h * sc)

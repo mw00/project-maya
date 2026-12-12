@@ -416,6 +416,7 @@ LINE_PATCH = {
 # RDNA3 WMMA GEMM/prefill helpers (hy4_rdna.inc / ds4_rdna_pf.inc) and the K-quants' minimum forms its ROCm build chose;
 # Intel takes NVIDIA's plain side
 KEEP_AMD.update({"src/hy4/hy4_kernels.cu": (1292, 2544, 3558, 4152, 4728),
+                 "src/hy4/hy4_kernels.cuh": (363,),
                  "src/hy4/hy4_model.cu": (639, 2054, 3589, 3706, 8287),
                  "src/hy4/hy4_vision.cu": (410, 439, 731, 760, 774),
                  "src/ds4/ds4_iq.cu": (3, 515, 533, 2172, 2201, 2207, 2525)})
