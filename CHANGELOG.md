@@ -7,7 +7,7 @@ only what changed and starts; the model is not downloaded again.
 ## Unreleased
 
 ### AMD HIP
-- **Experimental Radeon RX 6700 XT (`gfx1031`) and RX 9060 XT (`gfx1200`) support across all models (not validated yet):** enables GPU detection, setup, fit planning and HIP builds for both cards across every Maya model and engine (`maya`, `maya-ds4`, `maya-hy4`, `maya-mm3`, `maya-ik2`, `maya-ling`, `maya-qwen4moe`), with portable non-WMMA kernel fallbacks on RDNA 2 (`gfx1030`/`gfx1031`). Compile-checked on ROCm 7.14; not yet run on real RX 6700 XT or RX 9060 XT hardware.
+- **Experimental Radeon RX 6700 XT (`gfx1031`) and RX 9060 XT (`gfx1200`) support across all models (not validated yet):** enables GPU detection, setup, fit planning and HIP builds for both cards across every Maya model and engine (`maya`, `maya-ds4`, `maya-hy4`, `maya-mm3`, `maya-ik2`, `maya-ling`, `maya-qwen4moe`), with portable non-WMMA kernel fallbacks on RDNA 2 (`gfx1030`/`gfx1031`) and an 8 GB VRAM floor for Inkling 2 Mini on `gfx1200`/`gfx1031` (other AMD cards and Inkling 2 Small keep the 12 GB floor). Compile-checked on ROCm 7.14; not yet run on real RX 6700 XT or RX 9060 XT hardware.
 
 ## v1.2.14 - 2026-12-12
 

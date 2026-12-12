@@ -232,8 +232,7 @@ Hy4-Flash also sets up on an AMD GPU under Windows - a Strix Halo / Gorgon Halo,
 ### Inkling-2-Mini
 
 `./maya.sh --setup --backend hip --model inkling-2-mini` (Linux). Its engine (`maya-ik2`) runs on an RDNA 2 (`gfx1030` / `gfx1031`, portable kernels, not validated yet), RDNA 3 / 3.5 or RDNA 4 (`gfx1200` not validated yet, `gfx1201`)
-GPU with 12 GB of VRAM or more - under 24 GB the experts the card does not hold stay in RAM (about 9 GB
-of RAM with a 12 GB card; the 8 GB RX 9060 XT stays below the 12 GB floor) - or a Strix Halo / Gorgon Halo, whose memory is the RAM and holds the whole model (the
+GPU with 12 GB of VRAM or more (8 GB or more for RX 9060 XT / RX 6700 XT, not validated yet; other AMD cards and Inkling 2 Small keep the 12 GB floor) - under 24 GB the experts the card does not hold stay in RAM (about 13 GB of RAM with an 8 GB card, about 9 GB with a 12 GB card) - or a Strix Halo / Gorgon Halo, whose memory is the RAM and holds the whole model (the
 setup counts what the system leaves, less max(8 GB, 10%)). Run by Maya's team on a
 Radeon 8065S (Gorgon Halo, Ubuntu, ROCm 7.1): text, thinking, tool calls and pictures, the same greedy answers over
 starts; Radeon RX 6700 XT / 6800 / 6900, RX 7000 and RX 9060 XT / 9070 cards build the same engine but have not been run here yet. Older AMD GPUs and AMD
