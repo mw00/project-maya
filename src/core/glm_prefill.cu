@@ -5233,7 +5233,10 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 const double dl = std::chrono::duration<double, std::milli>(tend - tp).count();
                 cudaEventSynchronize(S->ev_c1);
                 float landed = 0.0f, pc = 0.0f, pt = 0.0f;
-                if (cudaEventElapsedTime(&landed, S->ev_c0, S->ev_pready) == cudaSuccess &&
+                const bool pready_ok = cudaEventQuery(S->ev_pready) == cudaSuccess;
+                if (!pready_ok) (void) cudaGetLastError();
+                if (pready_ok &&
+                    cudaEventElapsedTime(&landed, S->ev_c0, S->ev_pready) == cudaSuccess &&
                     cudaEventElapsedTime(&pc, S->ev_c0, S->ev_c1) == cudaSuccess &&
                     cudaEventElapsedTime(&pt, S->ev_pstart, S->ev_pready) == cudaSuccess) {
                     const double cm = pt / pre_n;   // (the copies ran back to back from ev_pstart)
