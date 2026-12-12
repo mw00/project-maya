@@ -1434,7 +1434,17 @@ int run(int argc, char ** argv) {
     // drafting (q4_draft_cal.h): what this start drafts with, measured once on this PC for auto
     q4::drafting_choice dc;
     dc.min_p = a.spec_min_p;
-    if (a.serve) {
+    if (a.serve && a.parallel > 1) {
+        // work_multi() runs plain 1-token batched steps and never invokes spec_decoder (#1661): skip MTP load/cal
+        dc.mtp    = false;
+        dc.lookup = false;
+        dc.window = 0;
+        dc.why    = "disabled under --parallel > 1 (plain batched decoding)";
+        if (a.drafting != "off") {
+            say("maya-qwen4moe: WARNING - --parallel > 1 runs plain batched decoding; --drafting " + a.drafting +
+                " is disabled and MTP weights/KV are not loaded");
+        }
+    } else if (a.serve) {
         q4::drafting_request rq;
         rq.mode         = a.drafting;
         rq.has_mtp      = m->has_mtp();
