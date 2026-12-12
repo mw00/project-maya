@@ -19,6 +19,9 @@
 #include "maya/kernels/exl3.hpp"
 #include "maya/core/glm_req_knobs.hpp"   // glm-dsa request knobs
 #include "maya/kernels/glm_fast.hpp"
+#if defined(MAYA_USE_HIP)
+#include "maya/kernels/glm_hip_hc.hpp"
+#endif
 
 #include "ggml.h"
 
@@ -871,7 +874,12 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                 cw.ans[t - t0] = mt.cpu_ans;
                 cw.out[t - t0] = W.ffn + (size_t) t * E;
             }
-            gf::moe_cpu_wait_rows(cw, T, E, s);
+#if defined(MAYA_USE_HIP)
+            if (W.peer_active)
+                maya::kernels::glm_hip_mb::launch_wait_add_rows(cw, T, E, s);
+            else
+#endif
+                gf::moe_cpu_wait_rows(cw, T, E, s);
         };
         // this layer's scratch claims (word 1 stays sticky): all slots free, or the group's half (words 8 / 9 hold the
         // claim words that leave a group only its own slots free)
@@ -1240,14 +1248,22 @@ bool Glm5Model::fast_window_layers(int64_t p0, int T, std::string& err) {
             h.part = F->part;
             h.counter = F->counter;
             if (!one) {
-                gf::hc(h, s);
+#if defined(MAYA_USE_HIP)
+                if (!maya::kernels::glm_hip_hc::hc(h, s))
+#endif
+                    gf::hc(h, s);
                 continue;
             }
             h.part = W.hc_part + (size_t) t * W.hc_part_n;
             h.counter = (unsigned int*) (W.hc_ctr + (size_t) t * 64);
             hb[t - t0] = h;
         }
-        if (one) gf::hc_rows(hb, n, s);
+        if (one) {
+#if defined(MAYA_USE_HIP)
+            if (!maya::kernels::glm_hip_hc::hc_rows(hb, n, s))
+#endif
+                gf::hc_rows(hb, n, s);
+        }
     };
     static const bool prof = getenv("MAYA_GLM_WIN_PROF") != nullptr;
     const auto mark = [&](const char* nm) {
@@ -1370,8 +1386,62 @@ bool Glm5Model::fast_window_layers(int64_t p0, int T, std::string& err) {
             W.peer_active = true;
             if (!F->helper.peer_launch(T, (uint32_t) (F->expected + 1), err)) return false;
         }
-        for (int il = l0_; il < l1_; ++il)
-            if (!pre(il, 0, T, 0, 0)) return false;
+        static const bool win_graph_env = [] {
+            const char* v = getenv("MAYA_GLM_WIN_GRAPH");
+#if defined(MAYA_USE_HIP) && !defined(_WIN32)
+            return v == nullptr || std::atoi(v) != 0;
+#else
+            return v != nullptr && std::atoi(v) != 0;
+#endif
+        }();
+        bool wgraphs = win_graph_env && !F->win_graph_broken && !prof && !W.per_token &&
+                       cap_d_ == nullptr && !ablating() && (!tp_on() || tp_p2p_on()) &&
+                       glmknob::get(glmknob::GraphsOff, 0) == 0;
+        const auto wgraph_fallback = [&](std::string& e) -> bool {
+            if (!F->win_graphs.capture_failed) return false;
+            F->win_graphs.capture_failed = false;
+            F->win_graph_broken = true;
+            wgraphs = false;
+            std::fprintf(stderr, "glm window graphs: capture failed (%s) - running windows directly\n", e.c_str());
+            e.clear();
+            return true;
+        };
+        for (int il = l0_; il < l1_; ++il) {
+            const auto& Ly = F->L[(size_t) il];
+            if (wgraphs && Ly.recr) {
+                bool replayed = false;
+                const glmfast::LayerGraphs::Key key{F->cpu_plan, W.R[rc_in[(size_t) (il - l0_)]],
+                                                    W.R[rc_mid[(size_t) (il - l0_)]], F->all_resident,
+                                                    F->all_vram_or_helper, win_peer, T, false, -1, -1.0f, -1};
+                if (!F->win_graphs.enqueue(il, key, s, F->expected, Ly.moe ? (uint64_t) T : 0ull,
+                                           [&]() { return pre(il, 0, T, 0, 0); }, replayed, err)) {
+                    if (!wgraph_fallback(err)) return false;
+                    if (!pre(il, 0, T, 0, 0)) return false;
+                }
+            } else if (wgraphs && !Ly.recr) {
+                const int k = il - l0_;
+                hc_rows(il, true, rc_in[(size_t) k], 0, T);
+                mark("hc");
+                if (!fast_dsa_window(il, p0, 0, T, err)) return false;
+                const auto ffn_win = [&]() -> bool {
+                    hc_rows(il, false, rc_mid[(size_t) k], 0, T);
+                    mark("hc");
+                    if (!Ly.moe) return pre(il, 0, T, 0, 0);   // (all DSA layers on GLM-5.3-Flash are MoE)
+                    return fast_moe_window(il, 0, T, 0, 0, err);
+                };
+                bool replayed = false;
+                const glmfast::LayerGraphs::Key key{F->cpu_plan, W.R[rc_in[(size_t) k]],
+                                                    W.R[rc_mid[(size_t) k]], F->all_resident,
+                                                    F->all_vram_or_helper, win_peer, T, false, -1, -1.0f, -1};
+                if (!F->win_graphs.enqueue(il + 100, key, s, F->expected, Ly.moe ? (uint64_t) T : 0ull,
+                                           ffn_win, replayed, err)) {
+                    if (!wgraph_fallback(err)) return false;
+                    if (!ffn_win()) return false;
+                }
+            } else {
+                if (!pre(il, 0, T, 0, 0)) return false;
+            }
+        }
     }
     // the last layer's write half: R (in the other buffer) = post x ffn + comb . R
     const int rc = rc_in[(size_t) (l1_ - l0_)];

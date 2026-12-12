@@ -23,6 +23,9 @@
 #include "maya/core/expert_cache.hpp"
 #include "maya/core/glm_helper_link.hpp"
 #include "maya/core/glm_model.hpp"
+#if defined(MAYA_USE_HIP)
+#include "maya/kernels/glm_hip_hc.hpp"
+#endif
 #include "maya/core/glm_dsa_split.hpp"   // glm-dsa B6.3
 #include "maya/core/glm_dsa_spec.hpp"   // glm-dsa B11.2 / B11.3
 #include "maya/core/glm_ngram_draft.hpp"   // glm-dsa B14.13
@@ -5567,6 +5570,12 @@ void Glm5Model::fast_destroy() {
                      (unsigned long long) F->kda_graphs.replays,
                      (unsigned long long) F->kda_graphs.invalidations);
     F->kda_graphs.clear();   // before the graph's buffers and streams are freed
+    if (F->win_graphs.captures || F->win_graphs.replays)
+        std::fprintf(stderr, "glm window graphs: %llu captures, %llu replays, %llu invalidations\n",
+                     (unsigned long long) F->win_graphs.captures,
+                     (unsigned long long) F->win_graphs.replays,
+                     (unsigned long long) F->win_graphs.invalidations);
+    F->win_graphs.clear();
     for (auto& R : F->rc)
         if (R.base && R.registered) numa_pinned_free(R.base, (size_t) R.n * R.stride);
         else
@@ -7889,7 +7898,12 @@ bool Glm5Model::fast_moe_experts(int il, const MoeIo& io, bool pred, int n_ah, c
     }
     // the CPU lane's experts last: the device's own down rows ran while the CPU worked (none: all in VRAM)
     if (lane && !empty && !moe_defer_wait_) {
-        gf::moe_cpu_wait(md, g.n_embd, io.ffn, s);
+#if defined(MAYA_USE_HIP)
+        if (md.peer_req != nullptr)
+            maya::kernels::glm_hip_mb::launch_wait_add_one(md.cpu_seq, (const gf::CpuAnswer*) md.cpu_ans, io.ffn, g.n_embd, s);
+        else
+#endif
+            gf::moe_cpu_wait(md, g.n_embd, io.ffn, s);
         if (F->prof_on) F->mark("moe_cpu_wait");
     }
     if (pf && pf_at == 2) issue_prefetch();
@@ -8027,7 +8041,10 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
         h.part = F->part;
         h.counter = F->counter;
         if (il != l0_) ablate(F->ffn, 1, s);   // (--ablate: the previous FFN's write loses the direction)
-        gf::hc(h, s);
+#if defined(MAYA_USE_HIP)
+        if (!maya::kernels::glm_hip_hc::hc(h, s))
+#endif
+            gf::hc(h, s);
         if (F->prof_on) F->mark("hc_attn");
         if (il != l0_) std::swap(Rc, Ro);
         // Rc: the layer's input - the DFlash drafter's feature when it reads this layer
@@ -8105,7 +8122,10 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
             hf.w_base = Ly.hc_ffn_base;
             hf.norm_w = Ly.ffn_norm;
             ablate(F->mixer, 1, s);   // (--ablate: the mixer's write)
-            gf::hc(hf, s);
+#if defined(MAYA_USE_HIP)
+            if (!maya::kernels::glm_hip_hc::hc(hf, s))
+#endif
+                gf::hc(hf, s);
             if (F->prof_on) F->mark("hc_ffn");
             std::swap(Rc, Ro);
             if (dumps) {

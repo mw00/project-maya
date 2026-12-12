@@ -322,6 +322,7 @@ private:
     float* peer_plan_w_d_ = nullptr;
     uint8_t* peer_xq_d_ = nullptr;
     uint8_t* peer_hq_d_ = nullptr;
+    float* peer_out_d_ = nullptr;
     int* peer_skip_d_ = nullptr;
     std::vector<maya::kernels::glm_hip_mb::PeerLayerDesc> peer_layers_;
     CapturedGraph peer_graph_[maya::kernels::glm_hip_mb::kMaxTok + 1];

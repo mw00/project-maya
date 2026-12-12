@@ -42,7 +42,10 @@ void launch_wait_setup(const PeerMailbox* mb_hlp, const uint32_t* base_seq_d,
                        uint64_t* plan_ptr_d, float* plan_w_d,
                        uint8_t* xq_dst_d, int* skip_d, cudaStream_t s);
 void launch_signal_done(PeerMailbox* mb_hlp, const uint32_t* base_seq_d,
-                        int layer_idx, int T, cudaStream_t s);
+                        int layer_idx, int T, const float* out_src_d, int n_embd, cudaStream_t s);
+void launch_wait_add_one(const unsigned int* seq_d, const glmf::CpuAnswer* ans,
+                         float* out, int n_embd, cudaStream_t s);
+void launch_wait_add_rows(const glmf::CpuWaitRows& w, int T, int n_embd, cudaStream_t s);
 #endif
 
 } // namespace maya::kernels::glm_hip_mb

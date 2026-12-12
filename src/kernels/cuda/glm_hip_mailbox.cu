@@ -59,29 +59,97 @@ peer_wait_setup_kernel(const PeerMailbox* __restrict__ mb, const uint32_t* __res
         plan_w_d[tid] = (i < ne) ? r->w[i] : 0.0f;
     }
 
-    // Stage block_q8_1 activations from coherent system memory into L2-cached Halo VRAM
-    // so moe_gate_up reads xq from L2 instead of uncached system memory.
-    const int nwords = xq_bytes >> 2;
+    // Stage block_q8_1 activations from coherent system memory into L2-cached Halo VRAM.
+    // Use volatile 64-bit loads (glc) so all wavefronts bypass L0/L1 and observe fresh lead writes.
+    const int nq = xq_bytes >> 3;
     for (int t = 0; t < T; ++t) {
         if (s_ne[t] == 0) continue;
-        const uint32_t* src = (const uint32_t*) mb->req[t].xq;
-        uint32_t* dst = (uint32_t*) (xq_dst_d + (size_t) t * (size_t) xq_bytes);
-        for (int w = tid; w < nwords; w += blockDim.x) dst[w] = src[w];
+        const volatile uint64_t* src = (const volatile uint64_t*) mb->req[t].xq;
+        uint64_t* dst = (uint64_t*) (xq_dst_d + (size_t) t * (size_t) xq_bytes);
+        for (int w = tid; w < nq; w += blockDim.x) dst[w] = src[w];
     }
 }
 
-__global__ void __launch_bounds__(32)
+using v4f = float __attribute__((vector_size(16)));
+
+// One block per token: copy L2-cached Halo output -> coherent mailbox ans[t].part in coalesced float4 bursts,
+// then system-fence and publish ans[t].seq.
+__global__ void __launch_bounds__(256)
 peer_signal_done_kernel(PeerMailbox* __restrict__ mb, const uint32_t* __restrict__ base_seq_d,
-                        int layer_idx, int T) {
-    if (threadIdx.x != 0) return;
-    const uint32_t base = *base_seq_d + (uint32_t) (layer_idx * T);
-    __threadfence_system();
-    for (int t = 0; t < T; ++t) {
-        if (((const volatile PeerReq*) &mb->req[t])->ne > 0) {
-            mb->ans[t].seq = base + (uint32_t) t;
-        }
+                        int layer_idx, int T, const float* __restrict__ out_src_d, int n_embd) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (t >= T) return;
+    __shared__ int32_t s_ne;
+    __shared__ uint32_t s_seq;
+    if (tid == 0) {
+        s_ne = ((const volatile PeerReq*) &mb->req[t])->ne;
+        s_seq = *base_seq_d + (uint32_t) (layer_idx * T + t);
     }
+    __syncthreads();
+    if (s_ne <= 0) return;
+
+    const int n4 = n_embd >> 2;
+    const v4f* src = (const v4f*) (out_src_d + (size_t) t * (size_t) n_embd);
+    volatile v4f* dst = (volatile v4f*) mb->ans[t].part;
+    for (int i = tid; i < n4; i += blockDim.x) dst[i] = src[i];
     __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        mb->ans[t].seq = s_seq;
+        __threadfence_system();
+    }
+}
+
+// Lead GPU wait + vectorized uncached (glc) float4 add (1024 threads => 1 coalesced 16-byte TB5 read/thread).
+__global__ void __launch_bounds__(1024)
+peer_wait_add_one_kernel(const unsigned int* __restrict__ seq_d, const glmf::CpuAnswer* __restrict__ r,
+                         float* __restrict__ out, int n_embd) {
+    __shared__ unsigned int s_need;
+    const int tid = threadIdx.x;
+    if (tid == 0) s_need = *seq_d;
+    __syncthreads();
+    if (s_need == 0u) return;
+    if (tid == 0) {
+        const long long t0 = clock64();
+        while (r->seq != s_need) {
+            if ((clock64() - t0) > (1ll << 36)) break;
+        }
+        __threadfence_system();
+    }
+    __syncthreads();
+    const int n4 = n_embd >> 2;
+    const volatile v4f* src = (const volatile v4f*) r->part;
+    v4f* dst = (v4f*) out;
+    for (int i = tid; i < n4; i += blockDim.x) {
+        const v4f a = src[i];
+        dst[i] = dst[i] + a;
+    }
+}
+
+__global__ void __launch_bounds__(1024)
+peer_wait_add_rows_kernel(glmf::CpuWaitRows w, int n_embd) {
+    __shared__ unsigned int s_need;
+    const int r = blockIdx.x, tid = threadIdx.x;
+    if (tid == 0) s_need = *w.seq[r];
+    __syncthreads();
+    if (s_need == 0u) return;
+    const glmf::CpuAnswer* a = (const glmf::CpuAnswer*) w.ans[r];
+    if (tid == 0) {
+        const long long t0 = clock64();
+        while (a->seq != s_need) {
+            if ((clock64() - t0) > (1ll << 36)) break;
+        }
+        __threadfence_system();
+    }
+    __syncthreads();
+    const int n4 = n_embd >> 2;
+    const volatile v4f* src = (const volatile v4f*) a->part;
+    v4f* dst = (v4f*) w.out[r];
+    for (int i = tid; i < n4; i += blockDim.x) {
+        const v4f v = src[i];
+        dst[i] = dst[i] + v;
+    }
 }
 
 } // namespace
@@ -107,8 +175,18 @@ void launch_wait_setup(const PeerMailbox* mb_hlp, const uint32_t* base_seq_d,
 }
 
 void launch_signal_done(PeerMailbox* mb_hlp, const uint32_t* base_seq_d,
-                        int layer_idx, int T, cudaStream_t s) {
-    peer_signal_done_kernel<<<1, 32, 0, s>>>(mb_hlp, base_seq_d, layer_idx, T);
+                        int layer_idx, int T, const float* out_src_d, int n_embd, cudaStream_t s) {
+    peer_signal_done_kernel<<<(unsigned) T, 256, 0, s>>>(mb_hlp, base_seq_d, layer_idx, T, out_src_d, n_embd);
+}
+
+void launch_wait_add_one(const unsigned int* seq_d, const glmf::CpuAnswer* ans,
+                         float* out, int n_embd, cudaStream_t s) {
+    peer_wait_add_one_kernel<<<1, 1024, 0, s>>>(seq_d, ans, out, n_embd);
+}
+
+void launch_wait_add_rows(const glmf::CpuWaitRows& w, int T, int n_embd, cudaStream_t s) {
+    if (T < 1 || T > glmf::kMaxMvNt) return;
+    peer_wait_add_rows_kernel<<<(unsigned) T, 1024, 0, s>>>(w, n_embd);
 }
 
 } // namespace maya::kernels::glm_hip_mb

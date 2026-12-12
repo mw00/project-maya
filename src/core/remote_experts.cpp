@@ -1085,6 +1085,7 @@ void GlmExpertHelper::peer_close() {
             if (peer_plan_w_d_ != nullptr) cudaFree(peer_plan_w_d_);
             if (peer_xq_d_ != nullptr) cudaFree(peer_xq_d_);
             if (peer_hq_d_ != nullptr) cudaFree(peer_hq_d_);
+            if (peer_out_d_ != nullptr) cudaFree(peer_out_d_);
             if (peer_skip_d_ != nullptr) cudaFree(peer_skip_d_);
             if (peer_stream_ != nullptr) cudaStreamDestroy(peer_stream_);
         }
@@ -1097,6 +1098,7 @@ void GlmExpertHelper::peer_close() {
     peer_plan_w_d_ = nullptr;
     peer_xq_d_ = nullptr;
     peer_hq_d_ = nullptr;
+    peer_out_d_ = nullptr;
     peer_skip_d_ = nullptr;
     peer_layers_.clear();
     peer_graph_failed_ = false;
@@ -1143,6 +1145,7 @@ bool GlmExpertHelper::peer_open(int lead_dev, const std::vector<maya::kernels::g
         cudaMalloc((void**) &peer_plan_w_d_, (size_t) mb::kMaxTok * 8 * sizeof(float)) != cudaSuccess ||
         cudaMalloc((void**) &peer_xq_d_, (size_t) mb::kMaxTok * xq_bytes) != cudaSuccess ||
         cudaMalloc((void**) &peer_hq_d_, (size_t) mb::kMaxTok * hq_bytes) != cudaSuccess ||
+        cudaMalloc((void**) &peer_out_d_, (size_t) mb::kMaxTok * (size_t) n_embd_ * sizeof(float)) != cudaSuccess ||
         cudaMalloc((void**) &peer_skip_d_, sizeof(int)) != cudaSuccess) {
         (void) cudaGetLastError();
         peer_close();
@@ -1170,7 +1173,6 @@ bool GlmExpertHelper::peer_launch(int T, uint32_t base_seq, std::string& err) {
         err = "glm helper peer_launch: invalid state or T";
         return false;
     }
-    if (integrated_) g_warm.touch(device_);
     DeviceScope hs(device_);
     if (!hs.ok) {
         err = hs.error(device_);
@@ -1187,7 +1189,7 @@ bool GlmExpertHelper::peer_launch(int T, uint32_t base_seq, std::string& err) {
         mm.mt_xq_s = (unsigned int) (xq_bytes / 36);
         mm.mt_hq_s = (unsigned int) (hq_bytes / 36);
         mm.mt_sh_hq_s = 0;
-        mm.mt_out_s = (unsigned int) (sizeof(gf::CpuAnswer) / sizeof(float));
+        mm.mt_out_s = (unsigned int) n_embd_;
         mm.mt_cpu_s = 0;
         mm.mt_dedup = 0;
         for (int idx = 0; idx < (int) peer_layers_.size(); ++idx) {
@@ -1198,17 +1200,17 @@ bool GlmExpertHelper::peer_launch(int T, uint32_t base_seq, std::string& err) {
                 gf::moe_gate_up(L.gu_type, mm, 8, n_embd_, L.n_ff, L.limit, peer_xq_d_, peer_hq_d_,
                                 nullptr, 0, nullptr, 0, nullptr, peer_stream_);
                 gf::moe_down(L.d_type, mm, 8, n_embd_, L.n_ff, L.down_off, peer_hq_d_, nullptr,
-                             peer_mb_hlp_->ans[0].part, peer_stream_);
+                             peer_out_d_, peer_stream_);
             } else {
                 if (!gf::moe_experts_multi(L.gu_type, L.d_type, mm, 8, n_embd_, L.n_ff, L.limit, L.down_off,
                                            peer_xq_d_, peer_hq_d_, nullptr, 0, nullptr, 0, nullptr,
-                                           peer_mb_hlp_->ans[0].part, peer_stream_)) {
+                                           peer_out_d_, peer_stream_)) {
                     gf::set_skip(nullptr);
                     err = "glm helper peer_launch: moe_experts_multi unsupported types";
                     return false;
                 }
             }
-            mb::launch_signal_done(peer_mb_hlp_, peer_base_seq_d_, idx, T, peer_stream_);
+            mb::launch_signal_done(peer_mb_hlp_, peer_base_seq_d_, idx, T, peer_out_d_, n_embd_, peer_stream_);
         }
         gf::set_skip(nullptr);
         return true;

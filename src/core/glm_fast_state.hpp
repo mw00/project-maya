@@ -1173,6 +1173,8 @@ struct Glm5Model::FastState {
     bool kda_graph_on = false;       // this token's layers go through kda_graphs (fast_layers, MAYA_GLM_KDA_GRAPH)
     bool kda_graph_broken = false;   // a capture failed once: direct launches for this engine's life
     glmfast::LayerGraphs kda_graphs;
+    bool win_graph_broken = false;   // verify-window graph capture failed once: direct launches for this engine's life
+    glmfast::LayerGraphs win_graphs;
     std::vector<cudaEvent_t> pev;
     std::vector<const char*> pname;
     size_t pn = 0;
