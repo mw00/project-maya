@@ -1205,8 +1205,10 @@ bool GlmExpertHelper::peer_launch(int T, uint32_t base_seq, std::string& err) {
             mb::launch_wait_setup(peer_mb_hlp_, peer_base_seq_d_, idx, T, xq_bytes,
                                   peer_plan_ptr_d_, peer_plan_w_d_, peer_xq_d_, peer_skip_d_, peer_stream_);
             if (T == 1) {
-                gf::moe_gate_up(L.gu_type, mm, 8, n_embd_, L.n_ff, L.limit, peer_xq_d_, peer_hq_d_,
-                                nullptr, 0, nullptr, 0, nullptr, peer_stream_);
+                if (!maya::kernels::glm_hip_down::moe_gate_up_dedup(L.gu_type, mm, 8, n_embd_, L.n_ff, L.limit,
+                                                                    peer_xq_d_, peer_hq_d_, peer_stream_))
+                    gf::moe_gate_up(L.gu_type, mm, 8, n_embd_, L.n_ff, L.limit, peer_xq_d_, peer_hq_d_,
+                                    nullptr, 0, nullptr, 0, nullptr, peer_stream_);
                 if (!maya::kernels::glm_hip_down::moe_down(L.d_type, mm, 8, n_embd_, L.n_ff, L.down_off,
                                                            peer_hq_d_, nullptr, peer_out_d_, peer_stream_))
                     gf::moe_down(L.d_type, mm, 8, n_embd_, L.n_ff, L.down_off, peer_hq_d_, nullptr,
@@ -1296,8 +1298,10 @@ bool GlmExpertHelper::peer_launch_draft(uint32_t seq, std::string& err) {
         mm.mt_dedup = 0;
         mb::launch_wait_setup(peer_mb_hlp_, peer_base_seq_d_, 0, 1, xq_bytes,
                               peer_plan_ptr_d_, peer_plan_w_d_, peer_xq_d_, peer_skip_d_, peer_stream_);
-        gf::moe_gate_up(L.gu_type, mm, 8, n_embd_, L.n_ff, L.limit, peer_xq_d_, peer_hq_d_,
-                        nullptr, 0, nullptr, 0, nullptr, peer_stream_);
+        if (!maya::kernels::glm_hip_down::moe_gate_up_dedup(L.gu_type, mm, 8, n_embd_, L.n_ff, L.limit,
+                                                            peer_xq_d_, peer_hq_d_, peer_stream_))
+            gf::moe_gate_up(L.gu_type, mm, 8, n_embd_, L.n_ff, L.limit, peer_xq_d_, peer_hq_d_,
+                            nullptr, 0, nullptr, 0, nullptr, peer_stream_);
         if (!maya::kernels::glm_hip_down::moe_down(L.d_type, mm, 8, n_embd_, L.n_ff, L.down_off,
                                                    peer_hq_d_, nullptr, peer_out_d_, peer_stream_))
             gf::moe_down(L.d_type, mm, 8, n_embd_, L.n_ff, L.down_off, peer_hq_d_, nullptr,

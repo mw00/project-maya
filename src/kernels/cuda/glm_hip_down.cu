@@ -454,6 +454,31 @@ __device__ __forceinline__ void gu_iq2xxs_run(const uint8_t* blob, size_t rb, in
 }
 
 __global__ void __launch_bounds__(512)
+moe_gate_up_iq2xxs_t1_kernel(glmf::MoeDev d, int k, int n_embd, int n_ff, float limit,
+                             const block_q8_1* __restrict__ xq, block_q8_1* __restrict__ hq) {
+    if (d.skip != nullptr && *d.skip) return;
+    const int u = (int) blockIdx.x;
+    const int chunk = (int) blockIdx.y;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const uint64_t p = d.plan_ptr[u];
+    if (p == 0ull) return;
+
+    __shared__ uint64_t s_tab[256];
+    __shared__ float sg[1][32], su[1][32];
+    if (tid < 256) s_tab[tid] = iq2xxs_grid[tid];
+    __syncthreads();
+
+    const uint8_t s_tok[1] = {0};
+    const uint8_t s_ei[1] = {(uint8_t) u};
+    const uint8_t* blob = (const uint8_t*) p;
+    const size_t rb = (size_t) (n_embd / 256) * sizeof(block_iq2_xxs);
+    const int r0 = chunk * 32 + warp * 2;
+    const int nq = n_embd / 32;
+    gu_iq2xxs_run<1>(blob, rb, r0, nq, lane, warp, chunk, n_ff, limit, s_tab, xq, d.mt_xq_s, hq, d.mt_hq_s,
+                     s_tok, s_ei, sg, su);
+}
+
+__global__ void __launch_bounds__(512)
 moe_gate_up_iq2xxs_dedup_kernel(glmf::MoeDev d, int k, int n_embd, int n_ff, float limit,
                                 const block_q8_1* __restrict__ xq, block_q8_1* __restrict__ hq) {
     if (d.skip != nullptr && *d.skip) return;
@@ -582,9 +607,15 @@ bool moe_down_multi(int d_type, const glmf::MoeDev& d, int k, int n_embd, int n_
 
 bool moe_gate_up_dedup(int gu_type, const glmf::MoeDev& d, int k, int n_embd, int n_ff, float limit,
                        const void* xq, void* hq, cudaStream_t s) {
-    if (!dedup_enabled() || gu_type != 16 || d.mt_T < 2 || d.mt_T > 4 || k > 8 ||
+    if (!dedup_enabled() || gu_type != 16 || d.mt_T < 1 || d.mt_T > 4 || k > 8 ||
         (n_embd % 256 != 0) || (n_ff % 32 != 0))
         return false;
+    if (d.mt_T == 1) {
+        const dim3 grid((unsigned) k, (unsigned) (n_ff / 32));
+        moe_gate_up_iq2xxs_t1_kernel<<<grid, 512, 0, s>>>(d, k, n_embd, n_ff, limit,
+                                                          (const block_q8_1*) xq, (block_q8_1*) hq);
+        return true;
+    }
     const dim3 grid((unsigned) (d.mt_T * k), (unsigned) (n_ff / 32));
     moe_gate_up_iq2xxs_dedup_kernel<<<grid, 512, 0, s>>>(d, k, n_embd, n_ff, limit,
                                                          (const block_q8_1*) xq, (block_q8_1*) hq);
