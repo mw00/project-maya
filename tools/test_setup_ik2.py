@@ -857,6 +857,26 @@ class Steps(unittest.TestCase):
         self.assertIn("maya-ik2", maya.ENGINE_TARGETS)
         self.assertEqual(maya.bench_exe(cfg), maya.IK2_EXE)
 
+    def test_intel_config_omits_oneapi_device_selector(self):
+        d, gguf = self.files()
+        tok = d / "maya-ik2/tokenizer"
+        tok.mkdir(parents=True)
+        pc = {"backend": "intel", "gpus": [{"index": 0, "name": "Intel(R) Arc(TM) B580 Graphics", "vram_gb": 12.0}]}
+        with patch.object(maya, "ROOT", self.root), \
+                patch.object(maya, "write_run_script", lambda p, port: p.with_name("run-" + p.stem + ".sh")):
+            p = maya.write_config_ik2(args(backend="intel"), pc, {}, gguf, tok, 32768, self.root / "models", d)
+        cfg = json.loads(p.read_text(encoding="utf-8"))
+        self.assertEqual(cfg["env"]["SYCL_CACHE_PERSISTENT"], "1")
+        self.assertEqual(cfg["env"]["ZES_ENABLE_SYSMAN"], "1")
+        self.assertNotIn("ONEAPI_DEVICE_SELECTOR", cfg["env"])
+        # Explicit --env override is still preserved
+        with patch.object(maya, "ROOT", self.root), \
+                patch.object(maya, "write_run_script", lambda p, port: p.with_name("run-" + p.stem + ".sh")):
+            p = maya.write_config_ik2(args(backend="intel", env=["ONEAPI_DEVICE_SELECTOR=level_zero:0"]),
+                                      pc, {}, gguf, tok, 32768, self.root / "models", d)
+        cfg = json.loads(p.read_text(encoding="utf-8"))
+        self.assertEqual(cfg["env"]["ONEAPI_DEVICE_SELECTOR"], "level_zero:0")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1057,8 +1057,9 @@ class Config(TempDir):
         self.assertEqual(cfg["gpu"], [2])                                        # (the GPUs stay: the page's fit)
         intel = {"backend": "intel", "gpus": [{"index": 0, "vram_gb": 12.0}]}
         _, cfg = self.write(args(), pc=intel, drafting="off", build="cpu")       # (no --backend sycl in the program)
-        for k, v in maya.INTEL_RUNTIME_ENV.items():
-            self.assertEqual(cfg["env"][k], v)
+        self.assertEqual(cfg["env"]["SYCL_CACHE_PERSISTENT"], "1")
+        self.assertEqual(cfg["env"]["ZES_ENABLE_SYSMAN"], "1")
+        self.assertNotIn("ONEAPI_DEVICE_SELECTOR", cfg["env"])
         self.assertNotIn("--backend", cfg["args"])
         self.assertEqual(cfg["args"][cfg["args"].index("--drafting") + 1], "off")
         with mock.patch.object(Q4S, "ENGINE_BACKENDS", ("cpu", "sycl")):         # (once the SYCL path is in the program)
@@ -1774,7 +1775,9 @@ class FakeInstall(TempDir):
         cfg = json.loads(got.read_text(encoding="utf-8"))
         self.assertEqual(cfg["args"][cfg["args"].index("--drafting") + 1], "off")
         self.assertNotIn("--mmproj", cfg["args"])
-        self.assertEqual(cfg["env"]["ONEAPI_DEVICE_SELECTOR"], "level_zero:gpu")
+        self.assertEqual(cfg["env"]["SYCL_CACHE_PERSISTENT"], "1")
+        self.assertEqual(cfg["env"]["ZES_ENABLE_SYSMAN"], "1")
+        self.assertNotIn("ONEAPI_DEVICE_SELECTOR", cfg["env"])
 
     def test_the_check_preview(self):
         with mock.patch.object(maya, "mem_gb", return_value=(64.0, 60.0)), \

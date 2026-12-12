@@ -13714,9 +13714,8 @@ def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, m
     #  18,432 of them again, from the files, at the start; a 2-GPU discrete + APU split warms the discrete GPU's tier)
     apu_small = small and ngpu == 1 and any(g.get("unified_memory") or hip_unified_memory(g) for g in pc.get("gpus") or [])
     intel = pc.get("backend") == "intel"
-    if intel:   # (the Arc card through Level Zero, the kernels the driver compiled kept between starts, its memory read)
-        for k, v in (("ONEAPI_DEVICE_SELECTOR", "level_zero:gpu"), ("SYCL_CACHE_PERSISTENT", "1"),
-                     ("ZES_ENABLE_SYSMAN", "1")):
+    if intel:   # (the kernels the driver compiled kept between starts, its memory read; auto-selects Level Zero GPU)
+        for k, v in (("SYCL_CACHE_PERSISTENT", "1"), ("ZES_ENABLE_SYSMAN", "1")):
             env.setdefault(k, v)
     if not apu_small and (intel or IK2F.plan_gpus(vrams, ctx, env["IK2_KV"], ik2_size(a))["layout"] != "resident") and \
             profile.is_file():
@@ -14644,8 +14643,8 @@ def write_config_qwen4moe(a, pc: dict, meta: dict, first: Path, tok: Path, ctx: 
            "log": str(cfg_path.with_suffix(".log"))}
     kept += keep_server_settings(cfg, old, a)
     env = dict(old.get("env") or {})
-    if pc.get("backend") == "intel":                   # (the Arc card through Level Zero, its kernels kept between starts)
-        for k, v in INTEL_RUNTIME_ENV.items():
+    if pc.get("backend") == "intel":   # (q4s_ctx prefers Level Zero GPU and falls back cleanly without ONEAPI_DEVICE_SELECTOR)
+        for k, v in (("SYCL_CACHE_PERSISTENT", "1"), ("ZES_ENABLE_SYSMAN", "1")):
             env.setdefault(k, v)
     env.update(parse_env(getattr(a, "env", None) or []))
     if env:
