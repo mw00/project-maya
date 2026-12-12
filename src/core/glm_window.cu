@@ -48,7 +48,11 @@ namespace {
 static bool win_kda_fused_env() {
     static const bool v = [] {
         const char* e = getenv("MAYA_GLM_WIN_KDA_FUSED");
+#if defined(MAYA_USE_HIP)
+        return e == nullptr || std::atoi(e) != 0;
+#else
         return e != nullptr && std::atoi(e) != 0;
+#endif
     }();
     return v;
 }
@@ -147,7 +151,11 @@ static bool enable_peer_cached(int dst_dev, int src_dev) {
 // MAYA_GLM_WIN_HC_ROWS=1 turns it on on any NVIDIA card, =0 off (A/B).  Not on AMD.
 bool win_hc_rows() {
 #if defined(MAYA_USE_HIP)
-    return false;
+    static const bool on = [] {
+        const char* v = getenv("MAYA_GLM_WIN_HC_ROWS");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
 #else
     static std::atomic<int> cache[64];
     int dev = 0;
@@ -904,7 +912,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                                         cudaMemcpyDeviceToDevice, s);
                 }
             }
-            if (!F->all_resident && !win_all_cpu_now) {
+            if (!F->all_resident && !F->all_vram_or_helper && !win_all_cpu_now) {
                 if (overlap_fetch) {
                     cudaEventRecord(W.ev_routed, s);
                     cudaStreamWaitEvent(W.fetch_s, W.ev_routed, 0);
@@ -932,7 +940,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                     const char* v = getenv("MAYA_GLM_WARM");
                     return v == nullptr || std::atoi(v) != 0;
                 }();
-                if (!F->all_resident && !(F->ram_resident && warm_checked && win_all_cpu_now)) {
+                if (!F->all_resident && !F->all_vram_or_helper && !(F->ram_resident && warm_checked && win_all_cpu_now)) {
                     gf::moe_wait(mt, E, s);
                     gf::moe_fetch(mt, g.n_exp_used, Ly.blob, s);
                 }
@@ -1136,7 +1144,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                       lane ? F->cpu_plan : 0ull, promote_min, 0, 0, 0, nullptr, 0, 8, 0.0f, 0.0f, 0, true,
                       g.arch == GlmArch::GlmDsa ? gf::kRouteNormHf : gf::kRouteNormClamp);   // glm-dsa L1-4 (B5.1)
         ++F->expected;
-        if (!F->all_resident) {
+        if (!F->all_resident && !F->all_vram_or_helper) {
             gf::moe_wait(md, E, s);
             gf::moe_fetch(md, g.n_exp_used, Ly.blob, s);
         }

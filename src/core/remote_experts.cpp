@@ -133,7 +133,11 @@ struct HelperWarm {
     static int mode() {
         static const int m = [] {
             const char* v = std::getenv("MAYA_GLM_HELPER_WARM");
+#if defined(MAYA_USE_HIP)
+            return v == nullptr ? 1 : v[0] == 'a' ? -1 : std::atoi(v);
+#else
             return v == nullptr || v[0] == 'a' ? -1 : std::atoi(v);
+#endif
         }();
         return m;
     }
@@ -929,6 +933,7 @@ bool GlmExpertHelper::start(const maya::kernels::exl3::ExpertLayout* xl, int gu_
         claim.keep = true;
         return true;
     }
+    if (integrated_) g_warm.touch(device_);
     DeviceScope scope(device_);
     if (!scope.ok) { err = scope.error(device_); return false; }
     const auto t0 = std::chrono::steady_clock::now();

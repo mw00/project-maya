@@ -2133,6 +2133,7 @@ bool Glm5Model::lend_tail(size_t limit, uint64_t& moved, uint64_t& dropped, std:
         std::vector<char> parked;   // (keys parked by this lending: never its victims - one table edit per key)
         const auto park = [&](int il, int s, int key) -> bool {
             if (lend_drop || F->layer_rc[(size_t) il] < 0) return false;
+            if (F->ram_of[(size_t) key] >= 0) return true;   // already in RAM tier (e.g. integrated helper alias)
             if (parked.empty()) parked.assign(F->cnt.size(), 0);
             auto& R = F->rc[(size_t) F->layer_rc[(size_t) il]];
             int rs = -1;
@@ -2277,6 +2278,35 @@ bool Glm5Model::prefill_return(std::string& err) {
         for (int s = P.n_main; s < P.n; ++s)
             if (P.st[(size_t) s] == FastState::kLent) P.st[(size_t) s] = FastState::kFree;
     }
+    // Integrated helper: absorb any VRAM experts parked in RAM during lending so decode never falls back to CPU/PCIe.
+    if (F->helper.integrated() && F->helper_owned_d != nullptr) {
+        bool changed = false;
+        const int NE = g_.n_expert;
+        for (int il = l0_; il < lt_; ++il) {
+            const auto& ly = F->L[(size_t) il];
+            if (!ly.moe || ly.exl3) continue;
+            const int rc = F->layer_rc[(size_t) il];
+            if (rc < 0) continue;
+            auto& R = F->rc[(size_t) rc];
+            for (int e = 0; e < NE; ++e) {
+                const int key = il * NE + e;
+                if (F->slot_of[(size_t) key] >= 0 || F->helper.owns(key)) continue;
+                const int rs = F->ram_of[(size_t) key];
+                if (rs < 0 || R.st[(size_t) rs] != FastState::kRHold) continue;
+                if (R.stride > F->helper.available()) continue;
+                if (F->helper.insert(key, R.slot((size_t) rs), ly.blob, R.stride, err)) {
+                    R.st[(size_t) rs] = FastState::kRHelper;
+                    changed = true;
+                }
+            }
+        }
+        if (changed) {
+            if (!glmfast::cuda_ok(cudaMemcpy(F->helper_owned_d, F->helper.owners().data(), (size_t) F->n_keys,
+                                             cudaMemcpyHostToDevice), "glm return helper ownership", err))
+                return false;
+        }
+    }
+    F->check_resident(l0_, lt_, g_.n_expert);
     S->lent = false;
     return true;
 }

@@ -2659,6 +2659,12 @@ bool Glm5Model::fast_helper_setup(std::string& err) {
             requested += R.stride;
         }
     }
+    if (F->helper.integrated()) {
+        // Reserve full RAM-tier capacity so experts parked by prefill_lend can be aliased without swapping.
+        size_t tier_bytes = 0;
+        for (const auto& R : F->rc) tier_bytes += (size_t) R.n * R.stride;
+        requested = std::max(requested, tier_bytes);
+    }
     if (!F->helper.reserve(F->n_keys, requested, err)) return false;
     std::stable_sort(ranked.begin(), ranked.end(), [&](int a, int b) { return F->usage[(size_t) a] > F->usage[(size_t) b]; });
     int resident = 0;
@@ -2677,6 +2683,7 @@ bool Glm5Model::fast_helper_setup(std::string& err) {
         !glmfast::cuda_ok(cudaMemcpy(F->helper_owned_d, F->helper.owners().data(), (size_t) F->n_keys,
                                     cudaMemcpyHostToDevice), "GLM helper ownership upload", err)) return false;
     F->md.helper_owned = F->helper_owned_d;
+    F->check_resident(l0_, lt_, g_.n_expert);
     win_lanes_stop();   // verify-window requests use the helper too, not the optional CPU window lanes
     if (F->cpu_ans_h == nullptr) {
         void* hp = nullptr;
@@ -7169,24 +7176,28 @@ bool Glm5Model::fast_boundary(std::string& err) {
                     P.st[(size_t) m.vslot] = FastState::kFree;
                     P.key[(size_t) m.vslot] = -1;
                 }
-                if (R.st[(size_t) m.rslot] == FastState::kRPin) {
-                    R.st[(size_t) m.rslot] = FastState::kRFree;
-                    R.key[(size_t) m.rslot] = -1;
+                if (!F->helper.integrated() || !F->helper.owns(m.key)) {
+                    if (R.st[(size_t) m.rslot] == FastState::kRPin) {
+                        R.st[(size_t) m.rslot] = FastState::kRFree;
+                        R.key[(size_t) m.rslot] = -1;
+                    }
+                    if (F->ram_of[(size_t) m.key] == m.rslot) F->ram_of[(size_t) m.key] = -1;
+                    upd(F->rtab_key((size_t) m.key), 0ull);
                 }
-                if (F->ram_of[(size_t) m.key] == m.rslot) F->ram_of[(size_t) m.key] = -1;
-                upd(F->rtab_key((size_t) m.key), 0ull);
             } else if (m.up) {
                 P.st[(size_t) m.vslot] = FastState::kResident;
                 P.key[(size_t) m.vslot] = m.key % NE;
                 P.tick[(size_t) m.vslot] = F->clock;
                 F->slot_of[(size_t) m.key] = m.vslot;
                 upd(F->tab_key((size_t) m.key), (unsigned long long) P.slot_ptr(m.vslot));
-                if (R.st[(size_t) m.rslot] == FastState::kRPin) {
-                    R.st[(size_t) m.rslot] = FastState::kRFree;
-                    R.key[(size_t) m.rslot] = -1;
+                if (!F->helper.integrated() || !F->helper.owns(m.key)) {
+                    if (R.st[(size_t) m.rslot] == FastState::kRPin) {
+                        R.st[(size_t) m.rslot] = FastState::kRFree;
+                        R.key[(size_t) m.rslot] = -1;
+                    }
+                    if (F->ram_of[(size_t) m.key] == m.rslot) F->ram_of[(size_t) m.key] = -1;
+                    upd(F->rtab_key((size_t) m.key), 0ull);
                 }
-                if (F->ram_of[(size_t) m.key] == m.rslot) F->ram_of[(size_t) m.key] = -1;
-                upd(F->rtab_key((size_t) m.key), 0ull);
                 ++F->bg_up;
             } else {
                 upd(F->tab_key((size_t) m.key), 0ull);
@@ -7272,11 +7283,15 @@ bool Glm5Model::fast_boundary(std::string& err) {
                 const int want = std::max(1, nfree);
                 std::array<Cand, 8> top{};
                 int ntop = 0;
+                const bool hlp_refill = F->helper.integrated() && nfree > 0;
                 for (int e = 0; e < NE; ++e) {
                     const size_t key = (size_t) il * NE + e;
-                    if (F->slot_of[key] >= 0 || F->helper.owns((int) key)) continue;
+                    if (F->slot_of[key] >= 0) continue;
+                    const bool hown = F->helper.owns((int) key);
+                    if (hown && !hlp_refill) continue;
                     const int rs = F->ram_of[key];
-                    if (rs < 0 || R.st[(size_t) rs] != FastState::kRHold) continue;
+                    if (rs < 0) continue;
+                    if (hown ? (R.st[(size_t) rs] != FastState::kRHelper) : (R.st[(size_t) rs] != FastState::kRHold)) continue;
                     const uint32_t h = glmheat::count(heat, key, F->cnt[key]);   // glm-dsa B15.8
                     if (ntop == want && h <= top[(size_t) ntop - 1].hot) continue;
                     int at = ntop < want ? ntop++ : ntop - 1;
@@ -7304,7 +7319,7 @@ bool Glm5Model::fast_boundary(std::string& err) {
                 auto& R = F->rc[(size_t) rc];
                 if (c.free_slot >= 0) {
                     P.st[(size_t) c.free_slot] = FastState::kLanding;
-                    R.st[(size_t) c.rs] = FastState::kRPin;
+                    if (R.st[(size_t) c.rs] != FastState::kRHelper) R.st[(size_t) c.rs] = FastState::kRPin;
                     // (one copy: glmtier::h2d below or the heat table's coalesced one - the port also issued Maya's plain
                     // cudaMemcpyAsync before them, every refill crossed the link twice)
                     cudaEvent_t ev = F->get_event();
@@ -7780,9 +7795,10 @@ bool Glm5Model::fast_moe_experts(int il, const MoeIo& io, bool pred, int n_ah, c
     // fetch as one launch (gf::moe_wait_fetch): a batched step makes these launches once a row and layer, mostly empty
     const bool skip_empty = rows && glmfast::skip_empty_on();
     const bool empty = F->all_resident || (skip_empty && F->layer_resident(il));
-    if (!empty && skip_empty) {
+    const bool skip_wf = empty || F->all_vram_or_helper;
+    if (!skip_wf && skip_empty) {
         gf::moe_wait_fetch(md, g.n_embd, g.n_exp_used, Ly.blob, s);
-    } else if (!empty) {
+    } else if (!skip_wf) {
         if (!F->ram_resident_warm) {
             gf::moe_wait(md, g.n_embd, s);
             if (F->prof_on) F->mark("moe_wait");
@@ -8072,7 +8088,7 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
         if (graphs && !layer_cap && !Ly.recr && dsa_ffn_graphs) {
             bool replayed = false;
             float *const rc0 = Rc, *const ro0 = Ro;
-            const glmfast::LayerGraphs::Key key{F->cpu_plan, Rc,     Ro,     F->all_resident, F->win.pipe_t, ablating(),
+            const glmfast::LayerGraphs::Key key{F->cpu_plan, Rc,     Ro,     F->all_resident, F->all_vram_or_helper, F->win.pipe_t, ablating(),
                                                 key_pm,      key_mw, key_mf};
             if (!F->kda_graphs.enqueue(il + 100, key, s, F->expected, Ly.moe ? 1 : 0, ffn_body, replayed, err)) {
                 if (!graph_fallback(err)) return false;
@@ -8089,7 +8105,7 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
         if (graphs && !layer_cap_k && Ly.recr) {
             bool replayed = false;
             float *const rc0 = Rc, *const ro0 = Ro;
-            const glmfast::LayerGraphs::Key key{F->cpu_plan, Rc,     Ro,     F->all_resident, F->win.pipe_t, ablating(),
+            const glmfast::LayerGraphs::Key key{F->cpu_plan, Rc,     Ro,     F->all_resident, F->all_vram_or_helper, F->win.pipe_t, ablating(),
                                                 key_pm,      key_mw, key_mf};
             if (!F->kda_graphs.enqueue(il, key, s, F->expected, Ly.moe ? 1 : 0, body, replayed, err)) {
                 if (!graph_fallback(err)) return false;

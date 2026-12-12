@@ -778,6 +778,7 @@ struct Glm5Model::FastState {
     // MAYA_GLM_RESIDENT_SKIP=0 launches them anyway (A/B); on by default on AMD only (glmfast::on_by_default_on_amd).
     bool all_resident = false;
     bool all_in_vram = false;   // every expert in VRAM as of the last boundary, whatever MAYA_GLM_RESIDENT_SKIP says
+    bool all_vram_or_helper = false;   // every expert in VRAM or owned by helper (moe_wait / moe_fetch are no-ops)
     // MAYA_GLM_SKIP_EMPTY=1: the same per layer for the batched rows (glm_rows.cu; the token path keeps the rule
     // above, its layers' launches are in its graphs' key) - layer_res[il]: every expert of layer il in VRAM as of the
     // last boundary, so its routes leave out the wait, the fetch and the CPU lane's wait.  Off: empty.
@@ -796,17 +797,22 @@ struct Glm5Model::FastState {
             }
         }
         bool all = true;
-        for (int il = l0; il < lt && all; ++il) {
+        bool all_vh = true;
+        for (int il = l0; il < lt && (all || all_vh); ++il) {
             if (!L[(size_t) il].moe) continue;
             const int* so = slot_of.data() + (size_t) il * n_expert;
             for (int e = 0; e < n_expert; ++e)
                 if (so[e] < 0) {
                     all = false;
-                    break;
+                    if (!helper.owns(il * n_expert + e)) {
+                        all_vh = false;
+                        break;
+                    }
                 }
         }
         all_in_vram = all;
         all_resident = on && all;
+        all_vram_or_helper = on && all_vh;
     }
     // Every expert a verify window's routes can pick in layers [l0, l1) is, as of the last boundary, in this device's
     // VRAM or the linked helper's own: a route then only looks its experts up - no spare or scratch slot, no fetch, no
