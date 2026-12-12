@@ -9,10 +9,10 @@ only what changed and starts; the model is not downloaded again.
 Multi-model speed, setup and community release adding automatic AMD Gorgon Halo + RX 7900 XTX multi-GPU splitting on stock ROCm for **GLM-5.3-Flash** and **Hy4-Flash**, faster **Inkling 2 Mini** on Intel Arc, faster **Qwen4-35B-A3B** cold starts and AMD RX 7900 XTX prompt reading, AMD multi-GPU setup for **Inkling 2 Small**, 17 community pull requests, and targeted fixes across **Ling-3.2-air**, **Hy4-Flash**, **Qwen4-35B-A3B** and **AMD HIP**.
 
 ### GLM-5.3-Flash (`maya`)
-- **New — AMD Gorgon Halo + RX 7900 XTX multi-GPU split (stock ROCm):** automatically splits GLM-5.3-Flash (`Maya-S-v2-IQ2_XXS`) across an AMD Gorgon Halo and an RX 7900 XTX in either GPU order with built-in RDNA3/4 kernels (no `gfx1100` rocBLAS overlay needed) and the same quality as on one GPU (`MAYA_GLM_HIP_SPLIT_HELPER=0` disables). Measured with `./maya.sh --bench` (32K context, *provisional pending final Sun re-bench after the exact-drafting fix*):
-  - Answers (decode): **up to 60 tok/s** (`58.9` median, up to `59.6`) with MTP drafting on, **40.6 tok/s** with drafting off.
-  - Prompt reading: **up to 1,739 tok/s** (`1,673` MTP on / `1,739` off at 8K; `1,187` / `1,254` at 2K).
-  - Gorgon Halo alone: **up to 3.2× faster** prompt reading (`469` vs `148` tok/s) and **+7%** faster answers with MTP on (`31.1` vs `29.1` tok/s) vs v1.2.13.
+- **New — AMD Gorgon Halo + RX 7900 XTX multi-GPU split (stock ROCm):** automatically splits GLM-5.3-Flash (`Maya-S-v2-IQ2_XXS`) across an AMD Gorgon Halo and an RX 7900 XTX in either GPU order with built-in RDNA3/4 kernels (no `gfx1100` rocBLAS overlay needed) and the same quality as on one GPU (`MAYA_GLM_HIP_SPLIT_HELPER=0` disables). Measured with `./maya.sh --bench` (32K context):
+  - Answers (decode): **up to 68 tok/s** (`66.6` median, up to `68.4` — about **2.3×** Gorgon Halo alone in v1.2.13) with MTP drafting on, **42.7 tok/s** (`41.2–42.9`) with drafting off (same `66.6` tok/s median in reversed GPU order).
+  - Prompt reading: **up to 1,664 tok/s** (`1,643` MTP on / `1,664` off at 8K; `1,135` / `1,148` at 2K).
+  - Gorgon Halo alone: **up to 3.5× faster** prompt reading (`510` MTP on / `518` off at 8K vs `146–148` in v1.2.13; `487` / `496` at 2K) and **+7%** faster answers with MTP on (`31.0` vs `29.1` tok/s; `20.1` vs `19.7` with drafting off).
 - **Opt-in CUDA decode and prefill controls (#1662, #1663, #1664, #1666, #1667 by @jeremiahlangner):** adds `MAYA_GLM_DSA_SELECT_MB`, Volta `sm_70` support for `MAYA_GLM_ROWS_ATTN`, `MAYA_GLM_DSA_SCORE_TC`, sleep-backoff event waits with `MAYA_GLM_KDA_BAK_PARALLEL`, and a `q8_1` activation staging fix with `MAYA_GLM_MTP_HEAD_SPLIT` on native packs (all opt-in switches off by default).
 
 ### Hy4-Flash (`maya-hy4`)
