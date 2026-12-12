@@ -23627,6 +23627,17 @@ struct Model::Impl {
         std::vector<graphs::Entry> cap;        // the capture's journal: the static sites' reference values
         std::vector<unsigned char> capa;       // their parameter bytes (moved out of the journal)
         std::vector<cudaGraphNode_t> node;     // cap[i]'s node in g, matched by its parameters at capture
+        // (MAYA_DS4_GRAPHS_FED_SKIP: each dynamic site's shape and bytes as the exec now holds them - a site
+        //  whose fill staged the same is left alone, its SetParams skipped (the graph's node already carries
+        //  them).  Seeded from the capture's own staged bytes at promotion, so the first replay can skip too)
+        struct FedSite {
+            dim3 grid{};
+            dim3 block{};
+            size_t smem = 0;
+            std::vector<unsigned char> bytes;
+            bool on = false;
+        };
+        std::vector<FedSite> fed;   // (one a journal entry; only the dynamic sites carry a value)
     };
     struct GraphWin {
         unsigned seq = 0, T = 0;
@@ -23658,6 +23669,27 @@ struct Model::Impl {
     static constexpr int64_t kGraphFirstPos = 64;   // the first windows: their shapes churn, graphs wait them out
     bool graphs_on = false, graphs_ready = false, graphs_armed = true;
     int graphs_recaps = 0, graphs_capfails = 0;
+    // (MAYA_DS4_GRAPHS_FED_SKIP, on by default: replay skips a dynamic site's SetParams whose shape and bytes the
+    //  fill staged exactly as the exec holds them.  MAYA_DS4_GRAPHS_FED_SKIP=0 re-feeds every dynamic site, the
+    //  control this counter pair is measured against)
+    unsigned long long graphs_fed_skip = 0, graphs_fed_asks = 0;
+    // (MAYA_DS4_GRAPHS_TIME=1: the three stretches a replayed window's host work adds up to)
+    double graphs_ms_fill = 0, graphs_ms_refill = 0, graphs_ms_launch = 0, graphs_ms_refill_n = 0;
+    unsigned long long graphs_ms_wins = 0;
+    static bool graphs_time_on() {
+        static const bool on = [] {
+            const char* v = ds4_env("MAYA_DS4_GRAPHS_TIME");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on;
+    }
+    static bool graphs_fed_skip_on() {
+        static const bool on = [] {
+            const char* v = ds4_env("MAYA_DS4_GRAPHS_FED_SKIP");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        return on;
+    }
     unsigned graphs_fuse_n = 0;   // (MAYA_DS4_GRAPHS_FUSE, the disarm test hook's counter)
     std::vector<GraphWin> gwins;
     GraphWin gscratch;   // (a recap's capture: the window's second traversal, recorded into graphs - a shape that
@@ -23860,6 +23892,23 @@ struct Model::Impl {
             for (int a = 0; a < c.n; ++a)
                 if (f.sz[a] != c.sz[a]) return false;
             if (c.dyn) {
+                // (MAYA_DS4_GRAPHS_FED_SKIP, on by default: a site whose shape and bytes this window's fill staged
+                //  exactly as the exec already holds them needs no SetParams - the graph's node carries them.  A
+                //  decode window's positions and ring slots do move, so the hit rate is measured, not assumed:
+                //  graphs_fed_skip / graphs_fed_asks count both)
+                size_t tot = 0;
+                for (int a = 0; a < f.n; ++a) tot += f.sz[a];
+                if (m.fed.size() != m.cap.size()) m.fed.assign(m.cap.size(), GraphMem::FedSite{});
+                GraphMem::FedSite& was = m.fed[i];
+                const bool same = was.on && was.bytes.size() == tot &&
+                                  std::memcmp(&f.grid, &was.grid, sizeof(dim3)) == 0 &&
+                                  std::memcmp(&f.block, &was.block, sizeof(dim3)) == 0 && f.smem == was.smem &&
+                                  (tot == 0 || std::memcmp(src.a.data() + f.at, was.bytes.data(), tot) == 0);
+                if (graphs_fed_skip_on() && same) {
+                    ++graphs_fed_skip;
+                    continue;
+                }
+                ++graphs_fed_asks;
                 cudaKernelNodeParams p = {};
                 p.func = reinterpret_cast<void*>(f.k);
                 p.gridDim = f.grid;
@@ -23881,6 +23930,12 @@ struct Model::Impl {
                     }
                     return false;
                 }
+                // (what the exec now holds, for the next window's skip: the shape and the bytes it was fed)
+                was.grid = f.grid;
+                was.block = f.block;
+                was.smem = f.smem;
+                was.bytes.assign(src.a.data() + f.at, src.a.data() + f.at + tot);
+                was.on = true;
                 continue;
             }
             if (memcmp(&f.grid, &c.grid, sizeof(dim3)) != 0 || memcmp(&f.block, &c.block, sizeof(dim3)) != 0 ||
@@ -24282,11 +24337,33 @@ struct Model::Impl {
         // +160 for a window's worth of 80) is held to one advance by the restore; the capture-first shape this
         // replaces held it by capturing every replay window whole - ~1600 nodes built and thrown away a window,
         // the quiet-host band's -5..-27%
-        gfill = GraphWin();
-        gfill.mem.assign(devs.size(), GraphMem());
+        // (the fill's journals go back to scratch, their CAPACITY kept: a window's ~300 KB arena and ~1638 entries
+        //  are the same every window, so a fresh GraphWin() a window would realloc its way up each time - the
+        //  journal's measured 0.38 ms of a 1.20 ms fill is mostly that.  Clear only; the vectors keep their room)
+        for (GraphMem& gm : gfill.mem) {
+            gm.jr.e.clear();
+            gm.jr.a.clear();
+            gm.jr.bad = false;
+        }
+        if (gfill.mem.size() != devs.size()) {
+            gfill.mem.assign(devs.size(), GraphMem());
+            gfill.seq = 0;
+            gfill.T = 0;
+            gfill.spec = false;
+            gfill.phase = 0;
+        }
         for (int di : members) gfill.mem[(size_t) di].dev = di;
         std::vector<std::string> ferrs(devs.size());
+        // (MAYA_DS4_GRAPHS_TIME=1: the window's three stretches on stderr, an average at exit - the fill's host path,
+        //  the replay's re-feed, the launch itself.  A measurement tool, off otherwise; the counters are one add a
+        //  window when off)
+        const bool gtime = graphs_time_on();
+        const double t_fill0 = gtime ? now_ms() : 0.0;
         traverse(graphs::Mode::kFill, gfill, ferrs);
+        if (gtime) {
+            graphs_ms_fill += now_ms() - t_fill0;
+            ++graphs_ms_wins;
+        }
         bool fok = true;
         for (const std::string& e : ferrs)
             if (!e.empty()) fok = false;
@@ -24330,6 +24407,7 @@ struct Model::Impl {
             // the bucket holds the window's shape: its execs replay, re-fed every dynamic site's node with the
             // values this window's own fill staged (the shape - the same kernels in the same order, each static
             // site's own grid and parameter list - must hold; a shape that moves is a site misjudged static)
+            const double t_refill0 = gtime ? now_ms() : 0.0;
             bool held = true;
             if (par) {
                 // the threads form: every member's worker re-feeds its own exec, in parallel - the fill each
@@ -24370,17 +24448,46 @@ struct Model::Impl {
                     gfill.mem[(size_t) di].jr.e.clear();   //  answer it; there was never a graph of it to drop)
                     gfill.mem[(size_t) di].jr.a.clear();
                 }
+                const double t_launch0 = gtime ? now_ms() : 0.0;
+                if (gtime) {
+                    graphs_ms_refill += t_launch0 - t_refill0;
+                    graphs_ms_refill_n += (double) w->mem.size();
+                }
                 if (graphs_debug())   // (a bring-up trace: every member's launch of this window's replay - a hang
                     for (GraphMem& m : w->mem)   //  localizes to its last printed line; the all-reduce counter with
                         if (m.x != nullptr)   //  it: the ar2 handshake needs the members' counters one and the same)
                             std::fprintf(stderr, "ds4: graphs replay: win %u member %d p0 %lld T %d ar %u (%zu "
-                                         "entries)\n", wplan.win, m.dev, (long long) p0, T,
-                                         devs[(size_t) m.dev].ar_seq, m.cap.size());
+                                         "entries, fed skip %llu / ask %llu)\n", wplan.win, m.dev, (long long) p0, T,
+                                         devs[(size_t) m.dev].ar_seq, m.cap.size(),
+                                         graphs_fed_skip, graphs_fed_asks);
                 for (GraphMem& m : w->mem) {
                     if (m.x == nullptr) continue;
                     cudaSetDevice(devs[(size_t) m.dev].id);
                     CK(cudaGraphLaunch(m.x, devs[(size_t) m.dev].st));
                     ++graphs_launched;
+                }
+                if (gtime) {
+                    graphs_ms_launch += now_ms() - t_launch0;
+                    if (graphs_ms_wins % 32 == 0)
+                        std::fprintf(stderr,
+                                     "ds4: graphs time (%llu windows): fill %.2f ms, re-feed %.2f ms, launch %.2f ms "
+                                     "a window; re-feed per member %.3f ms over %.0f feeds; fed skip %llu / ask %llu\n",
+                                     graphs_ms_wins, graphs_ms_fill / (double) graphs_ms_wins,
+                                     graphs_ms_refill / (double) graphs_ms_wins,
+                                     graphs_ms_launch / (double) graphs_ms_wins,
+                                     graphs_ms_refill_n > 0 ? graphs_ms_refill / graphs_ms_refill_n : 0.0,
+                                     graphs_ms_refill_n, graphs_fed_skip, graphs_fed_asks);
+                    if (graphs_ms_wins % 32 == 0) {   // (the journal's own share of the fill)
+                        double jms = 0;
+                        unsigned long long jn = 0;
+                        graphs::note_time(&jms, &jn);
+                        std::fprintf(stderr, "ds4: graphs time: the journal's own %.2f ms/window over %llu "
+                                     "launches (%.3f us a launch); the fill is %.2f ms, so the model's parameter "
+                                     "computation is %.2f ms\n",
+                                     jms / (double) graphs_ms_wins, jn, jn ? jms * 1000.0 / (double) jn : 0.0,
+                                     graphs_ms_fill / (double) graphs_ms_wins,
+                                     graphs_ms_fill / (double) graphs_ms_wins - jms / (double) graphs_ms_wins);
+                    }
                 }
                 return true;
             }
@@ -24499,6 +24606,21 @@ struct Model::Impl {
             m.capa = std::move(m.jr.a);
             m.jr.e.clear();
             m.jr.a.clear();
+            // (the exec holds what the capture staged: seed the skip's memory from those very bytes, so the first
+            //  replay can skip a dynamic site whose window changed nothing - the shape and bytes a hit must equal)
+            m.fed.assign(m.cap.size(), GraphMem::FedSite{});
+            for (size_t i = 0; i < m.cap.size(); ++i) {
+                const graphs::Entry& c = m.cap[i];
+                if (!c.dyn) continue;
+                GraphMem::FedSite& fs = m.fed[i];
+                fs.grid = c.grid;
+                fs.block = c.block;
+                fs.smem = c.smem;
+                size_t tot = 0;
+                for (int a = 0; a < c.n; ++a) tot += c.sz[a];
+                if (tot > 0) fs.bytes.assign(m.capa.data() + c.at, m.capa.data() + c.at + tot);
+                fs.on = true;
+            }
             if (!graphs_match(m)) {
                 // the window still runs - its own capture's graph, the values its own traversal staged.  The
                 // bucket cannot be re-fed without the match, so graphs disarm and decode continues eager; the
@@ -27294,6 +27416,7 @@ unsigned Model::graphs_windows() const {
     return p_->graphs_launched;
 #endif
 }
+
 void Model::save_profile() const { p_->save_profile(); }
 const Stats& Model::stats() const { return p_->st; }
 std::string Model::describe() const { return p_->describe(); }

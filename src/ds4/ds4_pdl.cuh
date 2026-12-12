@@ -96,6 +96,10 @@ struct Journal {
 bool note(void (*kernel)(), dim3 grid, dim3 block, size_t smem, int n, const unsigned short* sizes,
           void* const* vals);
 
+/// MAYA_DS4_GRAPHS_TIME=1: the journal's own time (ms) and launch count this run - the hooks' resize/copy work,
+/// told apart from the model's parameter computation the fill wraps.  ds4_kernels.cu.
+void note_time(double* ms, unsigned long long* n);
+
 /// A dynamic site's wrapper scope: the launches it makes are journaled as dynamic (their nodes re-fed every replay).
 /// Everything whose parameters carry the window's position, its ring-slot and sequence, a row count or a length; the
 /// rest stay unmarked and must journal the same values every replay of the bucket (the fill checks, and disarms).

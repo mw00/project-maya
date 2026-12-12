@@ -47,8 +47,27 @@ namespace graphs {
 constexpr size_t kMaxEntries = 8192;      // a window's launches, with room (a T=1 window: ~1,300)
 constexpr size_t kMaxArena = 8 << 20;     // a window's parameter bytes, with room (a T=1 window: ~300 KB)
 
+// (MAYA_DS4_GRAPHS_TIME=1: the journal's own time - the resize/copy/push_back the hooks do, told apart from the
+//  model's parameter computation the fill wraps.  A measurement tool, the counters two adds a launch when on)
+inline double& t_note_ms() { static double v = 0; return v; }
+inline unsigned long long& t_note_n() { static unsigned long long v = 0; return v; }
+inline bool t_note_on() { static const bool v = [] { const char* p = std::getenv("MAYA_DS4_GRAPHS_TIME"); return p && std::atoi(p) != 0; }(); return v; }
+// (the debug probe reads a static site's staged bytes to report one that moved; keep them when it is on)
+inline bool t_debug() { static const bool v = [] { const char* p = std::getenv("MAYA_DS4_GRAPHS_DEBUG"); return p && std::atoi(p) != 0; }(); return v; }
+
 bool note(void (*kernel)(), dim3 grid, dim3 block, size_t smem, int n, const unsigned short* sizes,
           void* const* vals) {
+    const bool timing = t_note_on();
+    const auto tt0 = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    struct TEnd {
+        bool on;
+        std::chrono::steady_clock::time_point t0;
+        ~TEnd() {
+            if (!on) return;
+            t_note_ms() += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            ++t_note_n();
+        }
+    } tend{timing, tt0};
     Journal* j = (Journal*) t_journal;
     if (j == nullptr || j->bad) return t_mode == Mode::kFill;   // nothing around to journal: a fill still suppresses
     size_t bytes = 0;
@@ -66,18 +85,37 @@ bool note(void (*kernel)(), dim3 grid, dim3 block, size_t smem, int n, const uns
     en.dyn = t_dyn;
     en.at = (uint32_t) j->a.size();
     const size_t a0 = j->a.size();
-    j->a.resize(a0 + bytes);
+    // (MAYA_DS4_GRAPHS_TIME's fill skips a STATIC site's bytes: a bucket hit's re-feed reads only the dynamic
+    //  sites' (graphs_refill's static branch compares grid/block/smem/sizes alone), and the audit skips a static
+    //  entry's bytes the same way.  The capture keeps every byte - graphs_match and the promoted capa need them -
+    //  so only the fill's journal shrinks, by the ~300 KB a window stages.  The debug probe that reports a static
+    //  site whose bytes moved needs them, so it keeps them: MAYA_DS4_GRAPHS_DEBUG=1 stages every site as before.
+    //  MAYA_DS4_GRAPHS_STATIC_BYTES=1 restores the old always-stage-a-static-site path, the A/B's control)
+    static const bool keep_static = [] {
+        const char* p = std::getenv("MAYA_DS4_GRAPHS_STATIC_BYTES");
+        return p != nullptr && std::atoi(p) != 0;
+    }();
+    const bool keep = t_mode != Mode::kFill || t_dyn || keep_static || t_debug();
+    j->a.resize(keep ? a0 + bytes : a0);
     size_t off = a0;
     for (int i = 0; i < n; ++i) {
-        if (vals[i] != nullptr) std::memcpy(j->a.data() + off, vals[i], sizes[i]);
-        else std::memset(j->a.data() + off, 0, sizes[i]);
+        if (keep) {
+            if (vals[i] != nullptr) std::memcpy(j->a.data() + off, vals[i], sizes[i]);
+            else std::memset(j->a.data() + off, 0, sizes[i]);
+            off += sizes[i];
+        }
         en.sz[i] = sizes[i];
-        off += sizes[i];
     }
     j->e.push_back(en);
     // a capture journals and lets the launch through into the stream capture; a fill suppresses it (the graph
     // replays it)
     return t_mode == Mode::kFill;
+}
+
+// (the journal's time and launches this run, for the model's MAYA_DS4_GRAPHS_TIME report)
+void note_time(double* ms, unsigned long long* n) {
+    *ms = t_note_ms();
+    *n = t_note_n();
 }
 
 }  // namespace graphs
