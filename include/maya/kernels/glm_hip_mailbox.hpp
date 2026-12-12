@@ -16,7 +16,7 @@ struct alignas(64) PeerReq {
     int32_t ne;                      // 0..8 helper experts (0 => skip this token)
     uint64_t ptr[8];                 // helper device pointers to expert blobs (0-padded)
     float w[8];                      // routing weights (0-padded)
-    uint8_t xq[kMaxXqBytes];         // block_q8_1 activations copied directly from lead GPU
+    alignas(16) uint8_t xq[kMaxXqBytes]; // block_q8_1 activations copied directly from lead GPU
 };
 
 struct alignas(64) PeerMailbox {

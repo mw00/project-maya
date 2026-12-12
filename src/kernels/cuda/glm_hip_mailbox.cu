@@ -60,13 +60,24 @@ peer_wait_setup_kernel(const PeerMailbox* __restrict__ mb, const uint32_t* __res
     }
 
     // Stage block_q8_1 activations from coherent system memory into L2-cached Halo VRAM.
-    // Use volatile 64-bit loads (glc) so all wavefronts bypass L0/L1 and observe fresh lead writes.
-    const int nq = xq_bytes >> 3;
-    for (int t = 0; t < T; ++t) {
-        if (s_ne[t] == 0) continue;
-        const volatile uint64_t* src = (const volatile uint64_t*) mb->req[t].xq;
-        uint64_t* dst = (uint64_t*) (xq_dst_d + (size_t) t * (size_t) xq_bytes);
-        for (int w = tid; w < nq; w += blockDim.x) dst[w] = src[w];
+    // Use volatile 128-bit loads (flat_load_dwordx4 glc) when 16B-aligned so wavefronts bypass L0/L1.
+    using v4u = uint32_t __attribute__((vector_size(16)));
+    if ((xq_bytes & 15) == 0) {
+        const int n4 = xq_bytes >> 4;
+        for (int t = 0; t < T; ++t) {
+            if (s_ne[t] == 0) continue;
+            const volatile v4u* src = (const volatile v4u*) mb->req[t].xq;
+            v4u* dst = (v4u*) (xq_dst_d + (size_t) t * (size_t) xq_bytes);
+            for (int w = tid; w < n4; w += blockDim.x) dst[w] = src[w];
+        }
+    } else {
+        const int nq = xq_bytes >> 3;
+        for (int t = 0; t < T; ++t) {
+            if (s_ne[t] == 0) continue;
+            const volatile uint64_t* src = (const volatile uint64_t*) mb->req[t].xq;
+            uint64_t* dst = (uint64_t*) (xq_dst_d + (size_t) t * (size_t) xq_bytes);
+            for (int w = tid; w < nq; w += blockDim.x) dst[w] = src[w];
+        }
     }
 }
 

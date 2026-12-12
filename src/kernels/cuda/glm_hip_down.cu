@@ -2,8 +2,8 @@
 // 1) moe_down (T=1): 8 warps = 8 output rows/block, loops over active experts (0 idle warps, 0-ULP bit-exact).
 // 2) moe_down_dedup (T=2..4): 8 warps = 8 rows/block, deduplicates unique experts across T tokens via compile-time
 //    CNT=1..4 specialization (0 scratch spills), sums in exact plan order (0-ULP exact).
-// 3) moe_gate_up_dedup (T=2..4, IQ2_XXS): 16 warps/block, skips duplicate blocks and reads/unpacks each unique
-//    expert's gate+up weights ONCE across CNT=1..4 tokens sharing it (0 scratch spills, 0-ULP exact).
+// 3) moe_gate_up_dedup (T=2..4, IQ2_XXS): 16 warps/block (2.6 KB LDS), skips duplicate blocks and reads/unpacks
+//    each unique expert's gate+up weights ONCE across CNT=1..4 tokens sharing it (0 scratch spills, 0-ULP exact).
 #if defined(MAYA_USE_HIP)
 
 #include "maya/kernels/glm_hip_down.hpp"
@@ -196,15 +196,11 @@ __device__ __forceinline__ void down_dedup_step(const uint8_t* row, int nq, int 
 #pragma unroll
     for (int m = 0; m < CNT; ++m) acc[m] = 0.0f;
 
-    const block_q8_1* hqp[CNT];
-#pragma unroll
-    for (int m = 0; m < CNT; ++m) hqp[m] = hq + (size_t) tok[m] * mt_hq_s + (size_t) slot[m] * (size_t) nq;
-
     for (int ki = lane; ki < nq; ki += 32) {
         const int kbx = ki >> 3;
         const int iqs = (ki & 7) << 1;
         if constexpr (CNT == 1) {
-            const XV xv = load_xv(hqp[0] + ki);
+            const XV xv = load_xv(hq + (size_t) tok[0] * mt_hq_s + (size_t) slot[0] * (size_t) nq + ki);
             acc[0] += dw_down<TD>(row, kbx, iqs, xv, tab);
         } else if constexpr (TD == 22) {
             const block_iq2_s* bq2 = (const block_iq2_s*) row + kbx;
@@ -226,18 +222,19 @@ __device__ __forceinline__ void down_dedup_step(const uint8_t* row, int nq, int 
             }
 #pragma unroll
             for (int m = 0; m < CNT; ++m) {
-                const XV xv = load_xv(hqp[m] + ki);
+                const block_q8_1* hb = hq + (size_t) tok[m] * mt_hq_s + (size_t) slot[m] * (size_t) nq + ki;
+                const int* xp = (const int*) hb->qs;
                 int sumi0 = 0, sumi1 = 0;
-                sumi0 = __dp4a(gl[0], xv.u[0], sumi0);
-                sumi0 = __dp4a(gh[0], xv.u[1], sumi0);
-                sumi0 = __dp4a(gl[1], xv.u[2], sumi0);
-                sumi0 = __dp4a(gh[1], xv.u[3], sumi0);
-                sumi1 = __dp4a(gl[2], xv.u[4], sumi1);
-                sumi1 = __dp4a(gh[2], xv.u[5], sumi1);
-                sumi1 = __dp4a(gl[3], xv.u[6], sumi1);
-                sumi1 = __dp4a(gh[3], xv.u[7], sumi1);
+                sumi0 = __dp4a(gl[0], xp[0], sumi0);
+                sumi0 = __dp4a(gh[0], xp[1], sumi0);
+                sumi0 = __dp4a(gl[1], xp[2], sumi0);
+                sumi0 = __dp4a(gh[1], xp[3], sumi0);
+                sumi1 = __dp4a(gl[2], xp[4], sumi1);
+                sumi1 = __dp4a(gh[2], xp[5], sumi1);
+                sumi1 = __dp4a(gl[3], xp[6], sumi1);
+                sumi1 = __dp4a(gh[3], xp[7], sumi1);
                 const int sumi = (sumi0 * ls0 + sumi1 * ls1 + (sumi0 + sumi1) / 2) / 4;
-                acc[m] += bd * xv.d * sumi;
+                acc[m] += bd * __low2float(hb->ds) * sumi;
             }
         } else {
             const block_iq3_xxs* bq3 = (const block_iq3_xxs*) row + kbx;
@@ -256,15 +253,16 @@ __device__ __forceinline__ void down_dedup_step(const uint8_t* row, int nq, int 
             }
 #pragma unroll
             for (int m = 0; m < CNT; ++m) {
-                const XV xv = load_xv(hqp[m] + ki);
+                const block_q8_1* hb = hq + (size_t) tok[m] * mt_hq_s + (size_t) slot[m] * (size_t) nq + ki;
+                const int* xp = (const int*) hb->qs;
                 int sumi = 0;
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    sumi = __dp4a(gl[j], xv.u[2 * j + 0], sumi);
-                    sumi = __dp4a(gh[j], xv.u[2 * j + 1], sumi);
+                    sumi = __dp4a(gl[j], xp[2 * j + 0], sumi);
+                    sumi = __dp4a(gh[j], xp[2 * j + 1], sumi);
                 }
                 sumi = (ls * sumi + sumi / 2) / 2;
-                acc[m] += bd * xv.d * sumi;
+                acc[m] += bd * __low2float(hb->ds) * sumi;
             }
         }
     }
@@ -355,7 +353,7 @@ moe_down_dedup_kernel(glmf::MoeDev d, int k, int n_embd, int n_ff, size_t down_o
 }
 
 // -----------------------------------------------------------------------------
-// 3. Tuned RDNA3 DEDUP moe_gate_up (IQ2_XXS, T=2..4, low-VGPR <=56, 0 spills)
+// 3. Tuned RDNA3 DEDUP moe_gate_up (IQ2_XXS, T=2..4, 16 warps, 2.6 KB LDS, 0 spills)
 // -----------------------------------------------------------------------------
 template <int CNT>
 __device__ __forceinline__ void gu_iq2xxs_row(const uint8_t* rptr, int nq, int lane, const uint64_t* s_tab,
@@ -382,14 +380,15 @@ __device__ __forceinline__ void gu_iq2xxs_row(const uint8_t* rptr, int nq, int l
         }
 #pragma unroll
         for (int m = 0; m < CNT; ++m) {
-            const XV xv = load_xv(xq + (size_t) s_tok[m] * mt_xq_s + kb);
+            const block_q8_1* xb = xq + (size_t) s_tok[m] * mt_xq_s + kb;
+            const int* xp = (const int*) xb->qs;
             int sumi = 0;
 #pragma unroll
             for (int q = 0; q < 4; ++q) {
-                sumi = __dp4a(g0[q], xv.u[2 * q + 0], sumi);
-                sumi = __dp4a(g1[q], xv.u[2 * q + 1], sumi);
+                sumi = __dp4a(g0[q], xp[2 * q + 0], sumi);
+                sumi = __dp4a(g1[q], xp[2 * q + 1], sumi);
             }
-            out[m] += (bd * xv.d) * ((sumi * ls) / 8);
+            out[m] += (bd * __low2float(xb->ds)) * ((sumi * ls) / 8);
         }
     }
 #pragma unroll

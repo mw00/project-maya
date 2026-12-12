@@ -11,6 +11,7 @@
 #include "maya/kernels/exl3.hpp"
 #if defined(MAYA_USE_HIP)
 #include "maya/kernels/glm_expert_bench.hpp"
+#include "maya/kernels/glm_hip_down.hpp"
 #include "maya/kernels/glm_hip_mailbox.hpp"
 #include <cstring>
 #endif
@@ -4479,10 +4480,30 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
                                                    : (a.d.route_error != nullptr && *a.d.route_error != 0 ? 1 : 0);
     // ROUTE_FAST: the FFN input out to the request's slot now (this route's slot: seq is this kernel's to advance),
     // its PCIe writes beside the selection instead of after the plan - whether or not the CPU lane takes an expert.
-    // When direct GPU-to-GPU peer mailbox is active (peer_req != nullptr), skip the 16 KB FP32 rq->x write entirely.
-    if (a.fast && a.d.peer_req == nullptr) {
-        MoeRequest* rq0 = ring_entry(a.d.ring, *a.d.seq + 1, a.d.ring_n, a.d.ring_stride);
-        for (int e = tid; e < a.n_embd; e += ROUTE_THREADS) rq0->x[e] = a.x[e];
+    // When direct GPU-to-GPU peer mailbox is active (peer_req != nullptr), overlap the compact 4.6 KB q8_1 pr->xq
+    // write using coalesced 128-bit uint4 stores instead of the 16 KB FP32 rq->x write.
+    if (a.fast) {
+        if (a.d.peer_req == nullptr) {
+            MoeRequest* rq0 = ring_entry(a.d.ring, *a.d.seq + 1, a.d.ring_n, a.d.ring_stride);
+            for (int e = tid; e < a.n_embd; e += ROUTE_THREADS) rq0->x[e] = a.x[e];
+        }
+#if defined(MAYA_USE_HIP)
+        else if (a.d.peer_xq != nullptr) {
+            auto* pr0 = (maya::kernels::glm_hip_mb::PeerReq*) a.d.peer_req;
+            const int nbytes = (a.n_embd / 32) * 36;
+            if ((nbytes & 15) == 0 && ((((uintptr_t) a.d.peer_xq) | ((uintptr_t) pr0->xq)) & 15u) == 0) {
+                const int n4 = nbytes >> 4;
+                const uint4* xsrc4 = (const uint4*) a.d.peer_xq;
+                uint4* xdst4 = (uint4*) pr0->xq;
+                for (int w = tid; w < n4; w += ROUTE_THREADS) xdst4[w] = xsrc4[w];
+            } else {
+                const int nwords = nbytes >> 2;
+                const unsigned int* xsrc = (const unsigned int*) a.d.peer_xq;
+                unsigned int* xdst = (unsigned int*) pr0->xq;
+                for (int w = tid; w < nwords; w += ROUTE_THREADS) xdst[w] = xsrc[w];
+            }
+        }
+#endif
     }
     __syncthreads();
     // the CPU lane's frequency counts age: every 4096 routes all of them halve (the whole block, before any use)
@@ -4954,10 +4975,12 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
         auto* pr = (maya::kernels::glm_hip_mb::PeerReq*) a.d.peer_req;
         const int pne_v = s_peer_ok ? s_pne : 0;
         if (pne_v > 0) {
-            const int nwords = (a.n_embd / 32) * 9;   // sizeof(block_q8_1) == 36 == 9 uint32s
-            const unsigned int* xsrc = (const unsigned int*) a.d.peer_xq;
-            unsigned int* xdst = (unsigned int*) pr->xq;
-            for (int w = tid; w < nwords; w += ROUTE_THREADS) xdst[w] = xsrc[w];
+            if (!a.fast) {
+                const int nwords = (a.n_embd / 32) * 9;   // sizeof(block_q8_1) == 36 == 9 uint32s
+                const unsigned int* xsrc = (const unsigned int*) a.d.peer_xq;
+                unsigned int* xdst = (unsigned int*) pr->xq;
+                for (int w = tid; w < nwords; w += ROUTE_THREADS) xdst[w] = xsrc[w];
+            }
             if (tid < 8) {
                 pr->ptr[tid] = tid < pne_v ? s_pptr[tid] : 0ull;
                 pr->w[tid] = tid < pne_v ? s_pw[tid] : 0.0f;
@@ -7385,7 +7408,18 @@ void dsa_score(const float* iq, const float* pooled, const float* iw, int key_di
     if (n_pools <= 0) return;
     // the take-two kernel for the callers that ask (the token path, a window's tokens) and under the bench's override
     const bool path = token || g_dsa2_set.load(std::memory_order_acquire);
-    const DsaScore2 t = path ? dsa2_shape() : DsaScore2{};
+    DsaScore2 t = path ? dsa2_shape() : DsaScore2{};
+#if defined(MAYA_USE_HIP)
+    static const bool dsa2_env_set = std::getenv("MAYA_GLM_DSA_SCORE2") != nullptr;
+    if (path && !g_dsa2_set.load(std::memory_order_acquire) && !dsa2_env_set && n_pools >= 512) {
+        // RDNA3 bit-exact take-two default (sl1b2: 3.9x-4.7x faster at 28K-130K ctx, 0-ULP exact)
+        t.on = true;
+        t.qr = false;
+        t.lanes = true;
+        t.p = 1;
+        t.bpc = 2;
+    }
+#endif
     const bool two = t.on && idx_heads == kDsaH && key_dim == kDsaK;
     int dev = 0;
     cudaGetDevice(&dev);
@@ -7788,7 +7822,18 @@ static bool mla_split_attend(const float* q_abs, const uint16_t* lat, const int*
                       : nullptr;
     // the take-two kernels on the decode's token path only (and under the bench's override), as dsa_score
     const bool path = token || g_mla2_set.load(std::memory_order_acquire);
-    const MlaAttn2 t2 = path ? mla2_shape() : MlaAttn2{};
+    MlaAttn2 t2 = path ? mla2_shape() : MlaAttn2{};
+#if defined(MAYA_USE_HIP)
+    static const bool mla2_env_set = std::getenv("MAYA_GLM_MLA_ATTN2") != nullptr;
+    if (path && !g_mla2_set.load(std::memory_order_acquire) && !mla2_env_set && n_sel >= 1024) {
+        // RDNA3 bit-exact take-two default (h32lvc: 1.58x faster at n_sel>=1024, 0-ULP exact)
+        t2.on = true;
+        t2.hpb = 32;
+        t2.lanes = true;
+        t2.vec = true;
+        t2.comb = true;
+    }
+#endif
     if (path && part != nullptr && cap >= n_chunks) note_kernel(g_mla2_seen, dev, "mla split attention", mla2_label(t2));
     if (part != nullptr && cap >= n_chunks && t2.on) {
         const size_t smem2 = (size_t) MLA_CHUNK * kv_lora * sizeof(uint16_t) + (size_t) t2.hpb * MLA_CHUNK * sizeof(float);
@@ -8142,6 +8187,19 @@ __global__ void __launch_bounds__(256) rdna_shared_down_kernel(const uint8_t* we
         if (lane == 0) out[row] = v;
     }
 }
+__global__ void __launch_bounds__(256) rdna_shared_down_multi_kernel(const int* skip, const uint8_t* weights, int type,
+                                                                     const block_q8_1* h, unsigned int h_stride,
+                                                                     int n_in, int n_out, float* out,
+                                                                     unsigned int out_stride) {
+    if (skip != nullptr && *skip) return;
+    const int t = (int) blockIdx.y;
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    const int row = (int) blockIdx.x * 8 + wave;
+    if (row < n_out) {
+        const float v = any_row_dot(type, weights, row, h + (size_t) t * h_stride, nullptr, n_in, lane);
+        if (lane == 0) out[(size_t) t * out_stride + row] = v;
+    }
+}
 template<int T, int NW, bool GLOBAL = false, bool LUT = true, bool SPLIT = false,
          bool DIRECT = false, bool WIDE = false, int MINWAVES = 0>
 void launch_expert_gu(const MoeDev& d, int k, int n_embd, int n_ff, float limit, const void* xq, void* hq,
@@ -8170,7 +8228,7 @@ void moe_gate_up(int gu_type, const MoeDev& d_in, int k, int n_embd, int n_ff, f
     MoeDev d = d_in;
     d.skip = g_skip;
 #if defined(MAYA_USE_HIP)
-    const bool tuned = (gu_type == 16 || (gu_type == 22 && gu22_tuned())) && n_embd == 4096 && n_ff == 2048 && rdna3_expert_device(true, gu_type == 22 && gu22_tuned());
+    const bool tuned = (gu_type == 16 || (gu_type == 22 && gu22_tuned())) && (n_embd % 256 == 0) && (n_ff % 32 == 0) && rdna3_expert_device(true, gu_type == 22 && gu22_tuned());
     if (gu_type == 22) note_gu22(tuned, 0);
     if (tuned) {
         // Packed sign expansion, original 16-wave/four-row geometry, grid in LDS.
@@ -8353,6 +8411,18 @@ bool moe_experts_multi(int gu_type, int d_type, const MoeDev& d_in, int k, int n
     auto* H = (block_q8_1*) hq;
     const auto* SD = (const uint8_t*) sh_down;
     const auto* SH = (const block_q8_1*) sh_hq;
+    // Fast path: coalesced-u4 LDS dedup gate_up + dedup down (zero-spill, 0-ULP exact, works for XTX & Halo!)
+    if ((!sh || ext_shared_down_ok(sh_type)) &&
+        maya::kernels::glm_hip_down::supported(d_type, n_embd, n_ff) &&
+        maya::kernels::glm_hip_down::moe_gate_up_dedup(gu_type, d, k, n_embd, n_ff, limit, X, H, s)) {
+        if (sh) {
+            rdna_shared_down_multi_kernel<<<dim3((unsigned) ((n_embd + 7) / 8), (unsigned) T), 256, 0, s>>>(
+                d.skip, SD, sh_type, SH, d.mt_sh_hq_s, n_ff_sh, n_embd, sh_out, d.mt_out_s);
+        }
+        maya::kernels::glm_hip_down::moe_down_multi(d_type, d, k, n_embd, n_ff, down_off, (const block_q8_1*) hq, sh_out, out, s);
+        launch_check("moe_experts_multi HIP dedup");
+        return true;
+    }
     // gate/up: moe_gate_up's kernel for the type, the (expert, token) blocks of a chunk side by side
     const dim3 ggu((unsigned) ((k + (sh ? 1 : 0)) * T), (unsigned) (n_ff / GU_ROWS));
     if (d.mt_dedup != 0 && win_dedup_shape(gu_type, d_type, T, k)) {
@@ -8385,7 +8455,7 @@ bool moe_experts_multi(int gu_type, int d_type, const MoeDev& d_in, int k, int n
         launch_check("moe_experts_multi dedup");
         return true;
     }
-    const bool tuned = (gu_type == 16 || (gu_type == 22 && gu22_tuned())) && n_embd == 4096 && n_ff == 2048 && rdna3_expert_device(true, gu_type == 22 && gu22_tuned());
+    const bool tuned = (gu_type == 16 || (gu_type == 22 && gu22_tuned())) && (n_embd % 256 == 0) && (n_ff % 32 == 0) && rdna3_expert_device(true, gu_type == 22 && gu22_tuned());
     if (gu_type == 22) note_gu22(tuned, 1);
     if (tuned) {
         if (gu_type == 16)
@@ -8405,8 +8475,12 @@ bool moe_experts_multi(int gu_type, int d_type, const MoeDev& d_in, int k, int n
             default: return false;
         }
     }
-    // down: moe_down's kernel for the type, the (row block, token) blocks side by side
+    // down: zero-idle-warp / dedup HIP kernel when supported (0-ULP exact), else fallback moe_down_kernel
     const auto* HC = (const block_q8_1*) hq;
+    if (maya::kernels::glm_hip_down::moe_down_multi(d_type, d, k, n_embd, n_ff, down_off, HC, sh_out, out, s)) {
+        launch_check("moe_experts_multi");
+        return true;
+    }
     if ((d_type == 22 || d_type == 18) && n_embd == 4096 && n_ff == 2048 && rdna3_expert_device(d_type == 22)) {
         if (d_type == 22)
             moe_down_kernel<22, 2, true, true, true, false, true><<<(unsigned) (n_embd / 2 * T), 256, 0, s>>>(

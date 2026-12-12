@@ -16,7 +16,7 @@ bool moe_down(int d_type, const glmf::MoeDev& d, int k, int n_embd, int n_ff, si
               const void* hq, const float* sh_out, float* out, cudaStream_t s);
 bool moe_down_multi(int d_type, const glmf::MoeDev& d, int k, int n_embd, int n_ff, size_t down_off,
                     const void* hq, const float* sh_out, float* out, cudaStream_t s);
-// Deduped IQ2_XXS gate/up for multi-token verify windows (T=2..4, sh_down==nullptr, e.g. Halo helper).
+// Deduped IQ2_XXS gate/up for multi-token verify windows (T=2..4, 16 warps, 2.6 KB LDS, 0-ULP exact).
 bool moe_gate_up_dedup(int gu_type, const glmf::MoeDev& d, int k, int n_embd, int n_ff, float limit,
                        const void* xq, void* hq, cudaStream_t s);
 #endif
