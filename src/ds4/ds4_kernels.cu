@@ -2319,6 +2319,7 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_packed_kernel(const floa
         m_run_s[threadIdx.x] = -1e30f;
         den_s[threadIdx.x] = 0.0f;
     }
+    __syncthreads();   // a token with no rows skips every barrier of the loop and reads both in the last line
     float o0[G], o1[G];
 #pragma unroll
     for (int g = 0; g < G; ++g) o0[g] = o1[g] = 0.0f;
@@ -2574,6 +2575,7 @@ __global__ void __launch_bounds__(kThreads * G) sparse_attn_wmma_kernel(const fl
         else __syncthreads();
     };
     if constexpr (G > 1) fetch(0);
+    sync();   // a token with no rows skips every barrier of the loop and reads both in the last line
     for (int t0 = 0; t0 < total; t0 += R) {
         const int n = min(R, total - t0);
         if constexpr (G > 1) {   // this tile from the registers (its readers before: done at the loop's last barrier)

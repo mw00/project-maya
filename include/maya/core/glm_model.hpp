@@ -657,6 +657,9 @@ public:
     void pen_free();
     std::map<std::string, const uint16_t*> w16_;           // the pack's big BF16 rows, kept BF16 (fast mode)
     bool fast_setup(std::string& err);
+    bool fast_helper_plan(std::string& err);              // MAYA_GLM_HELPER_PROMPT: a discrete linked helper, before the tier is sized
+    bool fast_helper_rules(int device, std::string& err) const;   // what an expert helper needs of this part
+    bool fast_helper_setup_tiered(int& resident, std::string& err);   // its first flow: the link over the pinned tier
     bool fast_setup_finish(std::string& err);
     bool dual_prefill_ready();   // MAYA_GLM_DUAL_PREFILL (glm_prefill.cu)
     int dual_pf_state_ = 0;      // 0 not tried, 1 on, -1 off
@@ -750,6 +753,7 @@ public:
     std::string pack_dir_;
     std::string profile_path_;                             // --expert-profile (empty: the pack's own files)
     std::vector<std::pair<int32_t, int32_t>> profile_;     // its ranked (layer, expert) pairs, read by fast_setup
+    const std::vector<std::vector<int>>& fast_warm_order(bool say = false);   // each layer's experts, the most wanted first (built at each ask); say: its line on what leads it
     bool fast_warm(std::string& err);                      // load-time: stream every expert into the tiers
     bool fast_cpu_lane_setup(std::string& err);            // MAYA_GLM_CPU_LANE: the pool, its calibration, the split
     bool fast_helper_setup(std::string& err);              // MAYA_GLM_EXPERT_HELPER: complementary GPU cache
@@ -1013,6 +1017,13 @@ public:
     bool split_rows_ok() const;
     bool multi_issue_rows(const int* seqs, const int32_t* tokens, const maya::kernels::SamplerParams* sps, int n,
                           std::string& err);
+    /// MAYA_GLM_ROWS_ENQUEUE_PAR=1: the later parts' layers handed by a worker thread a part (the crew, glm_rows.cu).
+    /// split_rows_wait_seq: the crew's handing of the group that holds sequence s is over (multi_take's first wait);
+    /// split_rows_drain: every group's (before the pipelined path's issue and a boundary).
+    void split_rows_crew_destroy();
+    bool split_rows_wait_seq(int s, std::string& err);
+    bool split_rows_drain(std::string& err);
+    void* split_rows_crew_ = nullptr;   // SplitRowsCrew, on the first part
     // ---- several conversations drafting with the NextN block at once (src/core/glm_mtp_rows.cu,
     // MAYA_GLM_MULTI_MTP=<drafts>, off by default).  A conversation's WINDOW - its last written token and its drafts
     // - goes through the split's batched rows as consecutive rows of one group; the last part's head picks every

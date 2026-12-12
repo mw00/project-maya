@@ -13,9 +13,11 @@ import sys
 import tempfile
 import time
 import unittest
+import unittest.mock
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import ChatTemplate  # noqa: E402
@@ -394,6 +396,46 @@ class ContextCost(unittest.TestCase):
         self.assertEqual(eng.spawn[1], ["--glm-pack", "p", "--max-context", "131072"])
 
 
+class HelperHeld(unittest.TestCase):
+    """The GLM engine's start lines say what its helper GPUs hold - a discrete card's experts in its own VRAM, a layer
+    split's one a part - and in which prompt mode no RAM-tier slot keeps a copy of them: the dashboard's "Where the
+    experts live" counts them apart from the SSD."""
+
+    OWNS = ("glm helper: CUDA99 owns {:d} complementary experts in {:.2f} GiB of VRAM (auto, 512 MiB headroom) for part "
+            "{:d}'s layers [{:d}, {:d}); CUDA{:d} keeps that part's trunk layers; prefill unchanged\n")
+    ALONE = ("glm helper: CUDA{:d}'s helper holds its {:d} experts in its VRAM alone - no tier slot has a copy: a prompt "
+             "takes them {:s} (MAYA_GLM_HELPER_PROMPT={:s})\n")
+
+    @staticmethod
+    def held(text: str, offset: int = 0) -> dict:
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "engine.log"
+            log.write_text(text)
+            eng = StrataEngine.__new__(StrataEngine)
+            eng.log_path, eng.info = str(log), {}
+            eng._helper_held(offset)
+            return eng.info
+
+    def test_a_helper_beside_each_card_of_a_layer_split(self):   # (Maya-M on two B60s, an MI50 beside each: helper mode)
+        info = self.held(self.OWNS.format(3882, 31.31, 0, 0, 24, 0) + self.ALONE.format(0, 3882, "computed there", "helper")
+                         + self.OWNS.format(3817, 31.31, 1, 24, 46, 1) + self.ALONE.format(1, 3817, "computed there", "helper"))
+        self.assertEqual(info, {"helper_slots": 7699, "helper_gb": 62.62, "helper_prompt": "helper"})
+
+    def test_the_first_flow_and_one_card_with_its_helper(self):   # (ram: the tier keeps second copies; the one-part line)
+        info = self.held("glm helper link: started /x/maya-glm-helper-aligned (pid 7) over 18.91 GB of shared RAM tier, "
+                         "on helper GPU 0\n"
+                         "glm helper: CUDA99 owns 2796 complementary experts in 31.31 GiB of VRAM (auto, 512 MiB headroom); "
+                         "CUDA0 keeps all trunk layers and MTP; prefill unchanged\n")
+        self.assertEqual(info, {"helper_slots": 2796, "helper_gb": 31.31, "helper_prompt": "ram"})
+
+    def test_mapped_ram_is_the_tiers_and_an_earlier_start_is_not_read(self):
+        before = "old start\n" + self.OWNS.format(900, 7.5, 0, 0, 24, 0)
+        info = self.held(before + "glm helper: CUDA99 owns 1200 complementary experts in 9.9 GiB of mapped RAM (no extra "
+                                 "weight copy); CUDA0 keeps all trunk layers and MTP; prefill unchanged\n", offset=len(before))
+        self.assertEqual(info, {})            # (an integrated helper reads the tier in place: RAM's already)
+        self.assertEqual(self.held(before)["helper_slots"], 900)
+
+
 GB = 2**30
 # the 3090 alone with EXL3-4.05bpw and DFlash2, as its start measured it (glm fast: CUDA0 VRAM before the expert pool ...)
 LINE = ("VRAM dev=0 pci=0000:01:00.0 total=25296896000 free=751828992 weights=6678575104 kv=665719603 kv_ram=0 "
@@ -440,6 +482,32 @@ class GpuMap(unittest.TestCase):
         self.assertEqual({g["tp_group"] for g in gs[1:]}, {1})
         self.assertEqual({g["tp_room"] for g in gs[1:]}, {min(g["free"] for g in gs[1:])})
         self.assertEqual(gs[1]["parts"]["kv"], 2 * GB)
+
+    def test_the_helpers_are_rows_of_their_own_after_the_engine_s_cards(self):
+        # the SYCL port's split: the telemetry lists the AMD cards beside the engine's Intel cards with the role
+        # "helper" - a row each after the engine's, with the engine card it helps and its memory in use as one part
+        lines = [part for d, bus, a in ((0, "03", 0), (1, "13", 24))
+                 if (part := self.gm.parse(f"VRAM dev={d} pci=0000:{bus}:00.0 total={48 * GB} free={24 * GB} weights={20 * GB} "
+                                          f"kv=0 kv_ram=0 act=0 drafter=0 window=0 pool={4 * GB} tail=0 borrow=0 "
+                                          f"vision=0 slots=100 ctx=32768 layers={a}-{a + 24}\n"))]
+        cards = [{"index": 0, "pci": "0000:03:00", "role": "trunk", "name": "Intel Arc Pro B60", "used": 22 * GB,
+                  "total": 48 * GB, "procs": None},
+                 {"index": 1, "pci": "0000:13:00", "role": "trunk", "name": "Intel Arc Pro B60", "used": 22 * GB,
+                  "total": 48 * GB, "procs": None},
+                 {"index": 0, "pci": "0000:0d:00", "role": "helper", "helper_of": 0,
+                  "name": "Radeon Instinct MI50 32GB", "used": 15 * GB, "total": 32 * GB, "procs": None},
+                 {"index": 1, "pci": "0000:0a:00", "role": "helper", "helper_of": 1,
+                  "name": "Radeon Instinct MI50 32GB", "used": 17 * GB, "total": 32 * GB, "procs": None}]
+        gs = self.gm.view(lines, cards, engine_pid=None)
+        self.assertEqual([(g["dev"], g["index"], g["pci"], g["name"], g["free"]) for g in gs[:2]],
+                         [(0, 0, "0000:03:00", "Intel Arc Pro B60", 24 * GB),
+                          (1, 1, "0000:13:00", "Intel Arc Pro B60", 24 * GB)])   # (a helper's number is theirs too)
+        self.assertEqual([(g["dev"], g["index"], g["role"], g["helper_of"], g["name"]) for g in gs[2:]],
+                         [(None, None, "helper", 0, "Radeon Instinct MI50 32GB"),
+                          (None, None, "helper", 1, "Radeon Instinct MI50 32GB")])
+        self.assertEqual([(g["total"], g["parts"], g["free"]) for g in gs[2:]],
+                         [(32 * GB, {"helper": 15 * GB}, 17 * GB), (32 * GB, {"helper": 17 * GB}, 15 * GB)])
+        self.assertEqual([g["role"] for g in self.gm.view(lines, cards[:2], engine_pid=None)], ["trunk", "trunk"])
 
     def test_helper_pool_is_accounted_separately_from_drafter_and_rest(self):
         helper = 20_000_000_000
@@ -587,7 +655,8 @@ class GpuMap(unittest.TestCase):
         svc = Service(eng, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
         card = self.card(24 * GB, {100: 23 * GB})
         svc.telemetry = SimpleNamespace(snapshot=lambda: {"now": {"gpu_mem_used": 24 * GB, "vram": [card]},
-                                                          "history": {}, "static": {}})
+                                                          "history": {}, "static": {}},
+                                        note_totals=lambda totals: None)
         m = svc.metrics()
         self.assertNotIn("vram", m["hardware"])                  # (the processes stay in the server)
         self.assertEqual(m["gpu_map"][0]["slots"], 1231)
@@ -625,6 +694,58 @@ class GpuMap(unittest.TestCase):
         self.assertEqual(eng.vram, [self.r, other])
         StrataEngine._vram_line(eng, "VRAM nonsense\n")      # (not a GPU's line: nothing changes)
         self.assertEqual(eng.vram, [self.r, other])
+
+
+class SamplerStart(unittest.TestCase):
+    """What the server tells its hardware sampler to read (Service.start_telemetry) and what it hands back from the
+    engine's VRAM lines."""
+
+    def started(self, engine=None, **what) -> tuple[Service, unittest.mock.Mock]:
+        """(the service, the sampler the server built for it); `what`: the attributes main() gives the service."""
+        from serve import telemetry
+        tok = ByteTokenizer()
+        svc = Service(engine or MockEngine(tok, "x", max_context=4096), tok,
+                      ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.start_queue_watch = lambda: None
+        for k, v in what.items():
+            setattr(svc, k, v)
+        with unittest.mock.patch.object(telemetry, "Telemetry") as sampler:
+            svc.start_telemetry()
+            svc.start_telemetry()                     # (once: a second start leaves the sampler it built)
+        return svc, sampler
+
+    def test_the_sycl_build_reads_the_intel_cards_and_the_helpers(self):
+        _, sampler = self.started(backend="sycl", gpu_index=0, gpu_indices=[0, 1], helper_gpus=[1, 0])
+        sampler.assert_called_once()
+        kw = sampler.call_args.kwargs
+        self.assertEqual((kw["intel"], kw["amd"], kw["gpu_indices"], kw["helpers"]),
+                         (True, False, [0, 1], [(1, 0), (0, 1)]))
+
+    def test_the_other_backends_start_as_before(self):
+        for backend, intel, amd in (("hip", False, True), ("intel", True, False), ("cuda", False, False)):
+            with self.subTest(backend=backend):
+                _, sampler = self.started(backend=backend, gpu_index=0, gpu_indices=[0, 1])
+                kw = sampler.call_args.kwargs
+                self.assertEqual((kw["intel"], kw["amd"], kw["helpers"]), (intel, amd, []))
+
+    def test_the_engine_s_memory_sizes_reach_the_sampler(self):
+        from serve import gpu_map
+
+        class WithVram(MockEngine):
+            vram: list[dict[str, Any]] = []
+
+        eng = WithVram(ByteTokenizer(), "x", max_context=4096)
+        eng.vram = [part for d, bus in ((0, "03"), (1, "13"))
+                    if (part := gpu_map.parse(
+                        f"VRAM dev={d} pci=0000:{bus}:00.0 total=25669140480 free=751828992 weights=6678575104 "
+                        f"kv=665719603 kv_ram=0 act=107374182 drafter=751828992 window=246415360 pool=15536793108 "
+                        f"tail=0 borrow=0 vision=0 slots=1231 ctx=32768 layers=0-45\n"))]
+        sizes = {"0000:03:00": 25669140480, "0000:13:00": 25669140480}
+        svc, sampler = self.started(eng, backend="sycl")
+        self.assertEqual(sampler.call_args.kwargs["totals"], sizes)        # (known before the first reading)
+        svc.telemetry = unittest.mock.Mock()
+        svc._gpu_map([])
+        svc.telemetry.note_totals.assert_called_once_with(sizes)
 
 
 class GpuRelease(unittest.TestCase):
@@ -769,6 +890,25 @@ class PageLogic(unittest.TestCase):
                                timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr[-2000:])
         return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def test_the_monitor_names_the_helpers_and_a_cards_pcie_traffic(self):
+        got = self.node("""
+const out = {};
+const m = await import(web + "/monitor.js");
+const rows = [{dev: 0, index: 0, role: "trunk"}, {dev: 1, index: 1, role: "trunk"},
+              {dev: null, index: null, role: "helper", helper_of: 0}, {dev: null, index: null, role: "helper", helper_of: 1}];
+out.keys = rows.map(m.gpuKey);
+out.labels = rows.map(m.gpuLabel);
+out.traffic = [[1.57958984375, 18.196533203125], [0.00048828125, 0], [1300, 300], [null, 5], [0.0810546875, 0.9],
+              [0.00048828125, 0.0029296875]]
+  .map(([rx, tx]) => m.pcieTraffic({pcie_rx_mb: rx, pcie_tx_mb: tx}));
+out.copies = [m.pcieTraffic({copy_busy: 95.0}), m.pcieTraffic({})];
+console.log(JSON.stringify(out));""")
+        self.assertEqual(got, {"keys": ["0", "1", "h0", "h1"],
+                               "labels": ["GPU 0", "GPU 1", "GPU 0's helper", "GPU 1's helper"],
+                               "traffic": ["↓1.6 ↑18 MB/s", "↓0.5 ↑0.0 KB/s", "↓1.3 ↑0.3 GB/s", "↑5.0 MB/s",
+                                           "↓0.08 ↑0.9 MB/s", "↓0.5 ↑3.0 KB/s"],     # one unit a line: the busier way's
+                               "copies": ["copies 95%", ""]})
 
     def test_glm53_keeps_its_own_chat_defaults(self):
         # GLM-5.3 (744B, "glm-5.3") and GLM-5.3-Flash shared "maya.sampling" before v1.1.59: the 744B gets its own
@@ -948,6 +1088,67 @@ console.log(JSON.stringify({glm: sv.tierShares(n, {experts: 2000}), none: sv.tie
         self.assertIsNone(got["none"]["diskGb"])                                   # (an engine that reports no bytes: the count alone)
         self.assertEqual((got["full"]["disk"], got["full"]["diskGb"]), (0, 0))
 
+    def test_the_helpers_experts_are_a_tier_of_their_own(self):
+        # a GLM engine with a helper GPU beside each card (Maya-M on two B60s, an MI50 beside each, 2026-12-07): the
+        # experts the helpers hold are a stretch of their own, and nothing is left "on the SSD only"; in "ram" the RAM
+        # tier keeps second copies of a share of them, so there the experts in no VRAM are one stretch
+        got = self.node("""
+const m = await import(web + "/monitor.js");
+const text = (v) => v == null || typeof v === "boolean" ? "" : Array.isArray(v) ? v.map(text).join("")
+  : typeof v === "object" ? text(v.props && v.props.children) : String(v);
+const find = (v, cls, out = []) => {
+  if (!v || typeof v !== "object") return out;
+  if (Array.isArray(v)) { v.forEach((x) => find(x, cls, out)); return out; }
+  if (v.props && String(v.props.class || "").split(" ").includes(cls)) out.push(v);
+  find(v.props && v.props.children, cls, out);
+  return out;
+};
+const n = {vram_used: 3806, ram_used: 879, vram_gb: 32.1, ram_gb: 14.0, disk_gb: 54.9, time: Date.now() / 1000};
+const glm = {engine_kind: "glm-fast", experts: 12096};
+const alone = {...glm, helper_slots: 7699, helper_gb: 62.62, helper_prompt: "helper"};
+const ram = {...glm, helper_slots: 7773, helper_gb: 66.6, helper_prompt: "ram"};
+const view = (eng) => {
+  const card = m.Tiers({t: {now: n, history: {}}, eng}), bar = find(card, "tierbar")[0];
+  return {bar: bar.props.children.filter((s) => s && s.props).map((s) => [s.props.class, s.props.style]),
+          legend: find(card, "legend")[0].props.children.filter((s) => s && s.props).map(text),
+          notes: find(card, "card__note").map(text),
+          shares: ["on the helper GPUs", "in pinned RAM,", "on the SSD only", "in pinned RAM or on the SSD"]
+            .filter((w) => bar.props["aria-label"].includes(w))};
+};
+const out = {};
+out.none = view(glm); out.alone = view(alone); out.ram = view(ram);
+out.p2p = view({...glm, helper_slots: 7699, helper_prompt: "p2p"}).notes;
+out.ssd = view({...glm, helper_slots: 7699, helper_prompt: "ssd"}).notes;
+out.shares = {alone: sv.tierShares(n, alone), ram: sv.tierShares(n, ram),
+               noBytes: sv.tierShares({vram_used: 10, ram_used: 2}, {...glm, experts: 40, helper_slots: 20, helper_prompt: "p2p"}),
+               ds4: sv.tierShares(n, {...alone, engine_kind: "ds4"})};
+console.log(JSON.stringify(out));""")
+        self.assertEqual([c for c, _ in got["none"]["bar"]], ["tierbar__vram", "tierbar__ram", "tierbar__disk"])
+        self.assertEqual([s for _, s in got["none"]["bar"]], ["flex-grow:3806", "flex-grow:879", "flex-grow:7411"])
+        self.assertEqual((got["none"]["notes"], got["none"]["shares"]), ([], ["in pinned RAM,", "on the SSD only"]))
+        a = got["alone"]
+        self.assertEqual([c for c, _ in a["bar"]], ["tierbar__vram", "tierbar__helper", "tierbar__ram", "tierbar__disk"])
+        self.assertEqual([s for _, s in a["bar"]], ["flex-grow:3806", "flex-grow:7699", "flex-grow:879", "flex-grow:0"])
+        self.assertEqual([s.split(" ")[0] for s in a["legend"]], ["VRAM", "Helper", "Pinned", "SSD"])
+        self.assertEqual((a["legend"][1].split(" ")[-1], a["legend"][3]), ("GB", "SSD only 0 · 0.0 GB"))
+        for token in ("7,699", "62.6 GB", "computed there", "prompt mode: helper"):
+            self.assertIn(token, a["legend"][1] + a["notes"][0])
+        self.assertEqual(a["shares"], ["on the helper GPUs", "in pinned RAM,", "on the SSD only"])
+        r = got["ram"]
+        self.assertEqual([c for c, _ in r["bar"]], ["tierbar__vram", "tierbar__helper", "tierbar__disk"])
+        self.assertEqual([s for _, s in r["bar"]], ["flex-grow:3806", "flex-grow:7773", "flex-grow:517"])
+        self.assertEqual(r["legend"], ["VRAM 3,806 · 32.1 GB", "Helper GPUs 7,773 · 66.6 GB", "Pinned RAM or SSD 517"])
+        self.assertEqual(r["shares"], ["on the helper GPUs", "in pinned RAM or on the SSD"])
+        for token in ('In "ram"', "879 experts"):
+            self.assertIn(token, r["notes"][0])
+        self.assertIn("out of its VRAM through the link", got["p2p"][0])
+        self.assertIn("from the pack", got["ssd"][0])
+        s = got["shares"]
+        self.assertEqual((s["alone"]["total"], s["alone"]["disk"], s["alone"]["diskGb"], s["alone"]["helperAlone"]), (12384, 0, 0, True))
+        self.assertEqual((s["ram"]["total"], s["ram"]["disk"], s["ram"]["diskGb"], s["ram"]["helperAlone"]), (12096, 517, None, False))
+        self.assertEqual((s["noBytes"]["disk"], s["noBytes"]["diskGb"], s["noBytes"]["helperGb"]), (8, None, None))
+        self.assertEqual((s["ds4"]["hu"], s["ds4"]["helperAlone"]), (0, False))   # (DeepSeek's helper pool is not this one's)
+
     def test_qwen_file_reads_are_named_for_what_they_count_and_the_ssd_tip_needs_ssd_only_experts(self):
         # Mercury's Monitor, Qwen3.8 UD-IQ2_XS on 1x V100: 13,199 experts in VRAM, 11,377 in pinned RAM, none on the SSD
         # alone - but 8.23 experts a token read from the model file; the card said "From SSD" and advised more RAM
@@ -1112,7 +1313,7 @@ console.log(JSON.stringify(out));""".replace("HEALTH", json.dumps(health)))
         self.assertIn("computed on the CPU or copied to the GPU", got["subs"][0])
         self.assertTrue(got["tip"].startswith("Most experts run on the CPU"))
         self.assertEqual(got["shares"], {"vu": 12000, "ru": 8000, "total": 20480, "disk": 480, "vramGb": 9.5,
-                                         "ramGb": 6.3, "diskGb": 0.4})
+                                         "ramGb": 6.3, "diskGb": 0.4, "hu": 0, "helperAlone": False, "helperGb": None})
         self.assertIsNone(got["glmShares"]["diskGb"])                     # (the others' disk_gb, as before)
         self.assertEqual(got["sets"], ["ram_fetch,disk,promo,engram_ms", "ram_fetch,disk,promo", "promo,ram_fetch,disk",
                                        "cpu,engram_ms", "ram_fetch,cpu", "ram_fetch,disk,promo"])
@@ -1309,7 +1510,7 @@ console.log(JSON.stringify(out));""".replace("HEALTH", json.dumps(health)).repla
         self.assertEqual(got["tipCpu"], "")
         self.assertTrue(got["tipGpu"].startswith("Most experts run on the CPU"))
         self.assertEqual(got["shares"], {"vu": 4000, "ru": 6000, "total": 10240, "disk": 240, "vramGb": None,
-                                         "ramGb": None, "diskGb": None})
+                                         "ramGb": None, "diskGb": None, "hu": 0, "helperAlone": False, "helperGb": None})
         self.assertEqual(got["sets"], ["ram_fetch,disk,promo,engram_ms", "ram_fetch,disk,promo", "promo,ram_fetch,disk",
                                        "cpu,engram_ms", "ram_fetch,cpu", "ram_fetch,disk,promo", "ram_fetch,disk,promo"])
         self.assertEqual(got["onCpu"], [True, False, True, False, False])

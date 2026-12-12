@@ -257,6 +257,13 @@ CONTEXT_TESTED, CONTEXT_TESTED_DEFAULT = models.CONTEXT_TESTED, models.CONTEXT_T
 # the engine log's lines a report carries (maya.py's --report reads the same ones)
 REPORT_LINES = re.compile(r"glm fast:|glm prefill: (?:CUDA|HIP)|glm split|glm stat|glm slots|glm vram|ds4 serve: prompt read|glm prefill: \d|^maya-ling:|^ling (?:prompt|stat|split|vram|cal|numa|profile|env|draft)|ERR|error|"
                           r"failed|out of memory|WARNING|^maya-qwen4moe:|^qwen4moe serve: ", re.I)
+# the GLM engine's start lines on its helper GPUs (src/core/glm_fast_path.cu, fast_helper_setup: a discrete card beside
+# a trunk GPU, the experts it holds in its own VRAM; a layer split prints one a part).  StrataEngine._helper_held reads
+# them for the dashboard's "Where the experts live".  The second line comes with MAYA_GLM_HELPER_PROMPT=ssd, p2p or helper
+# only: there no RAM-tier slot keeps a copy of a helper's expert
+HELPER_OWNS = re.compile(r"\bglm helper: CUDA\d+ owns (\d+) complementary experts in ([\d.]+) GiB of VRAM")
+HELPER_ALONE = re.compile(r"\bglm helper: CUDA\d+'s helper holds its \d+ experts in its VRAM alone - no tier slot has a "
+                          r"copy: a prompt takes them [^\n]*?\(MAYA_GLM_HELPER_PROMPT=(\w+)\)")
 IM_END = "<|im_end|>"
 IMAGE_PAD = "<|image_pad|>"
 VISION_START = "<|vision_start|>"
@@ -536,6 +543,19 @@ ENGINE_ERROR_STATUS = 422
 # maya-ds4's END line (ahead of the request's DONE) carries the decode's own reason since #827 - the failed call, the
 # position: "END a GPU's state is unknown after this request (<reason>) - the engine ends (exit 3); ..."
 END_REASON = re.compile(r"after this request \((.*)\) - the engine ends")
+
+# MAYA_GLM_EXPERT_HELPER=link (serve/glm_link.py): the GLM engine's ERR line when its helper program ended.  The link
+# stays closed for the rest of that engine's life - nothing in the engine starts a replacement - so every later request
+# failed the same way, until the server itself was started again.  The server ends that engine after the request; the
+# next one starts it, and with it new helper programs, again (ensure_engine; the programs still up end with their lead).
+HELPER_LINK_LOST = "GLM expert helper link: the helper program"
+
+
+def helper_link_lost(error: BaseException) -> str | None:
+    """The engine's ERR line that ends its helper link for good - "GLM expert helper link: the helper program ended",
+    or "... is gone" once a later call found it - as the line to say; None for any other error."""
+    text = str(error)
+    return text if text.startswith(HELPER_LINK_LOST) else None
 
 
 def with_partial(items, text_of):
@@ -1348,6 +1368,7 @@ class StrataEngine:
             self.info["version"] = str(self.info["engine"])
         if log:
             self._context_cost(log_start)
+            self._helper_held(log_start)
         # the engine's stdout on a thread, so a request can wait with a timeout (heartbeats, cancel checks)
         self.lines: queue.Queue = queue.Queue()
         threading.Thread(target=self._pump, args=(self.proc, self.lines), daemon=True).start()
@@ -1368,6 +1389,26 @@ class StrataEngine:
         if per:
             self.info["kv_ctx"] = max(c for c, _ in per.values())
             self.info["kv_gb"] = round(sum(g for _, g in per.values()), 3)
+
+    def _helper_held(self, offset: int):
+        """The experts the GLM engine's helper GPUs hold, from its start lines (HELPER_OWNS: a discrete card's, in its
+        own VRAM - a layer split's one a part): info helper_slots and helper_gb.  helper_prompt is the prompt mode they
+        were taken in: ssd, p2p or helper (HELPER_ALONE: no RAM-tier slot keeps a copy of a helper's expert), else "ram",
+        where the tier keeps second copies of a share of them that the engine does not name.  A helper that reads
+        mapped RAM (an integrated one) holds tier experts, already counted: not counted here."""
+        try:
+            with open(self.log_path, "rb") as f:
+                f.seek(offset)
+                text = f.read(8 << 20).decode("utf-8", "replace")
+        except OSError:
+            return
+        held = HELPER_OWNS.findall(text)
+        if not held:
+            return
+        self.info["helper_slots"] = sum(int(n) for n, _ in held)
+        self.info["helper_gb"] = round(sum(float(gb) for _, gb in held), 2)
+        modes = set(HELPER_ALONE.findall(text))
+        self.info["helper_prompt"] = modes.pop() if len(modes) == 1 else "ram"
 
     def set_context(self, n: int):
         """The next start's context: --max-context in the command (restart() runs it)."""
@@ -2929,9 +2970,13 @@ def qwen4_draft_ids(cfg: dict) -> Path | None:
 
 def child_env(cfg: dict) -> dict:
     """The engine's environment: the CUDA libraries setup installed (pip's nvidia packages, or the toolkit that
-    compiled it) first on the library search path."""
+    compiled it) first on the library search path (the SYCL backend's config: oneAPI's, the same way)."""
     env = dict(os.environ)
-    if gpu_list(cfg) and cfg.get("backend") == "hip":   # AMD: numbered as HIP numbers them (setup's KFD order)
+    if gpu_list(cfg) and cfg.get("backend") == "sycl":   # Intel: numbered as the SYCL runtime lists the cards (the setup's)
+        # the backend named once and the cards after it (level_zero:0,2): the runtime refuses the backend repeated
+        # ("Too many colons"), and a wrong string stops the engine before its first line (G006, g006-two-dev)
+        env["ONEAPI_DEVICE_SELECTOR"] = "level_zero:" + ",".join(str(i) for i in gpu_list(cfg))
+    elif gpu_list(cfg) and cfg.get("backend") == "hip":   # AMD: numbered as HIP numbers them (setup's KFD order)
         env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in gpu_list(cfg))
     elif gpu_list(cfg) and cfg.get("backend") not in ("metal", "intel"):   # issue #51: the GPU(s) to run on, numbered as nvidia-smi does; CUDA's
         env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"      # own default order (fastest first) can number the cards otherwise
@@ -3459,6 +3504,7 @@ class Service:
         self.savings = None                              # serve/savings.py's Ledger: what the API would have charged
         self.model_dir = None                            # the model's folder (free disk on the dashboard)
         self.model_label = None                          # what runs, as users see it: "MiniMax M3.1 · Maya-XS"
+        self.helper_gpus: list[int] = []                 # the AMD cards helping the Intel ones (the SYCL build: main() names them)
         self.trained_context = None                      # what the model was trained for (its GGUF): the slider's top
         self.lookup = None                               # DeepSeek's prompt lookup (--suffix-draft above 0); the others' INFO says
         self.dspark = None                               # DeepSeek's: drafts with its DSpark blocks (its engine's INFO
@@ -3471,6 +3517,7 @@ class Service:
         self.keep_alive_s = None                          # a request's keep_alive (None: idle_unload_s; -1: never)
         self.puller = None                               # serve/model_pull.py: the one model download (the Models page, /api/pull)
         self.unloaded = False                            # the engine was ended by the idle unload (not by a crash)
+        self.ended_for = ""                              # the engine was ended after its helper program ended (the line)
         self._engine_start = threading.Lock()            # ensure_engine: one start, also with --parallel's requests
         self.updater = Updater(MAYA_VERSION)             # About > Updates: a newer release, and updating to it
         # The ids that end an answer server-side.  A string that is not a special token in this vocabulary
@@ -3735,12 +3782,16 @@ class Service:
                 return
             if self.unloaded:
                 print("[maya] loading the model again after an idle unload (a minute or so) ...", flush=True)
+            elif self.ended_for:
+                print(f"[maya] {self.ended_for}: starting the engine and its helper programs again "
+                      "(a minute or two) ...", flush=True)
             else:
                 code = self.engine.exit_code() if hasattr(self.engine, "exit_code") else None
                 print(f"[maya] the engine had stopped (exit code {code}); starting it again "
                       "(a minute or two) ...", flush=True)
             self.engine.restart()
             self.unloaded = False
+            self.ended_for = ""
             with self.status_lock:
                 self.last_request_at = time.time()
             # the FIFO's places are the conversations the restarted engine reports: a start that came back with other
@@ -3749,6 +3800,18 @@ class Service:
             if places != self.fifo.capacity:
                 self.fifo.set_capacity(places)
             print("[maya] the engine is running again", flush=True)
+
+    def end_for_helper_link(self, why: str):
+        """The engine's ERR line says its helper program ended (MAYA_GLM_EXPERT_HELPER=link) and its request is over:
+        the link stays closed for the rest of the engine's life, so the engine is ended here and the next request starts
+        it, and with it new helper programs, again (ensure_engine).  The helper programs still up end with their lead.
+        An engine without a process of its own (the tests' mocks) is left as it is."""
+        engine = self.engine
+        if not hasattr(engine, "_end") or not engine.alive():
+            return
+        self.ended_for = why
+        engine._end(f"{why}: its helper link stays closed for the rest of this engine's life, so the engine is ended - "
+                    "the next request starts it and the helper programs again (a minute or two)")
 
     def unload(self, idle_for: float | None = None) -> str:
         """End the engine between requests: "unloaded", "not loaded", "busy" (a request is running or waiting, a context
@@ -4330,12 +4393,15 @@ class Service:
         """The hardware sampler behind GET /metrics (serve/telemetry.py), recording this server's tok/s too."""
         if getattr(self, "telemetry", None) is None:
             from serve.telemetry import Telemetry
+            backend = getattr(self, "backend", None)
+            helpers = [(card, part) for part, card in enumerate(getattr(self, "helper_gpus", None) or [])]
             self.telemetry = Telemetry(extra=lambda: {"tok_s": self._tok_s(), "tok_s_mean": self._tok_s_mean(),
                                                     "prefill_tok_s_mean": self._prefill_tok_s_mean()},
                                        gpu_index=int(getattr(self, "gpu_index", 0) or 0),
                                        gpu_indices=getattr(self, "gpu_indices", None),
-                                       amd=getattr(self, "backend", None) == "hip",
-                                       intel=getattr(self, "backend", None) == "intel",
+                                       amd=backend == "hip",
+                                       intel=backend in ("intel", "sycl"),
+                                       helpers=helpers, totals=self._card_totals(),
                                        busy=lambda: bool(self.active or self.status.get("busy") or self.status.get("queued")))
             if isinstance(self.engine, StrataEngine):
                 self.engine.gpu_busy = self._gpu_busy     # the stall watchdog's third sign of work
@@ -4484,12 +4550,19 @@ class Service:
                 tel["static"], "history": tel["history"], "time": now, "reload": reload, "storage": self.storage(),
                 "savings": self.savings.summary() if self.savings is not None else None}
 
+    def _card_totals(self) -> dict[str, int | None]:
+        """The memory the engine reports each of its cards at, by PCI address (its VRAM lines)."""
+        return {v.get("pci"): v.get("total") for v in getattr(self.engine, "vram", None) or []}
+
     def _gpu_map(self, cards):
         """What fills each GPU (serve/gpu_map.py): the engine's VRAM lines and NVML's cards, with the engine's and the
         vision encoder's processes told apart from other programs; None for an engine without VRAM lines."""
         report = getattr(self.engine, "vram", None)
         if not report:
             return None
+        tel = getattr(self, "telemetry", None)
+        if tel is not None:                             # (the memory the engine reports a card at is the card's own)
+            tel.note_totals(self._card_totals())
         proc = getattr(self.engine, "proc", None)
         v = self.vision
         vproc = getattr(v, "proc", None) if v is not None else None
@@ -6223,6 +6296,8 @@ class Service:
                         print(f"[maya] the engine reported an error: {e}", flush=True)
                         if getattr(e, "body", None):                    # (a malformed tool call: the whole of it, #613)
                             print(f"[maya] the malformed tool call, whole ({len(e.body)} characters): {e.body!r}", flush=True)
+                        if (lost := helper_link_lost(e)) is not None:  # (its link stays closed: the engine is ended)
+                            self.end_for_helper_link(lost)
                         raise
                 finally:
                     gen.close()                         # STOP+drain to THIS request's DONE while still holding the
@@ -9196,14 +9271,15 @@ def main() -> int:
         print("[maya] browser pages allowed to call /v1/* (CORS): " + ", ".join(svc.cors_origins), flush=True)
     svc.gpu_index = (gpu_list(cfg) or [0])[0]           # the Monitor reads the card the engine runs on (issue #51)
     svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
-    svc.backend = cfg.get("backend")                    # the Monitor's GPU reader: sysfs on AMD/HIP, NVML otherwise
+    svc.backend = cfg.get("backend")                    # the Monitor's GPU reader: sysfs on AMD/HIP, the kernel's files on
+    svc.helper_gpus = glm_link.sycl_helpers(cfg)        # the SYCL build's Intel cards; its AMD helpers beside them
     if cfg.get("backend") == "hip":                      # (Windows: the Monitor finds the engine's cards with its hipInfo)
         from serve import telemetry
         telemetry.HIP_BIN_DIRS = [d for d in cfg.get("lib_dirs") or [] if Path(d).is_dir()]
     svc.model_label = maya_quants.config_label(cfg)     # (configs of every release: by their installer record)
     svc.ik2_hidden_think = bool(getattr(svc.template, "inkling", False)) and not maya_quants.is_ik2_mini(cfg)
     if (cfg.get("mixed_gpus_active") or two_gpus) and svc.model_label:   # (the dashboard shows it: both GPUs on)
-        svc.model_label += " · AMD + NVIDIA"
+        svc.model_label += glm_link.pair_label(cfg.get("backend"))
     if a.config:
         svc.config_path = str(Path(a.config).resolve())  # a context change from the dashboard is saved there
         p = Path(svc.config_path)                        # the tokens it serves, and what its API would have charged

@@ -38,6 +38,15 @@ int main() {
     check(split_groups(7, 7, 3, true), {3, 2, 2}, "seven, k 3");
     check(split_groups(8, 8, 2, true), {2, 2, 2, 2}, "eight, k 2 (as greedy)");
     check(split_groups(6, 6, 1, true), {1, 1, 1, 1, 1, 1}, "k 1");
+    // MAYA_GLM_EVEN_GROUPS=2: as 1, and three requests in three groups of one row
+    check(split_groups(3, 3, 4, 2), {1, 1, 1}, "three, k 4: three of one row");
+    check(split_groups(3, 3, 2, 2), {1, 1, 1}, "three, k 2: three of one row");
+    check(split_groups(2, 3, 4, 2), {1, 1}, "two ready of three, k 4");
+    check(split_groups(1, 3, 4, 2), {1}, "a returning 1 of 3");
+    check(split_groups(4, 4, 4, 2), {2, 2}, "four as with 1, k 4");
+    check(split_groups(2, 4, 4, 2), {2}, "a returning 2 of 4, k 4");
+    check(split_groups(5, 5, 4, 2), {3, 2}, "five as with 1, k 4");
+    check(split_groups(8, 8, 4, 2), {4, 4}, "eight as with 1, k 4");
     // steady state: the group that came back is ready, the others in flight
     check(split_groups(2, 4, 4, true), {2}, "a returning 2 of 4, k 4");
     check(split_groups(4, 8, 4, true), {4}, "a returning 4 of 8, k 4");
@@ -50,12 +59,12 @@ int main() {
     for (int k = 1; k <= 8; ++k)
         for (int active = 1; active <= 8; ++active)
             for (int ready = 0; ready <= active; ++ready)
-                for (const bool even : {false, true}) {
+                for (const int even : {0, 1, 2}) {
                     const std::vector<int> g = split_groups(ready, active, k, even);
                     bool ok = std::accumulate(g.begin(), g.end(), 0) == ready;
                     for (const int x : g) ok = ok && x >= 1 && x <= k;
                     if (!ok) {
-                        std::fprintf(stderr, "FAIL: ready %d active %d k %d even %d\n", ready, active, k, (int) even);
+                        std::fprintf(stderr, "FAIL: ready %d active %d k %d even %d\n", ready, active, k, even);
                         ++fails;
                     }
                 }

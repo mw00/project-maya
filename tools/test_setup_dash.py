@@ -3,6 +3,7 @@ like the server's, the screen's switch from the setup to the dashboard and its l
 (the real engine's server, no setup steps).  No GPU, no network; needs Textual (skipped without it)."""
 from pathlib import Path
 import io
+import json
 import os
 import sys
 import tempfile
@@ -76,6 +77,21 @@ class Boxes(unittest.TestCase):
             self.assertIn(want, out)
         self.assertIn("live · 19,456 routed experts", D.tiers_sub(METRICS).plain)
         self.assertIn("while it writes", text(D.tiers({"engine": {}}, 56)))    # (the mock engine: no tiers)
+
+    def test_the_helpers_experts_are_a_tier_of_their_own(self):   # (a GLM engine with a helper GPU beside each card)
+        m = json.loads(json.dumps(METRICS))
+        m["engine"] = {"engine_kind": "glm-fast", "experts": 12096, "helper_slots": 7699, "helper_gb": 62.62,
+                       "helper_prompt": "helper"}
+        m["tiers"]["now"].update(vram_used=3806, ram_used=879, vram_gb=32.1, disk=0.0)
+        out = text(D.tiers(m, 56))
+        for want in ("Helper GPUs", "7,699", "62.6 GB", "Pinned RAM", "879", "SSD only"):
+            self.assertIn(want, out)
+        m["engine"].update(helper_slots=7773, helper_gb=66.6, helper_prompt="ram")   # (the first flow: the tier keeps second copies)
+        out = text(D.tiers(m, 56))
+        for want in ("Helper GPUs", "7,773", "Pinned RAM or SSD", "517"):
+            self.assertIn(want, out)
+        for gone in ("SSD only", "879"):
+            self.assertNotIn(gone, out)
 
     def test_hy4_its_cpu_lane_and_ngram_row(self):   # (maya-hy4: VRAM or the CPU lane from RAM, the n-gram table's read)
         now = {"tok_s": 9.1, "ms_tok": 110.0, "vram_hit": 0.31, "cpu": 5.52, "engram_ms": 0.42, "time": time.time()}

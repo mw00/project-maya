@@ -2717,8 +2717,9 @@ static int glm_pack_generate(const Options& o) {
     static const bool multi_spec = env_num("MAYA_GLM_MULTI_SPEC", 1) != 0;
     static const int split_rows = maya::core::Glm5Model::split_rows_setting();
     // MAYA_GLM_EVEN_GROUPS=1: the split's groups cut evenly from all the running requests, two at least, instead of
-    // k at a time (maya/core/split_groups.hpp): k 4 no longer makes one group - and idle GPUs - at 4 requests or fewer
-    static const bool even_groups = env_num("MAYA_GLM_EVEN_GROUPS", 0) != 0;
+    // k at a time (maya/core/split_groups.hpp): k 4 no longer makes one group - and idle GPUs - at 4 requests or fewer;
+    // 2: that, and three requests in three groups of one row
+    static const int even_groups = (int) env_num("MAYA_GLM_EVEN_GROUPS", 0);
     // Reuse split-row scheduler buffers; allocating vectors for each decode group defeats part of the batching gain.
     std::vector<Gen*> split_group;
     std::vector<int> split_seqs;

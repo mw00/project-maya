@@ -796,6 +796,130 @@ class AmdThunderboltAndApu(unittest.TestCase):
             self.assertIsNone(T._amdgpu_id_name(str(root / "missing"), (str(ids),)))
 
 
+class HelperCards(unittest.TestCase):
+    """The SYCL port's split: Intel cards run the model, AMD cards hold helper expert pools beside them.  The helpers
+    are read as the HIP backend reads its own cards, with the driver's PCIe counters where it keeps them (each read by
+    a thread of its card's own: the sampler takes the pair read last), and listed with the role "helper".  A fake /sys:
+    two GPU nodes, the first with the counter file and a sensor, the second with neither."""
+
+    class Trunk:
+        def __init__(self, pci, used, copy_busy):
+            self.at, self.used, self.copy_busy, self.told = pci, used, copy_busy, None
+
+        def ok(self):
+            return True
+
+        def name(self):
+            return "Intel Arc Pro B60"
+
+        def pci(self):
+            return self.at
+
+        def note_total(self, total):
+            self.told = total
+
+        def read(self):
+            return {"util": 94, "mem_used": self.used, "mem_total": self.told or 32 << 30, "temp": 43.0, "power": 104.0,
+                    "copy_busy": self.copy_busy}
+
+    def sampler(self, **more) -> T.Telemetry:
+        """A sampler over a fake /sys (patched in for the test: the KFD topology with a CPU node and two GPU nodes,
+        their render nodes linked to the cards) whose cards are two Intel ones -> what `more` asks Telemetry for."""
+        import tempfile
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+
+        def put(path, text):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text, encoding="utf-8")
+        nodes = root / "class/kfd/kfd/topology/nodes"
+        put(nodes / "0/properties", "cpu_cores_count 16\nsimd_count 0\ngfx_target_version 0\n")
+        for node, minor, addr, more_files in ((1, 128, "0000:0d:00.0", {"pcie_bw": "1024 4096 256",
+                                                                 "hwmon/hwmon2/temp1_input": "41000"}),
+                                              (2, 129, "0000:41:00.0", {"mem_info_vram_used": str(14 << 30),
+                                                                       "gpu_busy_percent": "5"})):
+            put(nodes / f"{node}/properties",
+                f"simd_count 192\ngfx_target_version 110000\ndrm_render_minor {minor}\n")
+            card = root / "devices/pci0000:00" / addr
+            for f, v in {"product_name": "AMD Radeon Instinct MI50", "gpu_busy_percent": "12",
+                         "mem_info_vram_used": str(15 << 30), "mem_info_vram_total": str(16 << 30),
+                         **more_files}.items():
+                put(card / f, v)
+            dev = root / f"class/drm/renderD{minor}/device"
+            dev.parent.mkdir(parents=True, exist_ok=True)
+            if os.name != "nt":
+                os.symlink(card, dev)                   # (sysfs is Linux's: the card's path is a link into /sys/devices)
+            else:
+                shutil.copytree(card, dev)
+        trunk = [self.Trunk("0000:03:00", 21 << 30, 95.0), self.Trunk("0000:13:00", 22 << 30, 80.0)]
+        for p in (mock.patch.object(T, "SYSFS", str(root)), mock.patch.object(T, "WINDOWS", False),
+                  mock.patch.object(T, "intel_card", side_effect=lambda i: trunk[i]),
+                  mock.patch.object(T, "_reader", side_effect=AssertionError("NVML beside Intel cards"))):
+            p.start()
+            self.addCleanup(p.stop)
+        return T.Telemetry(start=False, **more)
+
+    def test_helpers_are_sampled_with_the_engine_s_cards(self):
+        # (the third helper: no such GPU node)
+        t = self.sampler(gpu_indices=[0, 1], intel=True, helpers=[(0, 0), (1, 1), (2, 0)])
+        self.assertEqual([(i, of, g.name()) for i, of, g in t.helpers],
+                         [(0, 0, "AMD Radeon Instinct MI50"), (1, 1, "AMD Radeon Instinct MI50")])
+        self.assertEqual((t.static["gpu_name"], t.static["gpu_count"], t.static["helper_names"]),
+                         ("Intel Arc Pro B60 + Intel Arc Pro B60", 2, ["AMD Radeon Instinct MI50"] * 2))
+        s = t.sample()
+        # 21 + 22 GB on the Intel cards, 15 + 14 on the helpers; the mean load (94, 94, 12, 5), the hottest and the
+        # busiest copy engines of the four
+        self.assertEqual((s["gpu_mem_used"], s["gpu_mem_total"]), (72 << 30, 96 << 30))
+        self.assertEqual((s["gpu_util"], s["gpu_temp"], s["gpu_power"], s["gpu_copy_busy"]), (51.25, 43.0, 208.0, 95.0))
+        self.assertEqual([(g["index"], g["role"], g["helper_of"], g["mem_used"], g["copy_busy"]) for g in s["gpus"]],
+                         [(0, "trunk", None, 21 << 30, 95.0), (1, "trunk", None, 22 << 30, 80.0),
+                          (0, "helper", 0, 15 << 30, None), (1, "helper", 1, 14 << 30, None)])
+        self.assertNotIn("gpu_role", s)                # (a card's place, not a series)
+        if os.name != "nt":                # (a helper's HIP number is an engine card's number too: the address tells)
+            self.assertEqual([g["pci"] for g in s["gpus"]], ["0000:03:00", "0000:13:00", "0000:0d:00", "0000:41:00"])
+            self.assertEqual([v["pci"] for v in s["vram"]], ["0000:03:00", "0000:13:00", "0000:0d:00", "0000:41:00"])
+        self.assertEqual([(v["index"], v["role"], v["used"], v["total"], v["procs"]) for v in s["vram"]],
+                         [(0, "trunk", 21 << 30, 32 << 30, None), (1, "trunk", 22 << 30, 32 << 30, None),
+                          (0, "helper", 15 << 30, 16 << 30, None), (1, "helper", 14 << 30, 16 << 30, None)])
+        json.dumps(t.snapshot())
+        t.stop()
+
+    def test_the_pcie_counters(self):
+        t = self.sampler(gpu_indices=[0, 1], intel=True, helpers=[(0, 0), (1, 1)])
+        self.assertEqual(len(t.pcie_pollers), 1)        # (the driver keeps its counters for the first helper only)
+        first = t.pcie_pollers[0]
+        first.poll()                                    # 1,024 received and 4,096 sent packets of 256 bytes
+        s = t.sample()
+        self.assertEqual([(g["pcie_rx_mb"], g["pcie_tx_mb"]) for g in s["gpus"]],
+                         [(None, None), (None, None), (0.25, 1.0), (None, None)])
+        self.assertEqual((s["gpu_pcie_rx_mb"], s["gpu_pcie_tx_mb"]), (0.25, 1.0))
+        self.assertEqual((s["gpus"][2]["temp"], s["gpus"][2]["power"]), (41.0, None))
+        self.assertEqual((s["gpus"][3]["temp"], s["gpus"][3]["power"]), (None, None))
+        thread = first._thread
+        if thread is None:
+            self.fail("the sample did not start the counters' thread")
+        self.assertTrue(thread.is_alive())              # (the sample asked it for a reading: it waits for the next)
+        t.stop()
+        self.assertFalse(thread.is_alive())
+
+    def test_the_hip_backend_s_own_cards_have_the_counters_too(self):
+        t = self.sampler(gpu_index=0, amd=True)
+        self.assertEqual(len(t.pcie_pollers), 1)
+        t.pcie_pollers[0].poll()
+        self.assertEqual((t.sample()["gpu_pcie_rx_mb"], t.sample()["gpu_pcie_tx_mb"]), (0.25, 1.0))
+        t.stop()
+
+    def test_the_engine_s_memory_sizes_reach_the_intel_cards(self):
+        # (the engine's figure for the first card, none for the second, a helper's address that is not an engine card's)
+        t = self.sampler(gpu_indices=[0, 1], intel=True, helpers=[(0, 0), (1, 1)],
+                         totals={"0000:03:00": 25669140480, "0000:41:00": 1 << 30, "0000:13:00": None})
+        s = t.sample()
+        self.assertEqual([g["mem_total"] for g in s["gpus"]], [25669140480, 32 << 30, 16 << 30, 16 << 30])
+        self.assertEqual(s["gpu_mem_total"], 25669140480 + (64 << 30))
+        t.stop()
+
+
 class AmdWindows(unittest.TestCase):
     """#102 (B): an AMD card on Windows, read from DXGI and Windows' GPU counters (_WinGpu; fake ones here - the
     real calls are checked on a Windows + AMD PC)."""

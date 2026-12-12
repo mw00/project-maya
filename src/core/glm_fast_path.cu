@@ -63,6 +63,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <functional>
 #include <sstream>
@@ -1911,6 +1912,8 @@ bool Glm5Model::fast_setup(std::string& err) {
         F->layer_rc.assign((size_t) NL, -1);
         F->ram_of.assign((size_t) NL * g.n_expert, -1);
         F->left.assign((size_t) NL * g.n_expert, 0);
+        // (a discrete linked helper's experts first, where MAYA_GLM_HELPER_PROMPT asks for it: the tier is sized without them)
+        if (!fast_helper_plan(err)) return false;
         std::vector<size_t> cls_stride;
         std::vector<double> cls_weight;
         std::vector<int64_t> cls_required;
@@ -1928,14 +1931,17 @@ bool Glm5Model::fast_setup(std::string& err) {
             }
             F->layer_rc[(size_t) il] = c;
             // (the experts its main slots cannot hold: the pool's lendable tail counts as not held - a prompt
-            // borrows it, and the experts there go to RAM meanwhile, prefill_lend)
+            // borrows it, and the experts there go to RAM meanwhile, prefill_lend; and none of a planned linked
+            // helper's: it holds them, and no tier slot will)
+            const int64_t helper_n = F->helper_n_layer[(size_t) il];
             cls_weight[(size_t) c] +=
-                (double) std::max(2, g.n_expert - F->lp[(size_t) il].n_main + gf::kSpares + 2 + F->ram_slack) * (double) st;
+                (double) std::max<int64_t>(2, (int64_t) g.n_expert - F->lp[(size_t) il].n_main + gf::kSpares + 2 +
+                                                F->ram_slack - helper_n) * (double) st;
             // Peak lending excludes the entire tail and the deferred-promotion
             // spares. Unlike disk tiers, full residency needs no read-ahead reserve.
             const int held = glmfast::warm_pool_slots(F->unified_memory, F->lp[(size_t) il].n_main,
                                                        g.n_expert, gf::kSpares);
-            cls_required[(size_t) c] += std::max<int64_t>(0, (int64_t) g.n_expert - held);
+            cls_required[(size_t) c] += std::max<int64_t>(0, (int64_t) g.n_expert - held - helper_n);
         }
         double wsum = 0;
         for (double w : cls_weight) wsum += w;
@@ -2541,12 +2547,19 @@ bool Glm5Model::fast_setup(std::string& err) {
                 total += g.n_expert;
                 for (int e = 0; e < g.n_expert; ++e) {
                     const size_t key = (size_t) il * g.n_expert + e;
-                    uncovered += F->slot_of[key] < 0 && F->ram_of[key] < 0;
+                    // (a planned helper computes its experts in decode wherever a prompt takes them from - but ssd reads the pack)
+                    const bool helper = F->helper_planned && F->helper_prompt != maya::core::hlink::Prompt::Ssd &&
+                                       F->helper.owns((int) key);
+                    uncovered += F->slot_of[key] < 0 && F->ram_of[key] < 0 && !helper;
                 }
             }
             if (uncovered > 0) {
                 err = "glm fast: --glm-ram-resident: " + std::to_string(uncovered) +
-                      " experts fit neither tier after the warm - raise MAYA_GLM_RAM_GB or lower --max-context";
+                      " experts fit neither tier after the warm - raise MAYA_GLM_RAM_GB or lower --max-context" +
+                      std::string(F->helper_planned && F->helper_prompt == maya::core::hlink::Prompt::Ssd
+                                      ? " (MAYA_GLM_HELPER_PROMPT=ssd reads a helper's experts from the pack while a prompt runs: "
+                                        "p2p or helper keeps them off the disk)"
+                                      : "");
                 return false;
             }
             F->ram_resident_warm = true;
@@ -2591,23 +2604,113 @@ bool Glm5Model::fast_setup_finish(std::string& err) {
     return true;
 }
 
-// ---------------------------------------------------------------- the CPU lane
-bool Glm5Model::fast_helper_setup(std::string& err) {
+// MAYA_GLM_HELPER_PROMPT = ssd | p2p | helper with a DISCRETE linked helper (glm_helper_link.hpp; ram, or nothing, is
+// the first flow - fast_helper_setup_tiered, the helper after the tier is pinned; an integrated helper reads the tier
+// in place, none of this is for it).  The helper is asked for its VRAM BEFORE the RAM tier is sized, and takes each
+// layer's next-ranked experts after the pool's - round-robin over the layers, as the tier is filled - until that VRAM
+// is used (helper_n_layer).  The tier is then sized for what neither the pool nor the helper holds: no host copy of a
+// helper's expert is kept, and a prompt takes such an expert from the pack (ssd), out of the helper's VRAM through the
+// link (p2p) or computed there (helper).  The link stays open, reserved and empty, until the warm streams the experts
+// into it (fast_warm) - or fast_helper_setup, without a warm.
+bool Glm5Model::fast_helper_plan(std::string& err) {
+    FastState* F = fast_;
+    const Glm5Geometry& g = g_;
+    const char* word = getenv("MAYA_GLM_HELPER_PROMPT");
+    F->helper_n_layer.assign((size_t) g.n_layers + 1, 0);
+    if (word == nullptr || word[0] == '\0') return true;
+    if (!maya::core::hlink::prompt_from(word, F->helper_prompt)) {
+        err = std::string("glm fast: MAYA_GLM_HELPER_PROMPT=") + word + " is none of ram, ssd, p2p, helper";
+        return false;
+    }
+    if (F->helper_prompt == maya::core::hlink::Prompt::Ram) return true;
+    // (an EXL3 pack's experts are read by other calls than these paths make: the three-part reads of the reader and
+    // of the fill, and the helper program's EXL3 prompt path names an expert by its address in the tier)
+    if (exl3_) {
+        err = std::string("glm fast: MAYA_GLM_HELPER_PROMPT=") + word + " does not take an EXL3 pack";
+        return false;
+    }
+    if (!maya::core::hlink::wanted()) {
+        err = std::string("glm fast: MAYA_GLM_HELPER_PROMPT=") + word + " is for a linked helper (MAYA_GLM_EXPERT_HELPER=link)";
+        return false;
+    }
+    if (!fast_helper_rules(maya::core::GlmExpertHelper::kLinkDevice, err)) return false;
+    if (!F->helper.open(maya::core::GlmExpertHelper::kLinkDevice, g.n_embd, g.n_ff_exp, {}, err)) return false;
+    if (F->helper.integrated()) {
+        F->helper.close();
+        std::fprintf(stderr, "glm helper: an integrated helper reads the RAM tier in place - MAYA_GLM_HELPER_PROMPT=%s is "
+                             "not for it; the tier is planned as before\n", word);
+        F->helper_prompt = maya::core::hlink::Prompt::Ram;
+        return true;
+    }
+    // (the request is left open: the helper answers what its VRAM holds)
+    if (!F->helper.reserve(F->n_keys, (size_t) 1 << 60, err)) return false;
+    const int NL = g.n_layers + 1;
+    std::vector<int> next((size_t) NL, 0);   // the expert of each layer the helper's would come after: the pool's last taken, or past the end
+    for (int il = l0_; il < lt_; ++il) {
+        const auto& ly = F->L[(size_t) il];
+        // (every insert of a planned helper travels through the link's stage)
+        if (ly.moe && ly.blob > maya::core::hlink::kStage) {
+            err = std::string("glm fast: MAYA_GLM_HELPER_PROMPT=") + word + ": an expert of layer " + std::to_string(il) +
+                  " is larger than the link's stage (" + std::to_string(maya::core::hlink::kStage >> 20) + " MiB)";
+            return false;
+        }
+        next[(size_t) il] = ly.moe && gf::moe_supported(ly.gu_type) && gf::moe_supported(ly.d_type)
+                               ? glmfast::warm_pool_slots(F->unified_memory, F->lp[(size_t) il].n, g.n_expert, gf::kSpares)
+                               : g.n_expert;
+    }
+    size_t left = F->helper.available();
+    int experts = 0;
+    const size_t room = left;
+    for (bool progress = true; progress;) {
+        progress = false;
+        for (int il = l0_; il < lt_; ++il) {
+            if (next[(size_t) il] >= g.n_expert) continue;
+            const size_t stride = (F->L[(size_t) il].blob + 4095u) & ~(size_t) 4095u;
+            if (stride > left) continue;
+            left -= stride;
+            ++next[(size_t) il];
+            ++F->helper_n_layer[(size_t) il];
+            ++experts;
+            progress = true;
+        }
+    }
+    F->helper_planned = true;
+    std::fprintf(stderr, "glm helper: CUDA%d's linked helper (a discrete card) takes %d experts, %.2f GiB of the %.2f GiB "
+                         "its VRAM holds, before the RAM tier is sized (MAYA_GLM_HELPER_PROMPT=%s): the tier holds only what "
+                         "neither the pool nor the helper holds\n",
+                 dev_, experts, (double) (room - left) / 1073741824.0, (double) room / 1073741824.0, word);
+    return true;
+}
+
+// What an expert helper needs of this part (fast_helper_plan, fast_helper_setup): its device its own - not a trunk GPU
+// or a part of the split - native GGUF experts (up to 8 per route), and an EXL3 pack's only with MAYA_GLM_HELPER_EXL3=1
+// (opt-in, as DS4_HELPER_EXL3): the helper then owns the mul1 (cb 2) layers' experts - those the CPU lane's kernel
+// takes, whose answer the device adds (cpu_fmt, fast_helper_setup)
+bool Glm5Model::fast_helper_rules(int device, std::string& err) const {
+    const char* hx = getenv("MAYA_GLM_HELPER_EXL3");
+    const bool exl3_helper = exl3_ && hx != nullptr && std::strcmp(hx, "1") == 0;
+    if (device == dev_ || std::find(split_devs_.begin(), split_devs_.end(), device) != split_devs_.end() ||
+        (exl3_ && !exl3_helper) || g_.n_embd > (device == maya::core::GlmExpertHelper::kLinkDevice ? 8192 : 4096) ||
+        g_.n_exp_used > 8) {
+        err = "GLM expert helper: a device of its own (not a trunk GPU or a part of the split) and native GGUF experts "
+              "(up to 8 per route)";
+        return false;
+    }
+    return true;
+}
+
+// The first flow of an expert helper (no plan: MAYA_GLM_HELPER_PROMPT unset or ram, an integrated helper, a helper in
+// this process): the link opens over the RAM tier once it is pinned, and takes the experts with no pool slot - those
+// the tier holds, for an integrated helper, which then reads them in place; for a discrete card all of them, from the
+// lead's copy, which it keeps.  resident: the experts the helper ended up holding.
+bool Glm5Model::fast_helper_setup_tiered(int& resident, std::string& err) {
     FastState* F = fast_;
     // the helper's device is its own: not this part's, nor any part's of a layer split (each part opens its own
     // helper there - an integrated one aliases this part's RAM tier - over its own layers [l0_, lt_))
     const int device = maya::core::hlink::wanted() ? maya::core::GlmExpertHelper::kLinkDevice
                                                      : std::atoi(getenv("MAYA_GLM_EXPERT_HELPER"));
-    const bool a_part = device == dev_ || std::find(split_devs_.begin(), split_devs_.end(), device) != split_devs_.end();
-    // an EXL3 pack's experts only with MAYA_GLM_HELPER_EXL3=1 (opt-in, as DS4_HELPER_EXL3): the helper then owns the
-    // mul1 (cb 2) layers' experts - those the CPU lane's kernel takes, whose answer the device adds (cpu_fmt below)
     const char* hx = getenv("MAYA_GLM_HELPER_EXL3");
     const bool exl3_helper = exl3_ && hx != nullptr && std::strcmp(hx, "1") == 0;
-    if (a_part || (exl3_ && !exl3_helper) || g_.n_embd > (device == maya::core::GlmExpertHelper::kLinkDevice ? 8192 : 4096) || g_.n_exp_used > 8) {
-        err = "GLM expert helper: a device of its own (not a trunk GPU or a part of the split) and native GGUF experts "
-              "(up to 8 per route)";
-        return false;
-    }
     std::vector<std::pair<void*, size_t>> regions;
     for (const auto& r : F->rc)
         for (size_t i = 0; i < r.n_parts(); ++i) regions.push_back({r.part(i), r.part_slots(i) * r.stride});
@@ -2625,8 +2728,6 @@ bool Glm5Model::fast_helper_setup(std::string& err) {
                              : "the kernels MAYA_GLM_EXL3_DECODE names");
     }
     if (!F->helper.open(device, g_.n_embd, g_.n_ff_exp, regions, err, exl3_helper)) return false;
-    // (an EXL3 layer's experts on the helper: mul1's, not the MTP layer's - the layers whose answer the device adds,
-    // cpu_fmt.n_ff > 0 as the CPU lane sets it; the others stay with the trunk's PCIe fetch)
     const auto exl3_ok = [&](const FastState::Layer& ly) { return ly.exl3 && !ly.mtp && ly.xl.cb == 2; };
     std::vector<int> ranked;
     size_t requested = 0;
@@ -2653,7 +2754,6 @@ bool Glm5Model::fast_helper_setup(std::string& err) {
     }
     if (!F->helper.reserve(F->n_keys, requested, err)) return false;
     std::stable_sort(ranked.begin(), ranked.end(), [&](int a, int b) { return F->usage[(size_t) a] > F->usage[(size_t) b]; });
-    int resident = 0;
     for (int key : ranked) {
         const int il = key / g_.n_expert, e = key % g_.n_expert;
         auto& R = F->rc[(size_t) F->layer_rc[(size_t) il]];
@@ -2664,6 +2764,42 @@ bool Glm5Model::fast_helper_setup(std::string& err) {
         if (!F->helper.insert(key, host, F->L[(size_t) il].blob, R.stride, err)) return false;
         if (F->helper.integrated()) R.st[(size_t) rs] = FastState::kRHelper;
         ++resident;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------- the CPU lane
+bool Glm5Model::fast_helper_setup(std::string& err) {
+    FastState* F = fast_;
+    const int device = maya::core::hlink::wanted() ? maya::core::GlmExpertHelper::kLinkDevice
+                                                     : std::atoi(getenv("MAYA_GLM_EXPERT_HELPER"));
+    if (!fast_helper_rules(device, err)) return false;
+    // (an EXL3 layer's experts on the helper: mul1's, not the MTP layer's - the layers whose answer the device adds,
+    // cpu_fmt.n_ff > 0 as the CPU lane sets it; the others stay with the trunk's PCIe fetch)
+    const auto exl3_ok = [&](const FastState::Layer& ly) { return ly.exl3 && !ly.mtp && ly.xl.cb == 2; };
+    int resident = 0;
+    if (F->helper_planned) {
+        // (MAYA_GLM_HELPER_PROMPT: fast_helper_plan opened and reserved this helper before the tier was sized, and the
+        // warm streamed its experts in; without a warm they are read here, as the first flow's are)
+        const auto& order = fast_warm_order();
+        for (int il = l0_; il < lt_; ++il) {
+            const int nv = glmfast::warm_pool_slots(F->unified_memory, F->lp[(size_t) il].n, g_.n_expert, gf::kSpares);
+            const int nh = std::min(F->helper_n_layer[(size_t) il], std::max(0, g_.n_expert - nv));
+            for (int j = 0; j < nh; ++j) {
+                const int e = order[(size_t) il][(size_t) (nv + j)], key = il * g_.n_expert + e;
+                if (F->helper.owns(key)) {
+                    ++resident;
+                    continue;
+                }
+                for (int role = 0; role < 3; ++role) fast_read_part(il, e, role, F->stage[0], 0, 1);
+                if (!F->helper.insert(key, F->stage[0], F->L[(size_t) il].blob,
+                                      F->rc[(size_t) F->layer_rc[(size_t) il]].stride, err))
+                    return false;
+                ++resident;
+            }
+        }
+    } else if (!fast_helper_setup_tiered(resident, err)) {
+        return false;
     }
     if (!glmfast::cuda_ok(cudaMalloc((void**) &F->helper_owned_d, (size_t) F->n_keys), "GLM helper ownership", err) ||
         !glmfast::cuda_ok(cudaMemcpy(F->helper_owned_d, F->helper.owners().data(), (size_t) F->n_keys,
@@ -2722,15 +2858,30 @@ bool Glm5Model::fast_helper_setup(std::string& err) {
                              "CUDA%d keeps all trunk layers and MTP; prefill unchanged\n",
                      device, resident, (double) F->helper.used() / 1073741824.0,
                      F->helper.integrated() ? "mapped RAM (no extra weight copy)" : "VRAM (auto, 512 MiB headroom)", dev_);
+    if (F->helper_planned)
+        std::fprintf(stderr, "glm helper: CUDA%d's helper holds its %d experts in its VRAM alone - no tier slot has a copy: a "
+                             "prompt takes them %s (MAYA_GLM_HELPER_PROMPT=%s)\n",
+                     dev_, resident,
+                     F->helper_prompt == maya::core::hlink::Prompt::Ssd    ? "from the pack"
+                     : F->helper_prompt == maya::core::hlink::Prompt::P2p ? "out of its VRAM through the link"
+                                                                         : "computed there",
+                     maya::core::hlink::prompt_name(F->helper_prompt));
     return true;
 }
 
 // MAYA_GLM_HELPER_CHECK=<n> (a load-time self-check, off by default): a SAMPLE of the expert helper's work for this
 // part - of each MoE layer it serves ([l0_, lt_)), up to n of the experts it owns (spread over them, n <= 8; not every
-// owned expert): their RAM-tier bytes against the pack's own, then their weighted sum on a fixed input by the helper
-// and by this part's GPU with the same kernels from the pack's bytes.  It tests the helper's keys and mapping (a layer
-// split gives each part its own helper over its own layers; the split checks every part once all of them are open): a
-// byte that differs, or a sum beyond 1e-5 relative, fails the load.  Nothing is vacuous: a part without a helper (no
+// owned expert): their bytes against the pack's own - the RAM tier's slot, or, for a helper that keeps a copy of its
+// own (a discrete card: kCapOwn), that copy sent back over the link - then their weighted sum on a fixed input by the
+// helper and by this part's GPU with the same kernels from the pack's bytes.  It tests the helper's keys and mapping (a
+// layer split gives each part its own helper over its own layers; the split checks every part once all of them are open): a
+// byte that differs, or a sum beyond 1e-5 relative (MAYA_GLM_HELPER_CHECK_TOL: a helper of another maker's kernels is not
+// the same kernels - an MI50 beside a B60 differs by about 1e-4), fails the load.  Where the link has the prompt exchange
+// the same experts go through its call too, a row each, and the rows summed are held to the same two references - at
+// the call's own limit (MAYA_GLM_HELPER_CHECK_PROMPT_TOL, 0.1): the prompt products are not the decode call's, and on an
+// MI50 with the XS pack's types they are up to 1.5 % from them, so the call is held where a fault shows (a wrong expert,
+// row or weight: a large factor), not where two products differ.  Nothing
+// is vacuous: a part without a helper (no
 // MoE layer of its own) or whose helper owns nothing says so in its line, and the line counts the MoE layers, those
 // holding helper experts and those checked (always equal).  The decode reads nothing the check touches.
 bool Glm5Model::fast_helper_check(std::string& err) {
@@ -2739,6 +2890,15 @@ bool Glm5Model::fast_helper_check(std::string& err) {
     if (F == nullptr || hc == nullptr) return true;
     const int per_layer = std::max(0, std::min(8, std::atoi(hc)));
     if (per_layer == 0) return true;
+    // (the sum's limit, for a helper whose kernels are not this GPU's; the bytes are compared exactly whatever it is)
+    const char* tv = getenv("MAYA_GLM_HELPER_CHECK_TOL");
+    const double tol = tv != nullptr && std::atof(tv) > 0.0 ? std::atof(tv) : 1e-5;
+    char tol_s[32];
+    std::snprintf(tol_s, sizeof tol_s, "%g", tol);
+    const char* pv = getenv("MAYA_GLM_HELPER_CHECK_PROMPT_TOL");
+    const double ptol = pv != nullptr && std::atof(pv) > 0.0 ? std::atof(pv) : 0.1;
+    char ptol_s[32];
+    std::snprintf(ptol_s, sizeof ptol_s, "%g", ptol);
     const Glm5Geometry& g = g_;
     int moe_layers = 0;
     for (int il = l0_; il < lt_; ++il) moe_layers += F->L[(size_t) il].moe;
@@ -2787,6 +2947,11 @@ bool Glm5Model::fast_helper_check(std::string& err) {
         v = (float) ((int) ((r >> 8) % 101u) - 50) * 0.01f;
     }
     cudaStream_t s = F->cs;
+    // (a helper that keeps its own copy sends an expert back over the link for the comparison)
+    std::vector<uint8_t> fetched(F->helper.holds_by_key() ? max_blob : 0);
+    std::vector<float> pf_rows((size_t) per_layer * g.n_embd);   // (the prompt path's call: a row an expert)
+    int back = 0, prompt_layers = 0;
+    double worst_prompt = 0.0, worst_own = 0.0;
     // (the input and the plans go on this part's stream, ordered with its kernels; the blobs come from pinned staging,
     // which cudaMemcpy finishes before it returns)
     if (!glmfast::cuda_ok(cudaMemcpyAsync(x_d, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice, s),
@@ -2818,6 +2983,13 @@ bool Glm5Model::fast_helper_check(std::string& err) {
                 if (std::memcmp(R.slot((size_t) rs), F->stage[0], Ly.blob) != 0)
                     return fail("GLM helper check: CUDA" + std::to_string(dev_) + "'s RAM tier holds other bytes than the "
                                 "pack for layer " + std::to_string(il) + " expert " + std::to_string(e));
+            } else if (!fetched.empty()) {
+                uint8_t* dst = fetched.data();
+                if (!F->helper.fetch(&keys[i], 1, &dst, err)) return fail(err);
+                ++back;
+                if (std::memcmp(fetched.data(), F->stage[0], Ly.blob) != 0)
+                    return fail("GLM helper check: CUDA" + std::to_string(dev_) + "'s helper holds other bytes than the pack "
+                                "for layer " + std::to_string(il) + " expert " + std::to_string(e));
             }
             ptr[i] = (unsigned long long) (blobs + (size_t) i * max_blob);
             if (!glmfast::cuda_ok(cudaMemcpy(blobs + (size_t) i * max_blob, F->stage[0], Ly.blob, cudaMemcpyHostToDevice),
@@ -2867,23 +3039,84 @@ bool Glm5Model::fast_helper_check(std::string& err) {
             r2 += (double) ref[(size_t) j] * (double) ref[(size_t) j];
         }
         const double rel = r2 > 0.0 ? std::sqrt(d2 / r2) : (d2 > 0.0 ? INFINITY : 0.0);
-        if (!finite || !(rel <= 1e-5))
+        if (!finite || !(rel <= tol))
             return fail("GLM helper check: layer " + std::to_string(il) + "'s " + std::to_string(n) + " experts on CUDA" +
                         std::to_string(F->helper.device()) + " differ from CUDA" + std::to_string(dev_) + "'s own sum (rel_L2 " +
-                        std::to_string(rel) + ", limit 1e-5)");
+                        std::to_string(rel) + ", limit " + tol_s + ")");
         worst = std::max(worst, rel);
         ++layers;
         experts += n;
+        // (the prompt path, where the link has the exchange: the same experts, a row each, by its call - the rows
+        // summed, against the lead's kernels and against the helper's own decode call)
+        if (F->helper.pf_cap() >= n && !Ly.exl3) {
+            const int slot = 0, E = g.n_embd;
+            for (int r = 0; r < n; ++r)
+                if (!glmfast::cuda_ok(cudaMemcpyAsync(F->helper.pf_x(slot) + (size_t) r * E, x_d, (size_t) E * sizeof(float),
+                                                      cudaMemcpyDeviceToHost, s), "GLM helper check prompt input", err))
+                    return fail("");
+            const bool by_key = !F->helper.integrated();
+            const auto& R = F->rc[(size_t) F->layer_rc[(size_t) il]];
+            uint64_t* hk = F->helper.pf_ptrs(slot);
+            int32_t* hc = F->helper.pf_cnts(slot);
+            for (int r = 0; r < n; ++r) {
+                F->helper.pf_rtok(slot)[r] = r;
+                F->helper.pf_pos(slot)[r] = r;
+                F->helper.pf_rw(slot)[r] = w[r];
+                hc[r] = 1;
+                hk[r] = by_key ? (uint64_t) keys[r] : (uint64_t) (uintptr_t) R.slot((size_t) F->ram_of[(size_t) keys[r]]);
+            }
+            if (!glmfast::cuda_ok(cudaStreamSynchronize(s), "GLM helper check prompt inputs", err)) return fail("");
+            if (!F->helper.pf_post(Ly.gu_type, Ly.d_type, Ly.down_off, g.swiglu_exp, g.arch == GlmArch::GlmDsa, n, 1, n, n, 0,
+                                   err, slot, nullptr, by_key) ||
+                !F->helper.pf_wait(err))
+                return fail("");
+            const size_t ob = (size_t) n * E * sizeof(float);
+            const float* rows_d = F->helper.pf_out_rows(slot, ob, s);
+            if (rows_d == nullptr ||
+                !glmfast::cuda_ok(cudaMemcpyAsync(pf_rows.data(), rows_d, ob, cudaMemcpyDeviceToHost, s),
+                                  "GLM helper check prompt result", err) ||
+                !glmfast::cuda_ok(cudaStreamSynchronize(s), "GLM helper check prompt", err))
+                return fail("");
+            double dp2 = 0.0, dd2 = 0.0, pr2 = 0.0;
+            bool pfinite = true;
+            for (int j = 0; j < E; ++j) {
+                double sum = 0.0;
+                for (int r = 0; r < n; ++r) sum += pf_rows[(size_t) r * E + j];
+                pfinite = pfinite && std::isfinite(sum);
+                const double dp = sum - (double) ref[(size_t) j], dd = sum - (double) got[(size_t) j];
+                dp2 += dp * dp;
+                dd2 += dd * dd;
+                pr2 += (double) ref[(size_t) j] * (double) ref[(size_t) j];
+            }
+            const double rel_prompt = pr2 > 0.0 ? std::sqrt(dp2 / pr2) : (dp2 > 0.0 ? INFINITY : 0.0);
+            const double rel_own = pr2 > 0.0 ? std::sqrt(dd2 / pr2) : (dp2 > 0.0 ? INFINITY : 0.0);
+            if (!pfinite || !(rel_prompt <= ptol))
+                return fail("GLM helper check: layer " + std::to_string(il) + "'s " + std::to_string(n) +
+                            " experts through the prompt exchange differ from CUDA" + std::to_string(dev_) +
+                            "'s own sum (rel_L2 " + std::to_string(rel_prompt) + ", limit " + ptol_s + ")");
+            worst_prompt = std::max(worst_prompt, rel_prompt);
+            worst_own = std::max(worst_own, rel_own);
+            ++prompt_layers;
+        }
     }
     release();
     if (layers == 0)
         std::fprintf(stderr, "glm helper check: CUDA%d part %d layers [%d, %d): the helper on CUDA%d owns NO expert (%d MoE "
                              "layers) - nothing checked\n", dev_, part_, l0_, lt_, F->helper.device(), moe_layers);
-    else
+    else {
+        char prompt_s[160];
+        if (prompt_layers == 0)
+            std::snprintf(prompt_s, sizeof prompt_s, "; no prompt exchange on this link, the prompt path not checked");
+        else
+            std::snprintf(prompt_s, sizeof prompt_s, "; the prompt exchange's call on %d layers: max rel_L2 %.3g against the "
+                                       "lead's kernels, %.3g against the helper's own decode call (limit %s)",
+                          prompt_layers, worst_prompt, worst_own, ptol_s);
         std::fprintf(stderr, "glm helper check: CUDA%d part %d layers [%d, %d): %d of %d MoE layers hold helper experts, %d "
-                             "checked, a sample of %d experts (up to %d a layer): the pack's bytes, and the helper on CUDA%d "
-                             "vs CUDA%d's own kernels max rel_L2 %.3g (limit 1e-5)\n",
-                     dev_, part_, l0_, lt_, held, moe_layers, layers, experts, per_layer, F->helper.device(), dev_, worst);
+                             "checked, a sample of %d experts (up to %d a layer): the pack's bytes (%d of them sent back over the "
+                             "link), and the helper on CUDA%d vs CUDA%d's own kernels max rel_L2 %.3g (limit %s)%s\n",
+                     dev_, part_, l0_, lt_, held, moe_layers, layers, experts, per_layer, back, F->helper.device(), dev_, worst,
+                     tol_s, prompt_s);
+    }
     return true;
 }
 
@@ -2900,10 +3133,60 @@ bool Glm5Model::fast_helper_adapt(std::string& err) {
         if (R.st[(size_t) rs] != FastState::kRHold && R.st[(size_t) rs] != FastState::kRHelper) primary[key] = 0;
     }
     const auto swaps = F->helper.swaps(F->cnt, primary, g_.n_expert, 8);
+    // MAYA_GLM_HELPER_KEEP_TEST=1 (debug, off by default): before the loop every swap's incoming expert gives its tier
+    // slot up, so each swap takes the path of one whose incoming expert has no slot - on real traffic that path is
+    // rare, a hot expert keeping its slot - and under MAYA_GLM_TIER_VERIFY=1 (fast_boundary) its tables are checked
+    // at every boundary
+    static const bool keep_test = [] {
+        const char* v = getenv("MAYA_GLM_HELPER_KEEP_TEST");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    if (keep_test)
+        for (const auto& s : swaps) {
+            const int rs = F->ram_of[(size_t) s.in];
+            if (rs < 0) continue;
+            auto& R = F->rc[(size_t) F->layer_rc[(size_t) (s.in / g_.n_expert)]];
+            R.st[(size_t) rs] = FastState::kRFree;
+            R.key[(size_t) rs] = -1;
+            F->ram_of[(size_t) s.in] = -1;
+            const unsigned long long zero = 0;
+            if (!glmfast::cuda_ok(cudaMemcpy(F->tab + F->rtab_key(s.in), &zero, sizeof(zero), cudaMemcpyHostToDevice),
+                                  "helper keep test: the incoming expert's RAM entry", err)) return false;
+        }
     for (const auto& s : swaps) {
         const int il = s.in / g_.n_expert;
         auto& R = F->rc[(size_t) F->layer_rc[(size_t) il]];
         const int rs = F->ram_of[(size_t) s.in];
+        // (a planned helper holds no tier slot for the expert it gives up: its bytes come out of the helper while it
+        // still owns them, and go into the slot the incoming one leaves - one expert for another, the tier as large as
+        // it was)
+        const bool hand_over = F->helper_planned && rs >= 0;
+        // (and where the incoming expert has no tier slot either, the outgoing one is kept: its bytes go into a free
+        // slot of its layer's tier, so no later route reads them from the pack; with no free slot the swap is as it was)
+        int keep = -1;
+        const bool keep_in_tier = F->helper_planned && rs < 0 && !F->helper.integrated() && F->ram_of[(size_t) s.out] < 0;
+        if (keep_in_tier)
+            for (int s2 = 0; s2 < R.n && keep < 0; ++s2)
+                if (R.st[(size_t) s2] == FastState::kRFree) keep = s2;
+        const bool kept = keep >= 0;
+        if (hand_over || kept) {
+            const int out = s.out;
+            uint8_t* dst = F->stage[0];
+            if (!F->helper.fetch(&out, 1, &dst, err)) return false;
+        }
+        if (kept) {   // the stage takes the incoming expert below: its copy into the tier comes first
+            std::memcpy(R.slot((size_t) keep), F->stage[0], F->L[(size_t) il].blob);
+            R.key[(size_t) keep] = s.out;
+            R.tick[(size_t) keep] = F->clock;
+            R.st[(size_t) keep] = FastState::kRHold;
+            F->ram_of[(size_t) s.out] = keep;
+            const unsigned long long ptr = (unsigned long long) (R.slot((size_t) keep));
+            if (!glmfast::cuda_ok(cudaMemcpy(F->tab + F->rtab_key(s.out), &ptr, sizeof(ptr), cudaMemcpyHostToDevice),
+                                 "helper kept expert's RAM entry", err)) return false;
+            ++F->helper_kept;
+        } else if (keep_in_tier) {
+            ++F->helper_unkept;
+        }
         const uint8_t* src = rs >= 0 ? R.slot((size_t) rs) : F->stage[0];
         if (rs < 0) for (int role = 0; role < 3; ++role) fast_read_part(il, s.in % g_.n_expert, role, F->stage[0], 0, 1);
         if (!F->helper.replace(s.out, s.in, src, err)) return false;
@@ -2923,6 +3206,17 @@ bool Glm5Model::fast_helper_adapt(std::string& err) {
                     !glmfast::cuda_ok(cudaMemcpy(F->tab + F->rtab_key(s.in), &ptr, sizeof(ptr), cudaMemcpyHostToDevice),
                                      "helper new RAM entry", err)) return false;
             }
+        } else if (hand_over) {
+            std::memcpy(R.slot((size_t) rs), F->stage[0], F->L[(size_t) il].blob);
+            R.key[(size_t) rs] = s.out;
+            R.tick[(size_t) rs] = F->clock;
+            F->ram_of[(size_t) s.in] = -1;
+            F->ram_of[(size_t) s.out] = rs;
+            const unsigned long long zero = 0, ptr = (unsigned long long) (R.slot((size_t) rs));
+            if (!glmfast::cuda_ok(cudaMemcpy(F->tab + F->rtab_key(s.in), &zero, sizeof(zero), cudaMemcpyHostToDevice),
+                                 "helper incoming expert's RAM entry", err) ||
+                !glmfast::cuda_ok(cudaMemcpy(F->tab + F->rtab_key(s.out), &ptr, sizeof(ptr), cudaMemcpyHostToDevice),
+                                 "helper outgoing expert's RAM entry", err)) return false;
         }
         ++F->helper_swaps;
     }
@@ -5107,23 +5401,18 @@ bool Glm5Model::save_expert_profile(const std::string& path, std::string& err) {
 }
 
 // ---------------------------------------------------------------- load-time warm-up
-// VRAM and the pinned RAM tier together hold (nearly) every routed expert, so the whole model is streamed from the
-// shards ONCE at load: each layer's experts in the expert profile's order (--expert-profile; without one the pack's
-// expert_prior.txt, written by tools/glm_expert_prior.py from routing traces; id order without either) fill its VRAM
-// slots - all but the spares - and the rest fill the RAM tier (a few slots per class stay free for disk reads).  The
-// first request then runs warm and the disk is touched again only for experts that fit nowhere.  MAYA_GLM_WARM=0
-// skips it (the tiers fill on demand).
-bool Glm5Model::fast_warm(std::string& err) {
+// Each layer's experts, the most wanted first: the expert profile's order (--expert-profile; without one the pack's
+// expert_prior.txt, written by tools/glm_expert_prior.py from routing traces; id order without either) - with a usage
+// file (MAYA_GLM_USAGE, opt-in) this user's experts first, blended with the pack's routing profile.  The tiers fill
+// by it (fast_warm: the pool, then a planned helper's, then the RAM tier), and a helper is planned by it before the
+// tier is sized (fast_helper_plan): built at each ask, the plan's and the warm's.  With `say`, the line that names
+// what leads the order - said by the warm alone: nothing else told which experts a start had put in its tiers.
+const std::vector<std::vector<int>>& Glm5Model::fast_warm_order(bool say) {
     FastState* F = fast_;
     const Glm5Geometry& g = g_;
-    // glm-dsa B8.1 (warm): MAYA_GLM_WARM_SEQ (glm-dsa default on) streams in file order on one thread, and a
-    // parallel split's parts take turns at the disk (the wait is not timed)
-    const bool seq = glmwarm::seq_on(g.arch == GlmArch::GlmDsa);
-    glmwarm::Turn turn(*this, seq);
-    size_t n_moved = 0, n_batches = 0, n_reads = 0, n_runs = 0;   // glm-dsa B8.1: the file-order warm-up's counters
-    const auto t0 = std::chrono::steady_clock::now();
     const int NL = g.n_layers + 1;
-    std::vector<std::vector<int>> order((size_t) NL);
+    std::vector<std::vector<int>>& order = F->warm_order;
+    order.assign((size_t) NL, {});
     for (const auto& [il, e] : profile_)
         if (il >= 0 && il < NL && e >= 0 && e < g.n_expert) order[(size_t) il].push_back(e);
     if (profile_.empty()) {
@@ -5138,6 +5427,10 @@ bool Glm5Model::fast_warm(std::string& err) {
                 if (e >= 0 && e < g.n_expert) order[(size_t) il].push_back(e);
         }
     }
+    size_t n_seeded = 0;
+    for (const auto& o : order) n_seeded += o.size();
+    const char* led = n_seeded == 0 ? "identifier order (no expert profile, and the pack has no expert_prior.txt)"
+                         : profile_.empty() ? "the pack's prior order (expert_prior.txt)" : "the expert profile's order";
     // With a usage file (MAYA_GLM_USAGE, opt-in) THIS user's experts first: the usage of earlier sessions
     // (save_usage) leads each layer's order, ahead of the expert profile's, its counts become the long memory
     // again, and the LFU counts start from them scaled to at most 32 (enough to keep
@@ -5230,10 +5523,35 @@ bool Glm5Model::fast_warm(std::string& err) {
             if (!seen[(size_t) e]) clean.push_back(e);
         o.swap(clean);
     }
+    if (say)
+        std::fprintf(stderr, "glm fast: CUDA%d the tiers fill in %s%s\n", dev_,
+                     n_prof > 0 ? "this machine's usage order first, then " : "", led);
+    return order;
+}
+
+// VRAM and the pinned RAM tier together hold (nearly) every routed expert, so the whole model is streamed from the
+// shards ONCE at load: each layer's experts in the expert profile's order (--expert-profile; without one the pack's
+// expert_prior.txt, written by tools/glm_expert_prior.py from routing traces; id order without either) fill its VRAM
+// slots - all but the spares - then a planned linked helper's (fast_helper_plan), and the rest fill the RAM tier (a
+// few slots per class stay free for disk reads).  The
+// first request then runs warm and the disk is touched again only for experts that fit nowhere.  MAYA_GLM_WARM=0
+// skips it (the tiers fill on demand).
+bool Glm5Model::fast_warm(std::string& err) {
+    FastState* F = fast_;
+    const Glm5Geometry& g = g_;
+    // glm-dsa B8.1 (warm): MAYA_GLM_WARM_SEQ (glm-dsa default on) streams in file order on one thread, and a
+    // parallel split's parts take turns at the disk (the wait is not timed)
+    const bool seq = glmwarm::seq_on(g.arch == GlmArch::GlmDsa);
+    glmwarm::Turn turn(*this, seq);
+    size_t n_moved = 0, n_batches = 0, n_reads = 0, n_runs = 0;   // glm-dsa B8.1: the file-order warm-up's counters
+    const auto t0 = std::chrono::steady_clock::now();
+    const int NL = g.n_layers + 1;
+    const auto& order = fast_warm_order(true);
     struct Job {
         int il, e;
         uint8_t* dst;    // the RAM slot, or the VRAM slot (staged)
         bool vram;
+        bool helper = false;   // a planned linked helper's (fast_helper_plan): staged as a VRAM one, then the helper's
     };
     std::vector<Job> jobs;
     const size_t N = (size_t) F->n_keys;
@@ -5253,6 +5571,12 @@ bool Glm5Model::fast_warm(std::string& err) {
             jobs.push_back(Job{il, e, P.slot_ptr(j), true});
         }
         next[(size_t) il] = nv;
+        // (a planned linked helper's: the next-ranked after the pool's, read through the staging as the VRAM ones; the
+        // tier's round-robin below starts after them)
+        const int nh = std::min(F->helper_n_layer[(size_t) il], std::max(0, g.n_expert - nv));
+        for (int j = 0; j < nh; ++j)
+            jobs.push_back(Job{il, order[(size_t) il][(size_t) (nv + j)], nullptr, true, true});
+        next[(size_t) il] = nv + nh;
         // tensor parallel (this version): every member holds all its slices in VRAM - no RAM tier, no disk reads
         if (tp_on() && nv < g.n_expert) {
             err = "glm tp: CUDA" + std::to_string(dev_) + " holds " + std::to_string(nv) + " of layer " +
@@ -5363,8 +5687,14 @@ bool Glm5Model::fast_warm(std::string& err) {
         for (int k = 0; k < nb; ++k) {
             const Job& J = jobs[b + (size_t) k];
             if (tp_on()) glmfast::tp_compact(F->stage[(size_t) k], F->L[(size_t) J.il], g.n_embd);
-            if (J.vram)
+            if (J.helper) {
+                // (out of the staging into the helper, through the link's stage: no host copy stays behind)
+                if (!F->helper.insert(J.il * g.n_expert + J.e, F->stage[(size_t) k], F->L[(size_t) J.il].blob,
+                                      F->rc[(size_t) F->layer_rc[(size_t) J.il]].stride, err))
+                    return false;
+            } else if (J.vram) {
                 cudaMemcpyAsync(J.dst, F->stage[(size_t) k], F->L[(size_t) J.il].blob, cudaMemcpyHostToDevice, F->copy);
+            }
             done_bytes += F->L[(size_t) J.il].blob;
         }
         cudaStreamSynchronize(F->copy);
@@ -5416,9 +5746,10 @@ void Glm5Model::fast_destroy() {
     win_lanes_stop();   // (after the service thread: it hands them their routes)
     F->cpu_pool.reset();
     if (F->helper.device() >= 0) {
-        std::fprintf(stderr, "glm helper: CUDA%d computed %llu experts in %llu routes, %.1f ms, %llu cache swaps\n", F->helper.device(),
+        std::fprintf(stderr, "glm helper: CUDA%d computed %llu experts in %llu routes, %.1f ms, %llu cache swaps, %llu outgoing experts kept in RAM, %llu left to the pack\n", F->helper.device(),
                      (unsigned long long) F->helper_experts.load(), (unsigned long long) F->helper_routes.load(),
-                     (double) F->helper_us.load() / 1000.0, (unsigned long long) F->helper_swaps);
+                     (double) F->helper_us.load() / 1000.0, (unsigned long long) F->helper_swaps,
+                     (unsigned long long) F->helper_kept, (unsigned long long) F->helper_unkept);
         if (F->helper_overlap)
             std::fprintf(stderr, "glm helper overlap: CUDA%d beside the CPU lane in %llu routes: the CPU lane's %.1f ms ran "
                                  "while the helper worked, then %.1f ms waiting for it; saved %s ms (each route's min of the "
@@ -6021,9 +6352,26 @@ void Glm5Model::fast_service() {
     const bool m_prof = getenv("MAYA_GLM_PROF") != nullptr;
     unsigned long long m_pn[2] = {};
     double m_pr[2] = {}, m_pa[2] = {};
-    const auto multi_open = [&](int first, int end) {   // a layer's first route: its shape and its way
+    // MAYA_GLM_ROWS_MULTI=1: a batched step's group (MAYA_GLM_GROUP_EXPERTS - its rows are routed as a window's
+    // tokens are, win / win_n the row and the group's rows) has its rows' helper experts go to the helper in ONE
+    // call a layer, as MAYA_GLM_LINK_MULTI does a window's tokens (win_helper_multi): a row's answer is the
+    // call-a-row's bit for bit.  One way, not measured (the call a row is n calls against one).  Off: a call a row.
+    static const bool rows_multi = [] {
+        const char* v = getenv("MAYA_GLM_ROWS_MULTI");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    bool m_rows = false;   // the open layer is a batched group's: one call, not among a window's measured shapes
+    unsigned long long r_pn = 0;
+    double r_pr = 0.0, r_pa = 0.0;
+    const auto multi_open = [&](int first, int end, bool rows) {   // a layer's first route: its shape and its way
         m_open = true;
         m_s = nullptr;
+        m_rows = rows;
+        m_t0 = std::chrono::steady_clock::now();
+        if (rows) {   // (a group's rows would take a window's shape: the first row and the count are both tokens')
+            m_cur = true;
+            return;
+        }
         const int key = first * 64 + end;
         for (auto& sh : m_sh) {
             if (sh.key < 0) sh.key = key;
@@ -6031,18 +6379,20 @@ void Glm5Model::fast_service() {
         }
         const int mode = m_mode >= 0 ? m_mode : m_s != nullptr ? m_s->mode : 0;
         m_cur = mode == 1 || (mode < 0 && ((m_s->layers / kMultiBlock) & 1) != 0);
-        m_t0 = std::chrono::steady_clock::now();
     };
     const auto multi_done = [&] {           // a layer's last answer is out
         if (!m_open) return;
         m_open = false;
         const auto now = std::chrono::steady_clock::now();
         if (m_prof) {
-            ++m_pn[m_cur];
-            m_pr[m_cur] += std::chrono::duration<double, std::milli>(m_t1 - m_t0).count();
-            m_pa[m_cur] += std::chrono::duration<double, std::milli>(now - m_t1).count();
+            unsigned long long& n = m_rows ? r_pn : m_pn[m_cur];
+            double& r = m_rows ? r_pr : m_pr[m_cur];
+            double& a = m_rows ? r_pa : m_pa[m_cur];
+            ++n;
+            r += std::chrono::duration<double, std::milli>(m_t1 - m_t0).count();
+            a += std::chrono::duration<double, std::milli>(now - m_t1).count();
         }
-        if (m_mode >= 0 || m_s == nullptr || m_s->mode >= 0) return;
+        if (m_rows || m_mode >= 0 || m_s == nullptr || m_s->mode >= 0) return;
         MShape& sh = *m_s;
         const int b = sh.layers / kMultiBlock;
         sh.blk[b & 1][b >> 1] += std::chrono::duration<double, std::milli>(now - m_t0).count();
@@ -6163,19 +6513,23 @@ void Glm5Model::fast_service() {
         }
         // (the lanes are made at the CPU lane's setup, after this thread started; an EXL3 pack's merged rows with them)
         // A batched rows step's group (MAYA_GLM_GROUP_EXPERTS, win_rows) is held the same way and merged on this part's
-        // own pool - the other part works on its own group meanwhile; not with a helper GPU (it answers per route)
+        // own pool - the other part works on its own group meanwhile; not with a helper GPU (it answers per route, or
+        // in one call a layer: MAYA_GLM_ROWS_MULTI, m_ok below)
         const bool lheld = link_win && rq->win_n > 1 && rq->win_rows == 0 && F->cpu_ans_h != nullptr &&
-                           F->helper.pf_cap() >= kWinMax && !F->L[(size_t) rq->layer].exl3 &&
+                           F->helper.pf_cap() >= kWinMax && F->helper.integrated() &&   // (by tier address: the in-place reads)
+                           !F->L[(size_t) rq->layer].exl3 &&
                            F->helper.pf_pair_ok(F->L[(size_t) rq->layer].gu_type, F->L[(size_t) rq->layer].d_type) &&
                            !F->helper_failed.load(std::memory_order_acquire);
         // the window call's layers (above): a window of several tokens, native experts, the helper's program has the
-        // call.  A layer keeps one way from its first route to its last answer
-        const bool m_ok = !lheld && (m_mode != 0 || m_prof) && rq->win_n > 1 && rq->win_rows == 0 &&
-                          F->cpu_ans_h != nullptr && F->helper.win_cap() >= kWinMax &&
-                          !F->L[(size_t) rq->layer].exl3 && !F->helper_failed.load(std::memory_order_acquire);
+        // call - and (MAYA_GLM_ROWS_MULTI) a batched group's rows, each with its own plan.  A layer keeps one way
+        // from its first route to its last answer
+        const bool m_ok = !lheld && rq->win_n > 1 &&
+                          (rq->win_rows != 0 ? rows_multi : m_mode != 0 || m_prof) && F->cpu_ans_h != nullptr &&
+                          F->helper.win_cap() >= kWinMax && !F->L[(size_t) rq->layer].exl3 &&
+                          !F->helper_failed.load(std::memory_order_acquire);
         if (m_open && w_held == 0 && rq->layer != m_layer) m_open = false;   // (a layer that never ended: not measured)
         if (m_ok && !m_open && rq->win_n - rq->win >= 2) {   // (two tokens or more)
-            multi_open(rq->win, rq->win_n);
+            multi_open(rq->win, rq->win_n, rq->win_rows != 0);
             m_layer = rq->layer;
         }
         const bool mheld = (m_ok && m_open && m_cur) || (w_held > 0 && w_multi);   // (a layer begun held ends held)
@@ -6617,6 +6971,11 @@ void Glm5Model::fast_service() {
                                      "ms, last route to last answer %.3f ms a layer (this thread's clock)\n", m_pn[w],
                              w == 1 ? "one call a layer" : "a call a token", m_pr[w] / (double) m_pn[w],
                              m_pa[w] / (double) m_pn[w]);
+    if (m_prof && r_pn > 0)
+        std::fprintf(stderr, "glm helper link prof: %llu batched layers with one call a layer (MAYA_GLM_ROWS_MULTI) - "
+                             "first route to last route %.3f ms, last route to last answer %.3f ms a layer (this "
+                             "thread's clock)\n",
+                     r_pn, r_pr / (double) r_pn, r_pa / (double) r_pn);
 }
 
 // a whole EXL3 expert into its blob: the nine pieces sorted by file offset, those less than 64 KB apart read as one
@@ -9431,6 +9790,11 @@ bool Glm5Model::decode_spec(maya::kernels::SamplerParams& sp, int64_t max_new, c
     // a two-GPU split (RTX PRO 5000 + RTX 4090, Windows) decoded at 0.1 tok/s and then failed with an illegal memory
     // access, where v1.1.51 and MAYA_GLM_NO_SPEC=1 did not.
     const bool v51 = n_parts_ == 2;
+    // MAYA_GLM_SPEC_ENQUEUE_PAR=1 (a two-GPU split): the head's next speculative pass is enqueued from a thread of
+    // its own while this one enqueues the tail's (step 4 of the loop below).  One thread hands the launches of both
+    // passes to two cards otherwise, and where that handing is slow the host is the round's bound: on the SYCL port,
+    // two B60s with a helper beside each, 26.9 of 32.75 ms a token.  Off: the round as it was.
+    const bool enqueue_par = v51 && maya::platform::env_switch("MAYA_GLM_SPEC_ENQUEUE_PAR");
     const bool tail_samples = !v51 && !sp.greedy && sp.penalty_last_n <= 0;
     const bool sample_hook = tail_samples || spec_sample;   // (3+ GPUs: tail_samples - spec_sample is one of them)
     struct MtpSampleOff {   // fast_mtp / spec_tail draw only inside this request's decode
@@ -9596,12 +9960,40 @@ bool Glm5Model::decode_spec(maya::kernels::SamplerParams& sp, int64_t max_new, c
                 if (!spec_head(q + 2, y2, err)) { ok = false; break; }
             }
             lap(2);
-            // (4) the tail's next position goes in first (it waits for the head's hop on the device)
+            // (4) the tail's next position goes in first (it waits for the head's hop on the device).
+            //     MAYA_GLM_SPEC_ENQUEUE_PAR: the head's next speculative position (step 5 below) goes in from a thread
+            //     of its own meanwhile - its backup, the speculative flag and spec_head, in the order they had - and
+            //     what that thread throws is thrown again here, as step 5's would be.
+            //     Nothing is computed elsewhere: the tail's pass reads the head's hop slot of the position before,
+            //     the head's enqueue records the other slot, and the backup and the flag are the head's own.
             stall.phase("the tail's next position");
-            if (!B->spec_tail(hl, q + 2, err)) { ok = false; break; }
+            std::string head_err;
+            bool head_ok = true;
+            std::exception_ptr head_exc;
+            std::thread head_th;
+            if (enqueue_par) {
+                head_th = std::thread([&] {
+                    try {
+                        if (cancel) fast_->spec_cancellable = true;   // q+3 with the new draft: speculative
+                        head_ok = kda_all(false) && spec_head(q + 3, d2, head_err);
+                    } catch (...) {
+                        head_exc = std::current_exception();
+                    }
+                });
+            }
+            const bool tail_ok = B->spec_tail(hl, q + 2, err);
             lap(3);
-            kda_all(false);
-            if (cancel) fast_->spec_cancellable = true;   // q+3 with the new draft: speculative
+            if (enqueue_par) {
+                head_th.join();
+                if (head_exc) std::rethrow_exception(head_exc);
+                cudaSetDevice(dev_);   // as step 5 leaves this thread
+                if (tail_ok) err = head_err;   // the tail's own reason stands when both failed
+                if (!tail_ok || !head_ok) { ok = false; break; }
+            } else {
+                if (!tail_ok) { ok = false; break; }
+                kda_all(false);
+                if (cancel) fast_->spec_cancellable = true;   // q+3 with the new draft: speculative
+            }
         } else {
             // a wrong draft: the head's standing speculative pass for q+2 is redone with the true token.  This must
             // go BEFORE the tail's q+2 enqueue: the tail's pass snapshots the head's hop event as it is enqueued, so
@@ -9643,10 +10035,13 @@ bool Glm5Model::decode_spec(maya::kernels::SamplerParams& sp, int64_t max_new, c
             ++spec_steps_;
             if (!wrong) ++spec_hits_;
         }
-        // (5) the head's next speculative position (its boundary waits for the head's current one)
-        cudaSetDevice(dev_);
-        stall.phase("the head's next position");
-        if (!spec_head(q + 3, d2, err)) { ok = false; break; }
+        // (5) the head's next speculative position (its boundary waits for the head's current one); with
+        //     MAYA_GLM_SPEC_ENQUEUE_PAR it went in from its own thread during step 4
+        if (!enqueue_par) {
+            cudaSetDevice(dev_);
+            stall.phase("the head's next position");
+            if (!spec_head(q + 3, d2, err)) { ok = false; break; }
+        }
         lap(4);
         ++np;
         if (!check()) { ok = false; break; }
