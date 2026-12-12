@@ -261,6 +261,11 @@ void Glm5Model::mtp_draft_setup(bool chain) {
         for (int il = l0_; il < lt_; ++il)
             if (F->L[(size_t) il].moe) experts += F->L[(size_t) il].blob * (size_t) g.n_expert;
         room = free_b > experts + tb + ((size_t) 4 << 30);
+#if defined(MAYA_USE_HIP)
+        // Discrete HIP lead paired with an integrated helper: experts span lead VRAM + helper UMA,
+        // and keeping token_embd (~496 MB) on lead eliminates ~1 ms/round draft+cache host syncs.
+        if (!room && auto_helper_dev_ >= 0 && !exl3_ && n_parts_ == 1 && free_b > tb + ((size_t) 10 << 30)) room = true;
+#endif
     }
     if (F->mtp_emb_h == nullptr)
         if (cudaHostAlloc((void**) &F->mtp_emb_h, (size_t) g.n_embd * sizeof(float), cudaHostAllocDefault) != cudaSuccess)

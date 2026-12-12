@@ -1083,6 +1083,7 @@ void GlmExpertHelper::peer_close() {
         if (scope.ok) {
             if (peer_stream_ != nullptr) (void) cudaStreamSynchronize(peer_stream_);
             for (int t = 0; t <= maya::kernels::glm_hip_mb::kMaxTok; ++t) peer_graph_[t] = CapturedGraph{};
+            peer_draft_graph_ = CapturedGraph{};
             if (peer_base_seq_d_ != nullptr) cudaFree(peer_base_seq_d_);
             if (peer_plan_ptr_d_ != nullptr) cudaFree(peer_plan_ptr_d_);
             if (peer_plan_w_d_ != nullptr) cudaFree(peer_plan_w_d_);
@@ -1103,6 +1104,7 @@ void GlmExpertHelper::peer_close() {
     peer_hq_d_ = nullptr;
     peer_out_d_ = nullptr;
     peer_skip_d_ = nullptr;
+    peer_draft_ready_ = false;
     peer_layers_.clear();
     peer_graph_failed_ = false;
 }
@@ -1250,6 +1252,75 @@ bool GlmExpertHelper::peer_launch(int T, uint32_t base_seq, std::string& err) {
 #else
     (void) T;
     (void) base_seq;
+    (void) err;
+    return false;
+#endif
+}
+
+void GlmExpertHelper::peer_open_draft(const maya::kernels::glm_hip_mb::PeerLayerDesc& draft_layer) {
+    if (peer_mb_host_ == nullptr || draft_layer.n_ff <= 0 || draft_layer.n_ff > n_ff_) return;
+    peer_draft_layer_ = draft_layer;
+    peer_draft_ready_ = true;
+}
+
+bool GlmExpertHelper::peer_launch_draft(uint32_t seq, std::string& err) {
+#if defined(MAYA_USE_HIP)
+    namespace mb = maya::kernels::glm_hip_mb;
+    namespace gf = maya::kernels::glmf;
+    if (!peer_draft_ready()) {
+        err = "glm helper peer_launch_draft: not ready";
+        return false;
+    }
+    DeviceScope hs(device_);
+    if (!hs.ok) {
+        err = hs.error(device_);
+        return false;
+    }
+    const int xq_bytes = (n_embd_ / 32) * 36;
+    const size_t hq_bytes = (size_t) 8 * (size_t) (n_ff_ / 32) * 36;
+    const auto& L = peer_draft_layer_;
+    const auto enqueue_body = [&]() -> bool {
+        gf::set_skip(peer_skip_d_);
+        gf::MoeDev mm = plan_;
+        mm.plan_ptr = (unsigned long long*) peer_plan_ptr_d_;
+        mm.plan_w = peer_plan_w_d_;
+        mm.skip = peer_skip_d_;
+        mm.mt_T = 1;
+        mm.mt_xq_s = (unsigned int) (xq_bytes / 36);
+        mm.mt_hq_s = (unsigned int) (hq_bytes / 36);
+        mm.mt_sh_hq_s = 0;
+        mm.mt_out_s = (unsigned int) n_embd_;
+        mm.mt_cpu_s = 0;
+        mm.mt_dedup = 0;
+        mb::launch_wait_setup(peer_mb_hlp_, peer_base_seq_d_, 0, 1, xq_bytes,
+                              peer_plan_ptr_d_, peer_plan_w_d_, peer_xq_d_, peer_skip_d_, peer_stream_);
+        gf::moe_gate_up(L.gu_type, mm, 8, n_embd_, L.n_ff, L.limit, peer_xq_d_, peer_hq_d_,
+                        nullptr, 0, nullptr, 0, nullptr, peer_stream_);
+        if (!maya::kernels::glm_hip_down::moe_down(L.d_type, mm, 8, n_embd_, L.n_ff, L.down_off,
+                                                   peer_hq_d_, nullptr, peer_out_d_, peer_stream_))
+            gf::moe_down(L.d_type, mm, 8, n_embd_, L.n_ff, L.down_off, peer_hq_d_, nullptr,
+                         peer_out_d_, peer_stream_);
+        mb::launch_signal_done(peer_mb_hlp_, peer_base_seq_d_, 0, 1, peer_out_d_, n_embd_, peer_stream_);
+        gf::set_skip(nullptr);
+        return true;
+    };
+    if (!peer_graph_failed_ && !peer_draft_graph_.valid()) {
+        std::string gerr;
+        if (peer_draft_graph_.begin(peer_stream_, gerr) && enqueue_body() && peer_draft_graph_.end(peer_stream_, gerr)) {
+            std::fprintf(stderr, "glm helper: captured 1-layer draft peer HIP graph (%zu nodes)\n",
+                         peer_draft_graph_.nodes());
+        } else {
+            (void) cudaGetLastError();
+            peer_draft_graph_ = CapturedGraph{};
+        }
+    }
+    mb::launch_set_base(peer_base_seq_d_, seq, peer_stream_);
+    if (!peer_graph_failed_ && peer_draft_graph_.valid()) {
+        return peer_draft_graph_.launch(peer_stream_, err);
+    }
+    return enqueue_body();
+#else
+    (void) seq;
     (void) err;
     return false;
 #endif

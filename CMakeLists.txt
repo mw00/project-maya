@@ -2603,10 +2603,12 @@ if(MAYA_NATIVE_EXPERTS)
     set(_maya_mmq_sources
       src/prefill/moe_mmq.cu
       src/prefill/moe_fused_rdna4.cu
-      src/prefill/moe_rdna_f16.cu
       src/prefill/ggml_cuda_host.cu
       "${_maya_mmq}/quantize.cu"
       "${_maya_mmq}/convert.cu")
+    if(MAYA_ENABLE_HIP)
+      list(APPEND _maya_mmq_sources src/prefill/moe_rdna_f16.cu)
+    endif()
     target_compile_definitions(maya_engine PRIVATE MAYA_HIP_PREFILL_FUSED=1)
     foreach(_t q2_0 iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_nl iq4_xs q8_0 iq1_s q2_k q3_k q4_k q5_k q6_k q5_0)
       list(APPEND _maya_mmq_sources "${_maya_mmq}/template-instances/mmq-instance-${_t}.cu")

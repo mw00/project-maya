@@ -8,6 +8,8 @@
 
 namespace maya::prefill::rdna_f16 {
 
+#if defined(MAYA_USE_HIP)
+
 bool available();
 bool supported(int gu_type, int down_type);
 
@@ -16,5 +18,15 @@ bool supported(int gu_type, int down_type);
 void experts(const uint8_t* wbase, size_t stride, const maya::prefill::rdna4::Geometry& geo,
              int n_expert, const int* bounds, const int* host_bounds, void* tiles,
              const uint16_t* x16, const int* src, uint16_t* h16, float* out, void* stream);
+
+#else
+
+inline bool available() { return false; }
+inline bool supported(int, int) { return false; }
+inline void experts(const uint8_t*, size_t, const maya::prefill::rdna4::Geometry&,
+                    int, const int*, const int*, void*,
+                    const uint16_t*, const int*, uint16_t*, float*, void*) {}
+
+#endif
 
 }  // namespace maya::prefill::rdna_f16

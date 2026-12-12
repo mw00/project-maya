@@ -2704,10 +2704,16 @@ bool Glm5Model::fast_helper_setup(std::string& err) {
             }
             std::string perr;
             (void) F->helper.peer_open(dev_, pdescs, perr);
-            if (F->helper.peer_ready() && F->peer_base_seq_d == nullptr) {
-                if (cudaMalloc((void**) &F->peer_base_seq_d, sizeof(uint32_t)) != cudaSuccess) {
-                    (void) cudaGetLastError();
-                    F->peer_base_seq_d = nullptr;
+            if (F->helper.peer_ready()) {
+                if (mtp_il_ >= l0_ && mtp_il_ < lt_ && F->L[(size_t) mtp_il_].moe && !F->L[(size_t) mtp_il_].exl3) {
+                    const auto& dly = F->L[(size_t) mtp_il_];
+                    F->helper.peer_open_draft({dly.gu_type, dly.d_type, dly.down_off, dly.ff, g_.swiglu_exp});
+                }
+                if (F->peer_base_seq_d == nullptr) {
+                    if (cudaMalloc((void**) &F->peer_base_seq_d, sizeof(uint32_t)) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        F->peer_base_seq_d = nullptr;
+                    }
                 }
             }
         } else {
@@ -7818,7 +7824,7 @@ bool Glm5Model::fast_moe_experts(int il, const MoeIo& io, bool pred, int n_ah, c
     // the CPU lane splits this layer's RAM-tier experts when the CPU has a dot product for its types
     const bool lane = (F->cpu_plan != 0ull || F->helper.device() >= 0) && F->cpu_fmt[(size_t) il].n_ff > 0;
 #if defined(MAYA_USE_HIP)
-    if (F->win.peer_route_active && il != mtp_il_) {
+    if (F->win.peer_route_active) {
         maya::kernels::glm_hip_mb::PeerRouteArgs pa{};
         pa.mb_lead = F->helper.peer_mb_lead();
         pa.base_seq_d = F->peer_base_seq_d;
@@ -8487,6 +8493,37 @@ bool Glm5Model::fast_mtp(int64_t p, int32_t next_tok, std::string& err, int step
     if (!fast_dsa(il, p, err)) return false;
     gf::rms_q8(F->mtp_h, F->mixer, Ly.ffn_norm, g.norm_eps, E, F->x, F->xq, s);
     bool pf_pending = false;
+#if defined(MAYA_USE_HIP)
+    const bool mtp_peer = F->all_vram_or_helper && F->helper.peer_draft_ready() &&
+                          F->peer_base_seq_d != nullptr && F->helper_ptr_d != nullptr &&
+                          maya::kernels::glm_hip_mb::route_enabled() &&
+                          g.n_expert <= 512 && g.n_exp_used <= 8 && n_parts_ == 1;
+    const void* const saved_mtp_ans = F->md.cpu_ans;
+    struct MtpPeerGuard {
+        FastState* F;
+        const void* saved_ans;
+        bool active;
+        ~MtpPeerGuard() {
+            if (active) {
+                F->md.peer_req = nullptr;
+                F->md.peer_xq = nullptr;
+                F->md.cpu_ans = saved_ans;
+                F->win.peer_route_active = false;
+            }
+        }
+    } mtp_peer_guard{F, saved_mtp_ans, mtp_peer};
+    if (mtp_peer) {
+        auto* mbl = F->helper.peer_mb_lead();
+        F->md.peer_req = &mbl->req[0];
+        F->md.peer_xq = F->xq;
+        F->md.cpu_ans = &mbl->ans[0];
+        F->win.peer_route_active = true;
+        F->win.peer_idx = 0;
+        const uint32_t seq = ++F->peer_seq_h;
+        maya::kernels::glm_hip_mb::launch_set_base(F->peer_base_seq_d, seq, s);
+        if (!F->helper.peer_launch_draft(seq, err)) return false;
+    }
+#endif
     if (!fast_moe(il, pf_pending, err)) return false;
     gf::rms_q8(F->mtp_h, F->ffn, Ly.shnorm, g.norm_eps, E, F->head_x, F->head_xq, s);
     if (!head) return true;   // (the caller runs the head: several conversations' steps through it at once)

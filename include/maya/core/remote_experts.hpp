@@ -175,9 +175,12 @@ public:
 
     /// Direct GPU-to-GPU coherent peer mailbox + 42-layer peer HIP graph (HIP integrated helper only).
     bool peer_open(int lead_dev, const std::vector<maya::kernels::glm_hip_mb::PeerLayerDesc>& layers, std::string& err);
+    void peer_open_draft(const maya::kernels::glm_hip_mb::PeerLayerDesc& draft_layer);
     bool peer_launch(int T, uint32_t base_seq, std::string& err);
+    bool peer_launch_draft(uint32_t seq, std::string& err);
     void peer_abort();
     bool peer_ready() const { return peer_mb_host_ != nullptr && !peer_layers_.empty(); }
+    bool peer_draft_ready() const { return peer_mb_host_ != nullptr && peer_draft_ready_; }
     int peer_layer_count() const { return (int) peer_layers_.size(); }
     maya::kernels::glm_hip_mb::PeerMailbox* peer_mb_host() const { return peer_mb_host_; }
     maya::kernels::glm_hip_mb::PeerMailbox* peer_mb_lead() const { return peer_mb_lead_; }
@@ -326,7 +329,10 @@ private:
     float* peer_out_d_ = nullptr;
     int* peer_skip_d_ = nullptr;
     std::vector<maya::kernels::glm_hip_mb::PeerLayerDesc> peer_layers_;
+    maya::kernels::glm_hip_mb::PeerLayerDesc peer_draft_layer_{};
+    bool peer_draft_ready_ = false;
     CapturedGraph peer_graph_[maya::kernels::glm_hip_mb::kMaxTok + 1];
+    CapturedGraph peer_draft_graph_;
     bool peer_graph_failed_ = false;
     void peer_close();
 
