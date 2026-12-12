@@ -1670,7 +1670,7 @@ bool Glm5Model::prefill_setup(std::string& err) {
     // 7.53 GB 5060, 110 MB free, failed on every GEMM of the chunk; the same card at 480 MB free ran them).  One
     // small GEMM of each kind now, while the pool is not allocated yet, and the pool's fill cannot take it away.
 #if defined(MAYA_USE_HIP)
-    if (!maya::kernels::glm_hip_rdna::hip_blas_ok()) {
+    if (!maya::kernels::glm_hip_rdna::hip_blas_ok() && maya::kernels::glm_hip_rdna::use_rdna_gemm(false)) {
         std::fprintf(stderr, "glm prefill: CUDA%d using built-in RDNA WMMA GEMMs (no rocBLAS overlay needed)\n", dev_);
     } else
 #endif

@@ -163,6 +163,21 @@ class HipSetupTests(unittest.TestCase):
         self.assertEqual(pc["gpus"], [self.gpus[3]])
         self.assertEqual(pc["archs"], ["gfx1030"])     # no WMMA arch: no rocWMMA needed (ROCm 7 has none)
 
+    def test_rx6700xt_and_rx9060xt_selected_and_warned(self):
+        rx6700 = {"index": 3, "arch": "gfx1031", "vendor": "amd", "name": "AMD Radeon RX 6700 XT", "vram_gb": 12}
+        rx9060_8 = {"index": 4, "arch": "gfx1200", "vendor": "amd", "name": "AMD Radeon RX 9060 XT", "vram_gb": 8}
+        rx9060_16 = {"index": 5, "arch": "gfx1200", "vendor": "amd", "name": "AMD Radeon RX 9060 XT", "vram_gb": 16}
+        self.gpus.extend([rx6700, rx9060_8, rx9060_16])
+        for card, want_warn in ((rx6700, "RDNA 2"), (rx9060_8, "RDNA 4"), (rx9060_16, "RDNA 4")):
+            self.a.gpu = card["index"]
+            warns = []
+            with patch.object(maya, "warn", side_effect=warns.append):
+                pc = maya.check_pc(self.a)
+            self.assertEqual(pc["gpus"], [card])
+            self.assertEqual(pc["archs"], [card["arch"]])
+            self.assertTrue(any(want_warn in w and "not been validated" in w for w in warns), (card, warns))
+            self.assertEqual(self.first_run_backend([], [card]), "hip", card)
+
     def test_rejects_unsupported_card_and_bad_gpu_lists(self):
         self.a.gpu = 2
         with self.assertRaises(SystemExit):
@@ -883,13 +898,26 @@ class HipSetupTests(unittest.TestCase):
             (c3 / "vendor").write_text("0x1002\n")
             (c3 / "device").write_text("0x1586\n")
             (c3 / "driver").symlink_to(drv_amd)
+            # RX 6700 XT (73df -> gfx1031) and RX 9060 XT (7590 -> gfx1200)
+            c4 = drm / "card4/device"
+            c4.mkdir(parents=True)
+            (c4 / "vendor").write_text("0x1002\n")
+            (c4 / "device").write_text("0x73df\n")
+            (c4 / "driver").symlink_to(drv_amd)
+            c5 = drm / "card5/device"
+            c5.mkdir(parents=True)
+            (c5 / "vendor").write_text("0x1002\n")
+            (c5 / "device").write_text("0x7590\n")
+            (c5 / "driver").symlink_to(drv_amd)
             # Connector symlink directory (card0-DP-1): ignored
             (drm / "card0-DP-1/device").mkdir(parents=True)
             cards = maya.S.amd_drm_cards(drm)
         self.assertEqual([(c["card"], c["device"], c["arch"], c["driver"], c["name"]) for c in cards],
                          [("card0", "744c", "gfx1100", "amdgpu", "AMD Radeon RX 7900 series (gfx1100)"),
                           ("card1", "67df", "", "radeon", "AMD GPU (1002:67df)"),
-                          ("card3", "1586", "gfx1151", "amdgpu", "AMD Radeon (gfx1151)")])
+                          ("card3", "1586", "gfx1151", "amdgpu", "AMD Radeon (gfx1151)"),
+                          ("card4", "73df", "gfx1031", "amdgpu", "AMD Radeon RX 6700 XT (gfx1031)"),
+                          ("card5", "7590", "gfx1200", "amdgpu", "AMD Radeon RX 9060 XT (gfx1200)")])
 
     def test_check_pc_reports_unsupported_amd_gpu(self):
         # An AMD-only Linux PC whose card is not in HIP_ARCHS falls back to backend="cuda" in first_run_backend();
@@ -1001,8 +1029,13 @@ class WindowsDetectionTests(unittest.TestCase):
         self.assertAlmostEqual(g["vram_gb"], 96.0)
         rows = json.dumps([{"DriverDesc": "AMD Radeon(TM) 8065S Graphics", "MatchingDeviceId": "pci\\ven_1002&dev_9999"},
                            {"DriverDesc": "AMD Radeon RX 9070 XT", "MatchingDeviceId": "pci\\ven_1002&dev_7550"},
+                           {"DriverDesc": "AMD Radeon RX 9060 XT", "MatchingDeviceId": "pci\\ven_1002&dev_7590"},
+                           {"DriverDesc": "AMD Radeon RX 6700 XT", "MatchingDeviceId": "pci\\ven_1002&dev_73df"},
+                           {"DriverDesc": "AMD Radeon RX 6750 XT", "MatchingDeviceId": "pci\\ven_1002&dev_9998"},
+                           {"DriverDesc": "AMD Radeon RX 9060", "MatchingDeviceId": "pci\\ven_1002&dev_9997"},
                            {"DriverDesc": "AMD Radeon(TM) Graphics", "MatchingDeviceId": "pci\\ven_1002&dev_164e"}])
-        self.assertEqual([g["arch"] for g in maya.S.parse_display_adapters(rows)], ["gfx1151", "gfx1201", "unknown"])
+        self.assertEqual([g["arch"] for g in maya.S.parse_display_adapters(rows)],
+                         ["gfx1151", "gfx1201", "gfx1200", "gfx1031", "gfx1031", "gfx1200", "unknown"])
         self.assertEqual(maya.S.parse_display_adapters(""), [])
         self.assertEqual(maya.S.parse_display_adapters("not json"), [])
 
@@ -1107,6 +1140,15 @@ class WindowsHipSetupTests(unittest.TestCase):
             pc = maya.check_pc(self.a)
         self.assertIn(f"rocm[libraries,devel,device-gfx1151]=={maya.THEROCK_VERSION}", pip.call_args.args[0])
         self.assertEqual(pc["gpus"], [self.apu])
+        for arch, name, vram in (("gfx1031", "AMD Radeon RX 6700 XT", 12), ("gfx1200", "AMD Radeon RX 9060 XT", 16)):
+            card = {"index": 0, "arch": arch, "vendor": "amd", "name": name, "vram_gb": vram, "driver": "windows"}
+            with patch.object(maya.S, "amd_gpus", return_value=[card]), \
+                    patch.object(maya, "windows_rocm", return_value=(self.rocm, self.rocm / "bin")), \
+                    patch.object(maya, "rocm_devices_missing", side_effect=[[arch], []]), \
+                    patch.object(maya, "run") as pip_card, patch.object(sys, "base_prefix", "/somewhere/else"):
+                pc_card = maya.check_pc(self.a)
+            self.assertIn(f"rocm[libraries,devel,device-{arch}]=={maya.THEROCK_VERSION}", pip_card.call_args.args[0])
+            self.assertEqual(pc_card["archs"], [arch])
         self.a.check = True                                       # --check installs nothing: it says so
         with patch.object(maya, "windows_rocm", return_value=(self.rocm, self.rocm / "bin")), \
                 patch.object(maya, "rocm_devices_missing", return_value=["gfx1151"]), \

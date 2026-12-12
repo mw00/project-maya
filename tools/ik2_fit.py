@@ -42,7 +42,7 @@ AMD_APU_MIN_GB = 22.0                               # an AMD APU: every expert i
 MIN_TOTAL_GB = 24.0                                 # RAM + VRAM that hold the model, as the refusal says it (no SSD
                                                     # tier): the floor itself is the RAM a card leaves (ram_gib)
 MIN_CC = 70                                         # the engine's kernels: Volta on (V100: mma.m8n8k4; RTX 20, Ampere on)
-AMD_ARCHS = ("gfx11", "gfx12")                      # AMD: RDNA 3 / 3.5 / 4 - the matrix-core prompt kernels (HIP)
+AMD_ARCHS = ("gfx1030", "gfx1031", "gfx11", "gfx12")  # AMD: RDNA 2 (6700 XT / 6800 / 6900) and RDNA 3 / 3.5 / 4 (HIP)
 
 # The two sizes of Inkling 2 on the one engine: every figure above is Inkling-2-Mini's ("mini", the default of every
 # function here - its sums exactly as before); Inkling-2-Small's ("small") are its GGUF's own (peasantsmith/
@@ -327,11 +327,11 @@ def recommended_context(vram_gb: float, kv: str = DEFAULT_KV, model: str = "mini
 
 
 def amd_unsupported(cards: list, ram_gb: float = 0.0, model: str = "mini", gpus_asked: int = 1) -> str | None:
-    """The AMD half of unsupported(): maya-ik2's HIP build (Linux) runs on RDNA 3 / 3.5 / 4 (gfx11 / gfx12: its prompt
-    kernels are the matrix cores') - a card of 12 GB or more (under 24 GB the offload path: the experts it does not
-    hold in RAM, as on NVIDIA), or an APU whose memory is the RAM with every expert in it ("unified_memory": its
-    "memory_gb", what the engine may take of it), or two RDNA 3/3.5/4 cards for Inkling 2 Small (including discrete +
-    APU).  cards: {"arch": "gfx1151", "vram_gb", ...}; ram_gb: the PC's RAM (0: not read yet)."""
+    """The AMD half of unsupported(): maya-ik2's HIP build (Linux) runs on RDNA 2 (gfx1030 / gfx1031, portable kernels)
+    and RDNA 3 / 3.5 / 4 (gfx11 / gfx12, matrix-core kernels) - a card of 12 GB or more (under 24 GB the offload path:
+    the experts it does not hold in RAM, as on NVIDIA), or an APU whose memory is the RAM with every expert in it
+    ("unified_memory": its "memory_gb", what the engine may take of it), or two supported cards for Inkling 2 Small
+    (including discrete + APU).  cards: {"arch": "gfx1151", "vram_gb", ...}; ram_gb: the PC's RAM (0: not read yet)."""
     if not cards:
         return None
     return _named(_amd_unsupported(cards, ram_gb, model, gpus_asked), model)
@@ -341,8 +341,9 @@ def _amd_unsupported(cards: list, ram_gb: float, model: str, gpus_asked: int = 1
     Z = size(model)
     rdna = [g for g in cards if str(g.get("arch") or "").startswith(AMD_ARCHS)]
     if not rdna or (gpus_asked >= 2 and len(rdna) < len(cards)):
-        return ("Inkling 2 Mini on AMD needs a Radeon RX 7000 / 9000, a Radeon PRO W7000 / AI PRO R9700 or a Ryzen AI "
-                "Max (Strix / Gorgon Halo) GPU - RDNA 3, 3.5 or 4 (gfx11 / gfx12); older AMD GPUs are not supported "
+        return ("Inkling 2 Mini on AMD needs a Radeon RX 6700 XT / 6800 / 6900, RX 7000 / 9000, a Radeon PRO "
+                "V620 / W6800 / W7000 / AI PRO R9700 or a Ryzen AI Max (Strix / Gorgon Halo) GPU - RDNA 2 "
+                "(gfx1030 / gfx1031) or RDNA 3, 3.5 or 4 (gfx11 / gfx12); other AMD GPUs are not supported "
                 "by its engine")
     apus = [g for g in rdna if g.get("unified_memory")]
     cards_ = [g for g in rdna if not g.get("unified_memory")]

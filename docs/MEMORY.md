@@ -13,7 +13,7 @@ model on the GPU, the rest in RAM, and reads anything that doesn't fit from your
 Sizes in GB. "Whole model" is the memory the setup counts to keep every part of the model in VRAM + RAM; "Recommended"
 adds room for the system and the default context. "AMD" in the table means the AMD GPUs Maya's HIP build supports:
 RX 7900 XT / XTX (`gfx1100`), RX 9070 / AI PRO R9700 (`gfx1201`), Strix Halo / Gorgon Halo (`gfx1151`), plus
-experimental RX 6800 / 6900 (`gfx1030`) and Instinct / Vega 20 — see [What you need](../README.md#what-you-need) and
+experimental RX 9060 XT (`gfx1200`), RX 6700 XT (`gfx1031`), RX 6800 / 6900 (`gfx1030`) (not validated yet) and Instinct / Vega 20 — see [What you need](../README.md#what-you-need) and
 [docs/AMD_MAYA.md](AMD_MAYA.md).
 
 | Model | Quant | Download | Whole model | **Recommended (VRAM + RAM)** | Runs on |
@@ -62,7 +62,7 @@ experimental RX 6800 / 6900 (`gfx1030`) and Instinct / Vega 20 — see [What you
 ³ Hy4-Flash's download is the model file (44.8 GB for Maya-XS, 68.4 GB for Maya-M, 89.5 GB for Maya-L) and one n-gram table (63.4 GB) that every size shares; the table
 stays on the SSD, is read page by page and never counts toward memory. About 110 GB of disk in all for Maya-XS. Tencent's own
 Q4_K_M (AngelSlim) is a 105 GB model file with the same table; all of its experts fit in about 108 GB of VRAM.
-⁵ Ling-3.2-air on AMD: Linux, one GPU, RDNA 3 / 3.5 / 4 (Radeon RX 7000 / 9000, Ryzen AI Max); on Windows it runs on NVIDIA only.
+⁵ Ling-3.2-air on AMD: Linux, RDNA 2 (`gfx1030`/`gfx1031`, not validated yet), 3, 3.5 or 4 (Radeon RX 6700 XT / 6800 / 6900 / 7000 / 9060 XT / 9070, Ryzen AI Max; RX 9060 XT not validated yet); on Windows it runs on NVIDIA only.
 
 ### Ling-3.2-air
 

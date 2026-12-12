@@ -3,7 +3,7 @@
 (CYBER-FROST) on your own GPU(s).  Qwen-3.8-Flash-Next (CYBER-FROST): CUDA from V100 on and HIP, Linux and Windows, pictures too.
 Hy4-Flash: CUDA from V100 on, Linux and Windows, pictures too (Tencent's own Q4_K_M with its MTP drafting: run on
 RTX 30 / A100 and newer, Linux).
-GLM-5.3-Flash: CUDA on Linux and Windows; HIP: gfx1100/gfx1201/gfx1151 (gfx1030: experimental, not
+GLM-5.3-Flash: CUDA on Linux and Windows; HIP: gfx1100/gfx1201/gfx1151 (gfx1030/gfx1031/gfx1200: experimental, not
 validated), Linux and Windows, text only; Metal: experimental, macOS on Apple Silicon, GLM-5.3-Flash only, text only,
 one conversation at a time.  DeepSeek-V4.1-Flash-1017 and MiniMax-M3.1-Flash: CUDA from V100 on, Linux
 and Windows; on HIP too (their GGUFs and their EXL3 quants).
@@ -33,7 +33,7 @@ no tuning step - it balances its own split):
 
   1. checks the PC: NVIDIA GPU(s) of compute capability 7.0+ (6.x, Pascal: experimental), driver, CUDA toolkit (nvcc),
      the C++ compiler (g++; on Windows Visual Studio's Build Tools - 2019/2022 always, 2026 with CUDA 13.2+), CMake,
-     RAM, CPU; HIP checks AMD gfx1100/gfx1201/gfx1151 and ROCm 7 instead
+     RAM, CPU; HIP checks AMD gfx1100/gfx1201/gfx1151 (and experimental gfx1030/gfx1031/gfx1200) and ROCm 7 instead
      (on Windows AMD's ROCm SDK wheels in .venv, offered when they are not there)
   2. asks: which GPUs (one, or several that split the layers), how much context, which model to download (GLM-5.3-Flash ·
      Maya-S, Maya-S24, Maya-M, Maya-M-Derisked or Maya-L; or turboderp's EXL3 quant at 3.05 or 4.05 bits or the
@@ -112,9 +112,9 @@ VALIDATED_CC = 70                                  # ... Volta (V100) and newer 
 SMALL_GPU_SHARE = 0.25                             # choose_gpus: a card under this share of the biggest one's VRAM is left out
 MAX_GPUS = 16                                     # the layer split's parts at most (glm_model.hpp, kMaxParts)
 HIP_ARCHS = ("gfx1100", "gfx1201", "gfx1151")        # Maya also supports Strix Halo (unified memory)
-HIP_ARCHS_UNVALIDATED = ("gfx1030",)               # RDNA 2 (RX 6800 / 6900, Radeon PRO V620 / W6800), experimental: not
-                                                   # validated on a card; no matrix cores, the portable kernels; compiled
-                                                   # only when such a GPU is chosen
+HIP_ARCHS_UNVALIDATED = ("gfx1030", "gfx1031", "gfx1200")  # RDNA 2 (RX 6700 XT, RX 6800 / 6900, PRO V620 / W6800) and
+                                                   # RDNA 4 (RX 9060 XT), experimental: not validated on a card yet;
+                                                   # compiled only when such a GPU is chosen
 HIP_ARCHS_WAVE64 = ("gfx908", "gfx90a", "gfx906", "gfx942", "gfx950")  # CDNA 1 (MI100), CDNA 2 (MI200 / MI210),
                                                    # Vega 20 (gfx906), CDNA 3 (MI300X / MI325X), CDNA 4 (MI350X / MI355X): wave64, run
                                                    # through the hip_compat layer's logical-32-lane half-wavefront warp mapping; experimental
@@ -1571,7 +1571,8 @@ def check_hip_pc(a, installed=False, text_only=True, ik2: bool = False) -> dict:
                  "container, expose /sys/class/kfd and /dev/kfd) - see docs/AMD_MAYA.md")
         fail("no supported AMD GPU found", "this port targets RX 7900 XT / XTX (gfx1100), RX 9070 / AI PRO R9700 "
              "(gfx1201), and Strix Halo / Gorgon Halo, Radeon 8050S / 8060S / 8065S (gfx1151); experimental, not "
-             "validated: RX 6800 / 6900, Radeon PRO V620 / W6800 (gfx1030)")
+             "validated yet: RX 9060 XT (gfx1200), RX 6700 XT (gfx1031), RX 6800 / 6900, Radeon PRO V620 / W6800 "
+             "(gfx1030)")
     if WIN and hipinfo and all(g.get("source") == "registry" for g in found):
         warn(f"ROCm's hipInfo sees no AMD GPU (the list above is Windows'): the engine cannot start until it does - "
              f"update AMD's driver (AMD Software: Adrenalin Edition, https://www.amd.com/en/support), restart, and "
@@ -1697,9 +1698,16 @@ def check_hip_pc(a, installed=False, text_only=True, ik2: bool = False) -> dict:
         ok("APU / unified memory: the engine sizes the GPU expert pool from available system RAM")
     unvalidated = sorted({g["arch"] for g in chosen if g["arch"] in HIP_ARCHS_UNVALIDATED})
     if unvalidated:
-        warn(f"{', '.join(unvalidated)} (RDNA 2) is experimental: it builds and has the portable kernels, but Maya has "
-             "not been validated on such a card yet - please report how it goes in an issue "
-             "(https://github.com/mw00/project-maya/issues)")
+        rdna2 = [x for x in unvalidated if x.startswith("gfx10")]
+        rdna4 = [x for x in unvalidated if x.startswith("gfx12")]
+        if rdna2:
+            warn(f"{', '.join(rdna2)} (RDNA 2) is experimental: it builds and has the portable kernels, but Maya has "
+                 "not been validated on such a card yet - please report how it goes in an issue "
+                 "(https://github.com/mw00/project-maya/issues)")
+        if rdna4:
+            warn(f"{', '.join(rdna4)} (RDNA 4) is experimental: it builds with the RDNA 4 kernels, but Maya has "
+                 "not been validated on such a card yet - please report how it goes in an issue "
+                 "(https://github.com/mw00/project-maya/issues)")
     select_build_backend("hip")
     return {"backend": "hip", "gpus": chosen, "archs": sorted({g["arch"] for g in chosen}), "rocm": str(root),
             "amd_found": usable,                       # (the build's archs: every installed model's GPUs - hip_archs_in_use)
@@ -2643,8 +2651,9 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
             seen = ", ".join(gpu_label(g) for g in amd)
             fail(f"no NVIDIA GPU found (nvidia-smi did not answer), and {seen} is not supported by Maya's HIP build",
                  "supported AMD GPUs: RX 7900 XT / XTX (gfx1100), RX 9070 / AI PRO R9700 (gfx1201), Strix Halo / "
-                 "Gorgon Halo (gfx1151), experimental RX 6800 / 6900 / PRO V620 / W6800 (gfx1030) and Instinct / "
-                 "Vega 20 (gfx906/gfx908/gfx942/gfx950) - see docs/AMD_MAYA.md; if you have an NVIDIA GPU, install the "
+                 "Gorgon Halo (gfx1151), experimental RX 9060 XT (gfx1200), RX 6700 XT (gfx1031), RX 6800 / 6900 / "
+                 "PRO V620 / W6800 (gfx1030) and Instinct / Vega 20 (gfx906/gfx908/gfx942/gfx950) - see "
+                 "docs/AMD_MAYA.md; if you have an NVIDIA GPU, install the "
                  f"NVIDIA driver, restart, and run {ME} again")
         try:
             drm = [] if WIN else S.amd_drm_cards()
@@ -13435,7 +13444,7 @@ def ik2_about(small: bool = False) -> str:
                 f"Inkling 2 Mini runs on, in its IQ2_XXS-mix GGUF ({gb}) where it fits, else its IQ1_S-mix ({gb1}; "
                 f"--model {Q.IK2_SMALL_IDS[3]} / {Q.IK2_SMALL_IDS[4]} name one); about 150 / 130 GB of VRAM and RAM together: "
                 "NVIDIA V100 / RTX 20 and newer with 12 GB or more on one or more GPUs (the experts that do not fit "
-                "in VRAM stay in RAM), AMD RDNA 3 / 3.5 / 4 from 12 GB the same way, or a Ryzen AI Max (Gorgon "
+                "in VRAM stay in RAM), AMD RDNA 2 / 3 / 3.5 / 4 from 12 GB the same way, or a Ryzen AI Max (Gorgon "
                 "Halo) with 192 GB (every expert in its memory); Linux (one NVIDIA GPU on Windows); tool calls, its "
                 "thinking levels, up to a 1M context, its own MTP drafter (3.4 GB, measured once on this PC, the "
                 "same answers)" + (", pictures (its vision tower, 0.7 GB)" if ik2_vision_model(True) else "") +
@@ -13444,7 +13453,7 @@ def ik2_about(small: bool = False) -> str:
     return ("thinkingmachines' Inkling-2-Mini (26B, a looped model: 8 of 128 experts a token) "
             f"on its own engine, in Maya's GGUF, Maya-L ({gb}); NVIDIA V100 / "
             "RTX 20 and newer with 8 GB or more (experts that do not fit in VRAM stay in RAM: about 13 GB of RAM with an 8 GB card), or "
-            "AMD RDNA 3 / 3.5 / 4 with 12 GB or more (the same: experts that do not fit stay in RAM) or a Halo / APU "
+            "AMD RDNA 2 / 3 / 3.5 / 4 with 12 GB or more (the same: experts that do not fit stay in RAM) or a Halo / APU "
             "with 24 GB (every expert in memory); Linux only; tool calls, "
             "its thinking levels, up to a 256K context, pictures (its vision tower, 0.6 GB), drafting on RTX 30 / A100 "
             "and newer with every expert in VRAM, or AMD (its own drafter, 0.6 GB, and the prompt lookup: measured once on this PC, the same answers); "
@@ -13773,7 +13782,7 @@ def ik2_engine_vram(pc: dict, probe=None, saved: dict | None = None, busy: dict 
 def set_up_ik2(a, prev: dict) -> Path | None:
     """Inkling-2-Mini's steps 1-8: the PC (refused in one line where it does not
     run: a Mac, AMD on Windows, two GPUs or more asked for, a card older than V100 / RTX 20 or under 8 GB, an AMD
-    GPU older than RDNA 3 or with less memory - an APU counts the RAM it shares, less what is kept free), the context
+    GPU older than RDNA 2 (gfx1030/gfx1031) or with less memory - an APU counts the RAM it shares, less what is kept free), the context
     (the largest that keeps every expert in VRAM on this card), the engine (build/maya-ik2), the files (pinned,
     sha256-checked), the tokenizer with the model's own template, the pictures (its mmproj and maya-vision), the
     config."""
@@ -13786,7 +13795,7 @@ def set_up_ik2(a, prev: dict) -> Path | None:
     amd = pc.get("backend") == "hip"
     intel = pc.get("backend") == "intel"               # (a discrete Arc card: check_intel_pc's)
     apu = False
-    if amd:   # (AMD, Linux: RDNA 3 / 3.5 / 4 - a card from 12 GB, or two for Small, or an APU whose memory is the RAM)
+    if amd:   # (AMD, Linux: RDNA 2 / 3 / 3.5 / 4 - a card from 12 GB, or two for Small, or an APU whose memory is the RAM)
         ram = mem_gb()[0]
         amd_cards = []
         for raw_g in pc["gpus"]:
@@ -13900,7 +13909,7 @@ def set_up_ik2(a, prev: dict) -> Path | None:
     meta = build_step(a, pc, llama, "maya-ik2")        # 4
     if not IK2_EXE.exists():
         fail(f"the engine was not built ({IK2_EXE})", "the reason is in the build's messages above (maya-ik2 needs "
-             + ("an RDNA 3 / 3.5 / 4 GPU in the build's list, on Linux)" if amd else
+             + ("an RDNA 2 / 3 / 3.5 / 4 GPU in the build's list, on Linux)" if amd else
                 "oneAPI's DPC++ compiler and a discrete Arc card)" if intel else
                 "a V100 / RTX 20 or newer card in the build's GPU list)"))
     gguf = ik2_model_step(a, d, models)               # 5
@@ -13979,7 +13988,7 @@ def ling_about() -> str:
     return ("inclusionAI's Ling-3.2-air (512 experts a layer, 8 a token) on its own engine"
             + (", in Maya's own GGUF quants: " + ", ".join(sizes) if sizes else "") +
             "; NVIDIA from V100 / RTX 20 on (Linux and Windows), one GPU or several (the layers split across "
-            "them), or one AMD RDNA 3 / 3.5 / 4 GPU under Linux (a Ryzen AI Max APU too); the experts that do not fit "
+            "them), or AMD RDNA 2 / 3 / 3.5 / 4 GPU(s) under Linux (a Ryzen AI Max APU too); the experts that do not fit "
             "in VRAM computed from RAM, the rest read from the SSD; tool calls, "
             "thinking on or off, up to a 256K context, MTP drafting where the file has the model's draft block "
             "(measured once on this PC), pictures (its vision file, 0.9 GB, downloaded with the model; not with "
@@ -14303,7 +14312,7 @@ def set_up_ling(a, prev: dict) -> Path | None:
     if not LING_EXE.exists():
         fail(f"the engine was not built ({LING_EXE})",
              "the reason is in the build's messages above (maya-ling needs a V100 / RTX 20 or newer card, or an AMD "
-                 "RDNA 3 / 3.5 / 4 GPU on Linux)")
+                 "RDNA 2 / 3 / 3.5 / 4 GPU on Linux)")
 
     gguf = ling_model_step(a, d, key)                  # 5
     if gguf is None:
@@ -14938,7 +14947,7 @@ def main() -> int:
     stop_signals()            # (SIGTERM / SIGHUP stop it as Ctrl+C does: the server it runs with it)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--backend", choices=["cuda", "hip", "metal", "intel"],
-                    help="GPU backend (HIP: gfx1100/gfx1201/gfx1151 on Linux and Windows; Metal: experimental, "
+                    help="GPU backend (HIP: gfx1100/gfx1201/gfx1151 and experimental gfx1030/gfx1031/gfx1200 on Linux and Windows; Metal: experimental, "
                          "Apple Silicon Macs, text only; the default on a Mac; Intel: experimental, a discrete Arc "
                          "card, Inkling-2-Mini, Qwen4-35B-A3B (text only), and GLM-5.3-Flash Maya-XS as an experiment)")
     ap.add_argument("--setup", action="store_true", help="set up again instead of starting the installed model")

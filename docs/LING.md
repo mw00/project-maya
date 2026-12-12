@@ -21,7 +21,7 @@ alesha-pro contributed (PR #1224).
 | --- | --- |
 | NVIDIA, Linux | V100 / RTX 20 and newer (compute capability 7.0 on), one GPU or several |
 | NVIDIA, Windows | the same cards (`START-MAYA.bat --setup --model ling-3.2-air-maya-s`); the experts read from the SSD go through Windows' file cache (no unbuffered reads there) |
-| AMD, Linux | RDNA 3 / 3.5 / 4 GPUs (gfx11 / gfx12): Radeon RX 7000 / 9000 or PRO cards of 8 GB or more, one or several, or a Ryzen AI Max APU (Strix / Gorgon Halo), whose memory is the RAM (on its own) |
+| AMD, Linux | RDNA 2 (`gfx1030`/`gfx1031`, not validated yet), 3, 3.5 or 4 (`gfx1200` not validated yet, `gfx1201`) GPUs: Radeon RX 6700 XT / 6800 / 6900 / 7000 / 9000 or PRO cards of 8 GB or more, one or several, or a Ryzen AI Max APU (Strix / Gorgon Halo), whose memory is the RAM (on its own) |
 | CPU | AVX2 (the experts that are not in VRAM are computed on the CPU) |
 | AMD on Windows, Mac; an APU with other GPUs; older AMD GPUs | not yet: the setup says so in one line and stops |
 

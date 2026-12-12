@@ -240,8 +240,10 @@ class Refusals(unittest.TestCase):
             ("metal", False, 0, [], "NVIDIA and AMD GPUs only"),
             ("hip", True, 0, [], "Linux only"),
             ("hip", False, 2, [], "on AMD runs on one GPU"),
-            ("hip", False, 0, [amd("gfx1030", 16)], "RDNA 3, 3.5 or 4"),
+            ("hip", False, 0, [amd("gfx1036", 16)], "RDNA 2 (gfx1030 / gfx1031) or RDNA 3, 3.5 or 4"),
+            ("hip", False, 0, [amd("gfx942", 192)], "RDNA 2 (gfx1030 / gfx1031) or RDNA 3, 3.5 or 4"),
             ("hip", False, 0, [amd("gfx1102", 8)], "12 GB of VRAM or more"),
+            ("hip", False, 0, [amd("gfx1200", 8)], "12 GB of VRAM or more"),
             ("hip", False, 0, [amd("gfx1151", 0.5, unified_memory=True, memory_gb=20)], "APU with 24 GB"),
             ("cuda", True, 2, ok, "two are Linux only"),
             ("cuda", False, 9, ok, "1 to 8 NVIDIA GPUs"),
@@ -265,9 +267,10 @@ class Refusals(unittest.TestCase):
             self.assertIsNone(F.unsupported("cuda", False, 2, cards))   # (two cards: the split)
         for cards in ([card(32, arch="70"), card(32, 1, arch="70"), card(32, 2, arch="70")], []):
             self.assertIsNone(F.unsupported("cuda", False, 3, cards))   # (three: the split over all of them)
-        # (AMD on Linux: RDNA 3 / 3.5 / 4 from 12 GB - the offload path under 24 - or an APU whose shared memory
-        #  leaves 24 GB)
-        for cards in ([amd("gfx1100", 24)], [amd("gfx1201", 32)], [amd("gfx1030", 16), amd("gfx1100", 24, 1)],
+        # (AMD on Linux: RDNA 2 (gfx1030/gfx1031), 3 / 3.5 / 4 from 12 GB - the offload path under 24 - or an APU
+        #  whose shared memory leaves 24 GB)
+        for cards in ([amd("gfx1100", 24)], [amd("gfx1201", 32)], [amd("gfx1030", 16)], [amd("gfx1031", 12)],
+                      [amd("gfx1200", 16)], [amd("gfx1036", 16), amd("gfx1100", 24, 1)],
                       [amd("gfx1151", 0.5, unified_memory=True, memory_gb=168)], [amd("gfx1201", 16)],
                       [amd("gfx1101", 12)], []):
             self.assertIsNone(F.unsupported("hip", False, 1, cards))
