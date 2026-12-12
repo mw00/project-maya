@@ -162,6 +162,12 @@ foreach(_line IN LISTS _sources_lines)
   string(SUBSTRING "${_line}" ${_at} -1 _file)
   list(APPEND _maya_sycl_added_${_target} "${_file}")
 endforeach()
+# maya's kernels for Volta (include/maya/kernels/glm_v100.hpp) answer through their stub in every build of maya's that
+# is not sm_70: the root build links src/kernels/cuda/glm_v100_stub.cpp into maya_kernels as a library of its own
+# (maya_glm_v100), which no call read above names. The port is one of those builds: since `main` of 2026-12-10
+# glm_model, glm_tp, glm_prefill and glm_fast ask those kernels (compiled(), is_sm70_device() and every launch are
+# false, so each caller goes on as before).
+list(APPEND _maya_sycl_added_maya_kernels src/kernels/cuda/glm_v100_stub.cpp)
 
 # --- every source of the port's targets, by maya's name -----------------------------------------------------
 # The list the one tool run goes through that makes the twins (sycl/README.md, "Regenerating a twin"). It is
@@ -285,11 +291,17 @@ if(MAYA_SYCL_PARITY OR MAYA_SYCL_ENGINE)
   set(_cpu_dir ${MAYA_ROOT}/src/kernels/cpu)
   set(_cpu_avx2 ${_cpu_dir}/q2_avx2.cpp ${_cpu_dir}/iq_avx2.cpp ${_cpu_dir}/glm_lane_row4_avx2.cpp)
   set(_cpu_avx512 ${_cpu_dir}/iq_avx512.cpp ${_cpu_dir}/kq_avx512.cpp)
+  # The 128-bit rows for AVX without AVX2, and the AVX-512 VNNI rows of IQ1_S, IQ1_M and IQ2_XXS (`main` of 2026-12-10,
+  # its 7b2362b7 and 980cf86d): native_expert.cpp names iq128_rows of the first, ds4_iq_cpu.cpp the second. Each with
+  # the flags the root build gives it on this platform.
+  set(_cpu_avx1 ${_cpu_dir}/iq_avx1.cpp)
   add_library(maya_sycl_kernels_cpu STATIC
               ${_cpu_dir}/pool.cpp ${_cpu_dir}/expert_layout.cpp ${_cpu_dir}/exl3_ref.cpp ${_cpu_dir}/exl3_cpu.cpp
               ${_cpu_dir}/native_expert.cpp ${_cpu_dir}/iq2v_rows.cpp ${_cpu_dir}/iq3v_rows.cpp
-              ${_cpu_dir}/glm_lane_row4.cpp ${_cpu_dir}/expert.cpp ${_cpu_dir}/iq_avx512_one.cpp
-              ${_cpu_avx2} ${_cpu_avx512})
+              ${_cpu_dir}/iq1v_rows.cpp ${_cpu_dir}/glm_lane_row4.cpp ${_cpu_dir}/expert.cpp ${_cpu_dir}/iq_avx512_one.cpp
+              ${_cpu_avx2} ${_cpu_avx512} ${_cpu_avx1})
+  set_property(SOURCE ${_cpu_avx1} APPEND PROPERTY COMPILE_OPTIONS -mavx -msse4.1 -mssse3 -mf16c -ffp-contract=off)
+  set_property(SOURCE ${_cpu_dir}/iq1v_rows.cpp APPEND PROPERTY COMPILE_OPTIONS -ffp-contract=off)
   set_property(SOURCE ${_cpu_avx2} APPEND PROPERTY COMPILE_OPTIONS -mavx2 -mfma -mf16c)
   set_property(SOURCE ${_cpu_avx512} APPEND PROPERTY COMPILE_OPTIONS -mavx512f -mavx512bw -mavx512vl -mavx512dq -mf16c -mfma)
   set_property(SOURCE ${_cpu_dir}/iq_avx512_one.cpp

@@ -39,9 +39,28 @@
 #include <cmath>
 
 #endif
+#if defined(_MSC_VER) && !defined(__clang__) && (defined(_M_IX86) || defined(_M_X64))
+#include <intrin.h>
+#endif
 
 namespace maya::core {
 namespace glmfast {
+// Host popcount without requiring C++20 <bit> in .cu translation units (nvcc defaults to -std=c++17).
+inline int popcount32(unsigned int x) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_popcount(x);
+#elif defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
+    return (int) __popcnt(x);
+#else
+    int n = 0;
+    while (x != 0u) {
+        x &= x - 1u;
+        ++n;
+    }
+    return n;
+#endif
+}
+
 inline bool cuda_ok(dpct::err0 e, const char *what, std::string &err) {
     if (e == 0) return true;
     /* DPCT1009: SYCL reports errors using exceptions and does not use error codes. Please replace the "get_error_string_dummy(...)" with a real error-handling function. */

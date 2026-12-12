@@ -799,6 +799,19 @@ for rel in all_sources():
     edit(rel, sub(r"if \(cudaDeviceGetAttribute\(\s*&(\w+),\s*cudaDevAttrHostRegisterReadOnlySupported,\s*[\w.]+\) != 0\)"
                   r"\s*(/\* DPCT1010:[^*]*\*/\s*)?\(void\)0;", r"\1 = 0;"))
 
+# 4q. A kernel that is a template's specialization, passed to a function template of maya's (ds4's pdl_launch, to which
+#     `main` of 2026-12-11 passes 36): the tool wraps the wrapper it made of the kernel in dpct::wrapper_register with
+#     the type of the callee's N-th argument for its template argument, and takes that type by decltype of the callee -
+#     which names no type for a function template, so the twin does not build; for a kernel passed to a generic lambda
+#     (ds4_kernels, three) it is decltype of the call's own arguments, an int. The wrapper's specialization goes as it
+#     is, as the tool passes every other kernel to pdl_launch, which deduces its arguments from it; in a macro's
+#     continued lines the backslash at a line's end is whitespace between the tokens.
+TYPED_BY_DECLTYPE = re.compile(
+    r"dpct::wrapper_register<[\\\s]*typename dpct::nth_argument_type<[\\\s]*decltype\((?:[^()]|\([^()]*\))*\), \d+>::type>"
+    r"[\\\s]*\(([\\\s]*)(.*?)[\\\s]*\)[\\\s]*\.get\(\)", re.S)
+for rel in all_sources():
+    edit(rel, lambda s: TYPED_BY_DECLTYPE.sub(r"\2", s))
+
 # 5. cudaMemcpy / cudaMemset are synchronous. dpct emits `q.memcpy(...)` with no wait where the host buffer is
 #    pageable ("call wait() if needed"), so a caller that reuses such a buffer would race the copy. Every copy,
 #    set or fill on the default queue that is not already waited on gets its .wait() back. A copy on a caller's

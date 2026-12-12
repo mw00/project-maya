@@ -9,7 +9,8 @@
 // ds4_gguf_test [n_embd n_ff] | --kv (the caches alone) | --lane (the PCIe lane alone) | --ar <device> <device> [rows]
 // (a group of two's chunk all-reduce: DS4_AR2 against the old one, then their times) | --trims (the decode trims alone:
 // test_decode_trims) | --persist (the persistent grids alone) | --devices (every GPU in one process: each one's default
-// stream and its own, bit for bit)
+// stream and its own, bit for bit).  MAYA_DS4_BF16_TC=2 ds4_gguf_test runs the BF16 GEMVs on the tensor cores
+// (bf16_tc_kernel), where the one-activation checks below cover its admission (bf16_tc_ok) too
 #define DPCT_PROFILING_ENABLED
 #include <sycl/sycl.hpp>
 #include <dpct/dpct.hpp>
@@ -47,9 +48,9 @@ int g_fail = 0;
 std::mt19937 rng(1234);
 
 /*
-DPCT1009: SYCL reports errors using exceptions and does not use error codes.
-Please replace the "get_error_string_dummy(...)" with a real error-handling
-function.
+DPCT1009: SYCL reports errors using exceptions and does not use error
+codes. Please replace the "get_error_string_dummy(...)" with a real
+error-handling function.
 */
 #define CU(x)                                                                  \
     do {                                                                       \
@@ -280,6 +281,23 @@ void test_mv(dpct::queue_ptr s) try {
                     const bool same = std::memcmp(y1.data(), y.data(), (size_t) n * 4) == 0;
                     if (!same) ++g_fail;
                     std::printf("%-44s %s\n", "  ... one activation alone, bit for bit", same ? "ok" : "FAIL");
+                    // ... and with an unused column stride of 1 or 3 mod 4: a lone column never reads it, so it must not
+                    // keep the job off its batch's kernel (MAYA_DS4_BF16_TC=2: off the tensor cores)
+                    if (fmt == gg::kFmtBF16)
+                        for (const size_t odd : {(size_t) 1, (size_t) 3}) {
+                            j.xf_cs = (size_t) k + odd;
+                            CU(DPCT_CHECK_ERROR(
+                                (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue())
+                                    .memset(dy1, 0, (size_t)n * 4)
+                                    .wait()));
+                            gg::mv(&j, 1, s);
+                            CU(DPCT_CHECK_ERROR(s->wait()));
+                            const std::vector<float> y2 = host(dy1, n);
+                            const bool same2 = std::memcmp(y2.data(), y.data(), (size_t) n * 4) == 0;
+                            if (!same2) ++g_fail;
+                            std::printf("  ... alone, unused stride %zu mod 4, bit for bit %s\n", odd, same2 ? "ok" : "FAIL");
+                        }
+                    j.xf_cs = xcs;
                     sycl::free(dy1, dpct::get_in_order_queue());
                 }
                 DPCT_CHECK_ERROR(sycl::free(dx, dpct::get_in_order_queue())),
@@ -1035,7 +1053,7 @@ void test_par_exp(dpct::queue_ptr s) try {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class par_exp_kernel_36e0e8>>(
+        s->parallel_for<dpct_kernel_name<class par_exp_kernel_ad9b07>>(
             sycl::nd_range<3>(sycl::range(1, 1, (n + 255) / 256) *
                                   sycl::range(1, 1, 256),
                               sycl::range(1, 1, 256)),
@@ -1857,8 +1875,8 @@ void test_devices() try {
             sycl::free(E.dev, dpct::get_in_order_queue());
         }
     /*
-    DPCT1093: The "0" device may be not the one intended for use. Adjust the
-    selected device if needed.
+    DPCT1093: The "0" device may be not the one intended for use. Adjust
+    the selected device if needed.
     */
     CU(DPCT_CHECK_ERROR(dpct::select_device(0)));
     if (n < 2) std::printf("devices: one GPU - nothing between GPUs to compare\n");
@@ -2334,10 +2352,10 @@ void bench(dpct::queue_ptr s) try {
         E = make_experts(D, F, 6);
         for (int i = 0; i < 6; ++i) pp[i] = (unsigned long long) (E.dev + (size_t) i * E.blob);
         /*
-        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming
-        in the original code the source host memory is pageable memory. If the
-        memory is not pageable, call wait() on event return by memcpy API to
-        ensure synchronization behavior.
+        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
+        assuming in the original code the source host memory is pageable memory.
+        If the memory is not pageable, call wait() on event return by memcpy API
+        to ensure synchronization behavior.
         */
         CU(DPCT_CHECK_ERROR(
             (dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(dpp, pp.data(), pp.size() * 8)));
@@ -2565,10 +2583,10 @@ void test_kv_pack(dpct::queue_ptr s) try {
         const std::vector<uint8_t> before = host(ring, (size_t) WIN * rb);
         xw = kv_rows(dk::kWin, HD);
         /*
-        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy, assuming
-        in the original code the source host memory is pageable memory. If the
-        memory is not pageable, call wait() on event return by memcpy API to
-        ensure synchronization behavior.
+        DPCT1114: cudaMemcpy is migrated to asynchronization memcpy,
+        assuming in the original code the source host memory is pageable memory.
+        If the memory is not pageable, call wait() on event return by memcpy API
+        to ensure synchronization behavior.
         */
         CU(DPCT_CHECK_ERROR((dpct::get_current_device().queues_wait_and_throw(), dpct::get_in_order_queue()).memcpy(
             d_xw, xw.data(), (size_t)dk::kWin * HD * 4)));
@@ -2687,9 +2705,9 @@ void test_kv_pack(dpct::queue_ptr s) try {
             const int ways[4] = {99, 0, -1, -2};
             for (int w = 0; w < 4; ++w) {
                 /*
-                DPCT1024: The original code returned the error code that was
-                further consumed by the program logic. This original code was
-                replaced with 0. You may need to rewrite the program logic
+                DPCT1024: The original code returned the error code that
+                was further consumed by the program logic. This original code
+                was replaced with 0. You may need to rewrite the program logic
                 consuming the error code.
                 */
                 CU(DPCT_CHECK_ERROR(dpct::sync_barrier(e0, s)));
@@ -2701,9 +2719,9 @@ void test_kv_pack(dpct::queue_ptr s) try {
                                         ways[w] == -2 ? 0 : ways[w], ways[w] == -2 ? nullptr : &scr);
                 }
                 /*
-                DPCT1024: The original code returned the error code that was
-                further consumed by the program logic. This original code was
-                replaced with 0. You may need to rewrite the program logic
+                DPCT1024: The original code returned the error code that
+                was further consumed by the program logic. This original code
+                was replaced with 0. You may need to rewrite the program logic
                 consuming the error code.
                 */
                 CU(DPCT_CHECK_ERROR(dpct::sync_barrier(e1, s)));
@@ -2741,9 +2759,9 @@ void test_kv_pack(dpct::queue_ptr s) try {
                 }
                 const double rel = std::sqrt(e2 / std::max(r2, 1e-30)), rms = std::sqrt(r2 / (double) n);
                 /*
-                DPCT1024: The original code returned the error code that was
-                further consumed by the program logic. This original code was
-                replaced with 0. You may need to rewrite the program logic
+                DPCT1024: The original code returned the error code that
+                was further consumed by the program logic. This original code
+                was replaced with 0. You may need to rewrite the program logic
                 consuming the error code.
                 */
                 CU(DPCT_CHECK_ERROR(dpct::sync_barrier(e0, s)));
@@ -2751,9 +2769,9 @@ void test_kv_pack(dpct::queue_ptr s) try {
                     dk::sparse_attn(d_q, ext, c4, d_sel, SEL, ar, d_sink, NH, HD, T, scale, o2, s, dk::kKvFp4,
                                     dk::kAttnWmma, &scr);
                 /*
-                DPCT1024: The original code returned the error code that was
-                further consumed by the program logic. This original code was
-                replaced with 0. You may need to rewrite the program logic
+                DPCT1024: The original code returned the error code that
+                was further consumed by the program logic. This original code
+                was replaced with 0. You may need to rewrite the program logic
                 consuming the error code.
                 */
                 CU(DPCT_CHECK_ERROR(dpct::sync_barrier(e1, s)));
@@ -2946,9 +2964,9 @@ void test_kv_pack(dpct::queue_ptr s) try {
             float ms[2];
             for (int f = 0; f < 2; ++f) {
                 /*
-                DPCT1024: The original code returned the error code that was
-                further consumed by the program logic. This original code was
-                replaced with 0. You may need to rewrite the program logic
+                DPCT1024: The original code returned the error code that
+                was further consumed by the program logic. This original code
+                was replaced with 0. You may need to rewrite the program logic
                 consuming the error code.
                 */
                 CU(DPCT_CHECK_ERROR(dpct::sync_barrier(e0, s)));
@@ -2956,9 +2974,9 @@ void test_kv_pack(dpct::queue_ptr s) try {
                     dk::index_score(d_q, d_w, f ? (const void*) i4 : (const void*) i16, NH, IX, T, NC, nullptr, 0, 1, lim,
                                     o1, ss, s, f ? dk::kKvFp4p : dk::kKvBf16);
                 /*
-                DPCT1024: The original code returned the error code that was
-                further consumed by the program logic. This original code was
-                replaced with 0. You may need to rewrite the program logic
+                DPCT1024: The original code returned the error code that
+                was further consumed by the program logic. This original code
+                was replaced with 0. You may need to rewrite the program logic
                 consuming the error code.
                 */
                 CU(DPCT_CHECK_ERROR(dpct::sync_barrier(e1, s)));
@@ -2994,13 +3012,14 @@ void test_kv_pack(dpct::queue_ptr s) try {
     */
     const dpct::err0 e = 0;
     /*
-    DPCT1000: Error handling if-stmt was detected but could not be rewritten.
+    DPCT1000: Error handling if-stmt was detected but could not be
+    rewritten.
     */
     if (e != 0) {
         /*
-        DPCT1009: SYCL reports errors using exceptions and does not use error
-        codes. Please replace the "get_error_string_dummy(...)" with a real
-        error-handling function.
+        DPCT1009: SYCL reports errors using exceptions and does not use
+        error codes. Please replace the "get_error_string_dummy(...)" with a
+        real error-handling function.
         */
         std::printf("kv pack: %s\n", dpct::get_error_string_dummy(e));
         /*
@@ -3283,7 +3302,7 @@ void test_engram_q6k(dpct::queue_ptr s) try {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class q6k_rows_kernel_536645>>(
+        s->parallel_for<dpct_kernel_name<class q6k_rows_kernel_7912f3>>(
             sycl::nd_range<3>(sycl::range(1, 1, n) * sycl::range(1, 1, 256),
                               sycl::range(1, 1, 256)),
             exp_props, [=](sycl::nd_item<3> item_ct1) {
@@ -3334,7 +3353,7 @@ void test_engram_iq4nl(dpct::queue_ptr s) try {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class iq4nl_rows_kernel_c0a306>>(
+        s->parallel_for<dpct_kernel_name<class iq4nl_rows_kernel_67a200>>(
             sycl::nd_range<3>(sycl::range(1, 1, n) * sycl::range(1, 1, 256),
                               sycl::range(1, 1, 256)),
             exp_props, [=](sycl::nd_item<3> item_ct1) {
@@ -3380,7 +3399,7 @@ void test_engram_q5k(dpct::queue_ptr s) try {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class q5k_rows_kernel_c2ddd1>>(
+        s->parallel_for<dpct_kernel_name<class q5k_rows_kernel_4adb43>>(
             sycl::nd_range<3>(sycl::range(1, 1, n) * sycl::range(1, 1, 256),
                               sycl::range(1, 1, 256)),
             exp_props, [=](sycl::nd_item<3> item_ct1) {
@@ -3738,9 +3757,9 @@ void test_ar2(int da, int db, int rows) try {
         void* v = nullptr;
         if (p2p == 0) {
             /*
-            DPCT1048: The original value cudaHostAllocMapped is not meaningful
-            in the migrated code and was removed or replaced with 0. You may
-            need to check the migrated code.
+            DPCT1048: The original value cudaHostAllocMapped is not
+            meaningful in the migrated code and was removed or replaced with 0.
+            You may need to check the migrated code.
             */
             /*
             DPCT1048: The original value cudaHostAllocPortable is not
@@ -3762,9 +3781,9 @@ void test_ar2(int da, int db, int rows) try {
             dpct::get_current_device().ext_oneapi_enable_peer_access(
                 dpct::get_device(home)));
         /*
-        DPCT1010: SYCL uses exceptions to report errors and does not use the
-        error codes. The cudaGetLastError function call was replaced with 0. You
-        need to rewrite this code.
+        DPCT1010: SYCL uses exceptions to report errors and does not use
+        the error codes. The cudaGetLastError function call was replaced with 0.
+        You need to rewrite this code.
         */
         if (pe == 704)(void) 0;
         else CU(pe);
@@ -3829,10 +3848,11 @@ void test_ar2(int da, int db, int rows) try {
                 */
                 CU(DPCT_CHECK_ERROR(dpct::select_device(devs[m])));
                 /*
-                DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy
-                API. While the origin API might be synchronous, it depends on
-                the type of operand memory, so you may need to call wait() on
-                event return by memcpy API to ensure synchronization behavior.
+                DPCT1124: cudaMemcpyAsync is migrated to asynchronous
+                memcpy API. While the origin API might be synchronous, it
+                depends on the type of operand memory, so you may need to call
+                wait() on event return by memcpy API to ensure synchronization
+                behavior.
                 */
                 CU(DPCT_CHECK_ERROR(st[m]->memcpy(x[m], p[m].data(), n * 4)));
                 CU(DPCT_CHECK_ERROR(st[m]->wait()));
@@ -4238,7 +4258,7 @@ int main(int argc, char **argv) try {
                             sycl::ext::oneapi::experimental::use_root_sync};
 
                     s->parallel_for<
-                        dpct_kernel_name<class iq4nl_rows_kernel_e49434>>(
+                        dpct_kernel_name<class iq4nl_rows_kernel_aa90a1>>(
                         sycl::nd_range<3>(sycl::range(1, 1, n) *
                                               sycl::range(1, 1, 256),
                                           sycl::range(1, 1, 256)),

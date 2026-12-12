@@ -19,6 +19,14 @@ def spread(text):
     return re.compile("".join(out))
 
 
+def volta_call(label):
+    # One of maya's Volta calls as the tool leaves it: from the call to its label, with no semicolon in between (a
+    # call's arguments hold none), so that no search runs on from an earlier call into this one's label. Not spread():
+    # the first twenty tokens are the BF16 route's calls' too, and a form of spread() that fails there - which it did
+    # on the BF16 call beside each of these - does not come back from it in a twin's time.
+    return re.compile(r'blas_ck\(cublasGemmStridedBatchedEx\([^;]*?"' + re.escape(label) + r'"\);', re.S)
+
+
 def either(port, *forms):
     # What the tool writes of one call: forms, the first of them the migrated call, a later one the call left as it
     # was under a DPCT1020 note, where the tool takes the code around it for device code. The port's call is one for
@@ -334,6 +342,20 @@ def apply(edit, sub, replaced, calls):
         spread("blas_ck(cublasSgemmStridedBatched(S->blas, oneapi::mkl::transpose::trans, oneapi::mkl::transpose::nontrans, "
                "g.v_head, tn, g.kv_lora, &one, S->w32, g.kv_lora, (long long)g.v_head * g.kv_lora, B.ctx, "
                "g.n_head * g.kv_lora, g.kv_lora, &zero, B.attn, g.n_head * g.v_head, g.v_head, g.n_head), \"mla out\");")))
+    # Maya's path for Volta and the same two products (MAYA_GLM_MLA_V100; main of 2026-12-10): FP16 matrices made of
+    # the BF16 weights and of the packed heads, cublasGemmStridedBatchedEx again with other arguments, which the tool
+    # leaves as they were too. No card of the port takes the path (glm_v100's stub answers no, sycl/CMakeLists.txt):
+    # each call is BLAS's not-supported status, which blas_ck reports if the path is ever taken. Both run before the
+    # BF16 route's rules below: their forms would meet the raw Volta calls beside the BF16 ones.
+    edit(either(
+        "                    blas_ck(15 /* CUBLAS_STATUS_NOT_SUPPORTED */, \"q_abs v100 f16\");   // the port's: maya's "
+        "path for Volta, which no card here takes",
+        volta_call("q_abs v100 f16")))
+    edit(either(
+        "                    blas_ck(15 /* CUBLAS_STATUS_NOT_SUPPORTED */, \"mla out v100 f16\");   // the port's: "
+        "as above",
+        volta_call("mla out v100 f16")))
+
     # Maya's opt-in route MAYA_GLM_PREFILL_BF16_TC (its 0c3538a1): the same two products from BF16 matrices to an F32
     # product, cublasGemmStridedBatchedEx. The tool leaves both as they were, and the product interleaves the heads the
     # same way: the port's batch again, in mixed precision (maya::gpuport::gemm_batch_interleaved_bf16).

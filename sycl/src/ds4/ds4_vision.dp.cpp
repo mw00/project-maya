@@ -22,6 +22,7 @@
 #include <cfloat>
 #include <cmath>
 #include <cstring>
+#include <new>
 #include <dpct/lib_common_utils.hpp>
 
 namespace maya::ds4 {
@@ -311,7 +312,15 @@ void VisionTower::release() {
     if (blas_) delete ((dpct::blas::descriptor_ptr)blas_);
     if (st_) maya::gpuport::destroy_queue(st_);
     if (cs_) maya::gpuport::destroy_queue(cs_);
+#if defined(MAYA_USE_HIP) && defined(__linux__)
+    for (void*& stage : host_stage_) {
+        if (stage) cudaFreeHost(stage);
+        stage = nullptr;
+    }
+    delete[] host_;
+#else
     if (host_) sycl::free((void *) host_, dpct::get_in_order_queue());
+#endif
     if (pre_host_) sycl::free((void *) pre_host_, dpct::get_in_order_queue());
     /* DPCT1093: The "cur" device may be not the one intended for use. Adjust the selected device if needed. */
     dpct::select_device(cur);
@@ -378,11 +387,19 @@ bool VisionTower::load(const VisionGeo& g, int device, const Reader& read, std::
             return false;
         }
     }
-    // the streamed weights, pinned
+    // the streamed weights
     block_n_ = (size_t) 3 * D * D + (size_t) D * D + (size_t) 2 * I * D + (size_t) D * I;
     al1_off_ = block_n_ * g.layers;
     al2_off_ = al1_off_ + (size_t) g.out * D * M * M;
     const size_t host_n = al2_off_ + (size_t) g.out * g.out;
+#if defined(MAYA_USE_HIP) && defined(__linux__)
+    // Keep the weight store out of KFD's registered host mappings. Only the two pieces in flight need to be pinned.
+    host_ = new (std::nothrow) uint16_t[host_n];
+    if (host_ == nullptr) {
+        err = "vision: allocating " + std::to_string((host_n * 2) >> 20) + " MiB for host weights failed";
+        return false;
+    }
+#else
     /* DPCT1048: The original value cudaHostAllocDefault is not meaningful in the migrated code and was removed or replaced with 0. You may need to check the migrated code. */
     if (DPCT_CHECK_ERROR(host_ = (uint16_t *)sycl::malloc_host(
                              host_n * 2, dpct::get_in_order_queue())) != 0) {
@@ -390,6 +407,7 @@ bool VisionTower::load(const VisionGeo& g, int device, const Reader& read, std::
         err = "vision: pinning " + std::to_string((host_n * 2) >> 20) + " MiB of host memory failed";
         return false;
     }
+#endif
     std::vector<int64_t> s;
     for (int l = 0; l < g.layers; ++l) {
         const std::string B = "vision.blocks." + std::to_string(l) + ".";
@@ -563,6 +581,20 @@ bool VisionTower::run(const uint8_t *rgb, int width, int height, uint8_t *room,
     dpct::select_device(dev_);
     dpct::blas::descriptor_ptr h = (dpct::blas::descriptor_ptr)blas_;
     dpct::queue_ptr s = maya::gpuport::q_of(st_), cs = maya::gpuport::q_of(cs_);
+#if defined(MAYA_USE_HIP) && defined(__linux__)
+    if (host_stage_[0] == nullptr) {
+        void *first = nullptr, *second = nullptr;
+        VK(cudaHostAlloc(&first, slot_n_ * sizeof(uint16_t), cudaHostAllocDefault));
+        const auto status = cudaHostAlloc(&second, slot_n_ * sizeof(uint16_t), cudaHostAllocDefault);
+        if (status != cudaSuccess) {
+            cudaFreeHost(first);
+            err = std::string("vision: allocating the second host staging buffer: ") + cudaGetErrorString(status);
+            return false;
+        }
+        host_stage_[0] = first;
+        host_stage_[1] = second;
+    }
+#endif
     // the room laid out (load's lay_), the small weights copied in ahead of every kernel on s, cuBLAS's workspace
     auto at = [room](size_t o) { return room + o; };
     pe_w_ = (uint16_t*) at(lay_.pe_w), pe_b_ = (uint16_t*) at(lay_.pe_b), norm_ = (uint16_t*) at(lay_.norm);
@@ -597,8 +629,17 @@ bool VisionTower::run(const uint8_t *rgb, int width, int height, uint8_t *room,
         const int k = (int) (i % 2);
         VK(DPCT_CHECK_ERROR(
             maya::gpuport::stream_wait_event(cs, (dpct::event_ptr)used_[k])));
+        const void* src = pcs[i].host;
+        const size_t bytes = pcs[i].n * sizeof(uint16_t);
+#if defined(MAYA_USE_HIP) && defined(__linux__)
+        // The host can refill once the prior copy finishes. The device slot still waits for its computation above.
+        // encode() drains both streams on return, so the first use of either slot needs no host wait.
+        if (i >= 2) VK(cudaEventSynchronize((cudaEvent_t) copied_[k]));
+        std::memcpy(host_stage_[k], src, bytes);
+        src = host_stage_[k];
+#endif
         /* DPCT1124: cudaMemcpyAsync is migrated to asynchronous memcpy API. While the origin API might be synchronous, it depends on the type of operand memory, so you may need to call wait() on event return by memcpy API to ensure synchronization behavior. */
-        VK(DPCT_CHECK_ERROR(cs->memcpy(slot_[k], pcs[i].host, pcs[i].n * 2)));
+        VK(DPCT_CHECK_ERROR(cs->memcpy(slot_[k], src, bytes)));
         /* DPCT1024: The original code returned the error code that was further consumed by the program logic. This original code was replaced with 0. You may need to rewrite the program logic consuming the error code. */
         VK(DPCT_CHECK_ERROR(
             dpct::sync_barrier((dpct::event_ptr)copied_[k], cs)));
@@ -632,7 +673,7 @@ bool VisionTower::run(const uint8_t *rgb, int width, int height, uint8_t *room,
             const uint8_t *rgb__ct0 = rgb_;
             auto patch__ct4 = patch_;
 
-            cgh.parallel_for<dpct_kernel_name<class patchify_kernel_676695>>(
+            cgh.parallel_for<dpct_kernel_name<class patchify_kernel_97b230>>(
                 sycl::nd_range<3>(sycl::range(1, 1, N) *
                                       sycl::range(1, 1, 3 * P * P),
                                   sycl::range(1, 1, 3 * P * P)),
@@ -652,7 +693,7 @@ bool VisionTower::run(const uint8_t *rgb, int width, int height, uint8_t *room,
             auto x__ct0 = x_;
             const uint16_t *pe_b__ct3 = pe_b_;
 
-            cgh.parallel_for<dpct_kernel_name<class add_rows_kernel_de825b>>(
+            cgh.parallel_for<dpct_kernel_name<class add_rows_kernel_776d9d>>(
                 sycl::nd_range<3>(sycl::range(1, 1, N) * sycl::range(1, 1, kT),
                                   sycl::range(1, 1, kT)),
                 exp_props, [=](sycl::nd_item<3> item_ct1) {
@@ -676,7 +717,7 @@ bool VisionTower::run(const uint8_t *rgb, int width, int height, uint8_t *room,
                 const uint16_t *n1__l_ct1 = n1_[l];
                 auto xn__ct4 = xn_;
 
-                cgh.parallel_for<dpct_kernel_name<class rmsnorm_kernel_c4e71c>>(
+                cgh.parallel_for<dpct_kernel_name<class rmsnorm_kernel_3010b2>>(
                     sycl::nd_range<3>(sycl::range(1, 1, N) *
                                           sycl::range(1, 1, kT),
                                       sycl::range(1, 1, kT)),
@@ -704,7 +745,7 @@ bool VisionTower::run(const uint8_t *rgb, int width, int height, uint8_t *room,
                     auto qkv__ct7 = qkv_;
 
                     cgh.parallel_for<
-                        dpct_kernel_name<class qkv_rope_kernel_e2f47d>>(
+                        dpct_kernel_name<class qkv_rope_kernel_b77dc8>>(
                         sycl::nd_range<3>(sycl::range(1, 1, nr) *
                                               sycl::range(1, 1, kT),
                                           sycl::range(1, 1, kT)),
@@ -740,7 +781,7 @@ bool VisionTower::run(const uint8_t *rgb, int width, int height, uint8_t *room,
                         auto p__ct2 = p_;
 
                         cgh.parallel_for<
-                            dpct_kernel_name<class softmax_kernel_55fa9a>>(
+                            dpct_kernel_name<class softmax_kernel_ca85e2>>(
                             sycl::nd_range<3>(sycl::range(1, 1, nq) *
                                                   sycl::range(1, 1, kSmT),
                                               sycl::range(1, 1, kSmT)),
@@ -772,7 +813,7 @@ bool VisionTower::run(const uint8_t *rgb, int width, int height, uint8_t *room,
                     const uint16_t *bo__l_ct3 = bo_[l];
 
                     cgh.parallel_for<
-                        dpct_kernel_name<class add_rows_kernel_fb067a>>(
+                        dpct_kernel_name<class add_rows_kernel_12945d>>(
                         sycl::nd_range<3>(sycl::range(1, 1, nq) *
                                               sycl::range(1, 1, kT),
                                           sycl::range(1, 1, kT)),
@@ -792,7 +833,7 @@ bool VisionTower::run(const uint8_t *rgb, int width, int height, uint8_t *room,
                 const uint16_t *n2__l_ct1 = n2_[l];
                 auto xn__ct4 = xn_;
 
-                cgh.parallel_for<dpct_kernel_name<class rmsnorm_kernel_3703c6>>(
+                cgh.parallel_for<dpct_kernel_name<class rmsnorm_kernel_121ffa>>(
                     sycl::nd_range<3>(sycl::range(1, 1, N) *
                                           sycl::range(1, 1, kT),
                                       sycl::range(1, 1, kT)),
@@ -818,7 +859,7 @@ bool VisionTower::run(const uint8_t *rgb, int width, int height, uint8_t *room,
                     auto mid__ct2 = mid_;
 
                     cgh.parallel_for<
-                        dpct_kernel_name<class silu_mul_kernel_d96801>>(
+                        dpct_kernel_name<class silu_mul_kernel_8a8d5b>>(
                         sycl::nd_range<3>(sycl::range(1, nr, cdiv(I, kT)) *
                                               sycl::range(1, 1, kT),
                                           sycl::range(1, 1, kT)),
@@ -838,7 +879,7 @@ bool VisionTower::run(const uint8_t *rgb, int width, int height, uint8_t *room,
                     const float *y__ct1 = y_;
 
                     cgh.parallel_for<
-                        dpct_kernel_name<class add_rows_kernel_4dd754>>(
+                        dpct_kernel_name<class add_rows_kernel_b94b1a>>(
                         sycl::nd_range<3>(sycl::range(1, 1, nr) *
                                               sycl::range(1, 1, kT),
                                           sycl::range(1, 1, kT)),
@@ -860,7 +901,7 @@ bool VisionTower::run(const uint8_t *rgb, int width, int height, uint8_t *room,
             const uint16_t *norm__ct1 = norm_;
             auto xn__ct4 = xn_;
 
-            cgh.parallel_for<dpct_kernel_name<class rmsnorm_kernel_776d9d>>(
+            cgh.parallel_for<dpct_kernel_name<class rmsnorm_kernel_e0a9d3>>(
                 sycl::nd_range<3>(sycl::range(1, 1, N) * sycl::range(1, 1, kT),
                                   sycl::range(1, 1, kT)),
                 exp_props,
@@ -880,7 +921,7 @@ bool VisionTower::run(const uint8_t *rgb, int width, int height, uint8_t *room,
             const uint16_t *xn__ct0 = xn_;
             auto un__ct6 = un_;
 
-            cgh.parallel_for<dpct_kernel_name<class unfold_kernel_29388e>>(
+            cgh.parallel_for<dpct_kernel_name<class unfold_kernel_68c2b1>>(
                 sycl::nd_range<3>(sycl::range(1, 1, L) * sycl::range(1, 1, kT),
                                   sycl::range(1, 1, kT)),
                 exp_props, [=](sycl::nd_item<3> item_ct1) {
@@ -906,7 +947,7 @@ bool VisionTower::run(const uint8_t *rgb, int width, int height, uint8_t *room,
             const uint16_t *al1_b__ct1 = al1_b_;
             auto a16__ct4 = a16_;
 
-            cgh.parallel_for<dpct_kernel_name<class bias_act_kernel_160317>>(
+            cgh.parallel_for<dpct_kernel_name<class bias_act_kernel_116307>>(
                 sycl::nd_range<3>(sycl::range(1, L, cdiv(g.out, kT)) *
                                       sycl::range(1, 1, kT),
                                   sycl::range(1, 1, kT)),
@@ -933,7 +974,7 @@ bool VisionTower::run(const uint8_t *rgb, int width, int height, uint8_t *room,
             const uint16_t *al2_b__ct1 = al2_b_;
             auto outb__ct4 = outb_;
 
-            cgh.parallel_for<dpct_kernel_name<class bias_act_kernel_3bfd53>>(
+            cgh.parallel_for<dpct_kernel_name<class bias_act_kernel_84f840>>(
                 sycl::nd_range<3>(sycl::range(1, L, cdiv(g.out, kT)) *
                                       sycl::range(1, 1, kT),
                                   sycl::range(1, 1, kT)),

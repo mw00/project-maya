@@ -1861,6 +1861,80 @@ class EngineHostCode(unittest.TestCase):
         self.assertIn("glm_fast.dp.cpp: hc_rows' batched launch is not where this rule looks (the rule is stale)",
                       str(stopped.exception))
 
+    # maya's hc_rows since its fix of freeze 1447 (2026-12-11): the batched launch by the kernel's pointer, through
+    # cudaLaunchCooperativeKernel, as the tool writes it
+    HC_ROWS_COOP = ("void hc_rows(const HcArgs *a, int n, dpct::queue_ptr s) {\n"
+                    "    if (n <= 0) return;\n"
+                    "    int cap = 0;\n"
+                    "    const int mode = hc_mode(a[0], &cap);\n"
+                    "    const bool one = n > 1 && n <= kMaxMvNt && mode == 3 && a[0].n_embd == 4096 && "
+                    "cap >= n * (a[0].n_embd / HC2_EB);\n"
+                    "    static std::atomic<bool> said[2] = {false, false};   // (each way said once: which one a run takes)\n"
+                    "    if (n > 1 && !said[one ? 1 : 0].exchange(true))\n"
+                    "        std::fprintf(stderr, \"glm rows: hc of %d rows %s (hc mode %d, %d blocks resident at most, %d needed) - "
+                    "said once\\n\",\n"
+                    "                     n, one ? \"in one launch\" : \"one launch a row\", mode, cap, n * (a[0].n_embd / HC2_EB));\n"
+                    "    if (one) {\n"
+                    "        HcBatch b;\n"
+                    "        for (int i = 0; i < n; ++i) b.a[i] = a[i];\n"
+                    "        void* args[] = { &b };\n"
+                    "        if (coop_barrier_launch(\n"
+                    "                (void const *)dpct::wrapper_register(hc3_rows_kernel_wrapper)\n"
+                    "                    .get(),\n"
+                    "                dpct::dim3(a[0].n_embd / HC2_EB, n), args, s, \"hc3_rows\", true))\n"
+                    "            return;   // freeze-1447: refused => fall through to one barrier-free launch a row\n"
+                    "    }\n"
+                    "    for (int i = 0; i < n; ++i) hc(a[i], s);\n}\n")
+    HC_MODE_COOP = ("static int hc_mode(const HcArgs &a) {\n"
+                    "    int mode = 0;\n"
+                    "    if (mode == 0) {\n"
+                    "        int sms = 0, coop = 0, per = 0, per3 = 0;\n"
+                    "        sms = dpct::get_device(dev).get_max_compute_units();\n"
+                    "        cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, dev);\n"
+                    "        mode = (coop != 0 && getenv(\"MAYA_GLM_HC1\") == nullptr && per * sms >= a.n_embd / HC2_EB) ? 2 : 1;\n"
+                    "        g_hc_modes[dev].store(mode, std::memory_order_relaxed);\n"
+                    "    }\n"
+                    "    return mode;\n}\n")
+
+    def test_the_batched_launch_maya_gives_a_cooperative_one_leaves_the_twin_too(self):
+        rule = self.hc_rows_rule()
+        fixed = rule(self.HC_ROWS_COOP)
+        self.assertEqual(rule(fixed), fixed)
+        self.assertEqual(fixed, self.HC_ROWS_COOP.replace(
+            "    const bool one = n > 1 && n <= kMaxMvNt && mode == 3 && a[0].n_embd == 4096 && "
+            "cap >= n * (a[0].n_embd / HC2_EB);\n", "    const bool one = false;\n").replace(
+            "    if (one) {\n        HcBatch b;\n        for (int i = 0; i < n; ++i) b.a[i] = a[i];\n"
+            "        void* args[] = { &b };\n"
+            "        if (coop_barrier_launch(\n"
+            "                (void const *)dpct::wrapper_register(hc3_rows_kernel_wrapper)\n"
+            "                    .get(),\n"
+            "                dpct::dim3(a[0].n_embd / HC2_EB, n), args, s, \"hc3_rows\", true))\n"
+            "            return;   // freeze-1447: refused => fall through to one barrier-free launch a row\n"
+            "    }\n", ""))
+
+    def test_the_tool_s_wrapper_of_the_rows_kernel_leaves_and_the_kernel_is_inline_again(self):
+        glm_fast = runpy.run_path(str(TOOLS / "fixups.d/src/kernels/cuda/glm_fast.dp.py"))
+        rule, batch = glm_fast["rows_kernel_inline"], "struct HcBatch {\n    HcArgs a[kMaxMvNt];\n};\n"
+        tail = "__dpct_inline__ void hc_post_kernel() {}\n"
+        fixed = rule(batch + glm_fast["ROWS_KERNEL_WRAPPED"] + tail)
+        self.assertEqual(rule(fixed), fixed)
+        self.assertEqual(fixed, batch + glm_fast["ROWS_KERNEL_INLINE"] + tail)
+        self.assertEqual(rule(batch + glm_fast["ROWS_KERNEL_INLINE"]), batch + glm_fast["ROWS_KERNEL_INLINE"])
+        with self.assertRaises(SystemExit) as stopped:
+            rule("void hc3_rows_kernel_wrapper(const HcBatch rb) {}\n")
+        self.assertIn("hc3_rows_kernel is in neither form this rule knows", str(stopped.exception))
+
+    def test_the_device_s_cooperative_launch_is_answered_yes_by_the_port(self):
+        rule = runpy.run_path(str(TOOLS / "fixups.d/src/kernels/cuda/glm_fast.dp.py"))["coop_attribute"]
+        fixed = rule(self.HC_MODE_COOP)
+        self.assertEqual(rule(fixed), fixed)
+        self.assertEqual(fixed.count("        coop = 1;"), 1)
+        self.assertNotIn("cudaDeviceGetAttribute", fixed)
+        self.assertIn('mode = (coop != 0 && getenv("MAYA_GLM_HC1") == nullptr', fixed)
+        with self.assertRaises(SystemExit) as stopped:
+            rule(self.HC_MODE_COOP.replace("cudaDevAttrCooperativeLaunch", "cudaDevAttrConcurrentKernels"))
+        self.assertIn("the rule is stale", str(stopped.exception))
+
     PIN_FREE = ("static void pin_free(void* p, size_t bytes) {\n    free(p);\n"
                 "    g_pin_held -= (int64_t) bytes;\n}\n")
     PIN_FREE_BY_THE_RUNTIME = PIN_FREE.replace("    free(p);\n",
@@ -2317,15 +2391,19 @@ class EngineHostCode(unittest.TestCase):
     BF16 = "dpct::library_data_t::real_bfloat16"
     BF16_PRODUCTS = (("g.kv_lora", "g.qk_nope", "Ly.k_b", "hp_q", "B.q_abs", "q_abs bf16"),
                      ("g.v_head", "g.kv_lora", "Ly.v_b", "hp_c", "B.attn", "mla out bf16"))
+    # Maya's path for Volta (MAYA_GLM_MLA_V100, its 7d036ecb): the same two products from FP16 matrices, cublasGemmStridedBatchedEx
+    # again with other arguments
+    V100_PRODUCTS = (("g.kv_lora", "g.qk_nope", "mla_w16", "hp_q", "B.q_abs", "q_abs v100 f16"),
+                     ("g.v_head", "g.kv_lora", "mla_w16", "hp_c", "B.attn", "mla out v100 f16"))
 
-    def raw_bf16(self, m, k, a, b, c, label):
+    def raw_bf16(self, m, k, a, b, c, label, dtype=BF16):
         return ("                    blas_ck(cublasGemmStridedBatchedEx(\n"
                 "                                S->blas, oneapi::mkl::transpose::trans,\n"
                 "                                oneapi::mkl::transpose::nontrans, " + m + ", tn,\n"
                 "                                " + k + ", &one, " + a + ",\n"
-                "                                " + self.BF16 + ", " + k + ",\n"
+                "                                " + dtype + ", " + k + ",\n"
                 "                                (long long)" + m + " * " + k + ", " + b + ",\n"
-                "                                " + self.BF16 + ", " + k + ",\n"
+                "                                " + dtype + ", " + k + ",\n"
                 "                                (long long)tn * " + k + ", &zero, " + c + ",\n"
                 "                                dpct::library_data_t::real_float,\n"
                 "                                g.n_head * " + m + ", " + m + ", g.n_head,\n"
@@ -2342,7 +2420,24 @@ class EngineHostCode(unittest.TestCase):
                 "                            \"" + label + "\");\n")
 
     def bf16_calls(self):
-        return "".join(self.raw_bf16(*p) for p in self.BF16_PRODUCTS)
+        return "".join(self.raw_bf16(*p) for p in self.BF16_PRODUCTS) + self.v100_calls()
+
+    def v100_calls(self):
+        return "".join(self.raw_bf16(*p, dtype="dpct::library_data_t::real_half") for p in self.V100_PRODUCTS)
+
+    def test_mayas_volta_products_are_a_status_the_port_reports(self):
+        # No card of the port takes maya's Volta path (glm_v100's stub answers no), and the call the tool leaves as it
+        # was would not build: it is BLAS's not-supported status there, and the BF16 route's two calls are told from them
+        twin = self.WARM_GEMM + "".join(self.tool_batch(*p) for p in self.PRODUCTS) + self.bf16_calls() + \
+            self.MIN_CHUNKS + self.BLAS_DEV + self.COPY_LANE + self.EXPERT_H16 + self.RING_DEPTH
+        first, again, fixed = self.with_fragment(twin, "src/core/glm_prefill.dp.cpp")
+        self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
+        self.assertNotIn("cublasGemmStridedBatchedEx(", fixed)
+        self.assertEqual(fixed.count("blas_ck(15 /* CUBLAS_STATUS_NOT_SUPPORTED */, \""), 2)
+        self.assertIn("blas_ck(15 /* CUBLAS_STATUS_NOT_SUPPORTED */, \"q_abs v100 f16\");", fixed)
+        self.assertIn("blas_ck(15 /* CUBLAS_STATUS_NOT_SUPPORTED */, \"mla out v100 f16\");", fixed)
+        for p in self.BF16_PRODUCTS:
+            self.assertIn(self.port_bf16(*p), fixed)
 
     def test_the_opt_in_bf16_products_are_the_ports_batch_too(self):
         twin = self.WARM_GEMM + "".join(self.tool_batch(*p) for p in self.PRODUCTS) + self.bf16_calls() + \
@@ -2732,6 +2827,99 @@ class EngineHostCode(unittest.TestCase):
         self.assertIn("capture_seg([&] {\n                     if (!emit_post(1, m.dyn_d)) return false;\n", fixed)
         self.assertIn("                     return emit_tail(m.dyn_d);\n", fixed)
 
+    # maya's ds4_pdl.cuh as the tool writes it: the two calls still with the device assembly, and the launch with its
+    # argument pack not expanded
+    PDL_RAW = ("namespace maya::ds4 {\n\n"
+               "__dpct_inline__ void pdl_wait() {\n"
+               "#if !defined(MAYA_USE_HIP) && defined(DPCT_COMPATIBILITY_TEMP) &&              \\\n"
+               "    DPCT_COMPATIBILITY_TEMP >= 900\n"
+               "    /*\n"
+               "    DPCT1053:376: Migration of device assembly code is not supported.\n"
+               "    */\n"
+               "    asm volatile(\"griddepcontrol.wait;\" ::: \"memory\");\n"
+               "#endif\n"
+               "}\n"
+               "__dpct_inline__ void pdl_trigger() {\n"
+               "#if !defined(MAYA_USE_HIP) && defined(DPCT_COMPATIBILITY_TEMP) &&              \\\n"
+               "    DPCT_COMPATIBILITY_TEMP >= 900\n"
+               "    /*\n"
+               "    DPCT1053:377: Migration of device assembly code is not supported.\n"
+               "    */\n"
+               "    asm volatile(\"griddepcontrol.launch_dependents;\" ::: \"memory\");\n"
+               "#endif\n"
+               "}\n\n"
+               "template <typename... P, typename... A>\n"
+               "inline void pdl_launch(void (*kernel)(P...), dpct::dim3 grid, dpct::dim3 block,\n"
+               "                       size_t smem, dpct::queue_ptr s, A &&...args) {\n"
+               "#if !defined(MAYA_USE_HIP)\n"
+               "    if (pdl_on()) {\n"
+               "        cudaLaunchConfig_t cfg = {};\n"
+               "        cfg.stream = s;\n"
+               "        (void) cudaLaunchKernelEx(&cfg, kernel, std::forward<A>(args)...);\n"
+               "        return;\n"
+               "    }\n"
+               "#endif\n")
+    PDL_PACK = "dpct::kernel_launcher::launch(kernel, grid, block, smem, s, std::forward<A>(args)...);\n"
+
+    def pdl_twin(self, copies: int | None) -> str:
+        """The header with the pack written out `copies` times, four to a line as the tool lays it out, or expanded."""
+        if copies is None:
+            return self.PDL_RAW + "    " + self.PDL_PACK + "}\n\n}  // namespace maya::ds4\n"
+        args = ["std::forward<A>(args)"] * copies
+        lines = ["    dpct::kernel_launcher::launch(\n",
+                 "        kernel, grid, block, smem, s, " + args[0] + ","]
+        rest = args[1:]
+        for i in range(0, len(rest), 4):
+            lines.append("        " + ", ".join(rest[i:i + 4]) + (");" if i + 4 >= len(rest) else ","))
+        return self.PDL_RAW + "\n".join(lines) + "\n}\n\n}  // namespace maya::ds4\n"
+
+    def test_the_pdl_launch_takes_the_pack_written_out_any_number_of_times(self):
+        twenty = self.with_fragment(self.pdl_twin(20), "src/ds4/ds4_pdl.dp.hpp")
+        eighteen = self.with_fragment(self.pdl_twin(18), "src/ds4/ds4_pdl.dp.hpp")
+        self.assertEqual([r.returncode for r in twenty[:2] + eighteen[:2]], [0, 0, 0, 0],
+                         twenty[0].stderr + eighteen[0].stderr)
+        self.assertEqual((twenty[1].stdout + eighteen[1].stdout).count("0 file(s) changed"), 2)
+        self.assertEqual(twenty[2], eighteen[2])
+        self.assertEqual(twenty[2].count("    " + self.PDL_PACK), 1)
+        for gone in ("asm volatile", "pdl_on()) {", "cudaLaunchKernelEx", "std::forward<A>(args),"):
+            self.assertNotIn(gone, twenty[2])
+
+    def test_the_pdl_launch_with_its_pack_expanded_is_left_as_it_is(self):
+        first, again, fixed = self.with_fragment(self.pdl_twin(None), "src/ds4/ds4_pdl.dp.hpp")
+        self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1),
+                         first.stderr + again.stderr)
+        self.assertEqual(fixed.count("    " + self.PDL_PACK), 1)
+
+    def test_a_pdl_launch_in_neither_form_stops_the_tool(self):
+        twin = self.pdl_twin(20).replace("std::forward<A>(args)", "std::forward<A>(rest)")
+        first = self.with_fragment(twin, "src/ds4/ds4_pdl.dp.hpp")[0]
+        self.assertEqual(first.returncode, 1)
+        self.assertIn("ds4_pdl.dp.hpp: the rule is stale", first.stderr)
+    K_AS_THE_TOOL_WROTE = ("constexpr auto K=\n"
+                           "        dpct::wrapper_register<decltype(K)>(\n"
+                           "            gate_up_kernel_wrapper<T, NE, 1, false, kGuRW, EPI, true>)\n"
+                           "            .get();")
+    PERSIST = ("template <auto K> unsigned persist_blocks(long long items) try {\n"
+               "    int per = 0;\n"
+               "    dpct::experimental::calculate_max_active_wg_per_xecore(&per, kThreads, 0);\n"
+               "}\n"
+               "catch (sycl::exception const &exc) {\n"
+               "    std::exit(1);\n"
+               "}\n"
+               "void launch(const Args &a, dpct::queue_ptr s) {\n"
+               "    " + K_AS_THE_TOOL_WROTE + "\n"
+               "    pdl_launch(K, persist_blocks<K>((long long) a.x * a.y), kThreads, 0, s, a);\n"
+               "}\n")
+
+    def test_the_persistent_grid_s_kernel_is_a_pointer_and_its_blocks_a_plain_function_s(self):
+        # The port's occupancy call takes no kernel, and decltype cannot name a variable in its own initializer
+        first, again, fixed = self.with_fragment(self.PERSIST, "src/ds4/ds4_iq.dp.cpp")
+        self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
+        self.assertEqual(fixed, self.HEAD + self.PERSIST.replace("template <auto K> ", "")
+                         .replace(self.K_AS_THE_TOOL_WROTE,
+                                  "const auto K = dpct::wrapper_register(gate_up_kernel_wrapper<T, NE, 1, false, kGuRW, EPI, true>).get();")
+                         .replace("persist_blocks<K>(", "persist_blocks("))
+
 
 class PlainFetchLaunch(unittest.TestCase):
     """Pass 22: the fetch kernel's launch is plain, as the source's; a launch of the same make beside it keeps the
@@ -2856,6 +3044,68 @@ class StreamQueryCodes(unittest.TestCase):
         fixed = self.fixed(self.FLUSH)
         self.assertIn(self.FLUSH, fixed)
         self.assertNotIn("? 0 : 1", fixed)
+
+
+class TypedByDecltype(unittest.TestCase):
+    TYPED = ("void f(dpct::queue_ptr s) {\n"
+             "    pdl_launch(dpct::wrapper_register<typename dpct::nth_argument_type<\n"
+             "                           decltype(pdl_launch), 0>::type>(\n"
+             "                           mx_mv_kernel_wrapper<NC, true, false>)\n"
+             "                           .get(),\n"
+             "                       grid, kThreads, 0, s, J);\n"
+             "    pdl_launch(\n"
+             "        dpct::wrapper_register<typename dpct::nth_argument_type<\n"
+             "            decltype(pdl_launch), 15>::type>(\n"
+             "            gate_up_kernel_wrapper<T, NE, 1, false, kGuRW, EPI>)\n"
+             "            .get(),\n"
+             "        grid, kThreads, 0, s, a, (int)grid.y);\n"
+             "    pdl_launch(q8_quant_kernel_wrapper, grid, kThreads, 0, s, x, ldx, k, q, d);\n"
+             "            if (mode == 4)\n"
+             "                go(dpct::wrapper_register<typename dpct::nth_argument_type<\n"
+             "                       decltype((sparse_attn_wmma_kernel<4, 8>, 4)), 3>::type>(\n"
+             "                       sparse_attn_wmma_kernel_wrapper<4, 8>)\n"
+             "                       .get(),\n"
+             "                   4);\n"
+             "    fits((const void *)dpct::wrapper_register(mla_attn_mma64_kernel_wrapper).get(), kM64Smem);\n"
+             "}\n")
+    IN_A_MACRO = ("#define FR_(T) \\\n"
+                  "    pdl_launch( \\\n"
+                  "        dpct::wrapper_register< \\\n"
+                  "            typename dpct::nth_argument_type<decltype(pdl_launch), 10>::type>( \\\n"
+                  "            f16_rows_kernel_wrapper<T>) \\\n"
+                  "            .get(), \\\n"
+                  "        blocks, kThreads, 0, s, w, k, n, dst, ldd)\n")
+
+    def test_a_specialization_goes_to_the_launcher_as_the_tool_passes_every_other_kernel(self):
+        # The tool takes the type of pdl_launch's N-th argument by decltype, and pdl_launch is a function template
+        with scratch_sycl(self.TYPED, twin_path="src/ds4/x.dp.cpp") as root:
+            first, again = run_fixups(root, "src/ds4/x.dp.cpp"), run_fixups(root, "src/ds4/x.dp.cpp")
+            fixed = (root / "src/ds4/x.dp.cpp").read_text()
+        self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
+        self.assertEqual(fixed, self.TYPED.replace(
+            "go(dpct::wrapper_register<typename dpct::nth_argument_type<\n"
+            "                       decltype((sparse_attn_wmma_kernel<4, 8>, 4)), 3>::type>(\n"
+            "                       sparse_attn_wmma_kernel_wrapper<4, 8>)\n"
+            "                       .get(),\n"
+            "                   4);", "go(sparse_attn_wmma_kernel_wrapper<4, 8>,\n"
+            "                   4);").replace(
+            "dpct::wrapper_register<typename dpct::nth_argument_type<\n"
+            "                           decltype(pdl_launch), 0>::type>(\n"
+            "                           mx_mv_kernel_wrapper<NC, true, false>)\n"
+            "                           .get(),", "mx_mv_kernel_wrapper<NC, true, false>,").replace(
+            "dpct::wrapper_register<typename dpct::nth_argument_type<\n"
+            "            decltype(pdl_launch), 15>::type>(\n"
+            "            gate_up_kernel_wrapper<T, NE, 1, false, kGuRW, EPI>)\n"
+            "            .get(),", "gate_up_kernel_wrapper<T, NE, 1, false, kGuRW, EPI>,"))
+
+    def test_in_a_macro_s_continued_lines_too(self):
+        with scratch_sycl(self.IN_A_MACRO, twin_path="src/ds4/x.dp.cpp") as root:
+            first, again = run_fixups(root, "src/ds4/x.dp.cpp"), run_fixups(root, "src/ds4/x.dp.cpp")
+            fixed = (root / "src/ds4/x.dp.cpp").read_text()
+        self.assertEqual((first.returncode, again.stdout.count("0 file(s) changed")), (0, 1), first.stderr + again.stderr)
+        self.assertNotIn("nth_argument_type", fixed)
+        self.assertIn("f16_rows_kernel_wrapper<T>,", fixed)
+        self.assertEqual(fixed.count(chr(92) + chr(10)), 3)
 
 
 class WrapperKernelNames(unittest.TestCase):

@@ -306,7 +306,10 @@ nothing, and maya's own alternative takes the work; their port, with the argumen
 work still to do. The window path's wait kernel captured a 4144-byte block to read two members of it: the fragment
 names the two beside the launch, so that is all the kernel takes. And `glmf::hc_rows`' batched launch captured
 sixteen `HcArgs` by value (2304 bytes; `glm_fast.dp.py`): the rows go one launch a row, maya's own other way, which
-every width but 4096 takes already, so GLM-5.3-Flash (6144 wide) loses nothing. DeepSeek's
+every width but 4096 takes already, so GLM-5.3-Flash (6144 wide) loses nothing. Since maya launches that batch by
+the kernel's pointer, through `cudaLaunchCooperativeKernel` (`main`, 2026-12-11), the tool gives the kernel a
+wrapper of its own that launches it with the same 2304 bytes: the wrapper leaves with the launch, and the kernel is
+inline again. DeepSeek's
 `comp_restore_batch_kernel` takes a batch of 64 elements by value (2840 bytes) where a block reads only its own
 element: the kernel takes an element's five pointers and its ratio, and the wrapper launches it once an element
 (`ds4_kernels.dp.py`), on the compressor's restore path, which runs per context restore and not per token.
@@ -500,6 +503,11 @@ Each pass in `tools/fixups.py` says what it met and why its fix is right; this i
   That kernel has no grid-wide barrier. Its launch's form is not what stops the engine: with the plain launch it
   stopped in the same kernel too (2 of 2 runs of the shipped build), as it had with the property (9 of 27 runs
   before); the stall is open.
+  A cooperative launch of more groups than the card holds is not refused here, though (2026-12-12: 4096 groups of
+  512 work-items, accepted at the submit and run to its end), so maya's fallback on a refused one
+  (`coop_barrier_launch`, its fix of the freeze 1447, to which `glm_fast.dp.py` answers `coop = 1` as the twin chose
+  hc's modes before) never opens on the port: what keeps `hc2` and `hc3` off a grid that is not resident is the
+  count `hc_mode` makes before the launch, as it was.
 - On the device: the doorbell loads and stores that reach host-mapped memory (9), every other `volatile` access
   and every device read of the host-written response structs (21), a read of host-mapped memory that a loop polls,
   which takes the fenced reader (21b), the native router's synchronization rows (12), `%globaltimer`, which reads zero
@@ -515,8 +523,11 @@ Each pass in `tools/fixups.py` says what it met and why its fix is right; this i
     instantiated graph's upload (4e), `cudaLaunchHostFunc`'s callback (4g), a stream maya holds as `void*` (4h), the
     flag of `cudaEventCreateWithFlags` (4j), `cudaDeviceGetPCIBusId` (4k), `cudaHostRegister` (4l), `cudaHostAlloc`
     of the cast form (4m), a `cudaGetLastError()` left as a statement (4n), a two-line `cudaDeviceGetAttribute` (4o),
-    ds4's shapes of the two questions on registered memory and the registration flags it names (4p).
-  - cuBLAS calls left under their CUDA name (4i): through the tool's BLAS wrappers and oneMKL.
+    ds4's shapes of the two questions on registered memory and the registration flags it names (4p), a kernel's
+    specialization that the tool passes to ds4's `pdl_launch` by the type of one of its arguments, which `decltype`
+    cannot take of a function template (4q; `main` of 2026-12-11 began to pass 36 so).
+  - cuBLAS calls left under their CUDA name (4i): through the tool's BLAS wrappers and oneMKL; maya's Volta path's
+    two (`glm_prefill.dp.py`), which no card here takes, are BLAS's not-supported status.
   - A `cublasSgemmStridedBatched` over heads whose matrices interleave, the GLM prompt attention's `q_abs` and
     `mla out` (`glm_prefill.dp.py`, since 2026-12-01): oneMKL's strided batch refuses a stride shorter than a
     matrix's span ("Illegal value supplied for parameter stride_c") and computes nothing (a batch of one column is
@@ -526,8 +537,10 @@ Each pass in `tools/fixups.py` says what it met and why its fix is right; this i
     bounded by reads instead (9c).
   - DeepSeek's engine (`src/ds4`), taken in after the GLM engine: its programmatic dependent launch is a plain
     launch, as maya's own rule for a card without it says (`ds4_pdl.dp.hpp.py`: the two calls left empty, and the
-    tool's line for the launch, which held the argument pack eighteen times unexpanded, written to the launcher's
-    contract in dpct/kernel.hpp); `pdl_on()` answers no, and the driver's stream wait on a memory flag is `nullptr`,
+    tool's line for the launch, which holds the argument pack unexpanded - eighteen times over the units of
+    2026-12-11, twenty over them with `main` at v1.2.13 merged in, a count of the tool's and not of the header -
+    written to the launcher's contract in dpct/kernel.hpp); `pdl_on()` answers no, and the driver's stream wait on a
+    memory flag is `nullptr`,
     maya's answer where a driver has none (`ds4_kernels.dp.py`); a `#pragma unroll` the tool set inside a struct and
     an event status it compared with a number (`ds4_model.dp.py`); arithmetic on a `void *` (`ds4_rhelper.inc.py`);
     the hand-off it reads from host-mapped memory, through the uncached read (`ds4_kernels.dp.py`: the tool made

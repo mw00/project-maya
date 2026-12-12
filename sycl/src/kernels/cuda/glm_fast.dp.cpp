@@ -15,6 +15,7 @@
 #include "maya/sycl_moe.hpp"
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/kernels/glm_batch.hpp"   // mla_decode_v70 (Volta)
+#include "maya/kernels/glm_v100.hpp"
 #include "maya/kernels/exl3.hpp"
 #if defined(MAYA_USE_HIP)
 #include "maya/kernels/glm_expert_bench.hpp"
@@ -2337,7 +2338,7 @@ void mvc_launch(const MvBatch &b, int blocks, int nc, dpct::queue_ptr s) {
                 sycl::ext::oneapi::experimental::use_root_sync};
 
             s->parallel_for<dpct_kernel_name<
-                class mvc_kernel_t_37d61b, dpct_kernel_scalar<T>,
+                class mvc_kernel_t_3ae135, dpct_kernel_scalar<T>,
                 dpct_kernel_scalar<3>, dpct_kernel_scalar<mvc_rows(T, 4)>>>(
                 sycl::nd_range<3>(sycl::range(1, 1, blocks) *
                                       sycl::range(1, 1, 256),
@@ -2352,7 +2353,7 @@ void mvc_launch(const MvBatch &b, int blocks, int nc, dpct::queue_ptr s) {
                 sycl::ext::oneapi::experimental::use_root_sync};
 
             s->parallel_for<dpct_kernel_name<
-                class mvc_kernel_t_149b0f, dpct_kernel_scalar<T>,
+                class mvc_kernel_t_de45c9, dpct_kernel_scalar<T>,
                 dpct_kernel_scalar<5>, dpct_kernel_scalar<mvc_rows(T, 8)>>>(
                 sycl::nd_range<3>(sycl::range(1, 1, blocks) *
                                       sycl::range(1, 1, 256),
@@ -2372,7 +2373,7 @@ void mvc_launch(const MvBatch &b, int blocks, int nc, dpct::queue_ptr s) {
 
         s->/* DPCT1050: The template argument of the dpct_kernel_name could not be deduced. You need to update this code. */
             parallel_for<
-                dpct_kernel_name<class mvc_kernel_t_da1f29,
+                dpct_kernel_name<class mvc_kernel_t_3d598d,
                                  dpct_kernel_scalar<T>, dpct_kernel_scalar<2>>>(
                 sycl::nd_range<3>(sycl::range(1, 1, blocks) *
                                       sycl::range(1, 1, 256),
@@ -2388,7 +2389,7 @@ void mvc_launch(const MvBatch &b, int blocks, int nc, dpct::queue_ptr s) {
 
         s->/* DPCT1050: The template argument of the dpct_kernel_name could not be deduced. You need to update this code. */
             parallel_for<
-                dpct_kernel_name<class mvc_kernel_t_d5b9ba,
+                dpct_kernel_name<class mvc_kernel_t_5b0481,
                                  dpct_kernel_scalar<T>, dpct_kernel_scalar<4>>>(
                 sycl::nd_range<3>(sycl::range(1, 1, blocks) *
                                       sycl::range(1, 1, 256),
@@ -2404,7 +2405,7 @@ void mvc_launch(const MvBatch &b, int blocks, int nc, dpct::queue_ptr s) {
 
         s->/* DPCT1050: The template argument of the dpct_kernel_name could not be deduced. You need to update this code. */
             parallel_for<
-                dpct_kernel_name<class mvc_kernel_t_5b0481,
+                dpct_kernel_name<class mvc_kernel_t_eed2f8,
                                  dpct_kernel_scalar<T>, dpct_kernel_scalar<8>>>(
                 sycl::nd_range<3>(sycl::range(1, 1, blocks) *
                                       sycl::range(1, 1, 256),
@@ -2420,7 +2421,7 @@ void mvc_launch(const MvBatch &b, int blocks, int nc, dpct::queue_ptr s) {
 
         s->/* DPCT1050: The template argument of the dpct_kernel_name could not be deduced. You need to update this code. */
             parallel_for<
-                dpct_kernel_name<class mvc_kernel_t_60e1d7,
+                dpct_kernel_name<class mvc_kernel_t_1200e0,
                                  dpct_kernel_scalar<T>, dpct_kernel_scalar<16>>>(
                 sycl::nd_range<3>(sycl::range(1, 1, blocks) *
                                       sycl::range(1, 1, 256),
@@ -3158,9 +3159,13 @@ __dpct_inline__ void hc_kernel(const MAYA_GRID_CONSTANT HcArgs a) {
     sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::device);
     /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
-    if (tid == 0) s_last =
-        dpct::atomic_fetch_add<sycl::access::address_space::generic_space>(
-            a.counter, 1u) == item_ct1.get_group_range(2) - 1;
+    if (tid == 0)
+        s_last =
+            (dpct::atomic_fetch_add<sycl::access::address_space::generic_space>(
+                 (unsigned long long *)a.counter, 1ull) +
+             1ull) %
+                (unsigned long long)item_ct1.get_group_range(2) ==
+            0ull;
     /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
     item_ct1.barrier();
     if (!s_last) return;
@@ -3175,7 +3180,6 @@ __dpct_inline__ void hc_kernel(const MAYA_GRID_CONSTANT HcArgs a) {
     auto &s_mixed =
         *sycl::ext::oneapi::group_local_memory_for_overwrite<float[4096]>(
             sycl::ext::oneapi::this_work_item::get_work_group<3>());
-    if (tid == 0) *a.counter = 0;
     if (tid < 25) {
         float acc = 0.0f;
         /* DPCT1098: The '*' expression is used instead of the __ldcg call. These two expressions do not provide the exact same functionality. Check the generated code for potential precision and/or performance issues. */
@@ -3307,7 +3311,7 @@ __dpct_inline__ void grid_barrier(unsigned long long *ctr, unsigned int nb) {
 }
 
 /* DPCT1110: The total declared local variable size in device function hc2_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
-__dpct_inline__ void hc2_kernel(const MAYA_GRID_CONSTANT HcArgs a) {
+void hc2_kernel(const MAYA_GRID_CONSTANT HcArgs a) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     const int hc = 4;
     const int n_embd = a.n_embd;
@@ -3477,6 +3481,22 @@ __dpct_inline__ void hc2_kernel(const MAYA_GRID_CONSTANT HcArgs a) {
         a.x[e] = xv;
         q8_1_store_warp(xv, (block_q8_1*) a.xq + e / 32, lane);
     }
+}
+
+// Auto generated SYCL kernel wrapper used to migration kernel function pointer.
+void hc2_kernel_wrapper(const HcArgs a) {
+    sycl::queue queue = *dpct::kernel_launcher::_que;
+    unsigned int localMemSize = dpct::kernel_launcher::_local_mem_size;
+    sycl::nd_range<3> nr = dpct::kernel_launcher::_nr;
+
+    auto exp_props = sycl::ext::oneapi::experimental::properties{
+        sycl::ext::oneapi::experimental::use_root_sync};
+
+    queue.parallel_for<dpct_kernel_name<class hc2_kernel_>>(
+        nr, exp_props,
+        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+            hc2_kernel(a);
+        });
 }
 
 // ---- hc, take three: hc2's arithmetic with the latency taken out - every block issues its 24 weight rows' loads
@@ -3667,11 +3687,28 @@ __dpct_inline__ void hc3_block(const HcArgs &a, const unsigned int nb,
         if (lane < 16) a.comb[d * hc + s] = c;
     }
 }
-__dpct_inline__ void hc3_kernel(const MAYA_GRID_CONSTANT HcArgs a) {
+void hc3_kernel(const MAYA_GRID_CONSTANT HcArgs a) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     hc3_block(a, item_ct1.get_group_range(2),
               item_ct1.get_group(2)); // 32 blocks
 }
+
+// Auto generated SYCL kernel wrapper used to migration kernel function pointer.
+void hc3_kernel_wrapper(const HcArgs a) {
+    sycl::queue queue = *dpct::kernel_launcher::_que;
+    unsigned int localMemSize = dpct::kernel_launcher::_local_mem_size;
+    sycl::nd_range<3> nr = dpct::kernel_launcher::_nr;
+
+    auto exp_props = sycl::ext::oneapi::experimental::properties{
+        sycl::ext::oneapi::experimental::use_root_sync};
+
+    queue.parallel_for<dpct_kernel_name<class hc3_kernel_>>(
+        nr, exp_props,
+        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+            hc3_kernel(a);
+        });
+}
+
 // MAYA_GLM_ROWS_BATCH: the rows of a batched decode step in one launch - row y's blocks are hc3_kernel's for its
 // args (its own partials and barrier counter): the same block function, so each row's arithmetic is meant to be the
 // one-row kernel's (glm_rows_kernels_test compares them bitwise)
@@ -8427,7 +8464,7 @@ bool mv(const MvJob *jobs, int n, dpct::queue_ptr s) {
                         sycl::ext::oneapi::experimental::properties{
                             sycl::ext::oneapi::experimental::use_root_sync};
 
-                    s->parallel_for<dpct_kernel_name<class mvc_mma_q4_K_6149e8,
+                    s->parallel_for<dpct_kernel_name<class mvc_mma_q4_K_ee3612,
                                                      dpct_kernel_scalar<1>>>(
                         sycl::nd_range<3>(sycl::range(1, 1, acc) *
                                               sycl::range(1, 1, MMA_W * 32),
@@ -8442,7 +8479,7 @@ bool mv(const MvJob *jobs, int n, dpct::queue_ptr s) {
                         sycl::ext::oneapi::experimental::properties{
                             sycl::ext::oneapi::experimental::use_root_sync};
 
-                    s->parallel_for<dpct_kernel_name<class mvc_mma_q4_K_153dad,
+                    s->parallel_for<dpct_kernel_name<class mvc_mma_q4_K_52c914,
                                                      dpct_kernel_scalar<2>>>(
                         sycl::nd_range<3>(sycl::range(1, 1, acc) *
                                               sycl::range(1, 1, MMA_W * 32),
@@ -8457,7 +8494,7 @@ bool mv(const MvJob *jobs, int n, dpct::queue_ptr s) {
                 auto exp_props = sycl::ext::oneapi::experimental::properties{
                     sycl::ext::oneapi::experimental::use_root_sync};
 
-                s->parallel_for<dpct_kernel_name<class mvc_mma_q8_0_ad64e5>>(
+                s->parallel_for<dpct_kernel_name<class mvc_mma_q8_0_ee9a6c>>(
                     sycl::nd_range<3>(sycl::range(1, 1, acc) *
                                           sycl::range(1, 1, MMA_W * 32),
                                       sycl::range(1, 1, MMA_W * 32)),
@@ -8512,7 +8549,7 @@ bool mv(const MvJob *jobs, int n, dpct::queue_ptr s) {
                 auto exp_props = sycl::ext::oneapi::experimental::properties{
                     sycl::ext::oneapi::experimental::use_root_sync};
 
-                s->parallel_for<dpct_kernel_name<class mvc_mma_q8_0_e1fe8b>>(
+                s->parallel_for<dpct_kernel_name<class mvc_mma_q8_0_2a9b7c>>(
                     sycl::nd_range<3>(sycl::range(1, 1, acc) *
                                           sycl::range(1, 1, MMA_W * 32),
                                       sycl::range(1, 1, MMA_W * 32)),
@@ -8527,8 +8564,10 @@ bool mv(const MvJob *jobs, int n, dpct::queue_ptr s) {
                 mvc_launch<12>(b, acc, nc, s);
             else if (T == 13)
                 mvc_launch<13>(b, acc, nc, s);
-            else if (T == 14)
-                mvc_launch<14>(b, acc, nc, s);
+            else if (T == 14) {
+                if (!maya::kernels::glm_v100::mvc_q6_k(b.j, b.n, nc, g_skip, s))
+                    mvc_launch<14>(b, acc, nc, s);
+            }
 #if !defined(MAYA_USE_HIP)
             else if (use_bf16_w1) {
                 const int nw = (nc + 1) / 2;
@@ -8539,7 +8578,7 @@ bool mv(const MvJob *jobs, int n, dpct::queue_ptr s) {
                             sycl::ext::oneapi::experimental::use_root_sync};
 
                     s->parallel_for<
-                        dpct_kernel_name<class mvc_kernel_bf16_w1_74a568>>(
+                        dpct_kernel_name<class mvc_kernel_bf16_w1_692e08>>(
                         sycl::nd_range<3>(sycl::range(1, 1, acc) *
                                               sycl::range(1, 1, nw * 32),
                                           sycl::range(1, 1, nw * 32)),
@@ -8562,7 +8601,7 @@ bool mv(const MvJob *jobs, int n, dpct::queue_ptr s) {
                         cgh);
 
                     cgh.parallel_for<
-                        dpct_kernel_name<class mvc_kernel_bf16_3e09a2>>(
+                        dpct_kernel_name<class mvc_kernel_bf16_a48cbc>>(
                         sycl::nd_range<3>(sycl::range(1, 1, acc) *
                                               sycl::range(1, 1, 256),
                                           sycl::range(1, 1, 256)),
@@ -8599,7 +8638,7 @@ bool mv(const MvJob *jobs, int n, dpct::queue_ptr s) {
             auto exp_props = sycl::ext::oneapi::experimental::properties{
                 sycl::ext::oneapi::experimental::use_root_sync};
 
-            s->parallel_for<dpct_kernel_name<class mv_kernel_t_cols_84e2e1,
+            s->parallel_for<dpct_kernel_name<class mv_kernel_t_cols_5405b2,
                                              dpct_kernel_scalar<14>>>(
                 sycl::nd_range<3>(sycl::range(1, 1, acc) *
                                       sycl::range(1, 1, 256),
@@ -8614,7 +8653,7 @@ bool mv(const MvJob *jobs, int n, dpct::queue_ptr s) {
             auto exp_props = sycl::ext::oneapi::experimental::properties{
                 sycl::ext::oneapi::experimental::use_root_sync};
 
-            s->parallel_for<dpct_kernel_name<class mv_kernel_t_cols_357b37,
+            s->parallel_for<dpct_kernel_name<class mv_kernel_t_cols_8a2df0,
                                              dpct_kernel_scalar<8>>>(
                 sycl::nd_range<3>(sycl::range(1, 1, acc) *
                                       sycl::range(1, 1, 256),
@@ -8629,7 +8668,7 @@ bool mv(const MvJob *jobs, int n, dpct::queue_ptr s) {
             auto exp_props = sycl::ext::oneapi::experimental::properties{
                 sycl::ext::oneapi::experimental::use_root_sync};
 
-            s->parallel_for<dpct_kernel_name<class mv_kernel_t_cols_a0c532,
+            s->parallel_for<dpct_kernel_name<class mv_kernel_t_cols_23899a,
                                              dpct_kernel_scalar<12>>>(
                 sycl::nd_range<3>(sycl::range(1, 1, acc) *
                                       sycl::range(1, 1, 256),
@@ -8644,7 +8683,7 @@ bool mv(const MvJob *jobs, int n, dpct::queue_ptr s) {
             auto exp_props = sycl::ext::oneapi::experimental::properties{
                 sycl::ext::oneapi::experimental::use_root_sync};
 
-            s->parallel_for<dpct_kernel_name<class mv_kernel_t_cols_5405b2,
+            s->parallel_for<dpct_kernel_name<class mv_kernel_t_cols_66d2b5,
                                              dpct_kernel_scalar<13>>>(
                 sycl::nd_range<3>(sycl::range(1, 1, acc) *
                                       sycl::range(1, 1, 256),
@@ -8674,7 +8713,7 @@ bool mv(const MvJob *jobs, int n, dpct::queue_ptr s) {
                 auto exp_props = sycl::ext::oneapi::experimental::properties{
                     sycl::ext::oneapi::experimental::use_root_sync};
 
-                s->parallel_for<dpct_kernel_name<class mv_kernel_cols_8affb4>>(
+                s->parallel_for<dpct_kernel_name<class mv_kernel_cols_e68259>>(
                     sycl::nd_range<3>(sycl::range(1, 1, acc) *
                                           sycl::range(1, 1, 256),
                                       sycl::range(1, 1, 256)),
@@ -8721,6 +8760,7 @@ bool mv(const MvJob *jobs, int n, dpct::queue_ptr s) {
                 }
             if (m == 0) continue;
             b.n = m;
+            if (T == 14 && maya::kernels::glm_v100::mv_q6_k(b.j, b.n, g_skip, s)) continue;
 #if !defined(MAYA_USE_HIP)
             if (pr > 0) {
                 if (pr == 2) {
@@ -8733,7 +8773,7 @@ bool mv(const MvJob *jobs, int n, dpct::queue_ptr s) {
                             sycl::range(xs_bytes), cgh);
 
                         cgh.parallel_for<
-                            dpct_kernel_name<class mv_q6_p100_kernel_1fac30,
+                            dpct_kernel_name<class mv_q6_p100_kernel_cb59ef,
                                              dpct_kernel_scalar<2>>>(
                             sycl::nd_range<3>(sycl::range(1, 1, acc) *
                                                   sycl::range(1, 1, 256),
@@ -8759,7 +8799,7 @@ bool mv(const MvJob *jobs, int n, dpct::queue_ptr s) {
                             sycl::range(xs_bytes), cgh);
 
                         cgh.parallel_for<
-                            dpct_kernel_name<class mv_q6_p100_kernel_dce7da,
+                            dpct_kernel_name<class mv_q6_p100_kernel_d0eefa,
                                              dpct_kernel_scalar<4>>>(
                             sycl::nd_range<3>(sycl::range(1, 1, acc) *
                                                   sycl::range(1, 1, 256),
@@ -8784,7 +8824,7 @@ bool mv(const MvJob *jobs, int n, dpct::queue_ptr s) {
                 auto exp_props = sycl::ext::oneapi::experimental::properties{
                     sycl::ext::oneapi::experimental::use_root_sync};
 
-                s->parallel_for<dpct_kernel_name<class mv_kernel_t_136cd0,
+                s->parallel_for<dpct_kernel_name<class mv_kernel_t_453b49,
                                                  dpct_kernel_scalar<14>>>(
                     sycl::nd_range<3>(sycl::range(1, 1, acc) *
                                           sycl::range(1, 1, 256),
@@ -8799,7 +8839,7 @@ bool mv(const MvJob *jobs, int n, dpct::queue_ptr s) {
                 auto exp_props = sycl::ext::oneapi::experimental::properties{
                     sycl::ext::oneapi::experimental::use_root_sync};
 
-                s->parallel_for<dpct_kernel_name<class mv_kernel_t_ac3222,
+                s->parallel_for<dpct_kernel_name<class mv_kernel_t_d92594,
                                                  dpct_kernel_scalar<8>>>(
                     sycl::nd_range<3>(sycl::range(1, 1, acc) *
                                           sycl::range(1, 1, 256),
@@ -8814,7 +8854,7 @@ bool mv(const MvJob *jobs, int n, dpct::queue_ptr s) {
                 auto exp_props = sycl::ext::oneapi::experimental::properties{
                     sycl::ext::oneapi::experimental::use_root_sync};
 
-                s->parallel_for<dpct_kernel_name<class mv_kernel_t_3315a8,
+                s->parallel_for<dpct_kernel_name<class mv_kernel_t_240941,
                                                  dpct_kernel_scalar<12>>>(
                     sycl::nd_range<3>(sycl::range(1, 1, acc) *
                                           sycl::range(1, 1, 256),
@@ -8829,7 +8869,7 @@ bool mv(const MvJob *jobs, int n, dpct::queue_ptr s) {
                 auto exp_props = sycl::ext::oneapi::experimental::properties{
                     sycl::ext::oneapi::experimental::use_root_sync};
 
-                s->parallel_for<dpct_kernel_name<class mv_kernel_t_df5aee,
+                s->parallel_for<dpct_kernel_name<class mv_kernel_t_4ef0ed,
                                                  dpct_kernel_scalar<13>>>(
                     sycl::nd_range<3>(sycl::range(1, 1, acc) *
                                           sycl::range(1, 1, 256),
@@ -8871,7 +8911,7 @@ bool mv(const MvJob *jobs, int n, dpct::queue_ptr s) {
                             sycl::ext::oneapi::experimental::use_root_sync};
 
                     s->parallel_for<
-                        dpct_kernel_name<class mv_kernel_bf16_w1_f06173>>(
+                        dpct_kernel_name<class mv_kernel_bf16_w1_485d82>>(
                         sycl::nd_range<3>(sycl::range(1, 1, acc) *
                                               sycl::range(1, 1, 32),
                                           sycl::range(1, 1, 32)),
@@ -8900,7 +8940,7 @@ bool mv(const MvJob *jobs, int n, dpct::queue_ptr s) {
             auto exp_props = sycl::ext::oneapi::experimental::properties{
                 sycl::ext::oneapi::experimental::use_root_sync};
 
-            s->parallel_for<dpct_kernel_name<class mv_kernel_a9c19b>>(
+            s->parallel_for<dpct_kernel_name<class mv_kernel_1ea0b6>>(
                 sycl::nd_range<3>(sycl::range(1, 1, acc) *
                                       sycl::range(1, 1, 256),
                                   sycl::range(1, 1, 256)),
@@ -8938,7 +8978,7 @@ void mv_nt_launch(const MvJob *jobs, int n, bool typed, bool *done,
                 auto exp_props = sycl::ext::oneapi::experimental::properties{
                     sycl::ext::oneapi::experimental::use_root_sync};
 
-                s->parallel_for<dpct_kernel_name<class mv_kernel_t_nt_b96535,
+                s->parallel_for<dpct_kernel_name<class mv_kernel_t_nt_24ac16,
                                                  dpct_kernel_scalar<14>,
                                                  dpct_kernel_scalar<NT>>>(
                     sycl::nd_range<3>(sycl::range(1, 1, acc) *
@@ -8954,7 +8994,7 @@ void mv_nt_launch(const MvJob *jobs, int n, bool typed, bool *done,
                 auto exp_props = sycl::ext::oneapi::experimental::properties{
                     sycl::ext::oneapi::experimental::use_root_sync};
 
-                s->parallel_for<dpct_kernel_name<class mv_kernel_t_nt_b0f767,
+                s->parallel_for<dpct_kernel_name<class mv_kernel_t_nt_b8824b,
                                                  dpct_kernel_scalar<8>,
                                                  dpct_kernel_scalar<NT>>>(
                     sycl::nd_range<3>(sycl::range(1, 1, acc) *
@@ -8970,7 +9010,7 @@ void mv_nt_launch(const MvJob *jobs, int n, bool typed, bool *done,
                 auto exp_props = sycl::ext::oneapi::experimental::properties{
                     sycl::ext::oneapi::experimental::use_root_sync};
 
-                s->parallel_for<dpct_kernel_name<class mv_kernel_t_nt_da5c0e,
+                s->parallel_for<dpct_kernel_name<class mv_kernel_t_nt_e0ba73,
                                                  dpct_kernel_scalar<12>,
                                                  dpct_kernel_scalar<NT>>>(
                     sycl::nd_range<3>(sycl::range(1, 1, acc) *
@@ -8986,7 +9026,7 @@ void mv_nt_launch(const MvJob *jobs, int n, bool typed, bool *done,
                 auto exp_props = sycl::ext::oneapi::experimental::properties{
                     sycl::ext::oneapi::experimental::use_root_sync};
 
-                s->parallel_for<dpct_kernel_name<class mv_kernel_t_nt_9a51d7,
+                s->parallel_for<dpct_kernel_name<class mv_kernel_t_nt_18c745,
                                                  dpct_kernel_scalar<13>,
                                                  dpct_kernel_scalar<NT>>>(
                     sycl::nd_range<3>(sycl::range(1, 1, acc) *
@@ -9015,7 +9055,7 @@ void mv_nt_launch(const MvJob *jobs, int n, bool typed, bool *done,
             auto exp_props = sycl::ext::oneapi::experimental::properties{
                 sycl::ext::oneapi::experimental::use_root_sync};
 
-            s->parallel_for<dpct_kernel_name<class mv_kernel_nt_a56e7e,
+            s->parallel_for<dpct_kernel_name<class mv_kernel_nt_8e652b,
                                              dpct_kernel_scalar<NT>>>(
                 sycl::nd_range<3>(sycl::range(1, 1, acc) *
                                       sycl::range(1, 1, 256),
@@ -9107,7 +9147,7 @@ void quantize_q8_1(const float *x, void *xq, int n, dpct::queue_ptr s) {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class quantize_kernel_e9f325>>(
+        s->parallel_for<dpct_kernel_name<class quantize_kernel_79a64c>>(
             sycl::nd_range<3>(sycl::range(1, 1, (n + 255) / 256) *
                                   sycl::range(1, 1, 256),
                               sycl::range(1, 1, 256)),
@@ -9125,26 +9165,35 @@ void quantize_q8_1(const float *x, void *xq, int n, dpct::queue_ptr s) {
 // parameter block, so its registers can differ), since hc_rows' rows must all be resident for their grid barriers;
 // kept per device (a split's GPUs can differ)
 constexpr int kHcDevs = 64;
-static int hc_mode(const HcArgs &a, int *cap_rows = nullptr) try {
-    static int mode = -1;
-    static std::atomic<int> caps[kHcDevs];   // per device: its cap + 1 (0: not asked yet)
+static std::atomic<int> g_hc_modes[kHcDevs];   // per device: 0 = unprobed, 1..3 = hc mode
+static std::atomic<int> g_hc_caps[kHcDevs];    // per device: its cap + 1 (0: not asked yet)
+
+static int hc_cur_dev() {
     int dev = 0;
-    if (mode < 0 || cap_rows != nullptr) dev = dpct::get_current_device_id();
-    if (mode < 0) {
-        int sms = 0, per = 0, per3 = 0;
+    dev = dpct::get_current_device_id();
+    return dev;
+}
+
+static int hc_mode(const HcArgs &a, int *cap_rows = nullptr) try {
+    const int dev = hc_cur_dev();
+    int mode = (dev >= 0 && dev < kHcDevs) ? g_hc_modes[dev].load(std::memory_order_relaxed) : 1;
+    if (mode == 0) {
+        int sms = 0, coop = 0, per = 0, per3 = 0;
         sms = dpct::get_device(dev).get_max_compute_units();
+        coop = 1;   // the port's: the attribute has no SYCL counterpart; use_root_sync is passed on as a cooperative launch
         /* DPCT1111: Please verify the input arguments of "dpct::experimental::calculate_max_active_wg_per_xecore" base on the target function "hc2_kernel". */
         dpct::experimental::calculate_max_active_wg_per_xecore(
             &per, HC_THREADS, sizeof(float) * (5 * HC2_EB + 2 * HC_MIX + 37));
         /* DPCT1111: Please verify the input arguments of "dpct::experimental::calculate_max_active_wg_per_xecore" base on the target function "hc3_kernel". */
         dpct::experimental::calculate_max_active_wg_per_xecore(
             &per3, HC_THREADS, sizeof(float) * (5 * HC2_EB + HC_MIX + 37));
-        mode = (getenv("MAYA_GLM_HC1") == nullptr && per * sms >= a.n_embd / HC2_EB) ? 2 : 1;
+        mode = (coop != 0 && getenv("MAYA_GLM_HC1") == nullptr && per * sms >= a.n_embd / HC2_EB) ? 2 : 1;
         if (mode == 2 && getenv("MAYA_GLM_HC2") == nullptr && a.n_embd == 4096 && per3 * sms >= a.n_embd / HC2_EB)
             mode = 3;
+        g_hc_modes[dev].store(mode, std::memory_order_relaxed);
     }
     if (cap_rows != nullptr) {
-        int c1 = dev >= 0 && dev < kHcDevs ? caps[dev].load(std::memory_order_relaxed) : 1;   // (past 64: one a row)
+        int c1 = dev >= 0 && dev < kHcDevs ? g_hc_caps[dev].load(std::memory_order_relaxed) : 1;   // (past 64: one a row)
         if (c1 == 0) {
             int sms = 0, per3r = 0;
             sms = dpct::get_device(dev).get_max_compute_units();
@@ -9156,11 +9205,57 @@ static int hc_mode(const HcArgs &a, int *cap_rows = nullptr) try {
                 per3r = 0; // (unknown: one launch a row)
             }
             c1 = per3r * sms + 1;
-            caps[dev].store(c1, std::memory_order_relaxed);
+            g_hc_caps[dev].store(c1, std::memory_order_relaxed);
         }
         *cap_rows = c1 - 1;
     }
     return mode;
+}
+catch (sycl::exception const &exc) {
+  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
+            << ", line:" << __LINE__ << std::endl;
+  std::exit(1);
+}
+
+#if defined(MAYA_USE_HIP)
+static bool hc_stream_capturing(cudaStream_t s) {
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    return cudaStreamIsCapturing(s, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone;
+}
+#endif
+
+// freeze-1447: a grid-wide spin barrier is only sound when the whole grid is coresident - a normal launch
+// guarantees nothing about block scheduling order or SM availability (the residency check above runs once at
+// boot and cannot see kernels co-resident at launch time; measured: 29 of 32 hc3 blocks resident, 11 SMs,
+// the barrier spun forever). cudaLaunchCooperativeKernel brings up the grid only when every block is
+// coresident, so the spin barrier can never wait on a block that was never scheduled; if the grid cannot be
+// coresident the launch is refused and we fall back to hc_kernel below, the barrier-free reference path.
+static bool coop_barrier_launch(void const *fn, dpct::dim3 grid, void **args,
+                                dpct::queue_ptr s, char const *who,
+                                bool is_rows = false) try {
+#if defined(MAYA_USE_HIP)
+    // HIP graph capture does not reliably support hipLaunchCooperativeKernel and a failed call invalidates capture.
+    if (hc_stream_capturing(s)) return false;
+#endif
+    dpct::err0 const err = DPCT_CHECK_ERROR(dpct::kernel_launcher::launch(
+        fn, grid, dpct::dim3(HC_THREADS), args, 0, s));
+    if (err == 0) return true;
+    /* DPCT1026: The call to cudaGetLastError was removed because this functionality is redundant in SYCL. */
+    const int dev = hc_cur_dev();
+    if (dev >= 0 && dev < kHcDevs) {
+        if (is_rows) g_hc_caps[dev].store(1, std::memory_order_relaxed);
+        else g_hc_modes[dev].store(1, std::memory_order_relaxed);
+    }
+    static std::atomic<int> said{0};
+    if (!said.exchange(1))
+        std::fprintf(
+            stderr,
+            "glm hc: %s cooperative launch refused (%s) - the spin barrier "
+            "cannot run on a"
+            " partly resident grid; taking the barrier-free path (said once)\n",
+            /* DPCT1009: SYCL reports errors using exceptions and does not use error codes. Please replace the "get_error_string_dummy(...)" with a real error-handling function. */
+            who, maya::gpuport::error_name(err));
+    return false;
 }
 catch (sycl::exception const &exc) {
   std::cerr << exc.what() << "Exception caught at file:" << __FILE__
@@ -9182,41 +9277,19 @@ void hc_rows(const HcArgs *a, int n, dpct::queue_ptr s) {
 
 void hc(const HcArgs &a, dpct::queue_ptr s) {
     const int mode = hc_mode(a);
-    if (mode == 3) {
-        {
-            auto exp_props = sycl::ext::oneapi::experimental::properties{
-                sycl::ext::oneapi::experimental::use_root_sync};
-
-            s->parallel_for<dpct_kernel_name<class hc3_kernel_73f49c>>(
-                sycl::nd_range<3>(sycl::range(1, 1, a.n_embd / HC2_EB) *
-                                      sycl::range(1, 1, HC_THREADS),
-                                  sycl::range(1, 1, HC_THREADS)),
-                exp_props,
-                [=](sycl::nd_item<3> item_ct1)
-                    [[sycl::reqd_sub_group_size(32)]] {
-                        hc3_kernel(a);
-                    });
-        }
-        launch_check("hc3");
-        return;
+    if (mode == 3 && a.n_embd == 4096) {
+        HcArgs aa = a;
+        void* args[] = { &aa };
+        if (coop_barrier_launch(
+                (void const *)dpct::wrapper_register(hc3_kernel_wrapper).get(),
+                dpct::dim3(a.n_embd / HC2_EB), args, s, "hc3")) return;
     }
-    if (mode == 2 && a.n_embd % HC2_EB == 0) {
-        {
-            auto exp_props = sycl::ext::oneapi::experimental::properties{
-                sycl::ext::oneapi::experimental::use_root_sync};
-
-            s->parallel_for<dpct_kernel_name<class hc2_kernel_f0a83c>>(
-                sycl::nd_range<3>(sycl::range(1, 1, a.n_embd / HC2_EB) *
-                                      sycl::range(1, 1, HC_THREADS),
-                                  sycl::range(1, 1, HC_THREADS)),
-                exp_props,
-                [=](sycl::nd_item<3> item_ct1)
-                    [[sycl::reqd_sub_group_size(32)]] {
-                        hc2_kernel(a);
-                    });
-        }
-        launch_check("hc2");
-        return;
+    if (mode == 2 && a.n_embd % HC2_EB == 0) {   // freeze-1447: hc2's barriers need the same guarantee
+        HcArgs aa = a;
+        void* args[] = { &aa };
+        if (coop_barrier_launch(
+                (void const *)dpct::wrapper_register(hc2_kernel_wrapper).get(),
+                dpct::dim3(a.n_embd / HC2_EB), args, s, "hc2")) return;
     }
     if (a.n_embd > 4096) {   // hc_kernel's s_mixed[4096] (mHC only: glm-dsa has no hyper-connections)
         shape_refused("hc", a.n_embd);
@@ -9227,7 +9300,7 @@ void hc(const HcArgs &a, dpct::queue_ptr s) {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class hc_kernel_454b2f>>(
+        s->parallel_for<dpct_kernel_name<class hc_kernel_23f7d3>>(
             sycl::nd_range<3>(sycl::range(1, 1, blocks) *
                                   sycl::range(1, 1, HC_THREADS),
                               sycl::range(1, 1, HC_THREADS)),
@@ -9245,7 +9318,7 @@ void hc_post(const float *block_out, const float *R_old, const float *post,
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class hc_post_kernel_ee7913>>(
+        s->parallel_for<dpct_kernel_name<class hc_post_kernel_2de312>>(
             sycl::nd_range<3>(sycl::range(1, 1, (4 * n_embd + 255) / 256) *
                                   sycl::range(1, 1, 256),
                               sycl::range(1, 1, 256)),
@@ -9267,7 +9340,7 @@ void head_prep(const float *R, const float *norm_w, float eps, int n_embd,
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class head_prep_kernel_824422>>(
+        s->parallel_for<dpct_kernel_name<class head_prep_kernel_f024ca>>(
             sycl::nd_range<3>(sycl::range(1, 1, 1024), sycl::range(1, 1, 1024)),
             exp_props,
             [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
@@ -9282,7 +9355,7 @@ void embed_streams(const float *emb, float *R, int n_embd, dpct::queue_ptr s) {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class embed_streams_kernel_c0f517>>(
+        s->parallel_for<dpct_kernel_name<class embed_streams_kernel_9561b6>>(
             sycl::nd_range<3>(sycl::range(1, 1, (4 * n_embd + 255) / 256) *
                                   sycl::range(1, 1, 256),
                               sycl::range(1, 1, 256)),
@@ -9294,11 +9367,15 @@ void embed_streams(const float *emb, float *R, int n_embd, dpct::queue_ptr s) {
 }
 
 void kda_prep(const KdaPrepArgs &a, dpct::queue_ptr s) {
+    if (maya::kernels::glm_v100::kda_prep(a, s)) {
+        launch_check("kda_prep v100");
+        return;
+    }
     {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class kda_prep_kernel_2ac367>>(
+        s->parallel_for<dpct_kernel_name<class kda_prep_kernel_6c0df5>>(
             sycl::nd_range<3>(sycl::range(1, 11, a.n_head) *
                                   sycl::range(1, 1, 128),
                               sycl::range(1, 1, 128)),
@@ -9323,7 +9400,7 @@ void kda_rec(const float *q, const float *k, const float *v, const float *g1,
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class kda_rec_kernel_cb8bf5>>(
+        s->parallel_for<dpct_kernel_name<class kda_rec_kernel_bbe61e>>(
             sycl::nd_range<3>(sycl::range(1, 1, n_head) *
                                   sycl::range(1, 1, 256),
                               sycl::range(1, 1, 256)),
@@ -9360,7 +9437,7 @@ void kda_win(const KdaPrepArgs &a, const float *beta_raw, float *state,
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class kda_prep_win_kernel_53624d>>(
+        s->parallel_for<dpct_kernel_name<class kda_prep_win_kernel_49d3bc>>(
             sycl::nd_range<3>(sycl::range(1, 11, a.n_head) *
                                   sycl::range(1, 1, 128),
                               sycl::range(1, 1, 128)),
@@ -9378,7 +9455,7 @@ void kda_win(const KdaPrepArgs &a, const float *beta_raw, float *state,
             const float *pa_out_ct1 = pa.out[1];
             const float *pa_out_ct2 = pa.out[2];
 
-            cgh.parallel_for<dpct_kernel_name<class kda_rec_win_kernel_d58951>>(
+            cgh.parallel_for<dpct_kernel_name<class kda_rec_win_kernel_ee524a>>(
                 sycl::nd_range<3>(sycl::range(1, 1, a.n_head) *
                                       sycl::range(1, 1, 256),
                                   sycl::range(1, 1, 256)),
@@ -9414,7 +9491,7 @@ void kda_layers(const KdaPrepArgs *prep, const KdaRecArgs *rec, int n,
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class kda_prep_layers_kernel_b7241b>>(
+        s->parallel_for<dpct_kernel_name<class kda_prep_layers_kernel_7563c1>>(
             sycl::nd_range<3>(sycl::range(n, 11, prep[0].n_head) *
                                   sycl::range(1, 1, 128),
                               sycl::range(1, 1, 128)),
@@ -9427,7 +9504,7 @@ void kda_layers(const KdaPrepArgs *prep, const KdaRecArgs *rec, int n,
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class kda_rec_layers_kernel_8b0c41>>(
+        s->parallel_for<dpct_kernel_name<class kda_rec_layers_kernel_33862c>>(
             sycl::nd_range<3>(sycl::range(1, n, prep[0].n_head) *
                                   sycl::range(1, 1, 256),
                               sycl::range(1, 1, 256)),
@@ -9470,7 +9547,7 @@ void kda_gather(const KdaGatherArgs &a, dpct::queue_ptr s) {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class kda_gather_kernel_4563cc>>(
+        s->parallel_for<dpct_kernel_name<class kda_gather_kernel_95de46>>(
             sycl::nd_range<3>(sycl::range(1, 1, a.n_rows) *
                                   sycl::range(1, 1, 256),
                               sycl::range(1, 1, 256)),
@@ -9488,7 +9565,7 @@ void dsa_prep(const DsaPrepArgs &a, dpct::queue_ptr s) {
             sycl::ext::oneapi::experimental::use_root_sync};
         dpct::has_capability_or_fail(s->get_device(), {sycl::aspect::fp16});
 
-        s->parallel_for<dpct_kernel_name<class dsa_prep_kernel_49d3bc>>(
+        s->parallel_for<dpct_kernel_name<class dsa_prep_kernel_20976a>>(
             sycl::nd_range<3>(sycl::range(1, 1, 3) * sycl::range(1, 1, 512),
                               sycl::range(1, 1, 512)),
             exp_props,
@@ -9521,7 +9598,7 @@ void dsa_prep_win(const DsaPrepArgs &a0, int T, size_t qrq_stride,
             sycl::ext::oneapi::experimental::use_root_sync};
         dpct::has_capability_or_fail(s->get_device(), {sycl::aspect::fp16});
 
-        s->parallel_for<dpct_kernel_name<class dsa_prep_win_kernel_45cf59>>(
+        s->parallel_for<dpct_kernel_name<class dsa_prep_win_kernel_c20489>>(
             sycl::nd_range<3>(sycl::range(1, 1, 2 * T + 1) *
                                   sycl::range(1, 1, 512),
                               sycl::range(1, 1, 512)),
@@ -9652,7 +9729,7 @@ void dsa_score2_launch(int p, int blocks, const float *iq, const float *pooled,
             sycl::ext::oneapi::experimental::use_root_sync};
 
         s->parallel_for<dpct_kernel_name<
-            class dsa_score2_kernel_f402c2, dpct_kernel_scalar<QR>,
+            class dsa_score2_kernel_8e4706, dpct_kernel_scalar<QR>,
             dpct_kernel_scalar<L>, dpct_kernel_scalar<2>>>(
             sycl::nd_range<3>(sycl::range(1, 1, blocks) *
                                   sycl::range(1, 1, 256),
@@ -9666,7 +9743,7 @@ void dsa_score2_launch(int p, int blocks, const float *iq, const float *pooled,
             sycl::ext::oneapi::experimental::use_root_sync};
 
         s->parallel_for<dpct_kernel_name<
-            class dsa_score2_kernel_c01113, dpct_kernel_scalar<QR>,
+            class dsa_score2_kernel_afec9e, dpct_kernel_scalar<QR>,
             dpct_kernel_scalar<L>, dpct_kernel_scalar<1>>>(
             sycl::nd_range<3>(sycl::range(1, 1, blocks) *
                                   sycl::range(1, 1, 256),
@@ -9713,7 +9790,7 @@ void dsa_score(const float *iq, const float *pooled, const float *iw,
             sycl::local_accessor<uint8_t, 1> dpct_local_acc_ct1(
                 sycl::range(smem), cgh);
 
-            cgh.parallel_for<dpct_kernel_name<class dsa_score_kernel_7201a4>>(
+            cgh.parallel_for<dpct_kernel_name<class dsa_score_kernel_32194d>>(
                 sycl::nd_range<3>(sycl::range(1, 1, (n_pools + 7) / 8) *
                                       sycl::range(1, 1, 256),
                                   sycl::range(1, 1, 256)),
@@ -9748,7 +9825,7 @@ void dsa_score_rows(const DsaScoreRows &a, int n, int key_dim, int idx_heads,
                 sycl::range(smem), cgh);
 
             cgh.parallel_for<
-                dpct_kernel_name<class dsa_score_rows_kernel_3472f1>>(
+                dpct_kernel_name<class dsa_score_rows_kernel_c02480>>(
                 sycl::nd_range<3>(
                     sycl::range(1, (unsigned)n, (unsigned)((most + 7) / 8)) *
                         sycl::range(1, 1, 256),
@@ -9774,7 +9851,7 @@ void dsa_select(const float *score, int n_vis, int kpool, int top_pools,
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class dsa_select_kernel_5019d1>>(
+        s->parallel_for<dpct_kernel_name<class dsa_select_kernel_56222d>>(
             sycl::nd_range<3>(sycl::range(1, 1, 1024), sycl::range(1, 1, 1024)),
             exp_props, [=](sycl::nd_item<3> item_ct1) {
                 dsa_select_kernel(score, n_vis, kpool, top_pools, n_sel, pos,
@@ -9827,7 +9904,7 @@ void dsa_select_rows(const DsaSelectRows &a, int n, int kpool,
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class dsa_select_rows_kernel_4faf55>>(
+        s->parallel_for<dpct_kernel_name<class dsa_select_rows_kernel_e11938>>(
             sycl::nd_range<3>(sycl::range(1, 1, n) * sycl::range(1, 1, 1024),
                               sycl::range(1, 1, 1024)),
             exp_props, [=](sycl::nd_item<3> item_ct1) {
@@ -9922,7 +9999,7 @@ void dsa_select_all(int n_vis, int kpool, int n_sel, int pos, int *cells,
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class dsa_select_all_kernel_261641>>(
+        s->parallel_for<dpct_kernel_name<class dsa_select_all_kernel_da6735>>(
             sycl::nd_range<3>(sycl::range(1, 1, (n_sel + 255) / 256) *
                                   sycl::range(1, 1, 256),
                               sycl::range(1, 1, 256)),
@@ -9943,7 +10020,7 @@ void dsa_select_all_win(int p0, int t_count, int kpool, int tail,
             sycl::ext::oneapi::experimental::use_root_sync};
 
         s->parallel_for<
-            dpct_kernel_name<class dsa_select_all_win_kernel_28d42d>>(
+            dpct_kernel_name<class dsa_select_all_win_kernel_bd8c00>>(
             sycl::nd_range<3>(sycl::range(1, t_count, (max_n_sel + 255) / 256) *
                                   sycl::range(1, 1, 256),
                               sycl::range(1, 1, 256)),
@@ -10031,7 +10108,7 @@ static void launch_headwise_gemv_cols_nc(int blocks, const uint16_t *W,
             sycl::ext::oneapi::experimental::use_root_sync};
 
         s->parallel_for<
-            dpct_kernel_name<class headwise_gemv_cols_kernel_3bda99,
+            dpct_kernel_name<class headwise_gemv_cols_kernel_c306fa,
                              dpct_kernel_scalar<NC>, dpct_kernel_scalar<true>>>(
             sycl::nd_range<3>(sycl::range(1, 1, blocks) *
                                   sycl::range(1, 1, 256),
@@ -10045,7 +10122,7 @@ static void launch_headwise_gemv_cols_nc(int blocks, const uint16_t *W,
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class headwise_gemv_cols_kernel_28ac47,
+        s->parallel_for<dpct_kernel_name<class headwise_gemv_cols_kernel_f31ce5,
                                          dpct_kernel_scalar<NC>,
                                          dpct_kernel_scalar<false>>>(
             sycl::nd_range<3>(sycl::range(1, 1, blocks) *
@@ -10197,7 +10274,7 @@ bool mla_attend_batch(const float *q_abs, int64_t q_stride, const uint16_t *lat,
                 auto cells_t0_c_stride_ct3 = cells + t0 * c_stride;
 
                 cgh.parallel_for<
-                    dpct_kernel_name<class mla_split_mma_kernel_36a349>>(
+                    dpct_kernel_name<class mla_split_mma_kernel_5610f2>>(
                     sycl::nd_range<3>(
                         sycl::range(nt, (n_head + 15) / 16, MLA_NC) *
                             sycl::range(1, 1, 128),
@@ -10223,7 +10300,7 @@ bool mla_attend_batch(const float *q_abs, int64_t q_stride, const uint16_t *lat,
                 auto ctx_t0_ctx_stride_ct4 = ctx + t0 * ctx_stride;
 
                 cgh.parallel_for<
-                    dpct_kernel_name<class mla_combine_wide_kernel_cff015>>(
+                    dpct_kernel_name<class mla_combine_wide_kernel_88687f>>(
                     sycl::nd_range<3>(
                         sycl::range(nt, (kv_lora + 127) / 128, n_head) *
                             sycl::range(1, 1, 128),
@@ -10279,7 +10356,7 @@ bool mla_attend_rows(const float *q_abs, int64_t q_stride,
                 auto cells_t0_ct3 = cells[t0];
 
                 cgh.parallel_for<
-                    dpct_kernel_name<class mla_split_mma_kernel_c8939b>>(
+                    dpct_kernel_name<class mla_split_mma_kernel_f5262c>>(
                     sycl::nd_range<3>(
                         sycl::range(nt, (n_head + 15) / 16, MLA_NC) *
                             sycl::range(1, 1, 128),
@@ -10304,7 +10381,7 @@ bool mla_attend_rows(const float *q_abs, int64_t q_stride,
                 auto ctx_t0_ctx_stride_ct4 = ctx + t0 * ctx_stride;
 
                 cgh.parallel_for<
-                    dpct_kernel_name<class mla_combine_wide_kernel_a02ecd>>(
+                    dpct_kernel_name<class mla_combine_wide_kernel_448990>>(
                     sycl::nd_range<3>(
                         sycl::range(nt, (kv_lora + 127) / 128, n_head) *
                             sycl::range(1, 1, 128),
@@ -10388,7 +10465,7 @@ static bool mla_split_attend(const float *q_abs, const uint16_t *lat,
             auto part_ct7 = part;                                              \
             auto lat_q8_ct8 = lat_q8;                                          \
             cgh.parallel_for<dpct_kernel_name<                                 \
-                class mla_split2_kernel_727b77, dpct_kernel_scalar<H>,         \
+                class mla_split2_kernel_20095b, dpct_kernel_scalar<H>,         \
                 dpct_kernel_scalar<L>, dpct_kernel_scalar<V>>>(                \
                 sycl::nd_range<3>(grid * sycl::range(1, 1, 256),               \
                                   sycl::range(1, 1, 256)),                     \
@@ -10417,7 +10494,7 @@ static bool mla_split_attend(const float *q_abs, const uint16_t *lat,
             auto exp_props = sycl::ext::oneapi::experimental::properties{
                 sycl::ext::oneapi::experimental::use_root_sync};
 
-            s->parallel_for<dpct_kernel_name<class mla_combine2_kernel_ed9355>>(
+            s->parallel_for<dpct_kernel_name<class mla_combine2_kernel_4ac655>>(
                 sycl::nd_range<3>(
                     sycl::range(1, (kv_lora + 127) / 128, n_head) *
                         sycl::range(1, 1, 128),
@@ -10429,7 +10506,7 @@ static bool mla_split_attend(const float *q_abs, const uint16_t *lat,
             auto exp_props = sycl::ext::oneapi::experimental::properties{
                 sycl::ext::oneapi::experimental::use_root_sync};
 
-            s->parallel_for<dpct_kernel_name<class mla_combine_kernel_30b416>>(
+            s->parallel_for<dpct_kernel_name<class mla_combine_kernel_231974>>(
                 sycl::nd_range<3>(sycl::range(1, 1, n_head) *
                                       sycl::range(1, 1, 256),
                                   sycl::range(1, 1, 256)),
@@ -10448,7 +10525,7 @@ static bool mla_split_attend(const float *q_abs, const uint16_t *lat,
                     sycl::range(smem), cgh);
 
                 cgh.parallel_for<
-                    dpct_kernel_name<class mla_split_kernel_f48c1e>>(
+                    dpct_kernel_name<class mla_split_kernel_d3e9c3>>(
                     sycl::nd_range<3>(
                         sycl::range(1, (n_head + MLA_HPB - 1) / MLA_HPB,
                                     n_chunks) *
@@ -10470,7 +10547,7 @@ static bool mla_split_attend(const float *q_abs, const uint16_t *lat,
             auto exp_props = sycl::ext::oneapi::experimental::properties{
                 sycl::ext::oneapi::experimental::use_root_sync};
 
-            s->parallel_for<dpct_kernel_name<class mla_combine_kernel_e9ca91>>(
+            s->parallel_for<dpct_kernel_name<class mla_combine_kernel_8102a3>>(
                 sycl::nd_range<3>(sycl::range(1, 1, n_head) *
                                       sycl::range(1, 1, 256),
                                   sycl::range(1, 1, 256)),
@@ -10488,7 +10565,7 @@ static bool mla_split_attend(const float *q_abs, const uint16_t *lat,
             sycl::local_accessor<uint8_t, 1> dpct_local_acc_ct1(
                 sycl::range(((size_t)kv_lora + n_sel) * sizeof(float)), cgh);
 
-            cgh.parallel_for<dpct_kernel_name<class mla_attn_kernel_28fee7>>(
+            cgh.parallel_for<dpct_kernel_name<class mla_attn_kernel_31b2d2>>(
                 sycl::nd_range<3>(sycl::range(1, 1, n_head) *
                                       sycl::range(1, 1, 256),
                                   sycl::range(1, 1, 256)),
@@ -10537,7 +10614,7 @@ void mla(const float *q, const uint16_t *wk_b, const uint16_t *wv_b,
                 sycl::local_accessor<uint8_t, 1> dpct_local_acc_ct1(
                     sycl::range(smem), cgh);
 
-                cgh.parallel_for<dpct_kernel_name<class mla_kernel_8b0a9f>>(
+                cgh.parallel_for<dpct_kernel_name<class mla_kernel_b1c694>>(
                     sycl::nd_range<3>(sycl::range(1, 1, n_head) *
                                           sycl::range(1, 1, 256),
                                       sycl::range(1, 1, 256)),
@@ -10575,7 +10652,7 @@ void mla(const float *q, const uint16_t *wk_b, const uint16_t *wv_b,
                 sycl::local_accessor<uint8_t, 1> dpct_local_acc_ct1(
                     sycl::range(smem), cgh);
 
-                cgh.parallel_for<dpct_kernel_name<class mla_kernel_a6f8f0>>(
+                cgh.parallel_for<dpct_kernel_name<class mla_kernel_29ac8e>>(
                     sycl::nd_range<3>(sycl::range(1, 1, n_head) *
                                           sycl::range(1, 1, 256),
                                       sycl::range(1, 1, 256)),
@@ -10601,7 +10678,7 @@ void mla(const float *q, const uint16_t *wk_b, const uint16_t *wv_b,
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class headwise_gemv_kernel_bcb327>>(
+        s->parallel_for<dpct_kernel_name<class headwise_gemv_kernel_523bf3>>(
             sycl::nd_range<3>(sycl::range(1, 1, n_head * kv_lora / 32) *
                                   sycl::range(1, 1, 256),
                               sycl::range(1, 1, 256)),
@@ -10618,7 +10695,7 @@ void mla(const float *q, const uint16_t *wk_b, const uint16_t *wv_b,
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class headwise_gemv_kernel_8d6bd9>>(
+        s->parallel_for<dpct_kernel_name<class headwise_gemv_kernel_e4ed21>>(
             sycl::nd_range<3>(sycl::range(1, 1, n_head * v_head / 32) *
                                   sycl::range(1, 1, 256),
                               sycl::range(1, 1, 256)),
@@ -10638,7 +10715,7 @@ void swiglu_q8(const float *gate, const float *up, float limit, int n, void *hq,
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class swiglu_q8_kernel_a85b98>>(
+        s->parallel_for<dpct_kernel_name<class swiglu_q8_kernel_c7e3c5>>(
             sycl::nd_range<3>(sycl::range(1, 1, (n + 255) / 256) *
                                   sycl::range(1, 1, 256),
                               sycl::range(1, 1, 256)),
@@ -10765,7 +10842,7 @@ void moe_route(const float *logits, const float *bias, int n_expert, int k,
             sycl::ext::oneapi::experimental::use_root_sync};
         dpct::has_capability_or_fail(s->get_device(), {sycl::aspect::fp64});
 
-        s->parallel_for<dpct_kernel_name<class moe_route_kernel_53fab0,
+        s->parallel_for<dpct_kernel_name<class moe_route_kernel_93162b,
                                          dpct_kernel_scalar<true>>>(
             sycl::nd_range<3>(sycl::range(1, 1, blocks) *
                                   sycl::range(1, 1, ROUTE_THREADS),
@@ -10781,7 +10858,7 @@ void moe_route(const float *logits, const float *bias, int n_expert, int k,
             sycl::ext::oneapi::experimental::use_root_sync};
         dpct::has_capability_or_fail(s->get_device(), {sycl::aspect::fp64});
 
-        s->parallel_for<dpct_kernel_name<class moe_route_kernel_35a12e,
+        s->parallel_for<dpct_kernel_name<class moe_route_kernel_e63b94,
                                          dpct_kernel_scalar<false>>>(
             sycl::nd_range<3>(sycl::range(1, 1, blocks) *
                                   sycl::range(1, 1, ROUTE_THREADS),
@@ -10808,7 +10885,7 @@ void moe_wait(const MoeDev &d, int n_embd, dpct::queue_ptr s) {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class moe_wait_kernel_2811c4>>(
+        s->parallel_for<dpct_kernel_name<class moe_wait_kernel_7211e0>>(
             sycl::nd_range<3>(sycl::range(1, 1, 256), sycl::range(1, 1, 256)),
             exp_props, [=](sycl::nd_item<3> item_ct1) {
                 moe_wait_kernel(d, n_embd);
@@ -10826,7 +10903,7 @@ void moe_cpu_wait_streams(const MoeDev &d, int n_embd, const float *post,
             sycl::ext::oneapi::experimental::use_root_sync};
 
         s->parallel_for<
-            dpct_kernel_name<class moe_cpu_wait_streams_kernel_56f3dd>>(
+            dpct_kernel_name<class moe_cpu_wait_streams_kernel_12cf45>>(
             sycl::nd_range<3>(sycl::range(1, 1, 1024), sycl::range(1, 1, 1024)),
             exp_props, [=](sycl::nd_item<3> item_ct1) {
                 moe_cpu_wait_streams_kernel(d, n_embd, post, R, hc);
@@ -10845,7 +10922,7 @@ void moe_cpu_wait(const MoeDev &d, int n_embd, float *out, dpct::queue_ptr s) {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class moe_cpu_wait_kernel_370423>>(
+        s->parallel_for<dpct_kernel_name<class moe_cpu_wait_kernel_6b3543>>(
             sycl::nd_range<3>(sycl::range(1, 1, 256), sycl::range(1, 1, 256)),
             exp_props, [=](sycl::nd_item<3> item_ct1) {
                 moe_cpu_wait_kernel(d, n_embd, out);
@@ -10878,7 +10955,7 @@ void moe_prefetch(const MoeDev &d, size_t blob_bytes, dpct::queue_ptr s) {
             auto blob_bytes_ct1 = (blob_bytes + 15) / 16;
 
             cgh.parallel_for<
-                dpct_kernel_name<class moe_prefetch_kernel_b22f80>>(
+                dpct_kernel_name<class moe_prefetch_kernel_cc096a>>(
                 sycl::nd_range<3>(sycl::range(1, 1,
                                               blocks_env > 0
                                                   ? blocks_env
@@ -10919,7 +10996,7 @@ void moe_pf_need(const MoeDev &d, unsigned int *need, dpct::queue_ptr s) {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class moe_pf_need_kernel_3843d1>>(
+        s->parallel_for<dpct_kernel_name<class moe_pf_need_kernel_2d2cda>>(
             sycl::nd_range<3>(sycl::range(1, 1, 1), sycl::range(1, 1, 1)),
             exp_props, [=](sycl::nd_item<3> item_ct1) {
                 moe_pf_need_kernel(d.pf_n, d.seq, need);
@@ -10934,7 +11011,7 @@ void moe_pf_wait(const unsigned int *need, const unsigned int *flag,
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class moe_pf_wait_kernel_6d4c9a>>(
+        s->parallel_for<dpct_kernel_name<class moe_pf_wait_kernel_3e35a7>>(
             sycl::nd_range<3>(sycl::range(1, 1, 1), sycl::range(1, 1, 1)),
             exp_props, [=](sycl::nd_item<3> item_ct1) {
                 moe_pf_wait_kernel(need, flag);
@@ -10960,7 +11037,7 @@ void moe_fetch(const MoeDev &d, int k, size_t blob_bytes, dpct::queue_ptr s) {
         s->submit([&](sycl::handler &cgh) {
             auto blob_bytes_ct2 = (blob_bytes + 15) / 16;
 
-            cgh.parallel_for<dpct_kernel_name<class moe_fetch_kernel_83b84f>>(
+            cgh.parallel_for<dpct_kernel_name<class moe_fetch_kernel_ea6c4a>>(
                 sycl::nd_range<3>(sycl::range(1, 1, blocks) *
                                       sycl::range(1, 1, 256),
                                   sycl::range(1, 1, 256)),
@@ -10992,7 +11069,7 @@ void moe_fetch_win(const unsigned long long *fetch_src,
             auto blob_bytes_ct3 = (blob_bytes + 15) / 16;
 
             cgh.parallel_for<
-                dpct_kernel_name<class moe_fetch_win_kernel_265d2e>>(
+                dpct_kernel_name<class moe_fetch_win_kernel_2cabc2>>(
                 sycl::nd_range<3>(sycl::range(1, 1, blocks) *
                                       sycl::range(1, 1, 256),
                                   sycl::range(1, 1, 256)),
@@ -11022,7 +11099,7 @@ void moe_wait_fetch(const MoeDev &d, int n_embd, int k, size_t blob_bytes,
             auto blob_bytes_ct3 = (blob_bytes + 15) / 16;
 
             cgh.parallel_for<
-                dpct_kernel_name<class moe_wait_fetch_kernel_c73364>>(
+                dpct_kernel_name<class moe_wait_fetch_kernel_8be00a>>(
                 sycl::nd_range<3>(sycl::range(1, 1, sms) *
                                       sycl::range(1, 1, 256),
                                   sycl::range(1, 1, 256)),
@@ -11042,7 +11119,7 @@ void moe_cpu_wait_rows(const CpuWaitRows &w, int n, int n_embd,
             sycl::ext::oneapi::experimental::use_root_sync};
 
         s->parallel_for<
-            dpct_kernel_name<class moe_cpu_wait_rows_kernel_ffcc67>>(
+            dpct_kernel_name<class moe_cpu_wait_rows_kernel_93e707>>(
             sycl::nd_range<3>(sycl::range(1, 1, n) * sycl::range(1, 1, 256),
                               sycl::range(1, 1, 256)),
             exp_props, [=](sycl::nd_item<3> item_ct1) {
@@ -11198,7 +11275,7 @@ void moe_gate_up(int gu_type, const MoeDev &d_in, int k, int n_embd, int n_ff,
             auto SH_ct9 = SH;                                                  \
             auto n_ff_sh_ct10 = n_ff_sh;                                       \
             auto sh_out_ct11 = sh_out;                                         \
-            cgh.parallel_for<dpct_kernel_name<class moe_gate_up_kernel_29b73e, \
+            cgh.parallel_for<dpct_kernel_name<class moe_gate_up_kernel_9b410a, \
                                               dpct_kernel_scalar<T>>>(         \
                 sycl::nd_range<3>(grid * sycl::range(1, 1, GU_WARPS * 32),     \
                                   sycl::range(1, 1, GU_WARPS * 32)),           \
@@ -11288,7 +11365,7 @@ bool rows_experts(int gu_type, int d_type, const uint8_t *base, size_t stride,
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class rows_q8_kernel_2e6e68>>(
+        s->parallel_for<dpct_kernel_name<class rows_q8_kernel_cb44cb>>(
             sycl::nd_range<3>(
                 sycl::range(
                     1, 1,
@@ -11324,7 +11401,7 @@ bool rows_experts(int gu_type, int d_type, const uint8_t *base, size_t stride,
             
             
 
-            cgh.parallel_for<dpct_kernel_name<class rows_gate_up_kernel_2dd466,
+            cgh.parallel_for<dpct_kernel_name<class rows_gate_up_kernel_9aa288,
                                               dpct_kernel_scalar<16>>>(
                 sycl::nd_range<3>(ggu * sycl::range(1, 1, GU_WARPS * 32),
                                   sycl::range(1, 1, GU_WARPS * 32)),
@@ -11357,7 +11434,7 @@ bool rows_experts(int gu_type, int d_type, const uint8_t *base, size_t stride,
             
             
 
-            cgh.parallel_for<dpct_kernel_name<class rows_gate_up_kernel_dd6461,
+            cgh.parallel_for<dpct_kernel_name<class rows_gate_up_kernel_835133,
                                               dpct_kernel_scalar<18>>>(
                 sycl::nd_range<3>(ggu * sycl::range(1, 1, GU_WARPS * 32),
                                   sycl::range(1, 1, GU_WARPS * 32)),
@@ -11390,7 +11467,7 @@ bool rows_experts(int gu_type, int d_type, const uint8_t *base, size_t stride,
             
             
 
-            cgh.parallel_for<dpct_kernel_name<class rows_gate_up_kernel_f00625,
+            cgh.parallel_for<dpct_kernel_name<class rows_gate_up_kernel_918dec,
                                               dpct_kernel_scalar<19>>>(
                 sycl::nd_range<3>(ggu * sycl::range(1, 1, GU_WARPS * 32),
                                   sycl::range(1, 1, GU_WARPS * 32)),
@@ -11408,7 +11485,7 @@ bool rows_experts(int gu_type, int d_type, const uint8_t *base, size_t stride,
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class rows_swiglu_q8_kernel_7620cf>>(
+        s->parallel_for<dpct_kernel_name<class rows_swiglu_q8_kernel_c32af8>>(
             sycl::nd_range<3>(
                 sycl::range(
                     1, 1,
@@ -11442,7 +11519,7 @@ bool rows_experts(int gu_type, int d_type, const uint8_t *base, size_t stride,
             
             
 
-            cgh.parallel_for<dpct_kernel_name<class rows_down_kernel_3908bb,
+            cgh.parallel_for<dpct_kernel_name<class rows_down_kernel_fd0d92,
                                               dpct_kernel_scalar<16>>>(
                 sycl::nd_range<3>(gdn * sycl::range(1, 1, GU_WARPS * 32),
                                   sycl::range(1, 1, GU_WARPS * 32)),
@@ -11475,7 +11552,7 @@ bool rows_experts(int gu_type, int d_type, const uint8_t *base, size_t stride,
             
             
 
-            cgh.parallel_for<dpct_kernel_name<class rows_down_kernel_af641c,
+            cgh.parallel_for<dpct_kernel_name<class rows_down_kernel_3f93c9,
                                               dpct_kernel_scalar<19>>>(
                 sycl::nd_range<3>(gdn * sycl::range(1, 1, GU_WARPS * 32),
                                   sycl::range(1, 1, GU_WARPS * 32)),
@@ -11508,7 +11585,7 @@ bool rows_experts(int gu_type, int d_type, const uint8_t *base, size_t stride,
             
             
 
-            cgh.parallel_for<dpct_kernel_name<class rows_down_kernel_6971dd,
+            cgh.parallel_for<dpct_kernel_name<class rows_down_kernel_5edca8,
                                               dpct_kernel_scalar<18>>>(
                 sycl::nd_range<3>(gdn * sycl::range(1, 1, GU_WARPS * 32),
                                   sycl::range(1, 1, GU_WARPS * 32)),
@@ -11562,7 +11639,7 @@ void moe_down(int d_type, const MoeDev &d_in, int k, int n_embd, int n_ff,
             auto H_ct5 = H;                                                    \
             auto sh_out_ct6 = sh_out;                                          \
             auto out_ct7 = out;                                                \
-            cgh.parallel_for<dpct_kernel_name<class moe_down_kernel_2035dc,    \
+            cgh.parallel_for<dpct_kernel_name<class moe_down_kernel_5b8d3a,    \
                                               dpct_kernel_scalar<T>>>(         \
                 sycl::nd_range<3>(sycl::range(1, 1, blocks) *                  \
                                       sycl::range(1, 1, 256),                  \
@@ -11600,7 +11677,7 @@ void keep_busy(unsigned n, unsigned *sink, dpct::queue_ptr s) {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class keep_busy_kernel_a16027>>(
+        s->parallel_for<dpct_kernel_name<class keep_busy_kernel_a679d9>>(
             sycl::nd_range<3>(sycl::range(1, 1, 32), sycl::range(1, 1, 32)),
             exp_props, [=](sycl::nd_item<3> item_ct1) {
                 keep_busy_kernel(n, sink);
@@ -11969,7 +12046,7 @@ bool moe_win_experts(int gu_type, int d_type, const MoeWin &w,
             sycl::ext::oneapi::experimental::use_root_sync};
 
         s->parallel_for<
-            dpct_kernel_name<class moe_win_group_par_kernel_13ee7c>>(
+            dpct_kernel_name<class moe_win_group_par_kernel_dbb3da>>(
             sycl::nd_range<3>(sycl::range(1, 1, kWinEnt),
                               sycl::range(1, 1, kWinEnt)),
             exp_props, [=](sycl::nd_item<3> item_ct1) {
@@ -11979,7 +12056,7 @@ bool moe_win_experts(int gu_type, int d_type, const MoeWin &w,
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class moe_win_group_kernel_91a0ce>>(
+        s->parallel_for<dpct_kernel_name<class moe_win_group_kernel_559452>>(
             sycl::nd_range<3>(sycl::range(1, 1, 32), sycl::range(1, 1, 32)),
             exp_props, [=](sycl::nd_item<3> item_ct1) {
                 moe_win_group_kernel(w);
@@ -11996,7 +12073,7 @@ bool moe_win_experts(int gu_type, int d_type, const MoeWin &w,
             sycl::ext::oneapi::experimental::use_root_sync};                   \
         s->submit([&](sycl::handler &cgh) {                                    \
             const MoeWin w_ct0 = w;                                            \
-            cgh.parallel_for<dpct_kernel_name<class moe_win_gu_kernel_ae2fdd,  \
+            cgh.parallel_for<dpct_kernel_name<class moe_win_gu_kernel_1109b4,  \
                                               dpct_kernel_scalar<T>>>(         \
                 sycl::nd_range<3>(ggu * sycl::range(1, 1, GU_WARPS * 32),      \
                                   sycl::range(1, 1, GU_WARPS * 32)),           \
@@ -12021,7 +12098,7 @@ bool moe_win_experts(int gu_type, int d_type, const MoeWin &w,
         s->submit([&](sycl::handler &cgh) {                                    \
             const MoeWin w_ct0 = w;                                            \
             cgh.parallel_for<dpct_kernel_name<                                 \
-                class moe_win_down_kernel_f6f3e6, dpct_kernel_scalar<T>>>(     \
+                class moe_win_down_kernel_53becf, dpct_kernel_scalar<T>>>(     \
                 sycl::nd_range<3>(gdn * sycl::range(1, 1, 256),                \
                                   sycl::range(1, 1, 256)),                     \
                 exp_props,                                                     \
@@ -12041,7 +12118,7 @@ bool moe_win_experts(int gu_type, int d_type, const MoeWin &w,
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class moe_win_combine_kernel_bcfaf3>>(
+        s->parallel_for<dpct_kernel_name<class moe_win_combine_kernel_5b0ddb>>(
             sycl::nd_range<3>(sycl::range(1, (unsigned)w.T,
                                           (unsigned)((w.n_embd + 255) / 256)) *
                                   sycl::range(1, 1, 256),
@@ -12060,7 +12137,7 @@ void moe_win_group(const MoeWin &w, dpct::queue_ptr s, bool par) {
             sycl::ext::oneapi::experimental::use_root_sync};
 
         s->parallel_for<
-            dpct_kernel_name<class moe_win_group_par_kernel_8c4400>>(
+            dpct_kernel_name<class moe_win_group_par_kernel_6ea1f8>>(
             sycl::nd_range<3>(sycl::range(1, 1, kWinEnt),
                               sycl::range(1, 1, kWinEnt)),
             exp_props, [=](sycl::nd_item<3> item_ct1) {
@@ -12070,7 +12147,7 @@ void moe_win_group(const MoeWin &w, dpct::queue_ptr s, bool par) {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class moe_win_group_kernel_579c86>>(
+        s->parallel_for<dpct_kernel_name<class moe_win_group_kernel_14c185>>(
             sycl::nd_range<3>(sycl::range(1, 1, 32), sycl::range(1, 1, 32)),
             exp_props, [=](sycl::nd_item<3> item_ct1) {
                 moe_win_group_kernel(w);
@@ -12191,7 +12268,7 @@ void moe_win_group_split(const MoeWinSplit &w, dpct::queue_ptr s) {
             sycl::ext::oneapi::experimental::use_root_sync};
 
         s->parallel_for<
-            dpct_kernel_name<class moe_win_group_split_kernel_91ae78>>(
+            dpct_kernel_name<class moe_win_group_split_kernel_316bc5>>(
             sycl::nd_range<3>(sycl::range(1, 1, 32), sycl::range(1, 1, 32)),
             exp_props, [=](sycl::nd_item<3> item_ct1) {
                 moe_win_group_split_kernel(w);
@@ -12217,7 +12294,7 @@ void tab_update(unsigned long long *tab, const int *keys,
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class tab_update_kernel_2090ad>>(
+        s->parallel_for<dpct_kernel_name<class tab_update_kernel_2f478c>>(
             sycl::nd_range<3>(sycl::range(1, 1, (n + 255) / 256) *
                                   sycl::range(1, 1, 256),
                               sycl::range(1, 1, 256)),
@@ -12240,7 +12317,7 @@ void mtp_in(const float *emb, const float *h, const float *enorm,
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class mtp_in_kernel_a35047,
+        s->parallel_for<dpct_kernel_name<class mtp_in_kernel_f7084e,
                                          dpct_kernel_scalar<4>>>(
             sycl::nd_range<3>(sycl::range(1, 1, 1024), sycl::range(1, 1, 1024)),
             exp_props,
@@ -12254,7 +12331,7 @@ void mtp_in(const float *emb, const float *h, const float *enorm,
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class mtp_in_kernel_137691,
+        s->parallel_for<dpct_kernel_name<class mtp_in_kernel_1128c4,
                                          dpct_kernel_scalar<8>>>(
             sycl::nd_range<3>(sycl::range(1, 1, 1024), sycl::range(1, 1, 1024)),
             exp_props,
@@ -12277,7 +12354,7 @@ void rms_q8(float *h, const float *add, const float *w, float eps, int n,
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class rms_q8_kernel_48882e,
+        s->parallel_for<dpct_kernel_name<class rms_q8_kernel_f68386,
                                          dpct_kernel_scalar<4>>>(
             sycl::nd_range<3>(sycl::range(1, 1, 1024), sycl::range(1, 1, 1024)),
             exp_props,
@@ -12290,7 +12367,7 @@ void rms_q8(float *h, const float *add, const float *w, float eps, int n,
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class rms_q8_kernel_9bba7b,
+        s->parallel_for<dpct_kernel_name<class rms_q8_kernel_fbd41c,
                                          dpct_kernel_scalar<8>>>(
             sycl::nd_range<3>(sycl::range(1, 1, 1024), sycl::range(1, 1, 1024)),
             exp_props,
@@ -12312,7 +12389,7 @@ void skip_gate(const volatile int *host_from, int t, int *flag,
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class skip_gate_kernel_83f2fa>>(
+        s->parallel_for<dpct_kernel_name<class skip_gate_kernel_54ba4d>>(
             sycl::nd_range<3>(sycl::range(1, 1, 1), sycl::range(1, 1, 1)),
             exp_props, [=](sycl::nd_item<3> item_ct1) {
                 skip_gate_kernel(host_from, t, flag);
@@ -12366,7 +12443,7 @@ void prov_tag(int *prov, int serial, dpct::queue_ptr s) {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class prov_tag_kernel_2b6150>>(
+        s->parallel_for<dpct_kernel_name<class prov_tag_kernel_c7f599>>(
             sycl::nd_range<3>(sycl::range(1, 1, 1), sycl::range(1, 1, 1)),
             exp_props, [=](sycl::nd_item<3> item_ct1) {
                 prov_tag_kernel(prov, serial);
@@ -12384,7 +12461,7 @@ void prov_commit(int *prov, int serial, int T, int keep, int l0, int l1,
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class prov_commit_kernel_96d721>>(
+        s->parallel_for<dpct_kernel_name<class prov_commit_kernel_74b6ed>>(
             sycl::nd_range<3>(sycl::range(1, 1, (n + 127) / 128) *
                                   sycl::range(1, 1, 128),
                               sycl::range(1, 1, 128)),
@@ -12402,7 +12479,7 @@ void embed_tok(const void *table, int type, int n_rows, const int *tok,
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class embed_tok_kernel_81358f>>(
+        s->parallel_for<dpct_kernel_name<class embed_tok_kernel_f27f94>>(
             sycl::nd_range<3>(sycl::range(1, 1, (n_embd + 255) / 256) *
                                   sycl::range(1, 1, 256),
                               sycl::range(1, 1, 256)),
@@ -12425,7 +12502,7 @@ void argmax(const float *x, int n, int *out, dpct::queue_ptr s, const int *map,
         s->submit([&](sycl::handler &cgh) {
             auto g_argmax_nonfinite_ptr_ct1 = g_argmax_nonfinite.get_ptr();
 
-            cgh.parallel_for<dpct_kernel_name<class argmax_kernel_51efac>>(
+            cgh.parallel_for<dpct_kernel_name<class argmax_kernel_9311ba>>(
                 sycl::nd_range<3>(sycl::range(1, 1, 1024),
                                   sycl::range(1, 1, 1024)),
                 exp_props,
@@ -12546,7 +12623,7 @@ void argmax_pair(const float *x, int n, int *out, dpct::queue_ptr s) {
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class argmax_pair_kernel_c6de7f>>(
+        s->parallel_for<dpct_kernel_name<class argmax_pair_kernel_9dc101>>(
             sycl::nd_range<3>(sycl::range(1, 1, 1024), sycl::range(1, 1, 1024)),
             exp_props,
             [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
@@ -12562,7 +12639,7 @@ void argmax_join(const int *a, const int *b, int c0, int *out,
         auto exp_props = sycl::ext::oneapi::experimental::properties{
             sycl::ext::oneapi::experimental::use_root_sync};
 
-        s->parallel_for<dpct_kernel_name<class argmax_join_kernel_6141a4>>(
+        s->parallel_for<dpct_kernel_name<class argmax_join_kernel_3b2fdd>>(
             sycl::nd_range<3>(sycl::range(1, 1, 1), sycl::range(1, 1, 1)),
             exp_props, [=](sycl::nd_item<3> item_ct1) {
                 argmax_join_kernel(a, b, c0, out);

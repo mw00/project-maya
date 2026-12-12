@@ -173,6 +173,257 @@ template <int NC, bool VEC> void bf16_mv_kernel_wrapper(const BfJobs J) {
         });
 }
 
+// bf16_mv_kernel with R rows a warp (VEC only): grid (max rows / (8 R), jobs).  A step's activations - NC columns of 8
+// floats a lane - are loaded once for the warp's R rows instead of once a row: with several columns the stock kernel
+// moves ~32 NC bytes of activations for 16 of weights a lane a step.  Each (row, column) sum is bf16_mv_kernel's
+// fmaf chain in the same order and its warp_sum, so the same bits (MAYA_DS4_BF16_ROWS, mv_launch)
+// a weight row's 16 bytes streamed past the caches on NVIDIA (the activations stay in L1); a plain load on AMD
+__dpct_inline__ sycl::uint4 bf_ldcs(const uint16_t *p) {
+#if defined(MAYA_USE_HIP)
+    return *(const uint4*) p;
+#else
+    /* DPCT1098: The '*' expression is used instead of the __ldcs call. These two expressions do not provide the exact same functionality. Check the generated code for potential precision and/or performance issues. */
+    return *(const sycl::uint4 *)p;
+#endif
+}
+template <int NC, int R>
+/* DPCT1110: The total declared local variable size in device function bf16_mv_rows_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
+void bf16_mv_rows_kernel(const BfJobs J) {
+    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    pdl_wait();
+    pdl_trigger();
+    const BfJob &b = J.j[item_ct1.get_group(1)];
+    const int row0 = (item_ct1.get_group(2) * kWarps +
+                      (item_ct1.get_local_id(2) >> 5)) *
+                     R,
+              lane = item_ct1.get_local_id(2) & 31;
+    if (row0 >= b.n) return;
+    const int nr = sycl::min(R, b.n - row0);
+    const uint16_t* w = (const uint16_t*) b.w + (size_t) row0 * b.ld;
+    float acc[R][NC];
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int c = 0; c < NC; ++c) acc[r][c] = 0.0f;
+    for (int i = lane * 8; i < b.k; i += 256) {
+        sycl::uint4 q[R];
+#pragma unroll
+        for (int r = 0; r < R; ++r)
+            if (r < nr) q[r] = bf_ldcs(w + (size_t) r * b.ld + i);
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (c < b.ncol) {
+                const sycl::float4 *xp =
+                    (const sycl::float4 *)(b.x + c * b.xcs + i);
+                /* DPCT1098: The '*' expression is used instead of the __ldg call. These two expressions do not provide the exact same functionality. Check the generated code for potential precision and/or performance issues. */
+                const sycl::float4 x0 = *xp, x1 = *(xp + 1);
+#pragma unroll
+                for (int r = 0; r < R; ++r)
+                    if (r < nr) {
+                        const float wf[8] = {
+                            sycl::bit_cast<float>(q[r].x() << 16),
+                            sycl::bit_cast<float>(q[r].x() & 0xffff0000u),
+                            sycl::bit_cast<float>(q[r].y() << 16),
+                            sycl::bit_cast<float>(q[r].y() & 0xffff0000u),
+                            sycl::bit_cast<float>(q[r].z() << 16),
+                            sycl::bit_cast<float>(q[r].z() & 0xffff0000u),
+                            sycl::bit_cast<float>(q[r].w() << 16),
+                            sycl::bit_cast<float>(q[r].w() & 0xffff0000u)};
+                        float a = acc[r][c];
+                        a = sycl::fma((float)(wf[0]), (float)(x0.x()), a);
+                        a = sycl::fma((float)(wf[1]), (float)(x0.y()), a);
+                        a = sycl::fma((float)(wf[2]), (float)(x0.z()), a);
+                        a = sycl::fma((float)(wf[3]), (float)(x0.w()), a);
+                        a = sycl::fma((float)(wf[4]), (float)(x1.x()), a);
+                        a = sycl::fma((float)(wf[5]), (float)(x1.y()), a);
+                        a = sycl::fma((float)(wf[6]), (float)(x1.z()), a);
+                        a = sycl::fma((float)(wf[7]), (float)(x1.w()), a);
+                        acc[r][c] = a;
+                    }
+            }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r)
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (r < nr && c < b.ncol) {
+                const float v = warp_sum(acc[r][c]);
+                if (lane == 0)
+                    b.y[c * b.ycs + row0 + r] = b.alpha * v + (b.bias != nullptr ? b.bias[row0 + r] : 0.0f);
+            }
+}
+
+// Auto generated SYCL kernel wrapper used to migration kernel function pointer.
+template <int NC, int R> void bf16_mv_rows_kernel_wrapper(const BfJobs J) {
+    sycl::queue queue = *dpct::kernel_launcher::_que;
+    unsigned int localMemSize = dpct::kernel_launcher::_local_mem_size;
+    sycl::nd_range<3> nr = dpct::kernel_launcher::_nr;
+
+    auto exp_props = sycl::ext::oneapi::experimental::properties{
+        sycl::ext::oneapi::experimental::use_root_sync};
+
+    queue.parallel_for<dpct_kernel_name<class bf16_mv_rows_kernel_, dpct_kernel_scalar<NC>, dpct_kernel_scalar<R>>>(
+        nr, exp_props,
+        [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
+            bf16_mv_rows_kernel<NC, R>(J);
+        });
+}
+
+// BF16 GEMVs of 3+ columns on the tensor cores (MAYA_DS4_BF16_TC=1, mv_launch): grid (max rows / 16, jobs), a CTA 16
+// rows, its 8 warps on strided 64-wide chunks of k, their partial sums added in warp order.  Each FP32 activation is
+// split into three BF16 parts (x = hi + mid + lo: FP32's 24 mantissa bits), so every BF16 x BF16 product is exact in
+// FP32; mma.sync m16n8k16 sums a chunk's 64 products, and the chunk's sums join the running ones with FP32 rounding
+// (the tensor cores' own adds are short).  The k order inside a chunk is the lanes' (any bijection works for a dot:
+// the weights' and the activations' fragments take the same one) so a lane's weights are 32 contiguous bytes.
+// Not bf16_mv_kernel's bits; its error against the exact sums is the same size (ds4_decode_bench).
+// (mma.sync: sm_80+, CUDA; elsewhere the kernel is empty and never launched - bf16_tc_dev)
+__dpct_inline__ void bf16x3_split(float u, float v, uint32_t &h, uint32_t &m,
+                                  uint32_t &l) {
+#if !defined(MAYA_USE_HIP) &&                                                  \
+    (!defined(DPCT_COMPATIBILITY_TEMP) || DPCT_COMPATIBILITY_TEMP >= 800)
+    /* DPCT1007: Migration of __float2bfloat16_rn is not supported. */
+    const sycl::ext::oneapi::bfloat16 uh = __float2bfloat16_rn(u),
+                                      vh = __float2bfloat16_rn(v);
+    const float ur = u - static_cast<float>(uh),
+                vr = v - static_cast<float>(vh);
+    /* DPCT1007: Migration of __float2bfloat16_rn is not supported. */
+    const sycl::ext::oneapi::bfloat16 um = __float2bfloat16_rn(ur),
+                                      vm = __float2bfloat16_rn(vr);
+    /* DPCT1007: Migration of __float2bfloat16_rn is not supported. */
+    const sycl::ext::oneapi::bfloat16
+        ul = __float2bfloat16_rn(ur - static_cast<float>(um)),
+        /* DPCT1007: Migration of __float2bfloat16_rn is not supported. */
+        vl = __float2bfloat16_rn(vr - static_cast<float>(vm));
+    /* DPCT1007: Migration of __bfloat16_as_ushort is not supported. */
+    h = (uint32_t)__bfloat16_as_ushort(uh) |
+        ((uint32_t)__bfloat16_as_ushort(vh) << 16);
+    /* DPCT1007: Migration of __bfloat16_as_ushort is not supported. */
+    m = (uint32_t)__bfloat16_as_ushort(um) |
+        ((uint32_t)__bfloat16_as_ushort(vm) << 16);
+    /* DPCT1007: Migration of __bfloat16_as_ushort is not supported. */
+    l = (uint32_t)__bfloat16_as_ushort(ul) |
+        ((uint32_t)__bfloat16_as_ushort(vl) << 16);
+#endif
+}
+__dpct_inline__ void mma_bf16_16816(float (&d)[4], uint32_t a0, uint32_t a1,
+                                    uint32_t a2, uint32_t a3, uint32_t b0,
+                                    uint32_t b1) {
+#if !defined(MAYA_USE_HIP) &&                                                  \
+    (!defined(DPCT_COMPATIBILITY_TEMP) || DPCT_COMPATIBILITY_TEMP >= 800)
+    /* DPCT1053: Migration of device assembly code is not supported. */
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                 "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+#endif
+}
+template <int NT> // column tiles of 8: 1 (up to 8 columns) or 2 (up to 16)
+/* DPCT1110: The total declared local variable size in device function bf16_tc_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
+void bf16_tc_kernel(const BfJobs J) {
+    auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
+    pdl_wait();
+    pdl_trigger();
+#if !defined(MAYA_USE_HIP) &&                                                  \
+    (!defined(DPCT_COMPATIBILITY_TEMP) || DPCT_COMPATIBILITY_TEMP >= 800)
+    auto &red = *sycl::ext::oneapi::group_local_memory_for_overwrite<
+        float[8][16][8 * NT]>(
+        sycl::ext::oneapi::this_work_item::get_work_group<3>());
+    const BfJob &b = J.j[item_ct1.get_group(1)];
+    const int row0 = item_ct1.get_group(2) * 16;
+    if (row0 >= b.n) return;   // (the CTA's)
+    const int lane = item_ct1.get_local_id(2) & 31,
+              wp = item_ct1.get_local_id(2) >> 5, g = lane >> 2, c = lane & 3;
+    const int ra = row0 + g, rb = row0 + g + 8;
+    const bool oka = ra < b.n, okb = rb < b.n;
+    const uint16_t *wa =
+        (const uint16_t *)b.w + (size_t)sycl::min(ra, b.n - 1) * b.ld + 16 * c;
+    const uint16_t *wb =
+        (const uint16_t *)b.w + (size_t)sycl::min(rb, b.n - 1) * b.ld + 16 * c;
+    float hi[NT][4], lo[NT][4];
+#pragma unroll
+    for (int t = 0; t < NT; ++t)
+#pragma unroll
+        for (int i = 0; i < 4; ++i) hi[t][i] = lo[t][i] = 0.0f;
+    for (int ch = wp; ch < b.k / 64; ch += 8) {
+        const int k0 = ch * 64;
+        sycl::uint4 A0 = sycl::uint4(0, 0, 0, 0), A1 = A0, B0 = A0, B1 = A0;
+        if (oka) A0 = bf_ldcs(wa + k0), A1 = bf_ldcs(wa + k0 + 8);
+        if (okb) B0 = bf_ldcs(wb + k0), B1 = bf_ldcs(wb + k0 + 8);
+        const uint32_t ar[8] = {
+            A0.x(), A0.y(), A0.z(), A0.w(),
+            A1.x(), A1.y(), A1.z(), A1.w()}; // row g: k0 + 16c .. + 15
+        const uint32_t br[8] = {B0.x(), B0.y(), B0.z(), B0.w(),
+                                B1.x(), B1.y(), B1.z(), B1.w()}; // row g + 8
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const int col = t * 8 + g;
+            float f[16];
+            if (col < b.ncol) {
+                const sycl::float4 *xp =
+                    (const sycl::float4 *)(b.x + (size_t)col * b.xcs + k0 +
+                                           16 * c);
+#pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    /* DPCT1098: The '*' expression is used instead of the __ldg call. These two expressions do not provide the exact same functionality. Check the generated code for potential precision and/or performance issues. */
+                    const sycl::float4 v = *(xp + q);
+                    f[4 * q] = v.x(), f[4 * q + 1] = v.y(),
+                          f[4 * q + 2] = v.z(), f[4 * q + 3] = v.w();
+                }
+            } else {
+#pragma unroll
+                for (int q = 0; q < 16; ++q) f[q] = 0.0f;
+            }
+            float ch_hi[4] = {0.0f, 0.0f, 0.0f, 0.0f}, ch_lo[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+            for (int st = 0; st < 4; ++st) {   // slots (2c, 2c+1) <- elements 4st, +1; (2c+8, 2c+9) <- 4st+2, +3
+                uint32_t h0, m0, l0, h1, m1, l1;
+                bf16x3_split(f[4 * st], f[4 * st + 1], h0, m0, l0);
+                bf16x3_split(f[4 * st + 2], f[4 * st + 3], h1, m1, l1);
+                const uint32_t a0 = ar[2 * st], a1 = br[2 * st], a2 = ar[2 * st + 1], a3 = br[2 * st + 1];
+                mma_bf16_16816(ch_hi, a0, a1, a2, a3, h0, h1);
+                mma_bf16_16816(ch_lo, a0, a1, a2, a3, m0, m1);
+                mma_bf16_16816(ch_lo, a0, a1, a2, a3, l0, l1);
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) hi[t][i] += ch_hi[i], lo[t][i] += ch_lo[i];
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {   // (d0, d1: row g, columns 2c, 2c+1; d2, d3: row g + 8)
+        red[wp][g][t * 8 + 2 * c] = hi[t][0] + lo[t][0];
+        red[wp][g][t * 8 + 2 * c + 1] = hi[t][1] + lo[t][1];
+        red[wp][g + 8][t * 8 + 2 * c] = hi[t][2] + lo[t][2];
+        red[wp][g + 8][t * 8 + 2 * c + 1] = hi[t][3] + lo[t][3];
+    }
+    /* DPCT1065: Consider replacing sycl::nd_item::barrier() with sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better performance if there is no access to global memory. */
+    item_ct1.barrier();
+    for (int e = item_ct1.get_local_id(2); e < 16 * 8 * NT; e += 256) {
+        const int r = e / (8 * NT), col = e % (8 * NT);
+        if (row0 + r >= b.n || col >= b.ncol) continue;
+        float v = 0.0f;
+#pragma unroll
+        for (int q = 0; q < 8; ++q) v += red[q][r][col];
+        b.y[(size_t) col * b.ycs + row0 + r] = b.alpha * v + (b.bias != nullptr ? b.bias[row0 + r] : 0.0f);
+    }
+#endif
+}
+
+// Auto generated SYCL kernel wrapper used to migration kernel function pointer.
+template <int NT> void bf16_tc_kernel_wrapper(const BfJobs J) {
+    sycl::queue queue = *dpct::kernel_launcher::_que;
+    unsigned int localMemSize = dpct::kernel_launcher::_local_mem_size;
+    sycl::nd_range<3> nr = dpct::kernel_launcher::_nr;
+
+    auto exp_props = sycl::ext::oneapi::experimental::properties{
+        sycl::ext::oneapi::experimental::use_root_sync};
+
+    queue.parallel_for<dpct_kernel_name<class bf16_tc_kernel_, dpct_kernel_scalar<NT>>>(
+        nr, exp_props, [=](sycl::nd_item<3> item_ct1) {
+            bf16_tc_kernel<NT>(J);
+        });
+}
+
 void q8_rows_kernel(const uint8_t* __restrict__ w, size_t ld, int k, int n, uint16_t* __restrict__ dst,
                                bool bf16) {
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
@@ -364,7 +615,8 @@ void q8_quant(const float *x, size_t ldx, int rows, int k, int8_t *q, float *d,
               dpct::queue_ptr s) {
     const dpct::dim3 grid((unsigned)((k / 32 + kWarps - 1) / kWarps),
                           (unsigned)rows);
-    pdl_launch(q8_quant_kernel_wrapper, grid, kThreads, 0, s, x, ldx, k, q, d);
+    pdl_launch(dpct::wrapper_register(q8_quant_kernel_wrapper).get(), grid,
+               kThreads, 0, s, x, ldx, k, q, d);
 }
 // (DS4_Q8_BATCH) a mv call's int8 inputs in one launch: job z's rows as q8_quant_kernel rounds them, bit for bit -
 // the same warp a 32-block; a job's blocks past its k and rows past its rows end at once
@@ -412,7 +664,7 @@ void q8_quant_jobs(const Q8Jobs &J, int n, dpct::queue_ptr s) {
         bx = std::max(bx, (J.j[i].k / 32 + kWarps - 1) / kWarps);
         by = std::max(by, J.j[i].rows);
     }
-    pdl_launch(q8_quant_jobs_kernel_wrapper,
+    pdl_launch(dpct::wrapper_register(q8_quant_jobs_kernel_wrapper).get(),
                dpct::dim3((unsigned)bx, (unsigned)by, (unsigned)n), kThreads, 0,
                s, J);
 }
@@ -528,7 +780,7 @@ void q8k_quant_kernel_wrapper(const float *__restrict x, size_t ldx, int k,
 
 void q8k_quant(const float *x, size_t ldx, int rows, int k, int8_t *q, float *d,
                dpct::queue_ptr s) {
-    pdl_launch(q8k_quant_kernel_wrapper,
+    pdl_launch(dpct::wrapper_register(q8k_quant_kernel_wrapper).get(),
                dpct::dim3((unsigned)(k / 256), (unsigned)rows), 256, 0, s, x,
                ldx, k, q, d);
 }
@@ -1609,11 +1861,17 @@ template <bool GATE_UP> void mx_set_kernel_wrapper(const SetK a) {
 // the same on the tensor cores: a block BM rows x BN outputs, 8 warps each 16 rows x 32 outputs (2 fragments, gate and
 // up: 4), a 32-value MXFP4 block of K a step (2 WMMA k-steps), the tiles in shared memory as F16
 #if !defined(MAYA_USE_HIP)
+#if !defined(DPCT_COMPATIBILITY_TEMP) || DPCT_COMPATIBILITY_TEMP >= 700
 
+#endif
 constexpr int kLdT = 40;   // halves a tile row (32 + 8: WMMA wants a multiple of 8; the pad spreads the banks)
 template <bool GATE_UP>
 /* DPCT1110: The total declared local variable size in device function mx_set_tc_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 void mx_set_tc_kernel(const SetK a) {
+#if !defined(DPCT_COMPATIBILITY_TEMP) ||                                       \
+    DPCT_COMPATIBILITY_TEMP >=                                                 \
+        700 // (WMMA: sm_70+; Pascal builds keep an empty body - wmma_set()
+            // never launches it there)
     auto item_ct1 = sycl::ext::oneapi::this_work_item::get_nd_item<3>();
     pdl_wait();
     pdl_trigger();
@@ -1788,6 +2046,7 @@ void mx_set_tc_kernel(const SetK a) {
                 .convert<sycl::half, sycl::rounding_mode::rte>()[0];
         else a.y[lr * a.ldo + c0 + c] = O.g[r][c];
     }
+#endif
 }
 
 // Auto generated SYCL kernel wrapper used to migration kernel function pointer.
@@ -1801,7 +2060,7 @@ template <bool GATE_UP> void mx_set_tc_kernel_wrapper(const SetK a) {
     dpct::has_capability_or_fail(queue.get_device(), {sycl::aspect::fp16});
 
     queue.parallel_for<dpct_kernel_name<class mx_set_tc_kernel_, dpct_kernel_scalar<GATE_UP>>>(
-        nr, exp_props, [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(16)]] {
+        nr, exp_props, [=](sycl::nd_item<3> item_ct1) {
             mx_set_tc_kernel<GATE_UP>(a);
         });
 }
@@ -2380,16 +2639,58 @@ catch (sycl::exception const &exc) {
             << ", line:" << __LINE__ << std::endl;
   std::exit(1);
 }
+// the tensor-core BF16 GEMV's jobs: k a multiple of 64, rows and activations 16-byte aligned (the activations' column
+// stride a multiple of 4 floats when there are 2+ columns; a lone column never reads it), at most 16 columns
+bool bf16_tc_ok(const BfJobs& J, int nj) {
+    for (int i = 0; i < nj; ++i) {
+        const BfJob& b = J.j[i];
+        if (b.k % 64 != 0 || b.ld % 8 != 0 || ((uintptr_t) b.w & 15) != 0 || ((uintptr_t) b.x & 15) != 0 ||
+            (b.ncol > 1 && b.xcs % 4 != 0) || b.ncol > 16)
+            return false;
+    }
+    return true;
+}
+// MAYA_DS4_BF16_ROWS: rows a warp in a BF16 GEMV of 2+ columns (bf16_mv_rows_kernel, the same bits) - 1: one, the stock
+// kernel; 2 or 4; unset: 4 for 4+ columns (2 for 16) and 2 for two, halved while the launch would have fewer than two
+// CTAs an SM
+template <int NC> int bf16_rows(int max_n, int nj) try {
+    static const int want = [] {
+        const char* v = std::getenv("MAYA_DS4_BF16_ROWS");
+        if (v == nullptr) v = std::getenv("DS4_BF16_ROWS");
+        return v != nullptr ? std::atoi(v) : 0;
+    }();
+    static const int sms = [] {
+        int dev = 0, n = 0;
+        return DPCT_CHECK_ERROR(dev = dpct::get_current_device_id()) == 0 &&
+                       DPCT_CHECK_ERROR(
+                           n = dpct::get_device(dev).get_max_compute_units()) ==
+                           0 &&
+                       n > 0
+                   ? n
+                   : 80;
+    }();
+    if (NC < 2 || want == 1) return 1;
+    if (want >= 2) return want >= 4 ? 4 : 2;
+    int r = NC >= 16 ? 2 : NC >= 4 ? 4 : 2;
+    while (r > 1 && (long long) ((max_n + kWarps * r - 1) / (kWarps * r)) * nj < 2LL * sms) r /= 2;
+    return r;
+}
+catch (sycl::exception const &exc) {
+  std::cerr << exc.what() << "Exception caught at file:" << __FILE__
+            << ", line:" << __LINE__ << std::endl;
+  std::exit(1);
+}
 template <int NC>
 void mv_launch(int f, const BfJobs &J, int nj, int max_n, bool vec,
                dpct::queue_ptr s) {
     const dpct::dim3 grid((unsigned)((max_n + kWarps - 1) / kWarps),
                           (unsigned)nj);
     if (f == 1) {
-        if (vec) pdl_launch(mx_mv_kernel_wrapper<NC, true, false>, grid,
-                            kThreads, 0, s, J);
-        else pdl_launch(mx_mv_kernel_wrapper<NC, false, false>, grid, kThreads,
-                        0, s, J);
+        if (vec)
+            pdl_launch(mx_mv_kernel_wrapper<NC, true, false>,
+                       grid, kThreads, 0, s, J);
+        else pdl_launch(mx_mv_kernel_wrapper<NC, false, false>,
+                        grid, kThreads, 0, s, J);
     } else if (f == 2) {   // (vec here: every row 4-byte aligned, so staged)
         // DS4_Q8MV_TC=1: the tensor-core kernel for 3..16 columns (2: also 2), the same bits; 32 rows a CTA in
         // 16-block chunks when that still gives 128+ CTAs, else 16 a CTA in 32-block chunks - the microbench's best
@@ -2410,15 +2711,49 @@ void mv_launch(int f, const BfJobs &J, int nj, int max_n, bool vec,
                     q8_mv_tc_kernel_wrapper<NC, 1, 2, 32>,
                     dpct::dim3((unsigned)((max_n + 15) / 16), (unsigned)nj),
                     256, (size_t)q8_tc_smem<1, 2, 32>(), s, J);
-        } else if (vec)
-            pdl_launch(q8_mv_kernel_wrapper<NC, true>, grid, kThreads, 0, s, J);
-        else pdl_launch(q8_mv_kernel_wrapper<NC, false>, grid, kThreads, 0, s,
-                        J);
+        } else if (vec) pdl_launch(
+            q8_mv_kernel_wrapper<NC, true>,
+            grid, kThreads, 0, s, J);
+        else pdl_launch(
+            q8_mv_kernel_wrapper<NC, false>,
+            grid, kThreads, 0, s, J);
     } else {
-        if (vec) pdl_launch(bf16_mv_kernel_wrapper<NC, true>, grid, kThreads, 0,
-                            s, J);
-        else pdl_launch(bf16_mv_kernel_wrapper<NC, false>, grid, kThreads, 0, s,
-                        J);
+        // MAYA_DS4_BF16_TC (else DS4_BF16_TC; compute capability 8.0+, CUDA - q8_tc_dev's test): 1 - GEMVs of 3+
+        // columns on the tensor cores (bf16_tc_kernel), where they are faster; 2 - every BF16 GEMV, so a column's sums
+        // never depend on how many columns its launch has (one conversation's rows alone or batched, the same bits)
+        static const int tc = [] {
+            const char* v = std::getenv("MAYA_DS4_BF16_TC");
+            if (v == nullptr) v = std::getenv("DS4_BF16_TC");
+            return v != nullptr ? std::atoi(v) : 0;
+        }();
+        if (tc > 0 && (NC >= 4 || tc >= 2) && bf16_tc_ok(J, nj) && q8_tc_dev()) {   // (NC 4+: 3+ columns, mv_set)
+            const dpct::dim3 grid((unsigned)((max_n + 15) / 16), (unsigned)nj);
+            if (NC <= 8) pdl_launch(
+                bf16_tc_kernel_wrapper<1>,
+                grid, 256, 0, s, J);
+            else pdl_launch(
+                bf16_tc_kernel_wrapper<2>,
+                grid, 256, 0, s, J);
+            return;
+        }
+        const int r = vec ? bf16_rows<NC>(max_n, nj) : 1;
+        if (r == 4)
+            pdl_launch(
+                bf16_mv_rows_kernel_wrapper<NC, 4>,
+                dpct::dim3((unsigned)((max_n + kWarps * 4 - 1) / (kWarps * 4)),
+                           (unsigned)nj),
+                kThreads, 0, s, J);
+        else if (r == 2)
+            pdl_launch(
+                bf16_mv_rows_kernel_wrapper<NC, 2>,
+                dpct::dim3((unsigned)((max_n + kWarps * 2 - 1) / (kWarps * 2)),
+                           (unsigned)nj),
+                kThreads, 0, s, J);
+        else if (vec)
+            pdl_launch(bf16_mv_kernel_wrapper<NC, true>,
+                       grid, kThreads, 0, s, J);
+        else pdl_launch(bf16_mv_kernel_wrapper<NC, false>,
+                        grid, kThreads, 0, s, J);
     }
 }
 void mv_set(int f, const BfJobs &J, int nj, int max_n, int max_c, bool vec,
@@ -2553,10 +2888,11 @@ void rows(const x3::Mat &m, uint16_t *dst, bool bf16, dpct::queue_ptr s) {
     const size_t total = (size_t) m.n * (size_t) m.k;
     const unsigned blocks = (unsigned) std::min<size_t>((total + 255) / 256, 65535);
     if (m.fmt == kFmtQ8_0)
-        pdl_launch(q8_rows_kernel_wrapper, blocks, 256, 0, s,
-                   (const uint8_t *)m.raw, ld, m.k, m.n, dst, bf16);
-    else pdl_launch(bf16_rows_kernel_wrapper, blocks, 256, 0, s,
-                    (const uint16_t *)m.raw, ld, m.k, m.n, dst, bf16);
+        pdl_launch(dpct::wrapper_register(q8_rows_kernel_wrapper).get(), blocks,
+                   256, 0, s, (const uint8_t *)m.raw, ld, m.k, m.n, dst, bf16);
+    else pdl_launch(dpct::wrapper_register(bf16_rows_kernel_wrapper).get(),
+                    blocks, 256, 0, s, (const uint16_t *)m.raw, ld, m.k, m.n,
+                    dst, bf16);
     check("rows");
 }
 
@@ -2565,19 +2901,21 @@ namespace {
 template <int NE>
 struct GateUpK {
     static void run(const MxArgs &m, dpct::dim3 grid, dpct::queue_ptr s) {
-        if (mx_row_bytes(m.n_embd) % 4 == 0) pdl_launch(
-            mx_gate_up_kernel_wrapper<NE, true>, grid, kThreads, 0, s, m);
-        else pdl_launch(mx_gate_up_kernel_wrapper<NE, false>, grid, kThreads, 0,
-                        s, m);
+        if (mx_row_bytes(m.n_embd) % 4 == 0)
+            pdl_launch(mx_gate_up_kernel_wrapper<NE, true>,
+                       grid, kThreads, 0, s, m);
+        else pdl_launch(mx_gate_up_kernel_wrapper<NE, false>,
+                        grid, kThreads, 0, s, m);
     }
 };
 template <int NE>
 struct DownK {
     static void run(const MxArgs &m, dpct::dim3 grid, dpct::queue_ptr s) {
-        if (mx_row_bytes(m.n_ff) % 4 == 0) pdl_launch(
-            mx_down_kernel_wrapper<NE, true>, grid, kThreads, 0, s, m);
-        else pdl_launch(mx_down_kernel_wrapper<NE, false>, grid, kThreads, 0, s,
-                        m);
+        if (mx_row_bytes(m.n_ff) % 4 == 0)
+            pdl_launch(mx_down_kernel_wrapper<NE, true>,
+                       grid, kThreads, 0, s, m);
+        else pdl_launch(mx_down_kernel_wrapper<NE, false>,
+                        grid, kThreads, 0, s, m);
     }
 };
 template <template <int> class Kern>
@@ -2674,7 +3012,7 @@ void moe_down(const x3::MoeArgs &a, const float *h, const float *sh_out,
     c.out_stride = (size_t) a.n_embd;
     c.k = a.k;
     c.n_embd = a.n_embd;
-    pdl_launch(mx_combine_kernel_wrapper,
+    pdl_launch(dpct::wrapper_register(mx_combine_kernel_wrapper).get(),
                dpct::dim3((unsigned)((a.n_embd + 127) / 128), 1), 128, 0, s, c);
     check("moe_down");
 }
@@ -2726,7 +3064,8 @@ bool win_experts(const x3::WinArgs &a, dpct::queue_ptr s) {
     if (mx_d) launch_groups<DownK>(m, a.n_embd, groups, a.T, s);
     else iq::down(ia, groups, a.T, s);
     if (a.wait_ptr != nullptr)
-        pdl_launch(mx_wait_kernel_wrapper, 1, 32, 0, s, a.wait_ptr, a.wait_val);
+        pdl_launch(dpct::wrapper_register(mx_wait_kernel_wrapper).get(), 1, 32,
+                   0, s, a.wait_ptr, a.wait_val);
     CombArgs c{};
     c.plan_ptr = a.plan_ptr;
     c.plan_w = a.plan_w;
@@ -2742,7 +3081,7 @@ bool win_experts(const x3::WinArgs &a, dpct::queue_ptr s) {
     c.out_stride = a.out_stride;
     c.k = a.k;
     c.n_embd = a.n_embd;
-    pdl_launch(mx_combine_kernel_wrapper,
+    pdl_launch(dpct::wrapper_register(mx_combine_kernel_wrapper).get(),
                dpct::dim3((unsigned)((a.n_embd + 127) / 128), (unsigned)a.T),
                128, 0, s, c);
     check("win_experts");
@@ -2825,13 +3164,16 @@ void set_gate_up(const x3::SetArgs &sa, const float *x, int ldx,
     const dpct::dim3 grid((unsigned)((sa.max_rows + BM - 1) / BM),
                           (unsigned)(sa.n_ff / BN), (unsigned)sa.n_exp);
 #if !defined(MAYA_USE_HIP)
-    if (tc_ok())
-        pdl_launch(mx_set_tc_kernel_wrapper<true>, grid, kThreads, 0, s, k);
+    if (tc_ok()) pdl_launch(
+        mx_set_tc_kernel_wrapper<true>,
+        grid, kThreads, 0, s, k);
 #else
     if (tc_ok()) pdl_launch(mx_set_wmma_kernel<true>, grid, kThreads, 0, s, k);
 #endif
     else
-        pdl_launch(mx_set_kernel_wrapper<true>, grid, kThreads, 0, s, k);
+        pdl_launch(
+            mx_set_kernel_wrapper<true>,
+            grid, kThreads, 0, s, k);
     check("set_gate_up");
 }
 
@@ -2886,13 +3228,16 @@ void set_down(const x3::SetArgs &sa, const uint16_t *h16, int ldh, float *y,
     const dpct::dim3 grid((unsigned)((sa.max_rows + BM - 1) / BM),
                           (unsigned)(sa.n_embd / BN), (unsigned)sa.n_exp);
 #if !defined(MAYA_USE_HIP)
-    if (tc_ok())
-        pdl_launch(mx_set_tc_kernel_wrapper<false>, grid, kThreads, 0, s, k);
+    if (tc_ok()) pdl_launch(
+        mx_set_tc_kernel_wrapper<false>,
+        grid, kThreads, 0, s, k);
 #else
     if (tc_ok()) pdl_launch(mx_set_wmma_kernel<false>, grid, kThreads, 0, s, k);
 #endif
     else
-        pdl_launch(mx_set_kernel_wrapper<false>, grid, kThreads, 0, s, k);
+        pdl_launch(
+            mx_set_kernel_wrapper<false>,
+            grid, kThreads, 0, s, k);
     check("set_down");
 }
 

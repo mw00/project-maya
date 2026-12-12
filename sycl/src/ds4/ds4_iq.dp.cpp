@@ -1466,6 +1466,8 @@ void set_tc_kernel(const SetArgs a) {
     pdl_trigger();
 #if defined(MAYA_USE_HIP) && !DS4_ROCWMMA
     __builtin_trap();   // (a device pass for a card without WMMA: never launched there - tc_ok)
+#elif defined(DPCT_COMPATIBILITY_TEMP) && DPCT_COMPATIBILITY_TEMP < 700
+    /* unreachable on SYCL: the launcher refuses this device */   // (Pascal: no WMMA, never launched there either - tc_ok)
 #else
 #if defined(MAYA_USE_HIP)
     namespace wm = rocwmma;
@@ -2828,7 +2830,7 @@ bool persist_plain() {
 #if DS4_IQ_PERSIST_BUILD
 // a persistent grid of kernel K for `items` work items: the blocks the current device holds at once (its SMs times
 // K's occupancy, asked once a device), at most one an item
-template <auto K> unsigned persist_blocks(long long items) try {
+unsigned persist_blocks(long long items) try {
     static std::atomic<int> known[64];   // 0: not asked yet, -1: not known (a block an item), else the blocks
     int dev = 0, v = -1;
     if (DPCT_CHECK_ERROR(dev = dpct::get_current_device_id()) == 0 &&
@@ -2878,9 +2880,8 @@ void launch_gu(const Args &a, dpct::dim3 grid, dpct::queue_ptr s) {
 #if DS4_IQ_PERSIST_BUILD
     if constexpr (kPersist<T, EPI>)
         if (persist_plain<T>()) {   // (an item a block (x, group) of the grid below)
-            constexpr auto K =
-                gate_up_kernel_wrapper<T, NE, 1, false, kGuRW, EPI, true>;
-            pdl_launch(K, persist_blocks<K>((long long) grid.x * grid.y), kThreads, 0, s, a, (int) grid.y);
+            const auto K = dpct::wrapper_register(gate_up_kernel_wrapper<T, NE, 1, false, kGuRW, EPI, true>).get();
+            pdl_launch(K, persist_blocks((long long) grid.x * grid.y), kThreads, 0, s, a, (int) grid.y);
             return;
         }
 #endif
@@ -2890,18 +2891,18 @@ void launch_gu(const Args &a, dpct::dim3 grid, dpct::queue_ptr s) {
         const dpct::dim3 g4(grid.x / 4, grid.y, grid.z);
         const int ng = (int) grid.y;
         if (rp && ah) {
-            pdl_launch(gate_up_kernel_wrapper<T, NE, 4, true, kGuRW, EPI>, g4,
-                       kThreads, 0, s, a, ng);
+            pdl_launch(gate_up_kernel_wrapper<T, NE, 4, true, kGuRW, EPI>,
+                       g4, kThreads, 0, s, a, ng);
             return;
         }
         if (rp) {
-            pdl_launch(gate_up_kernel_wrapper<T, NE, 4, false, kGuRW, EPI>, g4,
-                       kThreads, 0, s, a, ng);
+            pdl_launch(gate_up_kernel_wrapper<T, NE, 4, false, kGuRW, EPI>,
+                       g4, kThreads, 0, s, a, ng);
             return;
         }
         if (ah) {
-            pdl_launch(gate_up_kernel_wrapper<T, NE, 1, true, kGuRW, EPI>, grid,
-                       kThreads, 0, s, a, ng);
+            pdl_launch(gate_up_kernel_wrapper<T, NE, 1, true, kGuRW, EPI>,
+                       grid, kThreads, 0, s, a, ng);
             return;
         }
     }
@@ -2909,14 +2910,16 @@ void launch_gu(const Args &a, dpct::dim3 grid, dpct::queue_ptr s) {
     //  -17% at one and 2-5% slower at more, its doubled sums' registers; other types: as before)
     if constexpr ((T == kIQ2_XXS || (T == kIQ3_XXS && NE == 1)) && EPI == 0 && kGuRW == 1) {
         if (gu_pair() && grid.x % 2 == 0 && a.n_embd / 32 >= 32) {
-            pdl_launch(
-                gate_up_kernel_wrapper<T, NE, 1, false, 2, EPI, false, true>,
-                dpct::dim3(grid.x / 2, grid.y), kThreads, 0, s, a, (int)grid.y);
+            pdl_launch(gate_up_kernel_wrapper<T, NE, 1, false, 2, EPI,
+                                                  false, true>,
+                       dpct::dim3(grid.x / 2, grid.y), kThreads, 0, s, a,
+                       (int)grid.y);
             return;
         }
     }
-    pdl_launch(gate_up_kernel_wrapper<T, NE, 1, false, kGuRW, EPI>, grid,
-               kThreads, 0, s, a, (int)grid.y);
+    pdl_launch(
+        gate_up_kernel_wrapper<T, NE, 1, false, kGuRW, EPI>,
+        grid, kThreads, 0, s, a, (int)grid.y);
 }
 template <int T, int NE>
 void launch_dn(const Args &a, dpct::dim3 grid, dpct::queue_ptr s) {
@@ -2925,17 +2928,17 @@ void launch_dn(const Args &a, dpct::dim3 grid, dpct::queue_ptr s) {
         const dpct::dim3 g4((unsigned)(a.n_embd / (kWarps * 4)), grid.y);
         if constexpr (!kPersist<T, 0>)
             if (rw4) {
-                pdl_launch(down_kernel_wrapper<T, NE, 1, false, 4>, g4,
-                           kThreads, 0, s, a, (int)grid.y);
+                pdl_launch(
+                    down_kernel_wrapper<T, NE, 1, false, 4>,
+                    g4, kThreads, 0, s, a, (int)grid.y);
                 return;
             }
     }
 #if DS4_IQ_PERSIST_BUILD
     if constexpr (kPersist<T, 0>)
         if (persist_plain<T>()) {
-            constexpr auto K =
-                down_kernel_wrapper<T, NE, 1, false, kDnRW, true>;
-            pdl_launch(K, persist_blocks<K>((long long) grid.x * grid.y), kThreads, 0, s, a, (int) grid.y);
+            const auto K = dpct::wrapper_register(down_kernel_wrapper<T, NE, 1, false, kDnRW, true>).get();
+            pdl_launch(K, persist_blocks((long long) grid.x * grid.y), kThreads, 0, s, a, (int) grid.y);
             return;
         }
 #endif
@@ -2945,23 +2948,24 @@ void launch_dn(const Args &a, dpct::dim3 grid, dpct::queue_ptr s) {
         const dpct::dim3 g4(grid.x / 4, grid.y, grid.z);
         const int ng = (int) grid.y;
         if (rp && ah) {
-            pdl_launch(down_kernel_wrapper<T, NE, 4, true>, g4, kThreads, 0, s,
-                       a, ng);
+            pdl_launch(down_kernel_wrapper<T, NE, 4, true>,
+                       g4, kThreads, 0, s, a, ng);
             return;
         }
         if (rp) {
-            pdl_launch(down_kernel_wrapper<T, NE, 4, false>, g4, kThreads, 0, s,
-                       a, ng);
+            pdl_launch(down_kernel_wrapper<T, NE, 4, false>,
+                       g4, kThreads, 0, s, a, ng);
             return;
         }
         if (ah) {
-            pdl_launch(down_kernel_wrapper<T, NE, 1, true>, grid, kThreads, 0,
-                       s, a, ng);
+            pdl_launch(down_kernel_wrapper<T, NE, 1, true>,
+                       grid, kThreads, 0, s, a, ng);
             return;
         }
     }
-    pdl_launch(down_kernel_wrapper<T, NE>, grid, kThreads, 0, s, a,
-               (int)grid.y);
+    pdl_launch(
+        down_kernel_wrapper<T, NE>,
+        grid, kThreads, 0, s, a, (int)grid.y);
 }
 // (a window of 5 or 6 tokens: the token kernels' own instances for up to 5 / 6 entries an expert, where it took the
 //  8-entry one's code - an entry's sums are the same lanes' in the same order whatever the instance.  MAYA_IQ_NE56=0:
@@ -3050,22 +3054,28 @@ void launch_set(const SetArgs &a, dpct::dim3 grid, dpct::queue_ptr s) {
         if (rm > 1 && a.max_rows > BM) {
             dpct::dim3 g2 = grid;
             g2.x = (unsigned) ((a.max_rows + BM * rm - 1) / (BM * rm));
-            if (rm == 4) pdl_launch(set_tc_kernel_wrapper<T, GU, EPI, 4>, g2,
-                                    kThreads, 0, s, b);
-            else pdl_launch(set_tc_kernel_wrapper<T, GU, EPI, 2>, g2, kThreads,
-                            0, s, b);
+            if (rm == 4) pdl_launch(
+                set_tc_kernel_wrapper<T, GU, EPI, 4>,
+                g2, kThreads, 0, s, b);
+            else pdl_launch(
+                set_tc_kernel_wrapper<T, GU, EPI, 2>,
+                g2, kThreads, 0, s, b);
             return;
         }
-        pdl_launch(set_tc_kernel_wrapper<T, GU, EPI>, grid, kThreads, 0, s, b);
+        pdl_launch(set_tc_kernel_wrapper<T, GU, EPI>,
+                   grid, kThreads, 0, s, b);
         return;
     }
 #endif
     if (a.max_rows <= 16) {   // (a block of 64 rows would do 64 rows' FMAs for the few there are)
         grid.x = (unsigned) ((a.max_rows + 15) / 16);
-        pdl_launch(set_kernel_wrapper<T, GU, 16, EPI>, grid, kThreads, 0, s, a);
+        pdl_launch(set_kernel_wrapper<T, GU, 16, EPI>,
+                   grid, kThreads, 0, s, a);
         return;
     }
-    pdl_launch(set_kernel_wrapper<T, GU, BM, EPI>, grid, kThreads, 0, s, a);
+    pdl_launch(
+        set_kernel_wrapper<T, GU, BM, EPI>,
+        grid, kThreads, 0, s, a);
 }
 // the light sets' int8 rows, per device and stream (kLightMaxExp kLightRows rows of k): the default stream is one handle
 // on every device (and a destroyed stream's handle may come back on another)
@@ -3118,17 +3128,20 @@ void launch_light(const SetArgs &a, const LightBuf &b, dpct::queue_ptr s) {
 #if DS4_IQ_PERSIST_BUILD
     if constexpr (kPersist<T, EPI>)
         if (a.max_rows <= 4 && persist_on()) {   // (experts of a few rows: the codebook a block is then the cost)
-            constexpr auto K = light_kernel_wrapper<T, 4, GU, EPI, true>;
-            pdl_launch(K, persist_blocks<K>((long long) grid.x * grid.y), kThreads, 0, s, a, b.q, b.d);
+            const auto K = dpct::wrapper_register(light_kernel_wrapper<T, 4, GU, EPI, true>).get();
+            pdl_launch(K, persist_blocks((long long) grid.x * grid.y), kThreads, 0, s, a, b.q, b.d);
             return;
         }
 #endif
-    if (a.max_rows <= 4) pdl_launch(light_kernel_wrapper<T, 4, GU, EPI>, grid,
-                                    kThreads, 0, s, a, b.q, b.d);
-    else if (a.max_rows <= 8) pdl_launch(light_kernel_wrapper<T, 8, GU, EPI>,
-                                         grid, kThreads, 0, s, a, b.q, b.d);
-    else pdl_launch(light_kernel_wrapper<T, kLightRows, GU, EPI>, grid,
-                    kThreads, 0, s, a, b.q, b.d);
+    if (a.max_rows <= 4) pdl_launch(
+        light_kernel_wrapper<T, 4, GU, EPI>,
+        grid, kThreads, 0, s, a, b.q, b.d);
+    else if (a.max_rows <= 8) pdl_launch(
+        light_kernel_wrapper<T, 8, GU, EPI>,
+        grid, kThreads, 0, s, a, b.q, b.d);
+    else pdl_launch(
+        light_kernel_wrapper<T, kLightRows, GU, EPI>,
+        grid, kThreads, 0, s, a, b.q, b.d);
 }
 // a set's gate and up of different types (SetArgs::tu): two passes, the gate's sums in graw between them
 bool split_gu(const SetArgs& a) { return a.tu != 0 && a.tu != a.tg; }
@@ -3144,9 +3157,9 @@ bool light_set(const SetArgs &a, bool gu, dpct::queue_ptr s) {
     if (b == nullptr) return false;
     const dpct::dim3 gq((unsigned)((K / 32 + kWarps - 1) / kWarps),
                         (unsigned)(a.n_exp * kLightRows));
-    pdl_launch(light_q8_kernel_wrapper, gq, kThreads, 0, s, gu ? a.xf : nullptr,
-               gu ? nullptr : a.xh, a.idx, a.ldx, K, a.bounds, a.row0, b->q,
-               b->d);
+    pdl_launch(dpct::wrapper_register(light_q8_kernel_wrapper).get(), gq,
+               kThreads, 0, s, gu ? a.xf : nullptr, gu ? nullptr : a.xh, a.idx,
+               a.ldx, K, a.bounds, a.row0, b->q, b->d);
     if (gu && a.act != kActSwiglu) {   // (MiniMax's: one pass, or the gate's then the up's on the same int8 rows)
         if (!split_gu(a)) {
 #define LO_(T) launch_light<T, true, 1>(a, *b, s)
@@ -3283,8 +3296,9 @@ static void mv_reg_go(const Jobs &J, int nj, dpct::queue_ptr s) {
     }
     S.b[kMaxJobs] = at;
     for (int i = nj; i <= kMaxJobs; ++i) S.b[i] = at;   // (no block past the last job's)
-    pdl_launch(mv_reg_kernel_wrapper<NC, NS>, dpct::dim3((unsigned)at),
-               mv_reg_threads(), 0, s, J, S);
+    pdl_launch(
+        mv_reg_kernel_wrapper<NC, NS>,
+        dpct::dim3((unsigned)at), mv_reg_threads(), 0, s, J, S);
 }
 // (NS: 1..3; false: no instance for these counts)
 template <int NS>
@@ -3307,7 +3321,7 @@ static bool mv_heads_reg_launch(const MvJob &b, int H, size_t ws, size_t xs,
         { const int nw = mv_reg_threads() / 32, r8 = (b.n + nw - 1) / nw;      \
         const unsigned gx = (unsigned)std::max(                                \
             1, std::min(r8, mv_reg_fit<NC, NS, true>() / std::max(1, H)));     \
-        pdl_launch(mv_heads_reg_kernel_wrapper<NC, NS>,                        \
+        pdl_launch(mv_heads_reg_kernel_wrapper<NC, NS>,                                                 \
                    dpct::dim3(gx, (unsigned)H), mv_reg_threads(), 0, s, b, ws, \
                    xs, ds, ys);                                                \
                   return true; }
@@ -3348,20 +3362,25 @@ void mv_nc(const Jobs &J, int nj, int max_n, int max_c, dpct::queue_ptr s,
             (unsigned)((max_n + kWarps * R - 1) / (kWarps * R)),               \
             (unsigned)nj);                                                     \
         if (R == 2 && T == kQ6_K && (NC == 5 || NC == 6) && hold56) {          \
-            pdl_launch(mv_rows_kernel_wrapper<T, NC, 2, false, true>, g2,      \
-                       kThreads, 0, s, J);                                     \
+            pdl_launch(                                                        \
+                mv_rows_kernel_wrapper<T, NC, 2, false, true>,                                                    \
+                g2, kThreads, 0, s, J);                                        \
             return;                                                            \
         }                                                                      \
         if (R == 4) {                                                          \
-                if (wd) pdl_launch(mv_rows_kernel_wrapper<T, NC, 4, true>, g2, \
-                                   kThreads, 0, s, J);                         \
-                else pdl_launch(mv_rows_kernel_wrapper<T, NC, 4>, g2,          \
-                                kThreads, 0, s, J);                            \
+                if (wd) pdl_launch(                                            \
+                    mv_rows_kernel_wrapper<T, NC, 4, true>,                                                \
+                    g2, kThreads, 0, s, J);                                    \
+                else pdl_launch(                                               \
+                    mv_rows_kernel_wrapper<T, NC, 4>,                                                \
+                    g2, kThreads, 0, s, J);                                    \
         } else {                                                               \
-                if (wd) pdl_launch(mv_rows_kernel_wrapper<T, NC, 2, true>, g2, \
-                                   kThreads, 0, s, J);                         \
-                else pdl_launch(mv_rows_kernel_wrapper<T, NC, 2>, g2,          \
-                                kThreads, 0, s, J);                            \
+                if (wd) pdl_launch(                                            \
+                    mv_rows_kernel_wrapper<T, NC, 2, true>,                                                \
+                    g2, kThreads, 0, s, J);                                    \
+                else pdl_launch(                                               \
+                    mv_rows_kernel_wrapper<T, NC, 2>,                                                \
+                    g2, kThreads, 0, s, J);                                    \
         }                                                                      \
         return;                                                                \
     }
@@ -3377,31 +3396,44 @@ void mv_nc(const Jobs &J, int nj, int max_n, int max_c, dpct::queue_ptr s,
     }
     if constexpr (T == kQ8_0)
         if (wide && mv56() && mv8()) {   // (every job's blocks readable in aligned words: mv's check)
-            if (max_c <= 1) pdl_launch(mv_kernel_wrapper<T, 1, true>, grid,
-                                       kThreads, 0, s, J);
-            else if (max_c <= 4) pdl_launch(mv_kernel_wrapper<T, 4, true>, grid,
-                                            kThreads, 0, s, J);
-            else if (max_c <= 5) pdl_launch(mv_kernel_wrapper<T, 5, true>, grid,
-                                            kThreads, 0, s, J);
-            else if (max_c <= 6) pdl_launch(mv_kernel_wrapper<T, 6, true>, grid,
-                                            kThreads, 0, s, J);
-            else if (max_c <= 8) pdl_launch(mv_kernel_wrapper<T, 8, true>, grid,
-                                            kThreads, 0, s, J);
-            else pdl_launch(mv_kernel_wrapper<T, 16, true>, grid, kThreads, 0,
-                            s, J);
+            if (max_c <= 1) pdl_launch(
+                mv_kernel_wrapper<T, 1, true>,
+                grid, kThreads, 0, s, J);
+            else if (max_c <= 4) pdl_launch(
+                mv_kernel_wrapper<T, 4, true>,
+                grid, kThreads, 0, s, J);
+            else if (max_c <= 5) pdl_launch(
+                mv_kernel_wrapper<T, 5, true>,
+                grid, kThreads, 0, s, J);
+            else if (max_c <= 6) pdl_launch(
+                mv_kernel_wrapper<T, 6, true>,
+                grid, kThreads, 0, s, J);
+            else if (max_c <= 8) pdl_launch(
+                mv_kernel_wrapper<T, 8, true>,
+                grid, kThreads, 0, s, J);
+            else pdl_launch(
+                mv_kernel_wrapper<T, 16, true>,
+                grid, kThreads, 0, s, J);
             return;
         }
-    if (max_c <= 1)
-        pdl_launch(mv_kernel_wrapper<T, 1>, grid, kThreads, 0, s, J);
-    else if (max_c <= 4)
-        pdl_launch(mv_kernel_wrapper<T, 4>, grid, kThreads, 0, s, J);
-    else if (max_c <= 5 && mv56())
-        pdl_launch(mv_kernel_wrapper<T, 5>, grid, kThreads, 0, s, J);
-    else if (max_c <= 6 && mv56())
-        pdl_launch(mv_kernel_wrapper<T, 6>, grid, kThreads, 0, s, J);
-    else if (max_c <= 8 && mv8())
-        pdl_launch(mv_kernel_wrapper<T, 8>, grid, kThreads, 0, s, J);
-    else pdl_launch(mv_kernel_wrapper<T, 16>, grid, kThreads, 0, s, J);
+    if (max_c <= 1) pdl_launch(
+        mv_kernel_wrapper<T, 1>,
+        grid, kThreads, 0, s, J);
+    else if (max_c <= 4) pdl_launch(
+        mv_kernel_wrapper<T, 4>,
+        grid, kThreads, 0, s, J);
+    else if (max_c <= 5 && mv56()) pdl_launch(
+        mv_kernel_wrapper<T, 5>,
+        grid, kThreads, 0, s, J);
+    else if (max_c <= 6 && mv56()) pdl_launch(
+        mv_kernel_wrapper<T, 6>,
+        grid, kThreads, 0, s, J);
+    else if (max_c <= 8 && mv8()) pdl_launch(
+        mv_kernel_wrapper<T, 8>,
+        grid, kThreads, 0, s, J);
+    else pdl_launch(
+        mv_kernel_wrapper<T, 16>,
+        grid, kThreads, 0, s, J);
 }
 // MAYA_IQ_MV_RW: mv_heads_rows_kernel for short heads (the same bits); unset: on with AMD's gfx1100 and NVIDIA's Volta,
 // where it was measured (3 x RX 7900 XTX: Hy4's k_b / v_b GEMVs a third faster, a window 0.5%; a V100: a window 2%),
@@ -3457,21 +3489,24 @@ void mv_heads_rows_nc(const MvJob &b, int H, size_t ws, size_t xs, size_t ds,
                       size_t ys, dpct::queue_ptr s) {
     const dpct::dim3 grid((unsigned)((b.n + kWarps * RW - 1) / (kWarps * RW)),
                           (unsigned)H);
-    if (b.ncol <= 1) pdl_launch(mv_heads_rows_kernel_wrapper<T, 1, RW>, grid,
-                                kThreads, 0, s, b, ws, xs, ds, ys);
-    else if (b.ncol <= 4) pdl_launch(mv_heads_rows_kernel_wrapper<T, 4, RW>,
-                                     grid, kThreads, 0, s, b, ws, xs, ds, ys);
-    else if (b.ncol <= 5 && mv56())
-        pdl_launch(mv_heads_rows_kernel_wrapper<T, 5, RW>, grid, kThreads, 0, s,
-                   b, ws, xs, ds, ys);
-    else if (b.ncol <= 6 && mv56())
-        pdl_launch(mv_heads_rows_kernel_wrapper<T, 6, RW>, grid, kThreads, 0, s,
-                   b, ws, xs, ds, ys);
-    else if (b.ncol <= 8 && mv56())
-        pdl_launch(mv_heads_rows_kernel_wrapper<T, 8, RW>, grid, kThreads, 0, s,
-                   b, ws, xs, ds, ys);
-    else pdl_launch(mv_heads_rows_kernel_wrapper<T, 16, RW>, grid, kThreads, 0,
-                    s, b, ws, xs, ds, ys);
+    if (b.ncol <= 1) pdl_launch(
+        mv_heads_rows_kernel_wrapper<T, 1, RW>,
+        grid, kThreads, 0, s, b, ws, xs, ds, ys);
+    else if (b.ncol <= 4) pdl_launch(
+        mv_heads_rows_kernel_wrapper<T, 4, RW>,
+        grid, kThreads, 0, s, b, ws, xs, ds, ys);
+    else if (b.ncol <= 5 && mv56()) pdl_launch(
+        mv_heads_rows_kernel_wrapper<T, 5, RW>,
+        grid, kThreads, 0, s, b, ws, xs, ds, ys);
+    else if (b.ncol <= 6 && mv56()) pdl_launch(
+        mv_heads_rows_kernel_wrapper<T, 6, RW>,
+        grid, kThreads, 0, s, b, ws, xs, ds, ys);
+    else if (b.ncol <= 8 && mv56()) pdl_launch(
+        mv_heads_rows_kernel_wrapper<T, 8, RW>,
+        grid, kThreads, 0, s, b, ws, xs, ds, ys);
+    else pdl_launch(
+        mv_heads_rows_kernel_wrapper<T, 16, RW>,
+        grid, kThreads, 0, s, b, ws, xs, ds, ys);
 }
 template <int T>
 void mv_heads_nc(const MvJob &b, int H, size_t ws, size_t xs, size_t ds,
@@ -3492,37 +3527,44 @@ void mv_heads_nc(const MvJob &b, int H, size_t ws, size_t xs, size_t ds,
 #endif
     if constexpr (T == kQ8_0)
         if (wide && mv56()) {
-            if (b.ncol <= 1)
-                pdl_launch(mv_heads_kernel_wrapper<T, 1, true>, grid, kThreads,
-                           0, s, b, ws, xs, ds, ys);
-            else if (b.ncol <= 4)
-                pdl_launch(mv_heads_kernel_wrapper<T, 4, true>, grid, kThreads,
-                           0, s, b, ws, xs, ds, ys);
-            else if (b.ncol <= 5)
-                pdl_launch(mv_heads_kernel_wrapper<T, 5, true>, grid, kThreads,
-                           0, s, b, ws, xs, ds, ys);
-            else if (b.ncol <= 6)
-                pdl_launch(mv_heads_kernel_wrapper<T, 6, true>, grid, kThreads,
-                           0, s, b, ws, xs, ds, ys);
-            else if (b.ncol <= 8)
-                pdl_launch(mv_heads_kernel_wrapper<T, 8, true>, grid, kThreads,
-                           0, s, b, ws, xs, ds, ys);
-            else pdl_launch(mv_heads_kernel_wrapper<T, 16, true>, grid,
-                            kThreads, 0, s, b, ws, xs, ds, ys);
+            if (b.ncol <= 1) pdl_launch(
+                mv_heads_kernel_wrapper<T, 1, true>,
+                grid, kThreads, 0, s, b, ws, xs, ds, ys);
+            else if (b.ncol <= 4) pdl_launch(
+                mv_heads_kernel_wrapper<T, 4, true>,
+                grid, kThreads, 0, s, b, ws, xs, ds, ys);
+            else if (b.ncol <= 5) pdl_launch(
+                mv_heads_kernel_wrapper<T, 5, true>,
+                grid, kThreads, 0, s, b, ws, xs, ds, ys);
+            else if (b.ncol <= 6) pdl_launch(
+                mv_heads_kernel_wrapper<T, 6, true>,
+                grid, kThreads, 0, s, b, ws, xs, ds, ys);
+            else if (b.ncol <= 8) pdl_launch(
+                mv_heads_kernel_wrapper<T, 8, true>,
+                grid, kThreads, 0, s, b, ws, xs, ds, ys);
+            else pdl_launch(
+                mv_heads_kernel_wrapper<T, 16, true>,
+                grid, kThreads, 0, s, b, ws, xs, ds, ys);
             return;
         }
-    if (b.ncol <= 1) pdl_launch(mv_heads_kernel_wrapper<T, 1>, grid, kThreads,
-                                0, s, b, ws, xs, ds, ys);
-    else if (b.ncol <= 4) pdl_launch(mv_heads_kernel_wrapper<T, 4>, grid,
-                                     kThreads, 0, s, b, ws, xs, ds, ys);
+    if (b.ncol <= 1) pdl_launch(
+        mv_heads_kernel_wrapper<T, 1>,
+        grid, kThreads, 0, s, b, ws, xs, ds, ys);
+    else if (b.ncol <= 4) pdl_launch(
+        mv_heads_kernel_wrapper<T, 4>,
+        grid, kThreads, 0, s, b, ws, xs, ds, ys);
     else if (b.ncol <= 5 && mv56()) pdl_launch(
-        mv_heads_kernel_wrapper<T, 5>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
+        mv_heads_kernel_wrapper<T, 5>,
+        grid, kThreads, 0, s, b, ws, xs, ds, ys);
     else if (b.ncol <= 6 && mv56()) pdl_launch(
-        mv_heads_kernel_wrapper<T, 6>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
+        mv_heads_kernel_wrapper<T, 6>,
+        grid, kThreads, 0, s, b, ws, xs, ds, ys);
     else if (b.ncol <= 8 && mv56()) pdl_launch(
-        mv_heads_kernel_wrapper<T, 8>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
-    else pdl_launch(mv_heads_kernel_wrapper<T, 16>, grid, kThreads, 0, s, b, ws,
-                    xs, ds, ys);
+        mv_heads_kernel_wrapper<T, 8>,
+        grid, kThreads, 0, s, b, ws, xs, ds, ys);
+    else pdl_launch(
+        mv_heads_kernel_wrapper<T, 16>,
+        grid, kThreads, 0, s, b, ws, xs, ds, ys);
 }
 
 }  // namespace
@@ -4340,8 +4382,9 @@ bool f16_rows(int type, const uint8_t *w, int k, int n, uint16_t *dst, int ldd,
         return false;
     const unsigned blocks = grid_for((long long) n * (k / 8));
 #define FR_(T)                                                                 \
-    pdl_launch(f16_rows_kernel_wrapper<T>, blocks, kThreads, 0, s, w, k, n,    \
-               dst, ldd)
+    pdl_launch(                                                                \
+        f16_rows_kernel_wrapper<T>,                                                            \
+        blocks, kThreads, 0, s, w, k, n, dst, ldd)
     DS4_IQ_SWITCH_MV(type, FR_)
 #undef FR_
     /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
@@ -4349,13 +4392,15 @@ bool f16_rows(int type, const uint8_t *w, int k, int n, uint16_t *dst, int ldd,
 }
 void gather_f16(const uint16_t *x, int ldx, const int *idx, int n, int k,
                 uint16_t *dst, dpct::queue_ptr s) {
-    pdl_launch(gather_f16_kernel_wrapper, grid_for((long long)n * (k / 8)),
-               kThreads, 0, s, x, ldx, idx, n, k, dst);
+    pdl_launch(dpct::wrapper_register(gather_f16_kernel_wrapper).get(),
+               grid_for((long long)n * (k / 8)), kThreads, 0, s, x, ldx, idx, n,
+               k, dst);
 }
 void swiglu_f16(const float *gu, int ld, int n, int ff, float limit,
                 uint16_t *h, int ldh, dpct::queue_ptr s) {
-    pdl_launch(swiglu_f16_kernel_wrapper, grid_for((long long)n * ff), kThreads,
-               0, s, gu, ld, n, ff, limit, h, ldh);
+    pdl_launch(dpct::wrapper_register(swiglu_f16_kernel_wrapper).get(),
+               grid_for((long long)n * ff), kThreads, 0, s, gu, ld, n, ff,
+               limit, h, ldh);
 }
 
 bool decode_values(int type, const uint8_t *w, int k, int n, float *sub,
@@ -4364,14 +4409,15 @@ bool decode_values(int type, const uint8_t *w, int k, int n, float *sub,
     const unsigned blocks = (unsigned) std::min<int>(1024, (n * (k / 32) + kThreads - 1) / kThreads);
 #if DS4_IQ_PERSIST_BUILD
     if (type == kIQ1_M && persist_on()) {   // (the persistent kernels' decode: the code table)
-        pdl_launch(values_kernel_wrapper<kIQ1_M, true>, blocks, kThreads, 0, s,
-                   w, k, n, sub, tile);
+        pdl_launch(values_kernel_wrapper<kIQ1_M, true>,
+                   blocks, kThreads, 0, s, w, k, n, sub, tile);
         return true;
     }
 #endif
 #define DV_(T)                                                                 \
-    pdl_launch(values_kernel_wrapper<T>, blocks, kThreads, 0, s, w, k, n, sub, \
-               tile)
+    pdl_launch(                                                                \
+        values_kernel_wrapper<T>,                                                            \
+        blocks, kThreads, 0, s, w, k, n, sub, tile)
     DS4_IQ_SWITCH_MV(type, DV_)
 #undef DV_
     return true;

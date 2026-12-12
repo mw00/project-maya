@@ -34,8 +34,10 @@
 #include "maya/kernels/router_sigmoid.hpp"
 #include "maya/kernels/native_mmvq.hpp"
 #include "maya/kernels/iq_kernels.hpp"
+#include "maya/kernels/glm_v100.hpp"
 
 #include "maya/core/glm_split_devices.hpp"
+#include "maya/core/glm_tp_auto.hpp"
 #include "maya/platform/env_switch.hpp"
 
 #include "ggml.h"
@@ -558,7 +560,7 @@ dpct::err0 gm_gemv(const maya::core::WSlot &w, const float *x,
                 sycl::ext::oneapi::experimental::use_root_sync};
 
             dpct::get_in_order_queue()
-                .parallel_for<dpct_kernel_name<class gemv_bias_kernel_7f387e>>(
+                .parallel_for<dpct_kernel_name<class gemv_bias_kernel_ca8ed0>>(
                     sycl::nd_range<3>(sycl::range(1, 1, gm_blocks(out)) *
                                           sycl::range(1, 1, GM_THREADS),
                                       sycl::range(1, 1, GM_THREADS)),
@@ -583,7 +585,7 @@ dpct::err0 gm_gemv(const maya::core::WSlot &w, const float *x,
             sycl::ext::oneapi::experimental::use_root_sync};
 
         dpct::get_in_order_queue()
-            .parallel_for<dpct_kernel_name<class bias_apply_kernel_992582>>(
+            .parallel_for<dpct_kernel_name<class bias_apply_kernel_d3f344>>(
                 sycl::nd_range<3>(sycl::range(1, 1, blocks(out)) *
                                       sycl::range(1, 1, GM_THREADS),
                                   sycl::range(1, 1, GM_THREADS)),
@@ -1964,9 +1966,12 @@ static std::vector<int> glm_search_bounds(const std::string& pack_dir, int64_t m
     // hops): Maya-L over 9 GPUs measured ~0.78 ms a layer on a 5060 Ti and ~0.59 on the 3090 (2.1x its bandwidth),
     // ~0.4 ms of it fixed - priced by reads alone the 3090 took 10 layers and paced every draft (5.9 ms a kept draft;
     // 8 layers: 4.9 ms, 57.1 / 58.9 -> 61.6 / 63.1 tok/s).  MAYA_GLM_SPLIT_LAYER_MS overrides it
+    bool all_v100 = !devs.empty() && (g.arch != GlmArch::GlmDsa || getenv("MAYA_GLM_SPLIT_CARDS") == nullptr);
+    for (int d : devs) all_v100 = all_v100 && maya::kernels::glm_v100::is_sm70_device(d);
     const double layer_fixed = !df_pipe ? 0.0
                                : getenv("MAYA_GLM_SPLIT_LAYER_MS") ? std::atof(getenv("MAYA_GLM_SPLIT_LAYER_MS"))
-                                                                     : 0.4;
+                               : all_v100                          ? 0.0
+                                                                   : 0.4;
     // each layer's routes per expert: the usage file (opt-in), else the pack's routing profile
     std::vector<std::vector<double>> cnt((size_t) L + 1);
     {
@@ -2169,14 +2174,18 @@ static std::vector<int> glm_search_bounds(const std::string& pack_dir, int64_t m
         ev.clear();
         double sum = 0, slow = 0;
         bool ok = true;
+        double spill = 0.0;
         for (int i = 0; i < n; ++i) {
             const int lb = i == 0 ? 0 : b[(size_t) i - 1], le = i + 1 < n ? b[(size_t) i] : L;
             ev.push_back(stage(i, lb, le));
             sum += ev.back().ms;
             slow = std::max(slow, ev.back().ms);
             ok = ok && ev.back().ok;
+            if (ev.back().routes > 0 && ev.back().per < g.n_expert)
+                spill += (double) (le - lb) * (double) (g.n_expert - ev.back().per);
         }
         obj = pipelined ? slow : df_pipe ? (sum + kDfKept * slow) / (1.0 + kDfKept) : sum;
+        if (all_v100 && df_pipe) obj += 0.05 * spill;
         tie = pipelined ? sum : slow;
         return ok;
     };
@@ -2360,18 +2369,77 @@ bool Glm5Model::load_pack_place(const std::string& pack_dir, int64_t max_ctx, st
     // device; =<layer>[,<layer>..] pins the boundaries; MAYA_GLM_DEV1 picks the second device of a
     // two-part split (default 1), MAYA_GLM_DEVS the devices of any split.
     if (!glm_pack_geometry(pack_dir, g_, err)) return false;   // glm-dsa B1.5: bounds checked against this pack
-    // MAYA_GLM_TP=N (opt-in): tensor parallel over the first N GPUs of MAYA_GLM_DEVS (else 0..N-1) - glm_tp.cu
-    if (const char* tp = getenv("MAYA_GLM_TP"); tp != nullptr && std::atoi(tp) >= 2) {
-        std::vector<int> devs;
+    // MAYA_GLM_TP=N (explicit >=2 forces TP=N; 0/1 disables; unset auto-selects TP on 3+ Volta sm_70 when drafting is off)
+    {
+        GlmAutoTpInput tin;
+        tin.env_tp = getenv("MAYA_GLM_TP");
+        tin.env_split = getenv("MAYA_GLM_SPLIT");
+        tin.layer_split = layer_split.empty() ? nullptr : layer_split.c_str();
+        const char* h = getenv("MAYA_GLM_EXPERT_HELPER");
+        tin.has_helper = h != nullptr && h[0] != '\0';
+        const char* df = getenv("MAYA_GLM_DFLASH");
+        tin.has_dflash = df != nullptr && df[0] != '\0';
+        tin.no_mtp = maya::platform::env_switch("MAYA_GLM_NO_MTP");
+        tin.no_spec = maya::platform::env_switch("MAYA_GLM_NO_SPEC");
+        const char* mg = getenv("MAYA_GLM_MTP_GGUF");
+        // glm_pack_geometry does not always scan the GGUF shards for blk.<n_layers> (nextn): when neither
+        // NO_MTP nor NO_SPEC is set, assume MTP is present unless the full GGUF geometry confirms nextn == 0.
+        bool has_mtp = g_.nextn > 0 || (mg != nullptr && mg[0] != '\0');
+        if (!has_mtp && !tin.no_mtp && !tin.no_spec && !tin.has_dflash) {
+            Glm5Geometry gfull;
+            std::string perr;
+            has_mtp = !glm_pack_geometry_full(pack_dir, gfull, perr) || gfull.nextn > 0;
+        }
+        tin.model_has_mtp = has_mtp;
+        tin.v100_compiled = maya::kernels::glm_v100::compiled();
+        tin.model_tp_eligible = g_.arch != GlmArch::GlmDsa && g_.mhc() && g_.n_shared == 1 &&
+                                !std::ifstream(pack_dir + "/exl3.txt").good();
+        std::vector<int> cand;
         if (const char* dv = getenv("MAYA_GLM_DEVS"); dv != nullptr && dv[0] != '\0') {
             std::stringstream ss(dv);
             std::string t;
-            while (std::getline(ss, t, ',')) devs.push_back(std::atoi(t.c_str()));
+            while (std::getline(ss, t, ','))
+                if (!t.empty()) cand.push_back(std::atoi(t.c_str()));
+        } else {
+            int nd = 0;
+            if (DPCT_CHECK_ERROR(nd = dpct::device_count()) != 0) nd = 0;
+            /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
+            (void)0;
+            for (int d = 0; d < nd; ++d) cand.push_back(d);
         }
-        for (int d = 0; (int) devs.size() < std::atoi(tp); ++d)
-            if (std::find(devs.begin(), devs.end(), d) == devs.end()) devs.push_back(d);
-        devs.resize((size_t) std::atoi(tp));
-        return load_pack_tp(pack_dir, max_ctx, devs, err);
+        for (int d : cand) {
+            GlmAutoTpDev ad;
+            ad.dev = d;
+            dpct::device_info prop{};
+            if (DPCT_CHECK_ERROR(dpct::get_device(d).get_device_info(prop)) ==
+                0) {
+                /* DPCT1005: The SYCL device version is different from CUDA Compute Compatibility. You may need to rewrite this code. */
+                ad.major = prop.get_major_version();
+                /* DPCT1005: The SYCL device version is different from CUDA Compute Compatibility. You may need to rewrite this code. */
+                ad.minor = prop.get_minor_version();
+                ad.total_bytes = (uint64_t)prop.get_global_mem_size();
+                ad.name = prop.get_name();
+            } else {
+                /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */
+                (void)0;
+            }
+            tin.devs.push_back(std::move(ad));
+        }
+        tin.p2p_ok = true;
+        tin.plan_fits = true;
+        GlmAutoTpDecision dec = glm_auto_tp_select(tin);
+        if (dec.use_tp && !dec.forced) {
+            tin.p2p_ok = false;
+            tin.plan_fits = false;
+            (void) tp_plan_fits(pack_dir, max_ctx, dec.devs, tin.p2p_ok, tin.plan_fits);
+            dec = glm_auto_tp_select(tin);
+        }
+        if (dec.use_tp) {
+            if (!dec.forced)
+                std::fprintf(stderr, "glm tp: auto-selected TP=%d on Volta sm_70 (drafting off; set MAYA_GLM_TP=1 to disable)\n",
+                             (int) dec.devs.size());
+            return load_pack_tp(pack_dir, max_ctx, dec.devs, err);
+        }
     }
     const bool kv_auto = glm_dsa_kv_auto(g_, max_ctx);       // decision 36 (glm-dsa only; Flash: false)
     const char* sp = getenv("MAYA_GLM_SPLIT");
@@ -2778,7 +2846,7 @@ bool Glm5Model::step_layers(int64_t p, std::string &err) try {
 
                 const auto W_ct0 = W("attn_norm.weight");
                 cgh.parallel_for<
-                    dpct_kernel_name<class rms_norm_kernel_9c50a2>>(
+                    dpct_kernel_name<class rms_norm_kernel_2b8d24>>(
                     sycl::nd_range<3>(sycl::range(1, 1, GM_THREADS),
                                       sycl::range(1, 1, GM_THREADS)),
                     exp_props, [=](sycl::nd_item<3> item_ct1) {
@@ -2813,7 +2881,7 @@ bool Glm5Model::step_layers(int64_t p, std::string &err) try {
                     auto g_n_head_ct3 = g.n_head;
 
                     cgh.parallel_for<
-                        dpct_kernel_name<class l2_heads_kernel_18b6ed>>(
+                        dpct_kernel_name<class l2_heads_kernel_579b85>>(
                         sycl::nd_range<3>(sycl::range(1, 1, blocks(g.n_head)) *
                                               sycl::range(1, 1, GM_THREADS),
                                           sycl::range(1, 1, GM_THREADS)),
@@ -2835,7 +2903,7 @@ bool Glm5Model::step_layers(int64_t p, std::string &err) try {
                     auto g_n_head_ct3 = g.n_head;
 
                     cgh.parallel_for<
-                        dpct_kernel_name<class l2_heads_kernel_55c3d7>>(
+                        dpct_kernel_name<class l2_heads_kernel_d6973b>>(
                         sycl::nd_range<3>(sycl::range(1, 1, blocks(g.n_head)) *
                                               sycl::range(1, 1, GM_THREADS),
                                           sycl::range(1, 1, GM_THREADS)),
@@ -2860,7 +2928,7 @@ bool Glm5Model::step_layers(int64_t p, std::string &err) try {
 
                     const auto W_ct1 = W("ssm_dt.bias");
                     cgh.parallel_for<
-                        dpct_kernel_name<class axpy_kernel_2a928d>>(
+                        dpct_kernel_name<class axpy_kernel_4c9c14>>(
                         sycl::nd_range<3>(
                             sycl::range(1, 1, blocks(g.d_inner())) *
                                 sycl::range(1, 1, GM_THREADS),
@@ -2884,7 +2952,7 @@ bool Glm5Model::step_layers(int64_t p, std::string &err) try {
                     auto g_n_head_ct1 = g.n_head;
 
                     cgh.parallel_for<
-                        dpct_kernel_name<class sigmoid_kernel_fddaf6>>(
+                        dpct_kernel_name<class sigmoid_kernel_554ed1>>(
                         sycl::nd_range<3>(sycl::range(1, 1, blocks(g.n_head)) *
                                               sycl::range(1, 1, GM_THREADS),
                                           sycl::range(1, 1, GM_THREADS)),
@@ -2920,7 +2988,7 @@ bool Glm5Model::step_layers(int64_t p, std::string &err) try {
 
                     const auto W_ct2 = W("attn_q_a_norm.weight");
                     cgh.parallel_for<
-                        dpct_kernel_name<class rms_norm_kernel_165906>>(
+                        dpct_kernel_name<class rms_norm_kernel_b72bdf>>(
                         sycl::nd_range<3>(sycl::range(1, 1, GM_THREADS),
                                           sycl::range(1, 1, GM_THREADS)),
                         exp_props, [=](sycl::nd_item<3> item_ct1) {
@@ -2944,7 +3012,7 @@ bool Glm5Model::step_layers(int64_t p, std::string &err) try {
 
                     const auto W_ct3 = W("attn_kv_a_norm.weight");
                     cgh.parallel_for<
-                        dpct_kernel_name<class rms_norm_kernel_9e9f23>>(
+                        dpct_kernel_name<class rms_norm_kernel_e223e8>>(
                         sycl::nd_range<3>(sycl::range(1, 1, GM_THREADS),
                                           sycl::range(1, 1, GM_THREADS)),
                         exp_props, [=](sycl::nd_item<3> item_ct1) {
@@ -2974,7 +3042,7 @@ bool Glm5Model::step_layers(int64_t p, std::string &err) try {
 
                     const auto W_ct4 = W("attn_k_b.weight");
                     cgh.parallel_for<
-                        dpct_kernel_name<class q_absorb_kernel_f62089>>(
+                        dpct_kernel_name<class q_absorb_kernel_7de807>>(
                         sycl::nd_range<3>(
                             sycl::range(1, 1,
                                         blocks((int64_t)g.kv_lora * g.n_head)) *
@@ -3004,7 +3072,7 @@ bool Glm5Model::step_layers(int64_t p, std::string &err) try {
                     const auto W_ct5 = W("indexer.k_norm.weight");
                     const auto W_ct6 = W("indexer.k_norm.bias");
                     cgh.parallel_for<
-                        dpct_kernel_name<class layer_norm_kernel_ef1538>>(
+                        dpct_kernel_name<class layer_norm_kernel_ff7085>>(
                         sycl::nd_range<3>(sycl::range(1, 1, GM_THREADS),
                                           sycl::range(1, 1, GM_THREADS)),
                         exp_props, [=](sycl::nd_item<3> item_ct1) {
@@ -3094,7 +3162,7 @@ bool Glm5Model::step_layers(int64_t p, std::string &err) try {
 
                 const auto W_ct7 = W("ffn_norm.weight");
                 cgh.parallel_for<
-                    dpct_kernel_name<class rms_norm_kernel_8a148b>>(
+                    dpct_kernel_name<class rms_norm_kernel_a09ff2>>(
                     sycl::nd_range<3>(sycl::range(1, 1, GM_THREADS),
                                       sycl::range(1, 1, GM_THREADS)),
                     exp_props, [=](sycl::nd_item<3> item_ct1) {
@@ -3170,7 +3238,7 @@ bool Glm5Model::step_layers(int64_t p, std::string &err) try {
                                 auto g_n_embd_ct6 = g.n_embd;
 
                                 cgh.parallel_for<dpct_kernel_name<
-                                    class gemv_bias_kernel_81db3b>>(
+                                    class gemv_bias_kernel_6c70cc>>(
                                     sycl::nd_range<3>(
                                         sycl::range(1, 1,
                                                     gm_blocks(g.n_ff_exp)) *
@@ -3202,7 +3270,7 @@ bool Glm5Model::step_layers(int64_t p, std::string &err) try {
                                 auto g_n_embd_ct6 = g.n_embd;
 
                                 cgh.parallel_for<dpct_kernel_name<
-                                    class gemv_bias_kernel_a022bb>>(
+                                    class gemv_bias_kernel_bf67a2>>(
                                     sycl::nd_range<3>(
                                         sycl::range(1, 1,
                                                     gm_blocks(g.n_ff_exp)) *
@@ -3236,7 +3304,7 @@ bool Glm5Model::step_layers(int64_t p, std::string &err) try {
                                 auto g_n_ff_exp_ct6 = g.n_ff_exp;
 
                                 cgh.parallel_for<dpct_kernel_name<
-                                    class gemv_bias_kernel_db1a72>>(
+                                    class gemv_bias_kernel_f7224f>>(
                                     sycl::nd_range<3>(
                                         sycl::range(1, 1, gm_blocks(g.n_embd)) *
                                             sycl::range(1, 1, GM_THREADS),
@@ -3265,7 +3333,7 @@ bool Glm5Model::step_layers(int64_t p, std::string &err) try {
                                 auto g_n_embd_ct3 = g.n_embd;
 
                                 cgh.parallel_for<
-                                    dpct_kernel_name<class axpy_kernel_d168fd>>(
+                                    dpct_kernel_name<class axpy_kernel_6441cf>>(
                                     sycl::nd_range<3>(
                                         sycl::range(1, 1, blocks(g.n_embd)) *
                                             sycl::range(1, 1, GM_THREADS),
@@ -3298,7 +3366,7 @@ bool Glm5Model::step_layers(int64_t p, std::string &err) try {
                     auto A_sc_ffn_ct2 = A + sc_ffn;
                     auto g_n_embd_ct3 = g.n_embd;
 
-                    cgh.parallel_for<dpct_kernel_name<class add_kernel_3307ce>>(
+                    cgh.parallel_for<dpct_kernel_name<class add_kernel_932fdf>>(
                         sycl::nd_range<3>(sycl::range(1, 1, blocks(g.n_embd)) *
                                               sycl::range(1, 1, GM_THREADS),
                                           sycl::range(1, 1, GM_THREADS)),
@@ -3366,7 +3434,7 @@ bool Glm5Model::step_layers(int64_t p, std::string &err) try {
                 auto g_hc_ct3 = g.hc;
 
                 cgh.parallel_for<
-                    dpct_kernel_name<class mean_streams_kernel_18570c>>(
+                    dpct_kernel_name<class mean_streams_kernel_cf6835>>(
                     sycl::nd_range<3>(sycl::range(1, 1, blocks(g.n_embd)) *
                                           sycl::range(1, 1, GM_THREADS),
                                       sycl::range(1, 1, GM_THREADS)),
@@ -3388,7 +3456,7 @@ bool Glm5Model::step_layers(int64_t p, std::string &err) try {
                 auto g_norm_eps_ct5 = g.norm_eps;
 
                 cgh.parallel_for<
-                    dpct_kernel_name<class rms_norm_kernel_caef6e>>(
+                    dpct_kernel_name<class rms_norm_kernel_3acb7f>>(
                     sycl::nd_range<3>(sycl::range(1, 1, GM_THREADS),
                                       sycl::range(1, 1, GM_THREADS)),
                     exp_props, [=](sycl::nd_item<3> item_ct1) {
@@ -3745,7 +3813,7 @@ bool maya::core::Glm5Model::pack_moe_tail_device(std::string& err, const std::ve
             auto g_n_embd_ct3 = g.n_embd;
 
             cgh.parallel_for<
-                dpct_kernel_name<class maya_core_axpy_kernel_1add29>>(
+                dpct_kernel_name<class maya_core_axpy_kernel_b9274a>>(
                 sycl::nd_range<3>(sycl::range(1, 1, blocks(g.n_embd)) *
                                       sycl::range(1, 1, GM_THREADS),
                                   sycl::range(1, 1, GM_THREADS)),
@@ -3887,6 +3955,7 @@ bool maya::core::Glm5Model::load_pack(const std::string &pack_dir,
     pack_dir_ = pack_dir;
     /* DPCT1093: The "dev_" device may be not the one intended for use. Adjust the selected device if needed. */
     dpct::select_device(dev_);
+    (void) maya::kernels::glm_v100::is_sm70_device(dev_);
     // 1. the shard names come from native_experts.txt's header; the shards sit NEXT TO the pack
     std::vector<std::string> shard_names;
     if (!pack_shard_names(pack_dir, shard_names, err)) return false;
