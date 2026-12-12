@@ -1536,7 +1536,7 @@ void q4g_i8g128_imma_prepare(q4_gpu_caps * caps) {
 
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
 static bool q4g_i8g128_p4_capable(const q4_gpu_caps * caps) {
-    return caps != nullptr && caps->cc >= 61 && caps->cc < 70 && q4g_p4_compiled();
+    return caps != nullptr && caps->cc >= 52 && caps->cc < 70 && q4g_p4_compiled();
 }
 #endif
 

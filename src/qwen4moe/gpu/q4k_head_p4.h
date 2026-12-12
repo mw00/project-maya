@@ -55,20 +55,7 @@ struct q4a_p4_bp_scratch {
 constexpr int q4k_p4_bp_nt = 256;
 
 static __device__ __forceinline__ int32_t q4k_p4_dp4a(int32_t a, int32_t b, int32_t c) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610
-    // sm_60 (Tesla P100) has no hardware dp4a: four PTX vmad.s32.s32.s32 (same form as include/maya/kernels/dp4a.hpp).
-    int32_t r = c;
-    asm("vmad.s32.s32.s32 %0, %1.b0, %2.b0, %0;\n\t"
-        "vmad.s32.s32.s32 %0, %1.b1, %2.b1, %0;\n\t"
-        "vmad.s32.s32.s32 %0, %1.b2, %2.b2, %0;\n\t"
-        "vmad.s32.s32.s32 %0, %1.b3, %2.b3, %0;"
-        : "+r"(r) : "r"(a), "r"(b));
-    return r;
-#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
-    return __dp4a(a, b, c);
-#else
     return q4_dp4a(a, b, c);
-#endif
 }
 
 static __device__ __forceinline__ int32_t q4k_p4_bp_raw_row(

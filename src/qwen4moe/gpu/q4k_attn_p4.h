@@ -40,7 +40,7 @@ Q4_HD size_t q4k_attn_p4_lds() {
            (size_t) q4k_attn_p4_bk * 272u + 80u;
 }
 
-#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610 && __CUDA_ARCH__ < 700
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 520 && __CUDA_ARCH__ < 700
 
 static __device__ __forceinline__ void q4k_attnp4_load_tile(
     float * s_kv, uint8_t * s_raw, const uint8_t * const * rows, uint32_t kt, int tid) {
@@ -109,7 +109,7 @@ static __device__ __forceinline__ void q4k_attnp4_load_tile(
 template <int NT>
 Q4_DEV void q4k_attn_p4_pf(const q4_item & it, unsigned char * lds, const q4a_attn & a) {
     static_assert(NT == 256, "q4k_attn_p4_pf: requires NT == 256");
-#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610 && __CUDA_ARCH__ < 700
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 520 && __CUDA_ARCH__ < 700
     const q4_step & st = *a.seq.step;
     const int       t0 = it.bx() * q4k_attn_p4_bq;
     if (t0 >= st.T) {

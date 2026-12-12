@@ -263,7 +263,7 @@ inline q4_gpu_caps q4_gpu_caps_finalize(q4_gpu_caps c) {
     }
     if (c.lanes_per_cu <= 0) {
         if (c.cc > 0) {
-            c.lanes_per_cu = (c.cc == 61 || c.cc >= 86) ? 128 : 64;
+            c.lanes_per_cu = (c.cc == 52 || c.cc == 61 || c.cc >= 86) ? 128 : 64;
         } else if (c.hw_n_wgp > 0) {
             c.lanes_per_cu = 64;  // 64 FP32 lanes per RDNA CU (128 per WGP)
         } else if (c.hw_n_sub_units > 0 && c.hw_n_cu > 0) {

@@ -685,6 +685,23 @@ Q4_DEV uint16_t q4_f32_to_f16(float f) {
 Q4_DEV int q4_dp4a(int a, int b, int c) {
 #if defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610
     return __dp4a(a, b, c);
+#elif defined(Q4_GPU_CUDA) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 500
+    // Maxwell sm_52/53 & Pascal sm_60: 8-inst bit-exact dp4a (4 PRMT + 4 XMAD.S16.S16 .H1)
+    uint32_t a01, a23, b01, b23;
+    asm("prmt.b32 %0, %1, 0, 0x9180;" : "=r"(a01) : "r"(a));
+    asm("prmt.b32 %0, %1, 0, 0xb3a2;" : "=r"(a23) : "r"(a));
+    asm("prmt.b32 %0, %1, 0, 0x9180;" : "=r"(b01) : "r"(b));
+    asm("prmt.b32 %0, %1, 0, 0xb3a2;" : "=r"(b23) : "r"(b));
+    int16_t a0, a1, a2, a3, b0, b1, b2, b3;
+    asm("mov.b32 {%0, %1}, %2;" : "=h"(a0), "=h"(a1) : "r"(a01));
+    asm("mov.b32 {%0, %1}, %2;" : "=h"(a2), "=h"(a3) : "r"(a23));
+    asm("mov.b32 {%0, %1}, %2;" : "=h"(b0), "=h"(b1) : "r"(b01));
+    asm("mov.b32 {%0, %1}, %2;" : "=h"(b2), "=h"(b3) : "r"(b23));
+    asm("mad.wide.s16 %0, %1, %2, %0;" : "+r"(c) : "h"(a0), "h"(b0));
+    asm("mad.wide.s16 %0, %1, %2, %0;" : "+r"(c) : "h"(a1), "h"(b1));
+    asm("mad.wide.s16 %0, %1, %2, %0;" : "+r"(c) : "h"(a2), "h"(b2));
+    asm("mad.wide.s16 %0, %1, %2, %0;" : "+r"(c) : "h"(a3), "h"(b3));
+    return c;
 #elif defined(Q4_GPU_HIP) && defined(__HIP_DEVICE_COMPILE__) &&                                                \
     (defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx940__) ||               \
      defined(__gfx941__) || defined(__gfx942__) || defined(__gfx950__) || defined(__gfx1030__) ||              \
