@@ -2,7 +2,8 @@
 //   * three rings of visits handed over the way the engine hands a layer's (mail_send on GPU 0, an event, mail_recv, the
 //     rows and mail_publish on GPU 1, two_take_rows_mail on GPU 0), no host wait between two, each against what the host
 //     works out: x and the logits arrive as sent, the rows of the picks GPU 1 ran are its function of them, the other rows
-//     are not touched - and more visits than the ring holds, so its slots are used again;
+//     are not touched. Inkling 2 Small's shape exercises fully local, fully peer, and mixed visits across reused slots;
+//   * a fully local visit takes no rows and finishes without any peer publication;
 //   * the same over the numbers' wrap (visits 2^32 - 3 .. 2^32 + 2);
 //   * a pick of GPU 1's whose rows never come, and a slot GPU 1 never frees: the waits run out of time, and err has the
 //     visit's number.
@@ -11,6 +12,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -62,9 +64,19 @@ int main() {
         std::printf("ik2_mail_test: one GPU, skipped\n");
         return 0;
     }
-    const int C = 1024, E = 128, K = 8, N = 3 * k::kMailSlots + 2;
-    const k::MailLayout ml = k::mail_layout(C, E, K);
-    auto held = [](int n, int s) { return n % 5 != 0 && (s * 5 + n * 3) % 13 < 3; };   // (a third of the picks; every fifth visit: none)
+    constexpr int C = 4608, E = 384, K = 8, N = 3 * k::kMailSlots + 2;
+    constexpr int verify_window = 8;   // (the engine reserves a slot with kTwoWin capacity even in plain decode)
+    const k::MailLayout ml = k::mail_layout(C, E, K, verify_window);
+    for (int d = 0; d < 2; ++d) {
+        cudaDeviceProp props{};
+        CK(cudaGetDeviceProperties(&props, d));
+        std::printf("ik2_mail_test: GPU %d: %s\n", d, props.name);
+    }
+    auto held = [](int n, int s) {
+        if (n % 5 == 0) return false;
+        if (n % 5 == 1) return true;
+        return (s * 5 + n * 3) % 13 < 3;
+    };
     // the data of N visits (indexes 0 .. N-1): x, the logits, the picks' tables of both cards
     std::vector<float> hx((size_t) N * C), hl((size_t) N * E);
     std::vector<const uint8_t*> b0((size_t) N * K), b1((size_t) N * K);
@@ -145,38 +157,41 @@ int main() {
         CK0(cudaSetDevice(0));
         CK0(cudaStreamSynchronize(s0));
         const size_t last = (size_t) (count - 1) % (unsigned long long) N;
-        bool same = true;
-        for (int i = 0; i < C && same; ++i) same = hxq[(size_t) i] == hx[last * C + (size_t) i];
-        for (int j = 0; j < E && same; ++j) same = hxq[(size_t) C + j] == hl[last * E + (size_t) j];
+        const bool same = std::memcmp(hxq.data(), hx.data() + last * C, (size_t) C * sizeof(float)) == 0 &&
+                          std::memcmp(hxq.data() + C, hl.data() + last * E, (size_t) E * sizeof(float)) == 0;
         check(same, "x and the logits arrive on GPU 1 as sent (the last visit's, all of them)");
         int visits_none = 0;
+        int visits_all = 0;
         long long rows_taken = 0, rows_untouched = 0;
         bool good = true;
+        const float untouched = 0.0f;
         for (int r = 0; r < count && good; ++r) {
             const size_t i = (size_t) r % (unsigned long long) N;
             const float want_n = (float) (i + 1);
-            bool any = false;
+            int peer_picks = 0;
             for (int s = 0; s < K && good; ++s) {
                 const bool h = held((int) i + 1, s);
-                any = any || h;
+                peer_picks += h;
                 for (int c = 0; c < C; ++c) {
                     const float got = ho[((size_t) r * K + s) * C + c];
                     if (h) {
                         const float lg = hl[i * E + (size_t) (c + s) % E];
                         const float want = 2.0f * hx[i * C + c] + 4.0f * lg + want_n;
-                        if (got != want) good = false;
+                        if (std::memcmp(&got, &want, sizeof(float)) != 0) good = false;
                         ++rows_taken;
                     } else {
-                        if (got != 0.0f) good = false;
+                        if (std::memcmp(&got, &untouched, sizeof(float)) != 0) good = false;
                         ++rows_untouched;
                     }
                 }
             }
-            visits_none += !any;
+            visits_none += peer_picks == 0;
+            visits_all += peer_picks == K;
         }
-        std::printf("     %s: %d visits (%d without a pick of GPU 1's), %lld rows taken, %lld rows left alone\n", what, count,
-                    visits_none, rows_taken, rows_untouched);
-        return good;
+        const int visits_mixed = count - visits_none - visits_all;
+        std::printf("     %s: %d visits (%d all-local, %d all-peer, %d mixed), %lld rows taken, %lld rows left alone\n",
+                    what, count, visits_none, visits_all, visits_mixed, rows_taken, rows_untouched);
+        return good && visits_none > 0 && visits_all > 0 && visits_mixed > 0;
     };
 
     check(pass(1, N, "the first ring and two more") && *err_h == 0, "every visit: the rows of GPU 1's picks are its function of what arrived, the others are not touched; no wait ran out of time");
@@ -189,20 +204,40 @@ int main() {
             (unsigned) (wrap + (unsigned long long) j - (unsigned long long) k::kMailSlots);
     check(pass(wrap, k::kMailSlots + 3, "over the numbers' wrap") && *err_h == 0, "the same over the wrap of the visits' numbers");
 
+    // Visit index 4 is entirely local. Leave the published visit word stale and issue no work on GPU 1.
+    constexpr size_t row_bytes = (size_t) K * C * sizeof(float);
+    constexpr unsigned char sentinel = 0x3f;
+    CK(cudaMemsetAsync(y, sentinel, row_bytes, s0));
+    k::two_take_rows_mail(db0 + 4 * K, (const float*) (ring_d[0] + ml.rows), (const unsigned*) (ring_d[0] + ml.rows_word),
+                          998u, K, C, y, (unsigned*) (ring_d[0] + ml.err), s0);
+    CK(cudaMemcpyAsync(ho, y, row_bytes, cudaMemcpyDeviceToHost, s0));
+    CK(cudaStreamSynchronize(s0));
+    const auto* local_rows = reinterpret_cast<const unsigned char*>(ho);
+    const auto rows_unchanged = [&] {
+        return std::all_of(local_rows, local_rows + row_bytes, [](unsigned char byte) { return byte == sentinel; });
+    };
+    check(*err_h == 0 && rows_unchanged(),
+          "an all-local visit completes without a peer publication and leaves local rows bitwise unchanged");
+
     // (out of time: a pick's rows that never come on GPU 0; a slot never freed - kMailWaitNs each)
+    std::printf("     injecting two expected timeout cases\n");
     std::vector<const uint8_t*> bh(K, (const uint8_t*) k::kHeldElsewhere);
     const uint8_t** dbh = nullptr;
     CK(cudaMalloc(&dbh, (size_t) K * sizeof(void*)));
     CK(cudaMemcpy(dbh, bh.data(), (size_t) K * sizeof(void*), cudaMemcpyHostToDevice));
     k::two_take_rows_mail(dbh, (const float*) (ring_d[0] + ml.rows), (const unsigned*) (ring_d[0] + ml.rows_word), 999u, K, C, y,
                           (unsigned*) (ring_d[0] + ml.err), s0);
+    CK(cudaMemcpyAsync(ho, y, row_bytes, cudaMemcpyDeviceToHost, s0));
     CK(cudaStreamSynchronize(s0));
-    check(*err_h == 999u, "rows that never come: the wait ran out of time, err has the visit's number (999)");
+    check(*err_h == 999u && rows_unchanged(), "missing peer rows: err is 999 and no stale rows were taken");
     *err_h = 0;   // (both cards idle: the host may set the word back)
+    const unsigned char* slot_payload = ring + ml.slot + ml.x;
+    const std::vector<unsigned char> before(slot_payload, slot_payload + (size_t) (C + E) * sizeof(float));
     k::mail_send(dx, dl, C, E, (float*) (ring_d[0] + ml.slot + ml.x), (const unsigned*) (ring_d[0] + ml.slot + ml.freed), 997u, 997u,
                  (unsigned*) (ring_d[0] + ml.err), s0);   // (slot 1's freed word holds a visit's number, never 997)
     CK(cudaStreamSynchronize(s0));
-    check(*err_h == 997u, "a slot never freed: the wait ran out of time too (997)");
+    check(*err_h == 997u && std::memcmp(before.data(), slot_payload, before.size()) == 0,
+          "a slot never freed: err is 997 and the in-flight payload stayed unchanged");
 
     cudaFree(dx), cudaFree(dl), cudaFree(db0), cudaFree(y), cudaFree(dbh);
     cudaSetDevice(1), cudaFree(xq), cudaFree(rq), cudaFree(y1), cudaFree(db1), cudaStreamDestroy(s1);

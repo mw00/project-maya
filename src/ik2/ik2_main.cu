@@ -28,6 +28,8 @@
 #include "ik2_kernels.cuh"
 #include "ik2_lane.hpp"
 #include "ik2_off.cuh"
+#include "ik2_pfx_copy.cuh"
+#include "ik2_pfx_cost.hpp"
 #ifdef MAYA_IK2_HOT_BACKEND
 #include "ik2_cuda_backend.hpp"
 #endif
@@ -5543,17 +5545,20 @@ struct PfxPeer {
     int n_stage = 0, hand = 0, fq_next = 0;
     size_t sb = 0;
     std::vector<cudaEvent_t> st_free, st_full, ev_c, ev_rows;   // [n_stage]; [E]: an expert's rows made / in host memory
+    cudaEvent_t sum_chunks[ik2::pfx_copy::kPipelinePieces]{};    // peer subtotal pieces in host memory
     EvRing yr;                                                  // its rows on their way out
     std::vector<std::vector<const uint8_t*>> tab;               // per layer: the blocks it holds (the split's table)
     std::vector<int> fq, slot;                                  // the layer's experts it fetches; [E] their slots
     double bw = 0;                                              // bytes/s from host memory, every GPU copying
-    uint64_t n_exp = 0, n_fetch = 0;
+    uint64_t n_exp = 0, n_fetch = 0, n_pick = 0;
     cudaEvent_t ta = nullptr, tb = nullptr;                     // (IK2_PFX_LOG: its layer's work, start / end)
     bool timed = false;
     double busy = 0;
 };
 struct Pfx {
     bool want = false, on = false;
+    bool pipeline = false;
+    bool price_subtotals = false;
     int cap = 0;                       // tokens a pass at most (the scratch's)
     PfxPeer dq[kMaxPeers + 1];         // by device
     PfxPeer* by[kMaxPeers] = {};       // by g_peer index: null - its share stays with GPU 0
@@ -5561,12 +5566,14 @@ struct Pfx {
     ExpertCache* ec = nullptr;         // (GPU 0's: copy_in from host memory)
     cudaStream_t rx = nullptr;         // GPU 0: x out, the others' rows in
     cudaEvent_t ev_s = nullptr, ev_x = nullptr;
+    cudaEvent_t x_chunks[ik2::pfx_copy::kPipelinePieces]{};      // activation pieces in host memory
     std::vector<cudaEvent_t> ev_r;     // [E] an expert's rows on GPU 0
     EvRing rr;                         // on GPU 0 (the attention's scratch, free while the experts run)
     uint16_t* hx = nullptr;            // pinned [cap][C]: the pass's x
     float* hy = nullptr;               // pinned [cap K][C]: the rows, each expert's at its first pick's place
     double bw0 = 0, ca = 0, cb = 0;    // GPU 0's link; an expert: ca + cb a row (seconds)
     uint64_t n_exp0 = 0, n_fetch0 = 0, rx_bytes = 0, layers = 0;
+    uint64_t predicted_rx_bytes = 0, predicted_sum_layers = 0;
     bool log = false, timed = false;   // (IK2_PFX_LOG=1: GPU 0's experts timed a layer, each other GPU's work)
     cudaEvent_t ta = nullptr, tb = nullptr;
     double moe0 = 0, t_pass = 0;
@@ -5595,16 +5602,16 @@ void pfx_end(float* out, int T, int C) {
     Pfx& X = g_pfx;
     if (PfxPeer* Q = X.sum_peer) {
         const size_t n = (size_t) T * C, bytes = n * sizeof(float);
+        const int pieces = ik2::pfx_copy::pieces(bytes, X.pipeline);
+        const cudaEvent_t* ready = pieces > 1 ? Q->sum_chunks : Q->ev_rows.data();
         {
             DevScope on(Q->dev);
             CU(cudaEventRecord(Q->ev_c[0], Q->s));
             CU(cudaStreamWaitEvent(Q->ds, Q->ev_c[0], 0));
-            CU(cudaMemcpyAsync(X.hy, Q->sum, bytes, cudaMemcpyDeviceToHost, Q->ds));
-            CU(cudaEventRecord(Q->ev_rows[0], Q->ds));
+            CU(ik2::pfx_copy::download(X.hy, Q->sum, bytes, pieces, ready, Q->ds));
         }
         float* dst = (float*) X.rr.take(bytes, X.rx);
-        CU(cudaStreamWaitEvent(X.rx, Q->ev_rows[0], 0));
-        CU(cudaMemcpyAsync(dst, X.hy, bytes, cudaMemcpyHostToDevice, X.rx));
+        CU(ik2::pfx_copy::upload(dst, X.hy, bytes, pieces, ready, X.rx));
         CU(cudaEventRecord(X.ev_r[0], X.rx));
         CU(cudaStreamWaitEvent(g_s, X.ev_r[0], 0));
         k::add(out, dst, n, out, g_s);
@@ -5741,6 +5748,19 @@ void pfx_init(Model& M, ExpertCache& EC) {
     CU(cudaStreamCreateWithFlags(&X.rx, cudaStreamNonBlocking));
     CU(cudaEventCreateWithFlags(&X.ev_s, cudaEventDisableTiming));
     CU(cudaEventCreateWithFlags(&X.ev_x, cudaEventDisableTiming));
+#ifndef MAYA_GPU_PORTABLE
+    const char* pipeline = getenv("IK2_PFX_PIPELINE");
+    X.pipeline = g_n_peer == 1 && X.by[0] && pipeline && std::atoi(pipeline);
+    if (X.pipeline) {
+        for (auto& event : X.x_chunks) CU(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+        if (X.by[0]->sum) {
+            DevScope on(X.by[0]->dev);
+            for (auto& event : X.by[0]->sum_chunks) CU(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+        }
+        std::printf("prompts: pipelined host copies (%d pieces from %zu MiB)\n", ik2::pfx_copy::kPipelinePieces,
+                    ik2::pfx_copy::kPipelineMinBytes >> 20);
+    }
+#endif
     X.ev_r.resize(E);
     for (auto& e : X.ev_r) CU(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
     CU(cudaHostAlloc((void**) &X.hx, (size_t) X.cap * c.C * 2, cudaHostAllocPortable));
@@ -5829,6 +5849,9 @@ void pfx_init(Model& M, ExpertCache& EC) {
     }
     X.on = true;
     X.log = getenv("IK2_PFX_LOG") && std::atoi(getenv("IK2_PFX_LOG"));
+    const char* price = getenv("IK2_PFX_PLAN_SUBTOTAL");
+    X.price_subtotals = g_n_peer == 1 && X.by[0] && X.by[0]->sum && price && std::atoi(price);
+    if (X.price_subtotals) std::printf("prompts: expert placement prices FP32 peer subtotals (IK2_PFX_PLAN_SUBTOTAL=1)\n");
     for (int g = 0; X.log && g < ng; ++g) {
         if (g && !X.by[g - 1]) continue;
         DevScope on(dev_of(g));
@@ -5849,61 +5872,31 @@ void pfx_init(Model& M, ExpertCache& EC) {
     std::fflush(stdout);
 }
 
+ik2::pfx_cost::ReturnTraffic pfx_return_traffic(int T, int C, size_t rx_cap) {
+    const auto* Q = g_pfx.by[0];
+    return {T, (size_t) C * sizeof(float), rx_cap, g_n_peer == 1 && Q && Q->sum};
+}
+
 // a layer of a pass: which GPU runs which expert (g_pfx_own); false - GPU 0 all of them
 bool pfx_plan(const Model& M, int l, int T, const std::vector<int>& cnt, const ExpertCache& EC, const Work& W) {
     Pfx& X = g_pfx;
     if (!X.on || !g_pfx_pass || T <= kTwoWin || T > X.cap || g_held.empty()) return false;
     const Config& c = M.c;
-    const int E = c.E, N = g_n_peer;
-    const double rowb = (double) c.C * 4, sb = (double) M.L[l].slot_bytes;
-    const size_t rx_cap = W.lg_cap * 4;
-    double lk[kMaxPeers + 1] = {}, cp[kMaxPeers + 1] = {};   // each GPU's link and expert time for the layer
-    auto bw = [&](int g) { return g ? X.by[g - 1]->bw : X.bw0; };
-    g_pfx_own.assign(E, 0);
-    std::vector<int> ram;
-    for (int p = 0; p < N; ++p)
-        if (X.by[p]) lk[p + 1] = (double) T * c.C * 2 / X.by[p]->bw;   // (the pass's x)
-    for (int e = 0; e < E; ++e) {
-        if (!cnt[e]) continue;
-        const size_t i = (size_t) l * E + e;
-        const double t = X.ca + X.cb * cnt[e];
-        const int h = g_held[i];
-        const bool fits = (size_t) cnt[e] * c.C * 4 <= rx_cap;
-        if (EC.loc[i] >= 0) cp[0] += t;
-        else if (h && X.by[h - 1] && fits) g_pfx_own[e] = (int8_t) h, cp[h] += t, lk[0] += cnt[e] * rowb / X.bw0;
-        else if (fits) ram.push_back(e);
-        else cp[0] += t, lk[0] += sb / X.bw0;
+    const size_t layer = (size_t) l * c.E;
+    std::array<double, kMaxPeers + 1> bw{X.bw0};
+    for (int p = 0; p < g_n_peer; ++p)
+        if (X.by[p]) bw[p + 1] = X.by[p]->bw;
+    const auto traffic = pfx_return_traffic(T, c.C, W.lg_cap * 4);
+    const size_t peer_rows = ik2::pfx_cost::assign(c.E, cnt.data(), EC.loc.data() + layer, g_held.data() + layer, bw,
+                                                  (size_t) T * c.C * sizeof(uint16_t), M.L[l].slot_bytes,
+                                                  X.ca, X.cb, traffic, X.price_subtotals, g_pfx_own);
+    for (int e = 0; e < c.E; ++e)
+        if (cnt[e] && !g_pfx_own[e]) ++X.n_exp0, X.n_fetch0 += EC.loc[layer + e] < 0;
+    if (X.log) {
+        X.predicted_rx_bytes += traffic.bytes(peer_rows);
+        X.predicted_sum_layers += traffic.subtotal(peer_rows);
     }
-    // the ones in host memory, the most picked first: each where the layer would end soonest (then where that GPU
-    // itself would be done soonest)
-    std::stable_sort(ram.begin(), ram.end(), [&](int a, int b) { return cnt[a] > cnt[b]; });
-    for (int e : ram) {
-        const double t = X.ca + X.cb * cnt[e], back = cnt[e] * rowb / X.bw0;
-        int best = 0;
-        double bv = 1e300, bo = 1e300;
-        for (int g = 0; g <= N; ++g) {
-            if (g && !X.by[g - 1]) continue;
-            double v = 0, own = 0;
-            for (int h = 0; h <= N; ++h) {
-                if (h && !X.by[h - 1]) continue;
-                double L = lk[h], P = cp[h];
-                if (h == g) L += sb / bw(g), P += t;
-                if (h == 0 && g > 0) L += back;
-                v = std::max(v, std::max(L, P));
-                if (h == g) own = std::max(L, P);
-            }
-            if (v < bv * (1 - 1e-9) || (v <= bv * (1 + 1e-9) && own < bo)) bv = v, bo = own, best = g;
-        }
-        lk[best] += sb / bw(best), cp[best] += t;
-        if (best) lk[0] += back, g_pfx_own[e] = (int8_t) best;
-    }
-    bool any = false;
-    for (int e = 0; e < E; ++e) {
-        if (!cnt[e]) continue;
-        if (g_pfx_own[e]) any = true;
-        else ++X.n_exp0, X.n_fetch0 += EC.loc[(size_t) l * E + e] < 0;
-    }
-    return any;
+    return peer_rows != 0;
 }
 
 // (current device: Q's) the next expert Q fetches, into its next staging slot once the expert before there is decoded
@@ -5928,6 +5921,7 @@ void pfx_begin(const Model& M, int l, int T, const uint16_t* xq16, const int* gi
     const Work& W0 = g_dev[0].W;
     X.rr.reset();
     X.rr.base = (uint8_t*) W0.lg, X.rr.cap = W0.lg_cap * 4;
+    const auto traffic = pfx_return_traffic(T, C, X.rr.cap);
     X.sum_peer = nullptr;
     if (X.log) {
         pfx_times();
@@ -5935,8 +5929,12 @@ void pfx_begin(const Model& M, int l, int T, const uint16_t* xq16, const int* gi
     }
     CU(cudaEventRecord(X.ev_s, g_s));
     CU(cudaStreamWaitEvent(X.rx, X.ev_s, 0));
-    CU(cudaMemcpyAsync(X.hx, xq16, (size_t) T * C * 2, cudaMemcpyDeviceToHost, X.rx));
-    CU(cudaEventRecord(X.ev_x, X.rx));
+    // Routing has waited for GPU 0's stream, including the previous layer's peer results. The host buffers and the
+    // events can be reused because both legs of the previous transfer completed before GPU 0 consumed those results.
+    const size_t bytes = (size_t) T * C * sizeof(uint16_t);
+    const int pieces = ik2::pfx_copy::pieces(bytes, X.pipeline);
+    const cudaEvent_t* ready = pieces > 1 ? X.x_chunks : &X.ev_x;
+    CU(ik2::pfx_copy::download(X.hx, xq16, bytes, pieces, ready, X.rx));
     ++X.layers;
     for (int p = 0; p < g_n_peer; ++p) {
         PfxPeer* Q = X.by[p];
@@ -5952,20 +5950,14 @@ void pfx_begin(const Model& M, int l, int T, const uint16_t* xq16, const int* gi
         if (!peer_rows) continue;
         DevScope on(Q->dev);
         Q->yr.reset();
-        CU(cudaStreamWaitEvent(Q->s, X.ev_x, 0));
-        if (X.log) {
-            CU(cudaEventRecord(Q->ta, Q->s));
-            Q->timed = true;
-        }
-        CU(cudaMemcpyAsync(Q->x16, X.hx, (size_t) T * C * 2, cudaMemcpyHostToDevice, Q->s));
+        CU(ik2::pfx_copy::upload(Q->x16, X.hx, bytes, pieces, ready, Q->s, X.log ? Q->ta : nullptr));
+        if (X.log) Q->timed = true, Q->n_pick += peer_rows;
         CU(cudaMemcpyAsync(Q->gidx, gidx, (size_t) S * 4, cudaMemcpyHostToDevice, Q->s));
         CU(cudaMemcpyAsync(Q->sg, sg, (size_t) S * 4, cudaMemcpyHostToDevice, Q->s));
         CU(cudaMemcpyAsync(Q->su, su, (size_t) S * 4, cudaMemcpyHostToDevice, Q->s));
-        const size_t sum_bytes = (size_t) T * C * sizeof(float);
-        // Require at least a halving of the outbound traffic to offset the extra reduction and bulk-copy tail.
-        if (Q->sum && g_n_peer == 1 && peer_rows >= 2 * T && sum_bytes <= X.rr.cap) {
+        if (traffic.subtotal(peer_rows)) {
             X.sum_peer = Q;
-            CU(cudaMemsetAsync(Q->sum, 0, sum_bytes, Q->s));
+            CU(cudaMemsetAsync(Q->sum, 0, traffic.bytes(peer_rows), Q->s));
             CU(cudaMemcpyAsync(Q->wtr, wtr, (size_t) S * sizeof(float), cudaMemcpyHostToDevice, Q->s));
         }
         while (Q->fq_next < (int) Q->fq.size() && Q->fq_next < Q->n_stage) pfx_fetch(Ly, *Q);
@@ -6030,7 +6022,7 @@ void pfx_take(Work& X, int e, int cnt_e, int st_e, int C) {
 // (IK2_PFX_LOG=1: after each pass) who ran what
 void pfx_log() {
     Pfx& X = g_pfx;
-    char b[128];
+    char b[160];
     pfx_times();
     std::snprintf(b, sizeof b, "GPU 0 %llu experts (%llu fetched, its experts' part of the layers %.2f s)",
                   (unsigned long long) X.n_exp0, (unsigned long long) X.n_fetch0, X.moe0);
@@ -6040,14 +6032,18 @@ void pfx_log() {
     for (int p = 0; p < g_n_peer; ++p) {
         PfxPeer* Q = X.by[p];
         if (!Q) continue;
-        std::snprintf(b, sizeof b, ", GPU %d %llu (%llu fetched, busy %.2f s)", Q->dev, (unsigned long long) Q->n_exp,
-                      (unsigned long long) Q->n_fetch, Q->busy);
+        std::snprintf(b, sizeof b, ", GPU %d %llu (%llu fetched, %llu picks, busy %.2f s)", Q->dev,
+                      (unsigned long long) Q->n_exp, (unsigned long long) Q->n_fetch, (unsigned long long) Q->n_pick, Q->busy);
         s += b;
-        Q->n_exp = Q->n_fetch = 0, Q->busy = 0;
+        Q->n_exp = Q->n_fetch = Q->n_pick = 0, Q->busy = 0;
     }
     std::fprintf(stderr, "NOTE prompts on every GPU: %llu layers; %s; rows back to GPU 0 %.2f GiB\n",
                  (unsigned long long) X.layers, s.c_str(), X.rx_bytes / 1073741824.0);
+    std::fprintf(stderr, "NOTE prompt returns: %llu subtotal layers; %llu predicted and %llu actual bytes\n",
+                 (unsigned long long) X.predicted_sum_layers, (unsigned long long) X.predicted_rx_bytes,
+                 (unsigned long long) X.rx_bytes);
     X.layers = X.rx_bytes = 0;
+    X.predicted_sum_layers = X.predicted_rx_bytes = 0;
 }
 
 #ifdef MAYA_USE_HIP
