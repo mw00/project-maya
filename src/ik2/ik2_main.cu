@@ -5788,6 +5788,7 @@ struct Pfx {
     bool pipeline = false;
     bool half_subtotals = false;
     bool q8_subtotals = false;
+    void* q8_x = nullptr;              // GPU 0: outgoing packed activations
     bool price_subtotals = false;
     int cap = 0;                       // tokens a pass at most (the scratch's)
     PfxPeer dq[kMaxPeers + 1];         // by device
@@ -5844,7 +5845,7 @@ void pfx_end(float* out, int T, int C) {
             // The last down GEMM's rows have been scattered before pack on the same stream.
             DevScope on(Q->dev);
             if (q8) {
-                MAYA_LAUNCH(ik2::pfx_q8::grid(n), ik2::pfx_q8::kBlock, Q->s, ik2::pfx_q8::pack)(Q->sum, Q->yr.base, n);
+                MAYA_LAUNCH(ik2::pfx_q8::grid(n), ik2::pfx_q8::kBlock, Q->s, ik2::pfx_q8::pack<float>)(Q->sum, Q->yr.base, n);
                 bytes = q8_bytes;
             } else {
                 MAYA_LAUNCH(T, ik2::pfx_half::kBlock, Q->s, ik2::pfx_half::pack)(Q->sum, Q->yr.base, T, C);
@@ -6017,6 +6018,18 @@ void pfx_init(Model& M, ExpertCache& EC) {
     const bool subtotal = g_n_peer == 1 && X.by[0] && X.by[0]->sum;
     X.half_subtotals = subtotal && half && std::atoi(half);
     X.q8_subtotals = subtotal && q8 && std::atoi(q8);
+    const char* q8_activation = getenv("IK2_PFX_PEER_ACT_Q8");
+    const size_t activation_bytes = (size_t) X.cap * c.C * sizeof(uint16_t);
+    if (g_n_peer == 1 && X.by[0] && q8_activation && std::atoi(q8_activation) &&
+        activation_bytes >= ik2::pfx_copy::kPipelineMinBytes) {
+        if (cudaMalloc(&X.q8_x, ik2::pfx_q8::bytes((size_t) X.cap * c.C)) == cudaSuccess) {
+            std::printf("prompts: peer activations transferred as block-scaled INT8 (IK2_PFX_PEER_ACT_Q8=1)\n");
+        } else {
+            (void) cudaGetLastError();
+            X.q8_x = nullptr;
+            std::printf("prompts: could not reserve INT8 activation scratch; transferring FP16 activations\n");
+        }
+    }
     if (X.q8_subtotals)
         std::printf("prompts: FP32 peer subtotals transferred as block-scaled INT8 (IK2_PFX_PEER_Q8=1)\n");
     if (X.half_subtotals)
@@ -6025,6 +6038,8 @@ void pfx_init(Model& M, ExpertCache& EC) {
         std::printf("prompts: fused IQ2_XXS gate/up for 1–64 expert rows (IK2_PFX_IQ2_GU=1)\n");
     if (pfx_iq2_down_enabled())
         std::printf("prompts: fused IQ2_XXS down projection for 1–64 expert rows (IK2_PFX_IQ2_DOWN=1)\n");
+    if (pfx_iq1_down_enabled())
+        std::printf("prompts: fused IQ1_S down projection for 1–64 expert rows (IK2_PFX_IQ1_DOWN=1)\n");
     if (X.pipeline) {
         for (auto& event : X.x_chunks) CU(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
         if (X.by[0]->sum) {
@@ -6038,8 +6053,6 @@ void pfx_init(Model& M, ExpertCache& EC) {
     X.ev_r.resize(E);
     for (auto& e : X.ev_r) CU(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
     CU(cudaHostAlloc((void**) &X.hx, (size_t) X.cap * c.C * 2, cudaHostAllocPortable));
-    if (pfx_iq1_down_enabled())
-        std::printf("prompts: fused IQ1_S down projection for 1–64 expert rows (IK2_PFX_IQ1_DOWN=1)\n");
     CU(cudaHostAlloc((void**) &X.hy, (size_t) X.cap * c.K * c.C * 4, cudaHostAllocPortable));
     // each link: the same experts copied from host memory by every GPU at once (best of three), into GPU 0's
     // attention scratch and the others' row rings - nothing in them yet
@@ -6207,10 +6220,22 @@ void pfx_begin(const Model& M, int l, int T, const uint16_t* xq16, const int* gi
     CU(cudaStreamWaitEvent(X.rx, X.ev_s, 0));
     // Routing has waited for GPU 0's stream, including the previous layer's peer results. The host buffers and the
     // events can be reused because both legs of the previous transfer completed before GPU 0 consumed those results.
-    const size_t bytes = (size_t) T * C * sizeof(uint16_t);
+    size_t bytes = (size_t) T * C * sizeof(uint16_t);
+    const void* activation = xq16;
+#ifndef MAYA_GPU_PORTABLE
+    const size_t values = (size_t) T * C;
+    const bool q8_activation = X.q8_x && T <= X.cap && bytes >= ik2::pfx_copy::kPipelineMinBytes;
+    if (q8_activation) {
+        MAYA_LAUNCH(ik2::pfx_q8::grid(values), ik2::pfx_q8::kBlock, X.rx, ik2::pfx_q8::pack<__half>)(
+            reinterpret_cast<const __half*>(xq16), X.q8_x, values);
+        CU(cudaGetLastError());
+        activation = X.q8_x;
+        bytes = ik2::pfx_q8::bytes(values);
+    }
+#endif
     const int pieces = ik2::pfx_copy::pieces(bytes, X.pipeline);
     const cudaEvent_t* ready = pieces > 1 ? X.x_chunks : &X.ev_x;
-    CU(ik2::pfx_copy::download(X.hx, xq16, bytes, pieces, ready, X.rx));
+    CU(ik2::pfx_copy::download(X.hx, activation, bytes, pieces, ready, X.rx));
     ++X.layers;
     for (int p = 0; p < g_n_peer; ++p) {
         PfxPeer* Q = X.by[p];
@@ -6226,7 +6251,19 @@ void pfx_begin(const Model& M, int l, int T, const uint16_t* xq16, const int* gi
         if (!peer_rows) continue;
         DevScope on(Q->dev);
         Q->yr.reset();
-        CU(ik2::pfx_copy::upload(Q->x16, X.hx, bytes, pieces, ready, Q->s, X.log ? Q->ta : nullptr));
+        void* receive = Q->x16;
+#ifndef MAYA_GPU_PORTABLE
+        // Unpack on the same stream before the first expert gather reuses ex16.
+        if (q8_activation) receive = Q->ex16;
+#endif
+        CU(ik2::pfx_copy::upload(receive, X.hx, bytes, pieces, ready, Q->s, X.log ? Q->ta : nullptr));
+#ifndef MAYA_GPU_PORTABLE
+        if (q8_activation) {
+            MAYA_LAUNCH(ik2::pfx_q8::grid(values), ik2::pfx_q8::kBlock, Q->s, ik2::pfx_q8::unpack_half)(
+                receive, reinterpret_cast<__half*>(Q->x16), values);
+            CU(cudaGetLastError());
+        }
+#endif
         if (X.log) Q->timed = true, Q->n_pick += peer_rows;
         CU(cudaMemcpyAsync(Q->gidx, gidx, (size_t) S * 4, cudaMemcpyHostToDevice, Q->s));
         CU(cudaMemcpyAsync(Q->sg, sg, (size_t) S * 4, cudaMemcpyHostToDevice, Q->s));

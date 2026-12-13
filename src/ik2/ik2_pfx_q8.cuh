@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <math_constants.h>
 
@@ -41,9 +42,13 @@ __device__ inline float decode(int8_t code, float peak) {
     return __fmul_rn(__fmul_rn((float) code, 1.0f / kFiniteMax), peak);
 }
 
+__device__ inline float as_float(float value) { return value; }
+__device__ inline float as_float(__half value) { return __half2float(value); }
+
 // One warp per group. Sending the FP32 peak allows very small or large values and reserves
 // out-of-band codes for nonfinite inputs. The planar layout keeps the bytes and peaks coalesced.
-__global__ void pack(const float* __restrict__ subtotal, void* __restrict__ buffer, size_t count) {
+template<class Input>
+__global__ void pack(const Input* __restrict__ input, void* __restrict__ buffer, size_t count) {
     const size_t warp = (size_t) blockIdx.x * (kBlock / 32) + threadIdx.x / 32;
     const size_t blocks = groups(count);
     if (warp >= blocks) return;
@@ -53,8 +58,8 @@ __global__ void pack(const float* __restrict__ subtotal, void* __restrict__ buff
     const unsigned lane = threadIdx.x % 32;
     const size_t i = warp * kGroup + lane;
     const size_t j = i + 32;
-    const float x = i < count ? subtotal[i] : 0.0f;
-    const float y = j < count ? subtotal[j] : 0.0f;
+    const float x = i < count ? as_float(input[i]) : 0.0f;
+    const float y = j < count ? as_float(input[j]) : 0.0f;
     const float ax = fabsf(x), ay = fabsf(y);
     float peak = fmaxf(ax <= FLT_MAX ? ax : 0.0f, ay <= FLT_MAX ? ay : 0.0f);
     for (int shift = 16; shift > 0; shift >>= 1)
@@ -78,6 +83,20 @@ __global__ void add(const void* __restrict__ buffer, float* __restrict__ output,
     const size_t j = i + 32;
     if (i < count) output[i] = __fadd_rn(output[i], decode(codes[i], peak));
     if (j < count) output[j] = __fadd_rn(output[j], decode(codes[j], peak));
+}
+
+__global__ void unpack_half(const void* __restrict__ buffer, __half* __restrict__ output, size_t count) {
+    const size_t warp = (size_t) blockIdx.x * (kBlock / 32) + threadIdx.x / 32;
+    const size_t blocks = groups(count);
+    if (warp >= blocks) return;
+
+    const auto* peaks = static_cast<const float*>(buffer);
+    const auto* codes = reinterpret_cast<const int8_t*>(peaks + blocks);
+    const float peak = peaks[warp];
+    const size_t i = warp * kGroup + threadIdx.x % 32;
+    const size_t j = i + 32;
+    if (i < count) output[i] = __float2half_rn(decode(codes[i], peak));
+    if (j < count) output[j] = __float2half_rn(decode(codes[j], peak));
 }
 
 }  // namespace ik2::pfx_q8
