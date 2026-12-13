@@ -1183,8 +1183,14 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             return;
         }
 #endif
-        if (!canonical && decmm_ && tls().fast &&
-            (tls().fast_cls != q4fast_head || (a.w.type == q4::T_Q4_K && a.T > 1)) && q4g_dec_mm_supported(a)) {
+        const bool gdn_wide_q8 = !tls().fast && tls().fast_cls == q4fast_gdn &&
+                                 any_fast_.load(std::memory_order_relaxed) && a.w.type == q4::T_Q8_0 && a.T >= 1 &&
+                                 a.T <= 8 && a.cols == nullptr && a.tiles == nullptr && a.w.n_out > 0 && a.w.n_in > 0 &&
+                                 (a.w.n_in % 32) == 0 && (a.w.n_in / 32) >= 32 && a.x != nullptr && a.y != nullptr;
+        if (!canonical && decmm_ &&
+            ((tls().fast && (tls().fast_cls != q4fast_head || (a.w.type == q4::T_Q4_K && a.T > 1)) &&
+              q4g_dec_mm_supported(a)) ||
+             gdn_wide_q8)) {
             q4g_dec_mm(s, a, gpu_caps(l.dev).scale_n_cu());
             return;
         }
@@ -1619,7 +1625,9 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             return;
         }
 #else
-        if (decmm_ && multi_ && tls().fast && tls().fast_cls != q4fast_head && q4g_dec_mm_multi_supported(a, n)) {
+        if (decmm_ && multi_ &&
+            (tls().fast || (tls().fast_cls == q4fast_gdn && any_fast_.load(std::memory_order_relaxed))) &&
+            tls().fast_cls != q4fast_head && q4g_dec_mm_multi_supported(a, n)) {
             q4g_dec_mm_multi(s_cur, a, n, gpu_caps(l.dev).scale_n_cu());
             return;
         }
@@ -2659,7 +2667,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         if (pftc_min_t_env_ > 0) {
             return pftc_min_t_env_;
         }
-        return gpu_caps(dev).scale_enabled ? 512 : 2048;
+        return (gpu_caps(dev).scale_enabled || gpu_caps(dev).n_cu >= 80) ? 512 : 2048;
     }
 #endif
     // Capability-based NVIDIA kernel selection (#1567): gated by compute capability and per-SM shared memory
@@ -2676,7 +2684,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     }
     bool fast_hc_rank256(int dev) const {
 #if defined(Q4_GPU_CUDA)
-        return gpu_caps(dev).cc >= 80;
+        return gpu_caps(dev).cc >= 70;
 #else
         (void) dev;
         return false;
