@@ -897,6 +897,9 @@ inline hipError_t hipDeviceEnablePeerAccess(int peer, unsigned) {
     const bool ok = peer >= 0 && peer < q4emu::n_devices() && peer != q4emu::tl_device;
     return ok ? hipSuccess : q4emu::set_error(hipErrorInvalidDevice);
 }
+inline hipError_t hipDeviceDisablePeerAccess(int) {
+    return hipSuccess;
+}
 
 // memory: device pointers are host pointers
 

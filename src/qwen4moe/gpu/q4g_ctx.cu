@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <utility>
 
@@ -365,10 +366,19 @@ q4g_ops_base::q4g_ops_base(const std::vector<int> & devices) : p_(new impl) {
             }
         }
 #endif
-        // peer access between the devices that offer it (copies work without it, through the host)
+        // peer access between the devices that offer it (copies work without it, through the host).
+        // A PCIe fabric with ACS/IOMMU enabled can accept the enable and answer every peer copy
+        // with zeros (seen on a 2-socket server board: the split's residual hops then hand zeros
+        // to the next stage and every answer collapses to one token).  Probe each pair with a
+        // small round trip after the enable; when the read does not come back, take the pair's
+        // copies off peer access - copy_peer stages them through the host without it.
+        std::set<std::pair<int, int>> staged_pairs;
+        auto staged_pair = [&staged_pairs](int x, int y) {
+            return staged_pairs.count({x, y}) != 0 || staged_pairs.count({y, x}) != 0;
+        };
         for (size_t i = 0; i < ids.size(); ++i) {
             for (size_t j = 0; j < ids.size(); ++j) {
-                if (i == j) {
+                if (i == j || staged_pair((int) i, (int) j)) {
                     continue;
                 }
                 int can = 0;
@@ -382,6 +392,51 @@ q4g_ops_base::q4g_ops_base(const std::vector<int> & devices) : p_(new impl) {
                     (void) Q4G(GetLastError)();
                 } else {
                     Q4G_CTX(e);
+                }
+                const size_t n = 1u << 20;
+                const size_t k = n / sizeof(float);
+                std::vector<float> h(k);
+                for (size_t t = 0; t < k; ++t) {
+                    h[t] = (float) (t % 4096) * 0.5f + 1.0f;
+                }
+                std::vector<float> back(k, 0.0f);
+                float * a = nullptr;
+                float * b = nullptr;
+                p_->use((int) i);
+                Q4G_CTX(Q4G(Malloc)(&a, n));
+                p_->use((int) j);
+                Q4G_CTX(Q4G(Malloc)(&b, n));
+                p_->use((int) i);
+                Q4G_CTX(Q4G(Memcpy)(a, h.data(), n, Q4G(MemcpyHostToDevice)));
+                bool ok = true;
+                try {
+                    copy_peer(ids[j], b, ids[i], a, n);
+                    p_->use((int) j);
+                    Q4G_CTX(Q4G(Memcpy)(back.data(), b, n, Q4G(MemcpyDeviceToHost)));
+                    for (size_t t = 0; t < k && ok; ++t) {
+                        ok = back[t] == h[t];
+                    }
+                } catch (const std::exception &) {
+                    (void) Q4G(GetLastError)();
+                    ok = false;
+                }
+                p_->use((int) i);
+                if (a != nullptr) {
+                    (void) Q4G(Free)(a);
+                }
+                p_->use((int) j);
+                if (b != nullptr) {
+                    (void) Q4G(Free)(b);
+                }
+                if (!ok) {
+                    p_->use((int) i);
+                    Q4G_CTX(Q4G(DeviceDisablePeerAccess)(p_->devs[(size_t) j].rt));
+                    staged_pairs.insert({(int) i, (int) j});
+                    std::fprintf(stderr,
+                                 "maya-qwen4moe: peer copies between GPU %d and GPU %d fail the round-trip probe "
+                                 "(every read is zero - the PCIe fabric does not carry peer traffic); the split's "
+                                 "copies go through the host\n",
+                                 ids[i], ids[j]);
                 }
             }
         }
