@@ -6389,6 +6389,75 @@ __device__ __forceinline__ uint32_t q8_pair(uint32_t w) {
 }
 __device__ __forceinline__ uint32_t q8_h2(uint32_t w, uint32_t scale) { return h2_mul(q8_pair(w), scale); }
 
+#ifndef MAYA_GPU_PORTABLE
+__device__ __forceinline__ uint32_t iq2_xxs_half_pair(uint32_t bytes, float scale, uint32_t signs) {
+    const uint32_t pair = f2_to_u32(scale * (float) (bytes & 255u), scale * (float) ((bytes >> 8) & 255u));
+    return pair ^ ((signs & 1u) << 15) ^ ((signs & 2u) << 30);
+}
+
+__device__ __forceinline__ uint4 iq2_xxs_half_fragment(const uint8_t* row, int step, int group) {
+    const auto raw = iqf_load<kIQ2_XXS>(row, step);
+    const uint32_t signs = iq_signs8((raw.b >> (7 * group)) & 127u);
+    const float scale = iqf_h2f(raw.c) * (0.5f + (float) (raw.b >> 28)) * 0.25f;
+    const uint64_t values = iq2xxs_grid_at((raw.a >> (8 * group)) & 255u);
+    const uint32_t low = (uint32_t) values, high = (uint32_t) (values >> 32);
+    return make_uint4(iq2_xxs_half_pair(low, scale, signs), iq2_xxs_half_pair(low >> 16, scale, signs >> 2),
+                      iq2_xxs_half_pair(high, scale, signs >> 4), iq2_xxs_half_pair(high >> 16, scale, signs >> 6));
+}
+
+// A warp expands its IQ2_XXS weight pairs to the same FP16 values as decode_f16. Reuse the pairs
+// across the warp's token tiles and reduce eight FP32 partials in the CTA. No expanded weights leave registers.
+template <int TokenTiles>
+__global__ void __launch_bounds__(256)
+iq2_xxs_prefill_gemm_kernel(const uint8_t* __restrict__ weights, const uint16_t* __restrict__ x, int N, int K, int T,
+                            float* __restrict__ output) {
+    constexpr int splits = 8;
+    const int lane = threadIdx.x % 32, split = threadIdx.x / 32, group = lane / 4, pair = lane % 4;
+    const int row = 16 * blockIdx.x + group, token_base = 8 * TokenTiles * blockIdx.y;
+    const size_t row_bytes = (size_t) (K / 256) * IqFast<kIQ2_XXS>::B;
+    const uint8_t* w0 = weights + (size_t) row * row_bytes;
+    const uint8_t* w1 = w0 + 8 * row_bytes;
+    float accum[TokenTiles][4] = {};
+    for (int step = split; step < K / 32; step += splits) {
+        const uint4 a0 = iq2_xxs_half_fragment(w0, step, pair);
+        const uint4 a1 = iq2_xxs_half_fragment(w1, step, pair);
+        const uint32_t low[4] = {a0.x, a1.x, a0.z, a1.z};
+        const uint32_t high[4] = {a0.y, a1.y, a0.w, a1.w};
+#pragma unroll
+        for (int tile = 0; tile < TokenTiles; ++tile) {
+            const int token = min(token_base + tile * 8 + group, T - 1);
+            const uint4 v = *(const uint4*) (x + (size_t) token * K + step * 32 + pair * 8);
+            mma16816(accum[tile], low, v.x, v.z);
+            mma16816(accum[tile], high, v.y, v.w);
+        }
+    }
+    __shared__ float4 partial[splits][TokenTiles][32];
+#pragma unroll
+    for (int tile = 0; tile < TokenTiles; ++tile)
+        partial[split][tile][lane] = make_float4(accum[tile][0], accum[tile][1], accum[tile][2], accum[tile][3]);
+    __syncthreads();
+    if (split >= TokenTiles) return;
+    float4 sum = partial[0][split][lane];
+#pragma unroll
+    for (int i = 1; i < splits; ++i) {
+        const float4 part = partial[i][split][lane];
+        sum.x += part.x;
+        sum.y += part.y;
+        sum.z += part.z;
+        sum.w += part.w;
+    }
+    const int token = token_base + 8 * split + 2 * pair;
+    if (token < T) {
+        output[(size_t) token * N + row] = sum.x;
+        output[(size_t) token * N + row + 8] = sum.z;
+    }
+    if (token + 1 < T) {
+        output[(size_t) (token + 1) * N + row] = sum.y;
+        output[(size_t) (token + 1) * N + row + 8] = sum.w;
+    }
+}
+#endif
+
 #ifndef IK2_Q8_TILE_AHEAD
 #define IK2_Q8_TILE_AHEAD 2
 #endif
@@ -11200,6 +11269,25 @@ void decode_host(int type, const uint8_t* blocks, size_t n, float* out) {
     for (size_t i = 0; i < n; ++i) out[i] = decode_value(type, blocks, i);
 }
 
+
+bool iq2_xxs_prefill_gemm(const uint8_t* weights, const uint16_t* x, int N, int K, int T, float* out, cudaStream_t s) {
+#ifndef MAYA_GPU_PORTABLE
+    if (T < 1 || T > 64 || N <= 0 || N % 16 || K <= 0 || K % 256 ||
+        ((uintptr_t) weights & 1) || ((uintptr_t) x & 15) || arch_class() < 80)
+        return false;
+    // The 1-, 4-, and 8-tile variants won the 1–64 row sweep on both Blackwell cards.
+    if (T <= 16)
+        MAYA_LAUNCH(dim3(N / 16, (T + 7) / 8), 256, s, iq2_xxs_prefill_gemm_kernel<1>)(weights, x, N, K, T, out);
+    else if (T <= 32)
+        MAYA_LAUNCH(N / 16, 256, s, iq2_xxs_prefill_gemm_kernel<4>)(weights, x, N, K, T, out);
+    else
+        MAYA_LAUNCH(N / 16, 256, s, iq2_xxs_prefill_gemm_kernel<8>)(weights, x, N, K, T, out);
+    check("iq2_xxs_prefill_gemm");
+    return true;
+#else
+    return false;
+#endif
+}
 
 void q8_tile(const int8_t* q, const uint16_t* d, int N, int K, const uint16_t* x, int T, float* y, int ldy,
              cudaStream_t s) {

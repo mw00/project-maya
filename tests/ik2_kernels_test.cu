@@ -3951,6 +3951,46 @@ void test_window_launches() {
     }
 }
 
+#ifndef MAYA_GPU_PORTABLE
+void test_iq2_prefill_gemm() {
+    if (k::arch_class() < 80) return;
+    constexpr int N = 48, K = 768, max_tokens = 64;
+    uint8_t* packed = dev(rand_blocks(k::kIQ2_XXS, N * K));
+    auto* decoded = dev_n<uint16_t>(N * K);
+    k::decode_f16(k::kIQ2_XXS, packed, N * K, decoded, 0);
+    const auto weights = host(decoded, N * K);
+    std::vector<uint16_t> x(max_tokens * K);
+    for (auto& value : x) value = f2h_host(frand());
+    auto* inputs = dev(x);
+    auto* out = dev_n<float>(max_tokens * N);
+
+    std::vector<double> reference(max_tokens * N);
+    for (int t = 0; t < max_tokens; ++t)
+        for (int r = 0; r < N; ++r)
+            for (int j = 0; j < K; ++j)
+                reference[t * N + r] += (double) h2f_host(weights[r * K + j]) * h2f_host(x[t * K + j]);
+
+    for (int T : {1, 8, 9, 16, 17, 32, 33, 63, 64}) {
+        char label[64];
+        std::snprintf(label, sizeof label, "IQ2_XXS prefill GEMM, %d tokens", T);
+        if (!k::iq2_xxs_prefill_gemm(packed, inputs, N, K, T, out, 0)) {
+            expect_true(label, false);
+            continue;
+        }
+        const size_t size = (size_t) T * N;
+        expect(label, host(out, size), std::vector<double>(reference.begin(), reference.begin() + size), 1e-5, 2e-4);
+    }
+    expect_true("IQ2_XXS prefill GEMM shape fallback",
+                !k::iq2_xxs_prefill_gemm(packed, inputs, N, K, max_tokens + 1, out, 0) &&
+                !k::iq2_xxs_prefill_gemm(packed, inputs, N - 1, K, 1, out, 0) &&
+                !k::iq2_xxs_prefill_gemm(packed, inputs, N, K - 1, 1, out, 0));
+    CU(cudaFree(out));
+    CU(cudaFree(inputs));
+    CU(cudaFree(decoded));
+    CU(cudaFree(packed));
+}
+#endif
+
 // IK2_TEST_TIME=1: the row kernels' speed on matrices larger than the caches (GB of blocks a second), no checks
 void time_rows() {
     struct Case {
@@ -4081,6 +4121,9 @@ int main() {
     test_window_exact(p.major >= 7);   // (Volta and Turing: their own tensor-core kernels)
     test_window_launches();
     test_project_res();   // (last: it draws no numbers from the shared rng the earlier checks use)
+#ifndef MAYA_GPU_PORTABLE
+    test_iq2_prefill_gemm();
+#endif
 #ifdef MAYA_USE_SYCL
     test_xe_q8();   // (after the others: their random data as before)
     test_xe_attn();

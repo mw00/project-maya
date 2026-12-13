@@ -2981,6 +2981,21 @@ static inline int pf1_low_lim(const Layer& Ly, int T, bool ry16) {
 // (the split, a pass of forward_prefill_sup: every GPU its share of a layer's experts, the rows summed on GPU 0 in
 //  index order as one GPU sums them - defined with the split's code below, "prompts on every GPU")
 bool g_pfx_pass = false;            // forward_prefill_sup's layers
+
+bool pfx_iq2_enabled() {
+#ifndef MAYA_GPU_PORTABLE
+    static const char* value = getenv("IK2_PFX_IQ2_GU");
+    return value && std::atoi(value);
+#else
+    return false;
+#endif
+}
+
+bool pfx_iq2_gate_up(const Layer& layer, const uint8_t* packed, const uint16_t* x, int C, int F, int T, float* out,
+                     cudaStream_t stream) {
+    return g_pfx_pass && pfx_iq2_enabled() && layer.ty[0] == k::kIQ2_XXS && layer.ty[1] == k::kIQ2_XXS &&
+           k::iq2_xxs_prefill_gemm(packed, x, 2 * F, C, T, out, stream);
+}
 std::vector<int8_t> g_pfx_own;      // [E] the layer's experts: 0 GPU 0, p + 1 the split's GPU p
 bool pfx_plan(const Model& M, int l, int T, const std::vector<int>& cnt, const ExpertCache& EC, const Work& W);
 void pfx_begin(const Model& M, int l, int T, const uint16_t* xq16, const int* gidx, const float* sg, const float* su,
@@ -3154,6 +3169,7 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
         // an expert's gate / up ([n][2 F] F32 from n FP16 rows of C) and down ([n][C] from n rows of F)
         auto gate_up = [&](int e, const uint16_t* x16, int n, float* gu) {
             const uint8_t* sl = X.slot_ptrs[e];
+            if (pfx_iq2_gate_up(Ly, sl, x16, C, F, n, gu, g_s)) return;
             if (Ly.ty[0] == Ly.ty[1]) {
                 k::decode_f16(Ly.ty[0], sl, (size_t) 2 * F * C, X.w16, g_s);
             } else {
@@ -5974,6 +5990,8 @@ void pfx_init(Model& M, ExpertCache& EC) {
         std::printf("prompts: FP32 peer subtotals transferred as block-scaled INT8 (IK2_PFX_PEER_Q8=1)\n");
     if (X.half_subtotals)
         std::printf("prompts: FP32 peer subtotals transferred as scaled FP16 (IK2_PFX_PEER_HALF=1)\n");
+    if (pfx_iq2_enabled())
+        std::printf("prompts: fused IQ2_XXS gate/up for 1–64 expert rows (IK2_PFX_IQ2_GU=1)\n");
     if (X.pipeline) {
         for (auto& event : X.x_chunks) CU(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
         if (X.by[0]->sum) {
@@ -6199,13 +6217,15 @@ void pfx_exp(const Model& M, const Layer& Ly, int l, int e, int cnt_e, int st_e)
     const uint8_t* sl = held ? Q.tab[l][e] : Q.stage + (size_t) r * Q.sb;
     if (r >= 0) CU(cudaStreamWaitEvent(Q.s, Q.st_full[r], 0));
     MAYA_LAUNCH(cnt_e, 256, Q.s, gather_f16_16_kernel)(Q.x16, Q.gidx + st_e, cnt_e, C, Q.ex16);
-    if (Ly.ty[0] == Ly.ty[1]) {
-        k::decode_f16(Ly.ty[0], sl, (size_t) 2 * F * C, Q.w16, Q.s);
-    } else {
-        k::decode_f16(Ly.ty[0], sl, (size_t) F * C, Q.w16, Q.s);
-        k::decode_f16(Ly.ty[1], sl + Ly.eb[0], (size_t) F * C, Q.w16 + (size_t) F * C, Q.s);
+    if (!pfx_iq2_gate_up(Ly, sl, Q.ex16, C, F, cnt_e, Q.gu32, Q.s)) {
+        if (Ly.ty[0] == Ly.ty[1]) {
+            k::decode_f16(Ly.ty[0], sl, (size_t) 2 * F * C, Q.w16, Q.s);
+        } else {
+            k::decode_f16(Ly.ty[0], sl, (size_t) F * C, Q.w16, Q.s);
+            k::decode_f16(Ly.ty[1], sl + Ly.eb[0], (size_t) F * C, Q.w16 + (size_t) F * C, Q.s);
+        }
+        pfx_gemm(Q, Q.w16, 2 * F, C, Q.ex16, cnt_e, Q.gu32, 2 * F);
     }
-    pfx_gemm(Q, Q.w16, 2 * F, C, Q.ex16, cnt_e, Q.gu32, 2 * F);
     k::swiglu_cap_f32(Q.gu32, cnt_e, F, Q.sg + st_e, Q.su + st_e, c.gate_cap, c.up_cap, Q.h16, Q.s);
     k::decode_f16(Ly.ty[2], sl + Ly.eb[0] + Ly.eb[1], (size_t) C * F, Q.w16, Q.s);
     if (r >= 0) {
