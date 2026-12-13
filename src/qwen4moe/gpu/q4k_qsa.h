@@ -85,8 +85,10 @@ template <int NT> Q4_DEV void q4k_qsa_pool(const q4_item & it, unsigned char * l
 
 template <int NT> Q4_DEV void q4k_qsa_tail(const q4_item & it, unsigned char * lds, const q4a_qsa_pool & a) {
     const q4_step & st = *a.seq.step;
-    const int       c1 = st.n0 + st.T;
-    const int       c0 = st.n_pools * a.kp > st.n0 ? st.n_pools * a.kp : st.n0;
+    const int       c1      = st.n0 + st.T;
+    const int       c0      = st.n_pools * a.kp > st.n0 ? st.n_pools * a.kp : st.n0;
+    const int       c_prev1 = c1 - 1;
+    const int       c_prev0 = (c_prev1 / a.kp) * a.kp;
     const int       g = q4_group16(it), l = q4_lane16(it), n = a.idim;
     float *         buf = reinterpret_cast<float *>(lds) + g * n;
     // every cell of the step: its whole-cell row (docs/qwen4moe/STATE.md 2, when the backend keeps them), then the
@@ -105,11 +107,17 @@ template <int NT> Q4_DEV void q4k_qsa_tail(const q4_item & it, unsigned char * l
         const uint64_t rbytes = q4a_kv_row_bytes(a.kv.kv_type, n);
         uint8_t *      dst_ka = (on && a.ka.base != nullptr) ? q4a_state_at(a.ka, st.slot) + (uint64_t) c * rbytes : nullptr;
         uint8_t *      dst_pl = (on && c >= c0) ? q4a_pool_raw_key(a.st, st.slot, c % a.kp, a.kv.kv_type, n) : nullptr;
+        uint8_t *      dst_sp = (on && a.st.snap_prev != nullptr && st.T >= 2 && c >= c_prev0 && c < c_prev1)
+                                    ? (q4a_state_snap_prev(a.st) + (uint64_t) (c - c_prev0) * rbytes)
+                                    : nullptr;
         if (dst_ka != nullptr) {
             q4k_kv_store(it, buf, dst_ka, a.kv.kv_type, n);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 600 && __CUDA_ARCH__ < 700
             if (dst_pl != nullptr) {
                 q4k_kv_store(it, buf, dst_pl, a.kv.kv_type, n);
+            }
+            if (dst_sp != nullptr) {
+                q4k_kv_store(it, buf, dst_sp, a.kv.kv_type, n);
             }
 #else
             if (dst_pl != nullptr) {
@@ -117,9 +125,19 @@ template <int NT> Q4_DEV void q4k_qsa_tail(const q4_item & it, unsigned char * l
                     dst_pl[bi] = dst_ka[bi];
                 }
             }
+            if (dst_sp != nullptr) {
+                for (uint64_t bi = (uint64_t) l; bi < rbytes; bi += 16u) {
+                    dst_sp[bi] = dst_ka[bi];
+                }
+            }
 #endif
-        } else if (dst_pl != nullptr) {
-            q4k_kv_store(it, buf, dst_pl, a.kv.kv_type, n);
+        } else {
+            if (dst_pl != nullptr) {
+                q4k_kv_store(it, buf, dst_pl, a.kv.kv_type, n);
+            }
+            if (dst_sp != nullptr) {
+                q4k_kv_store(it, buf, dst_sp, a.kv.kv_type, n);
+            }
         }
         q4_sync(it);
 #else
@@ -129,6 +147,10 @@ template <int NT> Q4_DEV void q4k_qsa_tail(const q4_item & it, unsigned char * l
         }
         if (on && c >= c0) {
             q4k_kv_store(it, buf, q4a_pool_raw_key(a.st, st.slot, c % a.kp, a.kv.kv_type, n), a.kv.kv_type, n);
+        }
+        if (on && a.st.snap_prev != nullptr && st.T >= 2 && c >= c_prev0 && c < c_prev1) {
+            q4k_kv_store(it, buf, q4a_state_snap_prev(a.st) + (uint64_t) (c - c_prev0) * q4a_kv_row_bytes(a.kv.kv_type, n),
+                         a.kv.kv_type, n);
         }
         q4_sync(it);
 #endif
