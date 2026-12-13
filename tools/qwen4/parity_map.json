@@ -1150,6 +1150,7 @@
     "setting:MAYA_GLM_SPLIT",
     "setting:MAYA_GLM_SPLIT_CARDS",
     "setting:MAYA_GLM_P2P",
+    "setting:MAYA_Q4_GPU_PEER",
     "setting:MAYA_LINK_PICK",
     "setting:MAYA_GLM_PARALLEL_LOAD",
     "branch:serve/server.py:engine_args",

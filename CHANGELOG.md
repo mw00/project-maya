@@ -35,6 +35,16 @@ Maya's engine on Intel Arc Pro B60 cards: a SYCL backend, `--backend sycl`.
 - **Settings:** rows in [docs/SETTINGS.md](docs/SETTINGS.md) for the port's own (`MAYA_HOST_HELD`, `MAYA_ARENA_ALIAS_CHECK`, `MAYA_CHUNKED_FILL`, `MAYA_HOST_UNCACHED`, `MAYA_SPIN_MAX`, `MAYA_SYCL_MAX_ALLOC_MB`, and for a prompt: `MAYA_SYCL_MMQ_SIMD`, `MAYA_SYCL_MMQ_F16`, `MAYA_SYCL_ATTN_XMX`, `MAYA_SYCL_COPY_LANE`, `MAYA_SYCL_KDA_CHUNK`; and for a decode, `MAYA_SYCL_MV_Q6`, `MAYA_SYCL_MOE`, and on two cards `MAYA_GLM_SPEC_ENQUEUE_PAR`, and for a prompt on two cards `MAYA_GLM_PRESTAGE_BUFS`) and for `MAYA_GLM_PIN_PIECE_MB`, `MAYA_GLM_KDA_GRAPH` and `ONEAPI_DEVICE_SELECTOR` on this backend; `MAYA_GLM_PREFILL_BLAS` and `MAYA_GLM_PREFILL_BF16_TC` say what this backend does, `MAYA_GLM_RAM_HEADROOM_GB` what the `sycl` setup writes.
 - **Not yet:** EXL3's multi-token expert kernels and the tensor-core paths; and of the three targets the port was measured against (a prompt at 400 tokens/s, a decode at 20 on one B60 and at 45 on two) the prompt's is passed for 8K prompts on one B60 on PCIe x8 and missed on PCIe x4, where the card's link is the limit, and neither decode is reached (11.6 tokens/s on one B60 on PCIe x8, 15.4 to 17.8 on two with drafting, over five starts, 33.8 with an MI50 beside each).
 
+## v1.2.16 - 2026-12-13
+
+Hotfix for **Qwen4-35B-A3B** (`maya-qwen4moe`) on multi-GPU PCIe setups with ACS/IOMMU enabled (#1712 by @tenkun0317, fixes #1710).
+
+### Qwen4-35B-A3B (`maya-qwen4moe`)
+- **Multi-GPU peer-copy round-trip probe (#1712 by @tenkun0317, fixes #1710):** probes each GPU pair with a 1 MiB round-trip copy after enabling peer access and disables peer access in both directions for any pair whose PCIe fabric silently reads back zeros (ACS/IOMMU), falling back to host-staged copies instead of collapsing multi-GPU answers to token 0. Single-GPU runs are unchanged; working multi-GPU fabrics stay on peer copies with identical answers and no load-time overhead. Adds `MAYA_Q4_GPU_PEER=0` (`off`) to force host staging.
+
+### Contributors
+Thanks to @tenkun0317 (#1712, #1710).
+
 ## v1.2.15 - 2026-12-13
 
 Major speed-ups and automatic multi-GPU support for **Qwen4-35B-A3B** on NVIDIA CUDA (both GGUF and FITQ), experimental **AMD Radeon RX 6700 XT** (`gfx1031`) and **RX 9060 XT** (`gfx1200`) support across every model *(not validated yet)*, clearer **Monitor** expert-tier labels, **GLM-5.3-Flash** safety fixes and diagnostic switches, and six community pull requests.

@@ -98,6 +98,7 @@ are what the engine runs.
 | `MAYA_Q4_GPU_UBATCH` | The prompt chunk, 1 to 4096 tokens (default: from the card's memory; for a FITQ model whose experts are placed by use the engine picks the largest of 512, 1024 and 2048 that fits, keeps the pick in the calibration file and uses it again at later starts, and the start line names it) |
 | `MAYA_Q4_GPU_WINDOW` | The drafting check window (at most 16) |
 | `MAYA_Q4_GPU_PIPE_MB` | Several GPUs: the prompt pipeline's hop size |
+| `MAYA_Q4_GPU_PEER` | Several GPUs (CUDA / HIP): `0` or `off` forces host-staged cross-GPU copies instead of peer-to-peer copies (default: probes each GPU pair with a 1 MiB round-trip copy after enabling peer access and falls back to host staging when the fabric reads zeros) |
 | `MAYA_Q4_GPU_GEMM` | `canon`, `f16`, `mma` or `gemv`: one prompt product body for every matrix |
 | `MAYA_Q4_GPU_GEMMTC` | `0`: no tensor-core prompt products |
 | `MAYA_Q4_GPU_TC_MIN_T`, `MAYA_Q4_GPU_PFTC_MIN_T`, `MAYA_Q4_FITQ_TC_MIN_T`, `MAYA_Q4_GPU_FITQ_MMA_MIN_T` | From how many tokens a prompt product takes the matrix units (default: from the GPU's capabilities) |
