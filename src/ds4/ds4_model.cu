@@ -493,7 +493,14 @@ struct Pack {
                     err = model_dir + "/" + files[i] + ": cannot map";
                     return false;
                 }
+#if defined(_WIN32)
+                const bool iocp_on =
+                    std::getenv("DS4_IO_IOCP") != nullptr && std::atoi(std::getenv("DS4_IO_IOCP")) != 0;
+                dfds.push_back(iocp_on ? os::open_direct_par(model_dir + "/" + files[i])
+                                       : os::open_direct(model_dir + "/" + files[i]));
+#else
                 dfds.push_back(os::open_direct(model_dir + "/" + files[i]));
+#endif
                 pfds.push_back(os::open_par(model_dir + "/" + files[i]));
             }
         // the Engram tables
@@ -1146,6 +1153,22 @@ struct WinPlan {
 }  // namespace
 
 // ------------------------------------------------------------------ the model
+namespace {
+struct BcPack64 {
+    int v[64];
+};
+__global__ void write_bc64_kernel(int* __restrict__ dst, BcPack64 p, int n) {
+    const int i = (int) threadIdx.x;
+    if (i < n) dst[i] = p.v[i];
+}
+struct VsPack512 {
+    int v[512];
+};
+__global__ void write_vs512_kernel(int* __restrict__ dst, VsPack512 p, int n) {
+    for (int i = (int) threadIdx.x; i < n; i += (int) blockDim.x) dst[i] = p.v[i];
+}
+}  // namespace
+
 struct Model::Impl {
     Options o;
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
@@ -5439,7 +5462,9 @@ struct Model::Impl {
                     cudaSetDevice(devs[di].id);
                     cp->flow = true;
                     cp->dev = (int) di;
-                    cp->io = std::make_unique<IoQueue>(n_readers);
+                    const bool iocp_on =
+                        std::getenv("DS4_IO_IOCP") != nullptr && std::atoi(std::getenv("DS4_IO_IOCP")) != 0;
+                    cp->io = std::make_unique<IoQueue>(n_readers, iocp_on);
                     cp->stage_item.assign((size_t) cp->S, -1);
                     cp->stage_ev.resize((size_t) cp->S);
                     cp->ring_fill.resize((size_t) cp->ring_n);
@@ -7369,7 +7394,15 @@ struct Model::Impl {
             bc[n] = b[(size_t) fit(c, i1 - 1).v + 1];
             if (bc[n] > bc[0]) {
                 CK(cudaStreamWaitEvent(s, c.ring_fill[(i1 - 1) % R], 0));
-                CK(cudaMemcpyAsync(bcd, bc, (size_t) (n + 1) * 4, cudaMemcpyHostToDevice, s));
+                if (n + 1 <= 64) {
+                    // Write bcd via SM constant-parameter kernel instead of tiny H2D cudaMemcpyAsync on stream s:
+                    // avoids WDDM copy-engine head-of-line serialization behind c.cs expert ring DMAs.
+                    BcPack64 bp{};
+                    for (int m = 0; m <= n; ++m) bp.v[m] = bc[m];
+                    write_bc64_kernel<<<1, 64, 0, s>>>(bcd, bp, n + 1);
+                } else {
+                    CK(cudaMemcpyAsync(bcd, bc, (size_t) (n + 1) * 4, cudaMemcpyHostToDevice, s));
+                }
                 if (!run_set(d, c, vx, c.ring + (i0 % R) * c.ring_stride, 0, c.ring_stride, bcd, bc, 0, n, T, err))
                     return false;
             }
@@ -20545,7 +20578,13 @@ struct Model::Impl {
                   c.ridx + (size_t) r0 * kPicks, c.rw + (size_t) r0 * kPicks, s, l.gate_bias_vl, vl ? &vb : nullptr);
         }
         const int n_vs = L0.pv_n + (int) L0.host_list.size();
-        CK(cudaMemcpyAsync(l.vs_dev, l.vs_pin, (size_t) l.n_exp * 4, cudaMemcpyHostToDevice, s));   // (this member's)
+        if (l.n_exp <= 512) {
+            VsPack512 vp{};
+            std::memcpy(vp.v, l.vs_pin, (size_t) l.n_exp * 4);
+            write_vs512_kernel<<<1, 256, 0, s>>>(l.vs_dev, vp, l.n_exp);
+        } else {
+            CK(cudaMemcpyAsync(l.vs_dev, l.vs_pin, (size_t) l.n_exp * 4, cudaMemcpyHostToDevice, s));   // (this member's)
+        }
         moe_sort(c.ridx, T, l.k_exp, l.vs_dev, n_vs, c.bounds, c.row_tok, c.pos, s);
         CK(cudaMemcpyAsync(c.bounds_pin, c.bounds, (size_t) (n_vs + 1) * 4, cudaMemcpyDeviceToHost, s));
         // (MAYA_MIXED_HELPER, DS4_RHELPER_PROMPT: the helper's share of the chunk's experts out before the shared expert)

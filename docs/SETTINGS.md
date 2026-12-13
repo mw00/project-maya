@@ -1139,6 +1139,9 @@ layers, then the next GPU's. Four settings help that path when the experts sit i
 | `DS4_CHUNK_PER_GROUP` | 2 | with `DS4_CHUNK_AUTO=1`: chunks a group |
 | `DS4_CHUNK_AUTO_MIN` | 1024 | with `DS4_CHUNK_AUTO=1`: the smallest chunk, in tokens |
 | `DS4_AI_RUN` | on (1) | the indexer's slab rows from this prompt's keys, not the context's (the same answers; VRAM for 128 rows); `0`: the context's rows, as before v1.1.55 |
+| `DS4_IO_IOCP` | off (0) | Windows (`1`, opt-in): run the prompt flow's `IoQueue` over a Windows I/O Completion Port using overlapped unbuffered direct reads (`open_direct_par` / `FILE_FLAG_NO_BUFFERING \| FILE_FLAG_OVERLAPPED`) with a dedicated `mem_loop` worker pool so RAM-store `memcpy` jobs never block NVMe completions |
+| `DS4_IO_QD` | 24 | Windows (`DS4_IO_IOCP=1`): maximum in-flight IOCP read queue depth (clamped to `8..64`) |
+| `DS4_IO_QD_PRE` | `DS4_IO_QD - 8` (16) | Windows (`DS4_IO_IOCP=1`): maximum in-flight IOCP slots usable by low-priority prefetch jobs so demand reads never starve |
 
 ## DeepSeek: a long conversation's next turn (lent experts in RAM, prompt preparation by increment)
 
