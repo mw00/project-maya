@@ -5344,7 +5344,7 @@ __device__ __forceinline__ bool mv_conv_row(const MvConv& cv, int row, float x_n
 // y [N] = W . x for a Q8_0 matrix kept planar - its values q [N][K] int8 and its blocks' scales d [N][K / 32] FP16 -
 // so that a warp reads 128 values an instruction; x where it is.  A warp a row; a row of c0's or c1's goes through
 // its short conv instead of to y (a launch less a conv: a token's launches each cost 2 us and more).
-template <int WARPS>
+template <int WARPS, int Steps = 0>
 __global__ void mv_q8p_kernel(const int8_t* __restrict__ q, const uint16_t* __restrict__ d, int N, int K,
                               const float* __restrict__ x, float* y, MvConv c0, MvConv c1, MvAlt a0, MvAlt a1) {
     const int row = blockIdx.x * WARPS + (threadIdx.x >> 5), lane = threadIdx.x & 31;
@@ -5373,8 +5373,10 @@ __global__ void mv_q8p_kernel(const int8_t* __restrict__ q, const uint16_t* __re
 #endif
 #ifdef MAYA_USE_SYCL
 #pragma unroll 4
+#elif !defined(MAYA_GPU_PORTABLE)
+#pragma unroll (Steps ? 8 : 1)
 #endif
-    for (int it = 0, n_it = K >> 7; it < n_it; ++it) {
+    for (int it = 0, n_it = Steps ? Steps : K >> 7; it < n_it; ++it) {
         const uint32_t w = __ldg(qr + it * 32 + lane);
         const float4 xv = __ldg(x4 + it * 32 + lane);
         const float dv = h2f(__ldg(dr + it * 4 + (lane >> 3)));
@@ -10849,6 +10851,19 @@ void mv_q8p_conv(const int8_t* q, const uint16_t* d, int N, int K, const float* 
         std::fprintf(stderr, "ik2::k::mv_q8p: K %d, or q / x not aligned\n", K);
         std::abort();
     }
+#ifndef MAYA_GPU_PORTABLE
+    static const char* tune = std::getenv("IK2_Q8_MV_TUNE");
+    static const bool tuned = tune && std::atoi(tune);
+    // These Inkling 2 Small projection shapes benefit from prefetching several lane groups
+    // per loop iteration. The original per-lane accumulation and warp reduction are unchanged.
+    if (tuned && K == 4608 && N == 1024)
+        MAYA_LAUNCH((unsigned) ((N + 7) / 8), 256, s, mv_q8p_kernel<8, 36>)(q, d, N, K, x, y, c0, c1, a0, a1);
+    else if (tuned && K == 4608 && (N == 13056 || N == 15104))
+        MAYA_LAUNCH((unsigned) ((N + 3) / 4), 128, s, mv_q8p_kernel<4, 36>)(q, d, N, K, x, y, c0, c1, a0, a1);
+    else if (tuned && K == 6144 && N == 4608)
+        MAYA_LAUNCH((unsigned) ((N + 3) / 4), 128, s, mv_q8p_kernel<4, 48>)(q, d, N, K, x, y, c0, c1, a0, a1);
+    else
+#endif
     MAYA_LAUNCH((unsigned) ((N + 3) / 4), 128, s, mv_q8p_kernel<4>)(q, d, N, K, x, y, c0, c1, a0, a1);
     check("mv_q8p");
 }
