@@ -17453,7 +17453,7 @@ int main(int argc, char** argv) {
         std::vector<uint64_t> hist_sig;   // a picture row's hash at its position (shorter than hist: the rest are tokens)
         std::vector<float> last;
         double t_exp = 0;
-        // Snapshots of every short conv's history (plus sliding-layer KV windows in host RAM) at the end of a
+        // Snapshots of every short conv's history and sliding-layer KV windows at the end of a
         // request's prompt (before its generation): an agent's next turn usually agrees with the last one up to
         // there and no further (the model's own reply comes back re-rendered, its thinking dropped), so the state
         // goes back to that point instead of the start. Full-layer KV needs nothing: positions rewrite cleanly.
@@ -17464,26 +17464,74 @@ int main(int argc, char** argv) {
             std::vector<std::vector<uint8_t>> kv_k, kv_v;
         };
         const size_t kv_elem_b = g_kv_fp8 ? 1 : 2;
+        const size_t kv_window_bytes = (size_t) c.window * KD * kv_elem_b;
         std::vector<Snap> snaps(8);
         for (auto& sn : snaps) {
-            sn.kv_k.resize(M.V.size());
-            sn.kv_v.resize(M.V.size());
             for (size_t l = 0; l < M.V.size(); ++l) {   // (l: a visit)
                 auto& Ly = bind_visit(M, (int) l);
                 use_dev(Ly.dev);
                 const size_t cc[4] = {KD, KD, C, C};
                 for (int i = 0; i < 4; ++i) sn.h.push_back(dalloc<float>(3 * cc[i]));
-                if (Ly.sliding && Ly.kv_cap < ctx) {
-                    const size_t bytes = (size_t) c.window * KD * kv_elem_b;
-                    sn.kv_k[l].resize(bytes);
-                    sn.kv_v[l].resize(bytes);
+            }
+        }
+        const char* snap_gpu = getenv("IK2_SNAPSHOT_VRAM");
+        bool snapshot_vram = snap_gpu && std::atoi(snap_gpu) && !g_kv_streaming;
+        std::vector<uint8_t*> snapshot_slab(g_dev.size());
+        std::vector<size_t> snapshot_stride(g_dev.size()), snapshot_offset(M.V.size());
+        if (snapshot_vram) {
+            for (size_t l = 0; l < M.V.size(); ++l) {
+                const Visit& visit = M.V[l];
+                const Layer& Ly = M.L[visit.l];
+                if (Ly.sliding && visit.kv_cap < ctx) {
+                    snapshot_offset[l] = snapshot_stride[Ly.dev];
+                    snapshot_stride[Ly.dev] += 2 * kv_window_bytes;
+                }
+            }
+            size_t total = 0;
+            for (size_t d = 0; d < g_dev.size(); ++d) {
+                const size_t bytes = snapshot_stride[d] * snaps.size();
+                if (!bytes) continue;
+                use_dev((int) d);
+                if (cudaMalloc(&snapshot_slab[d], bytes) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    snapshot_vram = false;
+                    break;
+                }
+                total += bytes;
+            }
+            if (snapshot_vram) {
+                std::printf("snapshots: %.1f MiB of sliding KV across %zu slots in VRAM (IK2_SNAPSHOT_VRAM=1)\n",
+                            total / 1048576.0, snaps.size());
+            } else {
+                for (size_t d = 0; d < g_dev.size(); ++d) {
+                    if (!snapshot_slab[d]) continue;
+                    use_dev((int) d);
+                    CU(cudaFree(snapshot_slab[d]));
+                }
+                std::fprintf(stderr, "snapshots: VRAM allocation failed, using host RAM\n");
+            }
+        }
+        if (!snapshot_vram) {
+            for (auto& sn : snaps) {
+                sn.kv_k.resize(M.V.size());
+                sn.kv_v.resize(M.V.size());
+                for (size_t l = 0; l < M.V.size(); ++l) {
+                    if (M.L[M.V[l].l].sliding && M.V[l].kv_cap < ctx) {
+                        sn.kv_k[l].resize(kv_window_bytes);
+                        sn.kv_v[l].resize(kv_window_bytes);
+                    }
                 }
             }
         }
+        auto snapshot_k = [&](const Snap& sn, size_t l, int dev) {
+            const size_t slot = (size_t) (&sn - snaps.data());
+            return snapshot_slab[dev] + slot * snapshot_stride[dev] + snapshot_offset[l];
+        };
         int snap_next = 0;
         auto snap_copy = [&](Snap& sn, bool save) {
             const size_t cc[4] = {KD, KD, C, C};
-            const cudaMemcpyKind kv_dir = save ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice;
+            const cudaMemcpyKind kv_dir = snapshot_vram ? cudaMemcpyDeviceToDevice :
+                (save ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice);
             const size_t row_b = (size_t) KD * kv_elem_b;
             for (size_t l = 0; l < M.V.size(); ++l) {   // (l: a visit)
                 Layer& Ly = bind_visit(M, (int) l);
@@ -17501,8 +17549,8 @@ int main(int argc, char** argv) {
                     const int n2 = w - n1;
                     uint8_t* dk = g_kv_fp8 ? Ly.kc8 : (uint8_t*) Ly.kc;
                     uint8_t* dv = g_kv_fp8 ? Ly.vc8 : (uint8_t*) Ly.vc;
-                    uint8_t* hk = sn.kv_k[l].data();
-                    uint8_t* hv = sn.kv_v[l].data();
+                    uint8_t* hk = snapshot_vram ? snapshot_k(sn, l, Ly.dev) : sn.kv_k[l].data();
+                    uint8_t* hv = snapshot_vram ? hk + kv_window_bytes : sn.kv_v[l].data();
                     CU(cudaMemcpyAsync(save ? hk : dk + (size_t) s0 * row_b, save ? dk + (size_t) s0 * row_b : hk,
                                        (size_t) n1 * row_b, kv_dir, g_s));
                     CU(cudaMemcpyAsync(save ? hv : dv + (size_t) s0 * row_b, save ? dv + (size_t) s0 * row_b : hv,
@@ -17591,6 +17639,23 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "session cache: up to %.1f GiB of host RAM, sessions of %d tokens or more\n",
                          sc_budget / 1073741824.0, sc_min);
         auto full_kv = [&](const Layer& Ly) { return !(Ly.sliding && Ly.kv_cap < ctx); };
+        using KvWindow = std::vector<uint8_t>;
+        auto spill_window = [&](const Snap& sn, size_t l, int dev, KvWindow& k, KvWindow& v) {
+            if (snapshot_vram) {
+                const uint8_t* src = snapshot_k(sn, l, dev);
+                const size_t bytes = (size_t) std::min(sn.pos, c.window) * KD * kv_elem_b;
+                k.resize(bytes), v.resize(bytes);
+                CU(cudaMemcpyAsync(k.data(), src, bytes, cudaMemcpyDeviceToHost, g_s));
+                CU(cudaMemcpyAsync(v.data(), src + kv_window_bytes, bytes, cudaMemcpyDeviceToHost, g_s));
+            } else {
+                k = sn.kv_k[l], v = sn.kv_v[l];
+            }
+        };
+        auto upload_window = [&](const Snap& sn, size_t l, int dev, const KvWindow& k, const KvWindow& v) {
+            uint8_t* dst = snapshot_k(sn, l, dev);
+            CU(cudaMemcpyAsync(dst, k.data(), k.size(), cudaMemcpyHostToDevice, g_s));
+            CU(cudaMemcpyAsync(dst + kv_window_bytes, v.data(), v.size(), cudaMemcpyHostToDevice, g_s));
+        };
         // the session on the GPU (its latest snapshot) into the cache; `keep`: an entry not to evict or replace
         auto stash_put = [&](std::list<Stash>::iterator keep) {
             if (!sc_budget) return;
@@ -17640,7 +17705,7 @@ int main(int argc, char** argv) {
                     CU(cudaMemcpyAsync(s.h[l * 4 + i].data(), sn.h[l * 4 + i], 3 * cc[i] * 4, cudaMemcpyDeviceToHost, g_s));
                 }
                 if (!full_kv(Ly)) {
-                    s.kv_k[l] = sn.kv_k[l], s.kv_v[l] = sn.kv_v[l];
+                    spill_window(sn, l, Ly.dev, s.kv_k[l], s.kv_v[l]);
                 } else {
                     s.kv_k[l].resize((size_t) pos * row_b), s.kv_v[l].resize((size_t) pos * row_b);
                     CU(cudaMemcpyAsync(s.kv_k[l].data(), g_kv_fp8 ? Ly.kc8 : (uint8_t*) Ly.kc, (size_t) pos * row_b,
@@ -17663,7 +17728,7 @@ int main(int argc, char** argv) {
                         q.h[l * 4 + k].resize(3 * cc[k]);
                         CU(cudaMemcpyAsync(q.h[l * 4 + k].data(), o.h[l * 4 + k], 3 * cc[k] * 4, cudaMemcpyDeviceToHost, g_s));
                     }
-                    if (!full_kv(Ly)) q.kv_k[l] = o.kv_k[l], q.kv_v[l] = o.kv_v[l];
+                    if (!full_kv(Ly)) spill_window(o, l, Ly.dev, q.kv_k[l], q.kv_v[l]);
                 }
                 old_pts.push_back(std::move(q));
             }
@@ -17737,7 +17802,11 @@ int main(int argc, char** argv) {
                 for (int i = 0; i < 4; ++i)
                     CU(cudaMemcpyAsync(sn.h[l * 4 + i], hh[l * 4 + i].data(), 3 * cc[i] * 4, cudaMemcpyHostToDevice, g_s));
                 if (!full_kv(Ly)) {
-                    if (whole) sn.kv_k[l] = std::move(s.kv_k[l]), sn.kv_v[l] = std::move(s.kv_v[l]);
+                    if (snapshot_vram) {
+                        const auto& k = whole ? s.kv_k[l] : pt->kv_k[l];
+                        const auto& v = whole ? s.kv_v[l] : pt->kv_v[l];
+                        upload_window(sn, l, Ly.dev, k, v);
+                    } else if (whole) sn.kv_k[l] = std::move(s.kv_k[l]), sn.kv_v[l] = std::move(s.kv_v[l]);
                     else sn.kv_k[l] = pt->kv_k[l], sn.kv_v[l] = pt->kv_v[l];
                 } else {
                     CU(cudaMemcpyAsync(g_kv_fp8 ? Ly.kc8 : (uint8_t*) Ly.kc, s.kv_k[l].data(), (size_t) p * row_b,
@@ -17762,7 +17831,10 @@ int main(int argc, char** argv) {
                     use_dev(Ly.dev);
                     for (int i = 0; i < 4; ++i)
                         CU(cudaMemcpyAsync(o.h[l * 4 + i], q.h[l * 4 + i].data(), 3 * cc[i] * 4, cudaMemcpyHostToDevice, g_s));
-                    if (!full_kv(Ly)) o.kv_k[l] = q.kv_k[l], o.kv_v[l] = q.kv_v[l];
+                    if (!full_kv(Ly)) {
+                        if (snapshot_vram) upload_window(o, l, Ly.dev, q.kv_k[l], q.kv_v[l]);
+                        else o.kv_k[l] = q.kv_k[l], o.kv_v[l] = q.kv_v[l];
+                    }
                 }
                 o.pos = q.pos;
             }
