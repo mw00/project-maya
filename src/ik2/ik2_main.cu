@@ -3006,8 +3006,24 @@ bool pfx_iq2_down_enabled() {
 #endif
 }
 
-bool pfx_iq2_down_wanted(const Layer& layer, int T) {
-    return g_pfx_pass && pfx_iq2_down_enabled() && layer.ty[2] == k::kIQ2_XXS && T > 0 && T <= 64;
+bool pfx_iq1_down_enabled() {
+#ifndef MAYA_GPU_PORTABLE
+    static const char* value = getenv("IK2_PFX_IQ1_DOWN");
+    return value && std::atoi(value);
+#else
+    return false;
+#endif
+}
+
+bool pfx_fused_down_wanted(int type, int T) {
+    return g_pfx_pass && T > 0 && T <= 64 &&
+           ((type == k::kIQ2_XXS && pfx_iq2_down_enabled()) || (type == k::kIQ1_S && pfx_iq1_down_enabled()));
+}
+
+bool pfx_fused_down(int type, const uint8_t* weights, const uint16_t* h16, int C, int F, int T, float* out,
+                    cudaStream_t stream) {
+    if (type == k::kIQ1_S) return k::iq1_s_prefill_gemm(weights, h16, C, F, T, out, stream);
+    return k::iq2_xxs_prefill_gemm(weights, h16, C, F, T, out, stream);
 }
 std::vector<int8_t> g_pfx_own;      // [E] the layer's experts: 0 GPU 0, p + 1 the split's GPU p
 bool pfx_plan(const Model& M, int l, int T, const std::vector<int>& cnt, const ExpertCache& EC, const Work& W);
@@ -3193,7 +3209,7 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
         };
         auto down = [&](int e, const uint16_t* h16, int n, float* y) {
             const uint8_t* packed_down = X.slot_ptrs[e] + Ly.eb[0] + Ly.eb[1];
-            if (pfx_iq2_down_wanted(Ly, n) && k::iq2_xxs_prefill_gemm(packed_down, h16, C, F, n, y, g_s)) return;
+            if (pfx_fused_down_wanted(Ly.ty[2], n) && pfx_fused_down(Ly.ty[2], packed_down, h16, C, F, n, y, g_s)) return;
             k::decode_f16(Ly.ty[2], packed_down, (size_t) C * F, X.w16, g_s);
             gemm16(X.w16, C, F, h16, n, y, C);
         };
@@ -6022,6 +6038,8 @@ void pfx_init(Model& M, ExpertCache& EC) {
     X.ev_r.resize(E);
     for (auto& e : X.ev_r) CU(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
     CU(cudaHostAlloc((void**) &X.hx, (size_t) X.cap * c.C * 2, cudaHostAllocPortable));
+    if (pfx_iq1_down_enabled())
+        std::printf("prompts: fused IQ1_S down projection for 1–64 expert rows (IK2_PFX_IQ1_DOWN=1)\n");
     CU(cudaHostAlloc((void**) &X.hy, (size_t) X.cap * c.K * c.C * 4, cudaHostAllocPortable));
     // each link: the same experts copied from host memory by every GPU at once (best of three), into GPU 0's
     // attention scratch and the others' row rings - nothing in them yet
@@ -6247,8 +6265,8 @@ void pfx_exp(const Model& M, const Layer& Ly, int l, int e, int cnt_e, int st_e)
     const bool sum = X.sum_peer == &Q;
     const auto take_rows = [&] { return (float*) (sum ? Q.yr.base : Q.yr.take((size_t) cnt_e * C * 4, Q.s)); };
     const uint8_t* packed_down = sl + Ly.eb[0] + Ly.eb[1];
-    float* y = pfx_iq2_down_wanted(Ly, cnt_e) ? take_rows() : nullptr;
-    const bool fused_down = y && k::iq2_xxs_prefill_gemm(packed_down, Q.h16, C, F, cnt_e, y, Q.s);
+    float* y = pfx_fused_down_wanted(Ly.ty[2], cnt_e) ? take_rows() : nullptr;
+    const bool fused_down = y && pfx_fused_down(Ly.ty[2], packed_down, Q.h16, C, F, cnt_e, y, Q.s);
     if (!fused_down) k::decode_f16(Ly.ty[2], packed_down, (size_t) C * F, Q.w16, Q.s);
     if (r >= 0) {
         // The fused GEMM or the fallback expansion above is the last read of the packed slot.

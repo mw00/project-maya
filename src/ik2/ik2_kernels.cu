@@ -6405,22 +6405,45 @@ __device__ __forceinline__ uint4 iq2_xxs_half_fragment(const uint8_t* row, int s
                       iq2_xxs_half_pair(high, scale, signs >> 4), iq2_xxs_half_pair(high >> 16, scale, signs >> 6));
 }
 
-// A warp expands its IQ2_XXS weight pairs to the same FP16 values as decode_f16. Reuse the pairs
-// across the warp's token tiles and reduce eight FP32 partials in the CTA. No expanded weights leave registers.
-template <int TokenTiles>
+__device__ __forceinline__ uint32_t iq1_s_half_pair(uint32_t nibbles, uint32_t low, uint32_t high) {
+    // The grid indices are 0, 1, 2. Each selects two adjacent bytes from the rounded FP16 levels.
+    const unsigned first = 0x10u + 0x22u * (nibbles & 15u);
+    const unsigned second = 0x10u + 0x22u * ((nibbles >> 8) & 15u);
+    return __byte_perm(low, high, first | (second << 8));
+}
+
+template <int Type>
+__device__ __forceinline__ uint4 iq_prefill_half_fragment(const uint8_t* row, int step, int group) {
+    if constexpr (Type == kIQ1_S) {
+        const Iq1Sub sub = iq1_sub(true, row + (size_t) (step >> 3) * IqFast<kIQ1_S>::B, step & 7);
+        float delta;
+        const uint32_t nibbles = iq1_group(true, sub, group, delta);
+        const uint32_t low = f2_to_u32(sub.dl0 * (-1.0f + delta), sub.dl0 * delta);
+        const uint32_t high = f2h(sub.dl0 * (1.0f + delta));
+        return make_uint4(iq1_s_half_pair(nibbles, low, high), iq1_s_half_pair(nibbles >> 16, low, high),
+                          iq1_s_half_pair(nibbles >> 4, low, high), iq1_s_half_pair(nibbles >> 20, low, high));
+    } else {
+        static_assert(Type == kIQ2_XXS);
+        return iq2_xxs_half_fragment(row, step, group);
+    }
+}
+
+// Expand the same FP16 pairs as decode_f16, reuse them across the warp's token tiles, and reduce
+// eight FP32 partials in the CTA. The expanded weights stay in registers.
+template <int Type, int TokenTiles>
 __global__ void __launch_bounds__(256)
-iq2_xxs_prefill_gemm_kernel(const uint8_t* __restrict__ weights, const uint16_t* __restrict__ x, int N, int K, int T,
-                            float* __restrict__ output) {
+iq_prefill_gemm_kernel(const uint8_t* __restrict__ weights, const uint16_t* __restrict__ x, int N, int K, int T,
+                       float* __restrict__ output) {
     constexpr int splits = 8;
     const int lane = threadIdx.x % 32, split = threadIdx.x / 32, group = lane / 4, pair = lane % 4;
     const int row = 16 * blockIdx.x + group, token_base = 8 * TokenTiles * blockIdx.y;
-    const size_t row_bytes = (size_t) (K / 256) * IqFast<kIQ2_XXS>::B;
+    const size_t row_bytes = (size_t) (K / 256) * IqFast<Type>::B;
     const uint8_t* w0 = weights + (size_t) row * row_bytes;
     const uint8_t* w1 = w0 + 8 * row_bytes;
     float accum[TokenTiles][4] = {};
     for (int step = split; step < K / 32; step += splits) {
-        const uint4 a0 = iq2_xxs_half_fragment(w0, step, pair);
-        const uint4 a1 = iq2_xxs_half_fragment(w1, step, pair);
+        const uint4 a0 = iq_prefill_half_fragment<Type>(w0, step, pair);
+        const uint4 a1 = iq_prefill_half_fragment<Type>(w1, step, pair);
         const uint32_t low[4] = {a0.x, a1.x, a0.z, a1.z};
         const uint32_t high[4] = {a0.y, a1.y, a0.w, a1.w};
 #pragma unroll
@@ -11270,23 +11293,32 @@ void decode_host(int type, const uint8_t* blocks, size_t n, float* out) {
 }
 
 
-bool iq2_xxs_prefill_gemm(const uint8_t* weights, const uint16_t* x, int N, int K, int T, float* out, cudaStream_t s) {
+template <int Type>
+static bool launch_iq_prefill_gemm(const uint8_t* weights, const uint16_t* x, int N, int K, int T, float* out,
+                                   cudaStream_t s) {
 #ifndef MAYA_GPU_PORTABLE
     if (T < 1 || T > 64 || N <= 0 || N % 16 || K <= 0 || K % 256 ||
         ((uintptr_t) weights & 1) || ((uintptr_t) x & 15) || arch_class() < 80)
         return false;
-    // The 1-, 4-, and 8-tile variants won the 1–64 row sweep on both Blackwell cards.
     if (T <= 16)
-        MAYA_LAUNCH(dim3(N / 16, (T + 7) / 8), 256, s, iq2_xxs_prefill_gemm_kernel<1>)(weights, x, N, K, T, out);
+        MAYA_LAUNCH(dim3(N / 16, (T + 7) / 8), 256, s, iq_prefill_gemm_kernel<Type, 1>)(weights, x, N, K, T, out);
     else if (T <= 32)
-        MAYA_LAUNCH(N / 16, 256, s, iq2_xxs_prefill_gemm_kernel<4>)(weights, x, N, K, T, out);
+        MAYA_LAUNCH(N / 16, 256, s, iq_prefill_gemm_kernel<Type, 4>)(weights, x, N, K, T, out);
     else
-        MAYA_LAUNCH(N / 16, 256, s, iq2_xxs_prefill_gemm_kernel<8>)(weights, x, N, K, T, out);
-    check("iq2_xxs_prefill_gemm");
+        MAYA_LAUNCH(N / 16, 256, s, iq_prefill_gemm_kernel<Type, 8>)(weights, x, N, K, T, out);
+    check("iq_prefill_gemm");
     return true;
 #else
     return false;
 #endif
+}
+
+bool iq2_xxs_prefill_gemm(const uint8_t* weights, const uint16_t* x, int N, int K, int T, float* out, cudaStream_t s) {
+    return launch_iq_prefill_gemm<kIQ2_XXS>(weights, x, N, K, T, out, s);
+}
+
+bool iq1_s_prefill_gemm(const uint8_t* weights, const uint16_t* x, int N, int K, int T, float* out, cudaStream_t s) {
+    return launch_iq_prefill_gemm<kIQ1_S>(weights, x, N, K, T, out, s);
 }
 
 void q8_tile(const int8_t* q, const uint16_t* d, int N, int K, const uint16_t* x, int T, float* y, int ldy,

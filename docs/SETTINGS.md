@@ -3259,6 +3259,7 @@ Engine flags: `--max-context N` (262144), `--cache-gb N` (60: the expert cache's
 | `IK2_PFX_LOG` | `0` | `1`: after each prompt pass, the experts each card ran and fetched, its busy time, the rows sent back to GPU 0 |
 | `IK2_PFX_IQ2_GU` | `0` | `1`: use a fused CUDA gate/up GEMM for eligible IQ2_XXS prefill experts with 1–64 routed rows per expert. Expands FP16 weight pairs in registers and accumulates in FP32. The reduction order can change answers. |
 | `IK2_PFX_IQ2_DOWN` | `0` | `1`: use the fused CUDA GEMM for eligible IQ2_XXS down projections with 1–64 routed rows per expert. Expands FP16 weights in registers and accumulates in FP32. The reduction order can change answers. |
+| `IK2_PFX_IQ1_DOWN` | `0` | `1`: use the fused CUDA GEMM for eligible IQ1_S down projections with 1–64 routed rows per expert. Expands FP16 weights in registers and accumulates in FP32. The reduction order can change answers. |
 | `IK2_PFX_DENSE_CACHE` | `0` | `1`: in CUDA prefill, reuse an eligible layer’s expanded planar Q8 attention projections across its attention sub-chunks. Reserves scratch for one layer. Uses the same FP16 weights and GEMMs. |
 | `IK2_PFX_PEER_SUM` | `0` | `1`: in two-GPU CUDA prefill, layers with at least two peer picks per token on average send one weighted FP32 subtotal per token. Changes FP32 addition order. Read at startup |
 | `IK2_PFX_PIPELINE` | `0` | `1`: pipeline CUDA two-GPU prefill activations and eligible subtotal returns through pinned host memory in four pieces for payloads of at least 2 MiB |

@@ -3952,12 +3952,12 @@ void test_window_launches() {
 }
 
 #ifndef MAYA_GPU_PORTABLE
-void test_iq2_prefill_gemm() {
+void test_iq_prefill_gemm(int type, const char* name, decltype(&k::iq2_xxs_prefill_gemm) gemm) {
     if (k::arch_class() < 80) return;
     constexpr int N = 48, K = 768, max_tokens = 64;
-    uint8_t* packed = dev(rand_blocks(k::kIQ2_XXS, N * K));
+    uint8_t* packed = dev(rand_blocks(type, N * K));
     auto* decoded = dev_n<uint16_t>(N * K);
-    k::decode_f16(k::kIQ2_XXS, packed, N * K, decoded, 0);
+    k::decode_f16(type, packed, N * K, decoded, 0);
     const auto weights = host(decoded, N * K);
     std::vector<uint16_t> x(max_tokens * K);
     for (auto& value : x) value = f2h_host(frand());
@@ -3972,18 +3972,20 @@ void test_iq2_prefill_gemm() {
 
     for (int T : {1, 8, 9, 16, 17, 32, 33, 63, 64}) {
         char label[64];
-        std::snprintf(label, sizeof label, "IQ2_XXS prefill GEMM, %d tokens", T);
-        if (!k::iq2_xxs_prefill_gemm(packed, inputs, N, K, T, out, 0)) {
+        std::snprintf(label, sizeof label, "%s prefill GEMM, %d tokens", name, T);
+        if (!gemm(packed, inputs, N, K, T, out, 0)) {
             expect_true(label, false);
             continue;
         }
         const size_t size = (size_t) T * N;
         expect(label, host(out, size), std::vector<double>(reference.begin(), reference.begin() + size), 1e-5, 2e-4);
     }
-    expect_true("IQ2_XXS prefill GEMM shape fallback",
-                !k::iq2_xxs_prefill_gemm(packed, inputs, N, K, max_tokens + 1, out, 0) &&
-                !k::iq2_xxs_prefill_gemm(packed, inputs, N - 1, K, 1, out, 0) &&
-                !k::iq2_xxs_prefill_gemm(packed, inputs, N, K - 1, 1, out, 0));
+    char fallback[64];
+    std::snprintf(fallback, sizeof fallback, "%s prefill GEMM shape fallback", name);
+    expect_true(fallback,
+                !gemm(packed, inputs, N, K, max_tokens + 1, out, 0) &&
+                !gemm(packed, inputs, N - 1, K, 1, out, 0) &&
+                !gemm(packed, inputs, N, K - 1, 1, out, 0));
     CU(cudaFree(out));
     CU(cudaFree(inputs));
     CU(cudaFree(decoded));
@@ -4122,7 +4124,8 @@ int main() {
     test_window_launches();
     test_project_res();   // (last: it draws no numbers from the shared rng the earlier checks use)
 #ifndef MAYA_GPU_PORTABLE
-    test_iq2_prefill_gemm();
+    test_iq_prefill_gemm(k::kIQ2_XXS, "IQ2_XXS", k::iq2_xxs_prefill_gemm);
+    test_iq_prefill_gemm(k::kIQ1_S, "IQ1_S", k::iq1_s_prefill_gemm);
 #endif
 #ifdef MAYA_USE_SYCL
     test_xe_q8();   // (after the others: their random data as before)
