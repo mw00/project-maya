@@ -8809,7 +8809,7 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
             prompts, warm, chats = {}, chats[-1], chats[:MB.SMOKE_ANSWERS]
         else:
             prompts, warm = MB.plan_prompts(tok.encode(bench_prompt_text(text_ref)), ctx)
-        start = lambda c, cmd, env, tag: (cmd, env, c.get("cwd") or str(ROOT), ROOT / f"maya-bench{tag}.log")  # noqa
+        start = lambda c, cmd, env, tag: (cmd, MB.cold_env(env), c.get("cwd") or str(ROOT), ROOT / f"maya-bench{tag}.log")  # noqa
         here = start(cfg, [cfg["exe"], "--serve"] + SV.engine_args(cfg), SV.child_env(cfg), "")
         found = [] if backend == "cpu" else S.amd_gpus() if backend == "hip" else S.intel_gpus() \
             if backend == "intel" else S.gpus()
@@ -8901,7 +8901,9 @@ def bench_text(version, cfg_path, cfg, ctx, gpu_text, res, drafting, runs, t_qui
              f"decode (writing the answer): median {MB.fmt_stats(res['decode'])} tokens/s over "
              f"{len(res['answers']) - res['short']} answers of {MB.DECODE_TOKENS} tokens (greedy, thinking off)" +
              (f"; {res['short']} ended early, left out" if res["short"] else "")]
+    reused_any = any(r.get("reused") for r in runs)
     lines += [f"prompt reading: {n // 1024}K tokens, median {MB.fmt_stats(s, 0)} tokens/s"
+              + (" (prompt reuse seen: not cold)" if reused_any else "")
               for n, s in sorted(res["prompt"].items())]
     lines.append(f"wall time: quiet check {t_quiet:.0f} s, {MB.phase_line(runs)}; all {time.time() - t_all:.0f} s")
     return lines
@@ -8965,9 +8967,11 @@ def bench_compare(cfg, cfg_path, spec, rounds, here, start, chats, prompts, warm
                                         config_family(cfg))
         if cfg.get("backend") == "intel" and drafting == "drafting auto":   # (auto: plain decoding there)
             drafting = "no drafting"
+        cnote = "; ".join(x for x in (f"A/B {rounds} rounds",
+                                      "prompt reuse seen" if any(r.get("reused") for r in runs[side]) else "") if x)
         records.append(MB.record_line(dict(base, config=bench_config_text(cfg, ctx, drafting),
                                            commit=MB.commit_of(root), version=ver, decode=res[side]["decode"],
-                                           prompt=res[side]["prompt"], note=f"A/B {rounds} rounds")))
+                                           prompt=res[side]["prompt"], note=cnote)))
         lines += [f"{side} build {names[side]}: {root}"] + [
             "  " + x for x in bench_text(ver, cfg_path, cfg, ctx, gpu_text, res[side], drafting, runs[side],
                                          t_quiet, t_all)[2:]]
