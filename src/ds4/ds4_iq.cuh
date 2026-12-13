@@ -61,6 +61,8 @@ struct Args {
     size_t tr[3] = {0, 0, 0};   // the roles' offsets in a blob
     int n_embd = 0, n_ff = 0;
     float limit = 0.0f;
+    int pexp = 0;            // 1: the token kernels' SwiGLU takes exp_portable (ds4_par_exp.h, DS4_LANE_PARITY), the
+                             // CPU lane's exp bit for bit, in place of CUDA's expf (its ex2.approx)
     const int8_t* xq = nullptr;
     const float* xd = nullptr;
     const int8_t* hq = nullptr;
@@ -71,9 +73,10 @@ struct Args {
     int act = kActSwiglu;    // the activation (kActOai: MiniMax's)
     int tu = 0;              // the up's type when it is not the gate's (0: tg; any act): gate and up then in two passes,
                              // the gate's sums in h first - each value the same as one pass gives
-    int pexp = 0;            // 1: the token kernels' SwiGLU takes exp_portable (ds4_par_exp.h, DS4_LANE_PARITY), the
-                             // CPU lane's exp bit for bit, in place of CUDA's expf (its ex2.approx)
 };
+// Keep Args free of uninitialized interior/trailing padding: MAYA_DS4_GRAPHS audits kernel arguments byte-for-byte,
+// and member-wise copy/assignment (e.g. `ia = iq::Args{}`) does not overwrite padding bytes.
+static_assert(sizeof(Args) == 144, "Args must have no implicit padding bytes");
 /// grid (n_ff / 8, groups): h of every entry (ne_max: a group's most entries).  false: a type not covered.
 bool gate_up(const Args& a, int groups, int ne_max, cudaStream_t s);
 /// grid (n_embd / 8, groups): part of every entry.
@@ -163,7 +166,9 @@ struct MvJob {
     size_t ycs = 0;
     const float* bias = nullptr;
     float alpha = 1.0f;
+    int pad_ = 0;   // zero-initialized trailing padding (same MAYA_DS4_GRAPHS byte-for-byte audit contract as Args)
 };
+static_assert(sizeof(MvJob) == 80, "MvJob must have no implicit trailing padding bytes");
 bool mv(const MvJob* jobs, int n, cudaStream_t s);
 /// H jobs alike but for their offsets, in one launch (a 3D matrix's heads): job h = b with w + h w_stride (bytes),
 /// xq + h xq_stride, xd + h xd_stride, y + h y_stride; each row's sums as mv's.  false: a type or size mv refuses.
