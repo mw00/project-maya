@@ -3443,7 +3443,7 @@ class Service:
         # since the server started (the Monitor's totals, issue #35)
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
                        "prompt_ms": 0.0, "decode_ms": 0.0,
-                       "peak_decode": None}   # the fastest answer's decode: {tok_s, tokens, time} (PEAK_MIN_TOKENS+)
+                       "peak_decode": None, "peak_prefill": None}   # the fastest answer's decode and prompt read: {tok_s, tokens, time} (PEAK_MIN_TOKENS+)
         # the loop guard (serve/loop_guard.py; MAYA_LOOP_GUARD=0 / "loop_guard": false: off) and what it did since
         # the server started: loops seen, and how each was broken (the Monitor's totals, /metrics, Prometheus)
         self.loop_guard = True
@@ -4406,6 +4406,29 @@ class Service:
         if tok_s > 0 and tokens >= PEAK_MIN_TOKENS and (peak is None or tok_s > peak["tok_s"]):
             self.totals["peak_decode"] = {"tok_s": tok_s, "tokens": tokens, "time": when}
 
+    def _note_peak_prefill(self, tok_s, tokens, when):
+        """The Monitor's peak prefill (status_lock held): the highest prompt-read rate it has shown - a reading's live
+        rate or a finished prompt's - rounded as shown (0.1 tok/s), once PEAK_MIN_TOKENS tokens were read (the rate's
+        own scope: the tokens read, the reused prefix not among them)."""
+        tok_s = round(tok_s or 0.0, 1)
+        peak = self.totals.get("peak_prefill")
+        if tok_s > 0 and tokens >= PEAK_MIN_TOKENS and (peak is None or tok_s > peak["tok_s"]):
+            self.totals["peak_prefill"] = {"tok_s": tok_s, "tokens": tokens, "time": when}
+
+    def _note_peak_prefill_live(self):
+        """The reading's live prefill rate is the Monitor's peak prefill too, as a decode's live rate is its peak:
+        noted before metrics()'s totals are copied, so the same /metrics answer shows it.  Gated on the tokens read
+        so far - the reused prefix not counted, the rate's own scope."""
+        with self.status_lock:
+            if not (self.status.get("busy") and self.latest_request not in self.current_requests):
+                return
+            rate = getattr(self.engine, "prefill_tok_s_mean", None)
+            if not rate:
+                return
+            prog = getattr(self.engine, "progress", None)
+            read = max(0, (prog[0] or 0) - (prog[2] or 0)) if prog else (self.status.get("prompt_tokens") or 0)
+            self._note_peak_prefill(rate, read, time.time())
+
     def _tok_s_mean(self):
         """The whole-request mean since the first token (the old formula), kept so the two can be compared."""
         with self.status_lock:
@@ -4425,6 +4448,7 @@ class Service:
         """GET /metrics: what the Monitor tab shows - the engine's facts, what it is doing, the last requests, and
         the hardware (with a minute of history per series)."""
         rate = self._tok_s()                            # (first: a live rate above the peak is the peak in `totals`)
+        self._note_peak_prefill_live()                  # (the reading's live prefill rate: the same, before `totals` is copied)
         with self.status_lock:
             s = dict(self.status)
             answering = self.latest_request in self.current_requests
@@ -4558,6 +4582,9 @@ class Service:
             ("maya:decode_peak_tokens_seconds", "gauge",
              f"The fastest answer's generation throughput in tokens/s ({PEAK_MIN_TOKENS} tokens or more)",
              (t.get("peak_decode") or {}).get("tok_s") or 0),
+            ("maya:prefill_peak_tokens_seconds", "gauge",
+             f"The fastest prompt read in tokens/s ({PEAK_MIN_TOKENS} tokens or more)",
+             (t.get("peak_prefill") or {}).get("tok_s") or 0),
             ("maya:engine_alive", "gauge", "1 while the engine process runs",
              int(self.engine.alive()) if hasattr(self.engine, "alive") else 1),
             ("maya:loop_guard_detected_total", "counter", "Loops the loop guard saw in answers", guard["detected"]),
@@ -6277,6 +6304,7 @@ class Service:
                     self.history.append(row)
                     t = self.totals
                     self._note_peak(row["decode_tok_s"], n, started)
+                    self._note_peak_prefill(row["prefill_tok_s"], len(ids) - (last.get("reused") or 0), started)
                     t["requests"] += 1
                     t["prompt_tokens"] += len(ids)
                     t["reused"] += last.get("reused") or 0
