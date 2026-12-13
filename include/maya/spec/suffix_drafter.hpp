@@ -5,7 +5,8 @@
 // accepts many tokens at once. It needs no model and costs microseconds.
 //
 // Index: every trigram of the history (prompt + accepted output) maps to its WAYS most recent end positions in a
-// fixed-size open-addressing table, so memory is bounded (~20 bytes per history token) and appends are O(1).
+// bounded open-addressing table (starts compact and doubles on demand up to `capacity_tokens`), so memory stays small
+// on short prompts and bounded on long contexts while appends stay amortized O(1).
 // A proposal checks those candidates, extends each match backwards up to `max_match`, and takes the longest
 // (most recent on ties). Matches shorter than `min_match` propose nothing.
 #pragma once
@@ -33,6 +34,7 @@ public:
     /// Length of the match behind the last proposal (0 if none).
     int last_match() const { return last_match_; }
     size_t size() const { return hist_.size(); }
+    size_t table_slots() const { return table_.size(); }
 
 private:
     struct Slot {
@@ -42,11 +44,14 @@ private:
     };
     Slot* find_slot(uint64_t key, bool insert);
     uint64_t key_at(size_t end) const;
+    void grow_table();
 
     int min_match_, max_match_;
     std::vector<int32_t> hist_;
     std::vector<Slot> table_;
     size_t mask_ = 0;
+    size_t max_cap_ = 0;
+    size_t used_ = 0;
     int last_match_ = 0;
 };
 
