@@ -788,7 +788,9 @@ void q4g_gemm_tc(q4g_stream_t s, const q4a_mm & a, const q4g_tc_bufs & b, bool r
         ga.is_f8   = (a.w.type == q4::T_F8_E4M3) ? 1 : 0;
         ga.swz     = swz;
         if (!fp22) {
-            q4g_tc_launch_hgemm(s, ga, scale_n_cu);
+            const int h_cu =
+                scale_n_cu > 0 ? scale_n_cu : ((kernels2 && caps != nullptr && caps->n_cu > 0) ? caps->n_cu : 0);
+            q4g_tc_launch_hgemm(s, ga, h_cu);
         } else if (w_split) {
             q4g_tc_launch_hgemm_fp22(s, ga, scale_n_cu);
         } else {

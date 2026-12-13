@@ -530,8 +530,13 @@ std::string parse_args(int argc, char ** argv, args & a) {
             if (!value(v) || (v != "auto" && !to_int(v, 1, INT32_MAX, n))) {
                 return "--prefill needs auto or a number of tokens from 1 up";
             }
-            a.prefill_chunk       = v == "auto" ? 512 : n;
-            a.prefill_chunk_given = true;
+            if (v == "auto") {
+                a.prefill_chunk       = 512;
+                a.prefill_chunk_given = false;
+            } else {
+                a.prefill_chunk       = n;
+                a.prefill_chunk_given = true;
+            }
         } else if (f == "--parallel") {
             if (!value(v) || !to_int(v, 1, 1024, n)) {
                 return "--parallel needs a number from 1 up";
@@ -1417,7 +1422,8 @@ int run(int argc, char ** argv) {
     const int64_t file_mib  = env_i64("MAYA_Q4_SLOT_FILE_MIB", 1, INT64_C(1) << 40, 16384);
     const char *  file_env  = std::getenv("MAYA_Q4_SLOT_FILE");
     const std::string keep_file = file_env && *file_env ? std::string(file_env) : a.model + ".q4slots";
-    const int     every     = (int) env_i64("MAYA_Q4_SNAPSHOT_EVERY", 0, INT32_MAX, 4096);
+    bool          every_given = false;
+    const int     every_env = (int) env_i64("MAYA_Q4_SNAPSHOT_EVERY", 0, INT32_MAX, 4096, &every_given, "the default");
     const int64_t watchdog  = env_i64("MAYA_Q4_WATCHDOG_S", 0, 7 * 86400, 1800);
     bool          mib_given = false;
     const int64_t mib_env   = env_i64("MAYA_Q4_SNAPSHOT_MIB", 0, INT64_C(1) << 40, 0, &mib_given, "the default");
@@ -1689,7 +1695,7 @@ int run(int argc, char ** argv) {
         io.ids         = a.ids;
         io.n_predict   = a.n_predict;
         io.end_ids     = a.no_stop ? std::vector<int32_t>{} : ends;
-        io.chunk       = a.prefill_chunk;
+        io.chunk       = (a.prefill_chunk_given || bi.name == "cpu") ? a.prefill_chunk : 4096;
         io.dump_logits = a.dump_logits;
         io.cvec        = cvec_loaded;
         io.ablate      = ablate_loaded && a.ablate_default;
@@ -1742,6 +1748,7 @@ int run(int argc, char ** argv) {
     // a whole sequence state, so they hold at most about one more live sequence together)
     const uint64_t one_seq = bm.state_per_seq + (uint64_t) ctx * bm.kv_per_input;
     const int64_t  mib     = mib_given ? mib_env : std::max<int64_t>(1, (int64_t) ((one_seq + (1u << 20) - 1) >> 20));
+    const int      every   = every_given ? every_env : (bi.name != "cpu" ? 65536 : 4096);
     say(strf("maya-qwen4moe: env MAYA_Q4_SNAPSHOTS=%d MAYA_Q4_SNAPSHOT_MIB=%lld%s MAYA_Q4_SNAPSHOT_EVERY=%d (restore "
              "points: at most %d, holding at most %lld MiB together, the least recently used given up first; one every "
              "%d tokens of a long prompt besides the one at its end)", snaps, (long long) mib,
@@ -1788,7 +1795,7 @@ int run(int argc, char ** argv) {
     so.draft.window   = dc.window;
     so.draft.min_p    = dc.min_p;
     so.n_ctx          = ctx;
-    so.prefill_chunk  = a.prefill_chunk;
+    so.prefill_chunk  = (a.prefill_chunk_given || bi.name == "cpu") ? a.prefill_chunk : 4096;
     so.end_ids        = ends;
     so.snapshots_max  = snaps;
     so.snapshot_bytes = (uint64_t) mib << 20;
