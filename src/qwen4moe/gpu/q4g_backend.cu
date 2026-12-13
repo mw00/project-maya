@@ -2999,6 +2999,10 @@ std::unique_ptr<q4_dev_ops> make_gpu_dev_ops(const gpu_backend_options & opt) {
     return std::unique_ptr<q4_dev_ops>(new q4g_ops(opt.devices, opt.repeatable));
 }
 
+std::vector<q4_dev_info> probe_gpu_devices() {
+    return q4g_probe_devices();
+}
+
 std::unique_ptr<backend> make_gpu_backend(const model & m, const gpu_backend_options & opt) {
     return make_dev_backend(m, opt, make_gpu_dev_ops(opt));
 }

@@ -354,6 +354,7 @@ std::unique_ptr<backend> make_gpu_backend(const model & m, const gpu_backend_opt
 // Its two halves (proposed; G12 defines them): the q4_dev_ops of the linked GPU library, and the device-neutral
 // backend over any q4_dev_ops (q4_dev_backend.cpp), which tests run over the CPU emulation's.
 std::unique_ptr<q4_dev_ops> make_gpu_dev_ops(const gpu_backend_options & opt);
+std::vector<q4_dev_info>    probe_gpu_devices();
 std::unique_ptr<backend>    make_dev_backend(const model & m, const gpu_backend_options & opt,
                                              std::unique_ptr<q4_dev_ops> ops);
 

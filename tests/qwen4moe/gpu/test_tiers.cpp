@@ -517,12 +517,56 @@ void run_model(const std::string & name, const std::vector<std::pair<const char 
     std::remove(prof.c_str());
 }
 
+void test_auto_select_devices() {
+    const uint64_t gib = 1ull << 30;
+    auto mk = [&](int idx, uint64_t total_gib, int cc = 70, bool integrated = false) {
+        q4_dev_info d;
+        d.index      = idx;
+        d.backend    = "cuda";
+        d.mem_total  = total_gib * gib;
+        d.mem_free   = total_gib * gib;
+        d.cc         = cc;
+        d.integrated = integrated;
+        return d;
+    };
+    const uint64_t res = 512ull << 20;
+    // 1) Fits GPU 0 -> single GPU unchanged
+    {
+        const std::vector<q4_dev_info> devs = {mk(0, 32), mk(1, 32)};
+        const std::vector<int>         got  = q4_auto_select_devices(devs, 20 * gib, res);
+        CHECK(got.size() == 1 && got[0] == 0, "auto_select: 20 GiB on 2x32 GiB should pick {0}");
+    }
+    // 2) Overflows GPU 0 (Q8 46 GiB need) -> picks {0, 1}
+    {
+        const std::vector<q4_dev_info> devs = {mk(0, 32), mk(1, 32)};
+        const std::vector<int>         got  = q4_auto_select_devices(devs, 46 * gib, res);
+        CHECK(got.size() == 2 && got[0] == 0 && got[1] == 1, "auto_select: 46 GiB on 2x32 GiB should pick {0,1}");
+    }
+    // 3) Mixed rig (3x 32 GiB + 1x 2 GiB display card at index 3): never picks the 2 GiB display card
+    {
+        const std::vector<q4_dev_info> devs = {mk(0, 32), mk(1, 32), mk(2, 32), mk(3, 2, 61)};
+        const std::vector<int>         g2   = q4_auto_select_devices(devs, 46 * gib, res);
+        CHECK(g2.size() == 2 && g2[0] == 0 && g2[1] == 1, "auto_select: 46 GiB on 3x32+2 should pick {0,1}");
+        const std::vector<int> g3 = q4_auto_select_devices(devs, 120 * gib, res);
+        CHECK(g3.size() == 3 && g3[0] == 0 && g3[1] == 1 && g3[2] == 2,
+              "auto_select: 120 GiB on 3x32+2 should pick {0,1,2} and skip 2 GiB display card");
+    }
+    // 4) Discrete + integrated GPU: skips integrated card
+    {
+        const std::vector<q4_dev_info> devs = {mk(0, 24), mk(1, 64, 0, true)};
+        const std::vector<int>         got  = q4_auto_select_devices(devs, 40 * gib, res);
+        CHECK(got.size() == 1 && got[0] == 0, "auto_select: discrete+integrated should skip integrated card");
+    }
+    std::printf("auto_select: ok\n");
+}
+
 }  // namespace
 
 int main(int argc, char ** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     env_clear();
     test_budget();
+    test_auto_select_devices();
     test_kv_place();
     test_ring_short();
     if (argc > 1) {  // the models named; Q4T_QUICK=1: Q8_0 KV and its combined setting only (the sanitizer runs)

@@ -3506,10 +3506,14 @@ class dev_backend final : public q4::backend {
         }
         // Volta (sm_70) in-place hi5|lo3 split-plane plain8 output head + 2-stage exact greedy argmax
         // and multi-GPU row-sharded output head across 2-3 sm_70 GPUs.
+        // Only active when the fast FITQ path is enabled for the head; repacking in place when
+        // MAYA_Q4_GPU_FITQ_FAST=0 or q4fast_head is off would feed split-plane bytes to the canonical kernel (NaN).
         split_head_   = false;
         sharded_head_ = false;
         {
-            bool all_sm70 = !opt_.repeatable;
+            const char * ef       = std::getenv("MAYA_Q4_GPU_FITQ_FAST");
+            const bool   fitq_env = (ef == nullptr || std::atoi(ef) != 0);
+            bool         all_sm70 = !opt_.repeatable && fitq_env && (fast_mask_ & q4fast_head) != 0;
             for (int d = 0; d < n_dev_ && all_sm70; ++d) {
                 if (parts_[(size_t) d].di.cc != 70) {
                     all_sm70 = false;

@@ -1178,7 +1178,35 @@ void test_multi_gpu(const std::string & name) {
         CHECK(compare(rh, r1_prompt, V).same, "multi 2-GPU hybrid VRAM+RAM differs from 1-GPU");
     }
 
-    std::printf("%s: multi-GPU (%d emu devices) auto/manual/boundary/pipeline/state_io/restore/window/MTP/hybrid ok\n",
+    // 2-GPU fast mode (repeatable=false) + q8/f16 KV + pipelined prompt vs 1-GPU fast mode (same chunk!)
+    if (hp.n_embd % 32 == 0 && !hp.n_ff_exp.empty() && hp.n_ff_exp[0] % 32 == 0) {
+        q4::gpu_backend_options of1 = o1;
+        of1.kv_type                 = hp.head_dim >= 32 ? "q8" : "f16";
+        of1.repeatable              = false;
+        of1.mtp                     = false;
+        auto          gf1           = q4::make_gpu_backend(*m, of1);
+        const int32_t sf1           = gf1->seq_new();
+        const std::vector<float> rf1 = append(*gf1, sf1, prompt, q4::logits_mode::last, 3);
+        const int32_t            t1  = greedy(rf1, V);
+        const std::vector<float> df1 = append(*gf1, sf1, {t1}, q4::logits_mode::last);
+
+        q4::gpu_backend_options of2 = of1;
+        of2.devices                 = {0, 1};
+        auto          gf2           = q4::make_gpu_backend(*m, of2);
+        const int32_t sf2           = gf2->seq_new();
+        const std::vector<float> rf2 = append(*gf2, sf2, prompt, q4::logits_mode::last, 3);
+        const row_cmp            cp  = compare(rf2, rf1, V);
+        CHECK(cp.same, "multi 2-GPU fast q8 KV pipelined prompt differs from 1-GPU (rel=%.2e maxr=%.2e)", cp.rel,
+              cp.maxr);
+        const int32_t t2 = greedy(rf2, V);
+        CHECK(t2 == t1, "multi 2-GPU fast q8 KV greedy token (%d) != 1-GPU (%d)", t2, t1);
+        const std::vector<float> df2 = append(*gf2, sf2, {t2}, q4::logits_mode::last);
+        const row_cmp            cd  = compare(df2, df1, V);
+        CHECK(cd.same, "multi 2-GPU fast q8 KV decode differs from 1-GPU (rel=%.2e maxr=%.2e)", cd.rel, cd.maxr);
+        std::printf("  multi: 2-GPU fast + %s KV ok\n", of1.kv_type.c_str());
+    }
+
+    std::printf("%s: multi-GPU (%d emu devices) auto/manual/boundary/pipeline/state_io/restore/window/MTP/hybrid/fast-q8 ok\n",
                 name.c_str(), n_emu);
 }
 #endif
