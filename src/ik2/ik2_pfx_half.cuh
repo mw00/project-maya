@@ -47,6 +47,16 @@ __global__ void pack(const float* __restrict__ subtotal, void* __restrict__ buff
         packed[offset + i] = __float2half_rn(__fmul_rn(input[i], inv));
 }
 
+__global__ void unpack(const void* __restrict__ buffer, float* __restrict__ output, int rows, int width) {
+    const auto* scales = static_cast<const float*>(buffer);
+    const auto* packed = reinterpret_cast<const __half*>(scales + rows);
+    const int row = blockIdx.x;
+    const float scale = scales[row];
+    const size_t begin = (size_t) row * width;
+    for (int i = threadIdx.x; i < width; i += blockDim.x)
+        output[begin + i] = __fmul_rn(__half2float(packed[begin + i]), scale);
+}
+
 // Single-pass decode and add. There is no expanded FP32 receive buffer.
 __global__ void add(const void* __restrict__ buffer, float* __restrict__ output, int rows, int width) {
     const auto* scales = static_cast<const float*>(buffer);

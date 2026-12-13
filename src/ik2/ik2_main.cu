@@ -2139,6 +2139,7 @@ void use_dev(int d) {
 
 #ifndef MAYA_GPU_PORTABLE
 void* g_layer_state_host = nullptr;
+ik2::layer_handoff::Packing g_layer_state_pack;
 cudaEvent_t g_layer_state_ready[ik2::layer_handoff::kSpans][ik2::pfx_copy::kPipelinePieces]{};
 
 void layer_handoff(int rows, int width, int banks) {
@@ -2149,7 +2150,7 @@ void layer_handoff(int rows, int width, int banks) {
         return ik2::layer_handoff::State{W.h, W.blocks, W.pos, W.blk_ld * width};
     };
     CU(ik2::layer_handoff::copy(state(dev_work(0)), state(dev_work(1)), rows, width, g_layer_state_host,
-                               g_layer_state_ready, g_dev[0].s, g_dev[1].s));
+                               g_layer_state_ready, g_dev[0].s, g_dev[1].s, g_layer_state_pack));
     CU(cudaSetDevice(0));   // use_dev() owns the change of the engine's current device
 }
 #endif
@@ -17911,12 +17912,43 @@ int main(int argc, char** argv) {
 #ifndef MAYA_GPU_PORTABLE
     if (g_layer_local) {
         use_dev(0);
-        const size_t bytes = ik2::layer_handoff::bytes(dev_work(0).blk_ld, C);
+        namespace handoff = ik2::layer_handoff;
+        const size_t rows = dev_work(0).blk_ld;
+        if (const char* setting = getenv("IK2_LAYER_BANK_FP16")) {
+            char* end = nullptr;
+            const long mask = std::strtol(setting, &end, 10);
+            if (setting == end || *end || mask < 0 || mask >= (1 << handoff::kBanks))
+                die("IK2_LAYER_BANK_FP16: expected a residual-bank mask from 0 through 15");
+            if (rows >= handoff::kPackedMinRows) g_layer_state_pack.banks = (unsigned) mask;
+        }
+        if (g_layer_state_pack.banks) {
+            const size_t scratch = ik2::pfx_half::bytes(rows, C);
+            for (int d = 0; d < 2; ++d) {
+                DevScope on(d);
+                const cudaError_t e = cudaMalloc(&g_layer_state_pack.buffers[d], scratch);
+                if (e == cudaErrorMemoryAllocation) {
+                    (void) cudaGetLastError();
+                    g_layer_state_pack.banks = 0;
+                    break;
+                }
+                CU(e);
+            }
+            if (!g_layer_state_pack.banks) {
+                for (int d = 0; d < 2; ++d) {
+                    DevScope on(d);
+                    CU(cudaFree(g_layer_state_pack.buffers[d]));
+                    g_layer_state_pack.buffers[d] = nullptr;
+                }
+                std::fprintf(stderr, "layer-local: no room for FP16 boundary scratch, using FP32\n");
+            }
+        }
+        const size_t bytes = std::max(handoff::bytes(rows, C, g_layer_state_pack.banks),
+            handoff::bytes(std::min(rows, (size_t) handoff::kPackedMinRows - 1), C));
         CU(cudaHostAlloc(&g_layer_state_host, bytes, cudaHostAllocPortable));
         for (auto& span : g_layer_state_ready)
             for (auto& event : span) CU(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
-        std::printf("layer-local: one FP32 boundary through %.1f MiB of pinned staging%s\n",
-                    bytes / 1048576.0, g_graph ? ", one decode graph per GPU" : "");
+        std::printf("layer-local: one boundary through %.1f MiB of pinned staging (FP16 bank mask %u)%s\n",
+                    bytes / 1048576.0, g_layer_state_pack.banks, g_graph ? ", one decode graph per GPU" : "");
     }
 #endif
     // the caches' counters, summed over the GPUs
