@@ -6430,6 +6430,13 @@ __device__ __forceinline__ uint4 iq_prefill_half_fragment(const uint8_t* row, in
     }
 }
 
+// A thread expands one eight-value grid group into a coalesced 16-byte store.
+template <int Type>
+__global__ void iq_expand_f16_kernel(const uint8_t* __restrict__ weight, size_t groups, uint4* __restrict__ out) {
+    const size_t group = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (group < groups) out[group] = iq_prefill_half_fragment<Type>(weight, (int) (group / 4), group % 4);
+}
+
 // Expand the same FP16 pairs as decode_f16, reuse them across the warp's token tiles, and reduce
 // eight FP32 partials in the CTA. The expanded weights stay in registers.
 template <int Type, int TokenTiles>
@@ -11281,6 +11288,20 @@ void decode_f16(int type, const uint8_t* blocks, size_t n, uint16_t* out, cudaSt
         check("decode_f16_k");
         return;
     }
+#ifndef MAYA_GPU_PORTABLE
+    static const char* expand = std::getenv("IK2_IQ_EXPAND_VEC");
+    static const bool vector_expand = expand && std::atoi(expand);
+    if (vector_expand && (type == kIQ2_XXS || type == kIQ1_S) && n % 256 == 0 &&
+        ((uintptr_t) blocks & 1) == 0 && ((uintptr_t) out & 15) == 0) {
+        const size_t groups = n / 8;
+        if (type == kIQ2_XXS)
+            MAYA_LAUNCH(grid(groups), kBlk, s, iq_expand_f16_kernel<kIQ2_XXS>)(blocks, groups, (uint4*) out);
+        else
+            MAYA_LAUNCH(grid(groups), kBlk, s, iq_expand_f16_kernel<kIQ1_S>)(blocks, groups, (uint4*) out);
+        check("iq_expand_f16");
+        return;
+    }
+#endif
     if (sub32_type(type) && n % 32 == 0) {
         IK2_LAUNCH_QF(grid(n / 32), kBlk, s, qf_type(type), decode_f16_sub32_kernel)(type, blocks, n / 32, out);
         check("decode_f16_sub32");
