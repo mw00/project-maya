@@ -160,7 +160,7 @@ struct Fixture {
     }
 };
 
-static void run(int source, int target, size_t large_bytes) {
+static void run(int source, int target, size_t large_bytes, bool bench) {
     Fixture fixture(source, target, large_bytes);
     require(pfx::pieces(pfx::kPipelineMinBytes - 1, true) == 1, "small payload did not use fallback");
     require(pfx::pieces(pfx::kPipelineMinBytes, true) == pfx::kPipelinePieces, "threshold did not enable pipeline");
@@ -169,14 +169,21 @@ static void run(int source, int target, size_t large_bytes) {
     fixture.verify(kReuseBytes, pfx::pieces(kReuseBytes, true));
     for (const int pieces : kSweep) fixture.verify(large_bytes, pieces);
     fixture.verify_reuse();
-    for (const size_t bytes : {kMiB, 2 * kMiB, 4 * kMiB, 8 * kMiB, 16 * kMiB, large_bytes}) fixture.sweep(bytes);
+    if (bench)
+        for (const size_t bytes : {kMiB, 2 * kMiB, 4 * kMiB, 8 * kMiB, 16 * kMiB, large_bytes}) fixture.sweep(bytes);
     std::printf("GPU %d->%d bitwise copies, guards, fallback, partial pieces and repeated reuse passed\n", source, target);
 }
 
-int main() {
+int main(int argc, char** argv) {
+    const bool bench = argc == 2 && std::strcmp(argv[1], "--bench") == 0;
+    require(argc == 1 || bench, "usage: ik2_pfx_copy_test [--bench]");
     int devices = 0;
-    CU(cudaGetDeviceCount(&devices));
-    require(devices >= 2, "copy test requires two visible GPUs");
-    run(0, 1, 36 * kMiB);
-    run(1, 0, 72 * kMiB);
+    const cudaError_t status = cudaGetDeviceCount(&devices);
+    if (status != cudaSuccess || devices < 2) {
+        std::printf("skip: copy test requires two visible CUDA GPUs (%d found, %s)\n", devices,
+                    cudaGetErrorString(status));
+        return 77;
+    }
+    run(0, 1, 36 * kMiB, bench);
+    run(1, 0, 72 * kMiB, bench);
 }

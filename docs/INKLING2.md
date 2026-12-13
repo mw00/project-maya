@@ -579,7 +579,8 @@ adds every expert's rows in index order, as one card does - the same bits as GPU
 cards (cards of one kind; a card of another kind leaves its share to GPU 0). On two CUDA GPUs, `IK2_PFX_PEER_SUM=1`
 can return one weighted FP32 subtotal per token on layers where the second GPU runs at least two picks per token on
 average. This reduces PCIe traffic and changes the FP32 addition order. It reserves about 72 MiB extra on the second
-GPU for a 4096-token pass. `IK2_PFX=0` uses GPU 0 alone. `IK2_PFX_LOG=1` reports what each GPU ran per pass.
+GPU for a 4096-token pass. `IK2_PFX_PIPELINE=1` overlaps both legs of host-staged activation copies and subtotal
+returns of at least 2 MiB, in four pieces. `IK2_PFX=0` uses GPU 0 alone. `IK2_PFX_LOG=1` reports what each GPU ran per pass.
 Each other card keeps ~0.3 GB for its prefill scratch (a few dozen fewer experts there). Inkling 2
 Mini's prompts are not layer-major passes and stay on GPU 0. Where the first card alone holds every expert it still runs
 alone. `IK2_PF_GPU1=1` and `IK2_DRAFT_GPU=1` use GPU 1 only; `IK2_EP=1` / `IK2_TP=1` stay two-card modes. Not on AMD or
