@@ -6439,10 +6439,11 @@ __global__ void iq_expand_f16_kernel(const uint8_t* __restrict__ weight, size_t 
 
 // Expand the same FP16 pairs as decode_f16, reuse them across the warp's token tiles, and reduce
 // eight FP32 partials in the CTA. The expanded weights stay in registers.
-template <int Type, int TokenTiles>
+template <int Type, int TokenTiles, bool Scatter>
 __global__ void __launch_bounds__(256)
 iq_prefill_gemm_kernel(const uint8_t* __restrict__ weights, const uint16_t* __restrict__ x, int N, int K, int T,
-                       float* __restrict__ output) {
+                       float* __restrict__ output, const int* __restrict__ tokens,
+                       const float* __restrict__ route_weights) {
     constexpr int splits = 8;
     const int lane = threadIdx.x % 32, split = threadIdx.x / 32, group = lane / 4, pair = lane % 4;
     const int row = 16 * blockIdx.x + group, token_base = 8 * TokenTiles * blockIdx.y;
@@ -6479,14 +6480,21 @@ iq_prefill_gemm_kernel(const uint8_t* __restrict__ weights, const uint16_t* __re
         sum.w += part.w;
     }
     const int token = token_base + 8 * split + 2 * pair;
-    if (token < T) {
-        output[(size_t) token * N + row] = sum.x;
-        output[(size_t) token * N + row + 8] = sum.z;
-    }
-    if (token + 1 < T) {
-        output[(size_t) (token + 1) * N + row] = sum.y;
-        output[(size_t) (token + 1) * N + row + 8] = sum.w;
-    }
+    auto store = [&](int t, float low, float high) {
+        if (t >= T) return;
+        if constexpr (Scatter) {
+            float* dst = output + (size_t) tokens[t] * N + row;
+            const float scale = route_weights[t];
+            dst[0] = __fmaf_rn(scale, low, dst[0]);
+            dst[8] = __fmaf_rn(scale, high, dst[8]);
+        } else {
+            float* dst = output + (size_t) t * N + row;
+            dst[0] = low;
+            dst[8] = high;
+        }
+    };
+    store(token, sum.x, sum.z);
+    store(token + 1, sum.y, sum.w);
 }
 #endif
 
@@ -11329,33 +11337,53 @@ void decode_host(int type, const uint8_t* blocks, size_t n, float* out) {
 }
 
 
-template <int Type>
-static bool launch_iq_prefill_gemm(const uint8_t* weights, const uint16_t* x, int N, int K, int T, float* out,
-                                   cudaStream_t s) {
 #ifndef MAYA_GPU_PORTABLE
+template <int Type, bool Scatter = false>
+static bool launch_iq_prefill_gemm(const uint8_t* weights, const uint16_t* x, int N, int K, int T, float* out,
+                                   cudaStream_t s, const int* tokens = nullptr, const float* route_weights = nullptr) {
     if (T < 1 || T > 64 || N <= 0 || N % 16 || K <= 0 || K % 256 ||
         ((uintptr_t) weights & 1) || ((uintptr_t) x & 15) || arch_class() < 80)
         return false;
     if (T <= 16)
-        MAYA_LAUNCH(dim3(N / 16, (T + 7) / 8), 256, s, iq_prefill_gemm_kernel<Type, 1>)(weights, x, N, K, T, out);
+        MAYA_LAUNCH(dim3(N / 16, (T + 7) / 8), 256, s, iq_prefill_gemm_kernel<Type, 1, Scatter>)(
+            weights, x, N, K, T, out, tokens, route_weights);
     else if (T <= 32)
-        MAYA_LAUNCH(N / 16, 256, s, iq_prefill_gemm_kernel<Type, 4>)(weights, x, N, K, T, out);
+        MAYA_LAUNCH(N / 16, 256, s, iq_prefill_gemm_kernel<Type, 4, Scatter>)(
+            weights, x, N, K, T, out, tokens, route_weights);
     else
-        MAYA_LAUNCH(N / 16, 256, s, iq_prefill_gemm_kernel<Type, 8>)(weights, x, N, K, T, out);
+        MAYA_LAUNCH(N / 16, 256, s, iq_prefill_gemm_kernel<Type, 8, Scatter>)(
+            weights, x, N, K, T, out, tokens, route_weights);
     check("iq_prefill_gemm");
     return true;
+}
+#endif
+
+bool iq2_xxs_prefill_gemm(const uint8_t* weights, const uint16_t* x, int N, int K, int T, float* out, cudaStream_t s) {
+#ifndef MAYA_GPU_PORTABLE
+    return launch_iq_prefill_gemm<kIQ2_XXS>(weights, x, N, K, T, out, s);
 #else
     return false;
 #endif
 }
 
-bool iq2_xxs_prefill_gemm(const uint8_t* weights, const uint16_t* x, int N, int K, int T, float* out, cudaStream_t s) {
-    return launch_iq_prefill_gemm<kIQ2_XXS>(weights, x, N, K, T, out, s);
+bool iq1_s_prefill_gemm(const uint8_t* weights, const uint16_t* x, int N, int K, int T, float* out, cudaStream_t s) {
+#ifndef MAYA_GPU_PORTABLE
+    return launch_iq_prefill_gemm<kIQ1_S>(weights, x, N, K, T, out, s);
+#else
+    return false;
+#endif
 }
 
-bool iq1_s_prefill_gemm(const uint8_t* weights, const uint16_t* x, int N, int K, int T, float* out, cudaStream_t s) {
-    return launch_iq_prefill_gemm<kIQ1_S>(weights, x, N, K, T, out, s);
+#ifndef MAYA_GPU_PORTABLE
+bool iq_prefill_gemm_scatter(int type, const uint8_t* weights, const uint16_t* x, int N, int K, int T,
+                             const int* tokens, const float* route_weights, float* out, cudaStream_t s) {
+    if (type == kIQ1_S)
+        return launch_iq_prefill_gemm<kIQ1_S, true>(weights, x, N, K, T, out, s, tokens, route_weights);
+    if (type == kIQ2_XXS)
+        return launch_iq_prefill_gemm<kIQ2_XXS, true>(weights, x, N, K, T, out, s, tokens, route_weights);
+    return false;
 }
+#endif
 
 void q8_tile(const int8_t* q, const uint16_t* d, int N, int K, const uint16_t* x, int T, float* y, int ldy,
              cudaStream_t s) {

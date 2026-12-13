@@ -3304,6 +3304,11 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
 #endif
         float* xtmp = tmp_ovr ? tmp_ovr : X.tmp;
         CU(cudaMemsetAsync(xtmp, 0, (size_t) T * C * 4, g_s));
+#ifndef MAYA_GPU_PORTABLE
+        static const char* setting = getenv("IK2_LAYER_EXPERT_SCATTER");
+        static const bool scatter = setting && std::atoi(setting);
+        const bool scatter_down = g_layer_local && g_pfx_pass && scatter;
+#endif
 
         // Each expert: its tokens gathered, gate/up, SwiGLU, down, then added into tmp with their weights. The experts run
         // in index order whatever is cached (each waiting for its copies), so the sums' order and the result do not
@@ -3316,6 +3321,14 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
             gate_up(e, X.ex16, cnt_e, X.gu32);
             g_pf.lap(g_pf.ex[2]);
             k::swiglu_cap_f32(X.gu32, cnt_e, F, X.sg + st_e, X.su + st_e, c.gate_cap, c.up_cap, X.h16, g_s);
+#ifndef MAYA_GPU_PORTABLE
+            if (scatter_down && pfx_fused_down_wanted(Ly.ty[2], cnt_e) &&
+                k::iq_prefill_gemm_scatter(Ly.ty[2], X.slot_ptrs[e] + Ly.eb[0] + Ly.eb[1],
+                    X.h16, C, F, cnt_e, X.gidx + st_e, X.wtr + st_e, xtmp, g_s)) {
+                g_pf.lap(g_pf.ex[4]);
+                return;
+            }
+#endif
             down(e, X.h16, cnt_e, X.y32);
             g_pf.lap(g_pf.ex[4]);
             MAYA_LAUNCH(cnt_e, 256, g_s, scatter_add_rows_kernel)(X.y32, X.gidx + st_e, X.wtr + st_e, C, xtmp, C);

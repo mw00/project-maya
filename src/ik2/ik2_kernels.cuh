@@ -508,6 +508,11 @@ struct MvAlt {
 /// Returns false without launching when the shape, alignment or GPU is unsupported.
 bool iq2_xxs_prefill_gemm(const uint8_t* weights, const uint16_t* x, int N, int K, int T, float* out, cudaStream_t s);
 bool iq1_s_prefill_gemm(const uint8_t* weights, const uint16_t* x, int N, int K, int T, float* out, cudaStream_t s);
+#ifndef MAYA_GPU_PORTABLE
+/// Accumulate a down projection into distinct token rows, using the same weighted FP32 sum as a separate scatter.
+bool iq_prefill_gemm_scatter(int type, const uint8_t* weights, const uint16_t* x, int N, int K, int T,
+                             const int* tokens, const float* route_weights, float* out, cudaStream_t s);
+#endif
 /// y [T][ldy] = W . x for a planar Q8_0 matrix (q8, d as mv_q8p's) and T <= a few tokens x [T][K] FP16, on the
 /// tensor cores (a value times its block scale rounded to FP16, as the prompt path's decode_q8p_f16).  Volta (sm_70):
 /// the same values on mma.m8n8k4 (K a multiple of 32, q aligned to 8 bytes, x to 16).
