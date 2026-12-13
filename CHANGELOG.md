@@ -4,10 +4,29 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
-## Unreleased
+## v1.2.15 - 2026-12-13
+
+Speed-ups for **Qwen4-35B-A3B** CUDA FITQ decoding and verification, experimental **AMD Radeon RX 6700 XT** (`gfx1031`) and **RX 9060 XT** (`gfx1200`) support across every model *(not validated yet)*, clearer **Monitor** expert-tier labels, **GLM-5.3-Flash** safety fixes and diagnostic switches, and five community pull requests.
+
+### Qwen4-35B-A3B (`maya-qwen4moe`)
+- **Faster CUDA FITQ decode, MTP verification and prefill (#1693 by @needmorevram):** adds warp-tile IMMA FITQ kernels and FlashAttention-2 prefill on Ampere and newer NVIDIA GPUs (`sm_80+`), bit-plane 4-bit head path on Turing and newer (`cc >= 75`), fused router/MoE/MTP verification kernels, VRAM restore points, compact step uploads and fast greedy argmax with identical answers. Measured on Tesla V100 (FITQ 4.0 bpw, 128K Q8 KV) vs v1.2.14: **+17.5%** faster answers with built-in MTP drafting, **+20.9%** faster answers with the external Q8_0 MTP drafter, and **+3.5%** faster 2K prompt reading (all with 100% identical tokens; `--repeatable` logits byte-identical).
 
 ### AMD HIP
-- **Experimental Radeon RX 6700 XT (`gfx1031`) and RX 9060 XT (`gfx1200`) support across all models (not validated yet):** enables GPU detection, setup, fit planning and HIP builds for both cards across every Maya model and engine (`maya`, `maya-ds4`, `maya-hy4`, `maya-mm3`, `maya-ik2`, `maya-ling`, `maya-qwen4moe`), with portable non-WMMA kernel fallbacks on RDNA 2 (`gfx1030`/`gfx1031`) and an 8 GB VRAM floor for Inkling 2 Mini on `gfx1200`/`gfx1031` (other AMD cards and Inkling 2 Small keep the 12 GB floor). Compile-checked on ROCm 7.14; not yet run on real RX 6700 XT or RX 9060 XT hardware.
+- **Experimental Radeon RX 6700 XT (`gfx1031`) and RX 9060 XT (`gfx1200`) support across all models (not validated yet):** enables GPU detection, setup, fit planning and HIP builds for both cards across every Maya model and engine (`maya`, `maya-ds4`, `maya-hy4`, `maya-mm3`, `maya-ik2`, `maya-ling`, `maya-qwen4moe`, `maya-vision`), adds portable non-WMMA kernel fallbacks on RDNA 2 (`gfx1030`/`gfx1031`) in GLM-5.3-Flash, Hy4-Flash and Inkling 2, and lowers the Inkling 2 Mini AMD VRAM floor to 8 GB on `gfx1200`/`gfx1031` (other AMD cards and Inkling 2 Small keep the 12 GB floor). Compile-checked on ROCm 7.14; not yet validated on real RX 6700 XT or RX 9060 XT hardware.
+
+### GLM-5.3-Flash (`maya`)
+- **Fixed pipelined window residual seam on plain `hc=1` packs (#1691 by @jon-nielsen):** routes `win_pipe_part` through `glmres::res_embed` and `glmres::res_head` so plain (`hc=1`, `n_embd=6144`) packs no longer overwrite the carried DSA latent cache or exceed `head_prep`'s shared-memory limit, with a new host regression test.
+- **Opt-out Ampere diagnostic switches and sanitizer cleanup (#1688):** adds `MAYA_GLM_PROMPT_DSA_HALF=0` (disables the 99 KB 16-pool `HALF` prompt DSA kernel on consumer `sm_86`/`sm_89`/`sm_120` cards) and `MAYA_GLM_HC_COOP_GRAPH=0` (routes `hc2`/`hc3` to the barrier-free kernel during CUDA graph capture), keeping all defaults unchanged, and guards prestage `cudaEventElapsedTime` with `cudaEventQuery`.
+
+### DeepSeek-V4.1-Flash (`maya-ds4`)
+- **Opt-in `down_kernel` PAIR form for non-16-divisible `n_ff/32` (#1573 by @oscarlius):** adds `MAYA_IQ_DN_PAIR=1` (off by default), a bit-exact `RW=4` PAIR reduction for `IQ3_XXS` and `IQ3_S`, with a 2,000-trial host verification test.
+- **Documentation and build fixes (#1690 by @yeze, #1694 by @sbleschke):** documents the ~500–700 MiB free VRAM headroom needed by `MAYA_DS4_GRAPHS` in `docs/SETTINGS.md`, links `maya_kernels` into the `ds4` test and bench targets that compile `ds4_kernels.cu`, and links `src/ds4/ds4_host_ar.cpp` into `ds4_attention_layout_bench`.
+
+### Dashboard
+- **Clearer Monitor expert-tier labels:** labels experts kept in RAM and computed on the GPU as **"Stored in RAM · run on the GPU"** and experts computed by the CPU as **"Run on the CPU"** across the Monitor panel so GPU-executed RAM experts are no longer confused with CPU-computed experts.
+
+### Contributors
+Thanks to @jon-nielsen (#1691), @needmorevram (#1693), @oscarlius (#1573), @sbleschke (#1694) and @yeze (#1690).
 
 ## v1.2.14 - 2026-12-12
 
