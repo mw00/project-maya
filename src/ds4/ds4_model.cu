@@ -63,7 +63,12 @@
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
-#ifndef _WIN32
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <dlfcn.h>
 #include <sys/mman.h>
@@ -23942,8 +23947,13 @@ struct Model::Impl {
     static const char* kernel_name(const void* stub) {   // (the debug's findings, named)
         using NameFn = int (*)(const char**, const void*);
         static NameFn kname = [] {
+#if defined(_WIN32)
+            HMODULE h = LoadLibraryA("nvcuda.dll");
+            return h != nullptr ? (NameFn) GetProcAddress(h, "cuKernelGetName") : nullptr;
+#else
             void* h = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_GLOBAL);
             return h != nullptr ? (NameFn) dlsym(h, "cuKernelGetName") : nullptr;
+#endif
         }();
         static const char* unknown = "?";
         if (kname == nullptr) return unknown;
@@ -24145,8 +24155,13 @@ struct Model::Impl {
                     //  cuKernelByName - dlopened, the engine's own pattern for driver functions)
                     using NameFn = int (*)(const char**, const void*);
                     static NameFn kname = [] {
+#if defined(_WIN32)
+                        HMODULE h = LoadLibraryA("nvcuda.dll");
+                        return h != nullptr ? (NameFn) GetProcAddress(h, "cuKernelGetName") : nullptr;
+#else
                         void* h = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_GLOBAL);
                         return h != nullptr ? (NameFn) dlsym(h, "cuKernelGetName") : nullptr;
+#endif
                     }();
                     cudaKernel_t kf = nullptr;
                     if (kname != nullptr && cudaGetKernel(&kf, kns[u].p.func) == cudaSuccess && kf != nullptr)
