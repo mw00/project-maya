@@ -21,6 +21,7 @@ import {CtxSlider, Icon, Kbd, ModelLogo, Seg, Switch, trapTab} from "./ui.js";
 const GROUPS = [
   {label: "General", items: [{id: "general", label: "Appearance", icon: "settings"},
                              {id: "chat", label: "Chat defaults", icon: "gauge"},
+                             {id: "gpu", label: "GPU limits", icon: "gpu"},
                              {id: "instr", label: "Global instructions", icon: "edit"}]},
   {label: "Integrations", items: [{id: "connect", label: "Connect your tools", icon: "link"},
                                   {id: "tools", label: "MCP tools", icon: "tool"}]},
@@ -627,7 +628,56 @@ function About() {
 }
 
 // ------------------------------------------------------------------ the dialog
-const BODIES = {general: General, chat: ChatDefaults, instr: Instructions, connect: Connect,
+// ------------------------------------------------------------------ the dialog
+// Settings > GPU limits: the card's own limits, set with the driver's nvidia-smi - a lower power limit caps what the
+// card may draw, the GPU target temperature is where it starts holding itself back (a driver that supports none of
+// one says so on its row).  They apply until the next restart; setting them needs the server's rights (root on Linux,
+// an elevated process or a service on Windows), and a refusal is shown as it comes.  No NVIDIA card: the page says so.
+function GpuLimits() {
+  const [L, setL] = useState(null), [busy, setBusy] = useState(false), [drag, setDrag] = useState({});
+  const timer = useRef(null);
+  const load = async () => { try { setL(await api("api/gpu/limits")); } catch (e) { setL({gpus: [], nvidia: false}); } };
+  useEffect(() => { load(); return () => clearTimeout(timer.current); }, []);
+  const intro = "The card's own limits, set with the driver's nvidia-smi. They hold until the next restart; setting them needs Maya's own rights (root on Linux, an elevated process or a service on Windows).";
+  if (!L) return html`<${Head} title="GPU limits" intro=${intro}/>`;
+  const gpus = L.gpus || [];
+  if (!gpus.length) return html`<${Head} title="GPU limits" intro=${intro}/>
+    <p class="card__note">No NVIDIA card with readable limits was found: these sliders need one (a machine without nvidia-smi, or an AMD card, has nothing to set here).</p>`;
+  const g = gpus[0], pw = g.power, tp = g.temp;
+  const commit = async (body) => {
+    setBusy(true); setDrag({});
+    try { setL(await api("api/gpu/limits", {method: "POST", body})); toast("success", "GPU limit applied", "It holds until the next restart."); }
+    catch (e) { toast("error", "Not set", e.message, 8000); load(); }
+    finally { setBusy(false); }
+  };
+  const slide = (k, v, body) => {
+    setDrag({...drag, [k]: v});
+    clearTimeout(timer.current);
+    timer.current = setTimeout(() => commit(body(v)), 600);   // (one set per drag gesture, not per pixel)
+  };
+  const pwv = drag.power != null ? drag.power : pw && (pw.current_w != null ? pw.current_w : pw.min_w);
+  const tpv = drag.temp != null ? drag.temp : tp && (tp.current_c != null ? tp.current_c : tp.min_c);
+  return html`<${Head} title="GPU limits" intro=${intro}/>
+    ${gpus.length > 1 ? html`<p class="card__note">${gpus.length} cards: the sliders set GPU ${g.index}${g.name ? ` (${g.name})` : ""}.</p>` : null}
+    ${pw ? html`<div class="set-slider">
+      <label for="gpu-power"><span>Power limit</span><span class="set-row__sub">the card's ceiling · default ${pw.default_w != null ? fmt(pw.default_w) + " W" : "unknown"} · ${pw.min_w}–${pw.max_w} W</span></label>
+      <input id="gpu-power" type="range" class="range" min=${pw.min_w} max=${pw.max_w} step=${1} value=${pwv} disabled=${busy}
+        onInput=${(e) => slide("power", +e.target.value, (v) => ({index: g.index, power_limit_w: v}))}/>
+      <b class="num">${pwv != null ? fmt(pwv) : "–"} W</b></div>`
+      : html`<div class="set-slider">
+      <label><span>Power limit</span><span class="set-row__sub">this card's driver reports no power limit range</span></label>
+      <b class="num">–</b></div>`}
+    ${tp ? html`<div class="set-slider">
+      <label for="gpu-temp"><span>GPU target temperature</span><span class="set-row__sub">where the card starts holding itself back · ${tp.min_c}–${tp.max_c} °C</span></label>
+      <input id="gpu-temp" type="range" class="range" min=${tp.min_c} max=${tp.max_c} step=${1} value=${tpv} disabled=${busy}
+        onInput=${(e) => slide("temp", +e.target.value, (v) => ({index: g.index, temp_limit_c: v}))}/>
+      <b class="num">${tpv != null ? fmt(tpv) : "–"} °C</b></div>`
+      : html`<div class="set-slider">
+      <label><span>GPU target temperature</span><span class="set-row__sub">this card's driver does not support setting one</span></label>
+      <b class="num">–</b></div>`}`;
+}
+
+const BODIES = {general: General, chat: ChatDefaults, gpu: GpuLimits, instr: Instructions, connect: Connect,
                 tools: Tools, usage: Usage, savings: Savings, data: Data, about: About};
 export function SettingsDialog() {
   const box = useRef(null), body = useRef(null);
