@@ -10,6 +10,7 @@ namespace maya::kernels::glm_hip_mb {
 
 constexpr int kMaxTok = 8;
 constexpr int kMaxXqBytes = (glmf::kMaxEmbd / 32) * 36;  // 9216 bytes (4608 used for E=4096)
+constexpr uint32_t kSeqNoAddBit = 0x80000000u;           // wait for helper ack without adding ans->part (pne == 0)
 
 struct alignas(64) PeerReq {
     volatile uint32_t seq;           // written LAST by lead GPU after __threadfence_system()

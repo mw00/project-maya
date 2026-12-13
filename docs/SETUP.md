@@ -103,12 +103,12 @@ It first asks which model to set up:
   settings: [SETTINGS.md](SETTINGS.md#hy4-flash).
 - **Inkling 2 Mini and Inkling 2 Small** (`--model inkling-2-mini`, `--model inkling-2-small`, or
   `--model inkling-2-small-iq1_s-mix`) - on `build/maya-ik2`: NVIDIA V100 / RTX 20 or newer (Linux and Windows;
-  multi-GPU split on Linux), AMD RDNA 3 / 3.5 / 4 on Linux (including 2-GPU AMD splits for Inkling 2 Small, such as a
+  multi-GPU split on Linux), AMD RDNA 2 (`gfx1030`/`gfx1031`, not validated yet), 3, 3.5 or 4 (`gfx1200` not validated yet) on Linux (including 2-GPU AMD splits for Inkling 2 Small, such as a
   discrete card + Ryzen AI Max APU), and Intel Arc discrete GPUs for Inkling 2 Mini (Windows and WSL2, text only).
   Reads GGUF files in place (no pack step), with pictures on NVIDIA and AMD (`--no-vision` skips it) and DSpark/MTP
   drafting (`--drafting auto`).
 - **Ling-3.2-air** (`--model ling-3.2-air-maya-s`, `ling-3.2-air-maya-m`, `ling-3.2-air-maya-l`) - on `build/maya-ling`:
-  NVIDIA V100 / RTX 20 or newer (Linux and Windows) and AMD RDNA 3 / 3.5 / 4 on Linux. Reads GGUF files in place (no
+  NVIDIA V100 / RTX 20 or newer (Linux and Windows) and AMD RDNA 2 (`gfx1030`/`gfx1031`, not validated yet), 3, 3.5 or 4 (`gfx1200` not validated yet) on Linux. Reads GGUF files in place (no
   pack step), with pictures (`--no-vision` skips it) and MTP drafting (`--drafting auto`).
 
 GLM-5.3-Flash's first run takes 20-40 minutes plus the download:

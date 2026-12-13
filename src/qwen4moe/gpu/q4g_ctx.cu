@@ -704,3 +704,31 @@ int q4g_ops_base::live_graphs() const {
     }
     return n;
 }
+
+std::vector<q4_dev_info> q4g_probe_devices() {
+    std::vector<q4_dev_info> out;
+    int                      n_rt = 0;
+    if (Q4G(GetDeviceCount)(&n_rt) != Q4G(Success) || n_rt <= 0) {
+        (void) Q4G(GetLastError)();
+        return out;
+    }
+    out.reserve((size_t) n_rt);
+    for (int i = 0; i < n_rt; ++i) {
+        q4g_device_prop_t pr{};
+        if (Q4G(GetDeviceProperties)(&pr, i) != Q4G(Success)) {
+            (void) Q4G(GetLastError)();
+            continue;
+        }
+        q4_dev_info di;
+        di.index      = i;
+        di.backend    = Q4_GPU_BACKEND;
+        di.name       = pr.name;
+        di.n_cu       = pr.multiProcessorCount;
+        di.mem_total  = (uint64_t) pr.totalGlobalMem;
+        di.mem_free   = 0;  // left 0 to avoid creating a runtime context on devices that will not be used
+        di.integrated = pr.integrated != 0;
+        di.cc         = pr.major * 10 + pr.minor;
+        out.push_back(std::move(di));
+    }
+    return out;
+}

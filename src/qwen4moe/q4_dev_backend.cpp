@@ -392,7 +392,9 @@ class dev_backend final : public q4::backend {
         }
         Tc_ = (int32_t) std::min<uint32_t>(opt.n_ubatch, 4096);
         if ((di0.backend == "cuda" || di0.backend == "hip") && opt.n_ubatch == 512) {
-            if (min_avail >= (16ULL << 30)) {
+            if (n_dev_ > 1 && !m_.file().is_fitq() && min_avail >= (24ULL << 30)) {
+                Tc_ = 4096;
+            } else if (min_avail >= (16ULL << 30)) {
                 Tc_ = 2048;
             }
         } else if (di0.backend == "sycl" && opt.n_ubatch == 512) {
@@ -472,7 +474,7 @@ class dev_backend final : public q4::backend {
         }
         hop_cap_ = 0;
         if (n_dev_ > 1) {
-            int32_t hcap = std::min<int32_t>(Tc_, 1024);
+            int32_t hcap = std::min<int32_t>(Tc_, (!m_.file().is_fitq() && min_avail >= (24ULL << 30)) ? 4096 : 2048);
             if (pipe_mb_env_ > 0) {
                 hcap = std::min<int32_t>(Tc_, pipe_mb_env_);
             }
@@ -711,11 +713,13 @@ class dev_backend final : public q4::backend {
         info_.embd_input         = true;
         info_.mtp                = mtp_;
         info_.verify_window      = win_cap_;
+        // A sharded head skips the local logits projection. Only the split
+        // head has a greedy reduction across its shards.
         info_.fast_greedy_argmax =
             (((di0.backend == "sycl" ||
                ((n_dev_ > 1 || di0.caps.sched_units() >= 32) && di0.backend == "hip") ||
-               (di0.backend == "cuda" && di0.cc >= 60 && di0.cc < 70)) &&
-              !opt.repeatable && argmax_scratch_ != nullptr) ||
+               (di0.backend == "cuda" && di0.cc >= 60)) &&
+              !opt.repeatable && !sharded_head_ && argmax_scratch_ != nullptr) ||
              (n_dev_ == 1 && bp4_ctrl_ != nullptr) || split_head_);
         if (mtp_ && n_dev_ == 1) {
             info_.description += ", MTP block";
@@ -836,6 +840,7 @@ class dev_backend final : public q4::backend {
             }
             draft_pin_ = nullptr;
         }
+        rps_.clear();
         for (dev_part & pt : parts_) {
             for (void * p : pt.allocs) {
                 try {
@@ -899,17 +904,27 @@ class dev_backend final : public q4::backend {
             }
         }
         b.restore_points = (uint64_t) rps_.size() * total_slot_bytes_;
+        uint64_t device_points = 0;
+        for (const auto & entry : rps_) {
+            const auto & slots = entry.second.dev_state;
+            for (size_t d = 0; d < slots.size(); ++d) {
+                if (slots[d]) {
+                    device_points += parts_[d].sl.slot_bytes;
+                }
+            }
+        }
         for (const dev_part & pt : parts_) {
             b.vram_used += pt.alloc_bytes;
         }
         for (uint64_t x : plan_.dev_bytes) {
             b.vram_used += x;
         }
+        b.vram_used += device_points;
+        b.ram_used = b.restore_points - device_points + tiers_->ram_bytes() + tiers_->map_bytes();
         if (tiers_->ring_in_vram()) {
             b.vram_used += tiers_->ring_bytes();
-            b.ram_used = b.restore_points + tiers_->ram_bytes() + tiers_->map_bytes();
         } else {
-            b.ram_used = b.restore_points + tiers_->ram_bytes() + tiers_->ring_bytes() + tiers_->map_bytes();
+            b.ram_used += tiers_->ring_bytes();
         }
         return b;
     }
@@ -987,6 +1002,7 @@ class dev_backend final : public q4::backend {
         seqs_[(size_t) dst].draft_vocab = seqs_[(size_t) src].draft_vocab;
         seqs_[(size_t) dst].miss_floor  = seqs_[(size_t) src].miss_floor;
         seqs_[(size_t) dst].hit_streak  = seqs_[(size_t) src].hit_streak;
+        seqs_[(size_t) dst].miss_streak = seqs_[(size_t) src].miss_streak;
         if (win_seq_ == dst) {
             win_seq_           = -1;
             win_committed_len_ = -1;
@@ -1217,8 +1233,8 @@ class dev_backend final : public q4::backend {
         // the verify step's top-k lists: one step's rows on one head device, every logit finite (else the rows)
         bool want_top = opt.top_out != nullptr && opt.logits_out != nullptr && !want_argmax && top_ok_ &&
                         top_out_dev_ != nullptr && opt.top_k >= 1 && opt.top_k <= Q4A_ROW_K && opt.top_k < V &&
-                        opt.logits != q4::logits_mode::none && !sharded_head_ && !split_head_ &&
-                        (!all || in.n <= top_cap_);
+                        opt.logits != q4::logits_mode::none && !split_head_ &&
+                        (!sharded_head_ || parts_[0].head_top_out != nullptr) && (!all || in.n <= top_cap_);
         bool                 top_live = false;  // the rows' top lists are in top_host_
         std::vector<float>   rows;
         std::vector<int32_t> argmax_rows;
@@ -1246,7 +1262,11 @@ class dev_backend final : public q4::backend {
         int64_t pipe_mb = 0;
         if (can_pipe) {
             if (opt.chunk > 0) {
-                pipe_mb = std::min<int64_t>(cap, hop_cap_);
+                int64_t hlim = hop_cap_;
+                if (pipe_mb_env_ <= 0 && hlim > 2048 && in.n < (int64_t) n_dev_ * 16384) {
+                    hlim = 2048;
+                }
+                pipe_mb = std::min<int64_t>(cap, hlim);
             } else if (pipe_mb_env_ > 0) {
                 pipe_mb = std::min<int64_t>(pipe_mb_env_, std::min<int64_t>(cap, hop_cap_));
             } else {
@@ -1350,7 +1370,8 @@ class dev_backend final : public q4::backend {
                                        parts_[0].f.plan != nullptr && !parts_[0].f.plan->dev.layers.empty() &&
                                        !parts_[0].f.plan->dev.layers[0].ple && step_pool_ != nullptr &&
                                        step_pool_->size() > 1 && !lane_step(parts_[0], (int32_t) T);
-                const q4_step st       = builder_->build(S.cells, si, rec, defer_ple);
+                const bool    compact_step = (n_dev_ == 1 && T <= 8 && !defer_ple);
+                const q4_step st           = builder_->build(S.cells, si, rec, defer_ple, compact_step);
                 bool          ple_live = defer_ple && builder_->start_ple_async(T, rec);
                 struct ple_async_guard {
                     q4_step_builder * b;
@@ -1379,7 +1400,7 @@ class dev_backend final : public q4::backend {
                     if (async_copy) {
                         ev_slot_free = ops_->event_record(parts_[0].L);
                     }
-                    parts_[0].f.before_ple = [&]() {
+                    parts_[0].f.before_ple = [&, async_copy]() {
                         if (ple_live) {
                             ple_live = false;
                             builder_->wait_ple_async(T, rec);
@@ -1453,22 +1474,27 @@ class dev_backend final : public q4::backend {
                         }
                     } else {
                         if (want_top && (all ? (done == 0 && n_out == in.n) : n_out == 1) && n_out <= top_cap_) {
-                            const dev_part & hp = parts_[(size_t) head_dev_];
-                            if (ops_->top_rows(hp.L, hp.f.logits, (int32_t) n_out, (int32_t) V, opt.top_k,
-                                               top_scratch_, top_out_dev_)) {
-                                top_host_.resize((size_t) n_out * (Q4A_ROW_K + 1));
-                                ops_->copy(hp.L, top_host_.data(), top_out_dev_, top_host_.size() * sizeof(q4a_top));
-                                top_live = true;
-                                for (int64_t r = 0; r < n_out; ++r) {
-                                    if (top_host_[(size_t) r * (Q4A_ROW_K + 1) + Q4A_ROW_K].v != 0.0f) {
-                                        top_live = false;  // a NaN or an infinity: the rows themselves, below
-                                    }
-                                }
-                                if (n_dev_ > 1 && parts_[0].di.backend == "hip" && tap_ids_.empty() && !swap_on_) {
-                                    hip_head_synced = true;
-                                }
+                            if (sharded_head_) {
+                                run_sharded_head_top((int32_t) n_out, opt.top_k, top_host_, top_live);
                             } else {
-                                top_ok_ = false;
+                                const dev_part & hp = parts_[(size_t) head_dev_];
+                                if (ops_->top_rows(hp.L, hp.f.logits, (int32_t) n_out, (int32_t) V, opt.top_k,
+                                                   top_scratch_, top_out_dev_)) {
+                                    top_host_.resize((size_t) n_out * (Q4A_ROW_K + 1));
+                                    ops_->copy(hp.L, top_host_.data(), top_out_dev_,
+                                               top_host_.size() * sizeof(q4a_top));
+                                    top_live = true;
+                                    for (int64_t r = 0; r < n_out; ++r) {
+                                        if (top_host_[(size_t) r * (Q4A_ROW_K + 1) + Q4A_ROW_K].v != 0.0f) {
+                                            top_live = false;  // a NaN or an infinity: the rows themselves, below
+                                        }
+                                    }
+                                    if (n_dev_ > 1 && parts_[0].di.backend == "hip" && tap_ids_.empty() && !swap_on_) {
+                                        hip_head_synced = true;
+                                    }
+                                } else {
+                                    top_ok_ = false;
+                                }
                             }
                         }
                         if (!top_live && want_top) {
@@ -1585,10 +1611,30 @@ class dev_backend final : public q4::backend {
         rp_t r;
         r.pos = len;
         r.state.resize((size_t) n_dev_);
+        r.dev_state.reserve((size_t) n_dev_);
+        const uint64_t keep = std::max<uint64_t>(opt_.vram_reserve, 512ull << 20);
+        const auto     knobs = q4_mem_knobs_env();
         for (int d = 0; d < n_dev_; ++d) {
             const dev_part & pt = parts_[(size_t) d];
-            r.state[(size_t) d].resize((size_t) pt.sl.slot_bytes);
-            ops_->copy(pt.L, r.state[(size_t) d].data(), slot_ptr(pt, seq), (size_t) pt.sl.slot_bytes);
+            // Own each allocation before queueing its copy: a later copy or insertion can throw.
+            r.dev_state.emplace_back(nullptr, slot_deleter{ops_.get(), pt.dev});
+            auto & slot = r.dev_state.back();
+            if (pt.di.backend == "cuda" && !pt.di.integrated && !knobs.cap_for(pt.dev) && pt.sl.slot_bytes > 0) {
+                const uint64_t avail = ops_->info(pt.dev).mem_free;
+                if (avail >= keep && avail - keep >= pt.sl.slot_bytes) {
+                    try {
+                        slot.reset(ops_->alloc(pt.dev, (size_t) pt.sl.slot_bytes, q4_mem::device));
+                    } catch (const q4::error &) {
+                        // Available memory can change between the probe and the allocation. Use host storage.
+                    }
+                }
+            }
+            if (slot) {
+                ops_->copy(pt.L, slot.get(), slot_ptr(pt, seq), (size_t) pt.sl.slot_bytes);
+            } else {
+                r.state[(size_t) d].resize((size_t) pt.sl.slot_bytes);
+                ops_->copy(pt.L, r.state[(size_t) d].data(), slot_ptr(pt, seq), (size_t) pt.sl.slot_bytes);
+            }
         }
         const int32_t id = next_rp_++;
         rps_[id]         = std::move(r);
@@ -1613,7 +1659,11 @@ class dev_backend final : public q4::backend {
         }
         for (int d = 0; d < n_dev_; ++d) {
             const dev_part & pt = parts_[(size_t) d];
-            ops_->copy(pt.L, slot_ptr(pt, seq), it->second.state[(size_t) d].data(), (size_t) pt.sl.slot_bytes);
+            if ((size_t) d < it->second.dev_state.size() && it->second.dev_state[(size_t) d] != nullptr) {
+                ops_->copy(pt.L, slot_ptr(pt, seq), it->second.dev_state[(size_t) d].get(), (size_t) pt.sl.slot_bytes);
+            } else {
+                ops_->copy(pt.L, slot_ptr(pt, seq), it->second.state[(size_t) d].data(), (size_t) pt.sl.slot_bytes);
+            }
         }
         if (!it->second.pool) {
             const int64_t        pos = it->second.pos;
@@ -1714,6 +1764,19 @@ class dev_backend final : public q4::backend {
             throw error("no restore point " + std::to_string(rp));
         }
         const rp_t & r = it->second;
+        std::vector<std::vector<uint8_t>> tmp_host((size_t) n_dev_);
+        auto host_state = [&](int d) -> const std::vector<uint8_t> & {
+            if (!r.state[(size_t) d].empty()) {
+                return r.state[(size_t) d];
+            }
+            if (tmp_host[(size_t) d].empty() && (size_t) d < r.dev_state.size() && r.dev_state[(size_t) d] != nullptr) {
+                const dev_part & pt = parts_[(size_t) d];
+                tmp_host[(size_t) d].resize((size_t) pt.sl.slot_bytes);
+                ops_->copy(pt.L, tmp_host[(size_t) d].data(), r.dev_state[(size_t) d].get(), (size_t) pt.sl.slot_bytes);
+                ops_->sync(pt.L);
+            }
+            return tmp_host[(size_t) d];
+        };
         st_writer    w{out};
         w.u32(k_fixed_magic);
         w.u32(k_fixed_version);
@@ -1722,18 +1785,18 @@ class dev_backend final : public q4::backend {
         w.u32((uint32_t) gdn_layers_.size());
         for (int32_t il : gdn_layers_) {
             const dev_part & pt = owner_of(il);
-            put_slot_bytes(w, r.state[(size_t) pt.dev], pt.sl.conv[(size_t) il], m_.hp().gdn_conv_state_floats());
-            put_slot_bytes(w, r.state[(size_t) pt.dev], pt.sl.ssm[(size_t) il], m_.hp().gdn_ssm_state_floats());
+            put_slot_bytes(w, host_state(pt.dev), pt.sl.conv[(size_t) il], m_.hp().gdn_conv_state_floats());
+            put_slot_bytes(w, host_state(pt.dev), pt.sl.ssm[(size_t) il], m_.hp().gdn_ssm_state_floats());
         }
         if (ple_dev_ >= 0) {
             const dev_part & pt = parts_[(size_t) ple_dev_];
-            put_slot_bytes(w, r.state[(size_t) pt.dev], pt.sl.ple_hist, m_.hp().ple_state_floats());
+            put_slot_bytes(w, host_state(pt.dev), pt.sl.ple_hist, m_.hp().ple_state_floats());
         } else {
             w.u64(0);
         }
         {
             const dev_part & pt = parts_[(size_t) head_dev_];
-            put_slot_bytes(w, r.state[(size_t) pt.dev], pt.sl.last_h, m_.hp().hc_dim());
+            put_slot_bytes(w, host_state(pt.dev), pt.sl.last_h, m_.hp().hc_dim());
         }
     }
 
@@ -1895,9 +1958,11 @@ class dev_backend final : public q4::backend {
                 si.n_out      = 1;
                 si.slot       = seq;
                 si.flags      = opt_.repeatable ? q4_step_repeatable : 0;
-                uint8_t *     rec = host_rec(0);
-                const q4_step st  = builder_->build(S.cells, si, rec);
-                upload_step_record(hp_dev, st, rec, hp_dev.L, hp_dev.rec_slots[0]);
+                uint8_t *     rec            = host_rec(0);
+                const bool    skip_ple_draft = builder_->layout().dims.ple;
+                const bool    compact_draft  = (n_dev_ == 1);
+                const q4_step st             = builder_->build(S.cells, si, rec, skip_ple_draft, compact_draft);
+                upload_step_record(hp_dev, st, rec, hp_dev.L, hp_dev.rec_slots[0], skip_ple_draft);
                 const auto t_step = std::chrono::steady_clock::now();
                 q4a_head ha{};
                 ha.logits  = hp_dev.f.logits;
@@ -1913,6 +1978,10 @@ class dev_backend final : public q4::backend {
                 if (!run_mtp_step(hp_dev, st, i & 1, &ha)) {
                     ops_->fill(hp_dev.L, draft_buf_, 0, sizeof(int32_t));
                     ops_->draft_pick(hp_dev.L, ha);
+                }
+                // Overlap host PLE decode for this token while the GPU runs the MTP draft step.
+                if (skip_ple_draft) {
+                    builder_->predecode_last_ple();
                 }
                 uint8_t    res_h[48];
                 const bool fast_mtp_read = is_wsl2_sycl_ && swap_on_ && !use_paused_ && tiers_ && tiers_->n_ram() > 0 &&
@@ -1990,9 +2059,11 @@ class dev_backend final : public q4::backend {
         bool                   hop_out_pinned = false;
         int32_t                head_r0        = 0;
         int32_t                head_nr        = 0;
-        float *                head_cur       = nullptr;
-        float *                head_logits    = nullptr;
-        float *                head_arg_dev   = nullptr;
+        float *                head_cur         = nullptr;
+        float *                head_logits      = nullptr;
+        float *                head_arg_dev     = nullptr;
+        void *                 head_top_scratch = nullptr;
+        q4a_top *              head_top_out     = nullptr;
         q4_wdesc               head_w{};
         float *               abl_dev = nullptr;
         std::vector<void *>   allocs;
@@ -2020,11 +2091,23 @@ class dev_backend final : public q4::backend {
         int32_t              draft_vocab = 0;
         int32_t              miss_floor  = 0;
         int32_t              hit_streak  = 0;
+        int32_t              miss_streak = 0;
+    };
+    struct slot_deleter {
+        q4_dev_ops * ops;
+        int          dev;
+        void operator()(void * p) const noexcept {
+            try {
+                ops->release(dev, p, q4_mem::device);
+            } catch (...) {
+            }
+        }
     };
     struct rp_t {
         int64_t                           pos  = 0;
         bool                              pool = true;
-        std::vector<std::vector<uint8_t>> state;  // per device
+        std::vector<std::vector<uint8_t>> state;      // per device (host fallback or rp_read)
+        std::vector<std::unique_ptr<void, slot_deleter>> dev_state;  // empty for deserialized points
     };
 
     void sync_all() const {
@@ -2713,11 +2796,10 @@ class dev_backend final : public q4::backend {
                         lbytes[(size_t) t.layer] += tb;
                     }
                 }
-                // For FITQ models on homogeneous multi-GPU setups (matching unit count, memory, and capabilities)
-                // where an even layer split fits within each device's reserved usable budget (weights + KV + fixed),
-                // prefer equal layer counts so variable-bpw layers do not overload the tail GPU during pipelined
-                // prefill. Non-FITQ (GGUF) models keep the v1.2.8 byte-balanced split verbatim.
-                bool same_dev = m_.file().is_fitq() && n_dev_ > 1 && dis[0].caps.hw_n_cu > 0;
+                // On homogeneous multi-GPU setups (matching unit count, memory, and capabilities) where an even
+                // layer split fits within each device's reserved usable budget (weights + KV + fixed), prefer equal
+                // layer counts so variable-bpw / dynamic-quant layers do not skew pipelined prefill across cards.
+                bool same_dev = n_dev_ > 1 && dis[0].caps.hw_n_cu > 0;
                 for (int d = 1; d < n_dev_ && same_dev; ++d) {
                     const q4_dev_info & a = dis[0];
                     const q4_dev_info & b = dis[(size_t) d];
@@ -3006,6 +3088,17 @@ class dev_backend final : public q4::backend {
             needs[(size_t) d]    = dev_need(pt, lay.bytes, kv_bytes[(size_t) d]);
         }
 
+        // Only IMMA consumers understand the repacked streams. Resolve the normal startup checks
+        // before uploading those weights; a disabled class or failed probe needs the file layout.
+        auto reserve_mm = [&](int d) {
+            if (fast_mask_ != 0) {
+                fb_->reserve_fast(d, fast_scratch_floats(hp, Tc_, k0));
+            }
+            if (m_.file().is_fitq()) {
+                fb_->reserve_fitq(d, fitq_scratch_floats(hp, Tc_, k0, &parts_[(size_t) d].di.caps));
+            }
+        };
+        bool mm_reserved = false;
         // Memory & weight plan (single-device uses existing q4_mem_plan verbatim; multi-device uses q4_mem_plan_multi).
         q4w_options wo;
         wo.mtp          = mtp_;
@@ -3022,13 +3115,31 @@ class dev_backend final : public q4::backend {
                                       dis[0].arch.compare(0, 7, "gfx1100") == 0)) ||
                                     (dis[0].backend == "cuda" && dis[0].cc >= 61 && dis[0].cc < 70 &&
                                      m_.hp().n_embd <= 4096) ||
+                                    (dis[0].backend == "cuda" && dis[0].cc >= 75) ||
                                     dis[0].backend == "sycl";
             wo.bp4_head = bp4_env && fitq_env && n_dev_ == 1 && !opt_.repeatable && (fast_mask_ & q4fast_head) != 0 &&
                           m_.file().is_fitq() && bp4_arch;
+            const char * rp     = std::getenv("MAYA_Q4_FITQ_REPACK");
+            const bool   rp_env = (rp == nullptr || *rp == '\0' || std::atoi(rp) != 0);
+            if (rp_env && fitq_env && m_.file().is_fitq() && (fast_mask_ & q4_fast_default) == q4_fast_default &&
+                std::all_of(dis.begin(), dis.end(), [](const q4_dev_info & di) {
+                    return di.backend == "cuda" && di.caps.has_sm80_mma;
+                })) {
+                wo.fitq_repack = true;
+                for (int d = 0; d < n_dev_; ++d) {
+                    reserve_mm(d);
+                    const auto state = ops_->info(d).caps.fitq_imma_state;
+                    if (state != 2 && state != 4) {
+                        wo.fitq_repack = false;
+                    }
+                }
+                mm_reserved = true;
+            }
             const char * mq     = std::getenv("MAYA_Q4_GPU_MTP_Q4");
             const bool   mq_env = (mq == nullptr || std::atoi(mq) != 0);
             wo.mtp_q4 = mq_env && mtp_ && n_dev_ == 1 && !opt_.repeatable && (fast_mask_ & q4fast_head) != 0 &&
-                        dis[0].backend == "hip" && dis[0].arch.compare(0, 7, "gfx1100") == 0;
+                        (dis[0].backend == "cuda" ||
+                         (dis[0].backend == "hip" && dis[0].arch.compare(0, 7, "gfx1100") == 0));
         }
         wo.layer_counts = layer_counts;
         // experts are traded between VRAM and RAM across the layers of a device: a layer wholly in VRAM needs its
@@ -3281,9 +3392,9 @@ class dev_backend final : public q4::backend {
             pt.f.dev_f32 = static_cast<float *>(take(pt, b_f32, "the step's routing weights"));
             if (pt.has_head) {
                 pt.f.logits = static_cast<float *>(take(pt, b_logit, "the logits rows"));
-                const bool is_pascal = (pt.di.backend == "cuda" && pt.di.cc >= 60 && pt.di.cc < 70);
+                const bool is_cuda_cc60 = (pt.di.backend == "cuda" && pt.di.cc >= 60);
                 if ((pt.di.backend == "sycl" ||
-                     ((n_dev_ > 1 || pt.di.caps.sched_units() >= 32) && pt.di.backend == "hip") || is_pascal) &&
+                     ((n_dev_ > 1 || pt.di.caps.sched_units() >= 32) && pt.di.backend == "hip") || is_cuda_cc60) &&
                     !opt_.repeatable) {
                     argmax_scratch_ =
                         take(pt, (uint64_t) out_cap_ * 64ull * 16ull, "the greedy argmax scratch");
@@ -3388,11 +3499,8 @@ class dev_backend final : public q4::backend {
                     mtp_pool_save_    = static_cast<uint8_t *>(take(pt, pb, "the MTP pool save"));
                 }
             }
-            if (fast_mask_ != 0) {
-                fb_->reserve_fast(d, fast_scratch_floats(hp, Tc_, k0));
-            }
-            if (m_.file().is_fitq()) {
-                fb_->reserve_fitq(d, fitq_scratch_floats(hp, Tc_, k0, &pt.di.caps));
+            if (!mm_reserved) {
+                reserve_mm(d);
             }
             const q4_tc_budget tcb = tc_need(pt.has_head, pt.has_mtp, pt.di);
             if (tcb.bytes() > 0) {
@@ -3410,10 +3518,14 @@ class dev_backend final : public q4::backend {
         }
         // Volta (sm_70) in-place hi5|lo3 split-plane plain8 output head + 2-stage exact greedy argmax
         // and multi-GPU row-sharded output head across 2-3 sm_70 GPUs.
+        // Only active when the fast FITQ path is enabled for the head; repacking in place when
+        // MAYA_Q4_GPU_FITQ_FAST=0 or q4fast_head is off would feed split-plane bytes to the canonical kernel (NaN).
         split_head_   = false;
         sharded_head_ = false;
         {
-            bool all_sm70 = !opt_.repeatable;
+            const char * ef       = std::getenv("MAYA_Q4_GPU_FITQ_FAST");
+            const bool   fitq_env = (ef == nullptr || std::atoi(ef) != 0);
+            bool         all_sm70 = !opt_.repeatable && fitq_env && (fast_mask_ & q4fast_head) != 0;
             for (int d = 0; d < n_dev_ && all_sm70; ++d) {
                 if (parts_[(size_t) d].di.cc != 70) {
                     all_sm70 = false;
@@ -3626,6 +3738,84 @@ class dev_backend final : public q4::backend {
                     }
                 }
             }
+            // Row-shard GGUF output head across homogeneous/multi-GPU CUDA/HIP setups when all cards have room.
+            // Cuts T=1 output-head latency by ~N_dev while keeping logits bit-exact to single-GPU.
+            if (!sharded_head_ && !split_head_ && n_dev_ > 1 && !opt_.repeatable &&
+                plan_.dev.output.data != nullptr && plan_.dev.output.row_bytes > 0 &&
+                plan_.dev.output.n_out == (int32_t) hp.n_vocab && plan_.dev.output.n_in == (int32_t) hp.n_embd &&
+                (plan_.dev.output.type == q4::T_Q6_K || plan_.dev.output.type == q4::T_Q8_0 ||
+                 plan_.dev.output.type == q4::T_Q4_K || plan_.dev.output.type == q4::T_Q5_K)) {
+                const char * sh_env = std::getenv("MAYA_Q4_V70_SHARD_HEAD");
+                const bool   ok_sh  = (sh_env == nullptr || sh_env[0] == '\0' || sh_env[0] != '0');
+                if (ok_sh) {
+                    const int32_t        V      = (int32_t) hp.n_vocab;
+                    const int32_t        E      = (int32_t) hp.n_embd;
+                    const uint64_t       rb     = plan_.dev.output.row_bytes;
+                    const int32_t        nblk   = (V + 127) / 128;
+                    const int32_t        b_base = nblk / n_dev_;
+                    const int32_t        b_rem  = nblk - b_base * n_dev_;
+                    std::vector<int32_t> r0s((size_t) n_dev_), nrs((size_t) n_dev_);
+                    int32_t              cur_r = 0;
+                    for (int d = 0; d < n_dev_; ++d) {
+                        const int32_t blks = b_base + (d < b_rem ? 1 : 0);
+                        const int32_t nr   = std::min<int32_t>(blks * 128, V - cur_r);
+                        r0s[(size_t) d]    = cur_r;
+                        nrs[(size_t) d]    = nr;
+                        cur_r += nr;
+                    }
+                    bool fits_all = (cur_r == V);
+                    for (int d = 0; d < n_dev_ && fits_all; ++d) {
+                        if (nrs[(size_t) d] <= 0) {
+                            fits_all = false;
+                            break;
+                        }
+                        const uint64_t peer_w = (d == head_dev_) ? 0ull : (uint64_t) nrs[(size_t) d] * rb;
+                        const uint64_t need_d = peer_w +
+                                                (uint64_t) out_cap_ * (uint64_t) (E + nrs[(size_t) d]) * 4ull +
+                                                (256ull << 20);
+                        if (ops_->info(d).mem_free <= need_d) {
+                            fits_all = false;
+                        }
+                    }
+                    if (fits_all) {
+                        for (int d = 0; d < n_dev_; ++d) {
+                            dev_part &    pt = parts_[(size_t) d];
+                            const int32_t r0 = r0s[(size_t) d];
+                            const int32_t nr = nrs[(size_t) d];
+                            pt.head_r0       = r0;
+                            pt.head_nr       = nr;
+                            pt.head_cur      = static_cast<float *>(
+                                take(pt, (uint64_t) out_cap_ * (uint64_t) E * sizeof(float), "sharded head input"));
+                            pt.head_logits = static_cast<float *>(
+                                take(pt, (uint64_t) out_cap_ * (uint64_t) nr * sizeof(float), "sharded head logits"));
+                            if (top_on_ && top_cap_ > 0) {
+                                pt.head_top_scratch = take(
+                                    pt, (uint64_t) top_cap_ * Q4A_ROW_NB * (Q4A_ROW_K + 1) * sizeof(q4a_top),
+                                    "sharded head top-k scratch");
+                                pt.head_top_out = static_cast<q4a_top *>(
+                                    take(pt, (uint64_t) top_cap_ * (Q4A_ROW_K + 1) * sizeof(q4a_top),
+                                         "sharded head top-k lists"));
+                            }
+                            pt.head_w       = plan_.dev.output;
+                            pt.head_w.n_out = nr;
+                            if (d == head_dev_) {
+                                pt.head_w.data    = plan_.dev.output.data + (uint64_t) r0 * rb;
+                                pt.f.head_cur     = pt.head_cur;
+                                pt.f.skip_head_mm = true;
+                            } else {
+                                const uint64_t wb = (uint64_t) nr * rb;
+                                uint8_t *      pw = static_cast<uint8_t *>(take(pt, wb, "sharded head weights"));
+                                ops_->copy_peer(d, pw, head_dev_, plan_.dev.output.data + (uint64_t) r0 * rb, wb);
+                                pt.head_w.data = pw;
+                            }
+                        }
+                        head_pin_rows_ = std::min<int32_t>(out_cap_, 8);
+                        head_pin_      = static_cast<float *>(ops_->alloc(
+                            head_dev_, (size_t) head_pin_rows_ * (size_t) V * sizeof(float), q4_mem::host_pinned));
+                        sharded_head_  = true;
+                    }
+                }
+            }
         }
         sync_all();
         return notes;
@@ -3812,8 +4002,9 @@ class dev_backend final : public q4::backend {
         {
             const char * mq     = std::getenv("MAYA_Q4_GPU_MTP_Q4");
             const bool   mq_env = (mq == nullptr || std::atoi(mq) != 0);
-            wo.mtp_q4 = mq_env && opt.mtp && dis.size() == 1 && !opt.repeatable && dis[0].backend == "hip" &&
-                        dis[0].arch.compare(0, 7, "gfx1100") == 0;
+            wo.mtp_q4 = mq_env && opt.mtp && dis.size() == 1 && !opt.repeatable &&
+                        (dis[0].backend == "cuda" ||
+                         (dis[0].backend == "hip" && dis[0].arch.compare(0, 7, "gfx1100") == 0));
         }
         uint64_t all = 0, experts = 0, usable = 0;
         try {
@@ -4998,6 +5189,81 @@ class dev_backend final : public q4::backend {
         ops_->graph_launch(pt.L, it->second);
     }
 
+    void run_sharded_head_top(int32_t n_out, int32_t top_k, std::vector<q4a_top> & out_top, bool & ok_out) {
+        const int64_t    E       = (int64_t) info_.n_embd;
+        const size_t     cur_b   = (size_t) ((int64_t) n_out * E) * sizeof(float);
+        const dev_part & head_pt = parts_[(size_t) head_dev_];
+        for (int d = 0; d < n_dev_; ++d) {
+            if (d != head_dev_) {
+                ops_->copy_peer(d, parts_[(size_t) d].head_cur, head_dev_, head_pt.head_cur, cur_b);
+            }
+        }
+        fb_->set_kernels2(head_pt.f.kernels2);
+        fb_->set_fast_class(q4fast_head);
+        fb_->set_fast((fast_mask_ & q4fast_head) != 0);
+        const int32_t row_stride = Q4A_ROW_K + 1;
+        const size_t  one_cnt    = (size_t) n_out * (size_t) row_stride;
+        bool          all_ok     = true;
+        for (int d = 0; d < n_dev_; ++d) {
+            const dev_part & pt = parts_[(size_t) d];
+            q4a_mm           a{};
+            a.w    = pt.head_w;
+            a.x    = pt.head_cur;
+            a.ldx  = (int32_t) E;
+            a.y    = pt.head_logits;
+            a.ldy  = pt.head_nr;
+            a.T    = n_out;
+            a.n_lo = 0;
+            ops_->mm(pt.L, a);
+            if (!ops_->top_rows(pt.L, pt.head_logits, n_out, pt.head_nr, top_k, pt.head_top_scratch,
+                                pt.head_top_out)) {
+                all_ok = false;
+            }
+        }
+        fb_->set_kernels2(false);
+        if (!all_ok) {
+            top_ok_ = false;
+            ok_out  = false;
+            return;
+        }
+        std::vector<q4a_top> shard_buf((size_t) n_dev_ * one_cnt);
+        for (int d = 0; d < n_dev_; ++d) {
+            const dev_part & pt = parts_[(size_t) d];
+            ops_->copy(pt.L, shard_buf.data() + (size_t) d * one_cnt, pt.head_top_out, one_cnt * sizeof(q4a_top));
+        }
+        for (int d = 0; d < n_dev_; ++d) {
+            ops_->sync(parts_[(size_t) d].L);
+        }
+        out_top.resize(one_cnt);
+        ok_out = true;
+        for (int32_t r = 0; r < n_out; ++r) {
+            q4a_top * dst = out_top.data() + (size_t) r * (size_t) row_stride;
+            dst[Q4A_ROW_K].v  = 0.0f;
+            dst[Q4A_ROW_K].id = 0;
+            std::vector<q4a_top> merged;
+            merged.reserve((size_t) n_dev_ * (size_t) top_k);
+            for (int d = 0; d < n_dev_; ++d) {
+                const q4a_top * src = shard_buf.data() + (size_t) d * one_cnt + (size_t) r * (size_t) row_stride;
+                if (src[Q4A_ROW_K].v != 0.0f) {
+                    dst[Q4A_ROW_K].v = 1.0f;
+                    ok_out           = false;
+                }
+                const int32_t r0 = parts_[(size_t) d].head_r0;
+                for (int32_t k = 0; k < top_k; ++k) {
+                    if (src[k].id >= 0) {
+                        merged.push_back(q4a_top{src[k].v, src[k].id + r0});
+                    }
+                }
+            }
+            std::sort(merged.begin(), merged.end(), [](const q4a_top & a, const q4a_top & b) {
+                return a.v > b.v || (a.v == b.v && a.id < b.id);
+            });
+            for (int32_t k = 0; k < top_k; ++k) {
+                dst[k] = (size_t) k < merged.size() ? merged[(size_t) k] : q4a_top{-INFINITY, -1};
+            }
+        }
+    }
+
     void run_sharded_head(int32_t n_out, float * host_dst) {
         const int64_t    E       = (int64_t) info_.n_embd;
         const int64_t    V       = (int64_t) info_.n_vocab;
@@ -5633,10 +5899,10 @@ class dev_backend final : public q4::backend {
             q4_dev_mtp_step(hp_dev.f, st, h[parity], h[parity ^ 1]);
             return false;
         }
-        const bool     is_pascal = (hp_dev.di.backend == "cuda" && hp_dev.di.cc >= 60 && hp_dev.di.cc < 70);
         const bool     fuse_pick =
             pick != nullptr &&
-            ((n_dev_ > 1 && (hp_dev.di.backend == "hip" || hp_dev.di.cc == 70)) || is_pascal || is_wsl2_sycl_ ||
+            (hp_dev.di.backend == "cuda" ||
+             (n_dev_ > 1 && hp_dev.di.backend == "hip") || is_wsl2_sycl_ ||
              (hp_dev.di.backend == "hip" && hp_dev.di.arch.compare(0, 7, "gfx1100") == 0));
         const uint64_t dv_tag    = (uint64_t) (uint32_t) (hp_dev.f.draft_vocab >> 7);
         const uint64_t base_key  = ((uint64_t) (uint32_t) st.slot & 0xffffull) |
@@ -5740,6 +6006,7 @@ class dev_backend final : public q4::backend {
         seqs_[(size_t) s].draft_vocab = 0;
         seqs_[(size_t) s].miss_floor  = 0;
         seqs_[(size_t) s].hit_streak  = 0;
+        seqs_[(size_t) s].miss_streak = 0;
         pages_->truncate(s, 0);
         upload_pages(false);
         for (const dev_part & pt : parts_) {
@@ -5753,6 +6020,15 @@ class dev_backend final : public q4::backend {
     void upload_step_record(const dev_part & pt, const q4_step & st, const uint8_t * rec, const q4_launch & l,
                             uint8_t * dst, bool skip_ple = false) {
         const q4_step_layout & lay = builder_->layout();
+        if (n_dev_ == 1 && st.off_out != lay.off_out) {
+            const size_t cbytes = (size_t) st.off_out + (size_t) st.n_out * sizeof(int32_t);
+            ops_->copy(l, dst, rec, cbytes);
+            if (pt.has_mtp && lay.dims.mtp_embd && (st.flags & q4_step_embd) == 0 && (st.flags & q4_step_tok_rows) != 0) {
+                ops_->copy(l, dst + lay.off_mtp_embd, rec + lay.off_mtp_embd,
+                           (size_t) st.T * (size_t) lay.dims.n_embd * sizeof(float));
+            }
+            return;
+        }
         if (!skip_ple && (st.T <= 0 || (n_dev_ == 1 && st.T * 2 >= lay.dims.T_cap))) {
             ops_->copy(l, dst, rec, lay.bytes);
             return;
@@ -5882,10 +6158,17 @@ class dev_backend final : public q4::backend {
         }
         if (S.draft_vocab > 0 && S.draft_vocab < V && norm_last) {
             if (last >= S.draft_vocab) {
-                S.miss_floor = std::max(S.miss_floor, round_step(last + 1));
+                ++S.miss_streak;
+                if (S.miss_streak >= 2) {
+                    S.miss_floor = std::max(S.miss_floor, round_step(last + 1));
+                }
                 S.hit_streak = 0;
-            } else if (S.miss_floor > 0) {
-                if (++S.hit_streak >= 64) {
+            } else {
+                ++S.hit_streak;
+                if (S.hit_streak >= 8) {
+                    S.miss_streak = 0;
+                }
+                if (S.miss_floor > 0 && S.hit_streak >= 16) {
                     S.miss_floor = 0;
                     S.hit_streak = 0;
                 }

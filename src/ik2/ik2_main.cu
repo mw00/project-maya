@@ -13317,8 +13317,11 @@ void check_hardware(int n_gpu, bool serve) {
         if ((std::string(",") + MAYA_HIP_ARCHS + ",").find("," + arch + ",") == std::string::npos)
             refuse("this build has no kernels for " + gpu + ": it is built for " + MAYA_HIP_ARCHS +
                    " (add " + arch + " to CMAKE_HIP_ARCHITECTURES and rebuild)");
-        if (arch.rfind("gfx11", 0) != 0 && arch.rfind("gfx12", 0) != 0 && !force)   // (the matrix-core prompt paths)
-            refuse(gpu + ": maya-ik2 on AMD needs an RDNA 3 / 3.5 / 4 GPU (gfx11 / gfx12)" + run_anyway);
+        const bool arch_ok = arch == "gfx1030" || arch == "gfx1031" ||
+                             arch.rfind("gfx11", 0) == 0 || arch.rfind("gfx12", 0) == 0;
+        if (!arch_ok && !force)
+            refuse(gpu + ": maya-ik2 on AMD needs an RDNA 2 (gfx1030 / gfx1031) or RDNA 3 / 3.5 / 4 GPU (gfx11 / gfx12)" +
+                   run_anyway);
 #else
         const std::string gpu = "GPU " + std::to_string(d) + " (" + p.name + ", sm_" + std::to_string(p.major) +
                                 std::to_string(p.minor) + ")";
@@ -13335,12 +13338,17 @@ void check_hardware(int n_gpu, bool serve) {
 #endif
         // (a card that does not hold every expert takes the offload path: a tier of them in VRAM, the rest in RAM;
         //  under 7 GiB - an 8 GB card's - the dense weights, the caches and the smallest tier do not fit beside)
-#ifdef MAYA_USE_HIP   // (AMD: a discrete card from 12 GB - 11 GiB - on the offload path; an APU as before, 22 GiB)
-        if (p.totalGlobalMem < ((p.integrated ? 22ull : 11ull) << 30) && !force) {
+#ifdef MAYA_USE_HIP   // (AMD: a discrete card from 12 GB - 11 GiB - on the offload path; RX 6700 XT / RX 9060 XT
+                      //  (gfx1031 / gfx1200) allow 8 GB - 7 GiB - for Inkling 2 Mini, not validated yet; APU: 22 GiB)
+        const bool vram_8g_ok = !p.integrated && n_gpu == 1 && (arch == "gfx1031" || arch == "gfx1200");
+        const uint64_t min_vram = p.integrated ? (22ull << 30) : vram_8g_ok ? (7ull << 30) : (11ull << 30);
+        if (p.totalGlobalMem < min_vram && !force) {
             char m[64];
             std::snprintf(m, sizeof m, "%.1f GB", (double) p.totalGlobalMem / 1e9);
             refuse(gpu + " has " + m + ", Inkling 2 needs " +
-                   (p.integrated ? "24 GB of the APU's memory" : "an AMD card of 12 GB or more") + run_anyway);
+                   (p.integrated ? "24 GB of the APU's memory"
+                    : vram_8g_ok ? "an AMD card of 8 GB or more"
+                                 : "an AMD card of 12 GB or more") + run_anyway);
         }
 #else
         if (p.totalGlobalMem < (7ull << 30) && !force) {
@@ -14791,6 +14799,31 @@ int main(int argc, char** argv) {
         if (g_apu && off_set != 1) g_off_want = false;
 #endif
         if (g_off_want) g_dense_q8 = true;
+#ifdef MAYA_USE_HIP
+        {   // On an 8 GB AMD card (gfx1031 / gfx1200, not validated yet), fail to load cleanly if the model is too large
+            // (e.g. Inkling 2 Small) or the free VRAM cannot hold dense weights, cache and work buffers.
+            const bool force = getenv("IK2_UNSUPPORTED") && std::atoi(getenv("IK2_UNSUPPORTED"));
+            if (!g_apu && tot0 < (11ull << 30) && !force) {
+                if (exp_b > (50ull << 30)) {
+                    char m[160];
+                    std::snprintf(m, sizeof m,
+                                  "Inkling 2 Small needs an AMD card of 12 GB or more (this card has %.1f GB)",
+                                  (double) tot0 / 1e9);
+                    if (serve) std::printf("NOTE maya-ik2: %s\n", m), std::fflush(stdout);
+                    die(m);
+                }
+                if (dense_b + kv_b + reserve > fr0) {
+                    char m[220];
+                    std::snprintf(m, sizeof m,
+                                  "not enough free VRAM to load cleanly: needs %.2f GiB for dense weights, K/V cache "
+                                  "and work buffers, %.2f GiB free (try a smaller --ctx)",
+                                  (dense_b + kv_b + reserve) / 1073741824.0, fr0 / 1073741824.0);
+                    if (serve) std::printf("NOTE maya-ik2: %s\n", m), std::fflush(stdout);
+                    die(m);
+                }
+            }
+        }
+#endif
         std::printf("experts %.1f GiB, dense weights %.1f GiB as blocks, K / V cache %.1f GiB, %.1f GiB free: %s\n",
                     exp_b / 1073741824.0, dense_b / 1073741824.0, kv_b / 1073741824.0, fr0 / 1073741824.0,
                     fits && !g_off_want ? "every expert stays in VRAM"

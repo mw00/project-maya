@@ -216,23 +216,23 @@ function ContextCard({m}) {
 // and its n-gram table's read time (DeepSeek's key names; no RAM tier to promote from, nothing read from the SSD)
 const TIER_SETS = {
   glm: [
-    {key: "ram_fetch", label: "From RAM", unit: "/tok", digits: 2, tone: "info", sub: "experts pulled over PCIe from RAM"},
+    {key: "ram_fetch", label: "Stored in RAM · run on the GPU", unit: "/tok", digits: 2, tone: "info", sub: "experts pulled over PCIe from RAM"},
     {key: "disk", label: "From SSD", unit: "/tok", digits: 2, tone: "warn", sub: "experts read from the SSD"},
     {key: "promo", label: "Promoted", unit: "/tok", digits: 2, sub: "experts moved into VRAM"},
   ],
   ds4: [
-    {key: "ram_fetch", label: "From RAM", unit: "/tok", digits: 2, tone: "info", sub: "experts the CPU computed from RAM"},
+    {key: "ram_fetch", label: "Run on the CPU", unit: "/tok", digits: 2, tone: "info", sub: "experts the CPU computed from RAM"},
     {key: "disk", label: "From SSD", unit: "/tok", digits: 2, tone: "warn", sub: "experts read from the SSD"},
     {key: "promo", label: "Promoted", unit: "/tok", digits: 2, sub: "experts moved into VRAM"},
     {key: "engram_ms", label: "N-gram memory", unit: " ms/tok", digits: 2, sub: "n-gram lookups"},
   ],
   mm3: [
-    {key: "ram_fetch", label: "From RAM", unit: "/tok", digits: 2, tone: "info", sub: "experts the CPU computed from pinned RAM"},
+    {key: "ram_fetch", label: "Run on the CPU", unit: "/tok", digits: 2, tone: "info", sub: "experts the CPU computed from pinned RAM"},
     {key: "disk", label: "From SSD", unit: "/tok", digits: 2, tone: "warn", sub: "experts read from the SSD"},
     {key: "promo", label: "Promoted", unit: "/tok", digits: 2, sub: "experts copied into the VRAM cache"},
   ],
   hy4: [
-    {key: "cpu", label: "On the CPU", unit: "/tok", digits: 2, tone: "info", sub: "experts the CPU computed from RAM"},
+    {key: "cpu", label: "Run on the CPU", unit: "/tok", digits: 2, tone: "info", sub: "experts the CPU computed from RAM"},
     {key: "engram_ms", label: "N-gram memory", unit: " ms/tok", digits: 2, sub: "the n-gram table's read time"},
   ],
   // the maya engine's Qwen path (CYBER-FROST, Qwen3.8-Flash-Next): the CPU computes the experts VRAM does not hold, from
@@ -240,15 +240,15 @@ const TIER_SETS = {
   // the SSD (the engine cannot tell which); the drafts' windows count too
   qwen: [
     {key: "promo", label: "Promoted", unit: "/tok", digits: 2, sub: "completed expert moves into VRAM per generated token"},
-    {key: "ram_fetch", label: "From RAM", unit: "/tok", digits: 1, tone: "info", sub: "experts the CPU computed from RAM"},
+    {key: "ram_fetch", label: "Run on the CPU", unit: "/tok", digits: 1, tone: "info", sub: "experts the CPU computed from RAM"},
     {key: "disk", label: "From the model file", unit: "/tok", digits: 2, tone: "warn",
      sub: "experts read from the model file (page cache or SSD)"},
   ],
   // Inkling 2 (maya-ik2): every expert in VRAM (the resident path), or a tier of them with the rest in pinned RAM -
   // fetched over PCIe by the GPU or computed by the CPU lane (the offload path)
   ik2: [
-    {key: "ram_fetch", label: "From RAM", unit: "/tok", digits: 2, tone: "info", sub: "experts the GPUs copied from pinned RAM"},
-    {key: "cpu", label: "On the CPU", unit: "/tok", digits: 2, sub: "experts the CPU lane computed from RAM"},
+    {key: "ram_fetch", label: "Stored in RAM · run on the GPU", unit: "/tok", digits: 2, tone: "info", sub: "experts the GPUs copied from pinned RAM"},
+    {key: "cpu", label: "Run on the CPU", unit: "/tok", digits: 2, sub: "experts the CPU lane computed from RAM"},
   ],
   // Ling-3.2-air (maya-ling's STAT lines): the experts VRAM does not hold, taken from RAM (computed on the CPU or copied
   // to the GPU), those read from the SSD, and those moved into VRAM - a token

@@ -166,7 +166,7 @@ peer_route_multi_kernel(const PeerRouteArgs a) {
                 pw[i] = 0.0f;
                 pid[i] = -1;
             }
-            if (a.cpu_seq[t] != nullptr) *a.cpu_seq[t] = 0u;
+            if (a.cpu_seq[t] != nullptr) *a.cpu_seq[t] = s_seq | kSeqNoAddBit;
             pr->ne = 0;
         } else {
             double sum = 0.0;
@@ -200,7 +200,7 @@ peer_route_multi_kernel(const PeerRouteArgs a) {
                 pr->w[i] = 0.0f;
             }
             pr->ne = pne;
-            if (a.cpu_seq[t] != nullptr) *a.cpu_seq[t] = pne > 0 ? s_seq : 0u;
+            if (a.cpu_seq[t] != nullptr) *a.cpu_seq[t] = pne > 0 ? s_seq : (s_seq | kSeqNoAddBit);
         }
         __threadfence_system();
         pr->seq = s_seq;
@@ -292,13 +292,13 @@ peer_signal_done_kernel(PeerMailbox* __restrict__ mb, const uint32_t* __restrict
         s_seq = *base_seq_d + (uint32_t) (layer_idx * T + t);
     }
     __syncthreads();
-    if (s_ne <= 0) return;
-
-    const int n4 = n_embd >> 2;
-    const v4f* src = (const v4f*) (out_src_d + (size_t) t * (size_t) n_embd);
-    volatile v4f* dst = (volatile v4f*) mb->ans[t].part;
-    for (int i = tid; i < n4; i += blockDim.x) dst[i] = src[i];
-    __syncthreads();
+    if (s_ne > 0) {
+        const int n4 = n_embd >> 2;
+        const v4f* src = (const v4f*) (out_src_d + (size_t) t * (size_t) n_embd);
+        volatile v4f* dst = (volatile v4f*) mb->ans[t].part;
+        for (int i = tid; i < n4; i += blockDim.x) dst[i] = src[i];
+        __syncthreads();
+    }
     if (tid == 0) {
         __threadfence_system();
         mb->ans[t].seq = s_seq;
@@ -314,15 +314,18 @@ peer_wait_add_one_kernel(const unsigned int* __restrict__ seq_d, const glmf::Cpu
     const int tid = threadIdx.x;
     if (tid == 0) s_need = *seq_d;
     __syncthreads();
-    if (s_need == 0u) return;
+    const uint32_t need = s_need & ~kSeqNoAddBit;
+    const bool do_add = (s_need & kSeqNoAddBit) == 0u;
+    if (need == 0u) return;
     if (tid == 0) {
         const long long t0 = clock64();
-        while (r->seq != s_need) {
+        while (r->seq != need) {
             if ((clock64() - t0) > (1ll << 36)) break;
         }
         __threadfence_system();
     }
     __syncthreads();
+    if (!do_add) return;
     const int n4 = n_embd >> 2;
     const volatile v4f* src = (const volatile v4f*) r->part;
     v4f* dst = (v4f*) out;
@@ -338,16 +341,19 @@ peer_wait_add_rows_kernel(glmf::CpuWaitRows w, int n_embd) {
     const int r = blockIdx.x, tid = threadIdx.x;
     if (tid == 0) s_need = *w.seq[r];
     __syncthreads();
-    if (s_need == 0u) return;
+    const uint32_t need = s_need & ~kSeqNoAddBit;
+    const bool do_add = (s_need & kSeqNoAddBit) == 0u;
+    if (need == 0u) return;
     const glmf::CpuAnswer* a = (const glmf::CpuAnswer*) w.ans[r];
     if (tid == 0) {
         const long long t0 = clock64();
-        while (a->seq != s_need) {
+        while (a->seq != need) {
             if ((clock64() - t0) > (1ll << 36)) break;
         }
         __threadfence_system();
     }
     __syncthreads();
+    if (!do_add) return;
     const int n4 = n_embd >> 2;
     const volatile v4f* src = (const volatile v4f*) a->part;
     v4f* dst = (v4f*) w.out[r];

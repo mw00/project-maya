@@ -833,6 +833,29 @@ void test_builder_inputs() {
     CHECK(std::memcmp(r1 + h1.off_mtp_h, mh.data(), mh.size() * 4) == 0);
     // pools: q4tiny-full has kp = 4; cells 0..7 after the step: two complete pools, the second new
     CHECK(h1.n_pools == 2 && h1.pool0 == 1);
+    // Compare the active bytes of a compact verify step against an independent full-layout
+    // step. Cross a pool boundary and finish the compact PLE gather after the draft overlap.
+    q4_step_options short_opt;
+    short_opt.zero_tail = false;
+    short_opt.tok_rows  = true;
+    q4_step_builder short_b(*m, 8, false, short_opt, nullptr);
+    s.flags = 0;
+    s.mtp_h = nullptr;
+    c1 = c2 = cells;
+    const auto full = short_b.build(c1, s, r1);
+    const auto tiny = short_b.build(c2, s, r2, true, true);
+    short_b.predecode_last_ple();
+    short_b.finish_ple(s.T, r2);
+    CHECK(tiny.off_out < full.off_out);
+    CHECK(tiny.n_pools == 2 && tiny.pool0 == 1);
+    const size_t e = (size_t) m->hp().n_embd, rot = (size_t) short_b.layout().dims.n_rot;
+    CHECK(std::memcmp(r1 + full.off_tok, r2 + tiny.off_tok, s.T * 4) == 0);
+    CHECK(std::memcmp(r1 + full.off_pin, r2 + tiny.off_pin, s.T * 16) == 0);
+    CHECK(std::memcmp(r1 + full.off_rope, r2 + tiny.off_rope, s.T * rot * 4) == 0);
+    CHECK(std::memcmp(r1 + full.off_rope_pool, r2 + tiny.off_rope_pool, rot * 4) == 0);
+    CHECK(std::memcmp(r1 + full.off_embd, r2 + tiny.off_embd, s.T * e * 4) == 0);
+    CHECK(std::memcmp(r1 + full.off_ple, r2 + tiny.off_ple, s.T * e * 4) == 0);
+    CHECK(std::memcmp(r1 + full.off_out, r2 + tiny.off_out, s.n_out * 4) == 0);
     std::printf("inputs: %d bad steps refused with the cells unchanged, a foreign PLE cache refused; records equal "
                 "over different garbage\n",
                 n_bad);

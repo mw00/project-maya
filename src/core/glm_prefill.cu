@@ -1670,7 +1670,7 @@ bool Glm5Model::prefill_setup(std::string& err) {
     // 7.53 GB 5060, 110 MB free, failed on every GEMM of the chunk; the same card at 480 MB free ran them).  One
     // small GEMM of each kind now, while the pool is not allocated yet, and the pool's fill cannot take it away.
 #if defined(MAYA_USE_HIP)
-    if (!maya::kernels::glm_hip_rdna::hip_blas_ok()) {
+    if (!maya::kernels::glm_hip_rdna::hip_blas_ok() && maya::kernels::glm_hip_rdna::use_rdna_gemm(false)) {
         std::fprintf(stderr, "glm prefill: CUDA%d using built-in RDNA WMMA GEMMs (no rocBLAS overlay needed)\n", dev_);
     } else
 #endif
@@ -2104,6 +2104,8 @@ bool Glm5Model::vision_reclaim(std::string& err) {
 // resident (a device copy) or goes; a spare there leaves the spare table; the slots are kLent after this.
 bool Glm5Model::lend_tail(size_t limit, uint64_t& moved, uint64_t& dropped, std::string& err) {
     FastState* F = fast_;
+    // Drain any in-flight peer-mailbox decode work on Halo's peer_stream_ before prefill uses Halo's stream_ or lends VRAM.
+    F->helper.peer_sync();
     // background moves in flight land first and no new ones start (fast_boundary step 5): a slot with a copy on its
     // way would otherwise be lent under it
     F->bg_hold = true;
@@ -2304,6 +2306,7 @@ bool Glm5Model::prefill_return(std::string& err) {
     }
     // Integrated helper: absorb any VRAM experts parked in RAM during lending so decode never falls back to CPU/PCIe.
     if (F->helper.integrated() && F->helper_owned_d != nullptr) {
+        F->helper.peer_sync();
         bool changed = false;
         const int NE = g_.n_expert;
         for (int il = l0_; il < lt_; ++il) {
@@ -5298,7 +5301,10 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 const double dl = std::chrono::duration<double, std::milli>(tend - tp).count();
                 cudaEventSynchronize(S->ev_c1);
                 float landed = 0.0f, pc = 0.0f, pt = 0.0f;
-                if (cudaEventElapsedTime(&landed, S->ev_c0, S->ev_pready[pre_b]) == cudaSuccess &&
+                const bool pready_ok = cudaEventQuery(S->ev_pready[pre_b]) == cudaSuccess;
+                if (!pready_ok) (void) cudaGetLastError();
+                if (pready_ok &&
+                    cudaEventElapsedTime(&landed, S->ev_c0, S->ev_pready[pre_b]) == cudaSuccess &&
                     cudaEventElapsedTime(&pc, S->ev_c0, S->ev_c1) == cudaSuccess &&
                     cudaEventElapsedTime(&pt, S->ev_pstart, S->ev_pready[pre_b]) == cudaSuccess) {
                     const double cm = pt / pre_n;   // (the copies ran back to back from ev_pstart)

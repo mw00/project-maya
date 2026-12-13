@@ -70,14 +70,20 @@ Q4_DEV void q4k_attn_fast(const q4_item & it, unsigned char * lds, const q4a_att
     float *          qs = q4_lds_take<float>(p, (size_t) grp * 256u);
 #if defined(Q4_GPU_HIP)
     constexpr bool hip_q8_g8 = (GRP_C == 8 && KT_C == q4a_kv_q8_0);
+    constexpr bool cu_q8_g8  = false;
+#elif defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+    constexpr bool hip_q8_g8 = false;
+    constexpr bool cu_q8_g8  = (GRP_C == 8 && KT_C == q4a_kv_q8_0 && q4k_attn_fast_chunk == 16);
 #else
     constexpr bool hip_q8_g8 = false;
+    constexpr bool cu_q8_g8  = false;
 #endif
-    float *          ks = hip_q8_g8 ? nullptr : q4_lds_take<float>(p, 8u * 256u);
+    constexpr bool dir_q8_g8 = hip_q8_g8 || cu_q8_g8;
+    float *          ks = dir_q8_g8 ? nullptr : q4_lds_take<float>(p, 8u * 256u);
     float *          xs = q4_lds_take<float>(p, (size_t) grp * 32u);
     int *            cl = q4_lds_take<int>(p, 32u);
-    const uint8_t ** kr = hip_q8_g8 ? nullptr : q4_lds_take<const uint8_t *>(p, 32u);
-    const uint8_t ** vr = hip_q8_g8 ? nullptr : q4_lds_take<const uint8_t *>(p, 32u);
+    const uint8_t ** kr = dir_q8_g8 ? nullptr : q4_lds_take<const uint8_t *>(p, 32u);
+    const uint8_t ** vr = dir_q8_g8 ? nullptr : q4_lds_take<const uint8_t *>(p, 32u);
     float *          hv = q4_lds_take<float>(p, (size_t) 6 * (size_t) grp);
     float *ms = hv, *ls = hv + grp, *mc = hv + 2 * grp, *fa = hv + 4 * grp, *fb = hv + 5 * grp;
 
@@ -122,7 +128,7 @@ Q4_DEV void q4k_attn_fast(const q4_item & it, unsigned char * lds, const q4a_att
                 }
             }
             cl[tid] = cell;
-            if constexpr (!hip_q8_g8) {
+            if constexpr (!dir_q8_g8) {
                 kr[tid] = cell >= 0 ? q4a_k_row(a.kv, st.slot, cell, g) : nullptr;
                 vr[tid] = cell >= 0 ? q4a_v_row(a.kv, st.slot, cell, g) : nullptr;
             }
@@ -130,7 +136,48 @@ Q4_DEV void q4k_attn_fast(const q4_item & it, unsigned char * lds, const q4a_att
         q4_sync(it);
 
         // Q.K
-        if constexpr (hip_q8_g8) {
+        if constexpr (cu_q8_g8) {
+            // 0-ULP bit-exact 16-group direct Q8_0 Q.K: all 16 keys in 1 pass, zero ks SMEM, zero intermediate barriers.
+            // Keep q4_sum16 warp-uniform across both 16-lane halves of every 32-lane warp.
+            const int jj   = g16;
+            const int cell = (jj < nc) ? cl[jj] : -1;
+            float     kv[16];
+            if (cell >= 0) {
+                const int       b_id  = l16 >> 1;
+                const int       sub16 = (l16 & 1) * 16;
+                const uint8_t * bp    = q4a_k_row(a.kv, st.slot, cell, g) + (size_t) b_id * 34u;
+                const float     d     = q4_f16_to_f32(*reinterpret_cast<const uint16_t *>(bp));
+                Q4_UNROLL
+                for (int m = 0; m < 4; ++m) {
+                    const uint32_t qw = q4q_ld32h(bp + 2 + sub16 + 4 * m);
+                    kv[4 * m + 0]     = (float) (int) (int8_t) (qw & 0xffu) * d;
+                    kv[4 * m + 1]     = (float) (int) (int8_t) ((qw >> 8) & 0xffu) * d;
+                    kv[4 * m + 2]     = (float) (int) (int8_t) ((qw >> 16) & 0xffu) * d;
+                    kv[4 * m + 3]     = (float) (int) (int8_t) (qw >> 24) * d;
+                }
+            }
+            const int eoff = l16 * 16;
+            Q4_UNROLL
+            for (int h = 0; h < 8; ++h) {
+                float acc = 0.0f;
+                if (cell >= 0) {
+                    const float * qp = qs + h * 256 + eoff;
+                    Q4_UNROLL
+                    for (int m = 0; m < 4; ++m) {
+                        const q4f_w4 q4 = q4f_ld16(qp + 4 * m);
+                        acc = q4_fma(q4_as_f32(q4.v[0]), kv[4 * m + 0],
+                                     q4_fma(q4_as_f32(q4.v[1]), kv[4 * m + 1],
+                                            q4_fma(q4_as_f32(q4.v[2]), kv[4 * m + 2],
+                                                   q4_fma(q4_as_f32(q4.v[3]), kv[4 * m + 3], acc))));
+                    }
+                }
+                const float dv = q4_sum16(it, acc);
+                if (l16 == 0) {
+                    xs[h * 32 + jj] = (cell >= 0) ? (dv * a.scale) : ninf;
+                }
+            }
+            q4_sync(it);
+        } else if constexpr (hip_q8_g8) {
             // Wave-level direct Q8_0 Q.K: 8 waves process 8 keys in parallel (4 rounds for 32 keys),
             // each lane reads 8 int8s (64-bit load) + f16 scale directly from global KV and dots all 8 heads
             // with zero ks LDS and zero intermediate CTA barriers.
@@ -301,7 +348,7 @@ Q4_DEV void q4k_attn_fast(const q4_item & it, unsigned char * lds, const q4a_att
                 const int cell = cl[jj];
                 if (cell >= 0) {
                     float vv;
-                    if constexpr (hip_q8_g8) {
+                    if constexpr (dir_q8_g8) {
                         const uint8_t * bp = q4a_v_row(a.kv, st.slot, cell, g) + (size_t) (tid >> 5) * 34u;
                         vv = q4_f16_to_f32(*reinterpret_cast<const uint16_t *>(bp)) * (float) (int) (int8_t) bp[2 + (tid & 31)];
                     } else if constexpr (KT_C != 0xffffffffu) {
@@ -532,7 +579,7 @@ inline bool q4g_qsa_score_fast_supported(const q4a_qsa_sel & a) {
     return a.seq.T_cap >= 1 && a.seq.T_cap <= 8 && a.idim == 128 && a.ih == 4 && a.kv.kv_type == q4a_kv_q8_0;
 }
 void q4g_attn_prep_fast(q4g_stream_t s, const q4a_attn_prep & a);
-void q4g_qsa_score_fast(q4g_stream_t s, const q4a_qsa_sel & a, int32_t max_pools);
+void q4g_qsa_score_fast(q4g_stream_t s, const q4a_qsa_sel & a, int32_t max_pools, int n_cu = 0);
 inline bool q4g_qsa_pool_fast_supported(const q4a_qsa_pool & a) {
     return a.seq.T_cap >= 1 && a.seq.T_cap <= 8 && a.idim == 128 && a.kv.kv_type == q4a_kv_q8_0 &&
            (a.n_rot == 0 || a.n_rot == 64 || a.n_rot == 128 || a.n_rot == 256);

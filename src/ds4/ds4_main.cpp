@@ -4413,7 +4413,11 @@ int main(int argc, char** argv) {
     //  two stretches changes the arithmetic an expert runs in (measured, TP2, eager against eager: with swaps
     //  free the two stretches of one state diverge ~3 of 8 times, with the swap rule beyond every expert's heat
     //  0 of 8) - the check compares engines, not placements.  Set here, before the engine reads the rule)
+#if defined(_WIN32)
+    if (graphs_check > 0) _putenv_s("DS4_CACHE_MARGIN", "1e9");
+#else
     if (graphs_check > 0) setenv("DS4_CACHE_MARGIN", "1e9", 1);
+#endif
     maya::ds4::Model m;
     std::string err;
     o.lookup = suffix_draft > 0;   // (its verify windows' buffers, with no drafter too)

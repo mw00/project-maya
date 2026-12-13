@@ -59,6 +59,11 @@ struct q4a_router {
     // The slots the prefill dispatch uses (4.7): 0 means k0. The router counts k_il slots when counts is set, as
     // q4k_moe_count does, so the two agree.
     int32_t k_il = 0;
+    // Optional fused shared-input FITQ rot_a8 hint for the immediately following moe_up (parallel CTA execution).
+    const float *              rot_x    = nullptr;
+    int32_t                    rot_ldx  = 0;
+    const q4_fitq_slice_desc * rot_fitq = nullptr;
+    int32_t                    rot_k    = 0;
 };
 
 // The routed experts, the combine and the prefill dispatch. gate_up is the merged [gate | up] expert tensor (rows

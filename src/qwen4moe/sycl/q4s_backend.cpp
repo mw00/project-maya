@@ -1595,6 +1595,25 @@ std::unique_ptr<q4_dev_ops> make_gpu_dev_ops(const gpu_backend_options & opt) {
     return std::unique_ptr<q4_dev_ops>(new q4s_ops(opt.devices));
 }
 
+std::vector<q4_dev_info> probe_gpu_devices() {
+    std::vector<q4_dev_info> out;
+    try {
+        auto devs = sycl::device::get_devices(sycl::info::device_type::gpu);
+        int  idx  = 0;
+        for (const auto & d : devs) {
+            q4_dev_info di;
+            di.index      = idx++;
+            di.backend    = "sycl";
+            di.name       = d.get_info<sycl::info::device::name>();
+            di.mem_total  = d.get_info<sycl::info::device::global_mem_size>();
+            di.integrated = d.get_info<sycl::info::device::host_unified_memory>();
+            out.push_back(std::move(di));
+        }
+    } catch (...) {
+    }
+    return out;
+}
+
 std::unique_ptr<backend> make_gpu_backend(const model & m, const gpu_backend_options & opt) {
     return make_dev_backend(m, opt, make_gpu_dev_ops(opt));
 }

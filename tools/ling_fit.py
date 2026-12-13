@@ -59,10 +59,10 @@ HEADROOM_GIB = 1.25  # matches Model::Model headroom (absorbs optional MTP dense
 RAM_SPARE_GIB = 8.0
 MIN_VRAM_GIB = 7.5   # 8 GB class card minimum (zero-expert VRAM pool works)
 MIN_CC = 70          # Volta / Turing+ (sm_70+)
-# AMD (HIP, Linux): wave32 RDNA 3 / 3.5 / 4 (gfx11 / gfx12), the HIP build's own family - run on a Gorgon Halo's
-# Radeon 8065S (gfx1151), and with the layers split over three Radeon RX 7900 XTX (gfx1100); several cards are
-# discrete ones (an APU, whose memory is the RAM, runs alone)
-AMD_ARCHS = ("gfx11", "gfx12")
+# AMD (HIP, Linux): wave32 RDNA 2 (gfx1030 / gfx1031, portable kernels) and RDNA 3 / 3.5 / 4 (gfx11 / gfx12), the
+# HIP build's own family - run on a Gorgon Halo's Radeon 8065S (gfx1151), and with the layers split over three Radeon
+# RX 7900 XTX (gfx1100); several cards are discrete ones (an APU, whose memory is the RAM, runs alone)
+AMD_ARCHS = ("gfx1030", "gfx1031", "gfx11", "gfx12")
 
 # Neutral fallback sizing when no local GGUF file size is supplied (maintainers add official quants in download.json).
 DEFAULT_EXPERTS_GIB = 52.0
@@ -302,8 +302,9 @@ def unsupported(backend: str, win: bool, gpus: list[dict], ram_gb: float = 0.0, 
                     "one GPU (--gpu N)")
         for g in gpus:                                 # (every card the layers are split over)
             if not str(g.get("arch") or "").startswith(AMD_ARCHS):
-                return ("Ling-3.2-air on AMD needs a Radeon RX 7000 / 9000, a Radeon PRO W7000 / AI PRO R9700 or a "
-                        "Ryzen AI Max (Strix / Gorgon Halo) GPU - RDNA 3, 3.5 or 4 (gfx11 / gfx12); other AMD GPUs "
+                return ("Ling-3.2-air on AMD needs a Radeon RX 6700 XT / 6800 / 6900, RX 7000 / 9000, a Radeon PRO "
+                        "V620 / W6800 / W7000 / AI PRO R9700 or a Ryzen AI Max (Strix / Gorgon Halo) GPU - RDNA 2 "
+                        "(gfx1030 / gfx1031) or RDNA 3, 3.5 or 4 (gfx11 / gfx12); other AMD GPUs "
                         "are not supported by its engine yet" +
                         (f" ({g.get('name', '?')} is {g.get('arch') or 'unknown'})" if len(gpus) > 1 else ""))
             v = float(g.get("vram_gb") or 0)

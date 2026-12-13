@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -56,7 +57,7 @@ class VswhereDiscovery(unittest.TestCase):
         which.assert_called_once_with("vswhere.exe")
         self.assertEqual(out.call_args.args[0], [
             str(self.standalone), "-all", "-prerelease", "-products", "*",
-            "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-format", "json"])
+            "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64", "-utf8", "-format", "json"])
 
     def test_installer_copy_stays_first(self):
         self.default.parent.mkdir(parents=True)
@@ -161,6 +162,37 @@ class VswhereDiscovery(unittest.TestCase):
         (self.vs2022 / "VC/Auxiliary/Build/vcvars64.bat").unlink()
         result, _, _ = self.find()
         self.assertIsNone(result)
+
+    def test_non_utf8_vswhere_output_does_not_crash(self):
+        # Issue #1695: localised Windows (GBK, German) vswhere bytes must not raise UnicodeDecodeError or return None.
+        payload = json.dumps([{
+            "installationPath": str(self.vs2022),
+            "installationVersion": "17.12.35707.178",
+            "displayName": "Visual Studio 生成工具 2022",
+            "description": "使用 C++ 的桌面开发",
+        }], ensure_ascii=False).encode("gbk")
+        seen = []
+
+        def fake_run(cmd, **kwargs):
+            seen.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout=payload, stderr=b"")
+
+        with patch.dict(os.environ, {"ProgramFiles(x86)": str(self.program_files)}), \
+                patch.object(S.shutil, "which", return_value=str(self.standalone)), \
+                patch.object(S.subprocess, "run", side_effect=fake_run):
+            result = S.find_vcvars()
+        self.assertEqual(result, self.vs2022 / "VC/Auxiliary/Build/vcvars64.bat")
+        self.assertIn("-utf8", seen[0])
+
+        # Also verify out() directly handles CP1252/CP850 bytes and None stdout without crashing.
+        german = b"Visual Studio Community 2022 \xfcberpr\xfcfen\r\n"
+        with patch.object(S.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=german, stderr=b"")):
+            decoded = S.out(["fake"])
+        self.assertIsInstance(decoded, str)
+        self.assertIn("Visual Studio Community 2022", decoded)
+        self.assertNotIn("\r", decoded)
+        with patch.object(S.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=None, stderr=b"")):
+            self.assertEqual(S.out(["fake"]), "")
 
 
 class ToolsetChoice(unittest.TestCase):
