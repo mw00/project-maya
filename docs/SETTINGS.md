@@ -1353,12 +1353,15 @@ The `DS4_STORE_*` settings go in a config's `"env"`, or as `MAYA_DS4_STORE_*` in
 | `DS4_STORE_SPLIT` | 1 | `0`: a token waits for all its reads, then computes its experts at once |
 | `DS4_STORE_FLOW` | 1 | `0`: a prompt's chunks read every expert from the files, as without the store |
 | `DS4_STORE_AHEAD` | 0 | `1`: the lookahead's guesses for the next layers are read into the store behind every demand read, a guess still queued once the token is past its layer dropped. Off: with the store the guesses are not read at all (never into the page cache) |
+| `DS4_STORE_PIN` | 0 | `1` (opt-in, single discrete GPU with PCIe lane): GPU-pin and map store chunks for zero-copy PCIe streaming in place; unpinned store experts stay on the CPU lane, and runtime pin/unmap work is deferred to `begin_request()` after stream sync so `watch()` never deadlocks with GPU spin-wait kernels |
+| `DS4_STORE_PIN_GB` | store budget | cap in GB on how much of the store `DS4_STORE_PIN=1` pins |
+| `DS4_PIN_HEADROOM_GB` | 10 | Windows (`DS4_STORE_PIN=1`): live available physical RAM headroom kept unpinned alongside the 75% total-RAM WDDM pin guard |
 | `DS4_STORE_UNBUFFERED` | 0 | Windows: `1` reads with `FILE_FLAG_NO_BUFFERING`, a handle a reading thread; Windows' unbuffered reads of a file the engine also maps take a slow path, so measure it first |
 | `MAYA_DS4_AHEAD_EXL3` | 0 | (the lookahead, not the store) `1`: an EXL3 pack read in place (`--mmap-experts on`) gets the decode's lookahead too - the next layer's guessed experts that the CPU lane will read from the files are read ahead (each its file region) while this layer computes, as a GGUF's are; the same outputs. Off: an EXL3 pack's experts are read when the CPU lane computes them (`DS4_AHEAD_EXL3=1` works too) |
 
 Not taken over from the design this follows, as they measured as losses there: filling the store in the background
-after the model is ready, the GPU reading the store's slots in place over PCIe, and filling it after each prompt with
-the prompt's experts.
+after the model is ready and filling it after each prompt with the prompt's experts (zero-copy GPU pulls from the store
+are opt-in via `DS4_STORE_PIN=1` above).
 
 To measure it against the page cache (one model, the same prompts, both ways): a GGUF set larger than the RAM, e.g. the
 2.25 bpw set, the engine started in a memory cgroup (`systemd-run --user --scope -p MemoryMax=64G ...`) with the page

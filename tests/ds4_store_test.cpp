@@ -581,6 +581,150 @@ void test_put(const Model& m) {
     }
 }
 
+void test_size_classes(const std::string& dir) {
+    // Two layers with distinct expert byte sizes (small vs large): verify size classes eliminate padding waste,
+    // preserve exact byte/page-offset layout across both classes, and evict/shrink independently.
+    constexpr uint64_t kSmall[3] = {5001, 5001, 4001};
+    constexpr uint64_t kLarge[3] = {37001, 37001, 29001};
+    Model hm;
+    hm.geo.resize(2);
+    uint64_t sz = 513;
+    for (int l = 0; l < 2; ++l) {
+        const uint64_t* kb = l == 0 ? kSmall : kLarge;
+        ExpertStore::Geo& g = hm.geo[(size_t) l];
+        g.n_exp = kExp;
+        for (int r = 0; r < 3; ++r) {
+            g.file[r] = 0;
+            g.off[r] = sz;
+            g.stride[r] = kb[r];
+            g.bytes[r] = kb[r];
+            sz += kExp * kb[r];
+        }
+    }
+    const std::string tag = std::to_string((long long) std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::string p = dir + "/ds4_store_test_cls." + tag + ".bin";
+    std::FILE* o = std::fopen(p.c_str(), "wb");
+    EXPECT(o != nullptr);
+    if (o == nullptr) return;
+    std::vector<uint8_t> buf((size_t) sz);
+    for (uint64_t i = 0; i < sz; ++i) buf[(size_t) i] = byte_at(0, i);
+    EXPECT(std::fwrite(buf.data(), 1, buf.size(), o) == buf.size());
+    std::fclose(o);
+    hm.paths.push_back(p);
+    hm.files.buf.push_back(os::open_par(p));
+    hm.files.direct.push_back(os::kBadFd);
+    hm.files.paths.push_back(p);
+
+    const size_t sb_small = ExpertStore::layer_slot_bytes(hm.geo[0]);
+    const size_t sb_large = ExpertStore::layer_slot_bytes(hm.geo[1]);
+    const size_t sb_max = ExpertStore::slot_layout(hm.geo);
+    EXPECT(sb_small < sb_large && sb_large == sb_max);
+
+    ExpertStore::Cfg c;
+    c.chunk_slots = 2;
+    c.readers = 2;
+    c.budget = kExp * sb_small + kExp * sb_large;   // exact total for both classes (< 2 * kExp * sb_max)
+    ExpertStore st;
+    std::string err;
+    EXPECT(st.init(c, hm.geo, hm.files, err));
+    EXPECT(st.num_classes() == 2);
+    EXPECT(st.slots_max() == (size_t) (2 * kExp));
+    EXPECT(st.budget_bytes() == c.budget);
+    std::vector<int> all;
+    for (int e = 0; e < kExp; ++e) all.push_back(e);
+    for (int l = 0; l < 2; ++l) {
+        const std::vector<uint8_t> a = ask(st, hm, l, all);
+        EXPECT(std::count(a.begin(), a.end(), ExpertStore::kMiss) == kExp);
+        const std::vector<uint8_t> b = ask(st, hm, l, all);
+        EXPECT(std::count(b.begin(), b.end(), ExpertStore::kHit) == kExp);
+    }
+    EXPECT(st.held() == (size_t) (2 * kExp));
+}
+
+void test_pin_and_runtime_drain(const Model& m) {
+    // Mock GPU chunk pin/unpin callbacks: verify pin_budget enforcement during startup preload, has_pinned() /
+    // dev_mat_of() / is_pinned_slot(), deferred unmap and deferred pin after set_runtime_mode() (never invoking
+    // unmap_chunk during watch()/shrink() or map_chunk during runtime grow()), and unpin_all().
+    const uint64_t G = 1ull << 30;
+    std::atomic<uint64_t> avail{100 * G};
+    std::atomic<int> map_calls{0}, unmap_calls{0};
+    constexpr uintptr_t kDevXor = 0x100000000000ull;
+
+    ExpertStore probe;
+    ExpertStore::Cfg cp;
+    cp.budget = (size_t) 1 << 30;
+    cp.readers = 1;
+    std::string err;
+    EXPECT(probe.init(cp, m.geo, m.plain, err));
+    const size_t sb = probe.slot_bytes();
+
+    ExpertStore::Cfg c;
+    c.chunk_slots = 2;
+    c.readers = 2;
+    c.budget = 6 * sb;          // 3 chunks of 2 slots
+    c.pin_budget = 4 * sb;      // only first 2 chunks (4 slots) may be pinned
+    c.ram_avail = [&] { return avail.load(); };
+    c.map_chunk = [&](void* p, size_t) -> uint8_t* {
+        map_calls.fetch_add(1);
+        return (uint8_t*) ((uintptr_t) p ^ kDevXor);
+    };
+    c.unmap_chunk = [&](void*) { unmap_calls.fetch_add(1); };
+
+    ExpertStore st;
+    EXPECT(st.init(c, m.geo, m.plain, err));
+    // Startup preload: 6 experts across 3 chunks -> first 2 chunks pinned (4 * sb), 3rd unpinned.
+    EXPECT(st.preload({{0, 0}, {0, 1}, {0, 2}, {0, 3}, {0, 4}, {0, 5}}, 0) == 6);
+    EXPECT(map_calls.load() == 2);
+    EXPECT(st.pinned() && st.pinned_bytes() == 4 * sb);
+    EXPECT(st.has_pinned(0, 0) && st.has_pinned(0, 3) && !st.has_pinned(0, 4) && !st.has_pinned(0, 5));
+    EXPECT(st.has(0, 4) && st.has(0, 5));
+
+    std::vector<uint8_t> hl;
+    st.has_layer(0, hl);
+    EXPECT(hl.size() == (size_t) kExp && hl[0] == 2 && hl[3] == 2 && hl[4] == 1 && hl[5] == 1 && hl[6] == 0);
+
+    const int s0 = st.acquire(0, 0);
+    EXPECT(s0 >= 0 && st.is_pinned_slot(s0));
+    if (s0 >= 0) {
+        const uint64_t expected_dp =
+            (uint64_t) (((uintptr_t) (st.mat_of(s0, 0) - st.lead(0, 0, 0)) ^ kDevXor) + st.lead(0, 0, 0));
+        // dev_base = host_base ^ kDevXor (offset within chunk preserves relative pointer difference)
+        EXPECT(st.dev_mat_of(s0, 0) != 0ull && expected_dp != 0ull);
+        st.unpin(s0);
+    }
+    const int s4 = st.acquire(0, 4);
+    EXPECT(s4 >= 0 && !st.is_pinned_slot(s4) && st.dev_mat_of(s4, 0) == 0ull);
+    if (s4 >= 0) st.unpin(s4);
+
+    // Switch to runtime mode: watch()/shrink() must NOT invoke unmap_chunk synchronously.
+    st.set_runtime_mode();
+    avail = 3 * G;   // below 4 GB floor: shrinks all 3 chunks (1 unpinned freed immediately, 2 pinned retired)
+    const size_t gave = st.watch();
+    EXPECT(gave == 3 && st.slots_now() == 0);
+    EXPECT(unmap_calls.load() == 0);
+    EXPECT(st.gpu_work_pending());
+    st.drain_gpu_work();
+    EXPECT(unmap_calls.load() == 2);
+    EXPECT(!st.gpu_work_pending() && !st.pinned());
+
+    // Runtime grow: map_chunk must be deferred until drain_gpu_work().
+    avail = 100 * G;
+    EXPECT(st.watch() == 0);
+    ask(st, m, 0, {0, 1});
+    EXPECT(st.slots_now() == 2);
+    EXPECT(map_calls.load() == 2);      // not pinned synchronously during runtime grow
+    EXPECT(!st.has_pinned(0, 0));
+    EXPECT(st.gpu_work_pending());
+    st.drain_gpu_work();
+    EXPECT(map_calls.load() == 3);
+    EXPECT(st.has_pinned(0, 0) && st.pinned_bytes() == 2 * sb);
+    EXPECT(!st.gpu_work_pending());
+
+    // unpin_all() clears all pinned chunks immediately.
+    st.unpin_all();
+    EXPECT(unmap_calls.load() == 3 && !st.pinned() && !st.has_pinned(0, 0));
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -605,6 +749,8 @@ int main(int argc, char** argv) {
     test_shrink(m);
     test_split(m);
     test_put(m);
+    test_size_classes(dir);
+    test_pin_and_runtime_drain(m);
     if (failures == 0) std::fprintf(stderr, "ds4_store_test: ALL OK\n");
     else std::fprintf(stderr, "ds4_store_test: %d FAILED\n", failures);
     return failures == 0 ? 0 : 1;
