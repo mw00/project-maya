@@ -31,6 +31,7 @@
 #include "ik2_pfx_copy.cuh"
 #include "ik2_pfx_cost.hpp"
 #ifndef MAYA_GPU_PORTABLE
+#include "ik2_layer_handoff.cuh"
 #include "ik2_pfx_half.cuh"
 #include "ik2_pfx_q8.cuh"
 #endif
@@ -581,6 +582,8 @@ uint8_t* g_stage = nullptr;   // a raw tensor on its way to its FP16 decode
 size_t g_stage_bytes = 0;
 
 bool g_dense_q8 = false;
+bool g_layer_local = false;
+constexpr int kLayerBoundary = 24;
 bool g_planar_q8 = false;   // IK2_PLANAR_Q8=1: re-quantize eligible dense blocks into planar Q8_0
 static int g_planar_q8_mats = 0;
 static long long g_planar_q8_more = 0;
@@ -2116,6 +2119,8 @@ struct DevCtx {
     cublasHandle_t blas = nullptr;
     Work W{};
     ExpertCache EC;
+    uint16_t* decode_weights = nullptr;
+    uint16_t* prefill_weights = nullptr;
 };
 std::vector<DevCtx> g_dev;
 Work& dev_work(int d) { return g_dev[d].W; }
@@ -2126,7 +2131,28 @@ void use_dev(int d) {
     CU(cudaSetDevice(d));
     g_cur = d;
     g_s = g_dev[d].s, g_cs = g_dev[d].cs, g_ev = g_dev[d].ev, g_blas = g_dev[d].blas;
+    if (g_layer_local) {
+        g_w16 = g_dev[d].decode_weights;
+        g_prefill_attn_f16 = g_dev[d].prefill_weights;
+    }
 }
+
+#ifndef MAYA_GPU_PORTABLE
+void* g_layer_state_host = nullptr;
+cudaEvent_t g_layer_state_ready[ik2::layer_handoff::kSpans][ik2::pfx_copy::kPipelinePieces]{};
+
+void layer_handoff(int rows, int width, int banks) {
+    if (banks != ik2::layer_handoff::kBanks || rows < 1 || (size_t) rows > dev_work(0).blk_ld ||
+        (size_t) rows > dev_work(1).blk_ld || !g_layer_state_host)
+        die("IK2_LAYER_LOCAL: invalid boundary state");
+    auto state = [width](const Work& W) {
+        return ik2::layer_handoff::State{W.h, W.blocks, W.pos, W.blk_ld * width};
+    };
+    CU(ik2::layer_handoff::copy(state(dev_work(0)), state(dev_work(1)), rows, width, g_layer_state_host,
+                               g_layer_state_ready, g_dev[0].s, g_dev[1].s));
+    CU(cudaSetDevice(0));   // use_dev() owns the change of the engine's current device
+}
+#endif
 
 // (kCand: sampling's candidates - the resident token path finds the largest logits on the device, g_cand; any other
 // path gives the logits as kLogits does and leaves g_cand.n at -1)
@@ -3887,6 +3913,7 @@ struct FastGraph {
     cudaGraphExec_t exec = nullptr;
 };
 FastGraph g_fgraph[4];      // by OutMode
+FastGraph g_layer_graph[2][4];  // layer-local: the first graph has no output head
 bool g_graph_full = false;  // the card has no device memory left for one more graph: no new ones, the launches go one by one
 // G's capture has ended: its graph instantiated.  False when the card has no device memory left for it (a graph's
 // executable holds device memory, and --parallel records one a set of conversations): then G stays empty, no graph is
@@ -6414,7 +6441,7 @@ static struct HipLprof {
 #endif
 
 // one token's launches: its embedding row in W.emb_h and its position in W.pos_h[0] (pinned host; copied first)
-void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
+void fast_token_launches(Model& M, Work& W, OutMode out_mode, int begin = 0, int end = -1) {
     const bool skip_fetch = g_off && g_offs.noplan && g_offs.all_resident && !g_graph && !g_lane;
 #ifdef MAYA_USE_HIP
     g_hip_lprof.setup(M.c.n_visit);
@@ -6435,9 +6462,11 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
     const float k_scale = c.qk_clip <= 28.0f ? 16.0f : 1.0f, v_scale = 32.0f;
     // the attention's key splits: fixed, so that the launches are the same at every position
     const int P_sl = std::min(128, std::max(1, (c.window + 63) / 64)), P_full = 128;
-    CU(cudaMemcpyAsync(W.tmp, W.emb_h, Cb, cudaMemcpyHostToDevice, g_s));
-    k::rms(W.tmp, M.embd_norm, 1, C, c.eps, W.h, g_s);
-    CU(cudaMemcpyAsync(W.pos, W.pos_h, 4, cudaMemcpyHostToDevice, g_s));
+    if (begin == 0) {
+        CU(cudaMemcpyAsync(W.tmp, W.emb_h, Cb, cudaMemcpyHostToDevice, g_s));
+        k::rms(W.tmp, M.embd_norm, 1, C, c.eps, W.h, g_s);
+        CU(cudaMemcpyAsync(W.pos, W.pos_h, 4, cudaMemcpyHostToDevice, g_s));
+    }
     // (KV streaming: the streamed visits' rows this token reads, a slot of the ring a few of the kernel's blocks -
     //  the first copies start now, under the layers before; a slot's next copy once its kernel is done.  Launched as
     //  they go: never inside a recorded graph)
@@ -6482,13 +6511,13 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
         while (next_copy < parts.size() && next_copy < (size_t) kKvRing) issue_copy();
     }
     auto blk = [&](int i) { return W.blocks + (size_t) i * W.blk_ld * C; };
-    int nb = 0, nb_pre = 0, n_bank = 0;
+    int nb = begin / c.block, nb_pre = 0, n_bank = 0;
 #ifdef MAYA_USE_HIP
     bool hip_pre_normed = false;
     bool hip_head_normed = false;
     bool hip_blk_saved = false;
 #endif
-    for (int vis = 0; vis < c.n_visit; ++vis) {
+    for (int vis = begin; vis < (end < 0 ? c.n_visit : end); ++vis) {
         const int l = M.V[vis].l;
 #ifndef MAYA_GPU_PORTABLE
         const bool send_peer = g_two.on && !(skip_local && g_decode_local_layers[l]);
@@ -9759,6 +9788,7 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
                 std::vector<int>* argmax_out) {
     const Config& c = M.c;
     Work& W = dev_work(0);
+    if (g_layer_local) use_dev(0);
     lend_check(M, pos + 1, true);
     wl_token(M);
     if (g_off) off_tables(M);
@@ -9781,6 +9811,27 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
             if (G.exec) cudaGraphExecDestroy(G.exec), cudaGraphDestroy(G.graph), G.exec = nullptr, G.graph = nullptr;
         g_fgraph_slot = g_slot_cur, g_fgraph_abl = abl::cur();
     }
+#ifndef MAYA_GPU_PORTABLE
+    if (g_layer_local) {
+        auto stage = [&](int device, int first, int last, OutMode output) {
+            Work& local = dev_work(device);
+            FastGraph& graph = g_layer_graph[device][(int) output];
+            if (g_graph && !graph.exec && !g_graph_full) {
+                CU(cudaStreamBeginCapture(g_s, cudaStreamCaptureModeThreadLocal));
+                fast_token_launches(M, local, output, first, last);
+                CU(cudaStreamEndCapture(g_s, &graph.graph));
+                graph_exec(graph);
+            }
+            if (graph.exec) CU(cudaGraphLaunch(graph.exec, g_s));
+            else fast_token_launches(M, local, output, first, last);
+        };
+        stage(0, 0, kLayerBoundary, OutMode::kNone);
+        layer_handoff(1, c.C, kLayerBoundary / c.block);
+        use_dev(1);
+        dev_work(1).pos_h[0] = pos;
+        stage(1, kLayerBoundary, c.n_visit, out_mode);
+    } else
+#endif
     if (!g_graph || g_kv_streaming) {   // (streamed visits: the copies follow the position - launched as they go)
 #ifdef MAYA_USE_HIP
         hip_mail_begin_tok(M);
@@ -9822,16 +9873,17 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
     g_hip_lprof.report(M, pos);
 #endif
     two_mail_check();
+    const Work& result = g_layer_local ? dev_work(1) : W;
     if (out_mode == OutMode::kArgmax) {
-        argmax_out->assign(1, W.argmax_h[0]);
+        argmax_out->assign(1, result.argmax_h[0]);
     } else if (out_mode == OutMode::kLogits) {
-        logits_out.insert(logits_out.end(), W.logits_h, W.logits_h + c.n_vocab);
+        logits_out.insert(logits_out.end(), result.logits_h, result.logits_h + c.n_vocab);
     } else if (out_mode == OutMode::kCand) {
-        if (W.cand_h[0] <= kCandCap) {
-            g_cand.n = W.cand_h[0], g_cand.idx = W.cand_h + 2, g_cand.val = (const float*) (W.cand_h + 2 + kCandCap);
+        if (result.cand_h[0] <= kCandCap) {
+            g_cand.n = result.cand_h[0], g_cand.idx = result.cand_h + 2, g_cand.val = (const float*) (result.cand_h + 2 + kCandCap);
         } else {   // (more than the buffer holds - logits flat past belief: the logits themselves, this once)
-            CU(cudaMemcpy(W.logits_h, W.logits, (size_t) c.n_vocab * 4, cudaMemcpyDeviceToHost));
-            logits_out.insert(logits_out.end(), W.logits_h, W.logits_h + c.n_vocab);
+            CU(cudaMemcpy(result.logits_h, result.logits, (size_t) c.n_vocab * 4, cudaMemcpyDeviceToHost));
+            logits_out.insert(logits_out.end(), result.logits_h, result.logits_h + c.n_vocab);
             g_cand.n = -1;
         }
     }
@@ -10928,6 +10980,13 @@ void refresh_cuda_backend() {
             graph = {};
         };
         for (auto& graph : g_fgraph) clear(graph);
+        if (g_layer_local) {
+            for (int d = 0; d < 2; ++d) {
+                CU(cudaSetDevice(d));
+                for (auto& graph : g_layer_graph[d]) clear(graph);
+            }
+            CU(cudaSetDevice(0));
+        }
         for (auto& row : g_bgraph)
             for (auto& graph : row) clear(graph);
         for (auto& entry : g_pgraph) clear(entry.second);
@@ -12107,16 +12166,23 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             const int from = g_cur;
             Work& F = dev_work(from);
             Work& Tn = dev_work(Ly.dev);
-            CU(cudaStreamSynchronize(g_dev[from].s));
-            CU(cudaMemcpyPeer(Tn.h, Ly.dev, F.h, from, TC * 4));
-            for (int i = 0; i < nb; ++i)
-                CU(cudaMemcpyPeer(Tn.blocks + (size_t) i * Tn.blk_ld * C, Ly.dev, F.blocks + (size_t) i * F.blk_ld * C,
-                                  from, TC * 4));
-            CU(cudaMemcpyPeer(Tn.pos, Ly.dev, F.pos, from, (size_t) T * 4));
-            // A hop inside a looped core's later pass: the layers over there read their messages from the pass before's
-            // bank, filled on this GPU - it goes along too (#1107). (lp_pre is written and read at core0 only.)
-            if (c.n_pass > 1 && M.V[vis].pass > 0 && n_bank > 0)
-                CU(cudaMemcpyPeer(Tn.lp_bank, Ly.dev, F.lp_bank, from, (size_t) n_bank * TC * 4));
+#ifndef MAYA_GPU_PORTABLE
+            if (g_layer_local) {
+                layer_handoff(T, C, nb);
+            } else
+#endif
+            {
+                CU(cudaStreamSynchronize(g_dev[from].s));
+                CU(cudaMemcpyPeer(Tn.h, Ly.dev, F.h, from, TC * 4));
+                for (int i = 0; i < nb; ++i)
+                    CU(cudaMemcpyPeer(Tn.blocks + (size_t) i * Tn.blk_ld * C, Ly.dev, F.blocks + (size_t) i * F.blk_ld * C,
+                                      from, TC * 4));
+                CU(cudaMemcpyPeer(Tn.pos, Ly.dev, F.pos, from, (size_t) T * 4));
+                // A hop inside a looped core's later pass: the layers over there read their messages from the pass before's
+                // bank, filled on this GPU - it goes along too (#1107). (lp_pre is written and read at core0 only.)
+                if (c.n_pass > 1 && M.V[vis].pass > 0 && n_bank > 0)
+                    CU(cudaMemcpyPeer(Tn.lp_bank, Ly.dev, F.lp_bank, from, (size_t) n_bank * TC * 4));
+            }
             use_dev(Ly.dev);
             Wp = &dev_work(g_cur);
             ECp = &dev_cache(g_cur);
@@ -12863,7 +12929,7 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
 
     // (enough tokens that a layer uses most of its experts; below, the misses copied after the routing cost less than
     // prefetching experts that turn out unused - a 119-token turn took 3.4 s with 2E, 1.9 s without)
-    const bool pf = (size_t) T * c.K >= (size_t) 8 * c.E;
+    const bool pf = !g_layer_local && (size_t) T * c.K >= (size_t) 8 * c.E;
     EC.scan = pf && !(getenv("IK2_SCAN") && !std::atoi(getenv("IK2_SCAN")));
     if (dual()) dev_cache(1).scan = EC.scan;
     // (under EP each GPU prefetches the experts it owns, by GPU 0's picks so far)
@@ -13084,6 +13150,14 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
     for (int vis = 0; vis < c.n_visit; ++vis) {   // (no loop here: a looped model's prompts go through forward())
         const int l = M.V[vis].l;
         Layer& Ly = bind_visit(M, vis);
+#ifndef MAYA_GPU_PORTABLE
+        if (g_layer_local && Ly.dev != g_cur) {
+            layer_handoff(T, C, nb);
+            use_dev(Ly.dev);
+        }
+#endif
+        Work& W = dev_work(g_cur);
+        ExpertCache& EC = dev_cache(g_cur);
         g_pf.start();
 #ifdef MAYA_USE_HIP
         if (pipe_pf1) {
@@ -13272,6 +13346,7 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
     if (dual()) dev_cache(1).scan = false;
 
     if (out_mode != OutMode::kNone) {
+        Work& W = dev_work(g_cur);
         g_pf.start();
         const int last = T - 1;
         k::ResStates st{};
@@ -14656,11 +14731,25 @@ int main(int argc, char** argv) {
     intel_defaults();   // (before the first device call: the driver's own settings)
 #endif
     check_hardware(n_gpu, serve);
+    if (const char* layers = getenv("IK2_LAYER_LOCAL"); layers && std::atoi(layers)) {
+#ifdef MAYA_GPU_PORTABLE
+        die("IK2_LAYER_LOCAL requires CUDA");
+#else
+        const auto enabled = [](const char* name) { const char* value = getenv(name); return value && std::atoi(value); };
+        if (n_gpu != 2 || g_par != 1 || drafting != "off" || enabled("IK2_EP") || enabled("IK2_TP") ||
+            g_kv_stream == 1 || !abl::path.empty())
+            die("IK2_LAYER_LOCAL requires two GPUs, one slot, resident KV and plain decoding without ablation");
+        g_layer_local = true;
+        g_dense_q8 = true;
+        g_fast_want = true;
+        g_kv_stream = 0;
+#endif
+    }
     // --gpus 2: the split (TwoGpu) - the engine runs as on one GPU (GPU 0), GPU 1 added to the token path at load;
     // IK2_EP=1 / IK2_TP=1: the older two-GPU modes on the cache path instead (IK2_UNSUPPORTED)
     // (--gpus N, three or more: the split over all of them - GPUs 1 .. N-1 each a further share of the experts)
-    if (n_gpu > 2 || (n_gpu == 2 && !(getenv("IK2_EP") && std::atoi(getenv("IK2_EP"))) &&
-                      !(getenv("IK2_TP") && std::atoi(getenv("IK2_TP"))))) {
+    if (!g_layer_local && (n_gpu > 2 || (n_gpu == 2 && !(getenv("IK2_EP") && std::atoi(getenv("IK2_EP"))) &&
+                                         !(getenv("IK2_TP") && std::atoi(getenv("IK2_TP")))))) {
         g_two.want = true;
         g_peer_want = n_gpu - 1;
         n_gpu = 1;
@@ -14898,6 +14987,8 @@ int main(int argc, char** argv) {
     // (a row of an expert is whole blocks of its type: checked per tensor below; 64 covers NVFP4 and Q8_0)
     if (c.D != 128 || c.H % c.KV || c.C % 64 || c.F % 64) die("unexpected shapes");
     const int n_sliding = (int) std::count(c.sliding.begin(), c.sliding.end(), true);
+    if (g_layer_local && (c.n_pass != 1 || c.n_layer != 48 || c.block != 6))
+        die("IK2_LAYER_LOCAL requires an unlooped 48-layer model with six-layer residual blocks");
     std::printf("maya-ik2: %d layers (%d sliding), %d experts (%d a token), width %d, vocab %d; %zu shards\n",
                 c.n_layer, n_sliding, c.E, c.K, c.C, c.n_vocab, S.files.size());
     if (c.n_pass > 1) {
@@ -15507,7 +15598,7 @@ int main(int argc, char** argv) {
     for (int l = 0; l < c.n_layer; ++l) {
         Layer& Ly = M.L[l];
         const std::string b = "blk." + std::to_string(l) + ".";
-        Ly.dev = dual() ? 0 : l * n_gpu / c.n_layer;
+        Ly.dev = g_layer_local ? (l >= kLayerBoundary) : dual() ? 0 : l * n_gpu / c.n_layer;
         use_dev(Ly.dev);
         Ly.sliding = c.sliding[l];
         auto sink_v = host_f32(S, b + "attn_sink_proj.weight", (size_t) c.H * C);
@@ -15718,14 +15809,16 @@ int main(int argc, char** argv) {
         Vi.h_attn = dalloc<float>(3 * C);
         Vi.h_mlp = dalloc<float>(3 * C);
     }
+    if (g_layer_local) use_dev(1);
     c.n_rows = (int) (S.info("output.weight")->elements() / C);
     M.out_w = load_mat(S, "output.weight", c.n_rows, (int) C);
     if (g_dense_q8) {   // (a layer's largest; the head's logits go a token at a time over its blocks)
         g_w16_n = (2 * HD + 2 * KD + (size_t) c.H * c.d_rel) * C;
         g_w16 = dalloc<uint16_t>(g_w16_n);
+        if (g_layer_local) g_dev[1].decode_weights = g_w16;
 #ifndef MAYA_GPU_PORTABLE
         const char* prefill_dense = getenv("IK2_PFX_DENSE_CACHE");
-        if (prefill_dense && std::atoi(prefill_dense) && g_cur == 0 && c.n_pass == 1 && !dual()) {
+        if (prefill_dense && std::atoi(prefill_dense) && (g_cur == 0 || g_layer_local) && c.n_pass == 1 && !dual()) {
             for (const Layer& layer : M.L)
                 g_prefill_attn_f16_n = std::max(g_prefill_attn_f16_n, prefill_attention_weights(layer).extra_values);
             if (g_prefill_attn_f16_n) {
@@ -15733,6 +15826,14 @@ int main(int argc, char** argv) {
                 std::printf("prompts: reuse dense FP16 projections across attention chunks (IK2_PFX_DENSE_CACHE=1, %.1f MiB extra)\n",
                             g_prefill_attn_f16_n * sizeof(uint16_t) / 1048576.0);
             }
+        }
+        if (g_layer_local) {
+            g_dev[1].prefill_weights = g_prefill_attn_f16;
+            use_dev(0);
+            g_dev[0].decode_weights = g_w16 = dalloc<uint16_t>(g_w16_n);
+            if (g_prefill_attn_f16_n)
+                g_dev[0].prefill_weights = g_prefill_attn_f16 = dalloc<uint16_t>(g_prefill_attn_f16_n);
+            use_dev(1);
         }
 #endif
 #ifdef MAYA_USE_HIP
@@ -15792,7 +15893,8 @@ int main(int argc, char** argv) {
     // (the resident path keeps every expert in VRAM, so no pinned host copy is needed: the experts go from where the
     //  files are mapped straight to their slots, and stay in the page cache for the next load - IK2_HOST=pinned: as
     //  for the other models)
-    const bool host_mmap = getenv("IK2_HOST") ? std::string(getenv("IK2_HOST")) == "mmap" : g_fast_want;
+    const bool host_mmap = g_layer_local ||
+                           (getenv("IK2_HOST") ? std::string(getenv("IK2_HOST")) == "mmap" : g_fast_want);
     // The offload path pins only the experts the VRAM tier does not hold (owner, v1.1.73): the layers' blocks only
     // reserved here (no RAM), the tier planned on the real free VRAM (EC.init), copied in from where the files are
     // mapped, then the rest read and pinned (below the warm) - an 8 GB card's tier is RAM a 16 GB PC does not need.
@@ -16105,7 +16207,13 @@ int main(int argc, char** argv) {
                 any_q6 = any_q6 || q6(*m);
                 for (int i = 0; i < m->nseg; ++i) any_q6 = any_q6 || q6(m->seg[i]);
             }
-        if (any_q6) k::q6k_cols_reserve();
+        if (any_q6) {
+            k::q6k_cols_reserve();
+            if (g_layer_local) {
+                DevScope first(0);
+                k::q6k_cols_reserve();
+            }
+        }
 #ifdef MAYA_USE_HIP
         if (!g_lane && !(getenv("IK2_Q6_RDNA") && !std::atoi(getenv("IK2_Q6_RDNA")))) k::q6k_rdna_set(1);
         if (!g_lane && !(getenv("IK2_RDNA_IQ_FAST") && !std::atoi(getenv("IK2_RDNA_IQ_FAST")))) {
@@ -16150,7 +16258,7 @@ int main(int argc, char** argv) {
                (g_tp ? S * c.F * 2 : 0);
     };
     if (d == 0) {
-        W.T_sup = 0;
+        W.T_sup = g_layer_local ? std::min(16384, ctx) : 0;
         if ((n_gpu == 1 || dual()) && c.n_pass == 1 && !g_fast_want && fr_sup >= (20ULL << 30)) {
             W.T_sup = 4096;
             while (W.T_sup < 16384 && W.T_sup < ctx && sup_bytes((size_t) W.T_sup * 2) * 9 <= fr_sup) W.T_sup *= 2;
@@ -16167,6 +16275,7 @@ int main(int argc, char** argv) {
 #endif
         // IK2_SUP=N: tokens a layer-major prefill pass (each pass streams every expert not in the cache once)
         if (W.T_sup > 0 && getenv("IK2_SUP")) W.T_sup = std::max(W.Tm, std::atoi(getenv("IK2_SUP")));
+        if (g_layer_local) W.T_sup = std::min(W.T_sup, ctx);
         if (W.T_sup > 0)
             std::printf("prompt passes: %d tokens (scratch %.2f GiB of GPU 0's %.1f GiB free%s)\n", W.T_sup,
                         sup_bytes(W.T_sup) / 1073741824.0, fr_sup / 1073741824.0,
@@ -16609,7 +16718,9 @@ int main(int argc, char** argv) {
                                    : (size_t) 2 << 30;
 #endif
 #endif
-    const size_t budget = std::min((size_t) (cache_gb * 1073741824.0), fr > room ? fr - room : (size_t) 0);
+    const size_t free_budget = fr > room ? fr - room : 0;
+    const size_t budget = g_layer_local && !cache_set ? free_budget
+        : std::min((size_t) (cache_gb * 1073741824.0), free_budget);
     EC.tp = g_tp ? d : -1;
     EC.tier_only = g_off_want && d == 0 && !(getenv("IK2_TIER_MIN") && std::atoi(getenv("IK2_TIER_MIN")));
     // Windows with an NVIDIA card (#1378): the experts this tier leaves in RAM are pinned for the GPU, and Windows locks
@@ -16882,7 +16993,7 @@ int main(int argc, char** argv) {
                     EC.pools[p].slot_bytes / 1048576.0,
                     (double) EC.pools[p].n_slots * EC.pools[p].slot_bytes / 1073741824.0, EC.pools[p].n_layers);
     const char* wf = getenv("IK2_WARM");
-    if ((wf && *wf) || g_ep) {   // the cache filled with the most picked experts (IK2_POP_OUT's file or all owned for EP)
+    if (!g_layer_local && ((wf && *wf) || g_ep)) {   // the cache filled with the most picked experts (IK2_POP_OUT's file or all owned for EP)
         FILE* in = (wf && *wf) ? std::fopen(wf, "rb") : nullptr;
         int32_t hdr[2] = {0, 0};
         std::vector<uint64_t> cnt;
@@ -17702,12 +17813,21 @@ int main(int argc, char** argv) {
         }
 #endif
     }
-    if (g_fast_want && d == 0) {   // the resident path: every expert in now, and where each is on the device
+    if (g_fast_want && (d == 0 || g_layer_local)) {   // the resident path: every expert on this owner
         auto blocks = [](const Mat& m) { return m.raw || m.q8 || m.nseg; };   // (kept as the GGUF's blocks: whole, planar or in parts)
         bool all = !EC.pools.empty(), raw = blocks(M.out_w);
         for (const auto& P : EC.pools) all = all && P.n_active >= P.n_layers * c.E;
-        for (const auto& Ly : M.L)
-            raw = raw && blocks(Ly.wo) && (Ly.sliding ? blocks(Ly.wqkvrg) : (blocks(Ly.wqrg) && blocks(Ly.wk) && blocks(Ly.wv)));
+        for (const auto& Ly : M.L) {
+            if (Ly.dev != d) continue;
+            const bool sliding = blocks(Ly.wqkvrg) || (g_layer_local && blocks(Ly.wq) && blocks(Ly.wk) &&
+                blocks(Ly.wv) && blocks(Ly.wr) && blocks(Ly.wgate));
+            const bool full = (blocks(Ly.wqrg) || (g_layer_local && blocks(Ly.wq) && blocks(Ly.wr) && blocks(Ly.wgate))) &&
+                blocks(Ly.wk) && blocks(Ly.wv);
+            raw = raw && blocks(Ly.wo) && (Ly.sliding ? sliding : full);
+        }
+        if (g_layer_local && (!all || !raw))
+            die("IK2_LAYER_LOCAL: GPU " + std::to_string(d) +
+                (all ? " needs block-packed dense projections" : " does not have room for all its experts"));
         if (all && raw) {
             const double tw = now();
             const uint64_t m0 = EC.misses, b0 = EC.bytes_up;
@@ -17720,6 +17840,7 @@ int main(int argc, char** argv) {
             }
             for (int l = 0; l < c.n_layer; ++l) {
                 Layer& Ly = M.L[l];
+                if (Ly.dev != d) continue;
                 const bool keep_contig = Ly.host_contig;
                 const size_t keep_slot = Ly.slot_bytes, keep_stride[3] = {Ly.stride[0], Ly.stride[1], Ly.stride[2]};
                 const uint8_t* keep_host[3] = {Ly.host[0], Ly.host[1], Ly.host[2]};
@@ -17761,6 +17882,7 @@ int main(int argc, char** argv) {
             ++EC.tick;
             for (int l = 0; l < c.n_layer; ++l) {
                 Layer& Ly = M.L[l];
+                if (Ly.dev != d) continue;
                 const auto& P = EC.pools[EC.layer_pool[l]];
                 std::vector<const uint8_t*> tab(c.E);
                 for (int e = 0; e < c.E; ++e) tab[e] = P.at(EC.loc[(size_t) l * c.E + e]);
@@ -17772,14 +17894,31 @@ int main(int argc, char** argv) {
             }
             EC.misses = m0, EC.bytes_up = b0;
             g_fast = true;
-            std::printf("resident: every expert in VRAM (%d copied in %.1f s); tokens take the resident path%s\n", n,
-                        now() - tw, g_graph ? ", a CUDA graph each" : "");
+            if (g_layer_local) {
+                const int first = d == 0 ? 0 : kLayerBoundary, last = d == 0 ? kLayerBoundary : c.n_layer;
+                std::printf("layer-local: GPU %d owns layers %d–%d, %d resident experts (%.1f GiB), %.1f s to fill\n",
+                            d, first, last - 1, (last - first) * c.E, EC.total_bytes() / 1073741824.0, now() - tw);
+            } else {
+                std::printf("resident: every expert in VRAM (%d copied in %.1f s); tokens take the resident path%s\n", n,
+                            now() - tw, g_graph ? ", a CUDA graph each" : "");
+            }
         } else {
             std::printf("resident path off: %s\n", all ? "a dense matrix is not kept as blocks" : "the cache does not hold every expert");
         }
     }
     std::fflush(stdout);
     }
+#ifndef MAYA_GPU_PORTABLE
+    if (g_layer_local) {
+        use_dev(0);
+        const size_t bytes = ik2::layer_handoff::bytes(dev_work(0).blk_ld, C);
+        CU(cudaHostAlloc(&g_layer_state_host, bytes, cudaHostAllocPortable));
+        for (auto& span : g_layer_state_ready)
+            for (auto& event : span) CU(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+        std::printf("layer-local: one FP32 boundary through %.1f MiB of pinned staging%s\n",
+                    bytes / 1048576.0, g_graph ? ", one decode graph per GPU" : "");
+    }
+#endif
     // the caches' counters, summed over the GPUs
     auto ec_sum = [&](auto f) {
         double v = 0;
@@ -17818,7 +17957,7 @@ int main(int argc, char** argv) {
             }
         }
         const char* snap_gpu = getenv("IK2_SNAPSHOT_VRAM");
-        bool snapshot_vram = snap_gpu && std::atoi(snap_gpu) && !g_kv_streaming;
+        bool snapshot_vram = (g_layer_local || (snap_gpu && std::atoi(snap_gpu))) && !g_kv_streaming;
         std::vector<uint8_t*> snapshot_slab(g_dev.size());
         std::vector<size_t> snapshot_stride(g_dev.size()), snapshot_offset(M.V.size());
         if (snapshot_vram) {
@@ -17846,6 +17985,7 @@ int main(int argc, char** argv) {
                 std::printf("snapshots: %.1f MiB of sliding KV across %zu slots in VRAM (IK2_SNAPSHOT_VRAM=1)\n",
                             total / 1048576.0, snaps.size());
             } else {
+                if (g_layer_local) die("IK2_LAYER_LOCAL: the sliding KV snapshots do not fit in VRAM");
                 for (size_t d = 0; d < g_dev.size(); ++d) {
                     if (!snapshot_slab[d]) continue;
                     use_dev((int) d);
@@ -19177,9 +19317,10 @@ int main(int argc, char** argv) {
             if (L < ids.size()) {
                 const int T_sup = g_dev[0].W.T_sup;
                 const int sub_chunk = std::min(g_dev[0].W.Tm, 512);
-                if (T_sup > 0 && (n_gpu == 1 || dual()) && (int) (ids.size() - L) > 64) {
+                if (T_sup > 0 && (n_gpu == 1 || dual() || g_layer_local) && (int) (ids.size() - L) > 64) {
                     BigScratch bs;
-                    const int T_pass = big_begin(M, g_dev[0].W, dev_cache(0), (int) (ids.size() - L), (int) ids.size(), bs);
+                    const int T_pass = g_layer_local ? T_sup
+                        : big_begin(M, g_dev[0].W, dev_cache(0), (int) (ids.size() - L), (int) ids.size(), bs);
                     for (size_t p0 = L; p0 < ids.size(); p0 += T_pass) {
                         beat("a prompt pass (the layer-major path)");
                         if (g_cancel) {   // (a prompt half run: nothing of it is kept)
@@ -19201,7 +19342,7 @@ int main(int argc, char** argv) {
                             std::fflush(stdout);
                         }
                     }
-                    big_end(g_dev[0].W, dev_cache(0), bs);
+                    if (!g_layer_local) big_end(g_dev[0].W, dev_cache(0), bs);
                 } else {
                     for (size_t p0 = L; p0 < ids.size(); p0 += chunk) {
                         beat("a prompt pass");
@@ -19585,9 +19726,10 @@ int main(int argc, char** argv) {
     const int T_sup = g_dev[0].W.T_sup;
     const int sub_chunk = std::min(g_dev[0].W.Tm, 512);
     g_lend.want = g_depth + (int) prompt.size();   // (KV lending: at the answer's first token)
-    if (T_sup > 0 && (n_gpu == 1 || dual()) && !all && (int) prompt.size() > 64) {   // (the drafter's context: its taps)
+    if (T_sup > 0 && (n_gpu == 1 || dual() || g_layer_local) && !all && (int) prompt.size() > 64) {   // (the drafter's context: its taps)
         BigScratch bs;
-        const int T_pass = big_begin(M, g_dev[0].W, dev_cache(0), (int) prompt.size(), (int) prompt.size(), bs);
+        const int T_pass = g_layer_local ? T_sup
+            : big_begin(M, g_dev[0].W, dev_cache(0), (int) prompt.size(), (int) prompt.size(), bs);
         if (T_pass != T_sup) std::printf("prefill passes of %d tokens (scratch lent by the expert cache)\n", T_pass);
         for (int p0 = 0; p0 < (int) prompt.size(); p0 += T_pass) {
             const int n = std::min(T_pass, (int) prompt.size() - p0);
@@ -19598,7 +19740,7 @@ int main(int argc, char** argv) {
             forward_prefill_sup(M, prompt.data() + p0, n, p0, sub_chunk, om, lo, &ag, t_exp, drafter, last);
             if (last && !ag.empty()) first_best = ag[0];
         }
-        big_end(g_dev[0].W, dev_cache(0), bs);
+        if (!g_layer_local) big_end(g_dev[0].W, dev_cache(0), bs);
     } else {
         for (int p0 = 0; p0 < (int) prompt.size(); p0 += chunk) {
             const int n = std::min(chunk, (int) prompt.size() - p0);
