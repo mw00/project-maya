@@ -576,8 +576,11 @@ of Inkling 2 Small (the layer-major passes) is read on every card: GPU 0 runs it
 it holds, and each expert in RAM goes to the card whose link and work would end the layer soonest (each link's speed with
 all cards copying at once and an expert's time are measured at load); the other cards send each pick's row back and GPU 0
 adds every expert's rows in index order, as one card does - the same bits as GPU 0 alone, so the same answers on 1, 2 and 3
-cards (cards of one kind; a card of another kind leaves its share to GPU 0). `IK2_PFX=0`: GPU 0 alone, as before;
-`IK2_PFX_LOG=1`: what each card ran a pass. Each other card keeps ~0.3 GB for it (a few dozen fewer experts there). Inkling 2
+cards (cards of one kind; a card of another kind leaves its share to GPU 0). On two CUDA GPUs, `IK2_PFX_PEER_SUM=1`
+can return one weighted FP32 subtotal per token on layers where the second GPU runs at least two picks per token on
+average. This reduces PCIe traffic and changes the FP32 addition order. It reserves about 72 MiB extra on the second
+GPU for a 4096-token pass. `IK2_PFX=0` uses GPU 0 alone. `IK2_PFX_LOG=1` reports what each GPU ran per pass.
+Each other card keeps ~0.3 GB for its prefill scratch (a few dozen fewer experts there). Inkling 2
 Mini's prompts are not layer-major passes and stay on GPU 0. Where the first card alone holds every expert it still runs
 alone. `IK2_PF_GPU1=1` and `IK2_DRAFT_GPU=1` use GPU 1 only; `IK2_EP=1` / `IK2_TP=1` stay two-card modes. Not on AMD or
 Windows yet (the same refusals as two cards).
