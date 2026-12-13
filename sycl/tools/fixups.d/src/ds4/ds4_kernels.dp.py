@@ -63,3 +63,11 @@ def apply(edit, sub, replaced, calls):
              one_element, re.S))
     edit(sub(r"void comp_restore_batch_kernel_wrapper\(const CompBatch b, long long p0,\n *int keep, int d\) \{.*?\n\}\n",
              ONE_A_LAUNCH, re.S))
+    edit(replaced(
+        "    if (!graphs::note(k, grid, block, smem, 1, sz, vp))\n"
+        "        (void)DPCT_CHECK_ERROR(dpct::kernel_launcher::launch(\n"
+        "            k, grid, block, (void **)vp, smem, s));\n",
+        "    if (!graphs::note(k, grid, block, smem, 1, sz, vp))\n"
+        "        (void)DPCT_CHECK_ERROR(dpct::kernel_launcher::launch(\n"
+        "            kernel, grid, block, (void **)vp, smem, s));\n",
+    ))

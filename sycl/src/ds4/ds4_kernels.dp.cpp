@@ -111,7 +111,7 @@ void glmf_hook(const void *kernel, dpct::dim3 grid, dpct::dim3 block,
     const unsigned short sz[1] = {(unsigned short) bytes};
     if (!graphs::note(k, grid, block, smem, 1, sz, vp))
         (void)DPCT_CHECK_ERROR(dpct::kernel_launcher::launch(
-            k, grid, block, (void **)vp, smem, s));
+            kernel, grid, block, (void **)vp, smem, s));
 }
 }  // namespace
 // (glm_fast.cu holds the launch-hook pointer and offers this setter; point it at our journaling launch before any

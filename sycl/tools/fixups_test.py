@@ -3467,6 +3467,34 @@ class MultiRowQ6Door(unittest.TestCase):
         self.assertIn("#if 1   // (the SYCL port: no CUDA graphs", fixed)
         self.assertEqual(twice, fixed)
 
+    def test_ds4_glmf_hook_passes_const_void_pointer(self):
+        rules = []
+        dk_mod = runpy.run_path(str(TOOLS / "fixups.d/src/ds4/ds4_kernels.dp.py"))
+        dk_mod["apply"](rules.append, helpers["sub"], helpers["replaced"], helpers["calls"])
+        src = (
+            "from_host ? ld_fresh(src) : *src;\n"
+            "from_host ? ld_fresh_byte(src) : *src;\n"
+            "void glmf_hook(const void *kernel, dpct::dim3 grid, dpct::dim3 block,\n"
+            "               size_t smem, dpct::queue_ptr s, const void *arg, int bytes) {\n"
+            "    void (*k)() = nullptr;\n"
+            "    std::memcpy(&k, &kernel, sizeof k);\n"
+            "    void* vp[1] = {const_cast<void*>(arg)};\n"
+            "    const unsigned short sz[1] = {(unsigned short) bytes};\n"
+            "    if (!graphs::note(k, grid, block, smem, 1, sz, vp))\n"
+            "        (void)DPCT_CHECK_ERROR(dpct::kernel_launcher::launch(\n"
+            "            k, grid, block, (void **)vp, smem, s));\n"
+            "}\n"
+        )
+        fixed = src
+        for r in rules:
+            fixed = r(fixed)
+        twice = fixed
+        for r in rules:
+            twice = r(twice)
+        self.assertIn("kernel, grid, block, (void **)vp, smem, s));", fixed)
+        self.assertNotIn("            k, grid, block, (void **)vp, smem, s));", fixed)
+        self.assertEqual(twice, fixed)
+
 
 if __name__ == "__main__":
     unittest.main()
