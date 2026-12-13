@@ -101,7 +101,13 @@ private:
 // tokens come back as events while the read is paused)
 class Engine {
 public:
-    explicit Engine(std::function<void()> tick = nullptr, int idle_ms = 0) : tick_(std::move(tick)), idle_ms_(idle_ms) {}
+    explicit Engine(std::function<void()> tick = nullptr, int idle_ms = -1) : tick_(std::move(tick)), idle_ms_(idle_ms) {}
+
+    void set_idle(int ms) {
+        std::lock_guard<std::mutex> lk(mu_);
+        idle_ms_ = ms;
+        cv_.notify_one();
+    }
 
     uint64_t add(Closure c, int priority) {
         if (!c) return 0;
@@ -118,7 +124,12 @@ public:
     }
     void run() {
         while (!stopped()) {
-            if (pump(tick_ ? idle_ms_ : -1)) continue;
+            int ms = -1;
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                ms = tick_ && idle_ms_ >= 0 ? idle_ms_ : -1;
+            }
+            if (pump(ms)) continue;
             if (tick_ && !stopped()) tick_();
         }
     }
@@ -156,7 +167,7 @@ private:
     uint64_t clock_ = 0;
     bool stopped_ = false;
     std::function<void()> tick_;
-    int idle_ms_ = 0;
+    int idle_ms_ = -1;
 };
 
 }  // namespace maya::ds4::evt
