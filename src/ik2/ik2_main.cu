@@ -32,6 +32,7 @@
 #include "ik2_pfx_cost.hpp"
 #ifndef MAYA_GPU_PORTABLE
 #include "ik2_pfx_half.cuh"
+#include "ik2_pfx_q8.cuh"
 #endif
 #ifdef MAYA_IK2_HOT_BACKEND
 #include "ik2_cuda_backend.hpp"
@@ -5706,6 +5707,7 @@ struct Pfx {
     bool want = false, on = false;
     bool pipeline = false;
     bool half_subtotals = false;
+    bool q8_subtotals = false;
     bool price_subtotals = false;
     int cap = 0;                       // tokens a pass at most (the scratch's)
     PfxPeer dq[kMaxPeers + 1];         // by device
@@ -5753,16 +5755,23 @@ void pfx_end(float* out, int T, int C) {
         size_t bytes = n * sizeof(float);
         const void* src = Q->sum;
 #ifndef MAYA_GPU_PORTABLE
-        const size_t packed_bytes = ik2::pfx_half::bytes(T, C);
-        const bool half = X.half_subtotals && bytes >= ik2::pfx_copy::kPipelineMinBytes &&
-                          packed_bytes < bytes && packed_bytes <= Q->yr.cap;
-        if (half) {
+        const size_t q8_bytes = ik2::pfx_q8::bytes(n);
+        const size_t half_bytes = ik2::pfx_half::bytes(T, C);
+        const bool large = bytes >= ik2::pfx_copy::kPipelineMinBytes;
+        const bool q8 = X.q8_subtotals && large && q8_bytes < bytes && q8_bytes <= Q->yr.cap;
+        const bool half = !q8 && X.half_subtotals && large && half_bytes < bytes && half_bytes <= Q->yr.cap;
+        if (q8 || half) {
             // The last down GEMM's rows have been scattered before pack on the same stream.
             DevScope on(Q->dev);
-            MAYA_LAUNCH(T, ik2::pfx_half::kBlock, Q->s, ik2::pfx_half::pack)(Q->sum, Q->yr.base, T, C);
+            if (q8) {
+                MAYA_LAUNCH(ik2::pfx_q8::grid(n), ik2::pfx_q8::kBlock, Q->s, ik2::pfx_q8::pack)(Q->sum, Q->yr.base, n);
+                bytes = q8_bytes;
+            } else {
+                MAYA_LAUNCH(T, ik2::pfx_half::kBlock, Q->s, ik2::pfx_half::pack)(Q->sum, Q->yr.base, T, C);
+                bytes = half_bytes;
+            }
             CU(cudaGetLastError());
             src = Q->yr.base;
-            bytes = packed_bytes;
         }
 #endif
         const int pieces = ik2::pfx_copy::pieces(bytes, X.pipeline);
@@ -5778,7 +5787,10 @@ void pfx_end(float* out, int T, int C) {
         CU(cudaEventRecord(X.ev_r[0], X.rx));
         CU(cudaStreamWaitEvent(g_s, X.ev_r[0], 0));
 #ifndef MAYA_GPU_PORTABLE
-        if (half) {
+        if (q8) {
+            MAYA_LAUNCH(ik2::pfx_q8::grid(n), ik2::pfx_q8::kBlock, g_s, ik2::pfx_q8::add)(dst, out, n);
+            CU(cudaGetLastError());
+        } else if (half) {
             MAYA_LAUNCH(T, ik2::pfx_half::kBlock, g_s, ik2::pfx_half::add)(dst, out, T, C);
             CU(cudaGetLastError());
         } else
@@ -5920,8 +5932,13 @@ void pfx_init(Model& M, ExpertCache& EC) {
 #ifndef MAYA_GPU_PORTABLE
     const char* pipeline = getenv("IK2_PFX_PIPELINE");
     const char* half = getenv("IK2_PFX_PEER_HALF");
+    const char* q8 = getenv("IK2_PFX_PEER_Q8");
     X.pipeline = g_n_peer == 1 && X.by[0] && pipeline && std::atoi(pipeline);
-    X.half_subtotals = g_n_peer == 1 && X.by[0] && X.by[0]->sum && half && std::atoi(half);
+    const bool subtotal = g_n_peer == 1 && X.by[0] && X.by[0]->sum;
+    X.half_subtotals = subtotal && half && std::atoi(half);
+    X.q8_subtotals = subtotal && q8 && std::atoi(q8);
+    if (X.q8_subtotals)
+        std::printf("prompts: FP32 peer subtotals transferred as block-scaled INT8 (IK2_PFX_PEER_Q8=1)\n");
     if (X.half_subtotals)
         std::printf("prompts: FP32 peer subtotals transferred as scaled FP16 (IK2_PFX_PEER_HALF=1)\n");
     if (X.pipeline) {
