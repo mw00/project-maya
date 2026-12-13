@@ -472,7 +472,7 @@ class dev_backend final : public q4::backend {
         }
         hop_cap_ = 0;
         if (n_dev_ > 1) {
-            int32_t hcap = std::min<int32_t>(Tc_, 1024);
+            int32_t hcap = std::min<int32_t>(Tc_, 2048);
             if (pipe_mb_env_ > 0) {
                 hcap = std::min<int32_t>(Tc_, pipe_mb_env_);
             }
@@ -1231,8 +1231,8 @@ class dev_backend final : public q4::backend {
         // the verify step's top-k lists: one step's rows on one head device, every logit finite (else the rows)
         bool want_top = opt.top_out != nullptr && opt.logits_out != nullptr && !want_argmax && top_ok_ &&
                         top_out_dev_ != nullptr && opt.top_k >= 1 && opt.top_k <= Q4A_ROW_K && opt.top_k < V &&
-                        opt.logits != q4::logits_mode::none && !sharded_head_ && !split_head_ &&
-                        (!all || in.n <= top_cap_);
+                        opt.logits != q4::logits_mode::none && !split_head_ &&
+                        (!sharded_head_ || parts_[0].head_top_out != nullptr) && (!all || in.n <= top_cap_);
         bool                 top_live = false;  // the rows' top lists are in top_host_
         std::vector<float>   rows;
         std::vector<int32_t> argmax_rows;
@@ -1468,22 +1468,27 @@ class dev_backend final : public q4::backend {
                         }
                     } else {
                         if (want_top && (all ? (done == 0 && n_out == in.n) : n_out == 1) && n_out <= top_cap_) {
-                            const dev_part & hp = parts_[(size_t) head_dev_];
-                            if (ops_->top_rows(hp.L, hp.f.logits, (int32_t) n_out, (int32_t) V, opt.top_k,
-                                               top_scratch_, top_out_dev_)) {
-                                top_host_.resize((size_t) n_out * (Q4A_ROW_K + 1));
-                                ops_->copy(hp.L, top_host_.data(), top_out_dev_, top_host_.size() * sizeof(q4a_top));
-                                top_live = true;
-                                for (int64_t r = 0; r < n_out; ++r) {
-                                    if (top_host_[(size_t) r * (Q4A_ROW_K + 1) + Q4A_ROW_K].v != 0.0f) {
-                                        top_live = false;  // a NaN or an infinity: the rows themselves, below
-                                    }
-                                }
-                                if (n_dev_ > 1 && parts_[0].di.backend == "hip" && tap_ids_.empty() && !swap_on_) {
-                                    hip_head_synced = true;
-                                }
+                            if (sharded_head_) {
+                                run_sharded_head_top((int32_t) n_out, opt.top_k, top_host_, top_live);
                             } else {
-                                top_ok_ = false;
+                                const dev_part & hp = parts_[(size_t) head_dev_];
+                                if (ops_->top_rows(hp.L, hp.f.logits, (int32_t) n_out, (int32_t) V, opt.top_k,
+                                                   top_scratch_, top_out_dev_)) {
+                                    top_host_.resize((size_t) n_out * (Q4A_ROW_K + 1));
+                                    ops_->copy(hp.L, top_host_.data(), top_out_dev_,
+                                               top_host_.size() * sizeof(q4a_top));
+                                    top_live = true;
+                                    for (int64_t r = 0; r < n_out; ++r) {
+                                        if (top_host_[(size_t) r * (Q4A_ROW_K + 1) + Q4A_ROW_K].v != 0.0f) {
+                                            top_live = false;  // a NaN or an infinity: the rows themselves, below
+                                        }
+                                    }
+                                    if (n_dev_ > 1 && parts_[0].di.backend == "hip" && tap_ids_.empty() && !swap_on_) {
+                                        hip_head_synced = true;
+                                    }
+                                } else {
+                                    top_ok_ = false;
+                                }
                             }
                         }
                         if (!top_live && want_top) {
@@ -2048,9 +2053,11 @@ class dev_backend final : public q4::backend {
         bool                   hop_out_pinned = false;
         int32_t                head_r0        = 0;
         int32_t                head_nr        = 0;
-        float *                head_cur       = nullptr;
-        float *                head_logits    = nullptr;
-        float *                head_arg_dev   = nullptr;
+        float *                head_cur         = nullptr;
+        float *                head_logits      = nullptr;
+        float *                head_arg_dev     = nullptr;
+        void *                 head_top_scratch = nullptr;
+        q4a_top *              head_top_out     = nullptr;
         q4_wdesc               head_w{};
         float *               abl_dev = nullptr;
         std::vector<void *>   allocs;
@@ -2783,11 +2790,10 @@ class dev_backend final : public q4::backend {
                         lbytes[(size_t) t.layer] += tb;
                     }
                 }
-                // For FITQ models on homogeneous multi-GPU setups (matching unit count, memory, and capabilities)
-                // where an even layer split fits within each device's reserved usable budget (weights + KV + fixed),
-                // prefer equal layer counts so variable-bpw layers do not overload the tail GPU during pipelined
-                // prefill. Non-FITQ (GGUF) models keep the v1.2.8 byte-balanced split verbatim.
-                bool same_dev = m_.file().is_fitq() && n_dev_ > 1 && dis[0].caps.hw_n_cu > 0;
+                // On homogeneous multi-GPU setups (matching unit count, memory, and capabilities) where an even
+                // layer split fits within each device's reserved usable budget (weights + KV + fixed), prefer equal
+                // layer counts so variable-bpw / dynamic-quant layers do not skew pipelined prefill across cards.
+                bool same_dev = n_dev_ > 1 && dis[0].caps.hw_n_cu > 0;
                 for (int d = 1; d < n_dev_ && same_dev; ++d) {
                     const q4_dev_info & a = dis[0];
                     const q4_dev_info & b = dis[(size_t) d];
@@ -3723,6 +3729,84 @@ class dev_backend final : public q4::backend {
                                 head_dev_, (size_t) head_pin_rows_ * (size_t) V * sizeof(float), q4_mem::host_pinned));
                             sharded_head_  = true;
                         }
+                    }
+                }
+            }
+            // Row-shard GGUF output head across homogeneous/multi-GPU CUDA/HIP setups when all cards have room.
+            // Cuts T=1 output-head latency by ~N_dev while keeping logits bit-exact to single-GPU.
+            if (!sharded_head_ && !split_head_ && n_dev_ > 1 && !opt_.repeatable &&
+                plan_.dev.output.data != nullptr && plan_.dev.output.row_bytes > 0 &&
+                plan_.dev.output.n_out == (int32_t) hp.n_vocab && plan_.dev.output.n_in == (int32_t) hp.n_embd &&
+                (plan_.dev.output.type == q4::T_Q6_K || plan_.dev.output.type == q4::T_Q8_0 ||
+                 plan_.dev.output.type == q4::T_Q4_K || plan_.dev.output.type == q4::T_Q5_K)) {
+                const char * sh_env = std::getenv("MAYA_Q4_V70_SHARD_HEAD");
+                const bool   ok_sh  = (sh_env == nullptr || sh_env[0] == '\0' || sh_env[0] != '0');
+                if (ok_sh) {
+                    const int32_t        V      = (int32_t) hp.n_vocab;
+                    const int32_t        E      = (int32_t) hp.n_embd;
+                    const uint64_t       rb     = plan_.dev.output.row_bytes;
+                    const int32_t        nblk   = (V + 127) / 128;
+                    const int32_t        b_base = nblk / n_dev_;
+                    const int32_t        b_rem  = nblk - b_base * n_dev_;
+                    std::vector<int32_t> r0s((size_t) n_dev_), nrs((size_t) n_dev_);
+                    int32_t              cur_r = 0;
+                    for (int d = 0; d < n_dev_; ++d) {
+                        const int32_t blks = b_base + (d < b_rem ? 1 : 0);
+                        const int32_t nr   = std::min<int32_t>(blks * 128, V - cur_r);
+                        r0s[(size_t) d]    = cur_r;
+                        nrs[(size_t) d]    = nr;
+                        cur_r += nr;
+                    }
+                    bool fits_all = (cur_r == V);
+                    for (int d = 0; d < n_dev_ && fits_all; ++d) {
+                        if (nrs[(size_t) d] <= 0) {
+                            fits_all = false;
+                            break;
+                        }
+                        const uint64_t peer_w = (d == head_dev_) ? 0ull : (uint64_t) nrs[(size_t) d] * rb;
+                        const uint64_t need_d = peer_w +
+                                                (uint64_t) out_cap_ * (uint64_t) (E + nrs[(size_t) d]) * 4ull +
+                                                (256ull << 20);
+                        if (ops_->info(d).mem_free <= need_d) {
+                            fits_all = false;
+                        }
+                    }
+                    if (fits_all) {
+                        for (int d = 0; d < n_dev_; ++d) {
+                            dev_part &    pt = parts_[(size_t) d];
+                            const int32_t r0 = r0s[(size_t) d];
+                            const int32_t nr = nrs[(size_t) d];
+                            pt.head_r0       = r0;
+                            pt.head_nr       = nr;
+                            pt.head_cur      = static_cast<float *>(
+                                take(pt, (uint64_t) out_cap_ * (uint64_t) E * sizeof(float), "sharded head input"));
+                            pt.head_logits = static_cast<float *>(
+                                take(pt, (uint64_t) out_cap_ * (uint64_t) nr * sizeof(float), "sharded head logits"));
+                            if (top_on_ && top_cap_ > 0) {
+                                pt.head_top_scratch = take(
+                                    pt, (uint64_t) top_cap_ * Q4A_ROW_NB * (Q4A_ROW_K + 1) * sizeof(q4a_top),
+                                    "sharded head top-k scratch");
+                                pt.head_top_out = static_cast<q4a_top *>(
+                                    take(pt, (uint64_t) top_cap_ * (Q4A_ROW_K + 1) * sizeof(q4a_top),
+                                         "sharded head top-k lists"));
+                            }
+                            pt.head_w       = plan_.dev.output;
+                            pt.head_w.n_out = nr;
+                            if (d == head_dev_) {
+                                pt.head_w.data    = plan_.dev.output.data + (uint64_t) r0 * rb;
+                                pt.f.head_cur     = pt.head_cur;
+                                pt.f.skip_head_mm = true;
+                            } else {
+                                const uint64_t wb = (uint64_t) nr * rb;
+                                uint8_t *      pw = static_cast<uint8_t *>(take(pt, wb, "sharded head weights"));
+                                ops_->copy_peer(d, pw, head_dev_, plan_.dev.output.data + (uint64_t) r0 * rb, wb);
+                                pt.head_w.data = pw;
+                            }
+                        }
+                        head_pin_rows_ = std::min<int32_t>(out_cap_, 8);
+                        head_pin_      = static_cast<float *>(ops_->alloc(
+                            head_dev_, (size_t) head_pin_rows_ * (size_t) V * sizeof(float), q4_mem::host_pinned));
+                        sharded_head_  = true;
                     }
                 }
             }
@@ -5097,6 +5181,81 @@ class dev_backend final : public q4::backend {
             it = pt.graphs_map.emplace(key, ops_->graph_end(pt.L)).first;
         }
         ops_->graph_launch(pt.L, it->second);
+    }
+
+    void run_sharded_head_top(int32_t n_out, int32_t top_k, std::vector<q4a_top> & out_top, bool & ok_out) {
+        const int64_t    E       = (int64_t) info_.n_embd;
+        const size_t     cur_b   = (size_t) ((int64_t) n_out * E) * sizeof(float);
+        const dev_part & head_pt = parts_[(size_t) head_dev_];
+        for (int d = 0; d < n_dev_; ++d) {
+            if (d != head_dev_) {
+                ops_->copy_peer(d, parts_[(size_t) d].head_cur, head_dev_, head_pt.head_cur, cur_b);
+            }
+        }
+        fb_->set_kernels2(head_pt.f.kernels2);
+        fb_->set_fast_class(q4fast_head);
+        fb_->set_fast((fast_mask_ & q4fast_head) != 0);
+        const int32_t row_stride = Q4A_ROW_K + 1;
+        const size_t  one_cnt    = (size_t) n_out * (size_t) row_stride;
+        bool          all_ok     = true;
+        for (int d = 0; d < n_dev_; ++d) {
+            const dev_part & pt = parts_[(size_t) d];
+            q4a_mm           a{};
+            a.w    = pt.head_w;
+            a.x    = pt.head_cur;
+            a.ldx  = (int32_t) E;
+            a.y    = pt.head_logits;
+            a.ldy  = pt.head_nr;
+            a.T    = n_out;
+            a.n_lo = 0;
+            ops_->mm(pt.L, a);
+            if (!ops_->top_rows(pt.L, pt.head_logits, n_out, pt.head_nr, top_k, pt.head_top_scratch,
+                                pt.head_top_out)) {
+                all_ok = false;
+            }
+        }
+        fb_->set_kernels2(false);
+        if (!all_ok) {
+            top_ok_ = false;
+            ok_out  = false;
+            return;
+        }
+        std::vector<q4a_top> shard_buf((size_t) n_dev_ * one_cnt);
+        for (int d = 0; d < n_dev_; ++d) {
+            const dev_part & pt = parts_[(size_t) d];
+            ops_->copy(pt.L, shard_buf.data() + (size_t) d * one_cnt, pt.head_top_out, one_cnt * sizeof(q4a_top));
+        }
+        for (int d = 0; d < n_dev_; ++d) {
+            ops_->sync(parts_[(size_t) d].L);
+        }
+        out_top.resize(one_cnt);
+        ok_out = true;
+        for (int32_t r = 0; r < n_out; ++r) {
+            q4a_top * dst = out_top.data() + (size_t) r * (size_t) row_stride;
+            dst[Q4A_ROW_K].v  = 0.0f;
+            dst[Q4A_ROW_K].id = 0;
+            std::vector<q4a_top> merged;
+            merged.reserve((size_t) n_dev_ * (size_t) top_k);
+            for (int d = 0; d < n_dev_; ++d) {
+                const q4a_top * src = shard_buf.data() + (size_t) d * one_cnt + (size_t) r * (size_t) row_stride;
+                if (src[Q4A_ROW_K].v != 0.0f) {
+                    dst[Q4A_ROW_K].v = 1.0f;
+                    ok_out           = false;
+                }
+                const int32_t r0 = parts_[(size_t) d].head_r0;
+                for (int32_t k = 0; k < top_k; ++k) {
+                    if (src[k].id >= 0) {
+                        merged.push_back(q4a_top{src[k].v, src[k].id + r0});
+                    }
+                }
+            }
+            std::sort(merged.begin(), merged.end(), [](const q4a_top & a, const q4a_top & b) {
+                return a.v > b.v || (a.v == b.v && a.id < b.id);
+            });
+            for (int32_t k = 0; k < top_k; ++k) {
+                dst[k] = (size_t) k < merged.size() ? merged[(size_t) k] : q4a_top{-INFINITY, -1};
+            }
+        }
     }
 
     void run_sharded_head(int32_t n_out, float * host_dst) {
