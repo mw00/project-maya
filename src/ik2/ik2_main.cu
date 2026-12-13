@@ -2996,6 +2996,19 @@ bool pfx_iq2_gate_up(const Layer& layer, const uint8_t* packed, const uint16_t* 
     return g_pfx_pass && pfx_iq2_enabled() && layer.ty[0] == k::kIQ2_XXS && layer.ty[1] == k::kIQ2_XXS &&
            k::iq2_xxs_prefill_gemm(packed, x, 2 * F, C, T, out, stream);
 }
+
+bool pfx_iq2_down_enabled() {
+#ifndef MAYA_GPU_PORTABLE
+    static const char* value = getenv("IK2_PFX_IQ2_DOWN");
+    return value && std::atoi(value);
+#else
+    return false;
+#endif
+}
+
+bool pfx_iq2_down_wanted(const Layer& layer, int T) {
+    return g_pfx_pass && pfx_iq2_down_enabled() && layer.ty[2] == k::kIQ2_XXS && T > 0 && T <= 64;
+}
 std::vector<int8_t> g_pfx_own;      // [E] the layer's experts: 0 GPU 0, p + 1 the split's GPU p
 bool pfx_plan(const Model& M, int l, int T, const std::vector<int>& cnt, const ExpertCache& EC, const Work& W);
 void pfx_begin(const Model& M, int l, int T, const uint16_t* xq16, const int* gidx, const float* sg, const float* su,
@@ -3179,7 +3192,9 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
             gemm16(X.w16, 2 * F, C, x16, n, gu, 2 * F);
         };
         auto down = [&](int e, const uint16_t* h16, int n, float* y) {
-            k::decode_f16(Ly.ty[2], X.slot_ptrs[e] + Ly.eb[0] + Ly.eb[1], (size_t) C * F, X.w16, g_s);
+            const uint8_t* packed_down = X.slot_ptrs[e] + Ly.eb[0] + Ly.eb[1];
+            if (pfx_iq2_down_wanted(Ly, n) && k::iq2_xxs_prefill_gemm(packed_down, h16, C, F, n, y, g_s)) return;
+            k::decode_f16(Ly.ty[2], packed_down, (size_t) C * F, X.w16, g_s);
             gemm16(X.w16, C, F, h16, n, y, C);
         };
         // IK2_BATCH_PREFILL=1 (one GPU, every pick's expert in VRAM, a chunk of 64 tokens or more, the scratch big
@@ -5992,6 +6007,8 @@ void pfx_init(Model& M, ExpertCache& EC) {
         std::printf("prompts: FP32 peer subtotals transferred as scaled FP16 (IK2_PFX_PEER_HALF=1)\n");
     if (pfx_iq2_enabled())
         std::printf("prompts: fused IQ2_XXS gate/up for 1–64 expert rows (IK2_PFX_IQ2_GU=1)\n");
+    if (pfx_iq2_down_enabled())
+        std::printf("prompts: fused IQ2_XXS down projection for 1–64 expert rows (IK2_PFX_IQ2_DOWN=1)\n");
     if (X.pipeline) {
         for (auto& event : X.x_chunks) CU(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
         if (X.by[0]->sum) {
@@ -6227,14 +6244,21 @@ void pfx_exp(const Model& M, const Layer& Ly, int l, int e, int cnt_e, int st_e)
         pfx_gemm(Q, Q.w16, 2 * F, C, Q.ex16, cnt_e, Q.gu32, 2 * F);
     }
     k::swiglu_cap_f32(Q.gu32, cnt_e, F, Q.sg + st_e, Q.su + st_e, c.gate_cap, c.up_cap, Q.h16, Q.s);
-    k::decode_f16(Ly.ty[2], sl + Ly.eb[0] + Ly.eb[1], (size_t) C * F, Q.w16, Q.s);
+    const bool sum = X.sum_peer == &Q;
+    const auto take_rows = [&] { return (float*) (sum ? Q.yr.base : Q.yr.take((size_t) cnt_e * C * 4, Q.s)); };
+    const uint8_t* packed_down = sl + Ly.eb[0] + Ly.eb[1];
+    float* y = pfx_iq2_down_wanted(Ly, cnt_e) ? take_rows() : nullptr;
+    const bool fused_down = y && k::iq2_xxs_prefill_gemm(packed_down, Q.h16, C, F, cnt_e, y, Q.s);
+    if (!fused_down) k::decode_f16(Ly.ty[2], packed_down, (size_t) C * F, Q.w16, Q.s);
     if (r >= 0) {
+        // The fused GEMM or the fallback expansion above is the last read of the packed slot.
         CU(cudaEventRecord(Q.st_free[r], Q.s));
         if (Q.fq_next < (int) Q.fq.size()) pfx_fetch(Ly, Q);
     }
-    const bool sum = X.sum_peer == &Q;
-    float* y = (float*) (sum ? Q.yr.base : Q.yr.take((size_t) cnt_e * C * 4, Q.s));
-    pfx_gemm(Q, Q.w16, C, F, Q.h16, cnt_e, y, C);
+    if (!fused_down) {
+        if (!y) y = take_rows();
+        pfx_gemm(Q, Q.w16, C, F, Q.h16, cnt_e, y, C);
+    }
     ++Q.n_exp;
     if (sum) {
         MAYA_LAUNCH(cnt_e, 256, Q.s, scatter_add_rows_kernel)(y, Q.gidx + st_e, Q.wtr + st_e, C, Q.sum, C);
