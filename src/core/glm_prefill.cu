@@ -2104,6 +2104,8 @@ bool Glm5Model::vision_reclaim(std::string& err) {
 // resident (a device copy) or goes; a spare there leaves the spare table; the slots are kLent after this.
 bool Glm5Model::lend_tail(size_t limit, uint64_t& moved, uint64_t& dropped, std::string& err) {
     FastState* F = fast_;
+    // Drain any in-flight peer-mailbox decode work on Halo's peer_stream_ before prefill uses Halo's stream_ or lends VRAM.
+    F->helper.peer_sync();
     // background moves in flight land first and no new ones start (fast_boundary step 5): a slot with a copy on its
     // way would otherwise be lent under it
     F->bg_hold = true;
@@ -2304,6 +2306,7 @@ bool Glm5Model::prefill_return(std::string& err) {
     }
     // Integrated helper: absorb any VRAM experts parked in RAM during lending so decode never falls back to CPU/PCIe.
     if (F->helper.integrated() && F->helper_owned_d != nullptr) {
+        F->helper.peer_sync();
         bool changed = false;
         const int NE = g_.n_expert;
         for (int il = l0_; il < lt_; ++il) {

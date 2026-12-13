@@ -4883,6 +4883,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
 #if defined(MAYA_USE_HIP)
             if (a.d.peer_req != nullptr) {
                 auto* pr = (maya::kernels::glm_hip_mb::PeerReq*) a.d.peer_req;
+                if (a.d.cpu_seq != nullptr) *a.d.cpu_seq = seq | maya::kernels::glm_hip_mb::kSeqNoAddBit;
                 pr->ne = 0;
                 __threadfence_system();
                 pr->seq = seq;
@@ -5192,7 +5193,14 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
         *a.d.seq = seq;
         s_seq = seq;
         *a.d.wait_seq = mask ? seq : 0u;
+#if defined(MAYA_USE_HIP)
+        if (a.d.cpu_seq != nullptr) {
+            if (a.d.peer_req != nullptr && !cpu) *a.d.cpu_seq = seq | maya::kernels::glm_hip_mb::kSeqNoAddBit;
+            else *a.d.cpu_seq = cpu ? seq : 0u;
+        }
+#else
         if (a.d.cpu_seq != nullptr) *a.d.cpu_seq = cpu ? seq : 0u;
+#endif
         *a.d.cpu_flag = 0;
         pt[3] = clock64();   // the prefetch and the sequence
         if (a.prof != nullptr) {

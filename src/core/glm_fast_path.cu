@@ -2966,6 +2966,7 @@ bool Glm5Model::fast_helper_adapt(std::string& err) {
         if (R.st[(size_t) rs] != FastState::kRHold && R.st[(size_t) rs] != FastState::kRHelper) primary[key] = 0;
     }
     const auto swaps = F->helper.swaps(F->cnt, primary, g_.n_expert, 8);
+    if (!swaps.empty()) F->helper.peer_sync();
     for (const auto& s : swaps) {
         const int il = s.in / g_.n_expert;
         auto& R = F->rc[(size_t) F->layer_rc[(size_t) il]];
@@ -8116,8 +8117,14 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
         FastState* F;
         const void* saved_ans;
         bool active;
+        bool launched = false;
+        bool committed = false;
         ~PeerGuard() {
             if (active) {
+                if (launched && !committed) {
+                    F->helper.peer_abort();
+                    F->helper.peer_sync();
+                }
                 F->md.peer_req = nullptr;
                 F->md.peer_xq = nullptr;
                 F->md.cpu_ans = saved_ans;
@@ -8132,14 +8139,20 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
         F->md.cpu_ans = &mbl->ans[0];
 #if defined(MAYA_USE_HIP)
         if (peer_route_on) {
+            const uint32_t span = (uint32_t) F->helper.peer_layer_count();
+            if (F->peer_seq_h > 0x7ffff000u - span) F->peer_seq_h = 0u;
             const uint32_t base_seq = F->peer_seq_h + 1u;
-            F->peer_seq_h += (uint32_t) F->helper.peer_layer_count();
+            F->peer_seq_h += span;
             F->win.peer_route_active = true;
             maya::kernels::glm_hip_mb::launch_set_base(F->peer_base_seq_d, base_seq, s);
             if (!F->helper.peer_launch(1, base_seq, err)) return false;
+            peer_guard.launched = true;
         } else
 #endif
-        if (!F->helper.peer_launch(1, (uint32_t) (F->expected + 1), err)) return false;
+        {
+            if (!F->helper.peer_launch(1, (uint32_t) (F->expected + 1), err)) return false;
+            peer_guard.launched = true;
+        }
     }
     if (F->prof_on) F->mark("start");
     int peer_idx = 0;
@@ -8351,6 +8364,7 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
     if (Ro != state_)
         cudaMemcpyAsync(state_, Ro, (size_t) g.hc * g.n_embd * sizeof(float), cudaMemcpyDeviceToDevice, s);
     { cudaError_t e = cudaGetLastError(); if (e != cudaSuccess) { err = std::string("glm fast: ") + cudaGetErrorString(e); return false; } }
+    peer_guard.committed = true;
     return true;
 }
 
@@ -8560,8 +8574,14 @@ bool Glm5Model::fast_mtp(int64_t p, int32_t next_tok, std::string& err, int step
         FastState* F;
         const void* saved_ans;
         bool active;
+        bool launched = false;
+        bool committed = false;
         ~MtpPeerGuard() {
             if (active) {
+                if (launched && !committed) {
+                    F->helper.peer_abort();
+                    F->helper.peer_sync();
+                }
                 F->md.peer_req = nullptr;
                 F->md.peer_xq = nullptr;
                 F->md.cpu_ans = saved_ans;
@@ -8576,12 +8596,17 @@ bool Glm5Model::fast_mtp(int64_t p, int32_t next_tok, std::string& err, int step
         F->md.cpu_ans = &mbl->ans[0];
         F->win.peer_route_active = true;
         F->win.peer_idx = 0;
+        if (F->peer_seq_h >= 0x7ffff000u) F->peer_seq_h = 0u;
         const uint32_t seq = ++F->peer_seq_h;
         maya::kernels::glm_hip_mb::launch_set_base(F->peer_base_seq_d, seq, s);
         if (!F->helper.peer_launch_draft(seq, err)) return false;
+        mtp_peer_guard.launched = true;
     }
 #endif
     if (!fast_moe(il, pf_pending, err)) return false;
+#if defined(MAYA_USE_HIP)
+    mtp_peer_guard.committed = true;
+#endif
     gf::rms_q8(F->mtp_h, F->ffn, Ly.shnorm, g.norm_eps, E, F->head_x, F->head_xq, s);
     if (!head) return true;   // (the caller runs the head: several conversations' steps through it at once)
     const WSlot& ow = ws_map_.at("output.weight");

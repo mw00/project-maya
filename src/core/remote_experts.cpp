@@ -1069,6 +1069,13 @@ bool GlmExpertHelper::finish(std::string& err, bool split) {
     return true;
 }
 
+void GlmExpertHelper::peer_sync() {
+    if (!peer_in_flight_ || peer_stream_ == nullptr || device_ < 0) return;
+    DeviceScope scope(device_);
+    if (scope.ok) (void) cudaStreamSynchronize(peer_stream_);
+    peer_in_flight_ = false;
+}
+
 void GlmExpertHelper::peer_abort() {
     if (peer_mb_host_ != nullptr) {
         std::atomic_thread_fence(std::memory_order_release);
@@ -1109,6 +1116,7 @@ void GlmExpertHelper::peer_close() {
     peer_draft_ready_ = false;
     peer_layers_.clear();
     peer_graph_failed_ = false;
+    peer_in_flight_ = false;
 }
 
 bool GlmExpertHelper::peer_open(int lead_dev, const std::vector<maya::kernels::glm_hip_mb::PeerLayerDesc>& layers,
@@ -1248,7 +1256,13 @@ bool GlmExpertHelper::peer_launch(int T, uint32_t base_seq, std::string& err) {
         }
     }
 
+    if (peer_mb_host_->abort_flag != 0u) {
+        (void) cudaStreamSynchronize(peer_stream_);
+        peer_mb_host_->abort_flag = 0u;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
     mb::launch_set_base(peer_base_seq_d_, base_seq, peer_stream_);
+    peer_in_flight_ = true;
     if (!peer_graph_failed_ && peer_graph_[T].valid()) {
         return peer_graph_[T].launch(peer_stream_, err);
     }
@@ -1320,7 +1334,13 @@ bool GlmExpertHelper::peer_launch_draft(uint32_t seq, std::string& err) {
             peer_draft_graph_ = CapturedGraph{};
         }
     }
+    if (peer_mb_host_->abort_flag != 0u) {
+        (void) cudaStreamSynchronize(peer_stream_);
+        peer_mb_host_->abort_flag = 0u;
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+    }
     mb::launch_set_base(peer_base_seq_d_, seq, peer_stream_);
+    peer_in_flight_ = true;
     if (!peer_graph_failed_ && peer_draft_graph_.valid()) {
         return peer_draft_graph_.launch(peer_stream_, err);
     }

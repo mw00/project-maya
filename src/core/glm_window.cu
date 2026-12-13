@@ -1475,27 +1475,40 @@ bool Glm5Model::fast_window_layers(int64_t p0, int T, std::string& err) {
         const bool win_peer_route = false;
 #endif
         struct WinPeerGuard {
+            FastState* F;
             FastState::Win& W;
             bool active;
+            bool launched = false;
+            bool committed = false;
             ~WinPeerGuard() {
                 if (active) {
+                    if (launched && !committed) {
+                        F->helper.peer_abort();
+                        F->helper.peer_sync();
+                    }
                     W.peer_active = false;
                     W.peer_route_active = false;
                 }
             }
-        } wp_guard{W, win_peer};
+        } wp_guard{F, W, win_peer};
         if (win_peer) {
             W.peer_active = true;
 #if defined(MAYA_USE_HIP)
             if (win_peer_route) {
+                const uint32_t span = (uint32_t) (F->helper.peer_layer_count() * T);
+                if (F->peer_seq_h > 0x7ffff000u - span) F->peer_seq_h = 0u;
                 const uint32_t base_seq = F->peer_seq_h + 1u;
-                F->peer_seq_h += (uint32_t) (F->helper.peer_layer_count() * T);
+                F->peer_seq_h += span;
                 W.peer_route_active = true;
                 maya::kernels::glm_hip_mb::launch_set_base(F->peer_base_seq_d, base_seq, s);
                 if (!F->helper.peer_launch(T, base_seq, err)) return false;
+                wp_guard.launched = true;
             } else
 #endif
-            if (!F->helper.peer_launch(T, (uint32_t) (F->expected + 1), err)) return false;
+            {
+                if (!F->helper.peer_launch(T, (uint32_t) (F->expected + 1), err)) return false;
+                wp_guard.launched = true;
+            }
         }
         static const bool win_graph_env = [] {
             const char* v = getenv("MAYA_GLM_WIN_GRAPH");
@@ -1555,6 +1568,7 @@ bool Glm5Model::fast_window_layers(int64_t p0, int T, std::string& err) {
                 if (!pre(il, 0, T, 0, 0)) return false;
             }
         }
+        wp_guard.committed = true;
     }
     // the last layer's write half: R (in the other buffer) = post x ffn + comb . R
     const int rc = rc_in[(size_t) (l1_ - l0_)];
