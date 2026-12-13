@@ -1093,6 +1093,8 @@ void mv1c(const Mat& m, const float* x, float* y, const k::MvConv& c0, const k::
 
 uint16_t* g_w16 = nullptr;   // a matrix's FP16 decode for the prompt path's GEMMs (the largest of a layer's)
 size_t g_w16_n = 0;          // values it holds
+uint16_t* g_prefill_attn_f16 = nullptr;  // one layer's other projections alongside g_w16
+size_t g_prefill_attn_f16_n = 0;
 #ifdef MAYA_USE_HIP
 uint16_t* g_w16_b = nullptr; // second FP16 decode cache slot (caches wo alongside wqkvrg across sub-chunks)
 size_t g_w16_b_n = 0;
@@ -2222,12 +2224,43 @@ void kv_swing(Model& M, bool to_host, int pos) {
     g_kv_swing_host = to_host;
 }
 
+struct PrefillAttentionWeights {
+    Mat input, key, value, output;
+    size_t extra_values = 0;
+};
+
+PrefillAttentionWeights prefill_attention_weights(const Layer& layer) {
+    PrefillAttentionWeights weights{layer.sliding ? layer.wqkvrg : layer.wqrg,
+                                    layer.sliding ? Mat{} : layer.wk, layer.sliding ? Mat{} : layer.wv, layer.wo};
+    const auto eligible = [](const Mat& m) {
+        return m.N > 0 && m.K > 0 && m.q8 && m.q8d && !m.f16 && !m.nseg && (size_t) m.N * m.K <= g_w16_n;
+    };
+    if (layer.dev != 0 || !eligible(weights.input) || !eligible(weights.output) ||
+        (!layer.sliding && (!eligible(weights.key) || !eligible(weights.value)))) return {};
+    weights.extra_values = (size_t) weights.output.N * weights.output.K + (size_t) weights.key.N * weights.key.K +
+                           (size_t) weights.value.N * weights.value.K;
+    return weights;
+}
+
+void decode_prefill_attention_weights(PrefillAttentionWeights& weights) {
+    // Every call consuming this layer's matrices is on g_s, as is the next layer's refill.
+    uint16_t* next = g_prefill_attn_f16;
+    for (Mat* m : {&weights.input, &weights.key, &weights.value, &weights.output}) {
+        if (!m->N) continue;
+        const size_t values = (size_t) m->N * m->K;
+        m->f16 = m == &weights.input ? g_w16 : next;
+        k::decode_q8p_f16(m->q8, m->q8d, values, m->f16, g_s);
+        if (m != &weights.input) next += values;
+    }
+}
+
 // One layer's attention + post-attention conv + residual into r_out ([T][C]).
 // h_in ([T][C]) is unmodified and acts as the residual input; when l % c.block == 0, it is saved to blk(nb).
 // msg: a looped core's later pass - the layer's messages [4][T][C] (q's, k's, v's, the MoE's), which gate its q, k and
 // v inputs before their norms (so a sliding layer too projects each from its own input).
 void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const float* h_in, const int* pos_p, int nb,
-                    size_t blk_off, float* r_out, Work& W, const float* msg = nullptr) {
+                    size_t blk_off, float* r_out, Work& W, const float* msg = nullptr,
+                    const PrefillAttentionWeights* prefill_weights = nullptr) {
     const Config& c = M.c;
     const int C = c.C;
     const size_t TC = (size_t) T * C;
@@ -2303,7 +2336,7 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
                 matmul_rows(Ly.wqkvrg, HD + KD, KD, in_v, xv16, T, W.qkv + HD + KD, N);
                 matmul_rows(Ly.wqkvrg, HD + 2 * KD, N - HD - 2 * KD, in_q, W.x16, T, W.qkv + HD + 2 * KD, N);
             } else {
-                matmul(Ly.wqkvrg, in_q, W.x16, T, W.qkv, Ly.wqkvrg.N);
+                matmul(prefill_weights ? prefill_weights->input : Ly.wqkvrg, in_q, W.x16, T, W.qkv, Ly.wqkvrg.N);
             }
             const bool has_sink = !g_dense_q8;
             if (T == 1) {
@@ -2335,7 +2368,7 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
         k::conv4(v_p, Ly.h_v, Ly.sc_v, nullptr, 0, T, KD, W.vconv, g_s);
     } else {
         if (Ly.wqrg.N > 0) {
-            matmul(Ly.wqrg, in_q, W.x16, T, W.qkv, Ly.wqrg.N);
+            matmul(prefill_weights ? prefill_weights->input : Ly.wqrg, in_q, W.x16, T, W.qkv, Ly.wqrg.N);
             const bool has_sink = !g_dense_q8;
             if (T == 1) {
                 q_p = W.qkv;
@@ -2378,12 +2411,12 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
             conv_rec(Ly, 1, v_p, Ly.h_v, T, KD);
             k::conv4(v_p, Ly.h_v, Ly.sc_v, vd_p, c.KV, T, KD, W.vconv, g_s);
         } else {
-            matmul(Ly.wk, in_k, xk16, T, k_p, KD);
+            matmul(prefill_weights ? prefill_weights->key : Ly.wk, in_k, xk16, T, k_p, KD);
             gemm16(Ly.sc_k_dyn16, c.KV * 4, C, xk16, T, kd_p, c.KV * 4);
             conv_rec(Ly, 0, k_p, Ly.h_k, T, KD);
             k::conv4(k_p, Ly.h_k, Ly.sc_k, kd_p, c.KV, T, KD, W.kconv, g_s);
 
-            matmul(Ly.wv, in_v, xv16, T, v_p, KD);
+            matmul(prefill_weights ? prefill_weights->value : Ly.wv, in_v, xv16, T, v_p, KD);
             gemm16(Ly.sc_v_dyn16, c.KV * 4, C, xv16, T, vd_p, c.KV * 4);
             conv_rec(Ly, 1, v_p, Ly.h_v, T, KD);
             k::conv4(v_p, Ly.h_v, Ly.sc_v, vd_p, c.KV, T, KD, W.vconv, g_s);
@@ -2612,7 +2645,7 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
         conv_write(W.a, Ly.h_attn, Ly.sc_attn, T, C, h_in, r_out);
     }
 #else
-    matmul(Ly.wo, W.o, W.x16, T, W.tmp, C);
+    matmul(prefill_weights ? prefill_weights->output : Ly.wo, W.o, W.x16, T, W.tmp, C);
     g_pf.lap(g_pf.ph[Ly.sliding][4]);
     conv_rec(Ly, 2, W.tmp, Ly.h_attn, T, C);
     if (l % c.block == 0) {
@@ -13088,10 +13121,17 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
                                        cudaMemcpyDeviceToHost, g_s));
             }
         }
+        PrefillAttentionWeights weights;
+        if (g_prefill_attn_f16 && T - sub_chunk > 1) {
+            weights = prefill_attention_weights(Ly);
+            if (weights.extra_values && weights.extra_values <= g_prefill_attn_f16_n)
+                decode_prefill_attention_weights(weights);
+        }
         for (int off = 0; off < T; off += sub_chunk) {
             const int ts = std::min(sub_chunk, T - off);
+            const auto* cached = ts > 1 && weights.input.f16 ? &weights : nullptr;
             run_layer_attn(M, Ly, l, ts, pos0 + off, W.h + (size_t) off * C, W.pos + off, nb, off,
-                           W.r + (size_t) off * C, W);
+                           W.r + (size_t) off * C, W, nullptr, cached);
         }
         if (l % c.block == 0) ++nb;
         {
@@ -15584,6 +15624,18 @@ int main(int argc, char** argv) {
     if (g_dense_q8) {   // (a layer's largest; the head's logits go a token at a time over its blocks)
         g_w16_n = (2 * HD + 2 * KD + (size_t) c.H * c.d_rel) * C;
         g_w16 = dalloc<uint16_t>(g_w16_n);
+#ifndef MAYA_GPU_PORTABLE
+        const char* prefill_dense = getenv("IK2_PFX_DENSE_CACHE");
+        if (prefill_dense && std::atoi(prefill_dense) && g_cur == 0 && c.n_pass == 1 && !dual()) {
+            for (const Layer& layer : M.L)
+                g_prefill_attn_f16_n = std::max(g_prefill_attn_f16_n, prefill_attention_weights(layer).extra_values);
+            if (g_prefill_attn_f16_n) {
+                g_prefill_attn_f16 = dalloc<uint16_t>(g_prefill_attn_f16_n);
+                std::printf("prompts: reuse dense FP16 projections across attention chunks (IK2_PFX_DENSE_CACHE=1, %.1f MiB extra)\n",
+                            g_prefill_attn_f16_n * sizeof(uint16_t) / 1048576.0);
+            }
+        }
+#endif
 #ifdef MAYA_USE_HIP
         g_w16_b_n = (size_t) HD * C;
         g_w16_b = dalloc<uint16_t>(g_w16_b_n);
