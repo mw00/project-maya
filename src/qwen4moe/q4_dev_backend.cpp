@@ -392,7 +392,9 @@ class dev_backend final : public q4::backend {
         }
         Tc_ = (int32_t) std::min<uint32_t>(opt.n_ubatch, 4096);
         if ((di0.backend == "cuda" || di0.backend == "hip") && opt.n_ubatch == 512) {
-            if (min_avail >= (16ULL << 30)) {
+            if (n_dev_ > 1 && !m_.file().is_fitq() && min_avail >= (24ULL << 30)) {
+                Tc_ = 4096;
+            } else if (min_avail >= (16ULL << 30)) {
                 Tc_ = 2048;
             }
         } else if (di0.backend == "sycl" && opt.n_ubatch == 512) {
@@ -472,7 +474,7 @@ class dev_backend final : public q4::backend {
         }
         hop_cap_ = 0;
         if (n_dev_ > 1) {
-            int32_t hcap = std::min<int32_t>(Tc_, 2048);
+            int32_t hcap = std::min<int32_t>(Tc_, (!m_.file().is_fitq() && min_avail >= (24ULL << 30)) ? 4096 : 2048);
             if (pipe_mb_env_ > 0) {
                 hcap = std::min<int32_t>(Tc_, pipe_mb_env_);
             }
@@ -1260,7 +1262,11 @@ class dev_backend final : public q4::backend {
         int64_t pipe_mb = 0;
         if (can_pipe) {
             if (opt.chunk > 0) {
-                pipe_mb = std::min<int64_t>(cap, hop_cap_);
+                int64_t hlim = hop_cap_;
+                if (pipe_mb_env_ <= 0 && hlim > 2048 && in.n < (int64_t) n_dev_ * 16384) {
+                    hlim = 2048;
+                }
+                pipe_mb = std::min<int64_t>(cap, hlim);
             } else if (pipe_mb_env_ > 0) {
                 pipe_mb = std::min<int64_t>(pipe_mb_env_, std::min<int64_t>(cap, hop_cap_));
             } else {

@@ -1748,7 +1748,7 @@ int run(int argc, char ** argv) {
     // a whole sequence state, so they hold at most about one more live sequence together)
     const uint64_t one_seq = bm.state_per_seq + (uint64_t) ctx * bm.kv_per_input;
     const int64_t  mib     = mib_given ? mib_env : std::max<int64_t>(1, (int64_t) ((one_seq + (1u << 20) - 1) >> 20));
-    const int      every   = every_given ? every_env : (bi.name != "cpu" ? 65536 : 4096);
+    const int      every   = every_given ? every_env : (bi.name != "cpu" ? 524288 : 4096);
     say(strf("maya-qwen4moe: env MAYA_Q4_SNAPSHOTS=%d MAYA_Q4_SNAPSHOT_MIB=%lld%s MAYA_Q4_SNAPSHOT_EVERY=%d (restore "
              "points: at most %d, holding at most %lld MiB together, the least recently used given up first; one every "
              "%d tokens of a long prompt besides the one at its end)", snaps, (long long) mib,
