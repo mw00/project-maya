@@ -53,6 +53,7 @@ struct q4a_fb {
     int32_t       k0 = 0, k_il = 0;       // moe_x, moe_comb: the slots per input, the slots summed (in slot order)
     const float * wts = nullptr;          // moe_comb: the routing weights [T][lwt]
     int32_t       lwt = 0;
+    const int32_t * idx = nullptr;        // optional moe_comb_bf16 row remap: idx[slot] -> row in a
 };
 
 // The prompt workspace of the tensor-core matrix products (the buffers a prompt-sized step converts its weights
@@ -251,6 +252,7 @@ struct q4_fwd {
     uint8_t *       rec = nullptr;        // the step record on the device
     uint8_t *       state = nullptr;      // [n_slots] state blocks of sl->slot_bytes
     uint8_t *       win = nullptr;        // verify-window snapshots [win_cap - 1] blocks of sl->slot_bytes
+    uint8_t *       snap_prev = nullptr;  // optional fused restore-point snapshot at token T-2 (1 block of slot_bytes)
     uint8_t *       pages = nullptr;
     uint8_t *       ram_pages = nullptr;  // hybrid KV: pinned/mapped RAM pool for page p >= vram_pages
     int32_t         vram_pages = 0;       // pages [0 .. vram_pages-1] in `pages`, [vram_pages..] in `ram_pages`

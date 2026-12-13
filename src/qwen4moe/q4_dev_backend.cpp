@@ -519,6 +519,9 @@ class dev_backend final : public q4::backend {
         q4_step_options so;
         so.tok_rows     = true;
         so.mtp_tok_rows = mtp_ && m.w().mtp_tok_embd != nullptr && !q4w_same_matrix(m.w().mtp_tok_embd, m.w().tok_embd);
+        so.tok_raw_ok   = di0.backend != "emu" && m.w().tok_embd != nullptr &&
+                          q4::row_bytes(m.w().tok_embd->type, (int64_t) hp.n_embd) < (uint64_t) hp.n_embd * 4u &&
+                          (!mtp_ || so.mtp_tok_rows) && q4_dev_embed_raw_supported(*ops_, m.w().tok_embd->type);
         so.zero_tail    = false;
         so.pool         = step_pool_.get();
         so.n_slots      = n_s_;
@@ -1325,8 +1328,38 @@ class dev_backend final : public q4::backend {
             while (done < in.n) {
                 hip_head_synced = false;
                 wsl_step_synced = false;
-                const int64_t seg_end = snap_i < opt.snap_at.size() ? (opt.snap_at[snap_i] - len0) : in.n;
-                const int64_t seg_n   = seg_end - done;
+                const int64_t seg_end_raw = snap_i < opt.snap_at.size() ? (opt.snap_at[snap_i] - len0) : in.n;
+                std::unique_ptr<uint8_t, slot_deleter> fused_snap(nullptr, slot_deleter{ops_.get(), parts_[0].dev});
+                struct snap_prev_guard {
+                    uint8_t *& p;
+                    ~snap_prev_guard() { p = nullptr; }
+                } snap_scope{parts_[0].f.snap_prev};
+                int64_t seg_end = seg_end_raw;
+                if (n_dev_ == 1 && !opt_.repeatable && !all && !opt.verify_window && !can_pipe &&
+                    parts_[0].di.backend == "cuda" && !parts_[0].di.integrated && snap_i + 1 == opt.snap_at.size() &&
+                    seg_end_raw == in.n - 1 && (in.n - done) <= cap && (in.n - done) > 8 &&
+                    !parts_[0].f.host_sel && !lane_step(parts_[0], (int32_t) (in.n - done)) &&
+                    parts_[0].f.prefill != 0 && !parts_[0].f.ablate && tap_ids_.empty() &&
+                    parts_[0].sl.slot_bytes > 0) {
+                    const uint64_t keep  = std::max<uint64_t>(opt_.vram_reserve, 512ull << 20);
+                    const auto     knobs = q4_mem_knobs_env();
+                    if (!knobs.cap_for(parts_[0].dev)) {
+                        const uint64_t avail = ops_->info(parts_[0].dev).mem_free;
+                        if (avail >= keep && avail - keep >= parts_[0].sl.slot_bytes) {
+                            try {
+                                fused_snap.reset(static_cast<uint8_t *>(
+                                    ops_->alloc(parts_[0].dev, (size_t) parts_[0].sl.slot_bytes, q4_mem::device)));
+                                ops_->fill(parts_[0].L, fused_snap.get(), 0, (size_t) parts_[0].sl.slot_bytes);
+                                parts_[0].f.snap_prev = fused_snap.get();
+                                seg_end               = in.n;
+                            } catch (const q4::error &) {
+                                fused_snap.reset();
+                                parts_[0].f.snap_prev = nullptr;
+                            }
+                        }
+                    }
+                }
+                const int64_t seg_n = seg_end - done;
                 if (can_pipe && pipe_mb > 0 && seg_n > pipe_mb) {
                     wait_rec_events();
                     const bool stopped =
@@ -1549,7 +1582,18 @@ class dev_backend final : public q4::backend {
                         sync_all();
                     }
                 }
-                if (snap_i < opt.snap_at.size() && len0 + done == opt.snap_at[snap_i]) {
+                if (fused_snap) {
+                    parts_[0].f.snap_prev = nullptr;
+                    rp_t r;
+                    r.pos = len0 + done - 1;
+                    r.state.resize(1);
+                    r.dev_state.reserve(1);
+                    r.dev_state.push_back(std::move(fused_snap));
+                    const int32_t id = next_rp_++;
+                    rps_[id]         = std::move(r);
+                    res.snaps.push_back(q4::restore_point{id, len0 + done - 1, total_slot_bytes_});
+                    ++snap_i;
+                } else if (snap_i < opt.snap_at.size() && len0 + done == opt.snap_at[snap_i]) {
                     res.snaps.push_back(rp_take(seq));
                     ++snap_i;
                 }
@@ -6019,7 +6063,29 @@ class dev_backend final : public q4::backend {
 
     void upload_step_record(const dev_part & pt, const q4_step & st, const uint8_t * rec, const q4_launch & l,
                             uint8_t * dst, bool skip_ple = false) {
-        const q4_step_layout & lay = builder_->layout();
+        const q4_step_layout & lay     = builder_->layout();
+        const bool             tok_raw = (st.flags & q4_step_tok_raw) != 0 && m_.w().tok_embd != nullptr;
+        const size_t           embd_bytes =
+            tok_raw ? (size_t) ((uint64_t) st.T * q4::row_bytes(m_.w().tok_embd->type, lay.dims.n_embd))
+                    : (size_t) st.T * (size_t) lay.dims.n_embd * sizeof(float);
+        if (tok_raw && n_dev_ == 1 && st.off_out == lay.off_out && st.T > 0) {
+            ops_->copy(l, dst, rec, (size_t) st.off_embd + embd_bytes);
+            if (!skip_ple && lay.dims.ple) {
+                ops_->copy(l, dst + st.off_ple, rec + st.off_ple,
+                           (size_t) st.T * (size_t) lay.dims.n_embd * sizeof(float));
+            }
+            if (st.n_out > 0) {
+                ops_->copy(l, dst + st.off_out, rec + st.off_out, (size_t) st.n_out * sizeof(int32_t));
+            }
+            if (pt.has_mtp && lay.dims.mtp && (st.flags & q4_step_mtp) != 0) {
+                ops_->copy(l, dst + st.off_mtp_h, rec + st.off_mtp_h, (size_t) lay.dims.hc_dim * sizeof(float));
+            }
+            if (pt.has_mtp && lay.dims.mtp_embd && (st.flags & q4_step_embd) == 0 && (st.flags & q4_step_tok_rows) != 0) {
+                ops_->copy(l, dst + lay.off_mtp_embd, rec + lay.off_mtp_embd,
+                           (size_t) st.T * (size_t) lay.dims.n_embd * sizeof(float));
+            }
+            return;
+        }
         if (n_dev_ == 1 && st.off_out != lay.off_out) {
             const size_t cbytes = (size_t) st.off_out + (size_t) st.n_out * sizeof(int32_t);
             ops_->copy(l, dst, rec, cbytes);
@@ -6058,8 +6124,7 @@ class dev_backend final : public q4::backend {
         const bool mtp_own_embd = n_dev_ > 1 && lay.dims.mtp_embd && (st.flags & q4_step_embd) == 0;
         const bool need_embd    = pt.dev == 0 || (pt.has_mtp && !mtp_own_embd);
         if (need_embd && lay.dims.embd && (st.flags & (q4_step_embd | q4_step_tok_rows)) != 0) {
-            ops_->copy(l, dst + st.off_embd, rec + st.off_embd,
-                       (size_t) st.T * (size_t) lay.dims.n_embd * sizeof(float));
+            ops_->copy(l, dst + st.off_embd, rec + st.off_embd, embd_bytes);
         }
         if (pt.has_mtp && lay.dims.mtp_embd && (st.flags & q4_step_embd) == 0 && (st.flags & q4_step_tok_rows) != 0) {
             ops_->copy(l, dst + lay.off_mtp_embd, rec + lay.off_mtp_embd,
