@@ -3724,6 +3724,7 @@ struct TwoGpu {
     const uint8_t** blob = nullptr;
     uint16_t* h16 = nullptr;
     float* y_in = nullptr;             // (on GPU 0: GPU 1's rows)
+    float* subtotal = nullptr;         // (on GPU 1: weighted result when it owns every expert in the layer)
     // (a verify window's share, on GPU 1: its tokens' x and limbs, the picks, group_route's arrays)
     float* wx = nullptr;
     uint16_t* wlimbs = nullptr;
@@ -3840,9 +3841,14 @@ struct PartState {
 PartState g_mpart;
 #ifndef MAYA_GPU_PORTABLE
 std::vector<uint8_t> g_decode_local_layers;
+std::vector<uint8_t> g_decode_peer_layers;
 
 bool skip_local_peer_handoffs() {
     return !g_decode_local_layers.empty() && !g_graph && !g_lane && !g_pfetch && !g_mpart.on;
+}
+
+bool use_peer_decode_subtotals() {
+    return g_two.on && !g_decode_peer_layers.empty() && !g_graph && !g_lane && !g_pfetch && !g_mpart.on;
 }
 #endif
 // Lane parity on the split (with --gpus 2 or more): every GPU's rows in ik2_exact.h's sums (the exact kernels, also for
@@ -4186,7 +4192,7 @@ void part_two(const Model& M, int l, int d, PartGpu& G, cudaStream_t s) {
 }
 
 // GPU 1's share of a token's MoE (after GPU 0's router GEMV on g_s): x and the logits over, routed and run there
-void two_send(const Model& M, int l, Work& W, bool exp_tc, TwoGpu& T) {
+void two_send(const Model& M, int l, Work& W, bool exp_tc, TwoGpu& T, bool subtotal) {
     const Config& c = M.c;
     const Layer& Ly = M.L[l];
     const int C = c.C;
@@ -4231,6 +4237,7 @@ void two_send(const Model& M, int l, Work& W, bool exp_tc, TwoGpu& T) {
                                   c.up_cap, T.h16, T.s);
         IK2_KERNEL(experts_down)(T.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], T.h16, C, c.F, T.y32, T.s);
     }
+    if (subtotal) k::moe_combine_f32(T.y32, T.inv, T.wt, 1, c.K, C, T.subtotal, false, T.s);
     CU(cudaEventRecord(T.ev_y, T.s));
 #if defined(_WIN32)
     if (!g_graph) (void) cudaStreamQuery(T.s);   // (Windows + AMD start queued work only at a host wait)
@@ -4249,13 +4256,15 @@ void two_send_part(const Model& M, int l, int p) {
     CU(cudaSetDevice(0));
 }
 // Copy a peer's rows to GPU 0. A single peer's rows can be selected directly during the combine.
-void two_take(const Model& M, Work& W, int l, int p, bool merge_rows) {
+void two_take(const Model& M, Work& W, int l, int p, bool merge_rows, bool subtotal = false) {
     const Config& c = M.c;
     TwoGpu& T = g_peer[p];
     std::string err;
     CU(cudaStreamWaitEvent(g_s, T.ev_y, 0));
-    if (T.link.all_peer) CU(cudaMemcpyAsync(T.y_in, T.y32, (size_t) c.K * c.C * 4, cudaMemcpyDeviceToDevice, g_s));
-    else if (!T.link.copy(1, T.s, T.y32, 0, g_s, T.y_in, (size_t) c.K * c.C * 4, g_s, err)) die(err);
+    const float* src = subtotal ? T.subtotal : T.y32;
+    const size_t bytes = (size_t) (subtotal ? 1 : c.K) * c.C * sizeof(float);
+    if (T.link.all_peer) CU(cudaMemcpyAsync(T.y_in, src, bytes, cudaMemcpyDeviceToDevice, g_s));
+    else if (!T.link.copy(1, T.s, src, 0, g_s, T.y_in, bytes, g_s, err)) die(err);
     CU(cudaSetDevice(0));
     if (merge_rows) k::two_take_rows(W.blob, T.y_in, c.K, c.C, W.y32, g_s, held_by(c, l, W.route_d, p, true));
 }
@@ -6111,6 +6120,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
 #if !defined(MAYA_GPU_PORTABLE)
     const float* split_rows = g_two.on && g_n_peer == 1 && !g_two.mail && !g_mpart.on ? g_two.y_in : nullptr;
     const bool skip_local = skip_local_peer_handoffs();
+    const bool peer_subtotals = use_peer_decode_subtotals();
 #else
     const float* split_rows = nullptr;
 #endif
@@ -6175,8 +6185,10 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
         const int l = M.V[vis].l;
 #ifndef MAYA_GPU_PORTABLE
         const bool send_peer = g_two.on && !(skip_local && g_decode_local_layers[l]);
+        const bool peer_subtotal = peer_subtotals && g_decode_peer_layers[l];
 #else
         const bool send_peer = g_two.on;
+        const bool peer_subtotal = false;
 #endif
         const float* peer_rows = send_peer ? split_rows : nullptr;
         Layer& Ly = bind_visit(M, vis);
@@ -6547,7 +6559,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                     continue;
                 }
 #endif
-                two_send(M, l, W, exp_tc, g_peer[p]);
+                two_send(M, l, W, exp_tc, g_peer[p], peer_subtotal);
             }
         k::route_token(W.token_rlog, Ly.probs_b, c.E, c.K, c.route_scale, Ly.tab_tok ? Ly.tab_tok : Ly.tab_blob, Ly.tab_sc[0],
                        Ly.tab_sc[1], Ly.tab_sc[2], rtop, rw, W.blob, W.tok, W.inv, W.sg, W.su, W.wt, g_s, W.xq, C,
@@ -6804,11 +6816,16 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                     continue;
                 }
 #endif
-                two_take(M, W, l, p, !peer_rows);
+                two_take(M, W, l, p, !peer_rows, peer_subtotal);
             }
         }
         if (g_ahead.nl >= 0 && g_ahead.s != g_s) CU(cudaStreamWaitEvent(g_s, g_ahead.ev_top, 0));   // (its reads of W.xq done)
-        combine_write(W, Ly, c.K, C, abl::cur(), peer_rows);
+#ifndef MAYA_GPU_PORTABLE
+        if (peer_subtotal)
+            conv_write(peer_rows, Ly.h_mlp, Ly.sc_mlp, 1, C, W.r, W.h);
+        else
+#endif
+            combine_write(W, Ly, c.K, C, abl::cur(), peer_rows);
     }
     if (out_mode == OutMode::kNone) return;
     {   // the head
@@ -6943,8 +6960,10 @@ void off_tables(Model& M) {
 #ifndef MAYA_GPU_PORTABLE
     static const bool skip_local = getenv("IK2_SKIP_LOCAL_PEER") && std::atoi(getenv("IK2_SKIP_LOCAL_PEER"));
     const bool check_local = skip_local && g_two.on && g_n_peer == 1 && !g_two.mail;
+    const bool check_peer = g_two.on && g_n_peer == 1 && !g_two.mail && g_two.subtotal;
     // Refresh with the routing tables. Staging slots and lent copies do not establish permanent local ownership.
     g_decode_local_layers.assign(check_local ? c.n_layer : 0, 1);
+    g_decode_peer_layers.assign(check_peer ? c.n_layer : 0, 1);
 #endif
     for (int l = 0; l < c.n_layer; ++l) {
         const auto& P = EC.pools[EC.layer_pool[l]];
@@ -6958,6 +6977,9 @@ void off_tables(Model& M) {
             if (!p && g_lend.on) p = g_lend.ptr[key];
             if (!p && g_wl.on) p = g_wl.ptr[key];
             if (!p && g_two.on && g_held[key]) p = (const uint8_t*) k::kHeldElsewhere;
+#ifndef MAYA_GPU_PORTABLE
+            if (check_peer && ((uintptr_t) p != k::kHeldElsewhere || g_held[key] != 1)) g_decode_peer_layers[l] = 0;
+#endif
             tab[key] = p;
         }
     }
@@ -7361,6 +7383,9 @@ bool two_setup_one(Model& M, ExpertCache& EC, const std::vector<int>& cand, cons
     T.tok = dalloc<int>(S), T.inv = dalloc<int>(S), T.sg = dalloc<float>(S), T.su = dalloc<float>(S);
     T.wt = dalloc<float>(S), T.blob = dalloc<const uint8_t*>(S), T.gu32 = dalloc<float>((size_t) 2 * C);
     T.h16 = dalloc<uint16_t>((size_t) S * c.F), T.y32 = dalloc<float>((size_t) S * C);
+#ifndef MAYA_GPU_PORTABLE
+    if (const char* sum = getenv("IK2_DECODE_PEER_SUM"); sum && std::atoi(sum)) T.subtotal = dalloc<float>(C);
+#endif
     T.wx = dalloc<float>((size_t) kTwoWin * C), T.wlimbs = dalloc<uint16_t>((size_t) kTwoWin * 2 * C);
     T.wroute = dalloc<int>(2 * S), T.wn = dalloc<int>(S), T.wblob = dalloc<const uint8_t*>(S);
     T.wtok = dalloc<int>((size_t) S * k::kGroupMax), T.wrow = dalloc<int>((size_t) S * k::kGroupMax);
@@ -17254,6 +17279,9 @@ int main(int argc, char** argv) {
         if (skip_local_peer_handoffs())
             std::printf("decode: skipping peer handoffs on %td of %d layers with every expert local (IK2_SKIP_LOCAL_PEER=1)\n",
                         std::count(g_decode_local_layers.begin(), g_decode_local_layers.end(), 1), c.n_layer);
+        if (use_peer_decode_subtotals())
+            std::printf("decode: receiving FP32 peer subtotals on %td of %d layers (IK2_DECODE_PEER_SUM=1)\n",
+                        std::count(g_decode_peer_layers.begin(), g_decode_peer_layers.end(), 1), c.n_layer);
 #endif
         split_pin_rest(M, EC);   // (split_unpin_plan's experts no GPU took: pinned now, the RAM checked first)
         ahead_setup(M);
