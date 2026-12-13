@@ -120,7 +120,7 @@ def run(cmd, cwd=None, env=None, check=True, quiet=False, echo=True):
     if r is None:
         r = subprocess.run([str(c) for c in cmd], cwd=cwd, env=env,
                            stdout=subprocess.PIPE if quiet else None, stderr=subprocess.STDOUT if quiet else None,
-                           text=True)
+                           text=True, errors="replace")
     if check and r.returncode != 0:
         if quiet and r.stdout:
             say(r.stdout[-4000:])
@@ -236,9 +236,21 @@ class BuildLog:
         say(f"  (all of it: {self.path}; MAYA_BUILD_OUTPUT=full shows every line as it comes)")
 
 
+def _decode_out(raw) -> str:
+    if not raw:
+        return ""
+    if isinstance(raw, str):
+        return raw
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:             # (Windows tools may write in the console's code page)
+        text = raw.decode("oem" if os.name == "nt" else "latin-1", "replace")
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
 def out(cmd):
     try:
-        return subprocess.run(cmd, capture_output=True, text=True, timeout=60).stdout
+        return _decode_out(subprocess.run(cmd, capture_output=True, timeout=60).stdout)
     except (OSError, subprocess.TimeoutExpired):
         return ""
 
@@ -676,7 +688,7 @@ def find_vcvars(cuda=True, nvcc=None):
             return by_bucket[16][0][1]
         return None
 
-    raw = out([str(vswhere), "-all", *req, "-format", "json"]).strip()
+    raw = out([str(vswhere), "-all", *req, "-utf8", "-format", "json"]).strip()
     if raw:
         try:
             entries = json.loads(raw)
@@ -690,7 +702,7 @@ def find_vcvars(cuda=True, nvcc=None):
         ranges.append(["-version", "[18.0,)"])
     ranges.append(["-version", "[16.0,17.0)"])
     for versions in ranges:
-        p = out([str(vswhere), "-latest", *req, *versions, "-property", "installationPath"]).strip()
+        p = out([str(vswhere), "-latest", *req, *versions, "-utf8", "-property", "installationPath"]).strip()
         v = Path(p) / "VC/Auxiliary/Build/vcvars64.bat" if p else None
         if v and v.exists():
             return v

@@ -4079,7 +4079,7 @@ def toolchain_for(archs, nvcc_given: str | None, hc_given: str | None) -> tuple:
                     bat.write_text(f'@echo off\r\ncall "{vcvars}"{S.vcvars_args(vcvars, nv)[0]} >nul\r\n{cmdline(cmd)}\r\n',
                                    encoding="utf-8")
                     cmd = ["cmd", "/c", str(bat)]
-                if subprocess.run(cmd, capture_output=True, text=True,
+                if subprocess.run(cmd, capture_output=True, text=True, errors="replace",
                                   env=vs_env() if vcvars else None).returncode == 0:
                     ok(f"{nv} with " + ("Visual Studio's C++ compiler" if WIN else c or "the default g++"))
                     return nv, c
@@ -5726,7 +5726,7 @@ def _fetch_ablate_file(url: str, dst: Path, part: Path, model: str, repo: str, n
         if shutil.which("curl"):
             r = subprocess.run(["curl", "-sS", "-L", "--fail", "--connect-timeout", "15", "--max-time", "60",
                                 "--max-filesize", str(ABLATE_MAX_BYTES), "-o", str(part), url],
-                               stdin=subprocess.DEVNULL, capture_output=True, text=True)
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace")
             why = "" if r.returncode == 0 else ("the repo ships none yet" if r.returncode == 22 else
                                                 (r.stderr.strip().splitlines() or [f"curl exit code {r.returncode}"])[-1])
         else:
@@ -6700,7 +6700,7 @@ def maya_engines_on(cfg: dict) -> list:
     def query(what):
         try:
             return subprocess.run(["nvidia-smi", f"--query-{what}", "--format=csv,noheader,nounits"],
-                                  capture_output=True, text=True, timeout=30).stdout
+                                  capture_output=True, text=True, errors="replace", timeout=30).stdout
         except (OSError, subprocess.SubprocessError):
             return ""
     index = {}
@@ -9011,7 +9011,8 @@ def setup_screen(a, asks: bool = True) -> bool:
         return False
     say("  Preparing the setup's screen (Textual, from third_party/wheels: nothing is downloaded) ...")
     r = subprocess.run([sys.executable, "-m", "pip", "install", "--quiet", "--disable-pip-version-check", "--no-index",
-                        "--find-links", str(TUI_WHEELS), f"textual=={want}"], capture_output=True, text=True)
+                        "--find-links", str(TUI_WHEELS), f"textual=={want}"], capture_output=True, text=True,
+                       errors="replace")
     if r.returncode != 0:
         why = (r.stderr or r.stdout).strip().splitlines()
         warn("the setup's screen could not be installed, so the setup runs in plain text" +
@@ -11697,7 +11698,7 @@ def maya_engine_mib() -> dict:
     def query(what):
         try:
             return subprocess.run(["nvidia-smi", f"--query-{what}", "--format=csv,noheader,nounits"],
-                                  capture_output=True, text=True, timeout=30).stdout
+                                  capture_output=True, text=True, errors="replace", timeout=30).stdout
         except (OSError, subprocess.SubprocessError):
             return ""
     index = {}
