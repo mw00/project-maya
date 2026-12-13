@@ -28,6 +28,7 @@
 #include "ik2_kernels.cuh"
 #include "ik2_lane.hpp"
 #include "ik2_off.cuh"
+#include "ik2_pfx_copy.cuh"
 #include "ik2_tier.hpp"
 #include "mm3_link.cuh"   // (two GPUs: the copies between them, peer only where tested)
 #include "maya/artifact/gguf_reader.hpp"
@@ -5529,6 +5530,7 @@ struct PfxPeer {
     int n_stage = 0, hand = 0, fq_next = 0;
     size_t sb = 0;
     std::vector<cudaEvent_t> st_free, st_full, ev_c, ev_rows;   // [n_stage]; [E]: an expert's rows made / in host memory
+    cudaEvent_t sum_chunks[ik2::pfx_copy::kPipelinePieces]{};    // peer subtotal pieces in host memory
     EvRing yr;                                                  // its rows on their way out
     std::vector<std::vector<const uint8_t*>> tab;               // per layer: the blocks it holds (the split's table)
     std::vector<int> fq, slot;                                  // the layer's experts it fetches; [E] their slots
@@ -5540,6 +5542,7 @@ struct PfxPeer {
 };
 struct Pfx {
     bool want = false, on = false;
+    bool pipeline = false;
     int cap = 0;                       // tokens a pass at most (the scratch's)
     PfxPeer dq[kMaxPeers + 1];         // by device
     PfxPeer* by[kMaxPeers] = {};       // by g_peer index: null - its share stays with GPU 0
@@ -5547,6 +5550,7 @@ struct Pfx {
     ExpertCache* ec = nullptr;         // (GPU 0's: copy_in from host memory)
     cudaStream_t rx = nullptr;         // GPU 0: x out, the others' rows in
     cudaEvent_t ev_s = nullptr, ev_x = nullptr;
+    cudaEvent_t x_chunks[ik2::pfx_copy::kPipelinePieces]{};      // activation pieces in host memory
     std::vector<cudaEvent_t> ev_r;     // [E] an expert's rows on GPU 0
     EvRing rr;                         // on GPU 0 (the attention's scratch, free while the experts run)
     uint16_t* hx = nullptr;            // pinned [cap][C]: the pass's x
@@ -5581,16 +5585,16 @@ void pfx_end(float* out, int T, int C) {
     Pfx& X = g_pfx;
     if (PfxPeer* Q = X.sum_peer) {
         const size_t n = (size_t) T * C, bytes = n * sizeof(float);
+        const int pieces = ik2::pfx_copy::pieces(bytes, X.pipeline);
+        const cudaEvent_t* ready = pieces > 1 ? Q->sum_chunks : Q->ev_rows.data();
         {
             DevScope on(Q->dev);
             CU(cudaEventRecord(Q->ev_c[0], Q->s));
             CU(cudaStreamWaitEvent(Q->ds, Q->ev_c[0], 0));
-            CU(cudaMemcpyAsync(X.hy, Q->sum, bytes, cudaMemcpyDeviceToHost, Q->ds));
-            CU(cudaEventRecord(Q->ev_rows[0], Q->ds));
+            CU(ik2::pfx_copy::download(X.hy, Q->sum, bytes, pieces, ready, Q->ds));
         }
         float* dst = (float*) X.rr.take(bytes, X.rx);
-        CU(cudaStreamWaitEvent(X.rx, Q->ev_rows[0], 0));
-        CU(cudaMemcpyAsync(dst, X.hy, bytes, cudaMemcpyHostToDevice, X.rx));
+        CU(ik2::pfx_copy::upload(dst, X.hy, bytes, pieces, ready, X.rx));
         CU(cudaEventRecord(X.ev_r[0], X.rx));
         CU(cudaStreamWaitEvent(g_s, X.ev_r[0], 0));
         k::add(out, dst, n, out, g_s);
@@ -5727,6 +5731,19 @@ void pfx_init(Model& M, ExpertCache& EC) {
     CU(cudaStreamCreateWithFlags(&X.rx, cudaStreamNonBlocking));
     CU(cudaEventCreateWithFlags(&X.ev_s, cudaEventDisableTiming));
     CU(cudaEventCreateWithFlags(&X.ev_x, cudaEventDisableTiming));
+#ifndef MAYA_GPU_PORTABLE
+    const char* pipeline = getenv("IK2_PFX_PIPELINE");
+    X.pipeline = g_n_peer == 1 && X.by[0] && pipeline && std::atoi(pipeline);
+    if (X.pipeline) {
+        for (auto& event : X.x_chunks) CU(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+        if (X.by[0]->sum) {
+            DevScope on(X.by[0]->dev);
+            for (auto& event : X.by[0]->sum_chunks) CU(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+        }
+        std::printf("prompts: pipelined host copies (%d pieces from %zu MiB)\n", ik2::pfx_copy::kPipelinePieces,
+                    ik2::pfx_copy::kPipelineMinBytes >> 20);
+    }
+#endif
     X.ev_r.resize(E);
     for (auto& e : X.ev_r) CU(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
     CU(cudaHostAlloc((void**) &X.hx, (size_t) X.cap * c.C * 2, cudaHostAllocPortable));
@@ -5921,8 +5938,12 @@ void pfx_begin(const Model& M, int l, int T, const uint16_t* xq16, const int* gi
     }
     CU(cudaEventRecord(X.ev_s, g_s));
     CU(cudaStreamWaitEvent(X.rx, X.ev_s, 0));
-    CU(cudaMemcpyAsync(X.hx, xq16, (size_t) T * C * 2, cudaMemcpyDeviceToHost, X.rx));
-    CU(cudaEventRecord(X.ev_x, X.rx));
+    // Routing has waited for GPU 0's stream, including the previous layer's peer results. The host buffers and the
+    // events can be reused because both legs of the previous transfer completed before GPU 0 consumed those results.
+    const size_t bytes = (size_t) T * C * sizeof(uint16_t);
+    const int pieces = ik2::pfx_copy::pieces(bytes, X.pipeline);
+    const cudaEvent_t* ready = pieces > 1 ? X.x_chunks : &X.ev_x;
+    CU(ik2::pfx_copy::download(X.hx, xq16, bytes, pieces, ready, X.rx));
     ++X.layers;
     for (int p = 0; p < g_n_peer; ++p) {
         PfxPeer* Q = X.by[p];
@@ -5938,12 +5959,8 @@ void pfx_begin(const Model& M, int l, int T, const uint16_t* xq16, const int* gi
         if (!peer_rows) continue;
         DevScope on(Q->dev);
         Q->yr.reset();
-        CU(cudaStreamWaitEvent(Q->s, X.ev_x, 0));
-        if (X.log) {
-            CU(cudaEventRecord(Q->ta, Q->s));
-            Q->timed = true;
-        }
-        CU(cudaMemcpyAsync(Q->x16, X.hx, (size_t) T * C * 2, cudaMemcpyHostToDevice, Q->s));
+        CU(ik2::pfx_copy::upload(Q->x16, X.hx, bytes, pieces, ready, Q->s, X.log ? Q->ta : nullptr));
+        if (X.log) Q->timed = true;
         CU(cudaMemcpyAsync(Q->gidx, gidx, (size_t) S * 4, cudaMemcpyHostToDevice, Q->s));
         CU(cudaMemcpyAsync(Q->sg, sg, (size_t) S * 4, cudaMemcpyHostToDevice, Q->s));
         CU(cudaMemcpyAsync(Q->su, su, (size_t) S * 4, cudaMemcpyHostToDevice, Q->s));

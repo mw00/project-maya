@@ -3255,6 +3255,7 @@ Engine flags: `--max-context N` (262144), `--cache-gb N` (60: the expert cache's
 | `IK2_PFX` | `1` | `--gpus 2+`, Inkling 2 Small's layer-major prompt passes: every card runs its share of a layer's experts and GPU 0 adds the rows in index order (the same bits as GPU 0 alone); `0`: GPU 0 alone, every other card's expert streamed from RAM over its link |
 | `IK2_PFX_LOG` | `0` | `1`: after each prompt pass, the experts each card ran and fetched, its busy time, the rows sent back to GPU 0 |
 | `IK2_PFX_PEER_SUM` | `0` | `1`: in two-GPU CUDA prefill, layers with at least two peer picks per token on average send one weighted FP32 subtotal per token. Changes FP32 addition order. Read at startup |
+| `IK2_PFX_PIPELINE` | `0` | `1`: pipeline CUDA two-GPU prefill activations and eligible subtotal returns through pinned host memory in four pieces for payloads of at least 2 MiB |
 | `IK2_PFX_STAGE` | `4` | `IK2_PFX`: the staging slots each other card fetches RAM experts into |
 | `IK2_PF_P` | `0.999` | the prompt prefetch: an expert is copied ahead when the chance that some token of the layer picks it is at least this |
 | `IK2_WGMMA` | on | `0`: the mma.sync attention on Hopper too (the wgmma one needs a build with sm_90a) |
