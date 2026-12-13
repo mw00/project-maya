@@ -29,11 +29,17 @@ inline size_t bytes(size_t rows, size_t width, unsigned packed_banks = 0) {
            packed * pfx_half::bytes(rows, width);
 }
 
+inline int tile_count(int rows, int tile) {
+    const int tail = rows % tile;
+    // Keep the final rows in the same wire format as the rest of the pass.
+    return rows / tile + (tail >= kPackedMinRows);
+}
+
 // All source work is on stream 0 of the pair and all consumers on stream 1.
 // The caller waits for those consumers before reusing this pinned slab.
 inline cudaError_t copy(const State& from, const State& to, size_t rows, size_t width, void* host,
                         const cudaEvent_t (&ready)[kSpans][pfx_copy::kPipelinePieces],
-                        cudaStream_t send, cudaStream_t receive, Packing packing = {}) {
+                        cudaStream_t send, cudaStream_t receive, Packing packing = {}, bool split_spans = true) {
     auto* slab = static_cast<uint8_t*>(host);
     const size_t hidden_bytes = rows * width * sizeof(float);
     const size_t packed_bytes = pfx_half::bytes(rows, width);
@@ -60,7 +66,7 @@ inline cudaError_t copy(const State& from, const State& to, size_t rows, size_t 
                     if (err != cudaSuccess) return err;
                 }
             }
-            const int pieces = pfx_copy::pieces(span, true);
+            const int pieces = pfx_copy::pieces(span, split_spans);
             if (leg == 0)
                 err = pfx_copy::download(slab + offset, wire, span, pieces, ready[i], send);
             else

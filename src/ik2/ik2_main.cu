@@ -2145,17 +2145,37 @@ void use_dev(int d) {
 void* g_layer_state_host = nullptr;
 ik2::layer_handoff::Packing g_layer_state_pack;
 cudaEvent_t g_layer_state_ready[ik2::layer_handoff::kSpans][ik2::pfx_copy::kPipelinePieces]{};
+int g_layer_tile_rows = 0;
+std::vector<cudaEvent_t> g_layer_tile_ready;
 
-void layer_handoff(int rows, int width, int banks) {
+int layer_handoff(int rows, int width, int banks, int attn_chunk = 0) {
     if (banks != ik2::layer_handoff::kBanks || rows < 1 || (size_t) rows > dev_work(0).blk_ld ||
         (size_t) rows > dev_work(1).blk_ld || !g_layer_state_host)
         die("IK2_LAYER_LOCAL: invalid boundary state");
-    auto state = [width](const Work& W) {
-        return ik2::layer_handoff::State{W.h, W.blocks, W.pos, W.blk_ld * width};
+    auto state = [width](const Work& W, int row) {
+        const size_t offset = (size_t) row * width;
+        return ik2::layer_handoff::State{W.h + offset, W.blocks + offset, W.pos + row, W.blk_ld * width};
     };
-    CU(ik2::layer_handoff::copy(state(dev_work(0)), state(dev_work(1)), rows, width, g_layer_state_host,
-                               g_layer_state_ready, g_dev[0].s, g_dev[1].s, g_layer_state_pack));
+    namespace handoff = ik2::layer_handoff;
+    const int tiles = attn_chunk && g_layer_tile_rows && g_layer_tile_rows % attn_chunk == 0
+        ? handoff::tile_count(rows, g_layer_tile_rows) : 0;
+    if (tiles > 1) {
+        auto* host = static_cast<uint8_t*>(g_layer_state_host);
+        // Waits on the receive stream bind to the current records before the next tile reuses the span events.
+        for (int i = 0, row = 0; i < tiles; ++i) {
+            const int count = i + 1 == tiles ? rows - row : g_layer_tile_rows;
+            CU(handoff::copy(state(dev_work(0), row), state(dev_work(1), row), count, width, host,
+                             g_layer_state_ready, g_dev[0].s, g_dev[1].cs, g_layer_state_pack, false));
+            CU(cudaEventRecord(g_layer_tile_ready[i], g_dev[1].cs));
+            host += handoff::bytes(count, width, g_layer_state_pack.banks);
+            row += count;
+        }
+    } else {
+        CU(handoff::copy(state(dev_work(0), 0), state(dev_work(1), 0), rows, width, g_layer_state_host,
+                         g_layer_state_ready, g_dev[0].s, g_dev[1].s, g_layer_state_pack));
+    }
     CU(cudaSetDevice(0));   // use_dev() owns the change of the engine's current device
+    return tiles > 1 ? tiles : 0;
 }
 #endif
 
@@ -13165,8 +13185,9 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
         const int l = M.V[vis].l;
         Layer& Ly = bind_visit(M, vis);
 #ifndef MAYA_GPU_PORTABLE
+        int handoff_tiles = 0;
         if (g_layer_local && Ly.dev != g_cur) {
-            layer_handoff(T, C, nb);
+            handoff_tiles = layer_handoff(T, C, nb, taps ? 0 : sub_chunk);
             use_dev(Ly.dev);
         }
 #endif
@@ -13316,6 +13337,12 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
         }
         for (int off = 0; off < T; off += sub_chunk) {
             const int ts = std::min(sub_chunk, T - off);
+#ifndef MAYA_GPU_PORTABLE
+            if (handoff_tiles && off % g_layer_tile_rows == 0) {
+                const int tile = off / g_layer_tile_rows;
+                if (tile < handoff_tiles) CU(cudaStreamWaitEvent(g_s, g_layer_tile_ready[tile], 0));
+            }
+#endif
             const auto* cached = ts > 1 && weights.input.f16 ? &weights : nullptr;
             run_layer_attn(M, Ly, l, ts, pos0 + off, W.h + (size_t) off * C, W.pos + off, nb, off,
                            W.r + (size_t) off * C, W, nullptr, cached);
@@ -17996,6 +18023,16 @@ int main(int argc, char** argv) {
         CU(cudaHostAlloc(&g_layer_state_host, bytes, cudaHostAllocPortable));
         for (auto& span : g_layer_state_ready)
             for (auto& event : span) CU(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+        if (const char* setting = getenv("IK2_LAYER_HANDOFF_TILE")) {
+            const int tile = std::atoi(setting);
+            if (tile >= handoff::kPackedMinRows && (size_t) tile < rows) {
+                g_layer_tile_rows = tile;
+                DevScope receive(1);
+                g_layer_tile_ready.resize((rows + tile - 1) / tile);
+                for (auto& event : g_layer_tile_ready) CU(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
+                std::printf("layer-local: overlap %d-row handoff tiles with prefill attention\n", tile);
+            }
+        }
         std::printf("layer-local: one boundary through %.1f MiB of pinned staging (FP16 bank mask %u)%s\n",
                     bytes / 1048576.0, g_layer_state_pack.banks, g_graph ? ", one decode graph per GPU" : "");
     }
