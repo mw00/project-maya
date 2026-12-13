@@ -66,6 +66,10 @@ With layer-major expert placement, all 18,432 experts and the 1M FP8 KV cache st
 
 With that placement, `IK2_SKIP_LOCAL_PEER=1` bypasses the peer on 22 layers. At 25K context it removed 5,610 of 12,240 peer exchanges, saving 895.74 MiB of logical payload in the decode trace. Median decode increased from 78.8 to 82.0 tok/s at 2K and from 76.7 to 79.8 tok/s at 25K. All 30 matched native token sequences agreed. Prefill, prefix reuse, and cancellation passed.
 
+The live service also enables `IK2_DECODE_PEER_SUM=1` and `IK2_SNAPSHOT_VRAM=1`. On 25 peer-owned layers, decode returns 18 KiB of weighted FP32 output per visit. The mixed layer still returns the per-pick rows. The 256-output-token trace at 25K context saved 784.42 MiB of logical peer payload. Median decode increased from 82.0 to 86.5 tok/s at 2K and from 79.8 to 84.1 tok/s at 25K. All 30 matched native token sequences agreed, and prefill rates stayed within 0.5% of the preceding configuration.
+
+The eight sliding-KV snapshots reserve 640 MiB in VRAM. In the 2K edit-and-replay fixture, saving and restoring a snapshot each moved 80 MiB within the device. The 3,536-token rewind crossed the KV ring boundary, staged both segments in VRAM, and generated the same output as reading the edited prompt cold.
+
 ## Prefill priorities
 
 ### P0 · Pipeline both legs of the host-memory transfer
