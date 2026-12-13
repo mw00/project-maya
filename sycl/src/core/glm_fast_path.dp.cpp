@@ -1349,9 +1349,10 @@ bool Glm5Model::fast_setup(std::string &err) try {
             if (ws_map_.at("output.weight").type < (int) GGML_TYPE_COUNT) mtp_draft_setup(false);
         }
     }
-    // (the draft vocabulary's rows for the speculative decode on a split of 3+ GPUs; a two-GPU split drafts over the
-    // whole head, as up to v1.1.51 - #860)
-    if (mtp_il_ >= 0 && F->mtp_dv == 0 && F->mtp_emb_h == nullptr && n_parts_ != 2 &&
+    // (the draft vocabulary's rows for the speculative decode on a split of 3+ GPUs, or 2 GPUs with
+    // MAYA_GLM_SPEC_DRAFT_VOCAB=1; a two-GPU split otherwise drafts over the whole head, as up to v1.1.51 - #860)
+    if (mtp_il_ >= 0 && F->mtp_dv == 0 && F->mtp_emb_h == nullptr &&
+        (n_parts_ != 2 || maya::platform::env_switch("MAYA_GLM_SPEC_DRAFT_VOCAB")) &&
         ws_map_.find("output.weight") != ws_map_.end() &&
         ws_map_.at("output.weight").type < (int) GGML_TYPE_COUNT) {
         mtp_draft_setup(false);
@@ -6293,6 +6294,12 @@ void Glm5Model::fast_destroy() {
                      (unsigned long long) F->win_graphs.replays,
                      (unsigned long long) F->win_graphs.invalidations);
     F->win_graphs.clear();
+    if (F->bnd_prof_n > 0)
+        std::fprintf(stderr, "glm bnd prof CUDA%d (%llu calls, ms/call): wait_proc %.3f | drains_spares %.3f | "
+                             "bg %.3f | flush %.3f | adapt %.3f\n", dev_, (unsigned long long) F->bnd_prof_n,
+                     F->bnd_prof_t[0] / F->bnd_prof_n, F->bnd_prof_t[1] / F->bnd_prof_n,
+                     F->bnd_prof_t[2] / F->bnd_prof_n, F->bnd_prof_t[3] / F->bnd_prof_n,
+                     F->bnd_prof_t[4] / F->bnd_prof_n);
     for (auto& R : F->rc)
         if (R.base && R.registered) numa_pinned_free(R.base, (size_t) R.n * R.stride);
         else
@@ -7637,6 +7644,14 @@ void Glm5Model::fast_ahead_reader() {
 bool Glm5Model::fast_boundary(std::string &err) try {
     FastState* F = fast_;
     if (F == nullptr || F->lp.empty() || F->rc.empty()) return true;
+    static const bool bprof = getenv("MAYA_GLM_SPEC_PROF") != nullptr;
+    auto bt0 = std::chrono::steady_clock::now();
+    const auto blap = [&](int i) {
+        if (!bprof) return;
+        const auto t = std::chrono::steady_clock::now();
+        F->bnd_prof_t[i] += std::chrono::duration<double, std::milli>(t - bt0).count();
+        bt0 = t;
+    };
     // Also catches an asynchronous failure before waiting for routes that may never have been published.
     if (!glmfast::cuda_ok(DPCT_CHECK_ERROR(F->cs->wait()),
                           "glm boundary compute", err) ||
@@ -7645,6 +7660,7 @@ bool Glm5Model::fast_boundary(std::string &err) try {
     const Glm5Geometry& g = g_;
     while (F->processed.load(std::memory_order_acquire) < F->expected) cpu_relax();
     std::lock_guard<std::mutex> lk(F->mu);
+    blap(0);
     // a committed window's provisional routes still pending (the service thread applies them at the next route): now,
     // so the tier moves below see the kept tokens' counts at every boundary alike
     if (!F->prov_pend.empty()) fast_prov_resolve(true);
@@ -7971,6 +7987,7 @@ bool Glm5Model::fast_boundary(std::string &err) try {
     //     alone, not how fast the copies ran: the same prompt gives the same placement token for token, and a lead
     //     beside a helper on another GPU (MAYA_GLM_EXPERT_HELPER=link) gives the same answer run to run.
     {
+        blap(1);
         const int fixed_moves = glmfast::fixed_moves(F->helper.linked());
         ++F->bnd_seq;
         const int NE = g.n_expert;
@@ -8198,8 +8215,12 @@ bool Glm5Model::fast_boundary(std::string &err) try {
     if (win_submit && (!F->draining.empty() || !F->bg.empty()) && cudaStreamQuery(F->copy) == cudaErrorNotReady)
         (void)0;
 #endif
+    blap(2);
     flush();
+    blap(3);
     if (ok && !fast_helper_adapt(err)) return false;
+    blap(4);
+    if (bprof) ++F->bnd_prof_n;
     if (glmfast::dt_on()) {
         uint64_t hs = glmfast::dt_fnv(F->slot_of.data(), F->slot_of.size() * sizeof(int));
         uint64_t hr = glmfast::dt_fnv(F->ram_of.data(), F->ram_of.size() * sizeof(int));
@@ -9350,7 +9371,8 @@ bool Glm5Model::fast_mtp(int64_t p, int32_t next_tok, std::string& err, int step
     // whole head, #860.)  3+ GPUs (decode_spec asks nothing): the draft vocabulary while the answer stays in it, the
     // whole head while it does not - mtp_out_ (decode_spec keeps it) under decode_mtp's 2%.  One GPU: the caller's
     // choice (decode_mtp's own rule on mtp_out_; mtp_draft asks for the vocabulary)
-    sub = (sub || (!full_head && !sample_draft_on && n_parts_ > 2 && mtp_out_ < 0.02)) && F->mtp_dv > 0;
+    const bool sub_2gpu = n_parts_ == 2 && maya::platform::env_switch("MAYA_GLM_SPEC_DRAFT_VOCAB");
+    sub = (sub || (!full_head && !sample_draft_on && (n_parts_ > 2 || sub_2gpu) && mtp_out_ < 0.02)) && F->mtp_dv > 0;
     mtp_hx_pos_ = -1;   // head_x becomes the block's own hidden state
     if (next_tok < 0) {
         if (F->mtp_emb == nullptr || step < 1) {

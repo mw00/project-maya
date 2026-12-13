@@ -1041,9 +1041,16 @@ bool GlmExpertHelper::start(const maya::kernels::exl3::ExpertLayout* xl, int gu_
     } else {
         gf::quantize_q8_1(zero_copy_ ? x_z_ : x_, xq_, n_embd_, stream_);
         if (prof_ && !check(cudaEventRecord(ev_[2], stream_), "helper profile event", err, device_)) return failed();
-        gf::moe_gate_up(gu_type, plan, ne, n_embd_, n_ff_, limit, xq_, hq_, nullptr, 0, nullptr, 0, nullptr, stream_);
+#if defined(MAYA_USE_HIP)
+        if (!maya::kernels::glm_hip_down::moe_gate_up_token(gu_type, plan, ne, n_embd_, n_ff_, limit, xq_, hq_, stream_))
+#endif
+            gf::moe_gate_up(gu_type, plan, ne, n_embd_, n_ff_, limit, xq_, hq_, nullptr, 0, nullptr, 0, nullptr, stream_);
         if (prof_ && !check(cudaEventRecord(ev_[3], stream_), "helper profile event", err, device_)) return failed();
-        gf::moe_down(d_type, plan, ne, n_embd_, n_ff_, down_off, hq_, nullptr, zero_copy_ ? out_z_ : out_, stream_);
+#if defined(MAYA_USE_HIP)
+        if (!maya::kernels::glm_hip_down::moe_down(d_type, plan, ne, n_embd_, n_ff_, down_off, hq_, nullptr,
+                                                   zero_copy_ ? out_z_ : out_, stream_))
+#endif
+            gf::moe_down(d_type, plan, ne, n_embd_, n_ff_, down_off, hq_, nullptr, zero_copy_ ? out_z_ : out_, stream_);
     }
     if (prof_ && !check(cudaEventRecord(ev_[4], stream_), "helper profile event", err, device_)) return failed();
     if (!zero_copy_ && !check(cudaMemcpyAsync(out, out_, (size_t) n_embd_ * sizeof(float), cudaMemcpyDeviceToHost, stream_),

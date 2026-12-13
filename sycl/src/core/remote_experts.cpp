@@ -1137,12 +1137,19 @@ bool GlmExpertHelper::start(const maya::kernels::exl3::ExpertLayout* xl, int gu_
         if (prof_ &&
             !check(DPCT_CHECK_ERROR(dpct::sync_barrier(ev_[2], stream_)),
                    "helper profile event", err, device_)) return failed();
-        gf::moe_gate_up(gu_type, plan, ne, n_embd_, n_ff_, limit, xq_, hq_, nullptr, 0, nullptr, 0, nullptr, stream_);
+#if defined(MAYA_USE_HIP)
+        if (!maya::kernels::glm_hip_down::moe_gate_up_token(gu_type, plan, ne, n_embd_, n_ff_, limit, xq_, hq_, stream_))
+#endif
+            gf::moe_gate_up(gu_type, plan, ne, n_embd_, n_ff_, limit, xq_, hq_, nullptr, 0, nullptr, 0, nullptr, stream_);
         /* DPCT1024: The original code returned the error code that was further consumed by the program logic. This original code was replaced with 0. You may need to rewrite the program logic consuming the error code. */
         if (prof_ &&
             !check(DPCT_CHECK_ERROR(dpct::sync_barrier(ev_[3], stream_)),
                    "helper profile event", err, device_)) return failed();
-        gf::moe_down(d_type, plan, ne, n_embd_, n_ff_, down_off, hq_, nullptr, zero_copy_ ? out_z_ : out_, stream_);
+#if defined(MAYA_USE_HIP)
+        if (!maya::kernels::glm_hip_down::moe_down(d_type, plan, ne, n_embd_, n_ff_, down_off, hq_, nullptr,
+                                                   zero_copy_ ? out_z_ : out_, stream_))
+#endif
+            gf::moe_down(d_type, plan, ne, n_embd_, n_ff_, down_off, hq_, nullptr, zero_copy_ ? out_z_ : out_, stream_);
     }
     /* DPCT1024: The original code returned the error code that was further consumed by the program logic. This original code was replaced with 0. You may need to rewrite the program logic consuming the error code. */
     if (prof_ && !check(DPCT_CHECK_ERROR(dpct::sync_barrier(ev_[4], stream_)),
@@ -1622,7 +1629,8 @@ void GlmExpertHelper::close() {
         if (zc_host_) sycl::free((void *) zc_host_, dpct::get_in_order_queue());
         if (win_h_) sycl::free((void *) win_h_, dpct::get_in_order_queue());
         if (win_q_) sycl::free((void *) win_q_, dpct::get_in_order_queue());
-        if (pf_out_stage_) sycl::free((void *) pf_out_stage_, dpct::get_in_order_queue());
+        if (pf_out_stage_)
+            sycl::free((void *) pf_out_stage_, dpct::get_in_order_queue());
     }
     win_h_ = win_z_ = win_q_ = nullptr;
     pf_out_stage_ = nullptr;
@@ -2057,7 +2065,7 @@ bool RemoteExperts::open(int device, int slots, int64_t layers, int64_t experts,
     if (!check(DPCT_CHECK_ERROR(dpct::get_current_device().get_memory_info(
                    free_bytes, total_bytes)),
                "free memory", err, device)) {
-      close(); return false;
+        close(); return false;
     }
     uint64_t needed = 0;
     for (const auto& pair : selected)

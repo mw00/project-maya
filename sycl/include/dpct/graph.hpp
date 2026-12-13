@@ -10,6 +10,7 @@
 
 #include <sycl/ext/oneapi/experimental/graph.hpp>
 #include <sycl/sycl.hpp>
+#include <mutex>
 #include <unordered_map>
 
 namespace dpct {
@@ -40,29 +41,39 @@ public:
   }
 
   void begin_recording(sycl::queue *queue_ptr) {
-    // Calling begin_recording on an already recording queue is a no-op in SYCL
-    if (queue_graph_map.find(queue_ptr) != queue_graph_map.end()) {
-      return;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      if (queue_graph_map.find(queue_ptr) != queue_graph_map.end()) {
+        return;
+      }
     }
     auto graph = new sycl::ext::oneapi::experimental::command_graph<
         sycl::ext::oneapi::experimental::graph_state::modifiable>(
         queue_ptr->get_context(), queue_ptr->get_device());
-    auto result = queue_graph_map.insert({queue_ptr, graph});
-    if (!result.second) {
-      delete graph;
-      return;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      auto result = queue_graph_map.insert({queue_ptr, graph});
+      if (!result.second) {
+        delete graph;
+        return;
+      }
     }
     graph->begin_recording(*queue_ptr);
   }
 
   void end_recording(sycl::queue *queue_ptr,
                      dpct::experimental::command_graph_ptr *graph) {
-    auto it = queue_graph_map.find(queue_ptr);
-    if (it == queue_graph_map.end()) {
-      return;
+    dpct::experimental::command_graph_ptr g = nullptr;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      auto it = queue_graph_map.find(queue_ptr);
+      if (it == queue_graph_map.end()) {
+        return;
+      }
+      g = it->second;
+      queue_graph_map.erase(it);
     }
-    *graph = it->second;
-    queue_graph_map.erase(it);
+    *graph = g;
     (*graph)->end_recording();
   }
 
@@ -95,6 +106,7 @@ public:
   }
 
 private:
+  std::mutex mu_;
   std::unordered_map<sycl::queue *, command_graph_ptr> queue_graph_map;
   std::unordered_map<dpct::experimental::command_graph_ptr,
                      std::vector<sycl::ext::oneapi::experimental::node>>

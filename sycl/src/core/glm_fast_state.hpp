@@ -1251,6 +1251,8 @@ struct Glm5Model::FastState {
     glmfast::LayerGraphs kda_graphs;
     bool win_graph_broken = false;   // verify-window graph capture failed once: direct launches for this engine's life
     glmfast::LayerGraphs win_graphs;
+    uint64_t bnd_prof_n = 0;
+    double bnd_prof_t[5] = {};       // fast_boundary sub-timers (wait_proc, drains_spares, bg, flush, helper_adapt)
     std::vector<dpct::event_ptr> pev;
     std::vector<const char*> pname;
     size_t pn = 0;

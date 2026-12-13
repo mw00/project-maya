@@ -19,6 +19,10 @@ bool moe_down_multi(int d_type, const glmf::MoeDev& d, int k, int n_embd, int n_
 // Deduped IQ2_XXS gate/up for multi-token verify windows (T=2..4, 16 warps, 2.6 KB LDS, 0-ULP exact).
 bool moe_gate_up_dedup(int gu_type, const glmf::MoeDev& d, int k, int n_embd, int n_ff, float limit,
                        const void* xq, void* hq, cudaStream_t s);
+// A token's call on the helper (GlmExpertHelper::start): the IQ2_S gate/up over the gfx906 LDS grid, where it was
+// measured. False on every other GPU and for every other type: the caller's generic kernel runs as before
+bool moe_gate_up_token(int gu_type, const glmf::MoeDev& d, int k, int n_embd, int n_ff, float limit,
+                       const void* xq, void* hq, cudaStream_t s);
 #endif
 
 } // namespace maya::kernels::glm_hip_down
