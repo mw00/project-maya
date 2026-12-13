@@ -958,8 +958,9 @@ std::vector<std::string> serve_info_lines(const backend & be, const serve_option
     }
     if (opt.vision_proj) {
         // what the server needs to write a picture's tokens and its pixels' size (3.3, serve/qwen4moe_vision.py)
-        l += strf(" vision_patch=%d vision_merge=%d vision_min_pixels=%d vision_max_pixels=%d", opt.vision_patch,
-                  opt.vision_merge, opt.vision_min_pixels, opt.vision_max_pixels);
+        l += strf(" vision_patch=%d vision_merge=%d vision_min_pixels=%d vision_max_pixels=%d vision_on=%s",
+                  opt.vision_patch, opt.vision_merge, opt.vision_min_pixels, opt.vision_max_pixels,
+                  opt.vision_gpu ? "gpu" : "cpu");
         if (opt.image_token >= 0) {
             l += strf(" image_token=%d image_start=%d image_end=%d", opt.image_token, opt.image_start,
                       opt.image_end);
@@ -1669,6 +1670,9 @@ struct serve_session::impl {
             }
             vision_options vo;
             vo.n_threads = opt.vision_threads > 0 ? opt.vision_threads : be.info().n_threads;
+            vo.gpu       = opt.vision_gpu;
+            vo.gpu_device = opt.vision_device;
+            vo.gpu_keep_free = opt.vision_keep_free;
             tower_.reset(new vision_tower(*opt.vision_proj, vo));
         }
         return *tower_;
@@ -1717,9 +1721,12 @@ struct serve_session::impl {
         cp.used  = ++picture_clock;
         pictures_bytes += bytes;
         pictures_[key] = cp;
-        say(strf("maya-qwen4moe: vision: picture %d x %d, %lld rows of %d read in %s ms at position %d; the text "
-                 "after it continues at %d", prepared.width, prepared.height, (long long) out->n_rows(), out->n_embd,
-                 num(ms, 1).c_str(), (int) p0, (int) (p0 + out->n_pos)));
+        say(strf("maya-qwen4moe: vision: picture %d x %d, %lld rows of %d read in %s ms on %s at position %d; the "
+                 "text after it continues at %d", prepared.width, prepared.height, (long long) out->n_rows(),
+                 out->n_embd, num(ms, 1).c_str(), out->on.c_str(), (int) p0, (int) (p0 + out->n_pos)));
+        if (!out->gpu_error.empty()) {
+            say("maya-qwen4moe: vision: read on the CPU: " + out->gpu_error);
+        }
         return out;
     }
 

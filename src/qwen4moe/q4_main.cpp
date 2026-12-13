@@ -23,6 +23,7 @@
 #include "q4_model.h"
 #include "q4_modes.h"
 #include "q4_serve.h"
+#include "q4_vision_gpu.h"
 #include "q4_threads.h"  // the physical-core thread count and the NUMA placement (q4_numa.h)
 #include "q4_steer.h"
 
@@ -265,6 +266,7 @@ struct args {
     int                  parallel      = 1;
     int                  prompt_cache  = -1;  // restore points kept (-1: MAYA_Q4_SNAPSHOTS)
     std::string          backend       = "cpu";
+    bool                 backend_given = false;
     std::string          cal_file;
     std::string          profile;              // --profile: the expert profile beside the store (a GPU backend's)
     bool                 ignore_cal  = false;  // --ignore-cal: the store is neither read nor written
@@ -323,6 +325,8 @@ struct args {
     std::string mmproj;
     int64_t     enc_width  = 0;
     int64_t     enc_height = 0;
+    bool        vision_gpu       = false;  // --vision-gpu on|off (else MAYA_Q4_VISION_GPU, default off): the tower's
+    bool        vision_gpu_given = false;  // blocks on the GPU when the build has a runner; given: the flag set it
 };
 
 // the Attribution Notice of the engine's licence (the Project Maya Attribution License 1.0; LICENSES.md quotes it):
@@ -439,6 +443,12 @@ const char * const USAGE =
     "  --size WxH               with --encode-image: a raw RGB file's width and height\n"
     "  --mmproj FILE            the model's vision projector (clip.*, qwen3vl_merger): pictures in a chat with --serve,\n"
     "                           or one picture through the tower alone with --encode-image\n"
+    "  --vision-gpu on|off      the tower's patch embedding, blocks and merger on the GPU (CUDA builds; default off, or\n"
+    "                           MAYA_Q4_VISION_GPU=on|off; the rows differ from the CPU tower's by float rounding).\n"
+    "                           --repeatable and an explicit non-CUDA backend keep the tower on the CPU. Otherwise:\n"
+    "                           the same operations with the engine's GEMMs, VRAM taken only while a picture is read;\n"
+    "                           the CPU tower runs when the GPU cannot (a weight type it lacks, or less free VRAM than\n"
+    "                           it needs on top of the reserve the engine leaves for other programs, --reserve-gb)\n"
     "  --backends               the compute backends this build carries: cpu, then the GPU one it was built with\n"
     "                           (cuda or hip; nothing there when it was built without one), and exit\n"
     "  --version, --help        the version and the engine's Attribution Notice, or this text, then exit\n"
@@ -730,6 +740,12 @@ std::string parse_args(int argc, char ** argv, args & a) {
             if (!value(a.dump_image) || a.dump_image.empty()) {
                 return "--dump-image needs a file to write";
             }
+        } else if (f == "--vision-gpu") {
+            if (!value(v) || (v != "on" && v != "off")) {
+                return "--vision-gpu needs on or off";
+            }
+            a.vision_gpu       = v == "on";
+            a.vision_gpu_given = true;
         } else if (f == "--mmproj") {
             if (!value(a.mmproj) || a.mmproj.empty()) {
                 return "--mmproj needs a file (the model's vision projector)";
@@ -759,6 +775,7 @@ std::string parse_args(int argc, char ** argv, args & a) {
                 return "--backend needs cpu, cuda, hip, sycl or metal";
             }
             a.backend = v;
+            a.backend_given = true;
         } else if (f == "--cal-file") {
             if (!value(a.cal_file)) {
                 return "--cal-file needs a file";
@@ -1100,6 +1117,9 @@ int run(int argc, char ** argv) {
             return q4::check::main_check_file(argc, argv);  // plan 8.0: reads headers only, loads no model
         }
     }
+#if defined(Q4_WITH_CUDA)
+    q4::register_vision_gpu();  // the vision tower's GPU runner (gpu/q4g_vision.cu); --vision-gpu off skips it
+#endif
     args              a;
     const std::string bad = parse_args(argc, argv, a);
     if (a.help) {
@@ -1197,6 +1217,16 @@ int run(int argc, char ** argv) {
     } else if (!a.prefill_chunk_given && (a.backend == "cuda" || a.backend == "hip" || a.backend == "sycl" ||
                                           a.backend == "metal")) {
         a.prefill_chunk = 2048;
+    }
+    if (!a.vision_gpu_given) {  // MAYA_Q4_VISION_GPU: the default of --vision-gpu (a model config's env reaches it)
+        if (const char * v = std::getenv("MAYA_Q4_VISION_GPU"); v != nullptr && *v != 0) {
+            const std::string s(v);
+            if (s == "on" || s == "1") {
+                a.vision_gpu = true;
+            } else if (s != "off" && s != "0") {
+                say("maya-qwen4moe: WARNING - MAYA_Q4_VISION_GPU=" + s + " is not on or off; using off");
+            }
+        }
     }
     if (!bad.empty()) {
         return fail(bad, 2);
@@ -1331,6 +1361,12 @@ int run(int argc, char ** argv) {
             eo.height     = (int32_t) a.enc_height;
             eo.dump_image = a.dump_image;
             eo.n_threads  = threads;
+            eo.vision_gpu = a.vision_gpu && !a.repeatable && (!a.backend_given || a.backend == "cuda") &&
+                            q4::vision_gpu() != nullptr;
+            eo.vision_device = a.gpus_wanted.empty() ? 0 : a.gpus_wanted.front();
+            if (a.vram_gb > 0.0) {
+                eo.keep_free = (uint64_t) (a.vram_gb * (double) (1u << 30));
+            }
             const q4::encode_image_result r = q4::run_encode_image(eo);
             say(strf("maya-qwen4moe: vision: %d x %d pixels, %d x %d encoded, %lld rows of %d in %.1f ms (%.1f ms "
                      "warm); text position %d, the text after it continues at %d; row 0 at (t, y, x, z) %d, %d, %d, "
@@ -1338,6 +1374,8 @@ int run(int argc, char ** argv) {
                      r.source.width, r.source.height, r.prepared.width, r.prepared.height, (long long) r.n_rows,
                      r.n_embd, r.ms, r.ms_warm, r.p0, r.p0 + r.n_pos, r.pos[0], r.pos[1], r.pos[2], r.pos[3],
                      a.dump_image.c_str()));
+            say("maya-qwen4moe: vision: the blocks ran on " + r.on +
+                (r.gpu_error.empty() ? std::string() : " (" + r.gpu_error + ")"));
         } catch (const std::exception & e) {
             return fail(e.what(), 1);
         }
@@ -2054,7 +2092,7 @@ int run(int argc, char ** argv) {
     }
     // pictures in a chat (3.3, GENI): the tower's file is read here, so a wrong one fails the start rather than every
     // request, and INFO can say what the server needs (the image tokens, the pixel budget). The tower itself is built
-    // when the first picture arrives, on the CPU; the text model reads its rows as embedding inputs. A projector this
+    // when the first picture arrives; the text model reads its rows as embedding inputs. A projector this
     // build cannot use leaves the model text only (a config the setup wrote must not stop the model answering): INFO
     // says vision=none and a GENI is refused with the reason.
     if (!a.mmproj.empty()) {
@@ -2077,6 +2115,11 @@ int run(int argc, char ** argv) {
             so.vision_min_pixels = mh.image_min_pixels;
             so.vision_max_pixels = mh.image_max_pixels;
             so.vision_threads    = threads;
+            so.vision_gpu = a.vision_gpu && !a.repeatable && a.backend == "cuda" && q4::vision_gpu() != nullptr;
+            so.vision_device = a.gpus_wanted.empty() ? 0 : a.gpus_wanted.front();
+            // the tower never takes the room the backend leaves free for the desktop and other programs: --reserve-gb,
+            // or the backend's default reserve (q4_dev.h gpu_backend_options::vram_reserve, 512 MiB)
+            so.vision_keep_free  = a.vram_gb > 0.0 ? (uint64_t) (a.vram_gb * (double) (1u << 30)) : (512ull << 20);
             const auto id_of = [&](const char * text) -> int32_t {
                 for (size_t i = 0; i < vf.tokens.size(); ++i) {
                     if (vf.tokens[i] == text) {
@@ -2093,14 +2136,15 @@ int run(int argc, char ** argv) {
                             "a picture cannot be written into a prompt", 2);
             }
             say(strf("maya-qwen4moe: pictures: %s, patch %d, merge %d (a side is a multiple of %d), %d to %d pixels "
-                     "(%lld to %lld tokens) a picture; the tower runs on the CPU when one arrives; tokens %d / %d / %d",
+                     "(%lld to %lld tokens) a picture; the tower runs on the %s when one arrives; tokens %d / %d / %d",
                      a.mmproj.c_str(), so.vision_patch, so.vision_merge, so.vision_patch * so.vision_merge,
                      so.vision_min_pixels, so.vision_max_pixels,
                      (long long) (so.vision_min_pixels / (so.vision_patch * so.vision_merge) /
                                   (so.vision_patch * so.vision_merge)),
                      (long long) (so.vision_max_pixels / (so.vision_patch * so.vision_merge) /
                                   (so.vision_patch * so.vision_merge)),
-                     so.image_start, so.image_token, so.image_end));
+                     so.vision_gpu ? "GPU (the CPU if the GPU cannot)" : "CPU", so.image_start, so.image_token,
+                     so.image_end));
         } else {
             say(strf("maya-qwen4moe: --mmproj %s: %s: pictures are off, text only", a.mmproj.c_str(),
                      so.vision_off.c_str()));

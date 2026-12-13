@@ -989,6 +989,9 @@ encode_image_result run_encode_image(const encode_image_options & o) {
     std::unique_ptr<mmproj> mp = mmproj::load(o.mmproj);
     vision_options          vo;
     vo.n_threads = o.n_threads;
+    vo.gpu       = o.vision_gpu;
+    vo.gpu_device = o.vision_device;
+    vo.gpu_keep_free = o.keep_free;
     vision_tower tw(*mp, vo);
 
     const std::vector<uint8_t> bytes = read_whole_file(o.image, "--encode-image");
@@ -1031,6 +1034,8 @@ encode_image_result run_encode_image(const encode_image_options & o) {
     const clk::time_point t1 = clk::now();
     const vision_output   warm = tw.encode(prepared, (int32_t) p0);
     r.ms_warm = ms_since(t1);
+    r.on        = warm.on;
+    r.gpu_error = warm.gpu_error;
 
     r.nx     = warm.nx;
     r.ny     = warm.ny;
