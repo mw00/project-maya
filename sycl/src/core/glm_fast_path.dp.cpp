@@ -3412,6 +3412,7 @@ bool Glm5Model::fast_helper_adapt(std::string& err) {
         if (R.st[(size_t) rs] != FastState::kRHold && R.st[(size_t) rs] != FastState::kRHelper) primary[key] = 0;
     }
     const auto swaps = F->helper.swaps(F->cnt, primary, g_.n_expert, 8);
+    if (!swaps.empty()) F->helper.peer_sync();
     // MAYA_GLM_HELPER_KEEP_TEST=1 (debug, off by default): before the loop every swap's incoming expert gives its tier
     // slot up, so each swap takes the path of one whose incoming expert has no slot - on real traffic that path is
     // rare, a hot expert keeping its slot - and under MAYA_GLM_TIER_VERIFY=1 (fast_boundary) its tables are checked
@@ -8912,8 +8913,14 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string &err) try {
         FastState* F;
         const void* saved_ans;
         bool active;
+        bool launched = false;
+        bool committed = false;
         ~PeerGuard() {
             if (active) {
+                if (launched && !committed) {
+                    F->helper.peer_abort();
+                    F->helper.peer_sync();
+                }
                 F->md.peer_req = nullptr;
                 F->md.peer_xq = nullptr;
                 F->md.cpu_ans = saved_ans;
@@ -8928,14 +8935,20 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string &err) try {
         F->md.cpu_ans = &mbl->ans[0];
 #if defined(MAYA_USE_HIP)
         if (peer_route_on) {
+            const uint32_t span = (uint32_t) F->helper.peer_layer_count();
+            if (F->peer_seq_h > 0x7ffff000u - span) F->peer_seq_h = 0u;
             const uint32_t base_seq = F->peer_seq_h + 1u;
-            F->peer_seq_h += (uint32_t) F->helper.peer_layer_count();
+            F->peer_seq_h += span;
             F->win.peer_route_active = true;
             maya::kernels::glm_hip_mb::launch_set_base(F->peer_base_seq_d, base_seq, s);
             if (!F->helper.peer_launch(1, base_seq, err)) return false;
+            peer_guard.launched = true;
         } else
 #endif
-        if (!F->helper.peer_launch(1, (uint32_t) (F->expected + 1), err)) return false;
+        {
+            if (!F->helper.peer_launch(1, (uint32_t) (F->expected + 1), err)) return false;
+            peer_guard.launched = true;
+        }
     }
     if (F->prof_on) F->mark("start");
     int peer_idx = 0;
@@ -9159,6 +9172,7 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string &err) try {
         err = std::string("glm fast: ") + maya::gpuport::error_name(e);
         return false;
     } }
+    peer_guard.committed = true;
     return true;
 }
 catch (sycl::exception const &exc) {
@@ -9432,8 +9446,14 @@ bool Glm5Model::fast_mtp(int64_t p, int32_t next_tok, std::string& err, int step
         FastState* F;
         const void* saved_ans;
         bool active;
+        bool launched = false;
+        bool committed = false;
         ~MtpPeerGuard() {
             if (active) {
+                if (launched && !committed) {
+                    F->helper.peer_abort();
+                    F->helper.peer_sync();
+                }
                 F->md.peer_req = nullptr;
                 F->md.peer_xq = nullptr;
                 F->md.cpu_ans = saved_ans;
@@ -9448,12 +9468,17 @@ bool Glm5Model::fast_mtp(int64_t p, int32_t next_tok, std::string& err, int step
         F->md.cpu_ans = &mbl->ans[0];
         F->win.peer_route_active = true;
         F->win.peer_idx = 0;
+        if (F->peer_seq_h >= 0x7ffff000u) F->peer_seq_h = 0u;
         const uint32_t seq = ++F->peer_seq_h;
         maya::kernels::glm_hip_mb::launch_set_base(F->peer_base_seq_d, seq, s);
         if (!F->helper.peer_launch_draft(seq, err)) return false;
+        mtp_peer_guard.launched = true;
     }
 #endif
     if (!fast_moe(il, pf_pending, err)) return false;
+#if defined(MAYA_USE_HIP)
+    mtp_peer_guard.committed = true;
+#endif
     gf::rms_q8(F->mtp_h, F->ffn, Ly.shnorm, g.norm_eps, E, F->head_x, F->head_xq, s);
     if (!head) return true;   // (the caller runs the head: several conversations' steps through it at once)
     const WSlot& ow = ws_map_.at("output.weight");

@@ -1924,7 +1924,7 @@ bool Glm5Model::prefill_setup(std::string &err) try {
     // 7.53 GB 5060, 110 MB free, failed on every GEMM of the chunk; the same card at 480 MB free ran them).  One
     // small GEMM of each kind now, while the pool is not allocated yet, and the pool's fill cannot take it away.
 #if defined(MAYA_USE_HIP)
-    if (!maya::kernels::glm_hip_rdna::hip_blas_ok()) {
+    if (!maya::kernels::glm_hip_rdna::hip_blas_ok() && maya::kernels::glm_hip_rdna::use_rdna_gemm(false)) {
         std::fprintf(stderr, "glm prefill: CUDA%d using built-in RDNA WMMA GEMMs (no rocBLAS overlay needed)\n", dev_);
     } else
 #endif
@@ -2409,6 +2409,8 @@ bool Glm5Model::vision_reclaim(std::string& err) {
 bool Glm5Model::lend_tail(size_t limit, uint64_t &moved, uint64_t &dropped,
                           std::string &err) try {
     FastState* F = fast_;
+    // Drain any in-flight peer-mailbox decode work on Halo's peer_stream_ before prefill uses Halo's stream_ or lends VRAM.
+    F->helper.peer_sync();
     // background moves in flight land first and no new ones start (fast_boundary step 5): a slot with a copy on its
     // way would otherwise be lent under it
     F->bg_hold = true;
@@ -2635,6 +2637,7 @@ bool Glm5Model::prefill_return(std::string &err) try {
     }
     // Integrated helper: absorb any VRAM experts parked in RAM during lending so decode never falls back to CPU/PCIe.
     if (F->helper.integrated() && F->helper_owned_d != nullptr) {
+        F->helper.peer_sync();
         bool changed = false;
         const int NE = g_.n_expert;
         for (int il = l0_; il < lt_; ++il) {
@@ -3902,7 +3905,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
                     auto H_n_ct2 = H.n;
 
                     cgh.parallel_for<
-                        dpct_kernel_name<class add_f16_to_f32_kernel_b088b9>>(
+                        dpct_kernel_name<class add_f16_to_f32_kernel_2b224a>>(
                         sycl::nd_range<3>(sycl::range(1, 1, grid) *
                                               sycl::range(1, 1, 256),
                                           sycl::range(1, 1, 256)),
@@ -3921,7 +3924,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
                     auto H_n_ct2 = H.n;
 
                     cgh.parallel_for<
-                        dpct_kernel_name<class add_f32_kernel_f493e1>>(
+                        dpct_kernel_name<class add_f32_kernel_5f6dbe>>(
                         sycl::nd_range<3>(sycl::range(1, 1, grid) *
                                               sycl::range(1, 1, 256),
                                           sycl::range(1, 1, 256)),
@@ -3945,7 +3948,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
                     auto H_n_ct2 = H.n;
 
                     cgh.parallel_for<
-                        dpct_kernel_name<class add_f32_kernel_4eb113>>(
+                        dpct_kernel_name<class add_f32_kernel_a9db8a>>(
                         sycl::nd_range<3>(sycl::range(1, 1, grid) *
                                               sycl::range(1, 1, 256),
                                           sycl::range(1, 1, 256)),
@@ -6111,7 +6114,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string &err,
                     auto S_ffn_ct0 = S->ffn;
 
                     cgh.parallel_for<
-                        dpct_kernel_name<class add_f32_kernel_856cc0>>(
+                        dpct_kernel_name<class add_f32_kernel_9f86aa>>(
                         sycl::nd_range<3>(
                             sycl::range(1, 1,
                                         (unsigned)std::min<int64_t>(

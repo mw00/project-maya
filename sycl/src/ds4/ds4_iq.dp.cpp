@@ -9,6 +9,7 @@
 #include "maya/sycl_math.hpp"
 #include "ds4_iq.dp.hpp"
 #include "ds4_iq1_codes.hpp"
+#include "ds4_iq_dn_pair.hpp"
 #include "ds4_par_exp.h"
 #include "ds4_pdl.dp.hpp"
 #include "maya/kernels/lane_xor.hpp"   // warp sums in registers on RDNA
@@ -1169,8 +1170,11 @@ void gate_up_kernel_wrapper(const Args a, int groups) {
 
 // grid (n_embd / (8 RW RP), groups): RW rows of the down a warp a pass for NE entries a pass, against their int8 h ->
 // part.  PS (RP 1): as gate_up_kernel's
+// PAIR (RW 4): 8 lanes a row, each lane's sub-blocks in two sums - kb = lane, lane + 16, .. and lane + 8, lane + 24, ..,
+// the sums RW 2's lanes lane and lane + 8 make - added, then lanes_sum<4>: RW 2's tree (its xor-8 step that add), the
+// same bits as RW 2 with half the lanes a row (DS4 2304-wide down: 72 sub-blocks were 5 for lanes 0-7 and 4 for 8-15)
 template <int T, int NE, int RP = 1, bool AH = false, int RW = kDnRW,
-          bool PS = false>
+          bool PS = false, bool PAIR = false>
 /* DPCT1110: The total declared local variable size in device function down_kernel exceeds 128 bytes and may cause high register pressure. Consult with your hardware vendor to find the total register size available and adjust the code, or use smaller sub-group size to avoid high register pressure. */
 void down_kernel(const Args a, int groups) {
 #if DS4_IQ_STRICT_FP
@@ -1182,6 +1186,7 @@ void down_kernel(const Args a, int groups) {
     constexpr int LPR = 32 / RW;
     constexpr bool CT = kCodes<T, PS>;
     static_assert(!PS || RP == 1, "a persistent item: one pass of rows");
+    static_assert(!PAIR || (!PS && RP == 1 && RW == 4), "PAIR runs RW=4 without PS or RP");
     auto &tab = *sycl::ext::oneapi::group_local_memory_for_overwrite<
         uint32_t[kTabW<T, CT>]>(
         sycl::ext::oneapi::this_work_item::get_work_group<3>());
@@ -1224,9 +1229,10 @@ void down_kernel(const Args a, int groups) {
                     lane32 / LPR;
                 if (row >= a.n_embd) continue;
                 const uint8_t* d = blob + a.tr[2] + (size_t) row * rb;
-                float ad[NE];
+                float ad[NE], bd[NE];
 #pragma unroll
-                for (int i = 0; i < NE; ++i) ad[i] = 0.0f;
+                for (int i = 0; i < NE; ++i) ad[i] = bd[i] = 0.0f;
+                bool odd = false;
                 Ahead<T, AH, CT> pd;
                 if (lane < nsb) pd.load(d, lane);
                 for (int kb = lane; kb < nsb; kb += LPR) {
@@ -1243,8 +1249,18 @@ void down_kernel(const Args a, int groups) {
                                                      (size_t)es[i] * a.n_ff +
                                                      (size_t)kb * 32);
                             const sycl::int4 ha = hp[0], hb = hp[1];
-                            ad[i] = fma_no_contract(a.hd[(size_t) es[i] * nsb + kb], sub_dot<T, kMinDN>(sd, ha, hb), ad[i]);
+                            if (PAIR && odd)
+                                bd[i] = fma_no_contract(a.hd[(size_t) es[i] * nsb + kb], sub_dot<T, kMinDN>(sd, ha, hb),
+                                                        bd[i]);
+                            else
+                                ad[i] = fma_no_contract(a.hd[(size_t) es[i] * nsb + kb], sub_dot<T, kMinDN>(sd, ha, hb),
+                                                        ad[i]);
                         }
+                    if constexpr (PAIR) odd = !odd;
+                }
+                if constexpr (PAIR) {
+#pragma unroll
+                    for (int i = 0; i < NE; ++i) ad[i] = fadd_no_fma(ad[i], bd[i]);
                 }
 #pragma unroll
                 for (int i = 0; i < NE; ++i)
@@ -1259,7 +1275,7 @@ void down_kernel(const Args a, int groups) {
 
 // Auto generated SYCL kernel wrapper used to migration kernel function pointer.
 template <int T, int NE, int RP = 1, bool AH = false, int RW = kDnRW,
-          bool PS = false>
+          bool PS = false, bool PAIR = false>
 void down_kernel_wrapper(const Args a, int groups) {
     sycl::queue queue = *dpct::kernel_launcher::_que;
     unsigned int localMemSize = dpct::kernel_launcher::_local_mem_size;
@@ -1285,10 +1301,10 @@ void down_kernel_wrapper(const Args a, int groups) {
         
         
 
-        cgh.parallel_for<dpct_kernel_name<class down_kernel_, dpct_kernel_scalar<T>, dpct_kernel_scalar<NE>, dpct_kernel_scalar<RP>, dpct_kernel_scalar<AH>, dpct_kernel_scalar<RW>, dpct_kernel_scalar<PS>>>(
+        cgh.parallel_for<dpct_kernel_name<class down_kernel_, dpct_kernel_scalar<T>, dpct_kernel_scalar<NE>, dpct_kernel_scalar<RP>, dpct_kernel_scalar<AH>, dpct_kernel_scalar<RW>, dpct_kernel_scalar<PS>, dpct_kernel_scalar<PAIR>>>(
             nr, exp_props,
             [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
-                down_kernel<T, NE, RP, AH, RW, PS>(
+                down_kernel<T, NE, RP, AH, RW, PS, PAIR>(
                     a, groups);
             });
     });
@@ -2878,6 +2894,11 @@ static bool gu_pair() {
     static const bool on = !(std::getenv("MAYA_IQ_GU_PAIR") && std::getenv("MAYA_IQ_GU_PAIR")[0] == '0');
     return on;
 }
+// (down_kernel's PAIR form for the token windows' experts - opt-in: MAYA_IQ_DN_PAIR=1; off by default)
+static bool dn_pair() {
+    static const bool on = parse_dn_pair_env(std::getenv("MAYA_IQ_DN_PAIR"));
+    return on;
+}
 template <int T, int NE, int EPI = 0>
 void launch_gu(const Args &a, dpct::dim3 grid, dpct::queue_ptr s) {
 #if DS4_IQ_PERSIST_BUILD
@@ -2963,6 +2984,17 @@ void launch_dn(const Args &a, dpct::dim3 grid, dpct::queue_ptr s) {
         if (ah) {
             pdl_launch(down_kernel_wrapper<T, NE, 1, true>,
                        grid, kThreads, 0, s, a, ng);
+            return;
+        }
+    }
+    // (PAIR: 4 rows a warp, RW 2's bits - opt-in via MAYA_IQ_DN_PAIR=1 when n_ff's 32-value sub-blocks do not divide
+    //  16 evenly, e.g. DS4's 2304 -> 72 sub-blocks: RW 2 ran 5 iterations with lanes 8-15 idle on the last, PAIR's
+    //  8 lanes/row runs 9 full iterations)
+    if constexpr (dn_pair_type_ok(T, NE, kIQ3_XXS, kIQ3_S) && !kPersist<T, 0> && kDnRW == 2) {
+        if (dn_pair() && dn_pair_shape_ok(grid.x, a.n_ff)) {
+            pdl_launch(down_kernel_wrapper<T, NE, 1, false, 4, false, true>,
+                       dpct::dim3(grid.x / 2, grid.y), kThreads, 0, s, a,
+                       (int)grid.y);
             return;
         }
     }

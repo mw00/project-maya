@@ -2243,6 +2243,7 @@ class EngineHostCode(unittest.TestCase):
             "if (maya::gpuport::elapsed_ms(*S->ev_c0, *S->ev_pready[pre_b], landed) &&\n"
             "                    maya::gpuport::elapsed_ms(*S->ev_c0, *S->ev_c1, pc) &&\n"
             "                    maya::gpuport::elapsed_ms(*S->ev_pstart, *S->ev_pready[pre_b], pt)) {", fixed)
+        self.assertNotIn("pready_ok", fixed)
         self.assertNotIn("ev_pready->get_profiling_info<", fixed)
         self.assertNotRegex(fixed, r"S->ev_pready\[pre_b\]\s*->get_profiling_info")
         self.assertIn("S->ms_disk += waited_ms;\n"

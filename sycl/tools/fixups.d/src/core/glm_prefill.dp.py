@@ -190,7 +190,15 @@ COPY_LANE = (
     ),
     (
         "                float landed = 0.0f, pc = 0.0f, pt = 0.0f;\n"
-        "                if (DPCT_CHECK_ERROR(landed =\n"
+        "                const bool pready_ok =\n"
+        "                    S->ev_pready[pre_b]\n"
+        "                        ->get_info<\n"
+        "                            sycl::info::event::command_execution_status>() ==\n"
+        "                    sycl::info::event_command_status::complete;\n"
+        "                /* DPCT1010: SYCL uses exceptions to report errors and does not use the error codes. The cudaGetLastError function call was replaced with 0. You need to rewrite this code. */\n"
+        "                if (!pready_ok)(void) 0;\n"
+        "                if (pready_ok &&\n"
+        "                    DPCT_CHECK_ERROR(landed =\n"
         "                                         (S->ev_pready[pre_b]\n"
         "                                              ->get_profiling_info<\n"
         "                                                  sycl::info::event_profiling::\n"
