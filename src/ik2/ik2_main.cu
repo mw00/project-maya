@@ -2262,7 +2262,7 @@ PrefillAttentionWeights prefill_attention_weights(const Layer& layer) {
     const auto eligible = [](const Mat& m) {
         return m.N > 0 && m.K > 0 && m.q8 && m.q8d && !m.f16 && !m.nseg && (size_t) m.N * m.K <= g_w16_n;
     };
-    if (layer.dev != 0 || !eligible(weights.input) || !eligible(weights.output) ||
+    if ((!g_layer_local && layer.dev != 0) || !eligible(weights.input) || !eligible(weights.output) ||
         (!layer.sliding && (!eligible(weights.key) || !eligible(weights.value)))) return {};
     weights.extra_values = (size_t) weights.output.N * weights.output.K + (size_t) weights.key.N * weights.key.K +
                            (size_t) weights.value.N * weights.value.K;
