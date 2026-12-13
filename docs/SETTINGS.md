@@ -3259,6 +3259,7 @@ Engine flags: `--max-context N` (262144), `--cache-gb N` (60: the expert cache's
 | `IK2_PFX_LOG` | `0` | `1`: after each prompt pass, the experts each card ran and fetched, its busy time, the rows sent back to GPU 0 |
 | `IK2_PFX_PEER_SUM` | `0` | `1`: in two-GPU CUDA prefill, layers with at least two peer picks per token on average send one weighted FP32 subtotal per token. Changes FP32 addition order. Read at startup |
 | `IK2_PFX_PIPELINE` | `0` | `1`: pipeline CUDA two-GPU prefill activations and eligible subtotal returns through pinned host memory in four pieces for payloads of at least 2 MiB |
+| `IK2_PFX_PEER_HALF` | `0` | `1`: with `IK2_PFX_PEER_SUM=1`, transfer CUDA prefill subtotals of at least 2 MiB as scaled FP16 rows. Accumulate the subtotal and add the decoded result in FP32. Rounding in transit can change answers. |
 | `IK2_PFX_PLAN_SUBTOTAL` | `0` | `1`: when two-GPU CUDA prefill can return FP32 peer subtotals, use the qualifying layer's subtotal transfer size when placing host-resident experts |
 | `IK2_PFX_STAGE` | `4` | `IK2_PFX`: the staging slots each other card fetches RAM experts into |
 | `IK2_PF_P` | `0.999` | the prompt prefetch: an expert is copied ahead when the chance that some token of the layer picks it is at least this |
