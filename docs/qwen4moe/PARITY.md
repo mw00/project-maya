@@ -20,7 +20,7 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 - ds4: 55 flags here, 54 in the plan.
 - hy4: 50 flags here, 48 in the plan.
 - distinct flags: 267 here, 264 in the plan.
-- docs/SETTINGS.md: 777 rows of its setting tables name a setting (ds4 238, hy4 125, ik2 80, ling 1, maya 238, mm3 45, shared 50); 1 more names none and is not an item (`Models page: Refusal ablation`). 670 of the rows name an environment variable, 94 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (670).
+- docs/SETTINGS.md: 778 rows of its setting tables name a setting (ds4 238, hy4 125, ik2 80, ling 1, maya 238, mm3 45, shared 51); 1 more names none and is not an item (`Models page: Refusal ablation`). 671 of the rows name an environment variable, 94 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (671).
 - Branches on a family, an engine_kind or an engine's program name: maya.py 144, serve/server.py 20, serve/models.py 52.
 
 Rows: 115 (done 32, partial 23, planned 35, open 2, n/a 23).
@@ -534,7 +534,7 @@ maya.py's setup per family: the family chosen, its title, set_up_<family>, the I
 Layer split across GPUs (--layer-split auto\|<first layers>), a split search, P2P token states; the server adds --layer-split for every family but ik2 and ling
 
 - Flags: `--layer-split` (maya, ds4, mm3, hy4, ling), `--split-device` (maya)
-- docs/SETTINGS.md: 6 rows: `--layer-split`, `MAYA_GLM_P2P`, `MAYA_GLM_PARALLEL_LOAD`, `MAYA_GLM_SPLIT`, `MAYA_GLM_SPLIT_CARDS`, `MAYA_LINK_PICK`
+- docs/SETTINGS.md: 7 rows: `--layer-split`, `MAYA_GLM_P2P`, `MAYA_GLM_PARALLEL_LOAD`, `MAYA_GLM_SPLIT`, `MAYA_GLM_SPLIT_CARDS`, `MAYA_LINK_PICK`, `MAYA_Q4_GPU_PEER`
 - Branches: 8 in `serve/server.py:engine_args`, `serve/server.py:main`
 
 ### ling-ab
@@ -2470,6 +2470,12 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | Setting | Engine | Row |
 | --- | --- | --- |
 | `MAYA_HIP_ALLOW_ROCM6` | shared | amd-hip-setup |
+
+#### Qwen4-35B-A3B
+
+| Setting | Engine | Row |
+| --- | --- | --- |
+| `MAYA_Q4_GPU_PEER` | shared | layer-split |
 
 ### 4.5 Branches on a family, an engine_kind or a program name
 

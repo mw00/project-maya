@@ -4,6 +4,16 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.2.16 - 2026-12-13
+
+Hotfix for **Qwen4-35B-A3B** (`maya-qwen4moe`) on multi-GPU PCIe setups with ACS/IOMMU enabled (#1712 by @tenkun0317, fixes #1710).
+
+### Qwen4-35B-A3B (`maya-qwen4moe`)
+- **Multi-GPU peer-copy round-trip probe (#1712 by @tenkun0317, fixes #1710):** probes each GPU pair with a 1 MiB round-trip copy after enabling peer access and disables peer access in both directions for any pair whose PCIe fabric silently reads back zeros (ACS/IOMMU), falling back to host-staged copies instead of collapsing multi-GPU answers to token 0. Single-GPU runs are unchanged; working multi-GPU fabrics stay on peer copies with identical answers and no load-time overhead. Adds `MAYA_Q4_GPU_PEER=0` (`off`) to force host staging.
+
+### Contributors
+Thanks to @tenkun0317 (#1712, #1710).
+
 ## v1.2.15 - 2026-12-13
 
 Major speed-ups and automatic multi-GPU support for **Qwen4-35B-A3B** on NVIDIA CUDA (both GGUF and FITQ), experimental **AMD Radeon RX 6700 XT** (`gfx1031`) and **RX 9060 XT** (`gfx1200`) support across every model *(not validated yet)*, clearer **Monitor** expert-tier labels, **GLM-5.3-Flash** safety fixes and diagnostic switches, and six community pull requests.
