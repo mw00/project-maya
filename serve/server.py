@@ -9104,12 +9104,16 @@ def main() -> int:
             print(f"[maya] images: the model's vision tower runs in the engine, up to {vision.g.max_pixels} pixels "
                   f"({vision.g.max_tokens} tokens) a picture", flush=True)
         elif vision is None and not vcfg and engine.info.get("vision") == "qwen4moe":
-            # Qwen4 (maya-qwen4moe): the engine's own Qwen3-VL tower, on its CPU, when a picture arrives; the server
-            # resizes the pictures and the engine reads their rows at the prompt's image tokens (serve/qwen4moe_vision.py)
+            # Qwen4 (maya-qwen4moe): the engine's own Qwen3-VL tower when a picture arrives - on the GPU in a CUDA
+            # build (INFO vision_on=gpu; VRAM only while a picture is read, the CPU if the GPU cannot), else on the
+            # CPU; the server resizes the pictures and the engine reads their rows at the prompt's image tokens
+            # (serve/qwen4moe_vision.py)
             vision = qwen4moe_vision.Vision(qwen4moe_vision.Geometry.from_info(engine.info),
                                             picture_dir("maya-qwen4moe-pictures-"), Vision.load)
-            print(f"[maya] images: Qwen4's vision tower runs in the engine, on the CPU, up to {vision.g.max_pixels} "
-                  f"pixels ({vision.g.max_tokens} tokens) a picture; nothing of it is kept on a GPU", flush=True)
+            where = ("on the GPU while a picture is read (the CPU if the GPU cannot)"
+                     if engine.info.get("vision_on") == "gpu" else "on the CPU")
+            print(f"[maya] images: Qwen4's vision tower runs in the engine, {where}, up to {vision.g.max_pixels} "
+                  f"pixels ({vision.g.max_tokens} tokens) a picture", flush=True)
         elif vision is None and not vcfg and engine.info.get("vision") == "off":
             # (DeepSeek-V4.1: its tower did not load - the engine's NOTE line above says why; no pictures offered)
             print("[maya] images: OFF - pictures are refused until the vision tower loads (see the line above)",

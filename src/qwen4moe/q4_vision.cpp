@@ -14,8 +14,10 @@
 #include "q4_quant.h"
 #include "q4_rope_math.h"
 #include "q4_threads.h"
+#include "q4_vision_gpu.h"
 
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cmath>
 #include <cstdarg>
@@ -705,6 +707,20 @@ std::vector<mmi1_picture> vision_read_mmi1(const std::string & path) {
     return vision_parse_mmi1(bytes.data(), bytes.size());
 }
 
+// --- the GPU runner (q4_vision_gpu.h) --------------------------------------------------------------------------------
+
+namespace {
+std::atomic<vision_gpu_fn> g_vision_gpu{nullptr};
+}  // namespace
+
+void set_vision_gpu(vision_gpu_fn fn) {
+    g_vision_gpu.store(fn);
+}
+
+vision_gpu_fn vision_gpu() {
+    return g_vision_gpu.load();
+}
+
 // --- the tower -----------------------------------------------------------------------------------------------------------
 
 struct vision_tower::impl {
@@ -736,7 +752,78 @@ struct vision_tower::impl {
 
     vecf xr;  // rounded activations of a matmul
 
+    // the weights as the GPU runner reads them (pointers into the above and the mmproj), made at its first use
+    bool             gm_ready = false;
+    vision_gpu_model gm;
+
     impl(const mmproj & m, const vision_options & o) : mp(m), hp(m.hp()), opt(o), tp(o.n_threads) {}
+
+    static vision_gpu_mat gpu_mat(const wview & w) {
+        vision_gpu_mat g;
+        g.data  = w.data;
+        g.type  = w.type;
+        g.n_in  = w.n_in;
+        g.n_out = w.n_out;
+        return g;
+    }
+
+    const vision_gpu_model & gpu_model() {
+        if (gm_ready) {
+            return gm;
+        }
+        gm.E         = E;
+        gm.F         = F;
+        gm.n_head    = n_head;
+        gm.d_head    = d_head;
+        gm.K         = K;
+        gm.eps       = hp.eps;
+        gm.patch_w0  = patch_w0.data();
+        gm.patch_w1  = patch_w1.data();
+        gm.patch_b   = ptr_or_null(patch_b);
+        gm.pre_ln_w  = ptr_or_null(pre_ln_w);
+        gm.pre_ln_b  = ptr_or_null(pre_ln_b);
+        gm.post_ln_w = ptr_or_null(post_ln_w);
+        gm.post_ln_b = ptr_or_null(post_ln_b);
+        gm.layers.resize(layers.size());
+        for (size_t il = 0; il < layers.size(); ++il) {
+            const layer &      L = layers[il];
+            vision_gpu_layer & G = gm.layers[il];
+            G.ln1_w  = ptr_or_null(L.ln1_w);
+            G.ln1_b  = ptr_or_null(L.ln1_b);
+            G.qkv_b  = ptr_or_null(L.qkv_b);
+            G.o_b    = ptr_or_null(L.o_b);
+            G.ln2_w  = ptr_or_null(L.ln2_w);
+            G.ln2_b  = ptr_or_null(L.ln2_b);
+            G.up_b   = ptr_or_null(L.up_b);
+            G.down_b = ptr_or_null(L.down_b);
+            G.qkv    = gpu_mat(L.qkv);
+            G.o      = gpu_mat(L.o);
+            G.up     = gpu_mat(L.up);
+            G.down   = gpu_mat(L.down);
+        }
+        gm.mm0        = gpu_mat(mm0);
+        gm.mm2        = gpu_mat(mm2);
+        gm.mm0_b      = ptr_or_null(mm0_b);
+        gm.mm2_b      = ptr_or_null(mm2_b);
+        gm.gelu_table = opt.ggml_rounding ? gelu_table().data() : nullptr;
+        gm.round_bf16 = opt.ggml_rounding;
+        gm_ready      = true;
+        return gm;
+    }
+
+    // the rotary tables of a gx x gy patch grid: one per patch, positions (y, x), in merge order
+    vecf rope_tables(int32_t gx, int32_t gy) {
+        vecf rope((size_t) ((int64_t) gx * gy * d_head));
+        tp.parallel_for(gy, [&](int64_t y0, int64_t y1) {
+            for (int64_t py = y0; py < y1; ++py) {
+                for (int32_t px = 0; px < gx; ++px) {
+                    const int64_t i = vision_patch_index(px, (int32_t) py, gx);
+                    vision_rope_cache((int32_t) py, px, (int32_t) d_head, rope.data() + i * d_head);
+                }
+            }
+        });
+        return rope;
+    }
 
     void emit(const char * name, int il, const float * data, int64_t ne0, int64_t ne1, int64_t ne2 = 1,
               int64_t ne3 = 1) const {
@@ -928,6 +1015,45 @@ vision_output vision_tower::impl::run(const rgb_image & f0, const rgb_image & f1
             }
         });
     }
+    // --- the GPU runner, when there is one: the rest of the tower there, else the CPU below ----------------------------
+    std::string gpu_error;
+    vecf        rope;  // the rotary tables: made for the GPU runner, kept for the CPU tower if the runner says no
+    if (opt.gpu && !dump && !gelu_hook) {
+        const vision_gpu_fn fn = vision_gpu();
+        if (!fn) {
+            gpu_error = "this build has no GPU vision tower";
+        } else {
+            prepare_pos(gx, gy);
+            rope = rope_tables(gx, gy);
+            vision_output out;
+            out.width  = W;
+            out.height = H;
+            out.nx     = nx;
+            out.ny     = ny;
+            out.n_embd = (int32_t) mm2.n_out;
+            out.p0     = p0;
+            out.n_pos  = vision_text_advance(nx, ny);
+            out.embd.resize((size_t) (R * mm2.n_out));
+            vision_gpu_job job;
+            job.N     = N;
+            job.R     = R;
+            job.cols0 = cols[0].data();
+            job.cols1 = cols[(size_t) (n_frames - 1)].data();
+            job.pe    = pe.data();
+            job.rope  = rope.data();
+            job.out   = out.embd.data();
+            job.keep_free = opt.gpu_keep_free;
+            vision_gpu_report rep;
+            if (fn(gpu_model(), job, opt.gpu_device, gpu_error, rep)) {
+                out.on       = rep.device.empty() ? std::string("gpu") : rep.device;
+                out.gpu_gemm = rep.gemm;
+                out.pos.resize((size_t) (R * 4));
+                vision_text_positions(nx, ny, p0, out.pos.data());
+                return out;
+            }
+        }
+    }
+
     vecf cur((size_t) (N * E));
     {
         const float * c0 = cols[0].data();
@@ -957,15 +1083,9 @@ vision_output vision_tower::impl::run(const rgb_image & f0, const rgb_image & f1
     }
 
     // --- rotary tables: one per patch, positions (y, x) of the patch in merge order ------------------------------------
-    vecf rope((size_t) (N * d_head));
-    tp.parallel_for(gy, [&](int64_t y0, int64_t y1) {
-        for (int64_t py = y0; py < y1; ++py) {
-            for (int32_t px = 0; px < gx; ++px) {
-                const int64_t i = vision_patch_index(px, (int32_t) py, gx);
-                vision_rope_cache((int32_t) py, px, (int32_t) d_head, rope.data() + i * d_head);
-            }
-        }
-    });
+    if (rope.empty()) {
+        rope = rope_tables(gx, gy);
+    }
 
     // --- the blocks ------------------------------------------------------------------------------------------------------
     vecf          ln((size_t) (N * E));
@@ -1164,6 +1284,8 @@ vision_output vision_tower::impl::run(const rgb_image & f0, const rgb_image & f1
 
     out.pos.resize((size_t) (R * 4));
     vision_text_positions(nx, ny, p0, out.pos.data());
+    out.on        = "cpu";
+    out.gpu_error = gpu_error;
     return out;
 }
 

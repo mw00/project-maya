@@ -144,6 +144,14 @@ std::vector<mmi1_picture> vision_read_mmi1(const std::string & path);
 struct vision_options {
     int  n_threads     = 0;     // 0: std::thread::hardware_concurrency()
     bool ggml_rounding = true;  // round as llama.cpp's CPU backend (see the top of this file); false: plain FP32
+    // The patch embedding, blocks and merger on the GPU when the build registered a runner (q4_vision_gpu.h; the CUDA
+    // build does): the same operations with the engine's GEMMs, the rows equal to the CPU tower's to float noise. When the
+    // runner says no (no runner, no usable GPU, a weight type it does not read, too little free VRAM), the CPU tower runs and
+    // vision_output::gpu_error says why. Never with set_dump or set_gelu_hook (those are the CPU tower's).
+    bool     gpu           = true;
+    int      gpu_device    = -1;            // the CUDA device; -1: the thread's current one (the text model's)
+    uint64_t gpu_keep_free = 512ull << 20;  // VRAM an encode leaves free for other programs (the engine's reserve);
+                                            // with less free than the tower needs above it, the CPU tower runs
 };
 
 // One named activation, reported as mtmd's graph names it (cb(cur, name, il): "name-il" inside block il, "name"
@@ -184,6 +192,10 @@ struct vision_output {
 
     std::vector<float>   embd;  // nx * ny rows of n_embd floats
     std::vector<int32_t> pos;   // nx * ny rows of (t, y, x, z)
+
+    std::string on;         // where the blocks ran: "cpu", or the GPU's name
+    std::string gpu_error;  // with vision_options::gpu, why the GPU runner said no ("" : it ran, or was not asked)
+    std::string gpu_gemm;   // the GPU runner's matmul path when it ran: "fp22" or "canonical" ("" on the CPU)
 
     int64_t n_rows() const { return (int64_t) nx * ny; }
 };
