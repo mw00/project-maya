@@ -263,6 +263,10 @@ void moe_combine_f32(const float* y, const int* inv, const float* wt, int T, int
 /// + res (hist [3][C], w [C][4]; res null: nothing added).
 void moe_combine_conv(const float* y, const int* inv, const float* wt, int K, int C, float* hist, const float* w,
                       const float* res, float* out, cudaStream_t s);
+/// The same sum and convolution, reading rows marked kHeldElsewhere from the single peer's returned buffer.
+void moe_combine_conv_split(const float* local, const float* peer, const uint8_t* const* blob, const int* inv,
+                            const float* wt, int K, int C, float* hist, const float* w, const float* res, float* out,
+                            cudaStream_t s);
 
 /// Two GPUs (maya-ik2's split): GPU 0's table holds kHeldElsewhere for an expert GPU 1 runs, GPU 1's a null for one it
 /// does not hold; the token path's expert kernels leave such a pick's row alone.  two_take_rows: the rows of GPU 0's

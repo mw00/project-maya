@@ -28,6 +28,9 @@
 #include "ik2_kernels.cuh"
 #include "ik2_lane.hpp"
 #include "ik2_off.cuh"
+#ifdef MAYA_IK2_HOT_BACKEND
+#include "ik2_cuda_backend.hpp"
+#endif
 #include "ik2_tier.hpp"
 #include "mm3_link.cuh"   // (two GPUs: the copies between them, peer only where tested)
 #include "maya/artifact/gguf_reader.hpp"
@@ -119,6 +122,13 @@ static inline int munmap(void*, size_t) { return 0; }
 #include <vector>
 
 namespace {
+
+#ifdef MAYA_IK2_HOT_BACKEND
+ik2::CudaBackend g_cuda_backend;
+#define IK2_KERNEL(name) (g_cuda_backend.api() ? g_cuda_backend.api()->name : &k::name)
+#else
+#define IK2_KERNEL(name) k::name
+#endif
 
 #ifdef MAYA_USE_HIP
 // AMD multi-GPU logical-to-physical device map (populated before streams are created so the fastest
@@ -921,7 +931,7 @@ void mv1(const Mat& m, const float* x, float* y) {
         return;
     }
     if (m.q8) k::mv_q8p(m.q8, m.q8d, m.N, m.K, x, y, g_s);
-    else k::mv_blocks(m.type, m.raw, m.N, m.K, x, y, g_s);
+    else IK2_KERNEL(mv_blocks)(m.type, m.raw, m.N, m.K, x, y, g_s);
 }
 // ... with up to two short convs on its rows: the planar Q8 product has them as its epilogue (a launch less each;
 // those rows of y are then not written), any other matrix gets the product and then the convs
@@ -945,7 +955,7 @@ void mv1c(const Mat& m, const float* x, float* y, const k::MvConv& c0, const k::
 #ifdef MAYA_USE_HIP
     if ((c0.n || c1.n) && k::mv_blocks_conv(m.type, m.raw, m.N, m.K, x, y, c0, c1, g_s)) return;
 #endif
-    k::mv_blocks(m.type, m.raw, m.N, m.K, x, y, g_s);
+    IK2_KERNEL(mv_blocks)(m.type, m.raw, m.N, m.K, x, y, g_s);
     for (const k::MvConv* cv : {&c0, &c1})
         if (cv->n) k::conv4_res(y + cv->r0, cv->hist, cv->w, cv->dyn, cv->heads, 1, cv->n, cv->res, cv->y, g_s);
 }
@@ -1618,6 +1628,7 @@ struct Work {
     int kv_tmp_cap = 0;
     int* pos;
     float* rlog;
+    float* token_rlog;  // [E] immediately before xq[0], so a peer receives logits and input together
     int* route_d;       // contiguous [S] top (int) followed by [S] weights (float)
     // the experts
     uint16_t *ex16, *w16, *h16;
@@ -1890,8 +1901,12 @@ void conv_write(const float* x, float* hist, const float* w, int T, int C, const
     abl_write(out, res, T, C);
 }
 // one token's MoE write: the combine and the conv after it (W.y32 -> W.h, the stream W.r added), `ablating` as above
-void combine_write(const Work& W, const Layer& Ly, int K, int C, bool ablating) {
-    k::moe_combine_conv(W.y32, W.inv, W.wt, K, C, Ly.h_mlp, Ly.sc_mlp, ablating ? nullptr : W.r, W.h, g_s);
+void combine_write(const Work& W, const Layer& Ly, int K, int C, bool ablating, const float* peer_rows = nullptr) {
+    const float* res = ablating ? nullptr : W.r;
+    if (peer_rows)
+        IK2_KERNEL(moe_combine_conv_split)(W.y32, peer_rows, W.blob, W.inv, W.wt, K, C, Ly.h_mlp, Ly.sc_mlp, res, W.h, g_s);
+    else
+        IK2_KERNEL(moe_combine_conv)(W.y32, W.inv, W.wt, K, C, Ly.h_mlp, Ly.sc_mlp, res, W.h, g_s);
     if (ablating) abl_write(W.h, W.r, 1, C);
 }
 
@@ -2360,11 +2375,11 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
                 const int k_lo = Ly.sliding ? std::max(0, pos0 + ts - c.window + 1) : 0;
                 const int ns = k::attn_flash_splits(Tq, c.H, pos0 + ts + Tq - k_lo, g_n_sm);
                 if (g_kv_fp8)
-                    k::attn_flash_fp8(W.x16 + (size_t) ts * HD, HD, Ly.kc8, Ly.vc8, attn_kv_cap, c.H, c.KV, c.D, Tq,
+                    IK2_KERNEL(attn_flash_fp8)(W.x16 + (size_t) ts * HD, HD, Ly.kc8, Ly.vc8, attn_kv_cap, c.H, c.KV, c.D, Tq,
                                       pos0 + ts, qk_scale * k_inv, v_inv, W.relb, extent, window,
                                       sink_p + (size_t) ts * c.H, W.o + (size_t) ts * HD, HD, W.lg, W.lg_cap, ns, g_s);
                 else
-                    k::attn_flash_f16(W.x16 + (size_t) ts * HD, HD, Ly.kc, Ly.vc, attn_kv_cap, c.H, c.KV, c.D, Tq,
+                    IK2_KERNEL(attn_flash_f16)(W.x16 + (size_t) ts * HD, HD, Ly.kc, Ly.vc, attn_kv_cap, c.H, c.KV, c.D, Tq,
                                       pos0 + ts, qk_scale, W.relb, extent, window, sink_p + (size_t) ts * c.H,
                                       W.o + (size_t) ts * HD, HD, W.lg, W.lg_cap, ns, g_s);
             }
@@ -4037,9 +4052,9 @@ bool hfetch_want() {
     return on && g_off && !g_lane && !g_mpart.on && !g_two.want && !g_two.on && !g_offs.stage.empty();
 }
 void hfetch_experts(const Config& c, const Layer& Ly, const Work& W, const uint8_t* const* blob) {
-    k::experts_gate_up_swiglu(blob, W.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], W.xq, c.C, c.F, W.sg, W.su, c.gate_cap,
+    IK2_KERNEL(experts_gate_up_swiglu)(blob, W.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], W.xq, c.C, c.F, W.sg, W.su, c.gate_cap,
                               c.up_cap, W.h16, g_s);
-    k::experts_down(blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, c.C, c.F, W.y32, g_s);
+    IK2_KERNEL(experts_down)(blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, c.C, c.F, W.y32, g_s);
 }
 // a visit's fused plan + split + host copies (sb_ahead: the look-ahead's plan for the next visit is queued too)
 void hfetch_visit(const Config& c, const Layer& Ly, int l, const int* rtop, const k::OffStage& st, const Work& W,
@@ -4087,7 +4102,7 @@ void peer_fetch(const Model& M, int l, TwoGpu& T, const uint8_t** blob, const in
     }
     k::off_peer_plan(blob, top, M.c.K, l * M.c.E, g_offs.host[l], Ly.slot_bytes, T.stage[g_offs.pool[l]], T.fl, T.cnt,
                      kFetchHere, T.s);
-    k::off_fetch_copy(T.fl, Ly.slot_bytes, g_offs.blocks, T.s);
+    IK2_KERNEL(off_fetch_copy)(T.fl, Ly.slot_bytes, g_offs.blocks, T.s);
     const int nl = g_ahead.nl;   // (the look-ahead: its share of the next visit's likely misses, after its own copies)
     if (!g_ahead.on || nl < 0 || !T.as) return;
     const Layer& Ln = M.L[nl];
@@ -4099,7 +4114,7 @@ void peer_fetch(const Model& M, int l, TwoGpu& T, const uint8_t** blob, const in
     CU(cudaStreamWaitEvent(T.as, g_ahead.ev_top, 0));
     k::off_ahead_plan(T.ftab[nl], kFetchHere, T.atop[g_ahead.par], g_ahead.n, nl * M.c.E, g_offs.host[nl],
                       Ln.slot_bytes, sn, T.afl, T.cnt, cap, T.as);
-    k::off_fetch_copy(T.afl, Ln.slot_bytes, g_offs.blocks, T.as);
+    IK2_KERNEL(off_fetch_copy)(T.afl, Ln.slot_bytes, g_offs.blocks, T.as);
     CU(cudaEventRecord(T.ev_ad, T.as));
     T.apend = true;
 }
@@ -4119,11 +4134,11 @@ void part_one(const Model& M, int l, int d, PartGpu& G, cudaStream_t s, const ui
     CU(cudaStreamWaitEvent(G.cs, G.ev_pl, 0));
     k::off_fetch_copy_part(G.fl, P.part[d], g_mpart.blocks, G.cs);
     CU(cudaEventRecord(G.ev_cp, G.cs));
-    k::experts_gate_up_swiglu(blob, tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], x, c.C, c.F, sg, su, c.gate_cap, c.up_cap,
+    IK2_KERNEL(experts_gate_up_swiglu)(blob, tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], x, c.C, c.F, sg, su, c.gate_cap, c.up_cap,
                               h16, s);
-    k::experts_down(blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], h16, c.C, c.F, y32, s);
+    IK2_KERNEL(experts_down)(blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], h16, c.C, c.F, y32, s);
     CU(cudaStreamWaitEvent(s, G.ev_cp, 0));
-    k::experts_gate_up_swiglu(G.pblob, tok, c.K, Ly.ty[0], Ly.ty[1], P.eb0, x, c.C, g_mpart.Fd, sg, su, c.gate_cap,
+    IK2_KERNEL(experts_gate_up_swiglu)(G.pblob, tok, c.K, Ly.ty[0], Ly.ty[1], P.eb0, x, c.C, g_mpart.Fd, sg, su, c.gate_cap,
                               c.up_cap, G.hpart, s);
     CU(cudaEventRecord(G.ev_h, s));
 }
@@ -4157,7 +4172,7 @@ void part_two(const Model& M, int l, int d, PartGpu& G, cudaStream_t s) {
         src.p[j] = O.hpart;
     }
     k::part_gather_h(src, g_mpart.nf, c.K, Fd, c.F, G.hfull, s);   // (the parts read where they are: peer access)
-    k::experts_down(G.pblob, c.K, Ly.ty[2], g_mpart.lay[l].off_down, G.hfull, g_mpart.Cd, c.F, G.ypart, s);
+    IK2_KERNEL(experts_down)(G.pblob, c.K, Ly.ty[2], g_mpart.lay[l].off_down, G.hfull, g_mpart.Cd, c.F, G.ypart, s);
 }
 
 // GPU 1's share of a token's MoE (after GPU 0's router GEMV on g_s): x and the logits over, routed and run there
@@ -4165,15 +4180,14 @@ void two_send(const Model& M, int l, Work& W, bool exp_tc, TwoGpu& T) {
     const Config& c = M.c;
     const Layer& Ly = M.L[l];
     const int C = c.C;
+    const size_t bytes = ((size_t) c.E + C) * sizeof(float);
     std::string err;
     CU(cudaEventRecord(T.ev_x, g_s));
     CU(cudaSetDevice(T.dev));
     CU(cudaStreamWaitEvent(T.s, T.ev_x, 0));
     if (T.link.all_peer) {   // (tested peer copies both ways: plain device copies, ones a CUDA graph holds)
-        CU(cudaMemcpyAsync(T.xq, W.xq, (size_t) C * 4, cudaMemcpyDeviceToDevice, T.s));
-        CU(cudaMemcpyAsync(T.rlog, W.rlog, (size_t) c.E * 4, cudaMemcpyDeviceToDevice, T.s));
-    } else if (!T.link.copy(0, g_s, W.xq, 1, T.s, T.xq, (size_t) C * 4, T.s, err) ||
-               !T.link.copy(0, g_s, W.rlog, 1, T.s, T.rlog, (size_t) c.E * 4, T.s, err)) {
+        CU(cudaMemcpyAsync(T.rlog, W.token_rlog, bytes, cudaMemcpyDeviceToDevice, T.s));
+    } else if (!T.link.copy(0, g_s, W.token_rlog, 1, T.s, T.rlog, bytes, T.s, err)) {
         die(err);
     }
     int* rtop = T.route_d;
@@ -4203,9 +4217,9 @@ void two_send(const Model& M, int l, Work& W, bool exp_tc, TwoGpu& T) {
                                       c.up_cap, T.h16, T.s);
         k::experts_down_mma(T.blob, c.K, Ly.eb[0] + Ly.eb[1], T.h16, C, c.F, T.y32, T.s);
     } else {
-        k::experts_gate_up_swiglu(T.blob, T.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], T.xq, C, c.F, T.sg, T.su, c.gate_cap,
+        IK2_KERNEL(experts_gate_up_swiglu)(T.blob, T.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], T.xq, C, c.F, T.sg, T.su, c.gate_cap,
                                   c.up_cap, T.h16, T.s);
-        k::experts_down(T.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], T.h16, C, c.F, T.y32, T.s);
+        IK2_KERNEL(experts_down)(T.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], T.h16, C, c.F, T.y32, T.s);
     }
     CU(cudaEventRecord(T.ev_y, T.s));
 #if defined(_WIN32)
@@ -4224,8 +4238,8 @@ void two_send_part(const Model& M, int l, int p) {
 #endif
     CU(cudaSetDevice(0));
 }
-// GPU 1's rows in place of the picks it ran (on g_s, after GPU 0's own experts): over, then taken
-void two_take(const Model& M, Work& W, int l, int p) {
+// Copy a peer's rows to GPU 0. A single peer's rows can be selected directly during the combine.
+void two_take(const Model& M, Work& W, int l, int p, bool merge_rows) {
     const Config& c = M.c;
     TwoGpu& T = g_peer[p];
     std::string err;
@@ -4233,7 +4247,7 @@ void two_take(const Model& M, Work& W, int l, int p) {
     if (T.link.all_peer) CU(cudaMemcpyAsync(T.y_in, T.y32, (size_t) c.K * c.C * 4, cudaMemcpyDeviceToDevice, g_s));
     else if (!T.link.copy(1, T.s, T.y32, 0, g_s, T.y_in, (size_t) c.K * c.C * 4, g_s, err)) die(err);
     CU(cudaSetDevice(0));
-    k::two_take_rows(W.blob, T.y_in, c.K, c.C, W.y32, g_s, held_by(c, l, W.route_d, p, true));
+    if (merge_rows) k::two_take_rows(W.blob, T.y_in, c.K, c.C, W.y32, g_s, held_by(c, l, W.route_d, p, true));
 }
 
 #if !defined(MAYA_GPU_PORTABLE)
@@ -4255,7 +4269,7 @@ void two_send_mail(const Model& M, int l, Work& W, bool exp_tc, TwoGpu& T) {
     const size_t off = (n % k::kMailSlots) * T.ml.slot;
     unsigned char* d0 = T.mail_d0 + off;
     unsigned char* d1 = T.mail_d1 + off;
-    k::mail_send(W.xq, W.rlog, C, c.E, (float*) (d0 + T.ml.x), (const unsigned*) (d0 + T.ml.freed),
+    k::mail_send(W.xq, W.token_rlog, C, c.E, (float*) (d0 + T.ml.x), (const unsigned*) (d0 + T.ml.freed),
                  n, v > (unsigned long long) k::kMailSlots ? (unsigned) (v - k::kMailSlots) : 0u,
                  (unsigned*) (T.mail_d0 + T.ml.err), g_s);
     CU(cudaEventRecord(T.ev_mail, g_s));   // (GPU 1's stream after the message: woken by the event, not polling for it)
@@ -4276,9 +4290,9 @@ void two_send_mail(const Model& M, int l, Work& W, bool exp_tc, TwoGpu& T) {
                                       T.h16, T.s);
         k::experts_down_mma(T.blob, c.K, Ly.eb[0] + Ly.eb[1], T.h16, C, c.F, T.y32, T.s);
     } else {
-        k::experts_gate_up_swiglu(T.blob, T.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], xq, C, c.F, T.sg, T.su, c.gate_cap, c.up_cap,
+        IK2_KERNEL(experts_gate_up_swiglu)(T.blob, T.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], xq, C, c.F, T.sg, T.su, c.gate_cap, c.up_cap,
                                   T.h16, T.s);
-        k::experts_down(T.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], T.h16, C, c.F, T.y32, T.s);
+        IK2_KERNEL(experts_down)(T.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], T.h16, C, c.F, T.y32, T.s);
     }
     k::mail_publish(T.blob, T.y32, c.K, C, (float*) (d1 + T.ml.rows), (unsigned*) (d1 + T.ml.rows_word), n, T.s);
 #if defined(_WIN32)
@@ -6037,6 +6051,11 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
     const Config& c = M.c;
     const int C = c.C, HD = c.H * c.D, KD = c.KV * c.D, HR = c.H * c.d_rel;
     const size_t Cb = (size_t) C * 4;
+#if !defined(MAYA_GPU_PORTABLE)
+    const float* peer_rows = g_two.on && g_n_peer == 1 && !g_two.mail && !g_mpart.on ? g_two.y_in : nullptr;
+#else
+    const float* peer_rows = nullptr;
+#endif
     const float qk_scale = 1.0f / std::sqrt((float) c.D);
     const float k_scale = c.qk_clip <= 28.0f ? 16.0f : 1.0f, v_scale = 32.0f;
     // the attention's key splits: fixed, so that the launches are the same at every position
@@ -6259,17 +6278,17 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
 #endif
             if (rung) {
                 ring_parts([&](uint8_t* kr, uint8_t* vr, int b0, int nbk) {
-                    k::attn_decode_mma_fp8(q16, r_p, W.sink, kr, vr, ring, c.H, c.KV, W.pos, 0, ns, qk_scale / k_scale,
+                    IK2_KERNEL(attn_decode_mma_fp8)(q16, r_p, W.sink, kr, vr, ring, c.H, c.KV, W.pos, 0, ns, qk_scale / k_scale,
                                            1.0f / v_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, gate_p,
                                            W.x16, g_s, b0, nbk, 1);
                 });
-                k::attn_decode_mma_fp8(q16, r_p, W.sink, Ly.kc8, Ly.vc8, ring, c.H, c.KV, W.pos, 0, ns,
+                IK2_KERNEL(attn_decode_mma_fp8)(q16, r_p, W.sink, Ly.kc8, Ly.vc8, ring, c.H, c.KV, W.pos, 0, ns,
                                        qk_scale / k_scale, 1.0f / v_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg,
                                        W.o, gate_p, W.x16, g_s, 0, 0, 2);
             } else if (mma)
-                k::attn_decode_mma_fp8(q16, r_p, W.sink, Ly.kc8, Ly.vc8, ring, c.H, c.KV, W.pos, 0, ns,
+                IK2_KERNEL(attn_decode_mma_fp8)(q16, r_p, W.sink, Ly.kc8, Ly.vc8, ring, c.H, c.KV, W.pos, 0, ns,
                                        qk_scale / k_scale, 1.0f / v_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg,
-                                       W.o, gate_p, W.x16, g_s);
+                                       W.o, gate_p, W.x16, g_s, 0, -1, 0);
             else
                 k::attn_decode_fp8_at(q_p, r_p, W.sink, Ly.kc8, Ly.vc8, Ly.sliding ? Ly.kv_cap : 0, c.H, c.KV, W.pos, P,
                                       qk_scale / k_scale, 1.0f / v_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg,
@@ -6280,15 +6299,15 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                                  g_s, Ly.sink16, W.xq, C, W.sink);
             if (rung) {
                 ring_parts([&](uint8_t* kr, uint8_t* vr, int b0, int nbk) {
-                    k::attn_decode_mma_f16(q16, r_p, W.sink, (uint16_t*) kr, (uint16_t*) vr, ring, c.H, c.KV, W.pos, 0,
+                    IK2_KERNEL(attn_decode_mma_f16)(q16, r_p, W.sink, (uint16_t*) kr, (uint16_t*) vr, ring, c.H, c.KV, W.pos, 0,
                                            ns, qk_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, gate_p,
                                            W.x16, g_s, b0, nbk, 1);
                 });
-                k::attn_decode_mma_f16(q16, r_p, W.sink, Ly.kc, Ly.vc, ring, c.H, c.KV, W.pos, 0, ns, qk_scale,
+                IK2_KERNEL(attn_decode_mma_f16)(q16, r_p, W.sink, Ly.kc, Ly.vc, ring, c.H, c.KV, W.pos, 0, ns, qk_scale,
                                        Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, gate_p, W.x16, g_s, 0, 0, 2);
             } else if (mma)
-                k::attn_decode_mma_f16(q16, r_p, W.sink, Ly.kc, Ly.vc, ring, c.H, c.KV, W.pos, 0, ns, qk_scale,
-                                       Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, gate_p, W.x16, g_s);
+                IK2_KERNEL(attn_decode_mma_f16)(q16, r_p, W.sink, Ly.kc, Ly.vc, ring, c.H, c.KV, W.pos, 0, ns, qk_scale,
+                                       Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, gate_p, W.x16, g_s, 0, -1, 0);
             else
                 k::attn_decode_f16_at(q_p, r_p, W.sink, Ly.kc, Ly.vc, Ly.sliding ? Ly.kv_cap : 0, c.H, c.KV, W.pos, P,
                                       qk_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, g_s);
@@ -6350,7 +6369,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
             static const bool hip_fuse_rs2_en = getenv("IK2_HIP_FUSE_RS2") && std::atoi(getenv("IK2_HIP_FUSE_RS2")) != 0;
             if (!hip_fuse_rs2_en ||
                 !k::hip_attn_res_rms_router_send_q(st, nb + 1, Ly.ffn_res_score, 1e-6f, c.eps, Ly.ffn_norm,
-                                                   Ly.router16, W.xq, qx0, sl + T.hml.x, W.rlog, Ly.probs_b, C, c.E,
+                                                   Ly.router16, W.xq, qx0, sl + T.hml.x, W.token_rlog, Ly.probs_b, C, c.E,
                                                    c.K, c.route_scale, Ly.tab_tok ? Ly.tab_tok : Ly.tab_blob,
                                                    Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], rtop, rw, W.blob, W.tok,
                                                    W.inv, W.sg, W.su, W.wt, hip_skip_plan ? g_offs.heat : nullptr,
@@ -6358,7 +6377,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                                                    (const uint32_t*) T.hmail_d0, vis, g_s)) {
                 k::hip_attn_res_rms_mailq(st, nb + 1, Ly.ffn_res_score, 1e-6f, c.eps, Ly.ffn_norm, C, W.xq, qx0,
                                           sl + T.hml.x, g_s);
-                k::hip_router_send_route_q(Ly.router16, W.xq, W.rlog, Ly.probs_b, C, c.E, c.K, c.route_scale,
+                k::hip_router_send_route_q(Ly.router16, W.xq, W.token_rlog, Ly.probs_b, C, c.E, c.K, c.route_scale,
                                            Ly.tab_tok ? Ly.tab_tok : Ly.tab_blob, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2],
                                            rtop, rw, W.blob, W.tok, W.inv, W.sg, W.su, W.wt,
                                            hip_skip_plan ? g_offs.heat : nullptr, l * c.E, sl + T.hml.aux,
@@ -6407,7 +6426,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                                        cudaMemcpyDeviceToDevice, g_ahead.s));
             if (g_ahead.s != g_s) CU(cudaEventRecord(g_ahead.ev_top, g_ahead.s));
         }
-        k::mv_f16(Ly.router16, c.E, C, W.xq, W.rlog, g_s);
+        k::mv_f16(Ly.router16, c.E, C, W.xq, W.token_rlog, g_s);
 #ifndef MAYA_USE_HIP
         int* rtop = W.route_d;
         float* rw = (float*) (W.route_d + c.K);
@@ -6422,7 +6441,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
         if (hip_mail_q) {
             TwoGpu& T = g_peer[0];
             unsigned char* sl = T.hmail_d0 + T.hml.slots_off + (size_t) vis * T.hml.slot;
-            k::hip_mail_send_route_q(W.xq, W.rlog, Ly.probs_b, C, c.E, c.K, c.route_scale,
+            k::hip_mail_send_route_q(W.xq, W.token_rlog, Ly.probs_b, C, c.E, c.K, c.route_scale,
                                      Ly.tab_tok ? Ly.tab_tok : Ly.tab_blob, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2],
                                      rtop, rw, W.blob, W.tok, W.inv, W.sg, W.su, W.wt,
                                      hip_skip_plan ? g_offs.heat : nullptr, l * c.E, qx0, sl + T.hml.x,
@@ -6430,7 +6449,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
         } else if (hip_fuse_sr && !exp_tc) {
             TwoGpu& T = g_peer[0];
             unsigned char* sl = T.hmail_d0 + T.hml.slots_off + (size_t) vis * T.hml.slot;
-            k::hip_mail_send_route(W.xq, W.rlog, Ly.probs_b, C, c.E, c.K, c.route_scale,
+            k::hip_mail_send_route(W.xq, W.token_rlog, Ly.probs_b, C, c.E, c.K, c.route_scale,
                                    Ly.tab_tok ? Ly.tab_tok : Ly.tab_blob, Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2],
                                    rtop, rw, W.blob, W.tok, W.inv, W.sg, W.su, W.wt,
                                    hip_skip_plan ? g_offs.heat : nullptr, l * c.E,
@@ -6450,15 +6469,15 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                     uint64_t* ts = T.hip_mail_trace ? ((uint64_t*) (T.hmail_d0 + T.hml.trace) + (size_t) vis * 8) : nullptr;
                     if (ts) k::hip_mail_stamp(ts + 0, g_s);
                     if (T.hip_mail_q8)
-                        k::hip_mail_send_q8(W.xq, W.rlog, C, c.E, (uint8_t*) (sl + T.hml.x), (float*) (sl + T.hml.aux),
+                        k::hip_mail_send_q8(W.xq, W.token_rlog, C, c.E, (uint8_t*) (sl + T.hml.x), (float*) (sl + T.hml.aux),
                                             (uint32_t*) (sl + T.hml.x_word), (const uint32_t*) T.hmail_d0,
                                             T.hip_mail_q8 == 2, g_s);
                     else if (T.hip_mail_f16)
-                        k::hip_mail_send_f16(W.xq, W.rlog, C, c.E, (uint16_t*) (sl + T.hml.x), (float*) (sl + T.hml.aux),
+                        k::hip_mail_send_f16(W.xq, W.token_rlog, C, c.E, (uint16_t*) (sl + T.hml.x), (float*) (sl + T.hml.aux),
                                              (uint32_t*) (sl + T.hml.x_word), (const uint32_t*) T.hmail_d0,
                                              T.hip_mail_f16 == 2, g_s);
                     else
-                        k::hip_mail_send(W.xq, W.rlog, C, c.E, (float*) (sl + T.hml.x), (float*) (sl + T.hml.aux),
+                        k::hip_mail_send(W.xq, W.token_rlog, C, c.E, (float*) (sl + T.hml.x), (float*) (sl + T.hml.aux),
                                          (uint32_t*) (sl + T.hml.x_word), (const uint32_t*) T.hmail_d0, g_s);
                     if (ts) k::hip_mail_stamp(ts + 1, g_s);
                     continue;
@@ -6466,7 +6485,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
 #endif
                 two_send(M, l, W, exp_tc, g_peer[p]);
             }
-        k::route_token(W.rlog, Ly.probs_b, c.E, c.K, c.route_scale, Ly.tab_tok ? Ly.tab_tok : Ly.tab_blob, Ly.tab_sc[0],
+        k::route_token(W.token_rlog, Ly.probs_b, c.E, c.K, c.route_scale, Ly.tab_tok ? Ly.tab_tok : Ly.tab_blob, Ly.tab_sc[0],
                        Ly.tab_sc[1], Ly.tab_sc[2], rtop, rw, W.blob, W.tok, W.inv, W.sg, W.su, W.wt, g_s, W.xq, C,
                        exp_tc ? (uint16_t*) W.gu32 : nullptr
 #ifdef MAYA_USE_HIP
@@ -6489,7 +6508,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
     #ifdef MAYA_USE_HIP
             if (!g_offs_all_gpu)
 #endif
-            k::off_fetch_copy(g_offs.fl, Ly.slot_bytes, g_offs.blocks, g_s);
+            IK2_KERNEL(off_fetch_copy)(g_offs.fl, Ly.slot_bytes, g_offs.blocks, g_s);
                 k::off_gate_up_x(W.blob, g_offs.cls, c.K, Ly.ty[0], Ly.eb[0], W.xq, C, c.F, W.sg, W.su, c.gate_cap,
                                  c.up_cap, g_offs.hx, g_s);
                 k::off_down_x(W.blob, g_offs.cls, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], g_offs.hx, C, c.F, W.y32, g_s);
@@ -6500,9 +6519,9 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                         if (g_peer[p].mail) two_take_mail(M, W, l, p);
                         else
 #endif
-                        two_take(M, W, l, p);
+                        two_take(M, W, l, p, !peer_rows);
                     }
-                combine_write(W, Ly, c.K, C, abl::cur());
+                combine_write(W, Ly, c.K, C, abl::cur(), peer_rows);
                 continue;
             }
             if (g_mpart.on) {   // (IK2_PART: the misses in parts on every GPU - part_one / part_two, the rows taken)
@@ -6568,7 +6587,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
 #ifdef MAYA_USE_HIP
             if (!g_offs_all_gpu)
 #endif
-            k::off_fetch_copy(g_offs.fl, Ly.slot_bytes, g_offs.blocks, g_s);
+            IK2_KERNEL(off_fetch_copy)(g_offs.fl, Ly.slot_bytes, g_offs.blocks, g_s);
 #ifdef MAYA_USE_SYCL
             }
 #endif
@@ -6589,7 +6608,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                         g_ahead.sb = Ln.slot_bytes;
                     } else {
 #endif
-                    k::off_fetch_copy(g_ahead.fl, Ln.slot_bytes, g_offs.blocks, g_ahead.s);
+                    IK2_KERNEL(off_fetch_copy)(g_ahead.fl, Ln.slot_bytes, g_offs.blocks, g_ahead.s);
                     CU(cudaEventRecord(g_ahead.ev_d, g_ahead.s));
 #ifdef MAYA_USE_SYCL
                     }
@@ -6620,9 +6639,9 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
             if (!hip_mail_q || !k::experts_rdna_iq_fast_gu_preq(W.blob, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], C, c.F,
                                                                 W.sg, W.su, c.gate_cap, c.up_cap, W.h16, g_s))
 #endif
-            k::experts_gate_up_swiglu(W.blob, W.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], W.xq, C, c.F, W.sg, W.su,
+            IK2_KERNEL(experts_gate_up_swiglu)(W.blob, W.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], W.xq, C, c.F, W.sg, W.su,
                                       c.gate_cap, c.up_cap, W.h16, g_s);
-            k::experts_down(W.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
+            IK2_KERNEL(experts_down)(W.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
 #ifdef MAYA_USE_HIP
             }
 #endif
@@ -6721,11 +6740,11 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                     continue;
                 }
 #endif
-                two_take(M, W, l, p);
+                two_take(M, W, l, p, !peer_rows);
             }
         }
         if (g_ahead.nl >= 0 && g_ahead.s != g_s) CU(cudaStreamWaitEvent(g_s, g_ahead.ev_top, 0));   // (its reads of W.xq done)
-        combine_write(W, Ly, c.K, C, abl::cur());
+        combine_write(W, Ly, c.K, C, abl::cur(), peer_rows);
     }
     if (out_mode == OutMode::kNone) return;
     {   // the head
@@ -7262,7 +7281,10 @@ bool two_setup_one(Model& M, ExpertCache& EC, const std::vector<int>& cand, cons
 #endif
     EC.bytes_up = b0;
     const int S = std::max(64, K);
-    T.xq = dalloc<float>(C), T.rlog = dalloc<float>(E), T.route_d = dalloc<int>(2 * S);
+    const size_t log_pad = ((size_t) E + 63) / 64 * 64;
+    T.xq = dalloc<float>(log_pad + C) + log_pad;
+    T.rlog = T.xq - E;
+    T.route_d = dalloc<int>(2 * S);
     T.tok = dalloc<int>(S), T.inv = dalloc<int>(S), T.sg = dalloc<float>(S), T.su = dalloc<float>(S);
     T.wt = dalloc<float>(S), T.blob = dalloc<const uint8_t*>(S), T.gu32 = dalloc<float>((size_t) 2 * C);
     T.h16 = dalloc<uint16_t>((size_t) S * c.F), T.y32 = dalloc<float>((size_t) S * C);
@@ -7560,7 +7582,7 @@ void pfetch_setup(Model& M, const std::vector<char>& tier, const std::vector<dou
             CU(cudaSetDevice(dev_of(f)));
             CU(cudaEventRecord(e0[f], st_of(f)));
             for (int r = 0; r < kCopies; ++r)
-                k::off_fetch_copy(f ? g_peer[f - 1].fl : g_offs.fl, Lm.slot_bytes, g_offs.blocks, st_of(f));
+                IK2_KERNEL(off_fetch_copy)(f ? g_peer[f - 1].fl : g_offs.fl, Lm.slot_bytes, g_offs.blocks, st_of(f));
             CU(cudaEventRecord(e1[f], st_of(f)));
         }
         // (the lane timed on a thread of its own: the lane pins a thread that brings it jobs to the core it leaves
@@ -9118,7 +9140,7 @@ bool lane_init(Model& M, const std::string& want, int threads) {
 #ifdef MAYA_USE_HIP
             if (!g_offs_all_gpu)
 #endif
-            k::off_fetch_copy(g_offs.fl, Ly.slot_bytes, g_offs.blocks, g_s);
+            IK2_KERNEL(off_fetch_copy)(g_offs.fl, Ly.slot_bytes, g_offs.blocks, g_s);
             CU(cudaEventRecord(e1, g_s));
             CU(cudaEventSynchronize(e1));
             CU(cudaEventElapsedTime(&ms, e0, e1));
@@ -9244,9 +9266,9 @@ void two_peer_tok_launches(const Model& M, TwoGpu& T) {
         }
         if (!hip_mail_q || !k::experts_rdna_iq_fast_gu_preq(T.blob, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], C, c.F,
                                                             T.sg, T.su, c.gate_cap, c.up_cap, T.h16, T.s))
-            k::experts_gate_up_swiglu(T.blob, T.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], T.xq, C, c.F, T.sg, T.su,
+            IK2_KERNEL(experts_gate_up_swiglu)(T.blob, T.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], T.xq, C, c.F, T.sg, T.su,
                                       c.gate_cap, c.up_cap, T.h16, T.s);
-        k::experts_down(T.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], T.h16, C, c.F, T.y32, T.s);
+        IK2_KERNEL(experts_down)(T.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], T.h16, C, c.F, T.y32, T.s);
         if (ts) k::hip_mail_stamp(ts + 6, T.s);
         if (T.hip_mail_q8 == 1)
             k::hip_mail_pub_tok_sum_q8(T.blob, T.wt, T.y32, c.K, C, (uint8_t*) (sl + T.hml.rows),
@@ -9459,18 +9481,18 @@ void win_experts(const Layer& Ly, const Config& c, int d, int set, const uint8_t
         int* pt = g_wpk[d].pt[set];
         if (gu) {
             k::group_picks(blob, n, tok, row, k::kGroupMax, S, pb, pt, s);
-            k::experts_gate_up_swiglu(pb, pt, S, Ly.ty[0], Ly.ty[1], eb0, x, c.C, F, sg, su, c.gate_cap, c.up_cap, h16, s);
+            IK2_KERNEL(experts_gate_up_swiglu)(pb, pt, S, Ly.ty[0], Ly.ty[1], eb0, x, c.C, F, sg, su, c.gate_cap, c.up_cap, h16, s);
         }
         if (down) {
             if (!gu) k::group_picks(blob, n, tok, row, k::kGroupMax, S, pb, pt, s);
-            k::experts_down(pb, S, Ly.ty[2], off_down, hin, Cy, c.F, y32, s);
+            IK2_KERNEL(experts_down)(pb, S, Ly.ty[2], off_down, hin, Cy, c.F, y32, s);
         }
         return;
     }
     if (gu)
-        k::experts_gate_up_swiglu_mem(blob, n, tok, row, S, Ly.ty[0], Ly.ty[1], eb0, x, c.C, F, sg, su, c.gate_cap,
+        IK2_KERNEL(experts_gate_up_swiglu_mem)(blob, n, tok, row, S, Ly.ty[0], Ly.ty[1], eb0, x, c.C, F, sg, su, c.gate_cap,
                                       c.up_cap, h16, s);
-    if (down) k::experts_down_mem(blob, n, row, S, Ly.ty[2], off_down, hin, Cy, c.F, y32, s);
+    if (down) IK2_KERNEL(experts_down_mem)(blob, n, row, S, Ly.ty[2], off_down, hin, Cy, c.F, y32, s);
 }
 
 void block_init(Model& M) {
@@ -9540,7 +9562,7 @@ void exact_rows(const Mat& m, int r0, int n, const float* x, int x_ld, int T, fl
                                            //  IK2_BLOCK_ROWS=0: mv1 a token at a time)
     static const bool rows = !(getenv("IK2_BLOCK_ROWS") && !std::atoi(getenv("IK2_BLOCK_ROWS")));
     if (rows && T > 1) {
-        k::mv_blocks_rows(part.type, part.raw, part.N, part.K, x, x_ld, T, y, ldy, g_s);
+        IK2_KERNEL(mv_blocks_rows)(part.type, part.raw, part.N, part.K, x, x_ld, T, y, ldy, g_s);
         return;
     }
     for (int t = 0; t < T; ++t) mv1(part, x + (size_t) t * x_ld, y + (size_t) t * ldy);
@@ -9564,9 +9586,9 @@ static void two_run_win_experts(const Layer& Ly, const Config& c, TwoGpu& G, int
                             c.up_cap, G.h16, G.s);
         k::experts_block_down(G.wblob, G.wn, G.wrow, S, Ly.eb[0] + Ly.eb[1], c.C, c.F, G.h16, G.y32, G.s);
     } else {
-        k::experts_gate_up_swiglu_mem(G.wblob, G.wn, G.wtok, G.wrow, S, Ly.ty[0], Ly.ty[1], Ly.eb[0], G.wx, c.C, c.F,
+        IK2_KERNEL(experts_gate_up_swiglu_mem)(G.wblob, G.wn, G.wtok, G.wrow, S, Ly.ty[0], Ly.ty[1], Ly.eb[0], G.wx, c.C, c.F,
                                       G.sg, G.su, c.gate_cap, c.up_cap, G.h16, G.s);
-        k::experts_down_mem(G.wblob, G.wn, G.wrow, S, Ly.ty[2], Ly.eb[0] + Ly.eb[1], G.h16, c.C, c.F, G.y32, G.s);
+        IK2_KERNEL(experts_down_mem)(G.wblob, G.wn, G.wrow, S, Ly.ty[2], Ly.eb[0] + Ly.eb[1], G.h16, c.C, c.F, G.y32, G.s);
     }
 }
 void two_send_win(const Model& M, int l, Work& W, int T, bool tc, TwoGpu& G) {
@@ -9922,9 +9944,9 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
                                          pt, !Ly.sliding, c.alpha, c.n_floor, Ly.kv_cap, k_scale, v_scale, q16t, g_s,
                                          Ly.sink16, W.xq + (size_t) t * C, C, sk);
                     if (mma)
-                        k::attn_decode_mma_fp8(q16t, rt, sk, Ly.kc8, Ly.vc8, ring, c.H, c.KV, pt, 0, ns,
+                        IK2_KERNEL(attn_decode_mma_fp8)(q16t, rt, sk, Ly.kc8, Ly.vc8, ring, c.H, c.KV, pt, 0, ns,
                                                qk_scale / k_scale, 1.0f / v_scale, Ly.rel_proj, c.d_rel, extent, window,
-                                               W.lg, ot, gt, W.x16 + (size_t) t * HD, g_s);
+                                               W.lg, ot, gt, W.x16 + (size_t) t * HD, g_s, 0, -1, 0);
                     else
                         k::attn_decode_fp8_at(qt, rt, sk, Ly.kc8, Ly.vc8, Ly.sliding ? Ly.kv_cap : 0, c.H, c.KV, pt, P,
                                               qk_scale / k_scale, 1.0f / v_scale, Ly.rel_proj, c.d_rel, extent, window,
@@ -9935,9 +9957,9 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
                                          !Ly.sliding, c.alpha, c.n_floor, Ly.kv_cap, q16t, g_s, Ly.sink16,
                                          W.xq + (size_t) t * C, C, sk);
                     if (mma)
-                        k::attn_decode_mma_f16(q16t, rt, sk, Ly.kc, Ly.vc, ring, c.H, c.KV, pt, 0, ns, qk_scale,
+                        IK2_KERNEL(attn_decode_mma_f16)(q16t, rt, sk, Ly.kc, Ly.vc, ring, c.H, c.KV, pt, 0, ns, qk_scale,
                                                Ly.rel_proj, c.d_rel, extent, window, W.lg, ot, gt,
-                                               W.x16 + (size_t) t * HD, g_s);
+                                               W.x16 + (size_t) t * HD, g_s, 0, -1, 0);
                     else
                         k::attn_decode_f16_at(qt, rt, sk, Ly.kc, Ly.vc, Ly.sliding ? Ly.kv_cap : 0, c.H, c.KV, pt, P,
                                               qk_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg, ot, g_s);
@@ -10040,7 +10062,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
 #ifdef MAYA_USE_HIP
                 if (!g_offs_all_gpu)
 #endif
-                k::off_fetch_copy(g_offs.flw + j, Ly.slot_bytes, g_offs.blocks, g_s);
+                IK2_KERNEL(off_fetch_copy)(g_offs.flw + j, Ly.slot_bytes, g_offs.blocks, g_s);
         }
         wp_lap(T, 3);
         // (exact: the token path's choice - NVFP4 on the tensor cores unless IK2_EXPERT_MMA=0, else the row dots)
@@ -10477,6 +10499,34 @@ struct ParBufs {
 ParBufs g_parb;
 std::map<int, FastGraph> g_pgraph;   // by the rows' slots (a bit each) and whether candidates are wanted
 
+void refresh_cuda_backend() {
+#ifdef MAYA_IK2_HOT_BACKEND
+    g_cuda_backend.refresh([] {
+        auto sync = [](int d) {
+            CU(cudaSetDevice(d));
+            CU(cudaDeviceSynchronize());
+        };
+        int device = 0;
+        CU(cudaGetDevice(&device));
+        for (int d = 0; d < (int) g_dev.size(); ++d) sync(d);
+        for (int p = 0; p < g_n_peer; ++p)
+            if (g_peer[p].dev >= (int) g_dev.size()) sync(g_peer[p].dev);
+        CU(cudaSetDevice(0));
+        auto clear = [](FastGraph& graph) {
+            if (graph.exec) CU(cudaGraphExecDestroy(graph.exec));
+            if (graph.graph) CU(cudaGraphDestroy(graph.graph));
+            graph = {};
+        };
+        for (auto& graph : g_fgraph) clear(graph);
+        for (auto& row : g_bgraph)
+            for (auto& graph : row) clear(graph);
+        for (auto& entry : g_pgraph) clear(entry.second);
+        g_pgraph.clear();
+        CU(cudaSetDevice(device));
+    });
+#endif
+}
+
 void par_init(Model& M) {
     const Config& c = M.c;
     CU(cudaHostAlloc(&g_parb.emb_h, (size_t) kParMax * c.C * 4, cudaHostAllocPortable));
@@ -10617,9 +10667,9 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
                                      c.alpha, c.n_floor, Ly.kv_cap, k_scale, v_scale, q16t, g_s, Ly.sink16,
                                      W.xq + (size_t) t * C, C, sk);
                 if (mma)
-                    k::attn_decode_mma_fp8(q16t, rt, sk, S.kc8, S.vc8, ring, c.H, c.KV, pt, 0, ns, qk_scale / k_scale,
+                    IK2_KERNEL(attn_decode_mma_fp8)(q16t, rt, sk, S.kc8, S.vc8, ring, c.H, c.KV, pt, 0, ns, qk_scale / k_scale,
                                            1.0f / v_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg, ot, gt,
-                                           W.x16 + (size_t) t * HD, g_s);
+                                           W.x16 + (size_t) t * HD, g_s, 0, -1, 0);
                 else
                     k::attn_decode_fp8_at(qt, rt, sk, S.kc8, S.vc8, ring, c.H, c.KV, pt, P, qk_scale / k_scale,
                                           1.0f / v_scale, Ly.rel_proj, c.d_rel, extent, window, W.lg, ot, g_s);
@@ -10628,8 +10678,8 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
                                      Ly.r_clip, c.H, c.KV, c.D, c.d_rel, c.qk_clip, c.rel_clip, c.eps, pt, !Ly.sliding,
                                      c.alpha, c.n_floor, Ly.kv_cap, q16t, g_s, Ly.sink16, W.xq + (size_t) t * C, C, sk);
                 if (mma)
-                    k::attn_decode_mma_f16(q16t, rt, sk, S.kc, S.vc, ring, c.H, c.KV, pt, 0, ns, qk_scale, Ly.rel_proj,
-                                           c.d_rel, extent, window, W.lg, ot, gt, W.x16 + (size_t) t * HD, g_s);
+                    IK2_KERNEL(attn_decode_mma_f16)(q16t, rt, sk, S.kc, S.vc, ring, c.H, c.KV, pt, 0, ns, qk_scale, Ly.rel_proj,
+                                           c.d_rel, extent, window, W.lg, ot, gt, W.x16 + (size_t) t * HD, g_s, 0, -1, 0);
                 else
                     k::attn_decode_f16_at(qt, rt, sk, S.kc, S.vc, ring, c.H, c.KV, pt, P, qk_scale, Ly.rel_proj, c.d_rel,
                                           extent, window, W.lg, ot, g_s);
@@ -10677,12 +10727,12 @@ void par_launches(Model& M, Work& W, int T, const int* sl, bool cand) {
                                               c.gate_cap, c.up_cap, W.h16, g_s);
                 k::experts_down_mma(W.blob, c.K, Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
             } else {
-                k::experts_gate_up_swiglu(W.blob, W.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], xt, C, c.F, W.sg, W.su,
+                IK2_KERNEL(experts_gate_up_swiglu)(W.blob, W.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], xt, C, c.F, W.sg, W.su,
                                           c.gate_cap, c.up_cap, W.h16, g_s);
-                k::experts_down(W.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
+                IK2_KERNEL(experts_down)(W.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
             }
             const bool ab = abl::row(sl[t]);
-            k::moe_combine_conv(W.y32, W.inv, W.wt, c.K, C, g_slots[sl[t]][vis].h_mlp, Ly.sc_mlp,
+            IK2_KERNEL(moe_combine_conv)(W.y32, W.inv, W.wt, c.K, C, g_slots[sl[t]][vis].h_mlp, Ly.sc_mlp,
                                 ab ? nullptr : W.r + (size_t) t * C, W.h + (size_t) t * C, g_s);
             if (ab) abl_write(W.h + (size_t) t * C, W.r + (size_t) t * C, 1, C);
         }
@@ -11813,7 +11863,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                 size_t o, b0g, b1u;
                 tp_part(Ly, d, 0, o, b0g);
                 tp_part(Ly, d, 1, o, b1u);
-                k::experts_down((const uint8_t* const*) (Wd.tp_pk + 1536), S, Ly.ty[2], b0g + b1u, Wd.tp_h, Cd, F,
+                IK2_KERNEL(experts_down)((const uint8_t* const*) (Wd.tp_pk + 1536), S, Ly.ty[2], b0g + b1u, Wd.tp_h, Cd, F,
                                 Wd.y32, g_s);
                 if (d == 1) {
                     CU(cudaMemcpyPeerAsync(dev_work(0).y32 + (size_t) 8 * C, 0, Wd.y32, 1, (size_t) S * Cd * 4, g_s));
@@ -11901,9 +11951,9 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                     const int p0 = part ? nhit : 0, m = part ? nmis : nhit;
                     if (part) CU(cudaStreamWaitEvent(g_s, g_ep_cp[d], 0));
                     if (!m) continue;
-                    k::experts_gate_up_swiglu(pb + p0, ptk + p0, m, Ly.ty[0], Ly.ty[1], Ly.eb[0], Wd.xq, C, F, psg + p0,
+                    IK2_KERNEL(experts_gate_up_swiglu)(pb + p0, ptk + p0, m, Ly.ty[0], Ly.ty[1], Ly.eb[0], Wd.xq, C, F, psg + p0,
                                               psu + p0, c.gate_cap, c.up_cap, Wd.h16 + (size_t) p0 * F, g_s);
-                    k::experts_down(pb + p0, m, Ly.ty[2], Ly.eb[0] + Ly.eb[1], Wd.h16 + (size_t) p0 * F, C, F,
+                    IK2_KERNEL(experts_down)(pb + p0, m, Ly.ty[2], Ly.eb[0] + Ly.eb[1], Wd.h16 + (size_t) p0 * F, C, F,
                                     Wd.y32 + (size_t) p0 * C, g_s);
                 }
                 if (d == 1) {
@@ -12177,9 +12227,9 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                                       Ly.eb[0] + Ly.eb[1], W.h16, C, F, W.y32, g_s);
                     continue;
                 }
-                k::experts_gate_up_swiglu(pb + p0, ptk + p0, n, Ly.ty[0], Ly.ty[1], Ly.eb[0], W.xq, C, F, psg + p0,
+                IK2_KERNEL(experts_gate_up_swiglu)(pb + p0, ptk + p0, n, Ly.ty[0], Ly.ty[1], Ly.eb[0], W.xq, C, F, psg + p0,
                                           psu + p0, c.gate_cap, c.up_cap, W.h16 + (size_t) p0 * F, g_s);
-                k::experts_down(pb + p0, n, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16 + (size_t) p0 * F, C, F,
+                IK2_KERNEL(experts_down)(pb + p0, n, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16 + (size_t) p0 * F, C, F,
                                 W.y32 + (size_t) p0 * C, g_s);
             }
             if (n_jobs > 0) {
@@ -14082,6 +14132,13 @@ int main(int argc, char** argv) {
         else if (a == "--cache-gb") cache_gb = std::atof(next().c_str()), cache_set = true;
         else if (a == "--threads") threads = std::atoi(next().c_str());
         else if (a == "--gpus") n_gpu = std::atoi(next().c_str());
+        else if (a == "--kernel-watch") {
+#ifdef MAYA_IK2_HOT_BACKEND
+            g_cuda_backend.watch(next());
+#else
+            die("--kernel-watch requires a Linux CUDA build");
+#endif
+        }
         else if (a == "--draft") draft_path = next();
         else if (a == "--serve") serve = true;
         else if (a == "--serve-ik2") serve = true, serve_maya = false;
@@ -15688,7 +15745,10 @@ int main(int argc, char** argv) {
     const size_t T_buf = std::max(Tm, (size_t) W.T_sup), S_buf = T_buf * c.K;
     W.blk_ld = T_buf;
     for (float** p : {&W.h, &W.r, &W.tmp}) *p = dalloc<float>(T_buf * C);
-    for (float** p : {&W.res, &W.a, &W.xq, &W.xk, &W.xv}) *p = dalloc<float>(Tm * C);
+    for (float** p : {&W.res, &W.a, &W.xk, &W.xv}) *p = dalloc<float>(Tm * C);
+    const size_t log_pad = ((size_t) c.E + 63) / 64 * 64;
+    W.xq = dalloc<float>(log_pad + Tm * C) + log_pad;
+    W.token_rlog = W.xq - c.E;
     W.q = dalloc<float>(Tm * HD), W.gate = dalloc<float>(Tm * HD), W.o = dalloc<float>(Tm * HD);
     W.kk = dalloc<float>(Tm * KD), W.vv = dalloc<float>(Tm * KD), W.kconv = dalloc<float>(Tm * KD);
     W.vconv = dalloc<float>(Tm * KD);
@@ -17278,6 +17338,7 @@ int main(int argc, char** argv) {
         return v;
     };
 
+    refresh_cuda_backend();
     if (serve) {
         // --serve: requests on stdin, a line each - "GEN max_new temperature top_p seed stop,stop ids,ids,..." - and
         // the answer on stdout as "@TOK id" lines then "@END reason prompt_tokens cached_tokens prompt_s gen_s".  The
@@ -18207,6 +18268,7 @@ int main(int argc, char** argv) {
                 }
                 int n_busy = 0;
                 for (const auto& S : sh) n_busy += S.busy;
+                if (n_busy == 0 && !waiting.empty()) refresh_cuda_backend();
                 while (!waiting.empty() && n_busy < g_par) {
                     Req r = std::move(waiting.front());
                     waiting.pop_front();
@@ -18391,6 +18453,7 @@ int main(int argc, char** argv) {
                 }
                 continue;
             }
+            refresh_cuda_backend();
             lane_tune_break();   // (a request's start)
             std::vector<int> stops;
             Starts starts;   // (GEN's starts=: the answer's opening, one of these sequences)

@@ -2664,13 +2664,22 @@ __global__ void swiglu_cap_f32_kernel(const float* gu, int n, int F, const float
 }
 
 // one token's moe_combine_f32 and the conv4_res after it in one launch: out = conv(sum_k wt[k] y[inv[k]]) + res
-__global__ void moe_combine_conv_kernel(const float* __restrict__ y, const int* __restrict__ inv,
+template <bool Split>
+__global__ void moe_combine_conv_kernel(const float* __restrict__ y, const float* __restrict__ peer,
+                                        const uint8_t* const* __restrict__ blob, const int* __restrict__ inv,
                                         const float* __restrict__ wt, int K, int C, float* hist,
                                         const float* __restrict__ w, const float* res, float* out) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
     float a = 0.0f;
-    for (int k = 0; k < K; ++k) a += wt[k] * y[(size_t) inv[k] * C + c];
+    for (int k = 0; k < K; ++k) {
+        const int row = inv[k];
+        const float* src = y;
+        if constexpr (Split) {
+            if ((uintptr_t) blob[row] == kHeldElsewhere) src = peer;
+        }
+        a += wt[k] * src[(size_t) row * C + c];
+    }
     const float h0 = hist[c], h1 = hist[(size_t) C + c], h2 = hist[(size_t) 2 * C + c];
     const float* wc = w + (size_t) c * 4;
     const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
@@ -8432,8 +8441,16 @@ void moe_combine_f32(const float* y, const int* inv, const float* wt, int T, int
 }
 void moe_combine_conv(const float* y, const int* inv, const float* wt, int K, int C, float* hist, const float* w,
                       const float* res, float* out, cudaStream_t s) {
-    MAYA_LAUNCH((unsigned) ((C + 127) / 128), 128, s, moe_combine_conv_kernel)(y, inv, wt, K, C, hist, w, res, out);
+    MAYA_LAUNCH((unsigned) ((C + 127) / 128), 128, s, moe_combine_conv_kernel<false>)(
+        y, nullptr, nullptr, inv, wt, K, C, hist, w, res, out);
     check("moe_combine_conv");
+}
+void moe_combine_conv_split(const float* local, const float* peer, const uint8_t* const* blob, const int* inv,
+                            const float* wt, int K, int C, float* hist, const float* w, const float* res, float* out,
+                            cudaStream_t s) {
+    MAYA_LAUNCH((unsigned) ((C + 127) / 128), 128, s, moe_combine_conv_kernel<true>)(
+        local, peer, blob, inv, wt, K, C, hist, w, res, out);
+    check("moe_combine_conv_split");
 }
 
 __global__ void two_take_rows_kernel(const uint8_t* const* blob, const float* other, int C, float* y, HeldBy h) {

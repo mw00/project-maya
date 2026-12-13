@@ -1613,6 +1613,32 @@ void test_token_path() {
         expect_true("moe_combine_conv: moe_combine_f32 and conv4_res's values to the bit",
                     !std::memcmp(a1.data(), b1.data(), C * 4) && !std::memcmp(a2.data(), b2.data(), a2.size() * 4));
 
+        std::vector<float> peer_y(y.size());
+        for (size_t i = 0; i < y.size(); ++i) peer_y[i] = -y[i] * 1.25f;
+        float *dpeer = dev(peer_y), *dmerged = dev_n<float>(y.size());
+        const uint8_t** dblob = dev_n<const uint8_t*>(K);
+        auto check_split = [&](unsigned mask, const float* residual, const char* label) {
+            std::vector<const uint8_t*> blob(K, nullptr);
+            for (int row = 0; row < K; ++row) {
+                if (mask & (1u << row)) blob[row] = reinterpret_cast<const uint8_t*>(k::kHeldElsewhere);
+            }
+            CU(cudaMemcpy(dblob, blob.data(), K * sizeof(*dblob), cudaMemcpyHostToDevice));
+            CU(cudaMemcpy(dmerged, y.data(), y.size() * sizeof(float), cudaMemcpyHostToDevice));
+            CU(cudaMemcpy(dha, hist.data(), hist.size() * sizeof(float), cudaMemcpyHostToDevice));
+            CU(cudaMemcpy(dhb, hist.data(), hist.size() * sizeof(float), cudaMemcpyHostToDevice));
+            k::two_take_rows(dblob, dpeer, K, C, dmerged, 0);
+            k::moe_combine_conv(dmerged, dinv, dwt, K, C, dha, dtw, residual, oa, 0);
+            k::moe_combine_conv_split(dyk, dpeer, dblob, dinv, dwt, K, C, dhb, dtw, residual, ob, 0);
+            const auto want = host(oa, C), got = host(ob, C);
+            const auto want_hist = host(dha, hist.size()), got_hist = host(dhb, hist.size());
+            expect_true(label, !std::memcmp(want.data(), got.data(), C * sizeof(float)) &&
+                        !std::memcmp(want_hist.data(), got_hist.data(), hist.size() * sizeof(float)));
+        };
+        check_split(0x00u, dres, "fused split combine: all local rows, bitwise");
+        check_split(0x91u, dres, "fused split combine: permuted local and peer rows, bitwise");
+        check_split(0xffu, nullptr, "fused split combine: all peer rows without residual, bitwise");
+        cudaFree(dblob), cudaFree(dpeer), cudaFree(dmerged);
+
         const int n = 5;
         auto st = fvec((size_t) n * C, 2.0f), qq = fvec((size_t) 4 * C);
         float *dst = dev(st), *dqq = dev(qq), *ra4 = dev_n<float>((size_t) 4 * C), *rb4 = dev_n<float>((size_t) 4 * C);

@@ -192,6 +192,21 @@ To run it (no setup in `maya.py` yet):
     EOF
     python serve/server.py --engine maya --config ik2.json
 
+### Reloading CUDA kernels during development
+
+On Linux with CUDA, build `maya-ik2` and `maya-ik2-cuda-backend`. Start the engine once with
+`--kernel-watch /absolute/path/to/libmaya-ik2-cuda-backend.so`. In a server config, put the flag
+and module path in `args`. The engine checks for a replacement at the next request boundary
+when all slots are idle. It drains outstanding launches and rebuilds captured CUDA graphs as
+needed. Weights and the KV cache stay loaded. Failed loads leave the working backend active
+and the engine logs the error.
+
+After editing a kernel, rebuild the module target and publish the new file by an atomic rename
+in the directory the server watches. ABI v1 covers block projections, FP16 and FP8 attention,
+IQ expert gate/up and down projections, expert fetch copies, and the decode combine and
+convolution. Engine changes, persistent buffer layout changes, and a new ABI require an engine
+restart. Use an uncached prompt when comparing implementations that change arithmetic.
+
 ### 6.1 Measured
 
 UD-Q4_K_XL, KV in FP16, the experts in pinned host memory, PCIe 5:
