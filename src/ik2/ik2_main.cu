@@ -34,6 +34,7 @@
 #include "ik2_layer_handoff.cuh"
 #include "ik2_pfx_half.cuh"
 #include "ik2_pfx_q8.cuh"
+#include "ik2_prefill_routes.cuh"
 #endif
 #ifdef MAYA_IK2_HOT_BACKEND
 #include "ik2_cuda_backend.hpp"
@@ -1766,6 +1767,9 @@ struct Work {
     float* rlog;
     float* token_rlog;  // [E] immediately before xq[0], so a peer receives logits and input together
     int* route_d;       // contiguous [S] top (int) followed by [S] weights (float)
+#ifndef MAYA_GPU_PORTABLE
+    ik2::prefill_routes::Scratch prefill_routes;
+#endif
     // the experts
     uint16_t *ex16, *w16, *h16;
     float *gu32, *y32, *sg, *su, *wt;
@@ -3073,8 +3077,15 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
         CU(cudaStreamSynchronize(g_cs));
         g_seq_done = g_seq_next - 1;
     }
-    std::fill(W.cnt.begin(), W.cnt.end(), 0);
-    for (int i = 0; i < S; ++i) ++W.cnt[top[i]];
+    // A null top means the layer-local path has already sorted the rows on this device.
+    if (top) {
+        std::fill(W.cnt.begin(), W.cnt.end(), 0);
+        for (int i = 0; i < S; ++i) ++W.cnt[top[i]];
+        W.start[0] = 0;
+        for (int e = 0; e < c.E; ++e) W.start[e + 1] = W.start[e] + W.cnt[e];
+    } else {
+        for (int e = 0; e < c.E; ++e) W.cnt[e] = W.start[e + 1] - W.start[e];
+    }
     if (W.use.empty()) W.use.assign((size_t) c.n_layer * c.E, 0), W.use_tot.assign(c.n_layer, 0);
     const int prl = l % Work::kPfRing;
     const bool pf_here = W.pf_layers[prl] == l && (int) W.pf_bs[prl].size() == c.E;
@@ -3087,10 +3098,6 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
         else if (pfd) ++g_src_hist[3];
     }
     W.use_tot[l] += S;
-    W.start[0] = 0;
-    for (int e = 0; e < c.E; ++e) W.start[e + 1] = W.start[e] + W.cnt[e];
-    for (int e = 0; e < c.E; ++e) W.fill[e] = W.start[e];
-
     const int ps = ps_ovr >= 0 ? ps_ovr : (l & 1);
     int* gidx = W.gidx_h[ps];
     int* inv = W.inv_h[ps];
@@ -3098,14 +3105,17 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
     float* su = W.su_h[ps];
     float* wt = W.wt_h[ps];
     float* wtr = W.wtr_h[ps];
-    for (int i = 0; i < S; ++i) {
-        const int e = top[i], row = W.fill[e]++;
-        gidx[row] = i / c.K;
-        inv[i] = row;
-        sg[row] = Ly.scale[0].empty() ? 1.0f : Ly.scale[0][e];
-        su[row] = Ly.scale[1].empty() ? 1.0f : Ly.scale[1][e];
-        wt[i] = w[i] * (Ly.scale[2].empty() ? 1.0f : Ly.scale[2][e]);
-        wtr[row] = wt[i];
+    if (top) {
+        for (int e = 0; e < c.E; ++e) W.fill[e] = W.start[e];
+        for (int i = 0; i < S; ++i) {
+            const int e = top[i], row = W.fill[e]++;
+            gidx[row] = i / c.K;
+            inv[i] = row;
+            sg[row] = Ly.scale[0].empty() ? 1.0f : Ly.scale[0][e];
+            su[row] = Ly.scale[1].empty() ? 1.0f : Ly.scale[1][e];
+            wt[i] = w[i] * (Ly.scale[2].empty() ? 1.0f : Ly.scale[2][e]);
+            wtr[row] = wt[i];
+        }
     }
 
     std::vector<char> p1skip;
@@ -3212,9 +3222,12 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
             for (int e = 0; e < c.E; ++e)
                 if (!p1skip[e] && W.cnt[e] > (int) lg_max_rows_pre) { skip_bulk_meta = false; break; }
         }
-        if (!skip_bulk_meta)
 #endif
-        {
+        if (top
+#ifdef MAYA_USE_HIP
+            && !skip_bulk_meta
+#endif
+        ) {
             CU(cudaMemcpyAsync(X.gidx, gidx, (size_t) S * 4, cudaMemcpyHostToDevice, g_s));
             CU(cudaMemcpyAsync(X.inv, inv, (size_t) S * 4, cudaMemcpyHostToDevice, g_s));
             CU(cudaMemcpyAsync(X.sg, sg, (size_t) S * 4, cudaMemcpyHostToDevice, g_s));
@@ -13323,6 +13336,30 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
         int* rtop = W.route_d;
         float* rw = (float*) (W.route_d + S);
         k::route(W.rlog, Ly.probs_b, T, c.E, c.K, c.route_scale, rtop, rw, g_s);
+#ifndef MAYA_GPU_PORTABLE
+        if (W.prefill_routes.temporary && !g_trace) {
+            namespace routes = ik2::prefill_routes;
+            auto& scratch = W.prefill_routes;
+            const int bits = routes::slot_bits(S);
+            routes::keys<<<(S + 255) / 256, 256, 0, g_s>>>(rtop, scratch.keys, S, bits);
+            CU(cudaGetLastError());
+            CU(routes::sort(scratch, S, c.E, g_s));
+            routes::starts<<<(c.E + 256) / 256, 256, 0, g_s>>>(scratch.sorted, scratch.starts, S, c.E, bits);
+            CU(cudaGetLastError());
+            CU(cudaMemcpyAsync(W.route_h, scratch.starts, (c.E + 1) * sizeof(int), cudaMemcpyDeviceToHost, g_s));
+            routes::rows<<<(S + 255) / 256, 256, 0, g_s>>>(scratch.sorted, rw, S, bits, c.K,
+                Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], W.gidx, W.inv, W.sg, W.su, W.wtr);
+            CU(cudaGetLastError());
+            CU(cudaStreamSynchronize(g_s));
+            std::copy_n(W.route_h, c.E + 1, W.start.begin());
+            if (!g_pop.empty())
+                for (int e = 0; e < c.E; ++e) g_pop[(size_t) l * c.E + e] += W.start[e + 1] - W.start[e];
+            g_pf.lap(g_pf.route);
+            run_prefill_moe(M, Ly, l, T, W.xq16_sup, nullptr, nullptr, W.r, W.h, W, EC, t_exp);
+            g_pf.lap(g_pf.rest);
+            continue;
+        }
+#endif
         CU(cudaMemcpyAsync(W.route_h, W.route_d, (size_t) S * 8, cudaMemcpyDeviceToHost, g_s));
         CU(cudaStreamSynchronize(g_s));
         const int* top_h = W.route_h;
@@ -16353,6 +16390,18 @@ int main(int argc, char** argv) {
     CU(cudaHostAlloc(&W.emb_h, Tm * C * 4, cudaHostAllocPortable));
     CU(cudaHostAlloc(&W.pos_h, (size_t) W.T_host * 4, cudaHostAllocPortable));
     CU(cudaHostAlloc(&W.route_h, S_host * 8, cudaHostAllocPortable));
+#ifndef MAYA_GPU_PORTABLE
+    const char* device_routes = getenv("IK2_LAYER_DEVICE_ROUTES");
+    if (g_layer_local && device_routes && std::atoi(device_routes) && W.T_sup > 0 &&
+        std::bit_width(S_buf - 1) + std::bit_width((unsigned) c.E - 1) <= 32) {
+        auto& scratch = W.prefill_routes;
+        scratch.keys = dalloc<uint32_t>(S_buf);
+        scratch.sorted = dalloc<uint32_t>(S_buf);
+        scratch.starts = dalloc<int>(c.E + 1);
+        CU(ik2::prefill_routes::sort(scratch, (int) S_buf, c.E, g_s));
+        scratch.temporary = dalloc<uint8_t>(scratch.bytes);
+    }
+#endif
     W.argmax_d = dalloc<int>(Tm);
     CU(cudaHostAlloc(&W.argmax_h, Tm * 4, cudaHostAllocPortable));
     CU(cudaHostAlloc(&W.logits_h, (size_t) c.n_rows * 4, cudaHostAllocPortable));
