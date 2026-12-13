@@ -60,6 +60,12 @@ The two 256-token runs produced identical text with zero draft tokens. These are
 
 With the prefill pipeline active, the mapped-host ring reduced throughput from 85.4 to 81.8 tok/s at short context, from 83.2 to 81.2 tok/s at 25K, and from 75.7 to 73.7 tok/s at 128K. The comparison used five short and 25K runs per variant and one 128K run per variant. The ring remains disabled.
 
+### Deployed residency and decode follow-up
+
+With layer-major expert placement, all 18,432 experts and the 1M FP8 KV cache stay resident. The 24,842-token prefill trace moved 16.72 GiB of inter-GPU payload through host memory, down from 33.14 GiB in the earlier trace. At 25K the prefill rate stayed within 0.2% of the previous placement. At 2.5K it fell 22.7%. Fresh 128K tests for layer ordering are pending.
+
+With that placement, `IK2_SKIP_LOCAL_PEER=1` bypasses the peer on 22 layers. At 25K context it removed 5,610 of 12,240 peer exchanges, saving 895.74 MiB of logical payload in the decode trace. Median decode increased from 78.8 to 82.0 tok/s at 2K and from 76.7 to 79.8 tok/s at 25K. All 30 matched native token sequences agreed. Prefill, prefix reuse, and cancellation passed.
+
 ## Prefill priorities
 
 ### P0 · Pipeline both legs of the host-memory transfer

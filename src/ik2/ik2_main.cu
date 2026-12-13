@@ -3838,6 +3838,13 @@ struct PartState {
     std::vector<Lay> lay;              // [n_layer]
 };
 PartState g_mpart;
+#ifndef MAYA_GPU_PORTABLE
+std::vector<uint8_t> g_decode_local_layers;
+
+bool skip_local_peer_handoffs() {
+    return !g_decode_local_layers.empty() && !g_graph && !g_lane && !g_pfetch && !g_mpart.on;
+}
+#endif
 // Lane parity on the split (with --gpus 2 or more): every GPU's rows in ik2_exact.h's sums (the exact kernels, also for
 // the experts the other GPUs hold), GPU 0's share of the misses fetched or on the CPU lane as on one GPU - the answers
 // of one GPU's lane parity, wherever an expert runs.  IK2_LANE unset (auto): the engine's choice, as on one GPU - lane
@@ -6102,9 +6109,10 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
     const int C = c.C, HD = c.H * c.D, KD = c.KV * c.D, HR = c.H * c.d_rel;
     const size_t Cb = (size_t) C * 4;
 #if !defined(MAYA_GPU_PORTABLE)
-    const float* peer_rows = g_two.on && g_n_peer == 1 && !g_two.mail && !g_mpart.on ? g_two.y_in : nullptr;
+    const float* split_rows = g_two.on && g_n_peer == 1 && !g_two.mail && !g_mpart.on ? g_two.y_in : nullptr;
+    const bool skip_local = skip_local_peer_handoffs();
 #else
-    const float* peer_rows = nullptr;
+    const float* split_rows = nullptr;
 #endif
     const float qk_scale = 1.0f / std::sqrt((float) c.D);
     const float k_scale = c.qk_clip <= 28.0f ? 16.0f : 1.0f, v_scale = 32.0f;
@@ -6165,6 +6173,12 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
 #endif
     for (int vis = 0; vis < c.n_visit; ++vis) {
         const int l = M.V[vis].l;
+#ifndef MAYA_GPU_PORTABLE
+        const bool send_peer = g_two.on && !(skip_local && g_decode_local_layers[l]);
+#else
+        const bool send_peer = g_two.on;
+#endif
+        const float* peer_rows = send_peer ? split_rows : nullptr;
         Layer& Ly = bind_visit(M, vis);
         // a looped core's passes (as forward()'s)
         const float* msg = nullptr;
@@ -6507,7 +6521,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                                    (uint32_t*) (sl + T.hml.x_word), (const uint32_t*) T.hmail_d0, g_s);
         } else {
 #endif
-        if (g_two.on)   // (two GPUs: GPU 1's picks there, beside GPU 0's - through the ring when IK2_PEER_DIRECT_SIGNAL=1)
+        if (send_peer)   // (two GPUs: GPU 1's picks there, beside GPU 0's - through the ring when IK2_PEER_DIRECT_SIGNAL=1)
             for (int p = 0; p < g_n_peer; ++p) {   // (more: each further GPU's picks there too)
 #if !defined(MAYA_GPU_PORTABLE)   // (the ring is NVIDIA's: g_two.mail stays false in a HIP build)
                 if (g_peer[p].mail) two_send_mail(M, l, W, exp_tc, g_peer[p]);
@@ -6696,7 +6710,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
             }
 #endif
         }
-        if (g_two.on) {
+        if (send_peer) {
 #ifdef MAYA_USE_HIP
             if (lprof) CU(cudaEventRecord(g_hip_lprof.ev[vis][6], g_s));
 #endif
@@ -6926,12 +6940,21 @@ void off_tables(Model& M) {
     const Config& c = M.c;
     static std::vector<const uint8_t*> tab;
     tab.resize((size_t) c.n_layer * c.E);
+#ifndef MAYA_GPU_PORTABLE
+    static const bool skip_local = getenv("IK2_SKIP_LOCAL_PEER") && std::atoi(getenv("IK2_SKIP_LOCAL_PEER"));
+    const bool check_local = skip_local && g_two.on && g_n_peer == 1 && !g_two.mail;
+    // Refresh with the routing tables. Staging slots and lent copies do not establish permanent local ownership.
+    g_decode_local_layers.assign(check_local ? c.n_layer : 0, 1);
+#endif
     for (int l = 0; l < c.n_layer; ++l) {
         const auto& P = EC.pools[EC.layer_pool[l]];
         for (int e = 0; e < c.E; ++e) {
             const size_t key = (size_t) l * c.E + e;
             const int s = EC.loc[key];
             const uint8_t* p = s >= 0 && s < P.n_active ? P.at(s) : nullptr;
+#ifndef MAYA_GPU_PORTABLE
+            if (check_local && (!p || g_held[key])) g_decode_local_layers[l] = 0;
+#endif
             if (!p && g_lend.on) p = g_lend.ptr[key];
             if (!p && g_wl.on) p = g_wl.ptr[key];
             if (!p && g_two.on && g_held[key]) p = (const uint8_t*) k::kHeldElsewhere;
@@ -17227,6 +17250,11 @@ int main(int argc, char** argv) {
             g_split_lane_auto = false;
             one_gpu_mode();
         }
+#ifndef MAYA_GPU_PORTABLE
+        if (skip_local_peer_handoffs())
+            std::printf("decode: skipping peer handoffs on %td of %d layers with every expert local (IK2_SKIP_LOCAL_PEER=1)\n",
+                        std::count(g_decode_local_layers.begin(), g_decode_local_layers.end(), 1), c.n_layer);
+#endif
         split_pin_rest(M, EC);   // (split_unpin_plan's experts no GPU took: pinned now, the RAM checked first)
         ahead_setup(M);
 #ifdef MAYA_USE_SYCL
