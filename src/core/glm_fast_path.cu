@@ -5387,10 +5387,12 @@ bool Glm5Model::fast_warm(std::string& err) {
         const auto& nb = pack_layers_[(size_t) b.il];
         const int shard_a = na.x_cb >= 0 ? na.x_shard[(size_t) a.e * 9] : na.gate_shard;
         const uint64_t off_a = na.x_cb >= 0 ? na.x_off[(size_t) a.e * 9]
-                                            : na.gate_off + (uint64_t) a.e * F->L[(size_t) a.il].gu_bytes;
+                                            : na.gate_off + (uint64_t) a.e * (tp_on() ? F->L[(size_t) a.il].src_gu
+                                                                                       : F->L[(size_t) a.il].gu_bytes);
         const int shard_b = nb.x_cb >= 0 ? nb.x_shard[(size_t) b.e * 9] : nb.gate_shard;
         const uint64_t off_b = nb.x_cb >= 0 ? nb.x_off[(size_t) b.e * 9]
-                                            : nb.gate_off + (uint64_t) b.e * F->L[(size_t) b.il].gu_bytes;
+                                            : nb.gate_off + (uint64_t) b.e * (tp_on() ? F->L[(size_t) b.il].src_gu
+                                                                                       : F->L[(size_t) b.il].gu_bytes);
         return std::make_pair(shard_a, off_a) < std::make_pair(shard_b, off_b);
     });
     for (size_t i = 0; i < jobs.size(); ++i) n_moved += jobs[i].dst != slot_order[i];
@@ -5415,6 +5417,17 @@ bool Glm5Model::fast_warm(std::string& err) {
                 const uint64_t so = role == 0   ? nl.gate_off + (uint64_t) J.e * Ly.src_gu
                                     : role == 1 ? nl.up_off + (uint64_t) J.e * Ly.src_gu
                                                 : nl.down_off + (uint64_t) J.e * Ly.src_dn;
+                if (glmfast::tp_slice_reads()) {   // MAYA_GLM_TP_SLICE_READ: this member's bytes only - gate and up
+                    glmfast::TpSliceRange r[2];    // land in the blob's layout, the down's whole source rows stage
+                    glmfast::tp_gate_up_ranges(Ly, r);   // after it (gu_bytes <= src_gu keeps the two apart) and
+                    uint8_t* base = F->stage[(size_t) (job / 3)];   // tp_down_extract cuts them where compact would
+                    if (role != 2) {
+                        const glmfast::TpSliceRange& tr = role == 0 ? r[0] : r[1];
+                        read_slice(sh, so + tr.src_off, tr.len, base + tr.dst_off);
+                    } else
+                        read_slice(sh, so, Ly.src_dn, base + 2 * Ly.src_gu);
+                    return;
+                }
                 read_slice(sh, so, role == 2 ? Ly.src_dn : Ly.src_gu,
                            F->stage[(size_t) (job / 3)] + (role == 0 ? 0 : role == 1 ? Ly.src_gu : 2 * Ly.src_gu));
                 return;
@@ -5439,9 +5452,15 @@ bool Glm5Model::fast_warm(std::string& err) {
                     continue;
                 }
                 const uint64_t e = (uint64_t) J.e;
-                pc.push_back(glmwarm::Piece{nl.gate_shard, nl.gate_off + e * Ly.gu_bytes, Ly.gu_bytes, 3 * k});
-                pc.push_back(glmwarm::Piece{nl.up_shard, nl.up_off + e * Ly.gu_bytes, Ly.gu_bytes, 3 * k + 1});
-                pc.push_back(glmwarm::Piece{nl.down_shard, nl.down_off + e * Ly.dn_bytes, Ly.dn_bytes, 3 * k + 2});
+                // the sort keys follow the reads: a TP member strides its experts by the source sizes, and with
+                // MAYA_GLM_TP_SLICE_READ gate/up read only gu_bytes (from f0 * gu_row above the base - a per-layer
+                // constant that cannot reorder); the down keeps its whole-source read either way under TP
+                const bool tps = tp_on(), slc = tps && glmfast::tp_slice_reads();
+                const size_t gstr = tps ? Ly.src_gu : Ly.gu_bytes, glen = slc ? Ly.gu_bytes : gstr;
+                pc.push_back(glmwarm::Piece{nl.gate_shard, nl.gate_off + e * gstr, glen, 3 * k});
+                pc.push_back(glmwarm::Piece{nl.up_shard, nl.up_off + e * gstr, glen, 3 * k + 1});
+                pc.push_back(glmwarm::Piece{nl.down_shard, nl.down_off + e * (tps ? Ly.src_dn : Ly.dn_bytes),
+                                            tps ? Ly.src_dn : Ly.dn_bytes, 3 * k + 2});
             }
             glmwarm::read_order(pc);
             for (const glmwarm::Piece& p : pc) piece(p.job);
@@ -5453,7 +5472,14 @@ bool Glm5Model::fast_warm(std::string& err) {
         }
         for (int k = 0; k < nb; ++k) {
             const Job& J = jobs[b + (size_t) k];
-            if (tp_on()) glmfast::tp_compact(F->stage[(size_t) k], F->L[(size_t) J.il], g.n_embd);
+            if (tp_on()) {
+                if (glmfast::tp_slice_reads())   // gate/up are in place already; only the staged down rows get cut
+                    glmfast::tp_down_extract(F->stage[(size_t) k] + 2 * F->L[(size_t) J.il].src_gu,
+                                             F->stage[(size_t) k] + F->L[(size_t) J.il].down_off, F->L[(size_t) J.il],
+                                             g.n_embd);
+                else
+                    glmfast::tp_compact(F->stage[(size_t) k], F->L[(size_t) J.il], g.n_embd);
+            }
             if (J.vram)
                 cudaMemcpyAsync(J.dst, F->stage[(size_t) k], F->L[(size_t) J.il].blob, cudaMemcpyHostToDevice, F->copy);
             done_bytes += F->L[(size_t) J.il].blob;
