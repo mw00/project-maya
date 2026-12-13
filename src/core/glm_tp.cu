@@ -439,14 +439,31 @@ Glm5Model::TpCut Glm5Model::tp_cut(const std::string& n) const {
     return c;
 }
 
+void glmfast::tp_down_extract(const uint8_t* src, uint8_t* dst, const Glm5Model::FastState::Layer& Ly, int n_embd) {
+    const size_t o = Ly.f0 > 0 ? gf::row_bytes(Ly.d_type, Ly.f0) : 0;
+    for (int r = 0; r < n_embd; ++r)
+        std::memmove(dst + (size_t) r * Ly.d_row, src + (size_t) r * Ly.src_d_row + o, Ly.d_row);
+}
+
 void glmfast::tp_compact(uint8_t* b, const Glm5Model::FastState::Layer& Ly, int n_embd) {
     if (Ly.ff <= 0) return;
     const size_t gu_row = Ly.gu_bytes / (size_t) Ly.ff;
     std::memmove(b, b + (size_t) Ly.f0 * gu_row, Ly.gu_bytes);
     std::memmove(b + Ly.gu_bytes, b + Ly.src_gu + (size_t) Ly.f0 * gu_row, Ly.gu_bytes);
-    const size_t o = Ly.f0 > 0 ? gf::row_bytes(Ly.d_type, Ly.f0) : 0;
-    for (int r = 0; r < n_embd; ++r)
-        std::memmove(b + Ly.down_off + (size_t) r * Ly.d_row, b + 2 * Ly.src_gu + (size_t) r * Ly.src_d_row + o, Ly.d_row);
+    tp_down_extract(b + 2 * Ly.src_gu, b + Ly.down_off, Ly, n_embd);
+}
+
+int glmfast::tp_gate_up_ranges(const Glm5Model::FastState::Layer& Ly, TpSliceRange out[2]) {
+    if (Ly.ff <= 0) return 0;
+    const uint64_t src = (uint64_t) Ly.f0 * (Ly.gu_bytes / (size_t) Ly.ff);   // rows [f0, f0 + ff), contiguous
+    out[0] = TpSliceRange{src, Ly.gu_bytes, 0};
+    out[1] = TpSliceRange{src, Ly.gu_bytes, Ly.gu_bytes};
+    return 2;
+}
+
+bool glmfast::tp_slice_reads() {
+    static const bool on = getenv("MAYA_GLM_TP_SLICE_READ") != nullptr && std::atoi(getenv("MAYA_GLM_TP_SLICE_READ")) != 0;
+    return on;
 }
 
 // ---------------------------------------------------------------- the plan
@@ -728,6 +745,8 @@ bool Glm5Model::load_pack_tp(const std::string& pack_dir, int64_t max_ctx, const
         }
     }
     cudaSetDevice(devs[0]);
+    if (glmfast::tp_slice_reads())
+        std::fprintf(stderr, "glm tp: expert slice reads on (gate/up byte ranges, down whole + extract, MAYA_GLM_TP_SLICE_READ)\n");
     std::fprintf(stderr, "glm tp: %d members loaded in %.0f s (CUDA%d", n, now_s() - t0, devs[0]);
     for (int m = 1; m < n; ++m) std::fprintf(stderr, ", CUDA%d", devs[(size_t) m]);
     std::fprintf(stderr, ") - %s, %s\n",

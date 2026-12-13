@@ -1245,6 +1245,22 @@ namespace glmfast {
 /// this member's slice in place - gate and up rows [f0, f0 + ff), every down row's columns [f0, f0 + ff) - at the
 /// layout of Ly.gu_bytes / Ly.d_row (Ly.blob bytes).
 void tp_compact(uint8_t* blob, const Glm5Model::FastState::Layer& Ly, int n_embd);
+
+/// One member's contiguous source range for gate or up: rows [f0, f0 + ff) of the role's whole tensor.
+struct TpSliceRange {
+    uint64_t src_off;   // bytes into the role's expert block in the shard
+    size_t len;         // Ly.gu_bytes
+    size_t dst_off;     // bytes into Ly.blob (gate 0, up Ly.gu_bytes)
+};
+/// Fills out[0] (gate) and out[1] (up); 2 on success, 0 when the layer holds no FFN slice. The down projection
+/// has no range: its per-row column cut is seek- and alignment-hostile at the shard, so it keeps the whole read
+/// and tp_down_extract (a measured follow-up if its third of the bytes shows up in the cold-start counters).
+int tp_gate_up_ranges(const Glm5Model::FastState::Layer& Ly, TpSliceRange out[2]);
+/// Row r's columns [f0, f0 + ff) out of n_embd whole source rows: exactly what tp_compact cuts from a staged
+/// expert - the loader and MAYA_GLM_TP_SLICE_READ share it so the two paths cannot drift (glm_tp_slice_test).
+void tp_down_extract(const uint8_t* src, uint8_t* dst, const Glm5Model::FastState::Layer& Ly, int n_embd);
+/// MAYA_GLM_TP_SLICE_READ=1: the warm reads take the ranges above instead of staging whole experts per member.
+bool tp_slice_reads();
 }  // namespace glmfast
 
 // KV streaming (Glm5Model::kv_stream_setup): per DSA layer of this part (the NextN block's too), its latent cache in
