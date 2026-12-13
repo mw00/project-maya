@@ -496,6 +496,107 @@ class Sampler(unittest.TestCase):
         self.assertTrue(pids is None or isinstance(pids.get("pids"), (list, type(None))))
 
 
+class NvmeTemperatures(unittest.TestCase):
+    def test_nvme_temperature_from_sysfs(self):
+        """The drives' temperatures from /class/nvme: each controller's hottest hwmon sensor (a drive's side
+        sensors run hotter than its composite one), its model file's name, and the hottest drive first."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            for ctrl, model, t1, t2 in (("nvme0", "ADATA LEGEND 800", "36850", "57850"),
+                                        ("nvme1", "Samsung SSD 990 PRO", "41250", None)):
+                h = root / "class" / "nvme" / ctrl / "hwmon0"
+                h.mkdir(parents=True)
+                (h / "temp1_input").write_text(t1 + "\n", encoding="utf-8")
+                if t2:
+                    (h / "temp2_input").write_text(t2 + "\n", encoding="utf-8")
+                (root / "class" / "nvme" / ctrl / "model").write_text(model + "\n", encoding="utf-8")
+            with mock.patch.object(T, "WINDOWS", False):
+                self.assertEqual(T.nvme_drives([d]), [("ADATA LEGEND 800", 57.85), ("Samsung SSD 990 PRO", 41.25)])
+
+    def test_nvme_temperature_falls_back_to_the_hwmon_chips(self):
+        """A root whose /class/nvme has none (or no such folder): the hwmon chips named nvme, and only those - a
+        k10temp reading is not a drive's."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            for hwmon, chip, value in (("hwmon0", "nvme", "37850"), ("hwmon1", "k10temp", "54500")):
+                (root / "class" / "hwmon" / hwmon).mkdir(parents=True)
+                (root / "class" / "hwmon" / hwmon / "name").write_text(chip + "\n", encoding="utf-8")
+                (root / "class" / "hwmon" / hwmon / "temp1_input").write_text(value + "\n", encoding="utf-8")
+            with mock.patch.object(T, "WINDOWS", False):
+                self.assertEqual(T.nvme_drives([d]), [(None, 37.85)])
+
+    def test_nvme_without_drives_is_empty_and_broken_files_are_quiet(self):
+        """No NVMe anywhere: [].  A hwmon file that does not parse: the drive is still listed, without a temperature
+        (a reading that fails is never worth taking the server down)."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / "class" / "hwmon").mkdir(parents=True)
+            with mock.patch.object(T, "WINDOWS", False):
+                self.assertEqual(T.nvme_drives([d]), [])
+            h = root / "class" / "nvme" / "nvme0" / "hwmon0"
+            h.mkdir(parents=True)
+            (h / "temp1_input").write_text("not a number\n", encoding="utf-8")
+            with mock.patch.object(T, "WINDOWS", False):
+                self.assertEqual(T.nvme_drives([d]), [("nvme0", None)])
+
+    def test_nvme_windows_is_asked_only_on_windows(self):
+        """Windows: the WMI query (mocked here - these tests run everywhere); Linux: never the query."""
+        with mock.patch.object(T, "WINDOWS", True), \
+                mock.patch.object(T, "_nvme_windows", lambda: [("Samsung SSD 990 PRO", 41.25), ("ADATA", 36.85)]):
+            self.assertEqual(T.nvme_drives(), [("Samsung SSD 990 PRO", 41.25), ("ADATA", 36.85)])
+
+    def test_nvme_windows_merges_the_wmi_names_with_the_ioctl_temps(self):
+        """Windows: WMI says which disks are NVMe and what they are called; the IOCTL has the temperatures (a drive
+        that does not answer - a plain user's process is refused them - has none)."""
+        with mock.patch.object(T, "_nvme_wmi_disks", lambda: [(3, "Samsung SSD 990 EVO 2TB"), (5, None)]), \
+                mock.patch.object(T, "_nvme_ioctl_temp", lambda n: {3: 38.0, 5: None}[n]):
+            self.assertEqual(T._nvme_windows(), [("Samsung SSD 990 EVO 2TB", 38.0), (None, None)])
+
+    def test_nvme_wmi_disks_parses_the_query(self):
+        """The WMI query's rows: "DeviceId;FriendlyName", the NVMe disks only (the query filters them), a bad row
+        skipped, a nameless disk kept."""
+        class P:
+            stdout = "3;Samsung SSD 990 EVO 2TB\n5;\nnonsense\n7;Samsung SSD 960 EVO 250GB\n"
+
+        with mock.patch.object(T.shutil, "which", lambda name: "powershell"), \
+                mock.patch.object(T.subprocess, "run", lambda cmd, **kw: P()):
+            self.assertEqual(T._nvme_wmi_disks(),
+                             [(3, "Samsung SSD 990 EVO 2TB"), (5, None), (7, "Samsung SSD 960 EVO 250GB")])
+
+    def test_parse_temp_descriptor(self):
+        """The STORAGE_TEMPERATURE_DATA_DESCRIPTOR's bytes: the sensors in order (index 0 the composite), the
+        driver's "none" sentinels as None, a short buffer as nothing."""
+        import struct
+        raw = (struct.pack("<IIhhH", 40, 56, 85, 77, 2) + b"\0" * 10
+               + struct.pack("<Hhhh", 0, 39, 77, -32768) + b"\0" * 8
+               + struct.pack("<Hhhh", 1, 47, -274, -32768) + b"\0" * 8)
+        crit, warn, infos = T._parse_temp_descriptor(raw)
+        self.assertEqual((crit, warn), (85, 77))
+        self.assertEqual(infos, [(0, 39), (1, 47)])
+        self.assertEqual(T._parse_temp_descriptor(b"\0" * 10), (None, None, []))
+
+    def test_the_nvme_readings_are_throttled(self):
+        """A drive's temperature is a command to the drive: the sampler reads it at most every NVME_EVERY_S seconds,
+        not with the once-a-second readings (v1.1.82: reads queued up in the kernel ended a server minutes after
+        SIGTERM).  Until the first read the card has nothing to show."""
+        r = reader(absent=True)
+        calls = []
+        with mock.patch.object(T, "SYSFS", str(ROOT / "no-such-sysfs")), mock.patch.object(T, "WINDOWS", False), \
+                mock.patch.object(T, "nvme_drives",
+                                  lambda roots=None: (calls.append(roots), [("D", 40.0), ("E", 30.0)])[1]):
+            t = T.Telemetry(gpu_index=0, reader=r, start=False)
+            s = t.sample()
+            self.assertEqual((len(calls), s["nvme_temp"], s["nvme_name"], s["nvme_count"]), (0, None, None, None))
+            t._nvme_at -= T.NVME_EVERY_S + 1
+            s = t.sample()
+            self.assertEqual((len(calls), s["nvme_temp"], s["nvme_name"], s["nvme_count"]), (1, 40.0, "D", 2))
+            s = t.sample()
+            self.assertEqual((len(calls), s["nvme_temp"]), (1, 40.0))   # (throttled: the last reading stands)
+
+
 class AmdSysfs(unittest.TestCase):
     """#269: an AMD card on the HIP backend is read from the amdgpu sysfs files, in the server's own process (plain
     file reads); the NVML reader is not started for it.  A fake /sys: the KFD topology (a CPU node, then the GPU node
