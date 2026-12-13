@@ -2816,10 +2816,11 @@ static inline int pf1_low_lim(const Layer& Ly, int T, bool ry16) {
 bool g_pfx_pass = false;            // forward_prefill_sup's layers
 std::vector<int8_t> g_pfx_own;      // [E] the layer's experts: 0 GPU 0, p + 1 the split's GPU p
 bool pfx_plan(const Model& M, int l, int T, const std::vector<int>& cnt, const ExpertCache& EC, const Work& W);
-void pfx_begin(const Model& M, int l, int T, const uint16_t* xq16, const int* gidx, const float* sg, const float* su);
+void pfx_begin(const Model& M, int l, int T, const uint16_t* xq16, const int* gidx, const float* sg, const float* su,
+               const float* wtr, const std::vector<int>& cnt);
 void pfx_exp(const Model& M, const Layer& Ly, int l, int e, int cnt_e, int st_e);
 void pfx_take(Work& X, int e, int cnt_e, int st_e, int C);
-void pfx_end();
+void pfx_end(float* out, int T, int C);
 
 #ifdef MAYA_USE_HIP
 static const uint8_t* hip_lent_ptr(size_t key);
@@ -2891,7 +2892,7 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
 #endif
     if (p1) pf1_run(M, l, T, xq16, W, p1skip, gidx, sg, su, wtr);
     const bool px = !p1 && g_off && !g_ep && !g_tp && pfx_plan(M, l, T, W.cnt, EC, W);
-    if (px) pfx_begin(M, l, T, xq16, gidx, sg, su);
+    if (px) pfx_begin(M, l, T, xq16, gidx, sg, su, wtr, W.cnt);
 #ifdef MAYA_USE_HIP
     if (p1) {
         for (int i = 0; i < S; ++i)
@@ -3577,7 +3578,7 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                              cudaMemcpyDefault, g_s));
     } else {
         exec(-1, W, EC, xq16);
-        if (px) pfx_end();
+        if (px) pfx_end(tmp_ovr ? tmp_ovr : W.tmp, T, C);
         if (p1) {
             if (defer_add) {
                 if (did_defer) *did_defer = true;
@@ -5536,6 +5537,7 @@ struct PfxPeer {
     cublasHandle_t blas = nullptr;
     uint16_t *x16 = nullptr, *ex16 = nullptr, *w16 = nullptr, *h16 = nullptr;
     float *gu32 = nullptr, *sg = nullptr, *su = nullptr;
+    float *sum = nullptr, *wtr = nullptr;                    // optional peer subtotals and routing weights
     int* gidx = nullptr;
     uint8_t* stage = nullptr;   // n_stage slots of sb: the experts it fetches from host memory
     int n_stage = 0, hand = 0, fq_next = 0;
@@ -5555,6 +5557,7 @@ struct Pfx {
     int cap = 0;                       // tokens a pass at most (the scratch's)
     PfxPeer dq[kMaxPeers + 1];         // by device
     PfxPeer* by[kMaxPeers] = {};       // by g_peer index: null - its share stays with GPU 0
+    PfxPeer* sum_peer = nullptr;       // when a two-GPU layer uses the peer subtotal
     ExpertCache* ec = nullptr;         // (GPU 0's: copy_in from host memory)
     cudaStream_t rx = nullptr;         // GPU 0: x out, the others' rows in
     cudaEvent_t ev_s = nullptr, ev_x = nullptr;
@@ -5588,8 +5591,26 @@ void pfx_times() {
     }
 }
 // (after GPU 0's experts of a layer were queued)
-void pfx_end() {
+void pfx_end(float* out, int T, int C) {
     Pfx& X = g_pfx;
+    if (PfxPeer* Q = X.sum_peer) {
+        const size_t n = (size_t) T * C, bytes = n * sizeof(float);
+        {
+            DevScope on(Q->dev);
+            CU(cudaEventRecord(Q->ev_c[0], Q->s));
+            CU(cudaStreamWaitEvent(Q->ds, Q->ev_c[0], 0));
+            CU(cudaMemcpyAsync(X.hy, Q->sum, bytes, cudaMemcpyDeviceToHost, Q->ds));
+            CU(cudaEventRecord(Q->ev_rows[0], Q->ds));
+        }
+        float* dst = (float*) X.rr.take(bytes, X.rx);
+        CU(cudaStreamWaitEvent(X.rx, Q->ev_rows[0], 0));
+        CU(cudaMemcpyAsync(dst, X.hy, bytes, cudaMemcpyHostToDevice, X.rx));
+        CU(cudaEventRecord(X.ev_r[0], X.rx));
+        CU(cudaStreamWaitEvent(g_s, X.ev_r[0], 0));
+        k::add(out, dst, n, out, g_s);
+        X.rr.done(g_s);
+        X.rx_bytes += bytes;
+    }
     if (!X.log) return;
     CU(cudaEventRecord(X.tb, g_s));
     X.timed = true;
@@ -5617,6 +5638,8 @@ void pfx_reserve(const Model& M, int cap) {
     if (getenv("IK2_PF_GPU1") && std::atoi(getenv("IK2_PF_GPU1"))) return;   // (that way instead)
     const Config& c = M.c;
     const size_t C = c.C, F = c.F, T = (size_t) cap, S = T * c.K;
+    const char* sum_env = getenv("IK2_PFX_PEER_SUM");
+    const bool want_sum = g_peer_want == 1 && sum_env && std::atoi(sum_env);
     size_t sb = 0;
     for (const Layer& Ly : M.L) sb = std::max(sb, (size_t) Ly.slot_bytes);
     const int n_stage = getenv("IK2_PFX_STAGE") ? std::max(2, std::atoi(getenv("IK2_PFX_STAGE"))) : 4;
@@ -5629,6 +5652,9 @@ void pfx_reserve(const Model& M, int cap) {
     const size_t o_x = take(T * C * 2), o_ex = take(T * C * 2), o_w = take(2 * F * C * 2),
                  o_h = take(std::max<size_t>(64, T) * F * 2), o_gu = take(T * 2 * F * 4), o_gi = take(S * 4),
                  o_sg = take(S * 4), o_su = take(S * 4), o_st = take((size_t) n_stage * sb), o_y = take(T * C * 4);
+    const size_t ordinary_bytes = off;
+    const size_t o_sum = want_sum ? take(T * C * sizeof(float)) : 0;
+    const size_t o_wtr = want_sum ? take(S * sizeof(float)) : 0;
     cudaDeviceProp p0{};
     CU(cudaGetDeviceProperties(&p0, 0));
     for (int d = 1; d <= g_peer_want && d <= kMaxPeers; ++d) {
@@ -5642,17 +5668,27 @@ void pfx_reserve(const Model& M, int cap) {
         }
         DevScope on(d);
         PfxPeer& Q = g_pfx.dq[d];
-        if (cudaMalloc(&Q.mem, off) != cudaSuccess) {
+        bool with_sum = want_sum;
+        cudaError_t err = cudaMalloc(&Q.mem, off);
+        if (err != cudaSuccess && with_sum) {
+            (void) cudaGetLastError();
+            with_sum = false;
+            err = cudaMalloc(&Q.mem, ordinary_bytes);
+            std::printf("prompts: GPU %d could not reserve FP32 subtotal scratch; returning individual expert rows\n", d);
+        }
+        if (err != cudaSuccess) {
             (void) cudaGetLastError();
             Q.mem = nullptr;
             std::printf("prompts: GPU %d has no room for a prompt pass's scratch (%.2f GiB) - its share stays with GPU 0\n",
-                        d, off / 1073741824.0);
+                        d, ordinary_bytes / 1073741824.0);
             continue;
         }
         Q.dev = d;
         Q.x16 = (uint16_t*) (Q.mem + o_x), Q.ex16 = (uint16_t*) (Q.mem + o_ex), Q.w16 = (uint16_t*) (Q.mem + o_w);
         Q.h16 = (uint16_t*) (Q.mem + o_h), Q.gu32 = (float*) (Q.mem + o_gu), Q.gidx = (int*) (Q.mem + o_gi);
         Q.sg = (float*) (Q.mem + o_sg), Q.su = (float*) (Q.mem + o_su), Q.stage = Q.mem + o_st;
+        Q.sum = with_sum ? (float*) (Q.mem + o_sum) : nullptr;
+        Q.wtr = with_sum ? (float*) (Q.mem + o_wtr) : nullptr;
         Q.n_stage = n_stage, Q.sb = sb;
         Q.yr.base = Q.mem + o_y, Q.yr.cap = T * C * 4;
         for (cudaStream_t* st : {&Q.s, &Q.cs, &Q.ds}) CU(cudaStreamCreateWithFlags(st, cudaStreamNonBlocking));
@@ -5804,9 +5840,12 @@ void pfx_init(Model& M, ExpertCache& EC) {
     std::string links = buf;
     for (int p = 0; p < g_n_peer; ++p)
         if (X.by[p]) std::snprintf(buf, sizeof buf, ", GPU %d %.1f", X.by[p]->dev, X.by[p]->bw / 1e9), links += buf;
+    const char* order = n == 1 && X.by[0] && X.by[0]->sum
+                            ? "FP32 peer subtotals on layers with enough peer picks"
+                            : "expert rows summed on GPU 0 in index order";
     std::printf("prompts: every GPU of the split runs its share of a pass's experts (%d beside GPU 0; host memory to "
-                "each, all at once: %s GB/s; an expert %.2f ms + %.1f us a row); the rows summed on GPU 0 as one GPU "
-                "sums them (IK2_PFX=0: GPU 0 alone)\n", n, links.c_str(), X.ca * 1e3, X.cb * 1e6);
+                "each, all at once: %s GB/s; an expert %.2f ms + %.1f us a row); %s (IK2_PFX=0: GPU 0 alone)\n",
+                n, links.c_str(), X.ca * 1e3, X.cb * 1e6, order);
     std::fflush(stdout);
 }
 
@@ -5880,7 +5919,8 @@ void pfx_fetch(const Layer& Ly, PfxPeer& Q) {
 }
 
 // the layer's x to host memory and on to each GPU with a share, with the picks' arrays; their first fetches
-void pfx_begin(const Model& M, int l, int T, const uint16_t* xq16, const int* gidx, const float* sg, const float* su) {
+void pfx_begin(const Model& M, int l, int T, const uint16_t* xq16, const int* gidx, const float* sg, const float* su,
+               const float* wtr, const std::vector<int>& cnt) {
     Pfx& X = g_pfx;
     const Config& c = M.c;
     const int C = c.C, E = c.E, S = T * c.K;
@@ -5888,6 +5928,7 @@ void pfx_begin(const Model& M, int l, int T, const uint16_t* xq16, const int* gi
     const Work& W0 = g_dev[0].W;
     X.rr.reset();
     X.rr.base = (uint8_t*) W0.lg, X.rr.cap = W0.lg_cap * 4;
+    X.sum_peer = nullptr;
     if (X.log) {
         pfx_times();
         CU(cudaEventRecord(X.ta, g_s));
@@ -5902,13 +5943,13 @@ void pfx_begin(const Model& M, int l, int T, const uint16_t* xq16, const int* gi
         if (!Q) continue;
         Q->fq.clear();
         Q->fq_next = 0;
-        bool has = false;
+        int peer_rows = 0;
         for (int e = 0; e < E; ++e)
             if (g_pfx_own[e] == p + 1) {
-                has = true;
+                peer_rows += cnt[e];
                 if (g_held[(size_t) l * E + e] != p + 1) Q->fq.push_back(e);
             }
-        if (!has) continue;
+        if (!peer_rows) continue;
         DevScope on(Q->dev);
         Q->yr.reset();
         CU(cudaStreamWaitEvent(Q->s, X.ev_x, 0));
@@ -5920,6 +5961,13 @@ void pfx_begin(const Model& M, int l, int T, const uint16_t* xq16, const int* gi
         CU(cudaMemcpyAsync(Q->gidx, gidx, (size_t) S * 4, cudaMemcpyHostToDevice, Q->s));
         CU(cudaMemcpyAsync(Q->sg, sg, (size_t) S * 4, cudaMemcpyHostToDevice, Q->s));
         CU(cudaMemcpyAsync(Q->su, su, (size_t) S * 4, cudaMemcpyHostToDevice, Q->s));
+        const size_t sum_bytes = (size_t) T * C * sizeof(float);
+        // Require at least a halving of the outbound traffic to offset the extra reduction and bulk-copy tail.
+        if (Q->sum && g_n_peer == 1 && peer_rows >= 2 * T && sum_bytes <= X.rr.cap) {
+            X.sum_peer = Q;
+            CU(cudaMemsetAsync(Q->sum, 0, sum_bytes, Q->s));
+            CU(cudaMemcpyAsync(Q->wtr, wtr, (size_t) S * sizeof(float), cudaMemcpyHostToDevice, Q->s));
+        }
         while (Q->fq_next < (int) Q->fq.size() && Q->fq_next < Q->n_stage) pfx_fetch(Ly, *Q);
     }
 }
@@ -5949,20 +5997,26 @@ void pfx_exp(const Model& M, const Layer& Ly, int l, int e, int cnt_e, int st_e)
         CU(cudaEventRecord(Q.st_free[r], Q.s));
         if (Q.fq_next < (int) Q.fq.size()) pfx_fetch(Ly, Q);
     }
-    float* y = (float*) Q.yr.take((size_t) cnt_e * C * 4, Q.s);
+    const bool sum = X.sum_peer == &Q;
+    float* y = (float*) (sum ? Q.yr.base : Q.yr.take((size_t) cnt_e * C * 4, Q.s));
     pfx_gemm(Q, Q.w16, C, F, Q.h16, cnt_e, y, C);
+    ++Q.n_exp;
+    if (sum) {
+        MAYA_LAUNCH(cnt_e, 256, Q.s, scatter_add_rows_kernel)(y, Q.gidx + st_e, Q.wtr + st_e, C, Q.sum, C);
+        return;
+    }
     CU(cudaEventRecord(Q.ev_c[e], Q.s));
     CU(cudaStreamWaitEvent(Q.ds, Q.ev_c[e], 0));
     CU(cudaMemcpyAsync(X.hy + (size_t) st_e * C, y, (size_t) cnt_e * C * 4, cudaMemcpyDeviceToHost, Q.ds));
     Q.yr.done(Q.ds);
     CU(cudaEventRecord(Q.ev_rows[e], Q.ds));
-    ++Q.n_exp;
 }
 
 // (GPU 0, in index order) expert e's rows in from host memory and added with their weights - run_exp's last step
 void pfx_take(Work& X, int e, int cnt_e, int st_e, int C) {
     Pfx& P = g_pfx;
     const PfxPeer& Q = *P.by[g_pfx_own[e] - 1];
+    if (P.sum_peer == &Q) return;
     const size_t nb = (size_t) cnt_e * C * 4;
     float* dst = (float*) P.rr.take(nb, P.rx);
     CU(cudaStreamWaitEvent(P.rx, Q.ev_rows[e], 0));
