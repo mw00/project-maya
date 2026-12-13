@@ -1114,7 +1114,14 @@ __global__ void Q4_LAUNCH_BOUNDS(q4k_fitq_imma_mv_nt) q4g_fitq_imma_mv_entry(con
 
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
 template <int CODE, bool KS1, int NW = 4>
+#if defined(__CUDACC_VER_MAJOR__) && __CUDACC_VER_MAJOR__ == 12
+// CUDA 12.9 ptxas crashes (0xC0000005) on sm_120 for the two cold split-K multi-code fallback arms
+// (CODE in {-2, -3}, KS1 == false, NW == 4); minBlocks=2 on 128 threads still allows 255 regs/thread.
+__global__ void __launch_bounds__(NW * 32, (!KS1 && NW == 4 && (CODE == -2 || CODE == -3)) ? 2 : 1)
+    q4g_fitq_imma_rmv_entry(const q4a_fitq_imma_mv a) {
+#else
 __global__ void Q4_LAUNCH_BOUNDS(NW * 32) q4g_fitq_imma_rmv_entry(const q4a_fitq_imma_mv a) {
+#endif
     Q4_DYNAMIC_SMEM(unsigned char, lds);
     q4k_fitq_imma_rmv<CODE, KS1, NW>(q4_item(), lds, a);
 }
@@ -1142,8 +1149,8 @@ void q4g_fitq_launch_imma_rmv(q4g_stream_t s, const q4a_fitq_imma_mv & arg, unsi
     const uint8_t    mask    = w.fitq_code_mask;
     const int8_t     dom     = w.fitq_dom_code;
     const bool       uniform = (mask != 0u && (mask & (uint8_t) (mask - 1u)) == 0u);
-    const bool       moe_c34 = (mask != 0u && (mask & (uint8_t) ~0x30u) == 0u);  // only codes {3, 4} (bits 4, 5)
-    const bool       moe_c45 = (mask != 0u && (mask & (uint8_t) ~0x60u) == 0u);  // only codes {4, 5} (bits 5, 6)
+    const bool       moe_c34 = (mask != 0u && (mask & 0xCFu) == 0u);  // only codes {3, 4} (bits 4, 5)
+    const bool       moe_c45 = (mask != 0u && (mask & 0x9Fu) == 0u);  // only codes {4, 5} (bits 5, 6)
     const bool       moe_c26 = (mask != 0u && (mask & 0x07u) == 0u);             // only codes 2..6 (bits 3..7)
     void (*k)(const q4a_fitq_imma_mv) = nullptr;
     if (nw == 8) {
@@ -1524,8 +1531,8 @@ void q4g_fitq_launch_imma_gemm(q4g_stream_t s, const q4a_fitq_imma_gemm & arg, i
         const uint8_t mask    = arg.mm.w.fitq_code_mask;
         const int8_t  dom     = arg.mm.w.fitq_dom_code;
         const bool    uniform = (mask != 0u && (mask & (uint8_t) (mask - 1u)) == 0u);
-        const bool    moe_c34 = (mask != 0u && (mask & (uint8_t) ~0x30u) == 0u);
-        const bool    moe_c45 = (mask != 0u && (mask & (uint8_t) ~0x60u) == 0u);
+        const bool    moe_c34 = (mask != 0u && (mask & 0xCFu) == 0u);
+        const bool    moe_c45 = (mask != 0u && (mask & 0x9Fu) == 0u);
         const bool    moe_c26 = (mask != 0u && (mask & 0x07u) == 0u);
         const bool    moe_p26 = (mask != 0u && (mask & 0x06u) == 0u);  // plain8 (-1) + codes 2..6 (no 0/1)
         void (*k)(const q4a_fitq_imma_gemm) = nullptr;
@@ -4310,7 +4317,7 @@ bool q4g_fitq_cu_mm_pair_bf16_fast(q4g_stream_t s, const q4a_mm & a0, const q4a_
     const size_t  lds    = q4k_fitq_imma_rmv_lds(max_tn, nw);
     const uint8_t cmask  = a0.w.fitq_code_mask | a1.w.fitq_code_mask;
     const bool    unif   = (cmask != 0u && (cmask & (uint8_t) (cmask - 1u)) == 0u);
-    const bool    c456   = (cmask != 0u && (cmask & (uint8_t) ~0xE0u) == 0u);
+    const bool    c456   = (cmask != 0u && (cmask & 0x1Fu) == 0u);
     const int8_t  dom    = a0.w.fitq_dom_code;
     void (*k)(const q4a_fitq_imma_mv, const q4a_fitq_imma_mv, int32_t) = nullptr;
     if (nw == 8) {
@@ -4456,7 +4463,7 @@ bool q4g_fitq_cu_mm_pair_fast(q4g_stream_t s, const q4a_mm & a0, const q4a_mm & 
     const size_t  lds    = q4k_fitq_imma_rmv_lds(max_tn, nw);
     const uint8_t cmask  = a0.w.fitq_code_mask | a1.w.fitq_code_mask;
     const bool    unif   = (cmask != 0u && (cmask & (uint8_t) (cmask - 1u)) == 0u);
-    const bool    c456   = (cmask != 0u && (cmask & (uint8_t) ~0xE0u) == 0u);  // only codes {4, 5, 6} (bits 5, 6, 7)
+    const bool    c456   = (cmask != 0u && (cmask & 0x1Fu) == 0u);  // only codes {4, 5, 6} (bits 5, 6, 7)
     const int8_t  dom    = a0.w.fitq_dom_code;
     void (*k)(const q4a_fitq_imma_mv, const q4a_fitq_imma_mv, int32_t) = nullptr;
     if (nw == 8) {
