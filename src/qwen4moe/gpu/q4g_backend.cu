@@ -1141,6 +1141,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 return;
             }
         }
+        bool gdn_wide_q8_fast = false;
 #if defined(Q4_GPU_HIP)
         if (!canonical && decmm_ && (tls().fast || (a.T > 8 && tls().prompt_fast)) && a.w.type != q4::T_Q4_0 &&
             (tls().fast_cls != q4fast_head || (a.w.type == q4::T_Q4_K && a.T > 1))) {
@@ -1183,11 +1184,18 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             return;
         }
 #endif
-        const bool gdn_wide_q8 = !tls().fast && tls().fast_cls == q4fast_gdn &&
+        // Route wide GDN Q8_0 projections (qkv_gate 10240x2048, ssm_out 2048x4096) at T <= 4 through
+        // P=1 zero-LDS dp4a q4k_gemvf_direct — ~2.3x faster than FP32-FMA dec_q8_0 while keeping
+        // decode-path KLD ~0.0011 (100% top-1) and PPL delta <= 0.06%.
+        gdn_wide_q8_fast = !canonical && !tls().fast && tls().fast_cls == q4fast_gdn &&
+                           any_fast_.load(std::memory_order_relaxed) && a.w.type == q4::T_Q8_0 && a.T >= 1 &&
+                           a.T <= 4 && a.cols == nullptr && a.tiles == nullptr && a.w.n_out >= 2048 &&
+                           (a.w.n_in % 256) == 0 && a.x != nullptr && a.y != nullptr;
+        const bool gdn_wide_q8 = !canonical && !gdn_wide_q8_fast && !tls().fast && tls().fast_cls == q4fast_gdn &&
                                  any_fast_.load(std::memory_order_relaxed) && a.w.type == q4::T_Q8_0 && a.T >= 1 &&
                                  a.T <= 8 && a.cols == nullptr && a.tiles == nullptr && a.w.n_out > 0 && a.w.n_in > 0 &&
                                  (a.w.n_in % 32) == 0 && (a.w.n_in / 32) >= 32 && a.x != nullptr && a.y != nullptr;
-        if (!canonical && decmm_ &&
+        if (!canonical && decmm_ && !gdn_wide_q8_fast &&
             ((tls().fast && (tls().fast_cls != q4fast_head || (a.w.type == q4::T_Q4_K && a.T > 1)) &&
               q4g_dec_mm_supported(a)) ||
              gdn_wide_q8)) {
@@ -1195,7 +1203,8 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
             return;
         }
 #endif
-        const bool gfast = !canonical && tls().fast && a.cols == nullptr && a.w.n_in % 32 == 0 &&
+        const int  P_eff = gdn_wide_q8_fast ? 1 : P;
+        const bool gfast = !canonical && (tls().fast || gdn_wide_q8_fast) && a.cols == nullptr && a.w.n_in % 32 == 0 &&
                            q4g_gemv_fast_supported(a.w.type);
         const bool fast = !canonical && !gfast && tls().fast && a.cols == nullptr && a.w.n_in % 32 == 0 &&
                           q4g_gemv_q8_supported(a.w.type);
@@ -1204,12 +1213,12 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
         pf_span    pf(*this, l, PF_GEMV, a.T > 8);
         q4a_mm     c     = a;
         if (gfast && q4f_quantised(a.w.type)) {  // the activation codes once for every column (q4k_quantf)
-            const int64_t ldq = q4_xq_row_floats(a.w.n_in, P);
+            const int64_t ldq = q4_xq_row_floats(a.w.n_in, P_eff);
             float *       qx  = q8_buf(l.dev, (uint64_t) ldq * (uint64_t) a.T);
             q4a_mm        q   = a;
             q.y               = qx;
             q.ldy             = (int32_t) ldq;
-            q4g_quant_fast(s, q, P);
+            q4g_quant_fast(s, q, P_eff);
             c.x   = qx;
             c.ldx = (int32_t) ldq;
         } else if (fast) {
@@ -1238,7 +1247,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 }
             }
             if (gfast) {
-                q4g_gemv_fast(s, k, P, 0, 0, gpu_caps(l.dev).scale_n_cu());
+                q4g_gemv_fast(s, k, P_eff, 0, 0, gpu_caps(l.dev).scale_n_cu());
             } else if (xfast) {
                 q4g_gemv_exact(s, k, 0, 0, a.T <= 8 && smem_tiled_decode(l.dev), gpu_caps(l.dev).scale_n_cu());
             } else if (fast) {
@@ -2788,9 +2797,18 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
     // the classes whose fast GEMV runs at prec 2: the default set of q4_dev_forward.h, MAYA_Q4_GPU_FASTP2=<mask>
     // overrides it (the per-class A/B)
     static uint32_t fast_prec2_env() {
-        static const uint32_t m = [] {
+        static const uint32_t m = []() -> uint32_t {
             const char * e = std::getenv("MAYA_Q4_GPU_FASTP2");
-            return e != nullptr ? (uint32_t) std::strtoul(e, nullptr, 0) : q4_fast_prec2_default;
+            if (e != nullptr) {
+                return (uint32_t) std::strtoul(e, nullptr, 0);
+            }
+#if defined(Q4_GPU_CUDA)
+            // On CUDA, routed experts and the output head use 8-bit Q8_1 activations (P=1) for ~2x lower dp4a/LDS
+            // pressure while keeping decode-path PPL delta <= +0.04% and KLD < 0.001; all other classes stay P=2.
+            return q4_fast_prec2_default & ~(uint32_t) (q4fast_experts | q4fast_head);
+#else
+            return q4_fast_prec2_default;
+#endif
         }();
         return m;
     }

@@ -226,6 +226,15 @@ template <int G32, int TC> __global__ void Q4_LAUNCH_BOUNDS(q4k_dec_nt) q4k_dec_
     q4k_dec_q8_0<G32, TC>(q4_item(), lds, a, 0);
 }
 
+#if defined(Q4_GPU_CUDA)
+template <int TC>
+__global__ void Q4_LAUNCH_BOUNDS(q4k_dec_nt)
+    q4k_shexp_gu_swiglu_q8_0_cu_entry(const q4a_mm gate, const q4a_mm up, float * y) {
+    Q4_DYNAMIC_SMEM(unsigned char, lds);
+    q4k_shexp_gu_swiglu_q8_0_cu<TC>(q4_item(), lds, gate, up, y);
+}
+#endif
+
 template <int G32, int TC>
 __global__ void Q4_LAUNCH_BOUNDS(q4k_dec_nt)
     q4k_dec_q8_0_multi_entry(const q4a_mm a, const q4a_mm b, const q4a_mm c, int s0, int s1) {
@@ -1488,7 +1497,22 @@ void q4g_dec_mm_multi(q4g_stream_t s, const q4a_mm * a, int n, int scale_cu) {
 void q4g_shexp_gu_swiglu(q4g_stream_t s, const q4a_mm & gate, const q4a_mm & up, float * y, int scale_cu) {
     q4a_check_mm(gate, "gemv");
     q4a_check_mm(up, "gemv");
-    const int tc  = q4_gemv_tc(gate.T);
+    const int tc = q4_gemv_tc(gate.T);
+#if defined(Q4_GPU_CUDA)
+    if (gate.w.type == q4::T_Q8_0) {
+        void (*kq)(const q4a_mm, const q4a_mm, float *) = nullptr;
+        switch (tc) {
+            case 1: kq = &q4k_shexp_gu_swiglu_q8_0_cu_entry<1>; break;
+            case 2: kq = &q4k_shexp_gu_swiglu_q8_0_cu_entry<2>; break;
+            case 4: kq = &q4k_shexp_gu_swiglu_q8_0_cu_entry<4>; break;
+            default: kq = &q4k_shexp_gu_swiglu_q8_0_cu_entry<8>; break;
+        }
+        const size_t red_lds = (size_t) (32 * tc) * sizeof(float);
+        Q4_LAUNCH(kq, dim3((unsigned) gate.w.n_out), dim3((unsigned) q4k_dec_nt), red_lds, s, gate, up, y);
+        Q4G_CHECK(Q4G(GetLastError)());
+        return;
+    }
+#endif
     const int g32 = q4g_shexp_g32(gate.w.n_out, scale_cu);
     const int    rpb  = 8 / g32;
     const int    grid = (gate.w.n_out + rpb - 1) / rpb;
@@ -1960,6 +1984,12 @@ void q4g_dec_mm_check() {
     Q4_DEC_CHK_TC(q4k_dec_q8_0_multi_entry, 8, "q4k_dec_q8_0_multi")
     Q4_DEC_CHK_TC(q4k_shexp_gu_swiglu_q5k_entry, 2, "q4k_shexp_gu_swiglu_q5k")
     Q4_DEC_CHK_TC(q4k_shexp_gu_swiglu_q5k_entry, 4, "q4k_shexp_gu_swiglu_q5k")
+#if defined(Q4_GPU_CUDA)
+    q4g_check_kernel(&q4k_shexp_gu_swiglu_q8_0_cu_entry<1>, q4k_dec_nt, "q4k_shexp_gu_swiglu_q8_0_cu<1>");
+    q4g_check_kernel(&q4k_shexp_gu_swiglu_q8_0_cu_entry<2>, q4k_dec_nt, "q4k_shexp_gu_swiglu_q8_0_cu<2>");
+    q4g_check_kernel(&q4k_shexp_gu_swiglu_q8_0_cu_entry<4>, q4k_dec_nt, "q4k_shexp_gu_swiglu_q8_0_cu<4>");
+    q4g_check_kernel(&q4k_shexp_gu_swiglu_q8_0_cu_entry<8>, q4k_dec_nt, "q4k_shexp_gu_swiglu_q8_0_cu<8>");
+#endif
 #undef Q4_DEC_CHK_TC
 #define Q4_DEC_CHK_V2(FN, NT, G, NAME)                                                              \
     q4g_check_kernel(&FN<NT, G, 1>, NT, NAME "<" #NT ", " #G ", 1>");                               \
