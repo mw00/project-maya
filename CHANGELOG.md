@@ -31,6 +31,9 @@ Major speed-ups and automatic multi-GPU support for **Qwen4-35B-A3B** on NVIDIA 
 ### Dashboard
 - **Clearer Monitor expert-tier labels:** labels experts kept in RAM and computed on the GPU as **"Stored in RAM · run on the GPU"** and experts computed by the CPU as **"Run on the CPU"** across the Monitor panel so GPU-executed RAM experts are no longer confused with CPU-computed experts.
 
+### Setup
+- **Windows setup fix:** Setup no longer crashes on non-English Windows when it looks for Visual Studio (#1695).
+
 ### Contributors
 Thanks to @jon-nielsen (#1691), @kenking2536 (#1699), @needmorevram (#1693), @oscarlius (#1573), @sbleschke (#1694) and @yeze (#1690).
 
