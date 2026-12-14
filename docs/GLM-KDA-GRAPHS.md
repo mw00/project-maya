@@ -3,7 +3,9 @@
 `MAYA_GLM_KDA_GRAPH` captures the recurrent layers of GLM-5.3-Flash's decode as
 CUDA graphs and replays them token after token. Since v1.1.72 it is on by
 default in NVIDIA builds (`0` turns it off; AMD builds keep direct launches
-unless it is `1`; `MAYA_GLM_DEFER_CPU` keeps direct launches). The DSA layers'
+unless it is `1`, and so does the SYCL port, since 2026-12-01: with the graphs
+on there, the decode after a prompt read in batches stood for a minute a
+token; `MAYA_GLM_DEFER_CPU` keeps direct launches). The DSA layers'
 attention stays direct, and their FFN side is captured too when
 `MAYA_GLM_DSA_FFN_GRAPH` is on (its default). Speculative passes (the spec
 gate), profiling, dumps, prefetch, lookahead, the DFlash2 drafter and a

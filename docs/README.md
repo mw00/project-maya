@@ -30,7 +30,7 @@ Every page in this folder, by what you want to do. Back to the [README](../READM
 - [DGX_SPARK.md](DGX_SPARK.md): Maya on an NVIDIA DGX Spark (GB10) and Grace, where memory is shared with the system.
 - [DGX_SPARK_BUILD.md](DGX_SPARK_BUILD.md): what the aarch64 port for the DGX Spark changed and where each part comes from.
 - [IBM_AC922.md](IBM_AC922.md): Maya on the IBM Power System AC922 (POWER9, ppc64le, six V100s).
-- [INTEL_ARC.md](INTEL_ARC.md): a community report of Maya's DeepSeek GGUFs on llama.cpp's SYCL backend; outside Maya's engine.
+- [INTEL_ARC.md](INTEL_ARC.md): Maya's engine on Intel Arc Pro B60 cards with its SYCL backend (`--backend sycl`): what runs, how it is built and started, its settings, the PC it was measured on and what it measured against the targets, an AMD card as the expert helper, its limits - and the earlier route through llama.cpp's backend.
 
 ## Engineering notes
 

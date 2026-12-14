@@ -1,0 +1,1 @@
+../../../src/kernels/qsa_oracle_vectors.inc

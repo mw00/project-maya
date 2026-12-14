@@ -217,6 +217,7 @@ bool Glm5Model::seq_pipe_ready(std::string& err) {
 }
 
 bool Glm5Model::multi_issue(int s, int32_t token, const maya::kernels::SamplerParams& sp, std::string& err) {
+    if (!split_rows_drain(err)) return false;   // MAYA_GLM_ROWS_ENQUEUE_PAR: no group's handing in flight
     if (s < 0 || s >= seq_count() || seq_.empty()) {
         err = "glm multi: no sequence " + std::to_string(s);
         return false;
@@ -289,6 +290,7 @@ bool Glm5Model::multi_issue(int s, int32_t token, const maya::kernels::SamplerPa
 }
 
 int Glm5Model::multi_take(int s, std::string& err) {
+    if (!split_rows_wait_seq(s, err)) return -1;   // MAYA_GLM_ROWS_ENQUEUE_PAR: its group's handing is over
     Glm5Model* tail = this;
     while (tail->split_next_) tail = tail->split_next_.get();
     SeqCtx& ct = tail->seq_[(size_t) s];
@@ -308,6 +310,7 @@ int Glm5Model::multi_take(int s, std::string& err) {
 }
 
 bool Glm5Model::multi_boundary(std::string& err) {
+    if (!split_rows_drain(err)) return false;   // MAYA_GLM_ROWS_ENQUEUE_PAR: no group's handing in flight
     for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
         cudaSetDevice(m->dev_);
         if (!m->fast_boundary(err)) return false;

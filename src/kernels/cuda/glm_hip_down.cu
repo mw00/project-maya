@@ -1,15 +1,14 @@
-// src/kernels/cuda/glm_hip_down.cu - HIP-only zero-idle-warp RDNA3 MoE decode/verify kernels (zero scratch spills).
-// 1) moe_down (T=1): 8 warps = 8 output rows/block, loops over active experts (0 idle warps, 0-ULP bit-exact).
-// 2) moe_down_dedup (T=2..4): 8 warps = 8 rows/block, deduplicates unique experts across T tokens via compile-time
-//    CNT=1..4 specialization (0 scratch spills), sums in exact plan order (0-ULP exact).
-// 3) moe_gate_up_dedup (T=2..4, IQ2_XXS): 16 warps/block (2.6 KB LDS), skips duplicate blocks and reads/unpacks
-//    each unique expert's gate+up weights ONCE across CNT=1..4 tokens sharing it (0 scratch spills, 0-ULP exact).
+// src/kernels/cuda/glm_hip_down.cu - HIP-only zero-idle-warp MoE decode/verify kernels (zero scratch spills).
+// 1) moe_down (T=1): 8 warps = 8 output rows/block (16 on gfx906 rpw=2), loops over active experts (0-ULP exact).
+// 2) moe_down_dedup (T=2..4, RDNA3): 8 warps = 8 rows/block, deduplicates unique experts across T tokens.
+// 3) moe_gate_up_dedup: IQ2_XXS dedup (T=1..4, RDNA3) and IQ2_S 8-warp LDS (T>=1, gfx906, 0-ULP exact).
 #if defined(MAYA_USE_HIP)
 
 #include "maya/kernels/glm_hip_down.hpp"
 
 #include <cuda_fp16.h>
 #include <cstdlib>
+#include <cstring>
 
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
@@ -120,9 +119,32 @@ __device__ __forceinline__ float dw_down<22>(const uint8_t* row, int kbx, int iq
     return __half2float(bq2->d) * x.d * sumi;
 }
 
+// IQ3_S (type 21)
+template <>
+__device__ __forceinline__ float dw_down<21>(const uint8_t* row, int kbx, int iqs, const XV& x, const uint32_t* tab) {
+    const block_iq3_s* bq3 = (const block_iq3_s*) row + kbx;
+    const int2 qs_packed = make_int2(get_int_b2(bq3->qs, iqs + 0), get_int_b2(bq3->qs, iqs + 1));
+    const uint8_t* qs = (const uint8_t*) &qs_packed;
+    const int qh = bq3->qh[iqs / 2];
+    const int signs_packed_32 = get_int_b2(bq3->signs, iqs / 2);
+    const uint8_t* signs_packed_8 = (const uint8_t*) &signs_packed_32;
+    int sumi = 0;
+#pragma unroll
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+        const int2 gp = make_int2((int) tab[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)],
+                                  (int) tab[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
+        const uint4 sg = direct_signs(signs_packed_8[l0 / 2], false);
+        sumi = __dp4a((int) ((gp.x ^ sg.x) + sg.y), x.u[l0 + 0], sumi);
+        sumi = __dp4a((int) ((gp.y ^ sg.z) + sg.w), x.u[l0 + 1], sumi);
+    }
+    const int ls = (bq3->scales[iqs / 4] >> ((iqs & 2) << 1)) & 0x0F;
+    return __half2float(bq3->d) * x.d * ((1 + 2 * ls) * sumi);
+}
+
 template <int TD>
 __device__ __forceinline__ size_t down_row_bytes(int n_ff) {
     if constexpr (TD == 18) return (size_t) (n_ff / 256) * sizeof(block_iq3_xxs);
+    else if constexpr (TD == 21) return (size_t) (n_ff / 256) * sizeof(block_iq3_s);
     else return (size_t) (n_ff / 256) * sizeof(block_iq2_s);
 }
 
@@ -547,6 +569,153 @@ moe_gate_up_iq2xxs_dedup_kernel(glmf::MoeDev d, int k, int n_embd, int n_ff, flo
         gu_iq2xxs_run<4>(blob, rb, r0, nq, lane, warp, chunk, n_ff, limit, s_tab, xq, d.mt_xq_s, hq, d.mt_hq_s, s_tok, s_ei, sg, su);
 }
 
+// -----------------------------------------------------------------------------
+// 4. gfx906 (Vega 20 wave64) low-VGPR IQ2_S gate/up (8 warps, LDS grid) & 2-row/warp down (IQ3_XXS/IQ3_S)
+// -----------------------------------------------------------------------------
+bool is_gfx906() {
+    static const bool legacy = [] {
+        const char* v = std::getenv("MAYA_HIP_EXPERTS_LEGACY");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (legacy) return false;
+    int device = 0;
+    if (hipGetDevice(&device) != hipSuccess) return false;
+    static thread_local int cached_device = -1;
+    static thread_local bool cached_906 = false;
+    if (cached_device != device) {
+        hipDeviceProp_t prop{};
+        if (hipGetDeviceProperties(&prop, device) != hipSuccess) return false;
+        cached_906 = std::strncmp(prop.gcnArchName, "gfx906", 6) == 0;
+        cached_device = device;
+    }
+    return cached_906;
+}
+
+template <bool MULTI>
+__global__ void __launch_bounds__(256)
+moe_gate_up_iq2s_lds8_kernel(glmf::MoeDev d, int k, int n_embd, int n_ff, float limit,
+                             const block_q8_1* __restrict__ xq, block_q8_1* __restrict__ hq) {
+    if (d.skip != nullptr && *d.skip) return;
+    int ei = (int) blockIdx.y, chunk = (int) blockIdx.x;
+    if constexpr (MULTI) {
+        const int t = (int) blockIdx.x % d.mt_T;
+        ei = (int) blockIdx.x / d.mt_T;
+        chunk = (int) blockIdx.y;
+        d.plan_ptr += 8 * t;
+        xq += (size_t) t * d.mt_xq_s;
+        hq += (size_t) t * d.mt_hq_s;
+    }
+    const uint64_t ptr = d.plan_ptr[ei];
+    if (ptr == 0ull) return;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+
+    __shared__ float sg[32], su[32];
+    __shared__ uint32_t s_tab[2048];
+    const uint4* src4 = (const uint4*) iq2s_grid;
+    uint4* dst4 = (uint4*) s_tab;
+    dst4[tid] = src4[tid];
+    dst4[tid + 256] = src4[tid + 256];
+    __syncthreads();
+
+    const uint8_t* blob = (const uint8_t*) ptr;
+    const size_t rb = (size_t) (n_embd / 256) * sizeof(block_iq2_s);
+    const int nq = n_embd / 32;
+    const int r0 = chunk * 32 + warp * 4;
+    float ag[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float au[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int kb = lane; kb < nq; kb += 32) {
+        const XV xv = load_xv(xq + kb);
+        const int kbx = kb >> 3, iqs = (kb & 7) << 1;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            ag[j] += dw_down<22>(blob + (size_t) (r0 + j) * rb, kbx, iqs, xv, s_tab);
+            au[j] += dw_down<22>(blob + (size_t) (n_ff + r0 + j) * rb, kbx, iqs, xv, s_tab);
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float vg = warp_sum(ag[j]);
+        const float vu = warp_sum(au[j]);
+        if (lane == 0) {
+            sg[warp * 4 + j] = vg;
+            su[warp * 4 + j] = vu;
+        }
+    }
+    __syncthreads();
+    if (warp == 0) {
+        const float g = fminf(sg[lane], limit);
+        const float u = fminf(fmaxf(su[lane], -limit), limit);
+        q8_1_store_warp((g / (1.0f + expf(-g))) * u, hq + (size_t) ei * (size_t) (n_ff / 32) + chunk, lane);
+    }
+}
+
+template <int TD, bool MULTI>
+__global__ void __launch_bounds__(256)
+moe_down_hip_rpw2_kernel(glmf::MoeDev d, int k, int n_embd, int n_ff, size_t down_off,
+                         const block_q8_1* __restrict__ hq, const float* __restrict__ sh_out,
+                         float* __restrict__ out) {
+    if (d.skip != nullptr && *d.skip) return;
+    int rb0 = (int) blockIdx.x;
+    if constexpr (MULTI) {
+        const int t = rb0 % d.mt_T;
+        rb0 = rb0 / d.mt_T;
+        d.plan_ptr += 8 * t;
+        d.plan_w += 8 * t;
+        hq += (size_t) t * d.mt_hq_s;
+        if (sh_out != nullptr) sh_out += (size_t) t * d.mt_out_s;
+        out += (size_t) t * d.mt_out_s;
+        if (d.cpu_flag != nullptr) d.cpu_flag += t;
+        if (d.cpu_part != nullptr) d.cpu_part += (size_t) t * d.mt_cpu_s;
+    }
+
+    __shared__ unsigned long long s_ptr[8];
+    __shared__ float s_w[8];
+    __shared__ uint32_t s_tab[TD == 18 ? 256 : 512];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    if constexpr (TD == 18) {
+        s_tab[tid] = iq3xxs_grid[tid];
+    } else {
+        s_tab[tid] = iq3s_grid[tid];
+        s_tab[tid + 256] = iq3s_grid[tid + 256];
+    }
+    if (tid < 8) {
+        s_ptr[tid] = tid < k ? d.plan_ptr[tid] : 0ull;
+        s_w[tid] = tid < k ? d.plan_w[tid] : 0.0f;
+    }
+    __syncthreads();
+
+    const int r0 = rb0 * 16 + warp * 2;
+    if (r0 >= n_embd) return;
+    const size_t drb = down_row_bytes<TD>(n_ff);
+    const int nq = n_ff / 32;
+    float sum0 = 0.0f, sum1 = 0.0f;
+    for (int e = 0; e < k; ++e) {
+        const unsigned long long ptr = s_ptr[e];
+        if (ptr == 0ull) continue;
+        const uint8_t* base = (const uint8_t*) ptr + down_off + (size_t) r0 * drb;
+        const block_q8_1* hqe = hq + (size_t) e * (size_t) nq;
+        float acc0 = 0.0f, acc1 = 0.0f;
+        for (int ki = lane; ki < nq; ki += 32) {
+            const XV xv = load_xv(hqe + ki);
+            const int kbx = ki >> 3, iqs = (ki & 7) << 1;
+            acc0 += dw_down<TD>(base, kbx, iqs, xv, s_tab);
+            acc1 += dw_down<TD>(base + drb, kbx, iqs, xv, s_tab);
+        }
+        sum0 += s_w[e] * warp_sum(acc0);
+        sum1 += s_w[e] * warp_sum(acc1);
+    }
+    if (lane == 0) {
+        const bool cf = d.cpu_flag != nullptr && *d.cpu_flag;
+        if (cf) {
+            sum0 += d.cpu_part[r0];
+            sum1 += d.cpu_part[r0 + 1];
+        }
+        out[r0] = sum0 + (sh_out != nullptr ? sh_out[r0] : 0.0f);
+        out[r0 + 1] = sum1 + (sh_out != nullptr ? sh_out[r0 + 1] : 0.0f);
+    }
+}
+
 } // namespace
 
 bool enabled() {
@@ -566,12 +735,26 @@ bool dedup_enabled() {
 }
 
 bool supported(int d_type, int n_embd, int n_ff) {
-    return enabled() && (d_type == 18 || d_type == 22) && (n_embd % 8 == 0) && (n_ff % 256 == 0);
+    if (!enabled() || (n_embd % 8 != 0) || (n_ff % 256 != 0)) return false;
+    if (d_type == 18 || d_type == 22) return true;
+    return d_type == 21 && is_gfx906() && (n_embd % 16 == 0);
 }
 
 bool moe_down(int d_type, const glmf::MoeDev& d, int k, int n_embd, int n_ff, size_t down_off,
               const void* hq, const float* sh_out, float* out, cudaStream_t s) {
     if (!supported(d_type, n_embd, n_ff)) return false;
+    if (is_gfx906() && (d_type == 18 || d_type == 21) && (n_embd % 16 == 0)) {
+        if (d_type == 18 && k >= 7) return false;
+        const unsigned blocks = (unsigned) (n_embd / 16);
+        if (d_type == 18)
+            moe_down_hip_rpw2_kernel<18, false><<<blocks, 256, 0, s>>>(d, k, n_embd, n_ff, down_off,
+                                                                       (const block_q8_1*) hq, sh_out, out);
+        else
+            moe_down_hip_rpw2_kernel<21, false><<<blocks, 256, 0, s>>>(d, k, n_embd, n_ff, down_off,
+                                                                       (const block_q8_1*) hq, sh_out, out);
+        return true;
+    }
+    if (d_type == 21) return false;
     const unsigned blocks = (unsigned) (n_embd / 8);
     if (d_type == 22)
         moe_down_hip_kernel<22, false><<<blocks, 256, 0, s>>>(d, k, n_embd, n_ff, down_off,
@@ -585,6 +768,17 @@ bool moe_down(int d_type, const glmf::MoeDev& d, int k, int n_embd, int n_ff, si
 bool moe_down_multi(int d_type, const glmf::MoeDev& d, int k, int n_embd, int n_ff, size_t down_off,
                     const void* hq, const float* sh_out, float* out, cudaStream_t s) {
     if (!supported(d_type, n_embd, n_ff) || d.mt_T < 1) return false;
+    if (is_gfx906() && (d_type == 18 || d_type == 21) && (n_embd % 16 == 0)) {
+        const unsigned blocks = (unsigned) ((n_embd / 16) * d.mt_T);
+        if (d_type == 18)
+            moe_down_hip_rpw2_kernel<18, true><<<blocks, 256, 0, s>>>(d, k, n_embd, n_ff, down_off,
+                                                                      (const block_q8_1*) hq, sh_out, out);
+        else
+            moe_down_hip_rpw2_kernel<21, true><<<blocks, 256, 0, s>>>(d, k, n_embd, n_ff, down_off,
+                                                                      (const block_q8_1*) hq, sh_out, out);
+        return true;
+    }
+    if (d_type == 21) return false;
     if (dedup_enabled() && d.mt_T >= 2 && d.mt_T <= 4 && k <= 8) {
         const unsigned blocks = (unsigned) (n_embd / 8);
         if (d_type == 22)
@@ -607,6 +801,19 @@ bool moe_down_multi(int d_type, const glmf::MoeDev& d, int k, int n_embd, int n_
 
 bool moe_gate_up_dedup(int gu_type, const glmf::MoeDev& d, int k, int n_embd, int n_ff, float limit,
                        const void* xq, void* hq, cudaStream_t s) {
+    if (is_gfx906() && enabled() && gu_type == 22 && d.mt_T >= 1 && k >= 1 && k <= 8 &&
+        (n_embd % 256 == 0) && (n_ff % 32 == 0)) {
+        if (d.mt_T == 1) {
+            const dim3 grid((unsigned) (n_ff / 32), (unsigned) k);
+            moe_gate_up_iq2s_lds8_kernel<false><<<grid, 256, 0, s>>>(d, k, n_embd, n_ff, limit,
+                                                                     (const block_q8_1*) xq, (block_q8_1*) hq);
+        } else {
+            const dim3 grid((unsigned) (d.mt_T * k), (unsigned) (n_ff / 32));
+            moe_gate_up_iq2s_lds8_kernel<true><<<grid, 256, 0, s>>>(d, k, n_embd, n_ff, limit,
+                                                                    (const block_q8_1*) xq, (block_q8_1*) hq);
+        }
+        return true;
+    }
     if (!dedup_enabled() || gu_type != 16 || d.mt_T < 1 || d.mt_T > 4 || k > 8 ||
         (n_embd % 256 != 0) || (n_ff % 32 != 0))
         return false;
@@ -620,6 +827,14 @@ bool moe_gate_up_dedup(int gu_type, const glmf::MoeDev& d, int k, int n_embd, in
     moe_gate_up_iq2xxs_dedup_kernel<<<grid, 512, 0, s>>>(d, k, n_embd, n_ff, limit,
                                                          (const block_q8_1*) xq, (block_q8_1*) hq);
     return true;
+}
+
+bool moe_gate_up_token(int gu_type, const glmf::MoeDev& d, int k, int n_embd, int n_ff, float limit,
+                       const void* xq, void* hq, cudaStream_t s) {
+    if (!is_gfx906() || gu_type != 22) return false;
+    glmf::MoeDev d1 = d;
+    d1.mt_T = 1;
+    return moe_gate_up_dedup(gu_type, d1, k, n_embd, n_ff, limit, xq, hq, s);
 }
 
 } // namespace maya::kernels::glm_hip_down

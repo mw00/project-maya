@@ -38,8 +38,14 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
 
 namespace maya::core {
 
@@ -70,6 +76,53 @@ bool rows_attn_on() {   // MAYA_GLM_ROWS_ATTN=1 (off by default)
     }();
     return on;
 }
+bool rows_enqueue_par_on() {   // MAYA_GLM_ROWS_ENQUEUE_PAR=1 (off by default)
+    static const bool on = [] {
+        const char* v = getenv("MAYA_GLM_ROWS_ENQUEUE_PAR");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+// a group on its way from part to part (MAYA_GLM_ROWS_ENQUEUE_PAR): the rows, the positions the first part bound
+// them at (every later part checks its own against them) and their samplers
+struct SplitRowsJob {
+    uint64_t gen = 0;
+    int n = 0;
+    int seqs[gf::kMaxMvNt];
+    int64_t p0[gf::kMaxMvNt];
+    maya::kernels::SamplerParams sps[gf::kMaxMvNt];
+};
+
+// the crew: a worker a later part, each handing its part of a group and passing the group to the next worker or,
+// the last, marking the group done; the first error stays in `err` and every group after it is passed on unanswered
+struct SplitRowsCrew {
+    struct Worker {
+        std::thread th;
+        std::mutex mu;
+        std::condition_variable cv;
+        std::deque<SplitRowsJob> q;
+        bool stop = false;
+    };
+    std::vector<Glm5Model*> parts;
+    std::vector<std::unique_ptr<Worker>> workers;
+    std::mutex done_mu;
+    std::condition_variable done_cv;
+    uint64_t issued_gen = 0;
+    uint64_t tail_done_gen = 0;
+    std::string err;
+    std::vector<uint64_t> seq_gen;
+};
+// A part's profile marks are FastState's own, the host thread's to write: a part handed over in the batched step
+// runs with them off and has them put back when its handing is over (as `ProfOff` below does for the serial chain)
+struct PartProfOff {
+    Glm5Model::FastState* f;
+    bool was;
+    explicit PartProfOff(Glm5Model::FastState* fast) : f(fast), was(fast->prof_on) { f->prof_on = false; }
+    ~PartProfOff() { f->prof_on = was; }
+    PartProfOff(const PartProfOff&) = delete;
+    PartProfOff& operator=(const PartProfOff&) = delete;
+};
 }  // namespace
 
 // 8 rows (one a conversation); with MAYA_GLM_MULTI_MTP a group's verify windows, multi_mtp_cap() rows
@@ -935,6 +988,192 @@ bool Glm5Model::multi_issue_rows(const int* seqs, const int32_t* tokens,
     }
     if (seq_[0].hop_h == nullptr && !seq_pipe_ready(err)) return false;
 
+    // MAYA_GLM_ROWS_ENQUEUE_PAR=1 on a split: the host thread hands this (the first) part as the serial chain below
+    // does, then gives the group to a worker a later part (SplitRowsCrew).  Nothing is waited for here:
+    // multi_take waits for the last part's handing (split_rows_wait_seq) before the token's own mark, and the
+    // pipelined path and a boundary wait for every group's (split_rows_drain).  Before, with two groups in flight,
+    // the host thread handed the later part of one after the first part of the other: 15 ms of a 56 ms stage for
+    // 41 ms of a card's work.
+    if (rows_enqueue_par_on() && split_next_ != nullptr) {
+        auto* C = (SplitRowsCrew*) split_rows_crew_;
+        if (C == nullptr) {
+            C = new SplitRowsCrew();
+            for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) C->parts.push_back(m);
+            C->seq_gen.assign((size_t) seq_count(), 0);
+            const size_t nw = C->parts.size() - 1;
+            C->workers.resize(nw);
+            for (size_t w = 0; w < nw; ++w) C->workers[w] = std::make_unique<SplitRowsCrew::Worker>();
+            for (size_t w = 0; w < nw; ++w) {
+                auto* wk = C->workers[w].get();
+                Glm5Model* prev = C->parts[w];
+                Glm5Model* B = C->parts[w + 1];
+                const bool is_tail = (w + 1 == nw);
+                auto* next_wk = is_tail ? nullptr : C->workers[w + 1].get();
+                const size_t hop_b = (size_t) g_.hc * g_.n_embd * sizeof(float);
+                wk->th = std::thread([C, wk, prev, B, is_tail, next_wk, hop_b] {
+                    for (;;) {
+                        SplitRowsJob job;
+                        {
+                            std::unique_lock<std::mutex> lk(wk->mu);
+                            wk->cv.wait(lk, [&] { return wk->stop || !wk->q.empty(); });
+                            if (wk->q.empty()) return;
+                            job = wk->q.front();
+                            wk->q.pop_front();
+                        }
+                        bool skip_err = false;   // a part failed: nothing more is handed, the group only goes on
+                        {
+                            std::lock_guard<std::mutex> lk(C->done_mu);
+                            skip_err = !C->err.empty();
+                        }
+                        if (skip_err) {
+                            if (next_wk != nullptr) {
+                                {
+                                    std::lock_guard<std::mutex> lk(next_wk->mu);
+                                    next_wk->q.push_back(job);
+                                }
+                                next_wk->cv.notify_one();
+                            } else {
+                                {
+                                    std::lock_guard<std::mutex> lk(C->done_mu);
+                                    C->tail_done_gen = job.gen;
+                                }
+                                C->done_cv.notify_all();
+                            }
+                            continue;
+                        }
+                        PartProfOff ppo{B->fast_};
+                        std::string werr;
+                        bool ok = true;
+                        RowSeq nxt[gf::kMaxMvNt];
+                        cudaSetDevice(B->dev_);
+                        if (!B->rows_bind(job.seqs, job.n, nxt, werr)) ok = false;
+                        if (ok) {
+                            for (int i = 0; i < job.n; ++i)
+                                if (nxt[i].p != job.p0[i]) {
+                                    werr = "glm rows: sequence " + std::to_string(job.seqs[i]) +
+                                           " is at a different position on CUDA" + std::to_string(B->dev_);
+                                    ok = false;
+                                    break;
+                                }
+                        }
+                        // the rows' state in from the previous part's hop, on the stream (the mark first), then the layers
+                        if (ok) {
+                            for (int i = 0; i < job.n; ++i) {
+                                SeqCtx& ca = prev->seq_[(size_t) job.seqs[i]];
+                                cudaStreamWaitEvent(B->fast_->cs, ca.ev_hop, 0);
+                                cudaMemcpyAsync(nxt[i].state, ca.hop_h, hop_b, cudaMemcpyHostToDevice, B->fast_->cs);
+                            }
+                            ok = B->rows_layers(nxt, job.n, werr);
+                        }
+                        // not the last part: the state back to the host for the next part's hop, the mark after it
+                        if (ok && !is_tail) {
+                            cudaSetDevice(B->dev_);
+                            for (int i = 0; i < job.n; ++i) {
+                                SeqCtx& ca = B->seq_[(size_t) job.seqs[i]];
+                                cudaMemcpyAsync(ca.hop_h, nxt[i].state, hop_b, cudaMemcpyDeviceToHost, B->fast_->cs);
+                                cudaEventRecord(ca.ev_hop, B->fast_->cs);
+                            }
+                            for (int i = 0; i < job.n; ++i) {
+                                if (job.seqs[i] == B->cur_seq_) ++B->pos_;
+                                else ++B->seq_[(size_t) job.seqs[i]].pos;
+                            }
+                            const cudaError_t e = cudaGetLastError();
+                            if (e != cudaSuccess) {
+                                werr = std::string("glm rows: ") + cudaGetErrorString(e);
+                                ok = false;
+                            }
+                        } else if (ok && is_tail) {
+                            // the last part: the head, the token to its pinned place and the mark multi_take waits for
+                            ok = B->rows_head(nxt, job.sps, job.n, werr);
+                            if (ok) {
+                                cudaSetDevice(B->dev_);
+                                for (int i = 0; i < job.n; ++i) {
+                                    SeqCtx& ct = B->seq_[(size_t) job.seqs[i]];
+                                    cudaMemcpyAsync(ct.tok_h, B->rows_->tok + i, sizeof(int), cudaMemcpyDeviceToHost,
+                                                    B->fast_->cs);
+                                    cudaEventRecord(ct.ev_done, B->fast_->cs);
+                                }
+                                for (int i = 0; i < job.n; ++i) {
+                                    if (job.seqs[i] == B->cur_seq_) ++B->pos_;
+                                    else ++B->seq_[(size_t) job.seqs[i]].pos;
+                                }
+                                const cudaError_t e = cudaGetLastError();
+                                if (e != cudaSuccess) {
+                                    werr = std::string("glm rows: ") + cudaGetErrorString(e);
+                                    ok = false;
+                                }
+                            }
+                        }
+                        if (!ok) {
+                            std::lock_guard<std::mutex> lk(C->done_mu);
+                            if (C->err.empty()) C->err = werr.empty() ? "glm rows: part failed" : werr;
+                        }
+                        if (next_wk != nullptr) {
+                            {
+                                std::lock_guard<std::mutex> lk(next_wk->mu);
+                                next_wk->q.push_back(job);
+                            }
+                            next_wk->cv.notify_one();
+                        } else {
+                            {
+                                std::lock_guard<std::mutex> lk(C->done_mu);
+                                C->tail_done_gen = job.gen;
+                            }
+                            C->done_cv.notify_all();
+                        }
+                    }
+                });
+            }
+            split_rows_crew_ = C;
+            std::fprintf(stderr, "glm rows: per-part parallel enqueue on (MAYA_GLM_ROWS_ENQUEUE_PAR)\n");
+        }
+        {
+            std::lock_guard<std::mutex> lk(C->done_mu);
+            if (!C->err.empty()) {
+                err = C->err;
+                return false;
+            }
+        }
+        PartProfOff ppo0{fast_};
+        RowSeq cur[gf::kMaxMvNt];
+        if (!rows_bind(seqs, n, cur, err) || !rows_embed(cur, tokens, n, err) || !rows_layers(cur, n, err))
+            return false;
+        const size_t hop = (size_t) g_.hc * g_.n_embd * sizeof(float);
+        cudaSetDevice(dev_);
+        for (int i = 0; i < n; ++i) {
+            SeqCtx& ca = seq_[(size_t) seqs[i]];
+            cudaMemcpyAsync(ca.hop_h, cur[i].state, hop, cudaMemcpyDeviceToHost, fast_->cs);
+            cudaEventRecord(ca.ev_hop, fast_->cs);
+        }
+        for (int i = 0; i < n; ++i) {
+            if (seqs[i] == cur_seq_) ++pos_;
+            else ++seq_[(size_t) seqs[i]].pos;
+        }
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            err = std::string("glm rows: ") + cudaGetErrorString(e);
+            return false;
+        }
+        // the job (the first part's handing is over, its hop enqueued) to the first worker; its generation is what
+        // multi_take waits for on every row's sequence
+        SplitRowsJob job;
+        job.gen = ++C->issued_gen;
+        job.n = n;
+        for (int i = 0; i < n; ++i) {
+            job.seqs[i] = seqs[i];
+            job.p0[i] = cur[i].p;
+            job.sps[i] = sps[i];
+            if ((size_t) seqs[i] >= C->seq_gen.size()) C->seq_gen.resize((size_t) seqs[i] + 1, 0);
+            C->seq_gen[(size_t) seqs[i]] = job.gen;
+        }
+        {
+            std::lock_guard<std::mutex> lk(C->workers[0]->mu);
+            C->workers[0]->q.push_back(job);
+        }
+        C->workers[0]->cv.notify_one();
+        return true;
+    }
+
     struct ProfOff {
         FastState* fast[kMaxParts];
         bool was[kMaxParts];
@@ -1002,6 +1241,52 @@ bool Glm5Model::multi_issue_rows(const int* seqs, const int32_t* tokens,
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         err = std::string("glm rows: ") + cudaGetErrorString(e);
+        return false;
+    }
+    return true;
+}
+
+// the crew's workers stop once their queues are empty and are joined; the model's destructor calls it before the
+// tail parts are freed (the workers hold their addresses)
+void Glm5Model::split_rows_crew_destroy() {
+    auto* C = (SplitRowsCrew*) split_rows_crew_;
+    if (C == nullptr) return;
+    for (auto& wk : C->workers) {
+        {
+            std::lock_guard<std::mutex> lk(wk->mu);
+            wk->stop = true;
+        }
+        wk->cv.notify_one();
+    }
+    for (auto& wk : C->workers)
+        if (wk->th.joinable()) wk->th.join();
+    delete C;
+    split_rows_crew_ = nullptr;
+}
+
+// the last part's handing of the group that last took sequence s is over (none took it: nothing to wait for)
+bool Glm5Model::split_rows_wait_seq(int s, std::string& err) {
+    auto* C = (SplitRowsCrew*) split_rows_crew_;
+    if (C == nullptr) return true;
+    const uint64_t need = (s >= 0 && (size_t) s < C->seq_gen.size()) ? C->seq_gen[(size_t) s] : 0;
+    std::unique_lock<std::mutex> lk(C->done_mu);
+    C->done_cv.wait(lk, [&] { return C->tail_done_gen >= need; });
+    if (!C->err.empty()) {
+        err = C->err;
+        return false;
+    }
+    return true;
+}
+
+// the last part's handing of every group issued is over
+bool Glm5Model::split_rows_drain(std::string& err) {
+    auto* C = (SplitRowsCrew*) split_rows_crew_;
+    if (C == nullptr) return true;
+    const uint64_t need = C->issued_gen;
+    std::unique_lock<std::mutex> lk(C->done_mu);
+    C->done_cv.wait(lk, [&] { return C->tail_done_gen >= need; });
+    if (!C->err.empty()) {
+        err = C->err;
         return false;
     }
     return true;

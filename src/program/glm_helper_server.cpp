@@ -290,18 +290,9 @@ int main(int argc, char** argv) {
     }
     std::fprintf(stderr, "maya-glm-helper: GPU %d (%s) mapped %.2f GB of the lead's RAM tier in %.1f s\n", dev, prop.name,
                  gb, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-    // the prompt exchange (optional: without it the lead streams its prompts' experts as before)
+    // the prompt exchange: mapped at kOpen, when the lead's request says this GPU reads it (optional: without it the
+    // lead streams its prompts' experts as before)
     uint8_t* xchg = nullptr;
-    if (xfd >= 0 && xbytes > 0) {
-        void* p = mmap(nullptr, (size_t) xbytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, xfd, 0);
-        // (registered, not imported: the prompt path's runtime calls take its addresses, which an imported range
-        // the runtime does not know would refuse)
-        if (p != MAP_FAILED && cudaHostRegister(p, (size_t) xbytes, cudaHostRegisterPortable | cudaHostRegisterMapped) ==
-                                   cudaSuccess)
-            xchg = (uint8_t*) p;
-        else
-            std::fprintf(stderr, "maya-glm-helper: the prompt exchange did not map (prompt calls will fail)\n");
-    }
     const auto mine = [&](uint64_t lead, size_t bytes) -> const uint8_t* {
         for (const auto& r : rs) {
             const uintptr_t off = (uintptr_t) lead - r.lead;
@@ -335,11 +326,34 @@ int main(int argc, char** argv) {
         case hl::kOpen:
             ok = h.open(dev, (int) c->a, (int) c->b, regions, err, c->x3_on != 0);
             n_embd = (int) c->a;
-            c->caps = ok && h.win_ready() ? hl::kCapWin : 0u;   // (the window call: kComputeWin)
-            c->d = ok && h.integrated() ? 1 : 0;   // (0: a discrete card - the lead keeps the RAM tier, see open_link)
+            // the prompt exchange (its fd came with the start): for the GPU the lead asked it for (its request's c: bit 0
+            // an integrated helper, bit 1 a discrete one; a lead built before it leaves 0: an integrated helper's)
+            if (ok && xfd >= 0 && xbytes > 0 && (h.integrated() ? ((c->c & 1) != 0 || c->c == 0) : (c->c & 2) != 0)) {
+                void* p = mmap(nullptr, (size_t) xbytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, xfd, 0);
+                // (registered, not imported: the prompt path's runtime calls take its addresses, which an imported range
+                // the runtime does not know would refuse)
+                if (p != MAP_FAILED && cudaHostRegister(p, (size_t) xbytes, cudaHostRegisterPortable | cudaHostRegisterMapped) !=
+                                           cudaSuccess) {
+                    (void) cudaGetLastError();
+                    munmap(p, (size_t) xbytes);
+                    p = MAP_FAILED;
+                }
+                if (p != MAP_FAILED) xchg = (uint8_t*) p;
+                else std::fprintf(stderr, "maya-glm-helper: the prompt exchange did not map\n");
+            }
+            if (xfd >= 0) ::close(xfd);   // (mapped or not: a mapping holds its own reference to the file)
+            xfd = -1;
+            c->c = xchg != nullptr ? 1 : 0;   // (the answer: 1, this program reads the exchange)
+            // (the window call: kComputeWin; an expert by key - a prompt's, a fetch's: kCapOwn, which this build always has)
+            c->caps = ok ? (h.win_ready() ? hl::kCapWin : 0u) | hl::kCapOwn : 0u;
+            c->d = ok && h.integrated() ? 1 : 0;   // (0: a discrete card - where its prompts come from is the lead's MAYA_GLM_HELPER_PROMPT, open_link)
             if (ok && xchg != nullptr && !h.pf_attach(xchg, (size_t) xbytes, xcap, err)) {
-                std::fprintf(stderr, "maya-glm-helper: %s (prompt calls will fail)\n", err.c_str());
+                std::fprintf(stderr, "maya-glm-helper: %s (the lead's prompts stream as before)\n", err.c_str());
                 err.clear();
+                (void) cudaHostUnregister(xchg);
+                munmap(xchg, (size_t) xbytes);
+                xchg = nullptr;
+                c->c = 0;
             } else if (ok && xchg != nullptr) {
                 for (int t = 0; t < 64; ++t)
                     c->pf_types[t] = (uint8_t) h.pf_type_bits(t);
@@ -364,7 +378,14 @@ int main(int argc, char** argv) {
                 size_t sb = 0;   // (the call's exchange slot: glm_helper_link.hpp pf_slot_layout)
                 const hl::PfLayout sl = hl::pf_slot_layout((size_t) xcap, (size_t) n_embd, c->pf_slot, &sb);
                 const uint64_t* lp = (const uint64_t*) (xchg + sb + sl.keys);
-                for (int j = 0; j < pn; ++j) blobs[(size_t) j] = mine(lp[j], 1);
+                if (c->d == 2) {   // by key (kCapOwn): the bytes this helper holds itself, as its GPU reads them
+                    for (int j = 0; j < pn && ok; ++j) {
+                        size_t b = 0;
+                        if ((blobs[(size_t) j] = h.held((int) lp[j], b, err)) == nullptr) ok = false;
+                    }
+                } else {
+                    for (int j = 0; j < pn; ++j) blobs[(size_t) j] = mine(lp[j], 1);   // lead addresses in the tier
+                }
             }
             if (c->op == hl::kPromptX3) {   // an EXL3 pack's experts: the layer's blob layout came with the call
                 maya::kernels::exl3::ExpertLayout lay;
@@ -393,7 +414,8 @@ int main(int argc, char** argv) {
             if (ok) c->b = (int64_t) (h.available() + h.used());   // (what this GPU holds: a discrete card's VRAM budget)
             break;
         case hl::kInsert: {
-            const uint8_t* p = mine(c->host, (size_t) c->b);
+            // (c->d: the bytes are in the stage, not the lead's tier - a helper asked for more than the tier holds)
+            const uint8_t* p = c->d != 0 ? c->stage : mine(c->host, (size_t) c->b);
             ok = p != nullptr && h.insert((int) c->a, p, (size_t) c->b, (size_t) c->c, err);
             if (p == nullptr) err = "an expert outside the shared RAM tier";
             break;
@@ -402,6 +424,34 @@ int main(int argc, char** argv) {
             const uint8_t* p = c->d != 0 ? c->stage : mine(c->host, 1);
             ok = p != nullptr && h.replace((int) c->a, (int) c->b, p, err);
             if (p == nullptr) err = "a replacement outside the shared RAM tier";
+            break;
+        }
+        case hl::kFetch: {   // the bytes of experts this helper owns (kCapOwn): its VRAM, into the stage, for the lead
+            const auto* fc = (const hl::FetchCall*) c->stage;
+            if (fc->n <= 0 || fc->n > hl::kFetchMax) {
+                ok = false;
+                err = "a fetch of " + std::to_string(fc->n) + " experts";
+            }
+            for (int i = 0; ok && i < fc->n; ++i) {
+                size_t bytes = 0;
+                const uint8_t* src = h.held(fc->keys[i], bytes, err);
+                if (src == nullptr) {
+                    ok = false;
+                    break;
+                }
+                if (bytes > hl::kStage) {
+                    ok = false;
+                    err = "an expert larger than the stage";
+                    break;
+                }
+                if (fc->off[i] < 4096 || fc->off[i] > hl::kStage - bytes) {
+                    ok = false;
+                    err = "a fetch's place is outside the stage";
+                } else if (cudaMemcpy(c->stage + fc->off[i], src, bytes, cudaMemcpyDefault) != cudaSuccess) {
+                    ok = false;
+                    err = std::string("the copy out of the helper's memory: ") + cudaGetErrorString(cudaGetLastError());
+                }
+            }
             break;
         }
         case hl::kCompute:
