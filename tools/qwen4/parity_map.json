@@ -2120,6 +2120,7 @@
     "setting:MAYA_MODEL_MANAGEMENT",
     "setting:MAYA_IDLE_UNLOAD_S",
     "setting:MAYA_WEB_UI",
+    "setting:MAYA_NO_OPEN",
     "setting:MAYA_CPU_SENSOR_ROOT"
    ],
    "status": "n/a: the server's own setting; it does not depend on the engine"
