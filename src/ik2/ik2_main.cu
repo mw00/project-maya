@@ -10992,7 +10992,7 @@ struct LayerPipelineSlot {
     int *input = nullptr, *input_host = nullptr, *argmax = nullptr;
     float *logits = nullptr, *logits_device = nullptr;
     int* candidates = nullptr;
-    cudaEvent_t ready = nullptr;
+    cudaEvent_t ready = nullptr, done = nullptr;
 };
 std::array<LayerPipelineSlot, kParMax> g_layer_slots;
 #endif
@@ -11111,6 +11111,11 @@ bool pipeline_compact() {
     return value && std::atoi(value);
 }
 
+bool pipeline_async() {
+    const char* value = getenv("IK2_PIPE_ASYNC");
+    return value && std::atoi(value);
+}
+
 void pipeline_init(Model& M) {
     const int C = M.c.C;
     use_dev(0);
@@ -11124,12 +11129,16 @@ void pipeline_init(Model& M) {
         slot.input = dalloc<int>(2);
         CU(cudaEventCreateWithFlags(&slot.ready, cudaEventDisableTiming));
     }
-    if (!pipeline_compact()) return;
+    const bool compact = pipeline_compact(), async = pipeline_async();
+    if (!compact && !async) return;
     use_dev(1);
     for (int i = 0; i < g_par; ++i) {
         auto& slot = g_layer_slots[i];
-        slot.logits_device = dalloc<float>(M.c.n_rows);
-        CU(cudaHostAlloc(&slot.candidates, (2 + 2 * kCandCap) * sizeof(int), cudaHostAllocPortable));
+        if (compact) {
+            slot.logits_device = dalloc<float>(M.c.n_rows);
+            CU(cudaHostAlloc(&slot.candidates, (2 + 2 * kCandCap) * sizeof(int), cudaHostAllocPortable));
+        }
+        if (async) CU(cudaEventCreateWithFlags(&slot.done, cudaEventDisableTiming | cudaEventBlockingSync));
     }
 }
 
@@ -11176,7 +11185,7 @@ void pipeline_handoff(const Work& W, int width, uint8_t* slab, bool send) {
     copy(W.pos, sizeof(int));
 }
 
-void pipeline_stage(Model& M, int slot_id, bool send, int token, int pos, OutMode mode) {
+void pipeline_stage(Model& M, int slot_id, bool send, int token, int pos, OutMode mode, bool signal_done = false) {
     auto& slot = g_layer_slots[slot_id];
     bind_slot(M, slot_id);
     use_dev(send ? 0 : 1);
@@ -11221,6 +11230,8 @@ void pipeline_stage(Model& M, int slot_id, bool send, int token, int pos, OutMod
     if (send) {
         pipeline_handoff(work, M.c.C, slot.handoff, true);
         CU(cudaEventRecord(slot.ready, g_s));
+    } else if (signal_done) {
+        CU(cudaEventRecord(slot.done, g_s));
     }
 }
 #endif
@@ -19712,6 +19723,31 @@ int main(int argc, char** argv) {
                 for (int v = 0; v < c.n_vocab; ++v) cd[v] = {lg[v], v};
                 return sample(r, cd);
             };
+            auto emit_writer_token = [&](Req& r) -> const char* {
+                if (r.cancel || r.max_new <= 0) return r.cancel ? "cancel" : "length";
+                ++r.n_out;
+                std::printf("T %d %d\n", r.rid, r.tok);
+                if (r.tc.saw(r.tok)) r.tc.close(r.starts);
+                if (std::find(eos_ids.begin(), eos_ids.end(), r.tok) != eos_ids.end()) return "stop";
+                return r.n_out >= r.max_new ? "length" : nullptr;
+            };
+            auto advance_writer = [&](Req& r, int argmax, const auto& read_candidates) {
+                sh[r.slot].hist.push_back(r.tok);
+                if (r.starts.on()) {
+                    const auto opts = r.starts.opts();
+                    std::vector<std::pair<float, int>> candidates;
+                    if (opts.size() > 1) read_candidates(candidates);
+                    r.tok = pick_among(opts, candidates, r.temp,
+                                      [&](std::vector<std::pair<float, int>>& x) { return sample(r, x); });
+                } else if (r.temp > 0) {
+                    std::vector<std::pair<float, int>> candidates;
+                    read_candidates(candidates);
+                    r.tok = sample(r, candidates);
+                } else {
+                    r.tok = argmax;
+                }
+                r.starts.took(r.tok);
+            };
             auto done_line = [&](Req& r, const char* reason) {
                 const double tn = now();
                 const unsigned long long picks = (unsigned long long) r.n_out * c.n_visit * c.K;
@@ -19906,6 +19942,80 @@ int main(int argc, char** argv) {
             uint64_t steps = 0, prefill_passes = 0;
             int stat_tok = 0;
             double stat_t = now();
+#ifdef MAYA_IK2_KV_PAGES
+            const bool async_pipeline = layer_pipeline && pipeline_async();
+            auto pipeline_decode = [&](bool did_prefill, double decode_budget) {
+                struct Pending {
+                    Req* req;
+                    OutMode mode;
+                };
+                std::deque<Pending> pending;
+                std::vector<std::pair<Req*, const char*>> finished;
+                int writers = 0;
+                for (const auto& r : act)
+                    if (r.phase == 2) ++writers;
+                const double until = now() + decode_budget;
+                auto submit = [&](Req& r) {
+                    if (const char* reason = emit_writer_token(r)) {
+                        finished.emplace_back(&r, reason);
+                        return;
+                    }
+                    const int pos = (int) sh[r.slot].hist.size();
+                    const bool opening = r.starts.on();
+                    const OutMode mode = pipeline_output(r.temp, opening, opening && r.starts.opts().size() > 1);
+                    beat("a layer-local decode step");
+                    if (!r.first_stage_queued)
+                        pipeline_stage(M, r.slot, true, r.tok, pos, OutMode::kNone);
+                    r.first_stage_queued = false;
+                    pipeline_stage(M, r.slot, false, r.tok, pos, mode, true);
+                    pending.push_back({&r, mode});
+                };
+                for (auto& r : act)
+                    if (r.phase == 2) submit(r);
+                std::fflush(stdout);
+                bool drain = !finished.empty();
+                while (!pending.empty()) {
+                    // GPU 1 retires jobs in issue order. Waiting for this slot's
+                    // event leaves later jobs on both GPUs in flight.
+                    const auto [req, mode] = pending.front();
+                    pending.pop_front();
+                    Req& r = *req;
+                    auto& slot = g_layer_slots[r.slot];
+                    CU(cudaEventSynchronize(slot.done));
+                    beat("retiring a layer-local decode step");
+                    advance_writer(r, *slot.argmax, [&](std::vector<std::pair<float, int>>& candidates) {
+                        pipeline_candidates(r.slot, mode, c.n_vocab, candidates);
+                    });
+                    if (++stat_tok >= 16 * writers) {
+                        long long held = 0;
+                        for (const auto& state : sh) held += (long long) state.hist.size();
+                        const double tn = now();
+                        std::printf("STAT tok_s=%.1f ms_tok=%.2f active=%d %s\n",
+                                    stat_tok / std::max(1e-9, tn - stat_t), (tn - stat_t) * 1e3 / stat_tok * writers,
+                                    writers, tier_kv(stat_tok, held).c_str());
+                        stat_tok = 0;
+                        stat_t = tn;
+                    }
+                    // Prefill and cache maintenance also use the work streams.
+                    // Drain before those boundaries or before handling protocol input.
+                    if (!drain) {
+                        std::lock_guard<std::mutex> lk(in_m);
+                        drain = !in_q.empty() || (did_prefill && now() >= until);
+                    }
+                    if (!drain) {
+                        submit(r);
+                        drain = !finished.empty();
+                    }
+                    std::fflush(stdout);
+                }
+                for (const auto& [req, reason] : finished) {
+                    done_line(*req, reason);
+                    req->phase = 3;
+                }
+                act.remove_if([](const Req& r) { return r.phase == 3; });
+                std::fflush(stdout);
+            };
+#endif
             while (!quit) {
                 {   // the input: wait for it when nothing runs, else take what came
                     std::unique_lock<std::mutex> lk(in_m);
@@ -20020,6 +20130,13 @@ int main(int argc, char** argv) {
                 const double decode_budget = (did_prefill && par_decode_pct > 0 && still_reading)
                     ? prefill_s * (double) par_decode_pct / (double) (100 - par_decode_pct)
                     : 0.0;
+#ifdef MAYA_IK2_KV_PAGES
+                if (async_pipeline) {
+                    pipeline_decode(did_prefill, decode_budget);
+                    g_wd_busy = !act.empty();
+                    continue;
+                }
+#endif
                 const double decode_t0 = now();
                 // the writers: each one's token out, then the next of those going on in one step
                 for (;;) {
@@ -20029,19 +20146,8 @@ int main(int argc, char** argv) {
                     std::sort(rows.begin(), rows.end(), [](const Req* a, const Req* b) { return a->slot < b->slot; });
                     std::vector<Req*> go;
                     for (Req* r : rows) {
-                        if (r->cancel || r->max_new <= 0) {
-                            done_line(*r, r->cancel ? "cancel" : "length");
-                            r->phase = 3;
-                            continue;
-                        }
-                        ++r->n_out;
-                        std::printf("T %d %d\n", r->rid, r->tok);
-                        if (r->tc.saw(r->tok)) r->tc.close(r->starts);   // (the thinking budget: forced on from here)
-                        if (std::find(eos_ids.begin(), eos_ids.end(), r->tok) != eos_ids.end()) {
-                            done_line(*r, "stop");
-                            r->phase = 3;
-                        } else if (r->n_out >= r->max_new) {
-                            done_line(*r, "length");
+                        if (const char* reason = emit_writer_token(*r)) {
+                            done_line(*r, reason);
                             r->phase = 3;
                         } else {
                             go.push_back(r);
@@ -20077,8 +20183,7 @@ int main(int argc, char** argv) {
                             par_step(M, T, tk, ps, sl, cand, am);
                         for (int t = 0; t < T; ++t) {
                             Req& r = *go[t];
-                            sh[r.slot].hist.push_back(r.tok);
-                            auto candidates = [&](std::vector<std::pair<float, int>>& cd) {
+                            advance_writer(r, am[t], [&](std::vector<std::pair<float, int>>& cd) {
 #ifdef MAYA_IK2_KV_PAGES
                                 if (layer_pipeline) {
                                     pipeline_candidates(sl[t], modes[t], c.n_vocab, cd);
@@ -20086,21 +20191,7 @@ int main(int argc, char** argv) {
                                 }
 #endif
                                 par_cands(M, t, cd);
-                            };
-                            if (r.starts.on()) {   // (an opening: among its tokens, from this step's candidates)
-                                const std::vector<int> o = r.starts.opts();
-                                std::vector<std::pair<float, int>> cd;
-                                if (o.size() > 1) candidates(cd);
-                                r.tok = pick_among(o, cd, r.temp,
-                                                   [&](std::vector<std::pair<float, int>>& x) { return sample(r, x); });
-                            } else if (r.temp <= 0) {
-                                r.tok = am[t];
-                            } else {
-                                std::vector<std::pair<float, int>> cd;
-                                candidates(cd);
-                                r.tok = sample(r, cd);
-                            }
-                            r.starts.took(r.tok);
+                            });
                         }
                         stat_tok += T;
                         if (++steps % 16 == 0) {
