@@ -4,6 +4,9 @@
 // straight into the blob's layout and stages the down projection's whole source rows for tp_down_extract.
 // Today's path stages all three whole and calls tp_compact. The two must assemble byte-for-byte the same
 // Ly.blob bytes - this test is that contract, on synthetic patterned sources across shapes and types.
+// Value 2 additionally reads the down through the buffered fd so the members' identical spans dedup in the
+// page cache (read_slice_cached) and bumps a per-batch arrival counter for the eviction (tp_warm_batch_last);
+// both are checked here too, host-only.
 
 #include "core/glm_fast_state.hpp"
 #include "maya/kernels/glm_fast.hpp"
@@ -11,6 +14,11 @@
 #include <cstdio>
 #include <cstring>
 #include <vector>
+
+#ifdef __linux__
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -77,6 +85,70 @@ void one(const char* what, int n_embd, int n_ff_exp, int gu_type, int d_type, in
     }
 }
 
+#ifdef __linux__
+// mode 2's reader (MAYA_GLM_TP_SLICE_READ=2): a temp file, patterned; the buffered fd must serve the same
+// bytes at aligned and unaligned spans, before and after a DONTNEED sweep - eviction must never eat data
+void io_spans() {
+    char path[] = "/tmp/glm_tp_slice_testXXXXXX";
+    const int fd = mkstemp(path);
+    if (fd < 0) { std::printf("glm_tp_slice_test: mkstemp failed, IO checks skipped\n"); return; }
+    const size_t n = 1u << 20;
+    std::vector<uint8_t> src(n);
+    for (size_t i = 0; i < n; ++i) src[i] = pat(i, 7);
+    size_t put = 0;
+    while (put < n) {
+        const ssize_t w = ::write(fd, src.data() + put, n - put);
+        if (w <= 0) break;
+        put += (size_t) w;
+    }
+    ++g_checks;
+    if (put != n) { std::printf("FAIL io: the temp file write\n"); ++g_fails; }
+    Glm5Model::Shard sh;
+    sh.path = path;
+    sh.fd = fd;   // base/fd_direct stay null/-1: the buffered fd is the whole story here
+    const uint64_t offs[] = {0, 4096, 12345, n - 1000};
+    const size_t lens[] = {4096, 65536, 1000, 1000};
+    for (int k = 0; k < 4; ++k) {
+        std::vector<uint8_t> got(lens[k], 0);
+        glmfast::read_slice_cached(sh, offs[k], lens[k], got.data());
+        ++g_checks;
+        if (std::memcmp(got.data(), src.data() + offs[k], lens[k]) != 0) {
+            std::printf("FAIL io: span %llu+%zu reads wrong bytes\n", (unsigned long long) offs[k], lens[k]);
+            ++g_fails;
+        }
+    }
+    posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);   // the load's sweep shape; reading again must change nothing
+    std::vector<uint8_t> again(65536, 0);
+    glmfast::read_slice_cached(sh, 4096, 65536, again.data());
+    ++g_checks;
+    if (std::memcmp(again.data(), src.data() + 4096, 65536) != 0) {
+        std::printf("FAIL io: the post-eviction read\n");
+        ++g_fails;
+    }
+    close(fd);
+    std::remove(path);
+}
+#endif
+
+// the mode-2 batch counters: exactly one member is last per batch, a batch past the count says false
+// (the load's sweep then evicts), and reset leaves nothing alive
+void warm_counters() {
+    glmfast::tp_warm_batches(3);
+    int last[3] = {0, 0, 0};
+    for (int m = 0; m < 4; ++m)
+        for (int bi = 0; bi < 3; ++bi) last[bi] += glmfast::tp_warm_batch_last((size_t) bi, 4) ? 1 : 0;
+    ++g_checks;
+    if (last[0] != 1 || last[1] != 1 || last[2] != 1) {
+        std::printf("FAIL warm counters: last-per-batch %d/%d/%d, want 1/1/1\n", last[0], last[1], last[2]);
+        ++g_fails;
+    }
+    ++g_checks;
+    if (glmfast::tp_warm_batch_last(3, 4)) { std::printf("FAIL warm counters: a batch past the count said last\n"); ++g_fails; }
+    glmfast::tp_warm_reset();   // a reload's window: nothing is last, nobody hangs on it
+    ++g_checks;
+    if (glmfast::tp_warm_batch_last(0, 4)) { std::printf("FAIL warm counters: alive after reset\n"); ++g_fails; }
+}
+
 }  // namespace
 
 int main() {
@@ -97,6 +169,10 @@ int main() {
         ++g_checks;
         if (glmfast::tp_gate_up_ranges(Ly, r) != 0) { std::printf("FAIL ff=0 should give no ranges\n"); ++g_fails; }
     }
+#ifdef __linux__
+    io_spans();   // MAYA_GLM_TP_SLICE_READ=2's buffered reader
+#endif
+    warm_counters();   // ... and its eviction rendezvous
     if (g_fails != 0) {
         std::printf("glm_tp_slice_test: FAIL (%d of %d checks)\n", g_fails, g_checks);
         return 1;
