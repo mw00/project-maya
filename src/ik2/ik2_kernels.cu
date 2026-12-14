@@ -6405,12 +6405,14 @@ __global__ void decode_f16_sub32_kernel(int type, const uint8_t* blocks, size_t 
     for (int j = 0; j < 8; ++j) store_f16x4(o + 4 * j, y[4 * j], y[4 * j + 1], y[4 * j + 2], y[4 * j + 3]);
 }
 // One packed load supplies four adjacent Q4_K values with the same scale and minimum.
-__global__ void embedding_q4k_rms_kernel(const uint8_t* table, const int* token_pos, const float* weight,
-                                         int width, float eps, float* out, int* pos) {
+template <bool Batched>
+__global__ void embedding_q4k_rms_kernel(const uint8_t* table, const int* tokens, const float* weight,
+                                         int width, float eps, float* out, int* pos, int pos0) {
     MAYA_SHARED_DYN(float4, embedding);
     MAYA_SHARED(float, sh, kBlk);
-    const uint8_t* packed = table + (size_t) token_pos[0] * (width / 256) * 144;
-    if (threadIdx.x == 0) *pos = token_pos[1];
+    const int row = Batched ? (int) blockIdx.x : 0;
+    const uint8_t* packed = table + (size_t) tokens[row] * (width / 256) * 144;
+    if (threadIdx.x == 0) pos[row] = Batched ? pos0 + row : tokens[1];
     const int n4 = width / 4;
     float sum = 0.0f;
     for (int i = threadIdx.x; i < n4; i += kBlk) {
@@ -6444,7 +6446,7 @@ __global__ void embedding_q4k_rms_kernel(const uint8_t* table, const int* token_
     __syncthreads();
     const float rs = sh[0];
     const float4* w4 = reinterpret_cast<const float4*>(weight);
-    float4* out4 = reinterpret_cast<float4*>(out);
+    float4* out4 = reinterpret_cast<float4*>(out + (size_t) row * width);
     for (int i = threadIdx.x; i < n4; i += kBlk) {
         const float4 v = embedding[i], w = __ldg(w4 + i);
         out4[i] = make_float4(v.x * rs * w.x, v.y * rs * w.y, v.z * rs * w.z, v.w * rs * w.w);
@@ -11415,9 +11417,17 @@ void decode_f32(int type, const uint8_t* blocks, size_t n, float* out, cudaStrea
 }
 void embedding_q4k_rms(const uint8_t* table, const int* token_pos, const float* weight,
                        int width, float eps, float* out, int* pos, cudaStream_t s) {
-    MAYA_LAUNCH_DYN(1, kBlk, (size_t) width * sizeof(float), s, embedding_q4k_rms_kernel)(
-        table, token_pos, weight, width, eps, out, pos);
+    MAYA_LAUNCH_DYN(1, kBlk, (size_t) width * sizeof(float), s, embedding_q4k_rms_kernel<false>)(
+        table, token_pos, weight, width, eps, out, pos, 0);
     check("embedding_q4k_rms");
+}
+
+void embedding_q4k_rms_rows(const uint8_t* table, const int* tokens, const float* weight, int rows,
+                            int width, float eps, float* out, int* pos, int pos0, cudaStream_t s) {
+    if (rows <= 0) return;
+    MAYA_LAUNCH_DYN((unsigned) rows, kBlk, (size_t) width * sizeof(float), s, embedding_q4k_rms_kernel<true>)(
+        table, tokens, weight, width, eps, out, pos, pos0);
+    check("embedding_q4k_rms_rows");
 }
 
 void decode_host(int type, const uint8_t* blocks, size_t n, float* out) {

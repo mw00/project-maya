@@ -12210,6 +12210,21 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
     }
 }
 
+// The route scratch is free until the first layer routes, and the pinned position buffer can stage token IDs.
+bool embed_prefill_resident(const Model& M, Work& W, const int* tokens, int rows, int pos0) {
+    static const bool enabled = [] {
+        const char* option = std::getenv("IK2_PREFILL_EMBED_VRAM");
+        return option && std::atoi(option) != 0;
+    }();
+    if (!enabled || !M.embd_device) return false;
+
+    std::copy_n(tokens, rows, W.pos_h);
+    CU(cudaMemcpyAsync(W.route_d, W.pos_h, (size_t) rows * sizeof(int), cudaMemcpyHostToDevice, g_s));
+    k::embedding_q4k_rms_rows(M.embd_device, W.route_d, M.embd_norm, rows, M.c.C, M.c.eps, W.h, W.pos, pos0, g_s);
+    place_pictures(W.h, rows, pos0, M.c.C, g_s);
+    return true;
+}
+
 void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode out_mode, const std::string& dump,
              std::vector<float>& logits_out, std::vector<int>* argmax_out, double& t_exp) {
     const Config& c = M.c;
@@ -12269,7 +12284,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
     //  it takes is the one it took last, evict_scan; IK2_SCAN=0: the usual order)
     if (g_off) EC.scan = T > 1 && !(getenv("IK2_SCAN") && !std::atoi(getenv("IK2_SCAN")));
     // the embedding rows, normed (pinned host staging, no stream sync needed)
-    {
+    if (!embed_prefill_resident(M, W, tok, T, pos0)) {
         const size_t rb = (size_t) C / k::block_values(M.embd_type) * k::block_bytes(M.embd_type);
         for (int t = 0; t < T; ++t)
             k::decode_host(M.embd_type, M.embd + (size_t) tok[t] * rb, C, W.emb_h + (size_t) t * C);
@@ -13054,7 +13069,7 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
     }
 
     // Embed and norm all T tokens in sub-chunks of <= W.Tm
-    {
+    if (!embed_prefill_resident(M, W, tok, T, pos0)) {
         const size_t rb = (size_t) C / k::block_values(M.embd_type) * k::block_bytes(M.embd_type);
         for (int off = 0; off < T; off += W.Tm) {
             const int ts = std::min(W.Tm, T - off);
