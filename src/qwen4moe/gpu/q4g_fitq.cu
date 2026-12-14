@@ -4687,7 +4687,8 @@ bool q4g_fitq_cu_mm_pair_fast(q4g_stream_t s, const q4a_mm & a0, const q4a_mm & 
 #endif
 
 void q4g_fitq_mm_fast_swiglu_bf16(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_t scratch_floats,
-                                  const q4_gpu_caps * caps, int32_t tile_max, bool contig_act, bool * out_contig_y) {
+                                  const q4_gpu_caps * caps, int32_t tile_max, bool contig_act = false,
+                                  bool * out_contig_y = nullptr) {
     q4g_fitq_check_w(a.w, "q4g_fitq_mm_fast_swiglu_bf16");
     q4g_fitq_mm_fast(s, a, scratch, scratch_floats, caps, true, tile_max, contig_act, out_contig_y);
 }
