@@ -29,6 +29,9 @@
 #include "ik2_expert_lt.hpp"
 #endif
 #include "ik2_kernels.cuh"
+#ifdef MAYA_IK2_KV_PAGES
+#include "ik2_kv_pages.hpp"
+#endif
 #include "ik2_lane.hpp"
 #include "ik2_off.cuh"
 #include "ik2_pfx_copy.cuh"
@@ -15946,6 +15949,25 @@ int main(int argc, char** argv) {
             if (l == c.core1 - 1) M.lp_query_all = dev_f32(lp_all);
         }
     }
+#ifdef MAYA_IK2_KV_PAGES
+    const char* paged_setting = getenv("IK2_KV_PAGED");
+    const bool paged_kv = paged_setting && std::atoi(paged_setting);
+    if (paged_kv && (!g_layer_local || !serve || !serve_maya || g_depth || g_kv_streaming))
+        die("IK2_KV_PAGED requires the two-GPU layer-local Maya server");
+    std::array<ik2::kv_pages::Pool, 2> kv_pools;
+    std::vector<std::unique_ptr<ik2::kv_pages::Range>> kv_live(paged_kv ? 2 * c.n_visit : 0);
+    std::vector<int> kv_owner(kv_live.size());
+    if (paged_kv) {
+        for (int d = 0; d < 2; ++d) {
+            use_dev(d);
+            size_t free = 0, total = 0;
+            CU(cudaMemGetInfo(&free, &total));
+            kv_pools[d].init(d, total);
+        }
+    }
+#else
+    constexpr bool paged_kv = false;
+#endif
     // the visits of a token and their state (FP8 E4M3 or FP16 KV; sliding layers ring-buffered in both CLI and --serve)
     M.V.resize(c.n_visit);
     for (int v = 0; v < c.n_visit; ++v) {
@@ -15986,6 +16008,22 @@ int main(int argc, char** argv) {
                     CU(cudaEventCreateWithFlags(&g_ring_done[s], cudaEventDisableTiming));
                 }
             }
+#ifdef MAYA_IK2_KV_PAGES
+        } else if (paged_kv && (!Ly.sliding || Vi.kv_cap == ctx)) {
+            const size_t bytes = (size_t) Vi.kv_cap * KD * (g_kv_fp8 ? 1 : 2);
+            auto& pool = kv_pools[Ly.dev];
+            const size_t count = pool.count(bytes);
+            // Reserve enough physical pages for one full-size live request before loading the experts.
+            if (pool.add(2 * count) != 2 * count) die("insufficient VRAM for one full paged KV context");
+            for (int i = 0; i < 2; ++i) {
+                kv_live[2 * v + i] = std::make_unique<ik2::kv_pages::Range>(pool, bytes);
+                kv_owner[2 * v + i] = Ly.dev;
+            }
+            auto* k = kv_live[2 * v]->data();
+            auto* v_data = kv_live[2 * v + 1]->data();
+            if (g_kv_fp8) Vi.kc8 = k, Vi.vc8 = v_data;
+            else Vi.kc = reinterpret_cast<uint16_t*>(k), Vi.vc = reinterpret_cast<uint16_t*>(v_data);
+#endif
         } else if (g_kv_fp8) {
             // (a visit's K and V in one allocation, V after K: the driver rounds every allocation up to its own
             //  granule - 2 MiB on NVIDIA - and a sliding visit's 3 MiB twice was 8 MiB of VRAM, 80 MiB a model)
@@ -18320,7 +18358,22 @@ int main(int argc, char** argv) {
             }
             for (auto& D : g_dev) CU(cudaStreamSynchronize(D.s));
         };
+#ifdef MAYA_IK2_KV_PAGES
+        const size_t kv_row_bytes = (size_t) KD * kv_elem_b;
+        auto paged_trim = [&](int pos) {
+            for (int d = 0; d < 2; ++d) {
+                use_dev(d);
+                CU(cudaStreamSynchronize(g_s));
+                for (size_t i = 0; i < kv_live.size(); ++i)
+                    if (kv_live[i] && kv_owner[i] == d)
+                        kv_live[i]->trim(kv_pools[d].count((size_t) pos * kv_row_bytes));
+            }
+        };
+#endif
         auto reset = [&]() {
+#ifdef MAYA_IK2_KV_PAGES
+            if (paged_kv) paged_trim(0);
+#endif
             for (auto& sn : snaps) sn.pos = -1;
             for (int vis = 0; vis < (int) M.V.size(); ++vis) {
                 Layer& Ly = bind_visit(M, vis);
@@ -18361,6 +18414,13 @@ int main(int argc, char** argv) {
                 {nullptr, DeviceFree{0}}, {nullptr, DeviceFree{1}},
             }};
             std::array<size_t, 2> device_bytes{};
+#ifdef MAYA_IK2_KV_PAGES
+            std::array<std::unique_ptr<ik2::kv_pages::Range>, 2> point_pages;
+            std::vector<ik2::kv_pages::Pages> full_pages;
+            std::array<std::unique_ptr<uint8_t[]>, 2> point_host;
+            std::array<std::unique_ptr<uint8_t[]>, 2> full_host;
+            bool in_ram = false;
+#endif
             std::vector<int> tok;                           // the session's tokens up to its snapshot (pos)
             std::vector<uint64_t> sig;
             int pos = 0;
@@ -18395,8 +18455,30 @@ int main(int argc, char** argv) {
                                : 0;
         const char* sc_vram_arg = getenv("IK2_SESSION_CACHE_VRAM_GB");
         const double sc_vram_gb = sc_vram_arg ? std::atof(sc_vram_arg) : 0;
-        const bool sc_vram = sc_vram_gb > 0 && std::isfinite(sc_vram_gb) && g_layer_local && snapshot_vram;
-        if (sc_vram) {
+        const size_t paged_host_budget = paged_kv ? sc_budget : 0;
+        const bool sc_vram = paged_kv || (sc_vram_gb > 0 && std::isfinite(sc_vram_gb) && g_layer_local && snapshot_vram);
+        if (paged_kv) {
+#ifdef MAYA_IK2_KV_PAGES
+            // The active context is backed already. Fill the configured fraction of remaining
+            // space after work buffers, embeddings and the live snapshot ring have been allocated.
+            constexpr size_t reserve = 1ull << 30;
+            const bool limited = sc_vram_gb > 0 && std::isfinite(sc_vram_gb);
+            const double cap = sc_vram_gb * 1073741824.0 / 2;
+            for (int d = 0; d < 2; ++d) {
+                use_dev(d);
+                size_t free = 0, total = 0;
+                CU(cudaMemGetInfo(&free, &total));
+                auto& pool = kv_pools[d];
+                size_t limit = free > reserve ? free - reserve : 0;
+                if (limited) limit = (size_t) std::min((double) limit, cap);
+                const size_t bytes = pool.add(limit / pool.bytes()) * pool.bytes();
+                std::fprintf(stderr, "paged KV: GPU %d preallocated %.2f GiB (%.2f GiB beyond one full context)\n",
+                             d, pool.available() * pool.bytes() / 1073741824.0, bytes / 1073741824.0);
+            }
+            std::fprintf(stderr, "paged KV: inactive sessions may spill to %.2f GiB of RAM\n",
+                         paged_host_budget / 1073741824.0);
+#endif
+        } else if (sc_vram) {
             size_t available = 0;
             for (int d = 0; d < 2; ++d) {
                 use_dev(d);
@@ -18416,7 +18498,8 @@ int main(int argc, char** argv) {
                          g_par > 1 ? "--parallel" : "the K / V cache streamed from RAM");
             sc_budget = 0;
         }
-        if (sc_budget)
+        const bool sc_on = paged_kv || sc_budget != 0;
+        if (sc_budget && !paged_kv)
             std::fprintf(stderr, "session cache: up to %.1f GiB of %s, sessions of %d tokens or more\n",
                          sc_budget / 1073741824.0, sc_vram ? "VRAM across both GPUs" : "host RAM", sc_min);
         auto full_kv = [&](const Layer& Ly) { return !(Ly.sliding && Ly.kv_cap < ctx); };
@@ -18447,11 +18530,20 @@ int main(int argc, char** argv) {
                 Layer& ly = bind_visit(M, (int) l);
                 const int dev = ly.dev;
                 use_dev(dev);
-                auto copy = [&](void* live, uint8_t* parked, size_t bytes) {
-                    CU(cudaMemcpyAsync(save ? parked : live, save ? live : parked, bytes, cudaMemcpyDeviceToDevice, g_s));
-                };
+                cudaMemcpyKind kind = cudaMemcpyDeviceToDevice;
                 uint8_t* base = s.device[dev].get();
-                uint8_t* snapshot = base + 2 * full_bytes * session_full_layers[dev] + point * session_point_bytes[dev];
+                size_t metadata_offset = 2 * full_bytes * session_full_layers[dev];
+#ifdef MAYA_IK2_KV_PAGES
+                if (paged_kv) {
+                    metadata_offset = 0;
+                    base = s.point_pages[dev] ? s.point_pages[dev]->data() : s.point_host[dev].get();
+                    if (!s.point_pages[dev]) kind = save ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice;
+                }
+#endif
+                auto copy = [&](void* live, uint8_t* parked, size_t bytes) {
+                    CU(cudaMemcpyAsync(save ? parked : live, save ? live : parked, bytes, kind, g_s));
+                };
+                uint8_t* snapshot = base + metadata_offset + point * session_point_bytes[dev];
                 uint8_t* conv = snapshot + session_conv_offset[l];
                 for (int i = 0; i < 4; ++i) {
                     copy(sn.h[l * 4 + i], conv, session_conv_bytes[i]);
@@ -18470,7 +18562,26 @@ int main(int argc, char** argv) {
                 }
             }
         };
+#ifdef MAYA_IK2_KV_PAGES
+        size_t paged_host_bytes = 0;
+        auto paged_release = [&](Stash& s) {
+            for (size_t i = 0; i < s.full_pages.size(); ++i) {
+                for (unsigned page : s.full_pages[i]) kv_pools[kv_owner[i]].give(page);
+                s.full_pages[i].clear();
+            }
+            for (int d = 0; d < 2; ++d) {
+                use_dev(d);
+                s.point_pages[d].reset();
+            }
+        };
+#endif
         auto erase_stash = [&](std::list<Stash>::iterator it) {
+#ifdef MAYA_IK2_KV_PAGES
+            if (paged_kv) {
+                if (it->in_ram) paged_host_bytes -= it->bytes;
+                paged_release(*it);
+            }
+#endif
             sc_bytes -= it->bytes;
             return stash.erase(it);
         };
@@ -18480,6 +18591,147 @@ int main(int argc, char** argv) {
                 if (it != keep && (lru == stash.end() || it->used < lru->used)) lru = it;
             return lru;
         };
+#ifdef MAYA_IK2_KV_PAGES
+        auto paged_spill = [&](Stash& s, std::list<Stash>::iterator keep) {
+            if (s.bytes > paged_host_budget) return false;
+            while (paged_host_bytes > paged_host_budget - s.bytes) {
+                auto victim = stash.end();
+                for (auto it = stash.begin(); it != stash.end(); ++it)
+                    if (it != keep && it->in_ram && (victim == stash.end() || it->used < victim->used)) victim = it;
+                if (victim == stash.end()) return false;
+                erase_stash(victim);
+            }
+            const double start = now();
+            const size_t full = (size_t) s.pos * kv_row_bytes;
+            std::array<std::unique_ptr<uint8_t[]>, 2> points, full_buffers;
+            try {
+                for (int d = 0; d < 2; ++d) {
+                    points[d].reset(new uint8_t[s.device_bytes[d]]);
+                    full_buffers[d].reset(new uint8_t[2 * full * session_full_layers[d]]);
+                }
+            } catch (const std::bad_alloc&) {
+                return false;
+            }
+            for (int d = 0; d < 2; ++d) {
+                use_dev(d);
+                CU(cudaMemcpy(points[d].get(), s.point_pages[d]->data(), s.device_bytes[d], cudaMemcpyDeviceToHost));
+                size_t offset = 0;
+                const auto& pool = kv_pools[d];
+                for (size_t i = 0; i < s.full_pages.size(); ++i) {
+                    if (kv_owner[i] != d || !kv_live[i]) continue;
+                    for (size_t j = 0; j < s.full_pages[i].size(); ++j) {
+                        const size_t begin = j * pool.bytes();
+                        CU(cudaMemcpy(full_buffers[d].get() + offset + begin,
+                                      reinterpret_cast<void*>(pool.dma(s.full_pages[i][j])),
+                                      std::min(pool.bytes(), full - begin), cudaMemcpyDeviceToHost));
+                    }
+                    offset += full;
+                }
+            }
+            s.point_host = std::move(points);
+            s.full_host = std::move(full_buffers);
+            paged_release(s);
+            s.in_ram = true;
+            paged_host_bytes += s.bytes;
+            std::fprintf(stderr, "paged KV: spilled %d tokens (%.0f MiB) to RAM in %.0f ms\n",
+                         s.pos, s.bytes / 1048576.0, (now() - start) * 1e3);
+            return true;
+        };
+        auto paged_room = [&](const std::array<size_t, 2>& need, std::list<Stash>::iterator keep) {
+            while (kv_pools[0].available() < need[0] || kv_pools[1].available() < need[1]) {
+                auto victim = stash.end();
+                for (auto it = stash.begin(); it != stash.end(); ++it)
+                    if (it != keep && !it->in_ram && (victim == stash.end() || it->used < victim->used)) victim = it;
+                if (victim == stash.end()) {
+                    if (keep == stash.end() || keep->in_ram || !paged_spill(*keep, keep)) return false;
+                } else if (!paged_spill(*victim, keep)) {
+                    erase_stash(victim);
+                }
+            }
+            return true;
+        };
+        int paged_ready_pos = 0;
+        auto paged_prepare = [&](int pos, std::list<Stash>::iterator keep) {
+            std::array<size_t, 2> need{};
+            for (size_t i = 0; i < kv_live.size(); ++i) {
+                if (!kv_live[i]) continue;
+                const int d = kv_owner[i];
+                const size_t want = kv_pools[d].count((size_t) pos * kv_row_bytes);
+                if (want > kv_live[i]->size()) need[d] += want - kv_live[i]->size();
+            }
+            if (!paged_room(need, keep)) return false;
+            paged_ready_pos = ctx;
+            for (int d = 0; d < 2; ++d) {
+                use_dev(d);
+                const auto& pool = kv_pools[d];
+                const size_t want = pool.count((size_t) pos * kv_row_bytes);
+                paged_ready_pos = (int) std::min((size_t) paged_ready_pos, want * pool.bytes() / kv_row_bytes);
+                for (size_t i = 0; i < kv_live.size(); ++i)
+                    if (kv_live[i] && kv_owner[i] == d) kv_live[i]->grow(want);
+            }
+            return true;
+        };
+        auto paged_save = [&](Stash& s, const std::vector<int>& points, int latest, std::list<Stash>::iterator keep) {
+            paged_trim(s.pos);
+            std::array<size_t, 2> need{};
+            const size_t full = (size_t) s.pos * kv_row_bytes;
+            for (int d = 0; d < 2; ++d) {
+                s.device_bytes[d] = (points.size() + 1) * session_point_bytes[d];
+                s.bytes += s.device_bytes[d] + 2 * full * session_full_layers[d];
+                need[d] = kv_pools[d].count(s.device_bytes[d]);
+            }
+            if (!paged_room(need, keep)) return false;
+            s.full_pages.resize(kv_live.size());
+            for (int d = 0; d < 2; ++d) {
+                use_dev(d);
+                auto& pool = kv_pools[d];
+                s.point_pages[d] = std::make_unique<ik2::kv_pages::Range>(pool, s.device_bytes[d]);
+                s.point_pages[d]->grow(need[d]);
+                for (size_t i = 0; i < kv_live.size(); ++i)
+                    if (kv_live[i] && kv_owner[i] == d) s.full_pages[i] = kv_live[i]->detach(pool.count(full));
+            }
+            for (int i : points) {
+                session_copy_device(s, snaps[i], s.pts.size(), snaps[i].pos, true, false);
+                s.pts.emplace_back();
+                s.pts.back().pos = snaps[i].pos;
+            }
+            session_copy_device(s, snaps[latest], s.pts.size(), s.pos, true, false);
+            for (auto& d : g_dev) CU(cudaStreamSynchronize(d.s));
+            return true;
+        };
+        auto paged_restore = [&](std::list<Stash>::iterator it, int pos) {
+            auto& s = *it;
+            paged_trim(0);
+            if (pos == s.pos && !s.in_ram) {
+                for (int d = 0; d < 2; ++d) {
+                    use_dev(d);
+                    for (size_t i = 0; i < kv_live.size(); ++i)
+                        if (kv_live[i] && kv_owner[i] == d) kv_live[i]->attach(s.full_pages[i]);
+                }
+                return true;
+            }
+            if (!paged_prepare(pos, it)) return false;
+            const size_t full = (size_t) s.pos * kv_row_bytes;
+            const size_t copy = (size_t) pos * kv_row_bytes;
+            for (int d = 0; d < 2; ++d) {
+                use_dev(d);
+                size_t offset = 0;
+                const auto& pool = kv_pools[d];
+                for (size_t i = 0; i < kv_live.size(); ++i) {
+                    if (!kv_live[i] || kv_owner[i] != d) continue;
+                    for (size_t j = 0; j < pool.count(copy); ++j) {
+                        const size_t begin = j * pool.bytes();
+                        const void* src = s.in_ram ? s.full_host[d].get() + offset + begin
+                            : reinterpret_cast<void*>(pool.dma(s.full_pages[i][j]));
+                        CU(cudaMemcpyAsync(kv_live[i]->data() + begin, src, std::min(pool.bytes(), copy - begin),
+                                           s.in_ram ? cudaMemcpyHostToDevice : cudaMemcpyDeviceToDevice, g_s));
+                    }
+                    offset += full;
+                }
+            }
+            return true;
+        };
+#endif
         auto stash_save_device = [&](Stash& s, int latest, std::list<Stash>::iterator keep, bool resume_whole) {
             std::vector<int> points;
             for (int i = 0; i < (int) snaps.size(); ++i)
@@ -18487,6 +18739,9 @@ int main(int argc, char** argv) {
             std::sort(points.begin(), points.end(), [&](int a, int b) { return snaps[a].pos < snaps[b].pos; });
             points.erase(std::unique(points.begin(), points.end(),
                                      [&](int a, int b) { return snaps[a].pos == snaps[b].pos; }), points.end());
+#ifdef MAYA_IK2_KV_PAGES
+            if (paged_kv) return paged_save(s, points, latest, keep);
+#endif
             std::array<size_t, 2> free{}, evictable{};
             for (int d = 0; d < 2; ++d) {
                 use_dev(d);
@@ -18561,12 +18816,12 @@ int main(int argc, char** argv) {
             sc_bytes += s.bytes;
             std::fprintf(stderr, "session cache: put aside %d tokens (%.0f MiB) in %.0f ms; %zu sessions, %.1f GiB%s\n",
                          s.pos, s.bytes / 1048576.0, (now() - ts) * 1e3, stash.size() + 1, sc_bytes / 1073741824.0,
-                         sc_vram ? " VRAM" : "");
+                         paged_kv ? " paged" : sc_vram ? " VRAM" : "");
             stash.push_back(std::move(s));
         };
         // the session on the GPU (its latest snapshot) into the cache; `keep`: an entry not to evict or replace
         auto stash_put = [&](std::list<Stash>::iterator keep, bool resume_whole = false) {
-            if (!sc_budget) return;
+            if (!sc_on) return;
             int b = -1;
             for (int i = 0; i < (int) snaps.size(); ++i)
                 if (snaps[i].pos >= 0 && (b < 0 || snaps[i].pos > snaps[b].pos)) b = i;
@@ -18708,6 +18963,15 @@ int main(int argc, char** argv) {
                 if (q.pos == p) pt = &q;
             if (!whole && !pt) die("session cache: no point at " + std::to_string(p));
             lend_check(M, p);   // (experts lent the K / V rows it writes given back first)
+#ifdef MAYA_IK2_KV_PAGES
+            if (paged_kv && !paged_restore(it, p)) {
+                reset();
+                return 0;
+            }
+            const bool from_ram = paged_kv && s.in_ram;
+#else
+            constexpr bool from_ram = false;
+#endif
             const int si = snap_next;
             Snap& sn = snaps[si];
             snap_next = (snap_next + 1) % (int) snaps.size();
@@ -18715,7 +18979,7 @@ int main(int argc, char** argv) {
             const size_t row_b = (size_t) KD * kv_elem_b;
             if (sc_vram) {
                 const size_t point = whole ? s.pts.size() : (size_t) (pt - s.pts.data());
-                session_copy_device(s, sn, point, p, false, true);
+                session_copy_device(s, sn, point, p, false, !paged_kv);
             } else for (size_t l = 0; l < M.V.size(); ++l) {   // (l: a visit)
                 Layer& Ly = bind_visit(M, (int) l);
                 use_dev(Ly.dev);
@@ -18780,7 +19044,8 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "session cache: took up %d tokens%s in %.0f ms; %zu sessions, %.1f GiB %s%s\n", p,
                          whole ? "" : (" (of " + std::to_string(s.pos) + ": the request leaves it there)").c_str(),
                          (now() - ts) * 1e3, stash.size(), sc_bytes / 1073741824.0, whole ? "left" : "kept",
-                         sc_vram ? " in VRAM" : "");
+                         paged_kv ? (from_ram ? " from RAM" : whole ? " remapped in VRAM" : " from a VRAM checkpoint")
+                                  : sc_vram ? " in VRAM" : "");
             return p;
         };
         auto parse_ints = [](const std::string& t) {
@@ -19687,7 +19952,7 @@ int main(int argc, char** argv) {
             }
             auto hsig = [&](size_t i) { return i < hist_sig.size() ? hist_sig[i] : (uint64_t) 0; };
             while (L < hist.size() && L < ids.size() && hist[L] == ids[L] && hsig(L) == sig[L]) ++L;
-            if (sc_budget && !stash.empty()) {
+            if (sc_on && !stash.empty()) {
                 // what the session on the GPU gives this request (a continuation, or a snapshot to go back to)
                 // against the cached session it starts with: the longer one goes on
                 size_t here = 0;
@@ -19728,6 +19993,10 @@ int main(int argc, char** argv) {
                     reset(), L = 0;
                 }
             }
+#ifdef MAYA_IK2_KV_PAGES
+            if (paged_kv && !paged_prepare((int) ids.size(), stash.end()))
+                die("paged KV could not back an admitted prompt");
+#endif
             const int cached = (int) L;
             // Checkpoints on a long read (IK2_CHECKPOINTS=N tokens; unset / 0: none - #1396): a snapshot at the end of
             // a prompt pass every N tokens or more, the latest kCk of them, so that a later request that leaves this
@@ -19933,6 +20202,20 @@ int main(int argc, char** argv) {
                     break;
                 }
                 if (i + 1 == max_new) break;
+#ifdef MAYA_IK2_KV_PAGES
+                if (paged_kv) {
+                    // Leave room for the longest burst before launching the graph. Grow only
+                    // when decode approaches a page boundary, regardless of the output limit.
+#if CUDART_VERSION >= 13000
+                    const int ahead = std::min(ik2::decode_burst::kMaxSteps, max_new - i - 1);
+#else
+                    constexpr int ahead = 1;
+#endif
+                    const int needed = (int) hist.size() + ahead;
+                    if (needed > paged_ready_pos && !paged_prepare(needed, stash.end()))
+                        die("paged KV could not grow for decode");
+                }
+#endif
 #if !defined(MAYA_GPU_PORTABLE) && CUDART_VERSION >= 13000
                 const ik2::decode_burst::Result* burst = nullptr;
                 if (temp <= 0 && !req_spec && !was_opening && !tc.on() && !spec_on &&
