@@ -823,6 +823,36 @@ void read_slice(const Glm5Model::Shard& sh, uint64_t off, size_t len, uint8_t* d
 #endif
 }
 
+// [off, off + len) of a shard through its buffered fd: MAYA_GLM_TP_SLICE_READ=2's down reads. Here the page cache
+// is the point, not something to dodge - all members stream the same whole-down spans in the same file order and
+// it serves everyone after the first touch; whoever finishes a batch last evicts its spans (fast_warm), so the
+// cache never grows past a batch on a host whose RAM is mostly the pinned tiers. The mapping as the fallback,
+// like read_slice's (its pages are the same cached ones).
+void read_slice_cached(const Glm5Model::Shard& sh, uint64_t off, size_t len, uint8_t* dst) {
+#ifndef _WIN32
+    size_t done = 0;
+    while (done < len) {
+        const ssize_t r = pread(sh.fd, dst + done, len - done, (off_t) (off + done));
+        if (r <= 0) {
+            if (sh.base == nullptr) {   // the views went after the load (pack_release_views): nothing to fall back to
+                std::fprintf(stderr, "glm fast: a cached expert read of %s failed - MAYA_GLM_KEEP_MAP=1 keeps the "
+                                     "mapping to fall back to\n", sh.path.c_str());
+                std::abort();
+            }
+            std::memcpy(dst + done, sh.base + off + done, len - done);
+            return;
+        }
+        done += (size_t) r;
+    }
+#else   // no posix_fadvise to keep it bounded: the load runs mode 1's shape here (tp_slice_mode)
+    if (sh.base == nullptr) {
+        std::fprintf(stderr, "glm fast: a cached expert read of %s has no mapping\n", sh.path.c_str());
+        std::abort();
+    }
+    std::memcpy(dst, sh.base + off, len);
+#endif
+}
+
 }  // namespace glmfast
 
 using glmfast::read_slice;
@@ -5388,6 +5418,12 @@ bool Glm5Model::fast_warm(std::string& err) {
     for (const auto& j : jobs) total_bytes += F->L[(size_t) j.il].blob;
     int last_pct = -1;
     std::vector<glmwarm::Piece> pc;   // glm-dsa B8.1: a file-order batch's reads
+#ifdef __linux__   // MAYA_GLM_TP_SLICE_READ=2: the members' identical whole-down reads dedup in the page cache
+    const bool tps_down_cached = tp_on() && glmfast::tp_slice_mode() >= 2;
+#else
+    const bool tps_down_cached = false;   // no posix_fadvise: mode 2 runs mode 1's shape (tp_slice_mode)
+#endif
+    if (tps_down_cached) glmfast::tp_warm_batches((jobs.size() + 7) / 8);   // one arrival counter per batch
     for (size_t b = 0; b < jobs.size(); b += 8) {
         const int nb = (int) std::min<size_t>(8, jobs.size() - b);
         const auto piece = [&](int job) {   // (glm-dsa B8.1: named - the file-order warm-up calls it too)
@@ -5411,8 +5447,10 @@ bool Glm5Model::fast_warm(std::string& err) {
                     if (role != 2) {
                         const glmfast::TpSliceRange& tr = role == 0 ? r[0] : r[1];
                         read_slice(sh, so + tr.src_off, tr.len, base + tr.dst_off);
-                    } else
-                        read_slice(sh, so, Ly.src_dn, base + 2 * Ly.src_gu);
+                    } else if (tps_down_cached)   // =2: the whole span through the buffered fd - four members stream
+                        glmfast::read_slice_cached(sh, so, Ly.src_dn, base + 2 * Ly.src_gu);   // it in file order and
+                    else                                                                // the disk serves the span
+                        read_slice(sh, so, Ly.src_dn, base + 2 * Ly.src_gu);           // once (evicted below)
                     return;
                 }
                 read_slice(sh, so, role == 2 ? Ly.src_dn : Ly.src_gu,
@@ -5457,6 +5495,22 @@ bool Glm5Model::fast_warm(std::string& err) {
         } else {
             F->workers->run(nb * 3, piece);
         }
+#ifdef __linux__
+        // MAYA_GLM_TP_SLICE_READ=2: the last member through the batch drops its staged down spans from the page
+        // cache - no disk read of them remains anywhere (the bytes now sit in the members' staging, uploaded
+        // below), and a host whose RAM is mostly the pinned tiers must not accumulate the warm-up's pages.
+        if (tps_down_cached && glmfast::tp_warm_batch_last(b / 8, tp_.n))
+            for (int k = 0; k < nb; ++k) {
+                const Job& J = jobs[b + (size_t) k];
+                const auto& nl = pack_layers_[(size_t) J.il];
+                if (nl.x_cb >= 0) continue;   // EXL3 experts: fast_read_expert_x3 read those, not this fd
+                const Shard& dsh = pack_shards_[(size_t) nl.down_shard];
+                const uint64_t dn = F->L[(size_t) J.il].src_dn;
+                const uint64_t a0 = (nl.down_off + (uint64_t) J.e * dn) & ~(uint64_t) 4095,
+                               a1 = (nl.down_off + ((uint64_t) J.e + 1) * dn + 4095) & ~(uint64_t) 4095;
+                if (dsh.fd >= 0) posix_fadvise(dsh.fd, (off_t) a0, (off_t) (a1 - a0), POSIX_FADV_DONTNEED);
+            }
+#endif
         for (int k = 0; k < nb; ++k) {
             const Job& J = jobs[b + (size_t) k];
             if (tp_on()) {

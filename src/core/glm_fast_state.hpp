@@ -1261,6 +1261,23 @@ int tp_gate_up_ranges(const Glm5Model::FastState::Layer& Ly, TpSliceRange out[2]
 void tp_down_extract(const uint8_t* src, uint8_t* dst, const Glm5Model::FastState::Layer& Ly, int n_embd);
 /// MAYA_GLM_TP_SLICE_READ=1: the warm reads take the ranges above instead of staging whole experts per member.
 bool tp_slice_reads();
+/// The value of MAYA_GLM_TP_SLICE_READ clamped to 0..2: 1 is the shape above, 2 additionally reads the down
+/// projection through the shards' buffered fd (read_slice_cached) so the four members' identical whole-down
+/// spans dedup in the page cache and the disk fetches them once. Linux only; elsewhere 2 runs 1's shape.
+int tp_slice_mode();
+/// [off, off + len) of a shard through its buffered fd (the mapping as the fallback, like read_slice): mode 2's
+/// down reads. Each span is evicted when the last member finishes the batch that read it (tp_warm_batch_last),
+/// so the cache never grows past a batch on a host whose RAM is mostly the pinned tiers - the swap risk that
+/// puts every other expert read through O_DIRECT (glm_fast_path.cu).
+void read_slice_cached(const Glm5Model::Shard& sh, uint64_t off, size_t len, uint8_t* dst);
+/// Mode 2's warm-up batch counters: tp_warm_reset belongs to the load before any member starts;
+/// one member calls tp_warm_batches(nb) once the batch count is known (all members agree on it), and
+/// tp_warm_batch_last(bi, n) bumps batch bi's counter, returning true exactly once per batch - for the
+/// member that finishes it last, which then evicts the batch's spans. It never waits on the others, so
+/// it cannot deadlock the workers' pool; a diverged count (bi >= nb) says false and the load's sweep evicts.
+void tp_warm_batches(size_t nb);
+bool tp_warm_batch_last(size_t bi, int n);
+void tp_warm_reset();
 }  // namespace glmfast
 
 // KV streaming (Glm5Model::kv_stream_setup): per DSA layer of this part (the NextN block's too), its latent cache in
