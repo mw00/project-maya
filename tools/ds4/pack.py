@@ -355,8 +355,8 @@ def main() -> int:
             h = json.loads(f.read(n))
         for k, v in h.items():
             if k != "__metadata__":
-                a, b = v["data_offsets"]
-                st.t[k] = (dense.name, v["dtype"], tuple(v["shape"]), 8 + n + a, b - a)
+                lo, hi = v["data_offsets"]
+                st.t[k] = (dense.name, v["dtype"], tuple(v["shape"]), 8 + n + lo, hi - lo)
         if dense.name not in st.files:
             st.files.append(dense.name)
     # (an FP8 tensor the EXL3 set also has quantized is not the pack's: the Engram tables' shards from DeepSeek's repo
