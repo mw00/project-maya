@@ -18397,6 +18397,8 @@ int main(int argc, char** argv) {
         std::vector<uint64_t> hist_sig;   // a picture row's hash at its position (shorter than hist: the rest are tokens)
         std::vector<float> last;
         double t_exp = 0;
+        const char* pfx_min_env = getenv("IK2_PFX_SHORT_MIN");
+        const int layer_prefill_min = pfx_min_env ? std::clamp(std::atoi(pfx_min_env), 2, 65) : 65;
         // Snapshots of every short conv's history and sliding-layer KV windows at the end of a
         // request's prompt (before its generation): an agent's next turn usually agrees with the last one up to
         // there and no further (the model's own reply comes back re-rendered, its thinking dropped), so the state
@@ -19912,7 +19914,7 @@ int main(int argc, char** argv) {
                     const double pf_t0 = now();
                     std::swap(g_img, r.img);
 #ifdef MAYA_IK2_KV_PAGES
-                    if (layer_pipeline && n > 64) {
+                    if (layer_pipeline && n >= layer_prefill_min) {
                         auto cross = [&] {
                             // GPU 0 has handed off the prompt. Fill its decode stage
                             // while GPU 1 consumes the prompt on its own work stream.
@@ -20310,7 +20312,8 @@ int main(int argc, char** argv) {
             if (L < ids.size()) {
                 const int T_sup = g_dev[0].W.T_sup;
                 const int sub_chunk = std::min(g_dev[0].W.Tm, 512);
-                if (T_sup > 0 && (n_gpu == 1 || dual() || g_layer_local) && (int) (ids.size() - L) > 64) {
+                const int min_rows = g_layer_local ? layer_prefill_min : 65;
+                if (T_sup > 0 && (n_gpu == 1 || dual() || g_layer_local) && (int) (ids.size() - L) >= min_rows) {
                     BigScratch bs;
                     const int T_pass = g_layer_local ? T_sup
                         : big_begin(M, g_dev[0].W, dev_cache(0), (int) (ids.size() - L), (int) ids.size(), bs);
