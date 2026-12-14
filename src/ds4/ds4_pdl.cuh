@@ -199,3 +199,23 @@ inline void raw_launch(void (*kernel)(P...), dim3 grid, dim3 block, size_t smem,
 #endif  // !MAYA_DS4_IQ_ONLY
 
 }  // namespace maya::ds4
+
+// a block's barrier after shared values set by its first threads and read by all, where nothing else stands between
+// (sparse_attn_packed_kernel's m_run_s / den_s for a row of no candidates): on Intel the other warps otherwise read
+// shared memory before those threads write it (measured: NaN in kv pack's "empty rows" case, 7 of 20 runs).  CUDA and
+// HIP: nothing, as before.
+#if defined(MAYA_USE_SYCL)
+#define DS4_INIT_SYNC() __syncthreads()
+#else
+#define DS4_INIT_SYNC() ((void) 0)
+#endif
+
+// xfer_put_kernel's fence before its block count (a TP 2 all-reduce's put into host-mapped rows): CUDA and HIP every
+// thread's own system fence, as before; on Intel the block's barrier first and one system fence by its first thread,
+// which orders the block's stores (the barrier) and pushes them out (the fence) - every thread's own was one system
+// fence each of 256 a block. A trial: TP 2's puts took 0.40 ms each under MAYA_SYCL_PROF=2
+#if defined(MAYA_USE_SYCL)
+#define DS4_PUT_FENCE() do { __syncthreads(); if (threadIdx.x == 0) __threadfence_system(); } while (0)
+#else
+#define DS4_PUT_FENCE() __threadfence_system()
+#endif

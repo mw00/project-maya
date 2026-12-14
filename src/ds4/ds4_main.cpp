@@ -358,7 +358,10 @@ struct Lookup {
     double draft_ms = 0.0;                               // a draft()'s time (EMA)
     int t_mtp = 1;                                       // the last drafted window's tokens (trust's comparison)
     int trust_req = -1;                                  // the request's lookup_trust key (-1: MAYA_DS4_LOOKUP_TRUST)
-    Lookup(int min_match, int max_t, size_t cap) : sfx(min_match, 64, cap), policy(max_t), buf((size_t) max_t) {}
+    int min_match = 3;                                   // (a --parallel conversation's own history is made alike)
+    size_t cap = 0;
+    Lookup(int min_match_, int max_t, size_t cap_)
+        : sfx(min_match_, 64, cap_), policy(max_t), buf((size_t) max_t), min_match(min_match_), cap(cap_) {}
     void start(const std::vector<int32_t>& ctx) {   // a request's history: what the state has consumed
         sfx.reset();
         sfx.append(ctx.data(), ctx.size());
@@ -2318,6 +2321,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             std::vector<int> got;             // a round's tokens still to write, the last first
             maya::ds4::LogprobRow tok_lp;   // (logprobs=<k>: tok's row, and got's rows as got)
             std::vector<maya::ds4::LogprobRow> got_lp;
+            // MAYA_DS4_LOOKUP_PAR=1: its own prompt lookup history (made at its first round beside another answer:
+            // what its conversation consumed, then every token it writes), for its windows in a round of several
+            std::unique_ptr<maya::spec::SuffixDrafter> sfx;
         };
         const int nseq = m.seq_count();
         std::vector<long long> seq_rid((size_t) nseq, -1);   // the request in each conversation (-1: idle)
@@ -2373,6 +2379,18 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         std::atomic<long long> lines_posted{0};
         long long lines_taken = 0;
         long long lk_owner = -1;           // the request the prompt lookup's history follows (its rounds alone)
+        // MAYA_DS4_LOOKUP_PAR=1: the prompt lookup beside other requests too (off: a request alone only).  A request
+        // answering alone while another's prompt is read takes the lookup as with no other request (its history the
+        // one above follows); in a round of several answers, each one with the lookup on proposes from its own
+        // history (Act::sfx) and its DSpark drafts give way to the lookup's where the draft policy picks them as alone
+        // - in the rows the others' windows leave, every draft still verified (verify_multi), so the tokens are the
+        // model's.  Not with DS4_DRAFT_COST (its plan sets the rows in all)
+        const bool lookup_par = [&] {
+            const char* v = read_env("MAYA_DS4_LOOKUP_PAR");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        if (lookup_par && lk != nullptr)
+            std::fprintf(stderr, "maya ds4 serve: prompt lookup beside other requests too (MAYA_DS4_LOOKUP_PAR)\n");
         // the Monitor's counters: over everything written since the engine was last idle
         double busy_t1 = 0;
         long long busy_n = 0, busy_io = -1;
@@ -2742,6 +2760,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     ++a.produced;
                     ++busy_n;
                     if (lk && lk_owner == a.r.rid) lk->sfx.append(a.tok);
+                    if (a.sfx) a.sfx->append(a.tok);
                     if (a.in_think && a.tok == a.r.think_end) a.in_think = false;
                     else if (a.in_think && a.r.soft_check(a.tok, a.produced)) a.r.soft_hit = true;
                     bool eos_tok = false;
@@ -2817,7 +2836,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 else if (a.in_think)
                     room = (int) a.r.soft_room(std::min<long long>(room, a.r.think_budget - a.produced), a.produced);
                 // (the prompt lookup alone only: its history follows one request)
-                Lookup* L = a.r.lookup == 0 || acts.size() > 1 ? nullptr : lk;
+                Lookup* L = a.r.lookup == 0 || (acts.size() > 1 && !lookup_par) ? nullptr : lk;
                 if (L != nullptr && lk_owner != a.r.rid) {   // (its history: what it consumed, then the token written)
                     L->start(m.tokens());
                     L->sfx.append(a.tok);
@@ -2929,6 +2948,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                         bind(dsv[(size_t) j]);
                         failed = !m.draft(dys[(size_t) j], drafts[(size_t) dix[(size_t) j]], confs[(size_t) dix[(size_t) j]], err);
                     }
+                // (MAYA_DS4_LOOKUP_PAR: each one's first draft made, before the cut - the lookup is weighed against it)
+                std::vector<int> firsts((size_t) nn, -1);
+                for (int i = 0; i < nn && !failed; ++i)
+                    if (!drafts[(size_t) i].empty()) firsts[(size_t) i] = drafts[(size_t) i][0];
                 // DS4_DRAFT_COST: each drafting request's drafts under its floor (their chain from the drafter's
                 // acceptance table), planned together at the measured time of a step of nn requests by its rows in
                 // all; a request with its own dspark_cum keeps its cut, beside the plan as one that does not draft
@@ -2991,6 +3014,41 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                         any = any || prow[j] > 1;
                     }
                 }
+                // MAYA_DS4_LOOKUP_PAR: the prompt lookup's drafts in place of DSpark's where the draft policy picks
+                // them, as round() picks them alone (DSpark's first draft the lookup's first; no drafter this round:
+                // against a plain step) - within the rows the others' windows leave (verify_max() in all), not only
+                // its even share: an edit's long matches are where the lookup wins
+                std::vector<char> from_lk((size_t) nn, 0);
+                int rows_used = 0;
+                for (int i = 0; i < nn; ++i) rows_used += 1 + (int) drafts[(size_t) i].size();
+                for (int i = 0; lookup_par && lk != nullptr && sp == nullptr && !failed && i < nn; ++i) {
+                    Act& a = *need[(size_t) i];
+                    const int own = 1 + (int) drafts[(size_t) i].size();
+                    const int lroom = std::min(room_all[(size_t) i], m.verify_max() - (rows_used - own));
+                    if (a.r.lookup == 0 || closing[(size_t) i] || lroom < 2) continue;
+                    if (!a.sfx) {   // (its history: what its conversation consumed, then the token written)
+                        a.sfx = std::make_unique<maya::spec::SuffixDrafter>(lk->min_match, 64, lk->cap);
+                        const std::vector<int32_t>& h = m.seq_tokens(a.seq);
+                        a.sfx->append(h.data(), h.size());
+                        a.sfx->append(a.tok);
+                    }
+                    std::vector<int32_t> lb((size_t) (lroom - 1));
+                    const int k = a.sfx->propose(lroom - 1, lb.data());
+                    if (k <= 0) continue;
+                    const int match = a.sfx->last_match();
+                    std::vector<int>& d = drafts[(size_t) i];
+                    maya::spec::DraftPolicy::Pick pk;
+                    if (tried[(size_t) i]) {
+                        if (firsts[(size_t) i] != lb[0]) continue;
+                        pk = lk->policy.choose((int) d.size() + 1, k, match);
+                    } else
+                        pk = lk->policy.choose(1, k, match);
+                    if (!pk.lookup || pk.t < 2) continue;
+                    d.assign(lb.begin(), lb.begin() + std::min(pk.t - 1, k));
+                    rows_used += (int) d.size() + 1 - own;
+                    from_lk[(size_t) i] = 1;
+                    any = true;
+                }
                 if (failed) cancel_all();
                 else if (!any) {
                     std::vector<int> sv, tv;
@@ -3037,7 +3095,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                                 break;
                             }
                             stepped = i == nn - 1;   // (every verdict taken)
-                            if (dc != nullptr && !d.empty()) dc->alone.observe_drafts(confs[(size_t) i].data(), (int) d.size(), acc);
+                            if (dc != nullptr && !d.empty() && !from_lk[(size_t) i])
+                                dc->alone.observe_drafts(confs[(size_t) i].data(), (int) d.size(), acc);
+                            if (from_lk[(size_t) i]) {   // (#590's split at DONE: the lookup's own rounds and drafts)
+                                ++a.lk_win;
+                                a.lk_off += (long long) d.size();
+                                a.lk_acc += acc;
+                            }
                             a.counter += (unsigned long long) acc + 1;
                             a.d_off += (long long) d.size();
                             a.d_acc += acc;

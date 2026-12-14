@@ -71,6 +71,28 @@ inline bool route_clear(double lane_entries, double lane_calls, double stream_mb
 #undef near
 #endif
 
+// ---- what the Intel pass (tools/intel_src_pass.py, LINE_PATCH of ds4_iq.cu) names in ds4_iq.cu, for every build that
+// compiles that file: maya-ds4, and maya-hy4 with its tests (MAYA_DS4_IQ_ONLY).
+// A warp sum's xor shuffle in the order written (ds4_iq.cu's lanes_sum, by tools/intel_src_pass.py): IGC's
+// SubGroupReductionPattern (no switch to turn it off) replaces a chain of float xor shuffles and adds with a sub-group
+// reduction in its own order, which for a 16-lane cluster is xor 1, 2, 4, 8, not the 8, 4, 2, 1 CUDA runs.  The pattern
+// wants the add to take the shuffle itself; the value moved as its integer bits is the same value and is not matched.
+template <int M>
+inline float ds4_lane_xor_bits(float v) {
+    return __builtin_bit_cast(float, ::maya::sycl_compat::shfl_xor(__builtin_bit_cast(unsigned, v), (unsigned) M));
+}
+// The prompt sets' light kernels on the hardware's dp4a (DS4_XMX_LIGHT) are maya-ds4's
+// (include/maya/sycl_compat/ds4/ds4_xmx_light.h); maya-hy4 keeps them off: the compat layer's __dp4a, as before.
+#if defined(MAYA_DS4_IQ_ONLY) && !defined(MAYA_DS4_XMX_LIGHT)
+namespace maya::sycl_compat::ds4 {
+inline bool xmx_light_on() { return false; }
+template <bool HW>
+inline int light_dp4a(int a, int b, int c) {
+    return __dp4a(a, b, c);
+}
+}  // namespace maya::sycl_compat::ds4
+#endif
+
 // ---- the kernel tests' streams (MAYA_HY4_SYCL_LEGACY_SYNC: set for the two test targets alone, never for maya-hy4)
 // CUDA's legacy default stream: a stream made by cudaStreamCreate (a "blocking" one) is waited for by cudaMemcpy,
 // cudaMemset and cudaDeviceSynchronize.  The tests rely on it (a result copied back right after the kernels on their

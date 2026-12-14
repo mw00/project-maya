@@ -426,8 +426,9 @@ starts it again right away.
   Linux through WSL2; `START-MAYA.bat` / `./setup.sh` picks it by itself on a PC without an NVIDIA or supported AMD card
   (`--backend intel`). It needs Intel's oneAPI DPC++/C++ compiler; oneMKL from the same installer gives full prompt-reading speed (optional) - see the
   v1.1.90, v1.1.93, v1.1.94 and v1.2.1 entries in [CHANGELOG.md](CHANGELOG.md). Integrated Intel graphics are not supported. Tested by us on one Arc B580.
-  The other models on Intel: not yet; a community report of the Maya-XS DeepSeek GGUFs on llama.cpp's SYCL backend:
-  [docs/INTEL_ARC.md](docs/INTEL_ARC.md).
+  DeepSeek-V4.1-Flash · Maya-XS runs on Arc Pro B-series cards on native Linux, one card or several, built from source
+  (experimental, not in the setup yet; measured on four B70s): [docs/INTEL_ARC.md](docs/INTEL_ARC.md). The other models on
+  Intel: not yet.
 - **Updating:** the page's **Settings › About and updates**, or `git pull` then `./setup.sh`. The model isn't downloaded again.
 - **Model files downloaded another way** (a download manager, another PC, a Hugging Face cache): `./maya.sh --import-model FOLDER`
   finds Maya's files in FOLDER by size and checksum, whatever they are called, and moves them into place (`--copy` when

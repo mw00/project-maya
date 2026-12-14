@@ -2390,7 +2390,7 @@ __global__ void __launch_bounds__(kThreads) sparse_attn_packed_kernel(const floa
     if (threadIdx.x < G) {
         m_run_s[threadIdx.x] = -1e30f;
         den_s[threadIdx.x] = 0.0f;
-    }
+    }   DS4_INIT_SYNC();   // (Intel: the other warps read m_run_s / den_s only past a barrier - an empty row has none)
     float o0[G], o1[G];
 #pragma unroll
     for (int g = 0; g < G; ++g) o0[g] = o1[g] = 0.0f;
@@ -3066,7 +3066,7 @@ __global__ void ring_restore_batch_kernel(const RingBatch b, long long p0, int n
     for (size_t i = threadIdx.x; i < rb; i += blockDim.x) row[i] = src[i];
 }
 
-__global__ void comp_restore_batch_kernel(const CompBatch b, long long p0, int keep, int d) {
+template <int N> __global__ void comp_restore_batch_kernel(const CompBatchN<N> b, long long p0, int keep, int d) {
     pdl_wait();
     pdl_trigger();
     const int li = blockIdx.x, R = b.ratio[li];
@@ -3255,7 +3255,7 @@ __global__ void markov_pick_kernel(const unsigned* slots, int nm, unsigned seq, 
     __shared__ int si[256];
     if ((int) threadIdx.x < nm) {   // (each member's slot read by a thread of its own: host memory, a PCIe round trip each)
         while ((int) (*(volatile const unsigned*) (slots + (size_t) threadIdx.x * 4 + 2) - seq) < 0) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700) || defined(MAYA_USE_SYCL)   // (Intel: the nap is the fence that lets the load see the write)
             __nanosleep(32);
 #endif
         }
@@ -3725,7 +3725,7 @@ __global__ void wait_seq_kernel(const unsigned* seq_ptr, unsigned seq) {
     pdl_wait();
     if (threadIdx.x != 0) return;
     while (*(volatile const unsigned*) seq_ptr != seq) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700) || defined(MAYA_USE_SYCL)   // (Intel: the nap is the fence that lets the load see the write)
         __nanosleep(200);
 #endif
     }
@@ -3742,7 +3742,7 @@ __global__ void __launch_bounds__(256) wait_seq_pf_kernel(const unsigned* seq_pt
     if (blockIdx.x == 0) {
         if (threadIdx.x != 0) return;
         while (*(volatile const unsigned*) seq_ptr != seq) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700) || defined(MAYA_USE_SYCL)   // (Intel: the nap is the fence that lets the load see the write)
             __nanosleep(200);
 #endif
         }
@@ -3780,7 +3780,7 @@ __global__ void __launch_bounds__(256) helper_take_kernel(const Req* req, unsign
     if (threadIdx.x == 0) {   // (the request in host-mapped memory: read as the host's answers are, volatile)
         unsigned v;
         while ((int) ((v = *(volatile const unsigned*) &req->seq) - seq) < 0 && *(volatile const unsigned*) quit == 0u) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700) || defined(MAYA_USE_SYCL)   // (Intel: the nap is the fence that lets the load see the write)
             __nanosleep(200);
 #endif
         }
@@ -3860,7 +3860,7 @@ __global__ void __launch_bounds__(kThreads) xfer_put_kernel(const Xfer x, unsign
     pdl_trigger();
     xfer_copy(x, false);
     if (flag == nullptr) return;
-    __threadfence_system();
+    DS4_PUT_FENCE();
     __syncthreads();
     if (threadIdx.x == 0 && atomicAdd(cnt, 1u) == gridDim.x - 1) {
         *cnt = 0u;
@@ -3871,7 +3871,7 @@ __global__ void __launch_bounds__(kThreads) xfer_put_kernel(const Xfer x, unsign
 
 __device__ __forceinline__ void wait_at_least(const unsigned* flag, unsigned seq) {
     while ((int) (*(volatile const unsigned*) flag - seq) < 0) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700) || defined(MAYA_USE_SYCL)   // (Intel: the nap is the fence that lets the load see the write)
         __nanosleep(100);
 #endif
     }
@@ -5677,7 +5677,20 @@ void ring_restore_batch(const RingBatch& b, int64_t p0, int n, int keep, int T, 
                    kv_row_bytes(kKvFp8, d));
 }
 void comp_restore_batch(const CompBatch& b, int64_t p0, int keep, int d, cudaStream_t s) {
-    if (b.n > 0) pdl_launch(comp_restore_batch_kernel, b.n, kThreads, 0, s, b, (long long) p0, keep, d);
+#if defined(MAYA_USE_SYCL)   // (Intel: at most 2048 bytes of kernel arguments, a CompBatch is 2828 - halves of it, a block a layer as one launch)
+    constexpr int H = kMaxRingBatch / 2;
+    for (int l0 = 0; l0 < b.n; l0 += H) {
+        CompBatchN<H> h;
+        h.n = std::min(H, b.n - l0);
+        for (int i = 0; i < h.n; ++i) {
+            h.kv_state[i] = b.kv_state[l0 + i], h.score_state[i] = b.score_state[l0 + i], h.snap[i] = b.snap[l0 + i];
+            h.kv[i] = b.kv[l0 + i], h.score[i] = b.score[l0 + i], h.ratio[i] = b.ratio[l0 + i];
+        }
+        pdl_launch(comp_restore_batch_kernel<H>, h.n, kThreads, 0, s, h, (long long) p0, keep, d);
+    }
+#else
+    if (b.n > 0) pdl_launch(comp_restore_batch_kernel<kMaxRingBatch>, b.n, kThreads, 0, s, b, (long long) p0, keep, d);
+#endif
 }
 void hc_mean(const float* h, int T, int hc, int dim, float* out, long long out_stride, cudaStream_t s) {
     pdl_launch(hc_mean_kernel, dim3(cdiv(dim, kThreads), T), kThreads, 0, s, h, hc, dim, out, out_stride);

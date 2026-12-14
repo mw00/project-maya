@@ -1,6 +1,9 @@
 // src/ik2/ik2_kernels.cu - maya-ik2's kernels (the interface and the conventions: ik2_kernels.cuh).
 #include "ik2_kernels.cuh"
 #include "ik2_iq_tables.h"
+#ifdef MAYA_USE_SYCL
+#include <sycl/ext/intel/experimental/grf_size_properties.hpp>   // (oneAPI 2026.1: sycl.hpp does not bring grf_size in)
+#endif
 
 #include <cuda_fp16.h>
 #ifndef MAYA_USE_HIP

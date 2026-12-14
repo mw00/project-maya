@@ -649,14 +649,35 @@ __device__ __forceinline__ float q8_words_g(const uint8_t* __restrict__ p, int* 
     return __half2float(__ushort_as_half((uint16_t) (p[0] | p[1] << 8)));
 }
 
+// CUDA's signed __dp4a; on Intel with HW the hardware's dp4a (ds4_xmx_light.h, DS4_XE_DP4A=0 restores), else as before
+#if DS4_XE_HW
+#define DS4_DP4A(HW, a, b, c) ::maya::sycl_compat::ds4::light_dp4a<HW>((a), (b), (c))
+#else
+#define DS4_DP4A(HW, a, b, c) __dp4a((a), (b), (c))
+#endif
+
 // grid (max rows / 8, jobs): a Q8_0 matrix's rows against the jobs' int8 activations (q8_quant's: activation c of job
 // j at xq + c k, its scales at xd + c k / 32) - a warp a row, a lane a block a step, the blocks staged (ST) or read
-template <int NC, bool ST>
-__global__ void __launch_bounds__(kThreads) q8_mv_kernel(const BfJobs J) {
+// JS: the jobs' form - BfJobs, or (Intel, DS4_XE_MVJOB) XeQ8Jobs: 64 bytes a job where BfJob is 88 (the kernel indexes
+// them at run time, so every thread copies the whole argument to private memory first - read in IGC's output)
+struct XeQ8Job {
+    const void* w;
+    const int8_t* xq;
+    const float* xd;
+    float* y;
+    const float* bias;
+    int ld, k, n, ncol, ycs;
+    float alpha;
+};
+struct XeQ8Jobs {
+    XeQ8Job j[x3::kMaxMvJobs];
+};
+template <int NC, bool ST, bool HW = false, class JS = BfJobs>
+__global__ void __launch_bounds__(kThreads) q8_mv_kernel(const JS J) {
     pdl_wait();
     pdl_trigger();
     __shared__ __align__(16) uint32_t stage[kWarps][32 * kQ8Bytes / 4];
-    const BfJob& b = J.j[blockIdx.y];
+    const auto& b = J.j[blockIdx.y];
     const int row = blockIdx.x * kWarps + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (row >= b.n) return;
     const uint8_t* w = (const uint8_t*) b.w + (size_t) row * b.ld;
@@ -680,14 +701,14 @@ __global__ void __launch_bounds__(kThreads) q8_mv_kernel(const BfJobs J) {
             if (c < b.ncol) {
                 const int4* xp = (const int4*) (b.xq + (size_t) c * b.k + (size_t) kb * 32);
                 const int4 xa = xp[0], xb = xp[1];
-                int sum = __dp4a(v[0], xa.x, 0);
-                sum = __dp4a(v[1], xa.y, sum);
-                sum = __dp4a(v[2], xa.z, sum);
-                sum = __dp4a(v[3], xa.w, sum);
-                sum = __dp4a(v[4], xb.x, sum);
-                sum = __dp4a(v[5], xb.y, sum);
-                sum = __dp4a(v[6], xb.z, sum);
-                sum = __dp4a(v[7], xb.w, sum);
+                int sum = DS4_DP4A(HW, v[0], xa.x, 0);
+                sum = DS4_DP4A(HW, v[1], xa.y, sum);
+                sum = DS4_DP4A(HW, v[2], xa.z, sum);
+                sum = DS4_DP4A(HW, v[3], xa.w, sum);
+                sum = DS4_DP4A(HW, v[4], xb.x, sum);
+                sum = DS4_DP4A(HW, v[5], xb.y, sum);
+                sum = DS4_DP4A(HW, v[6], xb.z, sum);
+                sum = DS4_DP4A(HW, v[7], xb.w, sum);
                 acc[c] = fmaf(dw * b.xd[(size_t) c * nb + kb], (float) sum, acc[c]);
             }
     }
@@ -1137,7 +1158,7 @@ __global__ void mx_wait_kernel(const unsigned* p, unsigned v) {
     pdl_wait();
     if (threadIdx.x != 0) return;
     while (*(volatile const unsigned*) p != v) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+#if (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700) || defined(MAYA_USE_SYCL)   // (Intel: the nap is the fence that lets the load see the write)
         __nanosleep(200);
 #endif
     }
@@ -1912,8 +1933,8 @@ int bf16_rows(int max_n, int nj) {
     while (r > 1 && (long long) ((max_n + kWarps * r - 1) / (kWarps * r)) * nj < 2LL * sms) r /= 2;
     return r;
 }
-template <int NC>
-void mv_launch(int f, const BfJobs& J, int nj, int max_n, bool vec, cudaStream_t s) {
+template <int NC, bool HW = false>
+void mv_launch(int f, const BfJobs& J, int nj, int max_n, bool vec, cudaStream_t s) { if constexpr (DS4_XE_HW && !HW) if (DS4_XE_DP4A()) return mv_launch<NC, true>(f, J, nj, max_n, vec, s);
     const dim3 grid((unsigned) ((max_n + kWarps - 1) / kWarps), (unsigned) nj);
     if (f == 1) {
         if (vec) pdl_launch(mx_mv_kernel<NC, true, false>, grid, kThreads, 0, s, J);
@@ -1930,12 +1951,23 @@ void mv_launch(int f, const BfJobs& J, int nj, int max_n, bool vec, cudaStream_t
         if (vec && tc > 0 && (NC >= 4 || (tc >= 2 && NC == 2)) && q8_tc_ok(J, nj) && q8_tc_dev()) {
             if ((max_n + 31) / 32 * nj >= 128)
                 pdl_launch(q8_mv_tc_kernel<NC, 2, 2, 16>, dim3((unsigned) ((max_n + 31) / 32), (unsigned) nj), 256,
-                           (size_t) q8_tc_smem<2, 2, 16>(), s, J);
+                           (size_t) (q8_tc_smem<2, 2, 16>()), s, J);
             else
                 pdl_launch(q8_mv_tc_kernel<NC, 1, 2, 32>, dim3((unsigned) ((max_n + 15) / 16), (unsigned) nj), 256,
-                           (size_t) q8_tc_smem<1, 2, 32>(), s, J);
-        } else if (vec) pdl_launch(q8_mv_kernel<NC, true>, grid, kThreads, 0, s, J);
-        else pdl_launch(q8_mv_kernel<NC, false>, grid, kThreads, 0, s, J);
+                           (size_t) (q8_tc_smem<1, 2, 32>()), s, J);
+        }
+#if defined(MAYA_DS4_XE_MV)
+        else if (::maya::sycl_compat::ds4::xe_mvjob_on()) {   // (DS4_XE_MVJOB=1; default BfJobs, as before)
+            XeQ8Jobs X{};
+            for (int i = 0; i < nj; ++i)
+                X.j[i] = {J.j[i].w, J.j[i].xq, J.j[i].xd, J.j[i].y, J.j[i].bias, (int) J.j[i].ld, J.j[i].k, J.j[i].n,
+                          J.j[i].ncol, (int) J.j[i].ycs, J.j[i].alpha};
+            if (vec) pdl_launch(q8_mv_kernel<NC, true, HW, XeQ8Jobs>, grid, kThreads, 0, s, X);
+            else pdl_launch(q8_mv_kernel<NC, false, HW, XeQ8Jobs>, grid, kThreads, 0, s, X);
+        }
+#endif
+        else if (vec) pdl_launch(q8_mv_kernel<NC, true, HW>, grid, kThreads, 0, s, J);
+        else pdl_launch(q8_mv_kernel<NC, false, HW>, grid, kThreads, 0, s, J);
     } else {
         // MAYA_DS4_BF16_TC (else DS4_BF16_TC; compute capability 8.0+, CUDA - q8_tc_dev's test): 1 - GEMVs of 3+
         // columns on the tensor cores (bf16_tc_kernel), where they are faster; 2 - every BF16 GEMV, so a column's sums
@@ -2416,3 +2448,8 @@ void set_down(const x3::SetArgs& sa, const uint16_t* h16, int ldh, float* y, int
 }
 
 }  // namespace maya::ds4::gguf
+
+// (Intel: DS4_XE_GRF, IGC's register file a kernel - ds4_xe_grf.h; here, outside every namespace)
+#if DS4_XE_HW
+#include "ds4_xe_grf.h"
+#endif

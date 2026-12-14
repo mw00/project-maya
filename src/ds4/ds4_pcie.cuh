@@ -57,6 +57,10 @@ __device__ __forceinline__ unsigned long long pull_clock() {
 __device__ __forceinline__ void pull_nap() {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
     __nanosleep(500);
+#elif defined(MAYA_USE_SYCL)
+    // (Xe) a load in the wait sees the host's later write to pinned memory, or another block's to dflag, only past an
+    // acquire fence at system scope - a volatile load alone keeps reading the old value
+    ::sycl::atomic_fence(::sycl::memory_order::acquire, ::sycl::memory_scope::system);
 #endif
 }
 

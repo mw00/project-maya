@@ -93,6 +93,15 @@ if(MAYA_ENABLE_SYCL)
   if(NOT CMAKE_CXX_COMPILER_ID STREQUAL "IntelLLVM")
     message(FATAL_ERROR "MAYA_ENABLE_SYCL needs the oneAPI DPC++ compiler (-DCMAKE_CXX_COMPILER=icx on Windows, icpx on Linux)")
   endif()
+  # (icx / icpx default to -fp-model=fast: subnormals flushed, values not IEEE's - every C / C++ file of this build, the
+  #  CPU lane, ggml and the host tests included, compiles as the NVIDIA / AMD builds' host compiler does: IEEE values,
+  #  contraction as gcc's default for C++ on Linux and cl's /fp:precise on Windows; a target or file that sets its own
+  #  -ffp-contract keeps it.  Measured with fast: ds4_mx_ro, ds4_mx_fma_*, ds4_mx_ssse3*, ds4_markov_q8_test fail)
+  if(MSVC)
+    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:/fp:precise> $<$<COMPILE_LANGUAGE:C,CXX>:/clang:-ffp-contract=off>)
+  else()
+    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-fp-model=precise> $<$<COMPILE_LANGUAGE:C,CXX>:-ffp-contract=fast>)
+  endif()
   add_library(maya_sycl_runtime INTERFACE)
   target_include_directories(maya_sycl_runtime INTERFACE include include/maya/sycl_compat)
   target_compile_definitions(maya_sycl_runtime INTERFACE MAYA_USE_SYCL=1)
@@ -222,6 +231,11 @@ if(MAYA_ENABLE_SYCL)
     set_target_properties(sycl_compat_test PROPERTIES CXX_STANDARD 20)
     add_test(NAME sycl_compat_test COMMAND sycl_compat_test)
   endif()
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/sycl_compat_multi_test.cpp")   # (two cards or more)
+    add_executable(sycl_compat_multi_test tests/sycl_compat_multi_test.cpp)
+    target_link_libraries(sycl_compat_multi_test PRIVATE maya_sycl_runtime Threads::Threads)
+    set_target_properties(sycl_compat_multi_test PROPERTIES CXX_STANDARD 20)
+  endif()
 endif()
 # The test suite and the micro benchmarks live in tests/ and bench/micro/, which the published source leaves out.
 set(_maya_tests_default OFF)
@@ -230,6 +244,15 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt AND EXISTS ${CMAKE_CU
 endif()
 option(MAYA_BUILD_TESTS "Build the test suite" ${_maya_tests_default})
 option(MAYA_WERROR "Treat compiler warnings as errors" OFF)
+# the commit and the release `maya-ds4 --version` and --verbose name, written at every build (cmake/build_id.cmake:
+# git's commit, a source archive's BUILD_ID file, or -DMAYA_BUILD_ID=...; the release from VERSION)
+set(MAYA_BUILD_ID "" CACHE STRING "maya-ds4 --version's build id (empty: git's commit, or the BUILD_ID file)")
+add_custom_target(maya_build_id
+  COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR}
+          -DOUT=${CMAKE_CURRENT_BINARY_DIR}/generated/maya_build_id.h -DID=${MAYA_BUILD_ID}
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/build_id.cmake
+  BYPRODUCTS ${CMAKE_CURRENT_BINARY_DIR}/generated/maya_build_id.h
+  VERBATIM)
 
 # Apple Silicon: maya-metal (GLM-5.3-Flash through ggml's Metal backend, cmake/metal_backend.cmake) and nothing else
 option(DS4_CUDA_PEER_AR "DeepSeek TP2: build the exact peer-VRAM prompt all-reduce on CUDA (run time: MAYA_DS4_HIP_PEER_AR)" ON)
@@ -478,6 +501,212 @@ if(MAYA_ENABLE_SYCL)
                                         "-fsycl-device-code-split=${MAYA_SYCL_GLM_SPLIT}")
     set_target_properties(${_t} PROPERTIES CXX_STANDARD 20)
   endforeach()
+  # ---- DeepSeek-V4.1's engine (`maya-ds4`) on Intel: src/ds4 and its GPU tests through the same pass into the same
+  # copy; its host files from the sources as they are.  Not in `all` yet.
+  set(_ds4_sycl_in src/ds4 tests/ds4_gguf_test.cu tests/ds4_route_count_test.cu tests/ds4_multi_attn_test.cu
+                   tests/ds4_sparse_attn_bench.cu tests/ds4_gemm_bench.cu
+                   tests/ds4_experts_bench.cu)
+  execute_process(COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/intel_src_pass.py
+                          --root ${CMAKE_CURRENT_SOURCE_DIR} --out ${_glm_sycl_src} ${_ds4_sycl_in}
+                  RESULT_VARIABLE _ds4_sycl_pass)
+  if(NOT _ds4_sycl_pass EQUAL 0)
+    message(FATAL_ERROR "Intel GPUs: tools/intel_src_pass.py failed on maya-ds4's sources")
+  endif()
+  file(GLOB _ds4_sycl_dep ${CMAKE_CURRENT_SOURCE_DIR}/src/ds4/*)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_ds4_sycl_dep})
+  # (the GPU tests: the copy's files, as C++.  Not tests/ds4_attn_mma_test.cu: the tensor-core attention it checks is
+  #  not in the Intel build - it would compare the packed kernel with itself)
+  set(_ds4_sycl_tests ds4_gguf_test ds4_route_count_test ds4_multi_attn_test ds4_sparse_attn_bench ds4_gemm_bench ds4_experts_bench)
+  foreach(_t IN LISTS _ds4_sycl_tests)
+    set(_p ${_glm_sycl_src}/tests/${_t}.cu)
+    set_source_files_properties(${_p} PROPERTIES LANGUAGE CXX GENERATED TRUE)
+    if(MSVC)
+      set_source_files_properties(${_p} PROPERTIES COMPILE_OPTIONS "/TP")
+    else()
+      set_source_files_properties(${_p} PROPERTIES COMPILE_OPTIONS "-xc++")
+    endif()
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/${_t}.cu)
+  endforeach()
+  # (the kernels the engine and its tests share, and the host files - CPU lane, lane parity, host all-reduce, pack
+  #  info, the part network - as maya-ik2's Intel build compiles them: no GPU header in front)
+  maya_glm_sycl_sources(_ds4_sycl_k ds4/ds4_kernels.cu ds4/ds4_gguf.cu ds4/ds4_iq.cu)
+  add_library(ds4_sycl_kernels STATIC EXCLUDE_FROM_ALL ${_ds4_sycl_k})
+  add_library(ds4_sycl_cpu STATIC EXCLUDE_FROM_ALL src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_iq_cpu.cpp
+              src/ds4/ds4_lane_parity.cpp src/ds4/ds4_host_ar.cpp src/ds4/ds4_packinfo.cpp src/ds4/ds4_part_net.cpp)
+  target_include_directories(ds4_sycl_cpu PRIVATE include src/mm3 third_party/ggml)
+  target_link_libraries(ds4_sycl_cpu PUBLIC maya_sycl_runtime maya_kernels_cpu Threads::Threads)
+  set_target_properties(ds4_sycl_cpu PROPERTIES CXX_STANDARD 20)
+  maya_glm_sycl_sources(_ds4_sycl_gpu ds4/ds4_main.cpp ds4/ds4_model.cu ds4/ds4_vision.cu ds4/ds4_lt.cu)
+  add_executable(maya-ds4 EXCLUDE_FROM_ALL ${_ds4_sycl_gpu})
+  add_dependencies(maya-ds4 maya_build_id)
+  target_include_directories(maya-ds4 PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
+  # (the sampler, the GLM decode's window grouping and EXL3's entry points - on Intel "not here" - are the GLM
+  #  engine's Intel kernels; linked, without their headers in front of these sources)
+  target_link_libraries(maya-ds4 PRIVATE maya_spec $<LINK_ONLY:glm_sycl_kernels>)
+  add_executable(ds4_gguf_test EXCLUDE_FROM_ALL ${_glm_sycl_src}/tests/ds4_gguf_test.cu)
+  target_link_libraries(ds4_gguf_test PRIVATE $<LINK_ONLY:glm_sycl_kernels>)
+  add_executable(ds4_route_count_test EXCLUDE_FROM_ALL ${_glm_sycl_src}/tests/ds4_route_count_test.cu)
+  add_executable(ds4_multi_attn_test EXCLUDE_FROM_ALL ${_glm_sycl_src}/tests/ds4_multi_attn_test.cu)
+  # (the prompt chunk's sparse attention at Maya-XS's shapes: ms a launch, against float64; --read: an 8K read's sum)
+  add_executable(ds4_sparse_attn_bench EXCLUDE_FROM_ALL ${_glm_sycl_src}/tests/ds4_sparse_attn_bench.cu)
+  # (the chunk's FP16 products: the compat layer's kernels against joint_matrix, ms and against float64)
+  add_executable(ds4_gemm_bench EXCLUDE_FROM_ALL ${_glm_sycl_src}/tests/ds4_gemm_bench.cu)
+  # (a chunk's routed experts by family - light, tiles, fat - at a real chunk's rows per expert: ms a layer)
+  add_executable(ds4_experts_bench EXCLUDE_FROM_ALL ${_glm_sycl_src}/tests/ds4_experts_bench.cu)
+  target_link_libraries(ds4_experts_bench PRIVATE $<LINK_ONLY:glm_sycl_kernels>)
+  # (the copy's headers and the Intel headers first; include/maya/sycl_compat/ds4/maya_ds4_sycl.h in front of every
+  #  GPU source)
+  foreach(_t ds4_sycl_kernels maya-ds4 ${_ds4_sycl_tests})
+    target_include_directories(${_t} BEFORE PRIVATE include/maya/sycl_compat/ds4 include/maya/sycl_compat/hy4
+                                                    include/maya/sycl_compat/glm ${_glm_sycl_src}/include)
+    target_include_directories(${_t} PRIVATE include ${_glm_sycl_src}/src/ds4 src/mm3 third_party/ggml)
+    target_compile_definitions(${_t} PRIVATE MAYA_SYCL_DYN_SHARED_BYTES=40960)
+    # (-fno-strict-aliasing: ds4's kernels read memory through other types the CUDA way, a uint4 as __half2 and the
+    #  like; nvcc and hipcc keep such reads, icpx's type-based alias analysis may not)
+    if(MSVC)
+      target_compile_options(${_t} PRIVATE /FImaya_ds4_sycl.h /clang:-fno-strict-aliasing)
+    else()
+      target_compile_options(${_t} PRIVATE -include maya_ds4_sycl.h -fno-strict-aliasing)
+    endif()
+    set_target_properties(${_t} PROPERTIES CXX_STANDARD 20)
+  endforeach()
+  # (maya-ds4 and its GPU tests: a device image a kernel by default, so the driver compiles only what a run launches -
+  #  the first token's compile of ds4_iq.cu's whole image is minutes otherwise.  Its own option: MAYA_SYCL_GLM_SPLIT
+  #  also sets the GLM engine's link, which per_kernel takes over an hour)
+  set(MAYA_SYCL_DS4_SPLIT "per_kernel" CACHE STRING "Intel GPUs, maya-ds4 and its GPU tests: device images per_kernel or per_source")
+  foreach(_t maya-ds4 ${_ds4_sycl_tests})
+    target_link_libraries(${_t} PRIVATE ds4_sycl_kernels ds4_sycl_cpu)
+    target_link_libraries(${_t} PRIVATE maya_sycl_runtime maya_kernels_cpu Threads::Threads
+                                        "-fsycl-device-code-split=${MAYA_SYCL_DS4_SPLIT}")
+    if(WIN32)
+      target_link_libraries(${_t} PRIVATE dxgi)
+    endif()
+  endforeach()
+  target_link_libraries(ds4_sycl_kernels PUBLIC maya_sycl_runtime)
+endif()
+
+# maya-ds4's host tests and benches (no GPU, no model): in every GPU backend's build
+if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP OR MAYA_ENABLE_SYCL)
+  if(NOT WIN32)   # mmap / mbind (NUMA)
+    add_executable(ds4_cpu_bench tests/ds4_cpu_bench.cpp)
+    target_link_libraries(ds4_cpu_bench PRIVATE maya_kernels_cpu)
+    # the CPU lane's EXL3 experts: flow against steps bit for bit, and their time (no GPU, no model)
+    add_executable(ds4_cpu_flow_test tests/ds4_cpu_flow_test.cpp)
+    target_link_libraries(ds4_cpu_flow_test PRIVATE maya_kernels_cpu)
+  endif()
+  # DS4_CPU_SPLIT_COLS: the CPU lane's EXL3 experts with a small call's pieces cut by columns against the uncut
+  # schedule, bit for bit - K 2 and 2.5, 1-6 entries of 1-8 tokens, one and two parts, several thread counts, steps
+  # and flow (synthetic weights, no GPU, no model; the EXL3 CPU kernels are x86 only).  It tests the kernels' tier this
+  # CPU picks (printed); _avx2 holds an AVX-512 CPU on AVX2 (MAYA_FORCE_AVX2=1; without AVX-512 the same run twice).
+  # Tier 2 (AVX-512 without VNNI) cannot be forced on a VNNI CPU.
+  if(MAYA_BUILD_TESTS AND MAYA_CPU_X86 AND NOT WIN32)
+    add_executable(ds4_cpu_split_test tests/ds4_cpu_split_test.cpp)
+    target_link_libraries(ds4_cpu_split_test PRIVATE maya_kernels_cpu)
+    enable_testing()
+    add_test(NAME ds4_cpu_split_test COMMAND ds4_cpu_split_test)
+    add_test(NAME ds4_cpu_split_test_avx2 COMMAND ds4_cpu_split_test)
+    set_tests_properties(ds4_cpu_split_test_avx2 PROPERTIES ENVIRONMENT MAYA_FORCE_AVX2=1)
+    set_tests_properties(ds4_cpu_split_test ds4_cpu_split_test_avx2 PROPERTIES TIMEOUT 600)
+  endif()
+  # the CPU lane's MXFP4 rows: every tier this CPU runs (and ggml-cpu's dot) at the experts' real size (no GPU)
+  add_executable(ds4_mx_bench tests/ds4_mx_bench.cpp src/ds4/ds4_gguf_cpu.cpp)
+  target_link_libraries(ds4_mx_bench PRIVATE maya_kernels_cpu)
+  add_executable(ds4_mx_ssse3_test tests/ds4_mx_ssse3_test.cpp src/ds4/ds4_gguf_cpu.cpp)
+  target_link_libraries(ds4_mx_ssse3_test PRIVATE maya_kernels_cpu)
+  add_executable(ds4_mx_fma_test tests/ds4_mx_fma_test.cpp src/ds4/ds4_gguf_cpu.cpp)
+  target_link_libraries(ds4_mx_fma_test PRIVATE maya_kernels_cpu)
+  if(NOT MSVC)
+    target_compile_options(ds4_mx_fma_test PRIVATE -ffp-contract=off)
+  endif()
+  if(MSVC)
+    set_source_files_properties(src/ds4/ds4_gguf_cpu.cpp PROPERTIES COMPILE_OPTIONS "/fp:precise")
+  else()
+    set_source_files_properties(src/ds4/ds4_gguf_cpu.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+  endif()
+  enable_testing()
+  add_test(NAME ds4_mx_ssse3 COMMAND ds4_mx_ssse3_test)
+  set_tests_properties(ds4_mx_ssse3 PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+  add_test(NAME ds4_mx_ssse3_fast COMMAND ds4_mx_ssse3_test)
+  set_tests_properties(ds4_mx_ssse3_fast PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77
+                       ENVIRONMENT "DS4_MX_SSSE3=1;DS4_MX_FAST_FMA=1")
+  foreach(_s 0 1)
+    set(_tier scalar)
+    if(_s EQUAL 1)
+      set(_tier ssse3)
+    endif()
+    foreach(_f 0 1)
+      add_test(NAME ds4_mx_fma_s${_s}_f${_f} COMMAND ds4_mx_fma_test)
+      set_tests_properties(ds4_mx_fma_s${_s}_f${_f} PROPERTIES TIMEOUT 180
+                           ENVIRONMENT "DS4_MX_TIER=${_tier};DS4_MX_SSSE3=${_s};DS4_MX_FAST_FMA=${_f};DS4_MX_FMA_UNGUARDED=0")
+      add_test(NAME ds4_mx_fma_unguarded_s${_s}_f${_f} COMMAND ds4_mx_fma_test --dispatch)
+      set_tests_properties(ds4_mx_fma_unguarded_s${_s}_f${_f} PROPERTIES TIMEOUT 30
+                           ENVIRONMENT "DS4_MX_TIER=${_tier};DS4_MX_SSSE3=${_s};DS4_MX_FAST_FMA=${_f};DS4_MX_FMA_UNGUARDED=1")
+    endforeach()
+    add_test(NAME ds4_mx_fma_default_s${_s}
+             COMMAND ${CMAKE_COMMAND} -E env --unset=DS4_MX_FAST_FMA
+                     DS4_MX_TIER=${_tier} DS4_MX_SSSE3=${_s} DS4_MX_FMA_UNGUARDED=0 $<TARGET_FILE:ds4_mx_fma_test>)
+    add_test(NAME ds4_mx_fma_unguarded_default_s${_s}
+             COMMAND ${CMAKE_COMMAND} -E env --unset=DS4_MX_FAST_FMA
+                     DS4_MX_TIER=${_tier} DS4_MX_SSSE3=${_s} DS4_MX_FMA_UNGUARDED=1 $<TARGET_FILE:ds4_mx_fma_test> --dispatch)
+    set_tests_properties(ds4_mx_fma_default_s${_s} ds4_mx_fma_unguarded_default_s${_s} PROPERTIES TIMEOUT 180)
+  endforeach()
+  # AVX1 must match std::fma even when unguarded FMA is requested for scalar/SSSE3.
+  add_test(NAME ds4_mx_fma_avx1 COMMAND ds4_mx_fma_test --require-avx1)
+  set_tests_properties(ds4_mx_fma_avx1 PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77
+                       ENVIRONMENT "DS4_MX_TIER=avx1;DS4_MX_SSSE3=0;DS4_MX_FAST_FMA=1;DS4_MX_FMA_UNGUARDED=1")
+  add_executable(ds4_mx_ro_test tests/ds4_mx_ro_test.cpp)
+  if(NOT MSVC)
+    target_compile_options(ds4_mx_ro_test PRIVATE -ffp-contract=off)
+  endif()
+  add_test(NAME ds4_mx_ro COMMAND ds4_mx_ro_test 4000000)
+  set_tests_properties(ds4_mx_ro PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
+  # DS4_LANE_PARITY's CPU rows against the CPU lane's ggml rows, one thread (built by name)
+  add_executable(ds4_par_bench EXCLUDE_FROM_ALL tests/ds4_par_bench.cpp src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_iq_cpu.cpp
+                               src/ds4/ds4_lane_parity.cpp)
+  target_include_directories(ds4_par_bench PRIVATE third_party/ggml)
+  target_link_libraries(ds4_par_bench PRIVATE maya_kernels_cpu)
+  # the CPU lane's time an expert by format, as the PCIe lane's calibration times it (no GPU), and the split it plans
+  add_executable(ds4_lane_bench tests/ds4_lane_bench.cpp src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_iq_cpu.cpp)
+  target_include_directories(ds4_lane_bench PRIVATE third_party/ggml)
+  target_link_libraries(ds4_lane_bench PRIVATE maya_kernels_cpu)
+  # the CPU lane's exact AVX-512 rows without VBMI (src/ds4/ds4_iq512_kern.inc: IQ2_XS, IQ3_XXS, IQ1_M) bit for bit
+  # against ggml-cpu's dot, one thread, no GPU: forced on (any CPU with AVX-512 F/BW/VL/DQ and BMI2), and this CPU's
+  # default choice; --bench times the rows
+  enable_testing()
+  add_executable(ds4_iq512_rows_test tests/ds4_iq512_rows_test.cpp src/ds4/ds4_iq_cpu.cpp)
+  target_include_directories(ds4_iq512_rows_test PRIVATE third_party/ggml)
+  target_link_libraries(ds4_iq512_rows_test PRIVATE maya_kernels_cpu)
+  add_test(NAME ds4_iq512_rows COMMAND ds4_iq512_rows_test)
+  set_tests_properties(ds4_iq512_rows PROPERTIES ENVIRONMENT DS4_IQ512=1 TIMEOUT 120)
+  add_test(NAME ds4_iq512_rows_default COMMAND ds4_iq512_rows_test)
+  set_tests_properties(ds4_iq512_rows_default PROPERTIES TIMEOUT 120)
+  # the CPU lane's own rows for AVX without AVX2 (Sandy / Ivy Bridge: IQ2_XXS, IQ2_S, IQ3_XXS, IQ3_S) bit for bit
+  # against ggml-cpu's dot, one thread, no GPU: forced on from one token, and this CPU's default choice; --bench
+  add_executable(ds4_iq_avx1_rows_test tests/ds4_iq_avx1_rows_test.cpp src/ds4/ds4_iq_cpu.cpp)
+  target_include_directories(ds4_iq_avx1_rows_test PRIVATE third_party/ggml)
+  target_link_libraries(ds4_iq_avx1_rows_test PRIVATE maya_kernels_cpu)
+  add_test(NAME ds4_iq_avx1_rows COMMAND ds4_iq_avx1_rows_test)
+  set_tests_properties(ds4_iq_avx1_rows PROPERTIES ENVIRONMENT DS4_IQ_OWN=1 TIMEOUT 300)
+  add_test(NAME ds4_iq_avx1_rows_default COMMAND ds4_iq_avx1_rows_test)
+  set_tests_properties(ds4_iq_avx1_rows_default PROPERTIES TIMEOUT 300)
+  # the i-quant pieces on the host (no GPU): IQ1_M's code table (ds4_iq1_codes.hpp, the persistent device kernels'
+  # decode) and IQ1_S's codes against ggml's own values bit for bit, IQ4_NL experts on the CPU lane against ggml-cpu's
+  # dot bit for bit
+  add_executable(ds4_iq_host_test tests/ds4_iq_host_test.cpp src/ds4/ds4_iq_cpu.cpp)
+  target_include_directories(ds4_iq_host_test PRIVATE third_party/ggml)
+  target_link_libraries(ds4_iq_host_test PRIVATE maya_kernels_cpu)
+  add_test(NAME ds4_iq_host_test COMMAND ds4_iq_host_test)
+  add_executable(ds4_reader_cpus_test tests/ds4_reader_cpus_test.cpp)
+  target_include_directories(ds4_reader_cpus_test PRIVATE src)
+  add_test(NAME ds4_reader_cpus_test COMMAND ds4_reader_cpus_test)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/ds4_packinfo_test.cpp")
+    # maya-ds4 --pack-info on packs written for it (healthy, dead, short, a type no kernel takes, a drafter its
+    # metadata leaves out, a profile of another size): host code only, no GPU
+    enable_testing()
+    add_executable(ds4_packinfo_test tests/ds4_packinfo_test.cpp src/ds4/ds4_packinfo.cpp)
+    add_test(NAME ds4_packinfo_test COMMAND ds4_packinfo_test)
+    set_tests_properties(ds4_packinfo_test PROPERTIES TIMEOUT 60)
+  endif()
 endif()
 
 if(MAYA_ENABLE_CUDA)
@@ -1239,15 +1468,6 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
       set_source_files_properties(src/ds4/ds4_lane_parity.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
     endif()
     target_include_directories(maya-ds4 PRIVATE ${_maya_gpu_include_directories} third_party/ggml)
-    # the commit and the release `maya-ds4 --version` and --verbose name, written at every build (cmake/build_id.cmake:
-    # git's commit, a source archive's BUILD_ID file, or -DMAYA_BUILD_ID=...; the release from VERSION)
-    set(MAYA_BUILD_ID "" CACHE STRING "maya-ds4 --version's build id (empty: git's commit, or the BUILD_ID file)")
-    add_custom_target(maya_build_id
-      COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR}
-              -DOUT=${CMAKE_CURRENT_BINARY_DIR}/generated/maya_build_id.h -DID=${MAYA_BUILD_ID}
-              -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/build_id.cmake
-      BYPRODUCTS ${CMAKE_CURRENT_BINARY_DIR}/generated/maya_build_id.h
-      VERBATIM)
     add_dependencies(maya-ds4 maya_build_id)
     target_include_directories(maya-ds4 PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
     target_link_libraries(maya-ds4 PRIVATE maya_kernels maya_kernels_cpu maya_spec ${_maya_gpu_runtime_target}
@@ -1272,118 +1492,6 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
       target_sources(maya-ds4 PRIVATE src/ds4/ds4_peer_calibrate.cu)
       target_link_libraries(maya-ds4 PRIVATE maya_mmq)
     endif()
-    if(NOT WIN32)   # mmap / mbind (NUMA)
-      add_executable(ds4_cpu_bench tests/ds4_cpu_bench.cpp)
-      target_link_libraries(ds4_cpu_bench PRIVATE maya_kernels_cpu)
-      # the CPU lane's EXL3 experts: flow against steps bit for bit, and their time (no GPU, no model)
-      add_executable(ds4_cpu_flow_test tests/ds4_cpu_flow_test.cpp)
-      target_link_libraries(ds4_cpu_flow_test PRIVATE maya_kernels_cpu)
-    endif()
-    # DS4_CPU_SPLIT_COLS: the CPU lane's EXL3 experts with a small call's pieces cut by columns against the uncut
-    # schedule, bit for bit - K 2 and 2.5, 1-6 entries of 1-8 tokens, one and two parts, several thread counts, steps
-    # and flow (synthetic weights, no GPU, no model; the EXL3 CPU kernels are x86 only).  It tests the kernels' tier this
-    # CPU picks (printed); _avx2 holds an AVX-512 CPU on AVX2 (MAYA_FORCE_AVX2=1; without AVX-512 the same run twice).
-    # Tier 2 (AVX-512 without VNNI) cannot be forced on a VNNI CPU.
-    if(MAYA_BUILD_TESTS AND MAYA_CPU_X86 AND NOT WIN32)
-      add_executable(ds4_cpu_split_test tests/ds4_cpu_split_test.cpp)
-      target_link_libraries(ds4_cpu_split_test PRIVATE maya_kernels_cpu)
-      enable_testing()
-      add_test(NAME ds4_cpu_split_test COMMAND ds4_cpu_split_test)
-      add_test(NAME ds4_cpu_split_test_avx2 COMMAND ds4_cpu_split_test)
-      set_tests_properties(ds4_cpu_split_test_avx2 PROPERTIES ENVIRONMENT MAYA_FORCE_AVX2=1)
-      set_tests_properties(ds4_cpu_split_test ds4_cpu_split_test_avx2 PROPERTIES TIMEOUT 600)
-    endif()
-    # the CPU lane's MXFP4 rows: every tier this CPU runs (and ggml-cpu's dot) at the experts' real size (no GPU)
-    add_executable(ds4_mx_bench tests/ds4_mx_bench.cpp src/ds4/ds4_gguf_cpu.cpp)
-    target_link_libraries(ds4_mx_bench PRIVATE maya_kernels_cpu)
-    add_executable(ds4_mx_ssse3_test tests/ds4_mx_ssse3_test.cpp src/ds4/ds4_gguf_cpu.cpp)
-    target_link_libraries(ds4_mx_ssse3_test PRIVATE maya_kernels_cpu)
-    add_executable(ds4_mx_fma_test tests/ds4_mx_fma_test.cpp src/ds4/ds4_gguf_cpu.cpp)
-    target_link_libraries(ds4_mx_fma_test PRIVATE maya_kernels_cpu)
-    if(NOT MSVC)
-      target_compile_options(ds4_mx_fma_test PRIVATE -ffp-contract=off)
-    endif()
-    if(MSVC)
-      set_source_files_properties(src/ds4/ds4_gguf_cpu.cpp PROPERTIES COMPILE_OPTIONS "/fp:precise")
-    else()
-      set_source_files_properties(src/ds4/ds4_gguf_cpu.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
-    endif()
-    enable_testing()
-    add_test(NAME ds4_mx_ssse3 COMMAND ds4_mx_ssse3_test)
-    set_tests_properties(ds4_mx_ssse3 PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
-    add_test(NAME ds4_mx_ssse3_fast COMMAND ds4_mx_ssse3_test)
-    set_tests_properties(ds4_mx_ssse3_fast PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77
-                         ENVIRONMENT "DS4_MX_SSSE3=1;DS4_MX_FAST_FMA=1")
-    foreach(_s 0 1)
-      set(_tier scalar)
-      if(_s EQUAL 1)
-        set(_tier ssse3)
-      endif()
-      foreach(_f 0 1)
-        add_test(NAME ds4_mx_fma_s${_s}_f${_f} COMMAND ds4_mx_fma_test)
-        set_tests_properties(ds4_mx_fma_s${_s}_f${_f} PROPERTIES TIMEOUT 180
-                             ENVIRONMENT "DS4_MX_TIER=${_tier};DS4_MX_SSSE3=${_s};DS4_MX_FAST_FMA=${_f};DS4_MX_FMA_UNGUARDED=0")
-        add_test(NAME ds4_mx_fma_unguarded_s${_s}_f${_f} COMMAND ds4_mx_fma_test --dispatch)
-        set_tests_properties(ds4_mx_fma_unguarded_s${_s}_f${_f} PROPERTIES TIMEOUT 30
-                             ENVIRONMENT "DS4_MX_TIER=${_tier};DS4_MX_SSSE3=${_s};DS4_MX_FAST_FMA=${_f};DS4_MX_FMA_UNGUARDED=1")
-      endforeach()
-      add_test(NAME ds4_mx_fma_default_s${_s}
-               COMMAND ${CMAKE_COMMAND} -E env --unset=DS4_MX_FAST_FMA
-                       DS4_MX_TIER=${_tier} DS4_MX_SSSE3=${_s} DS4_MX_FMA_UNGUARDED=0 $<TARGET_FILE:ds4_mx_fma_test>)
-      add_test(NAME ds4_mx_fma_unguarded_default_s${_s}
-               COMMAND ${CMAKE_COMMAND} -E env --unset=DS4_MX_FAST_FMA
-                       DS4_MX_TIER=${_tier} DS4_MX_SSSE3=${_s} DS4_MX_FMA_UNGUARDED=1 $<TARGET_FILE:ds4_mx_fma_test> --dispatch)
-      set_tests_properties(ds4_mx_fma_default_s${_s} ds4_mx_fma_unguarded_default_s${_s} PROPERTIES TIMEOUT 180)
-    endforeach()
-    # AVX1 must match std::fma even when unguarded FMA is requested for scalar/SSSE3.
-    add_test(NAME ds4_mx_fma_avx1 COMMAND ds4_mx_fma_test --require-avx1)
-    set_tests_properties(ds4_mx_fma_avx1 PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77
-                         ENVIRONMENT "DS4_MX_TIER=avx1;DS4_MX_SSSE3=0;DS4_MX_FAST_FMA=1;DS4_MX_FMA_UNGUARDED=1")
-    add_executable(ds4_mx_ro_test tests/ds4_mx_ro_test.cpp)
-    if(NOT MSVC)
-      target_compile_options(ds4_mx_ro_test PRIVATE -ffp-contract=off)
-    endif()
-    add_test(NAME ds4_mx_ro COMMAND ds4_mx_ro_test 4000000)
-    set_tests_properties(ds4_mx_ro PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
-    # DS4_LANE_PARITY's CPU rows against the CPU lane's ggml rows, one thread (built by name)
-    add_executable(ds4_par_bench EXCLUDE_FROM_ALL tests/ds4_par_bench.cpp src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_iq_cpu.cpp
-                                 src/ds4/ds4_lane_parity.cpp)
-    target_include_directories(ds4_par_bench PRIVATE third_party/ggml)
-    target_link_libraries(ds4_par_bench PRIVATE maya_kernels_cpu)
-    # the CPU lane's time an expert by format, as the PCIe lane's calibration times it (no GPU), and the split it plans
-    add_executable(ds4_lane_bench tests/ds4_lane_bench.cpp src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_iq_cpu.cpp)
-    target_include_directories(ds4_lane_bench PRIVATE third_party/ggml)
-    target_link_libraries(ds4_lane_bench PRIVATE maya_kernels_cpu)
-    # the CPU lane's exact AVX-512 rows without VBMI (src/ds4/ds4_iq512_kern.inc: IQ2_XS, IQ3_XXS, IQ1_M) bit for bit
-    # against ggml-cpu's dot, one thread, no GPU: forced on (any CPU with AVX-512 F/BW/VL/DQ and BMI2), and this CPU's
-    # default choice; --bench times the rows
-    enable_testing()
-    add_executable(ds4_iq512_rows_test tests/ds4_iq512_rows_test.cpp src/ds4/ds4_iq_cpu.cpp)
-    target_include_directories(ds4_iq512_rows_test PRIVATE third_party/ggml)
-    target_link_libraries(ds4_iq512_rows_test PRIVATE maya_kernels_cpu)
-    add_test(NAME ds4_iq512_rows COMMAND ds4_iq512_rows_test)
-    set_tests_properties(ds4_iq512_rows PROPERTIES ENVIRONMENT DS4_IQ512=1 TIMEOUT 120)
-    add_test(NAME ds4_iq512_rows_default COMMAND ds4_iq512_rows_test)
-    set_tests_properties(ds4_iq512_rows_default PROPERTIES TIMEOUT 120)
-    # the CPU lane's own rows for AVX without AVX2 (Sandy / Ivy Bridge: IQ2_XXS, IQ2_S, IQ3_XXS, IQ3_S) bit for bit
-    # against ggml-cpu's dot, one thread, no GPU: forced on from one token, and this CPU's default choice; --bench
-    add_executable(ds4_iq_avx1_rows_test tests/ds4_iq_avx1_rows_test.cpp src/ds4/ds4_iq_cpu.cpp)
-    target_include_directories(ds4_iq_avx1_rows_test PRIVATE third_party/ggml)
-    target_link_libraries(ds4_iq_avx1_rows_test PRIVATE maya_kernels_cpu)
-    add_test(NAME ds4_iq_avx1_rows COMMAND ds4_iq_avx1_rows_test)
-    set_tests_properties(ds4_iq_avx1_rows PROPERTIES ENVIRONMENT DS4_IQ_OWN=1 TIMEOUT 300)
-    add_test(NAME ds4_iq_avx1_rows_default COMMAND ds4_iq_avx1_rows_test)
-    set_tests_properties(ds4_iq_avx1_rows_default PROPERTIES TIMEOUT 300)
-    # the i-quant pieces on the host (no GPU): IQ1_M's code table (ds4_iq1_codes.hpp, the persistent device kernels'
-    # decode) and IQ1_S's codes against ggml's own values bit for bit, IQ4_NL experts on the CPU lane against ggml-cpu's
-    # dot bit for bit
-    add_executable(ds4_iq_host_test tests/ds4_iq_host_test.cpp src/ds4/ds4_iq_cpu.cpp)
-    target_include_directories(ds4_iq_host_test PRIVATE third_party/ggml)
-    target_link_libraries(ds4_iq_host_test PRIVATE maya_kernels_cpu)
-    add_test(NAME ds4_iq_host_test COMMAND ds4_iq_host_test)
-    add_executable(ds4_reader_cpus_test tests/ds4_reader_cpus_test.cpp)
-    target_include_directories(ds4_reader_cpus_test PRIVATE src)
-    add_test(NAME ds4_reader_cpus_test COMMAND ds4_reader_cpus_test)
     # the GGUF kernels (BF16 matrices, MXFP4 experts) against a double-precision reference, and the packed KV caches
     # against the BF16 rows bit for bit (needs a GPU, no model)
     add_executable(ds4_gguf_test tests/ds4_gguf_test.cu src/ds4/ds4_gguf.cu src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_iq.cu
@@ -1417,14 +1525,6 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
                                       src/ds4/ds4_host_ar.cpp)
     target_include_directories(ds4_index_score_tc PRIVATE ${_maya_gpu_include_directories} include src/ds4)
     target_link_libraries(ds4_index_score_tc PRIVATE maya_kernels ${_maya_gpu_runtime_target})
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/ds4_packinfo_test.cpp")
-      # maya-ds4 --pack-info on packs written for it (healthy, dead, short, a type no kernel takes, a drafter its
-      # metadata leaves out, a profile of another size): host code only, no GPU
-      enable_testing()
-      add_executable(ds4_packinfo_test tests/ds4_packinfo_test.cpp src/ds4/ds4_packinfo.cpp)
-      add_test(NAME ds4_packinfo_test COMMAND ds4_packinfo_test)
-      set_tests_properties(ds4_packinfo_test PROPERTIES TIMEOUT 60)
-    endif()
   endif()
 
   # MiniMax-M3.1-Flash (EXL3, tools/mm3/pack.py): its own engine (src/mm3), with its own copy of the EXL3 device kernels

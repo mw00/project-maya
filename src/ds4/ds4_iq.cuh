@@ -192,3 +192,71 @@ bool persist_on();
 void set_persist(int on);
 
 }  // namespace maya::ds4::gguf::iq
+
+// (Intel: include/maya/sycl_compat/ds4/ds4_verify.h - a window's dense GEMVs on mv_kernel; every other build, CUDA's
+//  choice of rows a warp)
+#if !defined(DS4_XE_MV_ONE)
+#define DS4_XE_MV_ONE(max_c) false
+#endif
+// (Intel: include/maya/sycl_compat/ds4/ds4_xmx_light.h - the token and window kernels' int8 dots on the hardware's dp4a,
+//  DS4_XE_DP4A; every other build, the one instance of each kernel as before)
+#if !defined(DS4_XE_HW)
+#define DS4_XE_HW false
+#define DS4_XE_DP4A() false
+#endif
+
+// (Intel: DS4_XE_REPACK, include/maya/sycl_compat/ds4/ds4_xe_mv.h - here, below the lines tools/intel_src_pass.py
+//  names in this file)
+#include <chrono>
+#include <cstdio>
+#include <vector>
+namespace maya::ds4::gguf::iq {
+// a dense Q6_K matrix re-packed at load for Intel Xe: not a ggml id.  The same bytes, the matrix's (not a row's)
+// n * k / 32 sub-blocks in four regions - LO 16 bytes a sub-block (its 32 low nibbles: word i byte b, value 4i+b's low
+// nibble and value 4(i+4)+b's above it), HI 8 (the 32 two-bit highs: word j byte b bits 2u, value 4(4j+u)+b's), SC 2
+// (its two int8 scales), then D 2 a block (d) - row r's sub-block sb at r * k / 32 + sb.  So a row range of it is not
+// a matrix: only mv (any column count) and f16_rows take it, its base 16-byte aligned.
+constexpr int kQ6_KX = 114;
+/// src (n rows x k of Q6_K blocks, rows contiguous) -> dst in kQ6_KX's form (the same size; host memory)
+void repack_q6k(const uint8_t* src, uint8_t* dst, int k, int n);
+/// The type a dense matrix of type t runs as, w its host bytes bound for the device at dp: Intel with DS4_XE_REPACK on
+/// (default), a Q6_K matrix at a 16-byte aligned dp - w re-packed (repack_q6k), kQ6_KX; else t, w as it was.  The
+/// count, bytes and host time are printed at exit ("ds4: DS4_XE_REPACK: ...").
+inline int xe_repack(std::vector<uint8_t>& w, int t, const void* dp, int k, int n) {
+#if defined(MAYA_DS4_XE_MV)
+    if (t != kQ6_K || ((uintptr_t) dp & 15u) != 0 || !::maya::sycl_compat::ds4::xe_repack_on()) return t;
+    struct Tally {
+        int n = 0;
+        double bytes = 0, s = 0;
+        ~Tally() {
+            if (n > 0) std::fprintf(stderr, "ds4: DS4_XE_REPACK: %d Q6_K matrices re-packed, %.2f GB, %.2f s on the host\n", n, bytes / 1e9, s);
+        }
+    };
+    static Tally tally;
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<uint8_t> o(w.size());
+    repack_q6k(w.data(), o.data(), k, n);
+    w.swap(o);
+    ++tally.n;
+    tally.bytes += (double) w.size();
+    tally.s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return kQ6_KX;
+#else
+    (void) w, (void) dp, (void) k, (void) n;
+    return t;
+#endif
+}
+}  // namespace maya::ds4::gguf::iq
+
+// (Intel: DS4_XE_DRAFT_HEAD, include/maya/sycl_compat/ds4/ds4_xe_win.h - the lazy drafter's head rows up to b, its stage's
+//  end, made in one pass up to lim instead; every other build b)
+namespace maya::ds4::gguf::iq {
+inline int xe_draft_head(int b, int lim) {
+#if defined(MAYA_DS4_XE_WIN)
+    return ::maya::sycl_compat::ds4::xe_draft_head_on() ? lim : b;
+#else
+    (void) lim;
+    return b;
+#endif
+}
+}  // namespace maya::ds4::gguf::iq
