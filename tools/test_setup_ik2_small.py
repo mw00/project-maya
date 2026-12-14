@@ -659,6 +659,18 @@ class SmallerFile(unittest.TestCase):
         self.assertFalse(maya.ik2_small_fits([120.0], 0.0, True))       # (a 128 GB APU)
         self.assertTrue(maya.ik2_small_fits([176.0], 0.0, True))
 
+    def test_ik2_whole_requires_all_shards(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            m = {"gguf": "m-00001-of-00003.gguf",
+                 "files": {"m-00001-of-00003.gguf": 10, "m-00002-of-00003.gguf": 20, "m-00003-of-00003.gguf": 30}}
+            (d / "m-00001-of-00003.gguf").write_bytes(b"x" * 10)
+            self.assertFalse(maya.ik2_whole(m, d))                       # (only part 1 of 3)
+            (d / "m-00002-of-00003.gguf").write_bytes(b"x" * 20)
+            self.assertFalse(maya.ik2_whole(m, d))                       # (part 3 still missing)
+            (d / "m-00003-of-00003.gguf").write_bytes(b"x" * 30)
+            self.assertTrue(maya.ik2_whole(m, d))                        # (all 3 parts whole)
+
     def test_models_page_row(self):
         from serve import model_pull as P
         self.assertEqual(P.IK2_SMALL_IQ1S[:3], ("inkling-2-small-iq1_s-mix", "ik2", Q.IK2_SMALL_IQ1S))

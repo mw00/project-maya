@@ -31,6 +31,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -983,6 +984,64 @@ class SideSources(TempDir):
                            engine_flags=ALL_FLAGS)
         self.assertIsNone(pending["mtp"])
         self.assertTrue(any("placeholder" in n.lower() for n in pending["notes"]), pending["notes"])
+
+    @PICTURES
+    def test_split_quant_skip_note_and_n_part_resume(self):
+        # 2-part quant paired with Maya's standalone engram table: part 2 is skipped AND notes say why
+        p2 = Q4S.plan(self.man, "ud-q4_k_xl", self.root, engine_flags=ALL_FLAGS)
+        self.assertEqual(p2["skipped"].hub, PARTS14[1])
+        self.assertTrue(any("part 2 of 2" in n and "--ple" in n and p2["table"].local.name in n
+                            for n in p2["notes"]), p2["notes"])
+
+        # 3-part quant (N=3) with standalone engram table: parts 1 & 2 are kept, part 3 is skipped with note
+        p3 = Q4S.plan(self.man, "bf16", self.root, table="Q8_0", mtp="builtin", vision="off",
+                      engine_flags=ALL_FLAGS)
+        self.assertEqual([w.hub for w in p3["wants"] if w.role == "part"], PARTSBF[:2])
+        self.assertEqual(p3["skipped"].hub, PARTSBF[2])
+        self.assertTrue(any("part 3 of 3" in n and "--ple" in n and p3["table"].local.name in n
+                            for n in p3["notes"]), p3["notes"])
+
+        # 3-part quant with table="own": all N=3 parts are wanted, nothing skipped
+        p3_own = Q4S.plan(self.man, "bf16", self.root, table="own", mtp="builtin", vision="off",
+                          engine_flags=ALL_FLAGS)
+        self.assertEqual([w.hub for w in p3_own["wants"] if w.role == "part"], PARTSBF)
+        self.assertIsNone(p3_own["skipped"])
+
+        # Resume after part 1 is already whole on disk:
+        self.write(self.root, PARTSBF[0])
+        # (a) with standalone table: only part 2 and the engram table are missing
+        self.assertEqual([w.hub for w in Q4S.missing(p3)],
+                         [PARTSBF[1], "engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file"])
+        gs3 = Q4S.groups(p3, "about")
+        self.assertEqual([g[0] for g in gs3], [self.root / "BF16", self.root / "engram"])
+        self.assertEqual(Q4S.need_bytes(p3), SIZES[PARTSBF[1]] + SIZES["engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file"])
+        # (b) with table="own": parts 2 and 3 are missing; part 1 is kept
+        self.assertEqual([w.hub for w in Q4S.missing(p3_own)], PARTSBF[1:])
+        self.assertEqual(Q4S.need_bytes(p3_own), SIZES[PARTSBF[1]] + SIZES[PARTSBF[2]])
+
+    def test_preflight_before_build_includes_ple_flag(self):
+        seen = []
+
+        def fake_preflight(a, what, folder, files, m):
+            seen.append((what, folder, [f.name for f in files], m["repo"]))
+            return True
+
+        opts = {"table": None, "mtp": "builtin", "vision": "off", "drafting": "auto"}
+        a = args(yes=False, download_model=False)
+        with unittest.mock.patch.object(maya, "check_build_disk_space"), \
+             unittest.mock.patch.object(maya, "preflight_download", side_effect=fake_preflight):
+            self.assertTrue(maya.preflight_qwen4_before_build(a, self.man, "ud-q4_k_xl", self.root, opts, "cuda"))
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(seen[0][2], [Path(PARTS14[0]).name])            # (part 1 only; part 2 skipped)
+        self.assertEqual(seen[1][0], "the engram table")
+        self.assertEqual(seen[1][3], SIDE_REPO)
+        # ISTA GSQ-RCO (separate table) must not raise Refused during preflight
+        seen.clear()
+        with unittest.mock.patch.object(maya, "check_build_disk_space"), \
+             unittest.mock.patch.object(maya, "preflight_download", side_effect=fake_preflight):
+            self.assertTrue(maya.preflight_qwen4_before_build(a, Q4S.load_manifest(), "gsq-rco-iq2_s",
+                                                              self.root, opts, "cuda"))
+        self.assertEqual([s[0] for s in seen][1:], ["the engram table"])
 
 
 # ---------------------------------------------------------------------------------------------------- the config

@@ -2859,7 +2859,13 @@ struct checker {
         for (const part_t & p : M.parts) {
             std::string s = strf("part %d/%lld %s: ", p.idx, (long long) M.n_split, p.path.c_str());
             if (p.missing) {
-                s += p.skipped ? "not there; allowed, the table comes from --ple" : "not there";
+                if (p.skipped) {
+                    s += "not there; allowed, the table comes from --ple";
+                } else if (p.idx == M.n_split && M.extras.empty()) {
+                    s += "not there (if the setup paired this model with a standalone engram table, pass --ple <engram-file>)";
+                } else {
+                    s += "not there";
+                }
             } else if (p.h && !p.h->readable) {
                 s += "cannot be read";
             } else if (p.h) {

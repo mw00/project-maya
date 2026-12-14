@@ -14006,9 +14006,8 @@ def ik2_quant_pick(a, d: Path, prev: dict, fits: bool = True) -> str:
 
 
 def ik2_whole(m: dict, d: Path) -> bool:
-    """Whether the file set m's GGUF is whole in d (its published size)."""
-    f = d / m["gguf"]
-    return f.is_file() and file_incomplete(m, f) is None
+    """Whether every GGUF shard of file set m is whole in d (its published size)."""
+    return all((d / n).is_file() and file_incomplete(m, d / n) is None for n in m["files"])
 
 
 def ik2_about(small: bool = False) -> str:
@@ -15042,7 +15041,7 @@ def preflight_qwen4_before_build(a, man: dict, key: str, d: Path, options: dict,
         return True
     try:
         p = Q4S.plan(man, key, d, options["table"], options["mtp"], options["vision"], options["drafting"],
-                     backend, frozenset({Q4S.MMPROJ_FLAG}))
+                     backend, frozenset({Q4S.PLE_FLAG, Q4S.MTP_FLAG, Q4S.MMPROJ_FLAG}))
     except Q4S.Refused as e:
         fail(e.why, e.hint)
     need = Q4S.need_bytes(p)

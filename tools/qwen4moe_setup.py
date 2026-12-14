@@ -1038,6 +1038,9 @@ def plan(man: dict, key, model_dir: Path, table: str | None = None, mtp: str = D
             raise Refused(f"{MANIFEST.name} pins no {use_table} engram table", "pick another table, or the quant's own")
         if not separate:
             out["skipped"] = wants.pop()               # (its own table: not downloaded, the engine takes the other)
+            kind = f"{bundled} " if bundled else ""
+            notes.append(f"{out['skipped'].local.name} (part {len(parts)} of {len(parts)}, the quant's own "
+                         f"{kind}n-gram table) is skipped: {local_path(d, hub).name} replaces it via {PLE_FLAG}")
         out["table"] = Want("table", hub, local_path(d, hub), pins[hub])
         wants.append(out["table"])
     if mtp == "q8" and drafting == "off":
