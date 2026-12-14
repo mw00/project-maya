@@ -155,6 +155,19 @@ template <int NT> Q4_DEV void q4k_qsa_tail(const q4_item & it, unsigned char * l
         q4_sync(it);
 #endif
     }
+    // Multi-turn / resumed step: when c_prev0 < st.n0, the leading cells [c_prev0, st.n0) of the unfinished pool at
+    // c_prev1 = st.n0 + st.T - 1 were already stored in a.st by an earlier step and are untouched by the loop above.
+    if (a.st.snap_prev != nullptr && st.T >= 2 && c_prev0 < st.n0 && it.bx() == 0) {
+        const uint64_t rbytes = q4a_kv_row_bytes(a.kv.kv_type, n);
+        const int      n_pre  = st.n0 - c_prev0;
+        for (int m = g; m < n_pre; m += NT / 16) {
+            const uint8_t * src = q4a_pool_raw_key(a.st, st.slot, m, a.kv.kv_type, n);
+            uint8_t *       dst = q4a_state_snap_prev(a.st) + (uint64_t) m * rbytes;
+            for (uint64_t bi = (uint64_t) l; bi < rbytes; bi += 16u) {
+                dst[bi] = src[bi];
+            }
+        }
+    }
 }
 
 // ----------------------------------------------------------------------------------------------------------------
