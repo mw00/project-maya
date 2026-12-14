@@ -38,14 +38,14 @@ public:
         cuMemAddressFree(alias_, limit_ * page_bytes_);
     }
 
-    void init(int device, size_t total_bytes) {
+    void init(int device, size_t total_bytes, size_t requested_page_bytes = 16ull << 20) {
         properties_.type = CU_MEM_ALLOCATION_TYPE_PINNED;
         properties_.location = {CU_MEM_LOCATION_TYPE_DEVICE, device};
         access_ = {properties_.location, CU_MEM_ACCESS_FLAGS_PROT_READWRITE};
         size_t granularity = 0;
         check(cuMemGetAllocationGranularity(&granularity, &properties_, CU_MEM_ALLOC_GRANULARITY_MINIMUM),
               "get page granularity");
-        page_bytes_ = ((16ull << 20) + granularity - 1) / granularity * granularity;
+        page_bytes_ = (requested_page_bytes + granularity - 1) / granularity * granularity;
         limit_ = total_bytes / page_bytes_;
         check(cuMemAddressReserve(&alias_, limit_ * page_bytes_, 0, 0, 0), "reserve DMA addresses");
         handles_.reserve(limit_);

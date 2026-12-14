@@ -16058,11 +16058,15 @@ int main(int argc, char** argv) {
     std::vector<std::vector<std::unique_ptr<ik2::kv_pages::Range>>> kv_parallel;
     const bool layer_pipeline = paged_kv && g_par > 1;
     if (paged_kv) {
+        const char* pages_setting = getenv("IK2_KV_PAGE_MIB");
+        const int page_mib = pages_setting ? std::atoi(pages_setting) : 16;
+        if (page_mib != 2 && page_mib != 4 && page_mib != 8 && page_mib != 16)
+            die("IK2_KV_PAGE_MIB must be 2, 4, 8 or 16");
         for (int d = 0; d < 2; ++d) {
             use_dev(d);
             size_t free = 0, total = 0;
             CU(cudaMemGetInfo(&free, &total));
-            kv_pools[d].init(d, total);
+            kv_pools[d].init(d, total, (size_t) page_mib << 20);
         }
     }
 #else
@@ -18785,8 +18789,8 @@ int main(int argc, char** argv) {
             } catch (const std::bad_alloc&) {
                 return false;
             }
-            for (int d = 0; d < 2; ++d) {
-                use_dev(d);
+            auto copy_owner = [&](int d) {
+                CU(cudaSetDevice(d));
                 CU(cudaMemcpy(points[d].get(), s.point_pages[d]->data(), s.device_bytes[d], cudaMemcpyDeviceToHost));
                 size_t offset = 0;
                 const auto& pool = kv_pools[d];
@@ -18800,7 +18804,19 @@ int main(int argc, char** argv) {
                     }
                     offset += full;
                 }
+            };
+            static const char* spill_parallel = getenv("IK2_KV_SPILL_PARALLEL");
+            if (spill_parallel && std::atoi(spill_parallel)) {
+                // Each worker uses its owner's CUDA context. The scheduler retains
+                // the pages until both transfers and their host writes have completed.
+                std::thread first([&] { copy_owner(0); });
+                copy_owner(1);
+                first.join();
+            } else {
+                copy_owner(0);
+                copy_owner(1);
             }
+            CU(cudaSetDevice(g_cur));
             s.point_host = std::move(points);
             s.full_host = std::move(full_buffers);
             paged_release(s);
