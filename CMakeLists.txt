@@ -2412,6 +2412,10 @@ if(MAYA_BUILD_TESTS)
   add_executable(prefill_failure_test src/prefill/failure_test.cpp)
   target_include_directories(prefill_failure_test PRIVATE include)
   add_test(NAME prefill_failure_test COMMAND prefill_failure_test)
+  # GLM event polling policy (#1696: immediate exit on completion, yield-only on Windows, 50 us backoff on POSIX)
+  add_executable(glm_event_wait_test tests/glm_event_wait_test.cpp)
+  target_include_directories(glm_event_wait_test PRIVATE include)
+  add_test(NAME glm_event_wait_test COMMAND glm_event_wait_test)
 endif()
 
 set(_maya_cpu_sources src/kernels/cpu/pool.cpp src/kernels/cpu/expert_layout.cpp
