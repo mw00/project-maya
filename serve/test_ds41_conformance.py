@@ -925,7 +925,7 @@ class DeepSeek1214Tokenization(_CleanToolOrders):
         svc.engine = MockEngine(svc.tok, reply)
         req1 = {"messages": [{"role": "user", "content": "Weather and time in London?"}], "tools": tools}
         msgs1, t1, kw1 = openai_to_messages(req1, deepseek=True)
-        ids1, thinking1, max_new1 = svc.prepare(msgs1, t1, kw1, 256)
+        ids1, thinking1, max_new1 = svc.prepare(msgs1, t1, kw1, 1024)
         chunks = list(openai_chunks(svc, req1, ids1, thinking1, t1, max_new1, threading.Event()))
         res = openai_collect(chunks)
         choice = res["choices"][0]
@@ -966,12 +966,12 @@ class DeepSeek1214Tokenization(_CleanToolOrders):
             {"role": "user", "content": "Second"},
         ]
         for effort, expected_snippet in (
-            (42, "reasoning effort of 42"),
-            ("low", "reasoning effort of 50"),
-            ("medium", "reasoning effort of 75"),
-            ("high", "reasoning effort of 75"),
-            ("max", "reasoning effort of 100"),
-            ("xhigh", "reasoning effort of 100"),
+            (42, "Reasoning Effort: 42"),
+            ("low", "Reasoning Effort: 50"),
+            ("medium", "Reasoning Effort: 75"),
+            ("high", "Reasoning Effort: 75"),
+            ("max", "Reasoning Effort: 100"),
+            ("xhigh", "Reasoning Effort: 100"),
         ):
             with self.subTest(effort=effort):
                 msgs, tools, kw = openai_to_messages(
