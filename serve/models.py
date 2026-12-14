@@ -311,6 +311,19 @@ def trained_context_ds4(pack) -> int | None:
     return None
 
 
+def pack_model_name_ds4(pack) -> str | None:
+    """The GGUF general.name recorded in ds4.txt by tools/ds4/pack_gguf.py, or None when absent/unreadable."""
+    try:
+        with open(Path(pack) / "ds4.txt", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                k, _, v = line.strip().partition(" ")
+                if k == "model_name" and v.strip():
+                    return v.strip()
+    except OSError:
+        pass
+    return None
+
+
 _trained: dict = {}
 
 

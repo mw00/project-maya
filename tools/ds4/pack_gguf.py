@@ -694,6 +694,9 @@ def main() -> int:
         for k, v in vision.items():
             f.write("%s %s\n" % (k, v))
         f.write("format gguf\n")
+        gname = str(kv.get("general.name") or "").strip().replace("\r", " ").replace("\n", " ")
+        if gname:
+            f.write("model_name %s\n" % gname)
         f.write("model_dir %s\n" % model)
     with (out / "tensors.txt").open("w") as f:
         for i, name in enumerate(files):

@@ -2748,6 +2748,7 @@ def start_trained_context(svc, cfg: dict) -> threading.Thread | None:
     t.start()
     return t
 trained_context_ds4 = models.trained_context_ds4
+pack_model_name_ds4 = models.pack_model_name_ds4
 
 
 def gpu_list(cfg: dict) -> list[int]:
@@ -3458,6 +3459,7 @@ class Service:
         self.config_path = None                          # the run config (a context change is saved into it)
         self.savings = None                              # serve/savings.py's Ledger: what the API would have charged
         self.model_dir = None                            # the model's folder (free disk on the dashboard)
+        self.pack_model_name = None                      # GGUF general.name recorded in ds4.txt (1017 vs 1214)
         self.model_label = None                          # what runs, as users see it: "MiniMax M3.1 · Maya-XS"
         self.trained_context = None                      # what the model was trained for (its GGUF): the slider's top
         self.lookup = None                               # DeepSeek's prompt lookup (--suffix-draft above 0); the others' INFO says
@@ -3608,7 +3610,7 @@ class Service:
             return False
         if getattr(self.template, "deepseek_1214", False):
             return True
-        return any("1214" in str(v or "") for v in (self.model, self.model_label, self.model_dir))
+        return any("1214" in str(v or "") for v in (self.model, self.model_label, self.model_dir, self.pack_model_name))
 
     def render_ids(self, messages, tools, kwargs, suffix="") -> list[int]:
         """The template rendered for `messages` and `tools` (+ `suffix`, text the server appends to the prompt) and
@@ -9241,6 +9243,7 @@ def main() -> int:
         start_trained_context(svc, cfg)                 #  the slider's top was the fallback before; nothing else moves)
     elif "--pack" in args[:-1]:                         # DeepSeek's pack (its ds4.txt), MiniMax's (mm3.txt); its folder
         svc.trained_context = trained_context_ds4(args[args.index("--pack") + 1])
+        svc.pack_model_name = pack_model_name_ds4(args[args.index("--pack") + 1])
         svc.model_dir = Path(args[args.index("--pack") + 1]).resolve().parent
         # (DeepSeek's engine drafts unless --dspark off / none - "none" does not even load the blocks - when the pack
         #  has them; MiniMax's says so itself, INFO dspark=)
