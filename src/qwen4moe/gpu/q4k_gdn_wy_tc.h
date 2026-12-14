@@ -516,11 +516,8 @@ Q4_DEV void q4k_gdn_wy_mat_tc(const q4_item & it, unsigned char * lds, const q4a
     uint8_t *                   wy_raw = reinterpret_cast<uint8_t *>(a.wy);
     const q4k_gdn_wy_tc_kh_ptrs kp     = q4k_gdn_wy_tc_get_kh(wy_raw, c_loc, kh, Hk, Hv, S);
 
-    const bool       x_f16 = (a.x_f16 != 0);
-    const float *    xk    = a.x + (size_t) t0 * cd + kd + kh * S;
-    const float *    xq    = a.x + (size_t) t0 * cd + kh * S;
-    const uint16_t * xk16  = reinterpret_cast<const uint16_t *>(a.x) + (size_t) t0 * cd + kd + kh * S;
-    const uint16_t * xq16  = reinterpret_cast<const uint16_t *>(a.x) + (size_t) t0 * cd + kh * S;
+    const float * xk = a.x + (size_t) t0 * cd + kd + kh * S;
+    const float * xq = a.x + (size_t) t0 * cd + kh * S;
 
     constexpr size_t P_H       = (size_t) C * Q4_GDN_TC_KSTR;
     uint16_t *       smA       = reinterpret_cast<uint16_t *>(lds);
@@ -860,11 +857,8 @@ Q4_DEV void q4k_gdn_wy_mat_tc(const q4_item & it, unsigned char * lds, const q4a
     uint8_t *                   wy_raw = reinterpret_cast<uint8_t *>(a.wy);
     const q4k_gdn_wy_tc_kh_ptrs kp     = q4k_gdn_wy_tc_get_kh(wy_raw, c_loc, kh, Hk, Hv, S);
 
-    const bool       x_f16 = (a.x_f16 != 0);
-    const float *    xk    = a.x + (size_t) t0 * cd + kd + kh * S;
-    const float *    xq    = a.x + (size_t) t0 * cd + kh * S;
-    const uint16_t * xk16  = reinterpret_cast<const uint16_t *>(a.x) + (size_t) t0 * cd + kd + kh * S;
-    const uint16_t * xq16  = reinterpret_cast<const uint16_t *>(a.x) + (size_t) t0 * cd + kh * S;
+    const float * xk = a.x + (size_t) t0 * cd + kd + kh * S;
+    const float * xq = a.x + (size_t) t0 * cd + kh * S;
 
     constexpr size_t P_H       = (size_t) C * Q4_GDN_TC_KSTR;
     uint16_t *       smA       = reinterpret_cast<uint16_t *>(lds);
