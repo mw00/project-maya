@@ -9203,9 +9203,12 @@ struct Model::Impl {
         c.unbuffered = store_env("DS4_STORE_UNBUFFERED", 0.0) != 0;   // (Windows: the buffered handles by default)
 #endif
         c.ram_avail = [this] { return ram_room(); };
+        int dev0_integ = 0;
+        if (devs.size() == 1 && cudaDeviceGetAttribute(&dev0_integ, cudaDevAttrIntegrated, devs[0].id) != cudaSuccess)
+            (void) cudaGetLastError();
         const bool pin_store = store_env("DS4_STORE_PIN", 0.0) != 0 && devs.size() == 1 && !lane_env_off() &&
                                (std::getenv("DS4_STREAM_ZC") == nullptr || std::atoi(std::getenv("DS4_STREAM_ZC")) != 0) &&
-                               (ln_dev.empty() || !ln_dev[0].integrated);
+                               dev0_integ == 0;
         if (pin_store) {
             const int dev_id = devs[0].id;
             const unsigned pin_fl = copy_pin_flags(cudaHostRegisterPortable | cudaHostRegisterMapped);
