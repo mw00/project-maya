@@ -10990,7 +10990,8 @@ struct LayerPipelineSlot {
     FastGraph first, last[4];
     uint8_t* handoff = nullptr;
     int *input = nullptr, *input_host = nullptr, *argmax = nullptr;
-    float* logits = nullptr;
+    float *logits = nullptr, *logits_device = nullptr;
+    int* candidates = nullptr;
     cudaEvent_t ready = nullptr;
 };
 std::array<LayerPipelineSlot, kParMax> g_layer_slots;
@@ -11105,6 +11106,11 @@ size_t slots_init(Model& M, int n, int ctx, int ctx_s) {
 }
 
 #ifdef MAYA_IK2_KV_PAGES
+bool pipeline_compact() {
+    const char* value = getenv("IK2_PIPE_CAND");
+    return value && std::atoi(value);
+}
+
 void pipeline_init(Model& M) {
     const int C = M.c.C;
     use_dev(0);
@@ -11118,6 +11124,43 @@ void pipeline_init(Model& M) {
         slot.input = dalloc<int>(2);
         CU(cudaEventCreateWithFlags(&slot.ready, cudaEventDisableTiming));
     }
+    if (!pipeline_compact()) return;
+    use_dev(1);
+    for (int i = 0; i < g_par; ++i) {
+        auto& slot = g_layer_slots[i];
+        slot.logits_device = dalloc<float>(M.c.n_rows);
+        CU(cudaHostAlloc(&slot.candidates, (2 + 2 * kCandCap) * sizeof(int), cudaHostAllocPortable));
+    }
+}
+
+OutMode pipeline_output(double temperature, bool opening, bool several_starts) {
+    static const bool compact = pipeline_compact();
+    if (opening) return several_starts ? OutMode::kLogits : OutMode::kArgmax;
+    if (temperature <= 0) return OutMode::kArgmax;
+    return compact ? OutMode::kCand : OutMode::kLogits;
+}
+
+void pipeline_candidates(int slot_id, OutMode mode, int vocab, std::vector<std::pair<float, int>>& cd) {
+    auto& slot = g_layer_slots[slot_id];
+    if (mode == OutMode::kCand) {
+        const int* result = slot.candidates;
+        const int count = result[0];
+        // A full boundary bin can exceed the buffer. The slot still owns
+        // its logits, even if a later request has used the shared head.
+        if (count >= std::min(kCandK, vocab) && count <= kCandCap) {
+            const int* idx = result + 2;
+            const float* values = reinterpret_cast<const float*>(idx + kCandCap);
+            cd.resize(count);
+            for (int i = 0; i < count; ++i) cd[i] = {values[i], idx[i]};
+            return;
+        }
+        use_dev(1);
+        CU(cudaMemcpyAsync(slot.logits, slot.logits_device, (size_t) vocab * sizeof(float),
+                           cudaMemcpyDeviceToHost, g_cs));
+        CU(cudaStreamSynchronize(g_cs));
+    }
+    cd.resize(vocab);
+    for (int v = 0; v < vocab; ++v) cd[v] = {slot.logits[v], v};
 }
 
 void pipeline_handoff(const Work& W, int width, uint8_t* slab, bool send) {
@@ -11141,6 +11184,10 @@ void pipeline_stage(Model& M, int slot_id, bool send, int token, int pos, OutMod
     work.pos_h[0] = pos;
     work.argmax_h = slot.argmax;
     work.logits_h = slot.logits;
+    if (!send && mode == OutMode::kCand) {
+        work.logits = slot.logits_device;
+        work.cand_h = slot.candidates;
+    }
     FastGraph& graph = send ? slot.first : slot.last[(int) mode];
     if (send) {
         slot.input_host[0] = token;
@@ -20004,6 +20051,9 @@ int main(int argc, char** argv) {
                         const int T = (int) go.size();
                         int tk[kParMax], ps[kParMax], sl[kParMax], am[kParMax];
                         bool cand = false;
+#ifdef MAYA_IK2_KV_PAGES
+                        OutMode modes[kParMax]{};
+#endif
                         for (int t = 0; t < T; ++t) {
                             tk[t] = go[t]->tok, ps[t] = (int) sh[go[t]->slot].hist.size(), sl[t] = go[t]->slot;
                             cand = cand || go[t]->temp > 0 || (go[t]->starts.on() && go[t]->starts.opts().size() > 1);
@@ -20016,8 +20066,9 @@ int main(int argc, char** argv) {
                                 if (!r.first_stage_queued)
                                     pipeline_stage(M, sl[t], true, tk[t], ps[t], OutMode::kNone);
                                 r.first_stage_queued = false;
-                                const bool logits = r.temp > 0 || (r.starts.on() && r.starts.opts().size() > 1);
-                                pipeline_stage(M, sl[t], false, tk[t], ps[t], logits ? OutMode::kLogits : OutMode::kArgmax);
+                                const bool opening = r.starts.on();
+                                modes[t] = pipeline_output(r.temp, opening, opening && r.starts.opts().size() > 1);
+                                pipeline_stage(M, sl[t], false, tk[t], ps[t], modes[t]);
                             }
                             CU(cudaStreamSynchronize(g_s));
                             for (int t = 0; t < T; ++t) am[t] = *g_layer_slots[sl[t]].argmax;
@@ -20030,9 +20081,7 @@ int main(int argc, char** argv) {
                             auto candidates = [&](std::vector<std::pair<float, int>>& cd) {
 #ifdef MAYA_IK2_KV_PAGES
                                 if (layer_pipeline) {
-                                    const auto* logits = g_layer_slots[sl[t]].logits;
-                                    cd.resize(c.n_vocab);
-                                    for (int v = 0; v < c.n_vocab; ++v) cd[v] = {logits[v], v};
+                                    pipeline_candidates(sl[t], modes[t], c.n_vocab, cd);
                                     return;
                                 }
 #endif
