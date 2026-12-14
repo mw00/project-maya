@@ -920,7 +920,7 @@ class DeepSeek1214Tokenization(_CleanToolOrders):
             "</｜DSML｜ invoke>\n"
             '<｜DSML｜ invoke name="get_time">\n'
             '<｜DSML｜ parameter name="tz" string="true">Europe/London</｜DSML｜ parameter>\n'
-            "</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+            "</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>"
         )
         svc = self._service("DeepSeek-V4.1-Flash-1214")
         svc.engine = MockEngine(svc.tok, reply, max_context=4096)
