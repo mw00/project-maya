@@ -2422,6 +2422,7 @@ struct Model::Impl {
     // a hand-back that could not finish (a device selection, sync, copy or table write failed): an expert table may
     // name a slot the prompt path's buffers overwrote - no later request runs (forward / forward_chunks refuse)
     bool lend_broken = false;
+    bool wait_wedged = false;   // (a bounded host wait timed out: that stream still holds work - the engine must end)
     static constexpr const char* kLendBroken =
         "the prompt path's room could not be handed back - the expert tables are unknown; restart the engine";
     // Model::broken: no later request can trust this process's state - the hand-back above failed, or a layer device's
@@ -2431,7 +2432,7 @@ struct Model::Impl {
     // allocation, a bad argument - is not one.  The helper is not asked: an error there already hands its picks to the
     // CPU lane (helper_dead) and the layer devices go on
     bool broken() {
-        if (lend_broken || front_dead) return true;
+        if (lend_broken || front_dead || wait_wedged) return true;
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
         // A timed-out peer collective can leave valid GPU streams but invalid model state.
         // Its error stays set for this process, so reset cannot make a later request safe.
@@ -24338,6 +24339,53 @@ struct Model::Impl {
         return true;
     }
 
+    // (a host wait on a driver that never completes must fail the request, not wedge the engine: this sync polls an
+    //  event against a deadline.  MAYA_DS4_WAIT_S sets it in seconds, 120 by default; 0 waits as before.  A timed-out
+    //  step leaves that stream holding work, so the process cannot be trusted any more: wait_wedged makes Model::broken
+    //  report it, and the serve loop ends the engine after the request's error (exit 3), as for a layer device's fault)
+    int wait_s() const {
+        static const int v = [] {
+            const char* e = ds4_env("MAYA_DS4_WAIT_S");
+            if (e == nullptr || *e == 0) return 120;
+            const int x = std::atoi(e);
+            return (x >= 0 && std::strspn(e, "0123456789") == std::strlen(e)) ? x : 120;
+        }();
+        return v;
+    }
+    bool sync_bounded(Dev& d, const char* what, std::string& err) {
+        const int secs = wait_s();
+        if (secs <= 0) { CK(cudaStreamSynchronize(d.st)); return true; }
+        cudaEvent_t ev = nullptr;
+        if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventRecord(ev, d.st) != cudaSuccess) {
+            (void) cudaGetLastError();
+            if (ev != nullptr) cudaEventDestroy(ev);
+            CK(cudaStreamSynchronize(d.st));   // (no event at hand: the old wait, never a refused request)
+            return true;
+        }
+        const double t0 = now_ms();
+        for (;;) {
+            const cudaError_t q = cudaEventQuery(ev);
+            if (q == cudaSuccess) break;
+            if (q != cudaErrorNotReady) {
+                err = std::string(what) + ": " + cudaGetErrorString(q);
+                (void) cudaGetLastError();
+                cudaEventDestroy(ev);
+                return false;
+            }
+            if (now_ms() - t0 >= (double) secs * 1000.0) {
+                err = std::string(what) + " did not complete within " + std::to_string(secs) +
+                      " s - a GPU completion never arrived";
+                wait_wedged = true;
+                cudaEventDestroy(ev);
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        cudaEventDestroy(ev);
+        return true;
+    }
+
     bool forward(const int* tk, int T, int logits_rows, std::string& err, int seed_rows = -1) {
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
         if (peer_ar_failed.load(std::memory_order_relaxed)) {
@@ -24408,7 +24456,7 @@ struct Model::Impl {
         Dev& d = devs[(size_t) head_dev];
         cudaSetDevice(d.id);
         const double th = now_ms();
-        CK(cudaStreamSynchronize(d.st));
+        if (!sync_bounded(d, "the head's stream", err)) return false;
         st.head_ms += now_ms() - th;
         prof_collect(false);
         pos += T;
