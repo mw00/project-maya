@@ -1,5 +1,5 @@
 // sycl/native/mmq.cpp - the port's answer to include/maya/prefill/moe_mmq.hpp and moe_mmq_strata.hpp: the batched prompt
-// path's expert products, for the types the packs' experts have (IQ1_S, IQ2_XXS, IQ2_S, IQ3_XXS, IQ3_S).
+// path's expert products, for the types the packs' experts have (IQ1_S, IQ2_XXS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, Q5_K).
 //
 // A CUDA or HIP build compiles llama.cpp's MMQ kernels (ggml-cuda's mmq.cuh, around the matrix instructions of those
 // GPUs) into maya_mmq. None of that is translated here. This is a kernel of the port's, on the model of Strata's own
@@ -17,10 +17,13 @@
 //   IQ3_XXS  db * grid[j] * sign:  grid 4 bytes (4, 12, ... 62) a code, two codes an 8-vector
 //   IQ3_S    db * grid[j] * sign:  grid 4 bytes a code as IQ3_XXS's, 512 codes (a code's ninth bit in the block's qh),
 //            the odd magnitudes 1 to 15; a sign bit a weight; a scale a 32 of its own
+//   IQ4_XS   dl * kvalues_iq4nl[nibble]:  the codebook's 16 values (-127 .. 113), a 4-bit code a weight; a code's place
+//            (the first 16 of a 32 its low nibbles, the last 16 its high ones); ls 6 bits, dl = d * (ls - 32) a 32
+//   Q5_K     d * sc * q - dmin * mn:  q 0..31 (a 4-bit code and the 5th bit in the block's qh), sc and mn 6 bits a 32
 // With the activations of a 32 as x ~ dx * q and `sum` the sum of their floats (quantize below), a 32 of IQ1_S gives
 //   sum_i x_i * (g_i + delta)  =  dx * (q . g) + delta * sum      the dot exact, as ggml's MMQ uses its summs
-// one of IQ2_XXS or IQ3_XXS gives dx * (q . w), and one of IQ2_S dx * (db0 * (q0 . w0) + db1 * (q1 . w1)) over its
-// two 16s.
+// one of IQ2_XXS or IQ3_XXS gives dx * (q . w), one of IQ2_S dx * (db0 * (q0 . w0) + db1 * (q1 . w1)) over its
+// two 16s, one of IQ4_XS (dl * dx) * (q . w), and one of Q5_K (d * sc * dx) * (q . w) - dmin * mn * sum.
 //
 // Two kernels give the product, an output the same bits from either: MulMatQ, one work-item a weight row of one expert
 // over 4 of the expert's rows a step (the reference, plain SIMD arithmetic: about 340 G products a second on the B60);
@@ -69,6 +72,7 @@ static_assert(sizeof(Q8Block) == 144);
 static_assert(sizeof(block_iq1_s) == 50 && sizeof(block_iq2_xxs) == 66);
 static_assert(sizeof(block_iq3_xxs) == 98 && sizeof(block_iq2_s) == 82);
 static_assert(sizeof(block_iq3_s) == 110);
+static_assert(sizeof(block_iq4_xs) == 136 && sizeof(block_q5_K) == 176);
 
 constexpr int64_t pad512(int64_t n) { return (n + 511) / 512 * 512; }
 
@@ -327,6 +331,82 @@ struct IQ3S : Scaled<1> {
         }
         return r;
     }
+};
+
+struct IQ4XS : Scaled<1> {
+    static constexpr int BYTES = sizeof(block_iq4_xs);
+    static Sub sub(const uint8_t* blk, float d, int s) {
+        const block_iq4_xs* b = reinterpret_cast<const block_iq4_xs*>(blk);
+        const int ls = ((b->scales_l[s >> 1] >> (4 * (s & 1))) & 0xf) | (((b->scales_h >> (2 * s)) & 3) << 4);
+        const uint8_t* q = b->qs + 16 * s;  // the sub-block's 16 codes: 8 of the first 16 weights, then 8 of the last 16
+        Sub r;
+        r.db[0] = d * (float)(ls - 32);
+        for (int l = 0; l < 4; ++l) {
+            const uint8_t* c = q + 8 * (l % 2);
+            const int sh = 4 * (l / 2);  // the first 16 weights are the codes' low nibbles, the last 16 the high ones
+            r.w[l] = I16x8(kvalues_iq4nl[(c[0] >> sh) & 0xf], kvalues_iq4nl[(c[1] >> sh) & 0xf], kvalues_iq4nl[(c[2] >> sh) & 0xf],
+                           kvalues_iq4nl[(c[3] >> sh) & 0xf], kvalues_iq4nl[(c[4] >> sh) & 0xf], kvalues_iq4nl[(c[5] >> sh) & 0xf],
+                           kvalues_iq4nl[(c[6] >> sh) & 0xf], kvalues_iq4nl[(c[7] >> sh) & 0xf]);
+        }
+        return r;
+    }
+};
+
+// Q5_K is the one type with an offset of its own making: a weight is d * sc * q - dmin * mn, so a 32 adds
+// (d * sc * dx) * (q . xq) - dmin * mn * sum to an output, as IQ1_S's delta does, through the offset.  Its codes are
+// read as 32-bit words (the weights of an expert begin on a 4-byte boundary, as the 176-byte block keeps them).
+struct Q5K {
+    static constexpr int BYTES = sizeof(block_q5_K);
+    static constexpr int PARTS = 1;
+    struct Sub {
+        I16x8 w[4];
+        float dl, dm;
+    };
+    static Sub sub(const uint8_t* blk, float d, int s) {
+        const block_q5_K* b = reinterpret_cast<const block_q5_K*>(blk);
+        int sc, mn;  // the sub-block's 6-bit scale and minimum (get_scale_min_k4)
+        if (s < 4) {
+            sc = b->scales[s] & 63;
+            mn = b->scales[s + 4] & 63;
+        } else {
+            sc = (b->scales[s + 4] & 0xf) | ((b->scales[s - 4] >> 6) << 4);
+            mn = (b->scales[s + 4] >> 4) | ((b->scales[s] >> 6) << 4);
+        }
+        // Two sub-blocks' 32 codes, four a word: the even one's are the low nibbles, the odd one's the high; a code's 5th
+        // bit is the sub-block's bit of its byte of qh.  The four codes of a word are folded to their five bits at once: a
+        // code at a time, with shifts and picks of its own, made MulMatQ<Q5K> six times slower on the B60.
+        const uint32_t* qw = reinterpret_cast<const uint32_t*>(b->qs + 32 * (s >> 1));
+        const uint32_t* hw = reinterpret_cast<const uint32_t*>(b->qh);
+        const bool odd = (s & 1) != 0;
+        const uint32_t nib = odd ? 0xF0F0F0F0u : 0x0F0F0F0Fu, fifth = (1u << s) * 0x01010101u;
+        const int drop = s >= 4 ? s - 4 : 4 - s;  // from the 5th bit's place in its byte to a code's bit 4
+        const auto q5 = [&](int i) {
+            const uint32_t q = qw[i / 4] & nib, h = hw[i / 4] & fifth;
+            const uint32_t c = ((odd ? q >> 4 : q) | (s >= 4 ? h >> drop : h << drop)) & 0x1F1F1F1Fu;
+            return (int16_t)((c >> (8 * (i % 4))) & 0x1F);
+        };
+        Sub r;
+        r.dl = d * (float)sc;
+        r.dm = *reinterpret_cast<const sycl::half*>(blk + 2) * (float)mn;
+        r.w[0] = I16x8(q5(0), q5(1), q5(2), q5(3), q5(4), q5(5), q5(6), q5(7));
+        r.w[1] = I16x8(q5(8), q5(9), q5(10), q5(11), q5(12), q5(13), q5(14), q5(15));
+        r.w[2] = I16x8(q5(16), q5(17), q5(18), q5(19), q5(20), q5(21), q5(22), q5(23));
+        r.w[3] = I16x8(q5(24), q5(25), q5(26), q5(27), q5(28), q5(29), q5(30), q5(31));
+        return r;
+    }
+    static void scales(const Sub& k, float* scale, float& offset) {
+        scale[0] = k.dl;
+        offset = -k.dm;
+    }
+    static float term(int, const float* scale, float offset, float dx, float sum, int32_t dot) {
+        return (scale[0] * dx) * (float)dot + offset * sum;
+    }
+    static float term(const Sub& k, int p, float dx, float sum, int32_t dot) {
+        float scale[PARTS], offset;
+        scales(k, scale, offset);
+        return term(p, scale, offset, dx, sum, dot);
+    }
+    static float value(const Sub& k, int l, int j) { return k.dl * (float)k.w[l][j] - k.dm; }
 };
 
 // One work-item: one weight row j of one expert, over that expert's rows R at a time (a decoded sub-block serves R
@@ -693,6 +773,8 @@ void by_type(int t, F&& f) {
         case GGML_TYPE_IQ2_S: f(IQ2S{}); return;
         case GGML_TYPE_IQ3_XXS: f(IQ3XXS{}); return;
         case GGML_TYPE_IQ3_S: f(IQ3S{}); return;
+        case GGML_TYPE_IQ4_XS: f(IQ4XS{}); return;
+        case GGML_TYPE_Q5_K: f(Q5K{}); return;
         default: break;
     }
     std::fprintf(stderr, "prefill mmq: type %d is not covered\n", t);
@@ -701,7 +783,7 @@ void by_type(int t, F&& f) {
 
 bool supported(int t) {
     return t == GGML_TYPE_IQ1_S || t == GGML_TYPE_IQ2_XXS || t == GGML_TYPE_IQ2_S || t == GGML_TYPE_IQ3_XXS ||
-           t == GGML_TYPE_IQ3_S;
+           t == GGML_TYPE_IQ3_S || t == GGML_TYPE_IQ4_XS || t == GGML_TYPE_Q5_K;
 }
 
 size_t matrix_bytes(int t, int64_t rows, int64_t cols) {

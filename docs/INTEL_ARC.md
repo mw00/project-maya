@@ -659,6 +659,16 @@ fix in two comparisons: 11 of 15 against the engine from before this line readin
 for word, `count-primes-10-to-30` lost; the other passes 12 and fails three of its own (a remainder, a word problem
 and a fruit count).
 
+**Maya-L's prompts read in batches (2026-12-13).** The port's MMQ kernel decodes IQ4_XS and Q5_K since that day - the
+types of Maya-L's down matrices, on 34 and 8 layers; its gate and up matrices are IQ3_S, read since 2026-12-06 - so
+Maya-L (GLM-5.3-Flash Maya-L, IQ3_S, 156 GB; 12,096 experts of 134 GiB, each with 2.2 times the bytes of one of
+Maya-M's) takes the batched path too. Measured through the server on two B60s with an MI50 beside each, `helper`,
+and `MAYA_GLM_RAM_HEADROOM_GB=8` (at 16 GB of headroom 250 experts fall outside every tier and four requests decode
+at 9.9 tokens/s): a 525-token prompt in 13.6 s, a 2K prompt in 18.4 s (112 tokens/s) and an 8K prompt in 37.7 s
+(218 tokens/s), against 55 s and 197 s token by token (an 8K prompt was not read token by token); one request decodes
+at 11.0 tokens/s and four together at 21.0 (Maya-M: 25.4 and 40.8). An answer starts slowly after a batched prompt,
+2.8 tokens/s over its first 36 tokens. The numbers are the ledger's, item 41.
+
 **The tiers fill in the expert profile's order (a defect of 2026-12-06, found and fixed the same evening).** At a
 start the warm-up fills VRAM with the experts a profile ranks first (`--expert-profile`; the setup passes its
 shipped one to every model), the pack's `expert_prior.txt` without one, identifier order without either. When that

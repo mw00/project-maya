@@ -103,8 +103,8 @@ the people who run the engine on this port: what runs, how it is built and start
   card-to-card copy.
 - `native/` - what is written for this backend by hand: what a CUDA or HIP build takes from a library this port does
   not have. `mmq.cpp` is the twin of the MMQ interface (`include/maya/prefill/moe_mmq.hpp`, `moe_mmq_strata.hpp`) that
-  a CUDA or HIP build compiles into `maya_mmq` from a patched copy of ggml's sources: for the packs' five weight types
-  (IQ1_S, IQ2_XXS, IQ3_XXS, IQ2_S, IQ3_S) the activations quantized to q8_1 as ggml-cuda's MMQ does, the expert products on the
+  a CUDA or HIP build compiles into `maya_mmq` from a patched copy of ggml's sources: for the packs' seven weight types
+  (IQ1_S, IQ2_XXS, IQ3_XXS, IQ2_S, IQ3_S, IQ4_XS, Q5_K) the activations quantized to q8_1 as ggml-cuda's MMQ does, the expert products on the
   card's matrix units (a SIMD product beside them gives the same bits), and the helpers the prompt path calls: the gate
   and up products gathered, SwiGLU, the gather of the rows, an index vector. `tests/mmq_parity.dp.cpp` (`mmq_parity`,
   the label `sycl_glm`) holds all of it against the host and the two products against each other; `--bench` times them.
@@ -687,6 +687,23 @@ the tables are plain `const` arrays that device code can index.
   `p2p` on both sides: the engine from before, reading token by token, against this one): 11 of 15 in three
   comparisons, two before the fix and one after, the same eleven word for word the other's and
   `count-primes-10-to-30` lost in each; the other passes 12 and fails three of its own.
+- IQ4_XS and Q5_K (2026-12-13): the down matrices of Maya-L (GLM-5.3-Flash Maya-L, IQ3_S) on 34 and 8 layers; its
+  gate and up matrices are IQ3_S, read since the entry above. The sixth and seventh type through the same
+  interface. IQ4_XS: one four-bit code a weight, on `kvalues_iq4nl`, and one six-bit scale a 32; a sub-block's 16
+  codes hold its first 16 weights in their low nibbles and its last 16 in the high ones. Q5_K is a trait of its
+  own, a weight `d * sc * q - dmin * mn`, its minimum through the offset slot IQ1_S uses for its delta. Its codes
+  are read as 32-bit words and a word's four codes are folded to their five bits at once: a code at a time, with
+  shifts and picks of its own, left `MulMatQ<Q5K>` six times slower and had the backend recompile that one kernel.
+  Until then every Maya-L prompt stayed on the token path ("glm prefill: CUDA0 has no prompt path (not covered:
+  blk.3 experts (types 21/13) ...) - token by token"), at 76 to 151 ms a token served. `mmq_parity`: 672 products
+  over seven types, both kernels the same bits, 234,388 q8 blocks bit for bit. `mmq_parity --bench`, 8 experts of
+  256 rows, on the matrix units of the two cards: 1,883 and 1,847 GMAC/s for the down product of 4096 by 2048 in
+  IQ4_XS (the SIMD product 232), 2,087 and 2,084 in Q5_K (283), and 1,684 and 1,662 for Maya-L's gate/up product
+  of 4096 by 4096 in IQ3_S (160). Measured through the server on two B60s with an MI50 beside each (`helper`, 8 GB
+  of headroom): a 525-token prompt in 13.6 s against 55.0 token by token, a 2K prompt in 18.4 s (112 tokens/s)
+  against 196.6, an 8K prompt in 37.7 s (218 tokens/s); one request decodes at 11.0 tokens/s against 15.3 and four
+  together at 21.0 against 23.9. An answer starts slowly after a batched prompt: 2.8 tokens/s over its first 36
+  tokens, the token path's rate from about the 77th.
 - The warm-up's order (2026-12-06): `fast_warm_order()` leads with the expert profile's pairs again. They were
   dropped when the order moved into that function for the helper's planning, so a start with a profile - the setup's
   shipped one included - filled its tiers in identifier order for a day, to no line's saying so: as many experts in
