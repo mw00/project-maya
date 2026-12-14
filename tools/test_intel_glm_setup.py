@@ -57,7 +57,9 @@ class Picker(unittest.TestCase):
             self.assertEqual(rows[1][0], maya.IK2_SHOWN)
             self.assertEqual(rows[2][0], maya.INTEL_GLM_SHOWN)
             self.assertIn("experimental", rows[2][1])
-            self.assertEqual(len(rows), 3)
+            self.assertIn(maya.Q.SHOWN["deepseek"], rows[3][0])        # (DeepSeek Maya-XS last, experimental)
+            self.assertIn("experimental", rows[3][1])
+            self.assertEqual(len(rows), 4)
             self.assertEqual(default, 0)
             with patch.object(maya, "choose", return_value=1):
                 self.assertEqual(maya.choose_intel_model(args(), {}), maya.IK2)
@@ -109,8 +111,15 @@ class Refusals(unittest.TestCase):
         self.assertEqual(fail.call_args.args[0], maya.INTEL_MODELS_ONLY)
 
     def test_other_models(self):
-        self.refused(args(model=maya.DS4), "deepseek")
         self.refused(args(model=maya.MM3), "minimax")
+
+    def test_deepseek_goes_to_the_intel_check(self):
+        # (DeepSeek-V4.1-Flash: experimental on Intel - set_up_ds4 keeps to INTEL_DS4_QUANTS itself)
+        with patch.object(maya, "fail", side_effect=Stop), patch.object(maya, "step"), \
+                patch.object(maya, "check_intel_pc", return_value=INTEL_PC) as chk:
+            self.assertEqual(maya.check_pc(args(model=maya.DS4), "deepseek"), INTEL_PC)
+        self.assertEqual(chk.call_args.kwargs, {"glm": True})
+        self.assertIn(maya.Q.setup_id("deepseek", "maya-xs"), maya.INTEL_MODELS_ONLY)
 
     def test_hy4_goes_to_the_intel_check(self):
         # (Hy4-Flash's Maya sizes: experimental on Intel - set_up_hy4 refuses Tencent's Q4_K_M there itself)
