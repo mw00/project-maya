@@ -25,6 +25,9 @@
 #include "ik2_cpu.hpp"
 #include "ik2_draft.hpp"
 #include "ik2_draft_key.hpp"
+#ifdef MAYA_IK2_CUBLASLT
+#include "ik2_expert_lt.hpp"
+#endif
 #include "ik2_kernels.cuh"
 #include "ik2_lane.hpp"
 #include "ik2_off.cuh"
@@ -2125,6 +2128,9 @@ struct DevCtx {
     ExpertCache EC;
     uint16_t* decode_weights = nullptr;
     uint16_t* prefill_weights = nullptr;
+#ifdef MAYA_IK2_CUBLASLT
+    std::unique_ptr<ik2::ExpertLt> expert_lt;
+#endif
 };
 std::vector<DevCtx> g_dev;
 Work& dev_work(int d) { return g_dev[d].W; }
@@ -3255,6 +3261,14 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
             CU(cudaMemcpyAsync(X.wtr, wtr, (size_t) S * 4, cudaMemcpyHostToDevice, g_s));
         }
 
+        auto expert_gemm = [&](const uint16_t* weights, int out_cols, int width, const uint16_t* input,
+                               int rows, float* out) {
+#ifdef MAYA_IK2_CUBLASLT
+            auto& lt = g_dev[g_cur].expert_lt;
+            if (g_pfx_pass && lt && lt->matmul(weights, input, out_cols, width, rows, out, g_s)) return;
+#endif
+            gemm16(weights, out_cols, width, input, rows, out, out_cols);
+        };
         // an expert's gate / up ([n][2 F] F32 from n FP16 rows of C) and down ([n][C] from n rows of F)
         auto gate_up = [&](int e, const uint16_t* x16, int n, float* gu) {
             const uint8_t* sl = X.slot_ptrs[e];
@@ -3265,13 +3279,13 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                 k::decode_f16(Ly.ty[0], sl, (size_t) F * C, X.w16, g_s);
                 k::decode_f16(Ly.ty[1], sl + Ly.eb[0], (size_t) F * C, X.w16 + (size_t) F * C, g_s);
             }
-            gemm16(X.w16, 2 * F, C, x16, n, gu, 2 * F);
+            expert_gemm(X.w16, 2 * F, C, x16, n, gu);
         };
         auto down = [&](int e, const uint16_t* h16, int n, float* y) {
             const uint8_t* packed_down = X.slot_ptrs[e] + Ly.eb[0] + Ly.eb[1];
             if (pfx_fused_down_wanted(Ly.ty[2], n) && pfx_fused_down(Ly.ty[2], packed_down, h16, C, F, n, y, g_s)) return;
             k::decode_f16(Ly.ty[2], packed_down, (size_t) C * F, X.w16, g_s);
-            gemm16(X.w16, C, F, h16, n, y, C);
+            expert_gemm(X.w16, C, F, h16, n, y);
         };
         // IK2_BATCH_PREFILL=1 (one GPU, every pick's expert in VRAM, a chunk of 64 tokens or more, the scratch big
         // enough): the chunk's picks gathered once, grouped by expert; each expert's gate / up and down over its rows;
@@ -15125,6 +15139,16 @@ int main(int argc, char** argv) {
         CB(cublasCreate(&g_dev[d].blas));
         CB(cublasSetStream(g_dev[d].blas, g_dev[d].s));
         CB(cublasSetMathMode(g_dev[d].blas, CUBLAS_DEFAULT_MATH));
+#ifdef MAYA_IK2_CUBLASLT
+        if (const char* use_lt = g_layer_local ? getenv("IK2_LAYER_EXPERT_LT") : nullptr; use_lt &&
+            std::atoi(use_lt)) {
+            auto lt = std::make_unique<ik2::ExpertLt>();
+            if (lt->setup(d)) {
+                g_dev[d].expert_lt = std::move(lt);
+                std::printf("layer-local: GPU %d uses tuned cuBLASLt for eligible prefill expert batches\n", d);
+            }
+        }
+#endif
     }
     g_ep = n_gpu == 2 && getenv("IK2_EP") && std::atoi(getenv("IK2_EP"));
     g_tp = n_gpu == 2 && !g_ep && getenv("IK2_TP") && std::atoi(getenv("IK2_TP"));
