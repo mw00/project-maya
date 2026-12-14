@@ -726,6 +726,8 @@ void q6k_cols_reserve();
 void decode_f32(int type, const uint8_t* blocks, size_t n, float* out, cudaStream_t s);
 /// ... on the host (the reference of the tests, and the embedding's rows).
 void decode_host(int type, const uint8_t* blocks, size_t n, float* out);
+void embedding_q4k_rms(const uint8_t* table, const int* token_pos, const float* weight,
+                       int width, float eps, float* out, int* pos, cudaStream_t s);
 
 // ---- the block path: a few tokens at once (2 .. 8, a speculative step's verify window) on the resident path, every
 // position read from the device (pos [T]: the tokens' positions, consecutive) so that a step's launches replay

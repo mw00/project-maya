@@ -438,8 +438,10 @@ struct Model {
     Mat out_w;            // [n_rows][C]
     float *out_norm, *out_res_score, *embd_norm;
     float* lp_query_all = nullptr;   // a looped core's message queries, layer by layer ([n_core][4][C]: Layer::lp_query's)
-    const uint8_t* embd;  // host Q8_0 [n_rows][C]
+    const uint8_t* embd;  // packed token embeddings on the host
     int embd_type;
+    uint8_t* embd_device = nullptr;
+    int *embd_token_pos = nullptr, *embd_token_pos_host = nullptr;  // token ID and position for decode graph replay
 };
 
 inline Layer& bind_visit(Model& M, int v) {
@@ -6501,7 +6503,7 @@ static struct HipLprof {
 } g_hip_lprof;
 #endif
 
-// one token's launches: its embedding row in W.emb_h and its position in W.pos_h[0] (pinned host; copied first)
+// One token's launches. The first stage takes its embedding and position from pinned host input.
 void fast_token_launches(Model& M, Work& W, OutMode out_mode, int begin = 0, int end = -1) {
     const bool skip_fetch = g_off && g_offs.noplan && g_offs.all_resident && !g_graph && !g_lane;
 #ifdef MAYA_USE_HIP
@@ -6524,9 +6526,14 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int begin = 0, int
     // the attention's key splits: fixed, so that the launches are the same at every position
     const int P_sl = std::min(128, std::max(1, (c.window + 63) / 64)), P_full = 128;
     if (begin == 0) {
-        CU(cudaMemcpyAsync(W.tmp, W.emb_h, Cb, cudaMemcpyHostToDevice, g_s));
-        k::rms(W.tmp, M.embd_norm, 1, C, c.eps, W.h, g_s);
-        CU(cudaMemcpyAsync(W.pos, W.pos_h, 4, cudaMemcpyHostToDevice, g_s));
+        if (M.embd_device) {
+            CU(cudaMemcpyAsync(M.embd_token_pos, M.embd_token_pos_host, 2 * sizeof(int), cudaMemcpyHostToDevice, g_s));
+            k::embedding_q4k_rms(M.embd_device, M.embd_token_pos, M.embd_norm, C, c.eps, W.h, W.pos, g_s);
+        } else {
+            CU(cudaMemcpyAsync(W.tmp, W.emb_h, Cb, cudaMemcpyHostToDevice, g_s));
+            k::rms(W.tmp, M.embd_norm, 1, C, c.eps, W.h, g_s);
+            CU(cudaMemcpyAsync(W.pos, W.pos_h, sizeof(int), cudaMemcpyHostToDevice, g_s));
+        }
     }
     // (KV streaming: the streamed visits' rows this token reads, a slot of the ring a few of the kernel's blocks -
     //  the first copies start now, under the layers before; a slot's next copy once its kernel is done.  Launched as
@@ -9863,8 +9870,13 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
         }
         if (moved) CU(cudaMemcpyAsync(g_offs.cost, &g_offs.cost_h, sizeof(k::LaneCost), cudaMemcpyHostToDevice, g_s));
     }
-    const size_t rb = (size_t) c.C / k::block_values(M.embd_type) * k::block_bytes(M.embd_type);
-    k::decode_host(M.embd_type, M.embd + (size_t) tok * rb, c.C, W.emb_h);
+    if (M.embd_device) {
+        M.embd_token_pos_host[0] = tok;
+        M.embd_token_pos_host[1] = pos;
+    } else {
+        const size_t rb = (size_t) c.C / k::block_values(M.embd_type) * k::block_bytes(M.embd_type);
+        k::decode_host(M.embd_type, M.embd + (size_t) tok * rb, c.C, W.emb_h);
+    }
     W.pos_h[0] = pos;
     kv_swing(M, false, pos);
     if (g_graph && (g_fgraph_slot != g_slot_cur || g_fgraph_abl != abl::cur())) {   // (--parallel: the graphs hold a
@@ -18081,6 +18093,27 @@ int main(int argc, char** argv) {
         return v;
     };
 
+#ifndef MAYA_GPU_PORTABLE
+    if (const char* setting = std::getenv("IK2_DECODE_EMBED_VRAM");
+        setting && std::atoi(setting) && g_layer_local && M.embd_type == k::kQ4_K && C == 4608) {
+        const int previous_device = g_cur;
+        use_dev(0);
+        const size_t bytes = tensor_bytes(*S.info("token_embd.weight"));
+        const cudaError_t status = cudaMalloc(&M.embd_device, bytes);
+        if (status == cudaErrorMemoryAllocation) {
+            (void) cudaGetLastError();
+            M.embd_device = nullptr;
+            std::fprintf(stderr, "decode: insufficient VRAM for the packed token embeddings\n");
+        } else {
+            CU(status);
+            CU(cudaMemcpy(M.embd_device, M.embd, bytes, cudaMemcpyHostToDevice));
+            M.embd_token_pos = dalloc<int>(2);
+            CU(cudaHostAlloc(&M.embd_token_pos_host, 2 * sizeof(int), cudaHostAllocPortable));
+            std::printf("decode: %.1f MiB of packed token embeddings resident on GPU 0\n", bytes / 1048576.0);
+        }
+        use_dev(previous_device);
+    }
+#endif
     refresh_cuda_backend();
     if (serve) {
         // --serve: requests on stdin, a line each - "GEN max_new temperature top_p seed stop,stop ids,ids,..." - and

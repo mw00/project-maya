@@ -6404,6 +6404,53 @@ __global__ void decode_f16_sub32_kernel(int type, const uint8_t* blocks, size_t 
 #pragma unroll
     for (int j = 0; j < 8; ++j) store_f16x4(o + 4 * j, y[4 * j], y[4 * j + 1], y[4 * j + 2], y[4 * j + 3]);
 }
+// One packed load supplies four adjacent Q4_K values with the same scale and minimum.
+__global__ void embedding_q4k_rms_kernel(const uint8_t* table, const int* token_pos, const float* weight,
+                                         int width, float eps, float* out, int* pos) {
+    MAYA_SHARED_DYN(float4, embedding);
+    MAYA_SHARED(float, sh, kBlk);
+    const uint8_t* packed = table + (size_t) token_pos[0] * (width / 256) * 144;
+    if (threadIdx.x == 0) *pos = token_pos[1];
+    const int n4 = width / 4;
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < n4; i += kBlk) {
+        const uint8_t* block = packed + (size_t) (i / 64) * 144;
+        const int sub = (i / 8) & 7;
+        int scale, minimum;
+        q4k_scale(block + 4, sub, scale, minimum);
+        const float2 dm = u32_to_f2(*reinterpret_cast<const uint32_t*>(block));
+        const float d = dm.x * (float) scale, mn = dm.y * (float) minimum;
+        const uint8_t* bytes = block + 16 + 32 * (sub / 2) + 4 * (i & 7);
+        const uint32_t q = *reinterpret_cast<const uint32_t*>(bytes) >> (4 * (sub & 1));
+        const float4 v = make_float4(d * (float) (q & 15u) - mn,
+                                     d * (float) ((q >> 8) & 15u) - mn,
+                                     d * (float) ((q >> 16) & 15u) - mn,
+                                     d * (float) ((q >> 24) & 15u) - mn);
+        embedding[i] = v;
+        // Match the regular RMS kernel's lane assignment and FP32 accumulation order.
+        sum += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+    }
+    // Reproduce the 256-thread RMS tree: strides 128, 64, and 32 before the warp reduction.
+    static_assert(kBlk == 256);
+    const int lane = threadIdx.x;
+    sh[lane] = sum;
+    __syncthreads();
+    if (lane < 32) {
+        const float a0 = sh[lane] + sh[lane + 128], a1 = sh[lane + 32] + sh[lane + 160];
+        const float a2 = sh[lane + 64] + sh[lane + 192], a3 = sh[lane + 96] + sh[lane + 224];
+        const float total = wsum((a0 + a2) + (a1 + a3));
+        if (lane == 0) sh[0] = rsqrtf(total / (float) width + eps);
+    }
+    __syncthreads();
+    const float rs = sh[0];
+    const float4* w4 = reinterpret_cast<const float4*>(weight);
+    float4* out4 = reinterpret_cast<float4*>(out);
+    for (int i = threadIdx.x; i < n4; i += kBlk) {
+        const float4 v = embedding[i], w = __ldg(w4 + i);
+        out4[i] = make_float4(v.x * rs * w.x, v.y * rs * w.y, v.z * rs * w.z, v.w * rs * w.w);
+    }
+}
+
 __global__ void decode_f32_kernel(int type, const uint8_t* blocks, size_t n, float* out) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = decode_value(type, blocks, i);
@@ -11366,6 +11413,13 @@ void decode_f32(int type, const uint8_t* blocks, size_t n, float* out, cudaStrea
     MAYA_LAUNCH(grid(n), kBlk, s, decode_f32_kernel)(type, blocks, n, out);
     check("decode_f32");
 }
+void embedding_q4k_rms(const uint8_t* table, const int* token_pos, const float* weight,
+                       int width, float eps, float* out, int* pos, cudaStream_t s) {
+    MAYA_LAUNCH_DYN(1, kBlk, (size_t) width * sizeof(float), s, embedding_q4k_rms_kernel)(
+        table, token_pos, weight, width, eps, out, pos);
+    check("embedding_q4k_rms");
+}
+
 void decode_host(int type, const uint8_t* blocks, size_t n, float* out) {
     if (type == kQ2_0 || type == kMXFP4) {
         for (size_t i = 0; i < n; ++i) out[i] = decode_value_q2_fp4(type, blocks, i);
