@@ -18231,6 +18231,19 @@ int main(int argc, char** argv) {
         // one engine (a coding agent and its subagents, two chats) then each read only their new tokens.  Least
         // recently used goes first past the budget; a session shorter than IK2_SESSION_CACHE_MIN (1024) is not kept.
         struct Stash {
+            struct DeviceFree {
+                int device;
+                void operator()(uint8_t* p) const {
+                    const int previous = g_cur;
+                    use_dev(device);
+                    CU(cudaFree(p));
+                    use_dev(previous);
+                }
+            };
+            std::array<std::unique_ptr<uint8_t, DeviceFree>, 2> device{{
+                {nullptr, DeviceFree{0}}, {nullptr, DeviceFree{1}},
+            }};
+            std::array<size_t, 2> device_bytes{};
             std::vector<int> tok;                           // the session's tokens up to its snapshot (pos)
             std::vector<uint64_t> sig;
             int pos = 0;
@@ -18263,6 +18276,19 @@ int main(int argc, char** argv) {
         size_t sc_budget = getenv("IK2_SESSION_CACHE_GB")
                                ? (size_t) (std::max(0.0, std::atof(getenv("IK2_SESSION_CACHE_GB"))) * 1073741824.0)
                                : 0;
+        const char* sc_vram_arg = getenv("IK2_SESSION_CACHE_VRAM_GB");
+        const double sc_vram_gb = sc_vram_arg ? std::atof(sc_vram_arg) : 0;
+        const bool sc_vram = sc_vram_gb > 0 && std::isfinite(sc_vram_gb) && g_layer_local && snapshot_vram;
+        if (sc_vram) {
+            size_t available = 0;
+            for (int d = 0; d < 2; ++d) {
+                use_dev(d);
+                size_t free = 0, total = 0;
+                CU(cudaMemGetInfo(&free, &total));
+                available += free;
+            }
+            sc_budget = (size_t) std::min(sc_vram_gb * 1073741824.0, (double) available);
+        }
         const int sc_min = getenv("IK2_SESSION_CACHE_MIN") ? std::max(1, std::atoi(getenv("IK2_SESSION_CACHE_MIN"))) : 1024;
         size_t sc_bytes = 0;
         uint64_t sc_clock = 0;
@@ -18274,9 +18300,128 @@ int main(int argc, char** argv) {
             sc_budget = 0;
         }
         if (sc_budget)
-            std::fprintf(stderr, "session cache: up to %.1f GiB of host RAM, sessions of %d tokens or more\n",
-                         sc_budget / 1073741824.0, sc_min);
+            std::fprintf(stderr, "session cache: up to %.1f GiB of %s, sessions of %d tokens or more\n",
+                         sc_budget / 1073741824.0, sc_vram ? "VRAM across both GPUs" : "host RAM", sc_min);
         auto full_kv = [&](const Layer& Ly) { return !(Ly.sliding && Ly.kv_cap < ctx); };
+        const size_t session_row_bytes = KD * kv_elem_b;
+        const size_t session_conv_bytes[] = {12ull * KD, 12ull * KD, 12ull * C, 12ull * C};
+        std::array<size_t, 2> session_full_layers{};
+        std::array<size_t, 2> session_point_bytes{};
+        std::vector<size_t> session_visit_offset, session_conv_offset;
+        if (sc_vram) {
+            session_visit_offset.resize(M.V.size());
+            session_conv_offset.resize(M.V.size());
+            std::copy(snapshot_stride.begin(), snapshot_stride.end(), session_point_bytes.begin());
+            for (size_t l = 0; l < M.V.size(); ++l) {
+                const auto& visit = M.V[l];
+                const auto& layer = M.L[visit.l];
+                const int dev = layer.dev;
+                if (!layer.sliding || visit.kv_cap >= ctx)
+                    session_visit_offset[l] = session_full_layers[dev]++;
+                session_conv_offset[l] = session_point_bytes[dev];
+                for (size_t bytes : session_conv_bytes) session_point_bytes[dev] += bytes;
+            }
+        }
+        // A session packs its full-attention rows once, then the convs and sliding windows at every saved point.
+        auto session_copy_device = [&](Stash& s, const Snap& sn, size_t point, int pos, bool save, bool with_full) {
+            const size_t full_bytes = s.pos * session_row_bytes;
+            const size_t window_bytes = std::min(pos, c.window) * session_row_bytes;
+            for (size_t l = 0; l < M.V.size(); ++l) {
+                Layer& ly = bind_visit(M, (int) l);
+                const int dev = ly.dev;
+                use_dev(dev);
+                auto copy = [&](void* live, uint8_t* parked, size_t bytes) {
+                    CU(cudaMemcpyAsync(save ? parked : live, save ? live : parked, bytes, cudaMemcpyDeviceToDevice, g_s));
+                };
+                uint8_t* base = s.device[dev].get();
+                uint8_t* snapshot = base + 2 * full_bytes * session_full_layers[dev] + point * session_point_bytes[dev];
+                uint8_t* conv = snapshot + session_conv_offset[l];
+                for (int i = 0; i < 4; ++i) {
+                    copy(sn.h[l * 4 + i], conv, session_conv_bytes[i]);
+                    conv += session_conv_bytes[i];
+                }
+                if (!full_kv(ly)) {
+                    uint8_t* live = snapshot_k(sn, l, dev);
+                    uint8_t* parked = snapshot + snapshot_offset[l];
+                    copy(live, parked, window_bytes);
+                    copy(live + kv_window_bytes, parked + kv_window_bytes, window_bytes);
+                } else if (with_full) {
+                    uint8_t* parked = base + 2 * full_bytes * session_visit_offset[l];
+                    const size_t bytes = pos * session_row_bytes;
+                    copy(g_kv_fp8 ? ly.kc8 : (uint8_t*) ly.kc, parked, bytes);
+                    copy(g_kv_fp8 ? ly.vc8 : (uint8_t*) ly.vc, parked + full_bytes, bytes);
+                }
+            }
+        };
+        auto erase_stash = [&](std::list<Stash>::iterator it) {
+            sc_bytes -= it->bytes;
+            return stash.erase(it);
+        };
+        auto stash_lru = [&](std::list<Stash>::iterator keep) {
+            auto lru = stash.end();
+            for (auto it = stash.begin(); it != stash.end(); ++it)
+                if (it != keep && (lru == stash.end() || it->used < lru->used)) lru = it;
+            return lru;
+        };
+        auto stash_save_device = [&](Stash& s, int latest, std::list<Stash>::iterator keep, bool resume_whole) {
+            std::vector<int> points;
+            for (int i = 0; i < (int) snaps.size(); ++i)
+                if (snaps[i].pos > 0 && snaps[i].pos < s.pos) points.push_back(i);
+            std::sort(points.begin(), points.end(), [&](int a, int b) { return snaps[a].pos < snaps[b].pos; });
+            points.erase(std::unique(points.begin(), points.end(),
+                                     [&](int a, int b) { return snaps[a].pos == snaps[b].pos; }), points.end());
+            std::array<size_t, 2> free{}, evictable{};
+            for (int d = 0; d < 2; ++d) {
+                use_dev(d);
+                size_t bytes = 0, total = 0;
+                CU(cudaMemGetInfo(&bytes, &total));
+                free[d] = bytes;
+                for (auto it = stash.begin(); it != stash.end(); ++it)
+                    if (it != keep) evictable[d] += it->device_bytes[d];
+            }
+            constexpr size_t reserve = 1ull << 30;
+            const size_t protected_bytes = keep == stash.end() ? 0 : keep->bytes;
+            // A whole restore frees its parked copy immediately after saving the outgoing session.
+            const size_t swap_bytes = resume_whole ? protected_bytes : 0;
+            const size_t budget = sc_budget - protected_bytes + swap_bytes;
+            while (true) {
+                for (int d = 0; d < 2; ++d)
+                    s.device_bytes[d] = 2 * s.pos * session_row_bytes * session_full_layers[d] +
+                        (points.size() + 1) * session_point_bytes[d];
+                s.bytes = s.device_bytes[0] + s.device_bytes[1];
+                if (s.bytes <= budget && s.device_bytes[0] + reserve <= free[0] + evictable[0] &&
+                    s.device_bytes[1] + reserve <= free[1] + evictable[1]) break;
+                if (points.empty()) return false;
+                points.erase(points.begin());
+            }
+            while (sc_bytes - swap_bytes + s.bytes > sc_budget || s.device_bytes[0] + reserve > free[0] ||
+                   s.device_bytes[1] + reserve > free[1]) {
+                const auto victim = stash_lru(keep);
+                if (victim == stash.end()) return false;
+                for (int d = 0; d < 2; ++d) free[d] += victim->device_bytes[d];
+                erase_stash(victim);
+            }
+            for (int d = 0; d < 2; ++d) {
+                use_dev(d);
+                uint8_t* ptr = nullptr;
+                const auto status = cudaMalloc(&ptr, s.device_bytes[d]);
+                if (status == cudaErrorMemoryAllocation) {
+                    (void) cudaGetLastError();
+                    std::fprintf(stderr, "session cache: GPU %d could not park %d tokens\n", d, s.pos);
+                    return false;
+                }
+                CU(status);
+                s.device[d].reset(ptr);
+            }
+            for (int i : points) {
+                session_copy_device(s, snaps[i], s.pts.size(), snaps[i].pos, true, false);
+                s.pts.emplace_back();
+                s.pts.back().pos = snaps[i].pos;
+            }
+            session_copy_device(s, snaps[latest], s.pts.size(), s.pos, true, true);
+            for (auto& d : g_dev) CU(cudaStreamSynchronize(d.s));
+            return true;
+        };
         using KvWindow = std::vector<uint8_t>;
         auto spill_window = [&](const Snap& sn, size_t l, int dev, KvWindow& k, KvWindow& v) {
             if (snapshot_vram) {
@@ -18294,8 +18439,16 @@ int main(int argc, char** argv) {
             CU(cudaMemcpyAsync(dst, k.data(), k.size(), cudaMemcpyHostToDevice, g_s));
             CU(cudaMemcpyAsync(dst + kv_window_bytes, v.data(), v.size(), cudaMemcpyHostToDevice, g_s));
         };
+        auto stash_insert = [&](Stash&& s, double ts) {
+            s.used = ++sc_clock;
+            sc_bytes += s.bytes;
+            std::fprintf(stderr, "session cache: put aside %d tokens (%.0f MiB) in %.0f ms; %zu sessions, %.1f GiB%s\n",
+                         s.pos, s.bytes / 1048576.0, (now() - ts) * 1e3, stash.size() + 1, sc_bytes / 1073741824.0,
+                         sc_vram ? " VRAM" : "");
+            stash.push_back(std::move(s));
+        };
         // the session on the GPU (its latest snapshot) into the cache; `keep`: an entry not to evict or replace
-        auto stash_put = [&](std::list<Stash>::iterator keep) {
+        auto stash_put = [&](std::list<Stash>::iterator keep, bool resume_whole = false) {
             if (!sc_budget) return;
             int b = -1;
             for (int i = 0; i < (int) snaps.size(); ++i)
@@ -18304,14 +18457,35 @@ int main(int argc, char** argv) {
             const Snap& sn = snaps[b];
             const int pos = sn.pos;
             auto sig_at = [&](const std::vector<uint64_t>& s, int i) { return i < (int) s.size() ? s[i] : (uint64_t) 0; };
+            auto superseded = [&](std::list<Stash>::iterator it) {
+                if (it == keep || it->pos > pos) return false;
+                for (int i = 0; i < it->pos; ++i)
+                    if (it->tok[i] != hist[i] || sig_at(it->sig, i) != sig_at(hist_sig, i)) return false;
+                return true;
+            };
+            Stash s;
+            s.pos = pos;
+            s.tok.assign(hist.begin(), hist.begin() + pos);
+            s.sig.assign(hist_sig.begin(), hist_sig.begin() + std::min((size_t) pos, hist_sig.size()));
+            if (sc_vram) {
+                for (auto it = stash.begin(); it != stash.end(); ++it) {
+                    if (it->pos == pos && superseded(it)) {
+                        it->used = ++sc_clock;
+                        return;
+                    }
+                }
+                const double ts = now();
+                if (!stash_save_device(s, b, keep, resume_whole)) return;
+                for (auto it = stash.begin(); it != stash.end();)
+                    it = superseded(it) ? erase_stash(it) : std::next(it);
+                stash_insert(std::move(s), ts);
+                return;
+            }
             // (an entry of this session at an earlier turn: a prefix of it, superseded - its points go on in the new
             //  entry: the full layers' rows before them are the new entry's too)
             std::vector<Stash::Pt> old_pts;
             for (auto it = stash.begin(); it != stash.end();) {
-                bool prefix = it != keep && it->pos <= pos;
-                for (int i = 0; prefix && i < it->pos; ++i)
-                    prefix = it->tok[i] == hist[i] && sig_at(it->sig, i) == sig_at(hist_sig, i);
-                if (prefix) {
+                if (superseded(it)) {
                     for (auto& q : it->pts) old_pts.push_back(std::move(q));
                     if (it->pos < pos) {
                         Stash::Pt q;
@@ -18322,16 +18496,12 @@ int main(int argc, char** argv) {
                                 q.kv_k[l] = std::move(it->kv_k[l]), q.kv_v[l] = std::move(it->kv_v[l]);
                         old_pts.push_back(std::move(q));
                     }
-                    sc_bytes -= it->bytes, it = stash.erase(it);
+                    it = erase_stash(it);
                 } else {
                     ++it;
                 }
             }
             const double ts = now();
-            Stash s;
-            s.pos = pos;
-            s.tok.assign(hist.begin(), hist.begin() + pos);
-            s.sig.assign(hist_sig.begin(), hist_sig.begin() + std::min((size_t) pos, hist_sig.size()));
             const size_t cc[4] = {KD, KD, C, C};
             const size_t row_b = (size_t) KD * kv_elem_b;
             s.h.resize(M.V.size() * 4), s.kv_k.resize(M.V.size()), s.kv_v.resize(M.V.size());
@@ -18385,18 +18555,11 @@ int main(int argc, char** argv) {
                 s.bytes -= s.pts.front().bytes(), s.pts.erase(s.pts.begin());
             if (s.bytes > sc_budget) return;
             while (sc_bytes + s.bytes > sc_budget) {   // (the least recently used first)
-                auto lru = stash.end();
-                for (auto it = stash.begin(); it != stash.end(); ++it)
-                    if (it != keep && (lru == stash.end() || it->used < lru->used)) lru = it;
+                const auto lru = stash_lru(keep);
                 if (lru == stash.end()) return;
-                sc_bytes -= lru->bytes;
-                stash.erase(lru);
+                erase_stash(lru);
             }
-            s.used = ++sc_clock;
-            sc_bytes += s.bytes;
-            std::fprintf(stderr, "session cache: put aside %d tokens (%.0f MiB) in %.0f ms; %zu sessions, %.1f GiB\n", pos,
-                         s.bytes / 1048576.0, (now() - ts) * 1e3, stash.size() + 1, sc_bytes / 1073741824.0);
-            stash.push_back(std::move(s));
+            stash_insert(std::move(s), ts);
         };
         // the cached session a request starts with (its tokens, then at least one more), or one it leaves after one of
         // the session's earlier points (#1497): -> (the entry, the position it gives), the latest such position
@@ -18433,7 +18596,10 @@ int main(int argc, char** argv) {
             snap_next = (snap_next + 1) % (int) snaps.size();
             const size_t cc[4] = {KD, KD, C, C};
             const size_t row_b = (size_t) KD * kv_elem_b;
-            for (size_t l = 0; l < M.V.size(); ++l) {   // (l: a visit)
+            if (sc_vram) {
+                const size_t point = whole ? s.pts.size() : (size_t) (pt - s.pts.data());
+                session_copy_device(s, sn, point, p, false, true);
+            } else for (size_t l = 0; l < M.V.size(); ++l) {   // (l: a visit)
                 Layer& Ly = bind_visit(M, (int) l);
                 use_dev(Ly.dev);
                 const auto& hh = whole ? s.h : pt->h;
@@ -18464,7 +18630,9 @@ int main(int argc, char** argv) {
                 if (j == si) ++j;
                 if (j >= (int) snaps.size()) break;
                 Snap& o = snaps[j++];
-                for (size_t l = 0; l < M.V.size(); ++l) {
+                if (sc_vram) {
+                    session_copy_device(s, o, (size_t) k, q.pos, false, false);
+                } else for (size_t l = 0; l < M.V.size(); ++l) {
                     Layer& Ly = bind_visit(M, (int) l);
                     use_dev(Ly.dev);
                     for (int i = 0; i < 4; ++i)
@@ -18487,15 +18655,15 @@ int main(int argc, char** argv) {
             if (whole) {
                 hist = std::move(s.tok);
                 hist_sig = std::move(s.sig);
-                sc_bytes -= s.bytes;
-                stash.erase(it);
+                erase_stash(it);
             } else {
                 hist.assign(s.tok.begin(), s.tok.begin() + p);
                 hist_sig.assign(s.sig.begin(), s.sig.begin() + std::min((size_t) p, s.sig.size()));
             }
-            std::fprintf(stderr, "session cache: took up %d tokens%s in %.0f ms; %zu sessions, %.1f GiB %s\n", p,
+            std::fprintf(stderr, "session cache: took up %d tokens%s in %.0f ms; %zu sessions, %.1f GiB %s%s\n", p,
                          whole ? "" : (" (of " + std::to_string(s.pos) + ": the request leaves it there)").c_str(),
-                         (now() - ts) * 1e3, stash.size(), sc_bytes / 1073741824.0, whole ? "left" : "kept");
+                         (now() - ts) * 1e3, stash.size(), sc_bytes / 1073741824.0, whole ? "left" : "kept",
+                         sc_vram ? " in VRAM" : "");
             return p;
         };
         auto parse_ints = [](const std::string& t) {
@@ -19415,7 +19583,7 @@ int main(int argc, char** argv) {
                 const auto [it, sp] = stash_find(ids, sig);
                 if (it != stash.end() && (size_t) sp > here) {
                     it->used = ++sc_clock;
-                    stash_put(it);   // (the session on the GPU first: this request replaces it)
+                    stash_put(it, sp == it->pos);   // (the session on the GPU first: this request replaces it)
                     L = (size_t) stash_take(it, sp);
                 }
             }
