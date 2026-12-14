@@ -2595,5 +2595,6 @@ Q4_DEV void q4k_fitq_imma_rmv(const q4_item & it, unsigned char * lds, const q4a
     (void) it;
     (void) lds;
     (void) a;
+    (void) slab_off;
 #endif
 }
