@@ -228,6 +228,13 @@ def catalog(root: Path, glm_sizes: dict | None = None, cfg: dict | None = None, 
             continue
         if backend == "intel" and not (fam == "glm" and key == "Maya-XS-IQ1_S"):
             continue
+        if fam == "deepseek" and key in Q.DS4_1214_QUANTS:
+            ds1214 = _ds4_1214_download(key)
+            if ds1214 is not None and _offered(fam, key, backend, ccs):
+                out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "maya", "by": "Maya",
+                            "note": "reads pictures", "installed": (fam, key) in have,
+                            "size_gb": round(float(ds1214["download_gb"]), 1)})
+            continue
         out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "maya", "by": "Maya",
                     "note": "experimental on Intel GPUs; text only" if backend == "intel" else "",
                     "installed": (fam, key) in have, "size_gb": sizes.get(key)})
@@ -276,6 +283,16 @@ def _g53_downloads() -> dict:
 
 
 HY4_MIN_CC = 70                                      # (maya.HY4_MIN_CC: maya-hy4's kernels, V100 on)
+
+
+def _ds4_1214_download(key: str) -> dict | None:
+    """DeepSeek-V4.1-Flash-1214 Maya quant download info when pinned (maya.ds4_maya_published), else None."""
+    try:
+        sys.path.insert(0, str(ROOT))
+        import maya
+        return maya.ds4_gguf_model(key) if maya.ds4_maya_published(key) else None
+    except (Exception, SystemExit):  # noqa: BLE001
+        return None
 
 
 def _hy4_downloads() -> dict:

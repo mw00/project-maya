@@ -35,6 +35,7 @@ IDS = {
     "glm-maya-m": ("glm", "Maya-M", "GLM-5.3-Flash · Maya-M"),
     "glm-maya-m-derisked": ("glm", "Maya-M-Derisked", "GLM-5.3-Flash · Maya-M-Derisked"),
     "glm-maya-l": ("glm", "Maya-L", "GLM-5.3-Flash · Maya-L"),
+    "deepseek-1214-maya-xs": ("deepseek", "1214-maya-xs", "DeepSeek V4.1 1214 · Maya-XS"),
     "deepseek-maya-xs": ("deepseek", "maya-xs", "DeepSeek V4.1 · Maya-XS"),
     "deepseek-maya-s": ("deepseek", "maya-s", "DeepSeek V4.1 · Maya-S"),
     "deepseek-maya-m": ("deepseek", "maya-m", "DeepSeek V4.1 · Maya-M"),
@@ -114,7 +115,8 @@ class Aliases(unittest.TestCase):
 
     def test_shown_never_a_bare_tier(self):
         for family, key, _ in IDS.values():
-            self.assertTrue(Q.shown(family, key).startswith(Q.SHOWN[family] + " · "))
+            base = Q.SHOWN_KEY.get((family, key), Q.SHOWN[family])
+            self.assertTrue(Q.shown(family, key).startswith(base + " · "))
         self.assertEqual(Q.shown("minimax", "gguf-xs", 92.98), "MiniMax M3.1 · Maya-XS (93 GB)")
         self.assertEqual(Q.shown("deepseek", "gguf-q8"), "DeepSeek V4.1 · UD-Q8_K_XL")
         self.assertEqual(Q.shown("minimax", "exl3"), "MiniMax M3.1 · EXL3 3.5 bpw")

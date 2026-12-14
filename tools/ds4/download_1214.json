@@ -1,0 +1,62 @@
+{
+ "_": "DeepSeek-V4.1-Flash-1214 Maya GGUFs for maya-ds4 (peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF): 5-shard split (3 model shards + 2 Q6_K n-gram table shards from Maya's own repo), 2-bit DSpark drafter (IQ2_XXS experts, Q8_0 dense), and BF16 vision tower. Run tools/ds4/fill_ds1214_pins.py after the Hugging Face upload to fill revision, sizes, and sha256.",
+ "name": "DeepSeek-V4.1-Flash-1214",
+ "repo": "peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF",
+ "revision": "TBD_FILL_WITH_fill_ds1214_pins",
+ "license": "MIT",
+ "quants": {
+  "Maya-XS": {
+   "about": "every routed expert IQ1_S, dense weights Q8_0, the Engram tables Q6_K (5-shard split from Maya's repo); with its own 2-bit DSpark drafter and BF16 vision tower",
+   "memory_gb": 121,
+   "files": {
+    "Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00001-of-00005.gguf": [
+     0,
+     "TBD"
+    ],
+    "Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00002-of-00005.gguf": [
+     0,
+     "TBD"
+    ],
+    "Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00003-of-00005.gguf": [
+     0,
+     "TBD"
+    ],
+    "Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00004-of-00005.gguf": [
+     80641295472,
+     "TBD"
+    ],
+    "Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00005-of-00005.gguf": [
+     80643503412,
+     "TBD"
+    ]
+   },
+   "drafter": {
+    "about": "DeepSeek-V4.1-Flash-1214's drafter, its experts in IQ2_XXS, its dense weights Q8_0",
+    "json": "dspark-xs2.json",
+    "files": {
+     "dspark/dspark-xs2.bin": [
+      0,
+      "TBD"
+     ],
+     "dspark/dspark-xs2.json": [
+      0,
+      "TBD"
+     ]
+    }
+   }
+  }
+ },
+ "vision": {
+  "_": "DeepSeek-V4.1-Flash-1214's vision tower (BF16, pre-packed from DeepSeek's checkpoint into vision.bin + vision.json in Maya's repo).",
+  "files": {
+   "vision/vision.bin": [
+    0,
+    "TBD"
+   ],
+   "vision/vision.json": [
+    0,
+    "TBD"
+   ]
+  }
+ }
+}

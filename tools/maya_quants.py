@@ -397,6 +397,7 @@ QUANTS = (
     ("glm", "Maya-M", "Maya-M", "glm-maya-m"),
     ("glm", "Maya-M-Derisked", "Maya-M-Derisked", "glm-maya-m-derisked"),
     ("glm", "Maya-L", "Maya-L", "glm-maya-l"),
+    ("deepseek", "1214-maya-xs", "Maya-XS", "deepseek-1214-maya-xs"),
     ("deepseek", "maya-xs", "Maya-XS", "deepseek-maya-xs"),
     ("deepseek", "maya-s", "Maya-S", "deepseek-maya-s"),
     ("deepseek", "maya-m", "Maya-M", "deepseek-maya-m"),
@@ -433,7 +434,16 @@ OTHERS = {("deepseek", "gguf-q8"): "UD-Q8_K_XL", ("deepseek", "gguf-q4"): "UD-Q4
           ("ik2", "iq1_s-mix"): "IQ1_S-mix",            # (its smaller GGUF, the same repo: 129.7 GB)
           **{(QWEN4, n.lower()): n for n in QWEN4_NAMES.values()}}   # (unsloth's 23 GGUFs, ISTA's, the FITQ ones)
 # files of the base model rather than CYBER-FROST: the model's name on screen without "(CYBER-FROST)"
-SHOWN_KEY = {("qwen", "ud-iq2_xs"): "Qwen-3.8-Flash-Next",
+DS4_1214 = "DeepSeek-V4.1-Flash-1214"
+DS4_1214_SHOWN = "DeepSeek V4.1 1214"
+DS4_1214_QUANTS = ("1214-maya-xs",)
+DS4_1214_ALIASES = (
+    "deepseek-v4.1-flash-1214", "deepseek-v4.1-1214", "deepseek-1214", "ds1214",
+    "deepseek-v4.1-flash-1214-maya-xs", "deepseek-v4.1-1214-maya-xs", "ds1214-maya-xs",
+)
+MODEL_KEY = {("deepseek", "1214-maya-xs"): DS4_1214}
+SHOWN_KEY = {("deepseek", "1214-maya-xs"): DS4_1214_SHOWN,
+             ("qwen", "ud-iq2_xs"): "Qwen-3.8-Flash-Next",
              ("ik2", "iq2_xxs-mix"): "Inkling 2 Small",   # (Inkling 2's other size: its own name on screen)
              ("ik2", "iq1_s-mix"): "Inkling 2 Small"}
 # CYBER-FROST-3.8-PS: its one GGUF (peasantsmith/CYBER-FROST-3.8-PS-GUFF) - the setup ids it is asked for by
@@ -494,7 +504,7 @@ def full_name(family: str, key: str | None) -> str | None:
     if family == QWEN4:
         return f"{MODEL[family]}-{QWEN4_NAMES[key]}" if key in QWEN4_NAMES else None
     t = tier(family, key)
-    return f"{MODEL[family]}-{t}" if t else None
+    return f"{MODEL_KEY.get((family, key), MODEL[family])}-{t}" if t else None
 
 
 def shown(family: str, key: str | None = None, gb: float | None = None) -> str:
@@ -509,6 +519,8 @@ def config_stem(family: str, key: str | None) -> str | None:
     """A Maya quant's config name under the scheme (maya-minimax-maya-xs), or None where the config keeps the name it
     always had (GLM's maya-<download>.json, DeepSeek's maya-ds4.json, MiniMax's EXL3 maya-mm3.json - installs and
     their run scripts point at them; a second DeepSeek quant beside the first: maya.ds4_config_path's own name).  MiniMax's GGUFs, new with the scheme, are the first named by it."""
+    if family == "deepseek" and key in DS4_1214_QUANTS:
+        return f"maya-{setup_id(family, key)}"
     if family == "qwen":
         return "maya-qwen-ud-iq2_xs" if key == "ud-iq2_xs" else "maya-cyber-frost"
     if family == "hy4" and key == "q4_k_m":            # (AngelSlim's Q4_K_M: the config's name since its first setup)
@@ -536,6 +548,8 @@ def resolve(name: str, glm_downloads=()) -> tuple | None:
     for k in glm_downloads:
         if low == k.lower():
             return "glm", k
+    if low in DS4_1214_ALIASES:
+        return "deepseek", "1214-maya-xs"
     if low in QWEN_IDS:
         return "qwen", "q5_k_m"
     if low in QWEN_UD_IDS:
