@@ -922,7 +922,7 @@ class DeepSeek1214Tokenization(_CleanToolOrders):
             "</｜DSML｜ invoke>\n</｜DSML｜ calls>"
         )
         svc = self._service("DeepSeek-V4.1-Flash-1214")
-        svc.engine = MockEngine(svc.tok, reply)
+        svc.engine = MockEngine(svc.tok, reply, max_context=4096)
         req1 = {"messages": [{"role": "user", "content": "Weather and time in London?"}], "tools": tools}
         msgs1, t1, kw1 = openai_to_messages(req1, deepseek=True)
         ids1, thinking1, max_new1 = svc.prepare(msgs1, t1, kw1, 1024)
