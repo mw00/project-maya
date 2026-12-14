@@ -136,6 +136,8 @@ struct serve_options {
     // Drafting (8; q4_draft.h): the sources this start chose (INFO mtp=, lookup=; `spec` above names them) and the
     // settings a request starts from. A request's keys change the settings and can turn a source off, never on.
     draft_params         draft;
+    // Optional non-owning trained drafter (e.g. DFlash2), asked before lookup/MTP on text-only requests.
+    drafter *            trained_drafter = nullptr;
 
     // --- pictures (3.3, GENI) -------------------------------------------------------------------------------------
     // The vision projector this start loaded (nullptr: text only, INFO vision=none). The tower runs in this process,

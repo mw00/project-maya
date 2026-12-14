@@ -8,6 +8,7 @@
 
 #include "q4_backend.h"
 #include "q4_model.h"
+#include "q4_quant.h"
 #include "q4_ref.h"
 #include "cpu/q4_cpu.h"  // [cpu lane]
 
@@ -44,7 +45,7 @@ ref_options ref_opts(const cpu_backend_options & o) {
 
 class cpu_backend final : public backend {
   public:
-    cpu_backend(const model & m, const cpu_backend_options & opt) : opt_(opt), ref_(m, ref_opts(opt)) {
+    cpu_backend(const model & m, const cpu_backend_options & opt) : mdl_(m), opt_(opt), ref_(m, ref_opts(opt)) {
         if (opt.n_ctx <= 0) {
             throw error("cpu backend: the context must hold at least one position");
         }
@@ -486,6 +487,41 @@ class cpu_backend final : public backend {
         return true;
     }
 
+    bool token_embd_row(int32_t token_id, std::vector<float> & out) const override {
+        out.clear();
+        const gguf_tensor * t = mdl_.w().tok_embd;
+        if (!t || !t->data || token_id < 0 || token_id >= (int32_t) info_.n_vocab || token_id >= t->ne[1]) {
+            return false;
+        }
+        const int64_t  n_embd = t->ne[0];
+        const uint64_t rb     = row_bytes(t->type, n_embd);
+        if (!quant_can_dequantize(t->type) || rb == 0) {
+            return false;
+        }
+        out.resize((size_t) n_embd);
+        dequantize_row(t->type, t->data + (uint64_t) token_id * rb, out.data(), n_embd);
+        return true;
+    }
+
+    bool head_logits(const float * hidden, std::vector<float> & out) const override {
+        out.clear();
+        const gguf_tensor * t = mdl_.w().output ? mdl_.w().output : mdl_.w().tok_embd;
+        if (!t || !t->data || !hidden) {
+            return false;
+        }
+        const int64_t  n_embd  = t->ne[0];
+        const int64_t  n_vocab = t->ne[1];
+        const uint64_t rb      = row_bytes(t->type, n_embd);
+        if (!quant_can_dequantize(t->type) || rb == 0 || n_embd != (int64_t) info_.n_embd) {
+            return false;
+        }
+        out.resize((size_t) n_vocab);
+        for (int64_t v = 0; v < n_vocab; ++v) {
+            out[(size_t) v] = dot_row_f32(t->type, t->data + (uint64_t) v * rb, hidden, n_embd);
+        }
+        return true;
+    }
+
   private:
     struct rp_data {
         int64_t              pos = 0;
@@ -504,6 +540,7 @@ class cpu_backend final : public backend {
         }
     }
 
+    const model &              mdl_;
     cpu_backend_options        opt_;
     ref_engine                 ref_;
     backend_info               info_;
