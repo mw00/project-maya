@@ -350,15 +350,17 @@ void ring_restore_batch(const RingBatch& b, int64_t p0, int n, int keep, int T, 
 /// The compressors' state back to a window's first `keep` positions, up to kMaxRingBatch layers at once: each layer's
 /// snapshot (ratio x d kv, then ratio x d scores: the state before the window), then the kept rows (kv[t], score[t],
 /// t < keep) at their slots (p0 + t) % ratio - compress_win's state over the snapshot, its pools' latent rows left out.
-struct CompBatch {
-    float* kv_state[kMaxRingBatch] = {};
-    float* score_state[kMaxRingBatch] = {};
-    const float* snap[kMaxRingBatch] = {};
-    const float* kv[kMaxRingBatch] = {};
-    const float* score[kMaxRingBatch] = {};
-    int ratio[kMaxRingBatch] = {};
+template <int N>
+struct CompBatchN {
+    float* kv_state[N] = {};
+    float* score_state[N] = {};
+    const float* snap[N] = {};
+    const float* kv[N] = {};
+    const float* score[N] = {};
+    int ratio[N] = {};
     int n = 0;
 };
+using CompBatch = CompBatchN<kMaxRingBatch>;
 void comp_restore_batch(const CompBatch& b, int64_t p0, int keep, int d, cudaStream_t s);
 
 /// Engram.  rows: n FP8 E4M3 rows of hd values, scales n x (hd / 32) E8M0 -> out F32 [n * hd].  fmt 1 / 2 / 3: the rows are

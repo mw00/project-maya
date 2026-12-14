@@ -2402,9 +2402,9 @@ struct Model::Impl {
     // ... and a run of chunks' (prof_chunk): a layer's start, after its attention, after the routing and the shared
     // expert, after its experts (the streamed ones' waits for their reads in it); printed after the run
     bool prof_chunk = false;
-    double cprof_ms[8] = {};   // (4, 5: the attention's projections, its compression and indexer; 6, 7: its q, its
+    double cprof_ms[16] = {}, cprof_dev_ms[8][16] = {};   // (cprof_dev_ms: a card's own, CUDA0-7)   // (4, 5: the attention's projections, its compression and indexer; 6, 7: its q, its
                                // sparse attention - 1 then its output's projections)
-    double hprof_ms[8] = {}, hprof_last = 0;   // (the host's time between the same marks: one GPU)
+    double hprof_ms[16] = {}, hprof_last = 0;   // (the host's time between the same marks: one GPU)
     // (a decode window is every T now - the verify windows too: under DSpark the T==1-only gate profiled
     //  the drafter's rare resting steps alone, and its between-layers sums ran to the whole request's wall clock; the
     //  rows a window the counter, the six segments read per window and per row)
@@ -2524,18 +2524,18 @@ struct Model::Impl {
                         sample_ok = false;
                         break;
                     }
-                    sample_ms[m.stage] += ms;
+                    sample_ms[m.stage] += ms; if (chunk_sample && m.dev < 8) cprof_dev_ms[m.dev][m.stage] += ms; vp_stage(m.dev, m.stage, ms, chunk_sample);
                     if (m.dev < 2) dev_ms[m.dev][m.stage] += ms;
                     it->second = m.ev;
                 } else {
-                    last.push_back({m.dev, m.ev});
+                    last.push_back({m.dev, m.ev}); vp_lead(m.dev, m.ev, chunk_sample);
                 }
             }
         }
         if (sample_ok) {
             if (any) {
                 double* total = chunk_sample ? cprof_ms : st.prof_ms;
-                const int stages = chunk_sample ? 8 : 12;   // (12: 0-5 the six, 8-10 the attention's detail)
+                const int stages = chunk_sample ? 16 : 12;   // (12: 0-5 the six, 8-10 the attention's detail)
                 for (int i = 0; i < stages; ++i) total[i] += sample_ms[i];
                 if (!chunk_sample) {
                     for (int dv = 0; dv < 2; ++dv)
@@ -2596,7 +2596,7 @@ struct Model::Impl {
         std::fflush(dump_l);
     }
 
-    ~Impl() {
+    ~Impl() {   vprof_print();   // (DS4_VERIFY_PROF: its table)
         if (rf_pre.joinable()) rf_pre.join();
         blas_skip.store(true);
         if (blas_th.joinable()) blas_th.join();   // (it uses the cuBLAS handles destroyed below)
@@ -3148,10 +3148,10 @@ struct Model::Impl {
         uint8_t* dp = nullptr;
         if (!dalloc(d, dp, w.size(), err, acct)) return false;
         cudaSetDevice(d.id);
-        CK(cudaMemcpy(dp, w.data(), w.size(), cudaMemcpyHostToDevice));
+        const int gt = gg::iq::xe_repack(w, req ? rq : lb > 0 ? lb : 0, dp, k, n); CK(cudaMemcpy(dp, w.data(), w.size(), cudaMemcpyHostToDevice));   // (DS4_XE_REPACK: ds4_iq.cuh)
         m = x3::Mat{};
         m.fmt = req ? gg::kFmtGG : q8 ? gg::kFmtQ8_0 : lb > 0 ? gg::kFmtGG : gg::kFmtBF16;
-        m.gg_type = req ? rq : lb > 0 ? lb : 0;
+        m.gg_type = gt;
         m.raw = dp;
         m.k = k;
         m.n = n;
@@ -3922,7 +3922,7 @@ struct Model::Impl {
         }
         if (const char* v = ds4_env("DS4_WARM_CAP_GB")) warm_cap = std::max(0.0, std::atof(v)) * 1e9;
         devs.resize(ids.size());
-        if (prof_on) {
+        if (prof_on || vprof >= 2) {   // (DS4_VERIFY_PROF=2: the verify windows' marks)
             prof_pool.resize((size_t) ndev);
             // the tax of a mark a stage a layer a window a GPU: the records are stream ops the launch queue carries
             // beside the kernels, and a record a stage stops the queue folding - measured on a TP pair (v1.1.93,
@@ -18911,13 +18911,13 @@ struct Model::Impl {
             if (max_drafts > 0) lim = std::min(lim, max_drafts);
             if (max_n > 0) lim = std::min(lim, max_n);
             CK(cudaMemcpyAsync(d_ints, h_idx, 4, cudaMemcpyHostToDevice, hd.st));
-            int nc = 0, keep = 0;   // confidences made; drafts the cut keeps so far
+            int nc = 0, keep = 0, headed = 0;   // confidences made; drafts the cut keeps so far
             float cum = 1.0f;
             made = 0;
             for (int b : {0, 2, lim}) {
                 b = std::min(b, lim);
                 if (b > made) {
-                    if (!head_share(hd, 0, hd.ao, b - made, err, false, made)) return false;
+                    if (made >= headed && !head_share(hd, 0, hd.ao, (headed = gg::iq::xe_draft_head(b, lim)) - made, err, false, made)) return false;   // (DS4_XE_DRAFT_HEAD: ds4_iq.cuh)
                     picks(made, b);
                     made = b;
                 }
@@ -19409,7 +19409,7 @@ struct Model::Impl {
             ok = forward(tk, T, T, err, 0);   // (a window streams nothing - the lane is a decoded token's)
         }
         graphs_step = false;
-        st.verify_ms += now_ms() - tv;
+        st.verify_ms += now_ms() - tv; vp_add(T, now_ms() - tv, ok);   // (DS4_VERIFY_PROF)
         spec_win = false;
         if (!ok) return false;
         pp_mark(2);
@@ -20240,7 +20240,7 @@ struct Model::Impl {
         Chunk& c = *chunks[(size_t) l.dev];
         cudaSetDevice(d.id);
         cudaStream_t s = d.st;
-        prof_mark(d, 0, true);
+        prof_mark(d, 0, true); const bool dp = !kv_only && parts_on(l, mi, p0);
         const int nm = L0.nm;
         const int D = g.dim, H = g.hc, HD = g.hd, NHL = l.ahn, HQ = NHL * HD, OG = l.ogn, FF = l.ffn;
         const ArGroup& ab = groups[(size_t) L0.grp].arb;
@@ -20274,23 +20274,23 @@ struct Model::Impl {
             }
         }
         // attention
-        if (!hc_mix_chunk(d, c, c.h, l.hca_fn, T, c.mix, err)) return false;
+        if (dp) dump_part("h_in", c.h, (size_t) T * H * D); if (!hc_mix_chunk(d, c, c.h, l.hca_fn, T, c.mix, err)) return false;
         hc_split(c.mix, l.hca_scale, l.hca_base, H, g.sinkhorn, g.hc_eps, T, c.a_pre, c.a_post, c.a_comb, s);
-        hc_pre_norm(c.h, c.pre, l.attn_norm, D, H, T, g.eps, c.x, s);
-        x3::rows_f16(c.x, D, nullptr, T, D, c.x16, s);
+        hc_pre_norm(c.h, c.pre, l.attn_norm, D, H, T, g.eps, c.x, s); if (dp) dump_part("attn_in", c.x, (size_t) T * D);
+        x3::rows_f16(c.x, D, nullptr, T, D, c.x16, s); if (dp) dump_f16("attn_in16", c.x16, (size_t) T * D);
         if (!kv_only && (!gemm(d, c, l.wq_a, c.x16, D, T, c.qr, g.q_lora, 0.0f, err) ||
                          !gemm(d, c, l.wkv, c.x16, D, T, c.kvr, HD, 0.0f, err)))
             return false;
         if (l.kv_src && !gemm(d, c, l.c_wkv, c.x16, D, T, c.ckr, HD, 0.0f, err)) return false;
-        if (l.kv_src && l.ratio > 1 && !gemm(d, c, l.c_wgate, c.x16, D, T, c.cgr, HD, 0.0f, err)) return false;
+        if (l.kv_src && l.ratio > 1 && !gemm(d, c, l.c_wgate, c.x16, D, T, c.cgr, HD, 0.0f, err)) return false; if (dp) { dump_part("qr_raw", c.qr, (size_t) T * g.q_lora); dump_part("kv_raw", c.kvr, (size_t) T * HD); if (l.kv_src) dump_part("ckr", c.ckr, (size_t) T * HD); if (l.kv_src && l.ratio > 1) dump_part("cgr", c.cgr, (size_t) T * HD); }
         prof_mark(d, 4, true);
         const bool snap = !kv_only && wp.snap_n > 0 && mi == 0;
         if (!kv_only) {
             Finish fq;
             fq.w = l.q_norm;
             fq.eps = g.eps;
-            finish(c.qr, T, g.q_lora, g.q_lora, fq, s);
-            x3::rows_f16(c.qr, g.q_lora, nullptr, T, g.q_lora, c.qr16, s);
+            finish(c.qr, T, g.q_lora, g.q_lora, fq, s); if (dp) dump_part("qr", c.qr, (size_t) T * g.q_lora);
+            x3::rows_f16(c.qr, g.q_lora, nullptr, T, g.q_lora, c.qr16, s); if (dp) dump_f16("qr16", c.qr16, (size_t) T * g.q_lora);
             // the window rows: the ring's (positions p0 - win ..) then the chunk's
             ring_to_ext(l.win, c.ext, p0, g.win, HD, s);
             Finish fk;
@@ -20302,7 +20302,7 @@ struct Model::Impl {
             fk.quant = 1;
             fk.dst = c.ext + (size_t) g.win * HD;
             fk.dst_stride = HD;
-            finish(c.kvr, T, HD, HD, fk, s);
+            finish(c.kvr, T, HD, HD, fk, s); if (dp) dump_part("kv", c.ext + (size_t) g.win * HD, (size_t) T * HD, true);
             // the states kept on the way (feed_mark, feed_marks): the ring as it was before each row snap_t - the old
             // ring, then the chunk's rows before it
             for (int i = 0; snap && i < wp.snap_n; ++i) {
@@ -20341,7 +20341,7 @@ struct Model::Impl {
                             CK(cudaMemcpyAsync(ssc + (size_t) sl * HD, sc, (size_t) HD * 4, cudaMemcpyDeviceToDevice, s));
                         }
                     }
-                    compress_win(c.ckr, c.cgr, l.c_kv, l.c_score, R, (int) p0, T, HD, l.c_norm, g.eps, c.latent, s);
+                    compress_win(c.ckr, c.cgr, l.c_kv, l.c_score, R, (int) p0, T, HD, l.c_norm, g.eps, c.latent, s); if (dp && ng > 0) dump_part("latent", c.latent, (size_t) ng * HD);
                 }
             }
             const int clen_max = (int) ((p0 + T) / R);
@@ -20478,13 +20478,13 @@ struct Model::Impl {
                 chunk_allreduce_on(d, c, ab, mi, c.acc + (size_t) a0 * D, na * D, c.ar_s, c.ar_aux2);
                 continue;
             }
-            if (!gemm(d, c, l.wq_b, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, c.q, HQ, 0.0f, err)) return false;
+            if (!gemm(d, c, l.wq_b, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, c.q, HQ, 0.0f, err)) return false; if (dp) dump_slab("q_raw", c.q, (size_t) na * HQ, a0 > 0);
             Finish fr;
             fr.rd = g.rd;
             fr.pos = (int) (p0 + a0);
             fr.vpp = NHL;
             fr.freqs = freqs;
-            finish(c.q, na * NHL, HD, HD, fr, s);
+            finish(c.q, na * NHL, HD, HD, fr, s); if (dp) dump_slab("q", c.q, (size_t) na * HQ, a0 > 0);
             prof_mark(d, 6, true);
             AttnRows ar;
             ar.gen = 1;
@@ -20496,7 +20496,7 @@ struct Model::Impl {
             sparse_attn(c.q, c.ext, ckv, c.topk + (size_t) a0 * topk_stride(), (int) topk_stride(), ar, l.sink, NHL, HD,
                         na, 1.0f / std::sqrt((float) HD), c.o, s, kKvFp4, na > kAttnScratchT ? kAttnWmma : 0,
                         &d.attn_scr);   // (a short last slab: the scratch)
-            prof_mark(d, 7, true);
+            prof_mark(d, 7, true); if (dp) dump_slab("o_pre", c.o, (size_t) na * HQ, a0 > 0);
             Finish fo;
             fo.rd = g.rd;
             fo.pos = (int) (p0 + a0);
@@ -20507,14 +20507,14 @@ struct Model::Impl {
             fo.dst = c.o16;   // (straight to the FP16 rows wo_a reads - rows_f16's rounding of the same values: one pass
             fo.dst_stride = HD;   // over the slab's 2048 x 32768 outputs, not three)
             fo.dst_f16 = 1;
-            finish(c.o, na * NHL, HD, HD, fo, s);
+            finish(c.o, na * NHL, HD, HD, fo, s); if (dp) { dump_slab("o", c.o, (size_t) na * HQ, a0 > 0); dump_f16("o16", c.o16, (size_t) na * HQ, a0 > 0); }
             const int per = HQ / OG;
             for (int gi = 0; gi < OG; ++gi)
                 if (!gemm(d, c, l.wo_a[gi], c.o16 + (size_t) gi * per, HQ, na, c.oa + (size_t) gi * g.o_lora,
                           OG * g.o_lora, 0.0f, err))
                     return false;
-            x3::rows_f16(c.oa, OG * g.o_lora, nullptr, na, OG * g.o_lora, c.oa16, s);
-            if (!gemm(d, c, l.wo_b, c.oa16, OG * g.o_lora, na, c.acc + (size_t) a0 * D, D, 0.0f, err)) return false;
+            x3::rows_f16(c.oa, OG * g.o_lora, nullptr, na, OG * g.o_lora, c.oa16, s); if (dp) { dump_slab("oa", c.oa, (size_t) na * OG * g.o_lora, a0 > 0); dump_f16("oa16", c.oa16, (size_t) na * OG * g.o_lora, a0 > 0); }
+            if (!gemm(d, c, l.wo_b, c.oa16, OG * g.o_lora, na, c.acc + (size_t) a0 * D, D, 0.0f, err)) return false; if (dp) dump_slab("attn_out", c.acc + (size_t) a0 * D, (size_t) na * D, a0 > 0);
             prof_mark(d, 1, true);
             if (slab_ar) {
                 CK(cudaEventRecord(c.ar_go, s));
@@ -20528,14 +20528,14 @@ struct Model::Impl {
         } else if (nm > 1)
             chunk_allreduce(d, c, ab, mi, T * D, s);
         ablate(d, c.acc, T, wp, s);
-        hc_post_inplace(c.acc, c.h, c.a_post, c.a_comb, D, H, T, s);
+        hc_post_inplace(c.acc, c.h, c.a_post, c.a_comb, D, H, T, s); if (dp) dump_part("h_after_attn", c.h, (size_t) T * H * D);
         prof_mark(d, 1, true);
         kick(s);   // (the attention submitted while the host queues the routing)
         // the MoE
         if (!hc_mix_chunk(d, c, c.h, l.hcf_fn, T, c.mix, err)) return false;
         hc_split(c.mix, l.hcf_scale, l.hcf_base, H, g.sinkhorn, g.hc_eps, T, c.f_pre, c.f_post, c.f_comb, s);
-        hc_pre_norm(c.h, c.a_pre, l.ffn_norm, D, H, T, g.eps, c.x, s);
-        x3::rows_f16(c.x, D, nullptr, T, D, c.x16, s);
+        hc_pre_norm(c.h, c.a_pre, l.ffn_norm, D, H, T, g.eps, c.x, s); if (dp) dump_part("ffn_in", c.x, (size_t) T * D);
+        x3::rows_f16(c.x, D, nullptr, T, D, c.x16, s); if (dp) dump_f16("ffn_in16", c.x16, (size_t) T * D);
         gemv_f32(l.gate_w, c.x, l.n_exp, D, T, c.glog, 1024, s);   // (F32 x: the token path's bits)
         for (int r0 = 0; r0 < T; r0 += kVlRows) {   // (route()'s image bits cover kVlRows rows a call)
             const int nr = std::min(kVlRows, T - r0);
@@ -20543,7 +20543,7 @@ struct Model::Impl {
             const bool vl = l.gate_bias_vl != nullptr && vl_bits(p0 + r0, nr, vb);
             route(c.glog + (size_t) r0 * 1024, l.gate_bias, l.n_exp, l.k_exp, nr, g.route_scale,
                   c.ridx + (size_t) r0 * kPicks, c.rw + (size_t) r0 * kPicks, s, l.gate_bias_vl, vl ? &vb : nullptr);
-        }
+        } if (dp) { dump_part("route_ids_i32", c.ridx, (size_t) T * kPicks); dump_part("route_wts", c.rw, (size_t) T * kPicks); }
         const int n_vs = L0.pv_n + (int) L0.host_list.size();
         CK(cudaMemcpyAsync(l.vs_dev, l.vs_pin, (size_t) l.n_exp * 4, cudaMemcpyHostToDevice, s));   // (this member's)
         moe_sort(c.ridx, T, l.k_exp, l.vs_dev, n_vs, c.bounds, c.row_tok, c.pos, s);
@@ -20558,7 +20558,7 @@ struct Model::Impl {
             return false;
         swiglu(c.sg, c.su, T * FF, g.lim, c.sg, s);
         x3::rows_f16(c.sg, FF, nullptr, T, FF, c.sh16, s);
-        if (!gemm(d, c, l.s2, c.sh16, FF, T, c.acc, D, 0.0f, err)) return false;
+        if (!gemm(d, c, l.s2, c.sh16, FF, T, c.acc, D, 0.0f, err)) return false; if (dp) dump_part("shared_out", c.acc, (size_t) T * D);
         const bool xsum = c.acc64 != nullptr && chunk_par();   // (moe_combine_x's: from 0 each layer)
         if (xsum) CK(cudaMemsetAsync(c.acc64, 0, (size_t) T * D * sizeof(long long), s));
         prof_mark(d, 2, true);
@@ -20617,7 +20617,7 @@ struct Model::Impl {
             if (!flow_layer(d, c, L0, mi, wp.k, T, b, err, rhp ? &rh_vt : nullptr) ||
                 (rhp && !rh_p_join(d, c, L0, l, b, rh_vt, rh_sq, T, err)))
                 return false;
-            if (xsum) moe_x_finish(c.acc, c.acc64, (size_t) T * D, s);
+            if (xsum) moe_x_finish(c.acc, c.acc64, (size_t) T * D, s); if (dp) dump_part("moe_out_sum", c.acc, (size_t) T * D);
             static const bool flow_ar_dma = [] {
                 const char* on = ds4_env("DS4_FLOW_AR_DMA");
                 const char* wire = std::getenv("DS4_AR_F16");
@@ -20629,7 +20629,7 @@ struct Model::Impl {
                 else allreduce(c.acc, T * D, ab, mi, ++c.arb_seq, d.xcnt, s);
             }
             ablate(d, c.acc, T, wp, s);
-            hc_post_inplace(c.acc, c.h, c.f_post, c.f_comb, D, H, T, s);
+            hc_post_inplace(c.acc, c.h, c.f_post, c.f_comb, D, H, T, s); if (dp) dump_part("h_after_layer", c.h, (size_t) T * H * D);
             CK(cudaMemcpyAsync(c.pre, c.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
             prof_mark(d, 3, true);
             kick(s);
@@ -20670,10 +20670,10 @@ struct Model::Impl {
             v_done = v_to;
         }
         if (!run_vram(d, c, L0, l, l, b.data(), v_done, L0.pv_n, T, err)) return false;
-        if (xsum) moe_x_finish(c.acc, c.acc64, (size_t) T * D, s);
+        if (xsum) moe_x_finish(c.acc, c.acc64, (size_t) T * D, s); if (dp) dump_part("moe_out_sum", c.acc, (size_t) T * D);
         if (nm > 1) chunk_allreduce(d, c, ab, mi, T * D, s);
         ablate(d, c.acc, T, wp, s);
-        hc_post_inplace(c.acc, c.h, c.f_post, c.f_comb, D, H, T, s);
+        hc_post_inplace(c.acc, c.h, c.f_post, c.f_comb, D, H, T, s); if (dp) dump_part("h_after_layer", c.h, (size_t) T * H * D);
         if (acc_dump != nullptr) {
             std::vector<float> av((size_t) T * (size_t) D);
             CK(cudaStreamSynchronize(s));
@@ -21359,7 +21359,7 @@ struct Model::Impl {
                 // the chunk's input: its embedding rows, or the previous group's hand-off (L0.back: the hand-off of the
                 // group between this group's two runs of layers)
                 if ((!started || L0.back) && run.runs(k, il)) {
-                    started = true;
+                    started = true; prof_mark(d, 8, true);   // (DS4_PROF: the chunk's start, its Engram rows)
                     if (part_in && il == part_lo) {
                         if (!part_hand_h2d(*prx_hold[k % 2], chunk_xfer(nullptr, c, T, false), T, s, err)) return false;
                     } else if (il == 0) {
@@ -21372,10 +21372,10 @@ struct Model::Impl {
                         embed(c.emb, T, c.h, D, H, s);
                         init_pre(c.pre, T, s);
                     } else {
-                        Chunk& a = *chunks[(size_t) L[(size_t) il - 1].dev];
-                        xfer_get(chunk_xfer(a.hand[slot], c, T, false), a.hand_flag[slot], wp.win, s);
+                        Chunk& a = *chunks[(size_t) L[(size_t) il - 1].dev]; if (prof_chunk) { wait_flags(a.hand_flag[slot], 1, 32, wp.win, s); prof_mark(d, 9, true); }   // (DS4_PROF: the wait for the group before, apart from the copy)
+                        hand_get(chunk_xfer(a.hand[slot], c, T, false), a.hand_flag[slot], wp.win, s);
                         set_flag(a.hand_ack + ((size_t) slot * 8 + mi) * 32, wp.win, s);
-                    }
+                    } prof_mark(d, 10, true);   // (DS4_PROF: the hand-off's copy in, or the embedding)
                 }
                 for (int sidx : {L0.src, L0.ix_src ? L0.ik_src : -1}) {
                     if (sidx < 0 || got[(size_t) sidx]) continue;
@@ -21386,7 +21386,7 @@ struct Model::Impl {
                         late_k = k;
                         continue;
                     }
-                    take_src(sidx, k);
+                    take_src(sidx, k); prof_mark(d, 11, true);   // (DS4_PROF: another group's source rows)
                 }
                 if (last_k && mi == 0 && g.n_mtp > 0) {   // the drafter's taps: the last chunk's last rows
                     const auto it = std::find(g.d_targets.begin(), g.d_targets.end(), il);
@@ -21411,7 +21411,7 @@ struct Model::Impl {
                     const int nnext = L[(size_t) il + 1].nm;
                     if (k >= 2 && run.runs(k - 2, il + 1))
                         wait_flags(c.hand_ack + (size_t) slot * 8 * 32, nnext, 32, wp.win - 2, s);
-                    xfer_put(chunk_xfer(c.hand[slot], c, T, true), c.hand_flag[slot], wp.win, d.xcnt, s);
+                    prof_mark(d, 12, true); hand_put(chunk_xfer(c.hand[slot], c, T, true), c.hand_flag[slot], wp.win, d.xcnt, s); prof_mark(d, 13, true);   // (DS4_PROF: 12 the wait for the next group's take, 13 the copy out)
                 }
             }
             // (a front: chunk k's rows to the part, read back on this stream, sent by the sender thread)
@@ -23341,17 +23341,38 @@ struct Model::Impl {
                          "ds4 prompt GPU time, %d tokens: attention %.0f ms, routing + shared expert %.0f ms, experts %.0f ms "
                          "(with the waits for streamed ones), between layers %.0f ms\n",
                          n, cprof_ms[4] + cprof_ms[5] + cprof_ms[6] + cprof_ms[7] + cprof_ms[1], cprof_ms[2],
-                         cprof_ms[3], cprof_ms[0]);
+                         cprof_ms[3], cprof_ms[0] + cprof_ms[8] + cprof_ms[9] + cprof_ms[10] + cprof_ms[11] +
+                         cprof_ms[12] + cprof_ms[13]);
             std::fprintf(stderr,
                          "ds4 prompt attention GPU time: Engram + mixing + projections %.0f ms, compression + indexer "
                          "%.0f ms, q %.0f ms, sparse attention %.0f ms, output projections %.0f ms\n",
                          cprof_ms[4], cprof_ms[5], cprof_ms[6], cprof_ms[7], cprof_ms[1]);
             std::fprintf(stderr,
+                         "ds4 prompt between-layers GPU time: inside a chunk %.0f ms; at a chunk's start %.0f ms, waiting "
+                         "for the group before's hand-off %.0f ms, its copy in (or the embedding) %.0f ms, other groups' "
+                         "source rows %.0f ms; at a group's end waiting for the next group's take %.0f ms, the copy out "
+                         "%.0f ms\n",
+                         cprof_ms[0], cprof_ms[8], cprof_ms[9], cprof_ms[10], cprof_ms[11], cprof_ms[12], cprof_ms[13]);
+            std::fprintf(stderr,
                          "ds4 prompt host time between the same marks: attention %.0f ms, routing + shared expert %.0f ms, "
                          "experts %.0f ms, between layers %.0f ms\n",
                          hprof_ms[4] + hprof_ms[5] + hprof_ms[6] + hprof_ms[7] + hprof_ms[1], hprof_ms[2],
-                         hprof_ms[3], hprof_ms[0]);
+                         hprof_ms[3], hprof_ms[0] + hprof_ms[8] + hprof_ms[9] + hprof_ms[10] + hprof_ms[11] +
+                         hprof_ms[12] + hprof_ms[13]);
+            for (size_t di = 0; di < devs.size() && devs[di].id < 8; ++di) {   // (each card: its work and its waits)
+                const double* v = cprof_dev_ms[devs[di].id];
+                double all = 0;
+                for (int i = 0; i < 16; ++i) all += v[i];
+                std::fprintf(stderr,
+                             "ds4 prompt CUDA%d: %.0f ms between its first and last marks: attention %.0f, routing + shared "
+                             "expert %.0f, experts %.0f, copies in and out %.0f, waiting for the group before %.0f, for the "
+                             "next group's take %.0f, the rest %.0f\n",
+                             devs[di].id, all, v[4] + v[5] + v[6] + v[7] + v[1], v[2], v[3], v[10] + v[11] + v[13], v[9],
+                             v[12], v[0] + v[8]);
+            }
             for (double& v : cprof_ms) v = 0;
+            for (auto& r : cprof_dev_ms)
+                for (double& v : r) v = 0;
             for (double& v : hprof_ms) v = 0;
             prof_chunk = false;
         }
@@ -23618,6 +23639,65 @@ struct Model::Impl {
         return true;
     }
 
+    // DS4_VERIFY_PROF: a verify window's cost by its rows T, printed at the end (~Impl). 1: the wall ms of each
+    // verify's forward(tk, T, T) summed by T - nothing else changes. 2: and the verify windows' DS4_PROF stage marks,
+    // summed by T, card and stage. On Intel a mark is a stream sync on the card's thread (cudaEventRecord of a timed
+    // event): a stage is wall time between syncs, waits included, and the window is slower for them; "lead-in" is a
+    // card's time from the window's start to its first mark (its wait for the card before it). Unset: off.
+    const int vprof = std::getenv("DS4_VERIFY_PROF") ? std::atoi(std::getenv("DS4_VERIFY_PROF")) : 0;
+    struct VProf {
+        long long n = 0;
+        double ms = 0, lo = 1e30, hi = 0;
+        double st[8][16] = {}, lead[8] = {};
+    };
+    VProf vp[kWin + 1];
+    std::chrono::steady_clock::time_point vp_t0{};
+    void vp_add(int T, double ms, bool ok) {
+        if (!vprof || !ok || T < 1 || T > kWin) return;
+        VProf& v = vp[T];
+        ++v.n;
+        v.ms += ms;
+        v.lo = std::min(v.lo, ms);
+        v.hi = std::max(v.hi, ms);
+    }
+    // (prof_collect's, under prof_mu: a verify window's stage on a card, and a card's first mark)
+    void vp_stage(int dev, int stage, double ms, bool chunk) {
+        if (!chunk && vprof >= 2 && spec_win && dev >= 0 && dev < 8 && stage < 16) vp[prof_T].st[dev][stage] += ms;
+    }
+    void vp_lead(int dev, cudaEvent_t e, bool chunk) {
+#if defined(MAYA_USE_SYCL)
+        if (!chunk && vprof >= 2 && spec_win && dev >= 0 && dev < 8)
+            vp[prof_T].lead[dev] += std::chrono::duration<double, std::milli>(e->t - vp_t0).count();
+#else
+        (void) dev, (void) e, (void) chunk;
+#endif
+    }
+    // (stages as DS4_PROF's window marks: 8 hc entry / engram, 9 the attention's input GEMVs and q, 10 its core, 1 its
+    //  out projections and hc_post, 2 routing + shared expert, 3 / 4 a token's experts gate/up and CPU wait, 5 the
+    //  experts - a window's whole - and the post, 0 between a card's layers)
+    void vprof_print() const {
+        if (!vprof) return;
+        for (int T = 1; T <= kWin; ++T) {
+            const VProf& v = vp[T];
+            if (v.n == 0) continue;
+            std::fprintf(stderr, "verify prof (DS4_VERIFY_PROF): T %d: %lld windows, wall %.2f ms a window (min %.2f, max %.2f)\n",
+                         T, v.n, v.ms / v.n, v.lo, v.hi);
+            if (vprof < 2) continue;
+            const double n = (double) v.n;
+            for (int dv = 0; dv < 8; ++dv) {
+                double sum = v.lead[dv];
+                for (int i = 0; i < 16; ++i) sum += v.st[dv][i];
+                if (sum <= 0) continue;
+                std::fprintf(stderr,
+                             "verify prof (DS4_VERIFY_PROF): T %d CUDA%d ms a window: lead-in %.2f, between layers %.2f, "
+                             "hc entry %.2f, attn in %.2f, attn core %.2f, attn out + post %.2f, routing + shared %.2f, "
+                             "experts + post %.2f (token gate/up %.2f, cpu wait %.2f); sum %.2f\n",
+                             T, dv, v.lead[dv] / n, v.st[dv][0] / n, v.st[dv][8] / n, v.st[dv][9] / n, v.st[dv][10] / n,
+                             v.st[dv][1] / n, v.st[dv][2] / n, v.st[dv][5] / n, v.st[dv][3] / n, v.st[dv][4] / n, sum / n);
+            }
+        }
+    }
+
     bool forward(const int* tk, int T, int logits_rows, std::string& err, int seed_rows = -1) {
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
         if (peer_ar_failed.load(std::memory_order_relaxed)) {
@@ -23666,9 +23746,11 @@ struct Model::Impl {
         plan_window(p0, T, wplan);
         if (helper_n > 0 && wplan.async) helper_window(T, wplan);   // (DS4_HELPER: its share, in seq order)
         prof_clear(false);   // (a window that failed midway leaves its marks: they would chain onto this one's)
-        prof_window = prof_on;   // (every decode window - the verify windows too: the T==1-only gate left DSpark's
-                                 //  rare resting steps the whole profile, see prof_mark)
+        prof_window = prof_on || (vprof >= 2 && spec_win);   // (every decode window - the verify windows too: the
+                                 //  T==1-only gate left DSpark's rare resting steps the whole profile, see prof_mark;
+                                 //  DS4_VERIFY_PROF=2 alone: the verify windows)
         prof_T = T;   // (DS4_PROF: the window's rows: Stats::prof_rows)
+        if (vprof >= 2 && spec_win) vp_t0 = std::chrono::steady_clock::now();
         n_logits = std::min(logits_rows, T);
         const double tl = now_ms();
         if (graphs_want(p0, T)) {   // (MAYA_DS4_GRAPHS: a decode step's window as one replayed graph - one GPU or,
@@ -23710,6 +23792,28 @@ struct Model::Impl {
     }
 
     // one thread: the layers device after device, the hand-offs through pinned memory and events
+    // a run of chunks' hand-off between groups (run_dev_chunks): on Intel the copies through the host buffer are the
+    // runtime's (queue.memcpy, D2H on the sender, H2D on the reader, the flag after them on the stream - each in
+    // order); kernel stores and loads of host memory from at most 64 blocks were 0.62 s a hand-off there (measured,
+    // four B70s). Elsewhere the kernels (xfer_put / xfer_get)
+    static void hand_put(const Xfer& x, unsigned* flag, unsigned seq, unsigned* cnt, cudaStream_t s) {
+#if defined(MAYA_USE_SYCL)
+        for (int i = 0; i < x.n; ++i)
+            if (x.bytes[i] > 0) (void) cudaMemcpyAsync(x.dst[i], x.src[i], x.bytes[i], cudaMemcpyDeviceToHost, s);
+        xfer_put(Xfer{}, flag, seq, cnt, s);   // (no units: one block, the flag alone)
+#else
+        xfer_put(x, flag, seq, cnt, s);
+#endif
+    }
+    static void hand_get(const Xfer& x, const unsigned* flag, unsigned seq, cudaStream_t s) {
+#if defined(MAYA_USE_SYCL)
+        wait_flags(flag, 1, 32, seq, s);
+        for (int i = 0; i < x.n; ++i)
+            if (x.bytes[i] > 0) (void) cudaMemcpyAsync(x.dst[i], x.src[i], x.bytes[i], cudaMemcpyHostToDevice, s);
+#else
+        xfer_get(x, flag, seq, s);
+#endif
+    }
     bool forward_serial(int64_t p0, int T, std::string& err) {
         const int D = g.dim, H = g.hc;
         int cur = L[0].dev;
@@ -25520,6 +25624,60 @@ struct Model::Impl {
         return true;
     }
 
+    // DS4_DUMP_PARTS=<prefix>: the window path's layer DS4_DUMP_PARTS_L (default 0), the prompt's first window (p0 0),
+    // group member 0, part by part as raw F32 files <prefix><name>.f32 (each after the whole device is idle; a look,
+    // not a feature: the run's numbers are the same with it): h_in, attn_in, qr_raw, kv_raw, qr, q_raw, q, kv, o
+    // (a compressed layer: ckr, cgr, a kv source's latent rows), oa, attn_out, h_after_attn, ffn_in, route_ids_i32,
+    // route_wts, shared_out, moe_out, h_after_layer
+    const char* parts_pre = std::getenv("DS4_DUMP_PARTS");
+    int parts_l = std::getenv("DS4_DUMP_PARTS_L") ? std::atoi(std::getenv("DS4_DUMP_PARTS_L")) : 0;
+    // (DS4_DUMP_PARTS_ALL=1: every window of the prompt, appended in order, the first window's p0 0 starting the files)
+    bool parts_all = std::getenv("DS4_DUMP_PARTS_ALL") != nullptr;
+    bool parts_app = false;
+    bool parts_on(const Layer& l, int mi, int64_t p0) {
+        const bool on = parts_pre != nullptr && mi == 0 && (p0 == 0 || parts_all) && !l.mtp && l.il == parts_l;
+        if (on) parts_app = p0 != 0;
+        return on;
+    }
+    void dump_part(const char* name, const void* p, size_t n, bool bf16 = false) {
+        cudaDeviceSynchronize();
+        std::vector<float> v(n);
+        if (bf16) {
+            std::vector<uint16_t> b(n);
+            cudaMemcpy(b.data(), p, n * 2, cudaMemcpyDeviceToHost);
+            for (size_t i = 0; i < n; ++i) {
+                const uint32_t u = (uint32_t) b[i] << 16;
+                std::memcpy(&v[i], &u, 4);
+            }
+        } else
+            cudaMemcpy(v.data(), p, n * 4, cudaMemcpyDeviceToHost);
+        const std::string f = std::string(parts_pre) + name + ".f32";
+        if (std::FILE* o = std::fopen(f.c_str(), parts_app ? "ab" : "wb")) {
+            std::fwrite(v.data(), 4, n, o);
+            std::fclose(o);
+            std::fprintf(stderr, "ds4: DS4_DUMP_PARTS: %s (%zu floats)\n", f.c_str(), n);
+        }
+    }
+    // (the chunk path's FP16 rows - the GEMMs' inputs - as raw IEEE halves <prefix><name>.f16; `app`: a slab after the
+    // first)
+    void dump_f16(const char* name, const uint16_t* p, size_t n, bool app = false) {
+        cudaDeviceSynchronize();
+        std::vector<uint16_t> b(n);
+        cudaMemcpy(b.data(), p, n * 2, cudaMemcpyDeviceToHost);
+        const std::string f = std::string(parts_pre) + name + ".f16";
+        if (std::FILE* o = std::fopen(f.c_str(), app ? "ab" : "wb")) {
+            std::fwrite(b.data(), 2, n, o);
+            std::fclose(o);
+            std::fprintf(stderr, "ds4: DS4_DUMP_PARTS: %s (%zu halves)\n", f.c_str(), n);
+        }
+    }
+    // (the chunk path's slabs: slab a0 > 0 appended to the files slab 0 started)
+    void dump_slab(const char* name, const void* p, size_t n, bool app) {
+        const bool keep = parts_app;
+        parts_app = app;
+        dump_part(name, p, n);
+        parts_app = keep;
+    }
     // layer L0 for the window, as group member mi (its share of the heads, of the output projection and of the FFNs;
     // the partial sums all-reduced across the group)
     bool layer(Layer& L0, int mi, int64_t p0, int T, const WinPlan& wp, std::string& err) {
@@ -25570,6 +25728,8 @@ struct Model::Impl {
             engram_gate(d.h, d.eg_kv, l.eg_w, H, D, T, g.eps, s);
         }
         // attention
+        const bool dp = parts_on(l, mi, p0);   // (DS4_DUMP_PARTS)
+        if (dp) dump_part("h_in", d.h, (size_t) T * H * D);
         // (hc_side: hc_mix + hc_split on st2 beside the attention - the pre norm takes the lagged pre, a_post / a_comb /
         // a_pre are read from the attention's hc_post on, where st waits for them)
         if (hs) {
@@ -25609,10 +25769,15 @@ struct Model::Impl {
             hc_pre_norm(d.h, d.pre, l.attn_norm, D, H, T, g.eps, d.x, s);
         }
         prof_mark(d, 8);   // (DS4_PROF: the hc entry / engram before the attention's inputs)
+        if (dp) dump_part("attn_in", d.x, (size_t) T * D);
         {
             x3::MvJob j[4];
             const int nj = attn_in_jobs(l, d.x, d.qr, d.kvr, d.ckr, d.cgr, T, j);
             if (!mv_n(d, j, nj, err, fuse && hc_q8 ? &xq8 : nullptr)) return false;
+        }
+        if (dp) {
+            dump_part("qr_raw", d.qr, (size_t) T * g.q_lora);
+            dump_part("kv_raw", d.kvr, (size_t) T * HD);
         }
         if (ol) CK(cudaEventRecord(d.ol_go, s));   // (MAYA_DS4_ATTN_OL: the attention's inputs done, st2 may start)
         Finish fq;
@@ -25630,10 +25795,12 @@ struct Model::Impl {
             qrp.rows = T;
         }
         finish(d.qr, T, g.q_lora, g.q_lora, fq, s);
+        if (dp) dump_part("qr", d.qr, (size_t) T * g.q_lora);
         if (ol) CK(cudaEventRecord(d.ol_q, s));   // (MAYA_DS4_ATTN_OL: q's norm done, the indexer's i_wq_b may read)
         if (NHL > 0) {
             x3::MvJob jb = job(l.wq_b, d.qr, d.q, T, g.q_lora, HQ);
             if (!mv_n(d, &jb, 1, err, qr8 ? &qrp : nullptr)) return false;
+            if (dp) dump_part("q_raw", d.q, (size_t) T * HQ);
             Finish fr;
             fr.rd = g.rd;
             fr.pos = (int) p0;
@@ -25686,14 +25853,27 @@ struct Model::Impl {
             if (!multi_put(l, mi, d, wp, err)) return false;
         }
         prof_mark(d, 10);   // (DS4_PROF: the KV rows' finish, the compressor and indexer, the sparse attention)
+        if (dp) {
+            dump_part("q", d.q, (size_t) T * HQ);
+            dump_part("kv", d.ext + (size_t) g.win * HD, (size_t) T * HD, true);
+            dump_part("o", d.o, (size_t) T * HQ);
+            if (l.ratio > 0) {   // (the compressor's inputs; a kv source's latent rows this window completed)
+                dump_part("ckr", d.ckr, (size_t) T * HD);
+                dump_part("cgr", d.cgr, (size_t) T * HD);
+                const int ng = (int) ((p0 + T) / l.ratio - p0 / l.ratio);
+                if (l.kv_src && l.ratio > 1 && ng > 0) dump_part("latent", d.latent, (size_t) ng * HD);
+            }
+        }
         if (NHL > 0) {
             x3::MvJob j[16];
             const int per = HQ / OG;
             for (int gi = 0; gi < OG; ++gi)
                 j[gi] = job(l.wo_a[gi], d.o + (size_t) gi * per, d.oa + (size_t) gi * g.o_lora, T, HQ, (size_t) OG * g.o_lora);
             if (!mv_n(d, j, OG, err)) return false;
+            if (dp) dump_part("oa", d.oa, (size_t) T * OG * g.o_lora);
             if (!mv(d, {job(l.wo_b, d.oa, d.ao, T, (size_t) OG * g.o_lora, D)}, err)) return false;
         } else CK(cudaMemsetAsync(d.ao, 0, (size_t) T * D * sizeof(*d.ao), s));   // (no heads: nothing to add)
+        if (dp) dump_part("attn_out", d.ao, (size_t) T * D);
         bool ap = false;   // (DS4_AR_POST: hc_post done in the all-reduce)
         if (nm > 1) {
             // (DS4_HIP_PEER_AR_DECODE: a window the peer pool takes goes there - its kernel sums alone, hc_post below)
@@ -25714,6 +25894,7 @@ struct Model::Impl {
         if (!ap) hc_post(d.ao, d.h, d.a_post, d.a_comb, D, H, T, d.h2, s);
         std::swap(d.h, d.h2);
         if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, 1000 + l.il, p0, T);   // (DS4_DUMP_L: after the attention)
+        if (dp) dump_part("h_after_attn", d.h, (size_t) T * H * D);
         prof_mark(d, 1);
         // the MoE
         // (the same beside the MoE: f_post / f_comb / f_pre are read from its hc_post on)
@@ -25988,8 +26169,16 @@ struct Model::Impl {
             if (late && !lp) add_part_rows(d.moe_out, T, D, resps[slot].part[0], kMaxDim, resps[slot].cpu, s);
             if (hs) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
             ablate(d, d.moe_out, T, wp, s);
+            if (dp) {   // (DS4_DUMP_PARTS: the FFN; route_ids_i32 is int32 [T][kPicks] as raw bits, route_wts [T][kPicks])
+                dump_part("ffn_in", d.x, (size_t) T * D);
+                dump_part("route_ids_i32", d.ridx, (size_t) T * kPicks);
+                dump_part("route_wts", d.rw, (size_t) T * kPicks);
+                dump_part("shared_out", d.sh_out, (size_t) T * D);
+                dump_part("moe_out", d.moe_out, (size_t) T * D);
+            }
             if (!lp) hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
             std::swap(d.h, d.h2);
+            if (dp) dump_part("h_after_layer", d.h, (size_t) T * H * D);
             if (acc_dump != nullptr) {
                 std::vector<float> av((size_t) T * (size_t) D);
                 CK(cudaStreamSynchronize(s));

@@ -151,7 +151,6 @@ inline cudaError_t cudaRuntimeGetVersion(int* v) {
     *v = 0;
     return cudaSuccess;
 }
-inline cudaError_t cudaStreamCreateWithPriority(cudaStream_t* s, unsigned, int) { return cudaStreamCreate(s); }
 inline cudaError_t cudaDeviceGetStreamPriorityRange(int* least, int* greatest) {
     if (least) *least = 0;
     if (greatest) *greatest = 0;
@@ -331,7 +330,10 @@ inline bool host_gate_pf(cudaStream_t s, const unsigned int* need_dev, const uns
         return e == nullptr || std::atoi(e) != 0;
     }();
     if (!on || need_dev == nullptr || flag_dev == nullptr) return false;
-    static sycl::queue side(queue_of(s).get_context(), queue_of(s).get_device());
+    // (a side queue a device, beside the stream's: the stream's device's)
+    Device& dv = device(std::max(0, device_of(queue_of(s))));
+    std::call_once(dv.side_once, [&] { dv.side = new sycl::queue(devices().ctx, dv.dev); });
+    sycl::queue& side = *dv.side;
     Prof& P = prof();
     const double p0 = P.mode ? Prof::now() : 0.0;
     unsigned int need = 0, flag = 0;

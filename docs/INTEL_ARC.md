@@ -6,10 +6,51 @@
 > **Qwen4-35B-A3B**, **Inkling 2 Mini**, and (experimental) **GLM-5.3-Flash · Maya-XS** and **Hy4-Flash · Maya-XS**.
 > Integrated Intel graphics are not supported. See [README.md](../README.md#install) and [docs/SETUP.md](SETUP.md).
 
+## DeepSeek-V4.1-Flash on Arc Pro B-series cards (`maya-ds4`, built from source; experimental)
+
+`maya-ds4` runs on Intel Arc through Maya's own SYCL layer, on one card or several. It is not in the setup yet
+(`--backend intel` does not offer DeepSeek): build it with CMake and start the engine or `serve/server.py` on it.
+
+Measured on **4x Intel Arc Pro B70 32 GB** (128 GB VRAM), EPYC 7532, 256 GB DDR4, Ubuntu 24.04, kernel 7.0 (`xe`),
+compute runtime 26.40.40196, oneAPI DPC++ 2026.1.1; **Maya-XS**, the whole model, its DSpark drafter and every expert
+in VRAM, **131,072 context**, ten layers a card (`DS4_SPLIT=10,10,10,10`, `DS4_DRAFT_GPU=1,2,3`):
+
+| What | Speed |
+|---|---|
+| A short prompt, drafted, greedy, 256 tokens (`maya-ds4 --ids`) | 54.4 tokens/s |
+| Served, temperature 1.0, a code agent's turn: thinking / answer | 43-45 / 55-57 tokens/s |
+| Served, a full-file edit (prompt lookup) | 113 tokens/s |
+| Served, two requests at once, total | 49.5-55.4 tokens/s |
+| A cold prompt read, 30K / 100K | 805 / 755 tokens/s |
+
+The first row is this tree; the served rows were measured on the same port at v1.2.12, whose 256 greedy ids this tree
+repeats id for id. As a code agent (Pi through an OpenAI endpoint) it wrote for 4 h 24 min over six sessions, 650K
+tokens, with no engine, driver or server error.
+
+Build and start:
+
+```
+cmake -G Ninja -S . -B build-intel -DCMAKE_BUILD_TYPE=Release -DMAYA_ENABLE_SYCL=ON \
+      -DCMAKE_C_COMPILER=icx -DCMAKE_CXX_COMPILER=icpx
+cmake --build build-intel --target maya-ds4
+DS4_SPLIT=10,10,10,10 DS4_DRAFT_GPU=1,2,3 build-intel/maya-ds4 --serve --pack <Maya-XS>/maya-ds4 \
+      --gpus 0,1,2,3 --max-context 131072 --dspark on --parallel 2 --prefill-chunk 512
+```
+
+Cards are numbered by PCI address. A build as above compiles a kernel's device code at its first launch; a build with
+`-fsycl-targets=spir64_gen` for the card (`bmg-g31` for a B70) compiles it at link time and a start compiles nothing.
+The settings: [docs/SETTINGS.md](SETTINGS.md#deepseek-on-intel-gpus-sycl-several-cards-experimental).
+
+Known limits: tested on B70s on native Linux only (not Windows, not WSL2, not A-series, not mixed cards); tensor
+parallel (`--tp 2`) runs and is slower than the layer split here except on a plain undrafted step; `MAYA_DS4_GRAPHS`
+does nothing; driver faults worked around in the layer: a device copy above about 8 GiB hangs the copy engine
+(intel/compute-runtime#948: copies go in 1 GiB pieces), IGC 2.42's BranchToSelect pass crashes on these kernels (the
+layer sets `IGC_EnableBranchToSelect=0` before the first program is built).
+
 ## Maya-XS DeepSeek GGUFs on llama.cpp's SYCL backend (external)
 
-**This section is outside Maya.** Maya's own Intel Arc backend does not run DeepSeek yet
-([#37](https://github.com/mw00/project-maya/issues/37)), and we have not tested anything below: it is what
+**This section is outside Maya** (it was written before `maya-ds4` ran on Intel,
+[#37](https://github.com/mw00/project-maya/issues/37); see the section above), and we have not tested anything below: it is what
 @Jumbomuffin777 reported in [#401](https://github.com/mw00/project-maya/issues/401), written down so others with an
 Intel Arc card can find it. The setup, the dashboard, DSpark drafting and the other Maya features do not run on this
 path.

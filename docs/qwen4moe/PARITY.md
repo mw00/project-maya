@@ -20,7 +20,7 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 - ds4: 55 flags here, 54 in the plan.
 - hy4: 50 flags here, 48 in the plan.
 - distinct flags: 267 here, 264 in the plan.
-- docs/SETTINGS.md: 778 rows of its setting tables name a setting (ds4 238, hy4 125, ik2 80, ling 1, maya 238, mm3 45, shared 51); 1 more names none and is not an item (`Models page: Refusal ablation`). 671 of the rows name an environment variable, 94 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (671).
+- docs/SETTINGS.md: 798 rows of its setting tables name a setting (ds4 258, hy4 125, ik2 80, ling 1, maya 238, mm3 45, shared 51); 1 more names none and is not an item (`Models page: Refusal ablation`). 691 of the rows name an environment variable, 94 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (691).
 - Branches on a family, an engine_kind or an engine's program name: maya.py 144, serve/server.py 20, serve/models.py 52.
 
 Rows: 115 (done 32, partial 23, planned 35, open 2, n/a 23).
@@ -72,7 +72,7 @@ Rows: 115 (done 32, partial 23, planned 35, open 2, n/a 23).
 | `ik2-internals` | maya-ik2's own switches | ik2 | n/a: maya-ik2's own kernel, launch, lane and I/O switches (A/B arms, traces, fusions); maya-qwen4moe's kernels are its own (4.1-4.5) and take their own MAYA_Q4_* switches | - | - | - | - | - | - | - |
 | `ik2-path-info` | ik2's INFO path= key | ik2 | open: ik2 sends INFO path=; neither the plan nor PROTOCOL.md section 2 names it. The owner decides whether maya-qwen4moe sends one | - | - | - | - | - | - | - |
 | `ik2-thinking` | Inkling 2's thinking segments (GEN think_after, think_hard, think_open; INFO think) | ik2 | n/a: another model's thinking tokens (Inkling 2) | - | - | - | - | - | - | - |
-| `intel-sycl` | Intel Arc (SYCL): the Level Zero runtime, allocations under the 4 GiB limit, the Intel gates and builds in maya.py | maya, hy4, ik2 | planned: GPU backend (G12), 3A (Intel SYCL), 4.7 (the SYCL builds) and 3B (maya.py, Intel) | - | - | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | - |
+| `intel-sycl` | Intel Arc (SYCL): the Level Zero runtime, allocations under the 4 GiB limit, the Intel gates and builds in maya.py | maya, ds4, hy4, ik2 | planned: GPU backend (G12), 3A (Intel SYCL), 4.7 (the SYCL builds) and 3B (maya.py, Intel) | - | - | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | - |
 | `kept-conversations` | Kept conversations: an agent's parent and workers on one model, PAUSE keep, kept on disk at QUIT (size-capped, model-keyed), new conversations behind the same system prompt (prefix keep) | maya, ds4, hy4, ik2, ling | partial: PAUSE keep, conversations set aside in RAM (a count and byte cap, the least recently used given up first) and on disk (a model-keyed file, written at QUIT and read at the next start, a damaged one skipped), and a worker forked from the parent's shared system prompt are built and tested (tests/qwen4moe/test_convo.cpp test_kept / test_pause_keep / test_file); the other engines' knob names (--restore-dir, --restore-dir-max-mb, INFO slot_ram / slot_disk / slot_ram_cap) are not taken - MAYA_Q4_SLOT_KEEP / _CAP / _MIN / _MIB / _FILE / _FILE_MIB are (q4_main.cpp) | `env:MAYA_Q4_SLOT_KEEP`, `env:MAYA_Q4_SLOT_FILE`, `--prompt-cache` | `tests/qwen4moe/test_convo.cpp`, `tests/qwen4moe/test_serve.cpp` | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9) |
 | `kv-format` | The KV cache format: FP16 / Q8 / FP8 / Q4, rotation, separate K and V formats, auto (--kv, --kv-cache, --kv-rot); INFO kv | maya, ds4, mm3, hy4, ik2, ling | partial: --kv f16\|q8 is accepted and reported (INFO kv, tests/qwen4moe/test_serve.cpp); the CPU reference keeps F32 K/V. The formats themselves (FP16, Q8, FP8, Q4 with rotation, k8v4) and --kv auto need the GPU kernels: GPU backend (G12), 3A (KV and context), 4.1-4.5 | `--kv`, `key:kv` | `tests/qwen4moe/test_serve.cpp` | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9) |
 | `kv-spill` | The K/V spilled to disk (--kv-spill, --kv-spill-dir) | hy4 | planned: GPU backend (G12), 3A (KV spill to disk) | - | - | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | - |
@@ -270,7 +270,7 @@ Drafting chosen at the start: --drafting auto\|on\|off (measured on the model's 
 
 maya-ds4's own switches: kernels, launches, streams, tensor-parallel internals, loading, traces
 
-- docs/SETTINGS.md: 118 rows: `DS4_AI_RUN`, `DS4_AR_F16`, `DS4_AR_P2P`, `DS4_AR_ZC_BLOCKS`, `DS4_CHUNK_AUTO`, `DS4_CHUNK_AUTO_MIN`, `DS4_CHUNK_GFX11`, `DS4_CHUNK_PER_GROUP`, `DS4_COPY_FAIR`, `DS4_COPY_PIN`, `DS4_DUMP_ACC`, `DS4_FAST_IQ1S, DS4_FAST_IQ1M, DS4_FAST_IQ2XXS`, `DS4_FLOW_COPY_DMA`, `DS4_INDEX_TC`, `DS4_INDEX_TC_GFX12`, `DS4_IQ1M_PDEP`, `DS4_IQ1_PDEP`, `DS4_IQ512`, `DS4_LAND`, `DS4_MX_FAST_FMA`, `DS4_MX_FMA_UNGUARDED`, `DS4_MX_FMA_VERIFY`, `DS4_MX_SSSE3`, `DS4_PEER_AR_PROBE_MS`, `DS4_PUB_FOLD`, `DS4_RING_MB`, `DS4_ROUTER_ROWS`, `DS4_ROUTE_WARP`, `DS4_RUN_POLL_MS`, `DS4_STREAM_ONE_WARM`, `DS4_STREAM_SLOTS`, `DS4_STREAM_TIE`, `DS4_STREAM_TOKEN_AB`, `DS4_STREAM_WIN`, `DS4_STREAM_ZC`, `DS4_STREAM_ZC_ALL`, `DS4_STREAM_ZC_NOWAIT`, `DS4_TP_SHARES`, `DS4_TP_UNEVEN_HEADS`, `DS4_TURN_TRACE`, `MAYA_DS4_AR2`, `MAYA_DS4_AR2_DECODE`, `MAYA_DS4_ARENA_THP`, `MAYA_DS4_AR_POST`, `MAYA_DS4_ATTN_PF`, `MAYA_DS4_BAR1_GB`, `MAYA_DS4_BATCH_MARKED_TAIL`, `MAYA_DS4_BF16_ROWS`, `MAYA_DS4_BF16_TC`, `MAYA_DS4_COPY_HUGETLB`, `MAYA_DS4_COPY_PART_MIN`, `MAYA_DS4_COPY_PIN_RO`, `MAYA_DS4_COPY_ROOM`, `MAYA_DS4_DECODE_TRIM`, `MAYA_DS4_DENSE_REQ`, `MAYA_DS4_DENSE_REQ_MATCH`, `MAYA_DS4_EXL3_LEND`, `MAYA_DS4_EXPERT_MMQ`, `MAYA_DS4_EXPERT_MMQ_MIN`, `MAYA_DS4_FIN_FOLD`, `MAYA_DS4_FLOW_AR_DMA`, `MAYA_DS4_FLOW_DOWN_PART`, `MAYA_DS4_FLOW_DOWN_SHARE`, `MAYA_DS4_FLY_MIN_P`, `MAYA_DS4_FLY_STATS`, `MAYA_DS4_FLY_TOPK`, `MAYA_DS4_FLY_WINDOW`, `MAYA_DS4_GRAPHS`, `MAYA_DS4_GRAPHS_DEBUG`, `MAYA_DS4_GRAPHS_FUSE`, `MAYA_DS4_HC_FUSE`, `MAYA_DS4_HC_MIX_SPLIT`, `MAYA_DS4_HC_MSN`, `MAYA_DS4_HEAD_COLS`, `MAYA_DS4_HIP_PEER_AR`, `MAYA_DS4_HIP_PEER_AR_DECODE`, `MAYA_DS4_HOST_FREE_TP`, `MAYA_DS4_IQ_PERSIST`, `MAYA_DS4_KV_ONE`, `MAYA_DS4_LANE_PAR_QUANT`, `MAYA_DS4_LATE_POST`, `MAYA_DS4_LOAD_INTERLEAVE`, `MAYA_DS4_LOAD_THREADS`, `MAYA_DS4_LT_STORE`, `MAYA_DS4_MOE_LATE_PART`, `MAYA_DS4_MULTI_ATTN`, `MAYA_DS4_PEER_VMM`, `MAYA_DS4_PREFILL_FUSED`, `MAYA_DS4_PROMPT_F16`, `MAYA_DS4_PROMPT_F16_CHECK`, `MAYA_DS4_PROMPT_PICK`, `MAYA_DS4_PROMPT_WARM`, `MAYA_DS4_Q8MV_TC`, `MAYA_DS4_Q8_BATCH`, `MAYA_DS4_Q8_CHECK`, `MAYA_DS4_Q8_SHARE`, `MAYA_DS4_READAHEAD_PICKED`, `MAYA_DS4_REUSE_CHECK`, `MAYA_DS4_ROUTER_BF16`, `MAYA_DS4_ROUTER_CHECK`, `MAYA_DS4_ROUTE_FUSE`, `MAYA_DS4_ROUTE_PRIOR, DS4_ROUTE_PRIOR`, `MAYA_DS4_SERVICE_DEEP_S`, `MAYA_DS4_SERVICE_IDLE_MS`, `MAYA_DS4_SERVICE_NAP_US`, `MAYA_DS4_SERVICE_SLEEP_MS`, `MAYA_DS4_SETTLE_MS`, `MAYA_DS4_SKIP_KEEP_MIN`, `MAYA_DS4_SKIP_TOPP`, `MAYA_DS4_SPEC_HEAD`, `MAYA_DS4_STREAM`, `MAYA_DS4_TP_BORROW`, `MAYA_DS4_TP_CHECK`, `MAYA_DS4_TP_ERROR`, `MAYA_DS4_TP_GGUF_UNEVEN`, `MAYA_DS4_TRUNK_HOST_TIMING`, `MAYA_DS4_X_EARLY`, `MAYA_TURN_TRACE`
+- docs/SETTINGS.md: 133 rows: `DS4_AI_RUN`, `DS4_AR_F16`, `DS4_AR_P2P`, `DS4_AR_ZC_BLOCKS`, `DS4_CHUNK_AUTO`, `DS4_CHUNK_AUTO_MIN`, `DS4_CHUNK_GFX11`, `DS4_CHUNK_PER_GROUP`, `DS4_COPY_FAIR`, `DS4_COPY_PIN`, `DS4_DUMP_ACC`, `DS4_DUMP_PARTS, DS4_DUMP_PARTS_L, DS4_DUMP_PARTS_ALL`, `DS4_FAST_IQ1S, DS4_FAST_IQ1M, DS4_FAST_IQ2XXS`, `DS4_FLOW_COPY_DMA`, `DS4_INDEX_TC`, `DS4_INDEX_TC_GFX12`, `DS4_IQ1M_PDEP`, `DS4_IQ1_PDEP`, `DS4_IQ512`, `DS4_LAND`, `DS4_MX_FAST_FMA`, `DS4_MX_FMA_UNGUARDED`, `DS4_MX_FMA_VERIFY`, `DS4_MX_SSSE3`, `DS4_PEER_AR_PROBE_MS`, `DS4_PUB_FOLD`, `DS4_RING_MB`, `DS4_ROUTER_ROWS`, `DS4_ROUTE_WARP`, `DS4_RUN_POLL_MS`, `DS4_STREAM_ONE_WARM`, `DS4_STREAM_SLOTS`, `DS4_STREAM_TIE`, `DS4_STREAM_TOKEN_AB`, `DS4_STREAM_WIN`, `DS4_STREAM_ZC`, `DS4_STREAM_ZC_ALL`, `DS4_STREAM_ZC_NOWAIT`, `DS4_TP_SHARES`, `DS4_TP_UNEVEN_HEADS`, `DS4_TURN_TRACE`, `DS4_VERIFY_PROF`, `DS4_XE_DP4A`, `DS4_XE_DRAFT_HEAD`, `DS4_XE_GRF`, `DS4_XE_IQ`, `DS4_XE_IQ_TRACE, DS4_XE_IQ_WINLOG, DS4_XE_MV_TRACE`, `DS4_XE_MV`, `DS4_XE_MVJOB`, `DS4_XE_MV_ROWS`, `DS4_XE_REPACK`, `DS4_XE_WIN_IQ`, `DS4_XMX_GEMM`, `DS4_XMX_LIGHT`, `DS4_XMX_TILES`, `MAYA_DS4_AR2`, `MAYA_DS4_AR2_DECODE`, `MAYA_DS4_ARENA_THP`, `MAYA_DS4_AR_POST`, `MAYA_DS4_ATTN_PF`, `MAYA_DS4_BAR1_GB`, `MAYA_DS4_BATCH_MARKED_TAIL`, `MAYA_DS4_BF16_ROWS`, `MAYA_DS4_BF16_TC`, `MAYA_DS4_COPY_HUGETLB`, `MAYA_DS4_COPY_PART_MIN`, `MAYA_DS4_COPY_PIN_RO`, `MAYA_DS4_COPY_ROOM`, `MAYA_DS4_DECODE_TRIM`, `MAYA_DS4_DENSE_REQ`, `MAYA_DS4_DENSE_REQ_MATCH`, `MAYA_DS4_EXL3_LEND`, `MAYA_DS4_EXPERT_MMQ`, `MAYA_DS4_EXPERT_MMQ_MIN`, `MAYA_DS4_FIN_FOLD`, `MAYA_DS4_FLOW_AR_DMA`, `MAYA_DS4_FLOW_DOWN_PART`, `MAYA_DS4_FLOW_DOWN_SHARE`, `MAYA_DS4_FLY_MIN_P`, `MAYA_DS4_FLY_STATS`, `MAYA_DS4_FLY_TOPK`, `MAYA_DS4_FLY_WINDOW`, `MAYA_DS4_GRAPHS`, `MAYA_DS4_GRAPHS_DEBUG`, `MAYA_DS4_GRAPHS_FUSE`, `MAYA_DS4_HC_FUSE`, `MAYA_DS4_HC_MIX_SPLIT`, `MAYA_DS4_HC_MSN`, `MAYA_DS4_HEAD_COLS`, `MAYA_DS4_HIP_PEER_AR`, `MAYA_DS4_HIP_PEER_AR_DECODE`, `MAYA_DS4_HOST_FREE_TP`, `MAYA_DS4_IQ_PERSIST`, `MAYA_DS4_KV_ONE`, `MAYA_DS4_LANE_PAR_QUANT`, `MAYA_DS4_LATE_POST`, `MAYA_DS4_LOAD_INTERLEAVE`, `MAYA_DS4_LOAD_THREADS`, `MAYA_DS4_LT_STORE`, `MAYA_DS4_MOE_LATE_PART`, `MAYA_DS4_MULTI_ATTN`, `MAYA_DS4_PEER_VMM`, `MAYA_DS4_PREFILL_FUSED`, `MAYA_DS4_PROMPT_F16`, `MAYA_DS4_PROMPT_F16_CHECK`, `MAYA_DS4_PROMPT_PICK`, `MAYA_DS4_PROMPT_WARM`, `MAYA_DS4_Q8MV_TC`, `MAYA_DS4_Q8_BATCH`, `MAYA_DS4_Q8_CHECK`, `MAYA_DS4_Q8_SHARE`, `MAYA_DS4_READAHEAD_PICKED`, `MAYA_DS4_REUSE_CHECK`, `MAYA_DS4_ROUTER_BF16`, `MAYA_DS4_ROUTER_CHECK`, `MAYA_DS4_ROUTE_FUSE`, `MAYA_DS4_ROUTE_PRIOR, DS4_ROUTE_PRIOR`, `MAYA_DS4_SERVICE_DEEP_S`, `MAYA_DS4_SERVICE_IDLE_MS`, `MAYA_DS4_SERVICE_NAP_US`, `MAYA_DS4_SERVICE_SLEEP_MS`, `MAYA_DS4_SETTLE_MS`, `MAYA_DS4_SKIP_KEEP_MIN`, `MAYA_DS4_SKIP_TOPP`, `MAYA_DS4_SPEC_HEAD`, `MAYA_DS4_STREAM`, `MAYA_DS4_TP_BORROW`, `MAYA_DS4_TP_CHECK`, `MAYA_DS4_TP_ERROR`, `MAYA_DS4_TP_GGUF_UNEVEN`, `MAYA_DS4_TRUNK_HOST_TIMING`, `MAYA_DS4_X_EARLY`, `MAYA_TURN_TRACE`
 
 ### dump-logits
 
@@ -452,7 +452,7 @@ Inkling 2's thinking segments (GEN think_after, think_hard, think_open; INFO thi
 
 Intel Arc (SYCL): the Level Zero runtime, allocations under the 4 GiB limit, the Intel gates and builds in maya.py
 
-- docs/SETTINGS.md: 1 row: `MAYA_SYCL_MAX_ALLOC_MB`
+- docs/SETTINGS.md: 6 rows: `MAYA_SYCL_CTX_PER_CARD`, `MAYA_SYCL_DS4_SPLIT`, `MAYA_SYCL_EVENTLESS`, `MAYA_SYCL_MAX_ALLOC_MB`, `MAYA_SYCL_PROF, MAYA_SYCL_PROF_EVFILE`, `MAYA_SYCL_XWAIT`
 - Branches: 10 in `maya.py:choose_intel_model`, `maya.py:compile_engine_intel`, `maya.py:intel_glm_asked`, `maya.py:intel_glm_cfg`, `maya.py:intel_runs`
 
 ### kept-conversations
@@ -2065,6 +2065,31 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `MAYA_DS4_COPY_PART_MIN` | ds4 | ds4-internals |
 | `MAYA_DS4_UMA_FREE` | ds4 | unified-memory |
 | `MAYA_DS4_UMA_HEADROOM_GIB` | ds4 | unified-memory |
+
+#### DeepSeek on Intel GPUs (SYCL, several cards; experimental)
+
+| Setting | Engine | Row |
+| --- | --- | --- |
+| `MAYA_SYCL_CTX_PER_CARD` | ds4 | intel-sycl |
+| `MAYA_SYCL_EVENTLESS` | ds4 | intel-sycl |
+| `MAYA_SYCL_XWAIT` | ds4 | intel-sycl |
+| `MAYA_SYCL_PROF, MAYA_SYCL_PROF_EVFILE` | ds4 | intel-sycl |
+| `MAYA_SYCL_DS4_SPLIT` | ds4 | intel-sycl |
+| `DS4_XMX_GEMM` | ds4 | ds4-internals |
+| `DS4_XMX_TILES` | ds4 | ds4-internals |
+| `DS4_XMX_LIGHT` | ds4 | ds4-internals |
+| `DS4_XE_DP4A` | ds4 | ds4-internals |
+| `DS4_XE_IQ` | ds4 | ds4-internals |
+| `DS4_XE_WIN_IQ` | ds4 | ds4-internals |
+| `DS4_XE_MV` | ds4 | ds4-internals |
+| `DS4_XE_REPACK` | ds4 | ds4-internals |
+| `DS4_XE_MV_ROWS` | ds4 | ds4-internals |
+| `DS4_XE_DRAFT_HEAD` | ds4 | ds4-internals |
+| `DS4_XE_GRF` | ds4 | ds4-internals |
+| `DS4_XE_MVJOB` | ds4 | ds4-internals |
+| `DS4_XE_IQ_TRACE, DS4_XE_IQ_WINLOG, DS4_XE_MV_TRACE` | ds4 | ds4-internals |
+| `DS4_VERIFY_PROF` | ds4 | ds4-internals |
+| `DS4_DUMP_PARTS, DS4_DUMP_PARTS_L, DS4_DUMP_PARTS_ALL` | ds4 | ds4-internals |
 
 #### DeepSeek: Engram prompt read-ahead
 

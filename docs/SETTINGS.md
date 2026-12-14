@@ -855,6 +855,14 @@ rows arrive behind the layers in between. The same rows go in, so the answers ar
 the rows come from the SSD. Off (the default): unchanged.
 
 
+**Prompt lookup beside other requests (`MAYA_DS4_LOOKUP_PAR`, off by default).** The prompt lookup (drafts taken
+from the request's own prompt, what makes an edit of a file it was given fast) runs only for a request that is alone.
+`MAYA_DS4_LOOKUP_PAR=1` keeps it on beside other requests: in a round of several answers each one proposes from its own
+history, in the rows the others' windows leave. Every draft is still verified, so the tokens are the model's. Not with
+`DS4_DRAFT_COST`. Measured on four Arc Pro B70 (Maya-XS, 131K, `--parallel 2`, temperature 1.0): a full-file edit
+beside a long answer 52-55 -> 78-84 tokens/s, beside a cold prompt read 36 -> 54-71; the edit byte-equal. Off: unchanged.
+
+
 ## Drafting with DFlash2
 
 `./maya.sh --setup --draft dflash2` downloads the drafter (0.7 GB,
@@ -2272,6 +2280,52 @@ until it is measured.
 | `MAYA_DS4_UMA_FREE` | off | `1`: an integrated NVIDIA GPU on Linux places by MemAvailable less `MAYA_DS4_UMA_HEADROOM_GIB` when that is larger than the driver's free memory |
 | `MAYA_DS4_UMA_HEADROOM_GIB` | 6 | with `MAYA_DS4_UMA_FREE=1`: the RAM left to the rest of the system (GiB) |
 
+## DeepSeek on Intel GPUs (SYCL, several cards; experimental)
+
+`maya-ds4` builds with `-DMAYA_ENABLE_SYCL=ON` and runs DeepSeek-V4.1-Flash on discrete Intel Arc cards, one or several
+(a layer split, `DS4_SPLIT`, with the drafter's blocks on the other cards, `DS4_DRAFT_GPU`). Measured on four Arc Pro
+B70 32 GB on native Linux: [docs/INTEL_ARC.md](INTEL_ARC.md). The engine's source is the CUDA source; what differs on
+Intel sits in `include/maya/sycl_compat/` and behind the settings below. Every kernel setting keeps the answers bit for
+bit unless its row says otherwise, and none of them is read by an NVIDIA or AMD build.
+
+The compat layer (every engine's Intel build):
+
+| Setting | Default | What it does |
+|---|---|---|
+| `MAYA_SYCL_CTX_PER_CARD` | on with two or more cards on Level Zero | a SYCL context a card, all on one Level Zero context, so the cards' memory stays usable from each other. With one shared context the launches of several host threads wait on its lock (8.3-8.7 us a launch against 4.0-4.1 at four threads) and the host's memory grows while a pipeline of cards serves, about 11 KiB a generated token. `0`: the one shared context, as before |
+| `MAYA_SYCL_EVENTLESS` | on | a kernel launch asks the runtime for no event (a stream's order is its in-order queue; `cudaEventRecord` and `cudaStreamWaitEvent` put a barrier on it). `0`: every launch with its event, as before |
+| `MAYA_SYCL_XWAIT` | unset | a stream that waits for another card's event waits on the card. `host`: the host waits for it instead (built for a driver that fails the wait; not needed on Linux with the B70s) |
+| `MAYA_SYCL_PROF`, `MAYA_SYCL_PROF_EVFILE` | unset | a developer's tool: the layer's launches, copies and waits counted and timed, a table at exit (`1`; `2` and more also waits for each kernel, for its own time). A `t` in the value: the host's time by thread too. An `e`: the device's own timestamps of every launch, barrier and copy, written to `MAYA_SYCL_PROF_EVFILE` (default `syclev.txt`) |
+
+The build:
+
+| Option | Default | What it does |
+|---|---|---|
+| `MAYA_SYCL_DS4_SPLIT` (CMake) | `per_kernel` | `maya-ds4` and its GPU tests: a device image a kernel, so a start compiles only the kernels the run launches. `per_source`: an image a source file |
+
+DeepSeek's kernels on Xe2 (B-series cards):
+
+| Setting | Default | What it does |
+|---|---|---|
+| `DS4_XMX_GEMM` | on | a prompt chunk's FP16 products on the XMX engines (`joint_matrix`). The sums are in the XMX engine's own order, so the last bits differ from the layer's plain kernels. `0`: the layer's kernels |
+| `DS4_XMX_TILES` | on | a prompt chunk's routed experts of 17 to 63 rows: sub-groups of 16 lanes, the weights decoded into registers; the same sums in the same order. `0`: `set_kernel`, as before |
+| `DS4_XMX_LIGHT` | on | a prompt chunk's light experts (16 rows or fewer): their int8 dots on the hardware's dp4a instruction, not the layer's `__dp4a` written out. `0`: as before |
+| `DS4_XE_DP4A` | on | the decode kernels' int8 dots (`sub_dot`) on the hardware's dp4a. `0`: as before |
+| `DS4_XE_IQ` | on | a plain decode step's IQ1_S gate/up and down on their own lean kernels (`xe_gu1_kernel`, `xe_dn1_kernel`). `0`: `gate_up_kernel` / `down_kernel` |
+| `DS4_XE_WIN_IQ` | `1` | a verify window's IQ1_S gate/up and down (1 to 6 entries a group) on `xe_guw_kernel` / `xe_dnw_kernel`, without the entry lists in local memory and their barriers. `2`: also the gate/up's grid read from global memory. `0`: `gate_up_kernel` / `down_kernel` |
+| `DS4_XE_MV` | on | a plain step's one-column Q6_K products on `xe_mv1_kernel`. `0`: `mv_kernel` / `mv_rows_kernel`, as before |
+| `DS4_XE_REPACK` | on | each dense Q6_K matrix re-packed on the host at load so that a sub-group's 32 lanes read 512 contiguous bytes. `0`: ggml's blocks, as stored |
+| `DS4_XE_MV_ROWS` | unset | a window of two or more columns takes `mv_kernel` (one row a sub-group): with CUDA's choice, `mv_rows_kernel`, a verify window of 4 rows took 245.8 ms against 69.5 on a B70. `1`: CUDA's choice at every column count. `MAYA_IQ_MV_ROWS` is read first, as on every GPU |
+| `DS4_XE_DRAFT_HEAD` | on | the lazy drafter's head computed once a step for all its rows, where its stages each made a pass over the head. `0`: by stage, as before |
+| `DS4_XE_GRF` | off | `1`: the driver's compiler picks the large register file (256) kernel by kernel. Measured slower on a plain token (4.84 -> 5.29 ms), so off |
+| `DS4_XE_MVJOB` | off | `1`: `q8_mv_kernel` takes its jobs in a smaller struct. No gain measured |
+| `DS4_XE_IQ_TRACE`, `DS4_XE_IQ_WINLOG`, `DS4_XE_MV_TRACE` | unset | developer's tools: every expert-kernel or GEMV launch counted by its shape, a line each on stderr at exit (`DS4_XE_IQ_TRACE=2` with `DS4_XE_IQ_WINLOG=<file>`: each window's groups) |
+| `DS4_VERIFY_PROF` | unset | a developer's tool, any GPU: a verify window's cost by its rows, printed at exit. `1`: wall time; `2`: also by card and stage (on Intel each mark is a stream sync, so the window is slower for it) |
+| `DS4_DUMP_PARTS`, `DS4_DUMP_PARTS_L`, `DS4_DUMP_PARTS_ALL` | unset | a developer's tool, any GPU: layer `DS4_DUMP_PARTS_L`'s tensors of the prompt's first window (`_ALL=1`: every window) written part by part as raw F32 files `<DS4_DUMP_PARTS><name>.f32`, to compare two builds or two backends |
+
+`MAYA_DS4_GRAPHS` does nothing on Intel (a SYCL kernel is named at its launch; there is no launch through a kernel's
+address to record). `DS4_AR_P2P` works: a card reaches its peer's memory on Linux.
+
 ## DeepSeek: Engram prompt read-ahead
 
 On one GPU with a nonzero `DS4_ENGRAM_CACHE_MB`, `DS4_ENGRAM_PREFETCH=1` reads a prompt's Engram rows into the ordinary
@@ -3119,7 +3173,7 @@ A request's `spec` (0 / 1) turns the drafts off or on for it.
 | `MAYA_GLM_REPLY_REUSE` | off | `1`: for GLM-5.3 the server keeps the ids the engine actually wrote for the last four replies and puts them back into the next prompt when a client re-renders the same text with different tokens or whitespace; the engine then starts from the answer's end instead of re-reading it. Set it in the **server** process environment (the run config's `env` goes to the engine); off by default |
 | `MAYA_IK2_REPLY_REUSE` | off | `1`: for Inkling-2 the server keeps the ids the engine actually wrote for the last four replies and puts them back into the next prompt when a client re-renders the same typed segments with different tokens or whitespace; the engine then starts from the answer's end instead of re-reading it. Set it in the **server** process environment (the run config's `env` goes to the engine); off by default |
 | `MAYA_LING_REPLY_REUSE` | off | `1`: for Ling-3.2-air the server keeps the ids the engine actually wrote for the last four replies and puts them back into the next prompt when a client re-renders the same reasoning or tool call with different whitespace or tokens; the engine then starts from the answer's end instead of re-reading it. Set it in the **server** process environment (the run config's `env` goes to the engine); off by default |
-| `MAYA_DS4_REPLY_REUSE` | off | `1`: for DeepSeek-V4.1 the server keeps the ids the engine actually wrote for the last four replies and puts them back into the next prompt when a client returns a trimmed reasoning or re-serializes a tool argument with different spaces; the engine then starts from the answer's end instead of re-reading it. Verbatim reasoning already renders byte for byte. Set it in the **server** process environment (the run config's `env` goes to the engine); off by default |
+| `MAYA_DS4_REPLY_REUSE` | off | `1`: for DeepSeek-V4.1 the server keeps the ids the engine actually wrote for the last four replies and puts them back into the next prompt when a client returns a trimmed reasoning or re-serializes a tool argument with different spaces; the engine then starts from the answer's end instead of re-reading it. Verbatim reasoning already renders byte for byte. Set it in the **server** process environment or in the run config's `env` (the server takes it from there, as it does `MAYA_REPLY_REUSE_DEBUG`); off by default |
 | `MAYA_MM3_REPLY_REUSE` | off | `1`: for MiniMax-M3.1 the server keeps the ids the engine actually wrote for the last four replies and puts them back into the next prompt when a client trims the reasoning's trailing newline or otherwise re-renders it with different tokens; the engine then starts from the answer's end instead of re-reading it. Verbatim reasoning already renders byte for byte. Set it in the **server** process environment (the run config's `env` goes to the engine); off by default |
 | `MAYA_REPLY_REUSE_DEBUG` | off | `1`: the server prints why a remembered reply was not spliced - the first differing ids and the prompt text around them for a re-tokenized older answer in the head, and the first differing character when the current answer's text does not match; the normal `N answer ids kept as written` marker is always printed. Set it in the **server** process environment (the run config's `env` goes to the engine); off by default |
 | `MAYA_IQ_MV_RW` | on with AMD gfx1100, off with other GPUs | the attention heads' short Q8_0 / Q6_K rows (16 sub-blocks or fewer, as Hy4-Flash's `k_b` and `v_b`) packed 2 or 4 to a warp instead of one, so a warp's lanes all work (the same sums); `0`: one row a warp, as before; `1`: on with any GPU |

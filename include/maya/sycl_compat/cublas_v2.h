@@ -3,6 +3,7 @@
 // FP32 inputs and an FP32 result, their strided batches, SGEMV), as kernels on the handle's stream.  An element of
 // the result is its terms summed in FP32 in the order of the inner index, whichever kernel computes it.
 #include <cuda_runtime.h>
+#include <array>
 
 #include <string>
 #include <type_traits>
@@ -277,7 +278,10 @@ struct GemmScratch {
     size_t bytes = 0;
 };
 inline void* gemm_scratch(sycl::queue& q, size_t bytes) {
-    static GemmScratch tab[4];   // (a scratch a queue; a fifth queue takes the first one's place)
+    // (a scratch a queue, four a device; a device's fifth queue takes its first one's place - the cards do not evict
+    //  each other)
+    static std::vector<std::array<GemmScratch, 4>> tabs(device_count());
+    std::array<GemmScratch, 4>& tab = tabs[(size_t) std::max(0, device_of(q))];
     GemmScratch* S = &tab[0];
     for (GemmScratch& t : tab)
         if (t.q == &q || !t.q) {

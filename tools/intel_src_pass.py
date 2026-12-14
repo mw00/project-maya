@@ -53,14 +53,18 @@ def code_mask(t: str) -> bytearray:
 
 
 def split_top(s: str) -> list:
-    """s cut at its top-level commas."""
-    out, depth, cur = [], 0, []
-    for ch in s:
+    """s cut at its top-level commas (a template's argument list - `<` right after a name - is not top level)."""
+    out, depth, angle, cur = [], 0, 0, []
+    for i, ch in enumerate(s):
         if ch in "([{":
             depth += 1
         elif ch in ")]}":
             depth -= 1
-        if ch == "," and depth == 0:
+        elif ch == "<" and i > 0 and (s[i - 1].isalnum() or s[i - 1] == "_") and s[i + 1:i + 2] not in ("<", "="):
+            angle += 1
+        elif ch == ">" and angle > 0 and s[i + 1:i + 2] != "=":
+            angle -= 1
+        if ch == "," and depth == 0 and angle == 0:
             out.append("".join(cur))
             cur = []
         else:
@@ -119,7 +123,9 @@ def launches(t: str, name: str) -> str:
         kern = flat(t[k0:a])
         if not kern or kern[0] == ")":
             raise ValueError(f"{name}: a launch whose kernel is not a name near offset {a}")
+        # (an argument with a comma of its own - a template's arguments - goes into the macro in parentheses)
         args = [flat(x) for x in split_top(t[a + 3:b])]
+        args = [f"({x})" if len(split_top(x.replace("<", " < "))) > 1 else x for x in args]
         if len(args) == 2:
             new = f"MAYA_LAUNCH0({args[0]}, {args[1]}, {kern})"
         elif len(args) == 3:
@@ -137,7 +143,7 @@ def launches(t: str, name: str) -> str:
     return "".join(out)
 
 
-PDL = re.compile(r"\bpdl_launch\s*\(")
+PDL = re.compile(r"\b(?:pdl|raw)_launch\s*\(")   # (raw_launch: MAYA_DS4_GRAPHS' plain launch sites, the same arguments)
 
 
 def pdl_calls(t: str, name: str) -> str:
@@ -316,9 +322,50 @@ LINE_PATCH = {
          "::maya::sycl_compat::hy4::route_clear(r.n_ent, (double) r.c_lane, r.mb_str[gi], (double) r.c_str[gi], "
          "be[gi], r.prev_be[gi]));"),
     ),
-    "src/ds4/ds4_iq.cu": (   # (the gate / up's PAIR form for IQ3_XXS's token form alone: on Intel not RW 1's bits -
-                             #  hy4_experts_test's token vs window form - so the token form takes the window's RW 1)
-        (2121, "(T == kIQ2_XXS || (T == kIQ3_XXS && NE == 1))", "(T == kIQ2_XXS)"),
+    "src/ds4/ds4_model.cu": (   # (DS4_AR_P2P: peer access asked of the driver, src/ds4/ds4_peer_cuda_compat.cuh -
+                                #  the compat layer answers no for every pair)
+        (2884, "cudaDeviceCanAccessPeer(&can", "ds4_can_access_peer(&can"),
+        (2891, "cudaDeviceCanAccessPeer(&can", "ds4_can_access_peer(&can"),
+        (2968, "cudaDeviceEnablePeerAccess(b.home, 0)", "ds4_enable_peer_access(b.home, 0)"),
+    ),
+    "src/ds4/ds4_kernels.cu": (
+        # (MAYA_DS4_GRAPHS' launch hook for glm_fast.cu's moe_win_group launches a kernel by its address,
+        #  cudaLaunchKernel: not on Intel - the hook is not installed, glm_fast.cu takes its plain launch)
+        (108, "Glmf_Hook_Install() { glmf_install_launch_hook(&glmf_hook); }", "Glmf_Hook_Install() {}"),
+        # (DS4_PROMPT_F16's count of values that are not finite: a counter in device memory, no Intel form yet - the
+        #  count reads 0)
+        (4809, "if (count_bad && c < n && !isfinite(v)) atomicAdd(&g_widen_bad, 1ull);", "(void) count_bad;"),
+        (4821, "hipMemcpyFromSymbol(&bad, HIP_SYMBOL(g_widen_bad), sizeof bad) != hipSuccess", "true"),
+        (4822, "(void) hipMemcpyToSymbol(HIP_SYMBOL(g_widen_bad), &zero, sizeof zero);", "(void) zero;"),
+        # (the prompt attention's WMMA kernels, a kernel through a pointer: never on Intel - attn_wmma_now is AMD's,
+        #  KEEP_AMD - so the call is not made)
+        (5547, "pdl_launch(kern, dim3(heads / (16 * g), T), kThreads * g, 0, s, q, win, (const uint8_t*) ckv, sel, sel_stride, a,",
+         "                (void) kern, (void) g;", True),
+        (5548, "sink, heads, scale, out);", "", True),
+    ),
+    "src/ds4/ds4_iq.cu": (   # (the gate / up's PAIR form: on Intel not RW 1's bits - IQ3_XXS's token form against its
+                             #  window form, hy4_experts_test; IQ2_XXS's h against DS4_LANE_PARITY's CPU rows,
+                             #  ds4_gguf_test --parity, 17779 of 23040 at D 5120, 0 with MAYA_IQ_GU_PAIR=0 - so every
+                             #  gate / up takes RW 1)
+        (2121, "(T == kIQ2_XXS || (T == kIQ3_XXS && NE == 1))", "(false)"),
+        # (lanes_sum: IGC's SubGroupReductionPattern makes a chain of xor shuffles and adds a sub-group reduction of
+        #  its own order - for 16-lane rows (RW 2, 4) xor 1, 2, 4, 8, not the 8, 4, 2, 1 written: every down row's
+        #  parts matched that order and not CUDA's in ds4_gguf_test --parity on 0000:43:00.0; the bits shuffled as an
+        #  integer, the chain keeps its order - maya_ds4_sycl.h ds4_lane_xor_bits)
+        (868, "v += maya_lane_xor<16>(v);", "v += ds4_lane_xor_bits<16>(v);"),
+        (869, "v += maya_lane_xor<8>(v);", "v += ds4_lane_xor_bits<8>(v);"),
+        (870, "v += maya_lane_xor<4>(v);", "v += ds4_lane_xor_bits<4>(v);"),
+        (871, "v += maya_lane_xor<2>(v);", "v += ds4_lane_xor_bits<2>(v);"),
+        (872, "v += maya_lane_xor<1>(v);", "v += ds4_lane_xor_bits<1>(v);"),
+        # (the prompt sets' light kernels: their int8 dots on the hardware's dp4a, the same integers; DS4_XMX_LIGHT=0
+        #  the compat layer's __dp4a as before - include/maya/sycl_compat/ds4/ds4_xmx_light.h)
+        (539, "return __dp4a(a, b, c);", "return ::maya::sycl_compat::ds4::light_dp4a<HW>(a, b, c);"),
+        (2300, "constexpr bool kLightHw = false; bool light_hw() { return kLightHw; }",
+         "constexpr bool kLightHw = true; bool light_hw() { return ::maya::sycl_compat::ds4::xmx_light_on(); }"),
+        # (the prompt sets of 17-63 rows, IQ1_S: ds4_xmx_tiles.h's sub-groups, the same bits; DS4_XMX_TILES=0 set_kernel)
+        (25, "// rocWMMA (the prompt sets on RDNA 3 / 4's matrix cores)", "#include \"maya/sycl_compat/ds4/ds4_xmx_tiles.h\"",
+         True),
+        (2260, "if (a.max_rows <= 16) {   // (a block of 64 rows", "if (DS4_XMX_TILES_TRY()) return; if (a.max_rows <= 16) {   // (a block of 64 rows"),
     ),
     "src/program/generate.cpp": (   # (the start's plain line: how the model is held)
         (1150, "const auto st = model.fast_stats();",
@@ -420,7 +467,22 @@ KEEP_AMD.update({"src/hy4/hy4_kernels.cu": (1292, 2544, 3558, 4152, 4728),
                  "src/hy4/hy4_kernels.cuh": (363,),
                  "src/hy4/hy4_model.cu": (639, 2054, 3589, 3706, 8287),
                  "src/hy4/hy4_vision.cu": (410, 439, 731, 760, 774),
-                 "src/ds4/ds4_iq.cu": (3, 516, 534, 2203, 2232, 2238, 2556)})
+                 "src/ds4/ds4_iq.cu": (3, 12, 516, 534, 2203, 2232, 2238, 2556, 2744, 3052, 3162, 3219)})
+# maya-ds4's: the indexer's sdot4 kernel and its dispatch (gfx906), the prompt attention's WMMA choice (gfx11 / gfx12);
+# the HIP names the peer all-reduce uses, as on CUDA (cuda names the compat layer answers)
+KEEP_AMD.update({"src/ds4/ds4_kernels.cu": (1673, 5030, 5451, 5475), "src/ds4/ds4_peer_cuda_compat.cuh": (3,),
+                 # (the AMD prompt sets - MMQ, RDNA 4's fused int8 experts - and their scopes: ds4_iq.cu 12, 2744, 3052,
+                 #  3162, 3219 above, ds4_iq.cuh 112, ds4_model.cu 7418)
+                 "src/ds4/ds4_iq.cuh": (112,),
+                 # (maya-ds4's host defaults tuned for AMD - the router gate's BF16 3354, DS4_AR2 off 19631, fat_ready 6264,
+                 #  kHcStream 1838, skip_unpicked 6731, #809's reach 2875, the APU check 9345, the gfx103 / gfx11 and
+                 #  DS4_PROMPT_F16 family 3946 5881 6190 5770 6228 23318; vision's cuBLAS at load 422): CUDA's on Intel
+                 "src/ds4/ds4_model.cu": (3354, 19631, 6264, 1838, 6731, 7418, 2875, 9345, 3946, 5881, 6190, 5770, 6228,
+                                          23318),
+                 "src/ds4/ds4_vision.cu": (422,),
+                 # (DS4_LANE_PARITY's switch: CUDA's - read from the environment, off by default; its exp and sums are
+                 #  plain IEEE operations, ds4_par_exp.h, which Intel's device compiles as the host does)
+                 "src/ds4/ds4_gguf.cu": (525,)})
 
 
 def patch_sites(lines: list, name: str) -> dict:
@@ -487,7 +549,7 @@ def convert(t: str, name: str, kernel_dir: bool = False) -> str:
         t = line_patch(t, name)
     if "MAYA_USE_HIP" in t or "__HIPCC__" in t:
         t = guards(t, kernel_dir, name)                        # (within a line: the line count cannot change)
-    if "pdl_launch" in t:
+    if "pdl_launch" in t or "raw_launch" in t:
         t = pdl_calls(t, name)
     if "__device__" in t:
         t = DEVICE_TABLE.sub(lambda m: (f"alignas({m.group(1)}) " if m.group(1) else "") + "static const ", t)

@@ -1029,6 +1029,22 @@ def call_name(body: str) -> str:
     return body.split("<", 1)[0].strip()
 
 
+def _json_call(body: str) -> ToolCall | None:
+    """A call body that is one JSON object {"name": N, "arguments": {...}} and nothing else - the Hermes form, which
+    DeepSeek-V4.1 wrote once inside a literal <tool_call> in place of its DSML (1 of 78 recorded calls at temperature 1.0, read as
+    a tool named by the whole JSON) - as that call.  None for any other body."""
+    if not body.startswith("{"):
+        return None
+    try:
+        obj = json.loads(body)
+    except ValueError:
+        return None
+    if isinstance(obj, dict) and set(obj) == {"name", "arguments"} and isinstance(obj["name"], str) and obj["name"] \
+            and isinstance(obj["arguments"], dict):
+        return ToolCall(name=obj["name"], arguments=obj["arguments"])
+    return None
+
+
 class MalformedToolCall(ValueError):
     """A call body that does not parse.  The message (what the client sees) keeps its first 80 characters; `body` is the
     whole of it, for the server's log: a thinking budget that cuts a call off mid-way is read from the end (#613)."""
@@ -1045,6 +1061,9 @@ def parse_tool_call(body: str, schema: dict | None = None, unions: bool = False)
     JSON objects/arrays/numbers/booleans)."""
     body = body.strip()
     props = ((schema or {}).get("parameters") or {}).get("properties") or {}
+    call = _json_call(body)
+    if call is not None:
+        return call
     if not body.startswith(FUNC_START):
         name = call_name(body)
         rest = body[len(body.split("<", 1)[0]):]
@@ -1912,6 +1931,8 @@ class OutputParser:
                     self.ss = "bad"     # (Qwen4 calls only in Qwen's form: this one is the answer's text)
                     return out
                 else:
+                    if lead.startswith("{"):
+                        return out      # (a JSON body: read whole at its </tool_call>, parse_tool_call's _json_call)
                     # GLM: the name runs to the first tag (or the line's end); until one has arrived it may go on
                     b = min((i for i in (rest.find("<"), rest.find("\n", len(rest) - len(lead))) if i >= 0),
                             default=-1)

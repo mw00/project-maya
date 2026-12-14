@@ -61,3 +61,24 @@ __device__ __forceinline__ unsigned long long wall_clock64() {
 }
 #endif
 #endif
+// Intel (DS4_AR_P2P): the compat layer answers "no peer access" for every pair (sycl_compat/cuda_runtime.h:788-792);
+// these ask the driver, one context for every card: a group's all-reduce rows in its first card's VRAM, the other
+// member's kernels storing into it and spinning on its flags (a card reaches its peer on Linux)
+#if defined(MAYA_USE_SYCL)
+static inline cudaError_t ds4_can_access_peer(int* can, int dev, int peer) {
+    namespace sc = ::maya::sycl_compat;
+    if (dev < 0 || peer < 0 || dev >= sc::device_count() || peer >= sc::device_count()) return cudaErrorInvalidDevice;
+    *can = sc::device(dev).dev.ext_oneapi_can_access_peer(sc::device(peer).dev,
+                                                          sycl::ext::oneapi::peer_access::access_supported) ? 1 : 0;
+    return cudaSuccess;
+}
+static inline cudaError_t ds4_enable_peer_access(int peer, unsigned) {   // (the current device reaches peer's memory)
+    namespace sc = ::maya::sycl_compat;
+    try {
+        sc::current().dev.ext_oneapi_enable_peer_access(sc::device(peer).dev);
+    } catch (const sycl::exception&) {
+        return cudaErrorPeerAccessAlreadyEnabled;   // (the driver's answer when it is on already; a refusal shows at the first load)
+    }
+    return cudaSuccess;
+}
+#endif
