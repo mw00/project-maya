@@ -67,6 +67,7 @@
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "ik2_decode_burst.cuh"
 #include <fcntl.h>
 
 #ifdef _WIN32
@@ -6504,7 +6505,8 @@ static struct HipLprof {
 #endif
 
 // One token's launches. The first stage takes its embedding and position from pinned host input.
-void fast_token_launches(Model& M, Work& W, OutMode out_mode, int begin = 0, int end = -1) {
+void fast_token_launches(Model& M, Work& W, OutMode out_mode, int begin = 0, int end = -1,
+                         const int* burst_input = nullptr, bool argmax_on_host = true) {
     const bool skip_fetch = g_off && g_offs.noplan && g_offs.all_resident && !g_graph && !g_lane;
 #ifdef MAYA_USE_HIP
     g_hip_lprof.setup(M.c.n_visit);
@@ -6527,8 +6529,10 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int begin = 0, int
     const int P_sl = std::min(128, std::max(1, (c.window + 63) / 64)), P_full = 128;
     if (begin == 0) {
         if (M.embd_device) {
-            CU(cudaMemcpyAsync(M.embd_token_pos, M.embd_token_pos_host, 2 * sizeof(int), cudaMemcpyHostToDevice, g_s));
-            k::embedding_q4k_rms(M.embd_device, M.embd_token_pos, M.embd_norm, C, c.eps, W.h, W.pos, g_s);
+            if (!burst_input)
+                CU(cudaMemcpyAsync(M.embd_token_pos, M.embd_token_pos_host, 2 * sizeof(int), cudaMemcpyHostToDevice, g_s));
+            k::embedding_q4k_rms(M.embd_device, burst_input ? burst_input : M.embd_token_pos, M.embd_norm, C, c.eps,
+                                 W.h, W.pos, g_s);
         } else {
             CU(cudaMemcpyAsync(W.tmp, W.emb_h, Cb, cudaMemcpyHostToDevice, g_s));
             k::rms(W.tmp, M.embd_norm, 1, C, c.eps, W.h, g_s);
@@ -7257,7 +7261,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode, int begin = 0, int
         mv1(M.out_w, W.xq, W.logits);
         if (out_mode == OutMode::kArgmax) {
             k::argmax_sum(W.logits, nullptr, nullptr, c.n_vocab, W.argmax_d, g_s);
-            CU(cudaMemcpyAsync(W.argmax_h, W.argmax_d, 4, cudaMemcpyDeviceToHost, g_s));
+            if (argmax_on_host) CU(cudaMemcpyAsync(W.argmax_h, W.argmax_d, 4, cudaMemcpyDeviceToHost, g_s));
         } else if (out_mode == OutMode::kCand) {   // (the softcap keeps the logits within +- logit_cap)
             k::softcap(W.logits, (size_t) c.n_rows, c.logit_cap, g_s);
             k::cand_topk(W.logits, c.n_vocab, -c.logit_cap, c.logit_cap, kCandK, kCandCap, W.cand_part, W.cand_d, g_s);
@@ -9851,6 +9855,68 @@ void hip_mail_end(int n_vis = 0) {
 }
 #endif
 
+#if !defined(MAYA_GPU_PORTABLE) && CUDART_VERSION >= 13000
+ik2::decode_burst::Burst g_decode_burst;
+
+bool greedy_burst(Model& M, int tok, int pos, int remaining, const std::vector<int>& stops,
+                  const ik2::decode_burst::Result*& result) {
+    namespace burst = ik2::decode_burst;
+    static const int steps = [] {
+        const char* setting = std::getenv("IK2_DECODE_BURST");
+        return setting ? std::clamp(std::atoi(setting), 0, burst::kMaxSteps) : 0;
+    }();
+    if (steps < 2 || remaining < 2 || g_decode_burst.unavailable || !g_layer_local || !g_fast || !g_graph || !M.embd_device ||
+        g_graph_full || g_kv_streaming || g_kv_swing >= 0 || g_lend.on || g_wl.on || g_lane ||
+        g_prof || g_rec || g_trace || !g_pop.empty() || g_taps || abl::loaded || stops.size() > burst::kMaxStops)
+        return false;
+
+    if (!g_decode_burst.exec) {
+        try {
+            g_decode_burst.allocate();
+            use_dev(0);
+            Work& first = dev_work(0);
+            Work& last = dev_work(1);
+            constexpr int banks = ik2::layer_handoff::kBanks;
+            const size_t bytes = (size_t) M.c.C * sizeof(float);
+            std::array<burst::Transfer, banks + 2> spans{};
+            spans[0] = {first.h, last.h, bytes};
+            for (int i = 0; i < banks; ++i)
+                spans[i + 1] = {first.blocks + i * first.blk_ld * M.c.C, last.blocks + i * last.blk_ld * M.c.C, bytes};
+            spans.back() = {first.pos, last.pos, sizeof(int)};
+            auto run_first = [&] {
+                use_dev(0);
+                fast_token_launches(M, first, OutMode::kNone, 0, kLayerBoundary, g_decode_burst.step->token_pos);
+            };
+            auto run_last = [&] {
+                use_dev(1);
+                fast_token_launches(M, last, OutMode::kArgmax, kLayerBoundary, M.c.n_visit, nullptr, false);
+            };
+            g_decode_burst.build(steps, g_dev[0].s, g_dev[1].s, run_first, run_last, g_layer_state_host, spans,
+                                 last.argmax_d, last.pos);
+            use_dev(0);
+            std::fprintf(stderr, "decode: GPU-driven greedy bursts of up to %d steps\n", steps);
+        } catch (cudaError_t error) {
+            use_dev(0);
+            (void) cudaGetLastError();
+            g_decode_burst.unavailable = true;
+            std::fprintf(stderr, "decode: cannot build the greedy burst graph (%s)\n", cudaGetErrorString(error));
+            return false;
+        }
+    }
+
+    burst::Input& input = *g_decode_burst.host_input;
+    input.first = {{tok, pos}, 1};
+    input.limit = std::min(steps, remaining);
+    input.stop_count = (int) stops.size();
+    std::copy(stops.begin(), stops.end(), input.stops);
+    use_dev(0);
+    CU(cudaGraphLaunch(g_decode_burst.exec, g_s));
+    CU(cudaStreamSynchronize(g_s));
+    result = g_decode_burst.host_result;
+    return true;
+}
+#endif
+
 // one token through the resident path: its logits appended to logits_out (kLogits) or its argmax (kArgmax)
 void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>& logits_out,
                 std::vector<int>* argmax_out) {
@@ -11059,6 +11125,9 @@ void refresh_cuda_backend() {
                 for (auto& graph : g_layer_graph[d]) clear(graph);
             }
             CU(cudaSetDevice(0));
+#if !defined(MAYA_GPU_PORTABLE) && CUDART_VERSION >= 13000
+            g_decode_burst.clear();
+#endif
         }
         for (auto& row : g_bgraph)
             for (auto& graph : row) clear(graph);
@@ -19834,6 +19903,9 @@ int main(int argc, char** argv) {
                                 : cand                ? pick_cand()
                                                       : pick(last.data());
                 pending_sample = -1;
+#if !defined(MAYA_GPU_PORTABLE) && CUDART_VERSION >= 13000
+                const bool was_opening = starts.on();
+#endif
                 starts.took(tok);
                 if (tc.saw(tok)) tc.close(starts);   // (the thinking budget: the segment ends here, forced on)
                 // the next token is a choice among the opening's: this step gives the whole logits
@@ -19846,6 +19918,26 @@ int main(int argc, char** argv) {
                     break;
                 }
                 if (i + 1 == max_new) break;
+#if !defined(MAYA_GPU_PORTABLE) && CUDART_VERSION >= 13000
+                const ik2::decode_burst::Result* burst = nullptr;
+                if (temp <= 0 && !req_spec && !was_opening && !tc.on() && !spec_on &&
+                    greedy_burst(M, tok, (int) hist.size(), max_new - i - 1, stops, burst)) {
+                    hist.push_back(tok);
+                    // The last choice is pending, as with one-token decode. A stop has no KV row of its own.
+                    for (int j = 0; j + 1 < burst->count; ++j) {
+                        const int next = burst->tokens[j];
+                        std::printf(serve_maya ? "T %d\n" : "@TOK %d\n", next);
+                        hist.push_back(next);
+                    }
+                    i += burst->count - 1;
+                    n_out += burst->count - 1;
+                    greedy_tok = burst->tokens[burst->count - 1];
+                    last.clear();
+                    cand = false;
+                    std::fflush(stdout);
+                    continue;
+                }
+#endif
                 if (req_spec) lk.append(tok);
                 // (the step: a plain token, or a window of the drafter's or the prompt lookup's drafts)
                 int B = 1, src = 0;
