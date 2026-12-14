@@ -175,7 +175,13 @@ class ChatTemplate:
                     last.get("role") == "system" and len(history) > 1)
                 header = "<｜Assistant｜>" + ("<think>" if thinking else "</think>")
                 if opens_turn and last.get("task") is None and prompt.endswith(header):
-                    prompt = prompt[:-len(header)]
+                    cut = len(prompt) - len(header)
+                    spans = getattr(prompt, "special_spans", None)
+                    if spans is not None:
+                        from serve.ds41_encoding import _Prompt
+                        prompt = _Prompt(prompt[:cut], tuple((a, b) for a, b in spans if b <= cut))
+                    else:
+                        prompt = prompt[:cut]
             return prompt
         if self.minimax:
             # MiniMax's card: "set reasoning_effort in the chat template: low, medium, high, xhigh or max" - its
@@ -670,6 +676,24 @@ def unmark_literals(prompt: str, tags: dict[str, str]) -> tuple[str, list[tuple[
         return prompt, []
     out.append(prompt[pos:])
     return "".join(out), spans
+
+
+def plain_spans_for_prompt(prompt: str) -> list[tuple[int, int]]:
+    """Complement of DeepSeek-V4.1-1214 `_Prompt.special_spans` in `[0, len(prompt))`:
+    every span outside a template control token (or assistant grounding marker) stays ordinary text."""
+    spans = getattr(prompt, "special_spans", None)
+    if spans is None:
+        return []
+    plain: list[tuple[int, int]] = []
+    cursor = 0
+    for start, end in spans:
+        if start > cursor:
+            plain.append((cursor, start))
+        if end > cursor:
+            cursor = end
+    if cursor < len(prompt):
+        plain.append((cursor, len(prompt)))
+    return plain
 
 
 def _late_system_to_user(messages: list[dict]) -> list[dict]:

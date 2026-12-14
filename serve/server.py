@@ -164,7 +164,7 @@ from serve.frontend import (CALL_END, CALL_START, MINIMAX_NS, ChatTemplate, Even
                             deepseek_images,
                             effort_kwargs,
                             effort_level, effort_name, literal_tags, mark_literals, media_of, openai_to_messages,
-                            unmark_literals, LiteralMemo, TemplateError)
+                            plain_spans_for_prompt, unmark_literals, LiteralMemo, TemplateError)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve.responses import (ResponseStore, input_items, input_page, normalize_request,  # noqa: E402
                              new_response, response_collect, response_events)
@@ -3602,12 +3602,28 @@ class Service:
             raise ValueError("logprobs: this model's engine does not report token log-probabilities (the DeepSeek "
                              "engine does - update Maya (./maya.sh --setup) if it is that one)")
 
+    def _is_deepseek_1214(self) -> bool:
+        """Select DeepSeek-V4.1-Flash-1214's span-based tokenization (keeps 1017 models unchanged)."""
+        if not getattr(self.template, "deepseek", False):
+            return False
+        if getattr(self.template, "deepseek_1214", False):
+            return True
+        return any("1214" in str(v or "") for v in (self.model, self.model_label, self.model_dir))
+
     def render_ids(self, messages, tools, kwargs, suffix="") -> list[int]:
         """The template rendered for `messages` and `tools` (+ `suffix`, text the server appends to the prompt) and
         tokenized.  A special token's text inside a message or a tool is encoded as that text; only the literals the
         template (or the suffix) writes are special tokens."""
-        memo = prompt_memo_on()
         turn_mark("render_start")
+        if self._is_deepseek_1214():
+            # DeepSeek-V4.1-Flash-1214: encoding.py returns a _Prompt whose special_spans mark every template control
+            # token, genuine image placeholder, and assistant-only grounding marker (<｜ref｜>, <｜box｜>, <｜point｜>,
+            # <｜polygon｜>).  Everything outside those spans is tokenized as ordinary literal text.
+            prompt = self.template.render(messages, tools=tools, **kwargs)
+            turn_mark("rendered")
+            plain = plain_spans_for_prompt(prompt)
+            return self.tok.encode(str(prompt) + suffix, parse_special=True, plain=plain)
+        memo = prompt_memo_on()
         if memo:
             if getattr(self, "_lit_memo", None) is None:   # (_prompt_memo first: another request's thread reads it once _lit_memo is set)
                 self._prompt_memo = PromptMemo(self.tok, self.literals)

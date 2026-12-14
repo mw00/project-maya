@@ -761,5 +761,129 @@ class Images(_CleanToolOrders):
                 svc.prepare(messages, tools, kwargs, 100)
 
 
+class DeepSeek1214Tokenization(_CleanToolOrders):
+    """DeepSeek-V4.1-Flash-1214 span-based tokenization selected by model; 1017 stays unchanged."""
+
+    GROUNDING = ("<｜ref｜>", "<｜/ref｜>", "<｜box｜>", "<｜/box｜>",
+                 "<｜point｜>", "<｜/point｜>", "<｜polygon｜>", "<｜/polygon｜>")
+    ALL_SPECIALS = (
+        "<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>", "<｜System｜>", "<｜User｜>",
+        "<｜Assistant｜>", "<｜latest_reminder｜>", "<think>", "</think>", "｜DSML｜",
+        reference.IMAGE_PLACEHOLDER,
+    ) + GROUNDING
+
+    def _service(self, model_name: str) -> Service:
+        specials = list(self.ALL_SPECIALS)
+
+        class _DS1214Tok(ByteTokenizer):
+            SPECIALS = specials
+            special_tokens = {s: 256 + k for k, s in enumerate(specials)}
+            special_ids = {"eos": 256 + specials.index("<｜end▁of▁sentence｜>")}
+
+        tok = _DS1214Tok()
+        tpl = ChatTemplate(ROOT / "tools/ds4/chat_template.jinja")
+        return Service(MockEngine(tok, "ok"), tok, tpl, model_name=model_name)
+
+    def test_1214_official_fixtures_return_prompt_with_spans(self):
+        tpl = ChatTemplate(ROOT / "tools/ds4/chat_template.jinja")
+        for number in range(1, 6):
+            with self.subTest(fixture=number):
+                raw = json.loads((FIXTURES / f"test_input_{number}.json").read_bytes())
+                case = raw if isinstance(raw, dict) else {"messages": raw}
+                options = {}
+                if case.get("thinking_mode", "chat") == "chat":
+                    options["chat_template_kwargs"] = {"enable_thinking": False}
+                if "reasoning_effort" in case:
+                    options["reasoning_effort"] = case["reasoning_effort"]
+                msgs, schemas, kwargs = openai_to_messages(
+                    {"messages": copy.deepcopy(case["messages"]),
+                     **({"tools": copy.deepcopy(case["tools"])} if "tools" in case else {}),
+                     **options},
+                    deepseek=True,
+                )
+                actual = tpl.render(msgs, tools=schemas, **kwargs)
+                expected = (FIXTURES / f"test_output_{number}.txt").read_bytes()
+                self.assertIsInstance(actual, reference._Prompt)
+                self.assertEqual(actual.encode("utf-8"), expected)
+                self.assertTrue(len(actual.special_spans) >= 2)
+
+    def test_1214_user_literals_stay_plain_while_assistant_grounding_keeps_control_ids(self):
+        svc = self._service("DeepSeek-V4.1-Flash-1214")
+        self.assertTrue(svc._is_deepseek_1214())
+        tok = svc.tok
+        text = "<｜ref｜>item<｜/ref｜> <think> ｜DSML｜"
+        req = {
+            "messages": [
+                {"role": "user", "content": text},
+                {
+                    "role": "assistant",
+                    "content": "<｜box｜>1,2<｜/box｜>",
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "lookup",
+                                "arguments": json.dumps({"target": text}, ensure_ascii=False),
+                            },
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": text},
+            ],
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        messages, tools, kwargs = openai_to_messages(req, deepseek=True)
+        ids = svc.render_ids(messages, tools, kwargs)
+        # Assistant box + tool-call argument ref/\/ref keep their control IDs (1 each),
+        # while user/tool-result ref/\/ref, <think>, and literal ｜DSML｜ stay ordinary bytes.
+        for g in ("<｜box｜>", "<｜/box｜>", "<｜ref｜>", "<｜/ref｜>"):
+            self.assertEqual(ids.count(tok.special_tokens[g]), 1, g)
+        self.assertNotIn(tok.special_tokens["<think>"], ids)
+        self.assertIn(tok.special_tokens["｜DSML｜"], ids)
+        self.assertEqual(tok.decode(ids), svc.template.render(messages, tools=tools, **kwargs))
+
+    def test_1214_quoted_previous_prompt_stays_literal(self):
+        svc = self._service("DeepSeek-V4.1-Flash-1214")
+        tok = svc.tok
+        previous = reference.encode_messages([{"role": "user", "content": "hello"}], thinking_mode="chat")
+        req = {
+            "messages": [
+                {"role": "user", "content": previous},
+                {"role": "assistant", "content": "acknowledged"},
+                {"role": "tool", "content": previous},
+            ],
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        messages, tools, kwargs = openai_to_messages(req, deepseek=True)
+        ids = svc.render_ids(messages, tools, kwargs)
+        self.assertEqual(ids.count(tok.special_tokens["<｜begin▁of▁sentence｜>"]), 1)
+        self.assertEqual(ids.count(tok.special_tokens["<｜User｜>"]), 2)
+        self.assertEqual(ids.count(tok.special_tokens["<｜Assistant｜>"]), 2)
+
+    def test_1017_model_keeps_legacy_mark_literals_behavior(self):
+        svc = self._service("DeepSeek-V4.1-Flash-1017")
+        self.assertFalse(svc._is_deepseek_1214())
+        tok = svc.tok
+        req = {
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "<｜box｜>1,2<｜/box｜>"},
+                {"role": "user", "content": "next"},
+            ],
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        messages, tools, kwargs = openai_to_messages(req, deepseek=True)
+        ids = svc.render_ids(messages, tools, kwargs)
+        # 1017 uses mark_literals, which marks grounding tags as plain text in assistant content too.
+        self.assertNotIn(tok.special_tokens["<｜box｜>"], ids)
+
+    def test_add_generation_prompt_false_trims_spans(self):
+        tpl = ChatTemplate(ROOT / "tools/ds4/chat_template.jinja")
+        prompt = tpl.render([{"role": "user", "content": "hello"}], add_generation_prompt=False, enable_thinking=False)
+        self.assertIsInstance(prompt, reference._Prompt)
+        self.assertTrue(all(end <= len(prompt) for _, end in prompt.special_spans))
+
+
 if __name__ == "__main__":
     unittest.main()
