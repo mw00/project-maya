@@ -73,6 +73,7 @@ public:
     size_t bytes() const { return page_bytes_; }
     size_t count(size_t bytes) const { return (bytes + page_bytes_ - 1) / page_bytes_; }
     size_t available() const { return free_.size(); }
+    size_t capacity() const { return handles_.size(); }
     CUdeviceptr dma(unsigned page) const { return alias_ + page * page_bytes_; }
 
     unsigned take() {
