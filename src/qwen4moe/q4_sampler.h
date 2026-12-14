@@ -106,6 +106,12 @@ struct sampling_params {
     int32_t logprobs          = 0;      // alternatives in an LP row (0..n_vocab), when sample() is given an out
 };
 
+// One entry of a row's top list (the verify step's lists from the GPU): a logit and its id.
+struct top_logit {
+    float   v;
+    int32_t id;
+};
+
 // One LP row: the token's log-probability and the row's most likely tokens.
 struct logprob_out {
     int32_t                                id      = -1;
@@ -144,6 +150,16 @@ class sampler {
     // token is banned (-inf or NaN after the bias): the request cannot go on.
     int32_t sample(const float * logits, logprob_out * lp = nullptr);
 
+    // The length of the top list sample_top() takes in place of the whole row: top_k when a draw reads only the
+    // row's top_k best logits (sampled, no bias, no penalties, 1 <= top_k < n_vocab, top_k at most the heap's
+    // bound); 0 when it needs the row (greedy among them).
+    int32_t top_need() const;
+
+    // sample() from the row's top list: t[0 .. n) are the row's n = top_need() best logits by (logit descending, id
+    // ascending), and every logit of the row is finite. The same token and the same use of the generator as
+    // sample() on the whole row. No LP row.
+    int32_t sample_top(const top_logit * t, size_t n);
+
     // The LP row of a given token at this row, without a draw (a forced token: the end of thinking, a start).
     void logprobs(const float * logits, int32_t id, logprob_out & out);
 
@@ -180,6 +196,8 @@ class sampler {
     const float * adjusted(const float * logits);    // the row after bias and penalties (logits itself without them)
     int32_t       argmax(const float * src) const;
     size_t        filter(const float * src);         // steps 3-6: the survivors in cand_, id order; sets wsum_
+    size_t        cut(size_t n, bool sorted, bool have1, uint64_t total1, float lmax);  // filter()'s steps 4-6
+    int32_t       draw(size_t n);                    // the draw over cand_[0, n) and wsum_ (n > 0)
     size_t        nucleus(size_t n, double target);  // top_p's cut over cand_ in id order, without a sort
     size_t        keep_best(size_t n, bool sorted);
     void          fill_lp(const float * src, int32_t id, logprob_out & out);

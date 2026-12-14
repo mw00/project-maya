@@ -130,8 +130,8 @@ bool q4g_qsa_tc_supported(const q4a_qsa_sel & a, bool kernels2) {
     static q4g_cuda_cap_cache c_q8;
     static q4g_cuda_cap_cache c_f16;
     const bool                k_q8 = a.kv.kv_type == q4a_kv_q8_0;
-    const size_t              lds  = k_q8 ? q4k_qsa_score_tc_lds<true, true>() : q4k_qsa_score_tc_lds<true, false>();
-    if (k_q8 ? c_q8.query(&q4k_qsa_score_tc_entry<q4g_qsa_score_nt, true, true>, 80, lds)
+    const size_t              lds  = k_q8 ? q4k_qsa_score_tc_lds<false, true>() : q4k_qsa_score_tc_lds<true, false>();
+    if (k_q8 ? c_q8.query(&q4k_qsa_score_tc_entry<q4g_qsa_score_nt, false, true>, 80, lds)
              : c_f16.query(&q4k_qsa_score_tc_entry<q4g_qsa_score_nt, true, false>, 80, lds)) {
         return true;
     }
@@ -148,7 +148,7 @@ bool q4g_qsa_tc_supported(const q4a_qsa_sel & a, bool kernels2) {
         return false;
     }
     const q4g_device_info di = q4g_query_device(dev);
-    const void *          fn = k_q8 ? (const void *) &q4k_qsa_score_tc_entry<q4g_qsa_score_nt, true, true>
+    const void *          fn = k_q8 ? (const void *) &q4k_qsa_score_tc_entry<q4g_qsa_score_nt, false, true>
                                     : (const void *) &q4k_qsa_score_tc_entry<q4g_qsa_score_nt, true, false>;
     if (di.caps.has_hmma884) {
         std::atomic<int8_t> * const cache = k_q8 ? h884_q8 : h884_f16;
@@ -257,9 +257,9 @@ void q4g_qsa_select_pf(q4g_stream_t s, const q4a_qsa_sel & a0, int max_pools, fl
         {
             const unsigned gy   = (unsigned) ((n + Q4_QSA_TC_BM - 1) / Q4_QSA_TC_BM);
             const bool     k_q8 = a.kv.kv_type == q4a_kv_q8_0;
-            auto *         k    = k_q8 ? &q4k_qsa_score_tc_entry<q4g_qsa_score_nt, true, true>
+            auto *         k    = k_q8 ? &q4k_qsa_score_tc_entry<q4g_qsa_score_nt, false, true>
                                        : &q4k_qsa_score_tc_entry<q4g_qsa_score_nt, true, false>;
-            const size_t   lds  = k_q8 ? q4k_qsa_score_tc_lds<true, true>() : q4k_qsa_score_tc_lds<true, false>();
+            const size_t   lds  = k_q8 ? q4k_qsa_score_tc_lds<false, true>() : q4k_qsa_score_tc_lds<true, false>();
             Q4_LAUNCH(k, dim3(gx, gy, 1u), dim3((unsigned) q4g_qsa_score_nt), lds, s, a);
             Q4G_CHECK(Q4G(GetLastError)());
         }
@@ -281,8 +281,8 @@ void q4g_qsa_check() {
 #endif
     q4g_check_kernel(&q4k_qsa_topk_entry<q4g_qsa_topk_nt>, q4g_qsa_topk_nt, "q4k_qsa_topk<512>");
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-    q4g_check_kernel(&q4k_qsa_score_tc_entry<q4g_qsa_score_nt, true, true>, q4g_qsa_score_nt,
-                     "q4k_qsa_score_tc<256, true, true>");
+    q4g_check_kernel(&q4k_qsa_score_tc_entry<q4g_qsa_score_nt, false, true>, q4g_qsa_score_nt,
+                     "q4k_qsa_score_tc<256, false, true>");
     q4g_check_kernel(&q4k_qsa_score_tc_entry<q4g_qsa_score_nt, true, false>, q4g_qsa_score_nt,
                      "q4k_qsa_score_tc<256, true, false>");
     q4g_check_kernel(&q4k_qsa_topk_fast_entry<q4g_qsa_topk_fast_nt>, q4g_qsa_topk_fast_nt, "q4k_qsa_topk_fast<256>");
@@ -291,8 +291,8 @@ void q4g_qsa_check() {
     q4g_device_prop_t p{};
     if (Q4G(GetDevice)(&dev) == Q4G(Success) && Q4G(GetDeviceProperties)(&p, dev) == Q4G(Success) &&
         q4k_wmma_amd_arch(p.gcnArchName)) {
-        q4g_check_kernel(&q4k_qsa_score_tc_entry<q4g_qsa_score_nt, true, true>, q4g_qsa_score_nt,
-                         "q4k_qsa_score_tc<256, true, true>");
+        q4g_check_kernel(&q4k_qsa_score_tc_entry<q4g_qsa_score_nt, false, true>, q4g_qsa_score_nt,
+                         "q4k_qsa_score_tc<256, false, true>");
         q4g_check_kernel(&q4k_qsa_score_tc_entry<q4g_qsa_score_nt, true, false>, q4g_qsa_score_nt,
                          "q4k_qsa_score_tc<256, true, false>");
         q4g_check_kernel(&q4k_qsa_topk_fast_entry<q4g_qsa_topk_fast_nt>, q4g_qsa_topk_fast_nt,
@@ -311,8 +311,8 @@ bool q4g_qsa_tc_hmma1688_hw_ok() {
     return di.caps.has_hmma1688 &&
            q4g_cuda_kernel_capable_range_dev(dev, &q4k_qsa_score_tc_entry<q4g_qsa_score_nt, true, false>, 75, 80,
                                              q4k_qsa_score_tc_lds<true, false>()) &&
-           q4g_cuda_kernel_capable_range_dev(dev, &q4k_qsa_score_tc_entry<q4g_qsa_score_nt, true, true>, 75, 80,
-                                             q4k_qsa_score_tc_lds<true, true>());
+           q4g_cuda_kernel_capable_range_dev(dev, &q4k_qsa_score_tc_entry<q4g_qsa_score_nt, false, true>, 75, 80,
+                                             q4k_qsa_score_tc_lds<false, true>());
 #else
     return true;
 #endif
@@ -331,9 +331,9 @@ bool q4g_qsa_score_tc_selfcheck_launch(q4g_stream_t s, const q4a_qsa_sel & a, in
     const unsigned gx   = (unsigned) (q4a_kpool_pad(max_pools) / Q4_QSA_TC_BN);
     const unsigned gy   = (unsigned) ((a.seq.T_cap + Q4_QSA_TC_BM - 1) / Q4_QSA_TC_BM);
     const bool     k_q8 = a.kv.kv_type == q4a_kv_q8_0;
-    auto *         k    = k_q8 ? &q4k_qsa_score_tc_entry<q4g_qsa_score_nt, true, true>
+    auto *         k    = k_q8 ? &q4k_qsa_score_tc_entry<q4g_qsa_score_nt, false, true>
                                : &q4k_qsa_score_tc_entry<q4g_qsa_score_nt, true, false>;
-    const size_t   lds  = k_q8 ? q4k_qsa_score_tc_lds<true, true>() : q4k_qsa_score_tc_lds<true, false>();
+    const size_t   lds  = k_q8 ? q4k_qsa_score_tc_lds<false, true>() : q4k_qsa_score_tc_lds<true, false>();
     Q4_LAUNCH(k, dim3(gx, gy, 1u), dim3((unsigned) q4g_qsa_score_nt), lds, s, a);
     return Q4G(GetLastError)() == Q4G(Success);
 #else

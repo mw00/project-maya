@@ -26,6 +26,11 @@
 // lists live in registers and in group-local memory sized from this constant, so it is a compile-time bound.
 #define Q4A_DRAFT_K 10
 
+// The verify step's top-k lists (row_top): each logits row's top k (k <= Q4A_ROW_K, the sampler's top_k) comes back
+// to the host instead of the whole row. Stage 1 runs Q4A_ROW_NB work-groups per row.
+#define Q4A_ROW_K  32
+#define Q4A_ROW_NB 64
+
 // One entry of the draft pick's top-k list: the logit and its id (-1: the slot is empty). Ordered by (logit
 // descending, id ascending), with a NaN after every number; the list in group-local memory has that order.
 struct q4a_top {

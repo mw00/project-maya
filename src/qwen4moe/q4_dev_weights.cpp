@@ -8,6 +8,7 @@
 #include "q4_dev.h"
 #include "q4_fitq.h"
 #include "q4_quant.h"
+#include "q4_threads.h"
 
 #include <algorithm>
 #include <cmath>
@@ -542,11 +543,13 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
         }
     }
     if (opt.mtp_q4 && opt.mtp) {
+        const bool head_only = (opt.backend == "cuda");
         for (q4w_tensor & e : p.tensors) {
+            const bool match_mtp = head_only ? (e.t == w.mtp_output)
+                                             : (e.t == w.mtp_output || e.layer == (int) hp.n_layer);
             if (e.kind == q4w_kind::raw && !e.experts && !e.is_fitq() && e.t != nullptr && e.t->type == q4::T_Q8_0 &&
-                e.t->n_dims >= 2 && e.t->ne[0] > 0 && (e.t->ne[0] % 32) == 0 &&
-                (e.t == w.mtp_output || e.layer == (int) hp.n_layer) && e.t != w.output && e.t != w.tok_embd &&
-                e.t != w.mtp_tok_embd) {
+                e.t->n_dims >= 2 && e.t->ne[0] > 0 && (e.t->ne[0] % 32) == 0 && match_mtp &&
+                e.t != w.output && e.t != w.tok_embd && e.t != w.mtp_tok_embd) {
                 e.mtp_q4 = true;
                 e.bytes  = (uint64_t) e.t->nrows() * ((uint64_t) (e.t->ne[0] / 32) * 18ull);
             }
@@ -554,9 +557,11 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
     }
     if (opt.bp4_head && w.output != nullptr && w.output->fq != nullptr && !w.output_tied) {
         const q4::fitq_matrix_desc & md = w.output->fq->slice(0);
-        if (md.code < 0 && md.rot_out <= 1 && md.rows_map == nullptr && md.in_perm == nullptr &&
+        // CUDA reads each half-row in aligned 16-byte vectors.
+        const bool aligned = opt.backend != "cuda" || ((md.n_in & 31) == 0 && (md.off_streams & 15) == 0);
+        if (aligned && md.code < 0 && md.rot_out <= 1 && md.rows_map == nullptr && md.in_perm == nullptr &&
             md.n_in > 0 && (md.n_in & 15) == 0 && md.n_out > 0 &&
-            md.off_streams + (uint64_t) md.n_out * (uint64_t) md.n_in <= md.span_bytes) {
+            md.off_streams <= md.span_bytes && (uint64_t) md.n_out <= (md.span_bytes - md.off_streams) / md.n_in) {
             int span_uses = 0;
             for (const q4w_tensor & o : p.tensors) {
                 if (o.kind == q4w_kind::raw && !o.experts && o.is_fitq() && o.t != nullptr &&
@@ -570,6 +575,56 @@ q4w_plan q4w_make_plan(const q4::model & m, const q4w_options & opt) {
                         e.bp4_head = true;
                         break;
                     }
+                }
+            }
+        }
+    }
+    if (opt.fitq_repack) {
+        auto slice_repack_ok = [](const q4::fitq_matrix_desc & md) -> bool {
+            if (md.raw_n_out <= 0 || (md.raw_n_out & 127) != 0 || (md.n_out & 127) != 0 ||
+                md.n_in <= 0 || (md.n_in & 63) != 0) {
+                return false;
+            }
+            if ((md.off_streams & 15) != 0 || (md.row_block & 127) != 0 ||
+                md.rot_out < 1 || md.rot_out > 128 || (md.rot_out & (md.rot_out - 1)) != 0) {
+                return false;
+            }
+            if (md.code < -1 || md.code > 6 || md.span_base == nullptr) {
+                return false;
+            }
+            const uint64_t w_words = md.code < 0 ? 64 : q4::fitq_code_spec(md.code)->W;
+            const uint64_t stream_b = (uint64_t) (md.raw_n_out / 16) * (uint64_t) (md.n_in / 16) * (w_words * 4ull);
+            return md.off_streams <= md.span_bytes && stream_b <= md.span_bytes - md.off_streams;
+        };
+        for (q4w_tensor & e : p.tensors) {
+            if (e.kind != q4w_kind::raw || !e.is_fitq() || e.bp4_head || e.t == nullptr || e.t->fq == nullptr) {
+                continue;
+            }
+            if (!e.experts && (e.t == w.output || e.t == w.mtp_output)) {
+                continue;  // output head stays in file or bp4 layout
+            }
+            const int64_t ns = e.t->fq->n_slices();
+            bool          ok = ns > 0;
+            for (int64_t s = 0; s < ns && ok; ++s) {
+                if (!slice_repack_ok(e.t->fq->slice(s))) {
+                    ok = false;
+                }
+            }
+            if (ok) {
+                e.fitq_repack = true;
+            }
+        }
+        // If two 2-D tensors share one span_base, both must agree on fitq_repack (disable if any sharer cannot).
+        for (q4w_tensor & e : p.tensors) {
+            if (e.kind != q4w_kind::raw || e.experts || !e.is_fitq() || !e.fitq_repack) {
+                continue;
+            }
+            const uint8_t * sb = e.t->fq->slice(0).span_base;
+            for (const q4w_tensor & o : p.tensors) {
+                if (o.kind == q4w_kind::raw && !o.experts && o.is_fitq() &&
+                    o.t->fq->slice(0).span_base == sb && !o.fitq_repack) {
+                    e.fitq_repack = false;
+                    break;
                 }
             }
         }
@@ -1020,6 +1075,7 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
         return static_cast<uint8_t *>(ptr);
     };
     std::unordered_map<const float *, const float *> vec_dev;
+    std::unique_ptr<q4::thread_pool> repack_pool;
     for (int d = 0; d < p.n_dev; ++d) {
         stager st(ops, d, chunk_bytes);
         // the vectors: one pool per device
@@ -1042,6 +1098,28 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
                 }
             }
             st.put(base, img.data(), pool);  // put copies img into the staging chunks before it returns
+        }
+        // Disable fitq_repack on 3-D expert tensors if any expert in the plan lives outside VRAM (preserves swap / CPU lane).
+        if (d == 0) {
+            bool any_non_vram_expert = false;
+            for (const q4w_layer & L : p.host.layers) {
+                for (q4w_tier t : L.expert_tier) {
+                    if (t != q4w_tier::vram) {
+                        any_non_vram_expert = true;
+                        break;
+                    }
+                }
+                if (any_non_vram_expert) {
+                    break;
+                }
+            }
+            if (any_non_vram_expert) {
+                for (q4w_tensor & e : p.tensors) {
+                    if (e.experts && e.fitq_repack) {
+                        e.fitq_repack = false;
+                    }
+                }
+            }
         }
         // FITQ metadata pool on device d: deduplicated in_signs / rows_map / in_perm plus slice descriptor arrays
         {
@@ -1094,6 +1172,9 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
                     std::vector<q4_fitq_slice_desc> dd((size_t) ns);
                     for (int64_t s = 0; s < ns; ++s) {
                         dd[(size_t) s] = e.host_fitq[(size_t) s];
+                        if (e.fitq_repack) {
+                            dd[(size_t) s].repacked = 1u;
+                        }
                         const q4::fitq_matrix_desc & md = e.t->fq->slice(s);
                         if (md.in_signs != nullptr) {
                             dd[(size_t) s].in_signs =
@@ -1199,6 +1280,60 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
                 i = j;
             }
         }
+        auto repack_fitq_slice = [](const q4::fitq_matrix_desc & md, std::vector<uint8_t> & out) {
+            out.resize((size_t) md.span_bytes);
+            if (md.off_streams > 0) {
+                std::memcpy(out.data(), md.span_base, (size_t) md.off_streams);
+            }
+            const int32_t  n_slabs = md.raw_n_out / 128;
+            const int32_t  K       = md.n_in;
+            const int32_t  kt64    = K / 64;
+            const int32_t  kt16    = K / 16;
+            const int32_t  w_words = md.code < 0 ? 64 : q4::fitq_code_spec(md.code)->W;
+            const int32_t  wch      = w_words / 4;
+            const uint64_t stream_b = (uint64_t) n_slabs * (uint64_t) kt64 * (uint64_t) wch * 32ull * 16ull;
+            const uint64_t send     = md.off_streams + stream_b;
+            if (send < md.span_bytes) {
+                std::memcpy(out.data() + send, md.span_base + send, (size_t) (md.span_bytes - send));
+            }
+            const uint8_t * src = md.span_base + md.off_streams;
+            uint8_t *       dst = out.data() + md.off_streams;
+            if (md.code < 0) {
+                for (int32_t sb = 0; sb < n_slabs; ++sb) {
+                    for (int32_t bj = 0; bj < kt64; ++bj) {
+                        uint8_t * wtp = dst + ((uint64_t) sb * (uint64_t) kt64 + (uint64_t) bj) * 16ull * 512ull;
+                        for (int32_t c = 0; c < 16; ++c) {
+                            uint8_t * cp = wtp + (uint64_t) c * 512ull;
+                            for (int32_t lane = 0; lane < 32; ++lane) {
+                                const int32_t i = 8 * sb + (lane >> 2);
+                                const int32_t j = 4 * bj + (lane & 3);
+                                std::memcpy(cp + (uint64_t) lane * 16ull,
+                                            src + (uint64_t) (16 * i + c) * (uint64_t) K + (uint64_t) (16 * j), 16);
+                            }
+                        }
+                    }
+                }
+            } else {
+                const uint64_t tile_b = (uint64_t) w_words * 4ull;
+                for (int32_t sb = 0; sb < n_slabs; ++sb) {
+                    for (int32_t bj = 0; bj < kt64; ++bj) {
+                        uint8_t * wtp = dst + ((uint64_t) sb * (uint64_t) kt64 + (uint64_t) bj) * (uint64_t) wch * 512ull;
+                        for (int32_t c = 0; c < wch; ++c) {
+                            uint8_t * cp = wtp + (uint64_t) c * 512ull;
+                            for (int32_t lane = 0; lane < 32; ++lane) {
+                                const int32_t i = 8 * sb + (lane >> 2);
+                                const int32_t j = 4 * bj + (lane & 3);
+                                std::memcpy(cp + (uint64_t) lane * 16ull,
+                                            src + ((uint64_t) i * (uint64_t) kt16 + (uint64_t) j) * tile_b +
+                                                (uint64_t) c * 16ull,
+                                            16);
+                            }
+                        }
+                    }
+                }
+            }
+        };
+        std::vector<uint8_t> repack_tmp;
         for (q4w_tensor & e : p.tensors) {
             if (e.kind != q4w_kind::raw || e.dev != d) {
                 continue;
@@ -1209,6 +1344,10 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
                     auto                         it = fitq_span_dev.find(md.span_base);
                     if (it != fitq_span_dev.end()) {
                         e.dptr = it->second;
+                    } else if (e.fitq_repack) {
+                        repack_fitq_slice(md, repack_tmp);
+                        st.put(e.dptr, repack_tmp.data(), repack_tmp.size());
+                        fitq_span_dev.emplace(md.span_base, e.dptr);
                     } else if (e.bp4_head) {
                         const uint64_t N          = (uint64_t) md.n_out;
                         const uint64_t K          = (uint64_t) md.n_in;
@@ -1408,9 +1547,38 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
                 st.put(e.dptr, e.t->data, e.bytes);
                 continue;
             }
-            for (size_t x = 0; x < n_expert; ++x) {
-                if (L.expert_tier[x] == q4w_tier::vram) {
-                    st.put(e.expert_ptrs[x], e.expert_host_src(x), e.expert_size(x));
+            if (e.is_fitq() && e.fitq_repack) {
+                // Parallel host repack of all VRAM experts of this layer in chunks, then stream to GPU.
+                if (!repack_pool) {
+                    repack_pool = std::make_unique<q4::thread_pool>(std::min(q4::physical_core_count(), 16),
+                                                                   q4::numa::mode::off);
+                }
+                std::vector<size_t> vram_ids;
+                vram_ids.reserve(n_expert);
+                for (size_t x = 0; x < n_expert; ++x) {
+                    if (L.expert_tier[x] == q4w_tier::vram) {
+                        vram_ids.push_back(x);
+                    }
+                }
+                const size_t batch = std::min<size_t>(vram_ids.size(), 64u);
+                std::vector<std::vector<uint8_t>> rbufs(batch);
+                for (size_t i0 = 0; i0 < vram_ids.size(); i0 += batch) {
+                    const size_t bn = std::min(batch, vram_ids.size() - i0);
+                    repack_pool->parallel_for((int64_t) bn, [&](int64_t a, int64_t b) {
+                        for (size_t k = (size_t) a; k < (size_t) b; ++k) {
+                            repack_fitq_slice(e.t->fq->slice((int64_t) vram_ids[i0 + k]), rbufs[k]);
+                        }
+                    });
+                    for (size_t k = 0; k < bn; ++k) {
+                        const size_t x = vram_ids[i0 + k];
+                        st.put(e.expert_ptrs[x], rbufs[k].data(), rbufs[k].size());
+                    }
+                }
+            } else {
+                for (size_t x = 0; x < n_expert; ++x) {
+                    if (L.expert_tier[x] == q4w_tier::vram) {
+                        st.put(e.expert_ptrs[x], e.expert_host_src(x), e.expert_size(x));
+                    }
                 }
             }
             std::vector<uint64_t> table(n_expert, 0);
@@ -1493,6 +1661,9 @@ void q4w_upload(q4_dev_ops & ops, q4w_plan & p, uint64_t chunk_bytes) {
             }
         } else if (e->dtable != nullptr) {
             v.experts = static_cast<const uint8_t * const *>(e->dtable);
+        }
+        if (e->fitq_repack) {
+            v.fitq_repacked = 1u;
         }
         return v;
     };

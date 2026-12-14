@@ -17,8 +17,11 @@
 #include <cinttypes>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <utility>
 
@@ -365,23 +368,123 @@ q4g_ops_base::q4g_ops_base(const std::vector<int> & devices) : p_(new impl) {
             }
         }
 #endif
-        // peer access between the devices that offer it (copies work without it, through the host)
-        for (size_t i = 0; i < ids.size(); ++i) {
-            for (size_t j = 0; j < ids.size(); ++j) {
-                if (i == j) {
-                    continue;
-                }
-                int can = 0;
-                Q4G_CTX(Q4G(DeviceCanAccessPeer)(&can, ids[i], ids[j]));
-                if (!can) {
-                    continue;
-                }
-                p_->use((int) i);
-                const q4g_error_t e = Q4G(DeviceEnablePeerAccess)(ids[j], 0);
-                if (e == Q4G(ErrorPeerAccessAlreadyEnabled)) {
+        // peer access between the devices that offer it (copies work without it, through the host).
+        // A PCIe fabric with ACS/IOMMU enabled can accept the enable and answer every peer copy
+        // with zeros (seen on a 2-socket server board: the split's residual hops then hand zeros
+        // to the next stage and every answer collapses to one token).  Probe each pair with a
+        // small round trip after the enable; when the read does not come back, take the pair's
+        // copies off peer access - copy_peer stages them through the host without it.
+        if (ids.size() > 1) {
+            const char * peer_env = std::getenv("MAYA_Q4_GPU_PEER");
+            const bool   force_fail =
+                peer_env != nullptr && (std::strcmp(peer_env, "0") == 0 || std::strcmp(peer_env, "off") == 0);
+            constexpr size_t k_probe_bytes = (size_t) 1u << 20;
+            constexpr size_t k_probe_n     = k_probe_bytes / sizeof(float);
+            std::vector<float> h(k_probe_n);
+            for (size_t t = 0; t < k_probe_n; ++t) {
+                h[t] = (float) (t % 4096) * 0.5f + 1.0f;
+            }
+            std::vector<float>   back(k_probe_n, 0.0f);
+            std::vector<float *> probe_buf(ids.size(), nullptr);
+            struct probe_guard {
+                const impl *           p;
+                std::vector<float *> & bufs;
+                ~probe_guard() {
+                    for (size_t d = 0; d < bufs.size(); ++d) {
+                        if (bufs[d] != nullptr) {
+                            (void) Q4G(SetDevice)(p->devs[d].rt);
+                            (void) Q4G(StreamSynchronize)(p->devs[d].q[q4_queue_compute]);
+                            (void) Q4G(Free)(bufs[d]);
+                            bufs[d] = nullptr;
+                        }
+                    }
                     (void) Q4G(GetLastError)();
-                } else {
-                    Q4G_CTX(e);
+                }
+            } pguard{ p_.get(), probe_buf };
+
+            auto disable_peer_dir = [&](size_t a, size_t b) {
+                p_->use((int) a);
+                const q4g_error_t de = Q4G(DeviceDisablePeerAccess)(p_->devs[b].rt);
+                if (de == Q4G(ErrorPeerAccessNotEnabled)) {
+                    (void) Q4G(GetLastError)();
+                } else if (de != Q4G(Success)) {
+                    Q4G_CTX(de);
+                }
+            };
+
+            std::set<std::pair<int, int>> staged_pairs;
+            auto staged_pair = [&staged_pairs](int x, int y) {
+                return staged_pairs.count({x, y}) != 0 || staged_pairs.count({y, x}) != 0;
+            };
+            for (size_t i = 0; i < ids.size(); ++i) {
+                for (size_t j = 0; j < ids.size(); ++j) {
+                    if (i == j || staged_pair((int) i, (int) j)) {
+                        continue;
+                    }
+                    int can = 0;
+                    Q4G_CTX(Q4G(DeviceCanAccessPeer)(&can, ids[i], ids[j]));
+                    if (!can) {
+                        continue;
+                    }
+                    p_->use((int) i);
+                    const q4g_error_t e = Q4G(DeviceEnablePeerAccess)(ids[j], 0);
+                    if (e == Q4G(ErrorPeerAccessAlreadyEnabled)) {
+                        (void) Q4G(GetLastError)();
+                    } else {
+                        Q4G_CTX(e);
+                    }
+                    if (probe_buf[i] == nullptr) {
+                        p_->use((int) i);
+                        Q4G_CTX(Q4G(Malloc)(reinterpret_cast<void **>(&probe_buf[i]), k_probe_bytes));
+                    }
+                    if (probe_buf[j] == nullptr) {
+                        p_->use((int) j);
+                        Q4G_CTX(Q4G(Malloc)(reinterpret_cast<void **>(&probe_buf[j]), k_probe_bytes));
+                    }
+                    bool ok       = true;
+                    bool all_zero = true;
+                    try {
+                        const q4g_stream_t si = p_->devs[i].q[q4_queue_compute];
+                        const q4g_stream_t sj = p_->devs[j].q[q4_queue_compute];
+                        p_->use((int) i);
+                        Q4G_CTX(Q4G(MemcpyAsync)(probe_buf[i], h.data(), k_probe_bytes, Q4G(MemcpyHostToDevice), si));
+                        p_->use((int) j);
+                        Q4G_CTX(Q4G(MemsetAsync)(probe_buf[j], 0, k_probe_bytes, sj));
+                        Q4G_CTX(Q4G(StreamSynchronize)(sj));
+                        copy_peer((int) j, probe_buf[j], (int) i, probe_buf[i], k_probe_bytes);
+                        p_->use((int) j);
+                        Q4G_CTX(Q4G(MemcpyAsync)(back.data(), probe_buf[j], k_probe_bytes, Q4G(MemcpyDeviceToHost), sj));
+                        Q4G_CTX(Q4G(StreamSynchronize)(sj));
+                        p_->use((int) i);
+                        Q4G_CTX(Q4G(StreamSynchronize)(si));
+                        for (size_t t = 0; t < k_probe_n; ++t) {
+                            if (back[t] != 0.0f) {
+                                all_zero = false;
+                            }
+                            if (back[t] != h[t]) {
+                                ok = false;
+                            }
+                        }
+                    } catch (const std::exception &) {
+                        (void) Q4G(GetLastError)();
+                        ok       = false;
+                        all_zero = false;
+                    }
+                    if (force_fail) {
+                        ok = false;
+                    }
+                    if (!ok) {
+                        disable_peer_dir(i, j);
+                        disable_peer_dir(j, i);
+                        staged_pairs.insert({(int) i, (int) j});
+                        std::fprintf(stderr,
+                                     "maya-qwen4moe: peer copies between GPU %d and GPU %d fail the round-trip probe "
+                                     "(%s); the split's copies go through the host\n",
+                                     ids[i], ids[j],
+                                     force_fail ? "forced by MAYA_Q4_GPU_PEER"
+                                     : all_zero ? "every read is zero - the PCIe fabric does not carry peer traffic"
+                                                : "read-back mismatch or peer copy error");
+                    }
                 }
             }
         }
@@ -703,4 +806,32 @@ int q4g_ops_base::live_graphs() const {
         n += g.live ? 1 : 0;
     }
     return n;
+}
+
+std::vector<q4_dev_info> q4g_probe_devices() {
+    std::vector<q4_dev_info> out;
+    int                      n_rt = 0;
+    if (Q4G(GetDeviceCount)(&n_rt) != Q4G(Success) || n_rt <= 0) {
+        (void) Q4G(GetLastError)();
+        return out;
+    }
+    out.reserve((size_t) n_rt);
+    for (int i = 0; i < n_rt; ++i) {
+        q4g_device_prop_t pr{};
+        if (Q4G(GetDeviceProperties)(&pr, i) != Q4G(Success)) {
+            (void) Q4G(GetLastError)();
+            continue;
+        }
+        q4_dev_info di;
+        di.index      = i;
+        di.backend    = Q4_GPU_BACKEND;
+        di.name       = pr.name;
+        di.n_cu       = pr.multiProcessorCount;
+        di.mem_total  = (uint64_t) pr.totalGlobalMem;
+        di.mem_free   = 0;  // left 0 to avoid creating a runtime context on devices that will not be used
+        di.integrated = pr.integrated != 0;
+        di.cc         = pr.major * 10 + pr.minor;
+        out.push_back(std::move(di));
+    }
+    return out;
 }

@@ -1069,6 +1069,44 @@ rdna_gemm_f16_kernel(const uint16_t* __restrict__ W, int N, int K, const uint16_
 }
 
 __global__ void __launch_bounds__(256)
+rdna_gemm_f16_portable_kernel(const uint16_t* __restrict__ W, int N, int K, const uint16_t* __restrict__ X, int T,
+                              float* __restrict__ Y, int ldy, float beta) {
+    __shared__ float Xs[32][17];
+    __shared__ float Ws[32][17];
+    const int tx = threadIdx.x & 15, ty = threadIdx.x >> 4;
+    const int m0 = blockIdx.y * 32, n0 = blockIdx.x * 32;
+    float c00 = 0.0f, c01 = 0.0f, c10 = 0.0f, c11 = 0.0f;
+    for (int k0 = 0; k0 < K; k0 += 16) {
+        for (int i = 0; i < 2; ++i) {
+            const int mr = ty + i * 16, nr = ty + i * 16;
+            Xs[mr][tx] = (m0 + mr < T && k0 + tx < K) ? half_bits_to_float(X[(size_t) (m0 + mr) * K + k0 + tx]) : 0.0f;
+            Ws[nr][tx] = (n0 + nr < N && k0 + tx < K) ? half_bits_to_float(W[(size_t) (n0 + nr) * K + k0 + tx]) : 0.0f;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            const float x0 = Xs[ty][k], x1 = Xs[ty + 16][k];
+            const float w0 = Ws[tx][k], w1 = Ws[tx + 16][k];
+            c00 = fmaf(x0, w0, c00);
+            c01 = fmaf(x0, w1, c01);
+            c10 = fmaf(x1, w0, c10);
+            c11 = fmaf(x1, w1, c11);
+        }
+        __syncthreads();
+    }
+    auto store = [&](int r, int c, float v) {
+        if (r < T && c < N) {
+            float* dst = Y + (size_t) r * ldy + c;
+            *dst = beta != 0.0f ? beta * (*dst) + v : v;
+        }
+    };
+    store(m0 + ty, n0 + tx, c00);
+    store(m0 + ty, n0 + tx + 16, c01);
+    store(m0 + ty + 16, n0 + tx, c10);
+    store(m0 + ty + 16, n0 + tx + 16, c11);
+}
+
+__global__ void __launch_bounds__(256)
 rdna_gemm_bf16_kernel(const uint16_t* __restrict__ W, int N, int K, const uint16_t* __restrict__ X, int T,
                       float* __restrict__ Y, int ldy) {
     __shared__ float Xs[32][17];
@@ -1305,17 +1343,23 @@ bool hip_blas_ok() {
 void rdna_gemm_f16(const uint16_t* W, int N, int K, const uint16_t* X, int T, float* Y, int ldy, float beta,
                    cudaStream_t s) {
     if (N <= 0 || T <= 0 || K <= 0) return;
-#if defined(MAYA_HAS_WMMA)
-    if (T >= 128 && N >= 128 && (K & 63) == 0 && (((uintptr_t) W & 15u) == 0) && (((uintptr_t) X & 15u) == 0)) {
-        const dim3 g((unsigned) ((N + 127) / 128), (unsigned) ((T + 127) / 128));
-        MAYA_LAUNCH(g, 256, s, rdna_gemm_f16_128_kernel)(W, N, K, X, T, Y, ldy, beta);
-        check("rdna_gemm_f16_128");
+#if defined(MAYA_HAS_WMMA) && MAYA_HAS_WMMA
+    if (rdna_wmma_gpu()) {
+        if (T >= 128 && N >= 128 && (K & 63) == 0 && (((uintptr_t) W & 15u) == 0) && (((uintptr_t) X & 15u) == 0)) {
+            const dim3 g((unsigned) ((N + 127) / 128), (unsigned) ((T + 127) / 128));
+            MAYA_LAUNCH(g, 256, s, rdna_gemm_f16_128_kernel)(W, N, K, X, T, Y, ldy, beta);
+            check("rdna_gemm_f16_128");
+            return;
+        }
+        const dim3 g((unsigned) ((N + kRgBN - 1) / kRgBN), (unsigned) ((T + kRgBM - 1) / kRgBM));
+        MAYA_LAUNCH(g, 128, s, rdna_gemm_f16_kernel)(W, N, K, X, T, Y, ldy, beta);
+        check("rdna_gemm_f16");
         return;
     }
 #endif
-    const dim3 g((unsigned) ((N + kRgBN - 1) / kRgBN), (unsigned) ((T + kRgBM - 1) / kRgBM));
-    MAYA_LAUNCH(g, 128, s, rdna_gemm_f16_kernel)(W, N, K, X, T, Y, ldy, beta);
-    check("rdna_gemm_f16");
+    const dim3 g((unsigned) ((N + 31) / 32), (unsigned) ((T + 31) / 32));
+    MAYA_LAUNCH(g, 256, s, rdna_gemm_f16_portable_kernel)(W, N, K, X, T, Y, ldy, beta);
+    check("rdna_gemm_f16_portable");
 }
 
 void rdna_gemm_bf16(const uint16_t* W, int N, int K, const uint16_t* X, int T, float* Y, int ldy, cudaStream_t s) {

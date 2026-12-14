@@ -1426,10 +1426,20 @@ struct ExpertCache {
 #ifdef MAYA_USE_SYCL
             // (Intel: a pool the driver refuses in one allocation, larger than the most it gives in one - an Arc
             //  A-series card on native Linux gives 4 GiB, a 16 GB card's first pool is ~8 GiB - in pieces of whole
-            //  slots below that; a slot's address is its piece's, the kernels read the same bytes)
-            const size_t pb = (size_t) P.n_slots * P.slot_bytes, cap = maya::sycl_compat::max_alloc();
+            //  slots below that; a slot's address is its piece's, the kernels read the same bytes.
+            //  On Windows WDDM, single allocations > 4.5 GiB silently degrade/spill, so split above 3900 MiB.)
+            size_t cap = maya::sycl_compat::max_alloc();
+            bool force_split = false;
+#ifdef _WIN32
+            if (!maya::sycl_compat::forced_max_alloc()) {
+                const size_t wddm_cap = (size_t) 3900 << 20;
+                if (wddm_cap < cap) cap = wddm_cap;
+                force_split = true;
+            }
+#endif
+            const size_t pb = (size_t) P.n_slots * P.slot_bytes;
             uint8_t* whole = nullptr;
-            if (pb <= cap || cudaMalloc(&whole, pb) == cudaSuccess) {
+            if (pb <= cap || (!force_split && cudaMalloc(&whole, pb) == cudaSuccess)) {
                 P.data = whole ? whole : dalloc<uint8_t>(pb);
             } else {
                 P.per = (int) (cap / P.slot_bytes);
@@ -4031,9 +4041,11 @@ void hfetch_experts(const Config& c, const Layer& Ly, const Work& W, const uint8
                               c.up_cap, W.h16, g_s);
     k::experts_down(blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, c.C, c.F, W.y32, g_s);
 }
-// a visit after its plan (sb_ahead: the look-ahead's plan for the next visit is queued too, its slot size)
-void hfetch_visit(const Config& c, const Layer& Ly, const Work& W, size_t sb_ahead) {
-    k::off_fetch_split(W.blob, c.K, g_offs.fl, g_hf.held, g_hf.got, g_hf.hl, g_s);
+// a visit's fused plan + split + host copies (sb_ahead: the look-ahead's plan for the next visit is queued too)
+void hfetch_visit(const Config& c, const Layer& Ly, int l, const int* rtop, const k::OffStage& st, const Work& W,
+                  size_t sb_ahead) {
+    k::off_hfetch_plan(W.blob, rtop, c.K, l * c.E, g_offs.host[l], g_offs.tab ? 0 : Ly.slot_bytes, st, g_offs.cnt,
+                       g_offs.heat, g_hf.held, g_hf.got, g_hf.hl, g_s);
     CU(cudaEventRecord(g_hf.ev_p, g_s));
     hfetch_experts(c, Ly, W, g_hf.held);
     CU(cudaEventSynchronize(g_hf.ev_p));
@@ -6383,15 +6395,17 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
         if (g_ahead.on && vis + 1 < c.n_visit) {   // (the look-ahead: the next visit's router on this input, a side stream)
             const Layer& Ln = M.L[M.V[vis + 1].l];
             g_ahead.nl = M.V[vis + 1].l, g_ahead.par = vis & 1;
-            CU(cudaEventRecord(g_ahead.ev_x, g_s));
-            CU(cudaStreamWaitEvent(g_ahead.s, g_ahead.ev_x, 0));
+            if (g_ahead.s != g_s) {
+                CU(cudaEventRecord(g_ahead.ev_x, g_s));
+                CU(cudaStreamWaitEvent(g_ahead.s, g_ahead.ev_x, 0));
+            }
             k::mv_f16(Ln.router16, c.E, C, W.xq, g_ahead.rlog, g_ahead.s);
             k::route(g_ahead.rlog, Ln.probs_b, 1, c.E, g_ahead.n, c.route_scale, g_ahead.top, g_ahead.w, g_ahead.s);
             for (int p = 0; p < g_n_peer; ++p)   // (each peer's copy: a visit's parity each, so none is overwritten early)
                 if (g_peer[p].as)
                     CU(cudaMemcpyAsync(g_peer[p].atop[g_ahead.par], g_ahead.top, (size_t) g_ahead.n * 4,
                                        cudaMemcpyDeviceToDevice, g_ahead.s));
-            CU(cudaEventRecord(g_ahead.ev_top, g_ahead.s));
+            if (g_ahead.s != g_s) CU(cudaEventRecord(g_ahead.ev_top, g_ahead.s));
         }
         k::mv_f16(Ly.router16, c.E, C, W.xq, W.rlog, g_s);
 #ifndef MAYA_USE_HIP
@@ -6527,11 +6541,6 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                 CU(cudaStreamWaitEvent(g_s, g_ahead.ev_d, 0));
                 g_ahead.pend = false;
             }
-#ifdef MAYA_USE_HIP
-            if (!hip_skip_plan)
-#endif
-            k::off_fetch_plan(W.blob, rtop, c.K, l * c.E, g_offs.host[l], g_offs.tab ? 0 : Ly.slot_bytes, st, g_offs.fl, g_offs.cnt,
-                              g_offs.heat, g_s);
 #ifdef MAYA_USE_SYCL
             if (g_hf.on) {
                 size_t sb_ahead = 0;
@@ -6547,14 +6556,22 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                     }
                     g_ahead.nl = -1;
                 }
-                hfetch_visit(c, Ly, W, sb_ahead);
+                hfetch_visit(c, Ly, l, rtop, st, W, sb_ahead);
                 xp_done = true;
-            } else
+            } else {
 #endif
+#ifdef MAYA_USE_HIP
+            if (!hip_skip_plan)
+#endif
+            k::off_fetch_plan(W.blob, rtop, c.K, l * c.E, g_offs.host[l], g_offs.tab ? 0 : Ly.slot_bytes, st, g_offs.fl, g_offs.cnt,
+                              g_offs.heat, g_s);
 #ifdef MAYA_USE_HIP
             if (!g_offs_all_gpu)
 #endif
             k::off_fetch_copy(g_offs.fl, Ly.slot_bytes, g_offs.blocks, g_s);
+#ifdef MAYA_USE_SYCL
+            }
+#endif
             if (g_ahead.nl >= 0) {   // (the look-ahead: GPU 0's share of the next visit's likely misses, after its copies)
                 const int nl = g_ahead.nl;
                 const Layer& Ln = M.L[nl];
@@ -6686,7 +6703,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                 if (ab) abl_write(W.h, W.r, 1, C);
                 if (ts) k::hip_mail_stamp(ts + 3, g_s);
                 if (lprof) CU(cudaEventRecord(g_hip_lprof.ev[vis][7], g_s));
-                if (g_ahead.nl >= 0) CU(cudaStreamWaitEvent(g_s, g_ahead.ev_top, 0));
+                if (g_ahead.nl >= 0 && g_ahead.s != g_s) CU(cudaStreamWaitEvent(g_s, g_ahead.ev_top, 0));
                 continue;
             }
 #endif
@@ -6707,7 +6724,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                 two_take(M, W, l, p);
             }
         }
-        if (g_ahead.nl >= 0) CU(cudaStreamWaitEvent(g_s, g_ahead.ev_top, 0));   // (its reads of W.xq done)
+        if (g_ahead.nl >= 0 && g_ahead.s != g_s) CU(cudaStreamWaitEvent(g_s, g_ahead.ev_top, 0));   // (its reads of W.xq done)
         combine_write(W, Ly, c.K, C, abl::cur());
     }
     if (out_mode == OutMode::kNone) return;
@@ -13300,8 +13317,11 @@ void check_hardware(int n_gpu, bool serve) {
         if ((std::string(",") + MAYA_HIP_ARCHS + ",").find("," + arch + ",") == std::string::npos)
             refuse("this build has no kernels for " + gpu + ": it is built for " + MAYA_HIP_ARCHS +
                    " (add " + arch + " to CMAKE_HIP_ARCHITECTURES and rebuild)");
-        if (arch.rfind("gfx11", 0) != 0 && arch.rfind("gfx12", 0) != 0 && !force)   // (the matrix-core prompt paths)
-            refuse(gpu + ": maya-ik2 on AMD needs an RDNA 3 / 3.5 / 4 GPU (gfx11 / gfx12)" + run_anyway);
+        const bool arch_ok = arch == "gfx1030" || arch == "gfx1031" ||
+                             arch.rfind("gfx11", 0) == 0 || arch.rfind("gfx12", 0) == 0;
+        if (!arch_ok && !force)
+            refuse(gpu + ": maya-ik2 on AMD needs an RDNA 2 (gfx1030 / gfx1031) or RDNA 3 / 3.5 / 4 GPU (gfx11 / gfx12)" +
+                   run_anyway);
 #else
         const std::string gpu = "GPU " + std::to_string(d) + " (" + p.name + ", sm_" + std::to_string(p.major) +
                                 std::to_string(p.minor) + ")";
@@ -13318,12 +13338,17 @@ void check_hardware(int n_gpu, bool serve) {
 #endif
         // (a card that does not hold every expert takes the offload path: a tier of them in VRAM, the rest in RAM;
         //  under 7 GiB - an 8 GB card's - the dense weights, the caches and the smallest tier do not fit beside)
-#ifdef MAYA_USE_HIP   // (AMD: a discrete card from 12 GB - 11 GiB - on the offload path; an APU as before, 22 GiB)
-        if (p.totalGlobalMem < ((p.integrated ? 22ull : 11ull) << 30) && !force) {
+#ifdef MAYA_USE_HIP   // (AMD: a discrete card from 12 GB - 11 GiB - on the offload path; RX 6700 XT / RX 9060 XT
+                      //  (gfx1031 / gfx1200) allow 8 GB - 7 GiB - for Inkling 2 Mini, not validated yet; APU: 22 GiB)
+        const bool vram_8g_ok = !p.integrated && n_gpu == 1 && (arch == "gfx1031" || arch == "gfx1200");
+        const uint64_t min_vram = p.integrated ? (22ull << 30) : vram_8g_ok ? (7ull << 30) : (11ull << 30);
+        if (p.totalGlobalMem < min_vram && !force) {
             char m[64];
             std::snprintf(m, sizeof m, "%.1f GB", (double) p.totalGlobalMem / 1e9);
             refuse(gpu + " has " + m + ", Inkling 2 needs " +
-                   (p.integrated ? "24 GB of the APU's memory" : "an AMD card of 12 GB or more") + run_anyway);
+                   (p.integrated ? "24 GB of the APU's memory"
+                    : vram_8g_ok ? "an AMD card of 8 GB or more"
+                                 : "an AMD card of 12 GB or more") + run_anyway);
         }
 #else
         if (p.totalGlobalMem < (7ull << 30) && !force) {
@@ -14774,6 +14799,31 @@ int main(int argc, char** argv) {
         if (g_apu && off_set != 1) g_off_want = false;
 #endif
         if (g_off_want) g_dense_q8 = true;
+#ifdef MAYA_USE_HIP
+        {   // On an 8 GB AMD card (gfx1031 / gfx1200, not validated yet), fail to load cleanly if the model is too large
+            // (e.g. Inkling 2 Small) or the free VRAM cannot hold dense weights, cache and work buffers.
+            const bool force = getenv("IK2_UNSUPPORTED") && std::atoi(getenv("IK2_UNSUPPORTED"));
+            if (!g_apu && tot0 < (11ull << 30) && !force) {
+                if (exp_b > (50ull << 30)) {
+                    char m[160];
+                    std::snprintf(m, sizeof m,
+                                  "Inkling 2 Small needs an AMD card of 12 GB or more (this card has %.1f GB)",
+                                  (double) tot0 / 1e9);
+                    if (serve) std::printf("NOTE maya-ik2: %s\n", m), std::fflush(stdout);
+                    die(m);
+                }
+                if (dense_b + kv_b + reserve > fr0) {
+                    char m[220];
+                    std::snprintf(m, sizeof m,
+                                  "not enough free VRAM to load cleanly: needs %.2f GiB for dense weights, K/V cache "
+                                  "and work buffers, %.2f GiB free (try a smaller --ctx)",
+                                  (dense_b + kv_b + reserve) / 1073741824.0, fr0 / 1073741824.0);
+                    if (serve) std::printf("NOTE maya-ik2: %s\n", m), std::fflush(stdout);
+                    die(m);
+                }
+            }
+        }
+#endif
         std::printf("experts %.1f GiB, dense weights %.1f GiB as blocks, K / V cache %.1f GiB, %.1f GiB free: %s\n",
                     exp_b / 1073741824.0, dense_b / 1073741824.0, kv_b / 1073741824.0, fr0 / 1073741824.0,
                     fits && !g_off_want ? "every expert stays in VRAM"

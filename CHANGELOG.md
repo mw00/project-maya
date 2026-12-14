@@ -4,6 +4,108 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.2.16 - 2026-12-13
+
+Hotfix for **Qwen4-35B-A3B** (`maya-qwen4moe`) on multi-GPU PCIe setups with ACS/IOMMU enabled (#1712 by @tenkun0317, fixes #1710).
+
+### Qwen4-35B-A3B (`maya-qwen4moe`)
+- **Multi-GPU peer-copy round-trip probe (#1712 by @tenkun0317, fixes #1710):** probes each GPU pair with a 1 MiB round-trip copy after enabling peer access and disables peer access in both directions for any pair whose PCIe fabric silently reads back zeros (ACS/IOMMU), falling back to host-staged copies instead of collapsing multi-GPU answers to token 0. Single-GPU runs are unchanged; working multi-GPU fabrics stay on peer copies with identical answers and no load-time overhead. Adds `MAYA_Q4_GPU_PEER=0` (`off`) to force host staging.
+
+### Contributors
+Thanks to @tenkun0317 (#1712, #1710).
+
+## v1.2.15 - 2026-12-13
+
+Major speed-ups and automatic multi-GPU support for **Qwen4-35B-A3B** on NVIDIA CUDA (both GGUF and FITQ), experimental **AMD Radeon RX 6700 XT** (`gfx1031`) and **RX 9060 XT** (`gfx1200`) support across every model *(not validated yet)*, clearer **Monitor** expert-tier labels, **GLM-5.3-Flash** safety fixes and diagnostic switches, and six community pull requests.
+
+### Qwen4-35B-A3B (`maya-qwen4moe`)
+- **Faster 1-GPU and 2-GPU CUDA GGUF prompt reading and answers:** enables `kernels2` dense GEMM with adaptive Tensor Core tiles, full GPU prefill chunks, balanced multi-GPU layer splitting with 2,048/4,096-token pipeline hops, a row-sharded multi-GPU GGUF output head, multi-token zero-LDS direct GEMV and multi-GEMV, fused `Q8_0` shared experts, fast `q8_0` QSA scoring, wide `Q8_0` GDN decode routing, Volta `hc_rank256`, and a parallel-8-expert MoE down kernel (`--repeatable` remains unchanged).
+  - **Two Tesla V100s (20K prompt, 262K Q8 KV, default flags):** `UD-Q4_K_XL` reads at **4,378 tok/s** and answers at **182 tok/s** with MTP drafting (**93 tok/s** drafting off); a **500K prompt** at 524K context reads at **3,848 tok/s**. `UD-Q8_K_XL` reads at **4,529 tok/s** and answers at **154 tok/s** with MTP drafting (**85 tok/s** drafting off); a **400K prompt** at 524K reads at **3,629 tok/s**. Quality verified within Maya's quality rule (`UD-Q4_K_XL` KLD `0.000545–0.001134`, `UD-Q8_K_XL` KLD `0.000504–0.000915`, 100% top-1 on both; greedy drafting off == on 128/128 on both).
+  - **One Tesla V100 (`UD-Q4_K_XL`, vs v1.2.14):** **+56% to +61%** faster prompt reading and **+46% to +54%** faster answers.
+- **Faster CUDA FITQ decode, MTP verification and prefill (#1693 by @needmorevram):** adds warp-tile IMMA FITQ kernels and FlashAttention-2 prefill on Ampere and newer NVIDIA GPUs (`sm_80+`), bit-plane 4-bit head path on Turing and newer (`cc >= 75`), fused router/MoE/MTP verification kernels, VRAM restore points, compact step uploads and fast greedy argmax with identical answers (with a Windows MSVC `/W4 /WX` & CUDA 12.9 `sm_120` `ptxas` build fix in `q4g_fitq.cu`). Measured on one Tesla V100 (FITQ 4.0 bpw, 128K Q8 KV) vs v1.2.14: **+17.5%** faster answers with built-in MTP drafting, **+20.9%** faster answers with the external Q8_0 MTP drafter, and **+3.5%** faster 2K prompt reading (all with 100% identical tokens; `--repeatable` logits byte-identical).
+- **Automatic multi-GPU selection, long-context VRAM KV and rare Volta `NaN` fix:** Qwen4 now uses a second GPU by itself when one card is not enough for the model and KV cache (keeping single-GPU runs unchanged when GPU 0 fits, and skipping small display cards or integrated GPUs beside discrete cards), so long contexts such as 512K stay in VRAM instead of spilling to RAM. Also fixes a rare non-finite output (`NaN`) on Tesla V100 when running FITQ with `MAYA_Q4_GPU_FITQ_FAST=0`.
+
+### AMD HIP
+- **Experimental Radeon RX 6700 XT (`gfx1031`) and RX 9060 XT (`gfx1200`) support across all models (not validated yet):** enables GPU detection, setup, fit planning and HIP builds for both cards across every Maya model and engine (`maya`, `maya-ds4`, `maya-hy4`, `maya-mm3`, `maya-ik2`, `maya-ling`, `maya-qwen4moe`, `maya-vision`), adds portable non-WMMA kernel fallbacks on RDNA 2 (`gfx1030`/`gfx1031`) in GLM-5.3-Flash, Hy4-Flash and Inkling 2, and lowers the Inkling 2 Mini AMD VRAM floor to 8 GB on `gfx1200`/`gfx1031` (other AMD cards and Inkling 2 Small keep the 12 GB floor). Compile-checked on ROCm 7.14; not yet validated on real RX 6700 XT or RX 9060 XT hardware.
+
+### GLM-5.3-Flash (`maya`)
+- **Fixed AMD multi-GPU split peer-mailbox deadlock:** serialises `pne == 0` peer-mailbox handoffs across consecutive layers and drafts (`kSeqNoAddBit`), synchronises the helper peer stream before prefill/table transitions and error aborts, and adds the `hip_glm_peer_mailbox` regression test.
+- **Fixed pipelined window residual seam on plain `hc=1` packs (#1691 by @jon-nielsen):** routes `win_pipe_part` through `glmres::res_embed` and `glmres::res_head` so plain (`hc=1`, `n_embd=6144`) packs no longer overwrite the carried DSA latent cache or exceed `head_prep`'s shared-memory limit, with a new host regression test.
+- **Opt-out Ampere diagnostic switches and sanitizer cleanup (#1688):** adds `MAYA_GLM_PROMPT_DSA_HALF=0` (disables the 99 KB 16-pool `HALF` prompt DSA kernel on consumer `sm_86`/`sm_89`/`sm_120` cards) and `MAYA_GLM_HC_COOP_GRAPH=0` (routes `hc2`/`hc3` to the barrier-free kernel during CUDA graph capture), keeping all defaults unchanged, and guards prestage `cudaEventElapsedTime` with `cudaEventQuery`.
+
+### DeepSeek-V4.1-Flash (`maya-ds4`)
+- **Windows build fix (#1699 by @kenking2536, fixes #1703):** `maya-ds4` now builds on Windows.
+- **Opt-in `down_kernel` PAIR form for non-16-divisible `n_ff/32` (#1573 by @oscarlius):** adds `MAYA_IQ_DN_PAIR=1` (off by default), a bit-exact `RW=4` PAIR reduction for `IQ3_XXS` and `IQ3_S`, with a 2,000-trial host verification test.
+- **Documentation and build fixes (#1690 by @yeze, #1694 by @sbleschke):** documents the ~500–700 MiB free VRAM headroom needed by `MAYA_DS4_GRAPHS` in `docs/SETTINGS.md`, links `maya_kernels` into the `ds4` test and bench targets that compile `ds4_kernels.cu`, and links `src/ds4/ds4_host_ar.cpp` into `ds4_attention_layout_bench`.
+
+### Dashboard
+- **Clearer Monitor expert-tier labels:** labels experts kept in RAM and computed on the GPU as **"Stored in RAM · run on the GPU"** and experts computed by the CPU as **"Run on the CPU"** across the Monitor panel so GPU-executed RAM experts are no longer confused with CPU-computed experts.
+
+### Setup
+- **Windows setup fix:** Setup no longer crashes on non-English Windows when it looks for Visual Studio (#1695).
+
+### Contributors
+Thanks to @jon-nielsen (#1691), @kenking2536 (#1699), @needmorevram (#1693), @oscarlius (#1573), @sbleschke (#1694) and @yeze (#1690).
+
+## v1.2.14 - 2026-12-12
+
+Multi-model speed, setup and community release adding automatic AMD Gorgon Halo + RX 7900 XTX multi-GPU splitting on stock ROCm for **GLM-5.3-Flash** and **Hy4-Flash**, faster **Inkling 2 Mini** on Intel Arc, faster **Qwen4-35B-A3B** cold starts and AMD RX 7900 XTX prompt reading, AMD multi-GPU setup for **Inkling 2 Small**, 17 community pull requests, and targeted fixes across **Ling-3.2-air**, **Hy4-Flash**, **Qwen4-35B-A3B** and **AMD HIP**.
+
+### GLM-5.3-Flash (`maya`)
+- **New — AMD Gorgon Halo + RX 7900 XTX multi-GPU split (stock ROCm):** automatically splits GLM-5.3-Flash (`Maya-S-v2-IQ2_XXS`) across an AMD Gorgon Halo and an RX 7900 XTX in either GPU order with built-in RDNA3/4 kernels (no `gfx1100` rocBLAS overlay needed) and the same quality as on one GPU (`MAYA_GLM_HIP_SPLIT_HELPER=0` disables). Measured with `./maya.sh --bench` (32K context):
+  - Answers (decode): **up to 68 tok/s** (`66.6` median, up to `68.4` — about **2.3×** Gorgon Halo alone in v1.2.13) with MTP drafting on, **42.7 tok/s** (`41.2–42.9`) with drafting off (same `66.6` tok/s median in reversed GPU order).
+  - Prompt reading: **up to 1,664 tok/s** (`1,643` MTP on / `1,664` off at 8K; `1,135` / `1,148` at 2K).
+  - Gorgon Halo alone: **up to 3.5× faster** prompt reading (`510` MTP on / `518` off at 8K vs `146–148` in v1.2.13; `487` / `496` at 2K) and **+7%** faster answers with MTP on (`31.0` vs `29.1` tok/s; `20.1` vs `19.7` with drafting off).
+- **Opt-in CUDA decode and prefill controls (#1662, #1663, #1664, #1666, #1667 by @jeremiahlangner):** adds `MAYA_GLM_DSA_SELECT_MB`, Volta `sm_70` support for `MAYA_GLM_ROWS_ATTN`, `MAYA_GLM_DSA_SCORE_TC`, sleep-backoff event waits with `MAYA_GLM_KDA_BAK_PARALLEL`, and a `q8_1` activation staging fix with `MAYA_GLM_MTP_HEAD_SPLIT` on native packs (all opt-in switches off by default).
+
+### Hy4-Flash (`maya-hy4`)
+- **Faster AMD Gorgon Halo + RX 7900 XTX multi-GPU split (stock ROCm):** splits Hy4-Flash (`Maya-M`) across both AMD GPUs in parallel on stock ROCm without needing a `gfx1100` rocBLAS overlay, keeping 1M context, vision and the same quality (`HY4_SPLIT_HELPER=0` disables). Measured with `./maya.sh --bench` (1M context) vs v1.2.13 split:
+  - Answers (decode): **up to 79 tok/s** (`73.2` median, up to `79.3` — **+69%** with MTP on, **+77% to +84%** with drafting off; **up to 2×** vs Gorgon Halo alone).
+  - Prompt reading: **up to 1,585 tok/s** (**up to 9.8× faster** at 8K, **6.3× faster** at 2K).
+
+### Inkling 2 (`maya-ik2`)
+- **Faster Inkling 2 Mini on Intel Arc B580 (Windows SYCL):** **+3.7%** faster answers (`32.3` median, up to `33.5` tok/s vs `31.2` in v1.2.13 on `./maya.sh --bench`, 128K FP8 KV) with bit-exact answers, and drops `ONEAPI_DEVICE_SELECTOR` from default Intel configs.
+- **AMD 2-GPU split setup for Inkling 2 Small:** `./maya.sh --setup` now detects discrete + APU AMD pairs and writes a 2-GPU split configuration automatically.
+
+### Qwen4-35B-A3B (`maya-qwen4moe`)
+- **Faster cold starts and verify copy-back:** pre-warms the PLE table at load (#1668 by @Antero128; cold-start answers up to **+32% faster** on Tesla V100: `118.6` vs `90.1` tok/s) and copies back only each verify row's top-k candidates (#1671 by @Antero128), with identical answers.
+- **Faster AMD RX 7900 XTX (`gfx1100`) prompt reading:** extends RDNA3 prompt paths to `gfx1100` (#1660 by @Antero128).
+- **Intel setup cleanup:** drops `ONEAPI_DEVICE_SELECTOR` from default Intel Qwen4 configs while keeping explicit `--env` overrides.
+
+### DeepSeek-V4.1-Flash (`maya-ds4`)
+- **Opt-in CUDA graphs for decode windows (#1590 by @yeze):** `MAYA_DS4_GRAPHS=1` captures and replays decode windows with built-in `--graphs-check` verification (off by default).
+- **Opt-in FLy verification window (#1645 by @Noir-Lime):** `MAYA_DS4_FLY_WINDOW` enables approximate speculative verification after FLy (off by default).
+- **Per-size-class lane spread calibration (#1613 by @router0mail):** learns CPU/GPU pick spread per prompt-size class in `lane-times.txt`.
+- **Uneven `--tp` warning & strict opt-in (#1544 by @yeze):** warns with supported widths when a pack cannot split evenly under `--tp`, and exits with an error under `MAYA_DS4_TP_ERROR=1`.
+
+### Setup, AMD HIP & Fixes
+- **Setup UX improvements:** prefers Visual Studio 2022 over 2019 in `vswhere` (#1678, reported by @shmox75), checks Linux ROCm `rocBLAS` Tensile libraries for selected GPUs (#1514, reported by @omarrabhi-cmd), checks disk space and HF token before building, and aligns Models page backend labels.
+- **Fixed Ling-3.2-air 2-GPU 8K+ unpinned-RAM crash/deadlock** *(reported by @limajri9)*: serialises concurrent lane dispatch, makes shared kernel/fetch diagnostics atomic, and separates non-P2P cross-GPU transfer streams.
+- **Wired Ling-3.2-air `--reserve-gb` / `--vram-reserve-mib` into setup and the Models page** *(reported by @limajri9)*.
+- **Bounded Hy4-Flash load-time weight quantisation by `--cpu-threads`** *(reported by @limajri9)*.
+- **Fixed Qwen4 Pascal-only (`sm_60`/`sm_61`) GPU setup (#1685, reported by @Haukr777):** allows Pascal GPUs on Pascal-only PCs while keeping `sm_70+` priority on mixed rigs.
+- **Fixed Qwen4 `--parallel > 1` with MTP drafting (#1661, reported by @rorait):** warns when combined with drafting, skips unused MTP loads, and reports `spec=none mtp=0 lookup=0`.
+- **Fixed DeepSeek 3-flag attention overlap race (#1507 by @yeze):** fixes deferred `q` rotation synchronisation under `MAYA_DS4_ATTN_OL` + `DS4_KV_ONE` + `DS4_FIN_FOLD`.
+- **Fixed Linux mixed-GPU GLM prompt buffer registration (#1683 by @RenWuJun):** registers pinned host memory on the lead before spawning the helper and cleans up on close.
+- **AMD HIP fixes:** adds `gfx90a` (MI200/MI210, CDNA2) as a wave64 target (#1449 by @IvanRossi), fixes Linux HIP vision encoder builds (#1684 by @RenWuJun), and tolerates non-UTF-8 sysfs `product_name` strings (#1672 by @IvanRossi).
+
+### Contributors
+Thanks to @Antero128 (#1660, #1668, #1671), @Haukr777 (#1685), @IvanRossi (#1449, #1672), @jeremiahlangner (#1662, #1663, #1664, #1666, #1667), @limajri9, @Noir-Lime (#1645), @omarrabhi-cmd (#1514), @RenWuJun (#1683, #1684), @rorait (#1661), @router0mail (#1613), @shmox75 (#1678) and @yeze (#1507, #1544, #1590).
+
+## v1.2.13 - 2026-12-11
+
+Small fix release for Windows Intel Arc builds and the Monitor dashboard on AMD GPUs, Thunderbolt eGPUs and built-in APUs.
+
+### Fixes
+- **Windows Intel Arc (`icx`) engine builds:** fixes three v1.2.12 build breaks so all four Intel Arc engines (`maya-ik2`, `maya`, `maya-hy4`, `maya-qwen4moe`) compile and link cleanly on Windows while leaving CUDA, HIP and MSVC (`cl.exe`) builds unchanged:
+  - Adds `/clang:-mf16c` for `/arch:AVX` CPU kernel sources (`src/kernels/cpu/iq_avx1.cpp`) under `IntelLLVM` and `Clang` (alongside the existing `/arch:AVX2` and `/arch:AVX512` extensions), fixing the F16C target-feature error in `maya_kernels_cpu`.
+  - Adds `src/platform/memory.cpp` to the Intel SYCL `maya-hy4` target so `maya::platform::lock_resident` (`--pin-experts` / `--pin-engram`) resolves at link time.
+  - Declares `cudaDevAttrCooperativeLaunch` (`0`) and a `cudaErrorNotSupported` `cudaLaunchCooperativeKernel` stub in `include/maya/sycl_compat/cuda_runtime.h` so `maya` (GLM) compiles cleanly and takes its normal barrier-free path on Intel GPUs.
+- **Dashboard Monitor on AMD GPUs, Thunderbolt eGPUs and built-in APUs:** fixes the Monitor's "What fills the GPUs" panel and Hardware cards on Linux AMD systems:
+  - Recognises Thunderbolt and USB4 PCIe tunnel hops and reads the Thunderbolt generation from `/sys/bus/thunderbolt`, reporting the real bottleneck (for example, `Thunderbolt 5 · Gen4 x4`) instead of a placeholder `Gen1 x4` link while still catching slower root ports or dock slots.
+  - Detects built-in AMD APUs (such as AMD Gorgon Halo), displays them as `Built-in` instead of an internal fabric PCIe link, and counts both VRAM carve-out and shared GTT memory so per-GPU bars and panel totals add up without attributing shared-memory overhead to other programs.
+  - Uses backend-aware labels (`HIP and the rest` on AMD, `SYCL and the rest` on Intel, `CUDA and the rest` on NVIDIA), resolves AMD card names when sysfs omits `product_name`, and cleans up multi-GPU VRAM and mixed power-limit subtitles. NVIDIA telemetry paths are unchanged.
+
 ## v1.2.12 - 2026-12-11
 
 Multi-model speed and community release adding AMD Gorgon Halo + RX 7900 XTX multi-GPU splitting for **Inkling 2 Small**, **GLM-5.3-Flash** speed-ups and automatic 3-GPU tensor parallelism on NVIDIA Tesla V100, faster **Qwen4-35B-A3B** FITQ on Intel Arc (WSL2), faster **DeepSeek-V4.1-Flash** decode, opt-in controls for **Hy4-Flash**, **MiniMax-M3.1** and the server, fixes for NVIDIA Pascal and AMD RX 7900 XTX, and 47 community pull requests.

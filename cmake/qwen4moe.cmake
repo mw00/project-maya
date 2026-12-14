@@ -13,7 +13,7 @@
 # parent build's CMAKE_CUDA_ARCHITECTURES; pass "all" for the release set 70;75;80;86;89;90, plus 100;120 from
 # CUDA 12.8, without 70 from CUDA 13; headless machines with no local GPU fall back to "all"), Q4_CUDA_NVCC_THREADS
 # (nvcc --threads when building >1 CUDA arch; default: up to 4), Q4_HIP_ARCHITECTURES (default gfx906;gfx90a;gfx942;
-# gfx950 (not on Windows); gfx1030;gfx1100;gfx1101;gfx1102;gfx1150;gfx1151;gfx1200;gfx1201, those the compiler knows),
+# gfx950 (not on Windows); gfx1030;gfx1031;gfx1100;gfx1101;gfx1102;gfx1150;gfx1151;gfx1200;gfx1201, those the compiler knows),
 # Q4_SYCL_TARGETS (default spir64;intel_gpu_bmg_g21;intel_gpu_acm_g10), Q4_EMU_SANITIZE (the emulated kernel tests
 # under ASan and UBSan).
 # -DCMAKE_CUDA_ARCHITECTURES counts both in a full Maya build (after the top-level CMakeLists.txt resolves it) and
@@ -418,7 +418,7 @@ if(MAYA_QWEN4MOE)
       if(_q4_hip_archs_given)
         set(Q4_HIP_ARCHITECTURES "${_q4_hip_archs_given}")
       else()
-        set(_q4_hip_want gfx1030 gfx1100 gfx1101 gfx1102 gfx1150 gfx1151 gfx1200 gfx1201)
+        set(_q4_hip_want gfx1030 gfx1031 gfx1100 gfx1101 gfx1102 gfx1150 gfx1151 gfx1200 gfx1201)
         if(NOT WIN32)
           set(_q4_hip_want gfx906 gfx90a gfx942 gfx950 ${_q4_hip_want})
         endif()
@@ -822,6 +822,15 @@ if(MAYA_QWEN4MOE)
                COMMAND q4_real_tiers --same-bits --only twice_small --skip-if-no-device
                WORKING_DIRECTORY "${_q4_root}")
       set_tests_properties(q4_gpu_test_twice_small PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+    endif()
+    # the verify step's top-k lists (row_top) on the card: tests/qwen4moe/q4t_row_top.h's full set, no model file
+    if((MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP) AND UNIX AND EXISTS "${_q4_root}/tests/qwen4moe/gpu_real/q4_real_row_top.cpp")
+      add_executable(q4_real_row_top "${_q4_root}/tests/qwen4moe/gpu_real/q4_real_row_top.cpp")
+      target_include_directories(q4_real_row_top PRIVATE "${_q4_root}/tests/qwen4moe" "${_q4_root}/tests/qwen4moe/gpu")
+      target_link_libraries(q4_real_row_top PRIVATE ${_q4_backend_libs} q4_core)
+      add_test(NAME q4_gpu_test_row_top_device COMMAND q4_real_row_top --skip-if-no-device
+               WORKING_DIRECTORY "${_q4_root}")
+      set_tests_properties(q4_gpu_test_row_top_device PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
     endif()
     if(MAYA_ENABLE_SYCL)
       file(GLOB _q4_sycl_tests CONFIGURE_DEPENDS "${_q4_root}/tests/qwen4moe/sycl/test_*.cpp")
