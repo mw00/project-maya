@@ -60,6 +60,11 @@ struct Options {
     // heads, of the output projection and of every expert's FFN, summed through host-mapped memory (a GPU unlike the
     // next stays alone); tp > 1 runs with threads (--tp 1 --threads off: one host thread, layer split only)
     int tp = 2;
+    bool tp_given = false;            // (--tp on the command line: its width is taken as asked for - the pack's shapes
+                                      // not splitting in it is an error, not a silent fall-back to a narrower width or
+                                      // the layer split; the engine's own default width still falls back, with a log
+                                      // line plus a warning naming the reason, the automatic layout it always was -
+                                      // MAYA_DS4_TP_ERROR=1 makes an asked-for width stop at start instead)
     bool threads = false;             // a host thread per GPU enqueues its layers (the hand-offs host-mapped)
     // prompts in chunks of this many tokens through each layer at once (threads): the GEMMs on the tensor cores, the
     // CPU lane's experts streamed to the GPUs a chunk at a time instead of computed on the host; 0: windows of 16;
@@ -385,6 +390,19 @@ public:
     /// What a saved conversation must match: this engine's version, this model's geometry and files and the drafter's
     /// blocks - a slot naming anything else is not this model's state (a file's .meta says so; slot_load refuses).
     std::string slot_identity() const;
+
+    /// (MAYA_DS4_GRAPHS) graphs on or off from here on in this model, the window counter reset - the same-state
+    /// check (tools and the --graphs-check run): decode a stretch eager, slot_load back, decode it with the graphs
+    /// replaying, the two token streams must be one.  The environment's switch stays what it was: arming here only
+    /// opens what it allowed.
+    void graphs_arm(bool on);
+
+    /// (MAYA_DS4_GRAPHS) the decode windows a graph has run in this model since the last graphs_arm - 0 when the
+    /// switch is off, the shape is not covered, or graphs disarmed.  A same-state check reads it to prove its
+    /// replayed stretch really replayed: a stretch that disarmed midway answers from eager windows alone, and its
+    /// two token streams agreeing says nothing about the graphs (--graphs-check fails on that, rather than print
+    /// IDENTICAL for two eager runs).
+    unsigned graphs_windows() const;
 
     /// The vision tower: the token every position of an image's span carries (-1: no tower).
     int image_token() const;

@@ -407,6 +407,19 @@ struct Vision::Impl {
 
     // C [rows][ldc] F32 (columns [0, N) of it) = X [rows][K] BF16/FP16 . W [N][K]^T BF16/FP16
     bool gemm(const uint8_t* W, int N, int K, const void* X, int rows, float* C, int ldc, std::string& err) {
+#if defined(MAYA_USE_HIP)
+        if (!blas) {
+            const bool ok = fp16 ? k::rdna_gemm_f16_tn((const uint16_t*) W, K, N, K, (const uint16_t*) X, K, rows, C,
+                                                       ldc, 1.0f, 0.0f, s)
+                                 : k::rdna_gemm_bf16_tn((const uint16_t*) W, K, N, K, (const uint16_t*) X, K, rows, C,
+                                                        ldc, 1.0f, 0.0f, s);
+            if (!ok) {
+                err = "vision: rdna_gemm failed";
+                return false;
+            }
+            return true;
+        }
+#endif
         const float one = 1.0f, zero = 0.0f;
         const auto dt = fp16 ? CUDA_R_16F : CUDA_R_16BF;
         VB(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, rows, K, &one, W, dt, K, X, dt, K, &zero,
@@ -418,14 +431,17 @@ struct Vision::Impl {
         if (!Vision::geometry(pk, g, err)) return false;
         dev = dev_;
         VK(cudaSetDevice(dev));
+        bool use_blas = true;
         {
             cudaDeviceProp pr{};
             const char* fv = std::getenv("HY4_VISION_FP16");
             bool need_fp16 = false;
 #if defined(MAYA_USE_HIP)
+            use_blas = k::hip_blas_ok();
             if (cudaGetDeviceProperties(&pr, dev) == cudaSuccess) {
                 need_fp16 = std::strstr(pr.gcnArchName, "gfx906") != nullptr ||
-                            std::strstr(pr.gcnArchName, "gfx10") != nullptr;
+                            std::strstr(pr.gcnArchName, "gfx10") != nullptr ||
+                            (!use_blas && k::rdna_wmma_gpu());
             }
 #else
             (void) pr;
@@ -439,8 +455,10 @@ struct Vision::Impl {
             VK(cudaEventCreateWithFlags(&ev_up[b], cudaEventDisableTiming));
             VK(cudaEventCreateWithFlags(&ev_free[b], cudaEventDisableTiming));
         }
-        VB(cublasCreate(&blas));
-        VB(cublasSetStream(blas, s));
+        if (use_blas) {
+            VB(cublasCreate(&blas));
+            VB(cublasSetStream(blas, s));
+        }
         slot = slot_bytes(g);
         const int D = g.dim, F = g.ff, P = 3 * g.patch * g.patch, O = g.out_dim, M4 = g.merge * g.merge * D;
         auto pre = [&](const uint8_t* src, size_t n, size_t& off) {
@@ -665,7 +683,7 @@ struct Vision::Impl {
         uint16_t* x16 = (uint16_t*) (base + y.x16);
         float* pre = fp(y.pre);
         auto pv = [&](size_t o) { return (float*) ((uint8_t*) pre + o); };
-        VB(cublasSetWorkspace(blas, base + y.ws, kWs));
+        if (blas) { VB(cublasSetWorkspace(blas, base + y.ws, kWs)); }
         VK(cudaMemcpyAsync(pre, pre_h.data(), pre_h.size(), cudaMemcpyHostToDevice, s));
         VK(cudaMemcpyAsync(px, hp.data(), hp.size() * 4, cudaMemcpyHostToDevice, s));
         VK(cudaMemcpyAsync(h, hpos.data(), hpos.size() * 4, cudaMemcpyHostToDevice, s));
@@ -710,7 +728,12 @@ struct Vision::Impl {
         if (!upload(0) || (ns > 1 && !upload(1))) return false;
         const float one = 1.0f, zero = 0.0f;
         // the patch embedding (F32) onto the resampled positions, + its bias: the residual stream
-        VB(cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, D, N, P, &one, pv(o_wpatch), P, px, P, &one, h, D));
+#if defined(MAYA_USE_HIP)
+        if (!blas) {
+            k::rdna_gemm_f32_tn(pv(o_wpatch), P, D, P, px, P, N, h, D, 1.0f, 1.0f, s);
+        } else
+#endif
+        { VB(cublasSgemm(blas, CUBLAS_OP_T, CUBLAS_OP_N, D, N, P, &one, pv(o_wpatch), P, px, P, &one, h, D)); }
         const size_t ND = (size_t) N * D;
         add_bias_kernel<<<blocks_for(ND), 256, 0, s>>>(h, pv(o_bpatch), ND, D);
         // attention's passes: nh heads x qb query rows of scores held at once
@@ -734,15 +757,34 @@ struct Vision::Impl {
                 const int nhh = std::min(nh, g.heads - h0);
                 for (int q0 = 0; q0 < N; q0 += qb) {
                     const int nq = std::min(qb, N - q0);
-                    VB(cublasGemmStridedBatchedEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, nq, hd, &scale,
-                                                  qkv + D + h0 * hd, CUDA_R_32F, 3 * D, hd,
-                                                  qkv + (size_t) q0 * 3 * D + h0 * hd, CUDA_R_32F, 3 * D, hd, &zero,
-                                                  sc, CUDA_R_32F, N, (long long) N * nq, nhh, ct, CUBLAS_GEMM_DEFAULT));
+#if defined(MAYA_USE_HIP)
+                    if (!blas) {
+                        k::rdna_gemm_f32_tn(qkv + D + h0 * hd, 3 * D, N, hd,
+                                            qkv + (size_t) q0 * 3 * D + h0 * hd, 3 * D, nq,
+                                            sc, N, scale, 0.0f, s, nhh, hd, hd, (long long) N * nq);
+                    } else
+#endif
+                    {
+                        VB(cublasGemmStridedBatchedEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, nq, hd, &scale,
+                                                      qkv + D + h0 * hd, CUDA_R_32F, 3 * D, hd,
+                                                      qkv + (size_t) q0 * 3 * D + h0 * hd, CUDA_R_32F, 3 * D, hd, &zero,
+                                                      sc, CUDA_R_32F, N, (long long) N * nq, nhh, ct, CUBLAS_GEMM_DEFAULT));
+                    }
                     softmax_kernel<<<nq * nhh, 256, 0, s>>>(sc, N);
-                    VB(cublasGemmStridedBatchedEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, hd, nq, N, &one,
-                                                  qkv + 2 * D + h0 * hd, CUDA_R_32F, 3 * D, hd, sc, CUDA_R_32F, N,
-                                                  (long long) N * nq, &zero, att + (size_t) q0 * D + h0 * hd,
-                                                  CUDA_R_32F, D, hd, nhh, ct, CUBLAS_GEMM_DEFAULT));
+#if defined(MAYA_USE_HIP)
+                    if (!blas) {
+                        k::rdna_gemm_f32_nn(qkv + 2 * D + h0 * hd, 3 * D, hd, N,
+                                            sc, N, nq,
+                                            att + (size_t) q0 * D + h0 * hd, D, 1.0f, 0.0f, s,
+                                            nhh, hd, (long long) N * nq, hd);
+                    } else
+#endif
+                    {
+                        VB(cublasGemmStridedBatchedEx(blas, CUBLAS_OP_N, CUBLAS_OP_N, hd, nq, N, &one,
+                                                      qkv + 2 * D + h0 * hd, CUDA_R_32F, 3 * D, hd, sc, CUDA_R_32F, N,
+                                                      (long long) N * nq, &zero, att + (size_t) q0 * D + h0 * hd,
+                                                      CUDA_R_32F, D, hd, nhh, ct, CUBLAS_GEMM_DEFAULT));
+                    }
                 }
             }
             to_bf16_kernel<<<blocks_for(ND), 256, 0, s>>>(att, ND, x16, fp16);

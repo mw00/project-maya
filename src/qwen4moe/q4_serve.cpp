@@ -940,11 +940,15 @@ std::vector<std::string> serve_info_lines(const backend & be, const serve_option
                        token_safe(engine_version()).c_str(), token_safe(opt.arch).c_str(),
                        (long long) context_of(be, opt), token_safe(opt.kv).c_str(), std::max(1, bi.n_threads),
                        token_safe(bi.name).c_str()));
+    const bool        par_no_draft = opt.parallel > 1;
+    const std::string spec_str     = par_no_draft ? std::string("none") : token_safe(opt.spec);
+    const bool        mtp_on       = !par_no_draft && opt.mtp;
+    const bool        lookup_on    = !par_no_draft && opt.draft.lookup;
     std::string l = strf("INFO experts=%llu expert_slots=%llu ram_slots=%llu vision=%s spec=%s mtp=%d lookup=%d "
                          "logit_bias=1 starts=1 think_soft=1",
                          (unsigned long long) bi.experts_total, (unsigned long long) bi.experts_vram,
                          (unsigned long long) bi.experts_ram, opt.vision_proj ? "qwen4moe" : "none",
-                         token_safe(opt.spec).c_str(), opt.mtp ? 1 : 0, opt.draft.lookup ? 1 : 0);
+                         spec_str.c_str(), mtp_on ? 1 : 0, lookup_on ? 1 : 0);
     if (opt.vision_proj) {
         // what the server needs to write a picture's tokens and its pixels' size (3.3, serve/qwen4moe_vision.py)
         l += strf(" vision_patch=%d vision_merge=%d vision_min_pixels=%d vision_max_pixels=%d", opt.vision_patch,
@@ -954,7 +958,7 @@ std::vector<std::string> serve_info_lines(const backend & be, const serve_option
                       opt.image_end);
         }
     }
-    if (opt.mtp || opt.draft.lookup) {
+    if (mtp_on || lookup_on) {
         l += strf(" spec_min_p=%s", num(opt.draft.min_p, 3).c_str());
     }
     if (opt.logprobs_max > 0) {

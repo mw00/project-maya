@@ -2712,6 +2712,24 @@ void test_parallel() {
         }
         CHECK(said);
     }
+    // #1661: --parallel > 1 never runs spec_decoder; INFO must advertise spec=none mtp=0 lookup=0
+    {
+        fake_backend be;
+        q4::serve_options o;
+        o.parallel     = 2;
+        o.spec         = "mtp";
+        o.mtp          = true;
+        o.draft.lookup = true;
+        const auto lines = q4::serve_info_lines(be, o);
+        bool found_info = false;
+        for (const auto & line : lines) {
+            if (line.find("spec=none mtp=0 lookup=0") != std::string::npos) {
+                found_info = true;
+                CHECK(line.find("spec_min_p=") == std::string::npos);
+            }
+        }
+        CHECKF(found_info, "parallel > 1 must emit spec=none mtp=0 lookup=0");
+    }
     {
         fake_backend::options bo;
         bo.n_seq_max = 4;

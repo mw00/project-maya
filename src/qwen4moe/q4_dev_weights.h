@@ -121,6 +121,7 @@ struct q4w_tensor {
     bool                    experts = false;     // a 3-D routed expert tensor (per-expert tiers of its layer)
     bool                    dense8  = false;     // raw 2-D BF16 converted at load to T_I8G128 (MAYA_Q4_GPU_DENSE8)
     bool                    bp4_head = false;    // FITQ plain8 output.weight split in-place into [hi4 | lo4] planes
+    bool                    fitq_repack = false; // FITQ stream repacked in-place to warp-tile IMMA order at upload
     bool                    mtp_q4  = false;     // external Q8_0 MTP dense/head converted at load to T_Q4_0
     uint64_t                expert_bytes = 0;    // experts: bytes of one expert (n_out * row_bytes)
     bool                    slots = false;       // experts: per-expert device slots and a table of their pointers
@@ -165,6 +166,7 @@ struct q4w_options {
     bool                  expert_tables_partial = true;
     bool                  dense8        = false;  // convert eligible raw 2-D BF16 dense tensors to T_I8G128 at load
     bool                  bp4_head      = false;  // split FITQ plain8 output.weight in-place into [hi4 | lo4] planes
+    bool                  fitq_repack   = false;  // repack eligible VRAM FITQ tensors into warp-tile IMMA order at upload
     bool                  pin_mtp_vram  = false;  // keep MTP layer routed experts resident in VRAM (Pascal / opt-in)
     bool                  drop_mmap     = false;  // release clean mmap page-cache copies after upload (Pascal / opt-in)
     bool                  mtp_q4        = false;  // convert external Q8_0 MTP dense/head tensors to T_Q4_0 at load

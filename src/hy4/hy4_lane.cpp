@@ -143,6 +143,7 @@ struct Lane::Impl {
     std::atomic<int> node_limit[kMaxNodes]{};
     int n_nodes = 1, caller_node = 0, caller_core = -1;
     uint64_t gen_seq = 0;
+    std::mutex call_mu;   // serializes concurrent callers (e.g. multi-GPU stage_worker threads)
     std::mutex mu;
     std::condition_variable cv;
     const std::function<void(int)>* f = nullptr;
@@ -519,6 +520,7 @@ void Lane::parallel_for_cfg(int n, const std::function<void(int)>& f, const std:
         for (int i = 0; i < n; ++i) f(i);
         return;
     }
+    std::lock_guard<std::mutex> call_lk(p->call_mu);
     if (p->reserve_mode == LaneReserve::kMeasured) p->watch_load(std::chrono::steady_clock::now());
     int masked_workers = 0;
     for (int q = 0; q < p->n_nodes; ++q) {

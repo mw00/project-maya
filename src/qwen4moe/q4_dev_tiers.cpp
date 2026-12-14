@@ -4,6 +4,7 @@
 // hot order and their RAM and drive tiers (see q4_dev_tiers.h).
 
 #include "q4_dev_tiers.h"
+#include "q4_dev_step.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -222,6 +223,110 @@ uint64_t q4_dev_usable(const q4_dev_info & di, uint64_t vram_reserve, const q4::
         u = sub0(di.mem_free, vram_reserve);
     }
     return vram_cap > 0 ? std::min(u, vram_cap) : u;
+}
+
+uint64_t q4_estimate_model_vram(const q4::model & m, int64_t n_ctx, int32_t n_seq_max, const std::string & kv_type,
+                                bool mtp) {
+    const q4::hparams & hp = m.hp();
+    q4w_options         wo;
+    wo.mtp              = mtp;
+    wo.embd             = 0;
+    wo.ram_experts      = UINT64_MAX;
+    const q4w_plan p    = q4w_make_plan(m, wo);
+    uint64_t       w_b  = 0;
+    for (uint64_t x : p.dev_bytes) {
+        w_b += x;
+    }
+    uint32_t kvt = q4::T_F16;
+    if (kv_type == "q8") {
+        kvt = q4::T_Q8_0;
+    } else if (kv_type == "f32") {
+        kvt = q4::T_F32;
+    }
+    const q4_kv_layout kl = q4_plan_kv(hp, 0, (int32_t) hp.n_layer, mtp, kvt);
+    const int64_t      pc = kl.page_cells > 0 ? kl.page_cells : 256;
+    const int64_t      pg = (std::max<int64_t>(n_ctx, 1) + pc - 1) / pc;
+    const uint64_t     kv = kl.page_bytes * (uint64_t) std::max<int32_t>(n_seq_max, 1) * (uint64_t) pg;
+    // Per-model state, QSA indexer keys, verify window, and Tc=2048 prefill scratch margin (~3.5 GiB + kraw).
+    uint64_t n_qsa = 0;
+    for (uint32_t il = 0; il < hp.n_layer; ++il) {
+        if (!hp.is_recr[il] && hp.is_qsa(il)) {
+            ++n_qsa;
+        }
+    }
+    const uint64_t kraw_b =
+        n_qsa * (uint64_t) std::max<int64_t>(n_ctx, 0) * (uint64_t) hp.indexer_head_size * 2ull *
+        (uint64_t) std::max<int32_t>(n_seq_max, 1);
+    const uint64_t margin = (3584ull << 20) + kraw_b;
+    return w_b + kv + margin;
+}
+
+std::vector<int> q4_auto_select_devices(const std::vector<q4_dev_info> & probed, uint64_t need_bytes,
+                                        uint64_t vram_reserve) {
+    if (probed.size() <= 1) {
+        return {0};
+    }
+    uint64_t max_disc = 0;
+    for (const q4_dev_info & d : probed) {
+        if (!d.integrated && d.mem_total > max_disc) {
+            max_disc = d.mem_total;
+        }
+    }
+    auto dev_mem = [&](const q4_dev_info & d) -> uint64_t {
+        const uint64_t base = d.mem_free > 0 ? d.mem_free : d.mem_total;
+        return sub0(base, vram_reserve);
+    };
+    const uint64_t min_peer = std::max<uint64_t>(4ull << 30, max_disc / 4);
+    std::vector<int> cands;
+    for (size_t i = 0; i < probed.size(); ++i) {
+        const q4_dev_info & d = probed[i];
+        const int           id = d.index >= 0 ? d.index : (int) i;
+        if (max_disc >= (4ull << 30)) {
+            if (d.integrated) {
+                continue;
+            }
+            if (d.mem_total < min_peer) {
+                continue;
+            }
+        }
+        if (d.backend == "cuda" && d.cc > 0 && d.cc < 60) {
+            continue;
+        }
+        cands.push_back(id);
+    }
+    if (cands.empty()) {
+        return {0};
+    }
+    auto find_dev = [&](int id) -> const q4_dev_info * {
+        for (size_t i = 0; i < probed.size(); ++i) {
+            const int pid = probed[i].index >= 0 ? probed[i].index : (int) i;
+            if (pid == id) {
+                return &probed[i];
+            }
+        }
+        return nullptr;
+    };
+    // Keep single-GPU unchanged whenever the primary candidate holds the full model + KV.
+    if (const q4_dev_info * d0 = find_dev(cands[0]); d0 != nullptr && dev_mem(*d0) >= need_bytes) {
+        return {cands[0]};
+    }
+    // Otherwise take the smallest prefix of compatible cards whose combined usable VRAM fits (allowing ~1 GiB
+    // extra per additional card for per-device state/scratch/hop buffers), up to all compatible cards.
+    std::vector<int> picked;
+    uint64_t         cap = 0;
+    for (int id : cands) {
+        const q4_dev_info * d = find_dev(id);
+        if (d == nullptr) {
+            continue;
+        }
+        picked.push_back(id);
+        const uint64_t m = dev_mem(*d);
+        cap += (picked.size() == 1) ? m : sub0(m, 1ull << 30);
+        if (cap >= need_bytes) {
+            break;
+        }
+    }
+    return picked.empty() ? std::vector<int>{0} : picked;
 }
 
 std::vector<uint32_t> q4_expert_hot_order(const std::string & path, uint32_t n_planned, uint32_t n_expert) {

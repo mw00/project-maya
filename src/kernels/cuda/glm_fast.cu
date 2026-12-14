@@ -11,6 +11,8 @@
 #include "maya/kernels/exl3.hpp"
 #if defined(MAYA_USE_HIP)
 #include "maya/kernels/glm_expert_bench.hpp"
+#include "maya/kernels/glm_hip_down.hpp"
+#include "maya/kernels/glm_hip_mailbox.hpp"
 #include <cstring>
 #endif
 #include "maya/kernels/glmd_random_route.hpp"   // glm-dsa B15.7
@@ -21,6 +23,7 @@
 #endif
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include "maya/core/glm_ampere_safety.hpp"
 #include "maya/kernels/dp4a.hpp"   // sm_60: __dp4a -> the vmad fallback
 
 #define GGML_COMMON_DECL_CUDA
@@ -34,6 +37,7 @@
 #include <cstdlib>
 #include <cstring>   // glm-dsa: std::memcpy for glmd_mv_dots.cuh's host path (included below, inside the namespace)
 #include <string>
+#include <vector>   // mla_attend_batch's Volta tier: the shared cache as per-row pointer arrays
 
 #if defined(MAYA_USE_HIP)
 // The HC grid exchanges FP32 partials between workgroups. An agent-scope
@@ -3516,6 +3520,248 @@ __device__ __forceinline__ void dsa_select_block(const float* __restrict__ score
     }
 }
 
+// dsa_select's O(n_vis) passes over kSelBlocks resident blocks in ONE launch (MAYA_GLM_DSA_SELECT_MB): a phase each
+// - the four radix passes, the winners' counts and the winner gather - separated by generation barriers (every block
+// adds one a barrier and waits for the phase's count; the small pass state each block computes REDUNDANTLY from the
+// same words, so no block leads another).  The histogram is shared memory a block, its bins added once into this
+// pass's slice of the workspace; the cut scan is a parallel suffix scan of the one-block rule's serial walk; the
+// winners' slots are the number of better keys before them, scanned by pool index exactly as the one block scanned
+// its threads - the cells are the one-block kernel's bit for bit.  Block 0 alone sorts and writes the cells row.  A
+// barrier that never completes (the blocks not all resident - a busy neighbour) gives up after ~1 ms and the block
+// runs the whole one-block select itself: every block converges on the same cells, just slower
+constexpr int kSelBlocks = 32, kSelThreads = 1024, kSelWin = 1024;   // the phases' blocks (all resident: the host
+constexpr int kSelMbMin = 4096;                                     // probes first), their width; the winners
+// ws: the four passes' histogram slices (never zeroed between phases, a pass owns its slice) | the blocks' gt / eq
+// counts | the winners (u64) | the barrier's generation counter (reset at the kernel's ends)
+constexpr int kWsHist = 0, kWsGt = 1024, kWsEq = 1056, kWsWin = 1088, kWsCtr = 3136;
+__device__ __forceinline__ void sel_slice(int n_vis, int& lo, int& hi) {
+    const int chunk = (n_vis + gridDim.x - 1) / gridDim.x;
+    lo = min(n_vis, (int) blockIdx.x * chunk);
+    hi = min(n_vis, lo + chunk);
+}
+// the phase barrier: one arrival a block, released at `want` arrivals; false: gave up (~1 ms - the grid is not all
+// resident, the phases would never finish), the caller runs the whole one-block select itself
+__device__ __forceinline__ bool sel_barrier(unsigned* __restrict__ ws, unsigned want) {
+    __shared__ bool s_gave;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        s_gave = false;
+        __threadfence();
+        atomicAdd(&ws[kWsCtr], 1u);
+        const long long t0 = clock64();
+        int spins = 0;   // (a short plain spin - the phases are microseconds - then the sleeping backoff)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+        while (((volatile unsigned*) ws)[kWsCtr] < want) {
+            if (clock64() - t0 > (1ll << 33)) {
+                s_gave = true;
+                break;
+            }
+        }
+#else
+        while (((volatile unsigned*) ws)[kWsCtr] < want) {
+            if (clock64() - t0 > (1ll << 33)) {
+                s_gave = true;
+                break;
+            }
+            if (++spins < 4096) continue;
+            __nanosleep(64);
+        }
+#endif
+        if (!s_gave) __threadfence();
+    }
+    __syncthreads();
+    return !s_gave;
+}
+__global__ void __launch_bounds__(1024) dsa_sel_mb_kernel(const float* __restrict__ score, int n_vis, int top,
+                                                           int tail_pools, int kpool, int n_sel, int pos,
+                                                           unsigned* __restrict__ ws, int* __restrict__ cells) {
+    constexpr int NT = 1024;
+    __shared__ unsigned s_hist[256], s_tot[256], s_pfx, s_msk;
+    __shared__ int s_nd;
+    __shared__ int s_gt[NT], s_eq[NT], s_scan[2 * kSelBlocks];
+    __shared__ int s_gw[32], s_ew[32];
+    __shared__ unsigned long long s_win[kSelWin];
+    const int tid = threadIdx.x, nb = gridDim.x;
+    // a gave-up block leaves the phases: it zeroes the slices and resets the counter (the passes add into the
+    // slices, so the next call must find them zero - block 0's own end does this on the way out) and runs the whole
+    // one-block select itself - every gave-up block converges on the same cells
+    const auto gave_up = [&]() {
+        if (tid == 0) ws[kWsCtr] = 0u;
+        for (int i = threadIdx.x; i < 4 * 256; i += blockDim.x) ws[kWsHist + i] = 0u;
+        __syncthreads();
+        dsa_select_block(score, n_vis, kpool, tail_pools, n_sel, pos, cells);
+    };
+    // the radix state in shared memory for all to read (the slices hold zeros: the last call left them so)
+    if (tid == 0) {
+        s_pfx = 0u;
+        s_msk = 0u;
+        s_nd = top;
+    }
+    int lo, hi;
+    sel_slice(n_vis, lo, hi);
+    // 1. the cut-off key, a byte at a time: this block's bins of the keys that still match, added into this pass's
+    //    slice; every block scans the same totals itself - the suffix sums find the one-block walk's cut at once
+    for (int p = 0; p < 4; ++p) {
+        const int shift = 24 - 8 * p;
+        const unsigned prefix = s_pfx, mask = s_msk;
+        if (tid < 256) s_hist[tid] = 0u;
+        __syncthreads();
+        for (int i = lo + tid; i < hi; i += NT) {
+            const unsigned k = maya::kernels::dsa::score_key(score[i]);
+            if ((k & mask) == prefix) atomicAdd(&s_hist[(k >> shift) & 255u], 1u);
+        }
+        __syncthreads();
+        if (tid < 256) atomicAdd(&ws[kWsHist + p * 256 + tid], s_hist[tid]);
+        if (!sel_barrier(ws, (unsigned) ((p + 1) * nb))) {
+            gave_up();
+            return;
+        }
+        if (tid < 256) s_tot[tid] = ws[kWsHist + p * 256 + tid];
+        __syncthreads();
+        for (int off = 1; off < 256; off <<= 1) {
+            const unsigned v = tid < 256 && tid + off < 256 ? s_tot[tid + off] : 0u;
+            __syncthreads();
+            if (tid < 256) s_tot[tid] += v;
+            __syncthreads();
+        }
+        const unsigned need_u = (unsigned) s_nd;
+        if (tid < 256 && s_tot[tid] >= need_u && (tid == 255 || s_tot[tid + 1] < need_u)) {
+            s_pfx = prefix | ((unsigned) tid << shift);
+            s_msk = mask | (255u << shift);
+            s_nd = tid == 255 ? (int) need_u : (int) (need_u - s_tot[tid + 1]);
+        }
+        __syncthreads();
+    }
+    const unsigned cut = s_pfx;
+    const int need_eq = s_nd;
+    // 2. the winners' counts, a block's slice each (a warp's into one shared word, the words summed once)
+    if (tid < 32) {
+        s_gw[tid] = 0;
+        s_ew[tid] = 0;
+    }
+    __syncthreads();
+    {
+        int gt = 0, eq = 0;
+        for (int i = lo + tid; i < hi; i += NT) {
+            const unsigned k = maya::kernels::dsa::score_key(score[i]);
+            gt += k > cut;
+            eq += k == cut;
+        }
+        atomicAdd(&s_gw[tid >> 5], gt);
+        atomicAdd(&s_ew[tid >> 5], eq);
+        __syncthreads();
+        if (tid == 0) {
+            int g = 0, e = 0;
+            for (int w = 0; w < 32; ++w) g += s_gw[w], e += s_ew[w];
+            ws[kWsGt + blockIdx.x] = (unsigned) g;
+            ws[kWsEq + blockIdx.x] = (unsigned) e;
+        }
+    }
+    if (!sel_barrier(ws, (unsigned) (5 * nb))) {
+        gave_up();
+        return;
+    }
+    // 3. the blocks' exclusive offsets, both counts inclusive-scanned in shared memory (the halves do not mix)
+    if (tid < kSelBlocks) s_scan[tid] = (int) ws[kWsGt + tid];
+    else if (tid < 2 * kSelBlocks) s_scan[tid] = (int) ws[kWsEq + (tid - kSelBlocks)];
+    __syncthreads();
+    for (int off = 1; off < kSelBlocks; off <<= 1) {
+        int v = 0;
+        if (tid < 2 * kSelBlocks && tid >= off && (tid < kSelBlocks || tid - kSelBlocks >= off))
+            v = s_scan[tid - off];
+        __syncthreads();
+        if (tid < 2 * kSelBlocks) s_scan[tid] += v;
+        __syncthreads();
+    }
+    const int n_gt = s_scan[kSelBlocks - 1];
+    // the bases back where the gather reads them (every block writes the same values: benign)
+    if (tid < kSelBlocks) ws[kWsGt + tid] = (unsigned) (s_scan[tid] - (int) ws[kWsGt + tid]);
+    if (tid >= kSelBlocks && tid < 2 * kSelBlocks)
+        ws[kWsEq + (tid - kSelBlocks)] = (unsigned) (s_scan[tid] - (int) ws[kWsEq + (tid - kSelBlocks)]);
+    // 4. the winners, in pool order: each thread's run's counts scanned as the one block scanned its threads', then
+    //    offset by the block's - the slot each winner lands in is the number of better keys before it either way
+    {
+        const int sub = (hi - lo + NT - 1) / NT;
+        const int tlo = min(hi, lo + tid * sub), thi = min(hi, tlo + sub);
+        int gt = 0, eq = 0;
+        for (int i = tlo; i < thi; ++i) {
+            const unsigned k = maya::kernels::dsa::score_key(score[i]);
+            gt += k > cut;
+            eq += k == cut;
+        }
+        s_gt[tid] = gt;
+        s_eq[tid] = eq;
+        __syncthreads();
+        for (int off = 1; off < NT; off <<= 1) {   // inclusive scans of both counts
+            int a = 0, b = 0;
+            if (tid >= off) {
+                a = s_gt[tid - off];
+                b = s_eq[tid - off];
+            }
+            __syncthreads();
+            s_gt[tid] += a;
+            s_eq[tid] += b;
+            __syncthreads();
+        }
+        unsigned long long* win = (unsigned long long*) (ws + kWsWin);
+        int og = (int) ws[kWsGt + blockIdx.x] + s_gt[tid] - gt;
+        int oe = (int) ws[kWsEq + blockIdx.x] + s_eq[tid] - eq;
+        for (int i = tlo; i < thi; ++i) {
+            const unsigned k = maya::kernels::dsa::score_key(score[i]);
+            const unsigned long long w = ((unsigned long long) k << 32) | (unsigned long long) (~(unsigned) i);
+            if (k > cut) {
+                win[og++] = w;
+            } else if (k == cut) {
+                if (oe < need_eq) win[n_gt + oe] = w;
+                ++oe;
+            }
+        }
+    }
+    if (!sel_barrier(ws, (unsigned) (6 * nb))) {
+        gave_up();
+        return;
+    }
+    // 5. block 0 alone: the winners sorted and the cells row written, one block exactly as the one-block kernel's
+    //    step 3 and tail (the tail at the caller's top_pools, as dsa_select_block's own), then the counter reset
+    if (blockIdx.x != 0) return;
+    {
+        const unsigned long long* win = (const unsigned long long*) (ws + kWsWin);
+        int n2 = 1;
+        while (n2 < top) n2 <<= 1;
+        for (int i = tid; i < n2; i += NT) s_win[i] = i < top ? win[i] : 0ull;
+        __syncthreads();
+        for (int size = 2; size <= n2; size <<= 1)
+            for (int stride = size >> 1; stride > 0; stride >>= 1) {
+                for (int i = tid; i < n2; i += NT) {
+                    const int j = i ^ stride;
+                    if (j > i) {
+                        const unsigned long long a = s_win[i], b = s_win[j];
+                        if ((i & size) == 0 ? a < b : a > b) {
+                            s_win[i] = b;
+                            s_win[j] = a;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        for (int i = tid; i < n_sel; i += NT) cells[i] = -1;
+        __syncthreads();
+        for (int i = tid; i < 4 * 256; i += NT)   // (the next call finds the slices zero, as this one did)
+            ws[kWsHist + i] = 0u;
+        for (int r = tid; r < top; r += NT) {
+            const int p = (int) ~(unsigned) (s_win[r] & 0xffffffffull);
+            for (int m = 0; m < kpool; ++m) cells[r * kpool + m] = p * kpool + m;
+        }
+        if (tid == 0) {
+            for (int m = 0; m < kpool - 1; ++m) {
+                const int cell = n_vis * kpool + m;
+                if (cell <= pos) cells[tail_pools * kpool + m] = cell;
+            }
+            ws[kWsCtr] = 0u;   // the next call's barriers start from zero
+        }
+    }
+}
+
 // One block per head: q_abs = wk_b_h . q_h (kv_lora rows of qk_nope), scores over the selected latents,
 // softmax, ctx, out = wv_b_h . ctx (v_head rows of kv_lora), q8_1 of out.
 __global__ void __launch_bounds__(256) mla_kernel(const float* __restrict__ q, const uint16_t* __restrict__ wk_b,
@@ -4477,10 +4723,31 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
         bad = a.fast && a.d.route_err_d != nullptr ? (*a.d.route_err_d != 0 ? 1 : 0)
                                                    : (a.d.route_error != nullptr && *a.d.route_error != 0 ? 1 : 0);
     // ROUTE_FAST: the FFN input out to the request's slot now (this route's slot: seq is this kernel's to advance),
-    // its PCIe writes beside the selection instead of after the plan - whether or not the CPU lane takes an expert
+    // its PCIe writes beside the selection instead of after the plan - whether or not the CPU lane takes an expert.
+    // When direct GPU-to-GPU peer mailbox is active (peer_req != nullptr), overlap the compact 4.6 KB q8_1 pr->xq
+    // write using coalesced 128-bit uint4 stores instead of the 16 KB FP32 rq->x write.
     if (a.fast) {
-        MoeRequest* rq0 = ring_entry(a.d.ring, *a.d.seq + 1, a.d.ring_n, a.d.ring_stride);
-        for (int e = tid; e < a.n_embd; e += ROUTE_THREADS) rq0->x[e] = a.x[e];
+        if (a.d.peer_req == nullptr) {
+            MoeRequest* rq0 = ring_entry(a.d.ring, *a.d.seq + 1, a.d.ring_n, a.d.ring_stride);
+            for (int e = tid; e < a.n_embd; e += ROUTE_THREADS) rq0->x[e] = a.x[e];
+        }
+#if defined(MAYA_USE_HIP)
+        else if (a.d.peer_xq != nullptr) {
+            auto* pr0 = (maya::kernels::glm_hip_mb::PeerReq*) a.d.peer_req;
+            const int nbytes = (a.n_embd / 32) * 36;
+            if ((nbytes & 15) == 0 && ((((uintptr_t) a.d.peer_xq) | ((uintptr_t) pr0->xq)) & 15u) == 0) {
+                const int n4 = nbytes >> 4;
+                const uint4* xsrc4 = (const uint4*) a.d.peer_xq;
+                uint4* xdst4 = (uint4*) pr0->xq;
+                for (int w = tid; w < n4; w += ROUTE_THREADS) xdst4[w] = xsrc4[w];
+            } else {
+                const int nwords = nbytes >> 2;
+                const unsigned int* xsrc = (const unsigned int*) a.d.peer_xq;
+                unsigned int* xdst = (unsigned int*) pr0->xq;
+                for (int w = tid; w < nwords; w += ROUTE_THREADS) xdst[w] = xsrc[w];
+            }
+        }
+#endif
     }
     __syncthreads();
     // the CPU lane's frequency counts age: every 4096 routes all of them halve (the whole block, before any use)
@@ -4613,10 +4880,24 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
             __threadfence_system();
             rq->seq = seq;
             __threadfence_system();
+#if defined(MAYA_USE_HIP)
+            if (a.d.peer_req != nullptr) {
+                auto* pr = (maya::kernels::glm_hip_mb::PeerReq*) a.d.peer_req;
+                if (a.d.cpu_seq != nullptr) *a.d.cpu_seq = seq | maya::kernels::glm_hip_mb::kSeqNoAddBit;
+                pr->ne = 0;
+                __threadfence_system();
+                pr->seq = seq;
+                __threadfence_system();
+            }
+#endif
         }
         return;
     }
     __shared__ unsigned int s_fetch, s_promo, s_cpu, s_skip;
+    __shared__ int s_pne;
+    __shared__ int s_peer_ok;
+    __shared__ unsigned long long s_pptr[8];
+    __shared__ float s_pw[8];
     __shared__ unsigned long long s_pp[8], s_cs[8];
     __shared__ int s_npf, s_pfid[8];
     __shared__ unsigned long long s_pfptr[8];
@@ -4703,6 +4984,8 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
             inv = (float) (!a.norm_w ? 1.0 : kExt && a.norm_mode == kRouteNormHf ? 1.0 / (sum + 1e-20) : 1.0 / fmax(sum, 6.103515625e-5))   /* glm-dsa B5.1 */;
         }
         unsigned int mask = 0, fetch = 0, promo = 0, cpu = 0, skip = 0;
+        int pne = 0;
+        bool peer_all_helper = (a.d.peer_req != nullptr && a.d.helper_ptr != nullptr && a.d.peer_xq != nullptr);
         // RESIDENT_SKIP_W / _TOPK: the experts the token goes without, wherever they live (not for a token past a wrong
         // draft: that one already leaves out everything it can).  Rank = the weight order, ties by route order.
         unsigned int drop = 0;
@@ -4774,7 +5057,18 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
                 // A helper resident is claimed BEFORE PCIe quotas, promotion or disk skipping.
                 // cpu_src stays zero: the host resolves this key in the helper's own cache.
                 cpu |= 1u << i;
+                if (peer_all_helper) {
+                    const unsigned long long hp = a.d.helper_ptr[key];
+                    if (hp != 0ull && pne < 8) {
+                        s_pptr[pne] = hp;
+                        s_pw[pne] = w;
+                        ++pne;
+                    } else {
+                        peer_all_helper = false;
+                    }
+                }
             } else if (ptr == 0ull) {
+                peer_all_helper = false;
                 src = s_rtab[i];
                 if (src != 0ull && ((host_set >> i) & 1u)) {
                     // to the host: a null plan entry (the expert kernels skip it), no spare, no fetch
@@ -4893,11 +5187,20 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
         }
         *a.d.pf_n = npf;
         s_npf = npf;
+        s_pne = peer_all_helper ? pne : 0;
+        s_peer_ok = peer_all_helper ? 1 : 0;
         const unsigned int seq = *a.d.seq + 1;
         *a.d.seq = seq;
         s_seq = seq;
         *a.d.wait_seq = mask ? seq : 0u;
+#if defined(MAYA_USE_HIP)
+        if (a.d.cpu_seq != nullptr) {
+            if (a.d.peer_req != nullptr && !cpu) *a.d.cpu_seq = seq | maya::kernels::glm_hip_mb::kSeqNoAddBit;
+            else *a.d.cpu_seq = cpu ? seq : 0u;
+        }
+#else
         if (a.d.cpu_seq != nullptr) *a.d.cpu_seq = cpu ? seq : 0u;
+#endif
         *a.d.cpu_flag = 0;
         pt[3] = clock64();   // the prefetch and the sequence
         if (a.prof != nullptr) {
@@ -4919,6 +5222,37 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
         a.d.fetch_src[tid] = on ? s_fsrc[tid] : 0ull;
     }
     MoeRequest* rq = ring_entry(a.d.ring, s_seq, a.d.ring_n, a.d.ring_stride);
+#if defined(MAYA_USE_HIP)
+    if (a.d.peer_req != nullptr) {
+        auto* pr = (maya::kernels::glm_hip_mb::PeerReq*) a.d.peer_req;
+        const int pne_v = s_peer_ok ? s_pne : 0;
+        if (pne_v > 0) {
+            if (!a.fast) {
+                const int nwords = (a.n_embd / 32) * 9;   // sizeof(block_q8_1) == 36 == 9 uint32s
+                const unsigned int* xsrc = (const unsigned int*) a.d.peer_xq;
+                unsigned int* xdst = (unsigned int*) pr->xq;
+                for (int w = tid; w < nwords; w += ROUTE_THREADS) xdst[w] = xsrc[w];
+            }
+            if (tid < 8) {
+                pr->ptr[tid] = tid < pne_v ? s_pptr[tid] : 0ull;
+                pr->w[tid] = tid < pne_v ? s_pw[tid] : 0.0f;
+            }
+        }
+        if (tid == 0) pr->ne = pne_v;
+        __threadfence_system();
+        __syncthreads();
+        if (tid == 0) {
+            pr->seq = s_seq;
+            __threadfence_system();
+        }
+        if (s_peer_ok) {
+            if (tid == 0) s_cpu = 0u;   // handled GPU-to-GPU; fast_service only tracks LFU & processed++
+            __syncthreads();
+        } else if (s_cpu != 0u) {
+            for (int e = tid; e < a.n_embd; e += ROUTE_THREADS) rq->x[e] = a.x[e];
+        }
+    } else
+#endif
     if (s_cpu != 0u && !a.fast)
         for (int e = tid; e < a.n_embd; e += ROUTE_THREADS) rq->x[e] = a.x[e];
     // the request's fields before x: put together in shared memory by thread 0, then out over PCIe in 8-byte words by
@@ -6411,7 +6745,7 @@ bool mv_rdna_device() {
     if (cached_device != device) {
         hipDeviceProp_t prop{};
         if (hipGetDeviceProperties(&prop, device) != hipSuccess) return false;
-        on = std::strncmp(prop.gcnArchName, mode > 0 ? "gfx11" : "gfx115", mode > 0 ? 5 : 6) == 0 ||
+        on = std::strncmp(prop.gcnArchName, "gfx11", 5) == 0 ||
              std::strncmp(prop.gcnArchName, "gfx12", 5) == 0;
         cached_device = device;
         note_mv(device, on);
@@ -6543,7 +6877,9 @@ static bool mv_inputs_ok(const MvJob* jobs, int n, const char* who) {
         const bool fl = j.type == kTypeF32 || j.type == kTypeBF16;
         if (j.type == exl3::kTypeEXL3 ? j.xf != nullptr || j.xq != nullptr : fl ? j.xf != nullptr : j.xq != nullptr)
             continue;
-        std::fprintf(stderr, "glm_fast %s: a type %d job without its %s activations\n", who, j.type,
+        std::fprintf(stderr, "glm_fast %s: job %d of %d (type %d, %d x %d, w %p, xq %p, xf %p) without its %s "
+                             "activations\n",
+                     who, i, n, j.type, j.n_in, j.n_out, j.w, (const void*) j.xq, (const void*) j.xf,
                      fl ? "float" : "q8_1");
         return false;
     }
@@ -6999,12 +7335,21 @@ static int hc_mode(const HcArgs& a, int* cap_rows = nullptr) {
     return mode;
 }
 
-#if defined(MAYA_USE_HIP)
 static bool hc_stream_capturing(cudaStream_t s) {
     cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
     return cudaStreamIsCapturing(s, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone;
 }
+
+static bool hc_coop_graph_allowed() {
+    static const bool allow = [] {
+#if defined(MAYA_USE_HIP)
+        return maya::core::glm_hc_coop_graph_allowed(true, std::getenv("MAYA_GLM_HC_COOP_GRAPH"));
+#else
+        return maya::core::glm_hc_coop_graph_allowed(false, std::getenv("MAYA_GLM_HC_COOP_GRAPH"));
 #endif
+    }();
+    return allow;
+}
 
 // freeze-1447: a grid-wide spin barrier is only sound when the whole grid is coresident - a normal launch
 // guarantees nothing about block scheduling order or SM availability (the residency check above runs once at
@@ -7014,10 +7359,9 @@ static bool hc_stream_capturing(cudaStream_t s) {
 // coresident the launch is refused and we fall back to hc_kernel below, the barrier-free reference path.
 static bool coop_barrier_launch(void const* fn, dim3 grid, void** args, cudaStream_t s, char const* who,
                                 bool is_rows = false) {
-#if defined(MAYA_USE_HIP)
-    // HIP graph capture does not reliably support hipLaunchCooperativeKernel and a failed call invalidates capture.
-    if (hc_stream_capturing(s)) return false;
-#endif
+    // HIP graph capture (and CUDA when MAYA_GLM_HC_COOP_GRAPH=0) routes through hc_kernel instead of
+    // capturing a cooperative grid-barrier launch.
+    if (!hc_coop_graph_allowed() && hc_stream_capturing(s)) return false;
     cudaError_t const err = cudaLaunchCooperativeKernel(fn, grid, dim3(HC_THREADS), args, 0, s);
     if (err == cudaSuccess) return true;
     cudaGetLastError();
@@ -7326,7 +7670,20 @@ void dsa_score(const float* iq, const float* pooled, const float* iw, int key_di
     if (n_pools <= 0) return;
     // the take-two kernel for the callers that ask (the token path, a window's tokens) and under the bench's override
     const bool path = token || g_dsa2_set.load(std::memory_order_acquire);
-    const DsaScore2 t = path ? dsa2_shape() : DsaScore2{};
+    DsaScore2 t = path ? dsa2_shape() : DsaScore2{};
+#if defined(MAYA_USE_HIP)
+    static const bool dsa2_env_set = std::getenv("MAYA_GLM_DSA_SCORE2") != nullptr ||
+                                     (std::getenv("MAYA_GLM_DSA_SCORE_TC") != nullptr &&
+                                      std::atoi(std::getenv("MAYA_GLM_DSA_SCORE_TC")) != 0);
+    if (path && !g_dsa2_set.load(std::memory_order_acquire) && !dsa2_env_set && n_pools >= 512) {
+        // RDNA3 bit-exact take-two default (sl1b2: 3.9x-4.7x faster at 28K-130K ctx, 0-ULP exact)
+        t.on = true;
+        t.qr = false;
+        t.lanes = true;
+        t.p = 1;
+        t.bpc = 2;
+    }
+#endif
     const bool two = t.on && idx_heads == kDsaH && key_dim == kDsaK;
     int dev = 0;
     cudaGetDevice(&dev);
@@ -7343,6 +7700,27 @@ void dsa_score(const float* iq, const float* pooled, const float* iw, int key_di
         launch_check("dsa_score2");
         return;
     }
+    // MAYA_GLM_DSA_SCORE_TC=1 (A/B): this token's scores on the prompt path's FP16 tensor-core scorer (glm_batch's
+    // dsa_score_tc, taken with T = 1: 64 pools a block against the whole 32 x 128 query - the pooled keys read once,
+    // where dsa_score_kernel below re-stages 16 KB of query into every 8 pools' block, most of its time at a long
+    // context).  The pool count the token paths pass IS the batched scorer's causal bound (kpool 1, p0 n_pools - 1);
+    // its own probe falls back to its FP32 kernels on any miss, and MAYA_GLM_DSA_SCORE picks its kernel as on the
+    // prompt path.  The FP16 operands round: near-tied pools may flip in the select
+    static const bool score_tc = [] {
+        const char* v = getenv("MAYA_GLM_DSA_SCORE_TC");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    if (score_tc && idx_heads == 32 && key_dim == 128) {
+        static int said[16] = {};
+        if (dev >= 0 && dev < 16 && !said[dev]) {
+            said[dev] = 1;
+            std::fprintf(stderr, "glm_fast: CUDA%d the decode's indexer scores through the batched tensor-core "
+                                 "scorer (MAYA_GLM_DSA_SCORE_TC)\n", dev);
+        }
+        maya::kernels::glmb::dsa_score(iq, pooled, iw, key_dim, idx_heads, n_pools - 1, 1, 1, n_pools, score,
+                                       n_pools, s);
+        return;
+    }
     const size_t smem = ((size_t) idx_heads * key_dim + idx_heads) * sizeof(float);
     dsa_score_kernel<<<(n_pools + 7) / 8, 256, smem, s>>>(iq, pooled, iw, key_dim, idx_heads, n_pools, score);
     launch_check("dsa_score");
@@ -7357,8 +7735,55 @@ void dsa_score_rows(const DsaScoreRows& a, int n, int key_dim, int idx_heads, cu
     launch_check("dsa_score_rows");
 }
 
+// the multi-block select's workspace (the passes' histogram slices, the blocks' counts, the winners and the barrier
+// counter), per device - one tiny allocation at its first use, zeroed once (the phases zero their own slices; the
+// kernel's two ends reset the counter)
+static unsigned* sel_ws(int dev) {
+    static unsigned* ws[16] = {};
+    if (ws[dev] == nullptr) {
+        const size_t bytes = (size_t) (kWsCtr + 1) * sizeof(unsigned);
+        if (cudaMalloc(&ws[dev], bytes) == cudaSuccess) {
+            cudaMemset(ws[dev], 0, bytes);
+        } else {
+            cudaGetLastError();
+            ws[dev] = nullptr;
+        }
+    }
+    return ws[dev];
+}
+
 void dsa_select(const float* score, int n_vis, int kpool, int top_pools, int n_sel, int pos, int* cells,
                 cudaStream_t s) {
+    // MAYA_GLM_DSA_SELECT_MB=1 (A/B): the O(n_vis) passes over kSelBlocks resident blocks in one launch, where the
+    // one block's single-SM, latency-bound array reads dominate (13.8% of a single-session decode at 62k pools) -
+    // the cells stay the one block's bit for bit.  A small n_vis, a top above the winners' array, no workspace or a
+    // grid that cannot all be resident: the one block, as before (the rows path stays one block a row: its rows run
+    // side by side already)
+    static const bool mb = [] {
+        const char* v = getenv("MAYA_GLM_DSA_SELECT_MB");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    const int top = std::min(top_pools, n_vis);
+    if (mb && n_vis >= kSelMbMin && top <= kSelWin) {
+        int dev = 0;
+        cudaGetDevice(&dev);
+        static int resident[16] = {};   // 0 not probed, 1 all kSelBlocks co-resident, -1 not
+        if (dev >= 0 && dev < 16) {
+            if (resident[dev] == 0) {
+                int act = 0;
+                cudaOccupancyMaxActiveBlocksPerMultiprocessor(&act, dsa_sel_mb_kernel, kSelThreads, 0);
+                cudaGetLastError();
+                resident[dev] = act > 0 && (long long) act * multiprocessors(dev) >= kSelBlocks ? 1 : -1;
+            }
+            unsigned* ws = sel_ws(dev);
+            if (resident[dev] > 0 && ws != nullptr) {
+                dsa_sel_mb_kernel<<<kSelBlocks, kSelThreads, 0, s>>>(score, n_vis, top, top_pools, kpool, n_sel, pos,
+                                                                    ws, cells);
+                launch_check("dsa_select_mb");
+                return;
+            }
+        }
+    }
     dsa_select_kernel<<<1, 1024, 0, s>>>(score, n_vis, kpool, top_pools, n_sel, pos, cells);
     launch_check("dsa_select");
 }
@@ -7643,12 +8068,26 @@ bool mla_attend_batch(const float* q_abs, int64_t q_stride, const uint16_t* lat,
                       cudaStream_t s, bool lat_q8) {
     int dev = 0;
     cudaGetDevice(&dev);
-    if (dev >= 16 || kv_lora != MLA_KV || T < 1 || getenv("MAYA_GLM_MLA1") != nullptr ||
-        !mla_mma_on(dev))
+    if (dev >= 16 || kv_lora != MLA_KV || T < 1 || getenv("MAYA_GLM_MLA1") != nullptr)
         return false;
     int cap = 0;
     float* part = mla_part(dev, n_head, kv_lora, MLA_NC, &cap);
     if (part == nullptr) return false;
+    if (!mla_mma_on(dev)) {
+        // Volta: the v70 rows kernel over the shared cache (as mla_split_attend's second tier) - the window's tokens
+        // are rows of one conversation, so lat is the same and each token its own cells.  A single token stays
+        // mla_decode_v70's SM-count-tuned splits (mla()'s per-token path below this); MAYA_GLM_MLA_ATTN1: that too.
+        // false: the caller's per-token fallback (the window's contract)
+        if (T < 2 || getenv("MAYA_GLM_MLA_ATTN1") != nullptr || !maya::kernels::glmb::mla_rows_v70_ok(kv_lora))
+            return false;
+        std::vector<const uint16_t*> lats((size_t) T, lat);
+        std::vector<const int*> cls((size_t) T);
+        for (int t = 0; t < T; ++t) cls[(size_t) t] = cells + (int64_t) t * c_stride;
+        // the buffer's cap slots are this many tokens' 16 slots each (never resized: mla_part's own minimum is 80)
+        return maya::kernels::glmb::mla_attend_rows_v70(q_abs, q_stride, lats.data(), cls.data(), n_sel, T, n_head,
+                                                        qk_nope, kv_lora, ctx, ctx_stride, part, cap / MLA_NC, s,
+                                                        lat_q8);
+    }
     // tokens a launch: their partials in the buffer at once
     const int G = std::max(1, std::min({T, cap / MLA_NC, kMlaTokMax}));
     for (int t0 = 0; t0 < T; t0 += G) {
@@ -7669,13 +8108,21 @@ size_t mla_rows_part_floats(int n_head, int kv_lora) { return (size_t) MLA_NC * 
 bool mla_rows_ok(int kv_lora) {
     int dev = 0;
     cudaGetDevice(&dev);
-    return dev < 16 && kv_lora == MLA_KV && getenv("MAYA_GLM_MLA1") == nullptr && mla_mma_on(dev);
+    if (dev >= 16 || kv_lora != MLA_KV || getenv("MAYA_GLM_MLA1") != nullptr || getenv("MAYA_GLM_MLA_ATTN1") != nullptr)
+        return false;
+    // the tensor-core attention: sm_80's mma kernel, or Volta's v70 rows kernel (the second tier below)
+    return mla_mma_on(dev) || maya::kernels::glmb::mla_rows_v70_ok(kv_lora);
 }
 
 bool mla_attend_rows(const float* q_abs, int64_t q_stride, const uint16_t* const* lat, const int* const* cells,
                      const int* n_sel, int T, int n_head, int qk_nope, int kv_lora, float* ctx, int64_t ctx_stride,
                      float* part, int part_tokens, cudaStream_t s, bool lat_q8) {
     if (T < 1 || part == nullptr || part_tokens < 1 || !mla_rows_ok(kv_lora)) return false;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (!mla_mma_on(dev))   // Volta: the v70 rows kernel (as mla_split_attend's second tier)
+        return maya::kernels::glmb::mla_attend_rows_v70(q_abs, q_stride, lat, cells, n_sel, T, n_head, qk_nope,
+                                                        kv_lora, ctx, ctx_stride, part, part_tokens, s, lat_q8);
     const int G = std::min(part_tokens, kMlaTokMax);
     for (int t0 = 0; t0 < T; t0 += G) {
         const int nt = std::min(G, T - t0);
@@ -7729,7 +8176,18 @@ static bool mla_split_attend(const float* q_abs, const uint16_t* lat, const int*
                       : nullptr;
     // the take-two kernels on the decode's token path only (and under the bench's override), as dsa_score
     const bool path = token || g_mla2_set.load(std::memory_order_acquire);
-    const MlaAttn2 t2 = path ? mla2_shape() : MlaAttn2{};
+    MlaAttn2 t2 = path ? mla2_shape() : MlaAttn2{};
+#if defined(MAYA_USE_HIP)
+    static const bool mla2_env_set = std::getenv("MAYA_GLM_MLA_ATTN2") != nullptr;
+    if (path && !g_mla2_set.load(std::memory_order_acquire) && !mla2_env_set && n_sel >= 1024) {
+        // RDNA3 bit-exact take-two default (h32lvc: 1.58x faster at n_sel>=1024, 0-ULP exact)
+        t2.on = true;
+        t2.hpb = 32;
+        t2.lanes = true;
+        t2.vec = true;
+        t2.comb = true;
+    }
+#endif
     if (path && part != nullptr && cap >= n_chunks) note_kernel(g_mla2_seen, dev, "mla split attention", mla2_label(t2));
     if (part != nullptr && cap >= n_chunks && t2.on) {
         const size_t smem2 = (size_t) MLA_CHUNK * kv_lora * sizeof(uint16_t) + (size_t) t2.hpb * MLA_CHUNK * sizeof(float);
@@ -8083,6 +8541,19 @@ __global__ void __launch_bounds__(256) rdna_shared_down_kernel(const uint8_t* we
         if (lane == 0) out[row] = v;
     }
 }
+__global__ void __launch_bounds__(256) rdna_shared_down_multi_kernel(const int* skip, const uint8_t* weights, int type,
+                                                                     const block_q8_1* h, unsigned int h_stride,
+                                                                     int n_in, int n_out, float* out,
+                                                                     unsigned int out_stride) {
+    if (skip != nullptr && *skip) return;
+    const int t = (int) blockIdx.y;
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    const int row = (int) blockIdx.x * 8 + wave;
+    if (row < n_out) {
+        const float v = any_row_dot(type, weights, row, h + (size_t) t * h_stride, nullptr, n_in, lane);
+        if (lane == 0) out[(size_t) t * out_stride + row] = v;
+    }
+}
 template<int T, int NW, bool GLOBAL = false, bool LUT = true, bool SPLIT = false,
          bool DIRECT = false, bool WIDE = false, int MINWAVES = 0>
 void launch_expert_gu(const MoeDev& d, int k, int n_embd, int n_ff, float limit, const void* xq, void* hq,
@@ -8111,7 +8582,7 @@ void moe_gate_up(int gu_type, const MoeDev& d_in, int k, int n_embd, int n_ff, f
     MoeDev d = d_in;
     d.skip = g_skip;
 #if defined(MAYA_USE_HIP)
-    const bool tuned = (gu_type == 16 || (gu_type == 22 && gu22_tuned())) && n_embd == 4096 && n_ff == 2048 && rdna3_expert_device(true, gu_type == 22 && gu22_tuned());
+    const bool tuned = (gu_type == 16 || (gu_type == 22 && gu22_tuned())) && (n_embd % 256 == 0) && (n_ff % 32 == 0) && rdna3_expert_device(true, gu_type == 22 && gu22_tuned());
     if (gu_type == 22) note_gu22(tuned, 0);
     if (tuned) {
         // Packed sign expansion, original 16-wave/four-row geometry, grid in LDS.
@@ -8294,6 +8765,18 @@ bool moe_experts_multi(int gu_type, int d_type, const MoeDev& d_in, int k, int n
     auto* H = (block_q8_1*) hq;
     const auto* SD = (const uint8_t*) sh_down;
     const auto* SH = (const block_q8_1*) sh_hq;
+    // Fast path: coalesced-u4 LDS dedup gate_up + dedup down (zero-spill, 0-ULP exact, works for XTX & Halo!)
+    if ((!sh || ext_shared_down_ok(sh_type)) &&
+        maya::kernels::glm_hip_down::supported(d_type, n_embd, n_ff) &&
+        maya::kernels::glm_hip_down::moe_gate_up_dedup(gu_type, d, k, n_embd, n_ff, limit, X, H, s)) {
+        if (sh) {
+            rdna_shared_down_multi_kernel<<<dim3((unsigned) ((n_embd + 7) / 8), (unsigned) T), 256, 0, s>>>(
+                d.skip, SD, sh_type, SH, d.mt_sh_hq_s, n_ff_sh, n_embd, sh_out, d.mt_out_s);
+        }
+        maya::kernels::glm_hip_down::moe_down_multi(d_type, d, k, n_embd, n_ff, down_off, (const block_q8_1*) hq, sh_out, out, s);
+        launch_check("moe_experts_multi HIP dedup");
+        return true;
+    }
     // gate/up: moe_gate_up's kernel for the type, the (expert, token) blocks of a chunk side by side
     const dim3 ggu((unsigned) ((k + (sh ? 1 : 0)) * T), (unsigned) (n_ff / GU_ROWS));
     if (d.mt_dedup != 0 && win_dedup_shape(gu_type, d_type, T, k)) {
@@ -8326,7 +8809,7 @@ bool moe_experts_multi(int gu_type, int d_type, const MoeDev& d_in, int k, int n
         launch_check("moe_experts_multi dedup");
         return true;
     }
-    const bool tuned = (gu_type == 16 || (gu_type == 22 && gu22_tuned())) && n_embd == 4096 && n_ff == 2048 && rdna3_expert_device(true, gu_type == 22 && gu22_tuned());
+    const bool tuned = (gu_type == 16 || (gu_type == 22 && gu22_tuned())) && (n_embd % 256 == 0) && (n_ff % 32 == 0) && rdna3_expert_device(true, gu_type == 22 && gu22_tuned());
     if (gu_type == 22) note_gu22(tuned, 1);
     if (tuned) {
         if (gu_type == 16)
@@ -8346,8 +8829,12 @@ bool moe_experts_multi(int gu_type, int d_type, const MoeDev& d_in, int k, int n
             default: return false;
         }
     }
-    // down: moe_down's kernel for the type, the (row block, token) blocks side by side
+    // down: zero-idle-warp / dedup HIP kernel when supported (0-ULP exact), else fallback moe_down_kernel
     const auto* HC = (const block_q8_1*) hq;
+    if (maya::kernels::glm_hip_down::moe_down_multi(d_type, d, k, n_embd, n_ff, down_off, HC, sh_out, out, s)) {
+        launch_check("moe_experts_multi");
+        return true;
+    }
     if ((d_type == 22 || d_type == 18) && n_embd == 4096 && n_ff == 2048 && rdna3_expert_device(d_type == 22)) {
         if (d_type == 22)
             moe_down_kernel<22, 2, true, true, true, false, true><<<(unsigned) (n_embd / 2 * T), 256, 0, s>>>(
@@ -8579,8 +9066,32 @@ bool moe_win_experts(int gu_type, int d_type, const MoeWin& w, cudaStream_t s, b
     return true;
 }
 
+// (a launch hook a capturing engine (ds4's graphs) installs; undefined - a null - without it: a plain launch.  The
+//  kernel's argument travels by value; the hook takes its address and its size.  Installed through the setter below
+//  rather than a weak symbol, so that both sides build on MSVC too (a weak symbol is GNU-only): the GLM engines that
+//  never install it keep the null and launch as before)
+namespace {
+void (*glmf_launch_hook)(const void* kernel, dim3 grid, dim3 block, size_t smem, cudaStream_t s, const void* arg,
+                         int bytes) = nullptr;
+}  // namespace
+// (ds4's kernels point the hook above at their journaling launch at start - a function a weak variable is not: this
+//  setter's own body only stores the pointer, so the call at moe_win_group still goes through the stored bytes)
+extern "C" void glmf_install_launch_hook(void (*h)(const void*, dim3, dim3, size_t, cudaStream_t, const void*, int)) {
+    glmf_launch_hook = h;
+}
+
 void moe_win_group(const MoeWin& w, cudaStream_t s, bool par) {
-    if (par) moe_win_group_par_kernel<<<1, kWinEnt, 0, s>>>(w);
+    if (glmf_launch_hook != nullptr) {
+        const void* kp = nullptr;
+        if (par) {
+            auto k = &moe_win_group_par_kernel;
+            std::memcpy(&kp, &k, sizeof kp);
+        } else {
+            auto k = &moe_win_group_kernel;
+            std::memcpy(&kp, &k, sizeof kp);
+        }
+        glmf_launch_hook(kp, 1, par ? kWinEnt : 32, 0, s, &w, (int) sizeof(MoeWin));
+    } else if (par) moe_win_group_par_kernel<<<1, kWinEnt, 0, s>>>(w);
     else moe_win_group_kernel<<<1, 32, 0, s>>>(w);
     launch_check("moe_win_group");
 }

@@ -388,6 +388,9 @@ q4_step_builder::q4_step_builder(const q4::model & m, int32_t T_cap, bool mtp, c
                 fail("the PLE cache was made for another table");
             }
         }
+        if (ple_ == nullptr) {
+            prefault_.start(tab_);  // every row of every step comes from the mapping: have it in memory
+        }
     }
     if (opt_.n_slots < 0) {
         fail("n_slots " + std::to_string(opt_.n_slots));
@@ -420,7 +423,8 @@ void put_area(uint8_t * rec, uint32_t off, const void * data, size_t n, size_t c
 
 }  // namespace
 
-q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8_t * rec, bool defer_ple) {
+q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8_t * rec, bool defer_ple,
+                               bool compact) {
     const q4::hparams & hp    = m_.hp();
     const int64_t       T     = in.T;
     const int64_t       E     = hp.n_embd;
@@ -531,7 +535,15 @@ q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8
         }
     }
 
-    // ---- the header
+    // Size the prefix through off_out for the active rows. MTP fields keep their fixed offsets
+    // because the draft graph also reads them via the full-capacity layout.
+    q4_step_layout active = lay_;
+    if (compact && T <= 8 && in.mtp_h == nullptr && !opt_.zero_tail) {
+        auto dims  = lay_.dims;
+        dims.T_cap = (int32_t) T;
+        active     = q4_step_plan(dims);
+    }
+
     q4_step h;
     h.T     = (int32_t) T;
     h.n0    = (int32_t) n0;
@@ -545,31 +557,31 @@ q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8
     }
     h.n_pools       = kpool_ > 0 ? (int32_t) ((n0 + T) / kpool_) : 0;
     h.pool0         = kpool_ > 0 ? (int32_t) (n0 / kpool_) : 0;
-    h.off_tok       = lay_.off_tok;
-    h.off_pin       = lay_.off_pin;
-    h.off_rope      = lay_.off_rope;
-    h.off_rope_pool = lay_.off_rope_pool;
-    h.off_embd      = lay_.off_embd;
-    h.off_ple       = lay_.off_ple;
-    h.off_out       = lay_.off_out;
+    h.off_tok       = active.off_tok;
+    h.off_pin       = active.off_pin;
+    h.off_rope      = active.off_rope;
+    h.off_rope_pool = active.off_rope_pool;
+    h.off_embd      = active.off_embd;
+    h.off_ple       = active.off_ple;
+    h.off_out       = active.off_out;
     h.off_mtp_h     = lay_.off_mtp_h;
     std::memset(rec, 0, q4_step_header_bytes);
     std::memcpy(rec, &h, sizeof h);
 
     // ---- tokens and positions
     {
-        auto * tok = reinterpret_cast<int32_t *>(rec + lay_.off_tok);
+        auto * tok = reinterpret_cast<int32_t *>(rec + h.off_tok);
         for (int64_t i = 0; i < T; ++i) {
             tok[i] = embd ? pp_.embd_tok : in.tokens[i];
         }
-        put_area(rec, lay_.off_tok, tok, (size_t) T * 4, (size_t) Tcap * 4, opt_.zero_tail);
-        put_area(rec, lay_.off_pin, pin_.data(), (size_t) T * 16, (size_t) Tcap * 16, opt_.zero_tail);
+        put_area(rec, h.off_tok, tok, (size_t) T * 4, (size_t) Tcap * 4, opt_.zero_tail);
+        put_area(rec, h.off_pin, pin_.data(), (size_t) T * 16, (size_t) Tcap * 16, opt_.zero_tail);
     }
 
     // ---- RoPE rows and token embeddings (fused parallel pass on opt_.pool for prompt-sized steps)
     {
-        auto *                  rope     = reinterpret_cast<float *>(rec + lay_.off_rope);
-        auto *                  embd_dst = reinterpret_cast<float *>(rec + lay_.off_embd);
+        auto *                  rope     = reinterpret_cast<float *>(rec + h.off_rope);
+        auto *                  embd_dst = reinterpret_cast<float *>(rec + h.off_embd);
         auto *                  mtp_dst  = lay_.dims.mtp_embd ? reinterpret_cast<float *>(rec + lay_.off_mtp_embd) : nullptr;
         const bool              do_tok   = !embd && opt_.tok_rows;
         const bool              do_mtp   = lay_.dims.mtp_embd && do_tok;
@@ -596,17 +608,17 @@ q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8
         } else {
             per_tok(0, T);
         }
-        put_area(rec, lay_.off_rope, rope, (size_t) (T * n_rot) * 4, (size_t) (Tcap * n_rot) * 4, opt_.zero_tail);
+        put_area(rec, h.off_rope, rope, (size_t) (T * n_rot) * 4, (size_t) (Tcap * n_rot) * 4, opt_.zero_tail);
 
-        auto *        pool  = reinterpret_cast<float *>(rec + lay_.off_rope_pool);
+        auto *        pool  = reinterpret_cast<float *>(rec + h.off_rope_pool);
         const int32_t n_new = h.n_pools - h.pool0;
         for (int32_t k = 0; k < n_new; ++k) {
             const q4_cell & c0   = cells[(int64_t) (h.pool0 + k) * kpool_];
             const int32_t   p[4] = { c0.t, c0.y, c0.x, c0.t };
             q4_rope_row(rp_, p, pool + (int64_t) k * n_rot);
         }
-        put_area(rec, lay_.off_rope_pool, pool, (size_t) n_new * (size_t) n_rot * 4,
-                 (size_t) lay_.pools_cap * (size_t) n_rot * 4, opt_.zero_tail);
+        put_area(rec, h.off_rope_pool, pool, (size_t) n_new * (size_t) n_rot * 4,
+                 (size_t) active.pools_cap * (size_t) n_rot * 4, opt_.zero_tail);
 
         size_t n_embd_bytes = 0;
         if (embd) {
@@ -615,7 +627,7 @@ q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8
         } else if (do_tok) {
             n_embd_bytes = (size_t) (T * E) * 4;
         }
-        put_area(rec, lay_.off_embd, embd_dst, n_embd_bytes, (size_t) (Tcap * E) * 4, opt_.zero_tail);
+        put_area(rec, h.off_embd, embd_dst, n_embd_bytes, (size_t) (Tcap * E) * 4, opt_.zero_tail);
         if (lay_.dims.mtp_embd) {
             put_area(rec, lay_.off_mtp_embd, mtp_dst, do_mtp ? (size_t) (T * E) * 4 : 0, (size_t) (Tcap * E) * 4,
                      opt_.zero_tail);
@@ -623,17 +635,18 @@ q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8
     }
 
     // ---- PLE rows through the row cache (q4_dev_ple.h), or straight from the mapped table
+    ple_offset_ = h.off_ple;
     if (lay_.dims.ple && !defer_ple) {
         finish_ple(T, rec);
     }
 
     // ---- the output rows
     {
-        auto * out = reinterpret_cast<int32_t *>(rec + lay_.off_out);
+        auto * out = reinterpret_cast<int32_t *>(rec + h.off_out);
         for (int32_t i = 0; i < in.n_out; ++i) {
             out[i] = in.out ? in.out[i] : (int32_t) (T - in.n_out + i);
         }
-        put_area(rec, lay_.off_out, out, (size_t) in.n_out * 4, (size_t) Tcap * 4, opt_.zero_tail);
+        put_area(rec, h.off_out, out, (size_t) in.n_out * 4, (size_t) Tcap * 4, opt_.zero_tail);
     }
 
     // ---- the MTP input
@@ -645,29 +658,82 @@ q4_step q4_step_builder::build(q4_cells & cells, const q4_step_input & in, uint8
     return h;
 }
 
+void q4_step_builder::predecode_last_ple() {
+    if (!lay_.dims.ple || ple_ != nullptr || rows_.empty() || tab_.head_dim <= 0) {
+        return;
+    }
+    const size_t hd = (size_t) tab_.head_dim;
+    if (pre_row_ids_.empty()) {
+        pre_row_vals_.resize(k_ple_pre_cap * hd);
+        pre_row_ids_.assign(k_ple_pre_cap, UINT32_MAX);
+    }
+    for (uint32_t row : rows_) {
+        const size_t slot = ((size_t) row * 2654435761u) & (k_ple_pre_cap - 1u);
+        if (pre_row_ids_[slot] != row) {
+            q4_ple_decode_row(tab_, row, pre_row_vals_.data() + slot * hd);
+            pre_row_ids_[slot] = row;
+        }
+    }
+}
+
 void q4_step_builder::finish_ple(int64_t T, uint8_t * rec) {
     if (!lay_.dims.ple) {
         return;
     }
-    auto * dst = reinterpret_cast<float *>(rec + lay_.off_ple);
+    auto * dst = reinterpret_cast<float *>(rec + ple_offset_);
     if (ple_ != nullptr) {
         ple_->gather(rows_.data(), rows_.size(), dst, opt_.ple_prefetch, opt_.pool);
     } else {
-        const auto decode = [&](int64_t b, int64_t e) {
-            const size_t hd = (size_t) tab_.head_dim;
-            for (int64_t r = b; r < e; ++r) {
-                q4_ple_decode_row(tab_, rows_[(size_t) r], dst + (size_t) r * hd);
+        const size_t hd = (size_t) tab_.head_dim;
+        if (pre_row_ids_.empty() && hd > 0 && rows_.size() <= 128) {
+            pre_row_vals_.resize(k_ple_pre_cap * hd);
+            pre_row_ids_.assign(k_ple_pre_cap, UINT32_MAX);
+        }
+        std::vector<int64_t> miss;
+        if (!pre_row_ids_.empty() && rows_.size() <= 128) {
+            miss.reserve(rows_.size());
+            for (size_t r = 0; r < rows_.size(); ++r) {
+                const uint32_t row  = rows_[r];
+                const size_t   slot = ((size_t) row * 2654435761u) & (k_ple_pre_cap - 1u);
+                if (pre_row_ids_[slot] == row) {
+                    std::memcpy(dst + r * hd, pre_row_vals_.data() + slot * hd, hd * sizeof(float));
+                } else {
+                    miss.push_back((int64_t) r);
+                }
             }
-        };
-        if (opt_.pool != nullptr && rows_.size() > 64) {
-            opt_.pool->parallel_for((int64_t) rows_.size(), decode, 64);
+            const auto decode_miss = [&](int64_t b, int64_t e) {
+                for (int64_t i = b; i < e; ++i) {
+                    const int64_t r = miss[(size_t) i];
+                    q4_ple_decode_row(tab_, rows_[(size_t) r], dst + (size_t) r * hd);
+                }
+            };
+            if (opt_.pool != nullptr && miss.size() >= 32) {
+                opt_.pool->parallel_for((int64_t) miss.size(), decode_miss, 8);
+            } else if (!miss.empty()) {
+                decode_miss(0, (int64_t) miss.size());
+            }
+            for (int64_t r : miss) {
+                const uint32_t row  = rows_[(size_t) r];
+                const size_t   slot = ((size_t) row * 2654435761u) & (k_ple_pre_cap - 1u);
+                std::memcpy(pre_row_vals_.data() + slot * hd, dst + (size_t) r * hd, hd * sizeof(float));
+                pre_row_ids_[slot] = row;
+            }
         } else {
-            decode(0, (int64_t) rows_.size());
+            const auto decode = [&](int64_t b, int64_t e) {
+                for (int64_t r = b; r < e; ++r) {
+                    q4_ple_decode_row(tab_, rows_[(size_t) r], dst + (size_t) r * hd);
+                }
+            };
+            if (opt_.pool != nullptr && rows_.size() > 64) {
+                opt_.pool->parallel_for((int64_t) rows_.size(), decode, 64);
+            } else {
+                decode(0, (int64_t) rows_.size());
+            }
         }
     }
     const int64_t E    = m_.hp().n_embd;
     const int64_t Tcap = lay_.dims.T_cap;
-    put_area(rec, lay_.off_ple, dst, (size_t) (T * E) * 4, (size_t) (Tcap * E) * 4, opt_.zero_tail);
+    put_area(rec, ple_offset_, dst, (size_t) (T * E) * 4, (size_t) (Tcap * E) * 4, opt_.zero_tail);
 }
 
 bool q4_step_builder::start_ple_async(int64_t T, uint8_t * rec) {
@@ -678,7 +744,7 @@ bool q4_step_builder::start_ple_async(int64_t T, uint8_t * rec) {
         finish_ple(T, rec);
         return false;
     }
-    auto *             dst  = reinterpret_cast<float *>(rec + lay_.off_ple);
+    auto *             dst  = reinterpret_cast<float *>(rec + ple_offset_);
     const q4_ple_table tab  = tab_;
     const uint32_t *   rows = rows_.data();
     const size_t       hd   = (size_t) tab.head_dim;

@@ -1,9 +1,18 @@
-# Intel Arc: the Maya-XS DeepSeek GGUFs on llama.cpp's SYCL backend
+# Intel Arc: native setup and external llama.cpp notes
 
-**This is outside Maya.** Maya's own Intel Arc backend (a preview from v1.1.90) runs Inkling 2 Mini only, not DeepSeek ([#37](https://github.com/mw00/project-maya/issues/37)),
-and we have not tested anything on this page: it is what @Jumbomuffin777 reported in
-[#401](https://github.com/mw00/project-maya/issues/401), written down so others with an Intel Arc card can find it.
-The setup, the dashboard, DSpark drafting and the other Maya features do not run on this path.
+> **Looking for Maya's built-in Intel Arc support?** Run `START-MAYA.bat --backend intel` on Windows or
+> `./maya.sh --backend intel` on Linux through WSL2 (setup picks `--backend intel` automatically on a PC with a
+> discrete Arc A/B-series card and no NVIDIA or supported AMD GPU). Built-in Intel Arc support currently covers
+> **Qwen4-35B-A3B**, **Inkling 2 Mini**, and (experimental) **GLM-5.3-Flash · Maya-XS** and **Hy4-Flash · Maya-XS**.
+> Integrated Intel graphics are not supported. See [README.md](../README.md#install) and [docs/SETUP.md](SETUP.md).
+
+## Maya-XS DeepSeek GGUFs on llama.cpp's SYCL backend (external)
+
+**This section is outside Maya.** Maya's own Intel Arc backend does not run DeepSeek yet
+([#37](https://github.com/mw00/project-maya/issues/37)), and we have not tested anything below: it is what
+@Jumbomuffin777 reported in [#401](https://github.com/mw00/project-maya/issues/401), written down so others with an
+Intel Arc card can find it. The setup, the dashboard, DSpark drafting and the other Maya features do not run on this
+path.
 
 ## What was reported
 

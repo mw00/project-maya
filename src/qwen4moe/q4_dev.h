@@ -162,6 +162,21 @@ class q4_dev_ops {
         (void) out_dev;
         return false;
     }
+    // Optional: the top k (1 .. Q4A_ROW_K) of each of `n_rows` logits rows (`n_vocab` floats each) by (logit
+    // descending, id ascending), as q4a_top entries at out_dev[r * (Q4A_ROW_K + 1) + j], j < k; entry Q4A_ROW_K of a
+    // row holds v = 1 when the row has a NaN or an infinity, else 0. scratch: q4k_row_top_scratch_bytes(n_rows),
+    // out_dev: q4k_row_top_out_bytes(n_rows). false: not offered (the caller copies the rows instead).
+    virtual bool top_rows(const q4_launch & l, const float * logits, int32_t n_rows, int32_t n_vocab, int32_t k,
+                          void * scratch, void * out_dev) {
+        (void) l;
+        (void) logits;
+        (void) n_rows;
+        (void) n_vocab;
+        (void) k;
+        (void) scratch;
+        (void) out_dev;
+        return false;
+    }
     virtual void decode_rows(const q4_launch & l, const q4a_mm & a)    = 0;  // 4.1 (tests): whole rows of a.w into a.y
     virtual void selftest(const q4_launch & l, const q4a_selftest & a) = 0;  // G0 (tests): gpu/q4k_selftest.h
 };
@@ -339,6 +354,7 @@ std::unique_ptr<backend> make_gpu_backend(const model & m, const gpu_backend_opt
 // Its two halves (proposed; G12 defines them): the q4_dev_ops of the linked GPU library, and the device-neutral
 // backend over any q4_dev_ops (q4_dev_backend.cpp), which tests run over the CPU emulation's.
 std::unique_ptr<q4_dev_ops> make_gpu_dev_ops(const gpu_backend_options & opt);
+std::vector<q4_dev_info>    probe_gpu_devices();
 std::unique_ptr<backend>    make_dev_backend(const model & m, const gpu_backend_options & opt,
                                              std::unique_ptr<q4_dev_ops> ops);
 

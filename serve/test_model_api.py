@@ -378,8 +378,8 @@ class OtherQuantsTest(unittest.TestCase):
             self.assertIsNone(maya.model_option(a), ident)
 
     def test_hy4_only_its_published_sizes_on_nvidia(self):
-        """Hy4-Flash: a size is listed once its files are uploaded (the setup's data), on NVIDIA from V100 on - not on
-        AMD or a Mac; pulled by its setup id."""
+        """Hy4-Flash: a size is listed once its files are uploaded (the setup's data), on NVIDIA from V100 on,
+        AMD HIP and Intel Arc - not on a Mac; pulled by its setup id."""
         hy4 = lambda rows: {m["id"]: m for m in rows if m["family"] == "hy4"}   # noqa: E731
         with mock.patch.object(model_pull, "_hy4_downloads", return_value={}):
             self.assertEqual(hy4(self.cat()), {})                              # (nothing uploaded: nothing offered)
@@ -392,11 +392,14 @@ class OtherQuantsTest(unittest.TestCase):
             self.assertEqual(list(got), ["hy4-flash-maya-xs"])                 # (S, M, L: not uploaded)
             self.assertEqual(got["hy4-flash-maya-xs"], {
                 "id": "hy4-flash-maya-xs", "family": "hy4", "name": "Hy4-Flash · Maya-XS", "group": "maya", "by": "Maya",
-                "note": "text only", "installed": False, "size_gb": 78.4})
+                "note": "reads pictures", "installed": False, "size_gb": 78.4})
             self.assertIn("hy4-flash-maya-xs", hy4(self.cat(ccs=(70,))))
             self.assertIn("hy4-flash-maya-xs", hy4(self.cat(ccs=())))          # (no GPU readable: the setup's check says)
             self.assertEqual(hy4(self.cat(ccs=(61,))), {})                     # (Pascal: before maya-hy4's kernels)
-            self.assertEqual(hy4(self.cat("hip", ())), {})
+            self.assertIn("hy4-flash-maya-xs", hy4(self.cat("hip", ())))
+            intel_hy4 = hy4(self.cat("intel", ()))
+            self.assertIn("hy4-flash-maya-xs", intel_hy4)
+            self.assertIn("text only", intel_hy4["hy4-flash-maya-xs"]["note"])
             self.assertEqual(hy4(self.cat("metal", ())), {})
             (self.root / "maya-hy4-flash-maya-xs.json").write_text(json.dumps(
                 {"exe": "maya-hy4", "args": ["--pack", "p"], "installer": {"family": "hy4", "hy4_quant": "maya-xs"}}))
@@ -427,8 +430,9 @@ class OtherQuantsTest(unittest.TestCase):
 
     def test_inkling_2_mini_note(self):
         """Inkling-2-Mini (maya-ik2): Maya's Maya-L among Maya's, unsloth's UD-Q4_K_XL (the setup's file before
-        v1.1.82) under "Other quants" by unsloth; each offered only where the setup runs it - NVIDIA V100 / RTX 20 on,
-        Linux or Windows (never AMD or a Mac); its setup id on the command line; the size the setup's manifest says."""
+        v1.1.82) under "Other quants" by unsloth; offered on NVIDIA V100 / RTX 20 on (Linux or Windows), AMD HIP on
+        Linux, and Intel Arc (not AMD on Windows or a Mac); its setup id on the command line; the size the setup's
+        manifest says."""
         mine, old = "inkling-2-mini-maya-l", "inkling-2-mini-ud-q4_k_xl"
         with mock.patch.object(model_pull.sys, "platform", "linux"):
             c = {m["id"]: m for m in self.cat()}
@@ -439,15 +443,23 @@ class OtherQuantsTest(unittest.TestCase):
             ik = c[old]
             self.assertEqual((ik["family"], ik["group"], ik["by"]), ("ik2", "other", "unsloth"))
             self.assertEqual(ik["name"], "Inkling 2 Mini · unsloth UD-Q4_K_XL")
+            hip_ids = {m["id"] for m in self.cat("hip", ())}
+            intel_rows = {m["id"]: m for m in self.cat("intel", ())}
             for ident in (mine, old):
+                self.assertIn("reads pictures", c[ident]["note"])
                 self.assertIn("an NVIDIA GPU of 8 GB or more", c[ident]["note"])
                 self.assertNotIn(ident, {m["id"] for m in self.cat(ccs=(61,))})   # (Pascal: IK2_MIN_CC)
                 self.assertIn(ident, {m["id"] for m in self.cat(ccs=(70,))})      # (a V100: Volta on)
                 self.assertIn(ident, {m["id"] for m in self.cat(ccs=(70, 89))})
                 self.assertIn(ident, {m["id"] for m in self.cat(ccs=())})       # (not read: the setup says)
-                for backend in ("hip", "metal"):
-                    self.assertNotIn(ident, {m["id"] for m in self.cat(backend, ())})
-        with mock.patch.object(model_pull.sys, "platform", "win32"):   # (Windows + NVIDIA: as on Linux)
+                self.assertIn(ident, hip_ids)                                   # (Linux AMD HIP: supported)
+                self.assertIn(ident, intel_rows)
+                self.assertIn("text only", intel_rows[ident]["note"])
+                self.assertNotIn(ident, {m["id"] for m in self.cat("metal", ())})
+            self.assertIn("glm-maya-xs", intel_rows)
+            self.assertNotIn("glm-maya-s", intel_rows)
+            self.assertNotIn("cyber-frost", intel_rows)
+        with mock.patch.object(model_pull.sys, "platform", "win32"):   # (Windows + NVIDIA: as on Linux; HIP: Linux only)
             self.assertTrue({mine, old} <= {m["id"] for m in self.cat()})
             self.assertFalse({mine, old} & {m["id"] for m in self.cat("hip", ())})
         with mock.patch.object(model_pull.sys, "platform", "darwin"):

@@ -237,14 +237,15 @@ class q4_step_builder {
     const q4_rope_params & rope() const { return rp_; }
     const q4_ple_params &  ple() const { return pp_; }
 
-    // Appends the step's inputs to `cells` and writes its record into rec (layout().bytes bytes, 16-byte aligned;
-    // areas the step does not use are zeroed, so a record depends only on its inputs). Returns the record's header.
+    // Appends the step's inputs to `cells` and writes its record into rec (layout().bytes bytes, 16-byte aligned).
+    // With zero_tail=false, compact can pack short steps: use the returned header's offsets for active fields.
     // Throws q4::error, before changing anything, for inputs it cannot place (T out of range, positions out of
     // order, a token outside the vocabulary, a negative slot or one past q4_step_options::n_slots, q4_step_mtp on a
     // builder made without MTP); a later failure (a PLE row outside the table, a cache error) truncates `cells`
     // back before it is rethrown. The PLE cache must have been made over the model's own table (the constructor
     // checks it).
-    q4_step build(q4_cells & cells, const q4_step_input & in, uint8_t * rec, bool defer_ple = false);
+    q4_step build(q4_cells & cells, const q4_step_input & in, uint8_t * rec, bool defer_ple = false,
+                  bool compact = false);
 
     // Decodes the PLE rows computed by build(..., /*defer_ple=*/true) into rec + off_ple.
     // start_ple_async runs the decode on opt_.pool without blocking when possible (returns true if wait_ple_async must
@@ -252,6 +253,9 @@ class q4_step_builder {
     void finish_ple(int64_t T, uint8_t * rec);
     bool start_ple_async(int64_t T, uint8_t * rec);
     void wait_ple_async(int64_t T, uint8_t * rec);
+    // Pre-decodes the PLE rows computed by the last build(..., /*defer_ple=*/true) into the builder's
+    // small decoded-row cache (e.g. overlapped on CPU while the GPU executes a draft step).
+    void predecode_last_ple();
 
     // One iteration of the MTP draft loop (design 6.4): the record of the draft token `tok` decided at position `pos`
     // by the MTP block, whose memory holds the cells of `mtp_cells` (its size is the record's n0, its positions are
@@ -279,9 +283,14 @@ class q4_step_builder {
     q4_rope_params          rp_;
     q4_ple_params           pp_;
     q4_ple_table            tab_;    // the model's PLE table (resolved once; data nullptr without PLE)
+    q4_ple_prefault         prefault_;  // reads tab_ into the page cache when there is no row cache
     int32_t                 kpool_ = 0;
     std::vector<int32_t>    pin_;    // input positions of the step being built (reused across steps)
     std::vector<uint32_t>   rows_;   // PLE rows of the step being built
+    uint32_t                ple_offset_ = 0;  // destination of rows_, including deferred compact steps
+    static constexpr size_t k_ple_pre_cap = 1024;
+    std::vector<uint32_t>   pre_row_ids_;
+    std::vector<float>      pre_row_vals_;
 };
 
 // ================================================================================================================

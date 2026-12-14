@@ -36,6 +36,30 @@ constexpr int q4k_gdn_fast_nt       = 256;
 constexpr int q4k_gdn_pf_conv_tt    = 16;
 constexpr int q4k_gdn_pf_out_tt     = 4;
 
+Q4_DEV void q4g_ld4_stream(const float * p, bool a16, float & v0, float & v1, float & v2, float & v3) {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    if (a16) {
+        asm volatile("ld.global.nc.L1::no_allocate.v4.f32 {%0,%1,%2,%3}, [%4];"
+                     : "=f"(v0), "=f"(v1), "=f"(v2), "=f"(v3)
+                     : "l"(p));
+        return;
+    }
+#endif
+    q4h_ld4(p, a16, v0, v1, v2, v3);
+}
+
+Q4_DEV void q4g_st4_stream(float * p, bool a16, float v0, float v1, float v2, float v3) {
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+    if (a16) {
+        asm volatile("st.global.cs.v4.f32 [%0], {%1,%2,%3,%4};"
+                     :
+                     : "l"(p), "f"(v0), "f"(v1), "f"(v2), "f"(v3));
+        return;
+    }
+#endif
+    q4h_st4(p, a16, v0, v1, v2, v3);
+}
+
 // Fused prefill conv1d + silu + in-register L2 norm + beta/g (fast mode only, S = 128, dc <= 8, x_raw == nullptr).
 // 1 warp (32 lanes x 4 contiguous channels via float4) per 128-channel head, 8 heads per 256-thread work-group,
 // q4k_gdn_pf_conv_tt = 16 tokens per work-group. Zero shared memory and zero barriers when Q4_WARP >= 32.
@@ -127,22 +151,36 @@ Q4_DEV void q4k_gdn_conv_prep_pf(const q4_item & it, unsigned char * lds, const 
             float xv[4];
             q4h_ld4_v2(a.qkv + (size_t) t * ld + (size_t) c0, qkv_a16, xv[0], xv[1], xv[2], xv[3]);
             float outv[4];
-            Q4_UNROLL
-            for (int k = 0; k < 4; ++k) {
-                float sum = 0.0f;
+            if (dc == 4) {
                 Q4_UNROLL
-                for (int i = 0; i < Q4K_GDN_DC_MAX; ++i) {
-                    if (i < k1) {
-                        sum = sum + win[k][i] * wr[k][i];
-                    } else if (i == k1) {
-                        sum = sum + xv[k] * wr[k][i];
-                    }
+                for (int k = 0; k < 4; ++k) {
+                    float sum = win[k][0] * wr[k][0];
+                    sum       = sum + win[k][1] * wr[k][1];
+                    sum       = sum + win[k][2] * wr[k][2];
+                    sum       = sum + xv[k] * wr[k][3];
+                    outv[k]   = q4g_fast_silu(sum);
+                    win[k][0] = win[k][1];
+                    win[k][1] = win[k][2];
+                    win[k][2] = xv[k];
                 }
-                outv[k] = q4g_fast_silu(sum);
+            } else {
                 Q4_UNROLL
-                for (int i = 0; i + 1 < Q4K_GDN_DC_MAX; ++i) {
-                    if (i < k1) {
-                        win[k][i] = (i + 1 < k1) ? win[k][i + 1] : xv[k];
+                for (int k = 0; k < 4; ++k) {
+                    float sum = 0.0f;
+                    Q4_UNROLL
+                    for (int i = 0; i < Q4K_GDN_DC_MAX; ++i) {
+                        if (i < k1) {
+                            sum = sum + win[k][i] * wr[k][i];
+                        } else if (i == k1) {
+                            sum = sum + xv[k] * wr[k][i];
+                        }
+                    }
+                    outv[k] = q4g_fast_silu(sum);
+                    Q4_UNROLL
+                    for (int i = 0; i + 1 < Q4K_GDN_DC_MAX; ++i) {
+                        if (i < k1) {
+                            win[k][i] = (i + 1 < k1) ? win[k][i + 1] : xv[k];
+                        }
                     }
                 }
             }
@@ -293,7 +331,7 @@ Q4_DEV void q4k_gdn_out_pf(const q4_item & it, unsigned char * lds, const q4a_gd
 // Loops over t = 0 .. st.T - 1 keeping the conv state window in registers.
 template <int NT>
 Q4_DEV void q4k_gdn_conv_prep_t1(const q4_item & it, unsigned char * lds, const q4a_gdn & a) {
-    static_assert(NT == 256, "q4k_gdn_conv_prep_t1: NT is 256");
+    static_assert(NT == 128 || NT == 256, "q4k_gdn_conv_prep_t1: NT is 128 or 256");
     const q4_step & st_rec = *a.seq.step;
     const int       T      = st_rec.T;
     if (T <= 0) {
@@ -311,10 +349,25 @@ Q4_DEV void q4k_gdn_conv_prep_t1(const q4_item & it, unsigned char * lds, const 
     float *       st = (c < cd && k1 > 0) ? q4a_gdn_conv_state(a, st_rec.slot) + (size_t) c * (size_t) k1 : nullptr;
     const float * w  = c < cd ? a.conv_w + (size_t) c * (size_t) dc : nullptr;
     float         w0[Q4K_GDN_DC_MAX];
+    float         cw[Q4K_GDN_DC_MAX];
     Q4_UNROLL
     for (int i = 0; i < Q4K_GDN_DC_MAX; ++i) {
         w0[i] = (st != nullptr && i < k1) ? st[i] : 0.0f;
+        cw[i] = 0.0f;
     }
+    if (w != nullptr) {
+        if (dc == 4 && (((uintptr_t) w & 15u) == 0u)) {
+            q4h_ld4_v2(w, true, cw[0], cw[1], cw[2], cw[3]);
+        } else {
+            Q4_UNROLL
+            for (int i = 0; i < Q4K_GDN_DC_MAX; ++i) {
+                if (i < dc) {
+                    cw[i] = w[i];
+                }
+            }
+        }
+    }
+    const float post = 1.0f / q4_sqrtf(128.0f);
 
     for (int t = 0; t < T; ++t) {
         if (bx == 0 && tid < a.Hv) {
@@ -331,9 +384,9 @@ Q4_DEV void q4k_gdn_conv_prep_t1(const q4_item & it, unsigned char * lds, const 
             Q4_UNROLL
             for (int i = 0; i < Q4K_GDN_DC_MAX; ++i) {
                 if (i < k1) {
-                    sum = sum + w0[i] * w[i];
+                    sum = sum + w0[i] * cw[i];
                 } else if (i == k1) {
-                    sum = sum + xv * w[i];
+                    sum = sum + xv * cw[i];
                 }
             }
             val = q4g_fast_silu(sum);
@@ -355,25 +408,22 @@ Q4_DEV void q4k_gdn_conv_prep_t1(const q4_item & it, unsigned char * lds, const 
         }
 
         if (bx * NT < qk_ch) {
-            float *     red = (float *) lds;
-            const float s16 = q4_sum16(it, val * val);
+            constexpr int NRED = NT / 16;
+            float *       red  = reinterpret_cast<float *>(lds) + ((t & 1) * NRED);
+            const float   s16  = q4_sum16(it, val * val);
             if (q4_lane16(it) == 0) {
                 red[q4_group16(it)] = s16;
             }
             q4_sync(it);
-            const int hbase = (tid >> 7) * 8;
+            const int hbase = (NT == 128) ? 0 : ((tid >> 7) * 8);
             float     ss    = red[hbase];
             Q4_UNROLL
             for (int k = 1; k < 8; ++k) {
                 ss = ss + red[hbase + k];
             }
             const float scale = 1.0f / q4_sqrtf(ss / 128.0f + a.eps / 128.0f);
-            const float post  = 1.0f / q4_sqrtf(128.0f);
             if (c < qk_ch) {
                 a.x[(size_t) t * (size_t) cd + (size_t) c] = (val * scale) * post;
-            }
-            if (t + 1 < T) {
-                q4_sync(it);
             }
         } else if (c < cd) {
             a.x[(size_t) t * (size_t) cd + (size_t) c] = val;
@@ -413,34 +463,51 @@ Q4_DEV void q4k_gdn_scan_t1(const q4_item & it, unsigned char * lds, const q4a_g
     const int  vd  = q4a_gdn_vd(a);
     const bool win = (st_rec.flags & q4_step_window) != 0 && a.st.win != nullptr;
 
-    float *    ks   = (float *) lds;  // [128]
+    float *    ks   = (float *) lds;  // [128] or [4*256] when T <= 4
     float *    qs   = ks + 128;       // [128]
     float *    M    = q4a_gdn_ssm(a, st_rec.slot) + (size_t) row * 128u;
     const bool ma16 = ((uintptr_t) M & 15u) == 0u;
     const int  e0   = 4 * l;
     const int  e1   = 64 + 4 * l;
     float      m0, m1, m2, m3, m4, m5, m6, m7;
-    q4h_ld4(M + e0, ma16, m0, m1, m2, m3);
-    q4h_ld4(M + e1, ma16, m4, m5, m6, m7);
+    q4g_ld4_stream(M + e0, ma16, m0, m1, m2, m3);
+    q4g_ld4_stream(M + e1, ma16, m4, m5, m6, m7);
 
     const float inv_sqrt_s = 1.0f / q4_sqrtf(128.0f);
+    const bool  prestage   = (T <= 4);
+    if (prestage) {
+        for (int t = 0; t < T; ++t) {
+            const float * xt = a.x + (size_t) t * (size_t) cd;
+            float *       kt = ks + t * 256;
+            if (tid < 128) {
+                kt[tid] = xt[kd + kh * 128 + tid];
+            } else {
+                kt[tid] = xt[kh * 128 + (tid - 128)];
+            }
+        }
+        q4_sync(it);
+    }
 
     for (int t = 0; t < T; ++t) {
         const float * xt = a.x + (size_t) t * (size_t) cd;
-        if (tid < 128) {
-            ks[tid] = xt[kd + kh * 128 + tid];
-        } else {
-            qs[tid - 128] = xt[kh * 128 + (tid - 128)];
+        const float * kt = prestage ? (ks + t * 256) : ks;
+        const float * qt = prestage ? (kt + 128) : qs;
+        if (!prestage) {
+            if (tid < 128) {
+                ks[tid] = xt[kd + kh * 128 + tid];
+            } else {
+                qs[tid - 128] = xt[kh * 128 + (tid - 128)];
+            }
+            q4_sync(it);
         }
-        q4_sync(it);
 
         const float eg = q4g_fast_expf(a.g[(size_t) t * (size_t) a.Hv + (size_t) h]);
         const float bt = a.beta[(size_t) t * (size_t) a.Hv + (size_t) h];
         const float vj = xt[2 * kd + h * 128 + j];
 
         float k0, k1, k2, k3, k4, k5, k6, k7;
-        q4h_ld4(ks + e0, true, k0, k1, k2, k3);
-        q4h_ld4(ks + e1, true, k4, k5, k6, k7);
+        q4h_ld4(kt + e0, true, k0, k1, k2, k3);
+        q4h_ld4(kt + e1, true, k4, k5, k6, k7);
 
         m0 = m0 * eg; m1 = m1 * eg; m2 = m2 * eg; m3 = m3 * eg;
         m4 = m4 * eg; m5 = m5 * eg; m6 = m6 * eg; m7 = m7 * eg;
@@ -460,15 +527,15 @@ Q4_DEV void q4k_gdn_scan_t1(const q4_item & it, unsigned char * lds, const q4a_g
         m4 = m4 + k4 * delta; m5 = m5 + k5 * delta; m6 = m6 + k6 * delta; m7 = m7 + k7 * delta;
 
         if (win && t + 1 < T) {
-            float *    Mw  = q4a_gdn_ssm_win(a, t) + (size_t) row * 128u;
+            float *    Mw   = q4a_gdn_ssm_win(a, t) + (size_t) row * 128u;
             const bool wa16 = ((uintptr_t) Mw & 15u) == 0u;
-            q4h_st4(Mw + e0, wa16, m0, m1, m2, m3);
-            q4h_st4(Mw + e1, wa16, m4, m5, m6, m7);
+            q4g_st4_stream(Mw + e0, wa16, m0, m1, m2, m3);
+            q4g_st4_stream(Mw + e1, wa16, m4, m5, m6, m7);
         }
 
         float q0, q1, q2, q3, q4, q5, q6, q7;
-        q4h_ld4(qs + e0, true, q0, q1, q2, q3);
-        q4h_ld4(qs + e1, true, q4, q5, q6, q7);
+        q4h_ld4(qt + e0, true, q0, q1, q2, q3);
+        q4h_ld4(qt + e1, true, q4, q5, q6, q7);
 
         float oacc = q4x_fma(m0, q0, 0.0f);
         oacc       = q4x_fma(m1, q1, oacc);
@@ -482,25 +549,25 @@ Q4_DEV void q4k_gdn_scan_t1(const q4_item & it, unsigned char * lds, const q4a_g
         if (l == 0) {
             a.o[(size_t) t * (size_t) vd + (size_t) h * 128u + (size_t) j] = ov * inv_sqrt_s;
         }
-        if (t + 1 < T) {
+        if (!prestage && t + 1 < T) {
             q4_sync(it);
         }
     }
 
-    q4h_st4(M + e0, ma16, m0, m1, m2, m3);
-    q4h_st4(M + e1, ma16, m4, m5, m6, m7);
+    q4g_st4_stream(M + e0, ma16, m0, m1, m2, m3);
+    q4g_st4_stream(M + e1, ma16, m4, m5, m6, m7);
 }
 
-// Grid: (Hv / 2, T_cap) blocks of 256 threads (2 value heads of 128 per block -> 128 threads/head)
+// Grid: (Hv / (NT/128), T_cap) blocks of NT in {128, 256} threads (1 or 2 value heads of 128 per block)
 template <int NT>
 Q4_DEV void q4k_gdn_out_t1(const q4_item & it, unsigned char * lds, const q4a_gdn & a) {
-    static_assert(NT == 256, "q4k_gdn_out_t1: NT is 256");
+    static_assert(NT == 128 || NT == 256, "q4k_gdn_out_t1: NT is 128 or 256");
     const int t = it.by();
     if (t >= a.seq.step->T) {
         return;
     }
     const int  tid = it.tid();
-    const int  h   = it.bx() * 2 + (tid >> 7);
+    const int  h   = (NT == 128) ? it.bx() : (it.bx() * 2 + (tid >> 7));
     const int  e   = tid & 127;
     const bool on  = h < a.Hv;
     const int  vd  = q4a_gdn_vd(a);
@@ -511,7 +578,7 @@ Q4_DEV void q4k_gdn_out_t1(const q4_item & it, unsigned char * lds, const q4a_gd
         red[q4_group16(it)] = s16;
     }
     q4_sync(it);
-    const int hbase = (tid >> 7) * 8;
+    const int hbase = (NT == 128) ? 0 : ((tid >> 7) * 8);
     float     ss    = red[hbase];
     Q4_UNROLL
     for (int k = 1; k < 8; ++k) {

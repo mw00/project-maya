@@ -5304,6 +5304,9 @@ __global__ void mv_f16_kernel(const uint16_t* __restrict__ W, int N, int K, cons
     if (row >= N) return;
     const uint16_t* w = W + (size_t) row * K;
     float a = 0.0f;
+#ifdef MAYA_USE_SYCL
+#pragma unroll 4
+#endif
     for (int i = lane; i < K; i += 32) a += h2f(w[i]) * x[i];
     a = wsum(a);
     if (lane == 0) y[row] = a;
@@ -5358,6 +5361,9 @@ __global__ void mv_q8p_kernel(const int8_t* __restrict__ q, const uint16_t* __re
                          (float) (int8_t) ((w.y >> 16) & 0xFFu) * xb.z + (float) (int8_t) (w.y >> 24) * xb.w);
         }
     } else
+#endif
+#ifdef MAYA_USE_SYCL
+#pragma unroll 4
 #endif
     for (int it = 0, n_it = K >> 7; it < n_it; ++it) {
         const uint32_t w = __ldg(qr + it * 32 + lane);
@@ -7553,6 +7559,9 @@ mv_q8p_cols_kernel(const int8_t* __restrict__ q, const uint16_t* __restrict__ d,
         }
     } else
 #endif
+#ifdef MAYA_USE_SYCL
+#pragma unroll 4
+#endif
     for (int it = 0, n_it = K >> 7; it < n_it; ++it) {
         uint32_t w[R];
         float dv[R];
@@ -9039,7 +9048,7 @@ void timed(sycl::queue& q, const char* name, F submit) {
     if (P.mode >= 2) q.wait();
     P.add(name, t1 - t0, maya::sycl_compat::Prof::now() - t1);
 }
-constexpr size_t kSubGroups = 16;   // (a work-group's)
+constexpr size_t kSubGroups = 8;   // (a work-group's: 8 SG16 = 128 threads, matches 8 XVEs/Xe-core on Battlemage)
 
 template <int R>
 void gate_up(sycl::queue& q, const uint8_t* const* blob, const int* tok, int S, size_t eb0, const float* x, int C,
@@ -9069,12 +9078,33 @@ void gate_up(sycl::queue& q, const uint8_t* const* blob, const int* tok, int S, 
             for (int v = 0; v < 2; ++v) {
                 const int b = sb + 16 * v;
                 if (b >= nsub) break;
-                float xv[16];
-                for (int i = 0; i < 16; ++i) xv[i] = xt[16 * (size_t) b + i];
+                const float4* x4 = (const float4*) (xt + 16 * (size_t) b);
+                const float4 f0 = x4[0], f1 = x4[1], f2 = x4[2], f3 = x4[3];
+                const float xv[16] = {f0.x, f0.y, f0.z, f0.w, f1.x, f1.y, f1.z, f1.w,
+                                      f2.x, f2.y, f2.z, f2.w, f3.x, f3.y, f3.z, f3.w};
+                const size_t boff = (size_t) (b >> 2) * 36;
+                const int sub_i = b & 3;
+                uint32_t p0[R], q0[R], q1[R];
+#pragma unroll
                 for (int j = 0; j < R; ++j) {
-                    ag[j][v] += blk_dot(wg[j], b, xv);
-                    au[j][v] += blk_dot(wu[j], b, xv);
+                    const uint32_t* pg = (const uint32_t*) (wg[j] + boff);
+                    p0[j] = pg[0];
+                    q0[j] = pg[1 + 2 * sub_i];
+                    q1[j] = pg[2 + 2 * sub_i];
                 }
+#pragma unroll
+                for (int j = 0; j < R; ++j)
+                    ag[j][v] += ue4m3((uint8_t) (p0[j] >> (8 * sub_i))) * sub_dot(q0[j], q1[j], xv);
+#pragma unroll
+                for (int j = 0; j < R; ++j) {
+                    const uint32_t* pu = (const uint32_t*) (wu[j] + boff);
+                    p0[j] = pu[0];
+                    q0[j] = pu[1 + 2 * sub_i];
+                    q1[j] = pu[2 + 2 * sub_i];
+                }
+#pragma unroll
+                for (int j = 0; j < R; ++j)
+                    au[j][v] += ue4m3((uint8_t) (p0[j] >> (8 * sub_i))) * sub_dot(q0[j], q1[j], xv);
             }
         const float sgs = sg ? sg[s] : 1.0f;
         const float sus = su ? su[s] : 1.0f;
@@ -9120,9 +9150,27 @@ void down(sycl::queue& q, const uint8_t* const* blob, int S, size_t off_down, co
             for (int v = 0; v < 2; ++v) {
                 const int b = sb + 16 * v;
                 if (b >= nsub) break;
+                const uint32_t* h2 = (const uint32_t*) (ht + 16 * (size_t) b);
                 float xv[16];
-                for (int i = 0; i < 16; ++i) xv[i] = h2f(ht[16 * (size_t) b + i]);
-                for (int j = 0; j < R; ++j) a[j][v] += blk_dot(w[j], b, xv);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const uint32_t hw = h2[i];
+                    xv[2 * i] = h2f((uint16_t) (hw & 0xFFFFu));
+                    xv[2 * i + 1] = h2f((uint16_t) (hw >> 16));
+                }
+                const size_t boff = (size_t) (b >> 2) * 36;
+                const int sub_i = b & 3;
+                uint32_t dp0[R], dq0[R], dq1[R];
+#pragma unroll
+                for (int j = 0; j < R; ++j) {
+                    const uint32_t* pd = (const uint32_t*) (w[j] + boff);
+                    dp0[j] = pd[0];
+                    dq0[j] = pd[1 + 2 * sub_i];
+                    dq1[j] = pd[2 + 2 * sub_i];
+                }
+#pragma unroll
+                for (int j = 0; j < R; ++j)
+                    a[j][v] += ue4m3((uint8_t) (dp0[j] >> (8 * sub_i))) * sub_dot(dq0[j], dq1[j], xv);
             }
         for (int j = 0; j < R; ++j) {
             float v = a[j][0] + a[j][1];
