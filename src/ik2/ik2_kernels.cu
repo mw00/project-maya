@@ -4313,12 +4313,26 @@ template <> struct IqFast<kIQ2_XS> { static constexpr int B = 74, TAB = 1024; };
 template <> struct IqFast<kIQ1_S> { static constexpr int B = 50, TAB = 2048; };
 template <> struct IqFast<kIQ1_M> { static constexpr int B = 56, TAB = 2048; };
 
-template <int TY>
+// IQ2_XXS's grid is {8, 25, 43}; their low two bits select the bytes of their exact BF16 encodings.
+// Store two BF16 magnitudes per word in the block's shared table.
+__device__ __forceinline__ uint2 iq2_bf16_pairs(uint32_t grid) {
+    const uint32_t codes = (grid & 3u) | ((grid >> 4) & 0x30u) |
+                           ((grid >> 8) & 0x300u) | ((grid >> 12) & 0x3000u);
+    const uint32_t lo = __byte_perm(0x2c00c800u, 0, codes);
+    const uint32_t hi = __byte_perm(0x42414141u, 0, codes);
+    return make_uint2(__byte_perm(lo, hi, 0x5140u), __byte_perm(lo, hi, 0x7362u));
+}
+
+template <int TY, bool BF16Grid = false>
 __device__ __forceinline__ void iqf_load_tab(uint32_t* tab) {
     const uint32_t* src = TY == kIQ2_XXS ? (const uint32_t*) ik2_iq::dev::iq2xxs_grid
                         : TY == kIQ2_XS  ? (const uint32_t*) ik2_iq::dev::iq2xs_grid
                                          : (const uint32_t*) ik2_iq::dev::iq1s_grid_gpu;
-    for (int i = threadIdx.x; i < IqFast<TY>::TAB; i += blockDim.x) tab[i] = __ldg(src + i);
+    for (int i = threadIdx.x; i < IqFast<TY>::TAB; i += blockDim.x) {
+        const uint32_t value = __ldg(src + i);
+        if constexpr (BF16Grid) reinterpret_cast<uint2*>(tab)[i] = iq2_bf16_pairs(value);
+        else tab[i] = value;
+    }
 }
 // 8 bytes at a 2-byte aligned address: the aligned words around them shifted into place (nothing read past them)
 __device__ __forceinline__ uint2 iqf_ld8(const uint8_t* q) {
@@ -4372,6 +4386,14 @@ __device__ __forceinline__ float iqf_sdot4(uint32_t sw, const float4 x) {
     const float f2 = (float) (int8_t) (sw >> 16), f3 = (float) (int8_t) (sw >> 24);
     return ((__fmul_rn(f0, x.x) + __fmul_rn(f1, x.y)) + __fmul_rn(f2, x.z)) + __fmul_rn(f3, x.w);
 }
+__device__ __forceinline__ float iq2_bf16_sdot4(uint2 magnitude, uint32_t signs, const float4 x) {
+    const uint32_t sign_bytes = ((signs & 15u) * 0x00204081u) & 0x01010101u;
+    const uint32_t v01 = magnitude.x ^ __byte_perm(sign_bytes << 7, 0, 0x1404u);
+    const uint32_t v23 = magnitude.y ^ __byte_perm(sign_bytes << 7, 0, 0x3424u);
+    const float f0 = __uint_as_float(v01 << 16), f1 = __uint_as_float(v01 & 0xffff0000u);
+    const float f2 = __uint_as_float(v23 << 16), f3 = __uint_as_float(v23 & 0xffff0000u);
+    return ((__fmul_rn(f0, x.x) + __fmul_rn(f1, x.y)) + __fmul_rn(f2, x.z)) + __fmul_rn(f3, x.w);
+}
 // iq1_dot4 of 4 nibbles q4 (one a byte, 0..2): value (q - 1) + d8 is the float with top bytes ta / tb's byte q (d8's
 // sign picks the pair); iq1_dot4's multiply-adds as it compiles
 __device__ __forceinline__ float iqf_v1(uint32_t m4, int k, uint32_t ta, uint32_t tb) {
@@ -4383,16 +4405,22 @@ __device__ __forceinline__ float iqf_dot4_1(uint32_t q4, uint32_t ta, uint32_t t
                      __fmaf_rn(iqf_v1(m4, 1, ta, tb), x.y, __fmul_rn(iqf_v1(m4, 0, ta, tb), x.x))));
 }
 // sub32_dot's value of a sub-block from its words
-template <int TY>
+template <int TY, bool BF16Grid = false>
 __device__ __forceinline__ float iqf_dot(const IqfRaw& r, const float4 (&xv)[8], const uint32_t* tab) {
     if constexpr (TY == kIQ2_XXS) {
         const float d = iqf_h2f(r.c);
         float a = 0.0f;
 #pragma unroll
         for (int l = 0; l < 4; ++l) {
-            const uint2 g = ((const uint2*) tab)[(r.a >> (8 * l)) & 0xFFu];
+            const uint32_t index = (r.a >> (8 * l)) & 0xFFu;
             const uint32_t sg = iq_signs8((r.b >> (7 * l)) & 127u);
-            a += iqf_sdot4(iqf_sgn4(g.x, sg), xv[2 * l]) + iqf_sdot4(iqf_sgn4(g.y, sg >> 4), xv[2 * l + 1]);
+            if constexpr (BF16Grid) {
+                const auto* grid = reinterpret_cast<const uint2*>(tab) + 2 * index;
+                a += iq2_bf16_sdot4(grid[0], sg, xv[2 * l]) + iq2_bf16_sdot4(grid[1], sg >> 4, xv[2 * l + 1]);
+            } else {
+                const uint2 g = reinterpret_cast<const uint2*>(tab)[index];
+                a += iqf_sdot4(iqf_sgn4(g.x, sg), xv[2 * l]) + iqf_sdot4(iqf_sgn4(g.y, sg >> 4), xv[2 * l + 1]);
+            }
         }
         return d * (0.5f + (float) (r.b >> 28)) * 0.25f * a;
     } else if constexpr (TY == kIQ2_XS) {
@@ -4480,16 +4508,16 @@ experts_iq_gu_kernel(const uint8_t* const* blob, const int* tok, size_t eb0, con
         f2h(gcap * tanhf(g / gcap) * (1.0f / (1.0f + expf(-g))) * ucap * tanhf(u / ucap));
 }
 // down: a warp a row
-template <int TY, int W>
+template <int TY, int W, bool BF16Grid = false>
 __global__ void __launch_bounds__(W * 32)
 experts_iq_down_kernel(const uint8_t* const* blob, size_t off_down, const uint16_t* hin, int C, int F, size_t rb,
                        float* y) {
     MAYA_SHARED_DYN(float, sm);
     uint32_t* tab = (uint32_t*) sm;
-    float* xs = sm + IqFast<TY>::TAB;
+    float* xs = sm + IqFast<TY>::TAB * (BF16Grid ? 2 : 1);
     const int s = blockIdx.y;
     if ((uintptr_t) blob[s] <= 1u) return;
-    iqf_load_tab<TY>(tab);
+    iqf_load_tab<TY, BF16Grid>(tab);
     load_xs_f16(hin + (size_t) s * F, F, xs);
     __syncthreads();
     const int lane = threadIdx.x & 31, r = blockIdx.x * W + (threadIdx.x >> 5);
@@ -4504,7 +4532,7 @@ experts_iq_down_kernel(const uint8_t* const* blob, size_t off_down, const uint16
         if (sb + 32 < nsb) n = iqf_load<TY>(w, sb + 32);
         float4 xv[8];
         load_xv8(xs + sb * 36, xv);
-        a = __fadd_rn(a, iqf_dot<TY>(c, xv, tab));
+        a = __fadd_rn(a, iqf_dot<TY, BF16Grid>(c, xv, tab));
         c = n;
     }
 #pragma unroll
@@ -9111,6 +9139,16 @@ template <int TY>
 static void launch_iq_down_t(const uint8_t* const* blob, int S, size_t off_down, const uint16_t* h, int C, int F,
                              float* y, cudaStream_t s) {
     constexpr int W = 16;
+    if constexpr (TY == kIQ2_XXS) {
+        static const char* option = getenv("IK2_IQ2_DOWN_BF16_GRID");
+        static const bool enabled = option && atoi(option);
+        if (enabled && C == 4608 && F == 2304 && S == 8) {
+            MAYA_LAUNCH_DYN(dim3((unsigned) ((C + W - 1) / W), (unsigned) S), W * 32,
+                (2 * IqFast<TY>::TAB + xp_floats(F)) * 4, s, experts_iq_down_kernel<TY, W, true>)(
+                blob, off_down, h, C, F, mv_row_bytes(TY, F), y);
+            return;
+        }
+    }
     MAYA_LAUNCH_DYN(dim3((unsigned) ((C + W - 1) / W), (unsigned) S), W * 32,
                                     (IqFast<TY>::TAB + xp_floats(F)) * 4, s, experts_iq_down_kernel<TY, W>)(blob, off_down, h, C, F,
                                                                                mv_row_bytes(TY, F), y);
