@@ -103,8 +103,8 @@ void q4g_pf_check();
 void q4g_fitq_mm(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_t scratch_floats, const q4_gpu_caps * caps,
                  bool fast);
 void q4g_fitq_mm_fast_swiglu_bf16(q4g_stream_t s, const q4a_mm & a, float * scratch, uint64_t scratch_floats,
-                                  const q4_gpu_caps * caps, int32_t tile_max = 64, bool contig_act = false,
-                                  bool * out_contig_y = nullptr);
+                                  const q4_gpu_caps * caps, int32_t tile_max, bool contig_act,
+                                  bool * out_contig_y);
 bool q4g_fitq_v70_tile128_ok(const q4a_moe & a, const q4_gpu_caps * caps);
 bool q4g_fitq_imma_tile128_ok(const q4a_moe & a, const q4_gpu_caps * caps);
 #if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
