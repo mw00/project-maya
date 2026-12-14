@@ -779,7 +779,8 @@ class DeepSeek1214Tokenization(_CleanToolOrders):
         class _DS1214Tok(ByteTokenizer):
             SPECIALS = specials
             special_tokens = {s: 256 + k for k, s in enumerate(specials)}
-            special_ids = {"eos": 256 + specials.index("<｜end▁of▁sentence｜>")}
+            eos_id = 256 + specials.index("<｜end▁of▁sentence｜>")
+            special_ids = {"eos": eos_id}
 
         tok = _DS1214Tok()
         tpl = ChatTemplate(ROOT / "tools/ds4/chat_template.jinja")
