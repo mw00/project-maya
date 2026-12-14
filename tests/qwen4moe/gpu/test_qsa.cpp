@@ -213,9 +213,11 @@ Q4T_CASE(qsa_snap_prev_multiturn) {
             // Turn 1: n0 tokens (st.n0 % kp != 0)
             const std::vector<int32_t> pos1_r = q4t::random_step(ref, r1, n0);
             const std::vector<int32_t> pos1_g = q4t::random_step(got, r2, n0);
+            ref.kraw.up();
             ref.begin_step(n0, pos1_r, nullptr, nullptr);
             ref.run_device(n0, q4a_attn_ta);
             ref.n0 += n0;
+            got.kraw.up();
             got.begin_step(n0, pos1_g, nullptr, nullptr);
             got.run_device(n0, q4a_attn_ta);
             got.n0 += n0;
@@ -229,6 +231,7 @@ Q4T_CASE(qsa_snap_prev_multiturn) {
             ref.run_device(T - 1, q4a_attn_ta);
             ref.n0 += T - 1;
 
+            got.kraw.up();
             got.begin_step(T, pos2_g, nullptr, nullptr);
             q4t::mirror<uint8_t> snap;
             snap.alloc((size_t) got.slot_bytes);
