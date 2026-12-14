@@ -1336,7 +1336,9 @@ class dev_backend final : public q4::backend {
                 } snap_scope{parts_[0].f.snap_prev};
                 int64_t seg_end = seg_end_raw;
                 if (n_dev_ == 1 && !opt_.repeatable && !all && !opt.verify_window && !can_pipe &&
-                    parts_[0].di.backend == "cuda" && !parts_[0].di.integrated && snap_i + 1 == opt.snap_at.size() &&
+                    parts_[0].di.backend == "cuda" && !parts_[0].di.integrated &&
+                    (parts_[0].di.caps.has_sm80_mma || parts_[0].di.caps.has_hmma1688) &&
+                    snap_i + 1 == opt.snap_at.size() &&
                     seg_end_raw == in.n - 1 && (in.n - done) <= cap && (in.n - done) > 8 &&
                     !parts_[0].f.host_sel && !lane_step(parts_[0], (int32_t) (in.n - done)) &&
                     parts_[0].f.prefill != 0 && !parts_[0].f.ablate && tap_ids_.empty() &&
