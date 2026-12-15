@@ -75,3 +75,14 @@ At 131,072 tokens, storage for one full-attention layer fell from 256 to 203.5 M
 Alternating two independent 65,536-token caches gave 107.77 → 87.20 µs on the inner GPU and 109.30 → 88.21 µs on the outer GPU. That replay increased the working set beyond one cache and retained a 19% reduction in attention latency.
 
 This comparison includes scale storage and measures packing in addition to attention latency. The [Ozaki II study](https://arxiv.org/html/2609.37693v1#S8) discusses the effect of preprocessing and output passes on low-precision kernel end-to-end cost.
+
+## Active checkpoint sharing and incremental reservation
+
+The source writer began a 16,432-token prompt, then a second request extended that prompt while the first was decoding. Both requests carried a 1,015,000-token output limit, and their actual outputs were 752 and 149 tokens. The control reserved the full output allowance and ran one writer at a time. The candidate reserved prompts first and increased the reservations at physical page boundaries.
+
+| Configuration | Peak writers | Second writer time to first token | Second writer cached prompt |
+| --- | ---: | ---: | ---: |
+| Parked checkpoint sharing, full output reservation | 1 | 8.126 s | 16,432 tokens |
+| Active checkpoint sharing, incremental reservation | 2 | 0.432 s | 16,432 tokens |
+
+The candidate returned the same two outputs by SHA-256. Its engine forked from the active 16,432-token checkpoint, sharing four complete 4 MiB pages per full-attention K or V tensor. A separate cold 20,218-token request generated 752 tokens and crossed its 20,480-token reservation boundary successfully.
