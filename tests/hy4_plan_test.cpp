@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -280,6 +281,19 @@ int main() {
         for (size_t n : {1, 2, 3})
             for (const hy4::ChunkTry& t : {split, tp2, helper, pictures})
                 CHECK(hy4::chunk_keep("1", n, t) == 2048 && hy4::chunk_keep("0", n, t) == 0);
+    }
+    {   // the helper split's graphs: a text, a picture, the text again - three lookups, two graphs; any other part differs too
+        std::map<hy4::HsGraphKey, int> graphs;
+        int made = 0;
+        auto graph = [&](const hy4::HsGraphKey& k) {
+            auto it = graphs.find(k);
+            return it != graphs.end() ? it->second : (graphs[k] = ++made);
+        };
+        const int text = graph({1, 1, 64, false}), picture = graph({1, 1, 64, true});
+        CHECK(text != picture && graph({1, 1, 64, false}) == text && made == 2);
+        CHECK(graph({1, 1, 64, true}) == picture && made == 2);
+        graph({2, 1, 64, true}), graph({1, 0, 64, true}), graph({1, 1, 128, true});
+        CHECK(made == 5 && graph({1, 1, 64, true}) == picture && graph({1, 1, 64, false}) == text);
     }
 #if defined(__unix__)
     {   // HY4_STREAM_DMA's pages: registered only where the RAM keeps its headroom (a PC of 48 GB, Hy4-flash Maya-S)

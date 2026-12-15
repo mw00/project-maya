@@ -18,6 +18,7 @@
 #include <string>
 #include <vector>
 
+#include "hy4_mrope.hpp"
 #include "hy4_vision.hpp"
 
 namespace hy4 {
@@ -242,6 +243,9 @@ public:
     void vision_reads(long long& lent, long long& own) const;
     bool encode_image(const uint8_t* rgb, int width, int height, std::vector<float>& rows, std::string& err);
     void set_images(std::vector<Image> images);
+    /// All pictures of the context's tokens (those the caches hold too), in order of their start: the rotary positions
+    /// follow from them (hy4_mrope.hpp).  Set before a request's first forward, {} for a text; kept until the next call.
+    bool set_pictures(std::vector<PicSpan> pics, std::string& err);
 
 private:
     struct Impl;

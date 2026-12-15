@@ -480,7 +480,9 @@ bool read_pics(const std::string& path, std::vector<Pic>& v, std::string& err) {
             err = path + ": picture " + std::to_string(i) + " is cut short";
             return false;
         }
-        uint64_t h = 1469598103934665603ull;
+        // (the rows behind a picture depend on HY4_MROPE too: a conversation kept in a folder by an older build, or with
+        //  the other setting, does not match from its first picture on)
+        uint64_t h = 1469598103934665603ull ^ (hy4::mrope_on() ? 0x6d726f7065ull : 0x31642d706f73ull);
         auto mix = [&](const uint8_t* b, size_t k) {
             for (size_t j = 0; j < k; ++j) h = (h ^ b[j]) * 1099511628211ull;
         };
@@ -539,6 +541,16 @@ bool picture_rows(hy4::Model& m, const std::vector<Pic>& pics, const std::vector
             return false;
         }
     return true;
+}
+
+// the pictures' token blocks (a newline token ends each row), in order of their start: Model::set_pictures
+std::vector<hy4::PicSpan> spans_of(const hy4::Model& m, const std::vector<Pic>& pics) {
+    std::vector<hy4::PicSpan> v;
+    const hy4::VisionGeo* vg = m.vision();
+    for (const Pic& q : pics)
+        if (vg) v.push_back({(int64_t) q.start, q.height / vg->factor(), q.width / vg->factor() + 1});
+    std::sort(v.begin(), v.end(), [](const hy4::PicSpan& a, const hy4::PicSpan& b) { return a.start < b.start; });
+    return v;
 }
 
 // A row's next-token distribution, as mm3::sample::dist gives it, without a copy of the whole row where it is not
@@ -1310,7 +1322,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             std::vector<hy4::Model::Image> rows;
             const int itok = m.vision() ? m.vision()->image_token : -1;
             const bool any = !pics.empty() || (itok >= 0 && std::find(r.ids.begin(), r.ids.end(), itok) != r.ids.end());
-            if (any && !picture_rows(m, pics, r.ids, from, rows, err)) {
+            if ((any && !picture_rows(m, pics, r.ids, from, rows, err)) || !m.set_pictures(spans_of(m, pics), err)) {
                 std::printf("ERR %s\n", err.c_str());
                 done_cancel(r.ids.size());
                 state.clear();   // (the caches' pictures are no longer known)
@@ -2380,7 +2392,8 @@ int main(int argc, char** argv) {
         std::vector<Pic> pics;
         std::vector<hy4::Model::Image> rows;
         const double ti = now();
-        if (!read_pics(images, pics, err) || !picture_rows(m, pics, ids, 0, rows, err)) {
+        if (!read_pics(images, pics, err) || !picture_rows(m, pics, ids, 0, rows, err) ||
+            !m.set_pictures(spans_of(m, pics), err)) {
             std::fprintf(stderr, "maya-hy4: %s\n", err.c_str());
             return 1;
         }

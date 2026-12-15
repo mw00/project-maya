@@ -262,6 +262,20 @@ inline int chunk_keep(const char* env, size_t gpus, const ChunkTry& ref) {
     return kNvBuild && gpus == 2 && ref.tp >= 0 && ref.tp <= 1 && !ref.vision ? 2048 : 0;
 }
 
+/// The helper split's recorded graphs of token windows (HY4_HS_GRAPH): what a graph is recorded for. `mr`: pictures before
+/// the window, whose table of rotary positions is an argument of the recorded kernels (without pictures they have none).
+/// Another picture is the same key: the table is rewritten in place.
+struct HsGraphKey {
+    int T = 0, want = 0, p_bkt = 0;
+    bool mr = false;
+    bool operator<(const HsGraphKey& o) const {
+        if (T != o.T) return T < o.T;
+        if (want != o.want) return want < o.want;
+        if (p_bkt != o.p_bkt) return p_bkt < o.p_bkt;
+        return mr < o.mr;
+    }
+};
+
 /// The bytes of the MTP block's own rows for a prompt chunk of `chunk` tokens of `n_embd` values: its input (two
 /// states a token), its residual, the hidden states it reads and its output - five F32 rows a token.
 inline double mtp_rows_bytes(long long chunk, long long n_embd) { return (double) chunk * (double) n_embd * 5 * 4; }

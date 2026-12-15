@@ -495,6 +495,7 @@ struct Gpu {
     // attention
     float* ws = nullptr;
     int *pos = nullptr, *lo = nullptr, *nk = nullptr, *keys = nullptr, *knk = nullptr;
+    int* mr_tab = nullptr;   // [max_ctx + kMaxWin][3]: the rotary positions with pictures (with a vision tower)
     // the indexer
     float *iq = nullptr, *ik = nullptr, *ivt = nullptr, *wt = nullptr, *score = nullptr;
     // Engram
@@ -668,14 +669,6 @@ struct Model::Impl {
     }();
     bool hs_capturing = false;
     int hs_cap_npool = 0;
-    struct HsGraphKey {
-        int T = 0, want = 0, p_bkt = 0;
-        bool operator<(const HsGraphKey& o) const {
-            if (T != o.T) return T < o.T;
-            if (want != o.want) return want < o.want;
-            return p_bkt < o.p_bkt;
-        }
-    };
     std::map<HsGraphKey, cudaGraphExec_t> hs_lead_graphs;
     std::map<int, cudaGraphExec_t> hs_peer_graphs;
     void hs_graphs_clear() {
@@ -1210,6 +1203,8 @@ struct Model::Impl {
     double vis_keep = 0;                 // (the plan's: bytes of the main GPU a picture's room costs - 0 where lent)
     bool vis_lent = false;               // (the load's: the head GPU's scratch holds the largest picture's room)
     long long vis_lent_n = 0, vis_own_n = 0;   // (pictures read in the scratch / in an allocation of their own)
+    std::vector<PicSpan> mr_pics;        // the context's pictures (Model::set_pictures), none: running positions
+    bool mr_live = false;                // ... and their table is on every GPU (mr_of)
     int vis_tok = -1, vis_tok_map = -1;  // (the image token's n-gram map entry before the tower took it)
     std::vector<Model::Image> imgs;      // the request's pictures (their positions' rows)
     // the embeddings of positions p0 .. p0 + T - 1 that are a picture's image tokens: its rows (dst [T][E])
@@ -4633,8 +4628,8 @@ struct Model::Impl {
             std::string verr;
             if (Vision::geometry(pk, vgeo, verr)) {
                 vis_room = (double) Vision::room_for(vgeo);
-                // an image token's position has no n-gram (Engram's reference masks it, and a later token's history
-                // pads it): its id maps to none
+                // an image token's position has no n-gram (Engram's reference masks it): its id maps to none, its own
+                // entry is kept for the tokens behind the picture (eg_past)
                 if (pk.eg.modules > 0 && vgeo.image_token < pk.eg.vocab) {
                     vis_tok = vgeo.image_token;
                     vis_tok_map = pk.eg.token_map[(size_t) vis_tok];
@@ -5513,6 +5508,10 @@ struct Model::Impl {
                               vgeo.tokens((int) std::sqrt((double) vgeo.max_pixels) / vgeo.factor() * vgeo.factor(),
                                           (int) std::sqrt((double) vgeo.max_pixels) / vgeo.factor() * vgeo.factor()));
                 info.push_back(vb);
+                if (mrope_on())   // (set_pictures' table, 12 bytes a position)
+                    for (auto& gp : G)
+                        if (cudaSetDevice(gp.dev) != cudaSuccess || !gp.alloc(gp.mr_tab, (size_t) mr_rows() * 3, err)) return false;
+                hm.mr_tab = G[(size_t) head_gpu].mr_tab;   // (the MTP pass's own scratch is on the head's GPU: that one's table)
             }
         }
 #if defined(_WIN32) && defined(MAYA_USE_HIP)
@@ -6131,6 +6130,33 @@ struct Model::Impl {
         dbg("hc_attn_out", l.il, gp, gp.x, T, (size_t) g.hc * E);
         return true;
     }
+    // the rotary positions' table with pictures in the context, else nullptr (the index itself: a text's path as it was)
+    const int* mr_of(const Gpu& gp) const { return mr_live ? gp.mr_tab : nullptr; }
+    int64_t mr_rows() const { return o.max_ctx + k::kMaxWin; }
+    // The context's pictures for the forwards and drafts that follow.  A position depends only on the pictures before
+    // it, so the rows the caches keep of a shared start hold the angles they would get again.
+    bool set_pictures(std::vector<PicSpan> pics, std::string& err) {
+        if (!mrope_on()) pics.clear();
+        if (pics == mr_pics) return true;
+        mtp_settle();   // (a queued MTP pass and HY4_AHEAD's start read the old table)
+        if (!ahead_settle(err)) return false;
+        mr_live = false;
+        mr_pics.clear();
+        if (pics.empty()) return true;
+        std::vector<int> p((size_t) mr_rows() * 3);
+        if (!mrope_positions(pics, mr_rows(), p.data())) {
+            err = "the context's pictures are not in order of their positions";
+            return false;
+        }
+        for (auto& gp : G) {
+            CK(cudaSetDevice(gp.dev));
+            CK(cudaDeviceSynchronize());
+            CK(cudaMemcpy(gp.mr_tab, p.data(), p.size() * sizeof(int), cudaMemcpyHostToDevice));
+        }
+        mr_pics = std::move(pics);
+        mr_live = true;
+        return true;
+    }
     // The attention itself (the trunk's layers and the MTP block's): xa [T][E] -> y [T][E] (before its post norm)
     // (tensor parallel: member tpm's, v its attention's sync - ix_split's exchange goes by it; cache_only: the rows its
     //  caches keep of these positions - the latent rows, the indexer's - and no more)
@@ -6144,7 +6170,7 @@ struct Model::Impl {
             bool ok2 = l.ix ? mm_multi(gp, {{&l.kv_a, gp.kvr, (size_t) KR}, {&l.ix_k, gp.ik, (size_t) g.ix_dim}}, gp.xa, E, T)
                             : mm(gp, l.kv_a, gp.xa, E, T, gp.kvr, (size_t) KR);
             k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring, s, kv_q8,
-                        l.hs());
+                        l.hs(), mr_of(gp));
             if (l.res > 0) l.hi = std::max(l.hi, p0 + T);
             if (l.ix) {
                 const int D = g.ix_dim, KP = g.ix_kpool;
@@ -6155,7 +6181,7 @@ struct Model::Impl {
                 const int64_t last = p0 + T - 1, g0 = p0 / KP, g1 = (last + 1) / KP;
                 if (g1 > g0)
                     k::ix_pool(l.ivg, ring, (int) g0, (int) (g1 - g0), KP, D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base,
-                               l.pooled, s, kv_q8);
+                               l.pooled, s, kv_q8, mr_of(gp));
             }
             if (!ok2) err = "layer " + std::to_string(l.il) + ": a GEMV the kernels do not take";
             return ok2;
@@ -6175,7 +6201,7 @@ struct Model::Impl {
             ok = mm_multi(gi, {{&l.kv_a, gp.kvr, (size_t) KR}, {&l.gate, gp.g, (size_t) H * g.v_mla}}, gp.xa, E, T,
                           xa_pre);
             k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring, gp.s4,
-                        kv_q8, l.hs());
+                        kv_q8, l.hs(), mr_of(gp));
             CK(cudaEventRecord(gp.evj, gp.s4));
             ok = ok && mm(gp, l.q_a, gp.xa, E, T, gp.qa, (size_t) g.q_lora, 1.0f, xa_pre);
         } else {
@@ -6204,7 +6230,7 @@ struct Model::Impl {
         part(gp, "attn: q_a, kv_a, gate, q_b", T);
         if (!afork)
             k::kv_store(gp.kvr, T, KL, R, l.kv_a_norm, g.eps, gp.pos, l.base, l.kv, l.res > 0 ? l.res : l.ring, s, kv_q8,
-                        l.hs());
+                        l.hs(), mr_of(gp));
         if (l.res > 0) l.hi = std::max(l.hi, p0 + T);
         Deq dq;
         // q: q_pe rotated in place, q_nope into the latent space through k_b, both side by side in qcat
@@ -6212,8 +6238,9 @@ struct Model::Impl {
         //  launch - else the three)
         const bool kb_pre = f8 && l.k_b.k == nope && l.k_b.type != kF32 && l.k_b.type != kBF16 &&
                             k::rope_q8_copy(gp.q, T, H, g.k_mla, nope, R, gp.pos, l.base, gp.qcat, (size_t) KR, KL,
-                                            q8o(true, gp.xq, gp.xd), s);
-        if (!kb_pre) k::rope(gp.q, T, H, g.k_mla, (size_t) H * g.k_mla, nope, R, gp.pos, l.base, s);
+                                            q8o(true, gp.xq, gp.xd), s, mr_of(gp));
+        if (!kb_pre)
+            k::rope(gp.q, T, H, g.k_mla, (size_t) H * g.k_mla, nope, R, gp.pos, l.base, s, mr_of(gp));
         dbg("q_pe", l.il, gp, gp.q, (size_t) T * H, g.k_mla, R, nope);
         ok = ok && mm_heads(gp, l.k_b, gp.q, (size_t) H * g.k_mla, g.k_mla, T, H, gp.qcat, (size_t) H * KR, KR, kb_pre);
         if (!kb_pre) k::copy_cols(gp.q + nope, g.k_mla, gp.qcat + KL, KR, T * H, R, s);
@@ -6236,7 +6263,7 @@ struct Model::Impl {
             bool joined = !fork;
             // (forked: qr's int8 rows are the norm's second copy; ik's are its norm's own, forked or not)
             ok = ok && mm(gi, l.ix_q_b, gp.qr, g.q_lora, T, gp.iq, (size_t) IH * D, 1.0f, fork && fork8 && qr_pre);
-            k::rope(gp.iq, T, IH, D, (size_t) IH * D, D - R, R, gp.pos, l.base, si);
+            k::rope(gp.iq, T, IH, D, (size_t) IH * D, D - R, R, gp.pos, l.base, si, mr_of(gp));
             const bool ik_pre = k::rmsnorm(gp.ik, D, T, D, l.ix_k_norm, g.eps, gp.ik, D, si, q8o(f8, gi.xq, gi.xd));
             dbg("indexer_k", l.il, gp, gp.ik, T, D);
             ok = ok && mm_multi(gi, {{&l.ix_val, gp.ivt, (size_t) 2 * D}, {&l.ix_gate, gp.ivt + D, (size_t) 2 * D}}, gp.ik,
@@ -6248,7 +6275,7 @@ struct Model::Impl {
             const int64_t last = p0 + T - 1, g0 = p0 / KP, g1 = (last + 1) / KP;
             if (g1 > g0)
                 k::ix_pool(l.ivg, ring, (int) g0, (int) (g1 - g0), KP, D, l.ix_ape, l.ix_pnorm, g.eps, R, l.base,
-                           l.pooled, si, kv_q8);
+                           l.pooled, si, kv_q8, mr_of(gp));
             ok = ok && mm(gi, l.ix_proj, gp.xa, E, T, gp.wt, IH, 1.0f / std::sqrt((float) D * IH));
             dbg("indexer_weights", l.il, gp, gp.wt, T, IH);
             if (!kv_q8) dbg("indexer_pool_k", l.il, gp, l.pooled, (size_t) g1, D);
@@ -9781,6 +9808,12 @@ struct Model::Impl {
     }
     // ... a token's (t of the window at p0): its n-grams' hashed rows of the table - a random page each, so a window's
     // are looked up on several threads (eg_crew)
+    // an earlier token of an n-gram in the map (-1: the pad).  A picture's token has no n-gram of its own, but it is
+    // itself in those of the two tokens behind the picture, as in the model's reference (hash_ngrams)
+    int64_t eg_past(int tk) const {
+        if (tk >= 0 && tk == vis_tok) return (int64_t) vis_tok_map;
+        return tk < 0 || tk >= pk.eg.vocab ? -1 : (int64_t) pk.eg.token_map[(size_t) tk];
+    }
     void engram_row(int e, int t, int64_t p0) { engram_row(e, t, p0, eg_wslot); }
     // (win: the window's ids from p0 on, where `tokens` does not hold them yet - RowsKept)
     void engram_row(int e, int t, int64_t p0, int set, const int* win = nullptr) {
@@ -9805,7 +9838,7 @@ struct Model::Impl {
             const bool dead = c0 < 0;
             toks[0] = (uint64_t) (dead ? eg.pad : c0);
             for (int sft = 1; sft < n; ++sft) {
-                const int64_t c = p - sft < 0 ? -1 : cid(tok_at(p - sft));
+                const int64_t c = p - sft < 0 ? -1 : eg_past(tok_at(p - sft));
                 toks[sft] = (uint64_t) (c < 0 ? eg.pad : c);
             }
             uint64_t rolling = toks[0] * mult[0];
@@ -9859,7 +9892,7 @@ struct Model::Impl {
         const int64_t c0 = cid(tok_at(p));
         toks[0] = (uint64_t) (c0 < 0 ? eg.pad : c0);
         for (int sft = 1; sft < n; ++sft) {
-            const int64_t c = p - sft < 0 ? -1 : cid(tok_at(p - sft));
+            const int64_t c = p - sft < 0 ? -1 : eg_past(tok_at(p - sft));
             toks[sft] = (uint64_t) (c < 0 ? eg.pad : c);
         }
         uint64_t rolling = toks[0] * mult[0];
@@ -11586,7 +11619,7 @@ struct Model::Impl {
                 const int n_pool = (int) (last_p / g.ix_kpool);
                 const int npool_ld = (int) (o.max_ctx / g.ix_kpool + 1);
                 const int p_bkt = n_pool == 0 ? 0 : std::min(npool_ld, ((n_pool + 63) / 64) * 64);
-                const HsGraphKey key{T, want, p_bkt};
+                const HsGraphKey key{T, want, p_bkt, mr_live};
                 Gpu& lgp = G[(size_t) hs_lead];
                 CK(cudaSetDevice(lgp.dev));
                 auto it = hs_lead_graphs.find(key);
@@ -14539,6 +14572,7 @@ void Model::set_images(std::vector<Image> images) {
     m->mtp_settle();   // (a queued MTP pass may still read the pictures' rows)
     m->imgs = std::move(images);
 }
+bool Model::set_pictures(std::vector<PicSpan> pics, std::string& err) { return m->set_pictures(std::move(pics), err); }
 const Stats& Model::stats() const { return m->st; }
 std::vector<std::string> Model::info_lines() const { return m->info; }
 std::vector<std::string> Model::vram_lines() const { return m->vram_lines(); }

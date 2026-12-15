@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #endif
 #include "hy4_kernels.cuh"
+#include "hy4_mrope.hpp"
 #include "hy4_plan.hpp"   // nv_switch
 #include "maya/kernels/fresh_load.hpp"
 #include "maya/kernels/lane_xor.hpp"   // warp sums in registers on RDNA
@@ -1082,14 +1083,19 @@ __device__ __forceinline__ void rope_pair(float& a, float& b, float pos, int i, 
     a = x0 * c - x1 * s;
     b = x0 * s + x1 * c;
 }
+// the position that pair i of the row with index p turns by: p, or with pictures in the context (mr: the table of
+// hy4_mrope.hpp, three a row) the one on the pair's axis
+__device__ __forceinline__ float rope_at(const int* mr, int p, int i) {
+    return (float) (mr ? mr[3 * (size_t) p + mrope_axis(i)] : p);
+}
 __global__ void rope_kernel(float* __restrict__ x, int nh, size_t ld, size_t ldt, int off, int n_rot,
-                            const int* __restrict__ pos, float base) {
+                            const int* __restrict__ pos, float base, const int* __restrict__ mr) {
     const int t = blockIdx.y, half = n_rot / 2;
     const int i = blockIdx.x * blockDim.x + threadIdx.x;   // (head, pair)
     if (i >= nh * half) return;
     const int h = i / half, p = i % half;
     float* v = x + (size_t) t * ldt + (size_t) h * ld + off + 2 * p;
-    rope_pair(v[0], v[1], (float) pos[t], p, n_rot, base);
+    rope_pair(v[0], v[1], rope_at(mr, pos[t], p), p, n_rot, base);
 }
 
 // A window's queries in one launch (a block a (head, token), a thread a value of the head's k = nope + n_rot): the
@@ -1097,14 +1103,15 @@ __global__ void rope_kernel(float* __restrict__ x, int nh, size_t ld, size_t ldt
 // values' int8 rows for k_b (q8_heads' layout: row h T + t) - three launches' work, each value's arithmetic the same
 __global__ void __launch_bounds__(256) rope_q8_copy_kernel(float* __restrict__ q, int k, int nope, int n_rot,
                                                            const int* __restrict__ pos, float base,
-                                                           float* __restrict__ qcat, size_t ldq, int kl, const Q8Out q8) {
+                                                           float* __restrict__ qcat, size_t ldq, int kl, const Q8Out q8,
+                                                           const int* __restrict__ mr) {
     const int h = blockIdx.x, t = blockIdx.y, c = threadIdx.x;
     const size_t r = (size_t) t * gridDim.x + h;
     float* v = q + r * k;
     if (c < nope) {   // (nope a multiple of 32: a warp's lanes together)
         q8_put(v[c], ((size_t) h * gridDim.y + t) * nope + c, q8);
     } else if (c < nope + n_rot && ((c - nope) & 1) == 0) {
-        rope_pair(v[c], v[c + 1], (float) pos[t], (c - nope) >> 1, n_rot, base);
+        rope_pair(v[c], v[c + 1], rope_at(mr, pos[t], (c - nope) >> 1), (c - nope) >> 1, n_rot, base);
         float* d = qcat + r * ldq + kl + (c - nope);
         d[0] = v[c];
         d[1] = v[c + 1];
@@ -1142,7 +1149,7 @@ __device__ __forceinline__ size_t kv_src(int p, int ring, const int* tag, const 
 __global__ void kv_store_kernel(const float* __restrict__ kv, int kv_lora, int n_rot, const float* __restrict__ w,
                                 float eps, const int* __restrict__ pos, float base, __half* __restrict__ cache,
                                 int ring, int* __restrict__ tag, uint32_t* __restrict__ host, int* htag, int* hidx,
-                                int hres) {
+                                int hres, const int* __restrict__ mr) {
     const int t = blockIdx.x, row = kv_lora + n_rot;
     const float* x = kv + (size_t) t * row;
     const int p = pos[t];
@@ -1155,7 +1162,7 @@ __global__ void kv_store_kernel(const float* __restrict__ kv, int kv_lora, int n
     for (int i = threadIdx.x; i < kv_lora; i += blockDim.x) dst[i] = __float2half_rn(x[i] * r * w[i]);
     for (int i = threadIdx.x; i < n_rot / 2; i += blockDim.x) {
         float a = x[kv_lora + 2 * i], b = x[kv_lora + 2 * i + 1];
-        rope_pair(a, b, (float) p, i, n_rot, base);
+        rope_pair(a, b, rope_at(mr, p, i), i, n_rot, base);
         dst[kv_lora + 2 * i] = __float2half_rn(a);
         dst[kv_lora + 2 * i + 1] = __float2half_rn(b);
     }
@@ -1168,7 +1175,7 @@ __global__ void kv_store_kernel(const float* __restrict__ kv, int kv_lora, int n
 __global__ void kv_store_q8_kernel(const float* __restrict__ kv, int kv_lora, int n_rot, const float* __restrict__ w,
                                    float eps, const int* __restrict__ pos, float base, uint8_t* __restrict__ cache,
                                    int ring, int rb, int* __restrict__ tag, uint32_t* __restrict__ host,
-                                   int* htag, int* hidx, int hres) {
+                                   int* htag, int* hidx, int hres, const int* __restrict__ mr) {
     __shared__ float v[1024];
     const int t = blockIdx.x, row = kv_lora + n_rot;
     const float* x = kv + (size_t) t * row;
@@ -1182,7 +1189,7 @@ __global__ void kv_store_q8_kernel(const float* __restrict__ kv, int kv_lora, in
     for (int i = threadIdx.x; i < kv_lora; i += blockDim.x) v[i] = x[i] * r * w[i];
     for (int i = threadIdx.x; i < n_rot / 2; i += blockDim.x) {
         float a = x[kv_lora + 2 * i], b = x[kv_lora + 2 * i + 1];
-        rope_pair(a, b, (float) p, i, n_rot, base);
+        rope_pair(a, b, rope_at(mr, p, i), i, n_rot, base);
         v[kv_lora + 2 * i] = a;
         v[kv_lora + 2 * i + 1] = b;
     }
@@ -3037,7 +3044,7 @@ __global__ void engram_mix_kernel(float* __restrict__ x, const float* __restrict
 template <typename P, typename V>   // (the pooled keys' and the value | gate ring's types: float, or __half with --kv q8)
 __global__ void ix_pool_kernel(const V* __restrict__ ivg, int ring, int g0, int kpool, int dim,
                                const float* __restrict__ ape, const float* __restrict__ w, float eps, int n_rot,
-                               float base, P* __restrict__ pooled) {
+                               float base, P* __restrict__ pooled, const int* __restrict__ mr) {
     __shared__ float sv[1024];
     const int g = g0 + blockIdx.x, c = threadIdx.x;
     float lg[8], mx = -INFINITY;
@@ -3060,7 +3067,7 @@ __global__ void ix_pool_kernel(const V* __restrict__ ivg, int ring, int g0, int 
     const int nope = dim - n_rot;
     if (c >= nope && ((c - nope) & 1) == 0) {
         float a = sv[c], b = sv[c + 1];
-        rope_pair(a, b, (float) (g * kpool), (c - nope) / 2, n_rot, base);
+        rope_pair(a, b, rope_at(mr, g * kpool, (c - nope) / 2), (c - nope) / 2, n_rot, base);
         sv[c] = a;
         sv[c + 1] = b;
     }
@@ -3691,23 +3698,24 @@ void hc_post_norm(float* x, int T, int hc, int E, const float* y, const float* p
     check("hc_post_norm");
 }
 bool rope_q8_copy(float* q, int T, int H, int k, int nope, int n_rot, const int* pos, float base, float* qcat, size_t ldq,
-                  int kl, Q8Out q8, cudaStream_t s) {
+                  int kl, Q8Out q8, cudaStream_t s, const int* mr) {
     if (T <= 0 || H <= 0 || q8.q == nullptr || k != 256 || nope + n_rot != k || nope % 32 != 0 || n_rot % 2 != 0)
         return false;   // (the caller's three launches instead)
-    rope_q8_copy_kernel<<<dim3((unsigned) H, (unsigned) T), 256, 0, s>>>(q, k, nope, n_rot, pos, base, qcat, ldq, kl, q8);
+    rope_q8_copy_kernel<<<dim3((unsigned) H, (unsigned) T), 256, 0, s>>>(q, k, nope, n_rot, pos, base, qcat, ldq, kl, q8, mr);
     check("rope_q8_copy");
     return true;
 }
-void rope(float* x, int T, int nh, size_t ld, size_t ldt, int off, int n_rot, const int* pos, float base, cudaStream_t s) {
+void rope(float* x, int T, int nh, size_t ld, size_t ldt, int off, int n_rot, const int* pos, float base, cudaStream_t s,
+          const int* mr) {
     const int n = nh * n_rot / 2;
-    rope_kernel<<<dim3((unsigned) ((n + 255) / 256), (unsigned) T), 256, 0, s>>>(x, nh, ld, ldt, off, n_rot, pos, base);
+    rope_kernel<<<dim3((unsigned) ((n + 255) / 256), (unsigned) T), 256, 0, s>>>(x, nh, ld, ldt, off, n_rot, pos, base, mr);
     check("rope");
 }
 size_t kv_q8_row_bytes(int kv_lora, int n_rot) {
     return ((size_t) kv_lora + (size_t) kv_lora / 16 + 2 * (size_t) n_rot + 15) / 16 * 16;
 }
 void kv_store(const float* kv, int T, int kv_lora, int n_rot, const float* w, float eps, const int* pos, float base,
-              uint16_t* cache, int ring, cudaStream_t s, bool q8, const KvHost& hs) {
+              uint16_t* cache, int ring, cudaStream_t s, bool q8, const KvHost& hs, const int* mr) {
     const int row = kv_lora + n_rot;
     if (q8 && (kv_lora % 32 || n_rot % 2 || row > 1024)) {
         std::fprintf(stderr, "maya-hy4 kv_store: a Q8_0 row of %d + %d values (whole blocks of 32, at most 1024)\n",
@@ -3718,10 +3726,10 @@ void kv_store(const float* kv, int T, int kv_lora, int n_rot, const float* w, fl
     if (q8)
         kv_store_q8_kernel<<<T, 256, 0, s>>>(kv, kv_lora, n_rot, w, eps, pos, base, (uint8_t*) cache, ring,
                                              (int) kv_q8_row_bytes(kv_lora, n_rot), hs.tag, (uint32_t*) hs.rows,
-                                             hs.htag, hs.hidx, hs.hres);
+                                             hs.htag, hs.hidx, hs.hres, mr);
     else
         kv_store_kernel<<<T, 256, 0, s>>>(kv, kv_lora, n_rot, w, eps, pos, base, (__half*) cache, ring, hs.tag,
-                                          (uint32_t*) hs.rows, hs.htag, hs.hidx, hs.hres);
+                                          (uint32_t*) hs.rows, hs.htag, hs.hidx, hs.hres, mr);
     check("kv_store");
 }
 size_t attn_ws_floats(int T, int H, int kv_lora, int max_keys) {
@@ -4159,13 +4167,13 @@ void engram_mix(float* x, const float* kv, const float* kv_b, int T, int hc, int
     check("engram_mix");
 }
 void ix_pool(const float* ivg, int ring, int g0, int n, int kpool, int dim, const float* ape, const float* w, float eps,
-             int n_rot, float base, float* pooled, cudaStream_t s, bool f16) {
+             int n_rot, float base, float* pooled, cudaStream_t s, bool f16, const int* mr) {
     if (n <= 0) return;
     if (f16)
         ix_pool_kernel<__half, __half><<<n, dim, 0, s>>>((const __half*) ivg, ring, g0, kpool, dim, ape, w, eps, n_rot,
-                                                         base, (__half*) pooled);
+                                                         base, (__half*) pooled, mr);
     else
-        ix_pool_kernel<float, float><<<n, dim, 0, s>>>(ivg, ring, g0, kpool, dim, ape, w, eps, n_rot, base, pooled);
+        ix_pool_kernel<float, float><<<n, dim, 0, s>>>(ivg, ring, g0, kpool, dim, ape, w, eps, n_rot, base, pooled, mr);
     check("ix_pool");
 }
 void ix_score(const float* q, const float* wt, int T, int heads, int dim, const float* pooled, const int* pos, int kpool,
