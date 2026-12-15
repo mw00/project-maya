@@ -246,6 +246,39 @@ int main() {
         CHECK(hy4::chunk_pick(full, kCands, 1024) == 2048);
         CHECK(hy4::chunk_pick(part, kCands, 1024) == 4096);
     }
+    {   // the layer split on cards that hold a part of the experts: a chunk above 2048 whose scratch would push experts
+        //  to the CPU lane is not taken (2048 is, as before); a card with room to spare beyond the experts takes 4096
+        struct Split {
+            long long spare_k;   // the chunk (tokens) up to which the cards' spare room covers the scratch
+            hy4::ChunkTry operator()(int chunk) {
+                hy4::ChunkTry t;
+                t.ok = true;
+                t.res = 13120 + (chunk <= spare_k ? 2829 : 2829 - (chunk - spare_k) / 1024 * 943);
+                return t;
+            }
+        };
+        Split tight{1024}, room{2048}, all{4096};
+        auto above = [](int n) { return [n](const hy4::ChunkTry&) { return n; }; };
+        CHECK(hy4::chunk_pick(tight, kCands, 1024, above(2048)) == 2048);
+        CHECK(hy4::chunk_pick(room, kCands, 1024, above(2048)) == 2048);
+        CHECK(hy4::chunk_pick(all, kCands, 1024, above(2048)) == 4096);
+        CHECK(hy4::chunk_pick(tight, kCands, 1024, above(1024)) == 1024);   // (no chunk may cost an expert)
+        CHECK(hy4::chunk_pick(tight, kCands, 1024, above(0)) == 4096);      // (the experts not weighed)
+        CHECK(hy4::chunk_pick(tight, kCands, 1024) == 4096);
+        // HY4_CHUNK_KEEP_EXPERTS unset: only where the two-GPU pipeline can run; set, it decides everywhere
+        hy4::ChunkTry split, tp2, helper, pictures;
+        tp2.tp = 2, helper.tp = -2, pictures.vision = true;
+        const int two = hy4::kNvBuild ? 2048 : 0;
+        for (const char* unset : {(const char*) nullptr, ""}) {
+            CHECK(hy4::chunk_keep(unset, 2, split) == two);
+            CHECK(hy4::chunk_keep(unset, 1, split) == 0 && hy4::chunk_keep(unset, 3, split) == 0);
+            CHECK(hy4::chunk_keep(unset, 2, helper) == 0);   // (its half chunks overlap by themselves)
+            CHECK(hy4::chunk_keep(unset, 2, tp2) == 0 && hy4::chunk_keep(unset, 2, pictures) == 0);
+        }
+        for (size_t n : {1, 2, 3})
+            for (const hy4::ChunkTry& t : {split, tp2, helper, pictures})
+                CHECK(hy4::chunk_keep("1", n, t) == 2048 && hy4::chunk_keep("0", n, t) == 0);
+    }
 #if defined(__unix__)
     {   // HY4_STREAM_DMA's pages: registered only where the RAM keeps its headroom (a PC of 48 GB, Hy4-flash Maya-S)
         const double ram = 49.3e9, head = hy4::ram_headroom(ram, nullptr);

@@ -4668,7 +4668,10 @@ struct Model::Impl {
             // the whole choice - the chunk, then the span - into c and the plan's state (false: its error in e)
             auto choose = [&](std::string& e) -> bool {
                 c = !chunk_auto ? o.prefill_chunk
-                                : chunk_pick([&](int ch) { return plan_at(ch, kDenseBase); }, kChunks, kChunkBase);
+                                : chunk_pick([&](int ch) { return plan_at(ch, kDenseBase); }, kChunks, kChunkBase,
+                                             [&](const ChunkTry& ref) {
+                                                 return chunk_keep(std::getenv("HY4_CHUNK_KEEP_EXPERTS"), G.size(), ref);
+                                             });
                 again(c, kDenseBase);
                 if (!plan(e)) return false;   // (the start as it was before the span: its own error)
                 // the spans tried: kDense on GPUs with tensor cores (compute capability 7.0 and later: on the others

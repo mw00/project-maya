@@ -133,20 +133,40 @@ inline DmaRoom dma_room(double avail, double total, double bytes, double headroo
 /// The prompt chunk of a start that names none (--chunk auto): the largest of `cands` (largest first) whose plan
 /// `plan_at(chunk)` comes to what the plan at `base` comes to in everything that goes before the prompts' speed - the
 /// same layout (tensor parallel over as many GPUs, or the layer split), the same rows of the cache, pictures as large.
-/// A larger chunk never costs a picture, a context or tensor parallel: where it would, the next smaller one is tried,
-/// and `base` stays where none does (or where the plan at `base` does not fit: that start's own error).
-template <class PlanAt, class Cands>
-int chunk_pick(PlanAt&& plan_at, const Cands& cands, int base) {
+/// A larger chunk never costs a picture, a context or tensor parallel; above `keep(the plan at base)` tokens, where
+/// that is not 0 (chunk_keep), not a routed expert its place in VRAM either (on cards that hold a part of the experts
+/// the scratch pushes some to the CPU lane, and each decoded token's layers wait on more CPU experts, while a longer
+/// chunk streams a prompt's missing experts fewer times - two RTX 3090s, Hy4-flash Maya-S at 128K with the DFly2
+/// drafter, maya --bench: 4096 decode 91.7 tok/s, prompts 2K 446 / 8K 680; 2048 100.8, 572 / 561; 1024 106.8, 524 / 505
+/// - 2048 the middle): where it would, the next smaller one is tried, and `base` stays where none does (or where the
+/// plan at `base` does not fit: that start's own error).
+template <class PlanAt, class Cands, class Keep>
+int chunk_pick(PlanAt&& plan_at, const Cands& cands, int base, Keep&& keep) {
     const ChunkTry ref = plan_at(base);
     if (!ref.ok) return base;
+    const int keep_above = keep(ref);
     for (int c : cands) {
         if (c <= base) continue;
         const ChunkTry t = plan_at(c);
         if (t.ok && t.tp == ref.tp && t.q8 == ref.q8 && t.vision == ref.vision && t.pixels >= ref.pixels &&
-            (t.lane == ref.lane || ref.lane))
+            (t.lane == ref.lane || ref.lane) && (keep_above <= 0 || c <= keep_above || t.res >= ref.res))
             return c;
     }
     return base;
+}
+/// ... the experts not weighed
+template <class PlanAt, class Cands>
+int chunk_pick(PlanAt&& plan_at, const Cands& cands, int base) {
+    return chunk_pick(plan_at, cands, base, [](const ChunkTry&) { return 0; });
+}
+/// HY4_CHUNK_KEEP_EXPERTS (`env`): the chunk above which chunk_pick weighs the routed experts, 0 = none. Unset (or
+/// empty): 2048 where HY4_PP's pipeline can read the prompts - the layer split (not the helper split, tp -2) of exactly two NVIDIA GPUs without a
+/// vision tower - and 0 elsewhere, as before: without the pipeline the smaller chunk makes long prompts slower (one RTX
+/// 3090, Hy4-flash Maya-S with the DFly2 drafter: 2048 answers 37.0 tok/s, an 8K prompt 416; 4096 32.5 and 550).
+/// HY4_PP=0 does not change it, so that the prompts are cut at the same places with the pipeline and without.
+inline int chunk_keep(const char* env, size_t gpus, const ChunkTry& ref) {
+    if (env && *env) return std::atoi(env) != 0 ? 2048 : 0;
+    return kNvBuild && gpus == 2 && ref.tp >= 0 && ref.tp <= 1 && !ref.vision ? 2048 : 0;
 }
 
 /// The bytes of the MTP block's own rows for a prompt chunk of `chunk` tokens of `n_embd` values: its input (two
