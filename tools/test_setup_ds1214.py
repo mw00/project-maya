@@ -139,6 +139,21 @@ class DeepSeek1214ManifestAndPins(unittest.TestCase):
             self.assertEqual(said[0], f"the model ({want})")
             self.assertTrue(said[1].startswith(f"{want} (Maya-XS)"), said[1])
 
+    def test_balanced_is_the_default_of_maya_xs_1214_alone(self):
+        """The web page's Balanced preset is 1214 Maya-XS's default sampling; unsloth's 1214 files, 1017's Maya-XS and
+        the other DeepSeek files keep DeepSeek's own; a request's own values are not touched (the server's rule)."""
+        balanced = {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0}
+        js = (ROOT / "serve" / "web" / "state.js").read_text(encoding="utf-8")
+        self.assertIn("balanced: {temperature: 0.6, top_p: 0.95, top_k: 20, min_p: 0}", js)   # (the page's preset)
+        cfg = lambda k, q: {"exe": "/m/build/maya-ds4", "args": ["--pack", "/p"],
+                            "installer": {"family": "deepseek", "quant": q, "ds4_quant": k}}
+        self.assertEqual(Q.model_defaults(cfg("1214-maya-xs", maya.DS4_1214)), (balanced, "high"))
+        deepseek = ({"temperature": 1.0, "top_p": 1.0}, "high")
+        for k, q in (("1214-gguf-iq1_s", maya.DS4_1214), ("1214-gguf-q8", maya.DS4_1214), ("maya-xs", maya.DS4),
+                     ("maya-s", maya.DS4), ("exl3", maya.DS4)):
+            with self.subTest(quant=k):
+                self.assertEqual(Q.model_defaults(cfg(k, q)), deepseek)
+
     def test_fill_ds1214_pins_fills_lfs_and_small_json_files(self):
         man = json.loads(maya.DS4_1214_MANIFEST.read_text(encoding="utf-8"))
         sha, smalls, http_get = _fake_hub_http(man)
@@ -217,8 +232,9 @@ class DeepSeek1214SetupAndCatalog(unittest.TestCase):
             self.assertEqual(cfg_path, self.tmp / "maya-deepseek-1214-maya-xs.json")
             cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
             self.assertEqual(cfg["model_name"], "deepseek-v4.1-flash-1214")
-            self.assertEqual(cfg["sampling"], {"temperature": 1.0, "top_p": 1.0})
+            self.assertEqual(cfg["sampling"], {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0})   # (Balanced)
             self.assertEqual(cfg["reasoning_effort"], "high")
+            self.assertEqual(Q.model_defaults(cfg), (cfg["sampling"], "high"))   # (the Models page writes the same)
             self.assertEqual(cfg["installer"]["quant"], "DeepSeek-V4.1-Flash-1214")
             self.assertEqual(cfg["installer"]["ds4_quant"], "1214-maya-xs")
             self.assertNotIn("--dspark", cfg["args"])  # did not inherit 1017's --dspark off
