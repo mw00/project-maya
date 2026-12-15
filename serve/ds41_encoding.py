@@ -1,9 +1,9 @@
 # Copyright (c) 2023 DeepSeek. Licensed under the MIT License; see LICENSE.deepseek-v41.
 # Vendored without functional changes from deepseek-ai/DeepSeek-V4.1-Flash-1214,
-# encoding/encoding.py at revision 8108c1f4 (prompt text is byte-identical to 1017
+# encoding/encoding.py at revision 8108c1f477ea07125394e8be834696f6f9b13cfe (prompt text is byte-identical to 1017
 # revision 1bae0e1088993b9b82de08f59de5be5a34e42170; adds _Prompt control-token spans
 # and tokenize_prompt).
-# https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/main/encoding/encoding.py
+# https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/8108c1f477ea07125394e8be834696f6f9b13cfe/encoding/encoding.py
 
 """
 DeepSeek-V4.1 Text and Vision Encoding

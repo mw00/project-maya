@@ -76,13 +76,12 @@ class DeepSeek1214NamingAndAliases(unittest.TestCase):
         for alias in (
             "deepseek-1214-maya-xs",
             "DeepSeek-V4.1-Flash-1214-Maya-XS",
-            "deepseek-v4.1-flash-1214",
-            "deepseek-v4.1-1214",
-            "deepseek-1214",
-            "ds1214",
             "ds1214-maya-xs",
         ):
             self.assertEqual(Q.resolve(alias), ("deepseek", "1214-maya-xs"), alias)
+        # the model by its own names: the model, its files asked - Maya-XS first and recommended (the owner, 15 Dec)
+        for alias in ("deepseek-v4.1-flash-1214", "deepseek-v4.1-1214", "deepseek-1214", "ds1214"):
+            self.assertEqual(Q.resolve(alias), ("deepseek", Q.DS4_1214_MODEL_KEY), alias)
 
     def test_1017_names_and_configs_untouched(self):
         self.assertEqual(Q.full_name("deepseek", "maya-xs"), "DeepSeek-V4.1-Flash-1017-Maya-XS")
@@ -93,19 +92,52 @@ class DeepSeek1214NamingAndAliases(unittest.TestCase):
 
 
 class DeepSeek1214ManifestAndPins(unittest.TestCase):
-    def test_committed_manifest_has_placeholders_and_is_unpublished(self):
+    def test_committed_manifest_placeholders_or_complete_pins(self):
         man = json.loads(maya.DS4_1214_MANIFEST.read_text(encoding="utf-8"))
         self.assertEqual(man["repo"], "peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF")
-        self.assertTrue(man["revision"].startswith("TBD"))
         files = man["quants"]["Maya-XS"]["files"]
         self.assertEqual(len(files), 5)
         self.assertEqual(files["Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00004-of-00005.gguf"][0], 80641295472)
         self.assertEqual(files["Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00005-of-00005.gguf"][0], 80643503412)
-        self.assertFalse(maya.ds4_maya_published("1214-maya-xs"))
-        self.assertIsNone(maya.ds4_quant_drafter("1214-maya-xs"))
-        self.assertIsNone(maya.ds4_vision_1214_model())
+        pinned = lambda fm: all(isinstance(v[0], int) and v[0] > 0 and len(str(v[1])) == 64 for v in fm.values())
+        complete = not man["revision"].startswith("TBD") and pinned(files) and \
+            pinned(man["quants"]["Maya-XS"]["drafter"]["files"]) and pinned(man["vision"]["files"])
+        if complete:
+            # (pinned by tools/ds4/fill_ds1214_pins.py after the upload: every file, the drafter and the tower ready)
+            self.assertTrue(maya.ds4_maya_published("1214-maya-xs"))
+            self.assertIsNotNone(maya.ds4_quant_drafter("1214-maya-xs"))
+            self.assertIsNotNone(maya.ds4_vision_1214_model())
+            self.assertEqual(maya.ds4_gguf_model("1214-maya-xs")["revision"], man["revision"])
+            return
+        self.assertFalse(maya.ds4_maya_published("1214-maya-xs"))   # (placeholders, or some files not pinned yet)
+        if man["revision"].startswith("TBD"):
+            self.assertIsNone(maya.ds4_quant_drafter("1214-maya-xs"))
+            self.assertIsNone(maya.ds4_vision_1214_model())
         with self.assertRaises(SystemExit):
             maya.ds4_gguf_model("1214-maya-xs")
+
+    def test_maya_xs_descriptions_name_its_dense_format(self):
+        """Maya-XS 1214's dense weights are Q6_K: no setup text or manifest line may say Q8_0 for them."""
+        man = json.loads(maya.DS4_1214_MANIFEST.read_text(encoding="utf-8"))
+        about = man["quants"]["Maya-XS"]["about"]
+        self.assertIn("dense weights Q6_K", about)
+        self.assertNotIn("Q8_0", about)
+        src = (ROOT / "maya.py").read_text(encoding="utf-8")
+        self.assertNotIn("dense Q8_0, n-gram", src)
+
+    def test_model_step_names_the_1214_checkpoint(self):
+        """Step 5's heading and line name the checkpoint set up (1214), not 1017's."""
+        said = []
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        for about, want in ((f"{maya.DS4_1214} Maya-XS, Maya's quant", maya.DS4_1214), ("unsloth's GGUF", maya.DS4)):
+            said.clear()
+            m = {"about": about, "format": "ds4-gguf", "folder": "Maya-XS", "files": {}, "sha256": {}}
+            with patch.object(maya, "step", side_effect=lambda n, t: said.append(t)), \
+                    patch.object(maya, "ok", side_effect=lambda t: said.append(t)):
+                maya.ds4_model_step(SimpleNamespace(), d, m)
+            self.assertEqual(said[0], f"the model ({want})")
+            self.assertTrue(said[1].startswith(f"{want} (Maya-XS)"), said[1])
 
     def test_fill_ds1214_pins_fills_lfs_and_small_json_files(self):
         man = json.loads(maya.DS4_1214_MANIFEST.read_text(encoding="utf-8"))
@@ -124,7 +156,7 @@ class DeepSeek1214ManifestAndPins(unittest.TestCase):
             F.fill_manifest(man, http_get=http_missing)
         partial, _, miss = F.fill_manifest(man, allow_missing=True, http_get=http_missing)
         self.assertEqual(miss, ["vision/vision.bin"])
-        self.assertEqual(partial["vision"]["files"]["vision/vision.bin"], [0, "TBD"])
+        self.assertEqual(partial["vision"]["files"]["vision/vision.bin"], man["vision"]["files"]["vision/vision.bin"])
 
 
 class DeepSeek1214SetupAndCatalog(unittest.TestCase):
