@@ -157,7 +157,8 @@ class ChooseFiles(unittest.TestCase):
                 patch.object(maya, "mem_gb", return_value=(192.0, 180.0)), \
                 patch.object(maya, "choose", side_effect=lambda t, intro, rows, d, yes: d) as ch:
             k = maya.choose_ds4_quant(self.a(), {})
-        self.assertIn(k, maya.DS4_1214_UD_LISTED)
+        xs = maya.ds4_maya_published("1214-maya-xs")   # (published: Maya-XS the default whatever fits, else what fits)
+        self.assertEqual(k, "1214-maya-xs") if xs else self.assertIn(k, maya.DS4_1214_UD_LISTED)
         rows = ch.call_args[0][2]
         self.assertEqual(len(rows), len(maya.DS4_1214_UD_LISTED) + (1 if maya.ds4_maya_published("1214-maya-xs") else 0))
         self.assertTrue(all("DeepSeek V4.1 1214" in r[0] for r in rows))
@@ -221,7 +222,8 @@ class ModelsPage(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp, True)
         cat = {r["id"]: r for r in model_pull.catalog(tmp, {}, {"backend": "cuda"}, [86], other_sizes={})}
         rows = [r["id"] for r in cat.values() if r.get("section") == model_pull.DS4_1214_SECTION]
-        self.assertEqual(rows, [Q.setup_id("deepseek", k) for k in maya.DS4_1214_UD_LISTED])   # (all nine, smallest first)
+        xs = ["deepseek-1214-maya-xs"] if maya.ds4_maya_published("1214-maya-xs") else []   # (Maya-XS first once pinned)
+        self.assertEqual(rows, xs + [Q.setup_id("deepseek", k) for k in maya.DS4_1214_UD_LISTED])   # (all nine, smallest first)
         for k in maya.DS4_1214_UD:
             ident = Q.setup_id("deepseek", k)
             self.assertEqual((cat[ident]["by"], cat[ident]["group"]), ("unsloth", "other"))
