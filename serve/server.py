@@ -8773,16 +8773,35 @@ _SPAWNED: list = []
 _STARTING = [True]          # until main() has the server up: a stop signal ends the engine and the server at once
 
 
+_SPAWN_LOCK = threading.Lock()
+_ENDING = [False]           # end_spawned has begun: a program started after it (an engine's auto-restart that was
+                            # already spawning when a SIGTERM came) is ended at once instead of outliving the server
+
+
 def track_spawned(proc) -> None:
     """Register a program the server started (engine.stop / close still end it the usual way)."""
-    _SPAWNED[:] = [p for p in _SPAWNED if p.poll() is None]
-    _SPAWNED.append(proc)
+    with _SPAWN_LOCK:
+        late = _ENDING[0]
+        if not late:
+            _SPAWNED[:] = [p for p in _SPAWNED if p.poll() is None]
+            _SPAWNED.append(proc)
+    if late:
+        with contextlib.suppress(OSError):
+            proc.terminate()
+        with contextlib.suppress(Exception):
+            proc.wait(timeout=10)
+        if proc.poll() is None:
+            with contextlib.suppress(OSError):
+                proc.kill()
 
 
 def end_spawned(grace: float = 5.0) -> None:
     """End every program this server started that still runs, with what it started in turn: asked first (SIGTERM),
-    killed after `grace` seconds; on Windows the whole tree (taskkill /T) at once."""
-    procs = [p for p in _SPAWNED if p.poll() is None]
+    killed after `grace` seconds; on Windows the whole tree (taskkill /T) at once.  From here on a program the server
+    still starts (track_spawned) is ended as it is registered."""
+    with _SPAWN_LOCK:
+        _ENDING[0] = True
+        procs = [p for p in _SPAWNED if p.poll() is None]
     if not procs:
         return
     if os.name == "nt":
