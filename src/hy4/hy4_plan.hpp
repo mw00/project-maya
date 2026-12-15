@@ -176,6 +176,53 @@ inline std::vector<RunStep> run_steps(const std::vector<PageRun>& have, const st
     return out;
 }
 
+/// HY4_ROUTE_THREE: a layer's experts outside VRAM, in a prompt's last chunk on the second GPU of a layer split, over three
+/// ways at once - the first GPU (idle then: its own link, its sum back to the host), the second GPU's link, the CPU lane.
+/// The ends are estimated from the prompt route's measured rates times fixed factors, so a prompt splits the same every time.
+/// The factors were fitted on ONE PC: two RTX 3090s (PCIe 4.0 x16 and x4), a Ryzen 9 5900XT, Hy4-flash Maya-S, chunks of
+/// 600 to 2,048 rows.  `late` experts and more on the own link run beside the sets in VRAM and slow each other: 1.43
+struct ThreeRates {
+    double lane_us = 0;    // an expert-token on the lane
+    double first_us = 0;   // a MB streamed to the first GPU
+    double own_us = 0;     // ... to the layer's own
+};
+struct ThreeSplit {
+    int first = 0, own = 0, lane = 0;                      // experts: the first GPU's, the own link's, the lane's
+    double first_us = 0, own_us = 0, lane_us = 0, us = 0;  // their ends, the layer's
+};
+/// `by`: the chunk's (tokens, expert), ascending: the lane takes the first `lane` of them, the own link the next `own`, the
+/// first GPU the rest (the ones the most tokens use).  rows: the chunk's, row_bytes: one of the experts' input, as long as
+/// one of their sum.  n_res: the layer's experts in VRAM, their sets run first on its GPU.  `late`: fewer own experts than
+/// this are copied only behind those sets.  cap: the most experts over the two links
+inline ThreeSplit three_split(const std::vector<std::pair<int, int>>& by, double blob, int rows, double row_bytes, int n_res,
+                              const ThreeRates& r, int late, int cap) {
+    const double mb = blob * 1e-6, sum_mb = rows * row_bytes * 1e-6;
+    const double token = 1.02 * r.lane_us, lane_e = 3.63 * r.lane_us, first_e = 1.71 * r.first_us * mb;
+    const double own_few = 1.12 * r.own_us * mb, own_many = 1.43 * r.own_us * mb;
+    const double first_0 = 1000 + 2.4 * sum_mb * r.first_us;   // (the rows there, the sum back)
+    const double add = 0.036 * sum_mb * 1e3;                   // (the two sums added on the host, after both)
+    const double own_0 = 1200, own_late = 8.66 * n_res + 4.35 * rows;
+    const int n = (int) by.size();
+    ThreeSplit best;
+    best.us = 1e30;
+    double tokens = 0;
+    for (int k = 0; k <= n; ++k) {
+        if (k > 0) tokens += by[(size_t) k - 1].first;
+        const int q = n - k;
+        if (q > cap) continue;
+        const double tl = k ? own_0 + token * tokens + lane_e * k : 0;
+        if (tl >= best.us) break;   // (the lane alone is later from here on)
+        for (int c = 0; c <= q; ++c) {
+            const int f = q - c;
+            const double to = !c ? 0 : c < late ? std::max(own_0, own_late) + own_few * c : own_0 + own_many * c;
+            const double tf = f ? first_0 + first_e * f : 0;
+            const double t = std::max(tl, std::max(to, tf)) + (f ? add : 0);
+            if (t < best.us) best = {f, c, k, tf, to, tl, t};
+        }
+    }
+    return best;
+}
+
 /// The prompt chunk of a start that names none (--chunk auto): the largest of `cands` (largest first) whose plan
 /// `plan_at(chunk)` comes to what the plan at `base` comes to in everything that goes before the prompts' speed - the
 /// same layout (tensor parallel over as many GPUs, or the layer split), the same rows of the cache, pictures as large.

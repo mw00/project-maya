@@ -32,8 +32,9 @@
 #include "../ds4/ds4_iq.cuh"
 #include "../ds4/ds4_lt.hpp"
 #include "../ds4/ds4_pcie.hpp"
-#include "../core/vram_late.hpp"
-#include "maya/platform/memory.hpp"   // (--pin-experts/--pin-engram: lock_resident, the engines' own resident lock)   // (#1026: the reserve held for the whole run)
+#include "maya/core/on_device.hpp"
+#include "../core/vram_late.hpp"      // (#1026: the reserve held for the whole run)
+#include "maya/platform/memory.hpp"   // (--pin-experts/--pin-engram: lock_resident, the engines' own resident lock)
 
 #include <atomic>
 #include <limits>
@@ -1398,6 +1399,10 @@ struct Model::Impl {
         if (sh[0].h_cpu) cudaFreeHost(sh[0].h_cpu);
         if (sh[0].h_pub) cudaFreeHost(sh[0].h_pub);
         if (sh[0].h_stage) cudaFreeHost(sh[0].h_stage);
+        if (three.map) cudaFreeHost(three.map);   // (HY4_ROUTE_THREE's)
+        if (three.sum) cudaFreeHost(three.sum);
+        for (cudaEvent_t e : {three.clear, three.rows, three.in})
+            if (e) cudaEventDestroy(e);
         if (sh[0].h_pmap) cudaFreeHost(sh[0].h_pmap);
         if (sh[0].h_pmap2) cudaFreeHost(sh[0].h_pmap2);
         for (uint16_t* p : kv_host)
@@ -9054,6 +9059,128 @@ struct Model::Impl {
         return true;
     }
 
+    // HY4_ROUTE_THREE (on; 0: off, 1: on, 2: and each layer's split on stderr; with HY4_ROUTE_SPLIT): a prompt's last chunk on the second
+    // GPU of a layer split - the only one of a prompt of one chunk -, where the first GPU has nothing left to read: it takes
+    // the experts outside VRAM that the most of the chunk's tokens use (their weights over its own link, the rows and the
+    // routes from the host), the second GPU's link the next ones, the CPU lane the rest, all at once (three_split: rates and
+    // fixed factors, the routes - no clock).  Its sum is added to the lane's on the host and goes up with it in one copy.
+    // The split does not ask whether the pages are registered (stage_pass: the bounce then), nor whether HY4_PP pipelines
+    struct Three {
+        int* map = nullptr;      // (pinned: each expert's slot on the first GPU)
+        float* sum = nullptr;    // (pinned: its sum)
+        cudaEvent_t clear = nullptr, rows = nullptr, in = nullptr;   // (its buffers free, the rows there, the sum here)
+        bool on = false;         // (queued and not waited for yet)
+        bool made = false, no = false;   // (all of it there; not to be had: two ways then)
+    } three;
+    static int route_three() {
+        static const int m = !nv_switch("HY4_ROUTE_THREE") ? 0 : std::getenv("HY4_ROUTE_THREE") ? std::max(1, std::atoi(std::getenv("HY4_ROUTE_THREE"))) : 1;
+        return m;   // (AMD, Intel: not measured, off)
+    }
+    // (the head on the first GPU: HY4_PP's other thread runs the head of the chunk before there, beside this chunk - then
+    //  only a prompt of one chunk, pipelined or not, so that HY4_PP=0 splits the same)
+    bool three_turn(const Layer& l, const Gpu& gp, int T) const {
+        if (route_three() <= 0 || T <= W || tp > 1 || l.tpm >= 0 || !imgs.empty() || spill() || !two_layer()) return false;
+        const int first = L[0].gpu;
+        if (l.gpu == first || gp.at + T != span_b || (head_gpu == first && gp.at != span_a)) return false;
+        const Gpu& gx = G[(size_t) first];
+        return gx.stage != nullptr && gx.pmap != nullptr && l.blob <= stage_blob && route.str_us[(size_t) first] > 0;
+    }
+    // its events, its pinned memory and the first GPU's copy stream, made once.  Not to be had: said once, the prompts split
+    // two ways as without it
+    bool three_ready() {
+        if (three.made || three.no) return three.made;
+        Gpu& gx = G[(size_t) L[0].gpu];
+        const maya::core::OnDevice on_first(gx.dev);
+        auto event = [](cudaEvent_t& e) { return e != nullptr || cudaEventCreateWithFlags(&e, cudaEventDisableTiming) == cudaSuccess; };
+        bool ok = event(three.clear) && event(three.rows) && event(three.in) &&
+                  cudaMallocHost(&three.map, sizeof(int) * g.n_expert) == cudaSuccess &&
+                  cudaMallocHost(&three.sum, sizeof(float) * Tc * g.n_lat) == cudaSuccess;
+        ok = ok && event(gx.os_free);
+        for (cudaEvent_t& e : gx.os_cut) ok = ok && event(e);
+        // (the stream last: experts_streamed makes these events only where there is no stream yet)
+        ok = ok && (gx.os != nullptr || cudaStreamCreateWithFlags(&gx.os, cudaStreamNonBlocking) == cudaSuccess);
+        three.made = ok, three.no = !ok;
+        if (!ok) {
+            (void) cudaGetLastError();
+            std::fprintf(stderr, "maya-hy4: HY4_ROUTE_THREE off: its buffers could not be made\n");
+        }
+        return ok;
+    }
+    // the first GPU's experts u: all of it queued, nothing waited for.  slot: the bounce's first one that the second GPU's
+    // pass does not use.  The host's rows, routes and weights are read where they lie: the next layer's are copied there
+    // only after this layer's sum went up, and a failed layer waits too (three_settle)
+    bool three_start(Layer& l, int T, const std::vector<int>& u, int slot, std::string& err) {
+        const int nu = g.n_used, ne = g.n_expert, lat = g.n_lat, np = (int) u.size();
+        StageHost& S = shost();
+        Gpu& gx = G[(size_t) L[0].gpu];
+        const maya::core::OnDevice on_first(gx.dev);
+        for (int e = 0; e < ne; ++e) three.map[e] = -1;
+        for (int i = 0; i < np; ++i) three.map[u[(size_t) i]] = i;
+        three.on = true;
+        // (what the first GPU has queued may read these buffers.  One set of events and one sum for all layers: each layer
+        //  waits for three.in before the next one comes here)
+        CK(cudaEventRecord(three.clear, gx.s));
+        CK(cudaStreamWaitEvent(gx.os, three.clear, 0));
+        CK(cudaMemcpyAsync(gx.ids, S.h_ids, sizeof(int) * T * nu, cudaMemcpyHostToDevice, gx.os));
+        CK(cudaMemcpyAsync(gx.rw, S.h_w, sizeof(float) * T * nu, cudaMemcpyHostToDevice, gx.os));
+        CK(cudaMemcpyAsync(gx.pmap, three.map, sizeof(int) * ne, cudaMemcpyHostToDevice, gx.os));
+        CK(cudaMemcpyAsync(gx.lat, S.h_lat, sizeof(float) * T * lat, cudaMemcpyHostToDevice, gx.os));
+        CK(cudaEventRecord(three.rows, gx.os));
+        const std::shared_ptr<const DmaRuns> dr = dma_get();
+        std::vector<int> cuts(1, 0);   // (HY4_STREAM_PARTS' two over a fast link)
+        const int nc = np >= 2 * kCutMin ? 2 : 1;
+        for (int k = 1; k <= nc; ++k) cuts.push_back(np * k / nc);
+        for (int k = 0; k < nc; ++k) {
+            const int c0 = cuts[(size_t) k], c1 = cuts[(size_t) k + 1];
+            if (!stage_pass(l, u.data() + c0, c1 - c0, S.h_stage + (size_t) (slot + c0) * l.blob, gx.stage + (size_t) c0 * l.blob,
+                            gx.os, dr.get(), true, err))
+                return false;
+            CK(cudaEventRecord(gx.os_cut[k], gx.os));
+        }
+        CK(cudaStreamWaitEvent(gx.s, three.rows, 0));
+        gx.lat16_cur = nullptr;
+        if (lat16_on) {
+            k::to_f16(gx.lat, lat, T, lat, gx.xh16, lat, gx.s);
+            gx.lat16_cur = gx.xh16;
+        }
+        const bool ok = experts_sets(l, gx, T, err, gx.pmap, gx.stage, np, false, &cuts, gx.os_cut, S.h_ids, three.map);
+        gx.lat16_cur = nullptr;
+        if (!ok) return false;
+        CK(cudaEventRecord(gx.os_free, gx.s));   // (its slots free again, as after a streamed pass of its own)
+        gx.os_il = l.il;
+        CK(cudaMemcpyAsync(three.sum, gx.latout, sizeof(float) * T * lat, cudaMemcpyDeviceToHost, gx.s));
+        CK(cudaEventRecord(three.in, gx.s));
+        sst().streamed += np;
+        return true;
+    }
+    // the first GPU's sum waited for and added to the lane's (out), on the lane's threads
+    bool three_add(int T, float* out, std::string& err) {
+        CK(cudaEventSynchronize(three.in));
+        three.on = false;
+        const size_t lat = (size_t) g.n_lat;
+        constexpr int kRows = 32;
+        std::unique_lock<std::mutex> lk(pp_lane_mu, std::defer_lock);
+        if (pp_live.load(std::memory_order_relaxed)) lk.lock();   // (HY4_PP: the two stages share the lane)
+        lane->parallel_for((T + kRows - 1) / kRows, [&](int it) {
+            const size_t a = (size_t) it * kRows * lat, b = (size_t) std::min(T, (it + 1) * kRows) * lat;
+            for (size_t i = a; i < b; ++i) out[i] += three.sum[i];
+        });
+        return true;
+    }
+    // (a layer that failed in between: the first GPU still reads the host's rows and pages, the next request writes there)
+    void three_settle() {
+        if (!three.on) return;
+        three.on = false;
+        Gpu& gx = G[(size_t) L[0].gpu];
+        const maya::core::OnDevice on_first(gx.dev);
+        if (gx.os) (void) cudaStreamSynchronize(gx.os);
+        (void) cudaStreamSynchronize(gx.s);
+    }
+    struct ThreeSettle {
+        Impl& m;
+        ~ThreeSettle() { m.three_settle(); }
+    };
+
     // experts_streamed in two halves of kStage / 2 slots, in flight together (HY4_STREAM_PIPE=1; off by default: one pass at a time,
     // as before): the lane's threads copy pass i + 1 from the model's file into its half of the pinned bounce while
     // pass i crosses the bus on the copies' own stream, and its sets run on the layer's stream while pass i + 1
@@ -9402,6 +9529,7 @@ struct Model::Impl {
             }
             const int* slot = lane_on || hs_l || l.tpm >= 0 ? l.slot_d : nullptr;
             bool streamed = false, lat_pre = false;   // (lat_pre: the experts' sum wrote latout's int8 rows)
+            ThreeSettle settle{*this};   // (HY4_ROUTE_THREE: whatever way this layer ends)
             bool mixed = false;   // (HY4_ROUTE_SPLIT: some of the lane's experts streamed, the rest on the lane)
             const bool share = l.tpm >= 0 && !l.stream_e.empty() && T >= kTpStream;
             if (T > W) {
@@ -9480,7 +9608,31 @@ struct Model::Impl {
                                 const double t = std::max(cpu, s1 * (n_u - i - 1));
                                 if (t < best) best = t, k = i + 1;
                             }
-                            if (k == n_u) {
+                            ThreeSplit t3;
+                            if (three_turn(l, gp, T) && three_ready())   // (HY4_ROUTE_THREE)
+                                t3 = three_split(by, (double) l.blob, T, sizeof(float) * (double) lat, l.n_res,
+                                                 {route.lane_us, route.str_us[(size_t) L[0].gpu], route.str_us[gi]},
+                                                 2 * kCutMin, tp_stage_cap());   // (HY4_STREAM_OVERLAP=0 keeps the split, and so the answers)
+                            if (t3.first > 0) {
+                                S.split_cpu.assign((size_t) g.n_expert, 0);
+                                S.split_gpu.assign((size_t) g.n_expert, 0);
+                                std::vector<int> u;
+                                for (int i = 0; i < n_u; ++i) {
+                                    const int e = by[(size_t) i].second;
+                                    if (i < t3.lane) S.split_cpu[(size_t) e] = 1;
+                                    else if (i < t3.lane + t3.own) S.split_gpu[(size_t) e] = 1;
+                                    else u.push_back(e);
+                                }
+                                std::sort(u.begin(), u.end());
+                                if (route_three() > 1)
+                                    std::fprintf(stderr, "maya-hy4: HY4_ROUTE_THREE: layer %d, %d rows: experts %d first GPU, %d own "
+                                                 "link, %d lane; expected ends %.1f, %.1f, %.1f ms\n", l.il, T, t3.first, t3.own,
+                                                 t3.lane, t3.first_us * 1e-3, t3.own_us * 1e-3, t3.lane_us * 1e-3);
+                                ok = ok && three_start(l, T, u, t3.own, err);
+                                ok = ok && experts_streamed(l, gp, T, err, false, &S.split_gpu, true);
+                                streamed = mixed = true;
+                                stream = false;
+                            } else if (k == n_u) {
                                 stream = false;
                             } else if (k > 0) {
                                 S.split_cpu.assign((size_t) g.n_expert, 0);
@@ -9542,7 +9694,7 @@ struct Model::Impl {
                         if (fxl ? h_who[t * nu + j] != 0 : l.on_lane(e) && (!mixed || S.split_cpu[(size_t) e]))
                             S.lane_entries.push_back({t, e, S.h_w[t * nu + j]});
                     }
-                if (tp_ffn0_skip_zero_miss(tp_ffn0_fast, S.lane_entries.empty())) {
+                if (!three.on && tp_ffn0_skip_zero_miss(tp_ffn0_fast, S.lane_entries.empty())) {
                     if (T > W && S.route_side == 0) route_add(l, 0, 0.0, 0.0);
                     S.route_side = -1;
                     q4x_trial();
@@ -9554,6 +9706,7 @@ struct Model::Impl {
                         cpu_experts(*lane, l.cex, S.lane_entries, S.h_lat, T, S.h_cpu);
                     }
                     const double ms = (now_s() - tc) * 1e3;
+                    if (three.on && (!ok || !three_add(T, S.h_cpu, err))) return false;
                     sst().cpu_ms += ms;
                     if (prof) prof_acc[T > W ? " lane: the CPU's experts (prompt)" : " lane: the CPU's experts (token)"] += ms * 1e-3;
                     if (T > W && S.route_side == 0) route_add(l, 0, ms * 1e-3, S.route_amount);   // (the route's turns)

@@ -299,6 +299,41 @@ int main() {
         CHECK(hy4::dma_room(47e9, ram, 37.4e9, head, false) == R::half);   // one GPU, the headroom just kept
         CHECK(hy4::dma_room(47e9, ram, 37.4e9, head, true) == R::fits);    // ... HY4_STREAM_DMA=1
     }
+    {   // HY4_ROUTE_THREE's split: the best of all splits by its own estimate, the fewest tokens to the lane, caps kept
+        const hy4::ThreeRates r{15.716, 47.5895, 168.3043};
+        const double blob = 2709504, row = 1536 * 4;
+        auto prompt = [](int n, double top, double fall) {   // (tokens an expert: falling, at least 1)
+            std::vector<std::pair<int, int>> by;
+            for (int i = 0; i < n; ++i) by.emplace_back(std::max(1, (int) (top / (1 + fall * i))), (i * 7919) % 512);
+            std::sort(by.begin(), by.end());
+            return by;
+        };
+        auto same = [](const hy4::ThreeSplit& a, const hy4::ThreeSplit& b) {
+            return a.first == b.first && a.own == b.own && a.lane == b.lane && a.us == b.us;
+        };
+        for (int rows : {17, 100, 600, 1200, 2048})
+            for (int n : {0, 1, 5, 60, 154, 300})
+                for (int late : {1, 24}) {
+                    const auto by = prompt(n, rows / 5.0 + 1, 0.15);
+                    const hy4::ThreeSplit s = hy4::three_split(by, blob, rows, row, 358, r, late, 128);
+                    CHECK(s.first >= 0 && s.own >= 0 && s.lane >= 0 && s.first + s.own + s.lane == n);
+                    CHECK(s.first + s.own <= 128);
+                    CHECK(same(s, hy4::three_split(by, blob, rows, row, 358, r, late, 128)));   // (no state, no clock)
+                    const double end = std::max(s.lane_us, std::max(s.own_us, s.first_us));
+                    CHECK(s.us >= end && (s.first > 0 || s.us == end));
+                    for (int cap = 0; cap <= 128; cap += 16) {   // (fewer slots: never a better estimate, never over the cap)
+                        const hy4::ThreeSplit c = hy4::three_split(by, blob, rows, row, 358, r, late, cap);
+                        CHECK(c.us >= s.us && c.first + c.own <= cap && c.first + c.own + c.lane == n);
+                    }
+                }
+        // a chunk of 2,048 rows on two RTX 3090s: the first GPU the most, the lane most of the rarely used ones
+        const hy4::ThreeSplit s = hy4::three_split(prompt(154, 400, 0.15), blob, 2048, row, 358, r, 24, 128);
+        CHECK(s.first > s.own && s.lane > 0 && s.first > 0);
+        // a first GPU on a hopeless link gets nothing: the layer is split two ways as before
+        CHECK(hy4::three_split(prompt(154, 400, 0.15), blob, 2048, row, 358, {15.716, 1e6, 168.3043}, 24, 128).first == 0);
+        // a faster lane never gets fewer experts
+        CHECK(hy4::three_split(prompt(154, 400, 0.15), blob, 2048, row, 358, {7.0, 47.5895, 168.3043}, 24, 128).lane >= s.lane);
+    }
     {   // the settings measured on NVIDIA alone, and the DFly2 drafter's layout on two GPUs
         unsetenv("HY4_PP");
         CHECK(hy4::nv_switch("HY4_PP") == hy4::kNvBuild);
