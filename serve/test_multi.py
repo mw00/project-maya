@@ -441,6 +441,67 @@ class ACancelDuringAQuietRead(unittest.TestCase):
         self.assertEqual(self.engine._routes, {})
 
 
+# One conversation and an engine that says nothing at all until its STOP: as while it encodes a request's pictures
+MUTE_ENGINE = '''\
+#!/usr/bin/env python3
+import sys
+
+def out(s):
+    sys.stdout.write(s + "\\n")
+    sys.stdout.flush()
+
+out("READY 4096 stop")
+for line in sys.stdin:
+    f = line.split()
+    if f and f[0] == "QUIT":
+        break
+    if f and f[0] == "STOP":
+        out("DONE 0 10 1.0 0.0 cancel 0 0 0")
+'''
+
+
+class ACancelDuringASilentWait(unittest.TestCase):
+    """One conversation: a client gone away while the engine writes no line sends its STOP at once, not at the end of
+    the 10 s of silence - and the heartbeats and the stall watchdog's looks come no more often for it."""
+
+    def setUp(self):
+        import serve.server as srv
+        self.srv = srv
+        self.old = getattr(srv, "QUIET_S", None)                    # (None: a server from before it)
+        self.path = Path(tempfile.mkdtemp()) / "mute-engine.py"
+        self.path.write_text(MUTE_ENGINE)
+        self.path.chmod(0o755)
+        self.engine = StrataEngine(script_exe(self.path), [])
+
+    def tearDown(self):
+        if self.old is not None:
+            self.srv.QUIET_S = self.old
+        self.engine.close()
+        shutil.rmtree(self.path.parent, ignore_errors=True)
+
+    def test_the_stop_goes_out_as_the_client_goes_away(self):
+        cancel = threading.Event()
+        threading.Timer(0.3, cancel.set).start()                   # (no line and no heartbeat before it)
+        started = time.monotonic()
+        rest = list(self.engine.generate(list(range(10)), 10, {}, cancel))
+        self.assertLess(time.monotonic() - started, 2.0)           # not the 10 s wait
+        self.assertEqual(rest, [])
+        self.assertEqual(self.engine.last.get("finish"), "cancel")  # the engine got the STOP and ended it
+
+    def test_the_heartbeats_keep_their_time(self):
+        self.srv.QUIET_S = 1.0
+        cancel, looks, beats = threading.Event(), [], []
+        self.engine._stall_check = lambda heard, state: looks.append(time.monotonic())
+        started = time.monotonic()
+        for t in self.engine.generate(list(range(10)), 10, {}, cancel):
+            beats.append((t, time.monotonic() - started))
+            if len(beats) == 3:
+                cancel.set()
+        self.assertEqual([t for t, _ in beats], [None] * 3)
+        self.assertGreaterEqual(beats[-1][1], 3.0)                 # one for every QUIET_S, not for every short step
+        self.assertEqual(len(looks), 3)                            # (the watchdog looks as often as a heartbeat goes out)
+
+
 # One conversation, and STOP is looked at only after a slow "prompt chunk" (1.5 s): the stopped request's tokens and
 # DONE come long after the drain started.
 SLOW_STOP_ENGINE = r'''#!/usr/bin/env python3

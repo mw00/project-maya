@@ -1141,7 +1141,8 @@ def _drain_seconds() -> float:
 
 
 DRAIN_S = _drain_seconds()
-CANCEL_POLL_S = 0.2         # --parallel: how often a request waiting for its engine's next line looks at its cancel
+CANCEL_POLL_S = 0.2         # how often a request waiting for its engine's next line looks at its cancel
+QUIET_S = 10.0              # one conversation: the engine's silence before a heartbeat and a look by the stall watchdog
 STALL_CPU_SHARE = 0.02      # the engine may use 2% of one core over the window and still count as stuck: its idle
                             # threads' polls (the GLM service threads sleep 2 ms at a time when quiet); work is cores
 STALL_IO_EPS_B = 1 << 20    # bytes it may read or write in that window
@@ -2028,11 +2029,18 @@ class StrataEngine:
         # logprobs: a token is held until its LP line, which the engine writes right after its T line (an engine that
         # writes none for it: the token goes on at the next other line, without them)
         want_lp, lp_wait = logprobs_asked(sampling) is not None, None
+        # (the wait goes in short steps, as _generate_multi's (#1057): an engine writes no line while it encodes pictures
+        #  or reads a long chunk, and a client gone away (cancel) then got its STOP only at the end of the 10 s.  The
+        #  heartbeat and the stall watchdog's look keep their 10 s of silence)
+        step, waited_from = min(QUIET_S, CANCEL_POLL_S), time.monotonic()
         try:
             while True:
                 try:
-                    line = self.lines.get(timeout=10)
+                    line = self.lines.get(timeout=step)
                 except queue.Empty:
+                    if time.monotonic() - waited_from < QUIET_S and not cancel.is_set():
+                        continue
+                    waited_from = time.monotonic()
                     if lp_wait is not None:
                         t, lp_wait = lp_wait, None
                         yield t
@@ -2049,7 +2057,7 @@ class StrataEngine:
                 if line is None:
                     done = True
                     raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
-                heard = time.monotonic()
+                heard = waited_from = time.monotonic()
                 stall.clear()
                 if lp_wait is not None and not line.startswith("LP "):
                     t, lp_wait = lp_wait, None
