@@ -55,6 +55,20 @@ class WslNotYet(unittest.TestCase):
                 maya.set_up_ds4(args(ds4_quant="maya-xs"), {})
         self.assertIn("WSL2", fail.call_args.args[0])
 
+    def test_check_refused_under_wsl(self):
+        with patch.object(maya.S, "is_wsl", return_value=True), patch.object(maya, "fail", side_effect=Stop) as fail, \
+                patch.object(maya, "check_intel_pc") as check:
+            with self.assertRaises(Stop):
+                maya.check_pc(args(check=True), "deepseek", True, "1214-maya-xs")
+        self.assertIn("WSL2", fail.call_args.args[0])
+        check.assert_not_called()
+
+    def test_check_on_windows_says_pictures(self):
+        with patch.object(maya.S, "is_wsl", return_value=False), patch.object(maya, "check_intel_pc",
+                                                                             return_value={"backend": "intel"}) as check:
+            maya.check_pc(args(check=True), "deepseek", True, "1214-maya-xs")
+        self.assertIn("pictures", check.call_args.kwargs["what"])
+
     def test_picker_row_windows_only(self):
         rows = []
 

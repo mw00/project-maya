@@ -2156,7 +2156,16 @@ def offer_intel_ocloc(pc: dict) -> bool:
         return False
 
 
-def check_intel_pc(a, glm: bool = False) -> dict:
+def intel_ds4_not_wsl() -> None:
+    """DeepSeek-V4.1-Flash on Intel: Windows only for now.  Under WSL2 maya-ds4 builds and its kernel tests pass, but a
+    whole-model run does not work yet (the setup and --check refuse it there, in words)."""
+    if S.is_wsl():
+        fail(f"{Q.SHOWN['deepseek']} on Intel runs under Windows for now, not under WSL2 yet",
+             f"set it up from Windows: START-MAYA.bat --backend intel --model "
+             f"{Q.setup_id('deepseek', INTEL_DS4_QUANTS[0])}")
+
+
+def check_intel_pc(a, glm: bool = False, what: str = "text only, one conversation at a time") -> dict:
     """The Intel backend's PC check: a discrete Arc card (S.intel_verdict: a processor's own Intel GPU is refused in
     words), one GPU, Intel's oneAPI DPC++ compiler (icx / icpx), on Windows Visual Studio's Build Tools, the RAM the
     experts outside the VRAM are kept in.  Nothing asks nvidia-smi.  glm (GLM-5.3-Flash there): the RAM is only said
@@ -2183,7 +2192,7 @@ def check_intel_pc(a, glm: bool = False) -> dict:
             fail(f"--gpu {a.gpu} is not a discrete Arc card Maya can use",
                  "the cards that can be used: " + ", ".join(gpu_label(g) for g in usable))
     ok(f"using {gpu_label(chosen)}" + (f", driver {chosen['driver']}" if chosen.get("driver") else "") +
-       "; experimental Intel backend: text only, one conversation at a time")
+       f"; experimental Intel backend: {what}")
     vcvars = S.find_vcvars(cuda=False) if WIN else None
     if WIN and vcvars is None:
         fail("Visual Studio Build Tools (2022 or 2026) are needed: Intel's compiler uses their headers and linker",
@@ -2621,8 +2630,9 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
             return check_intel_pc(a, glm=True)
         if hy4:                                        # (Hy4-Flash's Maya sizes: experimental there, text only)
             return check_intel_pc(a, glm=True)
-        if ds4:                                        # (DeepSeek-V4.1-Flash: experimental there; the RAM only said -
-            return check_intel_pc(a, glm=True)         #  what does not fit is read from the drive)
+        if ds4:                                        # (DeepSeek-V4.1-Flash: experimental there, Windows only; the RAM
+            intel_ds4_not_wsl()                        #  only said - what does not fit is read from the drive)
+            return check_intel_pc(a, glm=True, what="pictures too, one conversation at a time")
         if not intel_runs(a, family):
             fail(INTEL_MODELS_ONLY, "other models: an NVIDIA or AMD GPU (--backend cuda / --backend hip)")
         # (Qwen4-35B-A3B: the RAM only said, as for GLM - what it means is its setup's fit line)
@@ -10544,16 +10554,14 @@ def set_up_ds4(a, prev: dict) -> Path | None:
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
     gguf = quant not in DS4_EXL3
     a.gpus_before = prev.get("gpu")                    # (the GPU question's default: this config's GPUs)
-    if getattr(a, "backend", None) == "intel" and S.is_wsl():
-        # (WSL2: maya-ds4 builds and its kernel tests pass there, but a whole-model run does not work yet - Windows does)
-        fail(f"{Q.SHOWN['deepseek']} on Intel runs under Windows for now, not under WSL2 yet",
-             f"set it up from Windows: START-MAYA.bat --backend intel --model {Q.setup_id('deepseek', 'maya-xs')}")
+    if getattr(a, "backend", None) == "intel":
+        intel_ds4_not_wsl()
     if getattr(a, "backend", None) == "intel" and quant not in INTEL_DS4_QUANTS:
         fail(f"{Q.shown('deepseek', quant)} on Intel: only {', '.join(Q.shown('deepseek', k) for k in INTEL_DS4_QUANTS)} "
-             "are run there for now", f"{ME} --backend intel --setup --model {Q.setup_id('deepseek', 'maya-xs')}")
+             "are run there for now", f"{ME} --backend intel --setup --model {Q.setup_id('deepseek', INTEL_DS4_QUANTS[0])}")
     pc = check_pc(a, "deepseek", gguf, quant)          # 1
     if pc.get("backend") == "intel":
-        warn(f"{Q.shown('deepseek', quant)} on Intel is run by Maya's team on an Arc B580 12 GB (Windows, WSL2), not yet "
+        warn(f"{Q.shown('deepseek', quant)} on Intel is run by Maya's team on an Arc B580 12 GB (Windows), not yet "
              "on other Arc cards: experimental - what does not fit in the card's VRAM and this PC's RAM is read from "
              "the drive (an NVMe SSD), so it starts with less memory and answers slower - tell us how it goes in an issue")
     step(2, "your choices")                            # 2
@@ -15513,6 +15521,9 @@ def main() -> int:
         elif a.backend == "intel" and a.model == INTEL_GLM_QUANT:
             say(f"This PC can run {INTEL_GLM_SHOWN} on its Intel Arc card (experimental). Run {ME} --backend intel "
                 f"--model {INTEL_GLM_ID} to set it up.")
+        elif a.backend == "intel" and ds4:
+            say(f"This PC can run {Q.shown('deepseek', quant)} on its Intel Arc card (experimental). Run {ME} --backend "
+                f"intel --model {Q.setup_id('deepseek', quant)} to set it up.")
         elif a.backend == "intel" and hy4:
             say(f"This PC can run {Q.shown('hy4', quant)} on its Intel Arc card (experimental). Run {ME} --backend "
                 f"intel --model {Q.setup_id('hy4', quant)} to set it up.")

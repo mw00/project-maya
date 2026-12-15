@@ -116,9 +116,10 @@ class Refusals(unittest.TestCase):
     def test_deepseek_goes_to_the_intel_check(self):
         # (DeepSeek-V4.1-Flash: experimental on Intel - set_up_ds4 keeps to INTEL_DS4_QUANTS itself)
         with patch.object(maya, "fail", side_effect=Stop), patch.object(maya, "step"), \
+                patch.object(maya.S, "is_wsl", return_value=False), \
                 patch.object(maya, "check_intel_pc", return_value=INTEL_PC) as chk:
             self.assertEqual(maya.check_pc(args(model=maya.DS4), "deepseek"), INTEL_PC)
-        self.assertEqual(chk.call_args.kwargs, {"glm": True})
+        self.assertTrue(chk.call_args.kwargs["glm"])
         self.assertIn(maya.Q.setup_id("deepseek", "maya-xs"), maya.INTEL_MODELS_ONLY)
 
     def test_hy4_goes_to_the_intel_check(self):
