@@ -916,6 +916,380 @@ void mv1_forms(std::mt19937& rng) {
 }
 #endif
 
+// The types of Maya-XS and Maya-M that Maya-S has at other places: Maya-XS's DFly2 drafter and layer 0's FFN in Q6_K,
+// Maya-M's attention and head in Q8_0, at their real widths.  A window's columns (1 to 8) against each column alone
+// (MAYA_IQ_MV1 off): the same bits, one matrix and two of one input (gate and up).  Forms against each other, not against
+// a reference of the host: a fault common to all of them is not seen here
+void mv_windows(std::mt19937& rng) {
+    struct Shape {
+        int type, k, n, jobs;
+    } shapes[] = {{iq::kQ6_K, 3072, 9216, 2},  {iq::kQ6_K, 9216, 3072, 1}, {iq::kQ6_K, 6144, 3072, 2},
+                  {iq::kQ6_K, 3072, 3072, 1},  {iq::kQ6_K, 8192, 3072, 1}, {iq::kQ6_K, 1024, 8192, 1},
+                  {iq::kQ6_K, 3072, 13824, 2}, {iq::kQ6_K, 13824, 3072, 1},
+                  {iq::kQ8_0, 16384, 3072, 1}, {iq::kQ8_0, 1024, 16384, 1}, {iq::kQ8_0, 3072, 16384, 1},
+                  {iq::kQ8_0, 3072, 120832, 1}};
+    constexpr int NC = 8;
+    std::uniform_int_distribution<int> byte(0, 255), q(-127, 127);
+    std::uniform_real_distribution<float> sc(1e-3f, 1.0f);
+    for (const Shape& z : shapes) {
+        const int bb = iq::block_bytes(z.type), rows = z.n * z.jobs;
+        const size_t ld = iq::row_bytes(z.type, z.k), nx = (size_t) z.k * NC;
+        std::vector<uint8_t> w(ld * rows);
+        for (auto& b : w) b = (uint8_t) byte(rng);
+        for (size_t i = 0; i < w.size() / bb; ++i)   // (each block's half-precision scale: small, of either sign)
+            w[i * bb + (z.type == iq::kQ6_K ? bb - 1 : 1)] = (uint8_t) ((byte(rng) & 0x83) | 0x10);
+        std::vector<int8_t> hq(nx);
+        for (auto& v : hq) v = (int8_t) q(rng);
+        std::vector<float> hd(nx / 32);
+        for (auto& v : hd) v = sc(rng);
+        uint8_t* dw;
+        int8_t* dq;
+        float *dd, *dy;
+        CU(cudaMalloc(&dw, w.size()));
+        CU(cudaMalloc(&dq, nx));
+        CU(cudaMalloc(&dd, hd.size() * 4));
+        CU(cudaMalloc(&dy, (size_t) rows * NC * 4));
+        CU(cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice));
+        CU(cudaMemcpy(dq, hq.data(), nx, cudaMemcpyHostToDevice));
+        CU(cudaMemcpy(dd, hd.data(), hd.size() * 4, cudaMemcpyHostToDevice));
+        auto run = [&](int c0, int nc) {   // (columns c0 .. c0 + nc - 1: column c of job i at c rows + i n)
+            CU(cudaMemset(dy, 0xff, (size_t) rows * NC * 4));
+            iq::MvJob j[2];
+            for (int i = 0; i < z.jobs; ++i) {
+                j[i].w = dw + ld * z.n * i;
+                j[i].ld = ld;
+                j[i].type = z.type;
+                j[i].k = z.k;
+                j[i].n = z.n;
+                j[i].ncol = nc;
+                j[i].xq = dq + (size_t) c0 * z.k;
+                j[i].xd = dd + (size_t) c0 * z.k / 32;
+                j[i].y = dy + (size_t) z.n * i;
+                j[i].ycs = (size_t) rows;
+            }
+            CHECK(iq::mv(j, z.jobs, nullptr));
+            std::vector<uint32_t> y((size_t) rows * nc);
+            CU(cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost));
+            return y;
+        };
+        std::vector<std::vector<uint32_t>> one;
+#if defined(MAYA_IQ_MV1_FORMS) && !defined(MAYA_USE_HIP)
+        iq::set_mv1(0);
+#endif
+        for (int c = 0; c < NC; ++c) one.push_back(run(c, 1));
+#if defined(MAYA_IQ_MV1_FORMS) && !defined(MAYA_USE_HIP)
+        iq::set_mv1(-1);
+#endif
+        size_t diff = 0, bad = 0, n = 0;
+        for (int nc = 1; nc <= NC; ++nc) {
+            const std::vector<uint32_t> y = run(0, nc);
+            for (size_t i = 0; i < y.size(); ++i, ++n) {
+                diff += y[i] != one[i / rows][i % rows];
+                bad += (y[i] & 0x7f800000u) == 0x7f800000u;   // (nothing written, or no number)
+            }
+        }
+        std::printf("  mv %s k %d n %d, %d jobs: windows of 1 to %d columns vs each alone: %zu of %zu values differ\n",
+                    iq::name(z.type), z.k, z.n, z.jobs, NC, diff, n);
+        CHECK(diff == 0 && bad == 0);
+        cudaFree(dw);
+        cudaFree(dq);
+        cudaFree(dd);
+        cudaFree(dy);
+    }
+}
+
+// HY4_LAT16: a prompt set's gate / up given its rows in F16 too (made by k::to_f16, as the engine does) against the F32
+// rows alone, every bit of h, in the expert types of Maya's sizes; and once with other values in the F16 rows, which must
+// change h where the tensor-core tiles read them
+void lat16_sets(std::mt19937& rng) {
+    const std::vector<int> rows = {70, 40, 17, 3, 100};   // (an expert's rows: the light kernels', one tile and two)
+    const int E = 1536, n_exp = (int) rows.size();
+    std::vector<int> bounds(1, 0);
+    for (int r : rows) bounds.push_back(bounds.back() + r);
+    const int N = bounds.back();
+    for (int type : {iq::kIQ2_XXS, iq::kIQ3_XXS, iq::kIQ4_XS}) {
+        const size_t rb = iq::row_bytes(type, E), gb = rb * E, blob = (3 * gb + 255) / 256 * 256;
+        std::vector<uint8_t> host(blob * n_exp);
+        for (int e = 0; e < n_exp; ++e)
+            for (int r = 0; r < 3 * E; ++r) random_k(type, E, host.data() + (size_t) e * blob + (size_t) r * rb, rng);
+        std::vector<float> x((size_t) N * E);
+        std::normal_distribution<float> nx(0.0f, 1.0f);
+        for (float& v : x) v = nx(rng);
+        std::vector<int> idx((size_t) N);
+        for (int i = 0; i < N; ++i) idx[(size_t) i] = (i * 7) % N;
+        uint8_t* dw;
+        float* dx;
+        uint16_t *dx16, *dh;
+        int *db, *di;
+        CU(cudaMalloc(&dw, host.size()));
+        CU(cudaMalloc(&dx, 4 * x.size()));
+        CU(cudaMalloc(&dx16, 2 * x.size()));
+        CU(cudaMalloc(&dh, 2 * x.size()));
+        CU(cudaMalloc(&db, 4 * bounds.size()));
+        CU(cudaMalloc(&di, 4 * idx.size()));
+        CU(cudaMemcpy(dw, host.data(), host.size(), cudaMemcpyHostToDevice));
+        CU(cudaMemcpy(dx, x.data(), 4 * x.size(), cudaMemcpyHostToDevice));
+        CU(cudaMemcpy(db, bounds.data(), 4 * bounds.size(), cudaMemcpyHostToDevice));
+        CU(cudaMemcpy(di, idx.data(), 4 * idx.size(), cudaMemcpyHostToDevice));
+        std::vector<uint16_t> h[3];
+        for (int on = 0; on < 3; ++on) {   // (F32 alone, the same rows in F16, other values in F16)
+            if (on == 1) hy4::k::to_f16(dx, E, N, E, dx16, E, nullptr);
+            if (on == 2) CU(cudaMemset(dx16, 0x3c, 2 * x.size()));
+            CU(cudaMemset(dh, 0xff, 2 * x.size()));
+            iq::SetArgs a;
+            a.wbase = dw;
+            a.stride = blob;
+            a.tr[1] = gb;
+            a.tr[2] = 2 * gb;
+            a.bounds = db;
+            a.max_rows = 100;
+            a.n_exp = n_exp;
+            a.n_embd = a.n_ff = a.ldx = a.ldo = E;
+            a.limit = 10.0f;
+            a.xf = dx;
+            a.xh = on ? dx16 : nullptr;
+            a.idx = di;
+            a.h = dh;
+            a.tg = a.td = type;
+            CHECK(iq::set_gate_up(a, nullptr));
+            h[on].resize(x.size());
+            CU(cudaMemcpy(h[on].data(), dh, 2 * x.size(), cudaMemcpyDeviceToHost));
+        }
+        size_t diff = 0, bad = 0, read = 0;
+        for (size_t i = 0; i < x.size(); ++i) {
+            diff += h[0][i] != h[1][i];
+            read += h[0][i] != h[2][i];
+            bad += (h[1][i] & 0x7c00u) == 0x7c00u;
+        }
+        std::printf("  prompt sets, gate / up %s: the rows in F16 (HY4_LAT16) vs F32: %zu of %zu values differ (other "
+                    "values in them: %zu)\n", iq::name(type), diff, x.size(), read);
+        CHECK(diff == 0 && bad == 0);
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)   // (the Intel build has no such tiles, and reports major 8)
+        int dev = 0, major = 0;
+        CU(cudaGetDevice(&dev));
+        CU(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+        const char* no = std::getenv("MAYA_DS4_NO_TC");
+        if (major >= 7 && !(no != nullptr && no[0] == '1')) CHECK(read > 0);   // (the tensor-core tiles read the F16 rows)
+#endif
+        for (void* p : {(void*) dw, (void*) dx, (void*) dx16, (void*) dh, (void*) db, (void*) di}) cudaFree(p);
+    }
+}
+
+// HY4_Q4X: the CPU lane's experts re-coded at 4 bits against the file's IQ2_XXS rows, every bit of the sums - no copy,
+// every second expert's and all, calls of 1 to 80 tokens (no GPU needed; Maya-XS alone has them: one IQ3_XXS layer on the
+// lane turns them off)
+void q4x_copies(std::mt19937& rng) {
+    const int E = 1536, n_exp = 24, nu = 16;
+    const size_t rb = iq::row_bytes(iq::kIQ2_XXS, E), mb = rb * E;
+    std::uniform_real_distribution<float> sc(0.0005f, 0.004f);
+    std::vector<uint8_t> w[3];
+    for (auto& m : w) {
+        m.resize(mb * n_exp);
+        for (int r = 0; r < E * n_exp; ++r) random_k(iq::kIQ2_XXS, E, m.data() + (size_t) r * rb, rng);
+        for (size_t at = 0; at < m.size(); at += iq::block_bytes(iq::kIQ2_XXS)) {   // (a scale of its own a block)
+            const uint16_t d = f2h(sc(rng));
+            std::memcpy(m.data() + at, &d, 2);
+        }
+    }
+    hy4::CpuExperts cx;
+    std::string err;
+    CHECK(cx.init(iq::kIQ2_XXS, iq::kIQ2_XXS, E, E, err));
+    cx.gate = w[0].data();
+    cx.up = w[1].data();
+    cx.down = w[2].data();
+    cx.limit = 10.0f;
+    if (!cx.q4x_can()) {
+        // (the engine does without them in three cases: the third is a fault)
+        const char* e = std::getenv("DS4_IQ_Q4X");
+        const bool off = e != nullptr && std::atoi(e) == 0;
+#if (defined(__x86_64__) || defined(__i386__)) && defined(__GNUC__)
+        const bool avx2 = __builtin_cpu_supports("avx2") != 0 && __builtin_cpu_supports("fma") != 0;
+#else
+        const bool avx2 = false;   // (not asked here)
+#endif
+        std::printf("  CPU lane, 4-bit copies: skipped, %s\n",
+                    off ? "DS4_IQ_Q4X=0" : avx2 ? "their rows failed their own check" : "no AVX2 and FMA known");
+        CHECK(off || !avx2);
+        return;
+    }
+    hy4::Lane lane(std::max(1, std::min(32, hy4::Lane::cpus() / 2)) - 1);   // (the CPUs this process may use)
+    const int was = hy4::lane_count().q4x_mode.load();
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<std::vector<float>> ref;
+    const int Ts[] = {1, 2, 3, 5, 16, 80};
+    std::vector<std::vector<float>> xs;
+    std::vector<std::vector<hy4::CpuEntry>> es;
+    for (int T : Ts) {
+        std::vector<float> x((size_t) T * E);
+        for (float& v : x) v = nd(rng);
+        std::vector<hy4::CpuEntry> ent;
+        for (int t = 0; t < T; ++t)
+            for (int j = 0, e = (int) (rng() % n_exp); j < nu; ++j, e = (e + 1 + 4 * (int) (j == 7)) % n_exp)
+                ent.push_back({t, e, 0.01f * (float) (1 + rng() % 20)});
+        xs.push_back(x);
+        es.push_back(ent);
+    }
+    for (int made = 0; made < 3; ++made) {
+        if (made == 1) cx.q4x = std::make_shared<hy4::Q4xSet>(n_exp);
+        for (int e = made == 1 ? 0 : 1; made > 0 && e < n_exp; e += 2) CHECK(cx.q4x_make(e));
+        hy4::lane_count().q4x_mode.store(1);
+        size_t diff = 0, n = 0;
+        long long ents = 0;
+        for (const auto& e : es) ents += (long long) e.size();
+        const long long before = hy4::lane_count().q4x.load();
+        for (size_t i = 0; i < xs.size(); ++i) {
+            std::vector<float> out(xs[i].size(), NAN);
+            hy4::cpu_experts(lane, cx, es[i], xs[i].data(), Ts[i], out.data());
+            if (made == 0) ref.push_back(out);
+            for (size_t k = 0; k < out.size(); ++k, ++n)
+                diff += std::memcmp(&out[k], &ref[i][k], 4) != 0 || !std::isfinite(out[k]);
+        }
+        const long long on = hy4::lane_count().q4x.load() - before;
+        std::printf("  CPU lane, %s 4-bit copies (HY4_Q4X), %d threads in %d lists: %zu of %zu values differ, %lld experts' "
+                    "runs on copies\n", made == 0 ? "no" : made == 1 ? "half the" : "all", lane.threads() + 1, lane.slots(),
+                    diff, n, on);
+        CHECK(diff == 0 && (made == 0 ? on == 0 : made == 1 ? on > 0 && on < ents : on == ents));
+    }
+    hy4::lane_count().q4x_mode.store(was);
+}
+
+// The v_b heads of a full attention layer at their real size (64 of 512 x 256, 32 with a lookup layer), Q8_0 as in Maya-M
+// and Q6_K as in Maya-S: a window's columns (2 to 8) against each column alone (MAYA_IQ_MV1 off), the same bits
+void mv_heads_windows(std::mt19937& rng) {
+    constexpr int NC = 8, K = 512, N = 256;
+    std::uniform_int_distribution<int> byte(0, 255), q(-127, 127);
+    std::uniform_real_distribution<float> sc(1e-3f, 1.0f);
+    for (int type : {iq::kQ8_0, iq::kQ6_K})
+        for (int H : {64, 32}) {
+            const int bb = iq::block_bytes(type);
+            const size_t rb = iq::row_bytes(type, K), nx = (size_t) H * NC * K, ny = (size_t) H * NC * N;
+            std::vector<uint8_t> w(rb * N * H);
+            for (auto& b : w) b = (uint8_t) byte(rng);
+            for (size_t i = 0; i < w.size() / bb; ++i)   // (each block's half-precision scale: small, of either sign)
+                w[i * bb + (type == iq::kQ6_K ? bb - 1 : 1)] = (uint8_t) ((byte(rng) & 0x83) | 0x10);
+            std::vector<int8_t> hq(nx);
+            for (auto& v : hq) v = (int8_t) q(rng);
+            std::vector<float> hd(nx / 32);
+            for (auto& v : hd) v = sc(rng);
+            uint8_t* dw;
+            int8_t* dq;
+            float *dd, *dy;
+            CU(cudaMalloc(&dw, w.size()));
+            CU(cudaMalloc(&dq, nx));
+            CU(cudaMalloc(&dd, hd.size() * 4));
+            CU(cudaMalloc(&dy, ny * 4));
+            CU(cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice));
+            CU(cudaMemcpy(dq, hq.data(), nx, cudaMemcpyHostToDevice));
+            CU(cudaMemcpy(dd, hd.data(), hd.size() * 4, cudaMemcpyHostToDevice));
+            auto run = [&](int c0, int nc) {   // (head h's column c: inputs at (h NC + c) K, sums at (h nc + c) N)
+                CU(cudaMemset(dy, 0xff, ny * 4));
+                iq::MvJob j;
+                j.w = dw;
+                j.ld = rb;
+                j.type = type;
+                j.k = K;
+                j.n = N;
+                j.ncol = nc;
+                j.xq = dq + (size_t) c0 * K;
+                j.xd = dd + (size_t) c0 * K / 32;
+                j.y = dy;
+                j.ycs = N;
+                CHECK(iq::mv_heads(j, H, rb * N, (size_t) NC * K, (size_t) NC * K / 32, (size_t) nc * N, nullptr));
+                std::vector<uint32_t> y((size_t) H * nc * N);
+                CU(cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost));
+                return y;
+            };
+            std::vector<std::vector<uint32_t>> one;
+#if defined(MAYA_IQ_MV1_FORMS) && !defined(MAYA_USE_HIP)
+            iq::set_mv1(0);
+#endif
+            for (int c = 0; c < NC; ++c) one.push_back(run(c, 1));
+#if defined(MAYA_IQ_MV1_FORMS) && !defined(MAYA_USE_HIP)
+            iq::set_mv1(-1);
+#endif
+            size_t diff = 0, bad = 0, n = 0;
+            for (int nc = 1; nc <= NC; ++nc) {
+                const std::vector<uint32_t> y = run(0, nc);
+                for (int h = 0; h < H; ++h)
+                    for (int c = 0; c < nc; ++c)
+                        for (int r = 0; r < N; ++r, ++n) {
+                            const uint32_t v = y[((size_t) h * nc + c) * N + r];
+                            diff += v != one[(size_t) c][(size_t) h * N + r];
+                            bad += (v & 0x7f800000u) == 0x7f800000u;   // (nothing written, or no number)
+                        }
+            }
+            std::printf("  mv_heads %s, %d heads of %d x %d: windows of 1 to %d columns vs each alone: %zu of %zu values "
+                        "differ\n", iq::name(type), H, K, N, NC, diff, n);
+            CHECK(diff == 0 && bad == 0);
+            cudaFree(dw);
+            cudaFree(dq);
+            cudaFree(dd);
+            cudaFree(dy);
+        }
+}
+
+// HY4_LANE_SPLIT: the CPU lane with a list of rows a core against one list for all, every bit of the sums, in the expert
+// types of Maya's sizes, calls of 1 to 16 tokens (longer ones keep the one list)
+void lane_split(std::mt19937& rng) {
+#if defined(__linux__)
+    const int E = 1536, n_exp = 24, nu = 16, threads = std::max(1, std::min(32, hy4::Lane::cpus() / 2)) - 1;
+    const char* e0 = std::getenv("HY4_LANE_SPLIT");
+    const std::string was = e0 != nullptr ? e0 : "";
+    setenv("HY4_LANE_SPLIT", "0", 1);
+    hy4::Lane one(threads);
+    setenv("HY4_LANE_SPLIT", "1", 1);
+    hy4::Lane split(threads);
+    if (e0 != nullptr) setenv("HY4_LANE_SPLIT", was.c_str(), 1);
+    else unsetenv("HY4_LANE_SPLIT");
+    if (split.slots() < 2) {
+        std::printf("  CPU lane, HY4_LANE_SPLIT: no list a core with %d threads here, skipped\n", threads + 1);
+        return;
+    }
+    CHECK(one.slots() == 1);
+    std::uniform_real_distribution<float> sc(0.0005f, 0.004f);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    for (int type : {iq::kIQ2_XXS, iq::kIQ3_XXS, iq::kIQ4_XS}) {
+        const size_t rb = iq::row_bytes(type, E);
+        std::vector<uint8_t> w[3];
+        for (auto& m : w) {
+            m.resize(rb * E * n_exp);
+            for (int r = 0; r < E * n_exp; ++r) random_k(type, E, m.data() + (size_t) r * rb, rng);
+            for (size_t at = 0; at < m.size(); at += iq::block_bytes(type)) {   // (a scale of its own a block)
+                const uint16_t d = f2h(sc(rng));
+                std::memcpy(m.data() + at, &d, 2);
+            }
+        }
+        hy4::CpuExperts cx;
+        std::string err;
+        CHECK(cx.init(type, type, E, E, err));
+        cx.gate = w[0].data();
+        cx.up = w[1].data();
+        cx.down = w[2].data();
+        cx.limit = 10.0f;
+        size_t diff = 0, n = 0;
+        for (int T : {1, 2, 3, 5, 8, 16}) {
+            std::vector<float> x((size_t) T * E), a(x.size(), NAN), b(x.size(), NAN);
+            for (float& v : x) v = nd(rng);
+            std::vector<hy4::CpuEntry> ent;
+            for (int t = 0; t < T; ++t)
+                for (int j = 0, e = (int) (rng() % n_exp); j < nu; ++j, e = (e + 1 + 4 * (int) (j == 7)) % n_exp)
+                    ent.push_back({t, e, 0.01f * (float) (1 + rng() % 20)});
+            hy4::cpu_experts(one, cx, ent, x.data(), T, a.data());
+            // (the lane's buffers outlive a call: one with other inputs between the two, or rows the split leaves out
+            //  would still hold the right sums)
+            std::vector<float> z(x.size(), 1.0f), zo(x.size());
+            hy4::cpu_experts(one, cx, ent, z.data(), T, zo.data());
+            hy4::cpu_experts(split, cx, ent, x.data(), T, b.data());
+            for (size_t k = 0; k < a.size(); ++k, ++n)
+                diff += std::memcmp(&a[k], &b[k], 4) != 0 || !std::isfinite(a[k]);
+        }
+        std::printf("  CPU lane, %s, %d threads: %d lists (HY4_LANE_SPLIT) vs one: %zu of %zu values differ\n",
+                    iq::name(type), threads + 1, split.slots(), diff, n);
+        CHECK(diff == 0);
+    }
+#endif
+}
+
 // HY4_MV_BENCH=1: mv_heads's time a launch, rows packed (MAYA_IQ_MV_RW) vs one a warp, in turns, at Hy4's attention
 // head shapes (k_b: k = nope, n = kv_lora; v_b: k = kv_lora, n = v_mla; a tensor-parallel member's heads), with the
 // two forms' outputs compared.  HY4_MV_BENCH_SHAPES="type:k:n:H ..." (type 8 = Q8_0, 6 = Q6_K) replaces the shapes
@@ -1137,6 +1511,14 @@ int main() {
         ne23_forms(rng2);
     }
 #endif
+    {
+        std::mt19937 rng2(7);   // (its own draws: the cases after it keep theirs)
+        mv_windows(rng2);
+        lat16_sets(rng2);
+        q4x_copies(rng2);
+        mv_heads_windows(rng2);
+        lane_split(rng2);
+    }
     // the lower-bit types (gate = up = down a layer): the same three forms
     for (int ty : {iq::kIQ2_XXS, iq::kIQ2_S, iq::kIQ3_XXS, iq::kIQ4_XS, iq::kQ5_K}) {
         CHECK(iq::expert_supported(ty));
