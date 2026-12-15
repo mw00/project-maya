@@ -10105,6 +10105,94 @@ struct Model::Impl {
     // latent rows go into the trunk layers' caches at pos .. pos + n: the trunk rewrites a position's row before it
     // reads it, so they are never read by it.
     std::vector<int> df_pk, df_hk, df_hn;
+    // (HY4_AHEAD, on by default where HY4_PP's gates hold with the DFly2 drafter: the first GPU's layers of the round's
+    //  token run while the second GPU drafts - that GPU waited for the drafter before.  A round whose first draft stays
+    //  below the floor is the token alone: Model::forward goes on from the layer reached.  A round with drafts drops
+    //  the layers run, its window's rows written again from the first layer.  The same launches on the same rows: the
+    //  same tokens.  This thread alone: a layer queued at a time until the first draft is in)
+    struct Ahead {
+        bool live = false;       // (layers [0, next) of the token tok at pos are queued: forward may go on from them)
+        bool stale = false;      // (dropped: GPU a's stream may still read the host's rows)
+        int tok = 0;
+        int64_t pos = 0;
+        size_t next = 0;
+        float* h_r = nullptr;    // (pinned: the first draft's id and probability; pp.pinned owns it)
+        cudaEvent_t ev = nullptr;
+        Stats st0;               // (the counts before it: a dropped start counts nothing)
+    } ah;
+    const bool ahead_env = nv_switch("HY4_AHEAD");   // (AMD, Intel: not measured, off)
+    bool ahead_on() const {
+        return ahead_env && pp.on && pp.head1 && df.on && ah.h_r != nullptr && fx.mode == 0 && grow_cap >= o.max_ctx &&
+               o.profile_out.empty() && imgs.empty() && !prof && !dump && !inject && dfly_dump == nullptr;
+    }
+    void ahead_drop() {
+        if (!ah.live) return;
+        ah.live = false;
+        ah.stale = true;
+        st = ah.st0;
+    }
+    // (the host's rows of a dropped start - h_x, the Engram rows, sh[0] - free again)
+    bool ahead_settle(std::string& err) {
+        if (!ah.stale) return true;
+        ah.stale = false;
+        CK(cudaSetDevice(G[(size_t) pp.g0].dev));
+        CK(cudaStreamSynchronize(G[(size_t) pp.g0].s));
+        return true;
+    }
+    // the first GPU's layers of tok at pos, until ah.ev is done or they are all queued
+    bool ahead_run(int tok, int64_t pos, std::string& err) {
+        if (!ahead_settle(err)) return false;
+        ah.st0 = st;
+        fwd_begin(&tok, 1, pos);
+        ah.live = true;
+        ah.tok = tok;
+        ah.pos = pos;
+        ah.next = 0;
+        if (!snap_take(pos, err) || !win_begin(&tok, 1, pos, err, pp.pos[1])) return false;
+        Gpu& ga = G[(size_t) pp.g0];
+        CK(cudaSetDevice(ga.dev));
+        CK(cudaMemcpyAsync(ga.pos, pp.pos[1], sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, ga.s));
+        CK(cudaMemcpyAsync(ga.cur, h_x, sizeof(float) * g.n_embd, cudaMemcpyHostToDevice, ga.s));
+        k::expand_streams(ga.cur, 1, g.hc, g.n_embd, ga.x, ga.s);
+        while (ah.next < pp.split) {
+            const cudaError_t q = cudaEventQuery(ah.ev);
+            if (q != cudaErrorNotReady) {
+                CK(q);
+                break;
+            }
+            Layer& l = L[ah.next];
+            if (l.eg >= 0 && !engram(l, ga, 1, err)) return false;
+            if (!attention(l, ga, 1, pos, err) || !ffn(l, ga, 1, err)) return false;
+            ++ah.next;
+        }
+        return true;
+    }
+    // a forward's start: the routes of the window before it settled, the sequence cut at pos0 and ids after it
+    void fwd_begin(const int* ids, int n, int64_t pos0) {
+        // (HY4_HOT: the last token window's rows before pos0 were kept - their routes count - the others are read again
+        //  or were drafts not kept; this one's rows wait until the next forward or Model::answered says which are kept.
+        //  No experts move here: an answer runs on one placement)
+        hot.rec = false;
+        if (hot.on && !hot.quiet) {
+            hot_settle(pos0);
+            if (n <= W) {
+                hot.rec = true;
+                hot.pend_pos = pos0;
+                hot.pend_T = n;
+            }
+        }
+        ring_lo = ring_lo_at(pos0, ring_lo, end, ring);   // (#1091)
+        snap_drop(snaps, pos0);   // (restore points past pos0 are another sequence's)
+        tokens.resize((size_t) pos0);
+        // (the MTP cache's rows from pos0 on are the drafts' own - but the row at pos0 when this is the token the last
+        //  drafts started from, there: that one is the model's)
+        const bool anchor = pos0 == mtp_apos && ids[0] == mtp_atok && mtp_done == pos0 + 1 && imgs.empty() &&
+                            !std::getenv("HY4_MTP_FULL");
+        if (!anchor) mtp_done = std::min(mtp_done, pos0);
+        mtp_apos = -1;
+        tokens.insert(tokens.end(), ids, ids + n);
+        end = pos0;
+    }
     bool dfly_draft(int tok, int64_t pos, int n, float floor, std::vector<int>& d, std::vector<float>& conf,
                     std::string& err) {
         d.clear();
@@ -10224,8 +10312,22 @@ struct Model::Impl {
             }
             k::top1(hg.logits, g.n_vocab, df.top, s);
             float r[2];
-            CK(cudaMemcpyAsync(r, df.top, sizeof r, cudaMemcpyDeviceToHost, s));
-            CK(cudaStreamSynchronize(s));
+            if (i == 0 && ahead_on()) {   // (HY4_AHEAD: the token's layers on the first GPU until this draft is in)
+                CK(cudaMemcpyAsync(ah.h_r, df.top, sizeof r, cudaMemcpyDeviceToHost, s));
+                CK(cudaEventRecord(ah.ev, s));
+                k::submit(s);
+                if (!ahead_run(tok, pos, err)) {
+                    ahead_drop();
+                    return false;
+                }
+                CK(cudaSetDevice(hg.dev));
+                CK(cudaEventSynchronize(ah.ev));
+                std::memcpy(r, ah.h_r, sizeof r);
+                if (r[1] >= floor) ahead_drop();
+            } else {
+                CK(cudaMemcpyAsync(r, df.top, sizeof r, cudaMemcpyDeviceToHost, s));
+                CK(cudaStreamSynchronize(s));
+            }
             if (dmp) dfly_file("hc_" + std::to_string(i) + ".f32", df.t, rb, true, s);
             int id;
             std::memcpy(&id, &r[0], 4);
@@ -10745,7 +10847,14 @@ struct Model::Impl {
     }
 
     bool window_run(const int* ids, int T, int64_t p0, int want, float* logits_out, std::string& err) {
-        if (!win_begin(ids, T, p0, err)) return false;
+        const bool ahead = ah.live;   // (HY4_AHEAD: this token's first layers are queued - Model::forward checked it)
+        if (ahead) {
+            ah.live = false;
+            for (int j = 0; j < 3; ++j) h_pos[(size_t) j * Tc] = pp.pos[1][(size_t) j * Tc];
+            CK(cudaSetDevice(G[(size_t) pp.g0].dev));
+        } else if (!win_begin(ids, T, p0, err)) {
+            return false;
+        }
         const int E = g.n_embd, hc = g.hc;
         if (tp > 1) return window_tp(ids, T, p0, want, logits_out, err);
 
@@ -11017,8 +11126,9 @@ struct Model::Impl {
             CK(cudaEventRecord(fx.pe0, G[0].s));
         }
         const double hsp_t0 = do_hs_prof ? now_s() : 0.0;
-        int cur = -1;
-        for (Layer& l : L) {
+        int cur = ahead ? pp.g0 : -1;
+        for (size_t li = ahead ? ah.next : 0; li < L.size(); ++li) {
+            Layer& l = L[li];
             Gpu& gp = G[(size_t) l.gpu];
             if (l.gpu != cur) {
                 const bool pos_ok =
@@ -11434,6 +11544,7 @@ struct Model::Impl {
         if (pp.host)
             for (int d = 0; d < (pp.head1 ? 1 : 2); ++d)
                 for (int j = 0; j < 2; ++j) pin(pp.hb[d][j], pp.hx_b);
+        if (df.on && pp.head1) pin(ah.h_r, sizeof(float) * 2);   // (HY4_AHEAD)
         if (!okp) return off("pinned host memory for stage 1's buffers not given");
         for (int j = 0; j < 2; ++j) {
             CK(cudaSetDevice(ga.dev));
@@ -11452,6 +11563,7 @@ struct Model::Impl {
             if (!out_a) CK(cudaEventCreateWithFlags(&pp.ev_out[j], cudaEventDisableTiming));
         }
         CK(cudaSetDevice(G[(size_t) head_gpu].dev));
+        if (df.on && pp.head1) CK(cudaEventCreateWithFlags(&ah.ev, cudaEventDisableTiming));
         pp.g0 = a;
         pp.g1 = b;
         pp.split = split;
@@ -11468,6 +11580,8 @@ struct Model::Impl {
     // (HY4_PP) the buffers back (a gate failed at the load, or the engine's end) - thread B stopped first
     void pp_release() {
         pp_stop();
+        std::string e0;
+        if (pp.on) (void) ahead_settle(e0);   // (a dropped start's copies out of pp.pos[1] done)
         pp.on = false;
         if (pp.hx) {
             cudaSetDevice(G[(size_t) head_gpu].dev);
@@ -11483,6 +11597,8 @@ struct Model::Impl {
                     cudaEventDestroy(*e);
                     *e = nullptr;
                 }
+        if (ah.ev) cudaEventDestroy(ah.ev);
+        ah = Ahead();
         for (int j = 0; j < 2; ++j) {
             if (pp.cs[j]) cudaStreamDestroy(pp.cs[j]);
             pp.cs[j] = nullptr;
@@ -13512,29 +13628,12 @@ bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits
         return false;
     }
     m->tops_n = 0;
-    // (HY4_HOT: the last token window's rows before pos0 were kept - their routes count - the others are read again
-    //  or were drafts not kept; this one's rows wait until the next forward or Model::answered says which are kept.
-    //  No experts move here: an answer runs on one placement)
-    m->hot.rec = false;
-    if (m->hot.on && !m->hot.quiet) {
-        m->hot_settle(pos0);
-        if (n <= W) {
-            m->hot.rec = true;
-            m->hot.pend_pos = pos0;
-            m->hot.pend_T = n;
-        }
+    const bool ahead = m->ah.live && n == 1 && ids[0] == m->ah.tok && pos0 == m->ah.pos;   // (HY4_AHEAD: begun by the draft)
+    if (!ahead) {
+        m->ahead_drop();
+        if (!m->ahead_settle(err)) return false;
+        m->fwd_begin(ids, n, pos0);
     }
-    m->ring_lo = ring_lo_at(pos0, m->ring_lo, m->end, m->ring);   // (#1091)
-    snap_drop(m->snaps, pos0);   // (restore points past pos0 are another sequence's)
-    m->tokens.resize((size_t) pos0);
-    // (the MTP cache's rows from pos0 on are the drafts' own - but the row at pos0 when this is the token the last
-    //  drafts started from, there: that one is the model's)
-    const bool anchor = pos0 == m->mtp_apos && ids[0] == m->mtp_atok && m->mtp_done == pos0 + 1 && m->imgs.empty() &&
-                        !std::getenv("HY4_MTP_FULL");
-    if (!anchor) m->mtp_done = std::min(m->mtp_done, pos0);
-    m->mtp_apos = -1;
-    m->tokens.insert(m->tokens.end(), ids, ids + n);
-    m->end = pos0;
     // the last chunk takes the last min(n, Tc) tokens (the wanted rows among them), the ones before it chunks of Tc
     const int Tc = m->plan_tc(n), last = std::min(n, Tc), head = n - last;   // (HY4_EVEN_CHUNKS: plan_tc)
     int done = 0;
