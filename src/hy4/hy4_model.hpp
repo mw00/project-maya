@@ -11,7 +11,9 @@
 // over F16 weight bands, ds4_iq's expert sets); each token sees what the GGUF's reference graph (hy_v4_flash) gives it.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -196,6 +198,11 @@ public:
     /// (HY4_PP) whether a forward of n prompt tokens now would take HY4_PP's pipelined path (its gates, side-effect
     /// free; false with HY4_PP unset) - the server reads such a prompt in one forward instead of a chunk a call
     bool pipelines(int n) const;
+    /// (HY4_PP) a pipelined forward's caller: `read(n)` is called on the forward's own thread with the prompt's first n
+    /// tokens read, as its chunks end (not for the last one: the forward returns); `*stop` true: no further chunk is
+    /// begun, the ones begun are finished, and forward returns true with end() before its last token and no logits.
+    /// Both stay until the next call (nullptr, {}: none); a forward that is not pipelined does not look at them
+    void watch(const std::atomic<bool>* stop, std::function<void(int)> read);
     /// the GPUs a layer is split over (tensor parallel: 2 or more; 1: the layer split or one GPU)
     int tensor_parallel() const;
     int eos() const;

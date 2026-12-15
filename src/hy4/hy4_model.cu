@@ -11089,9 +11089,27 @@ struct Model::Impl {
         float *valid2 = nullptr, *egs2 = nullptr;
         std::vector<void*> pinned;       // (PP's own pinned buffers, freed with the engine)
         cudaEvent_t ev_s0[2] = {}, ev_copied[2] = {}, ev_out[2] = {}, ev_head[2] = {};
+        // (the hand-offs through pinned host memory where the GPUs have no tested peer/driver copy: hb[0][j] stage 0's
+        //  state out of GPU a on its stream cs[0] and into GPU b on b's; hb[1][j] stage 1's final state out on b's
+        //  stream and into hx on a's stream cs[1] - ev_out then GPU a's)
+        bool host = false;
+        // (head1: the head on stage 1's GPU - the DFly2 drafter's layout, its trunk layers and the head on the last
+        //  GPU: thread B runs each chunk's head after its layers, from G[b].x; no hx, no hand-off back.  The forward's
+        //  ids, chunk offsets, the last chunk's want and the logits' buffer for it)
+        bool head1 = false;
+        const int* ids = nullptr;
+        std::vector<int> off;
+        int want = 0;
+        float* logits = nullptr;
+        void* hb[2][2] = {};
+        cudaStream_t cs[2] = {};
+        cudaEvent_t ev_h1[2] = {}, ev_h2[2] = {};
         std::vector<int> cT;
         std::vector<int64_t> cp0;
         int ready = -1, copied = -1, out = -1, headq = -1;
+        int stop_at = 0;                 // (the chunks this forward runs: all, or fewer once its caller's stop is seen)
+        const std::atomic<bool>* stop = nullptr;   // (Model::watch)
+        std::function<void(int)> read;
         long job = 0, job_done = 0;
         bool quit = false, fail = false, b_live = false;
         std::string err;
@@ -11103,17 +11121,23 @@ struct Model::Impl {
     const int* pp_hpos = nullptr;        // (HY4_PP: the head's chunk's positions - mtp_catch_up)
     // (HY4_PP) at the load's end, after the warm-up: the gates that hold for the whole run, the buffers, one INFO
     // line.  HY4_PP unset: nothing (no line), the serial loop
+    // (on by default where its gates hold - the same tokens, the two GPUs' layers side by side: two RTX 3090s,
+    //  Hy4-flash Maya-S, an 8K prompt 617 -> 912 tok/s; HY4_PP=0: off, no line; asked for, HY4_PP=1: an INFO line
+    //  either way)
     bool pp_init(std::string& err) {
         const char* env = std::getenv("HY4_PP");
-        if (!env || !*env) return true;
+        const bool asked = env && *env;
+        if (asked && std::atoi(env) == 0) return true;
+        if (!asked && (!kNvBuild || G.size() != 2 || tp > 1)) return true;   // (not where it cannot run, nor with AMD
+                                                                            //  or Intel, not measured: no line)
         auto off = [&](const std::string& why) {
             pp_release();
             info.push_back("INFO PP: off (" + why + ")");
             return true;
         };
-        if (std::atoi(env) == 0) return off("HY4_PP=" + std::string(env));
         if (tp > 1) return off("tensor parallel");
         if (Tc <= W) return off("no prompt chunks (--chunk at the token window)");
+        if (ta() < Tc) return off("the attention in sub-chunks (HY4_ATTN_SUB)");
         int a = -1, b = -1;
         size_t split = 0;
         bool order = true;
@@ -11125,10 +11149,14 @@ struct Model::Impl {
         }
         if (a < 0 || b < 0) return off("the layers on one GPU");
         if (!order) return off("not two layer GPUs, the first one's layers a prefix of the trunk, the rest the second's");
-        if (head_gpu != a) return off("the head not on the first stage's GPU");
+        pp.head1 = head_gpu == b;
+        if (head_gpu != a && !pp.head1) return off("the head on neither stage's GPU");
         if (spill()) return off("KV spill");
         if (prof || dump || inject || eg_dump) return off("HY4_PROF / HY4_DUMP / HY4_INJECT / HY4_EG_DUMP");
-        if (df.on) return off("the DFly2 drafter");
+        if (df.on && !pp.head1) return off("the DFly2 drafter with the head on the first stage's GPU");
+        if (df.on)
+            for (size_t i = 0; i < split; ++i)
+                if (df.slot(L[i].il) >= 0) return off("a DFly2 drafter's trunk layer on the first stage's GPU");
         if (G.size() > 2) return off("more than two GPUs");
         if (vis) return off("a vision tower is loaded");
         // (HY4_PP: PP copies G[a].x <-> G[b].x directly with cudaMemcpyPeerAsync; the serial path routes a hand-off
@@ -11137,17 +11165,16 @@ struct Model::Impl {
         //  transfer - a peer (kXPeer) or driver (kXDriver) copy whose test copy arrived right)
         {
             const size_t n = G.size();
-            if (xfer.empty() || xfer[(size_t) a * n + (size_t) b] == kXHost ||
-                xfer[(size_t) b * n + (size_t) a] == kXHost)
-                return off("the GPU-to-GPU handoff uses host staging, not a tested peer/driver copy");
+            if (xfer.empty()) return off("no GPU-to-GPU hand-off set up");
+            pp.host = xfer[(size_t) a * n + (size_t) b] == kXHost || xfer[(size_t) b * n + (size_t) a] == kXHost;
         }
         Gpu& ga = G[(size_t) a];
         Gpu& gb = G[(size_t) b];
         const size_t E = (size_t) g.n_embd, hc = (size_t) g.hc;
         pp.hx_b = (size_t) Tc * hc * E * sizeof(float);
         // hx: its own allocation on the head GPU, from the VRAM the plan left free (never from the decode placement),
-        // keeping HY4_PP_KEEP_MB (256 MB default) free
-        {
+        // keeping HY4_PP_KEEP_MB (256 MB default) free (head1: none - the head reads G[b].x)
+        if (!pp.head1) {
             CK(cudaSetDevice(ga.dev));
             size_t fr = 0, tot = 0;
             CK(cudaMemGetInfo(&fr, &tot));
@@ -11207,14 +11234,25 @@ struct Model::Impl {
             pin(pp.valid2, sizeof(float) * Tc);
             if (h_egs) pin(pp.egs2, sizeof(float) * (size_t) pk.eg.modules * Tc * pk.eg.cols());
         }
+        if (pp.host)
+            for (int d = 0; d < (pp.head1 ? 1 : 2); ++d)
+                for (int j = 0; j < 2; ++j) pin(pp.hb[d][j], pp.hx_b);
         if (!okp) return off("pinned host memory for stage 1's buffers not given");
         for (int j = 0; j < 2; ++j) {
             CK(cudaSetDevice(ga.dev));
             CK(cudaEventCreateWithFlags(&pp.ev_s0[j], cudaEventDisableTiming));
-            CK(cudaEventCreateWithFlags(&pp.ev_head[j], cudaEventDisableTiming));
+            if (!pp.head1) CK(cudaEventCreateWithFlags(&pp.ev_head[j], cudaEventDisableTiming));
+            const bool out_a = pp.host && !pp.head1;   // (ev_out: recorded by GPU a's copy stream, else on b's)
+            if (pp.host) {
+                if (out_a) CK(cudaEventCreateWithFlags(&pp.ev_out[j], cudaEventDisableTiming));
+                CK(cudaEventCreateWithFlags(&pp.ev_h1[j], cudaEventDisableTiming));
+                if (!pp.cs[j]) CK(cudaStreamCreateWithFlags(&pp.cs[j], cudaStreamNonBlocking));
+            }
             CK(cudaSetDevice(gb.dev));
             CK(cudaEventCreateWithFlags(&pp.ev_copied[j], cudaEventDisableTiming));
-            CK(cudaEventCreateWithFlags(&pp.ev_out[j], cudaEventDisableTiming));
+            if (pp.head1) CK(cudaEventCreateWithFlags(&pp.ev_head[j], cudaEventDisableTiming));
+            if (pp.host && !pp.head1) CK(cudaEventCreateWithFlags(&pp.ev_h2[j], cudaEventDisableTiming));
+            if (!out_a) CK(cudaEventCreateWithFlags(&pp.ev_out[j], cudaEventDisableTiming));
         }
         CK(cudaSetDevice(G[(size_t) head_gpu].dev));
         pp.g0 = a;
@@ -11222,9 +11260,11 @@ struct Model::Impl {
         pp.split = split;
         pp.on = true;
         char buf[400];
-        std::snprintf(buf, sizeof buf, "INFO PP: on (stage 0 = GPU %d layers %d-%d + head, stage 1 = GPU %d layers %d-%d, "
-                      "hx %.0f MB own allocation, host stage-1 buffers %.0f MB)", ga.dev, L[0].il, L[split - 1].il,
-                      gb.dev, L[split].il, L.back().il, pp.hx_b / 1048576.0, pp.host_b / 1048576.0);
+        std::snprintf(buf, sizeof buf, "INFO PP: on (stage 0 = GPU %d layers %d-%d%s, stage 1 = GPU %d layers %d-%d%s, "
+                      "hx %.0f MB own allocation, host stage-1 buffers %.0f MB%s)", ga.dev, L[0].il, L[split - 1].il,
+                      pp.head1 ? "" : " + head", gb.dev, L[split].il, L.back().il, pp.head1 ? " + head" : "",
+                      pp.head1 ? 0.0 : pp.hx_b / 1048576.0, pp.host_b / 1048576.0,
+                      pp.host ? ", the hand-offs through pinned host memory" : "");
         info.push_back(buf);
         return true;
     }
@@ -11241,11 +11281,18 @@ struct Model::Impl {
         pp.pinned.clear();
         pp.host_b = 0;
         for (int j = 0; j < 2; ++j)
-            for (cudaEvent_t* e : {&pp.ev_s0[j], &pp.ev_copied[j], &pp.ev_out[j], &pp.ev_head[j]})
+            for (cudaEvent_t* e : {&pp.ev_s0[j], &pp.ev_copied[j], &pp.ev_out[j], &pp.ev_head[j], &pp.ev_h1[j], &pp.ev_h2[j]})
                 if (*e) {
                     cudaEventDestroy(*e);
                     *e = nullptr;
                 }
+        for (int j = 0; j < 2; ++j) {
+            if (pp.cs[j]) cudaStreamDestroy(pp.cs[j]);
+            pp.cs[j] = nullptr;
+            pp.hb[0][j] = pp.hb[1][j] = nullptr;
+        }
+        pp.host = false;
+        pp.head1 = false;
         pp.pos[0] = pp.pos[1] = pp.pos[2] = pp.cpos = nullptr;
         pp.eg2 = nullptr;
         pp.valid2 = pp.egs2 = nullptr;
@@ -11290,6 +11337,8 @@ struct Model::Impl {
     //  (quietly), else the note's bit and *why; pp_go: the forward's, the note once)
     int pp_check(int n, const char** why) const {
         if (!pp.on || n <= Tc || !imgs.empty() || spill()) return -2;
+        // (--snap-every: the stages take no restore point between chunks - only where the rings still hold them all after)
+        if (!snaps.empty() && n > ring - g.n_swa) return -2;
         std::vector<int> cT;
         pp_chunks(n, Tc, cT);
         for (int T : cT)
@@ -11369,18 +11418,58 @@ struct Model::Impl {
         Gpu& gb = G[(size_t) pp.g1];
         CK(cudaSetDevice(gb.dev));
         CK(cudaMemcpyAsync(gb.pos, pp.pos[k % 3], sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, gb.s));
-        CK(cudaStreamWaitEvent(gb.s, pp.ev_s0[k & 1], 0));
-        CK(cudaMemcpyPeerAsync(gb.x, gb.dev, ga.x, ga.dev, sizeof(float) * T * hc * E, gb.s));
+        const size_t xb = sizeof(float) * T * hc * E;
+        if (!pp.host) {
+            CK(cudaStreamWaitEvent(gb.s, pp.ev_s0[k & 1], 0));
+            CK(cudaMemcpyPeerAsync(gb.x, gb.dev, ga.x, ga.dev, xb, gb.s));
+        } else {   // (out of a on its own stream once stage 0 is done and this buffer's last copy in is, then into b)
+            CK(cudaSetDevice(ga.dev));
+            CK(cudaStreamWaitEvent(pp.cs[0], pp.ev_s0[k & 1], 0));
+            if (k >= 2) CK(cudaStreamWaitEvent(pp.cs[0], pp.ev_copied[k & 1], 0));
+            CK(cudaMemcpyAsync(pp.hb[0][k & 1], ga.x, xb, cudaMemcpyDeviceToHost, pp.cs[0]));
+            CK(cudaEventRecord(pp.ev_h1[k & 1], pp.cs[0]));
+            k::submit(pp.cs[0]);
+            CK(cudaSetDevice(gb.dev));
+            CK(cudaStreamWaitEvent(gb.s, pp.ev_h1[k & 1], 0));
+            CK(cudaMemcpyAsync(gb.x, pp.hb[0][k & 1], xb, cudaMemcpyHostToDevice, gb.s));
+        }
         CK(cudaEventRecord(pp.ev_copied[k & 1], gb.s));
         pp_post(pp.copied, k);
         if (!pp_layers(1, k, err)) return false;
         CK(cudaSetDevice(gb.dev));
+        if (pp.head1) {   // (the head here, after the layers, on b's stream: the serial loop's order on this GPU)
+            pp_hpos = pp.pos[k % 3];
+            const bool last = k + 1 == (int) pp.cT.size();
+            const bool okh = head_tail(pp.ids + pp.off[(size_t) k], T, pp.cp0[(size_t) k], last ? pp.want : 0,
+                                       pp.logits, err);
+            pp_hpos = nullptr;
+            if (!okh) return false;
+            CK(cudaSetDevice(gb.dev));
+            CK(cudaEventRecord(pp.ev_out[k & 1], gb.s));
+            CK(cudaEventRecord(pp.ev_head[k & 1], gb.s));
+            pp_post(pp.out, k);
+            pp_post(pp.headq, k);
+            return true;
+        }
         if (k >= 1) {
             if (!pp_wait(pp.headq, k - 1)) return false;
             CK(cudaStreamWaitEvent(gb.s, pp.ev_head[(k - 1) & 1], 0));
         }
-        CK(cudaMemcpyPeerAsync(pp.hx, ga.dev, gb.x, gb.dev, sizeof(float) * T * hc * E, gb.s));
-        CK(cudaEventRecord(pp.ev_out[k & 1], gb.s));
+        if (!pp.host) {
+            CK(cudaMemcpyPeerAsync(pp.hx, ga.dev, gb.x, gb.dev, xb, gb.s));
+            CK(cudaEventRecord(pp.ev_out[k & 1], gb.s));
+        } else {   // (out of b once the head two chunks back has read this buffer's copy in, then into hx on a)
+            if (k >= 2) CK(cudaStreamWaitEvent(gb.s, pp.ev_out[k & 1], 0));
+            CK(cudaMemcpyAsync(pp.hb[1][k & 1], gb.x, xb, cudaMemcpyDeviceToHost, gb.s));
+            CK(cudaEventRecord(pp.ev_h2[k & 1], gb.s));
+            k::submit(gb.s);
+            CK(cudaSetDevice(ga.dev));
+            CK(cudaStreamWaitEvent(pp.cs[1], pp.ev_h2[k & 1], 0));
+            CK(cudaMemcpyAsync(pp.hx, pp.hb[1][k & 1], xb, cudaMemcpyHostToDevice, pp.cs[1]));
+            CK(cudaEventRecord(pp.ev_out[k & 1], pp.cs[1]));
+            k::submit(pp.cs[1]);
+            CK(cudaSetDevice(gb.dev));
+        }
         pp_post(pp.out, k);
         return true;
     }
@@ -11401,12 +11490,15 @@ struct Model::Impl {
                 return;
             }
             const long job = pp.job;
-            const int N = (int) pp.cT.size();
-            lk.unlock();
             std::string e;
             bool ok = true;
-            for (int k = 0; ok && k < N; ++k) ok = pp_chunk1(k, e);
-            lk.lock();
+            for (int k = 0; ok; ++k) {   // (stop_at is lowered to k only before chunk k is posted)
+                pp.cv.wait(lk, [&] { return pp.ready >= k || pp.stop_at <= k || pp.fail || pp.quit; });
+                if (pp.stop_at <= k) break;
+                lk.unlock();
+                ok = pp_chunk1(k, e);
+                lk.lock();
+            }
             if (!ok) {
                 pp.fail = true;
                 if (pp.err.empty() && !e.empty()) pp.err = e;
@@ -11461,7 +11553,12 @@ struct Model::Impl {
             std::lock_guard<std::mutex> lk(pp.mu);
             pp.cT = cT;
             pp.cp0 = cp0;
+            pp.ids = ids;
+            pp.off = off;
+            pp.want = want;
+            pp.logits = logits_out;
             pp.ready = pp.copied = pp.out = pp.headq = -1;
+            pp.stop_at = N;
             pp.fail = false;
             pp.err.clear();
             ++pp.job;
@@ -11473,7 +11570,12 @@ struct Model::Impl {
             const int T = cT[(size_t) k];
             CK(cudaSetDevice(ga.dev));
             if (k >= 1) CK(cudaEventSynchronize(pp.ev_s0[(k - 1) & 1]));
-            if (k >= 2 && pp.eg_two) CK(cudaEventSynchronize(pp.ev_out[k & 1]));
+            if (k >= 2 && pp.eg_two) {   // (the Engram rows' slot k & 1: stage 1 done with chunk k - 2's - with the head
+                                          //  on stage 1 this thread waits for nothing else of it, so its post first)
+                if (pp.head1 && !pp_wait(pp.out, k - 2)) return false;
+                CK(cudaSetDevice(ga.dev));
+                CK(cudaEventSynchronize(pp.ev_out[k & 1]));
+            }
             eg_wslot = pp.eg_two ? (k & 1) : 0;
             if (!win_begin(ids + off[(size_t) k], T, cp0[(size_t) k], err, pp.pos[k % 3])) return false;
             if (k >= 1) {
@@ -11513,8 +11615,76 @@ struct Model::Impl {
             pp_post(pp.headq, k);
             return true;
         };
+        int M = N, said = 0;   // (the chunks run: fewer than N once the caller's stop is seen; the chunks reported)
+        auto report = [&](int c) {   // (the first c chunks done; all of them: the forward's return says so)
+            if (c <= said || c >= N) return;
+            said = c;
+            if (pp.read) pp.read(off[(size_t) c - 1] + cT[(size_t) c - 1]);
+        };
+        // (before chunk k: the chunks done reported, and the caller's stop: M = k.  The waits are the ones stage0
+        //  begins with - with the Engram rows' two slots and the head on stage 1 chunk k - 2's end, elsewhere that
+        //  chunk's end is asked for, not waited for)
+        auto between = [&](int k) -> bool {
+            if (k < 1 || (pp.stop == nullptr && !pp.read)) return true;
+            CK(cudaSetDevice(ga.dev));
+            CK(cudaEventSynchronize(pp.ev_s0[(k - 1) & 1]));
+            if (k >= 2) {
+                bool queued;
+                {
+                    std::lock_guard<std::mutex> lk(pp.mu);
+                    queued = pp.headq >= k - 2;
+                }
+                if (pp.eg_two && pp.head1) {
+                    if (!pp_wait(pp.headq, k - 2)) return false;
+                    CK(cudaEventSynchronize(pp.ev_head[(k - 2) & 1]));
+                    report(k - 1);
+                } else if (queued) {
+                    CK(cudaSetDevice(hg.dev));
+                    const cudaError_t q = cudaEventQuery(pp.ev_head[(k - 2) & 1]);
+                    if (q == cudaSuccess) report(k - 1);
+                    else if (q != cudaErrorNotReady) CK(q);
+                    CK(cudaSetDevice(ga.dev));
+                }
+            }
+            if (pp.stop != nullptr && pp.stop->load()) {
+                {
+                    std::lock_guard<std::mutex> lk(pp.mu);
+                    pp.stop_at = M = k;
+                }
+                pp.cv.notify_all();
+            }
+            return true;
+        };
         auto run = [&]() -> bool {
-            for (int k = 0; k < N; ++k) {
+            if (pp.head1) {   // (thread B runs each chunk's head: stage 0 of every chunk here, then the last head)
+                for (int k = 0; k < M; ++k) {
+                    if (!between(k)) return false;
+                    if (k >= M) break;
+                    if (!stage0(k)) return false;
+                    if (k::errors()) {
+                        err = "a kernel failed (above)";
+                        return false;
+                    }
+                }
+                if (M >= 2 && pp.read) {
+                    if (!pp_wait(pp.headq, M - 2)) return false;
+                    CK(cudaSetDevice(hg.dev));
+                    CK(cudaEventSynchronize(pp.ev_head[(M - 2) & 1]));
+                    report(M - 1);
+                }
+                if (!pp_wait(pp.headq, M - 1)) return false;
+                CK(cudaSetDevice(hg.dev));
+                CK(cudaStreamSynchronize(hg.s));
+                if (k::errors()) {
+                    err = "a kernel failed (above)";
+                    return false;
+                }
+                ok_n = M;
+                return true;
+            }
+            for (int k = 0; k < M; ++k) {
+                if (!between(k)) return false;
+                if (k >= M) break;
                 if (!stage0(k)) return false;
                 if (k >= 1 && !head_k(k - 1, 0)) return false;
                 if (k::errors()) {
@@ -11522,14 +11692,15 @@ struct Model::Impl {
                     return false;
                 }
             }
-            if (!head_k(N - 1, want)) return false;
+            if (!head_k(M - 1, M == N ? want : 0)) return false;   // (it waited for the head before: M - 1 chunks done)
+            report(M - 1);
             CK(cudaSetDevice(hg.dev));
             CK(cudaStreamSynchronize(hg.s));
             if (k::errors()) {
                 err = "a kernel failed (above)";
                 return false;
             }
-            ok_n = N;
+            ok_n = M;
             return true;
         };
         bool ok = run();
@@ -11546,6 +11717,8 @@ struct Model::Impl {
                 cudaSetDevice(gq.dev);
                 cudaStreamSynchronize(gq.s);
             }
+            for (cudaStream_t c : pp.cs)
+                if (c) cudaStreamSynchronize(c);
             cudaSetDevice(hg.dev);
             if (err.empty()) err = "PP: stopped";
         }
@@ -11570,7 +11743,7 @@ struct Model::Impl {
         //  through - the last chunk's `want` rows (the only chunk with want > 0, as the serial loop's last window)
         //  fed to the same HY4_LOGIT_HASH hook, the same rows in the same order, so PP0 and PP1 print the same hash
         //  and row count; the head's logits_out is host-synced by run()'s final cudaStreamSynchronize(hg.s))
-        if (ok && logit_hash && want > 0 && logits_out != nullptr) {
+        if (ok && M == N && logit_hash && want > 0 && logits_out != nullptr) {
             const size_t nh = (size_t) want * g.n_vocab;
             for (size_t i = 0; i < nh; ++i) {
                 uint32_t b;
@@ -11579,7 +11752,10 @@ struct Model::Impl {
             }
             lh_rows += want;
         }
-        if (ok)
+        if (ok && M < N)
+            std::fprintf(stderr, "maya-hy4: PP: forward n=%d stopped after %d of %d chunks, %.1f ms\n", n, M, N,
+                         (now_s() - t_pp) * 1e3);
+        else if (ok)
             std::fprintf(stderr, "maya-hy4: PP: forward n=%d chunks=%d pipelined, %.1f ms\n", n, N,
                          (now_s() - t_pp) * 1e3);
         return ok;
@@ -13135,11 +13311,13 @@ bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits
     const int Tc = m->Tc, last = std::min(n, Tc), head = n - last;
     int done = 0;
     if (m->pp_go(n)) {   // (HY4_PP=1 - the chunks pipelined over the two GPUs, end and st.tokens with them)
+        if (!m->snap_take(pos0, err)) return false;   // (the restore points up to here, as the loop below)
         if (!m->pp_forward(ids, n, pos0, want, logits_out, err)) {
             m->name_fault(err);
             return false;
         }
         done = n;
+        if (m->end < pos0 + n) m->tokens.resize((size_t) m->end);   // (Model::watch's stop: the chunks read alone)
     }
     while (done < n) {
         const int T = done < head ? std::min(Tc, head - done) : last;
@@ -13184,6 +13362,10 @@ int Model::row_top(int r) const { return m->row_top(r); }
 int64_t Model::max_ctx() const { return m->o.max_ctx; }
 int Model::chunk() const { return m->Tc; }
 bool Model::pipelines(int n) const { return m->pp_would(n); }
+void Model::watch(const std::atomic<bool>* stop, std::function<void(int)> read) {
+    m->pp.stop = stop;
+    m->pp.read = std::move(read);
+}
 int Model::tensor_parallel() const { return std::max(1, m->tp); }
 bool Model::draft(int tok, int64_t pos, int n, float floor, std::vector<int>& d, std::vector<float>& c,
                   std::string& err, int base, float sure) {

@@ -62,13 +62,21 @@ advance only over the chunks whose heads were confirmed done.
 
 ## When it runs
 
-PP runs only when, at the load: `HY4_PP=1`, not tensor parallel, **exactly two GPUs total** (`G.size() == 2`) and
-exactly two layer GPUs with the first GPU's layers a prefix of the trunk, the head on the first GPU, **no vision tower
-loaded**, no KV spill, and `HY4_PROF` / `HY4_DUMP` / `HY4_INJECT` / `HY4_EG_DUMP` and the DFly2 drafter off; and
-**both GPU-to-GPU directions selected a tested non-host transfer** (`peer_setup` chose `kXPeer`/`kXDriver`, not
-`kXHost` host staging - PP copies the stage hand-offs directly and has no host-staged path, so where upstream found
-the peer/driver copy unsafe, forced off, wrong or IOMMU-affected and fell back to host staging, PP stays off); and
-the extra buffers fit. For a given forward it also needs: two chunks or more, every chunk larger than a token window
+PP runs, by default with NVIDIA (`HY4_PP=0`: never; AMD and Intel, not measured: with `HY4_PP=1`), only when, at the load: not tensor parallel, no `HY4_ATTN_SUB` below the chunk, **exactly two GPUs total** (`G.size() == 2`) and
+exactly two layer GPUs with the first GPU's layers a prefix of the trunk, the head on either GPU, **no vision tower
+loaded**, no KV spill, `HY4_PROF` / `HY4_DUMP` / `HY4_INJECT` / `HY4_EG_DUMP` off, and the DFly2 drafter off or with
+the head and all of its trunk layers on the second GPU (its layout on several NVIDIA GPUs). With the head on the second
+GPU thread B runs each chunk's head right after the chunk's stage-1 layers, from that GPU's own state - no `hx`, no
+hand-off back - and thread A queues stage 0 alone (Hy4-flash Maya-S with the DFly2 drafter on two RTX 3090s, an 8K
+prompt: 617.3 / 610.8 -> 912.5 / 903.1 tok/s, the prompt's and 128 drafted tokens' output identical); and
+the extra buffers fit. The stage hand-offs take a direct peer/driver copy where `peer_setup` chose `kXPeer`/`kXDriver`
+for both directions; where it chose `kXHost` host staging for either (the peer/driver copy unsafe, forced off, wrong
+or IOMMU-affected - GeForce cards, an IOMMU) they go through pinned host memory instead: stage 0's state out of GPU a
+on a copy stream of its own once stage 0 is done, into GPU b on b's stream; stage 1's final state out of GPU b on b's
+stream, into `hx` on a second copy stream of GPU a. Double-buffered by the chunk's parity (4 x `hx` bytes pinned, in
+the INFO line's host buffers), each buffer filled again only after its last copy in is done. The same bytes: the same
+tokens. Two RTX 3090s (PCIe 4.0 x16 + x4, IOMMU on), Hy4-flash Maya-S, chunk 2048, an 8010-token prompt: serial
+616.7 / 556.9 tok/s, PP 895.7 / 789.9 tok/s, the output identical. For a given forward it also needs: two chunks or more, every chunk larger than a token window
 (a few tokens past a chunk boundary take the serial loop), no picture, no KV spill, the prompt route's rates known
 (not being measured), and the 4-bit lane copies settled (`HY4_Q4X=0` lets PP run from the first prompt). Any gate
 false: the serial loop, with one `INFO PP: off (<reason>)` note.
@@ -81,12 +89,13 @@ The server (`--serve`) asks `Model::pipelines(n)` and, when it is true, hands th
 
 ## Limitations
 
-- A pipelined prompt body is read in one `forward` call; it is not cancelled part way (cancellation is checked before
-  and after the body, as the serial path checks it between chunks).
+- A pipelined prompt body is read in one `forward` call. A cancel is looked at before each chunk begins: no further
+  chunk is begun, the ones begun are finished (up to two, where the serial path finishes one). Its progress is reported
+  as chunks end (`Model::watch`).
 - Two stages only (a two-GPU layer split, exactly two GPUs). Three or more GPUs, tensor parallel, a loaded vision
   tower, decode and verify windows keep the serial paths.
-- PP transfers the stage hand-offs with a direct peer/driver copy and has no host-staged path, so it stays off where
-  `peer_setup` selected host staging (`kXHost`) for either direction.
+- Where `peer_setup` selected host staging (`kXHost`), each hand-off crosses both GPUs' links (out of one, into the
+  other): ~100 MB a 2048-token chunk, tens of ms against seconds of a chunk's layers.
 - The extra `hx` buffer (~192 MB VRAM) and the stage-1 pinned buffers.
 - A pipelined chunk's experts are streamed in the same passes as the serial path; the overlap is of the two GPUs, not
   of the within-GPU streaming.
