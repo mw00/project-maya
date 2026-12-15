@@ -4685,6 +4685,7 @@ struct RouteArgs {
     int norm_mode;              // glm-dsa B5.1: kRouteNormClamp (Maya, llama.cpp) or kRouteNormHf (glm-dsa, + 1e-20)
     unsigned long long rand_seed = 0;   // glm-dsa B15.7: MAYA_GLM_RANDOM_ROUTING's seed (0: the router's own ids)
     int scr_slots = 8;                  // 8 default, 16 with MAYA_GLM_WIN_SCRATCH_16=1
+    float skip_renorm = 0.0f;           // MAYA_GLM_SKIP_RENORM (0..1): renormalize kept weights after tier/disk skips
     int* prov = nullptr;                // a provisional route (prov_t >= 1): the window's serial and log (see ProvLog)
     int prov_t = 0;
 };
@@ -5040,10 +5041,14 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
             }
         }
         pt[1] = clock64();   // the CPU lane's picks
+        unsigned int exec_mask = 0u;
+        bool tier_skipped = false;
+        double sum_active = 0.0, sum_exec = 0.0;
         for (int i = 0; i < a.k; ++i) {
             const bool dropped = (drop >> i) & 1u;
             const float w = dropped ? 0.0f : (float) ((double) s_p[s_ids[i]] * inv * a.w_scale);
             s_w[i] = w;
+            if (!dropped) sum_active += (double) s_p[s_ids[i]];
             const size_t key = (size_t) a.layer * E + s_ids[i];
             unsigned long long ptr = s_tab[i];
             unsigned long long src = 0ull;
@@ -5129,8 +5134,21 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
                     else mask |= 1u << i;   // only on disk: the host provides the source
                 }
             }
+            if (ptr != 0ull || ((cpu >> i) & 1u) != 0u) {
+                exec_mask |= 1u << i;
+                sum_exec += (double) s_p[s_ids[i]];
+            } else if (!dropped) {
+                tier_skipped = true;
+            }
             s_plan[i] = ptr;   // (out to the device's plan below, a thread an entry)
             s_fsrc[i] = src;
+        }
+        if (a.skip_renorm > 0.0f && a.norm_w && !skipped && tier_skipped && sum_exec > 1e-12) {
+            const double ratio = fmin(sum_active / sum_exec, 2.0);
+            const double scale = 1.0 + (double) a.skip_renorm * (ratio - 1.0);
+            for (int i = 0; i < a.k; ++i)
+                s_w[i] = ((exec_mask >> i) & 1u) ? (float) ((double) s_w[i] * scale) : 0.0f;
+            for (int j = 0; j < pne; ++j) s_pw[j] = (float) ((double) s_pw[j] * scale);
         }
         s_mask = mask;
         s_fetch = fetch;
@@ -8297,6 +8315,11 @@ void moe_route(const float* logits, const float* bias, int n_expert, int k, floa
         a.prov = prov;
         a.prov_t = prov_t;
     }
+    static const float skip_renorm = [] {
+        const char* v = getenv("MAYA_GLM_SKIP_RENORM");
+        return v ? std::max(0.0f, std::min(1.0f, (float) std::atof(v))) : 0.0f;
+    }();
+    a.skip_renorm = skip_renorm;
     // MAYA_GLM_RESIDENT_SKIP_W / MAYA_GLM_RESIDENT_TOPK (changes the answers; Turbo): read once; 0 = off
     static const float res_w = [] {
         const char* v = getenv("MAYA_GLM_RESIDENT_SKIP_W");

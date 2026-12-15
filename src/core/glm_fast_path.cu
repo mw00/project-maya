@@ -2494,6 +2494,7 @@ bool Glm5Model::fast_setup(std::string& err) {
         // MAYA_GLM_DISK_SKIP_W=<share>: also, at any rank, a disk-only expert whose share of the route's weights is
         // below this (the route's rank follows score + bias, the weight the score alone)
         if (const char* v = getenv("MAYA_GLM_DISK_SKIP_W")) F->disk_skip_w = (float) std::max(0.0, std::atof(v));
+        if (const char* v = getenv("MAYA_GLM_DISK_SKIP_LAYER")) F->disk_skip_layer = std::max(0, std::atoi(v));
         // MAYA_GLM_MISS_SKIP_W=<share> (changes the answers): a routed expert NOT IN VRAM whose share of the route's
         // weights is below this is left out (no PCIe fetch, no CPU work), on layers from MAYA_GLM_MISS_SKIP_FROM
         // (default 0) on; a request's strata_tune miss_skip_w / miss_skip_from override both for it - TRUNK_KEEP's
@@ -6828,7 +6829,8 @@ void Glm5Model::fast_ahead_route(int il, const int* ids, unsigned int miss, cons
         const int cls = F->layer_rc[(size_t) la];
         auto& R = F->rc[(size_t) cls];
         // (with DISK SKIP only the ranks a route would wait for: the lower ones are left out when not held)
-        for (int i = 0; i < std::min(K, F->disk_skip_from); ++i) {
+        const int dskip_lim = la >= F->disk_skip_layer ? std::min(K, F->disk_skip_from) : K;
+        for (int i = 0; i < dskip_lim; ++i) {
             const int e = ahead[d][i];
             if (e < 0) continue;
             const int key = la * g.n_expert + e;
@@ -7845,13 +7847,14 @@ void Glm5Model::fast_moe_route(int il, const MoeIo& io, const gf::MoeDev& md, vo
     const bool prov = F->prov_d != nullptr && F->win.pipe_t > 0 && F->win.from != nullptr && il != mtp_il_;
     gf::MoeDev md_r = md;
     if (md_r.peer_req != nullptr) md_r.peer_xq = io.xq;
+    const bool dskip_on = il != mtp_il_ && il >= F->disk_skip_layer;
     gf::moe_route(io.rlog, Ly.router_bias, g.n_expert, g.n_exp_used, g.w_scale, g.norm_w != 0, il, io.x,
                   g.n_embd, md_r, io.sh_g, io.sh_u, g.swiglu_shexp, FFs, sh_hq, F->cs,
                   pred ? F->plog : nullptr, pred ? F->L[(size_t) il + 1].router_bias : nullptr,
                   pred ? F->max_pf : 0, n_ah > 0 ? F->alog : nullptr, ah_bias, n_ah,
                   il == mtp_il_ ? mtp_skip_from() : glmfast::trunk_skip_from(il), lane ? F->cpu_plan : 0ull, promote_min,
-                  pf_rank, near_n, win, nullptr, win_n, il == mtp_il_ ? 8 : F->disk_skip_from,
-                  il == mtp_il_ ? 0.0f : F->disk_skip_w, il == mtp_il_ ? 0.0f : [&] {
+                  pf_rank, near_n, win, nullptr, win_n, dskip_on ? F->disk_skip_from : 8,
+                  dskip_on ? F->disk_skip_w : 0.0f, il == mtp_il_ ? 0.0f : [&] {
                       const float w = F->miss_w_req >= 0.0f ? F->miss_w_req : F->miss_w;
                       const int from = F->miss_from_req >= 0 ? F->miss_from_req : F->miss_from;
                       return il >= from ? w : 0.0f;

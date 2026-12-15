@@ -1166,6 +1166,7 @@ struct Glm5Model::FastState {
     std::atomic<uint64_t> disk_skips{0};   // MAYA_GLM_DISK_SKIP_W / _FROM: disk-only experts left out
     int disk_skip_from = 8;                // ... at route rank >= this (8: none)
     float disk_skip_w = 0.0f;              // ... or of a smaller weight share than this (0: none)
+    int disk_skip_layer = 0;               // MAYA_GLM_DISK_SKIP_LAYER: only skip disk experts on layers >= this (0: all)
     // MAYA_GLM_MISS_SKIP_W / _FROM: a routed expert not in VRAM whose weight share is below miss_w is left out, on layers
     // from miss_from on (0: none); a request's strata_tune miss_skip_w / miss_skip_from override them (< 0: these)
     float miss_w = 0.0f;
