@@ -3179,8 +3179,9 @@ def turn_print(n=None) -> None:
         TURN.clear()
 
 
-def common_prefix(a: str, b: str, block: int = 1 << 16) -> int:
-    """The length of a's and b's common start: equal blocks by memcmp, the first unequal block in halves."""
+def common_prefix(a, b, block: int = 1 << 16) -> int:
+    """The length of the common start of a and b, two texts or two lists of ids: equal blocks by memcmp, the
+    first unequal block in halves."""
     n = min(len(a), len(b))
     i = 0
     while i < n and a[i:i + block] == b[i:i + block]:
@@ -5522,21 +5523,17 @@ class Service:
 
     def _own_ids(self, new: list[int]) -> list[int]:
         """`new` with the remembered answers it holds byte for byte in the ids the engine wrote, however many turns."""
+        end, best = 0, None                   # (of the answers that fit, the one that reaches furthest into `new`)
         for _, seq in getattr(self, "_written", None) or []:
-            m, k = min(len(new), len(seq)), 0
-            while k < m and new[k:k + 256] == seq[k:k + 256]:   # (lists of ids: 256 at a time, then the last few)
-                k += 256
-            k = min(k, m)
-            while k < m and new[k] == seq[k]:
-                k += 1
-            if k == len(seq):
-                return new                    # (it goes on from all of it already)
+            if best is not None and best[:len(seq)] == seq:
+                continue                      # (an earlier turn of the one that fits: it reaches less far)
+            k = common_prefix(new, seq, 256)
             # (compared from there on, whatever the place: an answer before the last one is in the model's own tokens in
             #  `seq` and in the tokenizer's in `new`, so from the third question on they part inside it)
-            j = self._same_text(seq, new, k)
-            if j is not None:
-                return seq + new[j:]
-        return new
+            j = k if k == len(seq) else self._same_text(seq, new, k)   # (all of it in the same ids already: new stays)
+            if j is not None and j > end:     # (the newest can be a short chat that only begins like this one)
+                end, best = j, seq
+        return new if best is None else best + new[end:]
 
     def _same_text(self, seq: list[int], new: list[int], k: int) -> int | None:
         """Where `new` has the whole of `seq` behind it - the same bytes from token k on, and every special token of one

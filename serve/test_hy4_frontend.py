@@ -486,6 +486,26 @@ class OwnIds(unittest.TestCase):
                 held[c] = got + out
                 msgs.append({"role": "assistant", "content": text})
 
+    def test_the_longest_kept_answer_that_fits(self):
+        """A chat's first question asked again in a new chat, with the same answer: the newer, shorter one fits the long
+        chat too, but the long chat goes on from its own last answer."""
+        def ask(msgs, q):
+            msgs.append({"role": "user", "content": f"Question {q}, please."})
+            got = self.svc._as_written(self.ids(msgs, reasoning_effort="none"))
+            text = f"First part {q}.\n\nThe quick brown fox."
+            out = self.own(text) + [self.end]
+            self.svc._note_written(got, out, None)
+            msgs.append({"role": "assistant", "content": text})
+            return got, got + out
+
+        chat = []
+        for q in range(1, 6):
+            _, held = ask(chat, q)
+        _, short = ask([], 1)
+        self.assertEqual(short, held[:len(short)])     # (the premise: the new chat is the long one's start)
+        got, _ = ask(chat, 6)
+        self.assertEqual(got[:len(held)], held)
+
     def test_a_long_chat_edited(self):
         """An edit in the first answer: that prompt is read from the edit on, as rendered, the next ones are short again."""
         read = self.chat(9, edit=6)
