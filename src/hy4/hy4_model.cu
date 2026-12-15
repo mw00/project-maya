@@ -555,6 +555,7 @@ struct Gpu {
     float* cpo = nullptr;   // (the CPU lane's sums, [Tc][n_lat])
     uint8_t* stage = nullptr;   // (a prompt's streamed experts: kStage slots of the largest blob)
     double h2d_gbs = 10.0;      // (... the copies to it, GB/s: measured at the load)
+    int64_t at = 0;             // (the first position of the chunk whose trunk layers it runs: lane_alone)
     int heads_one = -1;         // (a token window's head-by-head GEMVs in one launch: 1, 8 heads a launch: 0, -1 not
                                 //  timed yet - mm_heads)
     int* pmap = nullptr;        // (... each expert's slot in them, -1: not this pass's)
@@ -9267,7 +9268,8 @@ struct Model::Impl {
                             //  with the split on the slower link's stage alone.  Counted so on every layer split of two
                             //  GPUs - HY4_PP or not, pipelined or the serial loop's chunks -, so a prompt splits the same
                             //  either way: HY4_PP's tokens stay the serial loop's)
-                            const double lane_us = route.lane_us * (two_layer() ? 2.0 : 1.0);
+                            //  (HY4_LANE_FULL: the full rate where the other stage has no chunk to read - lane_alone)
+                            const double lane_us = route.lane_us * (two_layer() && !lane_alone(l, gp.at, T) ? 2.0 : 1.0);
                             double cpu = 0, best = s1 * n_u;
                             int k = 0;
                             for (int i = 0; i < n_u; ++i) {
@@ -11465,6 +11467,7 @@ struct Model::Impl {
                 prof_acc[std::string(what) + (T > W ? " (prompt)" : " (token)")] += t - tp;
                 tp = t;
             };
+            gp.at = p0;
             const int A = T > W ? ta() : T;
             if (A < T) {   // (HY4_ATTN_SUB: the attention's rows a sub-chunk at a time - a view of the chunk's)
                 wc_reset(true);   // (the layer's matrices decoded once for its sub-chunks)
@@ -11948,6 +11951,23 @@ struct Model::Impl {
     //  one size - as many as before, ceil(n / Tc), each n / that rounded up to 128 - instead of full chunks and a
     //  short one, whose pass leaves one of HY4_PP's stages idle; the serial loop's chunks too, so HY4_PP keeps its
     //  tokens.  Two RTX 3090s, Maya-S, the DFly2 drafter: 2.5K-9K prompts 4-13% faster.  0: as before)
+    // HY4_LANE_FULL: where a chunk's pass over one GPU's layers has the CPU lane for itself on that layout, by the
+    // prompt's chunks alone (their positions: the same with HY4_PP=0, and for a repeat).  1: a prompt of one chunk,
+    // 2: a longer one's last chunk on the second GPU too, 3 (the default): its first chunk on the first GPU too, 0: nowhere
+    int64_t told_a = 0, told_b = 0;   // (Model::reading: the span the caller reads in several forwards)
+    int64_t span_a = 0, span_b = 0;   // (the prompt this forward's rows are part of)
+    static int lane_full() {
+        static const int n = std::getenv("HY4_LANE_FULL") ? std::max(0, std::min(3, std::atoi(std::getenv("HY4_LANE_FULL"))))
+                                                          : nv_switch("HY4_LANE_FULL") ? 3 : 0;   // (AMD, Intel: not measured, off)
+        return n;
+    }
+    bool lane_alone(const Layer& l, int64_t p0, int T) const {
+        const int f = lane_full();
+        if (f <= 0) return false;
+        const bool first = p0 == span_a, last = p0 + T == span_b;
+        if (first && last) return true;
+        return l.gpu == L[0].gpu ? f >= 3 && first : f >= 2 && last;
+    }
     // (the layers split over exactly two GPUs, the first one's a prefix of the trunk and the rest the second's - the
     //  layout HY4_PP pipelines, whether it runs or not (HY4_PP=0 too): HY4_EVEN_CHUNKS and HY4_ROUTE_SPLIT's half lane
     //  rate hold there alone.  Set once, by the load: both of HY4_PP's threads read it)
@@ -12038,6 +12058,7 @@ struct Model::Impl {
         const int T = pp.cT[(size_t) k];
         const int64_t p0 = pp.cp0[(size_t) k];
         Gpu& gp = G[(size_t) (s ? pp.g1 : pp.g0)];
+        gp.at = p0;
         sh[s].eg_slot = pp.eg_two ? (k & 1) : 0;
         sh[s].eg_want = egp.live ? egp.seq0 + k : 0;
         const size_t a = s ? pp.split : 0, b = s ? L.size() : pp.split;
@@ -13943,6 +13964,9 @@ bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits
         return false;
     }
     m->tops_n = 0;
+    const bool told = pos0 >= m->told_a && pos0 + n <= m->told_b;
+    m->span_a = told ? m->told_a : pos0;
+    m->span_b = told ? m->told_b : pos0 + n;
     const bool ahead = m->ah.live && n == 1 && ids[0] == m->ah.tok && pos0 == m->ah.pos;   // (HY4_AHEAD: begun by the draft)
     if (!ahead) {
         m->ahead_drop();
@@ -14009,6 +14033,10 @@ bool Model::chunks(int n, std::vector<int>& cT) const {
     return n > m->Tc && m->two_layer() && (Impl::even_chunks() || m->pp.on);
 }
 bool Model::pipelines(int n) const { return m->pp_would(n); }
+void Model::reading(int64_t a, int64_t b) {
+    m->told_a = a;
+    m->told_b = b;
+}
 void Model::watch(const std::atomic<bool>* stop, std::function<void(int)> read) {
     m->pp.stop = stop;
     m->pp.read = std::move(read);

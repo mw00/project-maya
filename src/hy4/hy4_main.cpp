@@ -1400,6 +1400,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             std::fflush(stdout);
         };
         if (pp_body) m.watch(&in.stop, [&](int read) { progress(from + (size_t) read); });
+        m.reading((int64_t) from, (int64_t) body);
         for (size_t a = from; !cancel && a < r.ids.size();) {
             const int T = pp_body && a == from ? (int) (body - from)
                           : pi < plan.size()   ? plan[pi++]
@@ -1418,6 +1419,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
                 break;
             }
         }
+        m.reading(0, 0);
         if (pp_body) m.watch(nullptr, {});
         dirty = true;   // (the caches' conversation is a new one now)
         const double t1 = now() * 1e3;

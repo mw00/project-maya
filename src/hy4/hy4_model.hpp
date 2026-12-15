@@ -199,6 +199,9 @@ public:
     /// chunks itself feeds these, for forward()'s tokens: a prompt longer than a chunk on the layer split of two GPUs
     /// (not with both HY4_EVEN_CHUNKS and HY4_PP off)
     bool chunks(int n, std::vector<int>& cT) const;
+    // the positions [a, b) of a prompt the caller reads in several forwards (HY4_LANE_FULL: its first and last chunk);
+    // 0, 0: each forward is a prompt of its own
+    void reading(int64_t a, int64_t b);
     /// (HY4_PP) whether a forward of n prompt tokens now would take HY4_PP's pipelined path (its gates, side-effect
     /// free; false with HY4_PP unset) - the server reads such a prompt in one forward instead of a chunk a call
     bool pipelines(int n) const;
