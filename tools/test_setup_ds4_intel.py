@@ -103,7 +103,7 @@ class WslPack(unittest.TestCase):
     def test_pack_on_the_linux_disk_under_wsl(self):
         d = Path("/mnt/c/m/DeepSeek-V4.1-Flash-1017-GGUF/Maya-XS")
         with tempfile.TemporaryDirectory() as tmp, patch.object(maya.S, "is_wsl", return_value=True), \
-                patch.object(maya.S, "wsl_windows_drive", side_effect=lambda p: str(p).startswith("/mnt/")), \
+                patch.object(maya.S, "wsl_windows_drive", side_effect=lambda p: p.as_posix().startswith("/mnt/")), \
                 patch.object(maya, "warn") as warn:
             a = args(models_dir=tmp)
             p = maya.ds4_pack_dir(a, d)
