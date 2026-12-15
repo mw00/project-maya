@@ -137,6 +137,8 @@ void kv_pick_union(const uint16_t* cache, int ring, size_t row_bytes, const int*
 /// [lo[t], lo[t] + nk[t]); cache row of position p: p % ring (ring 0: p).  out [T][H][kv_lora] = softmax(scale q.k,
 /// with the head's sink) . v (v the row's first kv_lora values).  ws: the partial results' scratch (attn_ws_floats).
 size_t attn_ws_floats(int T, int H, int kv_lora, int max_keys);
+/// (tests) HY4_ATTN_K4 (the same bits): 1 / 0 on / off whatever the environment, -1 back to it
+void set_attn_k4(int on);
 /// (q8: the cache's rows are kv_store's Q8_0 rows, dequantized as they are read)
 void attention(const float* q, int T, int H, int kv_lora, int n_rot, const uint16_t* cache, int ring, const int* keys,
                int ldk, const int* lo, const int* nk, int max_keys, float scale, const float* sinks, float* ws,

@@ -1390,11 +1390,11 @@ __global__ void __launch_bounds__(256) attn2_kernel(const float* __restrict__ q,
                 const float2 kv = tile[j][lane + 32 * i];
                 s = fmaf(qr[2 * i], kv.x, fmaf(qr[2 * i + 1], kv.y, s));
             }
-            s = warp_sum(s) * scale;
+            s = __fmul_rn(warp_sum(s), scale);   // (each step with its own rounding, written out, as in attn4_kernel)
             const float mn = fmaxf(m, s);
             if (mn == m) {   // (not a new maximum: corr = expf(m - m) = 1)
-                const float pj = expf(s - mn);
-                l = l * 1.0f + pj;
+                const float pj = expf(__fsub_rn(s, mn));
+                l = fmaf(l, 1.0f, pj);
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     const float2 v = tile[j][lane + 32 * i];
@@ -1402,8 +1402,8 @@ __global__ void __launch_bounds__(256) attn2_kernel(const float* __restrict__ q,
                     acc[2 * i + 1] = fmaf(pj, v.y, acc[2 * i + 1]);
                 }
             } else {         // (a new maximum, s: pj = expf(s - s) = 1 - or a NaN, as attn_kernel takes it)
-                const float corr = expf(m - mn), pj = expf(s - mn);
-                l = l * corr + pj;
+                const float corr = expf(__fsub_rn(m, mn)), pj = expf(__fsub_rn(s, mn));
+                l = fmaf(l, corr, pj);
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     const float2 v = tile[j][lane + 32 * i];
@@ -1426,6 +1426,114 @@ __global__ void __launch_bounds__(256) attn2_kernel(const float* __restrict__ q,
         o[2 + 2 * (lane + 32 * i) + 1] = acc[2 * i + 1];
     }
 }
+#if !defined(MAYA_USE_HIP)
+// attn2_kernel for F16 rows with the scores of 4 keys side by side (HY4_ATTN_K4): every score's own sums in attn2_kernel's
+// order, then the 4 keys' softmax and sums one after the other - the same bits.  attn2_kernel waits for a key's score before
+// it starts the next one and reads the key's values from the tile again for the sums; here the waits overlap and the values
+// stay in registers.  The tile holds F16, so a chunk's 32 keys are one tile in the shared memory of attn2_kernel's 16
+__device__ __forceinline__ __half2 half2_bits(unsigned u) {
+    __half2 v;
+    v.x = __ushort_as_half((unsigned short) (u & 0xffffu));
+    v.y = __ushort_as_half((unsigned short) (u >> 16));
+    return v;
+}
+__global__ void __launch_bounds__(256) attn4_kernel(const float* __restrict__ q, int H, const void* __restrict__ cache_v,
+                                                    int ring, const int* __restrict__ keys, int ldk,
+                                                    const int* __restrict__ lo, const int* __restrict__ nk, float scale,
+                                                    int nchunk, float* __restrict__ ws) {
+    constexpr int K = 4;
+    static_assert(kKCmin % K == 0, "attn4_kernel: a chunk in whole groups of keys");
+    __shared__ __half2 tile[kKCmin][kRowW];
+    __shared__ int rows[kKCmin];
+    const int c = blockIdx.x, t = blockIdx.z, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int h = blockIdx.y * 8 + w, k0 = c * kKCmin, nt = min(kKCmin, nk[t] - k0);   // (nt <= 0: a chunk without keys)
+    float qr[18];
+    if (h < H) {
+        const float* qh = q + ((size_t) t * H + h) * (2 * kRowW);
+#pragma unroll
+        for (int i = 0; i < 9; ++i) {
+            const float2 v = *(const float2*) (qh + 2 * (lane + 32 * i));
+            qr[2 * i] = v.x;
+            qr[2 * i + 1] = v.y;
+        }
+    }
+    if ((int) threadIdx.x < nt) {
+        const int p = keys ? keys[(size_t) t * ldk + k0 + threadIdx.x] : lo[t] + k0 + (int) threadIdx.x;
+        rows[threadIdx.x] = ring > 0 ? p % ring : p;
+    }
+    __syncthreads();
+    for (int it = threadIdx.x; it < nt * 72; it += blockDim.x) {   // (a row: 72 words of 4 pairs)
+        const int r = it / 72, ci = it % 72;
+        const uint4 u = *(const uint4*) ((const uint8_t*) cache_v + ((size_t) rows[r] * kRowW + 4 * ci) * 4);
+        tile[r][4 * ci] = half2_bits(u.x);
+        tile[r][4 * ci + 1] = half2_bits(u.y);
+        tile[r][4 * ci + 2] = half2_bits(u.z);
+        tile[r][4 * ci + 3] = half2_bits(u.w);
+    }
+    __syncthreads();
+    if (h >= H) return;
+    float m = -INFINITY, l = 0.0f, acc[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
+    for (int j = 0; j < nt; j += K) {
+        float s[K];   // (keys past nt: rows of no meaning, scored and not used)
+        float2 kv[K][8];
+#pragma unroll
+        for (int a = 0; a < K; ++a) s[a] = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 9; ++i) {
+#pragma unroll
+            for (int a = 0; a < K; ++a) {
+                const float2 v = __half22float2(tile[j + a][lane + 32 * i]);
+                if (i < 8) kv[a][i & 7] = v;
+                s[a] = fmaf(qr[2 * i], v.x, fmaf(qr[2 * i + 1], v.y, s[a]));
+            }
+        }
+        // (warp_sum's steps, the 4 keys' together)
+#pragma unroll
+        for (int a = 0; a < K; ++a) s[a] += maya_lane_xor<16>(s[a]);
+#pragma unroll
+        for (int a = 0; a < K; ++a) s[a] += maya_lane_xor<8>(s[a]);
+#pragma unroll
+        for (int a = 0; a < K; ++a) s[a] += maya_lane_xor<4>(s[a]);
+#pragma unroll
+        for (int a = 0; a < K; ++a) s[a] += maya_lane_xor<2>(s[a]);
+#pragma unroll
+        for (int a = 0; a < K; ++a) s[a] += maya_lane_xor<1>(s[a]);
+#pragma unroll
+        for (int a = 0; a < K; ++a) {
+            if (j + a >= nt) break;
+            const float sa = __fmul_rn(s[a], scale);
+            const float mn = fmaxf(m, sa);
+            const float pj = expf(__fsub_rn(sa, mn));
+            if (mn == m) {   // (not a new maximum: attn2_kernel's two cases)
+                l = fmaf(l, 1.0f, pj);
+            } else {
+                const float corr = expf(__fsub_rn(m, mn));
+                l = fmaf(l, corr, pj);
+#pragma unroll
+                for (int i = 0; i < 16; ++i) acc[i] *= corr;
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                acc[2 * i] = fmaf(pj, kv[a][i].x, acc[2 * i]);
+                acc[2 * i + 1] = fmaf(pj, kv[a][i].y, acc[2 * i + 1]);
+            }
+            m = mn;
+        }
+    }
+    float* o = ws + (((size_t) t * H + h) * nchunk + c) * (512 + 2);
+    if (lane == 0) {
+        o[0] = m;
+        o[1] = l;
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        o[2 + 2 * (lane + 32 * i)] = acc[2 * i];
+        o[2 + 2 * (lane + 32 * i) + 1] = acc[2 * i + 1];
+    }
+}
+#endif
 // ---------------------------------------------------------------- the same attention on an RDNA GPU's matrix cores
 // A prompt sub-batch's tokens over their picked keys (the indexed layers past the dense span), maya-ds4's WMMA pattern
 // (sparse_attn_wmma_kernel) on this cache's rows: grid (H / (16 G), T), 256 threads (8 warps) a group of 16 heads, G
@@ -3661,7 +3769,40 @@ bool attn_tc_on() {
     return v == 2;
 #endif
 }
+#if !defined(MAYA_USE_HIP)
+// attn4_kernel for up to 6 tokens (what was measured), F16 rows: set_attn_k4 (the tests), else HY4_ATTN_K4, else compute
+// capability 8.6 - where its bits and its speed were checked (another target's compiler may fuse other steps)
+int g_attn_k4 = -1;
+bool attn_k4() {
+    if (g_attn_k4 >= 0) return g_attn_k4 != 0;
+    static const int env = [] {
+        const char* e = std::getenv("HY4_ATTN_K4");
+        return e && *e ? (std::atoi(e) != 0 ? 1 : 0) : -1;
+    }();
+    if (env >= 0) return env != 0;
+    static std::atomic<int> known[64];   // 0: not asked yet, 1: no, 2: yes
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
+    int v = known[dev].load(std::memory_order_relaxed);
+    if (v == 0) {
+        int major = 0, minor = 0;
+        const bool ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+        if (!ok) (void) cudaGetLastError();
+        v = ok && major == 8 && minor == 6 ? 2 : 1;
+        known[dev].store(v, std::memory_order_relaxed);
+    }
+    return v == 2;
+}
+#endif
 }  // namespace
+void set_attn_k4(int on) {
+#if !defined(MAYA_USE_HIP)
+    g_attn_k4 = on;
+#else
+    (void) on;
+#endif
+}
 void attention(const float* q, int T, int H, int kv_lora, int n_rot, const uint16_t* cache, int ring, const int* keys,
                int ldk, const int* lo, const int* nk, int max_keys, float scale, const float* sinks, float* ws,
                float* out, cudaStream_t s, bool q8, Q8Out q8o) {
@@ -3693,6 +3834,10 @@ void attention(const float* q, int T, int H, int kv_lora, int n_rot, const uint1
         const dim3 g16((unsigned) nchunk, (unsigned) (H / 16), (unsigned) T);
         if (q8) attn_tc_kernel<true><<<g16, 256, kTcSmem, s>>>(q, H, cache, ring, keys, ldk, lo, nk, scale, nchunk, ws, rb);
         else attn_tc_kernel<false><<<g16, 256, kTcSmem, s>>>(q, H, cache, ring, keys, ldk, lo, nk, scale, nchunk, ws, 0);
+#endif
+#if !defined(MAYA_USE_HIP)
+    } else if (kc == kKCmin && T <= 6 && !q8 && attn_k4()) {
+        attn4_kernel<<<grid, 256, 0, s>>>(q, H, cache, ring, keys, ldk, lo, nk, scale, nchunk, ws);
 #endif
     } else {
         if (q8) attn2_kernel<true><<<grid, 256, 0, s>>>(q, H, cache, ring, keys, ldk, lo, nk, scale, nchunk, kc, ws, rb);

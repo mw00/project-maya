@@ -1108,6 +1108,67 @@ void test_hc_fuse() {
     rng = rng0;
 }
 
+// HY4_ATTN_K4: a token window's attention with the scores of 4 keys side by side against the kernel it stands in for, every
+// byte of the output and of the chunks' partial sums - key lists and the window's ring, short and full, 1 to 7 tokens
+void test_attn_k4() {
+    const std::mt19937 rng0 = rng;   // (put back at the end: the tests after it keep their numbers)
+    const int KL = 512, R = 64, KR = KL + R, n_pos = 4096, TM = 7;
+    const int cases[][3] = {{64, 512, 0}, {32, 2051, 1}, {32, 40, 1}};   // (heads, keys at most, a key list)
+    long cmp = 0, bad = 0;
+    for (const float spread : {0.1f, 1.0f, 8.0f, 0.0f}) {   // (0: rows of 1.0f's values, a few with huge ones, infinities, NaNs)
+        std::vector<uint16_t> rows((size_t) n_pos * KR);
+        auto v = randn(rows.size(), spread > 0.0f ? spread : 1.0f);
+        if (spread == 0.0f)
+            for (int p = 0; p < n_pos; p += 97)
+                for (int d = p % 3 == 0 ? 0 : 5; d < KR; d += p % 3 == 0 ? 1 : 191)
+                    v[(size_t) p * KR + d] = p % 3 == 0 ? (d % 2 ? 60000.0f : -60000.0f) : p % 3 == 1 ? INFINITY : NAN;
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const __half x = __float2half_rn(v[i]);
+            std::memcpy(&rows[i], &x, 2);
+        }
+        uint16_t* cache = dev(rows);
+        for (const auto& cs : cases) {
+            const int H = cs[0], maxk = cs[1];
+            const size_t nout = (size_t) TM * H * KL, nws = hy4::k::attn_ws_floats(TM, H, KL, maxk);
+            float *q = dev(randn((size_t) TM * H * KR)), *sinks = dev(randn(H));
+            for (int fill = 0; fill < 4; ++fill)
+                for (int T = 1; T <= TM; ++T) {
+                    std::vector<int> keys((size_t) T * maxk), lo(T), nk(T);
+                    for (int t = 0; t < T; ++t) {
+                        nk[(size_t) t] = fill == 0 ? maxk : fill == 1 ? 1 + t : 1 + (int) (rng() % (unsigned) maxk);
+                        lo[(size_t) t] = n_pos - 100 + t;   // (the ring wraps)
+                        for (int i = 0; i < maxk; ++i)   // (fill 3: two positions only - scores that tie)
+                            keys[(size_t) t * maxk + i] = (int) (rng() % (fill == 3 ? 2u : (unsigned) n_pos));
+                    }
+                    int *dk = dev(keys), *dlo = dev(lo), *dnk = dev(nk);
+                    std::vector<float> o[2], w[2];
+                    for (int on = 0; on < 2; ++on) {
+                        float *out = dev(std::vector<float>(nout, 7.0f)), *ws = dev(std::vector<float>(nws, 7.0f));
+                        hy4::k::set_attn_k4(on);
+                        hy4::k::attention(q, T, H, KL, R, cache, n_pos, cs[2] ? dk : nullptr, maxk, dlo, dnk, maxk, 1.0f / 24.0f,
+                                          sinks, ws, out, 0);
+                        o[on] = host(out, nout);
+                        w[on] = host(ws, nws);
+                        cudaFree(out);
+                        cudaFree(ws);
+                    }
+                    cmp += 2;
+                    bad += std::memcmp(o[0].data(), o[1].data(), nout * sizeof(float)) != 0;
+                    bad += std::memcmp(w[0].data(), w[1].data(), nws * sizeof(float)) != 0;
+                    CHECK((spread == 0.0f || std::isfinite(o[0][0])) && o[0][0] != 7.0f);
+                    for (int* p : {dk, dlo, dnk}) cudaFree(p);
+                }
+            cudaFree(q);
+            cudaFree(sinks);
+        }
+        cudaFree(cache);
+    }
+    hy4::k::set_attn_k4(-1);
+    std::printf("  attention: HY4_ATTN_K4 on vs off: %ld of %ld arrays differ\n", bad, cmp);
+    CHECK(bad == 0);
+    rng = rng0;
+}
+
 int main() {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
@@ -1117,6 +1178,7 @@ int main() {
     test_hc();
     test_hc_fuse();
     test_attention();
+    test_attn_k4();
     test_kv_streaming();
     test_router();
     test_indexer();
