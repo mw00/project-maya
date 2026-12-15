@@ -42,6 +42,12 @@
 
 #include <cuda_profiler_api.h>
 
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#endif
+
 // the commit and the release this binary was built from (--version, the --verbose "ds4: build" line):
 // cmake/build_id.cmake writes them at every build
 #if __has_include("maya_build_id.h")
@@ -1286,19 +1292,37 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         std::vector<maya::ds4::PicMark> marks;
         if (ram) back = m.slot_load(slots[best].data->data(), slots[best].data->size(), (int64_t) whole_len, e, &marks);
         else {
-            std::ifstream f(slots[best].path, std::ios::binary);
-            std::vector<uint8_t> file;
-            if (f) {
-                f.seekg(0, std::ios::end);
-                const std::streamoff n = f.tellg();
-                f.seekg(0, std::ios::beg);
-                if (n > 0) {
-                    file.resize((size_t) n);
-                    if (f.read((char*) file.data(), n))
-                        back = m.slot_load(file.data(), file.size(), (int64_t) whole_len, e, &marks);
-                    else e = "reading " + slots[best].path + " failed";
-                } else e = slots[best].path + " is empty";
-            } else e = "cannot read " + slots[best].path;
+            bool mmap_done = false;
+#if !defined(_WIN32)
+            const int fd = ::open(slots[best].path.c_str(), O_RDONLY);
+            if (fd >= 0) {
+                struct stat st{};
+                if (::fstat(fd, &st) == 0 && st.st_size > 0) {
+                    void* mapped = ::mmap(nullptr, (size_t) st.st_size, PROT_READ, MAP_PRIVATE | MAP_POPULATE, fd, 0);
+                    if (mapped != MAP_FAILED) {
+                        back = m.slot_load((const uint8_t*) mapped, (size_t) st.st_size, (int64_t) whole_len, e, &marks);
+                        ::munmap(mapped, (size_t) st.st_size);
+                        mmap_done = true;
+                    }
+                }
+                ::close(fd);
+            }
+#endif
+            if (!mmap_done) {
+                std::ifstream f(slots[best].path, std::ios::binary);
+                std::vector<uint8_t> file;
+                if (f) {
+                    f.seekg(0, std::ios::end);
+                    const std::streamoff n = f.tellg();
+                    f.seekg(0, std::ios::beg);
+                    if (n > 0) {
+                        file.resize((size_t) n);
+                        if (f.read((char*) file.data(), n))
+                            back = m.slot_load(file.data(), file.size(), (int64_t) whole_len, e, &marks);
+                        else e = "reading " + slots[best].path + " failed";
+                    } else e = slots[best].path + " is empty";
+                } else e = "cannot read " + slots[best].path;
+            }
         }
         if (!back) {
             note("taking a conversation back failed (" + (e.empty() ? std::string("it did not load") : e) +
