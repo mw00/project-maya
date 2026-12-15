@@ -1762,16 +1762,26 @@ INTEL_RUNTIME_ENV = {"ONEAPI_DEVICE_SELECTOR": "level_zero:gpu", "SYCL_CACHE_PER
 INTEL_GLM_DISK_SPARE_GB = 60                       # (kept free beside a download's files)
 INTEL_GLM_HELD = "maya (Intel): the model is held:"   # (the engine's start line: GiB in VRAM / in RAM / read from the drive)
 INTEL_GLM_QUESTION = "What is 2 + 2? Answer with the number only."   # (a setup's first start asks it once)
-INTEL_MODELS_ONLY = (f"Maya's Intel backend runs {IK2_SHOWN}, {QWEN4_SHOWN}, and {INTEL_GLM_SHOWN} and "
-                     f"{Q.shown('hy4', 'maya-xs')} as experiments, only for now (a discrete Arc card, one GPU, text "
-                     f"only): set it up with --model {IK2_MODEL_NAME}, --model {Q4S.setup_id(Q4S.DEFAULT_QUANT)}, "
-                     f"--model {INTEL_GLM_ID} or --model {Q.setup_id('hy4', 'maya-xs')}")
+INTEL_MODELS_ONLY = (f"Maya's Intel backend runs {IK2_SHOWN}, {QWEN4_SHOWN}, and {INTEL_GLM_SHOWN}, "
+                     f"{Q.shown('hy4', 'maya-xs')} and {Q.SHOWN['deepseek']} Maya-XS as experiments, only for now (a "
+                     f"discrete Arc card, one GPU): set it up with --model {IK2_MODEL_NAME}, --model "
+                     f"{Q4S.setup_id(Q4S.DEFAULT_QUANT)}, --model {INTEL_GLM_ID}, --model {Q.setup_id('hy4', 'maya-xs')} "
+                     f"or --model {Q.setup_id('deepseek', '1214-maya-xs')}")
+# DeepSeek-V4.1-Flash on Intel (maya-ds4's SYCL build): the quant Maya's team has run as a whole model on an Arc card
+# (a B580 12 GB, Windows and WSL2) - the 1214 GGUF Maya-XS.  The EXL3 kernels pass their tests there, but no whole EXL3
+# model has been run yet; the 1017 GGUFs neither.  Other quants: an NVIDIA or AMD GPU for now.
+INTEL_DS4_QUANTS = ("1214-maya-xs",)
+INTEL_DS4_AOT_BUILD = "40 minutes"          # (Linux / WSL2: maya-ds4 built ahead of time for the card - a B580 PC)
+INTEL_DS4_FIRST_START = "about 15 minutes"   # (the driver compiling maya-ds4's kernels at its first answer: a B580)
+# (maya-ds4's watchdog on Intel: the first answer after a build waits for that compile, longer than its 600 s)
+INTEL_DS4_WATCHDOG_S = 2400
 
 
 def intel_runs(a, family: str) -> bool:
     """What the Intel backend sets up: Inkling 2 Mini, Qwen4-35B-A3B (text only, no drafting there yet: plan D3),
-    and GLM-5.3-Flash Maya-XS and Hy4-Flash's Maya sizes as experiments."""
-    return (family == "ik2" and not ik2_small(a)) or family in ("qwen4moe", "hy4") or intel_glm_asked(a, family)
+    and GLM-5.3-Flash Maya-XS, Hy4-Flash's Maya sizes and DeepSeek-V4.1-Flash (INTEL_DS4_QUANTS) as experiments."""
+    return (family == "ik2" and not ik2_small(a)) or family in ("qwen4moe", "hy4", "deepseek") or \
+        intel_glm_asked(a, family)
 
 
 def intel_glm_asked(a, family: str) -> bool:
@@ -1809,6 +1819,12 @@ def choose_intel_model(a, prev: dict) -> str:
                      "yet; the experts that do not fit in VRAM are kept in RAM."))   # --model qwen4-... before that)
         picks.append(QWEN4)
     was = 1 if was_glm else 2 if len(picks) > 2 and config_family(prev) == "qwen4moe" else 0
+    # (DeepSeek-V4.1-Flash Maya-XS: experimental on Intel, last - its files are the largest by far)
+    rows.append((f"{Q.SHOWN['deepseek']} Maya-XS", "experimental on Intel",
+                 "about 280 GB of files (the model and its n-gram tables). The experts that do not fit in the card's "
+                 "VRAM and this PC's RAM are read from the drive (an NVMe SSD), so it starts with 64 GB of RAM - "
+                 "slower with less. One conversation at a time."))
+    picks.append(DS4)
     q4man = Q4S.load_manifest()
     if QWEN4 in picks and any(n in Q4S.FITQ_QUANTS for n in Q4S.listed(q4man)):   # (its FITQ quant offered: Qwen4
         i = picks.index(QWEN4)                                                     #  first, as on every other PC)
@@ -1817,6 +1833,8 @@ def choose_intel_model(a, prev: dict) -> str:
         rows.insert(0, (row[0], "recommended" if runs else row[1], row[2]))
         picks.insert(0, picks.pop(i))
         was = 0 if config_family(prev) == "qwen4moe" or (runs and not prev) else 2 if was_glm else 1
+    if config_family(prev) == "deepseek" and DS4 in picks:
+        was = picks.index(DS4)
     return picks[choose("Model?", ["Which model to set up on this Intel Arc card:"], rows, was, a.yes)]
 
 
@@ -2138,6 +2156,28 @@ def intel_ocloc(env: dict) -> str | None:
     return shutil.which("ocloc", path=env.get("PATH"))
 
 
+def intel_ds4_aot_target(pc: dict) -> str | None:
+    """maya-ds4's ahead-of-time Arc target for the PC's card (-fsycl-targets name), or None when it is not known.  On
+    Linux / WSL2 maya-ds4 is built ahead of time: there the driver's own compile at run time gave wrong results in the
+    first call of each kernel it compiled (Intel's runtime 26.40 under WSL2, ds4_gguf_test)."""
+    name = ((pc.get("gpus") or [{}])[0].get("name") or "")
+    did = re.search(r"\b(?:0x)?([0-9a-f]{4})\)?\]?\s*$", name, re.I)   # (Linux's own names: "Intel Arc (..., e20b)")
+    did = did.group(1).lower() if did else ""
+    if re.search(r"Arc\S*\s+B\d{3}", name) or did.startswith("e2"):
+        return "intel_gpu_bmg_g21"
+    if did in ("56a0", "56a1", "56a2", "5690", "5691", "5692"):
+        return "intel_gpu_acm_g10"
+    if did in ("56a5", "56a6", "5693", "5694"):
+        return "intel_gpu_acm_g11"
+    if re.search(r"Arc\S*\s+B\d{3}", name):
+        return "intel_gpu_bmg_g21"
+    if re.search(r"Arc\S*\s+A(7\d\d|5\d\d)", name):
+        return "intel_gpu_acm_g10"
+    if re.search(r"Arc\S*\s+A3\d\d", name):
+        return "intel_gpu_acm_g11"
+    return None
+
+
 def offer_intel_ocloc(pc: dict) -> bool:
     """Linux without intel-ocloc: explain that the engine falls back to spir64 (JIT) without ahead-of-time Arc XMX
     kernels, and offer to install intel-ocloc when apt has it interactively (same policy as offer_intel_onemkl)."""
@@ -2168,7 +2208,45 @@ def offer_intel_ocloc(pc: dict) -> bool:
         return False
 
 
-def check_intel_pc(a, glm: bool = False) -> dict:
+INTEL_DS4_LINUX_RUNTIME = 26   # (Intel's GPU runtime under Linux / WSL2 that maya-ds4 is run with: 26.x, Intel's PPA)
+
+
+def intel_linux_runtime() -> str | None:
+    """The installed version of Intel's GPU runtime on Linux / WSL2 (the libze-intel-gpu1 package: "26.40.40196.15-..."),
+    or None when it cannot be read (no dpkg-query, not installed)."""
+    try:
+        v = subprocess.run(["dpkg-query", "-W", "-f", "${Version}", "libze-intel-gpu1"], capture_output=True,
+                           text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return v.stdout.strip() or None if v.returncode == 0 else None
+
+
+def intel_ds4_runtime_ok() -> None:
+    """DeepSeek-V4.1-Flash on Intel under Linux / WSL2: Intel's current GPU runtime (26.x) is needed.  Under WSL2 the
+    older runtime (25.18, Intel's own repository's newest for Ubuntu 24.04) reset the card in the first answer; the
+    26.x runtime (Intel's PPA) runs maya-ds4 built ahead of time for the card (compile_engine_intel).  Refused in
+    words when it is older; said once when it cannot be read."""
+    if WIN:
+        return
+    v = intel_linux_runtime()
+    how = ("sudo add-apt-repository ppa:kobuk-team/intel-graphics && sudo apt-get install libze-intel-gpu1 libze1 "
+           f"intel-opencl-icd {INTEL_OCLOC_APT}   (Intel's GPU packages for Ubuntu 24.04 and later)")
+    if v is None:
+        warn(f"{Q.SHOWN['deepseek']} on Intel needs Intel's GPU runtime {INTEL_DS4_LINUX_RUNTIME}.x or newer, and its "
+             f"version could not be read here (dpkg-query libze-intel-gpu1) - if the setup or the first answer fails: {how}")
+        return
+    try:
+        major = int(v.split(".")[0])
+    except ValueError:
+        major = 0
+    if major < INTEL_DS4_LINUX_RUNTIME:
+        fail(f"{Q.SHOWN['deepseek']} on Intel under " + ("WSL2" if S.is_wsl() else "Linux") +
+             f" needs Intel's GPU runtime {INTEL_DS4_LINUX_RUNTIME}.x or newer; this PC has {v} (with it the card reset "
+             "in Maya's tests)", how)
+
+
+def check_intel_pc(a, glm: bool = False, what: str = "text only, one conversation at a time") -> dict:
     """The Intel backend's PC check: a discrete Arc card (S.intel_verdict: a processor's own Intel GPU is refused in
     words), one GPU, Intel's oneAPI DPC++ compiler (icx / icpx), on Windows Visual Studio's Build Tools, the RAM the
     experts outside the VRAM are kept in.  Nothing asks nvidia-smi.  glm (GLM-5.3-Flash there): the RAM is only said
@@ -2195,7 +2273,7 @@ def check_intel_pc(a, glm: bool = False) -> dict:
             fail(f"--gpu {a.gpu} is not a discrete Arc card Maya can use",
                  "the cards that can be used: " + ", ".join(gpu_label(g) for g in usable))
     ok(f"using {gpu_label(chosen)}" + (f", driver {chosen['driver']}" if chosen.get("driver") else "") +
-       "; experimental Intel backend: text only, one conversation at a time")
+       f"; experimental Intel backend: {what}")
     vcvars = S.find_vcvars(cuda=False) if WIN else None
     if WIN and vcvars is None:
         fail("Visual Studio Build Tools (2022 or 2026) are needed: Intel's compiler uses their headers and linker",
@@ -2261,10 +2339,31 @@ def compile_engine_intel(pc: dict, llama: Path, src: str, soft=False, target: st
             ocloc = intel_ocloc(env)
         if ocloc:
             ok(f"ocloc: {ocloc} (ahead-of-time Arc GPU kernels)")
+    aot = None
+    if target == "maya-ds4":
+        conf += ["-DMAYA_DS4_SYCL_TARGETS="]       # (Windows: the driver compiles at the first answer, as tested)
+        if not WIN:   # (Linux / WSL2: ahead of time - the driver's run-time compile is not trusted there, see above)
+            aot = intel_ds4_aot_target(pc)
+            ocloc = intel_ocloc(env) or (offer_intel_ocloc(pc) and intel_ocloc(env))
+            if aot is None:
+                fail(f"{gpu_label(pc['gpus'][0])}: Maya does not know this Arc card's chip for {Q.SHOWN['deepseek']} "
+                     "under Linux / WSL2 yet", "set it up from Windows, or tell us the card's name in an issue")
+            if not ocloc:
+                fail(f"{Q.SHOWN['deepseek']} on Intel under Linux / WSL2 is built ahead of time for the card and needs "
+                     "Intel's offline GPU compiler (ocloc)",
+                     f"sudo apt-get install --no-install-recommends {INTEL_OCLOC_APT}   then {ME} --setup again")
+            conf[-1] = f"-DMAYA_DS4_SYCL_TARGETS=spir64,{aot}"
+            ok(f"ocloc: {ocloc} (maya-ds4's kernels compiled ahead of time for {aot})")
     jobs = max(1, min(8, (os.cpu_count() or 4) // 2))
     if target == "maya":   # (the GLM engine: a longer build, and a longer first start)
         say(f"  Compiling Maya ({target}) for Intel Arc with {comp.name} ... the first build takes about 7 minutes.")
         say("  The first start then prepares the card's programs for about 1.5 minutes, once.")
+    elif target == "maya-ds4" and aot:   # (ahead of time: a longer build, no compile at the first answer)
+        say(f"  Compiling Maya ({target}) for Intel Arc with {comp.name}, ahead of time for this card ... the first "
+            f"build takes about {INTEL_DS4_AOT_BUILD}.")
+    elif target == "maya-ds4":   # (DeepSeek's engine: the GLM engine's Intel kernels with it - INTEL_DS4_FIRST_START)
+        say(f"  Compiling Maya ({target}) for Intel Arc with {comp.name} ... the first build takes about 10 minutes.")
+        say(f"  The first start then prepares the card's programs for {INTEL_DS4_FIRST_START}, once.")
     else:
         say(f"  Compiling Maya ({target}) for Intel Arc with {comp.name} ... (some minutes; the GPU's own compile of "
             "the kernels happens once more at the first start, " +
@@ -2302,7 +2401,7 @@ def compile_engine_intel(pc: dict, llama: Path, src: str, soft=False, target: st
     #  so a start of its model does not compile it again - the two share one stamp)
     was = read_json(STAMP)
     others = [t for t in (was.get("targets") or []) if t != target
-              and t in ("maya", "maya-ik2", "maya-hy4", "maya-qwen4moe")
+              and t in ("maya", "maya-ik2", "maya-hy4", "maya-qwen4moe", "maya-ds4")
               and was.get("backend") == "intel" and was.get("src") == src and exe_for_target(t).exists()]
     meta = {"backend": "intel", "src": src, "oneapi": one["root"], "compiler": str(comp), "llama": str(llama),
             "gpu_ids": [g["index"] for g in pc.get("gpus") or []], "lib_dirs": libs or one["lib_dirs"],
@@ -2630,6 +2729,9 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
             return check_intel_pc(a, glm=True)
         if hy4:                                        # (Hy4-Flash's Maya sizes: experimental there, text only)
             return check_intel_pc(a, glm=True)
+        if ds4:                                        # (DeepSeek-V4.1-Flash: experimental there, Windows only; the RAM
+            intel_ds4_runtime_ok()                        #  only said - what does not fit is read from the drive)
+            return check_intel_pc(a, glm=True, what="pictures too, one conversation at a time")
         if not intel_runs(a, family):
             fail(INTEL_MODELS_ONLY, "other models: an NVIDIA or AMD GPU (--backend cuda / --backend hip)")
         # (Qwen4-35B-A3B: the RAM only said, as for GLM - what it means is its setup's fit line)
@@ -9560,6 +9662,11 @@ def choose_ds4_1214_quant(a, prev: dict) -> str:
     keys = (["1214-maya-xs"] if xs else []) + ds4_1214_ud_offered()
     if before in DS4_1214_QUANTS and before not in keys:   # (set up before: kept in the list)
         keys.append(before)
+    if getattr(a, "backend", None) == "intel":         # (an Arc card: the quants run there - INTEL_DS4_QUANTS)
+        keys = [k for k in keys if k in INTEL_DS4_QUANTS]
+        if not keys:                                   # (its files not pinned in this copy of Maya yet)
+            fail(f"{Q.shown('deepseek', INTEL_DS4_QUANTS[0])}, the DeepSeek quant Maya runs on Intel, is not ready to "
+                 "download in this version of Maya yet", f"update Maya, then run {ME} --backend intel --setup again")
     if not keys:
         fail(f"{DS4_1214}: no files are pinned yet", f"run the setup with --ds4-quant (one of {', '.join(DS4_1214_UD)})")
     if len(keys) == 1:
@@ -10080,6 +10187,8 @@ def choose_ds4_quant(a, prev: dict) -> str:
     """--ds4-quant, else the one set up before, else asked (the GGUF at Q8 recommended)."""
     if getattr(a, "ds4_quant", None):
         return ds4_abl_recommended(getattr(a, "backend", None) == "hip") if a.ds4_quant == DS4_ABL_ALIAS else a.ds4_quant
+    if getattr(a, "backend", None) == "intel":         # (an Arc card runs the 1214 Maya-XS alone: INTEL_DS4_QUANTS)
+        a.ds4_1214 = True
     if getattr(a, "ds4_1214", False):
         return choose_ds4_1214_quant(a, prev)          # (DeepSeek-V4.1-Flash-1214's files: its own list)
     hip = getattr(a, "backend", None) == "hip"
@@ -10560,6 +10669,25 @@ def ds4_model_step(a, d: Path, m: dict, announce: bool = True):
     return files
 
 
+def ds4_pack_dir(a, d: Path) -> Path:
+    """Where the pack goes: <model>/maya-ds4 - but on Intel under WSL2 with the model on a Windows drive (/mnt/c ...),
+    a folder of the Linux models folder: that pack names the files by their Linux paths, the Windows setup's own pack
+    beside the files names them by Windows ones, and both stay usable.  The files are read where they are, through
+    WSL's file sharing (DeepSeek's ~280 GB are not copied: slower than from the Linux disk - said once)."""
+    if getattr(a, "backend", None) != "intel" or not S.is_wsl() or not S.wsl_windows_drive(d):
+        return d / "maya-ds4"
+    models = Path(getattr(a, "models_dir", None) or ROOT.parent / "Maya-data" / "models").expanduser()
+    if S.wsl_windows_drive(models):
+        models = Path.home() / "Maya-data" / "models"
+    out = models / "wsl-packs" / f"{d.parent.name}-{d.name}" / "maya-ds4"
+    if not getattr(a, "_ds4_wsl_said", False):
+        warn(f"the model's files are on a Windows drive ({d}): Linux under WSL2 reads them through WSL's file sharing, "
+             "slower than its own disk - the engine reads experts and n-gram rows from them while it answers. Its pack "
+             f"(file index) is kept on the Linux disk: {out}")
+        a._ds4_wsl_said = True
+    return out
+
+
 def ds4_pack_step(a, d: Path, gguf: bool = False, announce: bool = True, engram: Path | None = None,
                   files: list | None = None, drafter: Path | None = None, without: list | None = None,
                   vision_dir: Path | None = None) -> Path:
@@ -10572,7 +10700,7 @@ def ds4_pack_step(a, d: Path, gguf: bool = False, announce: bool = True, engram:
     whose BF16 tower pack.py takes instead - a pack without it is built again."""
     if announce:
         step(6, "the pack (the engine's index of the model files)")
-    pack = d / "maya-ds4"
+    pack = ds4_pack_dir(a, d)
     tools = S.source_hash(DS4_GGUF_PACK_TOOLS if gguf else DS4_PACK_TOOLS)
     need = ("ds4.txt", "tensors.txt", "engram.bin", "tokenizer/vocab.json", "tokenizer/chat_template.jinja")
     shards = list(files) if gguf and files else ds4_shards(d)
@@ -10616,7 +10744,7 @@ def ds4_config_path(pc: dict, quant: str) -> Path:
     quant's own (maya-deepseek-maya-s.json: maya-<its setup id>, as MiniMax's), so the quants are installed side by
     side (two used to share the one name, and the second's setup took the first off the Models page - its files then
     "files no model uses").  A quant that has a config of its own keeps it."""
-    suffix = "-hip" if pc.get("backend") == "hip" else ""
+    suffix = {"hip": "-hip", "intel": "-intel"}.get(pc.get("backend") or "", "")
     legacy = ROOT / f"maya-ds4{suffix}.json"
     own = ROOT / f"maya-{Q.setup_id('deepseek', quant) or 'deepseek-' + quant}{suffix}.json"
     if ds4_is_1214(quant) or own.exists():
@@ -10689,6 +10817,10 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
         args += ["--vision", "off"]
     if "--dspark" not in args[:-1] and CDS.has_drafter({"args": args}):
         args += ["--dspark", "none"]                   # (until the speed calibration finds that drafting pays here)
+    if pc.get("backend") == "intel" and "--suffix-draft" not in args[:-1]:
+        # (Intel: a verify window's sums are not yet the token path's bit for bit there, so the prompt lookup's
+        #  windows - like DSpark's - can change a greedy answer; off until they are.  --suffix-draft 3 turns it on)
+        args += ["--suffix-draft", "0"]
     rmark = None
     if getattr(a, "vram_reserve_mib", None) is not None:   # given now: written, and a later setup keeps it
         set_arg(args, "--reserve-mib", a.vram_reserve_mib)
@@ -10703,7 +10835,7 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
         ok(f"VRAM kept free on each GPU: {mib} MiB (the desktop and other programs on an AMD GPU allocate beside the "
            "engine; --vram-reserve-mib changes it)")
     cfg = {"exe": str(DS4_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
-           **({"backend": "hip"} if hip else {}),
+           **({"backend": pc["backend"]} if pc.get("backend") in ("hip", "intel") else {}),
            "model_name": DS4_1214_MODEL_NAME if ds4_is_1214(quant) else (DS4_ABL_MODEL_NAME if quant in DS4_ABL else DS4_MODEL_NAME),
            "gpu": [g["index"] for g in pc["gpus"]],
            # (the model's own, every setup; 1214's Maya-XS: Balanced - maya_quants.QUANT_SAMPLING)
@@ -10728,6 +10860,11 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     env = {**(old.get("env") or {}), **parse_env(a.env)}
     if rmark is not None:
         rmark[0](env, *rmark[1:])
+    intel = pc.get("backend") == "intel"
+    if intel:   # (the Arc card through Level Zero, the driver's compiled kernels kept between starts)
+        for k, v in INTEL_RUNTIME_ENV.items():
+            env.setdefault(k, v)
+        env.setdefault("MAYA_DS4_WATCHDOG_S", str(INTEL_DS4_WATCHDOG_S))
     if env:
         cfg["env"] = env
     if a.host:
@@ -10737,7 +10874,7 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     if kept:
         ok("kept from the config before: " + ", ".join(kept))
     cfg["log"] = str(cfg_path.with_suffix(".log"))
-    cfg["installer"] = {"family": "deepseek", "models_dir": str(models),
+    cfg["installer"] = {"family": "deepseek", "models_dir": str(models), **({"experimental": True} if intel else {}),
                         "quant": DS4_1214 if ds4_is_1214(quant) else DS4, "ds4_quant": quant,
                         "model_dir": str(d), "written": time.strftime("%Y-%m-%d %H:%M")}
     cal = saved_calibration(cfg, any_context=True)     # --tp and the CPU threads tuned on this PC for this quant before
@@ -10761,6 +10898,25 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     return cfg_path
 
 
+def ds4_drafting_step(a, cfg_path: Path, pc: dict, offered: bool) -> None:
+    """A DeepSeek setup's last step: the DSpark drafter measured on this PC (the speed calibration: the faster kept)
+    or the user's own choice (--drafting on / off).  offered: the drafter is part of this setup (a GGUF's when it was
+    downloaded).  On Intel as on every other GPU: measured, not ruled off."""
+    intel = pc.get("backend") == "intel"
+    if offered and CDS.has_drafter(read_json(cfg_path)):
+        # (Intel as everywhere: measured on this PC, the faster kept; the config drafts with none until then, so a
+        #  calibration that cannot run leaves drafting off.  On Intel a verify window's sums are not yet the token
+        #  path's bit for bit - drafting can change a greedy answer: docs/INTEL_ARC.md says so)
+        how = drafting_choice(a, "The DSpark drafter", "20-45" if intel else "10-30")   # (Intel: + the first compile)
+        if how != "measure":
+            keep_drafting(cfg_path, how == "on")
+        else:
+            if S.UI is not None:
+                S.UI.step(9, "speed calibration: the DSpark drafter or none")
+            if not speed_calibration(cfg_path, measure_asked(a)) and intel:
+                say("       (so Maya decodes without drafting for now; --drafting on turns the DSpark drafter on)")
+
+
 def set_up_ds4(a, prev: dict) -> Path | None:
     """DeepSeek-V4.1-Flash-1017's steps 1-8: the PC (Linux, RTX 30 / A100 or newer, the memory), the context, its
     engine (build/maya-ds4), the files, the pack, the config.  No tuning: the engine balances its own split."""
@@ -10773,7 +10929,16 @@ def set_up_ds4(a, prev: dict) -> Path | None:
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
     gguf = quant not in DS4_EXL3
     a.gpus_before = prev.get("gpu")                    # (the GPU question's default: this config's GPUs)
+    if getattr(a, "backend", None) == "intel":
+        intel_ds4_runtime_ok()
+    if getattr(a, "backend", None) == "intel" and quant not in INTEL_DS4_QUANTS:
+        fail(f"{Q.shown('deepseek', quant)} on Intel: only {', '.join(Q.shown('deepseek', k) for k in INTEL_DS4_QUANTS)} "
+             "are run there for now", f"{ME} --backend intel --setup --model {Q.setup_id('deepseek', INTEL_DS4_QUANTS[0])}")
     pc = check_pc(a, "deepseek", gguf, quant)          # 1
+    if pc.get("backend") == "intel":
+        warn(f"{Q.shown('deepseek', quant)} on Intel is run by Maya's team on an Arc B580 12 GB (Windows, WSL2), not "
+             "yet on other Arc cards: experimental - what does not fit in the card's VRAM and this PC's RAM is read from "
+             "the drive (an NVMe SSD), so it starts with less memory and answers slower - tell us how it goes in an issue")
     step(2, "your choices")                            # 2
     ok(f"files: {Q.shown('deepseek', quant)}" + (" (Maya's quant)" if quant in DS4_MAYA else
                                                  " (a gated repo: your Hugging Face token)" if quant in DS4_ABL else
@@ -10895,14 +11060,7 @@ def set_up_ds4(a, prev: dict) -> Path | None:
         ds4_table_dupes(pack, d)
     cfg_path = write_config_ds4(a, pc, meta, pack, ctx, models, d, quant, vision)   # 8
     ablate_step(cfg_path, "deepseek-1214" if ds4_is_1214(quant) else "deepseek", models, a)
-    if (drafter or not gguf) and CDS.has_drafter(read_json(cfg_path)):
-        how = drafting_choice(a, "The DSpark drafter", "10-30")
-        if how != "measure":
-            keep_drafting(cfg_path, how == "on")
-        else:
-            if S.UI is not None:
-                S.UI.step(9, "speed calibration: the DSpark drafter or none")
-            speed_calibration(cfg_path, measure_asked(a))
+    ds4_drafting_step(a, cfg_path, pc, bool(drafter or not gguf))
     return cfg_path
 
 
@@ -15718,8 +15876,13 @@ def main() -> int:
         if a.backend == "intel" and a.model == INTEL_GLM_QUANT:   # (its --model-dir is GLM-5.3-Flash's folder)
             ds4 = False
         quant = choose_ds4_quant(a, prev) if ds4 else None
+        if a.backend == "intel" and ds4:
+            intel_ds4_runtime_ok()
+            if quant not in INTEL_DS4_QUANTS:
+                fail(f"{Q.shown('deepseek', quant)} on Intel: only {', '.join(Q.shown('deepseek', k) for k in INTEL_DS4_QUANTS)} "
+                     "are run there for now", f"{ME} --backend intel --setup --model {Q.setup_id('deepseek', INTEL_DS4_QUANTS[0])}")
         pc = check_pc(a, "qwen4moe" if q4 else "hy4" if hy4 else "ik2" if ik2 else "deepseek" if ds4 else "glm",
-                      gguf=ds4 and quant != "exl3")
+                      gguf=ds4 and quant != "exl3", ds4_quant=quant or "exl3")
         if q4:                                         # (the quant this PC is suggested, and where the engine computes)
             qwen4_check_preview(a, pc)
         if hy4:                                        # (the layout and the context that fit this VRAM, or why none does)
@@ -15741,6 +15904,9 @@ def main() -> int:
         elif a.backend == "intel" and a.model == INTEL_GLM_QUANT:
             say(f"This PC can run {INTEL_GLM_SHOWN} on its Intel Arc card (experimental). Run {ME} --backend intel "
                 f"--model {INTEL_GLM_ID} to set it up.")
+        elif a.backend == "intel" and ds4:
+            say(f"This PC can run {Q.shown('deepseek', quant)} on its Intel Arc card (experimental). Run {ME} --backend "
+                f"intel --model {Q.setup_id('deepseek', quant)} to set it up.")
         elif a.backend == "intel" and hy4:
             say(f"This PC can run {Q.shown('hy4', quant)} on its Intel Arc card (experimental). Run {ME} --backend "
                 f"intel --model {Q.setup_id('hy4', quant)} to set it up.")

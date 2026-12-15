@@ -21,7 +21,7 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 - hy4: 50 flags here, 48 in the plan.
 - distinct flags: 267 here, 264 in the plan.
 - docs/SETTINGS.md: 785 rows of its setting tables name a setting (ds4 244, hy4 125, ik2 80, ling 1, maya 238, mm3 45, shared 52); 1 more names none and is not an item (`Models page: Refusal ablation`). 678 of the rows name an environment variable, 94 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (678).
-- Branches on a family, an engine_kind or an engine's program name: maya.py 144, serve/server.py 20, serve/models.py 52.
+- Branches on a family, an engine_kind or an engine's program name: maya.py 146, serve/server.py 20, serve/models.py 52.
 
 Rows: 115 (done 32, partial 23, planned 35, open 2, n/a 23).
 
@@ -72,7 +72,7 @@ Rows: 115 (done 32, partial 23, planned 35, open 2, n/a 23).
 | `ik2-internals` | maya-ik2's own switches | ik2 | n/a: maya-ik2's own kernel, launch, lane and I/O switches (A/B arms, traces, fusions); maya-qwen4moe's kernels are its own (4.1-4.5) and take their own MAYA_Q4_* switches | - | - | - | - | - | - | - |
 | `ik2-path-info` | ik2's INFO path= key | ik2 | open: ik2 sends INFO path=; neither the plan nor PROTOCOL.md section 2 names it. The owner decides whether maya-qwen4moe sends one | - | - | - | - | - | - | - |
 | `ik2-thinking` | Inkling 2's thinking segments (GEN think_after, think_hard, think_open; INFO think) | ik2 | n/a: another model's thinking tokens (Inkling 2) | - | - | - | - | - | - | - |
-| `intel-sycl` | Intel Arc (SYCL): the Level Zero runtime, allocations under the 4 GiB limit, the Intel gates and builds in maya.py | maya, hy4, ik2 | planned: GPU backend (G12), 3A (Intel SYCL), 4.7 (the SYCL builds) and 3B (maya.py, Intel) | - | - | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | - |
+| `intel-sycl` | Intel Arc (SYCL): the Level Zero runtime, allocations under the 4 GiB limit, the Intel gates and builds in maya.py | maya, ds4, hy4, ik2 | planned: GPU backend (G12), 3A (Intel SYCL), 4.7 (the SYCL builds) and 3B (maya.py, Intel) | - | - | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | - |
 | `kept-conversations` | Kept conversations: an agent's parent and workers on one model, PAUSE keep, kept on disk at QUIT (size-capped, model-keyed), new conversations behind the same system prompt (prefix keep) | maya, ds4, hy4, ik2, ling | partial: PAUSE keep, conversations set aside in RAM (a count and byte cap, the least recently used given up first) and on disk (a model-keyed file, written at QUIT and read at the next start, a damaged one skipped), and a worker forked from the parent's shared system prompt are built and tested (tests/qwen4moe/test_convo.cpp test_kept / test_pause_keep / test_file); the other engines' knob names (--restore-dir, --restore-dir-max-mb, INFO slot_ram / slot_disk / slot_ram_cap) are not taken - MAYA_Q4_SLOT_KEEP / _CAP / _MIN / _MIB / _FILE / _FILE_MIB are (q4_main.cpp) | `env:MAYA_Q4_SLOT_KEEP`, `env:MAYA_Q4_SLOT_FILE`, `--prompt-cache` | `tests/qwen4moe/test_convo.cpp`, `tests/qwen4moe/test_serve.cpp` | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9) |
 | `kv-format` | The KV cache format: FP16 / Q8 / FP8 / Q4, rotation, separate K and V formats, auto (--kv, --kv-cache, --kv-rot); INFO kv | maya, ds4, mm3, hy4, ik2, ling | partial: --kv f16\|q8 is accepted and reported (INFO kv, tests/qwen4moe/test_serve.cpp); the CPU reference keeps F32 K/V. The formats themselves (FP16, Q8, FP8, Q4 with rotation, k8v4) and --kv auto need the GPU kernels: GPU backend (G12), 3A (KV and context), 4.1-4.5 | `--kv`, `key:kv` | `tests/qwen4moe/test_serve.cpp` | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | CI (ubuntu-latest) and Sun (CPU, x86-64); no GPU test yet (Step 9) |
 | `kv-spill` | The K/V spilled to disk (--kv-spill, --kv-spill-dir) | hy4 | planned: GPU backend (G12), 3A (KV spill to disk) | - | - | shared code; the CUDA backend is not built yet (4.1-4.6) | shared code; the HIP backend is not built yet (4.1-4.6) | shared code; the SYCL backend is not built yet (4.7) | Linux: the CPU path; Windows: not built yet (2.5 OS layer, 4.8 compile gate) | - |
@@ -453,7 +453,7 @@ Inkling 2's thinking segments (GEN think_after, think_hard, think_open; INFO thi
 Intel Arc (SYCL): the Level Zero runtime, allocations under the 4 GiB limit, the Intel gates and builds in maya.py
 
 - docs/SETTINGS.md: 1 row: `MAYA_SYCL_MAX_ALLOC_MB`
-- Branches: 10 in `maya.py:choose_intel_model`, `maya.py:compile_engine_intel`, `maya.py:intel_glm_asked`, `maya.py:intel_glm_cfg`, `maya.py:intel_runs`
+- Branches: 12 in `maya.py:choose_intel_model`, `maya.py:compile_engine_intel`, `maya.py:intel_glm_asked`, `maya.py:intel_glm_cfg`, `maya.py:intel_runs`
 
 ### kept-conversations
 
@@ -2493,14 +2493,16 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `maya.py` | `exe_for_target` | `target == "maya-ling" [program]` | ling | launcher-server-command |
 | `maya.py` | `exe_for_target` | `target == "maya-qwen4moe" [program]` | qwen4moe | launcher-server-command |
 | `maya.py` | `intel_runs` | `family == "ik2" [family]` | ik2 | intel-sycl |
-| `maya.py` | `intel_runs` | `family in ("qwen4moe", "hy4") [family]` | hy4, qwen4moe | intel-sycl |
+| `maya.py` | `intel_runs` | `family in ("qwen4moe", "hy4", "deepseek") [family]` | ds4, hy4, qwen4moe | intel-sycl |
 | `maya.py` | `intel_glm_asked` | `family == "glm" [family]` | maya | intel-sycl |
 | `maya.py` | `intel_glm_cfg` | `config_family(cfg) == "glm" [family]` | maya | intel-sycl |
 | `maya.py` | `choose_intel_model` | `len(picks) > 2 and config_family(prev) == "qwen4moe" [family]` | qwen4moe | intel-sycl |
 | `maya.py` | `choose_intel_model` | `config_family(prev) == "qwen4moe" or (runs and not prev) [family]` | qwen4moe | intel-sycl |
+| `maya.py` | `choose_intel_model` | `config_family(prev) == "deepseek" and DS4 in picks [family]` | ds4 | intel-sycl |
 | `maya.py` | `compile_engine_intel` | `not WIN and target == "maya-qwen4moe" [program]` | qwen4moe | intel-sycl |
+| `maya.py` | `compile_engine_intel` | `target == "maya-ds4" [program]` | ds4 | intel-sycl |
 | `maya.py` | `compile_engine_intel` | `target == "maya-hy4" [program]` | hy4 | intel-sycl |
-| `maya.py` | `compile_engine_intel` | `t != target and t in ("maya", "maya-ik2", "maya-hy4", "maya-qwen4moe") and was.get("backend") == "intel" and was.get("src") == src and exe_for_target(t).exists() [program]` | hy4, ik2, maya, qwen4moe | intel-sycl |
+| `maya.py` | `compile_engine_intel` | `t != target and t in ("maya", "maya-ik2", "maya-hy4", "maya-qwen4moe", "maya-ds4") and was.get("backend") == "intel" and was.get("src") == src and exe_for_target(t).exists() [program]` | ds4, hy4, ik2, maya, qwen4moe | intel-sycl |
 | `maya.py` | `compile_engine_intel` | `not WIN and target == "maya-qwen4moe" [program]` | qwen4moe | intel-sycl |
 | `maya.py` | `choose_gpus` | `family == "ik2" [family]` | ik2 | gpus |
 | `maya.py` | `choose_gpus` | `family == "qwen4moe" [family]` | qwen4moe | gpus |

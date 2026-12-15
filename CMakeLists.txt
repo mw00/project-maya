@@ -478,6 +478,135 @@ if(MAYA_ENABLE_SYCL)
                                         "-fsycl-device-code-split=${MAYA_SYCL_GLM_SPLIT}")
     set_target_properties(${_t} PROPERTIES CXX_STANDARD 20)
   endforeach()
+  # ---- DeepSeek-V4.1-Flash's engine (`maya-ds4`) on Intel: src/ds4 whole through the same pass into the same copy
+  # (its GPU files; the CPU lane and the other host files from the sources as they are), the EXL3 kernels from the GLM
+  # copy above (src/kernels/cuda/exl3*.cu: the GLM Intel build leaves them out, maya-ds4 runs them), the sampler and
+  # the decode window's grouping from the GLM engine's Intel kernels.  One GPU; not in `all`.
+  file(GLOB _ds4_sycl_in RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} src/ds4/*.cu)
+  execute_process(COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/intel_src_pass.py
+                          --root ${CMAKE_CURRENT_SOURCE_DIR} --out ${_glm_sycl_src} ${_ds4_sycl_in}
+                  RESULT_VARIABLE _ds4_sycl_pass)
+  if(NOT _ds4_sycl_pass EQUAL 0)
+    message(FATAL_ERROR "Intel GPUs: tools/intel_src_pass.py failed on maya-ds4's sources")
+  endif()
+  file(GLOB _ds4_sycl_dep ${CMAKE_CURRENT_SOURCE_DIR}/src/ds4/*)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_ds4_sycl_dep})
+  # (the tests' copies too: their kernels and launches the CUDA way, as the engine's)
+  # (a glob of the names: a source tree without its tests gets the engine alone)
+  file(GLOB _ds4_sycl_tests RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} tests/ds4_gguf_test.cu tests/exl3_test.cu
+       tests/ds4_route_count_test.cu tests/ds4_multi_attn_test.cu)
+  execute_process(COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/intel_src_pass.py
+                          --root ${CMAKE_CURRENT_SOURCE_DIR} --out ${_glm_sycl_src} ${_ds4_sycl_tests}
+                  RESULT_VARIABLE _ds4_sycl_pass)
+  if(NOT _ds4_sycl_pass EQUAL 0)
+    message(FATAL_ERROR "Intel GPUs: tools/intel_src_pass.py failed on maya-ds4's tests")
+  endif()
+  list(TRANSFORM _ds4_sycl_tests PREPEND ${CMAKE_CURRENT_SOURCE_DIR}/ OUTPUT_VARIABLE _ds4_sycl_tdep)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_ds4_sycl_tdep})
+  # (the host files: no GPU header in front - the CPU lane's rows and DS4_LANE_PARITY's rows as the other builds
+  #  compile them; the pack reader, the host all-reduce, the pool's network part)
+  add_library(ds4_sycl_cpu OBJECT EXCLUDE_FROM_ALL src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_iq_cpu.cpp
+              src/ds4/ds4_lane_parity.cpp src/ds4/ds4_host_ar.cpp src/ds4/ds4_packinfo.cpp src/ds4/ds4_part_net.cpp)
+  target_include_directories(ds4_sycl_cpu PRIVATE include src/ds4 third_party/ggml ${CMAKE_CURRENT_BINARY_DIR}/generated)
+  target_link_libraries(ds4_sycl_cpu PRIVATE maya_sycl_runtime maya_kernels_cpu)
+  set_target_properties(ds4_sycl_cpu PROPERTIES CXX_STANDARD 20)
+  if(MSVC)
+    set_source_files_properties(src/ds4/ds4_lane_parity.cpp PROPERTIES COMPILE_OPTIONS "/fp:precise")
+  else()
+    set_source_files_properties(src/ds4/ds4_lane_parity.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+  endif()
+  # (the commit and the release `maya-ds4 --version` names: cmake/build_id.cmake, as the NVIDIA / AMD build)
+  set(MAYA_BUILD_ID "" CACHE STRING "maya-ds4 --version's build id (empty: git's commit, or the BUILD_ID file)")
+  add_custom_target(maya_build_id
+    COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR}
+            -DOUT=${CMAKE_CURRENT_BINARY_DIR}/generated/maya_build_id.h -DID=${MAYA_BUILD_ID}
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/build_id.cmake
+    BYPRODUCTS ${CMAKE_CURRENT_BINARY_DIR}/generated/maya_build_id.h
+    VERBATIM)
+  add_dependencies(ds4_sycl_cpu maya_build_id)
+  # (every GPU source: the copy's headers and the Intel headers first, include/maya/sycl_compat/ds4/maya_ds4_sycl.h in
+  #  front - the GLM engine's Intel header and what maya-ds4 needs beyond it; no peer all-reduce on Intel, one GPU:
+  #  the directory's DS4_CUDA_PEER_AR=1 taken away, so every "AMD or the CUDA peer all-reduce" condition reads false in
+  #  the copy - tools/intel_src_pass.py KEEP_AMD)
+  add_library(ds4_sycl_base INTERFACE)
+  target_include_directories(ds4_sycl_base BEFORE INTERFACE include/maya/sycl_compat/ds4 include/maya/sycl_compat/glm
+                                                            ${_glm_sycl_src}/include)
+  target_include_directories(ds4_sycl_base INTERFACE include src/ds4 src/kernels/cuda third_party/ggml
+                                                     ${CMAKE_CURRENT_BINARY_DIR}/generated)
+  target_compile_definitions(ds4_sycl_base INTERFACE MAYA_SYCL_DYN_SHARED_BYTES=40960)
+  # (no strict aliasing: the kernels read a 16-byte load's bytes as halves / BF16 words through a cast, as CUDA code
+  #  does - with type-based aliasing on, the device compiler may read them before the load lands)
+  if(MSVC)
+    target_compile_options(ds4_sycl_base INTERFACE /FImaya_ds4_sycl.h /UDS4_CUDA_PEER_AR /clang:-fno-strict-aliasing)
+  else()
+    target_compile_options(ds4_sycl_base INTERFACE "SHELL:-include maya_ds4_sycl.h" -UDS4_CUDA_PEER_AR -fno-strict-aliasing)
+  endif()
+  target_link_libraries(ds4_sycl_base INTERFACE maya_sycl_runtime maya_kernels_cpu Threads::Threads)
+  # (MAYA_DS4_SYCL_TARGETS, e.g. "spir64,intel_gpu_bmg_g21,intel_gpu_acm_g10": maya-ds4's kernels compiled ahead of time for
+  #  those Arc chips too - no driver compile at the first answer; empty: SPIR-V only, compiled by the driver at run time)
+  set(MAYA_DS4_SYCL_TARGETS "" CACHE STRING "Intel GPUs, maya-ds4: -fsycl-targets (empty = spir64, JIT)")
+  if(MAYA_DS4_SYCL_TARGETS)
+    target_compile_options(ds4_sycl_base INTERFACE -fsycl-targets=${MAYA_DS4_SYCL_TARGETS})
+    target_link_options(ds4_sycl_base INTERFACE -fsycl-targets=${MAYA_DS4_SYCL_TARGETS})
+    string(REPLACE "," ";" _ds4_aot_list "${MAYA_DS4_SYCL_TARGETS}")
+    foreach(_t IN LISTS _ds4_aot_list)   # (each Arc target: IEEE division and square root, as the JIT's spir64 above)
+      if(NOT _t STREQUAL "spir64")
+        target_link_options(ds4_sycl_base INTERFACE
+                            "SHELL:-Xsycl-target-backend=${_t} \"-options -cl-fp32-correctly-rounded-divide-sqrt\"")
+      endif()
+    endforeach()
+  endif()
+  # (the kernel files the engine and its tests share)
+  maya_glm_sycl_sources(_ds4_sycl_k ds4/ds4_kernels.cu ds4/ds4_gguf.cu ds4/ds4_iq.cu ds4/ds4_lt.cu
+                        kernels/cuda/exl3.cu kernels/cuda/exl3_legacy.cu)
+  add_library(ds4_sycl_kern OBJECT EXCLUDE_FROM_ALL ${_ds4_sycl_k})
+  target_link_libraries(ds4_sycl_kern PRIVATE ds4_sycl_base)
+  maya_glm_sycl_sources(_ds4_sycl_eng ds4/ds4_model.cu ds4/ds4_vision.cu)
+  # (the main program reads CUDA's runtime header: built as the GPU sources, from the source as it is - no launch in it)
+  add_executable(maya-ds4 EXCLUDE_FROM_ALL ${_ds4_sycl_eng} src/ds4/ds4_main.cpp $<TARGET_OBJECTS:ds4_sycl_kern>
+                                           $<TARGET_OBJECTS:ds4_sycl_cpu>)
+  add_dependencies(maya-ds4 maya_build_id)
+  target_link_libraries(maya-ds4 PRIVATE ds4_sycl_base glm_sycl_kernels maya_spec)
+  if(MAYA_DS4_SYCL_TARGETS)
+    # (ahead of time: the two GLM kernel files maya-ds4 calls - its sampler and glm_fast's window grouping - compiled for
+    #  the same targets here, so no kernel of maya-ds4 is left to the driver's run-time compile; their objects come
+    #  before glm_sycl_kernels' own, which are then not pulled from it)
+    maya_glm_sycl_sources(_ds4_glm_aot kernels/cuda/sampler.cu kernels/cuda/glm_fast.cu)
+    add_library(ds4_sycl_glm_aot OBJECT EXCLUDE_FROM_ALL ${_ds4_glm_aot})
+    target_link_libraries(ds4_sycl_glm_aot PRIVATE glm_sycl_core maya_artifact)
+    set_target_properties(ds4_sycl_glm_aot PROPERTIES CXX_STANDARD 20)
+    target_include_directories(ds4_sycl_glm_aot BEFORE PRIVATE include/maya/sycl_compat/glm ${_glm_sycl_src}/include)
+    target_compile_options(ds4_sycl_glm_aot PRIVATE -fsycl-targets=${MAYA_DS4_SYCL_TARGETS}
+                                                   "-fsycl-device-code-split=${MAYA_SYCL_GLM_SPLIT}")
+    target_sources(maya-ds4 PRIVATE $<TARGET_OBJECTS:ds4_sycl_glm_aot>)
+  endif()
+  if(WIN32)
+    target_link_libraries(maya-ds4 PRIVATE dxgi)
+  endif()
+  if(TARGET maya-onemkl)
+    add_dependencies(maya-ds4 maya-onemkl)
+  endif()
+  # maya-ds4's kernel tests (no model: the GGUF / EXL3 kernels against their CPU references, the routes' count, the
+  # multi attention - the CUDA build's tests, from the copy)
+  set(_ds4_sycl_tnames ${_ds4_sycl_tests})
+  list(TRANSFORM _ds4_sycl_tnames REPLACE "^tests/(.*)\\.cu$" "\\1")
+  foreach(_t IN LISTS _ds4_sycl_tnames)
+    set(_ds4_sycl_tsrc ${_glm_sycl_src}/tests/${_t}.cu)
+    set_source_files_properties(${_ds4_sycl_tsrc} PROPERTIES LANGUAGE CXX GENERATED TRUE
+                                COMPILE_OPTIONS "$<IF:$<BOOL:${MSVC}>,/TP,-xc++>")
+    add_executable(${_t} EXCLUDE_FROM_ALL ${_ds4_sycl_tsrc} $<TARGET_OBJECTS:ds4_sycl_kern> $<TARGET_OBJECTS:ds4_sycl_cpu>)
+    add_dependencies(${_t} maya_build_id)
+    target_link_libraries(${_t} PRIVATE ds4_sycl_base glm_sycl_kernels)
+    target_compile_definitions(${_t} PRIVATE MAYA_DS4_SYCL_LEGACY_SYNC)
+  endforeach()
+  if(TARGET ds4_multi_attn_test)
+    target_compile_definitions(ds4_multi_attn_test PRIVATE MAYA_DS4_SYCL_UNDEF_DLGS)
+  endif()
+  foreach(_t maya-ds4 ${_ds4_sycl_tnames})
+    target_link_libraries(${_t} PRIVATE "-fsycl-device-code-split=${MAYA_SYCL_GLM_SPLIT}")
+    set_target_properties(${_t} PROPERTIES CXX_STANDARD 20)
+  endforeach()
+  set_target_properties(ds4_sycl_kern PROPERTIES CXX_STANDARD 20)
 endif()
 
 if(MAYA_ENABLE_CUDA)
