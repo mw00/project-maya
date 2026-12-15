@@ -139,7 +139,19 @@ size_t align256(size_t n) { return (n + 255) & ~(size_t) 255; }
 // kernel can still give back - so the free is MemAvailable less DS4_UMA_HEADROOM_GIB (6) when that is larger, and
 // every budget read from it (the experts' placement, the vision tower's room) sees it.  A discrete GPU, HIP and
 // Windows: the driver's figures, as before
+uint64_t ram_total();
 uint64_t ram_avail();
+#if !defined(_WIN32) && defined(MAYA_USE_HIP)
+uint64_t hip_uma_headroom_b() {
+    static const uint64_t head = [] {
+        const char* v = std::getenv("MAYA_DS4_UMA_HEADROOM_GIB");
+        if (v == nullptr) v = std::getenv("DS4_UMA_HEADROOM_GIB");
+        const double ovr = v != nullptr && *v != '\0' ? std::max(0.0, std::atof(v)) : -1.0;
+        return uma_headroom(ram_total(), ovr);
+    }();
+    return head;
+}
+#endif
 cudaError_t mem_info(size_t* free_b, size_t* total_b) {
     const cudaError_t e = cudaMemGetInfo(free_b, total_b);
 #if !defined(_WIN32) && !defined(MAYA_USE_HIP)
@@ -156,6 +168,26 @@ cudaError_t mem_info(size_t* free_b, size_t* total_b) {
             static const char* hv = env("DS4_UMA_HEADROOM_GIB");
             static const uint64_t head = (uint64_t) (std::max(0.0, hv != nullptr ? std::atof(hv) : 6.0) * 1073741824.0);
             *free_b = (size_t) uma_free(*free_b, *total_b, ram_avail(), head);
+        }
+    }
+#endif
+#if !defined(_WIN32) && defined(MAYA_USE_HIP)
+    // Linux, an integrated AMD APU (Strix / Gorgon Halo): HIP reports the GTT limit (nearly all of system RAM) as free
+    // GPU memory, ignoring what the OS, tmpfs, pinned host buffers and other programs hold in the same RAM. Cap it by
+    // MemAvailable less headroom (max(8 GiB, 10% RAM), DS4_UMA_HEADROOM_GIB overrides, DS4_UMA_CAP=0 disables).
+    if (e == cudaSuccess) {
+        const auto env = [](const char* k) {
+            const char* v = std::getenv((std::string("MAYA_") + k).c_str());
+            return v != nullptr ? v : std::getenv(k);
+        };
+        static const bool cap_on = tri_of(env("DS4_UMA_CAP")) != 0;
+        if (cap_on) {
+            int dev = 0, integ = 0;
+            if (cudaGetDevice(&dev) != cudaSuccess ||
+                cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, dev) != cudaSuccess)
+                (void) cudaGetLastError();
+            else if (integ != 0)
+                *free_b = (size_t) uma_cap_free(*free_b, ram_avail(), hip_uma_headroom_b());
         }
     }
 #endif
@@ -313,6 +345,23 @@ uint64_t zfs_arc_reclaimable() {
         else if (key == "c_min") { floor = value; have_floor = true; }
     }
     return have_size && have_floor && size > floor ? size - floor : 0;
+}
+uint64_t ram_total() {
+#if defined(_WIN32)
+    return os::commit().ram;
+#else
+    static const uint64_t total = [] {
+        std::istringstream mi(read_file("/proc/meminfo"));
+        std::string k;
+        uint64_t kb = 0;
+        while (mi >> k >> kb) {
+            if (k == "MemTotal:") return kb << 10;
+            mi.ignore(64, '\n');
+        }
+        return ~uint64_t{0};
+    }();
+    return total;
+#endif
 }
 // the RAM this process can still get: MemAvailable, and below it the tightest cgroup v2 limit on the way to the root
 // (its limit less what is charged, the page cache counted as free: the kernel takes it back); ~0: not known
@@ -653,6 +702,7 @@ struct Dev {
     unsigned pf_tok = 0;
     int pf_blocks = 0;
     size_t free0 = 0, total = 0, weights = 0, experts = 0, caches = 0, scratch = 0;
+    bool integrated = false;
     // (#1026) the VRAM this PC's start and requests allocate after the experts' plan (measured, kept in
     // <pack>/vram-late.txt): kept free beside the reserve, so the reserve is what stays free; late_kept: the file's
     // figure, fr_min: the least free VRAM this run has seen
@@ -2428,6 +2478,7 @@ struct Model::Impl {
     bool check_swaps = std::getenv("DS4_CHECK_SWAPS") != nullptr;
     std::vector<float> host_logits;
     std::vector<void*> host_allocs;
+    size_t host_pinned_bytes = 0;
     std::FILE* dump_h = std::getenv("DS4_DUMP_H") ? std::fopen(std::getenv("DS4_DUMP_H"), "wb") : nullptr;
     // DS4_DUMP_L: (threads) every layer's residual streams as records [layer, p0, T, T x hc x dim floats], window or
     // chunk path (tests: where the two part)
@@ -2895,6 +2946,7 @@ struct Model::Impl {
         }
         std::memset(v, 0, n * sizeof(T) + 64);
         host_allocs.push_back(v);
+        host_pinned_bytes += n * sizeof(T) + 64;
         p = (T*) v;
         return true;
     }
@@ -3086,6 +3138,7 @@ struct Model::Impl {
             return false;
         }
         host_allocs.push_back(v);
+        host_pinned_bytes += n * sizeof(T) + 64;
         p = (T*) v;
         return true;
     }
@@ -4040,12 +4093,33 @@ struct Model::Impl {
             CK(cudaEventCreateWithFlags(&d.ol_done, cudaEventDisableTiming));
             {   // what other programs hold on it (this process: its context only, so far) - the plan below works around
                 // it, so the experts it would have held go to the CPU lane: said loudly, not only in the placement lines
+                int integ = 0;
+                if (cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, d.id) != cudaSuccess) (void) cudaGetLastError();
+                d.integrated = integ != 0;
+                size_t raw_fr = 0, raw_tot = 0;
+                CK(cudaMemGetInfo(&raw_fr, &raw_tot));
                 size_t fr = 0, tot = 0;
                 CK(mem_info(&fr, &tot));
-                if (tot - fr > ((size_t) 1 << 30))
+#if !defined(_WIN32) && defined(MAYA_USE_HIP)
+                if (d.integrated) {
+                    const uint64_t av = ram_avail();
+                    std::fprintf(stderr, "ds4: CUDA%d: unified-memory APU (GPU %.1f GB free, system RAM %.1f GB "
+                                         "available, %.1f GB headroom -> %.1f GB budget)\n",
+                                 d.id, raw_fr / 1e9, av == ~uint64_t{0} ? 0.0 : av / 1e9,
+                                 hip_uma_headroom_b() / 1e9, fr / 1e9);
+                }
+#endif
+                if (raw_tot > raw_fr && raw_tot - raw_fr > ((size_t) 1 << 30))
                     std::fprintf(stderr, "ds4: WARNING - CUDA%d: %.1f of its %.1f GB already in use as the engine starts "
-                                         "(other programs: nvidia-smi lists them) - what they hold is not planned for "
-                                         "experts\n", d.id, (tot - fr) / 1e9, tot / 1e9);
+                                         "(%s) - what they hold is not planned for experts\n",
+                                 d.id, (raw_tot - raw_fr) / 1e9, raw_tot / 1e9,
+                                 d.integrated ? "shared system RAM / other programs"
+#if defined(MAYA_USE_HIP)
+                                              : "other programs: rocm-smi lists them"
+#else
+                                              : "other programs: nvidia-smi lists them"
+#endif
+                    );
             }
             if (!x3::prepare(d.st) || (pk.gguf && !gg::prepare(d.st))) {
                 err = "exl3 scratch on CUDA" + std::to_string(d.id);
@@ -8174,25 +8248,31 @@ struct Model::Impl {
     }
 
     // an expert arena on device d, sized by the plan from what d had free at the start: when another program took
-    // memory since, tried again a few times (it may give it back) - never a smaller arena (the plan stands; fewer experts
-    // in VRAM would only hide it), and at the end an error that says the device, the bytes, and what is free now
-    bool arena_alloc(Dev& d, void*& v, size_t bytes, const std::string& what, std::string& err) {
+    // memory since, tried again a few times (it may give it back); callers that can spill experts to the CPU lane
+    // pass a smaller max_tries and shrink on failure instead of aborting mid-load
+    bool arena_alloc(Dev& d, void*& v, size_t bytes, const std::string& what, std::string& err,
+                     int max_tries = 5, int wait_s = 3) {
+        const char* who = d.integrated ? "shared system RAM / another program"
+#if defined(MAYA_USE_HIP)
+                                       : "another program (rocm-smi lists it)";
+#else
+                                       : "another program (nvidia-smi lists it)";
+#endif
         for (int t = 0;; ++t) {
             if (cudaMalloc(&v, bytes) == cudaSuccess) return true;
             (void) cudaGetLastError();
             size_t fr = 0, tot = 0;
             (void) mem_info(&fr, &tot);
-            char b[320];
+            char b[360];
             std::snprintf(b, sizeof b, "cudaMalloc of %s on CUDA%d failed: %.0f MiB asked, %.0f MiB free now, %.0f MiB "
-                                       "when the engine started - another program took this GPU's memory meanwhile "
-                                       "(nvidia-smi lists it)", what.c_str(), d.id, bytes / 1048576.0, fr / 1048576.0,
-                          d.free0 / 1048576.0);
-            if (t == 4) {
+                                       "when the engine started - %s took this GPU's memory meanwhile",
+                          what.c_str(), d.id, bytes / 1048576.0, fr / 1048576.0, d.free0 / 1048576.0, who);
+            if (t + 1 >= max_tries) {
                 err = b;
                 return false;
             }
-            std::fprintf(stderr, "ds4: WARNING - %s; trying again in 3 s\n", b);
-            std::this_thread::sleep_for(std::chrono::seconds(3));
+            std::fprintf(stderr, "ds4: WARNING - %s; trying again in %d s\n", b, wait_s);
+            std::this_thread::sleep_for(std::chrono::seconds(wait_s));
         }
     }
 
@@ -8312,16 +8392,32 @@ struct Model::Impl {
                 size_t fr = 0, tot = 0;
                 CK(mem_info(&fr, &tot));
                 // what left the GPU since the start and is not this engine's (its weights, caches, scratch, and the
-                // prompt chunks' buffers, and the vision tower's room when taken just above): another program took it
+                // prompt chunks' buffers, and the vision tower's room when taken just above; on a unified-memory APU
+                // the engine's own pinned host buffers come out of the same shared RAM): another program took it
                 // while the weights loaded, and the plan below works around it - said loudly
+                const double host_own = dm.integrated ? (double) host_pinned_bytes : 0.0;
                 const double gone = (double) dm.free0 - (double) fr -
                                     (double) (dm.weights + dm.caches + dm.scratch + dm.prompt) -
-                                    (double) (m == 0 ? vis_late : 0);
-                if (o.verbose) std::fprintf(stderr, "ds4: CUDA%d at the expert plan: %.0f MiB free, %.0f MiB gone to "
-                                                    "others since the start\n", dm.id, fr / 1048576.0, gone / 1048576.0);
-                if (gone > (double) (1 << 30))
-                    std::fprintf(stderr, "ds4: WARNING - CUDA%d: %.1f GB went to other programs while the engine loaded "
-                                         "(nvidia-smi lists them) - the experts' plan works around it\n", dm.id, gone / 1e9);
+                                    (double) (m == 0 ? vis_late : 0) - host_own;
+                if (o.verbose) {
+                    size_t raw_fr = 0, raw_tot = 0;
+                    (void) cudaMemGetInfo(&raw_fr, &raw_tot);
+                    std::fprintf(stderr, "ds4: CUDA%d at the expert plan: %.0f MiB budget free (driver %.0f MiB, RAM "
+                                         "avail %.0f MiB), %.0f MiB gone to others since the start\n",
+                                 dm.id, fr / 1048576.0, raw_fr / 1048576.0,
+                                 ram_avail() == ~uint64_t{0} ? 0.0 : ram_avail() / 1048576.0, gone / 1048576.0);
+                }
+                if (gone > (double) (dm.integrated ? (4ull << 30) : (1ull << 30)))
+                    std::fprintf(stderr, "ds4: WARNING - CUDA%d: %.1f GB went to %s while the engine loaded "
+                                         "- the experts' plan works around it\n",
+                                 dm.id, gone / 1e9,
+                                 dm.integrated ? "other programs or system buffers in shared RAM"
+#if defined(MAYA_USE_HIP)
+                                               : "other programs (rocm-smi lists them)"
+#else
+                                               : "other programs (nvidia-smi lists them)"
+#endif
+                    );
                 mroom.push_back(std::max(0.0, ((double) fr - (double) keep_b(dm))) * o.vram_experts);
                 // (#1156: the experts' room is all the figure can still grow by - a plan with none left is not "short")
                 if (dm.late_room != 0) dm.late_room = (size_t) mroom.back();
@@ -8699,6 +8795,7 @@ struct Model::Impl {
             double bytes = 0;
         } fit_note;
         if (recent_fit > 0 && o.verbose) std::fprintf(stderr, "ds4: DS4_RECENT_FIT=%d, each layer:\n", recent_fit);
+        std::vector<bool> dev_tight(devs.size(), false);
         for (Layer& l : L) {
             // the hottest experts of the profile first, then by index
             std::vector<int> order((size_t) l.n_exp);
@@ -8753,36 +8850,145 @@ struct Model::Impl {
                 }
                 continue;
             }
-            // a layer with experts on both sides keeps one VRAM slot free for the cache's swaps
-            l.n_slots = std::min(l.n_vram, l.n_exp);
-            if (o.expert_cache && l.n_slots >= 2 && l.n_slots < l.n_exp) {   // (every expert fits: nothing to swap)
-                int r = recent_n > 0 && !l.mtp && (!file_experts || (pk.gguf && ln_land)) &&
-                                l.n_slots - 1 - recent_n >= 1 ? recent_n : 0;
-                // (DS4_RECENT_FIT: a layer too small for the whole set keeps as many as leave a static and the spare -
-                //  not an EXL3 lender's)
-                bool x3l = false;
-                for (int m = 0; m < l.nm && recent_fit > 0; ++m) x3l = x3l || x3_lends(member(l, m).dev);
-                if (recent_fit > 0 && r == 0 && !x3l)
-                    r = place::recent_slots(l.n_slots, recent_n, !l.mtp && (!file_experts || (pk.gguf && ln_land)),
-                                            recent_fit);
-                l.n_vram = l.n_slots - 1 - r;   // (the recent slots: [n_vram, n_vram + r), from the profile's coldest)
-                l.spare_vram = l.n_slots - 1;
-                l.rc_base = l.n_vram;
-                l.rc_n = r;
-                // (an EXL3 lender: the spare first, the recent slots last - the lent tail the recent slots alone, whose
-                //  experts are copies of RAM's; a swap's spare moves among the layer's own slots and never into the tail,
-                //  where the expert it takes in - its RAM copy given up - could not stream while the slot is lent)
-                const Chunk* lc = (size_t) l.dev < chunks.size() ? chunks[(size_t) l.dev].get() : nullptr;
-                if (r > 0 && !l.mtp && lc != nullptr && lc->x3_lend) {
-                    l.spare_vram = l.n_vram;
-                    l.rc_base = l.n_vram + 1;
+            const size_t li = (size_t) (&l - &L[0]);
+            const int tail_cap = n_tail[li];
+            const Chunk* lc = (size_t) l.dev < chunks.size() ? chunks[(size_t) l.dev].get() : nullptr;
+            const bool is_x3_lend = !l.mtp && lc != nullptr && lc->x3_lend;
+            auto apply_slots = [&](int total_slots, int tail_keep) {
+                l.slot.assign((size_t) l.n_exp, -1);
+                l.n_slots = std::max(0, std::min(total_slots, l.n_exp));
+                if (o.expert_cache && l.n_slots >= 2 && l.n_slots < l.n_exp) {   // (every expert fits: nothing to swap)
+                    int r = recent_n > 0 && !l.mtp && (!file_experts || (pk.gguf && ln_land)) &&
+                                    l.n_slots - 1 - recent_n >= 1 ? recent_n : 0;
+                    // (DS4_RECENT_FIT: a layer too small for the whole set keeps as many as leave a static and the spare -
+                    //  not an EXL3 lender's)
+                    bool x3l = false;
+                    for (int m = 0; m < l.nm && recent_fit > 0; ++m) x3l = x3l || x3_lends(member(l, m).dev);
+                    if (recent_fit > 0 && r == 0 && !x3l)
+                        r = place::recent_slots(l.n_slots, recent_n, !l.mtp && (!file_experts || (pk.gguf && ln_land)),
+                                                recent_fit);
+                    l.n_vram = l.n_slots - 1 - r;   // (the recent slots: [n_vram, n_vram + r), from the profile's coldest)
+                    l.spare_vram = l.n_slots - 1;
+                    l.rc_base = l.n_vram;
+                    l.rc_n = r;
+                    // (an EXL3 lender: the spare first, the recent slots last - the lent tail the recent slots alone, whose
+                    //  experts are copies of RAM's; a swap's spare moves among the layer's own slots and never into the tail,
+                    //  where the expert it takes in - its RAM copy given up - could not stream while the slot is lent)
+                    if (r > 0 && is_x3_lend) {
+                        l.spare_vram = l.n_vram;
+                        l.rc_base = l.n_vram + 1;
+                    }
+                } else {
+                    l.n_vram = l.n_slots;
+                    l.spare_vram = -1;
+                    l.rc_base = 0;
+                    l.rc_n = 0;
                 }
-            } else {
-                l.n_vram = l.n_slots;
-                l.spare_vram = -1;
+                const int sk = std::max(0, std::min(rh_skip(l.il), l.n_exp - l.n_vram));
+                for (int i = 0; i < l.n_vram; ++i) l.slot[(size_t) order[(size_t) (sk + i)]] = i;
+                l.n_main = l.n_slots - std::min(l.n_slots, tail_keep);
+                l.pv_n = l.n_slots;
+            };
+            // a layer with experts on both sides keeps one VRAM slot free for the cache's swaps
+            apply_slots(std::min(l.n_vram, l.n_exp), tail_cap);
+            // (DS4_EXL3_LEND: the tail the cache's slots alone - an expert placed there has no copy in RAM to stream from)
+            if ((l.rc_n == 0 || l.n_main < l.rc_base) && l.n_main < l.n_slots && is_x3_lend) {
+                err = "DS4_EXL3_LEND: layer " + std::to_string(l.il) + " keeps " + std::to_string(l.rc_n) +
+                      " recent slots, its tail " + std::to_string(l.n_slots - l.n_main) +
+                      " - fewer VRAM experts a layer than the lend needs (a smaller --prefill-chunk, or DS4_EXL3_LEND=0)";
+                return false;
+            }
+            const int planned_slots = l.n_slots;
+            const int tail_used = l.n_slots - l.n_main;
+            int want_main = l.n_main;
+            // (shrinking a layer's arena when an allocation fails: unified-memory devices only - an APU's VRAM is
+            //  the RAM the files' page cache and pinned buffers also take while loading; a discrete GPU keeps
+            //  v1.2.16's rule: tried again a few times, then a clear error, the plan never shrunk to hide it)
+            bool on_uma = false;
+            for (int m = 0; m < l.nm; ++m) on_uma = on_uma || devs[(size_t) member(l, m).dev].integrated;
+            const bool can_shrink = !is_x3_lend && on_uma;
+            // If a member of this layer already ran tight on an earlier layer, clamp proactively to what fits now
+            if (can_shrink && want_main > 0) {
+                bool any_tight = false;
+                for (int m = 0; m < l.nm; ++m) any_tight = any_tight || dev_tight[(size_t) member(l, m).dev];
+                if (any_tight) {
+                    int cap = want_main;
+                    for (int m = 0; m < l.nm; ++m) {
+                        Layer& x = member(l, m);
+                        Dev& d = devs[(size_t) x.dev];
+                        (void) cudaSetDevice(d.id);
+                        size_t fr = 0, tot = 0;
+                        if (mem_info(&fr, &tot) == cudaSuccess) {
+                            const uint64_t kb = keep_b(d);
+                            const uint64_t av = fr > kb ? fr - kb : 0;
+                            cap = std::min(cap, (int) (av / unit(x)));
+                        }
+                    }
+                    want_main = std::max(0, cap);
+                }
+            }
+            while (want_main > 0) {
+                bool ok_all = true;
+                int fail_m = -1;
+                std::string aerr;
+                for (int m = 0; m < l.nm; ++m) {
+                    Layer& x = member(l, m);
+                    Dev& d = devs[(size_t) x.dev];
+                    (void) cudaSetDevice(d.id);
+                    void* v = nullptr;
+                    const bool tight = dev_tight[(size_t) x.dev];
+                    const int tries = can_shrink ? (tight ? 1 : 2) : 5;
+                    const int ws = can_shrink ? 1 : 3;
+                    if (!arena_alloc(d, v, (size_t) want_main * unit(x),
+                                     "layer " + std::to_string(l.il) + "'s " + std::to_string(want_main) + " experts",
+                                     aerr, tries, ws)) {
+                        ok_all = false;
+                        fail_m = m;
+                        break;
+                    }
+                    d.allocs.push_back(v);
+                    d.experts += (size_t) want_main * unit(x);
+                    x.vram_base = (uint8_t*) v;
+                }
+                if (ok_all) break;
+                for (int k = 0; k < fail_m; ++k) {
+                    Layer& x = member(l, k);
+                    Dev& d = devs[(size_t) x.dev];
+                    (void) cudaSetDevice(d.id);
+                    if (x.vram_base != nullptr) {
+                        (void) cudaFree(x.vram_base);
+                        if (!d.allocs.empty() && d.allocs.back() == (void*) x.vram_base) d.allocs.pop_back();
+                        d.experts -= (size_t) want_main * unit(x);
+                        x.vram_base = nullptr;
+                    }
+                }
+                if (!can_shrink) {
+                    err = aerr;
+                    return false;
+                }
+                dev_tight[(size_t) member(l, fail_m).dev] = true;
+                int next_main = want_main - 1;
+                for (int m = 0; m < l.nm; ++m) {
+                    Layer& x = member(l, m);
+                    Dev& d = devs[(size_t) x.dev];
+                    (void) cudaSetDevice(d.id);
+                    size_t fr = 0, tot = 0;
+                    if (mem_info(&fr, &tot) != cudaSuccess) fr = 0;
+                    next_main = std::min(next_main, shrink_slots_to_fit(want_main, unit(x), fr, keep_b(d)));
+                }
+                want_main = std::max(0, next_main);
+            }
+            if (want_main != l.n_main) {
+                apply_slots(want_main + tail_used, tail_used);
+                Dev& fd = devs[(size_t) l.dev];
+                (void) cudaSetDevice(fd.id);
+                size_t fr = 0, tot = 0;
+                (void) mem_info(&fr, &tot);
+                std::fprintf(stderr, "ds4: WARNING - CUDA%d ran short of memory at layer %d: %d of %d planned expert "
+                                     "slots fit in VRAM, %d moved to the CPU lane (%.0f MiB free now)\n",
+                             fd.id, l.il, l.n_slots, planned_slots, planned_slots - l.n_slots, fr / 1048576.0);
             }
             if (recent_fit > 0) {   // (DS4_RECENT_FIT: this layer against the default rule, for the load's line)
-                const size_t li = (size_t) (&l - &L[0]);
                 const int s0 = li < fit0.size() && fit0[li] >= 0 ? fit0[li] : l.n_slots;
                 const place::Split d = place::split(s0, l.n_exp, o.expert_cache, recent_n,
                                                     !l.mtp && (!file_experts || (pk.gguf && ln_land)), 0);
@@ -8799,38 +9005,9 @@ struct Model::Impl {
                                          "%d statics, %d recent)\n",
                                  l.il, l.n_slots, l.n_vram, l.rc_n, l.spare_vram >= 0 ? 1 : 0, d.slots, d.statics, d.recent);
             }
-            {   // (DS4_RHELPER_SKIP_FILE, the helper engine: its VRAM takes the experts after the lead's own first ones
-                //  of the layer, by the same profile order - the two GPUs' experts apart; the lead writes that file,
-                //  DS4_RHELPER_SKIP_OUT)
-                const int sk = std::max(0, std::min(rh_skip(l.il), l.n_exp - l.n_vram));
-                for (int i = 0; i < l.n_vram; ++i) l.slot[(size_t) order[(size_t) (sk + i)]] = i;
-                if (const char* f = std::getenv("DS4_RHELPER_SKIP_OUT"); f != nullptr && *f && !rh_serve && !l.mtp) {
-                    static std::FILE* out = std::fopen(f, "w");
-                    if (out != nullptr) std::fprintf(out, "%d %d\n", l.il, l.n_slots), std::fflush(out);
-                }
-            }
-            // (the last n_tail slots - the coldest of them, and the cache's spare - in the device's tail region)
-            l.n_main = l.n_slots - std::min(l.n_slots, n_tail[(size_t) (&l - &L[0])]);
-            l.pv_n = l.n_slots;
-            // (DS4_EXL3_LEND: the tail the cache's slots alone - an expert placed there has no copy in RAM to stream from)
-            if ((l.rc_n == 0 || l.n_main < l.rc_base) && l.n_main < l.n_slots && !l.mtp && chunks.size() > (size_t) l.dev &&
-                chunks[(size_t) l.dev] != nullptr && chunks[(size_t) l.dev]->x3_lend) {
-                err = "DS4_EXL3_LEND: layer " + std::to_string(l.il) + " keeps " + std::to_string(l.rc_n) +
-                      " recent slots, its tail " + std::to_string(l.n_slots - l.n_main) +
-                      " - fewer VRAM experts a layer than the lend needs (a smaller --prefill-chunk, or DS4_EXL3_LEND=0)";
-                return false;
-            }
-            for (int m = 0; m < l.nm && l.n_main > 0; ++m) {
-                Layer& x = member(l, m);
-                Dev& d = devs[(size_t) x.dev];
-                cudaSetDevice(d.id);
-                void* v = nullptr;
-                if (!arena_alloc(d, v, (size_t) l.n_main * unit(x),
-                                 "layer " + std::to_string(l.il) + "'s " + std::to_string(l.n_main) + " experts", err))
-                    return false;
-                d.allocs.push_back(v);
-                d.experts += (size_t) l.n_main * unit(x);
-                x.vram_base = (uint8_t*) v;
+            if (const char* f = std::getenv("DS4_RHELPER_SKIP_OUT"); f != nullptr && *f && !rh_serve && !l.mtp) {
+                static std::FILE* out = std::fopen(f, "w");
+                if (out != nullptr) std::fprintf(out, "%d %d\n", l.il, l.n_slots), std::fflush(out);
             }
             l.heat.assign((size_t) l.n_exp, 0.0f);
             {   // the profile as the starting heat: its counts scaled to ~512 hits a layer
@@ -9498,11 +9675,10 @@ struct Model::Impl {
         // keeps the SSD out of the decode: #339's reports)
         // (auto beside an integrated GPU: none - its own allocations, the experts it holds and what it allocates
         // later, come out of the same RAM, and every CPU-lane copy beside them leaves the machine too little of it;
-        // DS4_COPY_ALL=1: the fit alone decides, as on a discrete GPU; =0: auto never copies).  NVIDIA only: an AMD APU
-        // (Strix Halo) reports itself integrated too, but its GPU memory is mostly a BIOS carve-out apart from the OS's
-        // RAM, so it keeps the copy as before until measured there
+        // DS4_COPY_ALL=1: the fit alone decides, as on a discrete GPU; =0: auto never copies).  Windows AMD APUs keep
+        // their BIOS carve-out separate from OS RAM (dedicated_bytes); Linux AMD APUs share unified system RAM.
         bool integ = false;
-#if !defined(MAYA_USE_HIP)
+#if !defined(_WIN32) || !defined(MAYA_USE_HIP)
         for (const Dev& d : devs) {
             int v = 0;
             if (cudaDeviceGetAttribute(&v, cudaDevAttrIntegrated, d.id) != cudaSuccess) (void) cudaGetLastError();

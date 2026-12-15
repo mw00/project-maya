@@ -645,9 +645,48 @@ class GpuRelease(unittest.TestCase):
         from unittest import mock
         from serve import server as SV, telemetry as T
         with mock.patch.object(T, "gpu_pids", return_value=None), mock.patch.object(SV.time, "sleep") as sleep, \
-             mock.patch.object(SV.sys, "platform", "linux"):
+             mock.patch.object(SV.sys, "platform", "linux"), mock.patch.object(SV, "pid_gone", return_value=True), \
+             mock.patch.object(SV, "linux_avail_bytes", return_value=100 << 30):
             SV.wait_gpu_release(4242)
-        sleep.assert_called_once()
+        self.assertEqual(sleep.call_count, 2)                    # (one memory read apart, then the rest of the 5 s)
+
+    def test_amd_linux_waits_for_the_old_engine_and_its_memory(self):
+        """AMD on Linux (no NVML): the old engine's process gone, then MemAvailable no longer rising (an APU's memory
+        is the RAM: 100+ GB come back over seconds), within the time limit."""
+        from unittest import mock
+        from serve import server as SV, telemetry as T
+        gb = 1 << 30
+        alive = [False, False, False, True]                      # (gone on the 4th look)
+        avail = [20 * gb, 60 * gb, 120 * gb, 150 * gb, 150 * gb]
+        clock = [0.0]
+
+        def sleep(s):
+            clock[0] += s
+        with mock.patch.object(T, "gpu_pids", return_value=None), mock.patch.object(SV.time, "sleep", side_effect=sleep), \
+                mock.patch.object(SV.time, "time", side_effect=lambda: clock[0]), \
+                mock.patch.object(SV.sys, "platform", "linux"), \
+                mock.patch.object(SV, "pid_gone", side_effect=lambda pid: alive.pop(0)), \
+                mock.patch.object(SV, "linux_avail_bytes", side_effect=lambda: avail.pop(0)):
+            SV.wait_gpu_release(4242, timeout=60)
+        self.assertEqual(alive, [])                              # (asked until gone)
+        self.assertEqual(avail, [])                              # (read until it stopped rising)
+        # a process that never ends: the time limit, then on
+        clock[0] = 0.0
+        with mock.patch.object(T, "gpu_pids", return_value=None), mock.patch.object(SV.time, "sleep", side_effect=sleep), \
+                mock.patch.object(SV.time, "time", side_effect=lambda: clock[0]), \
+                mock.patch.object(SV.sys, "platform", "linux"), mock.patch.object(SV, "pid_gone", return_value=False), \
+                mock.patch.object(SV, "linux_avail_bytes", return_value=10 * gb):
+            SV.wait_gpu_release(4242, timeout=30)
+        self.assertGreaterEqual(clock[0], 30)
+        self.assertLess(clock[0], 32)
+
+    def test_pid_gone(self):
+        import subprocess as sp
+        from serve import server as SV
+        self.assertFalse(SV.pid_gone(os.getpid()))
+        p = sp.Popen(["true"])
+        p.wait()
+        self.assertTrue(SV.pid_gone(p.pid))
 
     def test_mac_waits_until_free_memory_stops_rising(self):
         from unittest import mock

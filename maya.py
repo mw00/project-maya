@@ -1400,6 +1400,8 @@ def rocm_tensile_missing(root: Path, archs, libpath: str | None = None) -> tuple
         except OSError:
             continue
     if not dirs:
+        if override:
+            return list(dict.fromkeys(archs)), Path(override)
         return [], None
     present = set()
     for d in dirs:
@@ -1497,7 +1499,7 @@ def vs_2026(vcvars) -> bool:
     return vcvars is not None and any(p.isdigit() and 18 <= int(p) < 1000 for p in PureWindowsPath(str(vcvars)).parts)
 
 
-def choose_hip_gpus(a, usable: list, ik2: bool = False) -> list:
+def choose_hip_gpus(a, usable: list, ik2: bool = False, ds4: bool = False) -> list:
     """Interactive AMD GPU picker when two or more supported AMD GPUs are present and neither --gpu nor --gpus was
     given.  Discrete GPUs sort ahead of unified-memory APUs (and larger VRAM first); for Inkling 2 Mini (1 GPU on
     AMD) offers each single card; for Inkling 2 Small (Linux) and multi-GPU families recommends the split pair (or all
@@ -1539,6 +1541,23 @@ def choose_hip_gpus(a, usable: list, ik2: bool = False) -> list:
                       0, auto)
         return opts[pick]
 
+    apus = [g for g in usable if hip_unified_memory(g)]
+    if ds4 and apus and len(apus) < len(usable):
+        # DeepSeek beside a discrete card: the unified-memory APU alone is recommended (measured on Sun, Gorgon Halo
+        # + RX 7900 XTX, 15 Dec 2026: Maya-XS decode 38.6 tok/s on Halo alone vs 30.6 tok/s on the [1, 0] split; the
+        # split and discrete-only layouts remain selectable right below it).
+        apu = max(apus, key=lambda g: (float(mem_gb()[0]), -g["index"]))
+        disc = [g for g in ordered if not hip_unified_memory(g)]
+        opts = [[apu], disc[:1] + [apu], [disc[0]]]
+        labels = [f"{gpu_label(apu)} only - the model in its shared memory",
+                  f"{gpu_label(disc[0])} + {gpu_label(apu)} together (layer split)",
+                  f"{gpu_label(disc[0])} only - the experts that do not fit in its VRAM from RAM"]
+        intro = ["DeepSeek runs fastest here on the processor's own GPU, which shares the PC's memory; a layer split "
+                 "with the discrete card or the discrete card alone can also be chosen below."]
+        pick = choose("Which GPUs?", intro,
+                      [(lab, "recommended" if i == 0 else None, None) for i, lab in enumerate(labels)], 0, auto)
+        return opts[pick]
+
     def label(gs):
         if len(gs) > 2:
             return (f"all {len(gs)} together: GPUs " + ", ".join(str(g["index"]) for g in gs) +
@@ -1559,7 +1578,7 @@ def choose_hip_gpus(a, usable: list, ik2: bool = False) -> list:
     return opts[pick]
 
 
-def check_hip_pc(a, installed=False, text_only=True, ik2: bool = False) -> dict:
+def check_hip_pc(a, installed=False, text_only=True, ik2: bool = False, ds4: bool = False) -> dict:
     """a.gpus_before: the GPUs this model's config ran on - a setup again without --gpu / --gpus keeps them."""
     if not WIN and (not sys.platform.startswith("linux") or S.is_wsl()):
         fail("Maya's HIP backend runs on native Linux or Windows")
@@ -1619,7 +1638,7 @@ def check_hip_pc(a, installed=False, text_only=True, ik2: bool = False) -> dict:
             fail(f"GPU {a.gpu} is not a supported AMD card")
         chosen = [one]
     elif len(usable) >= 2:
-        chosen = choose_hip_gpus(a, usable, ik2=ik2)
+        chosen = choose_hip_gpus(a, usable, ik2=ik2, ds4=ds4)
     else:
         chosen = [usable[0]]
     if WIN:
@@ -1628,7 +1647,7 @@ def check_hip_pc(a, installed=False, text_only=True, ik2: bool = False) -> dict:
         missing = sorted({g["arch"] for g in chosen}) if root is None else rocm_devices_missing(g["arch"] for g in chosen)
         if missing and not installed and (root is None or not getattr(a, "check", False)):   # (--check: says so below)
             install_rocm(a, chosen)
-            return check_hip_pc(a, installed=True, text_only=text_only, ik2=ik2)
+            return check_hip_pc(a, installed=True, text_only=text_only, ik2=ik2, ds4=ds4)
         if root is None:
             fail("AMD's ROCm SDK for Windows was not found after its install", f"run {ME} again")
         if missing:
@@ -2721,7 +2740,8 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
         # (Inkling 2, Ling, Qwen4: pictures on AMD too)
         if ik2:
             return check_hip_pc(a, text_only=False, ik2=True)
-        return check_hip_pc(a, text_only=not (mm3 or hy4 or family in ("ling", "qwen4moe")))
+        return check_hip_pc(a, text_only=not (mm3 or hy4 or family in ("ling", "qwen4moe")),
+                            ds4=family == "deepseek")
     if a.backend == "metal":
         if family != "glm":
             fail(f"Maya's setup runs GLM-5.3-Flash only on a Mac (not {ds4 and DS4 or mm3 and MM3 or hy4 and HY4 or family == 'qwen4moe' and QWEN4_SHOWN or QWEN_SHOWN})",
@@ -5277,6 +5297,69 @@ def preflight_download(a, quant: str, d: Path, shards: list, m: dict | None = No
     return True
 
 
+# The owner's own Hugging Face accounts: a pinned revision there that is gone stays an error (revision_fallback)
+OWN_HF_ORGS = ("peasantsmith",)
+UPDATE_HOW = "update Maya (the page's Settings > About and updates, or git pull, then the setup again)"
+
+
+def hf_head(url: str, token: str | None = None) -> tuple:
+    """A Hugging Face resolve URL asked with HEAD, its redirect not followed: (status, headers in lower case) - the Hub
+    names an LFS file's size and sha256 there (x-linked-size, x-linked-etag) before anything is downloaded.  (None,
+    {}) when it cannot be asked (no network): nothing is concluded from that."""
+    import urllib.error
+    import urllib.request
+
+    class _Stay(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+    req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "maya-setup",
+                                                              **({"Authorization": f"Bearer {token}"} if token else {})})
+    try:
+        with urllib.request.build_opener(_Stay).open(req, timeout=30) as r:
+            return r.status, {k.lower(): v for k, v in r.headers.items()}
+    except urllib.error.HTTPError as e:
+        return e.code, {k.lower(): v for k, v in (e.headers or {}).items()}
+    except (OSError, ValueError):
+        return None, {}
+
+
+def revision_fallback(m: dict, missing: list, urls: dict, token: str | None = None) -> dict:
+    """urls for the missing files, where a THIRD-PARTY repo's pinned revision is gone (the Hub answers 404: a publisher
+    rewrote its repo's history, as unsloth did with DeepSeek's GGUFs) the same path on its main branch instead - only
+    when the Hub says the file there is the pinned one: its size and (an LFS file's) sha256 equal the pins, asked
+    before any byte is downloaded; else the setup stops (the publisher changed the file: Maya's pins must be updated).
+    The owner's own repos (OWN_HF_ORGS) never fall back: a revision missing there stays an error.  The download's own
+    size and sha256 checks run after it as for every file."""
+    out = dict(urls)
+    for s in missing:
+        name = hf_name(m, s)
+        repo, revision = (m.get("sources") or {}).get(name) or (m["repo"], m["revision"])
+        if repo.split("/")[0] in OWN_HF_ORGS or revision == "main":
+            continue
+        status, _ = hf_head(urls[s], token)
+        if status != 404:
+            continue                                   # (there, or not answered: the download as pinned)
+        folder = (m.get("source_folders") or {}).get(name, m["folder"]) if name in (m.get("sources") or {}) else m["folder"]
+        main = hf_url(repo, "main", folder, (m.get("hub_names") or {}).get(name, name))
+        st, h = hf_head(main, token)
+        want_size, want_sha = (m.get("files") or {}).get(name), (m.get("sha256") or {}).get(name)
+        if st not in (200, 301, 302, 303, 307, 308):
+            fail(f"{name}: {repo} no longer has the revision Maya pinned ({revision[:8]}), and its main branch has no "
+                 "such file", f"{UPDATE_HOW}: a newer release pins the files the publisher has now")
+        size = h.get("x-linked-size") or (h.get("content-length") if st == 200 else None)
+        sha = (h.get("x-linked-etag") or "").strip().strip('"').lower()
+        if (size is not None and want_size is not None and int(size) != int(want_size)) or \
+                (len(sha) == 64 and want_sha and sha != str(want_sha).lower()):
+            fail(f"{name}: {repo} changed this file after Maya pinned it (revision {revision[:8]} is gone; the file on "
+                 f"its main branch is not the same bytes) - nothing was downloaded",
+                 f"{UPDATE_HOW}: a newer release pins the publisher's new file")
+        say(f"  {repo} no longer has the revision Maya pinned ({revision[:8]}): {name} comes from its main branch - the "
+            "same file (" + ("size and sha256" if len(sha) == 64 else "size") + " checked by the Hub's listing; "
+            "the download is checked again)")
+        out[s] = main
+    return out
+
+
 def offer_download(a, quant: str, d: Path, shards: list, m: dict | None = None) -> bool:
     """Shows what would be downloaded - the source, the size, the exact commands - and downloads only after a yes
     (or --download-model).  False: nothing was downloaded."""
@@ -5295,6 +5378,7 @@ def offer_download(a, quant: str, d: Path, shards: list, m: dict | None = None) 
         ok_go, missing, urls, curl, token = _download_check_and_confirm(a, quant, d, shards, m, before_build=False)
         if not ok_go:
             return False
+    urls = revision_fallback(m, missing, urls, token)   # (a third-party repo's revision gone: main, the same bytes)
     d.mkdir(parents=True, exist_ok=True)
     if curl:
         fetch_files(m, shards, missing, urls)
@@ -5777,6 +5861,10 @@ ABLATE_DIRECTIONS = {"glm": ("GLM-5.3-Flash", "peasantsmith/GLM-5.3-Flash-Maya-G
                      "ik2": ("Inkling-2-Mini", "peasantsmith/Inkling-2-Mini-Maya-GGUF"),
                      "qwen4moe": ("Qwen4-35B-A3B", "peasantsmith/Qwen4-35B-A3B-Maya-GGUF")}
 ABLATE_DIR = "refusal-directions"
+# A direction file's name on the Hub where it is not its local name: DeepSeek-V4.1-Flash-1214's is stored as .bin (the
+# same bytes, a GGUF by content) so the Hub's model box keeps describing the model, not the control vector (the owner's
+# Hub rule, 15 Dec 2026); saved locally as <model>-refusal-direction.gguf like every other.  The older repos keep .gguf
+ABLATE_HUB_NAMES = {"deepseek-1214": "DeepSeek-V4.1-Flash-1214-refusal-direction.bin"}
 ABLATE_MAX_BYTES = 1 << 20
 
 
@@ -5808,9 +5896,10 @@ def fetch_ablate_direction(key: str, models: Path) -> Path | None:
     dst = models / ABLATE_DIR / name
     part = dst.with_name(name + ".part")
     why = ""
-    pin = ablate_pin(key, name)
+    hub = ABLATE_HUB_NAMES.get(key, name)              # (its name on the Hub: 1214's .bin)
+    pin = ablate_pin(key, hub)
     if pin is not None:   # (a pinned file - Inkling's, once its manifest names the revision: that revision, its size and sha256)
-        got = _fetch_ablate_file(hf_url(repo, pin[0], ABLATE_DIR, name), dst, part, model, repo, name, pin[1:])
+        got = _fetch_ablate_file(hf_url(repo, pin[0], ABLATE_DIR, hub), dst, part, model, repo, name, pin[1:])
         if got is True:
             return dst
         why = got
@@ -5820,7 +5909,7 @@ def fetch_ablate_direction(key: str, models: Path) -> Path | None:
         return None
     # the file sits in the repo's refusal-directions/ folder (at the repo's top the Hub took it for the model and showed
     # its few thousand values as the parameter count); a repo that still has it at the top is read there
-    for url in (hf_url(repo, "main", ABLATE_DIR, name), hf_url(repo, "main", "", name)):
+    for url in (hf_url(repo, "main", ABLATE_DIR, hub), hf_url(repo, "main", "", hub)):
         got = _fetch_ablate_file(url, dst, part, model, repo, name)
         if got is True:
             return dst
@@ -5834,7 +5923,7 @@ def fetch_ablate_direction(key: str, models: Path) -> Path | None:
     return None
 
 
-ABLATE_MANIFESTS = {"ik2": IK2_MANIFEST, "qwen4moe": Q4S.MANIFEST}
+ABLATE_MANIFESTS = {"ik2": IK2_MANIFEST, "qwen4moe": Q4S.MANIFEST, "deepseek-1214": DS4_1214_MANIFEST}
 
 
 def ablate_pin(key: str, name: str):
@@ -10749,7 +10838,8 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
            **({"backend": pc["backend"]} if pc.get("backend") in ("hip", "intel") else {}),
            "model_name": DS4_1214_MODEL_NAME if ds4_is_1214(quant) else (DS4_ABL_MODEL_NAME if quant in DS4_ABL else DS4_MODEL_NAME),
            "gpu": [g["index"] for g in pc["gpus"]],
-           "sampling": dict(DS4_SAMPLING), "reasoning_effort": DS4_EFFORT,   # (the model's own, every setup)
+           # (the model's own, every setup; 1214's Maya-XS: Balanced - maya_quants.QUANT_SAMPLING)
+           "sampling": dict(Q.QUANT_SAMPLING.get(("deepseek", quant), DS4_SAMPLING)), "reasoning_effort": DS4_EFFORT,
            "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or [], "port": port}
     kept += keep_server_settings(cfg, old, a, ("fast_prefill", "mixed_gpus", "mixed_exe", "mixed_gpu", "mixed_mode"))
     set_fast_prefill(cfg, getattr(a, "fast_prefill", None))

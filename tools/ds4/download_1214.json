@@ -62,7 +62,7 @@
  "unsloth": {
   "_": "unsloth's GGUFs of DeepSeek-V4.1-Flash-1214 (llama.cpp's layout, packed by tools/ds4/pack_gguf.py), each variant pinned to the revision checked: every file's size and sha256 from the Hugging Face API. Each variant's n-gram table is one tensor in a shard of its own (\"table\"): the setup leaves it out and reads Maya's Q6_K tables (\"side\" / \"tables\") instead. \"memory_gb\": the files but that shard. Their BF16/ and Q8_0/ folders hold UD-Q8_K_XL's model files byte for byte (the same sha256), only the table differs: not listed apart. Re-pin with tools/ds4/pin_1214_unsloth.py.",
   "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
-  "revision": "5efd2e2ef103e12a324ad0058852769246506f4f",
+  "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
   "quants": {
    "UD-Q8_K_XL": {
     "about": "experts MXFP4, dense weights BF16; its own n-gram table MXFP8 (a shard of its own, left out: Maya's Q6_K tables are read instead)",
@@ -427,6 +427,18 @@
      ]
     }
    }
+  }
+ },
+ "ablate": {
+  "_": "Refusal ablation: DeepSeek-V4.1-Flash-1214's direction file (a control vector) from Maya's own 1214 repo, folder refusal-directions/, stored there as .bin (the same bytes, a GGUF by content: the Hub's model box keeps describing the model) and saved locally as DeepSeek-V4.1-Flash-1214-refusal-direction.gguf. Pinned by revision and sha256 (maya.ablate_pin) once uploaded: tools/ds4/fill_ds1214_pins.py fills it when the file is on the Hub and leaves the placeholders while it is not (the setup then offers no ablation for 1214 and tries again at the next setup).",
+  "repo": "peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF",
+  "revision": "TBD_FILL_WITH_fill_ds1214_pins",
+  "folder": "refusal-directions",
+  "files": {
+   "DeepSeek-V4.1-Flash-1214-refusal-direction.bin": [
+    0,
+    "TBD"
+   ]
   }
  }
 }

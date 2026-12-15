@@ -109,6 +109,10 @@ tables (Q6_K, 161 GB, one copy shared by all of them), the 2-bit DSpark drafter 
 [Maya's 1214 repo](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF). Pick
 DeepSeek-V4.1-Flash-1214 in `./setup.sh --setup`, or name one: `./setup.sh --model deepseek-1214-ud-iq1_m`.
 
+Maya-XS of 1214 answers with the web page's Balanced sampling by default (temperature 0.6, top-p 0.95, top-k 20,
+min-p 0): a file this compressed is steadier a little colder. Unsloth's 1214 files and every other DeepSeek file keep
+DeepSeek's own (temperature 1.0, top-p 1.0); a request that names its own values gets those.
+
 | Files | Size | Runs on |
 | --- | ---: | --- |
 | unsloth's UD-IQ1_S (`deepseek-1214-ud-iq1_s`): about 123 GB of VRAM + RAM | 284 GB, with Maya's n-gram tables | NVIDIA from Volta (V100) on, and AMD; Linux and Windows |

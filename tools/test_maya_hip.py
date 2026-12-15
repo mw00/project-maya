@@ -84,6 +84,13 @@ class HipSetupTests(unittest.TestCase):
             a.ik2_quant = None
             pc_hy4 = maya.check_pc(a, "hy4")
             self.assertEqual([g["index"] for g in pc_hy4["gpus"]], [1, 0])
+            # DeepSeek beside a discrete card recommends the unified-memory APU alone [0], offering [1, 0] and [1]
+            asked = []
+            with patch.object(maya, "choose", side_effect=lambda t, i, rows, d, y: asked.append(rows) or d):
+                pc_ds4 = maya.check_pc(a, "deepseek", gguf=True, ds4_quant="1214-maya-xs")
+            self.assertEqual([g["index"] for g in pc_ds4["gpus"]], [0])
+            self.assertEqual(asked[0][0][1], "recommended")
+            self.assertIn("together (layer split)", asked[0][1][0])
 
     def test_versioned_llvm_slot_is_found(self) -> None:
         """Gentoo's versioned LLVM slots count as ROCm's compiler."""
@@ -1423,6 +1430,9 @@ class LinuxRocmTensileTests(unittest.TestCase):
             lib.mkdir(parents=True)
             (lib / "TensileLibrary.dat").touch()
             self.assertEqual(maya.rocm_tensile_missing(self.rocm, ["gfx1100"]), ([], None))
+            # An explicit ROCBLAS_TENSILE_LIBPATH pointing at a nonexistent folder must be flagged.
+            bad = self.root / "no-such-rocblas-dir"
+            self.assertEqual(maya.rocm_tensile_missing(self.rocm, ["gfx1151"], str(bad)), (["gfx1151"], bad))
 
     def test_distro_and_core_subpaths_and_env_override(self):
         distro = self.rocm / "lib/x86_64-linux-gnu/rocblas/library"
