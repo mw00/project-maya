@@ -1423,6 +1423,9 @@ class LinuxRocmTensileTests(unittest.TestCase):
             lib.mkdir(parents=True)
             (lib / "TensileLibrary.dat").touch()
             self.assertEqual(maya.rocm_tensile_missing(self.rocm, ["gfx1100"]), ([], None))
+            # An explicit ROCBLAS_TENSILE_LIBPATH pointing at a nonexistent folder must be flagged.
+            bad = self.root / "no-such-rocblas-dir"
+            self.assertEqual(maya.rocm_tensile_missing(self.rocm, ["gfx1151"], str(bad)), (["gfx1151"], bad))
 
     def test_distro_and_core_subpaths_and_env_override(self):
         distro = self.rocm / "lib/x86_64-linux-gnu/rocblas/library"

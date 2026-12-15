@@ -1400,6 +1400,8 @@ def rocm_tensile_missing(root: Path, archs, libpath: str | None = None) -> tuple
         except OSError:
             continue
     if not dirs:
+        if override:
+            return list(dict.fromkeys(archs)), Path(override)
         return [], None
     present = set()
     for d in dirs:
