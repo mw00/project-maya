@@ -31,7 +31,10 @@ PROGRESS = re.compile(r"([\d.]+) / ([\d.]+) GB(?: \((\d+)%\))?(?: · ([\d.]+) MB
 DS4_OTHER = (("exl3-2.25", "turboderp"), ("exl3", "LibertAIDAI"), ("exl3-3.5", "LibertAIDAI"), ("gguf-q8", "unsloth"),
              ("gguf-iq1_s", "unsloth"), ("gguf-iq1_m", "unsloth"), ("gguf-iq2_xxs", "unsloth"), ("gguf-q2_k_xl", "unsloth"),
              ("gguf-iq3_xxs", "unsloth"), ("gguf-iq3_s", "unsloth"), ("gguf-q3_k_xl", "unsloth"),
-             ("abliterated-128g", "orcarouter"), ("abliterated-256g", "orcarouter"))
+             ("abliterated-128g", "orcarouter"), ("abliterated-256g", "orcarouter"),
+             # (unsloth's GGUFs of DeepSeek-V4.1-Flash-1214, Maya's n-gram tables with them: maya.DS4_1214_UD; its
+             #  UD-Q4_K_XL by hand as 1017's - the setup id from maya_quants.DS4_1214_UD_QUANTS)
+             *((k, "unsloth") for _f, k, _n, _i in Q.DS4_1214_UD_QUANTS if k != "1214-gguf-q4"))
 GLM_EXL3 = ("EXL3-3.05bpw", "EXL3-4.05bpw")
 # (Qwen3.8-Flash-Next itself: unsloth's UD-IQ2_XS only - its other UD quants run on the same code but are not listed;
 #  the setup id: maya_quants.QWEN_UD_IDS[0])
@@ -362,7 +365,8 @@ def _other_sizes() -> dict:
                 gb = maya.ds4_gguf_model(key)["download_gb"] + maya.ds4_abl_engram_gb()
             elif fam == "deepseek":
                 mk, t = maya.ds4_gguf_model(key), maya.ds4_own_table(key)
-                gb = mk["download_gb"] - mk["files"].get(t, 0) / 1e9 + maya.ds4_abl_engram_gb() if t else mk["download_gb"]
+                tables = maya.ds4_1214_tables_gb() if maya.ds4_1214_ud(key) else maya.ds4_abl_engram_gb()
+                gb = mk["download_gb"] - mk["files"].get(t, 0) / 1e9 + tables if t else mk["download_gb"]
             elif fam == "minimax":
                 gb = maya.mm3_models()[0]["download_gb"]
             elif fam == "qwen":                        # (its files and the vision tower the setup fetches with them)
@@ -399,6 +403,8 @@ def setup_command(model_id: str, cfg: dict | None) -> list:
         which = ["--model", other[1]]
     elif other[0] in ("qwen", "ik2"):                  # (their setup ids: maya_quants.QWEN_UD_IDS, IK2_IDS)
         which = ["--model", model_id]
+    elif other[0] == "deepseek" and other[1] in Q.DS4_1214_QUANTS:   # (DeepSeek-V4.1-Flash-1214's: its setup id)
+        which = ["--model", Q.setup_id(*other)]
     else:                                              # (the model, its files by --ds4-quant / --mm3-quant)
         which = ["--model", Q.MODEL[other[0]], "--ds4-quant" if other[0] == "deepseek" else "--mm3-quant", other[1]]
     cmd = [sys.executable, str(ROOT / "maya.py"), "--setup", *which, "--download-model", "--yes",
