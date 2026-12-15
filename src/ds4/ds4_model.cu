@@ -151,6 +151,23 @@ uint64_t hip_uma_headroom_b() {
     }();
     return head;
 }
+// (Linux HIP) an AMD GPU's dedicated memory from amdgpu's sysfs, by its PCI address: false when it cannot be read
+bool hip_vram_info(int dev, uint64_t* total, uint64_t* used) {
+    char bus[32] = {0};
+    if (cudaDeviceGetPCIBusId(bus, (int) sizeof bus, dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    std::string b(bus);
+    for (char& ch : b) ch = (char) std::tolower((unsigned char) ch);
+    uint64_t t = 0, u = 0;
+    std::ifstream ft("/sys/bus/pci/devices/" + b + "/mem_info_vram_total"), fu("/sys/bus/pci/devices/" + b +
+                                                                              "/mem_info_vram_used");
+    if (!(ft >> t) || !(fu >> u) || t == 0) return false;
+    *total = t;
+    *used = u;
+    return true;
+}
 #endif
 cudaError_t mem_info(size_t* free_b, size_t* total_b) {
     const cudaError_t e = cudaMemGetInfo(free_b, total_b);
@@ -172,9 +189,11 @@ cudaError_t mem_info(size_t* free_b, size_t* total_b) {
     }
 #endif
 #if !defined(_WIN32) && defined(MAYA_USE_HIP)
-    // Linux, an integrated AMD APU (Strix / Gorgon Halo): HIP reports the GTT limit (nearly all of system RAM) as free
-    // GPU memory, ignoring what the OS, tmpfs, pinned host buffers and other programs hold in the same RAM. Cap it by
-    // MemAvailable less headroom (max(8 GiB, 10% RAM), DS4_UMA_HEADROOM_GIB overrides, DS4_UMA_CAP=0 disables).
+    // Linux, an integrated AMD APU (Strix / Gorgon Halo): with a small carve-out HIP reports the GTT limit (nearly all
+    // of system RAM) as free GPU memory, ignoring what the OS, tmpfs, pinned host buffers and other programs hold in the
+    // same RAM: its shared part is capped by MemAvailable less headroom (max(8 GiB, 10% RAM), DS4_UMA_HEADROOM_GIB
+    // overrides, DS4_UMA_CAP=0 disables).  A dedicated carve-out (amdgpu sysfs mem_info_vram_*) is not in MemAvailable
+    // and keeps its free memory; no sysfs: no cap (v1.2.16's figures)
     if (e == cudaSuccess) {
         const auto env = [](const char* k) {
             const char* v = std::getenv((std::string("MAYA_") + k).c_str());
@@ -186,8 +205,11 @@ cudaError_t mem_info(size_t* free_b, size_t* total_b) {
             if (cudaGetDevice(&dev) != cudaSuccess ||
                 cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, dev) != cudaSuccess)
                 (void) cudaGetLastError();
-            else if (integ != 0)
-                *free_b = (size_t) uma_cap_free(*free_b, ram_avail(), hip_uma_headroom_b());
+            else if (integ != 0) {
+                uint64_t vt = 0, vu = 0;
+                const bool known = hip_vram_info(dev, &vt, &vu);
+                *free_b = (size_t) uma_cap_free_dedicated(*free_b, ram_avail(), hip_uma_headroom_b(), known, vt, vu);
+            }
         }
     }
 #endif
@@ -9676,12 +9698,24 @@ struct Model::Impl {
         // (auto beside an integrated GPU: none - its own allocations, the experts it holds and what it allocates
         // later, come out of the same RAM, and every CPU-lane copy beside them leaves the machine too little of it;
         // DS4_COPY_ALL=1: the fit alone decides, as on a discrete GPU; =0: auto never copies).  Windows AMD APUs keep
-        // their BIOS carve-out separate from OS RAM (dedicated_bytes); Linux AMD APUs share unified system RAM.
+        // their BIOS carve-out separate from OS RAM (dedicated_bytes); a Linux AMD APU counts when its graphics memory is
+        // mostly shared system RAM (a small carve-out, the rest GTT: amdgpu sysfs) - one with a large dedicated
+        // carve-out, or one whose sysfs cannot be read, is treated as v1.2.16 did (not integrated here).
         bool integ = false;
 #if !defined(_WIN32) || !defined(MAYA_USE_HIP)
         for (const Dev& d : devs) {
             int v = 0;
             if (cudaDeviceGetAttribute(&v, cudaDevAttrIntegrated, d.id) != cudaSuccess) (void) cudaGetLastError();
+#if defined(MAYA_USE_HIP)
+            if (v != 0) {
+                uint64_t vt = 0, vu = 0;
+                const bool known = hip_vram_info(d.id, &vt, &vu);
+                cudaDeviceProp pr{};
+                const uint64_t tot = cudaGetDeviceProperties(&pr, d.id) == cudaSuccess ? (uint64_t) pr.totalGlobalMem : 0;
+                if (tot == 0) (void) cudaGetLastError();
+                v = uma_mostly_shared(known, vt, tot) ? 1 : 0;
+            }
+#endif
             integ = integ || v != 0;
         }
 #endif

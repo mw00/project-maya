@@ -136,6 +136,24 @@ inline uint64_t uma_cap_free(uint64_t driver_free, uint64_t mem_available, uint6
     const uint64_t room = mem_available > headroom ? mem_available - headroom : 0;
     return std::min(driver_free, room);
 }
+// ---- the same, knowing the APU's DEDICATED graphics memory (amdgpu sysfs: mem_info_vram_total / _used, the BIOS
+// carve-out).  Only the shared part is held to MemAvailable less headroom; what the carve-out has free is never in
+// MemAvailable and is never reduced by it.  A 96 GiB carve-out beside 32 GiB of RAM keeps its 96 GiB (v1.2.17 cut it to
+// MemAvailable less headroom, ~17 GiB); a 0.5 GiB carve-out with the rest in GTT is capped as before.  vram_known
+// false (no sysfs: not amdgpu, a container): the driver's figure, as v1.2.16 - never less than v1.2.16 placed
+inline uint64_t uma_cap_free_dedicated(uint64_t driver_free, uint64_t mem_available, uint64_t headroom, bool vram_known,
+                                       uint64_t vram_total, uint64_t vram_used) {
+    if (!vram_known || mem_available == ~uint64_t{0}) return driver_free;
+    const uint64_t dedicated_free = vram_total > vram_used ? vram_total - vram_used : 0;
+    const uint64_t room = mem_available > headroom ? mem_available - headroom : 0;
+    return std::min(driver_free, dedicated_free + room);
+}
+// whether an APU's graphics memory is mostly SHARED system RAM (a small carve-out, the rest GTT: Sun's 0.5 GiB of 189)
+// rather than a dedicated carve-out (a BIOS that sets 96 GiB aside): the shared kind's allocations come out of the RAM
+// the CPU lane also needs.  Unknown (no sysfs): false, as v1.2.16 treated every Linux AMD APU
+inline bool uma_mostly_shared(bool vram_known, uint64_t vram_total, uint64_t driver_total) {
+    return vram_known && driver_total > 0 && vram_total * 2 < driver_total;
+}
 
 // ---- mid-load expert arena fallback: how many slots of unit_bytes still fit in free_now while keeping reserve_bytes
 // free; always strictly less than planned_slots so a retry after an allocation failure never asks for the same size

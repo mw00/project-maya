@@ -174,6 +174,31 @@ int main() {
         CHECK(!d::pin_took_vram(-1, 0, 256));        // (nothing to compare with)
         CHECK(!d::pin_took_vram(1412, 0, 0));        // (the check off)
     }
+    {   // (v1.2.18) a Linux AMD APU's cap: only the shared part held to MemAvailable less headroom
+        const uint64_t GiB = 1ull << 30, unknown = ~uint64_t{0};
+        // the report: a 96 GiB BIOS carve-out, about 32 GiB left as system RAM, MemAvailable about 25 GiB: the budget
+        // stays what v1.2.16 gave (the driver's free), not MemAvailable less headroom (~17 GiB, v1.2.17's cut)
+        const uint64_t head_r = d::uma_headroom(32 * GiB);                       // (8 GiB: max(8, 10%))
+        CHECK(head_r == 8 * GiB);
+        CHECK(d::uma_cap_free_dedicated(95 * GiB, 25 * GiB, head_r, true, 96 * GiB, 1 * GiB) == 95 * GiB);
+        CHECK(d::uma_cap_free(95 * GiB, 25 * GiB, head_r) == 17 * GiB);          // (the old rule's cut, for the record)
+        CHECK(!d::uma_mostly_shared(true, 96 * GiB, 96 * GiB));                  // (dedicated: not the shared kind)
+        // Sun: a 0.5 GiB carve-out, HIP's GTT limit 176 GiB free of 189, MemAvailable 165 GiB: capped as v1.2.17
+        const uint64_t head_s = d::uma_headroom(188 * GiB);
+        const uint64_t half = GiB / 2;
+        CHECK(d::uma_cap_free_dedicated(176 * GiB, 165 * GiB, head_s, true, half, half / 4) ==
+              std::min<uint64_t>(176 * GiB, (half - half / 4) + (165 * GiB - head_s)));
+        CHECK(d::uma_cap_free_dedicated(176 * GiB, 165 * GiB, head_s, true, half, half / 4) < 160 * GiB);
+        CHECK(d::uma_mostly_shared(true, half, 189 * GiB));
+        // sysfs unreadable: no cap at all (v1.2.16's figures), and not treated as the shared kind
+        CHECK(d::uma_cap_free_dedicated(176 * GiB, 20 * GiB, head_s, false, 0, 0) == 176 * GiB);
+        CHECK(!d::uma_mostly_shared(false, 0, 189 * GiB));
+        // MemAvailable unknown: the driver's figure
+        CHECK(d::uma_cap_free_dedicated(176 * GiB, unknown, head_s, true, half, 0) == 176 * GiB);
+        // a full carve-out and no room: what the carve-out has free, never more than the driver says
+        CHECK(d::uma_cap_free_dedicated(10 * GiB, 4 * GiB, 8 * GiB, true, 96 * GiB, 90 * GiB) == 6 * GiB);
+        CHECK(d::uma_cap_free_dedicated(3 * GiB, 4 * GiB, 8 * GiB, true, 96 * GiB, 90 * GiB) == 3 * GiB);
+    }
     if (fails == 0) std::printf("ds4 prompt / memory rules: ok\n");
     return fails == 0 ? 0 : 1;
 }
