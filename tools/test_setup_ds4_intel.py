@@ -30,11 +30,14 @@ class Quants(unittest.TestCase):
 
     def test_intel_list_is_kept(self):
         with patch.object(maya, "choose", side_effect=lambda q, intro, rows, d, yes: d) as choose, \
-                patch.object(maya, "setup_gpus", return_value=[]), patch.object(maya, "mem_gb", return_value=(64, 60)):
+                patch.object(maya, "setup_gpus", return_value=[]), patch.object(maya, "mem_gb", return_value=(64, 60)), \
+                patch.object(maya, "ds4_maya_published", return_value=True), \
+                patch.object(maya, "ds4_gguf_model", return_value={"download_gb": 117.0, "files": {}}):
             try:
                 maya.choose_ds4_quant(args(), {})
             except Exception:  # noqa: BLE001 - the list is what is checked, not the manifests' state
                 pass
+        self.assertIsNotNone(choose.call_args)
         if choose.call_args is not None:
             for row in choose.call_args.args[2]:
                 self.assertTrue(any(maya.Q.shown("deepseek", q) in row[0] for q in maya.INTEL_DS4_QUANTS), row)
@@ -45,6 +48,16 @@ class Quants(unittest.TestCase):
             with self.assertRaises(Stop):
                 maya.set_up_ds4(args(ds4_quant="gguf-q8"), {})
         self.assertIn("on Intel", fail.call_args.args[0])
+
+
+class NotPinnedYet(unittest.TestCase):
+    def test_refused_in_words(self):
+        with patch.object(maya, "ds4_maya_published", return_value=False), patch.object(maya, "fail",
+                                                                                       side_effect=Stop) as fail, \
+                patch.object(maya, "setup_gpus", return_value=[]), patch.object(maya, "mem_gb", return_value=(64, 60)):
+            with self.assertRaises(Stop):
+                maya.choose_ds4_quant(args(), {})
+        self.assertIn("not ready to download", fail.call_args.args[0])
 
 
 class WslNotYet(unittest.TestCase):

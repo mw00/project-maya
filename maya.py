@@ -9859,6 +9859,9 @@ def choose_ds4_quant(a, prev: dict) -> str:
     if getattr(a, "backend", None) == "intel":         # (an Arc card: the quants run there - INTEL_DS4_QUANTS)
         keys = [k for k in keys if k in INTEL_DS4_QUANTS]
         maya = [k for k in maya if k in INTEL_DS4_QUANTS]
+        if not keys:                                   # (its files not pinned in this copy of Maya yet)
+            fail(f"{Q.shown('deepseek', INTEL_DS4_QUANTS[0])}, the DeepSeek quant Maya runs on Intel, is not ready to "
+                 "download in this version of Maya yet", f"update Maya, then run {ME} --backend intel --setup again")
     abl = ds4_abl_recommended(hip)
     # Maya's quants by this PC's VRAM + RAM (fit_recommendation): no larger than Maya-S (the first listed), the cache
     # at the default context on each GPU (ds4_kv_gb)
