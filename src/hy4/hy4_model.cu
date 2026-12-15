@@ -770,6 +770,7 @@ struct Model::Impl {
         int route_side = -1;           // (a prompt chunk's layer timed for the route's rates: 0 lane, 1 stream; route_add)
         double route_amount = 0;       // (... its lane entries / its streamed MB)
         int eg_slot = 0;               // (HY4_PP: the Engram set engram() reads - 1: pp.eg2's, an odd chunk's)
+        int64_t eg_want = 0;           // (HY4_EG_PIPE: the chunk number whose rows engram() waits for; 0: there already)
         Stats st;                      // (stage 1's counts, into the engine's at the forward's end)
     } sh[2];
     StageHost& shost() { return sh[t_pp_stage]; }
@@ -9399,17 +9400,18 @@ struct Model::Impl {
     }
     // ... a token's (t of the window at p0): its n-grams' hashed rows of the table - a random page each, so a window's
     // are looked up on several threads (eg_crew)
-    void engram_row(int e, int t, int64_t p0) {
+    void engram_row(int e, int t, int64_t p0) { engram_row(e, t, p0, eg_wslot); }
+    void engram_row(int e, int t, int64_t p0, int set) {
         const Engram& eg = pk.eg;
         const int n = eg.ngram, cols = eg.cols(), hd = eg.head_dim;
         const uint64_t* mult = eg.mult.data() + (size_t) e * n;
         const uint64_t* primes = eg.primes.data() + (size_t) e * cols;
         const uint64_t* offs = eg.offsets.data() + (size_t) e * cols;
-        // (HY4_PP: a pipelined chunk's lookups into its Engram set - eg_wslot 1: pp.eg2's, an odd chunk's where
+        // (HY4_PP: a pipelined chunk's lookups into its Engram set - set 1: pp.eg2's, an odd chunk's where
         //  stage 1 holds Engram layers; 0 as before)
-        uint8_t* dst = (eg_wslot ? pp.eg2 : h_eg) + (size_t) e * Tc * cols * hd;
-        float* const v_dst = eg_wslot ? pp.valid2 : h_valid;
-        float* const s_dst = eg_wslot ? pp.egs2 : h_egs;
+        uint8_t* dst = (set ? pp.eg2 : h_eg) + (size_t) e * Tc * cols * hd;
+        float* const v_dst = set ? pp.valid2 : h_valid;
+        float* const s_dst = set ? pp.egs2 : h_egs;
         auto cid = [&](int t) -> int64_t {
             return t < 0 || t >= eg.vocab ? -1 : (int64_t) eg.token_map[(size_t) t];
         };
@@ -9496,6 +9498,112 @@ struct Model::Impl {
             for (int t = 0; t < T; ++t) engram_willneed_one(e, t, p0);
     }
     std::unique_ptr<Crew> eg_crew;   // (the Engram lookups' threads)
+    // HY4_EG_PIPE (on with NVIDIA, 0: off): a prompt chunk's Engram rows looked up beside the GPUs' layers by a thread of their own
+    // (it drives eg_crew), module by module, each Engram layer waiting for its module's rows alone - and a pipelined
+    // forward's chunks one after another, each as soon as both stages have read the rows its set held (the chunk two
+    // before).  Before, every GPU waited while the lookups of all modules ran in front of each chunk.  The same rows
+    // into the same places: the same bits.  Not while the prompt route's rates are measured (the lookups' threads
+    // would count into the CPU lane's)
+    struct EgJob {
+        int T;
+        int64_t p0;
+        int set;
+    };
+    struct EgPipe {
+        std::thread th;
+        std::mutex mu;
+        std::condition_variable cv;
+        int64_t ready[2] = {0, 0};   // (a set's: its chunk's number << 8 | the modules looked up)
+        int64_t seq = 0, seq0 = 0;   // (chunk numbers given out so far; the running forward's first)
+        bool live = false, stop = false;
+        double s = 0;                // (the lookups' time)
+    } egp;
+    bool eg_pipe_ok(int T) const {
+        static const bool on = nv_switch("HY4_EG_PIPE") && !std::getenv("HY4_EG_SERIAL");   // (AMD, Intel: not measured, off)
+        return on && tp <= 1 && T > W && pk.eg.modules > 0 && pk.eg.modules < 256 && eg_table != nullptr && !dump &&
+               !inject && eg_dump == nullptr && !(route.any && route.mode == 0);
+    }
+    // (modules [e0, e1) of a chunk on the lookup threads: their pages asked for, then each module's rows - done(e) after)
+    template <typename F> void engram_chunk(const EgJob& j, int e0, int e1, F&& done) {
+        if (!eg_crew) eg_crew = std::make_unique<Crew>(8);
+        const int nt = eg_crew->size();
+        if (eg_willneed_on()) {
+            eg_crew->start([&](int w) {
+                for (int i = w; i < (e1 - e0) * j.T; i += nt) engram_willneed_one(e0 + i / j.T, i % j.T, j.p0);
+            });
+            eg_crew->wait();
+        }
+        for (int e = e0; e < e1; ++e) {
+            eg_crew->start([&](int w) {
+                for (int t = w; t < j.T; t += nt) engram_row(e, t, j.p0, j.set);
+            });
+            eg_crew->wait();
+            done(e);
+        }
+    }
+    // (the lookups of a forward's chunks begun; pipelined: HY4_PP's, set k & 1 for chunk k)
+    void eg_pipe_begin(std::vector<EgJob> jobs, bool pipelined) {
+        eg_pipe_end();
+        egp.seq0 = egp.seq + 1;
+        egp.seq += (int64_t) jobs.size();
+        egp.stop = false;
+        egp.live = true;
+        egp.s = 0;
+        egp.th = std::thread([this, jobs = std::move(jobs), pipelined, q0 = egp.seq0] {
+            unpin_this_thread();
+            for (size_t k = 0; k < jobs.size(); ++k) {
+                if (pipelined && k >= 2) {   // (the set's rows read by both stages' GPUs)
+                    bool ok;
+                    {
+                        std::unique_lock<std::mutex> lk(pp.mu);
+                        pp.cv.wait(lk, [&] {
+                            return (pp.ready >= (int) k - 2 && pp.egq >= (int) k - 2) || pp.stop_at <= (int) k || pp.fail ||
+                                   pp.quit;
+                        });
+                        ok = !pp.fail && !pp.quit;
+                        if (ok && pp.stop_at <= (int) k) return;   // (Model::watch's stop: chunk k is not read, nobody waits)
+                    }
+                    ok = ok && cudaEventSynchronize(pp.ev_eg[k & 1]) == cudaSuccess &&
+                         cudaEventSynchronize(pp.ev_s0[k & 1]) == cudaSuccess;
+                    if (!ok) {
+                        {
+                            std::lock_guard<std::mutex> lk(egp.mu);
+                            egp.stop = true;
+                        }
+                        egp.cv.notify_all();
+                        return;
+                    }
+                }
+                const EgJob& j = jobs[k];
+                const double t0 = now_s();
+                auto done = [&](int e) {
+                    {
+                        std::lock_guard<std::mutex> lk(egp.mu);
+                        egp.ready[j.set] = ((q0 + (int64_t) k) << 8) | (int64_t) (e + 1);
+                    }
+                    egp.cv.notify_all();
+                };
+                engram_chunk(j, 0, 1, done);   // (the first module's alone: layer 1 waits for it)
+                if (pk.eg.modules > 1) engram_chunk(j, 1, pk.eg.modules, done);
+                egp.s += now_s() - t0;
+            }
+        });
+    }
+    // (module e's rows of chunk number q in its set; false: the forward stops)
+    bool eg_pipe_wait(int set, int64_t q, int e) {
+        std::unique_lock<std::mutex> lk(egp.mu);
+        const int64_t want = (q << 8) | (int64_t) (e + 1);
+        egp.cv.wait(lk, [&] { return egp.ready[set] >= want || egp.stop; });
+        return egp.ready[set] >= want;
+    }
+    void eg_pipe_end() {
+        if (egp.th.joinable()) egp.th.join();
+        if (!egp.live) return;
+        egp.live = false;
+        sh[0].eg_want = sh[1].eg_want = 0;
+        eg_last_s = egp.s;
+        st.engram_ms += egp.s * 1e3;
+    }
     // A token window's Engram rows with tensor parallel: looked up on a thread of their own while the members queue
     // their layers - a row is a random page of the table, a page fault at its first touch (the table is not mapped in
     // ahead: HY4_EG_POPULATE), about a millisecond a window that would hold up every GPU - module by module, each
@@ -9541,6 +9649,10 @@ struct Model::Impl {
                     return false;
                 }
             }
+        }
+        if (shost().eg_want > 0 && !eg_pipe_wait(shost().eg_slot, shost().eg_want, l.eg)) {   // (HY4_EG_PIPE)
+            err = "stopped";
+            return false;
         }
         if (T <= W && eg_lz.n > 0) eg_pump((l.eg + 1) * eg_lz.T);   // (its rows looked up, those not yet)
         // (early: on the side stream, behind the layer before's FFN partial - eg_early; se: the rows' stream)
@@ -10636,7 +10748,12 @@ struct Model::Impl {
                   !inject && eg_dump == nullptr;
         // (a prompt chunk's rows on the lookup threads; a token window's few in line - waking the threads costs more -
         //  or, with tensor parallel, beside the members' launches: window_tp)
-        if (!eg_wait) {
+        if (egp.live) {
+            // (HY4_EG_PIPE: a pipelined forward's lookups run already - pp_forward)
+        } else if (pos == nullptr && eg_pipe_ok(T)) {   // (window_run's chunk)
+            eg_pipe_begin(std::vector<EgJob>{EgJob{T, p0, eg_wslot}}, false);
+            sh[0].eg_want = egp.seq0;
+        } else if (!eg_wait) {
             if (n_look >= 8 && T > W && !std::getenv("HY4_EG_SERIAL")) {
                 if (!eg_crew) eg_crew = std::make_unique<Crew>(8);
                 const int nt = eg_crew->size();
@@ -10882,6 +10999,10 @@ struct Model::Impl {
     }
 
     bool window_run(const int* ids, int T, int64_t p0, int want, float* logits_out, std::string& err) {
+        struct EgEnd {   // (HY4_EG_PIPE: the lookups' thread joined on every way out)
+            Impl* m;
+            ~EgEnd() { m->eg_pipe_end(); }
+        } eg_end{this};
         const bool ahead = ah.live;   // (HY4_AHEAD: this token's first layers are queued - Model::forward checked it)
         if (ahead) {
             ah.live = false;
@@ -11429,6 +11550,7 @@ struct Model::Impl {
         float *valid2 = nullptr, *egs2 = nullptr;
         std::vector<void*> pinned;       // (PP's own pinned buffers, freed with the engine)
         cudaEvent_t ev_s0[2] = {}, ev_copied[2] = {}, ev_out[2] = {}, ev_head[2] = {};
+        cudaEvent_t ev_eg[2] = {};       // (stage 1's last Engram layer of a chunk has read its rows - HY4_EG_PIPE)
         // (the hand-offs through pinned host memory where the GPUs have no tested peer/driver copy: hb[0][j] stage 0's
         //  state out of GPU a on its stream cs[0] and into GPU b on b's; hb[1][j] stage 1's final state out on b's
         //  stream and into hx on a's stream cs[1] - ev_out then GPU a's)
@@ -11446,7 +11568,7 @@ struct Model::Impl {
         cudaEvent_t ev_h1[2] = {}, ev_h2[2] = {};
         std::vector<int> cT;
         std::vector<int64_t> cp0;
-        int ready = -1, copied = -1, out = -1, headq = -1;
+        int ready = -1, copied = -1, out = -1, headq = -1, egq = -1;
         int stop_at = 0;                 // (the chunks this forward runs: all, or fewer once its caller's stop is seen)
         const std::atomic<bool>* stop = nullptr;   // (Model::watch)
         std::function<void(int)> read;
@@ -11593,6 +11715,7 @@ struct Model::Impl {
             }
             CK(cudaSetDevice(gb.dev));
             CK(cudaEventCreateWithFlags(&pp.ev_copied[j], cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&pp.ev_eg[j], cudaEventDisableTiming | cudaEventBlockingSync));
             if (pp.head1) CK(cudaEventCreateWithFlags(&pp.ev_head[j], cudaEventDisableTiming));
             if (pp.host && !pp.head1) CK(cudaEventCreateWithFlags(&pp.ev_h2[j], cudaEventDisableTiming));
             if (!out_a) CK(cudaEventCreateWithFlags(&pp.ev_out[j], cudaEventDisableTiming));
@@ -11627,7 +11750,8 @@ struct Model::Impl {
         pp.pinned.clear();
         pp.host_b = 0;
         for (int j = 0; j < 2; ++j)
-            for (cudaEvent_t* e : {&pp.ev_s0[j], &pp.ev_copied[j], &pp.ev_out[j], &pp.ev_head[j], &pp.ev_h1[j], &pp.ev_h2[j]})
+            for (cudaEvent_t* e : {&pp.ev_s0[j], &pp.ev_copied[j], &pp.ev_out[j], &pp.ev_head[j], &pp.ev_h1[j], &pp.ev_h2[j],
+                                   &pp.ev_eg[j]})
                 if (*e) {
                     cudaEventDestroy(*e);
                     *e = nullptr;
@@ -11778,10 +11902,19 @@ struct Model::Impl {
         const int64_t p0 = pp.cp0[(size_t) k];
         Gpu& gp = G[(size_t) (s ? pp.g1 : pp.g0)];
         sh[s].eg_slot = pp.eg_two ? (k & 1) : 0;
+        sh[s].eg_want = egp.live ? egp.seq0 + k : 0;
         const size_t a = s ? pp.split : 0, b = s ? L.size() : pp.split;
+        size_t eg_at = b;   // (stage 1's last Engram layer)
+        if (s == 1 && egp.live)
+            for (size_t i = a; i < b; ++i)
+                if (L[i].eg >= 0) eg_at = i;
         for (size_t i = a; i < b; ++i) {
             Layer& l = L[i];
-            if (l.eg >= 0 && !engram(l, gp, T, err)) return false;   // (its lookups done: win_begin waited for them)
+            if (l.eg >= 0 && !engram(l, gp, T, err)) return false;   // (its lookups done: win_begin or engram() waited)
+            if (i == eg_at) {
+                CK(cudaEventRecord(pp.ev_eg[k & 1], gp.s));
+                pp_post(pp.egq, k);
+            }
             if (!attention(l, gp, T, p0, err)) return false;
             if (!ffn(l, gp, T, err)) return false;
         }
@@ -11935,10 +12068,18 @@ struct Model::Impl {
             pp.off = off;
             pp.want = want;
             pp.logits = logits_out;
-            pp.ready = pp.copied = pp.out = pp.headq = -1;
+            pp.ready = pp.copied = pp.out = pp.headq = pp.egq = -1;
             pp.stop_at = N;
             pp.fail = false;
             pp.err.clear();
+        }
+        if (pp.eg_two && eg_pipe_ok(cT.back())) {   // (HY4_EG_PIPE: every chunk's lookups, beside the stages)
+            std::vector<EgJob> jobs;
+            for (int k = 0; k < N; ++k) jobs.push_back(EgJob{cT[(size_t) k], cp0[(size_t) k], k & 1});
+            eg_pipe_begin(std::move(jobs), true);
+        }
+        {
+            std::lock_guard<std::mutex> lk(pp.mu);
             ++pp.job;
         }
         pp.cv.notify_all();
@@ -12089,6 +12230,7 @@ struct Model::Impl {
             if (pp.fail || pp.job_done != pp.job) ok = false;
             if (!ok && !pp.err.empty()) err = pp.err;
         }
+        eg_pipe_end();   // (HY4_EG_PIPE; a failed forward's: its waits ended by pp_failed)
         if (!ok) {
             for (int gi : {pp.g0, pp.g1}) {
                 Gpu& gq = G[(size_t) gi];
