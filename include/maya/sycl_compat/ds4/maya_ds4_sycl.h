@@ -295,3 +295,70 @@ inline cudaError_t legacy_device_sync() {
 #define cudaMemset maya::sycl_compat::ds4::legacy_memset
 #define cudaDeviceSynchronize maya::sycl_compat::ds4::legacy_device_sync
 #endif
+
+// ---- cuBLAS GEMMs with an FP16 / BF16 result (the vision tower's: ds4_vision.cu).  The compat layer's products write
+// F32 only; here such a product (beta 0, as every caller has it) is computed into an F32 scratch of the queue and then
+// rounded to the asked type, to nearest even - cuBLAS's own rounding of its F32 sums at the end.
+#include <cublas_v2.h>
+namespace maya::sycl_compat::ds4 {
+struct GemmScratch {
+    std::mutex mu;
+    float* p = nullptr;
+    size_t n = 0;
+};
+inline GemmScratch& gemm_scratch(sycl::queue& q) {
+    static std::mutex mu;
+    static std::unordered_map<const void*, std::unique_ptr<GemmScratch>> m;
+    std::lock_guard<std::mutex> lk(mu);
+    auto& p = m[&q];
+    if (!p) p.reset(new GemmScratch());
+    return *p;
+}
+inline cublasStatus_t gemm_ex(cublasHandle_t h, cublasOperation_t ta, cublasOperation_t tb, int m, int n, int k,
+                              const void* alpha, const void* A, cudaDataType a_type, int lda, const void* B,
+                              cudaDataType b_type, int ldb, const void* beta, void* C, cudaDataType c_type, int ldc,
+                              cublasComputeType_t ct, cublasGemmAlgo_t algo) {
+    if (c_type == CUDA_R_32F)
+        return ::cublasGemmEx(h, ta, tb, m, n, k, alpha, A, a_type, lda, B, b_type, ldb, beta, C, c_type, ldc, ct, algo);
+    if ((c_type != CUDA_R_16BF && c_type != CUDA_R_16F) || *(const float*) beta != 0.0f) return CUBLAS_STATUS_NOT_SUPPORTED;
+    if (m <= 0 || n <= 0) return CUBLAS_STATUS_SUCCESS;
+    sycl::queue& q = queue_of(h->s);
+    GemmScratch& sc = gemm_scratch(q);
+    std::lock_guard<std::mutex> lk(sc.mu);
+    const size_t need = (size_t) m * (size_t) n;
+    if (sc.n < need) {
+        if (sc.p != nullptr) {
+            q.wait();
+            sycl::free(sc.p, q);
+        }
+        sc.n = need;
+        sc.p = sycl::malloc_device<float>(need, q);
+        if (sc.p == nullptr) {
+            sc.n = 0;
+            return CUBLAS_STATUS_NOT_SUPPORTED;   // (no device memory for the F32 scratch)
+        }
+    }
+    const cublasStatus_t st = ::cublasGemmEx(h, ta, tb, m, n, k, alpha, A, a_type, lda, B, b_type, ldb, beta, sc.p,
+                                             CUDA_R_32F, m, ct, algo);
+    if (st != CUBLAS_STATUS_SUCCESS) return st;
+    float* src = sc.p;
+    uint16_t* dst = (uint16_t*) C;
+    const size_t M = (size_t) m, L = (size_t) ldc;
+    const bool bf = c_type == CUDA_R_16BF;
+    q.parallel_for(sycl::range<2>((size_t) n, M), [=](sycl::id<2> id) {
+        const size_t j = id[0], i = id[1];
+        const float v = src[j * M + i];
+        uint16_t r;
+        if (bf) {
+            const uint32_t u = sycl::bit_cast<uint32_t>(v);
+            r = (u & 0x7fffffffu) > 0x7f800000u ? (uint16_t) ((u >> 16) | 0x40u)
+                                                : (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+        } else {
+            r = maya_sycl_f2h_bits(v);
+        }
+        dst[j * L + i] = r;
+    });
+    return CUBLAS_STATUS_SUCCESS;
+}
+}  // namespace maya::sycl_compat::ds4
+#define cublasGemmEx ::maya::sycl_compat::ds4::gemm_ex

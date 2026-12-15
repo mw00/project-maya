@@ -1741,7 +1741,9 @@ INTEL_MODELS_ONLY = (f"Maya's Intel backend runs {IK2_SHOWN}, {QWEN4_SHOWN}, and
 # (1214 and 1017: experts IQ1_S, dense Q6_K / Q8_0, Q6_K n-gram tables) and turboderp's EXL3 at 2.25 bits, the smallest
 # EXL3 - on a B580 12 GB, Windows and WSL2.  Other quants: an NVIDIA or AMD GPU for now.
 INTEL_DS4_QUANTS = ("1214-maya-xs", "maya-xs", "exl3-2.25")
-INTEL_DS4_FIRST_START = "about 10 minutes"   # (the driver compiling maya-ds4's kernels at its first start: measured on a B580)
+INTEL_DS4_FIRST_START = "about 15 minutes"   # (the driver compiling maya-ds4's kernels at its first answer: a B580)
+# (maya-ds4's watchdog on Intel: the first answer after a build waits for that compile, longer than its 600 s)
+INTEL_DS4_WATCHDOG_S = 2400
 
 
 def intel_runs(a, family: str) -> bool:
@@ -10449,6 +10451,10 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
         args += ["--vision", "off"]
     if "--dspark" not in args[:-1] and CDS.has_drafter({"args": args}):
         args += ["--dspark", "none"]                   # (until the speed calibration finds that drafting pays here)
+    if pc.get("backend") == "intel" and "--suffix-draft" not in args[:-1]:
+        # (Intel: a verify window's sums are not yet the token path's bit for bit there, so the prompt lookup's
+        #  windows - like DSpark's - can change a greedy answer; off until they are.  --suffix-draft 3 turns it on)
+        args += ["--suffix-draft", "0"]
     rmark = None
     if getattr(a, "vram_reserve_mib", None) is not None:   # given now: written, and a later setup keeps it
         set_arg(args, "--reserve-mib", a.vram_reserve_mib)
@@ -10491,6 +10497,7 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     if intel:   # (the Arc card through Level Zero, the driver's compiled kernels kept between starts)
         for k, v in INTEL_RUNTIME_ENV.items():
             env.setdefault(k, v)
+        env.setdefault("MAYA_DS4_WATCHDOG_S", str(INTEL_DS4_WATCHDOG_S))
     if env:
         cfg["env"] = env
     if a.host:
@@ -10657,7 +10664,11 @@ def set_up_ds4(a, prev: dict) -> Path | None:
         ds4_table_dupes(pack, d)
     cfg_path = write_config_ds4(a, pc, meta, pack, ctx, models, d, quant, vision)   # 8
     ablate_step(cfg_path, "deepseek-1214" if ds4_is_1214(quant) else "deepseek", models, a)
-    if (drafter or not gguf) and CDS.has_drafter(read_json(cfg_path)):
+    if pc.get("backend") == "intel" and CDS.has_drafter(read_json(cfg_path)):
+        # (DSpark runs on Intel, but its verify windows are not yet the token path's bits there - drafting can change a
+        #  greedy answer - and on a PC that reads experts from the SSD it was slower: off, --drafting on turns it on)
+        keep_drafting(cfg_path, getattr(a, "drafting", None) == "on")
+    elif (drafter or not gguf) and CDS.has_drafter(read_json(cfg_path)):
         how = drafting_choice(a, "The DSpark drafter", "10-30")
         if how != "measure":
             keep_drafting(cfg_path, how == "on")
