@@ -59,8 +59,8 @@ class Manifest(unittest.TestCase):
         dr = maya.ds4_1214_side("drafter")
         self.assertEqual((dr["json"], dr["folder"]), ("dspark-xs2.json", "dspark"))
         self.assertEqual(set(maya.ds4_1214_side("vision")["files"]), {"vision.bin", "vision.json"})
-        # the Maya-XS part of the manifest stays as the release lane left it (its own filler fills it)
-        self.assertTrue(manifest()["revision"].startswith("TBD"))
+        # the Maya-XS part of the manifest is its own filler's (tools/ds4/fill_ds1214_pins.py): placeholders or a commit
+        self.assertRegex(manifest()["revision"], r"^(TBD.*|[0-9a-f]{40})$")
 
     def test_1017_manifest_untouched(self):
         man = json.loads(maya.DS4_GGUF_MANIFEST.read_text(encoding="utf-8"))

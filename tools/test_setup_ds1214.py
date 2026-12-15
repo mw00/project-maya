@@ -99,16 +99,20 @@ class DeepSeek1214ManifestAndPins(unittest.TestCase):
         self.assertEqual(len(files), 5)
         self.assertEqual(files["Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00004-of-00005.gguf"][0], 80641295472)
         self.assertEqual(files["Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00005-of-00005.gguf"][0], 80643503412)
-        if not man["revision"].startswith("TBD"):
+        pinned = lambda fm: all(isinstance(v[0], int) and v[0] > 0 and len(str(v[1])) == 64 for v in fm.values())
+        complete = not man["revision"].startswith("TBD") and pinned(files) and \
+            pinned(man["quants"]["Maya-XS"]["drafter"]["files"]) and pinned(man["vision"]["files"])
+        if complete:
             # (pinned by tools/ds4/fill_ds1214_pins.py after the upload: every file, the drafter and the tower ready)
             self.assertTrue(maya.ds4_maya_published("1214-maya-xs"))
             self.assertIsNotNone(maya.ds4_quant_drafter("1214-maya-xs"))
             self.assertIsNotNone(maya.ds4_vision_1214_model())
             self.assertEqual(maya.ds4_gguf_model("1214-maya-xs")["revision"], man["revision"])
             return
-        self.assertFalse(maya.ds4_maya_published("1214-maya-xs"))
-        self.assertIsNone(maya.ds4_quant_drafter("1214-maya-xs"))
-        self.assertIsNone(maya.ds4_vision_1214_model())
+        self.assertFalse(maya.ds4_maya_published("1214-maya-xs"))   # (placeholders, or some files not pinned yet)
+        if man["revision"].startswith("TBD"):
+            self.assertIsNone(maya.ds4_quant_drafter("1214-maya-xs"))
+            self.assertIsNone(maya.ds4_vision_1214_model())
         with self.assertRaises(SystemExit):
             maya.ds4_gguf_model("1214-maya-xs")
 
@@ -138,7 +142,7 @@ class DeepSeek1214ManifestAndPins(unittest.TestCase):
             F.fill_manifest(man, http_get=http_missing)
         partial, _, miss = F.fill_manifest(man, allow_missing=True, http_get=http_missing)
         self.assertEqual(miss, ["vision/vision.bin"])
-        self.assertEqual(partial["vision"]["files"]["vision/vision.bin"], [0, "TBD"])
+        self.assertEqual(partial["vision"]["files"]["vision/vision.bin"], man["vision"]["files"]["vision/vision.bin"])
 
 
 class DeepSeek1214SetupAndCatalog(unittest.TestCase):
