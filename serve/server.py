@@ -1159,7 +1159,7 @@ RESTORE_LEAST = 1024        # no point before this many tokens: such a start is 
 
 
 def restore_point_settings(env=None) -> tuple[bool, int]:
-    """(on, tail) from MAYA_DS4_RESTORE_POINTS and MAYA_DS4_RESTORE_TAIL (as the code reads them: maya_names)."""
+    """(on, tail, cap) from MAYA_DS4_RESTORE_POINTS and MAYA_DS4_RESTORE_TAIL (as the code reads them: maya_names)."""
     env = os.environ if env is None else env
 
     def whole(name, default):
@@ -1167,10 +1167,11 @@ def restore_point_settings(env=None) -> tuple[bool, int]:
             return max(0, int(str(env.get(maya_names.read_as(name), default)).strip()))
         except ValueError:
             return default
-    return whole("MAYA_DS4_RESTORE_POINTS", 4) > 0, whole("MAYA_DS4_RESTORE_TAIL", 512)
+    cap = whole("MAYA_DS4_RESTORE_POINTS", 4)
+    return cap > 0, whole("MAYA_DS4_RESTORE_TAIL", 512), min(cap, 16)
 
 
-def deepseek_restore_points(ids, user_id, system_id=None, tail=512, least=RESTORE_LEAST) -> dict:
+def deepseek_restore_points(ids, user_id, system_id=None, tail=512, least=RESTORE_LEAST, cap=4) -> dict:
     """Where the DeepSeek engine keeps restore points for this prompt -> {"marks": [pos, ...], "tail": pos, "shared":
     pos} (any may be missing; {}: none).  From the prompt's ids as the template wrote them: a turn opens with its role's special
     token (<｜User｜>, a tool result's turn too; <｜System｜> for a system message after the first user turn), and text
@@ -1199,6 +1200,14 @@ def deepseek_restore_points(ids, user_id, system_id=None, tail=512, least=RESTOR
     t = len(ids) - tail
     if tail > 0 and t >= least and (last is None or t > last):
         out["tail"] = t
+    end = len(ids) - tail if tail > 0 else len(ids)
+    used = len(marks) + (1 if "tail" in out else 0) + (1 if "shared" in out else 0)
+    spread = max(0, cap - used)
+    if spread > 0 and end - least >= 2 * least:
+        for j in range(1, spread + 1):
+            q = least + (end - least) * j // (spread + 1)
+            if least <= q < end and q not in marks:
+                marks.append(q)
     if marks:
         out["marks"] = sorted(marks)
     return out
@@ -3272,7 +3281,7 @@ def join_ids_memo(memo: dict, ids, block: int = 4096) -> str:
     return out
 
 
-def deepseek_restore_points_fast(ids, user_id, system_id=None, tail=512, least=None) -> dict:
+def deepseek_restore_points_fast(ids, user_id, system_id=None, tail=512, least=None, cap=4) -> dict:
     """deepseek_restore_points, the same result: the first turn by list.index, the last from the end."""
     least = RESTORE_LEAST if least is None else least
     if user_id is None or len(ids) < 2:
@@ -3296,6 +3305,14 @@ def deepseek_restore_points_fast(ids, user_id, system_id=None, tail=512, least=N
     t = len(ids) - tail
     if tail > 0 and t >= least and (last is None or t > last):
         out["tail"] = t
+    end = len(ids) - tail if tail > 0 else len(ids)
+    used = len(marks) + (1 if "tail" in out else 0) + (1 if "shared" in out else 0)
+    spread = max(0, cap - used)
+    if spread > 0 and end - least >= 2 * least:
+        for j in range(1, spread + 1):
+            q = least + (end - least) * j // (spread + 1)
+            if least <= q < end and q not in marks:
+                marks.append(q)
     if marks:
         out["marks"] = sorted(marks)
     return out
@@ -5982,10 +5999,11 @@ class Service:
                 # conversation read again from token 0 on every picture (#1007)
                 if sampling and "_restore" in sampling:
                     sampling = {k: v for k, v in sampling.items() if k != "_restore"}
-                on, tail = restore_point_settings()
+                on, tail, cap = restore_point_settings()
                 if on and getattr(self.template, "deepseek", False):
                     pts = (deepseek_restore_points_fast if prompt_memo_on() and isinstance(ids, list)
-                           else deepseek_restore_points)(ids, self.ds_user_id, self.ds_system_id, tail)
+                           else deepseek_restore_points)(ids, self.ds_user_id, self.ds_system_id, tail,
+                                                         RESTORE_LEAST, cap)
                     if pts:
                         sampling = {**(sampling or {}), "_restore": pts}
                 elif on and getattr(self.template, "ling", False) and self.ling_human_seq:
