@@ -9041,6 +9041,7 @@ struct Model::Impl {
                     routed_early = true;
                 }
                 k::submit(s);   // (AMD under Windows: the copies and the shared expert started now, not at the wait)
+                if (T <= W && eg_lz.next < eg_lz.n) eg_pump(eg_lz.next + 1);   // (a lookup while the GPU works)
                 const double tw = now_s();
                 // (a token's copies are there within a millisecond or two: polled that long - a thread that sleeps on
                 //  the event comes back late on some hosts, and the lane's threads wait for it - then, a prompt
@@ -9347,9 +9348,26 @@ struct Model::Impl {
     // member waiting at an Engram layer for that module's rows alone (the first: layer 1's, a token's 16 rows).
     // eg_ready: (window << 8) | the modules looked up so far.  HY4_EG_ASYNC=0: before the window, in line
     const bool eg_async = !(std::getenv("HY4_EG_ASYNC") && std::atoi(std::getenv("HY4_EG_ASYNC")) == 0);
+    const bool eg_layers = nv_switch("HY4_EG_ASYNC");   // (one GPU and the layer split: EgLazy)
     std::unique_ptr<Crew> eg_bg;
     std::atomic<unsigned> eg_ready{0}, eg_win{0};
     bool eg_wait = false;
+    // A token window's Engram rows on one GPU or the layer split: looked up while the host would wait for a layer's
+    // routes (ffn_core), a row of a module a layer, in the modules' order - and what a layer still lacks at the layer
+    // (engram).  Before the window they held up its first layer, 0.8-1.2 ms.  This thread alone, the same rows.
+    // HY4_EG_ASYNC=0: before the window
+    struct EgLazy {
+        int T = 0, next = 0, n = 0;   // (the window's rows; the lookups done and all: module next / T, row next % T)
+        int64_t p0 = 0;
+    } eg_lz;
+    void eg_pump(int upto) {
+        if (eg_lz.next >= upto) return;
+        const double te = now_s();
+        for (; eg_lz.next < upto; ++eg_lz.next) engram_row(eg_lz.next / eg_lz.T, eg_lz.next % eg_lz.T, eg_lz.p0);
+        const double d = now_s() - te;
+        eg_last_s += d;
+        st.engram_ms += d * 1e3;
+    }
 
     // (r0: the rows' start in the window - a staggered half)
     bool engram(Layer& l, Gpu& gp, int T, std::string& err, int r0 = 0) {
@@ -9370,6 +9388,7 @@ struct Model::Impl {
                 }
             }
         }
+        if (T <= W && eg_lz.n > 0) eg_pump((l.eg + 1) * eg_lz.T);   // (its rows looked up, those not yet)
         // (early: on the side stream, behind the layer before's FFN partial - eg_early; se: the rows' stream)
         const bool early = gp.eg_armed == l.il && r0 == 0 && eg_early(l, gp, T);
         gp.eg_armed = -1;
@@ -10356,6 +10375,7 @@ struct Model::Impl {
         if (!imgs.empty()) image_rows(p0, T, h_x);   // (a picture's image tokens: its rows)
         const double te = now_s();
         const int n_look = pk.eg.modules * T;
+        eg_lz = EgLazy();
         eg_wait = tp > 1 && T <= W && eg_async && pk.eg.modules > 0 && pk.eg.modules < 256 && !staggered(T) && !dump &&
                   !inject && eg_dump == nullptr;
         // (a prompt chunk's rows on the lookup threads; a token window's few in line - waking the threads costs more -
@@ -10378,7 +10398,13 @@ struct Model::Impl {
                 eg_crew->wait();
             } else {
                 if (T <= W) engram_willneed(T, p0);
-                for (int e = 0; e < pk.eg.modules; ++e) engram_gather(e, T, p0);
+                if (T <= W && tp <= 1 && eg_layers && !hs_on && !dump && !inject && eg_dump == nullptr) {
+                    eg_lz.T = T;
+                    eg_lz.n = n_look;
+                    eg_lz.p0 = p0;
+                } else {
+                    for (int e = 0; e < pk.eg.modules; ++e) engram_gather(e, T, p0);
+                }
             }
             eg_last_s = now_s() - te;
             st.engram_ms += eg_last_s * 1e3;
