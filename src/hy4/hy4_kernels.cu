@@ -7,6 +7,7 @@
 #include <sys/stat.h>
 #endif
 #include "hy4_kernels.cuh"
+#include "hy4_plan.hpp"   // nv_switch
 #include "maya/kernels/fresh_load.hpp"
 #include "maya/kernels/lane_xor.hpp"   // warp sums in registers on RDNA
 #include "maya/kernels/rdna_wmma.hpp"
@@ -911,6 +912,157 @@ __global__ void __launch_bounds__(256) hc_post_norm_kernel(float* __restrict__ x
 #pragma unroll
         for (int j = 0; j < 8; ++j)
             if (j < hc) xt[(size_t) j * E + d] += v * pw[j];
+    }
+}
+// HY4_HC_FUSE, a layer half's end and the next one's start in two launches, not four.  First hc_post_norm, then hc_part
+// on the streams it wrote: grid (kHcBlocks, T), a block its slice of 512 of the hc E values.
+// Every block the RMS of y's row (hc_post_norm's loads, sums and order), its slice's x += y r w post, then hc_part's sums
+// of the new values.  nm a multiple of 4, fn by element, HE <= kHcBlocks 512, E <= 4096
+__global__ void __launch_bounds__(256) hc_post_part_kernel(float* __restrict__ x, int hc, int E,
+                                                           const float* __restrict__ y, const float* __restrict__ post,
+                                                           const float* __restrict__ w, float eps, int nm,
+                                                           const float* __restrict__ fn, float* __restrict__ part) {
+    __shared__ float sh[8][kMaxM + 1];
+    const int t = blockIdx.y, b = blockIdx.x, HE = hc * E;
+    const int per = (HE + kHcBlocks - 1) / kHcBlocks, i0 = b * per, i1 = min(HE, i0 + per);
+    const float* yt = y + (size_t) t * E;
+    float* xt = x + (size_t) t * HE;
+    constexpr int kIt = 2;
+    float xv[kIt], yd[kIt], wd[kIt], pw[kIt];
+    float4 wv[kIt][kMaxM / 4], yv[4];
+#pragma unroll
+    for (int q = 0; q < kIt; ++q) {
+        const int i = i0 + (int) threadIdx.x + q * (int) blockDim.x;
+        const bool in = i < i1;
+        const int j = in ? i / E : 0, d = in ? i - j * E : 0;
+        xv[q] = in ? xt[i] : 0.0f;
+        yd[q] = in ? yt[d] : 0.0f;
+        wd[q] = in ? w[d] : 0.0f;
+        pw[q] = in ? post[(size_t) t * hc + j] : 0.0f;
+        const float4* f4 = (const float4*) (fn + (size_t) (in ? i : i0) * nm);
+#pragma unroll
+        for (int m = 0; m < kMaxM; m += 4) wv[q][m / 4] = in && m < nm ? f4[m / 4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int d = ((int) threadIdx.x + j * (int) blockDim.x) * 4;
+        yv[j] = d < E ? *(const float4*) (yt + d) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    float ss = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j)
+        if (((int) threadIdx.x + j * (int) blockDim.x) * 4 < E) {
+            const float4 v = yv[j];
+            ss += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        }
+    ss = block_sum(ss);
+    const float r = 1.0f / sqrtf(ss / (float) E + eps);
+    float acc[kMaxM + 1];
+#pragma unroll
+    for (int j = 0; j <= kMaxM; ++j) acc[j] = 0.0f;
+#pragma unroll
+    for (int q = 0; q < kIt; ++q) {
+        const int i = i0 + (int) threadIdx.x + q * (int) blockDim.x;
+        if (i < i1) {
+            const float n = yd[q] * r * wd[q];
+            const float v = xv[q] + n * pw[q];
+            xt[i] = v;
+            acc[kMaxM] = fmaf(v, v, acc[kMaxM]);
+#pragma unroll
+            for (int j = 0; j < kMaxM; j += 4)
+                if (j < nm) {
+                    acc[j] = fmaf(wv[q][j / 4].x, v, acc[j]);
+                    acc[j + 1] = fmaf(wv[q][j / 4].y, v, acc[j + 1]);
+                    acc[j + 2] = fmaf(wv[q][j / 4].z, v, acc[j + 2]);
+                    acc[j + 3] = fmaf(wv[q][j / 4].w, v, acc[j + 3]);
+                }
+        }
+    }
+    const int wi = threadIdx.x >> 5, l = threadIdx.x & 31;
+#pragma unroll
+    for (int j = 0; j <= kMaxM; ++j) {
+        const float v = j < nm || j == kMaxM ? warp_sum(acc[j]) : 0.0f;
+        if (l == 0) sh[wi][j] = v;
+    }
+    __syncthreads();
+    if ((int) threadIdx.x <= kMaxM) {
+        float v = 0.0f;
+        for (int q = 0; q < (int) (blockDim.x >> 5); ++q) v += sh[q][threadIdx.x];
+        part[((size_t) t * kHcBlocks + b) * (kMaxM + 1) + threadIdx.x] = v;
+    }
+}
+// ... then hc_fin_a and hc_fin_b in one launch: grid (ceil(E / 256), T), 256 threads.  Every block makes the mixes and the whole
+// row's sum of squares (its 16 warp sums, hc_fin_a's values and order: thread i does hc_fin's threads i and i + 256), then
+// norms and rounds its own 256 values
+__global__ void __launch_bounds__(256) hc_fin1_kernel(const float* __restrict__ x, int hc, int E,
+                                                      const float* __restrict__ part, const float* __restrict__ scale,
+                                                      const float* __restrict__ base, float eps, float hc_eps, float mag,
+                                                      float* __restrict__ cur, float* __restrict__ post,
+                                                      float* __restrict__ mix_out, const float* __restrict__ nw, float neps,
+                                                      const Q8Out q8) {
+    constexpr int kK = 16;   // (E <= 256 kK)
+    const int t = blockIdx.y, nm = 2 * hc, HE = hc * E, lane = threadIdx.x & 31, wi = threadIdx.x >> 5;
+    const int me = blockIdx.x * 256 + (int) threadIdx.x;
+    __shared__ float s_mix[kMaxM + 1], s_pre[8], s_w[16];
+    __shared__ float s_part[kHcBlocks * (kMaxM + 1)];
+    const float* xt = x + (size_t) t * HE;
+    const float nwv = me < E ? nw[me] : 0.0f;
+    float xa[kK][8];
+#pragma unroll
+    for (int k = 0; k < kK; ++k) {
+        const int d = (int) threadIdx.x + k * 256;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) xa[k][j] = d < E && j < hc ? xt[(size_t) j * E + d] : 0.0f;
+    }
+    constexpr int kNp = kHcBlocks * (kMaxM + 1);
+    for (int i = threadIdx.x; i < kNp; i += blockDim.x) s_part[i] = maya::kernels::ld_l2(part + (size_t) t * kNp + i);
+    __syncthreads();
+    if ((int) threadIdx.x <= kMaxM) {
+        float v = 0.0f;
+        for (int b = 0; b < kHcBlocks; ++b) v += s_part[b * (kMaxM + 1) + threadIdx.x];
+        s_mix[threadIdx.x] = v;
+    }
+    __syncthreads();
+    if ((int) threadIdx.x < hc) {
+        const int j = threadIdx.x;
+        const float r = 1.0f / sqrtf(s_mix[kMaxM] / (float) HE + eps);
+        const float m0 = s_mix[j] * r;
+        s_pre[j] = sigmoidf_(m0 * scale[0] + base[j]) + hc_eps;
+        if (blockIdx.x == 0) {
+            if (mix_out) mix_out[(size_t) t * nm + j] = m0;
+            const float m1 = s_mix[hc + j] * r;
+            if (mix_out) mix_out[(size_t) t * nm + hc + j] = m1;
+            post[(size_t) t * hc + j] = sigmoidf_(m1 * scale[1] + base[hc + j]) * mag + hc_eps;
+        }
+    }
+    __syncthreads();
+    float ss[2] = {0.0f, 0.0f}, pre[8], mine = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) pre[j] = j < hc ? s_pre[j] : 0.0f;
+#pragma unroll
+    for (int k = 0; k < kK; ++k)
+        if ((int) threadIdx.x + k * 256 < E) {
+            float v = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+                if (j < hc) v = fmaf(pre[j], xa[k][j], v);
+            ss[k & 1] += v * v;
+            if (k == (int) blockIdx.x) mine = v;
+        }
+    ss[0] = warp_sum(ss[0]);
+    ss[1] = warp_sum(ss[1]);
+    if (lane == 0) {
+        s_w[wi] = ss[0];
+        s_w[wi + 8] = ss[1];
+    }
+    __syncthreads();
+    float r = lane < 16 ? s_w[lane] : 0.0f;
+    r = warp_sum(r);
+    r = 1.0f / sqrtf(r / (float) E + neps);
+    if (me < E) {
+        const float o = mine * r * nwv;
+        cur[(size_t) t * E + me] = o;
+        if (q8.q != nullptr) q8_put(o, (size_t) t * E + me, q8);
     }
 }
 __global__ void hc_post_kernel(float* __restrict__ x, int hc, int E, const float* __restrict__ y,
@@ -3338,9 +3490,24 @@ void hc_reserve(int T) {
     (void) hc_cnt_buf(T);
     (void) hc_wsum_buf(T);
 }
-bool hc_pre(const float* x, int T, int hc, int E, const float* fn, const float* scale, const float* base, float eps,
+// HY4_HC_FUSE: hc_post_part for windows of up to 8 rows, hc_fin1 for up to 6 (a larger window's blocks, each with the whole
+// row's work, no longer fit the GPU at once: the first then saves next to nothing, the second is slower).  Measured on
+// compute capability 8.6; off in the AMD and Intel builds
+static int g_hc_fuse = -1;
+void set_hc_fuse(int on) { g_hc_fuse = on; }
+static bool hc_fuse() {
+    static const bool on = nv_switch("HY4_HC_FUSE");
+    return g_hc_fuse < 0 ? on : g_hc_fuse != 0;
+}
+bool hc_fuses(int T, int hc, int E, bool fn_by_element) {
+    return hc_fuse() && T <= 8 && fn_by_element && hc <= 8 && 2 * hc <= kMaxM && hc % 2 == 0 && E % 4 == 0 && E <= 4096 &&
+           hc * E <= kHcBlocks * 512;
+}
+bool hc_pre(float* x, int T, int hc, int E, const float* fn, const float* scale, const float* base, float eps,
             float hc_eps, float mag, float* cur, float* post, cudaStream_t s, const float* norm_w, float norm_eps,
-            bool fn_by_element, Q8Out q8) {
+            bool fn_by_element, Q8Out q8, const HcPost* before, bool fuse) {
+    const bool one = before != nullptr && hc_fuses(T, hc, E, fn_by_element);
+    if (before != nullptr && !one) hc_post_norm(x, T, hc, E, before->y, post, before->w, before->eps, s);
     float* part = hc_part_buf(T);
     if (part == nullptr || 2 * hc > kMaxM || hc > 8 || E > 512 * 8) {
         std::fprintf(stderr, "maya-hy4 hc_pre: no room for its sums (%d streams)\n", hc);
@@ -3355,9 +3522,18 @@ bool hc_pre(const float* x, int T, int hc, int E, const float* fn, const float* 
         hc_pre1_kernel<<<dim3(kHcBlocks, (unsigned) T), 256, 0, s>>>(x, hc, E, fn, part, cnt, scale, base, eps, hc_eps,
                                                                      mag, cur, post, g_mix_out, norm_w, norm_eps);
     } else {
-        if (fn_by_element) hc_part_kernel<true><<<dim3(kHcBlocks, (unsigned) T), 256, 0, s>>>(x, hc * E, 2 * hc, fn, part);
+        if (one)
+            hc_post_part_kernel<<<dim3(kHcBlocks, (unsigned) T), 256, 0, s>>>(x, hc, E, before->y, post, before->w, before->eps,
+                                                                              2 * hc, fn, part);
+        else if (fn_by_element) hc_part_kernel<true><<<dim3(kHcBlocks, (unsigned) T), 256, 0, s>>>(x, hc * E, 2 * hc, fn, part);
         else hc_part_kernel<false><<<dim3(kHcBlocks, (unsigned) T), 256, 0, s>>>(x, hc * E, 2 * hc, fn, part);
         static const bool split = !(std::getenv("HY4_HC_SPLIT") && std::getenv("HY4_HC_SPLIT")[0] == '0');
+        if (split && fuse && hc_fuse() && T <= 6 && norm_w != nullptr && E <= 4096 && E % 32 == 0) {
+            hc_fin1_kernel<<<dim3((unsigned) ((E + 255) / 256), (unsigned) T), 256, 0, s>>>(
+                x, hc, E, part, scale, base, eps, hc_eps, mag, cur, post, g_mix_out, norm_w, norm_eps, q8);
+            check("hc_pre");
+            return q8.q != nullptr;
+        }
         if (split && norm_w != nullptr && E <= 512 * 8 && E % 32 == 0 && T <= 4096) {
             float* wsum = hc_wsum_buf(T);
             if (wsum) {

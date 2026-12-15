@@ -49,9 +49,20 @@ bool rmsnorm(const float* x, size_t ldx, int rows, int n, const float* w, float 
 ///   pre:  mixes = fn [2 hc][hc E] . rmsnorm(x flat) (no weight, eps);  pre = sigmoid(mix[0:hc] scale[0] + base[0:hc]) +
 ///         hc_eps;  post = sigmoid(mix[hc:] scale[1] + base[hc:]) mag + hc_eps;  cur[t] = sum_s pre[s] x[t][s]
 ///   head: the same with fn [hc][hc E], scale[0], base[hc] and no post
-bool hc_pre(const float* x, int T, int hc, int E, const float* fn, const float* scale, const float* base, float eps,
+/// before: the layer half before's hc_post_norm (y, w, eps; its post is `post`, read before it is written) not launched yet
+/// - done here first, in one launch with the mixes' sums where hc_fuses().  fuse: the rest in one launch too (HY4_HC_FUSE,
+/// up to 6 rows; not a tensor-parallel member's: not measured there)
+struct HcPost {
+    const float *y = nullptr, *w = nullptr;
+    float eps = 0.0f;
+};
+bool hc_fuses(int T, int hc, int E, bool fn_by_element);
+/// (tests) HY4_HC_FUSE (the same bits): 1 / 0 on / off whatever the environment, -1 back to it
+void set_hc_fuse(int on);
+bool hc_pre(float* x, int T, int hc, int E, const float* fn, const float* scale, const float* base, float eps,
             float hc_eps, float mag, float* cur, float* post, cudaStream_t s, const float* norm_w = nullptr,
-            float norm_eps = 0.0f, bool fn_by_element = false, Q8Out q8 = {});
+            float norm_eps = 0.0f, bool fn_by_element = false, Q8Out q8 = {}, const HcPost* before = nullptr,
+            bool fuse = false);
 /// (fn_by_element, both: fn laid out by element - [hc E][its rows], the rows a multiple of 4 - not by row: an element's
 ///  weights side by side, read in 16-byte loads; the same sums)
 void hc_head(const float* x, int T, int hc, int E, const float* fn, const float* scale, const float* base, float eps,

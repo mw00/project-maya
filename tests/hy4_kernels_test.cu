@@ -189,6 +189,8 @@ void test_attention() {
                 __half hv;
                 std::memcpy(&hv, &c[(size_t) (all_pos[(size_t) i] % ring) * KR + d], 2);
                 md = std::max(md, std::fabs((double) h2f(hv) - rows[(size_t) i * KR + d]));
+                // (from here on the cache's own value: rounded from FP32 it may lie one F16 step from the one rounded from FP64)
+                rows[(size_t) i * KR + d] = h2f(hv);
             }
         std::printf("  kv_store: max diff %.2e\n", md);
         CHECK(md < 2e-3);
@@ -1057,6 +1059,55 @@ void test_dfly_expand_keys(int maxk, int ldk, const int (&picks_per_layer)[4]) {
     for (int* p : {dsnap, dsnap_nk, dkeys, dnk}) cudaFree(p);
 }
 
+// HY4_HC_FUSE: hc_post_norm and the next hc_pre in two launches against the launches they stand in for, three layer halves
+// in a row (each on what the one before left), every byte of every output - at the windows each form serves and past them
+void test_hc_fuse() {
+    const std::mt19937 rng0 = rng;   // (put back at the end: the tests after it keep their numbers)
+    const int TM = 9, shapes[][2] = {{4, 3072}, {2, 4096}, {8, 1536}, {4, 2080}, {6, 1024}};
+    const float eps = 1e-6f, hc_eps = 1e-4f, mag = 2.0f;
+    for (const auto& sh : shapes) {
+        const int hc = sh[0], E = sh[1], HE = hc * E;
+        float *fn = dev(randn((size_t) 2 * hc * HE, 0.02f)), *base = dev(randn(2 * hc)), *scale = dev(randn(2)),
+              *nw = dev(randn(E)), *pw = dev(randn(E));
+        long cmp = 0, bad = 0, fused = 0;
+        for (int T = 1; T <= TM; ++T)
+            for (int q = 0; q < 3; ++q) {   // (no int8 rows, one copy, two)
+                const auto x = randn((size_t) T * HE, q == 1 ? 300.0f : 1.0f), y = randn((size_t) T * E), post = randn((size_t) T * hc);
+                std::vector<std::vector<float>> out[2];
+                for (int on = 0; on < 2; ++on) {
+                    hy4::k::set_hc_fuse(on);
+                    if (on && hy4::k::hc_fuses(T, hc, E, true)) ++fused;
+                    float *dx = dev(x), *dy = dev(y), *dp = dev(post), *cur = dev(std::vector<float>((size_t) T * E, 7.0f));
+                    // (the int8 rows and their scales, compared as bytes in floats' room)
+                    float* o8[4];
+                    for (int i = 0; i < 4; ++i) o8[i] = dev(std::vector<float>((size_t) T * E / 4, 7.0f));
+                    const hy4::k::Q8Out o = q == 0 ? hy4::k::Q8Out{}
+                                                   : hy4::k::Q8Out{(int8_t*) o8[0], o8[1], q == 2 ? (int8_t*) o8[2] : nullptr,
+                                                                   q == 2 ? o8[3] : nullptr};
+                    for (int c = 0; c < 3; ++c) {
+                        const hy4::k::HcPost before{dy, pw, eps};
+                        if (!on) hy4::k::hc_post_norm(dx, T, hc, E, dy, dp, pw, eps, 0);
+                        hy4::k::hc_pre(dx, T, hc, E, fn, scale, base, eps, hc_eps, mag, cur, dp, 0, nw, eps, true, o,
+                                       on ? &before : nullptr, true);
+                    }
+                    out[on] = {host(dx, (size_t) T * HE), host(dp, (size_t) T * hc), host(cur, (size_t) T * E)};
+                    for (float* p : o8) out[on].push_back(host(p, (size_t) T * E / 4));
+                    for (float* p : {dx, dy, dp, cur, o8[0], o8[1], o8[2], o8[3]}) cudaFree(p);
+                }
+                for (size_t i = 0; i < out[0].size(); ++i, ++cmp)
+                    bad += std::memcmp(out[0][i].data(), out[1][i].data(), out[0][i].size() * sizeof(float)) != 0;
+                CHECK(std::isfinite(out[0][2][0]) && out[0][2][0] != 7.0f);
+            }
+        hy4::k::set_hc_fuse(-1);
+        std::printf("  hc_post_norm + hc_pre, %d streams of %d: HY4_HC_FUSE on vs off: %ld of %ld arrays differ (%ld windows fused)\n",
+                    hc, E, bad, cmp, fused);
+        CHECK(bad == 0);
+        CHECK(fused == 3 * 8);
+        for (float* p : {fn, base, scale, nw, pw}) cudaFree(p);
+    }
+    rng = rng0;
+}
+
 int main() {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
@@ -1064,6 +1115,7 @@ int main() {
         return 0;
     }
     test_hc();
+    test_hc_fuse();
     test_attention();
     test_kv_streaming();
     test_router();

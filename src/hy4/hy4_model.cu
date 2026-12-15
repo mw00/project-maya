@@ -517,6 +517,8 @@ struct Gpu {
     //  Impl::eg_early: evg that partial out, eve the GEMV done, eg_armed the layer evg was recorded for)
     cudaEvent_t evg = nullptr, eve = nullptr;
     int eg_armed = -1;
+    k::HcPost late;             // (HY4_HC_FUSE: the last layer half's hc_post_norm, launched with the next hc_pre)
+    bool may_wait = true;       // (false: a view dropped after a layer half - nothing may be left in its `late`)
     // (a tensor-parallel member's prefetches - Impl::pf_queue: their stream, the event each waits for, their sink)
     cudaStream_t s5 = nullptr;
     cudaEvent_t evp = nullptr;
@@ -6071,6 +6073,15 @@ struct Model::Impl {
         return true;
     }
 
+    // HY4_HC_FUSE: a trunk layer half's end (hc_post_norm) left to the next half's hc_pre, which launches both as one - where
+    // that half is certain to be the next work on the streams: the same GPU, no Engram layer between
+    bool post_waits(const Gpu& gp, int T, int tpm) const {
+        return !hs_on && gp.may_wait && T <= W && tpm < 0 && !dump && !inject && !prof && k::hc_fuses(T, g.hc, g.n_embd, hc_el()) && gp.x != nullptr;
+    }
+    bool ffn_next(const Layer& l) const {   // (the layer after l: its attention half directly after l's FFN half)
+        const Layer* n = &l + 1;
+        return &l >= L.data() && n < L.data() + L.size() && n->gpu == l.gpu && n->eg < 0;
+    }
     // A trunk layer's attention half: the hyper-connections' pre-mix, the norm, attn_core, the post-mix
     // (tensor parallel: member tpm's partial output summed over the members - sync v - before the post-mix)
     bool attention(Layer& l, Gpu& gp, int T, int64_t p0, std::string& err, int tpm = -1, unsigned v = 0) {
@@ -6081,7 +6092,9 @@ struct Model::Impl {
         const bool f8 = q8f(T), af8 = !l.ix && T <= W && gp.atf && gp.s4 != nullptr && !dump && !inject;
         const bool xa_pre = k::hc_pre(gp.x, T, g.hc, E, l.hca_fn, l.hca_scale, l.hca_base, g.eps, g.hc_eps, g.hc_mag, gp.xa,
                                       gp.post, s, l.attn_norm, g.eps, hc_el(),
-                                      q8o(f8, gp.xq, gp.xd, af8 ? gp.xq4 : nullptr, af8 ? gp.xd4 : nullptr));
+                                      q8o(f8, gp.xq, gp.xd, af8 ? gp.xq4 : nullptr, af8 ? gp.xd4 : nullptr),
+                                      gp.late.y != nullptr ? &gp.late : nullptr, tpm < 0);
+        gp.late = {};
         if (inject) {
             k::set_mix_out(nullptr);
             ref_cmp("hc_mixes", l.il, gp, gp.rl, (size_t) T * 2 * g.hc, T);
@@ -6094,7 +6107,8 @@ struct Model::Impl {
             all_reduce(tpm, gp, T, v, &l, 1);
             mark(tpm, gp, l.il, 2);
         }
-        k::hc_post_norm(gp.x, T, g.hc, E, gp.y, gp.post, l.post_attn, g.eps, s, dump || inject ? gp.cur : nullptr);
+        if (post_waits(gp, T, tpm)) gp.late = {gp.y, l.post_attn, g.eps};   // (the FFN half is next)
+        else k::hc_post_norm(gp.x, T, g.hc, E, gp.y, gp.post, l.post_attn, g.eps, s, dump || inject ? gp.cur : nullptr);
         if (dump || inject) {   // (the normed output where the read-outs look for it)
             cudaMemcpyAsync(gp.y, gp.cur, sizeof(float) * T * E, cudaMemcpyDeviceToDevice, s);
             dbg("attn_out", l.il, gp, gp.y, T, E);
@@ -8938,12 +8952,15 @@ struct Model::Impl {
         const bool ff8 = ffn_forks(l, gp, T) || ffn_partial_forks(l, gp, T);
         const bool xf_pre = k::hc_pre(gp.x, T, g.hc, E, l.hcf_fn, l.hcf_scale, l.hcf_base, g.eps, g.hc_eps, g.hc_mag, gp.xf,
                                       gp.post, s, l.ffn_norm, g.eps, hc_el(),
-                                      q8o(q8f(T), gp.xq, gp.xd, ff8 ? gp.xq4 : nullptr, ff8 ? gp.xd4 : nullptr));
+                                      q8o(q8f(T), gp.xq, gp.xd, ff8 ? gp.xq4 : nullptr, ff8 ? gp.xd4 : nullptr),
+                                      gp.late.y != nullptr ? &gp.late : nullptr, tpm < 0);
+        gp.late = {};
         dbg("ffn_norm", l.il, gp, gp.xf, T, E);
         if (inject) ref_cmp("ffn_norm", l.il, gp, gp.xf, (size_t) T * E, T);
         if (!ffn_core(l, gp, T, err, v, xf_pre)) return false;   // (tensor parallel: its sum is ffn_core's)
         (void) tpm;
-        k::hc_post_norm(gp.x, T, g.hc, E, gp.y, gp.post, l.post_ffn, g.eps, s, dump || inject ? gp.cur : nullptr);
+        if (ffn_next(l) && post_waits(gp, T, tpm)) gp.late = {gp.y, l.post_ffn, g.eps};
+        else k::hc_post_norm(gp.x, T, g.hc, E, gp.y, gp.post, l.post_ffn, g.eps, s, dump || inject ? gp.cur : nullptr);
         if (dump || inject) {
             cudaMemcpyAsync(gp.y, gp.cur, sizeof(float) * T * E, cudaMemcpyDeviceToDevice, s);
             dbg("ffn_out", l.il, gp, gp.y, T, E);
@@ -10416,6 +10433,7 @@ struct Model::Impl {
     }
     // a forward's start: the routes of the window before it settled, the sequence cut at pos0 and ids after it
     void fwd_begin(const int* ids, int n, int64_t pos0) {
+        for (Gpu& q : G) q.late = {};   // (HY4_HC_FUSE: a dropped start's)
         // (HY4_HOT: the last token window's rows before pos0 were kept - their routes count - the others are read again
         //  or were drafts not kept; this one's rows wait until the next forward or Model::answered says which are kept.
         //  No experts move here: an answer runs on one placement)
@@ -11453,6 +11471,7 @@ struct Model::Impl {
                 for (int r0 = 0; r0 < T; r0 += A) {
                     const int ts = std::min(A, T - r0);
                     Gpu gs = gp;
+                    gs.may_wait = false;
                     gs.x = gp.x + (size_t) r0 * hc * E;
                     gs.pos = gp.pos + r0;   // (its three arrays Tc apart: the sub-chunk's rows of each)
                     if (l.eg >= 0 && !engram(l, gs, ts, err, r0)) { hs_stop(false); return false; }
