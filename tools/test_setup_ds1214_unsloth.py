@@ -114,7 +114,7 @@ class NamesAndModels(unittest.TestCase):
             self.assertEqual(Q.resolve(Q.full_name("deepseek", k).upper()), ("deepseek", k))
             self.assertIn(k, maya.DS4_QUANTS)
             self.assertTrue(maya.ds4_is_1214(k) and maya.ds4_1214_ud(k))
-        self.assertEqual(Q.resolve("deepseek-1214"), ("deepseek", "1214-maya-xs"))
+        self.assertEqual(Q.resolve("deepseek-1214"), ("deepseek", Q.DS4_1214_MODEL_KEY))   # (the model: files asked)
         self.assertEqual(Q.shown("deepseek", "gguf-iq1_m"), "DeepSeek V4.1 · UD-IQ1_M")   # (1017's as before)
 
     def test_model_entries_tables_memory_and_folders(self):
@@ -215,7 +215,7 @@ class ModelsPage(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp, True)
         cat = {r["id"]: r for r in model_pull.catalog(tmp, {}, {"backend": "cuda"}, [86], other_sizes={})}
         for k in maya.DS4_1214_UD:
-            ident = f"deepseek-{k}"
+            ident = Q.setup_id("deepseek", k)
             if k in maya.DS4_BY_HAND:
                 self.assertNotIn(ident, cat)
                 continue
@@ -224,8 +224,162 @@ class ModelsPage(unittest.TestCase):
             cmd = model_pull.setup_command(ident, {})
             self.assertEqual(cmd[cmd.index("--model") + 1], Q.setup_id("deepseek", k))
             self.assertNotIn("--ds4-quant", cmd)
-        self.assertGreater(model_pull._other_sizes().get("deepseek-1214-gguf-iq1_m", 0), 280)   # (140 + 161 tables)
+        self.assertGreater(model_pull._other_sizes().get("deepseek-1214-ud-iq1_m", 0), 280)   # (140 + 161 tables)
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SideFilesFromMayasRepo(unittest.TestCase):
+    """The owner, 15 Dec 2026: for unsloth's GGUFs, the n-gram tables, vision tower and drafter the setup downloads come
+    from Maya's repo, not theirs.  The whole setup run for each variant, every download it would make captured."""
+
+    def run_setup(self, quant: str, tmp: Path) -> list:
+        got = []
+        models = tmp / "models"
+        models.mkdir(parents=True, exist_ok=True)
+
+        def offer(a, what, where, files, m):
+            got.append(("download", what, m["repo"], m["revision"], sorted(m["files"])))
+            return True
+
+        def model_step(a, d, m, announce=True):
+            got.append(("model", "model files", m["repo"], m["revision"], sorted(m["files"])))
+            d.mkdir(parents=True, exist_ok=True)
+            return [d / n for n in m["files"]]
+
+        def preflight(a, q, d, shards, m=None, **kw):
+            got.append(("preflight", q, m["repo"], m["revision"], sorted(m["files"])))
+            return True
+        a = SimpleNamespace(ds4_quant=quant, ds4_1214=False, yes=True, check=False, backend=None, models_dir=str(models),
+                            model_dir=None, download_model=True, rebuild=False, parallel=None, no_vision=False,
+                            repack=False, port=None)
+        pc = {"backend": "cuda", "gpus": [{"index": 0, "vram_gb": 24.0}]}
+        with patch.object(maya, "check_pc", return_value=pc), patch.object(maya, "mem_gb", return_value=(192.0, 180.0)), \
+                patch.object(maya, "choose_context", return_value=65536), \
+                patch.object(maya, "check_build_disk_space"), patch.object(maya, "tools_step"), \
+                patch.object(maya, "build_step", return_value={}), patch.object(maya, "mixed_builds"), \
+                patch.object(maya, "preflight_download", side_effect=preflight), \
+                patch.object(maya, "ds4_model_step", side_effect=model_step), \
+                patch.object(maya, "offer_download", side_effect=offer), \
+                patch.object(maya, "sha256_checked", return_value=True), \
+                patch.object(maya, "ds4_vision_blocker", return_value=None), \
+                patch.object(maya, "ds4_pack_step", return_value=tmp / "pack"), \
+                patch.object(maya, "ds4_pack_has_vision", return_value=True), \
+                patch.object(maya, "ds4_table_dupes", return_value=[]), \
+                patch.object(maya, "write_config_ds4", return_value=tmp / "cfg.json"), \
+                patch.object(maya, "ablate_step"), patch.object(maya.CDS, "has_drafter", return_value=False):
+            maya.set_up_ds4(a, {})
+        return got
+
+    def test_every_variant_downloads_only_its_model_files_from_unsloth(self):
+        un = manifest()["unsloth"]
+        side = un["side"]
+        for k, name in maya.DS4_1214_UD.items():
+            with self.subTest(variant=name):
+                tmp = Path(tempfile.mkdtemp())
+                self.addCleanup(shutil.rmtree, tmp, True)
+                got = self.run_setup(k, tmp)
+                q = un["quants"][name]
+                table = Path(q["table"]).name
+                theirs = [g for g in got if g[2] == un["repo"]]
+                ours = [g for g in got if g[2] == side["repo"]]
+                self.assertEqual(len(theirs) + len(ours), len(got), got)   # (no third repo)
+                for g in theirs:   # (their model files only, at the pinned revision: never their table shard)
+                    self.assertEqual(g[3], un["revision"])
+                    self.assertNotIn(table, g[4])
+                    self.assertEqual(set(g[4]), {Path(r).name for r in q["files"]} - {table})
+                    self.assertNotIn(g[0], ("download",))   # (nothing else of theirs is offered for download)
+                whats = {g[1] for g in ours if g[0] == "download"}
+                self.assertEqual(whats, {"the n-gram tables", "the DSpark drafter", "the vision tower"})
+                for g in ours:
+                    self.assertEqual(g[3], side["revision"])
+                files = {f for g in ours for f in g[4]}
+                self.assertEqual(files, {Path(r).name for part in ("tables", "drafter", "vision")
+                                         for r in side[part]["files"]})
+
+
+class Maya1214FirstAndRecommended(unittest.TestCase):
+    """The owner, 15 Dec 2026: Maya's own 1214 GGUF always on top and recommended; unsloth's below."""
+
+    def choose(self, xs: bool, prev: dict | None = None, ram: float = 512.0):
+        got = {}
+
+        def pick(t, intro, rows, d, yes):
+            got.update(rows=rows, default=d, intro=intro)
+            return d
+        real = maya.ds4_maya_published
+        xs_model = {"download_gb": 322.9, "files": {}, "sha256": {}, "repo": "peasantsmith/x", "revision": "r"}
+        with patch.object(maya, "ds4_maya_published", side_effect=lambda k: xs if k == "1214-maya-xs" else real(k)), \
+                patch.object(maya, "ds4_gguf_model", side_effect=lambda k: xs_model if k == "1214-maya-xs"
+                             else GGUF_MODEL(k)), \
+                patch.object(maya, "setup_gpus", return_value=[{"index": 0, "vram_gb": 96.0}]), \
+                patch.object(maya, "mem_gb", return_value=(ram, ram - 10)), \
+                patch.object(maya, "choose", side_effect=pick):
+            k = maya.choose_ds4_1214_quant(SimpleNamespace(yes=True, check=False), prev or {})
+        return k, got
+
+    def test_maya_xs_first_recommended_default_whatever_the_memory(self):
+        for ram in (64.0, 512.0):
+            k, got = self.choose(True, ram=ram)
+            self.assertEqual(k, "1214-maya-xs")
+            self.assertEqual(got["default"], 0)
+            self.assertEqual(got["rows"][0][0].split(" (")[0], "DeepSeek V4.1 1214 · Maya-XS")
+            self.assertEqual(got["rows"][0][1], "recommended")
+            self.assertIn("dense Q6_K", got["rows"][0][2])
+            self.assertTrue(all(r[1] is None for r in got["rows"][1:]))
+            self.assertEqual(len(got["rows"]), 1 + len(maya.DS4_1214_UD_LISTED))
+
+    def test_a_file_set_up_before_stays_the_default(self):
+        prev = {"installer": {"ds4_quant": "1214-gguf-q2_k_xl"}}
+        k, got = self.choose(True, prev=prev)
+        self.assertEqual(k, "1214-gguf-q2_k_xl")   # (by name, not listed: kept in the list on a re-run)
+        self.assertEqual(got["rows"][0][1], "recommended")   # (Maya-XS still marked)
+
+    def test_before_maya_xs_is_published(self):
+        k, got = self.choose(False, ram=192.0)
+        self.assertIn(k, maya.DS4_1214_UD_LISTED)
+        self.assertTrue(all(r[1] is None for r in got["rows"]))   # (nothing is marked recommended)
+        self.assertTrue(any("not published yet" in line for line in got["intro"]))
+
+    def test_1017_list_never_holds_a_1214_file(self):
+        rows = []
+        with patch.object(maya, "ds4_maya_published", return_value=True), \
+                patch.object(maya, "setup_gpus", return_value=[]), patch.object(maya, "mem_gb", return_value=(0.0, 0.0)), \
+                patch.object(maya.S, "gpus", return_value=[]), \
+                patch.object(maya, "ds4_gguf_model", side_effect=lambda k: {"download_gb": 100.0, "files": {}}), \
+                patch.object(maya, "choose", side_effect=lambda t, i, r, d, y: rows.extend(r) or d):
+            maya.choose_ds4_quant(SimpleNamespace(ds4_quant=None, ds4_1214=False, yes=True, check=False, backend=None),
+                                  {})
+        self.assertTrue(rows)
+        self.assertFalse(any("1214" in r[0] for r in rows), [r[0] for r in rows])
+
+    def test_model_name(self):
+        a = SimpleNamespace(model="deepseek-1214", ds4_quant=None)
+        self.assertIsNone(maya.model_option(a))
+        self.assertEqual((a.model, a.ds4_1214), (maya.DS4, True))   # (the 1214 list is asked next)
+        a = SimpleNamespace(model="DeepSeek-V4.1-Flash-1214", ds4_quant="gguf-q8")
+        self.assertIn("is a file of DeepSeek-V4.1-Flash-1017", maya.model_option(a))
+        a = SimpleNamespace(model="deepseek-1214-ud-iq3_s", ds4_quant=None)
+        self.assertIsNone(maya.model_option(a))
+        self.assertEqual(a.ds4_quant, "1214-gguf-iq3_s")
+
+    def test_models_page_section(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        xs = {"download_gb": 322.9}
+        with patch.object(model_pull, "_ds4_1214_download", side_effect=lambda k: xs if k == "1214-maya-xs" else None):
+            cat = model_pull.catalog(tmp, {}, {"backend": "cuda"}, [86], other_sizes={})
+        sec = [r for r in cat if r.get("section") == model_pull.DS4_1214_SECTION]
+        self.assertEqual(sec[0]["id"], "deepseek-1214-maya-xs")
+        self.assertTrue(sec[0]["recommended"])
+        self.assertEqual({r["group"] for r in sec[1:]}, {"other"})
+        self.assertFalse(any(r.get("recommended") for r in sec[1:]))
+        self.assertFalse(any("1214" in r["name"] for r in cat if r.get("section") != model_pull.DS4_1214_SECTION))
+        js = (ROOT / "serve" / "web" / "models.js").read_text(encoding="utf-8")
+        self.assertIn('c.section === "deepseek-1214"', js)
+        self.assertIn("<b class=\"mdl-add__group\">DeepSeek-V4.1-Flash-1214</b>", js)
+
+
+GGUF_MODEL = maya.ds4_gguf_model
