@@ -612,6 +612,131 @@ void mv_heads_rows(int type, std::mt19937& rng) {
     }
 }
 
+#if defined(MAYA_IQ_TC_WIDE_FORMS) && !defined(MAYA_USE_HIP)
+// MAYA_IQ_TC_WIDE: the prompt sets' gate / up and down, the wide loads on vs off, every output bit; the matrices on 8
+// bytes (the wide form takes them) and 4 bytes past it (it must leave them to the loads as before)
+void tc_wide_forms(std::mt19937& rng) {
+    int dev = 0, major = 0, minor = 0;
+    CU(cudaGetDevice(&dev));
+    CU(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev));
+    CU(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev));
+    const std::vector<int> rows = {70, 40, 17, 64, 100};   // (an expert's rows: all past the light kernels', one block and two)
+    const int n_exp = (int) rows.size();
+    std::vector<int> bounds(1, 0);
+    for (int r : rows) bounds.push_back(bounds.back() + r);
+    const int N = bounds.back();
+    struct Shape {
+        int type, E, F, off, sets;   // (sets: how many of the two the wide form takes)
+    } shapes[] = {{iq::kIQ2_XXS, 1536, 1536, 0, 2}, {iq::kIQ3_XXS, 1536, 1536, 0, 2}, {iq::kIQ2_XXS, 512, 256, 0, 2},
+                  {iq::kIQ2_XXS, 256, 512, 0, 2},   {iq::kIQ3_XXS, 512, 256, 0, 1},   {iq::kIQ3_XXS, 256, 512, 0, 1},
+                  {iq::kIQ2_XXS, 512, 512, 4, 0},   {iq::kIQ3_XXS, 512, 512, 4, 0}};
+    // (IQ3_XXS's rows of 256 values are 98 bytes, no multiple of 4: that set keeps the loads as before)
+    std::uniform_real_distribution<float> sc(0.0005f, 0.004f);
+    auto fill = [&](int type, int k, uint8_t* row) {   // (random_k with a scale of its own a block)
+        random_k(type, k, row, rng);
+        for (int b = 0; b < k / iq::block_values(type); ++b) {
+            const uint16_t d = f2h(sc(rng));
+            std::memcpy(row + (size_t) b * iq::block_bytes(type), &d, 2);
+        }
+    };
+    cudaStream_t s;
+    CU(cudaStreamCreate(&s));
+    for (const Shape& z : shapes) {
+        const size_t rg = iq::row_bytes(z.type, z.E), rd = iq::row_bytes(z.type, z.F), gb = rg * z.F, db = rd * z.E;
+        const size_t blob = (2 * gb + db + 7) / 8 * 8;
+        std::vector<uint8_t> host(blob * n_exp);
+        for (int e = 0; e < n_exp; ++e) {
+            uint8_t* b = host.data() + (size_t) e * blob;
+            for (int r = 0; r < 2 * z.F; ++r) fill(z.type, z.E, b + (size_t) r * rg);
+            for (int r = 0; r < z.E; ++r) fill(z.type, z.F, b + 2 * gb + (size_t) r * rd);
+        }
+        std::vector<float> x((size_t) N * z.E);
+        std::normal_distribution<float> nx(0.0f, 1.0f);
+        for (float& v : x) v = nx(rng);
+        std::vector<int> idx((size_t) N);
+        for (int i = 0; i < N; ++i) idx[(size_t) i] = (i * 7) % N;
+        uint8_t* dw;
+        float *dx, *dy;
+        uint16_t* dh;
+        int *db_, *di;
+        CU(cudaMalloc(&dw, host.size() + 8));
+        CU(cudaMalloc(&dx, sizeof(float) * x.size()));
+        CU(cudaMalloc(&dy, sizeof(float) * N * z.E));
+        CU(cudaMalloc(&dh, sizeof(uint16_t) * N * z.F));
+        CU(cudaMalloc(&db_, sizeof(int) * bounds.size()));
+        CU(cudaMalloc(&di, sizeof(int) * N));
+        CU(cudaMemcpy(dw + z.off, host.data(), host.size(), cudaMemcpyHostToDevice));
+        CU(cudaMemcpy(dx, x.data(), sizeof(float) * x.size(), cudaMemcpyHostToDevice));
+        CU(cudaMemcpy(db_, bounds.data(), sizeof(int) * bounds.size(), cudaMemcpyHostToDevice));
+        CU(cudaMemcpy(di, idx.data(), sizeof(int) * N, cudaMemcpyHostToDevice));
+        std::vector<uint16_t> h[2];
+        std::vector<float> y[2];
+        long long sets[2];
+        for (int on = 0; on < 2; ++on) {
+            iq::set_tc_wide(on);
+            const long long before = iq::tc_wide_sets();
+            CU(cudaMemset(dh, 0xff, sizeof(uint16_t) * N * z.F));
+            CU(cudaMemset(dy, 0xff, sizeof(float) * N * z.E));
+            iq::SetArgs a;
+            a.wbase = dw + z.off;
+            a.stride = blob;
+            a.tr[0] = 0;
+            a.tr[1] = gb;
+            a.tr[2] = 2 * gb;
+            a.bounds = db_;
+            a.max_rows = 100;
+            a.n_exp = n_exp;
+            a.n_embd = z.E;
+            a.n_ff = z.F;
+            a.limit = 10.0f;
+            a.xf = dx;
+            a.idx = di;
+            a.ldx = z.E;
+            a.h = dh;
+            a.ldo = z.F;
+            a.tg = a.td = z.type;
+            CHECK(iq::set_gate_up(a, s));
+            iq::SetArgs d = a;
+            d.xf = nullptr;
+            d.idx = nullptr;
+            d.xh = dh;
+            d.ldx = z.F;
+            d.h = nullptr;
+            d.y = dy;
+            d.ldo = z.E;
+            CHECK(iq::set_down(d, s));
+            CU(cudaStreamSynchronize(s));
+            h[on].resize((size_t) N * z.F);
+            y[on].resize((size_t) N * z.E);
+            CU(cudaMemcpy(h[on].data(), dh, sizeof(uint16_t) * h[on].size(), cudaMemcpyDeviceToHost));
+            CU(cudaMemcpy(y[on].data(), dy, sizeof(float) * y[on].size(), cudaMemcpyDeviceToHost));
+            sets[on] = iq::tc_wide_sets() - before;
+        }
+        iq::set_tc_wide(-1);
+        size_t diff = 0, zero = 0;
+        for (size_t i = 0; i < h[0].size(); ++i) diff += h[0][i] != h[1][i];
+        for (size_t i = 0; i < y[0].size(); ++i) {
+            diff += std::memcmp(&y[0][i], &y[1][i], 4) != 0;
+            zero += y[0][i] == 0.0f || !std::isfinite(y[0][i]);
+        }
+        std::printf("  prompt sets, %s %d x %d, %d bytes past 8: MAYA_IQ_TC_WIDE on vs off: %zu of %zu values differ, %lld sets "
+                    "on the wide loads\n", iq::name(z.type), z.E, z.F, z.off, diff, h[0].size() + y[0].size(), sets[1]);
+        CHECK(diff == 0);
+        CHECK(zero < y[0].size() / 100);   // (real sums, not a buffer nothing wrote)
+        CHECK(sets[0] == 0);
+        CHECK(sets[1] <= z.sets);
+        if (major == 8 && minor == 6 && std::getenv("DS4_IQ_TC_RM") == nullptr) CHECK(sets[1] == z.sets);
+        cudaFree(dw);
+        cudaFree(dx);
+        cudaFree(dy);
+        cudaFree(dh);
+        cudaFree(db_);
+        cudaFree(di);
+    }
+    cudaStreamDestroy(s);
+}
+#endif
+
 #if defined(MAYA_IQ_MV1_FORMS) && !defined(MAYA_USE_HIP)
 // MAYA_IQ_MV1: one column's GEMVs, the forms on vs off, every output bit: the matrices through mv (one job and two), the
 // short heads through mv_heads, the matrix at offsets 0, 2, 4 and 6 from an 8-byte boundary (mv takes the Q8_0 form at 0
@@ -894,6 +1019,12 @@ int main() {
     {
         std::mt19937 rng2(7);   // (its own draws: the cases after it keep theirs)
         mv1_forms(rng2);
+    }
+#endif
+#if defined(MAYA_IQ_TC_WIDE_FORMS) && !defined(MAYA_USE_HIP)
+    {
+        std::mt19937 rng2(7);   // (its own draws: the cases after it keep theirs)
+        tc_wide_forms(rng2);
     }
 #endif
     // the lower-bit types (gate = up = down a layer): the same three forms

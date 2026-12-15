@@ -181,6 +181,12 @@ void set_mv_rows(int on);
 /// (tests) one column's GEMV forms (MAYA_IQ_MV1, the same bits): 1 / 0 on / off whatever the environment, -1 back to it
 void set_mv1(int on);
 #endif
+#if defined(MAYA_IQ_TC_WIDE_FORMS) && !defined(MAYA_USE_HIP)
+/// (tests) the prompt sets' wide loads (MAYA_IQ_TC_WIDE, the same bits): 1 / 0 on / off whatever the environment, -1 back
+/// to it; and how many sets have run on them since the start
+void set_tc_wide(int on);
+long long tc_wide_sets();
+#endif
 /// (tests) whether mv_heads packs short rows on the current GPU now (set_mv_rows, else MAYA_IQ_MV_RW, else gfx1100)
 bool mv_rows_on();
 
