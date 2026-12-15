@@ -3016,7 +3016,7 @@ class Q4xCheck(unittest.TestCase):
     def test_the_hot_experts_file_is_kept_until_a_calibration(self):
         """maya-hy4's HY4_HOT (on by default) places a start's experts in VRAM by scores the first start learns and
         the starts after only read: a file a model in the data folder (not in the model's download), named by the
-        model's folder; --speed-calibration drops this model's file alone, so its run learns it again."""
+        model's folder; --speed-calibration drops this model's file alone: the shipped scores again, else learned again."""
         import serve.server as SV
         with tempfile.TemporaryDirectory() as t:
             root = Path(t)
@@ -3038,8 +3038,9 @@ class Q4xCheck(unittest.TestCase):
             self.assertFalse(mine.exists())
             self.assertTrue(other.exists())
             self.assertEqual(len(said), 1)
+            self.assertIn("learned again", said[0])
             # the scores Maya ships (data/hy4-hot-seed, a file a size): HY4_HOT_SEED where there is one - a layout's
-            # folder takes its size's; --speed-calibration leaves an empty file (this PC's own: the seed is not read)
+            # folder takes its size's; --speed-calibration removes this PC's own file, learned or empty (the seed is read)
             seeds = root / "seeds"
             seeds.mkdir()
             (seeds / "hy4-expert-hot-Hy4-Flash-Maya-XS.bin").write_bytes(b"HY4HOT1\0")
@@ -3057,9 +3058,16 @@ class Q4xCheck(unittest.TestCase):
                 self.assertIsNone(SV.hy4_hot_seed(own))
                 own["installer"] = {"family": "qwen", "quant": "Hy4-Flash-Maya-XS"}
                 self.assertIsNone(SV.hy4_hot_seed(own))
-                with patch.object(maya, "ROOT", root), patch.object(maya, "ok", said.append):
-                    maya.hot_forget(c)
-                self.assertEqual(mine.read_bytes(), b"")
+                for own_file in (b"HY4HOT1\0", b""):
+                    mine.write_bytes(own_file)
+                    said.clear()
+                    with patch.object(maya, "ROOT", root), patch.object(maya, "ok", said.append):
+                        maya.hot_forget(c)
+                        maya.hot_forget(c)                     # (none left: nothing said)
+                    self.assertFalse(mine.exists())
+                    self.assertEqual(len(said), 1)
+                    self.assertIn("ships for this model are used again", said[0])
+                self.assertTrue(other.exists())
 
     def test_nothing_to_decide_or_unfinished(self):
         with tempfile.TemporaryDirectory() as t:

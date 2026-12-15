@@ -7878,22 +7878,21 @@ def route_forget() -> None:
 def hot_forget(cfg: dict) -> None:
     """--speed-calibration: maya-hy4's HY4_HOT scores for this config's model (data/hy4-expert-hot-<model>.bin: which
     experts a start places in VRAM, kept as they are between calibrations so that every start begins the same) are
-    dropped - the next run learns them again from its answers (the CPU lane check's run below, else the next start).
-    Where Maya ships scores for the model (data/hy4-hot-seed) the file is left empty instead: the engine reads the
-    shipped scores only where there is no file."""
+    dropped.  Where Maya ships scores for the model (data/hy4-hot-seed) the starts after use those again: the run below
+    asks one question over and over, and scores learned from it alone place the experts worse for every other one.
+    Elsewhere the next run learns them again from its answers (the CPU lane check's run below, else the next start)."""
     sys.path.insert(0, str(ROOT))
     import serve.server as SV
     path = ROOT / "data" / SV.hy4_hot_file(cfg).name
     try:
-        if SV.hy4_hot_seed(cfg) is not None:
-            path.write_bytes(b"")        # (this PC's own, none learned yet: the shipped scores are not read)
-        else:
-            path.unlink()
-        ok("the experts a start places in VRAM (HY4_HOT's scores) are learned again from the next answers")
+        path.unlink()
+        ok("the experts a start places in VRAM (HY4_HOT's scores): " +
+           ("this PC's own file removed, the ones Maya ships for this model are used again"
+            if SV.hy4_hot_seed(cfg) is not None else "learned again from the next answers"))
     except FileNotFoundError:
         pass
     except OSError as e:
-        warn(f"{path} could not be removed ({e}): delete it by hand to learn the experts in VRAM again")
+        warn(f"{path} could not be removed ({e}): delete it by hand to place the experts in VRAM anew")
 
 
 def route_prompts(tdir: Path, n: int) -> list[str]:
@@ -8077,7 +8076,7 @@ def speed_calibration(cfg_path: Path, why: str = "") -> bool:
         return False
     if config_family(cfg) == "hy4":
         route_forget()                                 # (the prompt route's rates: measured again too)
-        hot_forget(cfg)                                # (... and the experts a start places in VRAM: learned again)
+        hot_forget(cfg)                                # (... and the experts a start places in VRAM: the shipped ones, else learned again)
         if hy4_engine_drafting(cfg):                   # (--drafting auto / on: the engine's start measures it)
             draft_forget()
             inst, env = cfg.setdefault("installer", {}), cfg.get("env") or {}

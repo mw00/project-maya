@@ -818,7 +818,7 @@ struct Model::Impl {
     // drafting on or off, the same answers.  A start places each layer's highest scored experts in VRAM by the scores
     // of `file` (else Options::profile's most routed, else the first ones).  The file is frozen: written only by a
     // start that found none (it learns from its answers, written with the profile after each) or that is asked to
-    // learn (HY4_HOT_LEARN=1; maya --speed-calibration removes the file) - so every start of a PC begins as the one
+    // learn (HY4_HOT_LEARN=1; maya --speed-calibration removes it) - so every start of a PC begins as the one
     // before and the same requests give the same tokens.  Which experts the GPU computes moves the sums' rounding, so
     // the text differs from without it (measured: no further from the full model).  Off where it has nothing to move
     // (no layer with experts both in VRAM and on the CPU lane); tensor parallel: asked for only (HY4_HOT=1: its start
@@ -5374,8 +5374,8 @@ struct Model::Impl {
             info.push_back(buf);
             // (the file: frozen - read, kept as it is - or learned by this start, written after each answer)
             const std::string kept = hot.learn ? "; learned by this start, kept in " + hot.file + " for the next ones"
-                                     : hot.loaded ? std::string("; its file kept as it is (HY4_HOT_LEARN=1 or maya "
-                                                                "--speed-calibration learns it again)")
+                                     : hot.loaded ? std::string("; its file kept as it is (HY4_HOT_LEARN=1 "
+                                                                "learns it again)")
                                                   : std::string();
             if (hot.on && tp > 1) {
                 std::snprintf(buf, sizeof buf, "INFO HY4_HOT: tensor parallel places the experts in VRAM at the start (by "
@@ -8123,8 +8123,8 @@ struct Model::Impl {
         };
         if (!hot.file.empty()) hot.loaded = read_scores(hot.file);
         // (HY4_HOT_SEED: the scores Maya ships for this model - used where this PC has no file of its own yet, so a
-        //  first start places the experts as every start after it; a file here, even an empty one - maya
-        //  --speed-calibration leaves it - is this PC's own, and the seed is not read)
+        //  first start places the experts as every start after it; a file here, even an empty one (maya
+        //  --speed-calibration left one up to v1.2.11), is this PC's own, and the seed is not read)
         const char* seed = std::getenv("HY4_HOT_SEED");
         if (!hot.loaded && seed && *seed && !hot.file.empty() && !std::ifstream(hot.file, std::ios::binary).good()) {
             hot.loaded = hot.seeded = read_scores(seed);
