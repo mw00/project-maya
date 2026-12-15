@@ -76,13 +76,12 @@ class DeepSeek1214NamingAndAliases(unittest.TestCase):
         for alias in (
             "deepseek-1214-maya-xs",
             "DeepSeek-V4.1-Flash-1214-Maya-XS",
-            "deepseek-v4.1-flash-1214",
-            "deepseek-v4.1-1214",
-            "deepseek-1214",
-            "ds1214",
             "ds1214-maya-xs",
         ):
             self.assertEqual(Q.resolve(alias), ("deepseek", "1214-maya-xs"), alias)
+        # the model by its own names: the model, its files asked - Maya-XS first and recommended (the owner, 15 Dec)
+        for alias in ("deepseek-v4.1-flash-1214", "deepseek-v4.1-1214", "deepseek-1214", "ds1214"):
+            self.assertEqual(Q.resolve(alias), ("deepseek", Q.DS4_1214_MODEL_KEY), alias)
 
     def test_1017_names_and_configs_untouched(self):
         self.assertEqual(Q.full_name("deepseek", "maya-xs"), "DeepSeek-V4.1-Flash-1017-Maya-XS")

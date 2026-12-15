@@ -446,10 +446,11 @@ DS4_1214_UD_QUANTS = tuple(("deepseek", f"1214-gguf-{k}", n, f"deepseek-1214-{n.
     ("q8", "UD-Q8_K_XL"), ("q4", "UD-Q4_K_XL"), ("iq1_s", "UD-IQ1_S"), ("iq1_m", "UD-IQ1_M"), ("iq2_xxs", "UD-IQ2_XXS"),
     ("q2_k_xl", "UD-Q2_K_XL"), ("iq3_xxs", "UD-IQ3_XXS"), ("iq3_s", "UD-IQ3_S"), ("q3_k_xl", "UD-Q3_K_XL")))
 DS4_1214_QUANTS = ("1214-maya-xs",) + tuple(k for _, k, _, _ in DS4_1214_UD_QUANTS)
-DS4_1214_ALIASES = (
-    "deepseek-v4.1-flash-1214", "deepseek-v4.1-1214", "deepseek-1214", "ds1214",
-    "deepseek-v4.1-flash-1214-maya-xs", "deepseek-v4.1-1214-maya-xs", "ds1214-maya-xs",
-)
+# DeepSeek-V4.1-Flash-1214 by the model's own names: the model, its files then asked (Maya-XS on top, recommended -
+# maya.choose_ds4_1214_quant); resolve gives it as ("deepseek", DS4_1214_MODEL_KEY).  By Maya-XS's names: Maya-XS
+DS4_1214_MODEL_KEY = "1214"
+DS4_1214_MODEL_ALIASES = ("deepseek-v4.1-flash-1214", "deepseek-v4.1-1214", "deepseek-1214", "ds1214")
+DS4_1214_ALIASES = ("deepseek-v4.1-flash-1214-maya-xs", "deepseek-v4.1-1214-maya-xs", "ds1214-maya-xs")
 MODEL_KEY = {("deepseek", "1214-maya-xs"): DS4_1214}
 SHOWN_KEY = {("deepseek", "1214-maya-xs"): DS4_1214_SHOWN,
              **{(f, k): DS4_1214_SHOWN for f, k, _, _ in DS4_1214_UD_QUANTS},
@@ -563,6 +564,8 @@ def resolve(name: str, glm_downloads=()) -> tuple | None:
             return "glm", k
     if low in DS4_1214_ALIASES:
         return "deepseek", "1214-maya-xs"
+    if low in DS4_1214_MODEL_ALIASES:                  # (the 1214 model itself: its files asked)
+        return "deepseek", DS4_1214_MODEL_KEY
     for f, k, _, i in DS4_1214_UD_QUANTS:              # (unsloth's 1214 GGUFs: their setup ids and full names)
         if low in (i, full_name(f, k).lower()):
             return f, k

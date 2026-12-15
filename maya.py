@@ -3129,15 +3129,14 @@ def choose_family(a, prev: dict) -> str:
     if was1214 or xs1214 or ds4_1214_ud_offered():
         at = keys.index("deepseek")
         rows.insert(at, (DS4_1214, None,
-                         "DeepSeek's DeepSeek-V4.1-Flash-1214 (748B) in Maya's own Maya-XS GGUF quant (5-shard split "
-                         "with Q6_K n-gram tables, 2-bit DSpark drafter, BF16 vision tower; ~121 GB in memory; "
-                         "NVIDIA from V100 on or AMD, Linux or Windows; 1M context, parallel tool calls)." if xs1214 and
-                         not ds4_1214_ud_offered() else
-                         "DeepSeek's DeepSeek-V4.1-Flash-1214 (748B): " + ("Maya's own Maya-XS GGUF quant or " if xs1214
-                                                                           else "") +
-                         "unsloth's GGUFs (" + ", ".join(DS4_1214_UD[k] for k in DS4_1214_UD_LISTED) + "), each with "
-                         "Maya's Q6_K n-gram tables, 2-bit DSpark drafter and BF16 vision tower; NVIDIA from V100 on "
-                         "or AMD, Linux or Windows; 1M context, parallel tool calls."))
+                         "DeepSeek's DeepSeek-V4.1-Flash-1214 (748B), the newer checkpoint: " +
+                         ("Maya's own Maya-XS GGUF quant (recommended; ~121 GB in memory)" +
+                          (", or unsloth's GGUFs (" + ", ".join(DS4_1214_UD[k] for k in DS4_1214_UD_LISTED) + ")"
+                           if ds4_1214_ud_offered() else "") if xs1214 else
+                          "unsloth's GGUFs (" + ", ".join(DS4_1214_UD[k] for k in DS4_1214_UD_LISTED) + ") - Maya's "
+                          "own Maya-XS joins the list, recommended, once it is published") +
+                         "; Maya's Q6_K n-gram tables, 2-bit DSpark drafter and BF16 vision tower with each; NVIDIA "
+                         "from V100 on or AMD, Linux or Windows; 1M context, parallel tool calls."))
         keys = keys[:at] + ("deepseek-1214",) + keys[at:]
     if default == "ik2" and prev and not Q.is_ik2_mini(prev):
         default = "ik2-small"                          # (Inkling-2-Small set up before: its row)
@@ -9455,10 +9454,14 @@ def ds4_1214_tables_step(a, d: Path, models: Path) -> Path | None:
 
 
 def choose_ds4_1214_quant(a, prev: dict) -> str:
-    """DeepSeek-V4.1-Flash-1214's files: Maya's Maya-XS (once published) and unsloth's GGUFs the list shows
-    (DS4_1214_UD_LISTED; one set up before too), the largest that fits this PC's VRAM + RAM recommended."""
+    """DeepSeek-V4.1-Flash-1214's files: Maya's Maya-XS first, recommended and the default whatever the PC (the owner,
+    15 Dec 2026), then unsloth's GGUFs the list shows (DS4_1214_UD_LISTED; one set up before too).  A PC with another
+    1214 file set up keeps it as the default (Maya-XS still marked recommended).  Before Maya-XS is published: unsloth's
+    alone, none marked, the default the largest that fits this PC's VRAM + RAM (fit_recommendation), and a line that
+    says Maya-XS comes."""
     before = (prev.get("installer") or {}).get("ds4_quant")
-    keys = (["1214-maya-xs"] if ds4_maya_published("1214-maya-xs") else []) + ds4_1214_ud_offered()
+    xs = ds4_maya_published("1214-maya-xs")
+    keys = (["1214-maya-xs"] if xs else []) + ds4_1214_ud_offered()
     if before in DS4_1214_QUANTS and before not in keys:   # (set up before: kept in the list)
         keys.append(before)
     if not keys:
@@ -9471,13 +9474,14 @@ def choose_ds4_1214_quant(a, prev: dict) -> str:
     except Exception:  # noqa: BLE001 - the RAM does not read: the usual pick
         ram = 0.0
     sizes = {k: ds4_memory_gb(k) for k in keys}
-    rec = fit_recommendation(sizes, gpus, ram, ds4_kv_gb(DS4_DEFAULT_CONTEXT, len(gpus)), None)
+    rec = "1214-maya-xs" if xs else None
+    fits = fit_recommendation(sizes, gpus, ram, ds4_kv_gb(DS4_DEFAULT_CONTEXT, len(gpus)), None)
     tables = ds4_1214_tables_gb()
     rows = []
     for k in keys:
         if k == "1214-maya-xs":
-            gb, about = ds4_gguf_model(k)["download_gb"], ("Maya's own quant: experts in ~1.6 bits, dense Q8_0, n-gram "
-                                                            "tables Q6_K, ~121 GB in memory")
+            gb, about = ds4_gguf_model(k)["download_gb"], ("Maya's own quant: experts in ~1.6 bits, dense Q6_K, n-gram "
+                                                            "tables Q6_K, its own 2-bit drafter, ~121 GB in memory")
         else:
             mk = ds4_gguf_model(k)
             gb = mk["download_gb"] - mk["files"].get(ds4_own_table(k) or "", 0) / 1e9 + tables
@@ -9485,11 +9489,12 @@ def choose_ds4_1214_quant(a, prev: dict) -> str:
                      f"{sizes[k]:.0f} GB of VRAM + RAM hold it, plus Maya's {tables:.0f} GB of n-gram tables read from "
                      "the SSD")
         rows.append((Q.shown("deepseek", k, gb), "recommended" if k == rec else None, about))
-    default = before if before in keys else rec
-    return keys[choose(f"Which files of {DS4_1214}?", ["The GGUFs run on any NVIDIA GPU from Volta (V100) on and on AMD, "
-                                                       "whatever the memory: the experts that do not fit in VRAM are "
-                                                       "read from RAM and the SSD."], rows, keys.index(default),
-                       a.yes or a.check)]
+    default = before if before in keys else rec or fits
+    intro = ["The GGUFs run on any NVIDIA GPU from Volta (V100) on and on AMD, whatever the memory: the experts that do "
+             "not fit in VRAM are read from RAM and the SSD."]
+    if not xs:
+        intro.append("Maya's own Maya-XS (~121 GB in memory) is not published yet: run the setup again once it is.")
+    return keys[choose(f"Which files of {DS4_1214}?", intro, rows, keys.index(default), a.yes or a.check)]
 
 
 def _ds4_pin_ready(revision: str | None, files: dict | None) -> bool:
@@ -9540,7 +9545,7 @@ def ds4_gguf_model(quant: str) -> dict:
         if not _ds4_pin_ready(man.get("revision"), q.get("files")):
             fail(f"{DS4_1214} {DS4_QUANTS[quant]} is not pinned yet (placeholders in {DS4_1214_MANIFEST.name})",
                  "run tools/ds4/fill_ds1214_pins.py after the Hugging Face upload")
-        about = f"{DS4_1214} {DS4_QUANTS[quant]}, Maya's quant ({q.get('about', 'experts IQ1_S, dense Q8_0, n-gram Q6_K')})"
+        about = f"{DS4_1214} {DS4_QUANTS[quant]}, Maya's quant ({q.get('about', 'experts IQ1_S, dense Q6_K, n-gram Q6_K')})"
         files = {Path(k).name: v for k, v in q["files"].items()}
         return {"about": about, "format": "ds4-gguf", "repo": man["repo"], "revision": man["revision"],
                 "folder": DS4_QUANTS[quant],
@@ -9982,7 +9987,7 @@ def choose_ds4_quant(a, prev: dict) -> str:
     if getattr(a, "ds4_1214", False):
         return choose_ds4_1214_quant(a, prev)          # (DeepSeek-V4.1-Flash-1214's files: its own list)
     hip = getattr(a, "backend", None) == "hip"
-    maya = [k for k in DS4_MAYA if ds4_maya_published(k)]
+    maya = [k for k in DS4_MAYA if ds4_maya_published(k) and not ds4_is_1214(k)]   # (1214's: its own list)
     # the EXL3 quants where they run: NVIDIA V100 or newer (compute capability 7.0+), and AMD (as GLM's EXL3 quants
     # there) - a PC whose NVIDIA GPUs are all older is not offered them (nvidia-smi silent: offered, the
     # PC check says)
@@ -10019,7 +10024,7 @@ def choose_ds4_quant(a, prev: dict) -> str:
     for k in ("exl3-3.5", "exl3-2.25"):   # (each one's whole download, from its own manifest)
         if k in keys:
             gb[k] = ds4_model(k)["download_gb"]
-    about = {"1214-maya-xs": "DeepSeek-V4.1-Flash-1214 Maya-XS: experts in ~1.6 bits, dense Q8_0, n-gram tables Q6_K "
+    about = {"1214-maya-xs": "DeepSeek-V4.1-Flash-1214 Maya-XS: experts in ~1.6 bits, dense Q6_K, n-gram tables Q6_K "
                              "(5-shard split), ~121 GB in memory",
              "maya-s": "Maya's quant: experts in 2-3 bits, the most of it in memory",
              "maya-m": "Maya's quant: experts in 3.4 bits, closer to the original",
@@ -15247,6 +15252,12 @@ def model_option(a) -> str | None:
         a.model = LING
         if key is not None:
             a.ling_quant = key
+        return None
+    if family == "deepseek" and key == Q.DS4_1214_MODEL_KEY:   # (DeepSeek-V4.1-Flash-1214 by its name: its own list)
+        given = getattr(a, "ds4_quant", None)
+        if given and not ds4_is_1214(given):
+            return (f"--model {a.model} is {DS4_1214}, but --ds4-quant {given} is a file of {DS4}: give one of them")
+        a.model, a.ds4_1214 = DS4, True
         return None
     a.model, flag = {"deepseek": (DS4, "ds4_quant"), "hy4": (HY4, "hy4_quant")}.get(family, (MM3, "mm3_quant"))
     if key is not None:
