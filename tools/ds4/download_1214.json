@@ -2,7 +2,7 @@
  "_": "DeepSeek-V4.1-Flash-1214 Maya GGUFs for maya-ds4 (peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF): 5-shard split (3 model shards + 2 Q6_K n-gram table shards from Maya's own repo), 2-bit DSpark drafter (IQ2_XXS experts, Q8_0 dense), and BF16 vision tower. Run tools/ds4/fill_ds1214_pins.py after the Hugging Face upload to fill revision, sizes, and sha256.",
  "name": "DeepSeek-V4.1-Flash-1214",
  "repo": "peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF",
- "revision": "TBD_FILL_WITH_fill_ds1214_pins",
+ "revision": "9dbf14420b720360071e6bec6acfe9bdd907cc8b",
  "license": "MIT",
  "quants": {
   "Maya-XS": {
@@ -10,8 +10,8 @@
    "memory_gb": 121,
    "files": {
     "Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00001-of-00005.gguf": [
-     0,
-     "TBD"
+     47592530496,
+     "f563b570cbb5d140608b58e0fdcda1c3925c160e898da80ee5ee400e8f1eea76"
     ],
     "Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00002-of-00005.gguf": [
      0,
@@ -23,11 +23,11 @@
     ],
     "Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00004-of-00005.gguf": [
      80641295472,
-     "TBD"
+     "eb5522d10145c7fe7a292fd80d192d04695405ad875e17c33d224395d366d20a"
     ],
     "Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00005-of-00005.gguf": [
      80643503412,
-     "TBD"
+     "f8312f9dbc60ce6442840e0dc6c3bb34c8d57b7d171d5fffc0e68a0a8d81f72c"
     ]
    },
    "drafter": {
@@ -35,12 +35,12 @@
     "json": "dspark-xs2.json",
     "files": {
      "dspark/dspark-xs2.bin": [
-      0,
-      "TBD"
+      4251725568,
+      "eaed5796673b77b0b59fec15c05fa29e85dbecebbe6c8251cad0cf51043e8b9b"
      ],
      "dspark/dspark-xs2.json": [
-      0,
-      "TBD"
+      99146,
+      "56d47ad12d6548a8d3d50a79be96451411f18d5b77064de7b8544bb2da22988f"
      ]
     }
    }
@@ -50,12 +50,12 @@
   "_": "DeepSeek-V4.1-Flash-1214's vision tower (BF16, pre-packed from DeepSeek's checkpoint into vision.bin + vision.json in Maya's repo).",
   "files": {
    "vision/vision.bin": [
-    0,
-    "TBD"
+    970536960,
+    "7933b9cc8c44b3965e3cdf627e7060ab7354c19b053333547241ba92d011b359"
    ],
    "vision/vision.json": [
-    0,
-    "TBD"
+    19786,
+    "fa968b76e39e749f7d4a7095eaaceb2b9f38ac1a1844fa77521a6d76c7bdaedb"
    ]
   }
  },
