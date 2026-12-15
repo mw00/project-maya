@@ -13,9 +13,9 @@ Maya's own DeepSeek engine (`maya-ds4`) runs on a discrete Intel Arc card under 
 
     START-MAYA.bat --backend intel --model deepseek-1214-maya-xs
 
-- **Files:** Maya-XS (DeepSeek-V4.1-Flash-1214, and the 1017 one): the routed experts in about 1.6 bits, the dense weights
+- **Files:** DeepSeek-V4.1-Flash-1214 Maya-XS: the routed experts in about 1.6 bits, the dense weights
   Q6_K / Q8_0, the n-gram (Engram) tables Q6_K, with the DSpark drafter and the vision tower - about 283 GB on an NVMe SSD.
-  Other quants of DeepSeek, unsloth's included, need an NVIDIA or AMD GPU for now.
+  Other quants of DeepSeek (the 1017 Maya sizes and unsloth's included) need an NVIDIA or AMD GPU for now.
 - **What it needs:** a discrete Arc card (A- or B-series; tested by us on one Arc B580 12 GB), Intel's oneAPI DPC++
   compiler (oneMKL from the same installer is optional), and RAM: the dense weights and the cache sit on the card, the
   experts in RAM as far as it holds them and on the SSD for the rest, so it starts with 64 GB of RAM - slower with less.
@@ -25,8 +25,8 @@ Maya's own DeepSeek engine (`maya-ds4`) runs on a discrete Intel Arc card under 
   Intel a verify window's sums are not yet the token path's bit for bit, so either can change a greedy answer.
 - **First answer:** after an install the driver compiles the engine's GPU programs once, during the first answer (10-15
   minutes on a B580; the setup says so); later starts take seconds.
-- **Speed:** with 64 GB of RAM most experts come from the SSD while the model answers, so the SSD sets the speed; a PC
-  that holds the experts in RAM is much faster.
+- **Speed:** with 64 GB of RAM most experts come from the SSD while the model answers, so the SSD sets the speed; with more
+  RAM fewer experts are read from the SSD.
 - **Not yet:** Linux through WSL2 (the engine builds and its kernel tests pass there, a whole-model run does not work yet),
   more than one Intel GPU, and EXL3 quants (their kernels pass their tests on the B580; a whole EXL3 model has not been run
   on Intel yet).

@@ -1736,11 +1736,11 @@ INTEL_MODELS_ONLY = (f"Maya's Intel backend runs {IK2_SHOWN}, {QWEN4_SHOWN}, and
                      f"{Q.shown('hy4', 'maya-xs')} and {Q.SHOWN['deepseek']} Maya-XS (Windows) as experiments, only for now (a "
                      f"discrete Arc card, one GPU): set it up with --model {IK2_MODEL_NAME}, --model "
                      f"{Q4S.setup_id(Q4S.DEFAULT_QUANT)}, --model {INTEL_GLM_ID}, --model {Q.setup_id('hy4', 'maya-xs')} "
-                     f"or --model {Q.setup_id('deepseek', 'maya-xs')}")
-# DeepSeek-V4.1-Flash on Intel (maya-ds4's SYCL build): the quants Maya's team has run on an Arc card - its GGUF Maya-XS
-# (1214 and 1017: experts IQ1_S, dense Q6_K / Q8_0, Q6_K n-gram tables) and turboderp's EXL3 at 2.25 bits, the smallest
-# EXL3 - on a B580 12 GB, Windows and WSL2.  Other quants: an NVIDIA or AMD GPU for now.
-INTEL_DS4_QUANTS = ("1214-maya-xs", "maya-xs", "exl3-2.25")
+                     f"or --model {Q.setup_id('deepseek', '1214-maya-xs')}")
+# DeepSeek-V4.1-Flash on Intel (maya-ds4's SYCL build): the quants Maya's team has run as a whole model on an Arc card
+# (a B580 12 GB, Windows) - the 1214 GGUF Maya-XS.  The EXL3 kernels pass their tests there, but no whole EXL3 model has
+# been run yet; the 1017 GGUFs neither.  Other quants: an NVIDIA or AMD GPU for now.
+INTEL_DS4_QUANTS = ("1214-maya-xs",)
 INTEL_DS4_FIRST_START = "about 15 minutes"   # (the driver compiling maya-ds4's kernels at its first answer: a B580)
 # (maya-ds4's watchdog on Intel: the first answer after a build waits for that compile, longer than its 600 s)
 INTEL_DS4_WATCHDOG_S = 2400

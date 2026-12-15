@@ -120,7 +120,7 @@ class Refusals(unittest.TestCase):
                 patch.object(maya, "check_intel_pc", return_value=INTEL_PC) as chk:
             self.assertEqual(maya.check_pc(args(model=maya.DS4), "deepseek"), INTEL_PC)
         self.assertTrue(chk.call_args.kwargs["glm"])
-        self.assertIn(maya.Q.setup_id("deepseek", "maya-xs"), maya.INTEL_MODELS_ONLY)
+        self.assertIn(maya.Q.setup_id("deepseek", "1214-maya-xs"), maya.INTEL_MODELS_ONLY)
 
     def test_hy4_goes_to_the_intel_check(self):
         # (Hy4-Flash's Maya sizes: experimental on Intel - set_up_hy4 refuses Tencent's Q4_K_M there itself)
