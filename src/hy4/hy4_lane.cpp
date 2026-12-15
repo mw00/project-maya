@@ -961,9 +961,21 @@ void cpu_experts(Lane& lane, const CpuExperts& ex, const std::vector<CpuEntry>& 
         lp.prep_s += tp1 - tp0;
         lp.gate_up_s += tp2 - tp1;
         lp.down_s += tp3 - tp2;
-        lp.sum_s += clk() - tp3;
+        const double tp4 = clk();
+        lp.sum_s += tp4 - tp3;
         ++lp.calls;
         lp.entries += n;
+        if (T == 1) {
+            lp.tok_prep_s += tp1 - tp0;
+            lp.tok_gate_up_s += tp2 - tp1;
+            lp.tok_down_s += tp3 - tp2;
+            lp.tok_sum_s += tp4 - tp3;
+            ++lp.tok_calls;
+            lp.tok_entries += n;
+            const int b = std::min(n, 8);
+            ++lp.tok_by_n[b];
+            lp.tok_s_by_n[b] += tp4 - tp0;
+        }
     }
 }
 

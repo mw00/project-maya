@@ -5459,6 +5459,15 @@ struct Model::Impl {
         if (lp.calls > 0)
             std::fprintf(stderr, "PROF lane calls %lld, entries %lld: grouping %.3f s, gate/up %.3f s, down %.3f s, sums %.3f s\n",
                          lp.calls, lp.entries, lp.prep_s, lp.gate_up_s, lp.down_s, lp.sum_s);
+        if (lp.tok_calls > 0) {
+            std::fprintf(stderr, "PROF lane one-token calls %lld, entries %lld: grouping %.3f s, gate/up %.3f s, down %.3f s, "
+                         "sums %.3f s\n", lp.tok_calls, lp.tok_entries, lp.tok_prep_s, lp.tok_gate_up_s, lp.tok_down_s,
+                         lp.tok_sum_s);
+            for (int b = 1; b <= 8; ++b)
+                if (lp.tok_by_n[b] > 0)
+                    std::fprintf(stderr, "PROF lane one-token calls of %d%s experts: %lld, %.1f us a call\n", b,
+                                 b == 8 ? "+" : "", lp.tok_by_n[b], 1e6 * lp.tok_s_by_n[b] / (double) lp.tok_by_n[b]);
+        }
     }
     int64_t cur_p0 = 0;
     std::map<std::string, std::vector<float>> ref_cache;

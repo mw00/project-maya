@@ -152,6 +152,11 @@ struct LaneProf {
     bool on = false;
     double prep_s = 0, gate_up_s = 0, down_s = 0, sum_s = 0;
     long long calls = 0, entries = 0;
+    // (the one-token calls - a decode's - apart: the same parts, and the calls by their number of experts, 1 .. 8+)
+    double tok_prep_s = 0, tok_gate_up_s = 0, tok_down_s = 0, tok_sum_s = 0;
+    long long tok_calls = 0, tok_entries = 0;
+    long long tok_by_n[9] = {};
+    double tok_s_by_n[9] = {};
 };
 LaneProf& lane_prof();
 /// cpu_experts' entries so far, and how many of them ran on 4-bit copies (always counted)
