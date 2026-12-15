@@ -1366,6 +1366,22 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         std::printf("DONE 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", n_ids);
         std::fflush(stdout);
     };
+    // (a round of swaps failed half way, HY4_HOT: an expert's slot may hold another's bytes and no forward runs any more.
+    //  maya-ds4's END line, ahead of the request's DONE: the server ends that request with the reason as its error and
+    //  starts a fresh engine with the next one.  after_end: nothing is written or freed on GPUs in an unknown state)
+    auto say_end = [&] {
+        std::string why = "a swap of experts failed half way: " + m.broken();
+        std::replace(why.begin(), why.end(), '\n', ' ');
+        for (FILE* f : {stdout, stderr})
+            std::fprintf(f, "%sEND a GPU's state is unknown after this request (%s) - the engine ends (exit 3)\n",
+                         f == stderr ? "maya-hy4: " : "", why.c_str());
+        std::fflush(stdout);
+    };
+    auto after_end = [] {
+        std::fflush(stdout);
+        std::fflush(stderr);
+        std::_Exit(3);
+    };
     while (in.next(line)) {
         if (line == "QUIT") break;
         if (line.rfind("GEN ", 0) != 0 && line.rfind("GENI ", 0) != 0) {
@@ -1723,7 +1739,8 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         }
         m.set_images({});
         if (!fail.empty()) {
-            std::printf("ERR %s\n", fail.c_str());
+            if (!m.broken().empty()) say_end();   // (inside this answer: HY4_HOT_INSIDE)
+            else std::printf("ERR %s\n", fail.c_str());
             std::fprintf(stderr, "hy4: %s\n", fail.c_str());
             finish = "cancel";
             state.clear();
@@ -1743,6 +1760,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         std::printf("DONE %lld %zu %.1f %.1f %s %lld %lld %zu %lld %lld\n", produced, r.ids.size(), t1 - t0, t2 - t1,
                     finish, d_acc, d_off, from, std::max(0LL, d_ex - d_cpu), std::max(0LL, d_ex));
         std::fflush(stdout);
+        if (!m.broken().empty()) after_end();
         {
             // (HY4_HOT: the routes of the rows a plain decode reads - the prompt's and the answer's tokens but its
             //  last - drafting on or off the same; then the experts it moves, while the answer is read)
@@ -1750,6 +1768,10 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             std::string perr;
             if (!m.save_profile(perr)) std::fprintf(stderr, "hy4: the expert profile: %s\n", perr.c_str());
             m.idle([&] { return in.waiting(); });
+            if (!m.broken().empty()) {   // (after the answer: it stands, the next request starts the engine again)
+                say_end();
+                after_end();
+            }
         }
         std::fprintf(stderr,
                      "maya hy4 serve: prompt %zu tokens = %zu reused + %zu read in %.0f ms (%.1f tok/s), %lld generated "

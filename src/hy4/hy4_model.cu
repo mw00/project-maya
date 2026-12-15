@@ -24,6 +24,7 @@
 #include "hy4_tp.hpp"
 #include "hy4_tp_ffn0.hpp"
 #include "hy4_pack.hpp"
+#include "hy4_inside.hpp"
 #include "hy4_plan.hpp"
 #include "hy4_pstream.hpp"
 #include "hy4_ring.hpp"
@@ -573,6 +574,8 @@ struct Gpu {
     static constexpr int kCuts = 8;
     cudaStream_t os = nullptr;
     cudaEvent_t os_free = nullptr, os_cut[kCuts] = {};
+    static constexpr int kSwapBufs = 4;
+    cudaEvent_t sw_ev[kSwapBufs] = {};   // (HY4_SWAP_PIPE: each part of the bounce read by this GPU - made at the first use)
     int os_il = -1;             // (HY4_STREAM_EARLY: the layer whose streamed sets os_free was recorded after last)
     // (the GPU fetch: its scratch and staging slots, the copies' stream and its two events - the resolve done, the
     //  copies done)
@@ -932,7 +935,7 @@ struct Model::Impl {
     std::vector<unsigned*> tp_cnt;
     unsigned tp_seq = 0, tp_xseq = 0;
     bool tp_broken = false;
-    bool hot_broken = false;   // (a swap inside an answer failed half way: every forward after it is refused)
+    std::string hot_broken;   // (why a round of swaps failed half way: every forward after it is refused)
     std::atomic<bool> tp_abort{false};
     std::unique_ptr<Crew> crew;
     std::unique_ptr<Summer> summer;
@@ -1386,6 +1389,8 @@ struct Model::Impl {
             if (gp.fxst) cudaStreamDestroy(gp.fxst);
             if (gp.os) cudaStreamDestroy(gp.os);
             if (gp.os_free) cudaEventDestroy(gp.os_free);
+            for (cudaEvent_t e : gp.sw_ev)
+                if (e) cudaEventDestroy(e);
             for (cudaEvent_t e : gp.os_cut)
                 if (e) cudaEventDestroy(e);
             for (void* p : gp.allocs) cudaFree(p);
@@ -8424,10 +8429,177 @@ struct Model::Impl {
         std::fill(hot.pend_on.begin(), hot.pend_on.end(), 0);
         hot.pend_T = 0;
     }
+    struct Sw {   // (a swap: expert `in` takes the slot of `out` in layer il)
+        float gain;
+        int il, out, in;
+    };
+    struct SwapTimes {
+        std::vector<int> n;          // (a GPU's swaps)
+        std::vector<double> gpu_s;   // (... HY4_SWAP_PIPE: from the round's start until its copies and those of the GPUs before it are in; else its copies alone)
+        double gather_s = 0;
+        int direct = 0;
+    };
+    // HY4_SWAP_PIPE (NVIDIA: on; 0: off; AMD, Intel: not measured, off): the GPUs' copies of a round of swaps side by side, an
+    // expert whose file pages are registered (HY4_STREAM_DMA) copied from them, the others through the bounce in four parts,
+    // one filled while the ones before are on the bus.  Off: a GPU after the other, each batch gathered, copied and waited
+    // for.  The same bytes in the same slots
+    static bool swap_pipe() {
+        static const bool on = nv_switch("HY4_SWAP_PIPE");
+        return on;
+    }
+    const int hot_check = std::getenv("HY4_HOT_CHECK") ? std::atoi(std::getenv("HY4_HOT_CHECK")) : 0;
+    // the experts that come in copied into the slots of the ones that go, the slot tables after them; back when all are there
+    bool swap_in(const std::vector<Sw>& plan, SwapTimes& tm, std::string& err) {
+        const bool pipe = swap_pipe();
+        const double t0 = now_s();
+        const std::shared_ptr<const DmaRuns> dr = pipe ? dma_get() : nullptr;   // (held until the copies are done)
+        tm.n.assign(G.size(), 0);
+        tm.gpu_s.assign(G.size(), 0.0);
+        auto src_of = [&](const Layer& l, int e, int role) {
+            return role == 0 ? l.cex.G((size_t) e) : role == 1 ? l.cex.U((size_t) e) : l.cex.D((size_t) e);
+        };
+        auto size_of = [](const Layer& l, int role) { return role == 2 ? l.cex.d_stride : l.cex.g_stride; };
+        std::vector<int> gpu;
+        std::vector<char> direct;
+        for (const Sw& s : plan) {
+            const Layer& l = L[(size_t) s.il];
+            bool in = dr != nullptr;
+            for (int role = 0; in && role < 3; ++role) in = dr->covers(src_of(l, s.in, role), size_of(l, role));
+            gpu.push_back(l.gpu);
+            direct.push_back(in ? 1 : 0);
+            ++tm.n[(size_t) l.gpu];
+            tm.direct += in;
+        }
+        const int bufs = pipe ? Gpu::kSwapBufs : 1, slots = kStage / bufs;
+        std::vector<int> holds((size_t) bufs, -1);   // (the GPU that reads each part of the bounce)
+        int turn = 0;
+        for (const SwapBatch& b : swap_batches(gpu, direct, (int) G.size(), slots, pipe)) {
+            Gpu& gp = G[(size_t) b.gpu];
+            const int n = (int) b.items.size(), buf = turn % bufs;
+            uint8_t* stage = sh[0].h_stage + (size_t) (buf * slots) * stage_blob;
+            if (!b.direct) {
+                if (pipe && holds[(size_t) buf] >= 0)   // (the part's copies before: done)
+                    CK(cudaEventSynchronize(G[(size_t) holds[(size_t) buf]].sw_ev[buf]));
+                const double tg = now_s();
+                auto gather = [&](int it) {
+                    const Sw& s = plan[(size_t) b.items[(size_t) (it / 3)]];
+                    const Layer& l = L[(size_t) s.il];
+                    const int role = it % 3;
+                    std::memcpy(stage + (size_t) (it / 3) * stage_blob + l.tr[role], src_of(l, s.in, role), size_of(l, role));
+                };
+                if (lane && n >= 2) lane->parallel_for(n * 3, gather);
+                else
+                    for (int it = 0; it < n * 3; ++it) gather(it);
+                tm.gather_s += now_s() - tg;
+            }
+            CK(cudaSetDevice(gp.dev));
+            const double tc = now_s();
+            for (int i = 0; i < n; ++i) {
+                const Sw& s = plan[(size_t) b.items[(size_t) i]];
+                Layer& l = L[(size_t) s.il];
+                const size_t e = (size_t) s.in;
+                const int slot = l.slot_of[(size_t) s.out];
+                l.slot_of[(size_t) s.out] = -1;
+                l.slot_of[e] = slot;
+                uint8_t* dst = l.experts + (size_t) slot * l.blob;
+                if (ps.on && l.ps_np > 0 && l.ps_of[e] >= 0) {   // (HY4_PSTREAM: e's pinned slot takes the one leaving VRAM,
+                    //  copied back before the bytes of e go in)
+                    const int q = ps_swap(l.ps_of, l.ps_ex, (int) s.out, (int) e);
+                    CK(cudaMemcpyAsync(l.ps_mem + (size_t) q * l.blob, dst, l.blob, cudaMemcpyDeviceToHost, gp.s));
+                    l.ps_ptr[e] = nullptr;
+                    l.ps_ptr[(size_t) s.out] = l.ps_mem + (size_t) q * l.blob;
+                }
+                if (b.direct) {
+                    for (int role = 0; role < 3; ++role)
+                        CK(cudaMemcpyAsync(dst + l.tr[role], src_of(l, s.in, role), size_of(l, role), cudaMemcpyHostToDevice, gp.s));
+                } else {
+                    CK(cudaMemcpyAsync(dst, stage + (size_t) i * stage_blob, l.tr[2] + l.cex.d_stride, cudaMemcpyHostToDevice, gp.s));
+                }
+            }
+            if (b.direct) continue;
+            if (pipe) {
+                cudaEvent_t& ev = gp.sw_ev[buf];
+                if (ev == nullptr) CK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+                CK(cudaEventRecord(ev, gp.s));
+                holds[(size_t) buf] = b.gpu;
+                ++turn;
+            } else {
+                CK(cudaStreamSynchronize(gp.s));   // (the bounce is the next batch's)
+                tm.gpu_s[(size_t) b.gpu] += now_s() - tc;
+            }
+        }
+        std::set<int> touched;
+        for (const Sw& s : plan) touched.insert(s.il);
+        for (int il : touched) {   // (the tables behind the bytes, on the same stream)
+            Layer& l = L[(size_t) il];
+            Gpu& gp = G[(size_t) l.gpu];
+            CK(cudaSetDevice(gp.dev));
+            if (ps.on && l.ps_np > 0 && !ps_upload(l, gp, err)) return false;
+            CK(cudaMemcpyAsync(l.slot_d, l.slot_of.data(), sizeof(int) * g.n_expert, cudaMemcpyHostToDevice, gp.s));
+        }
+        for (size_t gi = 0; gi < G.size(); ++gi) {
+            if (tm.n[gi] == 0) continue;
+            CK(cudaSetDevice(G[gi].dev));
+            CK(cudaStreamSynchronize(G[gi].s));
+            if (pipe) tm.gpu_s[gi] = now_s() - t0;
+        }
+        return true;
+    }
+    // (tests, HY4_HOT_CHECK=1: after each round the slots just filled read back from VRAM and compared with the model's file,
+    //  and every slot table with the host's; 2: every slot of every layer)
+    bool swap_check(const std::vector<Sw>& plan, std::string& err) {
+        std::vector<uint8_t> h;
+        std::vector<int> tab((size_t) g.n_expert);
+        std::vector<std::pair<int, int>> look;   // (layer, expert)
+        size_t tables = 0, bad = 0;
+        for (const Sw& s : plan) {
+            if (hot_check < 2) look.emplace_back(s.il, s.in);
+            bad += L[(size_t) s.il].slot_of[(size_t) s.out] >= 0;
+        }
+        for (const Layer& l : L) {
+            if (!l.partial() || l.il >= g.n_layer) continue;
+            CK(cudaSetDevice(G[(size_t) l.gpu].dev));
+            CK(cudaMemcpy(tab.data(), l.slot_d, sizeof(int) * tab.size(), cudaMemcpyDeviceToHost));
+            bad += tab != l.slot_of;
+            ++tables;
+            std::set<int> seen;
+            for (int e = 0; e < g.n_expert; ++e) {
+                if (l.slot_of[(size_t) e] < 0) continue;
+                bad += !seen.insert(l.slot_of[(size_t) e]).second || l.slot_of[(size_t) e] >= l.n_res;
+                if (hot_check >= 2) look.emplace_back(l.il, e);
+            }
+        }
+        for (const auto& [il, e] : look) {
+            const Layer& l = L[(size_t) il];
+            const int slot = l.slot_of[(size_t) e];
+            if (slot < 0) {
+                ++bad;
+                continue;
+            }
+            h.assign(l.blob, 0);
+            CK(cudaSetDevice(G[(size_t) l.gpu].dev));
+            CK(cudaMemcpy(h.data(), l.experts + (size_t) slot * l.blob, l.blob, cudaMemcpyDeviceToHost));
+            const CpuExperts& cx = l.cex;
+            bad += std::memcmp(h.data() + l.tr[0], cx.G((size_t) e), cx.g_stride) != 0 ||
+                   std::memcmp(h.data() + l.tr[1], cx.U((size_t) e), cx.g_stride) != 0 ||
+                   std::memcmp(h.data() + l.tr[2], cx.D((size_t) e), cx.d_stride) != 0;
+        }
+        std::fprintf(stderr, "maya-hy4: HY4_HOT_CHECK: %zu slots and %zu tables read back, %zu wrong\n", look.size(), tables, bad);
+        if (bad == 0) return true;
+        err = "HY4_HOT_CHECK: a slot does not hold its expert";
+        return false;
+    }
     // the kept picks folded into the scores (the old ones fading by the kept tokens), then up to max_swaps swaps of
     // a layer's lowest scored VRAM experts with its highest scored CPU-lane ones.  Between two forwards only (idle(),
     // swap_inside()): the copies and the slot tables go on the layer GPU's stream, after what it has queued
     bool hot_rebalance(int max_swaps, std::string& err) {
+        bool moving = false;
+        if (hot_round(max_swaps, moving, err)) return true;
+        // (the helper split and tensor parallel change their tables swap by swap: stopped half way, as swap_in below)
+        if (moving && hot_broken.empty()) hot_broken = err.empty() ? "a copy failed" : err;
+        return false;
+    }
+    bool hot_round(int max_swaps, bool& moving, std::string& err) {
         if (!hot.on) return true;
         const double t0 = now_s();
         const float decay = (float) std::exp(-(double) hot.win_tokens / hot.horizon);
@@ -8435,10 +8607,6 @@ struct Model::Impl {
         hot.picks += wp;
         hot.hits += wh;
         hot.win_tokens = hot.win_picks = hot.win_hits = 0;
-        struct Sw {
-            float gain;
-            int il, out, in;
-        };
         std::vector<Sw> plan;
         size_t wanted = 0;
         std::vector<int> res, cpu;
@@ -8486,6 +8654,7 @@ struct Model::Impl {
                 std::fill(std::begin(stg_il), std::end(stg_il), -1);
                 std::fill(std::begin(stg_np), std::end(stg_np), 0);
                 std::vector<std::vector<char>> touched((size_t) tp, std::vector<char>((size_t) g.n_layer, 0));
+                moving = true;
                 for (const hy4::TpHotSwap& sw : tplan) {
                     Layer& lm = TL[(size_t) sw.gpu_rank][(size_t) sw.il];
                     Layer& lk = TL[(size_t) sw.cpu_rank][(size_t) sw.il];
@@ -8542,13 +8711,21 @@ struct Model::Impl {
         wanted = plan.size();
         std::stable_sort(plan.begin(), plan.end(), [](const Sw& a, const Sw& b) { return a.gain > b.gain; });
         if ((int) plan.size() > max_swaps) plan.resize((size_t) std::max(0, max_swaps));
+        SwapTimes tm;
         if (!plan.empty()) {
             mtp_settle();
+            if (!hs_on && !swap_in(plan, tm, err)) {
+                // (the slot tables change before their copies: an expert's slot may hold another's bytes now, no answer can be
+                //  trusted)
+                hot_broken = err.empty() ? "a copy failed" : err;
+                return false;
+            }
             if (hs_on) {
                 CK(cudaSetDevice(G[(size_t) hs_peer].dev));
                 CK(cudaStreamSynchronize(G[(size_t) hs_peer].s));
+                moving = true;
             }
-            for (size_t gi = 0; gi < G.size(); ++gi) {
+            for (size_t gi = 0; hs_on && gi < G.size(); ++gi) {   // (the helper split: an expert that leaves goes to the peer)
                 Gpu& gp = G[gi];
                 std::vector<const Sw*> mine;
                 for (const Sw& s : plan)
@@ -8654,6 +8831,20 @@ struct Model::Impl {
                          "wanted, %.1f ms; placement %016llx scores %016llx\n", (long long) kt, (long long) wp,
                          wp ? 100.0 * (double) wh / (double) wp : 0.0, plan.size(), wanted, dt * 1e3,
                          (unsigned long long) hp, (unsigned long long) hs);
+            if (!plan.empty() && !hs_on) {
+                std::string by;
+                for (size_t gi = 0; gi < tm.n.size(); ++gi) {
+                    char b[80];
+                    std::snprintf(b, sizeof b, "%s GPU %d %d in %.1f ms", gi ? "," : "", G[gi].dev, tm.n[gi], tm.gpu_s[gi] * 1e3);
+                    by += b;
+                }
+                std::fprintf(stderr, "maya-hy4: HY4_HOT: copies:%s (%s), %d straight from the file's pages, %.1f ms into the bounce\n",
+                             by.c_str(), swap_pipe() ? "side by side" : "one after the other", tm.direct, tm.gather_s * 1e3);
+            }
+        }
+        if (!plan.empty() && hot_check > 0 && !swap_check(plan, err)) {
+            hot_broken = err.empty() ? "the check of the copies failed" : err;
+            return false;
         }
         return true;
     }
@@ -14620,7 +14811,7 @@ bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits
         err = "logits of at most " + std::to_string(W) + " positions a call";
         return false;
     }
-    if (m->hot_broken) {
+    if (!m->hot_broken.empty()) {
         err = "a swap of experts failed half way: start the engine again";
         return false;
     }
@@ -14676,15 +14867,15 @@ bool Model::swap_inside(int64_t end, int most, std::string& err) {
     if (!m->ahead_settle(err)) return false;
     m->hot_settle(end);
     if (m->hot_rebalance(std::min(most, m->hot.max_swaps), err)) return true;
-    // (the slot tables change before their copies: an expert's slot may hold another's bytes now, no answer can be trusted)
-    m->hot_broken = true;
     err = "HY4_HOT_INSIDE: " + err;
     return false;
 }
+const std::string& Model::broken() const { return m->hot_broken; }
 void Model::idle(const std::function<bool()>& waits) {
     std::string err;
     if (m->hot.on && !m->hot.quiet && !m->hot_rebalance(m->hot.max_swaps, err))
         std::fprintf(stderr, "maya-hy4: HY4_HOT: %s\n", err.c_str());
+    if (!m->hot_broken.empty()) return;
     // (HY4_KV_GROW: the cache's room past the conversation and kGrowRoom more positions lent to experts)
     if (m->grow_any() && !m->grow_set(m->end + Impl::kGrowRoom, err))
         std::fprintf(stderr, "maya-hy4: HY4_KV_GROW: %s\n", err.c_str());

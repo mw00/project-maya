@@ -65,6 +65,32 @@ int main() {
     for (const char* bad : {"some", "-1", "20x", " 5"}) CHECK(hy4::InsidePoints::most(bad) == -1);
     hy4::InsideCursor none(nullptr);
     CHECK(!none.due(5) && none.drafts(5, 7) == 7);
+    {   // swap_batches: every swap once, on its own GPU, no batch over the bounce, the direct ones first, the GPUs in turn
+        std::mt19937 rng(7);
+        for (int round = 0; round < 300; ++round) {
+            const int n = (int) (rng() % 400), n_gpu = 1 + (int) (rng() % 3), slots = 1 + (int) (rng() % 40);
+            const unsigned share = rng() % 101;
+            std::vector<int> gpu;
+            std::vector<char> direct;
+            for (int i = 0; i < n; ++i) gpu.push_back((int) (rng() % (unsigned) n_gpu)), direct.push_back(rng() % 100 < share);
+            for (bool pipe : {true, false}) {
+                std::vector<int> seen((size_t) n, 0);
+                bool through = false;
+                int before = -1;
+                for (const hy4::SwapBatch& b : hy4::swap_batches(gpu, direct, n_gpu, slots, pipe)) {
+                    CHECK(!b.items.empty() && (b.direct || (int) b.items.size() <= slots) && !(b.direct && (through || !pipe)));
+                    through |= !b.direct;
+                    CHECK(pipe || b.gpu >= before);
+                    before = b.gpu;
+                    for (int i : b.items) {
+                        CHECK(gpu[(size_t) i] == b.gpu && (!pipe || (direct[(size_t) i] != 0) == b.direct));
+                        ++seen[(size_t) i];
+                    }
+                }
+                for (int c : seen) CHECK(c == 1);
+            }
+        }
+    }
     std::puts("hy4_inside_test: ok");
     return 0;
 }

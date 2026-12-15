@@ -71,4 +71,42 @@ struct InsideCursor {
     }
 };
 
+/// A round of swaps as batches of copies (HY4_SWAP_PIPE), item i for GPU gpu[i], direct[i]: its file pages are registered.
+/// pipe: every GPU's direct ones first, a batch each, then the ones through the bounce, at most `slots` a batch, the GPUs in
+/// turn - so each link has work while the next batch is gathered.  Else a GPU after the other, all through the bounce
+struct SwapBatch {
+    int gpu = 0;
+    bool direct = false;
+    std::vector<int> items;
+};
+inline std::vector<SwapBatch> swap_batches(const std::vector<int>& gpu, const std::vector<char>& direct, int n_gpu, int slots,
+                                           bool pipe) {
+    std::vector<SwapBatch> out;
+    std::vector<std::vector<SwapBatch>> through((size_t) std::max(0, n_gpu));
+    size_t most = 0;
+    for (int d = 0; d < n_gpu; ++d) {
+        SwapBatch now{d, true, {}};
+        std::vector<SwapBatch>& mine = through[(size_t) d];
+        for (size_t i = 0; i < gpu.size(); ++i) {
+            if (gpu[i] != d) continue;
+            if (pipe && direct[i]) {
+                now.items.push_back((int) i);
+                continue;
+            }
+            if (mine.empty() || (int) mine.back().items.size() >= std::max(1, slots)) mine.push_back({d, false, {}});
+            mine.back().items.push_back((int) i);
+        }
+        if (!now.items.empty()) out.push_back(std::move(now));
+        most = std::max(most, mine.size());
+    }
+    if (!pipe) {
+        for (auto& m : through) out.insert(out.end(), m.begin(), m.end());
+        return out;
+    }
+    for (size_t k = 0; k < most; ++k)
+        for (auto& m : through)
+            if (k < m.size()) out.push_back(std::move(m[k]));
+    return out;
+}
+
 }  // namespace hy4

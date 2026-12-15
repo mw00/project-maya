@@ -156,6 +156,9 @@ public:
     /// rows before position `end` counted first.  can_swap(): HY4_HOT is on here and may swap (HY4_HOT_SWAPS not 0)
     bool can_swap() const;
     bool swap_inside(int64_t end, int most, std::string& err);
+    /// A round of swaps failed half way (here or in idle()): why, else empty.  No forward runs any more, only a new
+    /// start helps - the server's engine ends then, so that the next request starts a fresh one
+    const std::string& broken() const;
     /// Between requests: HY4_HOT moves the experts in VRAM to what the scores call for (the answers' routing) - the
     /// only place it moves them but for swap_inside; nothing where it is off.  Then HY4_STREAM_DMA_FOLLOW
     /// registers the pages of the ones that left VRAM, until `waits` says that a request has arrived (asked often)
