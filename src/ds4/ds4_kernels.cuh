@@ -54,9 +54,11 @@ struct Finish {
     int rd = 0, pos = 0, inverse = 0, vpp = 1, pos_step = 1;
     const float* freqs = nullptr;   // rd / 2 values
     int quant = 0;
+    int pad0_ = 0;   // (the holes before the pointers as members: the graphs audit reads the bytes whole - #1728)
     uint16_t* dst = nullptr;
     long long dst_stride = 0;
     int dst_f16 = 0;
+    int pad1_ = 0;
     uint8_t* pdst = nullptr;
     long long pdst_stride = 0;
     // (DS4_DECODE_TRIM 2) non-null: the values written to x also rounded to int8 as gguf mv rounds a Q8_0 job's input
@@ -65,6 +67,7 @@ struct Finish {
     int8_t* q8 = nullptr;
     float* q8d = nullptr;
 };
+static_assert(sizeof(Finish) == 104, "Finish must have no implicit padding bytes (MAYA_DS4_GRAPHS' audit, #1728)");
 /// a packed FP4 row's bytes (Finish::pdst): len / 2 of codes, a scale byte a group (quant 2: 16 values, quant 3: 32)
 constexpr size_t fp4_row_bytes(int len, int quant) { return (size_t) len / 2 + (size_t) len / (quant == 2 ? 16 : 32); }
 void finish(float* x, int n_vec, int len, long long stride, const Finish& f, cudaStream_t s);
