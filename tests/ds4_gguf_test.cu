@@ -29,6 +29,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <string>
 #include <cstdio>
 #include <functional>
 #include <thread>
@@ -368,6 +369,38 @@ void ref_expert(const Experts& E, int e, const float* x, double lim, std::vector
     for (int d = 0; d < E.D; ++d) y[d] = mx_dot(emat(E, e, 2), E.F, d, hr.data());
 }
 
+// a bit-for-bit check that fails: how many values differ and by how much (largest absolute and relative difference,
+// relative to the largest magnitude) - for the report, the verdict stays the bit check's
+std::string bit_diff(const float* a, const float* b, size_t n) {
+    size_t k = 0, nf = 0;   // (nf: differing values not both finite - a mask's -inf against a number)
+    double mx = 0, da = 0, dr = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (std::isfinite(a[i])) mx = std::max(mx, (double) std::fabs(a[i]));
+        if (std::memcmp(&a[i], &b[i], 4) != 0) {
+            ++k;
+            if (std::isfinite(a[i]) && std::isfinite(b[i])) {
+                const double d = std::fabs((double) a[i] - b[i]);
+                da = std::max(da, d);
+                dr = std::max(dr, d / std::max(1e-30, (double) std::max(std::fabs(a[i]), std::fabs(b[i]))));
+            } else {
+                ++nf;
+            }
+        }
+    }
+    char t[200];
+    std::snprintf(t, sizeof t, "%zu of %zu values differ (%zu not both finite), max abs %.3g (%.3g of the largest finite "
+                  "|value| %.3g), max rel %.3g", k, n, nf, da, mx > 0 ? da / mx : 0.0, mx, dr);
+    return t;
+}
+std::string bit_diff16(const std::vector<uint16_t>& a, const std::vector<uint16_t>& b) {
+    std::vector<float> fa(a.size()), fb(b.size());
+    for (size_t i = 0; i < a.size(); ++i) {
+        fa[i] = __half2float(*(const __half*) &a[i]);
+        fb[i] = __half2float(*(const __half*) &b[i]);
+    }
+    return bit_diff(fa.data(), fb.data(), fa.size());
+}
+
 void test_experts(int D, int F, cudaStream_t s) {
     const int n_exp = 12, k = 6, T = 5;
     const float lim = 10.0f;
@@ -532,8 +565,10 @@ void test_experts(int D, int F, cudaStream_t s) {
             uint16_t* dh2 = dev(std::vector<uint16_t>((size_t) R * F));
             gg::set_gate_up(sa, dxs, D, didx, dh2, F, s, dx16);
             CU(cudaStreamSynchronize(s));
-            const bool same = host(dh2, (size_t) R * F) == h16;
-            std::printf("  set gate/up, %d rows, F16 rows given       %s\n", R, same ? "ok    (bit for bit the F32 rows')" : "FAIL");
+            const std::vector<uint16_t> h2 = host(dh2, (size_t) R * F);
+            const bool same = h2 == h16;
+            std::printf("  set gate/up, %d rows, F16 rows given       %s%s\n", R, same ? "ok    (bit for bit the F32 rows')" : "FAIL  ",
+                        same ? "" : bit_diff16(h2, h16).c_str());
             if (!same) ++g_fail;
             cudaFree(dx16), cudaFree(dh2);
         }
@@ -871,6 +906,9 @@ void test_mv_rows(cudaStream_t s) {
                 if (!gg::mv(&j1, 1, s)) ++g_fail;
                 CU(cudaStreamSynchronize(s));
                 const std::vector<float> y1 = host(dy1, (size_t) n);
+                if (std::memcmp(y1.data(), y.data() + (size_t) c * n, (size_t) n * 4) != 0)
+                    std::printf("  mv rows, column %d of %d alone: %s\n", c, nc,
+                                bit_diff(y1.data(), y.data() + (size_t) c * n, (size_t) n).c_str());
                 same = same && std::memcmp(y1.data(), y.data() + (size_t) c * n, (size_t) n * 4) == 0;
             }
             cudaFree(dx), cudaFree(dy), cudaFree(dy1);
@@ -1318,8 +1356,10 @@ void test_experts_q(int D, int F, int tg, int td, cudaStream_t s) {
             uint16_t* dh2 = dev(std::vector<uint16_t>((size_t) R * F));
             gg::set_gate_up(sa, dxs, D, didx, dh2, F, s, dx16);
             CU(cudaStreamSynchronize(s));
-            const bool same = host(dh2, (size_t) R * F) == h16;
-            std::printf("  set gate/up, %d rows, F16 rows given       %s\n", R, same ? "ok    (bit for bit the F32 rows')" : "FAIL");
+            const std::vector<uint16_t> h2 = host(dh2, (size_t) R * F);
+            const bool same = h2 == h16;
+            std::printf("  set gate/up, %d rows, F16 rows given       %s%s\n", R, same ? "ok    (bit for bit the F32 rows')" : "FAIL  ",
+                        same ? "" : bit_diff16(h2, h16).c_str());
             if (!same) ++g_fail;
             cudaFree(dx16), cudaFree(dh2);
         }
@@ -2146,7 +2186,8 @@ void kv_check_rows(const char* what, int fmt, const std::vector<uint16_t>& bf, c
 void kv_same(const char* what, const void* a, const void* b, size_t bytes) {
     const bool ok = std::memcmp(a, b, bytes) == 0;
     if (!ok) ++g_fail;
-    std::printf("%-44s %s  %zu bytes %s\n", what, ok ? "ok  " : "FAIL", bytes, ok ? "identical" : "DIFFER");
+    std::printf("%-44s %s  %zu bytes %s%s\n", what, ok ? "ok  " : "FAIL", bytes, ok ? "identical" : "DIFFER",
+                ok || bytes % 4 ? "" : (" (as F32: " + bit_diff((const float*) a, (const float*) b, bytes / 4) + ")").c_str());
 }
 
 // the router's F32 GEMV over a prompt's rows (gemv_f32_rows_kernel, kGemvT tokens a block) against a launch a token -
