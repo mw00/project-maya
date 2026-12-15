@@ -9401,7 +9401,8 @@ struct Model::Impl {
     // ... a token's (t of the window at p0): its n-grams' hashed rows of the table - a random page each, so a window's
     // are looked up on several threads (eg_crew)
     void engram_row(int e, int t, int64_t p0) { engram_row(e, t, p0, eg_wslot); }
-    void engram_row(int e, int t, int64_t p0, int set) {
+    // (win: the window's ids from p0 on, where `tokens` does not hold them yet - RowsKept)
+    void engram_row(int e, int t, int64_t p0, int set, const int* win = nullptr) {
         const Engram& eg = pk.eg;
         const int n = eg.ngram, cols = eg.cols(), hd = eg.head_dim;
         const uint64_t* mult = eg.mult.data() + (size_t) e * n;
@@ -9417,12 +9418,13 @@ struct Model::Impl {
         };
         {
             const int64_t p = p0 + t;
+            const auto tok_at = [&](int64_t q) { return win && q >= p0 ? win[q - p0] : tokens[(size_t) q]; };
             uint64_t toks[8];
-            const int64_t c0 = cid(tokens[(size_t) p]);
+            const int64_t c0 = cid(tok_at(p));
             const bool dead = c0 < 0;
             toks[0] = (uint64_t) (dead ? eg.pad : c0);
             for (int sft = 1; sft < n; ++sft) {
-                const int64_t c = p - sft < 0 ? -1 : cid(tokens[(size_t) (p - sft)]);
+                const int64_t c = p - sft < 0 ? -1 : cid(tok_at(p - sft));
                 toks[sft] = (uint64_t) (c < 0 ? eg.pad : c);
             }
             uint64_t rolling = toks[0] * mult[0];
@@ -9460,7 +9462,7 @@ struct Model::Impl {
         return !off;
     }
     // (module e's rows of token t of the window at p0: their pages asked for)
-    void engram_willneed_one(int e, int t, int64_t p0) {
+    void engram_willneed_one(int e, int t, int64_t p0, const int* win = nullptr) {
 #if !defined(_WIN32)
         const Engram& eg = pk.eg;
         const int n = eg.ngram, hd = eg.head_dim;
@@ -9471,11 +9473,12 @@ struct Model::Impl {
         const uint64_t* primes = eg.primes.data() + (size_t) e * eg.cols();
         const uint64_t* offs = eg.offsets.data() + (size_t) e * eg.cols();
         const int64_t p = p0 + t;
+        const auto tok_at = [&](int64_t q) { return win && q >= p0 ? win[q - p0] : tokens[(size_t) q]; };
         uint64_t toks[8];
-        const int64_t c0 = cid(tokens[(size_t) p]);
+        const int64_t c0 = cid(tok_at(p));
         toks[0] = (uint64_t) (c0 < 0 ? eg.pad : c0);
         for (int sft = 1; sft < n; ++sft) {
-            const int64_t c = p - sft < 0 ? -1 : cid(tokens[(size_t) (p - sft)]);
+            const int64_t c = p - sft < 0 ? -1 : cid(tok_at(p - sft));
             toks[sft] = (uint64_t) (c < 0 ? eg.pad : c);
         }
         uint64_t rolling = toks[0] * mult[0];
@@ -9489,7 +9492,7 @@ struct Model::Impl {
             }
         }
 #else
-        (void) e, (void) t, (void) p0;
+        (void) e, (void) t, (void) p0, (void) win;
 #endif
     }
     void engram_willneed(int T, int64_t p0) {
@@ -9543,6 +9546,7 @@ struct Model::Impl {
     }
     // (the lookups of a forward's chunks begun; pipelined: HY4_PP's, set k & 1 for chunk k)
     void eg_pipe_begin(std::vector<EgJob> jobs, bool pipelined) {
+        rk.p0 = -1;   // (RowsKept: its Engram rows are written over)
         eg_pipe_end();
         egp.seq0 = egp.seq + 1;
         egp.seq += (int64_t) jobs.size();
@@ -9621,11 +9625,101 @@ struct Model::Impl {
     struct EgLazy {
         int T = 0, next = 0, n = 0;   // (the window's rows; the lookups done and all: module next / T, row next % T)
         int64_t p0 = 0;
+        bool kept = false, layer = false;   // (HY4_ROWS_AHEAD: RowsKept says what is missing; a call of engram's own)
+        int ask = 0;                        // (... the page requests made)
     } eg_lz;
+    // HY4_ROWS_AHEAD (on with one or two NVIDIA GPUs, 0: off, 1: on with any number): the host rows of a
+    // token window - the embeddings in h_x, the Engram rows in h_eg - by what is there already.  The DFly2 drafter's
+    // picks come one at a time and the host waits for each: meanwhile it makes the rows of the pick before (rows_wait),
+    // and the window that follows makes only those still missing - the token's own are there from HY4_AHEAD's start.
+    // Good for the same ids at the same position after the same n-gram's tokens; every other window starts anew, and
+    // whatever else writes h_x or h_eg sets p0 = -1.  The same rows in the same places: the same bits
+    struct RowsKept {
+        int64_t p0 = -1;          // (the first row's position; -1: nothing kept)
+        int n = 0;
+        int ids[W] = {};
+        int before[8] = {};       // (the tokens in front: an n-gram reaches over them)
+        bool emb[W] = {};
+        uint64_t asked[W] = {}, done[W] = {};   // (a bit a module: its pages asked for, its rows looked up)
+    } rk;
+    // (the default: on with one GPU and the layer split of two, more GPUs not measured)
+    const bool rows_two = nv_switch("HY4_ROWS_AHEAD"), rows_more = nv_switch("HY4_ROWS_AHEAD", false);
+    bool rows_on() const {
+        return (G.size() <= 2 ? rows_two : rows_more) && eg_layers && !hs_on && tp <= 1 && eg_wslot == 0 &&
+               pk.eg.modules > 0 && pk.eg.modules <= 64 && pk.eg.ngram <= 8 && imgs.empty() && !dump && !inject &&
+               eg_dump == nullptr;
+    }
+    int rows_before(int64_t p, int i) const { return p - 1 - i < 0 ? -1 : tokens[(size_t) (p - 1 - i)]; }
+    // the kept rows become those of the window ids [T] at p0: the ones that fit stay
+    void rows_fit(const int* ids, int T, int64_t p0) {
+        bool same = rk.p0 == p0;
+        for (int i = 0; same && i < pk.eg.ngram - 1; ++i) same = rk.before[i] == rows_before(p0, i);
+        int t = 0;
+        while (same && t < T && t < rk.n && rk.ids[t] == ids[t]) ++t;
+        rk.p0 = p0;
+        for (int i = 0; i < pk.eg.ngram - 1; ++i) rk.before[i] = rows_before(p0, i);
+        for (rk.n = T; t < T; ++t) {
+            rk.ids[t] = ids[t];
+            rk.emb[t] = false;
+            rk.asked[t] = rk.done[t] = 0;
+        }
+    }
+    void rows_emb(int t) {
+        if (rk.emb[t]) return;
+        tok_row(tok_type, tok_embd + (size_t) rk.ids[t] * tok_ld, g.n_embd, h_x + (size_t) t * g.n_embd);
+        rk.emb[t] = true;
+    }
+    void rows_ask(int e, int t) {
+        if ((rk.asked[t] | rk.done[t]) >> e & 1) return;
+        if (eg_willneed_on() && eg_table != nullptr) engram_willneed_one(e, t, rk.p0, rk.ids);
+        rk.asked[t] |= (uint64_t) 1 << e;
+    }
+    void rows_look(int e, int t) {
+        if (rk.done[t] >> e & 1) return;
+        engram_row(e, t, rk.p0, 0, rk.ids);
+        rk.done[t] |= (uint64_t) 1 << e;
+    }
+    // While the GPU of stream s computes the drafter's next pick: the rows of the picks so far (d, after tok at pos).
+    // Back as soon as that pick is there - a row not made is the window's to make
+    void rows_wait(int tok, int64_t pos, const std::vector<int>& d, cudaStream_t s) {
+        if (!rows_on()) return;
+        int ids[W];
+        const int T = std::min(W, 1 + (int) d.size());
+        ids[0] = tok;
+        for (int t = 1; t < T; ++t) ids[t] = d[(size_t) t - 1];
+        rows_fit(ids, T, pos);
+        const double te = now_s();
+        const auto more = [&] { return cudaStreamQuery(s) == cudaErrorNotReady; };
+        bool go = true;
+        for (int t = 0; go && t < T; ++t) {
+            rows_emb(t);
+            for (int e = 0; go && e < pk.eg.modules; ++e) rows_ask(e, t), go = more();
+        }
+        for (int t = 0; go && t < T; ++t)
+            for (int e = 0; go && e < pk.eg.modules; ++e) rows_look(e, t), go = more();
+        st.engram_ms += (now_s() - te) * 1e3;
+    }
     void eg_pump(int upto) {
         if (eg_lz.next >= upto) return;
         const double te = now_s();
-        for (; eg_lz.next < upto; ++eg_lz.next) engram_row(eg_lz.next / eg_lz.T, eg_lz.next % eg_lz.T, eg_lz.p0);
+        if (eg_lz.kept) {
+            // (a call from ffn_core, one more than before: one thing that is missing - the other modules' pages asked
+            //  for first, then the rows; a layer's call: all of its module's and those before it)
+            const int T = eg_lz.T;
+            bool one = upto == eg_lz.next + 1 && !eg_lz.layer;
+            for (; one && eg_lz.ask < eg_lz.n; ++eg_lz.ask) {
+                const int e = eg_lz.ask / T, t = eg_lz.ask % T;
+                if ((rk.asked[t] | rk.done[t]) >> e & 1) continue;
+                rows_ask(e, t);
+                one = false;
+                upto = eg_lz.next;
+            }
+            for (int i = eg_lz.next; eg_lz.layer && i < upto; ++i) rows_ask(i / T, i % T);   // (side by side)
+            while (one && upto < eg_lz.n && (rk.done[(upto - 1) % T] >> ((upto - 1) / T) & 1)) ++upto;
+            for (; eg_lz.next < upto; ++eg_lz.next) rows_look(eg_lz.next / T, eg_lz.next % T);
+        } else {
+            for (; eg_lz.next < upto; ++eg_lz.next) engram_row(eg_lz.next / eg_lz.T, eg_lz.next % eg_lz.T, eg_lz.p0);
+        }
         const double d = now_s() - te;
         eg_last_s += d;
         st.engram_ms += d * 1e3;
@@ -9654,7 +9748,11 @@ struct Model::Impl {
             err = "stopped";
             return false;
         }
-        if (T <= W && eg_lz.n > 0) eg_pump((l.eg + 1) * eg_lz.T);   // (its rows looked up, those not yet)
+        if (T <= W && eg_lz.n > 0) {   // (its rows looked up, those not yet)
+            eg_lz.layer = true;
+            eg_pump((l.eg + 1) * eg_lz.T);
+            eg_lz.layer = false;
+        }
         // (early: on the side stream, behind the layer before's FFN partial - eg_early; se: the rows' stream)
         const bool early = gp.eg_armed == l.il && r0 == 0 && eg_early(l, gp, T);
         gp.eg_armed = -1;
@@ -10276,7 +10374,9 @@ struct Model::Impl {
         if (!ah.live) return;
         ah.live = false;
         ah.stale = true;
+        const double eg_ms = st.engram_ms;
         st = ah.st0;
+        if (rows_on()) st.engram_ms = eg_ms;   // (HY4_ROWS_AHEAD: its Engram rows stay, so does their time)
     }
     // (the host's rows of a dropped start - h_x, the Engram rows, sh[0] - free again)
     bool ahead_settle(std::string& err) {
@@ -10472,8 +10572,15 @@ struct Model::Impl {
                 std::memcpy(r, ah.h_r, sizeof r);
                 if (r[1] >= floor) ahead_drop();
             } else {
-                CK(cudaMemcpyAsync(r, df.top, sizeof r, cudaMemcpyDeviceToHost, s));
+                // (HY4_ROWS_AHEAD: into pinned memory - a copy into r itself comes back only once the pick is there)
+                const bool rows = ah.h_r != nullptr && rows_on();
+                CK(cudaMemcpyAsync(rows ? ah.h_r : r, df.top, sizeof r, cudaMemcpyDeviceToHost, s));
+                if (rows) {
+                    k::submit(s);
+                    rows_wait(tok, pos, d, s);
+                }
                 CK(cudaStreamSynchronize(s));
+                if (rows) std::memcpy(r, ah.h_r, sizeof r);
             }
             if (dmp) dfly_file("hc_" + std::to_string(i) + ".f32", df.t, rb, true, s);
             int id;
@@ -10724,6 +10831,8 @@ struct Model::Impl {
         int* const hp = pos ? pos : h_pos;
         win_t0 = now_s();
         cur_p0 = p0;
+        const bool keep = T <= W && rows_on();   // (HY4_ROWS_AHEAD: the rows there already stay)
+        if (!keep) rk.p0 = -1;                   // (every other window writes h_x and h_eg anew)
         if (T > W && ps.on && T >= ps.min_T) {   // (HY4_PSTREAM: the first passes copied ahead)
             if (!ps_chunk(err)) return false;
         } else {
@@ -10737,8 +10846,13 @@ struct Model::Impl {
                 err = "token id " + std::to_string(id) + " outside the vocabulary";
                 return false;
             }
+            if (keep) continue;
             const uint8_t* row = tok_embd + (size_t) id * tok_ld;
             tok_row(tok_type, row, E, h_x + (size_t) t * E);   // ([T][E]: the GPUs copy each row into the hc streams)
+        }
+        if (keep) {
+            rows_fit(ids, T, p0);
+            for (int t = 0; t < T; ++t) rows_emb(t);
         }
         if (!imgs.empty()) image_rows(p0, T, h_x);   // (a picture's image tokens: its rows)
         const double te = now_s();
@@ -10770,7 +10884,11 @@ struct Model::Impl {
                 });
                 eg_crew->wait();
             } else {
-                if (T <= W) engram_willneed(T, p0);
+                if (keep) {   // (the pages asked for between the layers)
+                    eg_lz.kept = true;
+                } else if (T <= W) {
+                    engram_willneed(T, p0);
+                }
                 if (T <= W && tp <= 1 && eg_layers && !hs_on && !dump && !inject && eg_dump == nullptr) {
                     eg_lz.T = T;
                     eg_lz.n = n_look;
@@ -12034,6 +12152,7 @@ struct Model::Impl {
         const int N = (int) cT.size();
         int ok_n = 0;
         const double t_pp = now_s();
+        rk.p0 = -1;   // (RowsKept: the chunks' rows take the place of the kept ones)
         {
             // (thread B made and published in one critical section with the quit check)
             bool made = false;
