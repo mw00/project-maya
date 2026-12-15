@@ -177,6 +177,10 @@ bool mv_heads(const MvJob& b, int H, size_t w_stride, size_t xq_stride, size_t x
 /// (tests) mv_heads's short-row form (MAYA_IQ_MV_RW: rows of at most 16 sub-blocks packed 2 or 4 a warp, the same
 /// bits): 1 / 0 on / off whatever the environment, -1 back to MAYA_IQ_MV_RW (default: on with gfx1100)
 void set_mv_rows(int on);
+#if defined(MAYA_IQ_MV1_FORMS) && !defined(MAYA_USE_HIP)
+/// (tests) one column's GEMV forms (MAYA_IQ_MV1, the same bits): 1 / 0 on / off whatever the environment, -1 back to it
+void set_mv1(int on);
+#endif
 /// (tests) whether mv_heads packs short rows on the current GPU now (set_mv_rows, else MAYA_IQ_MV_RW, else gfx1100)
 bool mv_rows_on();
 

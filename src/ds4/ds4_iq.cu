@@ -1553,6 +1553,75 @@ __global__ void __launch_bounds__(kThreads) mv_kernel(const Jobs J) {
         }
 }
 
+#if defined(MAYA_IQ_MV1_FORMS) && !defined(MAYA_USE_HIP)
+// MAYA_IQ_MV1, one column's GEMVs (a token alone: plain decode, a draft round without a draft) - only in an engine built
+// with MAYA_IQ_MV1_FORMS (maya-hy4), elsewhere this file compiles as without them.  The same sums in the same order as
+// mv_kernel / mv_heads_rows_kernel: the same bits.
+// decode_q8_wide's 9 words in 5 aligned loads of 8 bytes: a block's 34 bytes, at any even offset from an 8-byte
+// boundary, touch 5 of them, and each holds bytes of the block - nothing past the matrix's own 8-byte words is read
+__device__ __forceinline__ void decode_q8_w8(const uint8_t* __restrict__ row, int kb, Sub& s) {
+    const uint8_t* b = row + (size_t) kb * 34;
+    const uint32_t off = (uint32_t) ((uintptr_t) b & 7u);
+    const uint2* m = (const uint2*) (b - off);
+    uint32_t w[10];
+#pragma unroll
+    for (int i = 0; i < 5; ++i) {
+        const uint2 t = m[i];
+        w[2 * i] = t.x;
+        w[2 * i + 1] = t.y;
+    }
+#pragma unroll
+    for (int i = 0; i < 9; ++i) w[i] = (off & 4u) ? w[i + 1] : w[i];
+#pragma unroll
+    for (int t = 0; t < 8; ++t) s.q[t] = (int) ((off & 2u) ? w[t + 1] : (w[t] >> 16) | (w[t + 1] << 16));
+    s.s0 = s.s1 = 1;
+    s.d = __half2float(__ushort_as_half((uint16_t) ((off & 2u) ? w[0] >> 16 : w[0] & 0xffffu)));
+}
+// mv_kernel<kQ8_0, 1> on decode_q8_w8
+__global__ void __launch_bounds__(kThreads) mv1_q8_kernel(const Jobs J) {
+    pdl_wait();
+    pdl_trigger();
+    const MvJob& b = J.j[blockIdx.y];
+    const int row = blockIdx.x * kWarps + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (row >= b.n) return;
+    const uint8_t* w = b.w + (size_t) row * b.ld;
+    const int nsb = b.k / 32;
+    float acc = 0.0f;
+    for (int kb = lane; kb < nsb; kb += 32) {
+        Sub s;
+        decode_q8_w8(w, kb, s);
+        const int4* xp = (const int4*) (b.xq + (size_t) kb * 32);
+        acc = fmaf(b.xd[kb], sub_dot<kQ8_0, kMinMV>(s, xp[0], xp[1]), acc);
+    }
+    const float v = warp_sum(acc);
+    if (lane == 0) b.y[row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
+}
+// on: set_mv1 (the tests), else MAYA_IQ_MV1 unset and compute capability 8.6 (where it was measured), or set and not 0
+static std::atomic<int> g_mv1{-1};
+static bool mv1() {
+    if (const int o = g_mv1.load(std::memory_order_relaxed); o >= 0) return o != 0;
+    static const int env = [] {
+        const char* e = std::getenv("MAYA_IQ_MV1");
+        return e && *e ? (std::atoi(e) != 0 ? 1 : 0) : -1;
+    }();
+    if (env >= 0) return env != 0;
+    static signed char known[64] = {};
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    if (known[dev] == 0) {
+        int major = 0, minor = 0;
+        const bool got = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+        known[dev] = got && major == 8 && minor == 6 ? 1 : -1;
+        (void) cudaGetLastError();
+    }
+    return known[dev] == 1;
+}
+#endif
+
 // mv_kernel with R rows a warp (Q6_K, Q8_0): each lane takes sub-blocks kb = lane, lane + 32, ... of R rows at once,
 // so the activations of a sub-block (its 32 int8 values and scale, every column's) are loaded once for the R rows,
 // not once a row.  mv_kernel's GEMV of a few columns is bound by those loads, not by the weights' bytes: on a V100 its
@@ -1936,6 +2005,34 @@ __global__ void __launch_bounds__(kThreads) mv_heads_rows_kernel(const MvJob b0,
             if (lane == 0) b.y[c * b.ycs + row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
         }
 }
+
+#if defined(MAYA_IQ_MV1_FORMS) && !defined(MAYA_USE_HIP)
+// mv_heads_rows_kernel<kQ8_0, 1, RW> on decode_q8_w8 (MAYA_IQ_MV1)
+template <int RW>
+__global__ void __launch_bounds__(kThreads) mv1_heads_q8_kernel(const MvJob b0, size_t w_st, size_t xq_st, size_t xd_st,
+                                                                size_t y_st) {
+    pdl_wait();
+    pdl_trigger();
+    MvJob b = b0;
+    b.w += (size_t) blockIdx.y * w_st;
+    b.xq += (size_t) blockIdx.y * xq_st;
+    b.xd += (size_t) blockIdx.y * xd_st;
+    b.y += (size_t) blockIdx.y * y_st;
+    constexpr int LPR = 32 / RW;
+    const int lane32 = threadIdx.x & 31, lane = lane32 % LPR;
+    const int row = (blockIdx.x * kWarps + (threadIdx.x >> 5)) * RW + lane32 / LPR;
+    if (row >= b.n) return;
+    float acc = 0.0f;
+    if (lane < b.k / 32) {
+        Sub s;
+        decode_q8_w8(b.w + (size_t) row * b.ld, lane, s);
+        const int4* xp = (const int4*) (b.xq + (size_t) lane * 32);
+        acc = fmaf(b.xd[lane], sub_dot<kQ8_0, kMinMV>(s, xp[0], xp[1]), acc);
+    }
+    const float v = lanes_sum<RW>(acc);
+    if (lane == 0) b.y[row] = b.alpha * v + (b.bias != nullptr ? b.bias[row] : 0.0f);
+}
+#endif
 
 // ---------------------------------------------------------------- the prompt sets' light experts
 // A set's experts of a few rows (<= kLightRows: a prompt of a few hundred tokens spreads ~10 over most of 384 experts)
@@ -2786,7 +2883,13 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
         }
     }
     if constexpr (T == kQ6_K || T == kQ8_0) {   // (R rows a warp: mv_rows_kernel - mv_kernel's columns, sums and order)
+#if defined(MAYA_IQ_MV1_FORMS) && !defined(MAYA_USE_HIP)
+        // (Q6_K, one column: 2 rows a warp from 3072 rows on, not 8192 - attn_output 16384 -> 3072 57.1 -> 52.7 us)
+        static const bool rows_env = std::getenv("MAYA_IQ_MV_ROWS") != nullptr;
+        const int R = T == kQ6_K && max_c <= 1 && max_n >= 3072 && !rows_env && mv1() ? 2 : rows_a_warp(max_n, max_c, T == kQ6_K);
+#else
         const int R = rows_a_warp(max_n, max_c, T == kQ6_K);
+#endif
         const bool wd = T == kQ8_0 && wide;
         static const int hold_mode_env = [] {
             const char* v = std::getenv("MAYA_IQ_MV_HOLD");
@@ -2893,6 +2996,12 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s, bool wid
     }
     if constexpr (T == kQ8_0)
         if (wide && mv56() && mv8()) {   // (every job's blocks readable in aligned words: mv's check)
+#if defined(MAYA_IQ_MV1_FORMS) && !defined(MAYA_USE_HIP)
+            if (max_c <= 1 && mv1()) {
+                pdl_launch(mv1_q8_kernel, grid, kThreads, 0, s, J);
+                return;
+            }
+#endif
             if (max_c <= 1) pdl_launch(mv_kernel<T, 1, true>, grid, kThreads, 0, s, J);
             else if (max_c <= 4) pdl_launch(mv_kernel<T, 4, true>, grid, kThreads, 0, s, J);
             else if (max_c <= 5) pdl_launch(mv_kernel<T, 5, true>, grid, kThreads, 0, s, J);
@@ -2957,6 +3066,13 @@ bool mv_rows() {
 template <int T, int RW>
 void mv_heads_rows_nc(const MvJob& b, int H, size_t ws, size_t xs, size_t ds, size_t ys, cudaStream_t s) {
     const dim3 grid((unsigned) ((b.n + kWarps * RW - 1) / (kWarps * RW)), (unsigned) H);
+#if defined(MAYA_IQ_MV1_FORMS) && !defined(MAYA_USE_HIP)
+    if constexpr (T == kQ8_0)
+        if (b.ncol <= 1 && mv1()) {
+            pdl_launch(mv1_heads_q8_kernel<RW>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
+            return;
+        }
+#endif
     if (b.ncol <= 1) pdl_launch(mv_heads_rows_kernel<T, 1, RW>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
     else if (b.ncol <= 4) pdl_launch(mv_heads_rows_kernel<T, 4, RW>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
     else if (b.ncol <= 5 && mv56()) pdl_launch(mv_heads_rows_kernel<T, 5, RW>, grid, kThreads, 0, s, b, ws, xs, ds, ys);
@@ -3115,6 +3231,9 @@ bool light_down(const SetArgs& a, cudaStream_t s) {
 
 void set_mv_rows(int on) { g_mv_rows.store(on < 0 ? -1 : on ? 1 : 0, std::memory_order_relaxed); }
 bool mv_rows_on() { return mv_rows(); }
+#if defined(MAYA_IQ_MV1_FORMS) && !defined(MAYA_USE_HIP)
+void set_mv1(int on) { g_mv1.store(on < 0 ? -1 : on ? 1 : 0, std::memory_order_relaxed); }
+#endif
 bool persist_on() {
 #if !DS4_IQ_PERSIST_BUILD
     return false;

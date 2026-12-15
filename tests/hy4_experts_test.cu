@@ -612,6 +612,81 @@ void mv_heads_rows(int type, std::mt19937& rng) {
     }
 }
 
+#if defined(MAYA_IQ_MV1_FORMS) && !defined(MAYA_USE_HIP)
+// MAYA_IQ_MV1: one column's GEMVs, the forms on vs off, every output bit: the matrices through mv (one job and two), the
+// short heads through mv_heads, the matrix at offsets 0, 2, 4 and 6 from an 8-byte boundary (mv takes the Q8_0 form at 0
+// and 4 alone, the short heads at all four)
+void mv1_forms(std::mt19937& rng) {
+    struct Shape {
+        int type, k, n, H, jobs;
+    } shapes[] = {{iq::kQ6_K, 16384, 3072, 1, 1}, {iq::kQ6_K, 3072, 8192, 1, 1}, {iq::kQ6_K, 3072, 8192, 1, 2},
+                  {iq::kQ6_K, 1024, 16384, 1, 1}, {iq::kQ6_K, 3072, 3073, 1, 1}, {iq::kQ6_K, 3072, 1024, 1, 1},
+                  {iq::kQ8_0, 1536, 3072, 1, 1},  {iq::kQ8_0, 3072, 1536, 1, 1}, {iq::kQ8_0, 3072, 1536, 1, 2},
+                  {iq::kQ8_0, 1536, 15360, 1, 1}, {iq::kQ8_0, 192, 512, 64, 1},  {iq::kQ8_0, 192, 512, 32, 1},
+                  {iq::kQ8_0, 512, 256, 64, 1},   {iq::kQ6_K, 512, 256, 64, 1}};
+    std::uniform_int_distribution<int> byte(0, 255), q(-127, 127);
+    std::uniform_real_distribution<float> sc(1e-3f, 1.0f);
+    for (const Shape& z : shapes) {
+        const int bb = iq::block_bytes(z.type), bv = iq::block_values(z.type), rows = z.n * z.H * z.jobs;
+        const size_t ld = (size_t) z.k / bv * bb, nx = (size_t) z.k * z.H;
+        std::vector<uint8_t> w(ld * rows);
+        for (auto& b : w) b = (uint8_t) byte(rng);
+        for (size_t i = 0; i < w.size() / bb; ++i) {   // (each block's half-precision scale: small, of either sign)
+            uint8_t* p = w.data() + i * bb + (z.type == iq::kQ6_K ? bb - 2 : 0);
+            p[0] = (uint8_t) byte(rng);
+            p[1] = (uint8_t) ((byte(rng) & 0x83) | 0x10);
+        }
+        std::vector<int8_t> hq(nx);
+        for (auto& v : hq) v = (int8_t) q(rng);
+        std::vector<float> hd(nx / 32);
+        for (auto& v : hd) v = sc(rng);
+        uint8_t* dw;
+        int8_t* dq;
+        float *dd, *dy;
+        CU(cudaMalloc(&dw, w.size() + 16));
+        CU(cudaMalloc(&dq, nx));
+        CU(cudaMalloc(&dd, hd.size() * 4));
+        CU(cudaMalloc(&dy, (size_t) rows * 4));
+        CU(cudaMemcpy(dq, hq.data(), nx, cudaMemcpyHostToDevice));
+        CU(cudaMemcpy(dd, hd.data(), hd.size() * 4, cudaMemcpyHostToDevice));
+        int diff = 0;
+        for (int at = 0; at < 8; at += 2) {
+            CU(cudaMemcpy(dw + at, w.data(), w.size(), cudaMemcpyHostToDevice));
+            std::vector<uint32_t> y[2];
+            for (int on = 0; on < 2; ++on) {
+                iq::set_mv1(on);
+                CU(cudaMemset(dy, 0xff, (size_t) rows * 4));
+                iq::MvJob j[2];
+                for (int i = 0; i < z.jobs; ++i) {
+                    j[i].w = dw + at + ld * z.n * i;
+                    j[i].ld = ld;
+                    j[i].type = z.type;
+                    j[i].k = z.k;
+                    j[i].n = z.n;
+                    j[i].xq = dq;
+                    j[i].xd = dd;
+                    j[i].y = dy + (size_t) z.n * i;
+                    j[i].ycs = (size_t) z.n;
+                }
+                CHECK(z.H > 1 ? iq::mv_heads(j[0], z.H, ld * z.n, (size_t) z.k, (size_t) z.k / 32, (size_t) z.n, nullptr)
+                              : iq::mv(j, z.jobs, nullptr));
+                y[on].resize((size_t) rows);
+                CU(cudaMemcpy(y[on].data(), dy, (size_t) rows * 4, cudaMemcpyDeviceToHost));
+            }
+            for (size_t i = 0; i < y[0].size(); ++i) diff += y[0][i] != y[1][i];
+        }
+        iq::set_mv1(-1);
+        std::printf("  one column, %s k %d n %d, %d heads, %d jobs: MAYA_IQ_MV1 on vs off: %d of %d values differ\n",
+                    iq::name(z.type), z.k, z.n, z.H, z.jobs, diff, 4 * rows);
+        CHECK(diff == 0);
+        cudaFree(dw);
+        cudaFree(dq);
+        cudaFree(dd);
+        cudaFree(dy);
+    }
+}
+#endif
+
 // HY4_MV_BENCH=1: mv_heads's time a launch, rows packed (MAYA_IQ_MV_RW) vs one a warp, in turns, at Hy4's attention
 // head shapes (k_b: k = nope, n = kv_lora; v_b: k = kv_lora, n = v_mla; a tensor-parallel member's heads), with the
 // two forms' outputs compared.  HY4_MV_BENCH_SHAPES="type:k:n:H ..." (type 8 = Q8_0, 6 = Q6_K) replaces the shapes
@@ -815,6 +890,12 @@ int main() {
         std::mt19937 rng2(7);
         mv_heads_rows(ty, rng2);
     }
+#if defined(MAYA_IQ_MV1_FORMS) && !defined(MAYA_USE_HIP)
+    {
+        std::mt19937 rng2(7);   // (its own draws: the cases after it keep theirs)
+        mv1_forms(rng2);
+    }
+#endif
     // the lower-bit types (gate = up = down a layer): the same three forms
     for (int ty : {iq::kIQ2_XXS, iq::kIQ2_S, iq::kIQ3_XXS, iq::kIQ4_XS, iq::kQ5_K}) {
         CHECK(iq::expert_supported(ty));
