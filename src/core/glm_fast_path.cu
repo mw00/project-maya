@@ -901,13 +901,19 @@ bool Glm5Model::fast_setup(std::string& err) {
     F->ram_resident = getenv("MAYA_GLM_RAM_RESIDENT") != nullptr && std::atoi(getenv("MAYA_GLM_RAM_RESIDENT")) != 0;
     if (const char* rs = getenv("MAYA_GLM_RAM_SLACK")) F->ram_slack = std::max(0, std::atoi(rs));
     else if (F->ram_resident) F->ram_slack = 16;
-    if (cudaStreamCreateWithFlags(&F->cs, cudaStreamNonBlocking) != cudaSuccess ||
+    int prio_lo = 0, prio_hi = 0;
+    cudaDeviceGetStreamPriorityRange(&prio_lo, &prio_hi);
+    const bool ps_ok = cudaStreamCreateWithPriority(&F->ps, cudaStreamNonBlocking, prio_hi) == cudaSuccess ||
+                       (cudaGetLastError(), cudaStreamCreateWithFlags(&F->ps, cudaStreamNonBlocking) == cudaSuccess);
+    if (!ps_ok ||
+        cudaStreamCreateWithFlags(&F->cs, cudaStreamNonBlocking) != cudaSuccess ||
         cudaStreamCreateWithFlags(&F->copy, cudaStreamNonBlocking) != cudaSuccess ||
-        cudaStreamCreateWithFlags(&F->ps, cudaStreamNonBlocking) != cudaSuccess ||
         cudaEventCreateWithFlags(&F->ev_hop, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&F->ev_pred, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&F->ev_pf, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&F->ev_pf_prev, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&F->ev_moe_fork, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&F->ev_moe_join, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&F->ev_done, cudaEventDisableTiming) != cudaSuccess) {
         err = "glm fast: streams/events did not create";
         return false;
@@ -1093,7 +1099,7 @@ bool Glm5Model::fast_setup(std::string& err) {
         need += 64 * 256 + (size_t) (2 * NL * g.n_expert + NL * gf::kSpares) * sizeof(unsigned long long) +
                 8 * 16 + (size_t) (g.arch == GlmArch::GlmDsa ? gf::kMaxEmbd : 4096) * 4 + 4 * 256 + (size_t) g.n_expert * 4 + 256 + 4 * 256;
         need += (size_t) gf::kAhead * g.n_expert * sizeof(float) + 256 + (size_t) E * sizeof(float) + 256;
-        need += (size_t) g.n_sel_max() * sizeof(int) + 256;   // slot_cells
+        need += (size_t) g.n_sel_max() * sizeof(int) + 256 + 256 + 256;   // slot_cells + scratch/res_mask
     }
     if (cudaMalloc(&F->arena, need) != cudaSuccess) {
         err = "glm fast: the activation arena did not allocate";
@@ -1153,8 +1159,7 @@ bool Glm5Model::fast_setup(std::string& err) {
         at, (size_t) (2 * F->n_keys + NL * gf::kSpares) * sizeof(unsigned long long));
     F->md.tab = F->tab;
     F->md.n_keys = F->n_keys;
-    const int scr_slots = gf::win_scratch_slots();
-    F->md.scratch = (unsigned long long*) fa_take_b(at, (size_t) scr_slots * sizeof(unsigned long long));
+    F->md.scratch = (unsigned long long*) fa_take_b(at, gf::kWinScratchMax * sizeof(unsigned long long));
     F->md.fetch_src = (unsigned long long*) fa_take_b(at, 8 * sizeof(unsigned long long));
     for (int b2 = 0; b2 < 2; ++b2) {
         F->pf_buf[b2] = (unsigned long long*) fa_take_b(at, 16 * sizeof(unsigned long long));
@@ -1165,6 +1170,7 @@ bool Glm5Model::fast_setup(std::string& err) {
     F->md.plan_id = (int*) fa_take(at, 8);
     F->md.seq = (unsigned int*) fa_take_b(at, 64);
     F->md.wait_seq = (unsigned int*) fa_take_b(at, 64);
+    F->md.res_mask = (unsigned int*) fa_take_b(at, 64);
     F->md.cpu_part = fa_take(at, E);
     F->md.cpu_flag = (int*) fa_take_b(at, 64);
     if ((size_t) (at - (uint8_t*) F->arena) > need) {
@@ -1317,18 +1323,19 @@ bool Glm5Model::fast_setup(std::string& err) {
     F->lp.assign((size_t) NL, FastState::LayerPool{});
     F->slot_of.assign((size_t) NL * g.n_expert, -1);
     if (n_moe > 0) {
-        // the scratch slots: a fetched expert that found no spare lands here (8 by default, 16 with MAYA_GLM_WIN_SCRATCH_16=1)
-        const size_t sstride = (blob_max + 255u) & ~(size_t) 255u;
-        if (cudaMalloc(&F->scratch, (size_t) scr_slots * sstride) != cudaSuccess) {
+        // the scratch slots: a fetched expert that found no spare lands here (8..kWinScratchMax)
+        const size_t sstride = (blob_max + 4095u) & ~(size_t) 4095u;
+        F->n_scratch = gf::win_scratch_slots(dflash_on_);
+        if (cudaMalloc(&F->scratch, (size_t) F->n_scratch * sstride) != cudaSuccess) {
             err = "glm fast: the scratch slots did not allocate";
             return false;
         }
-        F->scratch_bytes = (size_t) scr_slots * sstride;
+        F->scratch_bytes = (size_t) F->n_scratch * sstride;
         glmd::graph_generation_bump("moe scratch slots");   // glm-dsa B15.6
         {
-            unsigned long long sp[16];
-            for (int i = 0; i < scr_slots; ++i) sp[i] = (unsigned long long) (F->scratch + (size_t) i * sstride);
-            cudaMemcpy(F->md.scratch, sp, (size_t) scr_slots * sizeof(unsigned long long), cudaMemcpyHostToDevice);
+            unsigned long long sp[gf::kWinScratchMax];
+            for (int i = 0; i < F->n_scratch; ++i) sp[i] = (unsigned long long) (F->scratch + (size_t) i * sstride);
+            cudaMemcpy(F->md.scratch, sp, (size_t) F->n_scratch * sizeof(unsigned long long), cudaMemcpyHostToDevice);
         }
         // MAYA_GLM_GROUP_EXPERTS (the batched rows' experts, each once for its group: glm_rows.cu): every row of a
         // group routes before the group's experts run, so a row's fetched experts cannot share the 8 slots above (the
@@ -1433,13 +1440,12 @@ bool Glm5Model::fast_setup(std::string& err) {
         cudaMemGetInfo(&free_b, &total_b);
         {
             const double G = 1073741824.0, used = (double) (total_b - free_b);
-            const size_t scr_b = (size_t) scr_slots * sstride;
-            const double known = (double) (w_arena_bytes_ + state_bytes_ + sc_bytes_ + F->arena_bytes + scr_b);
+            const double known = (double) (w_arena_bytes_ + state_bytes_ + sc_bytes_ + F->arena_bytes + F->scratch_bytes);
             std::fprintf(stderr, "glm fast: CUDA%d VRAM before the expert pool: %.2f of %.2f GB in use - dense weights %.2f, "
                                  "state/KV (%lld ctx) %.2f, activations %.2f, other (context, MTP, scratch, prompt path) "
                                  "%.2f\n", dev_, used / G, (double) total_b / G, (double) w_arena_bytes_ / G,
                          (long long) max_ctx_, (double) state_bytes_ / G,
-                         (double) (sc_bytes_ + F->arena_bytes + scr_b) / G, (used - known) / G);
+                         (double) (sc_bytes_ + F->arena_bytes + F->scratch_bytes) / G, (used - known) / G);
         }
         // the budget: the free VRAM less the reserve (--vram-reserve-mib), or --expert-cache N's (pool_budget), less
         // what this PC's start and requests allocated after the pool before (#1026: late_read)
@@ -5652,6 +5658,8 @@ void Glm5Model::fast_destroy() {
     if (F->ev_pred) cudaEventDestroy(F->ev_pred);
     if (F->ev_pf) cudaEventDestroy(F->ev_pf);
     if (F->ev_pf_prev) cudaEventDestroy(F->ev_pf_prev);
+    if (F->ev_moe_fork) cudaEventDestroy(F->ev_moe_fork);
+    if (F->ev_moe_join) cudaEventDestroy(F->ev_moe_join);
     if (F->cs) cudaStreamDestroy(F->cs);
     if (F->copy) cudaStreamDestroy(F->copy);
     if (F->ps) cudaStreamDestroy(F->ps);
@@ -7952,67 +7960,109 @@ bool Glm5Model::fast_moe_experts(int il, const MoeIo& io, bool pred, int n_ah, c
     // MAYA_GLM_SKIP_EMPTY=1, a batched step's row (glm_rows.cu - the token path's launches are its graphs'): the
     // same per layer (FastState::layer_res: a layer whose every expert is in VRAM), and elsewhere the wait and the
     // fetch as one launch (gf::moe_wait_fetch): a batched step makes these launches once a row and layer, mostly empty
+    static const bool split_moe_env = [] {
+        const char* v = getenv("MAYA_GLM_SPLIT_MOE");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
     const bool skip_empty = rows && glmfast::skip_empty_on();
     const bool empty = F->all_resident || (skip_empty && F->layer_resident(il));
     const bool skip_wf = empty || F->all_vram_or_helper;
-    if (!skip_wf && skip_empty) {
-        gf::moe_wait_fetch(md, g.n_embd, g.n_exp_used, Ly.blob, s);
-    } else if (!skip_wf) {
-        if (!F->ram_resident_warm) {
-            gf::moe_wait(md, g.n_embd, s);
-            if (F->prof_on) F->mark("moe_wait");
-        }
-        gf::moe_fetch(md, g.n_exp_used, Ly.blob, s);
-        if (F->prof_on) F->mark("moe_fetch");
-    }
-    if (pf && pf_at == 1) issue_prefetch();
-    // this layer's own prefetched experts (issued one layer ago) must have landed before they are read
-    if (pf_pending) {
-        if (F->pf_ce)
-            gf::moe_pf_wait((const unsigned int*) (F->pf_n_buf[(il - 1) & 1] + 4), F->pf_flag_d, s);
-        else
-            cudaStreamWaitEvent(s, F->ev_pf_prev, 0);
-    }
-    pf_pending = false;
+    maya::kernels::exl3::MoeArgs xa_pre;
     if (Ly.exl3) {
-        // EXL3: the shared expert's down first (its h is moe_route's q8_1), then the routed experts' gate/up/swiglu
-        // and down over the F32 FFN input, summed in plan order with the CPU lane's part and the shared expert
+        xa_pre.plan_ptr = md.plan_ptr;
+        xa_pre.plan_w = md.plan_w;
+        xa_pre.cpu_part = md.cpu_part;
+        xa_pre.cpu_flag = md.cpu_flag;
+        xa_pre.lay = Ly.xl;
+        xa_pre.k = g.n_exp_used;
+        xa_pre.n_embd = g.n_embd;
+        xa_pre.n_ff = g.n_ff_exp;
+        xa_pre.limit = g.swiglu_exp;
+    }
+    const bool split_moe = split_moe_env && !rows && Ly.exl3 && !skip_wf && !skip_empty && !pf && !pf_pending &&
+                           !F->ram_resident_warm && F->ps != nullptr && F->ev_moe_fork != nullptr &&
+                           F->ev_moe_join != nullptr && md.res_mask != nullptr &&
+                           maya::kernels::exl3::split_phase_ok(xa_pre);
+    if (split_moe) {
+        // Overlap moe_wait/moe_fetch on F->ps with sh_down and resident VRAM experts on F->cs,
+        // then join before fetched experts and combine (bit-exact, CUDA graph safe).
+        cudaEventRecord(F->ev_moe_fork, s);
+        cudaStreamWaitEvent(F->ps, F->ev_moe_fork, 0);
+        gf::moe_wait(md, g.n_embd, F->ps);
+        gf::moe_fetch(md, g.n_exp_used, Ly.blob, F->ps);
+        cudaEventRecord(F->ev_moe_join, F->ps);
+        bool sh_ok = true;
         if (Ly.sh_down.q != nullptr) {
             const gf::MvJob sd = {Ly.sh_down.q, F->sh_hq, nullptr, F->sh_out, nullptr, 1.0f, Ly.sh_down.type, FFs,
                                   g.n_embd};
-            if (!gf::mv(&sd, 1, s)) { err = "glm fast: shared expert down"; return false; }
+            sh_ok = gf::mv(&sd, 1, s);
         }
-        maya::kernels::exl3::MoeArgs xa;
-        xa.plan_ptr = md.plan_ptr;
-        xa.plan_w = md.plan_w;
-        xa.cpu_part = md.cpu_part;
-        xa.cpu_flag = md.cpu_flag;
-        xa.lay = Ly.xl;
-        xa.k = g.n_exp_used;
-        xa.n_embd = g.n_embd;
-        xa.n_ff = g.n_ff_exp;
-        xa.limit = g.swiglu_exp;
-        maya::kernels::exl3::moe_gate_up(xa, io.x, nullptr, s);
+        if (sh_ok) {
+            xa_pre.res_mask = md.res_mask;
+            xa_pre.phase = 1;
+            maya::kernels::exl3::moe_gate_up(xa_pre, io.x, nullptr, s);
+            maya::kernels::exl3::moe_down(xa_pre, nullptr, Ly.sh_down.q != nullptr ? F->sh_out : nullptr, io.ffn, s);
+            if (F->prof_on) F->mark("moe_res_p1");
+        }
+        cudaStreamWaitEvent(s, F->ev_moe_join, 0);
+        if (!sh_ok) { err = "glm fast: shared expert down"; return false; }
+        if (F->prof_on) F->mark("moe_fetch");
+        xa_pre.phase = 2;
+        maya::kernels::exl3::moe_gate_up(xa_pre, io.x, nullptr, s);
         if (F->prof_on) F->mark("moe_gate_up");
-        maya::kernels::exl3::moe_down(xa, nullptr, Ly.sh_down.q != nullptr ? F->sh_out : nullptr, io.ffn, s);
+        maya::kernels::exl3::moe_down(xa_pre, nullptr, Ly.sh_down.q != nullptr ? F->sh_out : nullptr, io.ffn, s);
         if (F->prof_on) F->mark("moe_down");
+        pf_pending = false;
     } else {
-    // (the shared expert's down rides the gate/up launch: sh_out)
-    bool sh_apart = false;   // glm-dsa B2.4 / B10.7: a shared down the fused dot cannot serve runs on its own into sh_out
-    if (!glmdsa::shexp_down_apart(F->dsa.get(), Ly.sh_down, F->sh_hq, FFs, g.n_embd, F->sh_out, s, sh_apart)) {
-        err = "glm fast: shared expert down";
-        return false;
-    }
-    gf::moe_gate_up(Ly.gu_type, md, g.n_exp_used, g.n_embd, Ly.ff, g.swiglu_exp, io.xq, F->hq,
-                    sh_apart ? nullptr : Ly.sh_down.q, Ly.sh_down.type, F->sh_hq, FFs, F->sh_out, s);
-    if (F->prof_on) F->mark("moe_gate_up");
+        if (!skip_wf && skip_empty) {
+            gf::moe_wait_fetch(md, g.n_embd, g.n_exp_used, Ly.blob, s);
+        } else if (!skip_wf) {
+            if (!F->ram_resident_warm) {
+                gf::moe_wait(md, g.n_embd, s);
+                if (F->prof_on) F->mark("moe_wait");
+            }
+            gf::moe_fetch(md, g.n_exp_used, Ly.blob, s);
+            if (F->prof_on) F->mark("moe_fetch");
+        }
+        if (pf && pf_at == 1) issue_prefetch();
+        // this layer's own prefetched experts (issued one layer ago) must have landed before they are read
+        if (pf_pending) {
+            if (F->pf_ce)
+                gf::moe_pf_wait((const unsigned int*) (F->pf_n_buf[(il - 1) & 1] + 4), F->pf_flag_d, s);
+            else
+                cudaStreamWaitEvent(s, F->ev_pf_prev, 0);
+        }
+        pf_pending = false;
+        if (Ly.exl3) {
+            // EXL3: the shared expert's down first (its h is moe_route's q8_1), then the routed experts' gate/up/swiglu
+            // and down over the F32 FFN input, summed in plan order with the CPU lane's part and the shared expert
+            if (Ly.sh_down.q != nullptr) {
+                const gf::MvJob sd = {Ly.sh_down.q, F->sh_hq, nullptr, F->sh_out, nullptr, 1.0f, Ly.sh_down.type, FFs,
+                                      g.n_embd};
+                if (!gf::mv(&sd, 1, s)) { err = "glm fast: shared expert down"; return false; }
+            }
+            maya::kernels::exl3::moe_gate_up(xa_pre, io.x, nullptr, s);
+            if (F->prof_on) F->mark("moe_gate_up");
+            maya::kernels::exl3::moe_down(xa_pre, nullptr, Ly.sh_down.q != nullptr ? F->sh_out : nullptr, io.ffn, s);
+            if (F->prof_on) F->mark("moe_down");
+        } else {
+            // (the shared expert's down rides the gate/up launch: sh_out)
+            bool sh_apart = false;   // glm-dsa B2.4 / B10.7: a shared down the fused dot cannot serve runs on its own into sh_out
+            if (!glmdsa::shexp_down_apart(F->dsa.get(), Ly.sh_down, F->sh_hq, FFs, g.n_embd, F->sh_out, s, sh_apart)) {
+                err = "glm fast: shared expert down";
+                return false;
+            }
+            gf::moe_gate_up(Ly.gu_type, md, g.n_exp_used, g.n_embd, Ly.ff, g.swiglu_exp, io.xq, F->hq,
+                            sh_apart ? nullptr : Ly.sh_down.q, Ly.sh_down.type, F->sh_hq, FFs, F->sh_out, s);
+            if (F->prof_on) F->mark("moe_gate_up");
 #if defined(MAYA_USE_HIP)
-    if (!maya::kernels::glm_hip_down::moe_down(Ly.d_type, md, g.n_exp_used, g.n_embd, Ly.ff, Ly.down_off, F->hq,
-                                               Ly.sh_down.q != nullptr ? F->sh_out : nullptr, io.ffn, s))
+            if (!maya::kernels::glm_hip_down::moe_down(Ly.d_type, md, g.n_exp_used, g.n_embd, Ly.ff, Ly.down_off, F->hq,
+                                                       Ly.sh_down.q != nullptr ? F->sh_out : nullptr, io.ffn, s))
 #endif
-        gf::moe_down(Ly.d_type, md, g.n_exp_used, g.n_embd, Ly.ff, Ly.down_off, F->hq,
-                     Ly.sh_down.q != nullptr ? F->sh_out : nullptr, io.ffn, s);
-    if (F->prof_on) F->mark("moe_down");
+                gf::moe_down(Ly.d_type, md, g.n_exp_used, g.n_embd, Ly.ff, Ly.down_off, F->hq,
+                             Ly.sh_down.q != nullptr ? F->sh_out : nullptr, io.ffn, s);
+            if (F->prof_on) F->mark("moe_down");
+        }
     }
     // the CPU lane's experts last: the device's own down rows ran while the CPU worked (none: all in VRAM)
     if (lane && !empty && !moe_defer_wait_) {

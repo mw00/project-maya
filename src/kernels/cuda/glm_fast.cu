@@ -4684,7 +4684,8 @@ struct RouteArgs {
                                 // (0: all); the top-1 always runs, the kept weights are renormalised when the model's are
     int norm_mode;              // glm-dsa B5.1: kRouteNormClamp (Maya, llama.cpp) or kRouteNormHf (glm-dsa, + 1e-20)
     unsigned long long rand_seed = 0;   // glm-dsa B15.7: MAYA_GLM_RANDOM_ROUTING's seed (0: the router's own ids)
-    int scr_slots = 8;                  // 8 default, 16 with MAYA_GLM_WIN_SCRATCH_16=1
+    int scr_cap = 8;                    // active scratch slots for verify-window routing (8..kWinScratchMax)
+    unsigned int scr_own = 0;           // bitmask of this staggered group's own scratch slots (clash fallback stays inside)
     int* prov = nullptr;                // a provisional route (prov_t >= 1): the window's serial and log (see ProvLog)
     int prov_t = 0;
 };
@@ -4861,6 +4862,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
             if (a.d.route_error != nullptr && *a.d.route_error == 0) *a.d.route_error = 4 * a.layer + bad;
             if (a.d.route_err_d != nullptr && *a.d.route_err_d == 0) *a.d.route_err_d = 4 * a.layer + bad;
             *a.d.wait_seq = 0u;
+            if (a.d.res_mask != nullptr) *a.d.res_mask = 0xffffffffu;
             if (a.d.cpu_seq != nullptr) *a.d.cpu_seq = 0u;
             *a.d.cpu_flag = 0;
             *a.d.pf_n = 0;
@@ -5100,24 +5102,24 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
                             ++n_pr;
                         }
                     } else if (a.scr_used != nullptr) {
-                        // a verify window: a scratch slot no earlier token of the layer took
+                        // a verify window: a scratch slot no earlier token of the layer took (up to kWinScratchMax = 32)
                         const unsigned int u = *a.scr_used;
-                        int j = 0;
-                        const int n_scr = a.scr_slots > 8 ? 16 : 8;
-                        while (j < n_scr && ((u >> j) & 1u)) ++j;
-                        if (j < n_scr) {
+                        const unsigned int cap_mask = a.scr_cap >= 32 ? 0xffffffffu : (1u << a.scr_cap) - 1u;
+                        const unsigned int avail = cap_mask & ~u;
+                        if (avail != 0u) {
+                            const int j = __ffs(avail) - 1;
                             *a.scr_used = u | (1u << j);
                             ptr = a.d.scratch[j];
                         } else {
                             a.scr_used[1] |= 0x80000000u;   // sticky for the window (word 0 resets each layer)
-                            // a staggered group (bits 8-15 for 8 slots, bits 16-31 for 16 slots: its own slots) reuses
-                            // one of ITS slots so it never overwrites the other staggered group's active slots
-                            const unsigned int own = (u >> n_scr) & ((1u << n_scr) - 1u);
-                            int f = i;
+                            // a staggered group reuses one of ITS own slots (a.scr_own): the other group's still hold
+                            // experts of a layer it has yet to compute
+                            const unsigned int own = a.scr_own & cap_mask;
+                            int f = i % a.scr_cap;
                             if (own != 0u) {
                                 const int n = i % __popc(own);
                                 f = 0;
-                                for (int c = 0; f < n_scr; ++f)
+                                for (int c = 0; f < a.scr_cap; ++f)
                                     if (((own >> f) & 1u) && c++ == n) break;
                             }
                             ptr = a.d.scratch[f];
@@ -5193,6 +5195,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
         *a.d.seq = seq;
         s_seq = seq;
         *a.d.wait_seq = mask ? seq : 0u;
+        if (a.d.res_mask != nullptr) *a.d.res_mask = ~(mask | fetch);
 #if defined(MAYA_USE_HIP)
         if (a.d.cpu_seq != nullptr) {
             if (a.d.peer_req != nullptr && !cpu) *a.d.cpu_seq = seq | maya::kernels::glm_hip_mb::kSeqNoAddBit;
@@ -5455,52 +5458,9 @@ __device__ unsigned int moe_stream_mask(const MoeDev& d) {
 // it (zephel01/Abyss d626d96).  Block b takes the chunks b modulo their count; with more blocks than chunks each chunk
 // is split between them.  A bit that never comes gives up after ~60 s like moe_wait.  (Every value deciding this
 // block's path is the same for all its threads: the __syncthreads below are reached by all or none.)
-__device__ void moe_stream_copy(const MoeDev& d, int i, const uint8_t* s, uint8_t* t) {
-    const volatile MoeResponse* r = (const volatile MoeResponse*) d.resp;
-    const int rch = r->s_chunks;
-    const unsigned long long gu = r->s_gu, dn = r->s_dn;
-    const int nb = 3 * rch, G = (int) gridDim.x, b = (int) blockIdx.x;
-    const bool split = G >= nb;
-    const int nsub = split ? G / nb : 1, sub = split ? b / nb : 0;
-    if (nb <= 0 || sub >= nsub) return;
-    for (int bit = split ? b % nb : b; bit < nb; bit += split ? nb : G) {
-        const int part = bit / rch, c = bit % rch;
-        const unsigned long long len = part == 2 ? dn : gu;
-        const unsigned long long piece = ((len + (unsigned long long) rch - 1) / rch + 4095ull) & ~4095ull;
-        const unsigned long long c0 = min(len, (unsigned long long) c * piece), c1 = min(len, c0 + piece);
-        if (c1 <= c0) continue;
-        const unsigned long long n = c1 - c0, per = ((n + nsub - 1) / nsub + 15ull) & ~15ull;
-        const unsigned long long a0 = min(n, (unsigned long long) sub * per), a1 = min(n, a0 + per);
-        if (a1 <= a0) continue;
-        if (threadIdx.x == 0) {
-            const long long t0 = clock64();
-            while (((r->ready[i] >> bit) & 1u) == 0u) {
-                if (clock64() - t0 > (1ll << 36)) break;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-                __nanosleep(128);   // (fewer polls over PCIe beside the copies)
-#endif
-            }
-            __threadfence_system();
-        }
-        __syncthreads();
-        const unsigned long long off = (part == 0 ? 0ull : part == 1 ? gu : 2ull * gu) + c0 + a0;
-        const uint8_t* sp = s + off;
-        uint8_t* tp = t + off;
-        const size_t nbytes = (size_t) (a1 - a0);
-        if ((((unsigned long long) sp | (unsigned long long) tp) & 15ull) == 0ull) {
-            const size_t m16 = nbytes / 16;
-            for (size_t j = threadIdx.x; j < m16; j += blockDim.x) ((uint4*) tp)[j] = ((const uint4*) sp)[j];
-            for (size_t j = m16 * 16 + threadIdx.x; j < nbytes; j += blockDim.x) tp[j] = sp[j];
-        } else {
-            for (size_t j = threadIdx.x; j < nbytes; j += blockDim.x) tp[j] = sp[j];
-        }
-        __syncthreads();
-    }
-}
-
 __device__ __forceinline__ void stream_copy_uint4(const uint4* s, uint4* t, size_t start, size_t stride,
                                                   size_t n16) {
-#if !defined(MAYA_USE_HIP)
+#if !defined(MAYA_USE_HIP) && !defined(MAYA_USE_SYCL)
     size_t j = start;
     const size_t stride4 = stride * 4;
     for (; j + stride * 3 < n16; j += stride4) {
@@ -5519,19 +5479,90 @@ __device__ __forceinline__ void stream_copy_uint4(const uint4* s, uint4* t, size
 #endif
 }
 
-// one block per SM (or MAYA_GLM_FETCH_SMS), 16-byte L2-streaming loads with active-miss compaction
+__device__ void moe_stream_copy(const MoeDev& d, int i, const uint8_t* s, uint8_t* t, int& s_bit) {
+    const volatile MoeResponse* r = (const volatile MoeResponse*) d.resp;
+    const int rch = r->s_chunks;
+    const unsigned long long gu = r->s_gu, dn = r->s_dn;
+    const int nb = 3 * rch, G = (int) gridDim.x, b = (int) blockIdx.x;
+    const bool split = G >= nb;
+    const int nsub = split ? G / nb : 1, sub = split ? b / nb : 0;
+    if (nb <= 0 || nb > 32 || sub >= nsub) return;
+    // Pre-filter non-empty chunks assigned to this block so OOO consumption never waits on 0-byte tails.
+    unsigned int todo = 0u;
+    for (int bit = split ? b % nb : b; bit < nb; bit += split ? nb : G) {
+        const int part = bit / rch, c = bit % rch;
+        const unsigned long long len = part == 2 ? dn : gu;
+        const unsigned long long piece = ((len + (unsigned long long) rch - 1) / rch + 4095ull) & ~4095ull;
+        const unsigned long long c0 = min(len, (unsigned long long) c * piece), c1 = min(len, c0 + piece);
+        if (c1 <= c0) continue;
+        const unsigned long long n = c1 - c0, per = ((n + nsub - 1) / nsub + 15ull) & ~15ull;
+        const unsigned long long a0 = min(n, (unsigned long long) sub * per), a1 = min(n, a0 + per);
+        if (a1 > a0) todo |= (1u << bit);
+    }
+    while (todo != 0u) {
+        if (threadIdx.x == 0) {
+            const long long t0 = clock64();
+            unsigned int avail = 0u;
+            while ((avail = (todo & r->ready[i])) == 0u) {
+                if (clock64() - t0 > (1ll << 36)) break;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                __nanosleep(128);   // (fewer polls over PCIe beside the copies)
+#endif
+            }
+            s_bit = avail != 0u ? (__ffs((int) avail) - 1) : -1;
+            __threadfence_system();
+        }
+        __syncthreads();
+        const int bit = s_bit;
+        __syncthreads();
+        if (bit < 0) break;
+        todo &= ~(1u << bit);
+        const int part = bit / rch, c = bit % rch;
+        const unsigned long long len = part == 2 ? dn : gu;
+        const unsigned long long piece = ((len + (unsigned long long) rch - 1) / rch + 4095ull) & ~4095ull;
+        const unsigned long long c0 = min(len, (unsigned long long) c * piece), c1 = min(len, c0 + piece);
+        const unsigned long long n = c1 - c0, per = ((n + nsub - 1) / nsub + 15ull) & ~15ull;
+        const unsigned long long a0 = min(n, (unsigned long long) sub * per), a1 = min(n, a0 + per);
+        const unsigned long long off = (part == 0 ? 0ull : part == 1 ? gu : 2ull * gu) + c0 + a0;
+        const uint8_t* sp = s + off;
+        uint8_t* tp = t + off;
+        const size_t nbytes = (size_t) (a1 - a0);
+        if ((((unsigned long long) sp | (unsigned long long) tp) & 15ull) == 0ull) {
+            const size_t m16 = nbytes / 16;
+            stream_copy_uint4((const uint4*) sp, (uint4*) tp, (size_t) threadIdx.x, (size_t) blockDim.x, m16);
+            for (size_t j = m16 * 16 + threadIdx.x; j < nbytes; j += blockDim.x) tp[j] = sp[j];
+        } else {
+            for (size_t j = threadIdx.x; j < nbytes; j += blockDim.x) tp[j] = sp[j];
+        }
+        __syncthreads();
+    }
+}
+
+// one block per SM (or MAYA_GLM_FETCH_SMS), 16-byte L2-streaming loads with RAM-first active-miss compaction
 __global__ void __launch_bounds__(256) moe_fetch_kernel(MoeDev d, int k, size_t n16) {
     __shared__ unsigned long long s_src[8], s_dst[8];
     __shared__ int s_idx[8];
-    __shared__ int s_nf;
+    __shared__ int s_nf, s_bit;
     __shared__ unsigned int s_sm;
     if (threadIdx.x == 0) {
-        s_sm = moe_stream_mask(d);
+        const unsigned int sm = moe_stream_mask(d);
+        s_sm = sm;
         int nf = 0;
         const int lim = k < 8 ? k : 8;
+        // Copy ready RAM-resident fetches first so PCIe transfer overlaps NVMe first-chunk latency.
         for (int i = 0; i < lim; ++i) {
             const unsigned long long src = d.fetch_src[i];
-            if (src != 0ull) {
+            if (src != 0ull && ((sm >> i) & 1u) == 0u) {
+                s_src[nf] = src;
+                s_dst[nf] = d.plan_ptr[i];
+                s_idx[nf] = i;
+                ++nf;
+            }
+        }
+        // Copy streamed disk misses second while earlier chunks are already landing.
+        for (int i = 0; i < lim; ++i) {
+            const unsigned long long src = d.fetch_src[i];
+            if (src != 0ull && ((sm >> i) & 1u) != 0u) {
                 s_src[nf] = src;
                 s_dst[nf] = d.plan_ptr[i];
                 s_idx[nf] = i;
@@ -5549,7 +5580,7 @@ __global__ void __launch_bounds__(256) moe_fetch_kernel(MoeDev d, int k, size_t 
     for (int idx = 0; idx < nf; ++idx) {
         const int i = s_idx[idx];
         if ((sm >> i) & 1u) {
-            moe_stream_copy(d, i, (const uint8_t*) s_src[idx], (uint8_t*) s_dst[idx]);
+            moe_stream_copy(d, i, (const uint8_t*) s_src[idx], (uint8_t*) s_dst[idx], s_bit);
             continue;
         }
         stream_copy_uint4((const uint4*) s_src[idx], (uint4*) s_dst[idx], start, stride, n16);
@@ -5594,6 +5625,7 @@ __global__ void __launch_bounds__(256) moe_fetch_win_kernel(const unsigned long 
 __global__ void __launch_bounds__(256) moe_wait_fetch_kernel(MoeDev d, int n_embd, int k, size_t n16) {
     __shared__ unsigned int s_need;
     __shared__ unsigned long long s_src[8];
+    __shared__ int s_bit;
     const int tid = threadIdx.x;
     if (tid == 0) {
         s_need = *(volatile unsigned int*) d.wait_seq;
@@ -5643,17 +5675,18 @@ __global__ void __launch_bounds__(256) moe_wait_fetch_kernel(MoeDev d, int n_emb
         s_sm = s_need != 0u && d.resp != nullptr && ((volatile const MoeResponse*) d.resp)->seq == s_need
                    ? ((volatile const MoeResponse*) d.resp)->stream_mask : 0u;
     __syncthreads();
-    for (int i = 0; i < k; ++i) {
+    const int lim = k < 8 ? k : 8;
+    const size_t stride = (size_t) gridDim.x * blockDim.x;
+    const size_t start = blockIdx.x * (size_t) blockDim.x + threadIdx.x;
+    for (int i = 0; i < lim; ++i) {
         const unsigned long long src = s_src[i];
-        if (src == 0ull) continue;
-        if ((s_sm >> i) & 1u) {
-            moe_stream_copy(d, i, (const uint8_t*) src, (uint8_t*) d.plan_ptr[i]);
-            continue;
-        }
-        const uint4* s = (const uint4*) src;
-        uint4* t = (uint4*) d.plan_ptr[i];
-        for (size_t j = blockIdx.x * (size_t) blockDim.x + threadIdx.x; j < n16; j += (size_t) gridDim.x * blockDim.x)
-            t[j] = s[j];
+        if (src == 0ull || ((s_sm >> i) & 1u) != 0u) continue;
+        stream_copy_uint4((const uint4*) src, (uint4*) d.plan_ptr[i], start, stride, n16);
+    }
+    for (int i = 0; i < lim; ++i) {
+        const unsigned long long src = s_src[i];
+        if (src == 0ull || ((s_sm >> i) & 1u) == 0u) continue;
+        moe_stream_copy(d, i, (const uint8_t*) src, (uint8_t*) d.plan_ptr[i], s_bit);
     }
 }
 
@@ -8268,7 +8301,8 @@ void moe_route(const float* logits, const float* bias, int n_expert, int k, floa
                int max_prefetch, const float* ahead_logits, const float* const* ahead_bias, int n_ahead,
                int skip_from, unsigned long long cpu_plan, int promote_min, int pf_rank, int near_n, int win,
                unsigned int* scr_used, int win_n, int disk_skip_from, float disk_skip_w, float miss_skip_w,
-               int win_rows, bool resident_ok, int norm_mode, int scr_slots, int* prov, int prov_t) {
+               int win_rows, bool resident_ok, int norm_mode, int scr_cap, int* prov, int prov_t,
+               unsigned int scr_own) {
     if (const char* why = moe_limits_error(n_embd, k, n_expert)) {   // glm-dsa: fail closed, never past x[kMaxEmbd]
         std::fprintf(stderr, "glm_fast moe_route: n_embd %d, k %d, n_expert %d refused: %s\n", n_embd, k, n_expert, why);
         g_launch_errors.fetch_add(1, std::memory_order_relaxed);
@@ -8292,7 +8326,8 @@ void moe_route(const float* logits, const float* bias, int n_expert, int k, floa
     a.affinity = affinity;
     a.norm_mode = norm_mode;   // glm-dsa B5.1
     a.rand_seed = glmd::random_routing_seed();   // glm-dsa B15.7 (0 unless MAYA_GLM_RANDOM_ROUTING=1)
-    a.scr_slots = scr_slots > 8 ? 16 : 8;
+    a.scr_cap = std::max(8, std::min(kWinScratchMax, scr_cap));
+    a.scr_own = scr_own;
     if (prov != nullptr && prov_t >= 1 && prov_t < 16) {   // a provisional route (ProvLog)
         a.prov = prov;
         a.prov_t = prov_t;

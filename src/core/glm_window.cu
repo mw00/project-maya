@@ -919,8 +919,14 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
 #endif
                 gf::moe_cpu_wait_rows(cw, T, E, s);
         };
-        // this layer's scratch claims (word 1 stays sticky): all slots free, or the group's half (words 8 / 9 hold the
-        // claim words that leave a group only its own slots free)
+        // this layer's scratch claims (word 1 stays sticky): all n_scr slots free, or the group's half (words 8 / 9
+        // hold the initial claim words that leave a group only its own slots free)
+        const int n_scr = std::max(8, std::min(gf::kWinScratchMax, F->n_scratch));
+        const uint32_t all_mask = n_scr >= 32 ? 0xffffffffu : (1u << n_scr) - 1u;
+        const int half = n_scr / 2;
+        const uint32_t own0 = (1u << half) - 1u;
+        const uint32_t own1 = all_mask ^ own0;
+        const uint32_t scr_own = (part == 0) ? all_mask : (gid == 0 ? own0 : own1);
         unsigned int* scr = W.scr + (gid == 1 ? 2 : 0);
         const bool fetch_batch_env = win_fetch_batch_env();
         const bool fetch_overlap_env = win_fetch_overlap_env();
@@ -935,7 +941,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
         const bool batch_fetch = (fetch_batch_env || fetch_overlap_env) && F->ram_resident_warm;
         const bool win_all_cpu_now = lane && (win_plan == 0x876543210ull);
         const bool overlap_fetch = fetch_overlap_env && batch_fetch && part == 0 && !multi && Ly.exl3 && x3_batch_early &&
-                                   W.wh != nullptr && x3::several_ok() && !F->all_resident && !win_all_cpu_now &&
+                                   W.wh != nullptr && x3::several_ok() && !F->all_resident && !F->all_vram_or_helper && !win_all_cpu_now &&
                                    W.grp_ptr2 != nullptr && W.fetch_s != nullptr && W.ev_routed != nullptr &&
                                    W.ev_fetched != nullptr;
         if (part != 2) {
@@ -999,7 +1005,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                                   nullptr, nullptr, 0, nullptr, ah_bias, 0, keep, lane ? win_plan : 0ull, promote_min, 0, 0, t,
                                   scr, t0 + T, 8, 0.0f, 0.0f, 0, true,
                                   g.arch == GlmArch::GlmDsa ? gf::kRouteNormHf : gf::kRouteNormClamp,
-                                  gf::win_scratch_slots());   // glm-dsa L1-4 (B5.1)
+                                  n_scr, nullptr, 0, scr_own);   // glm-dsa L1-4 (B5.1)
                     ++F->expected;
                     if (W.uid != nullptr)
                         cudaMemcpyAsync(W.uid + ((size_t) (il - l0_) * kWinMax + t) * 8, mt.plan_id, 8 * sizeof(int),
@@ -1025,7 +1031,7 @@ bool Glm5Model::fast_moe_window(int il, int t0, int T, int part, int gid, std::s
                               nullptr, nullptr, 0, nullptr, ah_bias, 0, keep, lane ? win_plan : 0ull, promote_min, 0, 0, t,
                               scr, t0 + T, 8, 0.0f, 0.0f, 0, true,
                               g.arch == GlmArch::GlmDsa ? gf::kRouteNormHf : gf::kRouteNormClamp,
-                              gf::win_scratch_slots());   // glm-dsa L1-4 (B5.1)
+                              n_scr, nullptr, 0, scr_own);   // glm-dsa L1-4 (B5.1)
                 ++F->expected;
                 // (every expert in VRAM, or every RAM-tier expert routed to CPU with no disk tier: wait and fetch are no-ops)
                 // (only after the start's warm check: MAYA_GLM_WARM=0 fills the RAM tier on demand, and an expert still on
@@ -1629,19 +1635,17 @@ bool Glm5Model::window(const int32_t* tokens, int T, int32_t* out, std::string& 
         m->fast_->win.per_token = false;
         auto& Wm = m->fast_->win;
         if (Wm.scr != nullptr) {
-            // the claim and sticky words of both groups; words 8 / 9: the claim words that leave group A slots 0-3
-            // (0-7 when 16-slot opt-in is enabled) and group B slots 4-7 (8-15) (fast_moe_window)
+            const int n_scr = std::max(8, std::min(gf::kWinScratchMax, m->fast_->n_scratch));
+            const uint32_t all_mask = n_scr >= 32 ? 0xffffffffu : (1u << n_scr) - 1u;
+            const int half = n_scr / 2;
+            const uint32_t own0 = (1u << half) - 1u;
+            const uint32_t own1 = all_mask ^ own0;
+            // the claim and sticky words of both groups; words 8 / 9: the initial claim words that leave group A slots
+            // [0, half) and group B slots [half, n_scr) (a staggered window's layer halves: fast_moe_window)
             cudaMemsetAsync(Wm.scr, 0, 4 * sizeof(unsigned int), m->fast_->cs);
             if (Wm.scr_h != nullptr) {
-                if (gf::win_scratch_slots() == 16) {
-                    // bits 16-31: the group's own slots in 16-slot mode
-                    Wm.scr_h[8] = 0xFF00u | (0x00FFu << 16);
-                    Wm.scr_h[9] = 0x00FFu | (0xFF00u << 16);
-                } else {
-                    // bits 8-15: the group's own slots in default 8-slot mode
-                    Wm.scr_h[8] = 0xF0u | (0x0Fu << 8);
-                    Wm.scr_h[9] = 0x0Fu | (0xF0u << 8);
-                }
+                Wm.scr_h[8] = all_mask & ~own0;
+                Wm.scr_h[9] = all_mask & ~own1;
                 cudaMemcpyAsync(Wm.scr + 8, Wm.scr_h + 8, 2 * sizeof(unsigned int), cudaMemcpyHostToDevice,
                                 m->fast_->cs);
             }

@@ -129,7 +129,10 @@ struct MoeArgs {
     MixedLayouts mix;     // (n > 0: the experts' layouts by class - lay is not used)
     int k = 8, n_embd = 4096, n_ff = 2048;
     float limit = 0.0f;   // 0: no clamp
+    const unsigned int* res_mask = nullptr;    // split-phase overlap: bit i == 1 iff entry i is already resident/zero
+    int phase = 0;                             // 0: all-in-one, 1: resident-only, 2: fetched-only + combine
 };
+bool split_phase_ok(const MoeArgs& a);
 void moe_gate_up(const MoeArgs& a, const float* x, float* h, cudaStream_t s);
 void moe_down(const MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s);
 
