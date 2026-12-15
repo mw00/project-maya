@@ -71,7 +71,12 @@ def vision_bf16(st, model: pathlib.Path, vdir: pathlib.Path | None) -> str | Non
             fn, dt, shape, off, nb = e
             st.t[k] = (fn, dt, flat_patch(k, shape), off, nb)
             src.add(fn)
-    whole = SHARD1 if SHARD1 in st.files else None   # (a whole BF16 tower: shard 1, else the vision folder's)
+    # (a whole BF16 tower: shard 1, else the vision folder's.  Shard 1 is the whole tower in 1017's checkpoint only:
+    #  1214's keeps the aligner, the patch embedding and the norm there and one block a shard in shards 3-34, so a
+    #  tower taken from its shard 1 alone would lack every block the quant's own copy has - #1729)
+    whole = SHARD1 if SHARD1 in st.files and tower_blocks(bad) <= tower_blocks(
+        k for k, e in st.t.items() if e[0] == SHARD1) else None
+    part1 = SHARD1 in st.files and whole is None
     left = [k for k in bad if st.t[k][1] != "BF16"]
     if left and whole is None and vdir is not None and (vdir / "vision.json").is_file() and \
             (vdir / "vision.bin").is_file():
@@ -87,6 +92,12 @@ def vision_bf16(st, model: pathlib.Path, vdir: pathlib.Path | None) -> str | Non
                 if (st.t.get(k) or (None, None))[1] != "BF16":
                     st.t[k] = (rel, dt, flat_patch(k, tuple(shape)), off, nb)
             whole = rel
+    if whole is None and part1:
+        return "  WARNING - %s here holds only part of the vision tower (DeepSeek-V4.1-Flash-1214's: its blocks " \
+               "are in shards 3-34) and the quant's own is %s, which the engine does not read: pictures stay off.  " \
+               "Put the 1214 tower's vision.bin + vision.json (vision/ in " \
+               "peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF) in %s, or name their folder with --vision, and run " \
+               "this again" % (SHARD1, kinds, vdir)
     if whole is None:
         return "  WARNING - the vision tower is %s here and the engine reads it in BF16 only: pictures stay off.  " \
                "Put shard 1 of DeepSeek's checkpoint (deepseek-ai/DeepSeek-V4.1-Flash-1017, %s, 0.97 GB: the tower " \
@@ -98,6 +109,11 @@ def vision_bf16(st, model: pathlib.Path, vdir: pathlib.Path | None) -> str | Non
     n = sum(1 for k, v in st.t.items() if (k.startswith(TOWER) or k in MARKS) and v[0] in src)
     return "  the vision tower: %d tensors in BF16 from %s (the quant's own copy is %s, which the engine does not " \
            "read)" % (n, ", ".join(sorted(src)), kinds)
+
+
+def tower_blocks(names) -> set:
+    """The vision tower's block numbers among these tensor names (vision.blocks.<i>.*)."""
+    return {k.split(".")[2] for k in names if k.startswith("vision.blocks.")}
 
 
 def need(st: SafeTensors, t: dict) -> list[str]:

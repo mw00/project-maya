@@ -432,6 +432,49 @@ class VisionBf16(unittest.TestCase):
             self.assertNotIn("vision.blocks.0.attn.q_proj.trellis", s.t)
             self.assertNotIn("vision.blocks.0.attn.k_proj.bias", s.t)
 
+    def tower_1214(self, root: pathlib.Path) -> pathlib.Path:
+        """A quant of DeepSeek-V4.1-Flash-1214 with its own F16 tower, and DeepSeek's 1214 shard 1 beside it: the
+        aligner and the patch embedding only (1214 keeps its 32 blocks one a shard in shards 3-34)."""
+        m = root / "quant"
+        m.mkdir()
+        own = {"vision.blocks.0.attn.qkv.weight": ("F16", [4, 4], bytes(32)),
+               "vision.blocks.1.attn.qkv.weight": ("F16", [4, 4], bytes(32)),
+               "aligner.w1.bias": ("F16", [4], bytes(8)),
+               "layers.0.attn.wq_a.trellis": ("I16", [2, 2], bytes(8))}
+        write_st(m / self.QUANT, own)
+        (m / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {k: self.QUANT for k in own}}))
+        write_st(m / pack.SHARD1, {"aligner.w1.bias": ("BF16", [4], bytes(8)),
+                                   "vision.patch_embed.proj.weight": ("BF16", [4, 3, 2, 2], bytes(96))})
+        return m
+
+    def test_1214s_shard1_alone_is_not_the_tower(self):   # (#1729: it was taken as the whole tower, the blocks dropped)
+        import st
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            m = self.tower_1214(pathlib.Path(td))
+            s = st.SafeTensors(m)
+            line = pack.vision_bf16(s, m, pathlib.Path(td) / "vision")
+            self.assertIn("WARNING", line)
+            self.assertIn("only part of the vision tower", line)
+            self.assertIn("DeepSeek-V4.1-Flash-1214-Maya-GGUF", line)
+            self.assertIn("vision.blocks.0.attn.qkv.weight", s.t)   # (nothing removed: pictures off, said)
+
+    def test_1214s_shard1_and_the_vision_folder(self):
+        import st
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            m = self.tower_1214(pathlib.Path(td))
+            v = pathlib.Path(td) / "vision"
+            v.mkdir()
+            (v / "vision.bin").write_bytes(bytes(512))
+            (v / "vision.json").write_text(json.dumps({"tensors": [
+                ["vision.blocks.0.attn.qkv.weight", "BF16", 0, 32, [4, 4]],
+                ["vision.blocks.1.attn.qkv.weight", "BF16", 256, 32, [4, 4]]]}))
+            s = st.SafeTensors(m)
+            line = pack.vision_bf16(s, m, v)
+            self.assertNotIn("WARNING", line)
+            self.assertEqual(s.t["vision.blocks.0.attn.qkv.weight"][:2], ("../vision/vision.bin", "BF16"))
+            self.assertEqual(s.t["vision.blocks.1.attn.qkv.weight"][:2], ("../vision/vision.bin", "BF16"))
+            self.assertEqual(s.t["aligner.w1.bias"][:2], (pack.SHARD1, "BF16"))
+
     def test_an_exl3_tower_without_a_copy_warns(self):
         import st
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
