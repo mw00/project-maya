@@ -106,7 +106,10 @@ class AblateStep(unittest.TestCase):
         self.assertEqual(json.loads(self.cfg.read_text())["ablate"], {"file": str(self.good)})
 
     def test_every_model_has_its_own_repo_and_name(self):
-        self.assertEqual(set(maya.ABLATE_DIRECTIONS), {"glm", "glm-dsa", "deepseek", "minimax", "ik2", "qwen4moe"})
+        self.assertEqual(set(maya.ABLATE_DIRECTIONS), {"glm", "glm-dsa", "deepseek", "deepseek-1214", "minimax", "ik2",
+                                                     "qwen4moe"})
+        self.assertEqual(maya.ABLATE_DIRECTIONS["deepseek-1214"],   # (1214: its own direction file, its own repo)
+                         ("DeepSeek-V4.1-Flash-1214", "peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF"))
         for model, repo in maya.ABLATE_DIRECTIONS.values():
             self.assertTrue(repo.startswith("peasantsmith/") and repo.endswith("-Maya-GGUF"), repo)
             self.assertTrue(repo.split("/")[1].startswith(model), (model, repo))
