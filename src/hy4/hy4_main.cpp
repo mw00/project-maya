@@ -498,7 +498,8 @@ bool read_pics(const std::string& path, std::vector<Pic>& v, std::string& err) {
 // the end of image token - and no image token outside one; their rows for those that end at or after position `from`
 // (the others' positions are the state's already)
 bool picture_rows(hy4::Model& m, const std::vector<Pic>& pics, const std::vector<int>& ids, size_t from,
-                  std::vector<hy4::Model::Image>& out, std::string& err) {
+                  std::vector<hy4::Model::Image>& out, std::string& err,
+                  const std::atomic<bool>* stop = nullptr) {
     out.clear();
     const hy4::VisionGeo* vg = m.vision();
     if (!vg) {
@@ -531,6 +532,7 @@ bool picture_rows(hy4::Model& m, const std::vector<Pic>& pics, const std::vector
         if (q.start + n > (long long) from) {
             hy4::Model::Image im;
             im.start = q.start;
+            if (stop && stop->load()) return false;   // (looked at before each picture)
             if (!m.encode_image(q.rgb.data(), q.width, q.height, im.rows, err)) return false;
             out.push_back(std::move(im));
         }
@@ -1297,10 +1299,13 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         //  restore point - is taken back: only its new tokens are read)
         const bool slot_switch = slots.on && !(!state.empty() && from == state.size() && state.size() < r.ids.size());
         if (slot_switch) slots.put(state, held, dirty);
+        bool moved = false;   // (the caches are no longer those of the whole of `state`)
         if (from > 0 && !m.resumable((int64_t) from)) {   // (the windows before it gone: a restore point, else from 0)
             const size_t shared = from;
+            err.clear();   // (an earlier request's)
             const int64_t at = m.restore(r.ids.data(), (int64_t) from, err);
             from = at > 0 ? (size_t) at : 0;
+            moved = at > 0 || !err.empty();
             if (at > 0)
                 std::fprintf(stderr, "maya hy4 serve: restore point %zu of %zu shared tokens\n", from, shared);
             else if (!err.empty()) {
@@ -1315,19 +1320,33 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             const size_t back = slots.take(r.ids, want, from, state, held, dirty, lost);
             if (back > 0) from = back;
             else if (lost) from = 0;
+            moved = moved || back > 0 || lost;
         }
-        state.resize(from);
-        held.clear();
+        if (moved) {
+            state.resize(from);
+            held.erase(std::remove_if(held.begin(), held.end(), [&](const Held& q) { return q.start >= (long long) from; }),
+                       held.end());
+        }
         {
             std::vector<hy4::Model::Image> rows;
             const int itok = m.vision() ? m.vision()->image_token : -1;
             const bool any = !pics.empty() || (itok >= 0 && std::find(r.ids.begin(), r.ids.end(), itok) != r.ids.end());
-            if ((any && !picture_rows(m, pics, r.ids, from, rows, err)) || !m.set_pictures(spans_of(m, pics), err)) {
+            // (an error or a stop here: no forward has run, so the caches still hold the whole conversation - after a restore
+            //  point or a kept one its part before `from` -, and `state` and `held` say so to the next request)
+            err.clear();
+            if ((any && !picture_rows(m, pics, r.ids, from, rows, err, &in.stop)) ||
+                !m.set_pictures(spans_of(m, pics), err) || in.stop.load()) {
+                if (err.empty() && in.stop.load()) {   // (a stop before or while the pictures were read, the last one too)
+                    std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0\n", r.ids.size(), now() * 1e3 - t0, from);
+                    std::fflush(stdout);
+                    continue;
+                }
                 std::printf("ERR %s\n", err.c_str());
                 done_cancel(r.ids.size());
-                state.clear();   // (the caches' pictures are no longer known)
                 continue;
             }
+            state.resize(from);
+            held.clear();
             for (const Pic& x : pics) held.push_back({x.start, x.hash});
             m.set_images(std::move(rows));
         }
@@ -1348,7 +1367,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         //  overlapped over the two GPUs, then the last token alone as before; its progress and cancel between
         //  its chunks by Model::watch - the chunks begun are finished.  Unset, or not pipelined: a chunk a call as before)
         const bool pp_body = body > from && body - from > (size_t) C && m.pipelines((int) (body - from));
-        if (pp_body && in.stop.load()) cancel = true;
+        if (in.stop.load()) cancel = true;   // (before the first chunk, pipelined or not)
         // (HY4_EVEN_CHUNKS: a body not pipelined in the chunks Model::forward plans for it - the pipelined body's,
         //  so a request reads the same chunks pipelined or not; elsewhere a chunk a call as before)
         std::vector<int> plan;
@@ -1382,7 +1401,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         }
         m.reading(0, 0);
         if (pp_body) m.watch(nullptr, {});
-        dirty = true;   // (the caches' conversation is a new one now)
+        if (!ok || state.size() != from) dirty = true;   // (the caches' conversation is a new one now)
         const double t1 = now() * 1e3;
         if (!ok) {
             std::printf("ERR %s\n", err.c_str());
