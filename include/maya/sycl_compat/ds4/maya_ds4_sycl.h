@@ -25,7 +25,7 @@ inline void host_wait(cudaStream_t s, const unsigned* seq_ptr, unsigned seq) {
     if (p == nullptr || *p == seq) return;
     Prof& P = prof();
     const double p0 = P.mode ? Prof::now() : 0.0;
-    queue_of(s).wait();   // (Level Zero may hold a queue's commands until it is asked for them)
+    queue_of(s).wait_and_throw();   // (Level Zero may hold a queue's commands until it is asked for them; rethrow DEVICE_LOST)
     const auto t0 = std::chrono::steady_clock::now();
     bool said = false;
     for (unsigned n = 0; *p != seq; ++n) {
