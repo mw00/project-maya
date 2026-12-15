@@ -5278,7 +5278,10 @@ struct Model::Impl {
             } else {
                 // one node: the lane's experts read into this process in the background when the RAM holds them
                 // all (file cache included) - a decode's first touch of an expert then pays no page fault a page,
-                // nor the disk after a cold start.  Asked for (HY4_LANE_WARM=1): the thread takes a
+                // nor the disk after a cold start.  On by default on Linux (HY4_LANE_WARM=0: not): two RTX 3090s,
+                // Hy4-flash Maya-S, 24% of the experts on the lane - without it a decode's lane experts came from the
+                // disk (25-36K page faults that read it in 768 tokens), a one-expert lane call 164-197 us against
+                // 98-103 us, 42-45 tok/s against 49.  Asked for elsewhere (HY4_LANE_WARM=1): the thread takes a
                 // minute or two a 40 GB of experts on Windows and slows a decode beside it a little meanwhile
                 uint64_t lane_bytes = 0;
                 for (const Layer& l : lane_layers())
@@ -5286,7 +5289,12 @@ struct Model::Impl {
                         lane_bytes += (uint64_t) l.n_lane() * (2 * l.cex.g_stride + l.cex.d_stride);
                 const char* we = std::getenv("HY4_LANE_WARM");
                 const uint64_t avail = ram_available();
-                if (we && std::atoi(we) != 0 && avail > 0 && (double) avail > 1.1 * (double) lane_bytes + 2e9) {
+#if defined(__linux__)
+                const bool warm = we == nullptr || std::atoi(we) != 0;
+#else
+                const bool warm = we != nullptr && std::atoi(we) != 0;
+#endif
+                if (warm && avail > 0 && (double) avail > 1.1 * (double) lane_bytes + 2e9) {
                     info.push_back("INFO CPU lane: its experts are read into memory in the background");
                     placing.store(true);
                     placer = std::thread([this, on_cpu = std::move(on_cpu)] {
