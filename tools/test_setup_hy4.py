@@ -1635,7 +1635,7 @@ class Drafts(unittest.TestCase):
             self.assertEqual(maya.hy4_pack_mtp_file(pack), MTP_Q3K_FILE)
 
     def set_up(self, gib, block=True, published=False, prev=None, downloads=None, dfly=False, gpus=1, dfly_gib=None,
-               small=False, used=300, choose=None, revision="", room=None, **kw):
+               small=False, used=300, choose=None, revision="", room=None, backend="cuda", **kw):
         """One setup of Maya-XS from a folder with stand-in files on `gpus` cards of `gib`: (config, what was said,
         the pack's command).  dfly: the size has a DFly2 drafter in the table, its file in the folder.  small: the
         folder has the 8 GB-card trunk; used: the MiB nvidia-smi reads in use on each card; choose: the setup's
@@ -1681,7 +1681,7 @@ class Drafts(unittest.TestCase):
                 raise AssertionError("no download")
             files[0].write_bytes(blob)
             return True
-        pc = {"backend": "cuda", "gpus": [card(gib, i) for i in range(gpus)], "archs": [86], "nvcc": "nvcc"}
+        pc = {"backend": backend, "gpus": [card(gib, i) for i in range(gpus)], "archs": [86], "nvcc": "nvcc"}
         gib_f = (lambda q: dfly_gib) if dfly_gib is not None else maya.hy4_dfly2_gib
         st = contextlib.ExitStack()
         if room is not None:                           # (Windows, CUDA's readings of the cards: WindowsRoom)
@@ -1834,10 +1834,17 @@ class Drafts(unittest.TestCase):
         c3, _, _ = self.set_up(32, dfly=True, no_speed_calibration=True)
         self.assertEqual(c3["installer"]["speed_calibration"]["skipped"], "chosen")
         self.assertFalse(maya.needs_speed_calibration(c3))
-        # two cards: the drafter is not taken, nothing to measure
+        # two NVIDIA cards: the drafter packed and measured as on one (the engine puts its layers and the head on one
+        # GPU); two AMD cards: not taken, nothing to measure
         c4, _, cmd = self.set_up(32, dfly=True, gpus=2)
+        self.assertEqual(cmd[cmd.index("--drafter") + 1], DFLY_FILE)
+        self.assertEqual(draft_flag(c4), "auto")
+        c5, _, cmd = self.set_up(32, dfly=True, gpus=2, backend="hip")
         self.assertEqual(cmd[cmd.index("--drafter") + 1], "none")
-        self.assertFalse(maya.needs_speed_calibration(c4))
+        self.assertFalse(maya.needs_speed_calibration(c5))
+        c6, _, cmd = self.set_up(32, dfly=True, gpus=3)   # (three NVIDIA cards: not measured, as AMD's)
+        self.assertEqual(cmd[cmd.index("--drafter") + 1], "none")
+        self.assertFalse(maya.needs_speed_calibration(c6))
 
     def test_by_name(self):
         # --drafting mtp / dfly2: that one alone, packed alone, nothing measured
@@ -1891,15 +1898,15 @@ class Drafts(unittest.TestCase):
             self.assertFalse(maya.needs_speed_calibration(out))
 
     def test_dfly2_not_where_it_cannot_run(self):
-        # no room for the drafter either, or two cards (the engine runs it with its layers on one GPU): not taken, said
+        # no room for the drafter either, or two AMD cards (the drafter's layers on one GPU: CUDA only): not taken, said
         c, text, cmd = self.set_up(12, published=True, dfly=True, dfly_gib=5.0)
         self.assertEqual(cmd[cmd.index("--drafter") + 1], "none")
         self.assertNotIn("--dfly2", c["args"])
         self.assertIn("; the DFly2 drafter needs about 5.0 GB", text)
-        c, text, cmd = self.set_up(12, published=True, dfly=True, gpus=2)
+        c, text, cmd = self.set_up(12, published=True, dfly=True, gpus=2, backend="hip")
         self.assertEqual(cmd[cmd.index("--drafter") + 1], "none")
         self.assertNotIn("--dfly2", c["args"])
-        self.assertIn("the DFly2 drafter runs on one GPU for now (this PC: 2)", text)
+        self.assertIn("the DFly2 drafter runs on one GPU or two NVIDIA GPUs for now (this PC: 2)", text)
 
     def test_dfly2_where_the_engine_loads_it(self):
         # the engine loads the drafter only where its room changes nothing but the experts' places: the setup counts
@@ -2024,6 +2031,18 @@ class FastDrafting(unittest.TestCase):
         f8 = maya.hy4_fit(q, card8, 8192, used={0: 400}, ram_gb=64, kv="q8")
         self.assertEqual((f8["kv"], f8["args"][-2:]), ("q8", ["--kv", "q8"]))
         self.assertAlmostEqual(f8["need"], maya.hy4_fit_need_gib(maya.hy4_layouts(q)["8gb"]["plan"], 8192, True))
+
+    def test_two_cards(self):
+        # two NVIDIA cards run the drafter too, but the 8-bit rows' room is worked out for one card only: said so, not
+        # "even with ... 8-bit rows ... no room", which nobody summed up there; two AMD cards: the drafter's own reason
+        kw = dict(block=False, dfly=True, dfly_gib=self.G, used=400, context=65536, gpus=2, revision=TABLE["revision"],
+                  fast_drafting="on")
+        for backend, why in (("cuda", "it is worked out for one GPU only (this PC: 2)"),
+                             ("hip", "the DFly2 drafter runs on one GPU or two NVIDIA GPUs for now (this PC: 2)")):
+            c, text, _ = Drafts.set_up(self, 6, backend=backend, **kw)
+            self.assertIn(f"faster drafting: not set up - {why}; the default start", text)
+            self.assertNotIn("even with the cache in 8-bit rows", text)
+            self.assertEqual(("--kv" in c["args"], "--dfly2" in c["args"]), (False, False))
 
     def test_the_default_says_it(self):
         # --yes (and no flag): the default start - F16 rows, no drafter - and the drafting line names the faster one

@@ -110,6 +110,7 @@
 #include "hy4_lane.hpp"
 #include "hy4_model.hpp"
 #include "hy4_pack.hpp"
+#include "hy4_plan.hpp"
 #include "mm3_os.hpp"
 #include "mm3_sample.hpp"
 
@@ -1815,7 +1816,7 @@ int encode_alone(const hy4::Options& o, const std::string& rgb_path, const std::
 }
 
 // ---- --drafting auto / on: the drafting this PC runs fastest, measured once and remembered -------------------------
-// Each choice - no drafting (auto only), the MTP block, the DFly2 drafter (one GPU; on more only by hand, --dfly2) -
+// Each choice - no drafting (auto only), the MTP block, the DFly2 drafter (one GPU, or two NVIDIA GPUs) -
 // is loaded on its own with its own plan (only the drafter it runs has room: without one the routed experts get all
 // of it) and times a greedy decode: HY4_DRAFT_ROUNDS (3) prompts of HY4_DRAFT_PROMPT (512) tokens from the measured
 // text (HY4_MEASURE_IDS - the server's: this install's docs in the model's tokens), each answered for HY4_DRAFT_TOKENS
@@ -2120,9 +2121,11 @@ bool pick_drafting(hy4::Options& o, const std::string& how, const std::string& a
         o.mtp = c == 1;
         o.dfly2 = c == 2;
     };
-    // (the choices: no drafting - not with --drafting on -, the MTP block, the DFly2 drafter on one GPU)
+    // (the choices: no drafting - not with --drafting on -, the MTP block, the DFly2 drafter - on one GPU, and where
+    //  HY4_DFLY_SPLIT's layout puts its layers beside the head: two NVIDIA GPUs unless asked for elsewhere)
     const int bits0 = pack_has_drafters(o.pack), ngpu0 = hy4::gpus_of(o);
-    bool cand[3] = {!on, (bits0 & 1) != 0, (bits0 & 2) != 0 && ngpu0 <= 1};
+    const bool df_gpus = ngpu0 <= 1 || hy4::dfly_split(ngpu0);
+    bool cand[3] = {!on, (bits0 & 1) != 0, (bits0 & 2) != 0 && df_gpus};
     const int n_cand = (int) cand[0] + (int) cand[1] + (int) cand[2];
     if (n_cand <= 1) {   // (nothing to choose between: the one there is)
         const int c = cand[1] ? 1 : cand[2] ? 2 : 0;

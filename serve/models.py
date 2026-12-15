@@ -1765,16 +1765,20 @@ def hy4_room(cfg: dict) -> dict | None:
         #  holds, the DFly2 drafter on one GPU or with --dfly2; both: the larger once)
         mtp = hy4_has_mtp(cfg)
         dfly2 = hy4_has_dfly2(cfg) and (len(set(gpus)) == 1 or "--dfly2" in [str(x) for x in args])
+        # (two NVIDIA cards run it too: in "need" where it fits - the engine leaves it out elsewhere and starts all the
+        #  same, so the contexts offered do not count it there)
+        split = hy4_has_dfly2(cfg) and not dfly2 and \
+            maya.hy4_dfly2_gpus({"gpus": set(gpus), "backend": cfg.get("backend")})
 
-        def one(ctx: int, q8: bool):
+        def one(ctx: int, q8: bool, dfly2: bool = dfly2):
             return maya.hy4_config_need_gib(inst.get("hy4_quant") or "", inst.get("layout") or maya.HY4_STANDARD, ctx,
                                             chunk=_int(flag(args, "--chunk")) if own or ctx == cur else None,
                                             reserve_gb=_float(flag(args, "--reserve-gb")), q8=q8, mtp=mtp, dfly2=dfly2)
 
-        def need_vram(ctx: int):
+        def need_vram(ctx: int, dfly2: bool = dfly2):
             if kv in ("f16", "q8") or one(ctx, False) is None:
-                return one(ctx, kv == "q8")
-            return min(one(ctx, False), one(ctx, True))
+                return one(ctx, kv == "q8", dfly2)
+            return min(one(ctx, False, dfly2), one(ctx, True, dfly2))
         if need_vram(HY4_CONTEXTS[0]) is None:
             return None
         usable = maya.hy4_usable_gib([cards[i] for i in gpus], hy4_used(gpus))
@@ -1796,6 +1800,8 @@ def hy4_room(cfg: dict) -> dict | None:
         def need(ctx: int):
             n = need_vram(ctx)
             st = stream(ctx) if n is not None and n > usable else None
+            if split and n is not None and not st and need_vram(ctx, True) <= usable:
+                return need_vram(ctx, True)
             return st[2] if st else n
         for c in HY4_CONTEXTS:
             if not rows[c]:

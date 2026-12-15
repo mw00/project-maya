@@ -1002,6 +1002,37 @@ class Settings(unittest.TestCase):
         with mock.patch.object(maya, "hy4_room_measure", side_effect=ValueError):
             self.assertIsNone(M.hy4_room_measured({}, {}, {}))
 
+    def test_hy4_need_counts_the_drafter_where_it_runs(self):
+        """The VRAM the page shows has the pack's DFly2 drafter in it where the engine runs it: one card, or two NVIDIA
+        ones, with the --drafting auto the setup writes.  On two, where it does not fit beside the rest the engine
+        starts without it: the same contexts are offered as without the drafter."""
+        import maya
+        p = hy4_cfg(self.d)
+        base = json.loads(p.read_text())
+        base["installer"].update(layout="standard", hy4_quant="maya-xs")
+        args = ["--pack", M.flag(base["args"], "--pack"), "--max-context", "32768"]
+        g, auto = maya.hy4_dfly2_gib("maya-xs"), ["--drafting", "auto"]
+        self.assertGreater(g, 0.5)
+
+        def room(n, gib, backend, more, has):
+            cards = [{"index": i, "name": "x", "vram_gb": gib} for i in range(n)]
+            with mock.patch.object(M, "machine_gpus", return_value=cards), \
+                    mock.patch.object(M, "hy4_has_mtp", return_value=False), \
+                    mock.patch.object(M, "hy4_has_dfly2", return_value=has), \
+                    mock.patch.object(M, "hy4_ram_gb", return_value=64.0), \
+                    mock.patch.object(M, "hy4_used", side_effect=lambda gpus: {i: 76 for i in gpus}):
+                r = M.hy4_room(dict(base, args=args + more, gpu=list(range(n)), backend=backend))
+                return r["contexts"], r["contexts_q8"], {c: r["need"](c) for c in r["contexts"]}, r["usable"]
+        for n, backend, more, counted in ((1, "cuda", auto, True), (2, "cuda", auto, True), (2, "hip", auto, False),
+                                          (3, "cuda", auto, False), (3, "cuda", ["--dfly2"], True)):
+            need = [room(n, 24.0, backend, more, has)[2][32768] for has in (True, False)]
+            self.assertAlmostEqual(need[0] - need[1], g if counted else 0.0, msg=(n, backend, more))
+        (ctx, q8, need, usable), bare = room(2, 6.0, "cuda", auto, True), room(2, 6.0, "cuda", auto, False)
+        self.assertEqual((ctx, q8), bare[:2])
+        self.assertLessEqual(max(need.values()), usable)
+        self.assertAlmostEqual(need[32768] - bare[2][32768], g)        # (beside it: counted)
+        self.assertAlmostEqual(need[262144], bare[2][262144])          # (no room there: no drafts)
+
     def test_hy4_contexts_that_fit(self):
         """Hy4-Flash's context on the Models page: only what fits the config's cards by its layout's plan, as the
         setup works it out (maya.py's hy4_fit) - the engine has no RAM fallback for these parts and stops at its

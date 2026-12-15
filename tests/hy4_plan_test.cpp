@@ -246,6 +246,26 @@ int main() {
         CHECK(hy4::chunk_pick(full, kCands, 1024) == 2048);
         CHECK(hy4::chunk_pick(part, kCands, 1024) == 4096);
     }
+#if defined(__unix__)
+    {   // the settings measured on NVIDIA alone, and the DFly2 drafter's layout on two GPUs
+        unsetenv("HY4_PP");
+        CHECK(hy4::nv_switch("HY4_PP") == hy4::kNvBuild);
+        setenv("HY4_PP", "", 1);
+        CHECK(hy4::nv_switch("HY4_PP") == hy4::kNvBuild);
+        setenv("HY4_PP", "0", 1);
+        CHECK(!hy4::nv_switch("HY4_PP"));
+        setenv("HY4_PP", "1", 1);
+        CHECK(hy4::nv_switch("HY4_PP"));
+        unsetenv("HY4_DFLY_SPLIT");
+        CHECK(!hy4::dfly_split(1) && hy4::dfly_split(2) == hy4::kNvBuild && !hy4::dfly_split(3));
+        setenv("HY4_DFLY_SPLIT", "1", 1);
+        CHECK(!hy4::dfly_split(1) && hy4::dfly_split(2) && hy4::dfly_split(3));
+        setenv("HY4_DFLY_SPLIT", "0", 1);
+        CHECK(!hy4::dfly_split(2) && !hy4::dfly_split(3));
+        unsetenv("HY4_DFLY_SPLIT");
+        unsetenv("HY4_PP");
+    }
+#endif
     {   // one card: the largest chunk the model's own parts leave room for
         Rig r{9.0, 0, 4.6, 0.83, 1.15, 1, 1 << 30, 1 << 30, ""};
         CHECK(hy4::chunk_pick(r, kCands, 1024) == 2048);
@@ -424,6 +444,49 @@ int main() {
         CHECK(hy4::experts_held(8, {&short_map}) == 2);
         CHECK(hy4::experts_held(0, {&all}) == 0);
     }
+    // HY4_DFLY_SPLIT's layout: kept where it fits with half of the other layout's experts or more, and where nothing else fits
+    // (a rig as the engine's placement: 42 layers in order over the GPUs, each its own parts and the same share of 512 experts,
+    //  the head on the last GPU with layers 25 on - or on the first, the largest, and the GPUs filled in turn. In GB)
+    {
+        struct Held {
+            bool fits;
+            long long experts;
+        };
+        auto rig = [](std::vector<double> room, bool last) {
+            const double dense = 0.2, expert = 0.0023, head = 1.5;
+            const size_t hg = last ? room.size() - 1 : (size_t) (std::max_element(room.begin(), room.end()) - room.begin());
+            room[hg] -= head;
+            for (int n = 512; n >= 0; --n) {
+                size_t gi = 0;
+                double left = room[0];
+                bool ok = true;
+                for (int il = 0; il < 42 && ok; ++il) {
+                    const double need = dense + n * expert;
+                    if (last && il == 25 && gi < hg) left = room[gi = hg];
+                    while (ok && need > left) {
+                        if (++gi == room.size()) ok = false;
+                        else left = room[gi];
+                    }
+                    left -= need;
+                }
+                if (ok) return Held{true, 42LL * n};
+            }
+            return Held{false, 0};
+        };
+        auto keeps = [&](const std::vector<double>& room) {
+            const Held a = rig(room, true), b = rig(room, false);
+            return hy4::dfly_split_holds(a.fits, a.experts, b.fits, b.experts);
+        };
+        CHECK(!rig({22, 4}, true).fits && rig({22, 4}, false).fits && !keeps({22, 4}));   // the small card last: no start before
+        CHECK(rig({22, 7}, true).fits && !keeps({22, 7}));                                 // ... or next to no experts
+        CHECK(keeps({7, 22}));                                                             // the small card first
+        CHECK(keeps({22, 22}) && rig({22, 22}, true).experts > 0);                         // two equal ones
+        CHECK(!hy4::dfly_split(1));                                                        // one card: no such layout
+    }
+    CHECK(hy4::dfly_split_holds(true, 14719, true, 14719) && hy4::dfly_split_holds(true, 13000, true, 14719));
+    CHECK(hy4::dfly_split_holds(true, 500, true, 1000) && !hy4::dfly_split_holds(true, 499, true, 1000));
+    CHECK(!hy4::dfly_split_holds(false, 0, true, 9000) && !hy4::dfly_split_holds(false, 0, true, 0));
+    CHECK(hy4::dfly_split_holds(true, 0, false, 0) && hy4::dfly_split_holds(false, 0, false, 0));
     std::puts("hy4_plan_test: ok");
     return 0;
 }

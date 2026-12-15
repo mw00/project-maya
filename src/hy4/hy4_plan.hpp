@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -91,6 +92,27 @@ struct ChunkTry {
     bool lane = false;       // tensor parallel: a part of the routed experts on the CPU lane (the group holds the rest)
     long long res = 0;       // the routed experts the plan keeps in VRAM, over the layers (dense_pick's alone)
 };
+
+/// A setting measured on NVIDIA GPUs alone: unset (or empty), on in the CUDA build and off in the AMD and Intel ones;
+/// `0` off, another number on, in every build
+#if defined(MAYA_USE_HIP) || defined(MAYA_USE_SYCL)
+inline constexpr bool kNvBuild = false;
+#else
+inline constexpr bool kNvBuild = true;
+#endif
+inline bool nv_switch(const char* name, bool by_default = true) {
+    const char* v = std::getenv(name);
+    return v && *v ? std::atoi(v) != 0 : kNvBuild && by_default;
+}
+/// HY4_DFLY_SPLIT: the DFly2 drafter's layout on the layer split of n GPUs - unset: exactly two NVIDIA GPUs (more not
+/// measured: the last GPU then holds the head and the drafter's layers whatever the ones between hold)
+inline bool dfly_split(int n_gpus) { return n_gpus > 1 && nv_switch("HY4_DFLY_SPLIT", n_gpus == 2); }
+/// Whether a start keeps that layout: not where the last GPU is too small for it - the layers as without the drafter fit
+/// (`other_fits`) and the layout does not, or it holds less than half of the routed experts in VRAM that they do (the
+/// drafts' gain, 53-55 -> 68-74 tok/s on two equal GPUs, does not make up for a collapse. Half: a margin, not measured)
+inline bool dfly_split_holds(bool fits, long long experts, bool other_fits, long long other_experts) {
+    return !other_fits || (fits && 2 * experts >= other_experts);
+}
 
 /// The prompt chunk of a start that names none (--chunk auto): the largest of `cands` (largest first) whose plan
 /// `plan_at(chunk)` comes to what the plan at `base` comes to in everything that goes before the prompts' speed - the

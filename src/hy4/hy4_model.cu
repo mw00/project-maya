@@ -2286,6 +2286,11 @@ struct Model::Impl {
     // the drafters' room on the head's GPU: one drafter at a time (--mtp or --dfly2), so the larger of the two the plan
     // counts - with either of them on, or none, the plan is the same
     double draft_plan_bytes() const { return std::max(mtp_plan_bytes(), dfly_plan_bytes()); }
+    // HY4_DFLY_SPLIT's layout asked for by this start (df_last: kept, load's choice by dfly_split_holds)
+    bool df_last = true;
+    bool dfly_rule(int n_gpus) const {
+        return o.dfly2 && o.main_gpu < 0 && o.layer_split.empty() && dfly_split(n_gpus) && pk.num("dfly_layers") >= 1;
+    }
     bool plan(std::string& err) {
         int ndev = 0;
         CK(cudaGetDeviceCount(&ndev));
@@ -2659,6 +2664,24 @@ struct Model::Impl {
             head_gpu = hs_lead;
             return true;
         }
+        // the DFly2 drafter on the layer split (CUDA): it runs on the head's GPU beside the trunk layers whose caches it
+        // reads - the head on the last GPU the layers fill, and that GPU's layers from the drafter's first one on (an
+        // earlier boundary where the GPUs before it fill sooner); --main-gpu or --layer-split by hand: as given.
+        // HY4_DFLY_SPLIT=0: the head's GPU and the layers as without the drafter (it then decodes without drafts) - the
+        // default on three GPUs or more and with AMD or Intel, not measured there (=1: on)
+        int df_from = -1;
+        {
+            if (df_last && dfly_rule((int) devs.size())) {
+                const std::vector<int> tg = pk.ints("dfly_targets");
+                if (!tg.empty()) df_from = *std::min_element(tg.begin(), tg.end());
+                const int last = (int) devs.size() - 1;
+                if (df_from > 0 && main_gi != last) {   // (a picture's room kept on the head's GPU moves with it)
+                    free_b[(size_t) main_gi] += vis_keep;
+                    free_b[(size_t) last] -= vis_keep;
+                    main_gi = last;
+                }
+            }
+        }
         const Tensor* ot = pk.get("output.weight");
         double head_b = (ot ? (double) ot->bytes : 0) + (double) g.n_vocab * W * 4 + (64u << 20) +
                         (double) ring * g.n_embd * 4;   // (the states' ring)
@@ -2682,6 +2705,10 @@ struct Model::Impl {
                     }
                     if (need > left) return false;
                 } else {
+                    if (il == df_from && gi < main_gi) {   // (the drafter's layers on the head's GPU)
+                        gi = main_gi;
+                        left = free_b[(size_t) gi];
+                    }
                     while (need > left) {
                         if (++gi >= (int) devs.size()) return false;
                         left = free_b[(size_t) gi];
@@ -4762,6 +4789,29 @@ struct Model::Impl {
                 }
                 return choose(e1);   // (the plan without: chosen again, its state the start's)
             };
+            // the start's choice.  HY4_DFLY_SPLIT: the last GPU gets the head and the drafter's layers whatever its size -
+            // where it is too small for them (a 24 GB card first, an 8 GB one last), the layers as without the drafter.  A
+            // plan with half of all the routed experts is kept without a look at the other
+            std::string e1, df_why, mtp_why, last_line;
+            bool ok1 = decide(e1, df_why, mtp_why);
+            auto held = [&] {
+                long long n = 0;
+                for (const Layer& l : L) n += l.n_res;
+                return n;
+            };
+            const long long n_all = (long long) g.n_expert * (g.n_layer - g.n_dense_lead), n_last = held();
+            if (dfly_rule(n_gpu) && tp <= 1 && !hs_on && !dfly_split_holds(ok1, n_last, true, n_all)) {
+                const bool fits = ok1;
+                df_last = false;
+                ok1 = decide(e1, df_why, mtp_why);
+                df_last = dfly_split_holds(fits, n_last, ok1, held());
+                if (df_last) ok1 = decide(e1, df_why, mtp_why);
+                else
+                    last_line = "INFO the DFly2 drafter's layout (the head and the layers from its first one on on the last "
+                                "GPU) not taken: " + (fits ? "it holds " + std::to_string(n_last) + " routed experts in VRAM, " +
+                                std::to_string(held()) + " without it" : std::string("that GPU is too small for it")) +
+                                " - the larger GPU last in --gpus may hold it";
+            }
             // --room-report (the server asks at a first start on a PC whose cards it has no such figure for): each GPU's
             // free VRAM as read above, and how much less of it this start's choices hold with - the latent cache's
             // rows, KV streaming, the drafter's room, the pictures, the GPUs' layout, that it starts at all (not the
@@ -4846,9 +4896,9 @@ struct Model::Impl {
                                 "less free (" + room_out + ")";
                 }
             }
-            std::string e1, df_why, mtp_why;
-            bool ok1 = decide(e1, df_why, mtp_why);
+            if (o.room_report) ok1 = decide(e1, df_why, mtp_why);   // (its tries undone)
             if (!room_line.empty()) info.push_back(room_line);
+            if (!last_line.empty()) info.push_back(last_line);
             if (!ok1) {
                 if (!e1.empty()) err = e1;   // (else a CUDA call's, in err already)
                 return false;

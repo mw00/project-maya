@@ -12889,7 +12889,8 @@ def hy4_config_need_gib(quant: str, layout: str, ctx: int, chunk: int | None = N
     (hy4_mtp_gib); dfly2: one that drafts with its DFly2 drafter (--dfly2: hy4_dfly2_gib).  margin False: a context
     the plan does not list without HY4_FIT_MARGIN_GIB (the sums themselves - hy4_room_measure's).  None for a size or
     a layout the manifest has no plan for.  The engine counts a drafter's room by the pack, not by the flag: the MTP
-    block and the DFly2 drafter (one GPU) the pack holds, with drafting on and off - both: the larger room once."""
+    block and the DFly2 drafter (where hy4_dfly2_gpus) the pack holds, with drafting on and off - both: the
+    larger room once."""
     plan = (hy4_layouts(hy4_quant_table(quant)).get(layout or HY4_STANDARD) or {}).get("plan") or {}
     if not plan.get("need_gib"):
         return None
@@ -14006,7 +14007,8 @@ def hy4_fit_step(a, pc: dict, quant: str, prev_ctx: int | None = None, have=None
         hy4_entry(quant)                               # (a size with no files yet: its own message)
     forced = hy4_layout_in(Path(a.model_dir).expanduser(), quant) if a.model_dir else None
     ram = mem_gb()[0]
-    # (the DFly2 drafter where the setup would pack it - one GPU, not --drafting mtp: its room first; with drafting off
+    # (the DFly2 drafter on one GPU, not --drafting mtp - two NVIDIA ones run it too, this fit keeps no room for it
+    #  there -: its room first; with drafting off
     #  too - the engine counts the room of the drafter the pack holds either way, so on and off keep one start)
     de = hy4_dfly2_entry(quant)
     dg = hy4_dfly2_gib(quant) if de and de["published"] and len(pc["gpus"] or []) == 1 and \
@@ -14069,6 +14071,14 @@ def hy4_fit_step(a, pc: dict, quant: str, prev_ctx: int | None = None, have=None
 HY4_FAST_DRAFTING_SAID = "faster drafting, slightly different wording than the default"
 
 
+def hy4_dfly2_gpus(pc: dict) -> bool:
+    """Whether the engine runs the DFly2 drafter on this PC's GPUs by default: one, or two NVIDIA ones (HY4_DFLY_SPLIT)."""
+    return len(pc["gpus"]) <= 1 or (len(pc["gpus"]) == 2 and pc.get("backend") not in ("hip", "intel"))
+
+
+HY4_DFLY2_GPUS_SAID = "the DFly2 drafter runs on one GPU or two NVIDIA GPUs for now (this PC: {})"
+
+
 def hy4_fast_drafting_step(a, pc: dict, quant: str, fit: dict, before: bool = False) -> tuple:
     """Step 2's faster drafting for a Maya size (hy4_fast_drafting_fit: the cache in 8-bit rows where that gives the
     DFly2 drafter its room): (the start the setup goes on with, the faster one where it applies here but was not
@@ -14086,13 +14096,15 @@ def hy4_fast_drafting_step(a, pc: dict, quant: str, fit: dict, before: bool = Fa
     if fast is None:
         if want == "on" or (want is None and before):
             usable = float(fit.get("usable") or 0)
-            why = (f"the DFly2 drafter runs on one GPU for now (this PC: {len(pc['gpus'])})" if len(pc["gpus"]) != 1
+            why = (HY4_DFLY2_GPUS_SAID.format(len(pc["gpus"]))
+                   if not hy4_dfly2_gpus(pc)
                    else "this size has no DFly2 drafter" if hy4_dfly2_entry(quant) is None
                    else "at this context the cache is in 8-bit rows by default already" if fit.get("kv") == "q8"
                    else "at this context the cache's older rows live in RAM" if fit.get("kv_streaming")
                    else "the MTP block drafts here, with the default's answers"
                    if fit.get("layout") == HY4_STANDARD and hy4_mtp_entry() is not None and
                    float(fit.get("need") or 0) + hy4_mtp_gib(int(fit.get("chunk") or 1024)) <= usable
+                   else "it is worked out for one GPU only (this PC: 2)" if len(pc["gpus"]) == 2
                    else f"even with the cache in 8-bit rows the DFly2 drafter has no room at this context "
                         f"({usable:.1f} GB free)")
             (warn if want == "on" else ok)(f"faster drafting: not set up - {why}; the default start")
@@ -14273,8 +14285,8 @@ def set_up_hy4(a, prev: dict) -> Path | None:
     vis = hy4_vision_step(a, d, quant, models)
     # a Maya size's drafts: the block where it fits on the main GPU beside the model's own parts at this context
     # (pictures take no VRAM of their own) - a small-card layout has no room for it, and it is not fetched there;
-    # where it does not fit (or --drafting dfly2), the size's DFly2 drafter where that fits - on one GPU (the engine
-    # runs it with the layers it reads and the head on one card)
+    # where it does not fit (or --drafting dfly2), the size's DFly2 drafter where that fits - on one GPU or two
+    # NVIDIA ones (the engine runs it with the layers it reads and the head on one card: HY4_DFLY_SPLIT)
     how = getattr(a, "drafting", None) if quant != HY4_Q4 else None
     mtp, mtp_why, dfly, dfly_why = None, "", None, ""
     # (the faster drafting's start: the block counted on the default's, where it has no room - hy4_fast_drafting_fit)
@@ -14317,8 +14329,8 @@ def set_up_hy4(a, prev: dict) -> Path | None:
     #  cache's rows, the prompt chunk, KV streaming): elsewhere it decodes without drafts, and the setup says so
     if how != "mtp" and hy4_dfly2_entry(quant) is not None:
         room = hy4_dfly2_need_gib(quant, fit)
-        if len(pc["gpus"]) > 1:
-            dfly_why = f"the DFly2 drafter runs on one GPU for now (this PC: {len(pc['gpus'])})"
+        if not hy4_dfly2_gpus(pc):
+            dfly_why = HY4_DFLY2_GPUS_SAID.format(len(pc["gpus"]))
         elif fit.get("kv_streaming") or room > usable:
             dfly_why = (f"the DFly2 drafter needs about {hy4_dfly2_gib(quant):.1f} GB beside the model's own parts " +
                         ("(at this context the cache's older rows live in RAM, and beside it fewer would stay in VRAM)"
