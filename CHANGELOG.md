@@ -12,7 +12,7 @@ large amount of memory aside for the graphics.
 ### DeepSeek-V4.1-Flash (`maya-ds4`)
 - **Fixed: fewer experts in graphics memory after updating to v1.2.17.** On a Ryzen AI Max PC whose BIOS gives the
   graphics a large dedicated share (for example 96 GB), v1.2.17 counted that memory as if it came out of the PC's
-  remaining RAM and placed far fewer experts in it, so more were read from the SSD and answers were much slower. The
+  remaining RAM and placed far fewer experts in it, reading more of them from the SSD instead. The
   engine now reads how much memory is dedicated to the graphics and limits only the shared part, so these PCs place
   their experts as in v1.2.16 again. PCs where the graphics share the system RAM keep v1.2.17's safer loading.
   Workaround for v1.2.17: `MAYA_DS4_UMA_CAP=0` in the config's environment.
