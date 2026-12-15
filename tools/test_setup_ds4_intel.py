@@ -28,19 +28,13 @@ class Quants(unittest.TestCase):
         for q in maya.INTEL_DS4_QUANTS:
             self.assertIn(q, maya.DS4_QUANTS)
 
-    def test_intel_list_is_kept(self):
-        with patch.object(maya, "choose", side_effect=lambda q, intro, rows, d, yes: d) as choose, \
-                patch.object(maya, "setup_gpus", return_value=[]), patch.object(maya, "mem_gb", return_value=(64, 60)), \
-                patch.object(maya, "ds4_maya_published", return_value=True), \
-                patch.object(maya, "ds4_gguf_model", return_value={"download_gb": 117.0, "files": {}}):
-            try:
-                maya.choose_ds4_quant(args(), {})
-            except Exception:  # noqa: BLE001 - the list is what is checked, not the manifests' state
-                pass
-        self.assertIsNotNone(choose.call_args)
-        if choose.call_args is not None:
-            for row in choose.call_args.args[2]:
-                self.assertTrue(any(maya.Q.shown("deepseek", q) in row[0] for q in maya.INTEL_DS4_QUANTS), row)
+    def test_intel_gets_the_1214_maya_xs(self):
+        # (an Arc card: DeepSeek is the 1214 Maya-XS alone - no question, unsloth's 1214 files left out)
+        with patch.object(maya, "ds4_maya_published", return_value=True), \
+                patch.object(maya, "ds4_1214_ud_offered", return_value=["1214-gguf-iq1_s"]), \
+                patch.object(maya, "choose") as choose:
+            self.assertEqual(maya.choose_ds4_quant(args(), {}), "1214-maya-xs")
+        choose.assert_not_called()
 
     def test_other_quants_refused(self):
         with patch.object(maya, "fail", side_effect=Stop) as fail, \
@@ -100,37 +94,49 @@ class AheadOfTime(unittest.TestCase):
 
 class NotPinnedYet(unittest.TestCase):
     def test_refused_in_words(self):
-        with patch.object(maya, "ds4_maya_published", return_value=False), patch.object(maya, "fail",
-                                                                                       side_effect=Stop) as fail, \
-                patch.object(maya, "setup_gpus", return_value=[]), patch.object(maya, "mem_gb", return_value=(64, 60)):
+        with patch.object(maya, "ds4_maya_published", return_value=False), \
+                patch.object(maya, "ds4_1214_ud_offered", return_value=["1214-gguf-iq1_s"]), \
+                patch.object(maya, "fail", side_effect=Stop) as fail:
             with self.assertRaises(Stop):
                 maya.choose_ds4_quant(args(), {})
         self.assertIn("not ready to download", fail.call_args.args[0])
 
 
-class WslNotYet(unittest.TestCase):
-    def test_refused_under_wsl(self):
-        with patch.object(maya.S, "is_wsl", return_value=True), patch.object(maya, "fail", side_effect=Stop) as fail, \
-                patch.object(maya, "choose_ds4_quant", return_value="maya-xs"):
-            with self.assertRaises(Stop):
-                maya.set_up_ds4(args(ds4_quant="maya-xs"), {})
-        self.assertIn("WSL2", fail.call_args.args[0])
+class LinuxRuntime(unittest.TestCase):
+    """Linux / WSL2: Intel's GPU runtime 26.x or newer (the older one reset the card under WSL2)."""
+    OLD, NEW = "25.18.33578.15-1146~24.04", "26.40.40196.15-1~24.04~ppa1"
 
-    def test_check_refused_under_wsl(self):
-        with patch.object(maya.S, "is_wsl", return_value=True), patch.object(maya, "fail", side_effect=Stop) as fail, \
-                patch.object(maya, "check_intel_pc") as check:
+    def test_old_runtime_refused(self):
+        with patch.object(maya, "WIN", False), patch.object(maya.S, "is_wsl", return_value=True), \
+                patch.object(maya, "intel_linux_runtime", return_value=self.OLD), \
+                patch.object(maya, "fail", side_effect=Stop) as fail, \
+                patch.object(maya, "choose_ds4_quant", return_value="1214-maya-xs"):
             with self.assertRaises(Stop):
-                maya.check_pc(args(check=True), "deepseek", True, "1214-maya-xs")
+                maya.set_up_ds4(args(ds4_quant="1214-maya-xs"), {})
+        self.assertIn("26.x", fail.call_args.args[0])
         self.assertIn("WSL2", fail.call_args.args[0])
-        check.assert_not_called()
+        self.assertIn("kobuk-team", fail.call_args.args[1])
 
-    def test_check_on_windows_says_pictures(self):
-        with patch.object(maya.S, "is_wsl", return_value=False), patch.object(maya, "check_intel_pc",
-                                                                             return_value={"backend": "intel"}) as check:
+    def test_check_passes_with_the_new_runtime(self):
+        with patch.object(maya, "WIN", False), patch.object(maya.S, "is_wsl", return_value=True), \
+                patch.object(maya, "intel_linux_runtime", return_value=self.NEW), \
+                patch.object(maya, "check_intel_pc", return_value={"backend": "intel"}) as check:
             maya.check_pc(args(check=True), "deepseek", True, "1214-maya-xs")
+        check.assert_called_once()
         self.assertIn("pictures", check.call_args.kwargs["what"])
 
-    def test_picker_row_windows_only(self):
+    def test_unreadable_version_said_not_refused(self):
+        with patch.object(maya, "WIN", False), patch.object(maya, "intel_linux_runtime", return_value=None), \
+                patch.object(maya, "warn") as warn, patch.object(maya, "fail", side_effect=Stop):
+            maya.intel_ds4_runtime_ok()
+        warn.assert_called_once()
+
+    def test_windows_not_asked(self):
+        with patch.object(maya, "WIN", True), patch.object(maya, "intel_linux_runtime") as rt:
+            maya.intel_ds4_runtime_ok()
+        rt.assert_not_called()
+
+    def test_picker_row_on_windows_and_wsl(self):
         rows = []
 
         def pick(question, intro, opts, default, yes, *x):
@@ -140,7 +146,7 @@ class WslNotYet(unittest.TestCase):
             with patch.object(maya, "choose", pick), patch.object(maya.S, "is_wsl", return_value=wsl), \
                     patch.object(maya, "qwen4_fitq_runs_here", return_value=False):
                 maya.choose_intel_model(args(model=None), {})
-            self.assertEqual(any(maya.Q.SHOWN["deepseek"] in r[0] for r in rows), not wsl)
+            self.assertTrue(any(maya.Q.SHOWN["deepseek"] in r[0] for r in rows))
 
 
 class ConfigPath(unittest.TestCase):
