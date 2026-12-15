@@ -112,6 +112,17 @@ def fill_manifest(manifest: dict, ref: str = "main", token: str | None = None,
 
     if missing and not allow_missing:
         raise RuntimeError("Missing files on Hub: " + ", ".join(missing))
+    # the refusal-direction file: optional (the release does not wait for it) - pinned when it is on the Hub, its
+    # placeholders kept while it is not
+    abl = out.get("ablate") or {}
+    for name in list(abl.get("files") or {}):
+        rel_path = f"{abl.get('folder', 'refusal-directions')}/{name}"
+        entry = tree.get(rel_path)
+        if entry is None:
+            continue
+        abl["files"][name] = list(resolve_file_pin(repo, sha, rel_path, entry, token=token, http_get=http_get))
+        abl["revision"] = sha
+        updated.append(rel_path)
     return out, updated, missing
 
 

@@ -428,5 +428,17 @@
     }
    }
   }
+ },
+ "ablate": {
+  "_": "Refusal ablation: DeepSeek-V4.1-Flash-1214's direction file (a control vector) from Maya's own 1214 repo, folder refusal-directions/. Pinned by revision and sha256 (maya.ablate_pin) once uploaded: tools/ds4/fill_ds1214_pins.py fills it when the file is on the Hub and leaves the placeholders while it is not (the setup then offers no ablation for 1214 and tries again at the next setup).",
+  "repo": "peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF",
+  "revision": "TBD_FILL_WITH_fill_ds1214_pins",
+  "folder": "refusal-directions",
+  "files": {
+   "DeepSeek-V4.1-Flash-1214-refusal-direction.gguf": [
+    0,
+    "TBD"
+   ]
+  }
  }
 }

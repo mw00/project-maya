@@ -154,6 +154,39 @@ class DeepSeek1214ManifestAndPins(unittest.TestCase):
             with self.subTest(quant=k):
                 self.assertEqual(Q.model_defaults(cfg(k, q)), deepseek)
 
+    def test_refusal_direction_optional_pin(self):
+        """1214's refusal-direction file: a pin slot of its own, filled by fill_ds1214_pins.py when the file is on the
+        Hub (then maya.ablate_pin pins its download), its placeholders kept while it is not (no ablation offered, no
+        failed setup, no "missing" error)."""
+        name = "DeepSeek-V4.1-Flash-1214-refusal-direction.gguf"
+        man = json.loads(maya.DS4_1214_MANIFEST.read_text(encoding="utf-8"))
+        self.assertEqual((man["ablate"]["repo"], man["ablate"]["folder"]),
+                         ("peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF", "refusal-directions"))
+        self.assertEqual(maya.ABLATE_DIRECTIONS["deepseek-1214"][1], man["ablate"]["repo"])
+        if man["ablate"]["revision"].startswith("TBD"):
+            self.assertIsNone(maya.ablate_pin("deepseek-1214", name))
+        sha, _, http_get = _fake_hub_http(man)
+        filled, updated, missing = F.fill_manifest(man, http_get=http_get)   # (no direction on the fake Hub)
+        self.assertEqual(missing, [])
+        self.assertEqual(filled["ablate"]["files"][name], man["ablate"]["files"][name])
+
+        def with_direction(url, token=None, timeout=30.0):
+            body = http_get(url, token, timeout)
+            if "/tree/" in url:
+                tree = json.loads(body) + [{"type": "file", "path": f"refusal-directions/{name}", "size": 28768,
+                                            "lfs": {"oid": "d" * 64, "size": 28768}}]
+                return json.dumps(tree).encode("utf-8")
+            return body
+        filled, updated, missing = F.fill_manifest(man, http_get=with_direction)
+        self.assertEqual(filled["ablate"]["files"][name], [28768, "d" * 64])
+        self.assertEqual(filled["ablate"]["revision"], sha)
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = tmp / "download_1214.json"
+        path.write_text(json.dumps(filled), encoding="utf-8")
+        with patch.dict(maya.ABLATE_MANIFESTS, {"deepseek-1214": path}):
+            self.assertEqual(maya.ablate_pin("deepseek-1214", name), (sha, 28768, "d" * 64))
+
     def test_fill_ds1214_pins_fills_lfs_and_small_json_files(self):
         man = json.loads(maya.DS4_1214_MANIFEST.read_text(encoding="utf-8"))
         sha, smalls, http_get = _fake_hub_http(man)
