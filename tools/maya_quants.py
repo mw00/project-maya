@@ -99,9 +99,8 @@ QUANT_SAMPLING = {("glm", "Maya-XS"): {"temperature": 0.7, "top_p": 0.95, "min_p
                   # card, thinking mode - temperature 1.0, top_p 0.95, top_k 20, min_p 0
                   ("qwen", "Qwen3.8-Flash-Next-UD-IQ2_XS"): {"temperature": 1.0, "top_p": 0.95, "top_k": 20, "min_p": 0.0},
                   # DeepSeek-V4.1-Flash-1214 Maya-XS (the owner, 15 Dec 2026: "for Maya XS, set the balanced mode as the
-                  # default"): the web page's Balanced preset (serve/web/state.js PRESETS.balanced) - a file this compressed
-                  # answers steadier a little colder.  By its setup key: unsloth's 1214 files and 1017's Maya-XS keep
-                  # DeepSeek's own (MODEL_DEFAULTS["deepseek"])
+                  # default"): the web page's Balanced preset (serve/web/state.js PRESETS.balanced).  By its setup
+                  # key: unsloth's 1214 files and 1017's Maya-XS keep DeepSeek's own (MODEL_DEFAULTS["deepseek"])
                   ("deepseek", "1214-maya-xs"): {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0}}
 
 

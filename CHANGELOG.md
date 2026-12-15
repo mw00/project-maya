@@ -18,8 +18,7 @@ from the community.
 - **Maya-XS** ([peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF)):
   first in the list and recommended on every PC; about 121 GB in memory for the model, its DSpark drafter and the
   vision tower, with the n-gram tables read from the SSD (about 283 GB to download). Its default sampling is the
-  page's Balanced preset (temperature 0.6, top-p 0.95, top-k 20): a file this compressed answers steadier a little
-  colder; a request's own values always win.
+  page's Balanced preset (temperature 0.6, top-p 0.95, top-k 20); a request's own values always win.
 - **unsloth's nine 1214 GGUFs** listed below Maya-XS, smallest first (UD-IQ1_S to UD-Q8_K_XL; also by name, e.g.
   `--model deepseek-1214-ud-iq1_m`). For each, only the model files come from unsloth's repo: the n-gram tables (one
   161 GB copy shared by all), the DSpark drafter and the vision tower come from Maya's. Not offered on Intel GPUs yet.
