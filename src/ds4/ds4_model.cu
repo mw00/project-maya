@@ -52,6 +52,7 @@
 #include "ds4_reader_cpus.hpp"
 #include "ds4_tp_kind.hpp"
 #include "ds4_store.hpp"
+#include "ds4_wait.hpp"
 #include "ds4_vision.cuh"
 #include "maya/kernels/cpu/exl3_cpu.hpp"
 #include "maya/kernels/exl3.hpp"
@@ -24355,12 +24356,7 @@ struct Model::Impl {
     //  step leaves that stream holding work, so the process cannot be trusted any more: wait_wedged makes Model::broken
     //  report it, and the serve loop ends the engine after the request's error (exit 3), as for a layer device's fault)
     int wait_s() const {
-        static const int v = [] {
-            const char* e = ds4_env("MAYA_DS4_WAIT_S");
-            if (e == nullptr || *e == 0) return 120;
-            const int x = std::atoi(e);
-            return (x >= 0 && std::strspn(e, "0123456789") == std::strlen(e)) ? x : 120;
-        }();
+        static const int v = wait_timeout_s(ds4_env("MAYA_DS4_WAIT_S"));
         return v;
     }
     bool sync_bounded(Dev& d, const char* what, std::string& err) {
@@ -24384,7 +24380,7 @@ struct Model::Impl {
                 cudaEventDestroy(ev);
                 return false;
             }
-            if (now_ms() - t0 >= (double) secs * 1000.0) {
+            if (wait_expired(now_ms() - t0, secs)) {
                 err = std::string(what) + " did not complete within " + std::to_string(secs) +
                       " s - a GPU completion never arrived";
                 wait_wedged.store(true, std::memory_order_relaxed);
@@ -24409,7 +24405,7 @@ struct Model::Impl {
                 (void) cudaGetLastError();
                 return false;
             }
-            if (now_ms() - t0 >= (double) secs * 1000.0) {
+            if (wait_expired(now_ms() - t0, secs)) {
                 err = std::string(what) + " did not complete within " + std::to_string(secs) +
                       " s - a GPU completion never arrived";
                 wait_wedged.store(true, std::memory_order_relaxed);
