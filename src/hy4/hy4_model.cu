@@ -561,6 +561,11 @@ struct Gpu {
     int* pmap2 = nullptr;
     cudaStream_t cs = nullptr;
     cudaEvent_t ev_in[2] = {nullptr, nullptr}, ev_used[2] = {nullptr, nullptr};
+    // (HY4_STREAM_OVERLAP: a pass's copies on their own stream in parts, each part's event, the slots free - made at
+    //  their first use)
+    static constexpr int kCuts = 8;
+    cudaStream_t os = nullptr;
+    cudaEvent_t os_free = nullptr, os_cut[kCuts] = {};
     // (the GPU fetch: its scratch and staging slots, the copies' stream and its two events - the resolve done, the
     //  copies done)
     k::FetchScratch fxs, fxa[2];   // (fxa: the look-ahead's copies - a later layer's guessed misses; a pair by the
@@ -1320,6 +1325,7 @@ struct Model::Impl {
             cudaSetDevice(gp.dev);
             if (gp.s) cudaStreamSynchronize(gp.s);
             if (gp.fxst) cudaStreamSynchronize(gp.fxst);
+            if (gp.os) cudaStreamSynchronize(gp.os);
         }
         if (auto dr = dma_get()) {   // (HY4_STREAM_DMA's pages: once no copy reads them)
             for (const auto& [a, b] : dr->r) cudaHostUnregister((void*) a);
@@ -1336,6 +1342,10 @@ struct Model::Impl {
             if (gp.fx_ev1) cudaEventDestroy(gp.fx_ev1);
             if (gp.fx_ev2) cudaEventDestroy(gp.fx_ev2);
             if (gp.fxst) cudaStreamDestroy(gp.fxst);
+            if (gp.os) cudaStreamDestroy(gp.os);
+            if (gp.os_free) cudaEventDestroy(gp.os_free);
+            for (cudaEvent_t e : gp.os_cut)
+                if (e) cudaEventDestroy(e);
             for (void* p : gp.allocs) cudaFree(p);
             if (gp.blas) cublasDestroy(gp.blas);
             if (gp.ev) cudaEventDestroy(gp.ev);
@@ -6913,9 +6923,9 @@ struct Model::Impl {
             if (l.partial()) ++n_lane_l, blob = std::max(blob, l.blob);
         }
         std::snprintf(buf, sizeof buf, "driver %d|%d layers x %d experts, blob %zu|layout %d lane layers, chunk %d, tp %d, "
-                      "%016llx|4-bit copies %s|GPU fetch %s%s", drv, g.n_layer, g.n_expert, blob, n_lane_l, Tc,
+                      "%016llx|4-bit copies %s|GPU fetch %s%s%s", drv, g.n_layer, g.n_expert, blob, n_lane_l, Tc,
                       std::max(1, tp), (unsigned long long) h, q4x_on ? "on" : "off", fetch_name(fx.mode),
-                      dma_want ? "|stream DMA" : "");
+                      dma_want ? "|stream DMA" : "", stream_overlap() ? "|stream overlap" : "");
         d += buf;
         return q4x_memo_key(d, lane->threads() + 1);
     }
@@ -8384,8 +8394,11 @@ struct Model::Impl {
         }
         return true;
     }
+    // (cuts: the slots in parts - cuts[k] .. cuts[k + 1] -, part k's sets after the event cut_ev[k] on the stream: its
+    //  copies in.  Each expert's rows are summed alone, so the parts give the one set's numbers)
     bool experts_sets(Layer& l, Gpu& gp, int T, std::string& err, const int* slot, const uint8_t* wbase = nullptr,
-                      int n_slots = -1, bool accumulate = false) {
+                      int n_slots = -1, bool accumulate = false, const std::vector<int>* cuts = nullptr,
+                      const cudaEvent_t* cut_ev = nullptr) {
         const int lat = g.n_lat, nu = g.n_used, ne = slot ? (n_slots >= 0 ? n_slots : l.n_res) : g.n_expert;
         cudaStream_t s = gp.s;
         part0(gp);
@@ -8400,84 +8413,101 @@ struct Model::Impl {
         int max_rows = 0;
         for (int e = 0; e < ne; ++e) max_rows = std::max(max_rows, b[(size_t) e + 1] - b[(size_t) e]);
         part(gp, "experts: sort", T);
-        iq::SetArgs a;
-        a.wbase = wbase ? wbase : l.experts;
-        a.stride = l.blob;
-        a.tr[0] = l.tr[0];
-        a.tr[1] = l.tr[1];
-        a.tr[2] = l.tr[2];
-        a.bounds = gp.bounds;
-        a.row0 = 0;
-        a.max_rows = max_rows;
-        a.n_exp = ne;
-        a.n_embd = lat;
-        a.n_ff = l.ffe;
-        a.limit = g.limit[(size_t) l.il];
-        a.xf = gp.lat;
-        a.xh = gp.lat16_cur;   // (HY4_LAT16: the same rows in F16 for the tensor-core tiles; the other kernels read xf)
-        a.idx = gp.stok;
-        a.ldx = lat;
-        a.h = gp.sh16;
-        a.ldo = l.ffe;
-        a.tg = l.tg;
-        a.td = l.td;
-        a.act = iq::kActSwiglu;
-        // the busy experts (HY4_FAT_ROWS=N: of N rows or more, default 256; 0 off; NVIDIA): decoded to FP16 once
-        // and multiplied by cuBLAS - the tiles run at ~27 TFLOP/s whatever an expert's rows, the library's GEMM at
-        // ~48 with 512 rows (a V100, Hy4's 1536 x 1536 experts: 32 experts of 512 rows 8.4 -> 5.8 ms, the same at 256,
-        // slower below).  Their rows are left out of the tiles (skip_ge); the sums in another order
-        std::vector<int> fat;
+        iq::SetArgs a0;
+        a0.wbase = wbase ? wbase : l.experts;
+        a0.stride = l.blob;
+        a0.tr[0] = l.tr[0];
+        a0.tr[1] = l.tr[1];
+        a0.tr[2] = l.tr[2];
+        a0.bounds = gp.bounds;
+        a0.row0 = 0;
+        a0.max_rows = max_rows;
+        a0.n_exp = ne;
+        a0.n_embd = lat;
+        a0.n_ff = l.ffe;
+        a0.limit = g.limit[(size_t) l.il];
+        a0.xf = gp.lat;
+        a0.xh = gp.lat16_cur;   // (HY4_LAT16: the same rows in F16 for the tensor-core tiles; the other kernels read xf)
+        a0.idx = gp.stok;
+        a0.ldx = lat;
+        a0.h = gp.sh16;
+        a0.ldo = l.ffe;
+        a0.tg = l.tg;
+        a0.td = l.td;
+        a0.act = iq::kActSwiglu;
+        auto run = [&](int e0, int e1) -> bool {   // (the slots e0 .. e1 - 1)
+            iq::SetArgs a = a0;
+            a.bounds = gp.bounds + e0;
+            a.wbase = a0.wbase + (size_t) e0 * a0.stride;
+            a.n_exp = e1 - e0;
+            a.max_rows = 0;
+            for (int e = e0; e < e1; ++e) a.max_rows = std::max(a.max_rows, b[(size_t) e + 1] - b[(size_t) e]);
+            // the busy experts (HY4_FAT_ROWS=N: of N rows or more, default 256; 0 off; NVIDIA): decoded to FP16 once
+            // and multiplied by cuBLAS - the tiles run at ~27 TFLOP/s whatever an expert's rows, the library's GEMM at
+            // ~48 with 512 rows (a V100, Hy4's 1536 x 1536 experts: 32 experts of 512 rows 8.4 -> 5.8 ms, the same at 256,
+            // slower below).  Their rows are left out of the tiles (skip_ge); the sums in another order
+            std::vector<int> fat;
 #if !defined(MAYA_USE_HIP)
-        if (T > W && fat_rows() > 0 && (size_t) 3 * l.ffe * lat + (size_t) max_rows * (lat + 2 * l.ffe) <= gp.wband_n) {
-            int rest = 0;
-            for (int e = 0; e < ne; ++e) {
-                const int r = b[(size_t) e + 1] - b[(size_t) e];
-                if (r >= fat_rows()) fat.push_back(e);
-                else rest = std::max(rest, r);
+            if (T > W && fat_rows() > 0 && (size_t) 3 * l.ffe * lat + (size_t) max_rows * (lat + 2 * l.ffe) <= gp.wband_n) {
+                int rest = 0;
+                for (int e = e0; e < e1; ++e) {
+                    const int r = b[(size_t) e + 1] - b[(size_t) e];
+                    if (r >= fat_rows()) fat.push_back(e - e0);
+                    else rest = std::max(rest, r);
+                }
+                if (!fat.empty()) {
+                    a.skip_ge = fat_rows();
+                    a.max_rows = rest;
+                }
             }
-            if (!fat.empty()) {
-                a.skip_ge = fat_rows();
-                a.max_rows = rest;
-            }
-        }
 #endif
 #if defined(MAYA_USE_HIP) && MAYA_HAS_WMMA
-        if (a.max_rows > 0 && (l.tg == iq::kIQ3_XXS || l.tg == iq::kIQ4_XS) && gp.pf_tiles != nullptr) {
-            const int bm = a.max_rows > 64 ? 128 : (a.max_rows > 32 ? 64 : 32);
-            gp.h_pf_tiles.clear();
-            for (int e = 0; e < ne; ++e) {
-                const int nr = b[(size_t) e + 1] - b[(size_t) e];
-                if (nr <= a.skip_le || (a.skip_ge > 0 && nr >= a.skip_ge)) continue;
-                const int nt = (nr + bm - 1) / bm;
-                for (int ti = 0; ti < nt; ++ti) gp.h_pf_tiles.push_back(((uint32_t) e << 16) | (uint32_t) ti);
+            if (a.max_rows > 0 && (l.tg == iq::kIQ3_XXS || l.tg == iq::kIQ4_XS) && gp.pf_tiles != nullptr) {
+                const int bm = a.max_rows > 64 ? 128 : (a.max_rows > 32 ? 64 : 32);
+                gp.h_pf_tiles.clear();
+                for (int e = 0; e < a.n_exp; ++e) {   // (the slots from e0 on, as a's)
+                    const int nr = b[(size_t) (e0 + e) + 1] - b[(size_t) (e0 + e)];
+                    if (nr <= a.skip_le || (a.skip_ge > 0 && nr >= a.skip_ge)) continue;
+                    const int nt = (nr + bm - 1) / bm;
+                    for (int ti = 0; ti < nt; ++ti) gp.h_pf_tiles.push_back(((uint32_t) e << 16) | (uint32_t) ti);
+                }
+                if (!gp.h_pf_tiles.empty() && gp.h_pf_tiles.size() <= (size_t) (16 * Tc / 32 + 1024)) {
+                    CK(cudaMemcpyAsync(gp.pf_tiles, gp.h_pf_tiles.data(), gp.h_pf_tiles.size() * sizeof(uint32_t),
+                                       cudaMemcpyHostToDevice, s));
+                    a.tiles = gp.pf_tiles;
+                    a.n_tiles = (int) gp.h_pf_tiles.size();
+                }
             }
-            if (!gp.h_pf_tiles.empty() && gp.h_pf_tiles.size() <= (size_t) (16 * Tc / 32 + 1024)) {
-                CK(cudaMemcpyAsync(gp.pf_tiles, gp.h_pf_tiles.data(), gp.h_pf_tiles.size() * sizeof(uint32_t),
-                                   cudaMemcpyHostToDevice, s));
-                a.tiles = gp.pf_tiles;
-                a.n_tiles = (int) gp.h_pf_tiles.size();
-            }
-        }
 #endif
-        if (a.max_rows > 0 && !iq::set_gate_up(a, s)) {
-            err = "layer " + std::to_string(l.il) + ": the experts' gate / up sets did not run";
-            return false;
-        }
-        part(gp, "experts: gate / up sets", T);
-        for (const int e : fat)
-            if (!expert_fat(l, gp, a, e, b[(size_t) e], b[(size_t) e + 1] - b[(size_t) e], err)) return false;
-        part(gp, "experts: busy ones as FP16 GEMMs", T);
-        iq::SetArgs d = a;
-        d.xf = nullptr;
-        d.idx = nullptr;
-        d.xh = gp.sh16;
-        d.ldx = l.ffe;
-        d.h = nullptr;
-        d.y = gp.sy;
-        d.ldo = lat;
-        if (d.max_rows > 0 && !iq::set_down(d, s)) {
-            err = "layer " + std::to_string(l.il) + ": the experts' down sets did not run";
-            return false;
+            if (a.max_rows > 0 && !iq::set_gate_up(a, s)) {
+                err = "layer " + std::to_string(l.il) + ": the experts' gate / up sets did not run";
+                return false;
+            }
+            part(gp, "experts: gate / up sets", T);
+            for (const int e : fat)
+                if (!expert_fat(l, gp, a, e, b[(size_t) (e0 + e)], b[(size_t) (e0 + e) + 1] - b[(size_t) (e0 + e)], err)) return false;
+            part(gp, "experts: busy ones as FP16 GEMMs", T);
+            iq::SetArgs d = a;
+            d.xf = nullptr;
+            d.idx = nullptr;
+            d.xh = gp.sh16;
+            d.ldx = l.ffe;
+            d.h = nullptr;
+            d.y = gp.sy;
+            d.ldo = lat;
+            if (d.max_rows > 0 && !iq::set_down(d, s)) {
+                err = "layer " + std::to_string(l.il) + ": the experts' down sets did not run";
+                return false;
+            }
+            return true;
+        };
+        if (cuts == nullptr) {
+            if (!run(0, ne)) return false;
+        } else {
+            for (size_t k = 0; k + 1 < cuts->size(); ++k) {
+                CK(cudaStreamWaitEvent(s, cut_ev[k], 0));
+                if (!run((*cuts)[k], (*cuts)[k + 1])) return false;
+            }
         }
         part(gp, "experts: down sets", T);
         k::moe_combine(gp.sy, gp.srow, gp.rw, T, nu, lat, gp.latout, s, accumulate);
@@ -8702,8 +8732,10 @@ struct Model::Impl {
         const size_t gb = cx.g_stride, db = cx.d_stride;
         if (!share && stream_pipe() && u.size() > (size_t) sc / 2) return streamed_pipe(l, gp, T, u, err);
         const std::shared_ptr<const DmaRuns> dr = share ? nullptr : dma_get();
+        std::vector<int> cuts;   // (HY4_STREAM_OVERLAP's parts of a pass; empty: one)
         for (size_t p0 = 0; p0 < u.size(); p0 += (size_t) sc) {
             const int np = (int) std::min(u.size() - p0, (size_t) sc);
+            cuts.clear();
             if (share && tp_ps_on && l.ps_mem) {
                 std::vector<PinnedCopyRun> runs;
                 if (!coalesce_pinned_runs(u.data() + p0, np, l.ps_of.data(), l.ps_m, stage_base, runs)) {
@@ -8740,12 +8772,33 @@ struct Model::Impl {
                 for (auto& t : th) t.join();
                 if (!own_ids) sst().stream_ms += (now_s() - tc) * 1e3;
                 CK(cudaMemcpyAsync(gp.stage + (size_t) stage_base * l.blob, bounce, (size_t) np * l.blob, cudaMemcpyHostToDevice, s));
+            } else if (stream_overlap() && np >= 2 * kCutMin && tp <= 1) {   // (tp: a member's view of its GPU - no streams of its own)
+                // (HY4_STREAM_OVERLAP: the pass's copies in parts on the copies' stream, each part's sets once it is in -
+                //  the bus and the sets overlap; the sets and sums as one pass's)
+                if (gp.os == nullptr) {
+                    CK(cudaStreamCreateWithFlags(&gp.os, cudaStreamNonBlocking));
+                    CK(cudaEventCreateWithFlags(&gp.os_free, cudaEventDisableTiming));
+                    for (cudaEvent_t& e : gp.os_cut) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+                }
+                const int nc = std::min(Gpu::kCuts, np / kCutMin);
+                cuts.assign(1, 0);
+                for (int k = 1; k <= nc; ++k) cuts.push_back((int) ((int64_t) np * k / nc));
+                CK(cudaEventRecord(gp.os_free, s));   // (the slots: the last pass's sets done)
+                CK(cudaStreamWaitEvent(gp.os, gp.os_free, 0));
+                for (int k = 0; k < nc; ++k) {
+                    const int c0 = cuts[(size_t) k], c1 = cuts[(size_t) k + 1];
+                    if (!stage_pass(l, u.data() + p0 + c0, c1 - c0, bounce + (size_t) c0 * l.blob,
+                                    gp.stage + (size_t) c0 * l.blob, gp.os, dr.get(), true, err))
+                        return false;
+                    CK(cudaEventRecord(gp.os_cut[k], gp.os));
+                }
             } else {
                 if (!stage_pass(l, u.data() + p0, np, bounce, gp.stage, s, dr.get(), true, err)) return false;
             }
             stage_slots_for_copy(pmap_h, ne, u.data() + p0, np, stage_base);
             CK(cudaMemcpyAsync(gp.pmap, pmap_h, sizeof(int) * ne, cudaMemcpyHostToDevice, s));
-            if (!experts_sets(l, gp, T, err, gp.pmap, gp.stage, stage_base + np, true)) return false;
+            if (!experts_sets(l, gp, T, err, gp.pmap, gp.stage, stage_base + np, true, cuts.empty() ? nullptr : &cuts, gp.os_cut))
+                return false;
             if (!(defer && p0 + (size_t) sc >= u.size()))
                 CK(cudaStreamSynchronize(s));   // (the bounce and the map are the next pass's)
             if (!own_ids) sst().streamed += np;
@@ -8774,6 +8827,15 @@ struct Model::Impl {
     // (two RTX 3090s: the x4 card's streaming took 4.4 s of an 8K prompt's 8.9 s while the CPU waited)
     bool route_split() const {
         static const bool on = nv_switch("HY4_ROUTE_SPLIT");   // (AMD, Intel: not measured, off)
+        return on;
+    }
+    // HY4_STREAM_OVERLAP (on; 0: off; NVIDIA): a streamed pass's copies go in parts on a stream of their own, each
+    // part's sets on the layer's stream once its copies are in - the bus and the GPU's sets overlap, where one pass
+    // copied all, then ran all.  The same sets and sums (each expert's rows are summed alone, the combine runs once
+    // over the pass): the answers do not change
+    static constexpr int kCutMin = 12;   // (experts a part at least)
+    bool stream_overlap() const {
+        static const bool on = nv_switch("HY4_STREAM_OVERLAP");   // (AMD, Intel: not measured, off)
         return on;
     }
     bool stream_pipe() const {
@@ -11867,6 +11929,7 @@ struct Model::Impl {
                 Gpu& gq = G[(size_t) gi];
                 cudaSetDevice(gq.dev);
                 cudaStreamSynchronize(gq.s);
+                if (gq.os) cudaStreamSynchronize(gq.os);
             }
             for (cudaStream_t c : pp.cs)
                 if (c) cudaStreamSynchronize(c);
