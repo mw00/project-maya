@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "hy4_mrope.hpp"
+#include "hy4_snap.hpp"
 #include "hy4_vision.hpp"
 
 namespace hy4 {
@@ -166,7 +167,10 @@ public:
     bool resumable(int64_t pos) const;
     /// (Options::snap_every) The latest restore point at or before upto whose sequence is ids' start, put back
     /// in the rings and the sequence cut there: its position (a forward may start there); 0: none (err: a CUDA error)
-    int64_t restore(const int* ids, int64_t upto, std::string& err);
+    /// (pics: the prompt's pictures, as snap_pictures has the sequence's - a point behind another picture is not taken)
+    int64_t restore(const int* ids, int64_t upto, const std::vector<SnapPic>& pics, std::string& err);
+    /// (... the pictures of the sequence the next forwards read, in the points they take)
+    void snap_pictures(std::vector<SnapPic> pics);
     /// Conversations kept aside (hy4_main.cpp's MAYA_HY4_SLOT_*: DeepSeek's #356, ported).  slot_save: the state of the
     /// first toks.size() positions (toks: the caller's tokens in the caches, checked against the model's) - every
     /// indexed layer's and the MTP block's rows of each position (latent row, pooled indexer keys), the rows of the

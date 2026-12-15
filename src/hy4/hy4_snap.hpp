@@ -15,9 +15,16 @@
 
 namespace hy4 {
 
+// A picture of the sequence: the position of its first image token and its pixels' and size's hash.  Pictures of one size
+// have the same tokens, so a point knows the pictures before it too
+struct SnapPic {
+    int64_t start = 0;
+    uint64_t hash = 0;
+};
+
 struct SnapPoint {
     int64_t at = -1;     // the point (-1: none held)
-    uint64_t hash = 0;   // snap_hash of the sequence's tokens [0, at)
+    uint64_t hash = 0;   // snap_hash of the sequence's tokens [0, at), then snap_pics of its pictures before at
 };
 
 // FNV-1a of ids [0, n), continued from h: a point's sequence, checked against a prompt's start before it is used
@@ -25,6 +32,17 @@ inline uint64_t snap_hash(const int* ids, int64_t n, uint64_t h = 14695981039346
     for (int64_t i = 0; i < n; ++i) {
         h ^= (uint64_t) (uint32_t) ids[i];
         h *= 1099511628211ull;
+    }
+    return h;
+}
+
+// ... and of the pictures that begin before n, continued from h (none: h as it is; in any order)
+inline uint64_t snap_pics(uint64_t h, std::vector<SnapPic> pics, int64_t n) {
+    std::sort(pics.begin(), pics.end(), [](const SnapPic& a, const SnapPic& b) { return a.start < b.start; });
+    for (const SnapPic& p : pics) {
+        if (p.start >= n) continue;
+        for (uint64_t v : {(uint64_t) p.start, p.hash})
+            for (int b = 0; b < 64; b += 8) h = (h ^ ((v >> b) & 255)) * 1099511628211ull;
     }
     return h;
 }
@@ -43,8 +61,9 @@ inline void snap_drop(std::vector<SnapPoint>& pts, int64_t pos0) {
 }
 
 // the latest point of pts (slot i: the point (i + 1) * step, so in the points' order) at or before upto and end whose
-// sequence is ids' start: its slot, or -1
-inline int64_t snap_pick(const std::vector<SnapPoint>& pts, const int* ids, int64_t upto, int64_t end) {
+// sequence is ids' start, with the same pictures before it (pics: the prompt's): its slot, or -1
+inline int64_t snap_pick(const std::vector<SnapPoint>& pts, const int* ids, int64_t upto, int64_t end,
+                         const std::vector<SnapPic>& pics = {}) {
     int64_t best = -1, hn = 0;
     uint64_t h = snap_hash(nullptr, 0);
     for (size_t i = 0; i < pts.size(); ++i) {
@@ -53,7 +72,7 @@ inline int64_t snap_pick(const std::vector<SnapPoint>& pts, const int* ids, int6
         if (p.at > upto || p.at > end) break;
         h = snap_hash(ids + hn, p.at - hn, h);
         hn = p.at;
-        if (h == p.hash) best = (int64_t) i;
+        if (snap_pics(h, pics, p.at) == p.hash) best = (int64_t) i;
     }
     return best;
 }

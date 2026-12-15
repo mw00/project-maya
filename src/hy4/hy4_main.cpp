@@ -870,10 +870,7 @@ struct Extra {
 };
 
 // a picture in the caches: its first image token's position and its pixels' hash
-struct Held {
-    long long start;
-    uint64_t hash;
-};
+using Held = hy4::SnapPic;
 
 // Conversations kept aside (DeepSeek's #356, ported - maya-ds4's slot keep): when a request does not continue the
 // conversation in the caches, that one is set aside (Model::slot_save) and the kept one this prompt continues the
@@ -1358,6 +1355,8 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             done_cancel(r.ids.size());
             continue;
         }
+        std::vector<Held> asked;   // (the request's pictures)
+        for (const Pic& x : pics) asked.push_back({x.start, x.hash});
         const double t0 = now() * 1e3;
         // the state's shared start (the prompt's last token is always read again: its logits are the first token's)
         size_t from = 0;
@@ -1365,9 +1364,9 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         // (a picture before `from` in either the state or the request must be in both, at the same place)
         for (const Held& q : held)
             if (q.start < (long long) from &&
-                std::none_of(pics.begin(), pics.end(), [&](const Pic& x) { return x.start == q.start && x.hash == q.hash; }))
+                std::none_of(asked.begin(), asked.end(), [&](const Held& x) { return x.start == q.start && x.hash == q.hash; }))
                 from = (size_t) q.start;
-        for (const Pic& x : pics)
+        for (const Held& x : asked)
             if (x.start < (long long) from &&
                 std::none_of(held.begin(), held.end(), [&](const Held& q) { return x.start == q.start && x.hash == q.hash; }))
                 from = (size_t) x.start;
@@ -1380,21 +1379,22 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         if (from > 0 && !m.resumable((int64_t) from)) {   // (the windows before it gone: a restore point, else from 0)
             const size_t shared = from;
             err.clear();   // (an earlier request's)
-            const int64_t at = m.restore(r.ids.data(), (int64_t) from, err);
+            const int64_t at = m.restore(r.ids.data(), (int64_t) from, asked, err);
             from = at > 0 ? (size_t) at : 0;
             moved = at > 0 || !err.empty();
             if (at > 0)
-                std::fprintf(stderr, "maya hy4 serve: restore point %zu of %zu shared tokens\n", from, shared);
+                std::fprintf(stderr, "maya hy4 serve: restore point %zu of %zu shared tokens, %zu to read\n", from, shared,
+                             r.ids.size() - from);
             else if (!err.empty()) {
                 std::fprintf(stderr, "maya hy4 serve: restore point: %s - read from 0\n", err.c_str());
                 err.clear();
-            }
+            } else
+                std::fprintf(stderr, "maya hy4 serve: no restore point for %zu shared tokens, %zu to read\n", shared,
+                             r.ids.size());
         }
         if (slot_switch) {
-            std::vector<Held> want;
-            for (const Pic& x : pics) want.push_back({x.start, x.hash});
             bool lost = false;
-            const size_t back = slots.take(r.ids, want, from, state, held, dirty, lost);
+            const size_t back = slots.take(r.ids, asked, from, state, held, dirty, lost);
             if (back > 0) from = back;
             else if (lost) from = 0;
             moved = moved || back > 0 || lost;
@@ -1425,14 +1425,14 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
                 continue;
             }
             state.resize(from);
-            held.clear();
-            for (const Pic& x : pics) held.push_back({x.start, x.hash});
+            held = asked;
             if (!rows.empty())
                 std::fprintf(stderr, "maya hy4 serve: pictures: %zu in the prompt, %zu to read: %d encoded, %d kept from "
                              "before, %.0f ms (%zu kept, %.0f MB)\n", pics.size(), rows.size(), (int) rows.size() - found,
                              found, 1e3 * (now() - tp), pic_keep.list.size(), pic_keep.bytes / 1048576.0);
             std::vector<Pic>().swap(pics);   // (their pixels: encoded, or kept in pic_keep's own copy - not held for the answer)
             m.set_images(std::move(rows));
+            m.snap_pictures(std::move(asked));
         }
         bool ok = true, cancel = false;
         const int C = std::max(1, m.chunk());

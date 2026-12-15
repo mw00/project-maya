@@ -2602,13 +2602,15 @@ class Setup(unittest.TestCase):
                                  ({"temperature": 0.9, "top_p": 1.0}, "high", "hy4-flash", [0, 3]))
                 self.assertEqual((c["installer"]["family"], c["installer"]["drafting"]), ("hy4", "on"))
                 self.assertEqual(Q.family_of(c), "hy4")
-                c["args"] += ["--chunk", "2048", "--reserve-gb", "0.6"]   # (set by hand: kept)
+                c["args"] += ["--snap-every", "2048", "--chunk", "2048", "--reserve-gb", "0.6"]   # (set by hand: kept)
+                c["env"] = {"HY4_VISION_KEEP_MB": "1536"}
                 c["port"], c["host"] = 8080, "0.0.0.0"
                 p.write_text(json.dumps(c))
                 p = maya.write_config_hy4(a, {"gpus": [{"index": 0}]}, {}, pack, 65536, t, pack.parent, False)
             c = json.loads(p.read_text())
-            self.assertEqual(c["args"], ["--pack", str(pack), "--max-context", "65536", "--chunk", "2048",
-                                         "--reserve-gb", "0.6"])
+            self.assertEqual(c["args"], ["--pack", str(pack), "--max-context", "65536", "--snap-every", "2048",
+                                         "--chunk", "2048", "--reserve-gb", "0.6"])
+            self.assertEqual(c["env"], {"HY4_VISION_KEEP_MB": "1536"})
             self.assertEqual((c["host"], c["lib_dirs"], c["installer"]["drafting"]), ("0.0.0.0", ["/cuda"], "off"))
             # --no-vision with the tower in the pack: --vision off (the Models page's Images turns it on); a setup
             # again without it does not keep the off

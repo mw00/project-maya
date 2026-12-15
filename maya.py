@@ -13893,7 +13893,7 @@ def write_config_hy4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     block; a Maya size drafts with the block, or with its DFly2 drafter - drafter "dfly2": --dfly2).  The model's own
     sampling and thinking level are written at every setup; a setup again keeps what the config before says that this one does not ask - where the server listens, its key, the env, and the engine's
     settings set by hand or on the Models page (tensor parallel, the CPU lane's threads, an expert profile, the
-    drafts; in the standard layout the prompt chunk and the VRAM kept free too).  A layout's own flags (hy4_fit's
+    drafts, the restore points; in the standard layout the prompt chunk and the VRAM kept free too).  A layout's own flags (hy4_fit's
     "args") are worked out again every time.  maya-hy4 stops at a flag it does not know: only its own are written."""
     step(8, "the configuration and the start script")
     port = a.port or 8080
@@ -13921,7 +13921,7 @@ def write_config_hy4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
         args += ["--vision", "off"]
     standard = fit["layout"] == HY4_STANDARD and (old.get("installer") or {}).get("layout", HY4_STANDARD) == HY4_STANDARD
     kept = keep_args(old.get("args") or [], args, ("--tp", "--main-gpu", "--cpu-threads", "--profile", "--draft",
-                                                   "--draft-floor") +
+                                                   "--draft-floor", "--snap-every") +
                      (("--chunk", "--reserve-gb", "--vram-experts") if standard else ()))
     rmark = None
     if getattr(a, "vram_reserve_mib", None) is not None:   # (#1026) given now: written, and a later setup keeps it

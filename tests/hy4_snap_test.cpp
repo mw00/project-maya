@@ -177,6 +177,20 @@ int pick_rules() {
     CHECK(hy4::snap_pick(pts, a.data(), 66, 40) == 1);   // (none past the sequence's end)
     CHECK(hy4::snap_pick(pts, a.data(), 15, 66) == -1);
     CHECK(hy4::snap_pick(pts, b.data(), 66, 66) == 0);   // (32 and 64 are a's start, not b's)
+    // pictures: the same tokens with another picture before the point, or the same one elsewhere, are another sequence
+    const std::vector<hy4::SnapPic> one = {{10, 77}}, other = {{10, 78}}, moved = {{11, 77}}, more = {{10, 77}, {40, 5}},
+                                   turned = {{40, 5}, {10, 77}};
+    std::vector<hy4::SnapPoint> pp(4);
+    for (int i = 0; i < 4; ++i)
+        pp[(size_t) i] = {16 * (i + 1), hy4::snap_pics(hy4::snap_hash(a.data(), 16 * (i + 1)), more, 16 * (i + 1))};
+    CHECK(hy4::snap_pick(pp, a.data(), 66, 66, more) == 3);
+    CHECK(hy4::snap_pick(pp, a.data(), 66, 66, turned) == 3);
+    CHECK(hy4::snap_pick(pp, a.data(), 66, 66, one) == 1);     // (the second picture begins at 40: 48 and 64 are behind it)
+    CHECK(hy4::snap_pick(pp, a.data(), 66, 66, other) == -1);
+    CHECK(hy4::snap_pick(pp, a.data(), 66, 66, moved) == -1);
+    CHECK(hy4::snap_pick(pp, a.data(), 66, 66) == -1);
+    const std::vector<hy4::SnapPic> behind = {{64, 1}};
+    CHECK(hy4::snap_pick(pts, a.data(), 66, 66, behind) == 3);   // (a picture at or past the point: not its)
     hy4::snap_drop(pts, 40);
     CHECK(pts[0].at == 16 && pts[1].at == 32 && pts[3].at == -1);
     // the first point a window may take: its rows [s - 4, s) held

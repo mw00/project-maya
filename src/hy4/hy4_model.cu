@@ -1067,6 +1067,8 @@ struct Model::Impl {
     std::vector<SnapPoint> snaps;
     std::vector<uint8_t*> snap_host;
     size_t snap_bytes = 0;
+    std::vector<SnapPic> snap_pic;       // (the sequence's pictures: Model::snap_pictures)
+    uint64_t snap_id(int64_t s) const { return snap_pics(snap_hash(tokens.data(), s), snap_pic, s); }
     bool snap_setup(std::string& err) {
         if (o.snap_every <= 0) return true;
         if (o.snap_every % g.ix_kpool || o.snap_every < g.n_swa || g.ix_kpool > g.n_swa) {
@@ -1074,9 +1076,10 @@ struct Model::Impl {
                   ", at least " + std::to_string(g.n_swa);
             return false;
         }
-        // (rows a restore point does not hold: tensor parallel's rings, the DFly2 drafter's caches, the indexed layers'
-        //  rows when they are streamed - a start with one of these keeps none, and says so)
-        const char* why = tp > 1 ? "tensor parallel" : o.dfly2 ? "the DFly2 drafter" : nullptr;
+        // (rows a restore point does not hold: tensor parallel's rings, the indexed layers' rows when they are streamed -
+        //  a start with one of these keeps none, and says so.  The DFly2 drafter keeps nothing of its own: its layers
+        //  read indexed layers' caches, a row a position, and the picks of the last window, made again by the next read)
+        const char* why = tp > 1 ? "tensor parallel" : nullptr;
         for (const Layer& l : L)
             if (!why && l.res > 0) why = "KV streaming";
         if (why) {
@@ -1113,6 +1116,38 @@ struct Model::Impl {
         }
         return true;
     }
+    // point i's pinned host memory, kept once allocated (nullptr: none left - no point there, the rest as without it)
+    uint8_t* snap_mem(size_t i) {
+        uint8_t*& host = snap_host[i];
+        if (!host && cudaHostAlloc((void**) &host, snap_bytes, cudaHostAllocPortable) != cudaSuccess) {
+            (void) cudaGetLastError();
+            host = nullptr;
+        }
+        return host;
+    }
+    // point s's rows of the sliding-window layers among [a, b) to host, each copy queued on its layer's stream
+    bool snap_layers(int64_t s, uint8_t* host, size_t a, size_t b, std::string& err) {
+        const int n = g.n_swa;
+        size_t off = 0;
+        for (size_t i = 0; i < b; ++i) {
+            Layer& l = L[i];
+            if (l.ring <= 0) continue;
+            if (i >= a) {
+                Gpu& gp = G[(size_t) l.gpu];
+                CK(cudaSetDevice(gp.dev));
+                if (!snap_copy((uint8_t*) l.kv, kv_rb(), s - n, n, host + off, gp.s, true, err)) return false;
+            }
+            off += (size_t) n * kv_rb();
+        }
+        return true;
+    }
+    // ... and the trunk's state at s - 1, after them, on the head's stream
+    bool snap_state(int64_t s, uint8_t* host, std::string& err) {
+        const size_t rb = sizeof(float) * (size_t) g.n_embd;
+        Gpu& hg = G[(size_t) head_gpu];
+        CK(cudaSetDevice(hg.dev));
+        return snap_copy((uint8_t*) hring, rb, s - 1, 1, host + (snap_bytes - rb), hg.s, true, err);
+    }
     // before a window at q (the positions before it are the sequence's): the points the rings still hold, each copy
     // queued on its layer's stream ahead of the window that may write over the rows
     bool snap_take(int64_t q, std::string& err) {
@@ -1124,25 +1159,10 @@ struct Model::Impl {
             const size_t i = (size_t) (s / step - 1);
             if (i >= snaps.size()) break;
             if (snaps[i].at == s) continue;   // (held: this sequence's - another's was dropped)
-            uint8_t*& host = snap_host[i];
-            if (!host && cudaHostAlloc((void**) &host, snap_bytes, cudaHostAllocPortable) != cudaSuccess) {
-                (void) cudaGetLastError();
-                host = nullptr;
-                break;   // (no pinned memory left: no more points, the rest as without them)
-            }
-            size_t off = 0;
-            for (Layer& l : L) {
-                if (l.ring <= 0) continue;
-                Gpu& gp = G[(size_t) l.gpu];
-                CK(cudaSetDevice(gp.dev));
-                if (!snap_copy((uint8_t*) l.kv, kv_rb(), s - n, n, host + off, gp.s, true, err)) return false;
-                off += (size_t) n * kv_rb();
-            }
-            Gpu& hg = G[(size_t) head_gpu];
-            CK(cudaSetDevice(hg.dev));
-            if (!snap_copy((uint8_t*) hring, sizeof(float) * (size_t) g.n_embd, s - 1, 1, host + off, hg.s, true, err))
-                return false;
-            snaps[i] = SnapPoint{s, snap_hash(tokens.data(), s)};
+            uint8_t* host = snap_mem(i);
+            if (!host) break;
+            if (!snap_layers(s, host, 0, L.size(), err) || !snap_state(s, host, err)) return false;
+            snaps[i] = SnapPoint{s, snap_id(s)};
         }
         CK(cudaSetDevice(dev0));
         return true;
@@ -1150,8 +1170,8 @@ struct Model::Impl {
     // the latest point at or before upto whose sequence is ids' start, put back in the rings (every stream idle first)
     // and the sequence cut there: its position.  0: none, or a CUDA error (err) - the caller reads from 0, which
     // writes the rings over
-    int64_t snap_restore(const int* ids, int64_t upto, std::string& err) {
-        const int64_t i = snap_pick(snaps, ids, upto, end);
+    int64_t snap_restore(const int* ids, int64_t upto, const std::vector<SnapPic>& pics, std::string& err) {
+        const int64_t i = snap_pick(snaps, ids, upto, end, pics);
         if (i < 0) return 0;
         const int n = g.n_swa;
         const int64_t s = snaps[(size_t) i].at;
@@ -1159,6 +1179,7 @@ struct Model::Impl {
         int dev0 = 0;
         CK(cudaGetDevice(&dev0));
         mtp_settle();
+        ahead_drop();   // (HY4_AHEAD: a token begun at the old end)
         for (Gpu& gp : G) {
             CK(cudaSetDevice(gp.dev));
             CK(cudaStreamSynchronize(gp.s));
@@ -1187,6 +1208,8 @@ struct Model::Impl {
         mtp_done = s;   // (hring holds the row before the point only: the MTP block's rows below it are left as they
                         //  are, as a rewind leaves the states written over before it)
         mtp_apos = -1;  // (no MTP anchor across a restore)
+        df.snap_p0 = -1;   // (nor the drafter's picks of the old end: the read from s makes its own)
+        df.snap_T = 0;
         return s;
     }
     std::unique_ptr<Vision> vis;         // the vision tower (Options::vision)
@@ -12105,6 +12128,9 @@ struct Model::Impl {
         std::vector<int64_t> cp0;
         int ready = -1, copied = -1, out = -1, headq = -1, egq = -1;
         int stop_at = 0;                 // (the chunks this forward runs: all, or fewer once its caller's stop is seen)
+        // (--snap-every: the restore points in each chunk and their memory, set by thread A before the chunk is posted:
+        //  each stage queues its layers' rows after its part of the chunk, the head's side the state's)
+        std::vector<std::vector<std::pair<int64_t, uint8_t*>>> pts;
         const std::atomic<bool>* stop = nullptr;   // (Model::watch)
         std::function<void(int)> read;
         long job = 0, job_done = 0;
@@ -12391,8 +12417,6 @@ struct Model::Impl {
     int pp_check(int n, const char** why) const {
         const int tc = plan_tc(n);
         if (!pp.on || n <= tc || !imgs.empty() || spill()) return -2;
-        // (--snap-every: the stages take no restore point between chunks - only where the rings still hold them all after)
-        if (!snaps.empty() && n > ring - g.n_swa) return -2;
         std::vector<int> cT;
         pp_chunks(n, tc, cT);
         for (int T : cT)
@@ -12513,7 +12537,7 @@ struct Model::Impl {
             CK(cudaEventRecord(pp.ev_head[k & 1], gb.s));
             pp_post(pp.out, k);
             pp_post(pp.headq, k);
-            return true;
+            return pp_snap(k, pp.split, L.size(), true, err);
         }
         if (k >= 1) {
             if (!pp_wait(pp.headq, k - 1)) return false;
@@ -12535,6 +12559,26 @@ struct Model::Impl {
             CK(cudaSetDevice(gb.dev));
         }
         pp_post(pp.out, k);
+        return pp_snap(k, pp.split, L.size(), false, err);
+    }
+    // (HY4_PP, --snap-every) the restore points in chunk k, (cp0, cp0 + T], that the rings hold once it is read
+    void pp_points(int k) {
+        std::vector<std::pair<int64_t, uint8_t*>>& v = pp.pts[(size_t) k];
+        if (snaps.empty()) return;
+        const int64_t p0 = pp.cp0[(size_t) k], p1 = p0 + pp.cT[(size_t) k], step = o.snap_every;
+        for (int64_t s = (p0 / step + 1) * step; s <= p1; s += step) {
+            const size_t i = (size_t) (s / step - 1);
+            if (i >= snaps.size()) break;
+            if (s - g.n_swa < std::max(ring_lo, p1 - ring)) continue;
+            uint8_t* host = snap_mem(i);
+            if (!host) break;
+            v.push_back({s, host});
+        }
+    }
+    bool pp_snap(int k, size_t a, size_t b, bool state, std::string& err) {
+        for (const auto& q : pp.pts[(size_t) k])
+            if ((a < b && !snap_layers(q.first, q.second, a, b, err)) || (state && !snap_state(q.first, q.second, err)))
+                return false;
         return true;
     }
     void pp_worker() {
@@ -12624,6 +12668,7 @@ struct Model::Impl {
             pp.logits = logits_out;
             pp.ready = pp.copied = pp.out = pp.headq = pp.egq = -1;
             pp.stop_at = N;
+            pp.pts.assign((size_t) N, {});
             pp.fail = false;
             pp.err.clear();
         }
@@ -12641,6 +12686,7 @@ struct Model::Impl {
         Gpu& hg = G[(size_t) head_gpu];
         auto stage0 = [&](int k) -> bool {
             const int T = cT[(size_t) k];
+            pp_points(k);
             CK(cudaSetDevice(ga.dev));
             if (k >= 1) CK(cudaEventSynchronize(pp.ev_s0[(k - 1) & 1]));
             if (k >= 2 && pp.eg_two) {   // (the Engram rows' slot k & 1: stage 1 done with chunk k - 2's - with the head
@@ -12663,7 +12709,7 @@ struct Model::Impl {
             CK(cudaSetDevice(ga.dev));
             CK(cudaEventRecord(pp.ev_s0[k & 1], ga.s));
             pp_post(pp.ready, k);
-            return true;
+            return pp_snap(k, 0, pp.split, false, err);
         };
         auto head_k = [&](int k, int w) -> bool {
             if (!pp_wait(pp.out, k)) return false;
@@ -12686,7 +12732,7 @@ struct Model::Impl {
             CK(cudaSetDevice(hg.dev));
             CK(cudaEventRecord(pp.ev_head[k & 1], hg.s));
             pp_post(pp.headq, k);
-            return true;
+            return pp_snap(k, 0, 0, true, err);
         };
         int M = N, said = 0;   // (the chunks run: fewer than N once the caller's stop is seen; the chunks reported)
         auto report = [&](int c) {   // (the first c chunks done; all of them: the forward's return says so)
@@ -12808,6 +12854,9 @@ struct Model::Impl {
         for (int k = 0; k < ok_n; ++k) {   // (the serial loop's end and st.tokens: the chunks seen done)
             end = cp0[(size_t) k] + cT[(size_t) k];
             st.tokens += cT[(size_t) k];
+            if (ok)   // (the restore points in it are held now)
+                for (const auto& q : pp.pts[(size_t) k])
+                    snaps[(size_t) (q.first / o.snap_every - 1)] = SnapPoint{q.first, snap_id(q.first)};
         }
         // (HY4_PP: the serial path hashes a window's logits in window(), the wrapper this forward does not go
         //  through - the last chunk's `want` rows (the only chunk with want > 0, as the serial loop's last window)
@@ -13980,7 +14029,10 @@ bool Model::resumable(int64_t pos) const {
     return ring_holds(pos, m->end, m->ring_lo, m->ring, (int64_t) std::max(m->g.n_swa, m->g.ix_kpool) - 1);
 }
 int64_t Model::end() const { return m->end; }
-int64_t Model::restore(const int* ids, int64_t upto, std::string& err) { return m->snap_restore(ids, upto, err); }
+int64_t Model::restore(const int* ids, int64_t upto, const std::vector<SnapPic>& pics, std::string& err) {
+    return m->snap_restore(ids, upto, pics, err);
+}
+void Model::snap_pictures(std::vector<SnapPic> pics) { m->snap_pic = std::move(pics); }
 
 // ---- conversations kept aside (hy4_main.cpp's MAYA_HY4_SLOT_*; DeepSeek's slot_save / slot_load, #356).  A slot, by
 // position (u64 little endian but the tokens, int32): "HY4SLOT1", the identity's length and bytes, n, keep, the MTP
@@ -14332,6 +14384,7 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks,
     I.mtp_atok = -1;
     I.df.snap_p0 = -1;
     I.df.snap_T = 0;
+    snap_drop(I.snaps, 0);   // (the restore points were the other conversation's)
     return true;
 }
 

@@ -3068,14 +3068,15 @@ than that - an agent client that compacts its history, or rewrites an early mess
 write over later - the sliding-window layers' rows of the 512 positions before it and the trunk's state a position
 before (the MTP block's first input) - to pinned RAM as the conversation passes the point, and such a prompt is read
 from the latest point at or before where it leaves the conversation (`maya hy4 serve: restore point P of S shared
-tokens`). The indexed layers' and the MTP block's caches keep a row a position, so a point needs nothing of them. `HY4_PP`
-reads a prompt part longer than the rings' slack in the serial loop then, which takes the points between its chunks. A point
-is kept only while the conversation still starts with its tokens (checked by a hash of them before it is used). The
+tokens, R to read`). The indexed layers' and the MTP block's caches keep a row a position, so a point needs nothing of them, and nothing of the DFly2 drafter: its layers read the indexed layers' caches. `HY4_PP`'s
+two stages take the points as they go, each its own layers' rows after its part of a chunk. A point
+is kept only while the conversation still starts with its tokens (a hash of them and of the pictures among them is compared before it is used). The
 start says the size (`INFO restore points: every 2048 positions, 10.3 MB each in pinned host memory (1.32 GB at the full
 context)` with `--kv q8` at 262,144 tokens). The rows put back are the bits the read wrote; the positions after the point
 are read as a continuation is, so where a prompt's kernels depend on the chunk's shape (the indexer's tensor-core scores,
-`HY4_IX_GEMM`) a word can differ from a read from 0, as it can after any reuse. With tensor parallel, the DFly2 drafter
-or KV streaming the start keeps none and says so.
+`HY4_IX_GEMM`) a word can differ from a read from 0, as it can after any reuse. With tensor parallel or KV streaming the
+start keeps none and says so. Where a prompt leaves the conversation too far back and no point helps, the log says
+`no restore point for S shared tokens, R to read` (also without `--snap-every`).
 
 Engine options, in the config's `"args"`:
 
