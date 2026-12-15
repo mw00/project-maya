@@ -1888,6 +1888,7 @@ class Drafts(unittest.TestCase):
                              "--mtp" in dfly["args"]))
                 return {"other": {"tok_s": o, "tokens": 512}, "dflash2": {"tok_s": d, "tokens": 512}}
             with patch.object(maya.CD, "run", run), patch.object(maya, "busy_skip", return_value=False), \
+                    patch.object(maya, "route_forget", lambda: None), patch.object(maya, "hot_forget", lambda cfg: None), \
                     patch.object(maya, "say", lambda *a: None), patch.object(maya, "ok", lambda *a: None):
                 self.assertTrue(maya.speed_calibration(p, "asked for"))
             out = json.loads(p.read_text())
@@ -3048,6 +3049,14 @@ class Q4xCheck(unittest.TestCase):
                 self.assertEqual(SV.hy4_hot_seed(c8).name, "hy4-expert-hot-Hy4-Flash-Maya-XS.bin")
                 self.assertIsNone(SV.hy4_hot_seed(self.cfg(root, args=["--pack", str(root / "Hy4-Flash-Maya-S" / "maya-hy4")])))
                 self.assertNotIn("HY4_HOT_SEED", SV.child_env(self.cfg(root, args=["--pack", "/m/Other/maya-hy4"])))
+                # (a folder of another name: the size the setup wrote down, none of another family's)
+                own = self.cfg(root, args=["--pack", str(root / "Hy4-Flash-Maya" / "Maya-XS" / "maya-hy4")])
+                own["installer"] = {"family": "hy4", "quant": "Hy4-Flash-Maya-XS"}
+                self.assertEqual(SV.hy4_hot_seed(own).name, "hy4-expert-hot-Hy4-Flash-Maya-XS.bin")
+                own["installer"] = {"family": "hy4", "quant": "Hy4-Flash-Maya-S"}         # (no scores shipped for it)
+                self.assertIsNone(SV.hy4_hot_seed(own))
+                own["installer"] = {"family": "qwen", "quant": "Hy4-Flash-Maya-XS"}
+                self.assertIsNone(SV.hy4_hot_seed(own))
                 with patch.object(maya, "ROOT", root), patch.object(maya, "ok", said.append):
                     maya.hot_forget(c)
                 self.assertEqual(mine.read_bytes(), b"")

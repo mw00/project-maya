@@ -92,12 +92,16 @@ HY4_HOT_SEEDS = ROOT / "data" / "hy4-hot-seed"            # (the scores Maya shi
 
 def hy4_hot_seed(cfg: dict) -> Path | None:
     """The HY4_HOT scores Maya ships for this config's model - data/hy4-hot-seed/hy4-expert-hot-<folder>.bin, the
-    folder's name as hy4_hot_file has it (a layout's folder, Hy4-Flash-Maya-XS-8GB, takes its size's) - for a PC that
-    has no file of its own yet: its first start then places the experts as every start after it.  None: no such set."""
+    folder's name as hy4_hot_file has it (a layout's folder, Hy4-Flash-Maya-XS-8GB, takes its size's; a folder of another
+    name, Hy4-Flash-Maya/Maya-S, the size the setup wrote down) - for a PC that has no file of its own yet: its first
+    start then places the experts as every start after it.  None: no such set."""
     name = hy4_hot_file(cfg).name
     stem = name[len("hy4-expert-hot-"):-len(".bin")]
     size = re.match(r"(Hy4-Flash-Maya-[A-Za-z0-9]+)-", stem)
-    for s in dict.fromkeys([stem] + ([size.group(1)] if size else [])):
+    inst = cfg.get("installer") or {}
+    quant = str(inst.get("quant") or "") if inst.get("family") == "hy4" else ""
+    known = [quant] if re.fullmatch(r"Hy4-Flash-Maya-[A-Za-z0-9]+", quant) else []
+    for s in dict.fromkeys([stem] + ([size.group(1)] if size else []) + known):
         p = HY4_HOT_SEEDS / f"hy4-expert-hot-{s}.bin"
         if p.is_file():
             return p

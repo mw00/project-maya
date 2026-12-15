@@ -2418,6 +2418,7 @@
    "feature": "serve/server.py per family: the hot file of hy4, the --ctx rewrite of ling, child_env's measured files",
    "covers": [
     "branch:serve/server.py:hy4_hot_file",
+    "branch:serve/server.py:hy4_hot_seed",
     "branch:serve/server.py:*.__init__",
     "branch:serve/server.py:*.set_context",
     "branch:serve/server.py:Service._save_context",
