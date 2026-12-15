@@ -8815,7 +8815,11 @@ struct Model::Impl {
                     CK(cudaEventCreateWithFlags(&gp.os_free, cudaEventDisableTiming));
                     for (cudaEvent_t& e : gp.os_cut) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
                 }
-                const int nc = std::min(Gpu::kCuts, np / kCutMin);
+                // (HY4_STREAM_PARTS: 2 over a fast link, the copies straight from the file's pages - they are in about when
+                //  the sets in VRAM are done, and a launch of 12 experts costs most of one of 32)
+                const int nc = std::min(stream_parts() > 0 ? stream_parts()
+                                        : dr && two_layer() && gp.h2d_gbs >= kFastLink ? 2 : Gpu::kCuts,
+                                        np / kCutMin);
                 cuts.assign(1, 0);
                 for (int k = 1; k <= nc; ++k) cuts.push_back((int) ((int64_t) np * k / nc));
                 // (the slots: the last streamed pass's sets done - its event, recorded right after them; without it, or
@@ -8877,6 +8881,13 @@ struct Model::Impl {
     // copied all, then ran all.  The same sets and sums (each expert's rows are summed alone, the combine runs once
     // over the pass): the answers do not change
     static constexpr int kCutMin = 12;   // (experts a part at least)
+    // HY4_STREAM_PARTS (with HY4_STREAM_OVERLAP): the parts of a pass, 1 to 8; unset or 0: 8, and on a layer split of two
+    // GPUs (one GPU: not measured) 2 over a link of kFastLink GB/s or more (measured at the load).  Each expert's rows are summed alone: the answers do not change
+    static constexpr double kFastLink = 15.0;
+    static int stream_parts() {
+        static const int n = std::getenv("HY4_STREAM_PARTS") ? std::max(0, std::min(Gpu::kCuts, std::atoi(std::getenv("HY4_STREAM_PARTS")))) : 0;
+        return n;
+    }
     // HY4_STREAM_EARLY (on with NVIDIA; 0: off; with HY4_STREAM_OVERLAP): a layer's streamed copies start once the layer before has
     // used its staging slots, beside this layer's sets in VRAM, not after them.  The same sets in the same order
     bool stream_early() const {
