@@ -2,6 +2,7 @@
 names and ids, the files and folders, Maya's n-gram tables, drafter and vision tower beside them, the list (CPU only)."""
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 from pathlib import Path
@@ -136,9 +137,14 @@ class NamesAndModels(unittest.TestCase):
         self.assertEqual(maya.ds4_gguf_model("gguf-iq1_m")["repo"], "unsloth/DeepSeek-V4.1-Flash-1017-GGUF")
         self.assertEqual(maya.ds4_dir(a, models, {}, "gguf-iq1_m"), models / "DeepSeek-V4.1-Flash-1017-GGUF" / "UD-IQ1_M")
 
-    def test_listed_and_by_hand(self):
+    def test_all_nine_listed_smallest_first(self):
+        """The owner, 15 Dec 2026 08:24: every one of unsloth's 1214 GGUFs in the list, below Maya-XS."""
+        self.assertEqual(set(maya.DS4_1214_UD_LISTED), set(maya.DS4_1214_UD))
         self.assertEqual(maya.ds4_1214_ud_offered(), list(maya.DS4_1214_UD_LISTED))
-        self.assertIn("1214-gguf-q4", maya.DS4_BY_HAND)
+        mem = [maya.ds4_memory_gb(k) for k in maya.DS4_1214_UD_LISTED]
+        self.assertEqual(mem, sorted(mem))   # (a ladder of sizes)
+        self.assertFalse(set(maya.DS4_BY_HAND) & set(maya.DS4_1214_UD))
+        self.assertEqual(maya.DS4_BY_HAND, ("gguf-q4",))   # (1017's UD-Q4_K_XL as before)
 
 
 class ChooseFiles(unittest.TestCase):
@@ -155,7 +161,7 @@ class ChooseFiles(unittest.TestCase):
         rows = ch.call_args[0][2]
         self.assertEqual(len(rows), len(maya.DS4_1214_UD_LISTED) + (1 if maya.ds4_maya_published("1214-maya-xs") else 0))
         self.assertTrue(all("DeepSeek V4.1 1214" in r[0] for r in rows))
-        self.assertEqual(k, "1214-gguf-iq1_m")   # (216 GB of VRAM + RAM: the 140 GB one, not the 263 GB one)
+        self.assertLess(maya.ds4_memory_gb(k), 216)   # (Maya-XS not published: the largest that fits 216 GB as the default)
 
     def test_given_quant_and_1017_list_untouched(self):
         self.assertEqual(maya.choose_ds4_quant(self.a(ds4_quant="1214-gguf-q2_k_xl"), {}), "1214-gguf-q2_k_xl")
@@ -214,11 +220,10 @@ class ModelsPage(unittest.TestCase):
         tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, tmp, True)
         cat = {r["id"]: r for r in model_pull.catalog(tmp, {}, {"backend": "cuda"}, [86], other_sizes={})}
+        rows = [r["id"] for r in cat.values() if r.get("section") == model_pull.DS4_1214_SECTION]
+        self.assertEqual(rows, [Q.setup_id("deepseek", k) for k in maya.DS4_1214_UD_LISTED])   # (all nine, smallest first)
         for k in maya.DS4_1214_UD:
             ident = Q.setup_id("deepseek", k)
-            if k in maya.DS4_BY_HAND:
-                self.assertNotIn(ident, cat)
-                continue
             self.assertEqual((cat[ident]["by"], cat[ident]["group"]), ("unsloth", "other"))
             self.assertTrue(cat[ident]["name"].startswith("DeepSeek V4.1 1214 · unsloth UD-"))
             cmd = model_pull.setup_command(ident, {})
@@ -235,7 +240,7 @@ class SideFilesFromMayasRepo(unittest.TestCase):
     """The owner, 15 Dec 2026: for unsloth's GGUFs, the n-gram tables, vision tower and drafter the setup downloads come
     from Maya's repo, not theirs.  The whole setup run for each variant, every download it would make captured."""
 
-    def run_setup(self, quant: str, tmp: Path) -> list:
+    def run_setup(self, quant: str, tmp: Path, keep_pack: bool = False) -> list:
         got = []
         models = tmp / "models"
         models.mkdir(parents=True, exist_ok=True)
@@ -265,13 +270,32 @@ class SideFilesFromMayasRepo(unittest.TestCase):
                 patch.object(maya, "offer_download", side_effect=offer), \
                 patch.object(maya, "sha256_checked", return_value=True), \
                 patch.object(maya, "ds4_vision_blocker", return_value=None), \
-                patch.object(maya, "ds4_pack_step", return_value=tmp / "pack"), \
+                (contextlib.nullcontext() if keep_pack else patch.object(maya, "ds4_pack_step", return_value=tmp / "pack")), \
                 patch.object(maya, "ds4_pack_has_vision", return_value=True), \
                 patch.object(maya, "ds4_table_dupes", return_value=[]), \
                 patch.object(maya, "write_config_ds4", return_value=tmp / "cfg.json"), \
                 patch.object(maya, "ablate_step"), patch.object(maya.CDS, "has_drafter", return_value=False):
             maya.set_up_ds4(a, {})
         return got
+
+    def test_their_table_file_on_disk_is_never_used(self):
+        """A folder that already holds unsloth's own table file whole (copied by hand): still left out, Maya's read."""
+        un = manifest()["unsloth"]
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        q = un["quants"]["UD-IQ1_S"]
+        d = tmp / "models" / "DeepSeek-V4.1-Flash-1214-GGUF" / "UD-IQ1_S"
+        d.mkdir(parents=True)
+        table = d / Path(q["table"]).name
+        with table.open("wb") as f:
+            f.truncate(q["files"][q["table"]][0])   # (sparse: its size alone)
+        packs = []
+        with patch.object(maya, "ds4_pack_step", side_effect=lambda *a, **k: packs.append(k) or tmp / "pack"):
+            got = self.run_setup("1214-gguf-iq1_s", tmp, keep_pack=True)
+        self.assertTrue(packs)
+        self.assertEqual(packs[0]["without"], [table.name])
+        self.assertEqual(packs[0]["engram"], d.parent / "Engram-Q6_K")
+        self.assertIn(("download", "the n-gram tables"), [(g[0], g[1]) for g in got])
 
     def test_every_variant_downloads_only_its_model_files_from_unsloth(self):
         un = manifest()["unsloth"]
@@ -298,6 +322,7 @@ class SideFilesFromMayasRepo(unittest.TestCase):
                 files = {f for g in ours for f in g[4]}
                 self.assertEqual(files, {Path(r).name for part in ("tables", "drafter", "vision")
                                          for r in side[part]["files"]})
+                self.assertIn(k, maya.DS4_1214_UD_LISTED)   # (every variant set up here is one the list shows)
 
 
 class Maya1214FirstAndRecommended(unittest.TestCase):
@@ -334,7 +359,7 @@ class Maya1214FirstAndRecommended(unittest.TestCase):
     def test_a_file_set_up_before_stays_the_default(self):
         prev = {"installer": {"ds4_quant": "1214-gguf-q2_k_xl"}}
         k, got = self.choose(True, prev=prev)
-        self.assertEqual(k, "1214-gguf-q2_k_xl")   # (by name, not listed: kept in the list on a re-run)
+        self.assertEqual(k, "1214-gguf-q2_k_xl")   # (set up before: the default on a re-run)
         self.assertEqual(got["rows"][0][1], "recommended")   # (Maya-XS still marked)
 
     def test_before_maya_xs_is_published(self):

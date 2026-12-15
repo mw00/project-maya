@@ -629,7 +629,7 @@ class Gguf(unittest.TestCase):
     def test_q4_is_chosen_by_hand_not_listed(self):
         """v1.1.34: unsloth's UD-Q4_K_XL is not in the setup's list (maya.DS4_BY_HAND); --ds4-quant gguf-q4 takes it as
         before, and a PC that has it set up lists it as its default (a setup again, --yes included, keeps the model)."""
-        self.assertEqual(maya.DS4_BY_HAND, ("gguf-q4", "1214-gguf-q4"))   # (1214's UD-Q4_K_XL likewise)
+        self.assertEqual(maya.DS4_BY_HAND, ("gguf-q4",))
         self.assertIn("gguf-q4", maya.DS4_QUANTS)
         rows = []
 
