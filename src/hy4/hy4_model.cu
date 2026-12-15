@@ -754,6 +754,8 @@ struct Model::Impl {
     struct StageHost {
         int* h_ids = nullptr;
         float *h_w = nullptr, *h_lat = nullptr, *h_cpu = nullptr;
+        unsigned* h_pub = nullptr;     // (pinned, HY4_ROUTE_PUB: the last token window's routes that have arrived)
+        unsigned pub_v = 0;            // (... the last ones asked for)
         uint8_t* h_stage = nullptr;    // (pinned: a pass of streamed experts, kStage blobs)
         int* h_pmap = nullptr;
         int* h_pmap2 = nullptr;        // (HY4_STREAM_PIPE: experts_streamed's second half's map)
@@ -766,6 +768,10 @@ struct Model::Impl {
     StageHost& shost() { return sh[t_pp_stage]; }
     Stats& sst() { return t_pp_stage ? sh[1].st : st; }   // (HY4_PP: the counts the calling thread adds to)
     const double ev_poll_s = (double) lane_waits().ev_poll_us * 1e-6;   // (0: asleep on the event at once)
+    // HY4_ROUTE_PUB, a token window's hand-offs with the CPU lane: the routes written to the host's buffers by one
+    // kernel that sets a flag the host polls (else three copies and an event), the lane's sum added from the host's
+    // buffer itself (else copied to the GPU first)
+    const bool route_pub = nv_switch("HY4_ROUTE_PUB");
     // (HY4_PP: a pipelined forward in flight - both stages' threads call into the CPU lane: pp_lane_mu serialises
     //  lane->parallel_for and cpu_experts, which upstream otherwise calls from the one engine thread)
     std::atomic<bool> pp_live{false};
@@ -1366,6 +1372,7 @@ struct Model::Impl {
         if (sh[0].h_w) cudaFreeHost(sh[0].h_w);
         if (sh[0].h_lat) cudaFreeHost(sh[0].h_lat);
         if (sh[0].h_cpu) cudaFreeHost(sh[0].h_cpu);
+        if (sh[0].h_pub) cudaFreeHost(sh[0].h_pub);
         if (sh[0].h_stage) cudaFreeHost(sh[0].h_stage);
         if (sh[0].h_pmap) cudaFreeHost(sh[0].h_pmap);
         if (sh[0].h_pmap2) cudaFreeHost(sh[0].h_pmap2);
@@ -5276,6 +5283,10 @@ struct Model::Impl {
             CK(cudaMallocHost(&sh[0].h_w, sizeof(float) * Tc * 16));
             CK(cudaMallocHost(&sh[0].h_lat, sizeof(float) * Tc * g.n_lat));
             CK(cudaMallocHost(&sh[0].h_cpu, sizeof(float) * Tc * g.n_lat));
+            if (route_pub) {
+                CK(cudaMallocHost(&sh[0].h_pub, 64));
+                *sh[0].h_pub = 0;
+            }
             size_t blob = 0;
             for (const Layer& l : lane_layers()) blob = std::max(blob, l.blob);
             CK(cudaMallocHost(&sh[0].h_stage, blob * kStage));
@@ -8995,11 +9006,18 @@ struct Model::Impl {
             }
             const bool ps_use = ps.on && ps.chunk && T > W && T >= ps.min_T && l.ps_np > 0 && l.tpm < 0;
             if (lane_on && !ps_use) {
-                CK(cudaMemcpyAsync(S.h_ids, gp.ids, sizeof(int) * T * nu, cudaMemcpyDeviceToHost, s));
-                CK(cudaMemcpyAsync(S.h_w, gp.rw, sizeof(float) * T * nu, cudaMemcpyDeviceToHost, s));
-                CK(cudaMemcpyAsync(S.h_lat, gp.lat, sizeof(float) * T * lat, cudaMemcpyDeviceToHost, s));
-                if (fxl) CK(cudaMemcpyAsync(h_who, gp.fxs.who, sizeof(int) * T * nu, cudaMemcpyDeviceToHost, s));
-                CK(cudaEventRecord(gp.ev, s));
+                // (HY4_ROUTE_PUB; publish3 writes 4 words at a time)
+                const bool pub = S.h_pub != nullptr && T <= W && !fxl && ev_poll_s > 0.0 && T * nu % 4 == 0 && T * lat % 4 == 0;
+                if (pub) {
+                    k::publish3(gp.ids, (size_t) T * nu, gp.rw, (size_t) T * nu, gp.lat, (size_t) T * lat, S.h_ids, S.h_w,
+                                S.h_lat, S.h_pub, ++S.pub_v, s);
+                } else {
+                    CK(cudaMemcpyAsync(S.h_ids, gp.ids, sizeof(int) * T * nu, cudaMemcpyDeviceToHost, s));
+                    CK(cudaMemcpyAsync(S.h_w, gp.rw, sizeof(float) * T * nu, cudaMemcpyDeviceToHost, s));
+                    CK(cudaMemcpyAsync(S.h_lat, gp.lat, sizeof(float) * T * lat, cudaMemcpyDeviceToHost, s));
+                    if (fxl) CK(cudaMemcpyAsync(h_who, gp.fxs.who, sizeof(int) * T * nu, cudaMemcpyDeviceToHost, s));
+                }
+                CK(cudaEventRecord(gp.ev, s));   // (pub: for the wait past the polled time)
                 if (T <= W && !forked && !pforked)
                     ok = ok && mm_multi(gp, {{&l.sh_gate, gp.gu, (size_t) sf}, {&l.sh_up, gp.gu + (size_t) T * sf,
                                                                                 (size_t) sf}}, gp.xf, E, T, xf_pre);
@@ -9027,7 +9045,18 @@ struct Model::Impl {
                 // (a token's copies are there within a millisecond or two: polled that long - a thread that sleeps on
                 //  the event comes back late on some hosts, and the lane's threads wait for it - then, a prompt
                 //  chunk's long wait, asleep on the event.  HY4_EV_POLL_US: the polled time, 0 = asleep at once)
-                for (cudaError_t q;;) {
+                if (pub) {
+                    const auto here = [&] { return *(volatile const unsigned*) S.h_pub == S.pub_v; };
+                    while (!here())
+                        if (now_s() - tw > ev_poll_s) {   // (late: asleep on the event, which is after the flag, or its error)
+                            CK(cudaEventSynchronize(gp.ev));
+                            if (here()) break;
+                            err = "HY4_ROUTE_PUB: a layer's routes did not arrive";
+                            return false;
+                        }
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                }
+                for (cudaError_t q; !pub;) {
                     if (ev_poll_s <= 0.0 || (q = cudaEventQuery(gp.ev)) == cudaErrorNotReady) {
                         if (ev_poll_s > 0.0 && now_s() - tw < ev_poll_s) continue;
                         CK(cudaEventSynchronize(gp.ev));
@@ -9153,8 +9182,12 @@ struct Model::Impl {
                     S.route_side = -1;
                     sst().cpu_experts += (int64_t) S.lane_entries.size();
                     q4x_trial();
-                    CK(cudaMemcpyAsync(gp.cpo, S.h_cpu, sizeof(float) * T * lat, cudaMemcpyHostToDevice, s));
-                    k::add(gp.latout, gp.cpo, (size_t) T * lat, s);
+                    if (route_pub && T <= W) {
+                        k::add(gp.latout, S.h_cpu, (size_t) T * lat, s);
+                    } else {
+                        CK(cudaMemcpyAsync(gp.cpo, S.h_cpu, sizeof(float) * T * lat, cudaMemcpyHostToDevice, s));
+                        k::add(gp.latout, gp.cpo, (size_t) T * lat, s);
+                    }
                 }
             }
             if (lead) sst().experts += (int64_t) T * nu;
@@ -11241,6 +11274,8 @@ struct Model::Impl {
             if (s0.h_w) pin(s1.h_w, sizeof(float) * Tc * 16);
             if (s0.h_lat) pin(s1.h_lat, sizeof(float) * Tc * g.n_lat);
             if (s0.h_cpu) pin(s1.h_cpu, sizeof(float) * Tc * g.n_lat);
+            if (s0.h_pub) pin(s1.h_pub, 64);
+            if (s1.h_pub) *s1.h_pub = s1.pub_v = 0;
             if (s0.h_pmap) pin(s1.h_pmap, sizeof(int) * g.n_expert);
             if (s0.h_stage) pin(s1.h_stage, stage_blob * kStage);
         }

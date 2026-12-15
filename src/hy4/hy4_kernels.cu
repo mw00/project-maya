@@ -4224,6 +4224,23 @@ __global__ void publish_kernel(const float4* __restrict__ src, float4* dst, size
         __threadfence_system();
     }
 }
+// (one block: every thread's writes fenced before thread 0 sets the flag, no tally)
+__global__ void __launch_bounds__(512) publish3_kernel(const float4* __restrict__ a, unsigned na,
+                                                       const float4* __restrict__ b, unsigned nb,
+                                                       const float4* __restrict__ c, unsigned nc, float4* da, float4* db,
+                                                       float4* dc, unsigned* flag, unsigned v) {
+    for (unsigned i = threadIdx.x; i < na + nb + nc; i += blockDim.x) {
+        if (i < na) da[i] = a[i];
+        else if (i < na + nb) db[i - na] = b[i - na];
+        else dc[i - na - nb] = c[i - na - nb];
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        *(volatile unsigned*) flag = v;
+        __threadfence_system();
+    }
+}
 __global__ void wait_pull_kernel(const unsigned* flag, unsigned v, float4* __restrict__ dst, const float4* src,
                                  size_t n4) {
     wait_for(flag, v);
@@ -4299,6 +4316,19 @@ void publish(const float* src, float* dst, size_t n, unsigned* counter, unsigned
     const int blocks = (int) std::max<size_t>(1, std::min<size_t>(std::max<size_t>(1, pub_blocks), (n4 + 255) / 256));
     publish_kernel<<<blocks, 256, 0, s>>>((const float4*) src, (float4*) dst, n4, counter, flag, v, (const float4*) plus);
     check("publish");
+    submit(s);
+}
+void publish3(const void* a, size_t na, const void* b, size_t nb, const void* c, size_t nc, void* da, void* db, void* dc,
+              unsigned* flag, unsigned v, cudaStream_t s) {
+    if (na % 4 || nb % 4 || nc % 4) {
+        std::fprintf(stderr, "maya-hy4 publish3: %zu / %zu / %zu words (multiples of 4 expected)\n", na, nb, nc);
+        g_err.fetch_add(1);
+        return;
+    }
+    publish3_kernel<<<1, 512, 0, s>>>((const float4*) a, (unsigned) (na / 4), (const float4*) b, (unsigned) (nb / 4),
+                                      (const float4*) c, (unsigned) (nc / 4), (float4*) da, (float4*) db, (float4*) dc,
+                                      flag, v);
+    check("publish3");
     submit(s);
 }
 void prefetch(const Prefetch& j, unsigned* sink, cudaStream_t s, int max_blocks, int lines) {

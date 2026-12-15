@@ -313,6 +313,10 @@ void moe_combine(const float* y, const int* row_of, const float* w, int T, int n
 /// (an error: errors() counts it), so no device spins for good.
 void publish(const float* src, float* dst, size_t n, unsigned* counter, unsigned* flag, unsigned v, cudaStream_t s,
              const float* plus = nullptr);
+/// Three device arrays (na / nb / nc 4-byte words, multiples of 4) written to three mapped host buffers by one kernel,
+/// then *flag = v
+void publish3(const void* a, size_t na, const void* b, size_t nb, const void* c, size_t nc, void* da, void* db, void* dc,
+              unsigned* flag, unsigned v, cudaStream_t s);
 /// AMD under Windows (HIP): the runtime holds queued launches and copies back until the host waits on the GPU - the
 /// work queued on `s` submitted now (cudaStreamQuery, which does not wait), as maya-ds4's and maya-mm3's own.  Where
 /// the host or another GPU waits for a flag this stream sets, or the host works beside the GPU, the work must not sit
