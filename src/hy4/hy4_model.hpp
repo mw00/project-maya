@@ -230,9 +230,10 @@ public:
     /// (VisionGeo::tokens of them); and the request's pictures - each one's image tokens, the positions start ..
     /// start + rows - 1, take its rows instead of their embedding (the MTP block's too) and have no Engram lookups.
     /// Kept until set_images({}) at the request's end (the drafts' first step may read rows of the prompt).
+    /// The rows are shared: the server may keep them for a later request (hy4_main.cpp's PicKeep) - nobody writes them
     struct Image {
         int64_t start = 0;
-        std::vector<float> rows;
+        std::shared_ptr<const std::vector<float>> rows;
     };
     const VisionGeo* vision() const;
     /// Where a picture's room comes from: "chunk" - lent by the head GPU's prompt buffers (idle while a picture is

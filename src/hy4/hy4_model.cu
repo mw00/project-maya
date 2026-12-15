@@ -1211,10 +1211,10 @@ struct Model::Impl {
     void image_rows(int64_t p0, int T, float* dst) const {
         const int E = g.n_embd;
         for (const Model::Image& im : imgs) {
-            const int64_t n = (int64_t) (im.rows.size() / (size_t) E);
+            const int64_t n = (int64_t) (im.rows->size() / (size_t) E);
             const int64_t a = std::max(p0, im.start), b = std::min(p0 + T, im.start + n);
             if (a < b)
-                std::memcpy(dst + (size_t) (a - p0) * E, im.rows.data() + (size_t) (a - im.start) * E,
+                std::memcpy(dst + (size_t) (a - p0) * E, im.rows->data() + (size_t) (a - im.start) * E,
                             sizeof(float) * (size_t) (b - a) * E);
         }
     }

@@ -94,6 +94,7 @@
 #include <fstream>
 #include <iterator>
 #include <memory>
+#include <new>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -494,13 +495,76 @@ bool read_pics(const std::string& path, std::vector<Pic>& v, std::string& err) {
     return true;
 }
 
+// Encoded pictures kept between requests (HY4_VISION_KEEP_MB=N, off by default): a chat read again from its start - another
+// client's turn in between, a history changed further back than the rings reach - sends its pictures again, and their
+// rows depend on their pixels alone (no position, no text).  Plain host memory, the least recently used out first -
+// but never one of the request being read: a chat with more pictures than fit keeps its first ones, where dropping the
+// oldest for each new one would find none of them the next time.  A picture is found by its hash AND all of its pixels
+// (kept beside the rows, a quarter of their size, within the limit): two pictures never share rows.
+struct PicKeep {
+    using Rows = std::shared_ptr<const std::vector<float>>;
+    struct Entry {
+        uint64_t hash = 0, used = 0;   // (its pixels' and sides' hash; the request it was last in)
+        int width = 0, height = 0;
+        std::vector<uint8_t> rgb;
+        Rows rows;
+        size_t bytes() const { return rgb.size() + rows->size() * sizeof(float); }
+    };
+    size_t cap = 0, bytes = 0;         // (the limit; what the entries hold)
+    uint64_t now = 0;                  // (the request being read)
+    std::vector<Entry> list;
+
+    Entry* find(const Pic& q) {
+        for (Entry& e : list)
+            if (e.hash == q.hash && e.width == q.width && e.height == q.height && e.rgb == q.rgb) return &e;
+        return nullptr;
+    }
+    // a request begins: its pictures are the newest
+    void begin(const std::vector<Pic>& pics) {
+        ++now;
+        for (const Pic& q : pics)   // (by the hash alone: a mark too many only keeps an entry longer, find() compares the pixels)
+            for (Entry& e : list)
+                if (e.hash == q.hash && e.width == q.width && e.height == q.height) e.used = now;
+    }
+    // (no memory for the copy: not kept, the request goes on)
+    void put(const Pic& q, const Rows& r) {
+        try {
+            add(q, r);
+        } catch (const std::bad_alloc&) {
+        }
+    }
+    void add(const Pic& q, const Rows& r) {
+        const size_t b = q.rgb.size() + r->size() * sizeof(float);
+        if (b > cap || find(q)) return;
+        size_t old = 0;   // (what may go: the earlier requests' - nothing is dropped where that is not enough)
+        for (const Entry& e : list)
+            if (e.used != now) old += e.bytes();
+        if (bytes - old + b > cap) return;
+        while (bytes + b > cap) {
+            auto at = std::min_element(list.begin(), list.end(), [](const Entry& x, const Entry& y) { return x.used < y.used; });
+            bytes -= at->bytes();
+            list.erase(at);
+        }
+        Entry e;
+        e.hash = q.hash;
+        e.used = now;
+        e.width = q.width;
+        e.height = q.height;
+        e.rgb = q.rgb;
+        e.rows = r;
+        list.push_back(std::move(e));
+        bytes += b;
+    }
+};
+
 // the pictures' spans in ids: the start of image token, its image tokens ((height / 32) * (width / 32 + 1) of them),
 // the end of image token - and no image token outside one; their rows for those that end at or after position `from`
-// (the others' positions are the state's already)
+// (the others' positions are the state's already), from `keep` where it has them; `found`: how many those were
 bool picture_rows(hy4::Model& m, const std::vector<Pic>& pics, const std::vector<int>& ids, size_t from,
-                  std::vector<hy4::Model::Image>& out, std::string& err,
+                  std::vector<hy4::Model::Image>& out, std::string& err, PicKeep* keep = nullptr, int* found = nullptr,
                   const std::atomic<bool>* stop = nullptr) {
     out.clear();
+    if (keep) keep->begin(pics);
     const hy4::VisionGeo* vg = m.vision();
     if (!vg) {
         err = "this engine has no vision tower (a pack with the mmproj file, --vision on), so it cannot read pictures";
@@ -533,7 +597,15 @@ bool picture_rows(hy4::Model& m, const std::vector<Pic>& pics, const std::vector
             hy4::Model::Image im;
             im.start = q.start;
             if (stop && stop->load()) return false;   // (looked at before each picture)
-            if (!m.encode_image(q.rgb.data(), q.width, q.height, im.rows, err)) return false;
+            if (const PicKeep::Entry* e = keep ? keep->find(q) : nullptr) {
+                im.rows = e->rows;
+                if (found) ++*found;
+            } else {
+                auto rows = std::make_shared<std::vector<float>>();
+                if (!m.encode_image(q.rgb.data(), q.width, q.height, *rows, err)) return false;
+                im.rows = std::move(rows);
+                if (keep) keep->put(q, im.rows);
+            }
             out.push_back(std::move(im));
         }
     }
@@ -1239,6 +1311,11 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
     std::vector<int> state;   // the tokens in the caches, positions 0 ..
     bool dirty = false;       // (the caches' conversation changed since it was taken back or set aside: Slots::put)
     std::vector<Held> held;   // the pictures in the caches (their first image token's position, their pixels' hash)
+    PicKeep pic_keep;
+    {
+        const char* e = std::getenv("HY4_VISION_KEEP_MB");
+        pic_keep.cap = (size_t) std::clamp(e && *e ? std::atof(e) : 0.0, 0.0, 65536.0) << 20;
+    }
     struct Unpin {   // (a pinned buffer unpinned before its vector frees it)
         void* p;
         bool on;
@@ -1331,10 +1408,12 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             std::vector<hy4::Model::Image> rows;
             const int itok = m.vision() ? m.vision()->image_token : -1;
             const bool any = !pics.empty() || (itok >= 0 && std::find(r.ids.begin(), r.ids.end(), itok) != r.ids.end());
+            int found = 0;
+            const double tp = now();
             // (an error or a stop here: no forward has run, so the caches still hold the whole conversation - after a restore
             //  point or a kept one its part before `from` -, and `state` and `held` say so to the next request)
             err.clear();
-            if ((any && !picture_rows(m, pics, r.ids, from, rows, err, &in.stop)) ||
+            if ((any && !picture_rows(m, pics, r.ids, from, rows, err, &pic_keep, &found, &in.stop)) ||
                 !m.set_pictures(spans_of(m, pics), err) || in.stop.load()) {
                 if (err.empty() && in.stop.load()) {   // (a stop before or while the pictures were read, the last one too)
                     std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0\n", r.ids.size(), now() * 1e3 - t0, from);
@@ -1348,6 +1427,11 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             state.resize(from);
             held.clear();
             for (const Pic& x : pics) held.push_back({x.start, x.hash});
+            if (!rows.empty())
+                std::fprintf(stderr, "maya hy4 serve: pictures: %zu in the prompt, %zu to read: %d encoded, %d kept from "
+                             "before, %.0f ms (%zu kept, %.0f MB)\n", pics.size(), rows.size(), (int) rows.size() - found,
+                             found, 1e3 * (now() - tp), pic_keep.list.size(), pic_keep.bytes / 1048576.0);
+            std::vector<Pic>().swap(pics);   // (their pixels: encoded, or kept in pic_keep's own copy - not held for the answer)
             m.set_images(std::move(rows));
         }
         bool ok = true, cancel = false;
