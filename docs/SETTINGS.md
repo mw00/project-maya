@@ -552,6 +552,13 @@ back. The message says how many tokens the answer had and why it stopped: after 
 that failed and the position in the context (what the engine prints on the console as it ends); otherwise that the
 reason is in the engine's log. After a GPU's fault the engine ends, and the next request starts a fresh one.
 
+## Server checkpoint sleep
+
+Set `"deep_sleep": "checkpoint"` at the top level of the server run configuration to enable
+`POST /sleep` and `POST /wake`. The default is `"off"`. The value `"auto"` currently selects
+the same checkpoint backend. This requires a Linux CUDA driver with checkpoint support and
+an engine without an external vision helper. See [CUDA checkpoint sleep](CHECKPOINT_SLEEP.md).
+
 ## The thinking level and the thinking budget
 
 Two config settings shape the thinking, and only one of them counts tokens:
