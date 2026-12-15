@@ -2302,7 +2302,7 @@ def compile_engine_intel(pc: dict, llama: Path, src: str, soft=False, target: st
     #  so a start of its model does not compile it again - the two share one stamp)
     was = read_json(STAMP)
     others = [t for t in (was.get("targets") or []) if t != target
-              and t in ("maya", "maya-ik2", "maya-hy4", "maya-qwen4moe")
+              and t in ("maya", "maya-ik2", "maya-hy4", "maya-qwen4moe", "maya-ds4")
               and was.get("backend") == "intel" and was.get("src") == src and exe_for_target(t).exists()]
     meta = {"backend": "intel", "src": src, "oneapi": one["root"], "compiler": str(comp), "llama": str(llama),
             "gpu_ids": [g["index"] for g in pc.get("gpus") or []], "lib_dirs": libs or one["lib_dirs"],
@@ -15498,8 +15498,13 @@ def main() -> int:
         if a.backend == "intel" and a.model == INTEL_GLM_QUANT:   # (its --model-dir is GLM-5.3-Flash's folder)
             ds4 = False
         quant = choose_ds4_quant(a, prev) if ds4 else None
+        if a.backend == "intel" and ds4:
+            intel_ds4_not_wsl()
+            if quant not in INTEL_DS4_QUANTS:
+                fail(f"{Q.shown('deepseek', quant)} on Intel: only {', '.join(Q.shown('deepseek', k) for k in INTEL_DS4_QUANTS)} "
+                     "are run there for now", f"{ME} --backend intel --setup --model {Q.setup_id('deepseek', INTEL_DS4_QUANTS[0])}")
         pc = check_pc(a, "qwen4moe" if q4 else "hy4" if hy4 else "ik2" if ik2 else "deepseek" if ds4 else "glm",
-                      gguf=ds4 and quant != "exl3")
+                      gguf=ds4 and quant != "exl3", ds4_quant=quant or "exl3")
         if q4:                                         # (the quant this PC is suggested, and where the engine computes)
             qwen4_check_preview(a, pc)
         if hy4:                                        # (the layout and the context that fit this VRAM, or why none does)

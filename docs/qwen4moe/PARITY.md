@@ -2502,7 +2502,7 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `maya.py` | `compile_engine_intel` | `not WIN and target == "maya-qwen4moe" [program]` | qwen4moe | intel-sycl |
 | `maya.py` | `compile_engine_intel` | `target == "maya-ds4" [program]` | ds4 | intel-sycl |
 | `maya.py` | `compile_engine_intel` | `target == "maya-hy4" [program]` | hy4 | intel-sycl |
-| `maya.py` | `compile_engine_intel` | `t != target and t in ("maya", "maya-ik2", "maya-hy4", "maya-qwen4moe") and was.get("backend") == "intel" and was.get("src") == src and exe_for_target(t).exists() [program]` | hy4, ik2, maya, qwen4moe | intel-sycl |
+| `maya.py` | `compile_engine_intel` | `t != target and t in ("maya", "maya-ik2", "maya-hy4", "maya-qwen4moe", "maya-ds4") and was.get("backend") == "intel" and was.get("src") == src and exe_for_target(t).exists() [program]` | ds4, hy4, ik2, maya, qwen4moe | intel-sycl |
 | `maya.py` | `compile_engine_intel` | `not WIN and target == "maya-qwen4moe" [program]` | qwen4moe | intel-sycl |
 | `maya.py` | `choose_gpus` | `family == "ik2" [family]` | ik2 | gpus |
 | `maya.py` | `choose_gpus` | `family == "qwen4moe" [family]` | qwen4moe | gpus |
