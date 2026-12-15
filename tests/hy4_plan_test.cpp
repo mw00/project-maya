@@ -269,17 +269,19 @@ int main() {
         CHECK(hy4::chunk_pick(tight, kCands, 1024, above(0)) == 4096);      // (the experts not weighed)
         CHECK(hy4::chunk_pick(tight, kCands, 1024) == 4096);
         // HY4_CHUNK_KEEP_EXPERTS unset: only where the two-GPU pipeline can run; set, it decides everywhere
-        hy4::ChunkTry split, tp2, helper, pictures;
-        tp2.tp = 2, helper.tp = -2, pictures.vision = true;
+        hy4::ChunkTry split, tp2, helper, pictures, piped;   // (piped: HY4_PP_VISION=2, the pictures' prompts in the pipeline too)
+        tp2.tp = 2, helper.tp = -2, pictures.vision = true, piped.vision = piped.piped = true;
         const int two = hy4::kNvBuild ? 2048 : 0;
         for (const char* unset : {(const char*) nullptr, ""}) {
             CHECK(hy4::chunk_keep(unset, 2, split) == two);
             CHECK(hy4::chunk_keep(unset, 1, split) == 0 && hy4::chunk_keep(unset, 3, split) == 0);
             CHECK(hy4::chunk_keep(unset, 2, helper) == 0);   // (its half chunks overlap by themselves)
             CHECK(hy4::chunk_keep(unset, 2, tp2) == 0 && hy4::chunk_keep(unset, 2, pictures) == 0);
+            CHECK(hy4::chunk_keep(unset, 2, piped) == two);
+            CHECK(hy4::chunk_keep(unset, 1, piped) == 0 && hy4::chunk_keep(unset, 3, piped) == 0);
         }
         for (size_t n : {1, 2, 3})
-            for (const hy4::ChunkTry& t : {split, tp2, helper, pictures})
+            for (const hy4::ChunkTry& t : {split, tp2, helper, pictures, piped})
                 CHECK(hy4::chunk_keep("1", n, t) == 2048 && hy4::chunk_keep("0", n, t) == 0);
     }
     {   // the helper split's graphs: a text, a picture, the text again - three lookups, two graphs; any other part differs too
@@ -364,6 +366,16 @@ int main() {
         setenv("HY4_DFLY_SPLIT", "0", 1);
         CHECK(!hy4::dfly_split(2) && !hy4::dfly_split(3));
         unsetenv("HY4_DFLY_SPLIT");
+        // (the ones with levels: empty is the default too, a number is kept within them)
+        unsetenv("HY4_PP");
+        CHECK(hy4::nv_level("HY4_PP", 2, 3) == (hy4::kNvBuild ? 2 : 0));
+        setenv("HY4_PP", "", 1);
+        CHECK(hy4::nv_level("HY4_PP", 2, 3) == (hy4::kNvBuild ? 2 : 0));
+        const struct { const char* v; int level; } levels[] = {{"0", 0}, {"1", 1}, {"3", 3}, {"9", 3}, {"-1", 0}};
+        for (const auto& c : levels) {
+            setenv("HY4_PP", c.v, 1);
+            CHECK(hy4::nv_level("HY4_PP", 2, 3) == c.level);
+        }
         unsetenv("HY4_PP");
     }
 #endif

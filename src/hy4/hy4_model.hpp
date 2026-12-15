@@ -233,7 +233,8 @@ public:
     /// Pictures (Options::vision): the tower's geometry (nullptr: none loaded); a picture's rows, F32 [tokens][n_embd]
     /// (VisionGeo::tokens of them); and the request's pictures - each one's image tokens, the positions start ..
     /// start + rows - 1, take its rows instead of their embedding (the MTP block's too) and have no Engram lookups.
-    /// Kept until set_images({}) at the request's end (the drafts' first step may read rows of the prompt).
+    /// Kept until set_images({}): once the prompt is read, with the MTP block at the request's end (its drafts' first
+    /// step may read rows of the prompt).  HY4_AHEAD and HY4_ROWS_AHEAD are off until then.
     /// The rows are shared: the server may keep them for a later request (hy4_main.cpp's PicKeep) - nobody writes them
     struct Image {
         int64_t start = 0;

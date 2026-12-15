@@ -4918,6 +4918,9 @@ struct Model::Impl {
                 t.q8 = kv_q8;
                 t.vision = o.vision;
                 t.pixels = o.vision ? vgeo.max_pixels : 0;
+                // (as pp's own gates see a tower at the load: the head on the second stage's GPU, a picture's room lent)
+                t.piped = o.vision && pp_vision() > 1 && tp <= 1 && vis_lend > 0 && !L.empty() && L.front().gpu != head_gpu &&
+                          L.back().gpu == head_gpu;
                 t.own = mtp_own;
                 t.head = head_tp;
                 t.lane = !tp_cap.empty();
@@ -6361,7 +6364,8 @@ struct Model::Impl {
     bool set_pictures(std::vector<PicSpan> pics, std::string& err) {
         if (!mrope_on()) pics.clear();
         if (pics == mr_pics) return true;
-        mtp_settle();   // (a queued MTP pass and HY4_AHEAD's start read the old table)
+        mtp_settle();   // (a queued MTP pass and HY4_AHEAD's start read the old table: the start is dropped)
+        ahead_drop();
         if (!ahead_settle(err)) return false;
         mr_live = false;
         mr_pics.clear();
@@ -9325,7 +9329,7 @@ struct Model::Impl {
         bool made = false, no = false;   // (all of it there; not to be had: two ways then)
     } three;
     static int route_three() {
-        static const int m = !nv_switch("HY4_ROUTE_THREE") ? 0 : std::getenv("HY4_ROUTE_THREE") ? std::max(1, std::atoi(std::getenv("HY4_ROUTE_THREE"))) : 1;
+        static const int m = nv_level("HY4_ROUTE_THREE", 1, 2);
         return m;   // (AMD, Intel: not measured, off)
     }
     // (the head on the first GPU: HY4_PP's other thread runs the head of the chunk before there, beside this chunk - then
@@ -10025,14 +10029,14 @@ struct Model::Impl {
     void engram_gather(int e, int T, int64_t p0) {
         for (int t = 0; t < T; ++t) engram_row(e, t, p0);
     }
-    // ... a token's (t of the window at p0): its n-grams' hashed rows of the table - a random page each, so a window's
-    // are looked up on several threads (eg_crew)
     // an earlier token of an n-gram in the map (-1: the pad).  A picture's token has no n-gram of its own, but it is
     // itself in those of the two tokens behind the picture, as in the model's reference (hash_ngrams)
     int64_t eg_past(int tk) const {
         if (tk >= 0 && tk == vis_tok) return (int64_t) vis_tok_map;
         return tk < 0 || tk >= pk.eg.vocab ? -1 : (int64_t) pk.eg.token_map[(size_t) tk];
     }
+    // ... a token's (t of the window at p0): its n-grams' hashed rows of the table - a random page each, so a window's
+    // are looked up on several threads (eg_crew)
     void engram_row(int e, int t, int64_t p0) { engram_row(e, t, p0, eg_wslot); }
     // (win: the window's ids from p0 on, where `tokens` does not hold them yet - RowsKept)
     void engram_row(int e, int t, int64_t p0, int set, const int* win = nullptr) {
@@ -12377,7 +12381,12 @@ struct Model::Impl {
             for (size_t i = 0; i < split; ++i)
                 if (df.slot(L[i].il) >= 0) return off("a DFly2 drafter's trunk layer on the first stage's GPU");
         if (G.size() > 2) return off("more than two GPUs");
-        if (vis) return off("a vision tower is loaded");
+        // (HY4_PP_VISION: with a vision tower.  Its pictures are encoded between forwards, in the head GPU's scratch, so
+        //  the stages never meet them - not where a picture's room is kept free instead or the head is on the first
+        //  stage's GPU, whose hx would come out of that room.  A prompt with pictures to read: pp_check)
+        if (vis && pp_vision() < 1) return off("a vision tower is loaded - HY4_PP_VISION=2 allows it");
+        if (vis && !pp.head1) return off("a vision tower with the head on the first stage's GPU");
+        if (vis && !vis_lent) return off("a vision tower whose pictures' room is not lent by the prompt buffers");
         // (HY4_PP: PP copies G[a].x <-> G[b].x directly with cudaMemcpyPeerAsync; the serial path routes a hand-off
         //  through host memory where peer_setup found the peer/driver copy unsafe, forced off, wrong or IOMMU-hit
         //  (xfer kXHost).  PP has no host-staged path, so it refuses unless both directions are a tested non-host
@@ -12561,8 +12570,8 @@ struct Model::Impl {
         return false;
     }
     // (HY4_PP) this forward pipelined: the load's gates (pp.on) and the forward's own - two chunks or more, every one a
-    // prompt chunk (more than W rows), no picture, no KV spill, and nothing a stage's timing may move: the prompt
-    // route's rates known, the CPU lane's 4-bit copies settled.  (pp_check: the decision alone - -1 pipelined, -2 not
+    // prompt chunk (more than W rows), no picture to read (but HY4_PP_VISION=2), no KV spill, and nothing a
+    // stage's timing may move: the prompt route's rates known, the CPU lane's 4-bit copies settled.  (pp_check: the decision alone - -1 pipelined, -2 not
     //  (quietly), else the note's bit and *why; pp_go: the forward's, the note once)
     // (HY4_EVEN_CHUNKS, on by default: on a layer split of two GPUs a prompt longer than a chunk is read in chunks of
     //  one size - as many as before, ceil(n / Tc), each n / that rounded up to 128 - instead of full chunks and a
@@ -12574,8 +12583,7 @@ struct Model::Impl {
     int64_t told_a = 0, told_b = 0;   // (Model::reading: the span the caller reads in several forwards)
     int64_t span_a = 0, span_b = 0;   // (the prompt this forward's rows are part of)
     static int lane_full() {
-        static const int n = std::getenv("HY4_LANE_FULL") ? std::max(0, std::min(3, std::atoi(std::getenv("HY4_LANE_FULL"))))
-                                                          : nv_switch("HY4_LANE_FULL") ? 3 : 0;   // (AMD, Intel: not measured, off)
+        static const int n = nv_level("HY4_LANE_FULL", 3, 3);   // (AMD, Intel: not measured, off)
         return n;
     }
     bool lane_alone(const Layer& l, int64_t p0, int T) const {
@@ -12610,9 +12618,16 @@ struct Model::Impl {
         const int N = (n + Tc - 1) / Tc;
         return std::min(Tc, ((n + N - 1) / N + 127) / 128 * 128);
     }
+    // (HY4_PP_VISION: 0 no HY4_PP with a vision tower (the default with AMD and Intel), 1: with one, prompts with
+    //  pictures to read in the serial loop, 2 (the default with NVIDIA): those too.  Their rows are in host memory
+    //  before the forward and win_begin copies them over the image tokens' embeddings, chunk by chunk, once stage 0 has read the chunk before)
+    static int pp_vision() {
+        static const int n = nv_level("HY4_PP_VISION", 2, 2);
+        return n;
+    }
     int pp_check(int n, const char** why) const {
         const int tc = plan_tc(n);
-        if (!pp.on || n <= tc || !imgs.empty() || spill()) return -2;
+        if (!pp.on || n <= tc || (!imgs.empty() && pp_vision() < 2) || spill()) return -2;
         std::vector<int> cT;
         pp_chunks(n, tc, cT);
         for (int T : cT)

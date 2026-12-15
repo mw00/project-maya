@@ -90,6 +90,7 @@ struct ChunkTry {
     int tp = 0;
     bool q8 = false;
     bool vision = false;
+    bool piped = false;      // HY4_PP can read prompts with pictures too in this plan (HY4_PP_VISION=2; chunk_keep's alone)
     long long pixels = 0;
     bool own = false;        // tensor parallel: the MTP block's pass on a scratch of its own (dense_pick's alone)
     bool head = false;       // tensor parallel: the output head's rows over the members too (dense_pick's alone)
@@ -107,6 +108,12 @@ inline constexpr bool kNvBuild = true;
 inline bool nv_switch(const char* name, bool by_default = true) {
     const char* v = std::getenv(name);
     return v && *v ? std::atoi(v) != 0 : kNvBuild && by_default;
+}
+/// The same for a setting with levels: unset (or empty), `def` in the CUDA build and 0 in the others; a number: that level,
+/// 0 to `most`
+inline int nv_level(const char* name, int def, int most) {
+    const char* v = std::getenv(name);
+    return v && *v ? std::max(0, std::min(most, std::atoi(v))) : kNvBuild ? def : 0;
 }
 /// HY4_DFLY_SPLIT: the DFly2 drafter's layout on the layer split of n GPUs - unset: exactly two NVIDIA GPUs (more not
 /// measured: the last GPU then holds the head and the drafter's layers whatever the ones between hold)
@@ -263,12 +270,13 @@ int chunk_pick(PlanAt&& plan_at, const Cands& cands, int base) {
 }
 /// HY4_CHUNK_KEEP_EXPERTS (`env`): the chunk above which chunk_pick weighs the routed experts, 0 = none. Unset (or
 /// empty): 2048 where HY4_PP's pipeline can read the prompts - the layer split (not the helper split, tp -2) of exactly two NVIDIA GPUs without a
-/// vision tower - and 0 elsewhere, as before: without the pipeline the smaller chunk makes long prompts slower (one RTX
-/// 3090, Hy4-flash Maya-S with the DFly2 drafter: 2048 answers 37.0 tok/s, an 8K prompt 416; 4096 32.5 and 550).
+/// vision tower, or with one whose pictures it reads too (ref.piped) - and 0 elsewhere, as before: without the
+/// pipeline the smaller chunk makes long prompts slower (one RTX 3090, Hy4-flash Maya-S with the DFly2 drafter: 2048
+/// answers 37.0 tok/s, an 8K prompt 416; 4096 32.5 and 550).
 /// HY4_PP=0 does not change it, so that the prompts are cut at the same places with the pipeline and without.
 inline int chunk_keep(const char* env, size_t gpus, const ChunkTry& ref) {
     if (env && *env) return std::atoi(env) != 0 ? 2048 : 0;
-    return kNvBuild && gpus == 2 && ref.tp >= 0 && ref.tp <= 1 && !ref.vision ? 2048 : 0;
+    return kNvBuild && gpus == 2 && ref.tp >= 0 && ref.tp <= 1 && (!ref.vision || ref.piped) ? 2048 : 0;
 }
 
 /// The helper split's recorded graphs of token windows (HY4_HS_GRAPH): what a graph is recorded for. `mr`: pictures before

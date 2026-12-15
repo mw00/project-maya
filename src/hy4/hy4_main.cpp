@@ -1527,6 +1527,9 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             m.set_images({});
             continue;
         }
+        // (the prompt is read: no picture's rows are needed any more, but by the MTP block's first drafts, which read
+        //  rows of the prompt - so the answer runs as a later turn's: HY4_AHEAD and HY4_ROWS_AHEAD, off with pictures)
+        if (!m.has_mtp()) m.set_images({});
         ++counter;
         std::mt19937_64 rng(r.seed != 0 ? r.seed : 0x9E3779B97F4A7C15ull * counter);
         long long produced = 0;
@@ -2554,6 +2557,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "; %lld experts streamed (%lld from the file's pages), %.0f ms of copies into the bounce",
                      (long long) m.stats().streamed, (long long) m.stats().streamed_dma, m.stats().stream_ms);
     std::fprintf(stderr, "\n");
+    if (!m.has_mtp()) m.set_images({});   // (as the server's: the pictures are read)
     std::vector<int> out;
     int64_t pos = (int64_t) ids.size();
     if (m.has_draft() && n_draft > 0 && gen > 0) {   // greedy with the drafts (the MTP block's, or the DFly2 drafter's)
