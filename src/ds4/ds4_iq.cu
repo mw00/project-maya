@@ -2934,7 +2934,10 @@ bool mv_rows() {
     return known[dev] == 1;
 #else
     // (Volta: on - a V100, Hy4-Flash's k_b / v_b heads: a decode window's verify 38.4-39.1 -> 37.8 ms, 61.1 -> 62.6 tok/s,
-    //  the same tokens; other NVIDIA GPUs not measured: off)
+    //  the same tokens; compute capability 8.6: on - two RTX 3090s, Hy4-Flash Maya-S with the DFly2 drafter, 4 runs
+    //  each: a verify round 27.1 -> 26.4 ms (mean), a code prompt 58.2 -> 59.9 tok/s, prose about 1%, one token a step
+    //  unchanged, the same tokens;
+    //  other NVIDIA GPUs not measured: off)
     static signed char known[64] = {};
     int dev = -1;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
@@ -2942,8 +2945,10 @@ bool mv_rows() {
         return false;
     }
     if (known[dev] == 0) {
-        int major = 0;
-        known[dev] = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && major == 7 ? 1 : -1;
+        int major = 0, minor = 0;
+        const bool got = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+        known[dev] = got && (major == 7 || (major == 8 && minor == 6)) ? 1 : -1;
         (void) cudaGetLastError();
     }
     return known[dev] == 1;
