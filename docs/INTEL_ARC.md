@@ -16,11 +16,13 @@ Maya's own DeepSeek engine (`maya-ds4`) runs on a discrete Intel Arc card under 
 - **Files:** DeepSeek-V4.1-Flash-1214 Maya-XS: the routed experts in about 1.6 bits, the dense weights
   Q6_K / Q8_0, the n-gram (Engram) tables Q6_K, with the DSpark drafter and the vision tower - about 283 GB on an NVMe SSD.
   Other quants of DeepSeek (the 1017 Maya sizes and unsloth's included) need an NVIDIA or AMD GPU for now.
-- **What it needs:** a discrete Arc card (A- or B-series; tested by us on one Arc B580 12 GB), Intel's oneAPI DPC++
+- **Tested:** on an Arc B580 12 GB with a compatible 1214 GGUF layer set and Maya's n-gram tables, drafter, and vision
+  tower; Maya's own 1214 Maya-XS layer files are pending final verification.
+- **What it needs:** a discrete Arc card (A- or B-series), Intel's oneAPI DPC++
   compiler (oneMKL from the same installer is optional), and RAM: the dense weights and the cache sit on the card, the
   experts in RAM as far as it holds them and on the SSD for the rest, so it starts with 64 GB of RAM - slower with less.
   A processor's integrated Intel GPU is refused with a message.
-- **What runs:** text, pictures, tool calls, thinking; DeepSeek's own 8-bit / 4-bit cache formats; one conversation at
+- **What runs:** text, pictures, tool calls, thinking; DeepSeek's own 8-bit cache format (tested end to end; the 4-bit one kernel-tested); one conversation at
   a time. The DSpark drafter and the prompt lookup are off by default on Intel (`--drafting on` turns DSpark on): on
   Intel a verify window's sums are not yet the token path's bit for bit, so either can change a greedy answer.
 - **First answer:** after an install the driver compiles the engine's GPU programs once, during the first answer (10-15

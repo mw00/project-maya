@@ -1737,9 +1737,11 @@ INTEL_MODELS_ONLY = (f"Maya's Intel backend runs {IK2_SHOWN}, {QWEN4_SHOWN}, and
                      f"discrete Arc card, one GPU): set it up with --model {IK2_MODEL_NAME}, --model "
                      f"{Q4S.setup_id(Q4S.DEFAULT_QUANT)}, --model {INTEL_GLM_ID}, --model {Q.setup_id('hy4', 'maya-xs')} "
                      f"or --model {Q.setup_id('deepseek', '1214-maya-xs')}")
-# DeepSeek-V4.1-Flash on Intel (maya-ds4's SYCL build): the quants Maya's team has run as a whole model on an Arc card
-# (a B580 12 GB, Windows) - the 1214 GGUF Maya-XS.  The EXL3 kernels pass their tests there, but no whole EXL3 model has
-# been run yet; the 1017 GGUFs neither.  Other quants: an NVIDIA or AMD GPU for now.
+# DeepSeek-V4.1-Flash on Intel (maya-ds4's SYCL build): the quant offered on an Arc card - the 1214 GGUF Maya-XS.  The
+# 1214 checkpoint has run as a whole model on a B580 12 GB (Windows) with a compatible 1214 GGUF layer set and Maya's
+# n-gram tables, drafter and vision tower; Maya's own 1214 Maya-XS layer files are pending that run.  The EXL3 kernels
+# pass their tests there, but no whole EXL3 model has been run yet; the 1017 GGUFs neither.  Other quants: an NVIDIA or
+# AMD GPU for now.
 INTEL_DS4_QUANTS = ("1214-maya-xs",)
 INTEL_DS4_FIRST_START = "about 15 minutes"   # (the driver compiling maya-ds4's kernels at its first answer: a B580)
 # (maya-ds4's watchdog on Intel: the first answer after a build waits for that compile, longer than its 600 s)
@@ -10561,9 +10563,11 @@ def set_up_ds4(a, prev: dict) -> Path | None:
              "are run there for now", f"{ME} --backend intel --setup --model {Q.setup_id('deepseek', INTEL_DS4_QUANTS[0])}")
     pc = check_pc(a, "deepseek", gguf, quant)          # 1
     if pc.get("backend") == "intel":
-        warn(f"{Q.shown('deepseek', quant)} on Intel is run by Maya's team on an Arc B580 12 GB (Windows), not yet "
-             "on other Arc cards: experimental - what does not fit in the card's VRAM and this PC's RAM is read from "
-             "the drive (an NVMe SSD), so it starts with less memory and answers slower - tell us how it goes in an issue")
+        warn(f"{Q.shown('deepseek', quant)} on Intel is experimental: Maya's team has run the 1214 model on an Arc B580 "
+             "12 GB (Windows) with a compatible 1214 GGUF layer set and Maya's n-gram tables - Maya-XS's own layer files "
+             "are pending that check - and not yet on other Arc cards; what does not fit in the card's VRAM and this "
+             "PC's RAM is read from the drive (an NVMe SSD), so it starts with less memory and answers slower - tell us "
+             "how it goes in an issue")
     step(2, "your choices")                            # 2
     ok(f"files: {Q.shown('deepseek', quant)}" + (" (Maya's quant)" if quant in DS4_MAYA else
                                                  " (a gated repo: your Hugging Face token)" if quant in DS4_ABL else
