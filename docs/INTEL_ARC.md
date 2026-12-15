@@ -22,9 +22,14 @@ Maya's own DeepSeek engine (`maya-ds4`) runs on a discrete Intel Arc card under 
   compiler (oneMKL from the same installer is optional), and RAM: the dense weights and the cache sit on the card, the
   experts in RAM as far as it holds them and on the SSD for the rest, so it starts with 64 GB of RAM - slower with less.
   A processor's integrated Intel GPU is refused with a message.
-- **What runs:** text, pictures, tool calls, thinking; DeepSeek's own 8-bit cache format (tested end to end; the 4-bit one kernel-tested); one conversation at
-  a time. The DSpark drafter and the prompt lookup are off by default on Intel (`--drafting on` turns DSpark on): on
-  Intel a verify window's sums are not yet the token path's bit for bit, so either can change a greedy answer.
+- **What runs:** text, pictures, tool calls, thinking; DeepSeek's own 8-bit cache format (tested end to end; the 4-bit
+  one kernel-tested); one conversation at a time.
+- **Drafting:** as on other GPUs, the setup measures on your PC whether the DSpark drafter makes answers faster (the
+  model loaded twice, 20-45 minutes on Intel with the first compile) and keeps the faster; `--drafting on` / `off`
+  chooses without measuring, and `--speed-calibration` measures again later. If the measurement cannot run, Maya
+  decodes without drafting and says so. The prompt lookup is off on Intel (`--suffix-draft 3` in the config turns it
+  on). On Intel a drafting window's sums are not yet the one-token path's bit for bit, so drafting or the lookup can
+  change a greedy answer.
 - **First answer:** after an install the driver compiles the engine's GPU programs once, during the first answer (10-15
   minutes on a B580; the setup says so); later starts take seconds.
 - **Speed:** with 64 GB of RAM most experts come from the SSD while the model answers, so the SSD sets the speed; with more

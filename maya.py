@@ -10547,6 +10547,25 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     return cfg_path
 
 
+def ds4_drafting_step(a, cfg_path: Path, pc: dict, offered: bool) -> None:
+    """A DeepSeek setup's last step: the DSpark drafter measured on this PC (the speed calibration: the faster kept)
+    or the user's own choice (--drafting on / off).  offered: the drafter is part of this setup (a GGUF's when it was
+    downloaded).  On Intel as on every other GPU: measured, not ruled off."""
+    intel = pc.get("backend") == "intel"
+    if offered and CDS.has_drafter(read_json(cfg_path)):
+        # (Intel as everywhere: measured on this PC, the faster kept; the config drafts with none until then, so a
+        #  calibration that cannot run leaves drafting off.  On Intel a verify window's sums are not yet the token
+        #  path's bit for bit - drafting can change a greedy answer: docs/INTEL_ARC.md says so)
+        how = drafting_choice(a, "The DSpark drafter", "20-45" if intel else "10-30")   # (Intel: + the first compile)
+        if how != "measure":
+            keep_drafting(cfg_path, how == "on")
+        else:
+            if S.UI is not None:
+                S.UI.step(9, "speed calibration: the DSpark drafter or none")
+            if not speed_calibration(cfg_path, measure_asked(a)) and intel:
+                say("       (so Maya decodes without drafting for now; --drafting on turns the DSpark drafter on)")
+
+
 def set_up_ds4(a, prev: dict) -> Path | None:
     """DeepSeek-V4.1-Flash-1017's steps 1-8: the PC (Linux, RTX 30 / A100 or newer, the memory), the context, its
     engine (build/maya-ds4), the files, the pack, the config.  No tuning: the engine balances its own split."""
@@ -10684,18 +10703,7 @@ def set_up_ds4(a, prev: dict) -> Path | None:
         ds4_table_dupes(pack, d)
     cfg_path = write_config_ds4(a, pc, meta, pack, ctx, models, d, quant, vision)   # 8
     ablate_step(cfg_path, "deepseek-1214" if ds4_is_1214(quant) else "deepseek", models, a)
-    if pc.get("backend") == "intel" and CDS.has_drafter(read_json(cfg_path)):
-        # (DSpark runs on Intel, but its verify windows are not yet the token path's bits there - drafting can change a
-        #  greedy answer - and on a PC that reads experts from the SSD it was slower: off, --drafting on turns it on)
-        keep_drafting(cfg_path, getattr(a, "drafting", None) == "on")
-    elif (drafter or not gguf) and CDS.has_drafter(read_json(cfg_path)):
-        how = drafting_choice(a, "The DSpark drafter", "10-30")
-        if how != "measure":
-            keep_drafting(cfg_path, how == "on")
-        else:
-            if S.UI is not None:
-                S.UI.step(9, "speed calibration: the DSpark drafter or none")
-            speed_calibration(cfg_path, measure_asked(a))
+    ds4_drafting_step(a, cfg_path, pc, bool(drafter or not gguf))
     return cfg_path
 
 

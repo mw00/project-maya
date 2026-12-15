@@ -50,6 +50,40 @@ class Quants(unittest.TestCase):
         self.assertIn("on Intel", fail.call_args.args[0])
 
 
+class DraftingMeasured(unittest.TestCase):
+    """On Intel the DSpark drafter is measured on the PC (the speed calibration keeps the faster), as on NVIDIA/AMD."""
+    def step(self, how: str, calibrated: bool = True, backend: str = "intel"):
+        with patch.object(maya.CDS, "has_drafter", return_value=True), patch.object(maya, "read_json", return_value={}), \
+                patch.object(maya, "drafting_choice", return_value=how) as choice, \
+                patch.object(maya, "keep_drafting") as keep, \
+                patch.object(maya, "speed_calibration", return_value=calibrated) as cal, \
+                patch.object(maya, "say") as say:
+            maya.ds4_drafting_step(args(), Path("c.json"), {"backend": backend}, True)
+        return choice, keep, cal, say
+
+    def test_measured_by_default(self):
+        choice, keep, cal, _ = self.step("measure")
+        cal.assert_called_once()
+        keep.assert_not_called()
+        self.assertEqual(choice.call_args.args[2], "20-45")
+
+    def test_users_choice_kept(self):
+        for how, on in (("on", True), ("off", False)):
+            _, keep, cal, _ = self.step(how)
+            keep.assert_called_once_with(Path("c.json"), on)
+            cal.assert_not_called()
+
+    def test_failed_measurement_leaves_it_off_in_words(self):
+        _, _, _, say = self.step("measure", calibrated=False)
+        self.assertIn("without drafting", " ".join(str(c.args[0]) for c in say.call_args_list))
+
+    def test_other_gpus_unchanged(self):
+        choice, _, cal, say = self.step("measure", calibrated=False, backend="cuda")
+        self.assertEqual(choice.call_args.args[2], "10-30")
+        cal.assert_called_once()
+        say.assert_not_called()
+
+
 class NotPinnedYet(unittest.TestCase):
     def test_refused_in_words(self):
         with patch.object(maya, "ds4_maya_published", return_value=False), patch.object(maya, "fail",
