@@ -278,6 +278,19 @@ public:
     bool feed_plan(int n, int logits_rows, int slot, FeedPlan& plan);
     bool feed_part(const FeedPlan& plan, const int* tokens, int k0, int k1, std::string& err);
     bool feed_release(std::string& err);
+    /// Two warm text tails in one chunk. An optional interior mark is captured before its row, in its own sequence.
+    /// The bound sequence remains bound. On success sample_multi(0/1) reads the matching last row.
+    /// On failure restore both starting checkpoints before retrying.
+    struct FusedPrompt {
+        int seq;
+        const int* tokens;
+        int n;
+        int64_t mark = -1;
+        bool shared = false;
+    };
+    bool can_fuse_tails(int sa, int na, int sb, int nb) const;
+    bool fused_feed(const FusedPrompt& a, const FusedPrompt& b, const std::function<bool()>& stop,
+                    uint64_t& streamed, std::string& err);
     /// The chunked prompt path's chunk (0: windows), and the split's pipeline stages (its groups of GPUs, one after
     /// another): a read of that many chunks keeps them all busy - --parallel's prompt pieces are that many chunks.
     int prompt_chunk() const;
