@@ -958,6 +958,7 @@ struct Glm5Model::PrefillState {
     int* h_base = nullptr;
     int* h_bounds = nullptr;
     cudaEvent_t ev_hop = nullptr;
+    cudaEvent_t ev_ubuf[4] = {};   // unpinned RAM bounce staging on F->stage[0..3]
     // stats
     double ms = 0, ms_plan = 0, ms_disk = 0;
     int64_t tokens = 0, chunks = 0;
@@ -1716,6 +1717,7 @@ bool Glm5Model::prefill_setup(std::string& err) {
     }
     for (auto& e : S->ev_land) create_event(e, cudaEventDisableTiming);
     create_event(S->ev_hop, cudaEventDisableTiming);
+    for (auto& e : S->ev_ubuf) create_event(e, cudaEventDisableTiming);
     static const bool kv_prefetch = [] {
         const char* v = getenv("MAYA_GLM_KV_PREFETCH");
         return v == nullptr || std::atoi(v) != 0;
@@ -2112,7 +2114,7 @@ bool Glm5Model::lend_tail(size_t limit, uint64_t& moved, uint64_t& dropped, std:
     // Retire metadata as well as DMA. With the hold set, the boundary cannot start replacement moves.
     if (!glmfast::cuda_ok(cudaStreamSynchronize(F->copy), "glm lending copies", err) || !fast_boundary(err))
         return false;
-    if (!F->bg.empty() || !F->draining.empty()) {
+    if (!F->bg.empty() || !F->draining.empty() || !F->spills.empty()) {
         err = "glm lending: tier moves were not retired";
         return false;
     }
@@ -2120,84 +2122,92 @@ bool Glm5Model::lend_tail(size_t limit, uint64_t& moved, uint64_t& dropped, std:
     F->lend_end = (size_t) F->xpool + F->xpool_bytes;   // narrowed below to the first slot the lending keeps
     {
         std::lock_guard<std::mutex> lk(F->mu);
-        int nu = 0;
-        bool ok = true;
-        const auto flush = [&]() {
-            if (nu == 0 || !ok) return;
-            ok = glmfast::cuda_ok(cudaMemcpyAsync(F->upd_key_d, F->upd_key_h, (size_t) nu * sizeof(int),
-                                                  cudaMemcpyHostToDevice, F->cs), "glm lending keys", err) &&
-                 glmfast::cuda_ok(cudaMemcpyAsync(F->upd_val_d, F->upd_val_h,
-                                                  (size_t) nu * sizeof(unsigned long long), cudaMemcpyHostToDevice,
-                                                  F->cs), "glm lending values", err);
-            if (ok) {
-                gf::tab_update(F->tab, F->upd_key_d, F->upd_val_d, nu, F->cs);
-                ok = glmfast::cuda_ok(cudaGetLastError(), "glm lending table update", err);
-            }
-            const cudaError_t e = cudaStreamSynchronize(F->cs);   // pinned sources may now be reused
-            if (ok) ok = glmfast::cuda_ok(e, "glm lending table sync", err);
-            nu = 0;
-        };
-        // (every key is edited at most once here, so a batch never carries two values for one key)
-        const auto upd = [&](size_t k, unsigned long long v) {
-            if (!ok) return;
-            if (nu == FastState::kMaxUpd) flush();
-            if (!ok) return;
-            F->upd_key_h[nu] = (int) k;
-            F->upd_val_h[nu] = v;
-            ++nu;
-        };
+        glmfast::TabBatch tb(F, err, "glm lending keys", "glm lending values", "glm lending table update",
+                             "glm lending table sync");
+        const auto upd = [&](size_t k, unsigned long long v) { tb.put(k, v); };
         // MAYA_GLM_LEND_DROP=1: drop the lent slots' experts as before (instead of moving them, below)
         static const bool lend_drop = getenv("MAYA_GLM_LEND_DROP") != nullptr;
         // an expert that leaves VRAM here goes to the RAM tier when it has room (a free slot, else a colder entry):
         // the decode after the prompt then finds it in RAM, not on disk (with the experts all in VRAM - a split
         // across many GPUs - the RAM tier holds little else, and every lent expert was a ~20 ms disk read back)
-        std::vector<char> parked;   // (keys parked by this lending: never its victims - one table edit per key)
+        std::vector<char> parked;   // (keys parked or moved by this lending: never its victims)
         const auto park = [&](int il, int s, int key) -> bool {
             if (lend_drop || F->layer_rc[(size_t) il] < 0) return false;
             if (F->ram_of[(size_t) key] >= 0) return true;   // already in RAM tier (e.g. integrated helper alias)
             if (parked.empty()) parked.assign(F->cnt.size(), 0);
             auto& R = F->rc[(size_t) F->layer_rc[(size_t) il]];
+            static const bool lru_ties = getenv("MAYA_GLM_LEND_PARK_LRU") == nullptr ||
+                                         std::atoi(getenv("MAYA_GLM_LEND_PARK_LRU")) != 0;
+            const auto use = [&](int k) { return F->usage.empty() ? 0u : F->usage[(size_t) k]; };
+            const auto coldest_nonparked_pin = [&]() -> int {
+                int best = -1;
+                uint32_t bc = UINT32_MAX, bu = UINT32_MAX;
+                uint64_t bt = UINT64_MAX;
+                for (int s2 = 0; s2 < R.n_pin; ++s2) {
+                    if (R.st[(size_t) s2] != FastState::kRHold) continue;
+                    const int k2 = R.key[(size_t) s2];
+                    if (k2 < 0 || parked[(size_t) k2]) continue;
+                    const uint32_t c = F->cnt[(size_t) k2], u = use(k2);
+                    const uint64_t t = R.tick[(size_t) s2];
+                    if (best < 0 || c < bc || (lru_ties && c == bc && (t < bt || (t == bt && u < bu)))) {
+                        bc = c;
+                        bt = t;
+                        bu = u;
+                        best = s2;
+                    }
+                }
+                return best;
+            };
             int rs = -1;
-            for (int s2 = 0; s2 < R.n && rs < 0; ++s2)
+            for (int s2 = 0; s2 < R.n_pin && rs < 0; ++s2)
                 if (R.st[(size_t) s2] == FastState::kRFree) rs = s2;
+            if (rs < 0 && R.n_unpin > 0) {
+                int us = -1;
+                for (int s2 = R.n_pin; s2 < R.n && us < 0; ++s2)
+                    if (R.st[(size_t) s2] == FastState::kRFree) us = s2;
+                if (us >= 0) {
+                    const int ps = coldest_nonparked_pin();
+                    if (ps < 0) return false;
+                    parked[(size_t) R.key[(size_t) ps]] = 1;
+                    glmfast::ram_move_slot(F, R, ps, us, NE, tb);
+                    rs = ps;
+                }
+            }
             if (rs < 0) {
-                // the victim: a RAM-tier expert of a lower LFU count - and on EQUAL counts the one a route used less
-                // recently (MAYA_GLM_LEND_PARK_LRU=0: strictly lower only, as before).  The counts age (all halve every
-                // 32768 routing events), so most sit at the same small value, often 0, and the strict rule picked badly:
-                // Maya-S24, one V100, 512 tokens after a fresh 24K prompt (the run's second lend), two rounds each, disk
-                // reads 520-578 -> 309-317, of them the lend's RAM victims 392-465 -> 208-213; decode 31.6-32.5 ->
-                // 33.1-33.3 tok/s, VRAM hits 72.2-74.0 -> 73.7-74.5 %
-                static const bool lru_ties = getenv("MAYA_GLM_LEND_PARK_LRU") == nullptr ||
-                                             std::atoi(getenv("MAYA_GLM_LEND_PARK_LRU")) != 0;
-                // ... and on equal recency too (the first prompt after a load: every count and tick alike, 30 of 450 lent
-                // experts parked) the one of the lower long-term usage (the profile the warm-up placed them by)
-                const auto use = [&](int k) { return F->usage.empty() ? 0u : F->usage[(size_t) k]; };
                 uint32_t bc = F->cnt[(size_t) key], bu = use(key);
                 uint64_t bt = F->lp[(size_t) il].tick[(size_t) s];
+                int v = -1;
                 for (int s2 = 0; s2 < R.n; ++s2) {
-                    if (R.st[(size_t) s2] != FastState::kRHold || parked[(size_t) R.key[(size_t) s2]]) continue;
+                    if (R.st[(size_t) s2] != FastState::kRHold) continue;
                     const int k2 = R.key[(size_t) s2];
+                    if (k2 < 0 || parked[(size_t) k2]) continue;
                     const uint32_t c = F->cnt[(size_t) k2], u = use(k2);
                     const uint64_t t = R.tick[(size_t) s2];
                     if (c < bc || (lru_ties && c == bc && (t < bt || (t == bt && u < bu)))) {
                         bc = c;
                         bt = t;
                         bu = u;
-                        rs = s2;
+                        v = s2;
                     }
                 }
-                if (rs < 0) return false;
-                const int old = R.key[(size_t) rs];
-                upd(F->rtab_key((size_t) old), 0ull);
-                F->ram_of[(size_t) old] = -1;
-                F->left[(size_t) old] = 4;
-                ++F->diag_lend_evict;
+                if (v < 0) return false;
+                if (v < R.n_pin) {
+                    glmfast::ram_evict_slot(F, R, v, 4, F->diag_lend_evict, tb);
+                    rs = v;
+                } else {
+                    const int ps = coldest_nonparked_pin();
+                    if (ps < 0) return false;
+                    glmfast::ram_evict_slot(F, R, v, 4, F->diag_lend_evict, tb);
+                    parked[(size_t) R.key[(size_t) ps]] = 1;
+                    glmfast::ram_move_slot(F, R, ps, v, NE, tb);
+                    rs = ps;
+                }
             }
             // on the compute stream: the prompt's work behind it cannot overwrite the slot before the copy read it
             if (!glmfast::cuda_ok(cudaMemcpyAsync(R.slot((size_t) rs),
                                                    F->lp[(size_t) il].slot_ptr(s), F->L[(size_t) il].blob,
                                                    cudaMemcpyDeviceToHost, F->cs), "glm lending park", err)) {
-                ok = false;
+                tb.ok = false;
                 return false;
             }
             R.key[(size_t) rs] = key;
@@ -2205,7 +2215,7 @@ bool Glm5Model::lend_tail(size_t limit, uint64_t& moved, uint64_t& dropped, std:
             R.st[(size_t) rs] = FastState::kRHold;
             F->ram_of[(size_t) key] = rs;
             parked[(size_t) key] = 1;
-            upd(F->rtab_key((size_t) key), (unsigned long long) (R.slot((size_t) rs)));
+            tb.put(F->rtab_key(key), R.rtab_val(rs));
             ++F->diag_lend_park;
             return true;
         };
@@ -2247,14 +2257,14 @@ bool Glm5Model::lend_tail(size_t limit, uint64_t& moved, uint64_t& dropped, std:
                           P.tick[(size_t) cold[ci].second] < P.tick[(size_t) s]))) {
                         const int v = cold[ci++].second;   // the coldest: it goes, this expert takes its slot
                         const int vkey = il * NE + P.key[(size_t) v];
-                        const bool parked = park(il, v, vkey);   // (read before the copy below overwrites the slot)
-                        if (!ok || !glmfast::cuda_ok(cudaMemcpyAsync(P.slot_ptr(v), P.slot_ptr(s),
-                                                                     F->L[(size_t) il].blob, cudaMemcpyDeviceToDevice,
-                                                                     F->cs), "glm lending relocation", err))
+                        const bool parked_ok = park(il, v, vkey);   // (read before the copy below overwrites the slot)
+                        if (!tb.ok || !glmfast::cuda_ok(cudaMemcpyAsync(P.slot_ptr(v), P.slot_ptr(s),
+                                                                        F->L[(size_t) il].blob, cudaMemcpyDeviceToDevice,
+                                                                        F->cs), "glm lending relocation", err))
                             return false;
                         upd(F->tab_key((size_t) vkey), 0ull);
                         F->slot_of[(size_t) vkey] = -1;
-                        if (!parked) F->left[(size_t) vkey] = 3;
+                        if (!parked_ok) F->left[(size_t) vkey] = 3;
                         upd(F->tab_key((size_t) key), (unsigned long long) P.slot_ptr(v));
                         F->slot_of[(size_t) key] = v;
                         P.key[(size_t) v] = P.key[(size_t) s];
@@ -2264,7 +2274,7 @@ bool Glm5Model::lend_tail(size_t limit, uint64_t& moved, uint64_t& dropped, std:
                         upd(F->tab_key((size_t) key), 0ull);
                         F->slot_of[(size_t) key] = -1;
                         if (!park(il, s, key)) F->left[(size_t) key] = 3;
-                        if (!ok) return false;
+                        if (!tb.ok) return false;
                     }
                     ++dropped;
                     ++F->diag_lend;
@@ -2279,8 +2289,7 @@ bool Glm5Model::lend_tail(size_t limit, uint64_t& moved, uint64_t& dropped, std:
                 st = FastState::kLent;
             }
         }
-        flush();
-        if (!ok) return false;
+        if (!tb.flush()) return false;
         F->check_resident(l0_, lt_, NE);   // (a lent slot's expert left VRAM: the decode's routes wait and fetch again)
     }
     F->bg_hold = false;
@@ -2319,7 +2328,7 @@ bool Glm5Model::prefill_return(std::string& err) {
                 const int key = il * NE + e;
                 if (F->slot_of[(size_t) key] >= 0 || F->helper.owns(key)) continue;
                 const int rs = F->ram_of[(size_t) key];
-                if (rs < 0 || R.st[(size_t) rs] != FastState::kRHold) continue;
+                if (rs < 0 || !R.is_pinned(rs) || R.st[(size_t) rs] != FastState::kRHold) continue;
                 if (R.stride > F->helper.available()) continue;
                 if (F->helper.insert(key, R.slot((size_t) rs), ly.blob, R.stride, err)) {
                     R.st[(size_t) rs] = FastState::kRHelper;
@@ -2398,7 +2407,7 @@ bool Glm5Model::prefill_return(std::string& err) {
                     const int key = il * NE + e;
                     if (F->slot_of[(size_t) key] >= 0) continue;
                     const int rs = F->ram_of[(size_t) key];
-                    if (rs < 0 || (R.st[(size_t) rs] != FastState::kRHelper && R.st[(size_t) rs] != FastState::kRHold))
+                    if (rs < 0 || !R.is_pinned(rs) || (R.st[(size_t) rs] != FastState::kRHelper && R.st[(size_t) rs] != FastState::kRHold))
                         continue;
                     cands.push_back(e);
                 }
@@ -2504,6 +2513,10 @@ void Glm5Model::prefill_destroy() {
         if (p) cudaFreeHost(p);
     for (auto e : S->ev_land)
         if (e) cudaEventDestroy(e);
+    for (auto& e : S->ev_ubuf) {
+        if (e) cudaEventDestroy(e);
+        e = nullptr;
+    }
     for (auto e : S->sev)   // (the stage line's: grown on demand, one pool per part)
         if (e) cudaEventDestroy(e);
     for (cudaEvent_t e : {S->sev_a, S->sev_b, S->sev_h0, S->sev_h1})
@@ -3000,6 +3013,18 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             issued += (uint64_t) q.n.load();
         }
     } joiner{reader, dq, S->disk_issued};
+    const int kUnpinBounce = std::min<int>(4, (int) F->stage.size());
+    int u_idx = 0;
+    bool u_rec[4] = {};
+    struct UnpinBounceGuard {
+        cudaEvent_t* ev;
+        bool* rec;
+        int n;
+        ~UnpinBounceGuard() {
+            for (int i = 0; i < n; ++i)
+                if (rec[i] && ev[i] != nullptr) cudaEventSynchronize(ev[i]);
+        }
+    } ubuf_guard{S->ev_ubuf, u_rec, kUnpinBounce};
     // MAYA_GLM_PREFILL_PRED_T=<tokens>: the chunk size from which the next layer's disk set is read ahead (0 = never)
     static const int pred_t = [] {
         const char* v = getenv("MAYA_GLM_PREFILL_PRED_T");
@@ -3127,8 +3152,9 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 if (vs >= 0 && vs < P.n && P.st[(size_t) vs] == FastState::kResident && P.key[(size_t) vs] == e)
                     continue;   // in VRAM (a main slot, or a tail slot this prompt did not borrow)
                 const int rs = F->ram_of[key];
-                if (rs < 0 || (RC.st[(size_t) rs] != FastState::kRHold && RC.st[(size_t) rs] != FastState::kRHelper))
-                    continue;   // (disk: the reader's)
+                if (rs < 0 || RC.is_unpinned(rs) ||
+                    (RC.st[(size_t) rs] != FastState::kRHold && RC.st[(size_t) rs] != FastState::kRHelper))
+                    continue;   // (disk or unpinned CPU-only: not direct-DMA prestaged)
                 double sh = 0.0, w = 0.0;
                 if (us > 0.0) sh += F->usage[key] / us, w += 1.0;
                 if (ls > 0.0 && !lc.empty()) sh += lc[(size_t) e] / ls, w += 1.0;
@@ -3979,6 +4005,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             int e;
             const uint8_t* ram;   // the RAM tier slot (or, dev, its VRAM slot), or null: disk
             bool dev;
+            bool unpinned = false;
         };
         std::vector<Staged> staged;
         int nb = 0;   // h_bounds fill
@@ -4056,10 +4083,13 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 // the tail) - a device copy, not the disk read it used to be
                 const bool dev = vs >= P.n_main && vs < P.n && P.st[(size_t) vs] == FastState::kResident &&
                                  P.key[(size_t) vs] == e;
+                bool unpinned = false;
                 if (dev) src = P.slot_ptr(vs);
-                else if (rs >= 0 && (RC.st[(size_t) rs] == FastState::kRHold || RC.st[(size_t) rs] == FastState::kRHelper))
+                else if (rs >= 0 && (RC.st[(size_t) rs] == FastState::kRHold || RC.st[(size_t) rs] == FastState::kRHelper)) {
                     src = RC.slot((size_t) rs);
-                staged.push_back(Staged{e, src, dev});
+                    unpinned = RC.is_unpinned(rs);
+                }
+                staged.push_back(Staged{e, src, dev, unpinned});
             }
             // the prompt's routing feeds the LFU counts the decode's tiers evict by
             uint64_t ev = 0;
@@ -4157,7 +4187,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         if (calc_on) {
             std::vector<size_t> ri;
             for (size_t i = 0; i < staged.size(); ++i)
-                if (staged[i].ram != nullptr && !staged[i].dev) ri.push_back(i);
+                if (staged[i].ram != nullptr && !staged[i].dev && !staged[i].unpinned) ri.push_back(i);
             const bool light = C->pf_->sms <= S->sms;
             std::stable_sort(ri.begin(), ri.end(), [&](size_t a, size_t b) {
                 return light ? S->h_counts[staged[a].e] < S->h_counts[staged[b].e]
@@ -4175,7 +4205,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         if (link_pf) {
             std::vector<Staged> rest;
             for (const auto& x : staged)
-                (!x.dev && x.ram != nullptr && F->helper.in_tier(x.ram, Ly.blob) ? hlp_set : rest).push_back(x);
+                (!x.dev && !x.unpinned && x.ram != nullptr && F->helper.in_tier(x.ram, Ly.blob) ? hlp_set : rest).push_back(x);
             staged.swap(rest);
         }
         if (glmfast::dt_on()) {   // the plan: which lane computes which expert
@@ -4958,7 +4988,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             const int dk0 = dk;
             for (int j = 0; j < gr.n; ++j) {
                 const Staged& st = staged[(size_t) gr.first + j];
-                if (H != nullptr && (j & 1) && st.ram != nullptr && !st.dev && h_stride >= Ly.blob) {
+                if (H != nullptr && (j & 1) && st.ram != nullptr && !st.dev && !st.unpinned && h_stride >= Ly.blob) {
                     // through the other GPU's link: its gbuf slot (b, j), then peer to peer into ours
                     uint8_t* hst = H->pf_->gbuf + ((size_t) b * PrefillState::GE + (size_t) j) * h_stride;
                     cudaSetDevice(H->dev_);
@@ -4985,8 +5015,21 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                     src = S->gpin + (size_t) (gi2 % KL) * S->gstride;
                     ++dk;
                 }
-                if (st.dev) cudaMemcpyAsync(gdst + (size_t) j * P.stride, src, Ly.blob, cudaMemcpyDeviceToDevice, F->copy);
-                else glmtier::h2d(F->tier.get(), il, gdst + (size_t) j * P.stride, src, Ly.blob, F->copy);   // glm-dsa B8.4
+                if (st.dev) {
+                    cudaMemcpyAsync(gdst + (size_t) j * P.stride, src, Ly.blob, cudaMemcpyDeviceToDevice, F->copy);
+                } else if (st.unpinned && kUnpinBounce > 0 && F->stage_bytes >= Ly.blob) {
+                    const int ub = u_idx++ % kUnpinBounce;
+                    if (u_rec[ub] && S->ev_ubuf[ub] != nullptr) cudaEventSynchronize(S->ev_ubuf[ub]);
+                    std::memcpy(F->stage[(size_t) ub], src, Ly.blob);
+                    cudaMemcpyAsync(gdst + (size_t) j * P.stride, F->stage[(size_t) ub], Ly.blob,
+                                    cudaMemcpyHostToDevice, F->copy);
+                    if (S->ev_ubuf[ub] != nullptr) {
+                        cudaEventRecord(S->ev_ubuf[ub], F->copy);
+                        u_rec[ub] = true;
+                    }
+                } else {
+                    glmtier::h2d(F->tier.get(), il, gdst + (size_t) j * P.stride, src, Ly.blob, F->copy);   // glm-dsa B8.4
+                }
                 if (st.ram == nullptr) {   // its landing slot is free once this copy ran
                     cudaEventRecord(S->ev_land[gidx[(size_t) dk - 1] % KL], F->copy);
                     dq.copied.store(gidx[(size_t) dk - 1] + 1, std::memory_order_release);

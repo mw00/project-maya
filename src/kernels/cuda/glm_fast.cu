@@ -4906,6 +4906,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
     __shared__ unsigned int s_cnt[8];
     __shared__ unsigned long long s_plan[8], s_fsrc[8];
     const bool lane_plan = a.cpu_plan != 0ull && skip_from > 0;
+    const bool cpu_split = skip_from > 0 && a.d.cpu_seq != nullptr;
     // a provisional route (ProvLog): its log entry; its counts are not added here (prov_commit adds a kept token's) -
     // the plan reads the count the increment would give
     ProvLog* const plog = a.prov != nullptr
@@ -4957,21 +4958,28 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
         double sum = 0.0;
         for (int i = 0; i < a.k; ++i) sum += (double) __shfl_sync(0xffffffffu, pv, i);
         inv_w = (float) (!a.norm_w ? 1.0 : kExt && a.norm_mode == kRouteNormHf ? 1.0 / (sum + 1e-20) : 1.0 / fmax(sum, 6.103515625e-5))   /* glm-dsa B5.1 */;
-        if (lane_plan) {
+        if (cpu_split) {
+            const bool active = tid < a.k && tid < 8;
             const float msw = skipped ? 0.0f : a.miss_skip_w;
-            const bool light = msw > 0.0f && (float) ((double) pv * inv_w) < msw;
-            const bool ram = tid < a.k && tid < skip_from && !light && s_tab[tid] == 0ull && s_rtab[tid] != 0ull &&
-                             s_ho[tid] == 0;
-            const unsigned int rm = __ballot_sync(0xffffffffu, ram);
-            const int to_cpu = (int) ((a.cpu_plan >> (4 * __popc(rm))) & 15ull);
-            const unsigned int c = ram ? s_cnt[tid] : 0u;
+            const bool light = active && msw > 0.0f && (float) ((double) pv * inv_w) < msw;
+            const bool elig = active && tid < skip_from && !light && s_tab[tid] == 0ull && s_ho[tid] == 0;
+            const unsigned long long raw_r = elig ? s_rtab[tid] : 0ull;
+            const bool co = (raw_r & kRtabCpuOnly) != 0ull;
+            const bool pin_r = raw_r != 0ull && !co;
+            const unsigned int co_m = __ballot_sync(0xffffffffu, co);
+            const unsigned int pin_m = __ballot_sync(0xffffffffu, pin_r);
+            const int n_co = __popc(co_m);
+            const int f_tot = n_co + __popc(pin_m);
+            const int to_cpu_tot = lane_plan ? (int) ((a.cpu_plan >> (4 * f_tot)) & 15ull) : 0;
+            const int to_cpu_pin = to_cpu_tot > n_co ? to_cpu_tot - n_co : 0;
+            const unsigned int c = pin_r ? s_cnt[tid] : 0u;
             int rank = 0;
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const unsigned int cj = __shfl_sync(0xffffffffu, c, j);
-                if (((rm >> j) & 1u) && (cj < c || (cj == c && j > tid))) ++rank;
+                if (((pin_m >> j) & 1u) && (cj < c || (cj == c && j > tid))) ++rank;
             }
-            host_w = __ballot_sync(0xffffffffu, ram && rank < to_cpu);
+            host_w = co_m | __ballot_sync(0xffffffffu, pin_r && rank < to_cpu_pin);
         }
     }
     if (tid == 0) {
@@ -5019,24 +5027,31 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
         // (ties: the later in route order), so the hot ones are still promoted into VRAM
         unsigned int host_set = host_w;
         pt[0] = clock64();   // the weights' sum
-        if (!a.fast && lane_plan) {
-            int f_ram = 0, ri[8];
+        if (!a.fast && cpu_split) {
+            int f_pin = 0, n_co = 0, ri[8];
             unsigned int rcnt[8];
             for (int i = 0; i < a.k; ++i) {
                 const size_t key = (size_t) a.layer * E + s_ids[i];
                 const unsigned int c = s_cnt[i];
                 if (i < skip_from && !light_miss(i) && s_tab[i] == 0ull && s_rtab[i] != 0ull &&
-                    !(a.fast ? s_ho[i] != 0 : a.d.helper_owned && a.d.helper_owned[key])) {
-                    ri[f_ram] = i;
-                    rcnt[f_ram++] = c;
+                    !(a.d.helper_owned && a.d.helper_owned[key])) {
+                    if ((s_rtab[i] & kRtabCpuOnly) != 0ull) {
+                        host_set |= 1u << i;
+                        ++n_co;
+                    } else {
+                        ri[f_pin] = i;
+                        rcnt[f_pin++] = c;
+                    }
                 }
             }
-            const int to_cpu = (int) ((a.cpu_plan >> (4 * f_ram)) & 15ull);
-            for (int t = 0; t < to_cpu && t < f_ram; ++t) {
+            const int f_tot = n_co + f_pin;
+            const int to_cpu_tot = lane_plan ? (int) ((a.cpu_plan >> (4 * f_tot)) & 15ull) : 0;
+            const int to_cpu_pin = to_cpu_tot > n_co ? to_cpu_tot - n_co : 0;
+            for (int t = 0; t < to_cpu_pin && t < f_pin; ++t) {
                 int best = -1;
-                for (int j = 0; j < f_ram; ++j)
+                for (int j = 0; j < f_pin; ++j)
                     if (((host_set >> ri[j]) & 1u) == 0u && (best < 0 || rcnt[j] <= rcnt[best])) best = j;
-                host_set |= 1u << ri[best];
+                if (best >= 0) host_set |= 1u << ri[best];
             }
         }
         pt[1] = clock64();   // the CPU lane's picks
@@ -5069,8 +5084,14 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
                 }
             } else if (ptr == 0ull) {
                 peer_all_helper = false;
-                src = s_rtab[i];
-                if (src != 0ull && ((host_set >> i) & 1u)) {
+                const unsigned long long raw_r = s_rtab[i];
+                bool co_i = (raw_r & kRtabCpuOnly) != 0ull;
+                src = raw_r & ~kRtabCpuOnly;
+                if (co_i && a.d.cpu_seq == nullptr) {
+                    co_i = false;
+                    src = 0ull;
+                }
+                if (co_i || (src != 0ull && ((host_set >> i) & 1u))) {
                     // to the host: a null plan entry (the expert kernels skip it), no spare, no fetch
                     cpu |= 1u << i;
                     s_cs[i] = src;
@@ -5155,7 +5176,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
                 if (a.fast ? s_ptab[i] != 0ull || s_pho[i] != 0
                            : a.d.tab[key] != 0ull || (a.d.helper_owned && a.d.helper_owned[key])) continue;
                 const unsigned long long src = a.fast ? s_prtab[i] : rtab[key];
-                if (src == 0ull) continue;
+                if (src == 0ull || (src & kRtabCpuOnly) != 0ull) continue;
                 unsigned long long* const q1 = a.fast ? s_sp1 : sp1;
                 int navail = 0, first = -1;
                 for (int j = 0; j < kSpares; ++j)
@@ -9174,12 +9195,22 @@ __global__ void tab_update_kernel(unsigned long long* tab, const int* keys, cons
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) tab[keys[i]] = vals[i];
 }
+__global__ void copy_f32_kernel(float* __restrict__ dst, const float* __restrict__ src, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = src[i];
+}
 }  // namespace
 
 void tab_update(unsigned long long* tab, const int* keys, const unsigned long long* vals, int n, cudaStream_t s) {
     if (n <= 0) return;
     tab_update_kernel<<<(n + 255) / 256, 256, 0, s>>>(tab, keys, vals, n);
     launch_check("tab_update");
+}
+
+void copy_f32(float* dst, const float* src, int n, cudaStream_t s) {
+    if (n <= 0) return;
+    copy_f32_kernel<<<(n + 255) / 256, 256, 0, s>>>(dst, src, n);
+    launch_check("copy_f32");
 }
 
 void mtp_in(const float* emb, const float* h, const float* enorm, const float* hnorm, float eps, int n, void* cat_q8_1,
