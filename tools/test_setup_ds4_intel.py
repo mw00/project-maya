@@ -47,6 +47,27 @@ class Quants(unittest.TestCase):
         self.assertIn("on Intel", fail.call_args.args[0])
 
 
+class WslNotYet(unittest.TestCase):
+    def test_refused_under_wsl(self):
+        with patch.object(maya.S, "is_wsl", return_value=True), patch.object(maya, "fail", side_effect=Stop) as fail, \
+                patch.object(maya, "choose_ds4_quant", return_value="maya-xs"):
+            with self.assertRaises(Stop):
+                maya.set_up_ds4(args(ds4_quant="maya-xs"), {})
+        self.assertIn("WSL2", fail.call_args.args[0])
+
+    def test_picker_row_windows_only(self):
+        rows = []
+
+        def pick(question, intro, opts, default, yes, *x):
+            rows[:] = opts
+            return 0
+        for wsl in (False, True):
+            with patch.object(maya, "choose", pick), patch.object(maya.S, "is_wsl", return_value=wsl), \
+                    patch.object(maya, "qwen4_fitq_runs_here", return_value=False):
+                maya.choose_intel_model(args(model=None), {})
+            self.assertEqual(any(maya.Q.SHOWN["deepseek"] in r[0] for r in rows), not wsl)
+
+
 class ConfigPath(unittest.TestCase):
     def test_intel_name(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(maya, "ROOT", Path(tmp)):

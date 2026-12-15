@@ -1733,7 +1733,7 @@ INTEL_GLM_DISK_SPARE_GB = 60                       # (kept free beside a downloa
 INTEL_GLM_HELD = "maya (Intel): the model is held:"   # (the engine's start line: GiB in VRAM / in RAM / read from the drive)
 INTEL_GLM_QUESTION = "What is 2 + 2? Answer with the number only."   # (a setup's first start asks it once)
 INTEL_MODELS_ONLY = (f"Maya's Intel backend runs {IK2_SHOWN}, {QWEN4_SHOWN}, and {INTEL_GLM_SHOWN}, "
-                     f"{Q.shown('hy4', 'maya-xs')} and {Q.SHOWN['deepseek']} Maya-XS as experiments, only for now (a "
+                     f"{Q.shown('hy4', 'maya-xs')} and {Q.SHOWN['deepseek']} Maya-XS (Windows) as experiments, only for now (a "
                      f"discrete Arc card, one GPU): set it up with --model {IK2_MODEL_NAME}, --model "
                      f"{Q4S.setup_id(Q4S.DEFAULT_QUANT)}, --model {INTEL_GLM_ID}, --model {Q.setup_id('hy4', 'maya-xs')} "
                      f"or --model {Q.setup_id('deepseek', 'maya-xs')}")
@@ -1788,12 +1788,13 @@ def choose_intel_model(a, prev: dict) -> str:
                      "yet; the experts that do not fit in VRAM are kept in RAM."))   # --model qwen4-... before that)
         picks.append(QWEN4)
     was = 1 if was_glm else 2 if len(picks) > 2 and config_family(prev) == "qwen4moe" else 0
-    # (DeepSeek-V4.1-Flash Maya-XS: experimental on Intel, last - its files are the largest by far)
-    rows.append((f"{Q.SHOWN['deepseek']} Maya-XS", "experimental on Intel",
-                 "about 280 GB of files (the model and its n-gram tables). The experts that do not fit in the card's VRAM "
-                 "and this PC's RAM are read from the drive (an NVMe SSD), so it starts with 64 GB of RAM - slower "
-                 "with less. One conversation at a time."))
-    picks.append(DS4)
+    # (DeepSeek-V4.1-Flash Maya-XS: experimental on Intel, last - its files are the largest by far; Windows only for now)
+    if not S.is_wsl():
+        rows.append((f"{Q.SHOWN['deepseek']} Maya-XS", "experimental on Intel",
+                     "about 280 GB of files (the model and its n-gram tables). The experts that do not fit in the card's "
+                     "VRAM and this PC's RAM are read from the drive (an NVMe SSD), so it starts with 64 GB of RAM - "
+                     "slower with less. One conversation at a time."))
+        picks.append(DS4)
     q4man = Q4S.load_manifest()
     if QWEN4 in picks and any(n in Q4S.FITQ_QUANTS for n in Q4S.listed(q4man)):   # (its FITQ quant offered: Qwen4
         i = picks.index(QWEN4)                                                     #  first, as on every other PC)
@@ -1802,7 +1803,7 @@ def choose_intel_model(a, prev: dict) -> str:
         rows.insert(0, (row[0], "recommended" if runs else row[1], row[2]))
         picks.insert(0, picks.pop(i))
         was = 0 if config_family(prev) == "qwen4moe" or (runs and not prev) else 2 if was_glm else 1
-    if config_family(prev) == "deepseek":
+    if config_family(prev) == "deepseek" and DS4 in picks:
         was = picks.index(DS4)
     return picks[choose("Model?", ["Which model to set up on this Intel Arc card:"], rows, was, a.yes)]
 
@@ -10543,6 +10544,10 @@ def set_up_ds4(a, prev: dict) -> Path | None:
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
     gguf = quant not in DS4_EXL3
     a.gpus_before = prev.get("gpu")                    # (the GPU question's default: this config's GPUs)
+    if getattr(a, "backend", None) == "intel" and S.is_wsl():
+        # (WSL2: maya-ds4 builds and its kernel tests pass there, but a whole-model run does not work yet - Windows does)
+        fail(f"{Q.SHOWN['deepseek']} on Intel runs under Windows for now, not under WSL2 yet",
+             f"set it up from Windows: START-MAYA.bat --backend intel --model {Q.setup_id('deepseek', 'maya-xs')}")
     if getattr(a, "backend", None) == "intel" and quant not in INTEL_DS4_QUANTS:
         fail(f"{Q.shown('deepseek', quant)} on Intel: only {', '.join(Q.shown('deepseek', k) for k in INTEL_DS4_QUANTS)} "
              "are run there for now", f"{ME} --backend intel --setup --model {Q.setup_id('deepseek', 'maya-xs')}")

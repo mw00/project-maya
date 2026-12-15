@@ -48,7 +48,7 @@ def args(**kw) -> SimpleNamespace:
 
 class Picker(unittest.TestCase):
     def test_rows_and_default(self):
-        with patch.object(maya, "qwen4_fitq_runs_here", return_value=True):
+        with patch.object(maya, "qwen4_fitq_runs_here", return_value=True), patch.object(maya.S, "is_wsl", return_value=False):
             with patch.object(maya, "choose", return_value=0) as choose:
                 self.assertEqual(maya.choose_intel_model(args(), {}), maya.QWEN4)
             rows, default = choose.call_args.args[2], choose.call_args.args[3]
