@@ -26683,6 +26683,10 @@ struct Model::Impl {
                 wa.n_embd = D;
                 wa.n_ff = FF;
                 wa.limit = g.lim;
+                if (ffn_q8 != nullptr && ffn_q8->x == d.x && ffn_q8->k == D && ffn_q8->rows == T) {
+                    wa.pre_xq = ffn_q8->q;
+                    wa.pre_xd = ffn_q8->d;
+                }
                 if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s) : x3::win_experts(wa, s))) {
                     err = "exl3 win_experts failed";
                     return false;
