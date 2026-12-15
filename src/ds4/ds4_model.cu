@@ -748,8 +748,8 @@ struct Dev {
     TopkScratch tks;                                   // a window's indexer top k over long rows (topk's segments)
     unsigned long long* plan_ptr = nullptr;           // the decode path's VRAM experts (0: on the CPU lane)
     int* cpu_any = nullptr;                           // the window's routing has a CPU-lane pick (route_publish's)
-    // (DS4_MULTI_ATTN) the window's rows' indexer keys, a conversation's own array a row (index_score_rows):
-    // the pinned rows the host fills, d_ikrow their upload
+    // (DS4_MULTI_ATTN) index_score_rows' keys now go with each launch (#1743: this pinned array was refilled before its
+    // upload ran); the two stay allocated as before, h_ikrow marking a device ready for the multi indexer (sel_multi)
     const void** h_ikrow = nullptr, ** d_ikrow = nullptr;
     // the expert profile's routes of the host-free layers this device leads ([nl + n_mtp][n_exp], route_publish's
     // count): such a layer's picks never reach the host, where the profile is counted (issue #501: the DSpark blocks,
@@ -25968,7 +25968,7 @@ struct Model::Impl {
     // the indexer's chain of a multi window's runs at once (attn_sel's per-run chain, six launches a run): the
     // runs' rows one window, their bases contiguous - q's low-rank GEMV, its finish (a rope position a row), the
     // indexer's projection, the scores and their top-k one call each - a run's own keys a row each
-    // (index_score_rows' pointer rows, the host's up).  The runs' chains agree on the candidates (every run's rows
+    // (index_score_rows' key rows, in its launch).  The runs' chains agree on the candidates (every run's rows
     // the same side of the cap): the caller checked, as it did the tensor cores' kernel being off; the runs'
     // compress / kv parts stay their own calls, before this one.  Each row's picks the per-run calls', bit for bit
     bool attn_indexer_multi(Layer& l, int mi, Dev& d, const Layer& L0, const MaPlan& mp, const WinPlan& wp,
@@ -26005,10 +26005,10 @@ struct Model::Impl {
         // (iw rows are 64 apart)
         gemv_f16_rows(l.i_wproj, d.x, (size_t) D, g.ix_heads, D, T,
                       1.0f / std::sqrt((float) g.ix_hd) / std::sqrt((float) g.ix_heads), d.iw, 64, s);
-        // the runs' keys a row each: the pointer rows up, the kernel reading its row's base
+        // the runs' keys a row each, in the launch's arguments (#1743: a pinned array refilled before its upload ran)
+        KeyRows krows{};
         for (int t = 0; t < T; ++t)
-            d.h_ikrow[t] = (*attn_seq(L0, mi, mp.run[mp.row_run[t]].seq).ik)[(size_t) l.dev];
-        CK(cudaMemcpyAsync(d.d_ikrow, d.h_ikrow, (size_t) T * sizeof(void*), cudaMemcpyHostToDevice, s));
+            krows.p[t] = (*attn_seq(L0, mi, mp.run[mp.row_run[t]].seq).ik)[(size_t) l.dev];
         if (l.uses_cand && restrict_) {
             Rows cl;   // the candidate positions of each query: its blocks x blk
             Rows tr;
@@ -26020,11 +26020,11 @@ struct Model::Impl {
                 tr.k[t] = lim.k[t];
                 nmax = std::max(nmax, wp.cand[l.il][t] * g.cand_blk);
             }
-            index_score_rows(d.iq, d.iw, d.d_ikrow, g.ix_heads, g.ix_hd, T, nmax, d.cand, (int) cand_stride(),
+            index_score_rows(d.iq, d.iw, krows, g.ix_heads, g.ix_hd, T, nmax, d.cand, (int) cand_stride(),
                              g.cand_blk, cl, d.scores, ss, s);
             topk(d.scores, ss, T, tr, d.cand, (int) cand_stride(), g.cand_blk, d.topk, (int) topk_stride(), s, &d.tks);
         } else {
-            index_score_rows(d.iq, d.iw, d.d_ikrow, g.ix_heads, g.ix_hd, T, clen_max, nullptr, 0, 1, lim, d.scores, ss,
+            index_score_rows(d.iq, d.iw, krows, g.ix_heads, g.ix_hd, T, clen_max, nullptr, 0, 1, lim, d.scores, ss,
                              s);
             if (l.cand_src) {
                 Rows cr;
