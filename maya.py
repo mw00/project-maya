@@ -9874,6 +9874,8 @@ def bench_compare(cfg, cfg_path, spec, rounds, here, start, chats, prompts, warm
                                                  drafting_info=(args, cfg.get("env") or {}, config_family(cfg))))
                 if r == 0 and side == "this":
                     learned = learned.adopt(cfg)  # (learned at a first start: kept, so no later round learns again)
+                elif r == 0:
+                    learned = learned.adopt_other(other)
     finally:
         learned.finish()
     res = {k: MB.summarize(v, prompts) for k, v in runs.items()}
@@ -9903,6 +9905,7 @@ def bench_compare(cfg, cfg_path, spec, rounds, here, start, chats, prompts, warm
     if any(again.values()):
         lines.append("  (a build that differs from itself between starts: this engine is not repeatable start to "
                      "start on this PC, so a difference between the builds is not proof of an answer change)")
+    lines += MB.measured_report(runs)
     if exact or any(again.values()):             # (tokens differ: which start's engine log states something different)
         lines += ["the starts' engine logs, compared (facts the logs state about placement and speed):"] +             MB.layout_report(runs)
     lines.append(f"wall time all: {time.time() - t_all:.0f} s (quiet check {t_quiet:.0f} s)")

@@ -698,6 +698,34 @@ def layout_report(runs: dict) -> list:
     return out
 
 
+# an engine that measured this PC in this start instead of reading what it kept: before its first answer, or (the prompt
+# route, without a text to measure on) while it read the prompts
+MEASURED_NOW = re.compile(r"measured this PC once in |prompt route: measured on this PC while prompts are read|"
+                          r"maya-hy4: prompt route: the CPU lane .* windows, the last ")
+
+
+def measured_now(lines) -> bool:
+    """Whether this start measured this PC (the prompt route, drafting ...) instead of reading kept values."""
+    return any(MEASURED_NOW.search(x) for x in lines)
+
+
+def measured_report(runs: dict) -> list:
+    """Lines for --compare: the rounds that measured this PC themselves.  Two measurements differ a little, and the
+    prompt route goes by them (a token's experts summed in another order): such a round is not comparable token for
+    token with one that measured on its own."""
+    out = []
+    for side, rs in runs.items():
+        at = [i + 1 for i, r in enumerate(rs) if measured_now(r["engine_lines"])]
+        if not at:
+            continue
+        name = f"  {side} build: round{'s' if len(at) > 1 else ''} {', '.join(map(str, at))} measured this PC again"
+        if at == [1]:
+            out.append(name + (" - the later rounds did not" if len(rs) > 1 else ""))
+        else:
+            out.append(name + " - rounds that each measure are not comparable token for token")
+    return out
+
+
 def keep_log(src: Path, keep: Path | None):
     """Copies a round's engine log to its own file (the next round overwrites `src`)."""
     if keep is None:
@@ -755,6 +783,9 @@ def run_session(start, chats, prompts, warm, label, say, decode_tokens: int = DE
     kept = keep_log(s.log_path, keep)
     facts = layout_facts(lines, drafting_choice(drafting_info[0], drafting_info[1], lines, [], drafting_info[2])
                          if drafting_info else "")
+    if measured_now(lines):
+        say(f"  {label}this start measured this PC again (the prompt route, drafting ...): its tokens may differ from a "
+            "start's that read other values")
     say(f"  {label}layout: {layout_line(facts)}" + (f"  (engine log kept: {kept})" if kept else ""))
     return {"answers": answers, "reads": reads, "tokens": toks, "phases": ph, "engine_lines": lines,
             "reused": reused, "facts": facts, "log_kept": kept}
@@ -849,6 +880,36 @@ def round_order(r: int) -> tuple:
     return ("this", "other") if r % 2 == 0 else ("other", "this")
 
 
+def _keyed_lines(data: bytes):
+    """[(key, line)] of a learned file that keeps a line a key (key, a tab, the values: the prompt route, drafting, the
+    4-bit copies' verdict) without its comments and empty lines, or None when it is not such a file (binary, another
+    format, a key twice)."""
+    if b"\0" in data:
+        return None
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    out = [(ln.split("\t")[0], ln) for ln in text.splitlines() if ln.strip() and not ln.startswith("#")]
+    if any("\t" not in ln for _, ln in out) or len({k for k, _ in out}) != len(out):
+        return None
+    return out
+
+
+def with_added_lines(old: bytes, new: bytes):
+    """The learned file `old` with the lines `new` has for keys `old` does not name, or None: nothing added, a line of
+    `old` changed or gone, or not a file of a line a key.  `old`'s own bytes stay as they are, the lines go at its end."""
+    a, b = _keyed_lines(old), _keyed_lines(new)
+    if a is None or b is None:
+        return None
+    had, now = dict(a), dict(b)
+    added = [ln for k, ln in b if k not in had]
+    if not added or any(now.get(k) != ln for k, ln in a):
+        return None
+    nl = b"\r\n" if b"\r\n" in old else b"\n"
+    return old + (nl if old and not old.endswith(b"\n") else b"") + b"".join(ln.encode("utf-8") + nl for ln in added)
+
+
 class LearnedState:
     """A snapshot of the learned files at the start: restored before each round (both builds start from the same
     state, nothing learned again) and at the end; a second build's data folder gets the same copies (its own files
@@ -864,6 +925,7 @@ class LearnedState:
             shutil.copy2(p, dst)
             self.saved[p] = dst
         self.others = {}                     # {other root: ({its data files at the start}, {file: bytes or None})}
+        self.before = {}                     # {file: its copy at the start} of the files `adopt` added lines to
         self.kept = {}                       # {build root: {file: its copy after the priming start}} (prime_keep)
 
     @staticmethod
@@ -928,16 +990,43 @@ class LearnedState:
 
     def adopt(self, cfg: dict):
         """Files the first round learned that the snapshot did not have (a first start's measurements) join it: no
-        later round learns them again.  Files it rewrote keep their snapshot (each start begins the same)."""
+        later round learns them again.  So do the lines it only added to a file of a line a key (a build whose key is
+        new - its CPU lane changed - measures the prompt route once, not in every round).  Files it rewrote otherwise
+        keep their snapshot (each start begins the same)."""
+        primed = self.kept.get(self.root, {})
         for p in learned_files(self.root, cfg):
             if p not in self.saved:
                 dst = self.snap / f"{len(self.saved)}-{p.name}"
                 shutil.copy2(p, dst)
                 self.saved[p] = dst
+            elif p not in primed and p not in self.before:   # (primed: its start state is the priming start's)
+                more = with_added_lines(self.saved[p].read_bytes(), p.read_bytes())
+                if more is not None:
+                    dst = self.snap / f"added-{len(self.before)}-{p.name}"
+                    dst.write_bytes(more)
+                    self.before[p], self.saved[p] = self.saved[p], dst
+        return self
+
+    def adopt_other(self, other: Path):
+        """The same for the other build after its first round: the lines it added in its own data folder are its start
+        state alone (its key is another one, or this build measured nothing)."""
+        start = self.others[other][0]
+        kept = self.kept.setdefault(other, {})
+        mine = {other / p.relative_to(self.root): s for p, s in self.saved.items()
+                if self._under(p, self.root / "data")}
+        for q in sorted(self._files(other / "data")):
+            if q in kept or (q not in mine and q in start) or q.stat().st_size > LEARNED_MAX:
+                continue                         # (primed already, or a file of its own the bench leaves alone)
+            more = with_added_lines(mine[q].read_bytes() if q in mine else b"", q.read_bytes())
+            if more is not None:
+                dst = self.snap / f"other-{len(kept)}-{q.name}"
+                dst.write_bytes(more)
+                kept[q] = dst
         return self
 
     def finish(self):
         """The learned files as they were before the bench, in both builds."""
+        self.saved.update(self.before)       # (without the lines `adopt` added)
         self.restore()
         for other, (start, backup) in self.others.items():
             for q, data in backup.items():
