@@ -11532,6 +11532,10 @@ struct Model::Impl {
     // prompt chunk (more than W rows), no picture, no KV spill, and nothing a stage's timing may move: the prompt
     // route's rates known, the CPU lane's 4-bit copies settled.  (pp_check: the decision alone - -1 pipelined, -2 not
     //  (quietly), else the note's bit and *why; pp_go: the forward's, the note once)
+    // (HY4_EVEN_CHUNKS, on by default: on a layer split of two GPUs a prompt longer than a chunk is read in chunks of
+    //  one size - as many as before, ceil(n / Tc), each n / that rounded up to 128 - instead of full chunks and a
+    //  short one, whose pass leaves one of HY4_PP's stages idle; the serial loop's chunks too, so HY4_PP keeps its
+    //  tokens.  Two RTX 3090s, Maya-S, the DFly2 drafter: 2.5K-9K prompts 4-13% faster.  0: as before)
     // (the layers split over exactly two GPUs, the first one's a prefix of the trunk and the rest the second's - the
     //  layout HY4_PP pipelines, whether it runs or not (HY4_PP=0 too): HY4_EVEN_CHUNKS and HY4_ROUTE_SPLIT's half lane
     //  rate hold there alone.  Set once, by the load: both of HY4_PP's threads read it)
@@ -11548,12 +11552,22 @@ struct Model::Impl {
         }
         return order && a >= 0 && b >= 0;
     }
+    static bool even_chunks() {
+        static const bool even = nv_switch("HY4_EVEN_CHUNKS");   // (AMD, Intel: not measured, off)
+        return even;
+    }
+    int plan_tc(int n) const {
+        if (!even_chunks() || n <= Tc || !two_layer()) return Tc;
+        const int N = (n + Tc - 1) / Tc;
+        return std::min(Tc, ((n + N - 1) / N + 127) / 128 * 128);
+    }
     int pp_check(int n, const char** why) const {
-        if (!pp.on || n <= Tc || !imgs.empty() || spill()) return -2;
+        const int tc = plan_tc(n);
+        if (!pp.on || n <= tc || !imgs.empty() || spill()) return -2;
         // (--snap-every: the stages take no restore point between chunks - only where the rings still hold them all after)
         if (!snaps.empty() && n > ring - g.n_swa) return -2;
         std::vector<int> cT;
-        pp_chunks(n, Tc, cT);
+        pp_chunks(n, tc, cT);
         for (int T : cT)
             if (T <= W) {
                 *why = "prompts with a chunk of the token window's rows or fewer (a few tokens past a chunk) in the "
@@ -11728,7 +11742,7 @@ struct Model::Impl {
         (void) hc;
         std::vector<int> cT, off;
         std::vector<int64_t> cp0;
-        pp_chunks(n, Tc, cT);
+        pp_chunks(n, plan_tc(n), cT);
         for (int k = 0, done = 0; k < (int) cT.size(); done += cT[(size_t) k++]) {
             off.push_back(done);
             cp0.push_back(pos0 + done);
@@ -13522,7 +13536,7 @@ bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits
     m->tokens.insert(m->tokens.end(), ids, ids + n);
     m->end = pos0;
     // the last chunk takes the last min(n, Tc) tokens (the wanted rows among them), the ones before it chunks of Tc
-    const int Tc = m->Tc, last = std::min(n, Tc), head = n - last;
+    const int Tc = m->plan_tc(n), last = std::min(n, Tc), head = n - last;   // (HY4_EVEN_CHUNKS: plan_tc)
     int done = 0;
     if (m->pp_go(n)) {   // (HY4_PP=1 - the chunks pipelined over the two GPUs, end and st.tokens with them)
         if (!m->snap_take(pos0, err)) return false;   // (the restore points up to here, as the loop below)
@@ -13575,6 +13589,11 @@ int Model::vocab() const { return m->g.n_vocab; }
 int Model::row_top(int r) const { return m->row_top(r); }
 int64_t Model::max_ctx() const { return m->o.max_ctx; }
 int Model::chunk() const { return m->Tc; }
+bool Model::chunks(int n, std::vector<int>& cT) const {
+    Impl::pp_chunks(n, m->plan_tc(n), cT);
+    // (two chunks of the full size - 4000 tokens: 1952 + 2048 - are forward's order too, not the caller's 2048 + 1952)
+    return n > m->Tc && m->two_layer() && (Impl::even_chunks() || m->pp.on);
+}
 bool Model::pipelines(int n) const { return m->pp_would(n); }
 void Model::watch(const std::atomic<bool>* stop, std::function<void(int)> read) {
     m->pp.stop = stop;

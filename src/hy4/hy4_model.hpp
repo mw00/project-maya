@@ -195,6 +195,10 @@ public:
     /// the most tokens a forward reads at once (the prompt path's chunk): a prompt in calls of this many reports its
     /// progress between them
     int chunk() const;
+    /// a prompt of n tokens' chunks as forward() reads them (HY4_EVEN_CHUNKS) -> cT; true where a caller that feeds
+    /// chunks itself feeds these, for forward()'s tokens: a prompt longer than a chunk on the layer split of two GPUs
+    /// (not with both HY4_EVEN_CHUNKS and HY4_PP off)
+    bool chunks(int n, std::vector<int>& cT) const;
     /// (HY4_PP) whether a forward of n prompt tokens now would take HY4_PP's pipelined path (its gates, side-effect
     /// free; false with HY4_PP unset) - the server reads such a prompt in one forward instead of a chunk a call
     bool pipelines(int n) const;

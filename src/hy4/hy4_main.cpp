@@ -1388,6 +1388,11 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         //  its chunks by Model::watch - the chunks begun are finished.  Unset, or not pipelined: a chunk a call as before)
         const bool pp_body = body > from && body - from > (size_t) C && m.pipelines((int) (body - from));
         if (pp_body && in.stop.load()) cancel = true;
+        // (HY4_EVEN_CHUNKS: a body not pipelined in the chunks Model::forward plans for it - the pipelined body's,
+        //  so a request reads the same chunks pipelined or not; elsewhere a chunk a call as before)
+        std::vector<int> plan;
+        size_t pi = 0;
+        if (!pp_body && body > from && body - from > (size_t) C && !m.chunks((int) (body - from), plan)) plan.clear();
         auto progress = [&](size_t a) {
             const double ms = now() * 1e3 - t0;
             std::printf("PP %zu %zu %.1f %.1f %zu\n", a, r.ids.size(), ms, ms > 0 ? 1000.0 * (double) (a - from) / ms : 0.0,
@@ -1397,6 +1402,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         if (pp_body) m.watch(&in.stop, [&](int read) { progress(from + (size_t) read); });
         for (size_t a = from; !cancel && a < r.ids.size();) {
             const int T = pp_body && a == from ? (int) (body - from)
+                          : pi < plan.size()   ? plan[pi++]
                                                : (int) std::min<size_t>((size_t) C, (a < body ? body : r.ids.size()) - a);
             const bool last = a + (size_t) T == r.ids.size();
             if (!m.forward(r.ids.data() + a, T, (int64_t) a, last ? 1 : 0, last ? lg.data() : nullptr, err)) {
