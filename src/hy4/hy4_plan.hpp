@@ -114,6 +114,22 @@ inline bool dfly_split_holds(bool fits, long long experts, bool other_fits, long
     return !other_fits || (fits && 2 * experts >= other_experts);
 }
 
+/// The RAM (bytes) left to the system and the other programs where the engine takes memory the system cannot have back:
+/// the larger of 8 GB and a tenth of the RAM, or `gb` (HY4_RAM_HEADROOM_GB's value; null: not set)
+inline double ram_headroom(double total, const char* gb) {
+    return gb ? std::max(0.0, std::atof(gb)) * 1073741824.0 : std::max(8.0 * 1073741824.0, 0.1 * total);
+}
+/// HY4_STREAM_DMA: whether `bytes` of the CPU lane's pages may be registered for the GPUs on a PC of `total` bytes of RAM,
+/// `avail` of them available (file cache included; 0: not known, then not) - else the limit they do not keep: the
+/// headroom, or half of the RAM (`asked`, HY4_STREAM_DMA=1 by hand: the headroom alone).  Registered pages are file cache
+/// the system cannot drop any more, and Linux goes on counting most of them as available: `bytes` is all of them, the
+/// ones registered already too
+enum class DmaRoom { fits, headroom, half };
+inline DmaRoom dma_room(double avail, double total, double bytes, double headroom, bool asked) {
+    if (!(avail > 0) || avail - bytes < headroom) return DmaRoom::headroom;
+    return !asked && bytes > 0.5 * total ? DmaRoom::half : DmaRoom::fits;
+}
+
 /// The prompt chunk of a start that names none (--chunk auto): the largest of `cands` (largest first) whose plan
 /// `plan_at(chunk)` comes to what the plan at `base` comes to in everything that goes before the prompts' speed - the
 /// same layout (tensor parallel over as many GPUs, or the layer split), the same rows of the cache, pictures as large.

@@ -247,6 +247,23 @@ int main() {
         CHECK(hy4::chunk_pick(part, kCands, 1024) == 4096);
     }
 #if defined(__unix__)
+    {   // HY4_STREAM_DMA's pages: registered only where the RAM keeps its headroom (a PC of 48 GB, Hy4-flash Maya-S)
+        const double ram = 49.3e9, head = hy4::ram_headroom(ram, nullptr);
+        CHECK(head == 8.0 * 1073741824.0);
+        CHECK(hy4::ram_headroom(256e9, nullptr) == 0.1 * 256e9);
+        CHECK(hy4::ram_headroom(ram, "4") == 4.0 * 1073741824.0 && hy4::ram_headroom(ram, "-1") == 0.0);
+        using R = hy4::DmaRoom;
+        for (bool asked : {false, true}) {
+            CHECK(hy4::dma_room(45e9, ram, 13.9e9, head, asked) == R::fits);       // two GPUs of 24 GB
+            CHECK(hy4::dma_room(45e9, ram, 37.4e9, head, asked) == R::headroom);   // one
+            CHECK(hy4::dma_room(120e9, 128e9, 37.4e9, hy4::ram_headroom(128e9, nullptr), asked) == R::fits);
+            CHECK(hy4::dma_room(0, ram, 1e9, 0, asked) == R::headroom);            // (the RAM not known)
+            CHECK(hy4::dma_room(head + 1e9, ram, 1e9, head, asked) == R::fits);
+            CHECK(hy4::dma_room(head + 1e9 - 1, ram, 1e9, head, asked) == R::headroom);
+        }
+        CHECK(hy4::dma_room(47e9, ram, 37.4e9, head, false) == R::half);   // one GPU, the headroom just kept
+        CHECK(hy4::dma_room(47e9, ram, 37.4e9, head, true) == R::fits);    // ... HY4_STREAM_DMA=1
+    }
     {   // the settings measured on NVIDIA alone, and the DFly2 drafter's layout on two GPUs
         unsetenv("HY4_PP");
         CHECK(hy4::nv_switch("HY4_PP") == hy4::kNvBuild);

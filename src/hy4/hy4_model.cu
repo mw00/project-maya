@@ -811,6 +811,31 @@ struct Model::Impl {
         double swap_s = 0;
     } hot;
     std::atomic<bool> placing{false};   // (the placer thread places the CPU lane's experts' pages meanwhile)
+    // HY4_STREAM_DMA (on; 0: off): a prompt's streamed experts DMA'd to the staging slots from the model file's pages
+    // themselves - the CPU lane's experts' page runs registered read-only for the GPUs once the placer thread has read
+    // them in - instead of copied into the pinned bounce first.  The same bytes in the same slots, the same passes: the
+    // same sets and sums.  An expert whose matrices are not inside one registered run (one HY4_HOT moved to the lane
+    // after) goes through the bounce, as before.  Two RTX 3090s (PCIe 4.0 x16 and x4), Hy4-flash Maya-S: the bounce
+    // copies were ~3 s of an 8K prompt's ~15.5 s and the x16 card's streaming ran at ~8 GB/s against 25 GB/s from pinned
+    // pages
+    struct DmaRuns {
+        std::vector<std::pair<uintptr_t, uintptr_t>> r;   // (registered page runs, sorted, disjoint)
+        double gb = 0;
+        bool covers(const void* p, size_t n) const {
+            const uintptr_t a = (uintptr_t) p;
+            auto it = std::upper_bound(r.begin(), r.end(), std::make_pair(a, UINTPTR_MAX));
+            if (it == r.begin()) return false;
+            --it;
+            return a >= it->first && a + n <= it->second;
+        }
+    };
+    bool dma_want = false;               // (the placer registers the runs after its reads: the prompt route's key)
+    std::mutex dma_mu;
+    std::shared_ptr<const DmaRuns> dma_runs;   // (published by the placer thread; null: none yet / off)
+    std::shared_ptr<const DmaRuns> dma_get() {
+        std::lock_guard<std::mutex> lk(dma_mu);
+        return dma_runs;
+    }
     size_t stage_blob = 0;              // (h_stage's blob size)
     double copy_gbs = 15.0;       // ... the copies into the bounce, GB/s (measured, EMA)
     int* h_who = nullptr;         // (pinned: the GPU fetch's entries of the CPU lane, a token window's)
@@ -1288,6 +1313,10 @@ struct Model::Impl {
             cudaSetDevice(gp.dev);
             if (gp.s) cudaStreamSynchronize(gp.s);
             if (gp.fxst) cudaStreamSynchronize(gp.fxst);
+        }
+        if (auto dr = dma_get()) {   // (HY4_STREAM_DMA's pages: once no copy reads them)
+            for (const auto& [a, b] : dr->r) cudaHostUnregister((void*) a);
+            (void) cudaGetLastError();
         }
         for (size_t i = 0; i < fx.mem.size(); ++i) {
             if (fx.pinned[i]) cudaHostUnregister(fx.mem[i]);
@@ -1921,8 +1950,7 @@ struct Model::Impl {
     // 8 GB and a tenth of the RAM; HY4_RAM_HEADROOM_GB sets it) - left: what it has for them
     static bool kv_ram_holds(double host, double& left) {
         const uint64_t avail = ram_available(), ram = ram_total();
-        double head = std::max(8.0 * 1073741824.0, 0.1 * (double) ram);
-        if (const char* h = std::getenv("HY4_RAM_HEADROOM_GB")) head = std::max(0.0, std::atof(h)) * 1073741824.0;
+        const double head = ram_headroom((double) ram, std::getenv("HY4_RAM_HEADROOM_GB"));
         left = avail == 0 ? 1e30 : std::max(0.0, (double) avail - head);
         return avail == 0 || left >= host;
     }
@@ -2326,8 +2354,7 @@ struct Model::Impl {
                 }
                 if (integrated != 0) {
                     const uint64_t avail = ram_available(), ram = ram_total();
-                    double head = std::max(8.0 * 1073741824.0, 0.1 * (double) ram);
-                    if (const char* h = std::getenv("HY4_RAM_HEADROOM_GB")) head = std::max(0.0, std::atof(h)) * 1073741824.0;
+                    const double head = ram_headroom((double) ram, std::getenv("HY4_RAM_HEADROOM_GB"));
                     if (avail > 0) {
                         // (the GPU's own share - an APU's BIOS carve-out - is not RAM the system counts: on top)
                         cudaDeviceProp pr{};
@@ -2374,8 +2401,7 @@ struct Model::Impl {
                         double room = (double) fr;
                         if (ded > 0.0 && ded < (double) tot) room = std::max(0.0, ded - (double) (tot - fr));
                         const double ram = (double) ram_total(), commit = (double) commit_available();
-                        double head = std::max(8.0 * 1073741824.0, 0.1 * ram);
-                        if (const char* h = std::getenv("HY4_RAM_HEADROOM_GB")) head = std::max(0.0, std::atof(h)) * 1073741824.0;
+                        const double head = ram_headroom(ram, std::getenv("HY4_RAM_HEADROOM_GB"));
                         if (commit > 0.0) room = std::min(room, std::max(0.0, commit - head));
                         char ub[320];
                         std::snprintf(ub, sizeof ub, "INFO GPU%zu shares the system's memory (Windows): %.1f GB dedicated to "
@@ -5347,12 +5373,20 @@ struct Model::Impl {
 #endif
                 if (warm && avail > 0 && (double) avail > 1.1 * (double) lane_bytes + 2e9) {
                     info.push_back("INFO CPU lane: its experts are read into memory in the background");
+                    dma_want = nv_switch("HY4_STREAM_DMA") && tp <= 1;
+                    // (looked at here for the prompt route's key, and again when the pages are registered)
+                    const DmaRoom room = dma_room_now((double) avail, (double) lane_bytes);
+                    if (dma_want && room != DmaRoom::fits) {
+                        dma_want = false;
+                        info.push_back(dma_no_room(room, (double) lane_bytes, (double) avail));
+                    }
                     placing.store(true);
                     placer = std::thread([this, on_cpu = std::move(on_cpu)] {
 #if defined(__linux__)
                         (void) nice(10);
 #endif
                         for (const auto& [l, cpu] : on_cpu) warm_experts(l->cex, cpu, placer_stop);
+                        if (dma_want && !placer_stop.load()) dma_register(on_cpu);
                         placing.store(false);
                     });
                 }
@@ -6852,8 +6886,9 @@ struct Model::Impl {
             if (l.partial()) ++n_lane_l, blob = std::max(blob, l.blob);
         }
         std::snprintf(buf, sizeof buf, "driver %d|%d layers x %d experts, blob %zu|layout %d lane layers, chunk %d, tp %d, "
-                      "%016llx|4-bit copies %s|GPU fetch %s", drv, g.n_layer, g.n_expert, blob, n_lane_l, Tc,
-                      std::max(1, tp), (unsigned long long) h, q4x_on ? "on" : "off", fetch_name(fx.mode));
+                      "%016llx|4-bit copies %s|GPU fetch %s%s", drv, g.n_layer, g.n_expert, blob, n_lane_l, Tc,
+                      std::max(1, tp), (unsigned long long) h, q4x_on ? "on" : "off", fetch_name(fx.mode),
+                      dma_want ? "|stream DMA" : "");
         d += buf;
         return q4x_memo_key(d, lane->threads() + 1);
     }
@@ -8459,6 +8494,132 @@ struct Model::Impl {
         return true;
     }
 
+    static double dma_headroom() { return ram_headroom((double) ram_total(), std::getenv("HY4_RAM_HEADROOM_GB")); }
+    static DmaRoom dma_room_now(double avail, double bytes) {
+        const char* v = std::getenv("HY4_STREAM_DMA");
+        return dma_room(avail, (double) ram_total(), bytes, dma_headroom(), v && std::atoi(v) != 0);
+    }
+    static std::string dma_no_room(DmaRoom why, double bytes, double avail) {
+        char w[160], b[400];
+        if (why == DmaRoom::half)
+            std::snprintf(w, sizeof w, "more than half of the RAM's %.1f GB (HY4_STREAM_DMA=1: up to the headroom)",
+                          (double) ram_total() / 1e9);
+        else
+            std::snprintf(w, sizeof w, "%.1f GB of RAM available, %.1f GB of it kept free (HY4_RAM_HEADROOM_GB)", avail / 1e9,
+                          dma_headroom() / 1e9);
+        std::snprintf(b, sizeof b, "INFO CPU lane: its experts' pages (%.1f GB) not registered for the GPUs' copies: %s - "
+                      "copied through the pinned buffer", bytes / 1e9, w);
+        return b;
+    }
+    // (HY4_STREAM_DMA, the placer thread) the CPU lane's experts' page runs - consecutive experts of a tensor in one run,
+    // widened to whole pages, runs that touch merged - registered read-only for every GPU, then published.  Runs of
+    // one tensor never share a page (an expert between them is ~600 KB); a run that will not register is left out.
+    // Only where the RAM has the room for all of them (dma_room), looked at before the first run and again every
+    // GB: where another program took the RAM meanwhile no more runs are registered
+    void dma_register(const std::vector<std::pair<const Layer*, std::vector<int>>>& on_cpu) {
+        const double t0 = now_s();
+        const uintptr_t pg = 4096;
+        std::vector<std::pair<uintptr_t, uintptr_t>> want;
+        for (const auto& [l, cpu] : on_cpu) {
+            const CpuExperts& cx = l->cex;
+            if (cx.blobp || cx.step || cpu.empty()) continue;   // (the file's tensors only)
+            for (int role = 0; role < 3; ++role) {
+                const uint8_t* base = role == 0 ? cx.gate : role == 1 ? cx.up : cx.down;
+                const size_t st = role == 2 ? cx.d_stride : cx.g_stride;
+                if (!base || !st) continue;
+                for (size_t i = 0; i < cpu.size();) {
+                    size_t j = i;
+                    while (j + 1 < cpu.size() && cpu[j + 1] == cpu[j] + 1) ++j;
+                    const uintptr_t a = (uintptr_t) (base + (size_t) cpu[i] * st) & ~(pg - 1);
+                    const uintptr_t b = ((uintptr_t) (base + (size_t) (cpu[j] + 1) * st) + pg - 1) & ~(pg - 1);
+                    want.emplace_back(a, b);
+                    i = j + 1;
+                }
+            }
+        }
+        std::sort(want.begin(), want.end());
+        auto dr = std::make_shared<DmaRuns>();
+        for (const auto& w : want) {
+            if (!dr->r.empty() && w.first <= dr->r.back().second) dr->r.back().second = std::max(dr->r.back().second, w.second);
+            else dr->r.push_back(w);
+        }
+        if (G.empty() || dr->r.empty()) return;
+        double all = 0, next = 0;
+        for (const auto& [a, b] : dr->r) all += (double) (b - a);
+        cudaSetDevice(G[0].dev);
+        std::vector<std::pair<uintptr_t, uintptr_t>> ok;
+        for (const auto& [a, b] : dr->r) {
+            if (placer_stop.load()) break;
+            if (dr->gb * 1e9 >= next) {
+                const double avail = (double) ram_available();
+                const DmaRoom room = dma_room_now(avail, all);
+                if (room != DmaRoom::fits) {
+                    std::fprintf(stderr, "%s\n", dma_no_room(room, all - dr->gb * 1e9, avail).c_str());
+                    break;
+                }
+                next = dr->gb * 1e9 + 1e9;
+            }
+            if (cudaHostRegister((void*) a, b - a, cudaHostRegisterPortable | cudaHostRegisterReadOnly) == cudaSuccess) {
+                ok.emplace_back(a, b);
+                dr->gb += (double) (b - a) / 1e9;
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+        dr->r = std::move(ok);
+        if (dr->r.empty()) return;
+        std::fprintf(stderr, "maya-hy4: CPU lane: %.1f GB of its experts' pages registered for the GPUs' copies in %.1f s "
+                     "(%zu runs; HY4_STREAM_DMA=0: not)\n", dr->gb, now_s() - t0, dr->r.size());
+        std::lock_guard<std::mutex> lk(dma_mu);
+        dma_runs = std::move(dr);
+    }
+    // (a pass's np experts u[0..np) into the staging slots dst, on stream cs: each expert whose three matrices lie in
+    //  registered runs DMA'd from them, the rest copied into bounce's slots on the lane's threads (CPU ms into
+    //  stream_ms) and DMA'd from there.  The caller keeps bounce until the copies are done)
+    bool stage_pass(Layer& l, const int* u, int np, uint8_t* bounce, uint8_t* dst, cudaStream_t cs, const DmaRuns* dr,
+                    bool count, std::string& err) {
+        const CpuExperts& cx = l.cex;
+        const size_t gb = cx.g_stride, db = cx.d_stride;
+        auto src_of = [&](int e, int role) {
+            return role == 0 ? cx.G((size_t) e) : role == 1 ? cx.U((size_t) e) : cx.D((size_t) e);
+        };
+        std::vector<int> via;   // (the slots through the bounce)
+        via.reserve((size_t) np);
+        int direct = 0;
+        for (int i = 0; i < np; ++i) {
+            const int e = u[i];
+            bool in = dr != nullptr;
+            for (int role = 0; in && role < 3; ++role) in = dr->covers(src_of(e, role), role == 2 ? db : gb);
+            if (!in) {
+                via.push_back(i);
+                continue;
+            }
+            for (int role = 0; role < 3; ++role)
+                CK(cudaMemcpyAsync(dst + (size_t) i * l.blob + l.tr[role], src_of(e, role), role == 2 ? db : gb,
+                                     cudaMemcpyHostToDevice, cs));
+            ++direct;
+        }
+        if (count) sst().streamed_dma += direct;
+        if (via.empty()) return true;
+        const double tc = now_s();
+        {
+            std::unique_lock<std::mutex> lk(pp_lane_mu, std::defer_lock);
+            if (pp_live.load(std::memory_order_relaxed)) lk.lock();   // (HY4_PP: the two stages share the lane)
+            lane->parallel_for((int) via.size() * 3, [&](int it) {
+                const int i = via[(size_t) (it / 3)], role = it % 3;
+                std::memcpy(bounce + (size_t) i * l.blob + l.tr[role], src_of(u[i], role), role == 2 ? db : gb);
+            });
+        }
+        if (count) sst().stream_ms += (now_s() - tc) * 1e3;
+        if ((int) via.size() == np) {   // (all of it: one copy, as before)
+            CK(cudaMemcpyAsync(dst, bounce, (size_t) np * l.blob, cudaMemcpyHostToDevice, cs));
+            return true;
+        }
+        for (int i : via)
+            CK(cudaMemcpyAsync(dst + (size_t) i * l.blob, bounce + (size_t) i * l.blob, l.blob, cudaMemcpyHostToDevice, cs));
+        return true;
+    }
+
     // A prompt chunk's experts that are not in VRAM, streamed: the ones the chunk uses, in passes of kStage, each pass
     // copied from the model's file into the pinned bounce (the CPU lane's threads) and on to the GPU's staging slots in
     // one copy, its sets run there and added to latout
@@ -8509,6 +8670,7 @@ struct Model::Impl {
         const CpuExperts& cx = l.cex;
         const size_t gb = cx.g_stride, db = cx.d_stride;
         if (!share && stream_pipe() && u.size() > (size_t) sc / 2) return streamed_pipe(l, gp, T, u, err);
+        const std::shared_ptr<const DmaRuns> dr = share ? nullptr : dma_get();
         for (size_t p0 = 0; p0 < u.size(); p0 += (size_t) sc) {
             const int np = (int) std::min(u.size() - p0, (size_t) sc);
             if (share && tp_ps_on && l.ps_mem) {
@@ -8527,7 +8689,7 @@ struct Model::Impl {
                                  np, runs.size(), l.il);
                     tp_ps_reported = true;
                 }
-            } else {
+            } else if (share) {   // (the lane's pool is one caller's: a member's own threads)
                 const double tc = now_s();
                 auto copy = [&](int it) {
                     const int i = it / 3, role = it % 3, e = u[p0 + (size_t) i];
@@ -8535,25 +8697,20 @@ struct Model::Impl {
                     const uint8_t* src = role == 0 ? cx.G((size_t) e) : role == 1 ? cx.U((size_t) e) : cx.D((size_t) e);
                     std::memcpy(dst, src, role == 2 ? db : gb);
                 };
-                if (share) {   // (the lane's pool is one caller's: a member's own threads)
-                    std::atomic<int> next{0};
-                    std::vector<std::thread> th;
-                    // (the lane's cores shared out over the members, kShareThreads at least: the copies are bound by the
-                    //  RAM's speed, and 8 a member was a sixth of the lane's rate on 2 of 3 Tesla V100s of a 40-core PC)
-                    const int nth = std::max(kShareThreads, (lane ? lane->threads() + 1 : 0) / std::max(1, tp));
-                    for (int w = 0; w < std::min(nth, np * 3); ++w)
-                        th.emplace_back([&] {
-                            for (int it; (it = next.fetch_add(1)) < np * 3;) copy(it);
-                        });
-                    for (auto& t : th) t.join();
-                } else {
-                    std::unique_lock<std::mutex> lk(pp_lane_mu, std::defer_lock);
-                    if (pp_live.load(std::memory_order_relaxed)) lk.lock();   // (HY4_PP: the two stages share the lane)
-                    lane->parallel_for(np * 3, copy);
-                }
+                std::atomic<int> next{0};
+                std::vector<std::thread> th;
+                // (the lane's cores shared out over the members, kShareThreads at least: the copies are bound by the
+                //  RAM's speed, and 8 a member was a sixth of the lane's rate on 2 of 3 Tesla V100s of a 40-core PC)
+                const int nth = std::max(kShareThreads, (lane ? lane->threads() + 1 : 0) / std::max(1, tp));
+                for (int w = 0; w < std::min(nth, np * 3); ++w)
+                    th.emplace_back([&] {
+                        for (int it; (it = next.fetch_add(1)) < np * 3;) copy(it);
+                    });
+                for (auto& t : th) t.join();
                 if (!own_ids) sst().stream_ms += (now_s() - tc) * 1e3;
-                CK(cudaMemcpyAsync(gp.stage + (size_t) stage_base * l.blob, bounce,
-                                   (size_t) np * l.blob, cudaMemcpyHostToDevice, s));
+                CK(cudaMemcpyAsync(gp.stage + (size_t) stage_base * l.blob, bounce, (size_t) np * l.blob, cudaMemcpyHostToDevice, s));
+            } else {
+                if (!stage_pass(l, u.data() + p0, np, bounce, gp.stage, s, dr.get(), true, err)) return false;
             }
             stage_slots_for_copy(pmap_h, ne, u.data() + p0, np, stage_base);
             CK(cudaMemcpyAsync(gp.pmap, pmap_h, sizeof(int) * ne, cudaMemcpyHostToDevice, s));
@@ -8598,40 +8755,28 @@ struct Model::Impl {
             if (!gp.alloc(gp.pmap2, (size_t) ne, err)) return false;
         }
         if (S.h_pmap2 == nullptr) CK(cudaMallocHost(&S.h_pmap2, sizeof(int) * ne));
-        const CpuExperts& cx = l.cex;
-        const size_t gb = cx.g_stride, db = cx.d_stride;
+        const std::shared_ptr<const DmaRuns> dr = dma_get();
         const int npass = (int) ((u.size() + half - 1) / half);
-        auto fill = [&](int p) {   // (pass p's experts into its half of the bounce, on the lane's threads)
+        auto fill = [&](int p) -> bool {   // (pass p's experts into its half of the bounce, on the lane's threads)
             const int b = p & 1;
             const size_t p0 = (size_t) p * half;
             const int np = (int) std::min(u.size() - p0, (size_t) half);
             uint8_t* bounce = S.h_stage + (size_t) b * half * l.blob;
-            const double tc = now_s();
-            {
-                std::unique_lock<std::mutex> lk(pp_lane_mu, std::defer_lock);
-                if (pp_live.load(std::memory_order_relaxed)) lk.lock();   // (HY4_PP: the two stages share the lane)
-                lane->parallel_for(np * 3, [&](int it) {
-                    const int i = it / 3, role = it % 3, e = u[p0 + (size_t) i];
-                    uint8_t* dst = bounce + (size_t) i * l.blob + l.tr[role];
-                    const uint8_t* src = role == 0 ? cx.G((size_t) e) : role == 1 ? cx.U((size_t) e) : cx.D((size_t) e);
-                    std::memcpy(dst, src, role == 2 ? db : gb);
-                });
-            }
-            sst().stream_ms += (now_s() - tc) * 1e3;
             CK(cudaStreamWaitEvent(gp.cs, gp.ev_used[b], 0));   // (its slots: the sets two passes back done)
-            CK(cudaMemcpyAsync(gp.stage + (size_t) b * half * l.blob, bounce, (size_t) np * l.blob,
-                               cudaMemcpyHostToDevice, gp.cs));
+            if (!stage_pass(l, u.data() + p0, np, bounce, gp.stage + (size_t) b * half * l.blob, gp.cs, dr.get(), true, err))
+                return false;
             CK(cudaEventRecord(gp.ev_in[b], gp.cs));
+            return true;
         };
         CK(cudaEventSynchronize(gp.ev_in[0]));
-        fill(0);
+        if (!fill(0)) return false;
         for (int p = 0; p < npass; ++p) {
             const int b = p & 1;
             const size_t p0 = (size_t) p * half;
             const int np = (int) std::min(u.size() - p0, (size_t) half);
             if (p + 1 < npass) {
                 CK(cudaEventSynchronize(gp.ev_in[b ^ 1]));   // (that half's bounce: its last copy done)
-                fill(p + 1);
+                if (!fill(p + 1)) return false;
             }
             int* ph = b ? S.h_pmap2 : S.h_pmap;
             int* pd = b ? gp.pmap2 : gp.pmap;
@@ -11415,6 +11560,7 @@ struct Model::Impl {
         st.cpu_ms += s1.cpu_ms;
         st.streamed += s1.streamed;
         st.stream_ms += s1.stream_ms;
+        st.streamed_dma += s1.streamed_dma;
         s1 = Stats();
         for (int k = 0; k < ok_n; ++k) {   // (the serial loop's end and st.tokens: the chunks seen done)
             end = cp0[(size_t) k] + cT[(size_t) k];
@@ -13025,6 +13171,12 @@ void Model::idle() {
     // (HY4_KV_GROW: the cache's room past the conversation and kGrowRoom more positions lent to experts)
     if (m->grow_any() && !m->grow_set(m->end + Impl::kGrowRoom, err))
         std::fprintf(stderr, "maya-hy4: HY4_KV_GROW: %s\n", err.c_str());
+}
+
+bool Model::settle(double max_s) {
+    const double t0 = now_s();
+    while (m->placing.load() && now_s() - t0 < max_s) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    return !m->placing.load();
 }
 
 int Model::vocab() const { return m->g.n_vocab; }

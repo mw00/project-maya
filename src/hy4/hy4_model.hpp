@@ -103,6 +103,7 @@ struct Stats {
     double cpu_ms = 0;                       // the CPU lane's time
     int64_t streamed = 0;                    // experts a prompt's chunks copied to the GPUs (not in VRAM)
     double stream_ms = 0;                    // ... their copies into the pinned bounce
+    int64_t streamed_dma = 0;                // ... of them DMA'd from the model file's registered pages (HY4_STREAM_DMA)
 };
 
 class Model {
@@ -150,6 +151,9 @@ public:
     /// Between requests: HY4_HOT moves the experts in VRAM to what the scores call for (the answers' routing) - the
     /// only place it moves them, so an answer runs on one placement; nothing where it is off
     void idle();
+    /// Wait (max_s at most) for the load's background work on the CPU lane's experts - their reads into memory and
+    /// HY4_STREAM_DMA's registration - to end; true: ended.  For timings that start on a settled engine
+    bool settle(double max_s);
     /// Page-lock a host buffer the logits go to (the copies then run at the link's speed, not through the driver's
     /// staging); unpin it before it is freed.  false: left as it was
     static bool pin(void* p, size_t bytes);

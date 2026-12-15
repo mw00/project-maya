@@ -2432,6 +2432,12 @@ int main(int argc, char** argv) {
     // (page-locked: with the output head over several GPUs each one copies its rows' logits straight into it)
     const bool lg_pinned = hy4::Model::pin(logits.data(), logits.size() * sizeof(float));
     (void) lg_pinned;
+    if (const char* sw = std::getenv("HY4_SETTLE"); sw && std::atoi(sw) != 0) {   // (timings on a settled engine)
+        const double ts = now();
+        const bool done = m.settle(600.0);
+        std::fprintf(stderr, "maya-hy4: the load's background work %s in %.1f s (HY4_SETTLE)\n", done ? "ended" : "still running",
+                     now() - ts);
+    }
     const double t0 = now();
     if (!m.forward(ids.data(), (int) ids.size(), 0, 1, logits.data(), err)) {
         std::fprintf(stderr, "maya-hy4: %s\n", err.c_str());
@@ -2440,8 +2446,8 @@ int main(int argc, char** argv) {
     const double t1 = now();
     std::fprintf(stderr, "prompt: %zu tokens in %.2f s (%.1f tok/s)", ids.size(), t1 - t0, ids.size() / (t1 - t0));
     if (m.stats().streamed > 0)
-        std::fprintf(stderr, "; %lld experts streamed, %.0f ms of copies into the bounce", (long long) m.stats().streamed,
-                     m.stats().stream_ms);
+        std::fprintf(stderr, "; %lld experts streamed (%lld from the file's pages), %.0f ms of copies into the bounce",
+                     (long long) m.stats().streamed, (long long) m.stats().streamed_dma, m.stats().stream_ms);
     std::fprintf(stderr, "\n");
     std::vector<int> out;
     int64_t pos = (int64_t) ids.size();
