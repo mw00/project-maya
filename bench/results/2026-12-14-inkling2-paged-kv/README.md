@@ -30,3 +30,16 @@ Whole-prefix VRAM remaps took 4–5 ms for the seven long conversations. The pre
 Cold first-token latency for the 130,864-token conversation was 35.67 s. The cold runs at 63–66K tokens took 15.04–16.29 s. The largest individual spill moved 2,218 MiB and took 877 ms.
 
 Between 500 ms GPU samples, the minimum reported free VRAM was 1,032 MiB per card. GPU 0 peaked at 83 °C and GPU 1 at 66 °C. Neither GPU reported a thermal slowdown in those samples. The engine stayed up throughout the run.
+
+## Sampled decode deployment check
+
+A later paired replay on the same host compared engine `9a7539c5` with `5a9392be` using `IK2_PIPE_CAND=1` and `IK2_PIPE_ASYNC=1`. Both runs used four pipeline slots, 4 MiB KV pages, and a 1,048,576-token context limit per slot.
+
+The client primed four independent 2,030-token conversations with a short code review prompt. It then submitted the same four cached continuations concurrently in each run. Each continuation added 32 prompt tokens and generated 128 output tokens at temperature 0.7, top-k 32, and top-p 0.95. Seeds 78891 through 78894 were paired by conversation.
+
+| Build | Generated tokens | Batch wall time | Aggregate output |
+| --- | ---: | ---: | ---: |
+| Full-logit transfers and round-based synchronization | 512 | 5.817 s | 88.02 tok/s |
+| Compact candidates and per-slot completion | 512 | 5.109 s | 100.21 tok/s |
+
+All four sampled replies matched by SHA-256. The combined changes increased throughput by 13.85% in this single paired run.
