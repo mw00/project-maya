@@ -410,3 +410,66 @@ class Maya1214FirstAndRecommended(unittest.TestCase):
 
 
 GGUF_MODEL = maya.ds4_gguf_model
+
+
+class RevisionFallback(unittest.TestCase):
+    """A third-party publisher rewrote its repo's history (unsloth, 15 Dec 2026): the pinned revision answers 404.  The
+    downloader takes the same path from main only when the Hub names the pinned size and sha256 there; else it stops
+    before any byte is downloaded.  The owner's own repo never falls back."""
+
+    def entry(self, repo="unsloth/DeepSeek-V4.1-Flash-1214-GGUF"):
+        return {"repo": repo, "revision": "a" * 40, "folder": "UD-IQ1_S", "files": {"f-00002-of-00005.gguf": 1000},
+                "sha256": {"f-00002-of-00005.gguf": "b" * 64}, "about": "x", "download_gb": 1e-6}
+
+    def heads(self, main_size=1000, main_sha="b" * 64, pinned=404):
+        asked = []
+
+        def head(url, token=None):
+            asked.append(url)
+            if "/resolve/main/" in url:
+                return 302, {"x-linked-size": str(main_size), "x-linked-etag": f'"{main_sha}"'}
+            return pinned, {"x-error-code": "EntryNotFound"} if pinned == 404 else {}
+        return head, asked
+
+    def run_offer(self, m, head):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        s = tmp / "f-00002-of-00005.gguf"
+        got = {}
+
+        def fetch(mm, shards, missing, urls):
+            got["urls"] = dict(urls)
+            for f in missing:
+                f.write_bytes(b"x" * 1000)
+        a = SimpleNamespace(_download_confirmed={(str(tmp), (s.name,))}, download_model=True, yes=True)
+        with patch.object(maya, "hf_head", side_effect=head), patch.object(maya, "fetch_files", side_effect=fetch), \
+                patch.object(maya.shutil, "which", return_value="/usr/bin/curl"), \
+                patch.object(maya, "sha256_checked", return_value=True):
+            r = maya.offer_download(a, "q", tmp, [s], m)
+        return r, got, s
+
+    def test_same_bytes_on_main_accepted(self):
+        head, asked = self.heads()
+        r, got, s = self.run_offer(self.entry(), head)
+        self.assertTrue(r)
+        self.assertIn("/resolve/main/UD-IQ1_S/f-00002-of-00005.gguf", got["urls"][s])
+
+    def test_changed_bytes_refused_before_any_download(self):
+        for kw in ({"main_sha": "c" * 64}, {"main_size": 999}):
+            with self.subTest(**kw):
+                head, asked = self.heads(**kw)
+                with self.assertRaises(SystemExit):
+                    self.run_offer(self.entry(), head)
+
+    def test_pinned_revision_there_no_fallback(self):
+        head, asked = self.heads(pinned=302)
+        r, got, s = self.run_offer(self.entry(), head)
+        self.assertIn("/resolve/" + "a" * 40 + "/", got["urls"][s])
+        self.assertFalse(any("/resolve/main/" in u for u in asked))
+
+    def test_owner_repo_never_falls_back(self):
+        head, asked = self.heads()
+        m = self.entry(repo="peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF")
+        r, got, s = self.run_offer(m, head)
+        self.assertEqual(asked, [])   # (not even asked: a missing revision there stays the download's own error)
+        self.assertIn("/resolve/" + "a" * 40 + "/", got["urls"][s])
