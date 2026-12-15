@@ -38,6 +38,9 @@ experimental RX 9060 XT (`gfx1200`), RX 6700 XT (`gfx1031`), RX 6800 / 6900 (`gf
 | | EXL3 3.5 bpw (LibertAIDAI) | 461 ¹ | 280 | **320** | NVIDIA, AMD (x86-64) |
 | | Abliterated Mix-128G (orcarouter) | 275 ¹ | 114 | **128** | NVIDIA, AMD |
 | | Abliterated Mix-256G (orcarouter) | 397 ¹ | 236 | **256** | NVIDIA, AMD |
+| **DeepSeek-V4.1-Flash-1214** | UD-IQ1_M (unsloth) | 301 ¹ | 140 | **160** | NVIDIA, AMD |
+| | UD-IQ3_S (unsloth) | 424 ¹ | 263 | **288** | NVIDIA, AMD |
+| | UD-Q8_K_XL (unsloth) | 467 ¹ | 306 | **384** | NVIDIA, AMD |
 | **MiniMax-M3.1-Flash** | Maya-XS | 93 | 100 | **128** | NVIDIA, AMD |
 | | Maya-S | 122 | 130 | **160** | NVIDIA, AMD |
 | | EXL3 3.5 bpw (Mia-AiLab) | 197 | 250 | **256** | NVIDIA, AMD |
