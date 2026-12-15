@@ -794,6 +794,11 @@ struct Model::Impl {
     // kernel that sets a flag the host polls (else three copies and an event), the lane's sum added from the host's
     // buffer itself (else copied to the GPU first)
     const bool route_pub = nv_switch("HY4_ROUTE_PUB");
+    // HY4_LANE_NO_SUM (AMD, Intel: not measured, off): a token window's layer whose experts are all in VRAM goes on without the
+    // lane's sum - all zeros then.  x + 0 has x's bits but for x = -0, which the sum turned into +0: the next GEMV, of
+    // quantized weights, reads its input as int8 rows (q8_kernel: a block's scale from |x|, the code round(x / scale)), where
+    // both are the code 0
+    const bool lane_no_sum = nv_switch("HY4_LANE_NO_SUM");
     // (HY4_PP: a pipelined forward in flight - both stages' threads call into the CPU lane: pp_lane_mu serialises
     //  lane->parallel_for and cpu_experts, which upstream otherwise calls from the one engine thread)
     std::atomic<bool> pp_live{false};
@@ -9699,8 +9704,9 @@ struct Model::Impl {
                     S.route_side = -1;
                     q4x_trial();
                 } else {
+                    const bool none = lane_no_sum && T <= W && !three.on && S.lane_entries.empty();
                     const double tc = now_s();
-                    {
+                    if (!none) {
                         std::unique_lock<std::mutex> lk(pp_lane_mu, std::defer_lock);
                         if (pp_live.load(std::memory_order_relaxed)) lk.lock();   // (HY4_PP: the two stages share the lane)
                         cpu_experts(*lane, l.cex, S.lane_entries, S.h_lat, T, S.h_cpu);
@@ -9713,9 +9719,9 @@ struct Model::Impl {
                     S.route_side = -1;
                     sst().cpu_experts += (int64_t) S.lane_entries.size();
                     q4x_trial();
-                    if (route_pub && T <= W) {
+                    if (!none && route_pub && T <= W) {
                         k::add(gp.latout, S.h_cpu, (size_t) T * lat, s);
-                    } else {
+                    } else if (!none) {
                         CK(cudaMemcpyAsync(gp.cpo, S.h_cpu, sizeof(float) * T * lat, cudaMemcpyHostToDevice, s));
                         k::add(gp.latout, gp.cpo, (size_t) T * lat, s);
                     }
