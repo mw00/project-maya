@@ -352,8 +352,8 @@ int pack_info(const std::string& dir, const std::string& profile_path, const Ker
             b_engram += (double) x.bytes;
             if (ends_with(name, ".weight")) eg_types.insert(x.dtype);
             if (ends_with(name, ".weight") && x.dtype != "Q6_K" && x.dtype != "Q5_K" && x.dtype != "IQ4_NL" &&
-                x.dtype != "MXFP8" && x.dtype != "F8_E4M3")
-                bad("an Engram table in " + x.dtype + " (the reader takes Q6_K, Q5_K, IQ4_NL, MXFP8 or FP8)");
+                x.dtype != "MXFP8" && x.dtype != "F8_E4M3" && x.dtype != "Q8_0" && x.dtype != "Q4_K")
+                bad("an Engram table in " + x.dtype + " (the reader takes Q4_K, Q8_0, Q6_K, Q5_K, IQ4_NL, MXFP8 or FP8)");
             continue;
         }
         if (name == "embed.weight") {   // the token embedding: pinned RAM, decoded to BF16 rows at the load
