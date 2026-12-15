@@ -153,6 +153,11 @@ class Need(unittest.TestCase):
         self.assertEqual(len(miss), 1)
         self.assertIn("INT4 (U8)", miss[0])
         self.assertIn("47 / 48", miss[0])
+        self.assertIn("DeepSeek-V4.1-Flash-1214", miss[0])   # (a 1214 quant needs 1214's tables, not 1017's)
+
+    def test_missing_engram_tables_name_both_checkpoints(self):
+        miss = pack.need(need_st(**{"layers.0.engram.embed.weight": None}), self.T)
+        self.assertTrue(any("DeepSeek-V4.1-Flash-1017" in x and "1214" in x for x in miss), miss)
 
 
 def experts(order: str, n: int = 3, sizes=(100, 10, 10)) -> FakeSt:
@@ -491,6 +496,7 @@ class VisionBf16(unittest.TestCase):
             line = pack.vision_bf16(s, m, m.parent / "vision")
             self.assertIn("WARNING", line)
             self.assertIn(pack.SHARD1, line)
+            self.assertIn("DeepSeek-V4.1-Flash-1214-Maya-GGUF", line)   # (1214's tower is not 1017's shard 1)
             self.assertEqual(s.t["vision.patch_embed.proj.weight"][1], "F16")
 
     def test_a_bf16_tower_is_left_alone(self):
