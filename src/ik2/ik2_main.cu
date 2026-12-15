@@ -31,6 +31,7 @@
 #include "ik2_kernels.cuh"
 #ifdef MAYA_IK2_KV_PAGES
 #include "ik2_kv_pages.hpp"
+#include "ik2_kv_admission.hpp"
 #endif
 #include "ik2_lane.hpp"
 #include "ik2_off.cuh"
@@ -16117,6 +16118,8 @@ int main(int argc, char** argv) {
     const bool layer_pipeline = paged_kv && g_par > 1;
     const char* share_setting = getenv("IK2_KV_SHARE_PREFIX");
     const bool share_kv_prefix = layer_pipeline && !abl::loaded && share_setting && std::atoi(share_setting);
+    const char* grow_setting = getenv("IK2_KV_RESERVE_GROW");
+    const bool grow_kv = layer_pipeline && grow_setting && std::atoi(grow_setting);
     if (paged_kv) {
         const char* pages_setting = getenv("IK2_KV_PAGE_MIB");
         const int page_mib = pages_setting ? std::atoi(pages_setting) : 16;
@@ -19670,6 +19673,7 @@ int main(int argc, char** argv) {
                 bool abl = false;           // --ablate: this request projects the direction out (GEN ablate=, else the default)
                 size_t p0 = 0;
                 int cached = 0, n_out = 0, tok = -1;
+                int kv_ready = 0;           // first position without allocated KV
                 double t0 = 0, t1 = 0;
                 bool cancel = false;
                 bool first_stage_queued = false;
@@ -19910,8 +19914,10 @@ int main(int argc, char** argv) {
                         hist.swap(S.hist);
                         hist_sig.swap(S.sig);
                     }
-                    if (!paged_prepare((int) r.ids.size() + std::max(0, r.max_new), stash.end()))
+                    const int reserve = (int) r.ids.size() + (grow_kv ? 0 : std::max(0, r.max_new));
+                    if (!paged_prepare(reserve, stash.end()))
                         die("layer-local pipeline could not back an admitted request");
+                    r.kv_ready = paged_ready_pos;
                 }
 #endif
                 if (L < S.hist.size() || L == r.ids.size()) {
@@ -20009,7 +20015,50 @@ int main(int argc, char** argv) {
                 waiting.push_back(std::move(r));
             };
 #ifdef MAYA_IK2_KV_PAGES
+            auto safe_kv_growth = [&](const Req& request, int pos) {
+                using ik2::kv_pages::Claim;
+                const bool incoming = request.slot < 0;
+                const auto prefix = incoming && share_kv_prefix ? pipeline_prefix(request) : PipelinePrefix{stash.end()};
+                std::array<std::vector<unsigned>, 2> owners{
+                    std::vector<unsigned>(kv_pools[0].capacity()), std::vector<unsigned>(kv_pools[1].capacity())};
+                std::vector<Claim> claims;
+                claims.reserve(act.size() + incoming);
+                auto add_claim = [&](const Req& r, int wanted) {
+                    const bool fresh = r.slot < 0;
+                    const unsigned bit = 1u << claims.size();
+                    Claim claim;
+                    for (size_t i = 0; i < kv_live.size(); ++i) {
+                        if (!kv_live[i]) continue;
+                        const int d = kv_owner[i];
+                        const auto& pool = kv_pools[d];
+                        const size_t bytes = (size_t) prefix.pos * kv_row_bytes;
+                        size_t mapped = 0;
+                        const ik2::kv_pages::Pages* physical = nullptr;
+                        if (!fresh) {
+                            physical = &slot_ranges(r.slot)[i]->pages();
+                            mapped = physical->size();
+                        } else if (prefix.active) {
+                            physical = &slot_ranges(prefix.active->slot)[i]->pages();
+                            mapped = bytes / pool.bytes();
+                        } else if (prefix.parked != stash.end() && !prefix.parked->in_ram) {
+                            physical = &prefix.parked->full_pages[i];
+                            mapped = prefix.pos == prefix.parked->pos ? pool.count(bytes) : bytes / pool.bytes();
+                        }
+                        for (size_t j = 0; j < mapped; ++j) owners[d][(*physical)[j]] |= bit;
+                        const size_t reserving = std::max(mapped, pool.count((size_t) wanted * kv_row_bytes));
+                        const size_t maximum = pool.count((r.ids.size() + std::max(0, r.max_new)) * kv_row_bytes);
+                        claim.new_pages[d] += reserving - mapped;
+                        claim.remaining[d] += maximum - reserving;
+                    }
+                    claims.push_back(claim);
+                };
+                for (const auto& r : act)
+                    if (r.phase != 3) add_claim(r, &r == &request ? pos : 0);
+                if (incoming) add_claim(request, pos);
+                return ik2::kv_pages::safe_completion_order(claims, owners);
+            };
             auto pipeline_can_admit = [&](const Req& incoming) {
+                if (grow_kv) return safe_kv_growth(incoming, (int) incoming.ids.size());
                 const auto [source, active, pos] = share_kv_prefix ? pipeline_prefix(incoming)
                                                                  : PipelinePrefix{stash.end()};
                 for (int d = 0; d < 2; ++d) {
@@ -20046,6 +20095,26 @@ int main(int argc, char** argv) {
                 }
                 return true;
             };
+            auto writer_needs_row = [&](const Req& r) {
+                return !r.cancel && r.n_out + 1 < r.max_new &&
+                       std::find(eos_ids.begin(), eos_ids.end(), r.tok) == eos_ids.end();
+            };
+            auto writer_has_row = [&](const Req& r) {
+                return !grow_kv || (int) sh[r.slot].hist.size() < r.kv_ready || !writer_needs_row(r);
+            };
+            auto grow_writers = [&]() {
+                if (!grow_kv) return;
+                // Grow between launches. An unbacked writer retains its next token
+                // until a safe completion order permits another page.
+                for (auto& r : act) {
+                    if (r.phase != 2 || writer_has_row(r)) continue;
+                    const int needed = (int) sh[r.slot].hist.size() + 1;
+                    if (!safe_kv_growth(r, needed)) continue;
+                    bind_slot(M, r.slot);
+                    if (!paged_prepare(needed, stash.end())) die("could not grow a reserved writer's KV");
+                    r.kv_ready = paged_ready_pos;
+                }
+            };
 #endif
             const int pipe_prompt_rows = getenv("IK2_PIPE_PREFILL_ROWS")
                 ? std::max(128, std::atoi(getenv("IK2_PIPE_PREFILL_ROWS"))) : 2048;
@@ -20068,6 +20137,7 @@ int main(int argc, char** argv) {
                     if (r.phase == 2) ++writers;
                 const double until = now() + decode_budget;
                 auto submit = [&](Req& r) {
+                    if (!writer_has_row(r)) return;
                     if (const char* reason = emit_writer_token(r)) {
                         finished.emplace_back(&r, reason);
                         return;
@@ -20173,6 +20243,9 @@ int main(int argc, char** argv) {
                         ++it;
                     }
                 }
+#ifdef MAYA_IK2_KV_PAGES
+                grow_writers();
+#endif
                 // Rotate prompt passes across the pipeline's readers. Each reader
                 // can make progress while a different request's decode fills GPU 0.
                 bool did_prefill = false;
@@ -20205,8 +20278,7 @@ int main(int argc, char** argv) {
                             // while GPU 1 consumes the prompt on its own work stream.
                             g_pfx_pass = false;
                             for (auto& writer : act) {
-                                if (writer.phase != 2 || writer.cancel || writer.n_out + 1 >= writer.max_new ||
-                                    std::find(eos_ids.begin(), eos_ids.end(), writer.tok) != eos_ids.end())
+                                if (writer.phase != 2 || !writer_needs_row(writer) || !writer_has_row(writer))
                                     continue;
                                 pipeline_stage(M, writer.slot, true, writer.tok, (int) sh[writer.slot].hist.size(), OutMode::kNone);
                                 writer.first_stage_queued = true;
@@ -20243,6 +20315,7 @@ int main(int argc, char** argv) {
                     ? prefill_s * (double) par_decode_pct / (double) (100 - par_decode_pct)
                     : 0.0;
 #ifdef MAYA_IK2_KV_PAGES
+                if (did_prefill) grow_writers();
                 if (async_pipeline) {
                     pipeline_decode(did_prefill, decode_budget);
                     g_wd_busy = !act.empty();
@@ -20258,6 +20331,9 @@ int main(int argc, char** argv) {
                     std::sort(rows.begin(), rows.end(), [](const Req* a, const Req* b) { return a->slot < b->slot; });
                     std::vector<Req*> go;
                     for (Req* r : rows) {
+#ifdef MAYA_IK2_KV_PAGES
+                        if (!writer_has_row(*r)) continue;
+#endif
                         if (const char* reason = emit_writer_token(*r)) {
                             done_line(*r, reason);
                             r->phase = 3;

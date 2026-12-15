@@ -1,4 +1,5 @@
 #include "ik2_kv_pages.hpp"
+#include "ik2_kv_admission.hpp"
 
 namespace {
 void expect(bool valid, const char* message) {
@@ -13,6 +14,23 @@ unsigned char read_byte(ik2::kv_pages::Range& range, size_t offset) {
     unsigned char value;
     runtime(cudaMemcpy(&value, range.data() + offset, 1, cudaMemcpyDeviceToHost));
     return value;
+}
+
+void test_completion_order() {
+    using ik2::kv_pages::Claim;
+    using ik2::kv_pages::safe_completion_order;
+    std::array<std::vector<unsigned>, 2> owners{{{1, 2, 3, 0}, {1, 2, 3, 0}}};
+    const Claim first{{1, 1}, {0, 0}}, second{{2, 2}, {0, 0}};
+    expect(safe_completion_order({first, second}, owners), "finishing the first request should unblock the second");
+    expect(!safe_completion_order({second, second}, owners), "neither request can finish");
+    expect(!safe_completion_order({first, {{3, 3}, {0, 0}}}, owners), "a shared page survives the first retirement");
+
+    owners = {{{1, 0}, {2, 0}}};
+    const Claim needs_right{{0, 2}, {0, 0}}, needs_left{{2, 0}, {0, 0}};
+    expect(!safe_completion_order({needs_right, needs_left}, owners),
+           "a completion must have capacity on both GPUs at once");
+    expect(!safe_completion_order({{{1, 1}, {2, 0}}}, owners), "a new reservation exceeded free pages");
+    expect(safe_completion_order({{{0, 0}, {1, 1}}}, owners), "an immediately complete request should fit");
 }
 
 void test_branches(int device) {
@@ -57,6 +75,7 @@ void test_branches(int device) {
 }  // namespace
 
 int main() {
+    test_completion_order();
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) return 77;
     ik2::kv_pages::check(cuInit(0), "initialize CUDA driver");
