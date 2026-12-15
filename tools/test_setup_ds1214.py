@@ -125,6 +125,20 @@ class DeepSeek1214ManifestAndPins(unittest.TestCase):
         src = (ROOT / "maya.py").read_text(encoding="utf-8")
         self.assertNotIn("dense Q8_0, n-gram", src)
 
+    def test_model_step_names_the_1214_checkpoint(self):
+        """Step 5's heading and line name the checkpoint set up (1214), not 1017's."""
+        said = []
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        for about, want in ((f"{maya.DS4_1214} Maya-XS, Maya's quant", maya.DS4_1214), ("unsloth's GGUF", maya.DS4)):
+            said.clear()
+            m = {"about": about, "format": "ds4-gguf", "folder": "Maya-XS", "files": {}, "sha256": {}}
+            with patch.object(maya, "step", side_effect=lambda n, t: said.append(t)), \
+                    patch.object(maya, "ok", side_effect=lambda t: said.append(t)):
+                maya.ds4_model_step(SimpleNamespace(), d, m)
+            self.assertEqual(said[0], f"the model ({want})")
+            self.assertTrue(said[1].startswith(f"{want} (Maya-XS)"), said[1])
+
     def test_fill_ds1214_pins_fills_lfs_and_small_json_files(self):
         man = json.loads(maya.DS4_1214_MANIFEST.read_text(encoding="utf-8"))
         sha, smalls, http_get = _fake_hub_http(man)
