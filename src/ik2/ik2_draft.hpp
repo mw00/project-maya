@@ -49,6 +49,10 @@ void fold(Drafter* d, const uint16_t* lm_f16, int n_rows);
 /// ... through the head kept as planar Q8_0 (set_head_q8's form), read a chunk at a time: the same fold as through
 /// its FP16 copy, without the copy.
 void fold_q8(Drafter* d, const int8_t* q8, const uint16_t* q8d, int n_rows);
+#ifdef MAYA_USE_HIP
+/// ... through the head kept as quantized blocks (e.g. Q6_K), decoded a chunk at a time: no FP16 head copy.
+void fold_raw(Drafter* d, int type, const uint8_t* raw, int n_rows);
+#endif
 /// The context caches for positions pos0 .. pos0 + m - 1 from tap rows r0 .. r0 + m - 1 (taps [8][ld][C] F32).
 void write_context(Drafter* d, const float* taps, int ld, int r0, int m, int pos0);
 /// f_rnn from tap row `row`.
@@ -79,6 +83,10 @@ int vocab_size(const Drafter* d);
 /// The base logits through the target's head kept as planar Q8_0 (int8 [n_rows][C], FP16 scales [n_rows][C / 32]):
 /// propose's lm_f16 is not read then (the FP16 copy is fold()'s only).
 void set_head_q8(Drafter* d, const int8_t* q8, const uint16_t* q8d);
+#ifdef MAYA_USE_HIP
+/// The base logits through the target's quantized output head directly (e.g. Q6_K), without an FP16 copy.
+void set_head_raw(Drafter* d, int type, const uint8_t* raw);
+#endif
 /// propose's mean host time to queue its launches and its wait for them after, ms (a profile).
 void propose_times(double* submit_ms, double* wait_ms);
 /// VRAM it holds, bytes.

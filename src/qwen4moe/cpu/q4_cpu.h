@@ -48,6 +48,7 @@ namespace q4 {
 
 class thread_pool;
 class model;
+struct fitq_matrix_desc;
 
 namespace cpu {
 
@@ -121,12 +122,21 @@ void quantize_act(const lane & ln, act_format fmt, const float * x, int64_t n, i
 
 // A weight matrix as it sits in the GGUF: n_out rows of n_in values of `type`, row r at data + r * rb.
 struct wmat_view {
-    const void * data  = nullptr;
-    uint32_t     type  = 0;
-    int64_t      n_in  = 0;
-    int64_t      n_out = 0;
-    size_t       rb    = 0;
+    const void *             data  = nullptr;
+    uint32_t                 type  = 0;
+    int64_t                  n_in  = 0;
+    int64_t                  n_out = 0;
+    size_t                   rb    = 0;
+    const fitq_matrix_desc * fq    = nullptr;
 };
+
+// FITQ rotated matrix product through the lane's A8 SIMD kernels (rot_in == 1 runs exact FP32).
+void fitq_matmul(const lane & ln, thread_pool * pool, const fitq_matrix_desc & m, const float * x, int64_t xs,
+                 int64_t T, float * y, int64_t ys);
+
+// Direct access to the lane's 16-row FITQ integer strip kernel (for unit tests verifying cross-ISA bit identity).
+void fitq_strip(const lane & ln, int8_t code, const uint8_t * strip_data, int64_t K, const int8_t * a_q,
+                const int32_t * xsum, int64_t nt, int32_t * acc);
 
 // The dot product of one weight row with one activation row of the type's format (a lane type), or with FP32
 // activations through the scalar path (another type that q4_quant decodes; a.x then holds the n floats).

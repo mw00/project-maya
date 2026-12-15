@@ -120,21 +120,50 @@ Q4A_HD uint64_t q4a_kv_row_bytes(uint32_t kv_type, int32_t hd) {
 
 // the page of cell c of the sequence in slot s (-1: none)
 Q4A_HD int32_t q4a_page(const q4a_kv & kv, int32_t s, int32_t c) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 600 && __CUDA_ARCH__ < 700
+    const int32_t * pt = reinterpret_cast<const int32_t *>((uintptr_t) kv.page_tab & ~1ull);
+    return pt[(int64_t) s * kv.max_pages + c / kv.page_cells];
+#else
     return kv.page_tab[(int64_t) s * kv.max_pages + c / kv.page_cells];
+#endif
 }
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 600 && __CUDA_ARCH__ < 700
+// base pointer of KV page p for Pascal hybrid KV (tagged page_tab bit 0, 16-byte header placed right before page_tab
+// so struct q4a_kv and sm_70..120 SASS remain byte-identical)
+Q4A_HD uint8_t * q4a_page_base(const q4a_kv & kv, int32_t p) {
+    if (((uintptr_t) kv.page_tab & 1ull) != 0ull) {
+        const uint64_t * hdr = reinterpret_cast<const uint64_t *>((uintptr_t) kv.page_tab & ~1ull) - 2;
+        if (p >= (int32_t) hdr[1]) {
+            return reinterpret_cast<uint8_t *>(hdr[0]) + (uint64_t) (p - (int32_t) hdr[1]) * kv.page_bytes;
+        }
+    }
+    return kv.pages + (uint64_t) p * kv.page_bytes;
+}
+#endif
 
 // cell c's K row of kv head h: pages + page*page_bytes + k_off + ((c % page_cells)*nkv + h)*row_bytes(kv_type, hd)
 Q4A_HD uint8_t * q4a_k_row(const q4a_kv & kv, int32_t s, int32_t c, int32_t h) {
     const int32_t p = q4a_page(kv, s, c);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 600 && __CUDA_ARCH__ < 700
+    return q4a_page_base(kv, p) + kv.k_off +
+           ((uint64_t) (c % kv.page_cells) * (uint64_t) kv.nkv + (uint64_t) h) * q4a_kv_row_bytes(kv.kv_type, kv.hd);
+#else
     return kv.pages + (uint64_t) p * kv.page_bytes + kv.k_off +
            ((uint64_t) (c % kv.page_cells) * (uint64_t) kv.nkv + (uint64_t) h) * q4a_kv_row_bytes(kv.kv_type, kv.hd);
+#endif
 }
 
 // cell c's V row of kv head h (the same arithmetic at v_off)
 Q4A_HD uint8_t * q4a_v_row(const q4a_kv & kv, int32_t s, int32_t c, int32_t h) {
     const int32_t p = q4a_page(kv, s, c);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 600 && __CUDA_ARCH__ < 700
+    return q4a_page_base(kv, p) + kv.v_off +
+           ((uint64_t) (c % kv.page_cells) * (uint64_t) kv.nkv + (uint64_t) h) * q4a_kv_row_bytes(kv.kv_type, kv.hd);
+#else
     return kv.pages + (uint64_t) p * kv.page_bytes + kv.v_off +
            ((uint64_t) (c % kv.page_cells) * (uint64_t) kv.nkv + (uint64_t) h) * q4a_kv_row_bytes(kv.kv_type, kv.hd);
+#endif
 }
 
 // pool k's pooled key (a row of idim values of kv_type, as llama.cpp's indexer cache holds it: design 3.6): in the
@@ -142,8 +171,13 @@ Q4A_HD uint8_t * q4a_v_row(const q4a_kv & kv, int32_t s, int32_t c, int32_t h) {
 Q4A_HD uint8_t * q4a_pool_key(const q4a_kv & kv, int32_t s, int32_t k, int32_t kp, int32_t idim) {
     const int32_t c0 = k * kp;
     const int32_t p  = q4a_page(kv, s, c0);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 600 && __CUDA_ARCH__ < 700
+    return q4a_page_base(kv, p) + kv.kp_off +
+           (uint64_t) ((c0 % kv.page_cells) / kp) * q4a_kv_row_bytes(kv.kv_type, idim);
+#else
     return kv.pages + (uint64_t) p * kv.page_bytes + kv.kp_off +
            (uint64_t) ((c0 % kv.page_cells) / kp) * q4a_kv_row_bytes(kv.kv_type, idim);
+#endif
 }
 
 // raw key j (0 <= j < kp) of the unfinished pool of a QSA layer in slot s of the state block (3.7): [kp] rows of

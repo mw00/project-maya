@@ -29,6 +29,39 @@
 // ----------------------------------------------------------------------------------------------------------------
 // bodies
 
+struct alignas(16) q4p_f4 {
+    float v[4];
+};
+
+Q4_DEV q4p_f4 q4p_ld_f4(const float * p) {
+#if defined(Q4_GPU_EMU)
+    q4p_f4 out;
+    out.v[0] = p[0];
+    out.v[1] = p[1];
+    out.v[2] = p[2];
+    out.v[3] = p[3];
+    return out;
+#elif defined(Q4_GPU_CUDA)
+    const float4 fv = *reinterpret_cast<const float4 *>(p);
+    return {{ fv.x, fv.y, fv.z, fv.w }};
+#else
+    return *reinterpret_cast<const q4p_f4 *>(p);
+#endif
+}
+
+Q4_DEV void q4p_st_f4(float * p, const q4p_f4 & a) {
+#if defined(Q4_GPU_EMU)
+    p[0] = a.v[0];
+    p[1] = a.v[1];
+    p[2] = a.v[2];
+    p[3] = a.v[3];
+#elif defined(Q4_GPU_CUDA)
+    *reinterpret_cast<float4 *>(p) = make_float4(a.v[0], a.v[1], a.v[2], a.v[3]);
+#else
+    *reinterpret_cast<q4p_f4 *>(p) = a;
+#endif
+}
+
 // The gate, the gated value and the grouped norm of one PLE layer. Grid: one 16-group per (t, s) row of [T][hc], so
 // (T_cap * hc) rows; work-group NT = 16 * (rows per group). A 16-group past the last row computes with k = 0 and
 // stores nothing (rule R5: every lane of the sub-group calls the same shuffles); rows past the step's T are past the
@@ -57,20 +90,23 @@ Q4_DEV void q4k_ple_gate(const q4_item & it, unsigned char * lds, const q4a_ple 
     const float sgn  = sc > 0.0f ? 1.0f : (sc < 0.0f ? -1.0f : 0.0f);
     const float gate = q4x_sigmoid(sgn * mag);
 
-    // gated = value * gate, in the segments of the canonical dot, so that the norm below reads the same lanes
-    const int lr = q4_seg_len(n);
+    // gated = value * gate, accumulating ss = dot(gated, gated) in registers in the exact canonical segment order
+    const int lr     = q4_seg_len(n);
+    float     ss_acc = 0.0f;
     for (int seg = lanes; seg * lr < n; seg += 16) {
         const int e1 = seg * lr + lr < n ? seg * lr + lr : n;
         for (int e = seg * lr; e < e1; ++e) {
-            gd[e] = vl[e] * gate;
+            const float gv = vl[e] * gate;
+            gd[e]          = gv;
+            ss_acc         = q4x_fma(gv, gv, ss_acc);
         }
     }
 
     // the grouped RMS norm of 4.4 over the stream: the canonical dot of the gated row with itself, then x * scale * w
-    const float ss    = q4_dot16(it, gd, gd, n);
-    const float mean  = ss / (float) a.n_embd;
-    const float scale = 1.0f / q4_sqrtf(mean + a.eps);
-    const float * w   = a.norm_w + (int64_t) s * a.n_embd;
+    const float   ss    = q4_sum16(it, ss_acc);
+    const float   mean  = ss / (float) a.n_embd;
+    const float   scale = 1.0f / q4_sqrtf(mean + a.eps);
+    const float * w     = a.norm_w + (int64_t) s * a.n_embd;
     for (int seg = lanes; seg * lr < n; seg += 16) {
         const int e1 = seg * lr + lr < n ? seg * lr + lr : n;
         for (int e = seg * lr; e < e1; ++e) {
@@ -79,6 +115,115 @@ Q4_DEV void q4k_ple_gate(const q4_item & it, unsigned char * lds, const q4a_ple 
     }
     if (ok && lanes == 0) {  // one store per row: every lane holds the same gate
         a.gate[row] = gate;
+    }
+}
+
+// Vectorised PLE gate for hc == 4 and n_embd a multiple of 512 in [512, 4096] with 16-byte aligned pointers.
+// Grid: T_cap work-groups of NT = 64 threads (4 groups of 16 lanes = the 4 streams of one token).
+// Uses coalesced 128-bit loads/stores, loads value[t] once into shared memory for all 4 streams, keeps gated in
+// registers (zero global re-reads of a.gated), and preserves the exact canonical 16-lane arithmetic order (0 ULP).
+constexpr int    q4k_ple_gate_vec_nt  = 64;
+constexpr size_t q4k_ple_gate_vec_lds = 4224u * sizeof(float);  // max(2 * 4 * 16 * 33, (4096 / 32) * 33) floats
+
+template <int NT>
+Q4_DEV void q4k_ple_gate_vec(const q4_item & it, unsigned char * lds, const q4a_ple & a) {
+    static_assert(NT == 64, "q4k_ple_gate_vec: NT must be 64 (4 streams x 16 lanes)");
+    const int32_t t = it.bx();
+    if (t >= a.seq.step->T) {
+        return;
+    }
+    const int32_t tid   = it.tid();
+    const int32_t lanes = q4_lane16(it);
+    const int32_t s     = q4_group16(it);
+    const int32_t n     = a.n_embd;
+    const int32_t row   = t * 4 + s;
+
+    const float * kn = a.keyn + (int64_t) row * n;
+    const float * qy = a.query + (int64_t) row * n;
+    const float * vl = a.value + (int64_t) t * n;
+    const float * w  = a.norm_w + (int64_t) s * n;
+    float *       gd = a.gated + (int64_t) row * n;
+    float *       nm = a.normalized + (int64_t) row * n;
+
+    float * smem   = q4_lds_take<float>(lds, 4224);
+    float * s_kn_g = smem + s * 528;
+    float * s_qy_g = smem + 2112 + s * 528;
+
+    // Phase 1: d = dot(keyn, query) in exact canonical 16-lane order (LR = 32), coalesced float4 loads via LDS
+    float d_acc = 0.0f;
+    for (int32_t b = 0; b < n; b += 512) {
+        Q4_UNROLL
+        for (int32_t m = 0; m < 8; ++m) {
+            const int32_t idx = lanes * 4 + m * 64;
+            const q4p_f4  vk  = q4p_ld_f4(kn + b + idx);
+            const q4p_f4  vq  = q4p_ld_f4(qy + b + idx);
+            const int32_t dst = (idx >> 5) * 33 + (idx & 31);
+            s_kn_g[dst + 0]   = vk.v[0];
+            s_kn_g[dst + 1]   = vk.v[1];
+            s_kn_g[dst + 2]   = vk.v[2];
+            s_kn_g[dst + 3]   = vk.v[3];
+            s_qy_g[dst + 0]   = vq.v[0];
+            s_qy_g[dst + 1]   = vq.v[1];
+            s_qy_g[dst + 2]   = vq.v[2];
+            s_qy_g[dst + 3]   = vq.v[3];
+        }
+        q4_sync(it);
+        const int32_t base = lanes * 33;
+        Q4_UNROLL
+        for (int32_t j = 0; j < 32; ++j) {
+            d_acc = q4x_fma(s_kn_g[base + j], s_qy_g[base + j], d_acc);
+        }
+        q4_sync(it);
+    }
+    const float d    = q4_sum16(it, d_acc);
+    const float sc   = d * (1.0f / q4_sqrtf((float) n));
+    const float mag  = q4_sqrtf(q4_max(q4_fabsf(sc), 1e-6f));
+    const float sgn  = sc > 0.0f ? 1.0f : (sc < 0.0f ? -1.0f : 0.0f);
+    const float gate = q4x_sigmoid(sgn * mag);
+    if (lanes == 0) {
+        a.gate[row] = gate;
+    }
+
+    // Load value[t][0..n) once across all 64 threads into padded LDS (zero bank conflicts on read and write)
+    float * s_val = smem;
+    for (int32_t b = 0; b < n; b += 256) {
+        const int32_t idx = b + tid * 4;
+        const q4p_f4  vv  = q4p_ld_f4(vl + idx);
+        const int32_t dst = (idx >> 5) * 33 + (idx & 31);
+        s_val[dst + 0]    = vv.v[0];
+        s_val[dst + 1]    = vv.v[1];
+        s_val[dst + 2]    = vv.v[2];
+        s_val[dst + 3]    = vv.v[3];
+    }
+    q4_sync(it);
+
+    // Phase 2: ss = dot(gated, gated) in exact canonical 16-lane order without touching global memory
+    float         ss_acc = 0.0f;
+    const int32_t n_seg  = n >> 5;
+    for (int32_t seg = lanes; seg < n_seg; seg += 16) {
+        const int32_t base = seg * 33;
+        Q4_UNROLL
+        for (int32_t j = 0; j < 32; ++j) {
+            const float gv = s_val[base + j] * gate;
+            ss_acc         = q4x_fma(gv, gv, ss_acc);
+        }
+    }
+    const float ss    = q4_sum16(it, ss_acc);
+    const float mean  = ss / (float) n;
+    const float scale = 1.0f / q4_sqrtf(mean + a.eps);
+
+    // Phase 3: write gated and normalized with coalesced float4 stores, keeping gated in registers (zero re-reads)
+    for (int32_t b = 0; b < n; b += 64) {
+        const int32_t idx = b + lanes * 4;
+        const int32_t src = (idx >> 5) * 33 + (idx & 31);
+        const float   g0  = s_val[src + 0] * gate;
+        const float   g1  = s_val[src + 1] * gate;
+        const float   g2  = s_val[src + 2] * gate;
+        const float   g3  = s_val[src + 3] * gate;
+        q4p_st_f4(gd + idx, {{ g0, g1, g2, g3 }});
+        const q4p_f4 vw = q4p_ld_f4(w + idx);
+        q4p_st_f4(nm + idx, {{ (g0 * scale) * vw.v[0], (g1 * scale) * vw.v[1], (g2 * scale) * vw.v[2],
+                               (g3 * scale) * vw.v[3] }});
     }
 }
 
@@ -121,6 +266,151 @@ Q4_DEV void q4k_ple_conv(const q4_item & it, unsigned char * lds, const q4a_ple 
         const int32_t p = T + j;
         h[j]            = p < a.hist ? h[p] : a.normalized[(int64_t) (p - a.hist) * d + c];
     }
+}
+
+// 2D-parallel vectorised PLE convolution for prompt steps (T_cap > 8, st.win == nullptr, hc_dim % 4 == 0, 16-byte
+// aligned pointers). Grid: (ceil((hc_dim / 4) / NT), min(ceil(T_cap / BT), 65535), 1). Each thread processes 4
+// contiguous channels across BT tokens with exact per-channel tap order (0 ULP). Followed by q4k_ple_conv_hist.
+constexpr int q4k_ple_conv2d_nt = 64;
+constexpr int q4k_ple_conv2d_bt = 8;
+
+template <int NT>
+Q4_DEV void q4k_ple_conv_2d(const q4_item & it, unsigned char * lds, const q4a_ple & a) {
+    static_assert(NT % 64 == 0 && NT <= Q4_NT_MAX, "q4k_ple_conv_2d: NT is a multiple of 64, at most Q4_NT_MAX");
+    (void) lds;
+    const int32_t T  = a.seq.step->T;
+    const int32_t d  = a.hc * a.n_embd;
+    const int32_t c0 = (it.bx() * NT + it.tid()) * 4;
+    if (c0 >= d || T <= 0) {
+        return;
+    }
+    const int32_t kern  = a.kern;
+    const int32_t ng    = a.ngram;
+    const int32_t hist  = a.hist;
+    const int32_t k_pre = kern < 8 ? kern : 8;
+
+    float         w0[8] = {}, w1[8] = {}, w2[8] = {}, w3[8] = {};
+    const float * cw0   = a.conv_w + (int64_t) (c0 + 0) * kern;
+    const float * cw1   = a.conv_w + (int64_t) (c0 + 1) * kern;
+    const float * cw2   = a.conv_w + (int64_t) (c0 + 2) * kern;
+    const float * cw3   = a.conv_w + (int64_t) (c0 + 3) * kern;
+    for (int32_t k = 0; k < k_pre; ++k) {
+        w0[k] = cw0[k];
+        w1[k] = cw1[k];
+        w2[k] = cw2[k];
+        w3[k] = cw3[k];
+    }
+
+    const float * hbase = reinterpret_cast<const float *>(q4a_state_at(a.st, a.seq.step->slot));
+    const float * h0    = hbase + (int64_t) (c0 + 0) * hist;
+    const float * h1    = hbase + (int64_t) (c0 + 1) * hist;
+    const float * h2    = hbase + (int64_t) (c0 + 2) * hist;
+    const float * h3    = hbase + (int64_t) (c0 + 3) * hist;
+
+    for (int32_t t0 = it.by() * q4k_ple_conv2d_bt; t0 < T; t0 += it.nby() * q4k_ple_conv2d_bt) {
+        const int32_t t1 = t0 + q4k_ple_conv2d_bt < T ? t0 + q4k_ple_conv2d_bt : T;
+        if (t0 >= hist) {
+            for (int32_t t = t0; t < t1; ++t) {
+                float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+                for (int32_t k = 0; k < kern; ++k) {
+                    const int32_t row = t + k * ng - hist;
+                    const q4p_f4  vn  = q4p_ld_f4(a.normalized + (int64_t) row * d + c0);
+                    const float   wk0 = k < 8 ? w0[k] : cw0[k];
+                    const float   wk1 = k < 8 ? w1[k] : cw1[k];
+                    const float   wk2 = k < 8 ? w2[k] : cw2[k];
+                    const float   wk3 = k < 8 ? w3[k] : cw3[k];
+                    s0                = s0 + wk0 * vn.v[0];
+                    s1                = s1 + wk1 * vn.v[1];
+                    s2                = s2 + wk2 * vn.v[2];
+                    s3                = s3 + wk3 * vn.v[3];
+                }
+                const float   cv0 = q4x_silu(s0);
+                const float   cv1 = q4x_silu(s1);
+                const float   cv2 = q4x_silu(s2);
+                const float   cv3 = q4x_silu(s3);
+                const int64_t o   = (int64_t) t * d + c0;
+                q4p_st_f4(a.conv + o, {{ cv0, cv1, cv2, cv3 }});
+                const q4p_f4 gd = q4p_ld_f4(a.gated + o);
+                const q4p_f4 rs = q4p_ld_f4(a.res + o);
+                q4p_st_f4(a.res + o, {{ rs.v[0] + (gd.v[0] + cv0), rs.v[1] + (gd.v[1] + cv1),
+                                        rs.v[2] + (gd.v[2] + cv2), rs.v[3] + (gd.v[3] + cv3) }});
+            }
+        } else {
+            for (int32_t t = t0; t < t1; ++t) {
+                float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+                for (int32_t k = 0; k < kern; ++k) {
+                    const int32_t p = t + k * ng;
+                    float         v0, v1, v2, v3;
+                    if (p < hist) {
+                        v0 = h0[p];
+                        v1 = h1[p];
+                        v2 = h2[p];
+                        v3 = h3[p];
+                    } else {
+                        const q4p_f4 vn = q4p_ld_f4(a.normalized + (int64_t) (p - hist) * d + c0);
+                        v0              = vn.v[0];
+                        v1              = vn.v[1];
+                        v2              = vn.v[2];
+                        v3              = vn.v[3];
+                    }
+                    const float wk0 = k < 8 ? w0[k] : cw0[k];
+                    const float wk1 = k < 8 ? w1[k] : cw1[k];
+                    const float wk2 = k < 8 ? w2[k] : cw2[k];
+                    const float wk3 = k < 8 ? w3[k] : cw3[k];
+                    s0              = s0 + wk0 * v0;
+                    s1              = s1 + wk1 * v1;
+                    s2              = s2 + wk2 * v2;
+                    s3              = s3 + wk3 * v3;
+                }
+                const float   cv0 = q4x_silu(s0);
+                const float   cv1 = q4x_silu(s1);
+                const float   cv2 = q4x_silu(s2);
+                const float   cv3 = q4x_silu(s3);
+                const int64_t o   = (int64_t) t * d + c0;
+                q4p_st_f4(a.conv + o, {{ cv0, cv1, cv2, cv3 }});
+                const q4p_f4 gd = q4p_ld_f4(a.gated + o);
+                const q4p_f4 rs = q4p_ld_f4(a.res + o);
+                q4p_st_f4(a.res + o, {{ rs.v[0] + (gd.v[0] + cv0), rs.v[1] + (gd.v[1] + cv1),
+                                        rs.v[2] + (gd.v[2] + cv2), rs.v[3] + (gd.v[3] + cv3) }});
+            }
+        }
+    }
+}
+
+// History update companion of q4k_ple_conv_2d: runs after all 2D conv work-groups finish reading the prior history.
+template <int NT>
+Q4_DEV void q4k_ple_conv_hist(const q4_item & it, unsigned char * lds, const q4a_ple & a) {
+    static_assert(NT % 64 == 0 && NT <= Q4_NT_MAX, "q4k_ple_conv_hist: NT is a multiple of 64, at most Q4_NT_MAX");
+    (void) lds;
+    const int32_t T = a.seq.step->T;
+    const int32_t d = a.hc * a.n_embd;
+    const int32_t c = it.bx() * NT + it.tid();
+    if (c >= d || T <= 0) {
+        return;
+    }
+    float * h = reinterpret_cast<float *>(q4a_state_at(a.st, a.seq.step->slot)) + (int64_t) c * a.hist;
+    for (int32_t j = 0; j < a.hist; ++j) {
+        const int32_t p = T + j;
+        h[j]            = p < a.hist ? h[p] : a.normalized[(int64_t) (p - a.hist) * d + c];
+    }
+}
+
+inline bool q4a_ple_gate_vec_ok(const q4a_ple & a) {
+    return a.hc == 4 && a.n_embd >= 512 && a.n_embd <= 4096 && (a.n_embd % 512) == 0 &&
+           ((((uintptr_t) a.keyn | (uintptr_t) a.query | (uintptr_t) a.value | (uintptr_t) a.norm_w |
+              (uintptr_t) a.gated | (uintptr_t) a.normalized) &
+             15u) == 0u);
+}
+
+inline bool q4a_ple_conv_2d_ok(const q4a_ple & a) {
+    const int32_t d = a.hc * a.n_embd;
+    return a.seq.T_cap > 8 && a.st.win == nullptr && (d & 3) == 0 &&
+           ((((uintptr_t) a.normalized | (uintptr_t) a.gated | (uintptr_t) a.conv | (uintptr_t) a.res) & 15u) == 0u);
+}
+
+inline unsigned q4a_ple_conv_2d_gy(const q4a_ple & a) {
+    const int32_t gy = (a.seq.T_cap + q4k_ple_conv2d_bt - 1) / q4k_ple_conv2d_bt;
+    return (unsigned) (gy < 65535 ? gy : 65535);
 }
 
 // ----------------------------------------------------------------------------------------------------------------

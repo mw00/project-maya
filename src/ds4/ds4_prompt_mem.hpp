@@ -84,6 +84,28 @@ inline bool copy_all_auto(double all, double can, double spare, bool integrated,
     return all + spare <= can;
 }
 
+// ---- --mmap-experts auto when not all of them fit (copy_all_auto false): the most-routed part copied, sized as
+// --mmap-experts off sizes it, when the RAM the process can get holds at least `part_min` of the CPU lane's bytes.  A
+// part copied cost decode on 32 / 64 GB of RAM (#339) - a small share of the experts there, the rest read from the SSD
+// beside copies that took the page cache's room; with most of them in RAM the SSD reads are few and every turn's prompt
+// is read sooner (#1075: 128 GB, 111.3 of 116.9 GB copied, first tokens 7-20 % sooner, decode the same).  Not beside an
+// integrated GPU, nor with DS4_COPY_ALL=0 (force as in copy_all_auto); part_min above 1 turns it off
+constexpr double kAutoPartMin = 0.80;
+// parse MAYA_DS4_COPY_PART_MIN: empty, unreadable, negative or NaN keeps kAutoPartMin
+inline double copy_part_min(const char* v) {
+    if (v == nullptr || *v == '\0') return kAutoPartMin;
+    char* end = nullptr;
+    const double x = std::strtod(v, &end);
+    if (end == v) return kAutoPartMin;
+    while (*end == ' ' || *end == '\t') ++end;
+    if (*end != '\0' || !(x >= 0.0) || x != x) return kAutoPartMin;
+    return x;
+}
+inline bool copy_part_auto(double all, double can, double spare, double part_min, bool integrated, int force) {
+    if (force == 0 || (integrated && force < 0) || all <= 0 || can <= 0 || part_min > 1.0) return false;
+    return all + spare > can && can >= part_min * all;
+}
+
 // ---- the copies on explicit huge pages: env DS4_COPY_HUGETLB (-1 unset, 0 off, 1 on); pool: the free bytes of the
 // kernel's reserved pool; need: the copies' bytes, each allocation rounded up to whole pages.  Unset: on only when the
 // pool already holds all of them (no pool reserved: the ordinary arena, as before)

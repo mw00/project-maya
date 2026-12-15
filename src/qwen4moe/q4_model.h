@@ -195,8 +195,10 @@ struct layer_tensors {
     const gguf_tensor * ffn_down_shexp = nullptr;     // [n_ff_shexp, n_embd]
 
     // MTP block only
-    const gguf_tensor * nextn_eh_proj = nullptr;       // [2 * n_embd, n_embd]
-    const gguf_tensor * nextn_enorm = nullptr;         // [n_embd]
+    const gguf_tensor * nextn_eh_proj        = nullptr;  // [2 * n_embd, n_embd] (merged)
+    const gguf_tensor * nextn_eh_proj_embd   = nullptr;  // [n_embd, n_embd] (split, FITQ)
+    const gguf_tensor * nextn_eh_proj_hidden = nullptr;  // [n_embd, n_embd] (split, FITQ)
+    const gguf_tensor * nextn_enorm          = nullptr;  // [n_embd]
     const gguf_tensor * nextn_hnorm = nullptr;         // [n_embd, hc]
     const gguf_tensor * nextn_hc_head_norm = nullptr;  // [n_embd, hc]
     const gguf_tensor * nextn_hc_head_down = nullptr;  // [hc_dim, lr]

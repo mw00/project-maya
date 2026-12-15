@@ -173,8 +173,20 @@ ids_run_result run_ids(backend & be, const ids_run_options & o) {
         ao.chunk      = o.chunk;
         ao.cvec       = o.cvec;
         ao.ablate     = o.ablate;
+        std::vector<int32_t> argmax_ids;
+        const bool           want_argmax = !smp && !dump.is_open() && bi.fast_greedy_argmax;
+        if (want_argmax) {
+            ao.logits_out = nullptr;
+            ao.argmax_out = &argmax_ids;
+        }
         be.append(seq, in, ao);
-        check_and_dump((int64_t) o.ids.size());
+        if (!argmax_ids.empty()) {
+            if (argmax_ids[0] < 0) {
+                throw error("non-finite logits (NaN or infinity) at position " + std::to_string((int64_t) o.ids.size()));
+            }
+        } else {
+            check_and_dump((int64_t) o.ids.size());
+        }
         r.prompt_ms = ms_since(t0);
         if (smp) {
             smp->accept(o.ids.data(), o.ids.size());  // the prompt counts for the penalties, as in --serve
@@ -183,7 +195,9 @@ ids_run_result run_ids(backend & be, const ids_run_options & o) {
         const clk::time_point t1 = clk::now();
         logprob_out lp;  // (its vectors keep their capacity: one sample a token allocates nothing)
         for (int64_t k = 0; k < o.n_predict; ++k) {
-            const int32_t tok = smp ? smp->sample(logits.data(), &lp) : greedy_pick(logits.data(), bi.n_vocab);
+            const int32_t tok = !argmax_ids.empty()
+                                    ? argmax_ids[0]
+                                    : (smp ? smp->sample(logits.data(), &lp) : greedy_pick(logits.data(), bi.n_vocab));
             if (tok < 0) {
                 throw error("no finite logit to pick from");
             }
@@ -207,8 +221,20 @@ ids_run_result run_ids(backend & be, const ids_run_options & o) {
             ad.logits_out = &logits;
             ad.cvec       = o.cvec;
             ad.ablate     = o.ablate;
+            argmax_ids.clear();
+            if (want_argmax) {
+                ad.logits_out = nullptr;
+                ad.argmax_out = &argmax_ids;
+            }
             be.append(seq, one, ad);
-            check_and_dump((int64_t) o.ids.size() + k + 1);
+            if (!argmax_ids.empty()) {
+                if (argmax_ids[0] < 0) {
+                    throw error("non-finite logits (NaN or infinity) at position " +
+                                std::to_string((int64_t) o.ids.size() + k + 1));
+                }
+            } else {
+                check_and_dump((int64_t) o.ids.size() + k + 1);
+            }
         }
         r.decode_ms = ms_since(t1);
     } catch (...) {

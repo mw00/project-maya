@@ -13,11 +13,15 @@
 #include "q4g_ctx.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cinttypes>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <map>
 #include <mutex>
+#include <set>
 #include <string>
 #include <utility>
 
@@ -72,6 +76,23 @@ bool read_u64(const std::string & path, uint64_t & v) {
     std::fclose(f);
     v = ok ? x : 0;
     return ok;
+}
+#endif
+
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+// Tiny streaming-read probe used once at heterogeneous multi-GPU startup to measure each device's actual memory
+// bandwidth (APUs do not report memory clock/bus width reliably). Never compiled on CUDA or CPU emulation.
+__global__ void Q4_LAUNCH_BOUNDS(256) q4g_hip_bw_probe_kernel(float * out, const uint4 * in, size_t n4) {
+    const size_t idx    = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t stride = (size_t) gridDim.x * blockDim.x;
+    uint32_t     acc    = 0u;
+    for (size_t i = idx; i < n4; i += stride) {
+        const uint4 v = in[i];
+        acc ^= v.x ^ v.y ^ v.z ^ v.w;
+    }
+    if (idx < 256u) {
+        out[idx] = (float) (acc & 0xffffu);
+    }
 }
 #endif
 
@@ -241,6 +262,9 @@ q4g_ops_base::q4g_ops_base(const std::vector<int> & devices) : p_(new impl) {
             di.smem_per_sm   = gi.smem_per_sm;
             di.smem_optin    = gi.smem_optin;
             di.l2_bytes      = gi.l2_bytes;
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+            di.clock_khz     = pr.clockRate > 0 ? (uint32_t) pr.clockRate : 0u;
+#endif
             di.caps          = gi.caps;
             set_caps(di, pr.major, pr.minor);
 #if defined(__linux__) && !defined(Q4_GPU_EMU)
@@ -253,12 +277,12 @@ q4g_ops_base::q4g_ops_base(const std::vector<int> & devices) : p_(new impl) {
                 Q4G_CTX(Q4G(StreamCreateWithFlags)(&d.q[k], Q4G(StreamNonBlocking)));
             }
 
-            // the probe: the warp the kernels were compiled for must be the device's
+            // the probe: the warp the kernels were compiled for must be the device's, plus compiled ISA feature bits
             int * dout = nullptr;
-            Q4G_CTX(Q4G(Malloc)(reinterpret_cast<void **>(&dout), 2 * sizeof(int)));
-            int  hout[2] = { 0, 0 };
+            Q4G_CTX(Q4G(Malloc)(reinterpret_cast<void **>(&dout), 3 * sizeof(int)));
+            int  hout[3] = { 0, 0, 0 };
             auto probe   = [&] {
-                Q4G_CTX(Q4G(MemsetAsync)(dout, 0, 2 * sizeof(int), d.q[q4_queue_compute]));
+                Q4G_CTX(Q4G(MemsetAsync)(dout, 0, 3 * sizeof(int), d.q[q4_queue_compute]));
                 Q4_LAUNCH(q4g_probe_kernel, dim3(1), dim3(64), 0, d.q[q4_queue_compute], dout);
                 Q4G_CTX(Q4G(GetLastError)());
                 Q4G_CTX(Q4G(MemcpyAsync)(hout, dout, sizeof hout, Q4G(MemcpyDeviceToHost), d.q[q4_queue_compute]));
@@ -277,24 +301,190 @@ q4g_ops_base::q4g_ops_base(const std::vector<int> & devices) : p_(new impl) {
                                 "), the kernels were built for " + std::to_string(hout[0]) +
                                 ": rebuild for this architecture without a wave64 override");
             }
+#if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
+            q4g_cuda_record_probe_isa_bits(d.rt, hout[2]);
+            di.caps.has_hmma884  = (di.cc >= 70 && di.cc < 75) && ((hout[2] & q4g_probe_isa_hmma884) != 0);
+            di.caps.has_hmma1688 = (di.cc >= 75 && di.cc < 80) && ((hout[2] & q4g_probe_isa_hmma1688) != 0);
+#endif
         }
-        // peer access between the devices that offer it (copies work without it, through the host)
-        for (size_t i = 0; i < ids.size(); ++i) {
-            for (size_t j = 0; j < ids.size(); ++j) {
-                if (i == j) {
-                    continue;
+#if defined(Q4_GPU_HIP) && !defined(Q4_GPU_EMU)
+        // For heterogeneous HIP multi-GPU sets, measure each device's actual memory read bandwidth once (~1-2 ms
+        // total) so the layer splitter adapts dynamically to the host's hardware without hardcoded device constants.
+        if (ids.size() > 1) {
+            bool hetero = false;
+            for (size_t i = 1; i < ids.size(); ++i) {
+                const q4_dev_info & a = p_->devs[0].info;
+                const q4_dev_info & b = p_->devs[i].info;
+                if (a.integrated != b.integrated || a.arch != b.arch || a.caps.hw_n_cu != b.caps.hw_n_cu ||
+                    a.mem_total != b.mem_total) {
+                    hetero = true;
+                    break;
                 }
-                int can = 0;
-                Q4G_CTX(Q4G(DeviceCanAccessPeer)(&can, ids[i], ids[j]));
-                if (!can) {
-                    continue;
+            }
+            if (hetero) {
+                for (size_t i = 0; i < ids.size(); ++i) {
+                    impl::dev_ctx & d = p_->devs[i];
+                    p_->use((int) i);
+                    // Exceed on-chip LLC so the probe measures true main-memory / VRAM bandwidth, not cache.
+                    const size_t llc        = d.info.caps.cache_bytes();
+                    const size_t k_bw_bytes = std::min<size_t>(std::max<size_t>(64ull << 20, llc * 2u), 256ull << 20);
+                    const size_t k_bw_n4    = k_bw_bytes / sizeof(uint4);
+                    uint4 * dbuf = nullptr;
+                    float * dout = nullptr;
+                    if (Q4G(Malloc)(reinterpret_cast<void **>(&dbuf), k_bw_bytes) == Q4G(Success) &&
+                        Q4G(Malloc)(reinterpret_cast<void **>(&dout), 256 * sizeof(float)) == Q4G(Success)) {
+                        (void) Q4G(MemsetAsync)(dbuf, 0, k_bw_bytes, d.q[q4_queue_compute]);
+                        const dim3 grid(std::max(1, d.info.caps.sched_units() * 4));
+                        const dim3 block(256);
+                        // Warm up long enough for discrete eGPUs to leave idle P-state clocks (~10-15 ms).
+                        for (int w = 0; w < 12; ++w) {
+                            Q4_LAUNCH(q4g_hip_bw_probe_kernel, grid, block, 0, d.q[q4_queue_compute], dout, dbuf,
+                                      k_bw_n4);
+                        }
+                        (void) Q4G(StreamSynchronize)(d.q[q4_queue_compute]);
+                        const auto t0 = std::chrono::steady_clock::now();
+                        constexpr int k_iters = 16;
+                        for (int it = 0; it < k_iters; ++it) {
+                            Q4_LAUNCH(q4g_hip_bw_probe_kernel, grid, block, 0, d.q[q4_queue_compute], dout, dbuf,
+                                      k_bw_n4);
+                        }
+                        if (Q4G(StreamSynchronize)(d.q[q4_queue_compute]) == Q4G(Success)) {
+                            const double sec =
+                                std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                            if (sec > 1e-7) {
+                                d.info.measured_bw_gbps = ((double) k_bw_bytes * (double) k_iters) / sec / 1e9;
+                            }
+                        }
+                    } else {
+                        (void) Q4G(GetLastError)();
+                    }
+                    if (dout != nullptr) {
+                        (void) Q4G(Free)(dout);
+                    }
+                    if (dbuf != nullptr) {
+                        (void) Q4G(Free)(dbuf);
+                    }
                 }
-                p_->use((int) i);
-                const q4g_error_t e = Q4G(DeviceEnablePeerAccess)(ids[j], 0);
-                if (e == Q4G(ErrorPeerAccessAlreadyEnabled)) {
+            }
+        }
+#endif
+        // peer access between the devices that offer it (copies work without it, through the host).
+        // A PCIe fabric with ACS/IOMMU enabled can accept the enable and answer every peer copy
+        // with zeros (seen on a 2-socket server board: the split's residual hops then hand zeros
+        // to the next stage and every answer collapses to one token).  Probe each pair with a
+        // small round trip after the enable; when the read does not come back, take the pair's
+        // copies off peer access - copy_peer stages them through the host without it.
+        if (ids.size() > 1) {
+            const char * peer_env = std::getenv("MAYA_Q4_GPU_PEER");
+            const bool   force_fail =
+                peer_env != nullptr && (std::strcmp(peer_env, "0") == 0 || std::strcmp(peer_env, "off") == 0);
+            constexpr size_t k_probe_bytes = (size_t) 1u << 20;
+            constexpr size_t k_probe_n     = k_probe_bytes / sizeof(float);
+            std::vector<float> h(k_probe_n);
+            for (size_t t = 0; t < k_probe_n; ++t) {
+                h[t] = (float) (t % 4096) * 0.5f + 1.0f;
+            }
+            std::vector<float>   back(k_probe_n, 0.0f);
+            std::vector<float *> probe_buf(ids.size(), nullptr);
+            struct probe_guard {
+                const impl *           p;
+                std::vector<float *> & bufs;
+                ~probe_guard() {
+                    for (size_t d = 0; d < bufs.size(); ++d) {
+                        if (bufs[d] != nullptr) {
+                            (void) Q4G(SetDevice)(p->devs[d].rt);
+                            (void) Q4G(StreamSynchronize)(p->devs[d].q[q4_queue_compute]);
+                            (void) Q4G(Free)(bufs[d]);
+                            bufs[d] = nullptr;
+                        }
+                    }
                     (void) Q4G(GetLastError)();
-                } else {
-                    Q4G_CTX(e);
+                }
+            } pguard{ p_.get(), probe_buf };
+
+            auto disable_peer_dir = [&](size_t a, size_t b) {
+                p_->use((int) a);
+                const q4g_error_t de = Q4G(DeviceDisablePeerAccess)(p_->devs[b].rt);
+                if (de == Q4G(ErrorPeerAccessNotEnabled)) {
+                    (void) Q4G(GetLastError)();
+                } else if (de != Q4G(Success)) {
+                    Q4G_CTX(de);
+                }
+            };
+
+            std::set<std::pair<int, int>> staged_pairs;
+            auto staged_pair = [&staged_pairs](int x, int y) {
+                return staged_pairs.count({x, y}) != 0 || staged_pairs.count({y, x}) != 0;
+            };
+            for (size_t i = 0; i < ids.size(); ++i) {
+                for (size_t j = 0; j < ids.size(); ++j) {
+                    if (i == j || staged_pair((int) i, (int) j)) {
+                        continue;
+                    }
+                    int can = 0;
+                    Q4G_CTX(Q4G(DeviceCanAccessPeer)(&can, ids[i], ids[j]));
+                    if (!can) {
+                        continue;
+                    }
+                    p_->use((int) i);
+                    const q4g_error_t e = Q4G(DeviceEnablePeerAccess)(ids[j], 0);
+                    if (e == Q4G(ErrorPeerAccessAlreadyEnabled)) {
+                        (void) Q4G(GetLastError)();
+                    } else {
+                        Q4G_CTX(e);
+                    }
+                    if (probe_buf[i] == nullptr) {
+                        p_->use((int) i);
+                        Q4G_CTX(Q4G(Malloc)(reinterpret_cast<void **>(&probe_buf[i]), k_probe_bytes));
+                    }
+                    if (probe_buf[j] == nullptr) {
+                        p_->use((int) j);
+                        Q4G_CTX(Q4G(Malloc)(reinterpret_cast<void **>(&probe_buf[j]), k_probe_bytes));
+                    }
+                    bool ok       = true;
+                    bool all_zero = true;
+                    try {
+                        const q4g_stream_t si = p_->devs[i].q[q4_queue_compute];
+                        const q4g_stream_t sj = p_->devs[j].q[q4_queue_compute];
+                        p_->use((int) i);
+                        Q4G_CTX(Q4G(MemcpyAsync)(probe_buf[i], h.data(), k_probe_bytes, Q4G(MemcpyHostToDevice), si));
+                        p_->use((int) j);
+                        Q4G_CTX(Q4G(MemsetAsync)(probe_buf[j], 0, k_probe_bytes, sj));
+                        Q4G_CTX(Q4G(StreamSynchronize)(sj));
+                        copy_peer((int) j, probe_buf[j], (int) i, probe_buf[i], k_probe_bytes);
+                        p_->use((int) j);
+                        Q4G_CTX(Q4G(MemcpyAsync)(back.data(), probe_buf[j], k_probe_bytes, Q4G(MemcpyDeviceToHost), sj));
+                        Q4G_CTX(Q4G(StreamSynchronize)(sj));
+                        p_->use((int) i);
+                        Q4G_CTX(Q4G(StreamSynchronize)(si));
+                        for (size_t t = 0; t < k_probe_n; ++t) {
+                            if (back[t] != 0.0f) {
+                                all_zero = false;
+                            }
+                            if (back[t] != h[t]) {
+                                ok = false;
+                            }
+                        }
+                    } catch (const std::exception &) {
+                        (void) Q4G(GetLastError)();
+                        ok       = false;
+                        all_zero = false;
+                    }
+                    if (force_fail) {
+                        ok = false;
+                    }
+                    if (!ok) {
+                        disable_peer_dir(i, j);
+                        disable_peer_dir(j, i);
+                        staged_pairs.insert({(int) i, (int) j});
+                        std::fprintf(stderr,
+                                     "maya-qwen4moe: peer copies between GPU %d and GPU %d fail the round-trip probe "
+                                     "(%s); the split's copies go through the host\n",
+                                     ids[i], ids[j],
+                                     force_fail ? "forced by MAYA_Q4_GPU_PEER"
+                                     : all_zero ? "every read is zero - the PCIe fabric does not carry peer traffic"
+                                                : "read-back mismatch or peer copy error");
+                    }
                 }
             }
         }
@@ -616,4 +806,32 @@ int q4g_ops_base::live_graphs() const {
         n += g.live ? 1 : 0;
     }
     return n;
+}
+
+std::vector<q4_dev_info> q4g_probe_devices() {
+    std::vector<q4_dev_info> out;
+    int                      n_rt = 0;
+    if (Q4G(GetDeviceCount)(&n_rt) != Q4G(Success) || n_rt <= 0) {
+        (void) Q4G(GetLastError)();
+        return out;
+    }
+    out.reserve((size_t) n_rt);
+    for (int i = 0; i < n_rt; ++i) {
+        q4g_device_prop_t pr{};
+        if (Q4G(GetDeviceProperties)(&pr, i) != Q4G(Success)) {
+            (void) Q4G(GetLastError)();
+            continue;
+        }
+        q4_dev_info di;
+        di.index      = i;
+        di.backend    = Q4_GPU_BACKEND;
+        di.name       = pr.name;
+        di.n_cu       = pr.multiProcessorCount;
+        di.mem_total  = (uint64_t) pr.totalGlobalMem;
+        di.mem_free   = 0;  // left 0 to avoid creating a runtime context on devices that will not be used
+        di.integrated = pr.integrated != 0;
+        di.cc         = pr.major * 10 + pr.minor;
+        out.push_back(std::move(di));
+    }
+    return out;
 }

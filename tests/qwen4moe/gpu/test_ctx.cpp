@@ -325,7 +325,30 @@ void test_caps() {
         const q4_gpu_caps c = q4_gpu_caps_finalize(base);
         CHECK(c.n_cu == 80 && c.hw_n_cu == 80 && !c.n_cu_overridden());
         CHECK(c.cc == 70 && c.cc_major == 7 && c.cc_minor == 0 && !c.has_sm80_mma);
-        CHECK(c.scale_mode == q4_gpu_scale_mode::off && !c.scale_enabled && c.scale_n_cu() == 0 && !c.high_cu());
+        // unset: auto, which keeps the fixed sizes at 80 units or below
+        CHECK(c.scale_mode == q4_gpu_scale_mode::auto_mode && !c.scale_enabled && c.scale_n_cu() == 0 && !c.high_cu());
+
+        // unset: auto, adaptive sizing from 81 units up
+        q4_gpu_caps big{};
+        big.n_cu = 81;
+        big.cc   = 86;
+        const q4_gpu_caps r81 = q4_gpu_caps_finalize(big);
+        CHECK(r81.scale_mode == q4_gpu_scale_mode::auto_mode && r81.scale_enabled && r81.scale_n_cu() == 81 &&
+              r81.high_cu());
+    }
+    {
+        // empty reads as unset; off, 0 and any unknown value select the fixed sizes on every card
+        q4_gpu_caps big{};
+        big.n_cu = 170;
+        big.cc   = 120;
+        setenv("MAYA_Q4_GPU_SCALE", "", 1);
+        const q4_gpu_caps r_empty = q4_gpu_caps_finalize(big);
+        CHECK(r_empty.scale_mode == q4_gpu_scale_mode::auto_mode && r_empty.scale_enabled);
+        for (const char * v : {"off", "0", "no", "AUTO"}) {
+            setenv("MAYA_Q4_GPU_SCALE", v, 1);
+            const q4_gpu_caps r = q4_gpu_caps_finalize(big);
+            CHECK(r.scale_mode == q4_gpu_scale_mode::off && !r.scale_enabled && r.scale_n_cu() == 0 && !r.high_cu());
+        }
     }
     setenv("MAYA_Q4_GPU_SCALE", "auto", 1);
     {
@@ -364,6 +387,101 @@ void test_caps() {
         const q4_gpu_caps r = q4_gpu_caps_finalize(base);
         CHECK(r.hw_n_cu == 80 && r.n_cu == 36 && r.scale_mode == q4_gpu_scale_mode::on && r.scale_enabled &&
               r.scale_n_cu() == 36 && !r.high_cu());
+    }
+
+    // Hardware unit resolution (RDNA WGP mode, RDNA CU mode, CDNA partitioned & full) and fast-GPU caps matrix.
+    unsetenv("MAYA_Q4_GPU_N_SM_OVERRIDE");
+    unsetenv("MAYA_Q4_GPU_SCALE");
+    {
+        int cu = 0, wgp = 0;
+        // RDNA 3.5 (gfx1151, 20 WGPs -> 40 CUs), KFD confirmed and fallback (phys=0)
+        q4_gpu_hip_resolve_units("gfx1151", 20, 40, cu, wgp);
+        CHECK(cu == 40 && wgp == 20);
+        q4_gpu_hip_resolve_units("gfx1151", 20, 0, cu, wgp);
+        CHECK(cu == 40 && wgp == 20);
+        // RDNA 4 (gfx1201, 32 WGPs -> 64 CUs)
+        q4_gpu_hip_resolve_units("gfx1201", 32, 64, cu, wgp);
+        CHECK(cu == 64 && wgp == 32);
+        // RDNA 3 (gfx1100, 48 WGPs -> 96 CUs)
+        q4_gpu_hip_resolve_units("gfx1100", 48, 96, cu, wgp);
+        CHECK(cu == 96 && wgp == 48);
+        // RDNA 2 (gfx1030, 40 WGPs -> 80 CUs)
+        q4_gpu_hip_resolve_units("gfx1030", 40, 0, cu, wgp);
+        CHECK(cu == 80 && wgp == 40);
+        // RDNA explicitly in CU mode (phys == rt_mp -> 0 WGPs)
+        q4_gpu_hip_resolve_units("gfx1100", 96, 96, cu, wgp);
+        CHECK(cu == 96 && wgp == 0);
+        // CDNA (gfx942, 304 CUs full and 38 CUs partitioned XCP)
+        q4_gpu_hip_resolve_units("gfx942", 304, 304, cu, wgp);
+        CHECK(cu == 304 && wgp == 0);
+        q4_gpu_hip_resolve_units("gfx942", 38, 304, cu, wgp);
+        CHECK(cu == 38 && wgp == 0);
+    }
+    {
+        // Fast-GPU profiles: scaling threshold, sched_units, cache_bytes, lanes_per_cu, and attn_slots(nkv=2).
+        auto make_nv = [](int sms, int cc, size_t l2_mib) {
+            q4_gpu_caps c{};
+            c.n_cu     = sms;
+            c.cc       = cc;
+            c.warp     = 32;
+            c.l2_bytes = l2_mib << 20;
+            return q4_gpu_caps_finalize(c);
+        };
+        const q4_gpu_caps v100 = make_nv(80, 70, 6);
+        const q4_gpu_caps c3090 = make_nv(82, 86, 6);
+        const q4_gpu_caps a100 = make_nv(108, 80, 40);
+        const q4_gpu_caps c4090 = make_nv(128, 89, 72);
+        const q4_gpu_caps h100 = make_nv(132, 90, 50);
+        const q4_gpu_caps c5090 = make_nv(170, 120, 96);
+        CHECK(!v100.scale_enabled && v100.lanes_per_cu == 64 && v100.attn_slots(2) == 64);
+        CHECK(c3090.scale_enabled && c3090.lanes_per_cu == 128 && c3090.attn_slots(2) == 64);
+        CHECK(a100.scale_enabled && a100.lanes_per_cu == 64 && a100.attn_slots(2) == 64);
+        CHECK(c4090.scale_enabled && c4090.lanes_per_cu == 128 && c4090.attn_slots(2) == 64);
+        CHECK(h100.scale_enabled && h100.lanes_per_cu == 128 && h100.attn_slots(2) == 64);
+        CHECK(c5090.scale_enabled && c5090.lanes_per_cu == 128 && c5090.attn_slots(2) == 128);
+        CHECK(c5090.attn_slots(1) == 192);
+
+        auto make_amd = [](const char * arch, int rt_mp, int phys_cu, int warp, size_t l2_mib, size_t l3_mib) {
+            int cu = 0, wgp = 0;
+            q4_gpu_hip_resolve_units(arch, rt_mp, phys_cu, cu, wgp);
+            q4_gpu_caps c{};
+            c.hw_n_cu      = cu;
+            c.n_cu         = cu;
+            c.hw_n_wgp     = wgp;
+            c.lanes_per_cu = 64;
+            c.warp         = warp;
+            c.l2_bytes     = l2_mib << 20;
+            c.llc_bytes    = l3_mib << 20;
+            return q4_gpu_caps_finalize(c);
+        };
+        const q4_gpu_caps r8065s = make_amd("gfx1151", 20, 40, 32, 2, 32);
+        const q4_gpu_caps r9070  = make_amd("gfx1201", 32, 64, 32, 8, 64);
+        const q4_gpu_caps r7900  = make_amd("gfx1100", 48, 96, 32, 6, 96);
+        const q4_gpu_caps mi300x = make_amd("gfx942", 304, 304, 64, 32, 256);
+        CHECK(r8065s.n_cu == 40 && r8065s.hw_n_wgp == 20 && r8065s.sched_units() == 20 && !r8065s.scale_enabled &&
+              r8065s.cache_bytes() == (32u << 20) && r8065s.attn_slots(2) == 64);
+        CHECK(r9070.n_cu == 64 && r9070.hw_n_wgp == 32 && r9070.sched_units() == 32 && !r9070.scale_enabled &&
+              r9070.cache_bytes() == (64u << 20) && r9070.attn_slots(2) == 64);
+        CHECK(r7900.n_cu == 96 && r7900.hw_n_wgp == 48 && r7900.sched_units() == 48 && r7900.scale_enabled &&
+              r7900.high_cu() && r7900.cache_bytes() == (96u << 20) && r7900.attn_slots(2) == 64);
+        CHECK(mi300x.n_cu == 304 && mi300x.hw_n_wgp == 0 && mi300x.sched_units() == 304 && mi300x.scale_enabled &&
+              mi300x.high_cu() && mi300x.cache_bytes() == (256u << 20) && mi300x.attn_slots(2) == 192);
+
+        auto make_xe = [](int xe, int raw_ve, size_t l2_mib) {
+            q4_gpu_caps c{};
+            c.hw_n_cu        = xe;
+            c.n_cu           = xe;
+            c.hw_n_sub_units = raw_ve;
+            c.warp           = 16;
+            c.l2_bytes       = l2_mib << 20;
+            return q4_gpu_caps_finalize(c);
+        };
+        const q4_gpu_caps b580  = make_xe(20, 160, 18);
+        const q4_gpu_caps pvc   = make_xe(128, 1024, 204);
+        CHECK(b580.n_cu == 20 && b580.hw_n_sub_units == 160 && b580.lanes_per_cu == 128 && !b580.scale_enabled &&
+              b580.attn_slots(2) == 64);
+        CHECK(pvc.n_cu == 128 && pvc.hw_n_sub_units == 1024 && pvc.lanes_per_cu == 128 && pvc.scale_enabled &&
+              pvc.attn_slots(2) == 64);
     }
 
     if (had_ov) {

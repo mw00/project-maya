@@ -64,7 +64,8 @@ const DRAFTS = {auto: "auto", mtp: "MTP", dflash2: "DFlash2", dspark: "DSpark", 
 const size = (b) => (b >= 1e8 ? `${fmt(b / 1e9, b < 1e10 ? 1 : 0)} GB` : null);
 // where a model computes, as its card and Details say it: Qwen4-35B-A3B's engine by its command (qwen4moeBackend), the
 // others by the setup's backend
-const backendOf = (m) => (m.family === "qwen4moe" ? qwen4moeBackend(m.command && m.command.args) : m.backend === "hip" ? "HIP" : "CUDA");
+export const backendOf = (m) => (m.family === "qwen4moe" ? qwen4moeBackend(m.command && m.command.args)
+  : m.backend === "hip" ? "HIP" : m.backend === "intel" ? "Intel Arc (SYCL)" : m.backend === "metal" ? "Metal" : "CUDA");
 const setUpOn = (w) => {
   const d = w ? new Date(String(w).replace(" ", "T")) : null;
   return d && !Number.isNaN(d.getTime()) ? `set up ${d.toLocaleDateString([], {month: "short", day: "numeric"})}` : null;
@@ -640,6 +641,10 @@ function lingFields(m, d, s, ch, gpus) {
         hint="The model's own draft block (MTP) and the prompt lookup propose tokens, and the model checks every one: the same answers, on or off. A new setup's drafting (auto: measured once on this PC, the faster kept) shows as On. A model file without the draft block runs without it.">
         <${Seg} label="Drafting" value=${d.draft} options=${lingDraftOptions()} onChange=${(v) => setDraft({draft: v})}/><//>`]},
     {label: "GPUs and memory", rows: [gpus,
+      html`<${Row} label="VRAM kept free" flag="--reserve-gb" changed=${ch("reserve_gb")}
+        hint="Per GPU, beyond the engine's plan: for the driver, the desktop and other programs. Empty: the engine's own."
+        warn=${decimal(d.reserve_gb) ? null : "A number of GB, or empty for the default."}>
+        <${Dec} label="VRAM kept free" value=${d.reserve_gb} ph="default" unit="GB / GPU" on=${(v) => setDraft({reserve_gb: v})}/><//>`,
       html`<${Row} label="KV cache" flag="--kv" changed=${ch("kv")}
         hint=${`F16, the default: ${fmt((m.ling_kv_bytes || {}).f16 || 8064)} bytes a context token. 8-bit: ${fmt((m.ling_kv_bytes || {}).q8 || 4704)} bytes a token, more VRAM left to the experts; the engine has no measured choice between the two yet.`}>
         <${Seg} label="KV cache" value=${d.kv} options=${[{id: "f16", label: "F16"}, {id: "q8", label: "8-bit"}]}
@@ -1143,7 +1148,7 @@ function Download() {
     const mine = p && p.model === c.id && (busy || p.state === "error");
     const pct = mine && p.percent != null ? p.percent : null;
     return html`<div class="mdl-dl" key=${c.id}>
-      <span class="mdl-dl__name"><b>${c.name}</b><span>${[c.group === "other" && c.by ? `by ${c.by}` : "",
+      <span class="mdl-dl__name"><b>${c.name}</b>${c.recommended ? html` <span class="pill pill--accent">Recommended</span>` : null}<span>${[c.group === "other" && c.by ? `by ${c.by}` : "",
         c.size_gb ? `about ${fmt(c.size_gb, 0)} GB` : "size shown when it starts", c.note || ""].filter(Boolean).join(" · ")}</span></span>
       ${c.installed ? html`<span class="pill pill--accent">Installed</span>`
         : mine && busy ? html`<button type="button" class="btn btn--ghost btn--sm" onClick=${cancelPull}>Cancel</button>`
@@ -1159,20 +1164,21 @@ function Download() {
     <b>Download a model</b>
     <span>The setup's own download: it resumes where it stopped, checks every file's sha256, then builds the pack and writes the model's config, which appears in the list.</span>
     ${MS.catErr ? html`<div class="mdl-warn mdl-warn--err" role="alert">${MS.catErr}</div>` : !C ? html`<span role="status">Reading the catalog…</span>`
-      : html`${C.models.filter((c) => c.group !== "other" && !qwen4moeRow(c)).map(row)}
+      : html`${C.models.filter((c) => c.top).map(row)}
+        ${C.models.filter((c) => !c.top && c.group !== "other" && !qwen4moeRow(c)).map(row)}
         ${C.models.some((c) => c.group === "other" && !qwen4moeRow(c)) ? html`<b class="mdl-add__group">Other quants</b>
           <span>Files by other makers that the setup also downloads and runs: the same download, checks and pack.</span>
           ${C.models.filter((c) => c.group === "other" && !qwen4moeRow(c)).map(row)}` : null}
-        ${C.models.some(qwen4moeRow) ? html`<b class="mdl-add__group">Qwen4-35B-A3B</b>
+        ${C.models.some((c) => qwen4moeRow(c) && !c.top) ? html`<b class="mdl-add__group">Qwen4-35B-A3B</b>
           <span>${QWEN4MOE_DOWNLOADS}</span>
-          ${C.models.filter(qwen4moeRow).map(row)}` : null}`}
+          ${C.models.filter((c) => qwen4moeRow(c) && !c.top).map(row)}` : null}`}
   </section>`;
 }
 // Qwen4-35B-A3B's rows (the catalog's family qwen4moe: unsloth's GGUFs, the ids qwen4-<key> - tools/maya_quants.py
 // QWEN4_QUANTS) under a heading of their own: no pack is built for them, the engine reads the files in place
 const qwen4moeRow = (c) => c.family === "qwen4moe";
-export const QWEN4MOE_DOWNLOADS = "unsloth's GGUFs under unsloth's names (none is a Maya quant): the " +
-  "same download and checks, then the engine reads the files in place (no pack). Text only, one answer at a time for now.";
+export const QWEN4MOE_DOWNLOADS = "FITQ and GGUF quants (including unsloth's and ISTA-DASLab's): the " +
+  "same download and checks, then the engine reads the files in place (no pack). One answer at a time for now.";
 
 // ------------------------------------------------------------------ files no model uses (POST /api/models/leftovers)
 async function deleteLeftover(x) {

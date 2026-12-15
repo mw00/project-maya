@@ -491,6 +491,45 @@ class ThinkingBudget(unittest.TestCase):
         for other in ("tools/ds4/chat_template.jinja", "serve/chat_template.jinja"):
             self.assertFalse(qwen4moe_chat.engine_closes_thinking(ChatTemplate(ROOT / other), stops, says), other)
 
+    def test_budget_at_or_above_max_tokens_leaves_answer_room(self):
+        """A Qwen4 request whose max_tokens is at or below the thinking budget (e.g. a client sending max_tokens=32768
+        against the default 32768 thinking budget) lowers the thinking budget to keep a quarter of max_tokens
+        (512..8192 tokens) for the answer, closes </think> inside max_tokens, and delivers non-empty content."""
+        # Exact 32768 / 32768 case (harness maxTokens=32768 with default thinking_budget=32768)
+        self.assertEqual(Service.lowered_think_budget(32768, 32768, reserve_answer=True), (24575 + 512, 24575))
+        self.assertEqual(Service.lowered_think_budget(32768, 16384, reserve_answer=True), (12287 + 512, 12287))
+        self.assertEqual(Service.lowered_think_budget(32768, 4096, reserve_answer=True), (3071 + 512, 3071))
+        # Explicit smaller budget and larger max_tokens stay untouched
+        self.assertEqual(Service.lowered_think_budget(16384, 32768, reserve_answer=True), (16384 + 512, 16384))
+        self.assertEqual(Service.lowered_think_budget(32768, 65536, reserve_answer=True), (32768 + 512, 32768))
+        # Other models (default reserve_answer=False) are unchanged
+        self.assertEqual(Service.lowered_think_budget(32768, 32768), (32768, None))
+
+        # End-to-end with SoftCloseEngine: reasoning longer than max_tokens=2048 still closes and returns the answer
+        long_reasoning = REASONING * 4
+        engine = SoftCloseEngine(self.tok, long_reasoning, "Done.")
+        engine.max_context = 131072
+        self.assertGreater(len(engine.reasoning), 2048)
+        svc = self.service(engine)
+        svc.think_budget = 2048
+        msg, finish, _ = ask(svc, question("max", max_tokens=2048))
+        self.assertEqual(len(engine.lines), 1)
+        self.assertIn("think_budget=1791", engine.lines[0])
+        self.assertIn("think_soft=1535", engine.lines[0])
+        self.assertEqual((msg["content"], finish), ("Done.", "stop"))
+        self.assertTrue(msg["reasoning_content"])
+        self.assertLess(engine.thought, 2048)
+
+        # Same with default 32768 budget and max_tokens=32768: GEN carries lowered soft/hard budgets
+        engine2 = SoftCloseEngine(self.tok, REASONING, "Done.")
+        engine2.max_context = 131072
+        svc2 = self.service(engine2)
+        svc2.think_budget = 32768
+        msg2, finish2, _ = ask(svc2, question("max", max_tokens=32768))
+        self.assertIn("GEN 32768 think_budget=25087 ", engine2.lines[0])
+        self.assertIn(" think_soft=24575 ", engine2.lines[0])
+        self.assertEqual((msg2["content"], finish2), ("Done.", "stop"))
+
 
 if __name__ == "__main__":
     unittest.main()

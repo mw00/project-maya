@@ -473,21 +473,25 @@ public:
     /// Returns the chunks given back.
     size_t watch() {
         const uint64_t av = cfg_.ram_avail ? cfg_.ram_avail() : ~uint64_t{0};
-        std::lock_guard<std::mutex> lk(mu_);
-        for (int s = head_; s >= 0;) {   // (the reads that landed: a failed one's slot back)
-            const int nx = slots_[(size_t) s].next;
-            settle(s);
-            s = nx;
-        }
-        if (av == ~uint64_t{0}) return 0;
-        const size_t cb = chunk_slots_ * slot_bytes_;
+        std::vector<std::pair<uint8_t*, size_t>> to_free;
         size_t gave = 0;
-        if (av < cfg_.floor) {
-            gave = shrink((size_t) ((cfg_.floor - av + cb - 1) / cb));
-            grow_ok_ = false;
-        } else {
-            grow_ok_ = av >= (uint64_t) cfg_.grow_room + cb;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            for (int s = head_; s >= 0;) {   // (the reads that landed: a failed one's slot back)
+                const int nx = slots_[(size_t) s].next;
+                settle(s);
+                s = nx;
+            }
+            if (av == ~uint64_t{0}) return 0;
+            const size_t cb = chunk_slots_ * slot_bytes_;
+            if (av < cfg_.floor) {
+                gave = shrink((size_t) ((cfg_.floor - av + cb - 1) / cb), to_free);
+                grow_ok_ = false;
+            } else {
+                grow_ok_ = av >= (uint64_t) cfg_.grow_room + cb;
+            }
         }
+        for (const auto& ch : to_free) os::anon_free(ch.first, ch.second);
         return gave;
     }
 
@@ -687,8 +691,8 @@ private:
         free_.pop_back();
         return s;
     }
-    // up to `want` chunks given back from the end (mu_ held)
-    size_t shrink(size_t want) {
+    // up to `want` chunks detached from the end (mu_ held); caller frees `to_free` outside mu_
+    size_t shrink(size_t want, std::vector<std::pair<uint8_t*, size_t>>& to_free) {
         size_t done = 0;
         while (done < want && !chunks_.empty()) {
             const size_t c = chunks_.size() - 1, first = c * chunk_slots_;
@@ -705,7 +709,7 @@ private:
                 }
             free_.erase(std::remove_if(free_.begin(), free_.end(), [&](int s) { return (size_t) s >= first; }), free_.end());
             for (size_t i = first; i < nalloc_; ++i) slots_[i].base = nullptr;
-            os::anon_free(chunks_[c].first, chunks_[c].second);
+            to_free.push_back(chunks_[c]);
             chunks_.pop_back();
             nalloc_ = first;
             ++done;

@@ -554,6 +554,27 @@ bool spec_decoder::consume(const float * row, int64_t at) {
     return write_token(row, at, tok, /*lp_done=*/s_.want_lp);
 }
 
+bool spec_decoder::consume_argmax(int32_t tok, int64_t at) {
+    if (tok < 0 || (uint32_t) tok >= n_vocab_) {
+        throw error(strf("non-finite logits (NaN or infinity) after input %lld", (long long) at));
+    }
+    if (forced_now()) {
+        return write_token(nullptr, at, s_.think_end, /*lp_done=*/true);
+    }
+    return write_token(nullptr, at, tok, /*lp_done=*/true);
+}
+
+bool spec_decoder::consume_top(const top_logit * t, int64_t at) {
+    if (forced_now()) {
+        return write_token(nullptr, at, s_.think_end, /*lp_done=*/true);
+    }
+    const int32_t tok = s_.smp->sample_top(t, (size_t) s_.smp->top_need());
+    if (tok < 0) {
+        throw error(strf("the backend gave an empty top list after input %lld", (long long) at));
+    }
+    return write_token(nullptr, at, tok, /*lp_done=*/true);
+}
+
 bool spec_decoder::forced_now() const {
     return think_open_ && ((s_.think_budget >= 0 && n_gen_ >= s_.think_budget) || (s_.wrap && s_.wrap()));
 }
@@ -890,6 +911,84 @@ void spec_decoder::finish(const std::vector<float> & rows) {
     n_cur_ = kept == k ? std::min<int32_t>(SPEC_MAX - 1, n_cur_ * 2) : std::max<int32_t>(1, (int32_t) kept + 1);
 }
 
+template <class F>
+void spec_decoder::finish_known(size_t got, const char * what, F && step) {
+    const size_t k    = prop_.tokens.size();
+    const size_t n_in = plan_.input.size();
+    const size_t want = k > 0 ? n_in : 1;
+    if (got != want) {
+        throw error(strf("the backend gave %zu %s for %zu rows", got, what, want));
+    }
+    const int64_t len0 = (int64_t) s_.live->size();
+    s_.live->insert(s_.live->end(), plan_.input.begin(), plan_.input.end());
+    ++st_.appends;
+    st_.replayed += base_;
+    if (k == 0) {
+        carry_.clear();
+        rp_drop();
+        if (s_.held) {
+            s_.held(*s_.live);
+        }
+        step((size_t) 0, len0 + (int64_t) n_in);
+        return;
+    }
+    const int si = (int) src_;
+    st_.offered[si] += k;
+    ++st_.rounds[si];
+    for (size_t i = 0; i < k && i < (size_t) SPEC_MAX; ++i) {
+        ++st_.pos_offered[i];
+    }
+    size_t j = 0, kept = 0;
+    for (;;) {
+        const int64_t at  = len0 + (int64_t) (base_ + 1 + j);
+        const bool    go  = step(base_ + j, at);
+        const bool    hit = j < k && last_tok_ == prop_.tokens[j];
+        if (hit) {
+            ++kept;
+            ++st_.kept[si];
+            if (j < (size_t) SPEC_MAX) {
+                ++st_.pos_kept[j];
+            }
+        }
+        if (!go || !hit) {
+            break;
+        }
+        ++j;
+    }
+    const size_t keep = base_ + 1 + j;
+    if (plan_.verify_window) {
+        s_.be->window_keep(s_.seq, len0 + (int64_t) keep);
+        s_.live->resize((size_t) (len0 + (int64_t) keep));
+        carry_.clear();
+        if (keep < n_in) {
+            ++st_.rollbacks;
+        }
+    } else if (keep < n_in) {
+        s_.be->seq_restore(s_.seq, rp_.id);
+        s_.live->resize((size_t) rp_.pos);
+        carry_.assign(plan_.input.begin(), plan_.input.begin() + (ptrdiff_t) keep);
+        ++st_.rollbacks;
+    } else {
+        carry_.clear();
+    }
+    if (s_.held) {
+        s_.held(*s_.live);
+    }
+    n_cur_ = kept == k ? std::min<int32_t>(SPEC_MAX - 1, n_cur_ * 2) : std::max<int32_t>(1, (int32_t) kept + 1);
+}
+
+void spec_decoder::finish_argmax(const std::vector<int32_t> & ids) {
+    finish_known(ids.size(), "argmax ids", [&](size_t r, int64_t at) { return consume_argmax(ids[r], at); });
+}
+
+void spec_decoder::finish_top(const std::vector<top_logit> & t) {
+    const size_t K = (size_t) s_.smp->top_need();
+    if (K == 0 || t.size() % K != 0) {
+        throw error(strf("the backend gave %zu top-list entries for lists of %zu", t.size(), K));
+    }
+    finish_known(t.size() / K, "top lists", [&](size_t r, int64_t at) { return consume_top(t.data() + r * K, at); });
+}
+
 void spec_decoder::round() {
     const plan &   p = prepare();
     seq_input      in;
@@ -898,14 +997,40 @@ void spec_decoder::round() {
     in.pos    = first_positions((size_t) in.n);
     append_options ao;
     ao.logits        = p.logits;
-    ao.logits_out    = &rows_;
     ao.cvec          = s_.cvec;
     ao.ablate        = s_.ablate;
     ao.verify_window = p.verify_window;
+    const bool use_argmax = s_.be->info().fast_greedy_argmax && s_.smp->plain_greedy() && !s_.want_lp && !s_.shape;
+    if (use_argmax) {
+        ao.logits_out = nullptr;
+        ao.argmax_out = &argmax_rows_;
+        argmax_rows_.clear();
+        const clk::time_point t = clk::now();
+        s_.be->append(s_.seq, in, ao);
+        st_.verify_ms += ms_since(t);
+        finish_argmax(argmax_rows_);
+        return;
+    }
+    // A plain draw that reads only the row's top_k best (sampler::top_need) may take each row's top list from the
+    // backend instead of the row; the backend gives the rows when it has no lists or a row is not finite.
+    const int32_t top_k = s_.smp->top_need();
+    // (drafts that carry their distributions q take finish()'s rejection sampling, which reads the rows)
+    const bool use_top = top_k > 0 && !s_.want_lp && !s_.shape &&
+                         (prop_.tokens.empty() || prop_.q.size() < prop_.tokens.size() * (size_t) n_vocab_);
+    if (use_top) {
+        ao.top_k   = top_k;
+        ao.top_out = &tops_;
+    }
+    tops_.clear();
+    ao.logits_out = &rows_;
     rows_.clear();
     const clk::time_point t = clk::now();
     s_.be->append(s_.seq, in, ao);
     st_.verify_ms += ms_since(t);
+    if (use_top && !tops_.empty()) {
+        finish_top(tops_);
+        return;
+    }
     finish(rows_);
 }
 

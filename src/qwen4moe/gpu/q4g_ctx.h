@@ -76,3 +76,6 @@ class q4g_ops_base : public q4_dev_ops {
 // Windows): the bound applies only when rt_total fits in RAM; a larger total holds a carve-out, and rt_free stands.
 uint64_t q4g_integrated_free(uint64_t rt_free, uint64_t rt_total, uint64_t ram_total, uint64_t ram_usable,
                              uint64_t carve_free);
+
+// Lightweight device list probe (GetDeviceCount + GetDeviceProperties only; creates no device contexts).
+std::vector<q4_dev_info> q4g_probe_devices();

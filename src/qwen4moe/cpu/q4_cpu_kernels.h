@@ -123,6 +123,16 @@ using gemm_fn = void (*)(const void * w, size_t rb, int64_t nr, const act_row * 
 // block; q8_256: one per 16 values). Must give exactly the bytes the generic quantizer gives (see act_format).
 using quant_fn = void (*)(const float * x, int64_t n, int8_t * q, float * d, int16_t * s);
 
+// FITQ 16-row strip dot product (A8 integer inner loop, exact int32 sums):
+//   code: -1 (plain8) or 0..6 (t2..t6).
+//   strip_data: for plain8, 16 consecutive rows of K uint8 bytes; for packed, K/16 contiguous 16x16 tiles.
+//   a_q:  nt rows of K quantized int8 activations in [-127, 127], row t at a_q + t * K.
+//   xsum: nt row sums (sum_c a_q[t * K + c]).
+//   acc:  nt * 16 output int32 sums: acc[t * 16 + r] = sum_c q_u8[r, c] * a_q[t * K + c].
+// Every ISA lane produces bit-identical int32 sums.
+using fitq_strip_fn = void (*)(int8_t code, const uint8_t * strip_data, int64_t K, const int8_t * a_q,
+                               const int32_t * xsum, int64_t nt, int32_t * acc);
+
 struct type_kernels {
     vec_dot_fn dot;
     gemm_fn    gemm;  // optional; without it the dispatcher calls dot for each (row, token)
@@ -132,8 +142,9 @@ struct type_kernels {
 // replaces a type's {dot, gemm} pair only when the ISA file set its dot (a gemm alone is ignored, so a type never
 // mixes one lane's dot with another lane's gemm). quant[] entries replace the generic quantizers.
 struct kernel_table {
-    type_kernels type[wt::COUNT];
-    quant_fn     quant[k_act_formats];
+    type_kernels  type[wt::COUNT];
+    quant_fn      quant[k_act_formats];
+    fitq_strip_fn fitq_strip;
 };
 
 // ---------------------------------------------------------------------------------------------------------------

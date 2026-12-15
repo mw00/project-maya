@@ -111,11 +111,13 @@ private:
         for (;;) {
             const auto t0 = std::chrono::steady_clock::now();
             uint64_t g;
-            for (;;) {
+            unsigned spin = 0;   // (the clock read every 256 spins only: the loop itself is a few ns, the vDSO
+            for (;;) {           //  clock_gettime it made each iteration was a third of the lane's samples)
                 g = gen_.load(std::memory_order_acquire);
                 if (g != seen || quit_.load(std::memory_order_relaxed)) break;
                 cpu_relax();
-                if (std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(spin_us_)) {
+                if ((++spin & 0xffu) == 0 &&
+                    std::chrono::steady_clock::now() - t0 > std::chrono::microseconds(spin_us_)) {
                     std::unique_lock<std::mutex> lk(mu_);
                     sleeping_.fetch_add(1);
                     cv_.wait(lk, [&] { return gen_.load() != seen || quit_.load(); });

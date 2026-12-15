@@ -101,10 +101,23 @@ KEPT_FLAGS = ("--cpu-threads", "--reserve-gb", "--prefill-chunk", "--eos", "--la
 ISTA_REPO = "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
 ISTA_QUANTS = ("GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S")
 SEPARATE_TABLE = frozenset(ISTA_QUANTS)   # weight shard only in its repo; n-gram table loaded via --ple from Maya's repo
+# FITQ quants (FITQ 1.0, a trellis quant format; docs/qwen4moe/FITQ.md): one model.fitq a folder of Maya's own repo,
+# holding the trunk, its MTP layer and the n-gram table - no --ple, and --mtp by fitq_mtp's VRAM rule (or when asked);
+# pictures from the same mmproj file as the GGUF quants.  The manifest's "fitq" section pins them (repo, revision,
+# every file's size and sha256).
+FITQ_REPO = "peasantsmith/Qwen4-35B-A3B-FITQ"
+FITQ_QUANTS = ("FITQ-4.0bpw",)
+FITQ_MODEL_FILE = "model.fitq"
+# The separate Q8_0 MTP drafter file (the GGUF quants' default, mtp_drafter) for a FITQ model too, in place of the MTP
+# layer inside model.fitq: the engine takes --mtp beside a .fitq file (same tokens).  True: a FITQ setup defaults to
+# it where the whole model fits in VRAM with it (fitq_mtp; owner, 9 Dec 2026) and takes the layer inside model.fitq
+# otherwise (any expert outside VRAM on any card count, or no GPU info), while honouring an explicit --qwen4moe-mtp
+# q8|builtin; False: never.
+FITQ_MTP_FILE = True
 QUANT_NAMES = ("UD-IQ1_S", "UD-IQ1_M", "UD-IQ2_XXS", "UD-IQ2_XS", "UD-IQ2_S", "UD-IQ2_M", "UD-Q2_K_XL",
                "UD-IQ3_XXS", "UD-IQ3_S", "UD-Q3_K_XL", "UD-IQ4_XS", "UD-IQ4_NL", "UD-Q4_K_S", "UD-Q4_K_M",
                "UD-Q4_K_XL", "UD-Q5_K_S", "UD-Q5_K_M", "UD-Q5_K_XL", "UD-Q6_K", "UD-Q6_K_XL", "Q8_0", "UD-Q8_K_XL",
-               *ISTA_QUANTS, "BF16")
+               *ISTA_QUANTS, "BF16", *FITQ_QUANTS)
 # The quants of the repo the setup does not offer, and why.  The owner's decision of 4 Dec 2026: BF16 (113 GB to
 # download, three parts) is not offered - the biggest quant Maya offers is UD-Q8_K_XL, and Q8_0 stays.  They stay in
 # QUANT_NAMES: a name still parses (key_of, name_of, --qwen4moe-quant BF16 by hand), and a BF16 GGUF of a user's own
@@ -113,14 +126,27 @@ QUANT_NAMES = ("UD-IQ1_S", "UD-IQ1_M", "UD-IQ2_XXS", "UD-IQ2_XS", "UD-IQ2_S", "U
 NOT_OFFERED = {"BF16": "the owner's decision of 4 Dec 2026: the biggest quant offered is UD-Q8_K_XL - BF16 costs "
                        "113 GB to download and keeps nothing the Q8 files lose.  Not listed anywhere (no picker row, "
                        "no download offer); its files are still fetched when it is asked for by name"}
-OFFERED = tuple(n for n in QUANT_NAMES if n not in NOT_OFFERED)
+# The FITQ quants are live in every list (the picker, the download offer, the launcher's list, the Models page's
+# catalog): FITQ_LIVE is the one switch (True: offered like the GGUF quants).  MAYA_QWEN4_FITQ=1 in the environment
+# keeps working if FITQ_LIVE is turned off on a branch; held or not, a FITQ quant is set up when asked by its name
+# (--model qwen4-fitq-4.0bpw, --qwen4moe-quant FITQ-4.0bpw), as BF16 is.
+FITQ_LIVE = True
+HELD = {} if FITQ_LIVE or os.environ.get("MAYA_QWEN4_FITQ", "").strip() == "1" else \
+    {n: "held back until the owner's go: set up by its name only (MAYA_QWEN4_FITQ=1 lists it)" for n in FITQ_QUANTS}
+# The order every list offers them in: the FITQ quants FIRST (owner, 8 Dec 2026: "we will add this new fitq quant to
+# the top of the model picker and recommend it ahead of anything else"), then the GGUF quants smallest first.  Which
+# one is pre-selected is recommend()'s - the one rule.
+OFFERED = tuple([n for n in FITQ_QUANTS if n not in NOT_OFFERED and n not in HELD] +
+                [n for n in QUANT_NAMES if n not in FITQ_QUANTS and n not in NOT_OFFERED and n not in HELD])
 # the engram table each quant carries in its last part (unsloth: engram/README.md) or pairs with (ISTA-DASLab: Q8_0)
 TABLES = ("IQ4_NL", "Q5_1", "Q8_0", "BF16")
 BUNDLED_TABLE = {**{n: "IQ4_NL" for n in QUANT_NAMES[:15]}, "UD-Q5_K_S": "Q5_1", "UD-Q5_K_M": "Q5_1",
                  "UD-Q5_K_XL": "Q5_1", "UD-Q6_K": "Q8_0", "UD-Q6_K_XL": "Q8_0", "Q8_0": "Q8_0", "UD-Q8_K_XL": "Q8_0",
-                 **{n: "Q8_0" for n in ISTA_QUANTS}, "BF16": "BF16"}
+                 **{n: "Q8_0" for n in ISTA_QUANTS}, "BF16": "BF16", **{n: "FITQ" for n in FITQ_QUANTS}}
 MTP_CHOICES = ("builtin", "q8")           # the block inside the main file, or the updated Q8_0 MTP file (default)
-DEFAULT_MTP = "q8"                        # updated MTP weights (2026-12-07) from Maya's repo for every quant
+DEFAULT_MTP = "q8"                        # updated MTP weights (2026-12-07) from Maya's repo: the GGUF quants' default
+#                                           (a FITQ quant's default is fitq_mtp: the file where the whole model fits in
+#                                            VRAM with it, else fitq_default_mtp - the layer inside model.fitq)
 VISION_CHOICES = ("F16", "BF16", "F32", "off")
 DEFAULT_VISION = "F16"                    # (plan D9: Volta has no BF16, F32 doubles the size for no gain)
 # Pictures in a --serve config: the engine reads the vision projector there (--mmproj, the Qwen3-VL tower on its CPU,
@@ -206,8 +232,20 @@ def name_of(key) -> str | None:
 
 
 def maker_of(key) -> str:
-    """Who published a Qwen4 quant ("ISTA-DASLab" for GSQ-RCO-*, else "unsloth")."""
-    return "ISTA-DASLab" if name_of(key) in ISTA_QUANTS else "unsloth"
+    """Who published a Qwen4 quant ("ISTA-DASLab" for GSQ-RCO-*, "peasantsmith" for the FITQ quants in Maya's own
+    repo, else "unsloth")."""
+    n = name_of(key)
+    return "ISTA-DASLab" if n in ISTA_QUANTS else "peasantsmith" if n in FITQ_QUANTS else "unsloth"
+
+
+def is_fitq(key) -> bool:
+    """Whether a quant (any of its names) is a FITQ one."""
+    return name_of(key) in FITQ_QUANTS or name_of(key_of(key)) in FITQ_QUANTS
+
+
+def fitq_folder(name: str) -> str:
+    """A FITQ quant's folder in its repo (and under the model folder): Qwen4-35B-A3B-FITQ-4.0bpw."""
+    return f"{MODEL}-{name}"
 
 
 MODEL_IDS = ("qwen4", "qwen4moe", MODEL.lower(), "qwen4-35b", "qwen4-a3b")
@@ -326,13 +364,97 @@ def pinned(man: dict) -> dict:
     if isinstance(drafter, dict) and re.fullmatch(r"[0-9a-f]{40}", str(drafter.get("revision") or "")):
         take(drafter.get("files"), str(drafter.get("folder", "MTP")), str(drafter.get("repo") or repo),
              str(drafter["revision"]))
+    fitq = man.get("fitq")
+    if isinstance(fitq, dict) and re.fullmatch(r"[0-9a-f]{40}", str(fitq.get("revision") or "")):
+        for qname, q in (fitq.get("quants") or {}).items() if isinstance(fitq.get("quants"), dict) else ():
+            if isinstance(q, dict) and qname in FITQ_QUANTS:
+                take(q.get("files"), str(q.get("folder", fitq_folder(qname))), str(q.get("repo") or fitq.get("repo")
+                                                                                     or FITQ_REPO),
+                     str(q.get("revision") or fitq["revision"]))
     return out
+
+
+def fitq_default_mtp() -> str:
+    """A FITQ setup's fallback MTP choice when the PC cannot be weighed (no GPU memory information, or a FITQ model
+    with no planner row): the layer inside model.fitq.  Where the PC can be weighed, fitq_mtp() picks the Q8_0 drafter
+    file when the whole model fits in VRAM with it and the layer inside model.fitq otherwise (owner, 9 Dec 2026)."""
+    return "builtin"
+
+
+def _fitq_outside_vram(plan: dict, n_expert: int) -> int:
+    """How many routed experts stay outside VRAM in a fit planner result (0 when every layer is resident)."""
+    return sum((g["layers"][1] - g["layers"][0] + 1) * max(0, n_expert - int(g.get("experts_per_layer", 0)))
+               for g in (plan.get("gpus") or []) if not g.get("unused") and g.get("layers"))
+
+
+def fitq_mtp(name: str, vrams: list, ram_gb: float, ctx: int = DEFAULT_CONTEXT, kv: str = DEFAULT_KV,
+             unified: bool = False, ram_total_gb: float | None = None, asked: str | None = None) -> tuple:
+    """(the MTP choice for a FITQ quant on this PC, why).  Default (asked None; owner, 9 Dec 2026): the Q8_0 drafter
+    file where the whole model fits in VRAM (or unified memory) with it, and the layer inside model.fitq otherwise
+    (any routed expert outside VRAM on any card count, or no GPU information to weigh).  Asked "builtin": the layer
+    inside model.fitq.  Asked "q8": the Q8_0 drafter file wherever the planner places the model with it in VRAM and
+    RAM (a small card included: its expert layer goes through the same tiers), saying so when it changes the mode, or
+    the layer when the file would leave part of the model on the drive.  FITQ_MTP_FILE off: always the layer."""
+    if asked == "builtin":
+        return "builtin", "the MTP layer inside model.fitq, as asked"
+    if not FITQ_MTP_FILE:
+        return "builtin", "the MTP layer inside model.fitq"
+    if asked is None and not any(float(v or 0) > 0 for v in (vrams or [])):
+        return fitq_default_mtp(), "the MTP layer inside model.fitq: no GPU memory information to weigh"
+    try:
+        import qwen4moe_fit as QF
+        hw = _fitq_hw(vrams, ram_gb, unified, ram_total_gb)
+        filed = QF.fit(hw, name, int(ctx), kv=kv_of(kv), mtp="file")
+        inside = QF.fit(hw, name, int(ctx), kv=kv_of(kv), mtp="main") if asked == "q8" else None
+    except (ValueError, OSError, KeyError) as e:
+        if asked == "q8":
+            return "q8", f"the Q8_0 MTP file, as asked (not planned: {e})"
+        return fitq_default_mtp(), f"the MTP layer inside model.fitq (not planned: {e})"
+    if asked == "q8":
+        if not filed["fits"] and inside["fits"]:
+            return "builtin", ("the MTP layer inside model.fitq: the Q8_0 MTP file asked for would leave part of the "
+                               "model on the drive on this PC")
+        if filed["mode"] != inside["mode"]:
+            return "q8", (f"the Q8_0 MTP file, as asked: it makes it {filed['mode_name']} instead of "
+                          f"{inside['mode_name']} on this PC (the layer inside model.fitq needs about 0.9 GB less VRAM)")
+        return "q8", f"the Q8_0 MTP file, as asked ({filed['mode_name']} with it)"
+    if filed["fits"] and filed["mode"] == "gpu":
+        return "q8", "the Q8_0 MTP file: the whole model fits in VRAM with it"
+    if filed["fits"] and filed["mode"] == "unified":
+        return "q8", "the Q8_0 MTP file: the whole model fits in unified memory with it"
+    out_exp = _fitq_outside_vram(filed, QF.load_table()["geometry"]["n_expert"])
+    if out_exp > 0:
+        return "builtin", (f"the MTP layer inside model.fitq: {out_exp} "
+                           f"{'expert' if out_exp == 1 else 'experts'} would stay outside VRAM")
+    if filed["mode"] == "cpu":
+        return "builtin", "the MTP layer inside model.fitq: the model runs on the CPU, not in VRAM"
+    pool = "unified memory" if unified else "VRAM"
+    return "builtin", f"the MTP layer inside model.fitq: the whole model does not fit in {pool} with the Q8_0 MTP file"
+
+
+def fitq_entry(man: dict, name: str) -> dict:
+    """A FITQ quant's record in the manifest's "fitq" section ({} when there is none)."""
+    q = ((man.get("fitq") or {}).get("quants") or {}).get(name) if isinstance(man.get("fitq"), dict) else None
+    return q if isinstance(q, dict) else {}
+
+
+def fitq_files(pins: dict, name: str) -> list:
+    """A FITQ quant's files in its repo, model.fitq first and its tokenizer and config files after it ([] when the
+    manifest does not pin model.fitq)."""
+    folder = fitq_folder(name)
+    main = f"{folder}/{FITQ_MODEL_FILE}"
+    if main not in pins:
+        return []
+    return [main] + sorted(p for p in pins if p.rpartition("/")[0] == folder and p != main)
 
 
 def quant_parts(pins: dict, name: str) -> list:
     """A quant's files in the repo, part 1 first ([] when the manifest does not pin all of them).
     Quants in SEPARATE_TABLE (ISTA-DASLab GSQ-RCO) ship only parts 1..count-1 at the repo root and pair with a separate
     n-gram table in pins (from Maya's repo)."""
+    if name in FITQ_QUANTS:                         # (model.fitq alone: its folder's other files are not parts)
+        files = fitq_files(pins, name)
+        return files[:1]
     stem = f"{MODEL}-{name}"
     mine = [p for p in pins if p.endswith(".gguf") and (
         p.rpartition("/")[0] == name or
@@ -411,6 +533,9 @@ def main_gb(man: dict, name: str) -> float | None:
     parts = quant_parts(pins, name)
     if not parts:
         return None
+    if name in FITQ_QUANTS:                         # (model.fitq less its n-gram table: the table stays on the host)
+        table = int((fitq_entry(man, name).get("bytes") or {}).get("table") or 0)
+        return (pins[parts[0]].size - table) / 1e9
     if name in SEPARATE_TABLE:
         return sum(pins[p].size for p in parts) / 1e9
     return sum(pins[p].size for p in parts[:-1]) / 1e9 if len(parts) > 1 else pins[parts[0]].size / 1e9
@@ -422,6 +547,8 @@ def download_gb(man: dict, name: str) -> float | None:
     parts = quant_parts(pins, name)
     if not parts:
         return None
+    if name in FITQ_QUANTS:                         # (model.fitq and its small files; the table is inside)
+        return sum(pins[p].size for p in fitq_files(pins, name)) / 1e9
     total = sum(pins[p].size for p in parts)
     if name in SEPARATE_TABLE:
         hub = table_path(pins, bundled_table(man, name) or "")
@@ -498,7 +625,7 @@ def cache_bytes(ctx: int, kv: str = DEFAULT_KV, quant: str | None = None, parall
 
 
 def fit_verdict(key, vrams, ram_gb: float, ctx: int, kv: str = DEFAULT_KV, unified: bool = False,
-                ram_total_gb: float | None = None, parallel: int = 1, table=None) -> dict:
+                ram_total_gb: float | None = None, parallel: int = 1, table=None, mtp: str = "main") -> dict:
     """How the quant runs on this PC, as the setup and the Models page say it (owner, 4 Dec 2026): the mode's name -
     resident, hybrid, unified memory or drive - with a rough speed note, and the memory the context needs.  A quant
     that fits neither the VRAM nor the RAM is never refused: it runs in "drive" mode, slower (its experts read from
@@ -515,7 +642,7 @@ def fit_verdict(key, vrams, ram_gb: float, ctx: int, kv: str = DEFAULT_KV, unifi
     else:
         hw = hw_of(engine_cards(vrams), ram_gb)
     try:
-        p = QF.fit(hw, name, int(ctx), parallel=parallel, kv=kv_of(kv), table=table)
+        p = QF.fit(hw, name, int(ctx), parallel=parallel, kv=kv_of(kv), table=table, mtp=mtp)
     except (ValueError, OSError) as e:      # (a GGUF of the user's own: the planner has no table row for it)
         cache = cache_bytes(ctx, kv, None, parallel, table)
         return {"quant": name, "mode": None, "mode_name": None, "speed": "", "cache_bytes": cache,
@@ -608,14 +735,81 @@ def config_key(cfg: dict):
     return ((cfg.get("installer") or {}).get("qwen4moe_quant") or None)
 
 
+def _fitq_hw(vrams: list, ram_gb: float, unified: bool, ram_total_gb):
+    """The fit planner's hardware record, as suggested() builds it from the host's own figures."""
+    if unified:
+        tot = ram_total_gb or ram_gb
+        return hw_of([apu_budget_gb(max([float(v or 0) for v in vrams] or [0.0]), tot)], tot, unified=True)
+    return hw_of(engine_cards(vrams), ram_gb)
+
+
+def fitq_need_gb(man: dict, name: str, model_dir=None) -> float:
+    """GB a FITQ quant's download still needs on this PC: its pinned files not whole in model_dir (all of them
+    without a folder)."""
+    pins = pinned(man)
+    files = fitq_files(pins, name)
+    if model_dir is None:
+        return sum(pins[h].size for h in files) / 1e9
+    return sum(pins[h].size for h in files if not part_here(pins, h, model_dir)) / 1e9
+
+
+def recommend(man: dict, vrams: list, ram_gb: float, ctx: int = DEFAULT_CONTEXT, kv: str = DEFAULT_KV,
+              unified: bool = False, ram_total_gb: float | None = None, disk_free_gb: float | None = None,
+              model_dir=None) -> dict:
+    """THE recommendation rule - the one place every list asks (the setup's quant and model questions, --check, the
+    Models page).  Owner, 8 Dec 2026: the FITQ quant is listed first and recommended ahead of anything else; my reading,
+    asked of the owner: never recommend a model that cannot load.  So:
+      1. a FITQ quant the setup offers (OFFERED: FITQ_LIVE, or MAYA_QWEN4_FITQ=1) is the recommendation wherever the fit
+         planner places it in this PC's memory - VRAM and RAM, one unified pool, or the CPU's RAM - with nothing left
+         to the drive (its verdict "fits", at the largest context it finds, at least the smallest of the menu), and the
+         disk holds what is still to download (disk_free_gb, when the caller knows it, with SPARE_GB to spare);
+      2. else suggested_gguf(): the largest GGUF quant that fits (plan D7).
+    Every figure is the host's own (vrams, ram_gb, unified, the disk): no constants of any PC.
+    Returns {"quant" (None: the manifest lists none), "fitq" (the FITQ quant weighed, or None), "fitq_runs" (bool),
+    "why" (one line: why FITQ is or is not the recommendation)}."""
+    names = listed(man)
+    fitq = next((n for n in names if n in FITQ_QUANTS), None)
+    out = {"quant": None, "fitq": fitq, "fitq_runs": False, "why": ""}
+    if fitq is not None:
+        try:
+            import qwen4moe_fit as QF
+            v = QF.fit(_fitq_hw(vrams, ram_gb, unified, ram_total_gb), fitq, None, kv=kv_of(kv))
+            fits = bool(v["fits"])
+            out["why"] = (f"{fitq}: {v['mode_name']} on this PC" if fits else
+                          f"{fitq}: this PC's VRAM and RAM do not hold it (it would read from the drive)")
+        except (ValueError, OSError, KeyError) as e:
+            fits = False
+            out["why"] = f"{fitq}: not planned ({e})"
+        need = fitq_need_gb(man, fitq, model_dir)
+        if fits and disk_free_gb is not None and need + SPARE_GB > float(disk_free_gb):
+            fits = False
+            out["why"] = f"{fitq}: {need:.0f} GB to download, {float(disk_free_gb):.0f} GB free on the disk"
+        out["fitq_runs"] = fits
+        if fits:
+            out["quant"] = fitq
+            return out
+    out["quant"] = suggested_gguf(man, vrams, ram_gb, ctx, kv, unified, ram_total_gb)
+    return out
+
+
+SPARE_GB = 3.0                            # (what a download keeps free beside it: disk_shortfall's spare)
+
+
 def suggested(man: dict, vrams: list, ram_gb: float, ctx: int = DEFAULT_CONTEXT, kv: str = DEFAULT_KV,
-              unified: bool = False, ram_total_gb: float | None = None) -> str | None:
+              unified: bool = False, ram_total_gb: float | None = None, disk_free_gb: float | None = None,
+              model_dir=None) -> str | None:
+    """The quant pre-selected for this PC: recommend()'s (FITQ first where it runs here, else the GGUF that fits)."""
+    return recommend(man, vrams, ram_gb, ctx, kv, unified, ram_total_gb, disk_free_gb, model_dir)["quant"]
+
+
+def suggested_gguf(man: dict, vrams: list, ram_gb: float, ctx: int = DEFAULT_CONTEXT, kv: str = DEFAULT_KV,
+                   unified: bool = False, ram_total_gb: float | None = None) -> str | None:
     """Plan D7: the largest quant (up to UD-Q8_K_XL) whose main file fits the GPUs with room for the context; none
     fits: UD-Q4_K_XL with part of its experts in RAM where VRAM and RAM hold it, else the largest they hold, else the
     smallest the repo has (owner, 4 Dec 2026: a quant is never refused - it runs from the drive).  The engram table
     stays in RAM (16 of its rows are read a token).  unified: an integrated-memory PC - the budget is
     apu_budget_gb(the GPU's share, the RAM), one copy of the experts.  None: the manifest lists no quant."""
-    names = listed(man)
+    names = [n for n in listed(man) if n not in FITQ_QUANTS]   # (FITQ: recommend()'s first step)
     if not names:
         return None
     try:
@@ -751,6 +945,10 @@ def find_quant(man: dict, model_dir: Path) -> str | None:
     pins = pinned(man)
     for n in reversed(QUANT_NAMES):
         parts = quant_parts(pins, n)
+        if parts and n in FITQ_QUANTS:              # (a model.fitq of this size: the pinned one; another FITQ model
+            if part_here(pins, parts[0], model_dir):    # is a model of the user's own - own_model reads it)
+                return n
+            continue
         if parts and (local_path(model_dir, parts[0]).is_file() or
                       ("/" not in parts[0] and (Path(model_dir) / n / parts[0]).is_file())):
             return n
@@ -790,6 +988,8 @@ def plan(man: dict, key, model_dir: Path, table: str | None = None, mtp: str = D
                       f"the manifest ({MANIFEST}) is not there yet or lists no {name}")
     d = Path(model_dir)
     notes: list = []
+    if name in FITQ_QUANTS:
+        return _plan_fitq(man, name, pins, d, table, mtp, vision, backend, engine_flags, drafting)
     if table and table not in TABLES and table != "own":
         raise Refused(f"the engram table {table} is not one of the repo's: " + ", ".join(TABLES))
     bundled = bundled_table(man, name)
@@ -855,6 +1055,16 @@ def plan(man: dict, key, model_dir: Path, table: str | None = None, mtp: str = D
             raise Refused(f"{MANIFEST.name} pins no MTP file", "set it up with the MTP block of the main file")
         out["mtp"] = Want("mtp", hub, local_path(d, hub), pins[hub])
         wants.append(out["mtp"])
+    hub = _vision_want(pins, vision, backend, engine_flags, notes)
+    if hub is not None:
+        out["mmproj"] = Want("mmproj", hub, local_path(d, hub), pins[hub])
+        wants.append(out["mmproj"])
+    out["wants"] = wants
+    return out
+
+
+def _vision_want(pins: dict, vision: str, backend: str, engine_flags, notes: list):
+    """The vision file's Want for a plan, or None (said in notes): the same rules for every quant."""
     if vision != "off" and backend == "intel":
         notes.append("pictures are not on Intel GPUs yet: text only")
     elif vision != "off" and not serves_pictures(engine_flags):
@@ -864,6 +1074,41 @@ def plan(man: dict, key, model_dir: Path, table: str | None = None, mtp: str = D
         hub = mmproj_path(pins, vision)
         if hub is None:
             raise Refused(f"{MANIFEST.name} pins no mmproj-{vision}.gguf", "--no-vision sets it up without pictures")
+        return hub
+    return None
+
+
+def _plan_fitq(man: dict, name: str, pins: dict, d: Path, table, mtp: str, vision: str, backend: str,
+               engine_flags, drafting: str = "auto") -> dict:
+    """plan() for a FITQ quant: model.fitq (the engine reads it in place with --model; it holds the MTP layer and the
+    n-gram table) and its tokenizer and config files in its own folder, Qwen4-35B-A3B-FITQ-4.0bpw/, and the vision
+    file as for the GGUF quants.  No engram table option (said, never refused); the Q8_0 MTP file for mtp "q8"
+    (fitq_mtp: default where the whole model fits in VRAM with it, or asked by hand), as for the GGUF quants."""
+    notes: list = []
+    if table and table != "own":
+        notes.append(f"the engram table {table}: {name} carries its own n-gram table inside {FITQ_MODEL_FILE} - "
+                     "that one is used")
+    files = fitq_files(pins, name)
+    wants = [Want("part" if i == 0 else "side", hub, local_path(d, hub), pins[hub]) for i, hub in enumerate(files)]
+    out = {"name": name, "key": name.lower(), "first": wants[0].local, "table": None, "mtp": None, "mmproj": None,
+           "skipped": None, "notes": notes, "bundled": BUNDLED_TABLE.get(name), "table_type": None, "format": "fitq"}
+    if mtp == "q8" and not FITQ_MTP_FILE:
+        notes.append(f"the MTP file: {name} drafts with the MTP layer inside {FITQ_MODEL_FILE} - no MTP file")
+    elif mtp == "q8" and drafting == "off":
+        notes.append("the MTP file: drafting is off, so it is not downloaded")
+    elif mtp == "q8" and backend == "intel":
+        notes.append("the MTP file: drafting is not on Intel GPUs yet - not downloaded")
+    elif mtp == "q8" and (MTP_FLAG not in engine_flags or mtp_drafter_pending(man)):
+        notes.append(f"the MTP file: not usable with this {ENGINE} or manifest - the layer inside {FITQ_MODEL_FILE} "
+                     "drafts")
+    elif mtp == "q8":
+        hub = mtp_path(pins, man)
+        if hub is None:
+            raise Refused(f"{MANIFEST.name} pins no MTP file", "set it up with --qwen4moe-mtp builtin")
+        out["mtp"] = Want("mtp", hub, local_path(d, hub), pins[hub])
+        wants.append(out["mtp"])
+    hub = _vision_want(pins, vision, backend, engine_flags, notes)
+    if hub is not None:
         out["mmproj"] = Want("mmproj", hub, local_path(d, hub), pins[hub])
         wants.append(out["mmproj"])
     out["wants"] = wants
@@ -913,7 +1158,8 @@ def groups(p: dict, about: str) -> list:
 
 
 def own_model(where) -> Path | None:
-    """A Qwen4 MoE GGUF of the user's own in a folder (or the file): its first part, by tools/qwen4moe_detect.py."""
+    """A Qwen4 MoE GGUF of the user's own in a folder (or the file): its first part, by tools/qwen4moe_detect.py; a
+    FITQ model folder of the user's own: its .fitq file."""
     import qwen4moe_detect as QD
     if not where or not Path(where).exists():
         return None
@@ -937,14 +1183,31 @@ def tokenizer_hash() -> str:
         return ""
 
 
+def is_fitq_file(path) -> bool:
+    """Whether a model file is a FITQ one (by its name, or its first bytes)."""
+    p = Path(path)
+    if p.suffix.lower() == ".fitq":
+        return True
+    try:
+        with open(p, "rb") as f:
+            return f.read(4) == b"FITQ"
+    except OSError:
+        return False
+
+
 def tokenizer(first: Path, out: Path, own_template: Path | None = None, again: bool = False) -> tuple:
     """<model folder>/maya-qwen4moe/tokenizer from the GGUF (serve/qwen4_tokenizer.py: tokenizer.json with pre
-    "qwen4", vocab.json, merges.txt, the chat template): (its folder, a line to say).  The template: a
+    "qwen4", vocab.json, merges.txt, the chat template) - a FITQ model's from the tokenizer.json beside its .fitq
+    file, as the engine reads it: (its folder, a line to say).  The template: a
     chat_template.jinja beside the model wins, else the GGUF's own, else tools/qwen4/chat_template.jinja.  Written
     again only when the GGUF, the template or the tokenizer module changed."""
     tdir = Path(out) / "tokenizer"
+    fitq = is_fitq_file(first)
     sig = {"name": Path(first).name, "size": Path(first).stat().st_size, "tokenizer": tokenizer_hash(),
            "template": hashlib.sha256(own_template.read_bytes()).hexdigest()[:16] if own_template else None}
+    if fitq:                                        # (its vocabulary is tokenizer.json beside it: a change shows)
+        tj = Path(first).parent / "tokenizer.json"
+        sig["tokenizer_json"] = tj.stat().st_size if tj.is_file() else None
     try:
         rec = json.loads((Path(out) / SOURCES).read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -955,14 +1218,14 @@ def tokenizer(first: Path, out: Path, own_template: Path | None = None, again: b
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
     from serve.qwen4_tokenizer import Qwen4Tokenizer, write_pack_dir
-    tok = Qwen4Tokenizer.from_gguf(first)
+    tok = Qwen4Tokenizer.from_hf_dir(Path(first).parent) if fitq else Qwen4Tokenizer.from_gguf(first)
     write_pack_dir(tok, tdir)
     embedded = tok.chat_template
     if own_template is not None:
         (tdir / "chat_template.jinja").write_text(own_template.read_text(encoding="utf-8"), encoding="utf-8")
         said = "the chat template beside the model"
     elif embedded:
-        said = "the GGUF's own chat template"
+        said = "the model's own chat template" if fitq else "the GGUF's own chat template"
         if TEMPLATE.is_file() and TEMPLATE.read_text(encoding="utf-8").strip() != embedded.strip():
             said += f" (it differs from {TEMPLATE.relative_to(ROOT)}; the GGUF's is used, as llama.cpp does)"
     else:
@@ -1106,6 +1369,11 @@ def model_files(cfg: dict) -> list:
     args = [str(x) for x in cfg.get("args") or []]
     val = lambda f: Path(args[args.index(f) + 1]) if f in args[:-1] else None  # noqa: E731
     first, out = val("--model"), []
+    if first is not None and first.suffix.lower() == ".fitq":    # (FITQ: the file and the small files it reads)
+        out.append(first)
+        out += [first.parent / n for n in ("tokenizer.json", "tokenizer_config.json", "chat_template.jinja")
+                if (first.parent / n).is_file()]
+        first = None
     if first is not None:
         out.append(first)
         m = SPLIT_RX.search(first.name)
@@ -1132,6 +1400,8 @@ def load_line(cfg: dict) -> list:
     backend = args[args.index("--backend") + 1] if "--backend" in args[:-1] else "cpu"
     where = "on the CPU (this PC has no GPU the engine computes on, or its build has none for it)" \
         if backend == "cpu" else "on the GPU (" + backend.upper() + ")"
-    return [f"{SHOWN}: the engine reads the GGUF files in place (no pack) and computes {where};",
+    model = args[args.index("--model") + 1] if "--model" in args[:-1] else ""
+    what = "the FITQ file" if model.lower().endswith(".fitq") else "the GGUF files"
+    return [f"{SHOWN}: the engine reads {what} in place (no pack) and computes {where};",
             "loading takes seconds to a minute, the engram table stays in RAM; one answer at a time" +
             (", pictures read by the vision file." if pictures else ", text only.")]

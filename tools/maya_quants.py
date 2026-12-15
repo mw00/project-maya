@@ -17,6 +17,7 @@ The files already published keep their names (their manifests list them).
 from __future__ import annotations
 
 import importlib.util
+import json
 import re
 import sys
 from pathlib import Path
@@ -305,11 +306,27 @@ QWEN4_EXPERT_TYPES = {                                                        # 
     "GSQ-RCO-IQ3_S": {"IQ1_M": 2, "IQ2_XXS": 4, "IQ2_XS": 2, "IQ2_S": 5, "IQ3_XXS": 16, "IQ3_S": 91},                    # 3.26
     "BF16": {"BF16": 120},                                                    # 16.00
 }
-QWEN4_NAMES = {n.lower(): n for n in QWEN4_EXPERT_TYPES}   # key -> quant's name ("ud-q4_k_xl": "UD-Q4_K_XL")
+# FITQ quants of Qwen4-35B-A3B (FITQ 1.0, a trellis quant format: one model.fitq with its MTP layer and n-gram table
+# inside; docs/qwen4moe/FITQ.md), in Maya's own repo: their routed experts' bits a weight, from the file's header (the
+# experts' bytes - sign vectors and row scales included - over their weights; tools/qwen4/download.json "fitq")
+QWEN4_FITQ_REPO = "peasantsmith/Qwen4-35B-A3B-FITQ"
+def _fitq_bits() -> dict:
+    """{FITQ quant: its routed experts' bits a weight} from tools/qwen4/fitq_table.json (the header's own figures,
+    tools/qwen4/fitq_table.py); {} when the table cannot be read."""
+    try:
+        rows = json.loads((Path(__file__).resolve().parent / "qwen4" / "fitq_table.json").read_text(encoding="utf-8"))
+        return {n: float(r["expert_bits"]) for n, r in rows["quants"].items() if r.get("expert_bits")}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+
+QWEN4_FITQ_BITS = _fitq_bits()                                     # ({"FITQ-4.0bpw": 3.89})
+QWEN4_NAMES = {**{n.lower(): n for n in QWEN4_EXPERT_TYPES},      # key -> quant's name ("ud-q4_k_xl": "UD-Q4_K_XL")
+               **{n.lower(): n for n in QWEN4_FITQ_BITS}}
 # the model by its name alone (its files then asked, or --qwen4moe-quant): tools/qwen4moe_setup.py's MODEL_IDS (MODEL's
 # name among them), Qwen's own repo name, unsloth's and ISTA-DASLab's
 QWEN4_IDS = ("qwen4", QWEN4, "qwen4-35b-a3b", "qwen4-35b", "qwen4-a3b", "qwen/qwen4-35b-a3b", QWEN4_REPO.lower(),
-             QWEN4_ISTA_REPO.lower())
+             QWEN4_ISTA_REPO.lower(), QWEN4_FITQ_REPO.lower())
 # the download manifest (the files of each quant, pinned by the repo's commit, with their sizes and sha256) - the one
 # name for it: tools/qwen4moe_setup.py (MANIFEST, and its reader: load_manifest, listed, download_gb) takes it from
 # here, and the Models page's catalog reads it through that reader (serve/model_pull.py)
@@ -319,12 +336,16 @@ QWEN4_MANIFEST = Path(__file__).resolve().parent / "qwen4" / "download.json"
 def qwen4_by(name: str) -> str:
     """Who published a Qwen4 GGUF quant ("ISTA-DASLab" for GSQ-RCO-*, else "unsloth")."""
     canon = QWEN4_NAMES.get(str(name or "").strip().lower(), name)
-    return "ISTA-DASLab" if canon in QWEN4_ISTA_QUANTS else "unsloth"
+    return "ISTA-DASLab" if canon in QWEN4_ISTA_QUANTS else "peasantsmith" if canon in QWEN4_FITQ_BITS else "unsloth"
 
 
 def qwen4_bits(name: str) -> float:
-    """A Qwen4 GGUF's routed-expert bits a weight, by its name or key ("UD-Q4_K_XL": 5.31)."""
-    mix = QWEN4_EXPERT_TYPES[QWEN4_NAMES.get(str(name).lower(), name)]
+    """A Qwen4 quant's routed-expert bits a weight, by its name or key ("UD-Q4_K_XL": 5.31; "FITQ-4.0bpw": 3.89, its
+    row scales and sign vectors counted)."""
+    canon = QWEN4_NAMES.get(str(name).lower(), name)
+    if canon in QWEN4_FITQ_BITS:
+        return QWEN4_FITQ_BITS[canon]
+    mix = QWEN4_EXPERT_TYPES[canon]
     return sum(n * GGML_BLOCKS[t][1] * 8 / GGML_BLOCKS[t][0] for t, n in mix.items()) / sum(mix.values())
 
 
@@ -334,6 +355,11 @@ def qwen4_key(name: str) -> str | None:
     ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF:[GSQ-RCO-]IQ2_S), or by qwen4-<key> / qwen4moe-<key>, any case; None
     otherwise.  (The setup id: QWEN4_QUANTS.)"""
     low = (name or "").strip().lower().removeprefix("hf.co/")
+    fitq_prefix = f"{QWEN4_FITQ_REPO.lower()}:"
+    if low.startswith(fitq_prefix):                  # (peasantsmith/Qwen4-35B-A3B-FITQ:[FITQ-]4.0bpw)
+        rest = low[len(fitq_prefix):]
+        rest = rest if rest.startswith("fitq-") else f"fitq-{rest}"
+        return rest if rest in QWEN4_NAMES else None
     ista_prefix = f"{QWEN4_ISTA_REPO.lower()}:"
     if low.startswith(ista_prefix):
         rest = low[len(ista_prefix):]
@@ -353,8 +379,13 @@ def qwen4_key(name: str) -> str | None:
 # them).  The quants the setup does not offer (tools/qwen4moe_setup.py NOT_OFFERED, which carries the reason: BF16,
 # the owner's decision of 4 Dec 2026) are left out; they stay in QWEN4_EXPERT_TYPES and QWEN4_NAMES, so a BF16 GGUF
 # of a user's own still resolves, is named, is shown and loads - it is just not offered by the setup or the Models page
-QWEN4_QUANTS = tuple((QWEN4, key, name, f"qwen4-{key}") for key, name in QWEN4_NAMES.items()
-                     if name not in (getattr(_qwen4moe_setup, "NOT_OFFERED", None) or {}))
+_q4_offered = getattr(_qwen4moe_setup, "OFFERED", None)
+QWEN4_QUANTS = (tuple((QWEN4, name.lower(), name, f"qwen4-{name.lower()}") for name in _q4_offered
+                      if name.lower() in QWEN4_NAMES)
+                if _q4_offered is not None else
+                tuple((QWEN4, key, name, f"qwen4-{key}") for key, name in QWEN4_NAMES.items()
+                      if name not in (getattr(_qwen4moe_setup, "NOT_OFFERED", None) or {})
+                      and name not in (getattr(_qwen4moe_setup, "HELD", None) or {})))
 
 
 # Maya's own quants: (family, the setup's key for it, its tier, its setup id).  The key is what the setup and the
@@ -400,7 +431,7 @@ OTHERS = {("deepseek", "gguf-q8"): "UD-Q8_K_XL", ("deepseek", "gguf-q4"): "UD-Q4
           ("ik2", "ud-q4_k_xl"): "unsloth UD-Q4_K_XL",  # (unsloth's GGUF of Inkling-2-Mini: the setup's before)
           ("ik2", "iq2_xxs-mix"): "IQ2_XXS-mix",        # (Inkling-2-Small's GGUF, peasantsmith/Inkling-2-Small-GGUF)
           ("ik2", "iq1_s-mix"): "IQ1_S-mix",            # (its smaller GGUF, the same repo: 129.7 GB)
-          **{(QWEN4, n.lower()): n for n in QWEN4_EXPERT_TYPES}}   # (unsloth's 23 GGUFs: offered or a user's own)
+          **{(QWEN4, n.lower()): n for n in QWEN4_NAMES.values()}}   # (unsloth's 23 GGUFs, ISTA's, the FITQ ones)
 # files of the base model rather than CYBER-FROST: the model's name on screen without "(CYBER-FROST)"
 SHOWN_KEY = {("qwen", "ud-iq2_xs"): "Qwen-3.8-Flash-Next",
              ("ik2", "iq2_xxs-mix"): "Inkling 2 Small",   # (Inkling 2's other size: its own name on screen)

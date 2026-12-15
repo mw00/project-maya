@@ -4,18 +4,24 @@
 import json, sys, urllib.request
 from pathlib import Path
 
-OUT = Path(sys.argv[1] if len(sys.argv) > 1 else "badges")
-# (file name, label, Hugging Face repo)
+# (file name, label, Hugging Face repo or repos whose all-time downloads are summed)
 BADGES = [
-    ("glm53", "GLM-5.3 Maya downloads", "peasantsmith/GLM-5.3-Maya-GGUF"),
-    ("glm", "GLM-5.3-Flash Maya downloads", "peasantsmith/GLM-5.3-Flash-Maya-GGUF"),
-    ("glm-m-derisked", "GLM-5.3-Flash Maya-M-Derisked downloads", "peasantsmith/GLM-5.3-Flash-Maya-M-Derisked-IQ2_S-GGUF"),
-    ("deepseek", "DeepSeek-V4.1-Flash Maya downloads", "peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF"),
-    ("minimax", "MiniMax-M3.1-Flash Maya downloads", "peasantsmith/MiniMax-M3.1-Flash-Maya-GGUF"),
-    ("hy4", "Hy4-Flash Maya downloads", "peasantsmith/Hy4-Flash-Maya-GGUF"),
-    ("inkling", "Inkling 2 Mini Maya downloads", "peasantsmith/Inkling-2-Mini-Maya-GGUF"),
-    ("inkling-small", "Inkling 2 Small downloads", "peasantsmith/Inkling-2-Small-GGUF"),
-    ("ling", "Ling-3.2-air Maya downloads", "peasantsmith/Ling-3.2-air-Maya-GGUF"),
+    ("glm", "GLM-5.3-Flash Maya downloads", (
+        "peasantsmith/GLM-5.3-Flash-Maya-GGUF",
+        "peasantsmith/GLM-5.3-Flash-Maya-M-Derisked-IQ2_S-GGUF",
+    )),
+    ("glm53", "GLM-5.3 Maya downloads", ("peasantsmith/GLM-5.3-Maya-GGUF",)),
+    ("deepseek", "DeepSeek-V4.1-Flash Maya downloads", ("peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF",)),
+    ("minimax", "MiniMax-M3.1-Flash Maya downloads", ("peasantsmith/MiniMax-M3.1-Flash-Maya-GGUF",)),
+    ("hy4", "Hy4-Flash Maya downloads", ("peasantsmith/Hy4-Flash-Maya-GGUF",)),
+    ("inkling", "Inkling 2 Mini Maya downloads", ("peasantsmith/Inkling-2-Mini-Maya-GGUF",)),
+    ("inkling-small", "Inkling 2 Small downloads", ("peasantsmith/Inkling-2-Small-GGUF",)),
+    ("ling", "Ling-3.2-air Maya downloads", ("peasantsmith/Ling-3.2-air-Maya-GGUF",)),
+    ("qwen4", "Qwen4-35B-A3B Maya downloads", (
+        "peasantsmith/Qwen4-35B-A3B-FITQ",
+        "peasantsmith/Qwen4-35B-A3B-Maya-GGUF",
+    )),
+    ("qwen38", "Qwen3.8-Flash-Next downloads", ("peasantsmith/CYBER-FROST-3.8-PS-GUFF",)),
 ]
 
 
@@ -54,17 +60,25 @@ def svg(label: str, value: str) -> str:
             f'<text x="{lw + vw / 2:.1f}" y="14" {fit(vw)}>{value}</text></g></svg>\n')
 
 
-def main() -> int:
-    OUT.mkdir(parents=True, exist_ok=True)
+def main(out=None) -> int:
+    out_dir = Path(out if out is not None else (sys.argv[1] if len(sys.argv) > 1 else "badges"))
+    out_dir.mkdir(parents=True, exist_ok=True)
     failed = 0
-    for name, label, repo in BADGES:
-        try:
-            n = downloads(repo)
-        except Exception as e:   # keep yesterday's badge rather than a broken one
-            print(f"{repo}: {e}", file=sys.stderr)
+    for name, label, repos in BADGES:
+        repo_list = (repos,) if isinstance(repos, str) else tuple(repos)
+        n = 0
+        failed_repo = None
+        for repo in repo_list:
+            try:
+                n += downloads(repo)
+            except Exception as e:   # keep yesterday's badge rather than a broken or partial one
+                print(f"{repo}: {e}", file=sys.stderr)
+                failed_repo = repo
+                break
+        if failed_repo is not None:
             failed += 1
             continue
-        (OUT / f"{name}.svg").write_text(svg(label, f"{n:,}"), encoding="utf-8")
+        (out_dir / f"{name}.svg").write_text(svg(label, f"{n:,}"), encoding="utf-8")
         print(f"{name}: {n:,}")
     return 1 if failed == len(BADGES) else 0
 

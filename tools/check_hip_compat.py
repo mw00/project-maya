@@ -97,8 +97,10 @@ def unmapped(repo: Path) -> list:
     for top in ("src", "include", "tests"):
         for pat in SOURCES:
             for f in sorted((repo / top).rglob(pat)):
-                # (include/maya/sycl_compat is the Intel build's own layer: the HIP build never compiles it)
-                if compat in f.parents or compat.parent / "sycl_compat" in f.parents:
+                # (include/maya/sycl_compat is the Intel build's own layer, and src/qwen4moe/gpu/q4g_p4.cu is the
+                #  Pascal sm_6x CUDA-only unit: the HIP build never compiles either)
+                if (compat in f.parents or compat.parent / "sycl_compat" in f.parents or
+                        f.relative_to(repo).as_posix() == "src/qwen4moe/gpu/q4g_p4.cu"):
                     continue
                 text = strip_comments_and_strings(f.read_text(encoding="utf-8", errors="replace"))
                 for no, line in hip_lines(text):

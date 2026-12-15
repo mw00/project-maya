@@ -44,6 +44,7 @@
 #pragma once
 
 #include "q4_gguf.h"  // q4::error
+#include "q4_sampler.h"  // q4::top_logit
 
 #include <cstddef>
 #include <cstdint>
@@ -69,9 +70,10 @@ struct backend_info {
     uint64_t    experts_total = 0;   // routed experts over every trunk MoE layer (INFO experts)
     uint64_t    experts_vram  = 0;   // of those, held in VRAM (INFO expert_slots)
     uint64_t    experts_ram   = 0;   // held in RAM (INFO ram_slots); the rest are read from the SSD
-    bool        embd_input    = false;  // append() takes embedding rows (pictures)
-    bool        mtp           = false;  // draft() works
-    int32_t     verify_window = 0;      // max inputs of one on-device verify-window append (0: none)
+    bool        embd_input         = false;  // append() takes embedding rows (pictures)
+    bool        mtp                = false;  // draft() works
+    int32_t     verify_window      = 0;      // max inputs of one on-device verify-window append (0: none)
+    bool        fast_greedy_argmax = false;  // append() can return exact greedy argmax IDs without copying full logits
 };
 
 // Memory in use, for the start lines and the STAT tier keys. Byte counts; 0 where it does not apply.
@@ -148,8 +150,15 @@ struct steer_table {
 };
 
 struct append_options {
-    logits_mode          logits     = logits_mode::last;
-    std::vector<float> * logits_out = nullptr;  // resized to the rows asked for (n_vocab floats each)
+    logits_mode            logits     = logits_mode::last;
+    std::vector<float> *   logits_out = nullptr;  // resized to the rows asked for (n_vocab floats each)
+    std::vector<int32_t> * argmax_out = nullptr;  // optional greedy argmax per requested row (-1 = non-finite)
+    // The verify step's top lists: with top_k in 1 .. 32 and top_out, a backend may give each requested row's top_k
+    // best logits (logit descending, id ascending; top_k entries a row) in top_out and leave logits_out empty. It
+    // does so only when every logit of those rows is finite. Otherwise logits_out gets the rows and top_out is
+    // emptied. A backend without the lists always does the latter.
+    int32_t                     top_k   = 0;
+    std::vector<q4::top_logit> * top_out = nullptr;
     int64_t              chunk      = 0;        // inputs per step at most (0: the backend's own); a backend may take
                                                 // smaller steps, never larger ones
     bool                 cvec          = false; // this call's inputs run with the loaded control vector

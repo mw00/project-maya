@@ -57,5 +57,81 @@ template <int OP> Q4_DEV void q4fb_elementwise(const q4_item & it, const q4a_fb 
             }
             a.y[(int64_t) r * a.n + i] = acc + a.b[(int64_t) r * a.n + i];
         }
+    } else if (OP == q4fb_moe_comb_bf16) {
+        if (i < a.n && r < s.T) {
+            const uint16_t * const ab  = reinterpret_cast<const uint16_t *>(a.a);
+            float                  acc = 0.0f;
+            for (int32_t j = 0; j < a.k_il; ++j) {
+                const float v = q4_bf16_to_f32(ab[(int64_t) (r * a.k0 + j) * a.n + i]) *
+                                a.wts[(int64_t) r * a.lwt + j];
+                acc           = j == 0 ? v : acc + v;
+            }
+            a.y[(int64_t) r * a.n + i] = acc + a.b[(int64_t) r * a.n + i];
+        }
     }
+}
+
+// Vectorized 4-element-per-thread MoE combine (reads 4 BF16s via uint2 or 4 F32s via float4, exact slot order).
+template <bool BF16> Q4_DEV void q4fb_moe_comb_vec4(const q4_item & it, const q4a_fb & a) {
+    const int       i4 = it.bx() * it.nt() + it.tid();
+    const int       r  = it.by();
+    const q4_step & s  = *a.seq.step;
+    const int       n4 = a.n >> 2;
+    if (i4 >= n4 || r >= s.T) {
+        return;
+    }
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    for (int32_t j = 0; j < a.k_il; ++j) {
+        const float w = a.wts[(int64_t) r * a.lwt + j];
+        float       x0, x1, x2, x3;
+        if constexpr (BF16) {
+            const uint16_t * const p = reinterpret_cast<const uint16_t *>(a.a) + (int64_t) (r * a.k0 + j) * a.n +
+                                       (int64_t) i4 * 4;
+#if (defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)) && !defined(Q4_GPU_EMU)
+            const uint2 u = *reinterpret_cast<const uint2 *>(p);
+            x0            = q4_bf16_to_f32((uint16_t) (u.x & 0xFFFFu));
+            x1            = q4_bf16_to_f32((uint16_t) (u.x >> 16));
+            x2            = q4_bf16_to_f32((uint16_t) (u.y & 0xFFFFu));
+            x3            = q4_bf16_to_f32((uint16_t) (u.y >> 16));
+#else
+            x0 = q4_bf16_to_f32(p[0]);
+            x1 = q4_bf16_to_f32(p[1]);
+            x2 = q4_bf16_to_f32(p[2]);
+            x3 = q4_bf16_to_f32(p[3]);
+#endif
+        } else {
+            const float * const p = a.a + (int64_t) (r * a.k0 + j) * a.n + (int64_t) i4 * 4;
+#if (defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)) && !defined(Q4_GPU_EMU)
+            const float4 u = *reinterpret_cast<const float4 *>(p);
+            x0             = u.x;
+            x1             = u.y;
+            x2             = u.z;
+            x3             = u.w;
+#else
+            x0 = p[0];
+            x1 = p[1];
+            x2 = p[2];
+            x3 = p[3];
+#endif
+        }
+        const float v0 = x0 * w;
+        const float v1 = x1 * w;
+        const float v2 = x2 * w;
+        const float v3 = x3 * w;
+        a0             = j == 0 ? v0 : a0 + v0;
+        a1             = j == 0 ? v1 : a1 + v1;
+        a2             = j == 0 ? v2 : a2 + v2;
+        a3             = j == 0 ? v3 : a3 + v3;
+    }
+    const float * const bp = a.b + (int64_t) r * a.n + (int64_t) i4 * 4;
+    float * const       yp = a.y + (int64_t) r * a.n + (int64_t) i4 * 4;
+#if (defined(Q4_GPU_CUDA) || defined(Q4_GPU_HIP)) && !defined(Q4_GPU_EMU)
+    const float4 bv = *reinterpret_cast<const float4 *>(bp);
+    *reinterpret_cast<float4 *>(yp) = make_float4(a0 + bv.x, a1 + bv.y, a2 + bv.z, a3 + bv.w);
+#else
+    yp[0] = a0 + bp[0];
+    yp[1] = a1 + bp[1];
+    yp[2] = a2 + bp[2];
+    yp[3] = a3 + bp[3];
+#endif
 }

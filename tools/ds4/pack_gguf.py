@@ -13,18 +13,22 @@ writes <model>/maya-ds4/ in pack.py's format, so the engine reads both:
   engram.bin    the Engram hash tables, from the GGUF's metadata (pack.py's layout; no tokenizers package needed)
   tokenizer/    the server's tokenizer from the GGUF's vocabulary and merges (pre "deepseek3"), and its chat template
 
-A GGUF has no DSpark drafter: drafter_pack.py makes it from DeepSeek's checkpoint into ../dspark/, and the pack takes it
-from there when it is present.  Nor a vision tower: vision_pack.py makes it from DeepSeek's checkpoint into ../vision/
+A model GGUF has no DSpark drafter: drafter_pack.py makes it from DeepSeek's checkpoint into ../dspark/, or
+drafter_from_gguf.py references an existing separate DSpark GGUF there without copying its weight file. The pack takes
+either when it is present. Nor a vision tower: vision_pack.py makes it from DeepSeek's checkpoint into ../vision/
 (--vision: another folder), and the pack takes it and its geometry (vision.<key>, image_token_id) from there when it is
 present; without it the engine reads text only.
 
 A quant that leaves the two Engram tables out (v1.1.16's Maya-S; Maya's quants hold them since) takes them from a set
-of GGUF files that holds them, beside it: --engram, else ../Engram/ (unsloth's MXFP8 shard of them, where setups before
-v1.1.17 put it) when it is whole.
+of GGUF files that holds them, beside it: --engram (a .gguf file or folder), else ../Engram/ (unsloth's MXFP8 shard of
+them, where setups before v1.1.17 put it) when it is whole.  An explicit --engram against a quant that already holds
+Engram embedding tables replaces those tables (and drops shards left empty), e.g. pairing Maya-S's trunk with a smaller
+IQ4_NL Engram GGUF.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import pathlib
@@ -109,6 +113,27 @@ class Gguf:
                 return list(struct.unpack("<%d%s" % (n, fmt[at]), self.f.read(n * n_b)))
             return [self._val(at) for _ in range(n)]
         raise SystemExit("%s: metadata type %d" % (self.path, t))
+
+
+def verify_existing_gguf(source: pathlib.Path, info: dict) -> None:
+    """Check an existing-GGUF drafter's recorded size and header, never its weight payload."""
+    if info.get("format") != "existing-gguf-byte-ranges":
+        return  # drafter_pack.py's ordinary .bin format has no GGUF header.
+    size, digest = info.get("source_size"), info.get("source_header_sha256")
+    if type(size) is not int or size <= 0 or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise SystemExit(f"{source}: missing or invalid recorded GGUF source size/header hash; regenerate the drafter manifest")
+    try:
+        if source.stat().st_size != size:
+            raise SystemExit(f"{source}: GGUF source size changed; regenerate the drafter manifest")
+        header_bytes = Gguf(source).data_start
+        if header_bytes > size:
+            raise SystemExit(f"{source}: GGUF header extends beyond the file")
+        with source.open("rb") as handle:
+            actual = hashlib.sha256(handle.read(header_bytes)).hexdigest()
+    except (OSError, ValueError, struct.error) as exc:
+        raise SystemExit(f"{source}: cannot verify the GGUF source header: {exc}") from exc
+    if actual != digest:
+        raise SystemExit(f"{source}: GGUF source header hash changed; regenerate the drafter manifest")
 
 
 # GGUF name (blk.N. stripped) -> the checkpoint's name under layers.N. (pack.py / the engine)
@@ -354,16 +379,17 @@ def short(g: Gguf):
 
 
 def engram_set(model: pathlib.Path, explicit: str | None):
-    """The Engram tables' GGUF set for a quant that leaves them out: (its folder, its files read), or (None, []).
-    explicit (--engram): that folder, whole; else the first whole one of ENGRAM_SETS beside the quant or in its
-    folder - one not whole yet (its download still running) is passed over."""
+    """The Engram tables' GGUF set: (its file or folder, its files read), or (None, []).
+    explicit (--engram): a single .gguf file or a folder, whole; else the first whole one of ENGRAM_SETS beside the
+    quant or in its folder - one not whole yet (its download still running) is passed over."""
     dirs = ([pathlib.Path(explicit).expanduser().resolve()] if explicit else
             [d for n in ENGRAM_SETS for d in (model / n, model.parent / n)])
     for d in dirs:
-        paths = sorted(d.glob("*.gguf")) if d.is_dir() else []
+        paths = [d] if explicit and d.is_file() else (sorted(d.glob("*.gguf")) if d.is_dir() else [])
         if not paths:
             if explicit:
-                raise SystemExit("%s: no .gguf files (--engram: the folder of the Engram tables' GGUF set)" % d)
+                raise SystemExit("%s: no .gguf files (--engram: a .gguf file or folder of the Engram tables' GGUF set)"
+                                 % d)
             continue
         try:
             egs = [Gguf(p) for p in paths]
@@ -426,9 +452,11 @@ def main() -> int:
     ap.add_argument("--model", required=True, help="the directory of the GGUF's shards")
     ap.add_argument("--out", help="default: <model>/maya-ds4")
     ap.add_argument("--vision", help="vision_pack.py's folder (default: <model>/../vision; taken when it is there)")
-    ap.add_argument("--drafter", help="the DSpark drafter's .json (drafter_pack.py's; default <model>/../dspark/dspark.json)")
-    ap.add_argument("--engram", help="the folder of the Engram tables' GGUF set, for a quant that leaves them out "
-                                     "(default: <model>/../Engram, when it is whole)")
+    ap.add_argument("--drafter", help="the DSpark drafter's .json (from drafter_pack.py or drafter_from_gguf.py; "
+                                  "default <model>/../dspark/dspark.json)")
+    ap.add_argument("--engram", help="a .gguf file or folder of the Engram tables' GGUF set: fills missing Engram "
+                                     "tables, or replaces existing engram_embd tables when given explicitly "
+                                     "(default: <model>/../Engram, when lacking and whole)")
     ap.add_argument("--shards", nargs="+", help="the GGUF's files in --model (default: every .gguf there - one "
                                                 "model's; the setup names them: a folder may hold an earlier layout)")
     ap.add_argument("--without", nargs="+", default=[],
@@ -482,8 +510,13 @@ def main() -> int:
     else:
         eg_dir, egs = engram_set(model, a.engram) if lacking or a.engram else (None, [])
     eg_from = {}
+    replaced = set()
     if eg_dir is not None:
         eshards = [g.path for g in egs]
+        eg_has_hash = any(
+            any(x in k for x in (".engram.offsets", ".engram.primes", ".ple.head_offsets", ".ple.head_vocab_sizes"))
+            for g in egs for k in g.kv
+        )
         for g in egs:
             for k, v in g.kv.items():
                 if ".engram." in k or ".ple." in k or k.endswith(".embedding_length_per_layer_input"):
@@ -496,24 +529,57 @@ def main() -> int:
         ple_to_engram(kv)
         for g in egs:
             split_ple(g, kv)
+        have_dims = {t[0]: t[2] for g in gs for t in g.tensors}
         for p, g in zip(eshards, egs):
             # (what the quant's shards hold under another name stays the quant's: a set's folded kv / gate beside
             #  a quant's own wkv / q / k would be the same tensors twice)
             alias = {"engram_kv": "engram_wkv", "engram_gate": "engram_q"}
-            picked = [t for t in g.tensors if re.match(r"blk\.\d+\.engram_", t[0]) and t[0] not in have and
-                      not any(t[0].endswith(".%s.weight" % x) and t[0].replace(x, y) in have for x, y in alias.items())]
+            picked = []
+            for t in g.tensors:
+                name = t[0]
+                if not re.match(r"blk\.\d+\.engram_", name):
+                    continue
+                if name not in have:
+                    if any(name.endswith(".%s.weight" % x) and name.replace(x, y) in have for x, y in alias.items()):
+                        continue
+                    picked.append(t)
+                elif a.engram and name.endswith(".engram_embd.weight"):
+                    # explicit --engram replaces the quant's own Engram embedding tables after checking shape match
+                    want = have_dims[name]
+                    if len(t[2]) != 2 or t[2][0] != want[0] or (not eg_has_hash and t[2] != want):
+                        raise SystemExit("%s: %s shape %s does not match the quant's %s" % (p.name, name, t[2], want))
+                    if name in replaced:
+                        raise SystemExit("%s: duplicate %s in --engram" % (p.name, name))
+                    picked.append(t)
+                    replaced.add(name)
             if picked:
                 g.tensors = picked
                 eg_from[p] = g
+        if replaced:
+            for g in gs:
+                g.tensors = [t for t in g.tensors if t[0] not in replaced]
+            gs = [g for g in gs if g.tensors]
+            have -= replaced
+        if a.engram and not eg_from:
+            raise SystemExit("%s: no Engram tensors used (--engram)" % eg_dir)
     for il in kv.get("%s.engram.layers" % arch, []):
         for alts in parts:
             nms = ["blk.%d.%s.weight" % (il, p) for p in alts]
             if not any(nm in have or any(t[0] == nm for g in eg_from.values() for t in g.tensors) for nm in nms):
                 raise SystemExit("%s: missing - not in the quant's shards nor in an Engram set (--engram, or "
                                  "<model>/../Engram/: unsloth's UD-Q8_K_XL shard of the Engram tables)" % nms[0])
-    rel = lambda p: os.path.relpath(p, model).replace(os.sep, "/")  # noqa: E731
+
+    def rel_path(p: pathlib.Path, what: str = "file") -> str:
+        try:
+            r = os.path.relpath(p, model).replace(os.sep, "/")
+        except ValueError:     # (Windows: another drive)
+            raise SystemExit("%s: the %s must be on the model's drive" % (p, what))
+        if " " in r:
+            raise SystemExit("%s: the %s's path relative to the model has a space" % (p, what))
+        return r
+
     gs_all = gs + list(eg_from.values())
-    names = [g.path.name for g in gs] + [rel(p) for p in eg_from]
+    names = [g.path.name for g in gs] + [rel_path(p, "Engram file") for p in eg_from]
 
     tensors, unknown = [], []
     for fi, g in enumerate(gs_all):
@@ -572,6 +638,7 @@ def main() -> int:
     geo = geometry(kv, vocab)
     dinfo = json.loads(drafter.read_text()) if drafter_in else {}
     if drafter_in:   # (its geometry: the GGUF's, else filled in - a drafter without it never drafts: left out, said so)
+        verify_existing_gguf(drafter.with_suffix(".bin"), dinfo)
         fill, src = dspark_fill(geo, dinfo, vocab)
         if fill is None:
             print("WARNING: the DSpark drafter %s is left out of the pack: the GGUF has no %s for it (and this is not "
@@ -584,7 +651,13 @@ def main() -> int:
             print("DSpark geometry not in the GGUF, taken from %s: %s" %
                   (src, ", ".join("%s %s" % (k, fill[k]) for k in DSPARK_KEYS if k in fill)))
     if drafter_in:
-        files.append(rel(drafter.with_suffix(".bin")))
+        try:
+            drafter_file = os.path.relpath(drafter.with_suffix(".bin"), model).replace(os.sep, "/")
+        except ValueError as exc:  # Windows: another drive
+            raise SystemExit(f"{drafter}: the drafter must be on the model's drive") from exc
+        if any(char.isspace() for char in drafter_file):
+            raise SystemExit(f"{drafter}: the drafter path relative to the model cannot contain whitespace")
+        files.append(drafter_file)
         groups = int(kv["%s.attention.output_group_count" % kv["general.architecture"]])
         for name, dt, off, nb, shape in dinfo["tensors"]:
             if name.endswith(".attn.wo_a.weight"):   # (one entry a group, as the trunk's)

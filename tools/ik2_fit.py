@@ -38,11 +38,12 @@ OFF_TIER_MIN_GIB = 0.5                              # an offload layout streams 
 DEFAULT_KV = "fp8"
 MIN_VRAM_GB = 7.0                                   # the engine's own floor (check_hardware: 7 GiB - an "8 GB" card)
 AMD_MIN_VRAM_GB = 11.0                              # AMD, a discrete card (check_hardware: 11 GiB - a "12 GB" card)
+AMD_8GB_ARCHS = ("gfx1031", "gfx1200")              # Inkling 2 Mini on RX 6700 XT / RX 9060 XT: 8 GB floor (7 GiB), not validated yet
 AMD_APU_MIN_GB = 22.0                               # an AMD APU: every expert in its memory (check_hardware: 22 GiB)
 MIN_TOTAL_GB = 24.0                                 # RAM + VRAM that hold the model, as the refusal says it (no SSD
                                                     # tier): the floor itself is the RAM a card leaves (ram_gib)
 MIN_CC = 70                                         # the engine's kernels: Volta on (V100: mma.m8n8k4; RTX 20, Ampere on)
-AMD_ARCHS = ("gfx11", "gfx12")                      # AMD: RDNA 3 / 3.5 / 4 - the matrix-core prompt kernels (HIP)
+AMD_ARCHS = ("gfx1030", "gfx1031", "gfx11", "gfx12")  # AMD: RDNA 2 (6700 XT / 6800 / 6900) and RDNA 3 / 3.5 / 4 (HIP)
 
 # The two sizes of Inkling 2 on the one engine: every figure above is Inkling-2-Mini's ("mini", the default of every
 # function here - its sums exactly as before); Inkling-2-Small's ("small") are its GGUF's own (peasantsmith/
@@ -303,6 +304,8 @@ def drafting_off_reason(arch, vram_gb: float, ctx: int, kv: str = DEFAULT_KV, hi
     if hip:
         if apu or not vram_gb or plan(vram_gb, ctx, kv, model=model)["resident"]:
             return None
+        if gpus2 and size(model)["split_ram"]:
+            return None if draft_fits(vram_gb, ctx, kv, model) else off_room
         if plan(vram_gb, ctx, kv, model=model)["kv_streamed"]:
             return off_cache
         return None if draft_fits(vram_gb, ctx, kv, model) else off_room
@@ -324,35 +327,67 @@ def recommended_context(vram_gb: float, kv: str = DEFAULT_KV, model: str = "mini
     return max(fits) if fits else CONTEXTS[0]
 
 
-def amd_unsupported(cards: list, ram_gb: float = 0.0, model: str = "mini") -> str | None:
-    """The AMD half of unsupported(): maya-ik2's HIP build (Linux) runs on RDNA 3 / 3.5 / 4 (gfx11 / gfx12: its prompt
-    kernels are the matrix cores') - a card of 12 GB or more (under 24 GB the offload path: the experts it does not
-    hold in RAM, as on NVIDIA), or an APU whose memory is the RAM with every expert in it ("unified_memory": its
-    "memory_gb", what the engine may take of it).  cards: {"arch": "gfx1151", "vram_gb", ...}; ram_gb: the PC's RAM
-    (0: not read yet)."""
+def _amd_min_vram(card: dict, model: str) -> tuple[float, int]:
+    """Minimum VRAM (GiB floor, advertised GB) for a discrete AMD card on `model`."""
+    Z = size(model)
+    arch = str(card.get("arch") or "").split(":", 1)[0]
+    if Z is SIZES["mini"] and arch in AMD_8GB_ARCHS:
+        return MIN_VRAM_GB, Z["card_gb"]             # 7.0 GiB (8 GB) for RX 6700 XT / RX 9060 XT on Mini
+    return Z["amd_min_vram"], Z["amd_gb"]            # 11.0 GiB (12 GB) for all other AMD cards and Small
+
+
+def amd_unsupported(cards: list, ram_gb: float = 0.0, model: str = "mini", gpus_asked: int = 1) -> str | None:
+    """The AMD half of unsupported(): maya-ik2's HIP build (Linux) runs on RDNA 2 (gfx1030 / gfx1031, portable kernels)
+    and RDNA 3 / 3.5 / 4 (gfx11 / gfx12, matrix-core kernels) - a card of 12 GB or more (8 GB or more for Mini on
+    gfx1031 / gfx1200, not validated yet; under 24 GB the offload path: the experts it does not hold in RAM, as on
+    NVIDIA), or an APU whose memory is the RAM with every expert in it ("unified_memory": its "memory_gb", what the
+    engine may take of it), or two supported cards for Inkling 2 Small (including discrete + APU).  cards:
+    {"arch": "gfx1151", "vram_gb", ...}; ram_gb: the PC's RAM (0: not read yet)."""
     if not cards:
         return None
-    return _named(_amd_unsupported(cards, ram_gb, model), model)
+    return _named(_amd_unsupported(cards, ram_gb, model, gpus_asked), model)
 
 
-def _amd_unsupported(cards: list, ram_gb: float, model: str) -> str | None:
+def _amd_unsupported(cards: list, ram_gb: float, model: str, gpus_asked: int = 1) -> str | None:
     Z = size(model)
     rdna = [g for g in cards if str(g.get("arch") or "").startswith(AMD_ARCHS)]
-    if not rdna:
-        return ("Inkling 2 Mini on AMD needs a Radeon RX 7000 / 9000, a Radeon PRO W7000 / AI PRO R9700 or a Ryzen AI "
-                "Max (Strix / Gorgon Halo) GPU - RDNA 3, 3.5 or 4 (gfx11 / gfx12); older AMD GPUs are not supported "
+    if not rdna or (gpus_asked >= 2 and len(rdna) < len(cards)):
+        return ("Inkling 2 Mini on AMD needs a Radeon RX 6700 XT / 6800 / 6900, RX 7000 / 9000, a Radeon PRO "
+                "V620 / W6800 / W7000 / AI PRO R9700 or a Ryzen AI Max (Strix / Gorgon Halo) GPU - RDNA 2 "
+                "(gfx1030 / gfx1031) or RDNA 3, 3.5 or 4 (gfx11 / gfx12); other AMD GPUs are not supported "
                 "by its engine")
     apus = [g for g in rdna if g.get("unified_memory")]
-    if apus and max(float(g.get("memory_gb") or 0) for g in apus) >= Z["apu_min"]:
-        return None
     cards_ = [g for g in rdna if not g.get("unified_memory")]
-    vram = max([float(g.get("vram_gb") or 0) for g in cards_] or [0.0])
-    if vram < Z["amd_min_vram"]:
-        return (f"Inkling 2 Mini needs one AMD GPU with {Z['amd_gb']} GB of VRAM or more, or a Ryzen AI Max APU with "
+    if apus:
+        apu_mem = max(float(g.get("memory_gb") or 0) for g in apus)
+        if gpus_asked >= 2 and cards_:
+            ok_disc = [g for g in cards_ if float(g.get("vram_gb") or 0) >= _amd_min_vram(g, model)[0]]
+            if not ok_disc:
+                need_gb = min(_amd_min_vram(g, model)[1] for g in cards_)
+                return (f"Inkling 2 Mini needs one AMD GPU with {need_gb} GB of VRAM or more, or a Ryzen AI Max "
+                        f"APU with {Z['apu_gb']} GB of memory free for it")
+            disc = max(float(g.get("vram_gb") or 0) for g in ok_disc)
+            if apu_mem + disc >= Z["apu_min"]:
+                return None
+        elif apu_mem >= Z["apu_min"]:
+            return None
+    ok_cards = [g for g in cards_ if float(g.get("vram_gb") or 0) >= _amd_min_vram(g, model)[0]]
+    if not ok_cards:
+        need_gb = min((_amd_min_vram(g, model)[1] for g in cards_), default=Z["amd_gb"])
+        return (f"Inkling 2 Mini needs one AMD GPU with {need_gb} GB of VRAM or more, or a Ryzen AI Max APU with "
                 f"{Z['apu_gb']} GB of memory free for it")
-    if ram_gb and vram - MARGIN_GIB < need_gib(CONTEXTS[0], model=model) and \
-            ram_gb < plan(vram, CONTEXTS[0], model=model)["ram_gib"]:
-        return too_small_line(ram_gb, vram, None, model)
+    vram = max(float(g.get("vram_gb") or 0) for g in ok_cards)
+    if gpus_asked >= 2 and cards_ and any(float(g.get("vram_gb") or 0) < _amd_min_vram(g, model)[0] for g in cards_):
+        return (f"Inkling 2 Mini on two AMD GPUs needs {Z['amd_gb']} GB of VRAM or more on each discrete card "
+                "(or one GPU: --gpu N)")
+    if ram_gb and vram - MARGIN_GIB < need_gib(CONTEXTS[0], model=model):
+        if gpus_asked >= 2 and len(rdna) >= 2:
+            vrams = [float(g.get("memory_gb") if g.get("unified_memory") else g.get("vram_gb") or 0) for g in rdna[:gpus_asked]]
+            p = plan_gpus(vrams, CONTEXTS[0], model=model)
+            if ram_gb < p["ram_gib"]:
+                return too_small_line(ram_gb, vrams[0], p["ram_gib"], model, vrams if Z["split_ram"] else None)
+        elif ram_gb < plan(vram, CONTEXTS[0], model=model)["ram_gib"]:
+            return too_small_line(ram_gb, vram, None, model)
     return None
 
 
@@ -435,9 +470,12 @@ def _unsupported(backend: str, windows: bool, gpus_asked: int, cards: list, ram_
         if windows:
             return ("Inkling 2 Mini on AMD runs on Linux only for now (its engine is not built for AMD on Windows "
                     "yet)")
-        if gpus_asked > 1:
+        max_hip = 2 if Z["split_ram"] else 1
+        if gpus_asked > max_hip:
+            if max_hip == 2:
+                return "Inkling 2 Mini on AMD runs on one or two GPUs for now: pick one or two (--gpu N, --gpus N,M)"
             return "Inkling 2 Mini on AMD runs on one GPU for now: pick one (--gpu N)"
-        return amd_unsupported(cards, ram_gb, model)
+        return amd_unsupported(cards, ram_gb, model, gpus_asked)
     # (NVIDIA: Linux and Windows alike, the same card rules; two cards on Linux only - untested on Windows)
     if windows and gpus_asked > 1:
         return "Inkling 2 Mini on Windows runs on one GPU for now (two are Linux only): pick one (--gpu N)"

@@ -3,6 +3,7 @@
 // GGUF reader: see q4_gguf.h.
 
 #include "q4_gguf.h"
+#include "q4_fitq.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -244,11 +245,26 @@ const type_info * get_type_info(uint32_t type) {
 }
 
 const char * type_name(uint32_t type) {
+    if (type == T_FITQ) {
+        return "fitq";
+    }
+    if (type == T_FITQ_TABLE) {
+        return "fitq_table";
+    }
+    if (type == T_I8G128) {
+        return "i8g128";
+    }
     const type_info * ti = get_type_info(type);
     return ti ? ti->name : "unknown";
 }
 
 uint64_t row_bytes(uint32_t type, int64_t ne0) {
+    if (type == T_I8G128) {
+        if (ne0 < 0 || (ne0 % 128) != 0) {
+            throw error(fmt("a row of %" PRId64 " elements is not a multiple of 128 for i8g128", ne0));
+        }
+        return q4_i8g128_row_bytes(ne0);
+    }
     const type_info * ti = get_type_info(type);
     if (!ti) {
         throw error(fmt("unknown tensor type %u", type));
@@ -655,6 +671,7 @@ bool can_open(const std::string & path) {
 
 }  // namespace
 
+gguf_model_file::gguf_model_file()  = default;
 gguf_model_file::~gguf_model_file() = default;
 
 std::unique_ptr<gguf_model_file> gguf_model_file::open(const std::string & path) {
@@ -662,6 +679,12 @@ std::unique_ptr<gguf_model_file> gguf_model_file::open(const std::string & path)
 }
 
 std::unique_ptr<gguf_model_file> gguf_model_file::open_file(const std::string & path) {
+    {
+        std::string fp, dp;
+        if (fitq_resolve_path(path, fp, dp)) {
+            return open_fitq(path);
+        }
+    }
     std::unique_ptr<gguf_model_file> f(new gguf_model_file());
     parsed_file pf = parse_file(path);
     f->path_    = path;
@@ -698,6 +721,15 @@ std::unique_ptr<gguf_model_file> gguf_model_file::open(const std::vector<std::st
     }
     if (paths.size() > 65535) {
         throw error("too many model files");
+    }
+    {
+        std::string fp, dp;
+        if (fitq_resolve_path(paths[0], fp, dp)) {
+            if (paths.size() > 1) {
+                throw error(paths[0] + ": FITQ checkpoints are self-contained and do not take extra shard files");
+            }
+            return open_fitq(paths[0]);
+        }
     }
 
     std::unique_ptr<gguf_model_file> f(new gguf_model_file());

@@ -124,6 +124,14 @@ void moe_rows_combine(const float* y32, const int* inv, const float* wtr, int T,
                       cudaStream_t s);
 
 #ifdef MAYA_USE_HIP
+/// AMD multi-GPU prompt split: moe_rows_combine skipping negative inv entries (picks owned by another GPU).
+void moe_rows_combine_masked(const float* y32, const int* inv, const float* wtr, int T, int K, int C, float* out,
+                             cudaStream_t s);
+void moe_rows_combine_masked_range(const float* y32, const int* inv, const float* wtr, int T, int K, int C,
+                                   int row_lo, int row_hi, bool add_out, float* out, cudaStream_t s);
+void moe_rows_combine_masked_f16(const float* y32, const int* inv, const float* wtr, int T, int K, int C, uint16_t* out,
+                                 cudaStream_t s);
+void add_f16_to_f32(const float* a, const uint16_t* b, size_t n, float* y, cudaStream_t s);
 /// AMD, RDNA 3 / 3.5 / 4 (ik2_rdna.inc): the prompt's routed experts of a layer in three launches from their blocks.
 /// Rows: a token's pick each, grouped by expert in expert order; tiles: int4 {expert, first row, rows <= 32, 0} over
 /// them; eptr [E]: an expert's blocks (gate, then up at off_up / down at off_down, as a cache slot holds them).
@@ -146,6 +154,35 @@ void attn_flash_rdna_set(int mode);
 /// AMD: a token's and a verify window's IQ1_S / IQ2_XXS experts on ik2_rdna_iq.inc's kernels (the generic kernels'
 /// rows to the bit; on by default, IK2_RDNA_IQ_ROWS=0: the generic kernels).  on 0 / 1: set, -1: the default again.
 void experts_rdna_iq_set(int on);
+/// AMD: fast RDNA3 sudot4 + LDS IQ1_S / IQ2_XXS expert path (off in tests / exact mode; initialized per GPU before
+/// graph capture via experts_rdna_iq_fast_init).
+void experts_rdna_iq_fast_set(int on);
+void experts_rdna_iq_fast_init();
+void* experts_rdna_iq_fast_qx_ptr(int dev);
+bool experts_rdna_iq_fast_fits_gu(int ty_gate, int ty_up, int C);
+bool experts_rdna_iq_fast_fits_down(int ty_down, int F);
+bool experts_rdna_iq_fast_gu_preq(const uint8_t* const* blob, int G, int ty_gate, int ty_up, size_t eb0, int C, int F,
+                                  const float* sg, const float* su, float gcap, float ucap, uint16_t* h, cudaStream_t s);
+/// AMD: fused T=1 GU -> Q_h (NT=512, 16 warps x R=2 = 32 F rows -> direct RqQx32 pack, skips h16 + quant_f16 launch)
+bool experts_rdna_iq_fast_gu_q_t1(const uint8_t* const* blob, int G, int ty_gate, int ty_up, size_t eb0, int C, int F,
+                                  const float* sg, const float* su, float gcap, float ucap, cudaStream_t s);
+/// AMD: T=1 Down reading pre-quantized Q_h from experts_rdna_iq_fast_gu_q_t1 (NT=512, T1_ONLY, writes y32)
+bool experts_rdna_iq_fast_down_preq_t1(const uint8_t* const* blob, int G, int ty_down, size_t off_down, int C, int F,
+                                       float* y, cudaStream_t s);
+/// AMD: fused T=1 Down + associative int32 weighted sum -> slot_rows + atomic y_word signal (Halo critical path)
+bool experts_rdna_iq_fast_down_pub_i32_t1(const uint8_t* const* blob, const float* wt, int G, int ty_down,
+                                          size_t off_down, int C, int F, int32_t* slot_rows, uint32_t* y_word,
+                                          const uint32_t* gen_d, int vis, cudaStream_t s);
+/// AMD: single co-resident Halo layer kernel (pre-loads Gs1/Gs2 during XTX attention, waits x_word, runs GU->Qh,
+/// on-chip grid barrier, runs Down->slot_rows->y_word in 1 launch/layer; bit-exact with separate t1 kernels)
+bool experts_rdna_iq_fast_halo_layer_i32_t1(const void* slot_qx, const void* slot_aux, const uint32_t* x_word,
+                                            const uint32_t* gen_d, uint32_t* err_d, int K,
+                                            const uint8_t* const* tab, const float* sg_t, const float* su_t,
+                                            const float* sd_t, int ty_gate, int ty_up, int ty_down, size_t eb0,
+                                            size_t off_down, int C, int F, float gcap, float ucap, int32_t* slot_rows,
+                                            uint32_t* y_word, int vis, cudaStream_t s);
+/// AMD: fast vectorized RDNA3 Q6_K matvec (16 lanes/block, direct float4 loads from x, no x-repack).
+void q6k_rdna_set(int on);
 /// h16 [rows][F] = SwiGLU(x16 . gate^T * sg[row], x16 . up^T * su[row]) (softcaps gcap / ucap), x16 [rows][C]
 void experts_rdna_gu(const uint8_t* const* eptr, const int* tiles, int n_tiles, int ty, size_t off_up,
                      const uint16_t* x16, int C, int F, const float* sg, const float* su, float gcap, float ucap,
@@ -153,6 +190,21 @@ void experts_rdna_gu(const uint8_t* const* eptr, const int* tiles, int n_tiles, 
 /// y32 [rows][C] = h16 . down^T
 void experts_rdna_down(const uint8_t* const* eptr, const int* tiles, int n_tiles, int ty, size_t off_down,
                        const uint16_t* h16, int C, int F, float* y32, cudaStream_t s);
+/// y16 [rows][C] (FP16) = h16 . down^T (fast IQ1_S / IQ2_XXS path only; false if unsupported)
+bool experts_rdna_down_f16(const uint8_t* const* eptr, const int* tiles, int n_tiles, int ty, size_t off_down,
+                           const uint16_t* h16, int C, int F, uint16_t* y16, cudaStream_t s);
+/// AMD: low-row-count (nr <= 8) coalesced sudot4 IQ1_S / IQ2_XXS prefill kernels (tiles packed at rows [0..low_rows))
+bool experts_rdna_pf_lownr_gu(const uint8_t* const* eptr, const int* tiles, int n_tiles, int low_rows, int ty,
+                              size_t off_up, const uint16_t* x16, int C, int F, const float* sg, const float* su,
+                              float gcap, float ucap, uint16_t* h16, cudaStream_t s);
+bool experts_rdna_pf_lownr_down_f16(const uint8_t* const* eptr, const int* tiles, int n_tiles, int low_rows, int ty,
+                                    size_t off_down, const uint16_t* h16, int C, int F, uint16_t* y16, cudaStream_t s);
+/// AMD: BM=16 high-occupancy (3 WGs/WGP) XOR-swizzled WMMA prefill kernels for nr <= 16 (IQ1_S / IQ2_XXS fast path)
+bool experts_rdna_pf_sm16_gu(const uint8_t* const* eptr, const int* tiles, int n_tiles, int ty, size_t off_up,
+                             const uint16_t* x16, int C, int F, const float* sg, const float* su, float gcap,
+                             float ucap, uint16_t* h16, cudaStream_t s);
+bool experts_rdna_pf_sm16_down_f16(const uint8_t* const* eptr, const int* tiles, int n_tiles, int ty, size_t off_down,
+                                   const uint16_t* h16, int C, int F, uint16_t* y16, cudaStream_t s);
 /// AMD: y [T][ldy] = x [T][K] . W [N][K]^T, BF16 in, F32 sums, T <= 8 (the drafter's block): the weights read once,
 /// a warp's rows sharing each x load.  False (nothing launched): not this shape (K % 8, alignment, T) - the BLAS then.
 bool gemm_bf16_cols(const uint16_t* W, int N, int K, const uint16_t* x, int T, float* y, int ldy, cudaStream_t s);
@@ -164,6 +216,17 @@ bool q8_f16_cols(const int8_t* q, const uint16_t* d, int N, int K, const uint16_
                  cudaStream_t s);
 /// (a measurement: the rows a warp of q8_f16_cols takes - 2, 4, 8; 0: the default)
 void q8_f16_cols_rows(int r);
+/// AMD: whether rocBLAS has Tensile kernels for the current device's arch (false when missing, e.g. gfx1100 on a
+/// gfx1151-only ROCm install, or IK2_HIP_RDNA_GEMM=1 -> use our own RDNA WMMA/tiled GEMM kernels below).
+bool hip_blas_ok();
+/// AMD: Y [T][N] (ldy) = beta * Y + X [T][K] FP16 . W [N][K]^T FP16, F32 sums (RDNA WMMA, arbitrary N/K/T).
+void rdna_gemm_f16(const uint16_t* W, int N, int K, const uint16_t* X, int T, float* Y, int ldy, float beta,
+                   cudaStream_t s);
+/// AMD: Y [T][N] (ldy) = X [T][K] BF16 . W [N][K]^T BF16, F32 sums (arbitrary N/K/T, e.g. drafter write_context).
+void rdna_gemm_bf16(const uint16_t* W, int N, int K, const uint16_t* X, int T, float* Y, int ldy, cudaStream_t s);
+/// AMD: C [N][M] (ldc) = B [N][K] F32 . A [M][K]^T F32 (matches cublasSgemm(OP_T, OP_N, M, N, K, 1, A, lda, B, ldb, 0, C, ldc)).
+void rdna_gemm_f32_nt(const float* A, int lda, const float* B, int ldb, int M, int N, int K, float* C, int ldc,
+                      cudaStream_t s);
 #endif
 
 /// o *= sigmoid(g), n values.
@@ -444,6 +507,16 @@ void q8_tile(const int8_t* q, const uint16_t* d, int N, int K, const uint16_t* x
              cudaStream_t s);
 void mv_q8p_conv(const int8_t* q, const uint16_t* d, int N, int K, const float* x, float* y, const MvConv& c0,
                  const MvConv& c1, cudaStream_t s, const MvAlt& a0 = MvAlt{}, const MvAlt& a1 = MvAlt{});
+#ifdef MAYA_USE_HIP
+bool mv_blocks_conv(int type, const uint8_t* W, int N, int K, const float* x, float* y, const MvConv& c0,
+                    const MvConv& c1, cudaStream_t s, const MvAlt& a0 = MvAlt{}, const MvAlt& a1 = MvAlt{});
+bool mv_blocks_conv_dual(int type, const uint8_t* W0, const float* x0, float* y0, const MvConv& c0,
+                         const uint8_t* W1, const float* x1, float* y1, const MvConv& c1, int N, int K, cudaStream_t s);
+void mv_f16_dual(const uint16_t* W0, const float* x0, float* y0, const uint16_t* W1, const float* x1, float* y1,
+                 int N, int K, cudaStream_t s);
+bool mv_blocks_rows_alt(int type, const uint8_t* W, int N, int K, const float* x, int x_ld, int T, float* y, int y_ld,
+                        cudaStream_t s, const MvAlt& a0, const MvAlt& a1);
+#endif
 void decode_q8p_f16(const int8_t* q, const uint16_t* d, size_t n, uint16_t* out, cudaStream_t s);
 /// y [N] = W [N][K] . x [K] for a small dense matrix kept in FP16 (the sinks, a full layer's dynamic taps, the
 /// router): F32 sums, a warp a row.
@@ -460,7 +533,7 @@ void route_gather(const int* top, const float* w, const uint8_t* const* tab, con
 void route_token(const float* logits, const float* bias, int E, int K, float scale, const uint8_t* const* tab,
                  const float* sg_t, const float* su_t, const float* sd_t, int* top, float* w, const uint8_t** blob,
                  int* tok, int* inv, float* sg, float* su, float* wt, cudaStream_t s, const float* x = nullptr,
-                 int width = 0, uint16_t* x_limbs = nullptr);
+                 int width = 0, uint16_t* x_limbs = nullptr, uint32_t* heat = nullptr, int heat_off = 0);
 /// prep_qkv_r_f16 / _fp8 of one token whose position is at pos (device): the cache slot from it, and with log_scale
 /// (a full layer) q's and r's tau.  q16 (given): an FP16 copy of the clipped q, [H][D] (attn_decode_mma's).
 /// sink_w (given): the token's sinks in the same launch, sink_y [H] = sink_w [H][sink_k] (FP16) . sink_x (mv_f16's).
@@ -712,7 +785,7 @@ void prep_qkv_r_f16_block(float* q, int q_ld, const float* q_clip, const float* 
                           const float* sink_x, int sink_k, float* sink_y);
 /// route() for a window, a block a token (the same picks and weights to the bit).
 void route_rows(const float* logits, const float* bias, int T, int E, int K, float scale, int* top, float* w,
-                cudaStream_t s);
+                cudaStream_t s, uint32_t* heat = nullptr, int heat_off = 0);
 /// experts_block_gu / _down over Q8_0 experts (a block's sum scaled in FP32: the int8 values exact).
 void experts_block_gu_q8(const uint8_t* const* blob, const int* n, const int* tok, const int* row, int G, int T,
                          size_t off_up, int C, int F, const uint16_t* limbs, const float* sg, const float* su,

@@ -111,7 +111,7 @@ import ik2_fit as IK2F  # noqa: E402  (tools/) what fits on its card: the setup'
 import ling_fit as LINGF  # noqa: E402  (tools/) Ling-3.2-air unified memory & fit planner
 LING_CONTEXTS = list(LINGF.CONTEXTS)
 IK2_KEYS = ("context", "images", "gpus", "env", "kv", "draft", "parallel")
-LING_KEYS = ("context", "images", "gpus", "env", "kv", "draft", "prefill_chunk", "cpu_threads")
+LING_KEYS = ("context", "images", "gpus", "env", "kv", "draft", "reserve_gb", "prefill_chunk", "cpu_threads")
 LING_OFF = {"parallel": 1}
 LING_NOT_YET = {"parallel": "Answers at once: Ling-3.2-air answers one request at a time for now"}
 IK2_OFF: dict = {}
@@ -229,9 +229,16 @@ def ik2_small_verdicts(cfg: dict, vram: float, ctxs) -> dict | None:
         return None
     ids = gpus_of(cfg) or [0]
     hip = cfg.get("backend") == "hip"
-    cards = {g.get("index"): float(g.get("vram_gb") or 0) for g in machine_gpus("hip" if hip else "cuda")}
-    vrams = [vram] + [cards.get(i) or vram for i in ids[1:]] if not hip else [vram]
+    gpus_map = {g.get("index"): g for g in machine_gpus("hip" if hip else "cuda")}
     ram, apu = hy4_ram_gb() or 0.0, ik2_apu(cfg)
+
+    def _card_gb(i):
+        g = gpus_map.get(i)
+        if hip and ik2_apu(cfg, g) and ram:
+            return max(float((g or {}).get("vram_gb") or 0), ram) - max(8.0, 0.1 * ram)
+        return float((g or {}).get("vram_gb") or 0) or vram
+
+    vrams = [vram] + [_card_gb(i) for i in ids[1:]]
     z = ik2_size(cfg)                                  # (its file set's figures: IQ2_XXS-mix or IQ1_S-mix)
     return {kv: {str(c): list(IK2F.verdict(vram, ram, c, kv, apu, z) if len(vrams) == 1 or apu else
                               IK2F.verdict_gpus(vrams, ram, c, kv, z)) for c in ctxs} for kv in IK2F.KV_BYTES}
@@ -307,6 +314,17 @@ def trained_context_ds4(pack) -> int | None:
 _trained: dict = {}
 
 
+def trained_context_fitq(path: str) -> int | None:
+    """A FITQ model's trained context (its header's text config, max_position_embeddings), None when unreadable."""
+    try:
+        import qwen4moe_detect as QD                   # (tools/: the FITQ header reader comes with it)
+        F = QD._fitq_reader()
+        n = F.describe(F.read_header(path)).get("n_ctx_train")
+        return int(n) if n and int(n) > 0 else None
+    except Exception:  # noqa: BLE001 - not readable (the file still on its way): not known
+        return None
+
+
 def trained_context_of(cfg: dict) -> int | None:
     """A config's model's trained context, as the server reads it when it runs that config (GLM: its GGUF header
     beside --glm-pack; DeepSeek and MiniMax: --pack's own file; Ling and Qwen4: the header of the GGUF they read in
@@ -320,6 +338,8 @@ def trained_context_of(cfg: dict) -> int | None:
         f = next(f for f in ("--gguf", "--model", "-m") if f in args[:-1])
         gp = Path(args[args.index(f) + 1]).resolve()
         key, read_it = ("gguf", str(gp if gp.is_file() else gp.parent)), trained_context
+        if gp.suffix.lower() == ".fitq":               # (a FITQ model: its header's config, max_position_embeddings)
+            key, read_it = ("fitq", str(gp)), trained_context_fitq
     else:
         return None
     if key not in _trained:
@@ -667,6 +687,7 @@ def settings_of(cfg: dict) -> dict:
         kv_norm = LINGF.normalize_kv(kv_raw)
         out.update(images=bool(flag(args, "--mmproj")) and flag(args, "--vision") != "off",
                    kv=kv_norm, draft=dr, parallel=1,
+                   reserve_gb=_float(flag(args, "--reserve-gb")),
                    prefill_chunk=_int(flag(args, "--prefill-chunk")), cpu_threads=_int(flag(args, "--cpu-threads")))
         return out
     if family(cfg) == "qwen4moe":                      # (maya-qwen4moe's own defaults where the config names none)
@@ -870,7 +891,7 @@ def apply(cfg: dict, settings: dict) -> dict:
     else:
         out.pop("env", None)
 
-    reserve = _num(s, "reserve_mib", 0, 65536, "VRAM kept free") if fam not in ("minimax", "hy4", "ik2", "qwen4moe") \
+    reserve = _num(s, "reserve_mib", 0, 65536, "VRAM kept free") if fam not in ("minimax", "hy4", "ik2", "qwen4moe", "ling") \
         else None
     if fam == "qwen4moe":
         # (maya-qwen4moe: --max-context above; the GPUs - --gpus counts the cards the config picks, in their order, as
@@ -1005,6 +1026,8 @@ def apply(cfg: dict, settings: dict) -> dict:
         #  config without its vision file keeps a command without --vision)
         if "images" in settings and bool(settings["images"]) != bool(settings_of(cfg).get("images")):
             args = set_flag(args, "--vision", "on" if s.get("images") else "off")
+        v = _dec(s, "reserve_gb", 0, 64, "VRAM kept free")
+        args = set_flag(args, "--reserve-gb", f"{v:g}") if v is not None else drop_flag(args, "--reserve-gb")
         pc = _num(s, "prefill_chunk", 64, 8192, "Prefill chunk")
         args = set_flag(args, "--prefill-chunk", pc) if pc else args
         ct = _num(s, "cpu_threads", 1, 256, "CPU threads")

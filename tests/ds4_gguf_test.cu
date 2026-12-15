@@ -9,7 +9,8 @@
 // ds4_gguf_test [n_embd n_ff] | --kv (the caches alone) | --lane (the PCIe lane alone) | --ar <device> <device> [rows]
 // (a group of two's chunk all-reduce: DS4_AR2 against the old one, then their times) | --trims (the decode trims alone:
 // test_decode_trims) | --persist (the persistent grids alone) | --devices (every GPU in one process: each one's default
-// stream and its own, bit for bit)
+// stream and its own, bit for bit).  MAYA_DS4_BF16_TC=2 ds4_gguf_test runs the BF16 GEMVs on the tensor cores
+// (bf16_tc_kernel), where the one-activation checks below cover its admission (bf16_tc_ok) too
 #include "../src/ds4/ds4_gguf.cuh"
 #include "../src/ds4/ds4_gguf_cpu.hpp"
 #include "../src/ds4/ds4_iq.cuh"
@@ -259,6 +260,20 @@ void test_mv(cudaStream_t s) {
                     const bool same = std::memcmp(y1.data(), y.data(), (size_t) n * 4) == 0;
                     if (!same) ++g_fail;
                     std::printf("%-44s %s\n", "  ... one activation alone, bit for bit", same ? "ok" : "FAIL");
+                    // ... and with an unused column stride of 1 or 3 mod 4: a lone column never reads it, so it must not
+                    // keep the job off its batch's kernel (MAYA_DS4_BF16_TC=2: off the tensor cores)
+                    if (fmt == gg::kFmtBF16)
+                        for (const size_t odd : {(size_t) 1, (size_t) 3}) {
+                            j.xf_cs = (size_t) k + odd;
+                            CU(cudaMemset(dy1, 0, (size_t) n * 4));
+                            gg::mv(&j, 1, s);
+                            CU(cudaStreamSynchronize(s));
+                            const std::vector<float> y2 = host(dy1, n);
+                            const bool same2 = std::memcmp(y2.data(), y.data(), (size_t) n * 4) == 0;
+                            if (!same2) ++g_fail;
+                            std::printf("  ... alone, unused stride %zu mod 4, bit for bit %s\n", odd, same2 ? "ok" : "FAIL");
+                        }
+                    j.xf_cs = xcs;
                     cudaFree(dy1);
                 }
                 cudaFree(dx), cudaFree(db), cudaFree(dy), cudaFree(dw);

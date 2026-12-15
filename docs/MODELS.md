@@ -306,13 +306,13 @@ inkling-2-mini-maya-l` switches it to Maya-L, `--model inkling-2-mini-ud-q4_k_xl
 
 | Files | Size | Runs on |
 | --- | ---: | --- |
-| [Maya-L](https://huggingface.co/peasantsmith/Inkling-2-Mini-Maya-GGUF) (`Maya-L/Inkling-2-Mini-Maya-L-NVFP4.gguf`; NVFP4 experts in layers 0-19, their original bits, Q8_0 elsewhere; made from the original model) | 17.6 GB | NVIDIA V100 / RTX 20 and newer, or AMD RDNA 3 / 3.5 / 4 (Radeon RX 7000 / 9000, Ryzen AI Max); NVIDIA on Linux and Windows, AMD on Linux; NVIDIA with 8 GB of VRAM or more (experts that do not fit stay in RAM: about 13 GB of RAM with an 8 GB card), AMD with 12 GB or more (the same: experts that do not fit stay in RAM) or a Halo / APU with 24 GB (every expert in memory) |
+| [Maya-L](https://huggingface.co/peasantsmith/Inkling-2-Mini-Maya-GGUF) (`Maya-L/Inkling-2-Mini-Maya-L-NVFP4.gguf`; NVFP4 experts in layers 0-19, their original bits, Q8_0 elsewhere; made from the original model) | 17.6 GB | NVIDIA V100 / RTX 20 and newer, or AMD RDNA 2 (`gfx1030`/`gfx1031`, not validated yet), 3, 3.5 or 4 (Radeon RX 6700 XT / 6800 / 6900 / 7000 / 9000, Ryzen AI Max; RX 9060 XT not validated yet); NVIDIA on Linux and Windows, AMD on Linux; NVIDIA with 8 GB of VRAM or more (experts that do not fit stay in RAM: about 13 GB of RAM with an 8 GB card), AMD with 12 GB or more (8 GB or more on RX 9060 XT / RX 6700 XT, not validated yet; experts that do not fit stay in RAM) or a Halo / APU with 24 GB (every expert in memory) |
 | [unsloth's UD-Q4_K_XL](https://huggingface.co/unsloth/Inkling-2-Mini-GGUF) (the same layout; the setup's file before v1.1.82) | 17.6 GB | the same |
 
 - **Where it runs:** the whole model sits on one GPU, or two on Linux (three or more with `--gpus 0,1,2`: the same split
   over more cards, the same answers). The setup says so in one line and stops on a Mac, an AMD GPU on Windows,
-  two GPUs on Windows, nine GPUs or more, NVIDIA cards older than V100 / RTX 20, AMD GPUs older than RDNA 3, NVIDIA GPUs under 8 GB and AMD GPUs under 12 GB.
-- **AMD (`--backend hip`):** run by Maya's team on a Radeon 8065S (Gorgon Halo, Linux); Radeon RX 7000 / 9000 cards
+  two GPUs on Windows, nine GPUs or more, NVIDIA cards older than V100 / RTX 20, AMD GPUs older than RDNA 2 (`gfx1030`/`gfx1031`), NVIDIA GPUs under 8 GB and AMD GPUs under 12 GB (under 8 GB on RX 9060 XT / RX 6700 XT).
+- **AMD (`--backend hip`):** run by Maya's team on a Radeon 8065S (Gorgon Halo, Linux); Radeon RX 6700 XT / 6800 / 6900, RX 7000 and RX 9060 XT / 9070 cards
   build the same engine but have not been run here yet - tell us how it goes.
 - **Context:** up to 256K (the setup offers 32K to 256K and recommends the largest that keeps every expert in VRAM on
   the card); the cache in FP8 by default (F16 on the Models page).
@@ -341,7 +341,7 @@ IQ2_XXS-mix GGUF, or its IQ1_S-mix GGUF where that does not fit: `maya.py --setu
 
 | Files | Size | Runs on |
 | --- | ---: | --- |
-| [IQ2_XXS-mix](https://huggingface.co/peasantsmith/Inkling-2-Small-GGUF) (four shards; IQ2_XXS gate/up experts, IQ1_S / IQ1_M / IQ2_XS / IQ2_XXS down experts by layer, Q8_0 / Q6_K dense weights) | 150 GB (+ its drafter, 3.4 GB, and its vision tower, 0.7 GB) | about 150 GB of VRAM and RAM together: NVIDIA V100 / RTX 20 and newer with 12 GB or more, one GPU or more (up to 8; Linux; one on Windows), the experts that do not fit in VRAM pinned in RAM; AMD RDNA 3 / 3.5 / 4 from 12 GB the same way (Linux); or a Ryzen AI Max (Gorgon Halo) with 192 GB, every expert in its memory ([MEMORY.md](MEMORY.md#inkling-2-small)) |
+| [IQ2_XXS-mix](https://huggingface.co/peasantsmith/Inkling-2-Small-GGUF) (four shards; IQ2_XXS gate/up experts, IQ1_S / IQ1_M / IQ2_XS / IQ2_XXS down experts by layer, Q8_0 / Q6_K dense weights) | 150 GB (+ its drafter, 3.4 GB, and its vision tower, 0.7 GB) | about 150 GB of VRAM and RAM together: NVIDIA V100 / RTX 20 and newer with 12 GB or more, one GPU or more (up to 8; Linux; one on Windows), the experts that do not fit in VRAM pinned in RAM; AMD RDNA 2 (`gfx1030`/`gfx1031`, not validated yet), 3, 3.5 or 4 (`gfx1200` not validated yet) from 12 GB the same way (Linux); or a Ryzen AI Max (Gorgon Halo) with 192 GB, every expert in its memory ([MEMORY.md](MEMORY.md#inkling-2-small)) |
 | [IQ1_S-mix](https://huggingface.co/peasantsmith/Inkling-2-Small-GGUF) (three shards; its experts in fewer bits, the same dense weights) | 129.7 GB (+ the same drafter and vision tower) | about 130 GB of VRAM and RAM together, the same cards and layouts; the setup's pick where the IQ2_XXS-mix does not fit. Quality against the IQ2_XXS-mix (Maya's scorer): the same top token 92.6% against 93.1%, KL 0.062 against 0.053 |
 
 - **Where it runs:** the setup works out the fit before it downloads anything (`tools/ik2_fit.py`, the same planner the

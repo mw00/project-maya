@@ -67,7 +67,7 @@ std::string g_part;
 
 void set_env(const char * name, const char * value) {
 #if defined(_WIN32)
-    _putenv_s(name, value);
+    _putenv_s(name, value != nullptr ? value : "");  // (an empty value removes it; a null pointer ends the program)
 #else
     if (value == nullptr) {
         unsetenv(name);

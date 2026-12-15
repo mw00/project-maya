@@ -56,6 +56,49 @@ struct q4_item {
         [[sycl::reqd_sub_group_size(Q4_SYCL_SG), sycl::reqd_work_group_size(1, 1, NT), sycl::device_has(sycl::aspect::fp16)]]
 #endif
 
+// Force-inline attribute for SYCL device helpers that invoke joint_matrix / cooperative-matrix builtins:
+// older Intel ocloc / IGC releases (e.g. 24.52) only lower SPV_KHR_cooperative_matrix calls inside the
+// top-level kernel body and fail with undefined references when a helper is left out-of-line.
+#if defined(_MSC_VER)
+#    define Q4S_ALWAYS_INLINE __forceinline
+#elif defined(__GNUC__) || defined(__clang__)
+#    define Q4S_ALWAYS_INLINE __attribute__((always_inline)) inline
+#else
+#    define Q4S_ALWAYS_INLINE inline
+#endif
+
+// Kernel wrapper carrying the same sub-group, work-group and device_has(fp16) guarantees as Q4S_KERNEL(NT), plus
+// Intel's large-GRF (256-register) compile-time property when supported by the SYCL compiler.
+#if defined(SYCL_EXT_INTEL_GRF_SIZE) && defined(SYCL_EXT_ONEAPI_PROPERTIES)
+template <int NT, class F>
+struct q4s_grf256_fn {
+    F fn;
+    void operator()(sycl::nd_item<3> ndi) const { fn(ndi); }
+    auto get(sycl::ext::oneapi::experimental::properties_tag) const {
+        namespace ex = sycl::ext::oneapi::experimental;
+        return ex::properties{ex::sub_group_size<Q4_SYCL_SG>, ex::work_group_size<1, 1, NT>,
+                              ex::device_has<sycl::aspect::fp16>,
+                              sycl::ext::intel::experimental::grf_size<256>};
+    }
+};
+template <int NT, class F>
+inline q4s_grf256_fn<NT, F> q4s_make_grf256(F fn) {
+    return q4s_grf256_fn<NT, F>{fn};
+}
+#    define Q4S_KERNEL_GRF256(NT, ...) q4s_make_grf256<NT>(__VA_ARGS__)
+#else
+template <int NT, class F>
+struct q4s_grf256_fn {
+    F fn;
+    void operator()(sycl::nd_item<3> ndi) const Q4S_KERNEL(NT) { fn(ndi); }
+};
+template <int NT, class F>
+inline q4s_grf256_fn<NT, F> q4s_make_grf256(F fn) {
+    return q4s_grf256_fn<NT, F>{fn};
+}
+#    define Q4S_KERNEL_GRF256(NT, ...) q4s_make_grf256<NT>(__VA_ARGS__)
+#endif
+
 // The launch shape of a CUDA launch <<<dim3(gx, gy, gz), nt>>>
 inline sycl::nd_range<3> q4s_range(size_t gx, size_t gy, size_t gz, size_t nt) {
     return sycl::nd_range<3>(sycl::range<3>(gz, gy, gx * nt), sycl::range<3>(1, 1, nt));

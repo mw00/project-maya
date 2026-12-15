@@ -146,7 +146,7 @@
   ],
   "UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf": [
    27838636640,
-   "763bd7a23d043d632ed6b98554fd29d9dfd9d2e89634c6bb805ddf1a3a4c954a"
+   "22db74d363c3e30d1c5d6aee2a73cecbf845cb4d072119bafe2b942cd26639a3"
   ],
   "UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00002-of-00002.gguf": [
    15360344256,
@@ -929,7 +929,7 @@
    "files": {
     "Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf": [
      27838636640,
-     "763bd7a23d043d632ed6b98554fd29d9dfd9d2e89634c6bb805ddf1a3a4c954a"
+     "22db74d363c3e30d1c5d6aee2a73cecbf845cb4d072119bafe2b942cd26639a3"
     ],
     "Qwen4-35B-A3B-UD-Q5_K_XL-00002-of-00002.gguf": [
      15360344256,
@@ -1568,6 +1568,70 @@
     8640,
     "28156156464ab26aa6f9227dbba90ee750f6ed7b81a040d0a89894deb388d1de"
    ]
+  }
+ },
+ "fitq": {
+  "_": "Qwen4-35B-A3B in FITQ 1.0 (a trellis quant format: one model.fitq file per model folder, its tokenizer files beside it), from Project Maya's own repo at the pinned revision. model.fitq holds the whole model: the trunk, its MTP drafting layer and the n-gram table (a 4-bit packed table read lazily from the mapped file, on the host), so a FITQ quant needs no --ple and no --mtp file; pictures use the same mmproj file as the GGUF quants (\"vision\" / \"side\"). Sizes and sha256: model.fitq the Hub's lfs.sha256; the small files the sha256 of the bytes at this revision, the same ones model.fitq's header lists in meta.source_files (the engine checks them at load). Only the files the engine and the setup read are listed: the repo's Python files, tiktoken.model, vocab.json, merges.txt and the processor configs are not downloaded (the engine runs no Python from a model folder). \"bytes\": the file's bytes by role, from its header alone (tools/qwen4/fitq_table.py), which sum to its size; the fit planner's row is tools/qwen4/fitq_table.json. \"memory_gb\": everything the engine places but the n-gram table (MTP layer included, the token embedding as the Q8_0 rows it becomes at load); \"vram_gb\": that less the token embedding (kept on the host); \"dense_gb\": that less the routed experts (the MTP layer's too). The DFlash2 drafter in the same repo is not offered (the file's own MTP layer drafts).",
+  "repo": "peasantsmith/Qwen4-35B-A3B-FITQ",
+  "revision": "8f084fb1dfc024bfffc2cb22fef8618a7b4f9eef",
+  "license": "Apache 2.0 (the LICENSE file in the model folder)",
+  "quants": {
+   "FITQ-4.0bpw": {
+    "key": "fitq-4.0bpw",
+    "by": "peasantsmith",
+    "format": "fitq",
+    "folder": "Qwen4-35B-A3B-FITQ-4.0bpw",
+    "about": "FITQ 4.0 bpw: routed experts in trellis codes t3-t6 (t3 5275, t3p5 2936, t4 6569, t5 5681, t6 19 matrices), attention and DeltaNet t6 or 8-bit rows, shared expert, router and norms BF16, head 8-bit rows, token embedding int8 rows (Q8_0 at load), MTP layer t4; n-gram table t4 packed rows inside model.fitq",
+    "expert_bits": 3.888,
+    "memory_gb": 19.2,
+    "vram_gb": 18.7,
+    "dense_gb": 2.6,
+    "files": {
+     "model.fitq": [
+      30174578560,
+      "ef91c387f3003f36cdcaab18b8b9fbcbb5e8ffcf02da825b2d0b9f2c6a135955"
+     ],
+     "config.json": [
+      3831,
+      "14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba"
+     ],
+     "generation_config.json": [
+      201,
+      "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc"
+     ],
+     "tokenizer.json": [
+      13305274,
+      "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
+     ],
+     "tokenizer_config.json": [
+      8645,
+      "316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9"
+     ],
+     "chat_template.jinja": [
+      11897,
+      "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
+     ],
+     "LICENSE": [
+      11544,
+      "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
+     ]
+    },
+    "model": "model.fitq",
+    "ngram": "model.fitq",
+    "ngram_type": "FITQ-t4",
+    "bytes": {
+     "routed_experts": 15653545984,
+     "trunk_rest": 2018534656,
+     "token_embd": 509056000,
+     "output": 517461248,
+     "mtp_experts": 404340992,
+     "mtp_rest": 46516624,
+     "table": 10560236824,
+     "vision": 449308352,
+     "header": 15570944,
+     "padding": 6936
+    }
+   }
   }
  },
  "_total": "60 files, 1052165497568 bytes (1052.17 GB) at the pinned revisions"

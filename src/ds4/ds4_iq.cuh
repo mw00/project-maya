@@ -106,6 +106,8 @@ struct SetArgs {
     int act = kActSwiglu;      // the activation (Args::act)
     int tu = 0;                // the up's type when it is not the gate's (0: tg; any act) - two passes, as Args::tu
     float* graw = nullptr;     // ... the gate's F32 sums between them: [local rows][n_ff] (the caller's scratch)
+    const uint32_t* tiles = nullptr;   // optional compact (expert<<16 | row_tile) list to skip empty blocks
+    int n_tiles = 0;
 };
 #if defined(MAYA_USE_HIP)
 // Host metadata for a prompt set, valid only within this scope; nested calls restore their caller's metadata.

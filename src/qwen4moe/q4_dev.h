@@ -60,6 +60,8 @@ struct q4_dev_info {
     uint64_t    smem_per_sm = 0;  // max shared memory per SM / CU, bytes
     uint64_t    smem_optin  = 0;  // max opt-in shared memory per work-group, bytes
     uint64_t    l2_bytes    = 0;  // L2 / LLC / MALL cache size, bytes (0 when unknown)
+    double      measured_bw_gbps = 0.0;  // measured streaming read bandwidth in GB/s (heterogeneous multi-GPU; 0 when unmeasured)
+    uint32_t    clock_khz        = 0;    // core boost clock in kHz (0 when unknown)
     q4_gpu_caps caps{};           // unified device capabilities and scaling switches
 };
 
@@ -148,6 +150,33 @@ class q4_dev_ops {
     virtual void embed(const q4_launch & l, const q4a_head & a)        = 0;  // 4.13: token rows, hc copies
     virtual void mtp_in(const q4_launch & l, const q4a_head & a)       = 0;  // 4.11
     virtual void draft_pick(const q4_launch & l, const q4a_head & a)   = 0;  // 4.11
+    // Optional HIP multi-GPU fast path: exact IEEE FP32 argmax + finite check over `n_rows` logit rows (`n_vocab`
+    // floats each), writing int32 token IDs (-1 if any float in that row is NaN or +/-inf) to `out_dev`.
+    virtual bool argmax_rows(const q4_launch & l, const float * logits, int32_t n_rows, int32_t n_vocab,
+                             void * scratch, int32_t * out_dev) {
+        (void) l;
+        (void) logits;
+        (void) n_rows;
+        (void) n_vocab;
+        (void) scratch;
+        (void) out_dev;
+        return false;
+    }
+    // Optional: the top k (1 .. Q4A_ROW_K) of each of `n_rows` logits rows (`n_vocab` floats each) by (logit
+    // descending, id ascending), as q4a_top entries at out_dev[r * (Q4A_ROW_K + 1) + j], j < k; entry Q4A_ROW_K of a
+    // row holds v = 1 when the row has a NaN or an infinity, else 0. scratch: q4k_row_top_scratch_bytes(n_rows),
+    // out_dev: q4k_row_top_out_bytes(n_rows). false: not offered (the caller copies the rows instead).
+    virtual bool top_rows(const q4_launch & l, const float * logits, int32_t n_rows, int32_t n_vocab, int32_t k,
+                          void * scratch, void * out_dev) {
+        (void) l;
+        (void) logits;
+        (void) n_rows;
+        (void) n_vocab;
+        (void) k;
+        (void) scratch;
+        (void) out_dev;
+        return false;
+    }
     virtual void decode_rows(const q4_launch & l, const q4a_mm & a)    = 0;  // 4.1 (tests): whole rows of a.w into a.y
     virtual void selftest(const q4_launch & l, const q4a_selftest & a) = 0;  // G0 (tests): gpu/q4k_selftest.h
 };
@@ -311,6 +340,10 @@ struct gpu_backend_options {
     int                lane_threads  = 0;             // CPU lane threads (0: hardware threads - 1)
     int64_t            ple_cache_mb  = -1;            // PLE row cache (4.10): -1 = min(512, RAM/16) MiB, 0 = none
     int32_t            verify_window = 8;             // max inputs for device-side verify window (0: off)
+    // The calibration store (q4_cal.h) for what the backend measures on this PC at its start, and the model's and
+    // the engine's parts of a record's key there. An empty cal_file: measured at every start, kept nowhere.
+    std::string        cal_file, cal_model, cal_engine;
+    bool               cal_remeasure = false;         // measure again what the store has
 };
 
 // The GPU backend over the model (design 3.10): defined by whichever of q4_gpu (CUDA, HIP) or q4_sycl is linked;
@@ -321,6 +354,7 @@ std::unique_ptr<backend> make_gpu_backend(const model & m, const gpu_backend_opt
 // Its two halves (proposed; G12 defines them): the q4_dev_ops of the linked GPU library, and the device-neutral
 // backend over any q4_dev_ops (q4_dev_backend.cpp), which tests run over the CPU emulation's.
 std::unique_ptr<q4_dev_ops> make_gpu_dev_ops(const gpu_backend_options & opt);
+std::vector<q4_dev_info>    probe_gpu_devices();
 std::unique_ptr<backend>    make_dev_backend(const model & m, const gpu_backend_options & opt,
                                              std::unique_ptr<q4_dev_ops> ops);
 

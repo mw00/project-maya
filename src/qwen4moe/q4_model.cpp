@@ -713,7 +713,11 @@ void load_nextn(binder & b, const hparams & hp, uint32_t il, bool required, laye
     const int64_t hc     = hp.hc_mult;
     const int64_t hc_dim = hp.hc_dim();
     const int64_t hc_lr  = hp.hc_low_rank;
-    lt.nextn_eh_proj      = b.get(wname(blk(il, "nextn.eh_proj")), {2 * E, E}, required);
+    lt.nextn_eh_proj = b.get(wname(blk(il, "nextn.eh_proj")), {2 * E, E}, false);
+    if (!lt.nextn_eh_proj) {
+        lt.nextn_eh_proj_embd   = b.get(wname(blk(il, "nextn.eh_proj_embd")), {E, E}, required);
+        lt.nextn_eh_proj_hidden = b.get(wname(blk(il, "nextn.eh_proj_hidden")), {E, E}, required);
+    }
     lt.nextn_enorm        = b.get(wname(blk(il, "nextn.enorm")), {E}, required);
     lt.nextn_hnorm        = b.get(wname(blk(il, "nextn.hnorm")), {E, hc}, required, true);
     lt.nextn_hc_head_norm = b.get(wname(blk(il, "nextn.hc_head_norm")), {E, hc}, required, true);
@@ -874,8 +878,22 @@ std::unique_ptr<gguf_model_file> open_mtp_file(const std::string & mpath, const 
         same_u("rope.dimension_sections", (uint64_t) (int64_t) hp.rope_sections[i], (uint64_t) (int64_t) mhp.rope_sections[i]);
     }
     same_f("rope.freq_base", hp.rope_freq_base, mhp.rope_freq_base);
-    same_f("rope.scaling.factor", hp.rope_freq_scale, mhp.rope_freq_scale);
-    same_u("rope.scaling.type", (uint64_t) hp.rope_scale_type, (uint64_t) mhp.rope_scale_type);
+    if (f.is_fitq()) {
+        // A FITQ checkpoint's view names its rope scaling "none" where the GGUF files of the same model say "linear"
+        // with a factor of 1: the same positions. For a FITQ model what must agree is the arithmetic, not the label:
+        // the frequency scale the type gives ("none": 1, as the forward reads it), and yarn against not yarn. A GGUF
+        // model keeps the check by name it has always had.
+        const auto freq_scale = [](const hparams & h) {
+            return h.rope_scale_type == rope_scaling::none ? 1.0f : h.rope_freq_scale;
+        };
+        same_f("rope.scaling.factor", freq_scale(hp), freq_scale(mhp));
+        if ((hp.rope_scale_type == rope_scaling::yarn) != (mhp.rope_scale_type == rope_scaling::yarn)) {
+            same_u("rope.scaling.type", (uint64_t) hp.rope_scale_type, (uint64_t) mhp.rope_scale_type);
+        }
+    } else {
+        same_f("rope.scaling.factor", hp.rope_freq_scale, mhp.rope_freq_scale);
+        same_u("rope.scaling.type", (uint64_t) hp.rope_scale_type, (uint64_t) mhp.rope_scale_type);
+    }
     {
         const std::string mine = str_key(f, a + "rope.section_order", "tyxz");
         const std::string theirs = str_key(*mf, a + "rope.section_order", "tyxz");
@@ -1268,8 +1286,9 @@ std::unique_ptr<model> model::load(const model_files & files, const load_options
     bool        own_mtp = false;  // the model carries its MTP block(s)
     std::string own_why;          // why the model's own MTP block does not draft; empty when it does
     if (hp.n_nextn > 0) {
-        const std::string probe = wname(blk(hp.n_layer, "nextn.eh_proj"));
-        if (b.has(probe)) {
+        const std::string probe       = wname(blk(hp.n_layer, "nextn.eh_proj"));
+        const std::string probe_split = wname(blk(hp.n_layer, "nextn.eh_proj_embd"));
+        if (b.has(probe) || b.has(probe_split)) {
             // a block that is there must be whole: llama.cpp refuses a missing tensor of it
             for (uint32_t il = hp.n_layer; il < hp.n_layer_all; ++il) {
                 load_block(b, hp, il, true, w.layers[il]);
@@ -1307,7 +1326,7 @@ std::unique_ptr<model> model::load(const model_files & files, const load_options
     std::string mtp_path = files.mtp;
     std::string mtp_how;  // how an MTP file beside the model was found, for the note
     std::string why_off;
-    if (mtp_path.empty() && !own_mtp && files.discover) {
+    if (mtp_path.empty() && !own_mtp && files.discover && !f.is_fitq()) {
         std::vector<std::string> cands;
         for (const std::string & n : list_files(dir)) {
             if (starts_with(n, "mtp-") && ends_with(n, ".gguf")) {

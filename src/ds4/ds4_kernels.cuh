@@ -220,6 +220,15 @@ struct Rows {
 void index_score(const float* q, const float* w, const void* k, int heads, int hd, int T, int n, const int* cand,
                  int cand_stride, int blk, const Rows& lim, float* out, long long out_stride, cudaStream_t s,
                  int kfmt = kKvFp4p, bool tc = true);
+/// index_score over the rows of several conversations: the keys a row each (k_row[t], that conversation's own
+/// array; every row's when null), otherwise index_score's - the multi window's per-run chains one launch, each
+/// row's picks the per-run call's, bit for bit.  The tensor cores' kernel takes one base only: false when it is
+/// on (index_rows_ok tells beforehand), the caller its per-run calls
+bool index_score_rows(const float* q, const float* w, const void* const* k_row, int heads, int hd, int T, int n,
+                      const int* cand, int cand_stride, int blk, const Rows& lim, float* out, long long out_stride,
+                      cudaStream_t s, int kfmt = kKvFp4p);
+/// whether index_score_rows serves this device now (the tensor cores' kernel off): false, its caller falls back
+bool index_rows_ok();
 /// The top r.k[t] of vals[t][0, r.n[t]) (row t at vals + t * stride): their positions (with candidates
 /// cand[t][i / blk] * blk + i % blk) into out[t][0, k) - those above the k-th value, then of the values equal to it the
 /// first, each run in position order (the same every run).  r.k[t] >= r.n[t] takes them all.
@@ -411,11 +420,13 @@ struct Resp {
 /// for the host to say so (the host answers the same later); not while the host is kRing / 2 requests behind.
 /// count given (n unsigned on the device): each kept pick adds one to count[expert] - the expert profile's routes of a
 /// layer the host never sees (every expert in VRAM: no request, issue #501); the picks themselves unchanged.
+/// prior > 0 (DS4_ROUTE_PRIOR, changes the answers): an expert vram[] holds gains prior on its selection score; the
+/// weights stay the unbiased scores' (route_pair's RoutePair::prior the same).
 void route_publish(const float* logits, const float* bias, int n, int k, int T, float route_scale,
                    const unsigned long long* vram, const float* x, int dim, int* idx, float* w,
                    unsigned long long* plan_ptr, Req* req, unsigned seq, cudaStream_t s, const float* bias_vl = nullptr,
                    unsigned vl = 0, int na0 = 0, int na1 = 0, Resp* resp = nullptr, int* cpu_any = nullptr,
-                   const unsigned* host_done = nullptr, unsigned* count = nullptr);
+                   const unsigned* host_done = nullptr, unsigned* count = nullptr, float prior = 0.0f);
 /// Lookahead: the m picks a later layer will likely make (its gate's logits on this layer's FFN input, the routing's
 /// score + bias, the m best of n) into req->ahead[t][off ..) for the T tokens - before route_publish, which publishes them.
 void route_ahead(const float* logits, const float* bias, int n, int m, int T, Req* req, int off, cudaStream_t s);
@@ -448,6 +459,7 @@ struct RoutePair {
     int x_sent = 0;   // (DS4_X_EARLY: req->x already copied by the router GEMV's launch - the kernel leaves it)
     int warp_topk = 0;   // (DS4_ROUTE_WARP: route_pair sets it)
     unsigned* pub_cnt = nullptr;   // (DS4_PUB_FOLD: the device's arrival count, 0 between launches - the last block publishes)
+    float prior = 0.0f;   // (DS4_ROUTE_PRIOR: route_publish's prior; 0 = none)
 };
 bool route_pair(const RoutePair& a, cudaStream_t s);
 /// Waits (one thread, on the device) until *seq_ptr == seq.
@@ -583,6 +595,10 @@ bool allreduce_post(float* x, int n, const ArGroup& a, int mi, unsigned seq, uns
 void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned* cnt, cudaStream_t s);
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
 constexpr int kPeerArBlocks = 64, kPeerArFlagStride = 32;
+// The piece ring (DS4_HIP_PEER_AR=piece, and where two full rows do not fit): floats a peer slot holds - 1 MiB - so a
+// chunk's row is reduced in pieces of at most this many floats and the pool is 2 MiB a rank whatever the chunk, where
+// two full rows are 168 MiB at a 4096-token chunk and 336 MiB at 8192
+constexpr int kPeerPiece = 1 << 18;
 // Optional diagnostic written only by the first block to set the timeout bit.
 struct PeerArFailure {
     unsigned captured = 0, sequence = 0, observed = 0, block = 0, n4 = 0, rank = 0;
@@ -590,6 +606,7 @@ struct PeerArFailure {
 };
 /// Experimental exact two-rank push/reduce. All payload/flag buffers are fine-grained device memory,
 /// and both devices must have peer access enabled. Each rank owns two `stride`-float receive slots
+/// (a call reduces at most `stride` floats: a longer row goes in pieces, each its own call)
 /// and 2*kPeerArBlocks*kPeerArFlagStride flags; `peer_*` points to the other rank's allocations.
 /// Calls on each rank's single stream must have matching shapes/sequence, with no skipped calls.
 /// Initialize all flags to first_seq-1. Sequence wraps modulo2^32, with live distances below2^31.
