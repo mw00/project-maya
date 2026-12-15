@@ -553,22 +553,28 @@ __device__ __forceinline__ int2 e2m1_x8(uint32_t q4) {
     }
     return make_int2((int) __byte_perm(tmp[0], tmp[1], 0x6420), (int) __byte_perm(tmp[0], tmp[1], 0x7531));
 }
+// Hoisted E2M1 dequantization (decoded once per weight block, reused across NE tokens in verify/prefill windows)
+struct MxDeq {
+    int2 v0, v1, v2, v3;
+};
+__device__ __forceinline__ MxDeq mx_deq(const uint4& q) {
+    return {e2m1_x8(q.x), e2m1_x8(q.y), e2m1_x8(q.z), e2m1_x8(q.w)};
+}
+__device__ __forceinline__ int mx_dot_deq(const MxDeq& d, const int4& xa, const int4& xb) {
+    int sum = 0;
+    sum = __dp4a(d.v0.x, xa.x, sum);
+    sum = __dp4a(d.v0.y, xb.x, sum);
+    sum = __dp4a(d.v1.x, xa.y, sum);
+    sum = __dp4a(d.v1.y, xb.y, sum);
+    sum = __dp4a(d.v2.x, xa.z, sum);
+    sum = __dp4a(d.v2.y, xb.z, sum);
+    sum = __dp4a(d.v3.x, xa.w, sum);
+    sum = __dp4a(d.v3.y, xb.w, sum);
+    return sum;
+}
 // an MXFP4 block's codes (4 words) against 32 int8 activations (xa: values 0..15, xb: 16..31)
 __device__ __forceinline__ int mx_dot(const uint4& q, const int4& xa, const int4& xb) {
-    int sum = 0;
-    int2 v = e2m1_x8(q.x);
-    sum = __dp4a(v.x, xa.x, sum);
-    sum = __dp4a(v.y, xb.x, sum);
-    v = e2m1_x8(q.y);
-    sum = __dp4a(v.x, xa.y, sum);
-    sum = __dp4a(v.y, xb.y, sum);
-    v = e2m1_x8(q.z);
-    sum = __dp4a(v.x, xa.z, sum);
-    sum = __dp4a(v.y, xb.z, sum);
-    v = e2m1_x8(q.w);
-    sum = __dp4a(v.x, xa.w, sum);
-    sum = __dp4a(v.y, xb.w, sum);
-    return sum;
+    return mx_dot_deq(mx_deq(q), xa, xb);
 }
 // the warp copies the blocks [b0, b0 + nbk) of a row (BB bytes each; the row 4-byte aligned, nbk BB % 4 == 0) into its
 // stage in 4-byte words; every lane calls it
@@ -591,7 +597,11 @@ struct Fetch {
 #pragma unroll
         for (int j = 0; j < W; ++j) {
             const int i = (int) (threadIdx.x & 31) + 32 * j;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 350
+            r[j] = i < n ? __ldg(&src[i]) : 0u;
+#else
             r[j] = i < n ? src[i] : 0u;
+#endif
         }
     }
     __device__ __forceinline__ void store(uint32_t* st) const {
@@ -1017,14 +1027,15 @@ __global__ void __launch_bounds__(kThreads) mx_gate_up_kernel(const MxArgs a) {
             const uint32_t eg = ST ? mx_words_s(stage[wp][0], lane, qg) : mx_words_g(g + (size_t) b * kMxBytes, qg);
             const uint32_t eu = ST ? mx_words_s(stage[wp][1], lane, qu) : mx_words_g(u + (size_t) b * kMxBytes, qu);
             const float dg = e8m0_half(eg), du = e8m0_half(eu);
+            const MxDeq dqg = mx_deq(qg), dqu = mx_deq(qu);
 #pragma unroll
             for (int i = 0; i < NE; ++i)
                 if (i < ne) {
                     const int4* xp = (const int4*) (a.xq + (size_t) xr[i] * a.n_embd + (size_t) b * kMxBlock);
                     const int4 xa = xp[0], xb = xp[1];
                     const float dx = a.xd[(size_t) xr[i] * nb + b];
-                    ag[i] = fmaf(dg * dx, (float) mx_dot(qg, xa, xb), ag[i]);
-                    au[i] = fmaf(du * dx, (float) mx_dot(qu, xa, xb), au[i]);
+                    ag[i] = fmaf(dg * dx, (float) mx_dot_deq(dqg, xa, xb), ag[i]);
+                    au[i] = fmaf(du * dx, (float) mx_dot_deq(dqu, xa, xb), au[i]);
                 }
         }
 #pragma unroll
@@ -1071,12 +1082,13 @@ __global__ void __launch_bounds__(kThreads) mx_down_kernel(const MxArgs a) {
             if (lane >= nbk) continue;
             uint4 q;
             const float dd = e8m0_half(ST ? mx_words_s(stage[wp], lane, q) : mx_words_g(d + (size_t) b * kMxBytes, q));
+            const MxDeq dq = mx_deq(q);
 #pragma unroll
             for (int i = 0; i < NE; ++i)
                 if (i < ne) {
                     const int4* hp = (const int4*) (a.hq + (size_t) es[i] * a.n_ff + (size_t) b * kMxBlock);
                     const int4 ha = hp[0], hb = hp[1];
-                    ad[i] = fmaf(dd * a.hd[(size_t) es[i] * nb + b], (float) mx_dot(q, ha, hb), ad[i]);
+                    ad[i] = fmaf(dd * a.hd[(size_t) es[i] * nb + b], (float) mx_dot_deq(dq, ha, hb), ad[i]);
                 }
         }
 #pragma unroll
@@ -2246,7 +2258,12 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
         ia.hq = sc->hq;
         ia.hd = sc->hd;
     }
-    (mx_gu ? q8_quant : iq_act_quant)(a.x, a.x_stride, a.T, a.n_embd, sc->xq, sc->xd, s);
+    if (mx_gu && a.pre_xq != nullptr && a.pre_xd != nullptr && a.x_stride == (size_t) a.n_embd) {
+        m.xq = const_cast<int8_t*>(a.pre_xq);
+        m.xd = const_cast<float*>(a.pre_xd);
+    } else {
+        (mx_gu ? q8_quant : iq_act_quant)(a.x, a.x_stride, a.T, a.n_embd, sc->xq, sc->xd, s);
+    }
     if (mx_gu) launch_groups<GateUpK>(m, a.n_ff, groups, a.T, s);
     else iq::gate_up(ia, groups, a.T, s);
     // (rows of picks not on the device: unused)

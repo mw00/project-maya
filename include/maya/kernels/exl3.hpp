@@ -168,6 +168,8 @@ struct WinArgs {
     int max_groups = 0;
     bool do_experts = true;
     bool do_combine = true;
+    const int8_t* pre_xq = nullptr;   // optional pre-quantized Q8_0 activations (reuses DS4_HC_FUSE ffn_q8)
+    const float* pre_xd = nullptr;    // optional pre-quantized Q8_0 scales
 };
 bool win_experts(const WinArgs& a, cudaStream_t s);
 /// Whether the current device runs the several-activation kernels (win_experts; mv's ncol > 1): every device does
