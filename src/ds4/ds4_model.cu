@@ -37,6 +37,7 @@
 #include "ds4_marks.hpp"
 #include "ds4_markov_q8.hpp"
 #include "ds4_multi_attn.hpp"
+#include "ds4_mv_any.hpp"
 #include "ds4_os.hpp"
 #include "ds4_part_net.hpp"
 #include "ds4_pcie.cuh"
@@ -19170,11 +19171,16 @@ struct Model::Impl {
                      n_bad ? " - a copy FAILED" : "");
     }
 
-    // a GGUF's matrices (BF16 / MXFP4) to its own kernels, EXL3 ones to x3's
+    // a GGUF's matrices (BF16 / MXFP4) to its own kernels, EXL3 ones to x3's.  The two cannot share a launch (gg::mv's
+    // jobs are dense only: it refuses fmt 0), so a list with both is split - an EXL3 pack whose attn.wq_a / wkv /
+    // compressor.wkv are not all one kind (Mia-AiLab's 1214 v3: 11 matrices kept F16) sends one launch each.
     static bool mv_any(const x3::MvJob* j, int n, cudaStream_t s, const gg::PreQ8* pre = nullptr) {
-        bool g = false;
-        for (int i = 0; i < n; ++i) g = g || j[i].m->fmt != 0;
-        return g ? (pre != nullptr ? gg::mv(j, n, s, pre) : gg::mv(j, n, s)) : x3::mv(j, n, s);
+        return maya::ds4::mv_any_dispatch<x3::kMaxMvJobs>(
+            j, n, pre,
+            [s](const x3::MvJob* dense, int nd, const gg::PreQ8* p) {
+                return p != nullptr ? gg::mv(dense, nd, s, p) : gg::mv(dense, nd, s);
+            },
+            [s](const x3::MvJob* exl3, int ne) { return x3::mv(exl3, ne, s); });
     }
     bool mv(Dev& d, std::initializer_list<x3::MvJob> jobs, std::string& err) {
         x3::MvJob j[x3::kMaxMvJobs];
