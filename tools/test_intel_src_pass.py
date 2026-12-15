@@ -122,6 +122,30 @@ class IntelSrcPass(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "f.cu:2: LINE_PATCH expects 'foo"):
                 P.line_patch("a\nb\n", "f.cu")          # (the text gone)
 
+    def test_an_amd_condition_is_found_by_the_line_after_it(self):
+        src = ("#if defined(MAYA_USE_HIP)\nint a;\n#endif\n"
+               "#if defined(MAYA_USE_HIP)\nint b = 1;\n#endif\n")
+        kept = ("#if defined(MAYA_GPU_PORTABLE)\nint a;\n#endif\n"
+                "#if defined(MAYA_USE_HIP)\nint b = 1;\n#endif\n")
+        with mock.patch.dict(P.KEEP_AMD, {"f.cu": ((4, "int b"),)}, clear=True):
+            self.assertEqual(P.guards(src, True, "f.cu"), kept)
+            self.assertEqual(P.guards("new\n" + src, True, "f.cu"), "new\n" + kept)   # (moved: the number is a hint)
+            # (moved by a block: the number now names another condition, which must not be the one kept)
+            self.assertEqual(P.guards("x\ny\nz\n" + src, True, "f.cu"), "x\ny\nz\n" + kept)
+            for bad in (src.replace("int b", "int c"),      # (the text gone)
+                        src + src,                          # (after two conditions)
+                        "int b = 1;\n"):                    # (after no condition)
+                with self.assertRaisesRegex(ValueError, "f.cu:4: KEEP_AMD expects one condition before 'int b'"):
+                    P.guards(bad, True, "f.cu")
+        with mock.patch.dict(P.KEEP_AMD, {"f.cu": ((1, "int"), (4, "int"))}, clear=True):   # (a text two entries name: both)
+            self.assertEqual(P.guards("new\n" + src, True, "f.cu"), "new\n" + src)
+            with self.assertRaisesRegex(ValueError, "f.cu:1, 4: KEEP_AMD expects 2 conditions before 'int'"):
+                P.guards(src + src, True, "f.cu")
+        with mock.patch.dict(P.KEEP_AMD, {"f.cu": (4,)}, clear=True):   # (a number alone: that line, as before)
+            self.assertEqual(P.guards(src, True, "f.cu"), kept)
+            with self.assertRaisesRegex(ValueError, "KEEP_AMD lines"):
+                P.guards("new\n" + src, True, "f.cu")
+
 
 if __name__ == "__main__":
     unittest.main()
