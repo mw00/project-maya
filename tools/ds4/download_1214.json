@@ -6,7 +6,7 @@
  "license": "MIT",
  "quants": {
   "Maya-XS": {
-   "about": "every routed expert IQ1_S, dense weights Q8_0, the Engram tables Q6_K (5-shard split from Maya's repo); with its own 2-bit DSpark drafter and BF16 vision tower",
+   "about": "experts in ~1.6 bits, dense weights Q6_K, the Engram tables Q6_K (5-shard split from Maya's repo); with its own 2-bit DSpark drafter and BF16 vision tower",
    "memory_gb": 121,
    "files": {
     "Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00001-of-00005.gguf": [

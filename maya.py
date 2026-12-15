@@ -9476,7 +9476,7 @@ def choose_ds4_1214_quant(a, prev: dict) -> str:
     rows = []
     for k in keys:
         if k == "1214-maya-xs":
-            gb, about = ds4_gguf_model(k)["download_gb"], ("Maya's own quant: experts in ~1.6 bits, dense Q8_0, n-gram "
+            gb, about = ds4_gguf_model(k)["download_gb"], ("Maya's own quant: experts in ~1.6 bits, dense Q6_K, n-gram "
                                                             "tables Q6_K, ~121 GB in memory")
         else:
             mk = ds4_gguf_model(k)
@@ -9540,7 +9540,7 @@ def ds4_gguf_model(quant: str) -> dict:
         if not _ds4_pin_ready(man.get("revision"), q.get("files")):
             fail(f"{DS4_1214} {DS4_QUANTS[quant]} is not pinned yet (placeholders in {DS4_1214_MANIFEST.name})",
                  "run tools/ds4/fill_ds1214_pins.py after the Hugging Face upload")
-        about = f"{DS4_1214} {DS4_QUANTS[quant]}, Maya's quant ({q.get('about', 'experts IQ1_S, dense Q8_0, n-gram Q6_K')})"
+        about = f"{DS4_1214} {DS4_QUANTS[quant]}, Maya's quant ({q.get('about', 'experts in ~1.6 bits, dense Q6_K, n-gram Q6_K')})"
         files = {Path(k).name: v for k, v in q["files"].items()}
         return {"about": about, "format": "ds4-gguf", "repo": man["repo"], "revision": man["revision"],
                 "folder": DS4_QUANTS[quant],
@@ -10019,7 +10019,7 @@ def choose_ds4_quant(a, prev: dict) -> str:
     for k in ("exl3-3.5", "exl3-2.25"):   # (each one's whole download, from its own manifest)
         if k in keys:
             gb[k] = ds4_model(k)["download_gb"]
-    about = {"1214-maya-xs": "DeepSeek-V4.1-Flash-1214 Maya-XS: experts in ~1.6 bits, dense Q8_0, n-gram tables Q6_K "
+    about = {"1214-maya-xs": "DeepSeek-V4.1-Flash-1214 Maya-XS: experts in ~1.6 bits, dense Q6_K, n-gram tables Q6_K "
                              "(5-shard split), ~121 GB in memory",
              "maya-s": "Maya's quant: experts in 2-3 bits, the most of it in memory",
              "maya-m": "Maya's quant: experts in 3.4 bits, closer to the original",

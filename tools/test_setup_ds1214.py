@@ -107,6 +107,15 @@ class DeepSeek1214ManifestAndPins(unittest.TestCase):
         with self.assertRaises(SystemExit):
             maya.ds4_gguf_model("1214-maya-xs")
 
+    def test_maya_xs_descriptions_name_its_dense_format(self):
+        """Maya-XS 1214's dense weights are Q6_K: no setup text or manifest line may say Q8_0 for them."""
+        man = json.loads(maya.DS4_1214_MANIFEST.read_text(encoding="utf-8"))
+        about = man["quants"]["Maya-XS"]["about"]
+        self.assertIn("dense weights Q6_K", about)
+        self.assertNotIn("Q8_0", about)
+        src = (ROOT / "maya.py").read_text(encoding="utf-8")
+        self.assertNotIn("dense Q8_0, n-gram", src)
+
     def test_fill_ds1214_pins_fills_lfs_and_small_json_files(self):
         man = json.loads(maya.DS4_1214_MANIFEST.read_text(encoding="utf-8"))
         sha, smalls, http_get = _fake_hub_http(man)
