@@ -99,8 +99,12 @@ private:
         int local_done = 0;
         const int n = total_.load(std::memory_order_acquire);
         const int nthr = (int) th_.size() + 1;
-        // Contiguous chunking reduces atomic cache-line contention on ticket_/done_ and improves L2 locality.
-        const int chunk = n >= nthr * 4 ? std::max(1, n / (nthr * 2)) : 1;
+        // One job a ticket, as before #1717: contiguous blocks of n / (2 x threads) jobs measured 13.6% slower decode
+        // on 3 V100s with DeepSeek-V4.1-Flash-1214 Maya-XS (CPU lane: ~4,200 experts a token, 20 threads; 49.8 vs
+        // 57.7 tok/s, back to 56.9 with this; Jupiter, 15 Dec 2026) - uneven expert costs leave threads idle at the
+        // end of a block.  (nthr is kept for a measured return to blocks.)
+        (void) nthr;
+        const int chunk = 1;
         for (;;) {
             uint64_t t = ticket_.load(std::memory_order_acquire);
             if ((t >> 32) != g) break;
