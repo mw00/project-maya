@@ -59,3 +59,19 @@ Combined writer throughput uses the wall time from first writer submission throu
 The service kept `IK2_PIPE_PREFILL_ROWS=4096` and `IK2_PAR_DECODE_PCT=5`. Compared with the 2,048-token control, that pair reduced mixed prefill time by 18.7% and increased combined writer throughput by 5.4%. These figures come from one replay per configuration.
 
 A separate CUDA fixture used two warps per block in place of four for full-attention FP8 decode while preserving the same logical splits. It matched FP32 and FP16 output, streamed split results, and CUDA graph replay on both cards. At 131,072 tokens the combined kernel times rose from 204.19 to 205.62 µs on the inner card and from 203.81 to 208.10 µs on the outer card. The experiment was dropped.
+
+## Packed values in full attention
+
+An offline CUDA fixture ran the Inkling 2 Small one-token attention geometry of 48 query heads, eight KV heads, and 128 values per head. The prototype kept FP8 keys and the newest 8,192 value rows in FP8. Older values used E2M1 with one FP16 power-of-two scale per group of 32. The attention kernel unpacked the values into FP16 fragments in registers and reused the original softmax, MMA accumulation, and split reduction.
+
+| Context | Inner GPU FP8 → packed | Outer GPU FP8 → packed |
+| ---: | ---: | ---: |
+| 24,864 | 24.85 → 27.53 µs | 25.16 → 27.97 µs |
+| 65,536 | 77.71 → 48.95 µs | 77.84 → 49.65 µs |
+| 131,072 | 204.57 → 157.99 µs | 201.36 → 159.05 µs |
+
+At 131,072 tokens, storage for one full-attention layer fell from 256 to 203.5 MiB including scales. Packing the older rows once took 484–487 µs. Each timing is the median of interleaved CUDA event batches. The fused output matched the original kernel bit for bit when the reference read the same quantized values expanded into FP8. Against the original FP8 values, the synthetic fixture's attention output had 0.118 relative L2 error at 131,072 tokens. Long-context model quality and prefill with the packed representation are pending validation.
+
+Alternating two independent 65,536-token caches gave 107.77 → 87.20 µs on the inner GPU and 109.30 → 88.21 µs on the outer GPU. That replay increased the working set beyond one cache and retained a 19% reduction in attention latency.
+
+This comparison includes scale storage and measures packing in addition to attention latency. The [Ozaki II study](https://arxiv.org/html/2609.37693v1#S8) discusses the effect of preprocessing and output passes on low-precision kernel end-to-end cost.
