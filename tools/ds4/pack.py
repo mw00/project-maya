@@ -386,6 +386,14 @@ def main() -> int:
     elif any(v[1] == "F8_E4M3" and not k.startswith("vision.") and ".engram.embed." not in k and
              not (k.endswith(".weight") and k[:-len("weight")] + "trellis" in st.t) for k, v in st.t.items()):
         raise SystemExit("%s keeps dense weights in FP8: python tools/ds4/fp8_dense.py --model %s first" % (model, model))
+    # (the same Engram shards' FP8 wkv.scale beside the quant's own stored wkv (F16/BF16 or an EXL3 trellis) is an
+    #  orphan: the engine has no dense F8_E8M0 kernel outside the Engram tables)
+    for name in list(st.t):
+        if ".engram.wkv." not in name or st.t[name][1] not in ("F8_E4M3", "F8_E8M0"):
+            continue
+        stem = name.rsplit(".", 1)[0]
+        if stem + ".trellis" in st.t or (stem + ".weight" in st.t and st.t[stem + ".weight"][1] != "F8_E4M3"):
+            del st.t[name]
     vis = vision_bf16(st, model, pathlib.Path(a.vision).expanduser().resolve() if a.vision else model.parent / "vision")
     miss = need(st, t)
     if miss:
