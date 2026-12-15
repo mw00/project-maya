@@ -95,6 +95,20 @@ class KMap(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(SystemExit):
                 self.check(km, {**ks, name: ks[name] - 1})
 
+    def test_libertaidai_1214_drafter_dense_at_mtp_bits(self):
+        """LibertAIDAI's 1214 quant has the drafter's dense matrices at mtp_bits (K 4), not head_bits (#1729)."""
+        km = {**K_MAP, "mtp_bits": 4, "head_bits": 6}
+        ks = {"head.trellis": 6, "mtp.0.ffn.experts.0.w1.trellis": 4}
+        for matrix in ("ffn.shared_experts.w1", "attn.wq_a", "attn.wkv", "attn.wo_a.slice.0", "main_proj"):
+            ks[f"mtp.0.{matrix}.trellis"] = 4
+        self.assertEqual(self.check(km, ks), len(ks))
+        for name, k in (("mtp.0.attn.wq_a.trellis", 5), ("head.trellis", 4), ("mtp.0.ffn.experts.0.w1.trellis", 6)):
+            with self.subTest(name=name), self.assertRaises(SystemExit):
+                self.check(km, {**ks, name: k})
+        with self.assertRaises(SystemExit) as e:
+            self.check(km, {**ks, "mtp.0.main_proj.trellis": 5})
+        self.assertIn("mtp.0.main_proj.trellis: K 5, the map 6 or 4", str(e.exception))
+
     def test_numeric_shared_override(self):
         km = {**K_MAP, "shared_overrides": {"0": 5}}
         ks = {"layers.0.ffn.shared_experts.w3.trellis": 5}
