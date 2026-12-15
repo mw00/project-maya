@@ -571,6 +571,8 @@ bool picture_rows(hy4::Model& m, const std::vector<Pic>& pics, const std::vector
         return false;
     }
     std::vector<char> covered(ids.size(), 0);
+    std::vector<size_t> todo, at;   // (the pictures to encode, and their places in `out`)
+    std::vector<std::pair<size_t, size_t>> again;   // (a place in `out` that takes another one's rows)
     for (size_t i = 0; i < pics.size(); ++i) {
         const Pic& q = pics[i];
         const long long n = vg->tokens(q.width, q.height);
@@ -596,15 +598,23 @@ bool picture_rows(hy4::Model& m, const std::vector<Pic>& pics, const std::vector
         if (q.start + n > (long long) from) {
             hy4::Model::Image im;
             im.start = q.start;
-            if (stop && stop->load()) return false;   // (looked at before each picture)
             if (const PicKeep::Entry* e = keep ? keep->find(q) : nullptr) {
                 im.rows = e->rows;
                 if (found) ++*found;
             } else {
-                auto rows = std::make_shared<std::vector<float>>();
-                if (!m.encode_image(q.rgb.data(), q.width, q.height, *rows, err)) return false;
-                im.rows = std::move(rows);
-                if (keep) keep->put(q, im.rows);
+                // (with pictures kept: one that is in the request twice is read once)
+                size_t same = todo.size();
+                for (size_t j = 0; keep && keep->cap > 0 && j < todo.size() && same == todo.size(); ++j) {
+                    const Pic& p = pics[todo[j]];
+                    if (p.hash == q.hash && p.width == q.width && p.height == q.height && p.rgb == q.rgb) same = j;
+                }
+                if (same < todo.size()) {
+                    again.push_back({out.size(), at[same]});
+                    if (found) ++*found;
+                } else {
+                    todo.push_back(i);
+                    at.push_back(out.size());
+                }
             }
             out.push_back(std::move(im));
         }
@@ -614,6 +624,22 @@ bool picture_rows(hy4::Model& m, const std::vector<Pic>& pics, const std::vector
             err = "an image token at " + std::to_string(k) + " without its picture";
             return false;
         }
+    if (todo.empty()) return true;
+    std::vector<hy4::Model::Pixels> px;
+    for (size_t i : todo) px.push_back({pics[i].rgb.data(), pics[i].width, pics[i].height});
+    std::vector<std::vector<float>> rows;
+    if (!m.encode_images(px, rows, err, stop)) return false;
+    bool all = true;
+    for (size_t j = 0; j < todo.size(); ++j) {
+        if (rows[j].empty()) {   // (stopped before it: the ones that are done may still be kept)
+            all = false;
+            continue;
+        }
+        out[at[j]].rows = std::make_shared<std::vector<float>>(std::move(rows[j]));
+        if (keep) keep->put(pics[todo[j]], out[at[j]].rows);
+    }
+    if (!all) return false;
+    for (const auto& [to, as] : again) out[to].rows = out[as].rows;
     return true;
 }
 

@@ -594,6 +594,10 @@ int main() {
         const std::vector<hy4::PageRun> nothing, page(1, hy4::PageRun(4096, 8192));
         CHECK(hy4::run_steps(nothing, nothing).empty() && hy4::run_steps(nothing, page).size() == 1);
     }
+    CHECK(hy4::vision_both(nullptr) == hy4::VisionBoth::timed && hy4::vision_both("") == hy4::VisionBoth::timed);
+    CHECK(hy4::vision_both("0") == hy4::VisionBoth::off && hy4::vision_both("1") == hy4::VisionBoth::on);
+    CHECK(hy4::vision_both("auto") == hy4::VisionBoth::timed && hy4::vision_both("on") == hy4::VisionBoth::on);
+    CHECK(hy4::vision_both("off") == hy4::VisionBoth::off);
     // HY4_DFLY_SPLIT's layout: kept where it fits with half of the other layout's experts or more, and where nothing else fits
     // (a rig as the engine's placement: 42 layers in order over the GPUs, each its own parts and the same share of 512 experts,
     //  the head on the last GPU with layers 25 on - or on the first, the largest, and the GPUs filled in turn. In GB)
@@ -637,6 +641,9 @@ int main() {
     CHECK(hy4::dfly_split_holds(true, 500, true, 1000) && !hy4::dfly_split_holds(true, 499, true, 1000));
     CHECK(!hy4::dfly_split_holds(false, 0, true, 9000) && !hy4::dfly_split_holds(false, 0, true, 0));
     CHECK(hy4::dfly_split_holds(true, 0, false, 0) && hy4::dfly_split_holds(false, 0, false, 0));
+    // HY4_VISION_BOTH=auto: the second tower only below 1.5 times the head GPU's time, never by a time that was not taken
+    CHECK(hy4::vision_both_pays(344, 343) && hy4::vision_both_pays(344, 500) && !hy4::vision_both_pays(344, 516));
+    CHECK(!hy4::vision_both_pays(344, 900) && !hy4::vision_both_pays(0, 0) && !hy4::vision_both_pays(344, 0));
     std::puts("hy4_plan_test: ok");
     return 0;
 }

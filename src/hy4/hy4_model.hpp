@@ -246,7 +246,14 @@ public:
     const char* vision_room() const;
     size_t vision_room_bytes() const;
     void vision_reads(long long& lent, long long& own) const;
-    bool encode_image(const uint8_t* rgb, int width, int height, std::vector<float>& rows, std::string& err);
+    /// Pictures' rows: one after the other, or with HY4_VISION_BOTH=1 on both GPUs of a layer split
+    struct Pixels {
+        const uint8_t* rgb = nullptr;
+        int width = 0, height = 0;
+    };
+    /// (stop: looked at before each picture - once set, true with the pictures not begun left without rows)
+    bool encode_images(const std::vector<Pixels>& px, std::vector<std::vector<float>>& rows, std::string& err,
+                       const std::atomic<bool>* stop = nullptr);
     void set_images(std::vector<Image> images);
     /// All pictures of the context's tokens (those the caches hold too), in order of their start: the rotary positions
     /// follow from them (hy4_mrope.hpp).  Set before a request's first forward, {} for a text; kept until the next call.

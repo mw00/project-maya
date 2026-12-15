@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iterator>
 #include <string>
 #include <utility>
@@ -117,6 +118,17 @@ inline bool dfly_split_holds(bool fits, long long experts, bool other_fits, long
     return !other_fits || (fits && 2 * experts >= other_experts);
 }
 
+/// HY4_VISION_BOTH: unset or `auto` the warm-up's timing decides, `on` or another number than 0 on, else (`0`, `off`) off
+enum class VisionBoth { off, on, timed };
+inline VisionBoth vision_both(const char* v) {
+    if (v == nullptr || *v == 0 || std::strcmp(v, "auto") == 0) return VisionBoth::timed;
+    return std::strcmp(v, "on") == 0 || std::atoi(v) != 0 ? VisionBoth::on : VisionBoth::off;
+}
+/// HY4_VISION_BOTH=auto: whether a second vision tower on the layer split's other GPU pays, by the time one picture takes
+/// on each (ms).  Each picture's weights go over the GPU's link again: one on a riser (x1) can be slower than a small
+/// picture's whole encode.  Half of the pictures there only gains below twice the head GPU's time: 1.5 leaves a margin
+inline bool vision_both_pays(double head_ms, double other_ms) { return head_ms > 0 && other_ms > 0 && other_ms < 1.5 * head_ms; }
+
 /// The RAM (bytes) left to the system and the other programs where the engine takes memory the system cannot have back:
 /// the larger of 8 GB and a tenth of the RAM, or `gb` (HY4_RAM_HEADROOM_GB's value; null: not set)
 inline double ram_headroom(double total, const char* gb) {
@@ -156,9 +168,6 @@ inline uint64_t run_bytes(const std::vector<PageRun>& v) {
 struct RunStep {
     std::vector<PageRun> release, add;
     int64_t net() const { return (int64_t) run_bytes(add) - (int64_t) run_bytes(release); }
-    uintptr_t at() const {
-        return std::min(release.empty() ? UINTPTR_MAX : release[0].first, add.empty() ? UINTPTR_MAX : add[0].first);
-    }
 };
 inline std::vector<RunStep> run_steps(const std::vector<PageRun>& have, const std::vector<PageRun>& want) {
     std::vector<PageRun> rel, add;

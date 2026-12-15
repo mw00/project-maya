@@ -1213,6 +1213,9 @@ struct Model::Impl {
         return s;
     }
     std::unique_ptr<Vision> vis;         // the vision tower (Options::vision)
+    std::unique_ptr<Vision> vis2;        // ... a second one on the layer split's other GPU (HY4_VISION_BOTH)
+    size_t vis2_room = 0;                // (what that GPU's scratch lends it: up to the staging slots)
+    bool vis2_wait = false;              // (HY4_VISION_BOTH=auto: not used before the warm-up has timed both towers)
     VisionGeo vgeo;
     double vis_room = 0;                 // its room for the largest picture this start reads
     // That room is LENT, never resident: a picture is read before its prompt, when the head GPU's scratch (scratch():
@@ -4570,26 +4573,222 @@ struct Model::Impl {
     // finds the scratch the same whatever the picture was.  Else (HY4_VISION_LEND=0)
     // the encode allocates the room from the VRAM the plan kept free and frees it.
     bool vis_encode(const uint8_t* rgb, int width, int height, std::vector<float>& rows, std::string& err) {
+        mtp_settle();
         Gpu& hg = G[(size_t) head_gpu];
+        return vis_encode_on(*vis, hg, hg.arena_b, rgb, width, height, rows, vis_lent_n, vis_own_n, err);
+    }
+    // ... by the tower `v` in the first `most` bytes of the scratch of its GPU `gp` (`lent` / `own`: its counts)
+    bool vis_encode_on(Vision& v, Gpu& gp, size_t most, const uint8_t* rgb, int width, int height, std::vector<float>& rows,
+                       long long& lent, long long& own, std::string& err) {
         uint8_t* room = nullptr;
         size_t cap = 0;
-        if (vis_lend_on && hg.arena && vis->device() == hg.dev && vis->room_of(width, height) <= hg.arena_b) {
-            mtp_settle();
-            CK(cudaSetDevice(hg.dev));
-            CK(cudaStreamSynchronize(hg.s));
-            room = hg.arena;
-            cap = hg.arena_b;
+        if (vis_lend_on && gp.arena && v.device() == gp.dev && v.room_of(width, height) <= most) {
+            CK(cudaSetDevice(gp.dev));
+            CK(cudaStreamSynchronize(gp.s));
+            room = gp.arena;
+            cap = most;
         }
-        const bool ok = vis->encode(rgb, width, height, rows, err, room, cap);
-        if (vis->last_lent()) {
-            ++vis_lent_n;
-            CK(cudaSetDevice(hg.dev));
-            CK(cudaMemsetAsync(hg.arena, 0, std::min(vis->last_bytes(), hg.arena_b), hg.s));
-            CK(cudaStreamSynchronize(hg.s));
+        bool ok = false;
+        try {
+            ok = v.encode(rgb, width, height, rows, err, room, cap);
+        } catch (const std::exception& e) {   // (no host memory for the rows, say: the tower's kernels may still run)
+            err = std::string("vision: ") + e.what();
+            cudaSetDevice(gp.dev);
+            cudaDeviceSynchronize();   // (ended before the scratch is a forward's again)
+            if (room) {
+                cudaMemsetAsync(room, 0, cap, gp.s);
+                cudaStreamSynchronize(gp.s);
+            }
+            return false;
+        }
+        if (v.last_lent()) {
+            ++lent;
+            CK(cudaSetDevice(gp.dev));
+            CK(cudaMemsetAsync(gp.arena, 0, std::min(v.last_bytes(), gp.arena_b), gp.s));
+            CK(cudaStreamSynchronize(gp.s));
         } else if (ok) {
-            ++vis_own_n;
+            ++own;
         }
         return ok;
+    }
+
+    // HY4_VISION_BOTH: a second tower on the layer split's other GPU, for a request with several pictures to read (1: on;
+    // auto: NVIDIA, where the warm-up's timing says it pays, so not with HY4_NO_WARMUP; unset or 0: none).  It
+    // works in that GPU's scratch, idle then as the head's is, so it costs no VRAM.  Two GPUs of one model only: another
+    // model's sums may differ in the last bits, and which pictures are read again depends on the kept ones.
+    void vis_both_setup() {
+        const char* set = std::getenv("HY4_VISION_BOTH");
+        const VisionBoth want = vision_both(set);
+        if (want == VisionBoth::off || !vis) return;
+        auto off = [&](const std::string& why, bool say = false) {   // (unset: nothing said where it cannot run)
+            if (say || (set && *set)) info.push_back("NOTE HY4_VISION_BOTH: off (" + why + ") - the pictures one after the other");
+        };
+        if (want == VisionBoth::timed && !kNvBuild) return off("auto is for NVIDIA GPUs");
+        if (want == VisionBoth::timed && std::getenv("HY4_NO_WARMUP")) return off("auto is timed in the warm-up, HY4_NO_WARMUP");
+        if (G.size() != 2 || tp > 1) return off("it takes a layer split over two GPUs");
+        if (!vis_lent) return off("a picture's room is not lent by the prompt buffers");
+        const Gpu& og = G[(size_t) (1 - head_gpu)];
+        cudaDeviceProp a{}, b{};
+        if (cudaGetDeviceProperties(&a, G[(size_t) head_gpu].dev) != cudaSuccess ||
+            cudaGetDeviceProperties(&b, og.dev) != cudaSuccess || std::strcmp(a.name, b.name) != 0)
+            return off("two different GPUs");
+        // (the room ends before the staging slots at the scratch's end: the experts' background copies may use those)
+        size_t room = og.arena_b;
+        if (og.stage && og.arena && (uint8_t*) og.stage >= og.arena && (uint8_t*) og.stage < og.arena + og.arena_b)
+            room = (size_t) ((uint8_t*) og.stage - og.arena);
+        if (!og.arena || (double) room < vis_room) return off("the first GPU's prompt buffers are smaller than a picture's room");
+        vis2_room = room;
+        std::string e;
+        vis2 = std::make_unique<Vision>();
+        const bool ok = vis2->load(pk, og.dev, e);
+        cudaSetDevice(G[(size_t) head_gpu].dev);
+        if (!ok) {
+            vis2.reset();
+            cudaGetLastError();
+            return off(e, true);
+        }
+        vis2_wait = want == VisionBoth::timed;
+        if (!vis2_wait)
+            info.push_back("INFO vision tower: about half of a request's pictures on CUDA" + std::to_string(og.dev) +
+                           ", in its prompt buffers (HY4_VISION_BOTH)");
+    }
+    // Before the other GPU's scratch is lent: HY4_AHEAD's start of the next token works there - dropped, and its kernels
+    // ended (set_pictures does it only after the pictures were read)
+    bool vis_both_idle(Gpu& og, std::string& err) {
+        mtp_settle();
+        ahead_drop();
+        if (!ahead_settle(err)) return false;
+        CK(cudaSetDevice(og.dev));
+        CK(cudaDeviceSynchronize());
+        return true;
+    }
+    // The warm-up's part for the second tower: its kernels' start and, with HY4_VISION_BOTH=auto, one fixed picture of
+    // 1024 x 768 on each GPU, two times in turns, the shorter time counts (the lane's experts may still be read into the
+    // RAM: that slows both).  The timing picks the speed only: a picture's rows are the same on either GPU.
+    void vis_both_warm() {
+        if (!vis2) return;
+        Gpu &hg = G[(size_t) head_gpu], &og = G[(size_t) (1 - head_gpu)];
+        std::string why;
+        std::vector<float> rows;
+        long long a = 0, b = 0;   // (not among the pictures read)
+        auto one = [&](int k, const std::vector<uint8_t>& px, int w, int h) {
+            return k ? vis_encode_on(*vis2, og, vis2_room, px.data(), w, h, rows, a, b, why)
+                     : vis_encode_on(*vis, hg, hg.arena_b, px.data(), w, h, rows, a, b, why);
+        };
+        const int f = vgeo.factor() * 2, w = 1024, h = 768;
+        bool ok = vis_both_idle(og, why) && one(1, std::vector<uint8_t>((size_t) f * f * 3, 128), f, f), pays = true;
+        double ms[2] = {1e9, 1e9};
+        if (ok && vis2_wait) {
+            if (vgeo.tokens(w, h) == 0) {
+                why = "pictures of 1024 x 768 are over this start's limit";
+                ok = false;
+            }
+            std::vector<uint8_t> px((size_t) w * h * 3);
+            for (size_t i = 0; i < px.size(); ++i) px[i] = (uint8_t) (i * 37 + i / 3072 * 11);
+            for (int i = 0; ok && i < 4; ++i) {
+                const double t = now_s();
+                ok = one(i & 1, px, w, h);
+                ms[i & 1] = std::min(ms[i & 1], 1e3 * (now_s() - t));
+            }
+            pays = ok && vision_both_pays(ms[0], ms[1]);
+        }
+        if (ok && vis2_wait) {
+            char buf[240];
+            std::snprintf(buf, sizeof buf, "INFO vision tower: a picture of 1024 x 768 takes %.0f ms on CUDA%d, %.0f ms on CUDA%d: %s",
+                          ms[0], hg.dev, ms[1], og.dev, pays ? "a request's pictures on both (HY4_VISION_BOTH=0: on the first only)"
+                                                             : "a request's pictures on the first only (HY4_VISION_BOTH=1: on both)");
+            info.push_back(buf);
+        } else if (!ok) {
+            info.push_back("NOTE HY4_VISION_BOTH: off (" + why + ") - the pictures one after the other");
+        }
+        vis2_wait = false;
+        if (!ok || !pays) {
+            vis2.reset();
+            cudaGetLastError();
+        }
+        cudaSetDevice(hg.dev);
+    }
+
+    // Several pictures' rows.  With the second tower the split is fixed by the pictures' sizes and order, the same for the
+    // same list: the largest first (equal ones in their order), each to the GPU with less work so far (its patches
+    // squared, the attention's part) - so equal ones go in turns -, never by which GPU is free first.  An error on one
+    // GPU ends both after the picture each one is at: the head's is the request's, after the second one's the head's GPU
+    // reads the pictures left, in this request and the later ones.
+    // (quit: looked at before each picture, the ones not begun then stay without rows)
+    bool vis_encode_all(const std::vector<Model::Pixels>& px, std::vector<std::vector<float>>& rows, std::string& err,
+                        const std::atomic<bool>* quit) {
+        rows.assign(px.size(), {});
+        auto left = [&] { return quit != nullptr && quit->load(); };
+        if (!vis2 || vis2_wait || px.size() < 2) {
+            for (size_t i = 0; i < px.size() && !left(); ++i)
+                if (!vis_encode(px[i].rgb, px[i].width, px[i].height, rows[i], err)) return false;
+            return true;
+        }
+        Gpu& og = G[(size_t) (1 - head_gpu)];
+        if (!vis_both_idle(og, err)) return false;
+        std::atomic<bool> stop{false};
+        struct Side {
+            size_t bad = SIZE_MAX;   // (the picture that failed)
+            std::string err;
+            long long lent = 0, own = 0;
+        } sd[2];
+        std::vector<char> side(px.size(), 0);
+        {
+            auto size = [&](size_t i) { return (double) px[i].width * px[i].height; };
+            std::vector<size_t> by(px.size());
+            for (size_t i = 0; i < by.size(); ++i) by[i] = i;
+            std::stable_sort(by.begin(), by.end(), [&](size_t a, size_t b) { return size(a) > size(b); });
+            double work[2] = {0, 0};
+            for (size_t i : by) {
+                side[i] = work[1] < work[0];
+                work[(size_t) side[i]] += size(i) * size(i);
+            }
+        }
+        auto run = [&](int k) {
+            Vision& v = k ? *vis2 : *vis;
+            Gpu& gp = k ? og : G[(size_t) head_gpu];
+            for (size_t i = 0; i < px.size() && !stop.load() && !left(); ++i) {
+                if (side[i] != k) continue;
+                if (!vis_encode_on(v, gp, k ? vis2_room : gp.arena_b, px[i].rgb, px[i].width, px[i].height, rows[i], sd[k].lent,
+                                   sd[k].own, sd[k].err)) {
+                    sd[k].bad = i;
+                    stop.store(true);
+                    return;
+                }
+            }
+        };
+        {
+            std::thread other;
+            bool two = true;
+            try {
+                other = std::thread([&] {
+                    unpin_this_thread();   // (this thread may be pinned - the lane's caller -, and a new one inherits that core)
+                    run(1);
+                });
+            } catch (const std::exception&) {
+                two = false;   // (no thread to be had: one GPU's pictures, then the other's)
+            }
+            run(0);
+            if (two) other.join();
+            else run(1);
+        }
+        for (const Side& s : sd) vis_lent_n += s.lent, vis_own_n += s.own;
+        CK(cudaSetDevice(G[(size_t) head_gpu].dev));
+        if (sd[0].bad != SIZE_MAX) {
+            err = sd[0].err;
+            return false;
+        }
+        if (sd[1].bad == SIZE_MAX) return true;
+        // (the second tower failed: one GPU from here on, and the pictures without rows there - the same rows)
+        std::fprintf(stderr, "maya-hy4: HY4_VISION_BOTH: off from here on (%s) - the pictures one after the other\n",
+                     sd[1].err.c_str());
+        vis2.reset();
+        cudaGetLastError();
+        CK(cudaSetDevice(G[(size_t) head_gpu].dev));
+        rows[sd[1].bad].clear();
+        for (size_t i = 0; i < px.size() && !left(); ++i)
+            if (rows[i].empty() && !vis_encode(px[i].rgb, px[i].width, px[i].height, rows[i], err)) return false;
+        return true;
     }
 
     // scratch()'s bytes for a GPU that takes the most heads `sH` and the widest FFN `sFF` (0: the model's) of a layer
@@ -5535,6 +5734,7 @@ struct Model::Impl {
                     for (auto& gp : G)
                         if (cudaSetDevice(gp.dev) != cudaSuccess || !gp.alloc(gp.mr_tab, (size_t) mr_rows() * 3, err)) return false;
                 hm.mr_tab = G[(size_t) head_gpu].mr_tab;   // (the MTP pass's own scratch is on the head's GPU: that one's table)
+                vis_both_setup();
             }
         }
 #if defined(_WIN32) && defined(MAYA_USE_HIP)
@@ -8508,10 +8708,7 @@ struct Model::Impl {
         a0.tr[0] = l.tr[0];
         a0.tr[1] = l.tr[1];
         a0.tr[2] = l.tr[2];
-        a0.bounds = gp.bounds;
-        a0.row0 = 0;
-        a0.max_rows = max_rows;
-        a0.n_exp = ne;
+        a0.row0 = 0;   // (bounds, max_rows, n_exp: run's)
         a0.n_embd = lat;
         a0.n_ff = l.ffe;
         a0.limit = g.limit[(size_t) l.il];
@@ -8917,7 +9114,7 @@ struct Model::Impl {
     //  stream_ms) and DMA'd from there.  The caller keeps bounce until the copies are done.
     //  A caller with a stream other than the Gpu's s, os and cs: add it to Gpu::quiet, HY4_STREAM_DMA_FOLLOW releases pages)
     bool stage_pass(Layer& l, const int* u, int np, uint8_t* bounce, uint8_t* dst, cudaStream_t cs, const DmaRuns* dr,
-                    bool count, std::string& err) {
+                    std::string& err) {
         const CpuExperts& cx = l.cex;
         const size_t gb = cx.g_stride, db = cx.d_stride;
         auto src_of = [&](int e, int role) {
@@ -8939,7 +9136,7 @@ struct Model::Impl {
                                      cudaMemcpyHostToDevice, cs));
             ++direct;
         }
-        if (count) sst().streamed_dma += direct;
+        sst().streamed_dma += direct;
         if (dr != nullptr && dma_follows() && !via.empty()) {
             l.bounced.resize((size_t) g.n_expert, 0);
             for (int i : via) ++l.bounced[(size_t) u[i]];
@@ -8954,7 +9151,7 @@ struct Model::Impl {
                 std::memcpy(bounce + (size_t) i * l.blob + l.tr[role], src_of(u[i], role), role == 2 ? db : gb);
             });
         }
-        if (count) sst().stream_ms += (now_s() - tc) * 1e3;
+        sst().stream_ms += (now_s() - tc) * 1e3;
         if ((int) via.size() == np) {   // (all of it: one copy, as before)
             CK(cudaMemcpyAsync(dst, bounce, (size_t) np * l.blob, cudaMemcpyHostToDevice, cs));
             return true;
@@ -9082,12 +9279,12 @@ struct Model::Impl {
                 for (int k = 0; k < nc; ++k) {
                     const int c0 = cuts[(size_t) k], c1 = cuts[(size_t) k + 1];
                     if (!stage_pass(l, u.data() + p0 + c0, c1 - c0, bounce + (size_t) c0 * l.blob,
-                                    gp.stage + (size_t) c0 * l.blob, gp.os, dr.get(), true, err))
+                                    gp.stage + (size_t) c0 * l.blob, gp.os, dr.get(), err))
                         return false;
                     CK(cudaEventRecord(gp.os_cut[k], gp.os));
                 }
             } else {
-                if (!stage_pass(l, u.data() + p0, np, bounce, gp.stage, s, dr.get(), true, err)) return false;
+                if (!stage_pass(l, u.data() + p0, np, bounce, gp.stage, s, dr.get(), err)) return false;
             }
             stage_slots_for_copy(pmap_h, ne, u.data() + p0, np, stage_base);
             CK(cudaMemcpyAsync(gp.pmap, pmap_h, sizeof(int) * ne, cudaMemcpyHostToDevice, s));
@@ -9188,7 +9385,7 @@ struct Model::Impl {
         for (int k = 0; k < nc; ++k) {
             const int c0 = cuts[(size_t) k], c1 = cuts[(size_t) k + 1];
             if (!stage_pass(l, u.data() + c0, c1 - c0, S.h_stage + (size_t) (slot + c0) * l.blob, gx.stage + (size_t) c0 * l.blob,
-                            gx.os, dr.get(), true, err))
+                            gx.os, dr.get(), err))
                 return false;
             CK(cudaEventRecord(gx.os_cut[k], gx.os));
         }
@@ -9299,7 +9496,7 @@ struct Model::Impl {
             const int np = (int) std::min(u.size() - p0, (size_t) half);
             uint8_t* bounce = S.h_stage + (size_t) b * half * l.blob;
             CK(cudaStreamWaitEvent(gp.cs, gp.ev_used[b], 0));   // (its slots: the sets two passes back done)
-            if (!stage_pass(l, u.data() + p0, np, bounce, gp.stage + (size_t) b * half * l.blob, gp.cs, dr.get(), true, err))
+            if (!stage_pass(l, u.data() + p0, np, bounce, gp.stage + (size_t) b * half * l.blob, gp.cs, dr.get(), err))
                 return false;
             CK(cudaEventRecord(gp.ev_in[b], gp.cs));
             return true;
@@ -9344,7 +9541,6 @@ struct Model::Impl {
         dbg("ffn_norm", l.il, gp, gp.xf, T, E);
         if (inject) ref_cmp("ffn_norm", l.il, gp, gp.xf, (size_t) T * E, T);
         if (!ffn_core(l, gp, T, err, v, xf_pre)) return false;   // (tensor parallel: its sum is ffn_core's)
-        (void) tpm;
         if (ffn_next(l) && post_waits(gp, T, tpm)) gp.late = {gp.y, l.post_ffn, g.eps};
         else k::hc_post_norm(gp.x, T, g.hc, E, gp.y, gp.post, l.post_ffn, g.eps, s, dump || inject ? gp.cur : nullptr);
         if (dump || inject) {
@@ -14001,8 +14197,9 @@ bool Model::load(const Options& o, std::string& err) {
     if (ok && m->vis) {   // (the tower's kernels and cuBLAS's start, and its weights read once: a small grey picture)
         const int f = m->vgeo.factor() * 2;
         std::vector<uint8_t> px((size_t) f * f * 3, 128);
-        std::vector<float> rows;
-        ok = encode_image(px.data(), f, f, rows, err);
+        std::vector<std::vector<float>> rows;
+        ok = encode_images({{px.data(), f, f}}, rows, err);
+        if (ok) m->vis_both_warm();   // (the second tower's too - where it fails, the load goes on without it)
     }
     m->tokens.clear();
     m->end = 0;
@@ -14608,15 +14805,17 @@ void Model::vision_reads(long long& lent, long long& own) const {
     lent = m->vis_lent_n;
     own = m->vis_own_n;
 }
-bool Model::encode_image(const uint8_t* rgb, int width, int height, std::vector<float>& rows, std::string& err) {
+bool Model::encode_images(const std::vector<Pixels>& px, std::vector<std::vector<float>>& rows, std::string& err,
+                          const std::atomic<bool>* stop) {
     if (!m->vis) {
         err = "no vision tower loaded (--vision on, and a pack with the mmproj file)";
         return false;
     }
-    if (!m->vis_encode(rgb, width, height, rows, err)) return false;
-    if (rows.size() != (size_t) m->vgeo.tokens(width, height) * (size_t) m->g.n_embd) {
-        err = "vision: the tower gave " + std::to_string(rows.size()) + " values for a picture's " +
-              std::to_string(m->vgeo.tokens(width, height)) + " rows";
+    if (!m->vis_encode_all(px, rows, err, stop)) return false;
+    for (size_t i = 0; i < px.size(); ++i) {
+        const size_t want = (size_t) m->vgeo.tokens(px[i].width, px[i].height) * (size_t) m->g.n_embd;
+        if (rows[i].size() == want || (rows[i].empty() && stop != nullptr && stop->load())) continue;
+        err = "vision: the tower gave " + std::to_string(rows[i].size()) + " values for a picture's " + std::to_string(want);
         return false;
     }
     return true;
