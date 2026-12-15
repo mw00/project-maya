@@ -99,15 +99,13 @@
 #include <vector>
 
 #include <atomic>
-#include <condition_variable>
 #include <csignal>
-#include <deque>
-#include <mutex>
 #include <random>
 #include <thread>
 
 #include "hy4_kernels.cuh"
 #include "hy4_lane.hpp"
+#include "hy4_lines.hpp"
 #include "hy4_model.hpp"
 #include "hy4_pack.hpp"
 #include "hy4_plan.hpp"
@@ -413,53 +411,6 @@ int run_kld_topk(hy4::Model& m, const std::string& path, int chunks, const std::
                 kls[kls.size() / 2], kls[(size_t) (kls.size() * 0.99)], 100.0 * same / n);
     return 0;
 }
-
-// stdin's lines on a thread of their own: STOP / WRAP are seen while a request runs
-struct Lines {
-    std::mutex mu;
-    std::condition_variable cv;
-    std::deque<std::string> q;
-    bool eof = false;
-    std::atomic<bool> stop{false}, wrap{false};
-    void start() {
-        std::thread([this] {
-            std::string buf;
-            char chunk[4096];
-            for (;;) {
-                const long n = mm3::os::read_stdin(chunk, sizeof chunk);
-                if (n <= 0) break;
-                buf.append(chunk, (size_t) n);
-                for (size_t nl; (nl = buf.find('\n')) != std::string::npos;) {
-                    std::string l = buf.substr(0, nl);
-                    buf.erase(0, nl + 1);
-                    if (!l.empty() && l.back() == '\r') l.pop_back();
-                    if (l == "STOP" || l.rfind("STOP ", 0) == 0) {
-                        stop.store(true);
-                        continue;
-                    }
-                    if (l == "WRAP") {
-                        wrap.store(true);
-                        continue;
-                    }
-                    std::lock_guard<std::mutex> lk(mu);
-                    q.push_back(std::move(l));
-                    cv.notify_one();
-                }
-            }
-            std::lock_guard<std::mutex> lk(mu);
-            eof = true;
-            cv.notify_one();
-        }).detach();
-    }
-    bool next(std::string& out) {
-        std::unique_lock<std::mutex> lk(mu);
-        cv.wait(lk, [&] { return !q.empty() || eof; });
-        if (q.empty()) return false;
-        out = std::move(q.front());
-        q.pop_front();
-        return true;
-    }
-};
 
 bool parse_gen(const std::string& line, Req& r) {
     const bool geni = line.rfind("GENI ", 0) == 0;
@@ -1269,8 +1220,8 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
 #endif
     // (never freed: its reader thread is detached and wakes at stdin's end, which can come after QUIT while the model
     //  is still being torn down - a Lines on this stack would be gone by then and its mutex with it)
-    Lines& in = *new Lines;
-    in.start();
+    hy4::Lines& in = *new hy4::Lines;
+    in.start([](char* p, size_t n) { return (long) mm3::os::read_stdin(p, n); });
     std::vector<int> state;   // the tokens in the caches, positions 0 ..
     bool dirty = false;       // (the caches' conversation changed since it was taken back or set aside: Slots::put)
     std::vector<Held> held;   // the pictures in the caches (their first image token's position, their pixels' hash)
@@ -1298,8 +1249,6 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             continue;
         }
         (void) m.late_check(false);   // (#1026: what the requests before allocated, against the reserve)
-        in.stop.store(false);
-        in.wrap.store(false);
         Req r;
         if (!parse_gen(line, r) || (line.rfind("GENI ", 0) == 0 && r.file.empty())) {
             std::printf("ERR expected: GEN <max_new> [keys] <id,id,...> (GENI: the pictures' file before the ids)\n");

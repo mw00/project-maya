@@ -824,6 +824,11 @@ if(MAYA_BUILD_TESTS)
   # no GPU, #1091)
   add_executable(hy4_ring_test tests/hy4_ring_test.cpp)
   add_test(NAME hy4_ring_test COMMAND hy4_ring_test)
+  # maya-hy4 --serve's stdin: a STOP reaches the request it was sent after, waiting or running (src/hy4/hy4_lines.hpp;
+  # no GPU)
+  add_executable(hy4_lines_test tests/hy4_lines_test.cpp)
+  target_link_libraries(hy4_lines_test PRIVATE Threads::Threads)
+  add_test(NAME hy4_lines_test COMMAND hy4_lines_test)
   # maya-hy4's HY4_PSTREAM: the passes, the order their copies and kernels are queued in, the swaps (src/hy4/hy4_pstream.hpp;
   # no GPU)
   add_executable(hy4_pstream_test tests/hy4_pstream_test.cpp)
