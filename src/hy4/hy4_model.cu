@@ -8604,7 +8604,7 @@ struct Model::Impl {
         return b;
     }
     // (HY4_STREAM_DMA, the placer thread) the CPU lane's experts' page runs - consecutive experts of a tensor in one run,
-    // widened to whole pages, runs that touch merged - registered read-only for every GPU, then published.  Runs of
+    // widened to whole pages, runs that touch merged - registered read-only for every GPU and published as they go.  Runs of
     // one tensor never share a page (an expert between them is ~600 KB); a run that will not register is left out.
     // Only where the RAM has the room for all of them (dma_room), looked at before the first run and again every
     // GB: where another program took the RAM meanwhile no more runs are registered
@@ -8640,8 +8640,19 @@ struct Model::Impl {
         for (const auto& [a, b] : dr->r) all += (double) (b - a);
         cudaSetDevice(G[0].dev);
         std::vector<std::pair<uintptr_t, uintptr_t>> ok;
+        // (the runs registered so far are published every GB, not only once all are: a prompt sent meanwhile copies from
+        //  them already.  Each time a new list of finished runs only, under dma_mu: a reader keeps the list it took)
+        double shown = 0;
+        auto publish = [&] {
+            auto p = std::make_shared<DmaRuns>();
+            p->r = ok;
+            p->gb = shown = dr->gb;
+            std::lock_guard<std::mutex> lk(dma_mu);
+            dma_runs = std::move(p);
+        };
         for (const auto& [a, b] : dr->r) {
             if (placer_stop.load()) break;
+            if (dr->gb >= shown + 1.0) publish();
             if (dr->gb * 1e9 >= next) {
                 const double avail = (double) ram_available();
                 const DmaRoom room = dma_room_now(avail, all);
