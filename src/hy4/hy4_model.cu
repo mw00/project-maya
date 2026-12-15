@@ -5232,9 +5232,10 @@ struct Model::Impl {
                                ": 0-miss CPU lane bypass + TP partial-layer FFN overlap enabled");
             char buf[240];
             std::snprintf(buf, sizeof buf, "INFO CPU lane: %d of %d routed experts in VRAM (%.0f%%), the rest on %d CPU "
-                          "threads from the model's file%s", n_res, n_all, 100.0 * n_res / std::max(1, n_all),
+                          "threads from the model's file%s%s", n_res, n_all, 100.0 * n_res / std::max(1, n_all),
                           lane->threads() + 1, lane->nodes() > 1 ? " (their pages spread over the NUMA nodes in the "
-                                                                   "background)" : "");
+                                                                   "background)" : "",
+                          lane->slots() > 1 ? " (a decode: each core its own rows of an expert)" : "");
             info.push_back(buf);
             // (the file: frozen - read, kept as it is - or learned by this start, written after each answer)
             const std::string kept = hot.learn ? "; learned by this start, kept in " + hot.file + " for the next ones"

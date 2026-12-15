@@ -113,6 +113,10 @@ std::vector<std::vector<int>> node_cores() {
     }
     return nodes;
 }
+int env_int(const char* k, int def) {
+    const char* e = std::getenv(k);
+    return e && *e ? std::atoi(e) : def;
+}
 inline void cpu_relax() {
 #if defined(__x86_64__) || defined(_M_X64)
     _mm_pause();
@@ -136,11 +140,13 @@ struct Lane::Impl {
     bool spin_fixed = false;
     double gap_us = 0.0;   // (the caller's: the recent gaps' decaying maximum)
     std::chrono::steady_clock::time_point last_end{};
-    static constexpr int kMaxNodes = 8;
+    static constexpr int kMaxNodes = 8, kMaxLists = 64;
     std::vector<std::thread> th;
     std::vector<int> wnode;   // each worker's node
     std::vector<int> wrank;   // each worker's 0-based ordinal inside its node
     std::atomic<int> node_limit[kMaxNodes]{};
+    int n_lists = 1;          // the jobs' lists: a node each, or (HY4_LANE_SPLIT, one node) a core each
+    std::vector<std::vector<int>> turn;   // a list's order for its workers: itself, the lists on its L3, the others
     int n_nodes = 1, caller_node = 0, caller_core = -1;
     uint64_t gen_seq = 0;
     std::mutex call_mu;   // serializes concurrent callers (e.g. multi-GPU stage_worker threads)
@@ -148,8 +154,11 @@ struct Lane::Impl {
     std::condition_variable cv;
     const std::function<void(int)>* f = nullptr;
     int direct_n = 0;                    // >0: single-node fast path (indices 0..direct_n-1, no items[] copy)
-    std::vector<int> items[kMaxNodes];   // the job's items, by node
-    alignas(64) std::atomic<int> next[kMaxNodes];
+    std::vector<int> items[kMaxLists];   // the job's items, by list
+    struct alignas(64) Next {
+        std::atomic<int> v{0};
+    };
+    Next next[kMaxLists];
     alignas(64) std::atomic<int> done{0};
     alignas(64) std::atomic<int> active{0};
     alignas(64) std::atomic<bool> open{false};
@@ -204,21 +213,20 @@ struct Lane::Impl {
         s_at = t;
     }
 
-    void work(int node) {
+    void work(int list) {
         int local_done = 0;
         if (direct_n > 0) {
             const int nn = direct_n;
-            for (int i; (i = next[0].fetch_add(1, std::memory_order_relaxed)) < nn;) {
+            for (int i; (i = next[0].v.fetch_add(1, std::memory_order_relaxed)) < nn;) {
                 (*f)(i);
                 ++local_done;
             }
         } else {
-            for (int k = 0; k < n_nodes; ++k) {
-                const int q = (node + k) % n_nodes;
+            for (const int q : turn[(size_t) (list % n_lists)]) {
                 const std::vector<int>& v = items[q];
                 const int nn = (int) v.size();
-                if (nn == 0) continue;
-                for (int i; (i = next[q].fetch_add(1, std::memory_order_relaxed)) < nn;) {
+                if (next[q].v.load(std::memory_order_relaxed) >= nn) continue;   // (done: its line not taken)
+                for (int i; (i = next[q].v.fetch_add(1, std::memory_order_relaxed)) < nn;) {
                     (*f)(v[(size_t) i]);
                     ++local_done;
                 }
@@ -226,7 +234,7 @@ struct Lane::Impl {
         }
         if (local_done > 0) done.fetch_add(local_done, std::memory_order_release);
     }
-    void loop(int idx, int core, int node, int rank) {
+    void loop(int idx, int core, int node, int rank, int list) {
         if (core >= 0) maya::kernels::cpu::pin_current_thread(core);
 #if defined(__linux__)
         else {   // (a worker beyond the cores: the process's CPUs, not the mask of the thread that started it)
@@ -267,7 +275,7 @@ struct Lane::Impl {
             const uint8_t wcap = cfg_worker_cap(gc);
             if (!((nmask >> node) & 1u) || (wcap < kLaneNoWorkerCap && rank >= (int) wcap)) continue;
             active.fetch_add(1, std::memory_order_seq_cst);
-            if (open.load(std::memory_order_seq_cst)) work(node);
+            if (open.load(std::memory_order_seq_cst)) work(list);
             active.fetch_sub(1, std::memory_order_release);
         }
     }
@@ -403,7 +411,6 @@ Lane::Lane(int threads) : p(new Impl) {
     const LaneWaits lw = lane_waits();
     p->spin_us.store(lw.spin_us);
     p->spin_fixed = !lw.spin_measured;
-    for (int q = 0; q < Impl::kMaxNodes; ++q) p->next[q].store(0);
     // every node's cores but the first core of node 0 (the caller's), round-robin over the nodes so a smaller lane
     // still spans them all
     std::vector<std::pair<int, int>> order;   // (core, node)
@@ -429,13 +436,39 @@ Lane::Lane(int threads) : p(new Impl) {
     // it - beside a worker, on its core's second thread, when it comes back from a wait)
     if (threads > 0 && !nodes[0].empty() && lw.pin_caller) p->caller_core = nodes[0][0];
     int rank_in_node[Impl::kMaxNodes] = {};
+    // HY4_LANE_SPLIT: a list a core (0 the caller's, i + 1 worker i's) for the jobs that name one; a core done with its
+    // own takes from the cores on its L3 cache first.  Unset: on one NUMA node whose lane spans several L3 caches (a
+    // Ryzen's two CCDs; one L3, or none told: not measured, off)
+    const int want = env_int("HY4_LANE_SPLIT", -1);   // (-1: by the caches)
+    bool split = want != 0 && p->n_nodes == 1 && !nodes[0].empty() && threads > 0 && threads <= (int) order.size() &&
+                 threads < Impl::kMaxLists;
+    std::vector<std::string> l3;   // (by list: the CPUs that share its L3 cache)
+    if (split) {
+        for (int q = 0; q <= threads; ++q)
+            l3.push_back(read_file("/sys/devices/system/cpu/cpu" +
+                                   std::to_string(q == 0 ? nodes[0][0] : order[(size_t) q - 1].first) +
+                                   "/cache/index3/shared_cpu_list"));
+        if (want < 0)
+            split = std::find(l3.begin(), l3.end(), std::string()) == l3.end() &&
+                    std::find_if(l3.begin(), l3.end(), [&](const std::string& k) { return k != l3[0]; }) != l3.end();
+    }
+    p->n_lists = split ? threads + 1 : p->n_nodes;
+    if (!split) l3.assign((size_t) p->n_lists, std::string());
+    p->turn.assign((size_t) p->n_lists, {});
+    for (int q = 0; q < p->n_lists; ++q)
+        for (const bool same : {true, false})
+            for (int k = 0; k < p->n_lists; ++k) {
+                const int o = (q + k) % p->n_lists;
+                if ((l3[(size_t) o] == l3[(size_t) q]) == same) p->turn[(size_t) q].push_back(o);
+            }
     for (int i = 0; i < threads; ++i) {
         const int core = i < (int) order.size() ? order[(size_t) i].first : -1;
         const int node = i < (int) order.size() ? order[(size_t) i].second : 0;
         const int rank = node >= 0 && node < Impl::kMaxNodes ? rank_in_node[node]++ : i;
+        const int list = split ? i + 1 : node;   // (the node stays the real one: a job's node mask and worker cap go by it)
         p->wnode.push_back(node);
         p->wrank.push_back(rank);
-        p->th.emplace_back([this, i, core, node, rank] { p->loop(i, core, node, rank); });
+        p->th.emplace_back([this, i, core, node, rank, list] { p->loop(i, core, node, rank, list); });
     }
     p->refresh_node_limits(p->limit.load(std::memory_order_relaxed));
 }
@@ -480,6 +513,7 @@ void Lane::active_workers_per_node(int* out, int max_nodes) const {
     const int m = std::min(max_nodes, Impl::kMaxNodes);
     for (int q = 0; q < m; ++q) out[q] = p->node_limit[q].load(std::memory_order_relaxed);
 }
+int Lane::slots() const { return p->n_nodes > 1 ? 1 : p->n_lists; }
 
 int Lane::node_of_page(const void* ptr) {
 #if defined(__linux__) && defined(SYS_move_pages)
@@ -538,15 +572,15 @@ void Lane::parallel_for_cfg(int n, const std::function<void(int)>& f, const std:
     }
     if (p->n_nodes == 1 && !node_of) {
         p->direct_n = n;
-        p->next[0].store(0, std::memory_order_relaxed);
+        p->next[0].v.store(0, std::memory_order_relaxed);
     } else {
         p->direct_n = 0;
-        for (int q = 0; q < p->n_nodes; ++q) {
+        for (int q = 0; q < p->n_lists; ++q) {
             p->items[q].clear();
-            p->next[q].store(0, std::memory_order_relaxed);
+            p->next[q].v.store(0, std::memory_order_relaxed);
         }
         for (int i = 0; i < n; ++i) {
-            const int q = node_of && (*node_of)[(size_t) i] >= 0 ? (*node_of)[(size_t) i] % p->n_nodes : i % p->n_nodes;
+            const int q = node_of && (*node_of)[(size_t) i] >= 0 ? (*node_of)[(size_t) i] % p->n_lists : i % p->n_lists;
             p->items[q].push_back(i);
         }
     }
@@ -575,7 +609,7 @@ void Lane::parallel_for_cfg(int n, const std::function<void(int)>& f, const std:
         std::lock_guard<std::mutex> lk(p->mu);   // (a sleeper checks gen under the lock: no lost wake-up)
         p->cv.notify_all();
     }
-    if (caller_helps) p->work(p->caller_node);
+    if (caller_helps) p->work(p->caller_node);   // (its list: the node's, or with HY4_LANE_SPLIT the first)
     while (p->done.load(std::memory_order_acquire) < n) cpu_relax();
     p->open.store(false, std::memory_order_seq_cst);
     while (p->active.load(std::memory_order_seq_cst) > 0) cpu_relax();
@@ -624,6 +658,8 @@ int group_nt() {                 // (HY4_LANE_NT: a group's tokens, 1 .. kMaxNt;
     return v;
 }
 constexpr int kRowChunk = 128;   // rows a work item (64 and 32: slower on Sun's Zen 5)
+constexpr int kSplitChunk = 32;  // (HY4_LANE_SPLIT: 1536 rows are 96 a core with 16 cores)
+constexpr int kSplitTokens = 16; // (HY4_LANE_SPLIT: a decode's windows; a prompt's calls have work for every core)
 
 struct Grp {
     int e, a, c;                    // the expert, its first entry in Scratch::order, how many
@@ -842,11 +878,16 @@ void cpu_experts(Lane& lane, const CpuExperts& ex, const std::vector<CpuEntry>& 
         return v && std::atoi(v) != 0;
     }();
     const int ng = (int) groups.size();
-    const int gu_rc = choose_row_chunk(ng, F, T, small_fast);
-    const int dn_rc = choose_row_chunk(ng, E, T, small_fast);
+    // HY4_LANE_SPLIT: each core its own run of every matrix's rows, in HY4_LANE_SMALL_FAST's chunks already: every worker
+    // has a run then, so none is capped
+    const int slots = T <= kSplitTokens ? lane.slots() : 1;
+    const bool small_plan = small_fast && slots == 1 && T == 1 && ng <= 4;
+    const int gu_rc = slots > 1 ? kSplitChunk : choose_row_chunk(ng, F, T, small_fast);
+    const int dn_rc = slots > 1 ? kSplitChunk : choose_row_chunk(ng, E, T, small_fast);
     const int gu_chunks = (F + gu_rc - 1) / gu_rc, dn_chunks = (E + dn_rc - 1) / dn_rc;
     const int nnodes = lane.nodes();
     int gu_node_items[8] = {}, dn_node_items[8] = {}, node_workers[8] = {};
+    // each group's expert's NUMA node - e % nodes, where place_experts puts its pages - the work items routed by it
     sc.gu_node.clear();
     sc.dn_node.clear();
     if (nnodes > 1) {
@@ -862,15 +903,18 @@ void cpu_experts(Lane& lane, const CpuExperts& ex, const std::vector<CpuEntry>& 
     } else {
         gu_node_items[0] = ng * gu_chunks;
         dn_node_items[0] = ng * dn_chunks;
+        if (slots > 1)
+            for (int g = 0; g < ng; ++g) {
+                for (int c = 0; c < gu_chunks; ++c) sc.gu_node.push_back(c * gu_rc * slots / F);
+                for (int c = 0; c < dn_chunks; ++c) sc.dn_node.push_back(c * dn_rc * slots / E);
+            }
     }
     lane.active_workers_per_node(node_workers, nnodes);
     const int n_gu = ng * gu_chunks, n_dn = ng * dn_chunks;
     const SmallDispatchPlan gu_plan = plan_small_dispatch(
-        n_gu, nnodes, lane.caller_node(), gu_node_items, node_workers, lane.threads(), gu_rc,
-        small_fast && T == 1 && ng <= 4, true);
+        n_gu, nnodes, lane.caller_node(), gu_node_items, node_workers, lane.threads(), gu_rc, small_plan, true);
     const SmallDispatchPlan dn_plan = plan_small_dispatch(
-        n_dn, nnodes, lane.caller_node(), dn_node_items, node_workers, lane.threads(), dn_rc,
-        small_fast && T == 1 && ng <= 4, true);
+        n_dn, nnodes, lane.caller_node(), dn_node_items, node_workers, lane.threads(), dn_rc, small_plan, true);
     const double tp1 = clk();
     lane.parallel_for_cfg(n_gu, [&](int it) {
         const Grp& gr = groups[(size_t) (it / gu_chunks)];

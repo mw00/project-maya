@@ -30,6 +30,9 @@ public:
     void parallel_for_cfg(int n, const std::function<void(int)>& f, const std::vector<int>* node_of,
                           uint8_t node_mask, uint8_t worker_cap, bool caller_helps);
     int threads() const;
+    /// the lists a job's node_of may name on a host of one NUMA node: 1, or one a core (HY4_LANE_SPLIT) - an
+    /// item runs there unless that core falls behind
+    int slots() const;
     /// only the first `workers` take part from now on (0 .. threads()), the others parked - asleep, out of the jobs:
     /// the lane's size changed while it runs.  An item's work is the same whoever does it.  For a lane of a size asked
     /// for (one of the default size keeps its measured reserve instead: nothing done)
