@@ -566,6 +566,7 @@ struct Gpu {
     static constexpr int kCuts = 8;
     cudaStream_t os = nullptr;
     cudaEvent_t os_free = nullptr, os_cut[kCuts] = {};
+    int os_il = -1;             // (HY4_STREAM_EARLY: the layer whose streamed sets os_free was recorded after last)
     // (the GPU fetch: its scratch and staging slots, the copies' stream and its two events - the resolve done, the
     //  copies done)
     k::FetchScratch fxs, fxa[2];   // (fxa: the look-ahead's copies - a later layer's guessed misses; a pair by the
@@ -8398,7 +8399,7 @@ struct Model::Impl {
     //  copies in.  Each expert's rows are summed alone, so the parts give the one set's numbers)
     bool experts_sets(Layer& l, Gpu& gp, int T, std::string& err, const int* slot, const uint8_t* wbase = nullptr,
                       int n_slots = -1, bool accumulate = false, const std::vector<int>* cuts = nullptr,
-                      const cudaEvent_t* cut_ev = nullptr) {
+                      const cudaEvent_t* cut_ev = nullptr, const int* h_ids = nullptr, const int* h_slot = nullptr) {
         const int lat = g.n_lat, nu = g.n_used, ne = slot ? (n_slots >= 0 ? n_slots : l.n_res) : g.n_expert;
         cudaStream_t s = gp.s;
         part0(gp);
@@ -8408,8 +8409,16 @@ struct Model::Impl {
             return true;
         }
         std::vector<int> b((size_t) ne + 1);
-        CK(cudaMemcpyAsync(b.data(), gp.bounds, sizeof(int) * (ne + 1), cudaMemcpyDeviceToHost, s));
-        CK(cudaStreamSynchronize(s));
+        if (h_ids != nullptr && h_slot != nullptr && host_bounds()) {   // (moe_sort's counts and their scan, here)
+            for (int i = 0; i < T * nu; ++i) {
+                const int x = h_slot[h_ids[i]];
+                if (x >= 0) ++b[(size_t) x + 1];
+            }
+            for (int e = 0; e < ne; ++e) b[(size_t) e + 1] += b[(size_t) e];
+        } else {
+            CK(cudaMemcpyAsync(b.data(), gp.bounds, sizeof(int) * (ne + 1), cudaMemcpyDeviceToHost, s));
+            CK(cudaStreamSynchronize(s));
+        }
         int max_rows = 0;
         for (int e = 0; e < ne; ++e) max_rows = std::max(max_rows, b[(size_t) e + 1] - b[(size_t) e]);
         part(gp, "experts: sort", T);
@@ -8515,6 +8524,16 @@ struct Model::Impl {
         return true;
     }
 
+    // HY4_HOST_BOUNDS (on with NVIDIA; 0: off): a prompt chunk's rows an expert counted on the host from the routing it already has
+    // for the CPU lane, not read back from the GPU's sort: that wait lasted until the sets queued before were done, and
+    // the CPU lane's share of the layer (HY4_ROUTE_SPLIT) started after it.  The same integers: the same sets
+    // (a streamed pass's map, copied out of pinned host memory, needs no wait here either: a layer's last pass leaves it
+    //  as it is until the next layer's routes are in - an event later on the same stream - and the passes before it wait
+    //  at their ends)
+    static bool host_bounds() {
+        static const bool on = nv_switch("HY4_HOST_BOUNDS");   // (AMD, Intel: not measured, off)
+        return on;
+    }
     static int fat_rows() {
         static const int n = std::getenv("HY4_FAT_ROWS") ? std::max(0, std::atoi(std::getenv("HY4_FAT_ROWS"))) : 0;
         return n;
@@ -8783,7 +8802,10 @@ struct Model::Impl {
                 const int nc = std::min(Gpu::kCuts, np / kCutMin);
                 cuts.assign(1, 0);
                 for (int k = 1; k <= nc; ++k) cuts.push_back((int) ((int64_t) np * k / nc));
-                CK(cudaEventRecord(gp.os_free, s));   // (the slots: the last pass's sets done)
+                // (the slots: the last streamed pass's sets done - its event, recorded right after them; without it, or
+                //  at a window's first streamed layer: everything queued so far, this layer's sets in VRAM too)
+                if (!(stream_early() && fx.mode == 0 && (p0 > 0 || (gp.os_il >= 0 && gp.os_il < l.il))))
+                    CK(cudaEventRecord(gp.os_free, s));
                 CK(cudaStreamWaitEvent(gp.os, gp.os_free, 0));
                 for (int k = 0; k < nc; ++k) {
                     const int c0 = cuts[(size_t) k], c1 = cuts[(size_t) k + 1];
@@ -8797,8 +8819,13 @@ struct Model::Impl {
             }
             stage_slots_for_copy(pmap_h, ne, u.data() + p0, np, stage_base);
             CK(cudaMemcpyAsync(gp.pmap, pmap_h, sizeof(int) * ne, cudaMemcpyHostToDevice, s));
-            if (!experts_sets(l, gp, T, err, gp.pmap, gp.stage, stage_base + np, true, cuts.empty() ? nullptr : &cuts, gp.os_cut))
+            if (!experts_sets(l, gp, T, err, gp.pmap, gp.stage, stage_base + np, true, cuts.empty() ? nullptr : &cuts, gp.os_cut,
+                              share ? nullptr : ids, pmap_h))
                 return false;
+            if (gp.os != nullptr && !share) {
+                CK(cudaEventRecord(gp.os_free, s));
+                gp.os_il = l.il;
+            }
             if (!(defer && p0 + (size_t) sc >= u.size()))
                 CK(cudaStreamSynchronize(s));   // (the bounce and the map are the next pass's)
             if (!own_ids) sst().streamed += np;
@@ -8834,6 +8861,12 @@ struct Model::Impl {
     // copied all, then ran all.  The same sets and sums (each expert's rows are summed alone, the combine runs once
     // over the pass): the answers do not change
     static constexpr int kCutMin = 12;   // (experts a part at least)
+    // HY4_STREAM_EARLY (on with NVIDIA; 0: off; with HY4_STREAM_OVERLAP): a layer's streamed copies start once the layer before has
+    // used its staging slots, beside this layer's sets in VRAM, not after them.  The same sets in the same order
+    bool stream_early() const {
+        static const bool on = nv_switch("HY4_STREAM_EARLY");   // (AMD, Intel: not measured, off)
+        return on;
+    }
     bool stream_overlap() const {
         static const bool on = nv_switch("HY4_STREAM_OVERLAP");   // (AMD, Intel: not measured, off)
         return on;
@@ -9160,7 +9193,9 @@ struct Model::Impl {
                     k::to_f16(gp.lat, lat, T, lat, gp.xh16, lat, s);
                     gp.lat16_cur = gp.xh16;
                 }
-                if (!(hs_l && l.n_res == 0)) ok = ok && experts_sets(l, gp, T, err, slot);
+                if (!(hs_l && l.n_res == 0))
+                    ok = ok && experts_sets(l, gp, T, err, slot, nullptr, -1, false, nullptr, nullptr,
+                                            lane_on && !ps_use && l.tpm < 0 ? S.h_ids : nullptr, l.slot_of.data());
                 if (hs_l) {
                     k::wait_flag(hs_fack, hsv, s);
                     if (l.n_res == 0) {
