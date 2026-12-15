@@ -1401,6 +1401,202 @@ bool Glm5Model::fast_setup(std::string& err) {
         // warmed tables' upload then failed).  Probed up to what the RAM tier could take (the free RAM less the
         // headroom, or the size set) with the room kept above it and the small buffers pinned before it; the tier
         // is sized under it below (glmfast::pin_cap_before_pool)
+        // Parse lookahead settings (zero-copy borrowed kRLookahead slots in F->rc, zero extra pinned RAM).
+        if (const char* ah = getenv("MAYA_GLM_AHEAD")) F->n_ahead = std::max(0, std::min(gf::kAhead, std::atoi(ah)));
+        if (g.n_expert > 512) F->n_ahead = 0;
+        const char* ahr = getenv("MAYA_GLM_AHEAD_READ");
+        F->ahead_read = F->n_ahead > 0 && (ahr == nullptr || std::atoi(ahr) != 0);
+        int ah_want_slots = 0;
+        if (F->ahead_read && !F->ram_resident && !F->unified_memory) {
+            const char* asv = getenv("MAYA_GLM_AHEAD_SLOTS");
+            const int w = asv != nullptr ? std::atoi(asv) : 16;
+            if (w > 0) ah_want_slots = std::max(8, std::min(32, w));
+        }
+        // Optional calibrated lookahead predictor (MAYA_GLM_AHEAD_PRED, MYAP v1): loaded before cudaMemGetInfo so
+        // expert-pool VRAM sizing accounts for its slab.
+        if (F->n_ahead > 0) {
+            if (const char* ap = getenv("MAYA_GLM_AHEAD_PRED"); ap != nullptr && ap[0] != '\0') {
+                std::string ap_used = ap;
+                FILE* fp = nullptr;
+                if (n_parts_ > 1) {
+                    std::string ap_dev = std::string(ap) + "." + std::to_string(dev_);
+                    fp = std::fopen(ap_dev.c_str(), "rb");
+                    if (fp != nullptr) ap_used = ap_dev;
+                }
+                if (fp == nullptr) fp = std::fopen(ap, "rb");
+                if (fp == nullptr) {
+                    std::fprintf(stderr, "glm fast: CUDA%d MAYA_GLM_AHEAD_PRED=%s failed to open (using raw routers)\n",
+                                 dev_, ap_used.c_str());
+                } else {
+                    struct MyapHdr {
+                        char magic[4];
+                        uint32_t ver, n_layers, n_depths, n_embd, n_expert, ggml_type, flags;
+                    } hdr{};
+                    bool ok_p = std::fread(&hdr, sizeof(hdr), 1, fp) == 1 &&
+                                std::memcmp(hdr.magic, "MYAP", 4) == 0 && hdr.ver == 1 &&
+                                hdr.n_depths >= 1 && hdr.n_depths <= (uint32_t) gf::kAhead &&
+                                hdr.n_layers >= (uint32_t) l1_ &&
+                                hdr.n_embd == (uint32_t) g.n_embd && hdr.n_expert == (uint32_t) g.n_expert;
+                    const int ptype = (int) hdr.ggml_type;
+                    const bool type_wl = ptype == GGML_TYPE_Q8_0 || ptype == GGML_TYPE_F16 ||
+                                         ptype == GGML_TYPE_BF16 || ptype == GGML_TYPE_F32;
+                    if (ok_p && (!type_wl || !gf::mv_supported_ext(ptype) ||
+                                 ((ptype == GGML_TYPE_Q8_0 || ptype == GGML_TYPE_F16) && (g.n_embd % 32) != 0)))
+                        ok_p = false;
+                    struct MyapDesc {
+                        uint8_t present, pad[3];
+                        uint32_t w_bytes, b_bytes;
+                    };
+                    std::vector<MyapDesc> descs;
+                    const size_t exp_w = ok_p ? ggml_row_size((ggml_type) ptype, g.n_embd) * (size_t) g.n_expert : 0;
+                    const size_t exp_b = (size_t) g.n_expert * sizeof(float);
+                    if (ok_p) {
+                        const uint64_t n_ent64 = (uint64_t) hdr.n_layers * (uint64_t) hdr.n_depths;
+                        if (n_ent64 == 0 || n_ent64 > 65536ull) ok_p = false;
+                        else {
+                            descs.resize((size_t) n_ent64);
+                            if (std::fread(descs.data(), sizeof(MyapDesc), descs.size(), fp) != descs.size()) ok_p = false;
+                        }
+                    }
+                    uint64_t file_payload = 0;
+                    size_t slab_need = 0;
+                    auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~(size_t) 255u; };
+                    if (ok_p) {
+                        for (uint32_t il = 0; il < hdr.n_layers && ok_p; ++il) {
+                            for (uint32_t d = 0; d < hdr.n_depths && ok_p; ++d) {
+                                const auto& dc = descs[(size_t) il * hdr.n_depths + d];
+                                if (!dc.present) {
+                                    if (dc.w_bytes != 0 || dc.b_bytes != 0) ok_p = false;
+                                    continue;
+                                }
+                                if (dc.w_bytes != exp_w || (dc.b_bytes != 0 && dc.b_bytes != exp_b)) { ok_p = false; break; }
+                                const uint64_t add = (uint64_t) dc.w_bytes + (uint64_t) dc.b_bytes;
+                                if (file_payload > UINT64_MAX - add) { ok_p = false; break; }
+                                file_payload += add;
+                                const bool use = (int) il >= l0_ && (int) (il + 1 + d) < l1_ &&
+                                                 (int) d < F->n_ahead &&
+                                                 F->L[(size_t) il].moe && F->L[(size_t) (il + 1 + d)].moe;
+                                if (use) {
+                                    const size_t sn = align256(dc.w_bytes) + (dc.b_bytes ? align256(dc.b_bytes) : 0);
+                                    if (slab_need > SIZE_MAX - sn) { ok_p = false; break; }
+                                    slab_need += sn;
+                                }
+                            }
+                        }
+                    }
+                    if (ok_p) {
+                        std::error_code ec;
+                        const uint64_t fsz = std::filesystem::file_size(ap_used, ec);
+                        const uint64_t hdr_tot = (uint64_t) sizeof(MyapHdr) + (uint64_t) descs.size() * sizeof(MyapDesc);
+                        if (ec || fsz != hdr_tot + file_payload) ok_p = false;
+                    }
+                    if (ok_p && slab_need > 0) {
+                        uint8_t* slab = nullptr;
+                        if (cudaMalloc((void**) &slab, slab_need) == cudaSuccess && slab != nullptr) {
+                            F->ah_pred_slab = slab;
+                            F->ah_pred_bytes = slab_need;
+                            F->ah_pred_depths = std::min((int) hdr.n_depths, F->n_ahead);
+                            F->ah_pred_type = ptype;
+                            F->ah_pred_w.assign((size_t) NL, {nullptr, nullptr, nullptr, nullptr});
+                            F->ah_pred_b.assign((size_t) NL, {nullptr, nullptr, nullptr, nullptr});
+                            std::vector<uint8_t> tmp(exp_w + exp_b);
+                            size_t off = 0;
+                            int n_loaded = 0;
+                            for (uint32_t il = 0; il < hdr.n_layers && ok_p; ++il) {
+                                for (uint32_t d = 0; d < hdr.n_depths && ok_p; ++d) {
+                                    const auto& dc = descs[(size_t) il * hdr.n_depths + d];
+                                    if (!dc.present) continue;
+                                    const size_t tot = (size_t) dc.w_bytes + (size_t) dc.b_bytes;
+                                    if (std::fread(tmp.data(), 1, tot, fp) != tot) { ok_p = false; break; }
+                                    const bool use = (int) il >= l0_ && (int) (il + 1 + d) < l1_ &&
+                                                     (int) d < F->ah_pred_depths &&
+                                                     F->L[(size_t) il].moe && F->L[(size_t) (il + 1 + d)].moe;
+                                    if (!use) continue;
+                                    if (cudaMemcpy(slab + off, tmp.data(), dc.w_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                                        ok_p = false; break;
+                                    }
+                                    F->ah_pred_w[(size_t) il][(size_t) d] = slab + off;
+                                    off += align256(dc.w_bytes);
+                                    if (dc.b_bytes > 0) {
+                                        if (cudaMemcpy(slab + off, tmp.data() + dc.w_bytes, dc.b_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                                            ok_p = false; break;
+                                        }
+                                        F->ah_pred_b[(size_t) il][(size_t) d] = (float*) (slab + off);
+                                        off += align256(dc.b_bytes);
+                                    }
+                                    ++n_loaded;
+                                }
+                            }
+                            if (ok_p) {
+                                std::fprintf(stderr, "glm fast: CUDA%d calibrated lookahead predictor: %d matrices (%d depths, type %d, %.1f MB VRAM) from %s\n",
+                                             dev_, n_loaded, F->ah_pred_depths, ptype, (double) slab_need / 1048576.0, ap_used.c_str());
+                            } else {
+                                cudaGetLastError();
+                                cudaFree(F->ah_pred_slab);
+                                F->ah_pred_slab = nullptr;
+                                F->ah_pred_bytes = 0;
+                                F->ah_pred_depths = 0;
+                                F->ah_pred_w.clear();
+                                F->ah_pred_b.clear();
+                                std::fprintf(stderr, "glm fast: CUDA%d MAYA_GLM_AHEAD_PRED=%s load failed (using raw routers)\n", dev_, ap_used.c_str());
+                            }
+                        } else {
+                            cudaGetLastError();
+                            std::fprintf(stderr, "glm fast: CUDA%d MAYA_GLM_AHEAD_PRED cudaMalloc(%.1f MB) failed (using raw routers)\n",
+                                         dev_, (double) slab_need / 1048576.0);
+                        }
+                    } else if (!ok_p) {
+                        std::fprintf(stderr, "glm fast: CUDA%d MAYA_GLM_AHEAD_PRED=%s invalid MYAP v1 file (using raw routers)\n",
+                                     dev_, ap_used.c_str());
+                    }
+                    std::fclose(fp);
+                }
+            }
+        }
+        if (const char* dp = getenv("MAYA_GLM_AHEAD_DUMP"); dp != nullptr && dp[0] != '\0') {
+            const std::string dp_path = n_parts_ > 1 ? (std::string(dp) + "." + std::to_string(dev_)) : std::string(dp);
+            FILE* df = std::fopen(dp_path.c_str(), "wb");
+            if (df != nullptr) {
+                F->ah_dump_f = df;
+                const char* dm = getenv("MAYA_GLM_AHEAD_DUMP_MAX");
+                F->ah_dump_max = dm != nullptr ? (uint32_t) std::max(16, std::atoi(dm)) : 2048u;
+                F->ah_dump_tok = 0;
+                F->ah_dump_last_il = -1;
+                F->ah_dump_xh.resize((size_t) g.n_embd);
+                F->ah_dump_rh.resize((size_t) g.n_expert);
+                F->ah_dump_x16.resize((size_t) g.n_embd);
+                F->ah_dump_r16.resize((size_t) g.n_expert);
+                struct MyadHdr { char magic[4]; uint32_t ver, l0, l1, n_embd, n_expert; };
+                const MyadHdr dh = {{'M','Y','A','D'}, 1u, (uint32_t) l0_, (uint32_t) l1_,
+                                    (uint32_t) g.n_embd, (uint32_t) g.n_expert};
+                std::fwrite(&dh, sizeof(dh), 1, df);
+                std::vector<uint8_t> rw_buf;
+                std::vector<float> rb_buf((size_t) g.n_expert);
+                for (int il = l0_; il < l1_; ++il) {
+                    const auto& Ly = F->L[(size_t) il];
+                    struct MyadLayer { uint8_t is_moe, pad[3]; uint32_t rtype, w_bytes, b_bytes; };
+                    if (Ly.moe && Ly.router_w != nullptr) {
+                        const size_t wb = ggml_row_size((ggml_type) Ly.router_type, g.n_embd) * (size_t) g.n_expert;
+                        const size_t bb = Ly.router_bias != nullptr ? (size_t) g.n_expert * sizeof(float) : 0;
+                        const MyadLayer ld = {1, {0,0,0}, (uint32_t) Ly.router_type, (uint32_t) wb, (uint32_t) bb};
+                        std::fwrite(&ld, sizeof(ld), 1, df);
+                        rw_buf.resize(wb);
+                        cudaMemcpy(rw_buf.data(), Ly.router_w, wb, cudaMemcpyDeviceToHost);
+                        std::fwrite(rw_buf.data(), 1, wb, df);
+                        if (bb > 0) {
+                            cudaMemcpy(rb_buf.data(), Ly.router_bias, bb, cudaMemcpyDeviceToHost);
+                            std::fwrite(rb_buf.data(), 1, bb, df);
+                        }
+                    } else {
+                        const MyadLayer ld = {0, {0,0,0}, 0u, 0u, 0u};
+                        std::fwrite(&ld, sizeof(ld), 1, df);
+                    }
+                }
+                std::fflush(df);
+                std::fprintf(stderr, "glm fast: CUDA%d calibration dump open: %s (max %u tokens)\n",
+                             dev_, dp_path.c_str(), F->ah_dump_max);
+            }
+        }
         int64_t pre_more = -1, pre_held = 0;
         const int64_t pre_small = (int64_t) (FastState::kMaxUpd * (sizeof(int) + sizeof(unsigned long long))) +
                                   (int64_t) g.n_exp_used * (int64_t) sstride;   // (the table updates', the staging)
@@ -1434,7 +1630,7 @@ bool Glm5Model::fast_setup(std::string& err) {
         {
             const double G = 1073741824.0, used = (double) (total_b - free_b);
             const size_t scr_b = (size_t) scr_slots * sstride;
-            const double known = (double) (w_arena_bytes_ + state_bytes_ + sc_bytes_ + F->arena_bytes + scr_b);
+            const double known = (double) (w_arena_bytes_ + state_bytes_ + sc_bytes_ + F->arena_bytes + scr_b + F->ah_pred_bytes);
             std::fprintf(stderr, "glm fast: CUDA%d VRAM before the expert pool: %.2f of %.2f GB in use - dense weights %.2f, "
                                  "state/KV (%lld ctx) %.2f, activations %.2f, other (context, MTP, scratch, prompt path) "
                                  "%.2f\n", dev_, used / G, (double) total_b / G, (double) w_arena_bytes_ / G,
@@ -2145,6 +2341,18 @@ bool Glm5Model::fast_setup(std::string& err) {
                 return false;
             }
         F->stage_bytes = sstride;
+        if (ah_want_slots > 0 && !staging_only) {
+            F->ah_cap = ah_want_slots;
+            F->ah_cursor = 0;
+            F->ah_last_il = -1;
+            F->ah_gen = 0;
+            F->ah_tok_gen = 1;
+            F->ah_epoch_il.store(F->ah_tok_gen << 16, std::memory_order_relaxed);
+            F->ah_of.assign((size_t) F->n_keys, -1);
+            F->ah_slots.reset(new FastState::AhSlot[(size_t) F->ah_cap]);
+            std::fprintf(stderr, "glm fast: CUDA%d cooperative zero-copy lookahead: %d borrowed kRLookahead slots\n",
+                         dev_, F->ah_cap);
+        }
         // at a pinning cap's first refusal the room left under it is measured (pin_room), and from there on each class
         // takes its planned share of what is left - less the room kept above the tier (glmfast::pin_cap_room: 512 MB;
         // a discrete AMD card under Windows a tenth of the cap, #924 - until the cap is reached, of what is pinned)
@@ -2504,20 +2712,10 @@ bool Glm5Model::fast_setup(std::string& err) {
         if (F->miss_w > 0.0f)
             std::fprintf(stderr, "glm fast: CUDA%d light misses left out: weight share < %.3f on layers %d+ (changes the "
                                  "answers)\n", dev_, F->miss_w, F->miss_from);
-        // LOOKAHEAD: the predictions per layer, a load state per RAM slot, and the reader threads
-        if (const char* ah = getenv("MAYA_GLM_AHEAD")) F->n_ahead = std::max(0, std::min(gf::kAhead, std::atoi(ah)));
-        if (g.n_expert > 512) F->n_ahead = 0;
-        const char* ahr = getenv("MAYA_GLM_AHEAD_READ");
-        F->ahead_read = F->n_ahead > 0 && (ahr == nullptr || std::atoi(ahr) != 0);
+        // Per-layer lookahead tracking (worker threads spawn in fast_setup_finish() after fast_warm).
         std::array<std::array<short, 8>, gf::kAhead> none;
         for (auto& r : none) r.fill(-1);
         F->ah_pred.assign((size_t) NL, none);
-        for (auto& R : F->rc) {
-            F->rload.emplace_back(new std::atomic<uint64_t>[(size_t) R.n]);
-            for (int s = 0; s < R.n; ++s) F->rload.back()[(size_t) s].store(0);
-        }
-        if (F->ahead_read)
-            for (int i = 0; i < 2; ++i) F->ah_th.emplace_back([this] { fast_ahead_reader(); });
         const char* wv = getenv("MAYA_GLM_WARM");
         if ((wv == nullptr || std::atoi(wv) != 0) && !fast_warm(err)) return false;
 #ifdef _WIN32
@@ -2607,6 +2805,11 @@ bool Glm5Model::fast_setup_finish(std::string& err) {
     const char* h = getenv("MAYA_GLM_EXPERT_HELPER");
     if ((h != nullptr && h[0] != '\0') || auto_helper_dev_ >= 0)
         if (!fast_helper_setup(err)) return false;
+    if (F->ahead_read && F->ah_cap > 0) {
+        const char* atv = getenv("MAYA_GLM_AHEAD_THREADS");
+        const int ah_threads = atv != nullptr ? std::max(1, std::min(12, std::atoi(atv))) : 4;
+        for (int i = 0; i < ah_threads; ++i) F->ah_th.emplace_back([this] { fast_ahead_reader(); });
+    }
     F->svc = std::thread([this] { fast_service(); });
     const std::vector<int> svc_cpus = cpu_list_env("MAYA_GLM_SVC_CPUS" + std::to_string(dev_));
     glmfast::pin_thread(F->svc.native_handle(), svc_cpus.empty() ? F->cpu_pin : svc_cpus);   // (the CPU lane's last worker: on its pool's node)
@@ -5486,7 +5689,7 @@ void Glm5Model::fast_destroy() {
     if (F->svc.joinable()) F->svc.join();
     {
         std::lock_guard<std::mutex> lk(F->ah_mu);
-        F->ah_quit = true;
+        F->ah_quit.store(true, std::memory_order_seq_cst);
     }
     F->ah_cv.notify_all();
     for (auto& t : F->ah_th) t.join();
@@ -5518,6 +5721,8 @@ void Glm5Model::fast_destroy() {
     if (F->spec_skip_d) cudaFree(F->spec_skip_d);
     if (F->prov_d) cudaFree(F->prov_d);           // (provisional routes)
     if (F->defer_post) cudaFree(F->defer_post);   // (MAYA_GLM_DEFER_CPU)
+    if (F->ah_pred_slab) { cudaFree(F->ah_pred_slab); F->ah_pred_slab = nullptr; }
+    if (F->ah_dump_f != nullptr) { std::fflush(F->ah_dump_f); std::fclose(F->ah_dump_f); F->ah_dump_f = nullptr; }
     if (F->timing && F->ah_routes > 0) {
         std::string ov;
         for (int d = 0; d < F->n_ahead; ++d)
@@ -5528,13 +5733,23 @@ void Glm5Model::fast_destroy() {
             cov += " " + std::to_string(d + 1) + ":" +
                    std::to_string(100.0 * (double) F->ah_disk_cov[d] / (double) std::max<uint64_t>(1, F->ah_disk))
                        .substr(0, 4) + "%";
+        std::string pd;
+        for (int d = 0; d < F->n_ahead; ++d) {
+            if (F->ah_issued_d[d] == 0) continue;
+            pd += " d" + std::to_string(d + 1) + ":" + std::to_string(F->ah_used_d[d]) + "/" +
+                  std::to_string(F->ah_issued_d[d]) + "(" +
+                  std::to_string((int) (100.0 * (double) F->ah_used_d[d] / (double) F->ah_issued_d[d] + 0.5)) + "%)";
+        }
         std::fprintf(stderr,
                      "glm fast ahead CUDA%d: of 8 experts predicted d layers early%s | disk misses %llu, named d early%s, "
-                     "by any %.1f%% | reads issued %llu, used %llu (waited %llu, %.1f ms; taken over %llu), queue full %llu, "
-                     "no free slot %llu\n",
+                     "by any %.1f%% | reads issued %llu, used %llu%s (coop %llu, saved %llu/%llu chunks, aborted %llu, "
+                     "margin_skip %llu; waited %llu, %.1f ms; stolen %llu), queue full %llu, no free slot %llu\n",
                      dev_, ov.c_str(), (unsigned long long) F->ah_disk, cov.c_str(),
                      100.0 * (double) F->ah_disk_any / (double) std::max<uint64_t>(1, F->ah_disk),
-                     (unsigned long long) F->ah_issued, (unsigned long long) F->ah_used,
+                     (unsigned long long) F->ah_issued, (unsigned long long) F->ah_used, pd.c_str(),
+                     (unsigned long long) F->ah_coop, (unsigned long long) F->ah_coop_chunks_saved,
+                     (unsigned long long) F->ah_coop_chunks_total, (unsigned long long) F->ah_aborted.load(),
+                     (unsigned long long) F->ah_margin_skip,
                      (unsigned long long) F->ah_waited, (double) F->ah_wait_us.load() / 1000.0,
                      (unsigned long long) F->ah_stolen, (unsigned long long) F->ah_full,
                      (unsigned long long) F->ah_nofree);
@@ -6370,55 +6585,59 @@ void Glm5Model::fast_service() {
             }
             F->ram_hits.fetch_add((uint64_t) glmfast::popcount32((unsigned) (fetch)), std::memory_order_relaxed);
             F->misses.fetch_add((uint64_t) glmfast::popcount32((unsigned) (fetch | miss | cpu)), std::memory_order_relaxed);
-            // (a provisional route reads nothing ahead: what the lookahead reads stays in the RAM tier)
-            if (F->n_ahead > 0 && pt == 0) fast_ahead_route(il, ids, miss, rq->ahead);
+            // Provisional routes (pt > 0) do not schedule lookahead reads.
+            const bool ah_elig = !held && rq->win_n <= 1 && pt == 0;
+            if (F->ah_cap > 0) {
+                if (ah_elig) {
+                    if (il <= F->ah_last_il) fast_ahead_quiesce();
+                    F->ah_last_il = il;
+                } else if (F->ah_last_il >= 0) {
+                    fast_ahead_quiesce();
+                    F->ah_last_il = -1;
+                }
+            }
+            short ah_copy[gf::kAhead][8];
+            uint8_t ah_margin_copy[gf::kAhead][8];
+            if (F->n_ahead > 0 && ah_elig) {
+                for (int d = 0; d < F->n_ahead; ++d)
+                    for (int q2 = 0; q2 < 8; ++q2) {
+                        ah_copy[d][q2] = rq->ahead[d][q2];
+                        ah_margin_copy[d][q2] = rq->ahead_margin[d][q2];
+                    }
+            }
+            bool ah_demand_held = false;
             if (miss != 0) {
                 // ---- disk only: read each into a free RAM slot (it stays there unless it was promoted) or staging;
-                //      one the LOOKAHEAD already read (or is reading) is answered from its RAM slot
+                //      one lookahead already read (or is reading) is served zero-copy from its borrowed kRLookahead slot
                 const auto t0 = std::chrono::steady_clock::now();
                 const int cls = F->layer_rc[(size_t) il];
-                int nm = 0, mi[8], nr = 0, rd[8], nw = 0, wt[8], ns = 0, sl[8];
-                uint64_t stv[8];
+                const int rch = fast_read_chunks();
+                if (F->ah_cap > 0 && ah_elig) {
+                    F->ah_demand_active.store(true, std::memory_order_seq_cst);
+                    ah_demand_held = true;
+                }
+                struct AhMatch { int m, as, key; bool is_promo; };
+                int nm = 0, mi[8], nr = 0, rd[8], n_coop = 0, nw_ah = 0;
+                AhMatch coop[8], wt_ah[8];
                 uint8_t* dst[8];
                 for (int i = 0; i < K; ++i)
                     if ((miss >> i) & 1u) mi[nm++] = i;
                 for (int m = 0; m < nm; ++m) {
                     const int key = il * g.n_expert + ids[mi[m]];
+                    const bool is_promo = ((promo >> mi[m]) & 1u) != 0u;
                     int rs = F->ram_of[(size_t) key];
-                    if (rs >= 0 && (R.st[(size_t) rs] == FastState::kRLoad || R.st[(size_t) rs] == FastState::kRNew)) {
+                    // Check kRNew (window_pipe / verify window) and kRDemote before the lookahead ring.
+                    if (rs >= 0 && R.st[(size_t) rs] == FastState::kRNew) {
                         dst[m] = R.slot((size_t) rs);
-                        if (R.st[(size_t) rs] == FastState::kRLoad) {
-                            auto& ld = F->rload[(size_t) cls][(size_t) rs];
-                            uint64_t v = ld.load(std::memory_order_acquire);
-                            if ((v & 3u) == 0u && ld.compare_exchange_strong(v, v | 1u, std::memory_order_acq_rel)) {
-                                rd[nr++] = m;   // still queued: read it here (the reader skips it)
-                                sl[ns] = rs;
-                                stv[ns++] = (v & ~(uint64_t) 3u) | 2u;
-                                ++F->ah_stolen;
-                            } else if ((v & 3u) != 2u) {
-                                wt[nw++] = rs;   // a reader has it in hand
-                            }
-                            ++F->ah_used;
-                        }
                         if (pt > 0) {
                             // (a provisional route leaves the RAM tier's state as it is: the read lands either way)
-                        } else if ((promo >> mi[m]) & 1u) {   // promoted: a pure staging use, freed at the boundary
+                        } else if (is_promo) {   // promoted: a pure staging use, freed at the boundary
                             R.st[(size_t) rs] = FastState::kRRelease;
                             R.key[(size_t) rs] = -1;
                             F->ram_of[(size_t) key] = -1;
-                        } else {
-                            R.st[(size_t) rs] = FastState::kRNew;
                         }
                         continue;
                     }
-                    // Demoted at the last boundary: its RAM copy is still landing (kRDemote until the next boundary makes
-                    // it live), so the table has no entry for it - but its bytes are still in the VRAM slot the copy
-                    // reads (kDraining until that boundary: nothing writes it), not a disk read away.  The fetch takes
-                    // them from there (glmfast::drain_reads_vram): the same bytes, and no wait on the copy stream - on
-                    // Windows that copy did not run while the device spun on this route's answer (#860).  Otherwise,
-                    // or MAYA_GLM_DRAIN_WAIT=1 (A/B): wait for that drain's event and serve it from the RAM slot.  (The
-                    // boundary runs only once this thread has caught up, so F->draining is not being edited here.)  A
-                    // route that promotes it leaves a duplicate that the tier clean-up frees.
                     if (rs >= 0 && R.st[(size_t) rs] == FastState::kRDemote && R.key[(size_t) rs] == key) {
                         const int di = glmfast::drain_of(F->draining, cls, rs, key);
                         if (di >= 0) {
@@ -6437,55 +6656,110 @@ void Glm5Model::fast_service() {
                             continue;
                         }
                     }
-                    rd[nr++] = m;
-                    rs = -1;
-                    // (a provisional route reads into staging: a RAM slot it filled would outlive a cancelled token)
-                    for (int s2 = 0; s2 < R.n && pt == 0; ++s2)
-                        if (R.st[(size_t) s2] == FastState::kRFree) {
-                            rs = s2;
-                            break;
+                    if (F->ah_cap > 0 && ah_elig) {
+                        const int as = F->ah_of[(size_t) key];
+                        if (as >= 0) {
+                            auto& slot = F->ah_slots[(size_t) as];
+                            uint64_t st = slot.state.load(std::memory_order_acquire);
+                            uint64_t ph = st & 3u, tag = st >> 2;
+                            if (ph == 0u && slot.rslot >= 0) {
+                                uint64_t exp = (tag << 2) | 0u;
+                                if (slot.state.compare_exchange_strong(exp, (tag << 2) | 3u,
+                                                                       std::memory_order_seq_cst, std::memory_order_acquire)) {
+                                    F->ah_inflight.fetch_sub(1, std::memory_order_relaxed);
+                                    F->ah_of[(size_t) key] = -1;
+                                    slot.job_key = -1;
+                                    ++F->ah_stolen;
+                                    ph = 3u;
+                                } else {
+                                    st = exp;
+                                    ph = st & 3u;
+                                }
+                            }
+                            if (ph == 3u || slot.rslot < 0 || slot.rclass < 0) {
+                                if (F->ah_of[(size_t) key] == as) F->ah_of[(size_t) key] = -1;
+                            } else if (ph == 2u) {
+                                while (slot.active_readers.load(std::memory_order_seq_cst) > 0) cpu_relax();
+                                auto& Rs = F->rc[(size_t) slot.rclass];
+                                const int rsl = slot.rslot;
+                                dst[m] = Rs.slot((size_t) rsl);
+                                ++F->ah_used;
+                                if (slot.job_depth >= 0 && slot.job_depth < gf::kAhead) ++F->ah_used_d[slot.job_depth];
+                                if (!is_promo && F->ram_of[(size_t) key] < 0) {
+                                    // Zero-copy detach: transfer the borrowed kRLookahead slot directly to kRNew.
+                                    slot.rslot = -1;
+                                    slot.rclass = -1;
+                                    if (F->ah_of[(size_t) key] == as) F->ah_of[(size_t) key] = -1;
+                                    slot.job_key = -1;
+                                    Rs.key[(size_t) rsl] = key;
+                                    Rs.tick[(size_t) rsl] = F->clock;
+                                    Rs.st[(size_t) rsl] = FastState::kRNew;
+                                    F->ram_of[(size_t) key] = rsl;
+                                } else {
+                                    slot.slot_gen = F->ah_gen;
+                                    slot.job_il = il;
+                                }
+                                continue;
+                            } else {   // ph == 1u: in flight
+                                dst[m] = F->rc[(size_t) slot.rclass].slot((size_t) slot.rslot);
+                                ++F->ah_used;
+                                if (slot.job_depth >= 0 && slot.job_depth < gf::kAhead) ++F->ah_used_d[slot.job_depth];
+                                if (slot.job_chunked && slot.job_rch == rch) {
+                                    coop[n_coop++] = AhMatch{m, as, key, is_promo};
+                                    ++F->ah_coop;
+                                } else {
+                                    wt_ah[nw_ah++] = AhMatch{m, as, key, is_promo};
+                                }
+                                continue;
+                            }
                         }
-                    if (rs >= 0) {
-                        R.key[(size_t) rs] = key;
-                        R.tick[(size_t) rs] = F->clock;
-                        R.st[(size_t) rs] = ((promo >> mi[m]) & 1u) ? FastState::kRRelease : FastState::kRNew;
-                        F->ram_of[(size_t) key] = ((promo >> mi[m]) & 1u) ? -1 : rs;
-                        dst[m] = R.slot((size_t) rs);
-                        if ((promo >> mi[m]) & 1u) R.key[(size_t) rs] = -1;   // a pure staging use: freed at the boundary
-                    } else {
+                    }
+                    rd[nr++] = m;
+                    if (is_promo || pt > 0) {
+                        // Promoted into a VRAM spare or provisional route: read into staging rather than kRFree.
                         dst[m] = F->stage[(size_t) m];
+                    } else {
+                        rs = -1;
+                        for (int s2 = 0; s2 < R.n; ++s2)
+                            if (R.st[(size_t) s2] == FastState::kRFree) {
+                                rs = s2;
+                                break;
+                            }
+                        if (rs < 0 && F->ah_cap > 0) {
+                            // Reclaim an idle borrowed kRLookahead slot of this class before dropping to staging.
+                            for (int s = 0; s < F->ah_cap; ++s) {
+                                auto& sl = F->ah_slots[(size_t) s];
+                                if (sl.rclass != cls || sl.rslot < 0) continue;
+                                if (sl.job_key >= 0 && sl.slot_gen == F->ah_gen && sl.job_il >= il) continue;
+                                const uint64_t sst = sl.state.load(std::memory_order_seq_cst);
+                                if ((sst & 3u) < 2u || sl.active_readers.load(std::memory_order_seq_cst) > 0) continue;
+                                if (sl.job_key >= 0 && F->ah_of[(size_t) sl.job_key] == s) F->ah_of[(size_t) sl.job_key] = -1;
+                                sl.job_key = -1;
+                                rs = sl.rslot;
+                                sl.rslot = -1;
+                                sl.rclass = -1;
+                                R.st[(size_t) rs] = FastState::kRFree;
+                                R.key[(size_t) rs] = -1;
+                                break;
+                            }
+                        }
+                        if (rs >= 0) {
+                            R.key[(size_t) rs] = key;
+                            R.tick[(size_t) rs] = F->clock;
+                            R.st[(size_t) rs] = FastState::kRNew;
+                            F->ram_of[(size_t) key] = rs;
+                            dst[m] = R.slot((size_t) rs);
+                        } else {
+                            dst[m] = F->stage[(size_t) m];
+                        }
                     }
                 }
-                // each part in chunks across the workers: the O_DIRECT bounce copy of a whole part was ~0.4 ms of the
-                // wait (Mercury: 3.6 -> 3.1 ms a disk wait at 8 chunks; MAYA_GLM_READ_CHUNKS overrides - a Windows
-                // laptop on an Intel RST RAID read 15% faster with 4, #67 - and setup's calibration tries 4 and 2)
-                static const int rch_env = [] {
-                    const char* v = getenv("MAYA_GLM_READ_CHUNKS");
-                    return std::max(1, std::min(16, v ? std::atoi(v) : 8));
-                }();
-                const int rch = F->read_chunks > 0 ? F->read_chunks : rch_env;
-                const auto wait_ahead = [&] {   // the lookahead's reads in flight for this route land outside its jobs
-                    const auto tw = std::chrono::steady_clock::now();
-                    F->svc_phase.store(3, std::memory_order_relaxed);   // (#860: the stall line's phase)
-                    for (int i = 0; i < nw; ++i)
-                        while ((F->rload[(size_t) cls][(size_t) wt[i]].load(std::memory_order_acquire) & 3u) != 2u)
-                            cpu_relax();
-                    F->svc_phase.store(1, std::memory_order_relaxed);
-                    F->ah_waited += (uint64_t) nw;
-                    F->ah_wait_us.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
-                                                std::chrono::steady_clock::now() - tw).count(),
-                                            std::memory_order_relaxed);
-                };
-                // MAYA_GLM_STREAM_FETCH (on; =0 off - zephel01/Abyss d626d96, mw00 #570): the answer goes out BEFORE
-                // the reads, each read job sets its chunk's bit of ready[] once the chunk is in the slot, and the
-                // device's fetch copies the chunks as they land - the PCIe pull runs behind the SSD read instead of
-                // after it.  The same bytes reach the same slots (the output is unchanged).  GGUF packs only (EXL3's
-                // chunks are laid out differently), and at most 10 chunks a part (32 bits a ready word).
                 static const bool stream_env = [] {
                     const char* v = getenv("MAYA_GLM_STREAM_FETCH");
                     return v == nullptr || std::atoi(v) != 0;
                 }();
-                const bool stream = stream_env && nr > 0 && 3 * rch <= 32 && pack_layers_[(size_t) il].x_cb < 0;
+                const bool stream = stream_env && (nr + n_coop) > 0 && nw_ah == 0 && 3 * rch <= 32 &&
+                                    pack_layers_[(size_t) il].x_cb < 0;
                 gf::MoeResponse* Rp = F->resp_h;
                 if (stream) {
                     static bool said = false;
@@ -6494,7 +6768,6 @@ void Glm5Model::fast_service() {
                         std::fprintf(stderr, "glm fast: CUDA%d disk misses stream to the GPU behind their reads "
                                      "(%d chunks a part; MAYA_GLM_STREAM_FETCH=0 turns it off)\n", dev_, rch);
                     }
-                    if (nw > 0) wait_ahead();
                     const auto& Lys = F->L[(size_t) il];
                     Rp->ptr_mask = 0;
                     Rp->n_upd = 0;
@@ -6512,24 +6785,174 @@ void Glm5Model::fast_service() {
                         Rp->ready[mi[rd[r2]]] = 0u;
                         Rp->stream_mask |= 1u << mi[rd[r2]];
                     }
+                    for (int c = 0; c < n_coop; ++c) {
+                        const int ms = mi[coop[c].m];
+                        auto& slot = F->ah_slots[(size_t) coop[c].as];
+                        Rp->ready[ms] = 0u;
+                        Rp->stream_mask |= 1u << ms;
+                        // Publish live_ready_ptr before reading slot.ready (seq_cst pairs with fast_ahead_reader).
+                        slot.live_ready_ptr.store((unsigned int*) &Rp->ready[ms], std::memory_order_seq_cst);
+                        const unsigned int already = slot.ready.load(std::memory_order_seq_cst);
+                        if (already != 0u)
+                            reinterpret_cast<std::atomic<unsigned int>*>(&Rp->ready[ms])
+                                ->fetch_or(already, std::memory_order_release);
+                    }
                     std::atomic_thread_fence(std::memory_order_release);
                     Rp->seq = next;
                 }
-                F->workers->run(nr * 3 * rch, [&](int job) {
-                    const int m = rd[job / (3 * rch)], part = job % (3 * rch);
-                    fast_read_part(il, ids[mi[m]], part / rch, dst[m], part % rch, rch);
-                    if (stream) {   // the chunk is in the slot: its bit tells the fetch kernel
-                        // (the .cu files build as C++17: no std::atomic_ref - a lock-free atomic over the same word)
-                        static_assert(sizeof(std::atomic<unsigned int>) == sizeof(unsigned int) &&
-                                      std::atomic<unsigned int>::is_always_lock_free, "ready word");
-                        std::atomic_thread_fence(std::memory_order_release);
-                        reinterpret_cast<std::atomic<unsigned int>*>(&Rp->ready[mi[m]])
-                            ->fetch_or(1u << part, std::memory_order_release);
+                if ((nr + n_coop) > 0) {
+                    const int nb_w = 3 * rch;
+                    static_assert(sizeof(std::atomic<unsigned int>) == sizeof(unsigned int) &&
+                                  std::atomic<unsigned int>::is_always_lock_free, "ready word");
+                    if (n_coop == 0) {
+                        F->workers->run(nr * nb_w, [&](int job) {
+                            const int r2 = job / nb_w;
+                            const int part = job % nb_w;
+                            const int m = rd[r2];
+                            fast_read_part(il, ids[mi[m]], part / rch, dst[m], part % rch, rch);
+                            if (stream) {
+                                std::atomic_thread_fence(std::memory_order_release);
+                                reinterpret_cast<std::atomic<unsigned int>*>(&Rp->ready[mi[m]])
+                                    ->fetch_or(1u << part, std::memory_order_release);
+                            }
+                        });
+                    } else {
+                        // Pre-filter unclaimed chunks so workers do not wake for completed lookahead hits.
+                        struct ChunkJob { int m, as, part; };
+                        ChunkJob jobs[384];
+                        int n_jobs = 0;
+                        const unsigned int full_mask = (nb_w >= 32) ? 0xffffffffu : ((1u << nb_w) - 1u);
+                        for (int c = 0; c < n_coop; ++c) {
+                            const auto& slot = F->ah_slots[(size_t) coop[c].as];
+                            const unsigned int cl = slot.claimed.load(std::memory_order_acquire);
+                            F->ah_coop_chunks_total += (uint64_t) nb_w;
+                            F->ah_coop_chunks_saved += (uint64_t) glmfast::popcount32(cl & full_mask);
+                            for (int part = 0; part < nb_w; ++part) {
+                                if ((cl & (1u << part)) == 0u && n_jobs < 384)
+                                    jobs[n_jobs++] = ChunkJob{coop[c].m, coop[c].as, part};
+                            }
+                        }
+                        for (int r2 = 0; r2 < nr; ++r2) {
+                            for (int part = 0; part < nb_w; ++part) {
+                                if (n_jobs < 384)
+                                    jobs[n_jobs++] = ChunkJob{rd[r2], -1, part};
+                            }
+                        }
+                        if (n_jobs > 0) {
+                            F->workers->run(n_jobs, [&](int idx) {
+                                const ChunkJob& cj = jobs[idx];
+                                const unsigned int bit = 1u << cj.part;
+                                if (cj.as >= 0) {
+                                    auto& slot = F->ah_slots[(size_t) cj.as];
+                                    if ((slot.claimed.fetch_or(bit, std::memory_order_acq_rel) & bit) != 0u) return;
+                                    fast_read_part(il, ids[mi[cj.m]], cj.part / rch, dst[cj.m], cj.part % rch, rch);
+                                    slot.ready.fetch_or(bit, std::memory_order_seq_cst);
+                                } else {
+                                    fast_read_part(il, ids[mi[cj.m]], cj.part / rch, dst[cj.m], cj.part % rch, rch);
+                                }
+                                if (stream) {
+                                    std::atomic_thread_fence(std::memory_order_release);
+                                    reinterpret_cast<std::atomic<unsigned int>*>(&Rp->ready[mi[cj.m]])
+                                        ->fetch_or(bit, std::memory_order_release);
+                                }
+                            });
+                        }
                     }
-                });
-                for (int i = 0; i < ns; ++i) F->rload[(size_t) cls][(size_t) sl[i]].store(stv[i], std::memory_order_release);
+                }
+                // Retire cooperative lookahead hits (state 1->2 before waiting for active_readers == 0).
+                for (int c = 0; c < n_coop; ++c) {
+                    const int as = coop[c].as, m = coop[c].m, key = coop[c].key;
+                    auto& slot = F->ah_slots[(size_t) as];
+                    F->ah_try_retire(as, slot.job_tag, 2u);
+                    if (slot.active_readers.load(std::memory_order_seq_cst) > 0) {
+                        const auto tw = std::chrono::steady_clock::now();
+                        F->svc_phase.store(3, std::memory_order_relaxed);
+                        while (slot.active_readers.load(std::memory_order_seq_cst) > 0) cpu_relax();
+                        F->svc_phase.store(1, std::memory_order_relaxed);
+                        ++F->ah_waited;
+                        F->ah_wait_us.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+                                                    std::chrono::steady_clock::now() - tw).count(),
+                                                std::memory_order_relaxed);
+                    }
+                    slot.live_ready_ptr.store(nullptr, std::memory_order_release);
+                    if (stream) {
+                        const unsigned int fin = slot.ready.load(std::memory_order_acquire);
+                        reinterpret_cast<std::atomic<unsigned int>*>(&Rp->ready[mi[m]])
+                            ->fetch_or(fin, std::memory_order_release);
+                    }
+                    if (!coop[c].is_promo && F->ram_of[(size_t) key] < 0 && slot.rclass >= 0 && slot.rslot >= 0) {
+                        auto& Rs = F->rc[(size_t) slot.rclass];
+                        const int rsl = slot.rslot;
+                        slot.rslot = -1;
+                        slot.rclass = -1;
+                        if (F->ah_of[(size_t) key] == as) F->ah_of[(size_t) key] = -1;
+                        slot.job_key = -1;
+                        Rs.key[(size_t) rsl] = key;
+                        Rs.tick[(size_t) rsl] = F->clock;
+                        Rs.st[(size_t) rsl] = FastState::kRNew;
+                        F->ram_of[(size_t) key] = rsl;
+                    } else {
+                        slot.slot_gen = F->ah_gen;
+                        slot.job_il = il;
+                    }
+                }
+                if (nw_ah > 0) {
+                    const auto tw = std::chrono::steady_clock::now();
+                    F->svc_phase.store(3, std::memory_order_relaxed);
+                    for (int i = 0; i < nw_ah; ++i) {
+                        const int as = wt_ah[i].as, m = wt_ah[i].m, key = wt_ah[i].key;
+                        auto& slot = F->ah_slots[(size_t) as];
+                        if (!slot.job_chunked) {
+                            if ((slot.claimed.fetch_or(1u, std::memory_order_acq_rel) & 1u) == 0u) {
+                                for (int role = 0; role < 3; ++role) fast_read_part(il, ids[mi[m]], role, dst[m]);
+                                slot.ready.store(1u, std::memory_order_seq_cst);
+                            }
+                            F->ah_try_retire(as, slot.job_tag, 2u);
+                            while (slot.active_readers.load(std::memory_order_seq_cst) > 0) cpu_relax();
+                        } else {
+                            // slot.job_chunked && slot.job_rch != rch (nw_ah > 0 forces stream == false): finish unclaimed chunks cooperatively.
+                            const int jrch = slot.job_rch;
+                            const int jnb = 3 * jrch;
+                            int parts[32], np = 0;
+                            const unsigned int cl = slot.claimed.load(std::memory_order_acquire);
+                            for (int part = 0; part < jnb; ++part) {
+                                if ((cl & (1u << part)) == 0u && np < 32) parts[np++] = part;
+                            }
+                            if (np > 0) {
+                                F->workers->run(np, [&](int idx) {
+                                    const int part = parts[idx];
+                                    const unsigned int bit = 1u << part;
+                                    if ((slot.claimed.fetch_or(bit, std::memory_order_acq_rel) & bit) != 0u) return;
+                                    fast_read_part(il, ids[mi[m]], part / jrch, dst[m], part % jrch, jrch);
+                                    slot.ready.fetch_or(bit, std::memory_order_seq_cst);
+                                });
+                            }
+                            F->ah_try_retire(as, slot.job_tag, 2u);
+                            while (slot.active_readers.load(std::memory_order_seq_cst) > 0) cpu_relax();
+                        }
+                        if (!wt_ah[i].is_promo && F->ram_of[(size_t) key] < 0 && slot.rclass >= 0 && slot.rslot >= 0) {
+                            auto& Rs = F->rc[(size_t) slot.rclass];
+                            const int rsl = slot.rslot;
+                            slot.rslot = -1;
+                            slot.rclass = -1;
+                            if (F->ah_of[(size_t) key] == as) F->ah_of[(size_t) key] = -1;
+                            slot.job_key = -1;
+                            Rs.key[(size_t) rsl] = key;
+                            Rs.tick[(size_t) rsl] = F->clock;
+                            Rs.st[(size_t) rsl] = FastState::kRNew;
+                            F->ram_of[(size_t) key] = rsl;
+                        } else {
+                            slot.slot_gen = F->ah_gen;
+                            slot.job_il = il;
+                        }
+                    }
+                    F->svc_phase.store(1, std::memory_order_relaxed);
+                    F->ah_waited += (uint64_t) nw_ah;
+                    F->ah_wait_us.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
+                                                std::chrono::steady_clock::now() - tw).count(),
+                                            std::memory_order_relaxed);
+                }
                 if (!stream) {
-                    if (nw > 0) wait_ahead();
                     Rp->ptr_mask = 0;
                     Rp->n_upd = 0;
                     Rp->cpu = 0;
@@ -6552,6 +6975,19 @@ void Glm5Model::fast_service() {
                 if (trace)
                     std::fprintf(stderr, "svc CUDA%d seq %u layer %d disk %d %.2f ms\n", dev_, next, il, nm,
                                  (double) us / 1000.0);
+            }
+            if (F->ah_cap > 0 && ah_elig)
+                F->ah_epoch_il.store((F->ah_tok_gen << 16) | (uint64_t) (il + 1), std::memory_order_seq_cst);
+            if (F->n_ahead > 0 && ah_elig) {
+                fast_ahead_route(il, ids, miss, ah_copy, ah_margin_copy, ah_demand_held);
+            } else if (ah_demand_held) {
+                bool wake = false;
+                {
+                    std::lock_guard<std::mutex> alk(F->ah_mu);
+                    F->ah_demand_active.store(false, std::memory_order_seq_cst);
+                    wake = !F->ah_active.empty();
+                }
+                if (wake) F->ah_cv.notify_all();
             }
         }
         // ---- the CPU LANE: this route's host experts from their RAM-tier blobs (they stay in RAM until the next
@@ -6783,12 +7219,49 @@ void Glm5Model::fast_read_part(int il, int e, int role, uint8_t* blob, int chunk
         read_slice(sh, off + c0, c1 - c0, blob + (role == 0 ? 0 : role == 1 ? Ly.gu_bytes : 2 * Ly.gu_bytes) + c0);
 }
 
-// ---- LOOKAHEAD, for the route of layer il (service thread, F->mu held): score the predictions made for this layer
-//      d+1 layers earlier, keep this route's predictions for the layers after it, and queue a read of every
-//      predicted expert that is on disk only (VRAM and RAM tiers both lack it) into a free RAM slot.  The slot is
-//      kRLoad until it lands; the layer's own route then finds it through ram_of (the device still calls it a disk
-//      miss: rtab learns of it at the next boundary).
-void Glm5Model::fast_ahead_route(int il, const int* ids, unsigned int miss, const short (*ahead)[8]) {
+int Glm5Model::fast_read_chunks() const {
+    static const int rch_env = [] {
+        const char* v = getenv("MAYA_GLM_READ_CHUNKS");
+        return std::max(1, std::min(16, v ? std::atoi(v) : 8));
+    }();
+    return fast_->read_chunks > 0 ? fast_->read_chunks : rch_env;
+}
+
+void Glm5Model::fast_ahead_quiesce() {
+    FastState* F = fast_;
+    if (F->ah_cap <= 0) return;
+    ++F->ah_tok_gen;
+    ++F->ah_gen;
+    F->ah_last_il = -1;
+    F->ah_epoch_il.store(F->ah_tok_gen << 16, std::memory_order_seq_cst);
+    {
+        std::lock_guard<std::mutex> lk(F->ah_mu);
+        F->ah_active.clear();
+    }
+    for (int s = 0; s < F->ah_cap; ++s)
+        F->ah_try_retire(s, F->ah_slots[(size_t) s].job_tag, 3u);
+    for (int s = 0; s < F->ah_cap; ++s) {
+        auto& slot = F->ah_slots[(size_t) s];
+        while (slot.active_readers.load(std::memory_order_seq_cst) > 0) cpu_relax();
+        if (slot.job_key >= 0 && F->ah_of[(size_t) slot.job_key] == s) F->ah_of[(size_t) slot.job_key] = -1;
+        if (slot.rclass >= 0 && slot.rslot >= 0) {
+            auto& R = F->rc[(size_t) slot.rclass];
+            if (R.st[(size_t) slot.rslot] == FastState::kRLookahead) {
+                R.st[(size_t) slot.rslot] = FastState::kRFree;
+                R.key[(size_t) slot.rslot] = -1;
+            }
+            slot.rclass = -1;
+            slot.rslot = -1;
+        }
+        slot.job_key = -1;
+        slot.job_il = -1;
+    }
+    F->ah_cursor = 0;
+}
+
+// Lookahead (service thread, F->mu held): score predictions for layer il and queue cooperative disk reads.
+void Glm5Model::fast_ahead_route(int il, const int* ids, unsigned int miss, const short (*ahead)[8],
+                                 const uint8_t (*ahead_margin)[8], bool release_demand) {
     FastState* F = fast_;
     const Glm5Geometry& g = g_;
     const int K = g.n_exp_used;
@@ -6819,72 +7292,275 @@ void Glm5Model::fast_ahead_route(int il, const int* ids, unsigned int miss, cons
         if (ahead[d][0] < 0 || la >= (int) F->ah_pred.size()) continue;
         for (int i = 0; i < 8; ++i) F->ah_pred[(size_t) la][(size_t) d][(size_t) i] = ahead[d][i];
     }
-    if (!F->ahead_read) return;
-    constexpr int kMaxInflight = 4;
-    bool queued = false;
-    for (int d = 0; d < F->n_ahead; ++d) {   // the nearest layer first: its reads are the most urgent
-        const int la = il + 1 + d;
-        if (ahead[d][0] < 0 || la >= (int) F->layer_rc.size() || F->layer_rc[(size_t) la] < 0) continue;
-        const int cls = F->layer_rc[(size_t) la];
-        auto& R = F->rc[(size_t) cls];
-        // (with DISK SKIP only the ranks a route would wait for: the lower ones are left out when not held)
-        for (int i = 0; i < std::min(K, F->disk_skip_from); ++i) {
-            const int e = ahead[d][i];
-            if (e < 0) continue;
-            const int key = la * g.n_expert + e;
-            if (F->slot_of[(size_t) key] >= 0 || F->ram_of[(size_t) key] >= 0) continue;
-            if (F->ah_inflight.load(std::memory_order_relaxed) >= kMaxInflight) {
-                ++F->ah_full;
-                continue;
+    FastState::AhWork batch[32];
+    int n_batch = 0;
+    if (F->ahead_read && F->ah_cap > 0) {
+        static const int max_inflight = [] {
+            const char* v = getenv("MAYA_GLM_AHEAD_INFLIGHT");
+            return v != nullptr ? std::max(1, std::min(16, std::atoi(v))) : 4;
+        }();
+        static const std::array<int, gf::kAhead> ah_rank_d = [] {
+            std::array<int, gf::kAhead> out = {4, 2, 1, 1};
+            const char* v = getenv("MAYA_GLM_AHEAD_RANK");
+            if (v == nullptr || v[0] == '\0') return out;
+            if (std::strchr(v, ',') == nullptr) {
+                const int r = std::max(0, std::min(8, std::atoi(v)));
+                out.fill(r);
+                return out;
             }
-            int rs = -1;
-            for (int s = 0; s < R.n; ++s)
-                if (R.st[(size_t) s] == FastState::kRFree) {
-                    rs = s;
+            out.fill(0);
+            std::stringstream ss(v);
+            std::string tok;
+            for (int d = 0; d < gf::kAhead && std::getline(ss, tok, ','); ++d)
+                out[(size_t) d] = std::max(0, std::min(8, std::atoi(tok.c_str())));
+            return out;
+        }();
+        static const std::array<int, gf::kAhead> ah_margin_d = [] {
+            std::array<int, gf::kAhead> out = {0, 0, 0, 0};
+            const char* v = getenv("MAYA_GLM_AHEAD_MARGIN");
+            if (v == nullptr || v[0] == '\0') return out;
+            auto parse_m = [](const char* s) -> int {
+                const double x = std::atof(s);
+                if (std::isnan(x) || x <= 0.0) return 0;
+                if (x > 0.255) return 256;
+                return std::max(0, std::min(255, (int) std::lround(x * 1000.0)));
+            };
+            if (std::strchr(v, ',') == nullptr) {
+                out.fill(parse_m(v));
+                return out;
+            }
+            out.fill(256);
+            std::stringstream ss(v);
+            std::string tok;
+            for (int d = 0; d < gf::kAhead && std::getline(ss, tok, ','); ++d)
+                out[(size_t) d] = parse_m(tok.c_str());
+            return out;
+        }();
+        const int rch = fast_read_chunks();
+        for (int d = 0; d < F->n_ahead; ++d) {
+            const int la = il + 1 + d;
+            if (ahead[d][0] < 0 || la >= (int) F->layer_rc.size() || F->layer_rc[(size_t) la] < 0) continue;
+            const int cls = F->layer_rc[(size_t) la];
+            auto& R = F->rc[(size_t) cls];
+            if (R.split_d != 0) continue;   // Linux NUMA node-split class: skip borrowed lookahead
+            const auto& nla = pack_layers_[(size_t) la];
+            const bool chunked = (3 * rch <= 32) && (nla.x_cb < 0);
+            const int nb = chunked ? (3 * rch) : 1;
+            const int rank_lim = std::min({K, F->disk_skip_from, ah_rank_d[(size_t) d]});
+            const int m_min = ah_margin_d[(size_t) d];
+            const int reserve = std::max(1, glmfast::ram_keep_free(*F, R) / 2);
+            for (int i = 0; i < rank_lim; ++i) {
+                const int e = ahead[d][i];
+                if (e < 0) continue;
+                const int key = la * g.n_expert + e;
+                if (F->slot_of[(size_t) key] >= 0 || F->ram_of[(size_t) key] >= 0) continue;
+                if (F->ah_of[(size_t) key] >= 0) continue;
+                const uint8_t mg = ahead_margin != nullptr ? ahead_margin[d][i] : (uint8_t) 0;
+                if (m_min > 0 && (int) mg < m_min) {
+                    ++F->ah_margin_skip;
+                    continue;
+                }
+                if (F->ah_inflight.load(std::memory_order_relaxed) >= max_inflight) {
+                    ++F->ah_full;
+                    continue;
+                }
+                int as = -1;
+                for (int probe = 0; probe < F->ah_cap; ++probe) {
+                    const int s = (F->ah_cursor + probe) % F->ah_cap;
+                    auto& slot = F->ah_slots[(size_t) s];
+                    if (slot.job_key >= 0 && slot.slot_gen == F->ah_gen && slot.job_il >= il) continue;
+                    const uint64_t st = slot.state.load(std::memory_order_seq_cst);
+                    const uint64_t ph = st & 3u;
+                    if (ph == 1u) continue;
+                    if (ph == 0u && slot.job_key >= 0) {
+                        if (!F->ah_try_retire(s, st >> 2, 3u)) continue;
+                    }
+                    if (slot.active_readers.load(std::memory_order_seq_cst) > 0) continue;
+                    as = s;
+                    F->ah_cursor = (s + 1) % F->ah_cap;
                     break;
                 }
-            if (rs < 0) {
-                ++F->ah_nofree;
-                continue;
+                if (as < 0) {
+                    ++F->ah_nofree;
+                    continue;
+                }
+                auto& slot = F->ah_slots[(size_t) as];
+                if (slot.rclass != cls || slot.rslot < 0) {
+                    if (slot.rclass >= 0 && slot.rslot >= 0) {
+                        if (slot.job_key >= 0 && F->ah_of[(size_t) slot.job_key] == as) F->ah_of[(size_t) slot.job_key] = -1;
+                        slot.job_key = -1;
+                        auto& Rold = F->rc[(size_t) slot.rclass];
+                        if (Rold.st[(size_t) slot.rslot] == FastState::kRLookahead) {
+                            Rold.st[(size_t) slot.rslot] = FastState::kRFree;
+                            Rold.key[(size_t) slot.rslot] = -1;
+                        }
+                        slot.rclass = -1;
+                        slot.rslot = -1;
+                    }
+                    int nfree = 0, pick = -1;
+                    for (int s2 = 0; s2 < R.n; ++s2) {
+                        if (R.st[(size_t) s2] == FastState::kRFree) {
+                            if (pick < 0) pick = s2;
+                            ++nfree;
+                        }
+                    }
+                    if (pick < 0 || nfree <= reserve) {
+                        ++F->ah_nofree;
+                        continue;
+                    }
+                    R.st[(size_t) pick] = FastState::kRLookahead;
+                    R.key[(size_t) pick] = -1;
+                    slot.rclass = cls;
+                    slot.rslot = pick;
+                }
+                const int old_k = slot.job_key;
+                if (old_k >= 0 && F->ah_of[(size_t) old_k] == as) F->ah_of[(size_t) old_k] = -1;
+                const uint64_t tag = ++F->ah_tag;
+                const uint64_t ep = (F->ah_tok_gen << 16) | (uint64_t) (la + 1);
+                slot.job_tag = tag;
+                slot.job_epoch_il = ep;
+                slot.job_il = la;
+                slot.job_e = e;
+                slot.job_key = key;
+                slot.job_nb = nb;
+                slot.job_rch = rch;
+                slot.job_depth = d;
+                slot.slot_gen = F->ah_gen;
+                slot.job_chunked = chunked;
+                slot.claimed.store(0u, std::memory_order_relaxed);
+                slot.ready.store(0u, std::memory_order_relaxed);
+                slot.next_j.store(0, std::memory_order_relaxed);
+                slot.live_ready_ptr.store(nullptr, std::memory_order_relaxed);
+                F->ah_of[(size_t) key] = as;
+                slot.state.store(tag << 2, std::memory_order_seq_cst);
+                F->ah_inflight.fetch_add(1, std::memory_order_relaxed);
+                ++F->ah_issued;
+                ++F->ah_issued_d[(size_t) d];
+                if (n_batch < 32) batch[n_batch++] = FastState::AhWork{as, tag, ep, nb, mg};
             }
-            R.key[(size_t) rs] = key;
-            R.st[(size_t) rs] = FastState::kRLoad;
-            F->ram_of[(size_t) key] = rs;
-            const uint64_t tag = ++F->ah_tag;
-            F->rload[(size_t) cls][(size_t) rs].store(tag << 2, std::memory_order_release);
-            F->ah_inflight.fetch_add(1, std::memory_order_relaxed);
-            ++F->ah_issued;
-            {
-                std::lock_guard<std::mutex> lk(F->ah_mu);
-                F->ah_q.push_back(FastState::AheadJob{cls, rs, la, e, tag});
-            }
-            queued = true;
         }
     }
-    if (queued) F->ah_cv.notify_all();
+    if (n_batch > 0 || release_demand) {
+        bool wake = false;
+        {
+            std::lock_guard<std::mutex> lk(F->ah_mu);
+            for (int b = 0; b < n_batch; ++b) {
+                auto pos = F->ah_active.end();
+                for (auto it = F->ah_active.begin(); it != F->ah_active.end(); ++it) {
+                    if (batch[b].epoch_il < it->epoch_il ||
+                        (batch[b].epoch_il == it->epoch_il && batch[b].margin > it->margin)) {
+                        pos = it;
+                        break;
+                    }
+                }
+                F->ah_active.insert(pos, batch[b]);
+            }
+            if (release_demand) F->ah_demand_active.store(false, std::memory_order_seq_cst);
+            wake = !F->ah_active.empty() && !F->ah_demand_active.load(std::memory_order_acquire);
+        }
+        if (wake) F->ah_cv.notify_all();
+    }
 }
 
-// the LOOKAHEAD reader threads: one queued expert at a time into the RAM slot the service thread claimed for it - unless
-// the route got there first and read it itself (the tag's phase moved on), or the slot was reused under a newer tag
+// Cooperative chunked lookahead workers: share the highest-priority predicted expert,
+// yielding on ah_demand_active and aborting stale layers at per-chunk granularity.
 void Glm5Model::fast_ahead_reader() {
     FastState* F = fast_;
     for (;;) {
-        FastState::AheadJob j;
+        int as = -1;
+        uint64_t tag = 0, ep = 0;
         {
             std::unique_lock<std::mutex> lk(F->ah_mu);
-            F->ah_cv.wait(lk, [&] { return F->ah_quit || !F->ah_q.empty(); });
-            if (F->ah_quit) return;
-            j = F->ah_q.front();
-            F->ah_q.erase(F->ah_q.begin());
+            for (;;) {
+                F->ah_cv.wait(lk, [&] {
+                    return F->ah_quit.load(std::memory_order_acquire) ||
+                           (!F->ah_demand_active.load(std::memory_order_acquire) && !F->ah_active.empty());
+                });
+                if (F->ah_quit.load(std::memory_order_acquire)) return;
+                const uint64_t cur_ep = F->ah_epoch_il.load(std::memory_order_acquire);
+                for (size_t idx = 0; idx < F->ah_active.size(); ) {
+                    const FastState::AhWork w = F->ah_active[idx];
+                    auto& slot = F->ah_slots[(size_t) w.slot];
+                    uint64_t st = slot.state.load(std::memory_order_acquire);
+                    if ((st >> 2) != w.tag || (st & 3u) >= 2u) {
+                        F->ah_active.erase(F->ah_active.begin() + (ptrdiff_t) idx);
+                        continue;
+                    }
+                    if (w.epoch_il <= cur_ep) {
+                        if (F->ah_try_retire(w.slot, w.tag, 3u))
+                            F->ah_aborted.fetch_add(1, std::memory_order_relaxed);
+                        F->ah_active.erase(F->ah_active.begin() + (ptrdiff_t) idx);
+                        continue;
+                    }
+                    if (slot.next_j.load(std::memory_order_relaxed) >= w.nb) {
+                        F->ah_active.erase(F->ah_active.begin() + (ptrdiff_t) idx);
+                        continue;
+                    }
+                    if ((st & 3u) == 0u) {
+                        uint64_t exp = (w.tag << 2) | 0u;
+                        if (!slot.state.compare_exchange_strong(exp, (w.tag << 2) | 1u,
+                                                                std::memory_order_seq_cst, std::memory_order_acquire)) {
+                            st = exp;
+                            if (st != ((w.tag << 2) | 1u)) {
+                                F->ah_active.erase(F->ah_active.begin() + (ptrdiff_t) idx);
+                                continue;
+                            }
+                        }
+                    }
+                    // Increment active_readers and re-check state before reading non-atomic slot fields.
+                    slot.active_readers.fetch_add(1, std::memory_order_seq_cst);
+                    if (slot.state.load(std::memory_order_seq_cst) != ((w.tag << 2) | 1u)) {
+                        slot.active_readers.fetch_sub(1, std::memory_order_seq_cst);
+                        F->ah_active.erase(F->ah_active.begin() + (ptrdiff_t) idx);
+                        continue;
+                    }
+                    as = w.slot;
+                    tag = w.tag;
+                    ep = w.epoch_il;
+                    break;
+                }
+                if (as >= 0) break;
+            }
         }
-        auto& ld = F->rload[(size_t) j.rclass][(size_t) j.rslot];
-        uint64_t want = j.tag << 2;
-        if (ld.compare_exchange_strong(want, (j.tag << 2) | 1u, std::memory_order_acq_rel)) {
-            uint8_t* blob = F->rc[(size_t) j.rclass].slot((size_t) j.rslot);
-            for (int role = 0; role < 3; ++role) fast_read_part(j.il, j.e, role, blob);
-            ld.store((j.tag << 2) | 2u, std::memory_order_release);
+        auto& slot = F->ah_slots[(size_t) as];
+        const int il = slot.job_il, e = slot.job_e, nb = slot.job_nb, rch = slot.job_rch;
+        const int cls = slot.rclass, rsl = slot.rslot;
+        const bool chunked = slot.job_chunked;
+        uint8_t* const buf = F->rc[(size_t) cls].slot((size_t) rsl);
+        const unsigned int full_mask = (nb >= 32) ? 0xffffffffu : ((1u << nb) - 1u);
+        for (;;) {
+            if (F->ah_quit.load(std::memory_order_acquire)) break;
+            if (F->ah_demand_active.load(std::memory_order_acquire)) break;
+            if (slot.state.load(std::memory_order_acquire) != ((tag << 2) | 1u)) break;
+            if (F->ah_epoch_il.load(std::memory_order_acquire) >= ep) {
+                if (F->ah_try_retire(as, tag, 3u)) F->ah_aborted.fetch_add(1, std::memory_order_relaxed);
+                break;
+            }
+            if (chunked) {
+                const int part = slot.next_j.fetch_add(1, std::memory_order_relaxed);
+                if (part >= nb) break;
+                const unsigned int bit = 1u << part;
+                if ((slot.claimed.fetch_or(bit, std::memory_order_acq_rel) & bit) != 0u) continue;
+                fast_read_part(il, e, part / rch, buf, part % rch, rch);
+                // Publish ready bit before checking live_ready_ptr (seq_cst pairs with fast_service).
+                const unsigned int prev_r = slot.ready.fetch_or(bit, std::memory_order_seq_cst);
+                if (unsigned int* rp = slot.live_ready_ptr.load(std::memory_order_seq_cst)) {
+                    reinterpret_cast<std::atomic<unsigned int>*>(rp)->fetch_or(bit, std::memory_order_release);
+                }
+                if ((prev_r | bit) == full_mask) {
+                    F->ah_try_retire(as, tag, 2u);
+                    break;
+                }
+            } else {
+                if (slot.next_j.fetch_add(1, std::memory_order_relaxed) != 0) break;
+                if ((slot.claimed.fetch_or(1u, std::memory_order_acq_rel) & 1u) != 0u) break;
+                for (int role = 0; role < 3; ++role) fast_read_part(il, e, role, buf);
+                slot.ready.store(1u, std::memory_order_seq_cst);
+                F->ah_try_retire(as, tag, 2u);
+                break;
+            }
         }
-        F->ah_inflight.fetch_sub(1, std::memory_order_relaxed);
+        slot.active_readers.fetch_sub(1, std::memory_order_seq_cst);
     }
 }
 
@@ -6983,17 +7659,12 @@ bool Glm5Model::fast_boundary(std::string& err) {
         const char* v = getenv("MAYA_GLM_TIER_GC");
         return v == nullptr || std::atoi(v) != 0;
     }();
+    if (F->ah_cap > 0) fast_ahead_quiesce();
     // (1)
     for (size_t c = 0; c < F->rc.size(); ++c) {
         auto& R = F->rc[c];
         for (int s = 0; s < R.n; ++s) {
-            if (R.st[(size_t) s] == FastState::kRLoad) {
-                // a LOOKAHEAD read nobody asked for yet: in the RAM tier once it landed
-                if ((F->rload[c][(size_t) s].load(std::memory_order_acquire) & 3u) == 2u) {
-                    R.st[(size_t) s] = FastState::kRHold;
-                    upd(F->rtab_key(R.key[(size_t) s]), (unsigned long long) (R.slot((size_t) s)));
-                }
-            } else if (R.st[(size_t) s] == FastState::kRRelease) {
+            if (R.st[(size_t) s] == FastState::kRRelease) {
                 const int key = R.key[(size_t) s];
                 if (key >= 0) {
                     upd(F->rtab_key(key), 0ull);
@@ -7187,9 +7858,8 @@ bool Glm5Model::fast_boundary(std::string& err) {
     }
     // (4) a few free RAM slots per class for the next token's disk reads (and its reads ahead); RAM-resident
     // mode plans no disk reads, so no residents are evicted to keep landing room either
-    static const char* kf = getenv("MAYA_GLM_RAM_FREE");
-    const int keep_free = F->ram_resident ? 0 : kf ? std::max(1, std::atoi(kf)) : F->ahead_read ? 12 : 4;
     for (auto& R : F->rc) {
+        const int keep_free = glmfast::ram_keep_free(*F, R);
         int nfree = 0;
         for (char c : R.st) nfree += c == FastState::kRFree;
         while (nfree < keep_free) {
@@ -7536,7 +8206,8 @@ bool Glm5Model::fast_boundary(std::string& err) {
                 if (r != 0ull) {
                     const auto it = F->tv_rmap[c].find(r);
                     const int s = it == F->tv_rmap[c].end() ? R.n : it->second;
-                    if (s >= R.n || R.key[(size_t) s] != (int) k || R.st[(size_t) s] == FastState::kRFree) stale = s;
+                    if (s >= R.n || R.key[(size_t) s] != (int) k || R.st[(size_t) s] == FastState::kRFree ||
+                        R.st[(size_t) s] == FastState::kRLookahead) stale = s;
                     else split = F->ram_of[k] != s;
                 }
                 split_now += split;
@@ -7799,8 +8470,14 @@ bool Glm5Model::fast_moe(int il, bool& pf_pending, std::string& err, bool cpu_wa
     const float* ah_bias[gf::kAhead] = {nullptr, nullptr, nullptr, nullptr};
     for (int d = 0; d < F->n_ahead && il + 1 + d < l1_ && F->L[(size_t) il + 1 + d].moe && nj < gf::kMaxMvJobs; ++d) {
         const auto& La = F->L[(size_t) il + 1 + d];
-        j[nj++] = {La.router_w, nullptr, F->x, F->alog + (size_t) d * g.n_expert, nullptr, 1.0f, La.router_type,
-                   g.n_embd, g.n_expert};
+        if (F->ah_pred_slab != nullptr && d < F->ah_pred_depths &&
+            (size_t) il < F->ah_pred_w.size() && F->ah_pred_w[(size_t) il][(size_t) d] != nullptr) {
+            j[nj++] = {F->ah_pred_w[(size_t) il][(size_t) d], F->xq, F->x, F->alog + (size_t) d * g.n_expert,
+                       F->ah_pred_b[(size_t) il][(size_t) d], 1.0f, F->ah_pred_type, g.n_embd, g.n_expert};
+        } else {
+            j[nj++] = {La.router_w, nullptr, F->x, F->alog + (size_t) d * g.n_expert, nullptr, 1.0f, La.router_type,
+                       g.n_embd, g.n_expert};
+        }
         ah_bias[d] = La.router_bias;
         ++n_ah;
     }
@@ -7811,6 +8488,22 @@ bool Glm5Model::fast_moe(int il, bool& pf_pending, std::string& err, bool cpu_wa
                                                                j[0].n_out, j[0].n_in, 1, s);
 #endif
     if (!router_done && !gf::mv(j, nj, s)) { err = "glm fast: router / shared expert"; return false; }
+    if (F->ah_dump_f != nullptr && il != mtp_il_ && il >= l0_ && il < l1_ && F->ah_dump_tok < F->ah_dump_max) {
+        if (F->ah_dump_last_il >= 0 && il <= F->ah_dump_last_il) ++F->ah_dump_tok;
+        F->ah_dump_last_il = il;
+        if (F->ah_dump_tok < F->ah_dump_max) {
+            cudaStreamSynchronize(s);
+            cudaMemcpy(F->ah_dump_xh.data(), F->x, (size_t) g.n_embd * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(F->ah_dump_rh.data(), F->rlog, (size_t) g.n_expert * sizeof(float), cudaMemcpyDeviceToHost);
+            for (int i = 0; i < g.n_embd; ++i) F->ah_dump_x16[(size_t) i] = ggml_fp32_to_fp16(F->ah_dump_xh[(size_t) i]);
+            for (int i = 0; i < g.n_expert; ++i) F->ah_dump_r16[(size_t) i] = ggml_fp32_to_fp16(F->ah_dump_rh[(size_t) i]);
+            struct MyadRecHdr { uint32_t tok_idx; uint16_t il, flags; };
+            const MyadRecHdr rh = {F->ah_dump_tok, (uint16_t) il, 0u};
+            std::fwrite(&rh, sizeof(rh), 1, F->ah_dump_f);
+            std::fwrite(F->ah_dump_x16.data(), sizeof(uint16_t), (size_t) g.n_embd, F->ah_dump_f);
+            std::fwrite(F->ah_dump_r16.data(), sizeof(uint16_t), (size_t) g.n_expert, F->ah_dump_f);
+        }
+    }
     if (F->prof_on) F->mark("router_shexp_mv");
     moe_defer_wait_ = !cpu_wait;
     const bool ok = fast_moe_experts(il, {F->x, F->xq, F->rlog, F->sh_g, F->sh_u, F->ffn}, pred, n_ah, ah_bias,
@@ -8066,9 +8759,9 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
     float* Rc = state_;
     float* Ro = state_ + (int64_t) g.hc * g.n_embd;
     // the decode layers as CUDA graphs (kda_graph_wanted): a graphs=0 request, the spec gate, profiling, dumps,
-    // prefetch, lookahead and the DFlash capture launch directly; so does an engine whose capture once failed
+    // prefetch, lookahead dumps and the DFlash capture launch directly; so does an engine whose capture once failed
     bool graphs = kda_graph_wanted() && (!tp_on() || tp_p2p_on()) && !F->kda_graph_broken && (F->win.pipe_t < 8) && !F->spec_gate &&
-                  !F->prof_on && !dumps && F->max_pf == 0 && F->n_ahead == 0 &&
+                  !F->prof_on && !dumps && F->max_pf == 0 && F->ah_dump_f == nullptr &&
                   getenv("GLM_DUMP_H") == nullptr && glmknob::get(glmknob::GraphsOff, 0) == 0;
     // the route kernel's per-request arguments, in the graphs' key (fast_moe_route reads the same values)
     const int key_pm = glmknob::get(glmknob::PromoteMin, -1);

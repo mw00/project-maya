@@ -718,7 +718,10 @@ public:
     // gate / up / down of one expert from the shards (or its chunk-th of n_chunks pieces)
     void fast_read_part(int il, int e, int role, uint8_t* blob, int chunk = 0, int n_chunks = 1);
     void fast_read_expert_x3(int il, int e, uint8_t* blob);   // a whole EXL3 expert in as few reads as it allows
-    void fast_ahead_route(int il, const int* ids, unsigned int miss, const short (*ahead)[8]);   // LOOKAHEAD
+    int fast_read_chunks() const;
+    void fast_ahead_quiesce();
+    void fast_ahead_route(int il, const int* ids, unsigned int miss, const short (*ahead)[8],
+                          const uint8_t (*ahead_margin)[8], bool release_demand);   // cooperative lookahead
     void fast_ahead_reader();
     bool fast_boundary(std::string& err);                  // between tokens: apply finished promotions
     // a route's host bookkeeping (counts, ticks, the slots its promotions and prefetches filled; F->mu held): at once,
