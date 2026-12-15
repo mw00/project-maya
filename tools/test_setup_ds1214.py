@@ -158,8 +158,9 @@ class DeepSeek1214ManifestAndPins(unittest.TestCase):
         """1214's refusal-direction file: a pin slot of its own, filled by fill_ds1214_pins.py when the file is on the
         Hub (then maya.ablate_pin pins its download), its placeholders kept while it is not (no ablation offered, no
         failed setup, no "missing" error)."""
-        name = "DeepSeek-V4.1-Flash-1214-refusal-direction.gguf"
+        name = "DeepSeek-V4.1-Flash-1214-refusal-direction.bin"   # (its Hub name: .bin; saved locally as .gguf)
         man = json.loads(maya.DS4_1214_MANIFEST.read_text(encoding="utf-8"))
+        self.assertEqual(maya.ABLATE_HUB_NAMES, {"deepseek-1214": name})
         self.assertEqual((man["ablate"]["repo"], man["ablate"]["folder"]),
                          ("peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF", "refusal-directions"))
         self.assertEqual(maya.ABLATE_DIRECTIONS["deepseek-1214"][1], man["ablate"]["repo"])

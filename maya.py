@@ -5739,6 +5739,10 @@ ABLATE_DIRECTIONS = {"glm": ("GLM-5.3-Flash", "peasantsmith/GLM-5.3-Flash-Maya-G
                      "ik2": ("Inkling-2-Mini", "peasantsmith/Inkling-2-Mini-Maya-GGUF"),
                      "qwen4moe": ("Qwen4-35B-A3B", "peasantsmith/Qwen4-35B-A3B-Maya-GGUF")}
 ABLATE_DIR = "refusal-directions"
+# A direction file's name on the Hub where it is not its local name: DeepSeek-V4.1-Flash-1214's is stored as .bin (the
+# same bytes, a GGUF by content) so the Hub's model box keeps describing the model, not the control vector (the owner's
+# Hub rule, 15 Dec 2026); saved locally as <model>-refusal-direction.gguf like every other.  The older repos keep .gguf
+ABLATE_HUB_NAMES = {"deepseek-1214": "DeepSeek-V4.1-Flash-1214-refusal-direction.bin"}
 ABLATE_MAX_BYTES = 1 << 20
 
 
@@ -5770,9 +5774,10 @@ def fetch_ablate_direction(key: str, models: Path) -> Path | None:
     dst = models / ABLATE_DIR / name
     part = dst.with_name(name + ".part")
     why = ""
-    pin = ablate_pin(key, name)
+    hub = ABLATE_HUB_NAMES.get(key, name)              # (its name on the Hub: 1214's .bin)
+    pin = ablate_pin(key, hub)
     if pin is not None:   # (a pinned file - Inkling's, once its manifest names the revision: that revision, its size and sha256)
-        got = _fetch_ablate_file(hf_url(repo, pin[0], ABLATE_DIR, name), dst, part, model, repo, name, pin[1:])
+        got = _fetch_ablate_file(hf_url(repo, pin[0], ABLATE_DIR, hub), dst, part, model, repo, name, pin[1:])
         if got is True:
             return dst
         why = got
@@ -5782,7 +5787,7 @@ def fetch_ablate_direction(key: str, models: Path) -> Path | None:
         return None
     # the file sits in the repo's refusal-directions/ folder (at the repo's top the Hub took it for the model and showed
     # its few thousand values as the parameter count); a repo that still has it at the top is read there
-    for url in (hf_url(repo, "main", ABLATE_DIR, name), hf_url(repo, "main", "", name)):
+    for url in (hf_url(repo, "main", ABLATE_DIR, hub), hf_url(repo, "main", "", hub)):
         got = _fetch_ablate_file(url, dst, part, model, repo, name)
         if got is True:
             return dst
