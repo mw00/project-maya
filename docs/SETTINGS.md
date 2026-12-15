@@ -2159,13 +2159,22 @@ start without it only as they do whenever experts move between the CPU lane and 
 
 | Setting | Default | Effect |
 |---|---|---|
-| `MAYA_DS4_TPS` | off (`0`) | `1`: the split above. `2`: every CPU-lane expert of a decode request to the pair (tests: on the measured machine no faster than the CPU lane alone - the split is what pays). Needs an EXL3 pack with `DS4_EXL3_PACKED_HOST=1` (the members' GPU-ready parts in each host slot), the CPU lane's experts copied into RAM (`--mmap-experts off`, or `auto` where it copies them all) and pinned (`--prefill-chunk` above 0, and the OS lets them all be locked), GPUs that can use the pinned pages' host addresses, a CUDA build, and no helper GPU, lane parity or RAM store: otherwise the load stops and says which. The DSpark drafter's blocks (on one GPU) are never streamed |
-| `MAYA_DS4_TPS_GPU_MS` | `0.27` | a streamed expert's time on the pair, ms (each member reads its half over its own link: 6.7 MB at ~26 GB/s on PCIe 4.0 x16) |
+| `MAYA_DS4_TPS` | off (`0`) | `1`: the split above. `2`: every CPU-lane expert of a decode request to the pair (tests: on the measured machine no faster than the CPU lane alone - the split is what pays). Needs `--tp 2`; an EXL3 pack with `DS4_EXL3_PACKED_HOST=1` (the members' GPU-ready parts in each host slot) or a GGUF (below), the CPU lane's experts copied into RAM (`--mmap-experts off`, or `auto` where it copies them all) and pinned (`--prefill-chunk` above 0, and the OS lets them all be locked), GPUs that can use the pinned pages' host addresses, a CUDA build, and no helper GPU, lane parity or RAM store: otherwise the load stops and says which. The DSpark drafter's blocks (on one GPU) are never streamed |
+| `MAYA_DS4_TPS_GPU_MS` | `0.27` | a streamed expert's time on the pair, ms; a GGUF's, unset: timed at the load (EXL3: each member reads its half over its own link: 6.7 MB at ~26 GB/s on PCIe 4.0 x16) |
+| `MAYA_DS4_TPS_SLOTS` | `8` | (a GGUF) the staging slots a member holds, so the experts a request streams at most (1-32); each takes one member's part of an expert of its VRAM |
 | `MAYA_DS4_TPS_CPU_MS` | `0.26` | the CPU lane's time for one expert of one token to start with, ms; then learned from the lane's own calls |
 | `MAYA_DS4_TPS_REPORT_S` | `60` | at most this often while decoding, a `ds4 TPS:` line on stderr: requests, CPU-lane experts, how many streamed, the lane's time a call and a single-token expert |
 | `MAYA_DS4_TPS_VRAM_OVERLAP` | off (`0`) | `1`: initializes `tps_take`'s GPU-side baseline `G` to `base + n_vram_ex * ex` (counting unique VRAM-resident experts routed in the layer) instead of `0`, so the pair does not take an extra serial PCIe pull when the CPU lane can finish that expert in the shadow of the GPU's VRAM experts. Most helpful when VRAM hit rate is high (e.g., paired with `MAYA_DS4_KV_GROW=1` in #1615) and on `--parallel 2` windows |
 | `MAYA_DS4_TPS_VRAM_BASE_US` | `30` | fixed GPU VRAM-expert path floor credited when `MAYA_DS4_TPS_VRAM_OVERLAP=1`, microseconds |
 | `MAYA_DS4_TPS_VRAM_EX_US` | `6.0` | per-unique-VRAM-expert GPU time credited when `MAYA_DS4_TPS_VRAM_OVERLAP=1`, microseconds |
+
+**A GGUF pack** (`--tp 2`; `MAYA_DS4_TP_GGUF_UNEVEN=1` where `n_ff` does not split evenly in the experts' blocks) has no
+GPU-ready halves in RAM: the CPU lane reads each expert's one copy as the file lays it out. A member's part of it is a
+run of the gate's and the up's rows and a few blocks of every row of the down. Each member gathers the streamed experts'
+parts itself, straight from the pinned copies, into its staging slots, and its window's kernels read them there as VRAM
+experts; the copies and the CPU lane's rows stay as they are. `ds4_tps_test` checks the gathered bytes against the
+engine's own cut for IQ1_S / IQ1_M, IQ2_XXS / IQ2_S, IQ3_XXS / IQ3_S, Q4_K and MXFP4 experts, both members' parts of an
+uneven split; on PCIe 4.0 x16 it runs at 24-25.6 GB/s.
 
 If a member waits 5 s for a publication it gives up: that window goes without the streamed experts. The service thread
 then streams nothing more for the rest of the run and logs `MAYA_DS4_TPS: a GPU gave up waiting`.
@@ -2181,6 +2190,15 @@ DeepSeek-V4.1-Flash EXL3 2.9 bpw at `--tp 2 --parallel 2` with DSpark:
 - **16-token verify windows:** 56-65% faster.
 - **Quality:** KL divergence against the same start without it is 0.0142 nats, equal to that start's own pass-to-pass
   floor (0.0142).
+
+The same machine with a GGUF, DeepSeek-V4.1-Flash-1214 unsloth UD-IQ3_XXS (10.6K of 15.5K experts on the CPU lane), and
+`MAYA_DS4_TPS_VRAM_OVERLAP=1`; 1,500 greedy tokens an answer, fresh starts, without it (4 starts) and with it (3):
+- **Four short prompts:** decode 56.5 -> 60.7 tok/s (+7%). **Two prompts of 114K and 126K tokens:** 59.5 -> 61.9
+  (+4%). **Two requests at once** (26K and 31K): 36.6 -> 40.3 a request (+10%). Prompt reading unchanged.
+- The gain is smaller than EXL3's because the lane is faster: 0.20 ms an IQ3_XXS expert on 22 threads, against 0.26 ms
+  for an EXL3 one; about a third of its experts stream.
+- Each position's logits over 2,048 tokens: KL 0.0149-0.0167 against a start without it, whose own two passes differ by
+  0.0160 (which experts the CPU lane computes moves from pass to pass).
 
 `ds4_tps_bench` measures the premise on one machine:
 - the link's DMA, SM-copy and in-place read rates for a half-expert;

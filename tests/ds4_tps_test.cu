@@ -7,7 +7,11 @@
 //     (plan 0, pick < k) take an address, a VRAM entry or a pick past k never does; a publication after the take
 //     started is waited for; a ring slot still holding an older request is never read; and when nothing is published
 //     the take gives up after its wait, raises the flag and leaves the plan as it was.
-// Below sm_80 it skips (a SKIP line, exit 0).
+//  3. a GGUF's experts: the take's list and tps::part_fetch - a member's part of each streamed expert, gathered from the
+//     expert's one copy in pinned memory (the gate's and the up's rows, a few blocks of every row of the down) into its
+//     staging slot - give the bytes the engine's own cut of the expert gives, for each block size of the GGUF types,
+//     both members' parts of an uneven and an even split, and write nothing outside a slot's part; with the link's rate.
+// 1 needs the EXL3 window kernels: below sm_80 it is skipped (a SKIP line).
 //
 //   cmake --build build --target ds4_tps_test && build/ds4_tps_test
 #include "../src/ds4/ds4_tps.cuh"
@@ -220,6 +224,107 @@ void test_exact(int T, const int k2[3], tps::Pull* ring, unsigned* bad) {
     for (void* p : {(void*) d_w, (void*) d_x, (void*) d_sh, (void*) d_ref, (void*) d_plan}) CK(cudaFree(p));
 }
 
+// 3. the gather: DeepSeek-V4.1-Flash's experts (5120 x 2304) in blocks of `bb` bytes a `bv` values (the down's: db)
+void test_gather(const char* name, int bb, int db, int bv, tps::Pull* ring, unsigned* bad) {
+    const int DE = 5120, DF = 2304, NX = 5, T = 4, k = 6, NE = T * 8;
+    const size_t gr = (size_t) DE / bv * bb, dr = (size_t) DF / bv * db;
+    const size_t off[3] = {0, a256((size_t) DF * gr), 2 * a256((size_t) DF * gr)}, blob = off[2] + a256((size_t) DE * dr);
+    const size_t hb = (blob * NX + 4095) & ~(size_t) 4095;
+    uint8_t* host = (uint8_t*) std::aligned_alloc(4096, hb);
+    for (size_t i = 0; i < hb / 8; ++i) ((uint64_t*) host)[i] = g_rng();
+    CK(cudaHostRegister(host, hb, cudaHostRegisterPortable));
+    void* hdev = nullptr;
+    CK(cudaHostGetDevicePointer(&hdev, host, 0));
+    int dev = 0, sms = 0;
+    CK(cudaGetDevice(&dev));
+    CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+    unsigned long long* list = nullptr;
+    CK(cudaMalloc(&list, (1 + tps::kStage) * 8));
+    const int parts[4][2] = {{0, 1280}, {1280, 1024}, {0, 1024}, {1024, 1280}};
+    for (const auto& pt : parts) {
+        const int f0 = pt[0], fn = pt[1];
+        tps::PartMats m;
+        size_t at = 0;
+        for (int r = 0; r < 2; ++r) {
+            m.src[r] = off[r] + (size_t) f0 * gr;
+            m.dst[r] = at;
+            m.run[r] = (size_t) fn * gr;
+            at += a256(m.run[r]);
+        }
+        m.dr = dr;
+        m.dh = (size_t) fn / bv * db;
+        m.src[2] = off[2] + (size_t) f0 / bv * db;
+        m.dst[2] = at;
+        m.rows = DE;
+        m.unit = tps::part_unit(m);
+        const size_t part = at + a256((size_t) DE * m.dh), stride = part + 256;   // (a guard after each slot)
+        uint8_t* slots = nullptr;
+        CK(cudaMalloc(&slots, stride * NX));
+        CK(cudaMemset(slots, 0xA5, stride * NX));
+        std::vector<uint8_t> want(stride * NX, 0xA5);
+        for (int i = 0; i < NX; ++i) {
+            const uint8_t* s = host + (size_t) ((i * 3 + 1) % NX) * blob;
+            uint8_t* d = want.data() + (size_t) i * stride;
+            for (int r = 0; r < 2; ++r) std::memcpy(d + m.dst[r], s + m.src[r], m.run[r]);
+            for (int row = 0; row < DE; ++row) std::memcpy(d + m.dst[2] + row * m.dh, s + m.src[2] + row * dr, m.dh);
+        }
+        // the publication: every host entry's slot in src, the copies in stage
+        static unsigned seq = 200;
+        ++seq;
+        tps::Pull& P = ring[seq % 64];
+        std::memset(&P, 0, sizeof(P));
+        P.n_stage = NX;
+        std::vector<unsigned long long> plan((size_t) NE, 0ull), after((size_t) NE, 0ull);
+        for (int i = 0; i < NX; ++i) P.stage[i] = (unsigned long long) ((uint8_t*) hdev + (size_t) ((i * 3 + 1) % NX) * blob);
+        for (int t = 0; t < T; ++t)
+            for (int i = 0; i < k; ++i) {
+                const unsigned long long a = (unsigned long long) (slots + (size_t) ((t + i) % NX) * stride);
+                P.src[t * 8 + i] = after[(size_t) t * 8 + i] = a;
+            }
+        std::atomic_thread_fence(std::memory_order_release);
+        *(volatile unsigned*) &P.seq = seq;
+        unsigned long long* d_plan = dev_copy(plan);
+        *bad = 0;
+        tps::take(ring, 64, seq, d_plan, T, k, bad, 0, 1000000000ull, list);
+        tps::part_fetch(list, slots, stride, m, sms, 0);
+        CK(cudaDeviceSynchronize());
+        std::vector<uint8_t> got(stride * NX);
+        CK(cudaMemcpy(got.data(), slots, got.size(), cudaMemcpyDeviceToHost));
+        std::vector<unsigned long long> pl((size_t) NE);
+        CK(cudaMemcpy(pl.data(), d_plan, (size_t) NE * 8, cudaMemcpyDeviceToHost));
+        // (a run's 256-byte padding keeps the guard's bytes in both)
+        const bool same = std::memcmp(got.data(), want.data(), got.size()) == 0;
+        double best = 1e30;
+        for (int rep = 0; rep < 9; ++rep) {
+            const auto t0 = std::chrono::steady_clock::now();
+            tps::part_fetch(list, slots, stride, m, sms, 0);
+            CK(cudaDeviceSynchronize());
+            best = std::min(best, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        }
+        // every pick in VRAM: no wait, and an empty list - nothing is fetched
+        for (auto& v : plan) v = 0x1000ull;
+        CK(cudaMemcpy(d_plan, plan.data(), (size_t) NE * 8, cudaMemcpyHostToDevice));
+        CK(cudaMemset(slots, 0x5A, stride * NX));
+        tps::take(ring, 64, seq + 1000, d_plan, T, k, bad, 0, 1000000000ull, list);
+        tps::part_fetch(list, slots, stride, m, sms, 0);
+        CK(cudaDeviceSynchronize());
+        CK(cudaMemcpy(got.data(), slots, got.size(), cudaMemcpyDeviceToHost));
+        bool idle = *bad == 0;
+        for (uint8_t v : got) idle = idle && v == 0x5A;
+        char what[160], det[120];
+        std::snprintf(what, sizeof what, "%s: FFN [%d, %d), the down's rows %zu of %zu bytes (writes of %d)", name, f0, f0 + fn,
+                      m.dh, dr, m.unit);
+        const double mb = (double) (m.run[0] + m.run[1] + (size_t) DE * m.dh) / 1e6;
+        std::snprintf(det, sizeof det, "%.2f MB an expert in %.3f ms, %.1f GB/s", mb, best / NX, mb * NX / best);
+        report(what, same && pl == after && idle, det);
+        CK(cudaFree(d_plan));
+        CK(cudaFree(slots));
+    }
+    CK(cudaFree(list));
+    CK(cudaHostUnregister(host));
+    std::free(host);
+}
+
 std::vector<unsigned long long> get(const unsigned long long* d, int n) {
     std::vector<unsigned long long> v((size_t) n);
     CK(cudaMemcpy(v.data(), d, (size_t) n * 8, cudaMemcpyDeviceToHost));
@@ -306,22 +411,28 @@ int main() {
     // (below sm_80 the window's EXL3 kernels are not the ones TPS runs: this test's widths, under 4096, take v1.1.8's
     //  kernels there (exl3.cu, EXL3_LEGACY_MOE), and on a V100 they stopped with an illegal memory access in
     //  win_experts on the all-VRAM reference window - TPS is measured on sm_89 only)
-    if (pr.major < 8) {
-        std::printf("ds4_tps_test: SKIP - the EXL3 window kernels need sm_80 or newer (this GPU: %s, sm_%d%d)\n", pr.name,
-                    pr.major, pr.minor);
-        return 0;
-    }
     std::printf("ds4_tps_test on %s (host pointers usable for registered pages: %d)\n", pr.name, host_ptr);
     tps::Pull* ring = nullptr;
     unsigned* bad = nullptr;
     CK(cudaHostAlloc((void**) &ring, sizeof(tps::Pull) * 64, cudaHostAllocMapped | cudaHostAllocPortable));
     CK(cudaHostAlloc((void**) &bad, 64, cudaHostAllocMapped | cudaHostAllocPortable));
     std::memset(ring, 0, sizeof(tps::Pull) * 64);
-    std::printf("exactness (the engine's grouping and window kernels):\n");
-    const int k3[3] = {6, 6, 6}, k24[3] = {4, 4, 8}, k43[3] = {8, 8, 6};
-    for (int T : {1, 4, 16}) test_exact(T, k3, ring, bad);
-    test_exact(4, k24, ring, bad);
-    test_exact(16, k43, ring, bad);
+    if (pr.major < 8) {
+        std::printf("exactness: SKIP - the EXL3 window kernels need sm_80 or newer (this GPU: sm_%d%d)\n", pr.major, pr.minor);
+    } else {
+        std::printf("exactness (the engine's grouping and window kernels):\n");
+        const int k3[3] = {6, 6, 6}, k24[3] = {4, 4, 8}, k43[3] = {8, 8, 6};
+        for (int T : {1, 4, 16}) test_exact(T, k3, ring, bad);
+        test_exact(4, k24, ring, bad);
+        test_exact(16, k43, ring, bad);
+    }
+    std::printf("a GGUF's parts (tps::take's list and tps::part_fetch, 5 experts):\n");
+    test_gather("IQ3_XXS, down IQ3_S", 104, 110, 256, ring, bad);
+    test_gather("IQ3_XXS", 104, 104, 256, ring, bad);
+    test_gather("IQ2_XXS, down IQ2_S", 66, 82, 256, ring, bad);
+    test_gather("IQ1_S, down IQ1_M", 50, 56, 256, ring, bad);
+    test_gather("Q4_K", 144, 144, 256, ring, bad);
+    test_gather("MXFP4", 17, 17, 32, ring, bad);
     std::printf("protocol (tps::take with the service thread's publications):\n");
     test_protocol(ring, bad);
     CK(cudaFreeHost(ring));
