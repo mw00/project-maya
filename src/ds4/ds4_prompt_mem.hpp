@@ -123,6 +123,30 @@ inline uint64_t uma_free(uint64_t driver_free, uint64_t total, uint64_t mem_avai
     return std::min(std::max(driver_free, mem_available - headroom), std::max(total, driver_free));
 }
 
+// ---- an integrated GPU's room (Linux, AMD APU / HIP): the driver's free figure is the GTT limit (often nearly all of
+// RAM), ignoring what the OS, tmpfs, pinned host buffers and other programs hold in the same RAM.  Keep headroom
+// (max(8 GiB, 10% of RAM), or override_gib when >= 0) free in MemAvailable and cap the driver figure by what remains
+inline uint64_t uma_headroom(uint64_t ram_total, double override_gib = -1.0) {
+    if (override_gib >= 0.0) return (uint64_t) (override_gib * 1073741824.0);
+    if (ram_total == 0 || ram_total == ~uint64_t{0}) return uint64_t{8} << 30;
+    return std::max<uint64_t>(uint64_t{8} << 30, ram_total / 10);
+}
+inline uint64_t uma_cap_free(uint64_t driver_free, uint64_t mem_available, uint64_t headroom) {
+    if (mem_available == ~uint64_t{0}) return driver_free;
+    const uint64_t room = mem_available > headroom ? mem_available - headroom : 0;
+    return std::min(driver_free, room);
+}
+
+// ---- mid-load expert arena fallback: how many slots of unit_bytes still fit in free_now while keeping reserve_bytes
+// free; always strictly less than planned_slots so a retry after an allocation failure never asks for the same size
+inline int shrink_slots_to_fit(int planned_slots, size_t unit_bytes, uint64_t free_now, uint64_t reserve_bytes) {
+    if (planned_slots <= 1 || unit_bytes == 0) return 0;
+    const uint64_t avail = free_now > reserve_bytes ? free_now - reserve_bytes : 0;
+    const uint64_t fit = avail / unit_bytes;
+    if (fit >= (uint64_t) planned_slots) return planned_slots / 2;
+    return (int) fit;
+}
+
 // ---- #794 (Windows, NVIDIA, several GPUs): with the CPU lane's RAM copies pinned (cp_pin) every GPU read "0 MiB
 // free" after the load and the first request failed with out of memory on CUDA0; without the pin (DS4_COPY_PIN=0) the
 // same load had ~1.4 GB free on each GPU and ran.  pre / post: a GPU's free VRAM in MiB just before and just after the

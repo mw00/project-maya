@@ -136,6 +136,34 @@ int main() {
         CHECK(d::uma_free(55 * GiB, tot, 5 * GiB, head) == 55 * GiB);      // (less than the headroom)
         CHECK(d::uma_free(55 * GiB, 100 * GiB, 200 * GiB, head) == 100 * GiB);
     }
+    {   // Linux AMD APU unified-memory headroom and cap: never promise more than MemAvailable - headroom
+        const uint64_t GiB = 1ull << 30, unknown = ~uint64_t{0};
+        CHECK(d::uma_headroom(64 * GiB) == 8 * GiB);        // (floor: 8 GiB on 64 GB)
+        CHECK(d::uma_headroom(128 * GiB) == 128 * GiB / 10);
+        CHECK(d::uma_headroom(192 * GiB) == 192 * GiB / 10);
+        CHECK(d::uma_headroom(unknown) == 8 * GiB);
+        CHECK(d::uma_headroom(192 * GiB, 0.0) == 0);        // (explicit 0 headroom)
+        CHECK(d::uma_headroom(192 * GiB, 16.0) == 16 * GiB);
+        const uint64_t h192 = d::uma_headroom(192 * GiB);
+        // driver reports 176 GiB GTT free, but MemAvailable is 148 GiB (desktop/tmpfs/pinned): cap to 148 - 19.2
+        CHECK(d::uma_cap_free(176 * GiB, 148 * GiB, h192) == 148 * GiB - h192);
+        // driver reports less than MemAvailable - headroom (GTT limit or existing GPU use): keep driver figure
+        CHECK(d::uma_cap_free(60 * GiB, 148 * GiB, h192) == 60 * GiB);
+        // MemAvailable below headroom -> 0 (never underflow)
+        CHECK(d::uma_cap_free(176 * GiB, 10 * GiB, h192) == 0);
+        // MemAvailable unknown -> driver figure unchanged
+        CHECK(d::uma_cap_free(176 * GiB, unknown, h192) == 176 * GiB);
+    }
+    {   // mid-load expert arena fallback: shrinks strictly below planned_slots to what fits beside reserve
+        const uint64_t MiB = 1ull << 20;
+        const size_t unit = 6750000;   // (~6.44 MiB per expert, Maya-XS)
+        CHECK(d::shrink_slots_to_fit(384, unit, 1068 * MiB, 1024 * MiB) == (int) ((44 * MiB) / unit));
+        CHECK(d::shrink_slots_to_fit(384, unit, 900 * MiB, 1024 * MiB) == 0);     // (below reserve -> CPU lane)
+        CHECK(d::shrink_slots_to_fit(384, unit, 4000 * MiB, 1024 * MiB) == 192);  // (fragmentation -> halve)
+        CHECK(d::shrink_slots_to_fit(1, unit, 4000 * MiB, 1024 * MiB) == 0);      // (1 slot fails -> 0)
+        CHECK(d::shrink_slots_to_fit(0, unit, 4000 * MiB, 1024 * MiB) == 0);
+        CHECK(d::shrink_slots_to_fit(384, 0, 4000 * MiB, 1024 * MiB) == 0);
+    }
     {   // #794: the pin took a GPU's room - near empty after it, or its free read failed after a good one
         CHECK(d::pin_took_vram(1412, 0, 256));       // (the reports: ~1.4 GB free without the pin, 0 with it)
         CHECK(d::pin_took_vram(1412, -1, 256));      // (the read failed after the pin)
