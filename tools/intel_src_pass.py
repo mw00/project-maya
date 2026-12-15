@@ -499,7 +499,7 @@ KEEP_AMD.update({
                                (3558, "// (the device's arch once a device"), (4152, "const int fast = T <= 4096 ? 1 : 0;"),
                                (4728, '#include "hy4_rdna.inc"')),
     "src/hy4/hy4_kernels.cuh": ((363, "/// Native RDNA3/4 WMMA FP16 and FP32 GEMMs"),),
-    "src/hy4/hy4_model.cu": ((639, "return e == nullptr || std::atoi(e) != 0;"), (2054, "return e == nullptr || std::atoi(e) != 0;"),
+    "src/hy4/hy4_model.cu": ((639, "return e == nullptr || std::atoi(e) != 0;"), (2054, 'const char* e = std::getenv("HY4_LAT16");'),
                              (3589, "const bool pf_amd_auto ="), (3706, "if (pf_amd_auto && std::strncmp("),
                              (8287, "gp.pf_tiles != nullptr) {")),
     "src/hy4/hy4_vision.cu": ((410, "if (!blas) {"), (439, "use_blas = k::hip_blas_ok();"), (731, "if (!blas) {"),

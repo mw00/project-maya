@@ -539,9 +539,9 @@ struct Gpu {
     const float* x16_made = nullptr;
     size_t x16_ld = 0;
     int x16_T = 0, x16_k = 0;
-    // (HY4_LAT16: a prompt chunk's latent rows in F16, made once a layer for the experts' gate / up sets - lat16_cur
-    //  this layer's while its sets run, else nullptr)
-    uint16_t* lat16 = nullptr;
+    // (HY4_LAT16: a prompt chunk's latent rows in F16, made once a layer for the experts' gate / up sets: in xh16 -
+    //  no GEMM runs on this GPU's stream between the layer's first set and its last -, this while the sets run, else nullptr)
+    uint16_t* lat16 = nullptr;   // (its own buffer, where lat16_own)
     const uint16_t* lat16_cur = nullptr;
     size_t wband_n = 0;   // (values)
     // (HY4_ATTN_SUB: a layer's dense matrices decoded to F16 once for its sub-chunks - Impl::wc_get)
@@ -2074,17 +2074,28 @@ struct Model::Impl {
     int sparse_frac = 75;
     const bool sparse_stat = std::getenv("HY4_SPARSE_STAT") != nullptr;
     std::atomic<long long> sp_st[4] = {};   // (sub-batches taken, their rows, not taken, the most rows)
-    // HY4_LAT16=1: a prompt chunk's latent rows rounded to F16 once a layer for the routed experts' gate / up sets
+    // HY4_LAT16: a prompt chunk's latent rows rounded to F16 once a layer for the routed experts' gate / up sets
     // (their tensor-core tiles then load 8 values at once instead of rounding the F32 rows themselves - the same
-    // bits), a Tc x n_lat F16 buffer more a GPU.  Not with tensor parallel.  Off by default
+    // bits).  Not with tensor parallel.  On but with Intel (not measured, off).  NVIDIA: in the GEMMs' F16 rows (xh16: no
+    // buffer of its own), not with the helper split.  AMD, and NVIDIA with HY4_LAT16=1 where a helper split may be taken: a
+    // Tc x n_lat F16 buffer more a GPU (lat16), through which the helper split's rows reach the peer in F16 too
     const bool lat16_on = [] {
-        const char* e = std::getenv("HY4_LAT16");
 #if defined(MAYA_USE_HIP)
+        const char* e = std::getenv("HY4_LAT16");
         return e == nullptr || std::atoi(e) != 0;   // AMD: enables native RDNA3 WMMA expert prefill & FP16 helper wire
 #else
-        return e != nullptr && std::atoi(e) != 0;
+        return nv_switch("HY4_LAT16");
 #endif
     }();
+    bool lat16_own() const {
+        if (!kNvBuild) return lat16_on;
+        static const bool asked = [] {
+            const char* e = std::getenv("HY4_LAT16");
+            const char* h = std::getenv("HY4_SPLIT_HELPER");
+            return e && std::atoi(e) != 0 && !(h && *h && std::atoi(h) == 0);
+        }();
+        return asked && G.size() >= 2;
+    }
     const bool ix_check = std::getenv("HY4_IX_CHECK") != nullptr;
     std::atomic<long long> ix_chk[4] = {};   // (tokens, tokens with another pick, picks, other picks)
     // Tensor parallel, the prompt path: every member scored and picked every token of a chunk for its own heads - the
@@ -2145,7 +2156,7 @@ struct Model::Impl {
         f += 16 * T * lat + W * E + (size_t) W * g.n_vocab;                                     // (the sets' y, head)
         f += W * E / 32;                                                                        // (the side stream's)
         const size_t qk = std::max({H * (size_t) g.v_mla, ff, H * (size_t) g.kv_lora, (size_t) g.q_lora, egc, E});
-        f16 = std::max(A * qk, T * std::max({E, lat, ffe})) + kBand + 16 * T * ffe + (lat16_on ? T * lat : 0) +
+        f16 = std::max(A * qk, T * std::max({E, lat, ffe})) + kBand + 16 * T * ffe + (lat16_own() ? T * lat : 0) +
               (A < T ? kWCache : 0);
         ints = T * 16 + 3 * T + A * maxk + A + 2 * 16 * T + 1024 + (16 * T / 32 + 1024) + 4 * 16 * W + W * qk / 4 +
                2 * W * lat / 4 + 16 * W * ffe / 4 + A * egc / 4 + W * E / 4;
@@ -4459,7 +4470,7 @@ struct Model::Impl {
                take(gp.srow, 16 * T) && take(gp.sS, att) && take(gp.sP, att) &&
                take(gp.dmask, (size_t) kSub * dense_max) &&
                take(gp.kbuf, deq_rows() * g.kv_row()) &&
-               (!lat16_on || take(gp.lat16, T * lat)) &&
+               (!lat16_own() || take(gp.lat16, T * lat)) &&
                (stage_b == 0 || take(gp.stage, stage_b));
         };
         // (the head GPU's: what its buffers lack of the largest picture's room - the plan's vis_keep - at their end)
@@ -9037,6 +9048,9 @@ struct Model::Impl {
                     if (!(hs_l && T >= 256 && (l.tg == iq::kIQ3_XXS || l.tg == iq::kIQ4_XS)))
                         k::to_f16(gp.lat, lat, T, lat, gp.lat16, lat, s);
                     gp.lat16_cur = gp.lat16;
+                } else if (lat16_on && !hs_on && l.tpm < 0) {
+                    k::to_f16(gp.lat, lat, T, lat, gp.xh16, lat, s);
+                    gp.lat16_cur = gp.xh16;
                 }
                 if (!(hs_l && l.n_res == 0)) ok = ok && experts_sets(l, gp, T, err, slot);
                 if (hs_l) {
