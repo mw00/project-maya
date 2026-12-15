@@ -152,8 +152,12 @@ public:
     /// tokens but its last - the rows drafting and a plain decode both read; a token window's rows count once kept),
     /// so the next placement is the same with drafting on or off; -1: every row fed.  Before save_profile and idle()
     void answered(int64_t end);
+    /// Inside an answer (HY4_HOT_INSIDE), between two forwards: the same swaps, at most `most` of them, the routes of the
+    /// rows before position `end` counted first.  can_swap(): HY4_HOT is on here and may swap (HY4_HOT_SWAPS not 0)
+    bool can_swap() const;
+    bool swap_inside(int64_t end, int most, std::string& err);
     /// Between requests: HY4_HOT moves the experts in VRAM to what the scores call for (the answers' routing) - the
-    /// only place it moves them, so an answer runs on one placement; nothing where it is off.  Then HY4_STREAM_DMA_FOLLOW
+    /// only place it moves them but for swap_inside; nothing where it is off.  Then HY4_STREAM_DMA_FOLLOW
     /// registers the pages of the ones that left VRAM, until `waits` says that a request has arrived (asked often)
     void idle(const std::function<bool()>& waits = {});
     /// Wait (max_s at most) for the load's background work on the CPU lane's experts - their reads into memory and

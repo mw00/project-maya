@@ -803,7 +803,8 @@ struct Model::Impl {
     // HY4_HOT (on by default; HY4_HOT=0 off): in a layer whose routed experts a GPU holds only some of, the ones in
     // VRAM follow what the answers route to.  Each expert's score is its picks by the answers' kept tokens (the token
     // path's; a prompt's routing predicts an answer's poorly), older picks fading over `horizon` tokens.  The experts
-    // move only between requests (idle()): an answer - its prompt and its decode - runs on one placement, and the
+    // move only between requests (idle()) - and, asked for, at fixed token counts of an answer (HY4_HOT_INSIDE:
+    // swap_inside) -: an answer - its prompt and its decode - runs on one placement otherwise, and the
     // lowest scored experts in VRAM then give their slots to higher scored CPU-lane ones (by more than ratio x +
     // margin picks: a copy costs more than a few lane runs; at most `max_swaps`, by default all such).  A drafted
     // token's routes count once it is kept (a token window's rows wait in `pend` until the next forward's start or
@@ -931,6 +932,7 @@ struct Model::Impl {
     std::vector<unsigned*> tp_cnt;
     unsigned tp_seq = 0, tp_xseq = 0;
     bool tp_broken = false;
+    bool hot_broken = false;   // (a swap inside an answer failed half way: every forward after it is refused)
     std::atomic<bool> tp_abort{false};
     std::unique_ptr<Crew> crew;
     std::unique_ptr<Summer> summer;
@@ -8423,8 +8425,8 @@ struct Model::Impl {
         hot.pend_T = 0;
     }
     // the kept picks folded into the scores (the old ones fading by the kept tokens), then up to max_swaps swaps of
-    // a layer's lowest scored VRAM experts with its highest scored CPU-lane ones.  Between requests only (idle()):
-    // the copies and the slot tables go on the layer GPU's stream, after what it has queued
+    // a layer's lowest scored VRAM experts with its highest scored CPU-lane ones.  Between two forwards only (idle(),
+    // swap_inside()): the copies and the slot tables go on the layer GPU's stream, after what it has queued
     bool hot_rebalance(int max_swaps, std::string& err) {
         if (!hot.on) return true;
         const double t0 = now_s();
@@ -11056,7 +11058,7 @@ struct Model::Impl {
         for (Gpu& q : G) q.late = {};   // (HY4_HC_FUSE: a dropped start's)
         // (HY4_HOT: the last token window's rows before pos0 were kept - their routes count - the others are read again
         //  or were drafts not kept; this one's rows wait until the next forward or Model::answered says which are kept.
-        //  No experts move here: an answer runs on one placement)
+        //  No experts move here)
         hot.rec = false;
         if (hot.on && !hot.quiet) {
             hot_settle(pos0);
@@ -14618,6 +14620,10 @@ bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits
         err = "logits of at most " + std::to_string(W) + " positions a call";
         return false;
     }
+    if (m->hot_broken) {
+        err = "a swap of experts failed half way: start the engine again";
+        return false;
+    }
     m->tops_n = 0;
     const bool told = pos0 >= m->told_a && pos0 + n <= m->told_b;
     m->span_a = told ? m->told_a : pos0;
@@ -14662,6 +14668,18 @@ bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits
 }
 void Model::answered(int64_t end) {
     if (m->hot.on && !m->hot.quiet) m->hot_settle(end < 0 ? m->o.max_ctx : end);
+}
+bool Model::can_swap() const { return m->hot.on && !m->hot.quiet && m->tp <= 1 && !m->hs_on && m->hot.max_swaps > 0; }
+bool Model::swap_inside(int64_t end, int most, std::string& err) {
+    if (!can_swap() || most <= 0) return true;
+    m->ahead_drop();   // (HY4_AHEAD: a start made on the placement before - none is live between two rounds)
+    if (!m->ahead_settle(err)) return false;
+    m->hot_settle(end);
+    if (m->hot_rebalance(std::min(most, m->hot.max_swaps), err)) return true;
+    // (the slot tables change before their copies: an expert's slot may hold another's bytes now, no answer can be trusted)
+    m->hot_broken = true;
+    err = "HY4_HOT_INSIDE: " + err;
+    return false;
 }
 void Model::idle(const std::function<bool()>& waits) {
     std::string err;

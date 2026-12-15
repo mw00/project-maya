@@ -34,6 +34,8 @@
 // (HY4_HOT_SWAPS: at most that many a time; all by default); a start places each
 // layer's highest scored experts in VRAM by HY4_HOT_FILE (<pack>/expert-hot.bin; the server's: its data folder),
 // written only by a start that found none (or HY4_HOT_LEARN=1), so every start begins the same; HY4_HOT_LOG=1 logs.
+// HY4_HOT_INSIDE=600,1200,2048,+2048 (off; --serve): swaps inside an answer too, when so many of its tokens are out
+// (+N: then every N more), HY4_HOT_INSIDE_SWAPS at most a time - counted in tokens, so drafting on or off the same.
 //
 // --draft-more N (1) / --draft-sure P (0.8) / --draft-streak S (1): up to N drafts more in a step - one for every S
 // steps in a row before it whose drafts were all kept - while every draft of the step so far, and the added one, has a
@@ -104,6 +106,7 @@
 #include <random>
 #include <thread>
 
+#include "hy4_inside.hpp"
 #include "hy4_kernels.cuh"
 #include "hy4_lane.hpp"
 #include "hy4_lines.hpp"
@@ -1346,6 +1349,15 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             if (on) hy4::Model::unpin(p);
         }
     };
+    hy4::InsidePoints inside;   // (HY4_HOT_INSIDE)
+    if (!hy4::InsidePoints::parse(std::getenv("HY4_HOT_INSIDE"), inside))
+        std::fprintf(stderr, "maya-hy4: HY4_HOT_INSIDE: not token counts as 600,1200,2048,+2048 - off\n");
+    const int inside_most = [] {
+        const char* e = std::getenv("HY4_HOT_INSIDE_SWAPS");
+        const int n = hy4::InsidePoints::most(e);
+        if (n < 0) std::fprintf(stderr, "maya-hy4: HY4_HOT_INSIDE_SWAPS: not a count - all\n");
+        return n < 0 ? 1 << 30 : n;
+    }();
     std::vector<float> lg((size_t) m.vocab());
     Unpin lg_unpin{lg.data(), hy4::Model::pin(lg.data(), lg.size() * sizeof(float))};
     unsigned long long counter = 0;
@@ -1574,6 +1586,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         std::vector<float> lgw((size_t) win_rows * m.vocab());
         Unpin lgw_unpin{lgw.data(), hy4::Model::pin(lgw.data(), lgw.size() * sizeof(float))};
         std::string fail;
+        hy4::InsideCursor swaps(inside.on() && inside_most > 0 && m.can_swap() ? &inside : nullptr);   // (HY4_HOT_INSIDE)
         // one token out: false when the answer ends with it (an end token, max_new, the context)
         auto emit = [&](int t) -> bool {
             std::printf("T %d\n", t);
@@ -1596,10 +1609,16 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             if (in_think && (produced >= r.think_budget || in.wrap.load()) && tok != r.think_end) tok = r.think_end;
             if (!emit(tok)) break;
             const int64_t pos = (int64_t) state.size();
+            // (HY4_HOT_INSIDE: `tok` is out and not read yet, the rows before it are the prompt's and the answer's)
+            if (swaps.due(produced) && !in.stop.load() && !m.swap_inside(pos, inside_most, err)) {
+                fail = err;
+                break;
+            }
             // the drafts that can still be answer tokens (max_new, the context, the thinking budget)
             long long room = std::min<long long>(r.max_new - produced, m.max_ctx() - pos - 2);
             if (in_think) room = std::min<long long>(room, r.think_budget - produced);
             if (in_think && in.wrap.load()) room = 0;
+            room = swaps.drafts(produced, room);   // (no window crosses a point)
             int k = 0;
             // (a copy's run first where the runs before it held - or there is no drafter to ask)
             const int nl = lk.propose(room);

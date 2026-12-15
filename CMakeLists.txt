@@ -812,6 +812,8 @@ if(MAYA_BUILD_TESTS)
   # maya-hy4's --kv auto and its pictures' room: what is tried, in which order (src/hy4/hy4_plan.hpp; no GPU)
   add_executable(hy4_plan_test tests/hy4_plan_test.cpp)
   add_test(NAME hy4_plan_test COMMAND hy4_plan_test)
+  add_executable(hy4_inside_test tests/hy4_inside_test.cpp)
+  add_test(NAME hy4_inside_test COMMAND hy4_inside_test)
   # maya-ik2's offload tier: whole layers by visits a byte, the pools sized in that order, the decode mode's estimate
   # (src/ik2/ik2_tier.hpp; no GPU)
   add_executable(ik2_tier_test tests/ik2_tier_test.cpp)
