@@ -36,7 +36,9 @@ inline Status poll_event_wait(QueryFn&& query,
                               SleepFn&& sleep_fn,
                               bool allow_sleep = glm_event_wait_allow_sleep(),
                               int spin_iters = glm_event_wait_spin_iters()) {
-    for (int i = 0;; ++i) {
+    // (i stops counting at spin_iters: a Windows wait yields for as long as it takes, and the count must not
+    // overflow however long that is)
+    for (int i = 0;;) {
         const Status status = query();
         if (status != not_ready) return status;
         if (!allow_sleep || i < spin_iters) {
@@ -44,6 +46,7 @@ inline Status poll_event_wait(QueryFn&& query,
         } else {
             sleep_fn();
         }
+        if (i < spin_iters) ++i;
     }
 }
 
