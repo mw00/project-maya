@@ -296,6 +296,42 @@ class MarkovNames(unittest.TestCase):
         self.assertEqual(st.deepseek_name("layers.0.attn.wq_a.trellis"), "layers.0.attn.wq_a.trellis")
 
 
+class DenseBf16(unittest.TestCase):
+    """#1734: with fp8_dense.py's maya-dense-bf16.safetensors beside the model, its index loop overwrote the parsed
+    arguments (`a, b = ...`), and `a.vision` right after it stopped the pack with an AttributeError."""
+
+    def test_the_dense_file_keeps_the_arguments(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            m = pathlib.Path(td) / "quant"
+            m.mkdir()
+            (m / "config.json").write_text(json.dumps({"text_config": {},
+                                                       "quantization_config": {"quant_method": "exl3"}}))
+            write_st(m / "model-00001-of-00001.safetensors", {"layers.0.attn.wq_a.trellis": ("I16", [2, 2], bytes(8))})
+            (m / "model.safetensors.index.json").write_text(json.dumps(
+                {"weight_map": {"layers.0.attn.wq_a.trellis": "model-00001-of-00001.safetensors"}}))
+            write_st(m / "maya-dense-bf16.safetensors", {"pad": ("BF16", [4], bytes(8)),
+                                                         "layers.0.attn.wkv.weight": ("BF16", [2, 2], bytes(8))})
+            v = pathlib.Path(td) / "my-vision"
+            seen = {}
+
+            class Reached(Exception):
+                pass
+
+            def stop(s, model, vdir):
+                seen.update(st=s, vdir=vdir)
+                raise Reached
+
+            with patch.object(sys, "argv", ["pack.py", "--model", str(m), "--vision", str(v)]), \
+                    patch.object(pack, "vision_bf16", stop):
+                with self.assertRaises(Reached):
+                    pack.main()
+            self.assertEqual(seen["vdir"], v.resolve())
+            fn, dt, shape, off, nb = seen["st"].t["layers.0.attn.wkv.weight"]
+            self.assertEqual((fn, dt, shape, nb), ("maya-dense-bf16.safetensors", "BF16", (2, 2), 8))
+            n = int.from_bytes((m / "maya-dense-bf16.safetensors").read_bytes()[:8], "little")
+            self.assertEqual(off, 8 + n + 8)   # (after "pad": the tensor's own offsets, not the arguments')
+
+
 class VisionBf16(unittest.TestCase):
     """#886: a quant's own vision tower in F16 (turboderp's EXL3) is replaced by a BF16 copy - DeepSeek's shard 1 in
     the folder, else vision_pack.py's folder - and a warning says what to do when neither is there."""
