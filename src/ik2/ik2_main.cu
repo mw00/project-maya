@@ -18593,9 +18593,11 @@ int main(int argc, char** argv) {
         };
 #ifdef MAYA_IK2_KV_PAGES
         const size_t kv_row_bytes = (size_t) KD * kv_elem_b;
-        auto& default_ranges = kv_live;
+        auto slot_ranges = [&](int slot) -> auto& {
+            return layer_pipeline && slot != 0 ? kv_parallel[slot] : kv_live;
+        };
         auto live_ranges = [&]() -> auto& {
-            return layer_pipeline && g_slot_cur != 0 ? kv_parallel[g_slot_cur] : default_ranges;
+            return slot_ranges(g_slot_cur);
         };
         auto paged_trim = [&](int pos) {
             for (int d = 0; d < 2; ++d) {
@@ -19808,7 +19810,76 @@ int main(int argc, char** argv) {
                 }
                 r.starts.took(r.tok);
             };
+#ifdef MAYA_IK2_KV_PAGES
+            struct PipelinePrefix {
+                std::list<Stash>::iterator parked;
+                Snap* active = nullptr;
+                int pos = 0;
+            };
+            auto pipeline_prefix = [&](const Req& incoming) {
+                const auto [parked, pos] = stash_find(incoming.ids, incoming.sig);
+                PipelinePrefix best{parked, nullptr, pos};
+                if (!share_kv_prefix) return best;
+                for (const auto& owner : act) {
+                    if (owner.cancel) continue;
+                    const auto& state = sh[owner.slot];
+                    const size_t limit = std::min(state.hist.size(), incoming.ids.size() - 1);
+                    if (limit <= (size_t) best.pos) continue;
+                    int checkpoint = best.pos;
+                    for (const auto& sn : snaps)
+                        if (sn.slot == owner.slot && sn.pos > checkpoint && (size_t) sn.pos <= limit)
+                            checkpoint = sn.pos;
+                    if (checkpoint <= best.pos) continue;
+                    size_t common = 0;
+                    while (common < (size_t) checkpoint && state.hist[common] == incoming.ids[common] &&
+                           (common < state.sig.size() ? state.sig[common] : 0) == incoming.sig[common])
+                        ++common;
+                    for (auto& sn : snaps)
+                        if (sn.slot == owner.slot && sn.pos > best.pos && (size_t) sn.pos <= common)
+                            best = {stash.end(), &sn, sn.pos};
+                }
+                return best;
+            };
+            auto fork_active_prefix = [&](Snap& source, SlotH& target) {
+                const auto& ranges = slot_ranges(source.slot);
+                const size_t bytes = (size_t) source.pos * kv_row_bytes;
+                paged_trim(0);
+                for (int d = 0; d < 2; ++d) {
+                    use_dev(d);
+                    const size_t count = bytes / kv_pools[d].bytes();
+                    for (size_t i = 0; i < ranges.size(); ++i)
+                        if (ranges[i] && kv_owner[i] == d)
+                            live_ranges()[i]->share_prefix(ranges[i]->pages(), count);
+                }
+                if (!paged_prepare(source.pos, stash.end())) {
+                    reset();
+                    return 0;
+                }
+                for (int d = 0; d < 2; ++d) {
+                    use_dev(d);
+                    const size_t tail = bytes % kv_pools[d].bytes(), start = bytes - tail;
+                    if (tail)
+                        for (size_t i = 0; i < ranges.size(); ++i)
+                            if (ranges[i] && kv_owner[i] == d)
+                                CU(cudaMemcpyAsync(live_ranges()[i]->data() + start, ranges[i]->data() + start,
+                                                   tail, cudaMemcpyDeviceToDevice, g_s));
+                }
+                snap_copy(source, false);
+                auto& own = snaps[next_snapshot()];
+                own.pos = source.pos;
+                snap_copy(own, true);
+                const auto& state = sh[source.slot];
+                target.hist.assign(state.hist.begin(), state.hist.begin() + source.pos);
+                target.sig.assign(state.sig.begin(), state.sig.begin() + std::min(state.sig.size(), (size_t) source.pos));
+                target.last.clear();
+                std::fprintf(stderr, "paged KV: forked active checkpoint %d from slot %d\n", source.pos, source.slot);
+                return source.pos;
+            };
+#endif
             auto admit = [&](Req&& rq) {
+#ifdef MAYA_IK2_KV_PAGES
+                const auto prefix = layer_pipeline ? pipeline_prefix(rq) : PipelinePrefix{stash.end()};
+#endif
                 int s = -1;
                 size_t bestL = 0;
                 for (int i = 0; i < g_par; ++i) {
@@ -19830,8 +19901,10 @@ int main(int argc, char** argv) {
                 size_t L = bestL;
 #ifdef MAYA_IK2_KV_PAGES
                 if (layer_pipeline) {
-                    const auto [it, pos] = stash_find(r.ids, r.sig);
-                    if (it != stash.end()) {
+                    const auto [it, active, pos] = prefix;
+                    if (active) {
+                        L = (size_t) fork_active_prefix(*active, S);
+                    } else if (it != stash.end()) {
                         it->used = ++sc_clock;
                         L = (size_t) stash_take(it, pos);
                         hist.swap(S.hist);
@@ -19937,9 +20010,8 @@ int main(int argc, char** argv) {
             };
 #ifdef MAYA_IK2_KV_PAGES
             auto pipeline_can_admit = [&](const Req& incoming) {
-                auto source = stash.end();
-                int pos = 0;
-                if (share_kv_prefix) std::tie(source, pos) = stash_find(incoming.ids, incoming.sig);
+                const auto [source, active, pos] = share_kv_prefix ? pipeline_prefix(incoming)
+                                                                 : PipelinePrefix{stash.end()};
                 for (int d = 0; d < 2; ++d) {
                     auto& pool = kv_pools[d];
                     const auto pages = [&](const Req& r) {
@@ -19958,14 +20030,15 @@ int main(int argc, char** argv) {
                         for (size_t i = 0; i < kv_live.size(); ++i) {
                             if (!kv_live[i] || kv_owner[i] != d) continue;
                             for (const auto& r : act) {
-                                const auto& ranges = r.slot == 0 ? kv_live : kv_parallel[r.slot];
-                                const auto& mapped = ranges[i]->pages();
+                                const auto& mapped = slot_ranges(r.slot)[i]->pages();
                                 count_aliases(mapped, mapped.size());
                             }
                             if (source != stash.end() && !source->in_ram) {
                                 const size_t bytes = (size_t) pos * kv_row_bytes;
                                 const size_t count = pos == source->pos ? pool.count(bytes) : bytes / pool.bytes();
                                 count_aliases(source->full_pages[i], count);
+                            } else if (active) {
+                                count_aliases(slot_ranges(active->slot)[i]->pages(), (size_t) pos * kv_row_bytes / pool.bytes());
                             }
                         }
                     }
