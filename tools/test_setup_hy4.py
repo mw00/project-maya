@@ -1231,6 +1231,35 @@ class Config(unittest.TestCase):
         self.assertEqual(p, path)                                     # (maya_quants.config_stem: one config a size)
         return json.loads(p.read_text())
 
+    def test_a_setup_again_keeps_the_rows_set_by_hand(self):
+        # --kv by hand or from the Models page stays; the faster drafting's goes with it (its mark in the installer
+        # entry); F16 rows only up to the context they were set for, and where the plan of now has them in VRAM
+        said = []
+        def again(kv, inst=None, fit=None, ctx=32768):
+            (self.root / "maya-hy4-flash-maya-xs.json").unlink(missing_ok=True)   # (not the rows of the case before)
+            c = self.write(ctx=32768)
+            old = {**c, "args": c["args"] + ["--kv", kv], "installer": {**c["installer"], **(inst or {})}}
+            said.clear()
+            with patch.object(maya, "warn", said.append):
+                n = self.write(old=old, ctx=ctx, fit=fit)["args"]
+            return n[n.index("--kv") + 1] if "--kv" in n else None
+        def plan(kv, **more):
+            return {"layout": maya.HY4_STANDARD, "args": [], "kv": kv, **more}
+        self.assertEqual(again("q8"), "q8")
+        self.assertEqual(again("q8", ctx=262144), "q8")
+        self.assertIsNone(again("q8", inst={"fast_drafting": True}))
+        self.assertEqual(again("q8", fit=plan("f16")), "q8")
+        self.assertEqual(said, [])
+        for ctx in (32768, 16384):
+            self.assertEqual((again("f16", fit=plan("f16"), ctx=ctx), said), ("f16", []))
+        # (other cards, a drafter or pictures since: 8-bit rows now, or rows in RAM - dropped, and said once)
+        for fit, ctx in ((plan("q8"), 32768), (plan("f16", kv_streaming=True), 32768), (plan("f16"), 65536)):
+            self.assertIsNone(again("f16", fit=fit, ctx=ctx))
+            self.assertEqual((len(said), "--kv f16" in "".join(said)), (1, True))
+        fast = {"layout": maya.HY4_STANDARD, "args": ["--kv", "q8"], "fast_drafting": True}
+        self.assertEqual(again("f16", fit=fast), "q8")                  # (the choice made now, not the one before)
+        self.assertNotIn("--kv", self.write(ctx=32768)["args"])
+
     def test_amd_config_says_its_backend(self):
         self.assertEqual(self.write(backend="hip")["backend"], "hip")
         self.assertNotIn("backend", self.write(backend="cuda"))

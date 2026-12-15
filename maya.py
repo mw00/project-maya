@@ -13885,6 +13885,25 @@ def hy4_pack_step(a, d: Path, files: list, vis: Path | None = None, mtp: Path | 
     return pack
 
 
+def hy4_kv_kept(old: dict, ctx: int, fit: dict) -> tuple:
+    """("--kv",) when the config before has the cache's rows as somebody set them - by hand or on the Models page -, for
+    keep_args.  Not the rows the faster drafting wrote (the installer's "fast_drafting"): they come and go with it.
+    Nor F16 rows at a larger context than they were set for, or where this setup's plan (fit) has no room for them in
+    VRAM: said, and the engine's auto takes the rows that fit."""
+    args = [str(x) for x in old.get("args") or []]
+    if (old.get("installer") or {}).get("fast_drafting") or fit.get("fast_drafting") or "--kv" not in args[:-1]:
+        return ()
+    had = flag_value(args, "--max-context")
+    rows = args[args.index("--kv") + 1]
+    if rows != "q8" and not (had and str(had).isdigit() and ctx <= int(had) and fit.get("kv") == "f16" and
+                             not fit.get("kv_streaming")):
+        if rows == "f16":
+            warn("the cache's rows: --kv f16 of the config before is not kept (a larger context than it was set for, or "
+                 "no room for it in this PC's VRAM now): the engine takes the rows that fit at every start")
+        return ()
+    return ("--kv",)
+
+
 def write_config_hy4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path, d: Path, drafting: bool = False,
                      quant: str = HY4_Q4, fit: dict | None = None, vision: bool = True, drafter: str = "mtp",
                      extra: dict | None = None) -> Path:
@@ -13922,7 +13941,8 @@ def write_config_hy4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     standard = fit["layout"] == HY4_STANDARD and (old.get("installer") or {}).get("layout", HY4_STANDARD) == HY4_STANDARD
     kept = keep_args(old.get("args") or [], args, ("--tp", "--main-gpu", "--cpu-threads", "--profile", "--draft",
                                                    "--draft-floor", "--snap-every") +
-                     (("--chunk", "--reserve-gb", "--vram-experts") if standard else ()))
+                     (("--chunk", "--reserve-gb", "--vram-experts") if standard else ()) +
+                     hy4_kv_kept(old, ctx, fit))
     rmark = None
     if getattr(a, "vram_reserve_mib", None) is not None:   # (#1026) given now: written, and a later setup keeps it
         put = set_vram_reserve(args, "hy4", a.vram_reserve_mib)
