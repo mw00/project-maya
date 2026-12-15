@@ -2741,7 +2741,7 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
         if ik2:
             return check_hip_pc(a, text_only=False, ik2=True)
         return check_hip_pc(a, text_only=not (mm3 or hy4 or family in ("ling", "qwen4moe")),
-                            ds4=family == "deepseek")
+                            **({"ds4": True} if family == "deepseek" else {}))   # (other families: the call as before)
     if a.backend == "metal":
         if family != "glm":
             fail(f"Maya's setup runs GLM-5.3-Flash only on a Mac (not {ds4 and DS4 or mm3 and MM3 or hy4 and HY4 or family == 'qwen4moe' and QWEN4_SHOWN or QWEN_SHOWN})",
