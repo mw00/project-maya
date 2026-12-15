@@ -5175,6 +5175,69 @@ def preflight_download(a, quant: str, d: Path, shards: list, m: dict | None = No
     return True
 
 
+# The owner's own Hugging Face accounts: a pinned revision there that is gone stays an error (revision_fallback)
+OWN_HF_ORGS = ("peasantsmith",)
+UPDATE_HOW = "update Maya (the page's Settings > About and updates, or git pull, then the setup again)"
+
+
+def hf_head(url: str, token: str | None = None) -> tuple:
+    """A Hugging Face resolve URL asked with HEAD, its redirect not followed: (status, headers in lower case) - the Hub
+    names an LFS file's size and sha256 there (x-linked-size, x-linked-etag) before anything is downloaded.  (None,
+    {}) when it cannot be asked (no network): nothing is concluded from that."""
+    import urllib.error
+    import urllib.request
+
+    class _Stay(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+    req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "maya-setup",
+                                                              **({"Authorization": f"Bearer {token}"} if token else {})})
+    try:
+        with urllib.request.build_opener(_Stay).open(req, timeout=30) as r:
+            return r.status, {k.lower(): v for k, v in r.headers.items()}
+    except urllib.error.HTTPError as e:
+        return e.code, {k.lower(): v for k, v in (e.headers or {}).items()}
+    except (OSError, ValueError):
+        return None, {}
+
+
+def revision_fallback(m: dict, missing: list, urls: dict, token: str | None = None) -> dict:
+    """urls for the missing files, where a THIRD-PARTY repo's pinned revision is gone (the Hub answers 404: a publisher
+    rewrote its repo's history, as unsloth did with DeepSeek's GGUFs) the same path on its main branch instead - only
+    when the Hub says the file there is the pinned one: its size and (an LFS file's) sha256 equal the pins, asked
+    before any byte is downloaded; else the setup stops (the publisher changed the file: Maya's pins must be updated).
+    The owner's own repos (OWN_HF_ORGS) never fall back: a revision missing there stays an error.  The download's own
+    size and sha256 checks run after it as for every file."""
+    out = dict(urls)
+    for s in missing:
+        name = hf_name(m, s)
+        repo, revision = (m.get("sources") or {}).get(name) or (m["repo"], m["revision"])
+        if repo.split("/")[0] in OWN_HF_ORGS or revision == "main":
+            continue
+        status, _ = hf_head(urls[s], token)
+        if status != 404:
+            continue                                   # (there, or not answered: the download as pinned)
+        folder = (m.get("source_folders") or {}).get(name, m["folder"]) if name in (m.get("sources") or {}) else m["folder"]
+        main = hf_url(repo, "main", folder, (m.get("hub_names") or {}).get(name, name))
+        st, h = hf_head(main, token)
+        want_size, want_sha = (m.get("files") or {}).get(name), (m.get("sha256") or {}).get(name)
+        if st not in (200, 301, 302, 303, 307, 308):
+            fail(f"{name}: {repo} no longer has the revision Maya pinned ({revision[:8]}), and its main branch has no "
+                 "such file", f"{UPDATE_HOW}: a newer release pins the files the publisher has now")
+        size = h.get("x-linked-size") or (h.get("content-length") if st == 200 else None)
+        sha = (h.get("x-linked-etag") or "").strip().strip('"').lower()
+        if (size is not None and want_size is not None and int(size) != int(want_size)) or \
+                (len(sha) == 64 and want_sha and sha != str(want_sha).lower()):
+            fail(f"{name}: {repo} changed this file after Maya pinned it (revision {revision[:8]} is gone; the file on "
+                 f"its main branch is not the same bytes) - nothing was downloaded",
+                 f"{UPDATE_HOW}: a newer release pins the publisher's new file")
+        say(f"  {repo} no longer has the revision Maya pinned ({revision[:8]}): {name} comes from its main branch - the "
+            "same file (" + ("size and sha256" if len(sha) == 64 else "size") + " checked by the Hub's listing; "
+            "the download is checked again)")
+        out[s] = main
+    return out
+
+
 def offer_download(a, quant: str, d: Path, shards: list, m: dict | None = None) -> bool:
     """Shows what would be downloaded - the source, the size, the exact commands - and downloads only after a yes
     (or --download-model).  False: nothing was downloaded."""
@@ -5193,6 +5256,7 @@ def offer_download(a, quant: str, d: Path, shards: list, m: dict | None = None) 
         ok_go, missing, urls, curl, token = _download_check_and_confirm(a, quant, d, shards, m, before_build=False)
         if not ok_go:
             return False
+    urls = revision_fallback(m, missing, urls, token)   # (a third-party repo's revision gone: main, the same bytes)
     d.mkdir(parents=True, exist_ok=True)
     if curl:
         fetch_files(m, shards, missing, urls)
