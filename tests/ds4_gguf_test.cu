@@ -1445,6 +1445,16 @@ const std::pair<int, int> kQPairs[] = {
     // (IQ4_NL: blocks of 32 values - alone, and beside the 256-value types in either role)
     {gg::iq::kIQ4_NL, gg::iq::kIQ4_NL},   {gg::iq::kIQ4_NL, gg::iq::kIQ2_S},   {gg::iq::kIQ1_M, gg::iq::kIQ4_NL}};
 constexpr int kQPairIQ1 = 9;   // (the first IQ1 pair)
+// the (gate / up, down) pairs unsloth's UD GGUFs of DeepSeek-V4.1-Flash put in one layer that kQPairs leaves out (their
+// headers, UD-IQ1_S .. UD-Q3_K_XL: each layer's gate and up share a type) - run in the default set and alone (--ud)
+const std::pair<int, int> kUDPairs[] = {
+    {gg::iq::kIQ1_S, gg::iq::kIQ1_S},     {gg::iq::kIQ1_S, gg::iq::kIQ2_XXS},  {gg::iq::kIQ1_S, gg::iq::kIQ2_XS},
+    {gg::iq::kIQ1_S, gg::iq::kQ2_K},      {gg::iq::kIQ2_XXS, gg::iq::kIQ2_XXS}, {gg::iq::kIQ2_XXS, gg::iq::kIQ2_XS},
+    {gg::iq::kIQ2_XXS, gg::iq::kIQ2_S},   {gg::iq::kIQ2_XS, gg::iq::kIQ2_XS},  {gg::iq::kIQ2_S, gg::iq::kIQ2_S},
+    {gg::iq::kIQ2_S, gg::iq::kIQ3_XXS},   {gg::iq::kIQ2_S, gg::iq::kQ3_K},     {gg::iq::kIQ3_XXS, gg::iq::kIQ3_XXS},
+    {gg::iq::kIQ3_XXS, gg::iq::kQ3_K},    {gg::iq::kIQ3_S, gg::iq::kQ3_K},     {gg::iq::kQ3_K, gg::iq::kQ3_K},
+    {gg::iq::kQ3_K, gg::iq::kIQ3_S},      {gg::iq::kIQ2_XXS, gg::kTypeMXFP4},  {gg::iq::kIQ2_XS, gg::kTypeMXFP4},
+    {gg::iq::kQ3_K, gg::kTypeMXFP4}};
 
 // ---------------------------------------------------------------- one layer's outputs, compared between runs
 // a low-bit layer's outputs on the token, window and light paths (on stream s, the current device; ex: the experts'
@@ -2724,17 +2734,19 @@ void test_q8k(cudaStream_t s) {
         cudaFree(dpp), cudaFree(dw), cudaFree(dxs), cudaFree(dh), cudaFree(dsh), cudaFree(dout), cudaFree(Q.dev);
     }
 }
-void test_lanes(cudaStream_t s) {   // MXFP4 and every low-bit pair
+void test_lane_q(const std::pair<int, int>& pr, cudaStream_t s) {   // one low-bit pair's streamed experts
+    QExperts Q = make_q(512, 256, 6, pr.first, pr.second);
+    char nm[64];
+    std::snprintf(nm, sizeof nm, "%s/%s", tn(pr.first), tn(pr.second));
+    test_lane(nm, Q.lay, Q.dev, Q.host.data(), Q.blob, 512, 256, s);
+    cudaFree(Q.dev);
+}
+void test_lanes(cudaStream_t s) {   // MXFP4 and every low-bit pair (unsloth's UD layers' too)
     Experts M = make_experts(512, 256, 6);
     test_lane("MXFP4", M.lay, M.dev, M.host.data(), M.blob, 512, 256, s);
     cudaFree(M.dev);
-    for (const auto& pr : kQPairs) {
-        QExperts Q = make_q(512, 256, 6, pr.first, pr.second);
-        char nm[64];
-        std::snprintf(nm, sizeof nm, "%s/%s", tn(pr.first), tn(pr.second));
-        test_lane(nm, Q.lay, Q.dev, Q.host.data(), Q.blob, 512, 256, s);
-        cudaFree(Q.dev);
-    }
+    for (const auto& pr : kQPairs) test_lane_q(pr, s);
+    for (const auto& pr : kUDPairs) test_lane_q(pr, s);
 }
 
 // ---------------------------------------------------------------- Engram rows in Q6_K
@@ -3566,6 +3578,13 @@ int main(int argc, char** argv) {
         std::printf("%s (%d failed)\n", g_fail ? "FAILED" : "ALL OK", g_fail);
         return g_fail ? 1 : 0;
     }
+    if (argc >= 2 && std::strcmp(argv[1], "--ud") == 0) {   // unsloth's UD layer pairs alone: the token, window,
+        for (const auto& pr : kUDPairs) test_experts_q(512, 256, pr.first, pr.second, s);   // prompt and CPU lane
+        for (const auto& pr : kUDPairs) test_lane_q(pr, s);   // paths, then the PCIe lane's streamed experts
+        if (gg::launch_errors() != 0) ++g_fail;
+        std::printf("%s (%d failed)\n", g_fail ? "FAILED" : "ALL OK", g_fail);
+        return g_fail ? 1 : 0;
+    }
     if (argc >= 4 && std::strcmp(argv[1], "--ar") == 0) {   // <device> <device> [rows]: a group of two's all-reduce
         test_ar2(std::atoi(argv[2]), std::atoi(argv[3]), argc >= 5 ? std::atoi(argv[4]) : 30720);
         std::printf("%s (%d failed)\n", g_fail ? "FAILED" : "ALL OK", g_fail);
@@ -3623,6 +3642,7 @@ int main(int argc, char** argv) {
     test_mv_rows(s);
     test_decode_trims(s);
     for (const auto& pr : kQPairs) test_experts_q(512, 256, pr.first, pr.second, s);
+    for (const auto& pr : kUDPairs) test_experts_q(512, 256, pr.first, pr.second, s);
     test_persist(s);
     test_lanes(s);
     test_lane_parity_all(s);
