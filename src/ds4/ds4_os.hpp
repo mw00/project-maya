@@ -604,13 +604,25 @@ inline void* anon_alloc(size_t bytes, int node, int nodes, bool thp = true) {
     if (node >= 0 && nodes > 1) {
         unsigned long mask[4] = {0, 0, 0, 0};
         mask[node / 64] = 1ul << (node % 64);
-        if (syscall(SYS_mbind, m, bytes, 1 /* MPOL_PREFERRED */, mask, 256, 0) != 0) {
+        // DS4_MBIND_BIND=1 (opt-in): use MPOL_BIND (2) instead of MPOL_PREFERRED (1) so temporary page cache on one
+        // node cannot silently spill gigabytes of that node's experts onto the other node (default stays MPOL_PREFERRED
+        // for #507).
+        static const int mpol = [] {
+            const char* e = std::getenv("MAYA_DS4_MBIND_BIND");
+            if (e == nullptr) e = std::getenv("DS4_MBIND_BIND");
+            return (e != nullptr && std::atoi(e) != 0) ? 2 /* MPOL_BIND */ : 1 /* MPOL_PREFERRED */;
+        }();
+        if (syscall(SYS_mbind, m, bytes, mpol, mask, 256, 0) != 0) {
             // (said once: without it the per-node copies land wherever first touch puts them and nothing shows it -
             //  Docker's default seccomp profile refuses mbind to a container without CAP_SYS_NICE)
             static std::atomic<bool> said{false};
             if (!said.exchange(true))
                 std::fprintf(stderr, "ds4: mbind to NUMA node %d failed (%s): the RAM copies do not prefer their node "
                                      "(a container needs SYS_NICE)\n", node, std::strerror(errno));
+        } else if (mpol == 2) {
+            static std::atomic<bool> said_bind{false};
+            if (!said_bind.exchange(true))
+                std::fprintf(stderr, "ds4: NUMA expert allocations use MPOL_BIND (DS4_MBIND_BIND=1)\n");
         }
     }
     return m;
