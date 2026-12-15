@@ -5900,15 +5900,11 @@ struct Model::Impl {
     struct Deq {
         int64_t base = -1, hi = 0;
     };
-    // (attn_flash on the prompt path: NVIDIA, HY4_ATTN_FLASH=0 off)
-    static bool flash_on() {
-#if defined(MAYA_USE_HIP)
-        return false;
-#else
-        static const bool on = std::getenv("HY4_ATTN_FLASH") && std::atoi(std::getenv("HY4_ATTN_FLASH")) != 0;
-        return on;
-#endif
-    }
+    // (attn_flash on the prompt path, asked before a layer's picks are queued for it: HY4_ATTN_FLASH, the GPU, the shapes.
+    //  Not in a layer whose cache can be streamed (res): once its ring wrapped only the other way can read it, and a
+    //  prompt must not get other bits after a long conversation than before.  Tensor parallel: only where asked, not
+    //  measured there)
+    bool flash_on(const Layer& l) const { return l.res == 0 && k::attn_flash_on(l.H, g.kv_lora, g.rope, tp <= 1); }
     // (attn_prompt / attn_sparse: the keys padded to a multiple of 8 - HY4_ATTN_PAD8=0: as before)
     static bool pad8() {
         static const bool on = std::getenv("HY4_ATTN_PAD8") && std::atoi(std::getenv("HY4_ATTN_PAD8")) != 0;
@@ -6296,7 +6292,7 @@ struct Model::Impl {
             };
             // (NVIDIA, the prompt path: the sub-batches [fl_a, fl_b) waiting for one attn_flash launch - attend; a
             //  sub-batch's 64 tokens are 64 blocks, too few for the GPU)
-            const bool fl_on = T > W && !l.wrapped() && flash_on();
+            const bool fl_on = T > W && flash_on(l);
             int fl_a = 0, fl_b = 0;
             auto flush_flash = [&] {
                 if (fl_b > fl_a &&
@@ -6499,7 +6495,7 @@ struct Model::Impl {
         } else {
             if (afork) CK(cudaStreamWaitEvent(s, gp.evj, 0));   // (the cache's rows and the gate: before the attention)
             // (NVIDIA, the prompt path: the whole chunk's window attention in one attn_flash launch)
-            const bool fl = T > W && !l.wrapped() && flash_on() &&
+            const bool fl = T > W && flash_on(l) &&
                             k::attn_flash(gp.qcat, T, H, KL, R, l.kv, l.ring, nullptr, 0, nullptr, gp.pos, g.n_swa, scale,
                                           l.sinks, gp.o, s, kv_q8);
             if (fl) part(gp, "attn: one pass (flash)", T);

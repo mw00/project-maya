@@ -143,10 +143,12 @@ void set_attn_k4(int on);
 void attention(const float* q, int T, int H, int kv_lora, int n_rot, const uint16_t* cache, int ring, const int* keys,
                int ldk, const int* lo, const int* nk, int max_keys, float scale, const float* sinks, float* ws,
                float* out, cudaStream_t s, bool q8 = false, Q8Out q8o = {});
+/// Whether the current GPU takes attn_flash for these shapes (HY4_ATTN_FLASH; unset: by_default and compute capability 8.6)
+bool attn_flash_on(int H, int kv_lora, int n_rot, bool by_default = true);
 /// A prompt's attention in one pass on NVIDIA's tensor cores (attn_flash_kernel): out[t][h] (512 values) for T tokens
 /// at positions pos[t], each over its window (keys null: the `window` positions up to its own; window 0: every one
 /// from 0) or its list keys[t][0 .. nk[t]) (positions); the cache's rows `ring` (0: a row a position), Q8 or F16; the
-/// heads' sinks.  false: not taken here (AMD, HY4_ATTN_FLASH=0, a shape it does not take) - the caller's path instead
+/// heads' sinks.  false: not taken here (attn_flash_on says no) - the caller's path instead
 bool attn_flash(const float* q, int T, int H, int kv_lora, int n_rot, const uint16_t* cache, int ring, const int* keys,
                 int ldk, const int* nk, const int* pos, int window, float scale, const float* sinks, float* out,
                 cudaStream_t s, bool q8);

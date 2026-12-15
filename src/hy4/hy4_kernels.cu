@@ -3847,24 +3847,27 @@ void attention(const float* q, int T, int H, int kv_lora, int n_rot, const uint1
     attn_combine_kernel<<<dim3((unsigned) H, (unsigned) T), 512, 0, s>>>(H, nchunk, kc, nk, sinks, ws, out, q8o);
     check("attn_combine");
 }
-bool attn_flash(const float* q, int T, int H, int kv_lora, int n_rot, const uint16_t* cache, int ring, const int* keys,
-                int ldk, const int* nk, const int* pos, int window, float scale, const float* sinks, float* out,
-                cudaStream_t s, bool q8) {
+// attn_flash on this GPU for these shapes: HY4_ATTN_FLASH (0: never, 1: from compute capability 7 on), else by_default and
+// compute capability 8.6, where its speed and its answers were checked
+bool attn_flash_on(int H, int kv_lora, int n_rot, bool by_default) {
 #if defined(MAYA_USE_HIP)
-    (void) q, (void) T, (void) H, (void) kv_lora, (void) n_rot, (void) cache, (void) ring, (void) keys, (void) ldk;
-    (void) nk, (void) pos, (void) window, (void) scale, (void) sinks, (void) out, (void) s, (void) q8;
+    (void) H, (void) kv_lora, (void) n_rot, (void) by_default;
     return false;
 #else
-    static const bool off = !(std::getenv("HY4_ATTN_FLASH") && std::atoi(std::getenv("HY4_ATTN_FLASH")) != 0);
-    if (off || T <= 0 || kv_lora != 512 || n_rot != 64 || H % 32 != 0) return false;
+    static const int env = [] {
+        const char* e = std::getenv("HY4_ATTN_FLASH");
+        return e && *e ? (std::atoi(e) != 0 ? 1 : 0) : -1;
+    }();
+    if (env == 0 || (env < 0 && !by_default) || kv_lora != 512 || n_rot != 64 || H <= 0 || H % 32 != 0) return false;
     static std::atomic<int> known[64];   // 0: not asked yet, 1: no, 2: yes
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
     int v = known[dev].load(std::memory_order_relaxed);
     if (v == 0) {
-        int major = 0;
+        int major = 0, minor = 0;
         const bool ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                        major >= 7 &&
+                        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                        (env == 1 ? major >= 7 : major == 8 && minor == 6) &&
                         cudaFuncSetAttribute(attn_flash_kernel<true>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                              (int) kFlSmem) == cudaSuccess &&
                         cudaFuncSetAttribute(attn_flash_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -3873,7 +3876,18 @@ bool attn_flash(const float* q, int T, int H, int kv_lora, int n_rot, const uint
         v = ok ? 2 : 1;
         known[dev].store(v, std::memory_order_relaxed);
     }
-    if (v != 2) return false;
+    return v == 2;
+#endif
+}
+bool attn_flash(const float* q, int T, int H, int kv_lora, int n_rot, const uint16_t* cache, int ring, const int* keys,
+                int ldk, const int* nk, const int* pos, int window, float scale, const float* sinks, float* out,
+                cudaStream_t s, bool q8) {
+#if defined(MAYA_USE_HIP)
+    (void) q, (void) T, (void) H, (void) kv_lora, (void) n_rot, (void) cache, (void) ring, (void) keys, (void) ldk;
+    (void) nk, (void) pos, (void) window, (void) scale, (void) sinks, (void) out, (void) s, (void) q8;
+    return false;
+#else
+    if (T <= 0 || !attn_flash_on(H, kv_lora, n_rot)) return false;
     const int rb = q8 ? (int) kv_q8_row_bytes(kv_lora, n_rot) : 0;
     const dim3 grid((unsigned) (H / 32), (unsigned) T);
     if (q8) attn_flash_kernel<true><<<grid, 256, kFlSmem, s>>>(q, H, cache, ring, rb, keys, ldk, nk, pos, window, scale, sinks, out);

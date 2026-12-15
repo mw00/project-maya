@@ -236,6 +236,18 @@ void test_attention() {
         const double e = rel(host(out, (size_t) T * H * KL), ref(keys));
         std::printf("  attention, window ring: rel %.2e\n", e);
         CHECK(e < 1e-5);
+        // a prompt's attention in one pass: F16 queries and probabilities, so within their rounding of the reference
+        if (hy4::k::attn_flash_on(H, KL, R)) {
+            int* dp = dev(pos);
+            cudaMemset(out, 0, sizeof(float) * (size_t) T * H * KL);
+            CHECK(hy4::k::attn_flash(dq, T, H, KL, R, cache, ring, nullptr, 0, nullptr, dp, n_swa, scale, dsink, out, 0, false));
+            const double ef = rel(host(out, (size_t) T * H * KL), ref(keys));
+            std::printf("  attention in one pass, window ring: rel %.2e\n", ef);
+            CHECK(ef < 1e-3);
+            cudaFree(dp);
+        } else {
+            std::printf("  attention in one pass: not on this GPU\n");
+        }
         cudaFree(dlo);
         cudaFree(dnk);
     }
@@ -262,6 +274,16 @@ void test_attention() {
         const double e = rel(host(out, (size_t) T * H * KL), ref(keys));
         std::printf("  attention, key list: rel %.2e\n", e);
         CHECK(e < 1e-5);
+        if (hy4::k::attn_flash_on(H, KL, R)) {
+            int* dp = dev(pos);
+            cudaMemset(out, 0, sizeof(float) * (size_t) T * H * KL);
+            CHECK(hy4::k::attn_flash(dq, T, H, KL, R, full, 0, dk, ldk, dnk, dp, 0, scale, dsink, out, 0, false));
+            const double ef = rel(host(out, (size_t) T * H * KL), ref(keys));
+            std::printf("  attention in one pass, key list: rel %.2e\n", ef);
+            CHECK(ef < 1e-3);
+            cudaFree(dp);
+        }
+        CHECK(!hy4::k::attn_flash_on(H + 8, KL, R));   // (a shape it does not take: said before anything is queued)
         // the matrix cores' form (AMD gfx11): within the split products' rounding of the reference
         cudaMemset(out, 0, sizeof(float) * (size_t) T * H * KL);
         if (hy4::k::attention_wmma(dq, T, H, KL, R, full, 0, dk, ldk, dnk, scale, dsink, out, 0)) {
