@@ -1643,7 +1643,8 @@ __global__ void __launch_bounds__(kThreads) mv_kernel(const Jobs J) {
         }
 }
 
-#if (defined(MAYA_IQ_MV1_FORMS) || defined(MAYA_IQ_TC_WIDE_FORMS)) && !defined(MAYA_USE_HIP)
+#if (defined(MAYA_IQ_MV1_FORMS) || defined(MAYA_IQ_TC_WIDE_FORMS) || defined(MAYA_IQ_NE23_FORMS)) && \
+    !defined(MAYA_USE_HIP)
 // whether the calling thread's GPU has compute capability 8.6 (asked once a GPU; two host threads can be in this file)
 static bool cc86() {
     static std::atomic<signed char> known[64] = {};
@@ -2563,8 +2564,46 @@ static bool ne56() {
     static const bool on = !(std::getenv("MAYA_IQ_NE56") && std::getenv("MAYA_IQ_NE56")[0] == '0');
     return on;
 }
+#if defined(MAYA_IQ_NE23_FORMS) && !defined(MAYA_USE_HIP)
+// MAYA_IQ_NE23 - only in an engine built with MAYA_IQ_NE23_FORMS (maya-hy4), elsewhere this file compiles as without: a
+// window of 2 or 3 tokens on IQ2_XXS / IQ3_XXS experts through instances for up to 2 / 3 entries an expert, where it took
+// the 4-entry one's code, and IQ3_XXS's gate / up in the PAIR form there too (2 rows a warp - faster on an RTX 3090,
+// where a V100 lost 2-5% to it at 4 entries).  The same bits.
+// on: set_ne23 (the tests), else MAYA_IQ_NE23 unset and compute capability 8.6 (where it was measured), or set and not 0
+static std::atomic<int> g_ne23_set{-1};
+static std::atomic<long long> g_ne23_runs{0};   // (the launches on them: the tests')
+static bool ne23_on() {
+    static const int env = [] {
+        const char* v = std::getenv("MAYA_IQ_NE23");
+        return v == nullptr ? -1 : std::atoi(v) != 0 ? 1 : 0;
+    }();
+    const int set = g_ne23_set.load(std::memory_order_relaxed), on = set >= 0 ? set : env;
+    return on >= 0 ? on != 0 : cc86();
+}
+template <int T>
+constexpr bool kNe23 = T == kIQ2_XXS || T == kIQ3_XXS;
+template <int T, int NE>
+void launch_gu23(const Args& a, dim3 grid, cudaStream_t s) {
+    if constexpr (T == kIQ3_XXS && kGuRW == 1)
+        if (gu_pair() && grid.x % 2 == 0 && a.n_embd / 32 >= 32) {
+            pdl_launch(gate_up_kernel<T, NE, 1, false, 2, 0, false, true>, dim3(grid.x / 2, grid.y), kThreads, 0, s, a,
+                       (int) grid.y);
+            return;
+        }
+    launch_gu<T, NE>(a, grid, s);
+}
+#endif
 template <int T, int EPI = 0>
 void gu_ne(const Args& a, dim3 grid, int ne, cudaStream_t s) {
+#if defined(MAYA_IQ_NE23_FORMS) && !defined(MAYA_USE_HIP)
+    if constexpr (kNe23<T> && EPI == 0)
+        if ((ne == 2 || ne == 3) && ne23_on()) {
+            g_ne23_runs.fetch_add(1, std::memory_order_relaxed);
+            if (ne == 2) launch_gu23<T, 2>(a, grid, s);
+            else launch_gu23<T, 3>(a, grid, s);
+            return;
+        }
+#endif
     if (ne <= 1) launch_gu<T, 1, EPI>(a, grid, s);
     else if (ne <= 4) launch_gu<T, 4, EPI>(a, grid, s);
     else if (ne <= 5 && ne56()) launch_gu<T, 5, EPI>(a, grid, s);
@@ -2574,6 +2613,15 @@ void gu_ne(const Args& a, dim3 grid, int ne, cudaStream_t s) {
 }
 template <int T>
 void dn_ne(const Args& a, dim3 grid, int ne, cudaStream_t s) {
+#if defined(MAYA_IQ_NE23_FORMS) && !defined(MAYA_USE_HIP)
+    if constexpr (kNe23<T>)
+        if ((ne == 2 || ne == 3) && ne23_on()) {
+            g_ne23_runs.fetch_add(1, std::memory_order_relaxed);
+            if (ne == 2) launch_dn<T, 2>(a, grid, s);
+            else launch_dn<T, 3>(a, grid, s);
+            return;
+        }
+#endif
     if (ne <= 1) launch_dn<T, 1>(a, grid, s);
     else if (ne <= 4) launch_dn<T, 4>(a, grid, s);
     else if (ne <= 5 && ne56()) launch_dn<T, 5>(a, grid, s);
@@ -3363,6 +3411,10 @@ void set_mv_rows(int on) { g_mv_rows.store(on < 0 ? -1 : on ? 1 : 0, std::memory
 bool mv_rows_on() { return mv_rows(); }
 #if defined(MAYA_IQ_MV1_FORMS) && !defined(MAYA_USE_HIP)
 void set_mv1(int on) { g_mv1.store(on < 0 ? -1 : on ? 1 : 0, std::memory_order_relaxed); }
+#endif
+#if defined(MAYA_IQ_NE23_FORMS) && !defined(MAYA_USE_HIP)
+void set_ne23(int on) { g_ne23_set.store(on < 0 ? -1 : on != 0 ? 1 : 0, std::memory_order_relaxed); }
+long long ne23_runs() { return g_ne23_runs.load(std::memory_order_relaxed); }
 #endif
 #if defined(MAYA_IQ_TC_WIDE_FORMS) && !defined(MAYA_USE_HIP)
 void set_tc_wide(int on) { g_tc_wide.store(on < 0 ? -1 : on ? 1 : 0, std::memory_order_relaxed); }

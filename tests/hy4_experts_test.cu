@@ -737,6 +737,110 @@ void tc_wide_forms(std::mt19937& rng) {
 }
 #endif
 
+#if defined(MAYA_IQ_NE23_FORMS) && !defined(MAYA_USE_HIP)
+// MAYA_IQ_NE23: a window of 2 and of 3 tokens, the kernels for up to 2 / 3 entries an expert on vs off, every bit of h
+// and of the down's rows: every mix of experts with 1, 2 and 3 entries that fits 16 picks a token
+void ne23_forms(std::mt19937& rng) {
+    constexpr int E = 1536, NB = 48, R = 48;   // (the types' real width; experts; entries of 3 tokens)
+    cudaStream_t s;
+    CU(cudaStreamCreate(&s));
+    for (int type : {iq::kIQ2_XXS, iq::kIQ3_XXS}) {
+        const size_t rb = iq::row_bytes(type, E), mb = rb * E, blob = 3 * mb;
+        std::vector<uint8_t> host(blob * NB);
+        for (size_t r = 0; r < host.size() / rb; ++r) random_k(type, E, host.data() + r * rb, rng);
+        std::vector<int8_t> q(2 * R * E);
+        std::vector<float> d(2 * R * E / 32);
+        for (auto& v : q) v = (int8_t) ((int) (rng() % 255) - 127);
+        for (auto& v : d) v = 1e-5f * (float) (rng() % 1000 + 1);
+        uint8_t* dw;
+        int8_t* dq;
+        float *dd, *out;   // (out: h, then part)
+        unsigned long long* gp;
+        int* gi;   // (the groups' starts, their entries, their count)
+        CU(cudaMalloc(&dw, host.size()));
+        CU(cudaMalloc(&dq, q.size()));
+        CU(cudaMalloc(&dd, d.size() * 4));
+        CU(cudaMalloc(&out, 2 * R * E * 4));
+        CU(cudaMalloc(&gp, 8 * NB));
+        CU(cudaMalloc(&gi, 4 * 128));
+        CU(cudaMemcpy(dw, host.data(), host.size(), cudaMemcpyHostToDevice));
+        CU(cudaMemcpy(dq, q.data(), q.size(), cudaMemcpyHostToDevice));
+        CU(cudaMemcpy(dd, d.data(), d.size() * 4, cudaMemcpyHostToDevice));
+        std::vector<float> y[2] = {std::vector<float>(2 * R * E), std::vector<float>(2 * R * E)};
+        int mixes = 0, differ = 0, silent = 0;
+        long long runs[2] = {};   // (launches on the kernels for 2 / 3 entries, off and on)
+        for (int T : {2, 3})
+            for (int c = 0; c <= (T == 3 ? 16 : 0); ++c)
+                for (int b = 0; 2 * b + 3 * c <= 16 * T; ++b)
+                    for (int a1 = b + c == 0 ? 1 : 0; a1 + 2 * b + 3 * c <= 16 * T; ++a1) {
+                        std::vector<unsigned long long> p;
+                        std::vector<int> idx(128, 0);
+                        int used[3] = {}, n = 0, at = 0;
+                        bool fits = true;
+                        for (int g = 0; g < a1 + b + c; ++g) {   // (an expert's entries: the tokens with the most picks left)
+                            const int k = g < c ? 3 : g < c + b ? 2 : 1;
+                            bool took[3] = {};
+                            for (int i = 0; i < k; ++i) {
+                                int t = -1;
+                                for (int j = 0; j < T; ++j)
+                                    if (!took[j] && (t < 0 || used[j] < used[t])) t = j;
+                                took[t] = true;
+                                fits = fits && used[t] < 16;
+                                idx[64 + at++] = t * 16 + used[t]++ % 16;
+                            }
+                            p.push_back((unsigned long long) (dw + (size_t) ((g * 7 + mixes) % NB) * blob));
+                            idx[++n] = at;
+                        }
+                        if (!fits) continue;
+                        idx[127] = n;
+                        CU(cudaMemcpy(gp, p.data(), 8 * p.size(), cudaMemcpyHostToDevice));
+                        CU(cudaMemcpy(gi, idx.data(), 4 * 128, cudaMemcpyHostToDevice));
+                        iq::Args a;
+                        a.grp_ptr = gp;
+                        a.grp_start = gi;
+                        a.grp_ent = gi + 64;
+                        a.n_groups = gi + 127;
+                        a.tr[0] = 0;
+                        a.tr[1] = mb;
+                        a.tr[2] = 2 * mb;
+                        a.n_embd = a.n_ff = E;
+                        a.limit = 10.0f;
+                        a.tg = a.td = type;
+                        a.act = iq::kActSwiglu;
+                        a.xq = dq;
+                        a.xd = dd;
+                        a.hq = dq + R * E;
+                        a.hd = dd + R * E / 32;
+                        a.h = out;
+                        a.part = out + R * E;
+                        for (int on = 0; on < 2; ++on) {
+                            iq::set_ne23(on);
+                            const long long before = iq::ne23_runs();
+                            CU(cudaMemset(out, 0xff, 2 * R * E * 4));
+                            CHECK(iq::gate_up(a, 16 * T, T, s) && iq::down(a, 16 * T, T, s));
+                            runs[on] += iq::ne23_runs() - before;
+                            CU(cudaStreamSynchronize(s));
+                            CU(cudaMemcpy(y[on].data(), out, 2 * R * E * 4, cudaMemcpyDeviceToHost));
+                        }
+                        ++mixes;
+                        differ += std::memcmp(y[0].data(), y[1].data(), 2 * R * E * 4) != 0;
+                        silent += !std::isfinite(y[1][0]) || !std::isfinite(y[1][R * E]);   // (nothing written)
+                    }
+        iq::set_ne23(-1);
+        std::printf("  windows of 2 and 3 tokens, %s: MAYA_IQ_NE23 on vs off: other bits in %d of %d mixes of entries, "
+                    "%lld launches on its kernels\n", iq::name(type), differ, mixes, runs[1]);
+        CHECK(mixes > 1000 && differ == 0 && silent == 0 && runs[0] == 0 && runs[1] == 2LL * mixes);
+        cudaFree(dw);
+        cudaFree(dq);
+        cudaFree(dd);
+        cudaFree(out);
+        cudaFree(gp);
+        cudaFree(gi);
+    }
+    cudaStreamDestroy(s);
+}
+#endif
+
 #if defined(MAYA_IQ_MV1_FORMS) && !defined(MAYA_USE_HIP)
 // MAYA_IQ_MV1: one column's GEMVs, the forms on vs off, every output bit: the matrices through mv (one job and two), the
 // short heads through mv_heads, the matrix at offsets 0, 2, 4 and 6 from an 8-byte boundary (mv takes the Q8_0 form at 0
@@ -1025,6 +1129,12 @@ int main() {
     {
         std::mt19937 rng2(7);   // (its own draws: the cases after it keep theirs)
         tc_wide_forms(rng2);
+    }
+#endif
+#if defined(MAYA_IQ_NE23_FORMS) && !defined(MAYA_USE_HIP)
+    {
+        std::mt19937 rng2(7);   // (its own draws: the cases after it keep theirs)
+        ne23_forms(rng2);
     }
 #endif
     // the lower-bit types (gate = up = down a layer): the same three forms
