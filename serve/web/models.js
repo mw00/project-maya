@@ -1165,10 +1165,14 @@ function Download() {
     <span>The setup's own download: it resumes where it stopped, checks every file's sha256, then builds the pack and writes the model's config, which appears in the list.</span>
     ${MS.catErr ? html`<div class="mdl-warn mdl-warn--err" role="alert">${MS.catErr}</div>` : !C ? html`<span role="status">Reading the catalog…</span>`
       : html`${C.models.filter((c) => c.top).map(row)}
-        ${C.models.filter((c) => !c.top && c.group !== "other" && !qwen4moeRow(c)).map(row)}
-        ${C.models.some((c) => c.group === "other" && !qwen4moeRow(c)) ? html`<b class="mdl-add__group">Other quants</b>
+        ${C.models.filter((c) => !c.top && c.group !== "other" && !qwen4moeRow(c) && !ds1214Row(c)).map(row)}
+        ${C.models.some(ds1214Row) ? html`<b class="mdl-add__group">DeepSeek-V4.1-Flash-1214</b>
+          <span>${C.models.some((c) => ds1214Row(c) && c.group !== "other") ? DS1214_DOWNLOADS : DS1214_DOWNLOADS_SOON}</span>
+          ${C.models.filter((c) => ds1214Row(c) && c.group !== "other").map(row)}
+          ${C.models.filter((c) => ds1214Row(c) && c.group === "other").map(row)}` : null}
+        ${C.models.some((c) => c.group === "other" && !qwen4moeRow(c) && !ds1214Row(c)) ? html`<b class="mdl-add__group">Other quants</b>
           <span>Files by other makers that the setup also downloads and runs: the same download, checks and pack.</span>
-          ${C.models.filter((c) => c.group === "other" && !qwen4moeRow(c)).map(row)}` : null}
+          ${C.models.filter((c) => c.group === "other" && !qwen4moeRow(c) && !ds1214Row(c)).map(row)}` : null}
         ${C.models.some((c) => qwen4moeRow(c) && !c.top) ? html`<b class="mdl-add__group">Qwen4-35B-A3B</b>
           <span>${QWEN4MOE_DOWNLOADS}</span>
           ${C.models.filter((c) => qwen4moeRow(c) && !c.top).map(row)}` : null}`}
@@ -1177,6 +1181,13 @@ function Download() {
 // Qwen4-35B-A3B's rows (the catalog's family qwen4moe: unsloth's GGUFs, the ids qwen4-<key> - tools/maya_quants.py
 // QWEN4_QUANTS) under a heading of their own: no pack is built for them, the engine reads the files in place
 const qwen4moeRow = (c) => c.family === "qwen4moe";
+// DeepSeek-V4.1-Flash-1214's rows (the catalog's section "deepseek-1214"): a heading of their own, Maya's Maya-XS
+// first (recommended), then unsloth's GGUFs - each with Maya's n-gram tables, drafter and vision tower
+const ds1214Row = (c) => c.section === "deepseek-1214";
+export const DS1214_DOWNLOADS = "The newer DeepSeek checkpoint. Maya's own Maya-XS first; unsloth's GGUFs below it, " +
+  "each with Maya's n-gram tables, drafter and vision tower.";
+export const DS1214_DOWNLOADS_SOON = "The newer DeepSeek checkpoint in unsloth's GGUFs, each with Maya's n-gram tables, " +
+  "drafter and vision tower. Maya's own Maya-XS appears here, recommended, once it is published.";
 export const QWEN4MOE_DOWNLOADS = "FITQ and GGUF quants (including unsloth's and ISTA-DASLab's): the " +
   "same download and checks, then the engine reads the files in place (no pack). One answer at a time for now.";
 

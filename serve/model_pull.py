@@ -47,7 +47,11 @@ IK2_OTHER = (("inkling-2-mini-ud-q4_k_xl", "ik2", Q.IK2_UNSLOTH, "unsloth"),)
 IK2_SMALL = (Q.IK2_SMALL_IDS[0], "ik2", Q.IK2_SMALL_QUANT, "peasantsmith")
 # (its smaller GGUF, IQ1_S-mix, 129.7 GB - the setup's where the IQ2_XXS-mix does not fit: its own row, its own id)
 IK2_SMALL_IQ1S = ("inkling-2-small-iq1_s-mix", "ik2", Q.IK2_SMALL_IQ1S, "peasantsmith")
-OTHER = tuple([(f"deepseek-{k}", "deepseek", k, by) for k, by in DS4_OTHER] + [("minimax-exl3", "minimax", "exl3", "Mia-AiLab")] +
+# DeepSeek-V4.1-Flash-1214's rows: a section of their own on the page (the owner, 15 Dec 2026: its own option wherever
+# a model is picked), Maya's Maya-XS first and recommended, unsloth's GGUFs below it - ids the setup's own --model ids
+DS4_1214_SECTION = "deepseek-1214"
+OTHER = tuple([(Q.setup_id("deepseek", k) if k in Q.DS4_1214_QUANTS else f"deepseek-{k}", "deepseek", k, by)
+               for k, by in DS4_OTHER] + [("minimax-exl3", "minimax", "exl3", "Mia-AiLab")] +
               [(f"glm-{k.lower()}", "glm", k, "turboderp") for k in GLM_EXL3] + list(QWEN_OTHER) + list(IK2_OTHER))
 GATED = ("abliterated-128g", "abliterated-256g")     # (orcarouter's repo is gated: the setup sends the user's HF token)
 EXL3_MIN_CC = 70                                     # (maya.DS4_MIN_CC / mm3_min_cc: the EXL3 quants from V100 on)
@@ -236,7 +240,8 @@ def catalog(root: Path, glm_sizes: dict | None = None, cfg: dict | None = None, 
             if ds1214 is not None and _offered(fam, key, backend, ccs):
                 out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "maya", "by": "Maya",
                             "note": "reads pictures", "installed": (fam, key) in have,
-                            "size_gb": round(float(ds1214["download_gb"]), 1)})
+                            "size_gb": round(float(ds1214["download_gb"]), 1), "section": DS4_1214_SECTION,
+                            "recommended": True})   # (Maya's own: first in its section and recommended, always)
             continue
         out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "maya", "by": "Maya",
                     "note": "experimental on Intel GPUs; text only" if backend == "intel" else "",
@@ -258,7 +263,8 @@ def catalog(root: Path, glm_sizes: dict | None = None, cfg: dict | None = None, 
             continue
         out.append({"id": ident, "family": fam, "name": _other_name(fam, key), "group": "other", "by": by,
                     "note": _note(fam, key, backend), "installed": (fam, key) in have,
-                    "size_gb": sizes.get(key) if fam == "glm" else extra.get(ident)})
+                    "size_gb": sizes.get(key) if fam == "glm" else extra.get(ident),
+                    **({"section": DS4_1214_SECTION} if fam == "deepseek" and key in Q.DS4_1214_QUANTS else {})})
     # GLM-5.3 (744B, glm-dsa): its downloads (maya.G53_MODELS) - NVIDIA from V100 on and AMD, not
     # on Metal; the id is the setup's --model name in lower case (Puller.start lowers what it is given); Maya's own
     # quant of it ("maya": GLM-5.3-Maya-XS) among Maya's, the others by their makers
@@ -404,7 +410,7 @@ def setup_command(model_id: str, cfg: dict | None) -> list:
     elif other[0] in ("qwen", "ik2"):                  # (their setup ids: maya_quants.QWEN_UD_IDS, IK2_IDS)
         which = ["--model", model_id]
     elif other[0] == "deepseek" and other[1] in Q.DS4_1214_QUANTS:   # (DeepSeek-V4.1-Flash-1214's: its setup id)
-        which = ["--model", Q.setup_id(*other)]
+        which = ["--model", model_id]
     else:                                              # (the model, its files by --ds4-quant / --mm3-quant)
         which = ["--model", Q.MODEL[other[0]], "--ds4-quant" if other[0] == "deepseek" else "--mm3-quant", other[1]]
     cmd = [sys.executable, str(ROOT / "maya.py"), "--setup", *which, "--download-model", "--yes",
