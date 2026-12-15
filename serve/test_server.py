@@ -3434,7 +3434,8 @@ class EngineEndTests(unittest.TestCase):
         n = self.note("ds4: CUDA0: an illegal memory access was encountered - the device's state is unknown\n"
                       "maya ds4 serve: a GPU's state is unknown after this request - the engine ends (exit 3) so the "
                       "server starts it again for the next request\n")
-        self.assertIn("a GPU took a fault inside a kernel", n)
+        self.assertIn("a GPU's state was lost", n)
+        self.assertIn("a fault inside a kernel", n)
         self.assertIn("the engine ends (exit 3)", n)
         self.assertNotIn("RAM", n)
 
