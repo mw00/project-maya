@@ -2301,7 +2301,7 @@ class StrataEngine:
         except OSError:
             pass
 
-    def stop(self):
+    def cut(self):
         """End the request in flight at its next step (its answer is cut there)."""
         self._ask_end()
         if self.can_stop:
@@ -9390,7 +9390,7 @@ def main() -> int:
                 print("[maya] stopping: the request in progress finished", flush=True)
             else:
                 print(f"[maya] stopping: the answer was not done after {wrap_s:.0f} s - cut there", flush=True)
-                engine.stop()
+                engine.cut()
                 # the cut request ends at its next step (DONE, or an error if the engine died): only then QUIT, so its
                 # last lines are read by the request and not by close()
                 with svc.fifo:
