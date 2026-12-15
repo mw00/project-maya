@@ -200,6 +200,33 @@ def mac_free_bytes() -> int | None:
     return sum(int(c.group(1)) for c in counts) * int(size.group(1))
 
 
+def pid_gone(pid: int) -> bool:
+    """Whether a process has ended (gone, or a zombie that only waits to be reaped: its memory is already freed)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:                                    # (EPERM: someone else's process by that number - alive)
+        return False
+    try:
+        with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as f:
+            return f.read().rsplit(")", 1)[1].split()[0] == "Z"
+    except (OSError, IndexError):
+        return False
+
+
+def linux_avail_bytes() -> int | None:
+    """MemAvailable of /proc/meminfo in bytes (Linux; an APU's GPU memory is this RAM), or None."""
+    try:
+        with open("/proc/meminfo", encoding="ascii") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
 def wait_gpu_release(pid: int, timeout: float = 60.0):
     """An engine that has ended still holds its GPU memory for a few seconds - the driver frees tens of GB of VRAM and
     its pinned RAM tier after the process is gone - and an engine started at once finds the cards full (the split
@@ -225,7 +252,26 @@ def wait_gpu_release(pid: int, timeout: float = 60.0):
     while time.time() - t0 < timeout:
         pids = gpu_pids() if gpu_pids else None
         if pids is None:
+            # (AMD, no NVML: no GPU list to ask.  The old engine's process gone first, then on Linux - where a
+            #  unified-memory APU's memory is the PC's RAM - until MemAvailable stops rising: a new engine started
+            #  while 100+ GB were still held planned its experts into memory that was not there (Sun, 15 Dec 2026).
+            #  At least the 5 s of before)
+            while time.time() - t0 < timeout and not pid_gone(pid):
+                time.sleep(0.5)
+            if sys.platform.startswith("linux"):
+                prev = linux_avail_bytes()
+                while prev is not None and time.time() - t0 < timeout:
+                    time.sleep(MAC_FREE_POLL_S)
+                    cur = linux_avail_bytes()
+                    if cur is None or cur - prev < MAC_FREE_SETTLE_BYTES:
+                        break
+                    prev = cur
             time.sleep(max(0.0, 5.0 - (time.time() - t0)))
+            took = time.time() - t0
+            if took >= timeout:
+                print(f"[maya] the old engine's memory was not all back after {timeout:.0f} s; starting anyway", flush=True)
+            elif took > 6:
+                print(f"[maya] the old engine has ended and its memory is back ({took:.0f} s)", flush=True)
             return
         if pid not in pids:
             if time.time() - t0 > 1:
