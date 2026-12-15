@@ -84,6 +84,20 @@ class DraftingMeasured(unittest.TestCase):
         say.assert_not_called()
 
 
+class AheadOfTime(unittest.TestCase):
+    """Linux / WSL2: maya-ds4 is compiled ahead of time for the card's chip."""
+    def test_chips(self):
+        for name, want in (("Intel(R) Arc(TM) B580 Graphics", "intel_gpu_bmg_g21"),
+                           ("Intel(R) Arc(TM) B570 Graphics", "intel_gpu_bmg_g21"),
+                           ("Intel(R) Arc(TM) A770 Graphics", "intel_gpu_acm_g10"),
+                           ("Intel(R) Arc(TM) A580 Graphics", "intel_gpu_acm_g10"),
+                           ("Intel(R) Arc(TM) A380 Graphics", "intel_gpu_acm_g11"),
+                           ("Intel Arc (Battlemage, e20b)", "intel_gpu_bmg_g21"),
+                           ("Intel Arc (Alchemist, 56a0)", "intel_gpu_acm_g10"),
+                           ("Intel(R) UHD Graphics 770", None)):
+            self.assertEqual(maya.intel_ds4_aot_target({"gpus": [{"name": name}]}), want, name)
+
+
 class NotPinnedYet(unittest.TestCase):
     def test_refused_in_words(self):
         with patch.object(maya, "ds4_maya_published", return_value=False), patch.object(maya, "fail",
