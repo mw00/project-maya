@@ -43,3 +43,19 @@ The client primed four independent 2,030-token conversations with a short code r
 | Compact candidates and per-slot completion | 512 | 5.109 s | 100.21 tok/s |
 
 All four sampled replies matched by SHA-256. The combined changes increased throughput by 13.85% in this single paired run.
+
+## Mixed prefill with long cached writers
+
+On December 15, 2026, the same two-card server ran three replays with engine `5a9392be`, compact candidates, per-slot decode completion, and four 1,048,576-token pipeline slots. The outer card owned CUDA device 0. Two sampled writers reused 127,022 tokens each and generated 2,048 tokens each. Once both writers were decoding, the client submitted an uncached 24,866-token prompt and requested 128 output tokens.
+
+| Concurrent prefill pass | Decode budget | Cold prefill | Combined writer output | Longest writer stream gap |
+| ---: | ---: | ---: | ---: | ---: |
+| 2,048 tokens | 0% | 10.411 s | 109.77 tok/s | 2.536 s |
+| 4,096 tokens | 0% | 7.974 s | 117.01 tok/s | 3.817 s |
+| 4,096 tokens | 5% | 8.462 s | 115.67 tok/s | 1.331 s |
+
+Combined writer throughput uses the wall time from first writer submission through last writer completion. The longest gap is measured between content events at the client. The writers' p95 gaps were 36.61, 36.69, and 37.10 ms. All eight request outputs matched by SHA-256 across the three arms, and single-writer decode at 127K measured 88.0, 88.2, and 88.0 tok/s.
+
+The service kept `IK2_PIPE_PREFILL_ROWS=4096` and `IK2_PAR_DECODE_PCT=5`. Compared with the 2,048-token control, that pair reduced mixed prefill time by 18.7% and increased combined writer throughput by 5.4%. These figures come from one replay per configuration.
+
+A separate CUDA fixture used two warps per block in place of four for full-attention FP8 decode while preserving the same logical splits. It matched FP32 and FP16 output, streamed split results, and CUDA graph replay on both cards. At 131,072 tokens the combined kernel times rose from 204.19 to 205.62 µs on the inner card and from 203.81 to 208.10 µs on the outer card. The experiment was dropped.
