@@ -8901,7 +8901,12 @@ struct Model::Impl {
             const int planned_slots = l.n_slots;
             const int tail_used = l.n_slots - l.n_main;
             int want_main = l.n_main;
-            const bool can_shrink = !is_x3_lend;
+            // (shrinking a layer's arena when an allocation fails: unified-memory devices only - an APU's VRAM is
+            //  the RAM the files' page cache and pinned buffers also take while loading; a discrete GPU keeps
+            //  v1.2.16's rule: tried again a few times, then a clear error, the plan never shrunk to hide it)
+            bool on_uma = false;
+            for (int m = 0; m < l.nm; ++m) on_uma = on_uma || devs[(size_t) member(l, m).dev].integrated;
+            const bool can_shrink = !is_x3_lend && on_uma;
             // If a member of this layer already ran tight on an earlier layer, clamp proactively to what fits now
             if (can_shrink && want_main > 0) {
                 bool any_tight = false;
