@@ -6,9 +6,12 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace hy4 {
@@ -128,6 +131,49 @@ enum class DmaRoom { fits, headroom, half };
 inline DmaRoom dma_room(double avail, double total, double bytes, double headroom, bool asked) {
     if (!(avail > 0) || avail - bytes < headroom) return DmaRoom::headroom;
     return !asked && bytes > 0.5 * total ? DmaRoom::half : DmaRoom::fits;
+}
+
+/// HY4_STREAM_DMA's registered page runs [first, second): sorted, none shares a page with another
+using PageRun = std::pair<uintptr_t, uintptr_t>;
+/// `v` sorted, the runs that overlap or touch merged
+inline std::vector<PageRun> merge_runs(std::vector<PageRun> v) {
+    std::sort(v.begin(), v.end());
+    std::vector<PageRun> out;
+    for (const PageRun& w : v) {
+        if (!out.empty() && w.first <= out.back().second) out.back().second = std::max(out.back().second, w.second);
+        else out.push_back(w);
+    }
+    return out;
+}
+inline uint64_t run_bytes(const std::vector<PageRun>& v) {
+    uint64_t n = 0;
+    for (const PageRun& r : v) n += (uint64_t) (r.second - r.first);
+    return n;
+}
+/// HY4_STREAM_DMA_FOLLOW: the way from the runs registered (`have`) to the ones wanted, in steps that share no page with
+/// one another: a run is released whole, so one that only loses or gains an expert goes and comes back in the same step.
+/// A step's `release` first, then its `add`; runs in both lists stay and are in no step
+struct RunStep {
+    std::vector<PageRun> release, add;
+    int64_t net() const { return (int64_t) run_bytes(add) - (int64_t) run_bytes(release); }
+    uintptr_t at() const {
+        return std::min(release.empty() ? UINTPTR_MAX : release[0].first, add.empty() ? UINTPTR_MAX : add[0].first);
+    }
+};
+inline std::vector<RunStep> run_steps(const std::vector<PageRun>& have, const std::vector<PageRun>& want) {
+    std::vector<PageRun> rel, add;
+    std::set_difference(have.begin(), have.end(), want.begin(), want.end(), std::back_inserter(rel));
+    std::set_difference(want.begin(), want.end(), have.begin(), have.end(), std::back_inserter(add));
+    std::vector<RunStep> out;
+    uintptr_t end = 0;
+    for (size_t i = 0, j = 0; i < rel.size() || j < add.size();) {
+        const bool r = j == add.size() || (i < rel.size() && rel[i] < add[j]);
+        const PageRun& p = r ? rel[i++] : add[j++];
+        if (out.empty() || p.first >= end) out.emplace_back();
+        (r ? out.back().release : out.back().add).push_back(p);
+        end = std::max(end, p.second);
+    }
+    return out;
 }
 
 /// The prompt chunk of a start that names none (--chunk auto): the largest of `cands` (largest first) whose plan

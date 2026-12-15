@@ -1586,7 +1586,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             m.answered(std::max<int64_t>(0, (int64_t) r.ids.size() + produced - 1));
             std::string perr;
             if (!m.save_profile(perr)) std::fprintf(stderr, "hy4: the expert profile: %s\n", perr.c_str());
-            m.idle();
+            m.idle([&] { return in.waiting(); });
         }
         std::fprintf(stderr,
                      "maya hy4 serve: prompt %zu tokens = %zu reused + %zu read in %.0f ms (%.1f tok/s), %lld generated "

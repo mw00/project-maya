@@ -42,6 +42,19 @@ int main() {
         in.take("GEN 1 5");
         CHECK(in.next(l) && !in.stop.load());
     }
+    {   // waiting() takes nothing and loses nothing
+        hy4::Lines in;
+        CHECK(!in.waiting());
+        in.take("STOP");
+        CHECK(!in.waiting());
+        in.take("GEN 1 5");
+        in.take("STOP");
+        CHECK(in.waiting() && in.waiting() && in.next(l) && l == "GEN 1 5" && in.stop.load() && !in.waiting());
+        in.take("QUIT");
+        CHECK(in.waiting() && in.next(l) && l == "QUIT" && !in.waiting());
+        in.end();
+        CHECK(in.waiting() && !in.next(l));
+    }
     {   // the reader's thread: lines cut anywhere, \r\n, the end with lines still waiting.  (Its thread is detached: never freed)
         static hy4::Lines& in = *new hy4::Lines;
         const std::string all = "GEN 1 5\r\nSTOP\nGEN 2 5\nQUIT\n";

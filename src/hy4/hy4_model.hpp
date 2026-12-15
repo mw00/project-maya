@@ -151,8 +151,9 @@ public:
     /// so the next placement is the same with drafting on or off; -1: every row fed.  Before save_profile and idle()
     void answered(int64_t end);
     /// Between requests: HY4_HOT moves the experts in VRAM to what the scores call for (the answers' routing) - the
-    /// only place it moves them, so an answer runs on one placement; nothing where it is off
-    void idle();
+    /// only place it moves them, so an answer runs on one placement; nothing where it is off.  Then HY4_STREAM_DMA_FOLLOW
+    /// registers the pages of the ones that left VRAM, until `waits` says that a request has arrived (asked often)
+    void idle(const std::function<bool()>& waits = {});
     /// Wait (max_s at most) for the load's background work on the CPU lane's experts - their reads into memory and
     /// HY4_STREAM_DMA's registration - to end; true: ended.  For timings that start on a settled engine
     bool settle(double max_s);

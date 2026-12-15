@@ -4,6 +4,8 @@
 // text only, 8-bit rows text only; nothing that fits no way.
 #include "../src/hy4/hy4_plan.hpp"
 
+#include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <string>
 #include <vector>
@@ -493,6 +495,55 @@ int main() {
         const std::vector<int> short_map = {0, 1};   // (past a map's end: not held there)
         CHECK(hy4::experts_held(8, {&short_map}) == 2);
         CHECK(hy4::experts_held(0, {&all}) == 0);
+    }
+    {   // HY4_STREAM_DMA_FOLLOW's steps: matrices of 148.5 pages at odd places, experts trading places, as HY4_HOT swaps them.
+        // Two tensors end to end (e < ne, the rest): the border lies inside a page, so a run may span both
+        uint32_t seed = 7;
+        auto rnd = [&](uint32_t n) { return (seed = seed * 1664525u + 1013904223u, (seed >> 8) % n); };
+        const uintptr_t pg = 4096, st = 608256;
+        const int ne = 64;
+        for (int tail = 0; tail < 40; ++tail) {
+            const uintptr_t base = 0x10000000 + 128 * rnd(32);
+            std::vector<char> out_((size_t) 2 * ne, 0);
+            for (int e = 0; e < 2 * ne; ++e) out_[(size_t) e] = rnd(3) == 0;
+            auto runs = [&] {
+                std::vector<hy4::PageRun> v;
+                for (int e = 0; e < 2 * ne; ++e)
+                    if (out_[(size_t) e]) v.emplace_back((base + e * st) & ~(pg - 1), (base + (e + 1) * st + pg - 1) & ~(pg - 1));
+                return hy4::merge_runs(v);
+            };
+            out_[(size_t) ne - 1] = out_[(size_t) ne] = 1;   // (the run over the border, there at first)
+            std::vector<hy4::PageRun> have = runs();
+            for (int round = 0; round < 10; ++round) {
+                if (round == 0) out_[(size_t) ne] = 0;   // (... then one side of it goes)
+                for (int k = 0; round > 0 && k < 6; ++k) std::swap(out_[rnd(2 * ne)], out_[rnd(2 * ne)]);
+                const std::vector<hy4::PageRun> want = runs();
+                std::vector<hy4::RunStep> steps = hy4::run_steps(have, want);
+                std::stable_sort(steps.begin(), steps.end(), [](const auto& a, const auto& b) { return a.net() < b.net(); });
+                const uint64_t limit = std::max(hy4::run_bytes(have), hy4::run_bytes(want));
+                // (every other round cut short, as by a request: the next one goes on from what is registered then)
+                size_t left = round % 2 == 1 ? rnd((uint32_t) steps.size() + 1) : steps.size();
+                const bool cut = left < steps.size();
+                for (const hy4::RunStep& s : steps) {
+                    if (left-- == 0) break;
+                    for (const hy4::PageRun& r : s.release) {
+                        const auto it = std::find(have.begin(), have.end(), r);   // (only what is registered, and whole)
+                        CHECK(it != have.end());
+                        have.erase(it);
+                    }
+                    for (const hy4::PageRun& r : s.add) {
+                        for (const hy4::PageRun& h : have) CHECK(r.second <= h.first || h.second <= r.first);   // (no page twice)
+                        have.push_back(r);
+                        CHECK(hy4::run_bytes(have) <= limit);
+                    }
+                }
+                std::sort(have.begin(), have.end());
+                CHECK(cut || have == want);
+                CHECK(cut || hy4::run_steps(have, want).empty());
+            }
+        }
+        const std::vector<hy4::PageRun> nothing, page(1, hy4::PageRun(4096, 8192));
+        CHECK(hy4::run_steps(nothing, nothing).empty() && hy4::run_steps(nothing, page).size() == 1);
     }
     // HY4_DFLY_SPLIT's layout: kept where it fits with half of the other layout's experts or more, and where nothing else fits
     // (a rig as the engine's placement: 42 layers in order over the GPUs, each its own parts and the same share of 512 experts,

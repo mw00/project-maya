@@ -70,6 +70,11 @@ struct Lines {
         q.pop_front();
         return true;
     }
+    /// whether next() would return at once: a request, QUIT or the end.  Nothing is taken; STOP and WRAP are not lines
+    bool waiting() {
+        std::lock_guard<std::mutex> lk(mu);
+        return !q.empty() || eof;
+    }
 
 private:
     struct Line {

@@ -58,6 +58,7 @@
 #include <map>
 #include <numeric>
 #include <mutex>
+#include <set>
 #include <thread>
 #include <type_traits>
 
@@ -417,6 +418,7 @@ struct Layer {
     }
     // expert e is the CPU lane's here (a member's slot -1 alone is another member's expert)
     bool on_lane(int e) const { return tpm < 0 ? slot_of[(size_t) e] < 0 : !lane_e.empty() && lane_e[(size_t) e] != 0; }
+    std::vector<int> bounced;   // (HY4_STREAM_DMA_FOLLOW: how often prompts copied each expert through the pinned bounce)
     int n_lane() const {
         if (tpm < 0) return (int) slot_of.size() - n_res;
         int n = 0;
@@ -592,6 +594,14 @@ struct Gpu {
     // (several tokens: each picked position's row once - kv_pick_union's slot [max_ctx], count, list and keys)
     int *pslot = nullptr, *pcount = nullptr, *plist = nullptr, *pkeys = nullptr;
 
+    // what s, os and cs have queued is done - every stream that copies the experts from the host (stage_pass's callers).
+    // All of them waited for, whichever fails; false: one did
+    bool quiet() {
+        bool ok = cudaSetDevice(dev) == cudaSuccess;
+        for (cudaStream_t c : {s, os, cs})
+            if (c != nullptr && cudaStreamSynchronize(c) != cudaSuccess) ok = false;
+        return ok;
+    }
     template <typename T>
     bool alloc(T*& p, size_t n, std::string& err) {
         void* v = nullptr;
@@ -832,12 +842,12 @@ struct Model::Impl {
     // themselves - the CPU lane's experts' page runs registered read-only for the GPUs once the placer thread has read
     // them in - instead of copied into the pinned bounce first.  The same bytes in the same slots, the same passes: the
     // same sets and sums.  An expert whose matrices are not inside one registered run (one HY4_HOT moved to the lane
-    // after) goes through the bounce, as before.  Two RTX 3090s (PCIe 4.0 x16 and x4), Hy4-flash Maya-S: the bounce
+    // after) goes through the bounce, as before, or is registered between two requests (HY4_STREAM_DMA_FOLLOW).  Two RTX
+    // 3090s (PCIe 4.0 x16 and x4), Hy4-flash Maya-S: the bounce
     // copies were ~3 s of an 8K prompt's ~15.5 s and the x16 card's streaming ran at ~8 GB/s against 25 GB/s from pinned
     // pages
     struct DmaRuns {
-        std::vector<std::pair<uintptr_t, uintptr_t>> r;   // (registered page runs, sorted, disjoint)
-        double gb = 0;
+        std::vector<PageRun> r;   // (registered page runs, sorted, disjoint)
         bool covers(const void* p, size_t n) const {
             const uintptr_t a = (uintptr_t) p;
             auto it = std::upper_bound(r.begin(), r.end(), std::make_pair(a, UINTPTR_MAX));
@@ -1327,10 +1337,8 @@ struct Model::Impl {
         if (eg_populator.joinable()) eg_populator.join();
         fetch_report();
         for (auto& gp : G) {
-            cudaSetDevice(gp.dev);
-            if (gp.s) cudaStreamSynchronize(gp.s);
+            (void) gp.quiet();
             if (gp.fxst) cudaStreamSynchronize(gp.fxst);
-            if (gp.os) cudaStreamSynchronize(gp.os);
         }
         if (auto dr = dma_get()) {   // (HY4_STREAM_DMA's pages: once no copy reads them)
             for (const auto& [a, b] : dr->r) cudaHostUnregister((void*) a);
@@ -8599,15 +8607,10 @@ struct Model::Impl {
                       "copied through the pinned buffer", bytes / 1e9, w);
         return b;
     }
-    // (HY4_STREAM_DMA, the placer thread) the CPU lane's experts' page runs - consecutive experts of a tensor in one run,
-    // widened to whole pages, runs that touch merged - registered read-only for every GPU and published as they go.  Runs of
-    // one tensor never share a page (an expert between them is ~600 KB); a run that will not register is left out.
-    // Only where the RAM has the room for all of them (dma_room), looked at before the first run and again every
-    // GB: where another program took the RAM meanwhile no more runs are registered
-    void dma_register(const std::vector<std::pair<const Layer*, std::vector<int>>>& on_cpu) {
-        const double t0 = now_s();
+    // (HY4_STREAM_DMA) the page runs of these experts' matrices in the model's file, merged where they touch
+    static std::vector<PageRun> page_runs(const std::vector<std::pair<const Layer*, std::vector<int>>>& on_cpu) {
         const uintptr_t pg = 4096;
-        std::vector<std::pair<uintptr_t, uintptr_t>> want;
+        std::vector<PageRun> want;
         for (const auto& [l, cpu] : on_cpu) {
             const CpuExperts& cx = l->cex;
             if (cx.blobp || cx.step || cpu.empty()) continue;   // (the file's tensors only)
@@ -8625,56 +8628,234 @@ struct Model::Impl {
                 }
             }
         }
-        std::sort(want.begin(), want.end());
-        auto dr = std::make_shared<DmaRuns>();
-        for (const auto& w : want) {
-            if (!dr->r.empty() && w.first <= dr->r.back().second) dr->r.back().second = std::max(dr->r.back().second, w.second);
-            else dr->r.push_back(w);
-        }
-        if (G.empty() || dr->r.empty()) return;
-        double all = 0, next = 0;
-        for (const auto& [a, b] : dr->r) all += (double) (b - a);
+        return merge_runs(std::move(want));
+    }
+    // (HY4_STREAM_DMA, the placer thread) the CPU lane's experts' page runs - consecutive experts of a tensor in one run,
+    // widened to whole pages, runs that touch merged - registered read-only for every GPU and published as they go.  Runs of
+    // one tensor never share a page (an expert between them is ~600 KB); a run that will not register is left out.
+    // Only where the RAM has the room for all of them (dma_room), looked at before the first run and again every
+    // GB: where another program took the RAM meanwhile no more runs are registered
+    void dma_register(const std::vector<std::pair<const Layer*, std::vector<int>>>& on_cpu) {
+        const double t0 = now_s();
+        const std::vector<PageRun> want = page_runs(on_cpu);
+        if (G.empty() || want.empty()) return;
+        const double all = (double) run_bytes(want);
+        double gb = 0, next = 0;   // (registered so far; the next look at the RAM)
         cudaSetDevice(G[0].dev);
-        std::vector<std::pair<uintptr_t, uintptr_t>> ok;
+        std::vector<PageRun> ok;
         // (the runs registered so far are published every GB, not only once all are: a prompt sent meanwhile copies from
         //  them already.  Each time a new list of finished runs only, under dma_mu: a reader keeps the list it took)
         double shown = 0;
         auto publish = [&] {
             auto p = std::make_shared<DmaRuns>();
             p->r = ok;
-            p->gb = shown = dr->gb;
+            shown = gb;
             std::lock_guard<std::mutex> lk(dma_mu);
             dma_runs = std::move(p);
         };
-        for (const auto& [a, b] : dr->r) {
+        for (const auto& [a, b] : want) {
             if (placer_stop.load()) break;
-            if (dr->gb >= shown + 1.0) publish();
-            if (dr->gb * 1e9 >= next) {
+            if (gb >= shown + 1.0) publish();
+            if (gb * 1e9 >= next) {
                 const double avail = (double) ram_available();
                 const DmaRoom room = dma_room_now(avail, all);
                 if (room != DmaRoom::fits) {
-                    std::fprintf(stderr, "%s\n", dma_no_room(room, all - dr->gb * 1e9, avail).c_str());
+                    std::fprintf(stderr, "%s\n", dma_no_room(room, all - gb * 1e9, avail).c_str());
                     break;
                 }
-                next = dr->gb * 1e9 + 1e9;
+                next = gb * 1e9 + 1e9;
             }
             if (cudaHostRegister((void*) a, b - a, cudaHostRegisterPortable | cudaHostRegisterReadOnly) == cudaSuccess) {
                 ok.emplace_back(a, b);
-                dr->gb += (double) (b - a) / 1e9;
+                gb += (double) (b - a) / 1e9;
             } else {
                 (void) cudaGetLastError();
             }
         }
-        dr->r = std::move(ok);
-        if (dr->r.empty()) return;
+        if (ok.empty()) return;
         std::fprintf(stderr, "maya-hy4: CPU lane: %.1f GB of its experts' pages registered for the GPUs' copies in %.1f s "
-                     "(%zu runs; HY4_STREAM_DMA=0: not)\n", dr->gb, now_s() - t0, dr->r.size());
-        std::lock_guard<std::mutex> lk(dma_mu);
-        dma_runs = std::move(dr);
+                     "(%zu runs; HY4_STREAM_DMA=0: not)\n", gb, now_s() - t0, ok.size());
+        publish();
+    }
+    // every stream that copies from registered pages (Gpu::quiet) has nothing left to do.  A copy is
+    // only queued when its call returns, the GPU reads the pages later: pages released before that may be another
+    // program's by then, and the GPU would read those without an error.  (A list nobody holds any more says nothing about
+    // that)
+    bool dma_quiet() {
+        bool ok = true;
+        for (Gpu& gp : G) ok = gp.quiet() && ok;
+        return ok;
+    }
+    // HY4_STREAM_DMA_FOLLOW (on; 0: off): the registered runs brought to the experts that are outside VRAM now,
+    // after HY4_HOT's swaps - without it one that left VRAM since the start goes through the pinned bounce for good.  From
+    // idle() alone, on the engine's thread: no forward runs, none can start, and dma_quiet() waits for what a stopped one
+    // left.  State against state, so a round that a request cut short is made good by the next one.  Released first, then
+    // registered, never more than the start registered.  The experts that prompts copied through the bounce most come
+    // first, then the ones the answers use most: a pause may be short, and a prompt streams some of them only.  A run the
+    // driver does not register is left out.  An error in waiting for the copies or in releasing: no more following, what is
+    // registered stays in use
+    bool dma_stuck = false;
+    std::set<PageRun> dma_refused;   // (runs the driver did not register: not tried again)
+    uint64_t dma_limit = 0;   // (the bytes the start registered)
+    static bool dma_follows() {
+        static const bool on = nv_switch("HY4_STREAM_DMA_FOLLOW");   // (AMD, Intel: not measured, off)
+        return on;
+    }
+    void dma_follow(const std::function<bool()>& waits) {
+        if (!dma_follows() || !dma_want || dma_stuck || tp > 1 || !lane || G.empty()) return;
+        if (placing.load() || pp_live.load()) return;   // (the start's registration goes on)
+        const std::shared_ptr<const DmaRuns> have = dma_get();
+        if (!have || (waits && waits())) return;
+        const double t0 = now_s();
+        if (dma_limit == 0) dma_limit = run_bytes(have->r);
+        std::vector<std::pair<const Layer*, std::vector<int>>> out;
+        struct Tensor {
+            uintptr_t at;
+            size_t step;
+            const Layer* l;
+        };
+        std::vector<Tensor> tensors;
+        for (const Layer& l : lane_layers()) {
+            const CpuExperts& cx = l.cex;
+            if (!l.partial() || cx.blobp || cx.step) continue;
+            std::vector<int> cpu;
+            for (int e = 0; e < (int) l.slot_of.size(); ++e)
+                if (l.on_lane(e)) cpu.push_back(e);
+            for (const uint8_t* t : {cx.gate, cx.up, cx.down})
+                tensors.push_back({(uintptr_t) t, t == cx.down ? cx.d_stride : cx.g_stride, &l});
+            out.emplace_back(&l, std::move(cpu));
+        }
+        std::sort(tensors.begin(), tensors.end(), [](const Tensor& a, const Tensor& b) { return a.at < b.at; });
+        const std::vector<RunStep> steps = run_steps(have->r, page_runs(out));
+        if (steps.empty()) return;
+        struct Todo {
+            const RunStep* st;
+            int64_t net;
+            std::pair<int, float> need{0, 0.0f};   // (its experts that come: most copies through the bounce, score)
+        };
+        std::vector<Todo> room, gain;   // (the steps that take no more pages than they give, the others)
+        // (the RAM short: what went into VRAM is released, nothing registered.  A step of more than kStep - whole tensors in
+        //  one run, where nearly all experts are outside VRAM - would keep a request waiting: not done)
+        const bool tight = dma_room_now((double) ram_available(), (double) dma_limit) != DmaRoom::fits;
+        constexpr uint64_t kStep = 48 << 20;
+        size_t n_long = 0;
+        for (const RunStep& st : steps) {
+            if (tight && !st.add.empty()) continue;
+            if (st.release.empty() && std::all_of(st.add.begin(), st.add.end(), [&](const PageRun& r) { return dma_refused.count(r) != 0; }))
+                continue;
+            if (std::max(run_bytes(st.add), run_bytes(st.release)) > kStep) {
+                ++n_long;
+                continue;
+            }
+            Todo t{&st, st.net()};
+            for (const PageRun& r : st.add) {
+                auto it = std::upper_bound(tensors.begin(), tensors.end(), r.first + 4095,
+                                           [](uintptr_t p, const Tensor& x) { return p < x.at; });
+                if (it == tensors.begin()) continue;
+                const Tensor& x = *std::prev(it);
+                const size_t e0 = r.first > x.at ? (r.first - x.at + 4095) / x.step : 0;
+                for (size_t e = e0; e < (size_t) g.n_expert && x.at + e * x.step + 4096 < r.second; ++e) {
+                    const size_t k = (size_t) x.l->il * g.n_expert + e;
+                    t.need = std::max(t.need, std::make_pair(e < x.l->bounced.size() ? x.l->bounced[e] : 0,
+                                                             k < hot.score.size() ? hot.score[k] : 0.0f));
+                }
+            }
+            (t.net > 0 ? gain : room).push_back(t);
+        }
+        auto first = [](const Todo& a, const Todo& b) { return a.need != b.need ? a.need > b.need : a.net < b.net; };
+        std::stable_sort(room.begin(), room.end(), first);
+        std::stable_sort(gain.begin(), gain.end(), first);
+        if (room.empty() && gain.empty()) return;
+        if (!dma_quiet()) {
+            dma_stuck = true;
+            cudaSetDevice(G[0].dev);
+            (void) cudaGetLastError();
+            std::fprintf(stderr, "maya-hy4: HY4_STREAM_DMA_FOLLOW off: a GPU's copies did not end\n");
+            return;
+        }
+        cudaSetDevice(G[0].dev);
+        std::set<PageRun> reg(have->r.begin(), have->r.end());
+        uint64_t total = run_bytes(have->r), moved = 0;
+        size_t done = 0, n_rel = 0, n_add = 0;
+        bool cut = false;
+        double t_read = 0, t_rel = 0, t_add = 0, t_long = 0;
+        for (size_t i = 0, j = 0; (i < room.size() || j < gain.size()) && !dma_stuck;) {
+            if (waits && waits()) {
+                cut = true;
+                break;
+            }
+            const bool fits = j < gain.size() && (int64_t) total + gain[j].net <= (int64_t) dma_limit;
+            if (!fits && i == room.size()) {   // (no room to be had for this one: the bounce)
+                ++j;
+                continue;
+            }
+            const Todo& t = fits && (i == room.size() || gain[j].need >= room[i].need) ? gain[j++] : room[i++];
+            // (read on the lane's threads before: an expert that was in VRAM since the start may not be in memory, and
+            //  the driver would read it from the disk a page at a time)
+            const double a = now_s();
+            for (const PageRun& r : t.st->add) {
+                constexpr size_t kPart = 128 << 10;
+                lane->parallel_for((int) ((r.second - r.first + kPart - 1) / kPart), [&](int part) {
+                    volatile uint8_t sink = 0;
+                    for (uintptr_t p = r.first + (size_t) part * kPart, e = std::min(r.second, p + kPart); p < e; p += 4096)
+                        sink = sink ^ *(const uint8_t*) p;
+                });
+            }
+            const double b = now_s();
+            for (const PageRun& r : t.st->release) {
+                if (cudaHostUnregister((void*) r.first) != cudaSuccess) {
+                    dma_stuck = true;
+                    break;
+                }
+                reg.erase(r);
+                total -= r.second - r.first;
+                ++n_rel;
+            }
+            const double c = now_s();
+            for (const PageRun& r : t.st->add) {
+                if (dma_stuck) break;
+                if (dma_refused.count(r) != 0) continue;
+                if (cudaHostRegister((void*) r.first, r.second - r.first,
+                                     cudaHostRegisterPortable | cudaHostRegisterReadOnly) != cudaSuccess) {
+                    (void) cudaGetLastError();   // (left out, as at the start: its experts go through the bounce)
+                    dma_refused.insert(r);
+                    continue;
+                }
+                reg.insert(r);
+                total += r.second - r.first;
+                moved += r.second - r.first;
+                ++n_add;
+            }
+            const double d = now_s();
+            t_read += b - a, t_rel += c - b, t_add += d - c, t_long = std::max(t_long, d - a);
+            if (dma_stuck) break;
+            ++done;
+        }
+        if (dma_stuck) {
+            (void) cudaGetLastError();
+            std::fprintf(stderr, "maya-hy4: HY4_STREAM_DMA_FOLLOW off: the driver did not release a run of pages; the "
+                                 "experts of that step, and the ones that leave VRAM from now on, go through the pinned buffer\n");
+        }
+        auto dr = std::make_shared<DmaRuns>();   // (always what IS registered, however the round ended)
+        dr->r.assign(reg.begin(), reg.end());
+        {
+            std::lock_guard<std::mutex> lk(dma_mu);
+            dma_runs = std::move(dr);
+        }
+        if (!cut)
+            for (Layer& l : lane_layers()) l.bounced.clear();
+        if (hot.log)
+            std::fprintf(stderr, "maya-hy4: HY4_STREAM_DMA_FOLLOW: %zu of %zu steps%s%s, %zu too long, %zu runs refused; %zu runs released, %zu "
+                         "registered (%.2f GB), %.2f of %.2f GB registered now; read %.1f, release %.1f, register %.1f, all "
+                         "%.1f ms, the longest step %.1f ms\n", done, steps.size(), cut ? " (a request waits)" : "",
+                         tight ? " (the RAM is short: released only)" : "", n_long, dma_refused.size(), n_rel, n_add, (double) moved / 1e9,
+                         (double) total / 1e9, (double) dma_limit / 1e9, t_read * 1e3, t_rel * 1e3, t_add * 1e3,
+                         (now_s() - t0) * 1e3, t_long * 1e3);
     }
     // (a pass's np experts u[0..np) into the staging slots dst, on stream cs: each expert whose three matrices lie in
     //  registered runs DMA'd from them, the rest copied into bounce's slots on the lane's threads (CPU ms into
-    //  stream_ms) and DMA'd from there.  The caller keeps bounce until the copies are done)
+    //  stream_ms) and DMA'd from there.  The caller keeps bounce until the copies are done.
+    //  A caller with a stream other than the Gpu's s, os and cs: add it to Gpu::quiet, HY4_STREAM_DMA_FOLLOW releases pages)
     bool stage_pass(Layer& l, const int* u, int np, uint8_t* bounce, uint8_t* dst, cudaStream_t cs, const DmaRuns* dr,
                     bool count, std::string& err) {
         const CpuExperts& cx = l.cex;
@@ -8699,6 +8880,10 @@ struct Model::Impl {
             ++direct;
         }
         if (count) sst().streamed_dma += direct;
+        if (dr != nullptr && dma_follows() && !via.empty()) {
+            l.bounced.resize((size_t) g.n_expert, 0);
+            for (int i : via) ++l.bounced[(size_t) u[i]];
+        }
         if (via.empty()) return true;
         const double tc = now_s();
         {
@@ -12409,12 +12594,7 @@ struct Model::Impl {
         }
         eg_pipe_end();   // (HY4_EG_PIPE; a failed forward's: its waits ended by pp_failed)
         if (!ok) {
-            for (int gi : {pp.g0, pp.g1}) {
-                Gpu& gq = G[(size_t) gi];
-                cudaSetDevice(gq.dev);
-                cudaStreamSynchronize(gq.s);
-                if (gq.os) cudaStreamSynchronize(gq.os);
-            }
+            for (int gi : {pp.g0, pp.g1}) (void) G[(size_t) gi].quiet();
             for (cudaStream_t c : pp.cs)
                 if (c) cudaStreamSynchronize(c);
             cudaSetDevice(hg.dev);
@@ -14026,13 +14206,14 @@ bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits
 void Model::answered(int64_t end) {
     if (m->hot.on && !m->hot.quiet) m->hot_settle(end < 0 ? m->o.max_ctx : end);
 }
-void Model::idle() {
+void Model::idle(const std::function<bool()>& waits) {
     std::string err;
     if (m->hot.on && !m->hot.quiet && !m->hot_rebalance(m->hot.max_swaps, err))
         std::fprintf(stderr, "maya-hy4: HY4_HOT: %s\n", err.c_str());
     // (HY4_KV_GROW: the cache's room past the conversation and kGrowRoom more positions lent to experts)
     if (m->grow_any() && !m->grow_set(m->end + Impl::kGrowRoom, err))
         std::fprintf(stderr, "maya-hy4: HY4_KV_GROW: %s\n", err.c_str());
+    m->dma_follow(waits);
 }
 
 bool Model::settle(double max_s) {
