@@ -16115,6 +16115,8 @@ int main(int argc, char** argv) {
     std::vector<int> kv_owner(kv_live.size());
     std::vector<std::vector<std::unique_ptr<ik2::kv_pages::Range>>> kv_parallel;
     const bool layer_pipeline = paged_kv && g_par > 1;
+    const char* share_setting = getenv("IK2_KV_SHARE_PREFIX");
+    const bool share_kv_prefix = layer_pipeline && !abl::loaded && share_setting && std::atoi(share_setting);
     if (paged_kv) {
         const char* pages_setting = getenv("IK2_KV_PAGE_MIB");
         const int page_mib = pages_setting ? std::atoi(pages_setting) : 16;
@@ -18957,16 +18959,26 @@ int main(int argc, char** argv) {
                 }
                 return true;
             }
+            const size_t copy = (size_t) pos * kv_row_bytes;
+            std::array<size_t, 2> shared{};
+            if (share_kv_prefix && !s.in_ram) {
+                for (int d = 0; d < 2; ++d) {
+                    use_dev(d);
+                    shared[d] = copy / kv_pools[d].bytes();
+                    for (size_t i = 0; i < live_ranges().size(); ++i)
+                        if (live_ranges()[i] && kv_owner[i] == d)
+                            live_ranges()[i]->share_prefix(s.full_pages[i], shared[d]);
+                }
+            }
             if (!paged_prepare(pos, it)) return false;
             const size_t full = (size_t) s.pos * kv_row_bytes;
-            const size_t copy = (size_t) pos * kv_row_bytes;
             for (int d = 0; d < 2; ++d) {
                 use_dev(d);
                 size_t offset = 0;
                 const auto& pool = kv_pools[d];
                 for (size_t i = 0; i < live_ranges().size(); ++i) {
                     if (!live_ranges()[i] || kv_owner[i] != d) continue;
-                    for (size_t j = 0; j < pool.count(copy); ++j) {
+                    for (size_t j = shared[d]; j < pool.count(copy); ++j) {
                         const size_t begin = j * pool.bytes();
                         const void* src = s.in_ram ? s.full_host[d].get() + offset + begin
                             : reinterpret_cast<void*>(pool.dma(s.full_pages[i][j]));
@@ -18976,6 +18988,9 @@ int main(int argc, char** argv) {
                     offset += full;
                 }
             }
+            if (shared[0] || shared[1])
+                std::fprintf(stderr, "paged KV: shared prefix pages per tensor %zu / %zu at checkpoint %d\n",
+                             shared[0], shared[1], pos);
             return true;
         };
 #endif
@@ -19922,6 +19937,9 @@ int main(int argc, char** argv) {
             };
 #ifdef MAYA_IK2_KV_PAGES
             auto pipeline_can_admit = [&](const Req& incoming) {
+                auto source = stash.end();
+                int pos = 0;
+                if (share_kv_prefix) std::tie(source, pos) = stash_find(incoming.ids, incoming.sig);
                 for (int d = 0; d < 2; ++d) {
                     auto& pool = kv_pools[d];
                     const auto pages = [&](const Req& r) {
@@ -19930,6 +19948,27 @@ int main(int argc, char** argv) {
                     };
                     size_t need = pages(incoming);
                     for (const auto& r : act) need += pages(r);
+                    if (share_kv_prefix) {
+                        // Charge one allocation per physical page, including pages the new slot will alias.
+                        std::unordered_set<unsigned> seen;
+                        auto count_aliases = [&](const ik2::kv_pages::Pages& mapped, size_t count) {
+                            for (size_t i = 0; i < count; ++i)
+                                if (!seen.insert(mapped[i]).second) --need;
+                        };
+                        for (size_t i = 0; i < kv_live.size(); ++i) {
+                            if (!kv_live[i] || kv_owner[i] != d) continue;
+                            for (const auto& r : act) {
+                                const auto& ranges = r.slot == 0 ? kv_live : kv_parallel[r.slot];
+                                const auto& mapped = ranges[i]->pages();
+                                count_aliases(mapped, mapped.size());
+                            }
+                            if (source != stash.end() && !source->in_ram) {
+                                const size_t bytes = (size_t) pos * kv_row_bytes;
+                                const size_t count = pos == source->pos ? pool.count(bytes) : bytes / pool.bytes();
+                                count_aliases(source->full_pages[i], count);
+                            }
+                        }
+                    }
                     if (need > pool.capacity()) return false;
                 }
                 return true;

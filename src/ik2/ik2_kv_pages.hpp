@@ -49,6 +49,7 @@ public:
         limit_ = total_bytes / page_bytes_;
         check(cuMemAddressReserve(&alias_, limit_ * page_bytes_, 0, 0, 0), "reserve DMA addresses");
         handles_.reserve(limit_);
+        refs_.reserve(limit_);
         free_.reserve(limit_);
     }
 
@@ -62,6 +63,7 @@ public:
             check(result, "allocate physical page");
             const auto page = static_cast<unsigned>(handles_.size());
             handles_.push_back(handle);
+            refs_.push_back(0);
             map(alias_ + page * page_bytes_, page);
             free_.push_back(page);
         }
@@ -80,16 +82,22 @@ public:
         if (free_.empty()) check(CUDA_ERROR_OUT_OF_MEMORY, "get a free page");
         const unsigned page = free_.back();
         free_.pop_back();
+        refs_[page] = 1;
         return page;
     }
-    void give(unsigned page) { free_.push_back(page); }
+    void retain(unsigned page) { ++refs_[page]; }
+    void give(unsigned page) {
+        if (--refs_[page] == 0) free_.push_back(page);
+    }
     void map(CUdeviceptr address, unsigned page) const {
         check(cuMemMap(address, page_bytes_, 0, handles_[page], 0), "map physical page");
     }
     void unmap(CUdeviceptr address) const { check(cuMemUnmap(address, page_bytes_), "unmap physical page"); }
-    void allow(CUdeviceptr address, size_t count) const {
-        if (count)
-            check(cuMemSetAccess(address, count * page_bytes_, &access_, 1), "set page access");
+    void allow(CUdeviceptr address, size_t count, bool writable = true) const {
+        if (!count) return;
+        CUmemAccessDesc access = access_;
+        if (!writable) access.flags = CU_MEM_ACCESS_FLAGS_PROT_READ;
+        check(cuMemSetAccess(address, count * page_bytes_, &access, 1), "set page access");
     }
 
 private:
@@ -98,6 +106,7 @@ private:
     size_t page_bytes_ = 0, limit_ = 0;
     CUdeviceptr alias_ = 0;
     std::vector<CUmemGenericAllocationHandle> handles_;
+    std::vector<unsigned> refs_;
     Pages free_;
 };
 
@@ -118,6 +127,7 @@ public:
 
     unsigned char* data() const { return reinterpret_cast<unsigned char*>(address_); }
     size_t size() const { return pages_.size(); }
+    const Pages& pages() const { return pages_; }
 
     void trim(size_t count) {
         while (pages_.size() > count) {
@@ -149,6 +159,17 @@ public:
         for (unsigned page : parked) append(page);
         pool_.allow(address_, parked.size());
         parked.clear();
+    }
+
+    // The scheduler supplies only complete pages before the restored write position.
+    void share_prefix(const Pages& parked, size_t count) {
+        if (!pages_.empty() || count > limit_ || count > parked.size())
+            check(CUDA_ERROR_INVALID_VALUE, "share KV prefix");
+        for (size_t i = 0; i < count; ++i) {
+            pool_.retain(parked[i]);
+            append(parked[i]);
+        }
+        pool_.allow(address_, count, false);
     }
 
 private:
