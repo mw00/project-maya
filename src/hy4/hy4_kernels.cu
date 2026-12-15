@@ -1434,52 +1434,32 @@ __global__ void __launch_bounds__(256) attn2_kernel(const float* __restrict__ q,
     }
 }
 #if !defined(MAYA_USE_HIP)
-// attn2_kernel for F16 rows with the scores of 4 keys side by side (HY4_ATTN_K4): every score's own sums in attn2_kernel's
-// order, then the 4 keys' softmax and sums one after the other - the same bits.  attn2_kernel waits for a key's score before
-// it starts the next one and reads the key's values from the tile again for the sums; here the waits overlap and the values
-// stay in registers.  The tile holds F16, so a chunk's 32 keys are one tile in the shared memory of attn2_kernel's 16
+// attn2_kernel with the scores of 4 keys side by side (HY4_ATTN_K4): every score's own sums in attn2_kernel's order, then
+// the 4 keys' softmax and sums one after the other - the same bits.  attn2_kernel waits for a key's score before it starts
+// the next one and reads the key's values from the tile again for the sums; here the waits overlap and the values stay in
+// registers.  The tile holds F16, so a chunk's 32 keys are one tile in the shared memory of attn2_kernel's 16
 __device__ __forceinline__ __half2 half2_bits(unsigned u) {
     __half2 v;
     v.x = __ushort_as_half((unsigned short) (u & 0xffffu));
     v.y = __ushort_as_half((unsigned short) (u >> 16));
     return v;
 }
-__global__ void __launch_bounds__(256) attn4_kernel(const float* __restrict__ q, int H, const void* __restrict__ cache_v,
-                                                    int ring, const int* __restrict__ keys, int ldk,
-                                                    const int* __restrict__ lo, const int* __restrict__ nk, float scale,
-                                                    int nchunk, float* __restrict__ ws) {
-    constexpr int K = 4;
-    static_assert(kKCmin % K == 0, "attn4_kernel: a chunk in whole groups of keys");
-    __shared__ __half2 tile[kKCmin][kRowW];
-    __shared__ int rows[kKCmin];
-    const int c = blockIdx.x, t = blockIdx.z, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int h = blockIdx.y * 8 + w, k0 = c * kKCmin, nt = min(kKCmin, nk[t] - k0);   // (nt <= 0: a chunk without keys)
-    float qr[18];
-    if (h < H) {
-        const float* qh = q + ((size_t) t * H + h) * (2 * kRowW);
+// (the head's query: this lane's 18 of its 576 values)
+__device__ __forceinline__ void attn4_query(const float* __restrict__ qh, int lane, float (&qr)[18]) {
 #pragma unroll
-        for (int i = 0; i < 9; ++i) {
-            const float2 v = *(const float2*) (qh + 2 * (lane + 32 * i));
-            qr[2 * i] = v.x;
-            qr[2 * i + 1] = v.y;
-        }
+    for (int i = 0; i < 9; ++i) {
+        const float2 v = *(const float2*) (qh + 2 * (lane + 32 * i));
+        qr[2 * i] = v.x;
+        qr[2 * i + 1] = v.y;
     }
-    if ((int) threadIdx.x < nt) {
-        const int p = keys ? keys[(size_t) t * ldk + k0 + threadIdx.x] : lo[t] + k0 + (int) threadIdx.x;
-        rows[threadIdx.x] = ring > 0 ? p % ring : p;
-    }
-    __syncthreads();
-    for (int it = threadIdx.x; it < nt * 72; it += blockDim.x) {   // (a row: 72 words of 4 pairs)
-        const int r = it / 72, ci = it % 72;
-        const uint4 u = *(const uint4*) ((const uint8_t*) cache_v + ((size_t) rows[r] * kRowW + 4 * ci) * 4);
-        tile[r][4 * ci] = half2_bits(u.x);
-        tile[r][4 * ci + 1] = half2_bits(u.y);
-        tile[r][4 * ci + 2] = half2_bits(u.z);
-        tile[r][4 * ci + 3] = half2_bits(u.w);
-    }
-    __syncthreads();
-    if (h >= H) return;
-    float m = -INFINITY, l = 0.0f, acc[16];
+}
+// (a head's warp over the tile's nt keys: their maximum m, the softmax's sum l, this lane's 16 of the weighted sums)
+__device__ __forceinline__ void attn4_sums(const __half2 (&tile)[kKCmin][kRowW], const float (&qr)[18], int lane, int nt,
+                                           float scale, float& m, float& l, float (&acc)[16]) {
+    constexpr int K = 4;
+    static_assert(kKCmin % K == 0, "attn4_sums: a chunk in whole groups of keys");
+    m = -INFINITY;
+    l = 0.0f;
 #pragma unroll
     for (int i = 0; i < 16; ++i) acc[i] = 0.0f;
     for (int j = 0; j < nt; j += K) {
@@ -1529,7 +1509,9 @@ __global__ void __launch_bounds__(256) attn4_kernel(const float* __restrict__ q,
             m = mn;
         }
     }
-    float* o = ws + (((size_t) t * H + h) * nchunk + c) * (512 + 2);
+}
+// (the chunk's partial result, as attn2_kernel writes it)
+__device__ __forceinline__ void attn4_store(float* __restrict__ o, int lane, float m, float l, const float (&acc)[16]) {
     if (lane == 0) {
         o[0] = m;
         o[1] = l;
@@ -1539,6 +1521,100 @@ __global__ void __launch_bounds__(256) attn4_kernel(const float* __restrict__ q,
         o[2 + 2 * (lane + 32 * i)] = acc[2 * i];
         o[2 + 2 * (lane + 32 * i) + 1] = acc[2 * i + 1];
     }
+}
+__global__ void __launch_bounds__(256) attn4_kernel(const float* __restrict__ q, int H, const void* __restrict__ cache_v,
+                                                    int ring, const int* __restrict__ keys, int ldk,
+                                                    const int* __restrict__ lo, const int* __restrict__ nk, float scale,
+                                                    int nchunk, float* __restrict__ ws) {
+    __shared__ __half2 tile[kKCmin][kRowW];
+    __shared__ int rows[kKCmin];
+    const int c = blockIdx.x, t = blockIdx.z, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int h = blockIdx.y * 8 + w, k0 = c * kKCmin, nt = min(kKCmin, nk[t] - k0);   // (nt <= 0: a chunk without keys)
+    float qr[18];
+    if (h < H) attn4_query(q + ((size_t) t * H + h) * (2 * kRowW), lane, qr);
+    if ((int) threadIdx.x < nt) {
+        const int p = keys ? keys[(size_t) t * ldk + k0 + threadIdx.x] : lo[t] + k0 + (int) threadIdx.x;
+        rows[threadIdx.x] = ring > 0 ? p % ring : p;
+    }
+    __syncthreads();
+    for (int it = threadIdx.x; it < nt * 72; it += blockDim.x) {   // (a row: 72 words of 4 pairs)
+        const int r = it / 72, ci = it % 72;
+        const uint4 u = *(const uint4*) ((const uint8_t*) cache_v + ((size_t) rows[r] * kRowW + 4 * ci) * 4);
+        tile[r][4 * ci] = half2_bits(u.x);
+        tile[r][4 * ci + 1] = half2_bits(u.y);
+        tile[r][4 * ci + 2] = half2_bits(u.z);
+        tile[r][4 * ci + 3] = half2_bits(u.w);
+    }
+    __syncthreads();
+    if (h >= H) return;
+    float m, l, acc[16];
+    attn4_sums(tile, qr, lane, nt, scale, m, l, acc);
+    attn4_store(ws + (((size_t) t * H + h) * nchunk + c) * (512 + 2), lane, m, l, acc);
+}
+// ... over the Q8_0 rows (attn2_kernel<true>'s F16 values, the same bits).  A row's int8 words and its scales are on their
+// way together, not one after the other.  HB: the heads a block, a warp each (16: a row is read once for twice the heads)
+template <int HB>
+__global__ void __launch_bounds__(32 * HB) attn4_q8_kernel(const float* __restrict__ q, int H,
+                                                           const void* __restrict__ cache_v, int ring,
+                                                           const int* __restrict__ keys, int ldk,
+                                                           const int* __restrict__ lo, const int* __restrict__ nk,
+                                                           float scale, int nchunk, float* __restrict__ ws, int rb) {
+    // (a row: 512 int8, 32 words of 16 bytes, its 16 F16 scales, 2 words, 64 F16 rotated values, 8 words)
+    constexpr int kW = 42, NT = 32 * HB, NL = (kKCmin * kW + NT - 1) / NT;
+    __shared__ __half2 tile[kKCmin][kRowW];
+    __shared__ float sc[kKCmin][16];
+    __shared__ int rows[kKCmin];
+    const int c = blockIdx.x, t = blockIdx.z, w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int h = blockIdx.y * HB + w, k0 = c * kKCmin, nt = min(kKCmin, nk[t] - k0);   // (nt <= 0: a chunk without keys)
+    float qr[18];
+    if (h < H) attn4_query(q + ((size_t) t * H + h) * (2 * kRowW), lane, qr);
+    if ((int) threadIdx.x < nt) {
+        const int p = keys ? keys[(size_t) t * ldk + k0 + threadIdx.x] : lo[t] + k0 + (int) threadIdx.x;
+        rows[threadIdx.x] = ring > 0 ? p % ring : p;
+    }
+    __syncthreads();
+    uint4 u[NL];
+#pragma unroll
+    for (int k = 0; k < NL; ++k) {
+        const int it = threadIdx.x + k * NT;
+        if (it < nt * kW) u[k] = *(const uint4*) ((const uint8_t*) cache_v + (size_t) rows[it / kW] * rb + 16 * (it % kW));
+    }
+#pragma unroll
+    for (int k = 0; k < NL; ++k) {   // (the scales and the rotated part: F16 as they are)
+        const int it = threadIdx.x + k * NT, r = it / kW, ci = it % kW;
+        if (it >= nt * kW || ci < 32) continue;
+        const __half2 v[4] = {half2_bits(u[k].x), half2_bits(u[k].y), half2_bits(u[k].z), half2_bits(u[k].w)};
+#pragma unroll
+        for (int qd = 0; qd < 4; ++qd) {
+            if (ci < 34) {
+                const float2 d = __half22float2(v[qd]);
+                sc[r][8 * (ci - 32) + 2 * qd] = d.x;
+                sc[r][8 * (ci - 32) + 2 * qd + 1] = d.y;
+            } else {
+                tile[r][256 + 4 * (ci - 34) + qd] = v[qd];
+            }
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int k = 0; k < NL; ++k) {   // (16 int8, one scale - the block of 32 values they are in)
+        const int it = threadIdx.x + k * NT, r = it / kW, ci = it % kW;
+        if (it >= nt * kW || ci >= 32) continue;
+        const unsigned wd[4] = {u[k].x, u[k].y, u[k].z, u[k].w};
+        const float d = sc[r][ci >> 1];
+#pragma unroll
+        for (int qd = 0; qd < 4; ++qd) {
+            const float a0 = (float) (signed char) (wd[qd] & 0xffu), a1 = (float) (signed char) ((wd[qd] >> 8) & 0xffu);
+            const float a2 = (float) (signed char) ((wd[qd] >> 16) & 0xffu), a3 = (float) (signed char) (wd[qd] >> 24);
+            tile[r][8 * ci + 2 * qd] = __floats2half2_rn(d * a0, d * a1);
+            tile[r][8 * ci + 2 * qd + 1] = __floats2half2_rn(d * a2, d * a3);
+        }
+    }
+    __syncthreads();
+    if (h >= H) return;
+    float m, l, acc[16];
+    attn4_sums(tile, qr, lane, nt, scale, m, l, acc);
+    attn4_store(ws + (((size_t) t * H + h) * nchunk + c) * (512 + 2), lane, m, l, acc);
 }
 #endif
 // ---------------------------------------------------------------- the same attention on an RDNA GPU's matrix cores
@@ -3778,8 +3854,8 @@ bool attn_tc_on() {
 #endif
 }
 #if !defined(MAYA_USE_HIP)
-// attn4_kernel for up to 6 tokens (what was measured), F16 rows: set_attn_k4 (the tests), else HY4_ATTN_K4, else compute
-// capability 8.6 - where its bits and its speed were checked (another target's compiler may fuse other steps)
+// attn4_kernel / attn4_q8_kernel for up to 6 tokens (what was measured): set_attn_k4 (the tests), else HY4_ATTN_K4, else
+// compute capability 8.6 - where its bits and its speed were checked (another target's compiler may fuse other steps)
 int g_attn_k4 = -1;
 bool attn_k4() {
     if (g_attn_k4 >= 0) return g_attn_k4 != 0;
@@ -3844,8 +3920,12 @@ void attention(const float* q, int T, int H, int kv_lora, int n_rot, const uint1
         else attn_tc_kernel<false><<<g16, 256, kTcSmem, s>>>(q, H, cache, ring, keys, ldk, lo, nk, scale, nchunk, ws, 0);
 #endif
 #if !defined(MAYA_USE_HIP)
-    } else if (kc == kKCmin && T <= 6 && !q8 && attn_k4()) {
-        attn4_kernel<<<grid, 256, 0, s>>>(q, H, cache, ring, keys, ldk, lo, nk, scale, nchunk, ws);
+    } else if (kc == kKCmin && T <= 6 && attn_k4()) {
+        const dim3 g16((unsigned) nchunk, (unsigned) (H / 16), 1u);
+        if (!q8) attn4_kernel<<<grid, 256, 0, s>>>(q, H, cache, ring, keys, ldk, lo, nk, scale, nchunk, ws);
+        else if (T == 1 && H % 16 == 0)   // (one token: 16 heads a block are faster, with more tokens 8)
+            attn4_q8_kernel<16><<<g16, 512, 0, s>>>(q, H, cache, ring, keys, ldk, lo, nk, scale, nchunk, ws, rb);
+        else attn4_q8_kernel<8><<<grid, 256, 0, s>>>(q, H, cache, ring, keys, ldk, lo, nk, scale, nchunk, ws, rb);
 #endif
     } else {
         if (q8) attn2_kernel<true><<<grid, 256, 0, s>>>(q, H, cache, ring, keys, ldk, lo, nk, scale, nchunk, kc, ws, rb);

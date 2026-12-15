@@ -1131,12 +1131,14 @@ void test_hc_fuse() {
 }
 
 // HY4_ATTN_K4: a token window's attention with the scores of 4 keys side by side against the kernel it stands in for, every
-// byte of the output and of the chunks' partial sums - key lists and the window's ring, short and full, 1 to 7 tokens
+// byte of the output and of the chunks' partial sums - key lists and the window's ring, short, at a chunk's edges and full, 1
+// to 7 tokens, F16 and Q8_0 rows
 void test_attn_k4() {
     const std::mt19937 rng0 = rng;   // (put back at the end: the tests after it keep their numbers)
     const int KL = 512, R = 64, KR = KL + R, n_pos = 4096, TM = 7;
     const int cases[][3] = {{64, 512, 0}, {32, 2051, 1}, {32, 40, 1}};   // (heads, keys at most, a key list)
-    long cmp = 0, bad = 0;
+    const int edges[] = {31, 32, 33, 35, 64, 65, 1};
+    long cmp[2] = {}, bad[2] = {};   // (F16 rows, Q8_0 rows)
     for (const float spread : {0.1f, 1.0f, 8.0f, 0.0f}) {   // (0: rows of 1.0f's values, a few with huge ones, infinities, NaNs)
         std::vector<uint16_t> rows((size_t) n_pos * KR);
         auto v = randn(rows.size(), spread > 0.0f ? spread : 1.0f);
@@ -1148,46 +1150,63 @@ void test_attn_k4() {
             const __half x = __float2half_rn(v[i]);
             std::memcpy(&rows[i], &x, 2);
         }
-        uint16_t* cache = dev(rows);
+        // (the Q8_0 rows: random int8, their scales and rotated values from the F16 rows - the huge ones and NaNs with them)
+        const size_t rb = hy4::k::kv_q8_row_bytes(KL, R);
+        std::vector<uint16_t> rows8((size_t) n_pos * rb / 2);
+        for (int p = 0; p < n_pos; ++p) {
+            uint16_t* r = &rows8[(size_t) p * rb / 2];
+            for (int i = 0; i < KL / 2; ++i) r[i] = (uint16_t) rng();
+            for (int i = 0; i < KL / 32; ++i) {
+                const float x = v[(size_t) p * KR + i];
+                const __half d = __float2half_rn(std::fabs(x) < 1000.0f ? std::fabs(x) / 64.0f : x);
+                std::memcpy(&r[KL / 2 + i], &d, 2);
+            }
+            std::memcpy(&r[KL / 2 + KL / 32], &rows[(size_t) p * KR + KL], R * sizeof(uint16_t));
+        }
+        uint16_t* caches[2] = {dev(rows), dev(rows8)};
         for (const auto& cs : cases) {
             const int H = cs[0], maxk = cs[1];
             const size_t nout = (size_t) TM * H * KL, nws = hy4::k::attn_ws_floats(TM, H, KL, maxk);
             float *q = dev(randn((size_t) TM * H * KR)), *sinks = dev(randn(H));
-            for (int fill = 0; fill < 4; ++fill)
+            for (int fill = 0; fill < 5; ++fill)
                 for (int T = 1; T <= TM; ++T) {
                     std::vector<int> keys((size_t) T * maxk), lo(T), nk(T);
                     for (int t = 0; t < T; ++t) {
-                        nk[(size_t) t] = fill == 0 ? maxk : fill == 1 ? 1 + t : 1 + (int) (rng() % (unsigned) maxk);
+                        nk[(size_t) t] = fill == 0 ? maxk : fill == 1 ? 1 + t : fill == 4 ? std::min(maxk, edges[t]) : 1 + (int) (rng() % (unsigned) maxk);
                         lo[(size_t) t] = n_pos - 100 + t;   // (the ring wraps)
                         for (int i = 0; i < maxk; ++i)   // (fill 3: two positions only - scores that tie)
                             keys[(size_t) t * maxk + i] = (int) (rng() % (fill == 3 ? 2u : (unsigned) n_pos));
                     }
                     int *dk = dev(keys), *dlo = dev(lo), *dnk = dev(nk);
-                    std::vector<float> o[2], w[2];
-                    for (int on = 0; on < 2; ++on) {
-                        float *out = dev(std::vector<float>(nout, 7.0f)), *ws = dev(std::vector<float>(nws, 7.0f));
-                        hy4::k::set_attn_k4(on);
-                        hy4::k::attention(q, T, H, KL, R, cache, n_pos, cs[2] ? dk : nullptr, maxk, dlo, dnk, maxk, 1.0f / 24.0f,
-                                          sinks, ws, out, 0);
-                        o[on] = host(out, nout);
-                        w[on] = host(ws, nws);
-                        cudaFree(out);
-                        cudaFree(ws);
+                    for (int q8 = 0; q8 < 2; ++q8) {
+                        std::vector<float> o[2], w[2];
+                        for (int on = 0; on < 2; ++on) {
+                            float *out = dev(std::vector<float>(nout, 7.0f)), *ws = dev(std::vector<float>(nws, 7.0f));
+                            hy4::k::set_attn_k4(on);
+                            hy4::k::attention(q, T, H, KL, R, caches[q8], n_pos, cs[2] ? dk : nullptr, maxk, dlo, dnk, maxk, 1.0f / 24.0f,
+                                              sinks, ws, out, 0, q8 != 0);
+                            o[on] = host(out, nout);
+                            w[on] = host(ws, nws);
+                            cudaFree(out);
+                            cudaFree(ws);
+                        }
+                        cmp[q8] += 2;
+                        bad[q8] += std::memcmp(o[0].data(), o[1].data(), nout * sizeof(float)) != 0;
+                        bad[q8] += std::memcmp(w[0].data(), w[1].data(), nws * sizeof(float)) != 0;
+                        CHECK((spread == 0.0f || std::isfinite(o[0][0])) && o[0][0] != 7.0f);
                     }
-                    cmp += 2;
-                    bad += std::memcmp(o[0].data(), o[1].data(), nout * sizeof(float)) != 0;
-                    bad += std::memcmp(w[0].data(), w[1].data(), nws * sizeof(float)) != 0;
-                    CHECK((spread == 0.0f || std::isfinite(o[0][0])) && o[0][0] != 7.0f);
                     for (int* p : {dk, dlo, dnk}) cudaFree(p);
                 }
             cudaFree(q);
             cudaFree(sinks);
         }
-        cudaFree(cache);
+        for (uint16_t* c : caches) cudaFree(c);
     }
     hy4::k::set_attn_k4(-1);
-    std::printf("  attention: HY4_ATTN_K4 on vs off: %ld of %ld arrays differ\n", bad, cmp);
-    CHECK(bad == 0);
+    for (int q8 = 0; q8 < 2; ++q8) {
+        std::printf("  attention, %s rows: HY4_ATTN_K4 on vs off: %ld of %ld arrays differ\n", q8 ? "Q8_0" : "F16", bad[q8], cmp[q8]);
+        CHECK(bad[q8] == 0);
+    }
     rng = rng0;
 }
 
