@@ -93,14 +93,20 @@ class DeepSeek1214NamingAndAliases(unittest.TestCase):
 
 
 class DeepSeek1214ManifestAndPins(unittest.TestCase):
-    def test_committed_manifest_has_placeholders_and_is_unpublished(self):
+    def test_committed_manifest_placeholders_or_complete_pins(self):
         man = json.loads(maya.DS4_1214_MANIFEST.read_text(encoding="utf-8"))
         self.assertEqual(man["repo"], "peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF")
-        self.assertTrue(man["revision"].startswith("TBD"))
         files = man["quants"]["Maya-XS"]["files"]
         self.assertEqual(len(files), 5)
         self.assertEqual(files["Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00004-of-00005.gguf"][0], 80641295472)
         self.assertEqual(files["Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00005-of-00005.gguf"][0], 80643503412)
+        if not man["revision"].startswith("TBD"):
+            # (pinned by tools/ds4/fill_ds1214_pins.py after the upload: every file, the drafter and the tower ready)
+            self.assertTrue(maya.ds4_maya_published("1214-maya-xs"))
+            self.assertIsNotNone(maya.ds4_quant_drafter("1214-maya-xs"))
+            self.assertIsNotNone(maya.ds4_vision_1214_model())
+            self.assertEqual(maya.ds4_gguf_model("1214-maya-xs")["revision"], man["revision"])
+            return
         self.assertFalse(maya.ds4_maya_published("1214-maya-xs"))
         self.assertIsNone(maya.ds4_quant_drafter("1214-maya-xs"))
         self.assertIsNone(maya.ds4_vision_1214_model())
