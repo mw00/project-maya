@@ -1503,7 +1503,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         const size_t body = alone ? r.ids.size() - 1 : r.ids.size();
         // (HY4_PP: a body of more than a chunk that Model::forward would pipeline reads in one forward, its chunks
         //  overlapped over the two GPUs, then the last token alone as before; its progress and cancel between
-        //  its chunks by Model::watch - the chunks begun are finished.  Unset, or not pipelined: a chunk a call as before)
+        //  its chunks by Model::watch - the chunks begun are finished.  Off, or not pipelined: a chunk a call as before)
         const bool pp_body = body > from && body - from > (size_t) C && m.pipelines((int) (body - from));
         if (in.stop.load()) cancel = true;   // (before the first chunk, pipelined or not)
         // (HY4_EVEN_CHUNKS: a body not pipelined in the chunks Model::forward plans for it - the pipelined body's,

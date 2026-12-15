@@ -216,7 +216,7 @@ public:
     // 0, 0: each forward is a prompt of its own
     void reading(int64_t a, int64_t b);
     /// (HY4_PP) whether a forward of n prompt tokens now would take HY4_PP's pipelined path (its gates, side-effect
-    /// free; false with HY4_PP unset) - the server reads such a prompt in one forward instead of a chunk a call
+    /// free; false with HY4_PP off) - the server reads such a prompt in one forward instead of a chunk a call
     bool pipelines(int n) const;
     /// (HY4_PP) a pipelined forward's caller: `read(n)` is called on the forward's own thread with the prompt's first n
     /// tokens read, as its chunks end (not for the last one: the forward returns); `*stop` true: no further chunk is
@@ -254,7 +254,7 @@ public:
     const char* vision_room() const;
     size_t vision_room_bytes() const;
     void vision_reads(long long& lent, long long& own) const;
-    /// Pictures' rows: one after the other, or with HY4_VISION_BOTH=1 on both GPUs of a layer split
+    /// Pictures' rows: one after the other, or on both GPUs of a layer split (HY4_VISION_BOTH)
     struct Pixels {
         const uint8_t* rgb = nullptr;
         int width = 0, height = 0;

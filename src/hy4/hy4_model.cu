@@ -625,6 +625,11 @@ struct Gpu {
     }
 };
 
+// an expert's matrix in the CPU lane's copy and its bytes: role 0 gate, 1 up, 2 down.  (Here, not in hy4_lane.hpp: that
+// file's hash is in the prompt route's key, a change there has every PC measure its rates again)
+static const uint8_t* cex_at(const CpuExperts& cx, size_t e, int role) { return role == 0 ? cx.G(e) : role == 1 ? cx.U(e) : cx.D(e); }
+static size_t cex_bytes(const CpuExperts& cx, int role) { return role == 2 ? cx.d_stride : cx.g_stride; }
+
 struct Model::Impl {
     Options o;
     Pack pk;
@@ -4620,7 +4625,7 @@ struct Model::Impl {
     }
 
     // HY4_VISION_BOTH: a second tower on the layer split's other GPU, for a request with several pictures to read (1: on;
-    // auto: NVIDIA, where the warm-up's timing says it pays, so not with HY4_NO_WARMUP; unset or 0: none).  It
+    // unset or auto: NVIDIA, where the warm-up's timing says it pays, so not with HY4_NO_WARMUP; 0: none).  It
     // works in that GPU's scratch, idle then as the head's is, so it costs no VRAM.  Two GPUs of one model only: another
     // model's sums may differ in the last bits, and which pictures are read again depends on the kept ones.
     void vis_both_setup() {
@@ -8307,8 +8312,7 @@ struct Model::Impl {
                         const int i = it / 3, role = it % 3;
                         const size_t e = (size_t) cand[(size_t) (b0 + i)];
                         uint8_t* dst = sh[0].h_stage + (size_t) i * stage_blob + l.tr[role];
-                        const uint8_t* src = role == 0 ? l.cex.G(e) : role == 1 ? l.cex.U(e) : l.cex.D(e);
-                        std::memcpy(dst, src, role == 2 ? l.cex.d_stride : l.cex.g_stride);
+                        std::memcpy(dst, cex_at(l.cex, e, role), cex_bytes(l.cex, role));
                     };
                     if (lane && nb >= 2) lane->parallel_for(nb * 3, gather);
                     else
@@ -8455,10 +8459,8 @@ struct Model::Impl {
         const std::shared_ptr<const DmaRuns> dr = pipe ? dma_get() : nullptr;   // (held until the copies are done)
         tm.n.assign(G.size(), 0);
         tm.gpu_s.assign(G.size(), 0.0);
-        auto src_of = [&](const Layer& l, int e, int role) {
-            return role == 0 ? l.cex.G((size_t) e) : role == 1 ? l.cex.U((size_t) e) : l.cex.D((size_t) e);
-        };
-        auto size_of = [](const Layer& l, int role) { return role == 2 ? l.cex.d_stride : l.cex.g_stride; };
+        auto src_of = [](const Layer& l, int e, int role) { return cex_at(l.cex, (size_t) e, role); };
+        auto size_of = [](const Layer& l, int role) { return cex_bytes(l.cex, role); };
         std::vector<int> gpu;
         std::vector<char> direct;
         for (const Sw& s : plan) {
@@ -9070,7 +9072,7 @@ struct Model::Impl {
             if (cx.blobp || cx.step || cpu.empty()) continue;   // (the file's tensors only)
             for (int role = 0; role < 3; ++role) {
                 const uint8_t* base = role == 0 ? cx.gate : role == 1 ? cx.up : cx.down;
-                const size_t st = role == 2 ? cx.d_stride : cx.g_stride;
+                const size_t st = cex_bytes(cx, role);
                 if (!base || !st) continue;
                 for (size_t i = 0; i < cpu.size();) {
                     size_t j = i;
@@ -9313,23 +9315,20 @@ struct Model::Impl {
     bool stage_pass(Layer& l, const int* u, int np, uint8_t* bounce, uint8_t* dst, cudaStream_t cs, const DmaRuns* dr,
                     std::string& err) {
         const CpuExperts& cx = l.cex;
-        const size_t gb = cx.g_stride, db = cx.d_stride;
-        auto src_of = [&](int e, int role) {
-            return role == 0 ? cx.G((size_t) e) : role == 1 ? cx.U((size_t) e) : cx.D((size_t) e);
-        };
+        auto src_of = [&](int e, int role) { return cex_at(cx, (size_t) e, role); };
         std::vector<int> via;   // (the slots through the bounce)
         via.reserve((size_t) np);
         int direct = 0;
         for (int i = 0; i < np; ++i) {
             const int e = u[i];
             bool in = dr != nullptr;
-            for (int role = 0; in && role < 3; ++role) in = dr->covers(src_of(e, role), role == 2 ? db : gb);
+            for (int role = 0; in && role < 3; ++role) in = dr->covers(src_of(e, role), cex_bytes(cx, role));
             if (!in) {
                 via.push_back(i);
                 continue;
             }
             for (int role = 0; role < 3; ++role)
-                CK(cudaMemcpyAsync(dst + (size_t) i * l.blob + l.tr[role], src_of(e, role), role == 2 ? db : gb,
+                CK(cudaMemcpyAsync(dst + (size_t) i * l.blob + l.tr[role], src_of(e, role), cex_bytes(cx, role),
                                      cudaMemcpyHostToDevice, cs));
             ++direct;
         }
@@ -9345,7 +9344,7 @@ struct Model::Impl {
             if (pp_live.load(std::memory_order_relaxed)) lk.lock();   // (HY4_PP: the two stages share the lane)
             lane->parallel_for((int) via.size() * 3, [&](int it) {
                 const int i = via[(size_t) (it / 3)], role = it % 3;
-                std::memcpy(bounce + (size_t) i * l.blob + l.tr[role], src_of(u[i], role), role == 2 ? db : gb);
+                std::memcpy(bounce + (size_t) i * l.blob + l.tr[role], src_of(u[i], role), cex_bytes(cx, role));
             });
         }
         sst().stream_ms += (now_s() - tc) * 1e3;
@@ -9410,7 +9409,6 @@ struct Model::Impl {
             stg_np[m] = 0;
         }
         const CpuExperts& cx = l.cex;
-        const size_t gb = cx.g_stride, db = cx.d_stride;
         if (!share && stream_pipe() && u.size() > (size_t) sc / 2) return streamed_pipe(l, gp, T, u, err);
         const std::shared_ptr<const DmaRuns> dr = share ? nullptr : dma_get();
         std::vector<int> cuts;   // (HY4_STREAM_OVERLAP's parts of a pass; empty: one)
@@ -9438,8 +9436,7 @@ struct Model::Impl {
                 auto copy = [&](int it) {
                     const int i = it / 3, role = it % 3, e = u[p0 + (size_t) i];
                     uint8_t* dst = bounce + (size_t) i * l.blob + l.tr[role];
-                    const uint8_t* src = role == 0 ? cx.G((size_t) e) : role == 1 ? cx.U((size_t) e) : cx.D((size_t) e);
-                    std::memcpy(dst, src, role == 2 ? db : gb);
+                    std::memcpy(dst, cex_at(cx, (size_t) e, role), cex_bytes(cx, role));
                 };
                 std::atomic<int> next{0};
                 std::vector<std::thread> th;
@@ -12487,7 +12484,7 @@ struct Model::Impl {
     // queues stage 0 (GPU a's layers) of chunk k, then the head of chunk k - 1; thread B (pp_worker, made at the first
     // such forward and kept) queues stage 1 (GPU b's layers) of chunk k - 1 beside it.  Every kernel reads the inputs
     // it reads in the serial loop and each GPU's stream holds its work in the serial loop's order - only the host's
-    // interleaving of the two GPUs changes - so the same bits.  HY4_PP unset, or a gate false: the serial loop.
+    // interleaving of the two GPUs changes - so the same bits.  HY4_PP off, or a gate false: the serial loop.
     struct Pp {
         bool on = false, eg_two = false;
         unsigned said = 0;               // (the serial loop's reasons already noted on stderr, a bit each - pp_note)
@@ -12536,8 +12533,8 @@ struct Model::Impl {
     int eg_wslot = 0;                    // (HY4_PP: the Engram set the lookups write - engram_row)
     const int* pp_hpos = nullptr;        // (HY4_PP: the head's chunk's positions - mtp_catch_up)
     // (HY4_PP) at the load's end, after the warm-up: the gates that hold for the whole run, the buffers, one INFO
-    // line.  HY4_PP unset: nothing (no line), the serial loop
-    // (on by default where its gates hold - the same tokens, the two GPUs' layers side by side: two RTX 3090s,
+    // line
+    // (on by default with NVIDIA where its gates hold - the same tokens, the two GPUs' layers side by side: two RTX 3090s,
     //  Hy4-flash Maya-S, an 8K prompt 617 -> 912 tok/s; HY4_PP=0: off, no line; asked for, HY4_PP=1: an INFO line
     //  either way)
     bool pp_init(std::string& err) {
@@ -12582,8 +12579,7 @@ struct Model::Impl {
         if (vis && !vis_lent) return off("a vision tower whose pictures' room is not lent by the prompt buffers");
         // (HY4_PP: PP copies G[a].x <-> G[b].x directly with cudaMemcpyPeerAsync; the serial path routes a hand-off
         //  through host memory where peer_setup found the peer/driver copy unsafe, forced off, wrong or IOMMU-hit
-        //  (xfer kXHost).  PP has no host-staged path, so it refuses unless both directions are a tested non-host
-        //  transfer - a peer (kXPeer) or driver (kXDriver) copy whose test copy arrived right)
+        //  (xfer kXHost).  Where one direction is such a one, PP's hand-offs go through pinned host memory too: pp.host)
         {
             const size_t n = G.size();
             if (xfer.empty()) return off("no GPU-to-GPU hand-off set up");
@@ -14828,7 +14824,7 @@ bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits
     // the last chunk takes the last min(n, Tc) tokens (the wanted rows among them), the ones before it chunks of Tc
     const int Tc = m->plan_tc(n), last = std::min(n, Tc), head = n - last;   // (HY4_EVEN_CHUNKS: plan_tc)
     int done = 0;
-    if (m->pp_go(n)) {   // (HY4_PP=1 - the chunks pipelined over the two GPUs, end and st.tokens with them)
+    if (m->pp_go(n)) {   // (HY4_PP - the chunks pipelined over the two GPUs, end and st.tokens with them)
         if (!m->snap_take(pos0, err)) return false;   // (the restore points up to here, as the loop below)
         if (!m->pp_forward(ids, n, pos0, want, logits_out, err)) {
             m->name_fault(err);

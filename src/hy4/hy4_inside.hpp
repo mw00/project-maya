@@ -9,7 +9,7 @@
 namespace hy4 {
 
 /// The swap points of an answer, as counts of its own tokens (thinking included): never rounds or time, so a repeat of
-/// a request from the same state swaps at the same tokens.  No window of drafts crosses a point (Cursor::drafts), so
+/// a request from the same state swaps at the same tokens.  No window of drafts crosses a point (InsideCursor::drafts), so
 /// drafting on or off does too.  "600,1200,2048,+2048": at these, then every 2048 more.  "+128": every 128.
 struct InsidePoints {
     std::vector<long long> at;   // (rising)
