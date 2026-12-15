@@ -1400,6 +1400,8 @@ def rocm_tensile_missing(root: Path, archs, libpath: str | None = None) -> tuple
         except OSError:
             continue
     if not dirs:
+        if override:
+            return list(dict.fromkeys(archs)), Path(override)
         return [], None
     present = set()
     for d in dirs:
@@ -1497,7 +1499,7 @@ def vs_2026(vcvars) -> bool:
     return vcvars is not None and any(p.isdigit() and 18 <= int(p) < 1000 for p in PureWindowsPath(str(vcvars)).parts)
 
 
-def choose_hip_gpus(a, usable: list, ik2: bool = False) -> list:
+def choose_hip_gpus(a, usable: list, ik2: bool = False, ds4: bool = False) -> list:
     """Interactive AMD GPU picker when two or more supported AMD GPUs are present and neither --gpu nor --gpus was
     given.  Discrete GPUs sort ahead of unified-memory APUs (and larger VRAM first); for Inkling 2 Mini (1 GPU on
     AMD) offers each single card; for Inkling 2 Small (Linux) and multi-GPU families recommends the split pair (or all
@@ -1539,6 +1541,23 @@ def choose_hip_gpus(a, usable: list, ik2: bool = False) -> list:
                       0, auto)
         return opts[pick]
 
+    apus = [g for g in usable if hip_unified_memory(g)]
+    if ds4 and apus and len(apus) < len(usable):
+        # DeepSeek beside a discrete card: the unified-memory APU alone is recommended (measured on Sun, Gorgon Halo
+        # + RX 7900 XTX, 15 Dec 2026: Maya-XS decode 38.6 tok/s on Halo alone vs 30.6 tok/s on the [1, 0] split; the
+        # split and discrete-only layouts remain selectable right below it).
+        apu = max(apus, key=lambda g: (float(mem_gb()[0]), -g["index"]))
+        disc = [g for g in ordered if not hip_unified_memory(g)]
+        opts = [[apu], disc[:1] + [apu], [disc[0]]]
+        labels = [f"{gpu_label(apu)} only - the model in its shared memory",
+                  f"{gpu_label(disc[0])} + {gpu_label(apu)} together (layer split)",
+                  f"{gpu_label(disc[0])} only - the experts that do not fit in its VRAM from RAM"]
+        intro = ["DeepSeek runs fastest here on the processor's own GPU, which shares the PC's memory; a layer split "
+                 "with the discrete card or the discrete card alone can also be chosen below."]
+        pick = choose("Which GPUs?", intro,
+                      [(lab, "recommended" if i == 0 else None, None) for i, lab in enumerate(labels)], 0, auto)
+        return opts[pick]
+
     def label(gs):
         if len(gs) > 2:
             return (f"all {len(gs)} together: GPUs " + ", ".join(str(g["index"]) for g in gs) +
@@ -1559,7 +1578,7 @@ def choose_hip_gpus(a, usable: list, ik2: bool = False) -> list:
     return opts[pick]
 
 
-def check_hip_pc(a, installed=False, text_only=True, ik2: bool = False) -> dict:
+def check_hip_pc(a, installed=False, text_only=True, ik2: bool = False, ds4: bool = False) -> dict:
     """a.gpus_before: the GPUs this model's config ran on - a setup again without --gpu / --gpus keeps them."""
     if not WIN and (not sys.platform.startswith("linux") or S.is_wsl()):
         fail("Maya's HIP backend runs on native Linux or Windows")
@@ -1619,7 +1638,7 @@ def check_hip_pc(a, installed=False, text_only=True, ik2: bool = False) -> dict:
             fail(f"GPU {a.gpu} is not a supported AMD card")
         chosen = [one]
     elif len(usable) >= 2:
-        chosen = choose_hip_gpus(a, usable, ik2=ik2)
+        chosen = choose_hip_gpus(a, usable, ik2=ik2, ds4=ds4)
     else:
         chosen = [usable[0]]
     if WIN:
@@ -1628,7 +1647,7 @@ def check_hip_pc(a, installed=False, text_only=True, ik2: bool = False) -> dict:
         missing = sorted({g["arch"] for g in chosen}) if root is None else rocm_devices_missing(g["arch"] for g in chosen)
         if missing and not installed and (root is None or not getattr(a, "check", False)):   # (--check: says so below)
             install_rocm(a, chosen)
-            return check_hip_pc(a, installed=True, text_only=text_only, ik2=ik2)
+            return check_hip_pc(a, installed=True, text_only=text_only, ik2=ik2, ds4=ds4)
         if root is None:
             fail("AMD's ROCm SDK for Windows was not found after its install", f"run {ME} again")
         if missing:
@@ -2619,7 +2638,8 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
         # (Inkling 2, Ling, Qwen4: pictures on AMD too)
         if ik2:
             return check_hip_pc(a, text_only=False, ik2=True)
-        return check_hip_pc(a, text_only=not (mm3 or hy4 or family in ("ling", "qwen4moe")))
+        return check_hip_pc(a, text_only=not (mm3 or hy4 or family in ("ling", "qwen4moe")),
+                            ds4=family == "deepseek")
     if a.backend == "metal":
         if family != "glm":
             fail(f"Maya's setup runs GLM-5.3-Flash only on a Mac (not {ds4 and DS4 or mm3 and MM3 or hy4 and HY4 or family == 'qwen4moe' and QWEN4_SHOWN or QWEN_SHOWN})",
