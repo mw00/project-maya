@@ -164,8 +164,8 @@ from serve.frontend import (CALL_END, CALL_START, MINIMAX_NS, THINK_AGAIN, ChatT
                             deepseek_effort_kwargs,
                             deepseek_images,
                             effort_kwargs,
-                            effort_level, effort_name, literal_tags, mark_literals, media_of, openai_to_messages,
-                            plain_spans_for_prompt, unmark_literals, LiteralMemo, TemplateError)
+                            effort_level, effort_name, hy4_own_ids, literal_tags, mark_literals, media_of,
+                            openai_to_messages, plain_spans_for_prompt, unmark_literals, LiteralMemo, TemplateError)
 from serve.mcp import McpCancelled, hub_from_config  # noqa: E402
 from serve.responses import (ResponseStore, input_items, input_page, normalize_request,  # noqa: E402
                              new_response, response_collect, response_events)
@@ -5413,8 +5413,8 @@ class Service:
 
     def _note_written(self, ids, produced, emb) -> None:
         """A finished answer's tokens as the engine read and wrote them (prompt + answer up to its end-of-turn token),
-        for _as_written: Qwen3.x always, Hy4 with MAYA_HY4_REPLY_REUSE=1, GLM with MAYA_GLM_REPLY_REUSE=1,
-        IK2 with MAYA_IK2_REPLY_REUSE=1, Ling with MAYA_LING_REPLY_REUSE=1, DS4 with MAYA_DS4_REPLY_REUSE=1,
+        for _as_written: Qwen3.x always, Hy4 unless MAYA_HY4_OWN_IDS=0 (then with MAYA_HY4_REPLY_REUSE=1),
+        GLM with MAYA_GLM_REPLY_REUSE=1, IK2 with MAYA_IK2_REPLY_REUSE=1, Ling with MAYA_LING_REPLY_REUSE=1, DS4 with MAYA_DS4_REPLY_REUSE=1,
         MiniMax with MAYA_MM3_REPLY_REUSE=1, text prompts, answers ended at a stop token.  The last 4 kept."""
         hy4 = getattr(self.template, "hy4", False)
         glm = getattr(self.template, "glm_effort", False) or getattr(self.template, "glm_dsa", False)
@@ -5423,7 +5423,7 @@ class Service:
         ds4 = getattr(self.template, "deepseek", False)
         mm3 = getattr(self.template, "minimax", False)
         written = getattr(self.template, "qwen", False) or \
-                  (hy4 and os.environ.get("MAYA_HY4_REPLY_REUSE", "0") == "1") or \
+                  (hy4 and (hy4_own_ids() or os.environ.get("MAYA_HY4_REPLY_REUSE", "0") == "1")) or \
                   (glm and os.environ.get("MAYA_GLM_REPLY_REUSE", "0") == "1") or \
                   (ik2 and os.environ.get("MAYA_IK2_REPLY_REUSE", "0") == "1") or \
                   (ling and os.environ.get("MAYA_LING_REPLY_REUSE", "0") == "1") or \
@@ -5442,7 +5442,8 @@ class Service:
         left the session at the first such spot and the engine read the rest of the answer again (an ISO-8601 parser's
         thinking: 2,055 of 2,134 tokens).  Where the new prompt holds a remembered answer's text byte for byte (and
         the same special tokens), the engine's ids go in its place - the text the model reads is unchanged.  Qwen3.x
-        templates for Qwen3.x / Hy4 / GLM / IK2 / Ling / DS4 (_note_written).  Anything unexpected: the prompt as rendered (never a failed request)."""
+        templates, Hy4's, and with their switches GLM / IK2 / Ling / DS4 / MiniMax (_note_written).  Anything unexpected:
+        the prompt as rendered (never a failed request)."""
         try:
             return self._as_written_ids(new)
         except Exception as e:  # noqa: BLE001
@@ -5458,6 +5459,10 @@ class Service:
         mm3 = getattr(self.template, "minimax", False)
         family = "hy4" if hy4 else "glm" if glm else "ik2" if ik2 else "ling" if ling else "ds4" if ds4 else "mm3" if mm3 else ""
         debug = os.environ.get("MAYA_REPLY_REUSE_DEBUG") == "1"
+        if hy4 and hy4_own_ids():
+            new = self._own_ids(new)
+            if os.environ.get("MAYA_HY4_REPLY_REUSE", "0") != "1":
+                return new                    # (with it: an answer whose white space came back changed is looked for too)
         for plen, seq in getattr(self, "_written", None) or []:
             m = min(len(new), len(seq))
             k = 0
@@ -5514,6 +5519,53 @@ class Service:
                 continue
             return seq + new[j:]
         return new
+
+    def _own_ids(self, new: list[int]) -> list[int]:
+        """`new` with the remembered answers it holds byte for byte in the ids the engine wrote, however many turns."""
+        for _, seq in getattr(self, "_written", None) or []:
+            m, k = min(len(new), len(seq)), 0
+            while k < m and new[k:k + 256] == seq[k:k + 256]:   # (lists of ids: 256 at a time, then the last few)
+                k += 256
+            k = min(k, m)
+            while k < m and new[k] == seq[k]:
+                k += 1
+            if k == len(seq):
+                return new                    # (it goes on from all of it already)
+            # (compared from there on, whatever the place: an answer before the last one is in the model's own tokens in
+            #  `seq` and in the tokenizer's in `new`, so from the third question on they part inside it)
+            j = self._same_text(seq, new, k)
+            if j is not None:
+                return seq + new[j:]
+        return new
+
+    def _same_text(self, seq: list[int], new: list[int], k: int) -> int | None:
+        """Where `new` has the whole of `seq` behind it - the same bytes from token k on, and every special token of one
+        the same token at the same byte of the other (a tag that a message only spells out is text in both) - else
+        None, at the first piece that differs."""
+        sp, tb, i, j, x, y = self._special_ids(), self.tok.token_bytes, k, k, b"", b""
+        while True:
+            if not x and not y:                # (both at a token's start)
+                if i == len(seq):
+                    return j
+                if j == len(new):
+                    return None
+                if seq[i] == new[j]:
+                    i, j = i + 1, j + 1
+                    while i + 32 <= len(seq) and seq[i:i + 32] == new[j:j + 32]:   # (the same ids: the same text)
+                        i, j = i + 32, j + 32
+                    continue
+            if not x:
+                if i == len(seq) or seq[i] in sp:
+                    return None
+                x, i = tb(seq[i]), i + 1
+            if not y:
+                if j == len(new) or new[j] in sp:
+                    return None
+                y, j = tb(new[j]), j + 1
+            n = min(len(x), len(y))
+            if x[:n] != y[:n]:
+                return None
+            x, y = x[n:], y[n:]
 
     def _loop_guard_on(self, sampling) -> bool:
         """The loop guard for this request: its own "loop_guard" when it sends one, else the server's."""
@@ -8754,7 +8806,7 @@ class Server(ThreadingHTTPServer):
 
 
 SERVER_ENV = ("MAYA_ENGINE_STALL_S", "MAYA_REQUEST_QUIET_S", "MAYA_DRAIN_S", "MAYA_HTTP_BACKLOG",
-              "MAYA_MAX_BODY_MIB", "MAYA_FAIR_SLICE_S", "MAYA_DS4_KEEP_THINKING",
+              "MAYA_MAX_BODY_MIB", "MAYA_FAIR_SLICE_S", "MAYA_DS4_KEEP_THINKING", "MAYA_HY4_OWN_IDS",
               "MAYA_SERVER_LOG", "MAYA_GLM_THINK_RESERVE", "MAYA_GLM_ROLE_STOP", "MAYA_LOOP_GUARD", "MAYA_QUEUE_PING_S",
               "MAYA_UPDATE_CHECK", "MAYA_PACK_TEMPLATE", "MAYA_GLM_ANSWER_RESERVE",
               "MAYA_REUSE_CHECK") + RESPONSE_ENV_KEYS + \

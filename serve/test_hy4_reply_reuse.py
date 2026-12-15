@@ -35,7 +35,7 @@ class ReplyReuse(unittest.TestCase):
         self.assertIn(tok.special_tokens[HY_END], svc.stop_ids)
         self.assertNotEqual(canon[:len(ids) + len(own)], ids + own)   # the premise: whitespace trimmed on the way back
 
-        with patch.dict(os.environ, {"MAYA_HY4_REPLY_REUSE": "0"}):
+        with patch.dict(os.environ, {"MAYA_HY4_REPLY_REUSE": "0", "MAYA_HY4_OWN_IDS": "0"}):
             svc._note_written(ids, own, None)
             self.assertFalse(getattr(svc, "_written", None))            # opt-in: off by default
 

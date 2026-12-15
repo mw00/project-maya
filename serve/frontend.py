@@ -422,6 +422,13 @@ def deepseek_keep_thinking() -> bool:
     return os.environ.get("MAYA_DS4_KEEP_THINKING", "0") not in ("", "0")
 
 
+def hy4_own_ids() -> bool:
+    """An earlier answer goes into the next prompt in the tokens the model wrote it in, where its text is unchanged
+    (Service._as_written) - it can write ".", "\\n\\n" where the tokenizer makes one token of both.  MAYA_HY4_OWN_IDS=0:
+    the prompt as the tokenizer makes it."""
+    return os.environ.get("MAYA_HY4_OWN_IDS", "1") != "0"
+
+
 def budget_effort(tokens) -> dict:
     """Anthropic's thinking budget (budget_tokens) -> a level: under 2K Low, under 8K High, else Max."""
     try:
