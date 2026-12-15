@@ -338,11 +338,11 @@ LINE_PATCH = {
     ),
     "src/ds4/ds4_model.cu": (
         # (a discrete Arc card only: a processor's integrated GPU refused in words - maya_ds4_sycl.h, discrete_ok)
-        (4048, "if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {",
+        (4070, "if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {",
          "if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0 || !::maya::sycl_compat::ds4::discrete_ok(err)) {"),
-        (4049, 'err = "no CUDA device";', 'if (err.empty()) err = "no Intel GPU found (Level Zero)";'),
+        (4071, 'err = "no CUDA device";', 'if (err.empty()) err = "no Intel GPU found (Level Zero)";'),
         # (the PCIe lane: its fetch kernel polls the host's ready flags while it runs - no Intel form; off there)
-        (18067, "return v != nullptr && std::atoi(v) == 0;", "(void) v; return true;"),
+        (18091, "return v != nullptr && std::atoi(v) == 0;", "(void) v; return true;"),
     ),
     "tests/ds4_gguf_test.cu": (   # (the PCIe lane's test: its fetch kernel polls host flags while it runs - the lane is
                                   #  off on Intel, and a running kernel there does not see the host's writes)
@@ -476,15 +476,15 @@ LINE_PATCH = {
 # experts' MMQ path (ds4_iq.cu's !MAYA_DS4_IQ_ONLY blocks); and every "AMD or the CUDA peer all-reduce" condition - the
 # Intel build has no peer all-reduce (one GPU; CMakeLists.txt takes DS4_CUDA_PEER_AR away), so Intel reads them false
 _DS4_PEER = {"src/ds4/ds4_kernels.cu": (4151, 5842),
-             "src/ds4/ds4_model.cu": (1192, 1252, 2435, 5794, 19419, 20109, 20438, 20865, 20875, 20897, 23645, 23997,
-                                      24342, 26963, 27243)}
+             "src/ds4/ds4_model.cu": (1192, 1252, 2435, 5818, 19443, 20133, 20462, 20889, 20899, 20921, 23669, 24021,
+                                      24366, 26987, 27267)}
 _DS4_AMD = {"src/ds4/ds4_kernels.cu": (1673, 4797, 5030, 5451, 5475, 5599),
             # (the EXL3 kernels maya-ds4 runs: AMD's byte-sum / permute / funnel-shift builtins, its packed 16-bit
             #  multiplies, its address-space cast, its gfx11 prompt kernels - Intel takes CUDA's plain forms there and
             #  AMD's portable kernels everywhere else, its per-arch choices answered "not that arch": maya_ds4_sycl.h)
             "src/kernels/cuda/exl3.cu": (94, 105, 131, 167, 186, 385, 3085, 4263, 4291),
             "src/ds4/ds4_gguf.cu": (1366, 1506),
-            "src/ds4/ds4_model.cu": (4093, 5940, 6051, 6360, 6398, 7596, 9709, 17546, 24038)}
+            "src/ds4/ds4_model.cu": (4115, 5964, 6075, 6384, 6422, 7620, 9733, 17570, 24062)}
 KEEP_AMD.update({"src/hy4/hy4_kernels.cu": (1292, 2544, 3558, 4152, 4728),
                  "src/hy4/hy4_kernels.cuh": (363,),
                  "src/hy4/hy4_model.cu": (639, 2054, 3589, 3706, 8287),
