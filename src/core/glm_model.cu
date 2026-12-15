@@ -133,6 +133,8 @@ struct Exl3Table {
         int cb = -1, k2[3] = {0, 0, 0}, k[3] = {0, 0, 0}, n[3] = {0, 0, 0};
         std::vector<int> file;        // [9 e + 3 r + j]
         std::vector<uint64_t> off;
+        std::vector<int> s_f0, s_f1;  // [e] intra-expert 2-shard stripe (optional, from `es` lines)
+        std::vector<uint64_t> s_off0, s_off1, s_split;
         uint64_t part(int r) const {
             return (uint64_t) k[r] * n[r] * k2[r] / 16 + 2 * (uint64_t) k[r] + 2 * (uint64_t) n[r];
         }
@@ -172,7 +174,12 @@ static bool exl3_table(const std::string& pack_dir, Exl3Table& t, std::string& e
         if (what == "file") {
             int i = -1;
             std::string nm;
-            if (!(ss >> i >> nm) || i != (int) t.files.size()) {
+            if (!(ss >> i) || !std::getline(ss >> std::ws, nm)) {
+                err = "exl3.txt: bad file line: " + line;
+                return false;
+            }
+            while (!nm.empty() && (nm.back() == '\r' || nm.back() == ' ' || nm.back() == '\t')) nm.pop_back();
+            if (nm.empty() || i != (int) t.files.size()) {
                 err = "exl3.txt: bad file line: " + line;
                 return false;
             }
@@ -232,6 +239,10 @@ static bool exl3_table(const std::string& pack_dir, Exl3Table& t, std::string& e
                 err = "exl3.txt: expert line for an unknown layer / expert: " + line;
                 return false;
             }
+            if (!it->second.s_f0.empty()) {
+                err = "exl3.txt: layer " + std::to_string(il) + " mixes e and es records";
+                return false;
+            }
             for (int j = 0; j < 9; ++j) {
                 int fi = -1;
                 uint64_t off = 0;
@@ -242,14 +253,63 @@ static bool exl3_table(const std::string& pack_dir, Exl3Table& t, std::string& e
                 it->second.file[(size_t) e * 9 + (size_t) j] = fi;
                 it->second.off[(size_t) e * 9 + (size_t) j] = off;
             }
-        }
-    }
-    for (const auto& kv : t.layers)
-        for (size_t i = 0; i < kv.second.file.size(); ++i)
-            if (kv.second.file[i] < 0) {
-                err = "exl3.txt: layer " + std::to_string(kv.first) + " lacks expert " + std::to_string(i / 9);
+        } else if (what == "es") {
+            if (n_expert <= 0) continue;   // the sizing passes need the layers only
+            int il = -1, e = -1, f0 = -1, f1 = -1;
+            uint64_t off0 = 0, off1 = 0, split = 0;
+            if (!(ss >> il >> e >> f0 >> off0 >> f1 >> off1 >> split)) {
+                err = "exl3.txt: bad striped expert line: " + line;
                 return false;
             }
+            auto it = t.layers.find(il);
+            if (it == t.layers.end() || e < 0 || e >= n_expert || f0 < 0 || f0 >= (int) t.files.size() ||
+                f1 < 0 || f1 >= (int) t.files.size()) {
+                err = "exl3.txt: bad striped expert reference: " + line;
+                return false;
+            }
+            const uint64_t blob = it->second.blob();
+            if (split == 0 || split >= blob || (split & 4095u) != 0 || (off0 & 4095u) != 0 || (off1 & 4095u) != 0) {
+                err = "exl3.txt: unaligned or invalid stripe split: " + line;
+                return false;
+            }
+            if (it->second.s_f0.empty()) {
+                for (int fi : it->second.file)
+                    if (fi >= 0) {
+                        err = "exl3.txt: layer " + std::to_string(il) + " mixes e and es records";
+                        return false;
+                    }
+                it->second.file.clear();
+                it->second.off.clear();
+                it->second.s_f0.assign((size_t) n_expert, -1);
+                it->second.s_f1.assign((size_t) n_expert, -1);
+                it->second.s_off0.assign((size_t) n_expert, 0);
+                it->second.s_off1.assign((size_t) n_expert, 0);
+                it->second.s_split.assign((size_t) n_expert, 0);
+            }
+            it->second.s_f0[(size_t) e] = f0;
+            it->second.s_f1[(size_t) e] = f1;
+            it->second.s_off0[(size_t) e] = off0;
+            it->second.s_off1[(size_t) e] = off1;
+            it->second.s_split[(size_t) e] = split;
+        }
+    }
+    for (const auto& kv : t.layers) {
+        if (!kv.second.s_f0.empty()) {
+            const uint64_t blob = kv.second.blob();
+            for (size_t e = 0; e < kv.second.s_f0.size(); ++e)
+                if (kv.second.s_f0[e] < 0 || kv.second.s_f1[e] < 0 || kv.second.s_split[e] == 0 ||
+                    kv.second.s_split[e] >= blob) {
+                    err = "exl3.txt: striped layer " + std::to_string(kv.first) + " lacks expert " + std::to_string(e);
+                    return false;
+                }
+        } else {
+            for (size_t i = 0; i < kv.second.file.size(); ++i)
+                if (kv.second.file[i] < 0) {
+                    err = "exl3.txt: layer " + std::to_string(kv.first) + " lacks expert " + std::to_string(i / 9);
+                    return false;
+                }
+        }
+    }
     return true;
 }
 
@@ -735,6 +795,33 @@ Glm5Model::~Glm5Model() {
     if (dev_hit_out_) cudaFree(dev_hit_out_);
     if (bounce_) cudaFreeHost(bounce_);
     if (plan_host_) cudaFreeHost(plan_host_);
+    pack_emb_src_ = nullptr;
+    for (Shard& s : pack_shards_) {
+#ifdef _WIN32
+        if (s.base != nullptr) {
+            UnmapViewOfFile(s.base);
+            s.base = nullptr;
+        }
+        if (s.h_direct != nullptr) {
+            CloseHandle((HANDLE) s.h_direct);
+            s.h_direct = nullptr;
+        }
+#else
+        if (s.base != nullptr) {
+            munmap((void*) s.base, (size_t) s.size);
+            s.base = nullptr;
+        }
+        if (s.fd_direct >= 0) {
+            close(s.fd_direct);
+            s.fd_direct = -1;
+        }
+        if (s.fd >= 0) {
+            close(s.fd);
+            s.fd = -1;
+        }
+#endif
+    }
+    pack_shards_.clear();
 }
 
 bool Glm5Model::load(const std::string& gguf_path, int64_t max_ctx, std::string& err) {
@@ -3162,6 +3249,51 @@ static bool pack_shard_mmap(const std::string& path, maya::core::Glm5Model::Shar
 #endif
 }
 
+#ifdef _WIN32
+static bool pack_shard_direct(const std::string& path, maya::core::Glm5Model::Shard& s, uint64_t data_start,
+                              std::string& err) {
+    HANDLE hd = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                            FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS, nullptr);
+    if (hd == INVALID_HANDLE_VALUE) return pack_shard_mmap(path, s, data_start, err);
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(hd, &sz)) {
+        CloseHandle(hd);
+        err = "pack: the size of " + path + " is unknown";
+        return false;
+    }
+    s.size = (uint64_t) sz.QuadPart;
+    s.base = nullptr;
+    s.path = path;
+    s.data_start = data_start;
+    s.h_direct = (void*) hd;
+    return true;
+}
+#endif
+
+static bool exl3_layer_is_flat(const maya::core::Glm5Model::NativeLayer& nl, int n_expert,
+                               const std::vector<maya::core::Glm5Model::Shard>& shards) {
+    if (nl.x_cb < 0 || n_expert <= 0 || nl.x_part(0) != nl.x_part(1) ||
+        nl.x_shard.size() != (size_t) n_expert * 9 ||
+        nl.x_off.size() != (size_t) n_expert * 9)
+        return false;
+    const size_t total_blob = nl.x_part(0) + nl.x_part(1) + nl.x_part(2);
+    for (int e = 0; e < n_expert; ++e) {
+        const size_t i0 = (size_t) e * 9;
+        const int s0 = nl.x_shard[i0];
+        if (s0 < 0 || (size_t) s0 >= shards.size()) return false;
+        const uint64_t base = nl.x_off[i0];
+        if (total_blob > shards[(size_t) s0].size || base > shards[(size_t) s0].size - total_blob) return false;
+        uint64_t expected = base;
+        for (int r = 0; r < 3; ++r)
+            for (int j = 0; j < 3; ++j) {
+                const size_t idx = i0 + (size_t) r * 3 + (size_t) j;
+                if (nl.x_shard[idx] != s0 || nl.x_off[idx] != expected) return false;
+                expected += nl.x_piece(r, j);
+            }
+    }
+    return true;
+}
+
 // Windows: while a file has a mapped view, every unbuffered read of it takes NTFS's cache-coherency path - the
 // decode's expert reads ran 3x as long (an expert in 24 parallel reads: 5.4 ms with the shards mapped, 1.8 ms
 // without; RTX 5090 Laptop, Intel RST RAID 0 of two NVMe drives, Maya-S24).  Once the load is done the fast path
@@ -3175,7 +3307,7 @@ void maya::core::Glm5Model::pack_release_views() {
     for (const Shard& s : pack_shards_)
         if (s.base != nullptr && s.h_direct == nullptr) return;
     for (const Shard& s : pack_shards_)
-        if (pack_emb_src_ != nullptr && pack_emb_src_ >= s.base && pack_emb_src_ < s.base + s.size) {
+        if (s.base != nullptr && pack_emb_src_ != nullptr && pack_emb_src_ >= s.base && pack_emb_src_ < s.base + s.size) {
             const size_t bytes = (size_t) g_.n_vocab * ggml_row_size((ggml_type) pack_emb_type_, g_.n_embd);
             pack_emb_copy_.assign(pack_emb_src_, pack_emb_src_ + bytes);
             pack_emb_src_ = pack_emb_copy_.data();
@@ -3339,6 +3471,8 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
     }
 
     if (!glm_forward_available(g_, err)) return false;   // glm-dsa: glm-dsa stops here until its forward exists
+    // Set fast_mode_ before 3b so Windows expert-only EXL3 shards can open direct-only without temporary mmap views
+    fast_mode_ = getenv("MAYA_GLM_SLOW") == nullptr;
     // 3b. an EXL3 pack (tools/exl3_pack.py's exl3.txt): the model's safetensors join the shards after the GGUF; each
     //     routed expert is nine pieces in them (gate, up, down x trellis, suh, svh), assembled into the usual
     //     [gate | up | down] blob as it is read; the matrices are index rows of kind x, uploaded below
@@ -3350,11 +3484,27 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
             if (!glm_exl3_ok(g_.arch, err)) return false;   // glm-dsa W10: EXL3 serves GLM-5.3-Flash only
             exl3_ = true;
             exl3_shard0_ = (int) pack_shards_.size();
-            for (const auto& fn : xt.files) {
+            std::vector<char> mat_used(xt.files.size(), 0);
+            for (const auto& kv : xt.mats)
+                if (kv.second.file >= 0 && (size_t) kv.second.file < mat_used.size())
+                    mat_used[(size_t) kv.second.file] = 1;
+            const char* km = getenv("MAYA_GLM_KEEP_MAP");
+            const bool keep_map = km != nullptr && std::atoi(km) != 0;
+            for (size_t fi = 0; fi < xt.files.size(); ++fi) {
+                const std::string& fn = xt.files[fi];
+                const std::string full = std::filesystem::path(fn).is_absolute() ? fn : (dir2 + "/" + fn);
                 Shard s;
-                if (!pack_shard_mmap(dir2 + "/" + fn, s, 0, err)) return false;
+#ifdef _WIN32
+                const bool ok_open = (fast_mode_ && !keep_map && !mat_used[fi])
+                                         ? pack_shard_direct(full, s, 0, err)
+                                         : pack_shard_mmap(full, s, 0, err);
+#else
+                const bool ok_open = pack_shard_mmap(full, s, 0, err);
+#endif
+                if (!ok_open) return false;
                 pack_shards_.push_back(s);
             }
+            int n_flat_layers = 0, n_stripe_layers = 0;
             for (auto& kv : xt.layers) {
                 const int il = kv.first;
                 const Exl3Table::Layer& X = kv.second;
@@ -3372,21 +3522,53 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
                     nl.x_k[r] = X.k[r];
                     nl.x_n[r] = X.n[r];
                 }
-                nl.x_off = X.off;
-                nl.x_shard.resize(X.file.size());
-                for (size_t i = 0; i < X.file.size(); ++i) {
-                    nl.x_shard[i] = exl3_shard0_ + X.file[i];
-                    const int r = (int) (i % 9) / 3, j = (int) (i % 3);
-                    if (X.off[i] + nl.x_piece(r, j) > pack_shards_[(size_t) nl.x_shard[i]].size) {
-                        err = "pack: exl3.txt layer " + std::to_string(il) + " expert " + std::to_string(i / 9) +
-                              " lies past the end of " + xt.files[(size_t) X.file[i]];
+                if (!X.s_f0.empty()) {
+                    if (nl.x_part(0) != nl.x_part(1)) {
+                        err = "pack: exl3.txt striped layer " + std::to_string(il) + " has unequal gate/up part sizes";
                         return false;
                     }
+                    const uint64_t blob = X.blob();
+                    nl.x_s0.resize(X.s_f0.size());
+                    nl.x_s1.resize(X.s_f1.size());
+                    nl.x_off0 = X.s_off0;
+                    nl.x_off1 = X.s_off1;
+                    nl.x_split = X.s_split;
+                    for (size_t e = 0; e < X.s_f0.size(); ++e) {
+                        nl.x_s0[e] = exl3_shard0_ + X.s_f0[e];
+                        nl.x_s1[e] = exl3_shard0_ + X.s_f1[e];
+                        const uint64_t sp = X.s_split[e], tl = blob - sp;
+                        const uint64_t sz0 = pack_shards_[(size_t) nl.x_s0[e]].size;
+                        const uint64_t sz1 = pack_shards_[(size_t) nl.x_s1[e]].size;
+                        if (sp > sz0 || X.s_off0[e] > sz0 - sp || tl > sz1 || X.s_off1[e] > sz1 - tl) {
+                            err = "pack: exl3.txt striped layer " + std::to_string(il) + " expert " +
+                                  std::to_string(e) + " lies past end of store file";
+                            return false;
+                        }
+                    }
+                    nl.x_stripe = true;
+                    ++n_stripe_layers;
+                } else {
+                    nl.x_off = X.off;
+                    nl.x_shard.resize(X.file.size());
+                    for (size_t i = 0; i < X.file.size(); ++i) {
+                        nl.x_shard[i] = exl3_shard0_ + X.file[i];
+                        const int r = (int) (i % 9) / 3, j = (int) (i % 3);
+                        if (X.off[i] + nl.x_piece(r, j) > pack_shards_[(size_t) nl.x_shard[i]].size) {
+                            err = "pack: exl3.txt layer " + std::to_string(il) + " expert " + std::to_string(i / 9) +
+                                  " lies past the end of " + xt.files[(size_t) X.file[i]];
+                            return false;
+                        }
+                    }
+                    nl.x_flat = exl3_layer_is_flat(nl, g_.n_expert, pack_shards_);
+                    if (nl.x_flat) ++n_flat_layers;
                 }
                 pack_layers_[(size_t) il] = std::move(nl);
             }
-            std::fprintf(stderr, "glm pack: CUDA%d EXL3: %zu safetensors, %zu matrices, %zu expert layers\n", dev_,
-                         xt.files.size(), xt.mats.size(), xt.layers.size());
+            std::string store_note;
+            if (n_stripe_layers > 0) store_note = " (intra-expert striped store: " + std::to_string(n_stripe_layers) + " layers)";
+            else if (n_flat_layers > 0) store_note = " (flat expert store: " + std::to_string(n_flat_layers) + " layers)";
+            std::fprintf(stderr, "glm pack: CUDA%d EXL3: %zu files, %zu matrices, %zu expert layers%s\n", dev_,
+                         xt.files.size(), xt.mats.size(), xt.layers.size(), store_note.c_str());
         } else if (!xe.empty()) {
             err = "pack: " + xe;
             return false;
@@ -3425,7 +3607,6 @@ bool maya::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max_c
     // the fast path keeps the pack's BIG BF16 rows as BF16 on the device (dense.bin stores them BF16,
     // so this is lossless; F32 expansion doubled their bytes and their read time) and does not upload
     // token_embd at all (the embedding row is dequantized on the host from the shard mapping)
-    fast_mode_ = getenv("MAYA_GLM_SLOW") == nullptr;
     if (exl3_ && !fast_mode_) {
         err = "pack: an EXL3 model runs on the fast path only (unset MAYA_GLM_SLOW)";
         return false;
@@ -4347,14 +4528,40 @@ bool maya::core::Glm5Model::load_mtp(const std::vector<std::unique_ptr<maya::Ggu
             nl.x_k[r] = X.k[r];
             nl.x_n[r] = X.n[r];
         }
-        nl.x_off = X.off;
-        nl.x_shard.resize(X.file.size());
-        for (size_t i = 0; i < X.file.size(); ++i) {
-            nl.x_shard[i] = exl3_shard0_ + X.file[i];
-            if (X.off[i] + nl.x_piece((int) (i % 9) / 3, (int) (i % 3)) > pack_shards_[(size_t) nl.x_shard[i]].size) {
-                err = "mtp: an expert of the draft block lies past the end of its file";
+        if (!X.s_f0.empty()) {
+            if (nl.x_part(0) != nl.x_part(1)) {
+                err = "mtp: striped draft layer has unequal gate/up part sizes";
                 return false;
             }
+            const uint64_t blob = X.blob();
+            nl.x_s0.resize(X.s_f0.size());
+            nl.x_s1.resize(X.s_f1.size());
+            nl.x_off0 = X.s_off0;
+            nl.x_off1 = X.s_off1;
+            nl.x_split = X.s_split;
+            for (size_t e = 0; e < X.s_f0.size(); ++e) {
+                nl.x_s0[e] = exl3_shard0_ + X.s_f0[e];
+                nl.x_s1[e] = exl3_shard0_ + X.s_f1[e];
+                const uint64_t sp = X.s_split[e], tl = blob - sp;
+                const uint64_t sz0 = pack_shards_[(size_t) nl.x_s0[e]].size;
+                const uint64_t sz1 = pack_shards_[(size_t) nl.x_s1[e]].size;
+                if (sp > sz0 || X.s_off0[e] > sz0 - sp || tl > sz1 || X.s_off1[e] > sz1 - tl) {
+                    err = "mtp: a striped expert of the draft block lies past the end of its file";
+                    return false;
+                }
+            }
+            nl.x_stripe = true;
+        } else {
+            nl.x_off = X.off;
+            nl.x_shard.resize(X.file.size());
+            for (size_t i = 0; i < X.file.size(); ++i) {
+                nl.x_shard[i] = exl3_shard0_ + X.file[i];
+                if (X.off[i] + nl.x_piece((int) (i % 9) / 3, (int) (i % 3)) > pack_shards_[(size_t) nl.x_shard[i]].size) {
+                    err = "mtp: an expert of the draft block lies past the end of its file";
+                    return false;
+                }
+            }
+            nl.x_flat = exl3_layer_is_flat(nl, g_.n_expert, pack_shards_);
         }
         if (pack_layers_.size() < (size_t) il + 1) pack_layers_.resize((size_t) il + 1);
         pack_layers_[(size_t) il] = std::move(nl);

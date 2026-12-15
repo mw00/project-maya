@@ -720,11 +720,21 @@ static cudaError_t upload_staged(uint8_t* stage, size_t stage_bytes, void* dst, 
 
 namespace glmfast {
 
-// [off, off + len) of a shard into dst: O_DIRECT through an aligned per-thread bounce buffer when the shard has a
-// direct fd (no page cache), a buffered pread otherwise, the mapping as the last resort
+// [off, off + len) of a shard into dst: direct zero-bounce when aligned to 4096 bytes, else O_DIRECT / unbuffered
+// through an aligned per-thread bounce buffer, buffered pread / mapping as fallback
 void read_slice(const Glm5Model::Shard& sh, uint64_t off, size_t len, uint8_t* dst) {
+    if (len == 0) return;
 #ifndef _WIN32
     if (sh.fd_direct >= 0) {
+        if ((off & 4095u) == 0 && (len & 4095u) == 0 && (((uintptr_t) dst) & 4095u) == 0) {
+            size_t got = 0;
+            while (got < len) {
+                const ssize_t r = pread(sh.fd_direct, dst + got, len - got, (off_t) (off + got));
+                if (r <= 0) break;
+                got += (size_t) r;
+            }
+            if (got == len) return;
+        }
         // freed when its thread ends
         struct Bounce {
             uint8_t* p = nullptr;
@@ -769,23 +779,43 @@ void read_slice(const Glm5Model::Shard& sh, uint64_t off, size_t len, uint8_t* d
         done += (size_t) r;
     }
 #else
-    // Windows: the unbuffered handle the same way (sector-aligned offset, size and buffer), the mapping otherwise.
-    // The handle is overlapped (reads from many threads run at once): each read waits on this thread's own event
+    // Windows: unbuffered overlapped ReadFile directly into dst when 4K-aligned (zero bounce, zero memcpy), else
+    // through the per-thread aligned bounce buffer; mapping as fallback
     if (sh.h_direct != nullptr) {
-        // freed and closed when its thread ends
+        struct EventHolder {
+            HANDLE ev = CreateEventA(nullptr, TRUE, FALSE, nullptr);
+            ~EventHolder() {
+                if (ev != nullptr) CloseHandle(ev);
+            }
+        };
+        static thread_local EventHolder eh;
+        const HANDLE done_ev = eh.ev;
+        if (done_ev != nullptr && (off & 4095u) == 0 && (len & 4095u) == 0 && (((uintptr_t) dst) & 4095u) == 0) {
+            size_t got = 0;
+            while (got < len) {
+                OVERLAPPED ov{};
+                const uint64_t at = off + got;
+                ov.Offset = (DWORD) at;
+                ov.OffsetHigh = (DWORD) (at >> 32);
+                ov.hEvent = done_ev;
+                const DWORD want = (DWORD) std::min<size_t>(len - got, (size_t) 1 << 30);
+                DWORD r = 0;
+                if (!ReadFile((HANDLE) sh.h_direct, dst + got, want, nullptr, &ov) &&
+                    GetLastError() != ERROR_IO_PENDING) break;
+                if (!GetOverlappedResult((HANDLE) sh.h_direct, &ov, &r, TRUE) || r == 0) break;
+                got += (size_t) r;
+            }
+            if (got == len) return;
+        }
+        // freed when its thread ends
         struct Bounce {
             uint8_t* p = nullptr;
             size_t cap = 0;
-            HANDLE ev = CreateEventA(nullptr, TRUE, FALSE, nullptr);
-            ~Bounce() {
-                _aligned_free(p);
-                if (ev != nullptr) CloseHandle(ev);
-            }
+            ~Bounce() { _aligned_free(p); }
         };
         static thread_local Bounce bb;
         uint8_t*& bounce = bb.p;
         size_t& cap = bb.cap;
-        const HANDLE done_ev = bb.ev;
         const uint64_t a0 = off & ~(uint64_t) 4095, a1 = (off + len + 4095) & ~(uint64_t) 4095;
         const size_t need = (size_t) (a1 - a0);
         if (cap < need) {
@@ -821,6 +851,76 @@ void read_slice(const Glm5Model::Shard& sh, uint64_t off, size_t len, uint8_t* d
     }
     std::memcpy(dst, sh.base + off, len);
 #endif
+}
+
+// Issue two 4K-aligned unbuffered reads concurrently across two independent storage handles (e.g. dual NVMe).
+void read_slice_dual(const Glm5Model::Shard& sh0, uint64_t off0, size_t len0, uint8_t* dst0,
+                     const Glm5Model::Shard& sh1, uint64_t off1, size_t len1, uint8_t* dst1) {
+    if (len0 == 0) { read_slice(sh1, off1, len1, dst1); return; }
+    if (len1 == 0) { read_slice(sh0, off0, len0, dst0); return; }
+#ifdef _WIN32
+    const size_t len0_a = len0 & ~(size_t) 4095u;
+    const size_t len1_a = len1 & ~(size_t) 4095u;
+    if (sh0.h_direct != nullptr && sh1.h_direct != nullptr &&
+        len0_a > 0 && len1_a > 0 &&
+        ((off0 | (uintptr_t) dst0) & 4095u) == 0 &&
+        ((off1 | (uintptr_t) dst1) & 4095u) == 0) {
+        struct DualEvents {
+            HANDLE ev[2] = {CreateEventA(nullptr, TRUE, FALSE, nullptr), CreateEventA(nullptr, TRUE, FALSE, nullptr)};
+            ~DualEvents() {
+                if (ev[0] != nullptr) CloseHandle(ev[0]);
+                if (ev[1] != nullptr) CloseHandle(ev[1]);
+            }
+        };
+        static thread_local DualEvents de;
+        if (de.ev[0] != nullptr && de.ev[1] != nullptr) {
+            constexpr size_t kMaxChunk = (size_t) 1 << 30;
+            size_t got0 = 0, got1 = 0;
+            bool ok0 = true, ok1 = true;
+            while ((ok0 && got0 < len0_a) || (ok1 && got1 < len1_a)) {
+                OVERLAPPED ov0{}, ov1{};
+                bool pend0 = false, pend1 = false;
+                if (ok0 && got0 < len0_a) {
+                    ResetEvent(de.ev[0]);
+                    const uint64_t at0 = off0 + got0;
+                    ov0.Offset = (DWORD) at0;
+                    ov0.OffsetHigh = (DWORD) (at0 >> 32);
+                    ov0.hEvent = de.ev[0];
+                    const DWORD w0 = (DWORD) std::min(len0_a - got0, kMaxChunk);
+                    if (ReadFile((HANDLE) sh0.h_direct, dst0 + got0, w0, nullptr, &ov0) ||
+                        GetLastError() == ERROR_IO_PENDING) pend0 = true;
+                    else ok0 = false;
+                }
+                if (ok1 && got1 < len1_a) {
+                    ResetEvent(de.ev[1]);
+                    const uint64_t at1 = off1 + got1;
+                    ov1.Offset = (DWORD) at1;
+                    ov1.OffsetHigh = (DWORD) (at1 >> 32);
+                    ov1.hEvent = de.ev[1];
+                    const DWORD w1 = (DWORD) std::min(len1_a - got1, kMaxChunk);
+                    if (ReadFile((HANDLE) sh1.h_direct, dst1 + got1, w1, nullptr, &ov1) ||
+                        GetLastError() == ERROR_IO_PENDING) pend1 = true;
+                    else ok1 = false;
+                }
+                if (pend0) {
+                    DWORD r0 = 0;
+                    if (GetOverlappedResult((HANDLE) sh0.h_direct, &ov0, &r0, TRUE) && r0 > 0) got0 += (size_t) r0;
+                    else ok0 = false;
+                }
+                if (pend1) {
+                    DWORD r1 = 0;
+                    if (GetOverlappedResult((HANDLE) sh1.h_direct, &ov1, &r1, TRUE) && r1 > 0) got1 += (size_t) r1;
+                    else ok1 = false;
+                }
+            }
+            if (got0 < len0) read_slice(sh0, off0 + got0, len0 - got0, dst0 + got0);
+            if (got1 < len1) read_slice(sh1, off1 + got1, len1 - got1, dst1 + got1);
+            return;
+        }
+    }
+#endif
+    read_slice(sh0, off0, len0, dst0);
+    read_slice(sh1, off1, len1, dst1);
 }
 
 }  // namespace glmfast
@@ -2484,8 +2584,17 @@ bool Glm5Model::fast_setup(std::string& err) {
             if (F->L[(size_t) il].moe) F->all_bytes += (size_t) g.n_expert * (size_t) F->lp[(size_t) il].stride;
         F->upd_at.assign((size_t) (2 * F->n_keys + NL * gf::kSpares), 0);
         F->upd_gen.assign(F->upd_at.size(), 0u);
-        // disk reads: three slices per expert in parallel, through the staging above when the RAM tier has no free slot
-        F->workers.reset(new Workers(8));
+        // disk reads: configurable worker pool (default 8; 16 recommended for dual-NVMe stripe)
+        const char* dwv = getenv("MAYA_GLM_DISK_WORKERS");
+        const int disk_workers = dwv != nullptr ? std::max(1, std::min(32, std::atoi(dwv))) : 8;
+        const char* dsv = getenv("MAYA_GLM_DISK_SPIN_US");
+#ifdef _WIN32
+        const int disk_spin_def = 0;
+#else
+        const int disk_spin_def = 300;
+#endif
+        const int disk_spin = dsv != nullptr ? std::max(0, std::min(50000, std::atoi(dsv))) : disk_spin_def;
+        F->workers.reset(new Workers(disk_workers, disk_spin));
         // MAYA_GLM_DISK_SKIP_FROM=<n>: a trunk expert at route rank >= n that is in neither VRAM nor the RAM tier is
         // left out of the token instead of read from the disk (an approximation: off by default).  Where the experts do
         // not fit in VRAM + RAM the disk reads are most of a token (a 3090 + 60 GB RAM beside one SATA SSD: ~13 reads,
@@ -5366,20 +5475,50 @@ bool Glm5Model::fast_warm(std::string& err) {
     }
     // Experts in file order: the warm-up reads whole experts, and in the order the routes rank
     // them (layer round-robin), reads seek all over the model's files (a cold read from a disk at ~0.05-0.10 GB/s).
-    // Sorting jobs by physical (shard, offset) turns ~37,000 random seeks into sequential streaming.
+    // Sorting jobs by physical (shard, offset) turns ~37,000 random seeks into sequential streaming; when parallel
+    // warm-up spans >= 2 shards, interleave shards round-robin so every batch drives all disks concurrently.
     std::vector<const uint8_t*> slot_order(jobs.size());   // (glm-dsa B8.1: the jobs the sort moves are counted)
     for (size_t i = 0; i < jobs.size(); ++i) slot_order[i] = jobs[i].dst;
-    std::stable_sort(jobs.begin(), jobs.end(), [&](const Job& a, const Job& b) {
+    const auto job_loc = [&](const Job& a) -> std::pair<int, uint64_t> {
         const auto& na = pack_layers_[(size_t) a.il];
-        const auto& nb = pack_layers_[(size_t) b.il];
-        const int shard_a = na.x_cb >= 0 ? na.x_shard[(size_t) a.e * 9] : na.gate_shard;
-        const uint64_t off_a = na.x_cb >= 0 ? na.x_off[(size_t) a.e * 9]
+        const int shard_a = na.x_cb >= 0 ? (na.x_stripe ? na.x_s0[(size_t) a.e] : na.x_shard[(size_t) a.e * 9]) : na.gate_shard;
+        const uint64_t off_a = na.x_cb >= 0 ? (na.x_stripe ? na.x_off0[(size_t) a.e] : na.x_off[(size_t) a.e * 9])
                                             : na.gate_off + (uint64_t) a.e * F->L[(size_t) a.il].gu_bytes;
-        const int shard_b = nb.x_cb >= 0 ? nb.x_shard[(size_t) b.e * 9] : nb.gate_shard;
-        const uint64_t off_b = nb.x_cb >= 0 ? nb.x_off[(size_t) b.e * 9]
-                                            : nb.gate_off + (uint64_t) b.e * F->L[(size_t) b.il].gu_bytes;
-        return std::make_pair(shard_a, off_a) < std::make_pair(shard_b, off_b);
-    });
+        return {shard_a, off_a};
+    };
+    std::stable_sort(jobs.begin(), jobs.end(), [&](const Job& a, const Job& b) { return job_loc(a) < job_loc(b); });
+    bool has_repacked_exl3 = false;
+    for (const auto& j : jobs) {
+        const auto& nj = pack_layers_[(size_t) j.il];
+        if (nj.x_flat || nj.x_stripe) { has_repacked_exl3 = true; break; }
+    }
+    if (!seq && has_repacked_exl3 && jobs.size() > 1) {
+        std::vector<std::vector<Job>> by_shard;
+        int prev_sh = -1;
+        for (const auto& j : jobs) {
+            const int sh = job_loc(j).first;
+            if (by_shard.empty() || sh != prev_sh) {
+                by_shard.emplace_back();
+                prev_sh = sh;
+            }
+            by_shard.back().push_back(j);
+        }
+        if (by_shard.size() >= 2) {
+            std::vector<Job> interleaved;
+            interleaved.reserve(jobs.size());
+            std::vector<size_t> pos(by_shard.size(), 0);
+            for (bool any = true; any;) {
+                any = false;
+                for (size_t si = 0; si < by_shard.size(); ++si) {
+                    if (pos[si] < by_shard[si].size()) {
+                        interleaved.push_back(by_shard[si][pos[si]++]);
+                        any = true;
+                    }
+                }
+            }
+            jobs.swap(interleaved);
+        }
+    }
     for (size_t i = 0; i < jobs.size(); ++i) n_moved += jobs[i].dst != slot_order[i];
     // stream them: 8 experts per batch, 3 slices each in parallel; VRAM ones through the pinned staging
     size_t done_bytes = 0, total_bytes = 0;
@@ -5422,7 +5561,9 @@ bool Glm5Model::fast_warm(std::string& err) {
                 const auto& nl = pack_layers_[(size_t) J.il];
                 const auto& Ly = F->L[(size_t) J.il];
                 if (nl.x_cb >= 0) {   // (EXL3: the whole expert in one job, placed by its first piece)
-                    pc.push_back(glmwarm::Piece{nl.x_shard[(size_t) J.e * 9], nl.x_off[(size_t) J.e * 9], 0, 3 * k});
+                    const int sh_k = nl.x_stripe ? nl.x_s0[(size_t) J.e] : nl.x_shard[(size_t) J.e * 9];
+                    const uint64_t off_k = nl.x_stripe ? nl.x_off0[(size_t) J.e] : nl.x_off[(size_t) J.e * 9];
+                    pc.push_back(glmwarm::Piece{sh_k, off_k, 0, 3 * k});
                     continue;
                 }
                 const uint64_t e = (uint64_t) J.e;
@@ -6485,7 +6626,9 @@ void Glm5Model::fast_service() {
                     const char* v = getenv("MAYA_GLM_STREAM_FETCH");
                     return v == nullptr || std::atoi(v) != 0;
                 }();
-                const bool stream = stream_env && nr > 0 && 3 * rch <= 32 && pack_layers_[(size_t) il].x_cb < 0;
+                const bool stream = stream_env && nr > 0 && 3 * rch <= 32 &&
+                                    (pack_layers_[(size_t) il].x_cb < 0 || pack_layers_[(size_t) il].x_flat ||
+                                     pack_layers_[(size_t) il].x_stripe);
                 gf::MoeResponse* Rp = F->resp_h;
                 if (stream) {
                     static bool said = false;
@@ -6515,8 +6658,14 @@ void Glm5Model::fast_service() {
                     std::atomic_thread_fence(std::memory_order_release);
                     Rp->seq = next;
                 }
-                F->workers->run(nr * 3 * rch, [&](int job) {
-                    const int m = rd[job / (3 * rch)], part = job % (3 * rch);
+                const int nb_w = 3 * rch;
+                const int half_w = (nb_w + 1) >> 1;
+                const bool ilv = glmfast::disk_interleave_on() && pack_layers_[(size_t) il].x_stripe;
+                F->workers->run(nr * nb_w, [&](int job) {
+                    const int r2 = job / nb_w;
+                    const int j = job % nb_w;
+                    const int part = ilv ? (((j & 1) == 0) ? (j >> 1) : (half_w + (j >> 1))) : j;
+                    const int m = rd[r2];
                     fast_read_part(il, ids[mi[m]], part / rch, dst[m], part % rch, rch);
                     if (stream) {   // the chunk is in the slot: its bit tells the fetch kernel
                         // (the .cu files build as C++17: no std::atomic_ref - a lock-free atomic over the same word)
@@ -6713,6 +6862,16 @@ void Glm5Model::fast_service() {
 void Glm5Model::fast_read_expert_x3(int il, int e, uint8_t* blob) {
     const auto& Ly = fast_->L[(size_t) il];
     const auto& nl = pack_layers_[(size_t) il];
+    if (nl.x_stripe) {
+        const size_t sp = (size_t) nl.x_split[(size_t) e];
+        glmfast::read_slice_dual(pack_shards_[(size_t) nl.x_s0[(size_t) e]], nl.x_off0[(size_t) e], sp, blob,
+                                 pack_shards_[(size_t) nl.x_s1[(size_t) e]], nl.x_off1[(size_t) e], Ly.blob - sp, blob + sp);
+        return;
+    }
+    if (nl.x_flat) {
+        read_slice(pack_shards_[(size_t) nl.x_shard[(size_t) e * 9]], nl.x_off[(size_t) e * 9], Ly.blob, blob);
+        return;
+    }
     struct Piece {
         int sh;
         uint64_t off;
@@ -6754,6 +6913,38 @@ void Glm5Model::fast_read_part(int il, int e, int role, uint8_t* blob, int chunk
     const auto& Ly = fast_->L[(size_t) il];
     const auto& nl = pack_layers_[(size_t) il];
     if (nl.x_cb >= 0) {
+        if (nl.x_stripe) {
+            const size_t part_off = role == 0 ? 0 : role == 1 ? Ly.gu_bytes : Ly.down_off;
+            const size_t len = role == 2 ? Ly.dn_bytes : Ly.gu_bytes;
+            const size_t piece = ((len + (size_t) n_chunks - 1) / (size_t) n_chunks + 4095) & ~(size_t) 4095;
+            const size_t c0 = std::min(len, (size_t) chunk * piece), c1 = std::min(len, c0 + piece);
+            if (c1 > c0) {
+                const size_t a = part_off + c0, n = c1 - c0;
+                const size_t sp = (size_t) nl.x_split[(size_t) e];
+                const Shard& sh0 = pack_shards_[(size_t) nl.x_s0[(size_t) e]];
+                const Shard& sh1 = pack_shards_[(size_t) nl.x_s1[(size_t) e]];
+                if (a + n <= sp) {
+                    read_slice(sh0, nl.x_off0[(size_t) e] + a, n, blob + a);
+                } else if (a >= sp) {
+                    read_slice(sh1, nl.x_off1[(size_t) e] + (a - sp), n, blob + a);
+                } else {
+                    const size_t l0 = sp - a;
+                    glmfast::read_slice_dual(sh0, nl.x_off0[(size_t) e] + a, l0, blob + a,
+                                             sh1, nl.x_off1[(size_t) e], n - l0, blob + sp);
+                }
+            }
+            return;
+        }
+        if (nl.x_flat) {
+            const Shard& sh = pack_shards_[(size_t) nl.x_shard[(size_t) e * 9]];
+            const uint64_t base = nl.x_off[(size_t) e * 9];
+            const size_t part_off = role == 0 ? 0 : role == 1 ? Ly.gu_bytes : Ly.down_off;
+            const size_t len = role == 2 ? Ly.dn_bytes : Ly.gu_bytes;
+            const size_t piece = ((len + (size_t) n_chunks - 1) / (size_t) n_chunks + 4095) & ~(size_t) 4095;
+            const size_t c0 = std::min(len, (size_t) chunk * piece), c1 = std::min(len, c0 + piece);
+            if (c1 > c0) read_slice(sh, base + part_off + c0, c1 - c0, blob + part_off + c0);
+            return;
+        }
         // EXL3: the part's three pieces (trellis, suh, svh) from wherever the safetensors keep them; the chunks split
         // the trellis, the scales come with the first
         size_t at = role == 0 ? 0 : role == 1 ? Ly.gu_bytes : Ly.down_off;
