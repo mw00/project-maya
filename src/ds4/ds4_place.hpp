@@ -200,4 +200,37 @@ inline bool layers_back(const std::vector<int>& grp, int n_groups, int& at, std:
     return true;
 }
 
+// DS4_SPLIT_CYCLIC=1: allows every group to take up to two contiguous runs of layers (a second cyclic pass, e.g.
+// 6,4,4,6,4@0,4@1,5@2,7@3 so layers 0-19 match PCIe bandwidth ratios for prompt skip while total layers stay balanced
+// for decode).  is_back_start[il]=1 on the first layer of a group's second run; in_back[il]=1 on all layers of it.
+inline bool layers_back_multi(const std::vector<int>& grp, int n_groups, std::vector<uint8_t>& is_back_start,
+                              std::vector<uint8_t>& in_back, std::string& err) {
+    is_back_start.assign(grp.size(), 0);
+    in_back.assign(grp.size(), 0);
+    std::vector<int> runs((size_t) std::max(0, n_groups), 0);
+    bool seen_back = false;
+    for (size_t il = 0; il < grp.size(); ++il) {
+        const int gi = grp[il];
+        if (il > 0 && grp[il - 1] == gi) {
+            if (runs[(size_t) gi] == 2) in_back[il] = 1;
+            continue;
+        }
+        if (++runs[(size_t) gi] == 1) {
+            if (seen_back) {
+                err = "DS4_SPLIT_CYCLIC: first-pass runs must precede all wrap-back (n@g) runs";
+                return false;
+            }
+            continue;
+        }
+        if (runs[(size_t) gi] > 2) {
+            err = "DS4_SPLIT_CYCLIC: each group may take at most two runs of layers";
+            return false;
+        }
+        seen_back = true;
+        is_back_start[il] = 1;
+        in_back[il] = 1;
+    }
+    return true;
+}
+
 }  // namespace maya::ds4::place
