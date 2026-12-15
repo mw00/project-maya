@@ -2278,6 +2278,7 @@ until it is measured.
 | `MAYA_DS4_COPY_PART_MIN` | `0.80` | `--mmap-experts auto` when not every CPU-lane expert fits: the most-routed part is copied (sized as `--mmap-experts off` sizes it, and the prompt path DMAs it unless `DS4_FLOW_COPY_DMA=0`) when the RAM the process can get holds at least this share of their bytes; above `1`: never a part, all or none as before. A small part cost decode on 32 / 64 GB (#339); on 128 GB beside one R9700 (111 of 117 GB copied) every turn's first token came 7-20 % sooner with the same decode (#1075). Not beside an integrated GPU, nor with `MAYA_DS4_COPY_ALL=0` |
 | `MAYA_DS4_UMA_FREE` | off | `1`: an integrated NVIDIA GPU on Linux places by MemAvailable less `MAYA_DS4_UMA_HEADROOM_GIB` when that is larger than the driver's free memory |
 | `MAYA_DS4_UMA_HEADROOM_GIB` | 6 | with `MAYA_DS4_UMA_FREE=1`: the RAM left to the rest of the system (GiB) |
+| `MAYA_DS4_UMA_CAP` | on | Linux, an AMD APU (Ryzen AI Max): the part of its graphics memory that is shared system RAM is planned within MemAvailable less a headroom (max(8 GiB, 10% of RAM); `MAYA_DS4_UMA_HEADROOM_GIB` sets it); a dedicated BIOS carve-out (amdgpu's `mem_info_vram_total`) is not limited. `0`: the driver's figures, as v1.2.16 |
 
 ## DeepSeek: Engram prompt read-ahead
 
