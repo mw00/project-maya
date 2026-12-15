@@ -246,6 +246,8 @@ class ChatTemplate:
             level = kwargs.pop("reasoning_effort", None)
             kwargs.pop("thinking_mode", None)
             kwargs["reasoning_effort"] = "no_think" if off or level in ("none", "no_think") else "high"
+            if hy4_keep_thinking():
+                kwargs["preserved_thinking"] = True
             tools = [t if "function" in t else {"type": "function", "function": t} for t in tools or []] or None
             return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                         **kwargs)
@@ -420,6 +422,13 @@ def deepseek_keep_thinking() -> bool:
     DeepSeek's own serving drops it at the next user turn - so a tool-less chat's next turn starts with the prompt the
     model already holds (with MAYA_DS4_SLOT_KEEP, with its state), instead of one that differs at every assistant turn."""
     return os.environ.get("MAYA_DS4_KEEP_THINKING", "0") not in ("", "0")
+
+
+def hy4_keep_thinking() -> bool:
+    """MAYA_HY4_KEEP_THINKING=1: an earlier answer's reasoning stays in the prompt of a chat without tools too (the
+    template's preserved_thinking, its default with tools) - so the next turn reads its new message alone, not the last
+    answer again."""
+    return os.environ.get("MAYA_HY4_KEEP_THINKING", "0") not in ("", "0")
 
 
 def hy4_own_ids() -> bool:

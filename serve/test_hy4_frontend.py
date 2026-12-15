@@ -205,6 +205,25 @@ class Template(unittest.TestCase):
                       f"</tool_call{TAG}></tool_calls{TAG}>{HY_END}", out)
         self.assertIn('{"temp": 21}', out)
 
+    def test_keep_thinking(self):
+        """An earlier answer's reasoning: dropped without tools, kept with them; MAYA_HY4_KEEP_THINKING=1 keeps it in
+        both - then the next turn's prompt starts with everything the engine has read and written."""
+        t = public()
+        history = ASK + [{"role": "assistant", "reasoning_content": "Easy.", "content": "Yes."},
+                         {"role": "user", "content": "And now?"}]
+        kept = t.render(ASK) + "Easy." + CLOSE + "Yes." + HY_END
+        for setting, tools, whole in ((None, None, False), ("0", None, False), ("1", None, True),
+                                      (None, TOOLS, True), ("1", TOOLS, True)):
+            env = {} if setting is None else {"MAYA_HY4_KEEP_THINKING": setting}
+            with unittest.mock.patch.dict(os.environ, env):
+                if setting is None:
+                    os.environ.pop("MAYA_HY4_KEEP_THINKING", None)
+                out = t.render(history, tools=tools)
+                self.assertEqual("Easy." in out, whole, (setting, bool(tools)))
+                if tools is None:
+                    self.assertEqual(out.startswith(kept), whole, setting)
+                self.assertNotIn("Easy.", t.render(history, tools=tools, enable_thinking=False))
+
     def test_call_opening(self):
         self.assertEqual(public().hy4_call_open("get_weather"), f"<tool_calls{TAG}><tool_call{TAG}>get_weather")
 

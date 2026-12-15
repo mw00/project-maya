@@ -2802,6 +2802,13 @@ are the same to the byte (the last 4 answers that ended by themselves, an edited
 change, the prompt's tokens do, so the answers after it can. `MAYA_HY4_OWN_IDS=0` turns it off: the prompt as the
 tokenizer makes it.
 
+In a chat without tools the template leaves an earlier answer's thinking out of the prompt, so the next turn parts from
+what the engine holds at the start of the last answer and reads that answer again with the new message.
+`MAYA_HY4_KEEP_THINKING=1` (off by default) keeps it in, as the template does with tools: only the new message is read,
+where the client sends `reasoning_content` back. It pays only with `MAYA_HY4_OWN_IDS` on (the default): without it the
+next turn parts at the kept thinking's first paragraph and reads more than it would have without the thinking. The
+earlier thinking then takes up context, and the answers can change.
+
 **The n-gram table.** Every size shares one file (63.4 GB, Tencent's FP8 table value for value). It stays on the SSD
 and is read page by page; it is not mapped into memory in the background (`HY4_EG_POPULATE`, below) and never loaded
 into RAM whole. Keep it on an SSD / NVMe, never a hard disk.
