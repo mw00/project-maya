@@ -70,7 +70,7 @@ An offline CUDA fixture ran the Inkling 2 Small one-token attention geometry of 
 | 65,536 | 77.71 → 48.95 µs | 77.84 → 49.65 µs |
 | 131,072 | 204.57 → 157.99 µs | 201.36 → 159.05 µs |
 
-At 131,072 tokens, storage for one full-attention layer fell from 256 to 203.5 MiB including scales. Packing the older rows once took 484–487 µs. Each timing is the median of interleaved CUDA event batches. The fused output matched the original kernel bit for bit when the reference read the same quantized values expanded into FP8. Against the original FP8 values, the synthetic fixture's attention output had 0.118 relative L2 error at 131,072 tokens. Long-context model quality and prefill with the packed representation are pending validation.
+At 131,072 tokens, storage for one full-attention layer fell from 256 to 203.5 MiB including scales. Packing the older rows once took 484–487 µs. Each timing is the median of interleaved CUDA event batches. The fused output matched the original kernel bit for bit when the reference read the same quantized values expanded into FP8. Against the original FP8 values, the synthetic fixture's attention output had 0.118 relative L2 error at 131,072 tokens.
 
 Alternating two independent 65,536-token caches gave 107.77 → 87.20 µs on the inner GPU and 109.30 → 88.21 µs on the outer GPU. That replay increased the working set beyond one cache and retained a 19% reduction in attention latency.
 
@@ -86,3 +86,17 @@ The source writer began a 16,432-token prompt, then a second request extended th
 | Active checkpoint sharing, incremental reservation | 2 | 0.432 s | 16,432 tokens |
 
 The candidate returned the same two outputs by SHA-256. Its engine forked from the active 16,432-token checkpoint, sharing four complete 4 MiB pages per full-attention K or V tensor. A separate cold 20,218-token request generated 752 tokens and crossed its 20,480-token reservation boundary successfully.
+
+## Long-context accuracy with quantized values
+
+On December 15, the same host ran greedy Inkling 2 Small on a repository snapshot with a planted release manifest and a function that rounded its group count down. The prompt asked for the exact release code, a corrected integer ceiling expression, and the resulting count for 129 rows in groups of eight.
+
+The private engine quantized older full-attention values to E2M1 with one power-of-two scale per group of 32, then expanded them into FP8 for the production attention kernels. Keys, sliding-window KV, and the latest 8,192 value rows stayed in FP8. During prefill, the engine aged rows against each pass's end position. The experiment retained the production FP8 allocations and measured answer quality. Packed-page storage and packed prefill latency still need end-to-end measurements.
+
+| Prompt tokens | FP8 reference checks | Quantized-value checks |
+| ---: | ---: | ---: |
+| 130,888 | 3/3 | 3/3 |
+| 523,976 | 3/3 | 3/3 |
+| 1,047,920 | 3/3 | 3/3 |
+
+Each row is one uncached paired prompt. Both runs at each size retrieved the correct release code, returned a correct ceiling expression, and gave 17 for the example. This experiment exercises one task template across three context lengths.
