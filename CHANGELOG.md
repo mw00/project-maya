@@ -4,6 +4,16 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.2.19 - 2026-12-15
+
+Hotfix for **GLM-5.3-Flash on Windows PCs with several NVIDIA cards**.
+
+### GLM-5.3-Flash (`maya`)
+- **Fixed: GLM-5.3-Flash answers at full speed again on Windows with several NVIDIA cards** (#1696, traced to its
+  cause by @anyezhixie, confirmed by @Coldcelestial and @checkpoint51677). On Windows the engine checks whether the
+  cards are done without pausing between checks, as up to v1.2.13; on every system a wait now ends as soon as the cards
+  are done.
+
 ## v1.2.18 - 2026-12-15
 
 Hotfix for **DeepSeek-V4.1-Flash on AMD Ryzen AI Max (Strix Halo / Gorgon Halo) under Linux** when the BIOS sets a
