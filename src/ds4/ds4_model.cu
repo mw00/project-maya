@@ -26913,6 +26913,7 @@ struct Model::Impl {
         else if (topk_check || index_check) why = "the top-k / indexer checks";
         else if (devs[(size_t) head_dev].abl_r != nullptr || !abl_on.empty()) why = "ablation";
         else if (sync_decode) why = "DS4_SYNC";
+        else if (tps_pulls != nullptr) why = "MAYA_DS4_TPS (its takes wait for a pull of the window's own)";
         if (why != nullptr) {
             std::fprintf(stderr, "ds4: MAYA_DS4_GRAPHS=1 stays off: %s\n", why);
             return false;
