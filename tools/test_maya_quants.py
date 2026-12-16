@@ -36,6 +36,7 @@ IDS = {
     "glm-maya-m-derisked": ("glm", "Maya-M-Derisked", "GLM-5.3-Flash · Maya-M-Derisked"),
     "glm-maya-l": ("glm", "Maya-L", "GLM-5.3-Flash · Maya-L"),
     "deepseek-1214-maya-xs": ("deepseek", "1214-maya-xs", "DeepSeek V4.1 1214 · Maya-XS"),
+    "deepseek-1214-maya-s": ("deepseek", "1214-maya-s", "DeepSeek V4.1 1214 · Maya-S"),
     "deepseek-maya-xs": ("deepseek", "maya-xs", "DeepSeek V4.1 · Maya-XS"),
     "deepseek-maya-s": ("deepseek", "maya-s", "DeepSeek V4.1 · Maya-S"),
     "deepseek-maya-m": ("deepseek", "maya-m", "DeepSeek V4.1 · Maya-M"),

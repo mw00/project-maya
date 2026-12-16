@@ -614,7 +614,8 @@ DS4_1214_MANIFEST = ROOT / "tools" / "ds4" / "download_1214.json"
 DS4_1214_UD = {"1214-gguf-q8": "UD-Q8_K_XL", "1214-gguf-q4": "UD-Q4_K_XL", "1214-gguf-iq1_s": "UD-IQ1_S",
                "1214-gguf-iq1_m": "UD-IQ1_M", "1214-gguf-iq2_xxs": "UD-IQ2_XXS", "1214-gguf-q2_k_xl": "UD-Q2_K_XL",
                "1214-gguf-iq3_xxs": "UD-IQ3_XXS", "1214-gguf-iq3_s": "UD-IQ3_S", "1214-gguf-q3_k_xl": "UD-Q3_K_XL"}
-DS4_1214_QUANTS = ("1214-maya-xs",) + tuple(DS4_1214_UD)
+DS4_1214_MAYA = ("1214-maya-xs", "1214-maya-s")
+DS4_1214_QUANTS = DS4_1214_MAYA + tuple(DS4_1214_UD)
 # the ones the 1214 list shows, below Maya's Maya-XS: all nine (the owner, 15 Dec 2026 08:24), smallest first - a ladder
 # of sizes by the VRAM + RAM each needs ("memory_gb")
 DS4_1214_UD_LISTED = ("1214-gguf-iq1_s", "1214-gguf-iq1_m", "1214-gguf-iq2_xxs", "1214-gguf-q2_k_xl", "1214-gguf-iq3_xxs",
@@ -634,13 +635,13 @@ DS4_MIN_CC = 70                                    # (V100 on: the experts' kern
 # shards + unsloth's MXFP8 shard of the Engram tables in <...-GGUF>/Engram), unsloth's GGUFs before their re-shard.
 DS4_GGUF_MANIFEST = ROOT / "tools" / "ds4" / "download_gguf.json"
 DS4_GGUF_PACK_TOOLS = ("tools/ds4/pack_gguf.py", "tools/ds4/chat_template.jinja")
-DS4_QUANTS = {"gguf-q8": "UD-Q8_K_XL", "gguf-q4": "UD-Q4_K_XL", "1214-maya-xs": "Maya-XS", "maya-s": "Maya-S", "maya-m": "Maya-M", "maya-xs": "Maya-XS",
+DS4_QUANTS = {"gguf-q8": "UD-Q8_K_XL", "gguf-q4": "UD-Q4_K_XL", "1214-maya-xs": "Maya-XS", "1214-maya-s": "Maya-S", "maya-s": "Maya-S", "maya-m": "Maya-M", "maya-xs": "Maya-XS",
               "exl3-2.25": "EXL3 2.25bpw", "exl3": "EXL3 2.9bpw", "exl3-3.5": "EXL3 3.5bpw", "abliterated-128g": "Mix-128G",
               "abliterated-256g": "Mix-256G", "gguf-iq1_s": "UD-IQ1_S", "gguf-iq1_m": "UD-IQ1_M",
               "gguf-iq2_xxs": "UD-IQ2_XXS", "gguf-q2_k_xl": "UD-Q2_K_XL", "gguf-iq3_xxs": "UD-IQ3_XXS",
               "gguf-iq3_s": "UD-IQ3_S", "gguf-q3_k_xl": "UD-Q3_K_XL"}
 DS4_QUANTS.update(DS4_1214_UD)
-DS4_MAYA = ("1214-maya-xs", "maya-s", "maya-m", "maya-xs")
+DS4_MAYA = ("1214-maya-xs", "1214-maya-s", "maya-s", "maya-m", "maya-xs")
 # unsloth's UD-Q4_K_XL is no longer in the setup's list (the owner, v1.1.34): --ds4-quant gguf-q4 and an install of it
 # work as before; the list shows it only on a PC that has it set up
 DS4_BY_HAND = ("gguf-q4",)
@@ -3249,13 +3250,17 @@ def choose_family(a, prev: dict) -> str:
     was53 = default == "glm" and bool(prev) and G53.config_is_glm_dsa(prev)
     was1214 = default == "deepseek" and bool(prev) and ds4_is_1214(Q.config_key(prev))
     xs1214 = ds4_maya_published("1214-maya-xs")
-    if was1214 or xs1214 or ds4_1214_ud_offered():
+    s1214 = ds4_maya_published("1214-maya-s")
+    if was1214 or xs1214 or s1214 or ds4_1214_ud_offered():
         at = keys.index("deepseek")
+        own_1214 = ("Maya's own Maya-XS (~121 GB) and Maya-S (~149 GB of weights) GGUF quants" if xs1214 and s1214 else
+                    "Maya's own Maya-XS GGUF quant (recommended; ~121 GB in memory)" if xs1214 else
+                    "Maya's own Maya-S GGUF quant (~149 GB of weights in memory)" if s1214 else "")
         rows.insert(at, (DS4_1214, None,
                          "DeepSeek's DeepSeek-V4.1-Flash-1214 (748B), the newer checkpoint: " +
-                         ("Maya's own Maya-XS GGUF quant (recommended; ~121 GB in memory)" +
+                         (own_1214 +
                           (f", or unsloth's {len(ds4_1214_ud_offered())} GGUFs ({ds4_1214_ud_span()})"
-                           if ds4_1214_ud_offered() else "") if xs1214 else
+                           if ds4_1214_ud_offered() else "") if own_1214 else
                           f"unsloth's {len(ds4_1214_ud_offered())} GGUFs ({ds4_1214_ud_span()}) - Maya's own Maya-XS "
                           "joins the list, recommended, once it is published") +
                          "; Maya's Q6_K n-gram tables, 2-bit DSpark drafter and BF16 vision tower with each; NVIDIA "
@@ -9653,14 +9658,14 @@ def ds4_1214_tables_step(a, d: Path, models: Path) -> Path | None:
 
 
 def choose_ds4_1214_quant(a, prev: dict) -> str:
-    """DeepSeek-V4.1-Flash-1214's files: Maya's Maya-XS first, recommended and the default whatever the PC (the owner,
-    15 Dec 2026), then unsloth's GGUFs the list shows (DS4_1214_UD_LISTED; one set up before too).  A PC with another
-    1214 file set up keeps it as the default (Maya-XS still marked recommended).  Before Maya-XS is published: unsloth's
-    alone, none marked, the default the largest that fits this PC's VRAM + RAM (fit_recommendation), and a line that
-    says Maya-XS comes."""
+    """DeepSeek-V4.1-Flash-1214's files: Maya's own quants first (Maya-XS and Maya-S, fit_recommendation picks the
+    largest published Maya quant that fits this PC's VRAM + RAM), then unsloth's GGUFs the list shows
+    (DS4_1214_UD_LISTED; one set up before too).  A PC with another 1214 file set up keeps it as the default (the
+    fitting Maya quant still marked recommended).  Before any Maya quant is published: unsloth's alone, none marked,
+    the default the largest that fits this PC's VRAM + RAM (fit_recommendation), and a line that says Maya-XS comes."""
     before = (prev.get("installer") or {}).get("ds4_quant")
-    xs = ds4_maya_published("1214-maya-xs")
-    keys = (["1214-maya-xs"] if xs else []) + ds4_1214_ud_offered()
+    maya_1214 = [k for k in DS4_1214_MAYA if ds4_maya_published(k)]
+    keys = maya_1214 + ds4_1214_ud_offered()
     if before in DS4_1214_QUANTS and before not in keys:   # (set up before: kept in the list)
         keys.append(before)
     if getattr(a, "backend", None) == "intel":         # (an Arc card: the quants run there - INTEL_DS4_QUANTS)
@@ -9678,14 +9683,19 @@ def choose_ds4_1214_quant(a, prev: dict) -> str:
     except Exception:  # noqa: BLE001 - the RAM does not read: the usual pick
         ram = 0.0
     sizes = {k: ds4_memory_gb(k) for k in keys}
-    rec = "1214-maya-xs" if xs else None
-    fits = fit_recommendation(sizes, gpus, ram, ds4_kv_gb(DS4_DEFAULT_CONTEXT, len(gpus)), None)
+    kv = ds4_kv_gb(DS4_DEFAULT_CONTEXT, len(gpus))
+    rec = fit_recommendation({k: sizes[k] for k in maya_1214}, gpus, ram, kv, None) if maya_1214 else None
+    fits = fit_recommendation(sizes, gpus, ram, kv, None)
     tables = ds4_1214_tables_gb()
     rows = []
     for k in keys:
         if k == "1214-maya-xs":
             gb, about = ds4_gguf_model(k)["download_gb"], ("Maya's own quant: experts in ~1.6 bits, dense Q6_K, n-gram "
                                                             "tables Q6_K, its own 2-bit drafter, ~121 GB in memory")
+        elif k == "1214-maya-s":
+            gb, about = ds4_gguf_model(k)["download_gb"], ("Maya's own quant: experts in ~2.2 bits (IQ2_XXS), dense "
+                                                            "weights Q8_0, n-gram tables Q6_K, its own 2-bit drafter, "
+                                                            "~149 GB of weights in memory (tables on the SSD)")
         else:
             mk = ds4_gguf_model(k)
             gb = mk["download_gb"] - mk["files"].get(ds4_own_table(k) or "", 0) / 1e9 + tables
@@ -9696,7 +9706,7 @@ def choose_ds4_1214_quant(a, prev: dict) -> str:
     default = before if before in keys else rec or fits
     intro = ["The GGUFs run on any NVIDIA GPU from Volta (V100) on and on AMD, whatever the memory: the experts that do "
              "not fit in VRAM are read from RAM and the SSD."]
-    if not xs:
+    if not maya_1214:
         intro.append("Maya's own Maya-XS (~121 GB in memory) is not published yet: run the setup again once it is.")
     return keys[choose(f"Which files of {DS4_1214}?", intro, rows, keys.index(default), a.yes or a.check)]
 
@@ -9724,7 +9734,7 @@ def ds4_maya_published(quant: str) -> bool:
     if ds4_is_1214(quant):
         man = read_json(DS4_1214_MANIFEST)
         q = (man.get("quants") or {}).get(DS4_QUANTS[quant]) or {}
-        return _ds4_pin_ready(man.get("revision"), q.get("files"))
+        return _ds4_pin_ready(q.get("revision") or man.get("revision"), q.get("files"))
     q = ((read_json(DS4_GGUF_MANIFEST).get("maya") or {}).get("quants") or {}).get(DS4_QUANTS[quant]) or {}
     return bool(q.get("files"))
 
@@ -9746,12 +9756,13 @@ def ds4_gguf_model(quant: str) -> dict:
     if ds4_is_1214(quant):
         man = read_json(DS4_1214_MANIFEST)
         q = (man.get("quants") or {}).get(DS4_QUANTS[quant]) or {}
-        if not _ds4_pin_ready(man.get("revision"), q.get("files")):
+        rev = q.get("revision") or man.get("revision")
+        if not _ds4_pin_ready(rev, q.get("files")):
             fail(f"{DS4_1214} {DS4_QUANTS[quant]} is not pinned yet (placeholders in {DS4_1214_MANIFEST.name})",
                  "run tools/ds4/fill_ds1214_pins.py after the Hugging Face upload")
         about = f"{DS4_1214} {DS4_QUANTS[quant]}, Maya's quant ({q.get('about', 'experts in ~1.6 bits, dense Q6_K, n-gram Q6_K')})"
         files = {Path(k).name: v for k, v in q["files"].items()}
-        return {"about": about, "format": "ds4-gguf", "repo": man["repo"], "revision": man["revision"],
+        return {"about": about, "format": "ds4-gguf", "repo": man["repo"], "revision": rev,
                 "folder": DS4_QUANTS[quant],
                 "files": {k: v[0] for k, v in files.items()}, "sha256": {k: v[1] for k, v in files.items()},
                 "download_gb": sum(v[0] for v in files.values()) / 1e9, "earlier": [], "tables": []}
@@ -9961,12 +9972,14 @@ def ds4_quant_drafter(quant: str) -> dict | None:
         return None
     if ds4_is_1214(quant):
         man = read_json(DS4_1214_MANIFEST)
-        dr = ((man.get("quants") or {}).get(DS4_QUANTS[quant]) or {}).get("drafter") or {}
-        if not dr.get("json") or not _ds4_pin_ready(man.get("revision"), dr.get("files")):
+        q = (man.get("quants") or {}).get(DS4_QUANTS[quant]) or {}
+        dr = q.get("drafter") or {}
+        rev = dr.get("revision") or q.get("revision") or man.get("revision")
+        if not dr.get("json") or not _ds4_pin_ready(rev, dr.get("files")):
             return None
         files = {Path(k).name: v for k, v in dr["files"].items()}
         return {"about": f"{Q.shown('deepseek', quant)}'s DSpark drafter ({dr.get('about', 'its own formats')})",
-                "format": "ds4-drafter", "repo": man["repo"], "revision": man["revision"], "folder": "dspark",
+                "format": "ds4-drafter", "repo": man["repo"], "revision": rev, "folder": "dspark",
                 "files": {k: v[0] for k, v in files.items()}, "sha256": {k: v[1] for k, v in files.items()},
                 "download_gb": sum(v[0] for v in files.values()) / 1e9, "json": dr["json"]}
     my = read_json(DS4_GGUF_MANIFEST).get("maya") or {}
@@ -10232,6 +10245,8 @@ def choose_ds4_quant(a, prev: dict) -> str:
             gb[k] = ds4_model(k)["download_gb"]
     about = {"1214-maya-xs": "DeepSeek-V4.1-Flash-1214 Maya-XS: experts in ~1.6 bits, dense Q6_K, n-gram tables Q6_K "
                              "(5-shard split), ~121 GB in memory",
+             "1214-maya-s": "DeepSeek-V4.1-Flash-1214 Maya-S: experts in ~2.2 bits (IQ2_XXS), dense weights Q8_0, "
+                            "n-gram tables Q6_K (6-shard split), ~149 GB of weights in memory (tables on the SSD)",
              "maya-s": "Maya's quant: experts in 2-3 bits, the most of it in memory",
              "maya-m": "Maya's quant: experts in 3.4 bits, closer to the original",
              "maya-xs": "Maya's smallest quant: experts in ~1.6 bits, the whole model in a 128 GB PC's memory",

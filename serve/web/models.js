@@ -1184,7 +1184,7 @@ const qwen4moeRow = (c) => c.family === "qwen4moe";
 // DeepSeek-V4.1-Flash-1214's rows (the catalog's section "deepseek-1214"): a heading of their own, Maya's Maya-XS
 // first (recommended), then unsloth's GGUFs - each with Maya's n-gram tables, drafter and vision tower
 const ds1214Row = (c) => c.section === "deepseek-1214";
-export const DS1214_DOWNLOADS = "The newer DeepSeek checkpoint. Maya's own Maya-XS first; unsloth's GGUFs below it, " +
+export const DS1214_DOWNLOADS = "The newer DeepSeek checkpoint. Maya's own Maya-XS and Maya-S first; unsloth's GGUFs below them, " +
   "each with Maya's n-gram tables, drafter and vision tower.";
 export const DS1214_DOWNLOADS_SOON = "The newer DeepSeek checkpoint in unsloth's GGUFs, each with Maya's n-gram tables, " +
   "drafter and vision tower. Maya's own Maya-XS appears here, recommended, once it is published.";

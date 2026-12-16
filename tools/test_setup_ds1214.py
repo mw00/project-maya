@@ -79,6 +79,16 @@ class DeepSeek1214NamingAndAliases(unittest.TestCase):
             "ds1214-maya-xs",
         ):
             self.assertEqual(Q.resolve(alias), ("deepseek", "1214-maya-xs"), alias)
+        self.assertEqual(Q.full_name("deepseek", "1214-maya-s"), "DeepSeek-V4.1-Flash-1214-Maya-S")
+        self.assertEqual(Q.shown("deepseek", "1214-maya-s"), "DeepSeek V4.1 1214 · Maya-S")
+        self.assertEqual(Q.setup_id("deepseek", "1214-maya-s"), "deepseek-1214-maya-s")
+        self.assertEqual(Q.config_stem("deepseek", "1214-maya-s"), "maya-deepseek-1214-maya-s")
+        for alias in (
+            "deepseek-1214-maya-s",
+            "DeepSeek-V4.1-Flash-1214-Maya-S",
+            "ds1214-maya-s",
+        ):
+            self.assertEqual(Q.resolve(alias), ("deepseek", "1214-maya-s"), alias)
         # the model by its own names: the model, its files asked - Maya-XS first and recommended (the owner, 15 Dec)
         for alias in ("deepseek-v4.1-flash-1214", "deepseek-v4.1-1214", "deepseek-1214", "ds1214"):
             self.assertEqual(Q.resolve(alias), ("deepseek", Q.DS4_1214_MODEL_KEY), alias)
@@ -108,6 +118,18 @@ class DeepSeek1214ManifestAndPins(unittest.TestCase):
             self.assertIsNotNone(maya.ds4_quant_drafter("1214-maya-xs"))
             self.assertIsNotNone(maya.ds4_vision_1214_model())
             self.assertEqual(maya.ds4_gguf_model("1214-maya-xs")["revision"], man["revision"])
+            # Maya-S: 6-shard split pinned at its own revision while Maya-XS stays at man["revision"]
+            s_q = man["quants"]["Maya-S"]
+            self.assertEqual(len(s_q["files"]), 6)
+            self.assertTrue(maya.ds4_maya_published("1214-maya-s"))
+            s_mod = maya.ds4_gguf_model("1214-maya-s")
+            self.assertEqual(s_mod["revision"], s_q["revision"])
+            self.assertEqual(len(s_mod["files"]), 6)
+            self.assertEqual(maya.ds4_memory_gb("1214-maya-s"), 154.0)
+            s_dr = maya.ds4_quant_drafter("1214-maya-s")
+            self.assertIsNotNone(s_dr)
+            self.assertEqual(s_dr["json"], "dspark-xs2.json")
+            self.assertEqual(s_dr["sha256"], maya.ds4_quant_drafter("1214-maya-xs")["sha256"])
             return
         self.assertFalse(maya.ds4_maya_published("1214-maya-xs"))   # (placeholders, or some files not pinned yet)
         if man["revision"].startswith("TBD"):
@@ -194,7 +216,9 @@ class DeepSeek1214ManifestAndPins(unittest.TestCase):
         filled, updated, missing = F.fill_manifest(man, http_get=http_get)
         self.assertEqual(filled["revision"], sha)
         self.assertEqual(missing, [])
-        self.assertEqual(len(updated), 9)  # 5 shards + 2 drafter + 2 vision
+        expected_count = sum(len(q.get("files") or {}) + len((q.get("drafter") or {}).get("files") or {})
+                             for q in (man.get("quants") or {}).values()) + len((man.get("vision") or {}).get("files") or {})
+        self.assertEqual(len(updated), expected_count)
         for rel, body in smalls.items():
             section = filled["quants"]["Maya-XS"]["drafter"]["files"] if rel.startswith("dspark/") else filled["vision"]["files"]
             self.assertEqual(section[rel], [len(body), hashlib.sha256(body).hexdigest()])
@@ -237,6 +261,9 @@ class DeepSeek1214SetupAndCatalog(unittest.TestCase):
             self.assertIn("deepseek-1214-maya-xs", cat)
             self.assertEqual(cat["deepseek-1214-maya-xs"]["name"], "DeepSeek V4.1 1214 · Maya-XS")
             self.assertGreater(cat["deepseek-1214-maya-xs"]["size_gb"], 290.0)
+            self.assertIn("deepseek-1214-maya-s", cat)
+            self.assertEqual(cat["deepseek-1214-maya-s"]["name"], "DeepSeek V4.1 1214 · Maya-S")
+            self.assertGreater(cat["deepseek-1214-maya-s"]["size_gb"], 300.0)
 
     def test_dir_config_path_and_written_config_isolated_from_1017(self):
         models = self.tmp / "models"
