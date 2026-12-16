@@ -260,6 +260,29 @@ int main() {
         read_without += t.read;
     }
     CHECK(restores > 0 && read < read_without);
+    // snap_keep: what a conversation kept aside takes of its points, also after it was kept and taken back many times
+    for (int r = 0; r < 400; ++r) {
+        const int64_t step = 2048;
+        std::vector<hy4::SnapPoint> pts(128);
+        int64_t made = 0;
+        for (int64_t end = 1 + (int64_t) (rng() % 60000); end < 262144; end += 1 + (int64_t) (rng() % 9000)) {
+            while ((made + 1) * step <= end) ++made, pts[(size_t) made - 1].at = made * step;
+            const std::vector<size_t> v = hy4::snap_keep(pts, end, step);
+            CHECK(v.size() <= 16);
+            for (size_t i = 0; i < v.size(); ++i)
+                CHECK(pts[v[i]].at == (int64_t) (v[i] + 1) * step && pts[v[i]].at <= end && (i == 0 || v[i] < v[i - 1]));
+            for (int k = 0; k < 20; ++k) {   // (a prompt that leaves it at c)
+                const int64_t c = (int64_t) (rng() % (uint64_t) end);
+                int64_t at = 0;
+                for (size_t i : v) if (pts[i].at <= c) at = std::max(at, pts[i].at);
+                CHECK(3 * (c - at) <= 2 * (end - c) + 6 * step);
+            }
+            std::vector<hy4::SnapPoint> kept(128);   // (taken back: only these)
+            for (size_t i : v) kept[i] = pts[i];
+            pts = kept;
+        }
+    }
+    CHECK(hy4::snap_keep({}, 100000, 0).empty());
     std::printf("hy4_snap_test: ok (random: %lld prompts read from a restore point where %lld were read from 0 without "
                 "points; %lld tokens read against %lld)\n", restores, refusals, read, read_without);
     return 0;

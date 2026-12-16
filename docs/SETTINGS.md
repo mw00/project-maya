@@ -3265,7 +3265,9 @@ positions' rows of every ring - the sliding-window layers' latent rows, the inde
 final states the MTP block reads (~60 KB a position) - and its tokens. The Engram keeps nothing: its rows depend on
 the tokens alone. A 12K-token conversation is ~0.45 GB, a 100K-token one ~1.9 GB. A kept conversation is taken back
 whole, or at any position its rings reach back to (`MAYA_HY4_SLOT_RING` less the 512-position window: a history whose
-last answer was rendered again). A picture is kept as its place and fingerprint, and the conversation comes back
+last answer was rendered again). With `--snap-every` one in RAM also keeps some of its restore points (the last four,
+then about two at each doubling of the way back, ~10.5 MB each with `--kv q8`), and a prompt that leaves it earlier goes on from the latest of
+them before that place. A picture is kept as its place and fingerprint, and the conversation comes back
 only for a prompt with the same pictures at the same places. Past the cap the least recently used goes first, but before
 it an earlier state of the conversation being set aside: a client that leaves the thinking out of the history it sends
 parts from its own last state each turn, and those states do not push the other conversations out. A conversation that

@@ -77,6 +77,24 @@ inline int64_t snap_pick(const std::vector<SnapPoint>& pts, const int* ids, int6
     return best;
 }
 
+// A point and its rows, for a conversation kept aside (MAYA_HY4_SLOT_KEEP)
+struct SnapCopy {
+    SnapPoint p;
+    std::vector<uint8_t> rows;
+};
+
+// the points (slots of pts, latest first) a kept conversation of `end` tokens takes with it: point i (at i * step) while
+// it is less than 4 times the largest power of two in i behind the last one - the last four, then about two at each
+// doubling of the way back.  A prompt that leaves the conversation x points before its end reads at most about 2/3 x
+// points again, and a point left out once is never asked for later: kept, taken back and kept again loses nothing more
+inline std::vector<size_t> snap_keep(const std::vector<SnapPoint>& pts, int64_t end, int64_t step) {
+    std::vector<size_t> out;
+    const int64_t last = std::min<int64_t>((int64_t) pts.size(), step > 0 ? end / step : 0);
+    for (int64_t i = last; i > 0; --i)
+        if (last - i < 4 * (i & -i) && pts[(size_t) i - 1].at == i * step) out.push_back((size_t) i - 1);
+    return out;
+}
+
 // ring_lo once point s is put back: the rows below s - n_swa are not (a forward from s reads n_swa - 1 of them, and
 // the indexer's pool, at most n_swa, starts at s)
 inline int64_t snap_ring_lo(int64_t s, int64_t n_swa) { return s - n_swa; }

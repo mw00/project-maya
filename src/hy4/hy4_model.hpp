@@ -194,6 +194,11 @@ public:
     std::string slot_identity() const;
     /// A slot's bytes for n positions keeping `keep` ring rows
     uint64_t slot_bytes(int64_t n, int64_t keep) const;
+    /// The restore points a conversation of n tokens kept aside takes with it (snap_keep; copies in ordinary memory, after
+    /// its slot_save), their bytes, and the copies put back after its slot_load
+    std::vector<SnapCopy> snap_copies(int64_t n) const;
+    uint64_t snap_copies_bytes(int64_t n) const;
+    void snap_put_back(const std::vector<SnapCopy>& v);
     /// KV spill's file, where this start writes rows to a drive (empty: it does not)
     std::string kv_spill_file() const;
     /// The ring's rows (a slot keeps at most this many)

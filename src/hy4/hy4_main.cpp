@@ -780,6 +780,12 @@ struct Slots {
         std::shared_ptr<std::vector<uint8_t>> data;  // (RAM; null: the file)
         std::vector<Held> pics;
         uint64_t no = 0;                             // (its number in this run)
+        std::vector<hy4::SnapCopy> points;           // (RAM: restore points before its rings' rows, Model::snap_copies)
+        uint64_t ram() const {                       // (what it holds of the RAM)
+            uint64_t b = path.empty() ? bytes : 0;
+            for (const hy4::SnapCopy& c : points) b += c.rows.size();
+            return b;
+        }
         size_t first = 0;                            // (the prompt its conversation began with, tokens; 0: not known)
     };
     static constexpr uint64_t kMeta = 0x3154454d34594855ull;   // "UHY4MET1"
@@ -821,7 +827,7 @@ struct Slots {
     }
     uint64_t ram_bytes() const {
         uint64_t b = 0;
-        for (const Slot& s : list) b += s.path.empty() ? s.bytes : 0;
+        for (const Slot& s : list) b += s.ram();
         return b;
     }
     uint64_t dir_bytes() const {
@@ -943,6 +949,7 @@ struct Slots {
         }
         s.path = bin;
         s.data.reset();
+        s.points = {};
         trim(bin);
         return true;
     }
@@ -988,7 +995,7 @@ struct Slots {
         while (!list.empty() && (list.size() >= (size_t) cap || (budget > 0 && ram_bytes() + need > budget) ||
                                  (avail > 0 && avail < low + need))) {
             const size_t v = oldest();
-            avail += avail > 0 ? list[v].bytes : 0;
+            avail += avail > 0 ? list[v].ram() : 0;
             drop(v);
         }
     }
@@ -1094,7 +1101,7 @@ struct Slots {
         if (!on || !dirty || state.size() < min_tokens) return;
         const double t0 = now();
         const int64_t n = (int64_t) state.size();
-        const uint64_t need = files ? 0 : m.slot_bytes(n, std::min({ring_keep, n, m.ring_rows()}));
+        const uint64_t need = files ? 0 : m.slot_bytes(n, std::min({ring_keep, n, m.ring_rows()})) + m.snap_copies_bytes(n);
         if (!files && !fits(need)) return;
         for (Slot& s : list)   // (the older states this one continues, and the one it replaces, go before any other)
             if ((old && s.no == old) || supersedes(s, state, held)) s.used = 0;
@@ -1117,6 +1124,8 @@ struct Slots {
         s.used = ++clock;
         s.keep = (int64_t) kp;
         s.data = buf;
+        s.points = m.snap_copies(n);
+        const uint64_t all = s.ram();
         s.no = ++no;
         s.first = first;
         for (const Held& h : held)
@@ -1132,7 +1141,7 @@ struct Slots {
         }
         char nb[240];
         std::snprintf(nb, sizeof nb, "saved a %zu-token conversation%s (%.2f GB, %.2f s); %zu in RAM",
-                      state.size(), why, b / 1e9, now() - t0, ram_n());
+                      state.size(), why, all / 1e9, now() - t0, ram_n());
         if (files)
             std::snprintf(nb + std::strlen(nb), sizeof nb - std::strlen(nb), ", %zu in %s", list.size() - ram_n(),
                           dir.c_str());
@@ -1163,10 +1172,15 @@ struct Slots {
                 first = s.first;
                 old = whole ? 0 : s.no;
             }
-            if (!whole && std::max<int64_t>(0, (int64_t) c - back) < (int64_t) n - s.keep) continue;   // (its rings)
-            if (c == 0 || c <= len) continue;
+            size_t at = c;   // (where a forward can go on: c where its rings reach, else its latest restore point before c)
+            if (!whole && std::max<int64_t>(0, (int64_t) c - back) < (int64_t) n - s.keep) {
+                at = 0;
+                for (const hy4::SnapCopy& p : s.points)
+                    if (p.p.at <= (int64_t) c) at = std::max(at, (size_t) p.p.at);
+            }
+            if (at == 0 || at <= len) continue;
             best = i;
-            len = c;
+            len = at;
         }
         if (best == list.size()) return 0;
         Slot& s = list[best];
@@ -1200,7 +1214,9 @@ struct Slots {
         state = toks;
         held = s.pics;
         dirty = false;
-        if (!m.resumable((int64_t) len)) {   // (never: take() checked its rings - but the caches hold the slot now)
+        m.snap_put_back(s.points);
+        if (!m.resumable((int64_t) len) && m.restore(ids.data(), (int64_t) len, want, e) != (int64_t) len) {
+            // (never: len is one of its restore points then - but the caches hold the slot now)
             note("a kept conversation's rings did not reach its shared start: read again from the start");
             state.clear();
             held.clear();
