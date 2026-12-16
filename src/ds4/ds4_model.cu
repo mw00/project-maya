@@ -4571,6 +4571,9 @@ struct Model::Impl {
                          "ds4: DS4_PROF on: a diagnostic build - its per-stage event records cost a measured 21-24%% "
                          "of decode throughput on a tensor-parallel pair. Keep it off to benchmark or serve.\n");
         }
+        const bool any_gguf = pk.gguf || std::any_of(pk.t.begin(), pk.t.end(), [](const auto& kv) {
+            return kv.second.dtype == "Q8_0" || gg_type_of(kv.second.dtype) > 0;
+        });
         for (size_t i = 0; i < ids.size(); ++i) {
             Dev& d = devs[i];
             d.id = ids[i];
@@ -4636,7 +4639,7 @@ struct Model::Impl {
 #endif
                     );
             }
-            if (!x3::prepare(d.st) || (pk.gguf && !gg::prepare(d.st))) {
+            if (!x3::prepare(d.st) || (any_gguf && !gg::prepare(d.st))) {
                 err = "exl3 scratch on CUDA" + std::to_string(d.id);
                 return false;
             }
@@ -4666,7 +4669,7 @@ struct Model::Impl {
         }
         // (MAYA_DS4_Q8_BATCH / _SHARE: their lines now, at load; MAYA_DS4_Q8_CHECK=1: the batched rounding with sharing
         //  checked on every device first)
-        if (pk.gguf) {
+        if (any_gguf) {
             gg::q8_batch();
             gg::q8_share();
             if (std::getenv("MAYA_DS4_Q8_CHECK") != nullptr || std::getenv("DS4_Q8_CHECK") != nullptr) {
@@ -10076,6 +10079,11 @@ struct Model::Impl {
             }
             l.hh.assign((size_t) l.n_exp, {nullptr, nullptr, nullptr, nullptr});
             if (l.lay.fmt == gg::kFmtMXFP4) {   // a GGUF's: read in place from the file's mapping
+                for (int r = 0; r < 3; ++r)
+                    if (pk.map(l.mx_file[r]) == nullptr) {
+                        err = "mapping " + pk.files[(size_t) l.mx_file[r]] + " failed";
+                        return false;
+                    }
                 for (int e = 0; e < l.n_exp; ++e)
                     if (l.slot[(size_t) e] < 0) l.host[(size_t) e] = (uint8_t*) mx_mat(l, e, 0);
             } else if (l.lay.fmt == fq::kFmtFITQ) {   // FITQ: read in place from the mmap'd .fitq file
@@ -10170,7 +10178,7 @@ struct Model::Impl {
 
     // a GGUF's VRAM experts, in file order, by a few threads through pinned staging blobs (the CPU lane's stay in the
     // file: the mapping reads them on first use)
-    bool load_experts_mx(std::string& err) {
+    bool upload_mx_experts(std::string& err) {
         struct Job {
             int layer, e;
             bool help;   // (into the helper GPU's pool)
@@ -10178,10 +10186,12 @@ struct Model::Impl {
         std::vector<Job> jobs;
         size_t maxb = 0;
         for (const Layer& l : L) {
+            if (l.lay.fmt != gg::kFmtMXFP4) continue;
             maxb = std::max(maxb, l.blob);
             for (int e = 0; e < l.n_exp; ++e)
                 if (l.slot[(size_t) e] >= 0 || helper_owned(l, e)) jobs.push_back({l.il, e, l.slot[(size_t) e] < 0});
         }
+        if (jobs.empty()) return true;
         std::sort(jobs.begin(), jobs.end(), [&](const Job& a, const Job& b) {
             const Layer &la = L[(size_t) a.layer], &lb = L[(size_t) b.layer];
             if (la.mx_file[0] != lb.mx_file[0]) return la.mx_file[0] < lb.mx_file[0];
@@ -10244,6 +10254,14 @@ struct Model::Impl {
             err = ferr;
             return false;
         }
+        return true;
+    }
+
+    bool load_experts_mx(std::string& err) {
+        const double t0 = now_ms();
+        if (!upload_mx_experts(err)) return false;
+        size_t maxb = 0;
+        for (const Layer& l : L) maxb = std::max(maxb, l.blob);
         if (helper_n > 0) {   // (the helper's pool filled: what it takes of the host RAM is ram_avail's to see now)
             helper_pending = 0;
             const uint64_t av = ram_avail();
@@ -11898,7 +11916,9 @@ struct Model::Impl {
 
     bool load_experts(std::string& err) {
         if (!L.empty() && L[0].lay.fmt == fq::kFmtFITQ) return load_experts_fitq(err);
-        if (!L.empty() && L[0].lay.fmt == gg::kFmtMXFP4) return load_experts_mx(err);
+        bool all_mx = !L.empty();
+        for (const Layer& l : L) all_mx = all_mx && l.lay.fmt == gg::kFmtMXFP4;
+        if (all_mx) return load_experts_mx(err);
         if (store_request() != 0.0)
             std::fprintf(stderr, "ds4: RAM store (--ssd-cache): off - it holds a GGUF's experts only\n");
         const bool drop_cache = load_drop_cache();
@@ -11915,14 +11935,17 @@ struct Model::Impl {
             int layer, e;
         };
         std::vector<Job> jobs;
-        for (const Layer& l : L)
+        for (const Layer& l : L) {
+            if (l.lay.fmt == gg::kFmtMXFP4) continue;
             for (int e = 0; e < l.n_exp; ++e)
                 if (!file_experts || l.slot[(size_t) e] >= 0 || helper_owned(l, e)) jobs.push_back({l.il, e});
+        }
         uint64_t warm = 0;
         if (file_experts) {
             std::vector<std::pair<double, Job>> cand;
             uint64_t cand_need = 0;
             for (const Layer& l : L) {
+                if (l.lay.fmt == gg::kFmtMXFP4) continue;
                 const uint32_t* p = prof.data() + (size_t) l.il * g.n_exp;
                 double sum = 0;
                 for (int e = 0; e < l.n_exp; ++e) sum += p[e];
@@ -11979,6 +12002,7 @@ struct Model::Impl {
         const int nth = std::max(1, ntv != nullptr ? std::atoi(ntv) : 12);
         size_t maxr = 0, maxb = 0;
         for (const Layer& l : L) {
+            if (l.lay.fmt == gg::kFmtMXFP4) continue;
             maxb = std::max(maxb, l.blob);
             for (uint64_t r : l.region_bytes) maxr = std::max<size_t>(maxr, r);
         }
@@ -12089,6 +12113,7 @@ struct Model::Impl {
             err = ferr;
             return false;
         }
+        if (!upload_mx_experts(err)) return false;
         if (file_experts)
             std::fprintf(stderr, "ds4: experts loaded in %.1f s (%.1f GB of the CPU lane's read ahead)\n",
                          (now_ms() - t0) / 1000.0, warm / 1e9);

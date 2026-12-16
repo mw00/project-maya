@@ -2133,6 +2133,15 @@ RX 7900 XTX (layer split, 64K) the shipped profile against none: 38.3 against 35
 | `DS4_ROUND_LOG=<file>` | (environment) a line a decoding round that drafted, appended: the tag (`ids`, `p<n>` for a `--spec-eval` prompt, `r<n>` / `rid<n>` for a server's request), the position, the source (`dspark` or `lookup`), the drafts made, verified and kept, and the drafter's confidences - acceptance under any confidence floor can be worked out afterwards. One conversation's rounds (not a `--parallel` step of several); off: nothing written, serving unchanged |
 | `--sampler-test N` (with `--ids`) | whether speculative sampling gives the model's own draws: after the prompt and its greedy next token, the token after that is drawn 20 N times from the model's own row and N times through a drafted round (the drafts drawn from the drafter's distribution, `DS4_DSPARK_SAMPLE=1` unless set; `DS4_DSPARK_SAMPLE=0`: its argmax), the state taken back to the prompt each time. A chi-square test compares the two for four sampling chains (the last with penalties, whose drafts are the argmax); p under 0.001 is a `MISMATCH` (exit 1), and the plain draws' two halves give the same test's reference. Use a prompt whose next words are open (a story's middle, not a fact); N 1000 takes a few minutes. The plain draws all come from one pass's row and the drafted rounds each from a window computed afresh, so where a pass's logits differ run to run (the PCIe lane's experts: the GPU and the CPU round differently) a correct verify can read as a `MISMATCH`; `DS4_SAMPLER_FRESH=1` adds N plain draws each from a step computed afresh and judges by them (a few minutes more) |
 
+### Attaching an external GGUF DSpark drafter to an EXL3 pack
+
+EXL3 checkpoints often ship without a bundled DSpark drafter. Given an external drafter manifest and its companion GGUF weight binary, the DeepSeek pack script verifies the recorded source size and header hash before attaching them to the EXL3 pack. It also splits attention output projections across the model's output groups and removes Engram scale entries that have no matching tensors.
+
+```bash
+# Mutually exclusive with --drafter-experts
+python tools/ds4/pack.py /path/to/exl3-model --out /path/to/pack --drafter /path/to/dspark-xs2.json
+```
+
 ## DeepSeek: loading the experts
 
 The engine reads the pack's expert regions into VRAM and RAM at start: 15,744 experts, 73 GB into VRAM and 147 GB

@@ -26,6 +26,7 @@ import json
 import math
 import os
 import pathlib
+import re
 import struct
 import sys
 
@@ -357,17 +358,77 @@ def use_drafter_experts(st: SafeTensors, model: pathlib.Path, donor: pathlib.Pat
     return len(replacements)
 
 
+def attach_drafter(st: SafeTensors, model: pathlib.Path, drafter: pathlib.Path, t: dict) -> int:
+    """Attach an external DSpark drafter manifest (.json + .bin) to an EXL3 pack."""
+    if not drafter.is_file():
+        raise ValueError("drafter manifest not found")
+    bin_path = drafter.with_suffix(".bin")
+    if not bin_path.is_file():
+        raise ValueError(f"drafter weights not found ({bin_path.name})")
+    blocks = len(t.get("compress_ratios") or ()) - int(t.get("num_hidden_layers", 0))
+    if not t.get("dspark_block_size") or blocks <= 0 or not t.get("dspark_n_routed_experts"):
+        raise ValueError("the model config has no DSpark geometry")
+    groups = int(t.get("o_groups", 0))
+    if groups < 1:
+        raise ValueError("config.json lacks a valid o_groups count")
+    info = json.loads(drafter.read_text(encoding="utf-8"))
+    if info.get("format") == "existing-gguf-byte-ranges":
+        size, digest = info.get("source_size"), info.get("source_header_sha256")
+        if type(size) is not int or size <= 0 or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise ValueError("missing or invalid recorded GGUF source size/header hash; regenerate the drafter manifest")
+        if bin_path.stat().st_size != size:
+            raise ValueError("GGUF source size changed; regenerate the drafter manifest")
+    bin_size = bin_path.stat().st_size
+    try:
+        rel = os.path.relpath(bin_path, model).replace(os.sep, "/")
+    except ValueError as exc:
+        raise ValueError("the drafter must be on the model's drive") from exc
+    if any(c.isspace() for c in rel):
+        raise ValueError("the drafter path relative to the model must contain no whitespace")
+    if rel in st.files:
+        raise ValueError("drafter file collides with an existing shard")
+    tensors = info.get("tensors")
+    if not isinstance(tensors, list) or not tensors:
+        raise ValueError("drafter manifest has no tensors")
+
+    added = {}
+    for entry in tensors:
+        name, dt, off, nb, shape = entry
+        if type(off) is not int or type(nb) is not int or off < 0 or nb <= 0 or off + nb > bin_size:
+            raise ValueError(f"{name}: byte range [{off}, {off + nb}) exceeds {bin_path.name} ({bin_size} bytes)")
+        if name.endswith(".attn.wo_a.weight"):
+            if len(shape) != 2 or shape[0] % groups != 0 or nb % groups != 0:
+                raise ValueError(f"{name}: shape {shape} / {nb} bytes does not split evenly across o_groups={groups}")
+            step_b = nb // groups
+            step_r = shape[0] // groups
+            stem = name[:-len(".weight")]
+            for i in range(groups):
+                added[f"{stem}.slice.{i}.weight"] = (rel, dt, (step_r, shape[1]), off + i * step_b, step_b)
+        else:
+            added[name] = (rel, dt, tuple(shape), off, nb)
+
+    for k in [k for k in st.t if k.startswith("mtp.")]:
+        del st.t[k]
+    st.files.append(rel)
+    st.t.update(added)
+    return len(added)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", required=True)
     ap.add_argument("--out", help="default: <model>/maya-ds4")
     ap.add_argument("--vision", help="vision_pack.py's folder, the BF16 vision tower for a quant whose own is not BF16 "
                                      "and without DeepSeek's shard 1 beside it (default: <model>/../vision)")
+    ap.add_argument("--drafter", type=pathlib.Path,
+                    help="external DSpark drafter manifest .json (paired with .bin, e.g. dspark/dspark-xs2.json)")
     ap.add_argument("--drafter-experts", type=pathlib.Path,
                     help="expert-major Safetensors file of 3-bit EXL3 DSpark routed experts (requires a separate --out)")
     a = ap.parse_args()
     model = pathlib.Path(a.model).expanduser().resolve()
     out = pathlib.Path(a.out).expanduser() if a.out else model / "maya-ds4"
+    if a.drafter and a.drafter_experts:
+        ap.error("--drafter and --drafter-experts cannot be combined")
     if a.drafter_experts and (not a.out or out.resolve() == (model / "maya-ds4").resolve()):
         ap.error("--drafter-experts requires --out separate from <model>/maya-ds4")
     cfg = json.loads((model / "config.json").read_text())
@@ -376,6 +437,11 @@ def main() -> int:
     if q.get("quant_method") != "exl3":
         raise SystemExit("%s: not an EXL3 model (quant_method %r)" % (model, q.get("quant_method")))
     st = SafeTensors(model)
+    # Shards 47/48 carry FP8 engram.wkv.scale beside a quant's own F16/BF16/EXL3 engram.wkv.
+    for k in [k for k, v in st.t.items() if k.endswith(".engram.wkv.scale") and v[1] == "F8_E8M0"]:
+        w = st.t.get(k[:-len("scale")] + "weight")
+        if w is None or w[1] != "F8_E4M3":
+            del st.t[k]
     dense = model / "maya-dense-bf16.safetensors"   # (fp8_dense.py: the FP8 dense weights as BF16, in their place)
     if dense.is_file():
         with dense.open("rb") as f:
@@ -408,6 +474,14 @@ def main() -> int:
     if apart:
         raise SystemExit(apart)
     nk = check_k_map(model, st)
+    drafter_count = 0
+    drafter_path = None
+    if a.drafter:
+        drafter_path = a.drafter.expanduser().resolve()
+        try:
+            drafter_count = attach_drafter(st, model, drafter_path, t)
+        except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+            raise SystemExit(f"--drafter {drafter_path}: {exc}") from exc
     if a.drafter_experts:
         donor = a.drafter_experts.expanduser().resolve()
         try:
@@ -449,6 +523,8 @@ def main() -> int:
         print(vis)
     if nk is not None:
         print("  exl3_k_map.json: every one of %d EXL3 matrices' K agrees" % nk)
+    if drafter_path is not None:
+        print(f"  DSpark: attached {drafter_count} tensors from {drafter_path}")
     if a.drafter_experts:
         print(f"  DSpark: using {count} routed expert tensors from {donor}")
     return 0
