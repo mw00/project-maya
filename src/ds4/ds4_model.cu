@@ -2810,8 +2810,189 @@ struct Model::Impl {
     // reads the others, each as its read lands (DS4_STORE_SPLIT); an expert the VRAM cache gives back is put in from VRAM
     // (DS4_STORE_PUT); the lookahead's guesses go into its queue, behind the demand reads, only with DS4_STORE_AHEAD=1.
     // Null: off - the page cache, as before.  (Declared before ln_pool: the PCIe lane's readers copy out of it)
+    struct Exl3FlatLayer {
+        bool ok = false;
+        int n_exp = 0;
+        uint64_t blob_bytes = 0, padded_bytes = 0, split_bytes = 0;
+        uint64_t part0_off = 0, part0_stride = 0, part1_off = 0, part1_stride = 0;
+    };
+    struct Exl3FlatStore {
+        bool active = false;
+        int n_parts = 0;
+        std::string paths[2];
+        os::fd_t buf_fd[2] = {os::kBadFd, os::kBadFd};
+        os::fd_t dir_fd[2] = {os::kBadFd, os::kBadFd};
+        uint64_t file_size[2] = {0, 0};
+        std::vector<Exl3FlatLayer> layers;
+        ~Exl3FlatStore() {
+            for (int i = 0; i < 2; ++i) {
+                os::close_fd(buf_fd[i]);
+                os::close_fd(dir_fd[i]);
+            }
+        }
+        bool has_layer(int il) const {
+            return active && il >= 0 && (size_t) il < layers.size() && layers[(size_t) il].ok;
+        }
+        bool read_blob(int il, int e, uint8_t* dst, size_t dst_cap) const {
+            if (!has_layer(il) || e < 0) return false;
+            const Exl3FlatLayer& fl = layers[(size_t) il];
+            if (e >= fl.n_exp || dst == nullptr || dst_cap < fl.blob_bytes) return false;
+            const bool aligned_dst = (((uintptr_t) dst) & (ExpertStore::kAlign - 1)) == 0 && dst_cap >= fl.padded_bytes;
+            const uint64_t off0 = fl.part0_off + (uint64_t) e * fl.part0_stride;
+            const uint64_t len0 = fl.split_bytes;
+            auto read_one = [&](int p, uint8_t* to, uint64_t off, uint64_t len, bool try_direct) -> bool {
+                if (try_direct && dir_fd[p] != os::kBadFd && os::pread_direct(dir_fd[p], to, len, off)) return true;
+                return buf_fd[p] != os::kBadFd && os::pread_par(buf_fd[p], to, len, off);
+            };
+            if (!read_one(0, dst, off0, aligned_dst ? len0 : std::min(len0, fl.blob_bytes), aligned_dst)) return false;
+            if (n_parts == 2 && fl.blob_bytes > len0) {
+                const uint64_t off1 = fl.part1_off + (uint64_t) e * fl.part1_stride;
+                const uint64_t len1 = aligned_dst ? (fl.padded_bytes - len0) : (fl.blob_bytes - len0);
+                if (!read_one(1, dst + len0, off1, len1, aligned_dst)) return false;
+            }
+            return true;
+        }
+    } exl3_flat;
     std::unique_ptr<ExpertStore> store;
     bool store_split = true, store_put = true, store_ahead = false, store_flow = true;
+    bool open_exl3_flat(std::string& err) {
+        if (pk.gguf || !file_experts || g.nl <= 0) return true;
+        const char* env = ds4_env("DS4_EXL3_STORE");
+        if (env != nullptr && (std::strcmp(env, "0") == 0 || std::strcmp(env, "off") == 0)) return true;
+        const bool explicit_path = env != nullptr && env[0] != '\0';
+        const std::string mpath = explicit_path ? std::string(env) : (pk.dir + "/exl3-store.txt");
+        std::ifstream f(mpath);
+        if (!f) {
+            if (explicit_path) {
+                err = mpath + ": cannot open EXL3 store manifest";
+                return false;
+            }
+            return true;
+        }
+        int ver = 0, align = 0, n_parts = 0;
+        std::string paths[2];
+        std::vector<Exl3FlatLayer> tmp((size_t) g.nl);
+        int ok_layers = 0;
+        std::string line;
+        while (std::getline(f, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.empty()) continue;
+            if (line.rfind("version ", 0) == 0) {
+                ver = std::atoi(line.c_str() + 8);
+            } else if (line.rfind("align ", 0) == 0) {
+                align = std::atoi(line.c_str() + 6);
+            } else if (line.rfind("parts ", 0) == 0) {
+                n_parts = std::atoi(line.c_str() + 6);
+            } else if (line.rfind("part ", 0) == 0) {
+                const size_t sp = line.find(' ', 5);
+                if (sp != std::string::npos) {
+                    const int idx = std::atoi(line.c_str() + 5);
+                    if (idx >= 0 && idx < 2) paths[idx] = line.substr(sp + 1);
+                }
+            } else if (line.rfind("layer ", 0) == 0) {
+                int il = -1, ne = 0, k2[3] = {};
+                unsigned long long bb = 0, pb = 0, sb = 0, tr[3] = {}, su[3] = {}, sv[3] = {}, p0o = 0, p0s = 0, p1o = 0, p1s = 0;
+                const int got = std::sscanf(
+                    line.c_str() + 6,
+                    "%d %d %llu %llu %llu %d %d %d %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu %llu",
+                    &il, &ne, &bb, &pb, &sb, &k2[0], &k2[1], &k2[2],
+                    &tr[0], &su[0], &sv[0], &tr[1], &su[1], &sv[1], &tr[2], &su[2], &sv[2],
+                    &p0o, &p0s, &p1o, &p1s);
+                if (got != 21 || il < 0 || il >= g.nl || (size_t) il >= L.size()) {
+                    err = mpath + ": malformed layer entry";
+                    return false;
+                }
+                const Layer& l = L[(size_t) il];
+                const uint64_t want_pb = (bb + ExpertStore::kAlign - 1) & ~(uint64_t) (ExpertStore::kAlign - 1);
+                if (l.lay.fmt != 0 || l.mtp || l.n_cls != 1 || ne <= 0 || ne != l.n_exp || bb != l.blob ||
+                    pb != want_pb || sb > pb || (sb % ExpertStore::kAlign) != 0) {
+                    err = mpath + ": layer " + std::to_string(il) + " does not match pack layout";
+                    return false;
+                }
+                for (int r = 0; r < 3; ++r) {
+                    if (k2[r] != l.lay.k2[r] || tr[r] != l.lay.trellis[r] || su[r] != l.lay.suh[r] || sv[r] != l.lay.svh[r]) {
+                        err = mpath + ": layer " + std::to_string(il) + " EXL3 offsets/K2 mismatch";
+                        return false;
+                    }
+                }
+                Exl3FlatLayer& fl = tmp[(size_t) il];
+                if (!fl.ok) ++ok_layers;
+                fl.ok = true;
+                fl.n_exp = ne;
+                fl.blob_bytes = bb;
+                fl.padded_bytes = pb;
+                fl.split_bytes = sb;
+                fl.part0_off = p0o;
+                fl.part0_stride = p0s;
+                fl.part1_off = p1o;
+                fl.part1_stride = p1s;
+            }
+        }
+        if (ver != 1 || align != (int) ExpertStore::kAlign || (n_parts != 1 && n_parts != 2) || ok_layers == 0) {
+            err = mpath + ": unsupported or empty EXL3 store manifest";
+            return false;
+        }
+        for (int i = 0; i < n_parts; ++i) {
+            if (paths[i].empty()) {
+                err = mpath + ": missing path for part " + std::to_string(i);
+                return false;
+            }
+            exl3_flat.paths[i] = paths[i];
+            exl3_flat.buf_fd[i] = os::open_par(paths[i]);
+            exl3_flat.dir_fd[i] = os::open_direct_par(paths[i]);
+            if (exl3_flat.buf_fd[i] == os::kBadFd) {
+                err = paths[i] + ": cannot open EXL3 store file";
+                return false;
+            }
+            exl3_flat.file_size[i] = os::file_size(exl3_flat.buf_fd[i]);
+        }
+        auto range_fits = [](uint64_t off, uint64_t stride, int n_exp, uint64_t tail, uint64_t fsz) -> bool {
+            if (n_exp <= 0 || off > fsz || tail > fsz - off) return false;
+            const uint64_t avail = fsz - off - tail;
+            const uint64_t steps = (uint64_t) (n_exp - 1);
+            return steps == 0 || (stride > 0 && steps <= avail / stride);
+        };
+        for (int il = 0; il < g.nl; ++il) {
+            const Exl3FlatLayer& fl = tmp[(size_t) il];
+            if (!fl.ok) continue;
+            if (fl.split_bytes == 0 || fl.split_bytes > fl.padded_bytes) {
+                err = mpath + ": invalid split_bytes at layer " + std::to_string(il);
+                return false;
+            }
+            const uint64_t rem = fl.padded_bytes - fl.split_bytes;
+            if ((fl.part0_off % ExpertStore::kAlign) != 0 || (fl.part0_stride % ExpertStore::kAlign) != 0 ||
+                fl.part0_stride < fl.split_bytes ||
+                (n_parts == 1 && rem != 0) || (n_parts == 2 && (rem == 0 || (rem % ExpertStore::kAlign) != 0))) {
+                err = mpath + ": invalid part alignment at layer " + std::to_string(il);
+                return false;
+            }
+            if (!range_fits(fl.part0_off, fl.part0_stride, fl.n_exp, fl.split_bytes, exl3_flat.file_size[0])) {
+                err = mpath + ": layer " + std::to_string(il) + " exceeds part 0 file size";
+                return false;
+            }
+            if (n_parts == 2) {
+                if ((fl.part1_off % ExpertStore::kAlign) != 0 || (fl.part1_stride % ExpertStore::kAlign) != 0 ||
+                    fl.part1_stride < rem) {
+                    err = mpath + ": invalid part 1 alignment at layer " + std::to_string(il);
+                    return false;
+                }
+                if (!range_fits(fl.part1_off, fl.part1_stride, fl.n_exp, rem, exl3_flat.file_size[1])) {
+                    err = mpath + ": layer " + std::to_string(il) + " exceeds part 1 file size";
+                    return false;
+                }
+            }
+        }
+        exl3_flat.n_parts = n_parts;
+        exl3_flat.layers = std::move(tmp);
+        exl3_flat.active = true;
+        bool all_dir = true;
+        for (int i = 0; i < n_parts; ++i) all_dir = all_dir && exl3_flat.dir_fd[i] != os::kBadFd;
+        std::fprintf(stderr, "ds4: EXL3 flat store: %d/%d layers, %d part%s (%.1f GB), direct I/O %s\n",
+                     ok_layers, g.nl, n_parts, n_parts == 2 ? "s (2-part stripe)" : "",
+                     (exl3_flat.file_size[0] + exl3_flat.file_size[1]) / 1e9,
+                     all_dir ? "on" : "buffered fallback");
+        return true;
+    }
     // an expert the CPU lane would read from the files that the store covers
     // (not one held out of VRAM between a prompt's parts: it goes back)
     bool store_reads(const Layer& l, int e) const {
@@ -2853,7 +3034,7 @@ struct Model::Impl {
     }();
     bool in_ram(const Layer& l, int e) const {   // (DISK_SKIP_W) expert e's pages in RAM now
         if (!l.ram.empty() && l.ram[(size_t) e] >= 0) return true;
-        if (store && store->has(l.il, e)) return true;
+        if (store && store->covers(l.il)) return store->has(l.il, e);
         if (l.lay.fmt == fq::kFmtFITQ) {
             for (int r = 0; r < 3; ++r) {
                 const fq::PackEntry* pe = l.fexp[(size_t) e][(size_t) r];
@@ -6698,6 +6879,7 @@ struct Model::Impl {
                 x.hblob = off;
             }
         }
+        if (!open_exl3_flat(err)) return false;
         // which devices hold each source's compressed KV / index keys
         for (Src& s : srcs) {
             s.ckv.assign(devs.size(), nullptr);
@@ -7615,7 +7797,9 @@ struct Model::Impl {
             });
             if (ahead_mode > 0) pf_th = std::thread([this] { prefetch_loop(); });
 #if defined(_WIN32)
-            if (file_experts && ip_trim_gb > 0) {   // (the in-place pages' working-set trimmer - see its note by ip_ring)
+            bool store_all_trunk = store != nullptr && g.nl > 0;
+            for (int il = 0; store_all_trunk && il < g.nl; ++il) store_all_trunk = store->covers(il);
+            if (file_experts && ip_trim_gb > 0 && !store_all_trunk) {   // (the in-place pages' working-set trimmer - see its note by ip_ring)
                 ip_base_ws = os::working_set_bytes();
                 ip_on.store(true, std::memory_order_relaxed);
                 ip_th = std::thread([this] { ip_loop(); });
@@ -12518,20 +12702,69 @@ struct Model::Impl {
                                  "cache, as without it\n", why.c_str());
             return false;
         };
-        if (!pk.gguf) return off("it holds a GGUF's experts only");
         if (ram_tier) return off("the RAM tier (MAYA_DS4_RAM_TIER) is on");
+        if (!pk.gguf && (!file_experts || NH != 1)) return off("EXL3 experts are already copied into RAM");
+        const bool use_exl3_flat = !pk.gguf && exl3_flat.active;
         std::vector<ExpertStore::Geo> geo((size_t) g.nl);   // (the trunk's layers: the drafter's stay in place)
         size_t lane = 0, all = 0;   // (the in-place CPU-lane experts; every routed expert of the layers)
         uint64_t cap_lane = 0, cap_all = 0, min_lsb = ~uint64_t{0};
         for (const Layer& l : L) {
-            if (l.mtp || l.il < 0 || l.il >= g.nl || l.lay.fmt != gg::kFmtMXFP4 || l.packed_host) continue;
+            if (l.mtp || l.il < 0 || l.il >= g.nl || l.packed_host) continue;
             ExpertStore::Geo& gl = geo[(size_t) l.il];
-            gl.n_exp = l.n_exp;
-            for (int r = 0; r < 3; ++r) {
-                gl.file[r] = l.mx_file[r];
-                gl.off[r] = l.mx_off[r];
-                gl.stride[r] = l.mx_stride[r];
-                gl.bytes[r] = mx_part_bytes(l, r);
+            if (l.lay.fmt == gg::kFmtMXFP4) {
+                if (use_exl3_flat) continue;
+                gl.n_exp = l.n_exp;
+                for (int r = 0; r < 3; ++r) {
+                    gl.file[r] = l.mx_file[r];
+                    gl.off[r] = l.mx_off[r];
+                    gl.stride[r] = l.mx_stride[r];
+                    gl.bytes[r] = mx_part_bytes(l, r);
+                }
+            } else if (!pk.gguf && l.lay.fmt == 0 && l.n_cls == 1) {
+                if (use_exl3_flat && exl3_flat.has_layer(l.il)) {
+                    const Exl3FlatLayer& fl = exl3_flat.layers[(size_t) l.il];
+                    gl.exl3_blob = true;
+                    gl.n_exp = l.n_exp;
+                    gl.blob_bytes = fl.blob_bytes;
+                    gl.locs.resize((size_t) l.n_exp);
+                    const uint64_t rem = fl.padded_bytes - fl.split_bytes;
+                    for (int e = 0; e < l.n_exp; ++e) {
+                        ExpertStore::Exl3Loc& loc = gl.locs[(size_t) e];
+                        loc.file[0] = 0;
+                        loc.off[0] = fl.part0_off + (uint64_t) e * fl.part0_stride;
+                        loc.len[0] = fl.split_bytes;
+                        loc.dst_off[0] = 0;
+                        if (exl3_flat.n_parts == 2) {
+                            loc.file[1] = 1;
+                            loc.off[1] = fl.part1_off + (uint64_t) e * fl.part1_stride;
+                            loc.len[1] = rem;
+                            loc.dst_off[1] = fl.split_bytes;
+                        }
+                    }
+                } else if (!use_exl3_flat) {
+                    bool any_split = false;
+                    uint64_t mb = 0;
+                    for (int e = 0; e < l.n_exp; ++e) {
+                        if (e < (int) l.esplit.size() && l.esplit[(size_t) e]) { any_split = true; break; }
+                        mb = std::max(mb, l.region_bytes[(size_t) e]);
+                    }
+                    if (any_split || mb == 0) continue;
+                    gl.exl3_blob = true;
+                    gl.n_exp = l.n_exp;
+                    gl.blob_bytes = mb;
+                    gl.locs.resize((size_t) l.n_exp);
+                    for (int e = 0; e < l.n_exp; ++e) {
+                        ExpertStore::Exl3Loc& loc = gl.locs[(size_t) e];
+                        loc.file[0] = l.region_file[(size_t) e];
+                        loc.off[0] = l.region_off[(size_t) e];
+                        loc.len[0] = l.region_bytes[(size_t) e];
+                        loc.dst_off[0] = 0;
+                    }
+                } else {
+                    continue;
+                }
+            } else {
+                continue;
             }
             const uint64_t lsb = (uint64_t) ExpertStore::layer_slot_bytes(gl);
             if (lsb > 0 && lsb < min_lsb) min_lsb = lsb;
@@ -12565,7 +12798,8 @@ struct Model::Impl {
         c.policy = o.ssd_policy == 1 ? ExpertStore::kLfu : ExpertStore::kLru;
         if (const char* v = ds4_env("DS4_STORE_POLICY"))   // (beside the flag's default)
             if (o.ssd_policy == 0 && std::string(v) == "lfu") c.policy = ExpertStore::kLfu;
-        c.readers = std::max(1, std::min(64, (int) store_env("DS4_STORE_THREADS", 8.0)));
+        const double def_readers = (use_exl3_flat && exl3_flat.n_parts == 2) ? 16.0 : 8.0;
+        c.readers = std::max(1, std::min(64, (int) store_env("DS4_STORE_THREADS", def_readers)));
 #if defined(_WIN32)
         c.unbuffered = store_env("DS4_STORE_UNBUFFERED", 0.0) != 0;   // (Windows: the buffered handles by default)
 #endif
@@ -12692,11 +12926,24 @@ struct Model::Impl {
         }
         ExpertStore::Files f;
         bool direct = c.unbuffered;
-        for (size_t i = 0; i < pk.files.size(); ++i) {
-            f.buf.push_back(i < pk.pfds.size() && pk.pfds[i] != os::kBadFd ? pk.pfds[i] : pk.fds[i]);
-            f.direct.push_back(i < pk.dfds.size() ? pk.dfds[i] : os::kBadFd);
-            f.paths.push_back(pk.model_dir + "/" + pk.files[i]);
-            direct = direct || f.direct.back() != os::kBadFd;
+        if (use_exl3_flat) {
+            for (int i = 0; i < exl3_flat.n_parts; ++i) {
+                f.buf.push_back(exl3_flat.buf_fd[i]);
+                f.direct.push_back(exl3_flat.dir_fd[i]);
+                f.paths.push_back(exl3_flat.paths[i]);
+                direct = direct || f.direct.back() != os::kBadFd;
+            }
+        } else {
+            if (!pk.gguf && pk.pfds.empty()) {
+                pk.pfds.reserve(pk.files.size());
+                for (const std::string& fn : pk.files) pk.pfds.push_back(os::open_par(pk.model_dir + "/" + fn));
+            }
+            for (size_t i = 0; i < pk.files.size(); ++i) {
+                f.buf.push_back(i < pk.pfds.size() && pk.pfds[i] != os::kBadFd ? pk.pfds[i] : pk.fds[i]);
+                f.direct.push_back(i < pk.dfds.size() ? pk.dfds[i] : os::kBadFd);
+                f.paths.push_back(pk.model_dir + "/" + pk.files[i]);
+                direct = direct || f.direct.back() != os::kBadFd;
+            }
         }
         auto made = std::make_unique<ExpertStore>();
         std::string err;
@@ -13390,7 +13637,7 @@ struct Model::Impl {
     }
     bool zc_allowed() const {
         const char* v = std::getenv("DS4_STREAM_ZC");
-        if ((v != nullptr && std::atoi(v) == 0) || lane_env_off() || !pk.gguf) return false;
+        if ((v != nullptr && std::atoi(v) == 0) || lane_env_off() || (!pk.gguf && !exl3_flat.active)) return false;
         // (off the one-GPU path: only when asked - DS4_STREAM_ZC=1, or MAYA_DS4_PIN_BY_NEED's own opt-in)
         if (!ln_one && v == nullptr && !pin_by_need()) return false;
         for (const LaneDev& D : ln_dev)   // (an integrated GPU's kernels may read the staging in place: theirs)
@@ -14096,8 +14343,7 @@ struct Model::Impl {
     bool load_experts(std::string& err) {
         if (!L.empty() && L[0].lay.fmt == fq::kFmtFITQ) return load_experts_fitq(err);
         if (!L.empty() && L[0].lay.fmt == gg::kFmtMXFP4) return load_experts_mx(err);
-        if (store_request() != 0.0)
-            std::fprintf(stderr, "ds4: RAM store (--ssd-cache): off - it holds a GGUF's experts only\n");
+        const bool want_store = file_experts && NH == 1 && store_request() != 0.0;
         const bool drop_cache = load_drop_cache();
         if (!file_experts && !host_maps.empty()) {   // (the CPU lane's copies: mapped a part a node, not touched yet)
             uint64_t need = 0;
@@ -14161,7 +14407,7 @@ struct Model::Impl {
                 if (!file_experts || l.slot[(size_t) e] >= 0 || helper_owned(l, e)) jobs.push_back({l.il, e});
         }
         uint64_t warm = 0;
-        if (file_experts) {
+        if (file_experts && !want_store) {
             std::vector<std::pair<double, Job>> cand;
             uint64_t cand_need = 0;
             for (const Layer& l : L) {
@@ -14258,16 +14504,25 @@ struct Model::Impl {
         for (int t = 0; t < nth; ++t)
             th.emplace_back([&] {
                 std::vector<uint8_t> region(maxr);
+                const size_t maxb_pad = (maxb + ExpertStore::kAlign - 1) / ExpertStore::kAlign * ExpertStore::kAlign;
                 uint8_t *stage = nullptr, *stage2 = nullptr;
-                cudaHostAlloc((void**) &stage, maxb, cudaHostAllocPortable);
-                cudaHostAlloc((void**) &stage2, maxb, cudaHostAllocPortable);
+                cudaHostAlloc((void**) &stage, std::max<size_t>(ExpertStore::kAlign, maxb_pad), cudaHostAllocPortable);
+                cudaHostAlloc((void**) &stage2, std::max<size_t>(ExpertStore::kAlign, maxb_pad), cudaHostAllocPortable);
                 int cur_dev = -1;
                 for (;;) {
                     const size_t i = next.fetch_add(1);
                     if (i >= jobs.size() || failed.load()) break;
                     const Layer& l = L[(size_t) jobs[i].layer];
                     const int e = jobs[i].e;
-                    if (!(e < (int) l.esplit.size() && l.esplit[(size_t) e]
+                    const bool from_flat = exl3_flat.has_layer(l.il) && (l.slot[(size_t) e] >= 0 || helper_owned(l, e));
+                    if (from_flat) {
+                        if (!exl3_flat.read_blob(l.il, e, stage, maxb_pad)) {
+                            std::lock_guard<std::mutex> lk(emu);
+                            ferr = "reading flat EXL3 layer " + std::to_string(l.il) + " expert " + std::to_string(e) + " failed";
+                            failed.store(true);
+                            break;
+                        }
+                    } else if (!(e < (int) l.esplit.size() && l.esplit[(size_t) e]
                               ? read_split(l, e, region.data())
                               : pk.read_at(l.region_file[(size_t) e], l.region_off[(size_t) e], l.region_bytes[(size_t) e],
                                            region.data()))) {
@@ -14277,7 +14532,7 @@ struct Model::Impl {
                         break;
                     }
                     if (helper_owned(l, e)) {
-                        repack(l, e, region.data(), stage);
+                        if (!from_flat) repack(l, e, region.data(), stage);
                         cudaSetDevice(helper_id);
                         cur_dev = helper_id;
                         if (cudaMemcpy(l.helper[(size_t) e], stage, l.blob, cudaMemcpyHostToDevice) != cudaSuccess) {
@@ -14313,7 +14568,7 @@ struct Model::Impl {
                         }
                     }
                     if (l.slot[(size_t) e] >= 0) {
-                        repack(l, e, region.data(), stage);
+                        if (!from_flat) repack(l, e, region.data(), stage);
                         bool up = true;
                         for (int m = 0; m < l.nm && up; ++m) {   // (a group: each member its part)
                             const Layer& x = member(l, m);
@@ -14420,6 +14675,44 @@ struct Model::Impl {
             if (total_pre > 0)
                 std::fprintf(stderr, "ds4: pre-seeded %d recent VRAM expert slots (DS4_RECENT_PRESEED=0 disables)\n",
                              total_pre);
+        }
+        if (want_store) {
+            struct Warm {
+                int layer, e;
+                double share;
+            };
+            std::vector<Warm> wlist;
+            for (const Layer& l : L) {
+                if (l.mtp || away(l.il)) continue;
+                const uint32_t* p = prof.data() + (size_t) l.il * g.n_exp;
+                double sum = 0;
+                for (int e = 0; e < l.n_exp; ++e) sum += p[e];
+                for (int e = 0; e < l.n_exp; ++e)
+                    if (l.slot[(size_t) e] < 0 && !helper_owned(l, e))
+                        wlist.push_back({l.il, e, sum > 0 ? p[e] / sum : 0.0});
+            }
+            std::stable_sort(wlist.begin(), wlist.end(), [](const Warm& a, const Warm& b) { return a.share > b.share; });
+            if (std::getenv("DS4_COPY_FAIR") == nullptr || std::atoi(std::getenv("DS4_COPY_FAIR")) != 0) {
+                std::map<int, std::vector<const Warm*>> by;
+                for (const Warm& w : wlist) by[w.layer].push_back(&w);
+                std::vector<const std::vector<const Warm*>*> order;
+                std::vector<size_t> at;
+                for (const auto& kv : by) { order.push_back(&kv.second); at.push_back(0); }
+                std::vector<Warm> fair;
+                fair.reserve(wlist.size());
+                for (bool more = true; more;) {
+                    more = false;
+                    for (size_t b = 0; b < order.size(); ++b)
+                        if (at[b] < order[b]->size()) { fair.push_back(*(*order[b])[at[b]++]); more = true; }
+                }
+                wlist = std::move(fair);
+            }
+            std::vector<std::pair<int, int>> hot, unseen;
+            for (const Warm& w : wlist) (w.share > 0 ? hot : unseen).push_back({w.layer, w.e});
+            if (init_store(hot, unseen)) {
+                std::fprintf(stderr, "ds4: EXL3 experts + RAM store loaded in %.1f s\n", (now_ms() - t0) / 1000.0);
+                return true;
+            }
         }
         if (file_experts)
             std::fprintf(stderr, "ds4: experts loaded in %.1f s (%.1f GB of the CPU lane's read ahead)\n",
@@ -17465,13 +17758,23 @@ struct Model::Impl {
             c.split_w = pools[0]->size();   // (node 0's workers and the caller, the others' workers)
             for (int X = 1; X < NH; ++X) c.split_w = std::min(c.split_w, pools[(size_t) X]->size() - 1);
         }
+        bool any_store_src = false;
+        for (const Ent& en : ents)
+            if (en.src[0] != nullptr) { any_store_src = true; break; }
+        const bool store_flat_lay = exl3_flat.has_layer(l.il);
         auto part = [&](int e, int X, int r) {
-            const uint8_t* b = l.hh[(size_t) e][(size_t) X];
+            const uint8_t* sb = nullptr;
+            if (any_store_src) {
+                for (const Ent& en : ents)
+                    if (en.e == e) { sb = en.src[0]; break; }
+            }
+            const uint8_t* b = sb != nullptr ? sb : l.hh[(size_t) e][(size_t) X];
             const auto& h = l.hls[X];
+            const bool use_lay = sb != nullptr && store_flat_lay;
             kc::Exl3Part p;
-            p.trellis = (const uint32_t*) (b + h.trellis[r]);
-            p.suh = (const uint16_t*) (b + h.suh[r]);
-            p.svh = (const uint16_t*) (b + h.svh[r]);
+            p.trellis = (const uint32_t*) (b + (use_lay ? l.lay.trellis[r] : h.trellis[r]));
+            p.suh = (const uint16_t*) (b + (use_lay ? l.lay.suh[r] : h.suh[r]));
+            p.svh = (const uint16_t*) (b + (use_lay ? l.lay.svh[r] : h.svh[r]));
             p.k = h.k[r];
             p.n = h.n[r];
             p.k2 = l.lay.k2[r];
@@ -17719,17 +18022,36 @@ struct Model::Impl {
                     std::fprintf(stderr, "ds4 direct packed swap: layer %d expert %d in, %d out\n",
                                  l.il, sw.in, sw.out);
             } else {
-                parts_to_blob(l, l.hh[(size_t) sw.in], B.a);
+                bool got_in = false;
+                if (store && store->covers(l.il)) {
+                    const int s = store->acquire(l.il, sw.in);
+                    if (s >= 0) {
+                        const uint8_t* ptr = store->mat_of(s, 0);
+                        if (exl3_flat.has_layer(l.il)) std::memcpy(B.a, ptr, l.blob);
+                        else repack(l, sw.in, ptr, B.a);
+                        store->unpin(s);
+                        got_in = true;
+                    }
+                }
+                if (!got_in && exl3_flat.has_layer(l.il))
+                    got_in = exl3_flat.read_blob(l.il, sw.in, B.a, l.blob);
+                if (!got_in) parts_to_blob(l, l.hh[(size_t) sw.in], B.a);
+                const bool put_back = file_experts && store && store_put && store->covers(l.il) && exl3_flat.has_layer(l.il);
                 if (l.nm == 1) {
                     const Dev& d = devs[(size_t) l.dev];
                     cudaSetDevice(d.id);
                     cudaStream_t cs = B.st[(size_t) l.dev];
                     if (!off_turn(l.dev, cs)) return;
                     cudaMemcpyAsync(sat(l, l, l.spare_vram, l.blob), B.a, l.blob, cudaMemcpyHostToDevice, cs);
-                    if (!file_experts)
-                        cudaMemcpyAsync(B.b, sat(l, l, l.slot[(size_t) sw.out], l.blob), l.blob,
-                                        cudaMemcpyDeviceToHost, cs);
-                    cudaStreamSynchronize(cs);
+                    bool d2h_ok = true;
+                    if (!file_experts || put_back)
+                        d2h_ok = cudaMemcpyAsync(B.b, sat(l, l, l.slot[(size_t) sw.out], l.blob), l.blob,
+                                                 cudaMemcpyDeviceToHost, cs) == cudaSuccess;
+                    d2h_ok = cudaStreamSynchronize(cs) == cudaSuccess && d2h_ok;
+                    if (put_back && d2h_ok) {
+                        const uint8_t* p[3] = {B.b, nullptr, nullptr};
+                        store->put(l.il, sw.out, p);
+                    }
                 } else {   // a group: each member's part in, each member's part out
                     for (int m = 0; m < l.nm; ++m) {
                         const Layer& x = member(l, m);
@@ -18714,7 +19036,8 @@ struct Model::Impl {
     // nothing to read early - null)
     bool ahead_fmt(const Layer& n) const {
         return n.lay.fmt == gg::kFmtMXFP4 || (n.lay.fmt == fq::kFmtFITQ && !fitq_cpu_all_warmed) ||
-               (ahead_exl3 && file_experts && n.lay.fmt == 0 && n.region_file.size() >= (size_t) n.n_exp);
+               ((ahead_exl3 || (store && store->covers(n.il) && store_ahead)) &&
+                file_experts && n.lay.fmt == 0 && n.region_file.size() >= (size_t) n.n_exp);
     }
     const Layer* ahead_layer(const Layer& l0, int a) const {
         const int j = l0.il + a, end = l0.mtp ? g.nl + g.n_mtp : g.nl;
@@ -22568,10 +22891,14 @@ struct Model::Impl {
         return li >= 0 && li < (int) ln_win_layer.size() ? ln_win_layer[(size_t) li] : -1;
     }
     // a layer the PCIe lane can serve: a trunk layer of one GPU, a GGUF's experts, whose decode picks fit the slots
-    static bool lane_layer_ok(const Layer& l) {
-        return !l.mtp && l.nm == 1 && l.lay.fmt == gg::kFmtMXFP4 && l.k_exp > 0 && l.k_exp <= kPicks && l.blob > 0;
+    bool lane_layer_ok(const Layer& l) const {
+        const bool fmt_ok = l.lay.fmt == gg::kFmtMXFP4 || (l.lay.fmt == 0 && l.n_cls == 1 && exl3_flat.has_layer(l.il));
+        return !l.mtp && l.nm == 1 && fmt_ok && l.k_exp > 0 && l.k_exp <= kPicks && l.blob > 0;
     }
     std::string lane_fmt(const Layer& l) const {
+        if (l.lay.fmt == 0)
+            return "EXL3-" + std::to_string(l.lay.k2[0]) + "/" + std::to_string(l.lay.k2[1]) + "/" +
+                   std::to_string(l.lay.k2[2]) + " " + std::to_string(l.blob) + " B";
         return std::string(gg::type_name(gg::expert_type(l.lay, 0))) + "/" + gg::type_name(gg::expert_type(l.lay, 1)) +
                "/" + gg::type_name(gg::expert_type(l.lay, 2)) + " " + std::to_string(l.blob) + " B";
     }
@@ -22591,7 +22918,7 @@ struct Model::Impl {
     std::string lane_scope_key(int di) const {
         std::string k = lane_dev_key(di);
         if (o.cpu_threads > 0) k += " | t" + std::to_string(o.cpu_threads);
-        if (o.ssd_cache_gb != 0.0) {
+        if (store_request() != 0.0) {
             k += " | store";
             if (store_env("DS4_STORE_PIN", 0.0) != 0 &&
                 (std::getenv("DS4_STREAM_ZC") == nullptr || std::atoi(std::getenv("DS4_STREAM_ZC")) != 0))
@@ -22610,7 +22937,7 @@ struct Model::Impl {
     // 32 GB card's experts).  Not where every expert of its layers fits in VRAM (no CPU lane), nor where the times file
     // says this GPU's split never streams (its start costs no VRAM then).
     bool lane_alloc(std::string& err) {
-        if (!pk.gguf || lane_env_off() || o.repeatable || !moe_token_path || sync_decode) return true;
+        if ((!pk.gguf && !exl3_flat.active) || lane_env_off() || o.repeatable || !moe_token_path || sync_decode) return true;
         ln_file = lane_file();
         if (const char* v = std::getenv("DS4_STREAM_FORCE")) ln_force = v;
         ln_zc_all = std::getenv("DS4_STREAM_ZC_ALL") != nullptr && std::atoi(std::getenv("DS4_STREAM_ZC_ALL")) != 0;
@@ -22679,14 +23006,26 @@ struct Model::Impl {
         const bool zc = zc_ok(l, e) || J.sto[i] >= 0;   // (in place: the device pulls it from where it lies, nothing to read)
         const bool held = zc || (!l.ram.empty() && l.ram[(size_t) e] >= 0);
         // (the RAM store's copy when it holds one: pinned while it is copied, nothing read from the files)
+        const bool is_exl3 = l.lay.fmt == 0;
+        const pcie::Mats lm = is_exl3 ? lane_mats(l) : pcie::Mats{};
         const int ss = !held && store_reads(l, e) ? store->acquire(l.il, e) : -1;
-        bool ok = !held || zc || read_mx(l, e, stg);
+        bool ok = !held || zc || (is_exl3 ? exl3_flat.read_blob(l.il, e, stg, ln_stride) : read_mx(l, e, stg));
+        bool flat_read_done = false;
         for (int r = 0; r < 3; ++r) {
-            if (ok && !held && ss >= 0)
-                std::memcpy(stg + l.lay.trellis[r], store->mat_of(ss, r), mx_part_bytes(l, r));
-            else if (ok && !held)
-                ok = pk.read_at(l.mx_file[r], l.mx_off[r] + (uint64_t) e * l.mx_stride[r], mx_part_bytes(l, r),
-                                stg + l.lay.trellis[r]);
+            if (ok && !held && ss >= 0) {
+                if (is_exl3) std::memcpy(stg + lm.off[r], store->mat_of(ss, 0) + lm.off[r], lm.bytes[r]);
+                else std::memcpy(stg + l.lay.trellis[r], store->mat_of(ss, r), mx_part_bytes(l, r));
+            } else if (ok && !held) {
+                if (is_exl3) {
+                    if (!flat_read_done) {
+                        ok = exl3_flat.read_blob(l.il, e, stg, ln_stride);
+                        flat_read_done = true;
+                    }
+                } else {
+                    ok = pk.read_at(l.mx_file[r], l.mx_off[r] + (uint64_t) e * l.mx_stride[r], mx_part_bytes(l, r),
+                                    stg + l.lay.trellis[r]);
+                }
+            }
             if (!ok && *(volatile unsigned*) &J.pull->bad[i] == 0u) {
                 J.bad.fetch_or(1u << i);
                 *(volatile unsigned*) &J.pull->bad[i] = 1u;
@@ -22726,6 +23065,15 @@ struct Model::Impl {
     }
     pcie::Mats lane_mats(const Layer& l) const {   // the layer's matrices in its blob
         pcie::Mats m;
+        if (l.lay.fmt == 0) {
+            m.off[0] = 0;
+            m.bytes[0] = l.lay.trellis[1];
+            m.off[1] = l.lay.trellis[1];
+            m.bytes[1] = l.lay.trellis[2] - l.lay.trellis[1];
+            m.off[2] = l.lay.trellis[2];
+            m.bytes[2] = l.blob - l.lay.trellis[2];
+            return m;
+        }
         for (int r = 0; r < 3; ++r) {
             m.off[r] = l.lay.trellis[r];
             m.bytes[r] = mx_part_bytes(l, r);
@@ -22787,9 +23135,14 @@ struct Model::Impl {
             }
             ln_job.sto[i] = sto_s;
             P->src[i] = on ? (unsigned long long) (D.host_dev + (size_t) i * D.hstride) : 0ull;
+            const bool ex3_sto = sto_s >= 0 && l != nullptr && l->lay.fmt == 0;
+            const pcie::Mats lm = ex3_sto ? lane_mats(*l) : pcie::Mats{};
+            const uint64_t sb_dev = ex3_sto ? store->dev_mat_of(sto_s, 0) : 0ull;
             for (int r = 0; r < 3; ++r)
                 P->mat[i][r] = zc ? (unsigned long long) zc_mat(*l, se[i], r)
-                                  : (sto_s >= 0 ? (unsigned long long) store->dev_mat_of(sto_s, r) : 0ull);
+                                  : (sto_s >= 0 ? (ex3_sto ? (unsigned long long) (sb_dev + lm.off[r])
+                                                           : (unsigned long long) store->dev_mat_of(sto_s, r))
+                                                : 0ull);
             P->dst[i] = on && dst != nullptr ? dst[i] : 0ull;
             P->bad[i] = 0u;
         }
@@ -22805,7 +23158,11 @@ struct Model::Impl {
     // lane: a Strix Halo's MXFP4 expert 5.9 ms against 0.14)
     bool lane_warm(const Layer& l, int e) const {
         if (!l.ram.empty() && l.ram[(size_t) e] >= 0) return true;
-        if (store && store->has(l.il, e)) return true;
+        if (store && store->covers(l.il)) return store->has(l.il, e);
+        if (l.lay.fmt == 0) {
+            const size_t rb = (size_t) e < l.region_bytes.size() ? (size_t) l.region_bytes[(size_t) e] : l.blob;
+            return !file_experts || os::resident_sampled(file_part(l, e), rb, 1);
+        }
         return os::resident_sampled(mx_mat(l, e, 0), mx_part_bytes(l, 0), 1) &&
                os::resident_sampled(mx_mat(l, e, 2), mx_part_bytes(l, 2), 1);
     }
@@ -23331,8 +23688,13 @@ struct Model::Impl {
         std::vector<double> t;
         for (int k = 0; k < 12; ++k) {
             cudaEventRecord(e0, d.st);
-            gg::moe_gate_up(ma, b.x, b.h, d.st);
-            gg::moe_down(ma, b.h, b.sh, b.out, d.st);
+            if (l.lay.fmt == gg::kFmtMXFP4) {
+                gg::moe_gate_up(ma, b.x, b.h, d.st);
+                gg::moe_down(ma, b.h, b.sh, b.out, d.st);
+            } else {
+                x3::moe_gate_up(ma, b.x, b.h, d.st);
+                x3::moe_down(ma, b.h, b.sh, b.out, d.st);
+            }
             cudaEventRecord(e1, d.st);
             cudaEventSynchronize(e1);
             float ms = 0.0f;
@@ -23390,7 +23752,9 @@ struct Model::Impl {
                 if (l.slot[(size_t) e] < 0 && (l.ram.empty() || l.ram[(size_t) e] < 0) && !lane_warm(l, e)) cold = e;
             if (cold >= 0) {
                 const double a = now_ms();
-                if (read_mx_file(l, cold, ln_host)) k.disk = now_ms() - a;
+                const bool rd = l.lay.fmt == 0 ? exl3_flat.read_blob(l.il, cold, ln_host, ln_stride)
+                                               : read_mx_file(l, cold, ln_host);
+                if (rd) k.disk = now_ms() - a;
             }
             if (!(k.disk > 0)) k.disk = 1000.0 * (double) l.blob / 2e9;
         }
@@ -23487,7 +23851,20 @@ struct Model::Impl {
                 }
             if (ex.empty()) continue;
             if (!(store && store->covers(l.il)))
-                for (int e : ex) read_mx(l, e, ln_host);   // (their pages in RAM)
+                for (int e : ex) {
+                    if (l.lay.fmt == 0) {
+                        exl3_flat.read_blob(l.il, e, ln_host, ln_stride);
+                        if (file_experts && (size_t) e < l.region_bytes.size()) {
+                            const uint8_t* fp = file_part(l, e);
+                            if (fp != nullptr) {
+                                uint8_t acc = 0;
+                                for (size_t off = 0; off < (size_t) l.region_bytes[(size_t) e]; off += 4096) acc ^= fp[off];
+                                volatile uint8_t sink = acc;
+                                (void) sink;
+                            }
+                        }
+                    } else read_mx(l, e, ln_host);
+                }
             LaneGpu b;
             Dev& d = devs[(size_t) C.dev];
             size_t tmp_b = 0;   // (freed below: not the device's scratch)
@@ -23672,7 +24049,8 @@ struct Model::Impl {
             ents[0].e = e;
             ents[0].n = 1;
             ents[0].tok[0] = 0;
-            cpu_experts(l, x.data(), ents, (size_t) E);
+            if (store && store->covers(l.il)) cpu_experts_store(l, x.data(), ents, (size_t) E, nullptr);
+            else cpu_experts(l, x.data(), ents, (size_t) E);
             const std::vector<float> yc(c_yd.begin(), c_yd.begin() + E);
             if (!lane_pull_cal(l, C.dev, 1, &e, b.plan, b.plan2)) {
                 ++n_bad;
@@ -23694,8 +24072,13 @@ struct Model::Impl {
             ma.n_embd = E;
             ma.n_ff = g.ff;
             ma.limit = g.lim;
-            gg::moe_gate_up(ma, b.x, b.h, d.st);
-            gg::moe_down(ma, b.h, b.sh, b.out, d.st);
+            if (l.lay.fmt == gg::kFmtMXFP4) {
+                gg::moe_gate_up(ma, b.x, b.h, d.st);
+                gg::moe_down(ma, b.h, b.sh, b.out, d.st);
+            } else {
+                x3::moe_gate_up(ma, b.x, b.h, d.st);
+                x3::moe_down(ma, b.h, b.sh, b.out, d.st);
+            }
             std::vector<float> yg((size_t) E);
             cudaMemcpyAsync(yg.data(), b.out, (size_t) E * 4, cudaMemcpyDeviceToHost, d.st);
             cudaStreamSynchronize(d.st);
@@ -35378,7 +35761,8 @@ struct Model::Impl {
             const bool rh_late_tok = rh_mir() && lead && rh_late_on() && rh_direct_on(l);
             const bool hd_tok = lead && helper_direct_on(l);
             if (T == 1 && moe_token_path && !rh_late_tok && !hd_tok) {
-                const int lc = lead && nm == 1 && lay.fmt == gg::kFmtMXFP4 ? lane_class(l.il) : -1;
+                const int lc = lead && nm == 1 && (lay.fmt == gg::kFmtMXFP4 || (lay.fmt == 0 && exl3_flat.has_layer(l.il)))
+                                   ? lane_class(l.il) : -1;
                 const bool zc_nowait = lc >= 0 && ln_zc_nowait && zc_layer_full(l);
                 if (zc_nowait && !zc_nowait_seen.exchange(true))
                     std::fprintf(stderr, "ds4: PCIe lane: layer %d has every non-VRAM expert pinned - no CPU response wait\n",
@@ -35428,7 +35812,8 @@ struct Model::Impl {
                                        d.plan_ptr, LD.plan2, l.k_exp, LD.blocks, s);
                     x3::MoeArgs m2 = ma;
                     m2.plan_ptr = LD.plan2;
-                    gg::moe_gate_up(m2, d.x, d.xg, s);
+                    if (mx) gg::moe_gate_up(m2, d.x, d.xg, s);
+                    else x3::moe_gate_up(m2, d.x, d.xg, s);
                 }
                 const bool rhd = rh_mir() && lead && rh_direct_on(l);
                 static const bool t1_ol_on = [] {
@@ -35470,7 +35855,9 @@ struct Model::Impl {
             } else {   // each distinct expert read once for the window's tokens
                 // the PCIe lane (a layer that streams, ln_win): the window's experts the host streams pulled into this
                 // GPU's slots, their entries into the plan - the grouping below takes them as VRAM ones
-                const int lc = ln_win && T <= kWin && lead && nm == 1 && lay.fmt == gg::kFmtMXFP4 ? lane_win_class(l.il) : -1;
+                const int lc = ln_win && T <= kWin && lead && nm == 1 &&
+                                       (lay.fmt == gg::kFmtMXFP4 || (lay.fmt == 0 && exl3_flat.has_layer(l.il)))
+                                   ? lane_win_class(l.il) : -1;
                 if (lc >= 0) {
                     const LaneDev& LD = ln_dev[(size_t) l.dev];
                     pcie::stream_fetch_win(ln_pull + slot, sq, LD.dflag, LD.vram, LD.stride, lane_mats(l), !LD.direct,
