@@ -19206,9 +19206,22 @@ struct Model::Impl {
 
     // a GGUF's matrices (BF16 / MXFP4) to its own kernels, EXL3 ones to x3's
     static bool mv_any(const x3::MvJob* j, int n, cudaStream_t s, const gg::PreQ8* pre = nullptr) {
-        bool g = false;
-        for (int i = 0; i < n; ++i) g = g || j[i].m->fmt != 0;
-        return g ? (pre != nullptr ? gg::mv(j, n, s, pre) : gg::mv(j, n, s)) : x3::mv(j, n, s);
+        bool g = false, e = false;
+        for (int i = 0; i < n; ++i) {
+            if (j[i].m->fmt != 0) g = true; else e = true;
+        }
+        if (!g) return x3::mv(j, n, s);
+        if (!e) return pre != nullptr ? gg::mv(j, n, s, pre) : gg::mv(j, n, s);
+        // mixed batch (EXL3 fmt 0 + GG/BF16/F16): each engine takes only its own jobs
+        x3::MvJob gj[x3::kMaxMvJobs], ej[x3::kMaxMvJobs];
+        int ng = 0, ne = 0;
+        for (int i = 0; i < n; ++i) {
+            if (j[i].m->fmt != 0) gj[ng++] = j[i]; else ej[ne++] = j[i];
+        }
+        bool ok = true;
+        if (ne > 0 && !x3::mv(ej, ne, s)) ok = false;
+        if (ng > 0 && !(pre != nullptr ? gg::mv(gj, ng, s, pre) : gg::mv(gj, ng, s))) ok = false;
+        return ok;
     }
     bool mv(Dev& d, std::initializer_list<x3::MvJob> jobs, std::string& err) {
         x3::MvJob j[x3::kMaxMvJobs];
