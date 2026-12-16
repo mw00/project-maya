@@ -770,7 +770,7 @@ using Held = hy4::SnapPic;
 // across runs; MAYA_HY4_SLOT_GB 16 at most, unused MAYA_HY4_SLOT_DAYS 7 removed at a start), conversations of
 // MAYA_HY4_SLOT_MIN (1024) tokens on.  A slot keeps its rings' rows of its last MAYA_HY4_SLOT_RING (4096) positions:
 // it is taken back whole, or at a position that far back less the window (a history whose last answer was
-// rendered again).  MAYA_HY4_SLOT_KEEP=1 turns it on.
+// rendered again).  MAYA_HY4_SLOT_KEEP=1 turns it on (MAYA_HY4_SLOT_DIR=none: in RAM only).
 struct Slots {
     struct Slot {
         std::vector<int> tokens;
@@ -784,11 +784,11 @@ struct Slots {
     };
     static constexpr uint64_t kMeta = 0x3154454d34594855ull;   // "UHY4MET1"
     hy4::Model& m;
-    bool on = false;
+    bool on = false, files = true;   // (files: not with MAYA_HY4_SLOT_DIR=none - RAM only, nothing read or written)
     int cap = 4;
     size_t min_tokens = 1024;
     int64_t ring_keep = 4096;
-    double ram_gb = 8, dir_gb = 64, days = 7;
+    double ram_gb = 8, dir_gb = 64, days = 7, free_gb = 8;
     std::string dir;
     std::vector<Slot> list;
     uint64_t clock = 0, seq = 0;
@@ -959,6 +959,40 @@ struct Slots {
         }
     }
 
+    // the least recently used RAM slot (list.size(): none)
+    size_t oldest() const {
+        size_t v = list.size();
+        for (size_t i = 0; i < list.size(); ++i)
+            if (list[i].path.empty() && (v == list.size() || list[i].used < list[v].used)) v = i;
+        return v;
+    }
+    // (RAM only) whether `need` more bytes fit within MAYA_HY4_SLOT_RAM_GB and beside MAYA_HY4_SLOT_FREE_GB of free RAM,
+    // at least once the others are dropped
+    bool fits(uint64_t need) const {
+        const uint64_t budget = (uint64_t) (ram_gb * 1e9), low = (uint64_t) (free_gb * 1e9);
+        const uint64_t avail = low > 0 ? mm3::os::ram_avail() : 0;   // (0: not asked for, or not known)
+        const bool big = budget > 0 && need > budget;
+        if (!big && (avail == 0 || avail + ram_bytes() >= low + need)) return true;
+        char b[200];
+        std::snprintf(b, sizeof b, "not kept: %.2f GB, %s%g", need / 1e9,
+                      big ? "more than MAYA_HY4_SLOT_RAM_GB=" : "RAM free would fall below MAYA_HY4_SLOT_FREE_GB=",
+                      big ? ram_gb : free_gb);
+        note(b);
+        return false;
+    }
+    // ... and the room made before they are taken, so the caps hold during a save too (a save that fails then, a GPU's
+    // error, has cost the ones dropped here)
+    void make_room(uint64_t need) {
+        const uint64_t budget = (uint64_t) (ram_gb * 1e9), low = (uint64_t) (free_gb * 1e9);
+        uint64_t avail = low > 0 ? mm3::os::ram_avail() : 0;
+        while (!list.empty() && (list.size() >= (size_t) cap || (budget > 0 && ram_bytes() + need > budget) ||
+                                 (avail > 0 && avail < low + need))) {
+            const size_t v = oldest();
+            avail += avail > 0 ? list[v].bytes : 0;
+            drop(v);
+        }
+    }
+
     // at the start: MAYA_HY4_SLOT_*, the folder's slots from earlier runs (what does not check out removed)
     void start(const std::string& pack) {
         on = env_num("MAYA_HY4_SLOT_KEEP", 0) != 0;
@@ -973,6 +1007,19 @@ struct Slots {
         dir_gb = env_num("MAYA_HY4_SLOT_GB", 16);
         days = env_num("MAYA_HY4_SLOT_DAYS", 7);
         const char* d = std::getenv("MAYA_HY4_SLOT_DIR");
+        if (d && std::strcmp(d, "none") == 0) {
+            files = false;
+            free_gb = env_num("MAYA_HY4_SLOT_FREE_GB", 8);
+            char b[320], rb[48] = "no byte cap";
+            if (ram_gb > 0) std::snprintf(rb, sizeof rb, "%g GB at most", ram_gb);
+            std::snprintf(b, sizeof b, "on - %d in RAM (%s, %g GB of RAM left free), %lld ring rows a conversation; RAM "
+                          "only: none is written to a file, the least recently used is dropped", cap, rb, free_gb,
+                          (long long) ring_keep);
+            note(b);
+            if (const std::string f = m.kv_spill_file(); !f.empty())
+                note("but this start's KV spill writes rows of a long conversation to " + f + " (--kv-spill off: never)");
+            return;
+        }
         dir = d && *d ? d : pack + "/slots";
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
@@ -1046,8 +1093,12 @@ struct Slots {
     void put(const std::vector<int>& state, const std::vector<Held>& held, bool& dirty, const char* why = "") {
         if (!on || !dirty || state.size() < min_tokens) return;
         const double t0 = now();
+        const int64_t n = (int64_t) state.size();
+        const uint64_t need = files ? 0 : m.slot_bytes(n, std::min({ring_keep, n, m.ring_rows()}));
+        if (!files && !fits(need)) return;
         for (Slot& s : list)   // (the older states this one continues, and the one it replaces, go before any other)
             if ((old && s.no == old) || supersedes(s, state, held)) s.used = 0;
+        if (!files) make_room(need);
         auto buf = std::make_shared<std::vector<uint8_t>>();
         std::string e;
         const uint64_t b = m.slot_save(state, ring_keep, *buf, e);
@@ -1074,16 +1125,17 @@ struct Slots {
         dirty = false;
         const uint64_t budget = (uint64_t) (ram_gb * 1e9);
         while (ram_n() > (size_t) cap || (budget > 0 && ram_n() > 1 && ram_bytes() > budget)) {
-            size_t v = list.size();
-            for (size_t i = 0; i < list.size(); ++i)
-                if (list[i].path.empty() && (v == list.size() || list[i].used < list[v].used)) v = i;
-            if (v == list.size() || !write_file(list[v])) {
+            const size_t v = oldest();
+            if (v == list.size() || !files || !write_file(list[v])) {
                 if (v < list.size()) drop(v);
             }
         }
         char nb[240];
-        std::snprintf(nb, sizeof nb, "saved a %zu-token conversation%s (%.2f GB, %.2f s); %zu in RAM, %zu in %s",
-                      state.size(), why, b / 1e9, now() - t0, ram_n(), list.size() - ram_n(), dir.c_str());
+        std::snprintf(nb, sizeof nb, "saved a %zu-token conversation%s (%.2f GB, %.2f s); %zu in RAM",
+                      state.size(), why, b / 1e9, now() - t0, ram_n());
+        if (files)
+            std::snprintf(nb + std::strlen(nb), sizeof nb - std::strlen(nb), ", %zu in %s", list.size() - ram_n(),
+                          dir.c_str());
         note(nb);
     }
 
@@ -1171,7 +1223,7 @@ struct Slots {
 
     // the engine's end: the conversation in the caches, then every RAM slot, to the folder
     void finish(const std::vector<int>& state, const std::vector<Held>& held, bool& dirty) {
-        if (!on) return;
+        if (!on || !files) return;
         put(state, held, dirty, " as the engine ended");
         int n = 0;
         for (size_t i = list.size(); i-- > 0;)

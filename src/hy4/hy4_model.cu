@@ -14447,6 +14447,7 @@ constexpr uint64_t kHy4SlotMagic = 0x31544f4c53345948ull;   // "HY4SLOT1"
 }
 
 int64_t Model::ring_rows() const { return m->ring; }
+std::string Model::kv_spill_file() const { return m->sp_file.is_open() ? m->sp_file.path() : std::string(); }
 
 std::string Model::slot_identity() const {
     const Impl& I = *m;

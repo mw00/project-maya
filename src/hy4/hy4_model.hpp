@@ -194,6 +194,8 @@ public:
     std::string slot_identity() const;
     /// A slot's bytes for n positions keeping `keep` ring rows
     uint64_t slot_bytes(int64_t n, int64_t keep) const;
+    /// KV spill's file, where this start writes rows to a drive (empty: it does not)
+    std::string kv_spill_file() const;
     /// The ring's rows (a slot keeps at most this many)
     int64_t ring_rows() const;
     /// The positions processed so far (the next forward's pos0 when continuing)
