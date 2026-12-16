@@ -5348,8 +5348,9 @@ def revision_fallback(m: dict, missing: list, urls: dict, token: str | None = No
                  "such file", f"{UPDATE_HOW}: a newer release pins the files the publisher has now")
         size = h.get("x-linked-size") or (h.get("content-length") if st == 200 else None)
         sha = (h.get("x-linked-etag") or "").strip().strip('"').lower()
+        want_shas = [w.lower() for w in ([want_sha] if isinstance(want_sha, str) else want_sha)] if want_sha else []
         if (size is not None and want_size is not None and int(size) != int(want_size)) or \
-                (len(sha) == 64 and want_sha and sha != str(want_sha).lower()):
+                (len(sha) == 64 and want_shas and sha not in want_shas):
             fail(f"{name}: {repo} changed this file after Maya pinned it (revision {revision[:8]} is gone; the file on "
                  f"its main branch is not the same bytes) - nothing was downloaded",
                  f"{UPDATE_HOW}: a newer release pins the publisher's new file")

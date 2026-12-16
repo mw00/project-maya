@@ -191,7 +191,7 @@ class Refused(Exception):
 
 class Pin(NamedTuple):
     size: int
-    sha256: str
+    sha256: str | tuple[str, ...]
     repo: str
     revision: str
 
@@ -327,9 +327,15 @@ def _pin(value, repo: str, revision: str) -> Pin | None:
         return None
     if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
         return None
-    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", sha):
+    if isinstance(sha, str):
+        if not re.fullmatch(r"[0-9a-fA-F]{64}", sha):
+            return None
+        norm: str | tuple[str, ...] = sha.lower()
+    elif isinstance(sha, (list, tuple)) and sha and all(isinstance(x, str) and re.fullmatch(r"[0-9a-fA-F]{64}", x) for x in sha):
+        norm = sha[0].lower() if len(sha) == 1 else tuple(x.lower() for x in sha)
+    else:
         return None
-    return Pin(size, sha.lower(), repo, revision)
+    return Pin(size, norm, repo, revision)
 
 
 def pinned(man: dict) -> dict:

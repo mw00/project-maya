@@ -133,7 +133,15 @@ class Manifest(unittest.TestCase):
                 self.assertIsInstance(size, int)
                 self.assertNotIsInstance(size, bool)
                 self.assertGreater(size, 0)
-                self.assertRegex(sha, SHA256)
+                if isinstance(sha, list):
+                    self.assertGreater(len(sha), 0)
+                    for item in sha:
+                        self.assertIsInstance(item, str)
+                        self.assertRegex(item, SHA256)
+                    self.assertEqual(len(sha), len(set(sha)))
+                else:
+                    self.assertIsInstance(sha, str)
+                    self.assertRegex(sha, SHA256)
                 seen[path] = v
         n, total = re.match(r"(\d+) files, (\d+) bytes", self.m["_total"]).groups()
         self.assertEqual(len(seen), int(n))
@@ -336,7 +344,11 @@ class Manifest(unittest.TestCase):
         self.assertEqual(set(by_path) - set(listed), set())
         for path, (size, sha) in listed.items():
             if path in by_path:
-                self.assertEqual((by_path[path]["size"], by_path[path]["sha256"]), (size, sha), path)
+                self.assertEqual(by_path[path]["size"], size, path)
+                if isinstance(sha, list):
+                    self.assertIn(by_path[path]["sha256"], sha, path)
+                else:
+                    self.assertEqual(by_path[path]["sha256"], sha, path)
         for name, e in self.q.items():
             if not e.get("ngram"):
                 continue
@@ -344,6 +356,60 @@ class Manifest(unittest.TestCase):
             role = (((f or {}).get("roles") or {}).get("per_layer_token_embd.weight") or {})
             if "type" in role:
                 self.assertEqual(role["type"], e["ngram_type"], name)
+
+    def test_multi_hash_manifest_entry_accepts_either_and_rejects_other(self):
+        """A manifest entry with two published sha256 values (UD-Q5_K_XL part 1) accepts either hash and rejects a third."""
+        import hashlib, sys, tempfile
+        from unittest import mock
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        if str(ROOT / "tools") not in sys.path:
+            sys.path.insert(0, str(ROOT / "tools"))
+        import maya
+        import qwen4moe_setup as Q4S
+
+        pins = Q4S.pinned(self.m)
+        p = pins["UD-Q5_K_XL/Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf"]
+        self.assertEqual(p.size, 27838636640)
+        self.assertEqual(p.sha256, (
+            "763bd7a23d043d632ed6b98554fd29d9dfd9d2e89634c6bb805ddf1a3a4c954a",
+            "22db74d363c3e30d1c5d6aee2a73cecbf845cb4d072119bafe2b942cd26639a3",
+        ))
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            a_bytes, b_bytes, c_bytes = b"published-rev-85a51187", b"published-main-reupload", b"unrelated-corrupt-file"
+            ha = hashlib.sha256(a_bytes).hexdigest()
+            hb = hashlib.sha256(b_bytes).hexdigest()
+            pin = Q4S._pin([len(a_bytes), [ha, hb]], REPO, REVISION)
+            self.assertIsNotNone(pin)
+            self.assertEqual(pin.sha256, (ha, hb))
+
+            f = d / "part1.gguf"
+            f.write_bytes(a_bytes)
+            self.assertTrue(maya.sha256_ok(f, pin.sha256))
+            self.assertTrue(maya.sha256_checked(f, pin.sha256))
+
+            (d / maya.VERIFIED).unlink()
+            f.write_bytes(b_bytes)
+            self.assertTrue(maya.sha256_ok(f, pin.sha256))
+            self.assertTrue(maya.sha256_checked(f, pin.sha256))
+
+            (d / maya.VERIFIED).unlink()
+            f.write_bytes(c_bytes)
+            self.assertFalse(maya.sha256_ok(f, pin.sha256))
+            self.assertFalse(maya.sha256_checked(f, pin.sha256))
+
+            # Fallback-to-main HEAD check accepts either hash and rejects a third
+            m = {"repo": REPO, "revision": REVISION, "folder": "UD-Q5_K_XL",
+                 "files": {"part1.gguf": len(a_bytes)}, "sha256": {"part1.gguf": pin.sha256}}
+            for ok_hash in (ha, hb):
+                with mock.patch.object(maya, "hf_head", side_effect=[(404, {}), (200, {"content-length": str(len(a_bytes)), "x-linked-etag": f'"{ok_hash}"'})]):
+                    out = maya.revision_fallback(m, [f], {f: "https://example/old"}, None)
+                    self.assertIn("/resolve/main/", out[f])
+            with mock.patch.object(maya, "hf_head", side_effect=[(404, {}), (200, {"content-length": str(len(a_bytes)), "x-linked-etag": f'"{hashlib.sha256(c_bytes).hexdigest()}"'})]):
+                with self.assertRaises(SystemExit):
+                    maya.revision_fallback(m, [f], {f: "https://example/old"}, None)
 
 
 if __name__ == "__main__":
