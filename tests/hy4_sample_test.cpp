@@ -115,6 +115,88 @@ int main(int argc, char**) {
     }
     std::printf("hy4_sample_test: %lld rows (the top moved in %lld): greedy %lld, plain %lld (off by %.1e at most), others %lld "
                 "(%.1e, %lld draws)\n", rows, moved, greedy, plain, off_plain, others, off_others, draws);
+    // rows of the vocabulary's size, peaked as a model's and flat: every cut against the reference, lists of up to 4096 to
+    // the bit, longer ones the same ids and probabilities
+    long long big = 0, longer = 0;
+    for (int n : {20001, 120832})
+        for (int kind = 0; kind < 4; ++kind)
+            for (int top_k : {0, 1, 64, 150, 944, 945, 5000, 100000})
+                for (float top_p : {1.0f, 0.95f, 0.5f, 0.0f})
+                    for (float min_p : {0.0f, 0.05f, 1e-6f, 1.0f})
+                        for (float temp : {0.1f, 0.9f, 2.0f}) {
+                            if (n > 100000 && g() % 6) continue;
+                            std::vector<float> row = a_row(n, g);
+                            if (kind < 2)
+                                for (int i = 0; i < 40; ++i) row[g() % (size_t) n] += 12.0f + (float) (g() % 100) * 0.1f;
+                            if (kind == 3)
+                                for (float& x : row) x *= 0.25f;
+                            if (kind == 1)   // (neighbours a hair apart: the same distance from the top once rounded)
+                                for (size_t i = 1; i < row.size(); i += 2) row[i] = std::nextafter(row[i - 1], 1e9f);
+                            Req r;
+                            r.temperature = temp;
+                            r.top_k = top_k;
+                            r.top_p = top_p;
+                            r.min_p = min_p;
+                            if (hy4::plain_sampling(r)) continue;
+                            Dist want = mm3::sample::dist(row.data(), n, r, {}), d = hy4::row_dist(row.data(), n, r, {});
+                            ++big;
+                            // (the reference also lists what lies 40 nats under the top)
+                            double tail = 0;
+                            while (want.size() > d.size()) tail += want.back().second, want.pop_back();
+                            CHECK(tail < 1e-12 && d.size() == want.size(), "n %d kind %d T %g k %d p %g min %g: %zu ids, %zu wanted, tail %g",
+                                  n, kind, temp, top_k, top_p, min_p, d.size(), want.size(), tail);
+                            if (d.size() != want.size()) continue;
+                            if (d.size() > 4096) {
+                                ++longer;
+                                std::sort(d.begin(), d.end());
+                                std::sort(want.begin(), want.end());
+                            }
+                            bool same = true;
+                            double off = 0;
+                            for (size_t i = 0; i < d.size(); ++i) {
+                                same = same && d[i].first == want[i].first;
+                                off = std::max(off, std::fabs(d[i].second - want[i].second));
+                            }
+                            CHECK(same && off < 1e-12, "n %d kind %d T %g k %d p %g min %g: off %g", n, kind, temp, top_k, top_p, min_p, off);
+                            if (d.size() <= 4096 && tail == 0) CHECK(d == want, "to the bit");
+                        }
+    std::printf("hy4_sample_test: %lld long rows, %lld of them with a list over 4096\n", big, longer);
+    long long cut = 0;   // (top_p a hair under 1: over 4096 ids listed, fewer kept - still the reference's order, to the bit)
+    for (int i = 0; i < 300; ++i) {
+        const int n = i % 2 ? 5003 : 20001;
+        std::vector<float> row = a_row(n, g);
+        Req r;
+        r.temperature = i % 3 ? 0.7f : 0.4f;
+        r.top_k = 0;
+        r.top_p = i % 5 ? 0.99999994f : 0.99999f;
+        const float top = row[(size_t) hy4::argmax(row.data(), n)];
+        long long within = 0;
+        for (float x : row) within += (top - x) / r.temperature <= 40.0f;
+        Dist want = mm3::sample::dist(row.data(), n, r, {}), d = hy4::row_dist(row.data(), n, r, {});
+        if (d.size() > 4096) continue;
+        cut += within > 4096;
+        if (want.size() > d.size()) {   // (the 40 nats again: the rest is the same ids in the same order)
+            want.resize(d.size());
+            bool same = true;
+            for (size_t j = 0; j < d.size(); ++j) same = same && d[j].first == want[j].first;
+            CHECK(same, "a short list of a long one: n %d p %g", n, r.top_p);
+        } else {
+            CHECK(d == want, "a short list of a long one, to the bit: n %d T %g p %.8f, %zu ids", n, r.temperature, r.top_p, d.size());
+        }
+    }
+    CHECK(cut > 0, "no short list of a long one");
+    std::printf("hy4_sample_test: %lld lists of up to 4096 ids out of more\n", cut);
+    {   // (a value that is not a number: as if it were not there)
+        std::vector<float> row = a_row(20000, g), low = row;
+        const size_t at = (size_t) (hy4::argmax(row.data(), 20000) + 1) % 20000;
+        row[at] = std::nanf("");
+        low[at] = -1e30f;
+        Req r;
+        r.temperature = 0.9f;
+        r.top_k = 0;
+        r.top_p = 0.95f;
+        CHECK(hy4::row_dist(row.data(), 20000, r, {}, hy4::argmax(low.data(), 20000)) == mm3::sample::dist(low.data(), 20000, r, {}), "nan");
+    }
     if (argc > 1) {
         const int N = 120832, reps = 60;
         std::vector<int> hist;
