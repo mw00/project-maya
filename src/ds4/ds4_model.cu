@@ -19204,11 +19204,20 @@ struct Model::Impl {
                      n_bad ? " - a copy FAILED" : "");
     }
 
-    // a GGUF's matrices (BF16 / MXFP4) to its own kernels, EXL3 ones to x3's
+    // a GGUF's matrices (BF16 / MXFP4 / Q8_0 / low-bit) to its own kernels, EXL3 ones to x3's;
+    // mixed batches (e.g. EXL3 wq_a/wkv beside F16->BF16 compressor.wkv/wgate) split per backend
     static bool mv_any(const x3::MvJob* j, int n, cudaStream_t s, const gg::PreQ8* pre = nullptr) {
-        bool g = false;
-        for (int i = 0; i < n; ++i) g = g || j[i].m->fmt != 0;
-        return g ? (pre != nullptr ? gg::mv(j, n, s, pre) : gg::mv(j, n, s)) : x3::mv(j, n, s);
+        int nx = 0, ng = 0;
+        for (int i = 0; i < n; ++i) (j[i].m->fmt != 0 ? ng : nx)++;
+        if (ng == 0) return x3::mv(j, n, s);
+        if (nx == 0) return pre != nullptr ? gg::mv(j, n, s, pre) : gg::mv(j, n, s);
+        x3::MvJob jx[x3::kMaxMvJobs], jg[x3::kMaxMvJobs];
+        int ix = 0, ig = 0;
+        for (int i = 0; i < n; ++i) {
+            if (j[i].m->fmt != 0) jg[ig++] = j[i];
+            else jx[ix++] = j[i];
+        }
+        return x3::mv(jx, ix, s) && (pre != nullptr ? gg::mv(jg, ig, s, pre) : gg::mv(jg, ig, s));
     }
     bool mv(Dev& d, std::initializer_list<x3::MvJob> jobs, std::string& err) {
         x3::MvJob j[x3::kMaxMvJobs];
