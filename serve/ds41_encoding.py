@@ -1,8 +1,9 @@
 # Copyright (c) 2023 DeepSeek. Licensed under the MIT License; see LICENSE.deepseek-v41.
-# Vendored without functional changes from deepseek-ai/DeepSeek-V4.1-Flash-1214,
+# Vendored from deepseek-ai/DeepSeek-V4.1-Flash-1214,
 # encoding/encoding.py at revision 8108c1f477ea07125394e8be834696f6f9b13cfe (prompt text is byte-identical to 1017
 # revision 1bae0e1088993b9b82de08f59de5be5a34e42170; adds _Prompt control-token spans
-# and tokenize_prompt).
+# and tokenize_prompt). Local change: literal IMAGE_PLACEHOLDER in text fields is kept
+# as ordinary text outside _Prompt.special_spans instead of raising ValueError (#1770).
 # https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/blob/8108c1f477ea07125394e8be834696f6f9b13cfe/encoding/encoding.py
 
 """
@@ -482,32 +483,11 @@ def _process_image_blocks(
                 block["content"], image_placeholder)
             new_blocks.append(block)
             images.extend(nested_images)
-        elif block.get("type") == "text":
-            text = block.get("text") or ""
-            if IMAGE_PLACEHOLDER in text:
-                raise ValueError(
-                    f"Text block contains image placeholder '{IMAGE_PLACEHOLDER}': "
-                    f"'{text[:100]}'. Images should be separate content blocks."
-                )
-            new_blocks.append(block)
         else:
+            # Literal IMAGE_PLACEHOLDER in text blocks stays plain str outside _Prompt.special_spans
+            # and is tokenized as ordinary characters; only real image blocks above use _special().
             new_blocks.append(block)
     return new_blocks, images
-
-
-def _validate_no_image_sp_tokens(msg: Dict[str, Any]) -> None:
-    """Reject user-supplied image placeholder tokens in textual fields."""
-    content = msg.get("content")
-    if isinstance(content, str) and IMAGE_PLACEHOLDER in content:
-        raise ValueError(
-            f"Message content contains image special token '{IMAGE_PLACEHOLDER}'. "
-            "Images should be provided as image content blocks."
-        )
-    reasoning_content = msg.get("reasoning_content")
-    if isinstance(reasoning_content, str) and IMAGE_PLACEHOLDER in reasoning_content:
-        raise ValueError(
-            f"reasoning_content contains image special token '{IMAGE_PLACEHOLDER}'"
-        )
 
 
 def process_image_messages(
@@ -518,7 +498,6 @@ def process_image_messages(
     images: List[Dict[str, Any]] = []
     for msg in messages:
         msg = _strip_input_spans(copy.deepcopy(msg))
-        _validate_no_image_sp_tokens(msg)
 
         if isinstance(msg.get("content"), list) and "content_blocks" not in msg:
             msg["content_blocks"] = msg.pop("content")
@@ -964,11 +943,10 @@ def encode_messages(
     Text-only calls return the prompt string. When return_multi_modal_data is
     true, the result is ``(prompt, media_data)``.
     """
-    # Validate before merging can discard message-level textual fields.
-    for msg in (context or []) + messages:
-        _validate_no_image_sp_tokens(msg)
-
     # Collect images only after tool results are in their final prompt order.
+    # Caller-supplied literal IMAGE_PLACEHOLDER text is stripped of any _Prompt spans
+    # in merge_tool_messages/process_image_messages and stays outside special_spans,
+    # so only real image content blocks tokenize as the image special token (#1770).
     context = merge_tool_messages(context or [])
     messages = merge_tool_messages(messages)
     messages = sort_tool_results_by_call_order(context + messages)[len(context):]
