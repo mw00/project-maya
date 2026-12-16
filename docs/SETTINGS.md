@@ -610,9 +610,9 @@ model (GLM, DeepSeek, MiniMax) - beside the GLM engine's own check for short pat
 - **A second loop in the answer, or a fourth in all:** the answer ends there (`finish_reason` "stop"). When no answer
   text was written yet (a model without an end-of-thinking token, looping while it reasons), the answer says so in
   one line instead of ending empty.
-- **Streaming:** the stream is at most 64 tokens behind the model. Tokens that repeat what came before them are held
-  back only for that short tail; a block the model copies from earlier in its output (a draft written again, a
-  restated plan) streams on as it is written. What was sent stays; a loop's repeats past the tail are cut from what
+- **Streaming:** the stream is at most 64 tokens behind the model, and only in the last 64 tokens before a repeated
+  block is a loop. A block the model copies from earlier in its output (a list thought about, then given as the answer,
+  a restated plan) streams on as it is written. What was sent stays; a loop's repeats past the tail are cut from what
   follows.
 - **Nothing changes without a loop:** the same engine calls with the same sampling, the same tokens.
 - **Across turns (agents):** an agent can loop with every answer short and fine - the same tool call, the same result,
