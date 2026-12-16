@@ -2851,6 +2851,10 @@ struct Model::Impl {
         const char* v = std::getenv("MAYA_DS4_SKIP_TOPP");
         return v != nullptr ? std::max(0.0f, std::min(1.0f, (float) std::atof(v))) : 0.0f;
     }();
+    const float skip_renorm = [] {
+        const char* v = std::getenv("MAYA_DS4_SKIP_RENORM");
+        return v != nullptr ? std::max(0.0f, std::min(1.0f, (float) std::atof(v))) : 0.0f;
+    }();
     bool in_ram(const Layer& l, int e) const {   // (DISK_SKIP_W) expert e's pages in RAM now
         if (!l.ram.empty() && l.ram[(size_t) e] >= 0) return true;
         if (store && store->has(l.il, e)) return true;
@@ -22231,6 +22235,7 @@ struct Model::Impl {
                 const bool dsk = dsk_rule && (!disk_skip_auto || aon);
                 const bool rsk = ram_skip_w > 0.0f && in_range;
                 int heavy = 0, cold = 0, heavy_cpu = 0;
+                float tok_wsum[kWin] = {}, tok_wskip[kWin] = {};
                 for (int t = 0; t < T; ++t) {
                     float wsum = 0.0f;   // (DISK_SKIP_W: the token's route weights)
                     bool force_keep[kPicks] = {};
@@ -22243,6 +22248,7 @@ struct Model::Impl {
                                 wsum += r.w[t][i];
                                 rk_idx[nk++] = i;
                             }
+                        tok_wsum[t] = wsum;
                         if ((skip_keep_min > 0 || skip_topp > 0.0f) && nk > 0) {
                             std::sort(rk_idx, rk_idx + nk, [&](int a, int b) { return r.w[t][a] > r.w[t][b]; });
                             float cum = 0.0f;
@@ -22281,6 +22287,7 @@ struct Model::Impl {
                             l.cpu_hits.push_back(e);
                             if (!force_keep[i] && ((light && !in_ram(l, e)) || (rsk && (r.w[t][i] < ram_skip_w * wsum || topp_drop[i])))) {
                                 ++st.skipped;
+                                tok_wskip[t] += r.w[t][i];
                                 continue;
                             }
                             if (aon && !light) {   // (cold: not in RAM now, or not when the lookahead asked for it)
@@ -22350,7 +22357,10 @@ struct Model::Impl {
                         en.tok[en.n++] = t;
                         tok_of[nslots] = t;
                         pick_of[nslots] = i;
-                        wv[nslots] = r.w[t][i];
+                        float wi = r.w[t][i];
+                        if (skip_renorm > 0.0f && tok_wskip[t] > 0.0f && tok_wsum[t] > tok_wskip[t])
+                            wi *= 1.0f + skip_renorm * (tok_wskip[t] / (tok_wsum[t] - tok_wskip[t]));
+                        wv[nslots] = wi;
                         ++nslots;
                         ++a;
                     }
