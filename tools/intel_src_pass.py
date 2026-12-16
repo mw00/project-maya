@@ -338,16 +338,16 @@ LINE_PATCH = {
     ),
     "src/ds4/ds4_model.cu": (
         # (a discrete Arc card only: a processor's integrated GPU refused in words - maya_ds4_sycl.h, discrete_ok)
-        (4049, "if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {",
+        (4094, "if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0) {",
          "if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev == 0 || !::maya::sycl_compat::ds4::discrete_ok(err)) {"),
-        (4050, 'err = "no CUDA device";', 'if (err.empty()) err = "no Intel GPU found (Level Zero)";'),
+        (4095, 'err = "no CUDA device";', 'if (err.empty()) err = "no Intel GPU found (Level Zero)";'),
         # (the PCIe lane: its fetch kernel polls the host's ready flags while it runs - no Intel form; off there)
-        (18068, "return v != nullptr && std::atoi(v) == 0;", "(void) v; return true;"),
+        (18346, "return v != nullptr && std::atoi(v) == 0;", "(void) v; return true;"),
     ),
     "tests/ds4_gguf_test.cu": (   # (the PCIe lane's test: its fetch kernel polls host flags while it runs - the lane is
                                   #  off on Intel, and a running kernel there does not see the host's writes)
-        (3724, "test_lanes(s);", "std::printf(\"lanes: skip  (the PCIe lane is off on Intel)\\n\");"),
-        (3802, "test_lanes(s);", "std::printf(\"lanes: skip  (the PCIe lane is off on Intel)\\n\");"),
+        (3742, "test_lanes(s);", "std::printf(\"lanes: skip  (the PCIe lane is off on Intel)\\n\");"),
+        (3820, "test_lanes(s);", "std::printf(\"lanes: skip  (the PCIe lane is off on Intel)\\n\");"),
     ),
     "src/kernels/cuda/exl3.cu": (   # (AMD's empty register pins keeping dot4_acc_exact's order: Intel's build never
                                     #  reorders float sums - -fp-model=precise, no contraction - so nothing to pin)
@@ -366,15 +366,15 @@ LINE_PATCH = {
         # (the prompt sets' matrix-core kernels: no WMMA on Intel - the plain tile kernels; tc_ok() false)
         (1495, "bool tc_ok() {", "bool tc_ok() { if (true) return false;"),
         # (their launches: neither kernel compiled for Intel)
-        (2353, "if (tc_ok()) pdl_launch(mx_set_wmma_kernel<true>, grid, kThreads, 0, s, k);", "if (false) {}", True),
-        (2411, "if (tc_ok()) pdl_launch(mx_set_wmma_kernel<false>, grid, kThreads, 0, s, k);", "if (false) {}", True),
+        (2362, "if (tc_ok()) pdl_launch(mx_set_wmma_kernel<true>, grid, kThreads, 0, s, k);", "if (false) {}", True),
+        (2420, "if (tc_ok()) pdl_launch(mx_set_wmma_kernel<false>, grid, kThreads, 0, s, k);", "if (false) {}", True),
         # (the GGUF window's wait for the host's answer - host_wait, as ds4_kernels.cu's)
-        (2256, "pdl_launch(mx_wait_kernel, 1, 32, 0, s, a.wait_ptr, a.wait_val);",
+        (2282, "pdl_launch(mx_wait_kernel, 1, 32, 0, s, a.wait_ptr, a.wait_val);",
          "::maya::sycl_compat::ds4::host_wait(s, a.wait_ptr, a.wait_val);"),
     ),
     "src/ds4/ds4_iq.cu": (   # (the gate / up's PAIR form for IQ3_XXS's token form alone: on Intel not RW 1's bits -
                              #  hy4_experts_test's token vs window form - so the token form takes the window's RW 1)
-        (2121, "(T == kIQ2_XXS || (T == kIQ3_XXS && NE == 1))", "(T == kIQ2_XXS)"),
+        (2296, "(T == kIQ2_XXS || (T == kIQ3_XXS && NE == 1))", "(T == kIQ2_XXS)"),
     ),
     "src/program/generate.cpp": (   # (the start's plain line: how the model is held)
         (1150, "const auto st = model.fast_stats();",
@@ -476,20 +476,22 @@ LINE_PATCH = {
 # experts' MMQ path (ds4_iq.cu's !MAYA_DS4_IQ_ONLY blocks); and every "AMD or the CUDA peer all-reduce" condition - the
 # Intel build has no peer all-reduce (one GPU; CMakeLists.txt takes DS4_CUDA_PEER_AR away), so Intel reads them false
 _DS4_PEER = {"src/ds4/ds4_kernels.cu": (4151, 5842),
-             "src/ds4/ds4_model.cu": (1193, 1253, 2436, 5795, 19425, 20115, 20444, 20871, 20881, 20903, 23651, 24003,
-                                      24348, 26969, 27249)}
+             "src/ds4/ds4_model.cu": (1194, 1262, 2474, 5899, 19703, 20393, 20726, 21153, 21163, 21185, 23964, 24316,
+                                      24661, 27294, 27574)}
 _DS4_AMD = {"src/ds4/ds4_kernels.cu": (1673, 4797, 5030, 5451, 5475, 5599),
             # (the EXL3 kernels maya-ds4 runs: AMD's byte-sum / permute / funnel-shift builtins, its packed 16-bit
             #  multiplies, its address-space cast, its gfx11 prompt kernels - Intel takes CUDA's plain forms there and
             #  AMD's portable kernels everywhere else, its per-arch choices answered "not that arch": maya_ds4_sycl.h)
             "src/kernels/cuda/exl3.cu": (94, 105, 131, 167, 186, 385, 3085, 4263, 4291),
             "src/ds4/ds4_gguf.cu": (1366, 1506),
-            "src/ds4/ds4_model.cu": (4094, 5941, 6052, 6361, 6399, 7597, 9710, 17547, 24044)}
+            "src/ds4/ds4_model.cu": (1857, 2573, 4140, 4263, 4296, 4310, 4390, 6045, 6156, 6485, 6523, 7721, 9834,
+                                     12218, 17817, 24357)}
 KEEP_AMD.update({"src/hy4/hy4_kernels.cu": (1292, 2544, 3558, 4152, 4728),
                  "src/hy4/hy4_kernels.cuh": (363,),
                  "src/hy4/hy4_model.cu": (639, 2054, 3589, 3706, 8287),
                  "src/hy4/hy4_vision.cu": (410, 439, 731, 760, 774),
-                 "src/ds4/ds4_iq.cu": (3, 12, 516, 534, 2203, 2232, 2238, 2556, 2744, 3052, 3162, 3219)})
+                 "src/ds4/ds4_iq.cu": (3, 12, 530, 548, 2196, 2268, 2387, 2416, 2427, 2701, 2734, 2858, 3047, 3056,
+                                       3358, 3468, 3526)})
 for _f in sorted(set(_DS4_PEER) | set(_DS4_AMD)):
     KEEP_AMD[_f] = tuple(sorted(_DS4_PEER.get(_f, ()) + _DS4_AMD.get(_f, ())))
 

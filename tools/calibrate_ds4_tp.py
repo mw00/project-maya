@@ -22,7 +22,9 @@ not ranked as different settings. Incomplete grouping telemetry preserves the co
 """
 from __future__ import annotations
 
+import math
 import os
+import re
 import shutil
 import statistics
 import sys
@@ -42,6 +44,114 @@ PROMPT_FLOOR = 0.6                       # its long prompt must read at least th
 GROUPS = 2                               # prompt groups (CAL.GROUP each) a start's decode speed is the median of
 LONG_TOKENS = 16384                      # the long prompt (CHANGELOG.md, as one message)
 KEYS = ("--tp", "--cpu-threads")         # the engine arguments a calibration owns (apply() sets or removes them)
+
+
+def layout_env(env: dict, args: list, tmp: Path) -> dict:
+    """One candidate's measurements must not update the pack or the next candidate's starting state."""
+    pack = Path(arg(args, "--pack") or ".")
+    out = dict(env)
+    for key, name, disabled in (("DS4_LANE_CAL", "lane-times.txt", "none"),
+                                ("MAYA_DS4_LATE_FILE", "vram-late.txt", "none"),
+                                ("MAYA_DS4_LT_STORE", "lt-picks.txt", "")):
+        src = out.get(key, out.get("DS4_LT_STORE") if key == "MAYA_DS4_LT_STORE" else None)
+        if src == disabled:
+            continue
+        original = Path(src) if src else pack / name
+        dst = tmp / name
+        if original.is_file():
+            shutil.copyfile(original, dst)
+        out[key] = str(dst)
+    out["MAYA_DS4_SLOT_KEEP"] = "0"
+    out["MAYA_DS4_SLOT_DIR"] = str(tmp / "slots")
+    return out
+
+
+def layout_timings(lines):
+    """Costs from setup's warm-up only. Missing optional diagnostics must not steer placement."""
+    out = {}
+    links = []
+    for line in lines:
+        m = re.search(r"ds4 layout link (\d+): ([\d.]+) GB/s H2D, (\d+) bytes each way in ([\d.]+) us", line)
+        if m:
+            links.append(dict(visible=int(m[1]), h2d_gbs=float(m[2]), row_bytes=int(m[3]), row_rtt_us=float(m[4])))
+        m = re.search(r"GPU per window \(DS4_PROF\): ([\d.]+) ms \(([\d.]+) rows: .*?attention ([\d.]+), "
+                      r"routing \+ shared expert ([\d.]+), experts gate/up ([\d.]+), waiting for the CPU lane "
+                      r"([\d.]+), down \+ post ([\d.]+)", line)
+        if m and "window_ms" not in out:
+            total, rows, attn, shared, gate, wait, down = map(float, m.groups())
+            out.update(window_ms=total, rows=rows, attention_ms=attn, routing_shared_ms=shared,
+                       experts_wait_post_ms=round(gate + wait + down, 3))
+    if links:
+        out["links"] = links
+    return out
+
+
+def layout_search(apu: int, discrete: list[int], measure, say=print):
+    """Compare cold prompt reading and writing. Keep the APU if either would regress.
+    measure(gpus, env) starts one candidate and returns (writing, *reading) or raises.
+    Measurements include the device's own transfer, dense, draft and expert work.
+    The winning candidate and baseline must pass a second pair of starts."""
+    trials = []
+
+    def trial(ids, kind, rates=()):
+        env = {}
+        if kind == "helper":
+            env = dict(DS4_HELPER=str(len(ids) - 1), DS4_HELPER_PROMPT="1", DS4_HELPER_DIRECT="1",
+                       DS4_HELPER_GB="auto")
+            if rates:
+                env["DS4_HELPER_RATES"] = ",".join(map(str, rates))
+        title = f"{kind} {list(ids)}" + (" (measured split)" if rates else "")
+        say(f"  Measuring {title}")
+        try:
+            speeds = tuple(float(v) for v in measure(list(ids), dict(env)))
+            if len(speeds) < 2 or not all(math.isfinite(v) and v > 0 for v in speeds):
+                raise ValueError("incomplete speeds")
+        except (OSError, RuntimeError, ValueError) as e:
+            say(f"  Skipping {title} ({e})")
+            return None
+        row = {"gpu": list(ids), "env": env, "kind": kind, "speeds": speeds}
+        trials.append(row)
+        return row
+
+    def wins(a, b):
+        if not a or not b or len(a["speeds"]) != len(b["speeds"]):
+            return False
+        gains = [x / y for x, y in zip(a["speeds"], b["speeds"])]
+        return min(gains) >= 1 and max(gains) > 1 + MIN_GAIN
+
+    if apu is None or not discrete:
+        return None, trials
+    base = trial([apu], "integrated")
+    if not base:
+        return None, trials
+    # Include every discrete card on its own, then with the APU. Rank the leads using
+    # their measured helper speeds and grow the pool a card at a time. Linear starts,
+    # not all permutations. The stock memory split remains a candidate at each size.
+    leads = []
+    for dev in discrete:
+        single = trial([dev], "discrete")
+        trial([dev, apu], "split")
+        pair = trial([dev, apu], "helper")
+        leads.append((dev, (pair or single or {}).get("speeds", [0])[0]))
+    leads.sort(key=lambda x: -x[1])
+    for n in range(2, len(leads) + 1):
+        ids = [d for d, _ in leads[:n]]
+        trial(ids, "discrete")
+        trial(ids + [apu], "split")
+        trial(ids + [apu], "helper")
+        rates = [rate for _, rate in leads[:n]]
+        if min(rates) > 0:
+            trial(ids + [apu], "helper", rates)
+    # Writing first, then the prompt rates in increasing context order, only among
+    # candidates that also read at least as quickly as the integrated device.
+    best = max((r for r in trials if wins(r, base)), key=lambda r: r["speeds"], default=None)
+    if best:
+        again = trial([apu], "integrated")
+        rates = best["env"].get("DS4_HELPER_RATES", "")
+        repeat = trial(best["gpu"], best["kind"], rates.split(",") if rates else ())
+        if wins(repeat, again):
+            return best, trials
+    return base, trials
 
 
 def tp_candidates(vram: list[float]) -> list[int]:
@@ -129,13 +239,16 @@ def long_prompt_ids(tok, tpl, n: int = LONG_TOKENS) -> list[int]:
     return ids
 
 
-def prompt_ids(cfg: dict) -> tuple[list[list[int]], list[int]]:
-    """calibrate_glm.PROMPTS and the long prompt as the server sends them: the pack's tokenizer (with its own
-    pre-tokenizer) and its chat template, thinking off (decode speed, not reasoning)."""
+def load_tokenizer(tpath: Path):
     import strata_tokenizer as ST
+    return ST.Tokenizer.from_dir(tpath)
+
+
+def prompt_ids(cfg: dict) -> tuple[list[list[int]], list[int]]:
+    """Tokenize the calibration questions and long prompt with the pack's chat template, thinking off."""
     from serve.frontend import ChatTemplate, effort_kwargs
     tpath = Path(cfg["tokenizer"])
-    tok = ST.Tokenizer.from_dir(tpath)
+    tok = load_tokenizer(tpath)
     tpl = ChatTemplate(tpath / "chat_template.jinja")
     short = [tok.encode(tpl.render([{"role": "user", "content": p}], **effort_kwargs("none")), parse_special=True)
              for p in CAL.PROMPTS]
