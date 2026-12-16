@@ -4,6 +4,27 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.2.21 - 2026-12-16
+
+AMD speed release for **DeepSeek-V4.1-Flash**: faster prompt reading and writing by default on AMD RDNA 3 GPUs with
+identical answers, a faster helper mode for an AMD Gorgon Halo with a discrete AMD card, and an opt-in fast prompt
+mode. NVIDIA, Intel and CPU setups are unchanged.
+
+### DeepSeek-V4.1-Flash (`maya-ds4`)
+- **Faster by default on AMD RDNA 3 (HIP), with identical answers.** On the AMD Gorgon Halo's built-in GPU,
+  DeepSeek-V4.1-Flash-1214 Maya-XS now reads prompts at **384 / 621 tokens/s** (2K / 8K; 304 / 519 in v1.2.20,
+  +26% / +20%) and writes at **40.1 tokens/s** (39.1 in v1.2.20), with the same greedy answers as v1.2.20. The engine
+  adapts to each GPU and its free memory, and every new default can be switched off on its own.
+- **Opt-in fast prompt mode on AMD RDNA 3: `DS4_PROMPT_FAST=1`.** On the Gorgon Halo it reads prompts at
+  **502 tokens/s at 2K and 847 tokens/s at 8K** (+65% / +63% over v1.2.20), with the same answer quality on our
+  50-text check.
+- **Faster helper mode for an AMD Gorgon Halo with a discrete AMD card** (`DS4_HELPER`). With an RX 7900 XTX helping the
+  Gorgon Halo, prompts are read at **602 tokens/s at 2K and 1,093 tokens/s at 8K** (+45% / +60% over v1.2.20). The
+  helper's memory is now sized automatically (`DS4_HELPER_GB=auto`).
+- **New, opt-in on Linux: `--setup --ds4-calibrate-layout`** compares the single-GPU, split and helper layouts on a PC
+  with an AMD APU and discrete AMD cards, and keeps the fastest one it confirms.
+- Setup now also finds ROCm's rocBLAS and hipBLASLt libraries when ROCm ships them in nested folders.
+
 ## v1.2.20 - 2026-12-16
 
 Hotfix for **DeepSeek-V4.1-Flash** and **Qwen4-35B-A3B**: concurrent conversations on NVIDIA, Windows multi-GPU
