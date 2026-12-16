@@ -113,6 +113,7 @@
 #include "hy4_model.hpp"
 #include "hy4_pack.hpp"
 #include "hy4_plan.hpp"
+#include "hy4_sample.hpp"
 #include "mm3_os.hpp"
 #include "mm3_sample.hpp"
 
@@ -120,6 +121,10 @@
 
 namespace {
 
+using hy4::argmax;
+using hy4::plain_sampling;
+using hy4::row_dist;
+using hy4::Weights;
 using mm3::sample::Req;
 
 std::vector<int> parse_ids(const std::string& a) {
@@ -146,32 +151,6 @@ std::vector<int> parse_list(const std::string& a) {
 }
 double now() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-}
-// The largest value's index (of equals the lowest): the maximum first, in 16 lanes - a loop the compiler vectorizes,
-// where one that carries the index goes a value at a time (a row of logits is 120 thousand, a decode round reads a few)
-// - then the first index that holds it
-int argmax(const float* r, int n) {
-    int i = 0;
-    float mx = r[0];
-    if (n >= 32) {
-        float m[16];
-        for (int j = 0; j < 16; ++j) m[j] = r[j];
-        for (i = 16; i + 16 <= n; i += 16)
-            for (int j = 0; j < 16; ++j) m[j] = r[i + j] > m[j] ? r[i + j] : m[j];
-        for (int j = 0; j < 16; ++j) mx = m[j] > mx ? m[j] : mx;
-    }
-    for (; i < n; ++i) mx = r[i] > mx ? r[i] : mx;
-    for (i = 0; i + 16 <= n; i += 16) {
-        int any = 0;
-        for (int j = 0; j < 16; ++j) any |= r[i + j] == mx;
-        if (any) break;
-    }
-    for (; i < n; ++i)
-        if (r[i] == mx) return i;
-    int b = 0;   // (a NaN among them: the plain walk)
-    for (i = 1; i < n; ++i)
-        if (r[i] > r[b]) b = i;
-    return b;
 }
 // log_softmax of a row into lp (double sums)
 void log_softmax(const float* r, int n, std::vector<double>& lp) {
@@ -654,124 +633,6 @@ std::vector<hy4::PicSpan> spans_of(const hy4::Model& m, const std::vector<Pic>& 
         if (vg) v.push_back({(int64_t) q.start, q.height / vg->factor(), q.width / vg->factor() + 1});
     std::sort(v.begin(), v.end(), [](const hy4::PicSpan& a, const hy4::PicSpan& b) { return a.start < b.start; });
     return v;
-}
-
-// A row's next-token distribution, as mm3::sample::dist gives it, without a copy of the whole row where it is not
-// needed: greedy without penalties is the row's argmax (ties: the lower id); sampling without penalties takes the
-// tokens within 40 nats of the top (temperature-scaled) - the rest hold under 1e-12 of the mass - to mm3's candidate
-// form.  Penalties: the whole row, as before.
-// (top: the row's largest value's index when the engine has it - Model::row_top - else -1, the walk)
-std::vector<std::pair<int, double>> row_dist(const float* row, int V, const mm3::sample::Req& r,
-                                             const std::vector<int>& hist, int top = -1) {
-    if (mm3::sample::penalised(r)) return mm3::sample::dist(row, V, r, hist);
-    int b = top;
-    if (b < 0) {
-        b = 0;
-        for (int i = 1; i < V; ++i)
-            if (row[i] > row[b]) b = i;
-    }
-    if (!(r.temperature > 0.0f)) return {{b, 1.0}};
-    if (r.top_k > 0 && r.top_k < V) {
-        // top_k: the k largest (ties: the lower id, as dist_c's sort) without sorting the row - every block of 1024's
-        // largest value (a pass), the k-th largest of those a floor the k largest are all at or above (k distinct
-        // values reach it), the values at or above it (a second pass: a few hundred) to dist_c
-        const int bs = 1024, nb = (V + bs - 1) / bs;
-        const size_t k = (size_t) r.top_k;
-        if ((size_t) nb >= k) {
-            std::vector<float> bm((size_t) nb);
-            for (int q = 0; q < nb; ++q) {
-                const int a0 = q * bs, a1 = std::min(V, a0 + bs);
-                float mx = row[a0];
-                for (int i = a0 + 1; i < a1; ++i) mx = row[i] > mx ? row[i] : mx;
-                bm[(size_t) q] = mx;
-            }
-            std::nth_element(bm.begin(), bm.begin() + (long) (k - 1), bm.end(), std::greater<float>());
-            const float floor_v = bm[k - 1];
-            std::vector<std::pair<int, float>> c;
-            for (int i = 0; i < V; ++i)
-                if (row[i] >= floor_v) c.push_back({i, row[i]});
-            return mm3::sample::dist_c(std::move(c), {}, {}, r, hist);
-        }
-    }
-    const float cut = row[b] - 40.0f * r.temperature;
-    if (!(r.top_k > 0) && !(r.top_p < 1.0f) && !(r.min_p > 0.0f)) {
-        // plain sampling: the softmax itself, nothing to cut or sort - the top first, the others by id (a draw from
-        // them is a draw from the distribution, whatever their order)
-        std::vector<std::pair<int, double>> d;
-        d.push_back({b, 1.0});
-        double z = 1.0;
-        const double inv_t = 1.0 / r.temperature;
-        for (int i = 0; i < V; ++i)
-            if (i != b && row[i] >= cut) {
-                const double q = std::exp((double) (row[i] - row[b]) * inv_t);
-                d.push_back({i, q});
-                z += q;
-            }
-        for (auto& e : d) e.second /= z;
-        return d;
-    }
-    std::vector<std::pair<int, float>> c;
-    for (int i = 0; i < V; ++i)
-        if (row[i] >= cut) c.push_back({i, row[i]});
-    return mm3::sample::dist_c(std::move(c), {}, {}, r, hist);
-}
-
-// Plain sampling (a temperature, no penalties, no top_k / top_p / min_p): a row's weights e[i] = exp((x_i - max) / T)
-// in float (a polynomial on [-0.5, 0.5] after the power of two, ~1e-7 relative - a loop the compiler vectorizes), their
-// sum, and a walk over them only for a draw: a round's few rows cost a pass each, not a sorted copy of the vocabulary
-inline float exp_neg(float x) {   // x <= 0
-    x = x < -87.0f ? -87.0f : x;
-    const float t = x * 1.44269504f;
-    const float n = (t + 12582912.0f) - 12582912.0f;   // (round to nearest)
-    const float f = t - n;
-    const float p =
-        1.0f + f * (0.693147182f + f * (0.240226507f + f * (0.0555041087f + f * (0.00961812911f +
-                                                                                   f * (0.00133335581f + f * 0.000154035304f)))));
-    int32_t bits;
-    std::memcpy(&bits, &p, 4);
-    bits += (int32_t) n << 23;
-    float r;
-    std::memcpy(&r, &bits, 4);
-    return r;
-}
-struct Weights {
-    int top = 0;
-    double z = 0;
-    std::vector<float> e;
-    void of(const float* row, int V, float temperature, int top_known = -1) {
-        top = top_known >= 0 ? top_known : argmax(row, V);
-        e.resize((size_t) V);
-        const float m = row[top], it = 1.0f / temperature;
-        float* w = e.data();
-        for (int i = 0; i < V; ++i) w[i] = exp_neg((row[i] - m) * it);
-        float part[16] = {0};
-        int i = 0;
-        for (; i + 16 <= V; i += 16)
-            for (int j = 0; j < 16; ++j) part[j] += w[i + j];
-        double sz = 0;
-        for (int j = 0; j < 16; ++j) sz += part[j];
-        for (; i < V; ++i) sz += w[i];
-        z = sz;
-    }
-    double p(int t) const { return e[(size_t) t] / z; }
-    // a draw (u in [0, 1)), without `skip` (renormalised; -1: none)
-    int draw(double u, int skip = -1) const {
-        double tot = z - (skip >= 0 ? e[(size_t) skip] : 0.0);
-        if (!(tot > 0)) return top;
-        double target = u * tot, acc = 0;
-        int last = top;
-        for (int i = 0; i < (int) e.size(); ++i) {
-            if (i == skip) continue;
-            acc += e[(size_t) i];
-            last = i;
-            if (acc > target) return i;
-        }
-        return last;
-    }
-};
-inline bool plain_sampling(const mm3::sample::Req& r) {
-    return r.temperature > 0.0f && !mm3::sample::penalised(r) && !(r.top_k > 0) && !(r.top_p < 1.0f) &&
-           !(r.min_p > 0.0f);
 }
 
 // The copy drafts (--lookup on|off, on; HY4_LOOKUP=0 off): where an answer repeats text it has seen - its prompt or
@@ -1563,7 +1424,11 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         long long produced = 0;
         const char* finish = "length";
         bool in_think = r.think_budget > 0 && r.think_end >= 0;
-        int tok = mm3::sample::draw(row_dist(lg.data(), m.vocab(), r, state, m.row_top(0)), rng);
+        hy4::Penalties pen;   // (the request's penalties, taken from it: each row gets them in place before it is read)
+        pen.take(r, m.vocab());
+        auto row_top = [&](float* row, int i) { return pen.apply(row, state, m.row_top(i)); };
+        int top = row_top(lg.data(), 0);
+        int tok = mm3::sample::draw(row_dist(lg.data(), m.vocab(), r, state, top), rng);
         long long d_off = 0, d_acc = 0;
         // the decode's own counts (the model's totals less what they were once the prompt was read): the routed
         // experts run, those of them on the CPU lane, the host's n-gram gathers
@@ -1656,11 +1521,12 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
                     break;
                 }
                 state.push_back(tok);
+                top = row_top(lg.data(), 0);
                 if (plain_sampling(r)) {
-                    wts.of(lg.data(), m.vocab(), r.temperature, m.row_top(0));
+                    wts.of(lg.data(), m.vocab(), r.temperature, top);
                     tok = wts.draw(std::uniform_real_distribution<double>(0.0, 1.0)(rng));
                 } else {
-                    tok = mm3::sample::draw(row_dist(lg.data(), m.vocab(), r, state, m.row_top(0)), rng);
+                    tok = mm3::sample::draw(row_dist(lg.data(), m.vocab(), r, state, top), rng);
                 }
                 if (lk_log)
                     std::fprintf(stderr, "LK one pos %lld nl %d match %d hot %d drafted %zu conf %.2f\n", (long long) pos, nl,
@@ -1681,7 +1547,8 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             int next = -1;
             const bool plain = plain_sampling(r);
             for (int i = 0; i <= k && more && plain; ++i) {   // (plain sampling: the rows' weights, no copies)
-                wts.of(lgw.data() + (size_t) i * m.vocab(), m.vocab(), r.temperature, m.row_top(i));
+                float* const row = lgw.data() + (size_t) i * m.vocab();
+                wts.of(row, m.vocab(), r.temperature, row_top(row, i));
                 std::uniform_real_distribution<double> u01(0.0, 1.0);
                 if (i == k) {
                     next = wts.draw(u01(rng));
@@ -1703,7 +1570,8 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
                 state.push_back(x);
             }
             for (int i = 0; i <= k && more && !plain; ++i) {
-                const auto d = row_dist(lgw.data() + (size_t) i * m.vocab(), m.vocab(), r, state, m.row_top(i));
+                float* const row = lgw.data() + (size_t) i * m.vocab();
+                const auto d = row_dist(row, m.vocab(), r, state, row_top(row, i));
                 if (i == k) {   // every draft kept: the model's token after them
                     next = mm3::sample::draw(d, rng);
                     break;
