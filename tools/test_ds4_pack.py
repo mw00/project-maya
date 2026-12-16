@@ -11,6 +11,7 @@ import sys
 import tempfile
 import types
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent / "ds4"))
 import pack  # noqa: E402
@@ -152,6 +153,11 @@ class Need(unittest.TestCase):
         self.assertEqual(len(miss), 1)
         self.assertIn("INT4 (U8)", miss[0])
         self.assertIn("47 / 48", miss[0])
+        self.assertIn("DeepSeek-V4.1-Flash-1214", miss[0])   # (a 1214 quant needs 1214's tables, not 1017's)
+
+    def test_missing_engram_tables_name_both_checkpoints(self):
+        miss = pack.need(need_st(**{"layers.0.engram.embed.weight": None}), self.T)
+        self.assertTrue(any("DeepSeek-V4.1-Flash-1017" in x and "1214" in x for x in miss), miss)
 
 
 def experts(order: str, n: int = 3, sizes=(100, 10, 10)) -> FakeSt:
@@ -196,6 +202,78 @@ def write_st(path: pathlib.Path, tensors: dict[str, tuple[str, list[int], bytes]
     path.write_bytes(len(hb).to_bytes(8, "little") + hb + b"".join(b for _, _, b in tensors.values()))
 
 
+class DrafterExperts(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.model = pathlib.Path(tmp.name) / "base"
+        self.model.mkdir()
+        self.donor = self.model.parent / "drafter.safetensors"
+        self.config = {"compress_ratios": [0, 0], "num_hidden_layers": 1,
+                       "dspark_block_size": 4, "dspark_n_routed_experts": 2}
+        self.weights = {}
+        base = {"layers.0.ffn.experts.0.w1.trellis": ("base.safetensors", "I16", (1, 2, 48), 0, 192),
+                "mtp.0.ffn.shared_experts.w1.trellis": ("base.safetensors", "I16", (1, 2, 96), 192, 384)}
+        for e in range(2):
+            for w in ("w1", "w2", "w3"):
+                prefix = f"mtp.0.ffn.experts.{e}.{w}"
+                for part, dtype, shape, data in (
+                    ("trellis", "I16", (1, 2, 48), bytes(192)),
+                    ("suh", "F16", (16,), bytes(32)),
+                    ("svh", "F16", (32,), bytes(64)),
+                    ("mul1", "I32", (), pack.MUL1.to_bytes(4, "little")),
+                ):
+                    name = f"{prefix}.{part}"
+                    self.weights[name] = (dtype, shape, data)
+                    base_shape = (1, 2, 64) if part == "trellis" else shape
+                    base[name] = ("base.safetensors", dtype, base_shape, 0, 256 if part == "trellis" else len(data))
+        self.st = FakeSt(base)
+        self.st.files = ["base.safetensors"]
+
+    def test_only_routed_drafter_experts_change(self):
+        write_st(self.donor, self.weights)
+        before = self.st.t.copy()
+        self.assertEqual(pack.use_drafter_experts(self.st, self.model, self.donor, self.config), 24)
+        self.assertEqual(self.st.files, ["base.safetensors", "../drafter.safetensors"])
+        self.assertEqual(self.st.t.keys(), before.keys())
+        for name, original in before.items():
+            if name in self.weights:
+                dtype, shape, data = self.weights[name]
+                ref, new_dtype, new_shape, off, nb = self.st.t[name]
+                self.assertEqual((ref, new_dtype, new_shape, nb), ("../drafter.safetensors", dtype, shape, len(data)))
+                self.assertEqual(self.donor.read_bytes()[off:off + nb], data)
+            else:
+                self.assertEqual(self.st.t[name], original)
+
+    def test_incompatible_donors_fail_before_mutating_the_index(self):
+        trellis = "mtp.0.ffn.experts.0.w1.trellis"
+        mul1 = "mtp.0.ffn.experts.0.w1.mul1"
+        before = self.st.t.copy()
+        for weights, msg in (
+            ({n: v for n, v in self.weights.items() if n != trellis}, "missing donor tensor"),
+            ({**self.weights, "embed.weight": ("F16", (1,), bytes(2))}, "unexpected donor tensor"),
+            ({**self.weights, trellis: ("I16", (1, 2, 64), bytes(256))}, "incompatible dtype, shape or byte range"),
+            ({**self.weights, mul1: ("I32", (), bytes(4))}, "expected the EXL3 mul1 codebook"),
+            (dict(sorted(self.weights.items(), key=lambda pair: pair[0].rsplit(".", 1)[1])),
+             "repack the donor"),
+        ):
+            with self.subTest(msg=msg):
+                write_st(self.donor, weights)
+                with self.assertRaisesRegex(ValueError, msg):
+                    pack.use_drafter_experts(self.st, self.model, self.donor, self.config)
+                self.assertEqual(self.st.t, before)
+                self.assertEqual(self.st.files, ["base.safetensors"])
+
+    def test_cli_requires_nondefault_output_for_donor(self):
+        args = ["pack.py", "--model", str(self.model), "--drafter-experts", str(self.donor)]
+        for extra in ([], ["--out", str(self.model / "maya-ds4")]):
+            with patch.object(sys, "argv", args + extra), patch.object(sys.stderr, "write") as err:
+                with self.assertRaises(SystemExit) as failure:
+                    pack.main()
+                self.assertEqual(failure.exception.code, 2)
+                self.assertIn("--drafter-experts requires --out separate", err.call_args.args[0])
+
+
 class MarkovNames(unittest.TestCase):
     """exllamav3 renames the drafter's markov head (turboderp's EXL3 quants): SafeTensors lists it under DeepSeek's names."""
 
@@ -221,6 +299,42 @@ class MarkovNames(unittest.TestCase):
         import st
         self.assertEqual(st.deepseek_name("mtp.2.markov_head.embed.weight"), "mtp.2.markov_head.embed.weight")
         self.assertEqual(st.deepseek_name("layers.0.attn.wq_a.trellis"), "layers.0.attn.wq_a.trellis")
+
+
+class DenseBf16(unittest.TestCase):
+    """#1734: with fp8_dense.py's maya-dense-bf16.safetensors beside the model, its index loop overwrote the parsed
+    arguments (`a, b = ...`), and `a.vision` right after it stopped the pack with an AttributeError."""
+
+    def test_the_dense_file_keeps_the_arguments(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            m = pathlib.Path(td) / "quant"
+            m.mkdir()
+            (m / "config.json").write_text(json.dumps({"text_config": {},
+                                                       "quantization_config": {"quant_method": "exl3"}}))
+            write_st(m / "model-00001-of-00001.safetensors", {"layers.0.attn.wq_a.trellis": ("I16", [2, 2], bytes(8))})
+            (m / "model.safetensors.index.json").write_text(json.dumps(
+                {"weight_map": {"layers.0.attn.wq_a.trellis": "model-00001-of-00001.safetensors"}}))
+            write_st(m / "maya-dense-bf16.safetensors", {"pad": ("BF16", [4], bytes(8)),
+                                                         "layers.0.attn.wkv.weight": ("BF16", [2, 2], bytes(8))})
+            v = pathlib.Path(td) / "my-vision"
+            seen = {}
+
+            class Reached(Exception):
+                pass
+
+            def stop(s, model, vdir):
+                seen.update(st=s, vdir=vdir)
+                raise Reached
+
+            with patch.object(sys, "argv", ["pack.py", "--model", str(m), "--vision", str(v)]), \
+                    patch.object(pack, "vision_bf16", stop):
+                with self.assertRaises(Reached):
+                    pack.main()
+            self.assertEqual(seen["vdir"], v.resolve())
+            fn, dt, shape, off, nb = seen["st"].t["layers.0.attn.wkv.weight"]
+            self.assertEqual((fn, dt, shape, nb), ("maya-dense-bf16.safetensors", "BF16", (2, 2), 8))
+            n = int.from_bytes((m / "maya-dense-bf16.safetensors").read_bytes()[:8], "little")
+            self.assertEqual(off, 8 + n + 8)   # (after "pad": the tensor's own offsets, not the arguments')
 
 
 class VisionBf16(unittest.TestCase):
@@ -323,6 +437,49 @@ class VisionBf16(unittest.TestCase):
             self.assertNotIn("vision.blocks.0.attn.q_proj.trellis", s.t)
             self.assertNotIn("vision.blocks.0.attn.k_proj.bias", s.t)
 
+    def tower_1214(self, root: pathlib.Path) -> pathlib.Path:
+        """A quant of DeepSeek-V4.1-Flash-1214 with its own F16 tower, and DeepSeek's 1214 shard 1 beside it: the
+        aligner and the patch embedding only (1214 keeps its 32 blocks one a shard in shards 3-34)."""
+        m = root / "quant"
+        m.mkdir()
+        own = {"vision.blocks.0.attn.qkv.weight": ("F16", [4, 4], bytes(32)),
+               "vision.blocks.1.attn.qkv.weight": ("F16", [4, 4], bytes(32)),
+               "aligner.w1.bias": ("F16", [4], bytes(8)),
+               "layers.0.attn.wq_a.trellis": ("I16", [2, 2], bytes(8))}
+        write_st(m / self.QUANT, own)
+        (m / "model.safetensors.index.json").write_text(json.dumps({"weight_map": {k: self.QUANT for k in own}}))
+        write_st(m / pack.SHARD1, {"aligner.w1.bias": ("BF16", [4], bytes(8)),
+                                   "vision.patch_embed.proj.weight": ("BF16", [4, 3, 2, 2], bytes(96))})
+        return m
+
+    def test_1214s_shard1_alone_is_not_the_tower(self):   # (#1729: it was taken as the whole tower, the blocks dropped)
+        import st
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            m = self.tower_1214(pathlib.Path(td))
+            s = st.SafeTensors(m)
+            line = pack.vision_bf16(s, m, pathlib.Path(td) / "vision")
+            self.assertIn("WARNING", line)
+            self.assertIn("only part of the vision tower", line)
+            self.assertIn("DeepSeek-V4.1-Flash-1214-Maya-GGUF", line)
+            self.assertIn("vision.blocks.0.attn.qkv.weight", s.t)   # (nothing removed: pictures off, said)
+
+    def test_1214s_shard1_and_the_vision_folder(self):
+        import st
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            m = self.tower_1214(pathlib.Path(td))
+            v = pathlib.Path(td) / "vision"
+            v.mkdir()
+            (v / "vision.bin").write_bytes(bytes(512))
+            (v / "vision.json").write_text(json.dumps({"tensors": [
+                ["vision.blocks.0.attn.qkv.weight", "BF16", 0, 32, [4, 4]],
+                ["vision.blocks.1.attn.qkv.weight", "BF16", 256, 32, [4, 4]]]}))
+            s = st.SafeTensors(m)
+            line = pack.vision_bf16(s, m, v)
+            self.assertNotIn("WARNING", line)
+            self.assertEqual(s.t["vision.blocks.0.attn.qkv.weight"][:2], ("../vision/vision.bin", "BF16"))
+            self.assertEqual(s.t["vision.blocks.1.attn.qkv.weight"][:2], ("../vision/vision.bin", "BF16"))
+            self.assertEqual(s.t["aligner.w1.bias"][:2], (pack.SHARD1, "BF16"))
+
     def test_an_exl3_tower_without_a_copy_warns(self):
         import st
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
@@ -339,6 +496,7 @@ class VisionBf16(unittest.TestCase):
             line = pack.vision_bf16(s, m, m.parent / "vision")
             self.assertIn("WARNING", line)
             self.assertIn(pack.SHARD1, line)
+            self.assertIn("DeepSeek-V4.1-Flash-1214-Maya-GGUF", line)   # (1214's tower is not 1017's shard 1)
             self.assertEqual(s.t["vision.patch_embed.proj.weight"][1], "F16")
 
     def test_a_bf16_tower_is_left_alone(self):

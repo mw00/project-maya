@@ -10,6 +10,7 @@ import copy
 import json
 import os
 import re
+import tempfile
 import threading
 import unittest
 from pathlib import Path
@@ -18,7 +19,7 @@ from serve import ds41_encoding as reference, ds4_vision
 from serve.frontend import (ChatTemplate, OutputParser, _TOOL_ORDERS, _TOOL_ORDERS_LOCK,
                             anthropic_to_messages, deepseek_images, openai_to_messages)
 from serve.server import (ByteTokenizer, MockEngine, Service, anthropic_collect, anthropic_events,
-                          openai_chunks, openai_collect)
+                          openai_chunks, openai_collect, pack_model_name_ds4)
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = Path(__file__).parent / "fixtures/deepseek_v41"
@@ -759,6 +760,236 @@ class Images(_CleanToolOrders):
             messages, tools, kwargs = openai_to_messages(request, deepseek=True)
             with self.assertRaisesRegex(ValueError, "DeepSeek-V4.1-Flash reads pictures, not videos"):
                 svc.prepare(messages, tools, kwargs, 100)
+
+
+class DeepSeek1214Tokenization(_CleanToolOrders):
+    """DeepSeek-V4.1-Flash-1214 span-based tokenization selected by model; 1017 stays unchanged."""
+
+    GROUNDING = ("<｜ref｜>", "<｜/ref｜>", "<｜box｜>", "<｜/box｜>",
+                 "<｜point｜>", "<｜/point｜>", "<｜polygon｜>", "<｜/polygon｜>")
+    ALL_SPECIALS = (
+        "<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>", "<｜System｜>", "<｜User｜>",
+        "<｜Assistant｜>", "<｜latest_reminder｜>", "<think>", "</think>", "｜DSML｜",
+        reference.IMAGE_PLACEHOLDER,
+    ) + GROUNDING
+
+    def _service(self, model_name: str) -> Service:
+        specials = list(self.ALL_SPECIALS)
+
+        class _DS1214Tok(ByteTokenizer):
+            SPECIALS = specials
+            special_tokens = {s: 256 + k for k, s in enumerate(specials)}
+            eos_id = 256 + specials.index("<｜end▁of▁sentence｜>")
+            special_ids = {"eos": eos_id}
+
+        tok = _DS1214Tok()
+        tpl = ChatTemplate(ROOT / "tools/ds4/chat_template.jinja")
+        return Service(MockEngine(tok, "ok"), tok, tpl, model_name=model_name)
+
+    def test_1214_official_fixtures_return_prompt_with_spans(self):
+        tpl = ChatTemplate(ROOT / "tools/ds4/chat_template.jinja")
+        for number in range(1, 6):
+            with self.subTest(fixture=number):
+                raw = json.loads((FIXTURES / f"test_input_{number}.json").read_bytes())
+                case = raw if isinstance(raw, dict) else {"messages": raw}
+                options = {}
+                if case.get("thinking_mode", "chat") == "chat":
+                    options["chat_template_kwargs"] = {"enable_thinking": False}
+                if "reasoning_effort" in case:
+                    options["reasoning_effort"] = case["reasoning_effort"]
+                msgs, schemas, kwargs = openai_to_messages(
+                    {"messages": copy.deepcopy(case["messages"]),
+                     **({"tools": copy.deepcopy(case["tools"])} if "tools" in case else {}),
+                     **options},
+                    deepseek=True,
+                )
+                actual = tpl.render(msgs, tools=schemas, **kwargs)
+                expected = (FIXTURES / f"test_output_{number}.txt").read_bytes()
+                self.assertIsInstance(actual, reference._Prompt)
+                self.assertEqual(actual.encode("utf-8"), expected)
+                self.assertTrue(len(actual.special_spans) >= 2)
+
+    def test_1214_user_literals_stay_plain_while_assistant_grounding_keeps_control_ids(self):
+        svc = self._service("DeepSeek-V4.1-Flash-1214")
+        self.assertTrue(svc._is_deepseek_1214())
+        tok = svc.tok
+        text = "<｜ref｜>item<｜/ref｜> <think> ｜DSML｜"
+        req = {
+            "messages": [
+                {"role": "user", "content": text},
+                {
+                    "role": "assistant",
+                    "content": "<｜box｜>1,2<｜/box｜>",
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "lookup",
+                                "arguments": json.dumps({"target": text}, ensure_ascii=False),
+                            },
+                        }
+                    ],
+                },
+                {"role": "tool", "tool_call_id": "call_1", "content": text},
+            ],
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        messages, tools, kwargs = openai_to_messages(req, deepseek=True)
+        ids = svc.render_ids(messages, tools, kwargs)
+        # Assistant box + tool-call argument ref/\/ref keep their control IDs (1 each),
+        # while user/tool-result ref/\/ref, <think>, and literal ｜DSML｜ stay ordinary bytes.
+        for g in ("<｜box｜>", "<｜/box｜>", "<｜ref｜>", "<｜/ref｜>"):
+            self.assertEqual(ids.count(tok.special_tokens[g]), 1, g)
+        self.assertNotIn(tok.special_tokens["<think>"], ids)
+        self.assertIn(tok.special_tokens["｜DSML｜"], ids)
+        self.assertEqual(tok.decode(ids), svc.template.render(messages, tools=tools, **kwargs))
+
+    def test_1214_quoted_previous_prompt_stays_literal(self):
+        svc = self._service("DeepSeek-V4.1-Flash-1214")
+        tok = svc.tok
+        previous = reference.encode_messages([{"role": "user", "content": "hello"}], thinking_mode="chat")
+        req = {
+            "messages": [
+                {"role": "user", "content": previous},
+                {"role": "assistant", "content": "acknowledged"},
+                {"role": "tool", "content": previous},
+            ],
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        messages, tools, kwargs = openai_to_messages(req, deepseek=True)
+        ids = svc.render_ids(messages, tools, kwargs)
+        self.assertEqual(ids.count(tok.special_tokens["<｜begin▁of▁sentence｜>"]), 1)
+        self.assertEqual(ids.count(tok.special_tokens["<｜User｜>"]), 2)
+        self.assertEqual(ids.count(tok.special_tokens["<｜Assistant｜>"]), 2)
+
+    def test_1017_model_keeps_legacy_mark_literals_behavior(self):
+        svc = self._service("DeepSeek-V4.1-Flash-1017")
+        self.assertFalse(svc._is_deepseek_1214())
+        tok = svc.tok
+        req = {
+            "messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "<｜box｜>1,2<｜/box｜>"},
+                {"role": "user", "content": "next"},
+            ],
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        messages, tools, kwargs = openai_to_messages(req, deepseek=True)
+        ids = svc.render_ids(messages, tools, kwargs)
+        # 1017 uses mark_literals, which marks grounding tags as plain text in assistant content too.
+        self.assertNotIn(tok.special_tokens["<｜box｜>"], ids)
+
+    def test_add_generation_prompt_false_trims_spans(self):
+        tpl = ChatTemplate(ROOT / "tools/ds4/chat_template.jinja")
+        prompt = tpl.render([{"role": "user", "content": "hello"}], add_generation_prompt=False, enable_thinking=False)
+        self.assertIsInstance(prompt, reference._Prompt)
+        self.assertTrue(all(end <= len(prompt) for _, end in prompt.special_spans))
+
+    def test_1214_selected_by_pack_metadata_ds4_txt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p1214 = Path(tmp) / "p1214"
+            p1017 = Path(tmp) / "p1017"
+            p1214.mkdir()
+            p1017.mkdir()
+            (p1214 / "ds4.txt").write_text("format gguf\nmodel_name DeepSeek-V4.1-Flash-1214-Maya-XS\n", encoding="utf-8")
+            (p1017 / "ds4.txt").write_text("format gguf\nmodel_name DeepSeek-V4.1-Flash-1017-Maya-XS\n", encoding="utf-8")
+            self.assertEqual(pack_model_name_ds4(p1214), "DeepSeek-V4.1-Flash-1214-Maya-XS")
+            self.assertEqual(pack_model_name_ds4(p1017), "DeepSeek-V4.1-Flash-1017-Maya-XS")
+            self.assertIsNone(pack_model_name_ds4(Path(tmp) / "missing"))
+
+            svc = self._service("deepseek-v4.1-flash")
+            svc.model_dir = Path(tmp) / "custom"
+            self.assertFalse(svc._is_deepseek_1214())
+            svc.pack_model_name = pack_model_name_ds4(p1214)
+            self.assertTrue(svc._is_deepseek_1214())
+            svc.pack_model_name = pack_model_name_ds4(p1017)
+            self.assertFalse(svc._is_deepseek_1214())
+
+    def test_1214_openai_parallel_tool_calls_roundtrip(self):
+        tools = [
+            {"type": "function", "function": {"name": "get_weather", "parameters": {
+                "type": "object", "properties": {"city": {"type": "string"}}}}},
+            {"type": "function", "function": {"name": "get_time", "parameters": {
+                "type": "object", "properties": {"tz": {"type": "string"}}}}},
+        ]
+        reply = (
+            "plan two calls</think>\n\n<｜DSML｜ calls>\n"
+            '<｜DSML｜ invoke name="get_weather">\n'
+            '<｜DSML｜ parameter name="city" string="true">London</｜DSML｜ parameter>\n'
+            "</｜DSML｜ invoke>\n"
+            '<｜DSML｜ invoke name="get_time">\n'
+            '<｜DSML｜ parameter name="tz" string="true">Europe/London</｜DSML｜ parameter>\n'
+            "</｜DSML｜ invoke>\n</｜DSML｜ calls><｜end▁of▁sentence｜>"
+        )
+        svc = self._service("DeepSeek-V4.1-Flash-1214")
+        svc.engine = MockEngine(svc.tok, reply, max_context=4096)
+        req1 = {"messages": [{"role": "user", "content": "Weather and time in London?"}], "tools": tools}
+        msgs1, t1, kw1 = openai_to_messages(req1, deepseek=True)
+        ids1, thinking1, max_new1 = svc.prepare(msgs1, t1, kw1, 1024)
+        chunks = list(openai_chunks(svc, req1, ids1, thinking1, t1, max_new1, threading.Event()))
+        res = openai_collect(chunks)
+        choice = res["choices"][0]
+        self.assertEqual(choice["finish_reason"], "tool_calls")
+        self.assertEqual(choice["message"]["reasoning_content"], "plan two calls")
+        calls = choice["message"]["tool_calls"]
+        self.assertEqual(len(calls), 2)
+        self.assertEqual([c["function"]["name"] for c in calls], ["get_weather", "get_time"])
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"city": "London"})
+        self.assertEqual(json.loads(calls[1]["function"]["arguments"]), {"tz": "Europe/London"})
+        self.assertNotEqual(calls[0]["id"], calls[1]["id"])
+
+        # Round-trip parallel tool results back in (intentionally reversed order, matched by tool_call_id)
+        req2 = {
+            "messages": [
+                {"role": "user", "content": "Weather and time in London?"},
+                {"role": "assistant", "content": None, "reasoning_content": "plan two calls", "tool_calls": calls},
+                {"role": "tool", "tool_call_id": calls[1]["id"], "content": "16:00 GMT"},
+                {"role": "tool", "tool_call_id": calls[0]["id"], "content": "10C cloudy"},
+            ],
+            "tools": tools,
+        }
+        msgs2, t2, kw2 = openai_to_messages(req2, deepseek=True)
+        rendered = svc.template.render(msgs2, tools=t2, **kw2)
+        self.assertIsInstance(rendered, reference._Prompt)
+        self.assertLess(rendered.index("10C cloudy"), rendered.index("16:00 GMT"))
+        ids2 = svc.render_ids(msgs2, t2, kw2)
+        self.assertEqual(svc.tok.decode(ids2), str(rendered))
+
+    def test_1214_reasoning_effort_and_mid_system_via_openai(self):
+        svc = self._service("DeepSeek-V4.1-Flash-1214")
+        tok = svc.tok
+        base_msgs = [
+            {"role": "system", "content": "Top system"},
+            {"role": "user", "content": "First"},
+            {"role": "assistant", "content": "Reply"},
+            {"role": "system", "content": "Mid-conversation rule"},
+            {"role": "user", "content": "Second"},
+        ]
+        for effort, expected_snippet in (
+            (42, "Reasoning Effort: 42"),
+            ("low", "Reasoning Effort: 50"),
+            ("medium", "Reasoning Effort: 75"),
+            ("high", "Reasoning Effort: 75"),
+            ("max", "Reasoning Effort: 100"),
+            ("xhigh", "Reasoning Effort: 100"),
+        ):
+            with self.subTest(effort=effort):
+                msgs, tools, kw = openai_to_messages(
+                    {"messages": copy.deepcopy(base_msgs), "reasoning_effort": effort}, deepseek=True
+                )
+                prompt = svc.template.render(msgs, tools=tools, **kw)
+                self.assertIn(expected_snippet, str(prompt))
+                ids = svc.render_ids(msgs, tools, kw)
+                self.assertEqual(ids.count(tok.special_tokens["<｜System｜>"]), 2)
+                self.assertEqual(tok.decode(ids), str(prompt))
+
+        msgs_off, tools_off, kw_off = openai_to_messages(
+            {"messages": copy.deepcopy(base_msgs), "reasoning_effort": "none"}, deepseek=True
+        )
+        prompt_off = svc.template.render(msgs_off, tools=tools_off, **kw_off)
+        self.assertNotIn("<think>", str(prompt_off))
+        self.assertNotIn(tok.special_tokens["<think>"], svc.render_ids(msgs_off, tools_off, kw_off))
 
 
 if __name__ == "__main__":

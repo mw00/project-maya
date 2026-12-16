@@ -310,6 +310,7 @@ class Sampler(unittest.TestCase):
         self.assertEqual([(v["index"], v["pci"], v["procs"]) for v in s["vram"]],
                          [(0, "0000:01:00", {4242: 1 << 30}), (1, "0000:02:00", {4242: 1 << 30})])
         self.assertNotIn("gpu_procs", s)
+        self.assertIn("cpu_temp", s)
         json.dumps(t.snapshot())
 
     def test_without_nvml(self):
@@ -348,18 +349,22 @@ class Sampler(unittest.TestCase):
             t = T.Telemetry(gpu_index=0, reader=r, start=False, busy=lambda: False, extra=lambda: {"tok_s": 7.0})
             time.sleep(0.01)
             threading.Thread(target=t._loop, daemon=True).start()
-            time.sleep(0.2)
-            n = len(t.hist["tok_s"])                           # (the first reading; then it pauses IDLE_S)
+            for _ in range(500):                               # (the first reading; then it pauses IDLE_S - a loaded
+                if t.hist["tok_s"]:                            # box can take longer than a fixed 0.2 s to get there)
+                    break
+                time.sleep(0.01)
+            time.sleep(0.05)
+            n = len(t.hist["tok_s"])
             self.assertGreaterEqual(n, 1)
             self.assertTrue(t._slow)
             t0 = time.monotonic()
             t.touch()                                          # a request: the next reading comes now, not in 3 s
-            for _ in range(100):
+            for _ in range(200):
                 if len(t.hist["tok_s"]) > n:
                     break
                 time.sleep(0.01)
             self.assertGreater(len(t.hist["tok_s"]), n)
-            self.assertLess(time.monotonic() - t0, 0.5)
+            self.assertLess(time.monotonic() - t0, 2.0)        # (well under the 3 s pause)
 
 
     def test_gpu_pids(self):
@@ -370,6 +375,115 @@ class Sampler(unittest.TestCase):
         r2 = reader(absent=True)
         with mock.patch.object(T, "_READER", r2):
             self.assertIsNone(T.gpu_pids())
+
+    def test_cpu_temperature_from_hwmon(self):
+        """The CPU's own hwmon chip (k10temp here): its hottest sensor; another chip's reading is not the CPU's, and
+        the ACPI zone is not used while the CPU's own chip answers."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            for hwmon, chip, values in (("hwmon0", "nvme", ("90000",)), ("hwmon1", "k10temp", ("52500", "55000")),
+                                        ("hwmon2", "acpitz", ("80000",))):
+                (root / "class/hwmon" / hwmon).mkdir(parents=True)
+                (root / "class/hwmon" / hwmon / "name").write_text(chip + "\n", encoding="utf-8")
+                for i, value in enumerate(values, 1):
+                    (root / "class/hwmon" / hwmon / f"temp{i}_input").write_text(value + "\n", encoding="utf-8")
+            (root / "class/thermal/thermal_zone0").mkdir(parents=True)
+            (root / "class/thermal/thermal_zone0/type").write_text("x86_pkg_temp\n", encoding="utf-8")
+            (root / "class/thermal/thermal_zone0/temp").write_text("48000\n", encoding="utf-8")
+            self.assertEqual(T.cpu_temp([d]), 55.0)
+
+    def test_cpu_temperature_from_kernel_thermal_zone(self):
+        """A Xeon whose DTS is only a thermal zone: Maya reads x86_pkg_temp directly; a PCH zone is not the CPU."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            for zone, kind, value in (("thermal_zone0", "pch_skylake", "38000"),
+                                      ("thermal_zone1", "x86_pkg_temp", "48000")):
+                (root / "class/thermal" / zone).mkdir(parents=True)
+                (root / "class/thermal" / zone / "type").write_text(kind + "\n", encoding="utf-8")
+                (root / "class/thermal" / zone / "temp").write_text(value + "\n", encoding="utf-8")
+            self.assertEqual(T.cpu_temp([d]), 48.0)
+
+    def test_cpu_temperature_can_be_simulated_from_another_root(self):
+        """MAYA_CPU_SENSOR_ROOT lets a VM read a sensor tree the host shares (here one simulated coretemp chip)."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as sim, tempfile.TemporaryDirectory() as real:
+            chip = Path(sim) / "hwmon" / "hwmon0"
+            chip.mkdir(parents=True)
+            (chip / "name").write_text("coretemp\n", encoding="utf-8")
+            (chip / "temp1_input").write_text("42000\n", encoding="utf-8")
+            with mock.patch.object(T, "CPU_SENSOR_ROOT", sim), mock.patch.object(T, "SYSFS", real):
+                self.assertEqual(T.cpu_temp(), 42.0)
+
+    def test_no_cpu_sensor_reads_no_other_chip(self):
+        """A Linux box whose sysfs has no CPU sensor (a CI runner, a VM) - only an NVMe drive's: None, without reading
+        the drive's temperature and without psutil's scan of every chip (each second, in every server's sampler: the
+        drive reads queued up in the kernel and a test server ended minutes after SIGTERM - v1.1.82's CI)."""
+        import builtins
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            chip = Path(d) / "class/hwmon/hwmon0"
+            chip.mkdir(parents=True)
+            (chip / "name").write_text("nvme\n", encoding="utf-8")
+            (chip / "temp1_input").write_text("41000\n", encoding="utf-8")
+            zone = Path(d) / "class/thermal/thermal_zone0"
+            zone.mkdir(parents=True)
+            (zone / "type").write_text("iwlwifi_1\n", encoding="utf-8")
+            (zone / "temp").write_text("39000\n", encoding="utf-8")
+            read = []
+            real_open = builtins.open
+
+            def spy(path, *a, **kw):
+                read.append(str(path))
+                return real_open(path, *a, **kw)
+            scan = mock.Mock(side_effect=AssertionError("psutil.sensors_temperatures() was called"))
+            with mock.patch("builtins.open", spy), \
+                    mock.patch.dict(sys.modules, {"psutil": mock.Mock(sensors_temperatures=scan)}):
+                self.assertIsNone(T.cpu_temp([d]))
+            scan.assert_not_called()
+            self.assertEqual([p for p in read if p.endswith(("temp1_input", os.sep + "temp"))], [])
+
+    def test_cpu_temperature_from_the_acpi_zone_or_a_device_folder(self):
+        """What psutil's scan found before (it is no longer used on Linux): a board with only an ACPI thermal zone, and
+        an older kernel's chip whose files are in hwmonN/device/."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            for zone, kind, value in (("thermal_zone0", "acpitz", "51000"), ("thermal_zone1", "iwlwifi_1", "70000")):
+                (Path(d) / "class/thermal" / zone).mkdir(parents=True)
+                (Path(d) / "class/thermal" / zone / "type").write_text(kind + "\n", encoding="utf-8")
+                (Path(d) / "class/thermal" / zone / "temp").write_text(value + "\n", encoding="utf-8")
+            self.assertEqual(T.cpu_temp([d]), 51.0)
+        with tempfile.TemporaryDirectory() as d:
+            dev = Path(d) / "class/hwmon/hwmon0/device"
+            dev.mkdir(parents=True)
+            (dev / "name").write_text("coretemp\n", encoding="utf-8")
+            (dev / "temp1_input").write_text("63000\n", encoding="utf-8")
+            self.assertEqual(T.cpu_temp([d]), 63.0)
+
+    def test_without_sysfs_psutil_answers(self):
+        """No /sys at all (another OS): psutil's sensors, as before."""
+        import tempfile
+        row = mock.Mock(current=47.0)
+        ps = mock.Mock(sensors_temperatures=mock.Mock(return_value={"coretemp": [row]}))
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(sys.modules, {"psutil": ps}):
+            self.assertEqual(T.cpu_temp([d]), 47.0)
+
+    def test_stop_ends_the_sampler_thread(self):
+        """stop(): the sampler's thread ends within its pause (a closed server's sampler no longer reads each second)."""
+        import threading
+        import time
+        r = T._Reader()
+        self.addCleanup(r._stop)
+        before = set(threading.enumerate())
+        t = T.Telemetry(gpu_index=0, reader=r)
+        mine = [th for th in threading.enumerate() if th not in before and th.name != "nvml-reader"
+                and th.name != "nvml-reader-err"]
+        t.stop()
+        end = time.monotonic() + 10
+        while any(th.is_alive() for th in mine) and time.monotonic() < end:
+            time.sleep(0.05)
+        self.assertEqual([th for th in mine if th.is_alive()], [])
 
     def test_this_machine(self):
         """The real reader on this machine (NVML or none): it answers or says there is nothing - never raises."""
@@ -458,6 +572,228 @@ class AmdSysfs(unittest.TestCase):
             t = T.Telemetry(gpu_index=0, reader=r, start=False)
         self.assertIsNone(t.amd)
         self.assertEqual(t.static["gpu_name"], "Fake V100")
+        self.assertEqual(t.static["gpu_backend"], "cuda")
+
+
+class AmdThunderboltAndApu(unittest.TestCase):
+    """Thunderbolt/USB4 eGPU tunnel hops, Gen3 bottlenecks behind TB, incomplete sysfs walks, and built-in AMD APUs
+    with shared (GTT) memory."""
+
+    def _put(self, path: Path, text: str):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def _build_tb_sysfs(self, root: Path, *, root_speed="16.0 GT/s PCIe", slot_speed="16.0 GT/s PCIe",
+                        tb_gen="4", tb_usb4_ver="2.0", tb_speed="40.0 Gb/s", tb_lanes="2",
+                        with_tb_bus=True, drop_hop_speed=None, use_devlink=True):
+        """Build Sun-like Barlow Ridge TB5 eGPU sysfs tree (8 PCI hops + TB NHI + optional /sys/bus/thunderbolt)."""
+        nodes = root / "class/kfd/kfd/topology/nodes"
+        self._put(nodes / "0/properties", "cpu_cores_count 32\nsimd_count 0\ngfx_target_version 0\n")
+        self._put(nodes / "1/properties", "simd_count 192\ngfx_target_version 110000\ndrm_render_minor 130\n")
+        self._put(nodes / "1/mem_banks/0/properties", f"heap_type 1\nsize_in_bytes {24 << 30}\n")
+
+        hops = [
+            ("0000:00:03.2", root_speed, 4, "0x060400", "0x1022"),
+            ("0000:25:00.0", "16.0 GT/s PCIe", 4, "0x060400", "0x8086"),
+            ("0000:26:03.0", "2.5 GT/s PCIe", 4, "0x060400", "0x8086"),   # host TB tunnel port (placeholder)
+            ("0000:39:00.0", "2.5 GT/s PCIe", 4, "0x060400", "0x8086"),   # dock TB tunnel port (placeholder)
+            ("0000:3a:00.0", slot_speed, 4, "0x060400", "0x8086"),        # dock PCIe slot port (real link)
+            ("0000:3b:00.0", "16.0 GT/s PCIe", 16, "0x060400", "0x1002"),
+            ("0000:3c:00.0", "16.0 GT/s PCIe", 16, "0x060400", "0x1002"),
+            ("0000:3d:00.0", "16.0 GT/s PCIe", 16, "0x030000", "0x1002"),
+        ]
+        d = root / "devices/pci0000:00"
+        hop_dirs = {}
+        for bdf, speed, width, cls, vendor in hops:
+            d = d / bdf
+            hop_dirs[bdf] = d
+            self._put(d / "class", cls + "\n")
+            self._put(d / "vendor", vendor + "\n")
+            if bdf != drop_hop_speed:
+                self._put(d / "max_link_speed", speed + "\n")
+                self._put(d / "max_link_width", f"{width}\n")
+        card = d
+        for f, v in (("gpu_busy_percent", "12"), ("mem_info_vram_used", str(23 << 30)),
+                     ("mem_info_vram_total", str(24 << 30)), ("mem_info_gtt_used", str(20 << 20)),
+                     ("mem_info_gtt_total", str(176 << 30)), ("mem_info_vram_vendor", "samsung"),
+                     ("product_name", "AMD Radeon RX 7900 XTX"),
+                     ("current_link_speed", "16.0 GT/s PCIe"), ("current_link_width", "16"),
+                     ("hwmon/hwmon7/temp1_input", "43000"), ("hwmon/hwmon7/power1_average", "9000000"),
+                     ("hwmon/hwmon7/power1_cap", "339000000")):
+            self._put(card / f, v + "\n")
+
+        # Thunderbolt NHI sibling (0000:25:00.0/0000:26:00.0/0000:27:00.0) with driver=thunderbolt and domain0
+        nhi = hop_dirs["0000:25:00.0"] / "0000:26:00.0" / "0000:27:00.0"
+        self._put(nhi / "class", "0x0c0340\n")
+        self._put(nhi / "vendor", "0x8086\n")
+        (nhi / "domain0").mkdir(parents=True, exist_ok=True)
+        drv_dir = root / "bus/pci/drivers/thunderbolt"
+        drv_dir.mkdir(parents=True, exist_ok=True)
+        os.symlink(drv_dir, nhi / "driver")
+        if use_devlink:
+            devlink = hop_dirs["0000:26:03.0"] / "supplier:pci:0000:27:00.0"
+            devlink.mkdir(parents=True, exist_ok=True)
+            os.symlink(nhi, devlink / "supplier")
+
+        if with_tb_bus:
+            tb_dev = root / "bus/thunderbolt/devices"
+            self._put(tb_dev / "0-0/generation", tb_gen + "\n")
+            self._put(tb_dev / "0-0/uevent", f"DEVTYPE=thunderbolt_device\nUSB4_VERSION={tb_usb4_ver}\n")
+            self._put(tb_dev / "0-3/generation", tb_gen + "\n")
+            if tb_usb4_ver:
+                self._put(tb_dev / "0-3/uevent", f"DEVTYPE=thunderbolt_device\nUSB4_VERSION={tb_usb4_ver}\n")
+            if tb_speed:
+                self._put(tb_dev / "0-3/rx_speed", tb_speed + "\n")
+                self._put(tb_dev / "0-3/rx_lanes", tb_lanes + "\n")
+                self._put(tb_dev / "0-3/tx_speed", tb_speed + "\n")
+                self._put(tb_dev / "0-3/tx_lanes", tb_lanes + "\n")
+
+        dev = root / "class/drm/renderD130/device"
+        dev.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(card, dev)
+
+    def _add_apu(self, root: Path, node_num=1, render_minor=128, vram_used=256 << 20, vram_total=512 << 20,
+                 gtt_used=109 << 30, gtt_total=176 << 30, with_uma=True):
+        """Add a built-in AMD APU (Gorgon Halo style) under 0000:00:08.1 -> 0000:49:00.0."""
+        nodes = root / "class/kfd/kfd/topology/nodes"
+        if not (nodes / "0/properties").exists():
+            self._put(nodes / "0/properties", "cpu_cores_count 32\nsimd_count 0\ngfx_target_version 0\n")
+        self._put(nodes / f"{node_num}/properties",
+                  f"simd_count 80\ngfx_target_version 110501\ndrm_render_minor {render_minor}\n")
+        self._put(nodes / f"{node_num}/mem_banks/0/properties", f"heap_type 1\nsize_in_bytes {gtt_total}\n")
+        bridge = root / "devices/pci0000:00/0000:00:08.1"
+        self._put(bridge / "vendor", "0x1022\n")
+        self._put(bridge / "class", "0x060400\n")
+        self._put(bridge / "max_link_speed", "16.0 GT/s PCIe\n")
+        self._put(bridge / "max_link_width", "16\n")
+        card = bridge / "0000:49:00.0"
+        for f, v in (("vendor", "0x1002"), ("device", "0x1586"), ("class", "0x038000"),
+                     ("max_link_speed", "16.0 GT/s PCIe"), ("max_link_width", "16"),
+                     ("current_link_speed", "16.0 GT/s PCIe"), ("current_link_width", "16"),
+                     ("gpu_busy_percent", "5"),
+                     ("mem_info_vram_used", str(vram_used)), ("mem_info_vram_total", str(vram_total)),
+                     ("mem_info_gtt_used", str(gtt_used)), ("mem_info_gtt_total", str(gtt_total)),
+                     ("hwmon/hwmon6/temp1_input", "36000"), ("hwmon/hwmon6/power1_average", "30000000")):
+            self._put(card / f, v + "\n")
+        if with_uma:
+            self._put(card / "uma/carveout", "0\n")
+        dev = root / f"class/drm/renderD{render_minor}/device"
+        dev.parent.mkdir(parents=True, exist_ok=True)
+        os.symlink(card, dev)
+
+    @unittest.skipIf(os.name == "nt", "sysfs PCI paths use colons")
+    def test_tb5_tunnel_hops_skipped_reports_real_pcie_and_tb_gen(self):
+        """Sun's TB5 eGPU: placeholder 2.5 GT/s on 26:03.0 and 39:00.0 are skipped; real Gen4 x4 + TB5 reported."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            self._build_tb_sysfs(Path(d))
+            r = T._Amd(0, sysfs=d).read()
+            self.assertEqual((r["pcie_gen"], r["pcie_gen_max"], r["pcie_own_gen"], r["pcie_width"], r["pcie_path"]),
+                             (4, 4, 4, 4, "6/6"))
+            self.assertTrue(r["pcie_tb"])
+            self.assertEqual(r["pcie_tb_gen"], 5)
+            self.assertNotIn("integrated", r)
+            # discrete card with GTT present must NOT add GTT into VRAM
+            self.assertEqual((r["mem_used"], r["mem_total"]), (23 << 30, 24 << 30))
+
+    @unittest.skipIf(os.name == "nt", "sysfs PCI paths use colons")
+    def test_tb4_tb3_and_unreadable_tb_bus(self):
+        import tempfile
+        for label, kw, want in (
+            ("tb4", {"tb_gen": "4", "tb_usb4_ver": "1.0", "tb_speed": "20.0 Gb/s", "tb_lanes": "2"}, 4),
+            ("tb3", {"tb_gen": "3", "tb_usb4_ver": "", "tb_speed": "20.0 Gb/s", "tb_lanes": "2"}, 3),
+            ("no_bus", {"with_tb_bus": False}, None),
+            ("sibling_fallback", {"use_devlink": False}, 5),
+        ):
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as d:
+                self._build_tb_sysfs(Path(d), **kw)
+                r = T._Amd(0, sysfs=d).read()
+                self.assertEqual((r["pcie_gen"], r["pcie_width"], r["pcie_tb"], r["pcie_tb_gen"]),
+                                 (4, 4, True, want))
+
+    @unittest.skipIf(os.name == "nt", "sysfs PCI paths use colons")
+    def test_gen3_bottleneck_still_caught_behind_tb_tunnel(self):
+        """A real Gen3 root port or Gen3 dock slot behind a TB tunnel is still reported as Gen3."""
+        import tempfile
+        for where, kw in (("root_port", {"root_speed": "8.0 GT/s PCIe"}),
+                          ("dock_slot", {"slot_speed": "8.0 GT/s PCIe"})):
+            with self.subTest(where=where), tempfile.TemporaryDirectory() as d:
+                self._build_tb_sysfs(Path(d), **kw)
+                r = T._Amd(0, sysfs=d).read()
+                self.assertEqual((r["pcie_gen"], r["pcie_gen_max"], r["pcie_own_gen"], r["pcie_width"]),
+                                 (3, 3, 4, 4))
+                self.assertEqual((r["pcie_tb"], r["pcie_tb_gen"]), (True, 5))
+
+    @unittest.skipIf(os.name == "nt", "sysfs PCI paths use colons")
+    def test_incomplete_walk_falls_back_to_own_link(self):
+        """An unreadable real hop leaves the walk incomplete: falls back to the card's own negotiated link."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            self._build_tb_sysfs(Path(d), slot_speed="8.0 GT/s PCIe", drop_hop_speed="0000:00:03.2")
+            r = T._Amd(0, sysfs=d).read()
+            self.assertEqual((r["pcie_gen"], r["pcie_width"], r["pcie_path"]), (4, 16, "5/6"))
+            self.assertTrue(r["pcie_tb"])
+
+    @unittest.skipIf(os.name == "nt", "sysfs PCI paths use colons")
+    def test_apu_counts_gtt_and_reports_built_in(self):
+        """Built-in Gorgon Halo APU: counts VRAM + GTT shared memory and reports integrated (no PCIe link)."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            self._add_apu(Path(d))
+            a = T._Amd(0, sysfs=d)
+            r = a.read()
+            self.assertTrue(r["integrated"])
+            self.assertEqual((r["mem_used"], r["mem_total"]), ((256 << 20) + (109 << 30), (512 << 20) + (176 << 30)))
+            self.assertIsNone(r["pcie_gen"])
+            self.assertIsNone(r["pcie_gen_max"])
+            self.assertIsNone(r["pcie_width"])
+            self.assertIsNone(r["pcie_path"])
+            self.assertEqual(a.name(), "AMD Radeon (gfx1151)")
+
+    @unittest.skipIf(os.name == "nt", "sysfs PCI paths use colons")
+    def test_multi_gpu_apu_plus_tb5_egpu_totals_and_link(self):
+        """Sun's split: GPU 0 = built-in APU (GTT), GPU 1 = TB5 RX 7900 XTX. Totals add up; top-level link = TB5."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            # GPU 0 = APU (node 1), GPU 1 = TB5 XTX (node 2)
+            self._build_tb_sysfs(root)
+            # shift TB XTX from KFD node 1 to node 2, put APU at node 1
+            nodes = root / "class/kfd/kfd/topology/nodes"
+            shutil.move(str(nodes / "1"), str(nodes / "2"))
+            self._add_apu(root, node_num=1, render_minor=128)
+            with mock.patch.object(T, "SYSFS", d), \
+                    mock.patch.object(T, "_reader", side_effect=AssertionError("NVML for AMD")):
+                t = T.Telemetry(gpu_indices=[0, 1], amd=True, start=False)
+                s = t.sample()
+            self.assertEqual(t.static["gpu_backend"], "hip")
+            self.assertEqual(s["gpu_mem_total"], (512 << 20) + (176 << 30) + (24 << 30))
+            self.assertEqual(s["gpu_mem_used"], (256 << 20) + (109 << 30) + (23 << 30))
+            self.assertTrue(s["gpus"][0]["integrated"])
+            self.assertIsNone(s["gpus"][0]["pcie_gen"])
+            self.assertNotIn("integrated", s["gpus"][1])
+            self.assertEqual((s["gpus"][1]["pcie_tb"], s["gpus"][1]["pcie_tb_gen"],
+                              s["gpus"][1]["pcie_gen"], s["gpus"][1]["pcie_width"]), (True, 5, 4, 4))
+            # top-level summary inherits the discrete card's TB5 link instead of None from the APU
+            self.assertEqual((s["gpu_pcie_tb"], s["gpu_pcie_tb_gen"], s["gpu_pcie_gen"], s["gpu_pcie_width"]),
+                             (True, 5, 4, 4))
+            self.assertNotIn("gpu_integrated", s)
+
+    def test_amdgpu_ids_lookup(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            ids = root / "amdgpu.ids"
+            self._put(ids, "# comment\n744C,\tC8,\tAMD Radeon RX 7900 XTX\n1586,\tC1,\tRadeon 8060S Graphics\n")
+            xtx = root / "xtx"
+            self._put(xtx / "device", "0x744c\n")
+            self._put(xtx / "revision", "0xc8\n")
+            self.assertEqual(T._amdgpu_id_name(str(xtx), (str(ids),)), "AMD Radeon RX 7900 XTX")
+            halo = root / "halo"
+            self._put(halo / "device", "0x1586\n")
+            self._put(halo / "revision", "0xc1\n")
+            self.assertEqual(T._amdgpu_id_name(str(halo), (str(ids),)), "AMD Radeon 8060S Graphics")
+            self.assertIsNone(T._amdgpu_id_name(str(root / "missing"), (str(ids),)))
 
 
 class AmdWindows(unittest.TestCase):

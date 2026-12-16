@@ -1,5 +1,6 @@
-# Every push and pull request: the Python tests (server, installer, tools) and the AMD build's CUDA-name check - no GPU
-# needed. The engine's CUDA build and its GPU tests run on the maintainers' V100s before a merge (CONTRIBUTING.md).
+# Every push and pull request: the Python tests (server, installer, tools), the AMD build's CUDA-name check and the
+# DeepSeek MXFP4 CPU tier tests - no GPU needed. The engine's CUDA build and its GPU tests run on the maintainers'
+# V100s before a merge (CONTRIBUTING.md).
 name: tests
 
 on:
@@ -11,18 +12,63 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      qwen4_emu: ${{ steps.check.outputs.qwen4_emu }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          sparse-checkout: VERSION
+      - name: Check whether Qwen4 GPU emulation tests are needed
+        id: check
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "qwen4_emu=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref }}" = "refs/heads/main" ]; then
+            echo "qwen4_emu=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE="HEAD^1"
+          else
+            BEFORE="${{ github.event.before }}"
+            if [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ]; then
+              BASE="$BEFORE"
+            else
+              echo "qwen4_emu=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          if ! git rev-parse --verify "${BASE}^{commit}" >/dev/null 2>&1; then
+            echo "qwen4_emu=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git diff --name-only "$BASE" HEAD | grep -qE '^(src/qwen4moe/|tests/qwen4moe/|cmake/qwen4moe\.cmake|CMakeLists\.txt|tools/qwen4/|third_party/ggml/ggml-common\.h|\.github/workflows/tests\.yml)'; then
+            echo "qwen4_emu=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "qwen4_emu=false" >> "$GITHUB_OUTPUT"
+          fi
+
   python:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      # llama.cpp's gguf-py at the commit the installer pins (setup.py LLAMA_CPP_COMMIT), where tools/_paths.py looks
+      # llama.cpp's gguf-py at the commit the installer pins (setup.py LLAMA_CPP_COMMIT), where tools/_paths.py looks;
+      # its tools/mtmd for the picture reader's patch tests (tools/test_inkling2v_patch.py)
       - uses: actions/checkout@v4
         with:
           repository: ggml-org/llama.cpp
           ref: 3cf03257f219afbe7334045ff7c6a06ac68c627d
           path: third_party/llama.cpp
-          sparse-checkout: gguf-py
+          sparse-checkout: |
+            gguf-py
+            tools/mtmd
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -31,19 +77,281 @@ jobs:
         run: |
           python -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet numpy jinja2 regex pyyaml tqdm psutil 'jsonschema>=4.18,<5'
-      - name: The AMD build's CUDA names all mapped (include/strata/hip_compat)
+      - name: The AMD build's CUDA names all mapped (include/maya/hip_compat)
         run: '"$RUNNER_TEMP/venv/bin/python" tools/check_hip_compat.py'
       - name: GLM memory policy and RAM planner (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/glm_memory_test.cpp -o "$RUNNER_TEMP/glm_memory_test"
           "$RUNNER_TEMP/glm_memory_test"
+      - name: GLM MAYA_GLM_NO_REUSE boolean switch parsing (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Iinclude -Itests/glm_dsa tests/glm_dsa/glm_no_reuse_test.cpp -o "$RUNNER_TEMP/glm_no_reuse_test"
+          "$RUNNER_TEMP/glm_no_reuse_test"
+      - name: GLM multi-NUMA startup diagnostics (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Iinclude tests/glm_dsa/glm_numa_diag_test.cpp -o "$RUNNER_TEMP/glm_numa_diag_test"
+          "$RUNNER_TEMP/glm_numa_diag_test"
+      - name: GLM speculative verify-window commit invariants (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Iinclude tests/glm_dsa/glm_verify_commit_test.cpp -o "$RUNNER_TEMP/glm_verify_commit_test"
+          "$RUNNER_TEMP/glm_verify_commit_test"
       - name: DeepSeek CPU row preparation (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/ds4_cpu_prepare_rows_test.cpp -o "$RUNNER_TEMP/ds4_cpu_prepare_rows_test"
           "$RUNNER_TEMP/ds4_cpu_prepare_rows_test"
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -DDS4_CPU_PREPARE_STUB_TEST=1 tests/ds4_cpu_prepare_rows_test.cpp src/ds4/ds4_iq_cpu.cpp -o "$RUNNER_TEMP/ds4_cpu_prepare_stub_test"
           "$RUNNER_TEMP/ds4_cpu_prepare_stub_test"
+      - name: DeepSeek CPU-lane wave row-block sizing (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/ds4_lane_wave_test.cpp -o "$RUNNER_TEMP/ds4_lane_wave_test"
+          "$RUNNER_TEMP/ds4_lane_wave_test"
+      - name: DeepSeek FLy approximate verification rule (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Isrc/ds4 tests/ds4_fly_test.cpp -o "$RUNNER_TEMP/ds4_fly_test"
+          "$RUNNER_TEMP/ds4_fly_test"
+      - name: DeepSeek down_kernel PAIR dispatch and reduction check (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Isrc/ds4 tests/ds4_iq_dn_pair_test.cpp -o "$RUNNER_TEMP/ds4_iq_dn_pair_test"
+          "$RUNNER_TEMP/ds4_iq_dn_pair_test"
+      - name: Ling slot-order regression, restore-point validation, NUMA & direct-read (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread -Isrc/ling -Isrc/ds4 tests/ling_unit_test.cpp -o "$RUNNER_TEMP/ling_unit_test"
+          "$RUNNER_TEMP/ling_unit_test"
+      - name: Hy4 tensor-parallel Summer startup race (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread -DHY4_TP_HOST_ONLY tests/hy4_tp_summer_test.cpp src/hy4/hy4_tp.cpp -o "$RUNNER_TEMP/hy4_tp_summer_test"
+          "$RUNNER_TEMP/hy4_tp_summer_test"
+      - name: DS4 prefill reader NUMA core ordering (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Isrc tests/ds4_reader_cpus_test.cpp -o "$RUNNER_TEMP/ds4_reader_cpus_test"
+          "$RUNNER_TEMP/ds4_reader_cpus_test"
+      - name: HY4 TP CPU affinity intersection (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread tests/hy4_tp_affinity_test.cpp -o "$RUNNER_TEMP/hy4_tp_affinity_test"
+          "$RUNNER_TEMP/hy4_tp_affinity_test"
+      - name: DeepSeek MXFP4 CPU tiers (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -ffp-contract=off -Iinclude -pthread \
+            -ffunction-sections -fdata-sections tests/ds4_mx_fma_test.cpp src/ds4/ds4_gguf_cpu.cpp \
+            -Wl,--gc-sections -o "$RUNNER_TEMP/ds4_mx_fma_test"
+          for s in 0 1; do
+            tier=scalar
+            if [ "$s" = 1 ]; then tier=ssse3; fi
+            for f in 0 1; do
+              DS4_MX_TIER=$tier DS4_MX_SSSE3=$s DS4_MX_FAST_FMA=$f DS4_MX_FMA_UNGUARDED=0 "$RUNNER_TEMP/ds4_mx_fma_test"
+              DS4_MX_TIER=$tier DS4_MX_SSSE3=$s DS4_MX_FAST_FMA=$f DS4_MX_FMA_UNGUARDED=1 "$RUNNER_TEMP/ds4_mx_fma_test" --dispatch
+            done
+            env -u DS4_MX_FAST_FMA DS4_MX_TIER=$tier DS4_MX_SSSE3=$s DS4_MX_FMA_UNGUARDED=0 "$RUNNER_TEMP/ds4_mx_fma_test"
+            env -u DS4_MX_FAST_FMA DS4_MX_TIER=$tier DS4_MX_SSSE3=$s DS4_MX_FMA_UNGUARDED=1 "$RUNNER_TEMP/ds4_mx_fma_test" --dispatch
+          done
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -ffp-contract=off -Iinclude -pthread \
+            -ffunction-sections -fdata-sections tests/ds4_mx_ssse3_test.cpp src/ds4/ds4_gguf_cpu.cpp \
+            -Wl,--gc-sections -o "$RUNNER_TEMP/ds4_mx_ssse3_test"
+          # the runner's CPU has SSSE3: a 77 (no SSSE3) must fail here, not pass for a skipped run
+          grep -q ssse3 /proc/cpuinfo
+          "$RUNNER_TEMP/ds4_mx_ssse3_test"
+          DS4_MX_SSSE3=1 DS4_MX_FAST_FMA=1 "$RUNNER_TEMP/ds4_mx_ssse3_test"
+          # the AVX1 tier (the runner's CPU has AVX: the SSSE3 test above covers its rows too); a 77 must fail here as well
+          grep -qw avx /proc/cpuinfo
+          DS4_MX_TIER=avx1 DS4_MX_SSSE3=0 DS4_MX_FAST_FMA=1 DS4_MX_FMA_UNGUARDED=1 "$RUNNER_TEMP/ds4_mx_fma_test" --require-avx1
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -ffp-contract=off tests/ds4_mx_ro_test.cpp \
+            -o "$RUNNER_TEMP/ds4_mx_ro_test"
+          "$RUNNER_TEMP/ds4_mx_ro_test" 4000000
+      - name: Hy4 CPU lane small-batch dispatch plan (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_lane_plan_test.cpp -o "$RUNNER_TEMP/hy4_lane_plan_test"
+          "$RUNNER_TEMP/hy4_lane_plan_test"
+      - name: Hy4 load-time --cpu-threads bounding (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_load_threads_test.cpp -o "$RUNNER_TEMP/hy4_load_threads_test"
+          "$RUNNER_TEMP/hy4_load_threads_test"
+      - name: Hy4 CPU lane concurrent callers (Ling 2-GPU stage_worker race, CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Wno-unused-result -pthread -ffunction-sections -fdata-sections -Wl,--gc-sections -DMAYA_DS4_IQ_ONLY -DDS4_IQ_MIN_FORMS -Iinclude -Isrc/hy4 -Ithird_party/ggml tests/hy4_lane_concurrent_test.cpp src/hy4/hy4_lane.cpp src/kernels/cpu/pool.cpp src/platform/memory.cpp -o "$RUNNER_TEMP/hy4_lane_concurrent_test"
+          "$RUNNER_TEMP/hy4_lane_concurrent_test"
+      - name: Hy4 TP partial-layer FFN0 overlap policy (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_tp_ffn0_test.cpp -o "$RUNNER_TEMP/hy4_tp_ffn0_test"
+          "$RUNNER_TEMP/hy4_tp_ffn0_test"
+      - name: HY4 TP stage-slot capacity clamping and pass splitting (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_tp_stage_slots_test.cpp -o "$RUNNER_TEMP/hy4_tp_stage_slots_test"
+          "$RUNNER_TEMP/hy4_tp_stage_slots_test"
+      - name: HY4 TP stage-slot partial-miss reuse (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_stage_reuse_test.cpp -o "$RUNNER_TEMP/hy4_stage_reuse_test"
+          "$RUNNER_TEMP/hy4_stage_reuse_test"
+      - name: HY4 TP pinned expert DMA coalescing (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_tp_pstream_test.cpp -o "$RUNNER_TEMP/hy4_tp_pstream_test"
+          "$RUNNER_TEMP/hy4_tp_pstream_test"
+      - name: HY4 TP dynamic hot-swap planning and ownership invariants (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/hy4_tp_hot_test.cpp -o "$RUNNER_TEMP/hy4_tp_hot_test"
+          "$RUNNER_TEMP/hy4_tp_hot_test"
       - name: Server tests
-        run: '"$RUNNER_TEMP/venv/bin/python" -m unittest discover -s serve -p "test_*.py" -t .'
+        # run test modules in parallel across 4 workers with isolated TMPDIR/HOME and per-module timeout
+        timeout-minutes: 14
+        run: |
+          cat > "$RUNNER_TEMP/run_parallel_tests.py" <<'PYEOF'
+          import concurrent.futures, glob, os, subprocess, sys, tempfile, time
+
+          suite_dir = sys.argv[1]
+          workers = int(sys.argv[2]) if len(sys.argv) > 2 else 4
+          top_dir = sys.argv[3] if len(sys.argv) > 3 else None
+          files = sorted(glob.glob(os.path.join(suite_dir, "test_*.py")))
+          if not files:
+              print(f"No tests found in {suite_dir}", file=sys.stderr)
+              sys.exit(1)
+
+          def run_one(path):
+              fname = os.path.basename(path)
+              label = os.path.splitext(path)[0].replace(os.sep, ".")
+              cmd = [sys.executable, "-X", "faulthandler", "-m", "unittest", "discover", "-s", suite_dir, "-p", fname]
+              if top_dir:
+                  cmd += ["-t", top_dir]
+              t0 = time.monotonic()
+              with tempfile.TemporaryDirectory(prefix="maya-test-") as td:
+                  env = dict(os.environ, TMPDIR=td, TEMP=td, TMP=td, HOME=td)
+                  try:
+                      r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600)
+                      rc = 0 if (r.returncode == 5 and "NO TESTS RAN" in r.stderr) else r.returncode
+                      return label, rc, time.monotonic() - t0, r.stdout, r.stderr
+                  except subprocess.TimeoutExpired as e:
+                      out = (e.stdout or b"").decode("utf-8", "replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+                      err = (e.stderr or b"").decode("utf-8", "replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
+                      return label, 124, time.monotonic() - t0, out, err + "\nTIMEOUT after 600s\n"
+
+          t_all = time.monotonic()
+          failed = []
+          with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+              for label, rc, dt, out, err in ex.map(run_one, files):
+                  status = "ok" if rc == 0 else f"FAIL (rc={rc})"
+                  print(f"{label:45s} {status:14s} {dt:6.1f}s", flush=True)
+                  if rc != 0:
+                      failed.append((label, rc, out, err))
+          print(f"\n{suite_dir}: {len(files)} modules, {len(failed)} failed in {time.monotonic() - t_all:.1f}s", flush=True)
+          for label, rc, out, err in failed:
+              print(f"\n=== FAIL {label} (rc={rc}) ===", flush=True)
+              if out:
+                  print(out[-4000:], flush=True)
+              if err:
+                  print(err[-8000:], flush=True)
+          sys.exit(1 if failed else 0)
+          PYEOF
+          "$RUNNER_TEMP/venv/bin/python" "$RUNNER_TEMP/run_parallel_tests.py" serve 4 .
       - name: Installer and tools tests
-        run: '"$RUNNER_TEMP/venv/bin/python" -m unittest discover -s tools -p "test_*.py"'
+        timeout-minutes: 10
+        run: '"$RUNNER_TEMP/venv/bin/python" "$RUNNER_TEMP/run_parallel_tests.py" tools 4'
+
+  # The Qwen4 MoE engine (src/qwen4moe) on the CPU: build ONLY the engine and its CPU unit tests
+  # (Q4_CI_EMU_TESTS=0 skips compiling the CPU-emulated GPU tests here; they run in qwen4moe-emu below),
+  # run CPU ctest in parallel, then the serve contract and the clean-room guard.
+  qwen4moe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build tools (ccache, ninja)
+        run: |
+          pkgs=""
+          command -v ccache >/dev/null 2>&1 || pkgs="$pkgs ccache"
+          command -v ninja >/dev/null 2>&1 || pkgs="$pkgs ninja-build"
+          if [ -n "$pkgs" ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends $pkgs >/dev/null
+          fi
+          mkdir -p "$HOME/.cache/ccache"
+          ccache --set-config=max_size=1G
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-q4-cpu-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            ccache-q4-cpu-${{ runner.os }}-
+      - name: Tiny Qwen4 models
+        run: |
+          python -m pip install --quiet numpy
+          python tools/qwen4/make_tiny_gguf.py --out bench/qwen4moe --variant all --check tests/qwen4moe/tiny_manifest.json
+      - name: Build and engine tests (CPU)
+        id: build
+        env:
+          Q4_CI_TEST: "1"
+          Q4_CI_JOBS: "4"
+          Q4_CI_EMU_TESTS: "0"
+          Q4_CI_CCACHE: "1"
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_NOHASHDIR: "true"
+          # no llama-quantize here: the 15 quantised tiny copies are made and tested on the test PCs
+          Q4_TINY_OPTIONAL: "1"
+        run: |
+          bash tools/qwen4/ci/build_backend.sh cpu - "$RUNNER_TEMP/build-q4"
+          ccache --show-stats || true
+      - name: Serve contract on the built engine
+        if: ${{ !cancelled() && steps.build.outputs.engine != '' }}
+        timeout-minutes: 10
+        env:
+          MAYA_TEST_Q4_ENGINE: ${{ steps.build.outputs.engine }}
+          MAYA_TEST_Q4_GGUF: ${{ github.workspace }}/bench/qwen4moe/q4tiny-full.gguf
+        run: python -m unittest serve.test_qwen4moe_contract serve.test_qwen4moe_cli serve.test_qwen4moe_multi -v
+      - name: Clean-room guard
+        if: ${{ !cancelled() }}
+        run: python tools/check_qwen4moe_clean.py
+
+  # CPU-emulated GPU kernel and backend tests (q4_gpu_test_*_w16/32/64), split one job per sub-group width and
+  # gated on Qwen4/CMake/workflow changes for PRs (always runs on push to main and workflow_dispatch).
+  qwen4moe-emu:
+    needs: changes
+    if: ${{ (!github.event.repository.private || github.event_name == 'workflow_dispatch') && needs.changes.outputs.qwen4_emu == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        width: [16, 32, 64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build tools (ccache, ninja)
+        run: |
+          pkgs=""
+          command -v ccache >/dev/null 2>&1 || pkgs="$pkgs ccache"
+          command -v ninja >/dev/null 2>&1 || pkgs="$pkgs ninja-build"
+          if [ -n "$pkgs" ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends $pkgs >/dev/null
+          fi
+          mkdir -p "$HOME/.cache/ccache"
+          ccache --set-config=max_size=2G
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-q4-emu-w${{ matrix.width }}-${{ runner.os }}-${{ github.sha }}
+          restore-keys: |
+            ccache-q4-emu-w${{ matrix.width }}-${{ runner.os }}-
+      - name: Tiny Qwen4 models
+        run: |
+          python -m pip install --quiet numpy
+          python tools/qwen4/make_tiny_gguf.py --out bench/qwen4moe --variant all --check tests/qwen4moe/tiny_manifest.json
+      - name: Build emulated GPU tests (width ${{ matrix.width }})
+        env:
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_NOHASHDIR: "true"
+        run: |
+          GEN=()
+          command -v ninja >/dev/null 2>&1 && GEN=(-G Ninja)
+          cmake -S . -B "$RUNNER_TEMP/build-emu" "${GEN[@]}" -DCMAKE_BUILD_TYPE=Release \
+            -DMAYA_QWEN4MOE_ONLY=ON -DMAYA_BUILD_TESTS=ON -DQ4_BUILD_CPU_TESTS=OFF \
+            -DQ4_EMU_WIDTHS=${{ matrix.width }} -DQ4_VERSION=0.1.0-ci \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build "$RUNNER_TEMP/build-emu" --parallel 4
+          ccache --show-stats || true
+      - name: Run emulated GPU tests (width ${{ matrix.width }})
+        env:
+          Q4_TINY_OPTIONAL: "1"
+        run: |
+          ctest --test-dir "$RUNNER_TEMP/build-emu" -R '^q4_gpu_test_.*_w${{ matrix.width }}$' \
+            --parallel 4 --timeout 900 --no-tests=error --output-on-failure

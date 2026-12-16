@@ -21,3 +21,7 @@
 - [ ] Builds on the platform I tested
 - [ ] The tests I touched pass
 - [ ] Docs updated where a setting or behaviour changed
+
+## Qwen4 engine contributions
+
+Opening or updating a pull request that changes a file in the Qwen4 engine's paths means you agree to the Qwen4 engine contribution terms (see CONTRIBUTING.md); the rest of Project Maya stays MIT.

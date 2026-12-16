@@ -1,8 +1,9 @@
 // src/kernels/cpu/iq3v_rows.cpp - the CPU lane's IQ3_XXS and IQ4_XS rows, second generation, and the rows of its 4-bit
 // IQ2_XXS copies (Q4X): ggml-cpu's dot to the bit, faster.  ds4_iq_cpu.cpp checks each form against ggml-cpu's dot and
 // takes the fastest this CPU runs (own(): g_iq3v / g_iq4v; iq_cpu_q4x_ok: g_q4xv).  Built for the baseline x86-64
-// with each function's instruction set its own (GCC / Clang target attributes; MSVC: /arch:AVX2 on this file), so a
-// form runs only where the caller found the CPU takes it.
+// with each function's instruction set its own (GCC / Clang target attributes; MSVC: /arch:AVX2 on this file, and the
+// AVX-512 forms in iq3v_rows_z.cpp under /arch:AVX512 - IQ3V_PART below), so a form runs only where the caller found
+// the CPU takes it.
 //
 // The arithmetic is ggml's: per block the same exact int32 lanes (lane l: every 32-value chunk's values 4 l .. 4 l + 3
 // times the chunk's scale), then fma(d_x d_y, lanes, acc) block by block and hsum_float_8 times the format's constant
@@ -24,7 +25,7 @@
 // choice is time only.  No Q8_K activation holds -128 (ggml's quantizer: -127 .. 127), so negating by vpsignb or a
 // masked subtract never wraps differently from ggml's.
 
-#include "strata/kernels/cpu/iq3v_rows.hpp"
+#include "maya/kernels/cpu/iq3v_rows.hpp"
 
 #if defined(__x86_64__) || defined(_M_X64)
 #define GGML_COMMON_DECL_CPP
@@ -51,13 +52,23 @@
      (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 11))
 #define IQ3V_AVXVNNI 1
 #endif
+// MSVC's /arch is a file's (#1235), as in iq2v_rows.cpp: on MSVC (CMake: MAYA_IQV_SPLIT) this file holds the AVX2 forms
+// and the dispatch (part 1), and iq3v_rows_z.cpp compiles the AVX-512 forms alone under /arch:AVX512 (part 2, pass_z).
+// GCC / Clang: one file, each function's own target attribute (part 0) - the same code as before.
+#if !defined(IQ3V_PART)
+#if defined(MAYA_IQV_SPLIT)
+#define IQ3V_PART 1
+#else
+#define IQ3V_PART 0
+#endif
+#endif
 #if defined(_MSC_VER)
 #define IQ3V_FI __forceinline
 #else
 #define IQ3V_FI inline __attribute__((always_inline))
 #endif
 
-namespace strata::kernels::cpu::iq3v {
+namespace maya::kernels::cpu::iq3v {
 namespace {
 inline float h2f(uint16_t h) {   // F16 -> F32, exactly
     const uint32_t s = (uint32_t) (h & 0x8000u) << 16, e = (h >> 10) & 0x1fu, m = h & 0x3ffu;
@@ -156,6 +167,42 @@ const Codes& codes() {
     return c;
 }
 
+// IQ3_S grid entries hold four odd values in {1, 3, 5, 7, 9, 11, 13, 15} (<= 15): each pair of bytes packs into one
+// byte's two 4-bit nibbles (two 512-byte tables, 8 zmm each), so 4 vpermi2b look up all 64 indices of a block at once.
+struct Nibs3S {
+    alignas(64) uint8_t a[512];
+    alignas(64) uint8_t b[512];
+    alignas(64) int16_t s512[16][32];
+    alignas(64) uint8_t pat[4][64];
+    bool ok = true;
+    Nibs3S() {
+        for (int i = 0; i < 512; ++i) {
+            const uint32_t g = iq3s_grid[i];
+            const unsigned b0 = g & 255u, b1 = (g >> 8) & 255u, b2 = (g >> 16) & 255u, b3 = (g >> 24) & 255u;
+            if ((b0 | b1 | b2 | b3) > 15u) ok = false;
+            a[i] = (uint8_t) ((b0 & 15u) | ((b1 & 15u) << 4));
+            b[i] = (uint8_t) ((b2 & 15u) | ((b3 & 15u) << 4));
+        }
+        for (int s = 0; s < 16; ++s) {
+            const int16_t v = (int16_t) (2 * s + 1);
+            for (int k = 0; k < 32; ++k) s512[s][k] = v;
+        }
+        for (int p = 0; p < 4; ++p)
+            for (int k = 0; k < 16; ++k) {
+                const uint8_t idx = (uint8_t) (16 * p + k);
+                pat[p][4 * k + 0] = idx;
+                pat[p][4 * k + 1] = idx;
+                pat[p][4 * k + 2] = (uint8_t) (64 + idx);
+                pat[p][4 * k + 3] = (uint8_t) (64 + idx);
+            }
+    }
+};
+const Nibs3S& nibs3s() {
+    static const Nibs3S n;
+    return n;
+}
+
+#if IQ3V_PART != 2
 #define IQ3A_NS a2
 #define IQ3A_ATTR IQX_TARGET("avx2,fma")
 #define IQ3A_VNNI 0
@@ -166,8 +213,10 @@ const Codes& codes() {
 #define IQ3A_VNNI 1
 #include "iq3v_avx2.inc"
 #endif
+#endif
 
 // ---- the AVX-512 forms
+#if IQ3V_PART != 1
 #define IQ3V_Z IQX_TARGET("avx512f,avx512bw,avx512vl,avx512dq,avx512vbmi,avx512bitalg,avx512vnni,avx2,fma")
 IQ3V_Z IQ3V_FI __m512i lookup4(const __m512i* T, __m512i idx) {   // the codes of 32 word indices (0 .. 255)
     __m512i r[4];
@@ -335,14 +384,133 @@ IQ3V_Z void rowsqz(const uint8_t* w, size_t rb, int nb, const block_q8_K* const*
         for (int t = 0; t < NT; ++t) out[t][r - r0] = 0.125f * hsum_ggml(accf[t]);
     }
 }
+IQ3V_Z IQ3V_FI __m512i lookup_b512(const __m512i T[8], __m512i qs, __mmask64 m7, __mmask64 m8) {
+    const __m512i p0 = _mm512_permutex2var_epi8(T[0], qs, T[1]);
+    const __m512i p1 = _mm512_permutex2var_epi8(T[2], qs, T[3]);
+    const __m512i p2 = _mm512_permutex2var_epi8(T[4], qs, T[5]);
+    const __m512i p3 = _mm512_permutex2var_epi8(T[6], qs, T[7]);
+    return _mm512_mask_blend_epi8(m8, _mm512_mask_blend_epi8(m7, p0, p1), _mm512_mask_blend_epi8(m7, p2, p3));
+}
+// IQ3_S: all 64 indices looked up in 8 vpermi2b (two 512B nibble tables, 1 block ahead), expanded to 64 unsigned
+// weights per chunk pair by 1 vpermi2b + shift + ternlog + and, scales via masked L1 load, vpdpwssd.
+template <int NT>
+IQ3V_Z void rows3sz(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0, int r1) {
+    const Nibs3S& ns = nibs3s();
+    __m512i TA[8], TB[8];
+    for (int j = 0; j < 8; ++j) {
+        TA[j] = _mm512_load_si512((const void*) (ns.a + 64 * j));
+        TB[j] = _mm512_load_si512((const void*) (ns.b + 64 * j));
+    }
+    const __m512i pat[4] = {
+        _mm512_load_si512((const void*) ns.pat[0]), _mm512_load_si512((const void*) ns.pat[1]),
+        _mm512_load_si512((const void*) ns.pat[2]), _mm512_load_si512((const void*) ns.pat[3]),
+    };
+    const __m512i m00ff = _mm512_set1_epi16(0x00FF);
+    const __m512i k0f = _mm512_set1_epi8(0x0F);
+    const __m512i zero = _mm512_setzero_si512();
+    const uint8_t* blk = w + (size_t) r0 * rb;
+    const long long nbt = (long long) (r1 - r0) * nb;
+    if (nbt <= 0) return;
+    constexpr size_t BB = sizeof(block_iq3_s);
+    __m512i nva, nvb;
+    {
+        const __m512i qs = _mm512_loadu_si512((const void*) (blk + 2));
+        const __mmask64 m7 = _mm512_movepi8_mask(qs);
+        uint64_t qh64;
+        std::memcpy(&qh64, blk + 2 + QK_K / 4, 8);
+        const __mmask64 m8 = _cvtu64_mask64(qh64);
+        nva = lookup_b512(TA, qs, m7, m8);
+        nvb = lookup_b512(TB, qs, m7, m8);
+    }
+    __m256 accf[NT];
+    for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
+    int i = 0, r = 0;
+    for (long long b = 0; b < nbt; ++b, blk += BB) {
+        const __m512i va = nva, vb = nvb;
+        if (b + 1 < nbt) {
+            const uint8_t* nbp = blk + BB;
+            const __m512i qs = _mm512_loadu_si512((const void*) (nbp + 2));
+            const __mmask64 m7 = _mm512_movepi8_mask(qs);
+            uint64_t qh64;
+            std::memcpy(&qh64, nbp + 2 + QK_K / 4, 8);
+            const __mmask64 m8 = _cvtu64_mask64(qh64);
+            nva = lookup_b512(TA, qs, m7, m8);
+            nvb = lookup_b512(TB, qs, m7, m8);
+        }
+        const uint8_t* signs = blk + 2 + QK_K / 4 + QK_K / 32;
+        const uint8_t* scales = blk + 2 + QK_K / 4 + QK_K / 32 + QK_K / 8;
+        __m512i acc[NT];
+        for (int t = 0; t < NT; ++t) acc[t] = _mm512_setzero_si512();
+        for (int p = 0; p < 4; ++p) {
+            const __m512i packed = _mm512_permutex2var_epi8(va, pat[p], vb);
+            const __m512i sh = _mm512_srli_epi16(packed, 4);
+            const __m512i g = _mm512_and_si512(_mm512_ternarylogic_epi32(packed, sh, m00ff, 0xE4), k0f);
+            uint64_t sm;
+            std::memcpy(&sm, signs + 8 * p, 8);
+            const __mmask64 m = _cvtu64_mask64(sm);
+            const int sc = scales[p];
+            const __m512i S = _mm512_mask_loadu_epi16(
+                _mm512_load_si512((const void*) ns.s512[sc & 0xF]), (__mmask32) 0xFFFF0000u,
+                (const void*) ns.s512[sc >> 4]);
+            for (int t = 0; t < NT; ++t) {
+                const __m512i q8 = _mm512_loadu_si512(y[t][i].qs + 64 * p);
+                const __m512i d = _mm512_maddubs_epi16(g, _mm512_mask_sub_epi8(q8, m, zero, q8));
+                acc[t] = _mm512_dpwssd_epi32(acc[t], d, S);
+            }
+        }
+        const float dx = h2f((uint16_t) (blk[0] | (blk[1] << 8)));
+        for (int t = 0; t < NT; ++t)
+            accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(fold(acc[t])), accf[t]);
+        if (++i == nb) {
+            for (int t = 0; t < NT; ++t) {
+                out[t][r] = hsum_ggml(accf[t]);
+                accf[t] = _mm256_setzero_ps();
+            }
+            i = 0;
+            ++r;
+        }
+    }
+}
 #undef IQ3V_Z
+#endif  // IQ3V_PART != 1
+
+#if IQ3V_PART == 2
+}  // namespace
+template <int NT>
+void pass_zt(int f, const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* o, int r0, int r1) {
+    if (f == 0) rows3z<NT>(w, rb, nb, y, o, r0, r1);
+    else if (f == 1) rows4z<NT>(w, rb, nb, y, o, r0, r1);
+    else if (f == 2) rowsqz<NT>(w, rb, nb, y, o, r0, r1);
+    else rows3sz<NT>(w, rb, nb, y, o, r0, r1);
+}
+// the AVX-512 forms' rows for part 1's pass (format f: 0 IQ3_XXS form 5, 1 IQ4_XS form 3, 2 Q4X form 3), nt 1-4 tokens
+void pass_z(int f, int nt, const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* o, int r0,
+            int r1) {
+    switch (nt) {
+        case 1: pass_zt<1>(f, w, rb, nb, y, o, r0, r1); break;
+        case 2: pass_zt<2>(f, w, rb, nb, y, o, r0, r1); break;
+        case 3: pass_zt<3>(f, w, rb, nb, y, o, r0, r1); break;
+        default: pass_zt<4>(f, w, rb, nb, y, o, r0, r1); break;
+    }
+}
+}  // namespace maya::kernels::cpu::iq3v
+#else
+#if IQ3V_PART == 1
+}  // namespace
+void pass_z(int f, int nt, const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* o, int r0,
+            int r1);   // (iq3v_rows_z.cpp)
+namespace {
+#define IQ3V_ZROWS(fn) pass_z(f, NT, w, rb, nb, y, o, r0, r1)
+#else
+#define IQ3V_ZROWS(fn) fn<NT>(w, rb, nb, y, o, r0, r1)
+#endif
 
 // rows [r0, r1) of format f (0 IQ3_XXS, 1 IQ4_XS, 2 Q4X), form v, NT tokens
 template <int NT>
 void pass(int f, int v, const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* o, int r0, int r1) {
     if (f == 0) {
         switch (v) {
-            case 5: return rows3z<NT>(w, rb, nb, y, o, r0, r1);
+            case 5: return IQ3V_ZROWS(rows3z);
 #if defined(IQ3V_AVXVNNI)
             case 2: return a2v::rows3g<NT>(w, rb, nb, y, o, r0, r1);
             case 4: return a2v::rows3b<NT>(w, rb, nb, y, o, r0, r1);
@@ -352,13 +520,17 @@ void pass(int f, int v, const uint8_t* w, size_t rb, int nb, const block_q8_K* c
         }
     }
     if (f == 1) {
-        if (v == 3) return rows4z<NT>(w, rb, nb, y, o, r0, r1);
+        if (v == 3) return IQ3V_ZROWS(rows4z);
 #if defined(IQ3V_AVXVNNI)
         if (v == 2) return a2v::rows4<NT>(w, rb, nb, y, o, r0, r1);
 #endif
         return a2::rows4<NT>(w, rb, nb, y, o, r0, r1);
     }
-    if (v == 3) return rowsqz<NT>(w, rb, nb, y, o, r0, r1);
+    if (f == 3) {
+        if (v == 1) return IQ3V_ZROWS(rows3sz);
+        return;
+    }
+    if (v == 3) return IQ3V_ZROWS(rowsqz);
 #if defined(IQ3V_AVXVNNI)
     if (v == 2) return a2v::rowsq<NT>(w, rb, nb, y, o, r0, r1);
 #endif
@@ -390,6 +562,11 @@ void rows_iq3xxs(int v, const uint8_t* w, size_t rb, int n, const void* const* a
     if (v == 5 && !codes().ok) return;   // (the caller's check fails on these rows then)
     rows_f(0, v, w, rb, n, act, nt, out, r0, r1);
 }
+void rows_iq3s(int v, const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0,
+               int r1) {
+    if (v != 1 || !nibs3s().ok) return;   // (the caller's check fails on these rows then)
+    rows_f(3, v, w, rb, n, act, nt, out, r0, r1);
+}
 void rows_iq4xs(int v, const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0,
                 int r1) {
     rows_f(1, v, w, rb, n, act, nt, out, r0, r1);
@@ -406,13 +583,16 @@ bool vnni_form() {
 #endif
 }
 
-}  // namespace strata::kernels::cpu::iq3v
+}  // namespace maya::kernels::cpu::iq3v
+#undef IQ3V_ZROWS
+#endif  // IQ3V_PART == 2
 
 #else   // not x86-64: no forms (the caller never asks)
-namespace strata::kernels::cpu::iq3v {
+namespace maya::kernels::cpu::iq3v {
 void rows_iq3xxs(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {}
+void rows_iq3s(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {}
 void rows_iq4xs(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {}
 void rows_q4x(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {}
 bool vnni_form() { return false; }
-}  // namespace strata::kernels::cpu::iq3v
+}  // namespace maya::kernels::cpu::iq3v
 #endif

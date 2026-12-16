@@ -14,6 +14,18 @@ constexpr int kMaxWin = 16;   // the token / window path's tokens at most (ds4_i
 
 /// int8 rows with an F32 scale a 32 values (ds4_iq's GEMV / expert input): q[r][k], d[r][k / 32]; k % 32 == 0
 void q8_rows(const float* x, size_t ldx, int rows, int k, int8_t* q, float* d, cudaStream_t s);
+/// A kernel's own output as q8_rows' int8 rows as well (the token path: the GEMV after it then needs no q8_rows launch):
+/// q [rows][k] and d [rows][k / 32] as q8_rows writes them - the same arithmetic on the values the kernel stores - and
+/// q2 / d2 a second copy (another stream's GEMVs).  Taken where the kernel's rows are a multiple of 32 values: each
+/// function says whether it wrote them.
+struct Q8Out {
+    int8_t* q = nullptr;
+    float* d = nullptr;
+    int8_t* q2 = nullptr;
+    float* d2 = nullptr;
+};
+/// q8_rows' rows of x, each twice: rows 2 r and 2 r + 1 of q2 / d2 (q8_rows then dup_rows_q8)
+void q8_rows_dup(const float* x, size_t ldx, int rows, int k, int8_t* q2, float* d2, cudaStream_t s);
 
 /// ... rows of a [T][H][...] tensor head by head: q row h T + t from x + t ldt + h ldh (k values)
 void q8_heads(const float* x, size_t ldt, size_t ldh, int T, int H, int k, int8_t* q, float* d, cudaStream_t s);
@@ -30,15 +42,16 @@ void gemv_bf16w(const uint16_t* W, size_t ld, int k, int n, const float* x, size
                 float alpha, cudaStream_t s);
 
 /// y[r] = x[r] / sqrt(mean(x[r]^2) + eps) (* w), rows of n (x and y may be the same)
-void rmsnorm(const float* x, size_t ldx, int rows, int n, const float* w, float eps, float* y, size_t ldy, cudaStream_t s);
+bool rmsnorm(const float* x, size_t ldx, int rows, int n, const float* w, float eps, float* y, size_t ldy, cudaStream_t s,
+             Q8Out q8 = {});
 
 /// The hyper-connections (iHC: Hy4's, without the comb term).  x [T][hc][E].
 ///   pre:  mixes = fn [2 hc][hc E] . rmsnorm(x flat) (no weight, eps);  pre = sigmoid(mix[0:hc] scale[0] + base[0:hc]) +
 ///         hc_eps;  post = sigmoid(mix[hc:] scale[1] + base[hc:]) mag + hc_eps;  cur[t] = sum_s pre[s] x[t][s]
 ///   head: the same with fn [hc][hc E], scale[0], base[hc] and no post
-void hc_pre(const float* x, int T, int hc, int E, const float* fn, const float* scale, const float* base, float eps,
+bool hc_pre(const float* x, int T, int hc, int E, const float* fn, const float* scale, const float* base, float eps,
             float hc_eps, float mag, float* cur, float* post, cudaStream_t s, const float* norm_w = nullptr,
-            float norm_eps = 0.0f, bool fn_by_element = false);
+            float norm_eps = 0.0f, bool fn_by_element = false, Q8Out q8 = {});
 /// (fn_by_element, both: fn laid out by element - [hc E][its rows], the rows a multiple of 4 - not by row: an element's
 ///  weights side by side, read in 16-byte loads; the same sums)
 void hc_head(const float* x, int T, int hc, int E, const float* fn, const float* scale, const float* base, float eps,
@@ -57,6 +70,11 @@ void hc_post_norm(float* x, int T, int hc, int E, const float* y, const float* p
 /// RoPE (ggml's NORM: consecutive pairs) in place over dims [off, off + n_rot) of every head: x[t][h][ld], h < nh,
 /// theta = pos[t] base^(-i / n_rot)
 void rope(float* x, int T, int nh, size_t ld, size_t ldt, int off, int n_rot, const int* pos, float base, cudaStream_t s);
+/// A window's queries q [T][H][k] (k = nope + n_rot = 256) in one launch: rope over the last n_rot of each head, those
+/// rotated values into qcat [T H][ldq] at column kl (copy_cols), and the first nope values' int8 rows for k_b
+/// (q8_heads' layout).  false: not these shapes - nothing done (rope, q8_heads and copy_cols instead)
+bool rope_q8_copy(float* q, int T, int H, int k, int nope, int n_rot, const int* pos, float base, float* qcat, size_t ldq,
+                  int kl, Q8Out q8, cudaStream_t s);
 
 /// The latent cache rows of a window: kv [T][kv_lora + rope] (the kv_a output) -> cache row slot(pos) as F16: the first
 /// kv_lora normed (w, eps), the rest rotated at pos (base); slot = pos % ring (ring 0: pos).  q8: the row in 8 bits
@@ -111,7 +129,14 @@ size_t attn_ws_floats(int T, int H, int kv_lora, int max_keys);
 /// (q8: the cache's rows are kv_store's Q8_0 rows, dequantized as they are read)
 void attention(const float* q, int T, int H, int kv_lora, int n_rot, const uint16_t* cache, int ring, const int* keys,
                int ldk, const int* lo, const int* nk, int max_keys, float scale, const float* sinks, float* ws,
-               float* out, cudaStream_t s, bool q8 = false);
+               float* out, cudaStream_t s, bool q8 = false, Q8Out q8o = {});
+/// A prompt's attention in one pass on NVIDIA's tensor cores (attn_flash_kernel): out[t][h] (512 values) for T tokens
+/// at positions pos[t], each over its window (keys null: the `window` positions up to its own; window 0: every one
+/// from 0) or its list keys[t][0 .. nk[t]) (positions); the cache's rows `ring` (0: a row a position), Q8 or F16; the
+/// heads' sinks.  false: not taken here (AMD, HY4_ATTN_FLASH=0, a shape it does not take) - the caller's path instead
+bool attn_flash(const float* q, int T, int H, int kv_lora, int n_rot, const uint16_t* cache, int ring, const int* keys,
+                int ldk, const int* nk, const int* pos, int window, float scale, const float* sinks, float* out,
+                cudaStream_t s, bool q8);
 /// The same over keys[t][0 .. nk[t]) on an RDNA GPU's matrix cores (gfx11; HY4_ATTN_WMMA=0 off, =1 also gfx12): a
 /// prompt's tokens past the dense span - within rounding of attention's sums (F16 products of a split query and
 /// split probabilities, in another order), so never a token window's.  false: not taken (another GPU, H not a
@@ -122,9 +147,10 @@ bool attention_wmma(const float* q, int T, int H, int kv_lora, int n_rot, const 
                     cudaStream_t s, bool q8 = false);
 
 /// x *= sigmoid(g), n values
-void sigmoid_mul(float* x, const float* g, size_t n, cudaStream_t s);
+bool sigmoid_mul(float* x, const float* g, size_t n, cudaStream_t s, Q8Out q8 = {});
 /// h[r][i] = silu(g[r][i]) u[r][i] (g, u: rows ldg apart; h ldh apart)
-void swiglu(const float* g, const float* u, size_t ldg, int rows, int n, float* h, size_t ldh, cudaStream_t s);
+bool swiglu(const float* g, const float* u, size_t ldg, int rows, int n, float* h, size_t ldh, cudaStream_t s,
+            Q8Out q8 = {});
 /// y += x, n values
 void add(float* y, const float* x, size_t n, cudaStream_t s);
 /// y += x w (each value by its own weight), n values
@@ -182,7 +208,7 @@ void fetch_resolve(const int* ids, int T, int n_used, const FetchLayer& fl, cons
 /// The copies fetch_resolve listed (pinned RAM -> VRAM, blob bytes each) by `blocks` blocks
 void fetch_copy(const FetchScratch& fs, size_t blob, int blocks, cudaStream_t s);
 /// out[t] = sum_j w[t][j] part[t * 16 + j] (part rows of n; the plan form: part[j], T 1) - entries of weight 0 skipped
-void moe_sum(const float* part, int T, int n_used, int n, const float* w, float* out, cudaStream_t s);
+bool moe_sum(const float* part, int T, int n_used, int n, const float* w, float* out, cudaStream_t s, Q8Out q8 = {});
 /// Duplicate each row: dst[2 r] = dst[2 r + 1] = src[r] (int8 rows of k with their scales: the grouped form's input
 /// rows, two a token: entry e reads row e >> 3)
 void dup_rows_q8(const int8_t* q, const float* d, int rows, int k, int8_t* q2, float* d2, cudaStream_t s);
@@ -227,15 +253,20 @@ void ix_pack(const int* keys, int ldk, int T, const int* pos, int kpool, int top
              cudaStream_t s);
 void ix_unpack(const uint16_t* wire, int ldw, int T, const int* pos, int kpool, int top, int* keys, int ldk, int* nk,
                cudaStream_t s);
+/// DFly2 drafter's per-layer key lists built directly on the GPU from snap[i][row][0..snap_nk[i][row]):
+/// each row j < T gets the picks in [0, pos) in order followed by pos .. pos + j, into keys[i][j][0..ldk) and nk[i][j].
+void dfly_expand_keys(const int* snap, const int* snap_nk, int n_layers, int W, int row, int maxk, int pos, int T,
+                      int* keys, int ldk, int* nk, cudaStream_t s);
 
 /// The prompt path's attention as two GEMMs (the model's cuBLAS calls) and this between them: S [T H][nkr] (rows ldS
 /// apart) the scores of tokens t (positions pos[t]) and heads h against the keys at positions k0 .. k0 + nkr - 1 ->
 /// P (F16, ldP) = softmax(scale S, the head's sink) over the keys the token sees: window > 0 the last `window`
 /// positions up to its own, else mask[t][j] == 0 (the indexer's picks, dsa_mask); 0 elsewhere
 /// (window < 0: the mask alone - the keys a list, not the positions from k0: dsa_mask_list's)
+/// (nv >= 0: only the first nv columns are keys - the rest the callers' padding to a multiple of 8, P 0 there)
 void attn_softmax(const float* S, size_t ldS, int T, int H, int nkr, int k0, const int* pos, int window,
                   const float* mask, size_t ldm, float scale, const float* sinks, uint16_t* P, size_t ldP,
-                  cudaStream_t s);
+                  cudaStream_t s, int nv = -1);
 /// mask[t][j] = 0 for every key position k0 + j among keys[t][0 .. nk[t]), -inf for the others
 void dsa_mask(const int* keys, int ldk, const int* nk, int T, int k0, int nkr, float* mask, size_t ldm, cudaStream_t s);
 /// dst[j] = the latent cache row of position k0 + j (row p % ring), j < n: a ring's rows in position order
@@ -256,8 +287,14 @@ void dsa_mask_list(const int* keys, int ldk, const int* nk, int T, const int* co
                    size_t ldm, cudaStream_t s);
 /// The prompt path.  dst[r][i] = F16(src[r * lds + i]), i < n
 void to_f16(const float* src, size_t lds, int rows, int n, uint16_t* dst, size_t ldd, cudaStream_t s);
+/// (the busy experts' FP16 GEMMs, hy4_model.cu's experts_fat) dst[j][0 .. k) = F16 of x[idx[j]][0 .. k), n rows
+void gather_f16(const float* x, size_t ldx, const int* idx, int n, int k, uint16_t* dst, cudaStream_t s);
+/// ... h[j * ldh + c] = F16 of silu(min(g, limit)) clamp(u, -limit, limit) (limit 0: none), g = gu[j][c] and u =
+/// gu[j][ff + c] (F16, the gate | up GEMM's rows) - ds4_iq's swiglu on those values
+void swiglu_gu16(const uint16_t* gu, int n, int ff, float limit, uint16_t* h, size_t ldh, cudaStream_t s);
 /// dst[i] = the F32 of BF16 src[i] (exact), n values
 void bf16_to_f32(const uint16_t* src, float* dst, size_t n, cudaStream_t s);
+void f16_to_f32(const uint16_t* src, float* dst, size_t n, cudaStream_t s);
 /// A chunk's expert entries sorted by expert for ds4_iq's sets: entry e = t n_used + j of ids; bounds[x .. x + 1] the
 /// sorted rows of expert x (n_exp + 1 values), tok[r] the token of sorted row r, row_of[e] the sorted row of entry e
 /// (slot non-null: the bounds over the n_slots slots, an entry without one left out - row_of -1, its weight zeroed when
@@ -272,7 +309,8 @@ void moe_combine(const float* y, const int* row_of, const float* w, int T, int n
 /// blocks' tally); wait_pull: once *flag (mapped) reaches v (wrapping compare), n floats of src (mapped) into dst;
 /// wait_flag: the wait alone; set_flag: *flag = v after the stream's work before it.  The waits give up after a minute
 /// (an error: errors() counts it), so no device spins for good.
-void publish(const float* src, float* dst, size_t n, unsigned* counter, unsigned* flag, unsigned v, cudaStream_t s);
+void publish(const float* src, float* dst, size_t n, unsigned* counter, unsigned* flag, unsigned v, cudaStream_t s,
+             const float* plus = nullptr);
 /// AMD under Windows (HIP): the runtime holds queued launches and copies back until the host waits on the GPU - the
 /// work queued on `s` submitted now (cudaStreamQuery, which does not wait), as maya-ds4's and maya-mm3's own.  Where
 /// the host or another GPU waits for a flag this stream sets, or the host works beside the GPU, the work must not sit
@@ -280,10 +318,89 @@ void publish(const float* src, float* dst, size_t n, unsigned* counter, unsigned
 void submit(cudaStream_t s);
 void wait_pull(const unsigned* flag, unsigned v, float* dst, const float* src, size_t n, cudaStream_t s);
 void wait_flag(const unsigned* flag, unsigned v, cudaStream_t s);
+// A prefetch: the ranges' bytes read once (a word a 32-byte line, the ranges in their order) and nothing made of them -
+// the GPU's cache then holds the last of them that fit it, for the kernels that read them next (a tensor-parallel
+// member's GEMVs of a layer's dense weights, read here while its partial sum goes through the host)
+struct Prefetch {
+    static constexpr int kMax = 12;
+    const uint8_t* p[kMax];
+    uint32_t pre[kMax + 1];   // (lines before range i; pre[n]: all of them)
+    int n = 0;
+    // (the whole 4-byte words inside [w, w + bytes); small: a range of a few bytes too - a norm's or a mix's weights)
+    void add(const uint8_t* w, size_t bytes, bool small = false) {
+        const uint8_t* a = (const uint8_t*) (((uintptr_t) w + 3) & ~(uintptr_t) 3);
+        const uint8_t* e = w + bytes;
+        if (w == nullptr || n >= kMax || e < a + (small ? 4 : 64)) return;
+        if (n == 0) pre[0] = 0;
+        p[n] = a;
+        pre[n + 1] = pre[n] + (uint32_t) ((size_t) (e - a - 4) / 32 + 1);
+        ++n;
+    }
+};
+void prefetch(const Prefetch& j, unsigned* sink, cudaStream_t s, int max_blocks = 0, int lines = 8);
 void set_flag(unsigned* flag, unsigned v, cudaStream_t s);
 /// dst = a (na words) | b (nb) | c (nc), 4-byte words; split3 the other way
 void pack3(const void* a, size_t na, const void* b, size_t nb, const void* c, size_t nc, void* dst, cudaStream_t s);
 void split3(const void* src, void* a, size_t na, void* b, size_t nb, void* c, size_t nc, cudaStream_t s);
+/// Heterogeneous Lead + Expert-Helper mailbox (single-block coherent zero-copy for token windows):
+/// publish_req: Lead writes (lat[T*lat_dim], ids[T*nu], rw[T*nu]) to mapped host `dst` and sets *flag = v.
+/// wait_pull_req: Helper waits for *flag >= v and pulls (lat, ids, rw) with fresh loads.
+/// publish_1blk: Helper writes n floats to mapped host `dst` and sets *flag = v (single block, no counter atomic).
+/// wait_pull_add: Lead waits for *flag >= v, pulls n floats from mapped host `src` with fresh loads, and adds into `dst_add`.
+void publish_req(const float* lat, const int* ids, const float* rw, int T, int lat_dim, int nu, float* dst,
+                 unsigned* flag, unsigned v, cudaStream_t s);
+void wait_pull_req(const unsigned* flag, unsigned v, const float* src, float* lat, int* ids, float* rw, int T,
+                   int lat_dim, int nu, cudaStream_t s);
+/// Q8_0 compressed token-window request wire: quantizes `lat` once on Lead into both local (q_out, d_out) and compact
+/// mapped host packet (3.4x smaller PCIe write); Helper pulls straight into local (q_out, d_out), skipping q8_rows on both.
+void publish_req_q8(const float* lat, const int* ids, const float* rw, int T, int lat_dim, int nu, float* dst,
+                    unsigned* flag, unsigned v, int8_t* q_out, float* d_out, bool dup, cudaStream_t s);
+void wait_pull_req_q8(const unsigned* flag, unsigned v, const float* src, int8_t* q_out, float* d_out, bool dup,
+                      int* ids, float* rw, int T, int lat_dim, int nu, cudaStream_t s);
+void publish_1blk(const float* src, float* dst, size_t n, unsigned* flag, unsigned v, cudaStream_t s);
+bool wait_pull_add(const unsigned* flag, unsigned v, const float* src, float* dst_add, size_t n, cudaStream_t s,
+                   Q8Out q8 = {});
+#if defined(MAYA_USE_HIP)
+/// Native RDNA3/4 WMMA FP16 and FP32 GEMMs (src/hy4/hy4_rdna.inc): eliminates missing-arch rocBLAS/hipBLASLt overlay.
+bool hip_blas_ok();
+bool rdna_wmma_gpu();
+bool rdna_gemm_f16_tn(const uint16_t* W, int ldW, int N, int K, const uint16_t* X, int ldX, int T, float* Y, int ldY,
+                      float alpha, float beta, cudaStream_t s, int batch = 1, long long strideW = 0,
+                      long long strideX = 0, long long strideY = 0);
+bool rdna_gemm_f16_nn(const uint16_t* A, int ldA, int N, int K, const uint16_t* X, int ldX, int T, float* Y, int ldY,
+                      float alpha, float beta, cudaStream_t s);
+bool rdna_gemm_f32_tn(const float* W, int ldW, int N, int K, const float* X, int ldX, int T, float* Y, int ldY,
+                      float alpha, float beta, cudaStream_t s, int batch = 1, long long strideW = 0,
+                      long long strideX = 0, long long strideY = 0);
+bool rdna_gemm_f32_nn(const float* A, int ldA, int N, int K, const float* X, int ldX, int T, float* Y, int ldY,
+                      float alpha, float beta, cudaStream_t s, int batch = 1, long long strideA = 0,
+                      long long strideX = 0, long long strideY = 0);
+bool rdna_gemm_bf16_tn(const uint16_t* W, int ldW, int N, int K, const uint16_t* X, int ldX, int T, float* Y, int ldY,
+                       float alpha, float beta, cudaStream_t s);
+#else
+inline bool hip_blas_ok() { return true; }
+inline bool rdna_wmma_gpu() { return false; }
+inline bool rdna_gemm_f16_tn(const uint16_t*, int, int, int, const uint16_t*, int, int, float*, int, float, float,
+                             cudaStream_t, int = 1, long long = 0, long long = 0, long long = 0) {
+    return false;
+}
+inline bool rdna_gemm_f16_nn(const uint16_t*, int, int, int, const uint16_t*, int, int, float*, int, float, float,
+                             cudaStream_t) {
+    return false;
+}
+inline bool rdna_gemm_f32_tn(const float*, int, int, int, const float*, int, int, float*, int, float, float,
+                             cudaStream_t, int = 1, long long = 0, long long = 0, long long = 0) {
+    return false;
+}
+inline bool rdna_gemm_f32_nn(const float*, int, int, int, const float*, int, int, float*, int, float, float,
+                             cudaStream_t, int = 1, long long = 0, long long = 0, long long = 0) {
+    return false;
+}
+inline bool rdna_gemm_bf16_tn(const uint16_t*, int, int, int, const uint16_t*, int, int, float*, int, float, float,
+                              cudaStream_t) {
+    return false;
+}
+#endif
 /// A prompt chunk's sums in F16 (tensor parallel): each row of E values to F16 times 2^-s (s >= 0, the smallest that
 /// brings its largest under 2^15: no overflow), the factor 2^s in sc[row]; unpack16 back (h * sc)
 void pack16_rows(const float* x, int rows, int E, uint16_t* h, float* sc, cudaStream_t s);

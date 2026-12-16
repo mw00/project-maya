@@ -12,12 +12,12 @@
 #include <cstdio>
 #include <vector>
 
-using strata::ds4::latest_point;
-using strata::ds4::mark_plan;
-using strata::ds4::mark_victim;
-using strata::ds4::MarkAt;
-using strata::ds4::MarkUse;
-using strata::ds4::TailCost;
+using maya::ds4::latest_point;
+using maya::ds4::mark_plan;
+using maya::ds4::mark_victim;
+using maya::ds4::MarkAt;
+using maya::ds4::MarkUse;
+using maya::ds4::TailCost;
 
 namespace {
 
@@ -167,6 +167,20 @@ int main() {
         v = mark_plan({100, 200}, -1, 0, 1000, 4, 16, {{100, 100}});   // (its start and its end are fine)
         assert(v.size() == 2 && v[0].pos == 100 && v[1].pos == 200);
     }
+
+
+    // A bounded piece may batch past the tail point and keep its original endpoint.
+    using maya::ds4::batch_tail_in_piece;
+    assert(batch_tail_in_piece(15882, 16384, 16394, 262144, 8192));
+    assert(batch_tail_in_piece(8192, 8194, 9000, 8194, 8192));
+    assert(batch_tail_in_piece(8192, 8704, 9000, 9000, 8192));
+    assert(!batch_tail_in_piece(8192, 8705, 9000, 9000, 8192));
+    assert(!batch_tail_in_piece(8192, 8193, 9000, 9000, 8192));
+    assert(!batch_tail_in_piece(8192, 8192, 9000, 9000, 8192));
+    assert(!batch_tail_in_piece(8192, 8194, 8194, 9000, 8192));
+    assert(!batch_tail_in_piece(8192, 8194, 9000, 8193, 8192));
+    assert(!batch_tail_in_piece(8191, 8194, 9000, 9000, 8192));
+    assert(!batch_tail_in_piece(8192, 8194, 9000, 9000, 0));
 
     // mark_victim: the least recently used that is not a shared start, else the least recently used
     assert(mark_victim({}) == -1);

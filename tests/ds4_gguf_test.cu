@@ -9,7 +9,8 @@
 // ds4_gguf_test [n_embd n_ff] | --kv (the caches alone) | --lane (the PCIe lane alone) | --ar <device> <device> [rows]
 // (a group of two's chunk all-reduce: DS4_AR2 against the old one, then their times) | --trims (the decode trims alone:
 // test_decode_trims) | --persist (the persistent grids alone) | --devices (every GPU in one process: each one's default
-// stream and its own, bit for bit)
+// stream and its own, bit for bit).  MAYA_DS4_BF16_TC=2 ds4_gguf_test runs the BF16 GEMVs on the tensor cores
+// (bf16_tc_kernel), where the one-activation checks below cover its admission (bf16_tc_ok) too
 #include "../src/ds4/ds4_gguf.cuh"
 #include "../src/ds4/ds4_gguf_cpu.hpp"
 #include "../src/ds4/ds4_iq.cuh"
@@ -28,8 +29,10 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <string>
 #include <cstdio>
 #include <functional>
+#include <iterator>
 #include <thread>
 #include <cstdlib>
 #include <cstring>
@@ -37,8 +40,8 @@
 #include <utility>
 #include <vector>
 
-namespace gg = strata::ds4::gguf;
-namespace x3 = strata::kernels::exl3;
+namespace gg = maya::ds4::gguf;
+namespace x3 = maya::kernels::exl3;
 
 namespace {
 
@@ -259,6 +262,20 @@ void test_mv(cudaStream_t s) {
                     const bool same = std::memcmp(y1.data(), y.data(), (size_t) n * 4) == 0;
                     if (!same) ++g_fail;
                     std::printf("%-44s %s\n", "  ... one activation alone, bit for bit", same ? "ok" : "FAIL");
+                    // ... and with an unused column stride of 1 or 3 mod 4: a lone column never reads it, so it must not
+                    // keep the job off its batch's kernel (MAYA_DS4_BF16_TC=2: off the tensor cores)
+                    if (fmt == gg::kFmtBF16)
+                        for (const size_t odd : {(size_t) 1, (size_t) 3}) {
+                            j.xf_cs = (size_t) k + odd;
+                            CU(cudaMemset(dy1, 0, (size_t) n * 4));
+                            gg::mv(&j, 1, s);
+                            CU(cudaStreamSynchronize(s));
+                            const std::vector<float> y2 = host(dy1, n);
+                            const bool same2 = std::memcmp(y2.data(), y.data(), (size_t) n * 4) == 0;
+                            if (!same2) ++g_fail;
+                            std::printf("  ... alone, unused stride %zu mod 4, bit for bit %s\n", odd, same2 ? "ok" : "FAIL");
+                        }
+                    j.xf_cs = xcs;
                     cudaFree(dy1);
                 }
                 cudaFree(dx), cudaFree(db), cudaFree(dy), cudaFree(dw);
@@ -351,6 +368,38 @@ void ref_expert(const Experts& E, int e, const float* x, double lim, std::vector
     const std::vector<float> hr = q8_round(h.data(), E.F);
     y.resize(E.D);
     for (int d = 0; d < E.D; ++d) y[d] = mx_dot(emat(E, e, 2), E.F, d, hr.data());
+}
+
+// a bit-for-bit check that fails: how many values differ and by how much (largest absolute and relative difference,
+// relative to the largest magnitude) - for the report, the verdict stays the bit check's
+std::string bit_diff(const float* a, const float* b, size_t n) {
+    size_t k = 0, nf = 0;   // (nf: differing values not both finite - a mask's -inf against a number)
+    double mx = 0, da = 0, dr = 0;
+    for (size_t i = 0; i < n; ++i) {
+        if (std::isfinite(a[i])) mx = std::max(mx, (double) std::fabs(a[i]));
+        if (std::memcmp(&a[i], &b[i], 4) != 0) {
+            ++k;
+            if (std::isfinite(a[i]) && std::isfinite(b[i])) {
+                const double d = std::fabs((double) a[i] - b[i]);
+                da = std::max(da, d);
+                dr = std::max(dr, d / std::max(1e-30, (double) std::max(std::fabs(a[i]), std::fabs(b[i]))));
+            } else {
+                ++nf;
+            }
+        }
+    }
+    char t[200];
+    std::snprintf(t, sizeof t, "%zu of %zu values differ (%zu not both finite), max abs %.3g (%.3g of the largest finite "
+                  "|value| %.3g), max rel %.3g", k, n, nf, da, mx > 0 ? da / mx : 0.0, mx, dr);
+    return t;
+}
+std::string bit_diff16(const std::vector<uint16_t>& a, const std::vector<uint16_t>& b) {
+    std::vector<float> fa(a.size()), fb(b.size());
+    for (size_t i = 0; i < a.size(); ++i) {
+        fa[i] = __half2float(*(const __half*) &a[i]);
+        fb[i] = __half2float(*(const __half*) &b[i]);
+    }
+    return bit_diff(fa.data(), fb.data(), fa.size());
 }
 
 void test_experts(int D, int F, cudaStream_t s) {
@@ -517,8 +566,10 @@ void test_experts(int D, int F, cudaStream_t s) {
             uint16_t* dh2 = dev(std::vector<uint16_t>((size_t) R * F));
             gg::set_gate_up(sa, dxs, D, didx, dh2, F, s, dx16);
             CU(cudaStreamSynchronize(s));
-            const bool same = host(dh2, (size_t) R * F) == h16;
-            std::printf("  set gate/up, %d rows, F16 rows given       %s\n", R, same ? "ok    (bit for bit the F32 rows')" : "FAIL");
+            const std::vector<uint16_t> h2 = host(dh2, (size_t) R * F);
+            const bool same = h2 == h16;
+            std::printf("  set gate/up, %d rows, F16 rows given       %s%s\n", R, same ? "ok    (bit for bit the F32 rows')" : "FAIL  ",
+                        same ? "" : bit_diff16(h2, h16).c_str());
             if (!same) ++g_fail;
             cudaFree(dx16), cudaFree(dh2);
         }
@@ -856,6 +907,9 @@ void test_mv_rows(cudaStream_t s) {
                 if (!gg::mv(&j1, 1, s)) ++g_fail;
                 CU(cudaStreamSynchronize(s));
                 const std::vector<float> y1 = host(dy1, (size_t) n);
+                if (std::memcmp(y1.data(), y.data() + (size_t) c * n, (size_t) n * 4) != 0)
+                    std::printf("  mv rows, column %d of %d alone: %s\n", c, nc,
+                                bit_diff(y1.data(), y.data() + (size_t) c * n, (size_t) n).c_str());
                 same = same && std::memcmp(y1.data(), y.data() + (size_t) c * n, (size_t) n * 4) == 0;
             }
             cudaFree(dx), cudaFree(dy), cudaFree(dy1);
@@ -906,7 +960,7 @@ QExperts make_q(int D, int F, int n_exp, int tg, int td) {
 // |x| < 100, NaNs and infinities), and within 1 ulp of e^x where the result is normal
 __global__ void par_exp_kernel(const float* x, float* y, int n) {
     const int i = (int) (blockIdx.x * blockDim.x + threadIdx.x);
-    if (i < n) y[i] = strata::ds4::par::exp_portable(x[i]);
+    if (i < n) y[i] = maya::ds4::par::exp_portable(x[i]);
 }
 void test_par_exp(cudaStream_t s) {
     std::vector<float> x;
@@ -927,7 +981,7 @@ void test_par_exp(cudaStream_t s) {
     long diff = 0;
     double worst = 0.0;
     for (int i = 0; i < n; ++i) {
-        const float h = strata::ds4::par::exp_portable(x[i]);
+        const float h = maya::ds4::par::exp_portable(x[i]);
         if (std::memcmp(&h, &got[(size_t) i], 4) != 0) ++diff;
         const double want = std::exp((double) x[i]);
         if (x[i] >= -87.0f && std::isfinite(want) && want <= 3.4028234663852886e38) {   // (below e^-87: 0 by design)
@@ -945,7 +999,7 @@ void test_par_exp(cudaStream_t s) {
 // lane (par:: rows, their outputs as cpu_picks) bit for bit the same as with every pick in VRAM, and the lane's h bit for
 // bit the device's
 void test_lane_parity(int D, int F, int tg, int td, cudaStream_t s) {
-    namespace par = strata::ds4::par;
+    namespace par = maya::ds4::par;
     char what[112];
     std::snprintf(what, sizeof(what), "lane parity %s/%s (D %d, F %d)", tn(tg), tn(td), D, F);
     if (!gg::lane_parity()) {
@@ -1112,7 +1166,7 @@ void test_lane_parity(int D, int F, int tg, int td, cudaStream_t s) {
     cudaFree(E.dev);
 }
 void test_lane_parity_all(cudaStream_t s) {   // (on for these, whatever MAYA_DS4_LANE_PARITY says)
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
     std::printf("%-52s skip  (an AMD build: the setting is ignored there)\n", "lane parity");
     return;
 #endif
@@ -1303,8 +1357,10 @@ void test_experts_q(int D, int F, int tg, int td, cudaStream_t s) {
             uint16_t* dh2 = dev(std::vector<uint16_t>((size_t) R * F));
             gg::set_gate_up(sa, dxs, D, didx, dh2, F, s, dx16);
             CU(cudaStreamSynchronize(s));
-            const bool same = host(dh2, (size_t) R * F) == h16;
-            std::printf("  set gate/up, %d rows, F16 rows given       %s\n", R, same ? "ok    (bit for bit the F32 rows')" : "FAIL");
+            const std::vector<uint16_t> h2 = host(dh2, (size_t) R * F);
+            const bool same = h2 == h16;
+            std::printf("  set gate/up, %d rows, F16 rows given       %s%s\n", R, same ? "ok    (bit for bit the F32 rows')" : "FAIL  ",
+                        same ? "" : bit_diff16(h2, h16).c_str());
             if (!same) ++g_fail;
             cudaFree(dx16), cudaFree(dh2);
         }
@@ -1430,6 +1486,16 @@ const std::pair<int, int> kQPairs[] = {
     // (IQ4_NL: blocks of 32 values - alone, and beside the 256-value types in either role)
     {gg::iq::kIQ4_NL, gg::iq::kIQ4_NL},   {gg::iq::kIQ4_NL, gg::iq::kIQ2_S},   {gg::iq::kIQ1_M, gg::iq::kIQ4_NL}};
 constexpr int kQPairIQ1 = 9;   // (the first IQ1 pair)
+// the (gate / up, down) pairs unsloth's UD GGUFs of DeepSeek-V4.1-Flash put in one layer that kQPairs leaves out (their
+// headers, UD-IQ1_S .. UD-Q3_K_XL: each layer's gate and up share a type) - run in the default set and alone (--ud)
+const std::pair<int, int> kUDPairs[] = {
+    {gg::iq::kIQ1_S, gg::iq::kIQ1_S},     {gg::iq::kIQ1_S, gg::iq::kIQ2_XXS},  {gg::iq::kIQ1_S, gg::iq::kIQ2_XS},
+    {gg::iq::kIQ1_S, gg::iq::kQ2_K},      {gg::iq::kIQ2_XXS, gg::iq::kIQ2_XXS}, {gg::iq::kIQ2_XXS, gg::iq::kIQ2_XS},
+    {gg::iq::kIQ2_XXS, gg::iq::kIQ2_S},   {gg::iq::kIQ2_XS, gg::iq::kIQ2_XS},  {gg::iq::kIQ2_S, gg::iq::kIQ2_S},
+    {gg::iq::kIQ2_S, gg::iq::kIQ3_XXS},   {gg::iq::kIQ2_S, gg::iq::kQ3_K},     {gg::iq::kIQ3_XXS, gg::iq::kIQ3_XXS},
+    {gg::iq::kIQ3_XXS, gg::iq::kQ3_K},    {gg::iq::kIQ3_S, gg::iq::kQ3_K},     {gg::iq::kQ3_K, gg::iq::kQ3_K},
+    {gg::iq::kQ3_K, gg::iq::kIQ3_S},      {gg::iq::kIQ2_XXS, gg::kTypeMXFP4},  {gg::iq::kIQ2_XS, gg::kTypeMXFP4},
+    {gg::iq::kQ3_K, gg::kTypeMXFP4}};
 
 // ---------------------------------------------------------------- one layer's outputs, compared between runs
 // a low-bit layer's outputs on the token, window and light paths (on stream s, the current device; ex: the experts'
@@ -2041,7 +2107,7 @@ void bench(cudaStream_t s) {
 // row against the BF16 row the same finish writes - a host decode of every value bit for bit - then the readers (the
 // window ring and its rollback, the sparse attention over the compressed KV, the indexer's scores) the same bits from
 // either, at full size (a 64K context's compressed rows)
-namespace dk = strata::ds4;
+namespace dk = maya::ds4;
 
 float h_e2m1(uint32_t c) {
     static const float m[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
@@ -2121,7 +2187,110 @@ void kv_check_rows(const char* what, int fmt, const std::vector<uint16_t>& bf, c
 void kv_same(const char* what, const void* a, const void* b, size_t bytes) {
     const bool ok = std::memcmp(a, b, bytes) == 0;
     if (!ok) ++g_fail;
-    std::printf("%-44s %s  %zu bytes %s\n", what, ok ? "ok  " : "FAIL", bytes, ok ? "identical" : "DIFFER");
+    std::printf("%-44s %s  %zu bytes %s%s\n", what, ok ? "ok  " : "FAIL", bytes, ok ? "identical" : "DIFFER",
+                ok || bytes % 4 ? "" : (" (as F32: " + bit_diff((const float*) a, (const float*) b, bytes / 4) + ")").c_str());
+}
+
+// the indexer's scores against a double-precision reference (--index-ref): the same packed keys (kv_finish: the BF16 row
+// and the FP4 + 2^k row hold the same values), queries either as the test's other checks give them (any float) or
+// rounded as the model rounds its index queries (finish quant 3 = kKvFp4p: E2M1 codes times a power of two a block of
+// 32).  Each kernel - BF16 keys, FP4 keys on the CUDA cores (tc false), FP4 keys on the tensor cores / WMMAs (tc,
+// where it is on) - against sum_h w[h] relu(q_h . k) in double: the largest error (absolute and of the largest score),
+// a fitted scale and offset, the share of scores off by more than 1e-6 of the largest, and how many of the top 512
+// positions of each query (the indexer's top-k) are the reference's.  Returns the failures: the model's case (rounded
+// queries) must match on every kernel; the raw case is reported only.
+int test_index_ref(cudaStream_t s) {
+    const int IX = 128, NH = 32, NC = 16385, T = 4, K = 512;
+    int bad = 0;
+    std::vector<float> xi = kv_rows(NC, IX);
+    float* d_xi = dev(xi);
+    uint16_t* i16 = nullptr;
+    uint8_t* i4 = nullptr;
+    CU(cudaMalloc(&i16, (size_t) NC * IX * 2));
+    CU(cudaMalloc(&i4, (size_t) NC * dk::kv_row_bytes(dk::kKvFp4p, IX)));
+    kv_finish(d_xi, NC, IX, dk::kKvFp4p, i16, i4, s);
+    CU(cudaStreamSynchronize(s));
+    const std::vector<uint16_t> kb = host(i16, (size_t) NC * IX);
+    std::vector<double> kd(kb.size());
+    for (size_t i = 0; i < kb.size(); ++i) kd[i] = bf16f(kb[i]);
+    dk::Rows lim;
+    for (int t = 0; t < T; ++t) {
+        lim.n[t] = NC - 3 * t;
+        lim.k[t] = K;
+    }
+    const long long ss = NC + 64;
+    for (int rounded = 0; rounded < 2; ++rounded) {
+        std::vector<float> q((size_t) T * NH * IX), w((size_t) T * 64);
+        for (float& v : q) v = frand(1.0f);
+        for (float& v : w) v = frand(0.3f);
+        float *d_q = dev(q), *d_w = dev(w);
+        if (rounded) {   // (the model's own rounding of its index queries: finish quant 3, in place)
+            dk::Finish f;
+            f.quant = dk::kKvFp4p;
+            dk::finish(d_q, T * NH, IX, IX, f, s);
+            CU(cudaStreamSynchronize(s));
+            q = host(d_q, q.size());
+        }
+        std::vector<double> ref((size_t) T * NC, -INFINITY);
+        double mx = 0;
+        for (int t = 0; t < T; ++t)
+            for (int p = 0; p < lim.n[t]; ++p) {
+                double sc = 0;
+                for (int h = 0; h < NH; ++h) {
+                    double d = 0;
+                    const float* qh = q.data() + ((size_t) t * NH + h) * IX;
+                    const double* kr = kd.data() + (size_t) p * IX;
+                    for (int e = 0; e < IX; ++e) d += (double) qh[e] * kr[e];
+                    sc += std::max(d, 0.0) * (double) w[(size_t) t * 64 + h];
+                }
+                ref[(size_t) t * NC + p] = sc;
+                mx = std::max(mx, std::fabs(sc));
+            }
+        auto topk = [&](const double* v, int n) {
+            std::vector<int> id(n);
+            for (int i = 0; i < n; ++i) id[i] = i;
+            std::partial_sort(id.begin(), id.begin() + std::min(K, n), id.end(), [&](int a, int b) { return v[a] > v[b]; });
+            id.resize(std::min(K, n));
+            std::sort(id.begin(), id.end());
+            return id;
+        };
+        float* d_o = nullptr;
+        CU(cudaMalloc(&d_o, (size_t) T * ss * 4));
+        const char* names[3] = {"BF16 keys", "FP4 keys, CUDA cores", "FP4 keys, tensor cores / WMMA"};
+        for (int kind = 0; kind < 3; ++kind) {
+            CU(cudaMemset(d_o, 0, (size_t) T * ss * 4));
+            dk::index_score(d_q, d_w, kind == 0 ? (const void*) i16 : (const void*) i4, NH, IX, T, NC, nullptr, 0, 1, lim,
+                            d_o, ss, s, kind == 0 ? dk::kKvBf16 : dk::kKvFp4p, kind == 2);
+            CU(cudaStreamSynchronize(s));
+            const std::vector<float> o = host(d_o, (size_t) T * ss);
+            double ea = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
+            long long nn = 0, off = 0, same = 0, tot = 0;
+            for (int t = 0; t < T; ++t) {
+                std::vector<double> got(lim.n[t]);
+                for (int p = 0; p < lim.n[t]; ++p) {
+                    const double r = ref[(size_t) t * NC + p], g = o[(size_t) t * ss + p];
+                    got[p] = g;
+                    ea = std::max(ea, std::fabs(g - r));
+                    off += std::fabs(g - r) > 1e-6 * mx;
+                    sx += r, sy += g, sxx += r * r, sxy += r * g, ++nn;
+                }
+                const std::vector<int> a = topk(ref.data() + (size_t) t * NC, lim.n[t]), b = topk(got.data(), lim.n[t]);
+                std::vector<int> both;
+                std::set_intersection(a.begin(), a.end(), b.begin(), b.end(), std::back_inserter(both));
+                same += (long long) both.size(), tot += (long long) a.size();
+            }
+            const double slope = (nn * sxy - sx * sy) / std::max(1e-300, nn * sxx - sx * sx), icpt = (sy - slope * sx) / nn;
+            const bool ok = !rounded || (ea <= 1e-5 * mx && same == tot);
+            if (!ok) ++bad;
+            std::printf("index ref, %-9s queries, %-30s %s  max err %.3g (%.2e of the largest %.3g), %lld of %lld scores "
+                        "off by > 1e-6 of it, fit got = %.6f ref %+.3g, top-%d: %lld of %lld the reference's\n",
+                        rounded ? "the model's (FP4)" : "raw float", names[kind], rounded ? (ok ? "ok  " : "FAIL") : "info",
+                        ea, mx > 0 ? ea / mx : 0.0, mx, off, nn, slope, icpt, K, same, tot);
+        }
+        cudaFree(d_o), cudaFree(d_q), cudaFree(d_w);
+    }
+    cudaFree(d_xi), cudaFree(i16), cudaFree(i4);
+    return bad;
 }
 
 // the router's F32 GEMV over a prompt's rows (gemv_f32_rows_kernel, kGemvT tokens a block) against a launch a token -
@@ -2135,8 +2304,8 @@ void test_router_rows(cudaStream_t s) {
         float *dw = dev(w), *dx = dev(x), *y1 = nullptr, *yt = nullptr;
         CU(cudaMalloc(&y1, (size_t) T * 1024 * 4));
         CU(cudaMalloc(&yt, (size_t) T * 1024 * 4));
-        strata::ds4::gemv_f32(dw, dx, n, k, T, yt, 1024, s);
-        for (int t = 0; t < T; ++t) strata::ds4::gemv_f32(dw, dx + (size_t) t * k, n, k, 1, y1 + (size_t) t * 1024, 1024, s);
+        maya::ds4::gemv_f32(dw, dx, n, k, T, yt, 1024, s);
+        for (int t = 0; t < T; ++t) maya::ds4::gemv_f32(dw, dx + (size_t) t * k, n, k, 1, y1 + (size_t) t * 1024, 1024, s);
         std::vector<float> a((size_t) T * 1024), b((size_t) T * 1024);
         CU(cudaMemcpy(a.data(), yt, a.size() * 4, cudaMemcpyDeviceToHost));
         CU(cudaMemcpy(b.data(), y1, b.size() * 4, cudaMemcpyDeviceToHost));
@@ -2263,7 +2432,7 @@ void test_kv_pack(cudaStream_t s) {
         const float scale = 1.0f / std::sqrt((float) HD);
         // (kAttnWmma's slabs on CUDA compute capability 7.x: the FP16 tensor-core kernel, unless DS4_ATTN_V7=0)
         bool fp16_slabs = false;
-#if !defined(STRATA_USE_HIP)
+#if !defined(MAYA_USE_HIP)
         {
             int dev = 0;
             cudaDeviceProp p{};
@@ -2485,7 +2654,10 @@ void test_kv_pack(cudaStream_t s) {
             lim.k[t] = 512;
         }
         dk::index_score(d_q, d_w, i16, NH, IX, T, NC, nullptr, 0, 1, lim, o1, ss, s, dk::kKvBf16);
-        dk::index_score(d_q, d_w, i4, NH, IX, T, NC, nullptr, 0, 1, lim, o2, ss, s, dk::kKvFp4p);
+        // (the packed keys' kernel on the CUDA cores, tc false: the BF16 keys' arithmetic, bit for bit.  The tensor
+        //  cores' / WMMAs' kernel - the default on RDNA 3 - takes queries the model rounded (finish quant 3); these raw
+        //  floats it rounds itself, so it is checked against a double reference on the model's queries: test_index_ref)
+        dk::index_score(d_q, d_w, i4, NH, IX, T, NC, nullptr, 0, 1, lim, o2, ss, s, dk::kKvFp4p, false);
         CU(cudaStreamSynchronize(s));
         kv_same("kv pack: index scores", host(o1, (size_t) T * ss).data(), host(o2, (size_t) T * ss).data(),
                 (size_t) T * ss * 4);
@@ -2537,7 +2709,7 @@ void test_kv_pack(cudaStream_t s) {
 // (blobs on the device, hblobs their bytes on the host)
 void test_lane(const char* name, const x3::ExpertLayout& lay, const uint8_t* blobs, const uint8_t* hblobs, size_t blob,
                int D, int F, cudaStream_t s) {
-    namespace pc = strata::ds4::pcie;
+    namespace pc = maya::ds4::pcie;
     const int k = 6;
     const float lim = 10.0f;
     std::vector<float> x(D), sh(D), w(8, 0.0f);
@@ -2709,17 +2881,19 @@ void test_q8k(cudaStream_t s) {
         cudaFree(dpp), cudaFree(dw), cudaFree(dxs), cudaFree(dh), cudaFree(dsh), cudaFree(dout), cudaFree(Q.dev);
     }
 }
-void test_lanes(cudaStream_t s) {   // MXFP4 and every low-bit pair
+void test_lane_q(const std::pair<int, int>& pr, cudaStream_t s) {   // one low-bit pair's streamed experts
+    QExperts Q = make_q(512, 256, 6, pr.first, pr.second);
+    char nm[64];
+    std::snprintf(nm, sizeof nm, "%s/%s", tn(pr.first), tn(pr.second));
+    test_lane(nm, Q.lay, Q.dev, Q.host.data(), Q.blob, 512, 256, s);
+    cudaFree(Q.dev);
+}
+void test_lanes(cudaStream_t s) {   // MXFP4 and every low-bit pair (unsloth's UD layers' too)
     Experts M = make_experts(512, 256, 6);
     test_lane("MXFP4", M.lay, M.dev, M.host.data(), M.blob, 512, 256, s);
     cudaFree(M.dev);
-    for (const auto& pr : kQPairs) {
-        QExperts Q = make_q(512, 256, 6, pr.first, pr.second);
-        char nm[64];
-        std::snprintf(nm, sizeof nm, "%s/%s", tn(pr.first), tn(pr.second));
-        test_lane(nm, Q.lay, Q.dev, Q.host.data(), Q.blob, 512, 256, s);
-        cudaFree(Q.dev);
-    }
+    for (const auto& pr : kQPairs) test_lane_q(pr, s);
+    for (const auto& pr : kUDPairs) test_lane_q(pr, s);
 }
 
 // ---------------------------------------------------------------- Engram rows in Q6_K
@@ -2727,7 +2901,7 @@ __global__ void q6k_rows_kernel(const uint8_t* rows, int hd, float* out) {   // 
     const int r = blockIdx.x;
     for (int e = threadIdx.x; e < hd; e += blockDim.x)
         out[(size_t) r * hd + e] =
-            strata::ds4::q6k_value(rows + (size_t) r * hd + (size_t) (e / 256) * strata::ds4::kQ6kBytes, e % 256);
+            maya::ds4::q6k_value(rows + (size_t) r * hd + (size_t) (e / 256) * maya::ds4::kQ6kBytes, e % 256);
 }
 void test_engram_q6k(cudaStream_t s) {
     const int n = 64, hd = 512, sb = hd / 256;   // rows of two superblocks, each row hd bytes apart (as the engine keeps)
@@ -2755,7 +2929,7 @@ void test_engram_q6k(cudaStream_t s) {
 __global__ void iq4nl_rows_kernel(const uint8_t* rows, int hd, float* out) {   // (engram_dequant's IQ4_NL branch)
     const int r = blockIdx.x;
     for (int e = threadIdx.x; e < hd; e += blockDim.x)
-        out[(size_t) r * hd + e] = strata::ds4::eg_block_value(rows + (size_t) r * hd, e, 2);
+        out[(size_t) r * hd + e] = maya::ds4::eg_block_value(rows + (size_t) r * hd, e, 2);
 }
 void test_engram_iq4nl(cudaStream_t s) {
     const int n = 64, hd = 512, nb = hd / 32;   // rows hd bytes apart (as the engine keeps them), 16 blocks of 18 bytes
@@ -2782,15 +2956,15 @@ void test_engram_iq4nl(cudaStream_t s) {
 __global__ void q5k_rows_kernel(const uint8_t* rows, int hd, float* out) {   // (engram_dequant's Q5_K branch)
     const int r = blockIdx.x;
     for (int e = threadIdx.x; e < hd; e += blockDim.x)
-        out[(size_t) r * hd + e] = strata::ds4::eg_block_value(rows + (size_t) r * hd, e, 3);
+        out[(size_t) r * hd + e] = maya::ds4::eg_block_value(rows + (size_t) r * hd, e, 3);
 }
 void test_engram_q5k(cudaStream_t s) {
     const int n = 64, hd = 512, sb = hd / 256;   // rows hd bytes apart (as the engine keeps them), 2 superblocks of 176
     const std::vector<uint8_t> packed = q_rand(gg::iq::kQ5_K, n, hd);
     std::vector<uint8_t> rows((size_t) n * hd, 0);
     for (int r = 0; r < n; ++r)
-        std::memcpy(&rows[(size_t) r * hd], &packed[(size_t) r * sb * strata::ds4::kQ5kBytes],
-                    (size_t) sb * strata::ds4::kQ5kBytes);
+        std::memcpy(&rows[(size_t) r * hd], &packed[(size_t) r * sb * maya::ds4::kQ5kBytes],
+                    (size_t) sb * maya::ds4::kQ5kBytes);
     std::vector<float> want((size_t) n * hd);
     ggml_get_type_traits(GGML_TYPE_Q5_K)->to_float(packed.data(), want.data(), (int64_t) n * hd);
     uint8_t* d_rows = dev(rows);
@@ -2801,7 +2975,7 @@ void test_engram_q5k(cudaStream_t s) {
     size_t bad = 0, at = got.size();
     for (size_t i = 0; i < got.size(); ++i)
         if (std::memcmp(&got[i], &want[i], 4) != 0 && bad++ == 0) at = i;
-    const bool same = bad == 0 && strata::ds4::eg_block_row_bytes(3, hd) == (uint32_t) sb * 176;
+    const bool same = bad == 0 && maya::ds4::eg_block_row_bytes(3, hd) == (uint32_t) sb * 176;
     if (!same) ++g_fail;
     if (same) std::printf("%-52s ok\n", "Engram Q5_K rows = ggml's, bit for bit");
     else
@@ -2814,7 +2988,7 @@ void test_q6k_host() {
     std::vector<uint8_t> w = q_rand(gg::iq::kQ6_K, 1, nb * 256);
     std::vector<float> want((size_t) nb * 256), got((size_t) nb * 256);
     ggml_get_type_traits(GGML_TYPE_Q6_K)->to_float(w.data(), want.data(), (int64_t) nb * 256);
-    for (int b = 0; b < nb; ++b) strata::ds4::q6k_values(w.data() + (size_t) b * 210, got.data() + (size_t) b * 256);
+    for (int b = 0; b < nb; ++b) maya::ds4::q6k_values(w.data() + (size_t) b * 210, got.data() + (size_t) b * 256);
     const bool same = std::memcmp(got.data(), want.data(), got.size() * 4) == 0;
     if (!same) ++g_fail;
     std::printf("%-52s %s\n", "Q6_K embedding (host) = ggml's, bit for bit", same ? "ok" : "FAIL");
@@ -2824,7 +2998,7 @@ void test_q5k_host() {
     std::vector<uint8_t> w = q_rand(gg::iq::kQ5_K, 1, nb * 256);
     std::vector<float> want((size_t) nb * 256), got((size_t) nb * 256);
     ggml_get_type_traits(GGML_TYPE_Q5_K)->to_float(w.data(), want.data(), (int64_t) nb * 256);
-    for (int b = 0; b < nb; ++b) strata::ds4::q5k_values(w.data() + (size_t) b * 176, got.data() + (size_t) b * 256);
+    for (int b = 0; b < nb; ++b) maya::ds4::q5k_values(w.data() + (size_t) b * 176, got.data() + (size_t) b * 256);
     const bool same = std::memcmp(got.data(), want.data(), got.size() * 4) == 0;
     if (!same) ++g_fail;
     std::printf("%-52s %s\n", "Q5_K embedding (host) = ggml's, bit for bit", same ? "ok" : "FAIL");
@@ -3095,7 +3269,7 @@ void test_decode_trims(cudaStream_t s) {
 // members, 2 the host's fp16(sat(p0)) + fp16(sat(p1)) in F32 on both.  Then each one's time at rows x 5120 (30720: a
 // 32K prompt's chunk): the slower member's, and GB/s a member each way
 void test_ar2(int da, int db, int rows) {
-    namespace sd = strata::ds4;
+    namespace sd = maya::ds4;
     const int D = 5120, devs[2] = {da, db};
     const size_t nmax = (size_t) rows * D;
     // DS4_AR_P2P=1: the buffers in the first device's memory, the second reaching them by peer access (as the
@@ -3242,7 +3416,7 @@ static void mx_lane_cmp(const char* what, const std::vector<float>& a, const std
                 mx > 0.0 ? worst / mx : worst);
 }
 void test_mx_lane(cudaStream_t s) {
-    namespace par = strata::ds4::par;
+    namespace par = maya::ds4::par;
     const int D = 5120, F = 2304, n_exp = 9;   // (experts 0..8: the stability section uses up to 9 in one call)
     const float lim = 10.0f;
     Experts E = make_experts(D, F, n_exp);
@@ -3496,7 +3670,7 @@ int main(int argc, char** argv) {
             std::vector<float> want((size_t) n * k), got((size_t) n * k);
             ggml_get_type_traits((ggml_type) t)->to_float(w.data(), want.data(), (int64_t) n * k);
             if (t == GGML_TYPE_Q5_K) {
-                for (size_t b = 0; b < (size_t) n * k / 256; ++b) strata::ds4::q5k_values(w.data() + b * 176, got.data() + b * 256);
+                for (size_t b = 0; b < (size_t) n * k / 256; ++b) maya::ds4::q5k_values(w.data() + b * 176, got.data() + b * 256);
             } else {
                 std::vector<uint8_t> rows((size_t) n * k, 0);   // (each row k bytes apart, as the engine keeps them)
                 for (int r = 0; r < n; ++r) std::memcpy(&rows[(size_t) r * k], &w[(size_t) r * k / 32 * 18], (size_t) k / 32 * 18);
@@ -3551,6 +3725,13 @@ int main(int argc, char** argv) {
         std::printf("%s (%d failed)\n", g_fail ? "FAILED" : "ALL OK", g_fail);
         return g_fail ? 1 : 0;
     }
+    if (argc >= 2 && std::strcmp(argv[1], "--ud") == 0) {   // unsloth's UD layer pairs alone: the token, window,
+        for (const auto& pr : kUDPairs) test_experts_q(512, 256, pr.first, pr.second, s);   // prompt and CPU lane
+        for (const auto& pr : kUDPairs) test_lane_q(pr, s);   // paths, then the PCIe lane's streamed experts
+        if (gg::launch_errors() != 0) ++g_fail;
+        std::printf("%s (%d failed)\n", g_fail ? "FAILED" : "ALL OK", g_fail);
+        return g_fail ? 1 : 0;
+    }
     if (argc >= 4 && std::strcmp(argv[1], "--ar") == 0) {   // <device> <device> [rows]: a group of two's all-reduce
         test_ar2(std::atoi(argv[2]), std::atoi(argv[3]), argc >= 5 ? std::atoi(argv[4]) : 30720);
         std::printf("%s (%d failed)\n", g_fail ? "FAILED" : "ALL OK", g_fail);
@@ -3567,8 +3748,15 @@ int main(int argc, char** argv) {
         std::printf("%s (%d failed)\n", g_fail ? "FAILED" : "ALL OK", g_fail);
         return g_fail ? 1 : 0;
     }
+    if (argc >= 2 && std::strcmp(argv[1], "--index-ref") == 0) {   // the indexer's scores against a double reference
+        g_fail += test_index_ref(s);
+        if (gg::launch_errors() != 0) ++g_fail;
+        std::printf("%s (%d failed)\n", g_fail ? "FAILED" : "ALL OK", g_fail);
+        return g_fail ? 1 : 0;
+    }
     if (argc >= 2 && std::strcmp(argv[1], "--kv") == 0) {   // the caches' packing alone
         test_kv_pack(s);
+        g_fail += test_index_ref(s);
         std::printf("%s (%d failed)\n", g_fail ? "FAILED" : "ALL OK", g_fail);
         return g_fail ? 1 : 0;
     }
@@ -3594,6 +3782,7 @@ int main(int argc, char** argv) {
         return g_fail ? 1 : 0;
     }
     test_kv_pack(s);
+    g_fail += test_index_ref(s);
     test_router_rows(s);
     test_mv(s);
     test_engram_q6k(s);
@@ -3608,6 +3797,7 @@ int main(int argc, char** argv) {
     test_mv_rows(s);
     test_decode_trims(s);
     for (const auto& pr : kQPairs) test_experts_q(512, 256, pr.first, pr.second, s);
+    for (const auto& pr : kUDPairs) test_experts_q(512, 256, pr.first, pr.second, s);
     test_persist(s);
     test_lanes(s);
     test_lane_parity_all(s);

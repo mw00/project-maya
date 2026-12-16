@@ -1,0 +1,13 @@
+## Relay 8: Intel 8-bit tile products (MAYA_GLM_INTEL_MMQ=1) beside today's FP16 route
+V100 batched 8-bit tiles / Intel batched FP16 (old default) | j:jbat0 | u:ibat | tail
+V100 batched 8-bit tiles / Intel batched 8-bit tiles | j:jbat0 | u:ibatmmq | tail
+V100 token path / Intel batched FP16 (old default) | j:jtok | u:ibat | tail
+V100 token path / Intel batched 8-bit tiles | j:jtok | u:ibatmmq | tail
+V100 batched default / Intel batched 8-bit tiles | j:jbat | u:ibatmmq | tail
+V100 batched all FP16 / Intel batched 8-bit tiles | j:jbat1 | u:ibatmmq | tail
+Intel token path / Intel batched 8-bit tiles | u:itok | u:ibatmmq | tail
+Intel batched FP16 / Intel batched 8-bit tiles | u:ibat | u:ibatmmq | tail
+V100 batched 8-bit tiles / V100 token path (baseline) | j:jbat0 | j:jtok | tail
+V100 batched 8-bit tiles / V100 batched all FP16 (baseline) | j:jbat0 | j:jbat1 | tail
+V100 batched 8-bit tiles / Intel batched FP16, one chunk (--prefill 8192; the 8K row only) | j:jbat0 | u:ipf8192 | tail
+V100 token path / Intel batched FP16, one chunk (--prefill 8192; the 8K row only) | j:jtok | u:ipf8192 | tail

@@ -1,12 +1,13 @@
-#include "strata/core/expert_source.hpp"
-#include "strata/kernels/cpu/expert.hpp"
-#include "strata/kernels/cpu/expert_layout.hpp"
+#include "maya/core/expert_source.hpp"
+#include "maya/kernels/cpu/expert.hpp"
+#include "maya/kernels/cpu/expert_layout.hpp"
 
-#if defined(STRATA_NATIVE_EXPERTS)
-#include "strata/kernels/cpu/native_expert.hpp"
+#if defined(MAYA_NATIVE_EXPERTS)
+#include "maya/kernels/cpu/native_expert.hpp"
 #include "ggml.h"
 #endif
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -64,7 +65,7 @@ void create_pack(const fs::path& dir, uint64_t bytes, const std::vector<std::pai
     }
 }
 
-void check_file_size_rejection(strata::core::FileExpertSource& source, const fs::path& dir, int64_t layers,
+void check_file_size_rejection(maya::core::FileExpertSource& source, const fs::path& dir, int64_t layers,
                                int64_t experts, uint64_t expected_bytes) {
     std::string err;
     source.close();
@@ -79,8 +80,8 @@ void check_file_size_rejection(strata::core::FileExpertSource& source, const fs:
 }
 
 void test_canonical_layout() {
-    using namespace strata::core;
-    using namespace strata::kernels::cpu;
+    using namespace maya::core;
+    using namespace maya::kernels::cpu;
     constexpr int64_t layers = 2;
     constexpr int64_t experts = 3;
     const uint64_t layer_bytes = (uint64_t) experts * BLOB;
@@ -120,10 +121,10 @@ void test_canonical_layout() {
     source.close();
 }
 
-#if defined(STRATA_NATIVE_EXPERTS)
+#if defined(MAYA_NATIVE_EXPERTS)
 void test_native_variable_layout() {
-    using namespace strata::core;
-    using namespace strata::kernels::cpu;
+    using namespace maya::core;
+    using namespace maya::kernels::cpu;
     constexpr int64_t layers = 2;
     constexpr int64_t experts = 3;
     constexpr int64_t embedding = 2560;
@@ -182,10 +183,60 @@ void test_native_variable_layout() {
     require(reopened && source.reads() == 1 && reopened[0] == 'c', "reopened native source kept stale state");
     source.close();
 }
+
+void test_native_role_shards() {
+    using namespace maya::core;
+    using namespace maya::kernels::cpu;
+    constexpr int64_t experts = 2;
+    TempDirectory dir;
+
+    NativeFmt fmt;
+    std::string err;
+    require(native_fmt(GGML_TYPE_IQ4_NL, GGML_TYPE_IQ4_NL, H, FF, fmt, err),
+            "could not create the split-shard test format: " + err);
+    const uint64_t per[3] = {fmt.up_off, fmt.down_off - fmt.up_off, fmt.bytes - fmt.down_off};
+    const uint64_t offsets[3] = {11, 13, 17};
+    const char* names[3] = {"gate.gguf", "up.gguf", "down.gguf"};
+    for (int r = 0; r < 3; ++r) {
+        std::vector<uint8_t> bytes(offsets[r] + per[r] * experts);
+        for (int64_t e = 0; e < experts; ++e) {
+            std::fill(bytes.begin() + offsets[r] + e * per[r], bytes.begin() + offsets[r] + (e + 1) * per[r],
+                      (uint8_t) (0x10 * (r + 1) + e));
+        }
+        std::ofstream out(dir.path / names[r], std::ios::binary | std::ios::trunc);
+        require((bool) out, "could not create a synthetic role shard");
+        out.write((const char*) bytes.data(), (std::streamsize) bytes.size());
+        require((bool) out, "could not write a synthetic role shard");
+    }
+    {
+        std::ofstream metadata(dir.path / "native_experts.txt");
+        metadata << "0 " << GGML_TYPE_IQ4_NL << ' ' << GGML_TYPE_IQ4_NL << " 0 " << fmt.bytes << ' '
+                 << offsets[0] << ' ' << offsets[1] << ' ' << offsets[2] << ' '
+                 << names[0] << ' ' << names[1] << ' ' << names[2] << '\n';
+        require((bool) metadata, "could not write split-shard metadata");
+    }
+    require(expert_layout_load(dir.path.string(), 1, experts, err), "could not load split-shard metadata: " + err);
+    require(expert_layout().gguf_file.size() == 3 && expert_layout().gguf_file[1] == names[1] &&
+                expert_layout().gguf_file[2] == names[2], "role-specific shard names were not retained");
+
+    GgufExpertSource source;
+    require(source.open((dir.path / names[0]).string(), 1, experts, 2, err),
+            "could not map split-shard experts: " + err);
+    std::vector<uint8_t> blob(fmt.bytes);
+    for (int64_t e = 0; e < experts; ++e) {
+        require(source.copy_blob(0, e, blob.data()), "could not assemble a split-shard expert");
+        const uint64_t at[3] = {0, fmt.up_off, fmt.down_off};
+        for (int r = 0; r < 3; ++r)
+            for (uint64_t i = 0; i < per[r]; ++i)
+                require(blob[at[r] + i] == (uint8_t) (0x10 * (r + 1) + e),
+                        "an expert role came from the wrong shard or offset");
+    }
+    source.close();
+}
 #endif
 
 void test_complement_plan() {
-    using namespace strata::core::detail;
+    using namespace maya::core::detail;
     std::vector<uint64_t> offsets;
     uint64_t bytes = 0;
     std::string error;
@@ -207,7 +258,7 @@ void test_complement_plan() {
 }
 
 void test_cgroup_memory_budget() {
-    using namespace strata::core::detail;
+    using namespace maya::core::detail;
     constexpr uint64_t GiB = 1ull << 30;
     uint64_t bytes = 0;
 
@@ -242,7 +293,7 @@ void test_cgroup_memory_budget() {
 }
 
 void test_drive_reads_at_once() {
-    using namespace strata::core::detail;
+    using namespace maya::core::detail;
     const std::vector<int> counts = {2, 4, 8, 16};
     // an NVMe: more in flight is faster until ~8; 16 is within 3% of 8, so 8 (the fewest that close to the best)
     require(pick_reads_at_once(counts, {1690, 1970, 2100, 2110}) == 8, "NVMe-like rates did not pick 8");
@@ -261,8 +312,8 @@ void test_drive_reads_at_once() {
 }
 
 void test_begin_layer_prefetch() {
-    using namespace strata::core;
-    using namespace strata::kernels::cpu;
+    using namespace maya::core;
+    using namespace maya::kernels::cpu;
     constexpr int64_t layers = 2;
     constexpr int64_t experts = 3;
     const uint64_t layer_bytes = (uint64_t) experts * BLOB;
@@ -314,8 +365,9 @@ int main() {
         test_drive_reads_at_once();
         test_canonical_layout();
         test_begin_layer_prefetch();
-#if defined(STRATA_NATIVE_EXPERTS)
+#if defined(MAYA_NATIVE_EXPERTS)
         test_native_variable_layout();
+        test_native_role_shards();
 #endif
         std::cout << "file_expert_source_test: PASS\n";
         return 0;

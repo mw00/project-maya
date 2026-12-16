@@ -13,13 +13,14 @@ import re
 import sys
 import threading
 import unittest
+from unittest import mock
 import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve import loop_guard as LG  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
-from serve.server import (IM_END, LOOP_STOP_NOTE, THINK_NOTE, THINK_RESTARTS, ByteTokenizer, Service, check_request_sampling,  # noqa: E402
+from serve.server import (IM_END, LOOP_STOP_NOTE, THINK_NOTE, THINK_RESTARTS, THINK_STOP_NOTE, ByteTokenizer, Service, check_request_sampling,  # noqa: E402
                           loop_guard_setting, serve)
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -756,6 +757,54 @@ class ScriptEngine:
             yield t
 
 
+class LongCycle(unittest.TestCase):
+    """#1220: a loop of more than TOOL_WINDOW different calls (a round of 13 or 30, the same results every time)."""
+
+    @staticmethod
+    def rounds(n, times, tail=0):
+        one = [(f"cat part{i}.txt", f"contents of part {i}") for i in range(n)]
+        return one * times + one[:tail]
+
+    def messages(self, rounds):
+        return ToolRepeat().messages(agent(*rounds))
+
+    def test_a_13_call_round_is_a_loop(self):
+        self.assertIsNone(LG.tool_repeat(self.messages(self.rounds(13, 2, tail=12))))      # twice: not yet
+        self.assertEqual(LG.tool_repeat(self.messages(self.rounds(13, 3))), LG.ToolRepeat("bash", 3))
+        # (stops anywhere in the round it is in: the last call is the one that counts as made again)
+        self.assertEqual(LG.tool_repeat(self.messages(self.rounds(13, 3, tail=5))), LG.ToolRepeat("bash", 3))
+        self.assertEqual(LG.tool_blocked(self.messages(self.rounds(13, 4))), {})
+        got = LG.tool_blocked(self.messages(self.rounds(13, LG.TOOL_BLOCK)))
+        self.assertEqual(len(got), 13)
+        self.assertTrue(all(v.times == LG.TOOL_BLOCK for v in got.values()))
+
+    def test_a_30_call_round_is_a_loop(self):
+        self.assertIsNone(LG.tool_repeat(self.messages(self.rounds(30, 2, tail=29))))
+        self.assertEqual(LG.tool_repeat(self.messages(self.rounds(30, 3))), LG.ToolRepeat("bash", 3))
+        self.assertEqual(len(LG.tool_blocked(self.messages(self.rounds(30, LG.TOOL_BLOCK)))), 30)
+
+    def test_the_user_speaking_starts_the_count_over(self):
+        req = agent(*self.rounds(13, 3))
+        req["messages"].append({"role": "user", "content": "try something else"})
+        self.assertEqual(LG.tool_blocked(ToolRepeat().messages(req)), {})
+
+    def test_no_loop_where_calls_or_results_differ(self):
+        long = [(f"cat file{i}.txt", f"contents {i}") for i in range(60)]           # 60 different calls
+        self.assertIsNone(LG.tool_repeat(self.messages(long)))
+        self.assertEqual(LG.tool_blocked(self.messages(long)), {})
+        # the same 13 commands three times, but the results change (the work is going on): not a loop
+        moving = [(f"make t{i}", f"{k} failed") for k in (9, 6, 3) for i in range(13)]
+        self.assertIsNone(LG.tool_repeat(self.messages(moving)))
+        self.assertEqual(LG.tool_blocked(self.messages(moving)), {})
+        # two whole rounds and a long run of other calls in between: only two rounds
+        mixed = self.rounds(13, 2) + long[:20] + self.rounds(13, 1)
+        self.assertIsNone(LG.tool_repeat(self.messages(mixed)))
+        # a round broken in the middle (one call different) is not a whole round repeated
+        broken = self.rounds(13, 3)
+        broken[20] = ("cat other.txt", "something else")
+        self.assertIsNone(LG.tool_repeat(self.messages(broken)))
+
+
 class ToolBlock(unittest.TestCase):
     """After TOOL_NUDGES notes the model wrote the same call again (GLM-5.3: "the loop guard is right, act
     differently" - and the same grep, ten more times): that call is blocked - it never reaches the client, the server
@@ -1227,7 +1276,62 @@ class ThinkingMarkers(unittest.TestCase):
         eos = tok.encode(DS_EOS, parse_special=True)[0]
         seq = tok.encode("thinking ", parse_special=True) + [eos]
         svc, eng, text, reason, calls, done = self.answer(seq, tok=tok)
-        self.assertEqual((len(eng.prompts), done["finish"], text), (1 + THINK_RESTARTS, "stop", ""))
+        # the last restart is the answer's: the reasoning is closed, </think> is in the prompt, and the continuation
+        # (a third engine call) is the model writing its answer - the fixture replays its one script, so that replay
+        # is the answer here, not the note
+        self.assertEqual((len(eng.prompts), done["finish"]), (1 + THINK_RESTARTS, "stop"))
+        self.assertTrue(text.strip())                       # (never an empty answer: the client would retry it)
+
+    def test_a_whole_thinking_turn_is_never_empty(self):
+        # the shape an agent gets from DeepSeek-V4.1 when the history carries its reasoning as plain text: the answer
+        # (and the tool calls) written inside the thinking, then the engine's EOS - every time the server resumes.
+        # The last restart closes the thinking and the continuation is the answer: the fixture's replay of its
+        # script, so the turn ends with something to read, never with a reasoning block and no content at all.
+        tok = DeepTok()
+        eos = tok.encode(DS_EOS, parse_special=True)[0]
+        seq = tok.encode("Let me check these.\n\nLet me do it.", parse_special=True) + [eos]
+        svc, eng, text, reason, calls, done = self.answer(seq, tok=tok)
+        self.assertEqual((done["finish"], len(eng.prompts)), ("stop", 1 + THINK_RESTARTS))
+        self.assertIn("Let me do it.", reason)              # (what it wrote stayed the reasoning: not the answer)
+        self.assertTrue(text.strip())                       # (the answer is the continuation's: never empty)
+
+    def test_no_resume_a_call_at_the_thinking_s_end_is_read_out_of_it(self):
+        # no resume the template can render: the restarts never run, the turn ends at the first EOS - and a call
+        # the reasoning ENDS with is read out of it by the salvage (the note only when there is no such call)
+        from serve.frontend import openai_to_messages
+        tok = DeepTok()
+        eos = tok.encode(DS_EOS, parse_special=True)[0]
+        seq = tok.encode("Let me look.\n\n", parse_special=True) + \
+            tok.encode(call_text("ls -la"), parse_special=True) + [eos]
+        eng = SeqEngine(tok, seq)
+        svc = Server().service(eng)
+        msgs, tools, kw = openai_to_messages(agent())
+        ids, thinking, max_new = svc.prepare(msgs, tools, kw, 2000)
+        events, done = [], None
+        for kind, x in svc.run(ids, thinking, tools, max_new, {"_blocked": None, "_think_resume": None},
+                               threading.Event()):
+            if kind == "event":
+                events.append(x)
+            elif kind == "done":
+                done = x
+        text = "".join(e.text for e in events if e.kind == "content")
+        calls = [e.call.name for e in events if e.kind == "tool_call"]
+        self.assertEqual((len(eng.prompts), done["finish"]), (1, "stop"))
+        self.assertEqual(calls, ["bash"])                   # (the call its reasoning ended with)
+        self.assertNotIn(THINK_STOP_NOTE, text)
+
+    def test_a_call_written_in_the_thinking_is_read_out_of_it(self):
+        # the turn a DeepSeek agent really dies in: the model writes the call it means to make INSIDE its thinking and
+        # ends the turn there.  The answer channel never sees it, so nothing went out at all - the call is read out of
+        # what the model wrote (see the salvage in the restarts' last branch), not the note
+        tok = DeepTok()
+        eos = tok.encode(DS_EOS, parse_special=True)[0]
+        seq = tok.encode("Let me look.\n\n", parse_special=True) + \
+            tok.encode(call_text("ls -la"), parse_special=True) + [eos]
+        svc, eng, text, reason, calls, done = self.answer(seq, tok=tok)
+        self.assertEqual(calls, ["bash"])                   # (the call it wrote in the thinking, as the answer's)
+        self.assertNotIn(THINK_STOP_NOTE, text)
+        self.assertIn("<tool_call>", reason)                # (still the reasoning's text too: nothing was moved)
 
     def test_a_marker_in_code_or_a_call_in_the_answer_is_text(self):
         tok = DeepTok()
@@ -1267,6 +1371,28 @@ class ThinkingMarkers(unittest.TestCase):
         svc, eng, text, reason, calls, done = self.answer(seq, tok=tok)
         self.assertEqual((len(eng.prompts), done["finish"]), (1, "stop"))
         self.assertIn("ANSWER OK", text)
+
+    def test_a_second_think_end_in_the_answer_is_dropped(self):
+        # the answer's continuation runs after the reasoning was closed (the last restart's shape): a model that
+        # closes once more - or closes first and reasons on in the content, as its context's examples show it -
+        # would otherwise put the tag verbatim into the answer's text (46 turns of 11-23).  The tag is no one's text
+        tok = DeepTok()
+        tag = chr(0x3c) + "/think" + chr(0x3e)             # the end-of-thinking tag, spelled out codepoint-wise
+        end = tok.encode(tag, parse_special=True)[0]
+        seq = tok.encode("thinking about it", parse_special=True) + [end] + \
+            tok.encode("ANSWER OK", parse_special=True) + [end] + \
+            tok.encode(" the model wrote this on in the content", parse_special=True)
+        svc, eng, text, reason, calls, done = self.answer(seq, tok=tok, token_only_end=True)
+        self.assertNotIn(tag, text)                         # (the second one: dropped, not the answer's text)
+        self.assertIn("the model wrote this on in the content", text)   # (what follows it: still the answer)
+        self.assertNotIn(tag, reason)                       # (the first one closed the reasoning: not its text either)
+        # #1392: what came between the two closes was thinking - the reasoning's, not the answer's
+        self.assertIn("ANSWER OK", reason)
+        self.assertNotIn("ANSWER OK", text)
+        with mock.patch("serve.server.THINK_RECLOSE_HOLD", 0):    # (no hold: as before #1392)
+            svc, eng, text, reason, calls, done = self.answer(seq, tok=tok, token_only_end=True)
+        self.assertIn("ANSWER OK", text)
+        self.assertNotIn(tag, text)
 
     def test_a_gguf_named_tokenizer_resumes_at_every_turn_end_the_engine_stops_at(self):
         # GLM's pack tokenizer names its ids by their GGUF keys (no "eos"), and the GLM engine ends at every turn-end
@@ -1327,6 +1453,238 @@ class Hy4(unittest.TestCase):
         self.assertEqual(done["finish"], "stop")
         self.assertEqual(eng.calls[-1][0][-1], think_end)          # the thinking closed by the model's own token
         self.assertEqual(svc.loop_guard_counts["thinking_closed"], 1)
+
+
+class Memo(unittest.TestCase):
+    """MAYA_LOOP_GUARD_MEMO: the scans of a whole conversation give what they give without it - for random
+    conversations that repeat themselves in every way the guard looks for, as a client sends them (new objects every
+    request), grown, edited, cut, rolled back and taken up again, with other conversations in between; with a memo
+    so small that it turns over all the time, too.  (The rest of this file passes with MAYA_LOOP_GUARD_MEMO=1 set.)"""
+
+    WORDS = ("alpha beta gamma delta build test link error line file make run check value result path node "
+             "kernel token stream").split()
+
+    def setUp(self):
+        self.was = LG.MEMO
+        self.caps = [(m, m.cap) for m in (LG._ARGS, LG._RESULT, LG._SAID)]
+        self.addCleanup(self.restore)
+
+    def restore(self):
+        LG.MEMO = self.was
+        for m, cap in self.caps:
+            m.cap = cap
+            m.clear()
+
+    def text(self, rng, big=False):
+        """Prose from a few stock sentences (so pieces come back), now and then a code block, numbers, the model's
+        talk about its loop, odd spacing, non-ASCII."""
+        stock = ["Hmm - hold on: I realize something important.", "Now let me check the build.", "OK.", "Done.",
+                 "I keep repeating myself, I am in a loop.", "The loop guard is right.", "Result: 12 bytes received.",
+                 "Result: 15 bytes received.", "```\nmake -j8\nexit 0\n```", "Größe: 3 – fertig.", "}", ""]
+        out = []
+        for _ in range(rng.randrange(0, 6 if not big else 60)):
+            if rng.random() < 0.6:
+                out.append(rng.choice(stock))
+            else:
+                out.append(" ".join(rng.choice(self.WORDS) for _ in range(rng.randrange(1, 12))) +
+                           rng.choice([".", "!", "?", "", " %d" % rng.randrange(100)]))
+            out.append(rng.choice([" ", "\n", "\n\n", "", "  \n "]))
+        return "".join(out)
+
+    def call(self, rng):
+        name = rng.choice(["bash", "read", "grep"])
+        args = rng.choice([{"cmd": "make"}, {"cmd": "sleep 5; make"}, {"path": "a.c", "n": rng.randrange(3)},
+                           {"pattern": rng.choice(self.WORDS)}, "not json", "", None])
+        if isinstance(args, dict) and rng.random() < 0.7:
+            args = json.dumps(args) if rng.random() < 0.8 else json.dumps(args, indent=1)   # (a client's string)
+        fn = {"name": name, "arguments": args}
+        return {"id": "c%d" % rng.randrange(10 ** 6), "type": "function", "function": fn} if rng.random() < 0.9 else fn
+
+    def result(self, rng, big=False):
+        r = rng.random()
+        if r < 0.5:
+            return rng.choice(["ok", "error: 1 failed", "bytes received: 12", "bytes received: 15", "", "\x00\ufffd x"])
+        if r < 0.6:
+            return [{"type": "text", "text": "ok"}, {"type": "image_url"}]           # (content parts: not a string)
+        if r < 0.65:
+            return None
+        return self.text(rng, big)
+
+    def turn(self, rng, big=False):
+        """The messages a step of a conversation adds."""
+        r = rng.random()
+        if r < 0.15:
+            return [{"role": "user", "content": rng.choice(["continue", "ok", "Please go on.", "what now?", "fix it",
+                                                            [{"type": "text", "text": "continue"}]])}]
+        if r < 0.2:
+            return [{"role": "system", "content": "note"}]
+        m = {"role": "assistant"}
+        if rng.random() < 0.8:
+            m["content"] = rng.choice([self.text(rng, big), "", None, [{"type": "text", "text": "Done."}]])
+        if rng.random() < 0.6:
+            m["reasoning_content"] = rng.choice([self.text(rng, big), self.text(rng, big), "", None])
+        out = [m]
+        if rng.random() < 0.75:
+            calls = [self.call(rng) for _ in range(rng.choice([1, 1, 1, 2, 3]))]
+            m["tool_calls"] = calls
+            n = len(calls) if rng.random() < 0.85 else rng.randrange(0, len(calls) + 2)   # (results missing, one more)
+            out += [{"role": "tool", "tool_call_id": "x", "content": self.result(rng, big)} for _ in range(n)]
+        return out
+
+    def scans(self, messages):
+        fresh = json.loads(json.dumps(messages))            # a request's own objects, as the server parses them
+        before = json.dumps(fresh)
+        c = LG.collapse(fresh)
+        out = (LG.tool_blocked(fresh), LG.echoes(fresh), LG.tool_repeat(fresh), c, LG.said_before(fresh),
+               LG.conv_chars(fresh), LG._tool_calls(fresh))
+        self.assertEqual(json.dumps(fresh), before)         # (the request's messages are left as they came)
+        return out
+
+    def both(self, messages):
+        LG.MEMO = False
+        plain = self.scans(messages)
+        LG.MEMO = True
+        memo = self.scans(messages)
+        self.assertEqual(plain, memo)
+        self.assertIs(type(plain[4]), set)                  # (said_before: a set, used for `in` only - no order)
+        self.assertIs(type(memo[4]), set)
+        self.assertEqual(repr(plain[:4] + plain[5:]), repr(memo[:4] + memo[5:]))   # (the same types and order too)
+        return plain
+
+    def run_conversations(self, seed, rounds, big=False):
+        rng = random.Random(seed)
+        seen = {"blocked": 0, "echoes": 0, "repeat": 0, "collapse": 0}
+        for _ in range(rounds):
+            convs = [[{"role": "user", "content": "start %d" % k}] for k in range(3)]
+            kept = []                                       # earlier states, to roll back to
+            for _ in range(rng.randrange(8, 30)):
+                k = rng.randrange(3)
+                conv, op = convs[k], rng.random()
+                if op < 0.62:
+                    step = self.turn(rng, big)
+                    if rng.random() < 0.45 and len(conv) > 2:      # the same step again: what a loop is made of
+                        step = json.loads(json.dumps(rng.choice(kept)[1][-3:] if kept and rng.random() < 0.3
+                                                     else self.last_round(conv) or step))
+                        step = step * rng.choice([1, 1, 2, 6])     # (... and again: until a call is blocked)
+                    conv = conv + step
+                elif op < 0.72 and len(conv) > 1:                  # cut
+                    conv = conv[:rng.randrange(1, len(conv))]
+                elif op < 0.84 and len(conv) > 1:                  # an edit somewhere: a text, a result, a role, a call
+                    conv = json.loads(json.dumps(conv))
+                    m = conv[rng.randrange(len(conv))]
+                    what = rng.random()
+                    if what < 0.5:
+                        m["content"] = self.text(rng) if rng.random() < 0.7 else LG._text(m.get("content")) + " 7"
+                    elif what < 0.7 and m.get("tool_calls"):
+                        m["tool_calls"] = m["tool_calls"][:-1] + [self.call(rng)]
+                    elif what < 0.85:
+                        m["reasoning_content"] = self.text(rng)
+                    else:
+                        m["role"] = rng.choice(["user", "assistant", "tool"])
+                elif op < 0.9 and kept:                            # back to an earlier state of any of them
+                    conv = rng.choice(kept)[1]
+                elif op < 0.95 and len(conv) > 3:                  # a message taken out of the middle
+                    at = rng.randrange(1, len(conv) - 1)
+                    conv = conv[:at] + conv[at + 1:]
+                else:                                              # the other conversation's tail on this one
+                    conv = conv + json.loads(json.dumps(convs[(k + 1) % 3][-4:]))
+                convs[k] = conv
+                kept.append((k, conv))
+                r = self.both(conv)
+                seen["blocked"] += bool(r[0])
+                seen["echoes"] += bool(r[1])
+                seen["repeat"] += r[2] is not None
+                seen["collapse"] += r[3] is not None
+        return seen
+
+    @staticmethod
+    def last_round(conv):
+        """The last assistant message with its results (to say and do again)."""
+        for i in range(len(conv) - 1, -1, -1):
+            if conv[i].get("role") == "assistant":
+                return conv[i:i + 4]
+        return None
+
+    def test_random_conversations(self):
+        seen = self.run_conversations(1121, 150)
+        for k, n in seen.items():                           # (the conversations do reach what the guard looks for)
+            self.assertGreater(n, 20, k)
+
+    def test_a_memo_that_turns_over(self):
+        for m in (LG._ARGS, LG._RESULT, LG._SAID):
+            m.clear()
+            m.cap = 2000                                    # (a few entries a generation; some texts never kept)
+        self.run_conversations(7, 60)
+        for m in (LG._ARGS, LG._RESULT, LG._SAID):
+            self.assertLessEqual(m.size, m.cap // 2 + m.cap // 8)
+            self.assertLessEqual(sum(m.cost(k, v) for k, v in m.new.items()), m.cap // 2 + m.cap // 8)
+
+    def test_long_conversations(self):
+        os.environ["MAYA_LOOP_GUARD_COLLAPSE_MAX"] = "4000"         # (both sides of the limit come up)
+        self.addCleanup(os.environ.pop, "MAYA_LOOP_GUARD_COLLAPSE_MAX", None)
+        self.run_conversations(3, 25, big=True)
+
+    def test_over_the_limit(self):
+        """_conv_over is conv_chars(..) > limit, at the limit itself and around it."""
+        rng = random.Random(11)
+        for _ in range(200):
+            conv = [{"role": "user", "content": "start"}]
+            for _ in range(rng.randrange(0, 12)):
+                conv += self.turn(rng)
+            n = LG.conv_chars(conv)
+            for limit in (n - 1, n, n + 1, 1, rng.randrange(1, n + 2), -3):
+                self.assertEqual(LG._conv_over(conv, limit), n > limit, (n, limit))
+        self.assertEqual(LG._conv_over([], -1), LG.conv_chars([]) > -1)
+
+    def test_strings_only(self):
+        """A key that is not a str itself goes the plain way; equal strings give one entry."""
+        LG.MEMO = True
+        for m in (LG._ARGS, LG._RESULT, LG._SAID):
+            m.clear()
+
+        class S(str):
+            pass
+        self.assertEqual(LG._akey(S('{"a": 1}')), LG.args_key('{"a": 1}'))
+        self.assertEqual(LG._akey({"a": 1}), LG.args_key({"a": 1}))
+        self.assertEqual(LG._res(["x"]), LG._same(["x"]))
+        self.assertEqual(LG._res(1), LG._same(1))
+        self.assertEqual((len(LG._ARGS.new), len(LG._RESULT.new)), (0, 0))
+        self.assertEqual(LG._akey('{"b": 1, "a": 2}'), LG._akey("".join(['{"b": 1,', ' "a": 2}'])))
+        self.assertEqual(LG._res("1"), '"1"')
+        self.assertEqual((len(LG._ARGS.new), len(LG._RESULT.new)), (1, 1))
+        self.assertIsNone(LG._said({"role": "assistant", "content": [{"type": "text", "text": "x"}]}))
+        self.assertIsNone(LG._said({"role": "assistant", "content": "x", "reasoning_content": 5}))
+
+    def test_threads(self):
+        """Requests prepared at once (the handler threads): the same results, the memo within its size."""
+        LG.MEMO = False
+        rng = random.Random(5)
+        convs = []
+        for k in range(8):
+            conv = [{"role": "user", "content": "start"}]
+            for _ in range(40):
+                conv += self.turn(rng)
+            convs.append(conv)
+        want = [self.scans(c) for c in convs]
+        LG.MEMO = True
+        for m in (LG._ARGS, LG._RESULT, LG._SAID):
+            m.clear()
+            m.cap = 20000
+        bad = []
+
+        def work(k):
+            for _ in range(30):
+                fresh = json.loads(json.dumps(convs[k]))
+                got = (LG.tool_blocked(fresh), LG.echoes(fresh), LG.tool_repeat(fresh), LG.collapse(fresh),
+                       LG.said_before(fresh), LG.conv_chars(fresh), LG._tool_calls(fresh))
+                if got != want[k]:
+                    bad.append(k)
+        ts = [threading.Thread(target=work, args=(k,)) for k in range(8)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        self.assertEqual(bad, [])
 
 
 if __name__ == "__main__":

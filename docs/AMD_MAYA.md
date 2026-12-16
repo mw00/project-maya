@@ -44,11 +44,10 @@ are the kernel KFD topology order shown by `--check`; on the test machine the
 installer accepts `gfx1100`, `gfx1201` and `gfx1151` and compiles the binary for the
 architectures of the chosen cards only (`gfx1100;gfx1201` for that 7900 XT + R9700).
 
-RDNA 2 (`gfx1030`: RX 6800 / 6800 XT / 6900 XT / 6950 XT, Radeon PRO V620 / W6800) is accepted too, as experimental:
-it has been run on a Radeon PRO V620 with ROCm 7 - please report how it goes on other RDNA 2 cards in an issue. These
-cards have no matrix cores (WMMA), so the engine uses its portable kernels there (the prompt attention on the F32
-kernel), and a build for RDNA 2 cards alone needs no rocWMMA headers (ROCm 7 no longer ships them). The ROCm
-installation needs its library kernels (hipBLAS) for `gfx1030`.
+RDNA 2 (`gfx1030`: RX 6800 / 6800 XT / 6900 XT / 6950 XT, Radeon PRO V620 / W6800; `gfx1031`: RX 6700 XT / 6750 XT, 12 GB — not validated yet) and RDNA 4 (`gfx1200`: RX 9060 XT, 8 or 16 GB — not validated yet) are accepted too, as experimental:
+`gfx1030` has been run on a Radeon PRO V620 with ROCm 7; `gfx1031` and `gfx1200` have been compile-checked on ROCm 7.14 but not run on real hardware by Maya's team yet — please report how they go in an issue.
+RDNA 2 cards have no matrix cores (WMMA), so every engine takes its portable non-WMMA kernels there (prompt attention on the F32 kernel), and a build for RDNA 2 cards alone needs no rocWMMA headers. RDNA 4 (`gfx1200`) uses the same RDNA 4 matrix-core kernels and ROCm/HIP driver stack as `gfx1201`.
+The ROCm installation needs its library kernels (hipBLAS / Tensile) for the card's architecture: on Windows, setup installs AMD's ROCm 7.14.1 `rocm-sdk-device-gfx1031` or `rocm-sdk-device-gfx1200` wheel automatically; on Linux, stock `repo.radeon.com` ROCm ships `gfx1200` natively while `gfx1031` needs either AMD's ROCm 7.14.1 multi-arch `rocm-sdk-device-gfx1031` wheel (or `ROCBLAS_TENSILE_LIBPATH` pointing at one), or a `gfx1030;gfx1031` build run with `HSA_OVERRIDE_GFX_VERSION=10.3.0`.
 
 Configs are named `maya-<quant>-hip.json` and
 select the AMD device through `HIP_VISIBLE_DEVICES`.
@@ -229,6 +228,25 @@ Linux limits how much of the RAM a GPU may take (by default about half). The set
 Hy4-Flash also sets up on an AMD GPU under Windows - a Strix Halo / Gorgon Halo, or a Radeon card - with the same command as the other models (`START-MAYA.bat --backend hip --setup --model hy4-flash-maya-xs`). It is **experimental: we have not run it on Windows ourselves** (no Windows PC with an AMD GPU here). It is the same engine that runs on Linux, built with AMD's SDK for Windows the way GLM's and DeepSeek's engines are, with the same Windows rules they follow: on a Halo the model stays within the memory Windows gives the GPU (Variable Graphics Memory, set in AMD Software) and within what Windows can still commit (the RAM and the page file), and the setup says once that the platform is experimental. With several AMD GPUs, tensor parallel is not taken by default on Windows (the layers split over the GPUs; `--tp N` in the config's `"args"` asks for it).
 
 **If it does not work.** A start that stops, an answer that never comes (the engine waiting with the GPU idle) or answers that look wrong: please open an issue with your GPU, Windows version, the setup's output and the engine's log from the start (its first line says the platform is experimental), and, if it stops or hangs, whether it runs with `"GPU_FLUSH_ON_EXECUTION": "1"` in the config's `"env"` (AMD's runtime then sends the GPU its work at once - slower, but it tells us where to look). Meanwhile: turn drafting off (`--drafting off` at the setup), or run Hy4-Flash on Linux on the same PC (see above), or pick another model - GLM-5.3-Flash and DeepSeek-V4.1-Flash have been run on AMD under Windows.
+
+### Inkling-2-Mini
+
+`./maya.sh --setup --backend hip --model inkling-2-mini` (Linux). Its engine (`maya-ik2`) runs on an RDNA 2 (`gfx1030` / `gfx1031`, portable kernels, not validated yet), RDNA 3 / 3.5 or RDNA 4 (`gfx1200` not validated yet, `gfx1201`)
+GPU with 12 GB of VRAM or more (8 GB or more for RX 9060 XT / RX 6700 XT, not validated yet; other AMD cards and Inkling 2 Small keep the 12 GB floor) - under 24 GB the experts the card does not hold stay in RAM (about 13 GB of RAM with an 8 GB card, about 9 GB with a 12 GB card) - or a Strix Halo / Gorgon Halo, whose memory is the RAM and holds the whole model (the
+setup counts what the system leaves, less max(8 GB, 10%)). Run by Maya's team on a
+Radeon 8065S (Gorgon Halo, Ubuntu, ROCm 7.1): text, thinking, tool calls and pictures, the same greedy answers over
+starts; Radeon RX 6700 XT / 6800 / 6900, RX 7000 and RX 9060 XT / 9070 cards build the same engine but have not been run here yet. Older AMD GPUs and AMD
+under Windows are refused by the setup in one line. docs/INKLING2.md has the engine's AMD paths.
+
+### Ling-3.2-air
+
+`./maya.sh --setup --backend hip --model ling-3.2-air-maya-s` (Linux). Its engine (`maya-ling`) runs on RDNA 2 (`gfx1030` / `gfx1031`, not validated yet), RDNA 3 / 3.5 or RDNA 4 (`gfx1200` not validated yet, `gfx1201`)
+GPUs of 8 GB or more, one or several - the experts the card does not hold are computed from RAM, as on
+NVIDIA - or a Strix Halo / Gorgon Halo, whose memory is the RAM (the setup counts what the system leaves, less max(8 GB,
+10%), and the engine keeps that much free beside its expert pool). Several cards (`--gpus 0,1,2`) split the layers
+between them, as on NVIDIA. Run by Maya's team on a Radeon 8065S (Gorgon Halo, Ubuntu, ROCm 7.14), and by a contributor
+on three Radeon RX 7900 XTX (gfx1100, ROCm 7.2.1). An APU together with other GPUs, older AMD GPUs and AMD under Windows
+are refused by the setup in one line. docs/LING.md has the rest.
 
 ## Instinct MI300X / MI325X
 

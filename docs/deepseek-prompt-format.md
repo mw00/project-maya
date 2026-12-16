@@ -1,10 +1,21 @@
 # DeepSeek-V4.1 prompt format
 
-The server uses DeepSeek's MIT-licensed `encoding/encoding.py` at revision
-`1bae0e1088993b9b82de08f59de5be5a34e42170` of
-[deepseek-ai/DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017/tree/1bae0e1088993b9b82de08f59de5be5a34e42170/encoding).
-The source is vendored as `serve/ds41_encoding.py`, without functional changes;
-its copyright and permission notice are in `LICENSE.deepseek-v41`. Other model families keep their Jinja renderer.
+The server uses DeepSeek's MIT-licensed `encoding/encoding.py` vendored as
+`serve/ds41_encoding.py`, updated to revision `8108c1f477ea07125394e8be834696f6f9b13cfe` of
+[deepseek-ai/DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214/tree/8108c1f477ea07125394e8be834696f6f9b13cfe/encoding)
+without functional changes; its copyright and permission notice are in
+`LICENSE.deepseek-v41`. Rendered prompt text is byte-identical between
+DeepSeek-V4.1-Flash-1017 (`1bae0e1088993b9b82de08f59de5be5a34e42170`) and
+DeepSeek-V4.1-Flash-1214 (`8108c1f4`). Other model families keep their Jinja renderer.
+
+For `DeepSeek-V4.1-Flash-1214` models (selected by the GGUF's `general.name`, or a model name/label/directory containing
+`1214`), `Service.render_ids` uses the 1214 encoder's `_Prompt.special_spans` directly:
+template control tokens, genuine image placeholders, and the eight grounding markers
+(`<｜ref｜>`, `<｜/ref｜>`, `<｜box｜>`, `<｜/box｜>`, `<｜point｜>`, `<｜/point｜>`,
+`<｜polygon｜>`, `<｜/polygon｜>`) inside assistant content, reasoning, and tool-call
+arguments keep their control-token IDs, while all special-token spellings in user text,
+system text, and tool results are tokenized as ordinary literal text. For 1017 models,
+the existing `mark_literals` / `PromptMemo` path stays unchanged.
 
 The DeepSeek adapter preserves later system/developer messages, reminders, tasks,
 message-local tool declarations, tool call/result IDs and text-block boundaries.

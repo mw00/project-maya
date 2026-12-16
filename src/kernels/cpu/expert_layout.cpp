@@ -1,30 +1,31 @@
 // src/kernels/cpu/expert_layout.cpp - plan v0.3 P6: the per-layer expert table.  See the header.
-#include "strata/kernels/cpu/expert_layout.hpp"
+#include "maya/kernels/cpu/expert_layout.hpp"
 
-#include "strata/platform/cpu_relax.hpp"
+#include "maya/platform/cpu_relax.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 #if defined(_MSC_VER)
 #include <intrin.h>
 #include <immintrin.h>
-#elif defined(STRATA_X86)
+#elif defined(MAYA_X86)
 #include <cpuid.h>
 #endif
 #include <fstream>
 #include <sstream>
 
-namespace strata::kernels::cpu {
+namespace maya::kernels::cpu {
 namespace {
 ExpertLayout g_layout;
 }
 
 const ExpertLayout& expert_layout() { return g_layout; }
 
-#if !defined(STRATA_X86)
+#if !defined(MAYA_X86)
 bool cpu_avx512_ok() { return false; }
 bool cpu_avx512bw_ok() { return false; }
 bool cpu_avx2_ok() { return false; }
+bool cpu_avx1_ok() { return false; }
 #else
 bool cpu_avx512_ok() {
     static const bool ok = [] {
@@ -124,7 +125,41 @@ bool cpu_avx2_ok() {
     return ok;
 }
 
-#endif  // STRATA_X86
+// AVX without AVX2 (the 128-bit expert rows' gate, iq_avx1.cpp): AVX, SSE4.1, SSSE3 and OSXSAVE in CPUID leaf 1, the
+// OS saving the XMM and YMM state, and no cpu_avx2_ok() - ggml-cpu, built for such a CPU, runs its __AVX__ dots
+static bool cpu_avx1_probe() {
+    unsigned r[4] = {0, 0, 0, 0};
+#if defined(_MSC_VER)
+    int x[4];
+    __cpuidex(x, 0, 0);
+    for (int i = 0; i < 4; ++i) r[i] = (unsigned) x[i];
+    if (r[0] < 1) return false;
+    __cpuidex(x, 1, 0);
+    for (int i = 0; i < 4; ++i) r[i] = (unsigned) x[i];
+#else
+    __cpuid_count(0, 0, r[0], r[1], r[2], r[3]);
+    if (r[0] < 1) return false;
+    __cpuid_count(1, 0, r[0], r[1], r[2], r[3]);
+#endif
+    const unsigned ecx1 = r[2];
+    if (!((ecx1 >> 9) & 1u) || !((ecx1 >> 19) & 1u) || !((ecx1 >> 27) & 1u) || !((ecx1 >> 28) & 1u))
+        return false;   // SSSE3, SSE4.1, OSXSAVE, AVX
+#if defined(_MSC_VER)
+    const unsigned long long xcr0 = _xgetbv(0);
+#else
+    unsigned lo = 0, hi = 0;
+    __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+    const unsigned long long xcr0 = ((unsigned long long) hi << 32) | lo;
+#endif
+    return (xcr0 & 0x6) == 0x6;   // the OS saves the XMM and YMM state
+}
+
+bool cpu_avx1_ok() {
+    static const bool ok = !cpu_avx2_ok() && cpu_avx1_probe();
+    return ok;
+}
+
+#endif  // MAYA_X86
 
 // A CPU without AVX2 (and without AVX-512) has no kernel for these: say so instead of an illegal instruction.
 // Run with the CPU expert lane off (MAYA_GLM_CPU_LANE=0) so the GPUs compute every expert.
@@ -148,7 +183,7 @@ void act_quant_any(const float* x, int n, ActQ& a) {
     else act_quant_q8_1_avx2(x, n, a);
 }
 
-#if !defined(STRATA_NATIVE_EXPERTS)
+#if !defined(MAYA_NATIVE_EXPERTS)
 // Without ggml-cpu no native pack loads (expert_layout_load refuses), so these are never reached.
 bool native_experts_available() noexcept { return false; }
 bool native_fmt(int, int, int64_t, int64_t, NativeFmt&, std::string& err) { err = "built without native experts"; return false; }
@@ -172,7 +207,7 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
         g_layout = L;
         return true;
     }
-#if !defined(STRATA_NATIVE_EXPERTS)
+#if !defined(MAYA_NATIVE_EXPERTS)
     err = "this pack has native (IQ) experts but the engine was built without MAYA_NATIVE_EXPERTS";
     return false;
 #else
@@ -227,10 +262,12 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
             L.gguf_off[(size_t) (3 * l)] = go;
             L.gguf_off[(size_t) (3 * l + 1)] = uo;
             L.gguf_off[(size_t) (3 * l + 2)] = dox;
-            std::string file;             // v3: the shard that holds this layer (a file name beside --native)
+            std::string file, file_u, file_d; // v3/v4: 1 shard for layer or 3 shards (gate, up, down)
             if (ss >> file) {
-                if (L.gguf_file.empty()) L.gguf_file.assign((size_t) n_layers, std::string());
-                L.gguf_file[(size_t) l] = file;
+                if (L.gguf_file.empty()) L.gguf_file.assign((size_t) (3 * n_layers), std::string());
+                L.gguf_file[(size_t) (3 * l)] = file;
+                L.gguf_file[(size_t) (3 * l + 1)] = (ss >> file_u) ? file_u : file;
+                L.gguf_file[(size_t) (3 * l + 2)] = (ss >> file_d) ? file_d : file;
             }
         }
         L.fmt[(size_t) l] = f;
@@ -252,4 +289,4 @@ bool expert_layout_load(const std::string& pack_dir, int64_t n_layers, int64_t n
 #endif
 }
 
-}  // namespace strata::kernels::cpu
+}  // namespace maya::kernels::cpu

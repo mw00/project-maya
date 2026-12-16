@@ -4,9 +4,9 @@
 // requests with GlmExpertHelper (integrated mode) until the lead quits or ends.  Linux only.
 //   maya-glm-helper --ctl FD --region FD:BYTES:LEAD_ADDRESS [--region ...]
 // MAYA_GLM_HELPER_DEVICE: this program's GPU (default 0).
-#include "strata/core/glm_helper_link.hpp"
-#include "strata/core/remote_experts.hpp"
-#include "strata/prefill/moe_mmq.hpp"
+#include "maya/core/glm_helper_link.hpp"
+#include "maya/core/remote_experts.hpp"
+#include "maya/prefill/moe_mmq.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -21,9 +21,9 @@
 #include <unistd.h>
 #endif
 
-namespace hl = strata::core::hlink;
+namespace hl = maya::core::hlink;
 
-#if defined(__linux__) && defined(STRATA_USE_HIP) && __has_include(<linux/udmabuf.h>) && __has_include(<linux/kfd_ioctl.h>)
+#if defined(__linux__) && defined(MAYA_USE_HIP) && __has_include(<linux/udmabuf.h>) && __has_include(<linux/kfd_ioctl.h>)
 #include <fcntl.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
@@ -183,7 +183,7 @@ int main(int argc, char** argv) {
     hl::Ctl* c = (hl::Ctl*) cp;
     const char* dv = std::getenv("MAYA_GLM_HELPER_DEVICE");
     const int dev = dv != nullptr ? std::atoi(dv) : 0;
-#ifdef STRATA_USE_HIP
+#ifdef MAYA_USE_HIP
     // MAYA_GLM_HELPER_SPIN=1: spin in each call's stream wait instead of blocking - measured no faster (GLM-5.3-Flash
     // decode 34.8/32.5 tok/s blocking vs 34.7-34.8/31.2-32.6 spinning, a Radeon 8065S helper), and a spinning core
     // heats the APU the GPU shares, so it is off unless asked
@@ -249,6 +249,7 @@ int main(int argc, char** argv) {
         madvise(p, r.bytes, MADV_HUGEPAGE);
         bool imported = false;
 #ifdef MAYA_HELPER_DMABUF
+        if (prop.integrated)
         {
             uint8_t* g = nullptr;
             size_t np = 0;
@@ -264,12 +265,25 @@ int main(int argc, char** argv) {
             }
         }
 #endif
-        if (!imported && !register_pieces(p, r.bytes) &&
+        // A discrete card only uploads its experts from these pages (copies into its own VRAM): nothing registered.
+        // Registered in pieces, an upload that crosses two pieces is refused ("cache upload: invalid argument");
+        // registered whole, one page the kernel moves stops this program's queues until the driver has re-validated
+        // the whole block (a 62 GB block on an R9700: about 10 s a time, four times in one answer, measured).
+        // MAYA_GLM_HELPER_REG_DISCRETE=1: the block registered whole, as a faster upload path (A/B).
+        static const bool reg_discrete = [] {
+            const char* v = std::getenv("MAYA_GLM_HELPER_REG_DISCRETE");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        const bool want_reg = prop.integrated || reg_discrete;
+        if (want_reg && !imported && !(prop.integrated && register_pieces(p, r.bytes)) &&
             cudaHostRegister(p, r.bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
             std::fprintf(stderr, "maya-glm-helper: GPU %d could not register a RAM-tier block (%.2f GB): %s\n", dev,
                          r.bytes / 1073741824.0, cudaGetErrorString(cudaGetLastError()));
             return 6;
         }
+        if (!want_reg)
+            std::fprintf(stderr, "maya-glm-helper: a %.2f GB RAM-tier block mapped, not registered (a discrete GPU: it "
+                                 "uploads its experts)\n", r.bytes / 1073741824.0);
         r.mine = (uint8_t*) p;
         regions.push_back({p, r.bytes});
         gb += r.bytes / 1073741824.0;
@@ -297,7 +311,7 @@ int main(int argc, char** argv) {
     };
     const pid_t lead = getppid();
     __atomic_store_n(&c->ready, 1u, __ATOMIC_RELEASE);
-    strata::core::GlmExpertHelper h;
+    maya::core::GlmExpertHelper h;
     int n_embd = 0;
     uint32_t last = c->rep.load(std::memory_order_acquire);
     for (;;) {
@@ -322,13 +336,14 @@ int main(int argc, char** argv) {
             ok = h.open(dev, (int) c->a, (int) c->b, regions, err, c->x3_on != 0);
             n_embd = (int) c->a;
             c->caps = ok && h.win_ready() ? hl::kCapWin : 0u;   // (the window call: kComputeWin)
+            c->d = ok && h.integrated() ? 1 : 0;   // (0: a discrete card - the lead keeps the RAM tier, see open_link)
             if (ok && xchg != nullptr && !h.pf_attach(xchg, (size_t) xbytes, xcap, err)) {
                 std::fprintf(stderr, "maya-glm-helper: %s (prompt calls will fail)\n", err.c_str());
                 err.clear();
             } else if (ok && xchg != nullptr) {
                 for (int t = 0; t < 64; ++t)
                     c->pf_types[t] = (uint8_t) h.pf_type_bits(t);
-#ifdef STRATA_USE_HIP
+#ifdef MAYA_USE_HIP
                 c->x3_pf = c->x3_on != 0 ? 1 : 0;   // (an EXL3 pack: its experts' prompt rows through pf_run_x3)
                 if (c->x3_on != 0 && !h.pf_x3_init(err)) {   // (its scratch now, not in the first prompt)
                     std::fprintf(stderr, "maya-glm-helper: %s (EXL3 prompt calls will fail)\n", err.c_str());
@@ -352,7 +367,7 @@ int main(int argc, char** argv) {
                 for (int j = 0; j < pn; ++j) blobs[(size_t) j] = mine(lp[j], 1);
             }
             if (c->op == hl::kPromptX3) {   // an EXL3 pack's experts: the layer's blob layout came with the call
-                strata::kernels::exl3::ExpertLayout lay;
+                maya::kernels::exl3::ExpertLayout lay;
                 for (int r = 0; r < 3; ++r) {
                     lay.suh[r] = (size_t) c->x3_suh[r];
                     lay.svh[r] = (size_t) c->x3_svh[r];
@@ -375,6 +390,7 @@ int main(int argc, char** argv) {
         }
         case hl::kReserve:
             ok = h.reserve((int) c->a, (size_t) c->b, err);
+            if (ok) c->b = (int64_t) (h.available() + h.used());   // (what this GPU holds: a discrete card's VRAM budget)
             break;
         case hl::kInsert: {
             const uint8_t* p = mine(c->host, (size_t) c->b);
@@ -400,7 +416,7 @@ int main(int argc, char** argv) {
             break;
         }
         case hl::kComputeX3: {   // an EXL3 pack's experts: the layer's blob layout came with the call
-            strata::kernels::exl3::ExpertLayout lay;
+            maya::kernels::exl3::ExpertLayout lay;
             for (int r = 0; r < 3; ++r) {
                 lay.suh[r] = (size_t) c->x3_suh[r];
                 lay.svh[r] = (size_t) c->x3_svh[r];

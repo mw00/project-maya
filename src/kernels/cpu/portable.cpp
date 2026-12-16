@@ -1,10 +1,11 @@
-#include "strata/kernels/cpu/expert.hpp"
-#include "strata/kernels/cpu/expert_layout.hpp"
-#include "strata/kernels/cpu/exl3_cpu.hpp"
-#include "strata/kernels/cpu/iq_avx2.hpp"
-#include "strata/kernels/cpu/iq_avx512.hpp"
-#include "strata/kernels/cpu/iq_avx512_one.hpp"
-#include "strata/kernels/cpu/kq_avx512.hpp"
+#include "maya/kernels/cpu/expert.hpp"
+#include "maya/kernels/cpu/expert_layout.hpp"
+#include "maya/kernels/cpu/exl3_cpu.hpp"
+#include "maya/kernels/cpu/iq_avx1.hpp"
+#include "maya/kernels/cpu/iq_avx2.hpp"
+#include "maya/kernels/cpu/iq_avx512.hpp"
+#include "maya/kernels/cpu/iq_avx512_one.hpp"
+#include "maya/kernels/cpu/kq_avx512.hpp"
 
 #include <atomic>
 #include <cmath>
@@ -12,7 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 
-namespace strata::kernels::cpu {
+namespace maya::kernels::cpu {
 namespace {
 
 std::atomic<bool> oracle_q8_0{false};
@@ -112,6 +113,10 @@ void iq4nl256_down_rows(const uint8_t*, size_t, int, const void* const*, int, fl
     unsupported("the AVX-2 IQ4_NL kernel");
 }
 
+void iq128_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
+    unsupported("the AVX i-quant kernel");   // (never reached: cpu_avx1_ok() is false off x86)
+}
+
 bool iq512_one_supported(int) noexcept { return false; }
 void iq512_one_rows(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {
     unsupported("the AVX-512 one-token i-quant kernel");
@@ -155,5 +160,8 @@ bool exl3_cpu_band_acc_on(int, const Exl3Part&, const float* const*, int, int, i
 void exl3_cpu_set_w16(bool) {}   // (no AVX2 tier here: nothing to switch)
 bool exl3_cpu_w16() { return false; }
 void exl3_cpu_band_out(const Exl3Part&, const float*, float, int, float*) { unsupported("the EXL3 CPU kernel"); }
+bool exl3_cpu_has_vbmi2() { return false; }
+bool exl3_cpu_vbmi2_k8() { return false; }
+void exl3_cpu_set_vbmi2_k8(bool) {}
 
-}  // namespace strata::kernels::cpu
+}  // namespace maya::kernels::cpu

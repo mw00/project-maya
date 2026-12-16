@@ -45,13 +45,29 @@ class Contexts(unittest.TestCase):
 
 
 class Family(unittest.TestCase):
+    def test_vram_reserve_flag_per_engine(self):   # (#1026: --vram-reserve-mib as each engine takes it)
+        cases = (("glm", None, "--vram-reserve-mib", "4096"), ("qwen", None, "--vram-reserve-mib", "4096"),
+                 ("deepseek", None, "--reserve-mib", "4096"), ("minimax", None, "--reserve-gb", "4"),
+                 ("hy4", None, "--reserve-gb", "4.295"))
+        for fam, backend, flag, value in cases:
+            a = ["--x", "1", flag, "7"]
+            self.assertEqual(maya.set_vram_reserve(a, fam, 4096, backend), f"{flag} {value}")
+            self.assertEqual(a, ["--x", "1", flag, value])
+        for fam, backend in (("glm", "metal"), ("ik2", None)):
+            a = ["--x", "1"]
+            self.assertIsNone(maya.set_vram_reserve(a, fam, 4096, backend))
+            self.assertEqual(a, ["--x", "1"])
+
     def test_options_pick_the_model(self):
         self.assertEqual(maya.choose_family(args(model=maya.DS4), {}), "deepseek")
         self.assertEqual(maya.choose_family(args(model="Maya-L"), {}), "glm")
         self.assertEqual(maya.choose_family(args(model_dir="/x"), {}), "deepseek")
         self.assertEqual(maya.choose_family(args(gguf_dir="/x"), {}), "glm")
         self.assertEqual(maya.choose_family(args(draft="dflash2"), {}), "glm")
-        self.assertEqual(maya.choose_family(args(backend="hip"), {}), "glm")   # (asked: the default, GLM)
+        with patch.object(maya, "qwen4_fitq_runs_here", return_value=True):
+            self.assertEqual(maya.choose_family(args(backend="hip"), {}), "qwen4moe")   # (FITQ live: recommended first)
+        with patch.object(maya, "qwen4_fitq_runs_here", return_value=False):
+            self.assertEqual(maya.choose_family(args(backend="hip"), {}), "glm")        # (FITQ does not fit: GLM)
 
     def test_default_is_the_model_before(self):
         ds4 = {"exe": "/m/build/maya-ds4", "args": ["--pack", "/m/maya-ds4", "--max-context", "65536"]}
@@ -59,7 +75,10 @@ class Family(unittest.TestCase):
         with patch.object(maya.S, "gpus", return_value=[]), patch.object(maya, "say", lambda *a: None):
             self.assertEqual(maya.choose_family(args(), ds4), "deepseek")
             self.assertEqual(maya.choose_family(args(), glm), "glm")
-            self.assertEqual(maya.choose_family(args(), {}), "glm")
+            with patch.object(maya, "qwen4_fitq_runs_here", return_value=True):
+                self.assertEqual(maya.choose_family(args(), {}), "qwen4moe")
+            with patch.object(maya, "qwen4_fitq_runs_here", return_value=False):
+                self.assertEqual(maya.choose_family(args(), {}), "glm")
         self.assertEqual(maya.config_family(ds4), "deepseek")
         self.assertEqual(maya.config_family(glm), "glm")
         self.assertEqual(maya.config_family({"installer": {"family": "deepseek"}}), "deepseek")
@@ -460,6 +479,32 @@ class Config(unittest.TestCase):
         self.assertEqual(c["installer"]["ds4_quant"], "gguf-q8")
         self.assertEqual(maya.config_family(c), "deepseek")
 
+    def test_gguf_tp_is_the_layer_split_it_ran(self):
+        """A GGUF's experts split only in whole blocks of their type, so --tp 2 forms no group on them: the config
+        asks for the layer split it always fell back to, --tp 1 - and a --tp the shapes do not split in is an engine
+        error now, not that quiet fall-back.  Where the config before had UNEVEN in its env (a width made to work),
+        its --tp stays."""
+        pc = {"gpus": [{"index": i} for i in range(2)]}
+        p = maya.write_config_ds4(args(), pc, {}, Path("/m/G/maya-ds4"), 65536, Path("/models"), Path("/m/G"),
+                                  "gguf-q8")
+        c = json.loads(p.read_text())
+        self.assertEqual(c["args"][c["args"].index("--tp") + 1], "1")        # (was 2, the fall-back to 1 silent)
+        (self.root / "maya-ds4.json").write_text(json.dumps(                 # (a config before with --tp 2, no env)
+            {"args": ["--pack", "/old/maya-ds4", "--max-context", "65536", "--tp", "2"], "gpu": [0, 1]}))
+        p = maya.write_config_ds4(args(), pc, {}, Path("/m/G/maya-ds4"), 65536, Path("/models"), Path("/m/G"),
+                                  "gguf-q8")
+        c = json.loads(p.read_text())
+        self.assertEqual(c["args"][c["args"].index("--tp") + 1], "1")        # (rewritten, not kept)
+        for key in ("MAYA_DS4_TP_GGUF_UNEVEN", "DS4_TP_GGUF_UNEVEN"):       # (a width the config before made work)
+            (self.root / "maya-ds4.json").write_text(json.dumps(
+                {"args": ["--pack", "/old/maya-ds4", "--max-context", "65536", "--tp", "2"], "gpu": [0, 1],
+                 "env": {key: "1"}}))
+            p = maya.write_config_ds4(args(), pc, {}, Path("/m/G/maya-ds4"), 65536, Path("/models"), Path("/m/G"),
+                                      "gguf-q8")
+            c = json.loads(p.read_text())
+            a = c["args"]
+            self.assertEqual((a[a.index("--tp") + 1], c["env"][key]), ("2", "1"))
+
     def test_hip_reserve(self):
         def reserve(gpu, old=None, **kw):
             (self.root / "maya-ds4-hip.json").unlink(missing_ok=True)   # (a fresh setup, or the one before: `old`)
@@ -481,6 +526,23 @@ class Config(unittest.TestCase):
         self.assertEqual(reserve(card, {"args": ["--reserve-mib", "2000"]}), "2000")   # (kept)
         p, c = self.write(args())                                     # (NVIDIA: the engine's own 600)
         self.assertNotIn("--reserve-mib", c["args"])
+
+    def test_hip_reserve_marked_as_the_setups(self):   # (#1156: the engine keeps the default rule beside the setup's own)
+        def env(old=None, **kw):
+            (self.root / "maya-ds4-hip.json").unlink(missing_ok=True)
+            if old is not None:
+                (self.root / "maya-ds4-hip.json").write_text(json.dumps(old))
+            pc = {"backend": "hip", "gpus": [{"arch": "gfx1100", "name": "Radeon RX 7900 XTX", "vram_gb": 24, "index": 0}]}
+            p = maya.write_config_ds4(args(**kw), pc, {}, Path("/m/G/maya-ds4"), 65536, Path("/models"), Path("/m/G"),
+                                      "maya-s")
+            return (json.loads(p.read_text()).get("env") or {}).get("MAYA_VRAM_RESERVE_SETUP_MB")
+        self.assertEqual(env(), "3072")                                            # (written by the setup: marked)
+        self.assertEqual(env(vram_reserve_mib=3072), "0")                          # (the user's, even the same figure)
+        self.assertEqual(env({"args": ["--reserve-mib", "3072"]}), "3072")         # (a v1.1.75 config: the setup's)
+        self.assertIsNone(env({"args": ["--reserve-mib", "1024"]}))                # (set by hand: the user's)
+        self.assertEqual(env({"args": ["--reserve-mib", "3072"], "env": {"MAYA_VRAM_RESERVE_SETUP_MB": "0"}}), "0")
+        p, c = self.write(args(vram_reserve_mib=900))                              # (NVIDIA: no line)
+        self.assertNotIn("MAYA_VRAM_RESERVE_SETUP_MB", c.get("env") or {})
 
 
 class Calibrate(unittest.TestCase):

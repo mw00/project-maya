@@ -46,6 +46,7 @@ import functools
 import json
 import os
 import re
+import threading
 from collections import Counter
 from typing import Callable, NamedTuple
 
@@ -68,6 +69,13 @@ PENALTY_MIN_N = 128     # its window (penalty_last_n): 2 x the period, at least 
 PENALTY_EXTRA = 128     # it applies to the next 2 x period + this many tokens, then the request's own sampling again
 PENALTY_N_MAX = 4096    # (the engines count at most this many: server.PENALTY_WINDOW_MAX)
 
+STORM_WORDS = 12        # the word tokens the fragment-storm detector looks back over (Qwen4 at temperature 1.0)
+STORM_REPS = 4          # a 2+ letter word this many times among them, one of them in a row ...
+STORM_SPAN = 512        # ... storms this close together (tokens) ...
+STORM_CLOSE = 3         # ... this many of them close the thinking (the ones before get the penalty)
+_GLUED = "0123456789_"  # (a letter run touching one of these is an identifier's piece, not a word)
+_WORD_KEEP = 64         # the text kept between tokens: a letter run at a token's end and the char before it
+
 PENALTY, CLOSE_THINKING, STOP = "penalty", "close_thinking", "stop"
 
 
@@ -88,12 +96,104 @@ class Action(NamedTuple):
     drop: int           # the repeats to drop from the end (the first copy stays)
     where: str          # "thinking" or "answer"
     at: int             # the tokens written when it was seen (before the drop)
+    storm: bool = False  # a fragment storm (StormDetector), not a block's exact periodicity
 
     def describe(self) -> str:
         what = {PENALTY: "repeats dropped, a short repetition penalty", CLOSE_THINKING: "thinking closed",
                 STOP: "answer ended"}[self.kind]
+        if self.storm:
+            return (f"a word storm {self.copies:.0f} times {self.period} tokens apart in the {self.where} at token "
+                    f"{self.at:,}: {what}")
         return (f"a {self.period}-token block {self.copies:.0f} times in the {self.where} at token {self.at:,}: "
                 f"{what}")
+
+
+class Storm(NamedTuple):
+    """A fragment storm: `word` this many times among the last STORM_WORDS word tokens, adjacent at least once,
+    `period` tokens between the last two, and whether it is the one that closes the thinking."""
+    word: str
+    times: int
+    period: int
+    close: bool
+
+
+class StormDetector:
+    """A thinking that comes apart into fragments: one short word written again and again in a tight window
+    ("LetLetLet", "or or or", "the. the. the"), which has no exact period at the token level for LoopDetector to
+    see.  `feed` takes the tokens' text, token by token.  A word is a run of ASCII letters, 2 or more, free-standing:
+    CJK, punctuation and number runs are none, and neither is an identifier glued to digits or an underscore
+    ("token0", "x_1") - dense technical text is not a storm.  The tokenizer cuts before a number (one code point of
+    its own, SPEC.md 10), so "token0" reaches `feed` as " token" and "0": a letter run that touches a token's end is
+    kept (with the char before it) until the next token's text says what follows, and `flush` reads the word a text
+    ends in.  STORM_REPS occurrences among the last STORM_WORDS word tokens, two of them in a row (only punctuation
+    between), is a storm; the STORM_CLOSE-th within STORM_SPAN tokens closes the thinking, the ones before it get only
+    the short repetition penalty.  Case is not the word's: "Let let LET" is one word.  `n` counts the tokens fed: the
+    span is measured on it, and no loop's reset moves it.
+    """
+
+    def __init__(self, window: int = STORM_WORDS, reps: int = STORM_REPS, span: int = STORM_SPAN,
+                 close_after: int = STORM_CLOSE):
+        self.window, self.reps, self.span, self.close_after = window, reps, span, close_after
+        self.words: list[tuple[str, int]] = []   # (word, the token it was written at) of the last `window`
+        self.storms: list[int] = []              # the tokens the storms were seen at, within `span` of the last one
+        self.tail = ""                           # (a letter run touching a token's end, and the char before it: its
+        self.tail_at = 0                         #  word goes on, or a digit glues it; `tail_at` is its first token)
+        self.n = 0                               # the tokens fed (a clock the window's resets leave alone)
+
+    def clear(self) -> None:
+        """Start the window over (after a storm was acted on: the same word again counts from there).  The text kept
+        between tokens stays: it is a word of the thinking, not of the window."""
+        self.words = []
+
+    def flush(self) -> Storm | None:
+        """The text ends here (the thinking's end): the run it ends in is a word - nothing follows to glue it."""
+        if not self.tail:
+            return None
+        buf, started, self.tail = self.tail, self.tail_at, ""
+        m = re.search(r"[A-Za-z]+$", buf)
+        if m is None or (m.start() and buf[m.start() - 1] in _GLUED):
+            return None
+        return self._word(buf[m.start():], started)
+
+    def feed(self, text: str, at: int | None = None) -> Storm | None:
+        """Take one token's text, written at token `at` (the clock's next by default): the storm it completes, or
+        None."""
+        at = self.n if at is None else at
+        self.n += 1
+        prev, prev_at = self.tail, self.tail_at
+        buf = prev + (text or "")
+        self.tail, self.tail_at, hit = "", at, None
+        for m in re.finditer(r"[A-Za-z]+", buf):
+            s, e = m.span()
+            if s and buf[s - 1] in _GLUED:
+                continue                        # (an identifier's piece: "token0", "x_1" - not a word)
+            started = prev_at if s < len(prev) else at
+            if e == len(buf):                   # (its right neighbour is in the next token: wait for it)
+                self.tail, self.tail_at = buf[max(0, s - 1):][:_WORD_KEEP], started
+                break
+            if buf[e] in _GLUED:
+                continue                        # (the next piece glues it into an identifier)
+            found = self._word(buf[s:e], started)
+            hit = hit or found                  # (the window starts over at a storm: the rest of the text counts on)
+        if not self.tail and buf and not buf[-1].isalpha():
+            self.tail, self.tail_at = buf[-1], at   # (a digit or "_" the next token's word may be glued to)
+        return hit
+
+    def _word(self, word: str, at: int) -> Storm | None:
+        """Record one free-standing word written at token `at`: the storm it makes, or None."""
+        w = word.lower()
+        self.words.append((w, at))
+        if len(self.words) > self.window:
+            del self.words[:len(self.words) - self.window]
+        places = [i for i, (x, _) in enumerate(self.words) if x == w]
+        if len(w) < 2 or len(places) < self.reps or not any(b == a + 1 for a, b in zip(places, places[1:])):
+            return None                         # (single letters never storm; nor this rarely, or never in a row)
+        self.storms = [x for x in self.storms if x >= at - self.span]
+        self.storms.append(at)
+        period = at - self.words[places[-2]][1] if len(places) > 1 else 1
+        hit = Storm(w, len(places), max(1, period), len(self.storms) >= self.close_after)
+        self.clear()                            # (one storm, counted once: the window starts over)
+        return hit
 
 
 class LoopDetector:
@@ -246,22 +346,25 @@ _TAIL = 48              # the text kept to find a marker split across tokens
 
 class ToolSafeGuard(LoopGuard):
     """LoopGuard that leaves tool calls alone.  `piece(id)` is the id's text (a server Detokenizer's push): without
-    it this is the plain LoopGuard."""
+    it this is the plain LoopGuard.  With `storms` (the Qwen4 engine) it also reads the thinking's words for
+    fragment storms (StormDetector): a storm gets the short repetition penalty, the STORM_CLOSE-th within
+    STORM_SPAN tokens closes the thinking."""
 
     def __init__(self, think_end: int | None = None, in_think: bool = False, detector: LoopDetector | None = None,
-                 piece: Callable[[int], str] | None = None):
+                 piece: Callable[[int], str] | None = None, storms: bool = False):
         super().__init__(think_end, in_think, detector)
         self.piece = piece
+        self.storm = StormDetector() if storms else None
         self.in_tool = False
         self.tool_penalised = False             # (the penalty went to this call's loop already)
         self.call_n = 0                         # the tokens written in the tool call now
         self.since_tool = 1 << 60               # the tokens written since the last one in a tool call
         self.tail = ""
 
-    def _follow(self, t: int) -> bool:
-        """Read token t's text for the markers; True when it is in a tool call (or ends one)."""
+    def _follow(self, text: str) -> bool:
+        """Read token text for the markers; True when it is in a tool call (or ends one)."""
         was = self.in_tool
-        buf = self.tail + (self.piece(t) or "")
+        buf = self.tail + (text or "")
         while True:
             m = (_TOOL_CLOSE if self.in_tool else _TOOL_OPEN).search(buf)
             if m is None:
@@ -276,10 +379,19 @@ class ToolSafeGuard(LoopGuard):
     def push(self, t: int, written: int | None = None) -> Action | None:
         if self.piece is None:
             return super().push(t, written)
-        inside = self._follow(t)
+        text = self.piece(t) or ""
+        inside = self._follow(text)
         self.since_tool = 0 if inside else self.since_tool + 1
         self.call_n += self.in_tool
+        thinking = self.in_think                 # (before push: its think_end token ends it first)
         act = super().push(t, written)
+        if act is None and self.storm is not None and thinking and not inside:
+            # (the thinking's words, for a fragment storm: the token's pieces, and at its end the word it ends in)
+            hit = self.storm.flush() if t == self.think_end else self.storm.feed(text)
+            if hit is not None:                  # a fragment storm: no exact period the detector above could see
+                act = Action(CLOSE_THINKING if hit.close else PENALTY, hit.period, float(hit.times), 0, "thinking",
+                             written if written is not None else 0, storm=True)
+                self.events.append(act)
         if act is None or (not inside and self.since_tool >= act.drop):
             return act                          # (no loop, or one wholly outside the tool calls: as ever)
         self.events.pop()                       # a loop that touches a tool call: not counted, nothing dropped
@@ -293,6 +405,8 @@ class ToolSafeGuard(LoopGuard):
 
     def resume(self, kept: list[int], act: Action) -> None:
         self.since_tool = max(0, self.since_tool - act.drop)
+        if self.storm is not None:
+            self.storm.clear()                  # (the same word again counts from here; its storm count stays)
         super().resume(kept, act)
 
 
@@ -301,6 +415,7 @@ TOOL_WINDOW = 12        # the last this many tool calls since the user's last me
 TOOL_REPS = 3           # ... hold the last one (name, arguments and result the same) this many times: a loop
 TOOL_NUDGES = 3         # notes (tool_note) before the server stops running it: then the call itself is blocked
 TOOL_BLOCK = TOOL_REPS + TOOL_NUDGES - 1   # (made this many times: TOOL_NUDGES notes went by, unheeded)
+CYCLE_MAX = 100         # a loop of more than TOOL_WINDOW calls: whole rounds of up to this many calls, TOOL_REPS times over
 BLOCK_HEAT = 0.15       # each blocked attempt in one answer after the first: the temperature this much higher ...
 BLOCK_HEAT_MAX = 1.5    # ... up to this (off its track: the same call again and again is the model's surest path)
 
@@ -313,6 +428,74 @@ class ToolRepeat(NamedTuple):
 
 def _same(v) -> str:
     return json.dumps(v, sort_keys=True, ensure_ascii=False, default=str)
+
+
+# MAYA_LOOP_GUARD_MEMO=1 (off unless set; read once): the scans below over a whole conversation (tool_blocked, echoes,
+# tool_repeat, collapse, said_before - every request, every message: 32 ms at 1,700 messages) keep what they work out
+# of one message's own text.  Only that is kept, by the text itself: a call's arguments in one form (args_key), a tool
+# result in one form (_same), the pieces of a message of the model's (its reasoning and text: _units, _key) - each a
+# function of its string alone, whatever the conversation around it.  Everything that looks at other messages (the
+# counts across turns, the runs in a row, the window since the user's last message, what was said or made before) is
+# worked out again every request from those, as before - so a conversation that was edited, cut, or that comes between
+# another one's requests gets what it would get without the memo: there is nothing of a conversation in it.  Strings
+# only (str itself); anything else (content parts, arguments already a dict) goes the plain way.
+MEMO = os.environ.get("MAYA_LOOP_GUARD_MEMO", "") not in ("", "0")
+MEMO_CHARS = 32 << 20   # each memo holds at most about this many characters, keys and results (two halves: below)
+
+
+class _Memo:
+    """fn(key) remembered, bounded by size: two generations - `new` takes every result; when it holds more than half
+    the cap it becomes `old` and the old one is dropped; a result found in `old` moves to `new`.  So what the requests
+    of now use stays, and the rest is gone after two turns of the cap.  A hit takes no lock (one dict read); results
+    are functions of their keys, so a lost or doubled entry between threads changes nothing but the count.  A result
+    that alone would take an eighth of the cap is not kept."""
+
+    def __init__(self, fn, cost, cap: int = MEMO_CHARS):
+        self.fn, self.cost, self.cap = fn, cost, cap
+        self.new, self.old, self.size, self.lock = {}, {}, 0, threading.Lock()
+
+    def __call__(self, key):
+        v = self.new.get(key)
+        if v is not None:
+            return v
+        v = self.old.get(key)
+        if v is None:
+            v = self.fn(key)
+        c = self.cost(key, v)
+        if c > self.cap // 8:                   # (one huge text: worked out each time, the rest stays remembered)
+            return v
+        with self.lock:
+            if self.size + c > self.cap // 2 and self.new:
+                self.old, self.new, self.size = self.new, {}, 0
+            self.new[key] = v
+            self.size += c
+        return v
+
+    def clear(self) -> None:
+        with self.lock:
+            self.new, self.old, self.size = {}, {}, 0
+
+
+def _args_plain(v: str) -> tuple:
+    return (args_key(v),)
+
+
+def _result_plain(v: str) -> tuple:
+    return (_same(v),)
+
+
+_ARGS = _Memo(_args_plain, lambda k, v: 2 * len(k) + 64)       # a call's arguments (a JSON string) -> (args_key,)
+_RESULT = _Memo(_result_plain, lambda k, v: 2 * len(k) + 64)   # a tool result's text -> (_same,)
+
+
+def _akey(v) -> str:
+    """args_key(v) (MAYA_LOOP_GUARD_MEMO: a string's remembered)."""
+    return _ARGS(v)[0] if MEMO and type(v) is str else args_key(v)
+
+
+def _res(v) -> str:
+    """_same(v) (MAYA_LOOP_GUARD_MEMO: a string's remembered)."""
+    return _RESULT(v)[0] if MEMO and type(v) is str else _same(v)
 
 
 def args_key(v) -> str:
@@ -348,7 +531,7 @@ def go_on(m: dict) -> bool:
 def _gist(result: str) -> str:
     """A result without its numbers, white space and anything outside printable ASCII: "bytes received: 12 ..."
     and "bytes received: 15 ..." the same."""
-    if os.environ.get("MAYA_PROMPT_MEMO", "1") != "0":   # (a re-sent history's results: by text, the same)
+    if MEMO or os.environ.get("MAYA_PROMPT_MEMO", "1") != "0":   # (a re-sent history's results: by text, the same)
         return _gist_memo(result)
     return re.sub(r"\d+|[^\x21-\x7e]+", "", result)
 
@@ -367,11 +550,11 @@ def _tool_calls(messages: list[dict]) -> list[tuple]:
         if role == "user" and not go_on(m):    # the user spoke: what came before is not this loop
             calls, pending = [], []
         elif role == "assistant":
-            pending = [((c.get("function") or c).get("name"), args_key((c.get("function") or c).get("arguments")))
+            pending = [((c.get("function") or c).get("name"), _akey((c.get("function") or c).get("arguments")))
                        for c in m.get("tool_calls") or []]
         elif role == "tool" and pending:        # results answer the calls in their order
             name, args = pending.pop(0)
-            result = _same(m.get("content"))
+            result = _res(m.get("content"))
             calls.append((name, args, result, _gist(result)))
     return calls
 
@@ -392,6 +575,21 @@ def _times(window: list[tuple], c: tuple) -> int:
     return max(exact, run)
 
 
+def _cycle(calls: list[tuple]) -> tuple[int, int]:
+    """(reps, p): how many times in a row the last round of a longer loop has run, and its length: the last p calls (p from TOOL_WINDOW + 1 to
+    CYCLE_MAX, the shortest that fits), name, arguments and result all the same, one round after another back to
+    the turn's start.  (0, 0) where there is none.  A round of up to TOOL_WINDOW calls is _times' business, and calls that
+    differ anywhere in a round never make a loop: only whole rounds repeated exactly count."""
+    n = len(calls)
+    for p in range(TOOL_WINDOW + 1, min(CYCLE_MAX, n // TOOL_REPS) + 1):
+        reps = 1
+        while (reps + 1) * p <= n and calls[n - (reps + 1) * p:n - reps * p] == calls[n - p:]:
+            reps += 1
+        if reps >= TOOL_REPS:
+            return reps, p
+    return 0, 0
+
+
 def tool_repeat(messages: list[dict]) -> ToolRepeat | None:
     """The template messages (frontend.openai_to_messages / anthropic_to_messages) of a request that ends with tool
     results: is the last call one the model made TOOL_REPS times among its last TOOL_WINDOW since the user's last
@@ -403,6 +601,8 @@ def tool_repeat(messages: list[dict]) -> ToolRepeat | None:
     if not calls:
         return None
     times = _times(calls[-TOOL_WINDOW:], calls[-1])
+    if times < TOOL_REPS:
+        times = _cycle(calls)[0]                # (a round of more than TOOL_WINDOW calls, repeated whole)
     return ToolRepeat(str(calls[-1][0]), times) if times >= TOOL_REPS else None
 
 
@@ -410,12 +610,18 @@ def tool_blocked(messages: list[dict]) -> dict[tuple[str, str], ToolRepeat]:
     """The calls this request's answer may not make again, by (name, args_key(arguments)): each made TOOL_BLOCK times
     among the last TOOL_WINDOW since the user's last message with the same arguments and result (_times) - the notes
     after TOOL_REPS of them did not stop it.  The model may still run anything else, these too with other arguments."""
-    window = _tool_calls(messages)[-TOOL_WINDOW:]
+    calls = _tool_calls(messages)
+    window = calls[-TOOL_WINDOW:]
     out = {}
     for c in window:
         t = _times(window, c)
         if t >= TOOL_BLOCK and t > out.get(c[:2], ToolRepeat("", 0)).times:
             out[c[:2]] = ToolRepeat(str(c[0]), t)
+    reps, p = _cycle(calls)
+    if reps >= TOOL_BLOCK:                      # a round of more than TOOL_WINDOW calls, run TOOL_BLOCK times whole
+        for c in calls[-p:]:
+            if reps > out.get(c[:2], ToolRepeat("", 0)).times:
+                out[c[:2]] = ToolRepeat(str(c[0]), reps)
     return {(str(k[0]), k[1]): v for k, v in out.items()}
 
 
@@ -525,13 +731,32 @@ def _key(paragraph: str) -> str:
     return " ".join(paragraph.split())
 
 
+def _said_plain(rc: tuple) -> tuple:
+    """Of one message of the model's - (its reasoning, its text), each a string or None - the keys of its pieces:
+    (the ones echoes() counts: ECHO_MIN long or longer, all of them: said_before's), as those two write them."""
+    said = [(f, _key(p)) for f, text in zip(("reasoning_content", "content"), rc) for p, _ in _units(text, f)]
+    return (frozenset(k for f, k in said if len(k) >= ECHO_MIN[f]), frozenset(k for _, k in said))
+
+
+_SAID = _Memo(_said_plain, lambda k, v: 2 * (len(k[0] or "") + len(k[1] or "")) + 128)
+
+
+def _said(m: dict) -> tuple | None:
+    """_said_plain of an assistant message whose reasoning and text are strings or absent (remembered by them); None:
+    another form (content parts, ...) - the caller goes the plain way."""
+    r, c = m.get("reasoning_content"), m.get("content")
+    if (r is None or type(r) is str) and (c is None or type(c) is str):
+        return _SAID((r, c))
+    return None
+
+
 def _round_keys(messages: list[dict], i: int) -> tuple[list[tuple], int]:
     """The (name, arguments, result) of messages[i]'s calls and the index after its results."""
-    calls = [((c.get("function") or c).get("name"), args_key((c.get("function") or c).get("arguments")))
+    calls = [((c.get("function") or c).get("name"), _akey((c.get("function") or c).get("arguments")))
              for c in messages[i].get("tool_calls") or []]
     j, keys = i + 1, []
     while j < len(messages) and messages[j].get("role") == "tool" and len(keys) < len(calls):
-        keys.append(calls[len(keys)] + (_same(messages[j].get("content")),))
+        keys.append(calls[len(keys)] + (_res(messages[j].get("content")),))
         j += 1
     return keys, j
 
@@ -544,7 +769,9 @@ def echoes(messages: list[dict]) -> bool:
     for i, m in enumerate(messages):
         if m.get("role") != "assistant":
             continue
-        para.update({_key(p) for f in ("reasoning_content", "content") for p, _ in _units(m.get(f), f)
+        said = _said(m) if MEMO else None
+        para.update(said[0] if said is not None else
+                    {_key(p) for f in ("reasoning_content", "content") for p, _ in _units(m.get(f), f)
                      if len(_key(p)) >= ECHO_MIN[f]})
         keys = _round_keys(messages, i)[0]
         calls.update(keys)
@@ -579,6 +806,24 @@ def conv_chars(messages: list[dict]) -> int:
     return n
 
 
+def _conv_over(messages: list[dict], limit: int) -> bool:
+    """conv_chars(messages) > limit, counted only until it is (MAYA_LOOP_GUARD_MEMO: every part adds, none takes away,
+    so a long conversation is over the limit after its first messages)."""
+    n = 0
+    for m in messages:
+        c = m.get("content")
+        if isinstance(c, str):
+            n += len(c)
+        r = m.get("reasoning_content")
+        if isinstance(r, str):
+            n += len(r)
+        for tc in m.get("tool_calls") or []:
+            n += len(json.dumps(tc, ensure_ascii=False))
+        if n > limit:
+            return True
+    return n > limit
+
+
 def collapse(messages: list[dict]) -> Collapse | None:
     """The prompt of a conversation that carries a loop (echoes()) without what the model already wrote: a paragraph
     of its reasoning or text that it wrote before (an earlier message, or earlier in the same one) is left out, and
@@ -594,7 +839,7 @@ def collapse(messages: list[dict]) -> Collapse | None:
         limit = int(os.environ.get("MAYA_LOOP_GUARD_COLLAPSE_MAX") or COLLAPSE_MAX_CHARS)
     except ValueError:          # (a setting that is not a number: the default, not a failed request)
         limit = COLLAPSE_MAX_CHARS
-    if limit and conv_chars(messages) > limit:
+    if limit and (_conv_over(messages, limit) if MEMO else conv_chars(messages) > limit):
         return None          # a long conversation keeps its prompt whole: the engine's cache stays valid (#702)
     out, seen, made, paras, rounds, i, last = [], set(), set(), 0, 0, 0, None
     while i < len(messages):
@@ -652,6 +897,14 @@ def talk(text: str) -> bool:
 
 def said_before(messages: list[dict]) -> set[str]:
     """Every piece of the model's reasoning and text in the conversation (stops_short's `seen`)."""
+    if MEMO:
+        out = set()
+        for m in messages:
+            if m.get("role") == "assistant":
+                said = _said(m)
+                out.update(said[1] if said is not None else
+                           {_key(u) for f in ("reasoning_content", "content") for u, _ in _units(m.get(f), f)})
+        return out
     return {_key(u) for m in messages if m.get("role") == "assistant"
             for f in ("reasoning_content", "content") for u, _ in _units(m.get(f), f)}
 

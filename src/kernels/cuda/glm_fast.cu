@@ -1,26 +1,30 @@
-// src/kernels/cuda/glm_fast.cu - see include/strata/kernels/glm_fast.hpp.
+// src/kernels/cuda/glm_fast.cu - see include/maya/kernels/glm_fast.hpp.
 //
 // The dot products are llama.cpp's vecdotq (ggml/src/ggml-cuda/vecdotq.cuh, MIT, third_party/ggml/LICENSE),
 // the same expressions iq_kernels.cu and native_mmvq.cu transcribe; the block structs and codebooks come
 // from ggml-common.h.  Every reduction below is parallel, so the summation ORDER differs from the
 // serial reference kernels - the values agree to float rounding, which the fast-vs-reference check in
 // glm_pack_test pins on the real model.
-#include "strata/kernels/glm_fast.hpp"
-#include "strata/kernels/glm_batch.hpp"   // mla_decode_v70 (Volta)
-#include "strata/kernels/exl3.hpp"
-#if defined(STRATA_USE_HIP)
-#include "strata/kernels/glm_expert_bench.hpp"
+#include "maya/kernels/glm_fast.hpp"
+#include "maya/kernels/glm_batch.hpp"   // mla_decode_v70 (Volta)
+#include "maya/kernels/glm_v100.hpp"
+#include "maya/kernels/exl3.hpp"
+#if defined(MAYA_USE_HIP)
+#include "maya/kernels/glm_expert_bench.hpp"
+#include "maya/kernels/glm_hip_down.hpp"
+#include "maya/kernels/glm_hip_mailbox.hpp"
 #include <cstring>
 #endif
-#include "strata/kernels/glmd_random_route.hpp"   // glm-dsa B15.7
-#include "strata/core/glm_req_knobs.hpp"   // glm-dsa request knobs
+#include "maya/kernels/glmd_random_route.hpp"   // glm-dsa B15.7
+#include "maya/core/glm_req_knobs.hpp"   // glm-dsa request knobs
 
-#if !defined(STRATA_USE_HIP)
+#if !defined(MAYA_USE_HIP)
 #include <cuda_bf16.h>
 #endif
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
-#include "strata/kernels/dp4a.hpp"   // sm_60: __dp4a -> the vmad fallback
+#include "maya/core/glm_ampere_safety.hpp"
+#include "maya/kernels/dp4a.hpp"   // sm_60: __dp4a -> the vmad fallback
 
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
@@ -33,8 +37,9 @@
 #include <cstdlib>
 #include <cstring>   // glm-dsa: std::memcpy for glmd_mv_dots.cuh's host path (included below, inside the namespace)
 #include <string>
+#include <vector>   // mla_attend_batch's Volta tier: the shared cache as per-row pointer arrays
 
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
 // The HC grid exchanges FP32 partials between workgroups. An agent-scope
 // acquire load preserves visibility after their publication fences; HIP only
 // supplies CUDA's __ldcg spelling for half types.
@@ -48,18 +53,22 @@ __device__ __forceinline__ float __ldcg(const float* p) {
 // or later", 22 kernels here), so below sm_70 it is left out - the arguments are const either way.  HIP keeps
 // hip_compat's empty definition (__CUDA_ARCH__ is undefined there).
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700
-#define STRATA_GRID_CONSTANT __grid_constant__
+#define MAYA_GRID_CONSTANT __grid_constant__
 #else
-#define STRATA_GRID_CONSTANT
+#define MAYA_GRID_CONSTANT
 #endif
 // the device pass for cc 6.0 (Tesla P100 / PH402, GP100: no dp4a, the SIMD-in-word intrinsics emulated)
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610 && !defined(STRATA_USE_HIP)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 610 && !defined(MAYA_USE_HIP)
 #define GLMF_SM60 1
 #else
 #define GLMF_SM60 0
 #endif
 
-namespace strata::kernels::glmf {
+#if !defined(MAYA_USE_HIP)
+#include "glm_dsa_indexer.cuh"   // dsa_indexer below
+#endif
+
+namespace maya::kernels::glmf {
 namespace {
 
 // ---------------------------------------------------------------- small helpers
@@ -77,7 +86,7 @@ __device__ __forceinline__ float warp_max_shfl(float v) {
 // across the VALU's lanes on RDNA3 (v_permlanex16 with the identity selects for ^16: a row's lane i reads lane i of the
 // other row; DPP row_xmask for 8, 4, 2, 1) instead of through LDS (__shfl_xor_sync is a ds_bpermute on AMD): the same
 // operations on the same values in the same order, so the same bits (glm_attn_bench checks it); elsewhere the shuffles
-#if defined(STRATA_USE_HIP) && (defined(__GFX11__) || defined(__GFX12__) || defined(__gfx906__))
+#if defined(MAYA_USE_HIP) && (defined(__GFX11__) || defined(__GFX12__) || defined(__gfx906__))
 template<int Mask> __device__ __forceinline__ float lane_swizzle(float v) {
     return __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), Mask));
 }
@@ -125,14 +134,14 @@ __device__ __forceinline__ float warp_sum_lanes(float v) { return warp_sum_shfl(
 __device__ __forceinline__ float warp_max_lanes(float v) { return warp_max_shfl(v); }
 #endif
 __device__ __forceinline__ float warp_sum(float v) {
-#if defined(STRATA_USE_HIP) && defined(__gfx906__)
+#if defined(MAYA_USE_HIP) && defined(__gfx906__)
     return warp_sum_lanes(v);
 #else
     return warp_sum_shfl(v);
 #endif
 }
 __device__ __forceinline__ float warp_max(float v) {
-#if defined(STRATA_USE_HIP) && defined(__gfx906__)
+#if defined(MAYA_USE_HIP) && defined(__gfx906__)
     return warp_max_lanes(v);
 #else
     return warp_max_shfl(v);
@@ -815,7 +824,7 @@ template<> __device__ __forceinline__ float dw<19>(const uint8_t* row, int kbx, 
     const float delta = -1.0f + IQ1S_DELTA - (qh & 0x8000) * (2.0f * IQ1S_DELTA / 0x8000);
     return d1q * (x.d * sumi + x.s * delta);
 }
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
 // Fast bit-parallel sign expansion for HIP (gfx906/gfx11/gfx12) where __vcmpne4/__vsub4 are software-emulated.
 // Every IQ2/IQ3 grid byte is nonzero and <= 62, so two's-complement negation uses a whole-word add without carries.
 __device__ __forceinline__ uint4 hip_fast_signs(unsigned b, bool parity) {
@@ -835,7 +844,7 @@ template<> __device__ __forceinline__ float dw<16>(const uint8_t* row, int kbx, 
 #pragma unroll
     for (int k0 = 0; k0 < 8; k0 += 2) {
         const uint2 grid_pos = ((const uint2*) tab)[aux8[k0 / 2]];
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
         const uint4 sgn = hip_fast_signs(aux32 >> (7 * k0 / 2), true);
         sumi = __dp4a((int) ((grid_pos.x ^ sgn.x) + sgn.y), x.u[k0 + 0], sumi);
         sumi = __dp4a((int) ((grid_pos.y ^ sgn.z) + sgn.w), x.u[k0 + 1], sumi);
@@ -860,7 +869,7 @@ template<> __device__ __forceinline__ float dw<18>(const uint8_t* row, int kbx, 
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
         const int2 grid_pos = make_int2(tab[q3[l0 + 0]], tab[q3[l0 + 1]]);
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
         const uint4 sgn = hip_fast_signs(aux32 >> (7 * l0 / 2), true);
         sumi = __dp4a((int) ((grid_pos.x ^ sgn.x) + sgn.y), x.u[l0 + 0], sumi);
         sumi = __dp4a((int) ((grid_pos.y ^ sgn.z) + sgn.w), x.u[l0 + 1], sumi);
@@ -890,7 +899,7 @@ template<> __device__ __forceinline__ float dw<23>(const uint8_t* row, int kbx, 
     sumi *= ls - 32;
     return __half2float(bq4->d) * x.d * sumi;
 }
-// ---- the other i-quants of the Maya quants (docs/QUANT-PLAN.md): vecdotq's IQ2_XS, IQ2_S, IQ3_S and IQ1_M (the
+// ---- the other i-quants of the Maya quants: vecdotq's IQ2_XS, IQ2_S, IQ3_S and IQ1_M (the
 // expressions iq_kernels.cu transcribes) in the same activation-preloaded, table-in-shared-memory form
 template<> __device__ __forceinline__ float dw<17>(const uint8_t* row, int kbx, int iqs, const XV& x, const uint32_t* tab) {
     const block_iq2_xs* bq2 = (const block_iq2_xs*) row + kbx;
@@ -902,7 +911,7 @@ template<> __device__ __forceinline__ float dw<17>(const uint8_t* row, int kbx, 
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
         const uint2 grid_pos = ((const uint2*) tab)[q2[l0 / 2] & 0x1FF];
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
         const uint4 sgn = hip_fast_signs(q2[l0 / 2] >> 9, true);
         const int grid_l = (int) ((grid_pos.x ^ sgn.x) + sgn.y);
         const int grid_h = (int) ((grid_pos.y ^ sgn.z) + sgn.w);
@@ -937,7 +946,7 @@ template<> __device__ __forceinline__ float dw<22>(const uint8_t* row, int kbx, 
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
         const uint2 grid_pos = ((const uint2*) tab)[qs[l0 / 2] | ((qh << (8 - l0)) & 0x300)];
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
         const uint4 sgn = hip_fast_signs(signs_packed_8[l0 / 2], false);
         const int grid_l = (int) ((grid_pos.x ^ sgn.x) + sgn.y);
         const int grid_h = (int) ((grid_pos.y ^ sgn.z) + sgn.w);
@@ -971,7 +980,7 @@ template<> __device__ __forceinline__ float dw<21>(const uint8_t* row, int kbx, 
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
         const int2 grid_pos = make_int2(tab[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)], tab[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
         const uint4 sgn = hip_fast_signs(signs_packed_8[l0 / 2], false);
         const int grid_l = (int) ((grid_pos.x ^ sgn.x) + sgn.y);
         const int grid_h = (int) ((grid_pos.y ^ sgn.z) + sgn.w);
@@ -1134,7 +1143,7 @@ template<> __device__ __forceinline__ float dws<21>(const uint8_t* row, int kbx,
 // a four-bit sign nibble by 0x10204080 puts its bits at each byte's high bit;
 // after masking/shifting, these are the +1 corrections and *255 gives the masks.
 // The integer scale divisions and floating-point accumulation order stay intact.
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
 __device__ __forceinline__ uint4 direct_signs(unsigned b, bool parity) {
     b &= parity ? 127u : 255u;
     if (parity) b |= (__popc(b) & 1) << 7;
@@ -1456,7 +1465,7 @@ constexpr int MV_ROWS = 8;   // rows (warps) per block
 // depended on the instantiation), so a batched output could differ in its last bit from the same one alone.  Without a
 // bias (every call of the decode) both ways give the same bits.
 __device__ __forceinline__ float mv_out(float alpha, float s, float bias) {
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
     float m = alpha * s;
     asm volatile("" : "+v"(m));   // the product materialised: never fused with the sum
     return m + bias;
@@ -1465,7 +1474,7 @@ __device__ __forceinline__ float mv_out(float alpha, float s, float bias) {
 #endif
 }
 
-__global__ void __launch_bounds__(256) mv_kernel(const STRATA_GRID_CONSTANT MvBatch b) {
+__global__ void __launch_bounds__(256) mv_kernel(const MAYA_GRID_CONSTANT MvBatch b) {
     if (b.skip != nullptr && *b.skip) return;
     const int bid = blockIdx.x;
     int ji = 0;
@@ -1481,7 +1490,7 @@ __global__ void __launch_bounds__(256) mv_kernel(const STRATA_GRID_CONSTANT MvBa
 
 // ... several columns (a verify window's tokens) of a type the tiled kernels below do not take, or every type with
 // MAYA_GLM_MV_TILED=0: kernels of their own, so the one-column kernels keep their registers and their speed
-__global__ void __launch_bounds__(256) mv_kernel_cols(const STRATA_GRID_CONSTANT MvBatch b) {
+__global__ void __launch_bounds__(256) mv_kernel_cols(const MAYA_GRID_CONSTANT MvBatch b) {
     if (b.skip != nullptr && *b.skip) return;
     const int bid = blockIdx.x;
     int ji = 0;
@@ -1510,7 +1519,7 @@ __global__ void __launch_bounds__(256) mv_kernel_cols(const STRATA_GRID_CONSTANT
 // ... the same for jobs of ONE quantized type: compiled for that type alone (the switch over every type costs the
 // generic kernel registers and occupancy - a Q6_K 8192 x 4096 GEMV on a V100: 53.4 -> 47.8 us, the same arithmetic)
 template<int T>
-__global__ void __launch_bounds__(256) mv_kernel_t(const STRATA_GRID_CONSTANT MvBatch b) {
+__global__ void __launch_bounds__(256) mv_kernel_t(const MAYA_GRID_CONSTANT MvBatch b) {
     if (b.skip != nullptr && *b.skip) return;
     const int bid = blockIdx.x;
     int ji = 0;
@@ -1525,7 +1534,7 @@ __global__ void __launch_bounds__(256) mv_kernel_t(const STRATA_GRID_CONSTANT Mv
     if (lane == 0) J.y[row] = mv_out(J.alpha, s, J.bias ? J.bias[row] : 0.0f);
 }
 template<int T>
-__global__ void __launch_bounds__(256) mv_kernel_t_cols(const STRATA_GRID_CONSTANT MvBatch b) {
+__global__ void __launch_bounds__(256) mv_kernel_t_cols(const MAYA_GRID_CONSTANT MvBatch b) {
     if (b.skip != nullptr && *b.skip) return;
     const int bid = blockIdx.x;
     int ji = 0;
@@ -1624,7 +1633,7 @@ __device__ __forceinline__ void any_row_dot_nt(int type, const void* w, int row,
     }
 }
 template<int NT>
-__global__ void __launch_bounds__(256) mv_kernel_nt(const STRATA_GRID_CONSTANT MvBatch b) {
+__global__ void __launch_bounds__(256) mv_kernel_nt(const MAYA_GRID_CONSTANT MvBatch b) {
     const int bid = blockIdx.x;
     int ji = 0;
     while (ji < b.n - 1 && bid >= b.blk_end[ji]) ++ji;
@@ -1642,7 +1651,7 @@ __global__ void __launch_bounds__(256) mv_kernel_nt(const STRATA_GRID_CONSTANT M
     }
 }
 template<int T, int NT>
-__global__ void __launch_bounds__(256) mv_kernel_t_nt(const STRATA_GRID_CONSTANT MvBatch b) {
+__global__ void __launch_bounds__(256) mv_kernel_t_nt(const MAYA_GRID_CONSTANT MvBatch b) {
     const int bid = blockIdx.x;
     int ji = 0;
     while (ji < b.n - 1 && bid >= b.blk_end[ji]) ++ji;
@@ -1669,8 +1678,8 @@ __global__ void __launch_bounds__(256) mv_kernel_t_nt(const STRATA_GRID_CONSTANT
 // column's bit for bit (the order differs) - the same value to float rounding.
 constexpr int MMA_W = 8;   // warps a block
 
-__global__ void __launch_bounds__(MMA_W * 32) mvc_mma_q8_0(const STRATA_GRID_CONSTANT MvBatch b) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(STRATA_USE_HIP)
+__global__ void __launch_bounds__(MMA_W * 32) mvc_mma_q8_0(const MAYA_GRID_CONSTANT MvBatch b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(MAYA_USE_HIP)
     if (b.skip != nullptr && *b.skip) return;
     __shared__ float red[MMA_W][16][kMaxMvCols + 1];
     const int bid = blockIdx.x;
@@ -1754,10 +1763,12 @@ __global__ void __launch_bounds__(MMA_W * 32) mvc_mma_q8_0(const STRATA_GRID_CON
 // m16n8k32, then its scale and min in float (the min against the block's int8 sum, as the dp4a kernel).  A lane's eight k slots are eight
 // consecutive values - one 8-byte load of the packed pair of sub-blocks, the activations in the same order.  The
 // dp4a kernel re-reads every column's activations for each pair of rows (8 columns: ~half the memory's speed)
-__global__ void __launch_bounds__(MMA_W * 32) mvc_mma_q4_K(const STRATA_GRID_CONSTANT MvBatch b) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(STRATA_USE_HIP)
+template<int NT>
+__global__ void __launch_bounds__(MMA_W * 32) mvc_mma_q4_K(const MAYA_GRID_CONSTANT MvBatch b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(MAYA_USE_HIP)
     if (b.skip != nullptr && *b.skip) return;
-    __shared__ float red[MMA_W][16][kMaxMvCols + 1];
+    constexpr int kCols = 8 * NT;
+    __shared__ float red[MMA_W][16][kCols + 1];
     const int bid = blockIdx.x;
     int ji = 0;
     while (ji < b.n - 1 && bid >= b.blk_end[ji]) ++ji;
@@ -1771,22 +1782,26 @@ __global__ void __launch_bounds__(MMA_W * 32) mvc_mma_q4_K(const STRATA_GRID_CON
     const block_q4_K* wb = (const block_q4_K*) ((const uint8_t*) J.w + (size_t) min(row0 + g + 8, J.n_out - 1) * rb);
     const uint8_t* xq = (const uint8_t*) J.xq;
     // this lane's columns: g for the B fragment, 2 tig and 2 tig + 1 for its sums (a padding column re-reads the last)
-    const block_q8_1* xg[2];
-    const block_q8_1* xs0[2];
-    const block_q8_1* xs1[2];
+    const block_q8_1* xg[NT];
+    const block_q8_1* xs0[NT];
+    const block_q8_1* xs1[NT];
 #pragma unroll
-    for (int t = 0; t < 2; ++t) {
+    for (int t = 0; t < NT; ++t) {
         xg[t] = (const block_q8_1*) (xq + (int64_t) min(8 * t + g, ncol - 1) * J.xq_cstride);
         xs0[t] = (const block_q8_1*) (xq + (int64_t) min(8 * t + 2 * tig, ncol - 1) * J.xq_cstride);
         xs1[t] = (const block_q8_1*) (xq + (int64_t) min(8 * t + 2 * tig + 1, ncol - 1) * J.xq_cstride);
     }
-    float acc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
+    float acc[NT][4];
+#pragma unroll
+    for (int t = 0; t < NT; ++t)
+#pragma unroll
+        for (int k = 0; k < 4; ++k) acc[t][k] = 0.0f;
     for (int kb = warp; kb < nb; kb += MMA_W) {
         int2 qa[4], qb[4];
 #pragma unroll
         for (int p = 0; p < 4; ++p) {
-            qa[p] = *(const int2*) (wa[kb].qs + 32 * p + 8 * tig);
-            qb[p] = *(const int2*) (wb[kb].qs + 32 * p + 8 * tig);
+            qa[p] = __ldcs((const int2*) (wa[kb].qs + 32 * p + 8 * tig));
+            qb[p] = __ldcs((const int2*) (wb[kb].qs + 32 * p + 8 * tig));
         }
         const float2 dma = __half22float2(wa[kb].dm), dmb = __half22float2(wb[kb].dm);
         // the 6-bit scales and mins of the 8 sub-blocks, a byte each (ggml's get_scale_min_k4, four at once)
@@ -1805,8 +1820,8 @@ __global__ void __launch_bounds__(MMA_W * 32) mvc_mma_q4_K(const STRATA_GRID_CON
             const float fa = dma.x * (float) ((sc_a[j >> 2] >> by) & 0xff), ma = dma.y * (float) ((mn_a[j >> 2] >> by) & 0xff);
             const float fb = dmb.x * (float) ((sc_b[j >> 2] >> by) & 0xff), mb = dmb.y * (float) ((mn_b[j >> 2] >> by) & 0xff);
 #pragma unroll
-            for (int t = 0; t < 2; ++t) {
-                if (t >= ntiles) break;
+            for (int t = 0; t < NT; ++t) {
+                if constexpr (NT > 1) { if (t >= ntiles) break; }
                 const block_q8_1* xb = xg[t] + kb * 8 + j;
                 const int b0 = ((const int*) xb->qs)[2 * tig], b1 = ((const int*) xb->qs)[2 * tig + 1];
                 int c0 = 0, c1 = 0, c2 = 0, c3 = 0;
@@ -1830,15 +1845,15 @@ __global__ void __launch_bounds__(MMA_W * 32) mvc_mma_q4_K(const STRATA_GRID_CON
         }
     }
 #pragma unroll
-    for (int t = 0; t < 2; ++t) {
+    for (int t = 0; t < NT; ++t) {
         red[warp][g][8 * t + 2 * tig] = acc[t][0];
         red[warp][g][8 * t + 2 * tig + 1] = acc[t][1];
         red[warp][g + 8][8 * t + 2 * tig] = acc[t][2];
         red[warp][g + 8][8 * t + 2 * tig + 1] = acc[t][3];
     }
     __syncthreads();
-    for (int i = threadIdx.x; i < 16 * kMaxMvCols; i += blockDim.x) {
-        const int rr = i / kMaxMvCols, cc = i % kMaxMvCols;
+    for (int i = threadIdx.x; i < 16 * kCols; i += blockDim.x) {
+        const int rr = i / kCols, cc = i % kCols;
         if (cc >= ncol || row0 + rr >= J.n_out) continue;
         float v = 0.0f;
 #pragma unroll
@@ -1859,7 +1874,7 @@ constexpr int MVC_R = 4;   // rows a warp - 2 for Q8_0 / Q4_K from 8 columns (fo
 constexpr int mvc_rows(int type, int nc) { return nc >= 8 && type != 14 ? 2 : MVC_R; }
 
 template<int T, int NC, int R = mvc_rows(T, NC)>
-__global__ void __launch_bounds__(256) mvc_kernel_t(const STRATA_GRID_CONSTANT MvBatch b) {
+__global__ void __launch_bounds__(256) mvc_kernel_t(const MAYA_GRID_CONSTANT MvBatch b) {
     if (b.skip != nullptr && *b.skip) return;
     using Fm = F<T>;
     using D = DecW<T>;
@@ -1916,7 +1931,7 @@ __global__ void __launch_bounds__(256) mvc_kernel_t(const STRATA_GRID_CONSTANT M
 // 140 -> 190, the rest within noise or mixed).  On by default on compute capability 7.0 only (the one measured);
 // MAYA_GLM_MV_EXACT_COLS=1 turns it on on any NVIDIA card, =0 off (A/B).  Not compiled for AMD.
 bool mvc_exact_cols() {
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
     return false;
 #else
     static int cache[64];
@@ -1937,7 +1952,7 @@ bool mvc_exact_cols() {
 
 template<int T>
 void mvc_launch(const MvBatch& b, int blocks, int nc, cudaStream_t s) {
-#if !defined(STRATA_USE_HIP)
+#if !defined(MAYA_USE_HIP)
     if ((nc == 3 || nc == 5) && mvc_exact_cols()) {
         if (nc == 3) mvc_kernel_t<T, 3, mvc_rows(T, 4)><<<blocks, 256, 0, s>>>(b);
         else mvc_kernel_t<T, 5, mvc_rows(T, 8)><<<blocks, 256, 0, s>>>(b);
@@ -1952,7 +1967,7 @@ void mvc_launch(const MvBatch& b, int blocks, int nc, cudaStream_t s) {
 
 // whether this device has the int8 mma.sync of the tensor-core GEMVs (NVIDIA sm_80+), asked once per device
 bool mma_arch() {
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
     return false;
 #else
     static int cache[64];
@@ -1971,7 +1986,7 @@ bool mma_arch() {
 
 // whether this device runs mvc_mma_q8_0 (NVIDIA sm_80+), asked once per device
 bool mma_ok() {
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
     return false;
 #else
     static int cache[64];
@@ -2001,7 +2016,7 @@ bool mma_ok() {
 // (R = 2), the FFN 12288 x 4096 287 -> 204, the head 154880 x 4096 3466 -> 2362.
 // p100_mv_mode: 0 off (mv_kernel_t; MAYA_GLM_MV_P100=0), else R by the launch's rows (MAYA_GLM_MV_P100_R=2 / 4
 // forces one), asked once per device
-#if !defined(STRATA_USE_HIP)
+#if !defined(MAYA_USE_HIP)
 // a Q6_K block's 53 words, two a lane: w0 = word lane, w1 = word 32 + lane (lanes 0-20) of the words starting sh = the
 // block's address mod 4 (0 or 2) bytes before it; its first / last half word read as a half, so nothing outside the
 // block is read
@@ -2038,7 +2053,7 @@ __device__ __forceinline__ void q6_fields(DecW<14>& D, uint32_t w0, uint32_t w1,
 }
 // R rows a warp (MV_ROWS warps a block); dynamic shared memory: the largest job's n_in / 32 q8_1 blocks
 template<int R>
-__global__ void __launch_bounds__(256) mv_q6_p100_kernel(const STRATA_GRID_CONSTANT MvBatch b) {
+__global__ void __launch_bounds__(256) mv_q6_p100_kernel(const MAYA_GRID_CONSTANT MvBatch b) {
     if (b.skip != nullptr && *b.skip) return;
     extern __shared__ int mvq6_xs[];
     const int bid = blockIdx.x;
@@ -2085,7 +2100,7 @@ __global__ void __launch_bounds__(256) mv_q6_p100_kernel(const STRATA_GRID_CONST
 #endif
 // moe_gate_up on cc 6.0 stages the layer input in shared memory (MAYA_GLM_GU_STAGE=0: it reads it from global)
 bool sm60_gu_stage() {
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
     return false;
 #else
     static int cache[64];
@@ -2103,7 +2118,7 @@ bool sm60_gu_stage() {
 #endif
 }
 int p100_mv_mode() {
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
     return 0;
 #else
     static int cache[64];
@@ -2127,7 +2142,7 @@ int p100_mv_mode() {
 // ... BF16 weights against float activations (the routers, the indexer's projections): the same staging, in floats
 constexpr int MVC_FTILE = 512;   // floats of every column per tile
 
-__global__ void __launch_bounds__(256) mvc_kernel_bf16(const STRATA_GRID_CONSTANT MvBatch b) {
+__global__ void __launch_bounds__(256) mvc_kernel_bf16(const MAYA_GRID_CONSTANT MvBatch b) {
     if (b.skip != nullptr && *b.skip) return;
     extern __shared__ __align__(16) uint8_t mvc_smem[];
     float* sx = (float*) mvc_smem;   // [ncol][MVC_FTILE]
@@ -2179,9 +2194,146 @@ __global__ void __launch_bounds__(256) mvc_kernel_bf16(const STRATA_GRID_CONSTAN
             if (lane == 0) J.y[c * J.y_cstride + row] = mv_out(J.alpha, v, J.bias ? J.bias[row] : 0.0f);
         }
 }
+#if !defined(MAYA_USE_HIP)
+static int bf16_w1_sms() {
+    static std::atomic<int> cache[64];
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 64) {
+        int sms = 0;
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        return sms > 0 ? sms : 1;
+    }
+    int v = cache[dev].load(std::memory_order_acquire);
+    if (v == 0) {
+        cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev);
+        v = v > 0 ? v : 1;
+        cache[dev].store(v, std::memory_order_release);
+    }
+    return v;
+}
+
+static bool bf16_w1_on() {
+    static const bool on = [] {
+        const char* v = getenv("MAYA_GLM_MV_BF16_W1");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+// 1-row-per-block, 2-cols-per-warp 4x-unrolled BF16 GEMV for small-row projections (router / KDA / DSA gates)
+__global__ void __launch_bounds__(256) mvc_kernel_bf16_w1(const MAYA_GRID_CONSTANT MvBatch b) {
+    if (b.skip != nullptr && *b.skip) return;
+    const int bid = blockIdx.x;
+    int ji = 0;
+    while (ji < b.n - 1 && bid >= b.blk_end[ji]) ++ji;
+    const MvJob& J = b.j[ji];
+    const int blk0 = ji ? b.blk_end[ji - 1] : 0;
+    const int row = bid - blk0;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int c0 = 2 * warp;
+    if (row >= J.n_out || c0 >= J.ncol) return;
+    const bool has1 = (c0 + 1) < J.ncol;
+    const uint4* __restrict__ r8 = (const uint4*) ((const uint16_t*) J.w + (size_t) row * J.n_in);
+    const float* __restrict__ x0 = J.xf + (int64_t) c0 * J.xf_cstride;
+    const float* __restrict__ x1 = has1 ? (J.xf + (int64_t) (c0 + 1) * J.xf_cstride) : x0;
+    float s0 = 0.0f, s1 = 0.0f;
+    const int nk = J.n_in / 8;
+    int k = lane;
+    for (; k + 96 < nk; k += 128) {
+        const uint4 wva[4] = {__ldg(r8 + k), __ldg(r8 + k + 32), __ldg(r8 + k + 64), __ldg(r8 + k + 96)};
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const uint4 wv = wva[u];
+            const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
+            const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
+            const float w4 = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
+            const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
+            const int o = 8 * (k + u * 32);
+            const float4 a0 = __ldg((const float4*) (x0 + o));
+            const float4 b0 = __ldg((const float4*) (x0 + o + 4));
+            s0 += w0 * a0.x + w1 * a0.y + w2 * a0.z + w3 * a0.w + w4 * b0.x + w5 * b0.y + w6 * b0.z + w7 * b0.w;
+            if (has1) {
+                const float4 a1 = __ldg((const float4*) (x1 + o));
+                const float4 b1 = __ldg((const float4*) (x1 + o + 4));
+                s1 += w0 * a1.x + w1 * a1.y + w2 * a1.z + w3 * a1.w + w4 * b1.x + w5 * b1.y + w6 * b1.z + w7 * b1.w;
+            }
+        }
+    }
+    for (; k < nk; k += 32) {
+        const uint4 wv = __ldg(r8 + k);
+        const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
+        const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
+        const float w4 = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
+        const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
+        const int o = 8 * k;
+        const float4 a0 = __ldg((const float4*) (x0 + o));
+        const float4 b0 = __ldg((const float4*) (x0 + o + 4));
+        s0 += w0 * a0.x + w1 * a0.y + w2 * a0.z + w3 * a0.w + w4 * b0.x + w5 * b0.y + w6 * b0.z + w7 * b0.w;
+        if (has1) {
+            const float4 a1 = __ldg((const float4*) (x1 + o));
+            const float4 b1 = __ldg((const float4*) (x1 + o + 4));
+            s1 += w0 * a1.x + w1 * a1.y + w2 * a1.z + w3 * a1.w + w4 * b1.x + w5 * b1.y + w6 * b1.z + w7 * b1.w;
+        }
+    }
+    const float v0 = warp_sum(s0);
+    if (lane == 0) J.y[c0 * J.y_cstride + row] = mv_out(J.alpha, v0, J.bias ? J.bias[row] : 0.0f);
+    if (has1) {
+        const float v1 = warp_sum(s1);
+        if (lane == 0) J.y[(c0 + 1) * J.y_cstride + row] = mv_out(J.alpha, v1, J.bias ? J.bias[row] : 0.0f);
+    }
+}
+
+// 1-warp/row 4x-unrolled BF16 GEMV for single-column small-row projections on high-SM GPUs.
+__global__ void __launch_bounds__(32) mv_kernel_bf16_w1(const MAYA_GRID_CONSTANT MvBatch b) {
+    if (b.skip != nullptr && *b.skip) return;
+    const int bid = blockIdx.x;
+    int ji = 0;
+    while (ji < b.n - 1 && bid >= b.blk_end[ji]) ++ji;
+    const MvJob& J = b.j[ji];
+    const int blk0 = ji ? b.blk_end[ji - 1] : 0;
+    const int row = bid - blk0;
+    const int lane = threadIdx.x & 31;
+    if (row >= J.n_out) return;
+    const uint4* __restrict__ r8 = (const uint4*) ((const uint16_t*) J.w + (size_t) row * J.n_in);
+    const float* __restrict__ x0 = J.xf;
+    float s0 = 0.0f;
+    const int nk = J.n_in / 8;
+    int k = lane;
+    for (; k + 96 < nk; k += 128) {
+        const uint4 wva[4] = {__ldg(r8 + k), __ldg(r8 + k + 32), __ldg(r8 + k + 64), __ldg(r8 + k + 96)};
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const uint4 wv = wva[u];
+            const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
+            const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
+            const float w4 = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
+            const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
+            const int o = 8 * (k + u * 32);
+            const float4 a0 = __ldg((const float4*) (x0 + o));
+            const float4 b0 = __ldg((const float4*) (x0 + o + 4));
+            s0 += w0 * a0.x + w1 * a0.y + w2 * a0.z + w3 * a0.w + w4 * b0.x + w5 * b0.y + w6 * b0.z + w7 * b0.w;
+        }
+    }
+    for (; k < nk; k += 32) {
+        const uint4 wv = __ldg(r8 + k);
+        const float w0 = __uint_as_float(wv.x << 16), w1 = __uint_as_float(wv.x & 0xffff0000u);
+        const float w2 = __uint_as_float(wv.y << 16), w3 = __uint_as_float(wv.y & 0xffff0000u);
+        const float w4 = __uint_as_float(wv.z << 16), w5 = __uint_as_float(wv.z & 0xffff0000u);
+        const float w6 = __uint_as_float(wv.w << 16), w7 = __uint_as_float(wv.w & 0xffff0000u);
+        const int o = 8 * k;
+        const float4 a0 = __ldg((const float4*) (x0 + o));
+        const float4 b0 = __ldg((const float4*) (x0 + o + 4));
+        s0 += w0 * a0.x + w1 * a0.y + w2 * a0.z + w3 * a0.w + w4 * b0.x + w5 * b0.y + w6 * b0.z + w7 * b0.w;
+    }
+    const float v0 = warp_sum(s0);
+    if (lane == 0) J.y[row] = mv_out(J.alpha, v0, J.bias ? J.bias[row] : 0.0f);
+}
+#endif
 #include "glmd_mv_ext.cuh"   // glm-dsa B10.6/B10.7: more mv types and the sm_70 GEMV variants (ext_mv)
 
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
 // ---------------------------------------------------------------- the dense GEMV on RDNA3 (gfx11)
 // Q6_K is ~64% of a decode token's bytes (Maya-S: the KDA/DSA projections, the shared experts, the dense FFN and the
 // head), and on a Radeon 8065S row_dot<14> ran them at 165-220 GB/s of the 273 the LPDDR5X gives: its loop is not
@@ -2302,7 +2454,7 @@ __device__ __forceinline__ void bf16_rows_rdna(const uint16_t* row, const float*
 // big Q6_K GEMVs instead of a second, 36-block launch behind them).  A Q6_K job's block holds WPB waves of R rows, a
 // BF16 job's WPB waves of one row; the dispatcher puts the BF16 jobs first so their long-K rows start early.
 template<int R, int NT, int U, int WPB, bool XL>
-__global__ void __launch_bounds__(WPB * 32) mv_rdna_kernel(const STRATA_GRID_CONSTANT MvBatch b) {
+__global__ void __launch_bounds__(WPB * 32) mv_rdna_kernel(const MAYA_GRID_CONSTANT MvBatch b) {
     const int bid = blockIdx.x;
     int ji = 0;
     while (ji < b.n - 1 && bid >= b.blk_end[ji]) ++ji;
@@ -2370,7 +2522,7 @@ constexpr int HC_CHUNK = 512;
 constexpr int HC_THREADS = 256;
 constexpr int HC_MIX = 24;      // (2 + hc) * hc for hc = 4
 
-__global__ void __launch_bounds__(HC_THREADS) hc_kernel(const STRATA_GRID_CONSTANT HcArgs a) {
+__global__ void __launch_bounds__(HC_THREADS) hc_kernel(const MAYA_GRID_CONSTANT HcArgs a) {
     const int hc = 4;
     const int n_embd = a.n_embd;
     const int hc_dim = hc * n_embd;
@@ -2410,7 +2562,8 @@ __global__ void __launch_bounds__(HC_THREADS) hc_kernel(const STRATA_GRID_CONSTA
     if (tid == 0) a.part[(size_t) b * 25 + 24] = ss;
     __threadfence();
     __syncthreads();
-    if (tid == 0) s_last = atomicAdd(a.counter, 1u) == gridDim.x - 1;
+    if (tid == 0)
+        s_last = (atomicAdd((unsigned long long*) a.counter, 1ull) + 1ull) % (unsigned long long) gridDim.x == 0ull;
     __syncthreads();
     if (!s_last) return;
 
@@ -2418,7 +2571,6 @@ __global__ void __launch_bounds__(HC_THREADS) hc_kernel(const STRATA_GRID_CONSTA
     __shared__ float smix[HC_MIX + 1];
     __shared__ float s_pre[4];
     __shared__ float s_mixed[4096];
-    if (tid == 0) *a.counter = 0;
     if (tid < 25) {
         float acc = 0.0f;
         for (int bb = 0; bb < (int) gridDim.x; ++bb) acc += __ldcg(&a.part[(size_t) bb * 25 + tid]);
@@ -2488,15 +2640,17 @@ __device__ __forceinline__ void grid_barrier(unsigned long long* ctr, unsigned i
     if (threadIdx.x == 0) {
         __threadfence();
         const unsigned long long v = atomicAdd(ctr, 1ull);
-        const unsigned long long target = (v / nb + 1) * nb;
+        const unsigned long long target = nb == 32 ? (v & ~31ull) + 32 : (v / nb + 1) * nb;
         while (*(volatile unsigned long long*) ctr < target) {
         }
+#if defined(MAYA_USE_HIP)
         __threadfence();
+#endif
     }
     __syncthreads();
 }
 
-__global__ void __launch_bounds__(HC_THREADS) hc2_kernel(const STRATA_GRID_CONSTANT HcArgs a) {
+__global__ void __launch_bounds__(HC_THREADS) hc2_kernel(const MAYA_GRID_CONSTANT HcArgs a) {
     const int hc = 4;
     const int n_embd = a.n_embd;
     const int hc_dim = hc * n_embd;
@@ -2676,38 +2830,11 @@ __device__ __forceinline__ void hc3_block(const HcArgs& a, const unsigned int nb
         if (lane == 0) smix[m] = t;
     }
     __syncthreads();
-    const float inv = rsqrtf(smix[24] / (float) (hc * n_embd) + a.norm_eps);
-    if (warp == 0) {
-        if (lane < hc) {
-            const float pre_v = dsigmoid(smix[lane] * inv * a.w_scale[0] + a.w_base[lane]) + a.hc_eps;
-            s_pre[lane] = pre_v;
-            if (b == 0) {
-                a.pre[lane] = pre_v;
-                a.post[lane] = 2.0f * dsigmoid(smix[hc + lane] * inv * a.w_scale[1] + a.w_base[hc + lane]);
-            }
-        }
-        const int l = lane & 15, d = l >> 2, s = l & 3;
-        float c = smix[2 * hc + d + hc * s] * inv * a.w_scale[2] + a.w_base[2 * hc + d + hc * s];
-        float mx = fmaxf(c, __shfl_xor_sync(0xffffffffu, c, 4));
-        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 8));
-        const float ex = __expf(c - mx);
-        float den = ex + __shfl_xor_sync(0xffffffffu, ex, 4);
-        den += __shfl_xor_sync(0xffffffffu, den, 8);
-        c = ex / den + a.hc_eps;
-        {
-            float sm = c + __shfl_xor_sync(0xffffffffu, c, 1);
-            sm += __shfl_xor_sync(0xffffffffu, sm, 2);
-            c = c / (a.hc_eps + sm);
-        }
-        for (int it = 1; it < a.iters; ++it) {
-            float sm = c + __shfl_xor_sync(0xffffffffu, c, 4);
-            sm += __shfl_xor_sync(0xffffffffu, sm, 8);
-            c = c / (a.hc_eps + sm);
-            sm = c + __shfl_xor_sync(0xffffffffu, c, 1);
-            sm += __shfl_xor_sync(0xffffffffu, sm, 2);
-            c = c / (a.hc_eps + sm);
-        }
-        if (b == 0 && lane < 16) a.comb[d * hc + s] = c;
+    if (warp == 0 && lane < hc) {
+        const float inv = rsqrtf(smix[24] / (float) (hc * n_embd) + a.norm_eps);
+        const float pre_v = dsigmoid(smix[lane] * inv * a.w_scale[0] + a.w_base[lane]) + a.hc_eps;
+        s_pre[lane] = pre_v;
+        if (b == 0) a.pre[lane] = pre_v;
     }
     __syncthreads();
     float ss2 = 0.0f;
@@ -2729,9 +2856,35 @@ __device__ __forceinline__ void hc3_block(const HcArgs& a, const unsigned int nb
         const float xv = s_mixed[tid] * inv2 * a.norm_w[e];
         a.x[e] = xv;
         q8_1_store_warp(xv, (block_q8_1*) a.xq + e / 32, lane);
+    } else if (b == 0 && warp == 4) {
+        const float inv = rsqrtf(smix[24] / (float) (hc * n_embd) + a.norm_eps);
+        if (lane < hc)
+            a.post[lane] = 2.0f * dsigmoid(smix[hc + lane] * inv * a.w_scale[1] + a.w_base[hc + lane]);
+        const int l = lane & 15, d = l >> 2, s = l & 3;
+        float c = smix[2 * hc + d + hc * s] * inv * a.w_scale[2] + a.w_base[2 * hc + d + hc * s];
+        float mx = fmaxf(c, __shfl_xor_sync(0xffffffffu, c, 4));
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 8));
+        const float ex = __expf(c - mx);
+        float den = ex + __shfl_xor_sync(0xffffffffu, ex, 4);
+        den += __shfl_xor_sync(0xffffffffu, den, 8);
+        c = ex / den + a.hc_eps;
+        {
+            float sm = c + __shfl_xor_sync(0xffffffffu, c, 1);
+            sm += __shfl_xor_sync(0xffffffffu, sm, 2);
+            c = c / (a.hc_eps + sm);
+        }
+        for (int it = 1; it < a.iters; ++it) {
+            float sm = c + __shfl_xor_sync(0xffffffffu, c, 4);
+            sm += __shfl_xor_sync(0xffffffffu, sm, 8);
+            c = c / (a.hc_eps + sm);
+            sm = c + __shfl_xor_sync(0xffffffffu, c, 1);
+            sm += __shfl_xor_sync(0xffffffffu, sm, 2);
+            c = c / (a.hc_eps + sm);
+        }
+        if (lane < 16) a.comb[d * hc + s] = c;
     }
 }
-__global__ void __launch_bounds__(HC_THREADS) hc3_kernel(const STRATA_GRID_CONSTANT HcArgs a) {
+__global__ void __launch_bounds__(HC_THREADS) hc3_kernel(const MAYA_GRID_CONSTANT HcArgs a) {
     hc3_block(a, gridDim.x, blockIdx.x);   // 32 blocks
 }
 // MAYA_GLM_ROWS_BATCH: the rows of a batched decode step in one launch - row y's blocks are hc3_kernel's for its
@@ -2740,7 +2893,7 @@ __global__ void __launch_bounds__(HC_THREADS) hc3_kernel(const STRATA_GRID_CONST
 struct HcBatch {
     HcArgs a[kMaxMvNt];
 };
-__global__ void __launch_bounds__(HC_THREADS) hc3_rows_kernel(const STRATA_GRID_CONSTANT HcBatch rb) {
+__global__ void __launch_bounds__(HC_THREADS) hc3_rows_kernel(const MAYA_GRID_CONSTANT HcBatch rb) {
     hc3_block(rb.a[blockIdx.y], gridDim.x, blockIdx.x);
 }
 
@@ -2837,13 +2990,13 @@ __device__ __forceinline__ void kda_prep_block(const KdaPrepArgs& a, int h, int 
     }
 }
 
-__global__ void __launch_bounds__(128) kda_prep_kernel(const STRATA_GRID_CONSTANT KdaPrepArgs a) {
+__global__ void __launch_bounds__(128) kda_prep_kernel(const MAYA_GRID_CONSTANT KdaPrepArgs a) {
     kda_prep_block(a, blockIdx.x, blockIdx.y);
 }
 struct KdaPrepBatch {
     KdaPrepArgs a[kKdaLayers];
 };
-__global__ void __launch_bounds__(128) kda_prep_layers_kernel(const STRATA_GRID_CONSTANT KdaPrepBatch b) {
+__global__ void __launch_bounds__(128) kda_prep_layers_kernel(const MAYA_GRID_CONSTANT KdaPrepBatch b) {
     kda_prep_block(b.a[blockIdx.z], blockIdx.x, blockIdx.y);
 }
 
@@ -2857,13 +3010,12 @@ __device__ __forceinline__ void kda_rec_block(const float* __restrict__ q, const
     const int t = threadIdx.x, j = t & (HD - 1), half = t >> 7, lane = t & 31;
     __shared__ float sq[HD], sk[HD], sdec[HD], sdel[HD];
     __shared__ float sacc[2][HD];
-    __shared__ float sred[32];
+    __shared__ float sred[4];
     if (t < HD) {
         sq[t] = q[h * HD + t];
         sk[t] = k[h * HD + t];
         sdec[t] = __expf(g1[h * HD + t]);
     }
-    const float b = 1.0f / (1.0f + expf(-beta_raw[h]));
     __syncthreads();
     float* Sh = state + (size_t) h * HD * HD;
     float reg[64];
@@ -2877,7 +3029,10 @@ __device__ __forceinline__ void kda_rec_block(const float* __restrict__ q, const
     }
     sacc[half][j] = A;
     __syncthreads();
-    if (half == 0) sdel[j] = b * (v[h * HD + j] - (sacc[0][j] + sacc[1][j]));
+    if (half == 0) {
+        const float b = 1.0f / (1.0f + expf(-beta_raw[h]));
+        sdel[j] = b * (v[h * HD + j] - (sacc[0][j] + sacc[1][j]));
+    }
     __syncthreads();
     const float dl = sdel[j];
     float O = 0.0f;
@@ -2888,16 +3043,19 @@ __device__ __forceinline__ void kda_rec_block(const float* __restrict__ q, const
         Sh[i * HD + j] = s2;
         O += s2 * sq[i];
     }
-    __syncthreads();
     if (out == nullptr) return;   // (uniform: the whole block)
     sacc[half][j] = O;
     __syncthreads();
-    const float o = (sacc[0][j] + sacc[1][j]) * rsqrtf((float) HD);
-    // out gate over the head (threads 0..127 own j; the upper half mirrors and does not write)
-    float ss = half == 0 ? o * o : 0.0f;
-    ss = block_sum(ss, sred);
-    const float inv = rsqrtf(ss / (float) HD + eps);
+    float o = 0.0f;
     if (half == 0) {
+        o = (sacc[0][j] + sacc[1][j]) * rsqrtf((float) HD);
+        const float wsum = warp_sum(o * o);
+        if (lane == 0) sred[t >> 5] = wsum;
+    }
+    __syncthreads();
+    if (half == 0) {
+        const float ss = ((sred[0] + sred[1]) + sred[2]) + sred[3];
+        const float inv = rsqrtf(ss / (float) HD + eps);
         const float gv = o * inv * norm_w[j] * dsigmoid(g2[h * HD + j]);
         q8_1_store_warp(gv, out + h * (HD / 32) + (j >> 5), lane);
     }
@@ -2914,10 +3072,146 @@ struct KdaRecBatch {
     KdaRecArgs a[kKdaLayers];
     float eps;
 };
-__global__ void __launch_bounds__(256) kda_rec_layers_kernel(const STRATA_GRID_CONSTANT KdaRecBatch b) {
+__global__ void __launch_bounds__(256) kda_rec_layers_kernel(const MAYA_GRID_CONSTANT KdaRecBatch b) {
     const KdaRecArgs& r = b.a[blockIdx.y];
     kda_rec_block(r.q, r.k, r.v, r.g1, r.beta_raw, r.state, r.g2, r.norm_w, b.eps, (block_q8_1*) r.out, blockIdx.x);
 }
+
+// Multi-token fused KDA prep: processes n_tok consecutive tokens (1..8) in one launch,
+// reading conv_state and f_b/g_b weights ONCE instead of n_tok times (bit-identical math).
+__global__ void __launch_bounds__(128) kda_prep_win_kernel(const MAYA_GRID_CONSTANT KdaPrepArgs a, int n_tok) {
+    const int h = blockIdx.x, role = blockIdx.y;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int hd = a.head_dim;
+    const int d_inner = a.n_head * hd;
+    __shared__ float sred[32];
+    __shared__ float sv[8][128];
+    if (role < 3) {
+        const int c = h * hd + tid;
+        const int hist = a.d_conv - 1;
+        float* st = a.conv_state + (size_t) role * d_inner * hist + (size_t) hist * c;
+        const float* w = a.conv_w[role] + (size_t) a.d_conv * c;
+        float st_r[4];
+        float w_r[5];
+        for (int tap = 0; tap < hist; ++tap) { st_r[tap] = st[tap]; w_r[tap] = w[tap]; }
+        w_r[hist] = w[hist];
+        for (int tok = 0; tok < n_tok; ++tok) {
+            const float xp = a.proj[role][(size_t) tok * d_inner + c];
+            float acc = 0.0f;
+            for (int tap = 0; tap < hist; ++tap) acc += w_r[tap] * st_r[tap];
+            acc += w_r[hist] * xp;
+            float y = acc / (1.0f + __expf(-acc));
+            for (int j = 0; j + 1 < hist; ++j) st_r[j] = st_r[j + 1];
+            st_r[hist - 1] = xp;
+            if (role < 2) {
+                const float ss = block_sum(y * y, sred);
+                y = y * rsqrtf(ss + 1e-6f);
+            }
+            a.out[role][(size_t) tok * d_inner + c] = y;
+        }
+        for (int j = 0; j < hist; ++j) st[j] = st_r[j];
+        return;
+    }
+    const bool is_g1 = role < 7;
+    const int quarter = (role - 3) & 3;
+    const float* in = is_g1 ? a.fa : a.ga;
+    const uint16_t* W = is_g1 ? a.f_b : a.g_b;
+    for (int tok = 0; tok < n_tok; ++tok) sv[tok][tid] = in[(size_t) tok * hd + tid];
+    __syncthreads();
+    const int rbase = quarter * (hd / 4) + warp * (hd / 16);
+    for (int r = rbase; r < rbase + hd / 16; ++r) {
+        const int c = h * hd + r;
+        const uint16_t* wr = W + (size_t) c * hd;
+        float acc[8];
+#pragma unroll
+        for (int tok = 0; tok < 8; ++tok) acc[tok] = 0.0f;
+        for (int j = lane; j < hd; j += 32) {
+            const float wv = bf(wr[j]);
+            for (int tok = 0; tok < n_tok; ++tok) acc[tok] += wv * sv[tok][j];
+        }
+        for (int tok = 0; tok < n_tok; ++tok) {
+            const float sum = warp_sum(acc[tok]);
+            if (lane == 0) {
+                if (is_g1) {
+                    const float v = sum + a.dt_bias[c];
+                    a.g1[(size_t) tok * d_inner + c] = a.lower_bound * dsigmoid(-v * a.ssm_a[h]);
+                } else {
+                    a.g2[(size_t) tok * d_inner + c] = sum;
+                }
+            }
+        }
+    }
+}
+
+// Multi-token register-resident KDA recurrence: loads state Sh ONCE into reg[64], steps all n_tok
+// tokens purely in registers, and stores Sh ONCE at the end (bit-identical math, up to 4-8x less S traffic).
+__global__ void __launch_bounds__(256) kda_rec_win_kernel(const float* __restrict__ q, const float* __restrict__ k,
+                                                          const float* __restrict__ v, const float* __restrict__ g1,
+                                                          const float* __restrict__ beta_raw, float* __restrict__ state,
+                                                          const float* __restrict__ g2, const float* __restrict__ norm_w,
+                                                          float eps, int n_head, uint8_t* __restrict__ out_bytes,
+                                                          size_t out_stride_bytes, int n_tok) {
+    constexpr int HD = 128;
+    const int h = blockIdx.x;
+    const int t = threadIdx.x, j = t & (HD - 1), half = t >> 7, lane = t & 31;
+    const size_t d_inner = (size_t) n_head * HD;
+    __shared__ float sq[HD], sk[HD], sdec[HD], sdel[HD];
+    __shared__ float sacc[2][HD];
+    __shared__ float sred[32];
+    float* Sh = state + (size_t) h * HD * HD;
+    float reg[64];
+#pragma unroll
+    for (int ii = 0; ii < 64; ++ii) reg[ii] = Sh[(half * 64 + ii) * HD + j];
+    const float nw = half == 0 ? norm_w[j] : 0.0f;
+
+    for (int tok = 0; tok < n_tok; ++tok) {
+        const size_t off = (size_t) tok * d_inner + (size_t) h * HD;
+        if (t < HD) {
+            sq[t] = q[off + t];
+            sk[t] = k[off + t];
+            sdec[t] = __expf(g1[off + t]);
+        }
+        const float b = 1.0f / (1.0f + expf(-beta_raw[(size_t) tok * n_head + h]));
+        __syncthreads();
+        float A = 0.0f;
+#pragma unroll
+        for (int ii = 0; ii < 64; ++ii) {
+            const int i = half * 64 + ii;
+            const float s = reg[ii] * sdec[i];
+            reg[ii] = s;
+            A += s * sk[i];
+        }
+        sacc[half][j] = A;
+        __syncthreads();
+        if (half == 0) sdel[j] = b * (v[off + j] - (sacc[0][j] + sacc[1][j]));
+        __syncthreads();
+        const float dl = sdel[j];
+        float O = 0.0f;
+#pragma unroll
+        for (int ii = 0; ii < 64; ++ii) {
+            const int i = half * 64 + ii;
+            const float s2 = reg[ii] + sk[i] * dl;
+            reg[ii] = s2;
+            O += s2 * sq[i];
+        }
+        __syncthreads();
+        sacc[half][j] = O;
+        __syncthreads();
+        const float o = (sacc[0][j] + sacc[1][j]) * rsqrtf((float) HD);
+        float ss = half == 0 ? o * o : 0.0f;
+        ss = block_sum(ss, sred);
+        const float inv = rsqrtf(ss / (float) HD + eps);
+        if (half == 0) {
+            const float gv = o * inv * nw * dsigmoid(g2[off + j]);
+            auto* out_q8 = (block_q8_1*) (out_bytes + (size_t) tok * out_stride_bytes);
+            q8_1_store_warp(gv, out_q8 + h * (HD / 32) + (j >> 5), lane);
+        }
+        if (tok + 1 < n_tok) __syncthreads();
+    }
+#pragma unroll
+    for (int ii = 0; ii < 64; ++ii) Sh[(half * 64 + ii) * HD + j] = reg[ii];
+}
+
 
 // the DSA latent cache is FP16 (uint16_t bits): read / written in F32
 __device__ __forceinline__ float lat_f(uint16_t v) { return __half2float(__ushort_as_half(v)); }
@@ -2950,7 +3244,7 @@ __device__ __forceinline__ void lat_put(uint16_t* lat, int64_t row, float y, boo
         lat[(size_t) kv_lora * row + c] = lat_h(y);
 }
 // ---------------------------------------------------------------- DSA
-__global__ void __launch_bounds__(512) dsa_prep_kernel(const STRATA_GRID_CONSTANT DsaPrepArgs a) {
+__global__ void __launch_bounds__(512) dsa_prep_kernel(const MAYA_GRID_CONSTANT DsaPrepArgs a) {
     __shared__ float sred[32];
     const int tid = threadIdx.x, lane = tid & 31;
     if (blockIdx.x == 0) {
@@ -3019,6 +3313,91 @@ __global__ void __launch_bounds__(512) dsa_prep_kernel(const STRATA_GRID_CONSTAN
         for (int m = 0; m < a.kpool; ++m)
             acc += (lg[m] / den) * a.ik_cache[(size_t) tid + (size_t) K * ((pi * a.kpool + m) % a.ring)];
         a.pooled[(size_t) tid + (size_t) K * pi] = acc;
+    }
+}
+
+__global__ void __launch_bounds__(512) dsa_prep_win_kernel(const MAYA_GRID_CONSTANT DsaPrepArgs a, int T,
+                                                            size_t qrq_stride) {
+    __shared__ float sred[32];
+    const int tid = threadIdx.x, lane = tid & 31, b = (int) blockIdx.x;
+    if (b < T) {
+        if (a.qr_raw == nullptr) return;
+        const float* qr_raw = a.qr_raw + (size_t) b * a.q_lora;
+        float* qr = a.qr + (size_t) b * a.q_lora;
+        void* qr_q = (uint8_t*) a.qr_q + (size_t) b * qrq_stride;
+        float vals[4];
+        float ss = 0.0f;
+        int n = 0;
+        for (int e = tid; e < a.q_lora; e += 512, ++n) {
+            vals[n] = qr_raw[e];
+            ss += vals[n] * vals[n];
+        }
+        ss = block_sum(ss, sred);
+        const float inv = rsqrtf(ss / (float) a.q_lora + a.eps);
+        n = 0;
+        for (int e = tid; e < a.q_lora; e += 512, ++n) {
+            const float y = vals[n] * inv * a.q_a_norm[e];
+            qr[e] = y;
+            q8_1_store_warp(y, (block_q8_1*) qr_q + e / 32, lane);
+        }
+        return;
+    }
+    if (b < 2 * T) {
+        const int t = b - T;
+        const int p = a.p + t;
+        const float* kv_raw = a.kv_raw + (size_t) t * a.kv_lora;
+        float v = tid < a.kv_lora ? kv_raw[tid] : 0.0f;
+        const float ss = block_sum(v * v, sred);
+        const float inv = rsqrtf(ss / (float) a.kv_lora + a.eps);
+        if (tid < a.kv_lora) {
+            const float y = v * inv * a.kv_norm[tid];
+            if (a.lat != nullptr) lat_put(a.lat, p, y, a.lat_q8, a.kv_lora, tid);
+            if (a.lat_host != nullptr) {
+                lat_put(a.lat_host, p, y, a.lat_q8, a.kv_lora, tid);
+                const int sl = a.lat_table[p / a.lat_page];
+                if (sl >= 0) lat_put(a.lat_slots, (int64_t) sl * a.lat_page + p % a.lat_page, y, a.lat_q8, a.kv_lora, tid);
+            }
+        }
+        return;
+    }
+    __shared__ float slg[16][128];
+    const int K = a.idx_key;
+    for (int t = 0; t < T; ++t) {
+        const int p = a.p + t;
+        const float* ik_raw = a.ik_raw + (size_t) t * K;
+        const float* ig_raw = a.ig_raw + (size_t) t * K;
+        const float v = tid < K ? ik_raw[tid] : 0.0f;
+        const float s1 = block_sum(v, sred);
+        const float s2 = block_sum(v * v, sred);
+        const float mu = s1 / (float) K;
+        const float inv = rsqrtf(s2 / (float) K - mu * mu + a.eps);
+        if (tid < K) {
+            a.ik_cache[(size_t) K * (p % a.ring) + tid] = (v - mu) * inv * a.k_norm_w[tid] + a.k_norm_b[tid];
+            a.ig_cache[(size_t) K * (p % a.ring) + tid] = ig_raw[tid];
+        }
+        if ((p + 1) % a.kpool == 0) {
+            __syncthreads();
+            const int pi = (p + 1) / a.kpool - 1;
+            if (tid < K) {
+                float mx = -INFINITY;
+                for (int m = 0; m < a.kpool; ++m) {
+                    const float lv = a.ig_cache[(size_t) tid + (size_t) K * ((pi * a.kpool + m) % a.ring)] + a.ape[tid + K * m];
+                    slg[m][tid] = lv;
+                    mx = fmaxf(mx, lv);
+                }
+                float den = 0.0f;
+                for (int m = 0; m < a.kpool; ++m) {
+                    const float ev = expf(slg[m][tid] - mx);
+                    slg[m][tid] = ev;
+                    den += ev;
+                }
+                float acc = 0.0f;
+                for (int m = 0; m < a.kpool; ++m)
+                    acc += (slg[m][tid] / den) * a.ik_cache[(size_t) tid + (size_t) K * ((pi * a.kpool + m) % a.ring)];
+                a.pooled[(size_t) tid + (size_t) K * pi] = acc;
+            }
+        }
+        __syncthreads();
     }
 }
 
@@ -3131,12 +3510,254 @@ __device__ __forceinline__ void dsa_select_block(const float* __restrict__ score
     for (int i = threadIdx.x; i < n_sel; i += blockDim.x) cells[i] = -1;
     __syncthreads();
     // the top pools in rank order (score descending, ties by the lower index), O(n_vis) - src/kernels/cuda/dsa_topk.cuh
-    if (n_vis > 0) strata::kernels::dsa::select_top_pools(score, n_vis, min(top_pools, n_vis), kpool, cells);
+    if (n_vis > 0) maya::kernels::dsa::select_top_pools(score, n_vis, min(top_pools, n_vis), kpool, cells);
     __syncthreads();
     if (threadIdx.x == 0) {
         for (int m = 0; m < kpool - 1; ++m) {
             const int cell = n_vis * kpool + m;
             if (cell <= pos) cells[top_pools * kpool + m] = cell;
+        }
+    }
+}
+
+// dsa_select's O(n_vis) passes over kSelBlocks resident blocks in ONE launch (MAYA_GLM_DSA_SELECT_MB): a phase each
+// - the four radix passes, the winners' counts and the winner gather - separated by generation barriers (every block
+// adds one a barrier and waits for the phase's count; the small pass state each block computes REDUNDANTLY from the
+// same words, so no block leads another).  The histogram is shared memory a block, its bins added once into this
+// pass's slice of the workspace; the cut scan is a parallel suffix scan of the one-block rule's serial walk; the
+// winners' slots are the number of better keys before them, scanned by pool index exactly as the one block scanned
+// its threads - the cells are the one-block kernel's bit for bit.  Block 0 alone sorts and writes the cells row.  A
+// barrier that never completes (the blocks not all resident - a busy neighbour) gives up after ~1 ms and the block
+// runs the whole one-block select itself: every block converges on the same cells, just slower
+constexpr int kSelBlocks = 32, kSelThreads = 1024, kSelWin = 1024;   // the phases' blocks (all resident: the host
+constexpr int kSelMbMin = 4096;                                     // probes first), their width; the winners
+// ws: the four passes' histogram slices (never zeroed between phases, a pass owns its slice) | the blocks' gt / eq
+// counts | the winners (u64) | the barrier's generation counter (reset at the kernel's ends)
+constexpr int kWsHist = 0, kWsGt = 1024, kWsEq = 1056, kWsWin = 1088, kWsCtr = 3136;
+__device__ __forceinline__ void sel_slice(int n_vis, int& lo, int& hi) {
+    const int chunk = (n_vis + gridDim.x - 1) / gridDim.x;
+    lo = min(n_vis, (int) blockIdx.x * chunk);
+    hi = min(n_vis, lo + chunk);
+}
+// the phase barrier: one arrival a block, released at `want` arrivals; false: gave up (~1 ms - the grid is not all
+// resident, the phases would never finish), the caller runs the whole one-block select itself
+__device__ __forceinline__ bool sel_barrier(unsigned* __restrict__ ws, unsigned want) {
+    __shared__ bool s_gave;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        s_gave = false;
+        __threadfence();
+        atomicAdd(&ws[kWsCtr], 1u);
+        const long long t0 = clock64();
+        int spins = 0;   // (a short plain spin - the phases are microseconds - then the sleeping backoff)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+        while (((volatile unsigned*) ws)[kWsCtr] < want) {
+            if (clock64() - t0 > (1ll << 33)) {
+                s_gave = true;
+                break;
+            }
+        }
+#else
+        while (((volatile unsigned*) ws)[kWsCtr] < want) {
+            if (clock64() - t0 > (1ll << 33)) {
+                s_gave = true;
+                break;
+            }
+            if (++spins < 4096) continue;
+            __nanosleep(64);
+        }
+#endif
+        if (!s_gave) __threadfence();
+    }
+    __syncthreads();
+    return !s_gave;
+}
+__global__ void __launch_bounds__(1024) dsa_sel_mb_kernel(const float* __restrict__ score, int n_vis, int top,
+                                                           int tail_pools, int kpool, int n_sel, int pos,
+                                                           unsigned* __restrict__ ws, int* __restrict__ cells) {
+    constexpr int NT = 1024;
+    __shared__ unsigned s_hist[256], s_tot[256], s_pfx, s_msk;
+    __shared__ int s_nd;
+    __shared__ int s_gt[NT], s_eq[NT], s_scan[2 * kSelBlocks];
+    __shared__ int s_gw[32], s_ew[32];
+    __shared__ unsigned long long s_win[kSelWin];
+    const int tid = threadIdx.x, nb = gridDim.x;
+    // a gave-up block leaves the phases: it zeroes the slices and resets the counter (the passes add into the
+    // slices, so the next call must find them zero - block 0's own end does this on the way out) and runs the whole
+    // one-block select itself - every gave-up block converges on the same cells
+    const auto gave_up = [&]() {
+        if (tid == 0) ws[kWsCtr] = 0u;
+        for (int i = threadIdx.x; i < 4 * 256; i += blockDim.x) ws[kWsHist + i] = 0u;
+        __syncthreads();
+        dsa_select_block(score, n_vis, kpool, tail_pools, n_sel, pos, cells);
+    };
+    // the radix state in shared memory for all to read (the slices hold zeros: the last call left them so)
+    if (tid == 0) {
+        s_pfx = 0u;
+        s_msk = 0u;
+        s_nd = top;
+    }
+    int lo, hi;
+    sel_slice(n_vis, lo, hi);
+    // 1. the cut-off key, a byte at a time: this block's bins of the keys that still match, added into this pass's
+    //    slice; every block scans the same totals itself - the suffix sums find the one-block walk's cut at once
+    for (int p = 0; p < 4; ++p) {
+        const int shift = 24 - 8 * p;
+        const unsigned prefix = s_pfx, mask = s_msk;
+        if (tid < 256) s_hist[tid] = 0u;
+        __syncthreads();
+        for (int i = lo + tid; i < hi; i += NT) {
+            const unsigned k = maya::kernels::dsa::score_key(score[i]);
+            if ((k & mask) == prefix) atomicAdd(&s_hist[(k >> shift) & 255u], 1u);
+        }
+        __syncthreads();
+        if (tid < 256) atomicAdd(&ws[kWsHist + p * 256 + tid], s_hist[tid]);
+        if (!sel_barrier(ws, (unsigned) ((p + 1) * nb))) {
+            gave_up();
+            return;
+        }
+        if (tid < 256) s_tot[tid] = ws[kWsHist + p * 256 + tid];
+        __syncthreads();
+        for (int off = 1; off < 256; off <<= 1) {
+            const unsigned v = tid < 256 && tid + off < 256 ? s_tot[tid + off] : 0u;
+            __syncthreads();
+            if (tid < 256) s_tot[tid] += v;
+            __syncthreads();
+        }
+        const unsigned need_u = (unsigned) s_nd;
+        if (tid < 256 && s_tot[tid] >= need_u && (tid == 255 || s_tot[tid + 1] < need_u)) {
+            s_pfx = prefix | ((unsigned) tid << shift);
+            s_msk = mask | (255u << shift);
+            s_nd = tid == 255 ? (int) need_u : (int) (need_u - s_tot[tid + 1]);
+        }
+        __syncthreads();
+    }
+    const unsigned cut = s_pfx;
+    const int need_eq = s_nd;
+    // 2. the winners' counts, a block's slice each (a warp's into one shared word, the words summed once)
+    if (tid < 32) {
+        s_gw[tid] = 0;
+        s_ew[tid] = 0;
+    }
+    __syncthreads();
+    {
+        int gt = 0, eq = 0;
+        for (int i = lo + tid; i < hi; i += NT) {
+            const unsigned k = maya::kernels::dsa::score_key(score[i]);
+            gt += k > cut;
+            eq += k == cut;
+        }
+        atomicAdd(&s_gw[tid >> 5], gt);
+        atomicAdd(&s_ew[tid >> 5], eq);
+        __syncthreads();
+        if (tid == 0) {
+            int g = 0, e = 0;
+            for (int w = 0; w < 32; ++w) g += s_gw[w], e += s_ew[w];
+            ws[kWsGt + blockIdx.x] = (unsigned) g;
+            ws[kWsEq + blockIdx.x] = (unsigned) e;
+        }
+    }
+    if (!sel_barrier(ws, (unsigned) (5 * nb))) {
+        gave_up();
+        return;
+    }
+    // 3. the blocks' exclusive offsets, both counts inclusive-scanned in shared memory (the halves do not mix)
+    if (tid < kSelBlocks) s_scan[tid] = (int) ws[kWsGt + tid];
+    else if (tid < 2 * kSelBlocks) s_scan[tid] = (int) ws[kWsEq + (tid - kSelBlocks)];
+    __syncthreads();
+    for (int off = 1; off < kSelBlocks; off <<= 1) {
+        int v = 0;
+        if (tid < 2 * kSelBlocks && tid >= off && (tid < kSelBlocks || tid - kSelBlocks >= off))
+            v = s_scan[tid - off];
+        __syncthreads();
+        if (tid < 2 * kSelBlocks) s_scan[tid] += v;
+        __syncthreads();
+    }
+    const int n_gt = s_scan[kSelBlocks - 1];
+    // the bases back where the gather reads them (every block writes the same values: benign)
+    if (tid < kSelBlocks) ws[kWsGt + tid] = (unsigned) (s_scan[tid] - (int) ws[kWsGt + tid]);
+    if (tid >= kSelBlocks && tid < 2 * kSelBlocks)
+        ws[kWsEq + (tid - kSelBlocks)] = (unsigned) (s_scan[tid] - (int) ws[kWsEq + (tid - kSelBlocks)]);
+    // 4. the winners, in pool order: each thread's run's counts scanned as the one block scanned its threads', then
+    //    offset by the block's - the slot each winner lands in is the number of better keys before it either way
+    {
+        const int sub = (hi - lo + NT - 1) / NT;
+        const int tlo = min(hi, lo + tid * sub), thi = min(hi, tlo + sub);
+        int gt = 0, eq = 0;
+        for (int i = tlo; i < thi; ++i) {
+            const unsigned k = maya::kernels::dsa::score_key(score[i]);
+            gt += k > cut;
+            eq += k == cut;
+        }
+        s_gt[tid] = gt;
+        s_eq[tid] = eq;
+        __syncthreads();
+        for (int off = 1; off < NT; off <<= 1) {   // inclusive scans of both counts
+            int a = 0, b = 0;
+            if (tid >= off) {
+                a = s_gt[tid - off];
+                b = s_eq[tid - off];
+            }
+            __syncthreads();
+            s_gt[tid] += a;
+            s_eq[tid] += b;
+            __syncthreads();
+        }
+        unsigned long long* win = (unsigned long long*) (ws + kWsWin);
+        int og = (int) ws[kWsGt + blockIdx.x] + s_gt[tid] - gt;
+        int oe = (int) ws[kWsEq + blockIdx.x] + s_eq[tid] - eq;
+        for (int i = tlo; i < thi; ++i) {
+            const unsigned k = maya::kernels::dsa::score_key(score[i]);
+            const unsigned long long w = ((unsigned long long) k << 32) | (unsigned long long) (~(unsigned) i);
+            if (k > cut) {
+                win[og++] = w;
+            } else if (k == cut) {
+                if (oe < need_eq) win[n_gt + oe] = w;
+                ++oe;
+            }
+        }
+    }
+    if (!sel_barrier(ws, (unsigned) (6 * nb))) {
+        gave_up();
+        return;
+    }
+    // 5. block 0 alone: the winners sorted and the cells row written, one block exactly as the one-block kernel's
+    //    step 3 and tail (the tail at the caller's top_pools, as dsa_select_block's own), then the counter reset
+    if (blockIdx.x != 0) return;
+    {
+        const unsigned long long* win = (const unsigned long long*) (ws + kWsWin);
+        int n2 = 1;
+        while (n2 < top) n2 <<= 1;
+        for (int i = tid; i < n2; i += NT) s_win[i] = i < top ? win[i] : 0ull;
+        __syncthreads();
+        for (int size = 2; size <= n2; size <<= 1)
+            for (int stride = size >> 1; stride > 0; stride >>= 1) {
+                for (int i = tid; i < n2; i += NT) {
+                    const int j = i ^ stride;
+                    if (j > i) {
+                        const unsigned long long a = s_win[i], b = s_win[j];
+                        if ((i & size) == 0 ? a < b : a > b) {
+                            s_win[i] = b;
+                            s_win[j] = a;
+                        }
+                    }
+                }
+                __syncthreads();
+            }
+        for (int i = tid; i < n_sel; i += NT) cells[i] = -1;
+        __syncthreads();
+        for (int i = tid; i < 4 * 256; i += NT)   // (the next call finds the slices zero, as this one did)
+            ws[kWsHist + i] = 0u;
+        for (int r = tid; r < top; r += NT) {
+            const int p = (int) ~(unsigned) (s_win[r] & 0xffffffffull);
+            for (int m = 0; m < kpool; ++m) cells[r * kpool + m] = p * kpool + m;
+        }
+        if (tid == 0) {
+            for (int m = 0; m < kpool - 1; ++m) {
+                const int cell = n_vis * kpool + m;
+                if (cell <= pos) cells[tail_pools * kpool + m] = cell;
+            }
+            ws[kWsCtr] = 0u;   // the next call's barriers start from zero
         }
     }
 }
@@ -3239,47 +3860,94 @@ __global__ void __launch_bounds__(256) headwise_gemv_kernel(const uint16_t* __re
 // ... the same for ncol columns at once (a verify window's tokens): column c reads in + c * in_s and writes out + c *
 // out_s / q8 + c * q8_s blocks; each row's BF16 weights are loaded once for every column, and each (row, column) sum is
 // row_dot_bf16's arithmetic, bit for bit
+// a weight row's 16 bytes, streamed past L2 on NVIDIA; a plain load on AMD (HIP has no uint4 __ldcs)
+__device__ __forceinline__ uint4 hw_ldcs_u4(const uint4* p) {
+#if defined(MAYA_USE_HIP)
+    return *p;
+#else
+    return __ldcs(p);
+#endif
+}
+
+template<int NC, bool K128>
 __global__ void __launch_bounds__(256) headwise_gemv_cols_kernel(const uint16_t* __restrict__ W, const float* __restrict__ in,
-                                                                int64_t in_s, int R, int K, int ncol,
+                                                                int64_t in_s, int R, int K,
                                                                 float* __restrict__ out, int64_t out_s,
                                                                 block_q8_1* __restrict__ q8, int64_t q8_s) {
-    __shared__ float s_o[kMaxMvCols][32];
-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    __shared__ float s_o[NC][32];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int row0 = blockIdx.x * 32;   // R % 32 == 0: a block never straddles heads
     const int h = row0 / R;
+    if constexpr (K128) {
+        (void) K;
+        __shared__ float sx[NC][128];
+        const float* xh = in + (size_t) h * 128;
+        for (int i = tid; i < NC * 32; i += 256) {
+            const int c = i >> 5, e4 = i & 31;
+            *(float4*) &sx[c][e4 * 4] = *(const float4*) (xh + (size_t) c * in_s + e4 * 4);
+        }
+        __syncthreads();
+        const int hlane = lane & 15, sub = lane >> 4;
+#pragma unroll 1
+        for (int r = 0; r < 2; ++r) {
+            const int row = row0 + warp * 4 + r * 2 + sub;
+            const uint4* r8 = (const uint4*) (W + (size_t) row * 128);
+            const uint4 w = hw_ldcs_u4(&r8[hlane]);
+            float s[NC];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const int row = row0 + warp * 4 + j;
-        const uint4* r8 = (const uint4*) (W + (size_t) row * K);
-        float s[kMaxMvCols];
+            for (int c = 0; c < NC; ++c) {
+                const float4 a = *(const float4*) &sx[c][hlane * 8];
+                const float4 b = *(const float4*) &sx[c][hlane * 8 + 4];
+                // + 0.0f normalizes -0.0f to +0.0f, matching warp_sum(s) adding +0.0f from inactive lanes 16..31
+                s[c] = (__uint_as_float(w.x << 16) * a.x + __uint_as_float(w.x & 0xffff0000u) * a.y +
+                        __uint_as_float(w.y << 16) * a.z + __uint_as_float(w.y & 0xffff0000u) * a.w +
+                        __uint_as_float(w.z << 16) * b.x + __uint_as_float(w.z & 0xffff0000u) * b.y +
+                        __uint_as_float(w.w << 16) * b.z + __uint_as_float(w.w & 0xffff0000u) * b.w) +
+                       0.0f;
+            }
 #pragma unroll
-        for (int c = 0; c < kMaxMvCols; ++c) s[c] = 0.0f;
-        for (int k = lane; k < K / 8; k += 32) {
-            const uint4 w = r8[k];
+            for (int c = 0; c < NC; ++c) {
+                float v = s[c];
 #pragma unroll
-            for (int c = 0; c < kMaxMvCols; ++c)
-                if (c < ncol) {
-                    const float4* x4 = (const float4*) (in + c * in_s + (size_t) h * K);
+                for (int o = 8; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+                if (hlane == 0) s_o[c][warp * 4 + r * 2 + sub] = v;
+            }
+        }
+    } else {
+        const float* xh = in + (size_t) h * K;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int row = row0 + warp * 4 + j;
+            const uint4* r8 = (const uint4*) (W + (size_t) row * K);
+            float s[NC];
+#pragma unroll
+            for (int c = 0; c < NC; ++c) s[c] = 0.0f;
+            for (int k = lane; k < K / 8; k += 32) {
+                const uint4 w = hw_ldcs_u4(&r8[k]);
+#pragma unroll
+                for (int c = 0; c < NC; ++c) {
+                    const float4* x4 = (const float4*) (xh + (size_t) c * in_s);
                     const float4 a = x4[2 * k], b = x4[2 * k + 1];
                     s[c] += __uint_as_float(w.x << 16) * a.x + __uint_as_float(w.x & 0xffff0000u) * a.y +
                             __uint_as_float(w.y << 16) * a.z + __uint_as_float(w.y & 0xffff0000u) * a.w +
                             __uint_as_float(w.z << 16) * b.x + __uint_as_float(w.z & 0xffff0000u) * b.y +
                             __uint_as_float(w.w << 16) * b.z + __uint_as_float(w.w & 0xffff0000u) * b.w;
                 }
-        }
+            }
 #pragma unroll
-        for (int c = 0; c < kMaxMvCols; ++c)
-            if (c < ncol) {
+            for (int c = 0; c < NC; ++c) {
                 const float v = warp_sum(s[c]);
                 if (lane == 0) s_o[c][warp * 4 + j] = v;
             }
+        }
     }
     __syncthreads();
     if (warp == 0)
-        for (int c = 0; c < ncol; ++c) {
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
             const float v = s_o[c][lane];
-            if (out) out[c * out_s + row0 + lane] = v;
-            if (q8) q8_1_store_warp(v, q8 + c * q8_s + row0 / 32, lane);
+            if (out) out[(size_t) c * out_s + row0 + lane] = v;
+            if (q8) q8_1_store_warp(v, q8 + (size_t) c * q8_s + row0 / 32, lane);
         }
 }
 
@@ -3564,7 +4232,7 @@ __global__ void __launch_bounds__(128) mla_split_mma_kernel(const float* __restr
                                                             const uint16_t* __restrict__ lat,
                                                             const int* __restrict__ cells, int64_t c_stride, MlaToks nt,
                                                             int n_head, int qk_nope, float* __restrict__ part, bool q8) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(STRATA_USE_HIP)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && !defined(MAYA_USE_HIP)
     extern __shared__ uint4 smem4[];
     uint16_t* sL = (uint16_t*) smem4;                       // MLA_CHUNK x MLA_ROW
     float* sS = (float*) (sL + MLA_CHUNK * MLA_ROW);        // per warp: 16 heads x MLA_CHUNK partial scores
@@ -3608,6 +4276,35 @@ __global__ void __launch_bounds__(128) mla_split_mma_kernel(const float* __restr
             for (int j = 0; j < MLA_CHUNK * MLA_KV / 8 / 128; ++j) {
                 const int i = tid + 128 * j, s = i / (MLA_KV / 8), c8 = i % (MLA_KV / 8);
                 *(uint4*) (sL + s * MLA_ROW + 8 * c8) = v[j];
+            }
+        } else if ((reinterpret_cast<unsigned long long>(lat) & 15ull) == 0ull) {
+            // INT8 records (512 int8, then 16 FP16 steps: lat8_rec_bytes): 16 values a load, a thread's eight loads
+            // and their steps issued before any is used - as the FP16 rows above.  The loop below read a value and its
+            // step at a time, 128 dependent rounds a thread and chunk: ~44 us a chunk on an RTX 3090, 241 us a call
+            // at five chunks a block where the FP16 path takes 50 (2026-11-14).  The same values: (float) int8 x
+            // the step, rounded to FP16.
+            constexpr int NL = MLA_CHUNK * MLA_KV / 16 / 128;   // 16-byte loads a thread: 8
+            uint4 v[NL];
+            float st[NL];
+#pragma unroll
+            for (int j = 0; j < NL; ++j) {
+                const int i = tid + 128 * j, s = i / (MLA_KV / 16), c16 = i % (MLA_KV / 16);
+                const int cell = s_cell[s];
+                const uint8_t* rec = (const uint8_t*) lat + (size_t) lat8_rec_bytes(MLA_KV) * (cell < 0 ? 0 : cell);
+                v[j] = cell < 0 ? make_uint4(0, 0, 0, 0) : *(const uint4*) (rec + 16 * c16);
+                st[j] = cell < 0 ? 0.0f : __half2float(((const __half*) (rec + MLA_KV))[c16 >> 1]);
+            }
+#pragma unroll
+            for (int j = 0; j < NL; ++j) {
+                const int i = tid + 128 * j, s = i / (MLA_KV / 16), c16 = i % (MLA_KV / 16);
+                const int8_t* b = (const int8_t*) &v[j];
+                uint4 o[2];
+                uint16_t* oh = (uint16_t*) o;
+#pragma unroll
+                for (int x = 0; x < 16; ++x) oh[x] = lat_h((float) b[x] * st[j]);
+                uint4* d = (uint4*) (sL + s * MLA_ROW + 16 * c16);
+                d[0] = o[0];
+                d[1] = o[1];
             }
         } else {
             for (int i = tid; i < MLA_CHUNK * MLA_KV; i += 128) {
@@ -3987,6 +4684,9 @@ struct RouteArgs {
                                 // (0: all); the top-1 always runs, the kept weights are renormalised when the model's are
     int norm_mode;              // glm-dsa B5.1: kRouteNormClamp (Maya, llama.cpp) or kRouteNormHf (glm-dsa, + 1e-20)
     unsigned long long rand_seed = 0;   // glm-dsa B15.7: MAYA_GLM_RANDOM_ROUTING's seed (0: the router's own ids)
+    int scr_slots = 8;                  // 8 default, 16 with MAYA_GLM_WIN_SCRATCH_16=1
+    int* prov = nullptr;                // a provisional route (prov_t >= 1): the window's serial and log (see ProvLog)
+    int prov_t = 0;
 };
 
 // kExt: the glm-dsa additions to the route - the HF weight normalisation (norm_mode, B5.1) and the bench mode's random
@@ -3995,7 +4695,7 @@ struct RouteArgs {
 // shared kernel the extra branch and its local arrays moved the whole kernel's register allocation and schedule
 // (nvcc 12.4, sm_70: 72 registers / 64 B of stack -> 64 / 176 B).  Same arithmetic either way.
 template <bool kExt>
-__global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const STRATA_GRID_CONSTANT RouteArgs a) {
+__global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRID_CONSTANT RouteArgs a) {
     const int tid = threadIdx.x, lane = tid & 31;
     const long long rp_t0 = clock64();
 #define ROUTE_MARK(i) do { if (a.prof != nullptr && tid == 0) atomicAdd(a.prof + (i), (unsigned long long) (clock64() - rp_t0)); } while (0)
@@ -4023,10 +4723,31 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const STRATA_G
         bad = a.fast && a.d.route_err_d != nullptr ? (*a.d.route_err_d != 0 ? 1 : 0)
                                                    : (a.d.route_error != nullptr && *a.d.route_error != 0 ? 1 : 0);
     // ROUTE_FAST: the FFN input out to the request's slot now (this route's slot: seq is this kernel's to advance),
-    // its PCIe writes beside the selection instead of after the plan - whether or not the CPU lane takes an expert
+    // its PCIe writes beside the selection instead of after the plan - whether or not the CPU lane takes an expert.
+    // When direct GPU-to-GPU peer mailbox is active (peer_req != nullptr), overlap the compact 4.6 KB q8_1 pr->xq
+    // write using coalesced 128-bit uint4 stores instead of the 16 KB FP32 rq->x write.
     if (a.fast) {
-        MoeRequest* rq0 = ring_entry(a.d.ring, *a.d.seq + 1, a.d.ring_n, a.d.ring_stride);
-        for (int e = tid; e < a.n_embd; e += ROUTE_THREADS) rq0->x[e] = a.x[e];
+        if (a.d.peer_req == nullptr) {
+            MoeRequest* rq0 = ring_entry(a.d.ring, *a.d.seq + 1, a.d.ring_n, a.d.ring_stride);
+            for (int e = tid; e < a.n_embd; e += ROUTE_THREADS) rq0->x[e] = a.x[e];
+        }
+#if defined(MAYA_USE_HIP)
+        else if (a.d.peer_xq != nullptr) {
+            auto* pr0 = (maya::kernels::glm_hip_mb::PeerReq*) a.d.peer_req;
+            const int nbytes = (a.n_embd / 32) * 36;
+            if ((nbytes & 15) == 0 && ((((uintptr_t) a.d.peer_xq) | ((uintptr_t) pr0->xq)) & 15u) == 0) {
+                const int n4 = nbytes >> 4;
+                const uint4* xsrc4 = (const uint4*) a.d.peer_xq;
+                uint4* xdst4 = (uint4*) pr0->xq;
+                for (int w = tid; w < n4; w += ROUTE_THREADS) xdst4[w] = xsrc4[w];
+            } else {
+                const int nwords = nbytes >> 2;
+                const unsigned int* xsrc = (const unsigned int*) a.d.peer_xq;
+                unsigned int* xdst = (unsigned int*) pr0->xq;
+                for (int w = tid; w < nwords; w += ROUTE_THREADS) xdst[w] = xsrc[w];
+            }
+        }
+#endif
     }
     __syncthreads();
     // the CPU lane's frequency counts age: every 4096 routes all of them halve (the whole block, before any use)
@@ -4159,10 +4880,24 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const STRATA_G
             __threadfence_system();
             rq->seq = seq;
             __threadfence_system();
+#if defined(MAYA_USE_HIP)
+            if (a.d.peer_req != nullptr) {
+                auto* pr = (maya::kernels::glm_hip_mb::PeerReq*) a.d.peer_req;
+                if (a.d.cpu_seq != nullptr) *a.d.cpu_seq = seq | maya::kernels::glm_hip_mb::kSeqNoAddBit;
+                pr->ne = 0;
+                __threadfence_system();
+                pr->seq = seq;
+                __threadfence_system();
+            }
+#endif
         }
         return;
     }
     __shared__ unsigned int s_fetch, s_promo, s_cpu, s_skip;
+    __shared__ int s_pne;
+    __shared__ int s_peer_ok;
+    __shared__ unsigned long long s_pptr[8];
+    __shared__ float s_pw[8];
     __shared__ unsigned long long s_pp[8], s_cs[8];
     __shared__ int s_npf, s_pfid[8];
     __shared__ unsigned long long s_pfptr[8];
@@ -4171,8 +4906,18 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const STRATA_G
     __shared__ unsigned int s_cnt[8];
     __shared__ unsigned long long s_plan[8], s_fsrc[8];
     const bool lane_plan = a.cpu_plan != 0ull && skip_from > 0;
-    if (tid < a.k && tid < 8)
-        s_cnt[tid] = lane_plan && a.d.dcnt != nullptr ? ++a.d.dcnt[(size_t) a.layer * E + s_ids[tid]] : 0u;
+    // a provisional route (ProvLog): its log entry; its counts are not added here (prov_commit adds a kept token's) -
+    // the plan reads the count the increment would give
+    ProvLog* const plog = a.prov != nullptr
+        ? (ProvLog*) ((char*) a.prov + kProvHead) + ((size_t) a.prov_t * (size_t) a.prov[1] + (size_t) a.layer) : nullptr;
+    if (tid < a.k && tid < 8) {
+        const bool counted = lane_plan && a.d.dcnt != nullptr;
+        const size_t ck = (size_t) a.layer * E + s_ids[tid];
+        s_cnt[tid] = !counted ? 0u : plog != nullptr ? a.d.dcnt[ck] + 1u : ++a.d.dcnt[ck];
+        if (plog != nullptr) plog->cnt[tid] = counted ? (int) ck : -1;
+    } else if (plog != nullptr && tid < 8) {
+        plog->cnt[tid] = -1;
+    }
     // ROUTE_FAST: what thread 0's plan reads from global memory, loaded at once - the route experts' counts (after the
     // increments above: a route's keys are distinct) and helper flags, this layer's spares, and the next layer's
     // spares and the predicted experts' entries.  The plan keeps its own copies of the spares it takes and writes
@@ -4239,6 +4984,8 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const STRATA_G
             inv = (float) (!a.norm_w ? 1.0 : kExt && a.norm_mode == kRouteNormHf ? 1.0 / (sum + 1e-20) : 1.0 / fmax(sum, 6.103515625e-5))   /* glm-dsa B5.1 */;
         }
         unsigned int mask = 0, fetch = 0, promo = 0, cpu = 0, skip = 0;
+        int pne = 0;
+        bool peer_all_helper = (a.d.peer_req != nullptr && a.d.helper_ptr != nullptr && a.d.peer_xq != nullptr);
         // RESIDENT_SKIP_W / _TOPK: the experts the token goes without, wherever they live (not for a token past a wrong
         // draft: that one already leaves out everything it can).  Rank = the weight order, ties by route order.
         unsigned int drop = 0;
@@ -4262,6 +5009,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const STRATA_G
         unsigned long long* rtab = a.d.tab + a.d.n_keys;
         unsigned long long* spares = a.d.tab + 2 * (size_t) a.d.n_keys + (size_t) a.layer * kSpares;
         int next_spare = 0;
+        int n_pr = 0;   // (a provisional route: its promotions logged)
         // MAYA_GLM_MISS_SKIP_W: a light expert (its share of the route's weights below the bar) that is not in VRAM
         // is left out instead of fetched or computed on the CPU - the weight it carries is what the token loses
         const float msw = skipped ? 0.0f : a.miss_skip_w;
@@ -4309,7 +5057,18 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const STRATA_G
                 // A helper resident is claimed BEFORE PCIe quotas, promotion or disk skipping.
                 // cpu_src stays zero: the host resolves this key in the helper's own cache.
                 cpu |= 1u << i;
+                if (peer_all_helper) {
+                    const unsigned long long hp = a.d.helper_ptr[key];
+                    if (hp != 0ull && pne < 8) {
+                        s_pptr[pne] = hp;
+                        s_pw[pne] = w;
+                        ++pne;
+                    } else {
+                        peer_all_helper = false;
+                    }
+                }
             } else if (ptr == 0ull) {
+                peer_all_helper = false;
                 src = s_rtab[i];
                 if (src != 0ull && ((host_set >> i) & 1u)) {
                     // to the host: a null plan entry (the expert kernels skip it), no spare, no fetch
@@ -4334,26 +5093,31 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const STRATA_G
                         a.d.tab[key] = ptr;
                         promo |= 1u << i;
                         s_pp[i] = ptr;
+                        if (plog != nullptr) {   // (logged: prov_commit gives the spare back if the token is cancelled)
+                            plog->pr_key[n_pr] = (int) key;
+                            plog->pr_sp[n_pr] = next_spare;
+                            plog->pr_ptr[n_pr] = ptr;
+                            ++n_pr;
+                        }
                     } else if (a.scr_used != nullptr) {
                         // a verify window: a scratch slot no earlier token of the layer took
                         const unsigned int u = *a.scr_used;
                         int j = 0;
-                        while (j < 8 && ((u >> j) & 1u)) ++j;
-                        if (j < 8) {
+                        const int n_scr = a.scr_slots > 8 ? 16 : 8;
+                        while (j < n_scr && ((u >> j) & 1u)) ++j;
+                        if (j < n_scr) {
                             *a.scr_used = u | (1u << j);
                             ptr = a.d.scratch[j];
                         } else {
                             a.scr_used[1] |= 0x80000000u;   // sticky for the window (word 0 resets each layer)
-                            // a staggered group (bits 8-15 of the word: its own slots) reuses one of ITS slots: the
-                            // other group's still hold the experts of a layer it has yet to compute - maybe of another
-                            // type, whose garbage can be non-finite, and after a non-finite route every later one is
-                            // refused (the redo too)
-                            const unsigned int own = (u >> 8) & 0xFFu;
+                            // a staggered group (bits 8-15 for 8 slots, bits 16-31 for 16 slots: its own slots) reuses
+                            // one of ITS slots so it never overwrites the other staggered group's active slots
+                            const unsigned int own = (u >> n_scr) & ((1u << n_scr) - 1u);
                             int f = i;
                             if (own != 0u) {
                                 const int n = i % __popc(own);
                                 f = 0;
-                                for (int c = 0; f < 8; ++f)
+                                for (int c = 0; f < n_scr; ++f)
                                     if (((own >> f) & 1u) && c++ == n) break;
                             }
                             ptr = a.d.scratch[f];
@@ -4408,16 +5172,35 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const STRATA_G
                 a.d.pf_dst[npf] = dst;
                 s_pfid[npf] = e;
                 s_pfptr[npf] = dst;
+                if (plog != nullptr) {
+                    plog->pf_key[npf] = (int) key;
+                    plog->pf_sp[npf] = first;
+                    plog->pf_ptr[npf] = dst;
+                }
                 ++npf;
             }
         }
+        if (plog != nullptr) {
+            plog->n_pr = n_pr;
+            plog->n_pf = npf;
+            plog->stamp = a.prov[0];
+        }
         *a.d.pf_n = npf;
         s_npf = npf;
+        s_pne = peer_all_helper ? pne : 0;
+        s_peer_ok = peer_all_helper ? 1 : 0;
         const unsigned int seq = *a.d.seq + 1;
         *a.d.seq = seq;
         s_seq = seq;
         *a.d.wait_seq = mask ? seq : 0u;
+#if defined(MAYA_USE_HIP)
+        if (a.d.cpu_seq != nullptr) {
+            if (a.d.peer_req != nullptr && !cpu) *a.d.cpu_seq = seq | maya::kernels::glm_hip_mb::kSeqNoAddBit;
+            else *a.d.cpu_seq = cpu ? seq : 0u;
+        }
+#else
         if (a.d.cpu_seq != nullptr) *a.d.cpu_seq = cpu ? seq : 0u;
+#endif
         *a.d.cpu_flag = 0;
         pt[3] = clock64();   // the prefetch and the sequence
         if (a.prof != nullptr) {
@@ -4439,6 +5222,37 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const STRATA_G
         a.d.fetch_src[tid] = on ? s_fsrc[tid] : 0ull;
     }
     MoeRequest* rq = ring_entry(a.d.ring, s_seq, a.d.ring_n, a.d.ring_stride);
+#if defined(MAYA_USE_HIP)
+    if (a.d.peer_req != nullptr) {
+        auto* pr = (maya::kernels::glm_hip_mb::PeerReq*) a.d.peer_req;
+        const int pne_v = s_peer_ok ? s_pne : 0;
+        if (pne_v > 0) {
+            if (!a.fast) {
+                const int nwords = (a.n_embd / 32) * 9;   // sizeof(block_q8_1) == 36 == 9 uint32s
+                const unsigned int* xsrc = (const unsigned int*) a.d.peer_xq;
+                unsigned int* xdst = (unsigned int*) pr->xq;
+                for (int w = tid; w < nwords; w += ROUTE_THREADS) xdst[w] = xsrc[w];
+            }
+            if (tid < 8) {
+                pr->ptr[tid] = tid < pne_v ? s_pptr[tid] : 0ull;
+                pr->w[tid] = tid < pne_v ? s_pw[tid] : 0.0f;
+            }
+        }
+        if (tid == 0) pr->ne = pne_v;
+        __threadfence_system();
+        __syncthreads();
+        if (tid == 0) {
+            pr->seq = s_seq;
+            __threadfence_system();
+        }
+        if (s_peer_ok) {
+            if (tid == 0) s_cpu = 0u;   // handled GPU-to-GPU; fast_service only tracks LFU & processed++
+            __syncthreads();
+        } else if (s_cpu != 0u) {
+            for (int e = tid; e < a.n_embd; e += ROUTE_THREADS) rq->x[e] = a.x[e];
+        }
+    } else
+#endif
     if (s_cpu != 0u && !a.fast)
         for (int e = tid; e < a.n_embd; e += ROUTE_THREADS) rq->x[e] = a.x[e];
     // the request's fields before x: put together in shared memory by thread 0, then out over PCIe in 8-byte words by
@@ -4461,7 +5275,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const STRATA_G
             q->win = a.win;
             q->win_n = a.win_n;
             q->win_rows = a.win_rows;
-            q->pad_ = 0;
+            q->pad_ = a.prov != nullptr ? (int) ((((unsigned int) a.prov[0] & kProvSerMask) << 4) | (unsigned int) a.prov_t) : 0;   // (ProvLog)
             q->skip_mask = s_skip;
             q->pf_n = s_npf;
             rq->layer = a.layer;
@@ -4493,7 +5307,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const STRATA_G
         q->win = a.win;
         q->win_n = a.win_n;
         q->win_rows = a.win_rows;
-        q->pad_ = 0;
+        q->pad_ = a.prov != nullptr ? (int) ((((unsigned int) a.prov[0] & kProvSerMask) << 4) | (unsigned int) a.prov_t) : 0;   // (ProvLog)
         q->skip_mask = s_skip;
         for (int i = 0; i < 8; ++i) {
             const bool on = i < a.k;   // (the entries past k as the host never reads them: zero)
@@ -4684,22 +5498,91 @@ __device__ void moe_stream_copy(const MoeDev& d, int i, const uint8_t* s, uint8_
     }
 }
 
-// one block per SM, 16-byte loads: the PCIe pull measured 11.5 GB/s (a little over cudaMemcpy's 10.7)
+__device__ __forceinline__ void stream_copy_uint4(const uint4* s, uint4* t, size_t start, size_t stride,
+                                                  size_t n16) {
+#if !defined(MAYA_USE_HIP)
+    size_t j = start;
+    const size_t stride4 = stride * 4;
+    for (; j + stride * 3 < n16; j += stride4) {
+        const uint4 v0 = __ldcs(s + j);
+        const uint4 v1 = __ldcs(s + j + stride);
+        const uint4 v2 = __ldcs(s + j + stride * 2);
+        const uint4 v3 = __ldcs(s + j + stride * 3);
+        __stcs(t + j, v0);
+        __stcs(t + j + stride, v1);
+        __stcs(t + j + stride * 2, v2);
+        __stcs(t + j + stride * 3, v3);
+    }
+    for (; j < n16; j += stride) __stcs(t + j, __ldcs(s + j));
+#else
+    for (size_t j = start; j < n16; j += stride) t[j] = s[j];
+#endif
+}
+
+// one block per SM (or MAYA_GLM_FETCH_SMS), 16-byte L2-streaming loads with active-miss compaction
 __global__ void __launch_bounds__(256) moe_fetch_kernel(MoeDev d, int k, size_t n16) {
+    __shared__ unsigned long long s_src[8], s_dst[8];
+    __shared__ int s_idx[8];
+    __shared__ int s_nf;
     __shared__ unsigned int s_sm;
-    if (threadIdx.x == 0) s_sm = moe_stream_mask(d);
+    if (threadIdx.x == 0) {
+        s_sm = moe_stream_mask(d);
+        int nf = 0;
+        const int lim = k < 8 ? k : 8;
+        for (int i = 0; i < lim; ++i) {
+            const unsigned long long src = d.fetch_src[i];
+            if (src != 0ull) {
+                s_src[nf] = src;
+                s_dst[nf] = d.plan_ptr[i];
+                s_idx[nf] = i;
+                ++nf;
+            }
+        }
+        s_nf = nf;
+    }
     __syncthreads();
-    for (int i = 0; i < k; ++i) {
-        const unsigned long long src = d.fetch_src[i];
-        if (src == 0ull) continue;
-        if ((s_sm >> i) & 1u) {
-            moe_stream_copy(d, i, (const uint8_t*) src, (uint8_t*) d.plan_ptr[i]);
+    const int nf = s_nf;
+    if (nf == 0) return;
+    const unsigned int sm = s_sm;
+    const size_t stride = (size_t) gridDim.x * blockDim.x;
+    const size_t start = blockIdx.x * (size_t) blockDim.x + threadIdx.x;
+    for (int idx = 0; idx < nf; ++idx) {
+        const int i = s_idx[idx];
+        if ((sm >> i) & 1u) {
+            moe_stream_copy(d, i, (const uint8_t*) s_src[idx], (uint8_t*) s_dst[idx]);
             continue;
         }
-        const uint4* s = (const uint4*) src;
-        uint4* t = (uint4*) d.plan_ptr[i];
-        for (size_t j = blockIdx.x * (size_t) blockDim.x + threadIdx.x; j < n16; j += (size_t) gridDim.x * blockDim.x)
-            t[j] = s[j];
+        stream_copy_uint4((const uint4*) s_src[idx], (uint4*) s_dst[idx], start, stride, n16);
+    }
+}
+
+__global__ void __launch_bounds__(256) moe_fetch_win_kernel(const unsigned long long* fetch_src,
+                                                            const unsigned long long* plan_ptr,
+                                                            int n_ent, size_t n16) {
+    __shared__ unsigned long long s_src[128], s_dst[128];
+    __shared__ int s_nf;
+    if (threadIdx.x == 0) {
+        int nf = 0;
+        const int lim = n_ent < 128 ? n_ent : 128;
+        for (int i = 0; i < lim; ++i) {
+            const unsigned long long src = fetch_src[i];
+            if (src != 0ull) {
+                s_src[nf] = src;
+                s_dst[nf] = plan_ptr[i];
+                ++nf;
+            }
+        }
+        s_nf = nf;
+    }
+    __syncthreads();
+    const int nf = s_nf;
+    if (nf == 0) return;
+    const size_t stride = (size_t) gridDim.x * blockDim.x;
+    const size_t start = blockIdx.x * (size_t) blockDim.x + threadIdx.x;
+    for (int idx = 0; idx < nf; ++idx) {
+        const uint4* s = (const uint4*) s_src[idx];
+        uint4* t = (uint4*) s_dst[idx];
+        for (size_t j = start; j < n16; j += stride) t[j] = s[j];
     }
 }
 
@@ -4799,7 +5682,7 @@ constexpr int GU_WARPS = 16;  // ... 2 gate + 2 up rows per warp (8 per warp mea
 
 // grid (n_ff / GU_ROWS, k [+ 1]): the extra row of blocks (blockIdx.y == k) computes the SHARED expert's down rows
 // into sh_out while the routed experts' blocks run - in moe_down it was a serial tail (~25 us of 72)
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
 template<int TG, int NW = GU_WARPS, bool LUT = false, bool GLOBAL = false, bool SPLIT = false,
          bool DIRECT = false, bool WIDE = false, int MINWAVES = 0, bool MULTI = false>
 __attribute__((amdgpu_waves_per_eu(MINWAVES > 0 ? MINWAVES : 1)))
@@ -4815,7 +5698,7 @@ moe_gate_up_kernel(MoeDev d, int k, int n_embd, int n_ff, float limit,
                                                                     const block_q8_1* __restrict__ sh_hq, int n_ff_sh,
                                                                     float* __restrict__ sh_out) {
     if (d.skip != nullptr && *d.skip) return;
-#if !defined(STRATA_USE_HIP)
+#if !defined(MAYA_USE_HIP)
     constexpr int NW = GU_WARPS;
     const int ei = blockIdx.y, chunk = blockIdx.x, n_chunks = (int) gridDim.x;
 #else
@@ -4835,7 +5718,7 @@ moe_gate_up_kernel(MoeDev d, int k, int n_embd, int n_ff, float limit,
     }
 #endif
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
     if constexpr (!SPLIT)
 #endif
     if (ei == k) {
@@ -4868,7 +5751,7 @@ moe_gate_up_kernel(MoeDev d, int k, int n_embd, int n_ff, float limit,
         }
     }
 #endif
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
     __shared__ uint4 s_sign[LUT && !DIRECT ? sign_count<TG> : 1];
     if constexpr (LUT && !DIRECT) load_signs<TG>(s_sign);
     if constexpr (!GLOBAL)
@@ -4888,7 +5771,7 @@ moe_gate_up_kernel(MoeDev d, int k, int n_embd, int n_ff, float limit,
     }
     float s[2 * RPW];
     const uint32_t* tab = s_tab;
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
     if constexpr (GLOBAL) tab = TG == 16 ? (const uint32_t*) iq2xxs_grid :
                                 TG == 18 ? (const uint32_t*) iq3xxs_grid : (const uint32_t*) iq2s_grid;
     if constexpr (LUT) {
@@ -4916,7 +5799,7 @@ moe_gate_up_kernel(MoeDev d, int k, int n_embd, int n_ff, float limit,
 
 constexpr int DOWN_ROWS = 4;
 
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
 template<int TD, int NR = DOWN_ROWS, bool LUT = false, bool GLOBAL = false, bool DIRECT = false, bool WIDE = false,
          bool MULTI = false>
 #else
@@ -4926,7 +5809,7 @@ __global__ void __launch_bounds__(256) moe_down_kernel(MoeDev d, int k, int n_em
                                                        const block_q8_1* __restrict__ hq,
                                                        const float* __restrict__ sh_out, float* __restrict__ out) {
     if (d.skip != nullptr && *d.skip) return;
-#if !defined(STRATA_USE_HIP)
+#if !defined(MAYA_USE_HIP)
     constexpr int NR = DOWN_ROWS;
     const int rb0 = blockIdx.x;
 #else
@@ -4955,7 +5838,7 @@ __global__ void __launch_bounds__(256) moe_down_kernel(MoeDev d, int k, int n_em
     __shared__ __align__(16) uint32_t s_sg[sm60_sign_on<TD> ? sm60_sign_n<TD> * sm60_sign_w<TD> : 1];
     if constexpr (sm60_sign_on<TD>) sm60_load_signs<TD>(s_sg);
 #endif
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
     __shared__ uint4 s_sign[LUT && !DIRECT ? sign_count<TD> : 1];
     if constexpr (LUT && !DIRECT) load_signs<TD>(s_sign);
     if constexpr (!GLOBAL)
@@ -4976,7 +5859,7 @@ __global__ void __launch_bounds__(256) moe_down_kernel(MoeDev d, int k, int n_em
 #pragma unroll
             for (int j = 0; j < NR; ++j) rows[j] = (const uint8_t*) s_ptr[warp] + down_off + (size_t) (r0 + j) * drb;
             const uint32_t* tab = s_tab;
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
             if constexpr (GLOBAL) tab = TD == 16 ? (const uint32_t*) iq2xxs_grid :
                                         TD == 18 ? (const uint32_t*) iq3xxs_grid : (const uint32_t*) iq2s_grid;
             if constexpr (LUT) {
@@ -5005,7 +5888,7 @@ __global__ void __launch_bounds__(256) moe_down_kernel(MoeDev d, int k, int n_em
     }
 }
 
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
 // ---------------------------------------------------------------- a verify window's SHARED experts, unpacked once
 // moe_experts_multi with MoeDev::mt_dedup: an expert that several tokens of the window routed has each 32-value
 // sub-block of its rows unpacked ONCE and dotted with every such token's activation (the unpack - grid and sign
@@ -5824,7 +6707,7 @@ size_t row_bytes(int type, int64_t n_in) {
     }
 }
 
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
 namespace {
 // The RDNA3 GEMV's shape: R rows per wave, U super-blocks in flight, WPB waves per block, the Q6_K activations in LDS
 // or not.  The bench sets it (hip_expert_bench::mv_config); r == 0 is the original kernels, r < 0 the default: one row
@@ -5862,7 +6745,7 @@ bool mv_rdna_device() {
     if (cached_device != device) {
         hipDeviceProp_t prop{};
         if (hipGetDeviceProperties(&prop, device) != hipSuccess) return false;
-        on = std::strncmp(prop.gcnArchName, mode > 0 ? "gfx11" : "gfx115", mode > 0 ? 5 : 6) == 0 ||
+        on = std::strncmp(prop.gcnArchName, "gfx11", 5) == 0 ||
              std::strncmp(prop.gcnArchName, "gfx12", 5) == 0;
         cached_device = device;
         note_mv(device, on);
@@ -5994,7 +6877,9 @@ static bool mv_inputs_ok(const MvJob* jobs, int n, const char* who) {
         const bool fl = j.type == kTypeF32 || j.type == kTypeBF16;
         if (j.type == exl3::kTypeEXL3 ? j.xf != nullptr || j.xq != nullptr : fl ? j.xf != nullptr : j.xq != nullptr)
             continue;
-        std::fprintf(stderr, "glm_fast %s: a type %d job without its %s activations\n", who, j.type,
+        std::fprintf(stderr, "glm_fast %s: job %d of %d (type %d, %d x %d, w %p, xq %p, xf %p) without its %s "
+                             "activations\n",
+                     who, i, n, j.type, j.n_in, j.n_out, j.w, (const void*) j.xq, (const void*) j.xf,
                      fl ? "float" : "q8_1");
         return false;
     }
@@ -6029,7 +6914,7 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
         for (int i = 0; i < n; ++i) all = all && done[i];
         if (all) return true;
     }
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
     // (one-column batches only: a verify window's several-column jobs go to the tiled kernels below)
     bool one_col = true;
     for (int i = 0; i < n; ++i) one_col = one_col && jobs[i].ncol == 1;
@@ -6075,19 +6960,22 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
         for (const int T : {12, 8}) {
             MvBatch b{};
             b.skip = g_skip;
-            int acc = 0, m = 0;
+            int acc = 0, m = 0, max_nc = 0;
             for (int i = 0; i < n; ++i)
                 if (!done[i] && jobs[i].approx && jobs[i].type == T && jobs[i].ncol >= 5 &&
                     jobs[i].n_in % (T == 12 ? 256 : 32) == 0) {
                     b.j[m] = jobs[i];
+                    max_nc = max_nc > jobs[i].ncol ? max_nc : jobs[i].ncol;
                     acc += (jobs[i].n_out + 15) / 16;
                     b.blk_end[m++] = acc;
                     done[i] = true;
                 }
             if (m == 0) continue;
             b.n = m;
-            if (T == 12)
-                mvc_mma_q4_K<<<acc, MMA_W * 32, 0, s>>>(b);
+            if (T == 12) {
+                if (max_nc <= 8) mvc_mma_q4_K<1><<<acc, MMA_W * 32, 0, s>>>(b);
+                else mvc_mma_q4_K<2><<<acc, MMA_W * 32, 0, s>>>(b);
+            }
             else
                 mvc_mma_q8_0<<<acc, MMA_W * 32, 0, s>>>(b);
         }
@@ -6105,7 +6993,22 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
             for (int i = 0; i < n; ++i)
                 if (!done[i] && jobs[i].type == T && jobs[i].ncol > 1) nc = std::max(nc, jobs[i].ncol);
             const int nc_t = nc <= 2 ? 2 : nc <= 4 ? 4 : nc <= 8 ? 8 : 16;   // mvc_launch's instantiation
-            const int per = T == kTypeBF16 ? MV_ROWS : use_mma ? 16 : MV_ROWS * mvc_rows(T, nc_t);   // rows a block
+#if !defined(MAYA_USE_HIP)
+            bool use_bf16_w1 = false;
+            if (T == kTypeBF16 && bf16_w1_on()) {
+                int total_rows = 0;
+                bool all_mul8 = true;
+                for (int i = 0; i < n; ++i)
+                    if (!done[i] && jobs[i].type == T && jobs[i].ncol > 1) {
+                        total_rows += jobs[i].n_out;
+                        if ((jobs[i].n_in & 7) != 0) all_mul8 = false;
+                    }
+                use_bf16_w1 = all_mul8 && total_rows > 0 && total_rows < bf16_w1_sms() * MV_ROWS;
+            }
+#else
+            constexpr bool use_bf16_w1 = false;
+#endif
+            const int per = use_bf16_w1 ? 1 : (T == kTypeBF16 ? MV_ROWS : use_mma ? 16 : MV_ROWS * mvc_rows(T, nc_t));   // rows a block
             for (int i = 0; i < n; ++i)
                 if (!done[i] && jobs[i].type == T && jobs[i].ncol > 1) {
                     b.j[m] = jobs[i];
@@ -6123,8 +7026,16 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
                 mvc_launch<12>(b, acc, nc, s);
             else if (T == 13)
                 mvc_launch<13>(b, acc, nc, s);
-            else if (T == 14)
-                mvc_launch<14>(b, acc, nc, s);
+            else if (T == 14) {
+                if (!maya::kernels::glm_v100::mvc_q6_k(b.j, b.n, nc, g_skip, s))
+                    mvc_launch<14>(b, acc, nc, s);
+            }
+#if !defined(MAYA_USE_HIP)
+            else if (use_bf16_w1) {
+                const int nw = (nc + 1) / 2;
+                mvc_kernel_bf16_w1<<<acc, nw * 32, 0, s>>>(b);
+            }
+#endif
             else
                 mvc_kernel_bf16<<<acc, 256, (size_t) nc * MVC_FTILE * sizeof(float), s>>>(b);
         }
@@ -6177,7 +7088,7 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
             // launch of fewer than 1024 rows, and an activation over 48 KB, keep mv_kernel_t)
             int pr = 0;
             size_t xs_bytes = 0;
-#if !defined(STRATA_USE_HIP)
+#if !defined(MAYA_USE_HIP)
             if (T == 14) {
                 if (const int mode = p100_mv_mode(); mode > 0) {
                     int rows = 0, max_in = 0;
@@ -6201,7 +7112,8 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
                 }
             if (m == 0) continue;
             b.n = m;
-#if !defined(STRATA_USE_HIP)
+            if (T == 14 && maya::kernels::glm_v100::mv_q6_k(b.j, b.n, g_skip, s)) continue;
+#if !defined(MAYA_USE_HIP)
             if (pr > 0) {
                 if (pr == 2) mv_q6_p100_kernel<2><<<acc, 256, xs_bytes, s>>>(b);
                 else mv_q6_p100_kernel<4><<<acc, 256, xs_bytes, s>>>(b);
@@ -6216,6 +7128,33 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
             }
         }
     }
+#if !defined(MAYA_USE_HIP)
+    if (bf16_w1_on()) {
+        int total_rows = 0;
+        bool all_mul8 = true;
+        for (int i = 0; i < n; ++i)
+            if (!done[i] && jobs[i].type == kTypeBF16 && jobs[i].ncol == 1) {
+                total_rows += jobs[i].n_out;
+                if ((jobs[i].n_in & 7) != 0) all_mul8 = false;
+            }
+        if (all_mul8 && total_rows > 0 && total_rows < bf16_w1_sms() * MV_ROWS) {
+            MvBatch b{};
+            b.skip = g_skip;
+            int acc = 0, m = 0;
+            for (int i = 0; i < n; ++i)
+                if (!done[i] && jobs[i].type == kTypeBF16 && jobs[i].ncol == 1) {
+                    b.j[m] = jobs[i];
+                    acc += jobs[i].n_out;
+                    b.blk_end[m++] = acc;
+                    done[i] = true;
+                }
+            if (m > 0) {
+                b.n = m;
+                mv_kernel_bf16_w1<<<acc, 32, 0, s>>>(b);
+            }
+        }
+    }
+#endif
     MvBatch b{};
     b.skip = g_skip;
     int acc = 0, m = 0;
@@ -6313,7 +7252,7 @@ bool mv_nt(const MvJob* jobs, int n, int nt, cudaStream_t s) {
                 if (!mv(one, k, s)) return false;
                 continue;
             }
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
             if (typed) mv_rdna(part, n, w, pd, s);
 #endif
             switch (w) {
@@ -6329,7 +7268,7 @@ bool mv_nt(const MvJob* jobs, int n, int nt, cudaStream_t s) {
         launch_check("mv_nt");
         return true;
     }
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
     if (typed) mv_rdna(jobs, n, nt, done, s);   // (RDNA3: its Q6_K and BF16 kernels take NT activations already)
 #endif
     switch (nt) {
@@ -6356,22 +7295,31 @@ void quantize_q8_1(const float* x, void* xq, int n, cudaStream_t s) {
 // parameter block, so its registers can differ), since hc_rows' rows must all be resident for their grid barriers;
 // kept per device (a split's GPUs can differ)
 constexpr int kHcDevs = 64;
-static int hc_mode(const HcArgs& a, int* cap_rows = nullptr) {
-    static int mode = -1;
-    static std::atomic<int> caps[kHcDevs];   // per device: its cap + 1 (0: not asked yet)
+static std::atomic<int> g_hc_modes[kHcDevs];   // per device: 0 = unprobed, 1..3 = hc mode
+static std::atomic<int> g_hc_caps[kHcDevs];    // per device: its cap + 1 (0: not asked yet)
+
+static int hc_cur_dev() {
     int dev = 0;
-    if (mode < 0 || cap_rows != nullptr) cudaGetDevice(&dev);
-    if (mode < 0) {
-        int sms = 0, per = 0, per3 = 0;
+    cudaGetDevice(&dev);
+    return dev;
+}
+
+static int hc_mode(const HcArgs& a, int* cap_rows = nullptr) {
+    const int dev = hc_cur_dev();
+    int mode = (dev >= 0 && dev < kHcDevs) ? g_hc_modes[dev].load(std::memory_order_relaxed) : 1;
+    if (mode == 0) {
+        int sms = 0, coop = 0, per = 0, per3 = 0;
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        cudaDeviceGetAttribute(&coop, cudaDevAttrCooperativeLaunch, dev);
         cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, hc2_kernel, HC_THREADS, 0);
         cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per3, hc3_kernel, HC_THREADS, 0);
-        mode = (getenv("MAYA_GLM_HC1") == nullptr && per * sms >= a.n_embd / HC2_EB) ? 2 : 1;
+        mode = (coop != 0 && getenv("MAYA_GLM_HC1") == nullptr && per * sms >= a.n_embd / HC2_EB) ? 2 : 1;
         if (mode == 2 && getenv("MAYA_GLM_HC2") == nullptr && a.n_embd == 4096 && per3 * sms >= a.n_embd / HC2_EB)
             mode = 3;
+        g_hc_modes[dev].store(mode, std::memory_order_relaxed);
     }
     if (cap_rows != nullptr) {
-        int c1 = dev >= 0 && dev < kHcDevs ? caps[dev].load(std::memory_order_relaxed) : 1;   // (past 64: one a row)
+        int c1 = dev >= 0 && dev < kHcDevs ? g_hc_caps[dev].load(std::memory_order_relaxed) : 1;   // (past 64: one a row)
         if (c1 == 0) {
             int sms = 0, per3r = 0;
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
@@ -6380,11 +7328,54 @@ static int hc_mode(const HcArgs& a, int* cap_rows = nullptr) {
                 per3r = 0;   // (unknown: one launch a row)
             }
             c1 = per3r * sms + 1;
-            caps[dev].store(c1, std::memory_order_relaxed);
+            g_hc_caps[dev].store(c1, std::memory_order_relaxed);
         }
         *cap_rows = c1 - 1;
     }
     return mode;
+}
+
+static bool hc_stream_capturing(cudaStream_t s) {
+    cudaStreamCaptureStatus st = cudaStreamCaptureStatusNone;
+    return cudaStreamIsCapturing(s, &st) == cudaSuccess && st != cudaStreamCaptureStatusNone;
+}
+
+static bool hc_coop_graph_allowed() {
+    static const bool allow = [] {
+#if defined(MAYA_USE_HIP)
+        return maya::core::glm_hc_coop_graph_allowed(true, std::getenv("MAYA_GLM_HC_COOP_GRAPH"));
+#else
+        return maya::core::glm_hc_coop_graph_allowed(false, std::getenv("MAYA_GLM_HC_COOP_GRAPH"));
+#endif
+    }();
+    return allow;
+}
+
+// freeze-1447: a grid-wide spin barrier is only sound when the whole grid is coresident - a normal launch
+// guarantees nothing about block scheduling order or SM availability (the residency check above runs once at
+// boot and cannot see kernels co-resident at launch time; measured: 29 of 32 hc3 blocks resident, 11 SMs,
+// the barrier spun forever). cudaLaunchCooperativeKernel brings up the grid only when every block is
+// coresident, so the spin barrier can never wait on a block that was never scheduled; if the grid cannot be
+// coresident the launch is refused and we fall back to hc_kernel below, the barrier-free reference path.
+static bool coop_barrier_launch(void const* fn, dim3 grid, void** args, cudaStream_t s, char const* who,
+                                bool is_rows = false) {
+    // HIP graph capture (and CUDA when MAYA_GLM_HC_COOP_GRAPH=0) routes through hc_kernel instead of
+    // capturing a cooperative grid-barrier launch.
+    if (!hc_coop_graph_allowed() && hc_stream_capturing(s)) return false;
+    cudaError_t const err = cudaLaunchCooperativeKernel(fn, grid, dim3(HC_THREADS), args, 0, s);
+    if (err == cudaSuccess) return true;
+    cudaGetLastError();
+    const int dev = hc_cur_dev();
+    if (dev >= 0 && dev < kHcDevs) {
+        if (is_rows) g_hc_caps[dev].store(1, std::memory_order_relaxed);
+        else g_hc_modes[dev].store(1, std::memory_order_relaxed);
+    }
+    static std::atomic<int> said{0};
+    if (!said.exchange(1))
+        std::fprintf(stderr, "glm hc: %s cooperative launch refused (%s) - the spin barrier cannot run on a"
+                             " partly resident grid; taking the barrier-free path (said once)\n",
+                     who, cudaGetErrorString(err));
+    return false;
 }
 
 void hc_rows(const HcArgs* a, int n, cudaStream_t s) {
@@ -6399,24 +7390,24 @@ void hc_rows(const HcArgs* a, int n, cudaStream_t s) {
     if (one) {
         HcBatch b;
         for (int i = 0; i < n; ++i) b.a[i] = a[i];
-        hc3_rows_kernel<<<dim3(a[0].n_embd / HC2_EB, n), HC_THREADS, 0, s>>>(b);
-        launch_check("hc3_rows");
-        return;
+        void* args[] = { &b };
+        if (coop_barrier_launch((void const*) hc3_rows_kernel, dim3(a[0].n_embd / HC2_EB, n), args, s, "hc3_rows", true))
+            return;   // freeze-1447: refused => fall through to one barrier-free launch a row
     }
     for (int i = 0; i < n; ++i) hc(a[i], s);
 }
 
 void hc(const HcArgs& a, cudaStream_t s) {
     const int mode = hc_mode(a);
-    if (mode == 3) {
-        hc3_kernel<<<a.n_embd / HC2_EB, HC_THREADS, 0, s>>>(a);
-        launch_check("hc3");
-        return;
+    if (mode == 3 && a.n_embd == 4096) {
+        HcArgs aa = a;
+        void* args[] = { &aa };
+        if (coop_barrier_launch((void const*) hc3_kernel, dim3(a.n_embd / HC2_EB), args, s, "hc3")) return;
     }
-    if (mode == 2 && a.n_embd % HC2_EB == 0) {
-        hc2_kernel<<<a.n_embd / HC2_EB, HC_THREADS, 0, s>>>(a);
-        launch_check("hc2");
-        return;
+    if (mode == 2 && a.n_embd % HC2_EB == 0) {   // freeze-1447: hc2's barriers need the same guarantee
+        HcArgs aa = a;
+        void* args[] = { &aa };
+        if (coop_barrier_launch((void const*) hc2_kernel, dim3(a.n_embd / HC2_EB), args, s, "hc2")) return;
     }
     if (a.n_embd > 4096) {   // hc_kernel's s_mixed[4096] (mHC only: glm-dsa has no hyper-connections)
         shape_refused("hc", a.n_embd);
@@ -6448,6 +7439,10 @@ void embed_streams(const float* emb, float* R, int n_embd, cudaStream_t s) {
 }
 
 void kda_prep(const KdaPrepArgs& a, cudaStream_t s) {
+    if (maya::kernels::glm_v100::kda_prep(a, s)) {
+        launch_check("kda_prep v100");
+        return;
+    }
     kda_prep_kernel<<<dim3(a.n_head, 11), 128, 0, s>>>(a);   // 3 conv roles + 2 x 4 gate quarters
     launch_check("kda_prep");
 }
@@ -6463,6 +7458,31 @@ void kda_rec(const float* q, const float* k, const float* v, const float* g1, co
     kda_rec_kernel<<<n_head, 256, 0, s>>>(q, k, v, g1, beta_raw, state, g2, norm_w, eps, n_head,
                                           (block_q8_1*) out_q8_1);
     launch_check("kda_rec");
+}
+
+void kda_win(const KdaPrepArgs& a, const float* beta_raw, float* state, const float* norm_w, float eps,
+             float* tmp, void* out_q8_1, size_t out_stride_bytes, int n_tok, cudaStream_t s) {
+    if (n_tok < 1 || n_tok > 8 || a.head_dim != 128 || a.d_conv > 5) {
+        std::fprintf(stderr, "glm_fast kda_win: unsupported n_tok=%d head_dim=%d d_conv=%d\n", n_tok, a.head_dim, a.d_conv);
+        g_launch_errors.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (tmp == nullptr) {
+        std::fprintf(stderr, "glm_fast kda_win: null scratch buffer\n");
+        g_launch_errors.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    const size_t di = (size_t) a.n_head * a.head_dim;
+    KdaPrepArgs pa = a;
+    pa.out[0] = tmp;
+    pa.out[1] = tmp + 8 * di;
+    pa.out[2] = tmp + 16 * di;
+    pa.g1 = tmp + 24 * di;
+    pa.g2 = tmp + 32 * di;
+    kda_prep_win_kernel<<<dim3(a.n_head, 11), 128, 0, s>>>(pa, n_tok);
+    kda_rec_win_kernel<<<a.n_head, 256, 0, s>>>(pa.out[0], pa.out[1], pa.out[2], pa.g1, beta_raw, state, pa.g2,
+                                                norm_w, eps, a.n_head, (uint8_t*) out_q8_1, out_stride_bytes, n_tok);
+    launch_check("kda_win");
 }
 
 void kda_layers(const KdaPrepArgs* prep, const KdaRecArgs* rec, int n, float eps, cudaStream_t s) {
@@ -6484,7 +7504,7 @@ void kda_layers(const KdaPrepArgs* prep, const KdaRecArgs* rec, int n, float eps
     launch_check("kda_layers");
 }
 
-__global__ void __launch_bounds__(256) kda_gather_kernel(const STRATA_GRID_CONSTANT KdaGatherArgs a) {
+__global__ void __launch_bounds__(256) kda_gather_kernel(const MAYA_GRID_CONSTANT KdaGatherArgs a) {
     const int i = blockIdx.x;
     float* d = a.dst[i];
     if (d == nullptr) return;
@@ -6513,6 +7533,25 @@ void kda_gather(const KdaGatherArgs& a, cudaStream_t s) {
 void dsa_prep(const DsaPrepArgs& a, cudaStream_t s) {
     dsa_prep_kernel<<<3, 512, 0, s>>>(a);
     launch_check("dsa_prep");
+}
+
+void dsa_prep_win(const DsaPrepArgs& a0, int T, size_t qrq_stride, cudaStream_t s) {
+    if (T <= 1 || a0.idx_key > 128 || a0.kpool > 16 || a0.lat_host != nullptr) {
+        for (int t = 0; t < T; ++t) {
+            DsaPrepArgs d = a0;
+            if (d.qr_raw) d.qr_raw += (size_t) t * d.q_lora;
+            if (d.qr) d.qr += (size_t) t * d.q_lora;
+            if (d.qr_q) d.qr_q = (uint8_t*) d.qr_q + (size_t) t * qrq_stride;
+            if (d.kv_raw) d.kv_raw += (size_t) t * d.kv_lora;
+            if (d.ik_raw) d.ik_raw += (size_t) t * d.idx_key;
+            if (d.ig_raw) d.ig_raw += (size_t) t * d.idx_key;
+            d.p += t;
+            dsa_prep(d, s);
+        }
+        return;
+    }
+    dsa_prep_win_kernel<<<2 * T + 1, 512, 0, s>>>(a0, T, qrq_stride);
+    launch_check("dsa_prep_win");
 }
 
 namespace {
@@ -6629,10 +7668,22 @@ void dsa_score2_launch(int p, int blocks, const float* iq, const float* pooled, 
 void dsa_score(const float* iq, const float* pooled, const float* iw, int key_dim, int idx_heads, int n_pools,
                float* score, cudaStream_t s, bool token) {
     if (n_pools <= 0) return;
-    // the take-two kernel on the decode's token path only (and under the bench's override); the record is the token
-    // path's - a prompt's windows, which keep the original, never write it
+    // the take-two kernel for the callers that ask (the token path, a window's tokens) and under the bench's override
     const bool path = token || g_dsa2_set.load(std::memory_order_acquire);
-    const DsaScore2 t = path ? dsa2_shape() : DsaScore2{};
+    DsaScore2 t = path ? dsa2_shape() : DsaScore2{};
+#if defined(MAYA_USE_HIP)
+    static const bool dsa2_env_set = std::getenv("MAYA_GLM_DSA_SCORE2") != nullptr ||
+                                     (std::getenv("MAYA_GLM_DSA_SCORE_TC") != nullptr &&
+                                      std::atoi(std::getenv("MAYA_GLM_DSA_SCORE_TC")) != 0);
+    if (path && !g_dsa2_set.load(std::memory_order_acquire) && !dsa2_env_set && n_pools >= 512) {
+        // RDNA3 bit-exact take-two default (sl1b2: 3.9x-4.7x faster at 28K-130K ctx, 0-ULP exact)
+        t.on = true;
+        t.qr = false;
+        t.lanes = true;
+        t.p = 1;
+        t.bpc = 2;
+    }
+#endif
     const bool two = t.on && idx_heads == kDsaH && key_dim == kDsaK;
     int dev = 0;
     cudaGetDevice(&dev);
@@ -6649,6 +7700,27 @@ void dsa_score(const float* iq, const float* pooled, const float* iw, int key_di
         launch_check("dsa_score2");
         return;
     }
+    // MAYA_GLM_DSA_SCORE_TC=1 (A/B): this token's scores on the prompt path's FP16 tensor-core scorer (glm_batch's
+    // dsa_score_tc, taken with T = 1: 64 pools a block against the whole 32 x 128 query - the pooled keys read once,
+    // where dsa_score_kernel below re-stages 16 KB of query into every 8 pools' block, most of its time at a long
+    // context).  The pool count the token paths pass IS the batched scorer's causal bound (kpool 1, p0 n_pools - 1);
+    // its own probe falls back to its FP32 kernels on any miss, and MAYA_GLM_DSA_SCORE picks its kernel as on the
+    // prompt path.  The FP16 operands round: near-tied pools may flip in the select
+    static const bool score_tc = [] {
+        const char* v = getenv("MAYA_GLM_DSA_SCORE_TC");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    if (score_tc && idx_heads == 32 && key_dim == 128) {
+        static int said[16] = {};
+        if (dev >= 0 && dev < 16 && !said[dev]) {
+            said[dev] = 1;
+            std::fprintf(stderr, "glm_fast: CUDA%d the decode's indexer scores through the batched tensor-core "
+                                 "scorer (MAYA_GLM_DSA_SCORE_TC)\n", dev);
+        }
+        maya::kernels::glmb::dsa_score(iq, pooled, iw, key_dim, idx_heads, n_pools - 1, 1, 1, n_pools, score,
+                                       n_pools, s);
+        return;
+    }
     const size_t smem = ((size_t) idx_heads * key_dim + idx_heads) * sizeof(float);
     dsa_score_kernel<<<(n_pools + 7) / 8, 256, smem, s>>>(iq, pooled, iw, key_dim, idx_heads, n_pools, score);
     launch_check("dsa_score");
@@ -6663,8 +7735,55 @@ void dsa_score_rows(const DsaScoreRows& a, int n, int key_dim, int idx_heads, cu
     launch_check("dsa_score_rows");
 }
 
+// the multi-block select's workspace (the passes' histogram slices, the blocks' counts, the winners and the barrier
+// counter), per device - one tiny allocation at its first use, zeroed once (the phases zero their own slices; the
+// kernel's two ends reset the counter)
+static unsigned* sel_ws(int dev) {
+    static unsigned* ws[16] = {};
+    if (ws[dev] == nullptr) {
+        const size_t bytes = (size_t) (kWsCtr + 1) * sizeof(unsigned);
+        if (cudaMalloc(&ws[dev], bytes) == cudaSuccess) {
+            cudaMemset(ws[dev], 0, bytes);
+        } else {
+            cudaGetLastError();
+            ws[dev] = nullptr;
+        }
+    }
+    return ws[dev];
+}
+
 void dsa_select(const float* score, int n_vis, int kpool, int top_pools, int n_sel, int pos, int* cells,
                 cudaStream_t s) {
+    // MAYA_GLM_DSA_SELECT_MB=1 (A/B): the O(n_vis) passes over kSelBlocks resident blocks in one launch, where the
+    // one block's single-SM, latency-bound array reads dominate (13.8% of a single-session decode at 62k pools) -
+    // the cells stay the one block's bit for bit.  A small n_vis, a top above the winners' array, no workspace or a
+    // grid that cannot all be resident: the one block, as before (the rows path stays one block a row: its rows run
+    // side by side already)
+    static const bool mb = [] {
+        const char* v = getenv("MAYA_GLM_DSA_SELECT_MB");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    const int top = std::min(top_pools, n_vis);
+    if (mb && n_vis >= kSelMbMin && top <= kSelWin) {
+        int dev = 0;
+        cudaGetDevice(&dev);
+        static int resident[16] = {};   // 0 not probed, 1 all kSelBlocks co-resident, -1 not
+        if (dev >= 0 && dev < 16) {
+            if (resident[dev] == 0) {
+                int act = 0;
+                cudaOccupancyMaxActiveBlocksPerMultiprocessor(&act, dsa_sel_mb_kernel, kSelThreads, 0);
+                cudaGetLastError();
+                resident[dev] = act > 0 && (long long) act * multiprocessors(dev) >= kSelBlocks ? 1 : -1;
+            }
+            unsigned* ws = sel_ws(dev);
+            if (resident[dev] > 0 && ws != nullptr) {
+                dsa_sel_mb_kernel<<<kSelBlocks, kSelThreads, 0, s>>>(score, n_vis, top, top_pools, kpool, n_sel, pos,
+                                                                    ws, cells);
+                launch_check("dsa_select_mb");
+                return;
+            }
+        }
+    }
     dsa_select_kernel<<<1, 1024, 0, s>>>(score, n_vis, kpool, top_pools, n_sel, pos, cells);
     launch_check("dsa_select");
 }
@@ -6675,6 +7794,15 @@ __global__ void dsa_select_all_kernel(int n_vis, int kpool, int n_sel, int pos, 
     const int full = n_vis * kpool;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n_sel; i += gridDim.x * blockDim.x)
         cells[i] = i < full || (i - full < kpool - 1 && i <= pos) ? i : -1;
+}
+
+__global__ void dsa_select_all_win_kernel(int p0, int kpool, int tail, int64_t cells_stride, int* __restrict__ cells) {
+    const int r = blockIdx.y;
+    const int p = p0 + r;
+    const int full = ((p + 1) / kpool) * kpool;
+    const int n_sel = full + tail;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n_sel) cells[(size_t) r * cells_stride + i] = i < full || (i - full < kpool - 1 && i <= p) ? i : -1;
 }
 
 bool dsa_select_all_on() {
@@ -6691,9 +7819,88 @@ void dsa_select_rows(const DsaSelectRows& a, int n, int kpool, cudaStream_t s) {
     launch_check("dsa_select_rows");
 }
 
+#if !defined(MAYA_USE_HIP)
+bool dsa_indexer(const float* iq, const float* pooled, const float* iw, int key_dim, int idx_heads, int n_pools,
+                 int kpool, int top_pools, int n_sel, int pos, float* score, int* cells, cudaStream_t s) {
+    static const bool on = [] {
+        const char* e = std::getenv("MAYA_GLM_DSA_INDEXER");
+        return !(e != nullptr && e[0] == '0' && e[1] == 0);
+    }();
+    if (!on || key_dim != dsa_idx::kKey || idx_heads != dsa_idx::kHeads) return false;
+    // sm_80+ per device: an older card of a mixed rig would reach mma16816's trap (sticky) past tc_from pools
+    static int cap[64];   // 0 unknown, 1 takes it, 2 keeps the pair
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 64) return false;
+    if (cap[dev] == 0) {
+        int major = 0;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        cap[dev] = major >= 8 ? 1 : 2;
+        static std::atomic<bool> told{false};
+        if (cap[dev] == 1 && !told.exchange(true))
+            std::fprintf(stderr, "glm fast: DSA indexer in one call (MAYA_GLM_DSA_INDEXER)\n");
+    }
+    if (cap[dev] != 1) return false;
+    struct Slot {
+        int dev = -1;
+        cudaStream_t s = nullptr;
+        bool bad = false;
+        dsa_idx::Plan plan;
+    };
+    static Slot tab[16];
+    static std::atomic_flag lock = ATOMIC_FLAG_INIT;
+    while (lock.test_and_set(std::memory_order_acquire)) {
+    }
+    Slot* x = nullptr;
+    for (Slot& t : tab)
+        if (t.dev == dev && t.s == s) { x = &t; break; }
+    if (x == nullptr)
+        for (Slot& t : tab)
+            if (t.dev < 0) {
+                x = &t;
+                x->dev = dev;
+                x->s = s;
+                break;
+            }
+    bool ok = x != nullptr && !x->bad;
+    if (ok && x->plan.max_pools < n_pools) {   // first use or a longer context: room for twice the pools, 262144 at least
+        if (x->plan.ctl != nullptr) {
+            cudaStreamSynchronize(s);
+            dsa_idx::release(x->plan);
+        }
+        ok = dsa_idx::init(x->plan, std::max(2 * n_pools, 262144)) == cudaSuccess;
+        if (!ok) {
+            cudaGetLastError();
+            dsa_idx::release(x->plan);
+            x->bad = true;
+        }
+    }
+    lock.clear(std::memory_order_release);
+    if (!ok) return false;
+    if (dsa_idx::indexer(x->plan, iq, pooled, iw, key_dim, idx_heads, n_pools, kpool, top_pools, n_sel, pos, score,
+                         cells, s) != cudaSuccess) {
+        cudaGetLastError();   // not sticky: dsa_score + dsa_select take this call
+        return false;
+    }
+    return true;
+}
+#else
+bool dsa_indexer(const float*, const float*, const float*, int, int, int, int, int, int, int, float*, int*, cudaStream_t) {
+    return false;
+}
+#endif
+
 void dsa_select_all(int n_vis, int kpool, int n_sel, int pos, int* cells, cudaStream_t s) {
     dsa_select_all_kernel<<<(n_sel + 255) / 256, 256, 0, s>>>(n_vis, kpool, n_sel, pos, cells);
     launch_check("dsa_select_all");
+}
+
+void dsa_select_all_win(int p0, int t_count, int kpool, int tail, int64_t cells_stride, int* cells, cudaStream_t s) {
+    if (t_count <= 0) return;
+    const int max_n_sel = ((p0 + t_count) / kpool) * kpool + tail;
+    if (max_n_sel <= 0) return;
+    dsa_select_all_win_kernel<<<dim3((max_n_sel + 255) / 256, t_count), 256, 0, s>>>(p0, kpool, tail, cells_stride, cells);
+    launch_check("dsa_select_all_win");
 }
 
 // the split attention of one token: q_abs (n_head x kv_lora) over its selected cells -> ctx; false when the split
@@ -6701,7 +7908,7 @@ void dsa_select_all(int n_vis, int kpool, int n_sel, int pos, int* cells, cudaSt
 static bool mla_split_attend(const float* q_abs, const uint16_t* lat, const int* cells, int n_sel, int n_head,
                              int qk_nope, int kv_lora, float* ctx, cudaStream_t s, bool lat_q8, bool token = false);
 
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
 namespace {
 __global__ void lanes_kind_kernel(int* out) { *out = kLaneSum ? 1 : 0; }
 __global__ void warp_reduce_check_kernel(const float* __restrict__ in, float* sum_shfl, float* sum_lanes, float* max_shfl,
@@ -6758,10 +7965,48 @@ void warp_reduce_check(const float* in, float* sum_shfl, float* sum_lanes, float
 }  // namespace hip_expert_bench
 #endif
 
+template<int NC>
+static void launch_headwise_gemv_cols_nc(int blocks, const uint16_t* W, const float* in, int64_t in_s, int R, int K,
+                                         float* out, int64_t out_s, block_q8_1* q8, int64_t q8_s, cudaStream_t s) {
+    if (K == 128)
+        headwise_gemv_cols_kernel<NC, true><<<blocks, 256, 0, s>>>(W, in, in_s, R, K, out, out_s, q8, q8_s);
+    else
+        headwise_gemv_cols_kernel<NC, false><<<blocks, 256, 0, s>>>(W, in, in_s, R, K, out, out_s, q8, q8_s);
+}
+
+static void launch_headwise_gemv_cols(int blocks, const uint16_t* W, const float* in, int64_t in_s, int R, int K,
+                                      int ncol, float* out, int64_t out_s, block_q8_1* q8, int64_t q8_s,
+                                      cudaStream_t s) {
+    for (int base = 0; base < ncol; base += kMaxMvCols) {
+        const int nc = std::min(kMaxMvCols, ncol - base);
+        const float* in_c = in + (size_t) base * in_s;
+        float* out_c = out != nullptr ? out + (size_t) base * out_s : nullptr;
+        block_q8_1* q8_c = q8 != nullptr ? q8 + (size_t) base * q8_s : nullptr;
+        switch (nc) {
+            case 1: launch_headwise_gemv_cols_nc<1>(blocks, W, in_c, in_s, R, K, out_c, out_s, q8_c, q8_s, s); break;
+            case 2: launch_headwise_gemv_cols_nc<2>(blocks, W, in_c, in_s, R, K, out_c, out_s, q8_c, q8_s, s); break;
+            case 3: launch_headwise_gemv_cols_nc<3>(blocks, W, in_c, in_s, R, K, out_c, out_s, q8_c, q8_s, s); break;
+            case 4: launch_headwise_gemv_cols_nc<4>(blocks, W, in_c, in_s, R, K, out_c, out_s, q8_c, q8_s, s); break;
+            case 5: launch_headwise_gemv_cols_nc<5>(blocks, W, in_c, in_s, R, K, out_c, out_s, q8_c, q8_s, s); break;
+            case 6: launch_headwise_gemv_cols_nc<6>(blocks, W, in_c, in_s, R, K, out_c, out_s, q8_c, q8_s, s); break;
+            case 7: launch_headwise_gemv_cols_nc<7>(blocks, W, in_c, in_s, R, K, out_c, out_s, q8_c, q8_s, s); break;
+            case 8: launch_headwise_gemv_cols_nc<8>(blocks, W, in_c, in_s, R, K, out_c, out_s, q8_c, q8_s, s); break;
+            case 9: launch_headwise_gemv_cols_nc<9>(blocks, W, in_c, in_s, R, K, out_c, out_s, q8_c, q8_s, s); break;
+            case 10: launch_headwise_gemv_cols_nc<10>(blocks, W, in_c, in_s, R, K, out_c, out_s, q8_c, q8_s, s); break;
+            case 11: launch_headwise_gemv_cols_nc<11>(blocks, W, in_c, in_s, R, K, out_c, out_s, q8_c, q8_s, s); break;
+            case 12: launch_headwise_gemv_cols_nc<12>(blocks, W, in_c, in_s, R, K, out_c, out_s, q8_c, q8_s, s); break;
+            case 13: launch_headwise_gemv_cols_nc<13>(blocks, W, in_c, in_s, R, K, out_c, out_s, q8_c, q8_s, s); break;
+            case 14: launch_headwise_gemv_cols_nc<14>(blocks, W, in_c, in_s, R, K, out_c, out_s, q8_c, q8_s, s); break;
+            case 15: launch_headwise_gemv_cols_nc<15>(blocks, W, in_c, in_s, R, K, out_c, out_s, q8_c, q8_s, s); break;
+            default: launch_headwise_gemv_cols_nc<16>(blocks, W, in_c, in_s, R, K, out_c, out_s, q8_c, q8_s, s); break;
+        }
+    }
+}
+
 void mla_q_abs(const float* q, int64_t q_stride, const uint16_t* wk_b, int n_head, int qk_nope, int kv_lora, int ncol,
                float* q_abs, int64_t qa_stride, cudaStream_t s) {
-    headwise_gemv_cols_kernel<<<n_head * kv_lora / 32, 256, 0, s>>>(wk_b, q, q_stride, kv_lora, qk_nope, ncol, q_abs,
-                                                                    qa_stride, nullptr, 0);
+    launch_headwise_gemv_cols(n_head * kv_lora / 32, wk_b, q, q_stride, kv_lora, qk_nope, ncol, q_abs, qa_stride,
+                              nullptr, 0, s);
     launch_check("mla_q_abs");
 }
 
@@ -6773,9 +8018,8 @@ bool mla_attend(const float* q_abs, const uint16_t* lat, const int* cells, int n
 
 void mla_out(const float* ctx, int64_t ctx_stride, const uint16_t* wv_b, int n_head, int kv_lora, int v_head, int ncol,
              void* out_q8_1, int64_t out_stride_bytes, cudaStream_t s) {
-    headwise_gemv_cols_kernel<<<n_head * v_head / 32, 256, 0, s>>>(wv_b, ctx, ctx_stride, v_head, kv_lora, ncol, nullptr,
-                                                                   0, (block_q8_1*) out_q8_1,
-                                                                   out_stride_bytes / (int64_t) sizeof(block_q8_1));
+    launch_headwise_gemv_cols(n_head * v_head / 32, wv_b, ctx, ctx_stride, v_head, kv_lora, ncol, nullptr, 0,
+                              (block_q8_1*) out_q8_1, out_stride_bytes / (int64_t) sizeof(block_q8_1), s);
     launch_check("mla_out");
 }
 
@@ -6806,7 +8050,7 @@ static bool mla_mma_on(int dev) {
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
         const char* v = getenv("MAYA_GLM_MLA_MMA");
         bool on = major >= 8 && (v == nullptr || std::atoi(v) != 0) && getenv("MAYA_GLM_MLA_ATTN1") == nullptr;
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
         on = false;
 #endif
         if (on && cudaFuncSetAttribute(mla_split_mma_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -6824,12 +8068,26 @@ bool mla_attend_batch(const float* q_abs, int64_t q_stride, const uint16_t* lat,
                       cudaStream_t s, bool lat_q8) {
     int dev = 0;
     cudaGetDevice(&dev);
-    if (dev >= 16 || kv_lora != MLA_KV || T < 1 || getenv("MAYA_GLM_MLA1") != nullptr ||
-        !mla_mma_on(dev))
+    if (dev >= 16 || kv_lora != MLA_KV || T < 1 || getenv("MAYA_GLM_MLA1") != nullptr)
         return false;
     int cap = 0;
     float* part = mla_part(dev, n_head, kv_lora, MLA_NC, &cap);
     if (part == nullptr) return false;
+    if (!mla_mma_on(dev)) {
+        // Volta: the v70 rows kernel over the shared cache (as mla_split_attend's second tier) - the window's tokens
+        // are rows of one conversation, so lat is the same and each token its own cells.  A single token stays
+        // mla_decode_v70's SM-count-tuned splits (mla()'s per-token path below this); MAYA_GLM_MLA_ATTN1: that too.
+        // false: the caller's per-token fallback (the window's contract)
+        if (T < 2 || getenv("MAYA_GLM_MLA_ATTN1") != nullptr || !maya::kernels::glmb::mla_rows_v70_ok(kv_lora))
+            return false;
+        std::vector<const uint16_t*> lats((size_t) T, lat);
+        std::vector<const int*> cls((size_t) T);
+        for (int t = 0; t < T; ++t) cls[(size_t) t] = cells + (int64_t) t * c_stride;
+        // the buffer's cap slots are this many tokens' 16 slots each (never resized: mla_part's own minimum is 80)
+        return maya::kernels::glmb::mla_attend_rows_v70(q_abs, q_stride, lats.data(), cls.data(), n_sel, T, n_head,
+                                                        qk_nope, kv_lora, ctx, ctx_stride, part, cap / MLA_NC, s,
+                                                        lat_q8);
+    }
     // tokens a launch: their partials in the buffer at once
     const int G = std::max(1, std::min({T, cap / MLA_NC, kMlaTokMax}));
     for (int t0 = 0; t0 < T; t0 += G) {
@@ -6850,13 +8108,21 @@ size_t mla_rows_part_floats(int n_head, int kv_lora) { return (size_t) MLA_NC * 
 bool mla_rows_ok(int kv_lora) {
     int dev = 0;
     cudaGetDevice(&dev);
-    return dev < 16 && kv_lora == MLA_KV && getenv("MAYA_GLM_MLA1") == nullptr && mla_mma_on(dev);
+    if (dev >= 16 || kv_lora != MLA_KV || getenv("MAYA_GLM_MLA1") != nullptr || getenv("MAYA_GLM_MLA_ATTN1") != nullptr)
+        return false;
+    // the tensor-core attention: sm_80's mma kernel, or Volta's v70 rows kernel (the second tier below)
+    return mla_mma_on(dev) || maya::kernels::glmb::mla_rows_v70_ok(kv_lora);
 }
 
 bool mla_attend_rows(const float* q_abs, int64_t q_stride, const uint16_t* const* lat, const int* const* cells,
                      const int* n_sel, int T, int n_head, int qk_nope, int kv_lora, float* ctx, int64_t ctx_stride,
                      float* part, int part_tokens, cudaStream_t s, bool lat_q8) {
     if (T < 1 || part == nullptr || part_tokens < 1 || !mla_rows_ok(kv_lora)) return false;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (!mla_mma_on(dev))   // Volta: the v70 rows kernel (as mla_split_attend's second tier)
+        return maya::kernels::glmb::mla_attend_rows_v70(q_abs, q_stride, lat, cells, n_sel, T, n_head, qk_nope,
+                                                        kv_lora, ctx, ctx_stride, part, part_tokens, s, lat_q8);
     const int G = std::min(part_tokens, kMlaTokMax);
     for (int t0 = 0; t0 < T; t0 += G) {
         const int nt = std::min(G, T - t0);
@@ -6885,7 +8151,7 @@ static bool mla_split_attend(const float* q_abs, const uint16_t* lat, const int*
     if (kv_lora == 512 && getenv("MAYA_GLM_MLA_ATTN1") == nullptr) {
         int vcap = 0;
         float* vpart = mla_part(dev, n_head, kv_lora, 64, &vcap);
-        if (vpart != nullptr && strata::kernels::glmb::mla_decode_v70(q_abs, lat, cells, n_sel, n_head, kv_lora,
+        if (vpart != nullptr && maya::kernels::glmb::mla_decode_v70(q_abs, lat, cells, n_sel, n_head, kv_lora,
                                                                       1.0f / std::sqrt((float) qk_nope), ctx, vpart, vcap, s, lat_q8))
             return true;
     }
@@ -6910,7 +8176,18 @@ static bool mla_split_attend(const float* q_abs, const uint16_t* lat, const int*
                       : nullptr;
     // the take-two kernels on the decode's token path only (and under the bench's override), as dsa_score
     const bool path = token || g_mla2_set.load(std::memory_order_acquire);
-    const MlaAttn2 t2 = path ? mla2_shape() : MlaAttn2{};
+    MlaAttn2 t2 = path ? mla2_shape() : MlaAttn2{};
+#if defined(MAYA_USE_HIP)
+    static const bool mla2_env_set = std::getenv("MAYA_GLM_MLA_ATTN2") != nullptr;
+    if (path && !g_mla2_set.load(std::memory_order_acquire) && !mla2_env_set && n_sel >= 1024) {
+        // RDNA3 bit-exact take-two default (h32lvc: 1.58x faster at n_sel>=1024, 0-ULP exact)
+        t2.on = true;
+        t2.hpb = 32;
+        t2.lanes = true;
+        t2.vec = true;
+        t2.comb = true;
+    }
+#endif
     if (path && part != nullptr && cap >= n_chunks) note_kernel(g_mla2_seen, dev, "mla split attention", mla2_label(t2));
     if (part != nullptr && cap >= n_chunks && t2.on) {
         const size_t smem2 = (size_t) MLA_CHUNK * kv_lora * sizeof(uint16_t) + (size_t) t2.hpb * MLA_CHUNK * sizeof(float);
@@ -6991,7 +8268,7 @@ void moe_route(const float* logits, const float* bias, int n_expert, int k, floa
                int max_prefetch, const float* ahead_logits, const float* const* ahead_bias, int n_ahead,
                int skip_from, unsigned long long cpu_plan, int promote_min, int pf_rank, int near_n, int win,
                unsigned int* scr_used, int win_n, int disk_skip_from, float disk_skip_w, float miss_skip_w,
-               int win_rows, bool resident_ok, int norm_mode) {
+               int win_rows, bool resident_ok, int norm_mode, int scr_slots, int* prov, int prov_t) {
     if (const char* why = moe_limits_error(n_embd, k, n_expert)) {   // glm-dsa: fail closed, never past x[kMaxEmbd]
         std::fprintf(stderr, "glm_fast moe_route: n_embd %d, k %d, n_expert %d refused: %s\n", n_embd, k, n_expert, why);
         g_launch_errors.fetch_add(1, std::memory_order_relaxed);
@@ -7015,6 +8292,11 @@ void moe_route(const float* logits, const float* bias, int n_expert, int k, floa
     a.affinity = affinity;
     a.norm_mode = norm_mode;   // glm-dsa B5.1
     a.rand_seed = glmd::random_routing_seed();   // glm-dsa B15.7 (0 unless MAYA_GLM_RANDOM_ROUTING=1)
+    a.scr_slots = scr_slots > 8 ? 16 : 8;
+    if (prov != nullptr && prov_t >= 1 && prov_t < 16) {   // a provisional route (ProvLog)
+        a.prov = prov;
+        a.prov_t = prov_t;
+    }
     // MAYA_GLM_RESIDENT_SKIP_W / MAYA_GLM_RESIDENT_TOPK (changes the answers; Turbo): read once; 0 = off
     static const float res_w = [] {
         const char* v = getenv("MAYA_GLM_RESIDENT_SKIP_W");
@@ -7116,7 +8398,7 @@ void moe_prefetch(const MoeDev& d, size_t blob_bytes, cudaStream_t s) {
         const char* v = getenv("MAYA_GLM_PREFETCH_BLOCKS");
         return v != nullptr ? std::max(1, std::atoi(v)) : 0;
     }();
-    const int blocks_env = strata::core::glmknob::get(strata::core::glmknob::PrefetchBlocks,
+    const int blocks_env = maya::core::glmknob::get(maya::core::glmknob::PrefetchBlocks,
                                                       blocks_start);   // glm-dsa request knobs: GEN prefetch_blocks=
     moe_prefetch_kernel<<<blocks_env > 0 ? blocks_env : std::max(1, sms / 2), 256, 0, s>>>(d, (blob_bytes + 15) / 16);
     launch_check("moe_prefetch");
@@ -7131,7 +8413,7 @@ __global__ void moe_pf_wait_kernel(const unsigned int* need, const unsigned int*
     if (n == 0u) return;
     for (long long i = 0; i < (1ll << 27); ++i) {
         if ((int) (*(volatile const unsigned int*) flag - n) >= 0) return;
-#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700   // (Pascal: no __nanosleep, a plain spin)
+#if !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700   // (Pascal: no __nanosleep, a plain spin)
         __nanosleep(200);
 #endif
     }
@@ -7155,8 +8437,28 @@ void moe_fetch(const MoeDev& d, int k, size_t blob_bytes, cudaStream_t s) {
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
         if (sms <= 0) sms = 80;
     }
-    moe_fetch_kernel<<<sms, 256, 0, s>>>(d, k, (blob_bytes + 15) / 16);
+    static const int fetch_sms = [] {
+        const char* v = getenv("MAYA_GLM_FETCH_SMS");
+        return v != nullptr ? std::atoi(v) : 0;
+    }();
+    const int blocks = (fetch_sms > 0 && fetch_sms < sms) ? fetch_sms : sms;
+    moe_fetch_kernel<<<blocks, 256, 0, s>>>(d, k, (blob_bytes + 15) / 16);
     launch_check("moe_fetch");
+}
+
+void moe_fetch_win(const unsigned long long* fetch_src, const unsigned long long* plan_ptr, int n_ent,
+                   size_t blob_bytes, cudaStream_t s, int max_blocks) {
+    if (blob_bytes == 0 || n_ent <= 0) return;
+    static int sms = 0;
+    if (sms == 0) {
+        int dev = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        if (sms <= 0) sms = 80;
+    }
+    const int blocks = (max_blocks > 0 && max_blocks < sms) ? max_blocks : sms;
+    moe_fetch_win_kernel<<<blocks, 256, 0, s>>>(fetch_src, plan_ptr, n_ent, (blob_bytes + 15) / 16);
+    launch_check("moe_fetch_win");
 }
 
 void moe_wait_fetch(const MoeDev& d, int n_embd, int k, size_t blob_bytes, cudaStream_t s) {
@@ -7177,7 +8479,7 @@ void moe_cpu_wait_rows(const CpuWaitRows& w, int n, int n_embd, cudaStream_t s) 
     launch_check("moe_cpu_wait_rows");
 }
 
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
 namespace {
 // Limit automatic dispatch to the measured decode geometry and RDNA3/3.5
 // targets (plus opt-in gfx906 when allow_gfx906 is set via MAYA_GLM_GU22_TUNED=1).
@@ -7239,6 +8541,19 @@ __global__ void __launch_bounds__(256) rdna_shared_down_kernel(const uint8_t* we
         if (lane == 0) out[row] = v;
     }
 }
+__global__ void __launch_bounds__(256) rdna_shared_down_multi_kernel(const int* skip, const uint8_t* weights, int type,
+                                                                     const block_q8_1* h, unsigned int h_stride,
+                                                                     int n_in, int n_out, float* out,
+                                                                     unsigned int out_stride) {
+    if (skip != nullptr && *skip) return;
+    const int t = (int) blockIdx.y;
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    const int row = (int) blockIdx.x * 8 + wave;
+    if (row < n_out) {
+        const float v = any_row_dot(type, weights, row, h + (size_t) t * h_stride, nullptr, n_in, lane);
+        if (lane == 0) out[(size_t) t * out_stride + row] = v;
+    }
+}
 template<int T, int NW, bool GLOBAL = false, bool LUT = true, bool SPLIT = false,
          bool DIRECT = false, bool WIDE = false, int MINWAVES = 0>
 void launch_expert_gu(const MoeDev& d, int k, int n_embd, int n_ff, float limit, const void* xq, void* hq,
@@ -7266,8 +8581,8 @@ void moe_gate_up(int gu_type, const MoeDev& d_in, int k, int n_embd, int n_ff, f
                  const void* sh_down, int sh_type, const void* sh_hq, int n_ff_sh, float* sh_out, cudaStream_t s) {
     MoeDev d = d_in;
     d.skip = g_skip;
-#if defined(STRATA_USE_HIP)
-    const bool tuned = (gu_type == 16 || (gu_type == 22 && gu22_tuned())) && n_embd == 4096 && n_ff == 2048 && rdna3_expert_device(true, gu_type == 22 && gu22_tuned());
+#if defined(MAYA_USE_HIP)
+    const bool tuned = (gu_type == 16 || (gu_type == 22 && gu22_tuned())) && (n_embd % 256 == 0) && (n_ff % 32 == 0) && rdna3_expert_device(true, gu_type == 22 && gu22_tuned());
     if (gu_type == 22) note_gu22(tuned, 0);
     if (tuned) {
         // Packed sign expansion, original 16-wave/four-row geometry, grid in LDS.
@@ -7306,7 +8621,7 @@ void moe_gate_up(int gu_type, const MoeDev& d_in, int k, int n_embd, int n_ff, f
     launch_check("moe_gate_up");
 }
 
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
 namespace hip_expert_bench {
 
 void gate_up(Variant v, int type, const MoeDev& d, int k, int n_embd, int n_ff, float limit,
@@ -7388,7 +8703,7 @@ void moe_down(int d_type, const MoeDev& d_in, int k, int n_embd, int n_ff, size_
               const float* sh_out, float* out, cudaStream_t s) {
     MoeDev d = d_in;
     d.skip = g_skip;
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
     // IQ3_XXS down regresses on gfx1151; let it use the original dispatch below.
     if ((d_type == 22 || d_type == 18) && n_embd == 4096 && n_ff == 2048 && rdna3_expert_device(d_type == 22)) {
         // Two rows lower the register budget; IQ2_S prefers global grid reads,
@@ -7427,7 +8742,7 @@ void keep_busy(unsigned n, unsigned* sink, cudaStream_t s) {
 }
 
 bool win_dedup_shape(int gu_type, int d_type, int T, int k) {
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
     const auto ok = [](int t) { return t == 16 || t == 18 || t == 22; };
     return ok(gu_type) && ok(d_type) && T >= 2 && T <= WD_MU && k >= 1 && k <= 8 && T * k <= 32;
 #else
@@ -7439,7 +8754,7 @@ bool win_dedup_shape(int gu_type, int d_type, int T, int k) {
 bool moe_experts_multi(int gu_type, int d_type, const MoeDev& d_in, int k, int n_embd, int n_ff, float limit,
                        size_t down_off, const void* xq, void* hq, const void* sh_down, int sh_type, const void* sh_hq,
                        int n_ff_sh, float* sh_out, float* out, cudaStream_t s) {
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
     MoeDev d = d_in;
     d.skip = g_skip;
     const int T = d.mt_T;
@@ -7450,6 +8765,18 @@ bool moe_experts_multi(int gu_type, int d_type, const MoeDev& d_in, int k, int n
     auto* H = (block_q8_1*) hq;
     const auto* SD = (const uint8_t*) sh_down;
     const auto* SH = (const block_q8_1*) sh_hq;
+    // Fast path: coalesced-u4 LDS dedup gate_up + dedup down (zero-spill, 0-ULP exact, works for XTX & Halo!)
+    if ((!sh || ext_shared_down_ok(sh_type)) &&
+        maya::kernels::glm_hip_down::supported(d_type, n_embd, n_ff) &&
+        maya::kernels::glm_hip_down::moe_gate_up_dedup(gu_type, d, k, n_embd, n_ff, limit, X, H, s)) {
+        if (sh) {
+            rdna_shared_down_multi_kernel<<<dim3((unsigned) ((n_embd + 7) / 8), (unsigned) T), 256, 0, s>>>(
+                d.skip, SD, sh_type, SH, d.mt_sh_hq_s, n_ff_sh, n_embd, sh_out, d.mt_out_s);
+        }
+        maya::kernels::glm_hip_down::moe_down_multi(d_type, d, k, n_embd, n_ff, down_off, (const block_q8_1*) hq, sh_out, out, s);
+        launch_check("moe_experts_multi HIP dedup");
+        return true;
+    }
     // gate/up: moe_gate_up's kernel for the type, the (expert, token) blocks of a chunk side by side
     const dim3 ggu((unsigned) ((k + (sh ? 1 : 0)) * T), (unsigned) (n_ff / GU_ROWS));
     if (d.mt_dedup != 0 && win_dedup_shape(gu_type, d_type, T, k)) {
@@ -7482,7 +8809,7 @@ bool moe_experts_multi(int gu_type, int d_type, const MoeDev& d_in, int k, int n
         launch_check("moe_experts_multi dedup");
         return true;
     }
-    const bool tuned = (gu_type == 16 || (gu_type == 22 && gu22_tuned())) && n_embd == 4096 && n_ff == 2048 && rdna3_expert_device(true, gu_type == 22 && gu22_tuned());
+    const bool tuned = (gu_type == 16 || (gu_type == 22 && gu22_tuned())) && (n_embd % 256 == 0) && (n_ff % 32 == 0) && rdna3_expert_device(true, gu_type == 22 && gu22_tuned());
     if (gu_type == 22) note_gu22(tuned, 1);
     if (tuned) {
         if (gu_type == 16)
@@ -7502,8 +8829,12 @@ bool moe_experts_multi(int gu_type, int d_type, const MoeDev& d_in, int k, int n
             default: return false;
         }
     }
-    // down: moe_down's kernel for the type, the (row block, token) blocks side by side
+    // down: zero-idle-warp / dedup HIP kernel when supported (0-ULP exact), else fallback moe_down_kernel
     const auto* HC = (const block_q8_1*) hq;
+    if (maya::kernels::glm_hip_down::moe_down_multi(d_type, d, k, n_embd, n_ff, down_off, HC, sh_out, out, s)) {
+        launch_check("moe_experts_multi");
+        return true;
+    }
     if ((d_type == 22 || d_type == 18) && n_embd == 4096 && n_ff == 2048 && rdna3_expert_device(d_type == 22)) {
         if (d_type == 22)
             moe_down_kernel<22, 2, true, true, true, false, true><<<(unsigned) (n_embd / 2 * T), 256, 0, s>>>(
@@ -7542,7 +8873,7 @@ constexpr int kWinEnt = kMaxWinTokens * 8;
 // the entries grouped by expert slot (in order of first appearance), each group's members in entry order (t * 8 + i)
 // (the tables in shared memory: as locals they were a 2.6 KB stack a thread, which the driver reserves for every thread
 // the device can hold - ~420 MB on a V100 - and a launch failed "out of memory" once the expert pool had the rest)
-__global__ void moe_win_group_kernel(const STRATA_GRID_CONSTANT MoeWin w) {
+__global__ void moe_win_group_kernel(const MAYA_GRID_CONSTANT MoeWin w) {
     __shared__ unsigned long long gp[kWinEnt], pp[kWinEnt];
     __shared__ int cnt[kWinEnt], gof[kWinEnt], fill[kWinEnt + 1];
     // the plan read by every thread at once (one thread's loads, one after another, took most of the kernel's time)
@@ -7579,7 +8910,7 @@ __global__ void moe_win_group_kernel(const STRATA_GRID_CONSTANT MoeWin w) {
 
 // moe_win_group_kernel's grouping with a thread an entry (MAYA_GLM_ROWS_SMALL): the same groups in the same order (by
 // each plan's first entry), the same members in entry order - every array it writes, value for value
-__global__ void __launch_bounds__(kWinEnt) moe_win_group_par_kernel(const STRATA_GRID_CONSTANT MoeWin w) {
+__global__ void __launch_bounds__(kWinEnt) moe_win_group_par_kernel(const MAYA_GRID_CONSTANT MoeWin w) {
     __shared__ unsigned long long sp[kWinEnt];
     __shared__ int first[kWinEnt];
     const int e = threadIdx.x, ne = w.T * 8;
@@ -7624,7 +8955,7 @@ __global__ void __launch_bounds__(kWinEnt) moe_win_group_par_kernel(const STRATA
 // grid (n_ff / GU_ROWS, groups): a group's expert's gate / up rows of this chunk against each member's FFN input, the
 // clamped swiglu into the member's h (moe_gate_up_kernel's rows, arithmetic and layout per member)
 template<int TG>
-__global__ void __launch_bounds__(GU_WARPS * 32) moe_win_gu_kernel(const STRATA_GRID_CONSTANT MoeWin w) {
+__global__ void __launch_bounds__(GU_WARPS * 32) moe_win_gu_kernel(const MAYA_GRID_CONSTANT MoeWin w) {
     const int g = blockIdx.y, chunk = blockIdx.x;
     if (g >= *w.n_groups) return;
     constexpr int NW = GU_WARPS;
@@ -7668,7 +8999,7 @@ __global__ void __launch_bounds__(GU_WARPS * 32) moe_win_gu_kernel(const STRATA_
 // grid (n_embd / DOWN_ROWS, groups): a group's expert's down rows of this chunk against each member's h (a warp a
 // member, moe_down_kernel's rows and arithmetic) into the member's partial rows
 template<int TD>
-__global__ void __launch_bounds__(256) moe_win_down_kernel(const STRATA_GRID_CONSTANT MoeWin w) {
+__global__ void __launch_bounds__(256) moe_win_down_kernel(const MAYA_GRID_CONSTANT MoeWin w) {
     const int g = blockIdx.y;
     if (g >= *w.n_groups) return;
     constexpr int NR = DOWN_ROWS;
@@ -7694,7 +9025,7 @@ __global__ void __launch_bounds__(256) moe_win_down_kernel(const STRATA_GRID_CON
 
 // each token's output rows: its entries' partials in plan order, the host's disk answer, the shared expert (moe_down's
 // combine)
-__global__ void moe_win_combine_kernel(const STRATA_GRID_CONSTANT MoeWin w) {
+__global__ void moe_win_combine_kernel(const MAYA_GRID_CONSTANT MoeWin w) {
     const int t = blockIdx.y;
     const int r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= w.n_embd) return;
@@ -7735,10 +9066,107 @@ bool moe_win_experts(int gu_type, int d_type, const MoeWin& w, cudaStream_t s, b
     return true;
 }
 
+// (a launch hook a capturing engine (ds4's graphs) installs; undefined - a null - without it: a plain launch.  The
+//  kernel's argument travels by value; the hook takes its address and its size.  Installed through the setter below
+//  rather than a weak symbol, so that both sides build on MSVC too (a weak symbol is GNU-only): the GLM engines that
+//  never install it keep the null and launch as before)
+namespace {
+void (*glmf_launch_hook)(const void* kernel, dim3 grid, dim3 block, size_t smem, cudaStream_t s, const void* arg,
+                         int bytes) = nullptr;
+}  // namespace
+// (ds4's kernels point the hook above at their journaling launch at start - a function a weak variable is not: this
+//  setter's own body only stores the pointer, so the call at moe_win_group still goes through the stored bytes)
+extern "C" void glmf_install_launch_hook(void (*h)(const void*, dim3, dim3, size_t, cudaStream_t, const void*, int)) {
+    glmf_launch_hook = h;
+}
+
 void moe_win_group(const MoeWin& w, cudaStream_t s, bool par) {
-    if (par) moe_win_group_par_kernel<<<1, kWinEnt, 0, s>>>(w);
+    if (glmf_launch_hook != nullptr) {
+        const void* kp = nullptr;
+        if (par) {
+            auto k = &moe_win_group_par_kernel;
+            std::memcpy(&kp, &k, sizeof kp);
+        } else {
+            auto k = &moe_win_group_kernel;
+            std::memcpy(&kp, &k, sizeof kp);
+        }
+        glmf_launch_hook(kp, 1, par ? kWinEnt : 32, 0, s, &w, (int) sizeof(MoeWin));
+    } else if (par) moe_win_group_par_kernel<<<1, kWinEnt, 0, s>>>(w);
     else moe_win_group_kernel<<<1, 32, 0, s>>>(w);
     launch_check("moe_win_group");
+}
+
+__global__ void moe_win_group_split_kernel(const MAYA_GRID_CONSTANT MoeWinSplit w) {
+    __shared__ unsigned long long pp[kWinEnt], fs[kWinEnt];
+    __shared__ unsigned long long gp_r[kWinEnt], gp_f[kWinEnt], fptr[kWinEnt];
+    __shared__ int cnt_r[kWinEnt], gof_r[kWinEnt], fill_r[kWinEnt + 1];
+    __shared__ int cnt_f[kWinEnt], gof_f[kWinEnt], fill_f[kWinEnt + 1];
+    const int ne = w.T * 8;
+    for (int e = threadIdx.x; e < ne; e += blockDim.x) {
+        const bool on = (e & 7) < w.k;
+        pp[e] = on ? w.plan_ptr[e] : 0ull;
+        fs[e] = on ? w.fetch_src[e] : 0ull;
+    }
+    __syncthreads();
+    if (threadIdx.x != 0) return;
+    int nf = 0;
+    for (int e = 0; e < ne; ++e) {
+        if (fs[e] != 0ull && pp[e] != 0ull) {
+            const unsigned long long p = pp[e];
+            int j = 0;
+            while (j < nf && fptr[j] != p) ++j;
+            if (j == nf) fptr[nf++] = p;
+        }
+    }
+    int ng_r = 0, ng_f = 0;
+    for (int e = 0; e < ne; ++e) {
+        gof_r[e] = -1;
+        gof_f[e] = -1;
+        const unsigned long long p = pp[e];
+        if (p == 0ull) continue;
+        bool is_fet = false;
+        for (int j = 0; j < nf; ++j)
+            if (fptr[j] == p) { is_fet = true; break; }
+        if (is_fet) {
+            int g = 0;
+            while (g < ng_f && gp_f[g] != p) ++g;
+            if (g == ng_f) { gp_f[ng_f] = p; cnt_f[ng_f++] = 0; }
+            ++cnt_f[g];
+            gof_f[e] = g;
+        } else {
+            int g = 0;
+            while (g < ng_r && gp_r[g] != p) ++g;
+            if (g == ng_r) { gp_r[ng_r] = p; cnt_r[ng_r++] = 0; }
+            ++cnt_r[g];
+            gof_r[e] = g;
+        }
+    }
+    fill_r[0] = 0;
+    for (int g = 0; g < ng_r; ++g) {
+        w.grp_ptr_res[g] = gp_r[g];
+        w.grp_start_res[g] = fill_r[g];
+        fill_r[g + 1] = fill_r[g] + cnt_r[g];
+    }
+    w.grp_start_res[ng_r] = fill_r[ng_r];
+    for (int e = 0; e < ne; ++e)
+        if (gof_r[e] >= 0) w.grp_ent_res[fill_r[gof_r[e]]++] = e;
+    *w.n_groups_res = ng_r;
+
+    fill_f[0] = 0;
+    for (int g = 0; g < ng_f; ++g) {
+        w.grp_ptr_fet[g] = gp_f[g];
+        w.grp_start_fet[g] = fill_f[g];
+        fill_f[g + 1] = fill_f[g] + cnt_f[g];
+    }
+    w.grp_start_fet[ng_f] = fill_f[ng_f];
+    for (int e = 0; e < ne; ++e)
+        if (gof_f[e] >= 0) w.grp_ent_fet[fill_f[gof_f[e]]++] = e;
+    *w.n_groups_fet = ng_f;
+}
+
+void moe_win_group_split(const MoeWinSplit& w, cudaStream_t s) {
+    moe_win_group_split_kernel<<<1, 32, 0, s>>>(w);
+    launch_check("moe_win_group_split");
 }
 
 namespace {
@@ -7783,6 +9211,50 @@ void set_skip(const int* flag) {
 void skip_gate(const volatile int* host_from, int t, int* flag, cudaStream_t s) {
     skip_gate_kernel<<<1, 1, 0, s>>>(host_from, t, flag);
     launch_check("skip_gate");
+}
+
+__global__ void prov_tag_kernel(int* prov, int serial) {
+    prov[0] = serial;
+}
+
+// one thread a (token, layer) entry: the cancelled tokens' spares back (a claim's key was not resident before it - the
+// route only claims for a key whose entry is 0 - and no two claims share a key or a spare, so the entries are
+// independent), the kept tokens' deferred counts added (atomically: two entries may count one key)
+__global__ void prov_commit_kernel(const int* prov, int serial, int T, int keep, int l0, int l1,
+                                   unsigned long long* tab, int n_keys, unsigned int* dcnt) {
+    const int nl = l1 - l0;
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (nl <= 0 || r >= (T - 1) * nl) return;
+    const int t = 1 + r / nl, il = l0 + r % nl;
+    const ProvLog* e = (const ProvLog*) ((const char*) prov + kProvHead) + ((size_t) t * (size_t) prov[1] + (size_t) il);
+    if (e->stamp != serial) return;
+    if (t >= keep) {
+        unsigned long long* sp = tab + 2 * (size_t) n_keys;
+        for (int i = 0; i < e->n_pf && i < 8; ++i) {
+            tab[e->pf_key[i]] = 0ull;
+            sp[(size_t) (il + 1) * kSpares + e->pf_sp[i]] = e->pf_ptr[i];
+        }
+        for (int i = 0; i < e->n_pr && i < 8; ++i) {
+            tab[e->pr_key[i]] = 0ull;
+            sp[(size_t) il * kSpares + e->pr_sp[i]] = e->pr_ptr[i];
+        }
+    } else if (dcnt != nullptr) {
+        for (int i = 0; i < 8; ++i)
+            if (e->cnt[i] >= 0) atomicAdd(dcnt + e->cnt[i], 1u);
+    }
+}
+
+void prov_tag(int* prov, int serial, cudaStream_t s) {
+    prov_tag_kernel<<<1, 1, 0, s>>>(prov, serial);
+    launch_check("prov_tag");
+}
+
+void prov_commit(int* prov, int serial, int T, int keep, int l0, int l1, unsigned long long* tab, int n_keys,
+                 unsigned int* dcnt, cudaStream_t s) {
+    const int n = (T - 1) * (l1 - l0);
+    if (prov == nullptr || n <= 0) return;
+    prov_commit_kernel<<<(n + 127) / 128, 128, 0, s>>>(prov, serial, T, keep, l0, l1, tab, n_keys, dcnt);
+    launch_check("prov_commit");
 }
 
 void embed_tok(const void* table, int type, int n_rows, const int* tok, int n_embd, float* out, cudaStream_t s) {
@@ -7880,4 +9352,4 @@ void argmax_join(const int* a, const int* b, int c0, int* out, cudaStream_t s) {
     launch_check("argmax_join");
 }
 
-}  // namespace strata::kernels::glmf
+}  // namespace maya::kernels::glmf

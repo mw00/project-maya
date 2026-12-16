@@ -9,7 +9,9 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
-namespace strata::ds4::pcie {
+#include "ds4_pdl.cuh"   // (raw_launch / the graphs hook: the lane's pulls journal like every launch)
+
+namespace maya::ds4::pcie {
 
 /// A request's pull (host-mapped, a ring of them by seq): `seq` once src is set; src[i] the device address of pick i's
 /// expert in pinned memory (0: not streamed), laid out as its blob (gate, up, down at the layer's offsets);
@@ -41,7 +43,7 @@ struct Mats {
 // the device's clock in ns (NVIDIA's globaltimer; HIP's wall clock, 100 MHz on gfx11/gfx12); 0 on other AMD GPUs,
 // whose wall clock may tick at another rate - the host then times the pull itself
 __device__ __forceinline__ unsigned long long pull_clock() {
-#if !defined(STRATA_USE_HIP)
+#if !defined(MAYA_USE_HIP)
     unsigned long long t;
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
     return t;
@@ -147,14 +149,16 @@ __global__ void __launch_bounds__(256) stream_fetch_kernel(Pull* p, unsigned seq
 inline void stream_fetch(Pull* p, unsigned seq, unsigned* dflag, uint8_t* vram, size_t stride, const Mats& m,
                          bool copy, unsigned long long* plan, unsigned long long* plan2, int k, int blocks,
                          cudaStream_t s) {
-    stream_fetch_kernel<<<blocks, 256, 0, s>>>(p, seq, dflag, vram, stride, m, copy ? 1 : 0, plan, plan2, k, nullptr,
-                                                0);
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: p - the pull's ring slot - and its seq)
+    raw_launch(stream_fetch_kernel, blocks, 256, 0, s, p, seq, dflag, vram, stride, m, copy ? 1 : 0, plan, plan2, k,
+               (unsigned long long*) nullptr, 0);
 }
 // (a verify window of T tokens) the streamed experts pulled as above, then their entries' slots into its plan
 inline void stream_fetch_win(Pull* p, unsigned seq, unsigned* dflag, uint8_t* vram, size_t stride, const Mats& m,
                              bool copy, unsigned long long* wplan, int T, int blocks, cudaStream_t s) {
-    stream_fetch_kernel<<<blocks, 256, 0, s>>>(p, seq, dflag, vram, stride, m, copy ? 1 : 0, nullptr, nullptr, kSlots,
-                                                wplan, T * 8);
+    graphs::Dyn dyn;   // (MAYA_DS4_GRAPHS: p - the pull's ring slot - and its seq)
+    raw_launch(stream_fetch_kernel, blocks, 256, 0, s, p, seq, dflag, vram, stride, m, copy ? 1 : 0,
+               (unsigned long long*) nullptr, (unsigned long long*) nullptr, kSlots, wplan, T * 8);
 }
 
-}  // namespace strata::ds4::pcie
+}  // namespace maya::ds4::pcie

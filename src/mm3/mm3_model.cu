@@ -41,13 +41,15 @@
 #include "mm3_gguf_host.hpp"
 #include "mm3_kernels.cuh"
 #include "mm3_lane_plan.hpp"
+#include "mm3_link.cuh"
 #include "mm3_os.hpp"
 #include "mm3_tp.hpp"
 #include "mm3_vision.hpp"
 #include "mm3_wscan.hpp"
+#include "../core/vram_late.hpp"   // (#1026: the reserve held for the whole run)
 
 namespace mm3 {
-namespace x3 = strata::mm3::exl3;
+namespace x3 = maya::mm3::exl3;
 
 #define CK(call)                                                                       \
     do {                                                                               \
@@ -334,7 +336,7 @@ std::string tune_key_of(const std::vector<int>& gpus) {
     for (int id : gpus) {
         cudaDeviceProp pr{};
         if (cudaGetDeviceProperties(&pr, id) != cudaSuccess) continue;
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
         std::string arch = pr.gcnArchName;
         if (arch.find(':') != std::string::npos) arch.resize(arch.find(':'));
 #else
@@ -410,6 +412,7 @@ struct Model::Impl {
     static constexpr float kDecay = 0.95f, kPromote = 1.8f;
     static constexpr int kMaxPending = 4;
     uint8_t* pool = nullptr;         // the pinned pool
+    uint8_t* plain_pool = nullptr;   // overflow pool in plain RAM when pinning caps out under budget
     std::unique_ptr<CpuLane> lane;
     std::unique_ptr<Draft> draftm;   // the DSpark draft (on the head's GPU)
     double draft_plan = 0.0;         // plan_memory's room for it (bytes: the draft, its taps, a margin)
@@ -417,6 +420,10 @@ struct Model::Impl {
     int chunk_run = 0;               // (the prefill calibration: a forward's chunk, at most o.chunk - 0: o.chunk)
     int run_chunk() const { return chunk_run > 0 ? std::min(chunk_run, o.chunk) : o.chunk; }
     std::string tkey, tfile;         // (the prefill calibration's key of this PC and its file)
+    // (#1026) the reserve held for the whole run: what each GPU's start and requests allocate after the residency,
+    // read from the pack's vram-late.txt at the residency and kept free beside the reserve (src/core/vram_late.hpp;
+    // MAYA_MM3_LATE_FILE / MAYA_MM3_LATE_MB or MAYA_VRAM_LATE_*)
+    maya::vramlate::Tracker late;
     std::unique_ptr<Vision> vis;     // the vision tower (Options::vision)
     std::vector<Model::Image> imgs;  // the pictures the image tokens of the next forwards take their rows from
     float* taps = nullptr;           // its context's input: [taps][chunk][dim] F32 (the head's GPU)
@@ -443,7 +450,7 @@ struct Model::Impl {
         if (d.abl_r == nullptr || abl_on.empty()) return;
         if (rseq.empty() || (int) rseq.size() != T) {
             if (!abl_row(bound)) return;
-            if (strata::ablcap::on()) return strata::ablcap::put(y, T, g.dim, d.s);   // (a fitting run: read out)
+            if (maya::ablcap::on()) return maya::ablcap::put(y, T, g.dim, d.s);   // (a fitting run: read out)
             k::project_out(y, d.abl_r, abl_scale, T, g.dim, d.s);
             return;
         }
@@ -544,6 +551,7 @@ struct Model::Impl {
             cudaFree(owned[i]);
         }
         if (pool) cudaFreeHost(pool);
+        if (plain_pool) std::free(plain_pool);
         if (kv_host) cudaFreeHost(kv_host);
         for (auto& d : D) {
             cudaSetDevice(d.id);
@@ -848,6 +856,8 @@ struct Model::Impl {
     // RAM a load leaves free (the OS, the page cache's working set, the engine's own threads): a tenth of the RAM,
     // 4 to 16 GB (8 when the RAM is not known)
     static double ram_headroom() {
+        if (const char* h = ::mm3::env("MM3_RAM_HEADROOM_GB"))
+            return std::max(0.0, std::atof(h)) * (1u << 30);
         const double t = (double) os::ram_total();
         return t > 0 ? std::min(16.0, std::max(4.0, t / 10.0 / (1u << 30))) * (1u << 30) : 8.0 * (1u << 30);
     }
@@ -1186,7 +1196,7 @@ struct Model::Impl {
             CK(cudaSetDevice(id));
             CK(cudaStreamCreateWithFlags(&d.s, cudaStreamNonBlocking));
             CK(cudaEventCreateWithFlags(&d.hop, cudaEventDisableTiming));
-#if !defined(STRATA_USE_HIP)
+#if !defined(MAYA_USE_HIP)
             if (const char* sv = ::mm3::env("MM3_SIDE"); sv == nullptr || std::atoi(sv) != 0) {
                 CK(cudaStreamCreateWithFlags(&d.s2, cudaStreamNonBlocking));
                 CK(cudaEventCreateWithFlags(&d.fev, cudaEventDisableTiming));
@@ -1573,6 +1583,22 @@ struct Model::Impl {
                 }
                 if (!err.empty()) return false;
             }
+            // (#1026) ... beside it what this PC's start and requests allocated after the residency before (the default
+            // reserve keeps v1.1.73's residency unless the measured figure uses it up)
+            {
+                const size_t di = (size_t) (&d - D.data());
+                if (late.gpus.size() != D.size()) late.init("mm3", o.pack, "MAYA_MM3_LATE_FILE", "MAYA_MM3_LATE_MB", D.size());
+                cudaDeviceProp pr{};
+                if (cudaGetDeviceProperties(&pr, d.id) != cudaSuccess) (void) cudaGetLastError();
+                char kb[256];
+                std::snprintf(kb, sizeof kb, "|gpu %d %s %x:%x %zu MiB|ctx %d seqs %d staging %d cap %d dspark %d vision %d",
+                              d.id, pr.name, (unsigned) pr.pciBusID, (unsigned) pr.pciDeviceID, tot >> 20, o.max_ctx,
+                              o.seqs, d.n_slots, o.resident_cap, (int) o.dspark, vis != nullptr ? 1 : 0);
+                reserve += late.read(di, "mm3 late|" + tkey + "|pack " + o.pack + kb, reserve,
+                                     maya::vramlate::asked(o.reserve_gb >= 0, reserve), d.id);
+                late.set_reserve(di, reserve - late.gpus[di].g.late);
+                late.set_room(di, fr > reserve ? fr - reserve : 0);   // (the experts' room: all of it can give way)
+            }
             size_t budget = fr > reserve ? fr - reserve : 0;
             std::vector<int> nres(moe_layers.size(), 0);
             const int cap = o.resident_cap < 0 ? g.n_exp : std::min(o.resident_cap, g.n_exp);
@@ -1718,16 +1744,45 @@ struct Model::Impl {
                 if ((double) (want + b) > budget) break;
                 want += b;
             }
+            const size_t nw_budget = nw;
             CK(cudaSetDevice(D[0].id));
+            size_t fail_want = 0;
             while (want > 0 && cudaHostAlloc((void**) &pool, want, cudaHostAllocPortable) != cudaSuccess) {
                 pool = nullptr;
                 cudaGetLastError();
+                fail_want = want;
                 const size_t next = want / 4 * 3;
                 if (next < total / 8) {
                     want = 0;
                     break;
                 }
                 while (nw > 0 && want > next) want -= L[(size_t) cand[--nw].li].blob;
+            }
+            if (pool != nullptr && fail_want > want) {
+                size_t lo_nw = nw, lo_want = want;
+                size_t hi_nw = cand.size();
+                while (hi_nw > lo_nw && lo_want >= fail_want) --hi_nw;
+                // Find upper bound nw that corresponds to fail_want
+                size_t acc_w = want;
+                for (hi_nw = nw; hi_nw < cand.size() && acc_w < fail_want; ++hi_nw)
+                    acc_w += L[(size_t) cand[hi_nw].li].blob;
+                for (int step = 0; step < 4 && hi_nw - lo_nw > 16; ++step) {
+                    const size_t mid_nw = lo_nw + (hi_nw - lo_nw) / 2;
+                    size_t mid_want = lo_want;
+                    for (size_t i = lo_nw; i < mid_nw; ++i) mid_want += L[(size_t) cand[i].li].blob;
+                    uint8_t* try_pool = nullptr;
+                    if (cudaHostAlloc((void**) &try_pool, mid_want, cudaHostAllocPortable) == cudaSuccess) {
+                        cudaFreeHost(pool);
+                        pool = try_pool;
+                        lo_nw = mid_nw;
+                        lo_want = mid_want;
+                    } else {
+                        cudaGetLastError();
+                        hi_nw = mid_nw;
+                    }
+                }
+                nw = lo_nw;
+                want = lo_want;
             }
             if (want == 0 || pool == nullptr) {
                 pool = nullptr;
@@ -1746,6 +1801,31 @@ struct Model::Impl {
                     off += l.blob;
                     todo.push_back({cand[i].li, cand[i].e});
                 }
+                size_t nw_plain = nw, plain_want = 0;
+                if (nw < nw_budget) {
+                    for (size_t i = nw; i < nw_budget; ++i) {
+                        plain_want += L[(size_t) cand[i].li].blob;
+                        ++nw_plain;
+                    }
+                    while (plain_want > 0 && (plain_pool = (uint8_t*) std::malloc(plain_want)) == nullptr) {
+                        const size_t next = plain_want / 4 * 3;
+                        while (nw_plain > nw && plain_want > next)
+                            plain_want -= L[(size_t) cand[--nw_plain].li].blob;
+                        if (nw_plain <= nw) { plain_want = 0; break; }
+                    }
+                    if (plain_pool != nullptr) {
+                        size_t off2 = 0;
+                        for (size_t i = nw; i < nw_plain; ++i) {
+                            Layer& l = L[(size_t) cand[i].li];
+                            l.host_blob[(size_t) cand[i].e] = plain_pool + off2;
+                            off2 += l.blob;
+                            todo.push_back({cand[i].li, cand[i].e});
+                        }
+                    } else {
+                        nw_plain = nw;
+                        plain_want = 0;
+                    }
+                }
                 std::atomic<size_t> next{0};
                 std::vector<std::thread> th;
                 const unsigned nt = std::max(1u, std::min(32u, std::thread::hardware_concurrency()));
@@ -1760,7 +1840,12 @@ struct Model::Impl {
                 for (auto& t : th) t.join();
                 st.pinned_gb = (double) want / (1u << 30);
                 st.pooled = (long) todo.size();
-                if (nw < cand.size())
+                if (plain_want > 0)
+                    info.push_back("RAM pool: " + std::to_string(nw) + " pinned (" + std::to_string(want >> 30) +
+                                   " GB) + " + std::to_string(nw_plain - nw) + " plain RAM (" +
+                                   std::to_string(plain_want >> 30) + " GB) of " + std::to_string(cand.size()) +
+                                   " experts outside VRAM" + (nw_plain < cand.size() ? "; the rest from the model's files" : ""));
+                else if (nw < cand.size())
                     info.push_back("pinned pool: " + std::to_string(nw) + " of the " + std::to_string(cand.size()) +
                                    " experts outside VRAM (" + std::to_string(want >> 30) + " GB: the RAM to spare), the "
                                    "most routed; the rest from the model's files");
@@ -1797,28 +1882,31 @@ struct Model::Impl {
                                " MoE layers host-free (every expert in VRAM: the routing stays on the GPU)");
             // a token's and a window's whole forward as a graph (graph_ready): one GPU, every MoE layer host-free
             const char* gv = ::mm3::env("MM3_GRAPH");
-            // (several GPUs: peer access between them all - the forward's copies across them plain device copies)
+            // (several GPUs: the copies between them - mm3_link.cuh: a peer copy only where the driver offers it, the
+            //  IOMMU translates neither GPU and a test copy arrives intact, else through host memory; every pair a
+            //  tested peer copy: the forward's copies across them plain device copies.  MM3_HOST_STAGE=1: host memory
+            //  for all; MM3_PEER=1: peer copies tried (and tested) where the IOMMU translates too)
             if (D.size() > 1) {
-                bool all = true;
-                for (Dev& a : D)
-                    for (Dev& b : D) {
-                        if (&a == &b) continue;
-                        int can = 0;
-                        if (cudaDeviceCanAccessPeer(&can, a.id, b.id) != cudaSuccess || !can) {
-                            all = false;
-                            continue;
-                        }
-                        cudaSetDevice(a.id);
-                        const cudaError_t pe = cudaDeviceEnablePeerAccess(b.id, 0);
-                        if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) all = false;
-                        cudaGetLastError();
-                    }
-                p2p_all = all;
+                const size_t n = D.size();
+                std::vector<int> ids(n);
+                std::vector<char> used(n * n, 1);   // (the hops, the head's rows, the prompt's stages, the draft's taps)
+                std::vector<void*> tb(n);
+                std::vector<cudaStream_t> ss(n);
+                for (size_t i = 0; i < n; ++i) ids[i] = D[i].id, tb[i] = D[i].h, ss[i] = D[i].s, used[i * n + i] = 0;
+                const char* hs = ::mm3::env("MM3_HOST_STAGE");
+                const char* hp = ::mm3::env("MM3_PEER");
+                const char* sm = ::mm3::env("MM3_STAGE_MB");
+                const size_t hb = (size_t) o.chunk * g.dim * 4;
+                if (!links.setup(ids, used, tb, hb, ss, hs && std::atoi(hs) != 0, hp && std::atoi(hp) != 0, hb,
+                                 (size_t) std::max(1, sm ? std::atoi(sm) : 8) << 20, "MM3_HOST_STAGE", err))
+                    return false;
+                p2p_all = links.all_peer;
+                info.push_back("hand-offs between GPUs: " + links.say);
             }
             graph_on = (gv == nullptr || std::atoi(gv) != 0) && D.size() == 1 && nhf > 0 && nhf == nmoe &&
                        !o.verbose &&
                        ::mm3::env("MM3_DUMP_HS") == nullptr &&
-                       !strata::ablcap::on();   // (a fitting run's read-out waits on the host: not in a capture)
+                       !maya::ablcap::on();   // (a fitting run's read-out waits on the host: not in a capture)
             if (graph_on) info.push_back("decode: a token's and a verify window's forward replayed as a graph");
         }
         for (Dev& d : D) {
@@ -2391,7 +2479,7 @@ struct Model::Impl {
             return c;
         }
         for (int r = 0; r < 3; ++r) {
-            strata::kernels::cpu::Exl3Part& m = c.p[r];
+            maya::kernels::cpu::Exl3Part& m = c.p[r];
             if (blob) {
                 m.trellis = (const uint32_t*) (blob + l.lay.trellis[r]);
                 m.suh = (const uint16_t*) (blob + l.lay.suh[r]);
@@ -2885,7 +2973,7 @@ struct Model::Impl {
     // event, the host goes on enqueueing (CUDA; HIP - whose queued work Windows submits only at a host wait - and
     // MAYA_MM3_HOP_EVENTS=0: the host waits for a's stream first, as before)
     bool hop_events = [] {
-#if defined(STRATA_USE_HIP)
+#if defined(MAYA_USE_HIP)
         return false;
 #else
         const char* v = ::mm3::env("MM3_HOP_EVENTS");
@@ -2904,13 +2992,16 @@ struct Model::Impl {
         }
         return copy_peer(dst, b, a.h, a, bytes, b.s, err);
     }
-    // peer access between every two of the GPUs where they have it (load): the forward's copies across then a plain
-    // device copy - one a graph can hold - else the runtime's peer copy (through the host where the GPUs cannot)
+    // the copies between the GPUs (load: links.setup): every pair a tested peer copy - a plain device copy, one a graph
+    // can hold; else each pair's own (mm3_link.cuh: a peer or driver copy on s, or through host memory - out on the
+    // source's stream, in on the destination's)
+    gpulink::Links links;
     bool p2p_all = false;
     bool copy_peer(void* dst, const Dev& db, const void* src, const Dev& sb, size_t bytes, cudaStream_t s,
                    std::string& err) {
         if (p2p_all) CK(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, s));
-        else CK(cudaMemcpyPeerAsync(dst, db.id, src, sb.id, bytes, s));
+        else if (!links.copy((int) (&sb - D.data()), sb.s, src, (int) (&db - D.data()), db.s, dst, bytes, s, err))
+            return false;
         return true;
     }
 
@@ -3428,7 +3519,7 @@ bool Model::write_tune(const std::string& settings, std::string& err) const {
             return false;
         }
     }
-    if (!strata::ds4::os::replace_file(tmp, p->tfile)) {
+    if (!maya::ds4::os::replace_file(tmp, p->tfile)) {
         err = p->tfile + ": cannot replace";
         return false;
     }
@@ -3569,6 +3660,21 @@ void Model::set_ablate(bool on) {
     if (ablate_loaded() && p->bound >= 0 && p->bound < (int) p->abl_on.size()) p->abl_on[(size_t) p->bound] = on ? 1 : 0;
 }
 bool Model::ablating() const { return ablate_loaded() && p->abl_row(p->bound); }
+int Model::late_check(bool loaded) {
+    if (tpe != nullptr) return 0;   // (the tensor-parallel path: its plan keeps its own reserve)
+    int cur = 0;
+    if (cudaGetDevice(&cur) != cudaSuccess) (void) cudaGetLastError();
+    for (size_t i = 0; i < p->D.size() && i < p->late.gpus.size(); ++i) {
+        size_t fr = 0, tot = 0;
+        if (cudaSetDevice(p->D[i].id) != cudaSuccess || cudaMemGetInfo(&fr, &tot) != cudaSuccess) {
+            (void) cudaGetLastError();
+            continue;
+        }
+        p->late.check(i, fr, tot, loaded, p->D[i].id);
+    }
+    cudaSetDevice(cur);
+    return loaded ? p->late.short_mib : 0;
+}
 
 bool Model::forward_rows(const int* ids, const int* seq, const int* pos, int R, float* logits_out, std::string& err) {
     if (R <= 0) return true;

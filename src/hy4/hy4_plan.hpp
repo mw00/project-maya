@@ -6,6 +6,8 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdio>
+#include <string>
 #include <vector>
 
 namespace hy4 {
@@ -112,6 +114,48 @@ int chunk_pick(PlanAt&& plan_at, const Cands& cands, int base) {
 /// The bytes of the MTP block's own rows for a prompt chunk of `chunk` tokens of `n_embd` values: its input (two
 /// states a token), its residual, the hidden states it reads and its output - five F32 rows a token.
 inline double mtp_rows_bytes(long long chunk, long long n_embd) { return (double) chunk * (double) n_embd * 5 * 4; }
+
+/// The MTP block's own VRAM by its file: `layer` = its bytes as the engine's layer_bytes counts them (its tensors, 256
+/// a tensor, its caches), `kept` = the part of them (256 a tensor included) in tensors already quantized in the file.
+/// A BF16 matrix is rounded to Q8_0 at load, so the plan counts 0.56 of the block - as it always has for the BF16
+/// block of the download (kept 0: the same bytes).  A quantized tensor (a block made Q3_K / Q8_0 by hand, #1295) loads
+/// as it is: its whole size, not 0.56 of it - the plan's room for it came out ~0.75 GB short on a 1.69 GB block.
+/// `saved`: what a rounding smaller than Q8_0 takes off it (HY4_MTP_Q4K: the routed experts' Q8_0 bytes less their
+/// Q4_K bytes), so the VRAM it frees holds more of the trunk's experts.
+inline double mtp_block_bytes(double layer, double kept, double saved = 0) {
+    return std::max(kept, 0.56 * (layer - kept) + kept - saved);
+}
+
+/// Start-up INFO line for the MTP block load: distinguishes a pure BF16 block (all matrices rounded at load), a
+/// partially quantized block (only the remaining BF16 tensors rounded, quantized tensors kept as-is), and a fully
+/// pre-quantized block (e.g. Q3_K/Q8_0, no BF16 tensors rounded).
+inline std::string mtp_load_info(int n_q8, int n_kept, bool q4k_exps, const char* exp_type, double elapsed_s) {
+    char buf[256];
+    if (n_kept == 0) {
+        std::snprintf(buf, sizeof buf, "INFO the MTP block (drafts): its BF16 matrices rounded to Q8_0%s in %.1f s",
+                      q4k_exps ? ", its routed experts to Q4_K (HY4_MTP_Q4K)" : "", elapsed_s);
+    } else if (n_q8 == 0 && !q4k_exps) {
+        if (exp_type && *exp_type) {
+            std::snprintf(buf, sizeof buf,
+                          "INFO the MTP block (drafts): loaded as quantized (routed experts %s, no BF16 tensors rounded) in %.1f s",
+                          exp_type, elapsed_s);
+        } else {
+            std::snprintf(buf, sizeof buf,
+                          "INFO the MTP block (drafts): loaded as quantized (no BF16 tensors rounded) in %.1f s",
+                          elapsed_s);
+        }
+    } else if (n_q8 == 0 && q4k_exps) {
+        std::snprintf(buf, sizeof buf,
+                      "INFO the MTP block (drafts): its remaining BF16 routed experts rounded to Q4_K (HY4_MTP_Q4K) (%d quantized kept) in %.1f s",
+                      n_kept, elapsed_s);
+    } else {
+        std::snprintf(buf, sizeof buf,
+                      "INFO the MTP block (drafts): its %d remaining BF16 %s rounded to Q8_0%s (%d quantized kept) in %.1f s",
+                      n_q8, n_q8 == 1 ? "tensor" : "tensors",
+                      q4k_exps ? ", its routed experts to Q4_K (HY4_MTP_Q4K)" : "", n_kept, elapsed_s);
+    }
+    return buf;
+}
 
 /// The indexed layers' dense prompt path (S = Q K^T over every key a sub-batch of `sub` tokens may see, on the tensor
 /// cores, the indexer's picks kept by a mask): what its buffers come to for a span of `dense` key positions at most.

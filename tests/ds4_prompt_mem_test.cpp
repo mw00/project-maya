@@ -4,7 +4,7 @@
 
 #include <cstdio>
 
-namespace d = strata::ds4;
+namespace d = maya::ds4;
 
 static int fails = 0;
 #define CHECK(c)                                                       \
@@ -70,6 +70,11 @@ int main() {
         CHECK(d::ring_slots(12.3 * GB, x3full, 28 * GB, 4) == 28);   // (1.03 ms on PCIe 3 x16: the link-sized batch, 7)
         CHECK(d::ring_slots(7.9 * GB, x3full, 28 * GB, 4) == 4);     // (under 8 GB/s: one a batch, as before)
         CHECK(d::ring_slots(12.3 * GB, x3full, 28 * GB, 4, 1e300) == 4);   // (MAYA_DS4_RING_FAST_LINK=0: one a batch)
+        {   // #1143: 6.4 MB experts on links that read 6.4-6.8 GB/s from one start to the next: one answer for all of them
+            const size_t x3 = 6400000;
+            for (double g = 6.45; g <= 6.81; g += 0.1) CHECK(d::ring_slots(g * GB, x3, 28 * GB, 4) == 40);
+            CHECK(d::ring_slots(5.6 * GB, x3, 28 * GB, 4) == 4);   // (1.14 ms an expert: still one a batch)
+        }
         CHECK(d::ring_slots(25 * GB, l40s, 30 * GB, 4) == 20);     // (PCIe 4 x16, big blobs: 400 MB, as before)
         CHECK(d::ring_slots(11.5 * GB, v100, 1 * GB, 4) == 8);     // (1 GB of room: 62 MB, 2 a batch)
         CHECK(d::ring_slots(11.5 * GB, v100, 0.01 * GB, 4) == 4);  // (at least one a batch)
@@ -84,6 +89,31 @@ int main() {
         CHECK(!d::copy_all_auto(195 * GB, 200 * GB, spare, true, 1));
         CHECK(!d::copy_all_auto(100 * GB, 200 * GB, spare, false, 0));
         CHECK(!d::copy_all_auto(100 * GB, 200 * GB, spare, true, 0));
+    }
+    {   // --mmap-experts auto, a part: when not all fit with the spare and the RAM holds at least part_min of them
+        const double GB = 1e9, spare = 8.0 * (1ull << 30), m = d::kAutoPartMin;
+        CHECK(d::copy_part_auto(116.9 * GB, 111.3 * GB, spare, m, false, -1));    // (#1075: 128 GB, one R9700)
+        CHECK(d::copy_part_auto(116.9 * GB, 120.0 * GB, spare, m, false, -1));    // (fits, but not with the spare)
+        CHECK(!d::copy_part_auto(116.9 * GB, 130.0 * GB, spare, m, false, -1));   // (all of them: copy_all_auto's)
+        CHECK(!d::copy_part_auto(116.9 * GB, 50.0 * GB, spare, m, false, -1));    // (64 GB: a small part, none)
+        CHECK(!d::copy_part_auto(116.9 * GB, 20.0 * GB, spare, m, false, -1));    // (32 GB)
+        CHECK(!d::copy_part_auto(116.9 * GB, 111.3 * GB, spare, m, true, -1));    // (integrated GPU)
+        CHECK(d::copy_part_auto(116.9 * GB, 111.3 * GB, spare, m, true, 1));
+        CHECK(!d::copy_part_auto(116.9 * GB, 111.3 * GB, spare, m, false, 0));
+        CHECK(!d::copy_part_auto(116.9 * GB, 111.3 * GB, spare, 1.01, false, -1));   // (above 1: never a part)
+        CHECK(!d::copy_part_auto(116.9 * GB, 120.0 * GB, spare, 1.01, false, -1));   // (above 1 even when can > all)
+        CHECK(d::copy_part_auto(116.9 * GB, 50.0 * GB, spare, 0.4, false, -1));
+        CHECK(!d::copy_part_auto(0, 50.0 * GB, spare, m, false, -1));
+        CHECK(!d::copy_part_auto(116.9 * GB, 0.0, spare, 0.0, false, -1));
+        CHECK(d::copy_part_min(nullptr) == m);
+        CHECK(d::copy_part_min("") == m);
+        CHECK(d::copy_part_min("abc") == m);
+        CHECK(d::copy_part_min("0.5x") == m);
+        CHECK(d::copy_part_min("-0.1") == m);
+        CHECK(d::copy_part_min("nan") == m);
+        CHECK(d::copy_part_min("0") == 0.0);
+        CHECK(d::copy_part_min("0.85") == 0.85);
+        CHECK(d::copy_part_min("1.01") == 1.01);
     }
     {   // the huge-page arena: unset -> only when the reserved pool holds every copy; 0 / 1 force it
         const uint64_t GiB = 1ull << 30, page = 2ull << 20, need = 150 * GiB;
@@ -106,6 +136,34 @@ int main() {
         CHECK(d::uma_free(55 * GiB, tot, 5 * GiB, head) == 55 * GiB);      // (less than the headroom)
         CHECK(d::uma_free(55 * GiB, 100 * GiB, 200 * GiB, head) == 100 * GiB);
     }
+    {   // Linux AMD APU unified-memory headroom and cap: never promise more than MemAvailable - headroom
+        const uint64_t GiB = 1ull << 30, unknown = ~uint64_t{0};
+        CHECK(d::uma_headroom(64 * GiB) == 8 * GiB);        // (floor: 8 GiB on 64 GB)
+        CHECK(d::uma_headroom(128 * GiB) == 128 * GiB / 10);
+        CHECK(d::uma_headroom(192 * GiB) == 192 * GiB / 10);
+        CHECK(d::uma_headroom(unknown) == 8 * GiB);
+        CHECK(d::uma_headroom(192 * GiB, 0.0) == 0);        // (explicit 0 headroom)
+        CHECK(d::uma_headroom(192 * GiB, 16.0) == 16 * GiB);
+        const uint64_t h192 = d::uma_headroom(192 * GiB);
+        // driver reports 176 GiB GTT free, but MemAvailable is 148 GiB (desktop/tmpfs/pinned): cap to 148 - 19.2
+        CHECK(d::uma_cap_free(176 * GiB, 148 * GiB, h192) == 148 * GiB - h192);
+        // driver reports less than MemAvailable - headroom (GTT limit or existing GPU use): keep driver figure
+        CHECK(d::uma_cap_free(60 * GiB, 148 * GiB, h192) == 60 * GiB);
+        // MemAvailable below headroom -> 0 (never underflow)
+        CHECK(d::uma_cap_free(176 * GiB, 10 * GiB, h192) == 0);
+        // MemAvailable unknown -> driver figure unchanged
+        CHECK(d::uma_cap_free(176 * GiB, unknown, h192) == 176 * GiB);
+    }
+    {   // mid-load expert arena fallback: shrinks strictly below planned_slots to what fits beside reserve
+        const uint64_t MiB = 1ull << 20;
+        const size_t unit = 6750000;   // (~6.44 MiB per expert, Maya-XS)
+        CHECK(d::shrink_slots_to_fit(384, unit, 1068 * MiB, 1024 * MiB) == (int) ((44 * MiB) / unit));
+        CHECK(d::shrink_slots_to_fit(384, unit, 900 * MiB, 1024 * MiB) == 0);     // (below reserve -> CPU lane)
+        CHECK(d::shrink_slots_to_fit(384, unit, 4000 * MiB, 1024 * MiB) == 192);  // (fragmentation -> halve)
+        CHECK(d::shrink_slots_to_fit(1, unit, 4000 * MiB, 1024 * MiB) == 0);      // (1 slot fails -> 0)
+        CHECK(d::shrink_slots_to_fit(0, unit, 4000 * MiB, 1024 * MiB) == 0);
+        CHECK(d::shrink_slots_to_fit(384, 0, 4000 * MiB, 1024 * MiB) == 0);
+    }
     {   // #794: the pin took a GPU's room - near empty after it, or its free read failed after a good one
         CHECK(d::pin_took_vram(1412, 0, 256));       // (the reports: ~1.4 GB free without the pin, 0 with it)
         CHECK(d::pin_took_vram(1412, -1, 256));      // (the read failed after the pin)
@@ -115,6 +173,31 @@ int main() {
         CHECK(!d::pin_took_vram(200, 0, 256));       // (already near empty before: not the pin's doing)
         CHECK(!d::pin_took_vram(-1, 0, 256));        // (nothing to compare with)
         CHECK(!d::pin_took_vram(1412, 0, 0));        // (the check off)
+    }
+    {   // (v1.2.18) a Linux AMD APU's cap: only the shared part held to MemAvailable less headroom
+        const uint64_t GiB = 1ull << 30, unknown = ~uint64_t{0};
+        // the report: a 96 GiB BIOS carve-out, about 32 GiB left as system RAM, MemAvailable about 25 GiB: the budget
+        // stays what v1.2.16 gave (the driver's free), not MemAvailable less headroom (~17 GiB, v1.2.17's cut)
+        const uint64_t head_r = d::uma_headroom(32 * GiB);                       // (8 GiB: max(8, 10%))
+        CHECK(head_r == 8 * GiB);
+        CHECK(d::uma_cap_free_dedicated(95 * GiB, 25 * GiB, head_r, true, 96 * GiB, 1 * GiB) == 95 * GiB);
+        CHECK(d::uma_cap_free(95 * GiB, 25 * GiB, head_r) == 17 * GiB);          // (the old rule's cut, for the record)
+        CHECK(!d::uma_mostly_shared(true, 96 * GiB, 96 * GiB));                  // (dedicated: not the shared kind)
+        // Sun: a 0.5 GiB carve-out, HIP's GTT limit 176 GiB free of 189, MemAvailable 165 GiB: capped as v1.2.17
+        const uint64_t head_s = d::uma_headroom(188 * GiB);
+        const uint64_t half = GiB / 2;
+        CHECK(d::uma_cap_free_dedicated(176 * GiB, 165 * GiB, head_s, true, half, half / 4) ==
+              std::min<uint64_t>(176 * GiB, (half - half / 4) + (165 * GiB - head_s)));
+        CHECK(d::uma_cap_free_dedicated(176 * GiB, 165 * GiB, head_s, true, half, half / 4) < 160 * GiB);
+        CHECK(d::uma_mostly_shared(true, half, 189 * GiB));
+        // sysfs unreadable: no cap at all (v1.2.16's figures), and not treated as the shared kind
+        CHECK(d::uma_cap_free_dedicated(176 * GiB, 20 * GiB, head_s, false, 0, 0) == 176 * GiB);
+        CHECK(!d::uma_mostly_shared(false, 0, 189 * GiB));
+        // MemAvailable unknown: the driver's figure
+        CHECK(d::uma_cap_free_dedicated(176 * GiB, unknown, head_s, true, half, 0) == 176 * GiB);
+        // a full carve-out and no room: what the carve-out has free, never more than the driver says
+        CHECK(d::uma_cap_free_dedicated(10 * GiB, 4 * GiB, 8 * GiB, true, 96 * GiB, 90 * GiB) == 6 * GiB);
+        CHECK(d::uma_cap_free_dedicated(3 * GiB, 4 * GiB, 8 * GiB, true, 96 * GiB, 90 * GiB) == 3 * GiB);
     }
     if (fails == 0) std::printf("ds4 prompt / memory rules: ok\n");
     return fails == 0 ? 0 : 1;

@@ -4,7 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
-using namespace strata::kernels;
+using namespace maya::kernels;
 int main(){
  int checks=0;
  for(auto mode:{RopeScalingType::None,RopeScalingType::Linear,RopeScalingType::YaRN}){

@@ -1,13 +1,16 @@
 // src/ds4/ds4_iq_cpu.cpp - a GGUF's low-bit experts on the CPU lane (see ds4_gguf_cpu.hpp): the GLM CPU lane's native
 // experts (src/kernels/cpu/native_expert.cpp), whose arithmetic is ggml-cpu's - and for IQ3_XXS / IQ3_S (Maya-S's
-// down, Maya-M's gate / up / down), the IQ2s and IQ4_XS rows of our own, the same numbers bit for bit, faster.
+// down, Maya-M's gate / up / down), the IQ2s and IQ4_XS rows of our own, the same numbers bit for bit, faster.  On a
+// CPU with AVX but not AVX2 (Sandy / Ivy Bridge) the IQ2_XXS / IQ2_S / IQ3_XXS / IQ3_S rows in 128-bit integer form,
+// from the call's token count where they time faster than ggml-cpu's dot (iq_rows_avx1).
 #include "ds4_gguf_cpu.hpp"
 #include "ds4_cpu_prepare_rows.hpp"
 
-#if defined(STRATA_NATIVE_EXPERTS)
-#include "strata/kernels/cpu/iq2v_rows.hpp"
-#include "strata/kernels/cpu/iq3v_rows.hpp"
-#include "strata/kernels/cpu/native_expert.hpp"
+#if defined(MAYA_NATIVE_EXPERTS)
+#include "maya/kernels/cpu/iq1v_rows.hpp"
+#include "maya/kernels/cpu/iq2v_rows.hpp"
+#include "maya/kernels/cpu/iq3v_rows.hpp"
+#include "maya/kernels/cpu/native_expert.hpp"
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -41,14 +44,16 @@
 #endif
 #if defined(IQ_X86) && (defined(__GNUC__) || defined(__clang__))
 #define IQ_AVX2 __attribute__((target("avx2,fma")))
+#define IQ_AVX1 __attribute__((target("avx,sse4.1,ssse3")))
 #else
 #define IQ_AVX2
+#define IQ_AVX1
 #endif
 
-namespace strata::ds4::gguf {
+namespace maya::ds4::gguf {
 
-#if defined(STRATA_NATIVE_EXPERTS)
-namespace kc = strata::kernels::cpu;
+#if defined(MAYA_NATIVE_EXPERTS)
+namespace kc = maya::kernels::cpu;
 namespace {
 kc::NativeFmt native(const IqCpu& f) {   // (the fields the rows read; no lookups)
     kc::NativeFmt n;
@@ -69,10 +74,11 @@ kc::NativeFmt native(const IqCpu& f) {   // (the fields the rows read; no lookup
 }
 
 // ---- what this CPU runs: AVX2 + FMA (the OS saving the YMM state), and AVX-512 F / BW + VBMI with BMI2 (the ZMM state);
-// x512: AVX-512 F / BW / VL / DQ with BMI2 (no VBMI: Skylake-SP Xeons too), pop512: and VPOPCNTDQ
+// x512: AVX-512 F / BW / VL / DQ with BMI2 (no VBMI: Skylake-SP Xeons too), pop512: and VPOPCNTDQ; avx1: AVX with
+// SSSE3 and SSE4.1 and the YMM state, without AVX2 / FMA (Sandy / Ivy Bridge: iq_rows_avx1)
 struct IqCpuIsa {
-    bool avx2 = false, w512 = false, bmi2 = false, f16c = false, x512 = false, pop512 = false;
-    bool vnni256 = false, z512 = false;   // AVX-VNNI; AVX-512 F BW VL DQ VBMI BITALG VNNI (IQ2_XXS's 512-bit form)
+    bool avx2 = false, w512 = false, bmi2 = false, f16c = false, x512 = false, pop512 = false, avx1 = false;
+    bool vnni256 = false, vnni512 = false, z512 = false;   // AVX-VNNI; AVX-512 F BW VL DQ VNNI + BMI2; + VBMI BITALG
 };
 IqCpuIsa iq_isa() {
     IqCpuIsa c;
@@ -90,7 +96,8 @@ IqCpuIsa iq_isa() {
     cpuid(0, 0);
     if (r[0] < 7) return c;
     cpuid(1, 0);
-    if (!((r[2] >> 12) & 1u) || !((r[2] >> 27) & 1u) || !((r[2] >> 28) & 1u)) return c;   // FMA, OSXSAVE, AVX
+    if (!((r[2] >> 27) & 1u) || !((r[2] >> 28) & 1u)) return c;   // OSXSAVE, AVX
+    const bool fma = (r[2] >> 12) & 1u, sse41_ssse3 = ((r[2] >> 19) & 1u) && ((r[2] >> 9) & 1u);
     const bool f16c = (r[2] >> 29) & 1u;
 #if defined(_MSC_VER)
     const unsigned long long xcr0 = _xgetbv(0);
@@ -101,7 +108,8 @@ IqCpuIsa iq_isa() {
 #endif
     if ((xcr0 & 0x6) != 0x6) return c;
     cpuid(7, 0);
-    c.avx2 = (r[1] >> 5) & 1u;
+    c.avx2 = fma && ((r[1] >> 5) & 1u);   // (with FMA, as before)
+    c.avx1 = !c.avx2 && sse41_ssse3;
     c.bmi2 = (r[1] >> 8) & 1u;
     c.f16c = f16c && c.avx2;   // (IQ1_S's rows: every FMA3 CPU has it)
     c.w512 = c.avx2 && (xcr0 & 0xE6) == 0xE6 && ((r[1] >> 16) & 1u) && ((r[1] >> 30) & 1u) && ((r[2] >> 1) & 1u) &&
@@ -109,7 +117,8 @@ IqCpuIsa iq_isa() {
     c.x512 = c.avx2 && (xcr0 & 0xE6) == 0xE6 && ((r[1] >> 16) & 1u) && ((r[1] >> 17) & 1u) && ((r[1] >> 30) & 1u) &&
              ((r[1] >> 31) & 1u) && ((r[1] >> 8) & 1u);   // AVX-512 F, DQ, BW, VL; BMI2
     c.pop512 = c.x512 && ((r[2] >> 14) & 1u);              // AVX-512 VPOPCNTDQ
-    c.z512 = c.x512 && c.w512 && ((r[2] >> 12) & 1u) && ((r[2] >> 11) & 1u);   // and VBMI, BITALG, VNNI
+    c.vnni512 = c.x512 && ((r[2] >> 11) & 1u);             // AVX-512 F, DQ, BW, VL, VNNI; BMI2
+    c.z512 = c.vnni512 && c.w512 && ((r[2] >> 12) & 1u);   // and VBMI, BITALG
     cpuid(7, 1);
     c.vnni256 = c.avx2 && ((r[0] >> 4) & 1u);              // AVX-VNNI
 #endif
@@ -257,6 +266,22 @@ bool g_gather18 = false, g_gather21 = false;   // the IQ3_XXS / IQ3_S grids by v
 // (vpmaddubsw takes u8 x s8), the same integers as ggml's |grid| x signed q8
 alignas(64) uint64_t g_ct2x[256 * 128];
 bool g_ct16 = false;   // (own(): if faster here)
+// the AVX1 rows' constants as table loads (Ivy Bridge issues its vector shuffles on one port only; a broadcast is a
+// vmovd and two of them, a sign expansion a broadcast and a pshufb): a scale's 8 int16 lanes 2 s + 1, and an explicit
+// 8-bit sign mask's 8 bytes of -1 / +1 (IQ2_S, IQ3_S).  The rows' integer products and sums are unchanged, so are the
+// bits.  One thread on a Xeon E5-2697 v2, ns a row and token at 1 / 2 / 4 tokens: IQ2_S -10% / -9% / -8%, IQ3_S
+// -3% / -5% / -3%, IQ2_XXS and IQ3_XXS -1% to -3%
+alignas(16) int16_t g_c16[16][8];
+alignas(64) uint64_t g_sg8[256];
+void build_avx1_tabs() {
+    for (int c = 0; c < 16; ++c)
+        for (int j = 0; j < 8; ++j) g_c16[c][j] = (int16_t) (2 * c + 1);
+    for (int m = 0; m < 256; ++m) {
+        uint64_t v = 0;
+        for (int j = 0; j < 8; ++j) v |= (uint64_t) (((m >> j) & 1) ? 0xFFu : 0x01u) << (8 * j);
+        g_sg8[m] = v;
+    }
+}
 void build_ct2x() {
     for (int g = 0; g < 256; ++g)
         for (int i = 0; i < 128; ++i) {
@@ -505,7 +530,7 @@ IQ_AVX2 void q4x_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_K
         for (int t = 0; t < NT; ++t) out[t][r - r0] = 0.125f * hsum_ggml(accf[t]);
     }
 }
-// the form's second-generation rows (strata/kernels/cpu/iq3v_rows.hpp) iq_cpu_q4x_ok took: 0 the rows above
+// the form's second-generation rows (maya/kernels/cpu/iq3v_rows.hpp) iq_cpu_q4x_ok took: 0 the rows above
 int g_q4xv = 0;
 // out[t][r - r0] for rows [r0, r1) of the form (rb = q4x_row_bytes(n)), 4 tokens a pass
 void q4x_rows_n(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
@@ -525,6 +550,163 @@ void q4x_rows_n(const uint8_t* w, size_t rb, int n, const void* const* act, int 
             case 3: q4x_rows_avx2<3>(w, rb, nb, y, o, r0, r1); break;
             default: q4x_rows_avx2<4>(w, rb, nb, y, o, r0, r1); break;
         }
+    }
+}
+
+// ---- iq_rows_avx2's rows for a CPU with AVX but not AVX2 (Sandy / Ivy Bridge): each 32-value chunk as two 128-bit
+// halves.
+// ggml-cpu's AVX dots for these types (built where AVX2 is not) sum the same exact int32 lanes - lanes 0-3 a chunk's
+// first 16 values, 4-7 its last 16 - then per block accumf + (d_x d_y) x lanes as a multiply and an add (no FMA on
+// these CPUs) and hsum_float_8; here likewise, with each chunk pair decoded once for every token of the call.  Checked
+// against ggml-cpu's own dot (own_check) like the AVX2 rows; taken from the call's token count where they time faster
+IQ_AVX1 inline float hsum_ggml1(__m256 x) {   // ggml's hsum_float_8 (AVX), the same additions in the same order
+    __m128 r = _mm256_extractf128_ps(x, 1);
+    r = _mm_add_ps(r, _mm256_castps256_ps128(x));
+    r = _mm_add_ps(r, _mm_movehl_ps(r, r));
+    r = _mm_add_ss(r, _mm_movehdup_ps(r));
+    return _mm_cvtss_f32(r);
+}
+IQ_AVX1 inline __m128i tab2(const uint64_t* t, unsigned a, unsigned b) {   // qwords t[a] t[b]
+    return _mm_set_epi64x((long long) t[b], (long long) t[a]);
+}
+IQ_AVX1 inline __m128i tab4d(const uint32_t* t, const unsigned* i) {   // dwords t[i[0]] .. t[i[3]]
+    return _mm_set_epi32((int) t[i[3]], (int) t[i[2]], (int) t[i[1]], (int) t[i[0]]);
+}
+IQ_AVX1 inline __m128i c16v(unsigned c) {   // 8 int16 lanes 2 c + 1 (c 0-15)
+    return _mm_load_si128((const __m128i*) g_c16[c]);
+}
+IQ_AVX1 inline __m128i sg16v(uint32_t m) {   // 16 explicit sign bits (the low 16 of m) -> 16 bytes of -1 / +1
+    return tab2(g_sg8, m & 255u, (m >> 8) & 255u);
+}
+template <int TY, int NT>
+IQ_AVX1 void iq_rows_avx1(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0,
+                          int r1) {
+    const bool ct = TY == 16 && g_ct16;
+    const __m128i k80 = _mm_set1_epi8((char) 0x80);
+    constexpr float K = TY == 18 ? 0.25f : TY == 21 ? 1.0f : 0.125f;
+    constexpr size_t BB = TY == 16 ? sizeof(block_iq2_xxs) : TY == 22 ? sizeof(block_iq2_s) :
+                          TY == 18 ? sizeof(block_iq3_xxs) : sizeof(block_iq3_s);
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* row = w + (size_t) r * rb;
+        __m256 accf[NT];
+        for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
+        for (int i = 0; i < nb; ++i) {
+            const uint8_t* blk = row + (size_t) i * BB;
+            __m128i sl[NT], sh[NT];   // (a block's int32 lanes 0-3 / 4-7)
+            for (int t = 0; t < NT; ++t) sl[t] = sh[t] = _mm_setzero_si128();
+            uint16_t dh;
+            std::memcpy(&dh, blk, 2);
+            for (int ib = 0; ib < QK_K / 32; ib += 2) {
+                __m128i g1l, g1h, g2l, g2h, s1l, s1h, s2l, s2h, c1l, c1h, c2l, c2h;
+                if (TY == 16) {   // IQ2_XXS
+                    const uint8_t* q = blk + 2 + 8 * ib;
+                    const uint32_t a0 = u32(q), a1 = u32(q + 4), b0 = u32(q + 8), b1 = u32(q + 12);
+                    if (ct) {   // (the signed grids from one table; s the 128 x pair sums, as the AVX2 rows)
+                        g1l = tab2(g_ct2x, (a0 & 255u) << 7 | (a1 & 127u), ((a0 >> 8) & 255u) << 7 | ((a1 >> 7) & 127u));
+                        g1h = tab2(g_ct2x, ((a0 >> 16) & 255u) << 7 | ((a1 >> 14) & 127u), (a0 >> 24) << 7 | ((a1 >> 21) & 127u));
+                        g2l = tab2(g_ct2x, (b0 & 255u) << 7 | (b1 & 127u), ((b0 >> 8) & 255u) << 7 | ((b1 >> 7) & 127u));
+                        g2h = tab2(g_ct2x, ((b0 >> 16) & 255u) << 7 | ((b1 >> 14) & 127u), (b0 >> 24) << 7 | ((b1 >> 21) & 127u));
+                        s1l = _mm_maddubs_epi16(k80, g1l);
+                        s1h = _mm_maddubs_epi16(k80, g1h);
+                        s2l = _mm_maddubs_epi16(k80, g2l);
+                        s2h = _mm_maddubs_epi16(k80, g2h);
+                    } else {
+                        g1l = tab2(iq2xxs_grid, a0 & 255u, (a0 >> 8) & 255u);
+                        g1h = tab2(iq2xxs_grid, (a0 >> 16) & 255u, a0 >> 24);
+                        g2l = tab2(iq2xxs_grid, b0 & 255u, (b0 >> 8) & 255u);
+                        g2h = tab2(iq2xxs_grid, (b0 >> 16) & 255u, b0 >> 24);
+                        s1l = tab2(g_ks64, a1 & 127u, (a1 >> 7) & 127u);
+                        s1h = tab2(g_ks64, (a1 >> 14) & 127u, (a1 >> 21) & 127u);
+                        s2l = tab2(g_ks64, b1 & 127u, (b1 >> 7) & 127u);
+                        s2h = tab2(g_ks64, (b1 >> 14) & 127u, (b1 >> 21) & 127u);
+                    }
+                    c1l = c1h = c16v(a1 >> 28);
+                    c2l = c2h = c16v(b1 >> 28);
+                } else if (TY == 22) {   // IQ2_S: 10-bit grid indices, explicit signs, a scale a 16 values
+                    const uint8_t* qs = blk + 2 + 4 * ib;
+                    const uint8_t* qh = blk + 2 + QK_K / 4;
+                    const uint8_t* sg = blk + 2 + QK_K / 8 + 4 * ib;
+                    const uint8_t* scl = blk + 2 + QK_K / 4 + QK_K / 32;
+                    const unsigned h0 = qh[ib], h1 = qh[ib + 1];
+                    g1l = tab2(iq2s_grid, qs[0] | ((h0 << 8) & 0x300u), qs[1] | ((h0 << 6) & 0x300u));
+                    g1h = tab2(iq2s_grid, qs[2] | ((h0 << 4) & 0x300u), qs[3] | ((h0 << 2) & 0x300u));
+                    g2l = tab2(iq2s_grid, qs[4] | ((h1 << 8) & 0x300u), qs[5] | ((h1 << 6) & 0x300u));
+                    g2h = tab2(iq2s_grid, qs[6] | ((h1 << 4) & 0x300u), qs[7] | ((h1 << 2) & 0x300u));
+                    const uint32_t m1 = u32(sg), m2 = u32(sg + 4);
+                    s1l = sg16v(m1);
+                    s1h = sg16v(m1 >> 16);
+                    s2l = sg16v(m2);
+                    s2h = sg16v(m2 >> 16);
+                    c1l = c16v(scl[ib] & 0xfu);
+                    c1h = c16v(scl[ib] >> 4);
+                    c2l = c16v(scl[ib + 1] & 0xfu);
+                    c2h = c16v(scl[ib + 1] >> 4);
+                } else if (TY == 18) {   // IQ3_XXS: 8 grid indices a chunk, then the chunks' sign / scale words
+                    const uint8_t* q3 = blk + 2 + 8 * ib;
+                    const uint8_t* gas = blk + 2 + QK_K / 4 + 4 * ib;
+                    unsigned ix[16];
+                    for (int k = 0; k < 16; ++k) ix[k] = q3[k];
+                    g1l = tab4d(iq3xxs_grid, ix);
+                    g1h = tab4d(iq3xxs_grid, ix + 4);
+                    g2l = tab4d(iq3xxs_grid, ix + 8);
+                    g2h = tab4d(iq3xxs_grid, ix + 12);
+                    const uint32_t a0 = u32(gas), a1 = u32(gas + 4);
+                    s1l = tab2(g_ks64, a0 & 127u, (a0 >> 7) & 127u);
+                    s1h = tab2(g_ks64, (a0 >> 14) & 127u, (a0 >> 21) & 127u);
+                    s2l = tab2(g_ks64, a1 & 127u, (a1 >> 7) & 127u);
+                    s2h = tab2(g_ks64, (a1 >> 14) & 127u, (a1 >> 21) & 127u);
+                    c1l = c1h = c16v(a0 >> 28);
+                    c2l = c2h = c16v(a1 >> 28);
+                } else {   // IQ3_S: 9-bit grid indices (qs | a bit of qh), explicit signs
+                    const uint8_t* qs = blk + 2 + 8 * ib;
+                    const uint8_t* qh = blk + 2 + QK_K / 4;
+                    const uint8_t* sg = blk + 2 + QK_K / 4 + QK_K / 32 + 4 * ib;
+                    const int sc = blk[2 + QK_K / 4 + QK_K / 32 + QK_K / 8 + ib / 2];
+                    const unsigned h0 = qh[ib], h1 = qh[ib + 1];
+                    unsigned ix[16];
+                    for (int k = 0; k < 8; ++k) {
+                        ix[k] = qs[k] | (((h0 >> k) & 1u) << 8);
+                        ix[8 + k] = qs[8 + k] | (((h1 >> k) & 1u) << 8);
+                    }
+                    g1l = tab4d(iq3s_grid, ix);
+                    g1h = tab4d(iq3s_grid, ix + 4);
+                    g2l = tab4d(iq3s_grid, ix + 8);
+                    g2h = tab4d(iq3s_grid, ix + 12);
+                    const uint32_t m1 = u32(sg), m2 = u32(sg + 4);
+                    s1l = sg16v(m1);
+                    s1h = sg16v(m1 >> 16);
+                    s2l = sg16v(m2);
+                    s2h = sg16v(m2 >> 16);
+                    c1l = c1h = c16v((unsigned) sc & 0xfu);
+                    c2l = c2h = c16v((unsigned) sc >> 4);
+                }
+                for (int t = 0; t < NT; ++t) {
+                    const int8_t* q8 = y[t][i].qs + 32 * ib;
+                    const __m128i q0 = _mm_loadu_si128((const __m128i*) q8), q1 = _mm_loadu_si128((const __m128i*) (q8 + 16));
+                    const __m128i q2 = _mm_loadu_si128((const __m128i*) (q8 + 32)), q3 = _mm_loadu_si128((const __m128i*) (q8 + 48));
+                    __m128i d1l, d1h, d2l, d2h;
+                    if (ct) {   // ((q8 + 128) x signed grid less 128 x the grid's pair sums)
+                        d1l = _mm_sub_epi16(_mm_maddubs_epi16(_mm_xor_si128(q0, k80), g1l), s1l);
+                        d1h = _mm_sub_epi16(_mm_maddubs_epi16(_mm_xor_si128(q1, k80), g1h), s1h);
+                        d2l = _mm_sub_epi16(_mm_maddubs_epi16(_mm_xor_si128(q2, k80), g2l), s2l);
+                        d2h = _mm_sub_epi16(_mm_maddubs_epi16(_mm_xor_si128(q3, k80), g2h), s2h);
+                    } else {
+                        d1l = _mm_maddubs_epi16(g1l, _mm_sign_epi8(q0, s1l));
+                        d1h = _mm_maddubs_epi16(g1h, _mm_sign_epi8(q1, s1h));
+                        d2l = _mm_maddubs_epi16(g2l, _mm_sign_epi8(q2, s2l));
+                        d2h = _mm_maddubs_epi16(g2h, _mm_sign_epi8(q3, s2h));
+                    }
+                    sl[t] = _mm_add_epi32(sl[t], _mm_add_epi32(_mm_madd_epi16(d1l, c1l), _mm_madd_epi16(d2l, c2l)));
+                    sh[t] = _mm_add_epi32(sh[t], _mm_add_epi32(_mm_madd_epi16(d1h, c1h), _mm_madd_epi16(d2h, c2h)));
+                }
+            }
+            const float dx = h2f(dh);
+            for (int t = 0; t < NT; ++t) {
+                const __m256 lanes = _mm256_cvtepi32_ps(_mm256_insertf128_si256(_mm256_castsi128_si256(sl[t]), sh[t], 1));
+                accf[t] = _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(dx * y[t][i].d), lanes), accf[t]);
+            }
+        }
+        for (int t = 0; t < NT; ++t) out[t][r - r0] = K * hsum_ggml1(accf[t]);
     }
 }
 
@@ -561,8 +743,9 @@ IQ_F16C void iq1s_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_
     const __m256i ca = _mm256_setr_epi8(0, 1, 0, 1, 0, 1, 0, 1, 2, 3, 2, 3, 2, 3, 2, 3, 4, 5, 4, 5, 4, 5, 4, 5, 6, 7, 6, 7, 6, 7, 6, 7);
     const __m256i cb = _mm256_add_epi8(ca, _mm256_set1_epi8(8));
     const __m256i mul = _mm256_setr_epi16(512, 64, 8, 1, 512, 64, 8, 1, 512, 64, 8, 1, 512, 64, 8, 1);
-    const __m256i m0e = _mm256_set1_epi16(0x0E00), k14 = _mm256_set1_epi16(14), k1 = _mm256_set1_epi16(1);
-    constexpr int S = 16;   // blocks a segment
+    const __m256i m0e = _mm256_set1_epi16(0x0E00), k_ones = _mm256_set1_epi8(1);
+    const __m128i k14 = _mm_set1_epi16(14), k1 = _mm_set1_epi16(1);
+    constexpr int S = 20;   // blocks a segment (1 pass for DeepSeek nb=20)
     // the tokens' bsums pair sums (chunk c: bsums[2c] + bsums[2c + 1], as ggml adds them), 8 int16 a block, once a call
     thread_local std::vector<int16_t> pbuf;
     pbuf.resize((size_t) 8 * NT * nb);
@@ -580,33 +763,8 @@ IQ_F16C void iq1s_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_
             acc1[t] = 0.0f;
         }
         alignas(32) uint16_t ix[S * 32];
-        alignas(32) int32_t s1[NT][S];
-        alignas(32) float dxs[S];
-        alignas(16) uint16_t dh[S];
         for (int i0 = 0; i0 < nb; i0 += S) {
             const int ns = nb - i0 < S ? nb - i0 : S;
-            for (int k = 0; k < S; ++k) dh[k] = k < ns ? x[i0 + k].d : 0;
-            _mm256_store_ps(dxs, _mm256_cvtph_ps(_mm_load_si128((const __m128i*) dh)));
-            _mm256_store_ps(dxs + 8, _mm256_cvtph_ps(_mm_load_si128((const __m128i*) (dh + 8))));
-            // sumi1 of 8 blocks: each one's signed scales (2 s + 1, negated by qh's bit 15) times its pair sums, two
-            // blocks a vector, the 8 sums by two hadd levels (lanes: blocks 0 2 4 6 | 1 3 5 7) - exact int32 either way
-            for (int k0 = 0; k0 < ns; k0 += 8) {
-                __m256i m[NT][4];
-                for (int p = 0; p < 4; ++p) {
-                    const int ka = std::min(i0 + k0 + 2 * p, nb - 1), kb = std::min(i0 + k0 + 2 * p + 1, nb - 1);
-                    const __m256i q = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((const __m128i*) x[ka].qh)),
-                                                              _mm_loadu_si128((const __m128i*) x[kb].qh), 1);
-                    const __m256i ls = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q, 11), k14), k1);
-                    const __m256i sl = _mm256_sign_epi16(ls, _mm256_or_si256(q, k1));
-                    for (int t = 0; t < NT; ++t)
-                        m[t][p] = _mm256_madd_epi16(sl, _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((const __m128i*) (P + 8 * (t * nb + ka)))),
-                                                                                _mm_loadu_si128((const __m128i*) (P + 8 * (t * nb + kb))), 1));
-                }
-                for (int t = 0; t < NT; ++t) {
-                    const __m256i h = _mm256_hadd_epi32(_mm256_hadd_epi32(m[t][0], m[t][1]), _mm256_hadd_epi32(m[t][2], m[t][3]));
-                    _mm256_store_si256((__m256i*) (s1[t] + k0), _mm256_permutevar8x32_epi32(h, _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7)));
-                }
-            }
             for (int k = 0; k < ns; ++k) {   // (stored: the table loads take them as address registers)
                 const block_iq1_s& b = x[i0 + k];
                 const __m256i h = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) b.qh));
@@ -619,11 +777,11 @@ IQ_F16C void iq1s_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_
             }
             for (int k = 0; k < ns; ++k) {
                 const int i = i0 + k;
-                // the chunks' 2 s + 1 in both halves of int32 lane c; chunk c's broadcast by one in-lane shuffle
-                const __m256i q2 = _mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*) x[i].qh));
-                const __m256i ls = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi32(q2, 11), _mm256_set1_epi32(14)), _mm256_set1_epi32(1));
-                const __m256i lsd = _mm256_or_si256(ls, _mm256_slli_epi32(ls, 16));
-                const __m256i L0 = _mm256_permute2x128_si256(lsd, lsd, 0x00), L1 = _mm256_permute2x128_si256(lsd, lsd, 0x11);
+                const __m128i qh = _mm_loadu_si128((const __m128i*) x[i].qh);
+                const __m128i ls16 = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(qh, 11), k14), k1);
+                const __m128i sl16 = _mm_sign_epi16(ls16, _mm_or_si128(qh, k1));
+                const __m256i L0 = _mm256_broadcastsi128_si256(_mm_unpacklo_epi16(ls16, ls16));
+                const __m256i L1 = _mm256_broadcastsi128_si256(_mm_unpackhi_epi16(ls16, ls16));
                 __m256i sumi[NT];
                 for (int t = 0; t < NT; ++t) sumi[t] = _mm256_setzero_si256();
 #pragma GCC unroll 4
@@ -631,22 +789,24 @@ IQ_F16C void iq1s_rows_avx2(const uint8_t* w, size_t rb, int nb, const block_q8_
                     const uint16_t* p = ix + 32 * k + 4 * ib;
                     const __m256i g1 = _mm256_set_epi64x(iq1s_grid[p[3]], iq1s_grid[p[2]], iq1s_grid[p[1]], iq1s_grid[p[0]]);
                     const __m256i g2 = _mm256_set_epi64x(iq1s_grid[p[7]], iq1s_grid[p[6]], iq1s_grid[p[5]], iq1s_grid[p[4]]);
-                    const __m256i a1 = _mm256_sign_epi8(g1, g1), a2 = _mm256_sign_epi8(g2, g2);   // (mul_add_epi8)
                     const __m256i Lh = ib < 4 ? L0 : L1;
                     const __m256i c1 = (ib & 2) ? _mm256_shuffle_epi32(Lh, 0xAA) : _mm256_shuffle_epi32(Lh, 0x00);
                     const __m256i c2 = (ib & 2) ? _mm256_shuffle_epi32(Lh, 0xFF) : _mm256_shuffle_epi32(Lh, 0x55);
                     for (int t = 0; t < NT; ++t) {
                         const int8_t* q8 = y[t][i].qs + 32 * ib;
-                        const __m256i d1 = _mm256_maddubs_epi16(a1, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) q8), g1));
-                        const __m256i d2 = _mm256_maddubs_epi16(a2, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) (q8 + 32)), g2));
+                        const __m256i d1 = _mm256_maddubs_epi16(k_ones, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) q8), g1));
+                        const __m256i d2 = _mm256_maddubs_epi16(k_ones, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i*) (q8 + 32)), g2));
                         sumi[t] = _mm256_add_epi32(sumi[t], _mm256_add_epi32(_mm256_madd_epi16(d1, c1), _mm256_madd_epi16(d2, c2)));
                     }
                 }
-                const float dx = dxs[k];
+                const float dx = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) x[i].d)));   // (_cvtsh_ss: not in MSVC)
                 for (int t = 0; t < NT; ++t) {
-                    const float d = y[t][i].d * dx;
+                    __m128i ps = _mm_madd_epi16(sl16, _mm_loadu_si128((const __m128i*) (P + 8 * (t * nb + i))));
+                    ps = _mm_add_epi32(ps, _mm_shuffle_epi32(ps, 0x4E));
+                    ps = _mm_add_epi32(ps, _mm_shuffle_epi32(ps, 0xB1));
+                    const float s1v = (float) _mm_cvtsi128_si32(ps), d = y[t][i].d * dx;
                     accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi[t]), accf[t]);
-                    acc1[t] = fa ? std::fma(d, (float) s1[t][k], acc1[t]) : acc1[t] + mul_exact(d, (float) s1[t][k]);
+                    acc1[t] = fa ? std::fma(d, s1v, acc1[t]) : acc1[t] + mul_exact(d, s1v);
                 }
             }
         }
@@ -826,14 +986,14 @@ bool g_iq1m_fma = true;   // IQ1_M's last step one FMA (gcc's build of ggml-cpu)
 #define IQX_POP 1
 #include "ds4_iq512_kern.inc"
 bool g_x512_18 = false;   // IQ3_XXS on these rows rather than the ones above (own())
-// IQ2_XXS's / IQ2_S's second-generation rows (strata/kernels/cpu/iq2v_rows.hpp): the form own() took (0: the rows
+// IQ2_XXS's / IQ2_S's second-generation rows (maya/kernels/cpu/iq2v_rows.hpp): the form own() took (0: the rows
 // above), and whether a call of several tokens takes it on an AVX-512 CPU too (else the native lane's AVX-512 rows)
 int g_iq2v = 0, g_iq2sv = 0;
 bool g_iq2v_multi = false, g_iq2sv_multi = false;
-// IQ3_XXS's / IQ4_XS's second-generation rows (strata/kernels/cpu/iq3v_rows.hpp): the form own() took (0: IQ3_XXS the
+// IQ3_XXS's / IQ4_XS's second-generation rows (maya/kernels/cpu/iq3v_rows.hpp): the form own() took (0: IQ3_XXS the
 // rows above, IQ4_XS the native lane's), and whether a call of several tokens takes it too (else those rows)
-int g_iq3v = 0, g_iq4v = 0;
-bool g_iq3v_multi = false, g_iq4v_multi = false;
+int g_iq3v = 0, g_iq3sv = 0, g_iq4v = 0;
+bool g_iq3v_multi = false, g_iq3sv_multi = false, g_iq4v_multi = false;
 
 template <int TY, int NT>
 void x512_pass(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0, int r1) {
@@ -921,6 +1081,15 @@ void iq_rows_n(const uint8_t* w, size_t rb, int n, const void* const* act, int n
                 continue;
             }
         }
+        if (!isa().avx2) {   // (AVX without AVX2: own() takes these rows only on such a CPU)
+            switch (c) {
+                case 1: iq_rows_avx1<TY, 1>(w, rb, nb, y, o, r0, r1); break;
+                case 2: iq_rows_avx1<TY, 2>(w, rb, nb, y, o, r0, r1); break;
+                case 3: iq_rows_avx1<TY, 3>(w, rb, nb, y, o, r0, r1); break;
+                default: iq_rows_avx1<TY, 4>(w, rb, nb, y, o, r0, r1); break;
+            }
+            continue;
+        }
         switch (c) {
             case 1: iq_rows_avx2<TY, 1>(w, rb, nb, y, o, r0, r1); break;
             case 2: iq_rows_avx2<TY, 2>(w, rb, nb, y, o, r0, r1); break;
@@ -967,7 +1136,10 @@ void own_rows(int type, const uint8_t* w, size_t rb, int n, const void* const* a
         if (g_x512_18) return x512_rows<18>(w, rb, n, act, nt, out, r0, r1);
         return iq_rows_n<18>(w, rb, n, act, nt, out, r0, r1);
     }
-    if (type == GGML_TYPE_IQ3_S) return iq_rows_n<21>(w, rb, n, act, nt, out, r0, r1);
+    if (type == GGML_TYPE_IQ3_S) {
+        if (g_iq3sv > 0 && (nt == 1 || g_iq3sv_multi)) return kc::iq3v::rows_iq3s(g_iq3sv, w, rb, n, act, nt, out, r0, r1);
+        return iq_rows_n<21>(w, rb, n, act, nt, out, r0, r1);
+    }
     if (type == GGML_TYPE_IQ4_XS) return kc::iq3v::rows_iq4xs(g_iq4v, w, rb, n, act, nt, out, r0, r1);
     if (type == GGML_TYPE_IQ1_S) return iq1s_rows_n(w, rb, n, act, nt, out, r0, r1);
     if (type == GGML_TYPE_IQ2_XS) return x512_rows<17>(w, rb, n, act, nt, out, r0, r1);
@@ -1143,10 +1315,12 @@ double time_variant(int type, int variant, int nt = 1, TvBuf* big = nullptr) {
     const bool keep = gflag != nullptr && *gflag;
     if (gflag != nullptr) *gflag = variant == 2;
     int* gv = type == GGML_TYPE_IQ2_XXS ? &g_iq2v : type == GGML_TYPE_IQ2_S ? &g_iq2sv :
-              type == GGML_TYPE_IQ3_XXS ? &g_iq3v : type == GGML_TYPE_IQ4_XS ? &g_iq4v : nullptr;
-    const int keep_v = gv != nullptr ? *gv : 0;   // (IQ2_XXS / IQ2_S / IQ3_XXS / IQ4_XS: variant 2 + v = the second-
+              type == GGML_TYPE_IQ3_XXS ? &g_iq3v : type == GGML_TYPE_IQ3_S ? &g_iq3sv :
+              type == GGML_TYPE_IQ4_XS ? &g_iq4v : nullptr;
+    const int keep_v = gv != nullptr ? *gv : 0;   // (IQ2_XXS / IQ2_S / IQ3_XXS / IQ3_S / IQ4_XS: variant 2 + v = the second-
     if (gv != nullptr) *gv = variant >= 3 ? variant - 2 : 0;   //  generation form v, for every call while timed)
-    bool* gm = type == GGML_TYPE_IQ3_XXS ? &g_iq3v_multi : type == GGML_TYPE_IQ4_XS ? &g_iq4v_multi : nullptr;
+    bool* gm = type == GGML_TYPE_IQ3_XXS ? &g_iq3v_multi : type == GGML_TYPE_IQ3_S ? &g_iq3sv_multi :
+               type == GGML_TYPE_IQ4_XS ? &g_iq4v_multi : nullptr;
     const bool keep_m = gm != nullptr && *gm;
     if (gm != nullptr) *gm = true;
     double best = 1e30;
@@ -1305,13 +1479,75 @@ bool own_iq4(int type, bool no_timing) {
 }
 #endif
 
+#if defined(IQ_X86)
+// (AVX without AVX2) own() for IQ3_XXS (k 0), IQ3_S (1), IQ2_XXS (2), IQ2_S (3): iq_rows_avx1, checked against
+// ggml-cpu's dot (IQ2_XXS in both forms), then timed against the native lane's rows - on such a CPU the 128-bit rows of
+// src/kernels/cpu/iq_avx1.cpp (bit for bit ggml-cpu's dot too), or ggml-cpu's dot for a type they lack - at 1, 2 and 4
+// tokens a call; ours from the first count where they are clearly faster (10 %),
+// as the AVX-512 rows' x512_from.  A row's decode is the same work at one token, so the gain is in the calls of
+// several (a prompt's CPU share, parallel conversations, a verify window).  DS4_IQ_OWN=1: ours from one token, untimed.
+int g_avx1_from[4] = {1 << 30, 1 << 30, 1 << 30, 1 << 30};
+bool own_avx1(int type, int k, int mode) {
+    static std::once_flag once[4];
+    static bool ok[4];
+    if (mode == 0) return false;
+    std::call_once(once[k], [&] {
+        const char* name = ggml_type_name((ggml_type) type);
+        const bool good = own_check(type);
+        bool good_ct = false;   // (IQ2_XXS: the signed grid from one table, as the AVX2 rows' second form)
+        if (k == 2) {
+            g_ct16 = true;
+            good_ct = own_check(type);
+            g_ct16 = false;
+        }
+        if (!good && !good_ct) {
+            std::fprintf(stderr, "ds4: CPU lane %s rows: the native lane's (ours on AVX differ from ggml-cpu's dot in this build)\n",
+                         name);
+            return;
+        }
+        if (mode == 1) {
+            if (k == 2) g_ct16 = !good;
+            g_avx1_from[k] = 1;
+            ok[k] = true;
+            return;
+        }
+        std::string times;
+        for (int nt : {1, 2, 4}) {
+            double tn = 1e30, tb = 1e30, tc = 1e30;
+            for (int it = 0; it < 5; ++it) {   // (in turns, the best of each, as own() does)
+                tn = std::min(tn, time_variant(type, 0, nt));
+                if (good) tb = std::min(tb, time_variant(type, 1, nt));
+                if (good_ct) tc = std::min(tc, time_variant(type, 2, nt));
+            }
+            char b[96];
+            std::snprintf(b, sizeof b, "%s%d: %.0f / %.0f us", times.empty() ? "" : ", ", nt, tn, std::min(tb, tc));
+            times += b;
+            if (std::min(tb, tc) < 0.9 * tn) {
+                g_avx1_from[k] = nt;
+                if (k == 2) g_ct16 = tc < tb;
+                ok[k] = true;
+                break;
+            }
+        }
+        if (ok[k])
+            std::fprintf(stderr, "ds4: CPU lane %s rows: ours (AVX) from %d token%s a call%s (native / ours by tokens: %s)\n",
+                         name, g_avx1_from[k], g_avx1_from[k] > 1 ? "s" : "", k == 2 && g_ct16 ? ", one table" : "",
+                         times.c_str());
+        else
+            std::fprintf(stderr, "ds4: CPU lane %s rows: the native lane's (ours on AVX no faster: %s)\n", name, times.c_str());
+    });
+    return ok[k];
+}
+#endif  // IQ_X86
+
 // our rows for this type, here: IQ3_XXS / IQ3_S on AVX2 or AVX-512 VBMI, IQ2_XXS / IQ2_S / IQ1_S on AVX2 - checked once
 // against ggml-cpu's dot (each variant), then the fastest of ours and the native lane's measured on this CPU (they
 // give the same bits, so the choice changes no answer).  DS4_IQ_OWN=0: the native lane's rows; =1: ours without
 // measuring (DS4_IQ_GATHER=1: the IQ3 grids by vpgatherdd); DS4_IQ_AVX2=1: our AVX2 rows on an AVX-512 CPU too.
 // IQ2_XS / IQ1_M (and IQ3_XXS with DS4_IQ512=1) on the AVX-512 rows without VBMI where x512_from says so, checked the
 // same way and not timed.  IQ2_XXS / IQ2_S / IQ3_XXS: also the second-generation forms (iq2v_rows.hpp, iq3v_rows.hpp)
-// in the same timing; IQ4_XS: those forms only (own_iq4), against the native lane's rows.
+// in the same timing; IQ4_XS: those forms only (own_iq4), against the native lane's rows.  On AVX without AVX2:
+// own_avx1.
 bool own(int type) {
 #if defined(IQ_X86)
     int k;
@@ -1338,8 +1574,10 @@ bool own(int type) {
         g_codes_ok = build_codes3();   // (the 512-bit rows' tables; without them those rows are not used)
         build_ks64();
         build_ct2x();
-        return mode != 0 && isa().avx2;
+        build_avx1_tabs();
+        return mode != 0 && (isa().avx2 || isa().avx1);
     }();
+    if (!isa().avx2) return isa().avx1 && k <= 3 && own_avx1(type, k, mode);   // (AVX without AVX2: the four IQ2 / IQ3)
     // (IQ2 on an AVX-512 CPU: timed against the GLM lane's AVX-512 rows like any native rows - on Sun's Zen 5 the
     //  blend form ran a lane call of IQ2_XXS 11 % faster at one thread, 6 % at 16; DS4_IQ_AVX2=0: the AVX-512 rows
     //  without timing, as before.  IQ1_S has no such rows)
@@ -1507,12 +1745,47 @@ bool own(int type) {
                     g_iq3v_multi = true;   // (the rows above differ from ggml-cpu's dot here: the form for every call)
                 }
             }
+        } else if (k == 1) {   // (IQ3_S: second-generation AVX-512 VBMI+VNNI nibble-vpermi2b form, checked & timed)
+            static const bool v_on = [] {   // (DS4_IQ3SV=0: disable second-generation IQ3_S form)
+                const char* e = std::getenv("DS4_IQ3SV");
+                return e == nullptr || std::atoi(e) != 0;
+            }();
+            bool vok1 = v_on && isa().z512;
+            if (vok1) {
+                g_iq3sv = 1;
+                g_iq3sv_multi = true;
+                vok1 = own_check(type);
+                g_iq3sv = 0;
+                g_iq3sv_multi = false;
+            }
+            double tv1 = 1e30;
+            if (vok1) {
+                for (int it = 0; it < 5; ++it) tv1 = std::min(tv1, time_variant(type, 3, nt, &big));
+                tv = tv1;
+            }
+            vrep += " v1 " + (vok1 ? std::to_string((int) tv1) : std::string("-"));
+            if (vok1 && tv < std::min(tb, tg)) {
+                g_iq3sv = 1;
+                const bool g2 = gflag != nullptr && *gflag;
+                if (g2 ? good_g : good) {
+                    double to4 = 1e30, tv4 = 1e30;
+                    for (int it = 0; it < 3; ++it) {
+                        to4 = std::min(to4, time_variant(type, g2 ? 2 : 1, 4, &big));
+                        tv4 = std::min(tv4, time_variant(type, 3, 4, &big));
+                    }
+                    g_iq3sv_multi = tv4 < to4;
+                    vrep += " | 4 tokens: before " + std::to_string((int) to4) + " us, v1 " + std::to_string((int) tv4) +
+                            " us";
+                } else {
+                    g_iq3sv_multi = true;
+                }
+            }
         }
         ok[k] = std::min(std::min(tb, tg), tv) < 0.9 * tn;
         if (std::getenv("DS4_IQ_VERBOSE") != nullptr)
             std::fprintf(stderr, "ds4: CPU lane %s rows (%d token%s): native %.0f us, ours %.0f us%s -> %s\n",
                          ggml_type_name((ggml_type) type), nt, nt > 1 ? "s" : "", tn, tb, ((gflag != nullptr ? std::string(" (second form: gather / one table ") + std::to_string((int) tg) + " us)" : std::string()) + vrep).c_str(),
-                         ok[k] ? ((k == 2 ? g_iq2v : k == 3 ? g_iq2sv : k == 0 ? g_iq3v : 0) > 0 ? (std::string("ours (v") + std::to_string(k == 2 ? g_iq2v : k == 3 ? g_iq2sv : g_iq3v) + ")").c_str() : gflag != nullptr && *gflag ? "ours (second form)" : "ours") : "native");
+                         ok[k] ? ((k == 2 ? g_iq2v : k == 3 ? g_iq2sv : k == 0 ? g_iq3v : k == 1 ? g_iq3sv : 0) > 0 ? (std::string("ours (v") + std::to_string(k == 2 ? g_iq2v : k == 3 ? g_iq2sv : k == 0 ? g_iq3v : g_iq3sv) + ")").c_str() : gflag != nullptr && *gflag ? "ours (second form)" : "ours") : "native");
     });
     return ok[k];
 #else
@@ -1530,6 +1803,8 @@ bool own_nt(int type, int nt) {
     if (type == GGML_TYPE_IQ1_S && !iq1_no_pdep() && !g_iq1_on.load(std::memory_order_relaxed)) return false;
 #if defined(IQ_X86)
     if (!own(type)) return false;
+    if (!isa().avx2) return nt >= g_avx1_from[type == GGML_TYPE_IQ3_XXS ? 0 : type == GGML_TYPE_IQ3_S ? 1 :
+                                               type == GGML_TYPE_IQ2_XXS ? 2 : 3];   // (own_avx1's threshold)
     if (type == GGML_TYPE_IQ4_XS && nt > 1 && !g_iq4v_multi) return false;   // (the native lane's multi-token rows)
     // (IQ2 on an AVX-512 CPU: ours for a decode's one token, where own() timed them; the AVX-512 multi-token rows
     //  keep the calls of several tokens)
@@ -1556,10 +1831,38 @@ bool iq_cpu_fmt(int tg, int td, int n_embd, int n_ff, IqCpu& f, std::string& err
     f.d_row = n.d_row;
     f.act_bytes = n.act_bytes;
     f.h_bytes = n.h_bytes;
+    if (n.gu_act == GGML_TYPE_Q8_K && n_embd % QK_K == 0) {
+        f.gu_blk = QK_K;
+        f.gu_blk_bytes = ggml_type_size(GGML_TYPE_Q8_K);
+    }
+    if (n.d_act == GGML_TYPE_Q8_K && n_ff % QK_K == 0) {
+        f.d_blk = QK_K;
+        f.d_blk_bytes = ggml_type_size(GGML_TYPE_Q8_K);
+    }
     return true;
 }
 
+#if defined(IQ_X86)
+struct FastIqCfg {
+    bool ok = false;
+    int fma = 0;
+};
+struct FastIq2Cfg {
+    bool ok1 = false;   // nt == 1
+    bool ok4 = false;   // nt in {2, 3, 4, 7, 8} (same pass count as iq2v::rows(3))
+    bool ok6 = false;   // nt in {5, 6} or nt >= 9 (fewer passes than iq2v::rows(3))
+};
+static const FastIqCfg& fast_iq1m_cfg();
+static const FastIqCfg& fast_iq1s_cfg();
+static const FastIq2Cfg& fast_iq2xxs_cfg();
+#endif
+
 void iq_cpu_prepare_rows(int type) {
+#if defined(IQ_X86)
+    if (type == GGML_TYPE_IQ1_M) (void) fast_iq1m_cfg();
+    else if (type == GGML_TYPE_IQ1_S) (void) fast_iq1s_cfg();
+    else if (type == GGML_TYPE_IQ2_XXS) (void) fast_iq2xxs_cfg();
+#endif
     // Keep all original checks and fallback decisions; only their first-use time moves to load.
     detail::prepare_cpu_rows(type, GGML_TYPE_IQ1_S, own_nt, kc::native_rows1_exact, kc::native_multi_rows_exact);
 }
@@ -1571,8 +1874,271 @@ void iq_cpu_quant(int act, const float* x, int k, void* dst) {
     kc::native_quant_act(n, x, dst);
 }
 
+#ifdef MAYA_LING_SWIGLU   // (maya-ling only: a negative limit = the post-SiLU clamp; no other engine builds this)
+// native_gu_rows_split has no post-SiLU clamp (and the shared kernel file stays as every other engine has it), so the
+// gate rows and the up rows are taken as plain dot products - native_down_rows_split on a copy of the format whose
+// "down" type, row bytes and length are the gate/up ones: the same exact rows (or ggml-cpu's dot) the split gate/up
+// reads - and the clamped epilogue runs here on the same values.
+static void gu_rows_post_clamp(const kc::NativeFmt& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,
+                        float* const* ff, int r0, int r1, float limit) {
+    if (r1 <= r0) return;
+    kc::NativeFmt d = f;
+    d.d_type = f.gu_type;
+    d.d_row = f.gu_row;
+    d.n_ff = f.n_embd;
+    const int nr = r1 - r0;
+    thread_local std::vector<float> buf;
+    thread_local std::vector<float*> go, uo;
+    buf.resize((size_t) 2 * nt * nr);
+    go.resize((size_t) nt);
+    uo.resize((size_t) nt);
+    for (int t = 0; t < nt; ++t) {
+        go[(size_t) t] = buf.data() + (size_t) t * nr;
+        uo[(size_t) t] = buf.data() + (size_t) (nt + t) * nr;
+    }
+    kc::native_down_rows_split(d, gate + (size_t) r0 * f.gu_row, act, nt, go.data(), 0, nr);
+    kc::native_down_rows_split(d, up + (size_t) r0 * f.gu_row, act, nt, uo.data(), 0, nr);
+    const float L = -limit;
+    for (int t = 0; t < nt; ++t)
+        for (int r = 0; r < nr; ++r) {
+            const float g = go[(size_t) t][r], u = uo[(size_t) t][r];
+            ff[t][r0 + r] = std::fmin(g / (1.f + std::exp(-g)), L) * std::fmin(std::fmax(u, -L), L);
+        }
+}
+#endif
+
+#if defined(IQ_X86)
+static bool iq1v_disabled_by_env(const char* name) {
+    const char* v = std::getenv(name);
+    if (v != nullptr && std::atoi(v) == 0) return true;
+    const char* own_e = std::getenv("DS4_IQ_OWN");
+    if (own_e != nullptr && std::atoi(own_e) == 0) return true;
+    const char* a2 = std::getenv("DS4_IQ_AVX2");
+    if (a2 != nullptr && std::atoi(a2) > 0) return true;
+    return false;
+}
+
+static bool iq1v_forced_by_env(const char* name) {
+    const char* v = std::getenv(name);
+    if (v != nullptr && std::atoi(v) != 0) return true;
+    const char* own_e = std::getenv("DS4_IQ_OWN");
+    if (own_e != nullptr && std::atoi(own_e) != 0) return true;
+    return false;
+}
+
+template <class Fn>
+static bool iq1v_check_exact(int type, Fn&& fn, int nt = 3) {
+    ggml_cpu_init();
+    constexpr int n = 2048, rows = 12;
+    const size_t rb = ggml_row_size((ggml_type) type, n), ab = ggml_row_size(GGML_TYPE_Q8_K, n);
+    std::vector<uint8_t> w((size_t) rows * rb), a((size_t) nt * ab);
+    uint32_t s = 0x13579bdfu + (uint32_t) type + (uint32_t) nt * 31u;
+    auto rnd = [&] { s = s * 1664525u + 1013904223u; return s; };
+    for (auto& b : w) b = (uint8_t) (rnd() >> 24);
+    const size_t bb = ggml_type_size((ggml_type) type);
+    for (size_t o = 0; o < w.size(); o += bb) {
+        const ggml_fp16_t d = ggml_fp32_to_fp16(0.002f + 0.01f * (float) (rnd() & 255u) / 255.0f);
+        if (type == GGML_TYPE_IQ1_M) {
+            for (int j = 0; j < 4; ++j) {
+                uint16_t sw;
+                std::memcpy(&sw, &w[o + 48 + 2 * j], 2);
+                sw = (uint16_t) ((sw & 0x0fffu) | (((unsigned) d >> (4 * j)) & 15u) << 12);
+                std::memcpy(&w[o + 48 + 2 * j], &sw, 2);
+            }
+        } else {
+            std::memcpy(&w[o], &d, 2);
+        }
+    }
+    std::vector<float> x(n);
+    std::vector<const void*> ap((size_t) nt);
+    for (int t = 0; t < nt; ++t) {
+        for (int i = 0; i < n; ++i) x[(size_t) i] = ((float) ((int) (rnd() & 255u) - 128)) * 0.05f;
+        ggml_get_type_traits_cpu(GGML_TYPE_Q8_K)->from_float(x.data(), a.data() + (size_t) t * ab, n);
+        if (t == nt - 1) {   // subnormal scale: distinguishes fused vs unfused final delta FMA (e.g. IQ1_M)
+            for (size_t o = 0; o < ab; o += ggml_type_size(GGML_TYPE_Q8_K)) {
+                float d;
+                std::memcpy(&d, a.data() + (size_t) t * ab + o, 4);
+                d = std::ldexp(d, -120);
+                std::memcpy(a.data() + (size_t) t * ab + o, &d, 4);
+            }
+        }
+        ap[(size_t) t] = a.data() + (size_t) t * ab;
+    }
+    std::vector<float> got((size_t) nt * rows, 0.0f);
+    std::vector<float*> op((size_t) nt);
+    for (int t = 0; t < nt; ++t) op[(size_t) t] = got.data() + (size_t) t * rows;
+    fn(w.data(), rb, n, ap.data(), nt, op.data(), 0, rows);
+    const auto dot = ggml_get_type_traits_cpu((ggml_type) type)->vec_dot;
+    for (int t = 0; t < nt; ++t)
+        for (int r = 0; r < rows; ++r) {
+            float want = 0.0f;
+            dot(n, &want, 0, w.data() + (size_t) r * rb, 0, ap[(size_t) t], 0, 1);
+            if (std::memcmp(&got[(size_t) t * rows + r], &want, 4) != 0) return false;
+        }
+    return true;
+}
+
+static const FastIqCfg& fast_iq1m_cfg() {
+    static const FastIqCfg cfg = [] {
+        FastIqCfg c;
+        if (iq1v_disabled_by_env("DS4_FAST_IQ1M")) return c;
+        if (!isa().vnni512 || !isa().bmi2 || !isa().f16c || pdep_slow_cpu() || !kc::iq1v::vnni_ok()) return c;
+        for (int fm : {0, 1}) {
+            if (iq1v_check_exact(GGML_TYPE_IQ1_M, [&](const uint8_t* w, size_t rb, int n, const void* const* ap,
+                                                      int nt, float* const* op, int r0, int r1) {
+                    kc::iq1v::iq1m_down(w, rb, n, ap, nt, op, r0, r1, fm != 0);
+                })) {
+                c.ok = true;
+                c.fma = fm;
+                return c;
+            }
+        }
+        return c;
+    }();
+    return cfg;
+}
+
+static const FastIqCfg& fast_iq1s_cfg() {
+    static const FastIqCfg cfg = [] {
+        FastIqCfg c;
+        if (iq1v_disabled_by_env("DS4_FAST_IQ1S") || iq1_no_pdep()) return c;
+        if (!isa().vnni512 || !isa().bmi2 || !isa().f16c || pdep_slow_cpu() || !kc::iq1v::vnni_ok()) return c;
+        for (int fm : {3, 0, 1, 2}) {
+            if (iq1v_check_exact(GGML_TYPE_IQ1_S, [&](const uint8_t* w, size_t rb, int n, const void* const* ap,
+                                                      int nt, float* const* op, int r0, int r1) {
+                    kc::iq1v::iq1s_down(w, rb, n, ap, nt, op, r0, r1, fm);
+                })) {
+                c.ok = true;
+                c.fma = fm;
+                return c;
+            }
+        }
+        return c;
+    }();
+    return cfg;
+}
+
+static const FastIq2Cfg& fast_iq2xxs_cfg() {
+    static const FastIq2Cfg cfg = [] {
+        FastIq2Cfg c;
+        if (iq1v_disabled_by_env("DS4_FAST_IQ2XXS")) return c;
+        if (!isa().z512 || !isa().f16c || !kc::iq1v::z512_ok()) return c;
+        auto down_fn = [](const uint8_t* w, size_t rb, int n, const void* const* ap, int nt, float* const* op,
+                          int r0, int r1) { kc::iq1v::iq2xxs_down(w, rb, n, ap, nt, op, r0, r1); };
+        for (int nt : {1, 3, 6})
+            if (!iq1v_check_exact(GGML_TYPE_IQ2_XXS, down_fn, nt)) return c;
+        if (iq1v_forced_by_env("DS4_FAST_IQ2XXS")) {
+            c.ok1 = c.ok4 = c.ok6 = true;
+            return c;
+        }
+        // DRAM-streaming timing gate against iq2v::rows(3) and native gate/up across 1, 4, and 6 tokens
+        // (same 64 MB streaming buffer model as own(), ensuring no regression on any AVX-512 host/compiler).
+        const char* v2e = std::getenv("DS4_IQ2V");
+        bool use_v3 = (v2e == nullptr || std::atoi(v2e) != 0);
+        if (use_v3) {
+            use_v3 = iq1v_check_exact(GGML_TYPE_IQ2_XXS, [](const uint8_t* w, size_t rb, int n, const void* const* ap,
+                                                            int nt, float* const* op, int r0, int r1) {
+                kc::iq2v::rows(3, w, rb, n, ap, nt, op, r0, r1);
+            });
+        }
+        TvBuf big(GGML_TYPE_IQ2_XXS, (size_t) 64 << 20);
+        const int n = tv_n(), rows = std::max(8, 32 * 4096 / n);
+        const size_t rb = ggml_row_size(GGML_TYPE_IQ2_XXS, n), ab = ggml_row_size(GGML_TYPE_Q8_K, n);
+        constexpr int kMaxNt = 6;
+        std::vector<uint8_t> a((size_t) kMaxNt * ab);
+        std::vector<float> x((size_t) n), y((size_t) kMaxNt * rows), gbuf((size_t) kMaxNt * rows),
+            ubuf((size_t) kMaxNt * rows);
+        const void* ap[kMaxNt];
+        float *yp[kMaxNt], *gp[kMaxNt], *up[kMaxNt];
+        uint32_t s = 12345u;
+        for (int t = 0; t < kMaxNt; ++t) {
+            for (auto& v : x) v = (float) ((int) ((s = s * 1664525u + 1013904223u) >> 16) - 32768) / 32768.0f;
+            ggml_get_type_traits_cpu(GGML_TYPE_Q8_K)->from_float(x.data(), a.data() + ab * (size_t) t, n);
+            ap[t] = a.data() + ab * (size_t) t;
+            yp[t] = y.data() + (size_t) rows * t;
+            gp[t] = gbuf.data() + (size_t) rows * t;
+            up[t] = ubuf.data() + (size_t) rows * t;
+        }
+        kc::NativeFmt nf;
+        std::string err;
+        const bool have_nat = kc::native_fmt(GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_XXS, n, QK_K, nf, err);
+        auto time_gu = [&](int mode, int nt) {
+            double best = 1e30;
+            for (int round = 0; round < 4; ++round) {
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int rep = 0; rep < 4; ++rep) {
+                    const uint8_t* w1 = big.next((size_t) rows);
+                    const uint8_t* w2 = big.next((size_t) rows);
+                    if (mode == 0) {
+                        kc::native_gu_rows_split(nf, w1, w2, ap, nt, yp, 0, rows,
+                                                 std::numeric_limits<float>::infinity());
+                    } else if (mode == 1) {
+                        kc::iq2v::rows(3, w1, rb, n, ap, nt, gp, 0, rows);
+                        kc::iq2v::rows(3, w2, rb, n, ap, nt, up, 0, rows);
+                        for (int t = 0; t < nt; ++t)
+                            for (int r = 0; r < rows; ++r) {
+                                const float g = gp[t][r];
+                                yp[t][r] = (g / (1.0f + std::exp(-g))) * up[t][r];
+                            }
+                    } else {
+                        kc::iq1v::iq2xxs_gate_up(w1, w2, rb, n, ap, nt, yp, 0, rows, 0.0f);
+                    }
+                }
+                const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                if (round > 0) best = std::min(best, us);
+            }
+            return best;
+        };
+        double tf[3] = {1e30, 1e30, 1e30}, tr[3] = {1e30, 1e30, 1e30};
+        const int nts[3] = {1, 4, 6};
+        for (int it = 0; it < 3; ++it) {
+            for (int k = 0; k < 3; ++k) {
+                const int nt = nts[k];
+                tf[k] = std::min(tf[k], time_gu(2, nt));
+                if (use_v3) tr[k] = std::min(tr[k], time_gu(1, nt));
+                if (have_nat) tr[k] = std::min(tr[k], time_gu(0, nt));
+            }
+        }
+        c.ok1 = tf[0] <= tr[0];
+        c.ok4 = tf[1] <= tr[1];
+        c.ok6 = tf[2] <= tr[2];
+        if (std::getenv("DS4_IQ_VERBOSE") != nullptr) {
+            std::fprintf(stderr,
+                         "ds4: CPU lane IQ2_XXS fast rows (us at 1 / 4 / 6 tokens): iq1v %.0f / %.0f / %.0f vs ref %.0f / %.0f / %.0f -> 1:%s 2-4:%s 5+:%s\n",
+                         tf[0], tf[1], tf[2], tr[0], tr[1], tr[2],
+                         c.ok1 ? "iq1v" : "ref", c.ok4 ? "iq1v" : "ref", c.ok6 ? "iq1v" : "ref");
+        }
+        return c;
+    }();
+    return cfg;
+}
+
+static bool fast_iq2xxs_use(int nt) {
+    const auto& c = fast_iq2xxs_cfg();
+    if (nt == 1) return c.ok1;
+    if (nt <= 4 || nt == 7 || nt == 8) return c.ok4;
+    return c.ok6;
+}
+#endif
+
 void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, const void* const* act, int nt,
                     float* const* ff, int r0, int r1, float limit) {
+#if defined(IQ_X86) && !defined(MAYA_LING_SWIGLU)
+    if (r1 > r0 && nt > 0) {
+        if (f.tg == GGML_TYPE_IQ1_M && fast_iq1m_cfg().ok) {
+            kc::iq1v::iq1m_gate_up(gate, up, f.gu_row, f.n_embd, act, nt, ff, r0, r1, limit, fast_iq1m_cfg().fma != 0);
+            return;
+        }
+        if (f.tg == GGML_TYPE_IQ1_S && fast_iq1s_cfg().ok) {
+            kc::iq1v::iq1s_gate_up(gate, up, f.gu_row, f.n_embd, act, nt, ff, r0, r1, limit, fast_iq1s_cfg().fma);
+            return;
+        }
+        if (f.tg == GGML_TYPE_IQ2_XXS && fast_iq2xxs_use(nt)) {
+            kc::iq1v::iq2xxs_gate_up(gate, up, f.gu_row, f.n_embd, act, nt, ff, r0, r1, limit);
+            return;
+        }
+    }
+#endif
     if (r1 > r0 && own_nt(f.tg, nt)) {   // (native_gu_rows_split's epilogue, on the same values)
         const int nr = r1 - r0;
         thread_local std::vector<float> buf;
@@ -1589,6 +2155,13 @@ void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, cons
         for (int t = 0; t < nt; ++t)
             for (int r = 0; r < nr; ++r) {
                 float g = go[(size_t) t][r], u = uo[(size_t) t][r];
+#ifdef MAYA_LING_SWIGLU   // (maya-ling only: the post-SiLU clamp)
+                if (limit < 0.0f) {
+                    const float L = -limit;
+                    ff[t][r0 + r] = std::fmin(g / (1.f + std::exp(-g)), L) * std::fmin(std::fmax(u, -L), L);
+                    continue;
+                }
+#endif
                 if (limit > 0.0f) {
                     g = std::fmin(g, limit);
                     u = std::fmin(std::fmax(u, -limit), limit);
@@ -1597,11 +2170,33 @@ void iq_cpu_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, cons
             }
         return;
     }
+#ifdef MAYA_LING_SWIGLU   // (maya-ling only)
+    if (limit < 0.0f) {
+        gu_rows_post_clamp(native(f), gate, up, act, nt, ff, r0, r1, limit);
+        return;
+    }
+#endif
     kc::native_gu_rows_split(native(f), gate, up, act, nt, ff, r0, r1,
                              limit > 0.0f ? limit : std::numeric_limits<float>::infinity());
 }
 
 void iq_cpu_down(const IqCpu& f, const uint8_t* down, const void* const* hq, int nt, float* const* out, int r0, int r1) {
+#if defined(IQ_X86)
+    if (r1 > r0 && nt > 0) {
+        if (f.td == GGML_TYPE_IQ1_M && fast_iq1m_cfg().ok) {
+            kc::iq1v::iq1m_down(down, f.d_row, f.n_ff, hq, nt, out, r0, r1, fast_iq1m_cfg().fma != 0);
+            return;
+        }
+        if (f.td == GGML_TYPE_IQ1_S && fast_iq1s_cfg().ok) {
+            kc::iq1v::iq1s_down(down, f.d_row, f.n_ff, hq, nt, out, r0, r1, fast_iq1s_cfg().fma);
+            return;
+        }
+        if (f.td == GGML_TYPE_IQ2_XXS && fast_iq2xxs_use(nt)) {
+            kc::iq1v::iq2xxs_down(down, f.d_row, f.n_ff, hq, nt, out, r0, r1);
+            return;
+        }
+    }
+#endif
     if (r1 > r0 && own_nt(f.td, nt)) {
         thread_local std::vector<float*> o;
         o.resize((size_t) nt);
@@ -1677,6 +2272,13 @@ void iq_cpu_q4x_gate_up(const IqCpu& f, const uint8_t* gate, const uint8_t* up, 
     for (int t = 0; t < nt; ++t)   // (iq_cpu_gate_up's epilogue, on the same values)
         for (int r = 0; r < nr; ++r) {
             float g = go[(size_t) t][r], u = uo[(size_t) t][r];
+#ifdef MAYA_LING_SWIGLU   // (maya-ling only: the post-SiLU clamp)
+            if (limit < 0.0f) {
+                const float L = -limit;
+                ff[t][r0 + r] = std::fmin(g / (1.f + std::exp(-g)), L) * std::fmin(std::fmax(u, -L), L);
+                continue;
+            }
+#endif
             if (limit > 0.0f) {
                 g = std::fmin(g, limit);
                 u = std::fmin(std::fmax(u, -limit), limit);
@@ -1753,7 +2355,7 @@ bool dense_requant(const uint8_t* q8, int n, int k, int type, std::vector<uint8_
 }
 #else
 bool iq_cpu_fmt(int, int, int, int, IqCpu&, std::string& err) {
-    err = "this build has no ggml-cpu (STRATA_NATIVE_EXPERTS=OFF): the low-bit experts' CPU lane is not in it";
+    err = "this build has no ggml-cpu (MAYA_NATIVE_EXPERTS=OFF): the low-bit experts' CPU lane is not in it";
     return false;
 }
 void iq_cpu_prepare_rows(int) {}
@@ -1773,9 +2375,9 @@ void iq_cpu_rows(int, const uint8_t*, size_t, int, const void* const*, int, floa
 bool iq_cpu_own_rows(int) { return false; }
 void iq_cpu_iq1s_rows(bool) {}
 bool dense_requant(const uint8_t*, int, int, int, std::vector<uint8_t>&, std::string& err) {
-    err = "this build has no ggml (STRATA_NATIVE_EXPERTS=OFF)";
+    err = "this build has no ggml (MAYA_NATIVE_EXPERTS=OFF)";
     return false;
 }
 #endif
 
-}  // namespace strata::ds4::gguf
+}  // namespace maya::ds4::gguf

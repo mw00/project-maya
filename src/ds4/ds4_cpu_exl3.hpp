@@ -11,7 +11,7 @@
 // which wait for nothing but their own node's step 0: every claimed job runs on some thread, so the batch always ends.
 #pragma once
 
-#include "strata/kernels/cpu/exl3_cpu.hpp"
+#include "maya/kernels/cpu/exl3_cpu.hpp"
 #include "ds4_pool.hpp"
 
 #include <atomic>
@@ -21,7 +21,7 @@
 #include <functional>
 #include <memory>
 
-namespace strata::ds4 {
+namespace maya::ds4 {
 
 /// One expert of a window for n of its tokens: the CPU lane's rows slot0 .. slot0 + n - 1.  src[r]: a GGUF expert's
 /// matrix r in a RAM store slot (--ssd-cache) for this call, else null (where the layer has it)
@@ -37,11 +37,12 @@ struct Exl3Lane {
     float lim = 0.0f;                       // the SwiGLU's clamp (0: none)
     float* xh = nullptr;     // [NH][slots][2][E]
     float* xsb = nullptr;    // [NH][slots][2][E / 128]
-    float* acc = nullptr;    // [NH][slots][2][E / 256][FF / NH]
+    float* acc = nullptr;    // [NH][slots][2][E / 256][largest part's FF]
     float* xhd = nullptr;    // [slots][FF]
     float* xsd = nullptr;    // [slots][FF / 128]
     float* accd = nullptr;   // [NH][slots][FF / 128][E / NH]
     float* yd = nullptr;     // [slots][E]: the outputs
+    int ff_off[4] = {}, ff_n[4] = {}, ff_stride = 0;   // whole 128-column bands on each node
     std::unique_ptr<std::atomic<int>[]> cnt;   // flow: [NH][slots] step 0, [slots] step 1, [NH][slots] step 2
     void alloc_counters(int max_nh) { cnt.reset(new std::atomic<int>[(size_t) (2 * max_nh + 1) * (size_t) slots]); }
     // DS4_CPU_SPLIT_COLS: the threads a node's batch runs on (its pool's, the caller's included on node 0's), from
@@ -85,7 +86,7 @@ inline int exl3_split_runs(int jobs, int threads, int bands) {
 template <class Part, class Nodes, class Phase>
 void exl3_experts_cols(const Exl3Lane& c, const float* x, size_t ldx, const LaneEnt* ents, int ne, const Part& part,
                        const Nodes& nodes, const Phase& phase, bool flow, int R0, int R2) {
-    namespace kc = strata::kernels::cpu;
+    namespace kc = maya::kernels::cpu;
     const int E = c.E, FF = c.FF, NH = c.NH, S = c.slots, FFh = FF / NH, Eh = E / NH, GQ = E / 256, DQ = FF / 128;
     const int GB = FFh / 128, DB = Eh / 128, EB = E / 128, FB = FF / 128;
     const int CG = 128 * (GB / R0), CD = 128 * (DB / R2);   // a run's columns
@@ -245,14 +246,16 @@ void exl3_experts_cols(const Exl3Lane& c, const float* x, size_t ldx, const Lane
 template <class Part, class Nodes, class Phase>
 void exl3_experts(const Exl3Lane& c, const float* x, size_t ldx, const LaneEnt* ents, int ne, const Part& part,
                   const Nodes& nodes, const Phase& phase, bool flow) {
-    if (c.split_w > 1) {
+    if (c.split_w > 1 && c.FF % (c.NH * 128) == 0) {
         const int R0 = exl3_split_runs(ne * 2 * (c.E / 256), c.split_w, c.FF / c.NH / 128);
         const int R2 = exl3_split_runs(ne * (c.FF / 128), c.split_w, c.E / c.NH / 128);
         if (R0 > 1 || R2 > 1) return exl3_experts_cols(c, x, ldx, ents, ne, part, nodes, phase, flow, R0, R2);
     }
-    namespace kc = strata::kernels::cpu;
-    const int E = c.E, FF = c.FF, NH = c.NH, S = c.slots, FFh = FF / NH, Eh = E / NH, GQ = E / 256, DQ = FF / 128;
+    namespace kc = maya::kernels::cpu;
+    const int E = c.E, FF = c.FF, NH = c.NH, S = c.slots, FFh = c.ff_stride, Eh = E / NH, GQ = E / 256, DQ = FF / 128;
     const int GB = FFh / 128, DB = Eh / 128, EB = E / 128, FB = FF / 128;
+    int total_bands = 0;
+    for (int X = 0; X < NH; ++X) total_bands += c.ff_n[X] / 128;
     const float lim = c.lim;
     auto xh = [&](int X, int sl, int r) { return c.xh + ((size_t) (X * S + sl) * 2 + r) * E; };
     auto xsb = [&](int X, int sl, int r) { return c.xsb + ((size_t) (X * S + sl) * 2 + r) * EB; };
@@ -282,6 +285,7 @@ void exl3_experts(const Exl3Lane& c, const float* x, size_t ldx, const LaneEnt* 
     auto step1 = [&](int X, int j) {
         const LaneEnt& en = ents[j / GB];
         const int b = j % GB;
+        if (b >= c.ff_n[X] / 128) return;
         const kc::Exl3Part pg = part(en.e, X, 0), pu = part(en.e, X, 1), pd = part(en.e, X, 2);
         for (int i = 0; i < en.n; ++i) {
             const int sl = en.slot0 + i;
@@ -304,7 +308,7 @@ void exl3_experts(const Exl3Lane& c, const float* x, size_t ldx, const LaneEnt* 
                 }
                 hb[cc] = gv / (1.0f + std::exp(-gv)) * uv;
             }
-            const int gb = X * GB + b;
+            const int gb = c.ff_off[X] / 128 + b;
             xsd(sl)[gb] = kc::exl3_cpu_prepare_block(pd.suh + gb * 128, hb, xhd(sl) + gb * 128);
         }
     };
@@ -376,12 +380,12 @@ void exl3_experts(const Exl3Lane& c, const float* x, size_t ldx, const LaneEnt* 
             if (j < J1) {
                 until(c0(X, j / GB), 2 * GQ);
                 step1(X, j);
-                c1(j / GB).fetch_add(1, std::memory_order_release);
+                if (j % GB < c.ff_n[X] / 128) c1(j / GB).fetch_add(1, std::memory_order_release);
                 return;
             }
             j -= J1;
             if (j < J2) {
-                until(c1(j / DQ), NH * GB);
+                until(c1(j / DQ), total_bands);
                 step2(X, j);
                 c2(X, j / DQ).fetch_add(1, std::memory_order_release);
                 return;
@@ -393,4 +397,4 @@ void exl3_experts(const Exl3Lane& c, const float* x, size_t ldx, const LaneEnt* 
     nodes(J0 + J1 + J2 + J3, f, -1);
 }
 
-}  // namespace strata::ds4
+}  // namespace maya::ds4

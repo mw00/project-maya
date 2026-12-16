@@ -5,7 +5,7 @@
 //   ds4_cpu_split_test [--small] [--threads N,N,...]
 //
 // DeepSeek-V4.1-Flash's geometry (5120 -> 2304 -> 5120; --small 1280 -> 768 -> 1280 for a slow CPU), random trellis
-// words for K 2 (k2 4) and K 2.5 (k2 5), one and two NUMA parts (a pool a part, node 0's caller helping as the engine's
+// words for K 2 (k2 4) and K 2.5 (k2 5), one, two and four NUMA parts (a pool a part, node 0's caller helping as the engine's
 // service thread does), 1, 2, 3 and 6 entries of one token each (decode), of 1-3 tokens and of 4-8 tokens (verify
 // windows; the wider one's first entry 8 tokens, the kernels' widest call, the others 4 + i % 5, so a cut call of one or
 // two entries reaches the kernels' N >= 4 and N = 8 code too), several thread counts (1, 2, 5, 16, 30 by default).
@@ -33,10 +33,10 @@
 #include <string>
 #include <vector>
 
-namespace kc = strata::kernels::cpu;
-using strata::ds4::Exl3Lane;
-using strata::ds4::LaneEnt;
-using strata::ds4::Pool;
+namespace kc = maya::kernels::cpu;
+using maya::ds4::Exl3Lane;
+using maya::ds4::LaneEnt;
+using maya::ds4::Pool;
 
 static int g_fail = 0;
 
@@ -71,7 +71,7 @@ static void test_runs() {
         {20, 30, 9, 3},      // two parts' gate / up (9 bands): 1 round of 20 -> 2 of a third (ideal 0.67)
     };
     for (const C& c : cs) {
-        const int got = strata::ds4::exl3_split_runs(c.jobs, c.threads, c.bands);
+        const int got = maya::ds4::exl3_split_runs(c.jobs, c.threads, c.bands);
         expect(got == c.want, "exl3_split_runs(" + std::to_string(c.jobs) + ", " + std::to_string(c.threads) + ", " +
                                   std::to_string(c.bands) + ") = " + std::to_string(got) + ", want " +
                                   std::to_string(c.want));
@@ -80,8 +80,8 @@ static void test_runs() {
     for (int w = 1; w <= 64; ++w)
         for (int j = 1; j <= 300; ++j)
             for (int b : {1, 2, 7, 9, 18, 20, 40}) {
-                const int s = strata::ds4::exl3_split_runs(j, w, b);
-                if (s < 1 || b % s != 0 || (s > 1 && (long) j * s > (long) strata::ds4::kSplitJobs * w)) {
+                const int s = maya::ds4::exl3_split_runs(j, w, b);
+                if (s < 1 || b % s != 0 || (s > 1 && (long) j * s > (long) maya::ds4::kSplitJobs * w)) {
                     expect(false, "exl3_split_runs(" + std::to_string(j) + ", " + std::to_string(w) + ", " +
                                       std::to_string(b) + ") = " + std::to_string(s) + ": not a divisor or too many");
                     return;
@@ -124,21 +124,54 @@ int main(int argc, char** argv) {
     std::normal_distribution<float> nd(0.0f, 0.5f);
     std::vector<float> x((size_t) kWin * E);
     for (auto& v : x) v = nd(rs);
-    auto scale = [&] { return (uint16_t) (0x3800 + (rs() % 0x0800)); };   // FP16 0.5 .. 1.0
 
     long cases = 0, cut_gu = 0, cut_dn = 0, differ = 0;
     for (const int k2 : {4, 5}) {
-        for (const int NH : {1, 2}) {
-            const int FFh = FF / NH, Eh = E / NH, GQ = E / 256, DQ = FF / 128, GB = FFh / 128, DB = Eh / 128;
+        std::vector<float> whole_output;
+        for (const int NH : {1, 2, 4}) {
+            if (small && NH == 4) continue;
+            const int FFh = (FF / 128 + NH - 1) / NH * 128, Eh = E / NH, GQ = E / 256, DQ = FF / 128, GB = FFh / 128, DB = Eh / 128;
             // [expert][part]: gate | up | down trellis words; the scales as the engine's (suh whole, svh a part's)
             const size_t w_gu = (size_t) (E / 16) * (FFh / 16) * 4 * k2, w_d = (size_t) (FF / 16) * (Eh / 16) * 4 * k2;
             const size_t w_part = 2 * w_gu + w_d;
             std::vector<uint32_t> tr((size_t) kExp * NH * w_part);
-            for (auto& w : tr) w = (uint32_t) rs();
+            const size_t full_gu = (size_t) (E / 16) * (FF / 16) * 4 * k2;
+            const size_t full_d = (size_t) (FF / 16) * (E / 16) * 4 * k2;
+            std::vector<uint32_t> full((size_t) kExp * (2 * full_gu + full_d));
+            std::mt19937 wr(71 + k2);
+            for (auto& w : full) w = (uint32_t) wr();
+            for (int e = 0; e < kExp; ++e)
+                for (int X = 0, first = 0; X < NH; ++X) {
+                    const int fn = (FF / 128 / NH + ((FF / 128) % NH > X ? 1 : 0)) * 128;
+                    for (int r = 0; r < 3; ++r) {
+                        const int k = r < 2 ? E : FF, n = r < 2 ? fn : Eh;
+                        const int off = r < 2 ? first : X * Eh, full_n = r < 2 ? FF : E;
+                        const size_t src = (size_t) e * (2 * full_gu + full_d) + (size_t) std::min(r, 2) * full_gu;
+                        const size_t dst = ((size_t) e * NH + X) * w_part + (size_t) std::min(r, 2) * w_gu;
+                        for (int row = 0; row < k / 16; ++row)
+                            std::copy_n(full.data() + src + ((size_t) row * (full_n / 16) + off / 16) * 4 * k2,
+                                        (size_t) (n / 16) * 4 * k2,
+                                        tr.data() + dst + (size_t) row * (n / 16) * 4 * k2);
+                    }
+                    first += fn;
+                }
             std::vector<uint16_t> suh_gu((size_t) kExp * 2 * E), svh_gu((size_t) kExp * NH * 2 * FFh);
             std::vector<uint16_t> suh_d((size_t) kExp * FF), svh_d((size_t) kExp * NH * Eh);
-            for (auto* v : {&suh_gu, &svh_gu, &suh_d, &svh_d})
-                for (auto& s : *v) s = scale();
+            auto sc = [](int e, int r, int col) { return (uint16_t) (0x3800 + ((e * 211 + r * 397 + col * 17) % 0x800)); };
+            for (int e = 0; e < kExp; ++e) {
+                for (int r = 0; r < 2; ++r)
+                    for (int i = 0; i < E; ++i) suh_gu[((size_t) e * 2 + r) * E + i] = sc(e, r, i);
+                for (int i = 0; i < FF; ++i) suh_d[(size_t) e * FF + i] = sc(e, 2, i);
+                for (int X = 0, first = 0; X < NH; ++X) {
+                    const int fn = (FF / 128 / NH + ((FF / 128) % NH > X ? 1 : 0)) * 128;
+                    for (int r = 0; r < 2; ++r)
+                        for (int i = 0; i < fn; ++i)
+                            svh_gu[(((size_t) e * NH + X) * 2 + r) * FFh + i] = sc(e, r + 3, first + i);
+                    for (int i = 0; i < Eh; ++i)
+                        svh_d[((size_t) e * NH + X) * Eh + i] = sc(e, 5, X * Eh + i);
+                    first += fn;
+                }
+            }
             auto part = [&](int e, int X, int r) {
                 kc::Exl3Part p;
                 const uint32_t* b = tr.data() + ((size_t) e * NH + X) * w_part;
@@ -148,7 +181,7 @@ int main(int argc, char** argv) {
                     p.suh = suh_gu.data() + ((size_t) e * 2 + r) * E;
                     p.svh = svh_gu.data() + (((size_t) e * NH + X) * 2 + r) * FFh;
                     p.k = E;
-                    p.n = FFh;
+                    p.n = (FF / 128 / NH + ((FF / 128) % NH > X ? 1 : 0)) * 128;
                 } else {
                     p.trellis = b + 2 * w_gu;
                     p.suh = suh_d.data() + (size_t) e * FF;
@@ -165,6 +198,13 @@ int main(int argc, char** argv) {
             c.E = E;
             c.FF = FF;
             c.NH = NH;
+            c.ff_stride = FFh;
+            int first = 0;
+            for (int X = 0; X < NH; ++X) {
+                c.ff_off[X] = first;
+                c.ff_n[X] = (FF / 128 / NH + ((FF / 128) % NH > X ? 1 : 0)) * 128;
+                first += c.ff_n[X];
+            }
             c.slots = S;
             c.lim = 10.0f;
             c.xh = xh.data();
@@ -211,16 +251,26 @@ int main(int argc, char** argv) {
                             poison();
                             batches.clear();
                             c.split_w = split_w;
-                            strata::ds4::exl3_experts(c, x.data(), (size_t) E, ents.data(), ne, part, nodes, nophase, flow);
+                            maya::ds4::exl3_experts(c, x.data(), (size_t) E, ents.data(), ne, part, nodes, nophase, flow);
                             c.split_w = 0;
                             return std::vector<float>(yd.begin(), yd.begin() + (size_t) rows * E);
                         };
                         const std::vector<float> ref = run(0, false);
+                        if (W == 5 && ne == 1 && window == 0) {
+                            if (NH == 1) whole_output = ref;
+                            else if (whole_output.size() == ref.size() &&
+                                     std::memcmp(whole_output.data(), ref.data(), ref.size() * sizeof(float)) != 0) {
+                                size_t i = 0;
+                                while (i < ref.size() && std::memcmp(&whole_output[i], &ref[i], sizeof(float)) == 0) ++i;
+                                expect(false, what + ": differs from the whole expert at " + std::to_string(i) +
+                                              " (" + std::to_string(whole_output[i]) + " vs " + std::to_string(ref[i]) + ")");
+                            }
+                        }
                         bool finite = true;
                         for (float v : ref) finite = finite && std::isfinite(v);
                         expect(finite, what + ": the reference has non-finite outputs (the synthetic weights' scale)");
-                        const int R0 = strata::ds4::exl3_split_runs(ne * 2 * GQ, W, GB);
-                        const int R2 = strata::ds4::exl3_split_runs(ne * DQ, W, DB);
+                        const int R0 = FF % (NH * 128) ? 1 : maya::ds4::exl3_split_runs(ne * 2 * GQ, W, GB);
+                        const int R2 = FF % (NH * 128) ? 1 : maya::ds4::exl3_split_runs(ne * DQ, W, DB);
                         cut_gu += R0 > 1;
                         cut_dn += R2 > 1;
                         const int J0 = ne * 2 * GQ * R0, J1 = ne * GB, J2 = ne * DQ * R2, J3 = ne * DB;
