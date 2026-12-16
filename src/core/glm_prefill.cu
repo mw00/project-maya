@@ -1508,9 +1508,9 @@ bool Glm5Model::prefill_setup(std::string& err) {
         return v != nullptr && std::atoi(v) >= kMinPrefillChunk ? std::atoi(v) / 256 * 256 : 0;
     }();
     const bool pascal_split = pascal_prompt_tuning();
-    const int64_t auto_max = n_parts_ == 1 ? (auto_helper_dev_ < 0 ? 32768 : 8192) : split_env > 0 ? split_env : pascal_split ? kSplitSlowChunk : 8192;
+    int64_t auto_max = n_parts_ == 1 ? (auto_helper_dev_ < 0 ? 32768 : 8192) : split_env > 0 ? split_env : pascal_split ? kSplitSlowChunk : 8192;
     S->link_test = is_auto && n_parts_ > 1 && pascal_split && split_env == 0;
-    const int64_t ceiling = is_auto ? auto_max : (int64_t) std::atoll(mode.c_str());
+    int64_t ceiling = is_auto ? auto_max : (int64_t) std::atoll(mode.c_str());
     // the pool to come: `per` slots a layer over the tier layers, as fast_setup sizes it from the same free VRAM
     size_t dev_free = 0, dev_total = 0;
     cudaMemGetInfo(&dev_free, &dev_total);
