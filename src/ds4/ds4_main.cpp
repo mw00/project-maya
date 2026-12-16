@@ -1015,10 +1015,12 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         std::shared_ptr<std::vector<uint8_t>> data;   // the RAM slot's bytes (null: a file slot)
         std::vector<int64_t> cks;                     // the positions short of its end it can be taken back at
         std::vector<Pic> pics;                        // the pictures it holds (start, hash; len once it is loaded)
+        bool ablated = false;
     };
     std::vector<Slot> slots;
     uint64_t slot_clock = 0, slot_seq = 0;
-    const std::string slot_identity = m.slot_identity();
+    const std::string slot_id_plain = m.slot_identity_for(false);
+    const std::string slot_id_abl = m.ablate_loaded() ? m.slot_identity_for(true) : std::string();
     constexpr uint64_t kMetaMagic = 0x334154454d345344ull;   // "DS4META3" (little endian)
     const auto note = [&](const std::string& msg) {
         std::fprintf(stderr, "ds4 slots: %s\n", msg.c_str());
@@ -1032,14 +1034,16 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     };
     const auto meta_of = [](const std::string& bin) { return bin.substr(0, bin.size() - 4) + ".meta"; };
     const auto meta_write = [&](const std::string& path, const std::vector<int32_t>& toks, uint64_t bytes,
-                                const std::vector<int64_t>& cks, const std::vector<Pic>& pics) -> bool {
+                                const std::vector<int64_t>& cks, const std::vector<Pic>& pics, bool ablated) -> bool {
+        const std::string& sid = ablated ? slot_id_abl : slot_id_plain;
+        if (sid.empty()) return false;
         const std::string tmp = path + ".tmp";
         {
             std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-            const uint64_t il = slot_identity.size(), nt = toks.size();
+            const uint64_t il = sid.size(), nt = toks.size();
             f.write((const char*) &kMetaMagic, 8);
             f.write((const char*) &il, 8);
-            f.write(slot_identity.data(), (std::streamsize) il);
+            f.write(sid.data(), (std::streamsize) il);
             f.write((const char*) &bytes, 8);
             f.write((const char*) &nt, 8);
             f.write((const char*) toks.data(), (std::streamsize) (nt * sizeof(int32_t)));
@@ -1063,13 +1067,16 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     // a .meta of this model -> its tokens, the slot's size and its pictures (false: foreign, damaged or not this
     // model's)
     const auto meta_read = [&](const std::string& path, std::vector<int32_t>& toks, uint64_t& bytes,
-                               std::vector<int64_t>& cks, std::vector<Pic>& pics) -> bool {
+                               std::vector<int64_t>& cks, std::vector<Pic>& pics, bool& ablated) -> bool {
         std::ifstream f(path, std::ios::binary);
         uint64_t m0 = 0, il = 0, nt = 0, nc = 0, np = 0, m1 = 0;
-        if (!f.read((char*) &m0, 8) || m0 != kMetaMagic || !f.read((char*) &il, 8) || il != slot_identity.size())
+        if (!f.read((char*) &m0, 8) || m0 != kMetaMagic || !f.read((char*) &il, 8) || il == 0 || il > (1u << 20))
             return false;
         std::string id(il, '\0');
-        if (!f.read(id.data(), (std::streamsize) il) || id != slot_identity) return false;
+        if (!f.read(id.data(), (std::streamsize) il)) return false;
+        if (id == slot_id_plain) ablated = false;
+        else if (!slot_id_abl.empty() && id == slot_id_abl) ablated = true;
+        else return false;
         if (!f.read((char*) &bytes, 8) || !f.read((char*) &nt, 8) || nt == 0 || nt > (uint64_t) m.max_context())
             return false;
         toks.resize(nt);
@@ -1176,7 +1183,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             }
         }
         fs::rename(path + ".tmp", path, ec);
-        if (ec || !meta_write(meta_of(path), s.tokens, s.data->size(), s.cks, s.pics)) {
+        if (ec || !meta_write(meta_of(path), s.tokens, s.data->size(), s.cks, s.pics, s.ablated)) {
             std::filesystem::remove(path + ".tmp", ec);
             std::filesystem::remove(path, ec);
             std::fprintf(stderr, "ds4 slots: writing %s failed\n", path.c_str());
@@ -1190,7 +1197,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     };
     // the conversation in the model into a slot (the state is lost otherwise: another one takes the model)
     const auto slot_put = [&](const char* why) {
-        if (slot_max <= 0 || m.ablating()) return;   // (an abliterated conversation is not kept: read again)
+        if (slot_max <= 0) return;
+        const bool cur_abl = m.ablating();
         const std::vector<int32_t>& t = m.tokens();
         if (t.size() < slot_min) return;   // (a fresh engine's 0-token state is no conversation: nothing to set aside)
         std::vector<maya::ds4::PicMark> marks;   // (the state's pictures: what the slot keeps of them - no pixels,
@@ -1209,9 +1217,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             return;
         }
         for (size_t i = slots.size(); i-- > 0;)   // an earlier state of this conversation is superseded
-            if (slots[i].tokens.size() <= t.size() && std::equal(slots[i].tokens.begin(), slots[i].tokens.end(), t.begin()))
+            if (slots[i].ablated == cur_abl && slots[i].tokens.size() <= t.size() &&
+                std::equal(slots[i].tokens.begin(), slots[i].tokens.end(), t.begin()))
                 slot_drop(i);
-        slots.push_back({t, "", bytes, ++slot_clock, nullptr, m.check_positions(), {}});
+        slots.push_back({t, "", bytes, ++slot_clock, nullptr, m.check_positions(), {}, cur_abl});
         slots.back().data = buf;
         slots.back().pics.clear();
         for (const auto& k : marks)
@@ -1252,11 +1261,12 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     // slot_best: the one slot_take takes back - its index (SIZE_MAX: none) and the tokens it covers (len) - nothing
     // loaded (prompt_begin asks it first where the state itself continues: #1272)
     const auto slot_best = [&](const std::vector<int>& prompt, const std::vector<Pic>& want, size_t floor,
-                               size_t& len) -> size_t {
+                               bool want_abl, size_t& len) -> size_t {
         size_t best = SIZE_MAX;
         len = 0;
         if (slot_max <= 0 || prompt.size() < 2) return best;
         for (size_t i = 0; i < slots.size(); ++i) {
+            if (slots[i].ablated != want_abl) continue;
             const auto& t = slots[i].tokens;
             const size_t lim = std::min(t.size(), prompt.size() - 1);   // (a prompt always reads its last token)
             size_t c = 0;
@@ -1273,10 +1283,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         return best;
     };
     const auto slot_take = [&](const std::vector<int>& prompt, const std::vector<Pic>& want, size_t floor,
-                               bool& whole) -> size_t {
+                               bool want_abl, bool& whole) -> size_t {
         whole = false;
         size_t len = 0;
-        const size_t best = slot_best(prompt, want, floor, len);
+        const size_t best = slot_best(prompt, want, floor, want_abl, len);
         if (best == SIZE_MAX) return 0;
         const size_t whole_len = slots[best].tokens.size();
         const auto t0 = std::chrono::steady_clock::now();
@@ -1345,6 +1355,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         std::vector<int32_t> tokens;
         std::vector<uint8_t> data;
         uint64_t used = 0;
+        bool ablated = false;
     };
     std::vector<Prefix> prefixes;
     uint64_t prefix_clock = 0;
@@ -1352,9 +1363,11 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     const uint64_t prefix_budget = (uint64_t) (std::max(0.0, env_num("MAYA_DS4_PREFIX_GB", 2)) * 1073741824.0);
     const size_t prefix_min = (size_t) std::max(1.0, env_num("MAYA_DS4_PREFIX_MIN", 1024));
     // the longest kept start the prompt begins with, past `floor` tokens and short of its last token (none: -1)
-    const auto prefix_find = [&](const std::vector<int>& prompt, const std::vector<Pic>& want, size_t floor) -> int {
+    const auto prefix_find = [&](const std::vector<int>& prompt, const std::vector<Pic>& want, size_t floor,
+                                 bool want_abl) -> int {
         int best = -1;
         for (size_t i = 0; i < prefixes.size(); ++i) {
+            if (prefixes[i].ablated != want_abl) continue;
             const auto& t = prefixes[i].tokens;
             if (t.size() <= floor || t.size() + 1 > prompt.size() ||
                 (best >= 0 && t.size() <= prefixes[(size_t) best].tokens.size()))
@@ -1369,9 +1382,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     // the state as the read keeps it at a shared start: kept apart (a copy of it), unless it already is
     const auto prefix_keep = [&]() {
         const std::vector<int32_t>& t = m.tokens();
-        if (prefix_max <= 0 || t.size() < prefix_min || m.ablating()) return;   // (nor an abliterated start)
+        if (prefix_max <= 0 || t.size() < prefix_min) return;
+        const bool cur_abl = m.ablating();
         for (Prefix& p : prefixes)
-            if (p.tokens == t) {
+            if (p.ablated == cur_abl && p.tokens == t) {
                 p.used = ++prefix_clock;
                 return;
             }
@@ -1386,6 +1400,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         if (bytes > prefix_budget) return;
         p.tokens = t;
         p.used = ++prefix_clock;
+        p.ablated = cur_abl;
         prefixes.push_back(std::move(p));
         uint64_t total = 0;
         for (const Prefix& x : prefixes) total += x.data.size();
@@ -1434,6 +1449,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 uint64_t bytes;
                 std::vector<int64_t> cks;
                 std::vector<Pic> pics;
+                bool ablated;
                 fs::file_time_type t;
             };
             std::vector<Found> found;
@@ -1449,9 +1465,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 }
                 if (!is_meta) continue;      // a .bin is judged by its .meta
                 const std::string bin = p.substr(0, p.size() - 5) + ".bin";
-                Found fd{bin, {}, 0, {}, {}, fs::last_write_time(de.path(), ec)};
+                Found fd{bin, {}, 0, {}, {}, false, fs::last_write_time(de.path(), ec)};
                 const uint64_t have = fs::exists(bin, ec) ? (uint64_t) fs::file_size(bin, ec) : 0;
-                if (meta_read(p, fd.toks, fd.bytes, fd.cks, fd.pics) && have == fd.bytes && fd.bytes > 0 &&
+                if (meta_read(p, fd.toks, fd.bytes, fd.cks, fd.pics, fd.ablated) && have == fd.bytes && fd.bytes > 0 &&
                     slot_age_days(p) <= slot_days)
                     found.push_back(std::move(fd));
                 else {
@@ -1471,7 +1487,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             for (auto& fd : found) {
                 total += fd.bytes;
                 slots.push_back({std::move(fd.toks), fd.bin, fd.bytes, ++slot_clock, nullptr, std::move(fd.cks),
-                                 std::move(fd.pics)});
+                                 std::move(fd.pics), fd.ablated});
             }
             std::string msg = "folder " + slot_dir.string() + ": " + std::to_string(slots.size()) +
                               " conversation(s) kept from earlier runs (" + gb(total) + ")";
@@ -1679,7 +1695,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // set aside, in RAM) and is never taken back: the whole prompt reads again (a 190K-token conversation: ~73 s)
         bool state_is_prefix = false;
         for (const Prefix& p : prefixes) {
-            if (p.tokens.size() != n_state) continue;
+            if (p.ablated != m.ablating() || p.tokens.size() != n_state) continue;
             state_is_prefix = std::equal(p.tokens.begin(), p.tokens.end(), st.begin());
             if (state_is_prefix) break;
         }
@@ -1694,8 +1710,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // (2048 tokens: the one-GPU chunk) is read in place
         const bool in_place = !state_is_prefix && n_state > 0 && c == n_state && n_state < r.ids.size();
         size_t slot_len = 0;
-        const bool slot_covers_more = in_place && !abl && !r.cold &&
-                                      slot_best(r.ids, pics, n_state + (size_t) 2048, slot_len) != SIZE_MAX;
+        const bool slot_covers_more = in_place && !r.cold &&
+                                      slot_best(r.ids, pics, n_state + (size_t) 2048, abl, slot_len) != SIZE_MAX;
         // DS4_REUSE_CHECK: where the prompt meets every state held, before this prompt changes any of them
         struct ReuseScan {
             size_t first_diff = 0, cand_len = 0, best_match = 0, cands = 0;
@@ -1707,7 +1723,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             const double rc_t0 = now_ms();
             const std::vector<int>& p = r.ids;
             const size_t n = p.size();
-            const bool share = !abl && !r.cold;   // (as slot_take / prefix_find: nothing kept is taken back otherwise)
+            const bool share = !r.cold;
             const auto lcp = [&p, n](const auto& t) {
                 const size_t lim = std::min(t.size(), n);
                 size_t k = 0;
@@ -1743,7 +1759,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 if (u == 0)
                     for (int64_t q : sl.cks)
                         if ((size_t) q <= cc && (size_t) q > u) u = (size_t) q;
-                if (!share || (u > 0 && !pics_match(sl.pics, pics, u))) u = 0;
+                if (!share || sl.ablated != abl || (u > 0 && !pics_match(sl.pics, pics, u))) u = 0;
                 seen(k, t.size(), u, "slot");
             }
             // the kept shared starts: prefix_find's rule (whole, short of the prompt's last token, no picture in it)
@@ -1752,7 +1768,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 const size_t k = lcp(t);
                 bool pic = false;
                 for (const Pic& q : pics) pic = pic || (size_t) q.start < t.size();
-                seen(k, t.size(), share && k == t.size() && t.size() + 1 <= n && !pic ? t.size() : 0, "prefix");
+                seen(k, t.size(), share && pf.ablated == abl && k == t.size() && t.size() + 1 <= n && !pic ? t.size() : 0, "prefix");
             }
             rc.ms = now_ms() - rc_t0;
         }
@@ -1769,13 +1785,14 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             beat();
             const int64_t limit = (int64_t) std::min(c, r.ids.size() - 1);
             const int64_t rs = m.restorable(limit);
+            if (abl_flip) m.set_ablate(abl);   // match incoming ablation identity for slot_load / prefix_take
             bool whole = false;
             // (a kept shared start, when it covers more than the state itself can go back to; a kept conversation
             //  only when it covers more than either)
-            const int pi = abl || r.cold ? -1 : prefix_find(r.ids, pics, rs > 0 ? (size_t) rs : 0);
+            const int pi = r.cold ? -1 : prefix_find(r.ids, pics, rs > 0 ? (size_t) rs : 0, abl);
             const size_t plen = pi >= 0 ? prefixes[(size_t) pi].tokens.size() : 0;
             const size_t back =
-                abl || r.cold ? 0 : slot_take(r.ids, pics, std::max(rs > 0 ? (size_t) rs : 0, plen), whole);
+                r.cold ? 0 : slot_take(r.ids, pics, std::max(rs > 0 ? (size_t) rs : 0, plen), abl, whole);
             beat();
             if (back > 0) {
                 from = back;
@@ -2610,17 +2627,20 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             }
             // the conversation: the idle one the prompt reuses the most of (its whole state continued, else a
             // checkpoint it can go back to), else an empty one, else the least recently used
+            const bool req_abl = m.ablate_loaded() && (r.ablate >= 0 ? r.ablate != 0 : abl_default);
             int best = -1;
             int64_t best_u = -1;
             for (int s = 0; s < nseq; ++s) {
                 if (seq_rid[(size_t) s] >= 0) continue;
                 bind(s);
                 const auto& st = m.tokens();
-                size_t c = 0;
-                while (c < st.size() && c < r.ids.size() && st[c] == r.ids[c]) ++c;
                 int64_t u = 0;
-                if (!st.empty() && c == st.size() && st.size() < r.ids.size()) u = (int64_t) st.size();
-                else if (c > 0) u = std::max<int64_t>(0, m.restorable((int64_t) std::min(c, r.ids.size() - 1)));
+                if (!r.cold && m.ablating() == req_abl) {
+                    size_t c = 0;
+                    while (c < st.size() && c < r.ids.size() && st[c] == r.ids[c]) ++c;
+                    if (!st.empty() && c == st.size() && st.size() < r.ids.size()) u = (int64_t) st.size();
+                    else if (c > 0) u = std::max<int64_t>(0, m.restorable((int64_t) std::min(c, r.ids.size() - 1)));
+                }
                 const bool better = best < 0 || u > best_u ||
                                     (u == best_u && (st.empty() != m.seq_tokens(best).empty()
                                                          ? st.empty()
