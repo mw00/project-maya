@@ -15,6 +15,7 @@
 #include "hy4_model.hpp"
 #include "hy4_tp_stage_slots.hpp"
 #include "hy4_stage_reuse.hpp"
+#include "hy4_free_wait.hpp"
 #include "hy4_tp_pstream.hpp"
 #include "hy4_tp_hot.hpp"
 #include "hy4_load_threads.hpp"
@@ -709,6 +710,7 @@ struct Model::Impl {
     bool mtp_async = false;
     bool mtp_own = false;                // (the plan's: that scratch is counted on the head's GPU - tensor_split)
     std::vector<double> free0;           // each GPU's free VRAM as the plan first read it (a plan run again: the same)
+    std::vector<double> free_seen;       // ... as the driver said it (Model::free_seen)
     // (#1026) the reserve held for the whole run: what each GPU's start and requests allocate after the plan, read from
     // the pack's vram-late.txt by the plan and kept free beside the reserve (src/core/vram_late.hpp; HY4_LATE_FILE /
     // HY4_LATE_MB or MAYA_VRAM_LATE_*); an integrated GPU (its free figure is the RAM's) is not measured
@@ -2420,13 +2422,35 @@ struct Model::Impl {
         if (G.empty()) {
             G.resize(devs.size());
             free0.assign(devs.size(), 0.0);
+            free_seen.clear();
+            double wait_left = kFreeWaitS;   // (a trial's VRAM on its way back: over all GPUs)
             for (size_t i = 0; i < devs.size(); ++i) {
                 G[i].dev = devs[i];
                 CK(cudaSetDevice(devs[i]));
                 CK(cudaStreamCreateWithFlags(&G[i].s, cudaStreamNonBlocking));
                 CK(cudaEventCreateWithFlags(&G[i].ev, cudaEventDisableTiming | cudaEventBlockingSync));
                 size_t fr = 0, tot = 0;
-                CK(cudaMemGetInfo(&fr, &tot));
+                const double want = i < o.free_want.size() ? o.free_want[i] : 0.0, left0 = wait_left;
+                double seen = 0.0, seen0 = -1.0;
+                if (!wait_free(want, wait_left, seen,
+                               [&](double& b) {
+                                   const bool ok = cudaMemGetInfo(&fr, &tot) == cudaSuccess;
+                                   b = (double) fr;
+                                   if (seen0 < 0.0) seen0 = b;
+                                   return ok;
+                               },
+                               [](double s) { std::this_thread::sleep_for(std::chrono::duration<double>(s)); })) {
+                    err = "the free VRAM of GPU " + std::to_string(devs[i]) + " could not be read";
+                    return false;
+                }
+                free_seen.push_back(seen);
+                if (wait_left < left0) {
+                    char wb[256];
+                    std::snprintf(wb, sizeof wb, "maya-hy4: GPU %d: %.1f s waited for the drafting trial's VRAM (%.2f GB "
+                                  "free, then %.2f, the trial had %.2f)\n", devs[i], left0 - wait_left, seen0 / 1e9,
+                                  seen / 1e9, want / 1e9);
+                    std::fputs(wb, stderr);
+                }
 #if !defined(_WIN32)
                 // a unified-memory GPU (an APU: Strix Halo / Gorgon Halo): its memory is the system's RAM, so what the
                 // model may take is what the RAM has (MemAvailable: the model's own file cache counts as available - the
@@ -15077,6 +15101,7 @@ void Model::set_images(std::vector<Image> images) {
 bool Model::set_pictures(std::vector<PicSpan> pics, std::string& err) { return m->set_pictures(std::move(pics), err); }
 const Stats& Model::stats() const { return m->st; }
 std::vector<std::string> Model::info_lines() const { return m->info; }
+const std::vector<double>& Model::free_seen() const { return m->free_seen; }
 std::vector<std::string> Model::vram_lines() const { return m->vram_lines(); }
 std::string Model::room_report() const { return m->room_out; }
 

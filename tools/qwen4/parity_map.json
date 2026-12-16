@@ -1462,6 +1462,7 @@
     "flag:--draft-sure",
     "flag:--draft-streak",
     "flag:--draft-trial",
+    "flag:--free-want",
     "flag:--draft-cum",
     "key:spec_min_p",
     "setting:IK2_DRAFT_ADAPT",

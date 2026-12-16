@@ -107,6 +107,7 @@
 #include <thread>
 
 #include "hy4_inside.hpp"
+#include "hy4_free_wait.hpp"
 #include "hy4_kernels.cuh"
 #include "hy4_lane.hpp"
 #include "hy4_lines.hpp"
@@ -2190,8 +2191,9 @@ bool trial_text(const hy4::Options& o, TrialText& tx) {
 // --draft-trial none|mtp|dfly2[:full|:short] (pick_drafting's child): that choice loaded as a start with it plans,
 // the text answered (full: read once untimed first - the first child; short: a 16-token warm-up), and one line
 // "TRIAL <tok/s> <tokens> <experts in VRAM> <experts> <chunk> <load s>" on stdout - 0 tok/s: it does not load beside
-// this start (its room would change it).  A loaded child ends at once once it has said it (trial_exit): the system
-// frees its memory as with any process; nothing of it is written anywhere
+// this start (its room would change it) -, before it "FREE <bytes>,..", the VRAM it found on each GPU.  A loaded child
+// ends at once once it has said it (trial_exit): the system frees its memory as with any process (the next load waits
+// for it: --free-want); nothing of it is written anywhere
 [[noreturn]] void trial_exit() {
     std::fflush(stdout);
     std::fflush(stderr);
@@ -2213,8 +2215,12 @@ int run_draft_trial(hy4::Options o, const std::string& spec, const DraftArgs& a)
     const double tl = now();
     std::string err;
     hy4::Model t;
+    auto say_free = [&] {   // (what the next load may wait for: pick_drafting)
+        if (!t.free_seen().empty()) std::printf("FREE %s\n", hy4::free_text(t.free_seen()).c_str());
+    };
     if (!t.load(o, err)) {
         std::fprintf(stderr, "maya-hy4: drafting trial: %s does not load beside this start (%s)\n", said[c], err.c_str());
+        say_free();
         std::printf("TRIAL 0\n");
         return 0;
     }
@@ -2222,6 +2228,7 @@ int run_draft_trial(hy4::Options o, const std::string& spec, const DraftArgs& a)
         for (const auto& l : t.info_lines())
             if (l.find("is not loaded") != std::string::npos)
                 std::fprintf(stderr, "maya-hy4: drafting trial: %s\n", l.c_str() + 5);
+        say_free();
         std::printf("TRIAL 0\n");
         trial_exit();
     }
@@ -2243,6 +2250,7 @@ int run_draft_trial(hy4::Options o, const std::string& spec, const DraftArgs& a)
     if (pinned) hy4::Model::unpin(lg.data());
     if (!ok) {
         std::fprintf(stderr, "maya-hy4: drafting trial: %s - %s\n", said[c], err.c_str());
+        say_free();
         std::printf("TRIAL 0\n");
         trial_exit();
     }
@@ -2250,6 +2258,7 @@ int run_draft_trial(hy4::Options o, const std::string& spec, const DraftArgs& a)
     const auto& st = t.stats();
     std::fprintf(stderr, "maya-hy4: drafting trial: %s %.2f tokens/s (%d tokens; load %.0f s; %d of %d routed experts in "
                  "VRAM, prompt chunk %d)\n", said[c], tps, n, ls, st.experts_vram, st.experts_all, t.chunk());
+    say_free();
     std::printf("TRIAL %.3f %d %d %d %d %.1f\n", tps, n, st.experts_vram, st.experts_all, t.chunk(), ls);
     trial_exit();
 }
@@ -2377,12 +2386,18 @@ bool pick_drafting(hy4::Options& o, const std::string& how, const std::string& a
         const bool full = first;
         std::string cmd = quote(self);
         for (const std::string& x : child_args) cmd += " " + quote(x);
+        if (!o.free_want.empty()) cmd += " --free-want " + hy4::free_text(o.free_want);
         cmd += std::string(" --draft-trial ") + id[c] + (full ? ":full" : ":short");
         if (FILE* p = open_pipe(cmd)) {   // (its stderr is this one's: its lines in the start's log)
             char line[512];
             int toks = 0;
             while (std::fgets(line, sizeof line, p))
-                if (std::strncmp(line, "TRIAL ", 6) == 0) {
+                if (std::strncmp(line, "FREE ", 5) == 0) {
+                    // (its process' end is not yet its VRAM's: the next load waits for what this one found)
+                    const std::vector<double> f = hy4::free_parse(line + 5);
+                    if (o.free_want.size() < f.size()) o.free_want.resize(f.size(), 0.0);
+                    for (size_t i = 0; i < f.size(); ++i) o.free_want[i] = std::max(o.free_want[i], f[i]);
+                } else if (std::strncmp(line, "TRIAL ", 6) == 0) {
                     double v = 0.0;
                     if (std::sscanf(line + 6, "%lf %d", &v, &toks) < 1) v = 0.0;
                     tps[c] = std::max(0.0, v);
@@ -2484,6 +2499,7 @@ int main(int argc, char** argv) {
         else if (a == "--mtp") o.mtp = true, drafting = "mtp";
         else if (a == "--dfly2") o.dfly2 = true, drafting = "dfly2";
         else if (a == "--draft-trial") draft_trial = next();   // (pick_drafting's child: run_draft_trial)
+        else if (a == "--free-want") o.free_want = hy4::free_parse(next().c_str());   // (... behind another one)
         else if (a == "--drafting") {   // (auto / on: measured once on this PC - pick_drafting; the rest by hand)
             drafting = next();
             if (drafting != "auto" && drafting != "on" && drafting != "off" && drafting != "mtp" && drafting != "dfly2") {

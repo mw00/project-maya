@@ -84,6 +84,8 @@ struct Options {
     bool trial = false;           // a drafting trial's load (--drafting auto / on, hy4_main.cpp): the plan, the weights
                                   // and the caches as a start with this drafter has them - no warm-up, no measuring,
                                   // no 4-bit copies, no GPU fetch, nothing written (memory files, profile, room report)
+    std::vector<double> free_want;   // each GPU's free bytes as a drafting trial read them just before this load: the
+                                     // load waits until the driver has given the trial's back (hy4_free_wait.hpp)
     bool verbose = false;
 };
 
@@ -237,6 +239,8 @@ public:
     int eos() const;
     const Stats& stats() const;
     std::vector<std::string> info_lines() const;
+    /// Each GPU's free bytes as the load first read them (none: it did not get there)
+    const std::vector<double>& free_seen() const;
     /// The web app's map of the GPUs: a "VRAM dev=.. total=.. free=.. weights=.. kv=.. pool=.. slots=.. layers=a-b"
     /// line a GPU (serve/gpu_map.py), measured now
     std::vector<std::string> vram_lines() const;
