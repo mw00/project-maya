@@ -15504,7 +15504,7 @@ struct Model::Impl {
         return true;
     }
 
-    std::string slot_identity() const {
+    std::string slot_identity_for(bool ablated) const {
         const auto size_of = [](const std::string& p) {
             std::error_code ec;
             const auto s = std::filesystem::file_size(p, ec);
@@ -15522,7 +15522,25 @@ struct Model::Impl {
            << " tensors.txt:" << size_of(pk.dir + "/tensors.txt");
         for (size_t i = 0; i < pk.files.size(); ++i)
             id << " " << pk.files[i] << ":" << os::file_size(pk.fds[i]);
+        if (ablated && !abl_on.empty()) {
+            uint64_t h = 14695981039346656037ull;
+            const uint8_t* p = reinterpret_cast<const uint8_t*>(abl_dir.data());
+            for (size_t i = 0; i < abl_dir.size() * sizeof(float); ++i) {
+                h ^= (uint64_t) p[i];
+                h *= 1099511628211ull;
+            }
+            const float sc = abl_scale == 0.0f ? 0.0f : abl_scale;
+            uint32_t sb = 0;
+            std::memcpy(&sb, &sc, 4);
+            char tag[64];
+            std::snprintf(tag, sizeof tag, " ablate=%016llx:%08x", (unsigned long long) h, (unsigned) sb);
+            id << tag;
+        }
         return id.str();
+    }
+    std::string slot_identity() const {
+        const bool cur_abl = !abl_on.empty() && abl_on[(size_t) (sqs.empty() ? 0 : sq_bound)] != 0;
+        return slot_identity_for(cur_abl);
     }
 
     size_t bounce_bytes() const {
@@ -37337,6 +37355,7 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, int64_t n_pos, std::str
     return p_->slot_load(data, bytes, n_pos, err, pics);
 }
 std::string Model::slot_identity() const { return p_->slot_identity(); }
+std::string Model::slot_identity_for(bool ablated) const { return p_->slot_identity_for(ablated); }
 void Model::graphs_arm(bool on) { p_->graphs_arm(on); }
 unsigned Model::graphs_windows() const {
 #if !defined(MAYA_USE_HIP)
