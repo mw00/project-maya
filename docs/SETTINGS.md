@@ -1385,7 +1385,7 @@ python tools/ds4/repack_exl3_store.py --pack /path/to/pack --out /nvme0/exl3_sto
 python tools/ds4/repack_exl3_store.py --pack /path/to/pack --out /nvme0/exl3_store_0.bin /nvme1/exl3_store_1.bin
 ```
 
-When a manifest is present and experts stay on disk, the engine opens the store automatically. Decode uses the RAM store, zero-copy PCIe streaming, and direct unbuffered reads for cold misses.
+When a manifest is present and experts stay on disk, the engine opens the store automatically. Decode uses the RAM store, zero-copy PCIe streaming, and direct unbuffered reads for cold misses. Prompt prefill uses the streaming path with VRAM slot borrowing and larger prompt chunks; it serves resident experts from the RAM store and reads cold experts directly from the store files.
 
 ```text
 DS4_EXL3_STORE (or MAYA_DS4_EXL3_STORE)
