@@ -19206,9 +19206,24 @@ struct Model::Impl {
 
     // a GGUF's matrices (BF16 / MXFP4) to its own kernels, EXL3 ones to x3's
     static bool mv_any(const x3::MvJob* j, int n, cudaStream_t s, const gg::PreQ8* pre = nullptr) {
-        bool g = false;
-        for (int i = 0; i < n; ++i) g = g || j[i].m->fmt != 0;
-        return g ? (pre != nullptr ? gg::mv(j, n, s, pre) : gg::mv(j, n, s)) : x3::mv(j, n, s);
+        // a batch may mix EXL3 (fmt 0) and GGUF/BF16/Q8_0 jobs (an EXL3 pack may keep some dense projections
+        // in F16 beside EXL3 ones); each group goes to its own kernel path instead of the whole batch going
+        // to gg::mv, which refuses fmt 0.
+        x3::MvJob ex[x3::kMaxMvJobs], ot[x3::kMaxMvJobs];
+        int ne = 0, no = 0, fe = -1, fo = -1;
+        for (int i = 0; i < n; ++i) {
+            if (j[i].m->fmt == 0) { if (fe < 0) fe = i; ex[ne++] = j[i]; }
+            else { if (fo < 0) fo = i; ot[no++] = j[i]; }
+        }
+        bool ok = true;
+        if (fo >= 0 && (fe < 0 || fo < fe)) {
+            ok = pre != nullptr ? gg::mv(ot, no, s, pre) : gg::mv(ot, no, s);
+            if (ok && ne > 0) ok = x3::mv(ex, ne, s);
+        } else {
+            if (ne > 0) ok = x3::mv(ex, ne, s);
+            if (ok && no > 0) ok = pre != nullptr ? gg::mv(ot, no, s, pre) : gg::mv(ot, no, s);
+        }
+        return ok;
     }
     bool mv(Dev& d, std::initializer_list<x3::MvJob> jobs, std::string& err) {
         x3::MvJob j[x3::kMaxMvJobs];
