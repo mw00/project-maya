@@ -10316,9 +10316,8 @@ struct Model::Impl {
     }
     // the prompt path's copies in place (copy_mode, prompts in chunks): every chunk of the CPU lane's copies pinned, so
     // copy_ahead DMAs a streamed expert straight from its copy (copy_in_place) - the CPU gathers only a group member's
-    // blocks of the down - where the readers staged every byte of it before: ~490 GB of copies for a 16K prompt at
-    // tp 8 (orcarouter's Mix-256G), the 72 readers ~33 GB/s together, the prompt's limit (nsys: each member's thread
-    // staging ~20 of 38 s).  All or none (DS4_COPY_PIN=0: none - the staging, as before); zc_pin's chunks count
+    // blocks of the down - where the readers staged every byte of it before (~490 GB for 16K at tp 8, staging ~20/38 s).
+    // All or none (off by default on Windows multi-GPU NVIDIA, #918/#1774; DS4_COPY_PIN=1/0 overrides); zc_pin's count
     bool cp_dma = false;
     bool flow_copy_dma = false;   // (the prompt path DMAs copied experts from where they lie - copy_experts decides)
 #if defined(_WIN32) && !defined(MAYA_USE_HIP)
@@ -10362,7 +10361,8 @@ struct Model::Impl {
 #endif
     void cp_pin() {
         if (!copy_mode || chunk <= 0 || ram_chunks.empty()) return;
-        if (const char* v = std::getenv("DS4_COPY_PIN"); v != nullptr && std::atoi(v) == 0) return;
+        const CopyPinDecision pin_dec = copy_pin_decide_host((int) devs.size(), ds4_env("DS4_COPY_PIN"));
+        if (const char* msg = copy_pin_skip_line(pin_dec)) { std::fprintf(stderr, "%s\n", msg); return; }
         const double t0 = now_ms();
 #if defined(_WIN32) && !defined(MAYA_USE_HIP)
         const std::vector<long long> pre = free_mib_all();   // (#794: what the pin does to every GPU's free VRAM)
@@ -10439,8 +10439,8 @@ struct Model::Impl {
         for (size_t c = 0; c < nc; ++c)
             if (mine[c] == 1) zc_chunk[c] = 1;
         cp_dma = true;
-        std::fprintf(stderr, "ds4: the copied experts pinned (%.1f GB in %.1f s): the prompt path DMAs them in place\n", gb,
-                     (now_ms() - t0) / 1000.0);
+        std::fprintf(stderr, "ds4: the copied experts pinned (%.1f GB in %.1f s%s): the prompt path DMAs them in place\n", gb,
+                     (now_ms() - t0) / 1000.0, pin_dec.reason == CopyPinReason::EnvOn ? ", DS4_COPY_PIN=1" : "");
     }
     // #589: Windows (WDDM) caps the memory one process may lock, and with 160 GB of RAM pinning 131.8 GB of copied
     // experts succeeded and left too little for the prompt path's own pinned staging (cudaHostAlloc 385 MiB failed:

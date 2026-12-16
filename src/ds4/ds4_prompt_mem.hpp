@@ -178,4 +178,49 @@ inline bool pin_took_vram(long long pre, long long post, long long floor_mib) {
     return pre >= floor_mib && post < floor_mib;
 }
 
+// ---- #918, #1774 (Windows, NVIDIA, several GPUs): pinning the CPU lane's RAM copies can hit Windows WDDM's
+// per-process lock cap and leave a card unable to allocate for the rest of the run, even after the refused pin is
+// given back.  Default the copied-expert pin OFF on Windows when the engine uses NVIDIA and more than one GPU, and ON
+// everywhere else (Linux, single-GPU Windows, AMD, Intel).  DS4_COPY_PIN / MAYA_DS4_COPY_PIN=1 forces it on and =0
+// forces it off everywhere.
+enum class CopyPinBackend { Nvidia, Amd, Intel };
+enum class CopyPinReason { DefaultOn, DefaultOffWinMulti, EnvOn, EnvOff };
+struct CopyPinDecision {
+    bool pin = true;
+    CopyPinReason reason = CopyPinReason::DefaultOn;
+};
+
+inline CopyPinDecision copy_pin_decision(bool is_windows, CopyPinBackend backend, int gpu_count, const char* env_val) {
+    const int tri = tri_of(env_val);
+    if (tri == 0) return {false, CopyPinReason::EnvOff};
+    if (tri == 1) return {true, CopyPinReason::EnvOn};
+    if (is_windows && backend == CopyPinBackend::Nvidia && gpu_count > 1)
+        return {false, CopyPinReason::DefaultOffWinMulti};
+    return {true, CopyPinReason::DefaultOn};
+}
+
+inline CopyPinDecision copy_pin_decide_host(int gpu_count, const char* env_val) {
+#if defined(_WIN32)
+    constexpr bool win = true;
+#else
+    constexpr bool win = false;
+#endif
+#if defined(MAYA_USE_HIP)
+    constexpr CopyPinBackend be = CopyPinBackend::Amd;
+#elif defined(MAYA_USE_SYCL)
+    constexpr CopyPinBackend be = CopyPinBackend::Intel;
+#else
+    constexpr CopyPinBackend be = CopyPinBackend::Nvidia;
+#endif
+    return copy_pin_decision(win, be, gpu_count, env_val);
+}
+
+// Plain one-line start-up message when the copied-expert pin is skipped (nullptr when pinning proceeds).
+inline const char* copy_pin_skip_line(CopyPinDecision d) {
+    if (d.pin) return nullptr;
+    if (d.reason == CopyPinReason::DefaultOffWinMulti)
+        return "ds4: copied-expert pin off by default on Windows with multiple NVIDIA GPUs (set DS4_COPY_PIN=1 to enable); the prompt path stages them";
+    return "ds4: copied-expert pin off (DS4_COPY_PIN=0); the prompt path stages them";
+}
+
 }  // namespace maya::ds4
