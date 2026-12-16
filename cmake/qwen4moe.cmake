@@ -676,6 +676,22 @@ if(MAYA_QWEN4MOE)
       add_test(NAME q4_${_n} COMMAND q4_${_n} WORKING_DIRECTORY "${_q4_root}")
       set_tests_properties(q4_${_n} PROPERTIES SKIP_RETURN_CODE 77)  # (a test whose models are absent)
     endforeach()
+    find_package(Python3 COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+      add_executable(q4_dflash2_checkpoint_probe
+                     "${_q4_root}/tests/qwen4moe/dflash2_checkpoint/probe.cpp")
+      target_link_libraries(q4_dflash2_checkpoint_probe PRIVATE q4_core)
+      if(NOT MSVC)
+        target_compile_options(q4_dflash2_checkpoint_probe PRIVATE -ffp-contract=off)
+      endif()
+      add_test(NAME q4_dflash2_checkpoint
+               COMMAND "${Python3_EXECUTABLE}"
+                       "${_q4_root}/tests/qwen4moe/dflash2_checkpoint/compare.py"
+                       --driver "$<TARGET_FILE:q4_dflash2_checkpoint_probe>"
+                       --work "${CMAKE_CURRENT_BINARY_DIR}/dflash2-checkpoint")
+      set_tests_properties(q4_dflash2_checkpoint PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300
+                           ENVIRONMENT "OMP_NUM_THREADS=1;OPENBLAS_NUM_THREADS=1;MKL_NUM_THREADS=1")
+    endif()
     # the conversation cache's tests (test_convo: the state, restore points, kept conversations and the file;
     # test_serve: the prompt path of the protocol loop) again under AddressSanitizer, registered as
     # q4_test_<name>_asan.  Q4_KEEP_SANITIZE=ON needs a compiler whose runtime has it (GCC, Clang).  The code under
