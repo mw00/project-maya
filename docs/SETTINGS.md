@@ -1306,6 +1306,15 @@ left out in the second half; after a 4,096-token answer, 6 prompts' KL against n
 With `MAYA_DS4_DISK_SKIP_W` set, the engine log gets a line every 512 decoded tokens: the experts a token left out and
 the copy swaps (`ds4: DISK_SKIP: ...`).
 
+When disk or RAM skipping drops light experts, the remaining routing weights sum to less than the original total. Partial renormalization scales executed CPU-lane weights partway back toward that sum. Values below 1.0 avoid full renormalization, which can overshoot when routed expert outputs are close to orthogonal.
+
+```text
+MAYA_DS4_SKIP_RENORM
+  Default: 0 (off), range 0..1
+  Factor: 1 + alpha * (dropped_weight / kept_weight), alpha clamped to 0..1
+  Applied to executed CPU-lane experts when other experts in the same token are skipped.
+```
+
 ## DeepSeek: a RAM store for the experts read from the SSD (opt-in until measured)
 
 Where the RAM cannot hold every expert VRAM leaves over (a 64 GB PC beside a 120-270 GB GGUF), the CPU lane reads them
