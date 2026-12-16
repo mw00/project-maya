@@ -19,7 +19,7 @@
 #include <cstdlib>
 #include <thread>
 
-#include <immintrin.h>
+#include "maya/platform/cpu_relax.hpp"   // (the spin hint, per architecture: _mm_pause on x86, yield on aarch64)
 
 #include "mm3_os.hpp"
 #include "mm3_env.hpp"
@@ -74,7 +74,7 @@ struct CpuLane::Impl {
             while (gen.load(std::memory_order_acquire) == seen) {
                 if (stop.load()) return;
                 if (++spins < 200000) {
-                    _mm_pause();
+                    maya_cpu_pause();
                 } else {   // idle a while: sleep until the next call
                     std::unique_lock<std::mutex> lk(mu);
                     ++sleepers;
@@ -115,7 +115,7 @@ struct CpuLane::Impl {
         gen.store(g, std::memory_order_release);
         if (sleepers.load()) cv.notify_all();
         work(g);
-        while (done.load(std::memory_order_acquire) < n) _mm_pause();
+        while (done.load(std::memory_order_acquire) < n) maya_cpu_pause();
     }
 };
 
@@ -423,7 +423,7 @@ void CpuLane::run_multi(const std::vector<CpuExpert>& ex, const std::vector<std:
                     idle = 0;
                     continue;
                 }
-                for (int i = 0; i < (1 << std::min(idle++, 6)); ++i) _mm_pause();   // (nothing ready: back off)
+                for (int i = 0; i < (1 << std::min(idle++, 6)); ++i) maya_cpu_pause();   // (nothing ready: back off)
             }
         };
         I.parallel((int) I.th.size() + 1, loop);
