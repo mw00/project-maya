@@ -176,6 +176,8 @@ public:
     /// in the rings and the sequence cut there: its position (a forward may start there); 0: none (err: a CUDA error)
     /// (pics: the prompt's pictures, as snap_pictures has the sequence's - a point behind another picture is not taken)
     int64_t restore(const int* ids, int64_t upto, const std::vector<SnapPic>& pics, std::string& err);
+    /// (... its position alone, nothing put back)
+    int64_t restorable(const int* ids, int64_t upto, const std::vector<SnapPic>& pics) const;
     /// (... the pictures of the sequence the next forwards read, in the points they take)
     void snap_pictures(std::vector<SnapPic> pics);
     /// Conversations kept aside (hy4_main.cpp's MAYA_HY4_SLOT_*: DeepSeek's #356, ported).  slot_save: the state of the

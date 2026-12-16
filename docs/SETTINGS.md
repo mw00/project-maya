@@ -3271,7 +3271,20 @@ them before that place. A picture is kept as its place and fingerprint, and the 
 only for a prompt with the same pictures at the same places. Past the cap the least recently used goes first, but before
 it an earlier state of the conversation being set aside: a client that leaves the thinking out of the history it sends
 parts from its own last state each turn, and those states do not push the other conversations out. A conversation that
-was edited or forked after its first prompt counts as the same one, so its longer, older branch goes first too. The state is saved by position, so a start with another
+was edited or forked before its last prompt's end is another branch, and the older one is kept like any other.
+
+A prompt that holds all of the last prompt and leaves out (or asks again for) its answer goes on in place, and that
+answer is not set aside - unless a kept conversation holds more of the prompt: then both are kept. So a fork that starts
+right behind the last prompt, without the answer, takes that answer's place, and its parent is read again from there, or
+from 0 where the fork grew past the rings. `--snap-every 2048` beside the kept conversations covers that. The kept
+conversation a prompt goes on with is never dropped to make room for the one set aside: another one goes, or where the
+bytes hold no second one the one in the model is not kept. With `MAYA_HY4_SLOT_DIR=none` it frees its place when it is
+taken back (the model has it then), so one conversation more than `MAYA_HY4_SLOT_CAP` can take turns. After an error of
+the engine in such a turn there is no second copy: it is read again from 0, as any conversation the model holds.
+A conversation taken back at an earlier place than `MAYA_HY4_SLOT_RING` reaches goes on from its latest restore point, so
+the text behind that point is read in other pieces than in a conversation that stayed in the model. Sums are rounded in
+another order then, and a greedy answer can part from the other one, as with another `--chunk`.
+The state is saved by position, so a start with another
 ring size (another `--chunk` or context) reads it; under tensor parallel one copy is saved and every member's is
 written back.
 

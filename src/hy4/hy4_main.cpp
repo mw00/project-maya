@@ -786,7 +786,7 @@ struct Slots {
             for (const hy4::SnapCopy& c : points) b += c.rows.size();
             return b;
         }
-        size_t first = 0;                            // (the prompt its conversation began with, tokens; 0: not known)
+        size_t last = 0;                             // (the last prompt it read, tokens; 0: not known)
     };
     static constexpr uint64_t kMeta = 0x3154454d34594855ull;   // "UHY4MET1"
     hy4::Model& m;
@@ -799,8 +799,11 @@ struct Slots {
     std::vector<Slot> list;
     uint64_t clock = 0, seq = 0;
     std::string id;   // (the model's slot identity, once)
-    size_t first = 0;         // (the caches' conversation: the prompt it began with - take() - ...
-    uint64_t old = 0, no = 0; //  ... the slot of an earlier state that it left before that one's end; the last number)
+    size_t last = 0;          // (the caches' conversation: the last prompt, when it was read whole; 0: not known ...
+    uint64_t old = 0, no = 0; //  ... the slot of an earlier state that it left inside that one's answer; the last number)
+    uint64_t safe = 0;        // (the slot the request goes on with: not dropped for the room of the one set aside)
+    size_t last0 = 0;         // (last and old as they were before the request: begin(), stay())
+    uint64_t old0 = 0;
 
     explicit Slots(hy4::Model& model) : m(model) {}
 
@@ -959,20 +962,25 @@ struct Slots {
         while (dir_bytes() > cap) {
             size_t v = list.size();
             for (size_t i = 0; i < list.size(); ++i)
-                if (!list[i].path.empty() && list[i].path != keep_path && (v == list.size() || list[i].used < list[v].used))
+                if (!list[i].path.empty() && list[i].path != keep_path && !(safe && list[i].no == safe) &&
+                    (v == list.size() || list[i].used < list[v].used))
                     v = i;
             if (v == list.size()) break;
             drop(v);
         }
     }
 
-    // the least recently used RAM slot (list.size(): none)
+    // the least recently used RAM slot but the one the request goes on with (list.size(): none)
     size_t oldest() const {
         size_t v = list.size();
         for (size_t i = 0; i < list.size(); ++i)
-            if (list[i].path.empty() && (v == list.size() || list[i].used < list[v].used)) v = i;
+            if (list[i].path.empty() && !(safe && list[i].no == safe) && (v == list.size() || list[i].used < list[v].used))
+                v = i;
         return v;
     }
+    // the conversations RAM may hold: in RAM only one more while the request goes on with a kept one - that one's place is
+    // free once the caches have it (take())
+    size_t places() const { return (size_t) cap + (safe && !files ? 1 : 0); }
     // (RAM only) whether `need` more bytes fit within MAYA_HY4_SLOT_RAM_GB and beside MAYA_HY4_SLOT_FREE_GB of free RAM,
     // at least once the others are dropped
     bool fits(uint64_t need) const {
@@ -988,16 +996,25 @@ struct Slots {
         return false;
     }
     // ... and the room made before they are taken, so the caps hold during a save too (a save that fails then, a GPU's
-    // error, has cost the ones dropped here)
-    void make_room(uint64_t need) {
+    // error, has cost the ones dropped here).  False, and none dropped: no room beside the slot the request goes on with
+    bool make_room(uint64_t need) {
         const uint64_t budget = (uint64_t) (ram_gb * 1e9), low = (uint64_t) (free_gb * 1e9);
         uint64_t avail = low > 0 ? mm3::os::ram_avail() : 0;
-        while (!list.empty() && (list.size() >= (size_t) cap || (budget > 0 && ram_bytes() + need > budget) ||
+        uint64_t stays = 0;
+        for (const Slot& s : list) stays += safe && s.no == safe ? s.ram() : 0;
+        if (stays > 0 && ((budget > 0 && stays + need > budget) ||
+                          (avail > 0 && avail + ram_bytes() - stays < low + need))) {
+            note("not kept: no room beside the conversation that goes on");
+            return false;
+        }
+        while (!list.empty() && (list.size() >= places() || (budget > 0 && ram_bytes() + need > budget) ||
                                  (avail > 0 && avail < low + need))) {
             const size_t v = oldest();
+            if (v == list.size()) break;   // (never: the room beside `safe` is there)
             avail += avail > 0 ? list[v].ram() : 0;
             drop(v);
         }
+        return true;
     }
 
     // at the start: MAYA_HY4_SLOT_*, the folder's slots from earlier runs (what does not check out removed)
@@ -1078,6 +1095,7 @@ struct Slots {
         std::sort(found.begin(), found.end(), [](const Found& a, const Found& b) { return a.t < b.t; });
         for (Found& f : found) {
             f.s.used = ++clock;
+            f.s.no = ++no;
             list.push_back(std::move(f.s));
         }
         char b[320], rb[48];
@@ -1103,14 +1121,27 @@ struct Slots {
         const int64_t n = (int64_t) state.size();
         const uint64_t need = files ? 0 : m.slot_bytes(n, std::min({ring_keep, n, m.ring_rows()})) + m.snap_copies_bytes(n);
         if (!files && !fits(need)) return;
+        std::vector<std::pair<uint64_t, uint64_t>> was;   // (their number and turn, put back where nothing is saved)
         for (Slot& s : list)   // (the older states this one continues, and the one it replaces, go before any other)
-            if ((old && s.no == old) || supersedes(s, state, held)) s.used = 0;
-        if (!files) make_room(need);
+            if ((old && s.no == old) || supersedes(s, state, held)) {
+                was.emplace_back(s.no, s.used);
+                s.used = 0;
+            }
+        auto as_before = [&] {
+            for (Slot& s : list)
+                for (const auto& w : was)
+                    if (s.no == w.first) s.used = w.second;
+        };
+        if (!files && !make_room(need)) {
+            as_before();
+            return;
+        }
         auto buf = std::make_shared<std::vector<uint8_t>>();
         std::string e;
         const uint64_t b = m.slot_save(state, ring_keep, *buf, e);
         if (!b) {
             note("not saved (" + e + ")");
+            as_before();
             return;
         }
         uint64_t idn = 0, kp = 0;
@@ -1127,17 +1158,16 @@ struct Slots {
         s.points = m.snap_copies(n);
         const uint64_t all = s.ram();
         s.no = ++no;
-        s.first = first;
+        s.last = last <= state.size() ? last : 0;
         for (const Held& h : held)
             if (h.start < (long long) state.size()) s.pics.push_back(h);
         list.push_back(std::move(s));
         dirty = false;
         const uint64_t budget = (uint64_t) (ram_gb * 1e9);
-        while (ram_n() > (size_t) cap || (budget > 0 && ram_n() > 1 && ram_bytes() > budget)) {
+        while (ram_n() > places() || (budget > 0 && ram_n() > 1 && ram_bytes() > budget)) {
             const size_t v = oldest();
-            if (v == list.size() || !files || !write_file(list[v])) {
-                if (v < list.size()) drop(v);
-            }
+            if (v == list.size()) break;
+            if (!files || !write_file(list[v])) drop(v);
         }
         char nb[240];
         std::snprintf(nb, sizeof nb, "saved a %zu-token conversation%s (%.2f GB, %.2f s); %zu in RAM",
@@ -1148,29 +1178,20 @@ struct Slots {
         note(nb);
     }
 
-    // the kept conversation this prompt continues the furthest - past `floor` (what the caches' own conversation gives
-    // it) - into the caches: its usable length (state and held then its own; 0: none taken, the caches as they were;
-    // lost: a load that failed and left the caches empty)
-    size_t take(const std::vector<int>& ids, const std::vector<Held>& want, size_t floor, std::vector<int>& state,
-                std::vector<Held>& held, bool& dirty, bool& lost) {
-        lost = false;
-        if (!on || ids.size() < 2) return 0;
+    // the slot this prompt goes on from the furthest - past `len`, which is then that place (list.size(): none).
+    // parent: the number of the slot whose last answer it parts from, 0: none.  Such a slot is an earlier state of the
+    // same conversation - a client that leaves the thinking out sends a history that parts there each turn, and those
+    // states must not push the other conversations out.  One left before its last prompt's end is another branch
+    size_t find(const std::vector<int>& ids, const std::vector<Held>& want, size_t& len, uint64_t* parent = nullptr) const {
         const int64_t back = 511;   // (the window a forward reads before it: Model::resumable's)
-        size_t best = list.size(), len = floor, kin = 0;
-        first = ids.size();   // (a new conversation, unless a slot below is an earlier state of it)
-        old = 0;
+        size_t best = list.size(), kin = 0;
         for (size_t i = 0; i < list.size(); ++i) {
             const Slot& s = list[i];
             const size_t n = s.tokens.size(), c = shared(s, ids, want, std::min(n, ids.size() - 1));
             const bool whole = c == n;
-            // (the prompt holds all of the prompt that slot's conversation began with: the same conversation, further on -
-            //  a client that leaves the thinking out sends a history that parts from the slot before its end each turn,
-            //  and those earlier states must not push the other conversations out.  Conversations that only share their
-            //  system prompt are not)
-            if (s.first > 0 && c >= s.first && c > kin) {
+            if (parent && c > kin && (whole || (s.last > 0 && c + 1 >= s.last))) {
                 kin = c;
-                first = s.first;
-                old = whole ? 0 : s.no;
+                *parent = whole ? 0 : s.no;
             }
             size_t at = c;   // (where a forward can go on: c where its rings reach, else its latest restore point before c)
             if (!whole && std::max<int64_t>(0, (int64_t) c - back) < (int64_t) n - s.keep) {
@@ -1182,6 +1203,53 @@ struct Slots {
             best = i;
             len = at;
         }
+        return best;
+    }
+
+    // a prompt that shares `from` tokens with the caches' conversation and does not continue all of it: that one is set
+    // aside, and the kept one the prompt goes on with stays.  Not where it holds all of the last prompt and leaves out
+    // the answer alone - a client that drops the thinking, an answer asked for again - and no kept one goes further:
+    // it goes on in place
+    void leave(const std::vector<int>& state, const std::vector<Held>& held, bool& dirty, const std::vector<int>& ids,
+               const std::vector<Held>& want, size_t from) {
+        if (!on) return;
+        const bool here = last > 1 && from + 1 >= last;
+        size_t len = here || m.resumable((int64_t) from) ? from : (size_t) m.restorable(ids.data(), (int64_t) from, want);
+        const size_t i = ids.size() < 2 ? list.size() : find(ids, want, len);
+        if (here && i == list.size()) return;
+        safe = i < list.size() && !supersedes(list[i], state, held) ? list[i].no : 0;
+        put(state, held, dirty);
+        safe = 0;
+    }
+
+    // a request begins: the last prompt is not known until its own is about to be read ...
+    void begin() {
+        last0 = last;
+        old0 = old;
+        last = 0;
+    }
+    // ... and it ended before that, the caches with `n` tokens of the conversation before it: that one's again
+    void stay(size_t n) {
+        last = last0 <= n ? last0 : 0;
+        old = old0;
+    }
+
+    // the kept conversation this prompt continues the furthest - past `floor` (what the caches' own conversation gives
+    // it) - into the caches: its usable length (state and held then its own; 0: none taken, the caches as they were;
+    // lost: a load that failed and left the caches empty)
+    size_t take(const std::vector<int>& ids, const std::vector<Held>& want, size_t floor, std::vector<int>& state,
+                std::vector<Held>& held, bool& dirty, bool& lost) {
+        lost = false;
+        struct Within {   // (RAM only: at most cap of them again, however this ends)
+            Slots& z;
+            ~Within() {
+                while (!z.files && z.ram_n() > (size_t) z.cap) z.drop(z.oldest());
+            }
+        } within{*this};
+        if (!on || ids.size() < 2) return 0;
+        size_t len = floor;
+        old = 0;
+        const size_t best = find(ids, want, len, &old);
         if (best == list.size()) return 0;
         Slot& s = list[best];
         const double t0 = now();
@@ -1224,6 +1292,7 @@ struct Slots {
             return 0;
         }
         s.used = ++clock;
+        last = s.last <= len ? s.last : 0;   // (a request that ends before its first forward leaves it so)
         if (!s.path.empty()) {
             std::error_code ec;
             std::filesystem::last_write_time(s.path.substr(0, s.path.size() - 4) + ".meta",
@@ -1234,6 +1303,13 @@ struct Slots {
                       s.tokens.size(), len < s.tokens.size() ? (" at token " + std::to_string(len)).c_str() : "",
                       from_ram ? "RAM" : "the folder", now() - t0, ids.size() - len);
         note(nb);
+        // (RAM only: the caches hold it now, so its place is free for another - not where the prompt leaves it before its
+        //  last answer: the rest of it is another branch)
+        if (!files && (len == s.tokens.size() || (old && s.no == old))) {
+            drop(best);
+            old = 0;
+            dirty = true;
+        }
         return len;
     }
 
@@ -1382,8 +1458,11 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         // (MAYA_HY4_SLOT_KEEP: a prompt that does not continue the caches' conversation sets it aside - before a restore
         //  point changes the rings -, and the kept one it continues the furthest - further than the caches' own or the
         //  restore point - is taken back: only its new tokens are read)
-        const bool slot_switch = slots.on && !(!state.empty() && from == state.size() && state.size() < r.ids.size());
-        if (slot_switch) slots.put(state, held, dirty);
+        //  (one that continues all of it can still be a kept one's start - an answer asked for again that came out the
+        //  same, then back to the long branch behind it: nothing to set aside, but the kept one holds more)
+        const bool goes_on = !state.empty() && from == state.size() && state.size() < r.ids.size();
+        if (slots.on && !goes_on) slots.leave(state, held, dirty, r.ids, asked, from);
+        slots.begin();
         bool moved = false;   // (the caches are no longer those of the whole of `state`)
         if (from > 0 && !m.resumable((int64_t) from)) {   // (the windows before it gone: a restore point, else from 0)
             const size_t shared = from;
@@ -1401,10 +1480,8 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
                 std::fprintf(stderr, "maya hy4 serve: no restore point for %zu shared tokens, %zu to read\n", shared,
                              r.ids.size());
         }
-        const size_t first0 = slots.first;   // (the caches' conversation, as take() finds it)
-        const uint64_t old0 = slots.old;
         bool other = false;   // (the caches hold a kept conversation now, or none)
-        if (slot_switch) {
+        if (slots.on) {
             bool lost = false;
             const size_t back = slots.take(r.ids, asked, from, state, held, dirty, lost);
             other = back > 0 || lost;
@@ -1428,10 +1505,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             err.clear();
             if ((any && !picture_rows(m, pics, r.ids, from, rows, err, &pic_keep, &found, &in.stop)) ||
                 !m.set_pictures(spans_of(m, pics), err) || in.stop.load()) {
-                if (!other) {   // (still the conversation before this request: which kept one goes first is its own)
-                    slots.first = first0;
-                    slots.old = old0;
-                }
+                if (!other) slots.stay(state.size());   // (still the conversation before this request)
                 if (err.empty() && in.stop.load()) {   // (a stop before or while the pictures were read, the last one too)
                     std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0\n", r.ids.size(), now() * 1e3 - t0, from);
                     std::fflush(stdout);
@@ -1450,6 +1524,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             std::vector<Pic>().swap(pics);   // (their pixels: encoded, or kept in pic_keep's own copy - not held for the answer)
             m.set_images(std::move(rows));
             m.snap_pictures(std::move(asked));
+            slots.last = r.ids.size();
         }
         bool ok = true, cancel = false;
         const int C = std::max(1, m.chunk());

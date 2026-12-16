@@ -14433,6 +14433,10 @@ int64_t Model::end() const { return m->end; }
 int64_t Model::restore(const int* ids, int64_t upto, const std::vector<SnapPic>& pics, std::string& err) {
     return m->snap_restore(ids, upto, pics, err);
 }
+int64_t Model::restorable(const int* ids, int64_t upto, const std::vector<SnapPic>& pics) const {
+    const int64_t i = snap_pick(m->snaps, ids, upto, m->end, pics);
+    return i < 0 ? 0 : m->snaps[(size_t) i].at;
+}
 void Model::snap_pictures(std::vector<SnapPic> pics) { m->snap_pic = std::move(pics); }
 
 // ---- conversations kept aside (hy4_main.cpp's MAYA_HY4_SLOT_*; DeepSeek's slot_save / slot_load, #356).  A slot, by
