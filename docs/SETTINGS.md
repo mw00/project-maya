@@ -3266,7 +3266,10 @@ final states the MTP block reads (~60 KB a position) - and its tokens. The Engra
 the tokens alone. A 12K-token conversation is ~0.45 GB, a 100K-token one ~1.9 GB. A kept conversation is taken back
 whole, or at any position its rings reach back to (`MAYA_HY4_SLOT_RING` less the 512-position window: a history whose
 last answer was rendered again). A picture is kept as its place and fingerprint, and the conversation comes back
-only for a prompt with the same pictures at the same places. The state is saved by position, so a start with another
+only for a prompt with the same pictures at the same places. Past the cap the least recently used goes first, but before
+it an earlier state of the conversation being set aside: a client that leaves the thinking out of the history it sends
+parts from its own last state each turn, and those states do not push the other conversations out. A conversation that
+was edited or forked after its first prompt counts as the same one, so its longer, older branch goes first too. The state is saved by position, so a start with another
 ring size (another `--chunk` or context) reads it; under tensor parallel one copy is saved and every member's is
 written back.
 

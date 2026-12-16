@@ -14648,6 +14648,13 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks,
     std::memcpy(toks.data(), data + off, 4 * (size_t) n);
     off += 4 * (size_t) n;
     I.mtp_settle();
+    I.ahead_drop();   // (HY4_AHEAD: a token begun at the old end)
+    // (HY4_KV_GROW: the cache's room past the conversation before this one is lent to experts - back before a row is
+    //  written there: the windows that follow may all end below it.  Ahead of the wait below: it queues the slot tables)
+    if (I.grow_cap < I.o.max_ctx) {
+        cudaSetDevice(I.G[0].dev);
+        if (!I.grow_fit((int64_t) n, err)) return false;
+    }
     for (Gpu& gp : I.G) {
         cudaSetDevice(gp.dev);
         cudaDeviceSynchronize();

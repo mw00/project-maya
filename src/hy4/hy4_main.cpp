@@ -779,6 +779,8 @@ struct Slots {
         int64_t keep = 0;                            // (its rings' rows: positions [n - keep, n))
         std::shared_ptr<std::vector<uint8_t>> data;  // (RAM; null: the file)
         std::vector<Held> pics;
+        uint64_t no = 0;                             // (its number in this run)
+        size_t first = 0;                            // (the prompt its conversation began with, tokens; 0: not known)
     };
     static constexpr uint64_t kMeta = 0x3154454d34594855ull;   // "UHY4MET1"
     hy4::Model& m;
@@ -791,6 +793,8 @@ struct Slots {
     std::vector<Slot> list;
     uint64_t clock = 0, seq = 0;
     std::string id;   // (the model's slot identity, once)
+    size_t first = 0;         // (the caches' conversation: the prompt it began with - take() - ...
+    uint64_t old = 0, no = 0; //  ... the slot of an earlier state that it left before that one's end; the last number)
 
     explicit Slots(hy4::Model& model) : m(model) {}
 
@@ -831,6 +835,26 @@ struct Slots {
             std::remove((list[i].path.substr(0, list[i].path.size() - 4) + ".meta").c_str());
         }
         list.erase(list.begin() + (long) i);
+    }
+
+    // the start a slot shares with a sequence, within lim (a picture before its end in either must be in both, at the
+    // same place: every picture's tokens are the same)
+    static size_t shared(const Slot& s, const std::vector<int>& ids, const std::vector<Held>& pics, size_t lim) {
+        size_t c = 0;
+        while (c < lim && s.tokens[c] == ids[c]) ++c;
+        for (const Held& q : s.pics)
+            if (q.start < (long long) c && std::none_of(pics.begin(), pics.end(), [&](const Held& x) {
+                    return x.start == q.start && x.hash == q.hash; }))
+                c = (size_t) q.start;
+        for (const Held& x : pics)
+            if (x.start < (long long) c && std::none_of(s.pics.begin(), s.pics.end(), [&](const Held& q) {
+                    return x.start == q.start && x.hash == q.hash; }))
+                c = (size_t) x.start;
+        return c;
+    }
+
+    static bool supersedes(const Slot& s, const std::vector<int>& state, const std::vector<Held>& held) {
+        return s.tokens.size() <= state.size() && shared(s, state, held, s.tokens.size()) == s.tokens.size();
     }
 
     // the .meta beside a .bin: what choosing a slot needs (its tokens, its rings' rows, its pictures) without its rows
@@ -1022,6 +1046,8 @@ struct Slots {
     void put(const std::vector<int>& state, const std::vector<Held>& held, bool& dirty, const char* why = "") {
         if (!on || !dirty || state.size() < min_tokens) return;
         const double t0 = now();
+        for (Slot& s : list)   // (the older states this one continues, and the one it replaces, go before any other)
+            if ((old && s.no == old) || supersedes(s, state, held)) s.used = 0;
         auto buf = std::make_shared<std::vector<uint8_t>>();
         std::string e;
         const uint64_t b = m.slot_save(state, ring_keep, *buf, e);
@@ -1032,16 +1058,16 @@ struct Slots {
         uint64_t idn = 0, kp = 0;
         std::memcpy(&idn, buf->data() + 8, 8);
         std::memcpy(&kp, buf->data() + 16 + idn + 8, 8);
-        for (size_t i = list.size(); i-- > 0;)   // (the older states this one continues: superseded)
-            if (list[i].tokens.size() <= state.size() &&
-                std::equal(list[i].tokens.begin(), list[i].tokens.end(), state.begin()))
-                drop(i);
+        for (size_t i = list.size(); i-- > 0;)
+            if (supersedes(list[i], state, held)) drop(i);
         Slot s;
         s.tokens = state;
         s.bytes = b;
         s.used = ++clock;
         s.keep = (int64_t) kp;
         s.data = buf;
+        s.no = ++no;
+        s.first = first;
         for (const Held& h : held)
             if (h.start < (long long) state.size()) s.pics.push_back(h);
         list.push_back(std::move(s));
@@ -1069,22 +1095,22 @@ struct Slots {
         lost = false;
         if (!on || ids.size() < 2) return 0;
         const int64_t back = 511;   // (the window a forward reads before it: Model::resumable's)
-        size_t best = list.size(), len = floor;
+        size_t best = list.size(), len = floor, kin = 0;
+        first = ids.size();   // (a new conversation, unless a slot below is an earlier state of it)
+        old = 0;
         for (size_t i = 0; i < list.size(); ++i) {
             const Slot& s = list[i];
-            const size_t n = s.tokens.size(), lim = std::min(n, ids.size() - 1);
-            size_t c = 0;
-            while (c < lim && s.tokens[c] == ids[c]) ++c;
-            // (a picture before c in either must be in both, at the same place)
-            for (const Held& q : s.pics)
-                if (q.start < (long long) c && std::none_of(want.begin(), want.end(), [&](const Held& x) {
-                        return x.start == q.start && x.hash == q.hash; }))
-                    c = (size_t) q.start;
-            for (const Held& x : want)
-                if (x.start < (long long) c && std::none_of(s.pics.begin(), s.pics.end(), [&](const Held& q) {
-                        return x.start == q.start && x.hash == q.hash; }))
-                    c = (size_t) x.start;
+            const size_t n = s.tokens.size(), c = shared(s, ids, want, std::min(n, ids.size() - 1));
             const bool whole = c == n;
+            // (the prompt holds all of the prompt that slot's conversation began with: the same conversation, further on -
+            //  a client that leaves the thinking out sends a history that parts from the slot before its end each turn,
+            //  and those earlier states must not push the other conversations out.  Conversations that only share their
+            //  system prompt are not)
+            if (s.first > 0 && c >= s.first && c > kin) {
+                kin = c;
+                first = s.first;
+                old = whole ? 0 : s.no;
+            }
             if (!whole && std::max<int64_t>(0, (int64_t) c - back) < (int64_t) n - s.keep) continue;   // (its rings)
             if (c == 0 || c <= len) continue;
             best = i;
@@ -1307,12 +1333,16 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
                 std::fprintf(stderr, "maya hy4 serve: no restore point for %zu shared tokens, %zu to read\n", shared,
                              r.ids.size());
         }
+        const size_t first0 = slots.first;   // (the caches' conversation, as take() finds it)
+        const uint64_t old0 = slots.old;
+        bool other = false;   // (the caches hold a kept conversation now, or none)
         if (slot_switch) {
             bool lost = false;
             const size_t back = slots.take(r.ids, asked, from, state, held, dirty, lost);
+            other = back > 0 || lost;
             if (back > 0) from = back;
             else if (lost) from = 0;
-            moved = moved || back > 0 || lost;
+            moved = moved || other;
         }
         if (moved) {
             state.resize(from);
@@ -1330,6 +1360,10 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             err.clear();
             if ((any && !picture_rows(m, pics, r.ids, from, rows, err, &pic_keep, &found, &in.stop)) ||
                 !m.set_pictures(spans_of(m, pics), err) || in.stop.load()) {
+                if (!other) {   // (still the conversation before this request: which kept one goes first is its own)
+                    slots.first = first0;
+                    slots.old = old0;
+                }
                 if (err.empty() && in.stop.load()) {   // (a stop before or while the pictures were read, the last one too)
                     std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0\n", r.ids.size(), now() * 1e3 - t0, from);
                     std::fflush(stdout);
