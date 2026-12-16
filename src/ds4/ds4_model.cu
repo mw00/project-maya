@@ -2974,6 +2974,7 @@ struct Model::Impl {
         return v != nullptr ? std::atoi(v) != 0 : devs.size() == 1 || auto_borrow;
     }
     bool auto_borrow = false;
+    bool prompt_surplus = false;
     // DS4_TP_BORROW=1 (off by default): a tensor-parallel group's members lend the prompt path their experts' room too
     // (Chunk::tp_lend) - on the flow only (DS4_FLOW_TP=1), which streams the lent slots' experts, each member its part
     // DS4_EXL3_LEND (opt-in: 1 on): an EXL3 pack whose CPU-lane experts are copied into RAM (not read in place) and
@@ -4662,6 +4663,25 @@ struct Model::Impl {
         const char* dc = std::getenv("DS4_CHUNK");   // (tests: down to 16, a short prompt in several chunks)
         if (dc != nullptr) chunk = prompt_par ? std::atoi(dc) : 0;
         else if (chunk > 0 && o.prefill_chunk < 0) chunk = chunk_default(chunk);
+        // (DS4_PROMPT_FAST=1) when every expert fits in VRAM with >= 8 GiB headroom left over, allow an 8K prompt
+        // chunk and a 128 MB attention slab (auto_mb in chunk_dims) - halving dense-weight dequants and doubling
+        // expert row counts on long prompts without ever evicting experts on tighter GPUs (alloc_chunks_fit still halves)
+        if (prompt_fast_on()) {
+            double exp_b = 0, other_b = 0, room = 0;
+            for (const auto& kt : pk.t) {
+                const std::string& n = kt.first;
+                if (n.find(".engram.embed.") != std::string::npos || n.rfind("vision.", 0) == 0 || n == "embed.weight" ||
+                    (!o.dspark && n.rfind("mtp.", 0) == 0))
+                    continue;
+                (n.find(".ffn.experts.") != std::string::npos ? exp_b : other_b) += (double) kt.second.bytes;
+            }
+            for (const Dev& d : devs)
+                room += std::max(0.0, (double) d.free0 - (double) keep_b(d) - 1.5 * (1 << 30)) * o.vram_experts;
+            if (room - (exp_b + other_b) >= 8.0 * (double) (1ull << 30)) {
+                prompt_surplus = true;
+                if (dc == nullptr && o.prefill_chunk < 0 && chunk > 0 && chunk < 8192) chunk = 8192;
+            }
+        }
         // (experts read from files on several GPUs: 4096 - 3x V100, Maya-XS: an 8K prompt +30%, 32K +8%, 3.5% more
         // experts in VRAM, decode the same; --prefill-chunk sets it by hand)
         // (the chunk is a PC's cap, set when the model loads: a prompt shorter than it is read in one pass whatever it is,
@@ -6197,7 +6217,8 @@ struct Model::Impl {
         // DS4_ATTN_SLAB_MB / DS4_W16_MB set them by hand.
         const size_t row_b = (size_t) HQ * 10 + (size_t) OG * g.o_lora * 6;   // (q, o F32; o FP16; oa F32 + FP16)
         size_t auto_mb = 8;
-        for (size_t s = 64; s > 8 && mem > 0; s /= 2) {
+        const size_t max_slab = (prompt_fast_on() && prompt_surplus) ? 128 : 64;
+        for (size_t s = max_slab; s > 8 && mem > 0; s /= 2) {
             const size_t rows = std::max<size_t>(64, (s << 20) / (size_t) HQ / 64 * 64);
             if ((double) (rows * row_b + ((2 * s) << 20)) <= 0.03 * (double) mem) {
                 auto_mb = s;
@@ -6212,7 +6233,7 @@ struct Model::Impl {
         // (DS4_AI_RUN, on unless 0 since v1.1.55: room for a run's own rows; 0: the context's rows, the buffers and expert placement of before)
         static const bool ai_run = [] { const char* e = std::getenv("DS4_AI_RUN"); return e == nullptr || *e == 0 || std::atoi(e) != 0; }();
         c.AIM = ai_run ? std::max(c.AI, 128) : c.AI;
-        c.w16_elems = (w16_mb != nullptr ? (size_t) std::max(1, std::atoi(w16_mb)) : 2 * auto_mb) << 19;
+        c.w16_elems = (w16_mb != nullptr ? (size_t) std::max(1, std::atoi(w16_mb)) : 2 * std::min<size_t>(auto_mb, 64)) << 19;
     }
 
     // the chunk buffers, or a smaller chunk where they do not fit: what one try allocated given back, the chunk halved
@@ -6511,6 +6532,65 @@ struct Model::Impl {
         return on;
     }
 #endif
+    static bool prompt_fast_on() {
+        static const bool on = [] {
+            const char* v = ds4_env("DS4_PROMPT_FAST");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on;
+    }
+    static bool opt_or_fast(const char* name) {
+        if (const char* v = ds4_env(name); v != nullptr && v[0] != '\0') return std::atoi(v) != 0;
+        return prompt_fast_on();
+    }
+#if defined(MAYA_USE_HIP)
+    // DS4_LT_F16=1: prompt dense GEMMs via hipBLASLt FP16-out (FP32 compute accumulation), widened in place;
+    // opt-in because output rounding to FP16 is not bit-identical (quality cleared by KL).
+    static bool lt_f16_on() {
+        static const bool on = opt_or_fast("DS4_LT_F16");
+        return on;
+    }
+#endif
+    static bool woa_contig_on() {
+        static const bool on = opt_or_fast("DS4_WOA_CONTIG");
+        return on;
+    }
+    static bool hc_mix_fused_on() {
+        static const bool on = opt_or_fast("DS4_HC_MIX_FUSED");
+        return on;
+    }
+    static bool q_f16_on() {
+        static const bool on = opt_or_fast("DS4_Q_F16");
+        return on;
+    }
+    static bool o_f16_fused_on() {
+        static const bool on = opt_or_fast("DS4_O_F16_FUSED");
+        return on;
+    }
+    static bool gate_gemm_on() {
+        static const bool on = opt_or_fast("DS4_GATE_GEMM");
+        return on;
+    }
+    static bool sh_f16_on() {
+        static const bool on = opt_or_fast("DS4_SH_F16");
+        return on;
+    }
+    static constexpr int kPromptFastMinT = 64;   // short decode prompts (<64 tok) stay bit-exact with default path
+#if defined(MAYA_USE_HIP)
+    // Direct FP16-out dense GEMM into y16 (skips widen_rows_f16 + rows_f16 when the consumer reads FP16 directly).
+    // Returns true if hipBLASLt handled every column tile; false leaves y16 partial so caller falls back to FP32 gemm.
+    bool gemm_f16_out(Dev& d, Chunk& c, const x3::Mat& m, const uint16_t* x16, int ldx, int rows, uint16_t* y16, int ldy) {
+        if (rows < lt::kMinRows) return false;
+        const int cols = std::max(128, (int) std::min<size_t>((size_t) m.n, c.w16_elems / (size_t) m.k) / 128 * 128);
+        for (int c0 = 0; c0 < m.n; c0 += cols) {
+            const int nc = std::min(cols, m.n - c0);
+            if (m.fmt != 0) gg::rows(nc == m.n ? m : gg::view(m, c0, nc), c.w16, false, d.st);
+            else x3::reconstruct_rows(nc == m.n ? m : x3::view(m, c0, nc), c.w16, false, d.st);
+            if (!lt::gemm_f16(d.st, c.w16, nc, m.k, x16, ldx, rows, y16 + c0, ldy)) return false;
+        }
+        return true;
+    }
+#endif
     // y[r][c] = x16[r] . W[:, c] (+ beta y) for r < rows: W reconstructed to FP16 in whole 128-column blocks, cuBLAS
     bool gemm(Dev& d, Chunk& c, const x3::Mat& m, const uint16_t* x16, int ldx, int rows, float* y, int ldy, float beta,
               std::string& err) {
@@ -6521,6 +6601,11 @@ struct Model::Impl {
             if (m.fmt != 0) gg::rows(nc == m.n ? m : gg::view(m, c0, nc), c.w16, false, d.st);   // (a GGUF's)
             else x3::reconstruct_rows(nc == m.n ? m : x3::view(m, c0, nc), c.w16, false, d.st);
 #if defined(MAYA_USE_HIP)
+            if (beta == 0.0f && lt_f16_on() && rows >= kPromptFastMinT &&
+                lt::gemm_f16(d.st, c.w16, nc, m.k, x16, ldx, rows, (uint16_t*) (y + c0), 2 * ldy)) {
+                widen_rows_f16(y + c0, nc, (size_t) ldy, rows, d.st, prompt_f16_check());
+                continue;
+            }
             if (beta == 0.0f && prompt_f16(d)) {   // (FP16 written at the start of each FP32 row: 2 ldy halves apart)
                 const float one16 = 1.0f;
                 const cublasStatus_t f16 = cublasGemmEx(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, nc, rows, m.k, &one16, c.w16, CUDA_R_16F,
@@ -6641,6 +6726,8 @@ struct Model::Impl {
     // hc_mix over a chunk: the dots by an F32 GEMM, then the rms scale
     bool hc_mix_chunk(Dev& d, Chunk& c, const float* h, const float* fn, int T, float* mixes, std::string& err) {
         const int hcd = g.hc * g.dim, n_mix = (2 + g.hc) * g.hc;
+        if (hc_mix_fused_on() && T >= kPromptFastMinT && hc_mix_scale_chunk(h, fn, hcd, n_mix, T, g.eps, mixes, d.st))
+            return true;
         const float one = 1.0f, zero = 0.0f;
         if (cublasSgemm(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, n_mix, T, hcd, &one, fn, hcd, h, hcd, &zero, mixes, 32) !=
             CUBLAS_STATUS_SUCCESS) {
@@ -21459,25 +21546,28 @@ struct Model::Impl {
                 chunk_allreduce_on(d, c, ab, mi, c.acc + (size_t) a0 * D, na * D, c.ar_s, c.ar_aux2);
                 continue;
             }
-            if (!gemm(d, c, l.wq_b, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, c.q, HQ, 0.0f, err)) return false;
-            Finish fr;
-            fr.rd = g.rd;
-            fr.pos = (int) (p0 + a0);
-            fr.vpp = NHL;
-            fr.freqs = freqs;
-            finish(c.q, na * NHL, HD, HD, fr, s);
+            const bool wmma_slab = na > kAttnScratchT && sparse_attn_wmma_ready(NHL, HD);
+            const uint16_t* q16_in = nullptr;
+#if defined(MAYA_USE_HIP)
+            if (q_f16_on() && wmma_slab && na >= kPromptFastMinT &&
+                gemm_f16_out(d, c, l.wq_b, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, (uint16_t*) c.q, HQ)) {
+                rope_f16_inplace((uint16_t*) c.q, na * NHL, HD, g.rd, (int) (p0 + a0), NHL, freqs, s);
+                q16_in = (const uint16_t*) c.q;
+            }
+#endif
+            if (q16_in == nullptr) {
+                if (!gemm(d, c, l.wq_b, c.qr16 + (size_t) a0 * g.q_lora, g.q_lora, na, c.q, HQ, 0.0f, err))
+                    return false;
+                Finish fr;
+                fr.rd = g.rd;
+                fr.pos = (int) (p0 + a0);
+                fr.vpp = NHL;
+                fr.freqs = freqs;
+                finish(c.q, na * NHL, HD, HD, fr, s);
+            }
             prof_mark(d, 6, true);
-            AttnRows ar;
-            ar.gen = 1;
-            ar.p0 = p0;
-            ar.t0 = a0;
-            ar.win = g.win;
-            ar.R = l.ratio;
-            ar.kcap = g.ix_topk;
-            sparse_attn(c.q, c.ext, ckv, c.topk + (size_t) a0 * topk_stride(), (int) topk_stride(), ar, l.sink, NHL, HD,
-                        na, 1.0f / std::sqrt((float) HD), c.o, s, kKvFp4, na > kAttnScratchT ? kAttnWmma : 0,
-                        &d.attn_scr);   // (a short last slab: the scratch)
-            prof_mark(d, 7, true);
+            const int per = HQ / OG;
+            const bool woa_contig = woa_contig_on() && OG > 1 && (NHL % OG) == 0 && per == (NHL / OG) * HD;
             Finish fo;
             fo.rd = g.rd;
             fo.pos = (int) (p0 + a0);
@@ -21488,13 +21578,45 @@ struct Model::Impl {
             fo.dst = c.o16;   // (straight to the FP16 rows wo_a reads - rows_f16's rounding of the same values: one pass
             fo.dst_stride = HD;   // over the slab's 2048 x 32768 outputs, not three)
             fo.dst_f16 = 1;
-            finish(c.o, na * NHL, HD, HD, fo, s);
-            const int per = HQ / OG;
-            for (int gi = 0; gi < OG; ++gi)
-                if (!gemm(d, c, l.wo_a[gi], c.o16 + (size_t) gi * per, HQ, na, c.oa + (size_t) gi * g.o_lora,
-                          OG * g.o_lora, 0.0f, err))
-                    return false;
-            x3::rows_f16(c.oa, OG * g.o_lora, nullptr, na, OG * g.o_lora, c.oa16, s);
+            fo.dst_og = woa_contig ? OG : 0;
+            AttnRows ar;
+            ar.gen = 1;
+            ar.p0 = p0;
+            ar.t0 = a0;
+            ar.win = g.win;
+            ar.R = l.ratio;
+            ar.kcap = g.ix_topk;
+            bool fin_done = false;
+            const bool try_fuse_o = o_f16_fused_on() && wmma_slab;
+            sparse_attn(c.q, c.ext, ckv, c.topk + (size_t) a0 * topk_stride(), (int) topk_stride(), ar, l.sink, NHL, HD,
+                        na, 1.0f / std::sqrt((float) HD), c.o, s, kKvFp4, na > kAttnScratchT ? kAttnWmma : 0,
+                        &d.attn_scr, try_fuse_o ? &fo : nullptr, try_fuse_o ? &fin_done : nullptr, q16_in);
+            prof_mark(d, 7, true);
+            if (!fin_done) finish(c.o, na * NHL, HD, HD, fo, s);
+            const int woa_ldx = woa_contig ? per : HQ;
+            bool woa_direct = false;
+#if defined(MAYA_USE_HIP)
+            if (lt_f16_on() && na >= kPromptFastMinT) {
+                woa_direct = true;
+                for (int gi = 0; gi < OG; ++gi) {
+                    const uint16_t* ox = woa_contig ? c.o16 + (size_t) gi * na * per : c.o16 + (size_t) gi * per;
+                    if (!gemm_f16_out(d, c, l.wo_a[gi], ox, woa_ldx, na, c.oa16 + (size_t) gi * g.o_lora,
+                                      OG * g.o_lora)) {
+                        woa_direct = false;
+                        break;
+                    }
+                }
+            }
+#endif
+            if (!woa_direct) {
+                for (int gi = 0; gi < OG; ++gi) {
+                    const uint16_t* ox = woa_contig ? c.o16 + (size_t) gi * na * per : c.o16 + (size_t) gi * per;
+                    if (!gemm(d, c, l.wo_a[gi], ox, woa_ldx, na, c.oa + (size_t) gi * g.o_lora, OG * g.o_lora, 0.0f,
+                              err))
+                        return false;
+                }
+                x3::rows_f16(c.oa, OG * g.o_lora, nullptr, na, OG * g.o_lora, c.oa16, s);
+            }
             if (!gemm(d, c, l.wo_b, c.oa16, OG * g.o_lora, na, c.acc + (size_t) a0 * D, D, 0.0f, err)) return false;
             prof_mark(d, 1, true);
             if (slab_ar) {
@@ -21534,7 +21656,15 @@ struct Model::Impl {
                 CK(cudaMemcpyAsync(stage->h_x, c.x, (size_t) T * D * 4, cudaMemcpyDeviceToHost, d.st2));
         }
         if (!hp_f16) x3::rows_f16(c.x, D, nullptr, T, D, c.x16, s);
-        gemv_f32(l.gate_w, c.x, l.n_exp, D, T, c.glog, 1024, s);   // (F32 x: the token path's bits)
+        bool gate_done = false;
+#if defined(MAYA_USE_HIP)
+        if (gate_gemm_on() && T >= kPromptFastMinT && (size_t) l.n_exp * D <= c.w16_elems) {
+            if (l.gate_w.h != nullptr) bf16_to_f16(l.gate_w.h, c.w16, (size_t) l.n_exp * D, s);
+            else x3::rows_f16(l.gate_w.f, D, nullptr, l.n_exp, D, c.w16, s);
+            gate_done = lt::gemm(s, c.w16, l.n_exp, D, c.x16, D, T, c.glog, 1024);
+        }
+#endif
+        if (!gate_done) gemv_f32(l.gate_w, c.x, l.n_exp, D, T, c.glog, 1024, s);   // (F32 x: the token path's bits)
         for (int r0 = 0; r0 < T; r0 += kVlRows) {   // (route()'s image bits cover kVlRows rows a call)
             const int nr = std::min(kVlRows, T - r0);
             VlBits vb;
@@ -21576,10 +21706,22 @@ struct Model::Impl {
         unsigned rh_sq = 0;
         if (rhp && !rh_p_early(c, L0, T, n_vs, s, rh_vt, rh_sq, err)) return false;
         // the shared expert into acc while the host waits for the bounds
-        if (!gemm(d, c, l.s1, c.x16, D, T, c.sg, FF, 0.0f, err) || !gemm(d, c, l.s3, c.x16, D, T, c.su, FF, 0.0f, err))
-            return false;
-        swiglu(c.sg, c.su, T * FF, g.lim, c.sg, s);
-        x3::rows_f16(c.sg, FF, nullptr, T, FF, c.sh16, s);
+        bool sh_f16_done = false;
+#if defined(MAYA_USE_HIP)
+        if (lt_f16_on() && sh_f16_on() && T >= kPromptFastMinT &&
+            gemm_f16_out(d, c, l.s1, c.x16, D, T, (uint16_t*) c.sg, FF) &&
+            gemm_f16_out(d, c, l.s3, c.x16, D, T, (uint16_t*) c.su, FF)) {
+            swiglu_f16_io((const uint16_t*) c.sg, (const uint16_t*) c.su, T * FF, g.lim, c.sh16, s);
+            sh_f16_done = true;
+        }
+#endif
+        if (!sh_f16_done) {
+            if (!gemm(d, c, l.s1, c.x16, D, T, c.sg, FF, 0.0f, err) ||
+                !gemm(d, c, l.s3, c.x16, D, T, c.su, FF, 0.0f, err))
+                return false;
+            swiglu(c.sg, c.su, T * FF, g.lim, c.sg, s);
+            x3::rows_f16(c.sg, FF, nullptr, T, FF, c.sh16, s);
+        }
         if (!gemm(d, c, l.s2, c.sh16, FF, T, c.acc, D, 0.0f, err)) return false;
         const bool xsum = c.acc64 != nullptr && chunk_par();   // (moe_combine_x's: from 0 each layer)
         if (xsum) CK(cudaMemsetAsync(c.acc64, 0, (size_t) T * D * sizeof(long long), s));
@@ -24357,7 +24499,7 @@ struct Model::Impl {
 #if defined(MAYA_USE_HIP)
         if (prompt_f16_check())   // (DS4_PROMPT_F16_CHECK: FP16's range, on every device)
             for (Dev& dv : devs) {
-                if (!prompt_f16(dv)) continue;
+                if (!prompt_f16(dv) && !lt_f16_on()) continue;
                 cudaSetDevice(dv.id);
                 CK(cudaStreamSynchronize(dv.st));
                 const unsigned long long bad = widen_bad_take();

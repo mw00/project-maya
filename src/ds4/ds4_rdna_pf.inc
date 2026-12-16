@@ -169,6 +169,25 @@ __device__ __forceinline__ void decode_iq1s_32_reg(const uint8_t* blk, float d, 
     const uint32_t h0 = (uint32_t) __half_as_ushort(__float2half_rn(dl * (-1.0f + dt)));
     const uint32_t h1 = (uint32_t) __half_as_ushort(__float2half_rn(dl * (0.0f + dt)));
     const uint32_t h2 = (uint32_t) __half_as_ushort(__float2half_rn(dl * (1.0f + dt)));
+#if defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t p01 = h0 | (h1 << 16);
+    const uint32_t p20 = h2;
+    auto perm_pair = [&](uint32_t pair) __attribute__((always_inline)) -> uint32_t {
+        const uint32_t sel = (0x01000100u | (pair << 1)) | (pair << 9);
+        return __builtin_amdgcn_perm(p20, p01, sel);
+    };
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        const uint32_t g = Gs[((q4 >> (8 * p)) & 255u) | (((h >> (3 * p)) & 7u) << 8)];
+        const uint32_t r01 = __builtin_amdgcn_perm(0u, g, 0x04010400u);
+        const uint32_t r23 = __builtin_amdgcn_perm(0u, g, 0x04030402u);
+        const uint32_t v0 = perm_pair(r01 & 0x00030003u);
+        const uint32_t v1 = perm_pair(r23 & 0x00030003u);
+        const uint32_t v2 = perm_pair((r01 >> 4) & 0x00030003u);
+        const uint32_t v3 = perm_pair((r23 >> 4) & 0x00030003u);
+        wv[p] = make_uint4(v0, v1, v2, v3);
+    }
+#else
     const uint64_t lut = (uint64_t) h0 | ((uint64_t) h1 << 16) | ((uint64_t) h2 << 32);
     auto pick = [&](uint32_t c) __attribute__((always_inline)) -> uint32_t {
         return (uint32_t) (lut >> (c << 4)) & 0xffffu;
@@ -182,6 +201,7 @@ __device__ __forceinline__ void decode_iq1s_32_reg(const uint8_t* blk, float d, 
         const uint32_t v3 = pick((g >> 20) & 3u) | (pick((g >> 28) & 3u) << 16);
         wv[p] = make_uint4(v0, v1, v2, v3);
     }
+#endif
 }
 
 __device__ __forceinline__ void decode_iq1s_32(const uint8_t* blk, float d, int ib, uint16_t* dst,
@@ -224,12 +244,12 @@ __device__ __forceinline__ void decode_iq2xxs_32(const uint8_t* blk, float d, in
 }
 
 // 128-row, 8-wave (256-thread) RDNA3/4 WMMA prefill kernel: 2 threads/weight row (half decode cycles) & 2x row reuse.
-template <int T, bool GU>
+template <int T, bool GU, bool L1G = false, bool FastFrag = false>
 __global__ void __launch_bounds__(256) set_rdna_pf_128_kernel(const SetArgs a) {
 #if defined(MAYA_RDNA_WMMA)
     using namespace maya::kernels;
     constexpr int BM = 128;
-    constexpr int kTabN = Ty<T>::TAB > 0 ? Ty<T>::TAB : 1;
+    constexpr int kTabN = (L1G && T == kIQ1_S) ? 1 : (Ty<T>::TAB > 0 ? Ty<T>::TAB : 1);
     __shared__ __align__(16) uint16_t Xs[BM * kLd];
     __shared__ __align__(16) uint16_t Ws[kBN * kLd];
     __shared__ __align__(16) uint32_t Gs[kTabN];
@@ -258,7 +278,9 @@ __global__ void __launch_bounds__(256) set_rdna_pf_128_kernel(const SetArgs a) {
         wrow = blob + a.tr[2] + (size_t) (col_blk * 128 + wr) * rb;
     }
 
-    if constexpr (T == kIQ1_S || T == kIQ2_XXS) {
+    if constexpr (T == kIQ1_S) {
+        if constexpr (!L1G) load_tab<T>(Gs);
+    } else if constexpr (T == kIQ2_XXS) {
         load_tab<T>(Gs);
     } else if constexpr (T == kIQ3_XXS) {
         Gs[tid] = iq3xxs_grid[tid];
@@ -298,7 +320,7 @@ __global__ void __launch_bounds__(256) set_rdna_pf_128_kernel(const SetArgs a) {
     };
     auto tile_frag = [&](const uint16_t* ptr) __attribute__((always_inline)) {
 #if defined(__GFX11__)
-        if constexpr (T == kIQ1_S || T == kIQ2_XXS) {
+        if constexpr (!FastFrag && (T == kIQ1_S || T == kIQ2_XXS)) {
             // Match rocWMMA's two copies of a row. The upper half-wave
             // contributes its own eight K values before its peer's eight.
             const uint4* q = (const uint4*) ptr;
@@ -339,6 +361,7 @@ __global__ void __launch_bounds__(256) set_rdna_pf_128_kernel(const SetArgs a) {
     };
 
     if constexpr (T == kIQ1_S) {
+        const uint32_t* const gtab = L1G ? iq1s_grid_gpu : Gs;
         for (int kb = 0; kb < nk / 4; ++kb) {
             const uint8_t* blk = wrow + (size_t) kb * 50;
             const float d = h2f(blk);
@@ -346,7 +369,7 @@ __global__ void __launch_bounds__(256) set_rdna_pf_128_kernel(const SetArgs a) {
             for (int s = 0; s < 4; ++s) {
                 const int ks = 4 * kb + s;
                 uint4 wv[4];
-                decode_iq1s_32_reg(blk, d, 2 * s + wh, wv, Gs);
+                decode_iq1s_32_reg(blk, d, 2 * s + wh, wv, gtab);
                 lds_sync();
                 x_store();
 #pragma unroll
@@ -454,13 +477,13 @@ __global__ void __launch_bounds__(256) set_rdna_pf_128_kernel(const SetArgs a) {
 #endif
 }
 
-template <int T, bool GU, int G>
+template <int T, bool GU, int G, bool L1G = false, bool FastFrag = false>
 __global__ void __launch_bounds__(128) set_rdna_pf_kernel(const SetArgs a) {
 #if defined(MAYA_RDNA_WMMA)
     using namespace maya::kernels;
     constexpr int BM = 32 * G;
     constexpr int XV = 2 * G;
-    constexpr int kTabN = T == kIQ1_S ? 2048 : (T == kIQ2_XXS ? 512 : (T == kIQ3_XXS ? 256 : 4));
+    constexpr int kTabN = (L1G && T == kIQ1_S) ? 1 : (T == kIQ1_S ? 2048 : (T == kIQ2_XXS ? 512 : (T == kIQ3_XXS ? 256 : 4)));
     __shared__ __align__(16) uint16_t Xs[BM * kLd];
     __shared__ __align__(16) uint16_t Ws[kBN * kLd];
     __shared__ __align__(16) uint32_t Gs[kTabN];
@@ -489,9 +512,11 @@ __global__ void __launch_bounds__(128) set_rdna_pf_kernel(const SetArgs a) {
     }
 
     if constexpr (T == kIQ1_S) {
-        const uint4* g4 = (const uint4*) iq1s_grid_gpu;
-        uint4* s4 = (uint4*) Gs;
-        for (int i = tid; i < 512; i += 128) s4[i] = g4[i];
+        if constexpr (!L1G) {
+            const uint4* g4 = (const uint4*) iq1s_grid_gpu;
+            uint4* s4 = (uint4*) Gs;
+            for (int i = tid; i < 512; i += 128) s4[i] = g4[i];
+        }
     } else if constexpr (T == kIQ2_XXS) {
         const uint4* g4 = (const uint4*) iq2xxs_grid;
         uint4* s4 = (uint4*) Gs;
@@ -540,7 +565,7 @@ __global__ void __launch_bounds__(128) set_rdna_pf_kernel(const SetArgs a) {
     };
     auto tile_frag = [&](const uint16_t* ptr) __attribute__((always_inline)) {
 #if defined(__GFX11__)
-        if constexpr (T == kIQ1_S || T == kIQ2_XXS) {
+        if constexpr (!FastFrag && (T == kIQ1_S || T == kIQ2_XXS)) {
             const uint4* q = (const uint4*) ptr;
             const uint4 a = q[lane >> 4], b = q[1 - (lane >> 4)];
             wmma_h16 v;
@@ -580,6 +605,7 @@ __global__ void __launch_bounds__(128) set_rdna_pf_kernel(const SetArgs a) {
     };
 
     if constexpr (T == kIQ1_S) {
+        const uint32_t* const gtab = L1G ? iq1s_grid_gpu : Gs;
         for (int kb = 0; kb < nk / 4; ++kb) {
             const uint8_t* blk = wrow + (size_t) kb * 50;
             const float d = h2f(blk);
@@ -588,8 +614,8 @@ __global__ void __launch_bounds__(128) set_rdna_pf_kernel(const SetArgs a) {
                 const int ks = 4 * kb + s;
                 if (ks > 0) lds_sync();
                 x_store();
-                decode_iq1s_32(blk, d, 2 * s, Ws + tid * kLd, Gs);
-                decode_iq1s_32(blk, d, 2 * s + 1, Ws + tid * kLd + 32, Gs);
+                decode_iq1s_32(blk, d, 2 * s, Ws + tid * kLd, gtab);
+                decode_iq1s_32(blk, d, 2 * s + 1, Ws + tid * kLd + 32, gtab);
                 lds_sync();
                 if (ks + 1 < nk) x_load(ks + 1);
                 products();
@@ -769,6 +795,34 @@ bool try_launch(const SetArgs& a, unsigned grid_z, cudaStream_t s) {
             int cur_dev = 0;
             if (hb != nullptr && (cudaGetDevice(&cur_dev) != cudaSuccess || cur_dev < 0 || cur_dev >= 64))
                 cur_dev = -1;
+            static const bool l1g_on = [] {
+                if (const char* e = std::getenv("DS4_IQ1_L1G"); e != nullptr && e[0] != '\0') return std::atoi(e) != 0;
+                const char* pf = std::getenv("DS4_PROMPT_FAST");
+                return pf != nullptr && std::atoi(pf) != 0;
+            }();
+            static const bool ffrag_env = [] {
+                if (const char* e = std::getenv("DS4_IQ1_FAST_FRAG"); e != nullptr && e[0] != '\0')
+                    return std::atoi(e) != 0;
+                const char* pf = std::getenv("DS4_PROMPT_FAST");
+                return pf != nullptr && std::atoi(pf) != 0;
+            }();
+            const bool ffrag_on = ffrag_env && a.max_rows >= 32;
+            const auto launch_bm = [&](dim3 grid, const SetArgs& ta, int bm) {
+                if (bm == 128) {
+                    if (T == kIQ1_S && ffrag_on && l1g_on) set_rdna_pf_128_kernel<T, GU, true, true><<<grid, 256, 0, s>>>(ta);
+                    else if (T == kIQ1_S && ffrag_on) set_rdna_pf_128_kernel<T, GU, false, true><<<grid, 256, 0, s>>>(ta);
+                    else set_rdna_pf_128_kernel<T, GU, false, false><<<grid, 256, 0, s>>>(ta);
+                } else if (bm == 64) {
+                    if (l1g_on && T == kIQ1_S) {
+                        if (ffrag_on) set_rdna_pf_kernel<T, GU, 2, true, true><<<grid, 128, 0, s>>>(ta);
+                        else set_rdna_pf_kernel<T, GU, 2, true, false><<<grid, 128, 0, s>>>(ta);
+                    } else
+                        set_rdna_pf_kernel<T, GU, 2, false, false><<<grid, 128, 0, s>>>(ta);
+                } else {
+                    if (ffrag_on && T == kIQ1_S) set_rdna_pf_kernel<T, GU, 1, false, true><<<grid, 128, 0, s>>>(ta);
+                    else set_rdna_pf_kernel<T, GU, 1, false, false><<<grid, 128, 0, s>>>(ta);
+                }
+            };
             const auto run_tier = [&](int t_le, int t_ge, int bm) {
                 const int lo_req = std::max(le0, t_le);
                 const int hi_req = (ge0 > 0 && t_ge > 0) ? std::min(ge0, t_ge) : (ge0 > 0 ? ge0 : t_ge);
@@ -815,9 +869,7 @@ bool try_launch(const SetArgs& a, unsigned grid_z, cudaStream_t s) {
                                 t.tiles = R.d + off;
                                 t.n_tiles = (int) n_tiles;
                                 const dim3 grid((unsigned) (N / bn), (unsigned) n_tiles, 1u);
-                                if (bm == 128) set_rdna_pf_128_kernel<T, GU><<<grid, 256, 0, s>>>(t);
-                                else if (bm == 64) set_rdna_pf_kernel<T, GU, 2><<<grid, 128, 0, s>>>(t);
-                                else set_rdna_pf_kernel<T, GU, 1><<<grid, 128, 0, s>>>(t);
+                                launch_bm(grid, t, bm);
                                 return;
                             }
                             (void) cudaGetLastError();
@@ -826,9 +878,7 @@ bool try_launch(const SetArgs& a, unsigned grid_z, cudaStream_t s) {
                 }
                 const int eff_max = (hi_req > 0) ? std::min(a.max_rows, hi_req - 1) : a.max_rows;
                 const dim3 grid((unsigned) ((eff_max + bm - 1) / bm), (unsigned) (N / bn), grid_z);
-                if (bm == 128) set_rdna_pf_128_kernel<T, GU><<<grid, 256, 0, s>>>(t);
-                else if (bm == 64) set_rdna_pf_kernel<T, GU, 2><<<grid, 128, 0, s>>>(t);
-                else set_rdna_pf_kernel<T, GU, 1><<<grid, 128, 0, s>>>(t);
+                launch_bm(grid, t, bm);
             };
             run_tier(0, 33, 32);
             if (opt == 4) {
@@ -845,9 +895,32 @@ bool try_launch(const SetArgs& a, unsigned grid_z, cudaStream_t s) {
         const dim3 grid = (a.tiles != nullptr && a.n_tiles > 0)
                               ? dim3((unsigned) (N / bn), (unsigned) a.n_tiles, 1u)
                               : dim3((unsigned) ((a.max_rows + bm - 1) / bm), (unsigned) (N / bn), grid_z);
-        if (use128) set_rdna_pf_128_kernel<T, GU><<<grid, 256, 0, s>>>(a);
-        else if (use64) set_rdna_pf_kernel<T, GU, 2><<<grid, 128, 0, s>>>(a);
-        else set_rdna_pf_kernel<T, GU, 1><<<grid, 128, 0, s>>>(a);
+        static const bool l1g_on = [] {
+            if (const char* e = std::getenv("DS4_IQ1_L1G"); e != nullptr && e[0] != '\0') return std::atoi(e) != 0;
+            const char* pf = std::getenv("DS4_PROMPT_FAST");
+            return pf != nullptr && std::atoi(pf) != 0;
+        }();
+        static const bool ffrag_env = [] {
+            if (const char* e = std::getenv("DS4_IQ1_FAST_FRAG"); e != nullptr && e[0] != '\0')
+                return std::atoi(e) != 0;
+            const char* pf = std::getenv("DS4_PROMPT_FAST");
+            return pf != nullptr && std::atoi(pf) != 0;
+        }();
+        const bool ffrag_on = ffrag_env && a.max_rows >= 32;
+        if (use128) {
+            if (T == kIQ1_S && ffrag_on && l1g_on) set_rdna_pf_128_kernel<T, GU, true, true><<<grid, 256, 0, s>>>(a);
+            else if (T == kIQ1_S && ffrag_on) set_rdna_pf_128_kernel<T, GU, false, true><<<grid, 256, 0, s>>>(a);
+            else set_rdna_pf_128_kernel<T, GU, false, false><<<grid, 256, 0, s>>>(a);
+        } else if (use64) {
+            if (l1g_on && T == kIQ1_S) {
+                if (ffrag_on) set_rdna_pf_kernel<T, GU, 2, true, true><<<grid, 128, 0, s>>>(a);
+                else set_rdna_pf_kernel<T, GU, 2, true, false><<<grid, 128, 0, s>>>(a);
+            } else
+                set_rdna_pf_kernel<T, GU, 2, false, false><<<grid, 128, 0, s>>>(a);
+        } else {
+            if (ffrag_on && T == kIQ1_S) set_rdna_pf_kernel<T, GU, 1, false, true><<<grid, 128, 0, s>>>(a);
+            else set_rdna_pf_kernel<T, GU, 1, false, false><<<grid, 128, 0, s>>>(a);
+        }
         return true;
     }
 #endif

@@ -2487,19 +2487,23 @@ bool light_on() {   // MAYA_DS4_NO_LIGHT=1: every set through the GEMM tiles
     }();
     return on;
 }
-int light_max_rows() {   // DS4_IQ_LIGHT_MAX=0|4|8|16 (default 16): max expert rows routed to light_kernel
-    static const int v = [] {
+int light_max_rows(int max_rows = 0) {   // DS4_IQ_LIGHT_MAX=0|4|8|16 (default 16; DS4_PROMPT_FAST=1 -> 4 for large prompts)
+    static const int env_v = [] {
         if (!light_on()) return 0;
         const char* e = std::getenv("DS4_IQ_LIGHT_MAX");
-        if (e == nullptr || e[0] == '\0') return kLightRows;
-        const int n = std::atoi(e);
-        return n <= 0 ? 0 : n <= 4 ? 4 : n <= 8 ? 8 : kLightRows;
+        if (e != nullptr && e[0] != '\0') {
+            const int n = std::atoi(e);
+            return n <= 0 ? 0 : n <= 4 ? 4 : n <= 8 ? 8 : kLightRows;
+        }
+        const char* pf = std::getenv("DS4_PROMPT_FAST");
+        return (pf != nullptr && std::atoi(pf) != 0) ? -1 : kLightRows;   // -1: adaptive 4 when max_rows >= 32
     }();
-    return v;
+    if (env_v >= 0) return env_v;
+    return max_rows >= 32 ? 4 : kLightRows;
 }
 template <int T, bool GU, int EPI = 0>
 void launch_light(const SetArgs& a, const LightBuf& b, cudaStream_t s) {
-    const int cap = std::min(a.max_rows, light_max_rows());
+    const int cap = std::min(a.max_rows, light_max_rows(a.max_rows));
     const dim3 grid((unsigned) (((GU ? a.n_ff : a.n_embd) + kWarps - 1) / kWarps), (unsigned) a.n_exp);
 #if DS4_IQ_PERSIST_BUILD
     if constexpr (kPersist<T, EPI>)
@@ -2525,8 +2529,28 @@ bool light_set(const SetArgs& a, bool gu, cudaStream_t s) {
     if (gu && split_gu(a) && (a.graw == nullptr || a.tg == kMXFP4 || a.tu == kMXFP4)) return false;
     LightBuf* b = light_buf(s, K);
     if (b == nullptr) return false;
-    const int lmax = light_max_rows();
+    const int lmax = light_max_rows(a.max_rows);
     if (lmax <= 0) return false;
+#if defined(MAYA_USE_HIP) && MAYA_HAS_WMMA
+    static const bool skip_empty = [] {
+        if (const char* e = std::getenv("DS4_LIGHT_SKIP"); e != nullptr && e[0] != '\0') return std::atoi(e) != 0;
+        const char* pf = std::getenv("DS4_PROMPT_FAST");
+        return pf != nullptr && std::atoi(pf) != 0;
+    }();
+    if (skip_empty) {
+        if (const int* const hb = mmq_host_bounds_ptr(); hb != nullptr && a.n_exp > 0) {
+            bool any = false;
+            for (int e = 0; e < a.n_exp; ++e) {
+                const int ne = hb[e + 1] - hb[e];
+                if (ne > 0 && ne <= lmax) {
+                    any = true;
+                    break;
+                }
+            }
+            if (!any) return true;
+        }
+    }
+#endif
     const dim3 gq((unsigned) ((K / 32 + kWarps - 1) / kWarps), (unsigned) (a.n_exp * kLightRows));
     pdl_launch(light_q8_kernel, gq, kThreads, 0, s, gu ? a.xf : nullptr, gu ? nullptr : a.xh, a.idx, a.ldx, K, a.bounds,
                a.row0, lmax, b->q, b->d);
@@ -3485,7 +3509,7 @@ bool set_gate_up(const SetArgs& a, cudaStream_t s) {
     if (!k_whole(a.n_embd, 0, a.tg, a.tu, 0) || a.n_ff % BN != 0) return false;
     if (split_gu(a) && a.graw == nullptr) return false;
     SetArgs t = a;
-    const int lmax = light_max_rows();
+    const int lmax = light_max_rows(a.max_rows);
     if (lmax > 0 && light_gate_up(a, s)) {   // the experts of a few rows; the tiles the others
         if (a.max_rows <= lmax) return true;
         t.skip_le = lmax;
@@ -3540,7 +3564,7 @@ bool set_down(const SetArgs& a, cudaStream_t s) {
 #endif
     if (a.n_ff % block_values(a.td) != 0 || a.n_embd % BN != 0) return false;
     SetArgs t = a;
-    const int lmax = light_max_rows();
+    const int lmax = light_max_rows(a.max_rows);
     if (lmax > 0 && light_down(a, s)) {
         if (a.max_rows <= lmax) return true;
         t.skip_le = lmax;
