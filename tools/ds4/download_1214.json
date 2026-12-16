@@ -2,7 +2,7 @@
  "_": "DeepSeek-V4.1-Flash-1214 Maya GGUFs for maya-ds4 (peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF): 5-shard split (3 model shards + 2 Q6_K n-gram table shards from Maya's own repo), 2-bit DSpark drafter (IQ2_XXS experts, Q8_0 dense), and BF16 vision tower. Run tools/ds4/fill_ds1214_pins.py after the Hugging Face upload to fill revision, sizes, and sha256.",
  "name": "DeepSeek-V4.1-Flash-1214",
  "repo": "peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF",
- "revision": "af3e71e8120a88709a64417421ca52f06da39882",
+ "revision": "44a69fda788a7faacb54b71e49fdbe35244bcbaa",
  "license": "MIT",
  "quants": {
   "Maya-XS": {
@@ -11,7 +11,7 @@
    "files": {
     "Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00001-of-00005.gguf": [
      47592530496,
-     "f563b570cbb5d140608b58e0fdcda1c3925c160e898da80ee5ee400e8f1eea76"
+     "ed566685e50f25c854979ef00038eb2759f141a7c9803fbd32d1e3b9d8ace932"
     ],
     "Maya-XS/DeepSeek-V4.1-Flash-1214-Maya-XS-IQ1_S-00002-of-00005.gguf": [
      47886741408,
