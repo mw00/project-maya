@@ -832,6 +832,25 @@ def check_messages(req: dict, key: str = "messages", nonempty: bool = False) -> 
                              f"{_JSON_KINDS.get(type(m), 'that')}")
 
 
+def _decoded_arguments(original, empty: bool = False) -> dict:
+    """A history's tool call arguments as the mapping a template reads: JSON text is decoded (twice-encoded too).  What
+    is no JSON object stays readable as {"arguments": original}, as DeepSeek's reference encoder has it: a call that
+    was cut off or written wrong would otherwise refuse every later request of its conversation.  empty: no arguments
+    (None, blank text, JSON's null and other empty values) are {}."""
+    arguments = original
+    # Decode before literal marking: JSON Unicode escapes can hide special tokens until the arguments are loaded.
+    for _ in range(2):
+        if not isinstance(arguments, str):
+            break
+        try:
+            arguments = json.loads(arguments)
+        except ValueError:
+            break
+    if empty and (not arguments or isinstance(arguments, str) and not arguments.strip()):
+        return {}
+    return arguments if isinstance(arguments, dict) else {"arguments": original}
+
+
 def openai_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = False, inkling: bool = False,
                        qwen4: bool = False, nemochonk: bool = False) -> tuple[list[dict], list[dict] | None, dict]:
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs).  glm_dsa (GLM-5.3's template,
@@ -852,18 +871,7 @@ def openai_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = False,
                 function = call.get("function") or {}
                 if "arguments" not in function:
                     continue
-                original = arguments = function["arguments"]
-                # Decode before literal marking: JSON Unicode escapes can hide
-                # special tokens until the reference encoder loads arguments.
-                # Match its tolerance for twice-encoded JSON and its fallback.
-                for _ in range(2):
-                    if not isinstance(arguments, str):
-                        break
-                    try:
-                        arguments = json.loads(arguments)
-                    except ValueError:
-                        break
-                function["arguments"] = arguments if isinstance(arguments, dict) else {"arguments": original}
+                function["arguments"] = _decoded_arguments(function["arguments"])
         # Unlike the legacy adapter, preserve tool IDs, namespaces, content_blocks,
         # mid-system roles, latest_reminder and task fields for the reference encoder.
         declared = copy.deepcopy(req.get("tools") or [])
@@ -913,10 +921,8 @@ def openai_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = False,
             calls = []
             for c in m["tool_calls"]:
                 fn = c.get("function", c)
-                args = fn.get("arguments")
-                if isinstance(args, str):               # the template requires a mapping, not a JSON string
-                    args = json.loads(args) if args.strip() else {}
-                calls.append({"function": {"name": fn.get("name"), "arguments": args or {}}})
+                args = fn.get("arguments")               # the template requires a mapping, not a JSON string
+                calls.append({"function": {"name": fn.get("name"), "arguments": _decoded_arguments(args, empty=True)}})
                 if (glm_dsa or inkling or nemochonk) and c.get("id"):
                     calls[-1]["id"] = c["id"]
             out["tool_calls"] = calls
@@ -997,7 +1003,9 @@ def anthropic_to_messages(req: dict, deepseek: bool = False, glm_dsa: bool = Fal
             elif kind == "thinking":
                 reasoning.append(block.get("thinking", ""))
             elif kind == "tool_use":
-                call = {"function": {"name": block.get("name"), "arguments": block.get("input") or {}}}
+                args = block.get("input")                # (Qwen4's template refuses what is no object, on purpose)
+                args = args or {} if qwen4 else _decoded_arguments(args, empty=True)
+                call = {"function": {"name": block.get("name"), "arguments": args}}
                 if deepseek:
                     call.update(id=block.get("id", ""), type="function")
                 elif (glm_dsa or inkling or qwen4 or nemochonk) and block.get("id"):

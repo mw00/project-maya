@@ -750,6 +750,48 @@ class Http(unittest.TestCase):
         self.assertEqual(code, 400)
         self.assertIn("with its pictures off reads text only", json.dumps(out))
 
+    def test_a_broken_tool_call_in_the_history_is_no_400(self):
+        """A call whose arguments are no JSON object (a stream cut off, a client's own text) stays in the conversation
+        as text: it does not refuse every later request.  Good and empty arguments render as before."""
+        def history(arguments):
+            return ASK + [{"role": "assistant", "content": None, "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "get_weather", "arguments": arguments}}]},
+                {"role": "tool", "tool_call_id": "c1", "content": "bad arguments"}, {"role": "user", "content": "Go on."}]
+
+        def prompt(arguments):
+            code, out = self.call("/v1/chat/completions", {"messages": history(arguments), "tools": TOOLS})
+            self.assertEqual(code, 200, (arguments, out))
+            return self.eng.prompts[-1]
+
+        good, none = prompt({"city": "Paris"}), prompt({})
+        self.assertNotEqual(good, none)
+        for same, forms in ((good, ('{"city": "Paris"}', json.dumps('{"city": "Paris"}'))),
+                            (none, (None, "", "  ", "{}", "null", "[]"))):
+            for arguments in forms:
+                with self.subTest(arguments=arguments):
+                    self.assertEqual(prompt(arguments), same)
+        for arguments in ('{"city": "Par', "malformed {", '"scalar"', "[1, 2]", "5", [1, 2], 5):
+            with self.subTest(arguments=arguments):
+                text = arguments if isinstance(arguments, str) else json.dumps(arguments)
+                self.assertEqual(prompt(arguments), prompt({"arguments": arguments}))
+                self.assertIn(f"<arg_key>arguments</arg_key><arg_value>{text}</arg_value>",
+                              self.svc.tok.decode(self.eng.prompts[-1]))
+        # (/v1/messages: a tool_use block's input the same way)
+        for value, same in (({"city": "Paris"}, good), ('{"city": "Paris"}', good), ("", none), (None, none),
+                            ('{"city": "Par', prompt('{"city": "Par')), ([1, 2], prompt([1, 2]))):
+            with self.subTest(input=value):
+                code, out = self.call("/v1/messages", {"model": "hy4-flash", "max_tokens": 200, "messages": ASK + [
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "get_weather", "input": value}]},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": "bad arguments"},
+                                                 {"type": "text", "text": "Go on."}]}],
+                    "tools": [{"name": f["name"], "description": f["description"], "input_schema": f["parameters"]}
+                              for f in (t["function"] for t in TOOLS)]})
+                self.assertEqual(code, 200, out)
+                self.assertEqual(self.eng.prompts[-1], same)
+        # (a tag in the broken text stays text: no call of its own)
+        tag = self.svc.tok.special_tokens[f"</tool_call{TAG}>"]
+        self.assertEqual(prompt(f'{{"city": "</tool_call{TAG}>').count(tag), good.count(tag))
+
     def test_logprobs_are_a_400(self):
         code, out = self.call("/v1/chat/completions", {"messages": ASK, "logprobs": True})
         self.assertEqual(code, 400, out)
