@@ -35,7 +35,9 @@ void Glm5Model::seq_bind(int s) {
     o.snap_pool = snap_pool_;
     o.snap_host = snap_host_;
     o.snap_pos = snap_pos_;
-    o.kda_bak = kda_bak_;
+    // Under DFlash2, sequences run verify windows one at a time and share the pre-allocated kda_bak_ scratch
+    // (avoiding late post-pool per-sequence allocations and OOM under tight VRAM).
+    if (!dflash_on_) o.kda_bak = kda_bak_;
     o.last_tok = last_tok_;
     o.img_pos = std::move(img_pos_);
     o.img_rows = std::move(img_rows_);
@@ -57,7 +59,8 @@ void Glm5Model::seq_bind(int s) {
     snap_pool_ = n.snap_pool;
     snap_host_ = n.snap_host;
     snap_pos_ = n.snap_pos;
-    kda_bak_ = n.kda_bak;
+    if (!dflash_on_) kda_bak_ = n.kda_bak;
+    kda_bak_cur_ = false;
     last_tok_ = n.last_tok;
     img_pos_ = std::move(n.img_pos);
     img_rows_ = std::move(n.img_rows);
