@@ -4,6 +4,49 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.2.20 - 2026-12-16
+
+Hotfix for **DeepSeek-V4.1-Flash** and **Qwen4-35B-A3B**: concurrent conversations on NVIDIA, Windows multi-GPU
+out-of-memory on copied experts, Windows CPU-lane worker contention, literal image tags in messages, mixed EXL3 packs,
+DeepSeek-V4.1-Flash-1214 Maya-S in setup, the Maya-XS download pin, Qwen4 FITQ on Pascal GPUs, and the Qwen4
+UD-Q5_K_XL checksum.
+
+### DeepSeek-V4.1-Flash (`maya-ds4`)
+- **Added DeepSeek-V4.1-Flash-1214 Maya-S to setup and the Models page** (`--model deepseek-1214-maya-s`). Six-file
+  split with ~149 GB of weights to place in memory (plus the 161 GB Q6_K n-gram tables read from the SSD), sharing the
+  2-bit DSpark drafter and BF16 vision tower with Maya-XS. Setup suggests Maya-S on PCs with enough memory and Maya-XS
+  on smaller ones.
+- **Fix for wrong answers when running several conversations at once on NVIDIA** (#1743, reported with a reproducer by
+  @hajekt2; awaiting the reporter's confirmation). With `--parallel` above 1 and long prompts, concurrent
+  conversations could interfere with one another during generation. Each launch now keeps its own per-conversation
+  inputs, leaving single-conversation answers unchanged.
+- **Fixed: out-of-memory errors on the first prompt and long load times on Windows PCs with multiple NVIDIA GPUs**
+  (#918 reported by @paull325; #1774 reported by @DAIKICHI-PSC and @jakromm). Pinning copied CPU-lane experts in RAM is
+  now off by default on Windows when using more than one NVIDIA GPU, avoiding Windows's per-process pinning cap; set
+  `DS4_COPY_PIN=1` to force it on. Linux, single-GPU Windows, AMD and Intel setups are unchanged.
+- **Fixed: Windows CPU-lane worker contention when checking `DS4_IQ_AVX2`** (#1525, found with @Zonnery's
+  measurements). The CPU lane now reads `DS4_IQ_AVX2` once at startup instead of on every work chunk across worker
+  threads, avoiding Windows's process-wide environment lock during decode.
+- **Fixed: third-party EXL3 packs that keep some attention weights in FP16 or BF16** (#1740 by @DoktorMincs, #1766 by
+  @gopinath87607, confirmed in #1771 by @yv84). Mixed-format batches now dispatch EXL3 and dense matrices separately,
+  while uniform EXL3 and GGUF packs take the same path as before.
+- **Updated the DeepSeek-V4.1-Flash-1214 Maya-XS download pin** for fresh installs. Existing verified local copies
+  continue to work without re-downloading.
+
+### Qwen4-35B-A3B (`maya-qwen4moe`)
+- **Fixed: garbled FITQ answers on NVIDIA Pascal GPUs (such as P104-100 / GTX 10-series) when drafting is enabled**
+  (#1756, reported by @ptobiasdiaz; cause confirmed and patch tested by @NotebookKiller). Multi-token projection
+  kernels that require compute capability 7.0 or newer are now skipped below 7.0, falling back to the compatible
+  multi-token kernel. Volta and newer GPUs are unchanged.
+- **Fixed: fresh installs of `UD-Q5_K_XL` failing their checksum since v1.2.12.** Setup now accepts both published
+  SHA-256 hashes of part 1 (the pinned revision and the repository's current copy), so new downloads and existing
+  installs both verify.
+
+### Server
+- **Fixed: a literal `<｜deepseek_image｜>` tag in text no longer returns HTTP 400 on DeepSeek-V4.1-Flash-1214**
+  (#1770, reported by @DikiyLifter). Literal placeholder text in user, assistant, reasoning or tool messages is kept as
+  ordinary characters, while real image inputs continue to work as before.
+
 ## v1.2.19 - 2026-12-15
 
 Hotfix for **GLM-5.3-Flash on Windows PCs with several NVIDIA cards**.
