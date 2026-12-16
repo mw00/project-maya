@@ -937,7 +937,12 @@ void q4g_dec_mixed_v2_multi(q4g_stream_t s, const q4a_mm * a, int n, int n_cu, f
 #endif
     void (*k)(const q4a_mm, const q4a_mm, const q4a_mm, const q4a_mm, int, int, int) = nullptr;
 #if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
-    if (n_cu > 0 && tc >= 2 && (g32 == 1 || g32 == 8)) {
+    // All four specialisations below share this translation unit and the same __CUDA_ARCH__ >= 700
+    // guard. Probe one entry per device, including its virtual architecture (older PTX can JIT on
+    // a newer GPU with empty bodies). Keep the original grid for the generic fallback below.
+    static q4g_cuda_cap_cache multi_cap;
+    if (q4g_dec_mixed_v2_multi_use_fast(n_cu, tc, g32,
+                                        multi_cap.query(&q4k_dec_mixed_v2_split_mr2_multi_entry<256, 2>, 70))) {
         bool all_i8 = true;
         bool all_ok = true;
         for (int i = 0; i < n; ++i) {

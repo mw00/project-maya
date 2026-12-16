@@ -1066,6 +1066,28 @@ inline q4g_device_info q4g_query_device(int dev) {
     return d;
 }
 
+// Pure capability predicate shared by the CUDA kernel capability probe and CPU unit tests:
+// true when device CC, compiled binary version, and PTX version all meet min_cc (and stay below
+// max_cc_excl when non-zero). Checking both binaryVersion and ptxVersion catches an older PTX image
+// JIT-compiled on newer hardware with empty device bodies.
+inline bool q4g_cuda_cap_version_ok(int dev_cc, int binary_version, int ptx_version, int min_cc,
+                                    int max_cc_excl = 0) {
+    if (dev_cc < min_cc || (max_cc_excl > 0 && dev_cc >= max_cc_excl)) {
+        return false;
+    }
+    if (binary_version < min_cc || ptx_version < min_cc ||
+        (max_cc_excl > 0 && binary_version >= max_cc_excl)) {
+        return false;
+    }
+    return true;
+}
+
+// Pure dispatch gate for the four CUDA cc >= 70 multi-token projection specialisations in
+// q4g_dec_mixed_v2_multi (#1756). Returning false falls through to q4k_dec_mixed_v2_multi.
+inline bool q4g_dec_mixed_v2_multi_use_fast(int n_cu, int tc, int g32, bool cap_ok) {
+    return n_cu > 0 && tc >= 2 && (g32 == 1 || g32 == 8) && cap_ok;
+}
+
 #    if defined(Q4_GPU_CUDA) && !defined(Q4_GPU_EMU)
 // Uncached probe for a specific CUDA device ordinal `dev`: true when the device and the kernel's compiled binary
 // fall in compute-capability range [min_cc, max_cc_excl) (max_cc_excl == 0 means unbounded above), PTX version is
@@ -1087,8 +1109,7 @@ inline bool q4g_cuda_kernel_capable_range_dev(int dev, Kernel * kernel, int min_
         (void) Q4G(GetLastError)();
         return false;
     }
-    if (attr.binaryVersion < min_cc || attr.ptxVersion < min_cc ||
-        (max_cc_excl > 0 && attr.binaryVersion >= max_cc_excl)) {
+    if (!q4g_cuda_cap_version_ok(dev_cc, attr.binaryVersion, attr.ptxVersion, min_cc, max_cc_excl)) {
         return false;
     }
     if (req_smem > 49152u) {

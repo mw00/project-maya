@@ -483,6 +483,32 @@ void test_caps() {
         CHECK(pvc.n_cu == 128 && pvc.hw_n_sub_units == 1024 && pvc.lanes_per_cu == 128 && pvc.scale_enabled &&
               pvc.attn_slots(2) == 64);
     }
+    {
+        // #1756: CUDA cc >= 70 multi-token projection capability and dispatch gate.
+        // Pascal (sm_60 / sm_61) and older PTX/binary images must be rejected so dispatch falls back
+        // to q4k_dec_mixed_v2_multi; Volta+ (sm_70+) with matching images keep the fast specialisations.
+        CHECK(!q4g_cuda_cap_version_ok(60, 60, 60, 70));
+        CHECK(!q4g_cuda_cap_version_ok(61, 61, 61, 70));
+        CHECK(!q4g_cuda_cap_version_ok(61, 70, 70, 70));   // device below 7.0
+        CHECK(!q4g_cuda_cap_version_ok(70, 70, 61, 70));   // sm_61 PTX JIT on V100 -> empty body
+        CHECK(!q4g_cuda_cap_version_ok(70, 61, 70, 70));   // older binary on V100
+        for (int cc : {70, 75, 80, 86, 89, 90, 120}) {
+            CHECK(q4g_cuda_cap_version_ok(cc, cc, cc, 70));
+        }
+        CHECK(q4g_cuda_cap_version_ok(70, 70, 70, 70, 75));
+        CHECK(!q4g_cuda_cap_version_ok(75, 75, 75, 70, 75));
+
+        const bool pascal_ok = q4g_cuda_cap_version_ok(61, 61, 61, 70);
+        const bool volta_ok  = q4g_cuda_cap_version_ok(70, 70, 70, 70);
+        CHECK(!q4g_dec_mixed_v2_multi_use_fast(15, 2, 1, pascal_ok));
+        CHECK(!q4g_dec_mixed_v2_multi_use_fast(15, 4, 8, pascal_ok));
+        CHECK(q4g_dec_mixed_v2_multi_use_fast(80, 2, 1, volta_ok));
+        CHECK(q4g_dec_mixed_v2_multi_use_fast(80, 4, 8, volta_ok));
+        CHECK(q4g_dec_mixed_v2_multi_use_fast(80, 8, 1, volta_ok));
+        CHECK(!q4g_dec_mixed_v2_multi_use_fast(0, 2, 1, volta_ok));   // n_cu == 0 forces generic
+        CHECK(!q4g_dec_mixed_v2_multi_use_fast(80, 1, 1, volta_ok));  // single token
+        CHECK(!q4g_dec_mixed_v2_multi_use_fast(80, 2, 4, volta_ok));  // unsupported g32
+    }
 
     if (had_ov) {
         setenv("MAYA_Q4_GPU_N_SM_OVERRIDE", saved_ov.c_str(), 1);
