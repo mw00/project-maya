@@ -55,10 +55,19 @@ public:
     static constexpr uint64_t kAlign = os::kDirectAlign;
     /// a layer's experts in the files: expert e's matrix r (0 gate, 1 up, 2 down) is bytes[r] at off[r] + e stride[r]
     /// of file file[r] (n_exp 0: a layer the store does not cover)
+    struct Exl3Loc {
+        int file[2] = {-1, -1};
+        uint64_t off[2] = {0, 0};
+        uint64_t len[2] = {0, 0};
+        uint64_t dst_off[2] = {0, 0};
+    };
     struct Geo {
         int n_exp = 0;
         int file[3] = {-1, -1, -1};
         uint64_t off[3] = {0, 0, 0}, stride[3] = {0, 0, 0}, bytes[3] = {0, 0, 0};
+        bool exl3_blob = false;
+        uint64_t blob_bytes = 0;
+        std::vector<Exl3Loc> locs;   // [n_exp] when exl3_blob is true
     };
     /// the model's files: each one's handle for buffered reads from any thread (os::open_par), its unbuffered one
     /// (os::open_direct; kBadFd: none) and its path (for `unbuffered`)
@@ -141,8 +150,27 @@ public:
         }
     }
 
+    static bool exl3_aligned(const Geo& g) {
+        if (!g.exl3_blob || g.locs.empty()) return false;
+        for (const Exl3Loc& loc : g.locs) {
+            if ((loc.off[0] % kAlign) != 0 || (loc.len[0] % kAlign) != 0 || (loc.dst_off[0] % kAlign) != 0)
+                return false;
+            if (loc.len[1] > 0 &&
+                ((loc.off[1] % kAlign) != 0 || (loc.len[1] % kAlign) != 0 || (loc.dst_off[1] % kAlign) != 0))
+                return false;
+        }
+        return true;
+    }
+
     /// a single layer's page-aligned slot bytes, region offsets (tr), and region sizes (room)
     static size_t layer_slot_bytes(const Geo& g, size_t* tr = nullptr, size_t* room = nullptr) {
+        if (g.exl3_blob) {
+            const uint64_t pad = exl3_aligned(g) ? kAlign : 2 * kAlign;
+            const size_t rm0 = (size_t) ((g.blob_bytes + pad - 1) / kAlign * kAlign);
+            if (tr != nullptr) { tr[0] = 0; tr[1] = rm0; tr[2] = rm0; }
+            if (room != nullptr) { room[0] = rm0; room[1] = 0; room[2] = 0; }
+            return rm0;
+        }
         size_t off = 0;
         for (int r = 0; r < 3; ++r) {
             const size_t rm = (size_t) ((g.bytes[r] + 2 * kAlign - 1) / kAlign * kAlign);
@@ -156,13 +184,17 @@ public:
     /// a slot's bytes for these layers, and where matrix r's region starts in it (tr): each region holds the aligned
     /// read's span of the layers' largest matrix r - the matrix and its lead, whole pages
     static size_t slot_layout(const std::vector<Geo>& geo, size_t* tr = nullptr) {
+        size_t max_rm[3] = {0, 0, 0};
+        for (const Geo& g : geo) {
+            if (g.n_exp <= 0) continue;
+            size_t rm[3] = {};
+            layer_slot_bytes(g, nullptr, rm);
+            for (int r = 0; r < 3; ++r) max_rm[r] = std::max(max_rm[r], rm[r]);
+        }
         size_t off = 0;
         for (int r = 0; r < 3; ++r) {
-            size_t room = 0;
-            for (const Geo& g : geo)
-                if (g.n_exp > 0) room = std::max<size_t>(room, (size_t) ((g.bytes[r] + 2 * kAlign - 1) / kAlign * kAlign));
             if (tr != nullptr) tr[r] = off;
-            off += room;
+            off += max_rm[r];
         }
         return off;
     }
@@ -171,12 +203,46 @@ public:
         cfg_ = c;
         geo_ = geo;
         files_ = files;
-        for (const Geo& g : geo_)
-            for (int r = 0; r < 3 && g.n_exp > 0; ++r)
+        for (const Geo& g : geo_) {
+            if (g.n_exp <= 0) continue;
+            if (g.exl3_blob) {
+                if (g.blob_bytes == 0 || g.locs.size() != (size_t) g.n_exp) {
+                    err = "the RAM store: invalid EXL3 expert geometry";
+                    return false;
+                }
+                const size_t sb = layer_slot_bytes(g);
+                for (const Exl3Loc& loc : g.locs) {
+                    if (loc.file[0] < 0 || (size_t) loc.file[0] >= files_.buf.size() || loc.len[0] == 0) {
+                        err = "the RAM store: EXL3 expert in no file";
+                        return false;
+                    }
+                    const uint64_t span0 = os::direct_span(loc.off[0], loc.len[0]);
+                    if ((loc.dst_off[0] % kAlign) != 0 || loc.dst_off[0] > sb || span0 > sb - loc.dst_off[0]) {
+                        err = "the RAM store: EXL3 expert part 0 exceeds slot";
+                        return false;
+                    }
+                    if (loc.len[1] > 0) {
+                        if (loc.file[1] < 0 || (size_t) loc.file[1] >= files_.buf.size()) {
+                            err = "the RAM store: EXL3 expert part 1 in no file";
+                            return false;
+                        }
+                        const uint64_t span1 = os::direct_span(loc.off[1], loc.len[1]);
+                        if ((loc.off[1] % kAlign) != 0 || (loc.dst_off[1] % kAlign) != 0 ||
+                            loc.dst_off[1] < loc.dst_off[0] + span0 || loc.dst_off[1] > sb ||
+                            span1 > sb - loc.dst_off[1]) {
+                            err = "the RAM store: EXL3 expert part 1 misaligned or exceeds slot";
+                            return false;
+                        }
+                    }
+                }
+                continue;
+            }
+            for (int r = 0; r < 3; ++r)
                 if (g.file[r] < 0 || (size_t) g.file[r] >= files_.buf.size() || g.bytes[r] == 0) {
                     err = "the RAM store: a layer's expert matrix in no file";
                     return false;
                 }
+        }
         slot_bytes_ = slot_layout(geo_, tr_);
         if (slot_bytes_ == 0) {
             err = "the RAM store: no layer of experts to hold";
@@ -394,6 +460,7 @@ public:
     /// where expert e's matrix r lies in its slot: the region's start + its file offset's lead
     uint64_t lead(int layer, int e, int r) const {
         const Geo& g = geo_[(size_t) layer];
+        if (g.exl3_blob) return r == 0 ? (g.locs[(size_t) e].off[0] % kAlign) : 0;
         return (g.off[r] + (uint64_t) e * g.stride[r]) % kAlign;
     }
 
@@ -541,7 +608,7 @@ public:
             n.erase(std::remove_if(n.begin(), n.end(),
                                    [&](const std::pair<int, int>& x) {
                                        const Slot& sp = slots_[(size_t) x.first];
-                                       return x.second < 3 || !sp.guess || sp.pin > 0;
+                                       return x.second < sp.n_jobs || !sp.guess || sp.pin > 0;
                                    }),
                     n.end());
             if (n.empty()) return 0;
@@ -624,7 +691,13 @@ public:
         const Geo& g = geo_[(size_t) layer];
         const Slot& sp_put = slots_[(size_t) s];
         const SClass& sc_put = classes_[(size_t) sp_put.cls];
-        for (int r = 0; r < 3; ++r) std::memcpy(sp_put.base + sc_put.tr[r] + lead(layer, e, r), src[r], (size_t) g.bytes[r]);
+        if (g.exl3_blob) {
+            const Exl3Loc& loc = g.locs[(size_t) e];
+            const size_t nb = (size_t) std::min<uint64_t>(g.blob_bytes, loc.len[0] + loc.len[1]);
+            std::memcpy(sp_put.base + lead(layer, e, 0), src[0], nb);
+        } else {
+            for (int r = 0; r < 3; ++r) std::memcpy(sp_put.base + sc_put.tr[r] + lead(layer, e, r), src[r], (size_t) g.bytes[r]);
+        }
         {
             std::lock_guard<std::mutex> lk(mu_);
             Slot& sp = slots_[(size_t) s];
@@ -789,7 +862,7 @@ private:
         uint8_t* base = nullptr;            // (page-aligned; null: its chunk is not allocated)
         uint8_t* dev_base = nullptr;        // (GPU-mapped device address when chunk is pinned, else null)
         int cls = -1;
-        int layer = -1, e = -1, pin = 0;
+        int layer = -1, e = -1, pin = 0, n_jobs = 3;
         uint8_t state = kFree;              // (mu_)
         bool guess = false;                 // read on a guess, not asked for since
         int prev = -1, next = -1;           // the policy's order (oldest first): every slot not free
@@ -884,30 +957,52 @@ private:
         sp.guess = guess;
         sp.state = kLoading;
         sp.bad.store(false, std::memory_order_relaxed);
-        sp.left.store(3, std::memory_order_release);
+        const Geo& g = geo_[(size_t) layer];
+        const SClass& sc = classes_[(size_t) sp.cls];
+        const int nj = g.exl3_blob ? ((g.locs[(size_t) e].file[1] >= 0 && g.locs[(size_t) e].len[1] > 0) ? 2 : 1) : 3;
+        sp.n_jobs = nj;
+        sp.left.store(nj, std::memory_order_release);
         where_[(size_t) layer][(size_t) e] = s;
         if (front) link_front(s);
         else link_back(s);
-        const Geo& g = geo_[(size_t) layer];
-        const SClass& sc = classes_[(size_t) sp.cls];
+        int64_t total_len = 0;
         {
             std::lock_guard<std::mutex> qk(q_mu_);
-            for (int r = 0; r < 3; ++r) {
-                Job j;
-                j.slot = s;
-                j.layer = layer;
-                j.e = e;
-                j.r = r;
-                j.file = g.file[r];
-                j.off = g.off[r] + (uint64_t) e * g.stride[r];
-                j.len = g.bytes[r];
-                j.dst = sp.base + sc.tr[r];
-                j.guess = guess;
-                (guess ? guess_q_ : demand_q_).push_back(j);
+            if (g.exl3_blob) {
+                const Exl3Loc& loc = g.locs[(size_t) e];
+                for (int r = 0; r < nj; ++r) {
+                    Job j;
+                    j.slot = s;
+                    j.layer = layer;
+                    j.e = e;
+                    j.r = r;
+                    j.file = loc.file[r];
+                    j.off = loc.off[r];
+                    j.len = loc.len[r];
+                    j.dst = sp.base + loc.dst_off[r];
+                    j.guess = guess;
+                    (guess ? guess_q_ : demand_q_).push_back(j);
+                    total_len += (int64_t) j.len;
+                }
+            } else {
+                for (int r = 0; r < 3; ++r) {
+                    Job j;
+                    j.slot = s;
+                    j.layer = layer;
+                    j.e = e;
+                    j.r = r;
+                    j.file = g.file[r];
+                    j.off = g.off[r] + (uint64_t) e * g.stride[r];
+                    j.len = g.bytes[r];
+                    j.dst = sp.base + sc.tr[r];
+                    j.guess = guess;
+                    (guess ? guess_q_ : demand_q_).push_back(j);
+                    total_len += (int64_t) j.len;
+                }
             }
         }
         q_cv_.notify_all();
-        counts_.bytes.fetch_add((int64_t) (g.bytes[0] + g.bytes[1] + g.bytes[2]), std::memory_order_relaxed);
+        counts_.bytes.fetch_add(total_len, std::memory_order_relaxed);
     }
     // a chunk more for class k, while the budget and the free RAM allow (mu_ held)
     bool grow(int k) {
