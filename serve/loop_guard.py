@@ -541,22 +541,41 @@ def _gist_memo(result: str) -> str:
     return re.sub(r"\d+|[^\x21-\x7e]+", "", result)
 
 
-def _tool_calls(messages: list[dict]) -> list[tuple]:
-    """(name, arguments, result, gist) of each tool call since the user's last message (one that says more than
-    "continue"), in order."""
-    calls, pending = [], []
+def _tool_history(messages: list[dict]) -> tuple[list[tuple], list[list[tuple]]]:
+    """(calls, rounds) since the user's last message (one that says more than "continue"), in order.
+    Each round is the completed list of (name, arguments, result, gist) tuples for one assistant turn
+    (empty when an assistant turn had no calls or did not receive all of its results)."""
+    calls, rounds, pending, cur = [], [], [], []
     for m in messages:
         role = m.get("role")
         if role == "user" and not go_on(m):    # the user spoke: what came before is not this loop
-            calls, pending = [], []
+            calls, rounds, pending, cur = [], [], [], []
         elif role == "assistant":
+            if pending:                         # an incomplete round breaks any consecutive batch run
+                rounds.append([])
             pending = [((c.get("function") or c).get("name"), _akey((c.get("function") or c).get("arguments")))
                        for c in m.get("tool_calls") or []]
+            cur = []
+            if not pending:
+                rounds.append([])
         elif role == "tool" and pending:        # results answer the calls in their order
             name, args = pending.pop(0)
             result = _res(m.get("content"))
-            calls.append((name, args, result, _gist(result)))
-    return calls
+            item = (name, args, result, _gist(result))
+            calls.append(item)
+            cur.append(item)
+            if not pending:
+                rounds.append(cur)
+                cur = []
+    if pending:
+        rounds.append([])
+    return calls, rounds
+
+
+def _tool_calls(messages: list[dict]) -> list[tuple]:
+    """(name, arguments, result, gist) of each tool call since the user's last message (one that says more than
+    "continue"), in order."""
+    return _tool_history(messages)[0]
 
 
 def _times(window: list[tuple], c: tuple) -> int:
@@ -590,27 +609,63 @@ def _cycle(calls: list[tuple]) -> tuple[int, int]:
     return 0, 0
 
 
+def _batch(rounds: list[list[tuple]]) -> list[tuple[tuple, int]]:
+    """Repeated multi-call batches across consecutive assistant turns: for the trailing run of rounds that share
+    the last round's (name, arguments) sequence (width >= 2), return ((name, arguments), streak) for each call
+    position whose result stayed stuck across at least TOOL_REPS consecutive rounds at the tail (exact result for
+    `sleep` polls, gist otherwise)."""
+    if len(rounds) < TOOL_REPS or len(rounds[-1]) < 2:
+        return []
+    last = rounds[-1]
+    sig = [c[:2] for c in last]
+    run = 1
+    while run < len(rounds) and [c[:2] for c in rounds[-1 - run]] == sig:
+        run += 1
+    if run < TOOL_REPS:
+        return []
+    matched = rounds[-run:]
+    idx = 2 if any("sleep" in c[1] for c in last) else 3
+    stuck = []
+    for j, ref in enumerate(last):
+        streak = 0
+        for r in reversed(matched):
+            if r[j][idx] != ref[idx]:
+                break
+            streak += 1
+        if streak >= TOOL_REPS:
+            stuck.append((ref[:2], streak))
+    return stuck
+
+
 def tool_repeat(messages: list[dict]) -> ToolRepeat | None:
     """The template messages (frontend.openai_to_messages / anthropic_to_messages) of a request that ends with tool
     results: is the last call one the model made TOOL_REPS times among its last TOOL_WINDOW since the user's last
-    message, with the same arguments, and got the same result each time (_times)?  A command run again after an edit
-    gives another result, a poll that finally changes another one too: neither counts."""
+    message, with the same arguments, and got the same result each time (_times) - or part of a repeated multi-call
+    batch across consecutive assistant turns (_batch)?  A command run again after an edit gives another result, a
+    poll that finally changes another one too: neither counts."""
     if not messages or messages[-1].get("role") != "tool":
         return None
-    calls = _tool_calls(messages)
+    calls, rounds = _tool_history(messages)
     if not calls:
         return None
     times = _times(calls[-TOOL_WINDOW:], calls[-1])
     if times < TOOL_REPS:
         times = _cycle(calls)[0]                # (a round of more than TOOL_WINDOW calls, repeated whole)
-    return ToolRepeat(str(calls[-1][0]), times) if times >= TOOL_REPS else None
+    rep = ToolRepeat(str(calls[-1][0]), times) if times >= TOOL_REPS else None
+    batch = _batch(rounds)
+    if batch:
+        best_key, best_times = max(reversed(batch), key=lambda item: item[1])
+        if rep is None or best_times > rep.times:
+            rep = ToolRepeat(str(best_key[0]), best_times)
+    return rep
 
 
 def tool_blocked(messages: list[dict]) -> dict[tuple[str, str], ToolRepeat]:
     """The calls this request's answer may not make again, by (name, args_key(arguments)): each made TOOL_BLOCK times
-    among the last TOOL_WINDOW since the user's last message with the same arguments and result (_times) - the notes
-    after TOOL_REPS of them did not stop it.  The model may still run anything else, these too with other arguments."""
-    calls = _tool_calls(messages)
+    among the last TOOL_WINDOW since the user's last message with the same arguments and result (_times), or stuck in
+    a repeated multi-call batch (_batch) - the notes after TOOL_REPS of them did not stop it.  The model may still
+    run anything else, these too with other arguments."""
+    calls, rounds = _tool_history(messages)
     window = calls[-TOOL_WINDOW:]
     out = {}
     for c in window:
@@ -622,6 +677,9 @@ def tool_blocked(messages: list[dict]) -> dict[tuple[str, str], ToolRepeat]:
         for c in calls[-p:]:
             if reps > out.get(c[:2], ToolRepeat("", 0)).times:
                 out[c[:2]] = ToolRepeat(str(c[0]), reps)
+    for key, t in _batch(rounds):
+        if t >= TOOL_BLOCK and t > out.get(key, ToolRepeat("", 0)).times:
+            out[key] = ToolRepeat(str(key[0]), t)
     return {(str(k[0]), k[1]): v for k, v in out.items()}
 
 
