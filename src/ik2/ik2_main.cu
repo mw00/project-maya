@@ -13187,6 +13187,113 @@ uint16_t* g_sup_taps_f16 = nullptr;
 size_t g_sup_taps_f16_n = 0;
 #endif
 
+void prefill_sup_embed(Model& M, const int* tok, int T, int pos0) {
+    const Config& c = M.c;
+    const int C = c.C;
+    Work& W = dev_work(g_cur);
+    // Embed and norm all T tokens in sub-chunks of <= W.Tm
+    if (!embed_prefill_resident(M, W, tok, T, pos0)) {
+        const size_t rb = (size_t) C / k::block_values(M.embd_type) * k::block_bytes(M.embd_type);
+        for (int off = 0; off < T; off += W.Tm) {
+            const int ts = std::min(W.Tm, T - off);
+            for (int t = 0; t < ts; ++t)
+                k::decode_host(M.embd_type, M.embd + (size_t) tok[off + t] * rb, C, W.emb_h + (size_t) t * C);
+            CU(cudaMemcpyAsync(W.tmp, W.emb_h, (size_t) ts * C * 4, cudaMemcpyHostToDevice, g_s));
+            k::rms(W.tmp, M.embd_norm, ts, C, c.eps, W.h + (size_t) off * C, g_s);
+            place_pictures(W.h + (size_t) off * C, ts, pos0 + off, C, g_s);
+            if (off + ts < T) CU(cudaStreamSynchronize(g_s));   // (W.emb_h reused on next iteration)
+        }
+        for (int t = 0; t < T; ++t) W.pos_h[t] = pos0 + t;
+        CU(cudaMemcpyAsync(W.pos, W.pos_h, (size_t) T * 4, cudaMemcpyHostToDevice, g_s));
+    }
+}
+
+void prefill_sup_enqueue_layer(Model& M, Layer& Ly, int l, int T, int pos0, int sub_chunk, int& nb, int handoff_tiles) {
+    const Config& c = M.c;
+    const int C = c.C;
+    Work& W = dev_work(g_cur);
+    PrefillAttentionWeights weights;
+    if (g_prefill_attn_f16 && T - sub_chunk > 1) {
+        weights = prefill_attention_weights(Ly);
+        if (weights.extra_values && weights.extra_values <= g_prefill_attn_f16_n)
+            decode_prefill_attention_weights(weights);
+    }
+    for (int off = 0; off < T; off += sub_chunk) {
+        const int ts = std::min(sub_chunk, T - off);
+#ifndef MAYA_GPU_PORTABLE
+        if (handoff_tiles && off % g_layer_tile_rows == 0) {
+            const int tile = off / g_layer_tile_rows;
+            if (tile < handoff_tiles) CU(cudaStreamWaitEvent(g_s, g_layer_tile_ready[tile], 0));
+        }
+#endif
+        const auto* cached = ts > 1 && weights.input.f16 ? &weights : nullptr;
+        run_layer_attn(M, Ly, l, ts, pos0 + off, W.h + (size_t) off * C, W.pos + off, nb, off,
+                       W.r + (size_t) off * C, W, nullptr, cached);
+    }
+    if (l % c.block == 0) ++nb;
+    {
+        k::ResStates st{};
+        for (int i = 0; i < nb; ++i) st.st[i] = W.blocks + (size_t) i * W.blk_ld * C;
+        st.st[nb] = W.r;
+        k::RmsOuts outs{};
+        outs.w[0] = Ly.ffn_norm;
+        outs.y16[0] = W.xq16_sup;
+        k::attn_res_rms_f16(st, nb + 1, Ly.ffn_res_score, 1, T, C, 1e-6f, c.eps, outs, g_s);
+    }
+    g_pf.lap(g_pf.attn);
+    gemm16(Ly.router16, c.E, C, W.xq16_sup, T, W.rlog, c.E);
+    const int S = T * c.K;
+    int* rtop = W.route_d;
+    float* rw = (float*) (W.route_d + S);
+    k::route(W.rlog, Ly.probs_b, T, c.E, c.K, c.route_scale, rtop, rw, g_s);
+#ifndef MAYA_GPU_PORTABLE
+    if (W.prefill_routes.temporary && !g_trace) {
+        namespace routes = ik2::prefill_routes;
+        auto& scratch = W.prefill_routes;
+        const int bits = routes::slot_bits(S);
+        routes::keys<<<(S + 255) / 256, 256, 0, g_s>>>(rtop, scratch.keys, S, bits);
+        CU(cudaGetLastError());
+        CU(routes::sort(scratch, S, c.E, g_s));
+        routes::starts<<<(c.E + 256) / 256, 256, 0, g_s>>>(scratch.sorted, scratch.starts, S, c.E, bits);
+        CU(cudaGetLastError());
+        CU(cudaMemcpyAsync(W.route_h, scratch.starts, (c.E + 1) * sizeof(int), cudaMemcpyDeviceToHost, g_s));
+        routes::rows<<<(S + 255) / 256, 256, 0, g_s>>>(scratch.sorted, rw, S, bits, c.K,
+            Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], W.gidx, W.inv, W.sg, W.su, W.wtr);
+        CU(cudaGetLastError());
+        return;
+    }
+#endif
+    CU(cudaMemcpyAsync(W.route_h, W.route_d, (size_t) S * 8, cudaMemcpyDeviceToHost, g_s));
+}
+
+void prefill_sup_finish_layer(Model& M, Layer& Ly, int l, int T, double& t_exp) {
+    const Config& c = M.c;
+    const int S = T * c.K;
+    Work& W = dev_work(g_cur);
+    ExpertCache& EC = dev_cache(g_cur);
+    CU(cudaStreamSynchronize(g_s));
+#ifndef MAYA_GPU_PORTABLE
+    if (W.prefill_routes.temporary && !g_trace) {
+        std::copy_n(W.route_h, c.E + 1, W.start.begin());
+        if (!g_pop.empty())
+            for (int e = 0; e < c.E; ++e) g_pop[(size_t) l * c.E + e] += W.start[e + 1] - W.start[e];
+        g_pf.lap(g_pf.route);
+        run_prefill_moe(M, Ly, l, T, W.xq16_sup, nullptr, nullptr, W.r, W.h, W, EC, t_exp);
+        return;
+    }
+#endif
+    const int* top_h = W.route_h;
+    const float* w_h = (const float*) (W.route_h + S);
+    pop_count(l, top_h, S);
+    g_pf.lap(g_pf.route);
+    if (g_trace) {
+        const int hdr[3] = {l, T, c.K};
+        std::fwrite(hdr, 4, 3, g_trace);
+        std::fwrite(top_h, 4, S, g_trace);
+    }
+    run_prefill_moe(M, Ly, l, T, W.xq16_sup, top_h, w_h, W.r, W.h, W, EC, t_exp);
+}
+
 // Sweeps each layer once across up to W.T_sup tokens (sub-chunked attention for KV/attention scratch, then one combined MoE pass).
 // drafter: its context written for the pass's positions (and its f_rnn from the last one with f_rnn) - the same
 // passes as without it, so that drafting on and off read a prompt to the same bits.
@@ -13222,21 +13329,7 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
         CU(cudaHostAlloc(&g_sup_taps_h, g_sup_taps_n * 4, cudaHostAllocPortable));
     }
 
-    // Embed and norm all T tokens in sub-chunks of <= W.Tm
-    if (!embed_prefill_resident(M, W, tok, T, pos0)) {
-        const size_t rb = (size_t) C / k::block_values(M.embd_type) * k::block_bytes(M.embd_type);
-        for (int off = 0; off < T; off += W.Tm) {
-            const int ts = std::min(W.Tm, T - off);
-            for (int t = 0; t < ts; ++t)
-                k::decode_host(M.embd_type, M.embd + (size_t) tok[off + t] * rb, C, W.emb_h + (size_t) t * C);
-            CU(cudaMemcpyAsync(W.tmp, W.emb_h, (size_t) ts * C * 4, cudaMemcpyHostToDevice, g_s));
-            k::rms(W.tmp, M.embd_norm, ts, C, c.eps, W.h + (size_t) off * C, g_s);
-            place_pictures(W.h + (size_t) off * C, ts, pos0 + off, C, g_s);
-            if (off + ts < T) CU(cudaStreamSynchronize(g_s));   // (W.emb_h reused on next iteration)
-        }
-        for (int t = 0; t < T; ++t) W.pos_h[t] = pos0 + t;
-        CU(cudaMemcpyAsync(W.pos, W.pos_h, (size_t) T * 4, cudaMemcpyHostToDevice, g_s));
-    }
+    prefill_sup_embed(M, tok, T, pos0);
 
     // (enough tokens that a layer uses most of its experts; below, the misses copied after the routing cost less than
     // prefetching experts that turn out unused - a 119-token turn took 3.4 s with 2E, 1.9 s without)
@@ -13607,76 +13700,8 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
                                        cudaMemcpyDeviceToHost, g_s));
             }
         }
-        PrefillAttentionWeights weights;
-        if (g_prefill_attn_f16 && T - sub_chunk > 1) {
-            weights = prefill_attention_weights(Ly);
-            if (weights.extra_values && weights.extra_values <= g_prefill_attn_f16_n)
-                decode_prefill_attention_weights(weights);
-        }
-        for (int off = 0; off < T; off += sub_chunk) {
-            const int ts = std::min(sub_chunk, T - off);
-#ifndef MAYA_GPU_PORTABLE
-            if (handoff_tiles && off % g_layer_tile_rows == 0) {
-                const int tile = off / g_layer_tile_rows;
-                if (tile < handoff_tiles) CU(cudaStreamWaitEvent(g_s, g_layer_tile_ready[tile], 0));
-            }
-#endif
-            const auto* cached = ts > 1 && weights.input.f16 ? &weights : nullptr;
-            run_layer_attn(M, Ly, l, ts, pos0 + off, W.h + (size_t) off * C, W.pos + off, nb, off,
-                           W.r + (size_t) off * C, W, nullptr, cached);
-        }
-        if (l % c.block == 0) ++nb;
-        {
-            k::ResStates st{};
-            for (int i = 0; i < nb; ++i) st.st[i] = W.blocks + (size_t) i * W.blk_ld * C;
-            st.st[nb] = W.r;
-            k::RmsOuts outs{};
-            outs.w[0] = Ly.ffn_norm;
-            outs.y16[0] = W.xq16_sup;
-            k::attn_res_rms_f16(st, nb + 1, Ly.ffn_res_score, 1, T, C, 1e-6f, c.eps, outs, g_s);
-        }
-        g_pf.lap(g_pf.attn);
-        gemm16(Ly.router16, c.E, C, W.xq16_sup, T, W.rlog, c.E);
-        const int S = T * c.K;
-        int* rtop = W.route_d;
-        float* rw = (float*) (W.route_d + S);
-        k::route(W.rlog, Ly.probs_b, T, c.E, c.K, c.route_scale, rtop, rw, g_s);
-#ifndef MAYA_GPU_PORTABLE
-        if (W.prefill_routes.temporary && !g_trace) {
-            namespace routes = ik2::prefill_routes;
-            auto& scratch = W.prefill_routes;
-            const int bits = routes::slot_bits(S);
-            routes::keys<<<(S + 255) / 256, 256, 0, g_s>>>(rtop, scratch.keys, S, bits);
-            CU(cudaGetLastError());
-            CU(routes::sort(scratch, S, c.E, g_s));
-            routes::starts<<<(c.E + 256) / 256, 256, 0, g_s>>>(scratch.sorted, scratch.starts, S, c.E, bits);
-            CU(cudaGetLastError());
-            CU(cudaMemcpyAsync(W.route_h, scratch.starts, (c.E + 1) * sizeof(int), cudaMemcpyDeviceToHost, g_s));
-            routes::rows<<<(S + 255) / 256, 256, 0, g_s>>>(scratch.sorted, rw, S, bits, c.K,
-                Ly.tab_sc[0], Ly.tab_sc[1], Ly.tab_sc[2], W.gidx, W.inv, W.sg, W.su, W.wtr);
-            CU(cudaGetLastError());
-            CU(cudaStreamSynchronize(g_s));
-            std::copy_n(W.route_h, c.E + 1, W.start.begin());
-            if (!g_pop.empty())
-                for (int e = 0; e < c.E; ++e) g_pop[(size_t) l * c.E + e] += W.start[e + 1] - W.start[e];
-            g_pf.lap(g_pf.route);
-            run_prefill_moe(M, Ly, l, T, W.xq16_sup, nullptr, nullptr, W.r, W.h, W, EC, t_exp);
-            g_pf.lap(g_pf.rest);
-            continue;
-        }
-#endif
-        CU(cudaMemcpyAsync(W.route_h, W.route_d, (size_t) S * 8, cudaMemcpyDeviceToHost, g_s));
-        CU(cudaStreamSynchronize(g_s));
-        const int* top_h = W.route_h;
-        const float* w_h = (const float*) (W.route_h + S);
-        pop_count(l, top_h, S);
-        g_pf.lap(g_pf.route);
-        if (g_trace) {
-            const int hdr[3] = {l, T, c.K};
-            std::fwrite(hdr, 4, 3, g_trace);
-            std::fwrite(top_h, 4, S, g_trace);
-        }
-        run_prefill_moe(M, Ly, l, T, W.xq16_sup, top_h, w_h, W.r, W.h, W, EC, t_exp);
+        prefill_sup_enqueue_layer(M, Ly, l, T, pos0, sub_chunk, nb, handoff_tiles);
+        prefill_sup_finish_layer(M, Ly, l, T, t_exp);
         if (pf) prefetch(l + depth, depth);
         g_pf.lap(g_pf.rest);
     }
@@ -13753,6 +13778,56 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
         CU(cudaStreamSynchronize(g_s));
     }
 }
+
+#ifdef MAYA_IK2_KV_PAGES
+// Run two equal chunks of the same prompt. Each layer owner completes the first chunk
+// before starting the second, so its convolution history and KV advance in token order.
+void prefill_sup_pair(Model& M, const int* tokens, int rows, int pos, int sub_chunk, double& t_exp) {
+    const int width = M.c.C;
+    const int end = M.c.n_visit;
+    auto layer = [&](int visit, int at, int& banks, int tiles = 0) {
+        Layer& ly = bind_visit(M, visit);
+        prefill_sup_enqueue_layer(M, ly, M.V[visit].l, rows, at, sub_chunk, banks, tiles);
+        prefill_sup_finish_layer(M, ly, M.V[visit].l, rows, t_exp);
+    };
+
+    use_dev(0);
+    g_pfx_pass = true;
+    prefill_sup_embed(M, tokens, rows, pos);
+    int first_banks = 0;
+    for (int v = 0; v < kLayerBoundary; ++v) layer(v, pos, first_banks);
+    const int first_tiles = layer_handoff(rows, width, first_banks, sub_chunk);
+    // The sender's compute stream also holds the downloads, so the new embedding
+    // cannot overwrite boundary state until the first chunk has been staged.
+    prefill_sup_embed(M, tokens + rows, rows, pos + rows);
+
+    int second_banks = 0;
+    for (int v = 0; v < kLayerBoundary; ++v) {
+        const int peer_v = kLayerBoundary + v;
+        Layer& first = bind_visit(M, peer_v);
+        Layer& second = bind_visit(M, v);
+        use_dev(1);
+        prefill_sup_enqueue_layer(M, first, M.V[peer_v].l, rows, pos, sub_chunk, first_banks, v == 0 ? first_tiles : 0);
+        use_dev(0);
+        prefill_sup_enqueue_layer(M, second, M.V[v].l, rows, pos + rows, sub_chunk, second_banks, 0);
+        use_dev(1);
+        prefill_sup_finish_layer(M, first, M.V[peer_v].l, rows, t_exp);
+        use_dev(0);
+        prefill_sup_finish_layer(M, second, M.V[v].l, rows, t_exp);
+    }
+    // The next upload can reuse the receiving workspace and pinned slab only
+    // after the first chunk's final layer has finished.
+    use_dev(1);
+    CU(cudaStreamSynchronize(g_s));
+    use_dev(0);
+    const int second_tiles = layer_handoff(rows, width, second_banks, sub_chunk);
+    use_dev(1);
+    for (int v = kLayerBoundary; v < end; ++v)
+        layer(v, pos + rows, second_banks, v == kLayerBoundary ? second_tiles : 0);
+    CU(cudaStreamSynchronize(g_s));
+    g_pfx_pass = false;
+}
+#endif
 
 // every short conv's history as after the first n of the verify window's tokens
 void rollback(Model& M, int n) {
@@ -20120,6 +20195,13 @@ int main(int argc, char** argv) {
                 ? std::max(128, std::atoi(getenv("IK2_PIPE_PREFILL_ROWS"))) : 2048;
             const int par_decode_pct = getenv("IK2_PAR_DECODE_PCT")
                 ? std::clamp(std::atoi(getenv("IK2_PAR_DECODE_PCT")), 0, 90) : 0;
+#ifdef MAYA_IK2_KV_PAGES
+            const char* overlap_setting = getenv("IK2_PREFILL_PASS_OVERLAP");
+            const bool overlap_passes = layer_pipeline && overlap_setting && std::atoi(overlap_setting) &&
+                c.n_pass == 1 && c.n_visit == 2 * kLayerBoundary && !g_prof && !g_trace &&
+                !g_lend.on && !g_wl.on && !g_kv_streaming && g_kv_swing < 0;
+            if (overlap_passes) std::fprintf(stderr, "layer-local: overlapping cold prefill chunks across layer owners\n");
+#endif
             uint64_t steps = 0, prefill_passes = 0;
             int stat_tok = 0;
             double stat_t = now();
@@ -20272,7 +20354,11 @@ int main(int argc, char** argv) {
                     const double pf_t0 = now();
                     std::swap(g_img, r.img);
 #ifdef MAYA_IK2_KV_PAGES
-                    if (layer_pipeline && n >= layer_prefill_min) {
+                    const int sub_chunk = std::min(dev_work(0).Tm, 512);
+                    if (overlap_passes && act.size() == 1 && r.cached == 0 && !last_c && n >= 8192 &&
+                        n % (2 * sub_chunk) == 0) {
+                        prefill_sup_pair(M, r.ids.data() + r.p0, n / 2, (int) r.p0, sub_chunk, t_exp);
+                    } else if (layer_pipeline && n >= layer_prefill_min) {
                         auto cross = [&] {
                             // GPU 0 has handed off the prompt. Fill its decode stage
                             // while GPU 1 consumes the prompt on its own work stream.
@@ -20286,7 +20372,7 @@ int main(int argc, char** argv) {
                             g_pfx_pass = true;
                             bind_slot(M, r.slot);
                         };
-                        forward_prefill_sup(M, r.ids.data() + r.p0, n, (int) r.p0, std::min(dev_work(0).Tm, 512),
+                        forward_prefill_sup(M, r.ids.data() + r.p0, n, (int) r.p0, sub_chunk,
                                             output, lo, nullptr, t_exp, nullptr, false, cross);
                     } else
 #endif

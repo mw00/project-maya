@@ -1284,6 +1284,8 @@ constexpr int kFaSmem = 4 * kFaBN * kFaLd * (int) sizeof(uint16_t) + kFaNW * 16 
 constexpr int kFaBNv = 32;   // (TV's key tile)
 constexpr int kFaSmemTv = 1 * kFaBNv * kFaLd * (int) sizeof(uint16_t) + kFaNW * 16 * (kFaBNv + 8) * (int) sizeof(float);   // (TV: K and V one after the other in one tile: two blocks an SM)
 constexpr int kFaSmemTu = 2 * kFaBN * kFaLd * (int) sizeof(uint16_t) + kFaNW * 16 * kFaBld * (int) sizeof(float);
+constexpr int kFaFp8BiasOffset = 2 * kFaBN * kFaLd * (int) sizeof(uint16_t) + 2 * kFaRaw;
+constexpr int kFaFp8PairSmem = kFaFp8BiasOffset + 2 * kFaNW * 16 * kFaBN * (int) sizeof(float);
 // Hopper (sm_90a) warpgroup MMA: the four warps of a 128-thread block as one warpgroup, 64 rows.
 // D[64 x 64] (+)= A[64 x 16] (registers, the mma.m16n8k16 A fragments of each warp's 16 rows) x B (smem
 // descriptor; tnsp: B stored N-major), F16 in, F32 accumulate; d[j * 4 + i] as mma's C fragment of n8 block j
@@ -1378,28 +1380,31 @@ __device__ __forceinline__ void fa_load_tile_wg(uint16_t* Ks, uint16_t* Vs, cons
     }
 }
 
-template <int NW, bool WG, class KVT = uint16_t, bool TU = false, bool TV = false>   // (TU: Turing's one-buffer layout; KVT: the cache's values, FP16 or FP8 - an FP8 tile's bytes are
-__global__ void __launch_bounds__(NW * 32, TV ? 3 : 2)   //  made FP16 in shared memory; the warpgroup path is FP16's)
+template <int NW, bool WG, class KVT = uint16_t, bool TU = false, bool TV = false, int Heads = 1>   // (TU: Turing's one-buffer layout; KVT: the cache's values, FP16 or FP8 - an FP8 tile's bytes are
+__global__ void __launch_bounds__(NW * 32, Heads == 2 ? 1 : TV ? 3 : 2)   //  made FP16 in shared memory; the warpgroup path is FP16's)
 attn_flash_f16_kernel(const uint16_t* __restrict__ q16, int q_ld, const KVT* __restrict__ kc,
                       const KVT* __restrict__ vc, int kv_cap, int H, int KV, int Tq, int qpos0, float qk_scale,
                       const float* __restrict__ bias, int extent, int window, int n_split, float* __restrict__ o_part,
                       float2* __restrict__ ml_part) {
     MAYA_SHARED_DYN(__align__(16) uint16_t, fa_sm);
     constexpr int kBN = TV ? kFaBNv : kFaBN;       // (TV: 32-key tiles, 19 KB a block - two blocks an SM on Turing)
-    constexpr int kBld = TV ? kFaBNv + 8 : kFaBld;
     constexpr bool F8 = sizeof(KVT) == 1;        // (FP8: one FP16 tile, and the bytes of two [2][kFaRaw] after it)
+    static_assert(Heads == 1 || (Heads == 2 && F8 && !WG && !TU && !TV && NW == 2 * kFaNW));
+    constexpr int kBld = Heads == 2 ? kFaBN : TV ? kFaBNv + 8 : kFaBld;
+    constexpr int kQueryWarps = NW / Heads;
     uint16_t* Ks = fa_sm;                        // [2][kBN][kFaLd]
     uint16_t* Vs = TV ? fa_sm : fa_sm + (F8 || TU ? 1 : 2) * kBN * kFaLd;   // [2][kBN][kFaLd] ([1] on Turing; TV: V over K)
     uint8_t* Rs = (uint8_t*) (fa_sm + 2 * kBN * kFaLd);
     constexpr int kTileLd = WG ? kWgTile : (F8 || TU) ? 0 : kBN * kFaLd;   // (halves from one buffer to the other)
-    float* Bw = (float*) (fa_sm + (TV ? 1 : TU ? 2 : 4) * kBN * kFaLd) + (threadIdx.x >> 5) * 16 * kBld;   // this warp's [16][kBld]
+    constexpr int kBiasOffset = Heads == 2 ? kFaFp8BiasOffset / (int) sizeof(uint16_t) : (TV ? 1 : TU ? 2 : 4) * kBN * kFaLd;
+    float* Bw = (float*) (fa_sm + kBiasOffset) + (threadIdx.x >> 5) * 16 * kBld;
     if constexpr (WG) {   // [2][kWgTile] each, 1024-byte aligned (the swizzle's atoms), inside the same 68 KB
         uint16_t* a = (uint16_t*) (((uintptr_t) fa_sm + 1023) & ~(uintptr_t) 1023);
         Ks = a, Vs = a + 2 * kWgTile;
     }
-    constexpr int kFaBM = 16 * NW;
+    constexpr int kFaBM = 16 * kQueryWarps;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gr = lane >> 2, tq = lane & 3;
-    const int h = blockIdx.y, split = blockIdx.z, g = h / (H / KV), KD = KV * kFaD;
+    const int h = blockIdx.y * Heads + warp / kQueryWarps, split = blockIdx.z, g = h / (H / KV), KD = KV * kFaD;
     const int i0 = blockIdx.x * kFaBM;                     // the block's first query (index in the launch)
     const int i_last = min(Tq, i0 + kFaBM) - 1;
     // the block's keys: [k_lo, k_hi), cut into tiles; this split's tiles [t0, t1)
@@ -1410,7 +1415,7 @@ attn_flash_f16_kernel(const uint16_t* __restrict__ q16, int q_ld, const KVT* __r
     const int t0 = min(n_tiles, split * per), t1 = min(n_tiles, t0 + per);
 
     // this warp's 16 queries: rows r0 = gr, r1 = gr + 8
-    const int wi = i0 + warp * 16;
+    const int wi = i0 + (warp % kQueryWarps) * 16;
     const int ia = wi + gr, ib = wi + gr + 8;
     const int qa = qpos0 + ia, qb = qpos0 + ib;
     uint32_t qf[kFaD / 16][4];
@@ -8429,7 +8434,7 @@ bool attn_flash_available() { return false; }
 #else
 bool attn_flash_available() { return true; }
 #endif
-template <int NW, bool WG, class KVT, bool TU = false, bool TV = false>
+template <int NW, bool WG, class KVT, bool TU = false, bool TV = false, int Heads = 1>
 void attn_flash_launch(const uint16_t* q16, int q_ld, const KVT* kc, const KVT* vc, int kv_cap, int H, int KV,
                        int Tq, int qpos0, float qk_scale, const float* bias, int extent, int window, int n_split,
                        float* o_part, float2* ml_part, cudaStream_t s) {
@@ -8442,14 +8447,16 @@ void attn_flash_launch(const uint16_t* q16, int q_ld, const KVT* kc, const KVT* 
     static bool attr[16] = {};   // (per device: the attribute is a device's, and the layer split runs on several)
     int dev = 0;
     cudaGetDevice(&dev);
+    constexpr int shared = Heads == 2 ? kFaFp8PairSmem : TV ? kFaSmemTv : TU ? kFaSmemTu : kFaSmem;
     if (dev < 16 && !attr[dev]) {
-        cudaFuncSetAttribute(attn_flash_f16_kernel<NW, WG, KVT, TU, TV>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                             TV ? kFaSmemTv : TU ? kFaSmemTu : kFaSmem);
+        cudaFuncSetAttribute(attn_flash_f16_kernel<NW, WG, KVT, TU, TV, Heads>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             shared);
         check("attn_flash (shared memory)");
         attr[dev] = true;
     }
-    const dim3 grid((unsigned) ((Tq + 16 * NW - 1) / (16 * NW)), (unsigned) H, (unsigned) n_split);
-    MAYA_LAUNCH_DYN(grid, NW * 32, TV ? kFaSmemTv : TU ? kFaSmemTu : kFaSmem, s, attn_flash_f16_kernel<NW, WG, KVT, TU, TV>)(q16, q_ld, kc, vc, kv_cap, H, KV, Tq, qpos0,
+    constexpr int query_rows = 16 * NW / Heads;
+    const dim3 grid((unsigned) ((Tq + query_rows - 1) / query_rows), (unsigned) (H / Heads), (unsigned) n_split);
+    MAYA_LAUNCH_DYN(grid, NW * 32, shared, s, attn_flash_f16_kernel<NW, WG, KVT, TU, TV, Heads>)(q16, q_ld, kc, vc, kv_cap, H, KV, Tq, qpos0,
                                                                      qk_scale, bias, extent, window, n_split, o_part,
                                                                      ml_part);
     check("attn_flash");
@@ -8497,6 +8504,28 @@ void attn_flash_fp8(const uint16_t* q16, int q_ld, const uint8_t* kc, const uint
     n_split = std::max(1, std::min<int>(n_split, (int) (scratch_floats / per_split)));
     float* o_part = scratch;
     float2* ml_part = (float2*) (scratch + (size_t) n_split * Tq * H * kFaD);
+#ifndef MAYA_GPU_PORTABLE
+    const char* grouped = std::getenv("IK2_FLASH_FP8_GQA");
+    auto pair_supported = [] {
+        static int supported[16] = {};
+        int device = 0;
+        if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= 16) return false;
+        if (supported[device] == 0) {
+            int major = 0, minor = 0, shared = 0;
+            const bool ok = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, device) == cudaSuccess &&
+                cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device) == cudaSuccess &&
+                cudaDeviceGetAttribute(&shared, cudaDevAttrMaxSharedMemoryPerBlockOptin, device) == cudaSuccess &&
+                major == 12 && minor == 0 && shared >= kFaFp8PairSmem;
+            supported[device] = ok ? 1 : -1;
+        }
+        return supported[device] > 0;
+    };
+    if (grouped && std::atoi(grouped) && qpos0 >= 16384 && Tq >= 64 && window >= (1 << 30) && kv_cap == 0 &&
+        H % (2 * KV) == 0 && arch_class() >= 80 && pair_supported())
+        attn_flash_launch<2 * kFaNW, false, uint8_t, false, false, 2>(q16, q_ld, kc, vc, kv_cap, H, KV, Tq, qpos0,
+            qk_scale, bias, extent, window, n_split, o_part, ml_part, s);
+    else
+#endif
     attn_flash_launch<kFaNW, false, uint8_t>(q16, q_ld, kc, vc, kv_cap, H, KV, Tq, qpos0, qk_scale, bias, extent, window,
                                              n_split, o_part, ml_part, s);
     MAYA_LAUNCH(dim3((unsigned) Tq, (unsigned) H), kFaD, s, attn_flash_combine_kernel)(o_part, ml_part, n_split, Tq, H, sink,

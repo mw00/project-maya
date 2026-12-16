@@ -60,6 +60,25 @@ The service kept `IK2_PIPE_PREFILL_ROWS=4096` and `IK2_PAR_DECODE_PCT=5`. Compar
 
 A separate CUDA fixture used two warps per block in place of four for full-attention FP8 decode while preserving the same logical splits. It matched FP32 and FP16 output, streamed split results, and CUDA graph replay on both cards. At 131,072 tokens the combined kernel times rose from 204.19 to 205.62 µs on the inner card and from 203.81 to 208.10 µs on the outer card. The experiment was dropped.
 
+## Cold prefill on two layer owners
+
+A follow-up replay used a 167,067-token uncached request with two writers that reused 127,028 tokens each and generated 6,144 tokens each. Kilo was idle during the measurements. Both pass sizes allotted 5% of mixed prefill time to decode. All five request outputs matched by SHA-256.
+
+| Mixed pass size | Cold prefill | Cold time to first token | Time until both writers finished | Longest writer gap | Writer gaps over 500 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 64.10 s | 64.83 s | 138.86 s | 1.95 s | 85 |
+| 8,192 | 56.17 s | 56.24 s | 130.67 s | 3.21 s | 43 |
+| 8,192 with shared FP8 KV tiles | 54.30 s | 54.36 s | 129.11 s | 3.03 s | 43 |
+
+In separate isolated replays, overlapping consecutive chunks on the two layer owners reduced cold prefill at both lengths. Sharing each FP8 KV tile across two query heads reduced the 167K time by another 1.55 seconds. Each cold request started with zero cached tokens. The cold replies and cached follow-ups matched by SHA-256 in all arms.
+
+| Prompt tokens | Control | Overlapping chunks | Overlapping chunks and shared FP8 KV tiles |
+| ---: | ---: | ---: | ---: |
+| 24,852 | 5.83 s | 5.40 s | 5.38 s |
+| 167,050 | 47.92 s | 40.63 s | 39.08 s |
+
+A CUDA event fixture with 512 queries, 48 query heads, eight KV heads and three key splits found bit-for-bit output agreement on both cards at 16,384, 65,536 and 131,072 preceding positions. At 131,072 positions the median attention time fell from 7.39 to 6.23 ms on one card and from 7.27 to 6.11 ms on the other. Additional tail shapes with 65 and 511 queries matched bit-for-bit. Each service timing above represents one replay per configuration.
+
 ## Packed values in full attention
 
 An offline CUDA fixture ran the Inkling 2 Small one-token attention geometry of 48 query heads, eight KV heads, and 128 values per head. The prototype kept FP8 keys and the newest 8,192 value rows in FP8. Older values used E2M1 with one FP16 power-of-two scale per group of 32. The attention kernel unpacked the values into FP16 fragments in registers and reused the original softmax, MMA accumulation, and split reduction.
