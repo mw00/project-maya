@@ -20,6 +20,28 @@ The pack references the base shards and the donor in place, so keep those files 
 The target and the rest of the drafter come from the base model. Packing without `--drafter-experts` uses
 the base model's bundled drafter.
 
+## An external DSpark drafter for an EXL3 pack without MTP layers
+
+A quant that ships no `mtp.*` layers can take a GGUF-style DSpark drafter instead: its `.json` (the tensor list and
+offsets, e.g. `dspark-xs2.json`) beside its `.bin`.
+
+```sh
+python tools/ds4/pack.py --model ./quant \
+  --drafter ../drafter/dspark-xs2.json
+```
+
+The `.json` and `.bin` sit beside each other on the model's drive; the `.bin`'s path relative to the model must not
+contain whitespace. The quant must have no `mtp.*` tensors (a quant with EXL3 `mtp.*` layers uses
+`--drafter-experts`), and every tensor the `.json` lists must be `mtp.*` with a dtype the engine reads (`F32`, `F16`,
+`BF16`, `Q8_0`, `MXFP4`, or a ggml low-bit type `Q2_K`..`IQ4_XS`) and its bytes inside the `.bin`. The pack
+then lists those tensors in `tensors.txt` at the `.bin`'s relative path - `mtp.0-2` dense tensors and experts,
+with `attn.wo_a.weight` split into the `o_groups` slices the engine reads. Keep the `.bin` at that path (as with the
+pack's other referenced files).
+
+Enable drafting with `--dspark on`. In a hybrid pack (EXL3 trunk, MXFP4 drafter layers) the drafter's layers follow
+the engine's placement: in VRAM slots or on the helper GPU where it puts them, otherwise file-mapped for the CPU lane
+(the page cache), on one GPU or several. Hybrid MX drafter layers are not copied into a RAM tier.
+
 ## Type-ordered shards
 
 The engine reads a layer's experts as one region an expert: `expert_layout` (`src/ds4/ds4_model.cu`) takes expert 0's

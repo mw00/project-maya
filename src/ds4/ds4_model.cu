@@ -9333,6 +9333,11 @@ struct Model::Impl {
             }
             l.hh.assign((size_t) l.n_exp, {nullptr, nullptr, nullptr, nullptr});
             if (l.lay.fmt == gg::kFmtMXFP4) {   // a GGUF's: read in place from the file's mapping
+                for (int r = 0; r < 3; ++r)
+                    if (pk.map(l.mx_file[r]) == nullptr) {
+                        err = "mapping " + pk.files[(size_t) l.mx_file[r]] + " failed";
+                        return false;
+                    }
                 for (int e = 0; e < l.n_exp; ++e)
                     if (l.slot[(size_t) e] < 0) l.host[(size_t) e] = (uint8_t*) mx_mat(l, e, 0);
             } else if (file_experts) {   // every expert's file mapped (the cache's swaps hand VRAM experts back to the files)
@@ -10762,13 +10767,16 @@ struct Model::Impl {
             int layer, e;
         };
         std::vector<Job> jobs;
-        for (const Layer& l : L)
+        for (const Layer& l : L) {
+            const bool mx = l.lay.fmt == gg::kFmtMXFP4;
             for (int e = 0; e < l.n_exp; ++e)
-                if (!file_experts || l.slot[(size_t) e] >= 0 || helper_owned(l, e)) jobs.push_back({l.il, e});
+                if ((!file_experts && !mx) || l.slot[(size_t) e] >= 0 || helper_owned(l, e)) jobs.push_back({l.il, e});
+        }
         uint64_t warm = 0;
         if (file_experts) {
             std::vector<std::pair<double, Job>> cand;
             for (const Layer& l : L) {
+                if (l.lay.fmt == gg::kFmtMXFP4) continue;
                 const uint32_t* p = prof.data() + (size_t) l.il * g.n_exp;
                 double sum = 0;
                 for (int e = 0; e < l.n_exp; ++e) sum += p[e];
@@ -10783,12 +10791,13 @@ struct Model::Impl {
                 jobs.push_back(c.second);
             }
         }
-        std::sort(jobs.begin(), jobs.end(), [&](const Job& a, const Job& b) {
-            const Layer &la = L[(size_t) a.layer], &lb = L[(size_t) b.layer];
-            if (la.region_file[(size_t) a.e] != lb.region_file[(size_t) b.e])
-                return la.region_file[(size_t) a.e] < lb.region_file[(size_t) b.e];
-            return la.region_off[(size_t) a.e] < lb.region_off[(size_t) b.e];
-        });
+        auto jkey = [&](const Job& j) -> std::pair<int, uint64_t> {
+            const Layer& l = L[(size_t) j.layer];
+            if (l.lay.fmt == gg::kFmtMXFP4)
+                return {l.mx_file[0], l.mx_off[0] + (uint64_t) j.e * l.mx_stride[0]};
+            return {l.region_file[(size_t) j.e], l.region_off[(size_t) j.e]};
+        };
+        std::sort(jobs.begin(), jobs.end(), [&](const Job& a, const Job& b) { return jkey(a) < jkey(b); });
         // MAYA_DS4_LOAD_INTERLEAVE (on unless 0, since v1.1.55: the same bytes, a load 109 -> 75 s on a Gorgon Halo,
         // the same on 3x V100): the files round-robin - the first expert of each file, then the second, ... - so the
         // threads read several files at once (a pack split over two drives streams both).  0: file by file, as before.
@@ -10796,7 +10805,7 @@ struct Model::Impl {
             std::vector<int> rank(jobs.size());
             int cur = -1, r = 0;
             for (size_t i = 0; i < jobs.size(); ++i) {
-                const int f = L[(size_t) jobs[i].layer].region_file[(size_t) jobs[i].e];
+                const int f = jkey(jobs[i]).first;
                 if (f != cur) { cur = f; r = 0; }
                 rank[i] = r++;
             }
@@ -10804,8 +10813,7 @@ struct Model::Impl {
             for (size_t i = 0; i < idx.size(); ++i) idx[i] = i;
             std::sort(idx.begin(), idx.end(), [&](size_t a, size_t b) {
                 if (rank[a] != rank[b]) return rank[a] < rank[b];
-                return L[(size_t) jobs[a].layer].region_file[(size_t) jobs[a].e] <
-                       L[(size_t) jobs[b].layer].region_file[(size_t) jobs[b].e];
+                return jkey(jobs[a]).first < jkey(jobs[b]).first;
             });
             std::vector<Job> sorted;
             sorted.reserve(jobs.size());
@@ -10842,6 +10850,51 @@ struct Model::Impl {
                     if (i >= jobs.size() || failed.load()) break;
                     const Layer& l = L[(size_t) jobs[i].layer];
                     const int e = jobs[i].e;
+                    if (l.lay.fmt == gg::kFmtMXFP4) {
+                        if (!read_mx(l, e, stage)) {
+                            std::lock_guard<std::mutex> lk(emu);
+                            ferr = "reading layer " + std::to_string(l.il) + " expert " + std::to_string(e) + " failed";
+                            failed.store(true);
+                            break;
+                        }
+                        if (helper_owned(l, e)) {
+                            cudaSetDevice(helper_id);
+                            cur_dev = helper_id;
+                            if (cudaMemcpy(l.helper[(size_t) e], stage, l.blob, cudaMemcpyHostToDevice) != cudaSuccess) {
+                                std::lock_guard<std::mutex> lk(emu);
+                                ferr = "uploading helper layer " + std::to_string(l.il) + " expert " + std::to_string(e);
+                                failed.store(true);
+                                break;
+                            }
+                        }
+                        if (l.slot[(size_t) e] >= 0) {
+                            bool up = true;
+                            for (int m = 0; m < l.nm && up; ++m) {
+                                const Layer& x = member(l, m);
+                                const Dev& d = devs[(size_t) x.dev];
+                                if (cur_dev != d.id) {
+                                    cudaSetDevice(d.id);
+                                    cur_dev = d.id;
+                                }
+                                if (l.nm > 1) blob_to_half(l, stage, m, stage2);
+                                up = cudaMemcpy(sat(l, x, l.slot[(size_t) e], unit(x)), l.nm > 1 ? stage2 : stage,
+                                                unit(x), cudaMemcpyHostToDevice) == cudaSuccess;
+                            }
+                            if (!up) {
+                                std::lock_guard<std::mutex> lk(emu);
+                                ferr = "uploading layer " + std::to_string(l.il) + " expert " + std::to_string(e);
+                                failed.store(true);
+                                break;
+                            }
+                            if (drop_cache)
+                                for (int r = 0; r < 3; ++r)
+                                    os::advise(pk.fds[(size_t) l.mx_file[r]],
+                                               l.mx_off[r] + (uint64_t) e * l.mx_stride[r],
+                                               mx_part_bytes(l, r), false);
+                        }
+                        done_bytes.fetch_add((int64_t) l.blob);
+                        continue;
+                    }
                     if (!(e < (int) l.esplit.size() && l.esplit[(size_t) e]
                               ? read_split(l, e, region.data())
                               : pk.read_at(l.region_file[(size_t) e], l.region_off[(size_t) e], l.region_bytes[(size_t) e],
