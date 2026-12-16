@@ -17432,12 +17432,44 @@ struct Model::Impl {
     // ---- DS4_HELPER_PROMPT: in-place helper GPU prefill for static helper-owned experts ----
     bool hp_ensure(Dev& d, int C, std::string& err) {
         if (hp.ready && hp.C >= C) return true;
-        if (hp.ready) {
-            err = "DS4_HELPER_PROMPT: chunk size grew past " + std::to_string(hp.C);
-            return false;
-        }
         int cur = 0;
         cudaGetDevice(&cur);
+        if (hp.ready) {
+            // a chunk larger than the scratch: free it and allocate for this one. Both GPUs drain first, so nothing
+            // still queued reads the old buffers; regrows are rare (a prompt larger than any before), the wait is not
+            bool drained = cudaSetDevice(helper_id) == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess;
+            drained = drained && cudaSetDevice(d.id) == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess;
+            if (!drained) {
+                (void) cudaGetLastError();
+                cudaSetDevice(cur);
+                err = "DS4_HELPER_PROMPT: draining the GPUs to regrow the helper prefill scratch";
+                return false;
+            }
+            auto drop = [](std::vector<void*>& v, void* q) {
+                auto it = std::find(v.begin(), v.end(), q);
+                if (q == nullptr || it == v.end()) return false;
+                v.erase(it);
+                return true;
+            };
+            for (void* q : {(void*) hp.h_x, (void*) hp.h_ridx, (void*) hp.h_rw, (void*) hp.h_out})
+                if (drop(host_allocs, q)) (void) cudaFreeHost(q);
+            cudaSetDevice(helper_id);
+            for (void* q : {(void*) hp.d_x, (void*) hp.d_ridx, (void*) hp.d_rw, (void*) hp.d_out, (void*) hp.x16,
+                            (void*) hp.bounds, (void*) hp.row_tok, (void*) hp.pos, (void*) hp.h16, (void*) hp.y})
+                if (drop(helper_allocs, q)) (void) cudaFree(q);
+            if (hp.ev_done) (void) cudaEventDestroy(hp.ev_done);
+            cudaSetDevice(d.id);
+            for (void* q : {(void*) hp.ppos, (void*) hp.pone})
+                if (drop(d.allocs, q)) (void) cudaFree(q);
+            const long long jobs = hp.jobs, rows = hp.rows;   // (the run's totals carry over)
+            const double launch_ms = hp.launch_ms, wait_ms = hp.wait_ms;
+            hp = HelperPrompt{};
+            hp.jobs = jobs, hp.rows = rows, hp.launch_ms = launch_ms, hp.wait_ms = wait_ms;
+            cudaSetDevice(cur);
+        }
+        // the first prompt that uses this path is often short (the 96-token flow threshold up): size the scratch
+        // for at least the 8192-token base chunk, so later prompts reuse it rather than regrowing
+        C = std::max(C, 8192);
         const size_t D = (size_t) g.dim, FF = (size_t) g.ff;
         bool ok = cudaSetDevice(helper_id) == cudaSuccess;
         auto hdev = [&](size_t b) -> void* {
