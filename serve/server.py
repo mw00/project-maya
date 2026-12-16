@@ -5428,7 +5428,10 @@ class Service:
         """A finished answer's tokens as the engine read and wrote them (prompt + answer up to its end-of-turn token),
         for _as_written: Qwen3.x always, Hy4 unless MAYA_HY4_OWN_IDS=0 (then with MAYA_HY4_REPLY_REUSE=1),
         GLM with MAYA_GLM_REPLY_REUSE=1, IK2 with MAYA_IK2_REPLY_REUSE=1, Ling with MAYA_LING_REPLY_REUSE=1, DS4 with MAYA_DS4_REPLY_REUSE=1,
-        MiniMax with MAYA_MM3_REPLY_REUSE=1, text prompts, answers ended at a stop token.  The last 4 kept."""
+        MiniMax with MAYA_MM3_REPLY_REUSE=1, text prompts, answers ended at a stop token.  The last 4 kept, and with Hy4 the
+        newest one of up to 24 other conversations, 1M tokens in all: the answers of one chat, or many short questions,
+        must not cost another chat its own ids (its next prompt would part from a conversation the engine keeps,
+        MAYA_HY4_SLOT_KEEP, inside an old answer).  Under 1,024 tokens the engine keeps none: no place for those."""
         hy4 = getattr(self.template, "hy4", False)
         glm = getattr(self.template, "glm_effort", False) or getattr(self.template, "glm_dsa", False)
         ik2 = getattr(self.template, "inkling", False)
@@ -5447,7 +5450,16 @@ class Service:
             return
         seq = list(ids) + list(produced)
         kept = [w for w in (getattr(self, "_written", None) or []) if w[1] != seq]
-        self._written = [(len(ids), seq)] + kept[:3]
+        out = [(len(ids), seq)] + kept[:3]
+        n = 0
+        for w in kept[3:] if hy4 else []:     # (newest first; those from before were held against the others already)
+            if len(w[1]) < 1024 or any(common_prefix(w[1], o[1], 256) >= w[0] for o in out[:4]):
+                continue                      # (its whole prompt in a newer one: the same chat, further on)
+            n += len(w[1])
+            if len(out) == 28 or n > 1_000_000:
+                break
+            out.append(w)
+        self._written = out
 
     def _as_written(self, new: list[int]) -> list[int]:
         """THE HISTORY IN THE MODEL'S OWN TOKENS.  A model does not always write the ids its tokenizer would give its
@@ -5476,7 +5488,7 @@ class Service:
             new = self._own_ids(new)
             if os.environ.get("MAYA_HY4_REPLY_REUSE", "0") != "1":
                 return new                    # (with it: an answer whose white space came back changed is looked for too)
-        for plen, seq in getattr(self, "_written", None) or []:
+        for at, (plen, seq) in enumerate(getattr(self, "_written", None) or []):
             m = min(len(new), len(seq))
             k = 0
             while k < m and new[k] == seq[k]:
@@ -5496,6 +5508,8 @@ class Service:
                 # other ids before this turn's answer. The text splice below covers that case too.
                 if not family:
                     continue                  # no answer to compare for this template
+                if at >= 4:                   # (one kept for another chat: its user's white space is not this one's)
+                    continue
             sp = self._special_ids()
             if family:
                 # a client may trim the reasoning's whitespace: compare the answer's text without it

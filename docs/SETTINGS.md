@@ -2798,8 +2798,8 @@ The model does not always write the tokens its tokenizer makes of the same text:
 breaks as a token of their own, where the tokenizer makes one token of both. Without a remedy the next turn parts from
 what the engine holds at the first such spot and the rest is read again, with the thinking off and between an agent's
 steps too. So an earlier answer goes into the prompt in the tokens the model wrote, where its text and its special tokens
-are the same to the byte (the last 4 answers that ended by themselves, an edited one never). What clients see does not
-change, the prompt's tokens do, so the answers after it can. `MAYA_HY4_OWN_IDS=0` turns it off: the prompt as the
+are the same to the byte (the last 4 answers that ended by themselves and the newest one of up to 24 other chats of 1,024 tokens or more, 1M tokens in all, an edited one never - a smaller `MAYA_HY4_SLOT_MIN` does not change the 1,024). What
+clients see does not change, the prompt's tokens do, so the answers after it can. `MAYA_HY4_OWN_IDS=0` turns it off: the prompt as the
 tokenizer makes it.
 
 In a chat without tools the template leaves an earlier answer's thinking out of the prompt, so the next turn parts from

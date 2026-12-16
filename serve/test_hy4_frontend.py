@@ -357,6 +357,71 @@ class OwnIds(unittest.TestCase):
         self.svc._note_written(ids, out, None)
         return ids + out
 
+    def test_another_chats_white_space_is_not_this_ones(self):
+        # (MAYA_HY4_REPLY_REUSE=1) chat A asks with a tab, four more chats follow, chat B asks the same with spaces: the
+        # text B reads is its own (A is remembered beside the last four answers)
+        ask = lambda sp: [{"role": "user", "content": f"What does this do?\nif x:\n{sp}return 1\n{sp}pass"}]
+        long = "It returns. " * 100                   # (over 1,024 tokens: kept beside the last four)
+        os.environ["MAYA_HY4_REPLY_REUSE"] = "1"
+        self.wrote(ask("\t"), long, reasoning_effort="none")
+        for i in range(4):
+            self.wrote([{"role": "user", "content": f"Chat {i}."}], "Yes.", reasoning_effort="none")
+        self.assertEqual(len(self.svc._written), 5)
+        for chat in (ask("    "), ask("    ") + [{"role": "assistant", "content": "It returns."}, self.U2]):
+            canon = self.ids(chat, reasoning_effort="none")
+            self.assertEqual(self.tok.decode(self.svc._as_written(canon)), self.tok.decode(canon))
+
+    LONG = "First the file.\n\nThen the rest.\n\nThe quick brown fox." + " The quick brown fox." * 60   # (over 1,024 tokens)
+
+    def goes_on(self, chat, held, text):
+        """The chat's next prompt begins with all the engine holds of it, where the tokenizer alone gives other ids."""
+        canon = self.ids(chat + [{"role": "assistant", "content": text}, self.U2], reasoning_effort="none")
+        self.assertNotEqual(canon[:len(held)], held)
+        got = self.svc._as_written(canon)
+        self.assertEqual(self.tok.decode(got), self.tok.decode(canon))
+        return got[:len(held)] == held
+
+    def test_another_chats_answers_do_not_push_it_out(self):
+        # chat A answers, chat B answers nine times, then A goes on: A's answer in its own ids, B's too
+        A, B = [{"role": "user", "content": "Chat A."}], [{"role": "user", "content": "Chat B."}]
+        a = self.wrote(A, self.LONG, reasoning_effort="none")
+        for i in range(9):
+            b, last = self.wrote(B, f"{self.LONG} {i}", reasoning_effort="none"), list(B)
+            B += [{"role": "assistant", "content": f"{self.LONG} {i}"}, {"role": "user", "content": f"And {i}?"}]
+        self.assertEqual(len(self.svc._written), 5)   # (the last four, and A's)
+        self.assertTrue(self.goes_on(A, a, self.LONG))
+        self.assertTrue(self.goes_on(last, b, f"{self.LONG} 8"))
+
+    def test_short_questions_do_not_push_it_out(self):
+        # 40 one-line questions, or 24 other chats, between two turns of a long chat
+        A = [{"role": "user", "content": "Chat A."}]
+        a = self.wrote(A, self.LONG, reasoning_effort="none")
+        for i in range(40):
+            self.wrote([{"role": "user", "content": f"What is {i} plus {i}?"}], f"{2 * i}", reasoning_effort="none")
+        self.assertEqual(len(self.svc._written), 5)   # (the last four, and A's)
+        self.assertTrue(self.goes_on(A, a, self.LONG))
+        for i in range(27):
+            self.wrote([{"role": "user", "content": f"Chat {i}."}], self.LONG, reasoning_effort="none")
+        self.assertEqual(len(self.svc._written), 28)
+        self.assertTrue(self.goes_on(A, a, self.LONG))
+        self.wrote([{"role": "user", "content": "One more."}], self.LONG, reasoning_effort="none")   # (a bound)
+        self.assertEqual(len(self.svc._written), 28)
+        self.assertFalse(self.goes_on(A, a, self.LONG))
+
+    def test_a_bound_on_the_tokens_in_all(self):
+        for i in range(8):                            # (beside the last four: two of 400,000 tokens fit into 1M)
+            self.svc._note_written([1000 + i] * 400_000, [3, self.end], None)
+        self.assertEqual([w[1][0] for w in self.svc._written], [1007, 1006, 1005, 1004, 1003, 1002])
+
+    def test_other_families_keep_the_last_four(self):
+        for i in range(6):
+            self.wrote([{"role": "user", "content": f"Chat {i}."}], self.LONG, reasoning_effort="none")
+        self.assertEqual(len(self.svc._written), 6)
+        with unittest.mock.patch.object(self.svc.template, "hy4", False), \
+                unittest.mock.patch.object(self.svc.template, "qwen", True, create=True):
+            self.svc._note_written([1, 2], [3, self.end], None)
+        self.assertEqual(len(self.svc._written), 4)
+
     def test_paragraphs_code_and_lists(self):
         for text in ("First the file.\n\nThen the rest.\n\nThe quick brown fox.", "So:\n```python\nx = 1\n```\nDone.",
                      "Three:\n- one\n- two\n- ünï 日本\n"):
