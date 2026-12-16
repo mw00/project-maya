@@ -24,6 +24,7 @@ struct Call {
     int kind;   // 1 dense, 2 EXL3
     std::vector<int> ids;
     const Pre* pre;
+    bool direct;   // true when the original jobs array was forwarded without copying
 };
 
 int failures = 0;
@@ -48,7 +49,7 @@ int run(const std::vector<int>& fmts, const Pre* pre, bool dense_ok, bool exl3_o
     return maya::ds4::mv_any_dispatch<kMax>(
         jobs.data(), (int) jobs.size(), pre,
         [&](const Job* js, int n, const Pre* p) {
-            Call c{1, {}, p};
+            Call c{1, {}, p, js == jobs.data()};
             bool ok = dense_ok;
             for (int i = 0; i < n; ++i) {
                 c.ids.push_back(js[i].id);
@@ -58,7 +59,7 @@ int run(const std::vector<int>& fmts, const Pre* pre, bool dense_ok, bool exl3_o
             return ok;
         },
         [&](const Job* js, int n) {
-            Call c{2, {}, nullptr};
+            Call c{2, {}, nullptr, js == jobs.data()};
             bool ok = exl3_ok;
             for (int i = 0; i < n; ++i) {
                 c.ids.push_back(js[i].id);
@@ -99,21 +100,23 @@ int main() {
         }
     }
     {
-        // EXL3 only: dense kernel never launched
+        // EXL3 only: dense kernel never launched; original batch forwarded directly
         EXPECT(run({0, 0}, &pre, true, true, &calls) == true);
         EXPECT(calls.size() == 1);
         if (calls.size() == 1) {
             EXPECT(calls[0].kind == 2 && calls[0].ids == std::vector<int>({0, 1}));
             EXPECT(calls[0].pre == nullptr);
+            EXPECT(calls[0].direct == true);
         }
     }
     {
-        // dense only: EXL3 kernel never launched
+        // dense only: EXL3 kernel never launched; original batch forwarded directly
         EXPECT(run({1, 2}, &pre, true, true, &calls) == true);
         EXPECT(calls.size() == 1);
         if (calls.size() == 1) {
             EXPECT(calls[0].kind == 1 && calls[0].ids == std::vector<int>({0, 1}));
             EXPECT(calls[0].pre == &pre);
+            EXPECT(calls[0].direct == true);
         }
     }
     {
