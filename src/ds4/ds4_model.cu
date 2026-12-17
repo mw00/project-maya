@@ -18815,8 +18815,12 @@ struct Model::Impl {
     unsigned long long land_dst(Layer& l, int e, int q, unsigned seq, const int (*ids)[kPicks], int T) {
         // A pending swap already owns this expert's destination. Landing it too would leave two owners and
         // publish two different vram_tab[e] values in one unordered tab_set batch.
-        if (!ln_land || l.rc_n == 0 || l.nm != 1 || e == l.sw_in) return 0ull;
-        if (lend_held.load(std::memory_order_relaxed)) return 0ull;   // (a prompt's room kept: its recent slots too)
+        // A direct-reading (integrated) device runs stream_fetch_kernel with copy=0 and never copies into the
+        // landing slot, so refuse before reserving any slot (#1752).
+        const bool dev_direct = l.dev >= 0 && (size_t) l.dev < ln_dev.size() && ln_dev[(size_t) l.dev].direct;
+        if (!pcie::land_allowed(ln_land, l.rc_n, l.nm, e, l.sw_in, lend_held.load(std::memory_order_relaxed),
+                                dev_direct))
+            return 0ull;
         int v = -1;
         for (int i = 0; i < l.rc_n; ++i) {
             if (l.rc_fill[(size_t) i] >= 0 || l.rc_land[(size_t) i] >= 0) continue;
@@ -19369,6 +19373,8 @@ struct Model::Impl {
             for (const auto& cd : cpu_done)
                 if (cd.first == C.fmt) cpu = &cd.second;
             // the times file's: kept when a cheap re-check agrees (a call of 3 experts on each lane within 35%)
+            const bool can_direct =
+                pcie::direct_allowed(D.integrated, D.host_dev != nullptr, ln_zc, store && store->pinned());
             bool have = false;
             const std::string vals = ln_force.empty() ? pcie::cal_get(ln_file, C.key) : std::string();
             if (!vals.empty()) {
@@ -19377,12 +19383,12 @@ struct Model::Impl {
                 double dc = 0, dp = 0;
                 int v0 = 0, v1 = 0;
                 const auto dir_ok = [&] {   // (a GPU's classes share its mode: the first one's)
-                    const bool want = direct != 0 && D.integrated && D.host_dev != nullptr;
+                    const bool want = direct != 0 && can_direct;
                     return !D.mode_set || want == D.direct;
                 };
                 if (std::sscanf(vals.c_str(), "%lf %lf %lf %lf %lf %lf %d %lf %lf %d %d", &k.c, &k.oc, &k.p, &k.op, &k.g,
                                 &k.disk, &direct, &dc, &dp, &v0, &v1) >= 7 && k.ok() && dir_ok()) {
-                    D.direct = direct != 0 && D.integrated && D.host_dev != nullptr;
+                    D.direct = direct != 0 && can_direct;
                     size_t rot = 0;
                     lane_cpu_ms(l, ex, 3, 2, rot);
                     const double tc = lane_cpu_ms(l, ex, 3, 3, rot);
@@ -19408,7 +19414,7 @@ struct Model::Impl {
                 const char* dv = std::getenv("DS4_STREAM_DIRECT");
                 if (D.mode_set) {   // (the GPU's mode: its first class's)
                     ok = lane_time(C, ex, b, cpu);
-                } else if (D.integrated && D.host_dev != nullptr && (dv == nullptr || std::atoi(dv) != 0)) {
+                } else if (can_direct && (dv == nullptr || std::atoi(dv) != 0)) {
                     // an integrated GPU: the kernels reading the pinned slots in place, or a copy in its memory -
                     // whichever plans the faster split of k_exp picks (DS4_STREAM_DIRECT=1: in place alone)
                     LaneCls cd = C;
