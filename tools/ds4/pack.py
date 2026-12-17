@@ -357,6 +357,72 @@ def use_drafter_experts(st: SafeTensors, model: pathlib.Path, donor: pathlib.Pat
     return len(replacements)
 
 
+# (the dtype strings the engine reads for a GGUF-style drafter's tensors: dense F32 / F16 / BF16 / Q8_0, MXFP4 and
+#  the ggml low-bit types ds4_iq takes (ds4_model.cu's gg_type_of))
+DRAFTER_TYPES = frozenset(("F32", "F16", "BF16", "Q8_0", "MXFP4", "Q2_K", "Q3_K", "Q4_K", "Q5_K", "Q6_K",
+                           "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ4_NL", "IQ4_XS"))
+
+
+def use_drafter(st: SafeTensors, model: pathlib.Path, dj: pathlib.Path, t: dict) -> tuple[int, str, str]:
+    """Reference a GGUF-style DSpark drafter (.json beside its .bin) into an EXL3 pack that has no mtp.* layers:
+    every mtp.0-2 tensor in the .json is listed in tensors.txt at the .bin's path relative to the model, its offsets
+    and bytes unchanged; .attn.wo_a.weight is split into the o_groups slices the engine reads.  -> (tensors added,
+    the drafter's experts kind, the .bin's relative path)."""
+    if any(k.startswith("mtp.") for k in st.t):
+        raise ValueError("the model already has mtp.* tensors: --drafter is for a quant with none "
+                         "(a quant with EXL3 mtp.* layers uses --drafter-experts)")
+    if not dj.is_file():
+        raise ValueError(f"no such file: {dj}")
+    dbin = dj.with_suffix(".bin")
+    if not dbin.is_file():
+        raise ValueError(f"its .bin is missing: {dbin}")
+    dinfo = json.loads(dj.read_text())
+    try:
+        rel = os.path.relpath(dbin, model).replace(os.sep, "/")
+    except ValueError as exc:                      # (Windows: another drive)
+        raise ValueError(f"must be on the model's drive: {dbin}") from exc
+    if any(ch.isspace() for ch in rel):
+        raise ValueError(f"the path relative to the model has whitespace: {rel}")
+    size = dbin.stat().st_size
+    rows = dinfo.get("tensors")
+    if not isinstance(rows, list) or not rows:
+        raise ValueError("the drafter's .json lists no tensors")
+    og = int(t.get("o_groups", 8))
+    seen: set[str] = set()
+    added: dict[str, tuple] = {}
+    for item in rows:
+        if not isinstance(item, (list, tuple)) or len(item) != 5:
+            raise ValueError(f"malformed tensor entry: {item!r}")
+        name, dt, off, nb, shape = item
+        if not isinstance(name, str) or not name.startswith("mtp."):
+            raise ValueError(f"tensor {name!r} is not a mtp.* tensor")
+        if name in seen:
+            raise ValueError(f"duplicate tensor {name}")
+        seen.add(name)
+        if not isinstance(dt, str) or not isinstance(off, int) or not isinstance(nb, int) or \
+                not isinstance(shape, (list, tuple)) or not shape or \
+                not all(isinstance(x, int) and x > 0 for x in shape):
+            raise ValueError(f"{name}: malformed dtype, offset, bytes or shape")
+        if dt not in DRAFTER_TYPES:
+            raise ValueError(f"{name}: dtype {dt!r} is not a dtype the engine reads (F32, F16, BF16, Q8_0, MXFP4 "
+                             "or a ggml low-bit type: Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, "
+                             "IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS)")
+        if off < 0 or nb <= 0 or off + nb > size:
+            raise ValueError(f"{name}: bytes [{off}, {off + nb}) outside {dbin.name} ({size} bytes)")
+        if name in st.t:
+            raise ValueError(f"the model already has tensor {name}")
+        if name.endswith(".attn.wo_a.weight") and og > 1 and len(shape) == 2 and shape[0] % og == 0 and nb % og == 0:
+            for i in range(og):
+                nm = "%s.slice.%d.weight" % (name[:-len(".weight")], i)
+                added[nm] = (rel, dt, (shape[0] // og, shape[1]), off + i * (nb // og), nb // og)
+        else:
+            added[name] = (rel, dt, tuple(shape), off, nb)
+    if rel not in st.files:
+        st.files.append(rel)
+    st.t.update(added)
+    return len(added), dinfo.get("experts", ""), rel
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", required=True)
@@ -365,9 +431,14 @@ def main() -> int:
                                      "and without DeepSeek's shard 1 beside it (default: <model>/../vision)")
     ap.add_argument("--drafter-experts", type=pathlib.Path,
                     help="expert-major Safetensors file of 3-bit EXL3 DSpark routed experts (requires a separate --out)")
+    ap.add_argument("--drafter", type=pathlib.Path,
+                    help="a GGUF-style DSpark drafter .json beside its .bin (e.g. dspark-xs2.json) for a quant that has no "
+                         "mtp.* layers: its mtp.0-2 tensors are referenced in tensors.txt (F32/BF16/Q8_0/ggml low-bit)")
     a = ap.parse_args()
     model = pathlib.Path(a.model).expanduser().resolve()
     out = pathlib.Path(a.out).expanduser() if a.out else model / "maya-ds4"
+    if a.drafter and a.drafter_experts:
+        ap.error("--drafter and --drafter-experts are mutually exclusive")
     if a.drafter_experts and (not a.out or out.resolve() == (model / "maya-ds4").resolve()):
         ap.error("--drafter-experts requires --out separate from <model>/maya-ds4")
     cfg = json.loads((model / "config.json").read_text())
@@ -408,6 +479,14 @@ def main() -> int:
     if apart:
         raise SystemExit(apart)
     nk = check_k_map(model, st)
+    drafter_note = None
+    if a.drafter:
+        dj = a.drafter.expanduser().resolve()
+        try:
+            n_added, experts, rel = use_drafter(st, model, dj, t)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, json.JSONDecodeError) as exc:
+            raise SystemExit(f"--drafter {dj}: {exc}") from exc
+        drafter_note = "  DSpark: %d tensors (%s) from %s" % (n_added, experts, rel)
     if a.drafter_experts:
         donor = a.drafter_experts.expanduser().resolve()
         try:
@@ -451,6 +530,8 @@ def main() -> int:
         print("  exl3_k_map.json: every one of %d EXL3 matrices' K agrees" % nk)
     if a.drafter_experts:
         print(f"  DSpark: using {count} routed expert tensors from {donor}")
+    if drafter_note:
+        print(drafter_note)
     return 0
 
 
