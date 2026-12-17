@@ -416,7 +416,16 @@ struct Layer {
         return !dense && !mtp && !hs_peer && (tpm < 0 ? n_res < (int) slot_of.size() : !lane_e.empty());
     }
     // expert e is the CPU lane's here (a member's slot -1 alone is another member's expert)
-    bool on_lane(int e) const { return tpm < 0 ? slot_of[(size_t) e] < 0 : !lane_e.empty() && lane_e[(size_t) e] != 0; }
+    bool on_lane(int e) const {
+        return tpm < 0 ? slot_of[(size_t) e] < 0 && (a_n == 0 || a_addr[(size_t) e] == 0)
+                       : !lane_e.empty() && lane_e[(size_t) e] != 0;
+    }
+    // HY4_ARENA_LEND (Impl::arena_lend): while token windows run, CPU-lane experts copied into the prompt arena's idle
+    // room - each one's blob there (a_addr, 0: not lent), a_n of them; aptr [n_expert] on the device: every expert's blob
+    // where this GPU reads it (a VRAM slot, the arena, 0: the CPU lane's) - routed_token's eptr while a_n > 0
+    std::vector<unsigned long long> a_addr;
+    int a_n = 0;
+    unsigned long long* aptr = nullptr;
     int n_lane() const {
         if (tpm < 0) return (int) slot_of.size() - n_res;
         int n = 0;
@@ -477,6 +486,10 @@ struct Gpu {
     // picture is lent from its start: vis_encode)
     uint8_t* arena = nullptr;
     size_t arena_b = 0;
+    // (HY4_ARENA_LEND: the arena's layout now - 1 the prompt chunk's, as allocated; 2 the token window's, its buffers W
+    //  rows packed at the start (tok_b bytes) and the rest lent to experts; stage_b: the prompt layout's staging bytes)
+    int layout = 1;
+    size_t tok_b = 0, stage_b = 0;
     // a window's activations
     float *x = nullptr, *cur = nullptr, *post = nullptr, *xa = nullptr, *qa = nullptr, *qr = nullptr, *q = nullptr;
     float *qcat = nullptr, *kvr = nullptr, *o = nullptr, *ob = nullptr, *g = nullptr, *y = nullptr, *xf = nullptr;
@@ -4328,26 +4341,35 @@ struct Model::Impl {
 
     // (only_bytes: nothing allocated - what the buffers come to for this GPU's sH / sFF.  stage_b: the GPU's staging
     //  slots for a prompt's streamed experts, at the allocation's end - a pass's copy, idle between prompts as the rest)
-    bool scratch(Gpu& gp, std::string& err, size_t* only_bytes = nullptr, size_t stage_b = 0) {
+    // relay (HY4_ARENA_LEND, arena_layout): the arena allocated before carved again, nothing allocated - 1 the prompt
+    // chunk's layout (as allocated), 2 the token window's: the buffers a chunk's rows scale W rows each, packed at the
+    // start (gp.tok_b bytes), the ones indexed by Tc whatever the window (pos's three arrays Tc apart, post's halves,
+    // the dense key buffer, the attention's weight cache) as large as in the prompt's, no staging slots
+    bool scratch(Gpu& gp, std::string& err, size_t* only_bytes = nullptr, size_t stage_b = 0, int relay = 0) {
         VPart vpart(kVPrompt);
+        if (relay) stage_b = gp.stage_b;
         if (!only_bytes) CK(cudaSetDevice(gp.dev));
         const size_t E = (size_t) g.n_embd, hc = (size_t) g.hc, H = (size_t) gp.sH, maxk = (size_t) g.ix_top_k + g.ix_kpool;
         const size_t lat = (size_t) g.n_lat, ff = (size_t) (gp.sFF ? gp.sFF : g.n_ff), ffe = (size_t) g.n_ff_exp,
-                     T = (size_t) Tc;
+                     Tf = (size_t) Tc, T = relay == 2 ? std::min(Tf, (size_t) W) : Tf;
         const size_t egc = (size_t) std::max(1, pk.eg.cols()) * std::max(1, pk.eg.head_dim);
         const size_t qk = std::max({H * (size_t) g.v_mla, ff, H * (size_t) g.kv_lora, (size_t) g.q_lora, egc, E});
         const size_t npool = (size_t) (o.max_ctx / g.ix_kpool + 1);
         const size_t att = dense_att_values(kSub, H, (size_t) g.n_swa, (size_t) dense_max);
-        const size_t A = (size_t) ta();   // (the attention's, the Engram's and the lead layer's dense FFN's rows)
-        const bool use_blas = !only_bytes && k::hip_blas_ok();
+        const size_t Af = (size_t) ta();   // (the attention's, the Engram's and the lead layer's dense FFN's rows)
+        const size_t A = relay == 2 ? std::min(Af, (size_t) W) : Af;
+        const bool use_blas = !only_bytes && !relay && k::hip_blas_ok();
         if (use_blas && (cublasCreate(&gp.blas) != CUBLAS_STATUS_SUCCESS || cublasSetStream(gp.blas, gp.s) != CUBLAS_STATUS_SUCCESS)) {
             err = "GPU " + std::to_string(gp.dev) + ": cuBLAS did not start";
             return false;
         }
-        // (the second stream: only for a GPU's own scratch - not for a size-only pass, arena_bytes' stand-in GPU)
-        gp.ixf = !only_bytes && (hs_on ? ix_fork == 1 : fork_wanted(gp.dev, ix_fork));
-        gp.atf = !only_bytes && (hs_on ? attn_fork == 1 : fork_wanted(gp.dev, attn_fork));
-        if (!only_bytes && !gp.s4 && (gp.ixf || gp.atf)) {
+        // (the second stream: only for a GPU's own scratch - not for a size-only pass, arena_bytes' stand-in GPU; a
+        //  re-carve keeps the first call's)
+        if (!relay) {
+            gp.ixf = !only_bytes && (hs_on ? ix_fork == 1 : fork_wanted(gp.dev, ix_fork));
+            gp.atf = !only_bytes && (hs_on ? attn_fork == 1 : fork_wanted(gp.dev, attn_fork));
+        }
+        if (!only_bytes && !relay && !gp.s4 && (gp.ixf || gp.atf)) {
             CK(cudaStreamCreateWithFlags(&gp.s4, cudaStreamNonBlocking));
             CK(cudaEventCreateWithFlags(&gp.evf, cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&gp.evj, cudaEventDisableTiming));
@@ -4355,7 +4377,7 @@ struct Model::Impl {
             CK(cudaEventCreateWithFlags(&gp.evg, cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&gp.eve, cudaEventDisableTiming));
         }
-        if (!only_bytes && !gp.s5 && pf_mode != 0) {
+        if (!only_bytes && !relay && !gp.s5 && pf_mode != 0) {
             CK(cudaStreamCreateWithFlags(&gp.s5, cudaStreamNonBlocking));
             CK(cudaEventCreateWithFlags(&gp.evp, cudaEventDisableTiming));
             void* sink = nullptr;
@@ -4375,7 +4397,7 @@ struct Model::Impl {
             return true;
         };
         auto all = [&]() {
-            return take(gp.x, T * hc * E) && take(gp.cur, T * E) && take(gp.post, T * hc) &&
+            return take(gp.x, T * hc * E) && take(gp.cur, T * E) && take(gp.post, Tf * hc) &&
                take(gp.xa, A * E) && take(gp.qa, A * g.q_lora) && take(gp.qr, A * g.q_lora) &&
                take(gp.q, A * H * g.k_mla) && take(gp.qcat, A * H * g.kv_row()) &&
                take(gp.kvr, A * g.kv_row()) && take(gp.o, A * H * g.kv_lora) &&
@@ -4392,7 +4414,7 @@ struct Model::Impl {
                take(gp.grp_start, 16 * W + 2) && take(gp.grp_ent, 16 * W) &&
                take(gp.n_groups, 1) &&
                take(gp.ws, k::attn_ws_floats(kSub, (int) H, g.kv_lora, (int) maxk)) &&
-               take(gp.pos, 3 * T) && take(gp.keys, A * maxk) && take(gp.knk, A) &&
+               take(gp.pos, 3 * Tf) && take(gp.keys, A * maxk) && take(gp.knk, A) &&
                take(gp.iq, A * g.ix_heads * g.ix_dim) && take(gp.ik, A * g.ix_dim) &&
                take(gp.ivt, A * 2 * g.ix_dim) && take(gp.wt, A * g.ix_heads) &&
                take(gp.score, (size_t) kSub * npool) && take(gp.eg_rows, A * egc) &&
@@ -4400,14 +4422,14 @@ struct Model::Impl {
                (eg_scale == nullptr || take(gp.eg_sc, A * (size_t) std::max(1, pk.eg.cols()))) &&
                take(gp.eg_kvo, A * (hc + 1) * E) && take(gp.hcur, T * E) &&
                take(gp.xh16, std::max(A * qk, T * std::max({E, lat, ffe}))) && take(gp.wband, kBand) &&
-               take(gp.sh16, 16 * T * ffe) && (A >= T || take(gp.wcache, kWCache)) &&
+               take(gp.sh16, 16 * T * ffe) && (Af >= Tf || take(gp.wcache, kWCache)) &&
                take(gp.sy, 16 * T * lat) && take(gp.cpo, T * lat) && take(gp.bounds, 1025) &&
                take(gp.pf_tiles, 16 * T / 32 + 1024) && take(gp.stok, 16 * T) &&
                take(gp.srow, 16 * T) && take(gp.sS, att) && take(gp.sP, att) &&
                take(gp.dmask, (size_t) kSub * dense_max) &&
                take(gp.kbuf, deq_rows() * g.kv_row()) &&
                (!lat16_on || take(gp.lat16, T * lat)) &&
-               (stage_b == 0 || take(gp.stage, stage_b));
+               (stage_b == 0 || relay == 2 || take(gp.stage, stage_b));
         };
         // (the head GPU's: what its buffers lack of the largest picture's room - the plan's vis_keep - at their end)
         const size_t pad_b = !only_bytes && vis_lend_on && !G.empty() && &gp == &G[(size_t) head_gpu] ? (size_t) vis_keep : 0;
@@ -4416,15 +4438,32 @@ struct Model::Impl {
             *only_bytes = at;
             return true;
         }
+        if (relay) {   // (the arena as allocated, carved again: the prompt's layout, or the token window's packed one)
+            if (gp.arena == nullptr || at > gp.arena_b) {
+                err = "the arena's " + std::string(relay == 2 ? "token" : "prompt") + " layout (" + std::to_string(at) +
+                      " bytes) does not fit its " + std::to_string(gp.arena_b) + " bytes";
+                return false;
+            }
+            if (relay == 2) gp.tok_b = at;
+            at = 0;
+            carve = true;
+            all();
+            gp.lo = gp.pos + Tf;
+            gp.nk = gp.pos + 2 * Tf;
+            gp.layout = relay;
+            return true;
+        }
         if (!gp.alloc(gp.arena, at + pad_b, err)) return false;
         gp.arena_b = at + pad_b;
+        gp.stage_b = stage_b;
+        gp.layout = 1;
         k::hc_reserve(Tc);   // (the hyper-connections' buffers for a chunk's rows: never grown inside a forward)
         at = 0;
         carve = true;
         all();
         gp.sS_n = att;
-        gp.lo = gp.pos + T;
-        gp.nk = gp.pos + 2 * T;
+        gp.lo = gp.pos + Tf;
+        gp.nk = gp.pos + 2 * Tf;
         // (KV streaming: the picked rows' buffer, its starts and the union's slot table - their own allocations, out
         //  of the arena a picture borrows: the starts and the slot table (all -1) must outlive a picture)
         if (kv_res() > 0 && !(gp.alloc(gp.kpick, (size_t) kSub * maxk * kv_rb() / 2, err) &&
@@ -4450,6 +4489,7 @@ struct Model::Impl {
         Gpu& hg = G[(size_t) head_gpu];
         uint8_t* room = nullptr;
         size_t cap = 0;
+        if (ar.on && !arena_take(err)) return false;   // (HY4_ARENA_LEND: the arena as allocated - its lent room too)
         if (vis_lend_on && hg.arena && vis->device() == hg.dev && vis->room_of(width, height) <= hg.arena_b) {
             mtp_settle();
             CK(cudaSetDevice(hg.dev));
@@ -7887,6 +7927,212 @@ struct Model::Impl {
         if (p1 <= grow_cap) return true;
         return grow_set(std::min<int64_t>(o.max_ctx, (p1 + kGrowStep - 1) / kGrowStep * kGrowStep + kGrowStep), err);
     }
+
+    // HY4_ARENA_LEND (opt-in, HY4_ARENA_LEND=1; one GPU, no tensor parallel, the latent cache in VRAM - no KV
+    // streaming -, no GPU fetch, no helper split, no HY4_PP, not with the MTP block drafting: its catch-up pass runs a
+    // chunk's rows between token windows): the prompt arena (gp.arena, a chunk's activations - Tc rows a buffer) idles
+    // while token windows run, which use W rows of it.  For them it is carved again, their buffers packed at its start
+    // (scratch's relay 2), and the room after them takes the CPU lane's most routed experts - HY4_HOT's scores, each as
+    // a share of its layer's, the highest first - copied in from HY4_PSTREAM's pinned copies where there are some,
+    // else gathered from the file through the pinned staging slots.  Each layer's aptr then names every expert's blob
+    // (a VRAM slot, the arena, 0 for the lane's) and routed_token reads them through it - the eptr form of the GPU
+    // fetch; on_lane() leaves the lent ones out.  A prompt chunk or a picture takes the arena back: the lent experts go
+    // to the lane again (the tables alone), the arena is zeroed and carved as allocated.  Between answers (idle) the
+    // lent ones stay: HY4_HOT / HY4_KV_GROW move slots, the tables are made again (arena_retable).  An expert the GPU
+    // computes instead of the lane changes the answers' last bits, as HY4_KV_GROW's.
+    struct Arena {
+        bool on = false;          // (arena_init: asked and allowed)
+        bool layout_only = false; // (HY4_ARENA_LEND=2, a test: the layouts change, nothing is lent - the same bits)
+        bool tried = false;       // (this token phase lent - or found nothing to lend)
+        int lent = 0;             // experts lent now, and their bytes
+        size_t lent_b = 0;
+        int64_t grow_seen = 0;    // (grow_moves when the tables were made)
+        long long lends = 0, takes = 0;
+        double lend_s = 0, take_s = 0;
+    } ar;
+    size_t arena_room0() const { return (G[0].tok_b + 255) & ~(size_t) 255; }   // (the lent room's first byte)
+    bool arena_init(std::string& err) {
+        const char* e = std::getenv("HY4_ARENA_LEND");
+        if (!(e && *e && std::atoi(e) != 0)) return true;
+        std::string why;
+        bool any = false;
+        for (const Layer& l : L) any = any || (l.partial() && l.tpm < 0);
+        if (G.size() != 1) why = "one GPU only";
+        else if (tp > 1) why = "not with tensor parallel";
+        else if (kv_res() > 0) why = "not with KV streaming";
+        else if (hs_on) why = "not with the helper split";
+        else if (fx.mode != 0) why = "not with the GPU fetch (it owns the slots)";
+        else if (pp.on) why = "not with HY4_PP";
+        else if (o.mtp) why = "not with the MTP block drafting (its catch-up pass reads a chunk's rows between windows)";
+        else if (G[0].arena == nullptr) why = "no prompt arena";
+        else if (hot.score.empty()) why = "no expert scores (HY4_HOT)";
+        else if (!any) why = "every routed expert is in VRAM";
+        if (!why.empty()) {
+            info.push_back("INFO HY4_ARENA_LEND: off - " + why);
+            return true;
+        }
+        Gpu& gp = G[0];
+        if (!arena_layout(2, err) || !arena_layout(1, err)) return false;   // (the token layout's size, once)
+        for (Layer& l : L) {
+            if (!(l.partial() && l.tpm < 0)) continue;
+            l.a_addr.assign((size_t) g.n_expert, 0ull);
+            if (!gp.alloc(l.aptr, (size_t) g.n_expert, err)) return false;
+        }
+        ar.on = true;
+        ar.layout_only = std::atoi(e) == 2;
+        char buf[320];
+        std::snprintf(buf, sizeof buf, "INFO HY4_ARENA_LEND: token windows take %.0f MB of the %.0f MB prompt arena; the "
+                      "other %.0f MB hold the CPU lane's most routed experts while they run (%s)", gp.tok_b / 1048576.0,
+                      gp.arena_b / 1048576.0, (double) (gp.arena_b - arena_room0()) / 1048576.0,
+                      std::atoi(e) == 2 ? "HY4_ARENA_LEND=2: the layouts alone, nothing lent"
+                      : ps.on ? "copied from HY4_PSTREAM's pinned copies" : "gathered from the file - HY4_PSTREAM=1 copies faster");
+        info.push_back(buf);
+        return true;
+    }
+    // the arena carved as `lay` (1 the prompt's, 2 the token window's) - every stream of the GPU done with the layout
+    // before, and the buffers zeroed as a picture leaves them (a forward finds them the same whatever lay there)
+    bool arena_layout(int lay, std::string& err) {
+        Gpu& gp = G[0];
+        if (gp.layout == lay) return true;
+        mtp_settle();
+        CK(cudaSetDevice(gp.dev));
+        CK(cudaDeviceSynchronize());
+        if (!scratch(gp, err, nullptr, 0, lay)) return false;
+        CK(cudaMemsetAsync(gp.arena, 0, lay == 2 ? gp.tok_b : gp.arena_b, gp.s));
+        return true;
+    }
+    // every lent layer's aptr from its slots and its lent blobs (after a lend, and after HY4_HOT / HY4_KV_GROW moved
+    // slots: a VRAM slot wins over the arena's copy)
+    bool arena_retable(std::string& err) {
+        std::vector<unsigned long long> h((size_t) g.n_expert);
+        int lent = 0;
+        for (Layer& l : L) {
+            if (l.aptr == nullptr) continue;
+            int n = 0;
+            for (int e = 0; e < g.n_expert; ++e) {
+                const int s = l.slot_of[(size_t) e];
+                h[(size_t) e] = s >= 0 ? (unsigned long long) (l.experts + (size_t) s * l.blob) : l.a_addr[(size_t) e];
+                n += s < 0 && l.a_addr[(size_t) e] != 0;
+            }
+            l.a_n = n;
+            lent += n;
+            if (n > 0) CK(cudaMemcpy(l.aptr, h.data(), sizeof(unsigned long long) * g.n_expert, cudaMemcpyHostToDevice));
+        }
+        ar.lent = lent;
+        ar.grow_seen = grow_moves;
+        return true;
+    }
+    // the token phase's lend: the lane's most routed experts (their share of the layer's scores) into the free room
+    bool arena_lend(std::string& err) {
+        ar.tried = true;
+        Gpu& gp = G[0];
+        const double t0 = now_s();
+        struct Cand {
+            float v;
+            Layer* l;
+            int e;
+        };
+        std::vector<Cand> cand;
+        for (Layer& l : L) {
+            if (l.aptr == nullptr || hot.score.size() < (size_t) (l.il + 1) * g.n_expert) continue;
+            const float* sc = hot.score.data() + (size_t) l.il * g.n_expert;
+            double sum = 0;
+            for (int e = 0; e < g.n_expert; ++e) sum += std::max(0.0f, sc[e]);
+            if (sum <= 0) continue;
+            for (int e = 0; e < g.n_expert; ++e)
+                if (l.slot_of[(size_t) e] < 0 && sc[e] > 0) cand.push_back({(float) (sc[e] / sum), &l, e});
+        }
+        std::stable_sort(cand.begin(), cand.end(), [](const Cand& a, const Cand& b) { return a.v > b.v; });
+        size_t at = arena_room0(), bytes = 0;
+        std::vector<Cand> put;
+        for (const Cand& c : cand) {
+            const size_t b = (c.l->blob + 255) & ~(size_t) 255;
+            if (at + b > gp.arena_b) continue;   // (the layers' blobs differ: a smaller one may still fit)
+            c.l->a_addr[(size_t) c.e] = (unsigned long long) (gp.arena + at);
+            at += b;
+            bytes += b;
+            put.push_back(c);
+        }
+        CK(cudaSetDevice(gp.dev));
+        int from_pin = 0;
+        std::vector<Cand> gath;
+        for (const Cand& c : put) {
+            const Layer& l = *c.l;
+            const size_t nb = l.tr[2] + l.cex.d_stride;
+            const uint8_t* p = (size_t) c.e < l.ps_ptr.size() ? l.ps_ptr[(size_t) c.e] : nullptr;
+            if (p != nullptr) {
+                CK(cudaMemcpyAsync((void*) l.a_addr[(size_t) c.e], p, nb, cudaMemcpyHostToDevice, gp.s));
+                ++from_pin;
+            } else {
+                gath.push_back(c);
+            }
+        }
+        if (!gath.empty() && sh[0].h_stage == nullptr) {   // (nothing to gather through: those stay the lane's)
+            for (const Cand& c : gath) c.l->a_addr[(size_t) c.e] = 0;
+            gath.clear();
+        }
+        for (size_t b0 = 0; b0 < gath.size(); b0 += kStage) {   // (the file's rows through the staging slots)
+            const int nb = (int) std::min<size_t>(kStage, gath.size() - b0);
+            CK(cudaStreamSynchronize(gp.s));   // (the slots' last pass copied before they are written again)
+            auto gather = [&](int it) {
+                const int i = it / 3, role = it % 3;
+                const Cand& c = gath[b0 + (size_t) i];
+                const Layer& l = *c.l;
+                const size_t e = (size_t) c.e;
+                uint8_t* dst = sh[0].h_stage + (size_t) i * stage_blob + l.tr[role];
+                const uint8_t* src = role == 0 ? l.cex.G(e) : role == 1 ? l.cex.U(e) : l.cex.D(e);
+                std::memcpy(dst, src, role == 2 ? l.cex.d_stride : l.cex.g_stride);
+            };
+            if (lane && nb >= 2) lane->parallel_for(nb * 3, gather);
+            else
+                for (int it = 0; it < nb * 3; ++it) gather(it);
+            for (int i = 0; i < nb; ++i) {
+                const Cand& c = gath[b0 + (size_t) i];
+                CK(cudaMemcpyAsync((void*) c.l->a_addr[(size_t) c.e], sh[0].h_stage + (size_t) i * stage_blob,
+                                   c.l->tr[2] + c.l->cex.d_stride, cudaMemcpyHostToDevice, gp.s));
+            }
+        }
+        CK(cudaStreamSynchronize(gp.s));
+        if (!arena_retable(err)) return false;
+        ar.lent_b = bytes;
+        ++ar.lends;
+        const double dt = now_s() - t0;
+        ar.lend_s += dt;
+        if (ar.lends <= 3)
+            std::fprintf(stderr, "maya-hy4: HY4_ARENA_LEND: %d routed experts (%.2f GB) lent to the arena for token windows "
+                         "in %.0f ms (%d from the pinned copies, %zu from the file)\n", ar.lent, bytes / 1e9, dt * 1e3,
+                         from_pin, gath.size());
+        return true;
+    }
+    // the arena back as allocated (a prompt chunk, a picture): the lent experts the lane's again - the tables alone
+    bool arena_take(std::string& err) {
+        ar.tried = false;
+        if (!ar.on || G[0].layout == 1) return true;
+        const double t0 = now_s();
+        for (Layer& l : L) {
+            if (l.aptr == nullptr) continue;
+            l.a_n = 0;
+            std::fill(l.a_addr.begin(), l.a_addr.end(), 0ull);
+        }
+        ar.lent = 0;
+        ar.lent_b = 0;
+        if (!arena_layout(1, err)) return false;
+        ++ar.takes;
+        ar.take_s += now_s() - t0;
+        return true;
+    }
+    // a window of T rows: a prompt chunk takes the arena back; a token window has it carved for it, and lends - not
+    // a prompt's short first chunk (no logits wanted: a full chunk follows, which would take it back at once)
+    bool arena_fit(int T, int want, std::string& err) {
+        if (T > W) return arena_take(err);
+        if (G[0].layout != 2 && !arena_layout(2, err)) return false;
+        if (!ar.tried && want > 0) {
+            if (!ar.layout_only) return arena_lend(err);
+            ar.tried = true;
+        }
+        if (ar.lent > 0 && grow_moves != ar.grow_seen) return arena_retable(err);
+        return true;
+    }
     // HY4_HOT (see Hot): its settings and the scores a start begins with - the file's, else the profile's counts
     // as 256 tokens of history, else none.  On unless HY4_HOT=0 (tensor parallel: HY4_HOT=1 only)
     void hot_init() {
@@ -8764,7 +9010,8 @@ struct Model::Impl {
                         ok = ok && routed_token(l, gp, T, nullptr, gp.latout, gp.fxs.eptr,
                                                 fx.mode == 2 ? gp.fxs.who : nullptr);
                     } else {
-                        ok = ok && routed_token(l, gp, T, l.slot_d, gp.latout, nullptr, nullptr, nullptr, forked);
+                        const unsigned long long* ap = l.a_n > 0 ? l.aptr : nullptr;   // (HY4_ARENA_LEND's)
+                        ok = ok && routed_token(l, gp, T, ap ? nullptr : l.slot_d, gp.latout, ap, nullptr, nullptr, forked);
                     }
                     routed_early = true;
                 }
@@ -8864,7 +9111,8 @@ struct Model::Impl {
                     if (hs_prof && l.il < 44) cudaEventRecord(hs_ev[l.il][4], s);
                 }
             } else if (!routed_early) {
-                ok = ok && routed_token(l, gp, T, slot, gp.latout, nullptr, nullptr,
+                const unsigned long long* ap = T <= W && l.a_n > 0 ? l.aptr : nullptr;   // (HY4_ARENA_LEND's)
+                ok = ok && routed_token(l, gp, T, ap ? nullptr : slot, gp.latout, ap, nullptr,
                                         l.tpm >= 0 && model_sum && !lane_on ? &lat_pre : nullptr, forked);
             }
             if (lane_on && !streamed) {   // (the GPU's experts run meanwhile)
@@ -10023,6 +10271,7 @@ struct Model::Impl {
     //  end; two builds or settings that print the same hash made the same logits for every row)
     bool window(const int* ids, int T, int64_t p0, int want, float* logits_out, std::string& err) {
         if (grow_cap < o.max_ctx && !grow_fit(p0 + T, err)) return false;   // (HY4_KV_GROW: the rows not lent)
+        if (ar.on && !arena_fit(T, want, err)) return false;   // (HY4_ARENA_LEND: the arena's layout for these rows)
         if (!window_run(ids, T, p0, want, logits_out, err)) return false;
         if (logit_hash && want > 0 && logits_out != nullptr) {
             const size_t n = (size_t) want * g.n_vocab;
@@ -12475,7 +12724,8 @@ bool Model::load(const Options& o, std::string& err) {
                   m->vis ? ", a picture" : "");
     m->info.push_back(buf);
     return measure() && measure_pc() && m->snap_setup(err) &&
-           m->pp_init(err);   // (HY4_PP: gates, buffers and INFO line - after the warm-up)
+           m->pp_init(err) &&    // (HY4_PP: gates, buffers and INFO line - after the warm-up)
+           m->arena_init(err);   // (HY4_ARENA_LEND: after every measurement, the drafter's and the fetch's verdicts)
 }
 
 bool Model::resumable(int64_t pos) const {
@@ -12920,6 +13170,8 @@ void Model::idle() {
     // (HY4_KV_GROW: the cache's room past the conversation and kGrowRoom more positions lent to experts)
     if (m->grow_any() && !m->grow_set(m->end + Impl::kGrowRoom, err))
         std::fprintf(stderr, "maya-hy4: HY4_KV_GROW: %s\n", err.c_str());
+    // (HY4_ARENA_LEND: the lent experts stay in the arena; the slots the two above moved named again)
+    if (m->ar.lent > 0 && !m->arena_retable(err)) std::fprintf(stderr, "maya-hy4: HY4_ARENA_LEND: %s\n", err.c_str());
 }
 
 int Model::vocab() const { return m->g.n_vocab; }
