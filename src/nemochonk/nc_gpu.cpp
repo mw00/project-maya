@@ -757,6 +757,7 @@ class gpu_backend final : public q4::backend {
         grouped_ = !std::getenv("NC_GROUPED") || std::atoi(std::getenv("NC_GROUPED")) != 0;
         b_.dsel = (int32_t *) dalloc(4 * 8 * NU);
         b_.dpos = (int32_t *) dalloc(64);
+        b_.x8 = dalloc(kg::x8_scratch_bytes());
         h_.pos = (int32_t *) dalloc(64, q4_mem::host_pinned);
         graphs_ = !std::getenv("NC_GRAPHS") || std::atoi(std::getenv("NC_GRAPHS")) != 0;
         prec_ = std::getenv("NC_PREC") ? std::atoi(std::getenv("NC_PREC")) : 1;
@@ -912,8 +913,16 @@ class gpu_backend final : public q4::backend {
     // ---- the forward pass
 
     void mm(const q4_wdesc & w, const float * x, int64_t ldx, int64_t T, float * y, int64_t ldy) {
-        if (T == 1 && gemv1_ && w.data && kg::gemv1(st_, w.type, w.data, w.row_bytes, w.n_in, w.n_out, x, y)) {
-            return;
+        if (T == 1 && gemv1_ && w.data) {
+            // inside an x8 scope (x8_shared) the products of its x quantize it once, the first of them
+            const bool ready = x8_x_ == x && x8_n_ == w.n_in;
+            if (kg::gemv1(st_, w.type, w.data, w.row_bytes, w.n_in, w.n_out, x, y, b_.x8, ready)) {
+                if (x8_scope_ == x) {
+                    x8_x_ = x;
+                    x8_n_ = w.n_in;
+                }
+                return;
+            }
         }
         q4a_mm a;
         a.w = w;
@@ -943,18 +952,27 @@ class gpu_backend final : public q4::backend {
         return w;
     }
 
+    // the products of one x in a row: x8_shared(x) before them, x8_shared(nullptr) after (nothing may write x between)
+    void x8_shared(const float * x) {
+        x8_scope_ = x;
+        x8_x_ = nullptr;
+        x8_n_ = 0;
+    }
+
     void gdp(uint32_t il, dev_recr & st, int64_t T) {
         const dlayer & d = dl_[il];
         const dsmall & sm = sm_[il];
         const int64_t E = hp_.n_embd, h = hp_.ssm_heads, dd = hp_.ssm_state, v = hp_.ssm_v(), r = hp_.ssm_r;
         const int64_t C = hp_.ssm_channels(), K = hp_.ssm_conv;
         const int64_t nq = h * dd, nk = h * dd * r;
+        x8_shared(b_.cur);
         mm(d.wq, b_.cur, E, T, b_.qkv, C);
         mm(d.wk, b_.cur, E, T, b_.qkv + nq, C);
         mm(d.wv, b_.cur, E, T, b_.qkv + nq + nk, C);
         mm(d.beta, b_.cur, E, T, b_.beta, h * r);
         mm(d.alpha, b_.cur, E, T, b_.alpha, h);
         mm(d.wg, b_.cur, E, T, b_.gate, h * v);
+        x8_shared(nullptr);
         mark(ph_gmm);
         kg::conv_silu(st_, b_.qkv, (int) T, (int) C, (int) K, st.conv, sm.conv1d, b_.mixed);
         mark(ph_gconv);
@@ -972,11 +990,13 @@ class gpu_backend final : public q4::backend {
         const dsmall & sm = sm_[il];
         const int64_t E = hp_.n_embd, H = hp_.n_head, D = hp_.head_dim, ID = hp_.idx_dim, IH = hp_.idx_n_head;
         const int32_t * dp = dpos_;
+        x8_shared(b_.cur);
         mm(d.wq, b_.cur, E, T, b_.q, H * D);
         // K, V and the indexer key in FP32, then into the int8 cache
         mm(d.wk, b_.cur, E, T, b_.kt, D);
         mm(d.wv, b_.cur, E, T, b_.vt, D);
         mm(d.idx_k, b_.cur, E, T, b_.ikt, ID);
+        x8_shared(nullptr);
         kg::layer_norm(st_, b_.ikt, (int) ID, b_.ikt, (int) T, (int) ID, sm.ikn, sm.ikb, hp_.ln_eps);
         kg::quant_rows(st_, b_.kt, (int) T, (int) D, c.k, c.ks, (int) n0, dp);
         kg::quant_rows(st_, b_.vt, (int) T, (int) D, c.v, c.vs, (int) n0, dp);
@@ -1024,8 +1044,10 @@ class gpu_backend final : public q4::backend {
         const dsmall & sm = sm_[il];
         const int64_t E = hp_.n_embd, NE = hp_.n_expert, NU = hp_.n_expert_used, LD = hp_.n_latent;
         const int64_t F = hp_.n_ff_exp[il];
+        x8_shared(b_.shortcut);
         mm(d.gate_inp, b_.shortcut, E, T, b_.rlog, NE);
         mm(d.latent_down, b_.shortcut, E, T, b_.lat, LD);
+        x8_shared(nullptr);
         if (direct_ && T <= dev_route_max_ && kg::moe_type_ok(d.up_exps->type) && kg::moe_type_ok(d.down_exps->type)) {
             // decode: the routing, the experts and their weighted sum on the device, the experts' rows from the table
             // (VRAM or the bus); the choice goes back to the host after the step (manage)
@@ -1408,6 +1430,7 @@ class gpu_backend final : public q4::backend {
         float *kt, *vt, *ikt, *pvpart, *codes;
         float *q, *aout, *iq, *iw, *xn, *ffu, *rlog, *lat, *routed, *gath, *eu, *eo, *wts, *sc, *isc, *logits;
         int32_t *rows, *pos, *ident, *tiles, *dsel, *upd_idx, *dpos;
+        void * x8 = nullptr;
         float * dwts;
         const uint8_t ** upd_val;
         const uint8_t ** ptab;  // a prompt step's table (the same layout)
@@ -1460,7 +1483,9 @@ class gpu_backend final : public q4::backend {
     int64_t                      dev_steps_ = 0;
     int64_t                      k_chunk = k_chunk_def;
     int32_t                      eu_rows_ = 0;  // the routed experts' intermediate rows a launch
-    const int32_t *              dpos_ = nullptr;  // a graph capture: the position on the device
+    const int32_t *              dpos_ = nullptr;
+    const float *                x8_scope_ = nullptr, * x8_x_ = nullptr;  // x8_shared()
+    int64_t                      x8_n_ = 0;  // a graph capture: the position on the device
     bool                         graphs_ = true;
     std::map<std::pair<const void *, int64_t>, int> graphs_of_;  // (sequence, key bucket) -> captured decode step
     int64_t                      cap_ = 0;         // and the key count its grids are sized for

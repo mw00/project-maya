@@ -1119,6 +1119,132 @@ __global__ void __launch_bounds__(256) k_gemv_q3k(const uint8_t * w, uint64_t rb
     }
 }
 
+// ---- the int8 dot products at one input: x quantized to int8 in blocks of 32 (as llama.cpp's q8_1, its CPU path's
+// q8_K) by each work-group into group memory, four weights a v_dot4_i32_iu8
+__device__ __forceinline__ int dot4(int x, int w, int c) { return __builtin_amdgcn_sudot4(true, x, false, w, c, false); }
+
+// Q3_K, 64 values: (h, l0) - qs bytes 32h + l0 .. +15, hmask bytes l0 .. +15, the 4 k's
+__device__ __forceinline__ float q3k_item_i8(const uint8_t * b, int item, const int8_t * xq, const float * xd, const int * xs) {
+    const int h = item >> 1, l0 = (item & 1) * 16;
+    const uint4 q = *(const u4a2 *) (b + 32 + 32 * h + l0);
+    const uint4 m = *(const u4a2 *) (b + l0);
+    const uint8_t * s = b + 96;
+    const uint32_t qw[4] = {q.x, q.y, q.z, q.w}, mw[4] = {m.x, m.y, m.z, m.w};
+    float tot = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const int si = 8 * h + 2 * k + (l0 >> 4);
+        const int lo = si < 8 ? (s[si] & 15) : (s[si - 8] >> 4);
+        const int up = (s[8 + (si & 3)] >> (2 * (si >> 2))) & 3;
+        const int v0 = 128 * h + 32 * k + l0;
+        const int4 xv = *(const int4 *) (xq + v0);
+        const int xw[4] = {xv.x, xv.y, xv.z, xv.w};
+        int acc = 0;
+#pragma unroll
+        for (int w = 0; w < 4; ++w) {
+            const int wq = (int) (((qw[w] >> (2 * k)) & 0x03030303u) | (((mw[w] >> (4 * h + k)) & 0x01010101u) << 2));
+            acc = dot4(xw[w], wq, acc);
+        }
+        acc -= 4 * xs[v0 >> 4];
+        tot += (float) ((lo | (up << 4)) - 32) * xd[v0 >> 5] * (float) acc;
+    }
+    return h2f(*(const uint16_t *) (b + 108)) * tot;
+}
+
+__device__ __forceinline__ void q4k_sm(const uint8_t * s, int j, int & sc, int & m) {
+    if (j < 4) { sc = s[j] & 63; m = s[j + 4] & 63; }
+    else { sc = (s[j + 4] & 15) | ((s[j - 4] >> 6) << 4); m = (s[j + 4] >> 4) | ((s[j] >> 6) << 4); }
+}
+// Q4_K, 32 values: chunk j (64 values), l0 - qs bytes 32j + l0 .. +15: their low nibbles (values 64j + l0 ..) and high
+// (64j + 32 + l0 ..)
+__device__ __forceinline__ float q4k_item_i8(const uint8_t * b, int item, const int8_t * xq, const float * xd, const int * xs) {
+    const int j = item >> 1, l0 = (item & 1) * 16;
+    const uint4 q = *(const uint4 *) (b + 16 + 32 * j + l0);
+    const uint32_t qw[4] = {q.x, q.y, q.z, q.w};
+    const int vl = 64 * j + l0, vh = vl + 32;
+    const int4 xa = *(const int4 *) (xq + vl), xb = *(const int4 *) (xq + vh);
+    const int xl[4] = {xa.x, xa.y, xa.z, xa.w}, xh[4] = {xb.x, xb.y, xb.z, xb.w};
+    int al = 0, ah = 0;
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        al = dot4(xl[w], (int) (qw[w] & 0x0f0f0f0fu), al);
+        ah = dot4(xh[w], (int) ((qw[w] >> 4) & 0x0f0f0f0fu), ah);
+    }
+    int scl, ml, sch, mh;
+    q4k_sm(b + 4, 2 * j, scl, ml);
+    q4k_sm(b + 4, 2 * j + 1, sch, mh);
+    const float dl = xd[vl >> 5], dh = xd[vh >> 5];
+    const float d = h2f(*(const uint16_t *) b), dm = h2f(*(const uint16_t *) (b + 2));
+    return d * (scl * dl * (float) al + sch * dh * (float) ah) - dm * (ml * dl * (float) xs[vl >> 4] + mh * dh * (float) xs[vh >> 4]);
+}
+
+
+// x as int8 in blocks of 32: xq [n], xd the scale a 32 [n / 32], xs the int8 sum a 16 [n / 16]; a wave a block
+__global__ void k_quant_x8(const float * x, int n, int8_t * xq, float * xd, int * xs) {
+    const int b = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, l = threadIdx.x % 32;
+    if (b * 32 >= n) {
+        return;
+    }
+    const float v = x[b * 32 + l];
+    float a = fabsf(v);
+    for (int o = 16; o > 0; o >>= 1) {
+        a = fmaxf(a, __shfl_xor(a, o, 32));
+    }
+    const float d = a / 127.0f;
+    const int q = d > 0.0f ? (int) rintf(v / d) : 0;
+    xq[b * 32 + l] = (int8_t) q;
+    int sm = q;
+    for (int o = 8; o > 0; o >>= 1) {
+        sm += __shfl_xor(sm, o, 32);
+    }
+    if (l == 0) {
+        xd[b] = d;
+    }
+    if (l % 16 == 0) {
+        xs[b * 2 + l / 16] = sm;
+    }
+}
+
+// y = W x for Q3_K / Q4_K rows from the int8 x (k_quant_x8): 8 waves take ROWS rows each, their (row, item) pairs
+// dealt over the lanes; x is read from memory (the cache holds it: group memory would put a wave's 16-byte reads on
+// the same banks)
+template <bool Q3, int ROWS>
+__global__ void __launch_bounds__(256) k_gemv_i8(const uint8_t * w, uint64_t rb, int n_in, int n_out, const int8_t * xq,
+                                                 const float * xd, const int * xs, float * y) {
+    const int lane = threadIdx.x % warpSize, wv = threadIdx.x / warpSize;
+    const int r0 = (blockIdx.x * (blockDim.x / warpSize) + wv) * ROWS;
+    if (r0 >= n_out) {
+        return;
+    }
+    const int NI = (n_in / 256) * (Q3 ? 4 : 8);
+    float acc[ROWS];
+#pragma unroll
+    for (int q = 0; q < ROWS; ++q) {
+        acc[q] = 0.0f;
+    }
+    for (int it = lane; it < ROWS * NI; it += warpSize) {
+        const int r = it / NI, ii = it - r * NI;
+        if (r0 + r >= n_out) {
+            break;
+        }
+        const int blk = Q3 ? ii >> 2 : ii >> 3;
+        const uint8_t * bp = w + (uint64_t) (r0 + r) * rb + (uint64_t) blk * (Q3 ? 110 : 144);
+        const float d = Q3 ? q3k_item_i8(bp, ii & 3, xq + 256 * blk, xd + 8 * blk, xs + 16 * blk)
+                           : q4k_item_i8(bp, ii & 7, xq + 256 * blk, xd + 8 * blk, xs + 16 * blk);
+#pragma unroll
+        for (int q = 0; q < ROWS; ++q) {
+            acc[q] += q == r ? d : 0.0f;
+        }
+    }
+#pragma unroll
+    for (int q = 0; q < ROWS; ++q) {
+        const float o = wsum(acc[q]);
+        if (lane == 0 && r0 + q < n_out) {
+            y[r0 + q] = o;
+        }
+    }
+}
+
 // a dense product at one input (decode): y[r] = W[r] . x for Q3_K / Q4_K rows, 8 waves a work-group, ROWS rows a
 // wave with the (row, segment) pairs dealt over the lanes
 template <bool Q3, int ROWS>
@@ -1412,12 +1538,35 @@ std::string pci_id(int device) {
     return b;
 }
 
-bool gemv1(void * st, uint32_t type, const uint8_t * w, uint64_t rb, int n_in, int n_out, const float * x, float * y) {
+bool gemv1(void * st, uint32_t type, const uint8_t * w, uint64_t rb, int n_in, int n_out, const float * x, float * y,
+           void * scratch, bool x_ready) {
     if ((type != q4::T_Q3_K && type != q4::T_Q4_K) || n_in % 256 != 0 || (((uintptr_t) x) & 15) != 0) {
         return false;
     }
     if (type == q4::T_Q4_K && ((((uintptr_t) w) | rb) & 15) != 0) {
         return false;
+    }
+    static const bool i8 = !std::getenv("NC_I8") || std::atoi(std::getenv("NC_I8")) != 0;
+    if (i8 && scratch && n_in <= k_x8_max) {
+        int8_t * xq = (int8_t *) scratch;
+        float * xd = (float *) (xq + k_x8_max);
+        int * xs = (int *) (xd + k_x8_max / 32);
+        if (!x_ready) {
+            NC_LAUNCH(k_quant_x8, dim3((n_in / 32 + 7) / 8), dim3(256), x, n_in, xq, xd, xs);
+        }
+        // about 3 items a lane: the rows a wave takes from the items a row has
+        const int NI = (n_in / 256) * (type == q4::T_Q3_K ? 4 : 8);
+        const int rows = std::max(1, std::min(4, 96 / NI));
+        const unsigned g = (unsigned) ((n_out + 8 * rows - 1) / (8 * rows));
+#define NC_I8L(Q, R) hipLaunchKernelGGL((k_gemv_i8<Q, R>), dim3(g), dim3(256), 0, (hipStream_t) st, w, rb, n_in, n_out, xq, xd, xs, y)
+        if (type == q4::T_Q3_K) {
+            if (rows == 1) NC_I8L(true, 1); else if (rows == 2) NC_I8L(true, 2); else NC_I8L(true, 4);
+        } else {
+            if (rows == 1) NC_I8L(false, 1); else if (rows == 2) NC_I8L(false, 2); else NC_I8L(false, 4);
+        }
+#undef NC_I8L
+        NC_CHECK(hipGetLastError());
+        return true;
     }
     constexpr int ROWS = 2;
     const unsigned grid = (unsigned) ((n_out + 8 * ROWS - 1) / (8 * ROWS));

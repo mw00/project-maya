@@ -93,7 +93,12 @@ void    moe_down_fast(void * st, uint32_t type, const uint8_t * const * tab, uin
 // the device's PCI bus id ("0000:03:00.0"; "-" when the runtime does not say)
 std::string pci_id(int device);
 // y = W x at one input for Q3_K / Q4_K rows (false: not taken - another type or an unaligned x - nothing queued)
-bool gemv1(void * st, uint32_t type, const uint8_t * w, uint64_t rb, int n_in, int n_out, const float * x, float * y);
+// scratch (device, x8_scratch_bytes(); nullptr: the float path): x quantized to int8 there first, the products in
+// 4-weight integer dots; x_ready: the scratch holds this x already (an earlier call's quantization of it)
+constexpr int k_x8_max = 16384;
+constexpr uint64_t x8_scratch_bytes() { return (uint64_t) k_x8_max + 4 * (k_x8_max / 32) + 4 * (k_x8_max / 16); }
+bool gemv1(void * st, uint32_t type, const uint8_t * w, uint64_t rb, int n_in, int n_out, const float * x, float * y,
+           void * scratch = nullptr, bool x_ready = false);
 // tab[idx[i]] = val[i]
 void table_set(void * st, const uint8_t ** tab, const int32_t * idx, const uint8_t * const * val, int n);
 
