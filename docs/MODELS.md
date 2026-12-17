@@ -11,6 +11,7 @@ special about it. Back to the [README](../README.md).
 - [Hy4-Flash](#hy4-flash)
 - [Inkling-2-Mini](#inkling-2-mini)
 - [Inkling-2-Small](#inkling-2-small)
+- [Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview)](#mistral-5-nano-nemochonk-nano-95b-a7b-preview)
 - [Community quants of GLM-5.3-Flash](#community-quants-of-glm-53-flash)
 
 ## How the quants are named
@@ -402,6 +403,26 @@ IQ2_XXS-mix GGUF, or its IQ1_S-mix GGUF where that does not fit: `maya.py --setu
   a tokenizer folder and a run config, then `serve/server.py` ([INKLING2.md](INKLING2.md) section 6). Contributors'
   runs: H200 35 tok/s (Q4_K_XL) and 44.6 (Q3_K_XL), RTX PRO 6000 22 (two: 42). Its engine settings:
   [SETTINGS.md](SETTINGS.md#inkling-2-small).
+
+## Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview)
+
+**[Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)**
+(Mistral AI, Mistral 5 Ecosystem Open-Weight License; 95 B parameters, 7 B active per token, 512 experts a layer, top-10,
+hybrid Gated-Delta-Product + sparse attention, up to 1 M context, built-in MTP drafter) runs on its own engine,
+`maya-nemochonk` (base engine contributed by [@needmorevram](https://github.com/needmorevram)). Text-only for now.
+
+| Files | Size | Runs on |
+| --- | ---: | --- |
+| **[NemoChonk-Nano-95B-A7B-Preview · Maya-L](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF)** (two shards; lossless MXFP4 routed experts + BF16 dense weights + inline MTP) | 60.0 GB | NVIDIA from Volta (V100, 1/2/3+ GPUs) and RTX 20/30/40/50 on (CUDA); AMD Gorgon Halo / Strix Halo, Halo + discrete Radeon (RX 7900 XTX) mixed lead/helper, and standalone discrete Radeon cards (HIP); Intel Arc on Windows 11 and Linux / WSL2 (SYCL) |
+
+- **Where the experts live:** all weights stay in VRAM when they fit (for example on two or three 32 GB GPUs with
+  tensor parallel, or on a 96–192 GB unified-memory AMD APU via direct read); on a mixed APU + discrete Radeon PC,
+  the discrete card holds the dense weights, MTP and hottest experts while the APU computes the remaining experts in
+  unified memory; on a single smaller GPU (such as a 24 GB Radeon or a 12 GB Intel Arc B580), hot experts stay in VRAM
+  and the rest stream from RAM and NVMe SSD.
+- **Drafting:** uses the model's built-in MTP block (`--drafting mtp` / `auto`); every drafted token is verified by the
+  model, keeping greedy answers identical.
+- **Text only for now:** one request at a time; vision support is not enabled yet.
 
 ## Community quants of GLM-5.3-Flash
 

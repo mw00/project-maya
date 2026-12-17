@@ -6,11 +6,25 @@ only what changed and starts; the model is not downloaded again.
 
 ## v1.2.23 - 2026-12-17
 
-Fixes and improvements for **DeepSeek-V4.1-Flash**, **Intel Arc**, and the **Monitor**: DeepSeek-V4.1-Flash-1214
-Maya-M in setup and the Models page, accurate memory reporting on unified-memory APUs, experimental Intel Arc support
-for DeepSeek-V4.1-Flash-1214 Maya-S with shared n-gram tables, start-up validation for uneven GGUF tensor-parallel
-splits, accurate model labels for hand-made DeepSeek GGUF packs, and an opt-in concurrency drafting gate. Default
-answers across all backends are unchanged from v1.2.22.
+**Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)** support on its own engine (`maya-nemochonk`), **DeepSeek-V4.1-Flash-1214 Maya-M** in setup and the Models page, and fixes and improvements for **DeepSeek-V4.1-Flash**, **Intel Arc**, and the **Monitor**. Default answers for existing models across all backends are unchanged from v1.2.22.
+
+### Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)
+- **New model & engine (`maya-nemochonk`, base engine by @needmorevram).** Runs
+  [Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
+  — a 95 B parameter (7 B active) hybrid Gated-Delta-Product / sparse-attention MoE model (512 experts, top-10, up to
+  1 M context) with built-in MTP speculative drafting. Text-only for now.
+- **Lossless Maya-L files:** two GGUF shards (`60.0 GB` total, MXFP4 routed experts + BF16 dense weights + inline MTP,
+  byte-identical to Mistral's original weights) at
+  [peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF).
+- **Hardware support across NVIDIA, AMD and Intel:**
+  - **NVIDIA (CUDA):** RTX 20/30/40/50 and Volta V100 (1, 2 or 3 cards), including uneven tensor-parallel sharding
+    (`TP=3` on three GPUs), CUDA graphs, MTP drafting, and 3-tier VRAM/RAM/SSD expert offload.
+  - **AMD (HIP):** Ryzen AI Max unified-memory APUs (Gorgon Halo, direct-reading weights in unified memory with zero
+    double counting), mixed APU + discrete Radeon setups (discrete GPU lead with shortcut-overlapped APU expert
+    helper, tested on Gorgon Halo + RX 7900 XTX), and standalone discrete Radeon cards (tested on RX 7900 XTX with
+    even placement and dynamic hot-expert VRAM caching).
+  - **Intel Arc (SYCL):** Windows 11 and Linux / WSL2 (tested on Intel Arc B580 12 GB with oneMKL prefill, 3-tier
+    VRAM/RAM/SSD offload, dynamic hot-expert caching, and MTP drafting).
 
 ### Fixes and improvements
 - **Added DeepSeek-V4.1-Flash-1214 Maya-M to setup and the Models page** (`--model deepseek-1214-maya-m`). Six-file
@@ -46,7 +60,7 @@ answers across all backends are unchanged from v1.2.22.
   to avoid multi-pass drafting overhead at 4–8 parallel conversations.
 
 ### Contributors
-Thanks to @Ekgardt-E (#1815), @hajekt2 (#1816, #1817), @harment (#1813) and @Mitsuru-F07 (#1818).
+Thanks to @needmorevram (`maya-nemochonk`), @Ekgardt-E (#1815), @hajekt2 (#1816, #1817), @harment (#1813) and @Mitsuru-F07 (#1818).
 
 ## v1.2.22 - 2026-12-17
 

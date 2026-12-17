@@ -4,7 +4,7 @@
 
 <h1 align="center">Project Maya</h1>
 
-<p align="center"><b>在你自己的 GPU 上运行 GLM-5.3 (744 B)、GLM-5.3-Flash (321 B)、DeepSeek-V4.1-Flash-1214 和 -1017 (748 B)、MiniMax-M3.1-Flash (428 B)、Hy4-Flash (220 B)、Ling-3.2-air (128 B)、Inkling 2 Small (594 B)、Qwen4-35B-A3B (35 B) 和 Inkling 2 Mini (26 B)</b><br>
+<p align="center"><b>在你自己的 GPU 上运行 GLM-5.3 (744 B)、GLM-5.3-Flash (321 B)、DeepSeek-V4.1-Flash-1214 和 -1017 (748 B)、MiniMax-M3.1-Flash (428 B)、Hy4-Flash (220 B)、Ling-3.2-air (128 B)、Mistral 5 Nano (95 B)、Inkling 2 Small (594 B)、Qwen4-35B-A3B (35 B) 和 Inkling 2 Mini (26 B)</b><br>
 私密且快速 · 1 块到最多 16 块 NVIDIA GPU · 支持 AMD、Intel Arc 和 Windows · 聊天、图片、兼容 OpenAI 和 Anthropic 的 API · 同时处理多个请求</p>
 
 <p align="center">
@@ -78,6 +78,7 @@ git clone https://github.com/mw00/project-maya.git && cd project-maya
 | **[Inkling 2 Small](https://huggingface.co/thinkingmachines/Inkling-2-Small)**<br><sub>Thinking Machines · Apache 2.0 · 594 B，激活 ~17 B · 最高 1M 上下文 · 可读图片 · NVIDIA、Linux 上的 AMD</sub> | [IQ2_XXS-mix](https://huggingface.co/peasantsmith/Inkling-2-Small-GGUF) GGUF · `inkling-2-small` | 150 GB | RAM + VRAM 合计约 150 GB 的 PC：一张或多张 12 GB 起的显卡（Linux 上最多 8 张）（放不进显存的专家留在内存中），或 192 GB 的 Ryzen AI Max；模型自带的 MTP 草稿模型 |
 | | [IQ1_S-mix](https://huggingface.co/peasantsmith/Inkling-2-Small-GGUF) GGUF · `inkling-2-small-iq1_s-mix` | 129.7 GB | RAM + VRAM 合计约 130 GB 的 PC（150 GB 的文件放不下时，安装程序选择它）；相同的草稿模型，可读图片 |
 | **[Ling-3.2-air](https://huggingface.co/inclusionAI/Ling-3.2-air)**<br><sub>inclusionAI · MIT · 128 B · 每层 512 个专家，每个 token 用 8 个 · 最高 262,144 上下文 · 可读图片 · NVIDIA (Linux 和 Windows)、Linux 上的 AMD</sub> | [Maya-S](https://huggingface.co/peasantsmith/Ling-3.2-air-Maya-GGUF) · `ling-3.2-air-maya-s`<br>Maya-M · `ling-3.2-air-maya-m`<br>Maya-L · `ling-3.2-air-maya-l` | 36.9 GB<br>46.0 GB<br>59.2 GB | 显存 + 内存放得下文件的电脑 (安装程序选能放下的最大一档；显存放不下的部分在 CPU 上计算)；思考开/关、工具调用、用模型自带 MTP 块的草稿 |
+| **[Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)**<br><sub>Mistral AI · Mistral 5 Ecosystem Open-Weight License · 95 B，激活 7 B · 最高 1M 上下文 · 仅文本 · NVIDIA、AMD、Intel Arc (Windows 与 Linux)</sub> | [Maya-L](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF) (无损) | 60.0 GB | 两或三张 32 GB GPU (TP=2/3)、96-192 GB Strix/Gorgon Halo、Halo + 独立 Radeon、24 GB Radeon + 内存，或 Intel Arc (12 GB + 内存/SSD)；内置 MTP 草稿 |
 
 **哪个模型适合你的电脑？** 请看 [docs/MEMORY.md](docs/MEMORY.md)，里面有每个模型的推荐内存（VRAM 与 RAM 合计）。
 

@@ -4,7 +4,7 @@
 
 <h1 align="center">Project Maya</h1>
 
-<p align="center"><b>GLM-5.3 (744 B), GLM-5.3-Flash (321 B), DeepSeek-V4.1-Flash-1214 e -1017 (748 B), MiniMax-M3.1-Flash (428 B), Hy4-Flash (220 B), Ling-3.2-air (128 B), Inkling 2 Small (594 B), Qwen4-35B-A3B (35 B) e Inkling 2 Mini (26 B) na sua própria GPU</b><br>
+<p align="center"><b>GLM-5.3 (744 B), GLM-5.3-Flash (321 B), DeepSeek-V4.1-Flash-1214 e -1017 (748 B), MiniMax-M3.1-Flash (428 B), Hy4-Flash (220 B), Ling-3.2-air (128 B), Mistral 5 Nano (95 B), Inkling 2 Small (594 B), Qwen4-35B-A3B (35 B) e Inkling 2 Mini (26 B) na sua própria GPU</b><br>
 privado e rápido · de uma a 16 GPUs NVIDIA · AMD, Intel Arc e Windows · chat, imagens, API compatível com OpenAI e Anthropic · várias requisições ao mesmo tempo</p>
 
 <p align="center">
@@ -78,6 +78,7 @@ Toda quantização do Maya tem o nome do modelo seguido do nível - XS, S, M ou 
 | **[Inkling 2 Small](https://huggingface.co/thinkingmachines/Inkling-2-Small)**<br><sub>Thinking Machines · Apache 2.0 · 594 B, ~17 B ativos · até 1M de contexto · lê imagens · NVIDIA, AMD no Linux</sub> | GGUF [IQ2_XXS-mix](https://huggingface.co/peasantsmith/Inkling-2-Small-GGUF) · `inkling-2-small` | 150 GB | PCs com cerca de 150 GB de RAM + VRAM: uma ou mais placas a partir de 12 GB (até 8 no Linux), os especialistas que não cabem ficam na RAM; ou um Ryzen AI Max com 192 GB; o próprio drafter MTP do modelo |
 | | GGUF [IQ1_S-mix](https://huggingface.co/peasantsmith/Inkling-2-Small-GGUF) · `inkling-2-small-iq1_s-mix` | 129.7 GB | PCs com cerca de 130 GB de RAM + VRAM (a instalação o escolhe onde o arquivo de 150 GB não cabe); o mesmo drafter e as imagens |
 | **[Ling-3.2-air](https://huggingface.co/inclusionAI/Ling-3.2-air)**<br><sub>inclusionAI · MIT · 128 B · 512 especialistas por camada, 8 por token · até 262.144 de contexto · lê imagens · NVIDIA (Linux e Windows), AMD no Linux</sub> | [Maya-S](https://huggingface.co/peasantsmith/Ling-3.2-air-Maya-GGUF) · `ling-3.2-air-maya-s`<br>Maya-M · `ling-3.2-air-maya-m`<br>Maya-L · `ling-3.2-air-maya-l` | 36.9 GB<br>46.0 GB<br>59.2 GB | PCs cuja VRAM + RAM comportam o arquivo (a instalação escolhe o maior que cabe; o que a VRAM não guarda é calculado na CPU); raciocínio ligado ou desligado, chamadas de ferramentas, drafting MTP com o bloco do próprio modelo |
+| **[Mistral 5 Nano (`NemoChonk-Nano-95B-A7B-Preview`)](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)**<br><sub>Mistral AI · Mistral 5 Ecosystem Open-Weight License · 95 B, 7 B ativos · até 1M de contexto · só texto · NVIDIA, AMD, Intel Arc (Windows e Linux)</sub> | [Maya-L](https://huggingface.co/peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF) (sem perdas) | 60.0 GB | duas ou três GPUs de 32 GB (TP=2/3), Strix/Gorgon Halo de 96-192 GB, Halo + Radeon dedicada, Radeon de 24 GB + RAM, ou Intel Arc (12 GB + RAM/SSD); drafter MTP integrado |
 
 **Qual modelo cabe no seu PC?** Veja em [docs/MEMORY.md](docs/MEMORY.md) a memória recomendada de cada modelo (VRAM + RAM somadas).
 
