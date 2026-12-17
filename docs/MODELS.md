@@ -103,7 +103,8 @@ refusal-direction switch).
 
 The newer checkpoint, [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214), runs
 on the same engine and has its own entry in the setup's list and on the Models page. Maya's own Maya-XS and Maya-S
-come first (Maya-XS recommended). Below them are unsloth's five listed GGUFs (UD-IQ3_XXS to UD-Q8_K_XL) from
+come first (Maya-XS recommended; both run on NVIDIA, AMD, and Intel Arc as experimental — see
+[docs/INTEL_ARC.md](INTEL_ARC.md)). Below them are unsloth's five listed GGUFs (UD-IQ3_XXS to UD-Q8_K_XL) from
 [unsloth/DeepSeek-V4.1-Flash-1214-GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF), smallest
 first, every file pinned and checked. For each of them the setup downloads only unsloth's model files: the n-gram
 tables (Q6_K, 161 GB, one copy shared by all of them), the 2-bit DSpark drafter and the BF16 vision tower come from

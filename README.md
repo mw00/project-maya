@@ -77,7 +77,7 @@ recommends one for your PC; to pick one yourself, give its setup id: `./setup.sh
 | **[GLM-5.3](https://huggingface.co/zai-org/GLM-5.3)**<br><sub>zai-org · [its own license](https://huggingface.co/zai-org/GLM-5.3) · 744 B, 40 B active · up to 1M context · text only</sub> | **Maya-XS** · `glm-5.3-maya-xs` | 170.0 GB | the whole model in a 192 GB memory pool (VRAM and RAM together); NVIDIA from the V100 on and AMD ([details](docs/GLM53.md)) |
 | | UD-IQ2_M (unsloth) · `GLM-5.3-UD-IQ2_M` | 238.6 GB | the biggest memory pools; closer to the original |
 | **[DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214)**<br><sub>DeepSeek · MIT · 748 B · up to 1M context · reads pictures</sub> | **[Maya-XS](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF)** (recommended) · `deepseek-1214-maya-xs` | 283 GB | the model, drafter and vision tower in about 121 GB of memory (the n-gram tables stay on the SSD); Intel Arc too (experimental) |
-| | **[Maya-S](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF)** · `deepseek-1214-maya-s` | 316 GB | closer to the original: about 149 GB of weights plus the drafter and vision tower (~154 GB of memory; the n-gram tables stay on the SSD) |
+| | **[Maya-S](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF)** · `deepseek-1214-maya-s` | 316 GB | closer to the original: about 149 GB of weights plus the drafter and vision tower (~154 GB of memory; the n-gram tables stay on the SSD); Intel Arc too (experimental) |
 | | unsloth's five GGUFs, UD-IQ3_XXS to UD-Q8_K_XL · `deepseek-1214-ud-iq3_xxs` ... | 395-467 GB with the tables | Maya's n-gram tables, drafter and vision tower with each |
 | **[DeepSeek-V4.1-Flash-1017](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1017)**<br><sub>DeepSeek · MIT · 748 B</sub> | **Maya-S** (default) · `deepseek-maya-s` | 340 GB | any amount of memory: what VRAM and RAM don't hold is read from the SSD |
 | | Maya-XS (v2) · `deepseek-maya-xs` | 277 GB | the whole model in a 128 GB PC's memory (the Engram tables stay on the SSD); v2 is about 12% closer to the original and about 20% faster at writing than v1 - running the setup again offers the update |
@@ -427,12 +427,12 @@ starts it again right away.
 - **Mac with Apple Silicon (experimental, GLM-5.3-Flash only):** `./maya.sh --backend metal` (on a Mac, `./maya.sh`
   picks Metal by itself) - see [docs/METAL.md](docs/METAL.md). Built and unit-tested on GitHub's Macs, not yet tested
   by us with the real model (we have no Mac): if you run it, please tell us how it went in an issue.
-- **Intel Arc (preview):** Inkling 2 Mini and Qwen4-35B-A3B, and as experimental GLM-5.3-Flash · Maya-XS, Hy4-Flash · Maya-XS and DeepSeek V4.1 1214 · Maya-XS (`--model deepseek-1214-maya-xs`), on a discrete Arc card (A-series or B-series, 8 GB of VRAM or more) on Windows or on
+- **Intel Arc (preview):** Inkling 2 Mini and Qwen4-35B-A3B, and as experimental GLM-5.3-Flash · Maya-XS, Hy4-Flash · Maya-XS and DeepSeek V4.1 1214 · Maya-XS / Maya-S (`--model deepseek-1214-maya-xs` or `--model deepseek-1214-maya-s`), on a discrete Arc card (A-series or B-series, 8 GB of VRAM or more) on Windows or on
   Linux through WSL2; `START-MAYA.bat` / `./setup.sh` picks it by itself on a PC without an NVIDIA or supported AMD card
   (`--backend intel`). It needs Intel's oneAPI DPC++/C++ compiler; oneMKL from the same installer gives full prompt-reading speed (optional) - see the
   v1.1.90, v1.1.93, v1.1.94 and v1.2.1 entries in [CHANGELOG.md](CHANGELOG.md). Integrated Intel graphics are not supported. Tested by us on one Arc B580.
-  DeepSeek on Intel (from v1.2.17): Maya's own engine with the 1214 Maya-XS GGUF, under Windows and WSL2, tested by
-  us on one Arc B580 with the same greedy answers on both; the other DeepSeek files need an NVIDIA or
+  DeepSeek on Intel (from v1.2.17): Maya's own engine with the 1214 Maya-XS and Maya-S GGUFs, under Windows and WSL2,
+  tested by us on one Arc B580; the other DeepSeek files need an NVIDIA or
   AMD GPU for now - see [docs/INTEL_ARC.md](docs/INTEL_ARC.md).
 - **Updating:** the page's **Settings › About and updates**, or `git pull` then `./setup.sh`. The model isn't downloaded again.
 - **Model files downloaded another way** (a download manager, another PC, a Hugging Face cache): `./maya.sh --import-model FOLDER`
