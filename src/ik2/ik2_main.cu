@@ -6849,6 +6849,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
             if (tail > 0.0f && x3_ov && (tail_all || M.V[vis].pass > 0)) {
                 stv.skip_on = 1, stv.skip_frac = tail, stv.skip_wt = W.wt, stv.skip_y = W.y32, stv.skip_C = C;
             }
+            if (x3_ov && !g_x3lane.on) stv.res = g_x3ov.res, stv.miss = g_x3ov.miss;   // (the split in the plan's launch)
             k::off_fetch_plan(W.blob, rtop, c.K, l * c.E, g_offs.host[l], g_offs.tab ? 0 : Ly.slot_bytes, stv, g_offs.fl, g_offs.cnt,
                               g_offs.heat, g_s);
             }
@@ -6859,7 +6860,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                 if (g_x3lane.on)   // (the CPU lane's share of the misses, off the copy list)
                     k::x3lane_give(W.blob, rtop, c.K, l, g_offs.fl, st, W.sg, W.su, W.xq, C, g_x3lane.mail_d,
                                    g_x3lane.dev, g_x3lane.max_n, g_s);
-                k::off_split_picks(W.blob, c.K, g_offs.fl, g_x3ov.res, g_x3ov.miss, g_s);
+                if (g_x3lane.on) k::off_split_picks(W.blob, c.K, g_offs.fl, g_x3ov.res, g_x3ov.miss, g_s);
                 CU(cudaEventRecord(g_x3ov.ev_plan, g_s));
                 CU(cudaStreamWaitEvent(g_x3ov.s, g_x3ov.ev_plan, 0));
                 k::off_fetch_copy(g_offs.fl, Ly.slot_bytes, g_x3ov.blocks, g_x3ov.s);

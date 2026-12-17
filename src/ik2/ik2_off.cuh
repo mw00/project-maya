@@ -45,6 +45,9 @@ struct OffStage {
     // n_base] (device); a slot no row lends now is dead - used ~0u, tag -1 - so neither a lookup nor the LRU takes it
     int n_base = 0;
     uint8_t** ext = nullptr;
+    // off_fetch_plan_kernel also writes the visit's picks apart (off_split_picks' arrays) where these are set
+    const uint8_t** res = nullptr;
+    const uint8_t** miss = nullptr;
     int lru = 0;   // 1: a miss takes the least recently used slot (used[]: the visit it was last read in), not the clock's
 };
 

@@ -118,6 +118,17 @@ __global__ void off_fetch_plan_kernel(const uint8_t** blob, const int* __restric
         }
         __syncwarp();
     }
+    if (st.res) {   // (the picks apart: the ones the copy list brings in, the others - as off_split_picks)
+        __syncwarp();   // (lane 0's list and tables written)
+        const int nf = __shfl_sync(0xffffffffu, n_fetch, 0);
+        if (lane < K) {
+        const uint8_t* b = blob[lane];
+        bool m = false;
+        for (int j = 0; j < nf; ++j) m = m || fl->dst[j] == b;
+        st.res[lane] = m ? nullptr : b;
+        st.miss[lane] = m ? b : nullptr;
+        }
+    }
     if (lane == 0) {
         fl->n = n_fetch;
         cnt->picks += (unsigned long long) K;
