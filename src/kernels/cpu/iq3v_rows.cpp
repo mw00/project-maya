@@ -472,6 +472,226 @@ IQ3V_Z void rows3sz(const uint8_t* w, size_t rb, int nb, const block_q8_K* const
     }
 }
 #undef IQ3V_Z
+
+// ---- Cascade Lake (no-VBMI/BITALG) AVX-512 VNNI gather forms:
+// rows3sg (IQ3_S v=2), rows3xxsg (IQ3_XXS v=6), rows2xxsg (IQ2_XXS v=4), rows2sg (IQ2_S v=4)
+#define IQ3V_CLX IQX_TARGET("avx512f,avx512bw,avx512vl,avx512dq,avx512vnni,avx2,fma,bmi2")
+IQ3V_CLX IQ3V_FI __m256i fold_clx(__m512i a) {
+    return _mm256_add_epi32(_mm512_castsi512_si256(a), _mm512_extracti64x4_epi64(a, 1));
+}
+
+template <int NT>
+IQ3V_CLX void rows3sg(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0, int r1) {
+    const Nibs3S& ns = nibs3s();
+    const __m512i zero = _mm512_setzero_si512();
+    const __m512i c256 = _mm512_set1_epi32(256);
+    const uint8_t* blk = w + (size_t) r0 * rb;
+    const long long nbt = (long long) (r1 - r0) * nb;
+    if (nbt <= 0) return;
+    constexpr size_t BB = sizeof(block_iq3_s);
+    __m256 accf[NT];
+    for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
+    int i = 0, r = 0;
+    for (long long b = 0; b < nbt; ++b, blk += BB) {
+        _mm_prefetch((const char*) blk + 512, _MM_HINT_T0);
+        const uint8_t* qs = blk + 2;
+        const uint8_t* qh = blk + 2 + QK_K / 4;
+        const uint8_t* signs = blk + 2 + QK_K / 4 + QK_K / 32;
+        const uint8_t* scales = blk + 2 + QK_K / 4 + QK_K / 32 + QK_K / 8;
+        __m512i acc[NT];
+        for (int t = 0; t < NT; ++t) acc[t] = _mm512_setzero_si512();
+        for (int p = 0; p < 4; ++p) {
+            uint16_t qh16;
+            std::memcpy(&qh16, qh + 2 * p, 2);
+            const __m512i idx0 = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*) (qs + 16 * p)));
+            const __m512i idx = _mm512_mask_or_epi32(idx0, _cvtu32_mask16(qh16), idx0, c256);
+            const __m512i g = _mm512_i32gather_epi32(idx, (const int*) iq3s_grid, 4);
+            uint64_t sm;
+            std::memcpy(&sm, signs + 8 * p, 8);
+            const __mmask64 m = _cvtu64_mask64(sm);
+            const int sc = scales[p];
+            const __m512i S = _mm512_mask_loadu_epi16(
+                _mm512_load_si512((const void*) ns.s512[sc & 0xF]), (__mmask32) 0xFFFF0000u,
+                (const void*) ns.s512[sc >> 4]);
+            for (int t = 0; t < NT; ++t) {
+                const __m512i q8 = _mm512_loadu_si512(y[t][i].qs + 64 * p);
+                const __m512i d = _mm512_maddubs_epi16(g, _mm512_mask_sub_epi8(q8, m, zero, q8));
+                acc[t] = _mm512_dpwssd_epi32(acc[t], d, S);
+            }
+        }
+        const float dx = h2f((uint16_t) (blk[0] | (blk[1] << 8)));
+        for (int t = 0; t < NT; ++t)
+            accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(fold_clx(acc[t])), accf[t]);
+        if (++i == nb) {
+            for (int t = 0; t < NT; ++t) {
+                out[t][r] = hsum_ggml(accf[t]);
+                accf[t] = _mm256_setzero_ps();
+            }
+            i = 0;
+            ++r;
+        }
+    }
+}
+
+template <int NT>
+IQ3V_CLX void rows3xxsg(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0, int r1) {
+    const Nibs3S& ns = nibs3s();
+    const __m512i zero = _mm512_setzero_si512();
+    const uint8_t* blk = w + (size_t) r0 * rb;
+    const long long nbt = (long long) (r1 - r0) * nb;
+    if (nbt <= 0) return;
+    constexpr size_t BB = sizeof(block_iq3_xxs);
+    __m256 accf[NT];
+    for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
+    int i = 0, r = 0;
+    for (long long b = 0; b < nbt; ++b, blk += BB) {
+        _mm_prefetch((const char*) blk + 512, _MM_HINT_T0);
+        const uint8_t* qs = blk + 2;
+        const uint8_t* gas = blk + 2 + QK_K / 4;
+        __m512i acc[NT];
+        for (int t = 0; t < NT; ++t) acc[t] = _mm512_setzero_si512();
+        for (int p = 0; p < 4; ++p) {
+            const __m512i idx = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i*) (qs + 16 * p)));
+            const __m512i g = _mm512_i32gather_epi32(idx, (const int*) iq3xxs_grid, 4);
+            uint64_t w2;
+            std::memcpy(&w2, gas + 8 * p, 8);
+            uint64_t sb = (uint64_t) _pdep_u32((uint32_t) w2, 0x7F7F7F7Fu) |
+                          ((uint64_t) _pdep_u32((uint32_t) (w2 >> 32), 0x7F7F7F7Fu) << 32);
+            uint64_t pr = sb ^ (sb >> 4);
+            pr ^= (pr >> 2);
+            pr ^= (pr >> 1);
+            sb |= (pr & 0x0101010101010101ull) << 7;
+            const __mmask64 m = _cvtu64_mask64(sb);
+            const __m512i S = _mm512_mask_loadu_epi16(
+                _mm512_load_si512((const void*) ns.s512[(uint32_t) w2 >> 28]), (__mmask32) 0xFFFF0000u,
+                (const void*) ns.s512[w2 >> 60]);
+            for (int t = 0; t < NT; ++t) {
+                const __m512i q8 = _mm512_loadu_si512(y[t][i].qs + 64 * p);
+                const __m512i d = _mm512_maddubs_epi16(g, _mm512_mask_sub_epi8(q8, m, zero, q8));
+                acc[t] = _mm512_dpwssd_epi32(acc[t], d, S);
+            }
+        }
+        const float dx = h2f((uint16_t) (blk[0] | (blk[1] << 8)));
+        for (int t = 0; t < NT; ++t)
+            accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(fold_clx(acc[t])), accf[t]);
+        if (++i == nb) {
+            for (int t = 0; t < NT; ++t) {
+                out[t][r] = 0.25f * hsum_ggml(accf[t]);
+                accf[t] = _mm256_setzero_ps();
+            }
+            i = 0;
+            ++r;
+        }
+    }
+}
+
+template <int NT>
+IQ3V_CLX void rows2xxsg(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0, int r1) {
+    const Nibs3S& ns = nibs3s();
+    const __m512i zero = _mm512_setzero_si512();
+    const uint8_t* blk = w + (size_t) r0 * rb;
+    const long long nbt = (long long) (r1 - r0) * nb;
+    if (nbt <= 0) return;
+    constexpr size_t BB = sizeof(block_iq2_xxs);
+    __m256 accf[NT];
+    for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
+    int i = 0, r = 0;
+    for (long long b = 0; b < nbt; ++b, blk += BB) {
+        _mm_prefetch((const char*) blk + 512, _MM_HINT_T0);
+        const uint8_t* qs = blk + 2;
+        __m512i acc[NT];
+        for (int t = 0; t < NT; ++t) acc[t] = _mm512_setzero_si512();
+        for (int p = 0; p < 4; ++p) {
+            const uint32_t i0 = u32(qs + 16 * p);
+            const uint32_t w0 = u32(qs + 16 * p + 4);
+            const uint32_t i1 = u32(qs + 16 * p + 8);
+            const uint32_t w1 = u32(qs + 16 * p + 12);
+            const uint64_t i01 = (uint64_t) i0 | ((uint64_t) i1 << 32);
+            const __m256i ix = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long) i01));
+            const __m512i g = _mm512_i32gather_epi64(ix, (const long long*) iq2xxs_grid, 8);
+            uint64_t sb = (uint64_t) _pdep_u32(w0, 0x7F7F7F7Fu) | ((uint64_t) _pdep_u32(w1, 0x7F7F7F7Fu) << 32);
+            uint64_t pr = sb ^ (sb >> 4);
+            pr ^= (pr >> 2);
+            pr ^= (pr >> 1);
+            sb |= (pr & 0x0101010101010101ull) << 7;
+            const __mmask64 m = _cvtu64_mask64(sb);
+            const __m512i S = _mm512_mask_loadu_epi16(
+                _mm512_load_si512((const void*) ns.s512[w0 >> 28]), (__mmask32) 0xFFFF0000u,
+                (const void*) ns.s512[w1 >> 28]);
+            for (int t = 0; t < NT; ++t) {
+                const __m512i q8 = _mm512_loadu_si512(y[t][i].qs + 64 * p);
+                const __m512i d = _mm512_maddubs_epi16(g, _mm512_mask_sub_epi8(q8, m, zero, q8));
+                acc[t] = _mm512_dpwssd_epi32(acc[t], d, S);
+            }
+        }
+        const float dx = h2f((uint16_t) (blk[0] | (blk[1] << 8)));
+        for (int t = 0; t < NT; ++t)
+            accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(fold_clx(acc[t])), accf[t]);
+        if (++i == nb) {
+            for (int t = 0; t < NT; ++t) {
+                out[t][r] = 0.125f * hsum_ggml(accf[t]);
+                accf[t] = _mm256_setzero_ps();
+            }
+            i = 0;
+            ++r;
+        }
+    }
+}
+
+template <int NT>
+IQ3V_CLX void rows2sg(const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* out, int r0, int r1) {
+    const Nibs3S& ns = nibs3s();
+    const __m512i zero = _mm512_setzero_si512();
+    const __m256i sh2 = _mm256_setr_epi32(0, 2, 4, 6, 8, 10, 12, 14);
+    const __m256i k3 = _mm256_set1_epi32(3);
+    const uint8_t* blk = w + (size_t) r0 * rb;
+    const long long nbt = (long long) (r1 - r0) * nb;
+    if (nbt <= 0) return;
+    constexpr size_t BB = sizeof(block_iq2_s);
+    __m256 accf[NT];
+    for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();
+    int i = 0, r = 0;
+    for (long long b = 0; b < nbt; ++b, blk += BB) {
+        const uint8_t* qs = blk + 2;
+        const uint8_t* signs = blk + 34;
+        const uint8_t* qh = blk + 66;
+        const uint8_t* scales = blk + 74;
+        __m512i acc[NT];
+        for (int t = 0; t < NT; ++t) acc[t] = _mm512_setzero_si512();
+        for (int p = 0; p < 4; ++p) {
+            uint16_t h16;
+            std::memcpy(&h16, qh + 2 * p, 2);
+            const __m256i lo = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*) (qs + 8 * p)));
+            const __m256i hi = _mm256_slli_epi32(_mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32((int) h16), sh2), k3), 8);
+            const __m512i g = _mm512_i32gather_epi64(_mm256_or_si256(lo, hi), (const long long*) iq2s_grid, 8);
+            uint64_t sm;
+            std::memcpy(&sm, signs + 8 * p, 8);
+            const __mmask64 m = _cvtu64_mask64(sm);
+            const uint8_t sc0 = scales[2 * p], sc1 = scales[2 * p + 1];
+            __m512i S = _mm512_load_si512((const void*) ns.s512[sc0 & 0xF]);
+            S = _mm512_mask_loadu_epi16(S, (__mmask32) 0x0000FF00u, (const void*) ns.s512[sc0 >> 4]);
+            S = _mm512_mask_loadu_epi16(S, (__mmask32) 0x00FF0000u, (const void*) ns.s512[sc1 & 0xF]);
+            S = _mm512_mask_loadu_epi16(S, (__mmask32) 0xFF000000u, (const void*) ns.s512[sc1 >> 4]);
+            for (int t = 0; t < NT; ++t) {
+                const __m512i q8 = _mm512_loadu_si512(y[t][i].qs + 64 * p);
+                const __m512i d = _mm512_maddubs_epi16(g, _mm512_mask_sub_epi8(q8, m, zero, q8));
+                acc[t] = _mm512_dpwssd_epi32(acc[t], d, S);
+            }
+        }
+        const float dx = h2f((uint16_t) (blk[0] | (blk[1] << 8)));
+        for (int t = 0; t < NT; ++t)
+            accf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[t][i].d), _mm256_cvtepi32_ps(fold_clx(acc[t])), accf[t]);
+        if (++i == nb) {
+            for (int t = 0; t < NT; ++t) {
+                out[t][r] = 0.125f * hsum_ggml(accf[t]);
+                accf[t] = _mm256_setzero_ps();
+            }
+            i = 0;
+            ++r;
+        }
+    }
+}
+#undef IQ3V_CLX
 #endif  // IQ3V_PART != 1
 
 #if IQ3V_PART == 2
@@ -481,9 +701,14 @@ void pass_zt(int f, const uint8_t* w, size_t rb, int nb, const block_q8_K* const
     if (f == 0) rows3z<NT>(w, rb, nb, y, o, r0, r1);
     else if (f == 1) rows4z<NT>(w, rb, nb, y, o, r0, r1);
     else if (f == 2) rowsqz<NT>(w, rb, nb, y, o, r0, r1);
-    else rows3sz<NT>(w, rb, nb, y, o, r0, r1);
+    else if (f == 3) rows3sz<NT>(w, rb, nb, y, o, r0, r1);
+    else if (f == 4) rows3xxsg<NT>(w, rb, nb, y, o, r0, r1);
+    else if (f == 5) rows3sg<NT>(w, rb, nb, y, o, r0, r1);
+    else if (f == 6) rows2xxsg<NT>(w, rb, nb, y, o, r0, r1);
+    else rows2sg<NT>(w, rb, nb, y, o, r0, r1);
 }
-// the AVX-512 forms' rows for part 1's pass (format f: 0 IQ3_XXS form 5, 1 IQ4_XS form 3, 2 Q4X form 3), nt 1-4 tokens
+// the AVX-512 forms' rows for part 1's pass (f: 0 IQ3_XXS v5, 1 IQ4_XS v3, 2 Q4X v3, 3 IQ3_S v1,
+// 4 IQ3_XXS v6 CLX, 5 IQ3_S v2 CLX, 6 IQ2_XXS v4 CLX, 7 IQ2_S v4 CLX), nt 1-4 tokens
 void pass_z(int f, int nt, const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* o, int r0,
             int r1) {
     switch (nt) {
@@ -500,16 +725,18 @@ void pass_z(int f, int nt, const uint8_t* w, size_t rb, int nb, const block_q8_K
 void pass_z(int f, int nt, const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* o, int r0,
             int r1);   // (iq3v_rows_z.cpp)
 namespace {
-#define IQ3V_ZROWS(fn) pass_z(f, NT, w, rb, nb, y, o, r0, r1)
+#define IQ3V_ZROWS_F(zf, fn) pass_z((zf), NT, w, rb, nb, y, o, r0, r1)
 #else
-#define IQ3V_ZROWS(fn) fn<NT>(w, rb, nb, y, o, r0, r1)
+#define IQ3V_ZROWS_F(zf, fn) fn<NT>(w, rb, nb, y, o, r0, r1)
 #endif
+#define IQ3V_ZROWS(fn) IQ3V_ZROWS_F(f, fn)
 
-// rows [r0, r1) of format f (0 IQ3_XXS, 1 IQ4_XS, 2 Q4X), form v, NT tokens
+// rows [r0, r1) of format f (0 IQ3_XXS, 1 IQ4_XS, 2 Q4X, 3 IQ3_S, 6 IQ2_XXS CLX, 7 IQ2_S CLX), form v, NT tokens
 template <int NT>
 void pass(int f, int v, const uint8_t* w, size_t rb, int nb, const block_q8_K* const* y, float* const* o, int r0, int r1) {
     if (f == 0) {
         switch (v) {
+            case 6: return IQ3V_ZROWS_F(4, rows3xxsg);
             case 5: return IQ3V_ZROWS(rows3z);
 #if defined(IQ3V_AVXVNNI)
             case 2: return a2v::rows3g<NT>(w, rb, nb, y, o, r0, r1);
@@ -528,8 +755,11 @@ void pass(int f, int v, const uint8_t* w, size_t rb, int nb, const block_q8_K* c
     }
     if (f == 3) {
         if (v == 1) return IQ3V_ZROWS(rows3sz);
+        if (v == 2) return IQ3V_ZROWS_F(5, rows3sg);
         return;
     }
+    if (f == 6) return IQ3V_ZROWS_F(6, rows2xxsg);
+    if (f == 7) return IQ3V_ZROWS_F(7, rows2sg);
     if (v == 3) return IQ3V_ZROWS(rowsqz);
 #if defined(IQ3V_AVXVNNI)
     if (v == 2) return a2v::rowsq<NT>(w, rb, nb, y, o, r0, r1);
@@ -560,12 +790,23 @@ void rows_f(int f, int v, const uint8_t* w, size_t rb, int n, const void* const*
 void rows_iq3xxs(int v, const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0,
                  int r1) {
     if (v == 5 && !codes().ok) return;   // (the caller's check fails on these rows then)
+    if (v == 6 && !nibs3s().ok) return;
     rows_f(0, v, w, rb, n, act, nt, out, r0, r1);
 }
 void rows_iq3s(int v, const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0,
                int r1) {
-    if (v != 1 || !nibs3s().ok) return;   // (the caller's check fails on these rows then)
+    if ((v != 1 && v != 2) || !nibs3s().ok) return;   // (the caller's check fails on these rows then)
     rows_f(3, v, w, rb, n, act, nt, out, r0, r1);
+}
+void rows_iq2xxs_clx(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0,
+                     int r1) {
+    if (!nibs3s().ok) return;
+    rows_f(6, 4, w, rb, n, act, nt, out, r0, r1);
+}
+void rows_iq2s_clx(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0,
+                   int r1) {
+    if (!nibs3s().ok) return;
+    rows_f(7, 4, w, rb, n, act, nt, out, r0, r1);
 }
 void rows_iq4xs(int v, const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0,
                 int r1) {
@@ -585,12 +826,15 @@ bool vnni_form() {
 
 }  // namespace maya::kernels::cpu::iq3v
 #undef IQ3V_ZROWS
+#undef IQ3V_ZROWS_F
 #endif  // IQ3V_PART == 2
 
 #else   // not x86-64: no forms (the caller never asks)
 namespace maya::kernels::cpu::iq3v {
 void rows_iq3xxs(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {}
 void rows_iq3s(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {}
+void rows_iq2xxs_clx(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {}
+void rows_iq2s_clx(const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {}
 void rows_iq4xs(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {}
 void rows_q4x(int, const uint8_t*, size_t, int, const void* const*, int, float* const*, int, int) {}
 bool vnni_form() { return false; }
