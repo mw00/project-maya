@@ -2813,7 +2813,7 @@ def engine_args(cfg: dict) -> list[str]:
     args = list(cfg["args"])
     # (maya-ik2 on two GPUs splits by experts, not layers - its --gpus 2 is in the config's args)
     gl = gpu_list(cfg)
-    if len(gl) > 1 and models.family(cfg) == "qwen4moe" and cfg.get("backend") not in ("metal", "intel"):
+    if len(gl) > 1 and models.family(cfg) in ("qwen4moe", "nemochonk") and cfg.get("backend") not in ("metal", "intel"):
         # child_env exposes the selected cards via CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES, so the engine sees
         # runtime ordinals 0..N-1.  Remap legacy configs that stored physical card ids (e.g. --gpus 1,2) and add
         # --gpus when absent.
@@ -3536,8 +3536,8 @@ class Service:
         glm_turn_ids = (_special_ids("<|assistant|>") + _special_ids("<|system|>")) \
             if (glm_role_stop and _special_ids("<|user|>") and _special_ids("<|observation|>") and
                 _special_ids("<|assistant|>")) else []
-        self.stop_ids = set(_special_ids(IM_END) + _special_ids("<|endoftext|>") + _special_ids("<|user|>") +
-                            _special_ids("<|observation|>") + glm_turn_ids +
+        self.stop_ids = set(_special_ids(IM_END) + _special_ids("</s>") + _special_ids("<|endoftext|>") +
+                            _special_ids("<|user|>") + _special_ids("<|observation|>") + glm_turn_ids +
                             # DeepSeek-V4.1 ends a turn with its EOS (and would start the next with <｜User｜>)
                             _special_ids("<｜end▁of▁sentence｜>") + _special_ids("<｜User｜>") +
                             # MiniMax-M3.1 with [e~[ (and would start the next turn with ]~b])
@@ -3571,7 +3571,8 @@ class Service:
         # (Hy4-flash with its suffixed </think:..>, which the pack's tokenizer names </think> in what the server reads)
         end = _special_ids("</mm:think>") if getattr(template, "minimax", False) else \
             (_special_ids("</think%s>" % template.hy4_tag) or _special_ids("</think>")) \
-            if getattr(template, "hy4", False) else _special_ids("</think>")
+            if getattr(template, "hy4", False) else (_special_ids("[/THINK]") if getattr(template, "nemochonk", False)
+                                                       else _special_ids("</think>"))
         self.think_end_id = end[0] if end else None
         # Inkling 2 writes no think tags: its reasoning is a typed segment, <|content_thinking|> ... <|end_message|>,
         # and its answer the next message's <|message_model|><|content_text|> (or a call).  Its thinking budget closes
@@ -3583,6 +3584,12 @@ class Service:
                                                        "<|content_text|>"))
             if op and em and mm and tx:
                 self.think_open_id, self.think_close_ids, self.think_text_id = op[0], [em[0], mm[0]], tx[0]
+        # NemoChonk / Mistral 5: the model writes [THINK] as token 34 before its reasoning and [/THINK] as token 35
+        # at its end (the end id is set above from [/THINK]); the opening token's text is dropped from the reasoning.
+        if getattr(template, "nemochonk", False):
+            op = _special_ids("[THINK]")
+            if op:
+                self.think_open_id = op[0]
         # the tokens the engine itself ends a request at, whatever the server does (see THINK_RESTARTS): a pack
         # tokenizer that names its "eos" (DeepSeek's, MiniMax's: their engines' --eos default) ends there only; the
         # GLM/Qwen engine ends at every turn-end token of its vocabulary (GLM: <|endoftext|>, <|user|>,
@@ -5687,7 +5694,8 @@ class Service:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).  Inkling 2's
         hidden thinking (prepare: a picture with thinking off, IK2_HIDDEN_THINK) has its reasoning events left out."""
         answer = self._answer(ids, thinking, tools, max_new, sampling, cancel)
-        if getattr(self.template, "deepseek", False) and self.think_end_id is not None:
+        if (getattr(self.template, "deepseek", False) or getattr(self.template, "nemochonk", False)) and \
+                self.think_end_id is not None:
             answer = reclose_as_reasoning(answer)      # (its THINK_CLOSED items: #1392)
         if getattr(self.template, "inkling", False) and (sampling or {}).get("_prefill") == IK2_HIDDEN_THINK:
             return without_reasoning(answer)
@@ -5708,7 +5716,8 @@ class Service:
             # is the answer's, not the reasoning's)
             return OutputParser(thinking=thinking if in_thinking is None else thinking and in_thinking, tools=tools,
                                 stream_tools=True, dsml=getattr(self.template, "deepseek", False),
-                                token_only_end=getattr(self.template, "deepseek", False) and self.think_end_id is not None,
+                                token_only_end=(getattr(self.template, "deepseek", False) or
+                                                getattr(self.template, "nemochonk", False)) and self.think_end_id is not None,
                                 quoted_think_end=(getattr(self.template, "glm_effort", False)
                                                   or getattr(self.template, "glm_dsa", False)),
                                 minimax=getattr(self.template, "minimax", False),
@@ -6019,6 +6028,8 @@ class Service:
                                     and not parser.token_only_end and LATE_CLOSE:
                                 parser.late_close = True
                         text, stopped = detok.push(t), False
+                        if getattr(self.template, "nemochonk", False) and t == self.think_open_id:
+                            text = ""
                         if t == self.think_end_id and parser.token_only_end:
                             # the token's own text: the tag is no one's text.  Not only when it closes the reasoning
                             # (end_think): a model that closes twice - or the answer's continuation, a reasoning that

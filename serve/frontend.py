@@ -108,6 +108,9 @@ class ChatTemplate:
         self.ling = "<|role_end|>" in self.source and "detailed thinking on" in self.source
         if self.ling:   # (Ling's sets enable_thinking = true only as its default when none is given: not CYBER-FROST's)
             self.forced_thinking = False
+        # NemoChonk / Mistral 5 (tools/nemochonk): [MODEL_SETTINGS]{...}[/MODEL_SETTINGS][INST]...[/INST]; the model
+        # writes [THINK]...[/THINK] as its reasoning markers (single tokens 34 / 35 in the GGUF vocabulary)
+        self.nemochonk = "MODEL_SETTINGS" in self.source and "[INST]" in self.source
 
     def effort_shown(self, value) -> str | None:
         """Hy4-flash / Ling-3.2-air: a thinking level as given (a config's, a client's) -> the level this model really

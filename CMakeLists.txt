@@ -2945,6 +2945,8 @@ endif()
 include(cmake/glm_dsa.cmake OPTIONAL)
 # the Qwen4 MoE engine (maya-qwen4moe), kept in its own file
 include(cmake/qwen4moe.cmake)
+# the NemoChonk engine (maya-nemochonk)
+include(cmake/nemochonk.cmake)
 if(MAYA_CPU_X86 AND MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "IntelLLVM|Clang")
   # (icx / clang-cl on Windows take MSVC's switches but, as clang, want each instruction set named:
   #  /arch:AVX512 has no VNNI / VBMI / BITALG, /arch:AVX2 has no AVX-VNNI, /arch:AVX has no F16C)

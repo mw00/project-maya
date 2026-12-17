@@ -1,0 +1,30 @@
+// Project Maya - nemochonk
+// The CUDA backend (built when MAYA_ENABLE_CUDA is ON and src/nemochonk/gpu/*.cu exists).
+#pragma once
+
+#include "nc_backend.h"
+#include "nc_model.h"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace nc {
+
+struct cuda_backend_options {
+    std::vector<int>    devices;       // runtime device ordinals (empty: all visible devices)
+    std::vector<int>    layer_counts;  // exact layer count per device (empty: auto)
+    int64_t             n_ctx     = 4096;
+    int32_t             n_seq_max = 1;
+    uint32_t            n_ubatch  = 512;
+    std::string         kv        = "f16";  // f16, q8, f32
+    uint64_t            vram_reserve = 512ull << 20;
+    bool                mtp       = false;
+    int64_t             expert_cache_mib = -1;  // -1: auto, 0: none in VRAM, >0: MiB cap across GPUs
+    int64_t             ram_gb           = -1;  // -1: auto, 0: none in RAM (SSD tier), >0: GiB cap
+};
+
+std::unique_ptr<backend> make_cuda_backend(const model & m, const cuda_backend_options & opt);
+
+}  // namespace nc

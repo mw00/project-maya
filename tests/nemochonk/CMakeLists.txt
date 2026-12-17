@@ -1,0 +1,24 @@
+cmake_minimum_required(VERSION 3.21)
+project(nemochonk_standalone LANGUAGES CXX)
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+  set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
+endif()
+option(MAYA_ENABLE_CUDA "Build the CUDA backend" OFF)
+option(MAYA_ENABLE_HIP "Build the HIP backend" OFF)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(NC_STANDALONE ON)
+enable_testing()
+include("${CMAKE_CURRENT_LIST_DIR}/../../cmake/nemochonk.cmake")
+
+if(TARGET nc_test_uma_plan)
+  add_test(NAME nc_test_uma_plan COMMAND $<TARGET_FILE:nc_test_uma_plan>)
+endif()
+
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+  add_test(NAME nc_test_engine
+           COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_LIST_DIR}/test_engine.py"
+                   --engine "$<TARGET_FILE:maya-nemochonk>"
+           WORKING_DIRECTORY "${CMAKE_CURRENT_LIST_DIR}/../..")
+endif()
