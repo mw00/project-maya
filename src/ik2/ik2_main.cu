@@ -110,6 +110,7 @@ static inline int munmap(void*, size_t) { return 0; }
 #include <map>
 #include <memory>
 #include <string>
+#include <array>
 #include <thread>
 #include <csignal>
 #include <iostream>
@@ -2253,6 +2254,8 @@ struct X3PromptCpu {
     int pct = 0, rows = 1, threads = 6, cap = 0;
     int* tok = nullptr;   // [cap] mapped: the row's token
     float* wt = nullptr;  // [cap] mapped: its weight
+    int* grp = nullptr;   // [2 cap + 1] mapped: the tokens' rows in order (cap), then each token's first (n_tok + 1)
+    int* grp_d = nullptr;
     float* x = nullptr;   // [cap][C] mapped: its input (F32)
     float* y = nullptr;   // [cap][C] mapped: the expert's output
     int *tok_d = nullptr;
@@ -2269,13 +2272,23 @@ __global__ void x3pc_gather_kernel(const uint16_t* __restrict__ x16, const int* 
     const __half* src = (const __half*) (x16 + (size_t) tok[row] * C);
     for (int i = threadIdx.x; i < C; i += blockDim.x) y[(size_t) row * C + i] = __half2float(src[i]);
 }
+// (a block a token: its rows added in the same order every run - no atomics, the same bits)
 __global__ void x3pc_add_kernel(const float* __restrict__ y, const int* __restrict__ tok, const float* __restrict__ wt,
-                                int n, int C, float* __restrict__ out) {
-    const int row = blockIdx.x;
-    if (row >= n) return;
-    const float w = wt[row];
-    float* o = out + (size_t) tok[row] * C;
-    for (int i = threadIdx.x; i < C; i += blockDim.x) atomicAdd(o + i, w * y[(size_t) row * C + i]);
+                                const int* __restrict__ grp, int n, int n_tok, int C, float* __restrict__ out) {
+    const int g = blockIdx.x;
+    if (g >= n_tok) return;
+    const int* order = grp;
+    const int* first = grp + n;
+    const int r0 = first[g], r1 = first[g + 1];
+    float* o = out + (size_t) tok[order[r0]] * C;
+    for (int i = threadIdx.x; i < C; i += blockDim.x) {
+        float a = o[i];
+        for (int k = r0; k < r1; ++k) {
+            const int r = order[k];
+            a += wt[r] * y[(size_t) r * C + i];
+        }
+        o[i] = a;
+    }
 }
 
 // out[idx[row]] += wr[row] * y[row] over rows (one expert's tokens: each token at most once, so no two rows collide)
@@ -2782,6 +2795,16 @@ struct OffState {
     bool keep_dirty = true;   // (tokens ran since the host read the kept slots' tags)
     std::vector<std::vector<int>> keep_tag;
     std::vector<int> keep_loc;
+    // (keep_slot: a kept entry's staging slot - ring_n + i, then pool 0's lent slots in the passes' state (work
+    //  lending, adaptive), which a prompt of forward()'s chunks keeps its misses in too and a layer-major pass does
+    //  not: keep_ext_from its first such entry, keep_ext_runs (entry, slot, count) a contiguous run of them)
+    std::vector<std::vector<int>> keep_slot;
+    int keep_ext_from = -1;
+    bool keep_ext_in = false;
+    long long keep_ext_sig = -1;               // (the entries' eligibility the last keep_low was made for)
+    std::vector<std::pair<int, int>> keep_ext_meta;   // (an entry's kind - 1 the passes' state, 2 a token-row
+                                                      //  buffer's slot - and its g_wl.x_rows index)
+    std::vector<std::array<int, 3>> keep_ext_runs;
     // (a prompt pass keeps its own misses there too: a miss of a layer a token visits more often than the layer of a
     //  kept expert takes that expert's slot instead of a ring slot - the copy it needed anyway - and the pass's later
     //  visits of the layer read it in place.  vis: a layer's visits a token; keep_low: a pool's kept slots, the
@@ -2811,6 +2834,10 @@ struct OffState {
     std::unique_ptr<ik2::lane::Server> lane;
 };
 OffState g_offs;
+std::vector<uint8_t*> g_stage_ext;   // (the staging pools' lent slots, stage_extend's: slot n_base + i)
+inline uint8_t* keep_ptr(const k::OffStage& st, int r) {
+    return st.ext && r >= st.n_base ? g_stage_ext[(size_t) (r - st.n_base)] : st.data + (size_t) r * st.sb;
+}
 #ifdef MAYA_USE_HIP
 bool g_offs_all_gpu = false;   // true when every expert is resident across GPU 0 + peers (0 experts in RAM)
 bool g_hip_peer_covers = false; // true at plan time when peer GPU(s) hold all remaining experts with >= 4 GiB margin
@@ -3226,7 +3253,7 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
 #endif
                 else if (ks >= 0) {   // (a kept staging slot: read in place, as the tier's)
                     const auto& sk = g_offs.stage[g_offs.pool[l]];
-                    X.slot_ptrs[e] = sk.data + (size_t) ks * sk.sb, X.hit_exps.push_back(e);
+                    X.slot_ptrs[e] = keep_ptr(sk, ks), X.hit_exps.push_back(e);
                 } else X.miss_exps.push_back(e);
             }
             XC.hits += X.hit_exps.size(), XC.misses += X.miss_exps.size();
@@ -3404,8 +3431,8 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                 if ((old >= 0 ? g_offs.vis[(size_t) (old / c.E)] : 0) >= g_offs.vis[(size_t) l]) return false;
                 ++g_offs.keep_low_at[pi];
                 const int e = X.miss_exps[issued++];
-                const int r = ring_n + i;
-                uint8_t* dst = st.data + (size_t) r * st.sb;
+                const int r = g_offs.keep_slot[pi][(size_t) i];
+                uint8_t* dst = keep_ptr(st, r);
                 if (cst != g_s) {
                     CU(cudaEventRecord(rf[r], g_s));
                     CU(cudaStreamWaitEvent(cst, rf[r], 0));
@@ -3748,9 +3775,15 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                 }
             }
             if (n_miss) CU(cudaMemsetAsync(st.tag, 0xff, (size_t) ring_n * 4, g_s));   // (no decode copy left there)
-            if (kept_new)   // (the kept slots' new experts: their tags, for the tokens' plans)
-                CU(cudaMemcpyAsync(st.tag + ring_n, g_offs.keep_tag[pi].data(), g_offs.keep_tag[pi].size() * 4,
-                                   cudaMemcpyHostToDevice, g_s));
+            if (kept_new) {   // (the kept slots' new experts: their tags, for the tokens' plans)
+                const auto& kt = g_offs.keep_tag[pi];
+                const size_t n_own = pi == 0 && g_offs.keep_ext_from >= 0 ? (size_t) g_offs.keep_ext_from : kt.size();
+                CU(cudaMemcpyAsync(st.tag + ring_n, kt.data(), n_own * 4, cudaMemcpyHostToDevice, g_s));
+                if (pi == 0 && g_offs.keep_ext_from >= 0)
+                    for (const auto& x : g_offs.keep_ext_runs)
+                        CU(cudaMemcpyAsync(st.tag + x[1], kt.data() + x[0], (size_t) x[2] * 4, cudaMemcpyHostToDevice,
+                                           g_s));
+            }
             return;
         }
         const bool pf = X.pf_layers[l % Work::kPfRing] == l;
@@ -3923,11 +3956,20 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
             for (int r = 0; r < pc_n; ++r) xs[r] = g_x3pc.x + (size_t) r * C, ys[r] = g_x3pc.y + (size_t) r * C;
             x3_experts_forward(pc_n, pc_parts.data(), C, F, k::exl3_k2(Ly.ty[0]), xs.data(), pc_sg.data(),
                                pc_su.data(), c.gate_cap, c.up_cap, ys.data(), g_x3pc.threads);
+            // (the rows by token, in their order within a token: the kernel's sums the same every run)
+            int* order = g_x3pc.grp;
+            for (int r = 0; r < pc_n; ++r) order[r] = r;
+            std::stable_sort(order, order + pc_n, [&](int a, int b) { return g_x3pc.tok[a] < g_x3pc.tok[b]; });
+            int* first = g_x3pc.grp + pc_n;
+            int n_tok = 0;
+            for (int k = 0; k < pc_n; ++k)
+                if (k == 0 || g_x3pc.tok[order[k]] != g_x3pc.tok[order[k - 1]]) first[n_tok++] = k;
+            first[n_tok] = pc_n;
             std::atomic_thread_fence(std::memory_order_release);
             g_x3pc.t_wait += tc - tw, g_x3pc.t_cpu += now() - tc;
             g_x3pc.experts += (unsigned long long) pc_n, ++g_x3pc.layers;
-            MAYA_LAUNCH(pc_n, 256, g_s, x3pc_add_kernel)(g_x3pc.y_d, g_x3pc.tok_d, g_x3pc.wt_d, pc_n, C,
-                                                         tmp_ovr ? tmp_ovr : W.tmp);
+            MAYA_LAUNCH(n_tok, 256, g_s, x3pc_add_kernel)(g_x3pc.y_d, g_x3pc.tok_d, g_x3pc.wt_d, g_x3pc.grp_d, pc_n,
+                                                          n_tok, C, tmp_ovr ? tmp_ovr : W.tmp);
         }
         if (px) pfx_end();
         if (p1) {
@@ -7249,6 +7291,15 @@ struct WorkLend {
     // x_base .. x_base + x_n - 1, live from a decode's first token, dead before a prompt chunk (its rows are written)
     bool adapt = false, x_live = false;
     int x_base = 0, x_n = 0;
+    // (the slots in the layer-major passes' state - lp_*_s, which only forward_prefill_sup writes - stay live through
+    //  a prompt that goes through forward()'s chunks: its runs apart, [first, count) each)
+    std::vector<std::pair<int, int>> x_runs_tok, x_runs_pass;
+    bool live_pass = false;
+    // (and the slots in a token-row buffer - blocks, h, r, tmp: a chunk of T tokens writes rows < max(T, min_T) alone
+    //  - live through a chunk below them: slot, its first row, min_T, live)
+    struct RowSlot { int slot, row, min_T; bool live, kept; };   // (kept: a prompt may have kept an expert there)
+    std::vector<RowSlot> x_rows;
+    bool rows_dead = true;
     std::vector<WorkLendRegion> reg;
     std::vector<WorkLendSlot> slots;
     std::vector<const uint8_t*> ptr;   // [n_layer * E] the lent copy (landed) or null
@@ -8236,7 +8287,6 @@ static bool hip_peer_1to0_ok() {
 
 // The staging pool's lent slots (KV and work lending, adaptive): ptrs appended to pool 0 as dead slots (used ~0u, tag
 // -1) - the first one's index back.  The tables reallocated (at load: before any graph is captured)
-std::vector<uint8_t*> g_stage_ext;
 int stage_extend(const std::vector<uint8_t*>& ptrs) {
     k::OffStage& st = g_offs.stage[0];
     const int n_old = st.n, n_add = (int) ptrs.size(), n_new = n_old + n_add;
@@ -8517,27 +8567,58 @@ void lend_grow(Model& M, int end) {
 // The recent experts (IK2_RECENT), a prompt pass's start on GPU 0: the kept staging slots' tags as the tokens left
 // them, read once - the pass then reads those experts in place (run_prefill_moe).  Nothing writes a kept slot while
 // a pass runs: the tokens' plans alone do.
-void off_keep_sync(int E) {
-    if (!g_offs.keep || !g_offs.keep_dirty) return;   // (no token since the last pass: the host's copy is right)
-    g_offs.keep_dirty = false;
+void off_keep_sync(int E, bool pass = true, int T_chunk = 1 << 30) {
+    if (!g_offs.keep) return;
+    // (pool 0's lent entries: for a prompt of forward()'s chunks those the chunk does not write - the passes' state's
+    //  while it lives, a token-row buffer's above the chunk's rows - none for a layer-major pass)
+    const bool ext_in = g_offs.keep_ext_from >= 0 && !pass;
+    auto ext_ok = [&](size_t j) {   // (j: the entry's index among the lent ones)
+        const auto& m = g_offs.keep_ext_meta[j];
+        if (!ext_in) return false;
+        if (m.first == 1) return g_wl.live_pass;
+        const auto& x = g_wl.x_rows[(size_t) m.second];
+        return x.row >= std::max(T_chunk, x.min_T);
+    };
+    const long long sig = !ext_in ? -1 : (long long) std::min(T_chunk, 1 << 24) * 2 + (g_wl.live_pass ? 1 : 0);
+    if (!g_offs.keep_dirty && sig == g_offs.keep_ext_sig) return;   // (no token since the last pass: the host's copy
+                                                                      //  is right)
+    const bool reread = g_offs.keep_dirty;
+    g_offs.keep_dirty = false, g_offs.keep_ext_in = ext_in, g_offs.keep_ext_sig = sig;
+    std::vector<int> tags;
     for (size_t pi = 0; pi < g_offs.stage.size(); ++pi) {
         const auto& st = g_offs.stage[pi];
         auto& kt = g_offs.keep_tag[pi];
         if (kt.empty()) continue;
-        const int r0 = g_offs.ring_n[pi];
-        for (int t : kt)
-            if (t >= 0) g_offs.keep_loc[(size_t) t] = -1;
-        CU(cudaMemcpyAsync(kt.data(), st.tag + r0, kt.size() * 4, cudaMemcpyDeviceToHost, g_s));
-        CU(cudaStreamSynchronize(g_s));
-        for (size_t i = 0; i < kt.size(); ++i)
-            if (kt[i] >= 0 && kt[i] < (int) g_offs.keep_loc.size() && (int) (kt[i] / E) < (int) g_offs.pool.size() &&
-                g_offs.pool[(size_t) (kt[i] / E)] == (int) pi)
-                g_offs.keep_loc[(size_t) kt[i]] = r0 + (int) i;
-            else
-                kt[i] = -1;
+        auto& ks = g_offs.keep_slot[pi];
+        const int n_ext = pi == 0 && g_offs.keep_ext_from >= 0 ? (int) kt.size() - g_offs.keep_ext_from : 0;
+        if (reread) {
+            for (int t : kt)
+                if (t >= 0) g_offs.keep_loc[(size_t) t] = -1;
+            tags.resize((size_t) st.n);
+            CU(cudaMemcpyAsync(tags.data(), st.tag, (size_t) st.n * 4, cudaMemcpyDeviceToHost, g_s));
+            CU(cudaStreamSynchronize(g_s));
+            for (size_t i = 0; i < kt.size(); ++i) {
+                kt[i] = tags[(size_t) ks[i]];
+                if (kt[i] >= 0 && kt[i] < (int) g_offs.keep_loc.size() && (int) (kt[i] / E) < (int) g_offs.pool.size() &&
+                    g_offs.pool[(size_t) (kt[i] / E)] == (int) pi)
+                    g_offs.keep_loc[(size_t) kt[i]] = ks[i];
+                else
+                    kt[i] = -1;
+            }
+        }
+        const size_t n_own = kt.size() - (size_t) n_ext;
         auto& lo = g_offs.keep_low[pi];
-        lo.resize(kt.size());
-        for (size_t i = 0; i < kt.size(); ++i) lo[i] = (int) i;
+        lo.resize(n_own);
+        for (size_t i = 0; i < n_own; ++i) lo[i] = (int) i;
+        for (size_t i = n_own; i < kt.size(); ++i) {   // (the lent entries this prompt writes over: none kept there)
+            if (ext_ok(i - n_own)) {
+                lo.push_back((int) i);
+                const auto& m = g_offs.keep_ext_meta[i - n_own];
+                if (m.first == 2) g_wl.x_rows[(size_t) m.second].kept = true;
+            } else if (kt[i] >= 0) {
+                g_offs.keep_loc[(size_t) kt[i]] = -1, kt[i] = -1;
+            }
+        }
         auto val = [&](int i) { return kt[(size_t) i] >= 0 ? g_offs.vis[(size_t) (kt[(size_t) i] / E)] : 0; };
         std::stable_sort(lo.begin(), lo.end(), [&](int a, int b) { return val(a) < val(b); });
         g_offs.keep_low_at[pi] = 0;
@@ -8683,18 +8764,37 @@ void wl_init(Model& M) {
     if (g_x3.on && !hr && g_offs.stage.size() == 1 && !(getenv("IK2_WLEND_ADAPT") && !std::atoi(getenv("IK2_WLEND_ADAPT")))) {
         const size_t sb = g_offs.stage[0].sb;
         std::vector<uint8_t*> e;
+        std::vector<char> e_kind;   // (0 the chunks' scratch, 1 the passes' state, 2 a token-row buffer)
+        std::vector<int> e_row, e_min;
+        static const bool rows_on = !(getenv("IK2_WLEND_ROWS") && !std::atoi(getenv("IK2_WLEND_ROWS")));
         for (const auto& R : g_wl.reg) {
             if (R.own) continue;
+            const bool pass = (float*) R.p == W.lp_pre_s || (float*) R.p == W.lp_bank_s || (float*) R.p == W.lp_msg_s;
+            const bool rowb = rows_on && (!std::strcmp(R.name, "blocks") || !std::strcmp(R.name, "h") ||
+                                          !std::strcmp(R.name, "r") || !std::strcmp(R.name, "tmp"));
+            const int min_T = !std::strcmp(R.name, "tmp") ? (int) std::max((size_t) kWlKeep, Tm) : kWlKeep;
             for (size_t top = R.bytes;;) {
                 if (top < sb) break;
                 const uintptr_t at = ((uintptr_t) R.p + top - sb) & ~(uintptr_t) 255;
                 if (at < (uintptr_t) R.p + R.keep) break;
-                e.push_back((uint8_t*) at);
+                e.push_back((uint8_t*) at), e_kind.push_back(pass ? 1 : rowb ? 2 : 0);
+                e_row.push_back((int) ((at - (uintptr_t) R.p) / row)), e_min.push_back(min_T);
                 top = (size_t) (at - (uintptr_t) R.p);
             }
         }
         if (!e.empty()) {
             g_wl.x_base = stage_extend(e), g_wl.x_n = (int) e.size(), g_wl.adapt = true;
+            for (int i = 0; i < (int) e.size();) {
+                if (e_kind[(size_t) i] == 2) {
+                    g_wl.x_rows.push_back({g_wl.x_base + i, e_row[(size_t) i], e_min[(size_t) i], false, false});
+                    ++i;
+                    continue;
+                }
+                int j = i;
+                while (j < (int) e.size() && e_kind[(size_t) j] == e_kind[(size_t) i]) ++j;
+                (e_kind[(size_t) i] ? g_wl.x_runs_pass : g_wl.x_runs_tok).emplace_back(g_wl.x_base + i, j - i);
+                i = j;
+            }
             std::printf("work lending: adaptive - %d staging slots in the prompt's work buffers between prompts "
                         "(IK2_WLEND_ADAPT=0: the profile's experts placed)\n", g_wl.x_n);
         }
@@ -8844,16 +8944,25 @@ void hr_check(Model& M, bool first) {
 }
 
 // a prompt chunk's start: every lent expert given back - the tables first, in stream order, then the rows are the chunk's
-void wl_back(Model& M, int T_chunk = 1 << 30) {
+void wl_back(Model& M, int T_chunk = 1 << 30, bool pass = true) {
     if (!g_wl.on) return;
-    if (g_wl.adapt) {   // (a prompt chunk: the regions' slots dead before its kernels write the rows)
-        if (g_wl.x_live) {
-            const k::OffStage& st = g_offs.stage[0];
-            CU(cudaMemsetAsync(st.used + g_wl.x_base, 0xff, (size_t) g_wl.x_n * 4, g_s));
-            CU(cudaMemsetAsync(st.tag + g_wl.x_base, 0xff, (size_t) g_wl.x_n * 4, g_s));
-            g_wl.x_live = false;
-        }
-        (void) T_chunk;
+    if (g_wl.adapt) {   // (a prompt chunk: the regions' slots dead before its kernels write the rows - a layer-major
+                        //  pass's state only before a pass)
+        const k::OffStage& st = g_offs.stage[0];
+        auto kill = [&](const std::vector<std::pair<int, int>>& runs) {
+            for (const auto& r : runs) {
+                CU(cudaMemsetAsync(st.used + r.first, 0xff, (size_t) r.second * 4, g_s));
+                CU(cudaMemsetAsync(st.tag + r.first, 0xff, (size_t) r.second * 4, g_s));
+            }
+        };
+        if (g_wl.x_live) kill(g_wl.x_runs_tok), g_wl.x_live = false;
+        if (pass && g_wl.live_pass) kill(g_wl.x_runs_pass), g_wl.live_pass = false, g_offs.keep_dirty = true;
+        for (auto& x : g_wl.x_rows)   // (a token-row buffer's slots this chunk's rows reach - all of them for a pass)
+            if ((x.live || x.kept) && (pass || x.row < std::max(T_chunk, x.min_T))) {
+                CU(cudaMemsetAsync(st.used + x.slot, 0xff, 4, g_s));
+                CU(cudaMemsetAsync(st.tag + x.slot, 0xff, 4, g_s));
+                x.live = x.kept = false, g_offs.keep_dirty = true, g_wl.rows_dead = true;
+            }
         return;
     }
     hr_check(M, false);
@@ -8920,10 +9029,24 @@ void wl_back(Model& M, int T_chunk = 1 << 30) {
 // K / V rows (placed at once, copied a batch at a time beside the tokens); a batch that landed goes into the tables
 inline void wl_token(Model& M) {
     if (!g_wl.on) return;
-    if (g_wl.adapt) {   // (a decode's token: the regions' slots live, empty - the LRU fills them)
+    if (g_wl.adapt) {   // (a decode's token: the regions' dead slots live, empty - the LRU fills them)
         if (!g_wl.x_live) {
-            CU(cudaMemsetAsync(g_offs.stage[0].used + g_wl.x_base, 0, (size_t) g_wl.x_n * 4, g_s));
+            for (const auto& r : g_wl.x_runs_tok)
+                CU(cudaMemsetAsync(g_offs.stage[0].used + r.first, 0, (size_t) r.second * 4, g_s));
             g_wl.x_live = true;
+        }
+        if (!g_wl.live_pass) {
+            for (const auto& r : g_wl.x_runs_pass)
+                CU(cudaMemsetAsync(g_offs.stage[0].used + r.first, 0, (size_t) r.second * 4, g_s));
+            g_wl.live_pass = true;
+        }
+        if (g_wl.rows_dead) {
+            for (auto& x : g_wl.x_rows)
+                if (!x.live) {
+                    CU(cudaMemsetAsync(g_offs.stage[0].used + x.slot, 0, 4, g_s));
+                    x.live = true;
+                }
+            g_wl.rows_dead = false;
         }
         return;
     }
@@ -12147,11 +12270,11 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             return;
         }
     }
-    wl_back(M, T);   // (the work buffers' rows are this chunk's)
+    wl_back(M, T, false);   // (the work buffers' rows are this chunk's - not the passes' state)
     if (T > 1 && !(T <= 8 && g_group && g_group_attn)) kv_swing(M, true, pos0);   // (run_layer_attn's staged chunks)
     if (out_mode == OutMode::kCand) out_mode = OutMode::kLogits, g_cand.n = -1;   // (this path: the logits)
     use_dev(M.L[0].dev);
-    off_keep_sync(c.E);
+    off_keep_sync(c.E, false, T);   // (forward()'s chunks: lent slots the chunk does not write keep experts too)
     Work* Wp = &dev_work(g_cur);
     ExpertCache* ECp = &dev_cache(g_cur);
 #define W (*Wp)
@@ -16693,6 +16816,7 @@ int main(int argc, char** argv) {
             };
             mapped((void**) &P.tok, (void**) &P.tok_d, (size_t) P.cap * 4);
             mapped((void**) &P.wt, (void**) &P.wt_d, (size_t) P.cap * 4);
+            mapped((void**) &P.grp, (void**) &P.grp_d, (size_t) (2 * P.cap + 2) * 4);
             mapped((void**) &P.x, (void**) &P.x_d, (size_t) P.cap * c.C * 4);
             mapped((void**) &P.y, (void**) &P.y_d, (size_t) P.cap * c.C * 4);
             CU(cudaEventCreateWithFlags(&P.ev, cudaEventDisableTiming | cudaEventBlockingSync));
@@ -17122,6 +17246,9 @@ int main(int argc, char** argv) {
                 }
                 st.n = n;
                 g_offs.keep_tag[pi].assign((size_t) nk, -1);
+                if (g_offs.keep_slot.size() < n_pool) g_offs.keep_slot.resize(n_pool);
+                g_offs.keep_slot[pi].resize((size_t) nk);
+                for (int i = 0; i < (int) nk; ++i) g_offs.keep_slot[pi][(size_t) i] = g_offs.ring_n[pi] + i;
                 took += (size_t) nk * st.sb, n_keep += (int) nk;
             }
             if (n_keep) {
@@ -17930,6 +18057,65 @@ int main(int argc, char** argv) {
         lend_init(M);
 #endif
         wl_init(M);   // (after the decode mode: by itself in the bus-fetch mode)
+        // (adaptive work lending: the slots in the layer-major passes' state - live through a prompt of forward()'s
+        //  chunks - begin with the profile's next experts after the tier's and the recent slots', as those do)
+        if (g_wl.adapt && !g_wl.x_runs_pass.empty() && !off_value.empty() && g_offs.stage.size() == 1 &&
+            !(getenv("IK2_WLEND_WARM") && !std::atoi(getenv("IK2_WLEND_WARM")))) {
+            const auto& st = g_offs.stage[0];
+            std::vector<char> held((size_t) c.n_layer * c.E, 0);
+            for (int i = 0; i < c.n_layer * c.E; ++i) held[(size_t) i] = EC.loc[(size_t) i] >= 0;
+            if (g_offs.keep)
+                for (int key : g_offs.keep_tag[0])
+                    if (key >= 0) held[(size_t) key] = 1;
+            std::vector<int> idx;
+            for (int i = 0; i < c.n_layer * c.E; ++i)
+                if (!held[(size_t) i] && off_value[(size_t) i] > 0) idx.push_back(i);
+            std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) { return off_value[a] > off_value[b]; });
+            size_t at = 0;
+            int n_w = 0;
+            for (const auto& r : g_wl.x_runs_pass) {
+                std::vector<int> tags((size_t) r.second, -1);
+                for (int j = 0; j < r.second && at < idx.size(); ++j, ++at) {
+                    const int key = idx[at];
+                    EC.copy_in(M.L[key / c.E], key % c.E, g_stage_ext[(size_t) (r.first - st.n_base + j)], g_s);
+                    tags[(size_t) j] = key, ++n_w;
+                }
+                CU(cudaMemcpyAsync(st.tag + r.first, tags.data(), tags.size() * 4, cudaMemcpyHostToDevice, g_s));
+                CU(cudaMemsetAsync(st.used + r.first, 0, (size_t) r.second * 4, g_s));
+                CU(cudaStreamSynchronize(g_s));   // (tags: a host vector a run)
+            }
+            g_wl.live_pass = true;
+            std::printf("work lending: %d experts of the profile in the passes' state's slots to begin with\n", n_w);
+        }
+        // (and a prompt of forward()'s chunks keeps its misses there, as in the recent slots: they are kept entries
+        //  after pool 0's own, each with its ring events)
+        if (g_wl.adapt && !g_wl.x_runs_pass.empty() && g_offs.keep && g_offs.stage.size() == 1 &&
+            !(getenv("IK2_WLEND_KEEP") && !std::atoi(getenv("IK2_WLEND_KEEP")))) {
+            auto& kt = g_offs.keep_tag[0];
+            auto& ks = g_offs.keep_slot[0];
+            g_offs.keep_ext_from = (int) kt.size();
+            for (const auto& r : g_wl.x_runs_pass)
+                for (int j = 0; j < r.second; ++j)
+                    kt.push_back(-1), ks.push_back(r.first + j), g_offs.keep_ext_meta.emplace_back(1, -1);
+            for (size_t xi = 0; xi < g_wl.x_rows.size(); ++xi)
+                kt.push_back(-1), ks.push_back(g_wl.x_rows[xi].slot), g_offs.keep_ext_meta.emplace_back(2, (int) xi);
+            for (int i = g_offs.keep_ext_from; i < (int) kt.size();) {   // (runs of consecutive slots: the uploads)
+                int j = i + 1;
+                while (j < (int) kt.size() && ks[(size_t) j] == ks[(size_t) j - 1] + 1) ++j;
+                g_offs.keep_ext_runs.push_back({i, ks[(size_t) i], j - i});
+                i = j;
+            }
+            const auto& st = g_offs.stage[0];
+            while ((int) g_offs.ring_free[0].size() < st.n) {
+                cudaEvent_t a, b;
+                CU(cudaEventCreateWithFlags(&a, cudaEventDisableTiming));
+                CU(cudaEventCreateWithFlags(&b, cudaEventDisableTiming));
+                g_offs.ring_free[0].push_back(a), g_offs.ring_full[0].push_back(b);
+            }
+            g_offs.keep_dirty = true;
+            std::printf("work lending: %zu kept entries in the passes' state's slots for prompts of a chunk or two\n",
+                        kt.size() - (size_t) g_offs.keep_ext_from);
+        }
         hot_init(M, model, off_value);   // (IK2_HOT: after every choice above - the tier then follows the answers)
 #ifdef MAYA_USE_HIP
         if (g_two.on && g_n_peer == 1 && g_offs_all_gpu && (g_lend.on || g_wl.on)) {
