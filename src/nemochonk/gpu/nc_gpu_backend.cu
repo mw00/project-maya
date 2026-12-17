@@ -741,6 +741,153 @@ __global__ void gemv_bf16_2r_kernel(const uint16_t * __restrict__ W, const float
     }
 }
 
+__global__ void gemv_bf16_4r_kernel(const uint16_t * __restrict__ W, const float * __restrict__ x,
+                                    float * __restrict__ y, int n_out, int n_in) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * (blockDim.x >> 5) + warp) * 4;
+    if (row0 >= n_out) { return; }
+    const bool has1 = (row0 + 1) < n_out;
+    const bool has2 = (row0 + 2) < n_out;
+    const bool has3 = (row0 + 3) < n_out;
+    const int  n8   = n_in >> 3;
+    const uint4 *  r0 = reinterpret_cast<const uint4 *>(W + (size_t) row0 * (size_t) n_in);
+    const uint4 *  r1 = has1 ? reinterpret_cast<const uint4 *>(W + (size_t) (row0 + 1) * (size_t) n_in) : r0;
+    const uint4 *  r2 = has2 ? reinterpret_cast<const uint4 *>(W + (size_t) (row0 + 2) * (size_t) n_in) : r0;
+    const uint4 *  r3 = has3 ? reinterpret_cast<const uint4 *>(W + (size_t) (row0 + 3) * (size_t) n_in) : r0;
+    const float4 * x4 = reinterpret_cast<const float4 *>(x);
+    float a0 = 0.0f, a1 = 0.0f, b0 = 0.0f, b1 = 0.0f;
+    float c0 = 0.0f, c1 = 0.0f, d0 = 0.0f, d1 = 0.0f;
+    for (int i = lane; i < n8; i += 32) {
+        const float4 x0 = __ldg(&x4[2 * i]);
+        const float4 x1 = __ldg(&x4[2 * i + 1]);
+        const uint4  w0 = __ldg(&r0[i]);
+        const uint4  w1 = __ldg(&r1[i]);
+        const uint4  w2 = __ldg(&r2[i]);
+        const uint4  w3 = __ldg(&r3[i]);
+        a0 += nc_load_bf16((uint16_t) (w0.x & 0xffffu)) * x0.x + nc_load_bf16((uint16_t) (w0.x >> 16)) * x0.y +
+              nc_load_bf16((uint16_t) (w0.y & 0xffffu)) * x0.z + nc_load_bf16((uint16_t) (w0.y >> 16)) * x0.w;
+        a1 += nc_load_bf16((uint16_t) (w0.z & 0xffffu)) * x1.x + nc_load_bf16((uint16_t) (w0.z >> 16)) * x1.y +
+              nc_load_bf16((uint16_t) (w0.w & 0xffffu)) * x1.z + nc_load_bf16((uint16_t) (w0.w >> 16)) * x1.w;
+        if (has1) {
+            b0 += nc_load_bf16((uint16_t) (w1.x & 0xffffu)) * x0.x + nc_load_bf16((uint16_t) (w1.x >> 16)) * x0.y +
+                  nc_load_bf16((uint16_t) (w1.y & 0xffffu)) * x0.z + nc_load_bf16((uint16_t) (w1.y >> 16)) * x0.w;
+            b1 += nc_load_bf16((uint16_t) (w1.z & 0xffffu)) * x1.x + nc_load_bf16((uint16_t) (w1.z >> 16)) * x1.y +
+                  nc_load_bf16((uint16_t) (w1.w & 0xffffu)) * x1.z + nc_load_bf16((uint16_t) (w1.w >> 16)) * x1.w;
+        }
+        if (has2) {
+            c0 += nc_load_bf16((uint16_t) (w2.x & 0xffffu)) * x0.x + nc_load_bf16((uint16_t) (w2.x >> 16)) * x0.y +
+                  nc_load_bf16((uint16_t) (w2.y & 0xffffu)) * x0.z + nc_load_bf16((uint16_t) (w2.y >> 16)) * x0.w;
+            c1 += nc_load_bf16((uint16_t) (w2.z & 0xffffu)) * x1.x + nc_load_bf16((uint16_t) (w2.z >> 16)) * x1.y +
+                  nc_load_bf16((uint16_t) (w2.w & 0xffffu)) * x1.z + nc_load_bf16((uint16_t) (w2.w >> 16)) * x1.w;
+        }
+        if (has3) {
+            d0 += nc_load_bf16((uint16_t) (w3.x & 0xffffu)) * x0.x + nc_load_bf16((uint16_t) (w3.x >> 16)) * x0.y +
+                  nc_load_bf16((uint16_t) (w3.y & 0xffffu)) * x0.z + nc_load_bf16((uint16_t) (w3.y >> 16)) * x0.w;
+            d1 += nc_load_bf16((uint16_t) (w3.z & 0xffffu)) * x1.x + nc_load_bf16((uint16_t) (w3.z >> 16)) * x1.y +
+                  nc_load_bf16((uint16_t) (w3.w & 0xffffu)) * x1.z + nc_load_bf16((uint16_t) (w3.w >> 16)) * x1.w;
+        }
+    }
+    const float y0 = nc_warp_sum(a0 + a1);
+    if (lane == 0) { y[row0] = y0; }
+    if (has1) { const float y1 = nc_warp_sum(b0 + b1); if (lane == 0) { y[row0 + 1] = y1; } }
+    if (has2) { const float y2 = nc_warp_sum(c0 + c1); if (lane == 0) { y[row0 + 2] = y2; } }
+    if (has3) { const float y3 = nc_warp_sum(d0 + d1); if (lane == 0) { y[row0 + 3] = y3; } }
+}
+
+struct Bf16Proj6 {
+    const uint16_t * W[6];
+    float *          y[6];
+    int              n_out[6];
+    int              y_stride[6];
+    int              cum_out[7];
+    int              n_mats;
+};
+
+__global__ void gemv_bf16_fused6_2r_kernel(Bf16Proj6 p, const float * __restrict__ x, int n_in) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int g_pair = blockIdx.x * (blockDim.x >> 5) + warp;
+    const int g_row0 = g_pair * 2;
+    const int total  = p.cum_out[p.n_mats];
+    if (g_row0 >= total) { return; }
+    int m = 0;
+    while (m + 1 < p.n_mats && g_row0 >= p.cum_out[m + 1]) { ++m; }
+    const int row0 = g_row0 - p.cum_out[m];
+    const bool has1 = (row0 + 1) < p.n_out[m];
+    const uint16_t * Wm = p.W[m];
+    float *          ym = p.y[m];
+    const int        n8 = n_in >> 3;
+    const uint4 *    r0 = reinterpret_cast<const uint4 *>(Wm + (size_t) row0 * (size_t) n_in);
+    const uint4 *    r1 = has1 ? reinterpret_cast<const uint4 *>(Wm + (size_t) (row0 + 1) * (size_t) n_in) : r0;
+    const float4 *   x4 = reinterpret_cast<const float4 *>(x);
+    float a0 = 0.0f, a1 = 0.0f, b0 = 0.0f, b1 = 0.0f;
+    for (int i = lane; i < n8; i += 32) {
+        const float4 x0 = __ldg(&x4[2 * i]);
+        const float4 x1 = __ldg(&x4[2 * i + 1]);
+        const uint4  w0 = __ldg(&r0[i]);
+        const uint4  w1 = __ldg(&r1[i]);
+        a0 += nc_load_bf16((uint16_t) (w0.x & 0xffffu)) * x0.x + nc_load_bf16((uint16_t) (w0.x >> 16)) * x0.y +
+              nc_load_bf16((uint16_t) (w0.y & 0xffffu)) * x0.z + nc_load_bf16((uint16_t) (w0.y >> 16)) * x0.w;
+        a1 += nc_load_bf16((uint16_t) (w0.z & 0xffffu)) * x1.x + nc_load_bf16((uint16_t) (w0.z >> 16)) * x1.y +
+              nc_load_bf16((uint16_t) (w0.w & 0xffffu)) * x1.z + nc_load_bf16((uint16_t) (w0.w >> 16)) * x1.w;
+        if (has1) {
+            b0 += nc_load_bf16((uint16_t) (w1.x & 0xffffu)) * x0.x + nc_load_bf16((uint16_t) (w1.x >> 16)) * x0.y +
+                  nc_load_bf16((uint16_t) (w1.y & 0xffffu)) * x0.z + nc_load_bf16((uint16_t) (w1.y >> 16)) * x0.w;
+            b1 += nc_load_bf16((uint16_t) (w1.z & 0xffffu)) * x1.x + nc_load_bf16((uint16_t) (w1.z >> 16)) * x1.y +
+                  nc_load_bf16((uint16_t) (w1.w & 0xffffu)) * x1.z + nc_load_bf16((uint16_t) (w1.w >> 16)) * x1.w;
+        }
+    }
+    const float y0 = nc_warp_sum(a0 + a1);
+    if (lane == 0) { ym[row0] = y0; }
+    if (has1) {
+        const float y1 = nc_warp_sum(b0 + b1);
+        if (lane == 0) { ym[row0 + 1] = y1; }
+    }
+}
+
+template <int NT>
+__global__ void gemm_bf16_fused6_tile_kernel(Bf16Proj6 p, const float * __restrict__ x, int x_stride,
+                                             int n_in, int T) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int grow = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (grow >= p.cum_out[p.n_mats]) { return; }
+    int m = 0;
+    while (m + 1 < p.n_mats && grow >= p.cum_out[m + 1]) { ++m; }
+    const int row = grow - p.cum_out[m];
+    const uint4 *  r8  = reinterpret_cast<const uint4 *>(p.W[m] + (size_t) row * (size_t) n_in);
+    const float4 * x4  = reinterpret_cast<const float4 *>(x);
+    const int      n8  = n_in >> 3;
+    const int      xs4 = x_stride >> 2;
+    float acc0[NT], acc1[NT];
+    #pragma unroll
+    for (int t = 0; t < NT; ++t) { acc0[t] = 0.0f; acc1[t] = 0.0f; }
+    for (int i = lane; i < n8; i += 32) {
+        const uint4 wu = __ldg(&r8[i]);
+        const float w0 = nc_load_bf16((uint16_t) (wu.x & 0xffffu));
+        const float w1 = nc_load_bf16((uint16_t) (wu.x >> 16));
+        const float w2 = nc_load_bf16((uint16_t) (wu.y & 0xffffu));
+        const float w3 = nc_load_bf16((uint16_t) (wu.y >> 16));
+        const float w4 = nc_load_bf16((uint16_t) (wu.z & 0xffffu));
+        const float w5 = nc_load_bf16((uint16_t) (wu.z >> 16));
+        const float w6 = nc_load_bf16((uint16_t) (wu.w & 0xffffu));
+        const float w7 = nc_load_bf16((uint16_t) (wu.w >> 16));
+        #pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            if (t < T) {
+                const float4 xa = __ldg(&x4[(size_t) t * xs4 + 2 * i]);
+                const float4 xb = __ldg(&x4[(size_t) t * xs4 + 2 * i + 1]);
+                acc0[t] += w0 * xa.x + w1 * xa.y + w2 * xa.z + w3 * xa.w;
+                acc1[t] += w4 * xb.x + w5 * xb.y + w6 * xb.z + w7 * xb.w;
+            }
+        }
+    }
+    float * ym = p.y[m];
+    const int ys = p.y_stride[m];
+    for (int t = 0; t < T; ++t) {
+        const float s = nc_warp_sum(acc0[t] + acc1[t]);
+        if (lane == 0) { ym[(size_t) t * ys + row] = s; }
+    }
+}
+
 template <int NT>
 __global__ void gemm_bf16_tile_kernel(const uint16_t * __restrict__ W, const float * __restrict__ x, int x_stride,
                                       float * __restrict__ y, int y_stride, int n_out, int n_in, int T) {
@@ -7462,7 +7609,9 @@ class cuda_backend final : public backend {
             gemv_f32_kernel<<<blocks, 256, 0, st>>>(reinterpret_cast<const float *>(p), x, y, n_out, n_in);
         } else if (w.type == T_BF16) {
             const uint16_t * wb = reinterpret_cast<const uint16_t *>(p);
-            if (ws != nullptr && !ws->integrated && n_out >= 1024 && (n_in & 7) == 0) {
+            if (ws != nullptr && !ws->integrated && n_out >= 16384 && (n_in & 7) == 0) {
+                gemv_bf16_4r_kernel<<<grid_for(n_out, 32), 256, 0, st>>>(wb, x, y, n_out, n_in);
+            } else if (ws != nullptr && !ws->integrated && n_out >= 1024 && (n_in & 7) == 0) {
                 gemv_bf16_2r_kernel<<<grid_for(n_out, 16), 256, 0, st>>>(wb, x, y, n_out, n_in);
             } else {
                 gemv_bf16_kernel<<<blocks, 256, 0, st>>>(wb, x, y, n_out, n_in);
@@ -7659,16 +7808,62 @@ class cuda_backend final : public backend {
         NCCK(cudaGetLastError());
     }
 
+    bool try_launch_bf16_fused(Workspace & ws, const Bf16Proj6 & p, const float * x, int x_stride,
+                               int n_in, int T, cudaStream_t st) {
+        if (T <= 0 || T > 8 || (n_in & 7) != 0 || (x_stride & 7) != 0) { return false; }
+        const int tot = p.cum_out[p.n_mats];
+        if (tot <= 0) { return true; }
+        if (T == 1 && !ws.integrated) {
+            bool all_even = true;
+            for (int m = 0; m < p.n_mats; ++m) {
+                if ((p.n_out[m] & 1) != 0) { all_even = false; break; }
+            }
+            if (all_even) {
+                gemv_bf16_fused6_2r_kernel<<<grid_for(tot, 16), 256, 0, st>>>(p, x, n_in);
+                NCCK(cudaGetLastError());
+                return true;
+            }
+        }
+        const int blks = grid_for(tot, 8);
+        if (T == 1)      { gemm_bf16_fused6_tile_kernel<1><<<blks, 256, 0, st>>>(p, x, x_stride, n_in, 1); }
+        else if (T == 2) { gemm_bf16_fused6_tile_kernel<2><<<blks, 256, 0, st>>>(p, x, x_stride, n_in, 2); }
+        else if (T == 3) { gemm_bf16_fused6_tile_kernel<3><<<blks, 256, 0, st>>>(p, x, x_stride, n_in, 3); }
+        else if (T == 4) { gemm_bf16_fused6_tile_kernel<4><<<blks, 256, 0, st>>>(p, x, x_stride, n_in, 4); }
+        else             { gemm_bf16_fused6_tile_kernel<8><<<blks, 256, 0, st>>>(p, x, x_stride, n_in, T); }
+        NCCK(cudaGetLastError());
+        return true;
+    }
+
     void run_gdp(LayerGpu & l, SeqGpu & seq, Workspace & w, int T, bool save_vw, cudaStream_t st = 0) {
         auto & gs = seq.gdp[(size_t) l.gdp_index];
         const int ch = (int) m_.hp.gdp_channels();
         const bool rq = (T <= 8 || T > 8);
-        launch_gemm(w, l.wq, w.x, (int) E_, w.qkv, ch, T, false, st);
-        launch_gemm(w, l.wk, w.x, (int) E_, w.qkv + GdpD_, ch, T, rq, st);
-        launch_gemm(w, l.wv, w.x, (int) E_, w.qkv + GdpD_ + R_ * GdpD_, ch, T, rq, st);
-        launch_gemm(w, l.wgate, w.x, (int) E_, w.gate, (int) GdpV_, T, rq, st);
-        launch_gemm(w, l.ssm_alpha, w.x, (int) E_, w.decay, (int) G_, T, rq, st);
-        launch_gemm(w, l.ssm_beta, w.x, (int) E_, w.beta, (int) (G_ * R_), T, rq, st);
+        bool fused_ok = false;
+        if (T <= 8 && l.wq.type == T_BF16 && l.wk.type == T_BF16 && l.wv.type == T_BF16 &&
+            l.wgate.type == T_BF16 && l.ssm_alpha.type == T_BF16 && l.ssm_beta.type == T_BF16) {
+            Bf16Proj6 p{};
+            p.n_mats = 6;
+            const DevMat * ms[6] = {&l.wq, &l.wk, &l.wv, &l.wgate, &l.ssm_alpha, &l.ssm_beta};
+            float *        ys[6] = {w.qkv, w.qkv + GdpD_, w.qkv + GdpD_ + R_ * GdpD_, w.gate, w.decay, w.beta};
+            int            st6[6] = {ch, ch, ch, (int) GdpV_, (int) G_, (int) (G_ * R_)};
+            p.cum_out[0] = 0;
+            for (int i = 0; i < 6; ++i) {
+                p.W[i]        = reinterpret_cast<const uint16_t *>(ms[i]->d);
+                p.y[i]        = ys[i];
+                p.n_out[i]    = (int) ms[i]->n_out;
+                p.y_stride[i] = st6[i];
+                p.cum_out[i + 1] = p.cum_out[i] + p.n_out[i];
+            }
+            fused_ok = try_launch_bf16_fused(w, p, w.x, (int) E_, (int) E_, T, st);
+        }
+        if (!fused_ok) {
+            launch_gemm(w, l.wq, w.x, (int) E_, w.qkv, ch, T, false, st);
+            launch_gemm(w, l.wk, w.x, (int) E_, w.qkv + GdpD_, ch, T, rq, st);
+            launch_gemm(w, l.wv, w.x, (int) E_, w.qkv + GdpD_ + R_ * GdpD_, ch, T, rq, st);
+            launch_gemm(w, l.wgate, w.x, (int) E_, w.gate, (int) GdpV_, T, rq, st);
+            launch_gemm(w, l.ssm_alpha, w.x, (int) E_, w.decay, (int) G_, T, rq, st);
+            launch_gemm(w, l.ssm_beta, w.x, (int) E_, w.beta, (int) (G_ * R_), T, rq, st);
+        }
         const auto & vw = vw_gdp_[(size_t) l.gdp_index];
         if (K_ == 128 && Vh_ <= 64) {
             gdp_conv_batch_kernel<<<grid_for(ch, 256), 256, 0, st>>>(
@@ -7818,8 +8013,21 @@ class cuda_backend final : public backend {
         DevCtx & helper = devs_[(size_t) helper_di_];
         HelperExchSlot & ex = exch_[(size_t) l.exch_idx];
 
-        // 1. Router + latent_down on Lead (reads ONLY w.shortcut)
-        launch_gemm(w, l.ffn_gate_inp, w.shortcut, (int) E_, w.router_logits, (int) n_exp_, T, false, st);
+        // 1. Router + latent_down on Lead (both read ONLY w.shortcut — fuse into 1 launch for T<=8)
+        bool fused_rl = false;
+        if (T <= 8 && l.ffn_gate_inp.type == T_BF16 && l.ffn_latent_down.type == T_BF16) {
+            Bf16Proj6 p{};
+            p.n_mats = 2;
+            p.W[0] = reinterpret_cast<const uint16_t *>(l.ffn_gate_inp.d);
+            p.y[0] = w.router_logits; p.n_out[0] = (int) l.ffn_gate_inp.n_out; p.y_stride[0] = (int) n_exp_;
+            p.W[1] = reinterpret_cast<const uint16_t *>(l.ffn_latent_down.d);
+            p.y[1] = w.latent;        p.n_out[1] = (int) l.ffn_latent_down.n_out; p.y_stride[1] = (int) L_;
+            p.cum_out[0] = 0; p.cum_out[1] = p.n_out[0]; p.cum_out[2] = p.n_out[0] + p.n_out[1];
+            fused_rl = try_launch_bf16_fused(w, p, w.shortcut, (int) E_, (int) E_, T, st);
+        }
+        if (!fused_rl) {
+            launch_gemm(w, l.ffn_gate_inp, w.shortcut, (int) E_, w.router_logits, (int) n_exp_, T, false, st);
+        }
         if (n_exp_ <= 512) {
             router_topk_kernel<16><<<T, 32, 0, st>>>(w.router_logits, l.router_bias_d, (int) n_exp_, (int) k_,
                                                      m_.hp.router_bias_space == "logit" ? 1 : 0,
@@ -7831,7 +8039,9 @@ class cuda_backend final : public backend {
         }
         NCCK(cudaGetLastError());
         stage_ssd_experts_if_needed(l, w, T, st);
-        launch_gemm(w, l.ffn_latent_down, w.shortcut, (int) E_, w.latent, (int) L_, T, false, st);
+        if (!fused_rl) {
+            launch_gemm(w, l.ffn_latent_down, w.shortcut, (int) E_, w.latent, (int) L_, T, false, st);
+        }
 
         // 2. Pack latent + router_ids + router_wts into ONE single contiguous transfer (or zero-copy write for small T)
         const int n_lat = T * (int) L_;
@@ -8415,11 +8625,31 @@ class cuda_backend final : public backend {
         const int qdim = (int) (H_ * D_);
         const int adim = (int) (H_ * Vd_);
         const int iqdim = (int) (Ih_ * Id_);
-        launch_gemm(w, l.wq, w.x, (int) E_, w.qkv, qdim, T, false, st);
-        launch_gemm(w, l.wk, w.x, (int) E_, w.k, (int) D_, T, true, st);
-        launch_gemm(w, l.wv, w.x, (int) E_, w.v, (int) Vd_, T, true, st);
-        launch_gemm(w, l.idx_k, w.x, (int) E_, w.idx_k_raw, (int) Id_, T, true, st);
-        launch_gemm(w, l.idx_proj, w.x, (int) E_, w.idx_w, (int) Ih_, T, true, st);
+        bool fused_sp = false;
+        if (T <= 8 && l.wq.type == T_BF16 && l.wk.type == T_BF16 && l.wv.type == T_BF16 &&
+            l.idx_k.type == T_BF16 && l.idx_proj.type == T_BF16) {
+            Bf16Proj6 p{};
+            p.n_mats = 5;
+            const DevMat * ms[5] = {&l.wq, &l.wk, &l.wv, &l.idx_k, &l.idx_proj};
+            float *        ys[5] = {w.qkv, w.k, w.v, w.idx_k_raw, w.idx_w};
+            int            st5[5] = {qdim, (int) D_, (int) Vd_, (int) Id_, (int) Ih_};
+            p.cum_out[0] = 0;
+            for (int i = 0; i < 5; ++i) {
+                p.W[i]        = reinterpret_cast<const uint16_t *>(ms[i]->d);
+                p.y[i]        = ys[i];
+                p.n_out[i]    = (int) ms[i]->n_out;
+                p.y_stride[i] = st5[i];
+                p.cum_out[i + 1] = p.cum_out[i] + p.n_out[i];
+            }
+            fused_sp = try_launch_bf16_fused(w, p, w.x, (int) E_, (int) E_, T, st);
+        }
+        if (!fused_sp) {
+            launch_gemm(w, l.wq, w.x, (int) E_, w.qkv, qdim, T, false, st);
+            launch_gemm(w, l.wk, w.x, (int) E_, w.k, (int) D_, T, true, st);
+            launch_gemm(w, l.wv, w.x, (int) E_, w.v, (int) Vd_, T, true, st);
+            launch_gemm(w, l.idx_k, w.x, (int) E_, w.idx_k_raw, (int) Id_, T, true, st);
+            launch_gemm(w, l.idx_proj, w.x, (int) E_, w.idx_w, (int) Ih_, T, true, st);
+        }
         launch_layernorm(w.x, l.idx_q_norm_w, l.idx_q_norm_b, w.qin, (int) E_, T, st);
         launch_gemm(w, l.idx_q_b, w.qin, (int) E_, w.idx_q, iqdim, T, false, st);
         launch_layernorm(w.idx_k_raw, l.idx_k_norm_w, l.idx_k_norm_b, w.idx_k_norm, (int) Id_, T, st);
