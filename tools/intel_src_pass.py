@@ -361,20 +361,20 @@ LINE_PATCH = {
     ),
     "src/ds4/ds4_gguf.cu": (   # (the tensor-core Q8 GEMV's launches: a template call in the bytes argument, in
                                #  parentheses so the launch's arguments cut at its own commas - never reached on Intel)
-        (1933, "(size_t) q8_tc_smem<2, 2, 16>(), s, J);", "(size_t) (q8_tc_smem<2, 2, 16>()), s, J);"),
-        (1936, "(size_t) q8_tc_smem<1, 2, 32>(), s, J);", "(size_t) (q8_tc_smem<1, 2, 32>()), s, J);"),
+        (1934, "(size_t) q8_tc_smem<2, 2, 16>(), s, J);", "(size_t) (q8_tc_smem<2, 2, 16>()), s, J);"),
+        (1937, "(size_t) q8_tc_smem<1, 2, 32>(), s, J);", "(size_t) (q8_tc_smem<1, 2, 32>()), s, J);"),
         # (the prompt sets' matrix-core kernels: no WMMA on Intel - the plain tile kernels; tc_ok() false)
-        (1495, "bool tc_ok() {", "bool tc_ok() { if (true) return false;"),
+        (1496, "bool tc_ok() {", "bool tc_ok() { if (true) return false;"),
         # (their launches: neither kernel compiled for Intel)
-        (2362, "if (tc_ok()) pdl_launch(mx_set_wmma_kernel<true>, grid, kThreads, 0, s, k);", "if (false) {}", True),
-        (2420, "if (tc_ok()) pdl_launch(mx_set_wmma_kernel<false>, grid, kThreads, 0, s, k);", "if (false) {}", True),
+        (2363, "if (tc_ok()) pdl_launch(mx_set_wmma_kernel<true>, grid, kThreads, 0, s, k);", "if (false) {}", True),
+        (2421, "if (tc_ok()) pdl_launch(mx_set_wmma_kernel<false>, grid, kThreads, 0, s, k);", "if (false) {}", True),
         # (the GGUF window's wait for the host's answer - host_wait, as ds4_kernels.cu's)
-        (2282, "pdl_launch(mx_wait_kernel, 1, 32, 0, s, a.wait_ptr, a.wait_val);",
+        (2283, "pdl_launch(mx_wait_kernel, 1, 32, 0, s, a.wait_ptr, a.wait_val);",
          "::maya::sycl_compat::ds4::host_wait(s, a.wait_ptr, a.wait_val);"),
     ),
     "src/ds4/ds4_iq.cu": (   # (the gate / up's PAIR form for IQ3_XXS's token form alone: on Intel not RW 1's bits -
                              #  hy4_experts_test's token vs window form - so the token form takes the window's RW 1)
-        (2296, "(T == kIQ2_XXS || (T == kIQ3_XXS && NE == 1))", "(T == kIQ2_XXS)"),
+        (2297, "(T == kIQ2_XXS || (T == kIQ3_XXS && NE == 1))", "(T == kIQ2_XXS)"),
     ),
     "src/program/generate.cpp": (   # (the start's plain line: how the model is held)
         (1150, "const auto st = model.fast_stats();",
@@ -483,15 +483,15 @@ _DS4_AMD = {"src/ds4/ds4_kernels.cu": (1683, 5059, 5322, 5743, 5767, 5915),
             #  multiplies, its address-space cast, its gfx11 prompt kernels - Intel takes CUDA's plain forms there and
             #  AMD's portable kernels everywhere else, its per-arch choices answered "not that arch": maya_ds4_sycl.h)
             "src/kernels/cuda/exl3.cu": (94, 105, 131, 167, 186, 385, 3085, 4263, 4291),
-            "src/ds4/ds4_gguf.cu": (1366, 1506),
+            "src/ds4/ds4_gguf.cu": (1367, 1507),
             "src/ds4/ds4_model.cu": (1868, 2584, 4152, 4277, 4310, 4324, 4405, 6137, 6248, 6578, 6618, 6651, 6675,
                                      7880, 10000, 12389, 17998, 21651, 21698, 21760, 21810, 24599)}
 KEEP_AMD.update({"src/hy4/hy4_kernels.cu": (1292, 2544, 3558, 4152, 4728),
                  "src/hy4/hy4_kernels.cuh": (363,),
                  "src/hy4/hy4_model.cu": (639, 2054, 3589, 3706, 8287),
                  "src/hy4/hy4_vision.cu": (410, 439, 731, 760, 774),
-                 "src/ds4/ds4_iq.cu": (3, 12, 530, 548, 2196, 2268, 2387, 2416, 2427, 2534, 2725, 2758, 2882, 3071, 3080,
-                                       3382, 3492, 3550)})
+                 "src/ds4/ds4_iq.cu": (3, 13, 531, 549, 2197, 2269, 2388, 2417, 2428, 2535, 2726, 2759, 2883, 3072, 3081,
+                                       3383, 3493, 3551)})
 for _f in sorted(set(_DS4_PEER) | set(_DS4_AMD)):
     KEEP_AMD[_f] = tuple(sorted(_DS4_PEER.get(_f, ()) + _DS4_AMD.get(_f, ())))
 
