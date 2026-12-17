@@ -1479,11 +1479,11 @@ class IntelAndMixed(TempDir):
                 mock.patch.object(maya, "qwen4_fitq_runs_here", return_value=True), \
                 mock.patch.object(maya.S, "is_wsl", return_value=False):
             self.assertEqual(maya.choose_intel_model(args(backend="intel"), {}), maya.QWEN4)
-            self.assertEqual(len(rows), 4)                            # (Qwen4-35B-A3B first on Intel with FITQ live;
-            self.assertEqual(rows[0][0], "Qwen4-35B-A3B")             #  DeepSeek Maya-XS last, experimental)
+            self.assertEqual(len(rows), 5)                            # (Qwen4-35B-A3B first on Intel with FITQ live;
+            self.assertEqual(rows[0][0], "Qwen4-35B-A3B")             #  NemoChonk and DeepSeek Maya-XS last)
             with mock.patch.object(Q4S, "ENGINE_BACKENDS", ("cpu", "hip")):
                 self.assertEqual(maya.choose_intel_model(args(backend="intel"), {}), maya.INTEL_GLM_QUANT)
-                self.assertEqual(len(rows), 3)                        # (a build without the SYCL kernels: not offered)
+                self.assertEqual(len(rows), 4)                        # (a build without the SYCL kernels: not offered)
 
     def test_two_gpus_not_yet(self):
         exe = self.root / "build-hip" / "maya-qwen4moe"
