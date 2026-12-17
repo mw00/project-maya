@@ -2507,7 +2507,7 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
     //  reads the host rows once, in place)
     uint16_t *kc_h = Ly.kc, *vc_h = Ly.vc;
     uint8_t *kc8_h = Ly.kc8, *vc8_h = Ly.vc8;
-    const bool staged = Ly.kv_host && !Ly.sliding && T > 1 && !(T <= 8 && g_group && g_group_attn);
+    const bool staged = Ly.kv_host && !Ly.sliding && T > 1 && !(T <= 8 && g_group && g_group_attn && !k::kv_i8());
     if (staged) {
         if (!g_kv_stage_k) die("KV streaming: a prompt chunk without its staging pair");
         const size_t b = (size_t) (pos0 + T) * KD * (g_kv_fp8 ? 1 : 2);
@@ -2524,7 +2524,7 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
             k::attn_decode_f16(q_p, r_p, sink_p, Ly.kc, Ly.vc, attn_kv_cap, c.H, c.KV, c.D, k0, nk, pos0, qk_scale,
                                Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, g_s);
         }
-    } else if (T <= 8 && g_group && g_group_attn) {
+    } else if (T <= 8 && g_group && g_group_attn && !k::kv_i8()) {   // (int8 K / V: the prompt path below)
         if (g_kv_fp8) {
             k::attn_multi_fp8(q_p, r_p, sink_p, Ly.kc8, Ly.vc8, attn_kv_cap, T, c.H, c.KV, k0, nk, pos0,
                               qk_scale * k_inv, v_inv, Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, g_s);
