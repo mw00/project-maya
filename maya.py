@@ -616,9 +616,9 @@ DS4_1214_UD = {"1214-gguf-q8": "UD-Q8_K_XL", "1214-gguf-q4": "UD-Q4_K_XL", "1214
                "1214-gguf-iq3_xxs": "UD-IQ3_XXS", "1214-gguf-iq3_s": "UD-IQ3_S", "1214-gguf-q3_k_xl": "UD-Q3_K_XL"}
 DS4_1214_MAYA = ("1214-maya-xs", "1214-maya-s")
 DS4_1214_QUANTS = DS4_1214_MAYA + tuple(DS4_1214_UD)
-# unsloth's low-bit 1214 GGUFs (IQ1 / IQ2 / Q2_K_XL) are unlisted from pickers (the owner, 17 Dec 2026); they still
-# work when added by name or by hand, and existing installs keep working.  Add IQ3 keys to Q.DS4_1214_RETIRED once
-# Maya-M lands.  Listed unsloth 1214 variants stay ordered smallest first by VRAM + RAM ("memory_gb").
+# unsloth's low- and 3-bit 1214 GGUFs (IQ1 / IQ2 / Q2_K_XL / IQ3 / Q3_K_XL) are unlisted from pickers (the owner,
+# 17 Dec 2026); they still work when added by name or by hand, and existing installs keep working.  Listed unsloth 1214
+# variants stay ordered smallest first by VRAM + RAM ("memory_gb").
 DS4_1214_RETIRED = Q.DS4_1214_RETIRED
 DS4_1214_UD_ALL = ("1214-gguf-iq1_s", "1214-gguf-iq1_m", "1214-gguf-iq2_xxs", "1214-gguf-q2_k_xl", "1214-gguf-iq3_xxs",
                    "1214-gguf-iq3_s", "1214-gguf-q3_k_xl", "1214-gguf-q4", "1214-gguf-q8")
@@ -15975,7 +15975,7 @@ def main() -> int:
                          f"quant (closer to the original; ~280 GB of VRAM + RAM), exl3-2.25 = turboderp's EXL3 quant "
                          f"at 2.25 bits (~{DS4_EXL3['exl3-2.25']['memory_gb']} GB of VRAM + RAM; all three V100 or "
                          "newer, or AMD); a Maya quant also as --model deepseek-maya-s / -maya-m / -maya-xs. "
-                         f"For {DS4_1214}: 1214-maya-xs (recommended), 1214-maya-s, or 1214-gguf-iq3_xxs .. 1214-gguf-q8 "
+                         f"For {DS4_1214}: 1214-maya-xs (recommended), 1214-maya-s, 1214-gguf-q4, or 1214-gguf-q8 "
                          "(also --model deepseek-1214-maya-xs / -maya-s / deepseek-1214-ud-*)")
     ap.add_argument("--mm3-quant", choices=list(MM3_QUANTS) + list(Q.MM3_QUANT_ALIASES),
                     help=f"{MM3}'s files: exl3 = Mia-AiLab's EXL3 quant at 3.5 bits (NVIDIA; pictures, DSpark), "

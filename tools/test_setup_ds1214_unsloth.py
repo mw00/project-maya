@@ -138,15 +138,15 @@ class NamesAndModels(unittest.TestCase):
         self.assertEqual(maya.ds4_dir(a, models, {}, "gguf-iq1_m"), models / "DeepSeek-V4.1-Flash-1017-GGUF" / "UD-IQ1_M")
 
     def test_listed_smallest_first_and_low_bit_unlisted(self):
-        """The owner, 17 Dec 2026: unsloth's low-bit 1214 GGUFs (IQ1/IQ2/Q2_K_XL) are unlisted from pickers while
-        IQ3..Q8 stay listed smallest first; all nine keep pins and work when added by name."""
+        """The owner, 17 Dec 2026: unsloth's low- and 3-bit 1214 GGUFs (IQ1/IQ2/Q2_K_XL/IQ3/Q3_K_XL) are unlisted from
+        pickers while Q4..Q8 stay listed smallest first; all nine keep pins and work when added by name."""
         self.assertEqual(maya.DS4_1214_RETIRED,
-                         ("1214-gguf-iq1_s", "1214-gguf-iq1_m", "1214-gguf-iq2_xxs", "1214-gguf-q2_k_xl"))
-        self.assertEqual(maya.DS4_1214_UD_LISTED,
-                         ("1214-gguf-iq3_xxs", "1214-gguf-iq3_s", "1214-gguf-q3_k_xl", "1214-gguf-q4", "1214-gguf-q8"))
+                         ("1214-gguf-iq1_s", "1214-gguf-iq1_m", "1214-gguf-iq2_xxs", "1214-gguf-q2_k_xl",
+                          "1214-gguf-iq3_xxs", "1214-gguf-iq3_s", "1214-gguf-q3_k_xl"))
+        self.assertEqual(maya.DS4_1214_UD_LISTED, ("1214-gguf-q4", "1214-gguf-q8"))
         self.assertEqual(set(maya.DS4_1214_UD_LISTED) | set(maya.DS4_1214_RETIRED), set(maya.DS4_1214_UD))
         self.assertEqual(maya.ds4_1214_ud_offered(), list(maya.DS4_1214_UD_LISTED))
-        self.assertEqual(maya.ds4_1214_ud_span(), "UD-IQ3_XXS to UD-Q8_K_XL")
+        self.assertEqual(maya.ds4_1214_ud_span(), "UD-Q4_K_XL to UD-Q8_K_XL")
         mem = [maya.ds4_memory_gb(k) for k in maya.DS4_1214_UD_LISTED]
         self.assertEqual(mem, sorted(mem))   # (a ladder of sizes)
         man = manifest()["unsloth"]["quants"]
@@ -176,7 +176,7 @@ class ChooseFiles(unittest.TestCase):
         rows = ch.call_args[0][2]
         self.assertEqual(len(rows), len(maya.DS4_1214_UD_LISTED) + len(own))
         self.assertTrue(all("DeepSeek V4.1 1214" in r[0] for r in rows))
-        for hidden in ("UD-IQ1_S", "UD-IQ1_M", "UD-IQ2_XXS", "UD-Q2_K_XL"):
+        for hidden in ("UD-IQ1_S", "UD-IQ1_M", "UD-IQ2_XXS", "UD-Q2_K_XL", "UD-IQ3_XXS", "UD-IQ3_S", "UD-Q3_K_XL"):
             self.assertFalse(any(hidden in r[0] for r in rows), (hidden, rows))
         self.assertLess(maya.ds4_memory_gb(k), 216)
 
@@ -272,7 +272,7 @@ class ModelsPage(unittest.TestCase):
         cat = {r["id"]: r for r in model_pull.catalog(tmp, {}, {"backend": "cuda"}, [86], other_sizes={})}
         rows = [r["id"] for r in cat.values() if r.get("section") == model_pull.DS4_1214_SECTION]
         own = [Q.setup_id("deepseek", k) for k in maya.DS4_1214_MAYA if maya.ds4_maya_published(k)]
-        self.assertEqual(rows, own + [Q.setup_id("deepseek", k) for k in maya.DS4_1214_UD_LISTED])   # (five listed, smallest first)
+        self.assertEqual(rows, own + [Q.setup_id("deepseek", k) for k in maya.DS4_1214_UD_LISTED])   # (two listed, smallest first)
         for k in maya.DS4_1214_UD_LISTED:
             ident = Q.setup_id("deepseek", k)
             self.assertEqual((cat[ident]["by"], cat[ident]["group"]), ("unsloth", "other"))
@@ -285,7 +285,7 @@ class ModelsPage(unittest.TestCase):
             self.assertNotIn(ident, cat)
             cmd = model_pull.setup_command(ident, {})
             self.assertEqual(cmd[cmd.index("--model") + 1], ident)
-        self.assertGreater(model_pull._other_sizes().get("deepseek-1214-ud-iq3_s", 0), 400)   # (263 + 161 tables)
+        self.assertGreater(model_pull._other_sizes().get("deepseek-1214-ud-q4_k_xl", 0), 450)   # (298 + 161 tables)
 
 
 if __name__ == "__main__":

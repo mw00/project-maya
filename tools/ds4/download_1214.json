@@ -320,6 +320,7 @@
     "memory_gb": 200
    },
    "UD-IQ3_XXS": {
+    "listed": false,
     "about": "experts IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S / Q3_K / MXFP4 by layer, dense weights Q6_K / Q8_0 / BF16; its own n-gram table Q6_K (a shard of its own, left out: Maya's Q6_K tables are read instead)",
     "files": {
      "UD-IQ3_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ3_XXS-00001-of-00007.gguf": [
@@ -355,6 +356,7 @@
     "memory_gb": 234
    },
    "UD-IQ3_S": {
+    "listed": false,
     "about": "experts IQ2_S / IQ3_XXS / IQ3_S / Q3_K / MXFP4 by layer, dense weights Q6_K / Q8_0 / BF16; its own n-gram table Q6_K (a shard of its own, left out: Maya's Q6_K tables are read instead)",
     "files": {
      "UD-IQ3_S/DeepSeek-V4.1-Flash-1214-UD-IQ3_S-00001-of-00008.gguf": [
@@ -394,6 +396,7 @@
     "memory_gb": 263
    },
    "UD-Q3_K_XL": {
+    "listed": false,
     "about": "experts IQ2_S / IQ3_XXS / IQ3_S / Q3_K / MXFP4 by layer, dense weights Q6_K / Q8_0 / BF16; its own n-gram table Q8_0 (a shard of its own, left out: Maya's Q6_K tables are read instead)",
     "files": {
      "UD-Q3_K_XL/DeepSeek-V4.1-Flash-1214-UD-Q3_K_XL-00001-of-00008.gguf": [

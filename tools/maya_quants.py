@@ -465,10 +465,11 @@ DS4_1214_S_ALIASES = ("deepseek-v4.1-flash-1214-maya-s", "deepseek-v4.1-1214-may
 DS4_1017_RETIRED = ("gguf-q8", "gguf-q4", "gguf-iq1_s", "gguf-iq1_m", "gguf-iq2_xxs", "gguf-q2_k_xl",
                     "gguf-iq3_xxs", "gguf-iq3_s", "gguf-q3_k_xl", "abliterated-128g", "abliterated-256g",
                     "abliterated")
-# unsloth's low-bit DeepSeek-V4.1-Flash-1214 GGUFs (IQ1 / IQ2 / Q2_K_XL) are no longer listed in the setup picker or
-# the Models page (the owner, 17 Dec 2026); they still work when added by name or by hand, and existing installs keep
-# working.  Add IQ3 keys here once Maya-M lands.
-DS4_1214_RETIRED = ("1214-gguf-iq1_s", "1214-gguf-iq1_m", "1214-gguf-iq2_xxs", "1214-gguf-q2_k_xl")
+# unsloth's low- and 3-bit DeepSeek-V4.1-Flash-1214 GGUFs (IQ1 / IQ2 / Q2_K_XL / IQ3 / Q3_K_XL) are no longer listed
+# in the setup picker or the Models page (the owner, 17 Dec 2026); they still work when added by name or by hand, and
+# existing installs keep working.
+DS4_1214_RETIRED = ("1214-gguf-iq1_s", "1214-gguf-iq1_m", "1214-gguf-iq2_xxs", "1214-gguf-q2_k_xl",
+                    "1214-gguf-iq3_xxs", "1214-gguf-iq3_s", "1214-gguf-q3_k_xl")
 DS4_RETIRED = DS4_1017_RETIRED + DS4_1214_RETIRED
 MODEL_KEY = {("deepseek", "1214-maya-xs"): DS4_1214, ("deepseek", "1214-maya-s"): DS4_1214}
 SHOWN_KEY = {("deepseek", "1214-maya-xs"): DS4_1214_SHOWN,

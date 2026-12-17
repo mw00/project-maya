@@ -325,7 +325,8 @@ class OtherQuantsTest(unittest.TestCase):
                        "deepseek-gguf-iq3_s", "deepseek-gguf-q3_k_xl",
                        "deepseek-abliterated-128g", "deepseek-abliterated-256g",
                        "deepseek-1214-ud-iq1_s", "deepseek-1214-ud-iq1_m",
-                       "deepseek-1214-ud-iq2_xxs", "deepseek-1214-ud-q2_k_xl"):
+                       "deepseek-1214-ud-iq2_xxs", "deepseek-1214-ud-q2_k_xl",
+                       "deepseek-1214-ud-iq3_xxs", "deepseek-1214-ud-iq3_s", "deepseek-1214-ud-q3_k_xl"):
             self.assertNotIn(hidden, c)
         self.assertNotIn("glm-exl3-sc_4.10bpw", c)
         self.assertEqual(c["minimax-exl3"]["name"], "MiniMax M3.1 · EXL3 3.5 bpw")
@@ -439,7 +440,8 @@ class OtherQuantsTest(unittest.TestCase):
             for ident in ("deepseek-gguf-q4", "deepseek-gguf-q8", "deepseek-gguf-iq1_m",
                           "deepseek-abliterated-128g", "deepseek-abliterated-256g",
                           "deepseek-1214-ud-iq1_s", "deepseek-1214-ud-iq1_m",
-                          "deepseek-1214-ud-iq2_xxs", "deepseek-1214-ud-q2_k_xl"):
+                          "deepseek-1214-ud-iq2_xxs", "deepseek-1214-ud-q2_k_xl",
+                          "deepseek-1214-ud-iq3_xxs", "deepseek-1214-ud-iq3_s", "deepseek-1214-ud-q3_k_xl"):
                 p = slot.start(ident, {"backend": "cuda"})
                 p.proc.wait(10)
                 t0 = time.monotonic()
