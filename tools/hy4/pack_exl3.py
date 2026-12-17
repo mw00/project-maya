@@ -95,7 +95,7 @@ def check_lines(text: str, folder: pathlib.Path, g: dict) -> None:
     for line in text.splitlines():
         tag, *v = line.split()
         if tag == "file":
-            files.append(pathlib.Path(v[1]))
+            files.append(pathlib.Path(line.split(None, 2)[2]))   # (a path may have spaces)
         elif tag == "x":
             layers[int(v[0])] = [int(x) for x in v[5:]]
         elif tag == "e":
@@ -148,8 +148,8 @@ def write_pack(pack: pathlib.Path, experts: pathlib.Path, out: pathlib.Path) -> 
         raise R.PackError(["%s: %d tensors of routed experts, not 3 a layer" % (pack, len(dropped))])
     n_files = sum(x.startswith("file ") for x in kept)
     files, lines = expert_lines(m, g, n_files)
-    if any(re.search(r"\s", str(f)) for f in files):
-        raise R.PackError(["%s: a space in the path, which tensors.txt cannot hold" % experts])
+    if any(str(f) != " ".join(str(f).splitlines()) or str(f) != str(f).strip() for f in files):
+        raise R.PackError(["%s: a line break in the path, which tensors.txt cannot hold" % experts])
     kept[n_files:n_files] = ["file %d %s" % (n_files + i, f) for i, f in enumerate(files)]
     text = "\n".join(kept + lines) + "\n"
     if [x.split()[1] for x in kept[:n_files + len(files)]] != [str(i) for i in range(n_files + len(files))]:

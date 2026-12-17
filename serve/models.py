@@ -2253,7 +2253,7 @@ def pack_reads(pack: Path) -> list:
     try:
         with open(pack / "tensors.txt", encoding="utf-8", errors="replace") as f:
             for ln in f:
-                w = ln.split()
+                w = ln.rstrip("\r\n").split(None, 2)   # (a path may have spaces)
                 if len(w) < 3 or w[0] != "file":
                     break
                 out.append(base / w[2])

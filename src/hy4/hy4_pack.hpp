@@ -110,7 +110,7 @@ struct Pack {
             if (tag == "file") {
                 int i;
                 std::string p;
-                is >> i >> p;
+                std::getline(is >> i >> std::ws, p);   // (the rest of the line: a path may have spaces)
                 if (i != (int) files.size()) {
                     err = "tensors.txt: files out of order";
                     return false;
@@ -132,7 +132,9 @@ struct Pack {
         map_bytes.assign(files.size(), 0);
         std::vector<Exl3File> now;
         for (size_t i = 0; i < files.size(); ++i) {
-            const std::string p = files[i].size() && files[i][0] == '/' ? files[i] : model_dir + "/" + files[i];
+            const std::string& f = files[i];
+            const bool whole = !f.empty() && (f[0] == '/' || f[0] == '\\' || (f.size() > 2 && f[1] == ':' && (f[2] == '/' || f[2] == '\\')));
+            const std::string p = whole ? f : model_dir + "/" + f;   // (whole: "C:/..." too)
             size_t sz = 0;
             int64_t mtime = 0;
             const uint8_t* m = mm3::os::map_file(p, sz, &mtime);

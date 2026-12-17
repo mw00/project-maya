@@ -134,7 +134,13 @@ class PackExl3(unittest.TestCase):
         self.tensors(*KEPT, *EXPS, "e 1 0 0 0")
         self.refused(d, "has EXL3 experts itself")
         self.tensors()
-        self.refused(d.rename(self.dir / "a b"), "a space in the path")
+        self.refused(d.rename(self.dir / "a\nb"), "a line break in the path")
+
+    def test_a_path_with_spaces(self):
+        d = self.put(T.model()).rename(self.dir / "my  EXL3 files")
+        P.write_pack(self.pack, d, self.out)
+        got = [x.split(None, 2)[2] for x in (self.out / "tensors.txt").read_text().splitlines() if x.startswith("file ")]
+        self.assertEqual([x for x in got if "EXL3" in x], [str(f) for f in sorted(d.resolve().glob("*.safetensors"))])
 
     def test_refusals_in_plain_words(self):
         t = T.model()
