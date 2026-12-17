@@ -54,6 +54,43 @@ class PackGuardTests(unittest.TestCase):
         self.age(self.shards[1], 3600 + 600)             # a file written after the pack
         self.assertIn(self.shards[1].name, maya.pack_stale(self.pack, self.shards))
 
+    def test_hy4_pack_with_exl3_experts(self):
+        """A planted exchange of one file, of the EXL3 model or of the GGUF one: the start ends with a word about it."""
+        import json
+        exl3, pack = self.d / "exl3", self.d / "elsewhere" / "index"
+        exl3.mkdir()
+        (pack / "tokenizer").mkdir(parents=True)
+        (pack / "tokenizer" / "vocab.json").write_text("{}")
+        part = exl3 / "model-00001-of-00001.safetensors"
+        part.write_bytes(bytes(64))
+        files = [self.shards[0], part]
+        (pack / "hy4.txt").write_text(f"arch hy_v4_flash\nmodel_dir {self.d}\n")
+        (pack / "tensors.txt").write_text(f"file 0 {files[0].name}\nfile 1 {part}\nx 1 5 2\n")
+        maya.stamp_pack(pack, files)
+        rec = json.loads((pack / "sources.json").read_text())
+        (pack / "sources.json").write_text(json.dumps({"exl3": str(exl3), **rec}))
+        self.assertEqual(maya.pack_index_files(pack), files)
+        self.assertIsNone(maya.hy4_exl3_why_not(pack))
+        cfg = self.d / "maya-x.json"
+        cfg.write_text(json.dumps({"exe": sys.executable, "tokenizer": str(pack / "tokenizer"), "args": ["--pack", str(pack)],
+                                   "installer": {"family": "hy4", "hy4_quant": "maya-s"}}))
+        for f in files:
+            was, st = f.read_bytes(), f.stat()
+            for data, t in ((was[::-1], st.st_mtime_ns + 10**9), (was + b"x", st.st_mtime_ns), (None, 0)):
+                with self.subTest(file=f.name, size=data and len(data)):
+                    f.unlink()
+                    if data is not None:
+                        f.write_bytes(data)
+                        os.utime(f, ns=(t, t))
+                    with patch.object(maya, "fail", side_effect=SystemExit) as said, self.assertRaises(SystemExit):
+                        maya.server_command(cfg, SimpleNamespace(parallel=None))
+                    self.assertIn(f"{f.name} changed after" if data else f"{f.name} is missing", said.call_args[0][0])
+                    self.assertIn("index again", said.call_args[0][1])
+                    self.assertNotIn("--repack", said.call_args[0][1])
+                    f.write_bytes(was)
+                    os.utime(f, ns=(st.st_mtime_ns, st.st_mtime_ns))
+            self.assertIsNone(maya.hy4_exl3_why_not(pack))
+
     def test_sha256_is_read_once(self):
         import hashlib
         want = hashlib.sha256(self.shards[0].read_bytes()).hexdigest()

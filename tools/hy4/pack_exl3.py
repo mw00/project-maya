@@ -4,6 +4,7 @@
 
 Everything beside the trunk's routed experts stays the GGUF pack's.  Nothing is copied: the new tensors.txt points into
 the GGUF files and into the .safetensors files, which are only read.  Both have to stay where they are.
+sources.json keeps the size and time of each of them: the engine and maya.sh refuse the pack when one was exchanged since.
 
 The lines for the experts (beside pack_gguf.py's `file` and `t`):
     x <layer> <2 K> <codebook> <inputs> <outputs> <bytes of one expert> <suh svh trellis of gate> <of up> <of down>
@@ -17,6 +18,7 @@ are to be written: each part of each expert at the place the file's header gives
 from __future__ import annotations
 
 import argparse
+import json
 import pathlib
 import re
 import shutil
@@ -27,6 +29,7 @@ import exl3_read as R  # noqa: E402
 
 MUL1 = 2                         # the codebook's number in the engine
 COPIED = ("engram.bin", "hy4.txt")
+SOURCES = "sources.json"         # (maya.py's PACK_SOURCES: the files in tensors.txt's order)
 
 
 def expert_lines(m: R.Model, g: dict, first_file: int) -> tuple:
@@ -46,6 +49,29 @@ def expert_lines(m: R.Model, g: dict, first_file: int) -> tuple:
     if bad:
         raise R.PackError(bad)
     return list(files), lines
+
+
+def stamp(f: pathlib.Path) -> dict:
+    s = f.stat()
+    return {"name": f.name, "size": s.st_size, "mtime_ns": s.st_mtime_ns}
+
+
+def gguf_stamps(pack: pathlib.Path, lines: list) -> list:
+    """The GGUF files' stamps.  One that changed after the GGUF pack was made is refused: its lines would be wrong here too."""
+    base = next((x[len("model_dir "):] for x in (pack / "hy4.txt").read_text(encoding="utf-8").splitlines()
+                 if x.startswith("model_dir ")), "")
+    files = [pathlib.Path(base) / x.split(" ", 2)[2] for x in lines if x.startswith("file ")]
+    bad = ["%s: missing" % f for f in files if not f.is_file()]
+    if bad:
+        raise R.PackError(bad)
+    now = [stamp(f) for f in files]
+    if (pack / SOURCES).exists():
+        then = {r["name"]: r for r in json.loads((pack / SOURCES).read_text(encoding="utf-8"))["files"]}
+        bad = ["%s: changed after the pack %s was made. Run Maya's setup again with --repack first" % (f, pack)
+               for f, r in zip(files, now) if any(then.get(r["name"], r).get(k) != r[k] for k in ("size", "mtime_ns"))]
+    if bad:
+        raise R.PackError(bad)
+    return now
 
 
 def check_lines(text: str, folder: pathlib.Path, g: dict) -> None:
@@ -86,8 +112,10 @@ def write_pack(pack: pathlib.Path, experts: pathlib.Path, out: pathlib.Path) -> 
     if out.exists():
         raise R.PackError(["%s: there already" % out])
     g = R.read_geometry(pack / "hy4.txt")
-    m = R.read_experts(pack / "hy4.txt", experts)
     old = (pack / "tensors.txt").read_text(encoding="utf-8").splitlines()
+    stamps = gguf_stamps(pack, old)
+    before = {f.name: stamp(f) for f in experts.glob("*.safetensors")}       # (before they are read: a later change shows)
+    m = R.read_experts(pack / "hy4.txt", experts)
     if any(x.split()[:1] in (["x"], ["e"]) for x in old):
         raise R.PackError(["%s: has EXL3 experts itself, a GGUF pack is expected" % pack])
     dropped, kept = [], []
@@ -111,6 +139,8 @@ def write_pack(pack: pathlib.Path, experts: pathlib.Path, out: pathlib.Path) -> 
             shutil.copyfile(pack / name, out / name)
     if (pack / "tokenizer").is_dir():
         shutil.copytree(pack / "tokenizer", out / "tokenizer")
+    (out / SOURCES).write_text(json.dumps({"exl3": str(experts), "files": stamps + [before[f.name] for f in files]}, indent=1),
+                               encoding="utf-8")
     (out / "tensors.txt").write_text(text, encoding="utf-8")     # (last: the file the engine looks for)
     every = [x for layer in m.layers.values() for x in layer.experts]
     return dict(k2=sorted({x.k2[0] for x in m.layers.values()}), experts=len(every), bytes=sum(x.bytes for x in every),

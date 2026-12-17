@@ -5882,6 +5882,7 @@ def pack_source(pack: Path):
     return m.group(1) if m else None
 
 
+HY4_EXL3_AGAIN = 'python tools/hy4/pack_exl3.py --pack <the GGUF model>/maya-hy4 --experts "{folder}" --out <a new folder>'
 PACK_SOURCES = "sources.json"                      # in a pack: its model files' sizes and times when it was built
 
 
@@ -5942,13 +5943,36 @@ def pack_index_files(pack: Path) -> list | None:
         lines = (pack / "tensors.txt").read_text(encoding="utf-8").splitlines()
     except OSError:
         return None
+    base = pack.parent
+    if pack_exl3_folder(pack) is not None:           # (a Hy4 pack with EXL3 experts may lie anywhere: hy4.txt names the
+        try:                                           #  folder of its GGUF files, and the engine goes by it)
+            base = next((Path(ln[len("model_dir "):].strip()) for ln in
+                         (pack / "hy4.txt").read_text(encoding="utf-8").splitlines() if ln.startswith("model_dir ")), base)
+        except OSError:
+            pass
     out = []
     for ln in lines:
         m = re.match(r"file \d+ (.+)", ln)
         if m:
             p = Path(m.group(1).strip())
-            out.append(p if p.is_absolute() else pack.parent / p)
+            out.append(p if p.is_absolute() else base / p)
     return out or None
+
+
+def pack_exl3_folder(pack: Path) -> str | None:
+    """The EXL3 model a Hy4 pack takes its routed experts from (tools/hy4/pack_exl3.py), or None."""
+    return read_json(pack / PACK_SOURCES).get("exl3")
+
+
+def hy4_exl3_why_not(pack: Path) -> tuple | None:
+    """(what is wrong, what to do) when a file of a Hy4 pack with EXL3 experts is gone or was exchanged, else None."""
+    files = pack_index_files(pack) or []
+    again = f"make the index again (it copies nothing): {HY4_EXL3_AGAIN.format(folder=pack_exl3_folder(pack), pack=pack)}"
+    for f in files:
+        if not f.is_file():
+            return f"the model's file {f.name} is missing ({f.parent})", f"put it back, or {again}"
+    why = pack_stale(pack, files)
+    return None if why is None else (f"{why}, so the answers would be wrong", again)
 
 
 def check_sha256(shards: list, quant: str | None) -> None:
@@ -8928,8 +8952,12 @@ def server_command(cfg_path: Path, a) -> tuple:
     for p in Q4S.model_files(cfg) if q4 else ():       # (its other parts, the engram table, the MTP and vision files)
         if not p.exists():
             fail(f"{cfg_path.name}: the model's file {p.name} is missing ({p.parent})", f"run {ME} --setup to repair it")
+    exl3 = config_family(cfg) == "hy4" and pack is not None and pack_exl3_folder(pack) is not None
+    if exl3 and hy4_exl3_why_not(pack) is not None:    # (--repack would build the GGUF pack: another word)
+        why, what = hy4_exl3_why_not(pack)
+        fail(f"{cfg_path.name}: {why}", what)
     # a model file changed after its pack was built (pack_stale, #155): the pack's places in it are wrong
-    if (ds4 or config_family(cfg) == "hy4") and pack is not None and (pack / PACK_SOURCES).exists():
+    if not exl3 and (ds4 or config_family(cfg) == "hy4") and pack is not None and (pack / PACK_SOURCES).exists():
         rec = {r.get("name") for r in read_json(pack / PACK_SOURCES).get("files") or []}
         files = pack_index_files(pack)                     # the files the pack's index itself reads: a shared Engram
         if files is None:                                  # set (or drafter, vision) lives beside the model folder, so

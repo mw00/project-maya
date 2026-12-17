@@ -5,6 +5,8 @@ something is wrong.
 """
 from __future__ import annotations
 
+import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -29,7 +31,9 @@ class PackExl3(unittest.TestCase):
         (self.pack / "tokenizer" / "vocab.json").write_text("{}")
         (self.pack / "engram.bin").write_bytes(b"HYE1")
         (self.pack / "vram-late.txt").write_text("this PC's\n")
-        (self.pack / "hy4.txt").write_text(self.geo.read_text() + "model_dir /models/a\n")
+        (self.pack / "hy4.txt").write_text(self.geo.read_text() + "model_dir %s\n" % self.dir)
+        for f in ("a.gguf", "b.gguf"):
+            (self.dir / f).write_bytes(b"GGUF")
         self.tensors()
 
     put = T.Exl3Read.put
@@ -68,7 +72,7 @@ class PackExl3(unittest.TestCase):
                     self.assertEqual(got[a:a + len(t[name][2])], t[name][2], name)
                     covered += len(t[name][2])
                 self.assertEqual(n, covered + 12)                                  # (three mul1 of 4 bytes)
-            self.assertEqual(sorted(p.name for p in out.iterdir()), ["engram.bin", "hy4.txt", "tensors.txt", "tokenizer"])
+            self.assertEqual(sorted(p.name for p in out.iterdir()), ["engram.bin", "hy4.txt", "sources.json", "tensors.txt", "tokenizer"])
             self.assertEqual({f.name: (f.read_bytes(), f.stat().st_mtime_ns) for f in d.iterdir()}, before)
 
     def test_an_expert_s_mul1_may_lie_anywhere(self):
@@ -131,6 +135,30 @@ class PackExl3(unittest.TestCase):
         self.refused(d, "has EXL3 experts itself")
         self.tensors()
         self.refused(d.rename(self.dir / "a b"), "a space in the path")
+
+    def test_the_files_are_remembered(self):
+        d = self.put(T.model())
+        P.write_pack(self.pack, d, self.out)
+        rec = json.loads((self.out / "sources.json").read_text())
+        files = [self.dir / "a.gguf", self.dir / "b.gguf", d / "a.safetensors", d / "b.safetensors"]   # (tensors.txt's order)
+        self.assertEqual(rec, {"exl3": str(d.resolve()), "files": [
+            {"name": f.name, "size": f.stat().st_size, "mtime_ns": f.stat().st_mtime_ns} for f in files]})
+
+    def test_a_gguf_file_exchanged_after_its_own_pack(self):
+        d, f = self.put(T.model()), self.dir / "b.gguf"
+        (self.pack / "sources.json").write_text(json.dumps({"files": [P.stamp(self.dir / x) for x in ("a.gguf", "b.gguf")]}))
+        t = f.stat().st_mtime_ns
+        os.utime(f, ns=(t, t + 10**9))                  # (same size, other date)
+        self.refused(d, "b.gguf: changed after the pack")
+        f.write_bytes(b"GGUFx")                         # (other size, same date)
+        os.utime(f, ns=(t, t))
+        self.refused(d, "b.gguf: changed after the pack")
+        f.write_bytes(b"GGUF")
+        os.utime(f, ns=(t, t))
+        P.write_pack(self.pack, d, self.out)
+        f.unlink()
+        self.out = self.out.with_name("other")
+        self.refused(d, "b.gguf: missing")
 
     def test_where_it_writes(self):
         d = self.put(T.model())
