@@ -281,6 +281,7 @@ struct Server {
         const char* finish = "length";
         const auto t0 = std::chrono::steady_clock::now();
         const size_t n = prompt.size();
+        long long drafts_off = 0, drafts_acc = 0;   // MTP / DFlash2 drafts offered and kept (DONE's fields 6 and 7)
 
         // the prefix the snapshot holds, when the new prompt starts with all of it
         size_t reuse = 0;
@@ -447,6 +448,10 @@ struct Server {
                     hk.pick = pick_one;
                     hk.emit = [&](int32_t t) { return !bad && on_token(t); };
                     hk.left = [&] { return max_new - produced; };
+                    hk.drafts = [&](int offered, int kept) {
+                        drafts_off += offered;
+                        drafts_acc += std::min(kept, offered);
+                    };
                     if (model.has_dflash() && spec_req != 1) {   // DFlash2 drafts, a verify window checks
                         const int n_max = std::min(15, spec_req >= 2 ? spec_req - 1 : model.dflash_block() - 1);
                         const Drafter df = [&](int32_t tok, int64_t, int n, std::vector<int32_t>& d, std::string& er) {
@@ -496,9 +501,10 @@ struct Server {
             cached.insert(cached.end(), emitted.begin(), emitted.end() - 1);
             cached_img = img_prefix_hash((int64_t) cached.size());
         }
-        std::printf("DONE %lld %zu %.1f %.1f %s 0 0 %zu 0 0\n", (long long) produced, n,
+        std::printf("DONE %lld %zu %.1f %.1f %s %lld %lld %zu 0 0\n", (long long) produced, n,
                     std::chrono::duration<double, std::milli>(t1 - t0).count(),
-                    std::chrono::duration<double, std::milli>(t2 - t1).count(), finish, reuse);
+                    std::chrono::duration<double, std::milli>(t2 - t1).count(), finish, drafts_acc, drafts_off,
+                    reuse);
         std::fflush(stdout);
         if (const size_t grown = model.grow_pool()) {   // memory freed since the start: more experts stay resident
             std::fprintf(stderr, "maya-metal: the expert pool grew by %.1f GB to %.1f GB\n", grown / 1e9,
