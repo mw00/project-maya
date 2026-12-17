@@ -2950,11 +2950,14 @@ struct Model::Impl {
     // conversation asks (set_ablate): a pass of one conversation by its setting, a multi pass's rows (wp.nrow) each by
     // their own - a run of rows of one setting at a time; the kernel is a block a row, so a row comes out the same
     // whatever else the launch holds, and a row left out is not touched
-    void ablate(const Dev& d, float* y, int T, const WinPlan& wp, cudaStream_t s) const {
+    void ablate(const Dev& d, float* y, int T, const WinPlan& wp, cudaStream_t s, int mi) const {
         if (d.abl_r == nullptr || abl_on.empty()) return;
         if (wp.nrow <= 0 || wp.nrow != T) {
             if (!abl_on[(size_t) abl_seq()]) return;
-            if (maya::ablcap::on()) return maya::ablcap::put(y, T, g.dim, s);   // (a fitting run: read out)
+            if (maya::ablcap::on()) {   // (a fitting run: read out; in a TP group, only the lead captures)
+                if (mi == 0) maya::ablcap::put(y, T, g.dim, s);
+                return;
+            }
             project_out(y, d.abl_r, abl_scale, g.dim, T, s);
             return;
         }
@@ -21730,7 +21733,7 @@ struct Model::Impl {
             CK(cudaStreamWaitEvent(s, c.ar_done, 0));
         } else if (nm > 1)
             chunk_allreduce(d, c, ab, mi, T * D, s);
-        ablate(d, c.acc, T, wp, s);
+        ablate(d, c.acc, T, wp, s, mi);
         hc_post_inplace(c.acc, c.h, c.a_post, c.a_comb, D, H, T, s);
         prof_mark(d, 1, true);
         kick(s);   // (the attention submitted while the host queues the routing)
@@ -21899,7 +21902,7 @@ struct Model::Impl {
                 if (flow_ar_dma && nm > 2) chunk_allreduce(d, c, ab, mi, T * D, s);
                 else allreduce(c.acc, T * D, ab, mi, ++c.arb_seq, d.xcnt, s);
             }
-            ablate(d, c.acc, T, wp, s);
+            ablate(d, c.acc, T, wp, s, mi);
             hc_post_inplace(c.acc, c.h, c.f_post, c.f_comb, D, H, T, s);
             CK(cudaMemcpyAsync(c.pre, c.f_pre, (size_t) T * 8 * 4, cudaMemcpyDeviceToDevice, s));
             prof_mark(d, 3, true);
@@ -21944,7 +21947,7 @@ struct Model::Impl {
         if (hp_ran && !hp_join(*stage, d, c, T, err)) return false;
         if (xsum) moe_x_finish(c.acc, c.acc64, (size_t) T * D, s);
         if (nm > 1) chunk_allreduce(d, c, ab, mi, T * D, s);
-        ablate(d, c.acc, T, wp, s);
+        ablate(d, c.acc, T, wp, s, mi);
         hc_post_inplace(c.acc, c.h, c.f_post, c.f_comb, D, H, T, s);
         if (acc_dump != nullptr) {
             std::vector<float> av((size_t) T * (size_t) D);
@@ -26987,7 +26990,7 @@ struct Model::Impl {
                 window_allreduce(d, d.ao, T * D, mi, ag, s);
         }
         if (hs) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
-        ablate(d, d.ao, T, wp, s);
+        ablate(d, d.ao, T, wp, s, mi);
         if (!ap) hc_post(d.ao, d.h, d.a_post, d.a_comb, D, H, T, d.h2, s);
         std::swap(d.h, d.h2);
         if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, 1000 + l.il, p0, T);   // (DS4_DUMP_L: after the attention)
@@ -27288,7 +27291,7 @@ struct Model::Impl {
             }
             if (late && !lp) add_part_rows(d.moe_out, T, D, resps[slot].part[0], kMaxDim, resps[slot].cpu, s);
             if (hs) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
-            ablate(d, d.moe_out, T, wp, s);
+            ablate(d, d.moe_out, T, wp, s, mi);
             if (!lp) hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
             std::swap(d.h, d.h2);
             if (acc_dump != nullptr) {
@@ -27422,7 +27425,7 @@ struct Model::Impl {
         }
         combine(d.ed, ents.empty() ? nullptr : d.cpu_part, d.sh_out, cm, T, D, d.moe_out, s);
         if (hs) CK(cudaStreamWaitEvent(s, d.hc_done, 0));
-        ablate(d, d.moe_out, T, wp, s);
+        ablate(d, d.moe_out, T, wp, s, mi);
         hc_post(d.moe_out, d.h, d.f_post, d.f_comb, D, H, T, d.h2, s);
         std::swap(d.h, d.h2);
         if (acc_dump != nullptr) {
