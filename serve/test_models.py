@@ -1155,21 +1155,31 @@ class Settings(unittest.TestCase):
         M._trained.clear()
 
     def test_installs_the_setup_no_longer_lists_are_still_listed(self):
-        """v1.1.34: unsloth's UD-Q4_K_XL (gguf-q4) and GLM's EXL3-sc_4.10bpw are out of the setup's pickers; a config of
-        either is listed, shown and settable on the Models page as before."""
+        """Unlisted 1017 third-party GGUFs and GLM's EXL3-sc_4.10bpw are out of the setup's pickers; existing configs
+        of them remain listed, shown and settable on the Models page as before."""
         g = glm_cfg(self.d, name="maya-exl3-sc_4.10bpw.json",
                     installer={"models_dir": str(self.d), "quant": "EXL3-sc_4.10bpw", "written": "2026-10-20 09:00"})
-        ds = ds4_cfg(self.d, name="maya-gguf-q4.json", quant="gguf-q4")
+        ds_cases = [("maya-gguf-q4.json", "gguf-q4", "UD-Q4_K_XL", "DeepSeek V4.1 · UD-Q4_K_XL"),
+                    ("maya-gguf-q8.json", "gguf-q8", "UD-Q8_K_XL", "DeepSeek V4.1 · UD-Q8_K_XL"),
+                    ("maya-gguf-iq1_m.json", "gguf-iq1_m", "UD-IQ1_M", "DeepSeek V4.1 · UD-IQ1_M"),
+                    ("maya-abliterated-128g.json", "abliterated-128g", "orcarouter Abliterated Mix-128G",
+                     "DeepSeek V4.1 · orcarouter Abliterated Mix-128G"),
+                    ("maya-abliterated-256g.json", "abliterated-256g", "orcarouter Abliterated Mix-256G",
+                     "DeepSeek V4.1 · orcarouter Abliterated Mix-256G")]
+        ds_paths = [ds4_cfg(self.d, name=n, quant=q) for n, q, _, _ in ds_cases]
         with mock.patch.object(M, "machine_gpus", return_value=[]):
             out = M.listing(self.d, None)
         by = {m["file"]: m for m in out["models"]}
-        self.assertEqual(by[ds.name]["quant"], "UD-Q4_K_XL")
         self.assertEqual(by[g.name]["quant"], "EXL3-sc_4.10bpw")
-        self.assertTrue(by[ds.name]["ok"] and by[g.name]["ok"])
-        cfg = M.read(ds)
-        self.assertEqual(M.settings_of(cfg)["context"], 65536)
-        self.assertEqual(M.apply(cfg, {"context": 131072})["args"][cfg["args"].index("--max-context") + 1], "131072")
-        self.assertEqual(M.maya_quants.config_label(cfg), "DeepSeek V4.1 · UD-Q4_K_XL")
+        self.assertTrue(by[g.name]["ok"])
+        for (name, _, want_q, want_label), p in zip(ds_cases, ds_paths):
+            self.assertEqual(by[name]["quant"], want_q)
+            self.assertTrue(by[name]["ok"])
+            cfg = M.read(p)
+            self.assertEqual(M.settings_of(cfg)["context"], 65536)
+            self.assertEqual(M.apply(cfg, {"context": 131072})["args"][cfg["args"].index("--max-context") + 1], "131072")
+            self.assertEqual(M.maya_quants.config_label(cfg), want_label)
+            self.assertIsNotNone(M.maya_quants.retired_notice(cfg))
 
     def test_the_qwen_models_label(self):
         """The CYBER-FROST config's quant shows as Q5_K_M beside the model's name the page writes from model_name; the

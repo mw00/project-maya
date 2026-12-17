@@ -26,17 +26,20 @@ PROGRESS = re.compile(r"([\d.]+) / ([\d.]+) GB(?: \((\d+)%\))?(?: · ([\d.]+) MB
 
 # The other files the setup offers, each asked for by its own flag (maya.py: --ds4-quant, --mm3-quant, a GLM download
 # by its name): (catalog id, family, the setup's key, who made them).  The Models page lists them under "Other quants".
-# Left out as the setup's own list leaves them out: DeepSeek's UD-Q4_K_XL (maya.DS4_BY_HAND) and GLM's
-# EXL3-sc_4.10bpw (maya.MODELS_BY_HAND) - a command line still takes them.
-DS4_OTHER = (("exl3-2.25", "turboderp"), ("exl3", "LibertAIDAI"), ("exl3-3.5", "LibertAIDAI"), ("gguf-q8", "unsloth"),
-             ("gguf-iq1_s", "unsloth"), ("gguf-iq1_m", "unsloth"), ("gguf-iq2_xxs", "unsloth"), ("gguf-q2_k_xl", "unsloth"),
-             ("gguf-iq3_xxs", "unsloth"), ("gguf-iq3_s", "unsloth"), ("gguf-q3_k_xl", "unsloth"),
-             ("abliterated-128g", "orcarouter"), ("abliterated-256g", "orcarouter"),
+# Left out of /api/catalog as the setup's picker leaves them out: other publishers' DeepSeek-V4.1-Flash-1017 GGUFs
+# (maya.DS4_1017_RETIRED: unsloth's 1017 UD GGUFs and orcarouter's abliterated Mix-128G / Mix-256G) and GLM's
+# EXL3-sc_4.10bpw (maya.MODELS_BY_HAND).  /api/pull still accepts DS4_MANUAL when asked for by exact id.
+DS4_OTHER = (("exl3-2.25", "turboderp"), ("exl3", "LibertAIDAI"), ("exl3-3.5", "LibertAIDAI"),
              # (unsloth's GGUFs of DeepSeek-V4.1-Flash-1214, Maya's n-gram tables, drafter and vision with them:
              #  maya.DS4_1214_UD - the ids the setup's own, maya_quants.DS4_1214_UD_QUANTS)
              *((f"1214-gguf-{k}", "unsloth") for k in ("iq1_s", "iq1_m", "iq2_xxs", "q2_k_xl", "iq3_xxs", "iq3_s",
                                                          "q3_k_xl", "q4", "q8")))   # (all nine, smallest first:
                                                                                      #  maya.DS4_1214_UD_LISTED)
+DS4_MANUAL = (("gguf-q8", "unsloth"), ("gguf-q4", "unsloth"),
+              ("gguf-iq1_s", "unsloth"), ("gguf-iq1_m", "unsloth"), ("gguf-iq2_xxs", "unsloth"),
+              ("gguf-q2_k_xl", "unsloth"), ("gguf-iq3_xxs", "unsloth"), ("gguf-iq3_s", "unsloth"),
+              ("gguf-q3_k_xl", "unsloth"),
+              ("abliterated-128g", "orcarouter"), ("abliterated-256g", "orcarouter"))
 GLM_EXL3 = ("EXL3-3.05bpw", "EXL3-4.05bpw")
 # (Qwen3.8-Flash-Next itself: unsloth's UD-IQ2_XS only - its other UD quants run on the same code but are not listed;
 #  the setup id: maya_quants.QWEN_UD_IDS[0])
@@ -55,7 +58,9 @@ DS4_1214_SECTION = "deepseek-1214"
 OTHER = tuple([(Q.setup_id("deepseek", k) if k in Q.DS4_1214_QUANTS else f"deepseek-{k}", "deepseek", k, by)
                for k, by in DS4_OTHER] + [("minimax-exl3", "minimax", "exl3", "Mia-AiLab")] +
               [(f"glm-{k.lower()}", "glm", k, "turboderp") for k in GLM_EXL3] + list(QWEN_OTHER) + list(IK2_OTHER))
-GATED = ("abliterated-128g", "abliterated-256g")     # (orcarouter's repo is gated: the setup sends the user's HF token)
+MANUAL_OTHER = tuple((Q.setup_id("deepseek", k) if k in Q.DS4_1214_QUANTS else f"deepseek-{k}", "deepseek", k, by)
+                     for k, by in DS4_MANUAL)
+GATED = ()                                           # (no gated repos currently listed in OTHER)
 EXL3_MIN_CC = 70                                     # (maya.DS4_MIN_CC / mm3_min_cc: the EXL3 quants from V100 on)
 QWEN_MIN_CC = 70                                     # (maya.QWEN_MIN_CC: the Qwen path from V100 on)
 IK2_MIN_CC = 70                                      # (maya.IK2_MIN_CC: maya-ik2's kernels, V100 / RTX 20 on)
@@ -405,7 +410,7 @@ def _glm_sizes() -> dict:
 def setup_command(model_id: str, cfg: dict | None) -> list:
     """The setup run that downloads `model_id` the way this install was set up (its models folder and backend)."""
     inst = (cfg or {}).get("installer") or {}
-    other = next(((fam, key) for i, fam, key, _ in OTHER if i == model_id), None)
+    other = next(((fam, key) for i, fam, key, _ in (*OTHER, *MANUAL_OTHER) if i == model_id), None)
     if other is None:
         which = ["--model", model_id]
     elif other[0] == "glm":                            # (a GLM download by its name)
@@ -505,9 +510,12 @@ class Puller:
 
     def start(self, ident: str, cfg: dict | None) -> Pull:
         known = {c["id"] for c in catalog(self.root, {}, cfg, other_sizes={})}
+        backend = (cfg or {}).get("backend") or "cuda"
+        ccs = _nvidia_ccs(backend)
+        manual = {i for i, fam, key, _ in MANUAL_OTHER if _offered(fam, key, backend, ccs)}
         ident = str(ident or "").strip().lower()
         ident = ident.removesuffix(":latest")
-        if ident not in known:
+        if ident not in known and ident not in manual:
             raise ValueError(f"{ident!r} is not in Maya's catalog (GET /api/catalog lists the ids)")
         with self._lock:
             if self.current is not None and self.current.active():

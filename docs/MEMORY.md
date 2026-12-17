@@ -28,16 +28,11 @@ experimental RX 9060 XT (`gfx1200`), RX 6700 XT (`gfx1031`), RX 6800 / 6900 (`gf
 | | EXL3 4.05 bpw (turboderp) | 165 | ~173 | **192** | NVIDIA, AMD |
 | **GLM-5.3 (744B)**, text only | Maya-XS | 170 | ~176 | **192** | NVIDIA (V100 and newer), AMD |
 | | UD-IQ2_M (unsloth) | 239 | ~245 | **256** | NVIDIA (V100 and newer), AMD |
-| **DeepSeek-V4.1-Flash** | Maya-XS | 277 ¹ | 121 | **128** | NVIDIA, AMD |
+| **DeepSeek-V4.1-Flash-1017** | Maya-XS | 277 ¹ | 121 | **128** | NVIDIA, AMD |
 | | Maya-S (default) | 340 ¹ | 186 | **224** | NVIDIA, AMD |
-| | UD-IQ1_M (unsloth) | 301 ¹ | 140 | **160** | NVIDIA, AMD |
-| | UD-IQ3_S (unsloth) | 424 ¹ | 263 | **288** | NVIDIA, AMD |
-| | UD-Q8_K_XL (unsloth) | ~470 ¹ | ~306 | **384** | NVIDIA, AMD |
 | | EXL3 2.25 bpw (turboderp) | 362 ¹ | 160 | **192** | NVIDIA, AMD (x86-64) |
 | | EXL3 2.9 bpw (LibertAIDAI) | 414 ¹ | 230 | **256** | NVIDIA, AMD (x86-64) |
 | | EXL3 3.5 bpw (LibertAIDAI) | 461 ¹ | 280 | **320** | NVIDIA, AMD (x86-64) |
-| | Abliterated Mix-128G (orcarouter) | 275 ¹ | 114 | **128** | NVIDIA, AMD |
-| | Abliterated Mix-256G (orcarouter) | 397 ¹ | 236 | **256** | NVIDIA, AMD |
 | **DeepSeek-V4.1-Flash-1214** | Maya-XS | 283 ¹ | 121 | **128** | NVIDIA, AMD, Intel Arc (experimental) |
 |  | Maya-S | 316 ¹ | 154 | **192** | NVIDIA, AMD |
 |  | UD-IQ1_S (unsloth) | 284 ¹ | 123 | **160** | NVIDIA, AMD |

@@ -627,27 +627,31 @@ class Calibrate(unittest.TestCase):
 
 class Gguf(unittest.TestCase):
     def test_q4_is_chosen_by_hand_not_listed(self):
-        """v1.1.34: unsloth's UD-Q4_K_XL is not in the setup's list (maya.DS4_BY_HAND); --ds4-quant gguf-q4 takes it as
-        before, and a PC that has it set up lists it as its default (a setup again, --yes included, keeps the model)."""
+        """unsloth's 1017 GGUFs (UD-Q4_K_XL and UD-Q8_K_XL included) are unlisted from the setup picker
+        (DS4_1017_RETIRED); explicit --ds4-quant still works with a notice, and a PC that has one set up keeps it as
+        its default."""
         self.assertEqual(maya.DS4_BY_HAND, ("gguf-q4",))
         self.assertIn("gguf-q4", maya.DS4_QUANTS)
-        rows = []
+        self.assertIn("gguf-q4", maya.DS4_1017_RETIRED)
+        self.assertIn("gguf-q8", maya.DS4_1017_RETIRED)
+        rows, warns = [], []
 
         def pick(title, intro, opts, default, yes, *x):
             rows.extend(o[0] for o in opts)
             return default
         with patch.object(maya.S, "gpus", return_value=[{"arch": 86}]), patch.object(maya, "choose", pick), \
-                patch.object(maya.S, "UI", None):
+                patch.object(maya.S, "UI", None), patch.object(maya, "warn", warns.append):
             self.assertNotEqual(maya.choose_ds4_quant(args(), {}), "gguf-q4")
-            self.assertTrue(any(r.startswith("DeepSeek V4.1 · UD-Q8_K_XL (467 GB)") for r in rows), rows)
+            self.assertFalse(any("UD-Q8_K_XL" in r for r in rows), rows)
             self.assertFalse(any("UD-Q4_K_XL" in r for r in rows), rows)
-            self.assertEqual(maya.DS4_DEFAULT_QUANT, "gguf-q8")                  # (the default stays a listed one)
+            self.assertEqual(maya.DS4_DEFAULT_QUANT, "exl3")                     # (the fallback default stays listed)
             rows.clear()
             self.assertEqual(maya.choose_ds4_quant(args(), {"installer": {"ds4_quant": "gguf-q4"}}), "gguf-q4")
             self.assertTrue(any(r.startswith("DeepSeek V4.1 · UD-Q4_K_XL (459 GB)") for r in rows), rows)
             rows.clear()
             self.assertEqual(maya.choose_ds4_quant(args(ds4_quant="gguf-q4"), {}), "gguf-q4")   # (by hand: no menu)
             self.assertEqual(rows, [])
+            self.assertTrue(any("not in the picker any more; added because you asked for it by name" in w for w in warns), warns)
         m = maya.ds4_gguf_model("gguf-q4")
         self.assertEqual((m["format"], m["folder"]), ("ds4-gguf", "UD-Q4_K_XL"))   # (it downloads and packs as before)
 
@@ -696,11 +700,9 @@ class Gguf(unittest.TestCase):
             rows.extend(o[0] for o in opts)
             return default
         with patch.object(maya.S, "gpus", return_value=[{"arch": 86}]), patch.object(maya, "choose", pick), \
-                patch.object(maya.S, "UI", None):
+                patch.object(maya.S, "UI", None), patch.object(maya, "warn", lambda *a: None):
             maya.choose_ds4_quant(args(), {})
-            self.assertFalse(any(x in r for r in rows for x in ("UD-IQ1_S", "UD-IQ2", "UD-IQ3_XXS", "UD-Q2", "UD-Q3")), rows)
-            self.assertEqual(sum("UD-IQ3_S" in r for r in rows), 1)   # (UD-IQ3_S and UD-IQ1_M: the listed ones)
-            self.assertEqual(sum("UD-IQ1_M" in r for r in rows), 1)
+            self.assertFalse(any(x in r for r in rows for x in ("UD-IQ1_S", "UD-IQ1_M", "UD-IQ2", "UD-IQ3", "UD-Q2", "UD-Q3", "UD-Q4", "UD-Q8")), rows)
             rows.clear()
             self.assertEqual(maya.choose_ds4_quant(args(), {"installer": {"ds4_quant": "gguf-iq1_s"}}), "gguf-iq1_s")
             self.assertTrue(any(r.startswith("DeepSeek V4.1 · UD-IQ1_S (284 GB)") for r in rows), rows)
@@ -709,7 +711,7 @@ class Gguf(unittest.TestCase):
             self.assertEqual(rows, [])
 
     def test_iq1_m_listed(self):
-        """UD-IQ1_M is a listed choice before UD-IQ3_S, on its own facts (no comparison with Maya-XS)."""
+        """UD-IQ1_M is unlisted for fresh installs (DS4_1017_RETIRED) and kept in the list only for an existing install."""
         rows = []
 
         def pick(title, intro, opts, default, yes, *x):
@@ -719,18 +721,16 @@ class Gguf(unittest.TestCase):
         with patch.object(maya.S, "gpus", return_value=[{"arch": 86}]), patch.object(maya, "choose", pick), \
                 patch.object(maya.S, "UI", None), patch.object(maya, "ds4_maya_published", pub):
             maya.choose_ds4_quant(args(), {})
+            self.assertFalse(any("UD-IQ1_M" in r[0] for r in rows), rows)
+            rows.clear()
+            self.assertEqual(maya.choose_ds4_quant(args(), {"installer": {"ds4_quant": "gguf-iq1_m"}}), "gguf-iq1_m")
         names = [r[0] for r in rows]
         i = next(j for j, n in enumerate(names) if "UD-IQ1_M" in n)
-        self.assertIn("UD-IQ3_S", names[i + 1])
         self.assertIn("(301 GB)", names[i])
-        for part in ("KLD 0.198", "90.3%", "140 GB", "110 GB", "150 GB"):
-            self.assertIn(part, rows[i][1])
         self.assertNotIn("better", rows[i][1])
 
-
     def test_iq3_s_listed(self):
-        """UD-IQ3_S is a listed choice, between Maya-S and the Q8, with its quality and the memory it wants; the other six
-        UD quants stay by hand."""
+        """UD-IQ3_S is unlisted for fresh installs (DS4_1017_RETIRED) and kept in the list only for an existing install."""
         rows = []
 
         def pick(title, intro, opts, default, yes, *x):
@@ -739,13 +739,13 @@ class Gguf(unittest.TestCase):
         with patch.object(maya.S, "gpus", return_value=[{"arch": 86}]), patch.object(maya, "choose", pick), \
                 patch.object(maya.S, "UI", None), patch.object(maya, "ds4_maya_published", lambda k: k == "maya-s"):
             maya.choose_ds4_quant(args(), {})
+            self.assertFalse(any("UD-IQ3_S" in r[0] for r in rows), rows)
+            rows.clear()
+            self.assertEqual(maya.choose_ds4_quant(args(), {"installer": {"ds4_quant": "gguf-iq3_s"}}), "gguf-iq3_s")
         names = [r[0] for r in rows]
         i = next(j for j, n in enumerate(names) if "UD-IQ3_S" in n)
         self.assertTrue(names[0].startswith("DeepSeek V4.1 · Maya-S"))
-        self.assertIn("UD-Q8_K_XL", names[i + 1])
         self.assertIn("(424 GB)", names[i])
-        for part in ("KLD 0.061 vs Q8's 0.047", "Maya-S 0.119", "262 GB", "161 GB", "270 GB or more"):
-            self.assertIn(part, rows[i][1])
         self.assertEqual(maya.ds4_memory_gb("gguf-iq3_s"), 263)
 
     def test_free_space_per_disk(self):
@@ -1174,20 +1174,20 @@ class Abliterated(unittest.TestCase):
             rows.extend(o[0] for o in opts)
             tags.extend(o[1] for o in opts)
             return default
-        with patch.object(maya, "say", lambda *a: None), patch.object(maya.S, "UI", None), \
+        with patch.object(maya, "say", lambda *a: None), patch.object(maya, "warn", lambda *a: None), \
+                patch.object(maya.S, "UI", None), \
                 patch.object(maya.S, "gpus", return_value=[{"arch": 86, "vram_gb": 24}]), patch.object(maya, "choose", pick):
-            for ram, want in ((128, "abliterated-128g"), (256, "abliterated-256g")):   # (VRAM + RAM: the one that fits)
+            for ram, want in ((128, "abliterated-128g"), (256, "abliterated-256g")):   # (explicit --ds4-quant still works)
                 with patch.object(maya, "mem_gb", return_value=(ram, ram)):
                     self.assertEqual(maya.choose_ds4_quant(args(ds4_quant="abliterated"), {}), want)
-            with patch.object(maya, "mem_gb", return_value=(128, 128)):   # (24 + 128 GB: Maya-S's 186 GB would read
-                self.assertEqual(maya.choose_ds4_quant(args(ds4_quant=None), {}), "maya-xs")   # from the SSD; offered, not the default)
-            maya_rows = [r for r in rows if "Maya-" in r]
-            i = rows.index("DeepSeek V4.1 · orcarouter Abliterated Mix-128G (275 GB)")   # (the n-gram tables included)
-            self.assertEqual(rows[i + 1], "DeepSeek V4.1 · orcarouter Abliterated Mix-256G (397 GB)")
-            self.assertEqual(rows[:i], maya_rows)                                   # (right below the Maya quants)
-            self.assertEqual(tags[i], "abliterated: fits this PC")
+            with patch.object(maya, "mem_gb", return_value=(128, 128)):
+                self.assertEqual(maya.choose_ds4_quant(args(ds4_quant=None), {}), "maya-xs")
+            self.assertFalse(any("Abliterated" in r for r in rows), rows)
+            self.assertNotIn("abliterated: fits this PC", tags)
+            rows.clear()
             self.assertEqual(maya.choose_ds4_quant(args(ds4_quant=None), {"installer": {"ds4_quant": "abliterated-256g"}}),
                              "abliterated-256g")
+            self.assertIn("DeepSeek V4.1 · orcarouter Abliterated Mix-256G (397 GB)", rows)
         self.assertEqual(maya.ds4_dir(args(), Path("/models"), {}, "abliterated-256g"),
                          Path("/models") / "DeepSeek-V4.1-Flash-1017-abliterated-GGUF" / "Mix-256G")
         root = Path(tempfile.mkdtemp())
@@ -2026,6 +2026,78 @@ class TwoSizes(unittest.TestCase):
                      "Engram/tables-q6_k.gguf"):
             self.assertTrue((self.base / keep).exists(), keep)
         self.assertEqual(self.setup("maya-s"), s)                          # (set up again: still its own config)
+
+
+class Unlisted1017ThirdParty(unittest.TestCase):
+    """Third-party 1017 GGUFs are unlisted from the setup picker and Models page, while explicit --ds4-quant,
+    --import-model and existing configs keep working with one plain notice."""
+
+    def test_manifest_marks_listed_false_and_keeps_pins(self):
+        man = maya.read_json(maya.DS4_GGUF_MANIFEST)
+        for name, entry in man["quants"].items():
+            self.assertIs(entry.get("listed"), False, name)
+            self.assertTrue(entry.get("files"), name)
+        ab = man["abliterated"]
+        self.assertIs(ab.get("listed"), False)
+        for name, entry in ab["quants"].items():
+            self.assertIs(entry.get("listed"), False, name)
+            self.assertTrue(entry.get("files"), name)
+
+    def test_explicit_ds4_quant_proceeds_with_notice(self):
+        for q in ("gguf-q8", "gguf-q4", "gguf-iq1_m", "abliterated-128g", "abliterated-256g"):
+            warns = []
+            with patch.object(maya, "warn", warns.append):
+                self.assertEqual(maya.choose_ds4_quant(args(ds4_quant=q), {}), q)
+            self.assertEqual(len(warns), 1, (q, warns))
+            self.assertIn("not in the picker any more; added because you asked for it by name", warns[0])
+        warns = []
+        with patch.object(maya, "warn", warns.append), patch.object(maya, "mem_gb", return_value=(128, 128)), \
+                patch.object(maya.S, "gpus", return_value=[{"arch": 86, "vram_gb": 24}]):
+            self.assertEqual(maya.choose_ds4_quant(args(ds4_quant="abliterated"), {}), "abliterated-128g")
+        self.assertEqual(len(warns), 1)
+        self.assertIn("not in the picker any more; added because you asked for it by name", warns[0])
+
+    def test_model_option_accepts_hidden_and_hides_from_errors(self):
+        for q in ("gguf-q8", "gguf-iq1_m", "abliterated", "abliterated-128g"):
+            self.assertIsNone(maya.model_option(SimpleNamespace(model=maya.DS4, ds4_quant=q)))
+        err = maya.model_option(SimpleNamespace(model=maya.DS4, ds4_quant="nope"))
+        self.assertIsNotNone(err)
+        offered = [x.strip() for x in err.split("one of ", 1)[1].split(",")]
+        for hidden in ("gguf-q8", "gguf-iq1_m", "abliterated-128g"):
+            self.assertNotIn(hidden, offered)
+        self.assertIn("maya-s", offered)
+
+    def test_import_catalog_keeps_unlisted_1017(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        labels = {e["label"] for e in maya.import_catalog(tmp)}
+        self.assertIn("DeepSeek-V4.1-Flash-1017-GGUF/UD-Q8_K_XL", labels)
+        self.assertIn("DeepSeek-V4.1-Flash-1017-abliterated-GGUF/Mix-128G", labels)
+
+    def test_existing_start_prints_notice_once_and_non_retired_silent(self):
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        (tmp / "maya-ds4").write_bytes(b"")
+        (tmp / "p").mkdir()
+        (tmp / "tok").mkdir()
+        (tmp / "tok" / "vocab.json").write_text("{}", encoding="utf-8")
+        cfg_p = tmp / "maya-ds4.json"
+        cfg = {"exe": str(tmp / "maya-ds4"), "args": ["--pack", str(tmp / "p")], "tokenizer": str(tmp / "tok"),
+               "model_name": maya.DS4_MODEL_NAME,
+               "installer": {"family": "deepseek", "ds4_quant": "gguf-q8"}}
+        cfg_p.write_text(json.dumps(cfg), encoding="utf-8")
+        said = []
+        a = SimpleNamespace(port=None, host=None, api_key=None, no_open=True, no_web=False, gpus=None, gpu=None,
+                            context=None, parallel=None, env=[], thinking=None, vram_reserve_mib=None,
+                            mmap_experts=None, fast_prefill=None, mixed_gpus=None, drafting=None)
+        with patch.object(maya, "say", lambda *x: said.append(" ".join(map(str, x)))), patch.object(maya.S, "UI", None), \
+                patch.object(maya, "unattended_start", return_value="test"), \
+                patch.object(maya, "q4x_config_migrate", side_effect=lambda p, c: c):
+            _, env, _ = maya.server_command(cfg_p, a)
+        self.assertEqual(env.get("MAYA_DS4_RETIRED_NOTED"), "1")
+        self.assertTrue(any("no longer listed in the setup picker or the Models page" in s for s in said), said)
+        for keep in ("maya-s", "maya-xs", "exl3", "1214-maya-xs", "1214-maya-s"):
+            self.assertIsNone(maya.Q.retired_notice({"installer": {"family": "deepseek", "ds4_quant": keep}}))
 
 
 if __name__ == "__main__":
