@@ -249,4 +249,59 @@ inline const char* copy_pin_skip_line(CopyPinDecision d) {
     return "ds4: copied-expert pin off (DS4_COPY_PIN=0); the prompt path stages them";
 }
 
+// ---- GGUF tensor-parallel expert FFN alignment (#1815): the tiled prompt kernels (BN = 64 in ds4_gguf.cu and
+// ds4_iq.cu) require every TP member's FFN slice to be a positive multiple of kGgufExpertTile (64 columns) as well as
+// a multiple of the expert block size `blk` (32 for MXFP4 / IQ4_NL, 256 for IQ1..Q4_K).
+constexpr int kGgufExpertTile = 64;
+
+inline bool gguf_tp_splitb_ok(int n_ff, int blk, int tp, int* bad_slice = nullptr) {
+    if (bad_slice) *bad_slice = 0;
+    if (tp <= 1) return true;
+    if (n_ff <= 0 || blk <= 0 || n_ff % blk != 0) return false;
+    const int b = n_ff / blk;
+    if (b < tp) return false;
+    const int q = b / tp, r = b % tp;
+    const int lo = q * blk;
+    const int hi = (q + 1) * blk;
+    if (lo <= 0 || lo % kGgufExpertTile != 0) {
+        if (bad_slice) *bad_slice = lo;
+        return false;
+    }
+    if (r != 0 && hi % kGgufExpertTile != 0) {
+        if (bad_slice) *bad_slice = hi;
+        return false;
+    }
+    return true;
+}
+
+inline bool gguf_tp_shares_ok(int n_ff, int blk, const int* weights, int n_weights, int* bad_slice = nullptr) {
+    if (bad_slice) *bad_slice = 0;
+    if (n_ff <= 0 || blk <= 0 || weights == nullptr || n_weights <= 0) return false;
+    int sum = 0;
+    for (int j = 0; j < n_weights; ++j) {
+        if (weights[j] <= 0) return false;
+        sum += weights[j];
+    }
+    if (sum <= 0 || n_ff % sum != 0) return false;
+    const int unit = n_ff / sum;
+    if (unit % blk != 0) return false;
+    for (int j = 0; j < n_weights; ++j) {
+        const int slice = unit * weights[j];
+        if (slice <= 0 || slice % kGgufExpertTile != 0) {
+            if (bad_slice) *bad_slice = slice;
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool gguf_tp_ff_fits(int n_ff, int blk, int w, bool uneven, bool has_matching_shares = false,
+                            int* bad_slice = nullptr) {
+    if (bad_slice) *bad_slice = 0;
+    if (w <= 1) return true;
+    if (!uneven) return n_ff % w == 0 && (n_ff / w) % blk == 0 && (n_ff / w) % 128 == 0;
+    if (has_matching_shares) return n_ff > 0 && blk > 0 && n_ff % blk == 0 && n_ff / blk >= w;
+    return gguf_tp_splitb_ok(n_ff, blk, w, bad_slice);
+}
+
 }  // namespace maya::ds4

@@ -4539,19 +4539,32 @@ struct Model::Impl {
                 const char* e = std::getenv("DS4_TP_UNEVEN_HEADS");
                 return e != nullptr && std::atoi(e) != 0;
             }();
+            auto has_shares_for = [&](int w) {
+                for (const auto& pats : tp_shares())
+                    for (const auto& p : pats)
+                        if ((int) p.size() == w) return true;
+                return false;
+            };
             // why the width as asked for does not fit, if it does not: the experts' blocks (or, with UNEVEN, whole
-            // blocks fewer than members) and the heads - the reason a width below it is taken instead
+            // blocks fewer than members or a member slice not a multiple of the 64-column expert tile) and the heads
             std::string tp_why;
-            if (uneven ? g.ff / blk < tp : (g.ff % tp != 0 || (g.ff / tp) % blk != 0 || (g.ff / tp) % 128 != 0))
-                tp_why = uneven ? "n_ff " + std::to_string(g.ff) + " has " + std::to_string(g.ff / blk) + " whole " +
-                                      std::to_string(blk) + "-value blocks, fewer than members"
-                                : "the experts' " + std::to_string(blk) + "-value blocks split n_ff " +
-                                      std::to_string(g.ff) + " no other way";
+            int bad_slice = 0;
+            if (!maya::ds4::gguf_tp_ff_fits(g.ff, blk, tp, uneven, has_shares_for(tp), &bad_slice))
+                tp_why = !uneven
+                             ? "the experts' " + std::to_string(blk) + "-value blocks split n_ff " +
+                                   std::to_string(g.ff) + " no other way"
+                             : (bad_slice > 0
+                                    ? "member n_ff " + std::to_string(bad_slice) +
+                                          " is not a multiple of the " +
+                                          std::to_string(maya::ds4::kGgufExpertTile) + "-column expert kernel tile (BN = " +
+                                          std::to_string(maya::ds4::kGgufExpertTile) + ")"
+                                    : "n_ff " + std::to_string(g.ff) + " has " + std::to_string(g.ff / blk) +
+                                          " whole " + std::to_string(blk) + "-value blocks, fewer than members");
             if (!uneven_heads && (g.heads % tp != 0 || g.o_groups % tp != 0))
                 tp_why += (tp_why.empty() ? "" : "; ") + std::string("the heads (") + std::to_string(g.heads) +
                           ") or output groups (" + std::to_string(g.o_groups) + ") do not split in " +
                           std::to_string(tp);
-            while (tp > 1 && ((uneven ? g.ff / blk < tp : (g.ff % tp != 0 || (g.ff / tp) % blk != 0 || (g.ff / tp) % 128 != 0)) ||
+            while (tp > 1 && (!maya::ds4::gguf_tp_ff_fits(g.ff, blk, tp, uneven, has_shares_for(tp)) ||
                               (!uneven_heads && (g.heads % tp != 0 || g.o_groups % tp != 0))))
                 --tp;
             // (--tp asked for this width and the shapes do not split in it: warned about loudly, naming the reason
@@ -4561,13 +4574,12 @@ struct Model::Impl {
             if (!tp_why.empty() && o.tp_given && devs.size() > 1) {
                 std::string ways;   // the smaller widths the shapes do take, and the settings that widen what they do
                 for (int w = 2; w <= o.tp; ++w)
-                    if ((uneven ? g.ff / blk >= w : (g.ff % w == 0 && (g.ff / w) % blk == 0 && (g.ff / w) % 128 == 0)) &&
+                    if (maya::ds4::gguf_tp_ff_fits(g.ff, blk, w, uneven, has_shares_for(w)) &&
                         (uneven_heads || (g.heads % w == 0 && g.o_groups % w == 0)))
                         ways += (ways.empty() ? "" : ", ") + std::to_string(w);
-                const bool ff_fits = uneven ? g.ff / blk >= o.tp
-                                            : (g.ff % o.tp == 0 && (g.ff / o.tp) % blk == 0 && (g.ff / o.tp) % 128 == 0);
+                const bool ff_fits = maya::ds4::gguf_tp_ff_fits(g.ff, blk, o.tp, uneven, has_shares_for(o.tp));
                 const bool heads_fit = uneven_heads || (g.heads % o.tp == 0 && g.o_groups % o.tp == 0);
-                const bool uneven_takes = !tp_uneven && g.ff % blk == 0 && g.ff / blk >= o.tp;   // (whole blocks, tp of them at least)
+                const bool uneven_takes = !tp_uneven && maya::ds4::gguf_tp_splitb_ok(g.ff, blk, o.tp);
                 err = "--tp " + std::to_string(o.tp) + ":";
                 if (o.tp > (int) devs.size())
                     err += " " + std::to_string(devs.size()) + " GPUs picked make no group of " + std::to_string(o.tp) + ";";
@@ -5081,16 +5093,21 @@ struct Model::Impl {
                         x.ff0 = tp_auto_unit * before;
                         x.ffn = tp_auto_unit * (*b)[(size_t) m];
                     } else if (const std::vector<int>* w = tp_share(l.grp, l.nm, l.il)) {   // (DS4_TP_SHARES' parts)
-                        int sum = 0, before = 0;
-                        bool pos = true;
+                        int sum = 0, before = 0, bad_slice = 0;
                         for (int j = 0; j < l.nm; ++j) {
-                            pos = pos && (*w)[(size_t) j] > 0;
                             sum += (*w)[(size_t) j];
                             if (j < m) before += (*w)[(size_t) j];
                         }
-                        if (!pos || g.ff % sum != 0 || (g.ff / sum) % tp_blk != 0) {
-                            err = "DS4_TP_SHARES: n_ff " + std::to_string(g.ff) + " does not split in these shares in " +
-                                  std::to_string(tp_blk) + "-value blocks";
+                        if (!maya::ds4::gguf_tp_shares_ok(g.ff, tp_blk, w->data(), l.nm, &bad_slice)) {
+                            err = bad_slice > 0
+                                      ? "DS4_TP_SHARES: member n_ff " + std::to_string(bad_slice) +
+                                            " is not a multiple of the " +
+                                            std::to_string(maya::ds4::kGgufExpertTile) +
+                                            "-column expert kernel tile (BN = " +
+                                            std::to_string(maya::ds4::kGgufExpertTile) + ")"
+                                      : "DS4_TP_SHARES: n_ff " + std::to_string(g.ff) +
+                                            " does not split in these shares in " + std::to_string(tp_blk) +
+                                            "-value blocks";
                             return false;
                         }
                         x.ff0 = g.ff / sum * before;
@@ -5102,6 +5119,13 @@ struct Model::Impl {
                     x.ff0 = m * x.ffn;
                 } else
                     split128(g.ff, l.nm, m, x.ff0, x.ffn, l.il % l.nm);   // (rot: the odd blocks go round the members)
+                if (gguf_x && (x.ffn <= 0 || x.ffn % maya::ds4::kGgufExpertTile != 0)) {
+                    err = "tensor parallel " + std::to_string(l.nm) + ": member " + std::to_string(m) + " n_ff " +
+                          std::to_string(x.ffn) + " is not a multiple of the " +
+                          std::to_string(maya::ds4::kGgufExpertTile) + "-column expert kernel tile (BN = " +
+                          std::to_string(maya::ds4::kGgufExpertTile) + ")";
+                    return false;
+                }
                 size_t off = 0;
                 for (int r = 0; r < 3; ++r) {
                     const int k = r < 2 ? g.dim : x.ffn, n = r < 2 ? x.ffn : g.dim;
@@ -27233,7 +27257,7 @@ struct Model::Impl {
                         return false;
                     }
                 } else if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s) : x3::win_experts(wa, s))) {
-                    err = "exl3 win_experts failed";
+                    err = lay.fmt == gg::kFmtMXFP4 ? "gguf win_experts failed" : "exl3 win_experts failed";
                     return false;
                 }
             }
