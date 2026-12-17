@@ -2404,6 +2404,7 @@
    "feature": "maya.py's helpers for one other family's setup (hy4, ik2, ling, Qwen3.8, MiniMax quants and places)",
    "covers": [
     "branch:maya.py:hy4_places",
+    "branch:maya.py:hy4_exl3_step",
     "branch:maya.py:ik2_*",
     "branch:maya.py:ling_choose_quant",
     "branch:maya.py:qwen_places",
