@@ -39,7 +39,7 @@ int run_chats(hy4::Model& m, const std::string& spec, int gen, int n_draft, floa
     int eos = m.eos();   // (HY4_CHATS_BACK writes on past an answer's end: -1)
     const size_t V = (size_t) m.vocab();
     std::vector<float> lg(V * hy4::k::kMaxWin);
-    (void) hy4::Model::pin(lg.data(), lg.size() * sizeof(float));
+    Unpin lg_unpin{lg.data(), hy4::Model::pin(lg.data(), lg.size() * sizeof(float))};
     // (chat c's prompt from 0, its last token alone as the server reads it; the first token of the answer: tok)
     auto read = [&](int c, int& tok) {
         const std::vector<int>& p = P[(size_t) c];
