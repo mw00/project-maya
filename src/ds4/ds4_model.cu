@@ -42,6 +42,7 @@
 #include "ds4_os.hpp"
 #include "ds4_part_net.hpp"
 #include "ds4_pcie.cuh"
+#include "ds4_exl3_stream.cuh"
 #include "ds4_pcie.hpp"
 #include "../core/vram_late.hpp"
 #include "ds4_q6k.cuh"
@@ -2808,6 +2809,7 @@ struct Model::Impl {
             }
         quit.store(true);
         if (service.joinable()) service.join();
+        x3s_close();
         rh_lead_end();
         {
             std::lock_guard<std::mutex> lk(hq_mu);
@@ -5863,6 +5865,7 @@ struct Model::Impl {
             if (helper_n > 0 && !rh_lead && ds4_env("DS4_HELPER_CHECK") != nullptr) helper_check();   // (before the lane runs)
             if (helper_n > 0 && !rh_lead) helper_th = std::thread([this] { helper_loop(); });
             if (helper_n > 0 && hr_want > 0 && !hr_open(err)) return false;
+            if (!x3s_init(err)) return false;   // (DS4_EXL3_STREAM: opt-in PP EXL3 streaming)
             const int core = !cores.empty() && !cores[0].empty() ? cores[0][0] : -1;
             service = std::thread([this, core] {
                 if (core >= 0) pin_self(core);
@@ -9312,9 +9315,35 @@ struct Model::Impl {
                     }
             } else if (n_host > 0) {
                 const int n_parts = n_host + (l.spare_vram >= 0 ? 1 : 0);   // (+ the cache's spare)
+                static const int p_inter = [] {
+                    const char* v = std::getenv("DS4_PACKED_INTERLEAVE");
+                    return v != nullptr ? std::atoi(v) : 0;
+                }();
+                static const bool x3s_inter = [] {
+                    const char* v = ds4_env("DS4_EXL3_STREAM");
+                    return v != nullptr && std::atoi(v) != 0;
+                }();
+                // DS4_PACKED_INTERLEAVE=2 with NH=1: balance whole layers across NUMA nodes by running bytes
+                // with strict per-layer node binding (avoids interleave skew and multi-node cudaHostRegister stalls).
+                static size_t bal_bytes[8] = {};
                 for (int X = 0; X < NH; ++X) {
                     const size_t bytes = (size_t) n_parts * l.hls[X].bytes;
-                    void* m = node_map(bytes, X, NH);
+                    int target = X;
+                    int n_nodes = NH;
+                    if (x3s_inter && !file_experts && NH == 1 && p_inter != 0) {
+                        const int nn = std::max(1, std::min(8, (int) core_threads.size()));
+                        if (p_inter >= 2 && nn > 1) {
+                            int best = 0;
+                            for (int k = 1; k < nn; ++k)
+                                if (bal_bytes[k] < bal_bytes[best]) best = k;
+                            target = best;
+                            n_nodes = nn;
+                            bal_bytes[best] += bytes;
+                        } else {
+                            target = -1;
+                        }
+                    }
+                    void* m = node_map(bytes, target, n_nodes);
                     if (m == nullptr) {
                         err = "host memory for layer " + std::to_string(l.il) + "'s " + std::to_string(n_host) +
                               " CPU experts (" + std::to_string(bytes >> 20) + " MiB on node " + std::to_string(X) + ")";
@@ -11004,7 +11033,11 @@ struct Model::Impl {
             parts.assign((size_t) NH, {});
             for (size_t i = 0; i < all.size(); ++i) parts[i * (size_t) NH / all.size()].push_back(all[i]);
         }
-        const bool one_over_all = file_experts && NH == 1 && parts.size() > 1;
+        const bool all_nodes_env = [] {
+            const char* v = std::getenv("DS4_LANE_ALL_NODES");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        const bool one_over_all = (file_experts || all_nodes_env) && NH == 1 && parts.size() > 1;
         if (one_over_all)
             for (size_t Y = 1; Y < parts.size(); ++Y) parts[0].insert(parts[0].end(), parts[Y].begin(), parts[Y].end());
         parts.resize((size_t) std::max(1, std::min((int) parts.size(), std::max(NH, 1))));
@@ -18209,6 +18242,10 @@ struct Model::Impl {
                     if (T == 1) lane_take(l, ln_cls[(size_t) lc], picks, lt, next, r.ids);
                     else lane_take_win(l, ln_cls[(size_t) lc], picks, lt, next, r.ids, T);
                 }
+                // (DS4_EXL3_STREAM) PP EXL3 SM-pull on owning GPU (mode 1) + idle peer GPUs ring (mode 2)
+                const bool x3s_l = x3s_pulls != nullptr && (size_t) li < x3s_layer.size() && x3s_layer[(size_t) li] != 0;
+                unsigned x3s_pmask = 0u;
+                const double x3s_u = x3s_l ? x3s_take(l, r, picks, next, T, x3s_pmask) : 0.0;
                 std::sort(picks.begin(), picks.end());
                 for (size_t a = 0; a < picks.size();) {
                     Ent en;
@@ -18257,6 +18294,7 @@ struct Model::Impl {
                     lt.n_cpu = (int) ents.size();
                     if (store && store->counts().misses.load(std::memory_order_relaxed) != misses0) lt.warm = false;
                     if (T > 1 && nslots != (int) ents.size()) lt.warm = false;   // (multi-token reuse: not a 1-tok/expert CPU sample)
+                    if (x3s_l) x3s_note(lt.c_ms, x3s_u);
                     const int D = g.dim;
                     // (DS4_LANE_PARITY: each slot's output as its pick's own part - the device sums it in the pick's
                     //  place, as it would have summed the expert from its VRAM; no weighted sum here.  A tensor-parallel
@@ -18292,6 +18330,7 @@ struct Model::Impl {
                     st.cpu_experts += nslots;
                     if (l.mtp) st.draft_cpu += nslots;
                 }
+                if (x3s_pmask != 0u) x3s_peer_collect(rp, next, T, x3s_pmask);
                 if (lc >= 0) lane_answer(ln_cls[(size_t) lc], lt);
                 if (hon) {
                     std::sort(hpicks.begin(), hpicks.end());
@@ -18303,6 +18342,549 @@ struct Model::Impl {
             *(volatile unsigned*) lane_done = next;
             ++next;
             last = std::chrono::steady_clock::now();
+            if (x3s_pulls != nullptr) x3s_report();
+        }
+    }
+
+    // ---- DS4_EXL3_STREAM (ds4_exl3_stream.cuh): opt-in PP=4 EXL3 streaming.
+    // Mode 1: owning GPU pulls a share of its layer's missed experts into VRAM staging via SM uint4 loads
+    //         while all 28 CPU threads compute the rest in parallel.
+    // Mode 2: owning GPU (SM-pull) + idle peer GPUs (DMA + x3::win_experts) + all 28 CPU threads cooperate.
+    // Relative CPU lane cost for an expert serving n tokens (same curve as exl3_cpu_bench).
+    static double x3s_rows_cost(int n) {
+        static const double c[9] = {0.0, 1.0, 1.10, 1.32, 1.53, 1.78, 2.02, 2.27, 2.52};
+        return n <= 8 ? c[std::max(0, n)] : 2.52 + 0.25 * (double) (n - 8);
+    }
+    struct X3sDev {
+        bool on = false;
+        uint8_t* vram = nullptr;
+        size_t stride = 0;
+        int slots = 0;
+        int blocks = 1;
+        unsigned* dflag = nullptr;
+        double sm_gbps = 6.0;
+        double dma_gbps = 6.75;
+        double meas_sm_gbps = 0.0;
+        double meas_dma_gbps = 0.0;
+        double gpu_ms_sum = 0.0;
+        double gpu_mb_sum = 0.0;
+        int64_t gpu_n = 0;
+        unsigned last_o_n[kRing] = {};
+        double last_o_mb[kRing] = {};
+        int64_t last_o_seq[kRing] = {};
+        // mode 2 enqueue-stream lock-free peer state (zero background threads)
+        bool peer_on = false;
+        cudaStream_t pst = nullptr;
+        cudaEvent_t pev = nullptr;
+        cudaEvent_t oev = nullptr;
+        bool pev_set = false;
+        uint8_t* pvram = nullptr;
+        float* px = nullptr;
+        float* ph = nullptr;
+        float* ppart = nullptr;
+        float* pout = nullptr;
+        unsigned long long* pplan = nullptr;
+        float* prw = nullptr;
+        unsigned long long* pgrp_ptr = nullptr;
+        int* pgrp_start = nullptr;
+        int* pgrp_ent = nullptr;
+        int* pn_groups = nullptr;
+        unsigned* pdflag = nullptr;
+        unsigned* pcnt = nullptr;
+        float* phout = nullptr;         // host-mapped [kWin * D]
+        x3s::PeerPull* pring = nullptr; // host-mapped [kRing]
+        unsigned* hdone = nullptr;      // host-mapped [1]
+        unsigned tmask[kRing] = {};
+        std::atomic<int64_t> jobs{0}, ex_done{0};
+        std::atomic<double> total_ms{0.0};
+    };
+    int x3s_mode = 0;
+    int x3s_owner_max = 0;
+    int x3s_peer_max = 1;
+    int x3s_zero = 0;
+    int x3s_auto = 0;
+    cudaEvent_t x3s_prev_oev = nullptr;
+    double x3s_cpu_ms = 0.40;
+    double x3s_peer_ovh_ms = 0.08;
+    double x3s_report_s = 10.0;
+    bool x3s_stopped = false;
+    std::vector<uint8_t> x3s_layer;
+    std::vector<std::unique_ptr<X3sDev>> x3s_dev;
+    x3s::Pull* x3s_pulls = nullptr;   // host-mapped [devs.size()][kRing]
+    unsigned* x3s_bad = nullptr;
+    std::chrono::steady_clock::time_point x3s_rep_t{};
+    struct X3sStats {
+        int64_t req = 0, req_cpu = 0, ex = 0, owner_ex = 0, peer_ex = 0, calls = 0;
+        double cpu_ms = 0.0, units = 0.0, owner_ms = 0.0;
+        int64_t owner_n = 0;
+    } x3s_st, x3s_rep;
+
+    bool x3s_init(std::string& err) {
+        const char* v = ds4_env("DS4_EXL3_STREAM");
+        x3s_mode = v != nullptr && v[0] != '\0' ? std::atoi(v) : 0;
+        if (x3s_mode == 0) return true;
+        if (x3s_mode < 0 || x3s_mode > 2) {
+            err = "DS4_EXL3_STREAM: 0 (off), 1 (owning-GPU SM-pull), or 2 (all-GPU cooperative)";
+            return false;
+        }
+        if (pk.gguf || !host_pinned || !zc_host_ptr() || file_experts || NH != 1 || helper_id >= 0 || rh_lead ||
+            lane_par || store) {
+            err = "DS4_EXL3_STREAM requires EXL3, NH=1 (DS4_COPY_NUMA=1), pinned host RAM, no helper/store/file_experts";
+            return false;
+        }
+        x3s_layer.assign(L.size(), 0);
+        x3s_dev.clear();
+        for (size_t di = 0; di < devs.size(); ++di) x3s_dev.push_back(std::make_unique<X3sDev>());
+        size_t max_blob = 0;
+        int n_on = 0;
+        for (size_t i = 0; i < L.size(); ++i) {
+            const Layer& l = L[i];
+            if ((size_t) l.il != i || l.mtp || l.nm != 1 || l.n_cls != 1 || l.lay.fmt != 0 || l.n_exp <= l.n_vram)
+                continue;
+            // Verify l.hl layout matches l.lay byte-for-byte
+            bool match = l.hl.bytes == l.blob && l.blob > 0 && (l.blob & 15u) == 0u;
+            for (int r = 0; r < 3 && match; ++r)
+                match = l.hl.trellis[r] == l.lay.trellis[r] && l.hl.suh[r] == l.lay.suh[r] &&
+                        l.hl.svh[r] == l.lay.svh[r];
+            if (!match) {
+                err = "DS4_EXL3_STREAM: layer " + std::to_string(l.il) + " host/device blob layout mismatch";
+                return false;
+            }
+            x3s_layer[i] = 1;
+            x3s_dev[(size_t) l.dev]->on = true;
+            max_blob = std::max(max_blob, align256(l.blob));
+            ++n_on;
+        }
+        if (n_on == 0) {
+            err = "DS4_EXL3_STREAM: no eligible PP trunk EXL3 layers found";
+            return false;
+        }
+        int slots = x3s_mode == 2 ? 2 : 4;
+        if (const char* s_ = ds4_env("DS4_EXL3_STREAM_SLOTS")) slots = std::max(1, std::min(x3s::kSlots, std::atoi(s_)));
+        x3s_owner_max = slots;
+        if (const char* m_ = ds4_env("DS4_EXL3_STREAM_MAX")) x3s_owner_max = std::max(0, std::min(slots, std::atoi(m_)));
+        x3s_peer_max = 1;
+        if (const char* pm_ = ds4_env("DS4_EXL3_STREAM_PEER_MAX"))
+            x3s_peer_max = std::max(0, std::min(2, std::atoi(pm_)));
+        if (const char* z_ = ds4_env("DS4_EXL3_STREAM_ZERO")) x3s_zero = std::atoi(z_) != 0 ? 1 : 0;
+        if (const char* a_ = ds4_env("DS4_EXL3_STREAM_AUTO")) x3s_auto = std::atoi(a_) != 0 ? 1 : 0;
+        if (const char* c_ = ds4_env("DS4_EXL3_STREAM_CPU_MS")) x3s_cpu_ms = std::max(0.02, std::atof(c_));
+        if (const char* ov_ = ds4_env("DS4_EXL3_STREAM_PEER_OVH_MS")) x3s_peer_ovh_ms = std::max(0.0, std::atof(ov_));
+        if (const char* r_ = ds4_env("DS4_EXL3_STREAM_REPORT_S")) x3s_report_s = std::max(1.0, std::atof(r_));
+        const double gbps_ovr = ds4_env("DS4_EXL3_STREAM_GBPS") ? std::atof(ds4_env("DS4_EXL3_STREAM_GBPS")) : 0.0;
+        const unsigned peer_mask_env = ds4_env("DS4_EXL3_STREAM_PEER_MASK")
+                                           ? (unsigned) std::atoi(ds4_env("DS4_EXL3_STREAM_PEER_MASK"))
+                                           : 0xFFu;
+
+        int cur = 0;
+        cudaGetDevice(&cur);
+        for (size_t di = 0; di < devs.size(); ++di) {
+            Dev& d = devs[di];
+            X3sDev& XD = *x3s_dev[di];
+            cudaSetDevice(d.id);
+            cudaDeviceProp prop{};
+            cudaGetDeviceProperties(&prop, d.id);
+            XD.sm_gbps = gbps_ovr > 0.0 ? gbps_ovr : (prop.major >= 12 ? 5.9 : 10.8);
+            XD.dma_gbps = gbps_ovr > 0.0 ? gbps_ovr : (prop.major >= 12 ? 5.9 : 10.8);
+            XD.blocks = std::max(1, std::min(56, prop.multiProcessorCount));
+            XD.stride = max_blob;
+            XD.slots = slots;
+            if (x3s_owner_max > 0 && XD.on) {
+                if (!x3s_zero) {
+                    void* v = nullptr;
+                    if (cudaMalloc(&v, (size_t) slots * max_blob) != cudaSuccess) {
+                        cudaSetDevice(cur);
+                        err = "DS4_EXL3_STREAM: VRAM staging alloc failed on CUDA" + std::to_string(d.id);
+                        return false;
+                    }
+                    d.allocs.push_back(v);
+                    XD.vram = (uint8_t*) v;
+                }
+                if (!dalloc(d, XD.dflag, x3s::kFlagTot, err)) {
+                    cudaSetDevice(cur);
+                    return false;
+                }
+                cudaMemset(XD.dflag, 0, x3s::kFlagTot * sizeof(unsigned));
+            }
+            if (x3s_mode == 2 && x3s_peer_max > 0 && ((peer_mask_env >> di) & 1u)) {
+                const size_t D = (size_t) g.dim, FF = (size_t) g.ff;
+                int plo = 0, phi = 0;
+                cudaDeviceGetStreamPriorityRange(&plo, &phi);
+                bool ok = cudaStreamCreateWithPriority(&XD.pst, cudaStreamNonBlocking, phi) == cudaSuccess &&
+                          cudaEventCreateWithFlags(&XD.pev, cudaEventDisableTiming) == cudaSuccess &&
+                          cudaEventCreateWithFlags(&XD.oev, cudaEventDisableTiming) == cudaSuccess &&
+                          x3::prepare(XD.pst);
+                auto da = [&](auto*& ptr, size_t n) {
+                    void* p = nullptr;
+                    if (!ok || cudaMalloc(&p, align256(n * sizeof(*ptr))) != cudaSuccess) { ok = false; return; }
+                    d.allocs.push_back(p);
+                    ptr = (std::remove_reference_t<decltype(ptr)>) p;
+                };
+                auto ha = [&](auto*& ptr, size_t n) {
+                    void* p = nullptr;
+                    if (!ok || cudaHostAlloc(&p, align256(n * sizeof(*ptr)), cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+                        ok = false;
+                        return;
+                    }
+                    std::memset(p, 0, align256(n * sizeof(*ptr)));
+                    host_allocs.push_back(p);
+                    ptr = (std::remove_reference_t<decltype(ptr)>) p;
+                };
+                da(XD.pvram, (size_t) x3s_peer_max * max_blob);
+                da(XD.px, (size_t) kWin * D);
+                da(XD.ph, (size_t) kWin * kPicks * FF);
+                da(XD.ppart, (size_t) kWin * kPicks * D);
+                da(XD.pout, (size_t) kWin * D);
+                da(XD.pplan, (size_t) kWin * kPicks);
+                da(XD.prw, (size_t) kWin * kPicks);
+                da(XD.pgrp_ptr, (size_t) kWin * kPicks);
+                da(XD.pgrp_start, (size_t) kWin * kPicks + 1);
+                da(XD.pgrp_ent, (size_t) kWin * kPicks);
+                da(XD.pn_groups, 1);
+                da(XD.pdflag, x3s::kFlagTot);
+                da(XD.pcnt, 1);
+                if (ok) {
+                    cudaMemset(XD.pdflag, 0, align256(x3s::kFlagTot * sizeof(unsigned)));
+                    cudaMemset(XD.pcnt, 0, align256(sizeof(unsigned)));
+                }
+                ha(XD.phout, (size_t) kWin * D);
+                ha(XD.pring, (size_t) kRing);
+                ha(XD.hdone, 4);
+                if (!ok) {
+                    cudaSetDevice(cur);
+                    err = "DS4_EXL3_STREAM=2: peer buffer alloc failed on CUDA" + std::to_string(d.id);
+                    return false;
+                }
+                XD.peer_on = true;
+            }
+        }
+        cudaSetDevice(cur);
+        void* m = nullptr;
+        const size_t pbytes = sizeof(x3s::Pull) * (size_t) kRing * devs.size();
+        if (cudaHostAlloc(&m, pbytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+            err = "DS4_EXL3_STREAM: host-mapped pull ring alloc failed";
+            return false;
+        }
+        std::memset(m, 0, pbytes);
+        host_allocs.push_back(m);
+        x3s_pulls = (x3s::Pull*) m;
+        if (!hmap(x3s_bad, 32, err)) return false;
+        x3s_rep_t = std::chrono::steady_clock::now();
+        std::fprintf(stderr,
+                     "ds4: exl3 stream mode=%d: %d trunk layers, owner_max=%d (slots=%d, zero=%d), peer_max=%d, "
+                     "max_blob=%.2f MB, cpu_ms=%.3f, peer_ovh=%.3f\n",
+                     x3s_mode, n_on, x3s_owner_max, slots, x3s_zero, x3s_mode == 2 ? x3s_peer_max : 0,
+                     max_blob / 1e6, x3s_cpu_ms, x3s_peer_ovh_ms);
+        return true;
+    }
+
+    void x3s_close() {
+        int cur = 0;
+        const bool have_cur = cudaGetDevice(&cur) == cudaSuccess;
+        for (size_t di = 0; di < x3s_dev.size(); ++di) {
+            X3sDev& XD = *x3s_dev[di];
+            XD.peer_on = false;
+            if (di < devs.size() && (XD.pst != nullptr || XD.pev != nullptr || XD.oev != nullptr)) {
+                cudaSetDevice(devs[di].id);
+                if (XD.pev != nullptr) { cudaEventDestroy(XD.pev); XD.pev = nullptr; }
+                if (XD.oev != nullptr) { cudaEventDestroy(XD.oev); XD.oev = nullptr; }
+                if (XD.pst != nullptr) { cudaStreamDestroy(XD.pst); XD.pst = nullptr; }
+            }
+        }
+        x3s_prev_oev = nullptr;
+        if (have_cur) cudaSetDevice(cur);
+    }
+
+    double x3s_take(Layer& l, const Req& r, std::vector<std::pair<int, int>>& picks, unsigned seq, int T,
+                    unsigned& peer_mask) {
+        peer_mask = 0u;
+        const int owner = l.dev;
+        x3s::Pull& P = x3s_pulls[(size_t) owner * kRing + (seq % kRing)];
+        const int ne = std::max(1, std::min(kWin, T)) * kPicks;
+        for (int e = 0; e < ne; ++e) P.ent[e] = -1;
+        P.n = 0u;
+        P.copy = x3s_zero ? 0u : 1u;
+
+        // Measure previous completed owner pull timing in this ring slot (pure host read, zero CUDA calls)
+        const int rslot = (int) (seq % kRing);
+        X3sDev& OD = *x3s_dev[(size_t) owner];
+        if (OD.last_o_n[rslot] > 0u && P.done == (unsigned) OD.last_o_seq[rslot] && P.t_end > P.t_beg) {
+            const double oms = (double) (P.t_end - P.t_beg) * 1e-6;
+            const double omb = (double) OD.last_o_n[rslot] * OD.last_o_mb[rslot];
+            if (oms > 0.05 && oms < 20.0 && omb > 0.5) {
+                const double gbps = std::max(2.0, std::min(20.0, omb / oms));
+                if (OD.meas_sm_gbps <= 0.0) OD.meas_sm_gbps = gbps;
+                else OD.meas_sm_gbps += 0.05 * (gbps - OD.meas_sm_gbps);
+                if (x3s_auto) OD.sm_gbps = OD.meas_sm_gbps;
+            }
+        }
+        OD.last_o_n[rslot] = 0u;
+
+        // Gather unique missed experts & token counts
+        int ex[x3s::kEnt], cnt[x3s::kEnt], n = 0;
+        for (const auto& pk_ : picks) {
+            int j = 0;
+            while (j < n && ex[j] != pk_.first) ++j;
+            if (j == n) {
+                if (n == x3s::kEnt) break;
+                ex[n] = pk_.first;
+                cnt[n++] = 0;
+            }
+            ++cnt[j];
+        }
+        int ord[x3s::kEnt];
+        for (int j = 0; j < n; ++j) ord[j] = j;
+        std::sort(ord, ord + n, [&](int a, int b) { return cnt[a] != cnt[b] ? cnt[a] > cnt[b] : ex[a] < ex[b]; });
+
+        const double mb = (double) l.hl.bytes / 1e6;
+        double C = 0.0;
+        for (int j = 0; j < n; ++j) C += x3s_rows_cost(cnt[j]);
+        C *= x3s_cpu_ms;
+
+        // assign[j]: -1 = CPU, owner = owner GPU, peer di = peer GPU
+        int assign[x3s::kEnt];
+        int slot_of[x3s::kEnt];
+        for (int j = 0; j < n; ++j) { assign[j] = -1; slot_of[j] = -1; }
+        int n_owner = 0;
+        int n_peer[8] = {};
+        double t_lane[8] = {};
+        const int nd = (int) devs.size();
+        for (int q = 0; q < n && !x3s_stopped; ++q) {
+            const int j = ord[q];
+            if (l.hh[(size_t) ex[j]][0] == nullptr) continue;
+            const double c = x3s_cpu_ms * x3s_rows_cost(cnt[j]);
+            double best_m = C;
+            for (int di = 0; di < nd; ++di) best_m = std::max(best_m, t_lane[di]);
+            int best_d = -1;
+            // Try owner
+            if (x3s_owner_max > 0 && n_owner < x3s_owner_max) {
+                const double g_ms = (mb / x3s_dev[(size_t) owner]->sm_gbps) * (x3s_zero ? 1.15 : 1.0);
+                double m = std::max(C - c, t_lane[owner] + g_ms);
+                for (int di = 0; di < nd; ++di) if (di != owner) m = std::max(m, t_lane[di]);
+                if (m < best_m) { best_m = m; best_d = owner; }
+            }
+            // Try idle peer GPUs (mode 2)
+            if (x3s_mode == 2 && x3s_peer_max > 0) {
+                for (int di = 0; di < nd; ++di) {
+                    if (di == owner || !x3s_dev[(size_t) di]->peer_on || n_peer[di] >= x3s_peer_max) continue;
+                    const double dma_ms = (mb / x3s_dev[(size_t) di]->dma_gbps) + (n_peer[di] == 0 ? x3s_peer_ovh_ms : 0.0);
+                    double m = std::max(C - c, t_lane[di] + dma_ms);
+                    for (int dj = 0; dj < nd; ++dj) if (dj != di) m = std::max(m, t_lane[dj]);
+                    if (m < best_m) { best_m = m; best_d = di; }
+                }
+            }
+            if (best_d >= 0) {
+                assign[j] = best_d;
+                C -= c;
+                if (best_d == owner) {
+                    slot_of[j] = n_owner++;
+                    t_lane[owner] += (mb / x3s_dev[(size_t) owner]->sm_gbps) * (x3s_zero ? 1.15 : 1.0);
+                } else {
+                    slot_of[j] = n_peer[best_d];
+                    t_lane[best_d] += (mb / x3s_dev[(size_t) best_d]->dma_gbps) + (n_peer[best_d] == 0 ? x3s_peer_ovh_ms : 0.0);
+                    ++n_peer[best_d];
+                }
+            }
+        }
+
+        // Fill owner pull
+        for (int j = 0; j < n; ++j) {
+            if (assign[j] == owner) {
+                const int sl = slot_of[j];
+                P.src[sl] = (unsigned long long) l.hh[(size_t) ex[j]][0];
+                P.bytes[sl] = (unsigned) l.hl.bytes;
+            }
+        }
+        P.n = (unsigned) n_owner;
+        if (n_owner > 0) {
+            OD.last_o_n[rslot] = (unsigned) n_owner;
+            OD.last_o_mb[rslot] = mb;
+            OD.last_o_seq[rslot] = (int64_t) seq;
+        }
+
+        // Prepare peer ring slots (publish ALL peer_on GPUs, with n_ex=0 for unused ones!)
+        int pex_total = 0;
+        for (int di = 0; di < nd; ++di) {
+            if (di == owner || !x3s_dev[(size_t) di]->peer_on) continue;
+            X3sDev& PD = *x3s_dev[(size_t) di];
+            x3s::PeerPull& J = PD.pring[rslot];
+            J.n_ex = (unsigned) n_peer[di];
+            J.bytes = (unsigned) l.hl.bytes;
+            J.T = (unsigned) T;
+            J.src[0] = 0ull;
+            J.src[1] = 0ull;
+            J.x_host = &r.x[0][0];
+            PD.tmask[rslot] = 0u;
+            if (n_peer[di] > 0) {
+                for (int e = 0; e < ne; ++e) { J.plan_h[e] = 0ull; J.rw_h[e] = 0.0f; }
+                for (int j = 0; j < n; ++j) {
+                    if (assign[j] == di) J.src[slot_of[j]] = (unsigned long long) l.hh[(size_t) ex[j]][0];
+                }
+                pex_total += n_peer[di];
+            }
+        }
+
+        double units = 0.0;
+        if (n_owner > 0 || pex_total > 0) {
+            size_t w = 0;
+            for (size_t a = 0; a < picks.size(); ++a) {
+                int j = 0;
+                while (j < n && ex[j] != picks[a].first) ++j;
+                const int ent_idx = picks[a].second;
+                if (j < n && assign[j] >= 0 && ent_idx >= 0 && ent_idx < ne) {
+                    const int dst_d = assign[j];
+                    const int sl = slot_of[j];
+                    if (dst_d == owner) {
+                        P.ent[ent_idx] = (signed char) sl;
+                    } else {
+                        X3sDev& PD = *x3s_dev[(size_t) dst_d];
+                        x3s::PeerPull& J = PD.pring[rslot];
+                        J.plan_h[ent_idx] = (unsigned long long) (PD.pvram + (size_t) sl * PD.stride);
+                        const int t = ent_idx / kPicks, i = ent_idx % kPicks;
+                        J.rw_h[ent_idx] = r.w[t][i];
+                        PD.tmask[rslot] |= 1u << t;
+                    }
+                } else {
+                    picks[w++] = picks[a];
+                }
+            }
+            picks.resize(w);
+        }
+        for (int j = 0; j < n; ++j)
+            if (assign[j] < 0) units += x3s_rows_cost(cnt[j]);
+
+        // Release fence and publish owner + all peer GPUs simultaneously (pure host writes, zero CUDA calls!)
+        std::atomic_thread_fence(std::memory_order_release);
+        if (x3s_owner_max > 0) *(volatile unsigned*) &P.seq = seq;
+        if (x3s_mode == 2) {
+            for (int di = 0; di < nd; ++di) {
+                if (di == owner || !x3s_dev[(size_t) di]->peer_on) continue;
+                X3sDev& PD = *x3s_dev[(size_t) di];
+                *(volatile unsigned*) &PD.pring[rslot].seq = seq;
+                if (n_peer[di] > 0) {
+                    PD.jobs.fetch_add(1, std::memory_order_relaxed);
+                    PD.ex_done.fetch_add(n_peer[di], std::memory_order_relaxed);
+                    peer_mask |= 1u << di;
+                }
+            }
+        }
+
+        ++x3s_st.req;
+        if (n > 0) ++x3s_st.req_cpu;
+        x3s_st.ex += n;
+        x3s_st.owner_ex += n_owner;
+        x3s_st.peer_ex += pex_total;
+        return units;
+    }
+
+    void x3s_peer_collect(Resp& rp, unsigned seq, int T, unsigned peer_mask) {
+        const size_t D = (size_t) g.dim;
+        const int rslot = (int) (seq % kRing);
+        const double tc0 = now_ms();
+        for (int di = 0; di < (int) devs.size(); ++di) {
+            if (!((peer_mask >> di) & 1u)) continue;
+            X3sDev& PD = *x3s_dev[(size_t) di];
+            const double t0 = now_ms();
+            bool ok = true;
+            for (int it = 0; (int) (*(volatile unsigned*) PD.hdone - seq) < 0; ++it) {
+                if ((it & 1023) == 0 && now_ms() - t0 > 3000.0) {
+                    ok = false;
+                    if (!x3s_stopped) {
+                        x3s_stopped = true;
+                        std::fprintf(stderr, "ds4: x3s peer CUDA%d ring timeout seq=%u hdone=%u jobs=%lld\n",
+                                     devs[di].id, seq, *(volatile unsigned*) PD.hdone,
+                                     (long long) PD.jobs.load());
+                    }
+                    break;
+                }
+                cpu_relax();
+            }
+            if (!ok) continue;
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const unsigned tm = PD.tmask[rslot];
+            for (int t = 0; t < T; ++t) {
+                if (!((tm >> t) & 1u)) continue;
+                const float* y = PD.phout + (size_t) t * D;
+                float* o = rp.part[t];
+                if (rp.cpu[t]) {
+                    for (size_t e = 0; e < D; ++e) o[e] += y[e];
+                } else {
+                    std::memcpy(o, y, D * sizeof(float));
+                    rp.cpu[t] = 1;
+                }
+            }
+            const double prev = PD.total_ms.load(std::memory_order_relaxed);
+            PD.total_ms.store(prev + (now_ms() - tc0), std::memory_order_relaxed);
+            const x3s::PeerPull& J = PD.pring[rslot];
+            if (J.n_ex > 0u && J.t_end > J.t_beg) {
+                const double gms = (double) (J.t_end - J.t_beg) * 1e-6;
+                const double gmb = (double) J.n_ex * ((double) J.bytes / 1e6);
+                if (gms > 0.05 && gms < 20.0 && gmb > 0.5) {
+                    PD.gpu_ms_sum += gms;
+                    PD.gpu_mb_sum += gmb;
+                    ++PD.gpu_n;
+                    const double eff_gbps = std::max(2.0, std::min(20.0, gmb / gms));
+                    if (PD.meas_dma_gbps <= 0.0) PD.meas_dma_gbps = eff_gbps;
+                    else PD.meas_dma_gbps += 0.05 * (eff_gbps - PD.meas_dma_gbps);
+                    if (x3s_auto) PD.dma_gbps = PD.meas_dma_gbps;
+                }
+            }
+        }
+    }
+
+    void x3s_note(double c_ms, double units) {
+        if (units <= 0.0 || c_ms <= 0.0) return;
+        ++x3s_st.calls;
+        x3s_st.cpu_ms += c_ms;
+        x3s_st.units += units;
+        const double per = c_ms / units;
+        if (per > 0.02 && per < 5.0) x3s_cpu_ms += 0.02 * (per - x3s_cpu_ms);
+    }
+
+    void x3s_report() {
+        const auto now = std::chrono::steady_clock::now();
+        if (std::chrono::duration<double>(now - x3s_rep_t).count() < x3s_report_s) return;
+        x3s_rep_t = now;
+        unsigned bad = 0u;
+        if (x3s_bad != nullptr)
+            for (int i = 0; i < 8; ++i) bad |= ((volatile unsigned*) x3s_bad)[i];
+        if (bad != 0u && !x3s_stopped) {
+            x3s_stopped = true;
+            std::fprintf(stderr, "ds4: exl3 stream: TIMEOUT owner=%08x p0=%08x p1=%08x p2=%08x p3=%08x\n",
+                         ((volatile unsigned*) x3s_bad)[0], ((volatile unsigned*) x3s_bad)[1],
+                         ((volatile unsigned*) x3s_bad)[2], ((volatile unsigned*) x3s_bad)[3],
+                         ((volatile unsigned*) x3s_bad)[4]);
+        }
+        X3sStats d = x3s_st;
+        d.req -= x3s_rep.req; d.req_cpu -= x3s_rep.req_cpu; d.ex -= x3s_rep.ex;
+        d.owner_ex -= x3s_rep.owner_ex; d.peer_ex -= x3s_rep.peer_ex;
+        d.calls -= x3s_rep.calls; d.cpu_ms -= x3s_rep.cpu_ms; d.units -= x3s_rep.units;
+        x3s_rep = x3s_st;
+        if (d.req == 0) return;
+        std::fprintf(stderr,
+                     "ds4: exl3 stream: %lld reqs (%lld cpu), %lld ex: owner=%lld peer=%lld (%.0f%% gpu); "
+                     "cpu %.3f ms/call %.3f ms/unit (now %.3f)%s\n",
+                     (long long) d.req, (long long) d.req_cpu, (long long) d.ex,
+                     (long long) d.owner_ex, (long long) d.peer_ex,
+                     d.ex > 0 ? 100.0 * (double) (d.owner_ex + d.peer_ex) / (double) d.ex : 0.0,
+                     d.calls > 0 ? d.cpu_ms / (double) d.calls : 0.0,
+                     d.units > 0 ? d.cpu_ms / d.units : 0.0, x3s_cpu_ms,
+                     x3s_stopped ? " STOPPED" : "");
+        if (x3s_mode == 2) {
+            for (size_t di = 0; di < x3s_dev.size(); ++di) {
+                X3sDev& P = *x3s_dev[di];
+                const int64_t j = P.jobs.exchange(0, std::memory_order_relaxed);
+                const int64_t ex = P.ex_done.exchange(0, std::memory_order_relaxed);
+                const double ms = P.total_ms.exchange(0.0, std::memory_order_relaxed);
+                if (j > 0) {
+                    const double avg_g = P.gpu_n > 0 ? P.gpu_ms_sum / (double) P.gpu_n : 0.0;
+                    const double eff_g = P.gpu_ms_sum > 0.0 ? P.gpu_mb_sum / P.gpu_ms_sum : 0.0;
+                    P.gpu_ms_sum = 0.0; P.gpu_mb_sum = 0.0; P.gpu_n = 0;
+                    std::fprintf(stderr,
+                                 "ds4: exl3 stream peer CUDA%d: %lld jobs %lld ex wait %.3f ms/job | gpu %.3f ms/job (%.2f GB/s eff, sm=%.2f dma=%.2f)\n",
+                                 devs[di].id, (long long) j, (long long) ex, ms / (double) j, avg_g, eff_g, P.sm_gbps, P.dma_gbps);
+                }
+            }
         }
     }
 
@@ -27018,7 +27600,9 @@ struct Model::Impl {
             //  contract)
             const bool rh_late_tok = rh_mir() && lead && rh_late_on() && rh_direct_on(l);
             const bool hd_tok = lead && helper_direct_on(l);
-            if (T == 1 && moe_token_path && !rh_late_tok && !hd_tok) {
+            const bool x3s_l = x3s_pulls != nullptr && sq != 0 && (size_t) L0.il < x3s_layer.size() &&
+                               x3s_layer[(size_t) L0.il] != 0 && (x3s_owner_max > 0 || x3s_mode == 2);
+            if (T == 1 && moe_token_path && !rh_late_tok && !hd_tok && !x3s_l) {
                 const int lc = lead && nm == 1 && lay.fmt == gg::kFmtMXFP4 ? lane_class(l.il) : -1;
                 const bool zc_nowait = lc >= 0 && ln_zc_nowait && zc_layer_full(l);
                 if (zc_nowait && !zc_nowait_seen.exchange(true))
@@ -27159,6 +27743,13 @@ struct Model::Impl {
                 } else if (!(lay.fmt == gg::kFmtMXFP4 ? gg::win_experts(wa, s) : x3::win_experts(wa, s))) {
                     err = "exl3 win_experts failed";
                     return false;
+                }
+                if (x3s_l && x3s_mode == 2 && x3s_peer_max > 0) {
+                    X3sDev& O = *x3s_dev[(size_t) l.dev];
+                    if (O.oev != nullptr) {
+                        cudaEventRecord(O.oev, s);
+                        x3s_prev_oev = O.oev;
+                    }
                 }
             }
             if (mi == 0) st.experts += (int64_t) T * l.k_exp;
