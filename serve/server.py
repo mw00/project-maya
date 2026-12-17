@@ -63,8 +63,9 @@ from serve import ds4_vision, gpu_map, hy4_vision, ling_vision, loop_guard, mm3_
 from serve import attach, mixed_gpus  # noqa: E402
 from serve import glm_link  # noqa: E402  GLM on an AMD APU + an NVIDIA card ("mixed_gpus")
 from serve import qwen4moe_vision  # noqa: E402  Qwen4: its own Qwen3-VL tower runs in maya-qwen4moe
+from serve import nemochonk_vision  # noqa: E402  NemoChonk: its Pixtral tower runs in maya-nemochonk
 
-ENGINE_VISION = (ds4_vision.Vision, mm3_vision.Vision, qwen4moe_vision.Vision)  # the engines that run their vision
+ENGINE_VISION = (ds4_vision.Vision, mm3_vision.Vision, qwen4moe_vision.Vision, nemochonk_vision.Vision)  # the engines that run their vision
 #                                                          tower themselves (hy4_vision.Vision is an mm3_vision.Vision)
 HY4_TEXT_ONLY = "Hy4-Flash with its pictures off"         # (no vision tower loaded: the errors' name for it)
 HY4_LANE_FILE = ROOT / "data" / "hy4-cpu-lane.txt"        # (maya-hy4's 4-bit copies' verdict on this PC: child_env)
@@ -4858,6 +4859,7 @@ class Service:
                               "Hy4-flash" if isinstance(self.vision, hy4_vision.Vision) else
                               "MiniMax-M3.1" if isinstance(self.vision, mm3_vision.Vision) else
                               "Qwen4" if isinstance(self.vision, qwen4moe_vision.Vision) else
+                              "NemoChonk" if isinstance(self.vision, nemochonk_vision.Vision) else
                               "DeepSeek-V4.1-Flash")
                              + " reads pictures, not videos")
         if images and isinstance(self.vision, ENGINE_VISION):
@@ -5065,7 +5067,8 @@ class Service:
         marker, so the count is approximate then).  The web app's context meter."""
         messages, tools, kw = self.chat_prompt(req)
         if getattr(self.template, "deepseek", False) or isinstance(self.vision, (mm3_vision.Vision,
-                                                                               qwen4moe_vision.Vision)):
+                                                                               qwen4moe_vision.Vision,
+                                                                               nemochonk_vision.Vision)):
             # (DeepSeek, MiniMax, Qwen4: the engine's own vision tower - a picture's span is its resize's)
             sources = (deepseek_images(messages) if getattr(self.template, "deepseek", False)
                        else [src for kind, src in media_of(messages) if kind == "image"])
@@ -9219,6 +9222,12 @@ def main() -> int:
                                             picture_dir("maya-qwen4moe-pictures-"), Vision.load)
             print(f"[maya] images: Qwen4's vision tower runs in the engine, on the CPU, up to {vision.g.max_pixels} "
                   f"pixels ({vision.g.max_tokens} tokens) a picture; nothing of it is kept on a GPU", flush=True)
+        elif vision is None and not vcfg and engine.info.get("vision") == "nemochonk":
+            # NemoChonk (maya-nemochonk): on-demand Pixtral vision tower (zero persistent VRAM)
+            vision = nemochonk_vision.Vision(nemochonk_vision.Geometry.from_info(engine.info),
+                                             picture_dir("maya-nemochonk-pictures-"), Vision.load)
+            print(f"[maya] images: NemoChonk's vision tower runs in the engine on demand (0 MiB resident), up to "
+                  f"{vision.g.max_size}x{vision.g.max_size} ({vision.g.max_tokens} tokens) a picture", flush=True)
         elif vision is None and not vcfg and engine.info.get("vision") == "off":
             # (DeepSeek-V4.1: its tower did not load - the engine's NOTE line above says why; no pictures offered)
             print("[maya] images: OFF - pictures are refused until the vision tower loads (see the line above)",

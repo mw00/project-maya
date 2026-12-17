@@ -744,13 +744,17 @@ struct ref_engine::impl {
         }, 1);
     }
 
-    void mtp_forward_rows(seq_state & st, const int32_t * tokens, const float * h_in, int64_t T,
+    void mtp_forward_rows(seq_state & st, const int32_t * tokens, const float * embd, const float * h_in, int64_t T,
                           float * h_out, float * logits_out) {
         if (T <= 0) { return; }
         layer_ref & l = layers[hp.n_layer];
-        const wmat emb = wmat_of(*(m.mtp_token_embd ? m.mtp_token_embd : m.token_embd));
         std::vector<float> e((size_t) (T * E));
-        for (int64_t t = 0; t < T; ++t) { decode_row(emb, tokens[t], e.data() + t * E); }
+        if (embd) {
+            std::memcpy(e.data(), embd, (size_t) (T * E) * sizeof(float));
+        } else {
+            const wmat emb = wmat_of(*(m.mtp_token_embd ? m.mtp_token_embd : m.token_embd));
+            for (int64_t t = 0; t < T; ++t) { decode_row(emb, tokens[t], e.data() + t * E); }
+        }
         std::vector<float> en((size_t) (T * E)), hn((size_t) (T * E));
         rms_norm_rows(e.data(), l.nextn_enorm, T, en.data());
         rms_norm_rows(h_in, l.nextn_hnorm, T, hn.data());
@@ -794,7 +798,8 @@ struct ref_engine::impl {
         }
     }
 
-    void forward_one(seq_state & st, const int32_t * tokens, int64_t T, ref_logits want, std::vector<float> & logits_out) {
+    void forward_one(seq_state & st, const int32_t * tokens, const float * embd, int64_t T, ref_logits want,
+                     std::vector<float> & logits_out) {
         if (T <= 0) { return; }
         const int64_t old_len = st.len;
         if (mtp_ok) {
@@ -803,12 +808,21 @@ struct ref_engine::impl {
         vecf prev_h = st.last_h;
         // embeddings
         std::vector<float> streams((size_t) (T * S * E));
-        const wmat emb = wmat_of(*m.token_embd);
-        std::vector<float> row((size_t) E);
-        for (int64_t t = 0; t < T; ++t) {
-            decode_row(emb, tokens[t], row.data());
-            for (int64_t s = 0; s < S; ++s) {
-                std::memcpy(streams.data() + (t * S + s) * E, row.data(), (size_t) E * sizeof(float));
+        if (embd) {
+            for (int64_t t = 0; t < T; ++t) {
+                const float * rowp = embd + t * E;
+                for (int64_t s = 0; s < S; ++s) {
+                    std::memcpy(streams.data() + (t * S + s) * E, rowp, (size_t) E * sizeof(float));
+                }
+            }
+        } else {
+            const wmat emb = wmat_of(*m.token_embd);
+            std::vector<float> row((size_t) E);
+            for (int64_t t = 0; t < T; ++t) {
+                decode_row(emb, tokens[t], row.data());
+                for (int64_t s = 0; s < S; ++s) {
+                    std::memcpy(streams.data() + (t * S + s) * E, row.data(), (size_t) E * sizeof(float));
+                }
             }
         }
         std::vector<float> x((size_t) (T * E));
@@ -879,7 +893,8 @@ struct ref_engine::impl {
             st.last_h.assign(hidden.end() - E, hidden.end());
             if (old_len == 0) {
                 if (T > 1) {
-                    mtp_forward_rows(st, tokens + 1, hidden.data(), T - 1, nullptr, nullptr);
+                    mtp_forward_rows(st, tokens ? tokens + 1 : nullptr, embd ? embd + E : nullptr,
+                                     hidden.data(), T - 1, nullptr, nullptr);
                 }
             } else {
                 vecf h_in((size_t) (T * E));
@@ -887,7 +902,7 @@ struct ref_engine::impl {
                 if (T > 1) {
                     std::memcpy(h_in.data() + E, hidden.data(), (size_t) ((T - 1) * E) * sizeof(float));
                 }
-                mtp_forward_rows(st, tokens, h_in.data(), T, nullptr, nullptr);
+                mtp_forward_rows(st, tokens, embd, h_in.data(), T, nullptr, nullptr);
             }
         }
     }
@@ -1117,15 +1132,18 @@ void ref_engine::forward(const std::vector<ref_span> & spans, ref_output * out) 
     for (const ref_span & sp : spans) {
         impl::seq_state & st = p_->get(sp.seq);
         if (sp.n < 0) { throw error("forward: negative token count"); }
-        if (sp.n > 0 && !sp.tokens) { throw error("forward: no tokens"); }
-        for (int64_t i = 0; i < sp.n; ++i) {
-            const int32_t tok = sp.tokens[i];
-            if (tok < 0 || (uint32_t) tok >= p_->hp.n_vocab) {
-                throw error("forward: token id " + std::to_string(tok) + " is outside the vocabulary");
+        if (sp.tokens && sp.embd) { throw error("forward: both tokens and embd given"); }
+        if (sp.n > 0 && !sp.tokens && !sp.embd) { throw error("forward: no tokens or embeddings"); }
+        if (sp.tokens) {
+            for (int64_t i = 0; i < sp.n; ++i) {
+                const int32_t tok = sp.tokens[i];
+                if (tok < 0 || (uint32_t) tok >= p_->hp.n_vocab) {
+                    throw error("forward: token id " + std::to_string(tok) + " is outside the vocabulary");
+                }
             }
         }
         std::vector<float> rows;
-        p_->forward_one(st, sp.tokens, sp.n, sp.logits, rows);
+        p_->forward_one(st, sp.tokens, sp.embd, sp.n, sp.logits, rows);
         if (out && sp.logits != ref_logits::none) { out->logits.push_back(std::move(rows)); }
     }
 }
@@ -1154,7 +1172,7 @@ void ref_engine::mtp_step(int32_t seq, int32_t token, const float * h_in, float 
         throw error("ref_engine::mtp_step: token " + std::to_string(token) + " is outside the vocabulary");
     }
     if (!h_in) { throw error("ref_engine::mtp_step: no hidden state"); }
-    P.mtp_forward_rows(st, &token, h_in, 1, h_out, logits_out);
+    P.mtp_forward_rows(st, &token, nullptr, h_in, 1, h_out, logits_out);
 }
 
 void ref_engine::mtp_rollback(int32_t seq, int64_t n_keep) {
@@ -1180,7 +1198,7 @@ int32_t ref_engine::mtp_draft(int32_t seq, int32_t last, int32_t n_max, float p_
     int32_t tok = last;
     try {
         for (int32_t i = 0; i < n_max; ++i) {
-            P.mtp_forward_rows(st, &tok, h.data(), 1, h_next.data(), lg.data());
+            P.mtp_forward_rows(st, &tok, nullptr, h.data(), 1, h_next.data(), lg.data());
             int32_t best = 0;
             float mx = -std::numeric_limits<float>::infinity();
             for (uint32_t v = 0; v < P.hp.n_vocab; ++v) {
@@ -1224,7 +1242,7 @@ bool ref_engine::mtp_draft_row(int32_t seq, int32_t last, bool first, std::vecto
     }
     row_out.resize((size_t) P.hp.n_vocab);
     vecf h_next((size_t) P.E);
-    P.mtp_forward_rows(st, &last, st.draft_h.data(), 1, h_next.data(), row_out.data());
+    P.mtp_forward_rows(st, &last, nullptr, st.draft_h.data(), 1, h_next.data(), row_out.data());
     st.draft_h.swap(h_next);
     float mx = -std::numeric_limits<float>::infinity();
     for (float x : row_out) {
