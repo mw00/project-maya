@@ -228,6 +228,53 @@ class OldConfigs(unittest.TestCase):
             "DeepSeek V4.1 · EXL3 2.25 bpw")
         self.assertIsNone(Q.config_label({"exe": "/b/maya", "args": [], "model_name": "qwen3.8-flash-next"}))
 
+    def test_ds4_gguf_without_ds4_quant_never_labels_exl3(self):
+        """#1813: a hand-made DeepSeek GGUF pack without installer.ds4_quant takes its label from the real model
+        (ds4.txt format/model_name/model_dir), never falling back to EXL3 or reading bpw from the folder name."""
+        with tempfile.TemporaryDirectory() as d:
+            # Hand-made GGUF pack whose folder happens to contain "2.9bpw" and has no installer.ds4_quant
+            p1 = Path(d) / "custom-2.9bpw" / "maya-ds4"
+            p1.mkdir(parents=True)
+            (p1 / "ds4.txt").write_text("format gguf\nmodel_dir /m/custom-2.9bpw\n", encoding="utf-8")
+            c1 = {"exe": "/b/maya-ds4", "args": ["--pack", str(p1)], "installer": {"family": "deepseek"}}
+            self.assertEqual(Q.config_key(c1), "gguf")
+            self.assertIsNone(Q.exl3_bits(c1))
+            self.assertEqual(Q.config_label(c1), "DeepSeek V4.1 · GGUF")
+
+            # Hand-made 1214 Maya-XS GGUF pack without installer.ds4_quant: ds4.txt model_name resolves the real quant
+            p2 = Path(d) / "ds4-hand" / "maya-ds4"
+            p2.mkdir(parents=True)
+            (p2 / "ds4.txt").write_text(
+                "format gguf\nmodel_name DeepSeek-V4.1-Flash-1214-Maya-XS\nmodel_dir /m/ds4-hand\n",
+                encoding="utf-8",
+            )
+            c2 = {"exe": "/b/maya-ds4", "args": ["--pack", str(p2)], "installer": {"family": "deepseek"}}
+            self.assertEqual(Q.config_key(c2), "1214-maya-xs")
+            self.assertEqual(Q.config_label(c2), "DeepSeek V4.1 1214 · Maya-XS")
+
+            # Hand-made 1214 custom GGUF pack without a catalog match -> DeepSeek V4.1 1214 · GGUF
+            p3 = Path(d) / "DeepSeek-V4.1-Flash-1214-Custom" / "maya-ds4"
+            p3.mkdir(parents=True)
+            (p3 / "ds4.txt").write_text("format gguf\nmodel_name DeepSeek-V4.1-Flash-1214-Custom\n", encoding="utf-8")
+            c3 = {"exe": "/b/maya-ds4", "args": ["--pack", str(p3)], "installer": {}}
+            self.assertEqual(Q.config_key(c3), "1214-gguf")
+            self.assertEqual(Q.config_label(c3), "DeepSeek V4.1 1214 · GGUF")
+
+            # Hand-made 1017 UD-Q8_K_XL GGUF pack without installer.ds4_quant
+            p4 = Path(d) / "UD-Q8_K_XL" / "maya-ds4"
+            p4.mkdir(parents=True)
+            (p4 / "ds4.txt").write_text("format gguf\nmodel_dir /m/DeepSeek-V4.1-Flash-1017-GGUF/UD-Q8_K_XL\n", encoding="utf-8")
+            c4 = {"exe": "/b/maya-ds4", "args": ["--pack", str(p4)], "installer": {"family": "deepseek"}}
+            self.assertEqual(Q.config_key(c4), "gguf-q8")
+            self.assertEqual(Q.config_label(c4), "DeepSeek V4.1 · UD-Q8_K_XL")
+
+            # Even without ds4.txt on disk, a GGUF folder name without ds4_quant does not mislabel as EXL3
+            c5 = {"exe": "/b/maya-ds4", "args": ["--pack", "/m/DeepSeek-V4.1-Flash-1214-GGUF-2.9bpw/maya-ds4"],
+                  "installer": {"family": "deepseek"}}
+            self.assertEqual(Q.config_key(c5), "1214-gguf")
+            self.assertIsNone(Q.exl3_bits(c5))
+            self.assertEqual(Q.config_label(c5), "DeepSeek V4.1 1214 · GGUF")
+
     def test_the_next_setups_default(self):
         """A setup again offers what the config before has, under its new name."""
         glm = maya.read_json(self.root / "maya-maya-s24.json")
