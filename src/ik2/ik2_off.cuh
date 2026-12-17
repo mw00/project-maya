@@ -183,6 +183,10 @@ void off_fetch_plan_win(const uint8_t** blob, const int* n, const int* row, int 
 /// The listed copies (an expert's `bytes` each, bytes % 16 == 0), host-mapped memory to VRAM, 16 bytes a thread at
 /// a time; blocks: the grid.
 void off_fetch_copy(const OffFetch* fl, size_t bytes, int blocks, cudaStream_t s);
+/// a visit's K picks after off_fetch_plan: res[i] the ones in VRAM (the tier or staging), miss[i] the ones fl copies
+/// in (the other null) - so the resident picks' experts can run while the copies do
+void off_split_picks(const uint8_t* const* blob, int K, const OffFetch* fl, const uint8_t** res, const uint8_t** miss,
+                     cudaStream_t s);
 #ifdef MAYA_USE_SYCL
 /// Intel, the host's copies (IK2_HFETCH): after off_fetch_plan, a visit's picks in two lists - held [K] the picks whose
 /// expert is in VRAM already (the fetched ones null: the experts' kernels skip them), got [K] the fetched ones alone -

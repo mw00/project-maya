@@ -323,6 +323,18 @@ struct Exl3Src {
     const Part& at(int l, int e, int r) const { return parts[((size_t) l * E + e) * 3 + r]; }
 };
 Exl3Src g_x3;
+// The offload path's overlap for EXL3 experts (IK2_X3_OVERLAP, default on): a visit's misses copied on a stream of
+// their own with a few blocks (IK2_X3_COPY_BLOCKS, 16) while the resident picks' experts run, then the missed picks'
+// - the same kernels on the same bytes, a pick's rows its own: the same values.
+struct X3Overlap {
+    bool on = false;
+    int blocks = 16;
+    cudaStream_t s = nullptr;
+    cudaEvent_t ev_plan = nullptr, ev_copy = nullptr;
+    const uint8_t** res = nullptr;
+    const uint8_t** miss = nullptr;
+};
+X3Overlap g_x3ov;
 
 std::string dir_of(const std::string& p) {
     const size_t s = p.find_last_of('/');
@@ -6631,6 +6643,12 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
 #ifdef MAYA_USE_SYCL
         bool xp_done = false;   // (IK2_HFETCH: the visit's experts queued with its copies)
 #endif
+#if !defined(MAYA_GPU_PORTABLE)
+        const bool x3_ov = g_off && g_x3ov.on && !g_lane && !g_mpart.on && !g_two.on && !exp_tc &&
+                           k::is_exl3(Ly.ty[0]) && k::is_exl3(Ly.ty[2]);
+#else
+        const bool x3_ov = false;
+#endif
         if (g_off) {   // (the offload path: the picks the tier does not hold copied into staging, their slots filled)
             const auto& st = g_offs.stage[g_offs.pool[l]];
             if (g_lane) {   // (lane parity: every expert in ik2_exact.h's sums, the CPU lane beside the fetch)
@@ -6719,6 +6737,13 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
 #ifdef MAYA_USE_HIP
             if (!g_offs_all_gpu)
 #endif
+            if (x3_ov) {   // (EXL3: the copies beside the resident picks' experts)
+                k::off_split_picks(W.blob, c.K, g_offs.fl, g_x3ov.res, g_x3ov.miss, g_s);
+                CU(cudaEventRecord(g_x3ov.ev_plan, g_s));
+                CU(cudaStreamWaitEvent(g_x3ov.s, g_x3ov.ev_plan, 0));
+                k::off_fetch_copy(g_offs.fl, Ly.slot_bytes, g_x3ov.blocks, g_x3ov.s);
+                CU(cudaEventRecord(g_x3ov.ev_copy, g_x3ov.s));
+            } else
             k::off_fetch_copy(g_offs.fl, Ly.slot_bytes, g_offs.blocks, g_s);
 #ifdef MAYA_USE_SYCL
             }
@@ -6771,9 +6796,19 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
             if (!hip_mail_q || !k::experts_rdna_iq_fast_gu_preq(W.blob, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], C, c.F,
                                                                 W.sg, W.su, c.gate_cap, c.up_cap, W.h16, g_s))
 #endif
+            if (x3_ov) {   // (the resident picks while the copies run, then the copied ones)
+                for (int half = 0; half < 2; ++half) {
+                    const uint8_t** b = half ? g_x3ov.miss : g_x3ov.res;
+                    if (half) CU(cudaStreamWaitEvent(g_s, g_x3ov.ev_copy, 0));
+                    k::experts_gate_up_swiglu(b, W.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], W.xq, C, c.F, W.sg, W.su,
+                                              c.gate_cap, c.up_cap, W.h16, g_s);
+                    k::experts_down(b, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
+                }
+            } else {
             k::experts_gate_up_swiglu(W.blob, W.tok, c.K, Ly.ty[0], Ly.ty[1], Ly.eb[0], W.xq, C, c.F, W.sg, W.su,
                                       c.gate_cap, c.up_cap, W.h16, g_s);
             k::experts_down(W.blob, c.K, Ly.ty[2], Ly.eb[0] + Ly.eb[1], W.h16, C, c.F, W.y32, g_s);
+            }
 #ifdef MAYA_USE_HIP
             }
 #endif
@@ -16142,6 +16177,17 @@ int main(int argc, char** argv) {
         int sms = 0;
         CU(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0));
         g_offs.blocks = std::max(8, 2 * sms);
+        if (g_x3.on && !(getenv("IK2_X3_OVERLAP") && !std::atoi(getenv("IK2_X3_OVERLAP")))) {
+            g_x3ov.blocks = getenv("IK2_X3_COPY_BLOCKS") ? std::max(1, std::atoi(getenv("IK2_X3_COPY_BLOCKS"))) : 16;
+            CU(cudaStreamCreateWithFlags(&g_x3ov.s, cudaStreamNonBlocking));
+            CU(cudaEventCreateWithFlags(&g_x3ov.ev_plan, cudaEventDisableTiming));
+            CU(cudaEventCreateWithFlags(&g_x3ov.ev_copy, cudaEventDisableTiming));
+            g_x3ov.res = dalloc<const uint8_t*>((size_t) c.K);
+            g_x3ov.miss = dalloc<const uint8_t*>((size_t) c.K);
+            g_x3ov.on = true;
+            std::printf("EXL3 experts: a visit's copies beside its resident picks' experts (%d copy blocks)\n",
+                        g_x3ov.blocks);
+        }
     }
     mem_log("after the staging");
     // The drafter, now that the work buffers have their VRAM: it takes room only where the cache still holds every

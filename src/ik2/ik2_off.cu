@@ -848,6 +848,22 @@ void off_fetch_plan_win(const uint8_t** blob, const int* n, const int* row, int 
     MAYA_LAUNCH(1, 32, s, off_fetch_plan_win_kernel)(blob, n, row, GM, top, S, key0, host, hstride, st, fl, n_fl, cnt, heat);
 }
 
+// a visit's picks apart (the offload path's overlap): res[i] = blob[i] where the plan found it in VRAM, miss[i] where
+// the plan's copy list brings it in (the other null) - one warp
+__global__ void off_split_picks_kernel(const uint8_t* const* blob, int K, const OffFetch* __restrict__ fl,
+                                       const uint8_t** res, const uint8_t** miss) {
+    const int i = threadIdx.x;
+    if (i >= K) return;
+    const uint8_t* b = blob[i];
+    bool m = false;
+    for (int j = 0; j < fl->n; ++j) m = m || fl->dst[j] == b;
+    res[i] = m ? nullptr : b;
+    miss[i] = m ? b : nullptr;
+}
+void off_split_picks(const uint8_t* const* blob, int K, const OffFetch* fl, const uint8_t** res, const uint8_t** miss,
+                     cudaStream_t s) {
+    MAYA_LAUNCH(1, 32, s, off_split_picks_kernel)(blob, K, fl, res, miss);
+}
 void off_fetch_copy(const OffFetch* fl, size_t bytes, int blocks, cudaStream_t s) {
     MAYA_LAUNCH(blocks, 256, s, off_fetch_copy_kernel)(fl, bytes / 16);
 }
