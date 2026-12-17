@@ -1403,6 +1403,15 @@ void moe_down_fast(void * st, uint32_t type, const uint8_t * const * tab, uint64
     q4g_moevf_down((hipStream_t) st, g, P);
 }
 
+std::string pci_id(int device) {
+    char b[32] = "-";
+    if (hipDeviceGetPCIBusId(b, sizeof b, device) != hipSuccess) {
+        (void) hipGetLastError();
+        return "-";
+    }
+    return b;
+}
+
 bool gemv1(void * st, uint32_t type, const uint8_t * w, uint64_t rb, int n_in, int n_out, const float * x, float * y) {
     if ((type != q4::T_Q3_K && type != q4::T_Q4_K) || n_in % 256 != 0 || (((uintptr_t) x) & 15) != 0) {
         return false;

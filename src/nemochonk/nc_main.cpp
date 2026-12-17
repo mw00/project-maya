@@ -138,6 +138,16 @@ int main(int argc, char ** argv) {
             }
             const char * wd = std::getenv("MAYA_Q4_WATCHDOG_S");
             so.watchdog_s = wd ? std::atof(wd) : 1800.0;
+#if defined(NC_WITH_GPU)
+            if (gpu) {
+                // the GPU map's line, before the session's start lines (the server reads it until READY)
+                const std::string vl = nc::gpu_vram_line(*be);
+                if (!vl.empty()) {
+                    std::printf("%s\n", vl.c_str());
+                    std::fflush(stdout);
+                }
+            }
+#endif
             q4::serve_session sess(*be, so, std::cin, std::cout, std::cerr);
             return sess.run();
         } catch (const std::exception & e) {

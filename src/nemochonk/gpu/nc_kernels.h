@@ -7,6 +7,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 namespace nc {
 namespace gpu {
@@ -89,6 +90,8 @@ int64_t moe_codes_floats(int n_in, int P);
 void    moe_down_fast(void * st, uint32_t type, const uint8_t * const * tab, uint64_t rb, int n_in, int n_out,
                       const float * u, const int32_t * sel, const float * wts, int T, int NU, float * y, float * codes,
                       int P);
+// the device's PCI bus id ("0000:03:00.0"; "-" when the runtime does not say)
+std::string pci_id(int device);
 // y = W x at one input for Q3_K / Q4_K rows (false: not taken - another type or an unaligned x - nothing queued)
 bool gemv1(void * st, uint32_t type, const uint8_t * w, uint64_t rb, int n_in, int n_out, const float * x, float * y);
 // tab[idx[i]] = val[i]

@@ -122,7 +122,9 @@ class gpu_backend final : public q4::backend {
         info_.kv_type = "q8";
         const auto t0 = std::chrono::steady_clock::now();
         upload_weights();
+        vb_weights_ = vram_used_;
         alloc_buffers();
+        vb_act_ = vram_used_ - vb_weights_;
         register_experts();
         // what one sequence takes, then the expert slots in what is left
         for (uint32_t il = 0; il < hp_.n_layer; ++il) {
@@ -148,6 +150,8 @@ class gpu_backend final : public q4::backend {
             n_slots = std::min<uint64_t>(n_slots, (uint64_t) std::max<int64_t>(o.max_slots, hp_.n_expert));
         }
         alloc_slots((int64_t) n_slots);
+        vb_kv_ = seq_bytes + rp_bytes;
+        vb_pool_ = n_slots * slot_bytes_;
         if (direct_) {
             init_table();
         }
@@ -193,6 +197,17 @@ class gpu_backend final : public q4::backend {
     }
 
     const q4::backend_info & info() const override { return info_; }
+    // the web app's map of the GPU (serve/gpu_map.py): what each part holds on the card, as maya-hy4's VRAM line
+    std::string vram_line() const {
+        const q4_dev_info d = ops_->info(0);
+        return strf("VRAM dev=%d pci=%s total=%llu free=%llu weights=%llu kv=%llu kv_ram=0 act=%llu drafter=0 window=0 "
+                    "pool=%llu helper=0 tail=0 borrow=0 vision=0 vision_own=0 prompt=0 tp=0 tp_n=1 slots=%lld ctx=%lld "
+                    "layers=0-%u",
+                    o_.device, kg::pci_id(o_.device).c_str(), (unsigned long long) d.mem_total,
+                    (unsigned long long) d.mem_free, (unsigned long long) vb_weights_, (unsigned long long) vb_kv_,
+                    (unsigned long long) vb_act_, (unsigned long long) vb_pool_, (long long) n_slots_,
+                    (long long) o_.n_ctx, hp_.n_layer - 1);
+    }
     q4::backend_memory memory() const override {
         q4::backend_memory r;
         r.weights = m_.expert_bytes() + m_.dense_bytes();
@@ -1425,6 +1440,7 @@ class gpu_backend final : public q4::backend {
     uint8_t *                    staging_ = nullptr;
     uint64_t                     staging_bytes_ = 0;
     uint64_t                     dense_dev_ = 0, vram_used_ = 0;
+    uint64_t                     vb_weights_ = 0, vb_act_ = 0, vb_kv_ = 0, vb_pool_ = 0;  // vram_line()'s parts
     // the expert cache
     uint8_t *                    slots_ = nullptr, * stream_ = nullptr;
     uint64_t                     slot_bytes_ = 0, max_up_bytes_ = 0, up_off_ = 0;
@@ -1459,6 +1475,11 @@ class gpu_backend final : public q4::backend {
 };
 
 }  // namespace
+
+std::string gpu_vram_line(const q4::backend & be) {
+    const auto * g = dynamic_cast<const gpu_backend *>(&be);
+    return g ? g->vram_line() : std::string();
+}
 
 std::unique_ptr<q4::backend> make_gpu_backend(const model & m, const gpu_options & o) {
     return std::unique_ptr<q4::backend>(new gpu_backend(m, o));

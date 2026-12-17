@@ -33,5 +33,7 @@ struct gpu_options {
 
 // the GPU backend (nc_gpu.cpp; built when maya-qwen4moe's CUDA/HIP library is: NC_WITH_GPU)
 std::unique_ptr<q4::backend> make_gpu_backend(const model & m, const gpu_options & o);
+// its "VRAM dev=.. total=.. weights=.. kv=.. pool=.." line for the server's GPU map ("" for another backend)
+std::string gpu_vram_line(const q4::backend & be);
 
 }  // namespace nc
