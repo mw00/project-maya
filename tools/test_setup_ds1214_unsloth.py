@@ -384,7 +384,8 @@ class SideFilesFromMayasRepo(unittest.TestCase):
 class Maya1214FirstAndRecommended(unittest.TestCase):
     """The owner, 15 Dec 2026: Maya's own 1214 GGUF always on top and recommended; unsloth's below."""
 
-    def choose(self, xs: bool, prev: dict | None = None, ram: float = 512.0, s: bool = False, vram: float = 96.0):
+    def choose(self, xs: bool, prev: dict | None = None, ram: float = 512.0, s: bool = False, m: bool = False,
+               vram: float = 96.0):
         got = {}
 
         def pick(t, intro, rows, d, yes):
@@ -393,8 +394,9 @@ class Maya1214FirstAndRecommended(unittest.TestCase):
         real = maya.ds4_maya_published
         xs_model = {"download_gb": 322.9, "files": {}, "sha256": {}, "repo": "peasantsmith/x", "revision": "r"}
         s_model = {"download_gb": 310.6, "files": {}, "sha256": {}, "repo": "peasantsmith/x", "revision": "r2"}
-        pub = {"1214-maya-xs": xs, "1214-maya-s": s}
-        mods = {"1214-maya-xs": xs_model, "1214-maya-s": s_model}
+        m_model = {"download_gb": 333.2, "files": {}, "sha256": {}, "repo": "peasantsmith/x", "revision": "r3"}
+        pub = {"1214-maya-xs": xs, "1214-maya-s": s, "1214-maya-m": m}
+        mods = {"1214-maya-xs": xs_model, "1214-maya-s": s_model, "1214-maya-m": m_model}
         with patch.object(maya, "ds4_maya_published", side_effect=lambda k: pub[k] if k in pub else real(k)), \
                 patch.object(maya, "ds4_gguf_model", side_effect=lambda k: mods[k] if k in mods
                              else GGUF_MODEL(k)), \
@@ -431,6 +433,24 @@ class Maya1214FirstAndRecommended(unittest.TestCase):
         self.assertIsNone(got_big["rows"][0][1])
         self.assertEqual(got_big["rows"][1][1], "recommended")
         self.assertIn("149 GB", got_big["rows"][1][2])
+
+    def test_maya_m_fit_choice_when_all_three_published(self):
+        # 256 GB PC (96 GB VRAM + 192 GB RAM): Maya-M (~177 GB) fits -> recommends Maya-M
+        k_m, got_m = self.choose(True, s=True, m=True, ram=192.0, vram=96.0)
+        self.assertEqual(k_m, "1214-maya-m")
+        self.assertEqual(got_m["default"], 2)
+        self.assertIsNone(got_m["rows"][0][1])
+        self.assertIsNone(got_m["rows"][1][1])
+        self.assertEqual(got_m["rows"][2][1], "recommended")
+        self.assertEqual(got_m["rows"][2][0].split(" (")[0], "DeepSeek V4.1 1214 · Maya-M")
+        self.assertIn("172 GB", got_m["rows"][2][2])
+        self.assertEqual(len(got_m["rows"]), 3 + len(maya.DS4_1214_UD_LISTED))
+        # 192 GB PC (32 GB VRAM + 160 GB RAM): Maya-S fits (~154 GB), Maya-M (~177 GB) does not -> recommends Maya-S
+        k_s, got_s = self.choose(True, s=True, m=True, ram=160.0, vram=32.0)
+        self.assertEqual(k_s, "1214-maya-s")
+        self.assertEqual(got_s["default"], 1)
+        self.assertEqual(got_s["rows"][1][1], "recommended")
+        self.assertIsNone(got_s["rows"][2][1])
 
     def test_a_file_set_up_before_stays_the_default(self):
         prev = {"installer": {"ds4_quant": "1214-gguf-q2_k_xl"}}
@@ -471,8 +491,9 @@ class Maya1214FirstAndRecommended(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp, True)
         xs = {"download_gb": 322.9}
         ms = {"download_gb": 310.6}
-        with patch.object(model_pull, "_ds4_1214_download",
-                          side_effect=lambda k: xs if k == "1214-maya-xs" else ms if k == "1214-maya-s" else None):
+        mm = {"download_gb": 333.2}
+        fake_1214 = {"1214-maya-xs": xs, "1214-maya-s": ms, "1214-maya-m": mm}
+        with patch.object(model_pull, "_ds4_1214_download", side_effect=fake_1214.get):
             cat = model_pull.catalog(tmp, {}, {"backend": "cuda"}, [86], other_sizes={})
         sec = [r for r in cat if r.get("section") == model_pull.DS4_1214_SECTION]
         self.assertEqual(sec[0]["id"], "deepseek-1214-maya-xs")
@@ -480,8 +501,11 @@ class Maya1214FirstAndRecommended(unittest.TestCase):
         self.assertEqual(sec[1]["id"], "deepseek-1214-maya-s")
         self.assertEqual(sec[1]["group"], "maya")
         self.assertFalse(sec[1].get("recommended"))
-        self.assertEqual({r["group"] for r in sec[2:]}, {"other"})
-        self.assertFalse(any(r.get("recommended") for r in sec[2:]))
+        self.assertEqual(sec[2]["id"], "deepseek-1214-maya-m")
+        self.assertEqual(sec[2]["group"], "maya")
+        self.assertFalse(sec[2].get("recommended"))
+        self.assertEqual({r["group"] for r in sec[3:]}, {"other"})
+        self.assertFalse(any(r.get("recommended") for r in sec[3:]))
         self.assertFalse(any("1214" in r["name"] for r in cat if r.get("section") != model_pull.DS4_1214_SECTION))
         js = (ROOT / "serve" / "web" / "models.js").read_text(encoding="utf-8")
         self.assertIn('c.section === "deepseek-1214"', js)

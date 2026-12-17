@@ -99,28 +99,31 @@ in the setup picker or the Models page; they still work when added by name (`--d
 installs keep working. For a new install, use DeepSeek-V4.1-Flash-1214 below (Maya's own files, with the
 refusal-direction switch).
 
-### DeepSeek-V4.1-Flash-1214 in unsloth's GGUFs
+### DeepSeek-V4.1-Flash-1214
 
 The newer checkpoint, [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214), runs
-on the same engine and has its own entry in the setup's list and on the Models page. Maya's own Maya-XS and Maya-S
-come first (Maya-XS recommended; both run on NVIDIA, AMD, and Intel Arc as experimental — see
+on the same engine and has its own entry in the setup's list and on the Models page. Maya's own Maya-XS, Maya-S and
+Maya-M come first (Maya-XS recommended; Maya-XS and Maya-S also run on Intel Arc as experimental — see
 [docs/INTEL_ARC.md](INTEL_ARC.md)). Below them are unsloth's two listed GGUFs (UD-Q4_K_XL and UD-Q8_K_XL) from
 [unsloth/DeepSeek-V4.1-Flash-1214-GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1214-GGUF), smallest
 first, every file pinned and checked. For each of them the setup downloads only unsloth's model files: the n-gram
 tables (Q6_K, 161 GB, one copy shared by all of them), the 2-bit DSpark drafter and the BF16 vision tower come from
 [Maya's 1214 repo](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF). Pick
-DeepSeek-V4.1-Flash-1214 in `./setup.sh --setup`, or name one: `./setup.sh --model deepseek-1214-ud-q4_k_xl`.
+DeepSeek-V4.1-Flash-1214 in `./setup.sh --setup`, or name one: `./setup.sh --model deepseek-1214-maya-m`.
 
 unsloth's smaller 1214 GGUFs (`UD-IQ1_S`, `UD-IQ1_M`, `UD-IQ2_XXS`, `UD-Q2_K_XL`, `UD-IQ3_XXS`, `UD-IQ3_S`,
 `UD-Q3_K_XL`) are no longer listed in the setup picker or the Models page; they still work when added by name
 (`--model deepseek-1214-ud-*` / `--ds4-quant`) or by hand, and existing installs keep working.
 
 Maya-XS of 1214 answers with the web page's Balanced sampling by default (temperature 0.6, top-p 0.95, top-k 20,
-min-p 0). Unsloth's 1214 files and every other DeepSeek file keep
+min-p 0). Maya-S, Maya-M, unsloth's 1214 files and every other DeepSeek file keep
 DeepSeek's own (temperature 1.0, top-p 1.0); a request that names its own values gets those.
 
 | Files | Size | Runs on |
 | --- | ---: | --- |
+| **[DeepSeek V4.1 1214 · Maya-XS](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF)** (`deepseek-1214-maya-xs`, recommended): experts in ~1.6 bits (IQ1_S), dense weights Q6_K; about 121 GB of VRAM + RAM | 283 GB, with the Engram tables (Q6_K) | NVIDIA from Volta (V100) on, AMD, and Intel Arc (experimental); Linux and Windows |
+| **[DeepSeek V4.1 1214 · Maya-S](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF)** (`deepseek-1214-maya-s`): experts in ~2.2 bits (IQ2_XXS), dense weights Q8_0; about 154 GB of VRAM + RAM | 316 GB, with the Engram tables (Q6_K) | the same |
+| **[DeepSeek V4.1 1214 · Maya-M](https://huggingface.co/peasantsmith/DeepSeek-V4.1-Flash-1214-Maya-GGUF)** (`deepseek-1214-maya-m`): experts in ~2.5 bits (IQ3_XXS / IQ2_XXS), dense weights Q8_0; about 177 GB of VRAM + RAM | 338 GB, with the Engram tables (Q6_K) | NVIDIA from Volta (V100) on, and AMD; Linux and Windows |
 | unsloth's UD-Q4_K_XL (`deepseek-1214-ud-q4_k_xl`): about 298 GB of VRAM + RAM | 459 GB, with Maya's n-gram tables | NVIDIA from Volta (V100) on, and AMD; Linux and Windows |
 | unsloth's UD-Q8_K_XL (`deepseek-1214-ud-q8_k_xl`) - DeepSeek's own formats: about 306 GB of VRAM + RAM | 467 GB, with Maya's n-gram tables | the same |
 
