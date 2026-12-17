@@ -2,6 +2,9 @@
 // the exchange of the bound chat's members (hy4_chats.hpp).  With one chat (Options::chats 1) every size here is 0, nothing
 // is allocated and chat_bind returns at once
     Chats chats;
+    std::string chats_off;   // (why this start went back to one chat)
+    // (tests: ChatFault)
+    const int chat_break = std::getenv("HY4_CHATS_BREAK") ? std::atoi(std::getenv("HY4_CHATS_BREAK")) : 0;
     // the rows of a later chat's rings: the engine's rule (set_chunk) with Options::chat_ring for the slack and its own context
     int chat_ring_rows() const {
         return (int) std::min<int64_t>(o.chat_ctx, (int64_t) g.n_swa + std::max(o.chat_ring, Tc));
@@ -128,7 +131,7 @@
             if (chat_stage_of(l) != stage) continue;
             was.rows[i] = ChatRows{l.kv, l.ring, l.ivr, l.pooled, l.ivg};
             const ChatRows& r = now.rows[i];
-            l.kv = r.kv;
+            if (!(chat_break == kFaultCache && i == 5)) l.kv = r.kv;
             l.ring = r.ring;
             l.ivr = r.ivr;
             l.pooled = r.pooled;

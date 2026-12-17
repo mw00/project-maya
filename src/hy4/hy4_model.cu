@@ -66,6 +66,8 @@
 #include <cstring>
 #include <ctime>
 #include <array>
+#include <deque>
+#include <random>
 #include <fstream>
 #include <filesystem>
 #include <map>
@@ -802,6 +804,7 @@ struct Model::Impl {
         double route_amount = 0;       // (... its lane entries / its streamed MB)
         int eg_slot = 0;               // (HY4_PP: the Engram set engram() reads - 1: pp.eg2's, an odd chunk's)
         int64_t eg_want = 0;           // (HY4_EG_PIPE: the chunk number whose rows engram() waits for; 0: there already)
+        WindowPicks* pend = nullptr;      // (several chats: where this stage's window keeps its picks for HY4_HOT)
         Stats st;                      // (stage 1's counts, into the engine's at the forward's end)
     } sh[2];
     StageHost& shost() { return sh[t_pp_stage]; }
@@ -1359,6 +1362,7 @@ struct Model::Impl {
             if (v && std::atoi(v) != 0) ps_verify();
         }
         pp_release();   // (HY4_PP: thread B stopped, its buffers back)
+        chats_free();
         if (hs_crew) {
             hs_abort.store(true, std::memory_order_relaxed);
             if (hs_freq) *(volatile unsigned*) hs_freq = hs_seq + 0x40000000u;
@@ -5258,7 +5262,8 @@ struct Model::Impl {
             bool ok1 = decide(e1, df_why, mtp_why);
             // (several chats: only on the layout they run on.  Else the whole choice again for one chat, which then has
             //  the others' room too)
-            if (o.chats > 1 && !chats_plan_why_not(ok1).empty()) {
+            if (const std::string why = o.chats > 1 ? chats_plan_why_not(ok1) : std::string(); !why.empty()) {
+                chats_off = why;   // (chats_why_not: said before READY)
                 o.chats = 1;
                 ok1 = decide(e1, df_why, mtp_why);
             }
@@ -7311,8 +7316,15 @@ struct Model::Impl {
     std::atomic<bool> q4x_hold{false};   // (Model::load's measuring: the turns wait while its counts are made into copies)
     int q4x_windows = 0;
     double q4x_prev[2] = {0, 0};          // (the window before: an expert run without / with the copies, s)
+    // (calls timed while two chats shared the PC stand for nothing: the window that runs begins again)
+    void q4x_trial_restart() {
+        LaneCount& lc = lane_count();
+        if (!q4x_adaptive || q4x_decided || lc.q4x_mode.load(std::memory_order_relaxed) != 2) return;
+        for (int k = 0; k < 2; ++k) lc.trial_calls[k] = lc.trial_entries[k] = 0, lc.trial_s[k] = 0;
+    }
     void q4x_trial() {
         if (!q4x_adaptive || q4x_decided) return;
+        if (chats_overlapped()) return;   // (several chats: the other stage's thread may be in a lane call on the copies freed below)
         LaneCount& lc = lane_count();
         const int m = lc.q4x_mode.load(std::memory_order_relaxed);
         if (m == 0) {
@@ -8623,6 +8635,11 @@ struct Model::Impl {
     }
     // a token window's routes of layer l (in h_ids) kept aside until its kept rows are known (hot_settle)
     void hot_count(const Layer& l, int T) {
+        if (WindowPicks* p = shost().pend) {   // (several chats: the window's own)
+            std::copy(shost().h_ids, shost().h_ids + (size_t) T * g.n_used, p->pend.begin() + (size_t) l.il * W * g.n_used);
+            p->on[(size_t) l.il] = 1;
+            return;
+        }
         if (!hot.rec || l.mtp || l.il < 0 || l.il >= g.n_layer || T > W || T != hot.pend_T) return;
         std::copy(shost().h_ids, shost().h_ids + (size_t) T * g.n_used, hot.pend.begin() + (size_t) l.il * W * g.n_used);
         hot.pend_on[(size_t) l.il] = 1;
@@ -10227,7 +10244,7 @@ struct Model::Impl {
                     routed_early = true;
                 }
                 k::submit(s);   // (AMD under Windows: the copies and the shared expert started now, not at the wait)
-                if (T <= W && eg_lz.next < eg_lz.n) eg_pump(eg_lz.next + 1);   // (a lookup while the GPU works)
+                if (T <= W && t_pp_stage == 0 && eg_lz.next < eg_lz.n) eg_pump(eg_lz.next + 1);   // (a lookup while the GPU works)
                 const double tw = now_s();
                 // (a token's copies are there within a millisecond or two: polled that long - a thread that sleeps on
                 //  the event comes back late on some hosts, and the lane's threads wait for it - then, a prompt
@@ -10413,7 +10430,7 @@ struct Model::Impl {
             if (lane_on && (!streamed || mixed)) {   // (the GPU's experts run meanwhile)
                 k::submit(s);   // (AMD under Windows: they would sit in the queue until the next wait - after the lane's)
                 if (!mixed) count_routes(l.il, T);   // (mixed: counted by experts_streamed)
-                if (hot.rec) hot_count(l, T);   // (HY4_HOT: a token window of a forward)
+                if (hot.rec || S.pend) hot_count(l, T);   // (HY4_HOT: a token window of a forward)
                 S.lane_entries.clear();
                 for (int t = 0; t < T; ++t)
                     for (int j = 0; j < nu; ++j) {
@@ -10810,7 +10827,7 @@ struct Model::Impl {
         st.engram_ms += (now_s() - te) * 1e3;
     }
     void eg_pump(int upto) {
-        if (eg_lz.next >= upto) return;
+        if (t_pp_stage != 0 || eg_lz.next >= upto) return;   // (stage 1 of a chat's window: eg_lz is another chat's)
         const double te = now_s();
         if (eg_lz.kept) {
             // (a call from ffn_core, one more than before: one thing that is missing - the other modules' pages asked
@@ -10858,7 +10875,7 @@ struct Model::Impl {
             err = "stopped";
             return false;
         }
-        if (T <= W && eg_lz.n > 0) {   // (its rows looked up, those not yet)
+        if (T <= W && t_pp_stage == 0 && eg_lz.n > 0) {   // (its rows looked up, those not yet; stage 1's: all there)
             eg_lz.layer = true;
             eg_pump((l.eg + 1) * eg_lz.T);
             eg_lz.layer = false;
@@ -11670,7 +11687,7 @@ struct Model::Impl {
             }
             k::top1(hg.logits, g.n_vocab, df.top, s);
             float r[2];
-            if (i == 0 && ahead_on()) {   // (HY4_AHEAD: the token's layers on the first GPU until this draft is in)
+            if (i == 0 && t_pp_stage == 0 && ahead_on()) {   // (HY4_AHEAD: the token's layers on the first GPU until this draft is in)
                 CK(cudaMemcpyAsync(ah.h_r, df.top, sizeof r, cudaMemcpyDeviceToHost, s));
                 CK(cudaEventRecord(ah.ev, s));
                 k::submit(s);
@@ -11684,7 +11701,7 @@ struct Model::Impl {
                 if (r[1] >= floor) ahead_drop();
             } else {
                 // (HY4_ROWS_AHEAD: into pinned memory - a copy into r itself comes back only once the pick is there)
-                const bool rows = ah.h_r != nullptr && rows_on();
+                const bool rows = t_pp_stage == 0 && ah.h_r != nullptr && rows_on();
                 CK(cudaMemcpyAsync(rows ? ah.h_r : r, df.top, sizeof r, cudaMemcpyDeviceToHost, s));
                 if (rows) {
                     k::submit(s);
@@ -12762,6 +12779,8 @@ struct Model::Impl {
     }
 
 #include "hy4_chats_state.inc"
+#include "hy4_chats_run.inc"
+#include "hy4_chats_steps.inc"
 
     // ------------------------------------------------------------ HY4_PP: pipelined prompt chunks
     // (docs/HY4_PP.md) A prompt of two chunks or more on a layer split over exactly two GPUs - the first one's layers
@@ -14707,7 +14726,8 @@ bool Model::load(const Options& o, std::string& err) {
                   m->vis ? ", a picture" : "");
     m->info.push_back(buf);
     return measure() && measure_pc() && m->snap_setup(err) &&
-           m->pp_init(err);   // (HY4_PP: gates, buffers and INFO line - after the warm-up)
+           m->pp_init(err) &&   // (HY4_PP: gates, buffers and INFO line - after the warm-up)
+           m->chats_load(err);
 }
 
 bool Model::resumable(int64_t pos) const {
@@ -15237,9 +15257,29 @@ bool Model::chat_bind(int chat, std::string& err) {
     m->chat_bind_all(chat);
     return true;
 }
+bool Model::chats_ready(std::string& err) {
+    return (int) m->runner.w.size() == m->o.chats || m->chats_windows(m->o.chats, err);
+}
+bool Model::chats_go(std::vector<ChatJob>& jobs, ChatRun how, uint64_t seed, std::string& err, const std::atomic<bool>* pause) {
+    struct Home {
+        Impl& x;
+        ~Home() { x.chats_home(); }
+    } home{*m};
+    if (!chats_ready(err)) return false;
+    m->runner.pause = pause;
+    const bool ok = m->chats_go(jobs, how, seed, err);
+    if (!ok) m->name_fault(err);
+    return ok;
+}
 int64_t Model::chat_ctx(int chat) const { return m->chat_ctx(chat); }
+int64_t Model::chat_back(int chat) const {
+    if (chat > 0) return m->chat_ring_rows() - m->g.n_swa;
+    if (m->o.snap_every > 0) return INT64_MAX;   // (restore points: the first chat's alone)
+    return (m->chats.bound[0] == 0 || m->chats.c.empty() ? m->ring : m->chats.c[0].seq.ring) - m->g.n_swa;
+}
 int Model::chat_bound() const { return m->chats.bound[0] == m->chats.bound[1] ? m->chats.bound[0] : -1; }
 int Model::chats_room() const { return std::max(1, m->o.chats); }
+std::string Model::chats_why_not() const { return m->chats_off.empty() ? m->chats_why_not() : m->chats_off; }
 bool Model::has_mtp() const { return m->M.mtp; }
 bool Model::has_dfly2() const { return m->df.on; }
 int Model::pack_drafters() const {

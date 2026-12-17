@@ -118,6 +118,25 @@ struct Sim {
     }
 };
 
+// several chats at once (Model::chats_go) end with the sequence cut at its last kept token, the second conversation's
+// sizes: window 512, 2,560 rows, the last window a token and 7 drafts, none kept.  Returns how many steps back of up to
+// 2,048 tokens ring_holds allows though a row is gone (wrong) or refuses though all are there (needless)
+void cut_after_drafts(bool noted, int& wrong, int& needless) {
+    Sim s(2560, 512, 2048);
+    Toks t;
+    for (uint64_t i = 0; i < 6008; ++i) t.push_back(i * 0x9e3779b97f4a7c15ull + 1);
+    for (int64_t a = 0; a < 6000; a += 2000) s.forward(t.data() + a, 2000, a);
+    s.forward(t.data() + 6000, 8, 6000);
+    if (noted) hy4::ring_cut(6001, s.ring_lo, s.end, s.rows);
+    else s.end = 6001;
+    wrong = needless = 0;
+    for (int64_t d = 0; d <= 2048; ++d) {
+        const bool says = s.resumable(6001 - d), holds = s.really_holds(6001 - d);
+        wrong += says && !holds;
+        needless += !says && holds;
+    }
+}
+
 // a text's first n tokens and a question of its own
 Toks prompt(int64_t n, uint64_t q) {
     Toks v;
@@ -149,6 +168,12 @@ int main() {
     CHECK(from == 30 && wrong > 0);   // (the old check: the second C resumed over rows A wrote over - the bug)
     CHECK(issue_order(false, wrong, from) == 0);
     CHECK(from == 0 && wrong == 0);   // (ring_lo: refused, read from 0, every row right)
+
+    int bad = 0, needless = 0;
+    cut_after_drafts(false, bad, needless);
+    CHECK(bad == 6);                  // (only `end` lowered: 2,043 to 2,048 tokens back read rows the drafts wrote over)
+    cut_after_drafts(true, bad, needless);
+    CHECK(bad == 0 && needless == 0);
 
     // random requests over prefixes of one text, rewinds of every depth, sometimes drafts
     std::mt19937 rng(1091);

@@ -17,6 +17,14 @@ inline int64_t ring_lo_at(int64_t pos0, int64_t ring_lo, int64_t end, int64_t ro
     return pos0 == 0 ? 0 : std::max<int64_t>(ring_lo, end - rows);
 }
 
+// the rows cut at pos without a forward there (a run of several chats ends: its last window's dropped drafts lie past
+// pos): `end` lowered, and ring_lo keeps that those drafts wrote over the oldest rows
+inline void ring_cut(int64_t pos, int64_t& ring_lo, int64_t& end, int64_t rows) {
+    if (pos >= end) return;
+    ring_lo = ring_lo_at(pos, ring_lo, end, rows);
+    end = pos;
+}
+
 // whether a forward may start at pos: the `back` positions before it that it reads (its window, its indexer pool's
 // first rows) all held - at or above ring_lo and end - rows (the window start clamped at 0: a prompt shorter than the
 // window resumes at its next token)

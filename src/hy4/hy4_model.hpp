@@ -24,6 +24,9 @@
 
 namespace hy4 {
 
+struct ChatJob;
+enum class ChatRun;
+
 struct Options {
     std::string pack;
     std::vector<int> gpus;        // empty: every visible GPU
@@ -133,11 +136,20 @@ public:
     /// (base >= 0: the drafts after the first `base` only while every draft so far has a probability of at least `sure`)
     bool draft(int tok, int64_t pos, int n, float floor, std::vector<int>& drafts, std::vector<float>& conf,
                std::string& err, int base = -1, float sure = 0.0f);
-    // Options::chats at once (hy4_chats.hpp): the chat every call here works on from now on - nothing in flight
+    // Options::chats at once (hy4_chats.hpp): the chat every call here works on from now on - nothing in flight -
+    // and the answers of several chats whose prompts were read that way
     bool chat_bind(int chat, std::string& err);
     int64_t chat_ctx(int chat) const;        // (a chat's context)
+    int64_t chat_back(int chat) const;       // (how far before its end a chat can go on: its rings, or any place with restore points)
     int chat_bound() const;                  // (the chat whose caches forward() works on; -1: none whole)
     int chats_room() const;                  // (the chats this load has caches for)
+    std::string chats_why_not() const;       // (why chats cannot share the GPUs here; "": they can)
+    /// Before a second chat joins the first: the host buffers of their windows are there, or are made now.  false: not to
+    /// be had (nothing else changed, one chat alone goes on as before)
+    bool chats_ready(std::string& err);
+    // (pause: set by any thread - every chat parks behind its next accept, then the run is over)
+    bool chats_go(std::vector<ChatJob>& jobs, ChatRun how, uint64_t seed, std::string& err,
+                  const std::atomic<bool>* pause = nullptr);
     bool has_mtp() const;
     /// The DFly2 drafter is loaded (Options::dfly2): draft() is then its pass - up to n tokens after `tok` from one
     /// pass over the trunk's caches (nothing to keep in step: a forward leaves it what it needs).  has_draft(): either

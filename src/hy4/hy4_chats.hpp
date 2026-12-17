@@ -2,6 +2,15 @@
 // chat A, the other one runs its own for chat B.  ("Chat" here is the docs' and the server's "conversation".)
 // The engine's plain members (Layer::kv, hring, tokens ...) are the BOUND chat's: a GPU takes another chat by exchanging
 // them (Impl::chat_bind), so attention, ffn, head_tail and dfly_draft are the same code for one chat and for two.
+//
+// Who may touch what while two chats run:
+//   stage 0 (thread 0, t_pp_stage 0, GPU pp.g0): layers [0, pp.split), and the sequence's host values (ChatSeq)
+//   stage 1 (thread 1, t_pp_stage 1, GPU pp.g1): layers [pp.split, end), the head, the accept, the next draft step, and
+//                                                ChatHead.  It never reads `tokens` or `end`: a window's Engram rows
+//                                                are all looked up before stage 0 lets it go
+//   both: the CPU lane behind pp_lane_mu (pp_live true); the scores of HY4_HOT: thread 0 alone (chat_settle)
+// A GPU's bound chat changes only when nothing is queued there that reads the old one's pointers on the HOST (launches take
+// the pointers by value: work queued before the exchange is safe).
 #pragma once
 
 #include <atomic>
@@ -15,6 +24,17 @@
 #include "hy4_snap.hpp"
 
 namespace hy4 {
+
+// HY4_CHATS_BREAK=n (tests): one fault put in on purpose.  A test that passes with it proves nothing.  (6, 7 and 10: not used)
+enum ChatFault {
+    kFaultCache = 1,       // layer 5's cache is not exchanged: two chats write into the first one's
+    kFaultRowCounts = 2,   // a window starts with the row counts of whoever was there last
+    kFaultPicks = 3,       // stage 0 takes stage 1's place for HY4_HOT's picks away
+    kFaultStart = 4,       // the first run fails before it begins
+    kFaultWindow = 5,      // the fifth window fails
+    kFaultPinned = 8,      // no pinned memory for the windows
+    kFaultRing = 11,       // the rows that dropped drafts wrote over are forgotten
+};
 
 // ---- a chat's state (hy4_chats_state.inc) ----
 
@@ -54,5 +74,64 @@ struct Chats {
     std::vector<Chat> c;               // (empty: one chat, nothing here is used)
     int bound[2] = {0, 0};             // (the chat whose state a stage's members hold; its own entry in c is stale then)
 };
+
+// ---- a window in flight (hy4_chats_run.inc) ----
+
+// HY4_HOT's picks of a window, until its kept rows are known (Hot::pend ...).  Both stages write it, each its own layers
+struct WindowPicks {
+    std::vector<int> pend;             // [n_layer][W][n_used]
+    std::vector<char> on;              // [n_layer]
+    int64_t pos = 0;
+    int T = 0;
+};
+
+// a chat's window between the stages
+struct ChatWin {
+    int chat = 0, T = 0;
+    int64_t p0 = 0;
+    std::vector<int> ids;              // the token and its drafts
+    int* pos = nullptr;                // pinned [3][Tc]: the positions, as Impl::h_pos (the draft step writes that one)
+    float* hx = nullptr;               // pinned [W][hc][E]: stage 0's state on its way to the other GPU
+    float* logits = nullptr;           // pinned [W][n_vocab]
+    cudaEvent_t ev_read = nullptr;     // (stage 0's GPU has read the host's rows: h_x and its Engram rows)
+    cudaEvent_t ev_out = nullptr;      // (hx is there)
+    WindowPicks pend;
+};
+
+// (the bits of rows of logits into a hash: FNV)
+inline constexpr uint64_t kRowsHash = 1469598103934665603ull;
+inline uint64_t rows_hash(const float* rows, size_t n, uint64_t h) {
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t bits;
+        std::memcpy(&bits, rows + i, 4);
+        h = (h ^ bits) * 1099511628211ull;
+    }
+    return h;
+}
+
+// what a run is asked for, and what it gives: one chat's answer, its prompt read before.  It begins with the draft step after
+// `tok` and parks (pause, park_after) behind an accept, where Model::chat_bind, draft and forward or another run can go on
+struct ChatJob {
+    int chat = 0;
+    int tok = -1;                      // the answer's first token (the prompt's last row's top), or the one to go on with
+    int64_t pos = -1;                  // tok's position (-1: the chat's end.  Model::forward's last window may reach past it:
+                                       // drafts that were not kept).  Back: the next token's
+    int n_draft = 0;
+    float floor = 0.8f;
+    // The caller's accept, on the second stage's thread: a window's rows of logits (rows [0, T), row i behind ids[i], ids[0]
+    // the chat's `tok`).  kept: how many of the window's tokens stay, 1 .. T; next: the token behind them.  False: the answer
+    // is at its end (kept is set then too).  It may write into the rows (penalties)
+    std::function<bool(float* rows, const int* ids, int T, int& kept, int& next)> accept;
+    std::function<int()> drafts;       // how many drafts the next window may have, n_draft at most (same thread)
+    long long park_after = 0;          // (parks after so many rounds of this run; 0: no limit)
+    // out
+    uint64_t hash = kRowsHash;         // (rows_hash of every window's logits)
+    long long rounds = 0, offered = 0, kept = 0;
+    bool ended = false;
+    bool parked = false;               // (not at its end: tok is the token to go on with, its position the chat's end)
+};
+// how: the two stages overlapped on two threads; one step after another on this thread in the order the chats came; or
+// on this thread in a random order (seed) with everything that belongs to no chat filled with garbage at every border
+enum class ChatRun { kOverlap, kSerial, kShuffle };
 
 }  // namespace hy4
