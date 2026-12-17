@@ -1788,6 +1788,13 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
       # engine yet, so no src/ling include is added here; adding one would recompile every source.
       target_link_libraries(maya-hy4 PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target} ${_maya_gpu_blas_target}
                                              Threads::Threads sqlite3)
+      # 内置 CUDA VMM 显存池（--vram-vmm-reserve-mb / MAYA_HY4_VMM_RESERVE_MB）：
+      # cudaMalloc/cudaFree/cudaMemGetInfo 链接期 wrap 到池（仅 UNIX CUDA 构建；MSVC 无 --wrap）。
+      if(UNIX AND TARGET CUDA::cuda_driver)
+        target_sources(maya-hy4 PRIVATE src/hy4/hy4_vmm_pool.cpp)
+        target_link_libraries(maya-hy4 PRIVATE CUDA::cuda_driver)
+        target_link_options(maya-hy4 PRIVATE "-Wl,--wrap=cudaMalloc" "-Wl,--wrap=cudaFree" "-Wl,--wrap=cudaMemGetInfo")
+      endif()
       # (DS4_IQ_MIN_FORMS: on AMD the K-quants' minimum term rounded one way in the token and the window kernels -
       #  ds4_iq.cu's kMinG ..; a verify window's rows are then the rows the tokens get one at a time)
       target_compile_definitions(maya-hy4 PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)

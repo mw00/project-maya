@@ -231,3 +231,43 @@ basalt 提速核心不是单个 kernel，而是一批协同机制：row-tagged �
 - **PoC 结论**：值得做 SplitPipe 的可行性验证，但引擎内 per-slot staging 重构是非线性大工程；空泡数据支持"有空间"，不保证"投入产出划算"。用户 18:00 前继续研究。
 - **单路对照（校准 util 口径）**：同受控配置 --parallel 1 gen512 采102样本：两卡同时忙 24.5%、只GPU0 3.9%、只GPU1 28.4%、都闲 43.1%。单会话层严格串行（GPU0层0-7→GPU1层8-41）理论上不该"同时忙"，故 24.5% 主要是 nvidia-smi util 采样噪声/异步残留——**双路(17.3%)相比单路(24.5%)未提升两卡同时利用率，证实 --parallel 2 token 轮转没真正让两卡重叠**。真实同时忙可能接近0，SplitPipe 空间比绝对数字更大；但 util 口径偏粗，只看相对趋势。
 - **受控配置质量补充验证（13:xx）**：256K 深度 needle（fill 120000，needle 在 ~120K 深处）2 路：hit 0/2（模板问题，历史就波动，不作正确性判据）、cross=[] **零串扰 PASS**、守护未熔断、显存归零。视觉：受控配置 + `--vision on` 引擎 READY 成功，INFO 确认视觉塔 815MB 在 host、图片读取时临时借 829MB VRAM（prompt buffer）、**不增常驻显存**，落 CUDA1(head GPU)；即切换受控配置不丢视觉功能。端到端图片问答此前已验证（F16 阶段 Red 识别正确），当前改动不改视觉路径。
+
+## 13. KV 前缀树 / 内存池 / 硬盘池 / 跨 slot 共享（2026-12-10）
+
+协议三件事的现状（子 agent 只读深挖）：**硬盘 KV 池完整实现且生产在用**（index.db + .seg/.aux/.ckpt，XXH3 内容寻址，SQLite 前缀树，cap/GC/evict）；**跨 slot 共享前缀在磁盘层已支持**（全局 catalog、pick_catalog 严格前缀+图片 clamp，按 content id 命中，restore 进当前 bound slot 的 live caches）；"内存 KV 池"需正名——`MAYA_HY4_KV_STORE_GB` 是**磁盘 cap**不是 RAM，RAM 侧只有 WeakCkpt 弱元数据（不存 latent 行、per-slot、不跨 slot）。与当前改动（HY4_HOT_MULTI/L2_RA/--main-gpu 1/gpu-fetch）全部正交无冲突。
+
+**本轮落地两个低风险高价值接入**（commit 见下）：
+- **磁盘命中刷新 LRU（touch）**：kv_store.hpp 新增 `touch_catalog(root, req)`（内部 open Db + `Db::touch`，SQLite 内前缀比较刷新父链 last_used，不读 token BLOB）；hy4_main.cpp admit_prefix 磁盘命中后调用（854 附近）。`MAYA_HY4_KV_TOUCH=0` 可关。修复"被广泛共享的 ckpt 仍按创建时间被 evict、跨 slot 命中率随时间退化"。
+- **KV 目录锁**：hy4_main.cpp main 在 m.load 后、serve 前 acquire `hy4::KvDirLock`（flock 进程生命周期持有，kill -9 自动释放），防止两引擎同 root 写坏 index.db；`MAYA_HY4_KV_NOLOCK=1` 可关。
+
+**受控端到端验证**（tools/controlled_kv_e2e.py，48G 守护，16K+64 prompt）：run1 冷写盘（PP from=0，prefill 40378ms）；run2 冷重启后同前缀命中 **reused=16384**、prefill 4166ms（**9.7× 加速**）；**touch 验证 last_used 1796881177248→1796881651087 确实刷新**；守护全程未熔断、显存归零。锁文件正常。
+
+**未做（优先级低）**：gc 接入（清孤儿/坏段，维护性质不影响正确性）、catalog 进程内缓存（纯加速）、RAM weak→磁盘冷刷（大工程，B3 第二步）、跨 slot RAM weak 共享（不建议，磁盘层已覆盖）。
+
+## 14. SplitPipe 步 0：opt-in 总闸 + 纯能力探测（2026-12-10）
+
+- 按用户裁定启动 SplitPipe 大工程，从安全的步 0 开始（不改任何执行路径）。HEAD 03e179c 建备份 `backup/pre-splitpipe-40adad0`。
+- 改动（仅 hy4_model.cu/.hpp）：`HY4_SPLITPIPE` env（opt-in 默认关）+ Impl 成员 `splitpipe_req/splitpipe_ok`；`splitpipe_probe()` 纯判定（不分配 buffer、不照搬 pp_init 的 PP:off/cudaMalloc）——检查 n_seq>=2 / 非 TP / 无 spill / 非 PP / 层严格两段 / 两卡 / df.on(drafter 与 head 同卡)；`Model::splitpipe_ok()` getter；load 末尾（pp_init 后）调用。INFO 经现有 `info_lines()` 自动打印，未设 env 零输出（字节级不变）。
+- 现成字节对照工具：`HY4_LOGIT_HASH`（逐 token logits 哈希，析构时打印；需正常 QUIT，守护 SIGKILL 拿不到）——后续每步 A/B 用 `HY4_SPLITPIPE=0/1` + 同记忆文件 + temperature=0 比较。
+- 验证：受控配置（--parallel 2 --layer-split 8 --vram-experts 0.4 --main-gpu 1 --gpu-fetch gpu --dfly2）设 HY4_SPLITPIPE=1 引擎 READY，INFO `HY4_SPLITPIPE: capable (...) stage0 GPU 0 layers 0-7, stage1 GPU 1; drafter on head GPU`，守护未熔断、显存归零。步 0 无执行路径改动，字节级不变显然。
+- 后续大工程步骤（未实施）：① per-slot staging/scratch 重构 + 删三处全流同步(hy4_model.cu:12307/12320/12355)；② stage0/stage1 拆分(window_run:9493-9562)；③ 双缓冲 hand_off 交接(9366-9392)；④ draft 归位 stage1。风险：事件遗漏静默写坏 KV，需 LOGIT_HASH + needle 逐阶段兜底。
+- **步 1a 已实施**（commit 见下）：per-slot 化 5 个 pinned host staging 指针（h_x/h_pos/h_eg/h_valid/h_egs），保留全部全流同步、opt-in、VRAM+0、无速度收益（纯地基）。采用"live 指针 + seq_bind 换绑"，所有 kernel 读写点一行未动；新 buffer 从 slot0 初始字节 memcpy 播种；析构去重 free。stage_per_slot = splitpipe_req && n_seq>1 && tp<=1 && df.on。子agent复审无P0/P1（P2-2 条件过宽/P2-3 mtp async+TP/文案 已修）。受控 needle 2/2 零串扰 PASS、显存+0、守护未熔断。
+- **LOGIT_HASH 在此场景不可靠**：clean 对照（无dfly/fetch，parallel2）SP=0/1 hash 不同，且 SP=1 同配置连跑两次 hash 也不同（调度/专家放置非确定性）——故字节 A/B 无法作为 parallel2 的判据，step1a 字节一致性靠静态审查（读写点未动 + 整块播种 + 换槽前 sync_all）保证。LOGIT_HASH 仅 parallel1（调度固定）可靠。
+- **draft 数扫描（受控 48G，32K，fetch+dfly）**：draft=5 → 39.6 tok/s（最优），draft=8 → 28.16，draft=12 → 28.13。接受率虽高（85-91%）但 draft 越多 verify 窗口越大、拷贝开销越高，净收益反降。**draft=5 是最优点，不再扫**。受控 48G 下 ~40 tok/s 是当前硬件/预算的实用上限。
+
+## 16. SplitPipe 步1b 静态分析结论：不建议单独做（2026-12-10）
+
+用户 15:17 回来要求"直接研究 SplitPipe"。子 agent 深挖同步链后**推翻了步1b 的价值**，结论基于源码（未改任何执行路径）：
+- **forward 尾同步（hy4_model.cu:12408-12418）在当前配置是纯冗余**：它与 chunk 间同步（12395-12404）同步同一组 7 条流；唯一增量 `hm.s` 仅在 `tp>1 && mtp_own` 创建，生产/受控 `tp<=1` 时为 null → 删它收益 ≈0（相对 ~25ms decode 单步在 0.1% 以下）。
+- **每 slot 每 round 只有 1 次 forward**：decode round 里 `m.draft`（1937-1944）后 `1948`（单 token forward）与 `1960`（draft window forward）是**互斥分支**，不是先后；round 间永远有 `sync_all`（hy4_main.cpp:2120）。故"双缓冲"没有用武之地——step1a 已让两 slot 的 staging 独立，无需 k&1。
+- **真正串行点是 serve 主循环的 `sync_all()`（2120/2141，每 GPU `cudaDeviceSynchronize`）**：2120 在每个 slot 前排空所有 GPU，是重叠的第一道门；但它承担 DONE 专家计数（2027-2037）与 `hot_multi` 换槽（2143-2144）的正确性，不能随便删。2141 作为 round fence 保留。
+- **要真正重叠必须一次性处理 2120+12395+12408+12444**：draft 尾同步（12444）不能简单删——draft scratch（`df.x/e0/in/top/keys/nk/snap`、`hg.xa/xf/y/h`）跨 slot 共享，删它要么把整套 draft scratch per-slot 化（大工程），要么把主循环改成"先所有 slot draft → 再所有 slot forward"两阶段（即 step1d 提前）。已超出"步1b"范畴。
+- **hand_off（hy4_model.cu:9418）`cudaStreamSynchronize(pa.s)` 每 forward 至少一次**，本机 IOMMU host 中转（`9418` 日志实证）空泡更长；去它需要 hand_off 事件化 + 跨卡缓冲 per-slot，超大工程。
+- **曾尝试运行时同步诊断 PoC**（HY4_SYNC_DIAG opt-in，cudaStreamQuery 统计屏障空等比例），但因 undo 注入丢失/多会话析构输出路径问题未取到数据；已撤销全部诊断代码、重编译干净版本。静态证据充分，不再依赖运行时诊断。
+- **结论/建议**：步0+步1a 已是安全的地基（探针 + per-slot staging，无执行路径改动/无收益）。真正提速需合并 1b/1c/1d 的非线性大工程，且主瓶颈是 CPU-lane 专家（PROF 62%）、两卡同时忙仅 17%（空泡 PoC）——投入产出不保。除非用户明确要全力大改，否则维持现状；当前 48G 受限下 ~40 tok/s 是实用上限。
+
+## 15. 视觉塔 CPU offload 预研（2026-12-10）
+
+- 现状：视觉塔权重 815MB 已在 host mmap（`hy4_vision.cu:298`），图片编码的 829MB 是「借 prompt buffer 的瞬时 scratch」（`hy4_model.cu:4267`，`HY4_VISION_LEND` 默认开），**常驻显存为 0**——当前已满足 48G 约束，切受控配置不丢视觉（已实测 READY）。
+- 真正「CPU only 编码」需移植 basalt `src/vision/encoder_cpu.cpp`+`gemm_cpu.cpp`（AVX2/AVX512，接受 Hy4 几何 embd1152/heads16/patch16/ffn4304），opt-in `HY4_VISION_CPU`。收益=消除图片编码瞬时 829MB GPU scratch；代价=27 层视觉全 CPU 慢、数值对齐难（GPU 用 TF32/BF16，basalt 有 round_bf16 quirks）。basalt 自己 Hy4 生产也只用 `vision dynamic`（staged pinned），不用 CPU 编码。
+- 结论：48G 约束下常驻显存已为 0，CPU encoder 收益/风险不成比例。推荐 C（确认现状）+ 可选缩 `vision.max_pixels` 降瞬时峰值；未实施 CPU encoder，除非用户明确要「图片编码零 GPU」。

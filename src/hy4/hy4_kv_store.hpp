@@ -36,6 +36,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <list>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -652,6 +653,83 @@ inline bool save_checkpoint_refs(const std::string& root,
     return true;
 }
 
+// ---- opt-in RAM read-cache for materialize() --------------------------------
+//
+// MAYA_HY4_KV_RAM_GB: keep the shard payloads a restore reads in host RAM, keyed by content
+// id, so a cross-slot / next-round restore is served from RAM instead of re-reading the disk.
+// The disk (index.db + .seg + .ckpt) stays the authority; this is a pure accelerator and holds
+// nothing a restart must preserve.  A hit skips both the disk read and the re-hash (the payload
+// was verified before it was cached).  Content ids make identical 16K shards shared by many
+// checkpoints occupy one entry, so the pool grows with the *distinct* prefix bytes, not
+// N x full-snapshot.  0 = off: materialize() returns the same bytes as the old path
+// (the only extra cost is an uncontended lock + an empty-map find per shard).
+class RamSegCache {
+public:
+    static RamSegCache& instance() {
+        static RamSegCache c;
+        return c;
+    }
+    bool enabled() const { return cap_ != 0; }
+    bool get(const std::string& h, std::vector<uint8_t>& out) {
+        std::lock_guard<std::mutex> g(mu_);
+        auto it = map_.find(h);
+        if (it == map_.end()) { ++miss_; return false; }
+        out = it->second.payload;
+        ++hit_;
+        lru_.splice(lru_.begin(), lru_, it->second.pos);
+        return true;
+    }
+    void put(const std::string& h, const std::vector<uint8_t>& payload) {
+        std::lock_guard<std::mutex> g(mu_);
+        if (cap_ == 0 || payload.size() > cap_) return;
+        auto it = map_.find(h);
+        if (it != map_.end()) { lru_.splice(lru_.begin(), lru_, it->second.pos); return; }
+        Entry e;
+        e.payload = payload;
+        e.bytes = payload.size() + h.size();
+        auto ins = map_.emplace(h, std::move(e));
+        if (!ins.second) return;                    // (another put stored it meanwhile - keep the first)
+        lru_.push_front(h);
+        ins.first->second.pos = lru_.begin();
+        used_ += ins.first->second.bytes;           // account only after the insert landed (bad_alloc-safe)
+        trim_locked();
+    }
+    void stats(uint64_t& hit, uint64_t& miss, size_t& bytes, size_t& entries) {
+        std::lock_guard<std::mutex> g(mu_);
+        hit = hit_; miss = miss_; bytes = used_; entries = map_.size();
+    }
+private:
+    RamSegCache() {
+        if (const char* v = std::getenv("MAYA_HY4_KV_RAM_GB")) {
+            char* end = nullptr;
+            const long g = std::strtol(v, &end, 10);
+            if (end != v && g > 0) {
+                cap_ = (size_t) g << 30;
+                std::fprintf(stderr, "INFO kv ram-cache: %ld G (materialize host-RAM read-cache, content-id keyed, LRU)\n", g);
+            }
+        }
+    }
+    struct Entry {
+        std::vector<uint8_t> payload;
+        std::list<std::string>::iterator pos;
+        size_t bytes = 0;
+    };
+    void trim_locked() {
+        while (used_ > cap_ && !lru_.empty()) {
+            const std::string h = lru_.back();
+            lru_.pop_back();
+            auto it = map_.find(h);
+            if (it != map_.end()) { used_ -= it->second.bytes; map_.erase(it); }
+        }
+    }
+    mutable std::mutex mu_;
+    size_t cap_ = 0;         // 0 = off
+    size_t used_ = 0;
+    uint64_t hit_ = 0, miss_ = 0;
+    std::unordered_map<std::string, Entry> map_;
+    std::list<std::string> lru_;   // front = most recently used
+};
+
 // ---- catalog / materialize -------------------------------------------------
 
 // Startup catalog: index.db + ckpt headers only.  No payload is read and no
@@ -693,10 +771,41 @@ inline bool load_catalog(const std::string& root, std::vector<CatalogEntry>& out
     return !out.empty();
 }
 
-// Read one catalog entry's payload.  Every shard is verified twice: by its
-// XXH3 trailer and by recomputing its content id from the bytes just read (so
-// a re-sealed but altered shard is still caught).  A bad shard/blob expires the
-// whole checkpoint chain in SQLite (ancestors stay valid) and fails the read.
+// Refresh last_used of every checkpoint whose token prefix is covered by `req`
+// (ancestors included, descendants not) after a disk hit.  Cheap: the prefix
+// compare and the updates run inside SQLite; no token blobs are loaded into C++.
+// On by default when the KV store is on; MAYA_HY4_KV_TOUCH=0 disables it (byte-level fallback).
+inline bool touch_catalog(const std::string& root, const int32_t* req, size_t n,
+                          std::vector<std::string>* logs = nullptr) {
+    if (root.empty() || n == 0 || !req) return true;
+    if (const char* e = std::getenv("MAYA_HY4_KV_TOUCH"))
+        if (std::atoi(e) == 0) return true;
+    kv_index::Db idx;
+    std::string ierr;
+    if (!idx.open(root, ierr)) {
+        if (logs) logs->push_back("hy4 kv-store: touch: index unavailable (" + ierr + ")");
+        return false;
+    }
+    std::string terr;
+    size_t touched = 0;
+    const uint64_t stamp = (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    if (!idx.touch(std::vector<int32_t>(req, req + n), stamp, &touched, terr)) {
+        if (logs) logs->push_back("hy4 kv-store: touch: " + terr);
+        return false;
+    }
+    if (logs) logs->push_back("hy4 kv-store: touched " + std::to_string(touched) + " checkpoints");
+    return true;
+}
+
+
+// Read one catalog entry's payload.  A shard is verified when it is first read:
+// by its XXH3 trailer and by recomputing its content id from the bytes (so a
+// re-sealed but altered shard is caught).  A shard served from the RAM cache was
+// already verified when it was cached, so a hit skips the re-verify - the disk
+// stays the authority (a corrupt-on-disk shard is caught on the first miss).  A
+// bad shard/blob expires the whole checkpoint chain in SQLite (ancestors stay
+// valid) and fails the read.
 inline bool materialize(const std::string& root,
                         const kv_codec::Hy4Expect& ex,
                         const std::string& rid,
@@ -736,14 +845,18 @@ inline bool materialize(const std::string& root,
             err += "; expire_blob: " + ierr;
     };
 
+    RamSegCache& ram = RamSegCache::instance();
     for (const auto& s : segs) {
         std::vector<uint8_t> payload;
-        std::string perr;
-        if (!read_shard(seg_path(root, seg_dir, s.hash), payload, perr) ||
-            codec.identity(ex, s.kind, s.n_tokens, payload) != s.hash) {
-            err = "kv-store block " + s.hash + ": " + (perr.empty() ? "content id mismatch" : perr);
-            expire_seg(s.hash);
-            return false;
+        if (!ram.get(s.hash, payload)) {
+            std::string perr;
+            if (!read_shard(seg_path(root, seg_dir, s.hash), payload, perr) ||
+                codec.identity(ex, s.kind, s.n_tokens, payload) != s.hash) {
+                err = "kv-store block " + s.hash + ": " + (perr.empty() ? "content id mismatch" : perr);
+                expire_seg(s.hash);
+                return false;
+            }
+            ram.put(s.hash, payload);
         }
         out.blobs.push_back({s.kind, s.block, std::move(payload)});
     }

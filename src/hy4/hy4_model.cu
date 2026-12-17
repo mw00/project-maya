@@ -340,6 +340,25 @@ thread_local int t_mtp_kept = 0;
 thread_local bool t_mtp_q4k = false;
 // (HY4_PP: the pipeline stage the calling thread runs - 1 on pp_worker's thread alone, 0 on every other)
 thread_local int t_pp_stage = 0;
+// (SplitPipe S4: the stage the calling thread runs - 1 on sp_worker's thread alone, 0 on every other.  Kept
+//  separate from t_pp_stage so PP and SplitPipe never share a stage slot.  Default 0 = live/global bindings.)
+thread_local int t_sp_stage = 0;
+// (SplitPipe S4c) which stage-view slot the calling thread reads (0/1).  Default 1 keeps S4b's behaviour
+// byte-identical; the worker sets it to its job's slot.  With t_sp_stage==0 the SP_* accessors still use
+// the live fields, so this only matters on stage 1.
+thread_local int t_sp_view = 1;
+// (SplitPipe S4b) RAII switch of the calling thread's stage; restores on every return/exception path.
+struct SpStageGuard {
+    int prev;
+    explicit SpStageGuard(int st) : prev(t_sp_stage) { t_sp_stage = st; }
+    ~SpStageGuard() { t_sp_stage = prev; }
+};
+// (SplitPipe S4c) RAII switch of the calling thread's view slot; restores on every path.
+struct SpViewGuard {
+    int prev;
+    explicit SpViewGuard(int v) : prev(t_sp_view) { t_sp_view = v; }
+    ~SpViewGuard() { t_sp_view = prev; }
+};
 // What each GPU's memory holds, by part - the web app's map of the GPUs (the VRAM lines, Model::vram_lines; the server's
 // serve/gpu_map.py): every allocation on a thread is charged to its part now, which VPart sets for a scope - the dense
 // weights (the default), the KV caches, the routed experts, the drafter (the MTP block, the drafts' head, DFly2), the
@@ -478,6 +497,9 @@ struct Gpu {
     float* ho_buf[2] = {nullptr, nullptr};
     size_t ho_b = 0;
     cudaEvent_t ho_in[2] = {nullptr, nullptr}, ho_out = nullptr;
+    // SplitPipe step 1b: a hand-off's source side records this after its last producer on s; the peer
+    // copy on the destination's stream waits on it instead of the host blocking on cudaStreamSynchronize(s).
+    cudaEvent_t ho_src = nullptr;
     std::vector<void*> allocs;
     size_t used = 0;
     size_t vbytes[kVParts] = {};   // (alloc's bytes by part: VramPart)
@@ -736,6 +758,8 @@ struct Model::Impl {
         // each trunk layer's picks of its last window's rows [n][W][maxk] and their counts [n][W] (device), the
         // window's first position and rows (a prompt chunk: its last row alone); the query block's lists (device)
         int *snap = nullptr, *snap_nk = nullptr, *keys = nullptr, *nk = nullptr;
+        uint16_t* pick = nullptr;                 // (tiered) the drafter's picked rows gathered from ring + host
+        int* dplo = nullptr;                      // ... and where each token's rows start there [W]
         int64_t snap_p0 = -1;
         int snap_T = 0;
         const int *cur_keys = nullptr, *cur_nk = nullptr;   // (the layer in flight: attn_core's external keys)
@@ -777,6 +801,10 @@ struct Model::Impl {
     // (HY4_PP: a pipelined forward in flight - both stages' threads call into the CPU lane: pp_lane_mu serialises
     //  lane->parallel_for and cpu_experts, which upstream otherwise calls from the one engine thread)
     std::atomic<bool> pp_live{false};
+    // SplitPipe S4c: when its worker overlaps the main thread, both call into the CPU lane; serialize
+    // exactly as HY4_PP does.  lane_shared() is the unified gate (replaces raw pp_live reads).
+    std::atomic<bool> sp_overlap{false};
+    bool lane_shared() const { return pp_live.load(std::memory_order_relaxed) || sp_overlap.load(std::memory_order_relaxed); }
     std::mutex pp_lane_mu;
     // the expert profile: uint32 [n_layer][n_expert] routings - read (Options::profile: the most routed stay in VRAM),
     // counted where the routes reach the host (the CPU lane's layers, every layer with Options::profile_out) and
@@ -819,6 +847,16 @@ struct Model::Impl {
         int64_t swaps = 0, picks = 0, hits = 0, rounds = 0;
         double swap_s = 0;
     } hot;
+    // HY4_SPLITPIPE (opt-in, off by default): stage a layer-split two-conversation forward so GPU0's stage-k and GPU1's
+    // stage-(k-1) overlap.  Step 0 only probes whether this build/load can ever support it (no execution-path change);
+    // the per-slot staging rework and stage split come later.  splitpipe_ok caches the pure, side-effect-free probe.
+    const bool splitpipe_req = [] {
+        const char* e = std::getenv("HY4_SPLITPIPE");
+        return e && *e && std::atoi(e) != 0;
+    }();
+    bool splitpipe_ok = false;
+    bool stage_per_slot = false;          // (step 1a) per-slot pinned host staging; set in session_alloc after n_seq_ is known
+
     // MAYA_HY4_VISION_CACHE_MB (default 256, 0 = off): a host-only LRU of finished picture-encode rows,
     // hash -> F32 [tokens][n_embd].  Read once here at construction - never on the decode path.  It holds only
     // the tower's output rows; the tower's weight host mapping (page cache) is a different thing and untouched.
@@ -1027,14 +1065,18 @@ struct Model::Impl {
     // ---------------------------------------------------------------- --parallel N: per-conversation state
     // One slot is the ordinary engine (n_seq_ == 1: nothing below is ever touched, byte-for-byte as before).  With N
     // slots, the per-position caches and the session cursors below are held once per slot; seq_bind() swaps the bound
-    // slot's set into the live Impl fields the kernels read.  Scratch (Gpu arenas/streams, h_pos, df.x/e0/.../top,
-    // sh[2], pp) is deliberately NOT here: every slot points at the same buffers.
+    // slot's set into the live Impl fields the kernels read.  Most scratch (Gpu arenas/streams, df.x/e0/.../top,
+    // sh[2], pp) is deliberately NOT here: every slot points at the same buffers.  Exception: with HY4_SPLITPIPE
+    // (step 1a) the pinned host staging (h_x/h_pos/h_eg/h_valid/h_egs) IS per-slot, rebound on seq_bind.
     int n_seq_ = 1;                      // Model::n_seq()
     int cur_ = 0;                        // the bound slot
     struct SessionCache {
         uint16_t* kv = nullptr;          // the latent cache (a row a position, or the SWA layer's ring)
         float* pooled = nullptr;         // indexer pooled keys
         float* ivg = nullptr;            // indexer value | gate ring
+        int* tag = nullptr;              // (tiered) the VRAM ring's slot -> position tags, per conversation
+        uint16_t* hrows = nullptr;       // (tiered) every position's row in pinned host, per conversation
+        int64_t hi = 0;                  // (tiered) one past the highest position stored in this conversation
     };
     struct SessionState {
         std::vector<SessionCache> caches;   // parallel to cache_layers_
@@ -1056,6 +1098,13 @@ struct Model::Impl {
         std::vector<char> hot_pend_on;
         int64_t hot_pend_pos = 0;
         int hot_pend_T = 0;
+        // HY4_SPLITPIPE step 1a (opt-in): per-slot pinned host staging.  Live Impl fields are rebound to these on
+        // seq_bind, so two conversations no longer overwrite each other's input staging.  slot 0 keeps the originals.
+        float* h_x = nullptr;               // [Tc][hc][E]
+        int* h_pos = nullptr;               // [3][Tc]
+        uint8_t* h_eg = nullptr;            // [modules][Tc][cols][dim]
+        float* h_valid = nullptr;           // [Tc]
+        float* h_egs = nullptr;             // [modules][Tc][cols] (may be null: no row scales)
     };
     std::vector<SessionState> sessions_;
     // (B3b, opt-in) RAM weak checkpoints.  Deliberately NOT inside SessionState: the
@@ -1088,6 +1137,23 @@ struct Model::Impl {
         ++weak_epoch_[(size_t) s];
         weak_safe_from_[(size_t) s] = at;
     }
+    // Opt-in (MAYA_HY4_WEAK_PRUNE): a forward that starts at pos0 overwrites rows [pos0, ...),
+    // so every weak point at > pos0 is no longer this sequence's - drop it.  This is the Ling
+    // P0-3 prune applied at *every* forward start, not only when a weak point is hit; without
+    // it a rewound/forked prefill can leave a stale longer point that later false-hits (its
+    // rows were overwritten).  A normal continue (pos0 == end == the latest at) drops nothing.
+    void weak_prune_at(int64_t pos0) {
+        if (!Model::kv_store_enabled()) return;
+        const char* v = std::getenv("MAYA_HY4_WEAK_PRUNE");
+        if (!v || !*v || *v == '0') return;
+        if (weak_by_slot_.size() != (size_t) n_seq_) return;
+        const int s = std::max(0, std::min(cur_, n_seq_ - 1));
+        std::vector<WeakCkpt>& q = weak_by_slot_[(size_t) s];
+        if (q.empty()) return;
+        q.erase(std::remove_if(q.begin(), q.end(),
+                               [&](const WeakCkpt& w) { return w.at > pos0; }),
+                q.end());
+    }
 
     std::vector<Layer*> cache_layers_;      // the layers whose kv / pooled / ivg follow the bound slot
 
@@ -1098,14 +1164,18 @@ struct Model::Impl {
             Layer& l = df.L[(size_t) i];
             if (!l.ext) continue;
             const int tgt = df.tgt[(size_t) i];   // (an ext layer's own il is past the trunk: check its target)
-            if (tgt >= 0 && tgt < g.n_layer) l.kv = L[(size_t) tgt].kv;
+            if (tgt >= 0 && tgt < g.n_layer) {
+                const Layer& t = L[(size_t) tgt];
+                l.kv = t.kv; l.ring = t.ring; l.res = t.res;   // (tiered: read the trunk's ring/host through its state)
+                l.tag = t.tag; l.hrows = t.hrows; l.hi = t.hi;
+            }
         }
     }
     void save_state(SessionState& S) {
         S.caches.resize(cache_layers_.size());
         for (size_t k = 0; k < cache_layers_.size(); ++k) {
             const Layer& l = *cache_layers_[k];
-            S.caches[k] = SessionCache{l.kv, l.pooled, l.ivg};
+            S.caches[k] = SessionCache{l.kv, l.pooled, l.ivg, l.tag, l.hrows, l.hi};
         }
         S.hring = hring;
         S.end = end; S.ring_lo = ring_lo; S.mtp_done = mtp_done; S.mtp_apos = mtp_apos; S.mtp_atok = mtp_atok;
@@ -1113,11 +1183,15 @@ struct Model::Impl {
         S.snap = df.snap; S.snap_nk = df.snap_nk; S.snap_p0 = df.snap_p0; S.snap_T = df.snap_T;
         S.hot_rec = hot.rec; S.hot_pend = hot.pend; S.hot_pend_on = hot.pend_on;
         S.hot_pend_pos = hot.pend_pos; S.hot_pend_T = hot.pend_T;
+        if (stage_per_slot) {
+            S.h_x = h_x; S.h_pos = h_pos; S.h_eg = h_eg; S.h_valid = h_valid; S.h_egs = h_egs;
+        }
     }
     void apply_state(const SessionState& S) {
         for (size_t k = 0; k < cache_layers_.size() && k < S.caches.size(); ++k) {
             Layer& l = *cache_layers_[k];
             l.kv = S.caches[k].kv; l.pooled = S.caches[k].pooled; l.ivg = S.caches[k].ivg;
+            l.tag = S.caches[k].tag; l.hrows = S.caches[k].hrows; l.hi = S.caches[k].hi;
         }
         hring = S.hring;
         end = S.end; ring_lo = S.ring_lo; mtp_done = S.mtp_done; mtp_apos = S.mtp_apos; mtp_atok = S.mtp_atok;
@@ -1125,12 +1199,16 @@ struct Model::Impl {
         df.snap = S.snap; df.snap_nk = S.snap_nk; df.snap_p0 = S.snap_p0; df.snap_T = S.snap_T;
         hot.rec = S.hot_rec; hot.pend = S.hot_pend; hot.pend_on = S.hot_pend_on;
         hot.pend_pos = S.hot_pend_pos; hot.pend_T = S.hot_pend_T;
+        if (stage_per_slot) {
+            h_x = S.h_x; h_pos = S.h_pos; h_eg = S.h_eg; h_valid = S.h_valid; h_egs = S.h_egs;
+        }
         ext_rebind();
     }
     // Allocate one more full set of caches per extra slot.  Called at the end of the load, after every layer's
     // ordinary allocation, so the existing caches() routine does the sizing and the zeroing.  A failure leaves the
     // partially allocated buffers in Gpu::allocs (freed by ~Impl) and returns a clear error - never an OOM crash.
     bool session_alloc(std::string& err) {
+        stage_per_slot = splitpipe_req && n_seq_ > 1 && tp <= 1 && df.on;   // only where the probe could be capable
         if (n_seq_ <= 1) return true;
         cache_layers_.clear();
         auto add = [&](Layer& l) {
@@ -1146,8 +1224,30 @@ struct Model::Impl {
         const size_t pooled_b = ((size_t) (o.max_ctx / g.ix_kpool) + 1) * (size_t) g.ix_dim * pool_b();
         const size_t ivg_b = (size_t) ring * 2 * (size_t) g.ix_dim * pool_b();
         const size_t hring_b = (size_t) ring * (size_t) g.n_embd;
+        // step 1a: sizes of the pinned host staging (same formulas as the slot-0 allocation at load)
+        const size_t hx_b = sizeof(float) * (size_t) Tc * (size_t) g.hc * (size_t) g.n_embd;
+        const size_t heg_b = (size_t) std::max(1, pk.eg.modules) * (size_t) Tc *
+                             (size_t) std::max(1, pk.eg.cols()) * (size_t) std::max(1, pk.eg.head_dim);
+        const size_t hval_b = sizeof(float) * (size_t) Tc;
+        const size_t hpos_b = sizeof(int) * 3 * (size_t) Tc;
+        const size_t hegs_b = sizeof(float) * (size_t) pk.eg.modules * (size_t) Tc * (size_t) pk.eg.cols();
         for (int s = 1; s < n_seq_; ++s) {
             SessionState& S = sessions_[(size_t) s];
+            // (P2) every slot needs its own hot window buffer.  This copy mainly pre-reserves capacity for each
+            // slot; session_finish() later clears the size (capacity stays), and hot_count()/hot_settle() guard
+            // the real use.  It used to be the only sizing, which apply_state() could undo to an empty vector.
+            S.hot_pend = sessions_[0].hot_pend;
+            S.hot_pend_on = sessions_[0].hot_pend_on;
+            S.hot_pend_pos = sessions_[0].hot_pend_pos;
+            S.hot_pend_T = sessions_[0].hot_pend_T;
+            if (stage_per_slot) {   // per-slot pinned input staging; VRAM +0, this is host RAM only
+                // copy slot 0's initial bytes so an accidental read of a not-yet-rewritten region matches the baseline
+                CK(cudaMallocHost(&S.h_x, hx_b));       std::memcpy(S.h_x, h_x, hx_b);
+                CK(cudaMallocHost(&S.h_pos, hpos_b));   std::memcpy(S.h_pos, h_pos, hpos_b);
+                CK(cudaMallocHost(&S.h_eg, heg_b));     std::memcpy(S.h_eg, h_eg, heg_b);
+                CK(cudaMallocHost(&S.h_valid, hval_b)); std::memcpy(S.h_valid, h_valid, hval_b);
+                if (h_egs) { CK(cudaMallocHost(&S.h_egs, hegs_b)); std::memcpy(S.h_egs, h_egs, hegs_b); }
+            }
             S.caches.resize(cache_layers_.size());
             for (size_t k = 0; k < cache_layers_.size(); ++k) {
                 const Layer& src = *cache_layers_[k];
@@ -1157,7 +1257,8 @@ struct Model::Impl {
                 CK(cudaSetDevice(gp.dev));
                 VPart vpart(src.mtp ? kVDrafter : kVKv);
                 SessionCache& c = S.caches[k];
-                const size_t kv_b = src.ring > 0 ? (size_t) src.ring * kv_rb() : (size_t) o.max_ctx * kv_rb();
+                const size_t kv_b = src.res > 0 ? (size_t) src.res * kv_rb()
+                                  : (src.ring > 0 ? (size_t) src.ring * kv_rb() : (size_t) o.max_ctx * kv_rb());
                 if ((src.kv && !gp.alloc(c.kv, kv_b / 2, err)) ||
                     (src.pooled && !gp.alloc(c.pooled, pooled_b / 4, err)) ||
                     (src.ivg && !gp.alloc(c.ivg, ivg_b / 4, err))) {
@@ -1168,6 +1269,27 @@ struct Model::Impl {
                 if (c.kv) CK(cudaMemcpy(c.kv, src.kv, kv_b, cudaMemcpyDeviceToDevice));
                 if (c.pooled) CK(cudaMemcpy(c.pooled, src.pooled, pooled_b, cudaMemcpyDeviceToDevice));
                 if (c.ivg) CK(cudaMemcpy(c.ivg, src.ivg, ivg_b, cudaMemcpyDeviceToDevice));
+                if (src.res > 0) {
+                    // (per-slot tiered KV: its own ring tags and its own pinned host rows; spill stays off in multi)
+                    if (src.tag && !gp.alloc(c.tag, (size_t) src.res, err)) {
+                        err = "--parallel " + std::to_string(n_seq_) + ": not enough VRAM for conversation " +
+                              std::to_string(s) + "'s KV ring tags: " + err;
+                        return false;
+                    }
+                    if (c.tag) CK(cudaMemset(c.tag, 0xff, sizeof(int) * (size_t) src.res));
+                    const size_t hb = (spill() ? (size_t) sp_res + (size_t) sp_m * sp_f : (size_t) o.max_ctx) * kv_rb();
+                    if (cudaHostAlloc((void**) &c.hrows, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+                        c.hrows = nullptr;
+                        cudaGetLastError();
+                        err = "--parallel " + std::to_string(n_seq_) + ": not enough pinned host memory for conversation " +
+                              std::to_string(s) + "'s KV rows (" + std::to_string((double) hb / 1e9) +
+                              " GB a layer, " + std::to_string((double) hb * (double) cache_layers_.size() / 1e9) +
+                              " GB for this conversation): a smaller --max-context, or 8-bit rows (--kv q8)";
+                        return false;
+                    }
+                    tiered_host_all_.push_back(c.hrows);
+                    c.hi = 0;
+                }
             }
             {
                 Gpu& hg = G[(size_t) head_gpu];
@@ -1209,6 +1331,7 @@ struct Model::Impl {
             S.tokens.clear(); S.snaps.clear(); S.snap_host.clear(); S.snap_bytes = 0; S.imgs.clear(); S.st = st0;
             S.snap_p0 = -1; S.snap_T = 0;
             S.hot_rec = false; S.hot_pend.clear(); S.hot_pend_on.clear(); S.hot_pend_pos = 0; S.hot_pend_T = 0;
+            for (SessionCache& c : S.caches) c.hi = 0;   // (tiered) a fresh conversation starts with an empty ring
         }
         cur_ = 0;
         apply_state(sessions_[0]);
@@ -1466,6 +1589,7 @@ struct Model::Impl {
             if (v && std::atoi(v) != 0) ps_verify();
         }
         pp_release();   // (HY4_PP: thread B stopped, its buffers back)
+        sp_release();   // (SplitPipe S3: handoff rx double-buffer back)
         if (hs_crew) {
             hs_abort.store(true, std::memory_order_relaxed);
             if (hs_freq) *(volatile unsigned*) hs_freq = hs_seq + 0x40000000u;
@@ -1533,15 +1657,25 @@ struct Model::Impl {
                 if (gp.ho_buf[h]) cudaFreeHost(gp.ho_buf[h]);
             }
             if (gp.ho_out) cudaEventDestroy(gp.ho_out);
+            if (gp.ho_src) cudaEventDestroy(gp.ho_src);   // SplitPipe step 1b
             if (gp.s) cudaStreamDestroy(gp.s);
         }
-        if (h_x) cudaFreeHost(h_x);
-        if (h_eg) cudaFreeHost(h_eg);
+        if (stage_per_slot) {   // step 1a: free every slot's staging exactly once (live h_* alias one of them)
+            std::vector<void*> seen;
+            auto add = [&](void* p) { if (p && std::find(seen.begin(), seen.end(), p) == seen.end()) {
+                seen.push_back(p); cudaFreeHost(p); } };
+            for (const SessionState& S : sessions_) {
+                add(S.h_x); add(S.h_pos); add(S.h_eg); add(S.h_valid); add(S.h_egs);
+            }
+        } else {
+            if (h_x) cudaFreeHost(h_x);
+            if (h_eg) cudaFreeHost(h_eg);
+            if (h_valid) cudaFreeHost(h_valid);
+            if (h_egs) cudaFreeHost(h_egs);
+            if (h_pos) cudaFreeHost(h_pos);
+        }
         if (h_top) cudaFreeHost(h_top);
-        if (h_valid) cudaFreeHost(h_valid);
-        if (h_egs) cudaFreeHost(h_egs);
         if (eg_dump) std::fclose(eg_dump);
-        if (h_pos) cudaFreeHost(h_pos);
         if (h_emb) cudaFreeHost(h_emb);
         if (df.h_emb) cudaFreeHost(df.h_emb);
         if (sh[0].h_ids) cudaFreeHost(sh[0].h_ids);
@@ -1553,6 +1687,8 @@ struct Model::Impl {
         if (sh[0].h_pmap) cudaFreeHost(sh[0].h_pmap);
         if (sh[0].h_pmap2) cudaFreeHost(sh[0].h_pmap2);
         for (uint16_t* p : kv_host)
+            if (p) cudaFreeHost(p);
+        for (uint16_t* p : tiered_host_all_)
             if (p) cudaFreeHost(p);
         for (int* p : sp_host)
             if (p) cudaFreeHost(p);
@@ -1854,6 +1990,7 @@ struct Model::Impl {
         return kv_res() > 0 ? (size_t) kSub * (g.ix_top_k + g.ix_kpool) * (kv_rb() + 8) + (size_t) o.max_ctx * 4 + 1024 : 0;
     }
     std::vector<uint16_t*> kv_host;   // the host's rows, a layer (shared by its tensor-parallel members)
+    std::vector<uint16_t*> tiered_host_all_;   // (tiered multi) each extra conversation's pinned rows, freed at teardown
     bool kv_said = false;
     std::mutex kv_load_mu;            // guards kv_host / kv_said / spill setup and info pushes during parallel layer load
     // KV spill: the file; the newest positions' rows in RAM (sp_res a layer, 0: off), each layer copy's slots for a
@@ -4765,12 +4902,23 @@ struct Model::Impl {
             // (--parallel: no tiered cache - every conversation owns a full all-VRAM latent cache.  Set them off here,
             //  before planning, so the plan and the runtime agree; the earlier no_stream_ "keep the key but run off"
             //  hack made the plan's cache layout disagree with the runtime's - suspected in the cross-talk bug.)
-            o.kv_streaming = 0;
-            o.kv_resident = 0;
-            o.kv_spill = 0;
-            info.push_back("INFO --parallel " + std::to_string(n_seq_) + ": " + std::to_string(n_seq_) +
-                           " independent conversation caches; off here: restore points (--snap-every), KV streaming / "
-                           "resident, KV spill and HY4_PP (MAYA_HY4_SLOT_KEEP must be off in the engine loop)");
+            const char* mt = std::getenv("MAYA_HY4_TIERED_MULTI");
+            const bool tiered_multi = o.kv_streaming > 0 && mt != nullptr && mt[0] != '0';
+            if (tiered_multi) {
+                // (per-slot tiered KV: every conversation owns its ring tags and pinned host rows; spill still off)
+                o.kv_spill = 0;
+                info.push_back("INFO --parallel " + std::to_string(n_seq_) + ": " + std::to_string(n_seq_) +
+                               " independent conversation caches with per-slot KV streaming (MAYA_HY4_TIERED_MULTI=1); "
+                               "off here: restore points (--snap-every), KV spill and HY4_PP "
+                               "(MAYA_HY4_SLOT_KEEP must be off in the engine loop)");
+            } else {
+                o.kv_streaming = 0;
+                o.kv_resident = 0;
+                o.kv_spill = 0;
+                info.push_back("INFO --parallel " + std::to_string(n_seq_) + ": " + std::to_string(n_seq_) +
+                               " independent conversation caches; off here: restore points (--snap-every), KV streaming / "
+                               "resident, KV spill and HY4_PP (MAYA_HY4_SLOT_KEEP must be off in the engine loop)");
+            }
         }
         if (o.trial) {   // (a drafting trial's load: nothing written)
             o.room_report = false;
@@ -6623,8 +6771,15 @@ struct Model::Impl {
                              ix_chk[3].load());
         } else if (l.ext) {   // (a DFly2 draft layer: the drafter's lists over its trunk layer's cache; T <= W)
             if (afork) CK(cudaStreamWaitEvent(s, gp.evj, 0));   // (the cache's rows and the gate: before the attention)
-            k::attention(gp.qcat, T, H, KL, R, l.kv, 0, df.cur_keys, df.ldk, nullptr, df.cur_nk, df.ldk, scale, l.sinks,
-                         df.ws ? df.ws : gp.ws, gp.o, s, (int) kv_fmt);
+            if (l.res > 0) {
+                // (tiered: the drafter's picked rows may live in host; gather them, then attend the staging rows)
+                k::kv_pick(l.kv, l.res, kv_rb(), df.cur_keys, df.ldk, df.cur_nk, T, df.pick, s, l.hs());
+                k::attention(gp.qcat, T, H, KL, R, df.pick, 0, nullptr, 0, df.dplo, df.cur_nk, df.ldk, scale, l.sinks,
+                             df.ws ? df.ws : gp.ws, gp.o, s, (int) kv_fmt);
+            } else {
+                k::attention(gp.qcat, T, H, KL, R, l.kv, 0, df.cur_keys, df.ldk, nullptr, df.cur_nk, df.ldk, scale, l.sinks,
+                             df.ws ? df.ws : gp.ws, gp.o, s, (int) kv_fmt);
+            }
         } else {
             if (afork) CK(cudaStreamWaitEvent(s, gp.evj, 0));   // (the cache's rows and the gate: before the attention)
             // (NVIDIA, the prompt path: the whole chunk's window attention in one attn_flash launch)
@@ -8284,21 +8439,33 @@ struct Model::Impl {
     }
     // a token window's routes of layer l (in h_ids) kept aside until its kept rows are known (hot_settle)
     void hot_count(const Layer& l, int T) {
-        if (!hot.rec || l.mtp || l.il < 0 || l.il >= g.n_layer || T > W || T != hot.pend_T) return;
-        std::copy(shost().h_ids, shost().h_ids + (size_t) T * g.n_used, hot.pend.begin() + (size_t) l.il * W * g.n_used);
-        hot.pend_on[(size_t) l.il] = 1;
+        if (!SP_HOTREC() || l.mtp || l.il < 0 || l.il >= g.n_layer || T > W || T != SP_HOTPENDT()) return;
+        // A per-slot SessionState starts with empty hot vectors (and an apply_state() then hands the live slot an
+        // empty one); size them here from the model's shape.  HY4_HOT + SplitPipe used to copy past the end.
+        const size_t np = (size_t) g.n_layer * W * g.n_used;
+        if (SP_HOTPEND().size() < np) SP_HOTPEND().assign(np, 0);
+        if (SP_HOTPENDON().size() < (size_t) g.n_layer) SP_HOTPENDON().assign((size_t) g.n_layer, 0);
+        std::copy(shost().h_ids, shost().h_ids + (size_t) T * g.n_used, SP_HOTPEND().begin() + (size_t) l.il * W * g.n_used);
+        SP_HOTPENDON()[(size_t) l.il] = 1;
     }
     // the last token window's rows before position `end` kept - their routes into the window's picks - the others
     // dropped (a forward from an earlier position reads them again: drafts not kept)
     void hot_settle(int64_t end) {
-        if (hot.pend_T <= 0) return;
-        const int keep = (int) std::max<int64_t>(0, std::min<int64_t>(hot.pend_T, end - hot.pend_pos));
+        if (SP_HOTPENDT() <= 0) return;
+        // (P2) a window may be marked recording without any layer reaching hot_count (all streamed / MTP); the
+        // buffers then stay empty.  Never index them.
+        if (SP_HOTPENDON().size() < (size_t) g.n_layer ||
+            SP_HOTPEND().size() < (size_t) g.n_layer * W * g.n_used) {
+            SP_HOTPENDT() = 0;
+            return;
+        }
+        const int keep = (int) std::max<int64_t>(0, std::min<int64_t>(SP_HOTPENDT(), end - SP_HOTPENDPOS()));
         const int nu = g.n_used;
         const std::vector<Layer>& LL = lane_layers();
         for (int il = 0; keep > 0 && il < g.n_layer; ++il) {
-            if (!hot.pend_on[(size_t) il]) continue;
+            if (!SP_HOTPENDON()[(size_t) il]) continue;
             uint32_t* c = hot.win.data() + (size_t) il * g.n_expert;
-            const int* r = hot.pend.data() + (size_t) il * W * nu;
+            const int* r = SP_HOTPEND().data() + (size_t) il * W * nu;
             const Layer* l = (size_t) il < LL.size() && LL[(size_t) il].il == il ? &LL[(size_t) il] : nullptr;
             for (int i = 0; i < keep * nu; ++i) {
                 ++c[r[i]];
@@ -8307,8 +8474,8 @@ struct Model::Impl {
             hot.win_picks += keep * nu;
         }
         hot.win_tokens += keep;
-        std::fill(hot.pend_on.begin(), hot.pend_on.end(), 0);
-        hot.pend_T = 0;
+        std::fill(SP_HOTPENDON().begin(), SP_HOTPENDON().end(), 0);
+        SP_HOTPENDT() = 0;
     }
     // the kept picks folded into the scores (the old ones fading by the kept tokens), then up to max_swaps swaps of
     // a layer's lowest scored VRAM experts with its highest scored CPU-lane ones.  Between requests only (idle()):
@@ -8796,7 +8963,7 @@ struct Model::Impl {
                     for (auto& t : th) t.join();
                 } else {
                     std::unique_lock<std::mutex> lk(pp_lane_mu, std::defer_lock);
-                    if (pp_live.load(std::memory_order_relaxed)) lk.lock();   // (HY4_PP: the two stages share the lane)
+                    if (lane_shared()) lk.lock();   // (HY4_PP / SplitPipe: the two stages share the lane)
                     lane->parallel_for(np * 3, copy);
                 }
                 if (!own_ids) sst().stream_ms += (now_s() - tc) * 1e3;
@@ -8857,7 +9024,7 @@ struct Model::Impl {
             const double tc = now_s();
             {
                 std::unique_lock<std::mutex> lk(pp_lane_mu, std::defer_lock);
-                if (pp_live.load(std::memory_order_relaxed)) lk.lock();   // (HY4_PP: the two stages share the lane)
+                if (lane_shared()) lk.lock();   // (HY4_PP / SplitPipe: the two stages share the lane)
                 lane->parallel_for(np * 3, [&](int it) {
                     const int i = it / 3, role = it % 3, e = u[p0 + (size_t) i];
                     uint8_t* dst = bounce + (size_t) i * l.blob + l.tr[role];
@@ -9213,7 +9380,7 @@ struct Model::Impl {
             if (lane_on && !streamed) {   // (the GPU's experts run meanwhile)
                 k::submit(s);   // (AMD under Windows: they would sit in the queue until the next wait - after the lane's)
                 count_routes(l.il, T);
-                if (hot.rec) hot_count(l, T);   // (HY4_HOT: a token window of a forward)
+                if (SP_HOTREC()) hot_count(l, T);   // (HY4_HOT: a token window of a forward)
                 S.lane_entries.clear();
                 for (int t = 0; t < T; ++t)
                     for (int j = 0; j < nu; ++j) {
@@ -9221,7 +9388,7 @@ struct Model::Impl {
                         if (fxl ? h_who[t * nu + j] != 0 : l.on_lane(e))
                             S.lane_entries.push_back({t, e, S.h_w[t * nu + j]});
                     }
-                if (l2_ra && !dump && !inject && T <= W && !pp_live.load(std::memory_order_relaxed))
+                if (l2_ra && !dump && !inject && T <= W && !lane_shared())
                     ra_attn_split(l, gp, T);   // fill the idle card with next layer's attention weights
 
                 if (tp_ffn0_skip_zero_miss(tp_ffn0_fast, S.lane_entries.empty())) {
@@ -9232,7 +9399,7 @@ struct Model::Impl {
                     const double tc = now_s();
                     {
                         std::unique_lock<std::mutex> lk(pp_lane_mu, std::defer_lock);
-                        if (pp_live.load(std::memory_order_relaxed)) lk.lock();   // (HY4_PP: the two stages share the lane)
+                        if (lane_shared()) lk.lock();   // (HY4_PP / SplitPipe: the two stages share the lane)
                         cpu_experts(*lane, l.cex, S.lane_entries, S.h_lat, T, S.h_cpu);
                     }
                     const double ms = (now_s() - tc) * 1e3;
@@ -9308,20 +9475,20 @@ struct Model::Impl {
         const uint64_t* offs = eg.offsets.data() + (size_t) e * cols;
         // (HY4_PP: a pipelined chunk's lookups into its Engram set - eg_wslot 1: pp.eg2's, an odd chunk's where
         //  stage 1 holds Engram layers; 0 as before)
-        uint8_t* dst = (eg_wslot ? pp.eg2 : h_eg) + (size_t) e * Tc * cols * hd;
-        float* const v_dst = eg_wslot ? pp.valid2 : h_valid;
-        float* const s_dst = eg_wslot ? pp.egs2 : h_egs;
+        uint8_t* dst = (eg_wslot ? pp.eg2 : SP_EG()) + (size_t) e * Tc * cols * hd;
+        float* const v_dst = eg_wslot ? pp.valid2 : SP_VALID();
+        float* const s_dst = eg_wslot ? pp.egs2 : SP_EGS();
         auto cid = [&](int t) -> int64_t {
             return t < 0 || t >= eg.vocab ? -1 : (int64_t) eg.token_map[(size_t) t];
         };
         {
             const int64_t p = p0 + t;
             uint64_t toks[8];
-            const int64_t c0 = cid(tokens[(size_t) p]);
+            const int64_t c0 = cid(SP_TOKENS()[(size_t) p]);
             const bool dead = c0 < 0;
             toks[0] = (uint64_t) (dead ? eg.pad : c0);
             for (int sft = 1; sft < n; ++sft) {
-                const int64_t c = p - sft < 0 ? -1 : cid(tokens[(size_t) (p - sft)]);
+                const int64_t c = p - sft < 0 ? -1 : cid(SP_TOKENS()[(size_t) (p - sft)]);
                 toks[sft] = (uint64_t) (c < 0 ? eg.pad : c);
             }
             uint64_t rolling = toks[0] * mult[0];
@@ -9371,10 +9538,10 @@ struct Model::Impl {
         const uint64_t* offs = eg.offsets.data() + (size_t) e * eg.cols();
         const int64_t p = p0 + t;
         uint64_t toks[8];
-        const int64_t c0 = cid(tokens[(size_t) p]);
+        const int64_t c0 = cid(SP_TOKENS()[(size_t) p]);
         toks[0] = (uint64_t) (c0 < 0 ? eg.pad : c0);
         for (int sft = 1; sft < n; ++sft) {
-            const int64_t c = p - sft < 0 ? -1 : cid(tokens[(size_t) (p - sft)]);
+            const int64_t c = p - sft < 0 ? -1 : cid(SP_TOKENS()[(size_t) (p - sft)]);
             toks[sft] = (uint64_t) (c < 0 ? eg.pad : c);
         }
         uint64_t rolling = toks[0] * mult[0];
@@ -9439,9 +9606,9 @@ struct Model::Impl {
         const cudaStream_t se = ge.s;
         // (HY4_PP: the calling stage's chunk's Engram set - pp.eg2's for shost().eg_slot 1; else as before)
         const bool e2 = shost().eg_slot != 0;
-        const uint8_t* const r_eg = e2 ? pp.eg2 : h_eg;
-        const float* const r_valid = e2 ? pp.valid2 : h_valid;
-        const float* const r_egs = e2 ? pp.egs2 : h_egs;
+        const uint8_t* const r_eg = e2 ? pp.eg2 : SP_EG();
+        const float* const r_valid = e2 ? pp.valid2 : SP_VALID();
+        const float* const r_egs = e2 ? pp.egs2 : SP_EGS();
         CK(cudaMemcpyAsync(gp.eg_rows, r_eg + ((size_t) l.eg * Tc + (size_t) r0) * cols * hd, (size_t) T * cols * hd,
                            cudaMemcpyHostToDevice, se));
         CK(cudaMemcpyAsync(gp.eg_valid, r_valid + r0, sizeof(float) * T, cudaMemcpyHostToDevice, se));
@@ -9587,15 +9754,15 @@ struct Model::Impl {
     bool mtp_catch_up(int64_t upto, std::string& err) {
         Gpu& hg = G[(size_t) head_gpu];
         mtp_settle();
-        int64_t c0 = mtp_done;
+        int64_t c0 = SP_MTPDONE();
         if (c0 < upto - (int64_t) ring + 1) c0 = std::max<int64_t>(0, upto - (int64_t) ring + 1);
-        c0 = std::max<int64_t>(c0, std::min<int64_t>(upto, ring_lo + 1));   // (... or written over before a rewind)
+        c0 = std::max<int64_t>(c0, std::min<int64_t>(upto, SP_RINGLO() + 1));   // (... or written over before a rewind)
         const size_t rb = sizeof(float) * g.n_embd;
         // (HY4_PP: a pipelined forward's head - pp_hpos its chunk's positions - writes its own pinned rows, pp.cpos:
         //  stage 1 may still read h_pos's slot; else h_pos itself, kept aside, as before)
-        int* const cpos = pp_hpos ? pp.cpos : h_pos;
+        int* const cpos = pp_hpos ? pp.cpos : SP_POS();
         std::vector<int> pos_save;
-        if (!pp_hpos) pos_save.assign(h_pos, h_pos + 3 * Tc);
+        if (!pp_hpos) pos_save.assign(SP_POS(), SP_POS() + 3 * Tc);
         const int step = ta();
         for (int64_t a = c0; a < upto; a += step) {
             const int nT = (int) std::min<int64_t>(upto - a, step);
@@ -9610,16 +9777,16 @@ struct Model::Impl {
                 }
                 const int64_t r0 = (q - 1) % ring;
                 const int run = (int) std::min<int64_t>(nT - t, ring - r0);
-                CK(cudaMemcpyAsync(mtp_hin + (size_t) t * g.n_embd, hring + (size_t) r0 * g.n_embd, rb * run,
+                CK(cudaMemcpyAsync(mtp_hin + (size_t) t * g.n_embd, SP_HRING() + (size_t) r0 * g.n_embd, rb * run,
                                    cudaMemcpyDeviceToDevice, hg.s));
                 t += run;
             }
-            if (!mtp_forward(tokens.data() + a, nT, a, 0, err)) return false;
+            if (!mtp_forward(SP_TOKENS().data() + a, nT, a, 0, err)) return false;
             CK(cudaStreamSynchronize(hg.s));   // (h_pos is the window's again below)
         }
-        if (!pp_hpos) std::copy(pos_save.begin(), pos_save.end(), h_pos);
-        CK(cudaMemcpyAsync(hg.pos, pp_hpos ? pp_hpos : h_pos, sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, hg.s));
-        mtp_done = upto;
+        if (!pp_hpos) std::copy(pos_save.begin(), pos_save.end(), SP_POS());
+        CK(cudaMemcpyAsync(hg.pos, pp_hpos ? pp_hpos : SP_POS(), sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, hg.s));
+        SP_MTPDONE() = upto;
         return true;
     }
     // A draft step's top token and its probability with the drafts' head over the members (draft_tp): the step's
@@ -9813,17 +9980,17 @@ struct Model::Impl {
     // prompt chunk's last row
     bool dfly_snap(int i, Gpu& gp, int T, int64_t p0, std::string& err) {
         const size_t maxk = (size_t) g.ix_top_k + g.ix_kpool;
-        int *sk = df.snap + (size_t) i * W * maxk, *sn = df.snap_nk + (size_t) i * W;
+        int *sk = SP_SNAP() + (size_t) i * W * maxk, *sn = SP_SNAPNK() + (size_t) i * W;
         const int r0 = T <= W ? 0 : T - 1, nr = T <= W ? T : 1;
         CK(cudaMemcpyAsync(sk, gp.keys + (size_t) r0 * maxk, sizeof(int) * nr * maxk, cudaMemcpyDeviceToDevice, gp.s));
         CK(cudaMemcpyAsync(sn, gp.knk + r0, sizeof(int) * nr, cudaMemcpyDeviceToDevice, gp.s));
-        df.snap_p0 = p0 + r0;
-        df.snap_T = nr;
+        SP_SNAPP0() = p0 + r0;
+        SP_SNAPT() = nr;
         return true;
     }
     bool dfly_load(std::string& err) {
         VPart vpart(kVDrafter);
-        if (kv_res() > 0) {   // (its layers read the trunk's cache rows in VRAM, not a streamed layer's ring or host rows)
+        if (spill()) {   // (a spilled host tier maps positions through hidx; the drafter's ext layers do not, so off)
             info.push_back("INFO the DFly2 drafter is off with KV streaming (it reads the trunk's cache rows in VRAM "
                            "only): decoding without drafts");
             return true;
@@ -9885,7 +10052,13 @@ struct Model::Impl {
             l.ext = l.dense = true;
             l.base = L[(size_t) df.tgt[(size_t) i]].base;   // (its trunk layer's RoPE: its rows sit in that cache)
             l.kv = L[(size_t) df.tgt[(size_t) i]].kv;
-            l.ring = 0;
+            l.ring = L[(size_t) df.tgt[(size_t) i]].ring;
+            // (tiered: a draft layer reads its trunk's VRAM ring + pinned host rows; single-session never enters
+            //  apply_state/ext_rebind, so bind these here as well as there)
+            l.res = L[(size_t) df.tgt[(size_t) i]].res;
+            l.tag = L[(size_t) df.tgt[(size_t) i]].tag;
+            l.hrows = L[(size_t) df.tgt[(size_t) i]].hrows;
+            l.hi = L[(size_t) df.tgt[(size_t) i]].hi;
             if (!f32(hg, p + "input_layernorm.weight", l.attn_norm, err, E) ||
                 !f32(hg, p + "post_attention_layernorm.weight", l.ffn_norm, err, E) ||
                 !f32(hg, a + "post_proj_norm.weight", l.post_attn, err, E) ||
@@ -9970,8 +10143,14 @@ struct Model::Impl {
             !hg.alloc(df.ch, (size_t) ci, err) || !hg.alloc(df.gu, w * 2 * df.ff, err) ||
             !hg.alloc(df.hd, w * df.ff, err) || !hg.alloc(df.top, 2, err) ||
             !hg.alloc(df.snap, (size_t) df.n * w * maxk, err) || !hg.alloc(df.snap_nk, (size_t) df.n * w, err) ||
-            !hg.alloc(df.keys, (size_t) df.n * w * df.ldk, err) || !hg.alloc(df.nk, (size_t) df.n * w, err))
+            !hg.alloc(df.keys, (size_t) df.n * w * df.ldk, err) || !hg.alloc(df.nk, (size_t) df.n * w, err) ||
+            !hg.alloc(df.pick, w * (size_t) df.ldk * kv_rb() / 2, err) || !hg.alloc(df.dplo, w, err))
             return false;
+        {
+            std::vector<int> lo(w);
+            for (size_t i = 0; i < w; ++i) lo[i] = (int) (i * (size_t) df.ldk);
+            CK(cudaMemcpy(df.dplo, lo.data(), sizeof(int) * w, cudaMemcpyHostToDevice));
+        }
         if (k::attn_ws_floats(W, df.H, KL, df.ldk) > k::attn_ws_floats(kSub, hg.sH, KL, (int) maxk) &&
             !hg.alloc(df.ws, k::attn_ws_floats(W, df.H, KL, df.ldk), err))
             return false;
@@ -10030,8 +10209,8 @@ struct Model::Impl {
         if (!df.on || n <= 0 || pos < 1) return true;
         n = std::min(n, W - 1);
         if (pos + n >= o.max_ctx) n = (int) std::max<int64_t>(0, o.max_ctx - pos - 1);
-        const int64_t row = pos - 1 - df.snap_p0;
-        if (n <= 0 || df.snap_p0 < 0 || row < 0 || row >= df.snap_T) return true;   // (no picks of pos - 1: no drafts)
+        const int64_t row = pos - 1 - SP_SNAPP0();
+        if (n <= 0 || SP_SNAPP0() < 0 || row < 0 || row >= SP_SNAPT()) return true;   // (no picks of pos - 1: no drafts)
         if (tok < 0 || tok >= g.n_vocab) {
             err = "token id " + std::to_string(tok) + " outside the vocabulary";
             return false;
@@ -10045,15 +10224,15 @@ struct Model::Impl {
         ++df.rounds;
         // Build each drafter layer's key lists directly on the GPU (no D2H/sync/H2D round-trip unless dumping)
         if (!dmp) {
-            k::dfly_expand_keys(df.snap, df.snap_nk, df.n, W, (int) row, maxk, (int) pos, T, df.keys, df.ldk, df.nk, s);
+            k::dfly_expand_keys(SP_SNAP(), SP_SNAPNK(), df.n, W, (int) row, maxk, (int) pos, T, df.keys, df.ldk, df.nk, s);
         } else {
             df_pk.resize((size_t) df.n * maxk);
             df_hk.resize((size_t) df.n * W * df.ldk);
             df_hn.resize((size_t) df.n * (W + 1));
             for (int i = 0; i < df.n; ++i) {
-                CK(cudaMemcpyAsync(df_pk.data() + (size_t) i * maxk, df.snap + ((size_t) i * W + (size_t) row) * maxk,
+                CK(cudaMemcpyAsync(df_pk.data() + (size_t) i * maxk, SP_SNAP() + ((size_t) i * W + (size_t) row) * maxk,
                                    sizeof(int) * maxk, cudaMemcpyDeviceToHost, s));
-                CK(cudaMemcpyAsync(df_hn.data() + (size_t) df.n * W + i, df.snap_nk + (size_t) i * W + row, sizeof(int),
+                CK(cudaMemcpyAsync(df_hn.data() + (size_t) df.n * W + i, SP_SNAPNK() + (size_t) i * W + row, sizeof(int),
                                    cudaMemcpyDeviceToHost, s));
             }
             CK(cudaStreamSynchronize(s));
@@ -10074,10 +10253,10 @@ struct Model::Impl {
         for (int t = 2; t < T; ++t) std::memcpy(df.h_emb + (size_t) t * E, df.h_emb + E, rb);
         CK(cudaMemcpyAsync(df.x, df.h_emb, rb * T, cudaMemcpyHostToDevice, s));
         CK(cudaMemcpyAsync(df.e0, df.x, rb, cudaMemcpyDeviceToDevice, s));
-        for (int t = 0; t < T; ++t) h_pos[t] = (int) (pos + t);
-        CK(cudaMemcpyAsync(hg.pos, h_pos, sizeof(int) * T, cudaMemcpyHostToDevice, s));
+        for (int t = 0; t < T; ++t) SP_POS()[t] = (int) (pos + t);
+        CK(cudaMemcpyAsync(hg.pos, SP_POS(), sizeof(int) * T, cudaMemcpyHostToDevice, s));
         // the trunk's state at pos - 1 into the first row
-        const float* hl = hring + (size_t) ((pos - 1) % ring) * E;
+        const float* hl = SP_HRING() + (size_t) ((pos - 1) % ring) * E;
         k::rmsnorm(df.x, E, 1, E, df.enorm, g.eps, df.in, 2 * (size_t) E, s);
         k::rmsnorm(hl, E, 1, E, df.hnorm, g.eps, df.in + E, 2 * (size_t) E, s);
         bool ok = mm(hg, df.eh_proj, df.in, 2 * (size_t) E, 1, df.t, E);
@@ -10090,7 +10269,7 @@ struct Model::Impl {
         std::swap(hg.gu, df.gu);   // (the FFN's width is the drafter's own)
         std::swap(hg.hd, df.hd);
         for (int i = 0; ok && i < df.n; ++i) {
-            Layer& l = df.L[(size_t) i];
+            Layer& l = SP_DFLAYER((size_t) i);   // SplitPipe S4a: stage0/默认 -> df.L[i]; stage1 -> view
             df.cur_keys = df.keys + (size_t) i * W * df.ldk;
             df.cur_nk = df.nk + (size_t) i * W;
             if (dmp) {
@@ -10101,6 +10280,12 @@ struct Model::Impl {
             }
             k::rmsnorm(df.x, E, T, E, l.attn_norm, g.eps, hg.xa, E, s);
             ok = attn_core(l, hg, T, pos, err);
+            // (tiered: the draft wrote rows into the trunk's ring through ext.hi; fold it back so later trunk
+            //  reads know the ring has wrapped past `res`)
+            if (ok) {
+                Layer& t = SP_LAYER((size_t) df.tgt[(size_t) i]);
+                t.hi = std::max(t.hi, l.hi);
+            }
             k::rmsnorm(hg.y, E, T, E, l.post_attn, g.eps, hg.y, E, s);
             k::add(df.x, hg.y, (size_t) T * E, s);
             k::rmsnorm(df.x, E, T, E, l.ffn_norm, g.eps, hg.xf, E, s);
@@ -10310,9 +10495,16 @@ struct Model::Impl {
                 say += (say.empty() ? "" : ", ") + std::string("CUDA") + std::to_string(G[a].dev) + " -> CUDA" +
                        std::to_string(G[b].dev) + (host ? " through host memory (" + why[a * n + b] + ")" :
                                                    peer[a * n + b] ? " peer copy (tested)" : " driver copy (tested)");
-                if (!host) continue;
                 Gpu& pa = G[a];
                 Gpu& pb = G[b];
+                // SplitPipe step 1b: the peer path needs a source-side event (see hand_off).  Create it for
+                // every GPU that is a source of any hand-off, regardless of that link's path - it is cheap
+                // and keeps the peer branch's record/wait valid even when this GPU is otherwise a host source.
+                if (splitpipe_req && !pa.ho_src) {
+                    CK(cudaSetDevice(pa.dev));
+                    CK(cudaEventCreateWithFlags(&pa.ho_src, cudaEventDisableTiming));
+                }
+                if (!host) continue;
                 if (!pa.ho_out) {
                     CK(cudaSetDevice(pa.dev));
                     CK(cudaEventCreateWithFlags(&pa.ho_out, cudaEventDisableTiming));
@@ -10340,10 +10532,27 @@ struct Model::Impl {
     bool hand_off(int a, int b, float* dst, const float* src, size_t bytes, std::string& err) {
         Gpu& pa = G[(size_t) a];
         Gpu& pb = G[(size_t) b];
-        CK(cudaStreamSynchronize(pa.s));
-        if (xfer.empty() || xfer[(size_t) a * G.size() + (size_t) b] != kXHost) {
-            CK(cudaMemcpyPeerAsync(dst, pb.dev, src, pa.dev, bytes, pb.s));
-            return true;
+        const bool host = !xfer.empty() && xfer[(size_t) a * G.size() + (size_t) b] == kXHost;
+        if (stage_per_slot) {
+            // SplitPipe step 1b (opt-in): replace the unconditional host-side cudaStreamSynchronize(pa.s), the
+            // per-forward serial point.  Peer path: record an event after a's producers, make the copy on b's
+            // stream wait on it (equivalent ordering, no host stall).  Host path: the D2H below is already on
+            // pa.s (naturally after a's producers) and ho_in/ho_out cover the cross-stream half reuse, so the
+            // hard sync is pure host stall - drop it.  Default path keeps the original hard sync, byte-identical.
+            if (!host) {
+                CK(cudaSetDevice(pa.dev));
+                CK(cudaEventRecord(pa.ho_src, pa.s));
+                CK(cudaSetDevice(pb.dev));
+                CK(cudaStreamWaitEvent(pb.s, pa.ho_src, 0));
+                CK(cudaMemcpyPeerAsync(dst, pb.dev, src, pa.dev, bytes, pb.s));
+                return true;   // b's device current after it (the caller's contract)
+            }
+        } else {
+            CK(cudaStreamSynchronize(pa.s));   // original: a's queued work waited for on the host, as it always was
+            if (!host) {
+                CK(cudaMemcpyPeerAsync(dst, pb.dev, src, pa.dev, bytes, pb.s));
+                return true;
+            }
         }
         const char* s8 = (const char*) src;
         char* d8 = (char*) dst;
@@ -10390,7 +10599,7 @@ struct Model::Impl {
     //  window_run() and for pp_forward's thread A)
     bool win_begin(const int* ids, int T, int64_t p0, std::string& err, int* pos = nullptr) {
         const int E = g.n_embd;
-        int* const hp = pos ? pos : h_pos;
+        int* const hp = pos ? pos : SP_POS();
         win_t0 = now_s();
         cur_p0 = p0;
         if (T > W && ps.on && T >= ps.min_T) {   // (HY4_PSTREAM: the first passes copied ahead)
@@ -10409,7 +10618,7 @@ struct Model::Impl {
             const uint8_t* row = tok_embd + (size_t) id * tok_ld;
             tok_row(tok_type, row, E, h_x + (size_t) t * E);   // ([T][E]: the GPUs copy each row into the hc streams)
         }
-        if (!imgs.empty()) image_rows(p0, T, h_x);   // (a picture's image tokens: its rows)
+        if (!SP_IMGS().empty()) image_rows(p0, T, h_x);   // (a picture's image tokens: its rows)
         const double te = now_s();
         const int n_look = pk.eg.modules * T;
         eg_wait = tp > 1 && T <= W && eg_async && pk.eg.modules > 0 && pk.eg.modules < 256 && !staggered(T) && !dump &&
@@ -10437,7 +10646,7 @@ struct Model::Impl {
                 for (int e = 0; e < pk.eg.modules; ++e) engram_gather(e, T, p0);
             }
             eg_last_s = now_s() - te;
-            st.engram_ms += eg_last_s * 1e3;
+            SP_ST().engram_ms += eg_last_s * 1e3;
         }
         for (int t = 0; t < T; ++t) {
             const int64_t p = p0 + t;
@@ -10652,6 +10861,97 @@ struct Model::Impl {
         k::add(gp.y, cur_h, (size_t) Th * E, s);
         k::hc_post_norm(x_h, Th, g.hc, E, gp.y, fpost, l.post_ffn, g.eps, s);
         sst().experts += (int64_t) Th * g.n_used;
+        return true;
+    }
+
+
+    bool run_layers(const int* /*ids*/, int T, int64_t p0, std::string& err, size_t from, size_t to, int& cur,
+                    int entry_rx = -1) {   // S4c: >=0 = stage1 entry, take x from sp.rx[entry_rx] (no hand_off)
+        const int E = g.n_embd, hc = g.hc;
+        for (size_t li = from; li < to; ++li) {
+            Layer& l = SP_LAYER(li);   // SplitPipe S4a: stage0/默认 -> L[li]; stage1 -> per-stage view
+            Gpu& gp = G[(size_t) l.gpu];
+            if (l.gpu != cur) {
+                CK(cudaSetDevice(gp.dev));
+                int* const hp = SP_POS();
+                const bool pos_ok =
+                    cudaSetDevice(gp.dev) == cudaSuccess &&
+                    (T <= W ? (cudaMemcpyAsync(gp.pos, hp, sizeof(int) * T, cudaMemcpyHostToDevice, gp.s) == cudaSuccess &&
+                               cudaMemcpyAsync(gp.lo, hp + Tc, sizeof(int) * T, cudaMemcpyHostToDevice, gp.s) == cudaSuccess &&
+                               cudaMemcpyAsync(gp.nk, hp + 2 * Tc, sizeof(int) * T, cudaMemcpyHostToDevice, gp.s) == cudaSuccess)
+                            : cudaMemcpyAsync(gp.pos, hp, sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, gp.s) == cudaSuccess);
+                if (!pos_ok) {
+                    err = "GPU " + std::to_string(gp.dev) + ": host-to-device copy failed";
+                    return false;
+                }
+                if (cur < 0) {
+                    CK(cudaMemcpyAsync(gp.cur, h_x, sizeof(float) * T * E, cudaMemcpyHostToDevice, gp.s));
+                    k::expand_streams(gp.cur, T, hc, E, gp.x, gp.s);
+                } else if (entry_rx >= 0) {
+                    // S4c stage1: the cross-card state arrives in sp.rx[entry_rx], copied into this GPU's x by
+                    // sp_run_stage1 before the loop.  No hand_off here (its single ho_src would race other slots).
+                } else if (!hand_off(cur, l.gpu, gp.x, G[(size_t) cur].x, sizeof(float) * T * hc * E, err)) {
+                    return false;
+                }
+                cur = l.gpu;
+            }
+            const size_t nx = (size_t) T * hc * E;
+            if (inject && l.il > 0) {   // (the layer's input: the reference's own)
+                const float* r = ref_rows("l_out-" + std::to_string(l.il - 1), nx, T);
+                if (r) {
+                    cudaMemcpyAsync(gp.x, r, nx * 4, cudaMemcpyHostToDevice, gp.s);
+                    cudaStreamSynchronize(gp.s);
+                }
+            }
+            double tp = prof ? (cudaStreamSynchronize(gp.s), now_s()) : 0.0;
+            auto lap = [&](const char* what) {
+                if (!prof) return;
+                cudaStreamSynchronize(gp.s);
+                const double t = now_s();
+                prof_acc[std::string(what) + (T > W ? " (prompt)" : " (token)")] += t - tp;
+                tp = t;
+            };
+            const int A = T > W ? ta() : T;
+            if (A < T) {   // (HY4_ATTN_SUB: the attention's rows a sub-chunk at a time - a view of the chunk's)
+                wc_reset(true);   // (the layer's matrices decoded once for its sub-chunks)
+                for (int r0 = 0; r0 < T; r0 += A) {
+                    const int ts = std::min(A, T - r0);
+                    Gpu gs = gp;
+                    gs.x = gp.x + (size_t) r0 * hc * E;
+                    gs.pos = gp.pos + r0;   // (its three arrays Tc apart: the sub-chunk's rows of each)
+                    if (l.eg >= 0 && !engram(l, gs, ts, err, r0)) return false;
+                    if (!attention(l, gs, ts, p0 + r0, err)) return false;
+                    if (l.dense && !ffn(l, gs, ts, err)) return false;
+                    gp.eg_armed = gs.eg_armed;
+                    gp.pf_early_il = gs.pf_early_il;
+                }
+                wc_reset(false);
+                lap(l.swa ? "attention, window" : "attention, indexed");
+                if (!l.dense && !ffn(l, gp, T, err)) return false;
+                lap(l.dense ? "ffn, dense" : "ffn, experts");
+                continue;
+            }
+            if (l.eg >= 0 && !engram(l, gp, T, err)) return false;
+            if (l.eg >= 0) lap("engram");
+            if (inject && l.eg >= 0) ref_cmp("engram_out", l.il, gp, gp.x, nx, T);
+            if (!attention(l, gp, T, p0, err)) return false;
+            lap(l.swa ? "attention, window" : "attention, indexed");
+            if (inject) {
+                ref_cmp("attn_out", l.il, gp, gp.y, (size_t) T * E, T);
+                ref_cmp("hc_attn_out", l.il, gp, gp.x, nx, T);
+                const float* r = ref_rows("hc_attn_out-" + std::to_string(l.il), nx, T);
+                if (r) {
+                    cudaMemcpyAsync(gp.x, r, nx * 4, cudaMemcpyHostToDevice, gp.s);
+                    cudaStreamSynchronize(gp.s);
+                }
+            }
+            if (!ffn(l, gp, T, err)) return false;
+            lap(l.dense ? "ffn, dense" : "ffn, experts");
+            if (inject) {
+                ref_cmp("ffn_out", l.il, gp, gp.y, (size_t) T * E, T);
+                ref_cmp("l_out", l.il, gp, gp.x, nx, T);
+            }
+        }
         return true;
     }
 
@@ -10927,6 +11227,50 @@ struct Model::Impl {
             }
             CK(cudaEventRecord(fx.pe0, G[0].s));
         }
+        if (sp.capable) {
+            int sp_cur = -1;
+            const size_t split = sp.split;
+            if (!run_layers(ids, T, p0, err, 0, split, sp_cur)) return false;
+            const bool sp_active = stage_per_slot && sp_view.size() > 1 && sp_view[1].pos != nullptr && !sp.fail;
+            if (sp_active) {
+                if (!sp_stage_bind(1, cur_, err)) return false;
+                SpStageGuard g(1);   // t_sp_stage = 1; restores on every path
+                if (split < L.size() && !run_layers(ids, T, p0, err, split, L.size(), sp_cur)) return false;
+                Gpu& hg = G[(size_t) head_gpu];
+                CK(cudaSetDevice(hg.dev));
+                if (wprof) { CK(cudaEventRecord(fx.pe1, G[0].s)); fx.p_host += now_s() - wh0; }
+                if (sp_cur != head_gpu) {
+                    CK(cudaMemcpyAsync(hg.pos, SP_POS(), sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, hg.s));
+                    if (!hand_off(sp_cur, head_gpu, hg.x, G[(size_t) sp_cur].x, sizeof(float) * T * hc * E, err)) return false;
+                }
+                if (!head_tail(ids, T, p0, want, logits_out, err)) return false;
+                sp_writeback(split);   // propagate stage1's host mutations to live, before guard restores stage 0
+            } else {
+                if (split < L.size() && !run_layers(ids, T, p0, err, split, L.size(), sp_cur)) return false;
+                Gpu& hg = G[(size_t) head_gpu];
+                CK(cudaSetDevice(hg.dev));
+                if (wprof) { CK(cudaEventRecord(fx.pe1, G[0].s)); fx.p_host += now_s() - wh0; }
+                if (sp_cur != head_gpu) {
+                    CK(cudaMemcpyAsync(hg.pos, SP_POS(), sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, hg.s));
+                    if (!hand_off(sp_cur, head_gpu, hg.x, G[(size_t) sp_cur].x, sizeof(float) * T * hc * E, err)) return false;
+                }
+                if (!head_tail(ids, T, p0, want, logits_out, err)) return false;
+            }
+            Gpu& hg = G[(size_t) head_gpu];
+            CK(cudaStreamSynchronize(hg.s));
+            if (wprof) {
+                float ms = 0.0f;
+                CK(cudaEventElapsedTime(&ms, fx.pe0, fx.pe1));
+                fx.p_gpu += ms * 1e-3;
+                fx.p_wall += now_s() - wh0;
+                fx.p_tok += T;
+            }
+            if (k::errors()) {
+                err = "a kernel failed (above)";
+                return false;
+            }
+            return true;
+        }
         const double hsp_t0 = do_hs_prof ? now_s() : 0.0;
         int cur = -1;
         for (Layer& l : L) {
@@ -10976,7 +11320,7 @@ struct Model::Impl {
             };
             const int A = T > W ? ta() : T;
             if (A < T) {   // (HY4_ATTN_SUB: the attention's rows a sub-chunk at a time - a view of the chunk's)
-                wc_reset(true);   // (the layer's matrices decoded once for its sub-chunks)
+                wc_reset(gp, true);   // (the layer's matrices decoded once for its sub-chunks)
                 for (int r0 = 0; r0 < T; r0 += A) {
                     const int ts = std::min(A, T - r0);
                     Gpu gs = gp;
@@ -10988,7 +11332,7 @@ struct Model::Impl {
                     gp.eg_armed = gs.eg_armed;
                     gp.pf_early_il = gs.pf_early_il;
                 }
-                wc_reset(false);
+                wc_reset(gp, false);
                 lap(l.swa ? "attention, window" : "attention, indexed");
                 if (!l.dense && !ffn(l, gp, T, err)) { hs_stop(false); return false; }
                 lap(l.dense ? "ffn, dense" : "ffn, experts");
@@ -11100,6 +11444,7 @@ struct Model::Impl {
         return true;
     }
 
+
     // The head, on its GPU's stream (its x the trunk's final state of the window's rows, its pos the positions): every
     // row's final state (hc_head, output_norm) - kept in the ring by position, the MTP block's input a position later -
     // then the wanted rows' logits, and the MTP block over the chunk (its own caches).  Queued, not waited for.
@@ -11112,7 +11457,7 @@ struct Model::Impl {
         dbg("hc_head", -1, hg, hg.hcur + (size_t) (T - 1) * E, 1, E);
         k::rmsnorm(hg.hcur, E, T, E, out_norm, g.eps, hg.hcur, E, hg.s);
         dbg("result_norm", -1, hg, hg.hcur + (size_t) (T - 1) * E, 1, E);
-        k::store_rows(hg.hcur, T, E, hring, ring, hg.pos, hg.s);
+        k::store_rows(hg.hcur, T, E, SP_HRING(), ring, hg.pos, hg.s);
         if (want > 0 && head_tp) {   // (its rows of the head: the members' beside it - member_head)
             const int r0 = tp * head_rows, nr = g.n_vocab - r0;
             if (!mm(hg, out, hg.hcur + (size_t) (T - want) * E, E, want, hg.logits, (size_t) nr)) {
@@ -11139,13 +11484,13 @@ struct Model::Impl {
                 CK(cudaMemcpyAsync(logits_out, hg.logits, sizeof(float) * want * g.n_vocab, cudaMemcpyDeviceToHost, hg.s));
         }
         if (M.mtp && (T > W || mtp_eager)) {
-            if (p0 > mtp_done && !mtp_catch_up(p0, err)) return false;
+            if (p0 > SP_MTPDONE() && !mtp_catch_up(p0, err)) return false;
             mtp_settle();   // (mtp_hin and hm.pos rewritten below: the queued pass first)
             // the MTP block's input rows: the state a position before each token (the first: the ring's, the rest: this
             // chunk's own rows shifted by one)
             const size_t rb = sizeof(float) * E;
             if (p0 == 0) CK(cudaMemsetAsync(mtp_hin, 0, rb, hg.s));
-            else CK(cudaMemcpyAsync(mtp_hin, hring + (size_t) ((p0 - 1) % ring) * E, rb, cudaMemcpyDeviceToDevice, hg.s));
+            else CK(cudaMemcpyAsync(mtp_hin, SP_HRING() + (size_t) ((p0 - 1) % ring) * E, rb, cudaMemcpyDeviceToDevice, hg.s));
             if (T > 1) CK(cudaMemcpyAsync(mtp_hin + E, hg.hcur, rb * (T - 1), cudaMemcpyDeviceToDevice, hg.s));
             const double tm = prof ? (cudaStreamSynchronize(hg.s), now_s()) : 0.0;
             if (mtp_async && T > W) {   // (its own scratch and stream, queued by its thread: beside the next chunk)
@@ -11162,11 +11507,11 @@ struct Model::Impl {
                     cudaEventRecord(ev_mtp, hm.s);
                     k::submit(hm.s);   // (AMD under Windows: the head's stream waits for it on the GPU, no host wait)
                 });
-                if (p0 <= mtp_done) mtp_done = std::max(mtp_done, p0 + T);
+                if (p0 <= SP_MTPDONE()) SP_MTPDONE() = std::max(SP_MTPDONE(), p0 + T);
                 return true;
             }
             if (!mtp_forward(ids, T, p0, 0, err)) return false;
-            if (p0 <= mtp_done) mtp_done = std::max(mtp_done, p0 + T);
+            if (p0 <= SP_MTPDONE()) SP_MTPDONE() = std::max(SP_MTPDONE(), p0 + T);
             if (prof) {
                 cudaStreamSynchronize(hg.s);
                 prof_acc[std::string("mtp, cache") + (T > W ? " (prompt)" : " (token)")] += now_s() - tm;
@@ -11205,10 +11550,641 @@ struct Model::Impl {
         std::condition_variable cv;
         std::thread th;
     } pp;
+    // SplitPipe (opt-in): the two-stage decode pipeline's state.  S1 only records the probe's split shape here
+    // (no buffers, no execution path); later steps add the handoff receive double-buffer and worker, all gated on
+    // the same stage_per_slot flag.  Deliberately separate from Pp: PP's gates are the inverse of SplitPipe's.
+    // S4c: one decode step's stage-1 work, submitted by the main thread and run by sp_worker.  ids are
+    // deep-copied (step_decode's window vector is a local that dies before the worker consumes it).
+    struct SplitPipeJob {
+        long seq = 0;                    // monotonic job number
+        int slot = -1;                   // conversation slot, the view index
+        int rx = -1;                     // pipeline ring index (job % R) for rx/events
+        int rx_src = -1;                 // stage0's last GPU (handoff source)
+        std::vector<int> ids;            // owned copy of the window tokens
+        int T = 0; int64_t p0 = 0; int want = 0;
+        float* logits_out = nullptr;     // slot's pinned lgw/lg
+        bool prefill = false;            // (P2) prefill chunk: do not apply the view's hot window over stage0's
+        bool ok = false;
+        std::string err;
+    };
+    struct Sp {
+        bool capable = false;
+        int g0 = -1, g1 = -1;            // stage0 / stage1 GPU indexes into G
+        size_t split = 0;                // L[split]: stage1's first layer
+        bool head_on_g1 = false;         // head (and drafter) on stage1's GPU - required for draft-on-stage1
+        bool stage1_engram = false;      // stage1 owns an Engram layer (needs its own host staging)
+        // S3: handoff receive double-buffer on stage1's GPU.  Pipeline-owned (not per-slot, not rebound by
+        // seq_bind): a fresh handoff(A) can write rx[k&1] while stage1(B) still reads rx[(k-1)&1].  A later
+        // step records/waits ev_rx_ready/ev_rx_free to order the two; S3 only allocates them (no execution change).
+        std::vector<float*> rx;          // pipeline ring: job % R (not the slot)
+        std::vector<float*> hrx;         // S4c host-path pinned staging, one per ring entry
+        int rx_n = 0;                    // ring depth R = max(2, n_seq_)
+        size_t rx_b = 0;                 // bytes per ring entry: max(W,Tc)*hc*E*4 with HY4_SP_PREFILL, else W*hc*E*4
+        std::vector<cudaEvent_t> ev_rx_ready, ev_rx_free;
+        std::vector<cudaEvent_t> ev_host_done;    // S4c: D2H (g0.s) -> H2D (g1.s) ordering on the host path
+        std::vector<cudaEvent_t> ev_peer_done;    // S4c: g0-context event for the peer-path copy -> g1.s handoff
+        // S4c worker plumbing (mirror Pp's mu/cv/job scheme).  Inert until sp_run_stage1 is wired in.
+        std::mutex mu;
+        std::condition_variable cv;
+        std::atomic<bool> quit{false}, fail{false}, b_live{false};
+        std::atomic<bool> dead{false};   // (P2) worker failures/stalls set it; main reads it without sp.mu
+        bool pf_ok = false;              // per-slot pinned Engram staging + chunk-sized rx allocated
+        std::string err;
+        long job = 0, job_done = 0;
+        std::vector<SplitPipeJob> jobs;  // ring: job % R
+        std::thread th;
+    } sp;
+    // SplitPipe S4a: per-stage binding view for the worker's stage1.  A full SessionState snapshot of the slot
+    // stage1 is serving, plus a layer view whose kv/pooled/ivg are rebound to that snapshot.  Stage 0 (and every
+    // non-SplitPipe path) uses the live Impl fields via the SP_* accessors below, so default bytes are unchanged.
+    // S4a defines the view + accessors but never activates it (t_sp_stage stays 0); S4b/S4c fill and switch it.
+    struct SpView {
+        SessionState s;                          // stage1 slot's binding snapshot (same fields as apply_state)
+        std::vector<Layer> layers;               // view of L[] with kv/pooled/ivg from s.caches
+        std::vector<Layer> df_layers;            // view of df.L[] (ext draft layers) with kv rebound
+        int* pos = nullptr;                      // stage1's own h_pos copy (S4b allocates)
+        // (P2) stage1's own Engram rows, pinned host memory.  Pageable vectors made the worker's H2D a driver
+        // sync; pinned keeps the hand-off asynchronous.  Allocated only when the prefill pipeline is enabled.
+        uint8_t* eg = nullptr;
+        float* valid = nullptr;
+        float* egs = nullptr;
+        size_t eg_n = 0, valid_n = 0, egs_n = 0;
+    };
+    // Allocated once in sp_alloc and never copied/resized afterwards: the pinned pointers are freed by sp_free_eg.
+    std::vector<SpView> sp_view;             // one per conversation slot (>= 2)
+    // SP_* accessors: stage 0 / default returns the live field (byte-identical to the original expression);
+    // stage 1 returns the per-stage view.  Returned by reference where the original is an lvalue.
+    Layer& SP_LAYER(size_t li) { return t_sp_stage ? sp_view[t_sp_view].layers[li] : L[li]; }
+    Layer& SP_DFLAYER(size_t i) { return t_sp_stage ? sp_view[t_sp_view].df_layers[i] : df.L[i]; }
+    int* SP_POS() { return t_sp_stage ? sp_view[t_sp_view].pos : h_pos; }
+    int64_t& SP_END() { return t_sp_stage ? sp_view[t_sp_view].s.end : end; }
+    int64_t& SP_RINGLO() { return t_sp_stage ? sp_view[t_sp_view].s.ring_lo : ring_lo; }
+    int64_t& SP_MTPDONE() { return t_sp_stage ? sp_view[t_sp_view].s.mtp_done : mtp_done; }
+    int64_t& SP_MTPAPOS() { return t_sp_stage ? sp_view[t_sp_view].s.mtp_apos : mtp_apos; }
+    int& SP_MTPATOK() { return t_sp_stage ? sp_view[t_sp_view].s.mtp_atok : mtp_atok; }
+    std::vector<int>& SP_TOKENS() { return t_sp_stage ? sp_view[t_sp_view].s.tokens : tokens; }
+    float* SP_HRING() { return t_sp_stage ? sp_view[t_sp_view].s.hring : hring; }
+    int* SP_SNAP() { return t_sp_stage ? sp_view[t_sp_view].s.snap : df.snap; }
+    int* SP_SNAPNK() { return t_sp_stage ? sp_view[t_sp_view].s.snap_nk : df.snap_nk; }
+    int64_t& SP_SNAPP0() { return t_sp_stage ? sp_view[t_sp_view].s.snap_p0 : df.snap_p0; }
+    int& SP_SNAPT() { return t_sp_stage ? sp_view[t_sp_view].s.snap_T : df.snap_T; }
+    uint8_t* SP_EG() { return t_sp_stage ? sp_view[t_sp_view].s.h_eg : h_eg; }
+    float* SP_VALID() { return t_sp_stage ? sp_view[t_sp_view].s.h_valid : h_valid; }
+    float* SP_EGS() { return t_sp_stage ? sp_view[t_sp_view].s.h_egs : h_egs; }
+    bool& SP_HOTREC() { return t_sp_stage ? sp_view[t_sp_view].s.hot_rec : hot.rec; }
+    std::vector<int>& SP_HOTPEND() { return t_sp_stage ? sp_view[t_sp_view].s.hot_pend : hot.pend; }
+    std::vector<char>& SP_HOTPENDON() { return t_sp_stage ? sp_view[t_sp_view].s.hot_pend_on : hot.pend_on; }
+    int64_t& SP_HOTPENDPOS() { return t_sp_stage ? sp_view[t_sp_view].s.hot_pend_pos : hot.pend_pos; }
+    int& SP_HOTPENDT() { return t_sp_stage ? sp_view[t_sp_view].s.hot_pend_T : hot.pend_T; }
+    std::vector<Model::Image>& SP_IMGS() { return t_sp_stage ? sp_view[t_sp_view].s.imgs : imgs; }
+    Stats& SP_ST() { return t_sp_stage ? sp_view[t_sp_view].s.st : st; }
     int eg_wslot = 0;                    // (HY4_PP: the Engram set the lookups write - engram_row)
     const int* pp_hpos = nullptr;        // (HY4_PP: the head's chunk's positions - mtp_catch_up)
     // (HY4_PP) at the load's end, after the warm-up: the gates that hold for the whole run, the buffers, one INFO
     // line.  HY4_PP unset: nothing (no line), the serial loop
+    // Pure, side-effect-free capability probe for HY4_SPLITPIPE (step 0).  Unlike pp_init it does NOT reject --parallel,
+    // the DFly2 drafter, vision or host-staged hand-off: those are the very cases SplitPipe must eventually support.
+    // It only reports whether this load has the shape a two-stage decode could be built on; no buffers are allocated.
+    void splitpipe_probe() {
+        splitpipe_ok = false;
+        if (!splitpipe_req) return;                       // opt-in; unset -> one getenv at construction, nothing here
+        std::string why;
+        if (n_seq_ < 2) why = "needs --parallel N>=2 (two conversations)";
+        else if (g.n_mtp > 0 && n_seq_ > 2) why = "MTP multi-slot is not supported (this pack n_mtp=0)";
+        else if (tp > 1) why = "tensor parallel";
+        else if (hs_on) why = "helper split (HY4_SPLIT_HELPER) is on (mutually exclusive)";
+        else if (spill()) why = "KV spill";
+        else if (pp.on) why = "HY4_PP is on (mutually exclusive)";
+        int a = -1, b = -1;
+        size_t split = 0;
+        bool order = true;
+        for (size_t i = 0; i < L.size(); ++i) {
+            const int gi = L[i].gpu;
+            if (i == 0) a = gi;
+            else if (b < 0 && gi != a) b = gi, split = i;
+            else if (b >= 0 && gi != b) order = false;
+        }
+        bool head_on_g1 = false, stage1_engram = false;
+        if (why.empty()) {
+            if (a < 0 || b < 0) why = "the layers on one GPU";
+            else if (!order) why = "not two contiguous layer GPUs";
+            else if (G.size() != 2) why = "not exactly two GPUs";
+            else if (!df.on) why = "DFly2 drafter not active (need head+drafter same card, e.g. --main-gpu 1)";
+            else {
+                // SplitPipe needs the head (and its drafter) on stage1's GPU: draft runs on stage1, and the final
+                // handoff to the head is then a no-op.  With --main-gpu 0 the head is on stage0's GPU - not capable.
+                head_on_g1 = head_gpu == b;
+                if (!head_on_g1) why = "head GPU is not stage1's GPU (need --main-gpu " + std::to_string(b) + ")";
+                else
+                    for (size_t i = split; i < L.size(); ++i)
+                        if (L[i].eg >= 0) stage1_engram = true;   // stage1 would need its own Engram host staging
+            }
+        }
+        splitpipe_ok = why.empty();
+        // cache the probe's shape for the later stage-split steps (S1: no buffers, no execution change)
+        sp.capable = splitpipe_ok;
+        if (splitpipe_ok) sp_view.assign((size_t) std::max(2, n_seq_), SpView{});
+        sp.g0 = a; sp.g1 = b; sp.split = split;
+        sp.head_on_g1 = head_on_g1; sp.stage1_engram = stage1_engram;
+        char buf[320];
+        std::snprintf(buf, sizeof buf,
+                      "INFO HY4_SPLITPIPE: %s (stage0 GPU %d layers 0-%zu, stage1 GPU %d; %s; per-slot staging %s)",
+                      splitpipe_ok ? "capable (step 1a: per-slot host staging)" : ("off: " + why).c_str(),
+                      a, split ? split - 1 : 0, b,
+                      df.on ? "drafter on head GPU" : "no drafter",
+                      stage_per_slot ? "on" : "off");
+        info.push_back(buf);
+    }
+    // SplitPipe S3: allocate the handoff receive double-buffer on stage1's GPU.  SplitPipe-off loads never call
+    // this (sp.capable is false).  A failure just disables SplitPipe (capable=false) - the engine stays usable on
+    // its normal path.  S3 only allocates; the events are created but not yet used by any execution path.
+    void sp_free_eg(SpView& V) {
+        if (V.eg) { cudaFreeHost(V.eg); V.eg = nullptr; }
+        if (V.valid) { cudaFreeHost(V.valid); V.valid = nullptr; }
+        if (V.egs) { cudaFreeHost(V.egs); V.egs = nullptr; }
+        V.eg_n = V.valid_n = V.egs_n = 0;
+    }
+    void sp_alloc(std::string& err) {
+        if (!sp.capable) return;
+        const size_t E = (size_t) g.n_embd, hc = (size_t) g.hc;
+        const bool sp_pf = [] {
+            const char* v = std::getenv("HY4_SP_PREFILL");
+            return v && *v && std::atoi(v) != 0;
+        }();
+        sp.pf_ok = false;
+        // (P2) pinned per-slot Engram staging, allocated before the rx ring: its success decides whether the
+        // prefill pipeline can run.  A failure only turns prefill off (decode SplitPipe keeps working).
+        const bool need_eg = sp_pf && sp.stage1_engram && pk.eg.modules > 0;
+        if (need_eg) {
+            const size_t eg_row = (size_t) std::max(1, pk.eg.cols()) * (size_t) std::max(1, pk.eg.head_dim);
+            const size_t eg_b = (size_t) std::max(1, pk.eg.modules) * (size_t) Tc * eg_row;
+            const size_t v_b = sizeof(float) * (size_t) Tc;
+            const size_t egs_b = h_egs ? sizeof(float) * (size_t) pk.eg.modules * (size_t) Tc *
+                                                  (size_t) std::max(1, pk.eg.cols()) : 0;
+            bool eok = true;
+            for (size_t k = 0; k < sp_view.size() && eok; ++k) {
+                SpView& V = sp_view[k];
+                if (cudaMallocHost(&V.eg, eg_b) != cudaSuccess) { (void) cudaGetLastError(); eok = false; }
+                if (eok && cudaMallocHost(&V.valid, v_b) != cudaSuccess) { (void) cudaGetLastError(); eok = false; }
+                if (eok && egs_b && cudaMallocHost(&V.egs, egs_b) != cudaSuccess) { (void) cudaGetLastError(); eok = false; }
+                if (!eok) break;
+                V.eg_n = eg_b; V.valid_n = v_b; V.egs_n = egs_b;
+                std::memset(V.eg, 0, eg_b);
+                std::memset(V.valid, 0, v_b);
+                if (egs_b) std::memset(V.egs, 0, egs_b);
+            }
+            if (eok) {
+                sp.pf_ok = true;
+            } else {
+                for (SpView& V : sp_view) sp_free_eg(V);
+                info.push_back("INFO HY4_SPLITPIPE: prefill off (per-slot Engram staging not allocated)");
+            }
+        } else if (sp_pf && !sp.stage1_engram) {
+            sp.pf_ok = true;   // no stage1 Engram layer: nothing to stage, the chunk-sized rx ring is the only need
+        }
+        const int R = std::max(2, n_seq_);
+        // A chunk-sized rx ring needs max(W,Tc) per ring entry.  Try it; if the allocation fails, free what was
+        // taken, fall back to the decode-sized ring and turn prefill off - never disable decode SplitPipe for it.
+        sp.rx_b = sizeof(float) * (size_t) ((sp.pf_ok ? std::max(W, Tc) : W)) * hc * E;
+        sp.rx_n = R;
+        sp.rx.assign((size_t) R, nullptr);
+        sp.hrx.assign((size_t) R, nullptr);
+        sp.ev_rx_ready.assign((size_t) R, {});
+        sp.ev_rx_free.assign((size_t) R, {});
+        sp.ev_host_done.assign((size_t) R, {});
+        sp.ev_peer_done.assign((size_t) R, {});
+        sp.jobs.assign((size_t) R, SplitPipeJob{});
+        Gpu& gb = G[(size_t) sp.g1];
+        bool okay = true;
+        auto alloc_rx = [&]() -> bool {
+            for (int k = 0; k < R; ++k) {
+                void* p = nullptr;
+                cudaSetDevice(gb.dev);
+                if (cudaMalloc(&p, sp.rx_b) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    err = "SplitPipe: GPU " + std::to_string(gb.dev) + " rx[" + std::to_string(k) + "] (" +
+                          std::to_string(sp.rx_b >> 20) + " MiB) not allocated";
+                    return false;
+                }
+                sp.rx[(size_t) k] = (float*) p;
+            }
+            return true;
+        };
+        if (!alloc_rx()) {
+            if (sp.pf_ok) {
+                for (int k = 0; k < R; ++k)
+                    if (sp.rx[(size_t) k]) { cudaSetDevice(gb.dev); cudaFree(sp.rx[(size_t) k]); sp.rx[(size_t) k] = nullptr; }
+                sp.pf_ok = false;
+                sp.rx_b = sizeof(float) * (size_t) W * hc * E;
+                for (SpView& V : sp_view) sp_free_eg(V);   // the prefill staging is unused from here on
+                info.push_back("INFO HY4_SPLITPIPE: prefill off (chunk-sized rx ring does not fit); decode SplitPipe kept");
+                if (!alloc_rx()) okay = false;
+            } else {
+                okay = false;
+            }
+        }
+        if (okay) {
+            for (int k = 0; k < R && okay; ++k) {
+                if (cudaEventCreateWithFlags(&sp.ev_rx_ready[(size_t) k], cudaEventDisableTiming) != cudaSuccess ||
+                    cudaEventCreateWithFlags(&sp.ev_rx_free[(size_t) k], cudaEventDisableTiming) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    err = "SplitPipe: rx events not created";
+                    okay = false;
+                }
+            }
+        }
+        // S4c: per-ring host-path handoff staging + mark rx[k] initially free (else the first
+        // stage0 WaitEvent(ev_rx_free) would hang on an unrecorded event).
+        if (okay) {
+            for (int k = 0; k < R && okay; ++k) {
+                if (cudaMallocHost(&sp.hrx[(size_t) k], sp.rx_b) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    err = "SplitPipe: host handoff staging[" + std::to_string(k) + "] not allocated";
+                    okay = false;
+                }
+            }
+        }
+        // ev_host_done is recorded on ga.s (stage0 GPU, g0) in sp_handoff_to_rx, so it MUST be created
+        // in g0's context - creating it in g1's context (with the rx events) gives invalid resource handle.
+        if (okay) {
+            Gpu& ga = G[(size_t) sp.g0];
+            if (cudaSetDevice(ga.dev) != cudaSuccess) { (void) cudaGetLastError(); err = "SplitPipe: setDevice for host_done"; okay = false; }
+            for (int k = 0; k < R && okay; ++k) {
+                if (cudaEventCreateWithFlags(&sp.ev_host_done[(size_t) k], cudaEventDisableTiming) != cudaSuccess) {
+                    (void) cudaGetLastError(); err = "SplitPipe: host_done event[" + std::to_string(k) + "]"; okay = false;
+                }
+                if (okay && cudaEventCreateWithFlags(&sp.ev_peer_done[(size_t) k], cudaEventDisableTiming) != cudaSuccess) {
+                    (void) cudaGetLastError(); err = "SplitPipe: peer_done event[" + std::to_string(k) + "]"; okay = false;
+                }
+            }
+        }
+        if (okay) {
+            if (cudaSetDevice(gb.dev) != cudaSuccess) { (void) cudaGetLastError(); err = "SplitPipe: setDevice for rx free"; okay = false; }
+            for (int k = 0; k < R && okay; ++k)
+                if (cudaEventRecord(sp.ev_rx_free[(size_t) k], gb.s) != cudaSuccess) {
+                    (void) cudaGetLastError(); err = "SplitPipe: rx free event[" + std::to_string(k) + "]"; okay = false;
+                }
+        }
+        // S4c P0-A: the worker runs stage1 with t_pp_stage=1 -> shost()/sst() use sh[1].  HY4_PP is off in a
+        // SplitPipe load, so pp_init never allocated sh[1].  Mirror sh[0]'s allocation here (same sizes);
+        // pp_release()/teardown already resets sh[1].  Without this the worker reads null h_ids/h_lat/... .
+        if (okay && sh[0].h_ids) {
+            StageHost& s1 = sh[1];
+            if (cudaMallocHost(&s1.h_ids, sizeof(int) * Tc * 16) != cudaSuccess) okay = false;
+            if (okay && sh[0].h_w)      okay = cudaMallocHost(&s1.h_w, sizeof(float) * Tc * 16) == cudaSuccess;
+            if (okay && sh[0].h_lat)    okay = cudaMallocHost(&s1.h_lat, sizeof(float) * Tc * g.n_lat) == cudaSuccess;
+            if (okay && sh[0].h_cpu)    okay = cudaMallocHost(&s1.h_cpu, sizeof(float) * Tc * g.n_lat) == cudaSuccess;
+            if (okay && sh[0].h_pmap)   okay = cudaMallocHost(&s1.h_pmap, sizeof(int) * g.n_expert) == cudaSuccess;
+            if (okay && sh[0].h_stage)  okay = cudaMallocHost(&s1.h_stage, stage_blob * kStage) == cudaSuccess;
+            if (!okay) { (void) cudaGetLastError(); err = "SplitPipe: stage1 StageHost buffers not allocated"; }
+        }
+        // S4b/S4c: each conversation slot gets its own pinned positions buffer (not the live h_pos,
+        // which stage0 of another slot rewrites).
+        if (okay) {
+            const size_t hpos_b = sizeof(int) * 3 * (size_t) Tc;
+            for (size_t k = 0; k < sp_view.size() && okay; ++k) {
+                if (cudaMallocHost(&sp_view[k].pos, hpos_b) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    err = "SplitPipe: stage1 pos[" + std::to_string(k) + "] not allocated";
+                    okay = false;
+                } else {
+                    std::memcpy(sp_view[k].pos, h_pos, hpos_b);   // seed: matches the baseline
+                }
+                // (P2) the per-slot Engram staging is allocated above, before the rx ring (pinned).
+            }
+        }
+        if (!okay) {
+            sp_release();
+            sp.capable = splitpipe_ok = false;
+            info.push_back("INFO HY4_SPLITPIPE: disabled (" + err + ")");
+        } else {
+            char buf[220];
+            std::snprintf(buf, sizeof buf,
+                          "INFO HY4_SPLITPIPE: %d slots, rx ring %.1f MiB on GPU %d + per-slot pos (S4b), prefill %s",
+                          n_seq_, (double) ((size_t) R * sp.rx_b) / 1048576.0, gb.dev, sp.pf_ok ? "on" : "off");
+            info.push_back(buf);
+        }
+    }
+
+    void sp_release() {
+        sp_stop();   // stop/join the worker before its buffers go away (safe if never started)
+        for (SpView& V : sp_view) {
+            if (V.pos) { cudaFreeHost(V.pos); V.pos = nullptr; }
+            sp_free_eg(V);
+        }
+        const size_t R = sp.rx.size();
+        const int d1 = G[(size_t) (sp.g1 >= 0 ? sp.g1 : 0)].dev;
+        const int d0 = G[(size_t) (sp.g0 >= 0 ? sp.g0 : 0)].dev;
+        for (size_t k = 0; k < R; ++k) {
+            if (sp.hrx.size() > k && sp.hrx[k]) { cudaFreeHost(sp.hrx[k]); sp.hrx[k] = nullptr; }
+            if (sp.rx[k]) { cudaSetDevice(d1); cudaFree(sp.rx[k]); sp.rx[k] = nullptr; }
+            if (k < sp.ev_rx_ready.size() && sp.ev_rx_ready[k]) { cudaSetDevice(d1); cudaEventDestroy(sp.ev_rx_ready[k]); sp.ev_rx_ready[k] = nullptr; }
+            if (k < sp.ev_rx_free.size() && sp.ev_rx_free[k]) { cudaSetDevice(d1); cudaEventDestroy(sp.ev_rx_free[k]); sp.ev_rx_free[k] = nullptr; }
+            if (k < sp.ev_host_done.size() && sp.ev_host_done[k]) { cudaSetDevice(d0); cudaEventDestroy(sp.ev_host_done[k]); sp.ev_host_done[k] = nullptr; }
+            if (k < sp.ev_peer_done.size() && sp.ev_peer_done[k]) { cudaSetDevice(d0); cudaEventDestroy(sp.ev_peer_done[k]); sp.ev_peer_done[k] = nullptr; }
+        }
+        sp.rx.clear(); sp.hrx.clear();
+        sp.ev_rx_ready.clear(); sp.ev_rx_free.clear(); sp.ev_host_done.clear(); sp.ev_peer_done.clear();
+        sp.jobs.clear();
+        sp.rx_n = 0;
+        sp.rx_b = 0;
+        sp.pf_ok = false;
+        sp.dead = false;
+    }
+
+    // SplitPipe S4b: fill the stage-1 view from the CURRENT live binding (== the bound slot, whose forward
+    // prologue has already updated tokens/end/mtp_*/hot).  Must be called AFTER stage0's win_begin+run_layers
+    // so stage0's host writes (hot_count, engram_ms, fetch-sync) are captured.  Using sessions_[slot] here
+    // would read last round's values - do NOT.
+    bool sp_stage_bind(int viewSlot, int slot, std::string& err) {
+        // Called on the main thread right after stage0 of `slot`, while live is still bound to `slot`.
+        // Snapshot from LIVE (not sessions_[slot], which holds last round's cursors).  viewSlot selects
+        // which per-stage view to fill (0 .. n_seq-1); the serial S4b path uses 1 with slot==cur_.
+        if (viewSlot < 0 || (size_t) viewSlot >= sp_view.size() || slot < 0 || slot >= n_seq_ || slot != cur_) {
+            err = "sp_stage_bind: bad viewSlot/slot"; return false;
+        }
+        SpView& V = sp_view[(size_t) viewSlot];
+        save_state(V.s);                       // exact field list, from live Impl
+        V.layers = L;                          // value copy; device pointers shared by design
+        V.df_layers = df.L;
+        // rebind the layer views' kv/pooled/ivg from V.s.caches (same k-order as apply_state)
+        for (size_t k = 0; k < cache_layers_.size() && k < V.s.caches.size(); ++k) {
+            Layer* lp = cache_layers_[k];
+            if (lp >= L.data() && lp < L.data() + L.size()) {
+                Layer& lv = V.layers[(size_t) (lp - L.data())];
+                lv.kv = V.s.caches[k].kv; lv.pooled = V.s.caches[k].pooled; lv.ivg = V.s.caches[k].ivg;
+                lv.tag = V.s.caches[k].tag; lv.hrows = V.s.caches[k].hrows; lv.hi = V.s.caches[k].hi;
+            }
+        }
+        // view-only ext_rebind: draft ext layers borrow the view's target trunk cache
+        if (df.on) {
+            for (int i = 0; i < df.n && (size_t) i < V.df_layers.size() && (size_t) i < df.tgt.size(); ++i) {
+                Layer& dl = V.df_layers[(size_t) i];
+                if (!dl.ext) continue;
+                const int tgt = df.tgt[(size_t) i];
+                if (tgt >= 0 && (size_t) tgt < V.layers.size()) {
+                    const Layer& t = V.layers[(size_t) tgt];
+                    dl.kv = t.kv; dl.ring = t.ring; dl.res = t.res; dl.tag = t.tag; dl.hrows = t.hrows; dl.hi = t.hi;
+                }
+            }
+        }
+        // independent pos, seeded from this window's h_pos (stage0 has filled it)
+        if (!V.pos) { err = "sp_stage_bind: pos not allocated"; return false; }
+        std::memcpy(V.pos, h_pos, sizeof(int) * 3 * (size_t) Tc);
+        return true;
+    }
+    // S4b caller: original behaviour - update live only (sessions_ is refreshed by seq_bind on slot exit).
+    void sp_writeback(size_t split) {
+        SessionState& S = sp_view[1].s;
+        mtp_done = S.mtp_done;
+        df.snap_p0 = S.snap_p0; df.snap_T = S.snap_T;
+        hot.pend = S.hot_pend; hot.pend_on = S.hot_pend_on;
+        hot.pend_pos = S.hot_pend_pos; hot.pend_T = S.hot_pend_T;
+        for (size_t li = split; li < sp_view[1].layers.size() && li < L.size(); ++li)
+            L[li].hi = std::max(L[li].hi, sp_view[1].layers[li].hi);
+    }
+    // (P1) apply a finished job's view back to the session/live state on the MAIN thread.  The worker no longer
+    // writes sessions_ (that raced with seq_bind's save_state); sp_wait_job() calls this after the job is done.
+    void sp_apply_view(int slot, bool hot_apply = true) {
+        if (slot < 0 || slot >= n_seq_ || (size_t) slot >= sp_view.size()) return;
+        SpView& V = sp_view[(size_t) slot];
+        SessionState& S = V.s;
+        sessions_[(size_t) slot].mtp_done = S.mtp_done;
+        sessions_[(size_t) slot].snap_p0 = S.snap_p0;
+        sessions_[(size_t) slot].snap_T = S.snap_T;
+        if (hot_apply) {
+            sessions_[(size_t) slot].hot_pend = S.hot_pend;
+            sessions_[(size_t) slot].hot_pend_on = S.hot_pend_on;
+            sessions_[(size_t) slot].hot_pend_pos = S.hot_pend_pos;
+            sessions_[(size_t) slot].hot_pend_T = S.hot_pend_T;
+        }
+        for (size_t k = 0; k < cache_layers_.size() && k < S.caches.size(); ++k) {
+            Layer* lp = cache_layers_[k];
+            if (lp < L.data() || lp >= L.data() + L.size()) continue;
+            const size_t li = (size_t) (lp - L.data());
+            if (li < sp.split || li >= V.layers.size()) continue;
+            int64_t& sh = sessions_[(size_t) slot].caches[k].hi;
+            sh = std::max(sh, V.layers[li].hi);
+        }
+        if (slot == cur_) {
+            mtp_done = S.mtp_done;
+            df.snap_p0 = S.snap_p0; df.snap_T = S.snap_T;
+            if (hot_apply) {
+                hot.pend = S.hot_pend; hot.pend_on = S.hot_pend_on;
+                hot.pend_pos = S.hot_pend_pos; hot.pend_T = S.hot_pend_T;
+            }
+            for (size_t li = sp.split; li < V.layers.size() && li < L.size(); ++li)
+                L[li].hi = std::max(L[li].hi, V.layers[li].hi);
+        }
+    }
+    // ---- S4c worker machinery (inert until the main loop submits jobs) -------------------------------
+    void sp_stop() {
+        { std::lock_guard<std::mutex> lk(sp.mu); sp.quit = true; }
+        sp.cv.notify_all();
+        if (sp.th.joinable()) sp.th.join();
+        sp.b_live = false;
+    }
+    // handoff stage0's final activation into the ring's rx buffer on stage1's GPU, ordered by events.
+    // Peer path: record ev_rx_ready on g0.s.  Host path: a per-slot pinned staging segment (sp.hrx[k]),
+    // copied g0.x -> host (g0.s) -> rx[k] (g1.s), ordered by ev_rx_free[k] (rx reuse) + ev_rx_ready[k].
+    bool sp_handoff_to_rx(int src, int k, int T, std::string& err) {
+        if (k < 0 || (size_t) k >= sp.rx.size()) { err = "SplitPipe: bad rx ring"; return false; }
+        Gpu& ga = G[(size_t) src];
+        Gpu& gb = G[(size_t) sp.g1];
+        const size_t bytes = sizeof(float) * (size_t) T * (size_t) g.hc * (size_t) g.n_embd;
+        CK(cudaSetDevice(ga.dev));
+        CK(cudaStreamWaitEvent(ga.s, sp.ev_rx_free[k], 0));   // don't overwrite rx[k] until prior stage1 read it
+        const bool host = !xfer.empty() && xfer[(size_t) src * G.size() + (size_t) sp.g1] == kXHost;
+        if (!host) {
+            // P1-1: ev_rx_ready lives in g1's context (stage1 waits it on gb.s), so never record it on ga.s.
+            // Record a g0-context event after the peer copy, then hop to g1.s and record ev_rx_ready there.
+            CK(cudaMemcpyPeerAsync(sp.rx[k], gb.dev, ga.x, ga.dev, bytes, ga.s));
+            CK(cudaEventRecord(sp.ev_peer_done[k], ga.s));
+            CK(cudaSetDevice(gb.dev));
+            CK(cudaStreamWaitEvent(gb.s, sp.ev_peer_done[k], 0));
+            CK(cudaEventRecord(sp.ev_rx_ready[k], gb.s));
+        } else {
+            // one pinned segment per slot, whole-window D2H then H2D (decode window is a few MiB)
+            CK(cudaMemcpyAsync(sp.hrx[k], ga.x, bytes, cudaMemcpyDeviceToHost, ga.s));
+            CK(cudaEventRecord(sp.ev_host_done[k], ga.s));   // P0-Q4: D2H done before the cross-stream H2D
+            CK(cudaSetDevice(gb.dev));
+            CK(cudaStreamWaitEvent(gb.s, sp.ev_rx_free[k], 0));
+            CK(cudaStreamWaitEvent(gb.s, sp.ev_host_done[k], 0));
+            CK(cudaMemcpyAsync(sp.rx[k], sp.hrx[k], bytes, cudaMemcpyHostToDevice, gb.s));
+            CK(cudaEventRecord(sp.ev_rx_ready[k], gb.s));
+        }
+        return true;
+    }
+    // run one submitted stage1 job on the worker thread.  Installs the slot's view, waits for rx, copies
+    // rx -> g1.x, runs stage1 layers + head, records rx free.  The worker only fills the view; sp_wait_job
+    // applies it to sessions_/live on the main thread and consumes k::errors() at the round fence.
+    bool sp_run_stage1_job(SplitPipeJob& J, std::string& err) {
+        t_sp_stage = 1;
+        t_sp_view = J.slot;
+        const int k = J.rx;   // pipeline ring, not the slot
+        Gpu& gb = G[(size_t) sp.g1];
+        CK(cudaSetDevice(gb.dev));
+        CK(cudaStreamWaitEvent(gb.s, sp.ev_rx_ready[k], 0));
+        CK(cudaMemcpyAsync(gb.x, sp.rx[k], sizeof(float) * (size_t) J.T * (size_t) g.hc * (size_t) g.n_embd,
+                           cudaMemcpyDeviceToDevice, gb.s));
+        // SplitPipe draft-fix: stage1's layers all live on g1 (cur==l.gpu), so run_layers' pos H2D at 9590
+        // never fires and g1.pos would stay stale from the previous round / other slot.  Seed it BEFORE the
+        // attention layers from this slot's own view pos; off/path window_run does the same at 9590 with cur=-1.
+        CK(cudaMemcpyAsync(gb.pos, SP_POS(), sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, gb.s));
+        int cur = sp.g1;
+        const int* ids = J.ids.data();
+        if (!run_layers(ids, J.T, J.p0, err, sp.split, L.size(), cur, k)) return false;
+        Gpu& hg = G[(size_t) head_gpu];
+        CK(cudaSetDevice(hg.dev));
+        CK(cudaMemcpyAsync(hg.pos, SP_POS(), sizeof(int) * 3 * Tc, cudaMemcpyHostToDevice, hg.s));
+        if (!head_tail(ids, J.T, J.p0, J.want, J.logits_out, err)) return false;   // head_on_g1: no tail handoff
+        CK(cudaEventRecord(sp.ev_rx_free[k], gb.s));
+        // (P1) the worker only fills the view; sp_wait_job() applies it to sessions_/live on the main thread.
+        // k::errors() is a destructive global exchange(0).  Do NOT consume it here: the main loop's
+        // round fence (sync_all) is the single error check point for both stages.  Consuming here would
+        // steal errors from the main thread's window_run check.
+        return true;
+    }
+    void sp_worker() {
+        t_pp_stage = 1;            // serialize CPU-lane experts with the main thread via pp_lane_mu
+        t_sp_stage = 1;
+        unpin_this_thread();
+        std::unique_lock<std::mutex> lk(sp.mu);
+        for (;;) {
+            sp.cv.wait(lk, [&] { return sp.quit || sp.job != sp.job_done; });
+            if (sp.quit) {
+                if (sp.job != sp.job_done) { sp.fail = true; if (sp.err.empty()) sp.err = "SP: stopped"; sp.job_done = sp.job; }
+                sp.b_live = false; sp.cv.notify_all(); return;
+            }
+            // P0-2: submit hands out ids via sp.job++ (0,1,2...); job_done is the next id to process.
+            const long j = sp.job_done;
+            const size_t R = (size_t) std::max(1, sp.rx_n);
+            SplitPipeJob J = sp.jobs[(size_t) (j % (long) R)];   // copy under lock, ids owned
+            lk.unlock();
+            std::string e;
+            bool ok = sp_run_stage1_job(J, e);
+            lk.lock();
+            if (!ok) { sp.fail = true; sp.dead = true; if (sp.err.empty()) sp.err = e; }
+            sp.jobs[(size_t) (j % (long) R)].ok = ok;
+            sp.jobs[(size_t) (j % (long) R)].err = e;
+            sp.job_done = j + 1;
+            sp.cv.notify_all();
+        }
+    }
+    // S4c: the host-side prologue of one forward (Model::forward's checks + 12762-12785 + spill/snap_take),
+    // WITHOUT the window launch or any full-device sync (those would break the overlap).  Called on the main
+    // thread with live bound to `slot`.  A decode window is a single chunk, so spill_flush/snap_take run once.
+    bool sp_forward_begin(const int* ids, int n, int64_t pos0, int want, std::string& err) {
+        if (n <= 0) { err = "an empty forward"; return false; }
+        if (!ring_holds(pos0, end, ring_lo, ring, (int64_t) std::max(g.n_swa, g.ix_kpool) - 1)) {
+            err = "position " + std::to_string(pos0) + ": caches no longer hold the window"; return false;
+        }
+        if (pos0 + n > (int64_t) o.max_ctx) { err = "the context is full"; return false; }
+        want = std::max(0, std::min(want, n));
+        tops_n = 0;
+        SP_HOTREC() = false;
+        if (hot.on && !hot.quiet) {
+            hot_settle(pos0);
+            if (n <= W) { SP_HOTREC() = true; SP_HOTPENDPOS() = pos0; SP_HOTPENDT() = n; }
+        }
+        SP_RINGLO() = ring_lo_at(pos0, SP_RINGLO(), SP_END(), ring);
+        snap_drop(snaps, pos0);
+        weak_prune_at(pos0);      // (MAYA_HY4_WEAK_PRUNE: drop weak points at > pos0 - their rows are overwritten)
+        SP_TOKENS().resize((size_t) pos0);
+        const bool anchor = pos0 == SP_MTPAPOS() && ids[0] == SP_MTPATOK() && SP_MTPDONE() == pos0 + 1 &&
+                            SP_IMGS().empty() && !std::getenv("HY4_MTP_FULL");
+        if (!anchor) SP_MTPDONE() = std::min(SP_MTPDONE(), pos0);
+        SP_MTPAPOS() = -1;
+        SP_TOKENS().insert(SP_TOKENS().end(), ids, ids + n);
+        // P0-1: end is the high-water mark of written rows.  A decode window is one chunk (n<=W), so
+        // advance it to pos0+n here; otherwise the next ring_holds() fails and generation stops at token 2.
+        SP_END() = pos0 + n;
+        if (spill() && !spill_flush(pos0, pos0, err)) return false;
+        if (!snap_take(pos0, err)) return false;
+        return true;
+    }
+    // S4c: submit one window's stage0; returns the job id (>=0).  Main thread, live bound to `slot`.
+    long sp_stage0_submit(const int* ids, int T, int64_t p0, int want, float* logits_out, int slot, std::string& err) {
+        if (!sp_forward_begin(ids, T, p0, want, err)) return -1;
+        if (!win_begin(ids, T, p0, err)) return -1;
+        int cur = -1;
+        if (!run_layers(ids, T, p0, err, 0, sp.split, cur)) return -1;
+        if (!sp_stage_bind(slot, slot, err)) return -1;   // snapshot post-stage0 live into view[slot]
+        long j0;
+        { std::lock_guard<std::mutex> lk(sp.mu); j0 = sp.job; }
+        const long R = (long) std::max(1, sp.rx_n);
+        const int ring = (int) (j0 % R);
+        if (!sp_handoff_to_rx(sp.g0, ring, T, err)) return -1;
+        std::lock_guard<std::mutex> lk(sp.mu);
+        if (sp.quit) { err = "SP: stopped"; return -1; }
+        const long j = sp.job++;
+        SplitPipeJob& J = sp.jobs[(size_t) (j % R)];
+        J = SplitPipeJob{};   // (P1) never inherit a stale field (e.g. prefill) from a reused ring entry
+        J.seq = j; J.slot = slot; J.rx = (int) (j % R); J.rx_src = sp.g0;
+        J.ids.assign(ids, ids + T);   // owned deep copy (the caller's vector is stack-local)
+        J.T = T; J.p0 = p0; J.want = want; J.logits_out = logits_out;
+        J.ok = false; J.err.clear();
+        sp.cv.notify_one();
+        return j;
+    }
+    // PoC (HY4_SP_PREFILL): prefill chunk, stage0 alone.  Runs the first stage on the main thread so it overlaps
+    // the previous chunk's stage1; the caller waits that job, then calls sp_prefill_submit() to bind and queue.
+    bool sp_prefill_stage0(const int* ids, int T, int64_t p0, int want, std::string& err) {
+        if (!sp_forward_begin(ids, T, p0, want, err)) return false;
+        if (!win_begin(ids, T, p0, err)) return false;
+        int cur = -1;
+        return run_layers(ids, T, p0, err, 0, sp.split, cur);
+    }
+    // PoC: bind the post-stage0 live state into view[slot] and queue the job.  The caller must have waited the
+    // previous job (view[slot] is overwritten here).
+    long sp_prefill_submit(const int* ids, int T, int64_t p0, int want, float* logits_out, int slot, std::string& err) {
+        if (!sp_stage_bind(slot, slot, err)) return -1;
+        // (P0) copy this chunk's Engram rows into the view's own buffer: the next chunk's stage0 gather writes the
+        // live per-slot staging, which stage1 must not share.
+        {
+            SpView& V = sp_view[(size_t) slot];
+            if (sp.stage1_engram && pk.eg.modules > 0) {
+                if (!V.eg || !V.valid) {   // (P2) never silently share the live staging (the old P0 race)
+                    err = "SplitPipe: prefill Engram staging missing";
+                    return -1;
+                }
+                const size_t eg_row = (size_t) std::max(1, pk.eg.cols()) * (size_t) std::max(1, pk.eg.head_dim);
+                for (int e = 0; e < pk.eg.modules; ++e) {
+                    const size_t off = (size_t) e * (size_t) Tc * eg_row;
+                    std::memcpy(V.eg + off, h_eg + off, (size_t) T * eg_row);
+                }
+                std::memcpy(V.valid, h_valid, sizeof(float) * (size_t) T);
+                if (V.egs) {
+                    const size_t cols = (size_t) std::max(1, pk.eg.cols());
+                    for (int e = 0; e < pk.eg.modules; ++e) {
+                        const size_t off = (size_t) e * (size_t) Tc * cols;
+                        std::memcpy(V.egs + off, h_egs + off, sizeof(float) * (size_t) T * cols);
+                    }
+                }
+                V.s.h_eg = V.eg;
+                V.s.h_valid = V.valid;
+                V.s.h_egs = V.egs;
+            }
+        }
+        long j0;
+        { std::lock_guard<std::mutex> lk(sp.mu); j0 = sp.job; }
+        const long R = (long) std::max(1, sp.rx_n);
+        const int ring = (int) (j0 % R);
+        if (!sp_handoff_to_rx(sp.g0, ring, T, err)) return -1;
+        std::lock_guard<std::mutex> lk(sp.mu);
+        if (sp.quit) { err = "SP: stopped"; return -1; }
+        const long j = sp.job++;
+        SplitPipeJob& J = sp.jobs[(size_t) (j % R)];
+        J = SplitPipeJob{};   // (P1) never inherit a stale field from a reused ring entry
+        J.seq = j; J.slot = slot; J.rx = (int) (j % R); J.rx_src = sp.g0;
+        J.ids.assign(ids, ids + T);
+        J.T = T; J.p0 = p0; J.want = want; J.logits_out = logits_out;
+        J.prefill = true;
+        J.ok = false; J.err.clear();
+        sp.cv.notify_one();
+        return j;
+    }
+
     bool pp_init(std::string& err) {
         const char* env = std::getenv("HY4_PP");
         if (!env || !*env) return true;
@@ -12823,10 +13799,11 @@ bool Model::load(const Options& o, std::string& err) {
     m->info.push_back(buf);
     if (m->n_seq_ > 1) {
         // (--parallel N: the warm-up only used slot 0; start every slot from a clean cursor)
-        return measure() && measure_pc() && m->snap_setup(err) && m->pp_init(err) && m->session_finish(err);
+        return measure() && measure_pc() && m->snap_setup(err) && m->pp_init(err) &&
+               (m->splitpipe_probe(), m->session_finish(err), m->sp_alloc(err), true);
     }
     return measure() && measure_pc() && m->snap_setup(err) &&
-           m->pp_init(err);   // (HY4_PP: gates, buffers and INFO line - after the warm-up)
+           m->pp_init(err) && (m->splitpipe_probe(), m->sp_alloc(err), true);   // (HY4_PP: gates, buffers and INFO line - after the warm-up)
 }
 
 bool Model::resumable(int64_t pos) const {
@@ -13213,6 +14190,7 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks,
             I.mtp_done = 0;
             I.mtp_apos = -1;
             std::fill(I.sp_done.begin(), I.sp_done.end(), 0);   // (KV spill: the drive's rows are not this one's)
+            I.weak_after_restore(0);   // (rows half-written: void every weak point of this slot)
         }
         return false;
     }
@@ -13226,6 +14204,8 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks,
     I.mtp_atok = -1;
     I.df.snap_p0 = -1;
     I.df.snap_T = 0;
+    // the caches were replaced whole: any weak point of this slot reads rows that are no longer these
+    I.weak_after_restore((int64_t) N);
     return true;
 }
 
@@ -13514,6 +14494,13 @@ bool Model::kv_store_restore(const std::string& root, const std::string& rid,
     }
     kv_store::Materialized mat;
     if (!kv_store::materialize(root, ex, rid, index, mat, err)) return false;
+    if (const char* v = std::getenv("HY4_KV_RAM_DBG"); v && *v && *v != '0') {
+        auto& rc = kv_store::RamSegCache::instance();
+        uint64_t rh = 0, rm = 0; size_t rb = 0, re = 0;
+        rc.stats(rh, rm, rb, re);
+        std::fprintf(stderr, "hy4 kv ram-cache: hit=%llu miss=%llu bytes=%zu entries=%zu on=%d\n",
+                     (unsigned long long) rh, (unsigned long long) rm, rb, re, (int) rc.enabled());
+    }
     const int64_t N = (int64_t) mat.tokens.size();
     if (N <= 0 || N > I.o.max_ctx || (size_t) N % seg_tok != 0) {
         err = "kv store checkpoint is not a 16K-aligned prefix of this context";
@@ -13776,26 +14763,27 @@ bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits
     // (HY4_HOT: the last token window's rows before pos0 were kept - their routes count - the others are read again
     //  or were drafts not kept; this one's rows wait until the next forward or Model::answered says which are kept.
     //  No experts move here: an answer runs on one placement)
-    m->hot.rec = false;
+    m->SP_HOTREC() = false;
     if (m->hot.on && !m->hot.quiet) {
         m->hot_settle(pos0);
         if (n <= W) {
-            m->hot.rec = true;
-            m->hot.pend_pos = pos0;
-            m->hot.pend_T = n;
+            m->SP_HOTREC() = true;
+            m->SP_HOTPENDPOS() = pos0;
+            m->SP_HOTPENDT() = n;
         }
     }
-    m->ring_lo = ring_lo_at(pos0, m->ring_lo, m->end, m->ring);   // (#1091)
+    m->SP_RINGLO() = ring_lo_at(pos0, m->SP_RINGLO(), m->SP_END(), m->ring);   // (#1091)
     snap_drop(m->snaps, pos0);   // (restore points past pos0 are another sequence's)
-    m->tokens.resize((size_t) pos0);
+    m->weak_prune_at(pos0);      // (MAYA_HY4_WEAK_PRUNE: drop weak points at > pos0 - their rows are overwritten)
+    m->SP_TOKENS().resize((size_t) pos0);
     // (the MTP cache's rows from pos0 on are the drafts' own - but the row at pos0 when this is the token the last
     //  drafts started from, there: that one is the model's)
-    const bool anchor = pos0 == m->mtp_apos && ids[0] == m->mtp_atok && m->mtp_done == pos0 + 1 && m->imgs.empty() &&
+    const bool anchor = pos0 == m->SP_MTPAPOS() && ids[0] == m->SP_MTPATOK() && m->SP_MTPDONE() == pos0 + 1 && m->SP_IMGS().empty() &&
                         !std::getenv("HY4_MTP_FULL");
-    if (!anchor) m->mtp_done = std::min(m->mtp_done, pos0);
-    m->mtp_apos = -1;
-    m->tokens.insert(m->tokens.end(), ids, ids + n);
-    m->end = pos0;
+    if (!anchor) m->SP_MTPDONE() = std::min(m->SP_MTPDONE(), pos0);
+    m->SP_MTPAPOS() = -1;
+    m->SP_TOKENS().insert(m->SP_TOKENS().end(), ids, ids + n);
+    m->SP_END() = pos0;
     // the last chunk takes the last min(n, Tc) tokens (the wanted rows among them), the ones before it chunks of Tc
     const int Tc = m->Tc, last = std::min(n, Tc), head = n - last;
     int done = 0;
@@ -13819,8 +14807,8 @@ bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits
             return false;
         }
         done += T;
-        m->end = pos0 + done;
-        m->st.tokens += T;
+        m->SP_END() = pos0 + done;
+        m->SP_ST().tokens += T;
         if (m->n_seq_ > 1) {   // (--parallel: the next chunk rewrites the shared host staging - settle every GPU first)
             int dev0 = 0;
             cudaGetDevice(&dev0);
@@ -13832,9 +14820,12 @@ bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits
             cudaSetDevice(dev0);
         }
     }
-    m->hot.rec = false;
+    m->SP_HOTREC() = false;
     if (m->inject) m->inject_report();
-    if (m->n_seq_ > 1) {   // (--parallel: no slot may overwrite the shared staging before another's GPU work drains)
+    // SplitPipe step 1b (opt-in): in tp<=1 (guaranteed by stage_per_slot) this tail sync drains the very same
+    // seven streams the chunk-between sync above already drained at the last chunk, and hm.s is null - pure
+    // redundant host round-trip.  Skip it only under stage_per_slot; the default path is byte-identical.
+    if (m->n_seq_ > 1 && !m->stage_per_slot) {   // (--parallel: no slot may overwrite the shared staging before another's GPU work drains)
         int dev0 = 0;
         cudaGetDevice(&dev0);
         for (Gpu& gp : m->G) {
@@ -13864,12 +14855,102 @@ int Model::row_top(int r) const { return m->row_top(r); }
 int64_t Model::max_ctx() const { return m->o.max_ctx; }
 int Model::chunk() const { return m->Tc; }
 bool Model::pipelines(int n) const { return m->pp_would(n); }
+bool Model::splitpipe_ok() const { return m->splitpipe_ok; }
+// ---- S4c public two-stage decode API (inert unless splitpipe_ok()) -------------------------------------
+bool Model::sp_active() const {
+    Impl& I = *m;
+    if (!(I.sp.capable && I.stage_per_slot && !I.sp.fail && !I.sp.dead)) return false;
+    for (float* p : I.sp.rx) if (!p) return false;   // every ring entry (R = max(2, n_seq_))
+    return true;
+}
+bool Model::sp_prefill_ok() const { return m->sp.capable && m->sp.pf_ok && !m->sp.fail && !m->sp.dead; }
+bool Model::sp_dead() const { return m->sp.dead; }
+bool Model::sp_start(std::string& err) {
+    Impl& I = *m;
+    if (!I.sp.capable || !I.stage_per_slot) { err = "SplitPipe: not active"; return false; }
+    if (I.sp.fail) { err = "SplitPipe: worker failed (restart the engine)"; return false; }
+    if (I.sp.dead) { err = "SplitPipe: worker stalled (restart the engine)"; return false; }
+    std::lock_guard<std::mutex> lk(I.sp.mu);
+    if (!I.sp.th.joinable()) {
+        I.sp.quit = false; I.sp.fail = false; I.sp.err.clear(); I.sp.job = I.sp.job_done = 0;
+        I.sp.b_live = true;
+        I.sp_overlap.store(true);   // serialize CPU-lane experts between main and worker
+        I.sp.th = std::thread([&I] { I.sp_worker(); });
+        std::fprintf(stderr, "INFO HY4_SPLITPIPE: worker up (%d slots, ring %d)\n", I.n_seq_, I.sp.rx_n);
+    }
+    return true;
+}
+void Model::sp_stop() {
+    Impl& I = *m;
+    m->sp_stop();
+    I.sp_overlap.store(false);
+}
+long Model::sp_submit_stage0(const int* ids, int T, int64_t pos0, int want, float* logits_out,
+                             int slot, std::string& err) {
+    return m->sp_stage0_submit(ids, T, pos0, want, logits_out, slot, err);
+}
+bool Model::sp_prefill_stage0(const int* ids, int T, int64_t pos0, int want, std::string& err) {
+    return m->sp_prefill_stage0(ids, T, pos0, want, err);
+}
+long Model::sp_prefill_submit(const int* ids, int T, int64_t pos0, int want, float* logits_out,
+                              int slot, std::string& err) {
+    return m->sp_prefill_submit(ids, T, pos0, want, logits_out, slot, err);
+}
+bool Model::sp_wait_job(long job, int slot, std::string& err) {
+    Impl& I = *m;
+    std::unique_lock<std::mutex> lk(I.sp.mu);
+    // P0-2: job_done is the next id to process, so job j is finished when job_done > j.
+    if (!I.sp.cv.wait_for(lk, std::chrono::seconds(90), [&] { return I.sp.job_done > job || I.sp.fail || I.sp.quit; })) {
+        I.sp.fail = true;   // (P1: never let a later request rebind a view a stalled job still reads)
+        I.sp.dead = true;   // (P2: the stalled job still touches g1's scratch - serial fallback is unsafe too)
+        if (I.sp.err.empty()) I.sp.err = "SplitPipe: worker stalled";
+        err = "SplitPipe: worker stalled"; return false;
+    }
+    const size_t R = I.sp.rx_n > 0 ? (size_t) I.sp.rx_n : 1;
+    auto& J = I.sp.jobs[(size_t) (job % (long) R)];
+    const bool ok = J.ok && !I.sp.fail;
+    if (!ok) err = J.err.empty() ? I.sp.err : J.err;
+    const int js = J.slot;
+    if (js != slot) { err = "sp_wait_job: slot mismatch"; return false; }
+    lk.unlock();
+    if (ok) {   // make the head's async logits D2H visible before the host samples
+        Gpu& hg = I.G[(size_t) I.head_gpu];
+        cudaSetDevice(hg.dev);
+        cudaStreamSynchronize(hg.s);
+        I.sp_apply_view(js, !J.prefill || J.want > 0);   // (P2) last prefill chunk has no later stage0 to roll back
+    }
+    return ok;
+}
+bool Model::sp_post_draft(int slot, int tok, int64_t pos, int n, float floor,
+                          std::vector<int>& drafts, std::vector<float>& confs, std::string& err,
+                          int base, float sure) {
+    Impl& I = *m;
+    SpStageGuard sg(1); SpViewGuard vg(slot);
+    (void) base; (void) sure;
+    return I.dfly_draft(tok, pos, n, floor, drafts, confs, err);
+}
+bool Model::sp_round_fence(std::string& err) {
+    Impl& I = *m;
+    if (I.sp.dead) return true;   // (P2) a stalled/failed worker may still write sh[1].st; do not race it
+    // (P2) stage1's counts into the engine's; the round fence runs with the worker idle (all jobs waited).
+    Stats& s1 = I.sh[1].st;
+    I.st.engram_ms += s1.engram_ms;
+    I.st.experts += s1.experts;
+    I.st.cpu_experts += s1.cpu_experts;
+    I.st.cpu_ms += s1.cpu_ms;
+    I.st.streamed += s1.streamed;
+    I.st.stream_ms += s1.stream_ms;
+    s1 = Stats();
+    if (k::errors()) { err = "a kernel failed (above, SplitPipe)"; return false; }
+    return true;
+}
 int Model::tensor_parallel() const { return std::max(1, m->tp); }
 bool Model::draft(int tok, int64_t pos, int n, float floor, std::vector<int>& d, std::vector<float>& c,
                   std::string& err, int base, float sure) {
     const bool ok = m->df.on ? m->dfly_draft(tok, pos, n, floor, d, c, err)
                              : m->draft(tok, pos, n, floor, d, c, err, base, sure);
-    if (m->n_seq_ > 1) {   // (--parallel: settle the drafts before the next slot reuses the shared scratch)
+    // SplitPipe S4c: the worker serializes draft scratch; a full-device drain here would kill the overlap.
+    if (m->n_seq_ > 1 && !m->stage_per_slot) {   // (--parallel: settle the drafts before the next slot reuses the shared scratch)
         int dev0 = 0;
         cudaGetDevice(&dev0);
         for (Gpu& gp : m->G) {

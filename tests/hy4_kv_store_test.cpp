@@ -387,6 +387,7 @@ static void test_checkpoint_refs_only() {
 }
 
 int main() {
+    unsetenv("MAYA_HY4_KV_RAM_GB");   // (otherwise the RAM cache skips the disk re-verify the bad-segment test asserts on)
     std::error_code ec;
     test_roundtrip();
     test_bad_segment_chain();

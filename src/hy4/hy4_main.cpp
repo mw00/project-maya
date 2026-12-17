@@ -110,6 +110,8 @@
 #include "hy4_kernels.cuh"
 #include "hy4_kv_codec.hpp"
 #include "hy4_kv_store.hpp"
+#include "hy4_kv_lock.hpp"
+
 #include "hy4_lane.hpp"
 #include "hy4_model.hpp"
 #include "hy4_pack.hpp"
@@ -854,6 +856,10 @@ static size_t admit_prefix(hy4::Model& m, const std::vector<int>& ids,
                 if (m.kv_store_restore(root, cands[(size_t) pick.index].rid, ex, serr)) {
                     from = (size_t) pick.len;
                     restored = true;
+                    // refresh LRU so a widely-shared prefix is not evicted by creation time (MAYA_HY4_KV_TOUCH=0 off)
+                    std::vector<std::string> tlogs;
+                    if (!hy4::kv_store::touch_catalog(root, ids.data(), ids.size(), &tlogs))
+                        for (const auto& tl : tlogs) std::fprintf(stderr, "maya hy4 kv store: %s\n", tl.c_str());
                 } else {
                     std::fprintf(stderr, "maya hy4 kv store: restore %s: %s - ignored\n",
                                  cands[(size_t) pick.index].rid.c_str(), serr.c_str());
@@ -1724,6 +1730,12 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
         Extra extra;
         std::vector<int> drafts;
         std::vector<float> confs;
+        bool drafts_valid = false;          // SplitPipe: drafts are from the last sampled step (post-draft)
+        std::vector<int> sp_win;            // SplitPipe: this step's window (deep-copied into the job)
+        long spjob = -1;                    // SplitPipe: submitted stage0 job id
+        int spk = 0, spwant = 1;            // SplitPipe: accepted drafts / logits rows
+        int64_t sppos = 0;                  // SplitPipe: window start position
+        bool sp_spec = false; float sp_floor = 0;
         Weights wts;
         std::vector<float> lg, lgw;         // per-slot pinned logits: taken before another slot is bound
         bool lg_pin = false, lgw_pin = false;
@@ -1772,8 +1784,8 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
     for (SlotRun& R : S) {   // (pinned once, at their final address: a resize after pinning would move them)
         R.lg.assign((size_t) V, 0.0f);
         R.lg_pin = hy4::Model::pin(R.lg.data(), R.lg.size() * sizeof(float));
-        if (n_draft > 0 && m.has_draft()) {
-            R.lgw.assign((size_t) (n_draft + n_more + 1) * (size_t) V, 0.0f);
+        if ((n_draft > 0 && m.has_draft()) || m.splitpipe_ok()) {   // SplitPipe stage1 writes logits into lgw
+            R.lgw.assign((size_t) (std::max(n_draft, 1) + n_more + 1) * (size_t) V, 0.0f);
             R.lgw_pin = hy4::Model::pin(R.lgw.data(), R.lgw.size() * sizeof(float));
         }
     }
@@ -1802,6 +1814,7 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
         R.busy = R.begun = R.ended = R.cancel = R.ok = false;
         R.r = Req();
         R.pics.clear(); R.state.clear(); R.held.clear(); R.drafts.clear(); R.confs.clear();
+        R.drafts_valid = false; R.sp_win.clear(); R.spjob = -1; R.spk = 0; R.spwant = 1; R.sppos = 0;
         R.dirty = false; R.from = R.a = 0; R.phase = 0; R.t0 = R.t1 = R.t2 = 0;
         R.rng = std::mt19937_64(); R.produced = 0; R.finish = "length"; R.in_think = false; R.tok = -1;
         R.d_off = R.d_acc = 0; R.ex0 = R.cpu0 = 0; R.eg0 = 0; R.extra = Extra();
@@ -1849,7 +1862,10 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
         R.dirty = true;
     };
     // one prefill slice a round (F): a chunk boundary is the pause point, and PP <rid> keeps the watchdog quiet
-    auto step_prefill = [&](SlotRun& R) {
+    auto step_prefill = [&](SlotRun& R, int slot) {
+        if (m.sp_dead()) {   // (P2) a stalled/failed stage1 job still owns g1's scratch: do not run the serial path
+            R.fail = "SplitPipe: worker failed or stalled (restart the engine)"; R.ended = true; return;
+        }
         if (in.asked_stop(R.r.rid)) {
             R.finish = "cancel";
             R.ended = true;   // (a STOP that arrived while queued: do not read any of the prompt)
@@ -1874,15 +1890,39 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
             if (target < R.r.ids.size() && R.r.ids.size() - target < 64)
                 target = R.r.ids.size();   // (no tiny tail slice: keep the absorbed/token path untouched)
         }
+        const bool sp_pf = [] {
+            const char* v = std::getenv("HY4_SP_PREFILL");
+            return v && *v && std::atoi(v) != 0;
+        }() && m.sp_prefill_ok() && N >= 2;
+        bool use_sp = sp_pf;
+        if (use_sp && !m.sp_start(R.err)) use_sp = false;   // (fall back to the serial forward)
+        auto wait_pending = [&]() -> bool {
+            if (R.spjob < 0) return true;
+            const long j = R.spjob; R.spjob = -1;
+            if (!m.sp_wait_job(j, slot, R.err)) { R.fail = R.err; R.ended = true; return false; }
+            return true;
+        };
         bool last = false;
         while (R.a < target && !last) {
             const int T = (int) std::min<size_t>(
                 (size_t) C, std::min((R.a < R.body ? R.body : R.r.ids.size()) - R.a, target - R.a));
             last = R.a + (size_t) T == R.r.ids.size();
-            if (!m.forward(R.r.ids.data() + R.a, T, (int64_t) R.a, last ? 1 : 0, last ? R.lg.data() : nullptr, R.err)) {
-                R.fail = R.err;
-                R.ended = true;
-                return;
+            if (use_sp) {
+                // stage0 of this chunk runs while the previous chunk's stage1 is still in the worker
+                if (!m.sp_prefill_stage0(R.r.ids.data() + R.a, T, (int64_t) R.a, last ? 1 : 0, R.err)) {
+                    (void) wait_pending();   // (P1: never leave an orphan stage1 job behind)
+                    R.fail = R.err; R.ended = true; return;
+                }
+                if (!wait_pending()) return;   // (previous stage1 done: view[slot] is free to rebind)
+                R.spjob = m.sp_prefill_submit(R.r.ids.data() + R.a, T, (int64_t) R.a, last ? 1 : 0,
+                                              last ? R.lg.data() : nullptr, slot, R.err);
+                if (R.spjob < 0) { R.fail = R.err; R.ended = true; return; }
+            } else {
+                if (!m.forward(R.r.ids.data() + R.a, T, (int64_t) R.a, last ? 1 : 0, last ? R.lg.data() : nullptr, R.err)) {
+                    R.fail = R.err;
+                    R.ended = true;
+                    return;
+                }
             }
             R.state.insert(R.state.end(), R.r.ids.begin() + (long) R.a, R.r.ids.begin() + (long) R.a + T);
             R.a += (size_t) T;
@@ -1890,8 +1930,20 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
             std::printf("PP %d %zu %zu %.1f %.1f %zu\n", R.r.rid, R.a, R.r.ids.size(), ms,
                         ms > 0 ? 1000.0 * (double) (R.a - R.from) / ms : 0.0, R.from);
             std::fflush(stdout);
-            if (in.asked_stop(R.r.rid) && !last) { R.cancel = true; R.finish = "cancel"; R.ended = true; return; }
-            if (sliceable && in.take_pause(R.r.rid)) break;   // (F: yield at a chunk boundary, no cancel)
+            if (in.asked_stop(R.r.rid) && !last) {
+                if (!wait_pending()) return;
+                if (use_sp) {
+                    std::string ignored;
+                    if (!m.sp_round_fence(ignored))
+                        std::fprintf(stderr, "hy4: prefill cancel fence: %s\n", ignored.c_str());
+                }   // (P2: fold stats / consume errors)
+                R.cancel = true; R.finish = "cancel"; R.ended = true; return;
+            }
+            if (sliceable && in.take_pause(R.r.rid)) { if (!wait_pending()) return; break; }   // (F: yield at a chunk boundary)
+        }
+        if (!wait_pending()) return;   // (the last chunk's stage1: its logits are ready to sample)
+        if (use_sp && !m.sp_round_fence(R.err)) {   // (P2: consume stage0/stage1 kernel errors in this request)
+            R.fail = R.err; R.ended = true; return;
         }
         if (R.a < R.r.ids.size()) return;   // (F: a slice ended: keep the cursor and phase for the next round)
         kv_store_prompt_boundary(m, R.state, R.held);   // (B3b: RAM weak point, opt-in only)
@@ -1908,6 +1960,9 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
     // one decode step (one draft -> verify -> accept round when drafts are on), all inside this slot's round
     auto step_decode = [&](SlotRun& R) {
         const int rid = R.r.rid;
+        if (m.sp_dead()) {   // (P2) same: never share g1's scratch with a stalled/failed stage1 job
+            R.fail = "SplitPipe: worker failed or stalled (restart the engine)"; R.ended = true; return;
+        }
         if (in.asked_stop(rid) || in.take_pause(rid)) { R.finish = "cancel"; R.ended = true; return; }
         if (R.in_think && (R.produced >= R.r.think_budget || in.wrap.load()) && R.tok != R.r.think_end)
             R.tok = R.r.think_end;
@@ -1993,6 +2048,113 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
         R.extra.seen(k, (int) (R.d_acc - acc0), n_draft);
         if (!more) { R.ended = true; return; }
         R.tok = next;
+    };
+    // ---- SplitPipe S4c: three-phase decode (original step_decode above is untouched) -----------------
+    // emit helper shared by the SplitPipe sample phase; mirrors step_decode's emit exactly.
+    auto sp_emit = [&](SlotRun& R, int t) -> bool {
+        const int rid = R.r.rid;
+        std::printf("T %d %d\n", rid, t);
+        ++R.produced;
+        if (R.in_think && t == R.r.think_end) R.in_think = false;
+        if (R.produced % 8 == 0) stat_line(R);
+        std::fflush(stdout);
+        if (std::find(eos.begin(), eos.end(), t) != eos.end()) { R.finish = "stop"; return false; }
+        return R.produced < R.r.max_new && (int64_t) R.state.size() + 2 < m.max_ctx();
+    };
+    // Phase A: consume last round's drafts (if valid), build this step's window, compute pos/room.
+    auto sp_prologue = [&](SlotRun& R) {
+        const int rid = R.r.rid;
+        if (in.asked_stop(rid) || in.take_pause(rid)) { R.finish = "cancel"; R.ended = true; return; }
+        if (R.in_think && (R.produced >= R.r.think_budget || in.wrap.load()) && R.tok != R.r.think_end)
+            R.tok = R.r.think_end;
+        if (!sp_emit(R, R.tok)) { R.ended = true; return; }
+        const int64_t pos = (int64_t) R.state.size();
+        long long room = std::min<long long>(R.r.max_new - R.produced, m.max_ctx() - pos - 2);
+        if (R.in_think) room = std::min<long long>(room, R.r.think_budget - R.produced);
+        if (R.in_think && in.wrap.load()) room = 0;
+        const bool spec = m.has_draft() && n_draft > 0 && (R.r.spec < 0 || R.r.spec != 0);
+        const float floor = R.r.conf >= 0.0f ? R.r.conf : floor0;
+        int k = 0;
+        if (R.drafts_valid && spec && room > 0)
+            while (k < (int) R.drafts.size() && R.confs[(size_t) k] >= floor) ++k;
+        R.sp_win.assign(1, R.tok);
+        R.sp_win.insert(R.sp_win.end(), R.drafts.begin(), R.drafts.begin() + k);
+        R.spk = k; R.spwant = k + 1; R.sppos = pos;
+        R.sp_spec = spec; R.sp_floor = floor;
+    };
+    // Phase B: submit stage0 (ids are deep-copied into the job).
+    auto sp_submit = [&](SlotRun& R, int slot) {
+        std::string e;
+        const long j = m.sp_submit_stage0(R.sp_win.data(), (int) R.sp_win.size(), R.sppos, R.spwant,
+                                          R.lgw.data(), slot, e);
+        if (j < 0) { R.fail = e; R.ended = true; R.drafts_valid = false; }
+        else R.spjob = j;
+    };
+    // Phase C: wait for stage1, sample from the ready lgw, then post this round's drafts for next round.
+    auto sp_sample = [&](SlotRun& R, int slot) {
+        const int rid = R.r.rid;
+        std::string e;
+        if (!m.sp_wait_job(R.spjob, slot, e)) {
+            R.fail = e; R.ended = true; R.drafts_valid = false; R.drafts.clear(); R.confs.clear(); return;
+        }
+        const int k = R.spk;
+        if (k == 0) R.extra.seen(0, 0, n_draft);
+        R.state.push_back(R.tok);
+        if (k > 0) R.d_off += k;
+        const long long acc0 = R.d_acc;
+        bool more = true;
+        int next = -1;
+        const bool plain = plain_sampling(R.r);
+        for (int i = 0; i <= k && more && plain; ++i) {
+            R.wts.of(R.lgw.data() + (size_t) i * V, V, R.r.temperature, m.row_top(i));
+            std::uniform_real_distribution<double> u01(0.0, 1.0);
+            if (i == k) { next = R.wts.draw(u01(R.rng)); break; }
+            const int x = R.drafts[(size_t) i];
+            if (!(u01(R.rng) < R.wts.p(x))) { next = R.wts.draw(u01(R.rng), x); break; }
+            ++R.d_acc;
+            if (in.asked_stop(rid)) { R.finish = "cancel"; more = false; break; }
+            if (R.in_think && x == R.r.think_end) R.in_think = false;
+            more = sp_emit(R, x);
+            R.state.push_back(x);
+        }
+        for (int i = 0; i <= k && more && !plain; ++i) {
+            const auto d = row_dist(R.lgw.data() + (size_t) i * V, V, R.r, R.state, m.row_top(i));
+            if (i == k) { next = mm3::sample::draw(d, R.rng); break; }
+            const int x = R.drafts[(size_t) i];
+            double px = 0;
+            for (const auto& [t, q] : d) if (t == x) px = q;
+            const bool keep = R.r.temperature > 0.0f
+                              ? std::uniform_real_distribution<double>(0.0, 1.0)(R.rng) < px
+                              : d[0].first == x;
+            if (!keep) {
+                next = R.r.temperature > 0.0f ? mm3::sample::draw(d, R.rng, x) : d[0].first;
+                break;
+            }
+            ++R.d_acc;
+            if (in.asked_stop(rid)) { R.finish = "cancel"; more = false; break; }
+            if (R.in_think && x == R.r.think_end) R.in_think = false;
+            more = sp_emit(R, x);
+            R.state.push_back(x);
+        }
+        R.extra.seen(k, (int) (R.d_acc - acc0), n_draft);
+        if (!more) { R.ended = true; R.drafts_valid = false; return; }
+        R.tok = next;
+    };
+    // Phase D: post next round's drafts.  MUST run only after every stage1 job in the round has been waited,
+    // otherwise the worker may still be using the global df/hg scratch on the head GPU (P1 race -> garbled tokens).
+    auto sp_next_draft = [&](SlotRun& R, int slot) {
+        if (R.ended || !R.sp_spec) { R.drafts.clear(); R.confs.clear(); R.drafts_valid = false; return; }
+        std::string e;
+        long long room2 = std::min<long long>(R.r.max_new - R.produced, m.max_ctx() - (int64_t) R.state.size() - 2);
+        if (R.in_think) room2 = std::min<long long>(room2, R.r.think_budget - R.produced);
+        if (room2 > 0) {
+            const int n = (int) std::min<long long>(room2, n_draft + R.extra.now());
+            if (!m.sp_post_draft(slot, R.tok, (int64_t) R.state.size(), n, R.sp_floor,
+                                 R.drafts, R.confs, e, n_draft, sure)) {
+                R.fail = e; R.ended = true; R.drafts_valid = false; return;
+            }
+            R.drafts_valid = true;
+        } else { R.drafts.clear(); R.confs.clear(); R.drafts_valid = false; }
     };
     auto admit = [&](SlotRun& R, Pending& p) {
         reset_slot(R);
@@ -2107,30 +2269,91 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
             }
             if (pf_slot >= 0) round_slots.push_back(pf_slot);
         }
-        for (int s : round_slots) {
-            SlotRun& R = S[(size_t) s];
-            if (!R.busy) continue;
-            // (v1: settle the previous slot's async logits copies / position scratch before rebinding this one)
-            m.sync_all();
-            m.seq_bind(s);
-            if (!R.begun) {
-                try { begin_request(R); }
-                catch (const std::exception& e) { R.fail = e.what(); R.ended = true; }
-                catch (...) { R.fail = "an exception in the request's pictures"; R.ended = true; }
-                R.begun = true;
+        // SplitPipe: when two or more decode slots are in flight and every busy slot is decode, submit all
+        // their stage0s on the main thread (g0) while the worker runs stage1 (g1) - the cards overlap.
+        // Any mixed round (a prefill slot present) takes the original per-slot serial path below.
+        std::vector<int> sp_slots;
+        sp_slots.reserve((size_t) N);
+        for (int s = 0; s < N; ++s) {
+            const SlotRun& R = S[(size_t) s];
+            if (R.busy && R.begun && R.phase == 1 && !R.ended) sp_slots.push_back(s);
+        }
+        const bool spRound = m.sp_active() && !slice_on && sp_slots.size() >= 2 &&
+                             sp_slots.size() == (size_t) busy;
+        if (spRound) {
+            std::string se;
+            if (!m.sp_start(se)) {   // launch the worker once
+                for (int s : sp_slots) { S[(size_t) s].fail = se; S[(size_t) s].ended = true; }
+            } else {
+                // phase A: both prologues (emit tokens, build windows) on the main thread
+                for (int s : sp_slots) { try { sp_prologue(S[(size_t) s]); }
+                    catch (const std::exception& e) { S[(size_t) s].fail = e.what(); S[(size_t) s].ended = true; }
+                    catch (...) { S[(size_t) s].fail = "SP: prologue"; S[(size_t) s].ended = true; } }
+                // phase B: bind + submit stage0 for both slots; the worker can start the first as soon as posted
+                for (int s : sp_slots) {
+                    SlotRun& R = S[(size_t) s];
+                    if (R.ended) continue;
+                    m.seq_bind(s);   // live = this slot; sp_stage_bind snapshots live into view[s]
+                    try { sp_submit(R, s); }
+                    catch (const std::exception& e) { R.fail = e.what(); R.ended = true; R.drafts_valid = false; }
+                    catch (...) { R.fail = "SP: submit"; R.ended = true; R.drafts_valid = false; }
+                }
+                // phase C: wait both stage1s, sample, post next drafts (head scratch is serialized by the single worker)
+                for (int s : sp_slots) {
+                    SlotRun& R = S[(size_t) s];
+                    if (R.ended) continue;
+                    try { sp_sample(R, s); }
+                    catch (const std::exception& e) { R.fail = e.what(); R.ended = true; R.drafts_valid = false; }
+                    catch (...) { R.fail = "SP: sample"; R.ended = true; R.drafts_valid = false; }
+                }
+                // if a slot failed/ended, its posted stage1 job still must be waited so worker/rx state stays clean
+                for (int s : sp_slots) {
+                    SlotRun& R = S[(size_t) s];
+                    if (R.spjob >= 0 && R.ended) { std::string ignored; m.sp_wait_job(R.spjob, s, ignored); R.spjob = -1; }
+                }
+                // phase D: now every stage1 job has been waited -> the worker is idle and the global df/hg
+                // head scratch is free, so post next round's drafts on the main thread without racing it.
+                for (int s : sp_slots) {
+                    SlotRun& R = S[(size_t) s];
+                    if (R.ended) continue;
+                    R.spjob = -1;
+                    try { sp_next_draft(R, s); }
+                    catch (const std::exception& e) { R.fail = e.what(); R.ended = true; R.drafts_valid = false; }
+                    catch (...) { R.fail = "SP: draft"; R.ended = true; R.drafts_valid = false; }
+                }
+                std::string fe;
+                if (!m.sp_round_fence(fe))   // k::errors() single consumption point
+                    for (int s : sp_slots) { S[(size_t) s].fail = fe; S[(size_t) s].ended = true; S[(size_t) s].drafts_valid = false; }
+                for (int s : sp_slots) if (S[(size_t) s].ended) done.push_back(s);
             }
-            if (R.ended) { done.push_back(s); continue; }
-            try {
-                if (R.phase == 0) step_prefill(R);
-                else step_decode(R);
-            } catch (const std::exception& e) {
-                R.fail = e.what();
-                R.ended = true;   // (one slot's failure never takes the engine down)
-            } catch (...) {
-                R.fail = "an exception in the slot's forward or draft";
-                R.ended = true;
+        } else {
+            for (int s : round_slots) {
+                SlotRun& R = S[(size_t) s];
+                if (!R.busy) continue;
+                // (v1: settle the previous slot's async logits copies / position scratch before rebinding this one)
+                m.sync_all();
+                m.seq_bind(s);
+                if (!R.begun) {
+                    try { begin_request(R); }
+                    catch (const std::exception& e) { R.fail = e.what(); R.ended = true; }
+                    catch (...) { R.fail = "an exception in the request's pictures"; R.ended = true; }
+                    R.begun = true;
+                }
+                if (R.ended) { done.push_back(s); continue; }
+                try {
+                    if (R.phase == 0) step_prefill(R, s);
+                    else step_decode(R);
+                } catch (const std::exception& e) {
+                    if (R.spjob >= 0) { std::string ignored; m.sp_wait_job(R.spjob, s, ignored); R.spjob = -1; }
+                    R.fail = e.what();
+                    R.ended = true;   // (one slot's failure never takes the engine down)
+                } catch (...) {
+                    if (R.spjob >= 0) { std::string ignored; m.sp_wait_job(R.spjob, s, ignored); R.spjob = -1; }
+                    R.fail = "an exception in the slot's forward or draft";
+                    R.ended = true;
+                }
+                if (R.ended) done.push_back(s);
             }
-            if (R.ended) done.push_back(s);
         }
         m.sync_all();   // (the pending DONEs' expert counts are only visible after every stream drains)
         for (int s : done) finish_slot(s);
@@ -2769,6 +2992,14 @@ int main(int argc, char** argv) {
             o.layer_split = v == "auto" ? std::vector<int>{} : parse_list(v);
         }
         else if (a == "--reserve-gb") o.reserve_gb = std::atof(next().c_str()), o.reserve_given = true;
+        else if (a == "--vram-vmm-reserve-mb") {   // 每卡 VMM 池 = free - N MB（0/不设 = 关闭）
+            const std::string v = next();
+#if defined(_WIN32)
+            _putenv_s("MAYA_HY4_VMM_RESERVE_MB", v.c_str());
+#else
+            setenv("MAYA_HY4_VMM_RESERVE_MB", v.c_str(), 1);
+#endif
+        }
         else if (a == "--room-report") o.room_report = true;
         else if (a == "--chunk") {   // (auto, the default: the engine's plan picks it)
             const std::string v = next();
@@ -2900,6 +3131,19 @@ int main(int argc, char** argv) {
     if (!m.load(o, err)) {
         std::fprintf(stderr, "maya-hy4: %s\n", err.c_str());
         return 1;
+    }
+    // One engine per KV directory: an advisory flock held for the process lifetime.  Kernel drops it on kill -9,
+    // so a stale lock never survives.  Prevents two engines sharing a root from corrupting index.db (opt-out off).
+    hy4::KvDirLock kv_lock;
+    if (hy4::Model::kv_store_enabled()) {
+        const char* no = std::getenv("MAYA_HY4_KV_NOLOCK");
+        if (!(no && std::atoi(no) != 0)) {
+            std::string lerr;
+            if (!kv_lock.acquire(kv_store_root(o.pack), lerr)) {
+                std::fprintf(stderr, "maya-hy4: %s\n", lerr.c_str());
+                return 1;
+            }
+        }
     }
     for (const auto& l : m.info_lines()) std::fprintf(stderr, "%s\n", l.c_str());
     if (eos.empty()) eos.push_back(m.eos());

@@ -285,9 +285,12 @@ public:
     /// (slot, epoch) / the ring descriptor only - it copies NO latent rows - so it may be
     /// taken at every segment boundary, prompt boundary and finish tail cheaply.  It is
     /// usable only while the live per-slot rings still hold the window before its point
-    /// (the same test as resumable()) and the slot's epoch has not changed (a store/snap
-    /// restore rewrites rows and bumps it).  Both methods are inert with the env off, so
-    /// the single- and multi-slot paths stay byte-identical by default.
+    /// (the same test as resumable()), the slot's epoch has not changed (a store/snap/slot
+    /// restore rewrites rows and bumps it), AND the rows it reads have not been overwritten
+    /// since (a forked prefill past the point drops it - MAYA_HY4_WEAK_PRUNE; without that
+    /// prune a rewound prefill that misses every weak point can leave a stale longer point
+    /// that later false-hits rows another sequence wrote).  Both methods are inert with the
+    /// env off, so the single- and multi-slot paths stay byte-identical by default.
     /// `finish` marks a finish tail (otherwise the caller is taking a segment/prompt
     /// boundary); pictures are stored as (start, hash) and clamped to `tokens.size()`.
     void weak_capture(const std::vector<int32_t>& tokens,
@@ -332,6 +335,31 @@ public:
     /// (HY4_PP) whether a forward of n prompt tokens now would take HY4_PP's pipelined path (its gates, side-effect
     /// free; false with HY4_PP unset) - the server reads such a prompt in one forward instead of a chunk a call
     bool pipelines(int n) const;
+    /// (HY4_SPLITPIPE) whether this load could host a two-stage decode (step-0 probe; no execution change yet).
+    /// False when HY4_SPLITPIPE is unset or the layer split / drafter shape cannot support it.
+    bool splitpipe_ok() const;
+    /// (HY4_SPLITPIPE S4c) two-stage decode pipeline API.  All are inert / no-op when SplitPipe is not active.
+    /// sp_active() is true only when the probe passed and buffers/worker are ready.  sp_start() launches the
+    /// worker once; sp_submit_stage0() queues a window's stage0 and returns a job id; sp_wait_job() waits for
+    /// its stage1 (logits D2H visible); sp_post_draft() produces the next round's drafts from the settled snap;
+    /// sp_round_fence() is the single CUDA-error consumption point.  Non-SplitPipe loads never call these.
+    bool sp_active() const;
+    bool sp_prefill_ok() const;
+    bool sp_dead() const;
+    bool sp_start(std::string& err);
+    void sp_stop();
+    long sp_submit_stage0(const int* ids, int T, int64_t pos0, int want, float* logits_out, int slot, std::string& err);
+    /// (PoC, HY4_SP_PREFILL=1) prefill chunk: run stage0 alone (overlaps the previous chunk's stage1), then
+    /// sp_prefill_submit() binds the post-stage0 view and queues the job.  The caller waits the previous job
+    /// before submitting, so view[slot] is free.
+    bool sp_prefill_stage0(const int* ids, int T, int64_t pos0, int want, std::string& err);
+    long sp_prefill_submit(const int* ids, int T, int64_t pos0, int want, float* logits_out, int slot, std::string& err);
+    bool sp_wait_job(long job, int slot, std::string& err);
+    bool sp_post_draft(int slot, int tok, int64_t pos, int n, float floor,
+                       std::vector<int>& drafts, std::vector<float>& confs, std::string& err,
+                       int base = -1, float sure = 0.0f);
+    bool sp_round_fence(std::string& err);
+
     /// the GPUs a layer is split over (tensor parallel: 2 or more; 1: the layer split or one GPU)
     int tensor_parallel() const;
     int eos() const;
