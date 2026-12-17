@@ -2077,7 +2077,13 @@ struct Model::Impl {
     // HY4_ATTN_SUB: a layer's attention matrices (Hy4-flash: ~70 M values a layer) decoded to F16 once for all its
     // sub-chunks - the sub-chunks of a chunk run a layer at a time, so each sub-chunk's GEMMs would decode them again
     // (a V100, a 16K prompt in sub-chunks of 1024: 0.9 s of f16_rows).  HY4_WCACHE=0: decoded a GEMM at a time
-    static constexpr size_t kWCache = 80u << 20;   // (values)
+    // (values; HY4_WCACHE_M=N: N Mi values - a 64-head layer's matrices come to ~137 Mi, past the default's 80 the
+    //  last of them decoded again for every sub-chunk)
+    static size_t wcache_n() {
+        static const size_t n = std::getenv("HY4_WCACHE_M") ? (size_t) std::max(16, std::atoi(std::getenv("HY4_WCACHE_M"))) << 20
+                                                            : (size_t) 80u << 20;
+        return n;
+    }
     bool wc_on = false;
     size_t wc_used = 0;
     std::vector<std::pair<const uint8_t*, size_t>> wc_map;   // (a matrix's bytes -> its F16 rows' offset)
@@ -2094,7 +2100,7 @@ struct Model::Impl {
         for (const auto& [p, off] : wc_map)
             if (p == w) return gp.wcache + off;
         const size_t need = (size_t) k * n;
-        if (wc_used + need > kWCache) return nullptr;
+        if (wc_used + need > wcache_n()) return nullptr;
         (void) ld;
         if (!iq::f16_rows(type, w, k, n, gp.wcache + wc_used, k, gp.s)) return nullptr;
         wc_map.push_back({w, wc_used});
@@ -2118,7 +2124,7 @@ struct Model::Impl {
         f += W * E / 32;                                                                        // (the side stream's)
         const size_t qk = std::max({H * (size_t) g.v_mla, ff, H * (size_t) g.kv_lora, (size_t) g.q_lora, egc, E});
         f16 = std::max(A * qk, T * std::max({E, lat, ffe})) + kBand + 16 * T * ffe + (lat16_on ? T * lat : 0) +
-              (A < T ? kWCache : 0);
+              (A < T ? wcache_n() : 0);
         ints = T * 16 + 3 * T + A * maxk + A + 2 * 16 * T + 1024 + (16 * T / 32 + 1024) + 4 * 16 * W + W * qk / 4 +
                2 * W * lat / 4 + 16 * W * ffe / 4 + A * egc / 4 + W * E / 4;
         return f;
@@ -4400,7 +4406,7 @@ struct Model::Impl {
                (eg_scale == nullptr || take(gp.eg_sc, A * (size_t) std::max(1, pk.eg.cols()))) &&
                take(gp.eg_kvo, A * (hc + 1) * E) && take(gp.hcur, T * E) &&
                take(gp.xh16, std::max(A * qk, T * std::max({E, lat, ffe}))) && take(gp.wband, kBand) &&
-               take(gp.sh16, 16 * T * ffe) && (A >= T || take(gp.wcache, kWCache)) &&
+               take(gp.sh16, 16 * T * ffe) && (A >= T || take(gp.wcache, wcache_n())) &&
                take(gp.sy, 16 * T * lat) && take(gp.cpo, T * lat) && take(gp.bounds, 1025) &&
                take(gp.pf_tiles, 16 * T / 32 + 1024) && take(gp.stok, 16 * T) &&
                take(gp.srow, 16 * T) && take(gp.sS, att) && take(gp.sP, att) &&
@@ -5620,6 +5626,9 @@ struct Model::Impl {
         if (const uint16_t* wc = wc_get(gp, M.type, M.w, M.ld, M.k, M.n)) {
             if (!gp.blas)
                 return k::rdna_gemm_f16_tn(wc, M.k, M.n, M.k, gp.xh16, M.k, T, y, (int) ldy, alpha, beta, gp.s);
+            // (HY4_WC_LT=1: the cached rows through hipBLASLt as the band's are)
+            static const bool wc_lt = std::getenv("HY4_WC_LT") && std::atoi(std::getenv("HY4_WC_LT")) != 0;
+            if (wc_lt && lt_on && alpha == 1.0f && lt::gemm(gp.s, wc, M.n, M.k, gp.xh16, M.k, T, y, (int) ldy)) return true;
             return cublasGemmEx(gp.blas, CUBLAS_OP_T, CUBLAS_OP_N, M.n, T, M.k, &alpha, wc, CUDA_R_16F, M.k, gp.xh16,
                                 CUDA_R_16F, M.k, &beta, y, CUDA_R_32F, (int) ldy, CUBLAS_COMPUTE_32F,
                                 CUBLAS_GEMM_DEFAULT) == CUBLAS_STATUS_SUCCESS;
@@ -7059,9 +7068,13 @@ struct Model::Impl {
         bool on = false;
         int min_T = 1024;
         cudaStream_t st = nullptr;
-        cudaEvent_t dma[2] = {nullptr, nullptr}, done[2] = {nullptr, nullptr};
-        bool done_rec[2] = {false, false};
-        uint8_t* buf[2] = {nullptr, nullptr};
+        // (HY4_PSTREAM_BUFS=N, 2..8, default 2: the staging slots split into N buffers - the copies run N - 1 passes
+        //  ahead, through a layer's attention too, as the passes get smaller)
+        static constexpr int kMaxBufs = 8;
+        int nb = 2;
+        cudaEvent_t dma[kMaxBufs] = {}, done[kMaxBufs] = {};
+        bool done_rec[kMaxBufs] = {};
+        uint8_t* buf[kMaxBufs] = {};
         std::vector<std::pair<int, int>> pass;   // (layer index, pass) in order, every pass of a chunk
         std::vector<int> first;                  // (layer index -> its first pass's place in `pass`, -1)
         size_t issued = 0, comp = 0;             // (passes copied ahead, passes run; a chunk's)
@@ -7070,10 +7083,10 @@ struct Model::Impl {
         long long passes = 0;
     } ps;
     bool ps_issue(std::string& err) {   // the copies a pass ahead (the second buffer free: its pass has run)
-        while (ps.issued < ps.pass.size() && ps_may_copy(ps.issued, ps.comp)) {
+        while (ps.issued < ps.pass.size() && ps.issued < ps.comp + (size_t) ps.nb) {   // (ps_may_copy's, nb buffers)
             const auto [li, p] = ps.pass[ps.issued];
             const Layer& l = L[(size_t) li];
-            const int b = (int) (ps.issued & 1), n = std::min(l.ps_pass, l.ps_m - p * l.ps_pass);
+            const int b = (int) (ps.issued % (size_t) ps.nb), n = std::min(l.ps_pass, l.ps_m - p * l.ps_pass);
             if (ps.done_rec[b]) CK(cudaStreamWaitEvent(ps.st, ps.done[b], 0));
             CK(cudaMemcpyAsync(ps.buf[b], l.ps_mem + (size_t) p * (size_t) l.ps_pass * l.blob, (size_t) n * l.blob,
                                cudaMemcpyHostToDevice, ps.st));
@@ -7099,7 +7112,7 @@ struct Model::Impl {
         for (int p = 0; p < l.ps_np; ++p) {
             const int n = std::min(l.ps_pass, l.ps_m - p * l.ps_pass);
             const size_t k = ps.comp;
-            const int b = (int) (k & 1);
+            const int b = (int) (k % (size_t) ps.nb);
             if (!ps_issue(err)) return false;
             CK(cudaStreamWaitEvent(gp.s, ps.dma[b], 0));
             if (!experts_sets(l, gp, T, err, l.ps_map[(size_t) p], ps.buf[b], n, true)) return false;
@@ -7153,7 +7166,7 @@ struct Model::Impl {
         for (Layer& l : L) release_layer_pstream(l);
         for (auto& ml : TL)
             for (Layer& l : ml) release_layer_pstream(l);
-        for (int b = 0; b < 2; ++b) {
+        for (int b = 0; b < PStream::kMaxBufs; ++b) {
             if (ps.dma[b]) cudaEventDestroy(ps.dma[b]);
             if (ps.done[b]) cudaEventDestroy(ps.done[b]);
             ps.dma[b] = ps.done[b] = nullptr;
@@ -7315,10 +7328,13 @@ struct Model::Impl {
         size_t blob = 0;
         for (Layer* l : ls) blob = std::max(blob, l->blob);
         CK(cudaSetDevice(gp.dev));
-        ps.buf[0] = gp.stage;
-        ps.buf[1] = gp.stage + (size_t) kStage * stage_blob;
+        ps.nb = std::getenv("HY4_PSTREAM_BUFS") ? std::clamp(std::atoi(std::getenv("HY4_PSTREAM_BUFS")), 2, PStream::kMaxBufs) : 2;
+        // (two buffers: the first kStage slots and the kPs after them; more: the kStage + kPs slots in nb even parts)
+        const int ps_cap = ps.nb == 2 ? kPs : (kStage + kPs) / ps.nb;
+        for (int b = 0; b < ps.nb; ++b)
+            ps.buf[b] = gp.stage + (size_t) (ps.nb == 2 ? b * kStage : b * ps_cap) * stage_blob;
         (void) blob;
-        for (int b = 0; b < 2; ++b) {
+        for (int b = 0; b < ps.nb; ++b) {
             CK(cudaEventCreateWithFlags(&ps.dma[b], cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&ps.done[b], cudaEventDisableTiming));
         }
@@ -7334,7 +7350,7 @@ struct Model::Impl {
                     l.ps_ex.push_back(e);
                 }
             l.ps_m = (int) l.ps_ex.size();
-            const PsPlan pl = ps_plan(l.ps_m, kPs);
+            const PsPlan pl = ps_plan(l.ps_m, ps_cap);
             l.ps_np = pl.passes;
             l.ps_pass = pl.per;
             l.ps_bytes = (size_t) l.ps_m * l.blob;
@@ -7387,8 +7403,8 @@ struct Model::Impl {
         }
         ps.on = true;
         std::snprintf(buf, sizeof buf, "INFO HY4_PSTREAM: %zu layers' experts outside VRAM (%.1f GB) copied into RAM in %.1f s, pinned in %.1f s; a prompt chunk of "
-                      "%d tokens or more streams them in %zu passes, two buffers", ls.size(), ps.gb, ps.fill_s,
-                      ps.pin_s, ps.min_T, ps.pass.size());
+                      "%d tokens or more streams them in %zu passes, %d buffers", ls.size(), ps.gb, ps.fill_s,
+                      ps.pin_s, ps.min_T, ps.pass.size(), ps.nb);
         info.push_back(buf);
         return true;
     }
@@ -12918,7 +12934,15 @@ bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits
     m->tokens.insert(m->tokens.end(), ids, ids + n);
     m->end = pos0;
     // the last chunk takes the last min(n, Tc) tokens (the wanted rows among them), the ones before it chunks of Tc
-    const int Tc = m->Tc, last = std::min(n, Tc), head = n - last;
+    // (HY4_EVEN_CHUNKS=1: a prompt of more than Tc tokens in its fewest chunks of even size - each one's streamed
+    //  experts (HY4_PSTREAM) then covered by its own work, no short chunk paying a whole layer's copies for a few rows)
+    static const bool even = std::getenv("HY4_EVEN_CHUNKS") && std::atoi(std::getenv("HY4_EVEN_CHUNKS")) != 0;
+    int Tc = m->Tc;
+    if (even && n > Tc) {
+        const int nch = (n + Tc - 1) / Tc, per = (n + nch - 1) / nch;
+        if (n - (nch - 1) * per >= std::max(1, want)) Tc = per;
+    }
+    const int last = n > Tc && Tc != m->Tc ? n - (n - 1) / Tc * Tc : std::min(n, Tc), head = n - last;
     int done = 0;
     if (m->pp_go(n)) {   // (HY4_PP=1 - the chunks pipelined over the two GPUs, end and st.tokens with them)
         if (!m->pp_forward(ids, n, pos0, want, logits_out, err)) {
