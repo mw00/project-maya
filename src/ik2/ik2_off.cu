@@ -43,8 +43,28 @@ __global__ void off_fetch_plan_kernel(const uint8_t** blob, const int* __restric
                 break;
             }
         }
+        if (st.lru == 2 && lane == 0) {   // (LFU: this key's decayed count, one pick more)
+            const uint32_t ls = st.lfu_seq[key];
+            st.lfu_score[key] = st.lfu_score[key] * __expf(st.lfu_decay * (float) (seq - ls)) + 1.0f;
+            st.lfu_seq[key] = seq;
+        }
         int lru_s = -1;
-        if (found < 0 && st.lru) {   // (the least recently used slot this visit does not use: the whole warp)
+        if (found < 0 && st.lru == 2) {   // (the slot whose key counts least now, not used this visit)
+            float best = 3.0e38f;
+            int bs = -1;
+            for (int s = lane; s < st.n; s += 32) {
+                if (st.used[s] == seq) continue;
+                const int tk = st.tag[s];
+                const float v = tk < 0 ? -1.0f : st.lfu_score[tk] * __expf(st.lfu_decay * (float) (seq - st.lfu_seq[tk]));
+                if (bs < 0 || v < best) best = v, bs = s;
+            }
+            for (int o = 16; o; o >>= 1) {
+                const float ob = __shfl_xor_sync(0xffffffffu, best, o);
+                const int os = __shfl_xor_sync(0xffffffffu, bs, o);
+                if (os >= 0 && (bs < 0 || ob < best || (ob == best && os < bs))) best = ob, bs = os;
+            }
+            lru_s = bs;
+        } else if (found < 0 && st.lru) {   // (the least recently used slot this visit does not use: the whole warp)
             uint32_t best = 0xffffffffu;
             int bs = -1;
             for (int s = lane; s < st.n; s += 32) {

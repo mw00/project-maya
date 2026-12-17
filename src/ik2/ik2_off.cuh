@@ -31,6 +31,16 @@ struct OffStage {
     uint32_t* used = nullptr;
     int* hand = nullptr;
     int* where = nullptr;   // key -> its slot when this plan last put or found it there (a hint: checked against tag)
+    float* lfu_score = nullptr;   // lru 2: each key's decayed pick count (score, as of lfu_seq[key])
+    uint32_t* lfu_seq = nullptr;
+    float lfu_decay = 0.0f;       // ln of the decay a visit (0.95 a token over its visits)
+    // the cold tail-skip (IK2_TAIL_SKIP, lossy, off: 0): a pick the plan would copy in whose weight is at most
+    // skip_frac of the visit's sum is dropped instead - its weight 0, its output row 0 - when skip_on
+    float* skip_wt = nullptr;
+    float* skip_y = nullptr;
+    int skip_C = 0;
+    float skip_frac = 0.0f;
+    int skip_on = 0;
     int lru = 0;   // 1: a miss takes the least recently used slot (used[]: the visit it was last read in), not the clock's
 };
 

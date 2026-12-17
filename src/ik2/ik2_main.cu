@@ -16167,6 +16167,14 @@ int main(int argc, char** argv) {
             st.sb = sb, st.n = n_st;
             // (EXL3 quants: the staging slots by least recent use - IK2_STAGE_LRU=0: the clock; =1 any model)
             st.lru = getenv("IK2_STAGE_LRU") ? std::atoi(getenv("IK2_STAGE_LRU")) : (g_x3.on ? 1 : 0);
+            if (st.lru == 2) {   // (IK2_STAGE_LRU=2: decayed LFU - IK2_STAGE_DECAY a token, 0.95)
+                const size_t nk = (size_t) c.n_layer * c.E;
+                st.lfu_score = dalloc<float>(nk), st.lfu_seq = dalloc<uint32_t>(nk);
+                CU(cudaMemsetAsync(st.lfu_score, 0, nk * 4, g_s));
+                CU(cudaMemsetAsync(st.lfu_seq, 0, nk * 4, g_s));
+                const double dk = getenv("IK2_STAGE_DECAY") ? std::atof(getenv("IK2_STAGE_DECAY")) : 0.95;
+                st.lfu_decay = (float) (std::log(dk) / c.n_visit);
+            }
             if (g_x3.on && !(getenv("IK2_STAGE_WHERE") && !std::atoi(getenv("IK2_STAGE_WHERE")))) {
                 st.where = dalloc<int>((size_t) c.n_layer * c.E);   // (the plan's key -> slot hint)
                 CU(cudaMemsetAsync(st.where, 0xff, (size_t) c.n_layer * c.E * 4, g_s));
