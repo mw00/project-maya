@@ -483,6 +483,15 @@ constexpr int kTok = 8;   // activations a block takes at once (the MMA's n)
 #if !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #define EXL3_TC 1
 #endif
+// Turing (sm_75), maya-ik2's build of this file only: block_gemv's product on the tensor cores too - mma.m16n8k16 as
+// two m16n8k8 (A's columns 0..7 with B's first register, then 8..15 with the second).  EXL3_NO_TC75: the CUDA cores.
+#if !defined(MAYA_USE_HIP) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750 && __CUDA_ARCH__ < 800 && \
+    defined(MAYA_IK2_EXL3) && !defined(EXL3_NO_TC75)
+#define EXL3_TC75 1
+#endif
+#if defined(EXL3_TC) || defined(EXL3_TC75)
+#define EXL3_TC_GEMV 1
+#endif
 
 // RDNA 3 / 4: v_dot2_f32_f16 - two FP16 products and their FP32 sum onto c in one instruction (no conversions)
 #if defined(MAYA_USE_HIP) && (defined(__GFX11__) || defined(__GFX12__))
@@ -493,6 +502,17 @@ __device__ __forceinline__ float dot2_acc(uint32_t a, uint32_t b, float c) {
 }
 #endif
 
+#if defined(EXL3_TC75)
+__device__ __forceinline__ void mma_f32(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                        uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a0), "r"(a1), "r"(b0));
+    asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a2), "r"(a3), "r"(b1));
+}
+#endif
 #if !defined(EXL3_TC)
 // a lane's 4 weights of one column times the activation's 4 inputs, added to a (the CUDA-core product)
 __device__ __forceinline__ float dot4_acc(float a, const float* v, float x0, float x1, float x2, float x3) {
@@ -726,7 +746,7 @@ __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int
         if (rot) chunk_load(x, suh, k0, lane, xv, xs4);   // (the input's loads first: block_gemv's note on their order)
     }
     load_tiles<K2>(tile, sstride, lane, wc);
-#if defined(EXL3_TC)
+#if defined(EXL3_TC_GEMV)
     float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #else
     float acc[Tokens][2];
@@ -761,7 +781,7 @@ __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int
         for (int s = 0; s < 8; ++s) {
             uint32_t f[4];
             slice_frags<K2, cb, false, true>(wc[s], st, lane, f);   // (Pk: the decode GEMV's multiply)
-#if defined(EXL3_TC)
+#if defined(EXL3_TC_GEMV)
             uint32_t b0 = 0u, b1 = 0u;
             if (g < nc) {
                 const __half* xr = xq + g * kCols + s * 16 + 2 * t;
@@ -815,7 +835,7 @@ __device__ void block_gemv(const uint32_t* __restrict__ tr, int ld, int tc0, int
     }
     __syncthreads();   // sm.out aliases sm.xb: ensure every warp finished reading sm.xb
     const int o = warp * 16 + g;
-#if defined(EXL3_TC)
+#if defined(EXL3_TC_GEMV)
     // c: the tile's outputs g (c[0], c[1]) and g + 8 (c[2], c[3]) for activations 2t (c[0], c[2]) and 2t + 1
     if (2 * t < nc) {
         sm.out[(2 * t) * kCols + o] = c[0];
