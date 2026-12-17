@@ -143,6 +143,14 @@ int main() {
        exl3_old_kernels("x", "legacy"), "the old kernels were asked for and not seen");
     ok(!exl3_old_kernels(nullptr, nullptr) && !exl3_old_kernels("", "") && !exl3_old_kernels(nullptr, "new") &&
        !exl3_old_kernels("new", "legacy") && !exl3_old_kernels(nullptr, "Legacy"), "the old kernels were not asked for");
+    // the cards: compute capability 8.0 (A100) and up.  V100 7.0, RTX 20 7.5, GTX 10 6.1, and no NVIDIA GPU at all: refused
+    for (const auto& [major, minor] : std::vector<std::pair<int, int>>{{8, 0}, {8, 6}, {8, 9}, {9, 0}, {12, 0}})
+        ok(exl3_card_why_not(major, minor, nullptr, nullptr).empty(), "a card of " + std::to_string(major) + "." + std::to_string(minor) + " was refused");
+    for (const auto& [major, minor] : std::vector<std::pair<int, int>>{{7, 5}, {7, 0}, {6, 1}})
+        ok(exl3_card_why_not(major, minor, "new", "new").find("this one has " + std::to_string(major) + "." + std::to_string(minor)) != std::string::npos,
+           "an older card was taken");
+    ok(exl3_card_why_not(0, 0, nullptr, nullptr).find("NVIDIA GPUs only") != std::string::npos, "AMD or Intel was taken");
+    ok(exl3_card_why_not(8, 6, nullptr, "legacy").find("=legacy") != std::string::npos, "the old kernels on a new card were taken");
 
     // the model's files against sources.json, written as Python's json.dumps(indent=1) does
     const std::string js = "{\n \"exl3\": \"/m/a \\\"size\\\": 1\",\n \"files\": [\n  {\n   \"name\": \"a\\\"size\\\": 9.gguf\",\n   \"size\": 4,\n"

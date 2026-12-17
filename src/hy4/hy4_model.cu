@@ -4220,24 +4220,23 @@ struct Model::Impl {
                     err = p + ": EXL3 experts run on whole layers only: start without --tp (or with --tp 0) and without the helper split";
                     return false;
                 }
+                int major = 0, minor = 0;   // (0: not an NVIDIA GPU)
 #if HY4_EXL3_GPU
-                if (!maya::kernels::exl3::mma_supported()) {   // (older cards take other kernels, never run with this model)
-                    err = p + ": EXL3 experts need an NVIDIA GPU of compute capability 8.0 or newer (RTX 30 series on)";
+                CK(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, gp.dev));
+                CK(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, gp.dev));
+#endif
+                const std::string card = exl3_card_why_not(major, minor, std::getenv(("MAYA_GLM_EXL3_DECODE" + std::to_string(gp.dev)).c_str()),
+                                                           std::getenv("MAYA_GLM_EXL3_DECODE"));
+                if (!card.empty()) {
+                    err = p + ": GPU " + std::to_string(gp.dev) + ": " + card;
                     return false;
                 }
-                if (exl3_old_kernels(std::getenv(("MAYA_GLM_EXL3_DECODE" + std::to_string(gp.dev)).c_str()),
-                                     std::getenv("MAYA_GLM_EXL3_DECODE"))) {
-                    err = p + ": EXL3 experts do not run with MAYA_GLM_EXL3_DECODE=legacy (the kernels of older GPUs)";
-                    return false;
-                }
+#if HY4_EXL3_GPU
                 // (the kernels' scratch on this stream, about 10 MB: here, not in the first answer)
                 if (!maya::kernels::exl3::prepare(gp.s)) {
                     err = p + ": no memory for the EXL3 kernels' scratch";
                     return false;
                 }
-#else
-                err = p + ": EXL3 experts run on NVIDIA GPUs only";
-                return false;
 #endif
                 return load_exl3(l, gp, *x, err) && caches(l, gp, err);
             }

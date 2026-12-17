@@ -188,4 +188,15 @@ inline bool exl3_old_kernels(const char* one, const char* all) {
     return false;
 }
 
+/// Why a GPU cannot run EXL3 experts here, or nothing.  major.minor: its compute capability, 0: not an NVIDIA one.  Below 8.0
+/// the shared kernels take the older cards' set by themselves (exl3_old_kernels: when asked to)
+inline std::string exl3_card_why_not(int major, int minor, const char* one, const char* all) {
+    if (major <= 0) return "EXL3 experts run on NVIDIA GPUs only";
+    if (major < 8)
+        return "EXL3 experts need an NVIDIA GPU of compute capability 8.0 or newer (RTX 30 series on), this one has " +
+               std::to_string(major) + "." + std::to_string(minor);
+    if (exl3_old_kernels(one, all)) return "EXL3 experts do not run with MAYA_GLM_EXL3_DECODE=legacy (the kernels of older GPUs)";
+    return "";
+}
+
 }  // namespace hy4
