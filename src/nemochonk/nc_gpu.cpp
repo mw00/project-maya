@@ -815,6 +815,8 @@ class gpu_backend final : public q4::backend {
         b.rows = (int32_t *) al(4ull * T * NU);
         b.pos = (int32_t *) al(4ull * T * NU);
         b.wts = fl(T * NU);
+        b.psel = (int32_t *) al(4ull * T * NU);
+        b.pwts = fl(T * NU);
         // the attention's scores: a decode step needs one row a head over the context; a prompt step's blocks
         b.sc_n = std::max<int64_t>(T > 64 ? k_score_floats : 0, H * o_.n_ctx);
         b.isc_n = std::max<int64_t>(T > 64 ? k_isc_floats : 0, o_.n_ctx);
@@ -871,6 +873,9 @@ class gpu_backend final : public q4::backend {
         b_.logits = dfloats(k_head_rows * hp_.n_vocab);
         h_.emb = (float *) dalloc(4 * T * E, q4_mem::host_pinned);
         h_.rlog = (float *) dalloc(4 * T * hp_.n_expert, q4_mem::host_pinned);
+        h_.psel = (int32_t *) dalloc(4 * T * NU, q4_mem::host_pinned);
+        h_.pwts = (float *) dalloc(4 * T * NU, q4_mem::host_pinned);
+        host_route_ = std::getenv("NC_HOSTROUTE") && std::atoi(std::getenv("NC_HOSTROUTE")) != 0;
         h_.idx = (int32_t *) dalloc(4 * 2 * T * NU + 4 * T * NU, q4_mem::host_pinned);
         h_.logits = (float *) dalloc(4ull * k_head_rows * hp_.n_vocab, q4_mem::host_pinned);
         // the decode steps' own (and, without an arena, every step's)
@@ -1486,10 +1491,23 @@ class gpu_backend final : public q4::backend {
         const dsmall & sm = sm_[il];
         const int64_t NE = hp_.n_expert, NU = hp_.n_expert_used, LD = hp_.n_latent;
         const int64_t F = hp_.n_ff_exp[il];
+        std::vector<std::vector<std::pair<int32_t, float>>> by_e((size_t) NE);
+        if (!host_route_) {
+            // each input's NU experts and weights on the device (as at decode); only they come back
+            kg::route_topk(st_, b_.rlog, (int) T, (int) NE, (int) NU, sm.probs_b_dev, hp_.bias_on_logits,
+                           hp_.expert_norm, hp_.expert_scale, b_.psel, b_.pwts);
+            ops_->copy(L_, h_.psel, b_.psel, 4ull * T * NU);
+            ops_->copy(L_, h_.pwts, b_.pwts, 4ull * T * NU);
+            ops_->sync(L_);
+            for (int64_t t = 0; t < T; ++t) {
+                for (int64_t k = 0; k < NU; ++k) {
+                    by_e[(size_t) h_.psel[t * NU + k]].push_back({(int32_t) t, h_.pwts[t * NU + k]});
+                }
+            }
+        } else {
         ops_->copy(L_, h_.rlog, b_.rlog, 4ull * T * NE);
         ops_->sync(L_);
         // the routing on the host: each input's NU experts and weights
-        std::vector<std::vector<std::pair<int32_t, float>>> by_e((size_t) NE);
         vecf p((size_t) NE), sel((size_t) NE);
         std::vector<int32_t> ord((size_t) NE);
         for (int64_t t = 0; t < T; ++t) {
@@ -1514,6 +1532,7 @@ class gpu_backend final : public q4::backend {
                 }
                 by_e[(size_t) e].push_back({(int32_t) t, w * hp_.expert_scale});
             }
+        }
         }
         // the gathered rows in expert order; each input's NU rows (pos) in expert order too, as the reference sums
         int32_t * rows = h_.idx;
@@ -1858,6 +1877,8 @@ class gpu_backend final : public q4::backend {
         float *kt = nullptr, *vt = nullptr, *ikt = nullptr, *pvpart = nullptr, *codes = nullptr;
         float *q, *aout, *iq, *iw, *xn, *ffu, *rlog, *lat, *routed, *gath, *eu, *eo, *wts, *sc, *isc, *logits;
         int32_t *rows, *pos, *ident, *tiles, *dsel, *upd_idx, *dpos;
+        int32_t * psel = nullptr;  // a prompt step's routing (device top-k)
+        float * pwts = nullptr;
         void * x8 = nullptr;
         float * dwts;
         const uint8_t ** upd_val;
@@ -1869,7 +1890,8 @@ class gpu_backend final : public q4::backend {
     };
     struct hbufs {
         float *emb, *rlog, *isc, *logits;
-        int32_t * idx, * tiles, * selring, * upd_idx, * pos;
+        int32_t * idx, * tiles, * selring, * upd_idx, * pos, * psel;
+        float * pwts;
         const uint8_t ** etab, ** upd_val;
         uint8_t * keep;
     };
@@ -1925,6 +1947,7 @@ class gpu_backend final : public q4::backend {
     int64_t                      stream_n_ = 0;
     dbufs                     b_small_{}, b_big_{};  // the step buffers: decode, prompt (in the arena)
     int64_t                      small_T_ = 8;
+    bool                         host_route_ = false;  // NC_HOSTROUTE=1: a prompt step's top-k on the host
     uint8_t *                    arena_ = nullptr;
     uint64_t                     arena_bytes_ = 0;
     int64_t                      n_arena_ = 0;
