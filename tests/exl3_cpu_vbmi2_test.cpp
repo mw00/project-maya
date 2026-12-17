@@ -18,7 +18,7 @@ namespace kc = maya::kernels::cpu;
 
 namespace {
 
-constexpr int kK = 512, kN = 384, kNB = kN / 128, kK2 = 8, kMaxN = kc::kExl3CpuMaxN;
+constexpr int kK = 512, kN = 384, kNB = kN / 128, kMaxN = kc::kExl3CpuMaxN;
 
 uint64_t g_rng = 0x9E3779B97F4A7C15ull;
 uint32_t rnd() {
@@ -45,8 +45,8 @@ struct Counts {
     size_t all() const { return rows + cols_full + cols_split + scalar; }
 };
 
-void run_set(const std::vector<std::vector<float>>& xs, bool exact, Counts& c) {
-    std::vector<uint32_t> tr((size_t) (kK / 16) * (kN / 16) * 4 * kK2);
+void run_set(int k2, const std::vector<std::vector<float>>& xs, bool exact, Counts& c) {
+    std::vector<uint32_t> tr((size_t) (kK / 16) * (kN / 16) * 4 * k2);
     for (uint32_t& w : tr) w = rnd();
     std::vector<uint16_t> suh(kK, 0x3c00), svh(kN, 0x3c00);
     kc::Exl3Part m;
@@ -55,7 +55,7 @@ void run_set(const std::vector<std::vector<float>>& xs, bool exact, Counts& c) {
     m.svh = svh.data();
     m.k = kK;
     m.n = kN;
-    m.k2 = kK2;
+    m.k2 = k2;
 
     const float* xp[kMaxN];
     for (int i = 0; i < kMaxN; ++i) xp[i] = xs[(size_t) i].data();
@@ -172,16 +172,20 @@ int main(int argc, char** argv) {
     for (auto& x : xf)
         for (float& v : x) v = (float) ((int) (rnd() % 40001) - 20000) / 9973.0f;
 
-    Counts ci, cf;
-    run_set(xi, true, ci);
-    run_set(xf, false, cf);
-    if (ci.all() + cf.all() != 0) ++fail;
-
-    std::printf("  K4 (K2=8) N=1..%d  integer x: rows %zu cols_full %zu cols_split %zu vs scalar %zu | "
-                "F32 x: rows %zu cols_full %zu cols_split %zu  (of %zu + %zu)  %s\n",
-                kMaxN, ci.rows, ci.cols_full, ci.cols_split, ci.scalar, cf.rows, cf.cols_full, cf.cols_split,
-                ci.compared, cf.compared, (ci.all() + cf.all()) == 0 ? "ok" : "FAIL");
-    std::printf("exl3_cpu_vbmi2_test: %zu outputs compared, %zu differ: %s\n", ci.compared + cf.compared,
-                ci.all() + cf.all(), fail == 0 ? "ok" : "FAIL");
+    size_t tot_cmp = 0, tot_diff = 0;
+    for (int k2 : {4, 5, 8}) {
+        Counts ci, cf;
+        run_set(k2, xi, true, ci);
+        run_set(k2, xf, false, cf);
+        if (ci.all() + cf.all() != 0) ++fail;
+        tot_cmp += ci.compared + cf.compared;
+        tot_diff += ci.all() + cf.all();
+        std::printf("  K2=%d N=1..%d  integer x: rows %zu cols_full %zu cols_split %zu vs scalar %zu | "
+                    "F32 x: rows %zu cols_full %zu cols_split %zu  (of %zu + %zu)  %s\n",
+                    k2, kMaxN, ci.rows, ci.cols_full, ci.cols_split, ci.scalar, cf.rows, cf.cols_full, cf.cols_split,
+                    ci.compared, cf.compared, (ci.all() + cf.all()) == 0 ? "ok" : "FAIL");
+    }
+    std::printf("exl3_cpu_vbmi2_test: %zu outputs compared, %zu differ: %s\n", tot_cmp, tot_diff,
+                fail == 0 ? "ok" : "FAIL");
     return fail == 0 ? 0 : 1;
 }
