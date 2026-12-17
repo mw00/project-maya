@@ -2960,3 +2960,5 @@ if(MAYA_CPU_X86 AND MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "IntelLLVM|Clang")
     endif()
   endforeach()
 endif()
+
+include(cmake/ds4_grammar.cmake)
