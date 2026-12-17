@@ -6,7 +6,8 @@ The first half of a packer: it says where each of the engine's tensors lies, and
 model, --dense (optional) one without routed experts whose other matrices are taken instead (a 6-bit set beside 2.5-bit
 experts).  The shapes come from the geometry of a GGUF pack of the same model (tools/hy4/pack_gguf.py), not from the files.
 
-Checked: the files against the folder's index (each tensor once, where the index says), each tensor's bytes against its
+Checked: the files against the folder's index (each tensor once, where the index says; a file the index does not name may
+hold only what stays in GGUF files, as the Engram tables' does), each tensor's bytes against its
 type and shape, the tensors against the file's end (no hole, no overlap, nothing cut off), each shape against the geometry,
 each bitrate against what the kernels take.  A tensor that is missing, one nobody asked for, and an unknown type are errors
 with their names; nothing is replaced by a default.  What stays in GGUF files (Engram, the DFly2 drafter, the vision tower)
@@ -31,6 +32,7 @@ ROLES = ("gate", "up", "down")
 SIDE = 128                       # an EXL3 matrix's sides are multiples of this
 K2_EXPERTS = (4, 5, 6)           # the bitrates (2 K) the engine's kernels are to take: K 2, 2.5, 3 ...
 K2_DENSE = (4, 5, 6, 12)         # ... and 6
+HEAD = "lm_head"                 # the one matrix exllamav3 may leave unquantized (its head_bits 16): then it is in `floats`
 LEFT = (".engram_layer.", "model.dfly_layers.", "vit.")   # stays GGUF
 MAX_HEADER = 1 << 28
 SHOWN = 20
@@ -131,6 +133,11 @@ def read_file(path: pathlib.Path) -> dict:
     return out
 
 
+def stays(name: str) -> bool:
+    """Whether a tensor stays in the GGUF files."""
+    return any(name.startswith(x) or x[0] == "." and x in name for x in LEFT)
+
+
 def _once(pairs: list) -> dict:
     d = dict(pairs)
     if len(d) != len(pairs):
@@ -149,17 +156,21 @@ def read_folder(folder: pathlib.Path) -> dict:
     bad, out = [], {}
     if said is not None:
         bad += ["%s: in the index, not in the folder" % f for f in sorted(set(said.values()) - set(here))]
-        bad += ["%s: in the folder, not in the index" % f for f in sorted(set(here) - set(said.values()))]
     for f in here:
         try:
             got = read_file(folder / f)
         except PackError as e:
             bad += e.problems
             continue
+        apart = said is not None and f not in said.values()
+        if apart and not (got and all(map(stays, got))):
+            bad.append("%s: in the folder, not in the index" % f)
         for name, t in got.items():
             if name in out:
                 bad.append("%s: in %s and in %s" % (name, out[name].file.name, f))
-            elif said is not None and said.get(name) != f:
+            elif apart and name in said:
+                bad.append("%s: in %s, the index says %s" % (name, f, said[name]))
+            elif not apart and said is not None and said.get(name) != f:
                 bad.append("%s: in %s, the index says %s" % (name, f, said.get(name, "nothing of it")))
             out[name] = t
     if said is not None and not bad:
@@ -198,7 +209,7 @@ def wanted(g: dict) -> tuple:
               "output_hc_fn.weight": ("model.hc_head.hc_head_fn", (hc * E, hc)),
               "output_hc_base.weight": ("model.hc_head.hc_head_base", (hc,)),
               "output_hc_scale.weight": ("model.hc_head.hc_head_scale", (1,))}
-    mats = {"output.weight": ("lm_head", (E, g["n_vocab"]))}
+    mats = {"output.weight": (HEAD, (E, g["n_vocab"]))}
     for il in range(g["n_layer"]):
         p, h, H = "blk.%d." % il, "model.layers.%d." % il, g["heads"][il]
         a, m, dense = h + "self_attn.", h + "mlp.", il < g["n_dense_lead"]
@@ -345,11 +356,16 @@ def check_folder(tensors: dict, g: dict, experts: bool) -> Model:
         else:
             F[ours] = Float(t, ne)
     for ours, (name, (k, n)) in mats.items():
+        if name == HEAD and name + ".trellis" not in tensors and name + ".weight" in tensors:
+            t = c.take(name + ".weight", FLOATS, (n, k))
+            if t is not None:
+                F[ours] = Float(t, (k, n))
+            continue
         M[ours] = c.mat(name, k, n, K2_DENSE)
     if experts:
         for il in range(g["n_dense_lead"], g["n_layer"]):
             L[il] = c.layer(g, il)
-    left = tuple(sorted(n for n in c.rest if any(n.startswith(x) or x[0] == "." and x in n for x in LEFT)))
+    left = tuple(sorted(filter(stays, c.rest)))
     c.bad += ["%s: not a tensor of this model" % n for n in sorted(c.rest - set(left))]
     if c.bad:
         raise PackError(c.bad)
@@ -387,6 +403,8 @@ def main() -> int:
         print("experts: K %s (gate / up / down) in %d layers" % (k, len(ls)))
     print("%d experts, %.2f GB" % (sum(len(x.experts) for x in m.layers.values()),
                                   sum(e.bytes for x in m.layers.values() for e in x.experts) / 1e9))
+    if "output.weight" in m.floats:
+        print("the output head is not quantized (%s)" % m.floats["output.weight"].tensor.dtype)
     print("%d other matrices, K %s; %d tensors kept as they are; %d left to the GGUF files" %
           (len(m.mats), ", ".join(map(k_text, sorted({x.k2 for x in m.mats.values()}))), len(m.floats), len(m.left)))
     return 0

@@ -242,9 +242,22 @@ class Exl3Read(unittest.TestCase):
                 self.refused(t, name + ": " + said)
 
     def test_a_matrix_that_is_not_quantized(self):
-        t = {n: v for n, v in model().items() if not n.startswith("lm_head.")}
-        t["lm_head.weight"] = ["F16", [384, 256], bytes(384 * 256 * 2)]
-        self.refused(t, "lm_head.weight: not quantized")
+        n = "model.layers.0.self_attn.q_a_proj"
+        t = {k: v for k, v in model().items() if not k.startswith(n + ".")}
+        t[n + ".weight"] = ["F16", [128, 256], bytes(128 * 256 * 2)]
+        self.refused(t, n + ".weight: not quantized")
+
+    def test_a_head_that_is_not_quantized(self):
+        def plain(t, shape, dtype="F16"):
+            t = {k: v for k, v in t.items() if not k.startswith("lm_head.")}
+            t["lm_head.weight"] = [dtype, shape, bytes(2 * shape[0] * shape[1])]
+            return t
+        m = R.read_model(self.geo, self.put(plain(model(), [384, 256])))
+        self.assertNotIn("output.weight", m.mats)
+        self.assertEqual((m.floats["output.weight"].ne, m.floats["output.weight"].tensor.dtype), ((256, 384), "F16"))
+        self.refused(plain(model(), [256, 384]), "lm_head.weight: shape [256, 384], [384, 256] expected")
+        self.refused(plain(model(), [384, 256], "I16"), "lm_head.weight: I16")
+        self.refused({k: v for k, v in model().items() if not k.startswith("lm_head.")}, "lm_head.trellis: missing", only=False)
 
     def test_bitrates_the_kernels_do_not_take(self):
         def one(bits, role="gate"):
@@ -297,6 +310,20 @@ class Exl3Read(unittest.TestCase):
             R.read_model(self.geo, d)
         self.assertIn("c.safetensors: in the folder, not in the index", str(e.exception))
         self.assertIn(n + ": in a.safetensors and in c.safetensors", str(e.exception))
+
+    def test_the_engram_tables_in_a_file_the_index_does_not_name(self):
+        n, extra = "model.layers.1.engram_layer.multi_head_embedding.embedding.weight", ["I8", [4], bytes(4)]
+        for names, said in (([n], {}), ([n, "x.weight"], {}), ([n], {n: "a.safetensors"}), ([], {})):
+            d = self.put(model(), index=lambda x: x.update(said))
+            write(d / "engram.safetensors", {k: extra for k in names})
+            with self.subTest(names=names, said=said):
+                if names == [n] and not said:
+                    self.assertIn(n, R.read_model(self.geo, d).left)
+                    continue
+                with self.assertRaises(R.PackError) as e:
+                    R.read_model(self.geo, d)
+                self.assertIn(n + ": in engram.safetensors, the index says a.safetensors" if said else
+                              "engram.safetensors: in the folder, not in the index", str(e.exception))
 
     def test_a_geometry_without_a_number(self):
         for k in GEO:
