@@ -28,7 +28,9 @@ PROGRESS = re.compile(r"([\d.]+) / ([\d.]+) GB(?: \((\d+)%\))?(?: · ([\d.]+) MB
 # by its name): (catalog id, family, the setup's key, who made them).  The Models page lists them under "Other quants".
 # Left out as the setup's own list leaves them out: DeepSeek's UD-Q4_K_XL (maya.DS4_BY_HAND) and GLM's
 # EXL3-sc_4.10bpw (maya.MODELS_BY_HAND) - a command line still takes them.
-DS4_OTHER = (("exl3-2.25", "turboderp"), ("exl3", "LibertAIDAI"), ("exl3-3.5", "LibertAIDAI"), ("gguf-q8", "unsloth"),
+DS4_OTHER = (("1214-exl3", "Mia-AiLab"),   # (Mia-AiLab's EXL3 quant of 1214 at 2.9 bits - maya.DS4_1214_EXL3, its
+             #  Engram tables from DeepSeek's 1214 repo downloaded beside it; second in 1214's section, below Maya-XS)
+             ("exl3-2.25", "turboderp"), ("exl3", "LibertAIDAI"), ("exl3-3.5", "LibertAIDAI"), ("gguf-q8", "unsloth"),
              ("gguf-iq1_s", "unsloth"), ("gguf-iq1_m", "unsloth"), ("gguf-iq2_xxs", "unsloth"), ("gguf-q2_k_xl", "unsloth"),
              ("gguf-iq3_xxs", "unsloth"), ("gguf-iq3_s", "unsloth"), ("gguf-q3_k_xl", "unsloth"),
              ("abliterated-128g", "orcarouter"), ("abliterated-256g", "orcarouter"),
@@ -298,11 +300,13 @@ HY4_MIN_CC = 70                                      # (maya.HY4_MIN_CC: maya-hy
 
 
 def _ds4_1214_download(key: str) -> dict | None:
-    """DeepSeek-V4.1-Flash-1214 Maya quant download info when pinned (maya.ds4_maya_published), else None."""
+    """DeepSeek-V4.1-Flash-1214 quant download info when pinned (maya.ds4_maya_published), else None."""
     try:
         sys.path.insert(0, str(ROOT))
         import maya
-        return maya.ds4_gguf_model(key) if maya.ds4_maya_published(key) else None
+        if not maya.ds4_maya_published(key):
+            return None
+        return maya.ds4_model(key) if key in maya.DS4_EXL3 else maya.ds4_gguf_model(key)
     except (Exception, SystemExit):  # noqa: BLE001
         return None
 

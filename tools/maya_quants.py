@@ -428,7 +428,7 @@ OTHERS = {("deepseek", "gguf-q8"): "UD-Q8_K_XL", ("deepseek", "gguf-q4"): "UD-Q4
           ("deepseek", "gguf-iq3_xxs"): "UD-IQ3_XXS", ("deepseek", "gguf-iq3_s"): "UD-IQ3_S",
           ("deepseek", "gguf-q3_k_xl"): "UD-Q3_K_XL",
           ("deepseek", "exl3-2.25"): "EXL3 2.25 bpw", ("deepseek", "exl3"): "EXL3 2.9 bpw",
-          ("deepseek", "exl3-3.5"): "EXL3 3.5 bpw",
+          ("deepseek", "exl3-3.5"): "EXL3 3.5 bpw", ("deepseek", "1214-exl3"): "EXL3 2.9 bpw",
           ("deepseek", "abliterated-128g"): "orcarouter Abliterated Mix-128G",
           ("deepseek", "abliterated-256g"): "orcarouter Abliterated Mix-256G",
           ("minimax", "exl3"): "EXL3 3.5 bpw", ("qwen", "q5_k_m"): "Q5_K_M",
@@ -451,7 +451,11 @@ DS4_1214_SHOWN = "DeepSeek V4.1 1214"
 DS4_1214_UD_QUANTS = tuple(("deepseek", f"1214-gguf-{k}", n, f"deepseek-1214-{n.lower()}") for k, n in (
     ("q8", "UD-Q8_K_XL"), ("q4", "UD-Q4_K_XL"), ("iq1_s", "UD-IQ1_S"), ("iq1_m", "UD-IQ1_M"), ("iq2_xxs", "UD-IQ2_XXS"),
     ("q2_k_xl", "UD-Q2_K_XL"), ("iq3_xxs", "UD-IQ3_XXS"), ("iq3_s", "UD-IQ3_S"), ("q3_k_xl", "UD-Q3_K_XL")))
-DS4_1214_QUANTS = ("1214-maya-xs", "1214-maya-s") + tuple(k for _, k, _, _ in DS4_1214_UD_QUANTS)
+# Mia-AiLab's EXL3 quant of DeepSeek-V4.1-Flash-1214 at 2.9 bits (maya.DS4_1214_EXL3, tools/ds4/
+# download-1214-exl3.json): (family, the setup's key, its shown name, the setup id)
+DS4_1214_EXL3_QUANTS = (("deepseek", "1214-exl3", "EXL3 2.9 bpw", "deepseek-1214-exl3"),)
+DS4_1214_EXL3_ALIASES = ("ds1214-exl3", "deepseek-v4.1-flash-1214-exl3", "deepseek-v4.1-1214-exl3")
+DS4_1214_QUANTS = ("1214-maya-xs", "1214-maya-s", "1214-exl3") + tuple(k for _, k, _, _ in DS4_1214_UD_QUANTS)
 # DeepSeek-V4.1-Flash-1214 by the model's own names: the model, its files then asked (Maya-XS / Maya-S on top -
 # maya.choose_ds4_1214_quant); resolve gives it as ("deepseek", DS4_1214_MODEL_KEY).
 DS4_1214_MODEL_KEY = "1214"
@@ -462,6 +466,7 @@ MODEL_KEY = {("deepseek", "1214-maya-xs"): DS4_1214, ("deepseek", "1214-maya-s")
 SHOWN_KEY = {("deepseek", "1214-maya-xs"): DS4_1214_SHOWN,
              ("deepseek", "1214-maya-s"): DS4_1214_SHOWN,
              **{(f, k): DS4_1214_SHOWN for f, k, _, _ in DS4_1214_UD_QUANTS},
+             **{(f, k): DS4_1214_SHOWN for f, k, _, _ in DS4_1214_EXL3_QUANTS},
              ("qwen", "ud-iq2_xs"): "Qwen-3.8-Flash-Next",
              ("ik2", "iq2_xxs-mix"): "Inkling 2 Small",   # (Inkling 2's other size: its own name on screen)
              ("ik2", "iq1_s-mix"): "Inkling 2 Small"}
@@ -514,7 +519,8 @@ def tier(family: str, key: str | None) -> str | None:
 
 def setup_id(family: str, key: str | None) -> str | None:
     """A Maya quant's setup id ("minimax-maya-xs"; unsloth's Qwen4 quants too, "qwen4-ud-q4_k_xl"), or None."""
-    return next((i for f, k, _, i in (*QUANTS, *QWEN4_QUANTS, *DS4_1214_UD_QUANTS) if f == family and k == key), None)
+    return next((i for f, k, _, i in (*QUANTS, *QWEN4_QUANTS, *DS4_1214_UD_QUANTS, *DS4_1214_EXL3_QUANTS)
+                 if f == family and k == key), None)
 
 
 def full_name(family: str, key: str | None) -> str | None:
@@ -525,6 +531,8 @@ def full_name(family: str, key: str | None) -> str | None:
     ud = next((n for f, k, n, _ in DS4_1214_UD_QUANTS if f == family and k == key), None)
     if ud:                                             # (unsloth's 1214 GGUFs: "DeepSeek-V4.1-Flash-1214-UD-IQ1_S")
         return f"{DS4_1214}-{ud}"
+    if any(f == family and k == key for f, k, _, _ in DS4_1214_EXL3_QUANTS):
+        return f"{DS4_1214}-EXL3-2.9bpw"              # (Mia-AiLab's EXL3 quant of 1214)
     t = tier(family, key)
     return f"{MODEL_KEY.get((family, key), MODEL[family])}-{t}" if t else None
 
@@ -574,9 +582,11 @@ def resolve(name: str, glm_downloads=()) -> tuple | None:
         return "deepseek", "1214-maya-xs"
     if low in DS4_1214_S_ALIASES:
         return "deepseek", "1214-maya-s"
+    if low in DS4_1214_EXL3_ALIASES:
+        return "deepseek", "1214-exl3"
     if low in DS4_1214_MODEL_ALIASES:                  # (the 1214 model itself: its files asked)
         return "deepseek", DS4_1214_MODEL_KEY
-    for f, k, _, i in DS4_1214_UD_QUANTS:              # (unsloth's 1214 GGUFs: their setup ids and full names)
+    for f, k, _, i in (*DS4_1214_UD_QUANTS, *DS4_1214_EXL3_QUANTS):   # (the 1214 files: their setup ids and full names)
         if low in (i, full_name(f, k).lower()):
             return f, k
     if low in QWEN_IDS:
