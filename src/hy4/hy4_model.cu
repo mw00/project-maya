@@ -8835,6 +8835,21 @@ struct Model::Impl {
         if (moving && hot_broken.empty()) hot_broken = err.empty() ? "a copy failed" : err;
         return false;
     }
+    // (every expert's slot, every score: two ways to the same answers end alike)
+    static constexpr uint64_t kFnv = 1469598103934665603ull;
+    static uint64_t slots_hash(const std::vector<Layer>& ls, uint64_t h) {
+        for (const Layer& l : ls)
+            for (int v : l.slot_of) h = (h ^ (uint32_t) v) * 1099511628211ull;
+        return h;
+    }
+    uint64_t scores_hash(uint64_t h) const {
+        for (float f : hot.score) {
+            uint32_t u;
+            std::memcpy(&u, &f, 4);
+            h = (h ^ u) * 1099511628211ull;
+        }
+        return h;
+    }
     bool hot_round(int max_swaps, bool& moving, std::string& err) {
         if (!hot.on) return true;
         const double t0 = now_s();
@@ -8924,15 +8939,9 @@ struct Model::Impl {
             hot.swap_s += dt;
             ++hot.rounds;
             if (hot.log) {
-                uint64_t hp = 1469598103934665603ull, hs = hp;
-                for (int m = 0; m < tp; ++m)
-                    for (const Layer& l : TL[(size_t) m])
-                        for (int v : l.slot_of) hp = (hp ^ (uint32_t) v) * 1099511628211ull;
-                for (float f : hot.score) {
-                    uint32_t u;
-                    std::memcpy(&u, &f, 4);
-                    hs = (hs ^ u) * 1099511628211ull;
-                }
+                uint64_t hp = kFnv;
+                for (int m = 0; m < tp; ++m) hp = slots_hash(TL[(size_t) m], hp);
+                const uint64_t hs = scores_hash(kFnv);
                 std::fprintf(stderr, "maya-hy4: HY4_TP_HOT: kept tokens %lld, picks %lld, %.1f%% in VRAM; %zu swaps of %zu "
                              "wanted, %.1f ms; placement %016llx scores %016llx\n", (long long) kt, (long long) wp,
                              wp ? 100.0 * (double) wh / (double) wp : 0.0, tplan.size(), wanted, dt * 1e3,
@@ -9046,14 +9055,7 @@ struct Model::Impl {
         hot.swap_s += dt;
         ++hot.rounds;
         if (hot.log) {   // (and the placement's and the scores' hashes: what the next answer runs on)
-            uint64_t hp = 1469598103934665603ull, hs = hp;
-            for (const Layer& l : lane_layers())
-                for (int v : l.slot_of) hp = (hp ^ (uint32_t) v) * 1099511628211ull;
-            for (float f : hot.score) {
-                uint32_t u;
-                std::memcpy(&u, &f, 4);
-                hs = (hs ^ u) * 1099511628211ull;
-            }
+            const uint64_t hp = slots_hash(lane_layers(), kFnv), hs = scores_hash(kFnv);
             std::fprintf(stderr, "maya-hy4: HY4_HOT: kept tokens %lld, picks %lld, %.1f%% in VRAM; %zu swaps of %zu "
                          "wanted, %.1f ms; placement %016llx scores %016llx\n", (long long) kt, (long long) wp,
                          wp ? 100.0 * (double) wh / (double) wp : 0.0, plan.size(), wanted, dt * 1e3,
@@ -15199,6 +15201,7 @@ void Model::answered(int64_t end) {
     if (m->hot.on && !m->hot.quiet) m->hot_settle(end < 0 ? m->o.max_ctx : end);
 }
 bool Model::can_swap() const { return m->hot.on && !m->hot.quiet && m->tp <= 1 && !m->hs_on && m->hot.max_swaps > 0; }
+long long Model::swaps() const { return m->hot.swaps; }
 bool Model::swap_inside(int64_t end, int most, std::string& err) {
     if (!can_swap() || most <= 0) return true;
     m->ahead_drop();   // (HY4_AHEAD: a start made on the placement before - none is live between two rounds)

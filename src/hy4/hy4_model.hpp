@@ -178,6 +178,7 @@ public:
     /// Inside an answer (HY4_HOT_INSIDE), between two forwards: the same swaps, at most `most` of them, the routes of the
     /// rows before position `end` counted first.  can_swap(): HY4_HOT is on here and may swap (HY4_HOT_SWAPS not 0)
     bool can_swap() const;
+    long long swaps() const;   // (experts moved since the start)
     bool swap_inside(int64_t end, int most, std::string& err);
     /// A round of swaps failed half way (here or in idle()): why, else empty.  No forward runs any more, only a new
     /// start helps - the server's engine ends then, so that the next request starts a fresh one
