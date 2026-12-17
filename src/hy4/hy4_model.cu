@@ -59,6 +59,8 @@
 #include <numeric>
 #include <mutex>
 #include <thread>
+#include <condition_variable>
+#include <deque>
 #include <type_traits>
 
 namespace hy4 {
@@ -7925,6 +7927,7 @@ struct Model::Impl {
     // a window writes rows p0 .. p1 - 1: the lent room given back first where they reach it
     bool grow_fit(int64_t p1, std::string& err) {
         if (p1 <= grow_cap) return true;
+        if (!adapt_drain(err)) return false;   // (HY4_ADAPT: no copy under way into a slot that moves)
         return grow_set(std::min<int64_t>(o.max_ctx, (p1 + kGrowStep - 1) / kGrowStep * kGrowStep + kGrowStep), err);
     }
 
@@ -8181,6 +8184,362 @@ struct Model::Impl {
                          moved, dt * 1e3, ar.lent);
         return true;
     }
+    // HY4_ADAPT=1 (opt-in; one GPU, HY4_PSTREAM's pinned copies): the experts in VRAM follow the answer as it goes,
+    // without a pause (Strata-EXL3's --expert-adapt, in this engine's form).  Each layer counts its token windows'
+    // routes; every HY4_ADAPT_EVERY (4) windows the counts fade by HY4_ADAPT_DECAY (0.7) and, per layer, up to
+    // HY4_ADAPT_LAYER (4) of the hottest experts on the CPU lane - routed HY4_ADAPT_MIN (2) times at least and
+    // HY4_ADAPT_LEAD (1.5) times its count - take the slots of the coldest in VRAM, HY4_ADAPT_MAX (64) a round.  The
+    // leaving expert goes to the lane at once (the tables, on the stream before the next window); the copies run on
+    // a stream of their own - the slot's old blob out to a pinned staging blob, the new one in from its pinned copy -
+    // and the new expert is the GPU's from the first window that finds them done.  The staging blob then becomes the
+    // leaving one's pinned copy.  A prompt chunk, idle() and HY4_KV_GROW's slot moves wait for the copies first.
+    // Answers then depend on the copies' timing.
+    // HY4_DOORBELL=1 (opt-in; one GPU, the CPU lane, token windows): the host queues a window's layers without
+    // stopping at each one for the lane.  At a layer with lane experts the routes' copies are followed by an event of
+    // the layer's own; a worker thread takes the layers in order - waits for that event, runs the lane's experts into
+    // mapped pinned memory and raises a flag there - and the GPU, at the layer's sum, waits on the flag (a kernel
+    // polling the mapped word) and adds the lane's rows itself (wait_pull_add, the helper split's).  The host's
+    // launches then go on while the lane works, and the GPU starts on the sum as soon as the flag is up.  The same
+    // kernels on the same rows: the same bits as without it.
+    struct Doorbell {
+        struct Job {
+            int li, T;
+            unsigned v;
+        };
+        bool on = false;
+        unsigned* flag = nullptr;   // mapped pinned [kLine]
+        float* cpo = nullptr;       // mapped pinned [W][n_lat]: the lane's rows
+        unsigned v = 0;
+        std::vector<cudaEvent_t> ev;   // [layer index]
+        std::thread th;
+        std::mutex mu;
+        std::condition_variable cv, idle;
+        std::deque<Job> q;
+        int busy = 0;   // (jobs queued or running)
+        bool quit = false;
+        long long jobs = 0;
+    } db;
+    bool db_init(std::string& err) {
+        const char* e = std::getenv("HY4_DOORBELL");
+        if (!(e && *e && std::atoi(e) != 0)) return true;
+        std::string why;
+        bool any = false;
+        for (const Layer& l : L) any = any || (l.partial() && l.tpm < 0);
+        if (G.size() != 1) why = "one GPU only";
+        else if (tp > 1) why = "not with tensor parallel";
+        else if (hs_on) why = "not with the helper split";
+        else if (fx.mode != 0) why = "not with the GPU fetch";
+        else if (pp.on) why = "not with HY4_PP";
+        else if (!lane || !any) why = "no CPU lane";
+        else if (prof || inject || dump) why = "not with HY4_PROF / HY4_INJECT / HY4_DUMP";
+        if (!why.empty()) {
+            info.push_back("INFO HY4_DOORBELL: off - " + why);
+            return true;
+        }
+        Gpu& gp = G[0];
+        CK(cudaSetDevice(gp.dev));
+        const unsigned fl = cudaHostAllocMapped | cudaHostAllocPortable;
+        CK(cudaHostAlloc((void**) &db.flag, sizeof(unsigned) * kLine, fl));
+        CK(cudaHostAlloc((void**) &db.cpo, sizeof(float) * (size_t) W * g.n_lat, fl));
+        *(volatile unsigned*) db.flag = 0u;
+        db.ev.assign(L.size(), nullptr);
+        for (auto& ev : db.ev) CK(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+        db.th = std::thread([this] { db_loop(); });
+        db.on = true;
+        info.push_back("INFO HY4_DOORBELL: a token window's layers queued without a stop for the CPU lane - a worker "
+                       "thread runs the lane's experts, the GPU waits on a flag for them");
+        return true;
+    }
+    void db_loop() {
+        int dev = 0;
+        if (!G.empty()) cudaSetDevice(G[0].dev), (void) dev;
+        for (;;) {
+            Doorbell::Job j;
+            {
+                std::unique_lock<std::mutex> lk(db.mu);
+                db.cv.wait(lk, [&] { return db.quit || !db.q.empty(); });
+                if (db.q.empty()) return;
+                j = db.q.front();
+                db.q.pop_front();
+            }
+            db_work(j);
+            {
+                std::lock_guard<std::mutex> lk(db.mu);
+                if (--db.busy == 0) db.idle.notify_all();
+            }
+        }
+    }
+    // a layer's lane work (the ffn's, run on the worker): its routes waited for, its experts, the flag raised
+    void db_work(const Doorbell::Job& j) {
+        Layer& l = L[(size_t) j.li];
+        StageHost& S = sh[0];
+        const int T = j.T, nu = g.n_used, lat = g.n_lat;
+        const double tw = now_s();
+        for (cudaError_t q;;) {
+            if (ev_poll_s <= 0.0 || (q = cudaEventQuery(db.ev[(size_t) j.li])) == cudaErrorNotReady) {
+                if (ev_poll_s > 0.0 && now_s() - tw < ev_poll_s) continue;
+                (void) cudaEventSynchronize(db.ev[(size_t) j.li]);
+            }
+            break;
+        }
+        tk.wait_s += now_s() - tw;
+        count_routes(l.il, T);
+        if (hot.rec || ad.on) hot_count(l, T);
+        S.lane_entries.clear();
+        for (int t = 0; t < T; ++t)
+            for (int k = 0; k < nu; ++k) {
+                const int e = S.h_ids[t * nu + k];
+                if (l.on_lane(e)) S.lane_entries.push_back({t, e, S.h_w[t * nu + k]});
+            }
+        if (S.lane_entries.empty()) {
+            std::memset(db.cpo, 0, sizeof(float) * (size_t) T * lat);
+        } else {
+            const double tc = now_s();
+            cpu_experts(*lane, l.cex, S.lane_entries, S.h_lat, T, db.cpo);
+            const double dt = now_s() - tc;
+            sst().cpu_ms += dt * 1e3;
+            sst().cpu_experts += (int64_t) S.lane_entries.size();
+            tk.lane_s += dt;
+            ++tk.lane_calls;
+        }
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        *(volatile unsigned*) db.flag = j.v;
+        ++db.jobs;
+    }
+    void db_push(int li, int T, unsigned v) {
+        std::lock_guard<std::mutex> lk(db.mu);
+        db.q.push_back({li, T, v});
+        ++db.busy;
+        db.cv.notify_one();
+    }
+    void db_quiesce() {   // (every job of the windows before done: their host state settled)
+        if (!db.on) return;
+        std::unique_lock<std::mutex> lk(db.mu);
+        db.idle.wait(lk, [&] { return db.busy == 0; });
+    }
+    void db_stop() {
+        if (!db.on) return;
+        {
+            std::lock_guard<std::mutex> lk(db.mu);
+            db.quit = true;
+            db.cv.notify_all();
+        }
+        if (db.th.joinable()) db.th.join();
+        db.on = false;
+    }
+    // (HY4_TOKPROF=1: a token window's wall time split, unsynced: the host waiting for a layer's routes - the GPU's
+    //  work before them -, the CPU lane's experts, the rest; printed at the end)
+    struct TokProf {
+        double wait_s = 0, lane_s = 0, wall_s = 0;
+        long long windows = 0, lane_calls = 0, rows = 0;
+    } tk;
+    struct Adapt {
+        bool asked = false, on = false, ready = false;
+        int every = 4, max_round = 32, per_layer = 4;
+        float decay = 0.7f, lead = 1.5f, min_cnt = 2.0f;
+        std::vector<float> cnt;   // [n_layer][n_expert]
+        int64_t windows = 0;
+        cudaStream_t st = nullptr;
+        cudaEvent_t ev_main = nullptr, ev_done = nullptr;
+        uint8_t* stage = nullptr;   // pinned [max_round][blob]
+        size_t blob = 0;
+        struct P {
+            int li, in, out, slot;
+        };
+        std::vector<P> pend;
+        std::vector<char> ps_dirty;   // [layer index] (its pass maps to upload before a prompt)
+        long long fills = 0, rounds = 0, waits = 0;
+        double host_s = 0, wait_s = 0;
+    } ad;
+    void adapt_init() {
+        const char* e = std::getenv("HY4_ADAPT");
+        ad.asked = e && *e && std::atoi(e) != 0;
+        if (!ad.asked) return;
+        auto num = [](const char* k, double d) {
+            const char* v = std::getenv(k);
+            return v && *v ? std::atof(v) : d;
+        };
+        ad.every = std::max(1, (int) num("HY4_ADAPT_EVERY", 4));
+        ad.max_round = std::clamp((int) num("HY4_ADAPT_MAX", 64), 1, 512);
+        ad.per_layer = std::max(1, (int) num("HY4_ADAPT_LAYER", 4));
+        ad.decay = (float) num("HY4_ADAPT_DECAY", 0.7);
+        ad.lead = (float) num("HY4_ADAPT_LEAD", 1.5);
+        ad.min_cnt = (float) num("HY4_ADAPT_MIN", 2);
+        std::string why;
+        bool any = false;
+        for (const Layer& l : L) any = any || (l.partial() && l.tpm < 0 && l.ps_np > 0);
+        if (G.size() != 1) why = "one GPU only";
+        else if (tp > 1) why = "not with tensor parallel";
+        else if (!ps.on) why = "HY4_PSTREAM=1 needed (its pinned copies are the source)";
+        else if (fx.mode != 0) why = "not with the GPU fetch";
+        else if (hs_on) why = "not with the helper split";
+        else if (!any) why = "no layer with experts both in VRAM and on the CPU lane";
+        if (!why.empty()) {
+            info.push_back("INFO HY4_ADAPT: off - " + why);
+            return;
+        }
+        ad.on = true;
+        ad.cnt.assign((size_t) g.n_layer * g.n_expert, 0.0f);
+        ad.ps_dirty.assign(L.size(), 0);
+        char buf[256];
+        std::snprintf(buf, sizeof buf, "INFO HY4_ADAPT: the experts in VRAM follow the answer - every %d windows, up to "
+                      "%d a layer and %d a round, copied beside the windows", ad.every, ad.per_layer, ad.max_round);
+        info.push_back(buf);
+    }
+    bool adapt_ready(std::string& err) {
+        if (ad.ready) return true;
+        Gpu& gp = G[0];
+        CK(cudaSetDevice(gp.dev));
+        for (const Layer& l : L) ad.blob = std::max(ad.blob, l.blob);
+        CK(cudaStreamCreateWithFlags(&ad.st, cudaStreamNonBlocking));
+        CK(cudaEventCreateWithFlags(&ad.ev_main, cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&ad.ev_done, cudaEventDisableTiming));
+        CK(cudaHostAlloc((void**) &ad.stage, (size_t) ad.max_round * ad.blob, cudaHostAllocDefault));
+        ad.ready = true;
+        return true;
+    }
+    void adapt_count(const Layer& l, int T) {   // (a token window's routes of layer l, in h_ids)
+        if (!ad.on || T > W || l.mtp || l.il < 0 || l.il >= g.n_layer) return;
+        float* c = ad.cnt.data() + (size_t) l.il * g.n_expert;
+        const int* r = shost().h_ids;
+        for (int i = 0; i < T * g.n_used; ++i) c[r[i]] += 1.0f;
+    }
+    // a layer's slot table, and its eptr table where the arena lends (both on the stream, before the next window)
+    bool adapt_tables(Layer& l, Gpu& gp, std::string& err) {
+        CK(cudaMemcpyAsync(l.slot_d, l.slot_of.data(), sizeof(int) * g.n_expert, cudaMemcpyHostToDevice, gp.s));
+        if (l.aptr != nullptr) {
+            std::vector<unsigned long long> h((size_t) g.n_expert);
+            int n = 0;
+            for (int e = 0; e < g.n_expert; ++e) {
+                const int s = l.slot_of[(size_t) e];
+                h[(size_t) e] = s >= 0 ? (unsigned long long) (l.experts + (size_t) s * l.blob) : l.a_addr[(size_t) e];
+                n += s < 0 && l.a_addr[(size_t) e] != 0;
+            }
+            l.a_n = n;
+            CK(cudaMemcpyAsync(l.aptr, h.data(), sizeof(unsigned long long) * g.n_expert, cudaMemcpyHostToDevice, gp.s));
+        }
+        return true;
+    }
+    // the copies under way landed: the new experts the GPU's, the leaving ones' blobs their pinned copies
+    bool adapt_finish(std::string& err) {
+        if (ad.pend.empty()) return true;
+        Gpu& gp = G[0];
+        std::vector<char> touched(L.size(), 0);
+        for (size_t i = 0; i < ad.pend.size(); ++i) {
+            const Adapt::P& p = ad.pend[i];
+            Layer& l = L[(size_t) p.li];
+            l.slot_of[(size_t) p.in] = p.slot;
+            const int q = ps_swap(l.ps_of, l.ps_ex, p.out, p.in);
+            if (q >= 0) {
+                uint8_t* d = l.ps_mem + (size_t) q * l.blob;
+                std::memcpy(d, ad.stage + i * ad.blob, l.blob);
+                l.ps_ptr[(size_t) p.out] = d;
+                ad.ps_dirty[(size_t) p.li] = 1;
+            }
+            l.ps_ptr[(size_t) p.in] = nullptr;
+            touched[(size_t) p.li] = 1;
+        }
+        for (size_t li = 0; li < L.size(); ++li)
+            if (touched[li] && !adapt_tables(L[li], gp, err)) return false;
+        ad.fills += (long long) ad.pend.size();
+        ad.pend.clear();
+        return true;
+    }
+    // before a prompt chunk, idle() or a slot move: the copies waited for and the prompt's pass maps uploaded
+    bool adapt_drain(std::string& err) {
+        if (!ad.on || !ad.ready) return true;
+        if (!ad.pend.empty()) {
+            const double t0 = now_s();
+            CK(cudaEventSynchronize(ad.ev_done));
+            ad.wait_s += now_s() - t0;
+            if (!adapt_finish(err)) return false;
+        }
+        for (size_t li = 0; li < L.size(); ++li)
+            if (ad.ps_dirty[li]) {
+                if (!ps_upload(L[li], G[0], err)) return false;
+                ad.ps_dirty[li] = 0;
+            }
+        return true;
+    }
+    // at a token window's start
+    bool adapt_step(std::string& err) {
+        if (!ad.on) return true;
+        const double t0 = now_s();
+        if (!ad.pend.empty()) {
+            const cudaError_t q = cudaEventQuery(ad.ev_done);
+            if (q == cudaErrorNotReady) {
+                ++ad.waits;
+                return true;
+            }
+            CK(q);
+            if (!adapt_finish(err)) return false;
+        }
+        if (++ad.windows % ad.every != 0) return true;
+        if (!adapt_ready(err)) return false;
+        struct Sw {
+            float gain;
+            int li, in, out;
+        };
+        std::vector<Sw> plan;
+        std::vector<int> res, cpu;
+        for (size_t li = 0; li < L.size(); ++li) {
+            Layer& l = L[li];
+            if (!(l.partial() && l.tpm < 0 && l.ps_np > 0) || l.il >= g.n_layer) continue;
+            float* c = ad.cnt.data() + (size_t) l.il * g.n_expert;
+            res.clear();
+            cpu.clear();
+            for (int e = 0; e < g.n_expert; ++e) {
+                c[e] *= ad.decay;
+                if (l.slot_of[(size_t) e] >= 0) res.push_back(e);
+                else if (c[e] >= ad.min_cnt && l.ps_of[(size_t) e] >= 0 && l.ps_ptr[(size_t) e] != nullptr) cpu.push_back(e);
+            }
+            if (cpu.empty() || res.empty()) continue;
+            const int k = std::min<int>({ad.per_layer, (int) cpu.size(), (int) res.size()});
+            std::partial_sort(cpu.begin(), cpu.begin() + k, cpu.end(), [&](int a, int b) { return c[a] > c[b]; });
+            std::partial_sort(res.begin(), res.begin() + k, res.end(), [&](int a, int b) { return c[a] < c[b]; });
+            for (int i = 0; i < k; ++i) {
+                if (c[cpu[(size_t) i]] <= ad.lead * c[res[(size_t) i]]) break;
+                plan.push_back({c[cpu[(size_t) i]] - c[res[(size_t) i]], (int) li, cpu[(size_t) i], res[(size_t) i]});
+            }
+        }
+        if (plan.empty()) {
+            ad.host_s += now_s() - t0;
+            return true;
+        }
+        std::sort(plan.begin(), plan.end(), [](const Sw& a, const Sw& b) { return a.gain > b.gain; });
+        if ((int) plan.size() > ad.max_round) plan.resize((size_t) ad.max_round);
+        Gpu& gp = G[0];
+        CK(cudaSetDevice(gp.dev));
+        std::vector<char> touched(L.size(), 0);
+        for (const Sw& s : plan) {
+            Layer& l = L[(size_t) s.li];
+            const int slot = l.slot_of[(size_t) s.out];
+            l.slot_of[(size_t) s.out] = -1;   // (the lane's from the next window on)
+            ad.pend.push_back({s.li, s.in, s.out, slot});
+            touched[(size_t) s.li] = 1;
+        }
+        for (size_t li = 0; li < L.size(); ++li)
+            if (touched[li] && !adapt_tables(L[li], gp, err)) return false;
+        CK(cudaEventRecord(ad.ev_main, gp.s));   // (every window before reads its slot no more after this)
+        CK(cudaStreamWaitEvent(ad.st, ad.ev_main, 0));
+        for (size_t i = 0; i < ad.pend.size(); ++i) {
+            const Adapt::P& p = ad.pend[i];
+            Layer& l = L[(size_t) p.li];
+            uint8_t* slotp = l.experts + (size_t) p.slot * l.blob;
+            CK(cudaMemcpyAsync(ad.stage + i * ad.blob, slotp, l.blob, cudaMemcpyDeviceToHost, ad.st));
+            CK(cudaMemcpyAsync(slotp, l.ps_ptr[(size_t) p.in], l.tr[2] + l.cex.d_stride, cudaMemcpyHostToDevice, ad.st));
+        }
+        CK(cudaEventRecord(ad.ev_done, ad.st));
+        ++ad.rounds;
+        ad.host_s += now_s() - t0;
+        return true;
+    }
+    void adapt_report() const {
+        if (!ad.on) return;
+        std::fprintf(stderr, "maya-hy4: HY4_ADAPT: %lld experts moved into VRAM in %lld rounds; host %.1f ms, %lld windows "
+                     "found the copies under way, %.1f ms waited for them\n", ad.fills, ad.rounds, ad.host_s * 1e3,
+                     ad.waits, ad.wait_s * 1e3);
+    }
     // the arena back as allocated (a prompt chunk, a picture): the lent experts the lane's again - the tables alone
     bool arena_take(std::string& err) {
         ar.tried = false;
@@ -8267,6 +8626,7 @@ struct Model::Impl {
     }
     // a token window's routes of layer l (in h_ids) kept aside until its kept rows are known (hot_settle)
     void hot_count(const Layer& l, int T) {
+        adapt_count(l, T);
         if (!hot.rec || l.mtp || l.il < 0 || l.il >= g.n_layer || T > W || T != hot.pend_T) return;
         std::copy(shost().h_ids, shost().h_ids + (size_t) T * g.n_used, hot.pend.begin() + (size_t) l.il * W * g.n_used);
         hot.pend_on[(size_t) l.il] = 1;
@@ -9019,6 +9379,7 @@ struct Model::Impl {
             }
             bool sh_early = false;   // (the shared expert's down already queued - one GPU's token windows, below)
             bool routed_early = false;
+            unsigned dbv = 0;   // (HY4_DOORBELL: this layer's flag value - 0, the lane's work on this thread)
             const bool hs_q8 = hs_l && T <= W && (lat & 127) == 0 && (nu & 3) == 0;
             if (hs_l) {   // (helper split: dispatch routing + lat to peer GPU now, run shared expert in parallel)
                 if (T <= W) {
@@ -9068,7 +9429,8 @@ struct Model::Impl {
                 CK(cudaMemcpyAsync(S.h_w, gp.rw, sizeof(float) * T * nu, cudaMemcpyDeviceToHost, s));
                 CK(cudaMemcpyAsync(S.h_lat, gp.lat, sizeof(float) * T * lat, cudaMemcpyDeviceToHost, s));
                 if (fxl) CK(cudaMemcpyAsync(h_who, gp.fxs.who, sizeof(int) * T * nu, cudaMemcpyDeviceToHost, s));
-                CK(cudaEventRecord(gp.ev, s));
+                const bool dbl = db.on && T <= W && !fxl && l.tpm < 0 && t_pp_stage == 0;
+                CK(cudaEventRecord(dbl ? db.ev[(size_t) (&l - L.data())] : gp.ev, s));
                 if (T <= W && !forked && !pforked)
                     ok = ok && mm_multi(gp, {{&l.sh_gate, gp.gu, (size_t) sf}, {&l.sh_up, gp.gu + (size_t) T * sf,
                                                                                 (size_t) sf}}, gp.xf, E, T, xf_pre);
@@ -9093,7 +9455,13 @@ struct Model::Impl {
                     routed_early = true;
                 }
                 k::submit(s);   // (AMD under Windows: the copies and the shared expert started now, not at the wait)
+                if (dbl) {   // (HY4_DOORBELL: the worker waits for the routes and runs the lane; this thread goes on)
+                    dbv = ++db.v;
+                    if (dbv == 0) dbv = ++db.v;
+                    db_push((int) (&l - L.data()), T, dbv);
+                }
                 const double tw = now_s();
+                if (!dbl)
                 // (a token's copies are there within a millisecond or two: polled that long - a thread that sleeps on
                 //  the event comes back late on some hosts, and the lane's threads wait for it - then, a prompt
                 //  chunk's long wait, asleep on the event.  HY4_EV_POLL_US: the polled time, 0 = asleep at once)
@@ -9107,6 +9475,7 @@ struct Model::Impl {
                     break;
                 }
                 if (prof) prof_acc[T > W ? " lane: wait for the routes (prompt)" : " lane: wait for the routes (token)"] += now_s() - tw;
+                if (T <= W && !dbl) tk.wait_s += now_s() - tw;
             }
             const int* slot = lane_on || hs_l || l.tpm >= 0 ? l.slot_d : nullptr;
             bool streamed = false, lat_pre = false;   // (lat_pre: the experts' sum wrote latout's int8 rows)
@@ -9192,10 +9561,13 @@ struct Model::Impl {
                 ok = ok && routed_token(l, gp, T, ap ? nullptr : slot, gp.latout, ap, nullptr,
                                         l.tpm >= 0 && model_sum && !lane_on ? &lat_pre : nullptr, forked);
             }
-            if (lane_on && !streamed) {   // (the GPU's experts run meanwhile)
+            if (dbv != 0) {   // (HY4_DOORBELL: the GPU waits for the worker's flag and adds the lane's rows)
+                lat_pre = k::wait_pull_add(db.flag, dbv, db.cpo, gp.latout, (size_t) T * lat, s,
+                                           q8o(f8 && l.rup.k == lat, gp.xq, gp.xd));
+            } else if (lane_on && !streamed) {   // (the GPU's experts run meanwhile)
                 k::submit(s);   // (AMD under Windows: they would sit in the queue until the next wait - after the lane's)
                 count_routes(l.il, T);
-                if (hot.rec) hot_count(l, T);   // (HY4_HOT: a token window of a forward)
+                if (hot.rec || ad.on) hot_count(l, T);   // (HY4_HOT: a token window of a forward; HY4_ADAPT's counts)
                 S.lane_entries.clear();
                 for (int t = 0; t < T; ++t)
                     for (int j = 0; j < nu; ++j) {
@@ -9216,6 +9588,7 @@ struct Model::Impl {
                     }
                     const double ms = (now_s() - tc) * 1e3;
                     sst().cpu_ms += ms;
+                    if (T <= W) tk.lane_s += ms * 1e-3, ++tk.lane_calls;
                     if (prof) prof_acc[T > W ? " lane: the CPU's experts (prompt)" : " lane: the CPU's experts (token)"] += ms * 1e-3;
                     if (T > W && S.route_side == 0) route_add(l, 0, ms * 1e-3, S.route_amount);   // (the route's turns)
                     S.route_side = -1;
@@ -11010,6 +11383,9 @@ struct Model::Impl {
                 return false;
             }
         }
+        // (HY4_DOORBELL: this thread asleep until the worker has run the window's lane layers - a thread spinning
+        //  in the GPU wait below would take a core from the lane's)
+        if (T <= W) db_quiesce();
         if (!head_tail(ids, T, p0, want, logits_out, err)) {
             hs_stop(false);
             return false;
@@ -12346,10 +12722,19 @@ struct Model::Impl {
 
 Model::Model() : m(new Impl) {}
 Model::~Model() {
+    if (m) m->db_stop();
     if (m && m->hot.on && m->hot.rounds > 0)
         std::fprintf(stderr, "maya-hy4: HY4_HOT: %lld swaps in %lld rounds, %.2f s; the generated tokens' routes of the "
                      "CPU-lane layers %.1f%% in VRAM\n", (long long) m->hot.swaps, (long long) m->hot.rounds,
                      m->hot.swap_s, m->hot.picks ? 100.0 * (double) m->hot.hits / (double) m->hot.picks : 0.0);
+    if (m) m->adapt_report();
+    if (m && std::getenv("HY4_TOKPROF") && m->tk.windows > 0) {
+        const double f = 1e3 / (double) m->tk.windows;
+        std::fprintf(stderr, "maya-hy4: HY4_TOKPROF %lld token windows (%.2f rows each): %.2f ms each - waiting for the "
+                     "routes (the GPU) %.2f, the CPU lane %.2f (%lld calls), the rest %.2f\n", m->tk.windows,
+                     (double) m->tk.rows / (double) m->tk.windows, m->tk.wall_s * f, m->tk.wait_s * f, m->tk.lane_s * f,
+                     m->tk.lane_calls, (m->tk.wall_s - m->tk.wait_s - m->tk.lane_s) * f);
+    }
     if (m) m->tp_report();
     if (m) m->lh_report();
     if (m) m->ev_report();
@@ -12802,7 +13187,8 @@ bool Model::load(const Options& o, std::string& err) {
     m->info.push_back(buf);
     return measure() && measure_pc() && m->snap_setup(err) &&
            m->pp_init(err) &&    // (HY4_PP: gates, buffers and INFO line - after the warm-up)
-           m->arena_init(err);   // (HY4_ARENA_LEND: after every measurement, the drafter's and the fetch's verdicts)
+           m->arena_init(err) &&   // (HY4_ARENA_LEND: after every measurement, the drafter's and the fetch's verdicts)
+           (m->adapt_init(), true) && m->db_init(err);
 }
 
 bool Model::resumable(int64_t pos) const {
@@ -13166,6 +13552,15 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks,
 }
 
 bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits_out, std::string& err) {
+    struct TkGuard {   // (HY4_TOKPROF's wall time of a token window)
+        Impl::TokProf& t;
+        int n;
+        double t0;
+        ~TkGuard() {
+            if (n <= W) t.wall_s += now_s() - t0, ++t.windows, t.rows += n;
+        }
+    } tk_guard{m->tk, n, now_s()};
+    m->db_quiesce();   // (HY4_DOORBELL: the windows before settled - their routes counted)
     if (n <= 0) {
         err = "an empty forward";
         return false;
@@ -13195,6 +13590,7 @@ bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits
         static const int mid_n = std::getenv("HY4_HOT_MID") ? std::atoi(std::getenv("HY4_HOT_MID")) : 0;
         static const int mid_sw = std::getenv("HY4_HOT_MID_SWAPS") ? std::atoi(std::getenv("HY4_HOT_MID_SWAPS")) : 512;
         if (mid_n > 0 && n <= W && m->hot.win_tokens >= mid_n) {
+            if (!m->adapt_drain(err)) return false;
             const int64_t sw0 = m->hot.swaps;
             const double s0 = m->hot.swap_s;
             if (!m->hot_rebalance(std::min(mid_sw, m->hot.max_swaps), err)) return false;
@@ -13215,6 +13611,8 @@ bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits
             m->hot.pend_T = n;
         }
     }
+    // (HY4_ADAPT: a token window moves experts beside it; a prompt chunk waits for the copies under way)
+    if (n <= W ? !m->adapt_step(err) : !m->adapt_drain(err)) return false;
     m->ring_lo = ring_lo_at(pos0, m->ring_lo, m->end, m->ring);   // (#1091)
     snap_drop(m->snaps, pos0);   // (restore points past pos0 are another sequence's)
     m->tokens.resize((size_t) pos0);
@@ -13261,6 +13659,8 @@ void Model::answered(int64_t end) {
 }
 void Model::idle() {
     std::string err;
+    m->db_quiesce();
+    if (!m->adapt_drain(err)) std::fprintf(stderr, "maya-hy4: HY4_ADAPT: %s\n", err.c_str());
     if (m->hot.on && !m->hot.quiet && !m->hot_rebalance(m->hot.max_swaps, err))
         std::fprintf(stderr, "maya-hy4: HY4_HOT: %s\n", err.c_str());
     // (HY4_KV_GROW: the cache's room past the conversation and kGrowRoom more positions lent to experts)
