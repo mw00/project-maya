@@ -2681,6 +2681,17 @@ bool Glm5Model::fast_helper_setup(std::string& err) {
         for (const auto& R : F->rc) tier_bytes += (size_t) R.n * R.stride;
         requested = std::max(requested, tier_bytes);
     }
+    // a layer split's parts reserve the helper in turn: an equal share of what is left, or the first takes it all
+    if (n_parts_ > 1 && !F->helper.integrated()) {
+        int cur = 0;
+        size_t free_b = 0, total_b = 0;
+        cudaGetDevice(&cur);
+        cudaSetDevice(device);
+        cudaMemGetInfo(&free_b, &total_b);
+        cudaSetDevice(cur);
+        const size_t head = (size_t) 512 << 20;
+        requested = std::min(requested, (free_b > head ? free_b - head : 0) / (size_t) (n_parts_ - part_));
+    }
     if (!F->helper.reserve(F->n_keys, requested, err)) return false;
     std::stable_sort(ranked.begin(), ranked.end(), [&](int a, int b) { return F->usage[(size_t) a] > F->usage[(size_t) b]; });
     int resident = 0;
@@ -8512,6 +8523,7 @@ bool Glm5Model::fast_mtp(int64_t p, int32_t next_tok, std::string& err, int step
         err = "glm mtp: no draft block on this half";
         return false;
     }
+    if (F->prof_on) F->mark("mtp_gap");   // since the card's last mark: its wait for the draft to be asked for
     const auto& Ly = F->L[(size_t) il];
     const int E = g.n_embd;
     static const bool full_head = [] {
@@ -9475,6 +9487,7 @@ bool Glm5Model::spec_tail(Glm5Model* head, int64_t p, std::string& err) {
             gf::argmax(m->sc_ + m->sc_logits, g.n_vocab, FL->tok, FL->cs);
             cudaMemcpyAsync(FL->tok_h, FL->tok, sizeof(int), cudaMemcpyDeviceToHost, FL->cs);
         }
+        if (FL->prof_on) FL->mark("out_head");
         cudaEventRecord(FL->ev_done, FL->cs);
     };
     if (split_next_) {
@@ -9656,6 +9669,7 @@ bool Glm5Model::spec_tail_back(Glm5Model* head, int64_t p, std::string& err) {
     m->dump_logits(m->sc_ + m->sc_logits, 1, FL->cs);
     gf::argmax(m->sc_ + m->sc_logits, g.n_vocab, FL->tok, FL->cs);
     cudaMemcpyAsync(FL->tok_h, FL->tok, sizeof(int), cudaMemcpyDeviceToHost, FL->cs);
+    if (FL->prof_on) FL->mark("out_head");   // output norm, the head over the vocabulary, argmax
     cudaEventRecord(FL->ev_done, FL->cs);
     if (sprof) {
         cudaEventRecord(m->spec_ev_[1], FL->cs);
@@ -9904,6 +9918,7 @@ bool Glm5Model::decode_spec(maya::kernels::SamplerParams& sp, int64_t max_new, c
     const bool early = glmspec::spec_draft_early();
     // MAYA_GLM_SPEC_PROF=1: host time per phase of a step (debug)
     static const bool sprof = getenv("MAYA_GLM_SPEC_PROF") != nullptr;
+    std::vector<std::pair<cudaEvent_t, cudaEvent_t>> mtp_ev;   // the draft's time on its card
     double tp[6] = {0, 0, 0, 0, 0, 0};
     int64_t np = 0;
     auto tnow = std::chrono::steady_clock::now();
@@ -9985,24 +10000,43 @@ bool Glm5Model::decode_spec(maya::kernels::SamplerParams& sp, int64_t max_new, c
             // the redo's hop record has to be the one in place already.  (MAYA_GLM_SPEC_CANCEL: the head's
             // speculative pass stops at its next layer, its states are restored behind it and the redo goes in now -
             // the head redoes q+2 while the tail drafts)
-            if (wrong) {
-                if (cancel) {
-                    *(volatile int*) fast_->spec_live_h = 0;
-                    std::atomic_thread_fence(std::memory_order_seq_cst);
-                    kda_all(true);
-                } else {
-                    kda_all(true);
-                }
-                stall.phase("the head's redo");
-                if (!spec_head(q + 2, y2, err)) { ok = false; break; }
-                lap(2);
+            // MAYA_GLM_SPEC_DRAFT_FIRST=1: the draft's enqueue goes before the redo's.  The redo syncs and enqueues the
+            // head parts only and the draft the tail's last card only; both still precede the tail's q+2 pass
+            static const bool draft_first = maya::platform::env_switch("MAYA_GLM_SPEC_DRAFT_FIRST");
+            if (wrong && cancel) {   // (stop the head's wrong pass at once, whichever goes first)
+                *(volatile int*) fast_->spec_live_h = 0;
+                std::atomic_thread_fence(std::memory_order_seq_cst);
             }
+            const auto redo = [&]() -> bool {
+                if (!wrong) return true;
+                kda_all(true);
+                stall.phase("the head's redo");
+                if (!spec_head(q + 2, y2, err)) return false;
+                lap(2);
+                return true;
+            };
+            if (!draft_first && !redo()) { ok = false; break; }
             // (2) the draft for q+3 from (h_{q+1}, y2) is enqueued BEFORE the tail's q+2 pass: the drafter reads the
             //     tail's head_x for position q+1, which the q+2 pass's own head would overwrite once its kernels run
             //     (stream order).  The host waits for it after enqueuing the tail's pass below.
             int64_t dp = q + 1;
             cudaSetDevice(TL->dev_);
+            std::pair<cudaEvent_t, cudaEvent_t> mev{};
+            if (sprof) {
+                cudaSetDevice(TL->dev_);
+                cudaEventCreate(&mev.first);
+                cudaEventCreate(&mev.second);
+                cudaEventRecord(mev.first, TL->fast_->cs);
+            }
             if (!TL->fast_mtp(dp, y2, err)) { ok = false; break; }
+            if (sprof) {
+                cudaEventRecord(mev.second, TL->fast_->cs);
+                mtp_ev.push_back(mev);
+            }
+            if (draft_first) {
+                if (!redo()) { ok = false; break; }
+                cudaSetDevice(TL->dev_);
+            }
             // (4) the tail's next position goes in first: it waits for the head's hop on the device and starts its
             //     layers while the host waits for the draft (and the head group's next enqueue)
             stall.phase("the tail's next position");
@@ -10049,6 +10083,17 @@ bool Glm5Model::decode_spec(maya::kernels::SamplerParams& sp, int64_t max_new, c
     // pos_ exactly, so a snapshot taken now (the server's PAUSE) continues the sequence; a reset or a restore after
     // this overwrites them anyway
     if (ok && !kda_all(true)) ok = false;
+    if (!mtp_ev.empty()) {   // (the streams are drained above)
+        double sum = 0.0;
+        for (auto& e : mtp_ev) {
+            float ms = 0.0f;
+            if (cudaEventElapsedTime(&ms, e.first, e.second) == cudaSuccess) sum += ms;
+            cudaEventDestroy(e.first);
+            cudaEventDestroy(e.second);
+        }
+        std::fprintf(stderr, "glm spec prof draft: %zu drafts, %.2f ms each on CUDA%d\n", mtp_ev.size(),
+                     sum / (double) mtp_ev.size(), TL->dev_);
+    }
     if (sprof && np > 0) {
         std::fprintf(stderr, "glm spec prof (%lld steps, ms/step%s): wait tail token %.2f | draft %.2f | redo %.2f | "
                              "enqueue tail %.2f | enqueue head %.2f | emit %.2f\n", (long long) np,

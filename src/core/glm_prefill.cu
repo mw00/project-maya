@@ -159,6 +159,17 @@ constexpr size_t kMmqSlab = (size_t) 16 << 20;
 // prestaging (PrefillState::pbuf): the buffer's slots on one GPU, the chunk from which it is carved, and the fewest
 // predicted rows an expert is prestaged for (below that it may not be routed at all)
 constexpr int kPreSlots = 160, kPreMinRows = 4;
+// MAYA_GLM_PRESTAGE_MIN_T=<tokens>: the shortest chunk that carves and fills the prestage buffer (default kPreMinT).
+// The loan is sized as before (for the largest chunk, buffer included): a shorter chunk's layout fits inside it.
+static int pre_min_t() {
+    static const int t = [] {
+        const char* v = getenv("MAYA_GLM_PRESTAGE_MIN_T");
+        const int n = v != nullptr ? std::max(1, std::atoi(v)) : maya::core::kPreMinT;
+        if (v != nullptr) std::fprintf(stderr, "glm prefill: prestaging from chunks of %d tokens (MAYA_GLM_PRESTAGE_MIN_T)\n", n);
+        return n;
+    }();
+    return t;
+}
 // kSplitAutoChunk: the chunk a split's parts pipeline when --prefill is auto (prefill_setup), kSplitSlowChunk
 // theirs behind a host link slower than kSlowLinkGBs (prefill_link)
 constexpr int kSplitAutoChunk = 1024;
@@ -169,7 +180,10 @@ static bool pascal_prompt_tuning() {
     static const bool on = [] {
         int n = 0;
         if (cudaGetDeviceCount(&n) != cudaSuccess || n <= 0) return false;
+        const char* h = getenv("MAYA_GLM_EXPERT_HELPER");   // the expert helper runs no prompt path: not asked
+        const int helper = h != nullptr ? std::atoi(h) : -1;
         for (int d = 0; d < n; ++d) {
+            if (d == helper && h != nullptr && h[0] != 'l') continue;
             int major = 0, minor = 0;
             cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d);
             cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, d);
@@ -1999,7 +2013,7 @@ bool Glm5Model::prefill_carve(int Tn, int64_t end) {
 #else
     constexpr bool skip_pbuf = false;
 #endif
-    S->pbuf = S->pbuf_bytes && Tn >= kPreMinT && !skip_pbuf ? c.take<uint8_t>(S->pbuf_bytes) : nullptr;   // (a short prompt: none)
+    S->pbuf = S->pbuf_bytes && Tn >= pre_min_t() && !skip_pbuf ? c.take<uint8_t>(S->pbuf_bytes) : nullptr;   // (a short prompt: none)
     Carve a{S->arena};
     S->R = a.take<float>(T * 4 * E);
     S->x = a.take<float>(T * E);
@@ -3182,7 +3196,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         S->pre_layer = -1;
         S->pre_e.clear();
         if (link_pf_for(il)) return;
-        if (S->pbuf == nullptr || T < kPreMinT || il >= l1_ || !F->L[(size_t) il].moe || F->layer_rc[(size_t) il] < 0 ||
+        if (S->pbuf == nullptr || T < pre_min_t() || il >= l1_ || !F->L[(size_t) il].moe || F->layer_rc[(size_t) il] < 0 ||
             (tail_skip && il == g.n_layers - 1))   // the skipped terminal FFN reads no experts
             return;
         const auto& Ly = F->L[(size_t) il];
