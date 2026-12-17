@@ -22,6 +22,8 @@ struct DecodeHooks {
     std::function<bool(int32_t token)> emit;
     // the tokens still allowed (max_new - produced): a round drafts at most this many minus one
     std::function<int64_t()> left;
+    // optional: a verify window offered `drafted` drafts and kept `accepted` of them (the DONE line's counts)
+    std::function<void(int drafted, int accepted)> drafts;
 };
 
 // the draft length a round uses, from what the drafts of each depth were worth (accepted share, the measured time

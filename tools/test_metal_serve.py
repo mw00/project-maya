@@ -50,6 +50,8 @@ def main() -> int:
     assert "stop" in e.flags and "pause" in e.flags, e.flags
     ref, done = e.gen(30, PROMPT)
     assert len(ref) == 30 and done[5] == "length", done
+    kept, offered = int(done[6]), int(done[7])   # the drafts DONE counts (MTP / DFlash2 verify windows)
+    assert 0 <= kept <= offered, f"DONE counts {kept} drafts kept of {offered} offered"
 
     # PAUSE after 6 tokens: cancel, then the follow-up continues from the kept state and writes the same tokens
     part, done = e.gen(30, PROMPT, pause_after=6)
@@ -64,10 +66,12 @@ def main() -> int:
     a, _ = e.gen(20, PROMPT, "temperature=0.8 top_k=40 seed=7")
     b, _ = e.gen(20, PROMPT, "temperature=0.8 top_k=40 seed=7 spec=1")
     assert a == b, "seeded sampling differs between two requests (or with spec=1)"
-    g, _ = e.gen(20, PROMPT, "spec=1")
+    g, done = e.gen(20, PROMPT, "spec=1")
     assert g == ref[:20], "spec=1 changed the greedy tokens"
+    assert done[6] == "0" and done[7] == "0", f"spec=1 (no drafting) counted drafts: {done}"
     e.close()
-    print(f"test_metal_serve: PASS (pause reuse {reuse} tokens, {len(ref)} greedy and {len(a)} seeded tokens)")
+    print(f"test_metal_serve: PASS (pause reuse {reuse} tokens, {len(ref)} greedy and {len(a)} seeded tokens; "
+          f"drafts {kept} kept of {offered})")
     return 0
 
 
