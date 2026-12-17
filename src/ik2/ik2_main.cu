@@ -14486,7 +14486,8 @@ int main(int argc, char** argv) {
         const std::string kv = getenv("IK2_KV");
         if (kv == "f16" || kv == "fp16") g_kv_fp8 = false;
         else if (kv == "fp8" || kv == "e4m3") g_kv_fp8 = true;
-        else die("unknown IK2_KV=" + kv + " (expected fp8 or f16)");
+        else if (kv == "i8" || kv == "int8") g_kv_fp8 = true, k::kv_i8_set(true);   // (the 1-byte path, int8 codes)
+        else die("unknown IK2_KV=" + kv + " (expected fp8, i8 or f16)");
     }
     if (getenv("IK2_TRACE") && *getenv("IK2_TRACE")) {
         g_trace = std::fopen(getenv("IK2_TRACE"), "wb");
@@ -14747,6 +14748,8 @@ int main(int argc, char** argv) {
     if (c.D != 128 || c.H % c.KV || c.C % 64 || c.F % 64) die("unexpected shapes");
     exl3_open(S, model, c.C, c.F, c.E, c.n_layer);   // (an EXL3 quant: its experts' tensors, read in place)
     if (g_x3.on && n_gpu != 1) die("an EXL3 quant's experts: one GPU so far (--gpus 1)");
+    if (k::kv_i8() && (n_gpu != 1 || g_par > 1 || !draft_path.empty() || g_lookup))
+        die("IK2_KV=i8: one GPU, no --parallel and no drafting so far (IK2_KV=fp8 there)");
     g_x3pf.on = g_x3.on && !(getenv("IK2_X3_PF") && !std::atoi(getenv("IK2_X3_PF")));
     const int n_sliding = (int) std::count(c.sliding.begin(), c.sliding.end(), true);
     std::printf("maya-ik2: %d layers (%d sliding), %d experts (%d a token), width %d, vocab %d; %zu shards\n",
@@ -15546,6 +15549,7 @@ int main(int argc, char** argv) {
         use_dev(Ly.dev);
         Vi.kv_cap = Ly.sliding ? std::min(ctx, c.window + std::max(chunk, ik2::draft::kBlock)) : ctx;
         const bool kv_host = v < (int) g_kv_host.size() && g_kv_host[v];
+        if ((kv_host || v == g_kv_swing) && k::kv_i8()) die("IK2_KV=i8 with KV streaming: not covered (IK2_KV=fp8)");
         if (kv_host || v == g_kv_swing) {   // (KV streaming: pinned host RAM, mapped for the GPU)
             const size_t b = (size_t) Vi.kv_cap * KD * (g_kv_fp8 ? 1 : 2);
             void *hk = nullptr, *hv = nullptr, *dk = nullptr, *dv = nullptr;
@@ -15575,6 +15579,11 @@ int main(int argc, char** argv) {
                     CU(cudaEventCreateWithFlags(&g_ring_done[s], cudaEventDisableTiming));
                 }
             }
+        } else if (g_kv_fp8 && k::kv_i8()) {   // (int8: each base's FP16 scales, one a 64 values, just below it)
+            const size_t n = (size_t) Vi.kv_cap * KD, sc = ((n / 64) * 2 + 255) & ~(size_t) 255;
+            uint8_t* base = dalloc<uint8_t>(2 * (sc + n));
+            Vi.kc8 = base + sc;
+            Vi.vc8 = base + sc + n + sc;
         } else if (g_kv_fp8) {
             // (a visit's K and V in one allocation, V after K: the driver rounds every allocation up to its own
             //  granule - 2 MiB on NVIDIA - and a sliding visit's 3 MiB twice was 8 MiB of VRAM, 80 MiB a model)
@@ -15615,7 +15624,8 @@ int main(int argc, char** argv) {
     {
         size_t kv_bytes = 0;
         for (const auto& Vi : M.V) kv_bytes += (size_t) Vi.kv_cap * KD * (g_kv_fp8 ? 1 : 2) * 2;
-        std::printf("kv cache: %s (%.2f GiB across %d layer%s)\n", g_kv_fp8 ? "FP8 E4M3" : "FP16",
+        std::printf("kv cache: %s (%.2f GiB across %d layer%s)\n",
+                    g_kv_fp8 ? (k::kv_i8() ? "int8, an FP16 scale a 64 values" : "FP8 E4M3") : "FP16",
                     kv_bytes / 1073741824.0, c.n_visit, c.n_pass > 1 ? " visits" : "s");
         std::fflush(stdout);
     }

@@ -715,6 +715,12 @@ constexpr int exl3_type(bool down, int k2, int cb) { return kEXL3 + (down ? 128 
 constexpr bool exl3_is_down(int type) { return ((type - kEXL3) & 128) != 0; }
 constexpr int exl3_k2(int type) { return ((type - kEXL3) & 127) >> 2; }
 constexpr int exl3_cb(int type) { return (type - kEXL3) & 3; }
+/// The int8 K / V cache (IK2_KV=i8, NVIDIA): the FP8 entry points' 1-byte caches as int8 codes, a FP16 scale per 64
+/// values below the cache's base (group i at ((half*) base)[-1 - i], i = byte offset / 64) - the caller allocates
+/// that room before each K and V base.  Covered: prep_qkv_r_fp8 / _at / _block, attn_decode_mma_fp8 (not Volta),
+/// unpack_kv_fp8_to_f16; the other FP8 entry points stop with a message.
+void kv_i8_set(bool on);
+bool kv_i8();
 /// The model's C and F, which the EXL3 types' sizes are of: set once before they are used (false: this build has no
 /// EXL3 kernels, or the shapes are not whole 128-blocks).
 bool exl3_setup(int C, int F);
