@@ -799,6 +799,33 @@ if(MAYA_BUILD_TESTS)
   # no GPU, #1091)
   add_executable(hy4_ring_test tests/hy4_ring_test.cpp)
   add_test(NAME hy4_ring_test COMMAND hy4_ring_test)
+  # maya-hy4's SQLite KV prefix-tree ledger (src/hy4/hy4_kv_index.hpp + hy4_kv_codec.hpp; no GPU):
+  # strict-prefix parents, upward-only touch, leaf-first LRU, bad-block/blob expiry, GC and
+  # missing-index expiry.  The test includes the headers by relative path and links sqlite3 directly.
+  add_executable(hy4_kv_index_test tests/hy4_kv_index_test.cpp)
+  target_link_libraries(hy4_kv_index_test PRIVATE sqlite3)
+  add_test(NAME hy4_kv_index_test COMMAND hy4_kv_index_test)
+  # maya-hy4's content-addressed KV store: per-(16K block, kind) shards, parallel writes,
+  # lazy catalog, XXH3-verified materialize and index-backed cap (src/hy4/hy4_kv_store.hpp;
+  # no GPU).  The test includes the headers by relative path and links sqlite3 directly.
+  add_executable(hy4_kv_store_test tests/hy4_kv_store_test.cpp)
+  target_link_libraries(hy4_kv_store_test PRIVATE sqlite3)
+  add_test(NAME hy4_kv_store_test COMMAND hy4_kv_store_test)
+  # B3a payload layer: LayerViews + SegmentCodec::pack/unpack round-trip (CPU-only, header-only codec):
+  # all six kinds, 16B alignment, content-id determinism, malformed view rejection.
+  add_executable(hy4_kv_codec_test tests/hy4_kv_codec_test.cpp)
+  add_test(NAME hy4_kv_codec_test COMMAND hy4_kv_codec_test)
+  # D1 PoC host codec: nvfp4/rq4 4-bit latent quantization, E2M1/E4M3 + Lloyd-Max
+  # codebooks, H256 self-inverse rotation and the Hy4 r*w prefix step (header-only,
+  # pure host, nothing included by the engine; no GPU / no SQLite).
+  add_executable(hy4_kv_quant_test tests/hy4_kv_quant_test.cpp)
+  add_test(NAME hy4_kv_quant_test COMMAND hy4_kv_quant_test)
+
+  # B3b admit arbitration: strict prefix / picture (start,hash) clamp / ring_holds and the
+  # fact that SQLite parent is never a hit criterion (src/hy4/hy4_model.hpp; no GPU).
+  add_executable(hy4_admit_test tests/hy4_admit_test.cpp)
+  add_test(NAME hy4_admit_test COMMAND hy4_admit_test)
+
   # maya-hy4's HY4_PSTREAM: the passes, the order their copies and kernels are queued in, the swaps (src/hy4/hy4_pstream.hpp;
   # no GPU)
   add_executable(hy4_pstream_test tests/hy4_pstream_test.cpp)
@@ -1756,8 +1783,11 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
       endif()
       target_include_directories(maya-hy4 PRIVATE ${_maya_gpu_include_directories} include src/hy4 src/mm3
                                                   third_party/ggml)
+      # maya-hy4's SQLite KV prefix-tree ledger (src/hy4/hy4_kv_index.hpp): libsqlite3 is now linked.
+      # The new headers use the system <xxhash.h> (XXH_INLINE_ALL) and are not included by this
+      # engine yet, so no src/ling include is added here; adding one would recompile every source.
       target_link_libraries(maya-hy4 PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target} ${_maya_gpu_blas_target}
-                                             Threads::Threads)
+                                             Threads::Threads sqlite3)
       # (DS4_IQ_MIN_FORMS: on AMD the K-quants' minimum term rounded one way in the token and the window kernels -
       #  ds4_iq.cu's kMinG ..; a verify window's rows are then the rows the tokens get one at a time)
       target_compile_definitions(maya-hy4 PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)

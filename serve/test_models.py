@@ -622,8 +622,8 @@ class Settings(unittest.TestCase):
         self.assertEqual(M.family({"exe": "C:/b/maya-hy4.exe", "args": ["--pack", "/p"]}), "hy4")   # (no installer)
         self.assertEqual(M.settings_of(cfg), {"context": 32768, "gpus": [0, 1], "env": {}, "ablate": False,
                                               "images": False, "draft": "none", "tp": "auto", "cpu_threads": 12,
-                                              "reserve_gb": 0.5, "prefill_chunk": 256, "kv": "auto"})
-        self.assertEqual(M.choices(cfg), {"draft": ["none"], "images": False,
+                                              "reserve_gb": 0.5, "prefill_chunk": 256, "kv": "auto", "parallel": 1})
+        self.assertEqual(M.choices(cfg), {"draft": ["none"], "images": False, "parallel": list(range(1, 9)),
                                           "ablate": {"available": False, "why": "not available for this model"}})
         self.assertEqual(M.quant_label(cfg, Path("maya-hy4-flash-maya-xs.json")), "Maya-XS")
         before = list(cfg["args"])
@@ -653,13 +653,17 @@ class Settings(unittest.TestCase):
         self.assertEqual([x for x in q8["args"] if x not in ("--kv", "q8")], before)
         self.assertEqual(M.apply(M.apply(q8, {"draft": "none"}), {})["args"], q8["args"])   # (drafting: rows kept)
         self.assertEqual(M.apply(q8, {"kv": "auto"})["args"], before)
+        # Answers at once (--parallel): now offered on hy4 - written where it changes, max-context is per conversation
+        par = M.apply(cfg, {"parallel": 4})
+        self.assertEqual((M.flag(par["args"], "--parallel"), M.settings_of(par)["parallel"]), ("4", 4))
+        self.assertEqual(M.apply(cfg, M.settings_of(cfg))["args"], before)   # (parallel 1 writes no flag)
         f16 = {**cfg, "args": before + ["--kv", "f16"]}
         self.assertEqual(M.flag(M.apply(f16, M.settings_of(f16))["args"], "--kv"), "f16")
         for bad in ("f16", "int8"):
             with self.assertRaisesRegex(ValueError, "KV cache: auto or 8-bit"):
                 M.apply(cfg, {"kv": bad})
         # what the engine does not have yet: a plain no, nothing written
-        for key, value, why in (("parallel", 2, "one request at a time"), ("draft", "mtp", "this pack has no MTP block"),
+        for key, value, why in (("draft", "mtp", "this pack has no MTP block"),
                                 ("images", True, "this pack has no vision tower"), ("kv_cache", "fp8", "auto or 8-bit"),
                                 ("kv_streaming", True, "KV streaming: .* by itself"),
                                 ("kv_resident", 8192, "KV streaming: .* by itself"),

@@ -89,7 +89,8 @@ DS4_KEYS = ("context", "images", "gpus", "reserve_mib", "env", "parallel", "draf
 MM3_KEYS = ("context", "images", "gpus", "env", "parallel", "draft", "tp", "kv_cache", "kv_streaming", "kv_resident",
             "cpu_threads", "reserve_gb", "prefill_chunk", "cache_gb", "dspark_conf")
 QWEN_KEYS = ("context", "images", "gpus", "reserve_mib", "env", "draft", "expert_cache", "prefill", "kv", "ram_gb")
-HY4_KEYS = ("context", "images", "gpus", "env", "draft", "tp", "reserve_gb", "prefill_chunk", "cpu_threads", "kv")
+HY4_KEYS = ("context", "images", "gpus", "env", "draft", "tp", "reserve_gb", "prefill_chunk", "cpu_threads", "kv",
+            "parallel")
 HY4_KV_BYTES = 13 * (2 * (512 + 64) + 128 * 4 // 4)   # (maya.py's: its cache a context token, on each GPU of a group)
 HY4_Q4_CONTEXTS = [32768, 65536, 131072, 262144]   # AngelSlim's Q4_K_M: the setup's choices for it (maya.py's HY4_Q4_CONTEXTS)
 # (... and its longer ones, up to the model's 1M, where the cache in the engine's smaller rows is at most this share of
@@ -100,9 +101,8 @@ HY4_KV_Q8_BYTES = 13 * (512 + 512 // 32 * 2 + 64 * 2 + 128 * 2 // 4)
 HY4_STREAM_RAM_BYTES = {"f16": 13 * (512 + 64) * 2, "q8": 13 * (512 + 512 // 32 * 2 + 64 * 2)}
 # what maya-hy4 does not have yet, said in plain words when a client asks for it (apply; each one's "off" - HY4_OFF,
 # or nothing - is taken as it is: the page sends back what it was shown)
-HY4_OFF = {"parallel": 1, "kv_streaming": False}
-HY4_NOT_YET = {"parallel": "Answers at once: Hy4-Flash answers one request at a time for now",
-               "kv_cache": "KV cache: Hy4-Flash's cache rows are auto or 8-bit (its setting kv)",
+HY4_OFF = {"kv_streaming": False}
+HY4_NOT_YET = {"kv_cache": "KV cache: Hy4-Flash's cache rows are auto or 8-bit (its setting kv)",
                "kv_streaming": "KV streaming: Hy4-Flash's engine turns it on by itself where the context needs it",
                "kv_resident": "KV streaming: Hy4-Flash's engine turns it on by itself where the context needs it"}
 # Inkling-2-Mini (maya-ik2): its settings, and what its engine does not have yet - said in
@@ -627,7 +627,8 @@ def _choices(cfg: dict) -> dict:
     if family(cfg) == "hy4":                           # (images: the pack's mmproj file)
         # (auto: the engine measures once on this PC which decodes fastest - no drafting or a drafter the pack holds)
         drafters = (["mtp"] if hy4_has_mtp(cfg) else []) + (["dfly2"] if hy4_has_dfly2(cfg) else [])
-        return {"draft": (["auto"] if drafters else []) + drafters + ["none"], "images": hy4_has_vision(cfg)}
+        return {"draft": (["auto"] if drafters else []) + drafters + ["none"], "images": hy4_has_vision(cfg),
+                "parallel": list(range(1, 9))}
     if family(cfg) == "ling":
         args = cfg.get("args") or []
         return {"draft": ["on", "none"], "images": bool(flag(args, "--mmproj")), "kv": ["f16", "q8"]}
@@ -692,6 +693,7 @@ def settings_of(cfg: dict) -> dict:
                    draft=hy4_draft_of(args),
                    tp="auto" if tp == "auto" else _int(tp, "auto"), reserve_gb=_float(flag(args, "--reserve-gb")),
                    prefill_chunk=_int(flag(args, "--chunk")), cpu_threads=_int(flag(args, "--cpu-threads")),
+                   parallel=_int(flag(args, "--parallel"), 1),
                    kv=flag(args, "--kv", "auto"))     # (the latent cache's rows: auto, the engine's default)
         return out
     if family(cfg) == "ling":                          # (maya-ling's own defaults where the config names none)
@@ -997,6 +999,10 @@ def apply(cfg: dict, settings: dict) -> dict:
         args = set_flag(args, "--chunk", ch) if ch is not None else drop_flag(args, "--chunk")
         ct = _num(s, "cpu_threads", 1, 512, "CPU threads")
         args = set_flag(args, "--cpu-threads", ct) if ct is not None else drop_flag(args, "--cpu-threads")
+        # (--parallel: n conversations at once - a cache each; max-context is per conversation.  DFly2 drafting stays on
+        #  while it is above 1.  written where it changes)
+        par = _num(s, "parallel", 1, 8, "Answers at once", none_ok=False)
+        args = set_flag(args, "--parallel", par) if par > 1 or "--parallel" in args else args
         # (the latent cache's rows: auto - the engine's default, F16 where they fit - writes no flag; 8-bit rows (the
         #  setup's opt-in faster drafting: the DFly2 drafter's room on a small card; slightly different wording than
         #  the default) --kv q8; a config's own --kv f16 stays offered as it is)

@@ -20,7 +20,8 @@ struct Card {
     double vram, dense, kv, vis;   // (vis: the largest picture's room; a smaller one's: 0.25 * vis + 0.75 * vis * n / kMax)
     std::string tried;
     double room(long long n) const { return n >= kMax ? vis : 0.25 * vis + 0.75 * vis * (double) n / (double) kMax; }
-    bool operator()(bool q8, double r) {
+    bool operator()(hy4::kv_quant::KvFmt fmt, double r) {
+        const bool q8 = fmt == hy4::kv_quant::KvFmt::Q8;
         tried += q8 ? 'q' : 'f';
         tried += r == 0 ? '-' : r >= vis ? 'V' : 'v';
         return dense + (q8 ? 0.58 * kv : kv) + r <= vram;
@@ -28,8 +29,9 @@ struct Card {
 };
 
 // (n_min == kMax: no smaller picture - the order of the six steps alone)
+hy4::kv_quant::KvFmt fmt_of(int kv) { return kv == 1 ? hy4::kv_quant::KvFmt::Q8 : hy4::kv_quant::KvFmt::F16; }
 hy4::KvPick pick(Card& c, int kv, bool vision, bool vision_auto, long long n_min = kMax) {
-    return hy4::kv_pick(c, kv == 1, kv < 0, vision, vision_auto, kMax, n_min, [&](long long n) { return c.room(n); });
+    return hy4::kv_pick(c, fmt_of(kv), kv < 0, vision, vision_auto, kMax, n_min, [&](long long n) { return c.room(n); });
 }
 
 }  // namespace
@@ -132,7 +134,7 @@ int main() {
         CHECK(hy4::vision_keep(0.8, 0.9) == 0.0 && hy4::vision_keep(0.8, 0.8) == 0.0);
         CHECK(hy4::vision_keep(0.75, 0.5) == 0.25 && hy4::vision_keep(0.8, 0.0) == 0.8);
         auto lent = [](Card& c, double lend, int kv, bool vision_auto) {
-            return hy4::kv_pick(c, kv == 1, kv < 0, true, vision_auto, kMax, 1024,
+            return hy4::kv_pick(c, fmt_of(kv), kv < 0, true, vision_auto, kMax, 1024,
                                 [&](long long n) { return hy4::vision_keep(c.room(n), lend); });
         };
         Card a{7.0, 6.0, 1.0, 0.8, ""};   // (no room for a picture beside F16 rows: before, pictures off - 8-bit rows)

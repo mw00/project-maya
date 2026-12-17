@@ -11,14 +11,86 @@
 // over F16 weight bands, ds4_iq's expert sets); each token sees what the GGUF's reference graph (hy_v4_flash) gives it.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "hy4_vision.hpp"
 
 namespace hy4 {
+
+namespace kv_codec { struct Hy4Expect; }   // hy4_kv_codec.hpp, included by hy4_model.cu only
+
+// (B3b) Pure admit primitives.  Host-side and CUDA-free so the candidate rules can be
+// unit-tested without a model; hy4_main.cpp's admit_prefix() is the only runtime caller.
+// In particular SQLite's `kv_ckpt.parent` is NOT an input here: it is a disk ledger for
+// eviction / GC / touch only and never answers "how much of this request is a hit".
+namespace admit {
+
+struct PicRef {
+    int64_t start = 0;   // position of the picture's first image token
+    uint64_t hash = 0;   // FNV-1a of its size and pixels
+};
+
+// The longest strict token prefix of `cand` in `ids`, clamped back to the start of the
+// first picture present on only one side (the old serve()/Slots::take scan).  A prompt's
+// last token is always read again, so the ceiling is n_ids - 1: equal-length sequences
+// are deliberately NOT a prefix.
+inline size_t prefix_with_pics(const int32_t* ids, size_t n_ids,
+                               const int32_t* cand, size_t n_cand,
+                               const std::vector<PicRef>& want,
+                               const std::vector<PicRef>& have) {
+    if (n_ids == 0 || n_cand == 0) return 0;
+    const size_t lim = std::min(n_cand, n_ids - 1);
+    size_t c = 0;
+    while (c < lim && ids[c] == cand[c]) ++c;
+    for (const PicRef& q : have)
+        if (q.start >= 0 && (size_t) q.start < c &&
+            std::none_of(want.begin(), want.end(), [&](const PicRef& x) {
+                return x.start == q.start && x.hash == q.hash; }))
+            c = (size_t) q.start;
+    for (const PicRef& x : want)
+        if (x.start >= 0 && (size_t) x.start < c &&
+            std::none_of(have.begin(), have.end(), [&](const PicRef& q) {
+                return q.start == x.start && q.hash == x.hash; }))
+            c = (size_t) x.start;
+    return c;
+}
+
+struct CatalogCandidate {
+    std::string rid;
+    std::vector<int32_t> tokens;
+    std::vector<PicRef> pics;
+};
+struct CatalogChoice {
+    int index = -1;   // -1: no admissible checkpoint
+    size_t len = 0;
+};
+
+// Pick the longest disk checkpoint that is a strict, picture-clamped token prefix and
+// ends exactly at the shared point.  `match == tokens.size()` is the ring_holds rule:
+// kv_store_save writes only at a 16K boundary, with a ring window that makes that end
+// resumable, so no earlier position inside a checkpoint can be resumed without a copy.
+// Ties keep the first (deterministic); SQLite parent is never consulted.
+inline CatalogChoice pick_catalog(const int32_t* ids, size_t n_ids,
+                                  const std::vector<PicRef>& want,
+                                  const std::vector<CatalogCandidate>& cands) {
+    CatalogChoice best;
+    for (size_t i = 0; i < cands.size(); ++i) {
+        const CatalogCandidate& c = cands[i];
+        if (c.tokens.empty() || c.tokens.size() >= n_ids) continue;   // strict prefix
+        const size_t m = prefix_with_pics(ids, n_ids, c.tokens.data(), c.tokens.size(), want, c.pics);
+        if (m != c.tokens.size()) continue;   // ring_holds: resume only at the ckpt's end
+        if (m <= best.len) continue;
+        best = {(int) i, m};
+    }
+    return best;
+}
+
+}  // namespace admit
 
 struct Options {
     std::string pack;
@@ -49,10 +121,13 @@ struct Options {
                                   // in pinned host memory, so a prompt that leaves the sequence where the rings no
                                   // longer reach reads from the last point before the split instead of from 0 (0: none)
     std::vector<int> layer_split; // the first layer of each GPU after the first (empty: fill each GPU in turn)
-    int kv = -1;                  // the latent cache's rows: 0 F16, 1 8-bit (the latent int8 in blocks of 32 with F16
-                                  // scales, the rotated part F16; the indexer's rows F16: about 58% of the VRAM), -1
-                                  // auto - F16 where the context fits in VRAM with it, 8-bit rows where it fits
-                                  // only with them (any layout: one GPU, the layer split, tensor parallel)
+    int kv = -1;                  // the latent cache's rows, the hy4::kv_quant::KvFmt code: 0 F16, 1 Q8 (the latent
+                                   // int8 in blocks of 32 with F16 scales, the rotated part F16; the indexer's rows F16:
+                                   // about 58% of the VRAM), 2 NVFP4, 3 RQ4 (D2a: format/row-width framework only - the
+                                   // kernels cannot read them yet, so an explicit 2/3 is refused by Model::load),
+                                   // -1 auto - F16 where the context fits in VRAM with it, then Q8 where it fits only
+                                   // with them (the 4-bit candidates follow Q8 but D2a's auto skips them; any layout:
+                                   // one GPU, the layer split, tensor parallel)
     int kv_streaming = -1;        // KV streaming: 0 off, 1 on, -1 auto (the default) - on where the context does not
                                   // fit in the VRAM without it (after 8-bit rows and no picture's room: a start that
                                   // failed before), or, with HY4_KV_MORE=1 (opt-in), where it gives every layer more
@@ -80,6 +155,8 @@ struct Options {
     bool trial = false;           // a drafting trial's load (--drafting auto / on, hy4_main.cpp): the plan, the weights
                                   // and the caches as a start with this drafter has them - no warm-up, no measuring,
                                   // no 4-bit copies, no GPU fetch, nothing written (memory files, profile, room report)
+    int parallel = 1;             // --parallel N: N conversations at once (1: the single-conversation serve loop, byte
+                                  // identical to before).  max_ctx is per conversation; the VRAM plan reserves N caches.
     bool verbose = false;
 };
 
@@ -170,6 +247,58 @@ public:
     /// (KV streaming and KV spill: the rows by position as well - from pinned memory and the drive, back into both)
     uint64_t slot_save(const std::vector<int>& toks, int64_t keep, std::vector<uint8_t>& out, std::string& err);
     bool slot_load(const uint8_t* data, size_t bytes, std::vector<int>& toks, int64_t& keep, std::string& err);
+
+    /// (B3a, opt-in: MAYA_HY4_KV_STORE=1) The SQLite KV store's payload layer.  Both
+    /// methods are inert unless the env is on, and nothing calls them yet (the
+    /// admit arbiter is the next stage), so a default start is byte-identical.
+    /// No seq_bind / SessionState / multi-slot / DFly snapshot code is touched.
+    ///
+    /// The store is a cold prefix cache at 16K-token boundaries: kv_store_save
+    /// serialises the conversation through slot_save's *existing* row readers
+    /// (host_rows / get_rows, including KV streaming and spill), cuts the result
+    /// into one (lat / pool / ivg / hring) blob per block with SegmentCodec::pack,
+    /// and hands already-packed bytes to kv_store::save + upsert_index.  Ring
+    /// tails (SWA latent, ivg, hring) live in the last block only.  kv_store_restore
+    /// reads the catalog and materializes the blobs, unpacks them into host views,
+    /// then rebuilds a slot_save-format buffer and feeds it to slot_load - so the
+    /// scatter into the live caches goes through slot_load's stream_rows / put_rows
+    /// (tags, hi, spill) and never writes VRAM directly.
+    static bool kv_store_enabled();
+    /// The content fingerprint for a save/restore: slot_identity() plus the live
+    /// geometry (n_layer / kv_lora / rope / ix_dim / ix_kpool / n_swa / max_ctx /
+    /// kv_fmt / kv_rb / pool_b / ring / hring_bytes).  Mismatches fail by content id.
+    kv_codec::Hy4Expect kv_store_expect() const;
+    /// `tokens` must be a 16K-aligned prefix of the caches' own conversation.
+    /// `rid_out`, when given, receives the checkpoint id for a later restore.
+    bool kv_store_save(const std::string& root, const std::vector<int32_t>& tokens,
+                       const std::vector<std::pair<int64_t, uint64_t>>& pics,
+                       const kv_codec::Hy4Expect& ex, std::string& err,
+                       std::string* rid_out = nullptr);
+    /// Restore a materialized checkpoint into the live caches.  The caller
+    /// (admit, next stage) supplies `rid` from a strict-prefix match; this method
+    /// re-checks the catalog, verifies every shard, and fails safely (the store
+    /// expires a bad blob's checkpoint chain) before writing anything.
+    bool kv_store_restore(const std::string& root, const std::string& rid,
+                          const kv_codec::Hy4Expect& ex, std::string& err);
+    /// (B3b, opt-in: MAYA_HY4_KV_STORE=1) RAM weak ("latent-only") checkpoints, one queue
+    /// per conversation slot.  A weak checkpoint records tokens / pictures / lineage
+    /// (slot, epoch) / the ring descriptor only - it copies NO latent rows - so it may be
+    /// taken at every segment boundary, prompt boundary and finish tail cheaply.  It is
+    /// usable only while the live per-slot rings still hold the window before its point
+    /// (the same test as resumable()) and the slot's epoch has not changed (a store/snap
+    /// restore rewrites rows and bumps it).  Both methods are inert with the env off, so
+    /// the single- and multi-slot paths stay byte-identical by default.
+    /// `finish` marks a finish tail (otherwise the caller is taking a segment/prompt
+    /// boundary); pictures are stored as (start, hash) and clamped to `tokens.size()`.
+    void weak_capture(const std::vector<int32_t>& tokens,
+                      const std::vector<std::pair<int64_t, uint64_t>>& pics, bool finish);
+    /// Longest same-lineage, still-resumable checkpoint that is a strict, picture-clamped
+    /// prefix of ids[0..n_ids).  0: none.  On a hit, same-lineage longer successors are
+    /// invalidated (their rows will be overwritten by the suffix's prefill - Ling P0-3).
+    /// Rejects points before the last restore: that restore wrote only ONE hring row.
+    size_t weak_admit(const int32_t* ids, size_t n_ids,
+                      const std::vector<std::pair<int64_t, uint64_t>>& pics);
+
     /// The engine and the model a slot is for: the version, the geometry, the rows' format, the MTP block, the pack's
     /// files and sizes (a slot of another is refused)
     std::string slot_identity() const;
@@ -179,6 +308,17 @@ public:
     int64_t ring_rows() const;
     /// The positions processed so far (the next forward's pos0 when continuing)
     int64_t end() const;
+
+    /// --parallel N (Options::parallel): the number of independent conversation slots.  1 is the original single
+    /// conversation engine - every allocation and code path is byte-identical to before.
+    int n_seq() const;
+    /// Bind conversation slot s in [0, n_seq()), swapping its caches and session state into the live engine.  A no-op
+    /// when there is one slot or s is already bound.  Call between forwards/drafts, never from inside one: the DFly2
+    /// picked-keys snapshot and the trunk's latent caches follow the bound slot.
+    void seq_bind(int s);
+    /// (--parallel N) Settle every GPU stream in flight.  The multi loop calls it between slots so one conversation's
+    /// async logits copies / position scratch cannot be overwritten by the next one's forward.  A no-op with one slot.
+    void sync_all();
 
     int vocab() const;
     /// Row r of the last forward's logits: its largest value's index (of equals the lowest - the host's argmax), found
@@ -221,6 +361,9 @@ public:
     const char* vision_room() const;
     size_t vision_room_bytes() const;
     void vision_reads(long long& lent, long long& own) const;
+    /// Rows are F32 [tokens(width,height)][n_embd].  The picture's FNV-1a (the same hash hy4_main.cpp's Pic.hash
+    /// computes) is derived inside encode_image, so callers pass no hash and need no change: a host LRU keyed by it
+    /// (MAYA_HY4_VISION_CACHE_MB, default 256, 0 off) can return the rows without re-running the vision tower.
     bool encode_image(const uint8_t* rgb, int width, int height, std::vector<float>& rows, std::string& err);
     void set_images(std::vector<Image> images);
 

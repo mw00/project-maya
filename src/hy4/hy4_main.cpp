@@ -3,7 +3,7 @@
 //   maya-hy4 --pack <model>/maya-hy4 --serve [--gpus 0,1,...] [--max-context N] [--chunk N] [--eos id,id,...]
 //            [--drafting auto|on|off|mtp|dfly2 | --mtp | --dfly2 [--draft N] [--draft-floor P]] [--vram-experts F]
 //            [--cpu-threads N] [--profile F] [--profile-out F]
-//            [--tp N|auto] [--main-gpu I] [--vision on|off] [--kv auto|f16|q8]
+//            [--tp N|auto] [--main-gpu I] [--vision on|off] [--kv auto|f16|q8|nvfp4|rq4]
 //            [--kv-streaming on|off|auto] [--kv-resident N] [--kv-spill on|off|auto] [--kv-spill-dir D]
 //            [--room-report] [--gpu-fetch off|auto|gpu|lane|K]
 //
@@ -21,7 +21,9 @@
 // rotated part's 64 F16 (672 bytes a row against 1152), the indexer's per-position and pooled rows F16 (the reference's
 // own cache type) - about 58% of the VRAM a position; auto (the default) takes F16 wherever the context fits in VRAM
 // with it and the 8-bit rows where it fits only with them - on one GPU, the layer split and tensor parallel (every
-// member holding the whole cache) alike; an INFO line says so.
+// member holding the whole cache) alike; an INFO line says so.  (D2a) nvfp4 / rq4 carry the 4-bit row format's codes
+// (400B a row at 512 + 64) but their read / write kernels are not wired yet: an explicit one is refused at load with
+// "nvfp4/rq4 kernel support pending (D2b)"; auto queues them after q8 but skips them until then.
 // The routed experts that do not fit in VRAM (or beyond --vram-experts, the share of each layer's kept there) run on
 // the CPU lane from the model's file, --cpu-threads workers (default: a physical core each but the first); a prompt's
 // chunk sends them to the GPU instead where this PC's PCIe is measured faster than its CPU.  --profile: an expert
@@ -106,6 +108,8 @@
 #include <thread>
 
 #include "hy4_kernels.cuh"
+#include "hy4_kv_codec.hpp"
+#include "hy4_kv_store.hpp"
 #include "hy4_lane.hpp"
 #include "hy4_model.hpp"
 #include "hy4_pack.hpp"
@@ -417,6 +421,31 @@ struct Lines {
     std::deque<std::string> q;
     bool eof = false;
     std::atomic<bool> stop{false}, wrap{false};
+    // (--parallel: STOP <rid> / PAUSE <rid> are per conversation; the two atomics above stay the single-conversation
+    //  path and are untouched by a tagged line's bookkeeping)
+    std::mutex rid_mu;
+    std::vector<int> stop_rids, pause_rids;
+    void note_stop(int rid) {
+        if (rid <= 0) return;
+        std::lock_guard<std::mutex> lk(rid_mu);
+        stop_rids.push_back(rid);
+    }
+    void note_pause(int rid) {
+        if (rid <= 0) return;
+        std::lock_guard<std::mutex> lk(rid_mu);
+        pause_rids.push_back(rid);
+    }
+    bool asked_stop(int rid) {
+        std::lock_guard<std::mutex> lk(rid_mu);
+        return std::find(stop_rids.begin(), stop_rids.end(), rid) != stop_rids.end();
+    }
+    bool take_pause(int rid) {   // (a PAUSE is one-shot: the server sends it once per slice)
+        std::lock_guard<std::mutex> lk(rid_mu);
+        const auto it = std::find(pause_rids.begin(), pause_rids.end(), rid);
+        if (it == pause_rids.end()) return false;
+        pause_rids.erase(it);
+        return true;
+    }
     void start() {
         std::thread([this] {
             std::string buf;
@@ -430,8 +459,16 @@ struct Lines {
                     buf.erase(0, nl + 1);
                     if (!l.empty() && l.back() == '\r') l.pop_back();
                     if (l == "STOP" || l.rfind("STOP ", 0) == 0) {
-                        stop.store(true);
+                        stop.store(true);   // (as before: the single conversation)
+                        if (l.size() > 5) note_stop(std::atoi(l.c_str() + 5));
                         continue;
+                    }
+                    if (l.rfind("PAUSE ", 0) == 0) {   // (multi's PAUSE <rid>; a bare PAUSE / PAUSE keep stay as before)
+                        const int prid = std::atoi(l.c_str() + 6);
+                        if (prid > 0) {
+                            note_pause(prid);
+                            continue;
+                        }
                     }
                     if (l == "WRAP") {
                         wrap.store(true);
@@ -450,6 +487,13 @@ struct Lines {
     bool next(std::string& out) {
         std::unique_lock<std::mutex> lk(mu);
         cv.wait(lk, [&] { return !q.empty() || eof; });
+        if (q.empty()) return false;
+        out = std::move(q.front());
+        q.pop_front();
+        return true;
+    }
+    bool try_next(std::string& out) {   // (multi: drain the input without blocking)
+        std::lock_guard<std::mutex> lk(mu);
         if (q.empty()) return false;
         out = std::move(q.front());
         q.pop_front();
@@ -485,6 +529,7 @@ bool parse_gen(const std::string& line, Req& r) {
         else if (k == "think_end") r.think_end = std::atoi(v.c_str());
         else if (k == "spec") r.spec = std::atoi(v.c_str()) != 0;
         else if (k == "dspark_conf" || k == "spec_min_p") r.conf = std::strtof(v.c_str(), nullptr);
+        else if (k == "rid") r.rid = std::atoi(v.c_str());   // (--parallel: the server tags GEN with rid=<id>)
         // (keys this engine does not use are taken and ignored)
     }
     return !r.ids.empty();
@@ -740,6 +785,136 @@ struct Held {
     long long start;
     uint64_t hash;
 };
+// ---- B3b: the single admit arbiter + the store's save trigger --------------------
+// Everything here is inert unless MAYA_HY4_KV_STORE=1: with the env off admit_prefix
+// is exactly the old "from" scan / "from = 0" and every save/capture helper returns
+// at once, so the single- and multi-slot paths stay byte-identical.
+
+// The store's root: beside the pack by default, MAYA_HY4_KV_STORE_DIR overrides.
+static std::string kv_store_root(const std::string& pack) {
+    const char* d = std::getenv("MAYA_HY4_KV_STORE_DIR");
+    return d && *d ? std::string(d) : (std::filesystem::path(pack) / "kv-store").string();
+}
+
+static std::vector<hy4::admit::PicRef> held_refs(const std::vector<Held>& v) {
+    std::vector<hy4::admit::PicRef> r;
+    r.reserve(v.size());
+    for (const Held& h : v) r.push_back({h.start, h.hash});
+    return r;
+}
+static std::vector<hy4::admit::PicRef> pic_refs(const std::vector<Pic>& v) {
+    std::vector<hy4::admit::PicRef> r;
+    r.reserve(v.size());
+    for (const Pic& p : v) r.push_back({p.start, p.hash});
+    return r;
+}
+
+// The one place that decides a request's shared start, used by serve() and by the
+// multi loop.  Priority: live current session (including that session's latent-only
+// RAM checkpoints) -> disk store catalog -> hy4_snap restore point.  Picture
+// (start, hash) clamping applies to every candidate and is done first; equal length
+// is never a prefix; the SQLite kv_ckpt.parent is a disk eviction/GC ledger and is
+// NEVER a hit criterion.  A disk hit is materialized through kv_store_restore (which
+// goes through slot_load / stream_rows, never a bare VRAM write) and sets `from` to
+// the checkpoint's own length.
+static size_t admit_prefix(hy4::Model& m, const std::vector<int>& ids,
+                           const std::vector<Pic>& pics,
+                           const std::vector<int>& state, const std::vector<Held>& held,
+                           const std::string& pack, std::string& err) {
+    const std::vector<hy4::admit::PicRef> want = pic_refs(pics);
+    // 1. the live conversation (the original from scan, picture clamp included)
+    size_t from = hy4::admit::prefix_with_pics(ids.data(), ids.size(), state.data(), state.size(),
+                                               want, held_refs(held));
+    bool restored = false;
+    if (hy4::Model::kv_store_enabled()) {
+        std::vector<std::pair<int64_t, uint64_t>> store_pics;
+        for (const auto& p : want) store_pics.push_back({p.start, p.hash});
+        const size_t weak = m.weak_admit(ids.data(), ids.size(), store_pics);
+        if (weak > from) from = weak;
+
+        // 2. the disk catalog.  pick_catalog enforces strict prefix, picture clamp
+        //    and ring_holds (match == checkpoint length); parent is not an input.
+        const std::string root = kv_store_root(pack);
+        std::vector<hy4::kv_store::CatalogEntry> cat;
+        std::vector<std::string> logs;
+        if (hy4::kv_store::load_catalog(root, cat, &logs)) {
+            std::vector<hy4::admit::CatalogCandidate> cands;
+            cands.reserve(cat.size());
+            for (const auto& c : cat) {
+                hy4::admit::CatalogCandidate x;
+                x.rid = c.rid;
+                x.tokens = c.tokens;
+                for (const auto& p : c.pics) x.pics.push_back({p.first, p.second});
+                cands.push_back(std::move(x));
+            }
+            const auto pick = hy4::admit::pick_catalog(ids.data(), ids.size(), want, cands);
+            if (pick.index >= 0 && (size_t) pick.len > from) {
+                std::string serr;
+                const hy4::kv_codec::Hy4Expect ex = m.kv_store_expect();
+                if (m.kv_store_restore(root, cands[(size_t) pick.index].rid, ex, serr)) {
+                    from = (size_t) pick.len;
+                    restored = true;
+                } else {
+                    std::fprintf(stderr, "maya hy4 kv store: restore %s: %s - ignored\n",
+                                 cands[(size_t) pick.index].rid.c_str(), serr.c_str());
+                }
+            }
+        }
+    }
+    // 3. the original hy4_snap restore point; skipped when a store hit already put a
+    //    longer prefix in the rings.
+    if (!restored && from > 0 && !m.resumable((int64_t) from)) {
+        const size_t shared = from;
+        const int64_t at = m.restore(ids.data(), (int64_t) shared, err);
+        from = at > 0 ? (size_t) at : 0;
+        if (at > 0)
+            std::fprintf(stderr, "maya hy4 serve: restore point %zu of %zu shared tokens\n", from, shared);
+        else if (!err.empty()) {
+            std::fprintf(stderr, "maya hy4 serve: restore point: %s - read from 0\n", err.c_str());
+            err.clear();
+        }
+    }
+    return from;
+}
+
+// A RAM weak point at the prompt boundary (latent-only: no row copy).
+static void kv_store_prompt_boundary(hy4::Model& m, const std::vector<int>& state,
+                                     const std::vector<Held>& held) {
+    if (!hy4::Model::kv_store_enabled() || state.empty()) return;
+    std::vector<int32_t> t(state.begin(), state.end());
+    std::vector<std::pair<int64_t, uint64_t>> p;
+    for (const Held& h : held)
+        if (h.start >= 0 && (size_t) h.start < t.size()) p.push_back({h.start, h.hash});
+    m.weak_capture(t, p, false);
+}
+
+// At the request's end: a finish-tail weak point and the largest 16K-aligned prefix
+// written to the store (store::save rejects a non-aligned tail, and a conversation
+// shorter than one segment never reaches this call).  `failed` skips a broken answer.
+static void kv_store_finish(hy4::Model& m, const std::string& pack,
+                            const std::vector<int>& state, const std::vector<Held>& held, bool failed) {
+    if (!hy4::Model::kv_store_enabled() || state.empty()) return;
+    std::vector<int32_t> all(state.begin(), state.end());
+    std::vector<std::pair<int64_t, uint64_t>> pics;
+    for (const Held& h : held)
+        if (h.start >= 0 && (size_t) h.start < all.size()) pics.push_back({h.start, h.hash});
+    if (!failed) m.weak_capture(all, pics, true);
+    const size_t seg = hy4::kv_store::segment_tokens_from_env();
+    const size_t n = all.size() - all.size() % seg;
+    if (failed || n == 0 || n < seg) return;
+    std::vector<int32_t> aligned(all.begin(), all.begin() + (long) n);
+    std::vector<std::pair<int64_t, uint64_t>> aligned_pics;
+    for (const auto& p : pics)
+        if ((size_t) p.first < n) aligned_pics.push_back(p);
+    std::string serr, rid;
+    const hy4::kv_codec::Hy4Expect ex = m.kv_store_expect();
+    if (m.kv_store_save(kv_store_root(pack), aligned, aligned_pics, ex, serr, &rid))
+        m.weak_capture(aligned, aligned_pics, false);   // segment boundary
+    else
+        std::fprintf(stderr, "maya hy4 kv store: save not written: %s\n", serr.c_str());
+}
+
+
 
 // Conversations kept aside (DeepSeek's #356, ported - maya-ds4's slot keep): when a request does not continue the
 // conversation in the caches, that one is set aside (Model::slot_save) and the kept one this prompt continues the
@@ -1222,34 +1397,18 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             continue;
         }
         const double t0 = now() * 1e3;
-        // the state's shared start (the prompt's last token is always read again: its logits are the first token's)
-        size_t from = 0;
-        while (from < state.size() && from + 1 < r.ids.size() && state[from] == r.ids[from]) ++from;
-        // (a picture before `from` in either the state or the request must be in both, at the same place)
-        for (const Held& q : held)
-            if (q.start < (long long) from &&
-                std::none_of(pics.begin(), pics.end(), [&](const Pic& x) { return x.start == q.start && x.hash == q.hash; }))
-                from = (size_t) q.start;
-        for (const Pic& x : pics)
-            if (x.start < (long long) from &&
-                std::none_of(held.begin(), held.end(), [&](const Held& q) { return x.start == q.start && x.hash == q.hash; }))
-                from = (size_t) x.start;
+        // The state's shared start (the prompt's last token is always read again: its logits are
+        // the first token's).  The raw live scan is needed for the SLOTS decision below;
+        // admit_prefix then makes the single, unified choice (live -> store -> snap).
+        const size_t live_from = hy4::admit::prefix_with_pics(
+            r.ids.data(), r.ids.size(), state.data(), state.size(), pic_refs(pics), held_refs(held));
         // (MAYA_HY4_SLOT_KEEP: a prompt that does not continue the caches' conversation sets it aside - before a restore
         //  point changes the rings -, and the kept one it continues the furthest - further than the caches' own or the
         //  restore point - is taken back: only its new tokens are read)
-        const bool slot_switch = slots.on && !(!state.empty() && from == state.size() && state.size() < r.ids.size());
+        const bool slot_switch =
+            slots.on && !(!state.empty() && live_from == state.size() && state.size() < r.ids.size());
         if (slot_switch) slots.put(state, held, dirty);
-        if (from > 0 && !m.resumable((int64_t) from)) {   // (the windows before it gone: a restore point, else from 0)
-            const size_t shared = from;
-            const int64_t at = m.restore(r.ids.data(), (int64_t) from, err);
-            from = at > 0 ? (size_t) at : 0;
-            if (at > 0)
-                std::fprintf(stderr, "maya hy4 serve: restore point %zu of %zu shared tokens\n", from, shared);
-            else if (!err.empty()) {
-                std::fprintf(stderr, "maya hy4 serve: restore point: %s - read from 0\n", err.c_str());
-                err.clear();
-            }
-        }
+        size_t from = admit_prefix(m, r.ids, pics, state, held, pack, err);
         if (slot_switch) {
             std::vector<Held> want;
             for (const Pic& x : pics) want.push_back({x.start, x.hash});
@@ -1258,7 +1417,11 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             if (back > 0) from = back;
             else if (lost) from = 0;
         }
-        state.resize(from);
+        // (B3b) With a live/snap prefix `state` already holds ids[0..from); with a
+        // store or weak hit it does not (an empty conversation, or another slot's),
+        // so fill it from the request instead of resizing to zeros.  Both forms give
+        // the same bytes as the original resize on the default path.
+        state.assign(r.ids.begin(), r.ids.begin() + (long) from);
         held.clear();
         {
             std::vector<hy4::Model::Image> rows;
@@ -1311,6 +1474,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             }
         }
         dirty = true;   // (the caches' conversation is a new one now)
+        kv_store_prompt_boundary(m, state, held);   // (B3b: RAM weak point, opt-in only)
         const double t1 = now() * 1e3;
         if (!ok) {
             std::printf("ERR %s\n", err.c_str());
@@ -1487,6 +1651,9 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         const double t2 = now() * 1e3;
         // (its last two: the routed experts the answer ran in VRAM, of all it ran - the web app's VRAM hit)
         const long long d_ex = (long long) m.stats().experts - ex0, d_cpu = (long long) m.stats().cpu_experts - cpu0;
+        // (B3b: finish-tail weak point + the largest 16K-aligned save; inert with the store off,
+        //  and before DONE so a completed request is what gets persisted)
+        kv_store_finish(m, pack, state, held, !fail.empty());
         std::printf("DONE %lld %zu %.1f %.1f %s %lld %lld %zu %lld %lld\n", produced, r.ids.size(), t1 - t0, t2 - t1,
                     finish, d_acc, d_off, from, std::max(0LL, d_ex - d_cpu), std::max(0LL, d_ex));
         std::fflush(stdout);
@@ -1506,6 +1673,477 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
                      t2 > t1 ? 1000.0 * (double) produced / (t2 - t1) : 0.0);
     }
     slots.finish(state, held, dirty);   // (QUIT: the kept conversations to the folder before the engine ends)
+    return 0;
+}
+
+// --parallel N: the multi-conversation serve loop.  Same request machinery as serve() above - that function's locals
+// are the fields of SlotRun here and every request line is tagged with rid - so the two are to be kept in step.  v1 is
+// a synchronous token-level rotation: a slot's prefill chunk and its draft -> verify -> accept round run to their own
+// logits pickup before another slot is bound, which is what the model's per-slot caches, DFly2 snap cursor and the
+// shared (un-copied) scratch require.  No SLOTS / HY4_HOT swaps / PP / restore / streaming here: those are global.
+int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0, int n_more, float sure,
+                    int need, const std::string& pack) {
+    const int N = m.n_seq();
+    const int V = m.vocab();
+    // (F) prefill slicing: 0 keeps the legacy whole-prompt prefill; >0 yields the round every slice tokens so a
+    //  long prompt cannot starve conversations that are already decoding.  Read once at startup, never in the loop.
+    const int prefill_slice = [] {
+        const char* e = std::getenv("MAYA_HY4_PREFILL_SLICE_TOK");
+        const int v = e && *e ? std::atoi(e) : 0;
+        return v > 0 ? v : 0;
+    }();
+    const bool slice_on = prefill_slice > 0;
+    // HY4_HOT_MULTI (opt-in, off by default): let the multi-conversation loop settle each finished slot's routes and
+    // rebalance experts at a round boundary (all streams drained), so the hot table learns across requests as it does
+    // in single-conversation serve(). Expert placement is global (KV stays per-slot), so a swap never mixes sessions;
+    // it can change the last-bit rounding of an in-flight answer, hence opt-in only.
+    const bool hot_multi = [] {
+        const char* e = std::getenv("HY4_HOT_MULTI");
+        return e && *e && std::atoi(e) != 0;
+    }();
+
+    struct SlotRun {
+        bool busy = false, begun = false, ended = false, cancel = false, ok = true;
+        Req r;
+        std::vector<Pic> pics;
+        std::vector<int> state;             // tokens in this slot's caches
+        std::vector<Held> held;             // pictures in this slot's caches
+        bool dirty = false;
+        size_t from = 0, a = 0;             // the prompt's shared start, and the prefill cursor
+        int phase = 0;                      // 0 prefill, 1 decode
+        double t0 = 0, t1 = 0, t2 = 0;
+        unsigned long long seq = 0;
+        std::mt19937_64 rng;
+        long long produced = 0;
+        const char* finish = "length";
+        bool in_think = false;
+        int tok = -1;
+        long long d_off = 0, d_acc = 0;
+        long long ex0 = 0, cpu0 = 0;
+        double eg0 = 0;
+        Extra extra;
+        std::vector<int> drafts;
+        std::vector<float> confs;
+        Weights wts;
+        std::vector<float> lg, lgw;         // per-slot pinned logits: taken before another slot is bound
+        bool lg_pin = false, lgw_pin = false;
+        bool alone = false;
+        size_t body = 0;
+        std::string err, fail;
+    };
+    // (the header is serve()'s, with READY declaring multi and pause; max_ctx is per conversation)
+    for (const auto& l : m.info_lines()) std::printf("NOTE %s\n", l.c_str());
+    const auto& st0 = m.stats();
+    std::printf("INFO engine=hy4 engine_kind=hy4 model=Hy4-flash ctx=%lld vram_gb=%.2f dspark=0 mtp=%d experts=%d "
+                "vram_slots=%d expert_slots=%d\n",
+                (long long) m.max_ctx(), st0.vram_gb, m.has_mtp() && n_draft > 0 ? 1 : 0, st0.experts_all,
+                st0.experts_vram, st0.experts_vram);
+    for (const auto& l : m.vram_lines()) std::printf("%s\n", l.c_str());
+    if (m.has_dfly2()) std::printf("INFO dfly2=%d draft=%d\n", n_draft > 0 ? 1 : 0, n_draft);
+    if (!m.room_report().empty()) std::printf("INFO %s\n", m.room_report().c_str());
+    if (const hy4::VisionGeo* vg = m.vision())
+        std::printf("INFO vision=hy4 image_token=%d image_start=%d image_end=%d vision_patch=%d vision_merge=%d "
+                    "vision_max_pixels=%d vision_min_pixels=%d vision_room=%s vision_room_mib=%zu\n", vg->image_token,
+                    vg->image_start, vg->image_end, vg->patch, vg->merge, vg->max_pixels, vg->min_pixels,
+                    m.vision_room(), m.vision_room_bytes() >> 20);
+    else
+        for (const auto& l : m.info_lines())
+            if (l.rfind("NOTE vision off", 0) == 0) { std::printf("INFO vision=off\n"); break; }
+    if (const int short_mib = m.late_check(true); short_mib > 0) std::printf("INFO reserve_short=%d\n", short_mib);
+    std::printf("INFO parallel=%d: %d independent conversations, token-level rotation\n", N, N);
+    if (hot_multi)
+        std::printf("INFO HY4_HOT: expert placement swaps at round boundaries with --parallel (HY4_HOT_MULTI=1)\n");
+    else
+        std::printf("INFO HY4_HOT: expert placement stays as loaded with --parallel (no swaps between conversations)\n");
+    std::printf("READY %lld stop pause multi=%d\n", (long long) m.max_ctx(), N);
+    std::fflush(stdout);
+    std::fprintf(stderr, "maya hy4 serve multi=%d: GEN <max_new> [rid=N keys] <ids>; GENI <max_new> [rid=N keys] <file> "
+                         "<ids>; STOP <rid>, PAUSE <rid>, QUIT\n", N);
+#if defined(SIGPIPE)
+    std::signal(SIGPIPE, SIG_IGN);
+#endif
+    Lines& in = *new Lines;   // (as in serve(): its reader thread outlives a torn-down stack Lines)
+    in.start();
+    static const bool last_alone = [] {
+        const char* e = std::getenv("HY4_LAST_ALONE");
+        return !(e && *e && std::atoi(e) == 0);
+    }();
+    std::vector<SlotRun> S((size_t) N);
+    for (SlotRun& R : S) {   // (pinned once, at their final address: a resize after pinning would move them)
+        R.lg.assign((size_t) V, 0.0f);
+        R.lg_pin = hy4::Model::pin(R.lg.data(), R.lg.size() * sizeof(float));
+        if (n_draft > 0 && m.has_draft()) {
+            R.lgw.assign((size_t) (n_draft + n_more + 1) * (size_t) V, 0.0f);
+            R.lgw_pin = hy4::Model::pin(R.lgw.data(), R.lgw.size() * sizeof(float));
+        }
+    }
+    struct Pending { Req r; std::vector<Pic> pics; };
+    std::deque<Pending> waiting;
+    unsigned long long counter = 0;
+    int prefill_active = -1, prefill_rr = 0;   // (F: one prefill slot per round, round-robin; unused with the switch off)
+    auto rid_of = [](const std::string& line) {
+        std::istringstream is(line);
+        for (std::string t; is >> t;)
+            if (t.rfind("rid=", 0) == 0) {
+                const int v = std::atoi(t.c_str() + 4);
+                return v > 0 ? v : 0;
+            }
+        return 0;
+    };
+    auto err_line = [](int rid, const char* msg) {
+        std::printf("ERR %d %s\n", rid, msg);
+        std::fflush(stdout);
+    };
+    auto done_cancel = [](int rid, size_t n_ids) {
+        std::printf("DONE %d 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", rid, n_ids);
+        std::fflush(stdout);
+    };
+    auto reset_slot = [](SlotRun& R) {   // (keeps the pinned logits, drops the conversation)
+        R.busy = R.begun = R.ended = R.cancel = R.ok = false;
+        R.r = Req();
+        R.pics.clear(); R.state.clear(); R.held.clear(); R.drafts.clear(); R.confs.clear();
+        R.dirty = false; R.from = R.a = 0; R.phase = 0; R.t0 = R.t1 = R.t2 = 0;
+        R.rng = std::mt19937_64(); R.produced = 0; R.finish = "length"; R.in_think = false; R.tok = -1;
+        R.d_off = R.d_acc = 0; R.ex0 = R.cpu0 = 0; R.eg0 = 0; R.extra = Extra();
+        R.err.clear(); R.fail.clear();
+    };
+    auto stat_line = [&](SlotRun& R) {   // (engine-wide STAT: no rid, as in serve())
+        const double ms = now() * 1e3 - R.t1;
+        const long long d_ex = (long long) m.stats().experts - R.ex0;
+        const long long d_cpu = (long long) m.stats().cpu_experts - R.cpu0;
+        const double d_eg = m.stats().engram_ms - R.eg0;
+        std::printf("STAT tok_s=%.2f ms_tok=%.2f vram_hit=%.4f cpu=%.3f", ms > 0 ? 1000.0 * (double) R.produced / ms : 0.0,
+                    R.produced > 0 ? ms / (double) R.produced : 0.0,
+                    d_ex > 0 ? 1.0 - (double) d_cpu / (double) d_ex : 1.0,
+                    R.produced > 0 ? (double) d_cpu / (double) R.produced : 0.0);
+        if (R.d_off > 0)
+            std::printf(" drafts=%.3f draft_acc=%lld draft_off=%lld", (double) R.d_acc / (double) R.d_off, R.d_acc,
+                        R.d_off);
+        std::printf(" engram_ms=%.3f\n", R.produced > 0 ? d_eg / (double) R.produced : 0.0);
+    };
+    auto begin_request = [&](SlotRun& R) {   // (called with this slot bound)
+        // (B3b) The same single arbiter as serve().  With the store off this is exactly
+        // "from = 0": R.state / R.held are empty at a new request, no restore happens.
+        R.from = admit_prefix(m, R.r.ids, R.pics, R.state, R.held, pack, R.err);
+        // (B3b) A store / weak hit gives this fresh slot a shared prefix it has never
+        // read in this request.  Seed both the token history and the prefill cursor so
+        // step_prefill continues at R.from instead of re-reading (and re-writing) the
+        // first R.from tokens.  With the store off R.from is 0: exactly the old start.
+        if (R.from > 0) {
+            R.state.assign(R.r.ids.begin(), R.r.ids.begin() + (long) R.from);
+            R.a = R.from;
+        }
+        std::vector<hy4::Model::Image> rows;
+        const int itok = m.vision() ? m.vision()->image_token : -1;
+        const bool any = !R.pics.empty() ||
+                         (itok >= 0 && std::find(R.r.ids.begin(), R.r.ids.end(), itok) != R.r.ids.end());
+        if (any && !picture_rows(m, R.pics, R.r.ids, R.from, rows, R.err)) {
+            R.fail = R.err;
+            R.ended = true;
+            return;
+        }
+        for (const Pic& x : R.pics) R.held.push_back({x.start, x.hash});
+        m.set_images(std::move(rows));
+        R.alone = R.r.ids.size() > 1 && last_alone;
+        R.body = R.alone ? R.r.ids.size() - 1 : R.r.ids.size();
+        R.dirty = true;
+    };
+    // one prefill slice a round (F): a chunk boundary is the pause point, and PP <rid> keeps the watchdog quiet
+    auto step_prefill = [&](SlotRun& R) {
+        if (in.asked_stop(R.r.rid)) {
+            R.finish = "cancel";
+            R.ended = true;   // (a STOP that arrived while queued: do not read any of the prompt)
+            return;
+        }
+        if (in.take_pause(R.r.rid)) {
+            if (!slice_on) {
+                R.finish = "cancel";   // (legacy: a PAUSE that arrived while queued cancels, as before)
+                R.ended = true;
+                return;
+            }
+            return;   // (F: a PAUSE yields this round; the slot keeps R.a / phase for the next one)
+        }
+        const int C = std::max(1, m.chunk());
+        // (F) only multi + env>0 slices.  Every forward below is at most C tokens, so HY4_PP's one-shot full-body
+        //  path (which cannot stop mid-way) is never taken.  The store prefix (R.from / R.a), the picture rows and
+        //  the last-token-alone body are all per-slot and keep their existing semantics.
+        const bool sliceable = slice_on && N > 1;
+        size_t target = R.r.ids.size();
+        if (sliceable) {
+            target = std::min(target, R.a + (size_t) prefill_slice);
+            if (target < R.r.ids.size() && R.r.ids.size() - target < 64)
+                target = R.r.ids.size();   // (no tiny tail slice: keep the absorbed/token path untouched)
+        }
+        bool last = false;
+        while (R.a < target && !last) {
+            const int T = (int) std::min<size_t>(
+                (size_t) C, std::min((R.a < R.body ? R.body : R.r.ids.size()) - R.a, target - R.a));
+            last = R.a + (size_t) T == R.r.ids.size();
+            if (!m.forward(R.r.ids.data() + R.a, T, (int64_t) R.a, last ? 1 : 0, last ? R.lg.data() : nullptr, R.err)) {
+                R.fail = R.err;
+                R.ended = true;
+                return;
+            }
+            R.state.insert(R.state.end(), R.r.ids.begin() + (long) R.a, R.r.ids.begin() + (long) R.a + T);
+            R.a += (size_t) T;
+            const double ms = now() * 1e3 - R.t0;
+            std::printf("PP %d %zu %zu %.1f %.1f %zu\n", R.r.rid, R.a, R.r.ids.size(), ms,
+                        ms > 0 ? 1000.0 * (double) (R.a - R.from) / ms : 0.0, R.from);
+            std::fflush(stdout);
+            if (in.asked_stop(R.r.rid) && !last) { R.cancel = true; R.finish = "cancel"; R.ended = true; return; }
+            if (sliceable && in.take_pause(R.r.rid)) break;   // (F: yield at a chunk boundary, no cancel)
+        }
+        if (R.a < R.r.ids.size()) return;   // (F: a slice ended: keep the cursor and phase for the next round)
+        kv_store_prompt_boundary(m, R.state, R.held);   // (B3b: RAM weak point, opt-in only)
+        R.t1 = now() * 1e3;
+        R.ex0 = (long long) m.stats().experts;
+        R.cpu0 = (long long) m.stats().cpu_experts;
+        R.eg0 = m.stats().engram_ms;
+        R.extra.n_more = n_more;
+        R.extra.need = need;
+        R.tok = mm3::sample::draw(row_dist(R.lg.data(), V, R.r, R.state, m.row_top(0)), R.rng);
+        R.in_think = R.r.think_budget > 0 && R.r.think_end >= 0;
+        R.phase = 1;
+    };
+    // one decode step (one draft -> verify -> accept round when drafts are on), all inside this slot's round
+    auto step_decode = [&](SlotRun& R) {
+        const int rid = R.r.rid;
+        if (in.asked_stop(rid) || in.take_pause(rid)) { R.finish = "cancel"; R.ended = true; return; }
+        if (R.in_think && (R.produced >= R.r.think_budget || in.wrap.load()) && R.tok != R.r.think_end)
+            R.tok = R.r.think_end;
+        auto emit = [&](int t) -> bool {
+            std::printf("T %d %d\n", rid, t);
+            ++R.produced;
+            if (R.in_think && t == R.r.think_end) R.in_think = false;
+            if (R.produced % 8 == 0) stat_line(R);
+            std::fflush(stdout);
+            if (std::find(eos.begin(), eos.end(), t) != eos.end()) { R.finish = "stop"; return false; }
+            return R.produced < R.r.max_new && (int64_t) R.state.size() + 2 < m.max_ctx();
+        };
+        if (!emit(R.tok)) { R.ended = true; return; }
+        const int64_t pos = (int64_t) R.state.size();
+        long long room = std::min<long long>(R.r.max_new - R.produced, m.max_ctx() - pos - 2);
+        if (R.in_think) room = std::min<long long>(room, R.r.think_budget - R.produced);
+        if (R.in_think && in.wrap.load()) room = 0;
+        const bool spec = m.has_draft() && n_draft > 0 && (R.r.spec < 0 || R.r.spec != 0);
+        const float floor = R.r.conf >= 0.0f ? R.r.conf : floor0;
+        int k = 0;
+        if (spec && room > 0) {
+            if (!m.draft(R.tok, pos, (int) std::min<long long>(room, n_draft + R.extra.now()), floor, R.drafts, R.confs,
+                         R.err, n_draft, sure)) {
+                R.fail = R.err;
+                R.ended = true;
+                return;
+            }
+            while (k < (int) R.drafts.size() && R.confs[(size_t) k] >= floor) ++k;
+        }
+        if (k == 0) {
+            R.extra.seen(0, 0, n_draft);
+            if (!m.forward(&R.tok, 1, pos, 1, R.lg.data(), R.err)) { R.fail = R.err; R.ended = true; return; }
+            R.state.push_back(R.tok);
+            if (plain_sampling(R.r)) {
+                R.wts.of(R.lg.data(), V, R.r.temperature, m.row_top(0));
+                R.tok = R.wts.draw(std::uniform_real_distribution<double>(0.0, 1.0)(R.rng));
+            } else {
+                R.tok = mm3::sample::draw(row_dist(R.lg.data(), V, R.r, R.state, m.row_top(0)), R.rng);
+            }
+            return;
+        }
+        std::vector<int> win(1, R.tok);
+        win.insert(win.end(), R.drafts.begin(), R.drafts.begin() + k);
+        if (!m.forward(win.data(), k + 1, pos, k + 1, R.lgw.data(), R.err)) { R.fail = R.err; R.ended = true; return; }
+        R.state.push_back(R.tok);
+        R.d_off += k;
+        const long long acc0 = R.d_acc;
+        bool more = true;
+        int next = -1;
+        const bool plain = plain_sampling(R.r);
+        for (int i = 0; i <= k && more && plain; ++i) {   // (plain sampling: the rows' weights, no copies)
+            R.wts.of(R.lgw.data() + (size_t) i * V, V, R.r.temperature, m.row_top(i));
+            std::uniform_real_distribution<double> u01(0.0, 1.0);
+            if (i == k) { next = R.wts.draw(u01(R.rng)); break; }
+            const int x = R.drafts[(size_t) i];
+            if (!(u01(R.rng) < R.wts.p(x))) { next = R.wts.draw(u01(R.rng), x); break; }
+            ++R.d_acc;
+            if (in.asked_stop(rid)) { R.finish = "cancel"; more = false; break; }
+            if (R.in_think && x == R.r.think_end) R.in_think = false;
+            more = emit(x);
+            R.state.push_back(x);
+        }
+        for (int i = 0; i <= k && more && !plain; ++i) {
+            const auto d = row_dist(R.lgw.data() + (size_t) i * V, V, R.r, R.state, m.row_top(i));
+            if (i == k) { next = mm3::sample::draw(d, R.rng); break; }
+            const int x = R.drafts[(size_t) i];
+            double px = 0;
+            for (const auto& [t, q] : d)
+                if (t == x) px = q;
+            const bool keep = R.r.temperature > 0.0f
+                                  ? std::uniform_real_distribution<double>(0.0, 1.0)(R.rng) < px
+                                  : d[0].first == x;
+            if (!keep) {
+                next = R.r.temperature > 0.0f ? mm3::sample::draw(d, R.rng, x) : d[0].first;
+                break;
+            }
+            ++R.d_acc;
+            if (in.asked_stop(rid)) { R.finish = "cancel"; more = false; break; }
+            if (R.in_think && x == R.r.think_end) R.in_think = false;
+            more = emit(x);
+            R.state.push_back(x);
+        }
+        R.extra.seen(k, (int) (R.d_acc - acc0), n_draft);
+        if (!more) { R.ended = true; return; }
+        R.tok = next;
+    };
+    auto admit = [&](SlotRun& R, Pending& p) {
+        reset_slot(R);
+        R.r = p.r;
+        R.pics = std::move(p.pics);
+        R.busy = true;
+        R.seq = ++counter;
+        R.rng.seed(R.r.seed != 0 ? R.r.seed : 0x9E3779B97F4A7C15ull * counter);
+        R.t0 = now() * 1e3;
+    };
+    auto finish_slot = [&](int s) {   // (the DONE is emitted after this slot's round, with its rid)
+        SlotRun& R = S[(size_t) s];
+        m.seq_bind(s);   // (the slot is still bound in the common case; be explicit for the pinned logits / images)
+        if (hot_multi && R.t1 > 0)   // settle this slot's own routes into the global hot window; does not move experts
+            m.answered(std::max<int64_t>(0, (int64_t) R.r.ids.size() + R.produced - 1));
+        if (!R.fail.empty()) {
+            std::printf("ERR %d %s\n", R.r.rid, R.fail.c_str());
+            std::fprintf(stderr, "hy4: %s\n", R.fail.c_str());
+            R.finish = "cancel";
+            R.d_acc = R.d_off = 0;
+        }
+        m.set_images({});
+        if (R.t1 <= 0) R.t1 = now() * 1e3;
+        if (R.phase != 0 && R.fail.empty()) stat_line(R);
+        R.t2 = now() * 1e3;
+        const long long d_ex = (long long) m.stats().experts - R.ex0;
+        const long long d_cpu = (long long) m.stats().cpu_experts - R.cpu0;
+        // (B3b: this slot is bound; finish-tail weak point + largest 16K-aligned save,
+        //  before DONE and inert with the store off).  A store/IO failure must never swallow
+        //  the request's DONE - otherwise the server's watchdog reads it as a stall.
+        try { kv_store_finish(m, pack, R.state, R.held, !R.fail.empty()); }
+        catch (const std::exception& e) { std::fprintf(stderr, "hy4: kv_store_finish: %s\n", e.what()); }
+        catch (...) { std::fprintf(stderr, "hy4: kv_store_finish: unknown failure\n"); }
+        std::printf("DONE %d %lld %zu %.1f %.1f %s %lld %lld %zu %lld %lld\n", R.r.rid, R.produced, R.r.ids.size(),
+                    R.t1 - R.t0, R.t2 - R.t1, R.finish, R.d_acc, R.d_off, R.from, std::max(0LL, d_ex - d_cpu),
+                    std::max(0LL, d_ex));
+        std::fflush(stdout);
+        std::string perr;
+        if (!m.save_profile(perr)) std::fprintf(stderr, "hy4: the expert profile: %s\n", perr.c_str());
+        // (no m.answered() / m.idle(): HY4_HOT must not move experts while other slots are in flight)
+        reset_slot(R);
+    };
+
+    bool quit = false;
+    std::string line;
+    auto handle_line = [&](const std::string& line) {
+        if (line == "QUIT") { quit = true; return; }
+        if (line.rfind("GEN ", 0) != 0 && line.rfind("GENI ", 0) != 0) {
+            err_line(rid_of(line), "unsupported command (GEN, GENI, STOP, PAUSE, WRAP and QUIT)");
+            return;
+        }
+        Pending p;
+        if (!parse_gen(line, p.r) || (line.rfind("GENI ", 0) == 0 && p.r.file.empty())) {
+            done_cancel(rid_of(line), p.r.ids.size());
+            return;
+        }
+        const int rid = p.r.rid > 0 ? p.r.rid : 0;
+        p.r.rid = rid;
+        std::string err;
+        if (!p.r.file.empty() && !read_pics(p.r.file, p.pics, err)) {
+            err_line(rid, err.c_str());
+            done_cancel(rid, p.r.ids.size());
+            return;
+        }
+        if ((long long) p.r.ids.size() + std::max(0LL, p.r.max_new) > m.max_ctx()) {
+            err_line(rid, "the prompt and max_new are more than the context");
+            done_cancel(rid, p.r.ids.size());
+            return;
+        }
+        waiting.push_back(std::move(p));
+    };
+    while (!quit) {
+        while (in.try_next(line)) {   // (drain the input first: STOP/PAUSE of this round take effect at once)
+            handle_line(line);
+            if (quit) break;
+        }
+        if (quit) break;
+        for (int s = 0; s < N && !waiting.empty(); ++s)
+            if (!S[(size_t) s].busy) { admit(S[(size_t) s], waiting.front()); waiting.pop_front(); }
+        int busy = 0;
+        for (const SlotRun& R : S) busy += R.busy ? 1 : 0;
+        if (busy == 0) {   // (nothing in flight: block for the next line)
+            if (!in.next(line)) break;
+            handle_line(line);
+            continue;
+        }
+        (void) m.late_check(false);
+        std::vector<int> done;
+        std::vector<int> round_slots;
+        round_slots.reserve((size_t) N);
+        if (!slice_on) {
+            for (int s = 0; s < N; ++s) round_slots.push_back(s);   // (legacy order and work: byte-identical)
+        } else {
+            // (F) decode first, then at most one prefill slice: a long prompt cannot starve slots already decoding.
+            for (int s = 0; s < N; ++s)
+                if (S[(size_t) s].busy && S[(size_t) s].phase == 1) round_slots.push_back(s);
+            int pf_slot = -1;
+            if (prefill_active >= 0 && prefill_active < N && S[(size_t) prefill_active].busy &&
+                S[(size_t) prefill_active].phase == 0) {
+                pf_slot = prefill_active;              // (finish this conversation's slices before the next one)
+            } else {
+                prefill_active = -1;
+                for (int k = 0; k < N; ++k) {
+                    const int s = (prefill_rr + k) % N;
+                    if (S[(size_t) s].busy && S[(size_t) s].phase == 0) {
+                        pf_slot = s;
+                        prefill_active = s;
+                        prefill_rr = (s + 1) % N;
+                        break;
+                    }
+                }
+            }
+            if (pf_slot >= 0) round_slots.push_back(pf_slot);
+        }
+        for (int s : round_slots) {
+            SlotRun& R = S[(size_t) s];
+            if (!R.busy) continue;
+            // (v1: settle the previous slot's async logits copies / position scratch before rebinding this one)
+            m.sync_all();
+            m.seq_bind(s);
+            if (!R.begun) {
+                try { begin_request(R); }
+                catch (const std::exception& e) { R.fail = e.what(); R.ended = true; }
+                catch (...) { R.fail = "an exception in the request's pictures"; R.ended = true; }
+                R.begun = true;
+            }
+            if (R.ended) { done.push_back(s); continue; }
+            try {
+                if (R.phase == 0) step_prefill(R);
+                else step_decode(R);
+            } catch (const std::exception& e) {
+                R.fail = e.what();
+                R.ended = true;   // (one slot's failure never takes the engine down)
+            } catch (...) {
+                R.fail = "an exception in the slot's forward or draft";
+                R.ended = true;
+            }
+            if (R.ended) done.push_back(s);
+        }
+        m.sync_all();   // (the pending DONEs' expert counts are only visible after every stream drains)
+        for (int s : done) finish_slot(s);
+        if (hot_multi && !done.empty())   // round boundary: every stream drained, so a global swap is memory-safe
+            m.idle();                      // hot_rebalance moves experts toward the routes just settled
+        std::fflush(stdout);
+    }
+    for (int s = 0; s < N; ++s)
+        if (S[(size_t) s].busy) { S[(size_t) s].finish = "cancel"; finish_slot(s); }
+    for (SlotRun& R : S) {
+        if (R.lg_pin) hy4::Model::unpin(R.lg.data());
+        if (R.lgw_pin) hy4::Model::unpin(R.lgw.data());
+    }
     return 0;
 }
 
@@ -2153,6 +2791,7 @@ int main(int argc, char** argv) {
         else if (a == "--chunks") chunks = std::atoi(next().c_str());
         else if (a == "--top") top = true;
         else if (a == "--trace") trace = std::atoi(next().c_str());
+        else if (a == "--parallel") o.parallel = std::max(1, std::atoi(next().c_str()));   // --parallel N: N conversations
         else if (a == "--serve") serving = true;
         else if (a == "--bench-lane") bench_layer = std::atoi(next().c_str());
         else if (a == "--bench-experts") bench_n = std::atoi(next().c_str());
@@ -2202,11 +2841,13 @@ int main(int argc, char** argv) {
         else if (a == "--kv-spill-dir") o.kv_spill_dir = next();
         else if (a == "--kv") {
             const std::string v = next();
-            if (v != "auto" && v != "f16" && v != "q8") {
-                std::fprintf(stderr, "--kv: auto, f16 or q8\n");
+            // (D2a) -1 auto, 0 f16, 1 q8, 2 nvfp4, 3 rq4: the hy4::kv_quant::KvFmt codes.  2/3 are refused by
+            // Model::load until the D2b kernels can read their rows.
+            if (v != "auto" && v != "f16" && v != "q8" && v != "nvfp4" && v != "rq4") {
+                std::fprintf(stderr, "--kv: auto, f16, q8, nvfp4 or rq4\n");
                 return 2;
             }
-            o.kv = v == "auto" ? -1 : v == "q8" ? 1 : 0;
+            o.kv = v == "auto" ? -1 : v == "q8" ? 1 : v == "nvfp4" ? 2 : v == "rq4" ? 3 : 0;
         }
         else if (a == "--encode-image") enc_rgb = next();
         else if (a == "--size") enc_size = next();
@@ -2241,7 +2882,7 @@ int main(int argc, char** argv) {
     {
         static const char* drop1[] = {"--mtp", "--dfly2", "--serve", "--room-report", "--top", "-v", "--verbose"};
         static const char* drop2[] = {"--drafting", "--draft-trial", "--ids", "--gen", "--kld", "--kld-topk", "--chunks",
-                                      "--trace", "--images", "--kld-save", "--profile-out"};
+                                      "--trace", "--images", "--kld-save", "--profile-out", "--parallel"};
         for (int i = 1; i < argc; ++i) {
             const std::string x = argv[i];
             if (std::find(std::begin(drop2), std::end(drop2), x) != std::end(drop2)) {
@@ -2270,7 +2911,10 @@ int main(int argc, char** argv) {
     // (--draft-more: the MTP block's drafts - the DFly2 drafter's round is one pass of its own count; a step's window,
     //  the token and its drafts, is kMaxWin positions at most: the added drafts within it)
     n_more = m.has_dfly2() ? 0 : std::min(n_more, std::max(0, hy4::k::kMaxWin - 1 - n_draft));
-    if (serving) return serve(m, eos, n_draft, floor, n_more, sure, need, o.pack);
+    // (--parallel N: the multi-conversation loop; parallel 1 keeps serve() exactly as it was)
+    if (serving)
+        return o.parallel > 1 ? hy4_multi_serve(m, eos, n_draft, floor, n_more, sure, need, o.pack)
+                              : serve(m, eos, n_draft, floor, n_more, sure, need, o.pack);
     if (kld.rfind("topk:", 0) == 0) return run_kld_topk(m, kld.substr(5), chunks, kld_save);
     if (!kld.empty()) return run_kld(m, kld, chunks, kld_save);
     std::vector<int> ids = parse_ids(ids_arg);

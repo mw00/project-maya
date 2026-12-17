@@ -15,6 +15,10 @@ logs/
 __pycache__/
 .pytest_cache/
 *.pyc
+# maya-hy4 runtime products (draft/measure id sets, prompt-route rates, learned expert-hot profile) -
+# regenerated at start, not source.  Tracked data assets like expert-profile-ling32.bin are unaffected.
+/data/hy4-*.txt
+/data/hy4-expert-hot-*.bin
 
 # plan v0.3 P1 (repository hygiene, review E1): profiler captures and large diagnostic dumps stay out of git.
 *.nsys-rep
