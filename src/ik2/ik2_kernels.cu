@@ -9054,6 +9054,26 @@ void exl3_pf_down_out(int ty, const uint8_t* blob, size_t off_down, float* y, in
     const x3::Mat d = exl3_mat(ty, blob + off_down, F, C);
     x3::rows_rot_out(y, C, n, C, d.svh, s);
 }
+bool exl3_pf_decode(int ty_gate, int ty_down, const uint8_t* blob, size_t eb0, size_t off_down, int C, int F,
+                    uint16_t* w_gu, uint16_t* w_d, cudaStream_t s) {
+    if (!is_exl3(ty_gate) || !is_exl3(ty_down)) return false;
+    x3::reconstruct_inner_rows(exl3_mat(ty_gate, blob, C, F), w_gu, s);
+    x3::reconstruct_inner_rows(exl3_mat(ty_gate, blob + eb0, C, F), w_gu + (size_t) F * C, s);
+    x3::reconstruct_inner_rows(exl3_mat(ty_down, blob + off_down, F, C), w_d, s);
+    return true;
+}
+void exl3_pf_rows_in(int ty, const uint8_t* blob, size_t eb0, const uint16_t* x16, const int* idx, int n, int C,
+                     int F, uint16_t* xg, uint16_t* xu, cudaStream_t s) {
+    const x3::Mat g = exl3_mat(ty, blob, C, F), u = exl3_mat(ty, blob + eb0, C, F);
+    x3::rows_rot_h16_pair_idx(x16, C, idx, n, C, g.suh, u.suh, xg, xu, s);
+}
+void exl3_pf_rows_mid(int ty_gate, int ty_down, const uint8_t* blob, size_t eb0, size_t off_down, const float* gu,
+                      int n, int C, int F, const float* sg, const float* su, float gcap, float ucap, uint16_t* xd,
+                      cudaStream_t s) {
+    const x3::Mat g = exl3_mat(ty_gate, blob, C, F), u = exl3_mat(ty_gate, blob + eb0, C, F);
+    const x3::Mat d = exl3_mat(ty_down, blob + off_down, F, C);
+    x3::rows_rot_swiglu_cap_rot_f16(gu, 2 * F, n, F, g.svh, u.svh, d.suh, sg, su, gcap, ucap, xd, s);
+}
 bool exl3_pf_gu_in_idx(int ty, const uint8_t* blob, size_t eb0, const uint16_t* x16, const int* idx, int n, int C,
                        int F, uint16_t* w16, uint16_t* xg, uint16_t* xu, cudaStream_t s) {
     if (!is_exl3(ty)) return false;
@@ -9094,6 +9114,13 @@ bool exl3_pf_gu_in_raw(int, const uint8_t*, size_t, const uint16_t*, int, int, i
                        cudaStream_t) { return false; }
 bool exl3_pf_gu_in_idx(int, const uint8_t*, size_t, const uint16_t*, const int*, int, int, int, uint16_t*, uint16_t*,
                        uint16_t*, cudaStream_t) { return false; }
+bool exl3_pf_decode(int, int, const uint8_t*, size_t, size_t, int, int, uint16_t*, uint16_t*, cudaStream_t) {
+    return false;
+}
+void exl3_pf_rows_in(int, const uint8_t*, size_t, const uint16_t*, const int*, int, int, int, uint16_t*, uint16_t*,
+                     cudaStream_t) {}
+void exl3_pf_rows_mid(int, int, const uint8_t*, size_t, size_t, const float*, int, int, int, const float*,
+                      const float*, float, float, uint16_t*, cudaStream_t) {}
 void exl3_pf_down_scatter(int, const uint8_t*, size_t, const float*, int, int, int, const int*, const float*, float*,
                           cudaStream_t) {}
 bool exl3_pf_mid(int, int, const uint8_t*, size_t, size_t, const float*, int, int, int, const float*, const float*,

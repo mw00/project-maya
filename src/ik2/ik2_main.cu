@@ -342,8 +342,9 @@ X3Overlap g_x3ov;
 // launches are not captured).
 struct X3Prefill {
     bool on = false;
-    uint16_t *a = nullptr, *b = nullptr;
-    size_t cap = 0;   // halves each
+    uint16_t *a = nullptr, *b = nullptr;   // rows rows of C halves each: the rotated activations
+    uint16_t* wd = nullptr;                // down's W' ([C][F]), beside W.w16's gate / up
+    int rows = 0;
 };
 X3Prefill g_x3pf;
 // The EXL3 CPU lane (IK2_X3_LANE=n, off by default: 0): up to n of a decode visit's missed picks computed on the CPU
@@ -396,21 +397,8 @@ void x3lane_loop() {
     }
 }
 bool x3pf_rows(int n, int C) {
-    const size_t need = (size_t) n * (size_t) C;
-    if (need <= g_x3pf.cap) return true;
-    if (g_x3pf.a) {
-        CU(cudaFree(g_x3pf.a));
-        CU(cudaFree(g_x3pf.b));
-    }
-    const size_t cap = std::max(need, (size_t) 2048 * (size_t) C);
-    if (cudaMalloc(&g_x3pf.a, cap * 2) != cudaSuccess || cudaMalloc(&g_x3pf.b, cap * 2) != cudaSuccess) {
-        cudaGetLastError();
-        if (g_x3pf.a) cudaFree(g_x3pf.a);
-        g_x3pf.a = g_x3pf.b = nullptr, g_x3pf.cap = 0;
-        return false;
-    }
-    g_x3pf.cap = cap;
-    return true;
+    (void) C;
+    return g_x3pf.a != nullptr && n <= g_x3pf.rows;
 }
 
 std::string dir_of(const std::string& p) {
@@ -783,6 +771,15 @@ T* dalloc(size_t n, int line = __builtin_LINE()) {
                     f / 1048576.0);
     }
     return p;
+}
+// (allocated once at load, beside the work buffers: a cudaMalloc in a prompt fails on a card the cache and the expert
+//  pools have filled - and a failed one costs milliseconds, each expert; an expert's rows go rows at a time)
+void x3pf_alloc(int rows, int C, int F) {
+    if (!g_x3pf.on || g_x3pf.a) return;
+    g_x3pf.rows = rows;
+    g_x3pf.a = dalloc<uint16_t>((size_t) rows * std::max(C, F));   // (down's rotated input, [rows][F], too)
+    g_x3pf.b = dalloc<uint16_t>((size_t) rows * C);
+    g_x3pf.wd = dalloc<uint16_t>((size_t) C * F);
 }
 
 // Y [T][N] (ldy) = X [T][K] FP16 . W [N][K]^T FP16, F32 sums
@@ -3276,17 +3273,23 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
             if (g_prof) g_pf.lap(g_pf.experts);   // (the wait for the copy before it)
             static const bool x3_fuse = !(getenv("IK2_X3_PF_FUSE") && !std::atoi(getenv("IK2_X3_PF_FUSE")));
             const uint8_t* sl = X.slot_ptrs[e];
-            if (x3_fuse && g_x3pf.on && k::is_exl3(Ly.ty[0]) && k::is_exl3(Ly.ty[2]) && x3pf_rows(cnt_e, C) &&
-                k::exl3_pf_gu_in_idx(Ly.ty[0], sl, Ly.eb[0], xin, X.gidx + st_e, cnt_e, C, F, X.w16, g_x3pf.a,
-                                     g_x3pf.b, g_s)) {
-                // (EXL3: gate / up's output rotations, the SwiGLU and down's input rotation in one pass)
-                gemm16(X.w16, F, C, g_x3pf.a, cnt_e, X.gu32, 2 * F);
-                gemm16(X.w16 + (size_t) F * C, F, C, g_x3pf.b, cnt_e, X.gu32 + F, 2 * F);
-                k::exl3_pf_mid(Ly.ty[0], Ly.ty[2], sl, Ly.eb[0], Ly.eb[0] + Ly.eb[1], X.gu32, cnt_e, C, F, X.sg + st_e,
-                               X.su + st_e, c.gate_cap, c.up_cap, X.w16, g_x3pf.a, g_s);
-                gemm16(X.w16, C, F, g_x3pf.a, cnt_e, X.y32, C);
-                k::exl3_pf_down_scatter(Ly.ty[2], sl, Ly.eb[0] + Ly.eb[1], X.y32, cnt_e, C, F, X.gidx + st_e,
-                                        X.wtr + st_e, xtmp, g_s);   // (the rotation and the weighted add at once)
+            if (x3_fuse && g_x3pf.on && g_x3pf.a && k::is_exl3(Ly.ty[0]) && k::is_exl3(Ly.ty[2]) &&
+                k::exl3_pf_decode(Ly.ty[0], Ly.ty[2], sl, Ly.eb[0], Ly.eb[0] + Ly.eb[1], C, F, X.w16, g_x3pf.wd,
+                                  g_s)) {
+                // (EXL3: W' alone, decoded once; the rows - g_x3pf.rows at a time - gathered and rotated in, gate /
+                //  up's output rotations, the SwiGLU and down's input rotation in one pass, and down's output rotated
+                //  as it is added in)
+                const size_t off_d = Ly.eb[0] + Ly.eb[1];
+                for (int r0 = 0; r0 < cnt_e; r0 += g_x3pf.rows) {
+                    const int m = std::min(g_x3pf.rows, cnt_e - r0), at = st_e + r0;
+                    k::exl3_pf_rows_in(Ly.ty[0], sl, Ly.eb[0], xin, X.gidx + at, m, C, F, g_x3pf.a, g_x3pf.b, g_s);
+                    gemm16(X.w16, F, C, g_x3pf.a, m, X.gu32, 2 * F);
+                    gemm16(X.w16 + (size_t) F * C, F, C, g_x3pf.b, m, X.gu32 + F, 2 * F);
+                    k::exl3_pf_rows_mid(Ly.ty[0], Ly.ty[2], sl, Ly.eb[0], off_d, X.gu32, m, C, F, X.sg + at,
+                                        X.su + at, c.gate_cap, c.up_cap, g_x3pf.a, g_s);
+                    gemm16(g_x3pf.wd, C, F, g_x3pf.a, m, X.y32, C);
+                    k::exl3_pf_down_scatter(Ly.ty[2], sl, off_d, X.y32, m, C, F, X.gidx + at, X.wtr + at, xtmp, g_s);
+                }
                 return;
             } else {
             MAYA_LAUNCH(cnt_e, 256, g_s, gather_f16_16_kernel)(xin, X.gidx + st_e, cnt_e, C, X.ex16);
@@ -15992,6 +15995,12 @@ int main(int argc, char** argv) {
     // the work buffers and the expert cache, a set a GPU
     for (int d = 0; d < n_gpu; ++d) {
     use_dev(d);
+    if (d == 0 && g_x3pf.on) {   // (EXL3's prompt experts: rotated rows, down's W' - before the free memory the buffers
+                                 //  below are sized from; 4096 rows at a time, 512 on a card a long context fills)
+        size_t f0 = 0, t0 = 0;
+        CU(mem_info(&f0, &t0));
+        x3pf_alloc(f0 > (3ULL << 30) ? 4096 : 512, c.C, c.F);
+    }
     CU(mem_info(&fr, &tot));
     Work& W = g_dev[d].W;
     W.Tm = std::max(chunk, 1);

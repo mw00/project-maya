@@ -736,6 +736,16 @@ void exl3_pf_down_out(int ty_down, const uint8_t* blob, size_t off_down, float* 
 bool exl3_pf_mid(int ty_gate, int ty_down, const uint8_t* blob, size_t eb0, size_t off_down, const float* gu, int n,
                  int C, int F, const float* sg, const float* su, float gcap, float ucap, uint16_t* w16, uint16_t* xd,
                  cudaStream_t s);
+/// The prompt experts in row slices (maya-ik2's EXL3 path): _decode puts gate's then up's W' into w_gu ([2 F][C]) and
+/// down's into w_d ([C][F]); _rows_in rotates the rows x16[idx[r]] for gate and up; _rows_mid takes the GEMMs' gu
+/// [n][2 F] through the rotations and the capped SwiGLU into down's rotated input xd [n][F].
+bool exl3_pf_decode(int ty_gate, int ty_down, const uint8_t* blob, size_t eb0, size_t off_down, int C, int F,
+                    uint16_t* w_gu, uint16_t* w_d, cudaStream_t s);
+void exl3_pf_rows_in(int ty_gate, const uint8_t* blob, size_t eb0, const uint16_t* x16, const int* idx, int n, int C,
+                     int F, uint16_t* xg, uint16_t* xu, cudaStream_t s);
+void exl3_pf_rows_mid(int ty_gate, int ty_down, const uint8_t* blob, size_t eb0, size_t off_down, const float* gu,
+                      int n, int C, int F, const float* sg, const float* su, float gcap, float ucap, uint16_t* xd,
+                      cudaStream_t s);
 /// exl3_pf_gu_in from the rows x16[idx[r]] (the gather and both rotations in one pass)
 bool exl3_pf_gu_in_idx(int ty_gate, const uint8_t* blob, size_t eb0, const uint16_t* x16, const int* idx, int n, int C,
                        int F, uint16_t* w16, uint16_t* xg, uint16_t* xu, cudaStream_t s);
