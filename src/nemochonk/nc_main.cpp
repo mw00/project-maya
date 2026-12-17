@@ -58,6 +58,8 @@ const char * const USAGE =
     "  --kv f16|q8|f32          KV / indexer cache format (default f16)\n"
     "  --backend cpu|cuda|hip|sycl the compute backend (default cpu)\n"
     "  --gpus LIST              GPU device ids, e.g. 0,1,2 (default: every visible device)\n"
+    "  --discrete-only          skip integrated GPUs when --gpus is omitted\n"
+    "  --gpu-arch NAME          select GPUs matching arch or device name (e.g. gfx1100)\n"
     "  --layer-split auto|LIST  layer split across GPUs (counts per GPU, e.g. 5,5,5,5,4,4,4,4)\n"
     "  --reserve-gb F           VRAM kept free on each card\n"
     "  --expert-cache auto|N    MiB of VRAM for routed experts (default: auto; 0: offload all)\n"
@@ -96,8 +98,11 @@ struct args {
     int         parallel = 1;
     int         prompt_cache = -1;
     std::vector<int> gpus;
+    bool        discrete_only = false;
+    std::string gpu_arch;
     bool        layer_split_given = false;
     std::vector<int> layer_split;
+    bool        reserve_gb_given = false;
     double      reserve_gb = 0.0;
     int64_t     expert_cache_mib = -1;
     int64_t     ram_gb = -1;
@@ -229,6 +234,10 @@ std::string parse_args(int argc, char ** argv, args & a) {
                 if (comma == std::string::npos) { break; }
                 at = comma + 1;
             }
+        } else if (f == "--discrete-only") {
+            a.discrete_only = true;
+        } else if (f == "--gpu-arch") {
+            if (!value(a.gpu_arch) || a.gpu_arch.empty()) { return "--gpu-arch needs an arch or device name"; }
         } else if (f == "--layer-split") {
             if (!value(v) || v.empty()) { return "--layer-split needs auto or layer counts"; }
             a.layer_split_given = true;
@@ -250,6 +259,7 @@ std::string parse_args(int argc, char ** argv, args & a) {
             if (!value(v)) { return "--reserve-gb needs a number"; }
             a.reserve_gb = std::strtod(v.c_str(), &end);
             if (end != v.c_str() + v.size() || !(a.reserve_gb >= 0.0)) { return "--reserve-gb needs a number 0 or more"; }
+            a.reserve_gb_given = true;
         } else if (f == "--expert-cache") {
             if (!value(v)) { return "--expert-cache needs auto or a number of MiB"; }
             if (v == "auto") {
@@ -572,10 +582,13 @@ int run(int argc, char ** argv) {
             c.n_seq_max = std::max(1, a.parallel);
             c.n_ubatch = (uint32_t) std::max<int64_t>(1, std::min<int64_t>(a.prefill_chunk, 4096));
             c.kv = a.kv;
-            c.vram_reserve = (uint64_t) ((a.reserve_gb > 0.0 ? a.reserve_gb : 0.4) * (double) (1ull << 30));
+            c.vram_reserve_set = a.reserve_gb_given;
+            c.vram_reserve = (uint64_t) ((a.reserve_gb_given ? a.reserve_gb : 0.4) * (double) (1ull << 30));
             c.mtp = want_mtp;
             c.expert_cache_mib = a.expert_cache_mib;
             c.ram_gb = a.ram_gb;
+            c.discrete_only = a.discrete_only;
+            c.gpu_arch = a.gpu_arch;
             be = nc::make_cuda_backend(*m, c);
 #endif
         }
@@ -671,11 +684,19 @@ int run(int argc, char ** argv) {
             } else {
                 std::cout << line << "\n";
             }
-            say(strf("maya-nemochonk: %s: prompt %lld tokens in %.1f ms; %zu tokens written in %.1f ms%s",
+            const nc::backend_counters bc = be->counters();
+            std::string hit_s;
+            if (bc.expert_lookups > 0) {
+                hit_s = strf("; expert_hits %llu/%llu (%.1f%%)",
+                             (unsigned long long) bc.expert_hits, (unsigned long long) bc.expert_lookups,
+                             100.0 * (double) bc.expert_hits / (double) bc.expert_lookups);
+            }
+            say(strf("maya-nemochonk: %s: prompt %lld tokens in %.1f ms; %zu tokens written in %.1f ms%s%s",
                      a.ids_flag.c_str(), (long long) n_prompt,
                      std::chrono::duration<double, std::milli>(t_prompt - t0).count(), out_ids.size(),
                      std::chrono::duration<double, std::milli>(t1 - t_prompt).count(),
-                     sampled ? strf("; temperature %g", (double) a.sp.temperature).c_str() : ""));
+                     sampled ? strf("; temperature %g", (double) a.sp.temperature).c_str() : "",
+                     hit_s.c_str()));
         } catch (const std::exception & e) {
             return fail(e.what(), 1);
         }
