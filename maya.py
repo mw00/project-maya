@@ -5882,7 +5882,6 @@ def pack_source(pack: Path):
     return m.group(1) if m else None
 
 
-HY4_EXL3_AGAIN = 'python tools/hy4/pack_exl3.py --pack <the GGUF model>/maya-hy4 --experts "{folder}" --out <a new folder>'
 PACK_SOURCES = "sources.json"                      # in a pack: its model files' sizes and times when it was built
 
 
@@ -5967,7 +5966,7 @@ def pack_exl3_folder(pack: Path) -> str | None:
 def hy4_exl3_why_not(pack: Path) -> tuple | None:
     """(what is wrong, what to do) when a file of a Hy4 pack with EXL3 experts is gone or was exchanged, else None."""
     files = pack_index_files(pack) or []
-    again = f"make the index again (it copies nothing): {HY4_EXL3_AGAIN.format(folder=pack_exl3_folder(pack), pack=pack)}"
+    again = f"make the index again (it copies nothing): {ME} --experts \"{pack_exl3_folder(pack)}\""
     for f in files:
         if not f.is_file():
             return f"the model's file {f.name} is missing ({f.parent})", f"put it back, or {again}"
@@ -14027,6 +14026,85 @@ def write_config_hy4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     return cfg_path
 
 
+def hy4_exl3_name(d: Path, folder: Path) -> str:
+    """A short name for an EXL3 folder's index in d: the folder's own, with its parent's before it where another EXL3
+    folder of that name has an index there already."""
+    import hashlib
+    def word(s: str) -> str:
+        return re.sub(r"[^a-z0-9.]+", "-", s.lower()).strip("-.") or "model"
+    names = [word(folder.name), word(f"{folder.parent.name}-{folder.name}")]
+    for n in names:
+        out = d / f"{HY4_PACK}-exl3-{n}"
+        if not out.exists() or pack_exl3_folder(out) == str(folder):
+            return n
+    return f"{names[1]}-{hashlib.sha256(str(folder).encode()).hexdigest()[:8]}"
+
+
+def hy4_exl3_step(a, have: list) -> Path:
+    """--experts FOLDER: Hy4-Flash with the routed experts of an EXL3 model (K 2, 2.5 or 3), everything else from the Maya
+    size set up here.  The index (tools/hy4/pack_exl3.py: seconds, nothing copied) goes beside that size's pack and is made
+    again every time; its config is that size's under a name of its own, and stays as the user changed it later."""
+    folder = Path(a.experts).expanduser().resolve()
+    if not folder.is_dir() or not any(folder.glob("*.safetensors")):
+        fail(f"--experts {folder}: no EXL3 model there (.safetensors files)", "give the folder that holds them")
+    base = pack = None
+    for p in have:
+        cfg = read_json(p)
+        at = flag_value([str(x) for x in cfg.get("args") or []], "--pack")
+        if config_family(cfg) == "hy4" and at and pack_exl3_folder(Path(at)) is None:
+            base, pack = cfg, Path(at)
+            break
+    if base is None:
+        fail(f"--experts needs {HY4} set up first: all but the routed experts comes from its GGUF files",
+             f"run {ME} --setup --model {Q.setup_id('hy4', 'maya-s')}, then this again")
+    if base.get("backend", "cuda") != "cuda":
+        fail("EXL3 experts run on NVIDIA GPUs only (RTX 30 series on)", f"start {HY4} without --experts")
+    d = pack.parent
+    if not os.access(d, os.W_OK):
+        fail(f"{d} is not writable: the index is written there")
+    name = hy4_exl3_name(d, folder)
+    out, new = d / f"{HY4_PACK}-exl3-{name}", d / f"{HY4_PACK}-exl3-{name}.new"
+    say(f"  Indexing the EXL3 experts of {folder} (nothing is copied) ...")
+    if new.exists():                                   # (left by a run that was stopped)
+        shutil.rmtree(new)
+    r = run([sys.executable, str(ROOT / "tools" / "hy4" / "pack_exl3.py"), "--pack", str(pack), "--experts", str(folder),
+             "--out", str(new)], check=False)
+    if r.returncode != 0 or not (new / "tensors.txt").exists():
+        fail("this EXL3 model cannot be used", "the reason is in the messages above")
+    out.mkdir(exist_ok=True)                           # (what the engine learned there stays)
+    files = [f for f in sorted(new.rglob("*")) if f.is_file()]
+    for f in sorted(files, key=lambda f: f.name == "tensors.txt"):   # (the index itself last)
+        (out / f.relative_to(new)).parent.mkdir(parents=True, exist_ok=True)
+        os.replace(f, out / f.relative_to(new))
+    shutil.rmtree(new)
+    cfg_path = ROOT / f"maya-hy4-flash-exl3-{name}.json"
+    cfg = read_json(cfg_path) if cfg_path.exists() else {}
+    if not cfg:
+        cfg, args = base, [str(x) for x in base["args"]]
+        # (refused with EXL3 experts, or worked out for the GGUF experts' size: the engine's own way instead)
+        gone = [f for f in ("--tp", "--gpu-fetch", "--vram-experts") if f in args[:-1]]
+        for f in gone:
+            i = args.index(f)
+            del args[i:i + 2]
+        if "--pin-experts" in args:
+            args.remove("--pin-experts")
+            gone.append("--pin-experts")
+        for k in ("HY4_FETCH", "HY4_PIN_EXPERTS"):
+            if (cfg.get("env") or {}).pop(k, None) is not None:
+                gone.append(k)
+        if gone:
+            ok("not taken over, EXL3 experts run without: " + ", ".join(gone))
+        cfg["args"] = args
+        cfg["log"] = str(cfg_path.with_suffix(".log"))
+        cfg["installer"] = {**(cfg.get("installer") or {}), "exl3": str(folder), "written": time.strftime("%Y-%m-%d %H:%M")}
+    set_arg(cfg["args"], "--pack", out)
+    cfg["tokenizer"] = str(out / "tokenizer")
+    cfg_path.write_text(json.dumps(N.env_out(cfg), indent=1), encoding="utf-8")
+    ok(f"config: {cfg_path}")
+    ok(f"start script: {write_run_script(cfg_path, cfg.get('port') or 8080)}")
+    return cfg_path
+
+
 def hy4_smaller_fit(quant: str, gpus: list, pictures: bool = True) -> tuple[str, str] | None:
     """Where `quant` does not fit these cards even at its smallest context: the largest smaller Maya size that does
     (hy4_fit) and that the setup offers - its files published, the layout it takes there too: (key, layout), or None.
@@ -17125,6 +17203,10 @@ def main() -> int:
                                         "MiniMax-M3.1-Flash at any bit rate (whole by its own index; its own sampling "
                                         "and chat template are used); it must be writable - the pack is written inside "
                                         "it")
+    ap.add_argument("--experts", metavar="FOLDER",
+                    help=f"start {HY4} with the routed experts of an EXL3 model of it (K 2, 2.5 or 3; NVIDIA RTX 30 series "
+                         "on), all else from the Maya size set up before: writes an index and a config of its own, copies "
+                         "nothing, and both folders have to stay. Later starts: ./maya.sh alone")
     ap.add_argument("--ds4-quant", metavar="QUANT",
                     help=f"{DS4}'s files: maya-s = Maya's quant (the experts in 2-3 bits; the default; maya-m: 3.4 "
                          "bits, once published; maya-xs: ~1.6 bits, with its own 2-bit drafter: the whole model in a "
@@ -17329,6 +17411,8 @@ def main() -> int:
     if a.bench_export and MBE.is_remote_path(a.bench_export):
         fail(f"remote network paths are not supported for local benchmark export: {a.bench_export}",
              "pass a local file or folder path")
+    if a.experts and (a.setup or a.check or a.model or a.model_dir or a.gguf_dir or a.rebuild or a.repack or a.download_model):
+        ap.error("--experts starts a Hy4-Flash that is set up already: without --setup, --model and the other setup options")
     if a.config is not None:
         if a.bench_export and MBE.is_remote_path(a.config):
             fail(f"remote network paths are not supported for local benchmark export: {a.config}",
@@ -17366,6 +17450,12 @@ def main() -> int:
     have = configs() if a.config is None else [a.config.resolve()]   # (--config: that one, no question)
     if a.backend:
         have = [p for p in have if read_json(p).get("backend", "cuda") == a.backend]
+    if a.experts:                                      # (its config is written, then started like any other)
+        have = [hy4_exl3_step(a, have)]
+        if a.no_start:
+            return 0
+    if a.backend:
+        pass
     elif have and read_json(have[0]).get("backend") != "cpu":
         a.backend = read_json(have[0]).get("backend") if read_json(have[0]).get("backend") in ("hip", "metal", "intel") else "cuda"
     else:

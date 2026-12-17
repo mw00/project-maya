@@ -830,6 +830,8 @@ def config_label(cfg: dict) -> str | None:
         what = glm53_quant(config_key(cfg))
         return _g53.LABEL + (SEP + what if what else "")
     fam, bits = family_of(cfg), exl3_bits(cfg)
+    if fam == "hy4" and cfg["installer"].get("exl3"):  # (routed experts from an EXL3 folder: maya.py --experts)
+        return shown(fam, config_key(cfg)) + ", experts EXL3 " + re.split(r"[\\/]", str(cfg["installer"]["exl3"]).rstrip("\\/"))[-1]
     return SHOWN.get(fam, fam) + SEP + bits if bits else shown(fam, config_key(cfg))
 
 
