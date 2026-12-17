@@ -4953,7 +4953,7 @@ struct Model::Impl {
         }
         if (!pk.load(o.pack, err)) return false;
         if (pk.exl3_unchecked)
-            info.push_back("WARNING this pack does not know its model files' sizes and times (no sources.json): if one was "
+            info.push_back("WARNING - this pack does not know its model files' sizes and times (no sources.json): if one was "
                            "exchanged since, the answers are wrong.  tools/hy4/pack_exl3.py makes a pack that does");
         {   // (AMD: the prompt GEMMs' measured kernels - the pack's lt-picks.txt, or HY4_LT_STORE's file; empty: none kept)
             const char* ls = std::getenv("HY4_LT_STORE");
@@ -5793,6 +5793,14 @@ struct Model::Impl {
                         lane_bytes += (uint64_t) l.n_lane() * pieces(l).sum();
                 const char* we = std::getenv("HY4_LANE_WARM");
                 const uint64_t avail = ram_available();
+                if (pk.exl3.any() && !ram_holds_lane((double) avail, (double) lane_bytes)) {
+                    char w[400];
+                    std::snprintf(w, sizeof w, "WARNING - the RAM is short for this model: %.1f GB of its experts do not fit in VRAM "
+                                  "and are read from RAM, %.1f GB are free, %.1f GB are needed with some room.  It runs, but reads "
+                                  "from the drive while it answers, which is much slower.  A smaller K needs less",
+                                  (double) lane_bytes / 1e9, (double) avail / 1e9, (1.1 * (double) lane_bytes + 2e9) / 1e9);
+                    info.push_back(w);
+                }
 #if defined(__linux__)
                 const bool warm = we == nullptr || std::atoi(we) != 0;
 #else

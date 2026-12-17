@@ -141,6 +141,10 @@ inline bool vision_both_pays(double head_ms, double other_ms) { return head_ms >
 inline double ram_headroom(double total, const char* gb) {
     return gb ? std::max(0.0, std::atof(gb)) * 1073741824.0 : std::max(8.0 * 1073741824.0, 0.1 * total);
 }
+
+/// Whether the free RAM (its file cache counts as free) holds the CPU lane's experts and something beside them; a start
+/// that does not know its free RAM (0) is not called short
+inline bool ram_holds_lane(double avail, double lane) { return avail <= 0 || avail > 1.1 * lane + 2e9; }
 /// HY4_STREAM_DMA: whether `bytes` of the CPU lane's pages may be registered for the GPUs on a PC of `total` bytes of RAM,
 /// `avail` of them available (file cache included; 0: not known, then not) - else the limit they do not keep: the
 /// headroom, or half of the RAM (`asked`, HY4_STREAM_DMA=1 by hand: the headroom alone).  Registered pages are file cache

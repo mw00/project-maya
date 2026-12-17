@@ -656,6 +656,9 @@ int main() {
     // HY4_VISION_BOTH=auto: the second tower only below 1.5 times the head GPU's time, never by a time that was not taken
     CHECK(hy4::vision_both_pays(344, 343) && hy4::vision_both_pays(344, 500) && !hy4::vision_both_pays(344, 516));
     CHECK(!hy4::vision_both_pays(344, 900) && !hy4::vision_both_pays(0, 0) && !hy4::vision_both_pays(344, 0));
+    // the RAM for an EXL3 pack's experts outside VRAM: K 2.5 here 13.9 GB, with room 17.3; not known: no warning
+    CHECK(hy4::ram_holds_lane(42e9, 13.9e9) && hy4::ram_holds_lane(17.3e9, 13.9e9) && !hy4::ram_holds_lane(17.2e9, 13.9e9));
+    CHECK(hy4::ram_holds_lane(0, 13.9e9) && hy4::ram_holds_lane(3e9, 0));
     std::puts("hy4_plan_test: ok");
     return 0;
 }
