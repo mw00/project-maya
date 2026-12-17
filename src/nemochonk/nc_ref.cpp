@@ -3,7 +3,9 @@
 // FP32 CPU reference forward pass of the NemoChonk model over GGUF block formats (Q8_0, MXFP4, F16, F32, ...).
 #include "nc_ref.h"
 
+#include "nc_ablate_capture.h"
 #include "nc_quant.h"
+#include "nc_steer.h"
 #include "nc_threads.h"
 
 #include <algorithm>
@@ -203,6 +205,7 @@ struct ref_engine::impl {
         vecf                   draft_h;
     };
     std::vector<std::unique_ptr<seq_state>> seqs;
+    steer_table ablate_tbl;
 
     impl(const model & mm, const ref_options & o) : m(mm), hp(mm.hp), mdl(mm), opt(o), tp(o.n_threads) {
         E = hp.n_embd;
@@ -799,8 +802,12 @@ struct ref_engine::impl {
     }
 
     void forward_one(seq_state & st, const int32_t * tokens, const float * embd, int64_t T, ref_logits want,
-                     std::vector<float> & logits_out) {
+                     std::vector<float> & logits_out, bool ablate) {
         if (T <= 0) { return; }
+        const bool capturing = ablate && ablate_capture_on();
+        const ablate_capture_mode cap_mode = capturing ? ablate_capture_get_mode() : ablate_capture_mode::writes;
+        const bool do_ablate = ablate && !capturing && ablate_tbl.n_embd == (int32_t) E &&
+                               ablate_tbl.scale.size() == hp.n_layer;
         const int64_t old_len = st.len;
         if (mtp_ok) {
             truncate_kv(st.mtp_kv, std::max<int64_t>(0, old_len - 1));
@@ -832,8 +839,32 @@ struct ref_engine::impl {
         std::vector<float> ffn_out((size_t) (T * E));
         std::vector<float> act((size_t) (T * std::max<int64_t>(Fx, hp.n_ff.empty() ? 0 : *std::max_element(hp.n_ff.begin(), hp.n_ff.end()))));
 
+        std::vector<float> cap_row;
+        if (capturing) { cap_row.assign((size_t) E, 0.0f); }
+        auto capture_streams = [&](const vecf * factors) {
+            const float * stm = streams.data() + (size_t) (T - 1) * (size_t) S * (size_t) E;
+            if (factors != nullptr && (int64_t) factors->size() == S) {
+                for (int64_t i = 0; i < E; ++i) {
+                    float acc = 0.0f;
+                    for (int64_t s = 0; s < S; ++s) { acc += (*factors)[(size_t) s] * stm[(size_t) s * (size_t) E + (size_t) i]; }
+                    cap_row[(size_t) i] = acc;
+                }
+            } else {
+                const float inv_s = 1.0f / (float) S;
+                for (int64_t i = 0; i < E; ++i) {
+                    float acc = 0.0f;
+                    for (int64_t s = 0; s < S; ++s) { acc += stm[(size_t) s * (size_t) E + (size_t) i]; }
+                    cap_row[(size_t) i] = acc * inv_s;
+                }
+            }
+            ablate_capture_record(T, cap_row.data(), E);
+        };
+
         for (uint32_t il = 0; il < hp.n_layer; ++il) {
             layer_ref & l = layers[il];
+            if (capturing && cap_mode != ablate_capture_mode::writes) {
+                capture_streams(cap_mode == ablate_capture_mode::read ? &l.hc_attn_read : nullptr);
+            }
             // attention read
             wide_read(streams.data(), T, l.hc_attn_read, l.attn_norm, x.data());
             if (l.ffn == ffn_kind::moe) {
@@ -845,7 +876,17 @@ struct ref_engine::impl {
             } else {
                 sparse_forward(l, st, old_len, x.data(), T, mixer_out.data());
             }
+            if (capturing && cap_mode == ablate_capture_mode::writes) {
+                ablate_capture_record(T, mixer_out.data() + (size_t) (T - 1) * (size_t) E, E);
+            } else if (do_ablate) {
+                steer_rows(ablate_tbl, (int64_t) il, mixer_out.data(), T, E);
+            }
             wide_write(streams.data(), T, l.hc_attn_ret, l.hc_attn_write, mixer_out.data());
+            if (capturing && cap_mode != ablate_capture_mode::writes) {
+                capture_streams((cap_mode == ablate_capture_mode::read && l.ffn != ffn_kind::none)
+                                    ? &l.hc_ffn_read
+                                    : nullptr);
+            }
             if (l.ffn != ffn_kind::none) {
                 wide_read(streams.data(), T, l.hc_ffn_read, l.ffn_norm, ffn_in.data());
                 if (l.ffn == ffn_kind::dense) {
@@ -856,7 +897,15 @@ struct ref_engine::impl {
                 } else {
                     moe_forward(l, ffn_in.data(), shortcut.data(), T, ffn_out.data());
                 }
+                if (capturing && cap_mode == ablate_capture_mode::writes) {
+                    ablate_capture_record(T, ffn_out.data() + (size_t) (T - 1) * (size_t) E, E);
+                } else if (do_ablate) {
+                    steer_rows(ablate_tbl, (int64_t) il, ffn_out.data(), T, E);
+                }
                 wide_write(streams.data(), T, l.hc_ffn_ret, l.hc_ffn_write, ffn_out.data());
+            } else if (capturing && cap_mode == ablate_capture_mode::writes) {
+                std::fill(cap_row.begin(), cap_row.end(), 0.0f);
+                ablate_capture_record(T, cap_row.data(), E);
             }
         }
         st.len += T;
@@ -1129,6 +1178,19 @@ void ref_engine::seq_cut_load(int32_t seq, const void * data, size_t n_bytes) {
     dst.gdp = std::move(st.gdp);
 }
 
+void ref_engine::set_ablate(const steer_table & table) {
+    if (table.kind != steer_kind::ablation || table.n_embd != (int32_t) p_->E ||
+        table.scale.size() != p_->hp.n_layer ||
+        table.dir.size() != (size_t) p_->hp.n_layer * (size_t) p_->E) {
+        throw error("ref_engine: invalid ablation steer_table shape");
+    }
+    p_->ablate_tbl = table;
+}
+
+void ref_engine::clear_ablate() {
+    p_->ablate_tbl = steer_table{};
+}
+
 void ref_engine::forward(const std::vector<ref_span> & spans, ref_output * out) {
     if (out) { out->logits.clear(); }
     for (const ref_span & sp : spans) {
@@ -1145,7 +1207,7 @@ void ref_engine::forward(const std::vector<ref_span> & spans, ref_output * out) 
             }
         }
         std::vector<float> rows;
-        p_->forward_one(st, sp.tokens, sp.embd, sp.n, sp.logits, rows);
+        p_->forward_one(st, sp.tokens, sp.embd, sp.n, sp.logits, rows, sp.ablate);
         if (out && sp.logits != ref_logits::none) { out->logits.push_back(std::move(rows)); }
     }
 }

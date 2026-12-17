@@ -10,6 +10,7 @@
 #include "nc_quant.h"
 #include "nc_sampler.h"
 #include "nc_serve.h"
+#include "nc_steer.h"
 #include "nc_threads.h"
 #include "nc_vision.h"
 
@@ -84,6 +85,11 @@ const char * const USAGE =
     "  --drafting MODE          speculative drafting: auto (default), on, off, mtp, lookup, mtp+lookup\n"
     "  --spec-min-p P           MTP draft confidence floor (default 0.5)\n"
     "  --eos ID,...             end ids (default: llama.cpp's end-of-generation set for the vocabulary)\n"
+    "  --ablate F               a refusal direction GGUF projected out of every layer's residual writes;\n"
+    "                           --serve requests switch it (ablate=1 / ablate=0), INFO ablate=1 ablate_default=N\n"
+    "  --ablate-default on|off  on (default when --ablate is given): every request projects it; off: only ablate=1\n"
+    "  --ablate-layer N         which direction.N of the file (default: its only one)\n"
+    "  --ablate-scale F         projection strength (default: file's maya.ablate.scale, else 1)\n"
     "  --ids ID,... | --tokens F  one-shot greedy/sampled run\n"
     "  -n, --n-predict N        tokens to write (default 16)\n"
     "  --dump-logits F          write the logits rows (u32 n_vocab, u32 0, then float32 rows)\n"
@@ -124,6 +130,10 @@ struct args {
     int64_t     ram_gb = -1;
     bool        eos_given = false;
     std::vector<int32_t> eos;
+    std::string ablate_file;
+    bool        ablate_default = true;
+    int         ablate_layer = -1;
+    double      ablate_scale = 0.0;
     bool        ids_mode = false;
     std::string ids_text, ids_flag;
     int64_t     n_predict = 16;
@@ -348,11 +358,26 @@ std::string parse_args(int argc, char ** argv, args & a) {
         else if (f == "--print-text") { a.print_text = true; }
         else if (f == "--no-stop") { a.no_stop = true; }
         else if (f == "--repeatable") { /* accepted */ }
-        else if (f == "--draft-ids" || f == "--cal-file" ||
-                 f == "--profile" || f == "--vram-reserve-mib" || f == "--kv-streaming" ||
-                 f == "--kv-resident" || f == "--dflash" || f == "--control-vector" || f == "--control-vector-scaled" ||
-                 f == "--control-vector-layer-range" || f == "--cvec-mode" || f == "--cvec-dir" || f == "--ablate" ||
-                 f == "--ablate-default" || f == "--ablate-layer" || f == "--ablate-scale") {
+        else if (f == "--ablate") {
+            if (!value(a.ablate_file) || a.ablate_file.empty()) { return "--ablate needs a file"; }
+        } else if (f == "--ablate-default") {
+            if (!value(v) || (v != "on" && v != "off")) { return "--ablate-default needs on or off"; }
+            a.ablate_default = (v == "on");
+        } else if (f == "--ablate-layer") {
+            if (!value(v) || !to_int(v, 1, INT32_MAX, n)) { return "--ablate-layer needs a layer from 1 up"; }
+            a.ablate_layer = (int) n;
+        } else if (f == "--ablate-scale") {
+            char * end = nullptr;
+            if (!value(v)) { return "--ablate-scale needs a number"; }
+            const double sc = std::strtod(v.c_str(), &end);
+            if (v.empty() || end != v.c_str() + v.size() || !std::isfinite(sc) || sc <= 0.0) {
+                return "--ablate-scale needs a number above 0";
+            }
+            a.ablate_scale = sc;
+        } else if (f == "--draft-ids" || f == "--cal-file" ||
+                   f == "--profile" || f == "--vram-reserve-mib" || f == "--kv-streaming" ||
+                   f == "--kv-resident" || f == "--dflash" || f == "--control-vector" || f == "--control-vector-scaled" ||
+                   f == "--control-vector-layer-range" || f == "--cvec-mode" || f == "--cvec-dir") {
             if (!value(v)) { return f + " needs a value"; }
             a.ignored.push_back(f + " " + v);
         } else if (f == "--ignore-cal" || f == "--recalibrate") {
@@ -740,6 +765,32 @@ int run(int argc, char ** argv) {
         }
     }
 
+    bool ablate_loaded = false;
+    if (!a.ablate_file.empty()) {
+        try {
+            if (!be->steering(nc::steer_kind::ablation)) {
+                return fail("this backend cannot project a refusal direction out", 1);
+            }
+            nc::steer_load_options o;
+            o.layer = a.ablate_layer;
+            o.scale = a.ablate_scale;
+            std::vector<std::string> notes;
+            const nc::steer_table t = nc::load_refusal_direction(a.ablate_file, o, (int64_t) hp.n_layer,
+                                                                 (int64_t) hp.n_embd, &notes);
+            be->set_steer(t);
+            for (const std::string & n : notes) {
+                say("maya-nemochonk: WARNING - " + n);
+            }
+            ablate_loaded = true;
+            say("maya-nemochonk: refusal direction " + nc::describe_steer(t) + " from " + a.ablate_file + ", scale " +
+                strf("%g", (double) t.scale[0]) + "; INFO ablate=1 ablate_default=" +
+                (a.ablate_default ? "1" : "0") +
+                (a.ablate_default ? " (every request projects it)" : " (only a request with ablate=1)"));
+        } catch (const std::exception & e) {
+            return fail(e.what(), 1);
+        }
+    }
+
     if (a.ids_mode) {
         const int64_t n_prompt = (int64_t) prompt_ids.size();
         if (n_prompt + a.n_predict > ctx) { return fail("the prompt and -n do not fit the context", 2); }
@@ -774,6 +825,7 @@ int run(int argc, char ** argv) {
         try {
             const int32_t seq = be->seq_new();
             std::vector<float> logits;
+            const bool ids_ablate = ablate_loaded && a.ablate_default;
             auto finite_and_dump = [&](int64_t at) {
                 if (logits.size() != bi.n_vocab) { throw nc::error("the backend gave the wrong number of logits"); }
                 for (float x : logits) {
@@ -812,6 +864,7 @@ int run(int argc, char ** argv) {
                         nc::append_options tao;
                         tao.logits = nc::logits_mode::none;
                         tao.chunk  = a.prefill_chunk;
+                        tao.ablate = ids_ablate;
                         be->append(seq, tin, tao);
                     }
                     const nc::vision_output vout = vt.encode(pic.image, (int32_t) pic.start);
@@ -848,6 +901,7 @@ int run(int argc, char ** argv) {
                     eao.logits     = is_last_piece ? nc::logits_mode::last : nc::logits_mode::none;
                     eao.logits_out = is_last_piece ? &logits : nullptr;
                     eao.chunk      = a.prefill_chunk;
+                    eao.ablate     = ids_ablate;
                     be->append(seq, ein, eao);
                     cursor = pic.start + span_len;
                 }
@@ -859,6 +913,7 @@ int run(int argc, char ** argv) {
                     tao.logits     = nc::logits_mode::last;
                     tao.logits_out = &logits;
                     tao.chunk      = a.prefill_chunk;
+                    tao.ablate     = ids_ablate;
                     be->append(seq, tin, tao);
                 }
             } else {
@@ -869,6 +924,7 @@ int run(int argc, char ** argv) {
                 ao.logits = nc::logits_mode::last;
                 ao.logits_out = &logits;
                 ao.chunk = a.prefill_chunk;
+                ao.ablate = ids_ablate;
                 be->append(seq, in, ao);
             }
             finite_and_dump(n_prompt);
@@ -887,6 +943,7 @@ int run(int argc, char ** argv) {
                 nc::append_options ad;
                 ad.logits = nc::logits_mode::last;
                 ad.logits_out = &logits;
+                ad.ablate = ablate_loaded && a.ablate_default;
                 be->append(seq, one, ad);
                 finite_and_dump(n_prompt + k + 1);
             }
@@ -968,6 +1025,8 @@ int run(int argc, char ** argv) {
                            hp.arch.c_str(), bi.kv_type.c_str());
     }
     so.no_reuse = no_reuse;
+    so.ablate_loaded = ablate_loaded;
+    so.ablate_default = a.ablate_default;
     so.watchdog_s = (double) watchdog;
     for (size_t i = 0; i < vf.tokens.size(); ++i) {
         if (vf.tokens[i] == "[INST]") { so.turn_id = (int32_t) i; break; }

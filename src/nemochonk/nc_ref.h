@@ -4,6 +4,7 @@
 // state: GDP convolution history and recurrent matrix per GDP block, and K/V + indexer keys per sparse-MQA block.
 #pragma once
 
+#include "nc_backend.h"
 #include "nc_model.h"
 
 #include <cstdint>
@@ -28,6 +29,7 @@ struct ref_span {
     const int32_t * tokens = nullptr;
     const float *   embd   = nullptr;  // optional n rows of n_embd floats (in place of tokens)
     ref_logits      logits = ref_logits::last;
+    bool            ablate = false;
 };
 
 struct ref_output {
@@ -63,6 +65,10 @@ class ref_engine {
     std::vector<uint8_t> seq_save_fixed(int32_t seq) const;
     int64_t              fixed_n_tokens(const void * data, size_t n_bytes) const;
     void                 seq_cut_load(int32_t seq, const void * data, size_t n_bytes);
+
+    // Refusal-direction ablation table (empty when off).
+    void set_ablate(const steer_table & table);
+    void clear_ablate();
 
     // Runs the spans in order. Throws nc::error on bad input.
     void forward(const std::vector<ref_span> & spans, ref_output * out = nullptr);

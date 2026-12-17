@@ -147,6 +147,7 @@ class cpu_backend final : public backend {
             sp.embd   = in.embd ? (in.embd + done * (int64_t) info_.n_embd) : nullptr;
             sp.logits = opt.logits == logits_mode::all ? ref_logits::all
                         : (opt.logits == logits_mode::last && last ? ref_logits::last : ref_logits::none);
+            sp.ablate = opt.ablate;
             ref_output out;
             ref_.forward({sp}, sp.logits == ref_logits::none ? nullptr : &out);
             counters_.inputs += (uint64_t) sp.n;
@@ -233,6 +234,21 @@ class cpu_backend final : public backend {
         d.pos = pos;
         d.bytes.assign(data, data + n);
         return restore_point{id, pos, (uint64_t) n};
+    }
+
+    bool steering(steer_kind kind) const override {
+        return kind == steer_kind::ablation;
+    }
+    void set_steer(const steer_table & table) override {
+        if (table.kind != steer_kind::ablation) {
+            throw error("cpu backend: only refusal-direction ablation steering is supported");
+        }
+        ref_.set_ablate(table);
+    }
+    void clear_steer(steer_kind kind) override {
+        if (kind == steer_kind::ablation) {
+            ref_.clear_ablate();
+        }
     }
 
     int32_t draft(int32_t seq, int32_t last, int32_t n_max, float p_min, std::vector<int32_t> & out) override {
