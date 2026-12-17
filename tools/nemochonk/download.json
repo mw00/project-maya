@@ -1,0 +1,42 @@
+{
+ "_": "NemoChonk-Nano-95B-A7B-Preview (Mistral 5 Nano Preview) on maya-nemochonk. Lossless Maya-L (MXFP4 routed experts + BF16 dense, MTP built in) and BF16 vision projector from peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF, pinned by commit, byte size and sha256.",
+ "name": "NemoChonk-Nano-95B-A7B-Preview",
+ "repo": "peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF",
+ "revision": "f8440a01dc6b9e546ccb53e55a2a86999c087141",
+ "license": "Mistral 5 Ecosystem Open-Weight License",
+ "default_kv": "f16",
+ "sampling": {
+  "temperature": 1.0,
+  "top_p": 1.0,
+  "min_p": 0.005
+ },
+ "reasoning_effort": "high",
+ "vision": {
+  "_": "BF16 vision projector (mmproj) from the same repo (folder vision/ at the table's commit), pinned by size and sha256.",
+  "repo": "peasantsmith/NemoChonk-Nano-95B-A7B-Preview-Maya-GGUF",
+  "revision": "f8440a01dc6b9e546ccb53e55a2a86999c087141",
+  "folder": "vision",
+  "files": {
+   "mmproj-NemoChonk-Nano-95B-A7B-Preview-BF16.gguf": [
+    3339266208,
+    "6086fe4e1ac8693e1dcd1f702e3d61e35cddf2646f240ca47c24044270642f98"
+   ]
+  }
+ },
+ "quants": {
+  "NemoChonk-Nano-95B-A7B-Preview-Maya-L": {
+   "about": "MXFP4 experts + BF16 dense (lossless, MTP built in)",
+   "folder": "Maya-L",
+   "files": {
+    "NemoChonk-Nano-95B-A7B-Preview-Maya-L-MXFP4-00001-of-00002.gguf": [
+     44087605248,
+     "5fe92c8eb2f4e664bfa79fd3c8befbe892fda778731b909708d7621f3c04080d"
+    ],
+    "NemoChonk-Nano-95B-A7B-Preview-Maya-L-MXFP4-00002-of-00002.gguf": [
+     15873604288,
+     "6680ddce9491ef6bae06fd090137b524b89076b00cef831866d6c0553e2439d1"
+    ]
+   }
+  }
+ }
+}

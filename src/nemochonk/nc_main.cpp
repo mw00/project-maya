@@ -42,7 +42,7 @@
 namespace {
 
 const char * const ATTRIBUTION_NOTICE =
-    "Qwen4 engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya";
+    "NemoChonk engine by Peasant Smith / Project Maya - https://github.com/mw00/project-maya";
 
 const char * const USAGE =
     "maya-nemochonk - the NemoChonk (Mistral 5 Nano 95B-A7B Preview) engine of Project Maya\n"

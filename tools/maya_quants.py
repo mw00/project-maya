@@ -87,9 +87,9 @@ MODEL_DEFAULTS = {
     # high ("By default, Qwen4 operates in thinking mode reasoning_effort=high"; the page offers none / low / high /
     # max, max the template's xhigh - docs/QWEN4MOE_PLAN.md, section 3A)
     QWEN4: ({"temperature": 1.0, "top_p": 0.95, "top_k": 20}, "high"),
-    # NemoChonk-Nano-95B-A7B-Preview (maya-nemochonk): a reasoning model whose released template writes reasoning_effort
-    # low / high / max; low is the template's own default; sampling temperature 0.7, top_p 0.95.
-    "nemochonk": ({"temperature": 0.7, "top_p": 0.95}, "low"),
+    # NemoChonk-Nano-95B-A7B-Preview (maya-nemochonk): mistralai/NemoChonk-Nano-95B-A7B-Preview card ("Recommended
+    # sampling": temperature 1.0, top_p 1.0, min_p 0.005; reasoning_effort low / high / max, high default).
+    "nemochonk": ({"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}, "high"),
 }
 GLM53 = "glm53"
 
@@ -243,7 +243,7 @@ def check_thinking_budget(value) -> int:
 GGML_BLOCKS = {"IQ1_S": (256, 50), "IQ1_M": (256, 56), "IQ2_XXS": (256, 66), "IQ2_XS": (256, 74), "IQ2_S": (256, 82),
                "IQ3_XXS": (256, 98), "IQ3_S": (256, 110), "IQ4_XS": (256, 136), "IQ4_NL": (32, 18), "Q2_K": (256, 84),
                "Q3_K": (256, 110), "Q4_K": (256, 144), "Q5_K": (256, 176), "Q6_K": (256, 210), "Q8_0": (32, 34),
-               "BF16": (1, 2), "F16": (1, 2)}
+               "MXFP4": (32, 17), "BF16": (1, 2), "F16": (1, 2)}
 
 
 # The Qwen4 engine's setup module imports nothing of Maya's (clean room): this table is handed to it here, and its
@@ -422,6 +422,8 @@ QUANTS = (
     ("ling", "maya-s", "Maya-S", "ling-3.2-air-maya-s"),
     ("ling", "maya-m", "Maya-M", "ling-3.2-air-maya-m"),
     ("ling", "maya-l", "Maya-L", "ling-3.2-air-maya-l"),
+    # NemoChonk-Nano-95B-A7B-Preview (maya-nemochonk): lossless Maya-L (MXFP4 experts + BF16 dense, MTP built in)
+    ("nemochonk", "maya-l", "Maya-L", "nemochonk-maya-l"),
 )
 # the other files the setup offers, as shown after the model's name (a GLM download not listed: its own name); also
 # the ones an install can still have though the list no longer offers them (DeepSeek's UD-Q4_K_XL: maya.DS4_BY_HAND)
@@ -575,6 +577,8 @@ def config_stem(family: str, key: str | None) -> str | None:
     if family == QWEN4:                                # (unsloth's quant by its key; a GGUF of the user's own: one -
         k = str(key or "").lower()                     #  never None: the setup writes f"{config_stem(...)}.json")
         return f"maya-qwen4-{k}" if k in QWEN4_NAMES else "maya-qwen4"
+    if family == "nemochonk":
+        return f"maya-{setup_id(family, key)}" if setup_id(family, key) else "maya-nemochonk"
     return f"maya-{setup_id(family, key)}" if family in ("minimax", "hy4") and setup_id(family, key) else None
 
 
@@ -620,11 +624,12 @@ def resolve(name: str, glm_downloads=()) -> tuple | None:
         return QWEN4, qwen4_key(low)
     if low in QWEN4_IDS:                               # (... or the model alone: its files then asked)
         return QWEN4, None
-    for f in ("deepseek", "minimax", "qwen", "hy4", QWEN4, "nemochonk"):
+    for f in ("deepseek", "minimax", "qwen", "hy4", QWEN4):
         if low == MODEL[f].lower():
             return f, None
-    if low in ("nemochonk", "nemochonk-nano-95b", "nemochonk-nano-95b-a7b-preview"):
-        return "nemochonk", "mxfp4_moe"
+    if low in ("nemochonk", "nemochonk-nano", "nemochonk-nano-95b", "nemochonk-nano-95b-a7b",
+               "nemochonk-nano-95b-a7b-preview", "mistral-5-nano", "mistral5-nano"):
+        return "nemochonk", "maya-l"
     return None
 
 
@@ -761,7 +766,7 @@ def config_key(cfg: dict) -> str | None:
         hit = resolve(str(q)) if q else None           # (a full name: "Qwen4-35B-A3B-UD-Q4_K_XL")
         return hit[1] if hit and hit[0] == QWEN4 else (qwen4_key(str(q)) or str(q).lower()) if q else None
     if fam == "nemochonk":
-        return str(inst.get("nemochonk_quant") or inst.get("quant") or "mxfp4_moe").lower()
+        return str(inst.get("nemochonk_quant") or inst.get("quant") or "maya-l").lower()
     return inst.get("quant")
 
 
