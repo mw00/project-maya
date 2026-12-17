@@ -94,6 +94,10 @@ struct Exl3Experts {
                 part.emplace_back(l.trellis[r], l.trellis_bytes());
             }
             if (!apart(part, l.bytes)) return bad(err, w + ": an expert's parts overlap or leave its bytes");
+            size_t sum = 0;
+            for (const auto& p : part) sum += p.second;
+            if (l.bytes - sum >= l.trellis_bytes() / (size_t) l.k2)   // (one matrix, half a bit more.  The files keep 12 bytes)
+                return bad(err, w + ": an expert has " + std::to_string(l.bytes - sum) + " bytes more than its parts (a K too low?)");
             for (size_t e = 0; e < l.file.size(); ++e) {
                 const int f = l.file[e];
                 if (f < 0) return bad(err, where(il, (int) e) + " is missing");

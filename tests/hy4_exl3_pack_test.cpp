@@ -110,6 +110,7 @@ int main() {
     fault("K 3.5", "half bits", [&](Made& m) { word(m.lines[0], 2, "7"); });
     fault("another codebook", "codebook", [&](Made& m) { word(m.lines[0], 3, "1"); });
     fault("a higher K than the bytes hold", "overlap or leave", [&](Made& m) { word(m.lines[0], 2, "6"); });
+    fault("a lower K than the bytes hold", "K too low", [&](Made& m) { word(m.lines[0], 2, "4"); });
     fault("another shape", "experts of", [&](Made& m) { word(m.lines[0], 4, "384"); });
     fault("a trellis on an odd place", "address", [&](Made& m) { word(m.lines[0], 9, "1"); });
     fault("parts over each other", "overlap or leave", [&](Made& m) { word(m.lines[0], 7, "0"); });
