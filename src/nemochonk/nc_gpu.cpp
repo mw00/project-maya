@@ -60,14 +60,16 @@ vecf load_vec(const gguf_tensor * t) {
 }
 
 // NC_PROF=1: the device is waited for at each phase's end and the phases' times are summed, printed at exit
-enum { ph_embed, ph_hc, ph_gdp, ph_attn, ph_dense, ph_route, ph_upload, ph_experts, ph_shared, ph_head, ph_n };
+enum { ph_embed, ph_hc, ph_gdp, ph_attn, ph_dense, ph_route, ph_upload, ph_experts, ph_shared, ph_head, ph_eup,
+       ph_n };
 const char * const k_ph_name[ph_n] = {"embed", "hc", "gdp", "attn", "dense", "route", "upload", "experts", "shared",
-                                      "head"};
+                                      "head", "exp-up"};
 
 constexpr int64_t k_chunk = 256;           // inputs per step at most
 constexpr int64_t k_score_floats = 32 << 20;  // the attention score buffer (128 MiB)
 constexpr int64_t k_head_rows = 32;        // logits rows per output product
-constexpr int     k_upd_cap = 4096;        // expert table entries one step may change
+constexpr int     k_upd_cap = 4096;
+constexpr int64_t k_pv_part = 4 << 20;     // the attention PV's key-split sums (16 MiB)        // expert table entries one step may change
 
 // the attention cache: int8 rows, an FP32 scale each
 struct dev_attn {
@@ -91,6 +93,7 @@ class gpu_backend final : public q4::backend {
   public:
     gpu_backend(const model & m, const gpu_options & o) : m_(m), hp_(m.hp()), o_(o) {
         prof_ = std::getenv("NC_PROF") && std::atoi(std::getenv("NC_PROF")) > 0;
+        prof_gpu_ = prof_ && std::atoi(std::getenv("NC_PROF")) == 2;
         q4::gpu_backend_options go;
         go.devices = {o.device};
         ops_ = q4::make_gpu_dev_ops(go);
@@ -120,9 +123,6 @@ class gpu_backend final : public q4::backend {
         upload_weights();
         alloc_buffers();
         register_experts();
-        if (direct_) {
-            init_table();
-        }
         // what one sequence takes, then the expert slots in what is left
         for (uint32_t il = 0; il < hp_.n_layer; ++il) {
             if (hp_.is_recr(il)) {
@@ -147,6 +147,9 @@ class gpu_backend final : public q4::backend {
             n_slots = std::min<uint64_t>(n_slots, (uint64_t) std::max<int64_t>(o.max_slots, hp_.n_expert));
         }
         alloc_slots((int64_t) n_slots);
+        if (direct_) {
+            init_table();
+        }
         info_.experts_vram = (uint64_t) n_slots_;
         info_.experts_ram = 0;
         const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -158,6 +161,7 @@ class gpu_backend final : public q4::backend {
     }
 
     ~gpu_backend() override {
+        prof_flush();
         if (prof_) {
             double tot = 0;
             for (int i = 0; i < ph_n; ++i) {
@@ -550,6 +554,16 @@ class gpu_backend final : public q4::backend {
                 htab_[(size_t) il * 2 * NE + NE + e] = host_rows(il, (int32_t) e, false);
             }
         }
+        if (std::getenv("NC_FAKEHIT")) {
+            // timing only (wrong output): every expert's rows in some VRAM slot, nothing moves
+            fakehit_ = true;
+            for (size_t k = 0; k < htab_.size() / 2; ++k) {
+                const uint32_t il = (uint32_t) (k / NE);
+                uint8_t * p = slots_ + (uint64_t) (k % (uint64_t) n_slots_) * slot_bytes_;
+                htab_[(size_t) il * 2 * NE + k % NE] = p;
+                htab_[(size_t) il * 2 * NE + NE + k % NE] = p + max_up_bytes_;
+            }
+        }
         ops_->copy(L_, b_.etab, htab_.data(), 8 * htab_.size());
         score_.assign((size_t) hp_.n_layer * NE, 0.0f);
         used_step_.assign((size_t) hp_.n_layer * NE, 0);
@@ -585,6 +599,9 @@ class gpu_backend final : public q4::backend {
     // lowest score when theirs is higher - at most `budget` a step. The DMA copies and the table update queue on the
     // compute stream before the next step's products.
     void manage(int64_t T_dev) {
+        if (fakehit_) {
+            return;
+        }
         const int64_t NE = hp_.n_expert, NU = hp_.n_expert_used;
         ops_->sync(L_);
         if (T_dev > 0) {
@@ -692,6 +709,7 @@ class gpu_backend final : public q4::backend {
         b_.aout = dfloats(T * H * D);
         b_.iq = dfloats(T * hp_.idx_n_head * hp_.idx_dim);
         b_.kt = dfloats(T * D);
+        b_.pvpart = dfloats(k_pv_part);
         b_.vt = dfloats(T * D);
         b_.ikt = dfloats(T * hp_.idx_dim);
         b_.iw = dfloats(T * hp_.idx_n_head);
@@ -719,6 +737,9 @@ class gpu_backend final : public q4::backend {
         b_.tiles = (int32_t *) dalloc(4ull * 3 * (T * NU + hp_.n_expert) * hp_.n_layer);
         grouped_ = !std::getenv("NC_GROUPED") || std::atoi(std::getenv("NC_GROUPED")) != 0;
         b_.dsel = (int32_t *) dalloc(4 * 8 * NU);
+        prec_ = std::getenv("NC_PREC") ? std::atoi(std::getenv("NC_PREC")) : 1;
+        fast_down_ = !std::getenv("NC_FASTDOWN") || std::atoi(std::getenv("NC_FASTDOWN")) != 0;
+        b_.codes = dfloats(8 * NU * kg::moe_codes_floats((int) FX, 2));
         b_.dwts = dfloats(8 * NU);
         h_.selring = (int32_t *) dalloc(4ull * hp_.n_layer * 8 * NU, q4_mem::host_pinned);
         h_.upd_idx = (int32_t *) dalloc(4ull * k_upd_cap, q4_mem::host_pinned);
@@ -971,7 +992,7 @@ class gpu_backend final : public q4::backend {
             kg::attn_softmax(st_, b_.sc, (int) nt, (int) H, (int) n_kv, (int) (n0 + t0), scale,
                              sparse ? b_.keep + t0 * n_kv : nullptr, (int) n_kv);
             kg::attn_pv(st_, b_.sc, (int) nt, (int) H, (int) n_kv, (int) (n0 + t0), c.v, c.vs, (int) D,
-                        b_.aout + t0 * H * D);
+                        b_.aout + t0 * H * D, b_.pvpart, k_pv_part);
         }
         mm(d.wo, b_.aout, H * D, T, b_.y, E);
     }
@@ -991,16 +1012,24 @@ class gpu_backend final : public q4::backend {
         const int64_t F = hp_.n_ff_exp[il];
         mm(d.gate_inp, b_.shortcut, E, T, b_.rlog, NE);
         mm(d.latent_down, b_.shortcut, E, T, b_.lat, LD);
-        if (direct_ && T <= 8 && kg::moe_type_ok(d.up_exps->type) && kg::moe_type_ok(d.down_exps->type)) {
+        if (direct_ && T <= dev_route_max_ && kg::moe_type_ok(d.up_exps->type) && kg::moe_type_ok(d.down_exps->type)) {
             // decode: the routing, the experts and their weighted sum on the device, the experts' rows from the table
             // (VRAM or the bus); the choice goes back to the host after the step (manage)
             kg::route_topk(st_, b_.rlog, (int) T, (int) NE, (int) NU, sm.probs_b_dev, hp_.bias_on_logits,
                            hp_.expert_norm, hp_.expert_scale, b_.dsel, b_.dwts);
+            mark(ph_route);
             const uint8_t * const * tab = b_.etab + (size_t) il * 2 * NE;
             kg::moe_up(st_, d.up_exps->type, tab, q4::row_bytes(d.up_exps->type, LD), (int) LD, (int) F, b_.lat,
                        (int) LD, b_.dsel, (int) T, (int) NU, hp_.relu_clamp, b_.eu);
-            kg::moe_down(st_, d.down_exps->type, tab + NE, q4::row_bytes(d.down_exps->type, F), (int) F, (int) LD,
-                         b_.eu, b_.dsel, b_.dwts, (int) T, (int) NU, b_.routed);
+            mark(ph_eup);
+            const uint64_t drb = q4::row_bytes(d.down_exps->type, F);
+            if (fast_down_ && kg::moe_down_fast_ok(d.down_exps->type, drb)) {
+                kg::moe_down_fast(st_, d.down_exps->type, tab + NE, drb, (int) F, (int) LD, b_.eu, b_.dsel, b_.dwts,
+                                  (int) T, (int) NU, b_.routed, b_.codes, prec_);
+            } else {
+                kg::moe_down(st_, d.down_exps->type, tab + NE, drb, (int) F, (int) LD, b_.eu, b_.dsel, b_.dwts,
+                             (int) T, (int) NU, b_.routed);
+            }
             ops_->copy(L_, h_.selring + (size_t) il * 8 * NU, b_.dsel, 4ull * T * NU);
             dev_steps_ = T;
             mark(ph_experts);
@@ -1247,18 +1276,46 @@ class gpu_backend final : public q4::backend {
         if (!prof_) {
             return;
         }
+        if (prof_gpu_) {
+            // NC_PROF=2: a timestamp on the stream, no wait; prof_flush() books them
+            if (ev_used_ == ev_.size()) {
+                ev_.push_back(kg::event_new());
+            }
+            kg::event_record(st_, ev_[ev_used_]);
+            ev_ph_.resize(ev_.size());
+            ev_ph_[ev_used_++] = p;
+            if (ev_used_ >= 4096) {
+                prof_flush();
+            }
+            return;
+        }
         ops_->sync(L_);
         const auto now = std::chrono::steady_clock::now();
         prof_t_[p] += std::chrono::duration<double>(now - prof_last_).count();
         prof_last_ = now;
     }
-    bool prof_ = false;
+    void prof_flush() {
+        if (!prof_gpu_ || ev_used_ == 0) {
+            return;
+        }
+        ops_->sync(L_);
+        for (size_t i = 1; i < ev_used_; ++i) {
+            prof_t_[ev_ph_[i]] += 1e-3 * kg::event_ms(ev_[i - 1], ev_[i]);
+        }
+        // the last stays the first of the next round
+        std::swap(ev_[0], ev_[ev_used_ - 1]);
+        ev_used_ = 1;
+    }
+    bool prof_ = false, prof_gpu_ = false;
+    std::vector<void *> ev_;
+    std::vector<int> ev_ph_;
+    size_t ev_used_ = 0;
     double prof_t_[ph_n] = {};
     std::chrono::steady_clock::time_point prof_last_ = std::chrono::steady_clock::now();
 
     struct dbufs {
         float *S, *cur, *shortcut, *y, *tmp, *emb, *qkv, *mixed, *beta, *alpha, *gate, *gout;
-        float *kt, *vt, *ikt;
+        float *kt, *vt, *ikt, *pvpart, *codes;
         float *q, *aout, *iq, *iw, *xn, *ffu, *rlog, *lat, *routed, *gath, *eu, *eo, *wts, *sc, *isc, *logits;
         int32_t *rows, *pos, *ident, *tiles, *dsel, *upd_idx;
         float * dwts;
@@ -1309,7 +1366,10 @@ class gpu_backend final : public q4::backend {
     std::vector<uint64_t>        used_step_;                // [layer][expert]: the last step that used it
     uint64_t                     step_ = 0;
     int                          adapt_ = 16, adapt_pp_ = 512;
-    int64_t                      dev_steps_ = 0;           // inputs of this step routed on the device (0: the host)
+    int64_t                      dev_steps_ = 0;
+    bool                         fakehit_ = false, fast_down_ = true;
+    int                          prec_ = 1;
+    int64_t                      dev_route_max_ = std::getenv("NC_DEVROUTE") ? std::atoi(std::getenv("NC_DEVROUTE")) : 8;           // inputs of this step routed on the device (0: the host)
     std::vector<const void *>    registered_;
     std::map<int32_t, dev_seq>   seqs_;
     std::map<int32_t, dev_rp>    rps_;

@@ -46,8 +46,9 @@ void attn_qk(void * st, const float * q, int T, int G, int Dm, const int8_t * K,
 // then, in place, softmax(sc * scale) over the causal keys kept by keep [T][ldk] (nullptr: every key)
 void attn_softmax(void * st, float * sc, int T, int H, int ldsc, int n0, float scale, const uint8_t * keep, int ldk);
 // out[t][h][:] = sum_j p[t][h][j] * V[j][:] over the causal keys (H <= 16)
+// (part: room for the key splits' partial sums, part_floats floats)
 void attn_pv(void * st, const float * p, int T, int H, int ldsc, int n0, const int8_t * V, const float * vs, int D,
-             float * out);
+             float * out, float * part, int64_t part_floats);
 // the indexer's score: sc[t][j] = scale * sum_h relu(q[t][h] . ik[j]) * w[t][h] for j < n0 + t + 1
 void idx_score(void * st, const float * q, const float * w, int T, int IH, int ID, const int8_t * ik,
                const float * iks, int n0, float scale, float * sc, int ldsc);
@@ -72,8 +73,20 @@ void moe_up(void * st, uint32_t type, const uint8_t * const * tab, uint64_t rb, 
 void moe_down(void * st, uint32_t type, const uint8_t * const * tab, uint64_t rb, int n_in, int n_out,
               const float * u, const int32_t * sel, const float * wts, int T, int NU, float * y);
 bool moe_type_ok(uint32_t type);
+// the down products through maya-qwen4moe's fast MoE GEMV (int8 codes of u at precision P, 1 or 2; codes: room for
+// T * NU rows of moe_codes_floats(n_in, P)), when it takes the type
+bool    moe_down_fast_ok(uint32_t type, uint64_t rb);
+int64_t moe_codes_floats(int n_in, int P);
+void    moe_down_fast(void * st, uint32_t type, const uint8_t * const * tab, uint64_t rb, int n_in, int n_out,
+                      const float * u, const int32_t * sel, const float * wts, int T, int NU, float * y, float * codes,
+                      int P);
 // tab[idx[i]] = val[i]
 void table_set(void * st, const uint8_t ** tab, const int32_t * idx, const uint8_t * const * val, int n);
+
+// GPU timestamps for the phase profile: a pool of events, recorded on the stream, read after a wait
+void *  event_new();
+void    event_record(void * st, void * ev);
+float   event_ms(void * a, void * b);  // the time between two recorded, completed events
 
 // host memory the device may read directly (DMA): pages of the mapped model file, registered read-only. Returns
 // false (and leaves nothing registered) when the runtime refuses.
