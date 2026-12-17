@@ -283,17 +283,18 @@ class ServeChats(unittest.TestCase):
                 self.assertEqual(e.count(f"request 2 (conversation {at})"), 1)
 
     def test_experts_move_while_two_write(self):
-        """HY4_CHATS_MOVE=1: at a point of either answer both stop, the experts move, both go on.  This engine's rows do not
-        depend on where an expert is, so every answer is still the one alone.  Off, none moves while two write."""
+        """At a point of either answer both stop, the experts move, both go on.  This engine's rows do not
+        depend on where an expert is, so every answer is still the one alone.  HY4_CHATS_MOVE=0 or no points: none moves while two write."""
         moves = r"(\d+) moves at (\d+) points while two wrote"
-        for env, stops in (({"HY4_CHATS_MOVE": "1"}, None), ({"HY4_CHATS_MOVE": "1"}, self.stops), ({}, None)):
+        for env, stops in (({}, None), ({"HY4_CHATS_MOVE": "1"}, self.stops), ({"HY4_CHATS_MOVE": "0"}, None), ({"HY4_HOT_INSIDE": "0"}, None)):
             with self.subTest(env, stops=bool(stops)):
                 got, e, raised = self.run_chats(2, env, stops)
                 self.ends_well(e, raised)
                 self.assertEqual(self.wrong(got, stops), [])
                 said = re.findall(moves, "".join(e.err))
-                self.assertEqual(len(said), len(env))
-                if env:
+                on = "0" not in env.values()
+                self.assertEqual(len(said), int(on))
+                if on:
                     self.assertGreater(int(said[0][1]), 10)
                     self.assertGreaterEqual(int(said[0][0]), int(said[0][1]))
 

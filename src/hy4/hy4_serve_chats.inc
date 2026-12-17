@@ -7,8 +7,8 @@
 // overlaps their rounds.  The change from one to the other is always at one point of an answer: its next token is written
 // and not read yet (hy4::Answer::shown).  The windows are cut alike in both, so the same request gives the same tokens
 // either way as long as no expert moves.  Experts move when nobody else writes: after an answer, and inside one that is alone.
-// HY4_CHATS_MOVE=1: while two write as well - at a point of either one both stop, the experts the two of them used move, both
-// go on.  An answer then depends on what was written beside it and cannot be repeated.
+// While two write as well (HY4_CHATS_MOVE=0: not) - at a point of either one both stop, the experts the two of them used move,
+// both go on.  An answer then depends on what was written beside it and cannot be repeated.
 //
 // Kept conversations (MAYA_HY4_SLOT_KEEP) are one list for both: a request that does not go on with what its conversation
 // holds sets that aside and takes its own back.  Only a conversation nobody writes in is touched, and no stage runs meanwhile.
@@ -63,13 +63,13 @@ int serve_chats(hy4::Model& m, const std::vector<int>& eos, int n_draft, float f
     std::vector<std::unique_ptr<ChatGen>> run;
     std::deque<std::unique_ptr<ChatGen>> waiting;   // (in the order they came: one behind takes only what those ahead cannot use)
     PicKeep pic_keep;
-    hy4::InsidePoints inside;   // (HY4_HOT_INSIDE: an answer that is alone)
-    const int inside_most = serve_settings(pic_keep, inside);
+    hy4::InsidePoints inside;   // (HY4_HOT_INSIDE, or what two_move takes where it is not set)
+    int inside_most = serve_settings(pic_keep, inside);
     const bool move_two = [&] {        // (HY4_CHATS_MOVE)
         const char* e = std::getenv("HY4_CHATS_MOVE");
-        if (!e || std::atoi(e) == 0) return false;
-        const bool on = inside.on() && inside_most > 0 && m.can_swap();
-        std::printf("NOTE HY4_CHATS_MOVE%s\n", on ? ": experts move while two answers are written, the same request is not repeated word for word"
+        const bool on = hy4::two_move(e, std::getenv("HY4_HOT_INSIDE"), std::getenv("HY4_HOT_INSIDE_SWAPS"), inside, inside_most) && m.can_swap();
+        if (!on && (!e || std::atoi(e) == 0)) return false;   // (not asked for: nothing to say)
+        std::printf("NOTE HY4_CHATS_MOVE%s\n", on ? ": experts move while two answers are written, the same request is not repeated word for word (0: they do not)"
                                                   : " is off: it needs HY4_HOT_INSIDE's points and an engine that moves experts");
         std::fflush(stdout);
         return on;

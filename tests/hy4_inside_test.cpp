@@ -91,6 +91,20 @@ int main() {
             }
         }
     }
+    {   // --parallel 2: moves by default, the points as set
+        struct Case { const char *move, *at, *most; bool on; long long first; int n; };
+        for (const Case& c : {Case{nullptr, nullptr, nullptr, true, 128, 200}, Case{"", "", "", true, 128, 200},
+                              Case{"1", nullptr, nullptr, true, 128, 200}, Case{"0", nullptr, nullptr, false, -1, 1 << 30},
+                              Case{"0", "+64", "7", false, 64, 7}, Case{nullptr, "0", nullptr, false, -1, 1 << 30},
+                              Case{"1", "0", nullptr, false, -1, 1 << 30}, Case{nullptr, "600,+2048", nullptr, true, 600, 1 << 30},
+                              Case{nullptr, nullptr, "50", true, 128, 50}, Case{nullptr, nullptr, "0", false, 128, 0}}) {
+            hy4::InsidePoints p;
+            CHECK(hy4::InsidePoints::parse(c.at, p));
+            int most = hy4::InsidePoints::most(c.most);
+            CHECK(hy4::two_move(c.move, c.at, c.most, p, most) == c.on);
+            CHECK(p.after(0) == c.first && most == c.n);
+        }
+    }
     std::puts("hy4_inside_test: ok");
     return 0;
 }
