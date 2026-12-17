@@ -45,6 +45,16 @@ MODE = "helper"
 HELPER_ARGS = ["--max-context", "4352", "--threads", "on", "--dspark", "off", "--mmap-experts", "on",
                "--prefill-chunk", "4096", "--reserve-mib", "1024"]
 HELPER_ENV = {"DS4_RHELPER_HOT": "1", "DS4_RHELPER_ONLY": "1", "DS4_BORROW": "0"}
+# Names that belong to one run of the pair. When the server starts the engines once more because the VRAM reserve
+# came out short (server.py: self.__init__ with the lead's environment), both engines would inherit them from the
+# run before: the card's engine got DS4_RHELPER beside its DS4_RHELPER_SERVE and stopped ("one of them"), and the
+# lead kept the old DS4_RHELPER_SKIP_OUT (setdefault) while the card's engine waits for the new file.
+RUN_KEYS = ("DS4_RHELPER", "DS4_RHELPER_SERVE", "DS4_RHELPER_SKIP_OUT", "DS4_RHELPER_SKIP_FILE")
+
+
+def run_env_clean(env) -> dict:
+    """A copy of the environment without an earlier run's names (RUN_KEYS, also with MAYA_ in front)."""
+    return {k: v for k, v in dict(env).items() if k.removeprefix("MAYA_") not in RUN_KEYS}
 # (prompt chunks through the card too: measured faster; DS4_RHELPER_LATE: the card's sums waited for after the AMD
 #  GPU's own experts - the two compute side by side, the same sums)
 LEAD_ENV = {"DS4_RHELPER_HOT": "1", "DS4_RHELPER_PROMPT": "1", "DS4_RHELPER_LATE": "1"}
@@ -344,7 +354,7 @@ def engine_class(base, wait_gpu_release):
             exe, args, cwd, log, env = spawn
             m = self.mixed_cfg
             name = f"maya-rh-{os.getpid()}-{int(time.time())}"
-            henv = dict(fenv)
+            henv = run_env_clean(fenv)
             henv.update(HELPER_ENV)
             henv["DS4_RHELPER_SERVE"] = name
             lead_env = dict(LEAD_ENV)
@@ -374,7 +384,7 @@ def engine_class(base, wait_gpu_release):
                 self.part = subprocess.Popen([m["exe"], "--pack", pack, "--serve", *HELPER_ARGS], cwd=cwd,
                                              stdin=subprocess.DEVNULL, stdout=plog, stderr=subprocess.STDOUT, env=henv,
                                              preexec_fn=helper_pre)
-            lenv = dict(env or os.environ)
+            lenv = run_env_clean(env or os.environ)
             for k_, v_ in lead_env.items():
                 lenv.setdefault(k_, v_)   # (the config's env wins: a switch can be turned off for a test)
             lenv["DS4_RHELPER"] = name
