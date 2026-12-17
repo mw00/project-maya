@@ -22,8 +22,11 @@ int main() {
 #if defined(__GNUC__) || defined(__clang__)
 #define RO_TEST_AVX __attribute__((target("avx")))
 #else
-#include <intrin.h>
 #define RO_TEST_AVX
+#endif
+#if defined(_MSC_VER)
+#include <immintrin.h>
+#include <intrin.h>
 #endif
 
 namespace ro = maya::ds4::gguf::fma_ro;
@@ -38,12 +41,14 @@ RO_TEST_AVX void fma8_arrays(const float* a, const float* b, const float* c, flo
 }
 float value(uint32_t u) { float f; std::memcpy(&f, &u, 4); return f; }
 bool has_avx() {
-#if defined(__GNUC__) || defined(__clang__)
-    return __builtin_cpu_supports("avx");
-#else
+#if defined(_MSC_VER)
     int r[4];
     __cpuid(r, 1);
     return ((r[2] >> 27) & 1) && ((r[2] >> 28) & 1) && (_xgetbv(0) & 6) == 6;   // OSXSAVE, AVX, the OS saves YMM
+#elif defined(__GNUC__) || defined(__clang__)
+    return __builtin_cpu_supports("avx");
+#else
+    return false;
 #endif
 }
 
