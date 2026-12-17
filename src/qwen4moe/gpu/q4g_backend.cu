@@ -1057,7 +1057,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 const char * e = std::getenv("MAYA_Q4_P4_DEC_DP4A");
                 return e == nullptr || std::atoi(e) != 0;
             }();
-            if (p4_dec_dp4a && (tls().fast || tls().fast_cls == q4fast_gdn) &&
+            if (decmm_ && p4_dec_dp4a && (tls().fast || tls().fast_cls == q4fast_gdn) &&
                 any_fast_.load(std::memory_order_relaxed) && a.T <= 8 &&
                 tls().fast_cls != q4fast_router && tls().fast_cls != q4fast_head &&
                 q4g_p4_compiled() && q4g_p4_cur_dev()) {
@@ -1538,7 +1538,7 @@ class q4g_ops final : public q4g_ops_base, public q4_dev_fb, public q4_dev_mm_mu
                 const char * e = std::getenv("MAYA_Q4_P4_DEC_DP4A");
                 return e == nullptr || std::atoi(e) != 0;
             }();
-            if (p4_dec_dp4a && (tls().fast || tls().fast_cls == q4fast_gdn) &&
+            if (decmm_ && p4_dec_dp4a && (tls().fast || tls().fast_cls == q4fast_gdn) &&
                 any_fast_.load(std::memory_order_relaxed) &&
                 tls().fast_cls != q4fast_router && tls().fast_cls != q4fast_head &&
                 q4g_p4_compiled() && q4g_p4_cur_dev() && q4g_dec_i8g128_multi_supported(a, n)) {
