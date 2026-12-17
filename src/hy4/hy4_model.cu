@@ -6694,6 +6694,24 @@ struct Model::Impl {
         return on;
 #endif
     }
+    // (4-bit flash: opt-in.  HY4_ATTN_FLASH_4BIT is the flash-specific override; when it is
+    //  unset, the master HY4_ATTN_4BIT_FAST enables it too (with HY4_ATTN_FLASH=1).)
+    static bool flash_4bit_on() {
+#if defined(MAYA_USE_HIP)
+        return false;
+#else
+        static const bool on = [] {
+            const char* f = std::getenv("HY4_ATTN_FLASH_4BIT");
+            const char* a = std::getenv("HY4_ATTN_4BIT_FAST");
+            const bool v = f ? (std::atoi(f) != 0) : (a && std::atoi(a) != 0);
+            if (v)
+                std::fprintf(stderr, "maya-hy4: 4-bit flash enabled (HY4_ATTN_FLASH_4BIT=%s HY4_ATTN_4BIT_FAST=%s)\n",
+                             f ? f : "-", a ? a : "-");
+            return v;
+        }();
+        return on;
+#endif
+    }
     // (attn_prompt / attn_sparse: the keys padded to a multiple of 8 - HY4_ATTN_PAD8=0: as before)
     static bool pad8() {
         static const bool on = std::getenv("HY4_ATTN_PAD8") && std::atoi(std::getenv("HY4_ATTN_PAD8")) != 0;
@@ -7096,7 +7114,8 @@ struct Model::Impl {
             };
             // (NVIDIA, the prompt path: the sub-batches [fl_a, fl_b) waiting for one attn_flash launch - attend; a
             //  sub-batch's 64 tokens are 64 blocks, too few for the GPU)
-            const bool fl_on = T > W && !l.wrapped() && flash_on() && (int) kv_fmt < 2;
+            const bool fl_on = T > W && !l.wrapped() && H % 32 == 0 && flash_on() &&
+                               ((int) kv_fmt < 2 || flash_4bit_on());
             int fl_a = 0, fl_b = 0;
             auto flush_flash = [&] {
                 if (fl_b > fl_a &&
@@ -7309,7 +7328,8 @@ struct Model::Impl {
             // (B3b opt-in) during re-prefill attn_flash has no k0/valid_start and its
             // internal lo=p-window+1 would read the zeroed ring rows -> disable it so
             // the loop below uses attn_prompt with the replay_vlo key floor.
-            const bool fl = T > W && !l.wrapped() && !replay_in && flash_on() && (int) kv_fmt < 2 &&
+            const bool fl = T > W && !l.wrapped() && !replay_in && H % 32 == 0 && flash_on() &&
+                            ((int) kv_fmt < 2 || flash_4bit_on()) &&
                             k::attn_flash(gp.qcat, T, H, KL, R, l.kv, l.ring, nullptr, 0, nullptr, gp.pos, g.n_swa, scale,
                                           l.sinks, gp.o, s, (int) kv_fmt);
             if (fl) part(gp, "attn: one pass (flash)", T);
