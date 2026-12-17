@@ -492,8 +492,10 @@ def nemochonk_pictures(cfg: dict) -> bool:
 
 def nemochonk_has_mtp(cfg: dict) -> bool | None:
     """Whether a NemoChonk config has an MTP drafter: explicit --mtp, a sidecar mtp-*.gguf beside --model, or
-    an inline MTP block in the GGUF (Maya-L: nextn_predict_layers > 0 or blk.<n_layers>.* in a split shard).
+    an inline MTP block in the GGUF (Maya-L: nextn_predict_layers/num_mtp_layers > 0 or mtp_layers.*/blk.<n>.*).
     Returns None when the GGUF cannot be read (not on disk yet), matching qwen4moe_has_mtp."""
+    if (cfg.get("installer") or {}).get("mtp") in ("builtin", "inline", True):
+        return True
     args = [str(a) for a in cfg.get("args") or []]
     mtp = flag(args, "--mtp")
     if mtp and Path(mtp).is_file():
@@ -517,7 +519,8 @@ def nemochonk_has_mtp(cfg: dict) -> bool | None:
             from gguf_reader import GGUFFile
             g = GGUFFile(p)
             md = g.metadata
-            has = int(md.get("nemochonk.nextn_predict_layers") or md.get("nextn_predict_layers") or 0) > 0
+            has = int(md.get("nemochonk.nextn_predict_layers") or md.get("nextn_predict_layers")
+                      or md.get("nemochonk.params.num_mtp_layers") or 0) > 0
             if not has:
                 n_blk = int(md.get("nemochonk.block_count") or 0)
                 prefix = f"blk.{n_blk}." if n_blk > 0 else "blk.40."
@@ -532,7 +535,7 @@ def nemochonk_has_mtp(cfg: dict) -> bool | None:
                             parts.append(cand)
                 for part in parts:
                     gp = g if part == p else GGUFFile(part)
-                    if any(t.name.startswith(prefix) or "nextn" in t.name for t in gp.tensors):
+                    if any(t.name.startswith((prefix, "mtp_layers.")) or "nextn" in t.name for t in gp.tensors):
                         has = True
                         break
             _nc_mtp[key] = has

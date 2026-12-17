@@ -207,6 +207,9 @@ def catalog(root: Path, glm_sizes: dict | None = None, cfg: dict | None = None, 
     lin, win = sys.platform.startswith("linux"), sys.platform == "win32"
     ling = _ling_downloads() if (backend == "hip" and lin) or (
         backend == "cuda" and (lin or win) and (not ccs or max(ccs) >= LING_MIN_CC)) else {}
+    # NemoChonk-Nano-95B-A7B-Preview (maya-nemochonk): lossless Maya-L on CUDA (V100+), AMD HIP, and Intel Arc SYCL
+    nc = _nemochonk_downloads() if backend != "metal" and (
+        backend in ("hip", "intel") or ((lin or win) and (not ccs or max(ccs) >= NEMOCHONK_MIN_CC))) else {}
     # Qwen4-35B-A3B (maya-qwen4moe): unsloth's and ISTA-DASLab's quants the download manifest lists, once the setup
     # sets the model up - by their makers, under "Other quants" (none is Maya's own, Q.QWEN4_QUANTS)
     q4 = _qwen4_downloads() if _offered(Q.QWEN4, "", backend, ccs) else {}
@@ -232,6 +235,14 @@ def catalog(root: Path, glm_sizes: dict | None = None, cfg: dict | None = None, 
                             "note": ("AMD, Linux" if backend == "hip" else "NVIDIA") + "; one answer at a time",
                             "installed": (fam, key) in have,
                             "size_gb": round(float(ling[key]["download_gb"]), 1)})
+            continue
+        if fam == "nemochonk":
+            if key in nc:
+                note = ("Intel Arc" if backend == "intel" else "AMD" if backend == "hip" else "NVIDIA") + \
+                    "; lossless MXFP4 + BF16, MTP built in; one answer at a time"
+                out.append({"id": ident, "family": fam, "name": Q.shown(fam, key), "group": "maya", "by": "Maya",
+                            "note": note, "installed": (fam, key) in have,
+                            "size_gb": round(float(nc[key]["download_gb"]), 1)})
             continue
         if fam == "hy4":
             if key in hy4:
@@ -343,6 +354,7 @@ def _qwen4_downloads() -> dict:
 
 
 LING_MIN_CC = 70                                     # (tools/ling_fit.py MIN_CC: maya-ling's kernels, V100 / RTX 20 on)
+NEMOCHONK_MIN_CC = 70                                # (maya-nemochonk's CUDA kernels: Volta V100 and newer)
 
 
 def _ling_downloads() -> dict:
@@ -352,6 +364,16 @@ def _ling_downloads() -> dict:
         sys.path.insert(0, str(ROOT))
         import maya                                    # (the setup's own table; nothing runs on import)
         return {k: maya.ling_entry(k) for k in maya.LING_QUANTS if maya.ling_published(k)}
+    except (Exception, SystemExit):  # noqa: BLE001 - a manifest not readable: not offered
+        return {}
+
+
+def _nemochonk_downloads() -> dict:
+    """NemoChonk-Nano-95B-A7B-Preview's downloads, by the setup's key ("maya-l"), from tools/nemochonk/download.json."""
+    try:
+        sys.path.insert(0, str(ROOT))
+        import maya
+        return {k: maya.nemochonk_entry(k) for k in maya.NEMOCHONK_QUANTS if maya.nemochonk_published(k)}
     except (Exception, SystemExit):  # noqa: BLE001 - a manifest not readable: not offered
         return {}
 

@@ -50,6 +50,7 @@ IDS = {
     "ling-3.2-air-maya-s": ("ling", "maya-s", "Ling-3.2-air · Maya-S"),
     "ling-3.2-air-maya-m": ("ling", "maya-m", "Ling-3.2-air · Maya-M"),
     "ling-3.2-air-maya-l": ("ling", "maya-l", "Ling-3.2-air · Maya-L"),
+    "nemochonk-maya-l": ("nemochonk", "maya-l", "NemoChonk Nano 95B-A7B · Maya-L"),
 }
 
 
@@ -69,6 +70,8 @@ class ModelDefaults(unittest.TestCase):
         self.assertEqual(Q.MODEL_DEFAULTS["deepseek"], ({"temperature": 1.0, "top_p": 1.0}, "high"))
         self.assertEqual(Q.MODEL_DEFAULTS["minimax"], ({"temperature": 1.0, "top_p": 0.95}, "auto"))
         self.assertEqual(Q.MODEL_DEFAULTS["qwen"], ({"temperature": 1.0, "top_p": 0.95, "top_k": 20}, "xhigh"))
+        self.assertEqual(Q.MODEL_DEFAULTS["nemochonk"], ({"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}, "high"))
+        self.assertEqual((maya.NEMOCHONK_SAMPLING, maya.NEMOCHONK_EFFORT), Q.MODEL_DEFAULTS["nemochonk"])
         self.assertEqual((maya.QWEN_SAMPLING, maya.QWEN_EFFORT), Q.MODEL_DEFAULTS["qwen"])
         self.assertEqual(Q.model_defaults({"exe": "/b/maya", "args": ["--pack", "/p", "--ple-gguf", "/g"]}),
                          ({"temperature": 1.0, "top_p": 0.95, "top_k": 20}, "xhigh"))
