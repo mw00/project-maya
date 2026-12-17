@@ -1,0 +1,148 @@
+// tests/hy4_exl3_pack_test.cpp - the EXL3 experts' lines of tensors.txt (src/hy4/hy4_exl3_pack.hpp): a good pack at
+// K 2, 2.5 and 3 with its experts in text order (0, 1, 10, 11, 2 ...) on odd addresses, and each fault refused.
+#include "../src/hy4/hy4_exl3_pack.hpp"
+
+#include <cstdio>
+#include <functional>
+
+using namespace hy4;
+
+static int fails = 0;
+static void ok(bool c, const std::string& what) {
+    if (!c) ++fails, std::printf("FAIL %s\n", what.c_str());
+}
+
+static constexpr int kExp = 12, kLat = 256, kFf = 384, kFirst = 1, kLayers = 3;
+
+struct Made {
+    std::vector<std::string> lines;
+    std::vector<size_t> files;
+    std::vector<uint64_t> at;   // [layer - kFirst][expert]
+    size_t bytes = 0;
+};
+
+static Made make(int k2) {
+    Made m;
+    const size_t tr = (size_t) (kLat / 16) * (kFf / 16) * 16 * (size_t) k2, v = 2 * (kLat + kFf) + 4, one = v + tr;   // (4 bytes of mark before a trellis, as in the files)
+    m.bytes = 3 * one;
+    m.at.assign((size_t) (kLayers - kFirst) * kExp, 0);
+    std::vector<std::pair<std::string, int>> order;   // (the files' order: by text)
+    for (int e = 0; e < kExp; ++e) order.emplace_back(std::to_string(e), e);
+    std::sort(order.begin(), order.end());
+    for (int il = kFirst; il < kLayers; ++il) {
+        // (in the file: down, gate, up)
+        const size_t first[3] = {one, 2 * one, 0};
+        std::string x = "x " + std::to_string(il) + " " + std::to_string(k2) + " 2 " + std::to_string(kLat) + " " +
+                        std::to_string(kFf) + " " + std::to_string(m.bytes);
+        for (int r = 0; r < 3; ++r) {
+            const size_t in = 2 * (size_t) (r == 2 ? kFf : kLat);
+            x += " " + std::to_string(first[r]) + " " + std::to_string(first[r] + in) + " " + std::to_string(first[r] + v);
+        }
+        m.lines.push_back(x);
+        uint64_t off = 1001 + (uint64_t) il;
+        for (const auto& [s, e] : order) {
+            m.lines.push_back("e " + std::to_string(il) + " " + s + " " + std::to_string(il - kFirst) + " " + std::to_string(off));
+            m.at[(size_t) (il - kFirst) * kExp + (size_t) e] = off;
+            off += m.bytes;
+        }
+        m.files.push_back((size_t) off);
+    }
+    return m;
+}
+
+static bool read(const Made& m, Exl3Experts& x, std::string& err) {
+    for (const std::string& l : m.lines) {
+        std::istringstream is(l);
+        std::string tag;
+        is >> tag;
+        if (!x.line(tag, is, kExp, err)) return false;
+    }
+    return x.check(kFirst, kLayers, kLat, kFf, m.files, err);
+}
+
+int main() {
+    std::string err;
+    for (const int k2 : {4, 5, 6}) {
+        const Made m = make(k2);
+        Exl3Experts x;
+        err.clear();
+        ok(read(m, x, err), "a good pack: " + err);
+        std::vector<std::vector<uint8_t>> mem;
+        std::vector<const uint8_t*> map;
+        for (const size_t n : m.files) mem.emplace_back(n);
+        for (const auto& f : mem) map.push_back(f.data());
+        x.bind(map);
+        for (int il = kFirst; il < kLayers; ++il) {
+            const Exl3Layer* l = x.get(il);
+            ok(l && l->bytes == m.bytes && l->slot() % 256 == 0 && l->slot() >= l->bytes && l->slot() < l->bytes + 256, "slot");
+            for (int e = 0; l && e < kExp; ++e)
+                ok(l->at[(size_t) e] == map[(size_t) (il - kFirst)] + m.at[(size_t) (il - kFirst) * kExp + (size_t) e],
+                   "expert " + std::to_string(e) + " by its number, not by its place");
+        }
+        ok(x.get(0) == nullptr && x.get(kLayers) == nullptr, "layers without experts");
+    }
+
+    // each fault alone, and the word its message has to hold
+    auto fault = [&](const char* what, const char* word, const std::function<void(Made&)>& f) {
+        Made m = make(5);
+        f(m);
+        Exl3Experts x;
+        std::string e;
+        const bool took = read(m, x, e);
+        ok(!took && e.find(word) != std::string::npos, std::string(what) + (took ? " was taken" : ": " + e));
+    };
+    auto word = [](std::string& l, int i, const std::string& to) {   // (word i of the line exchanged)
+        std::istringstream is(l);
+        std::string out, w;
+        for (int k = 0; is >> w; ++k) out += (k ? " " : "") + (k == i ? to : w);
+        l = out;
+    };
+    fault("an expert missing", "missing", [](Made& m) { m.lines.pop_back(); });
+    fault("an expert twice", "twice", [](Made& m) { m.lines.push_back(m.lines.back()); });
+    fault("a layer twice", "twice", [](Made& m) { m.lines.push_back(m.lines.front()); });
+    fault("a layer missing", "no EXL3 experts", [](Made& m) { m.lines.resize(1 + kExp); });
+    fault("an expert before its layer", "before its x line", [](Made& m) { m.lines.erase(m.lines.begin()); });
+    fault("a number too high", "is not one of", [&](Made& m) { word(m.lines[1], 2, "12"); });
+    fault("a file that is not there", "outside its file", [&](Made& m) { word(m.lines[1], 3, "7"); });
+    fault("a file cut short", "outside its file", [](Made& m) { m.files[0] -= 1; });
+    fault("an offset that wraps", "outside its file", [&](Made& m) { word(m.lines[1], 4, "18446744073709551615"); });
+    fault("two experts at one place", "overlap in file", [&](Made& m) { word(m.lines[2], 4, "1002"); });
+    fault("K 3.5", "half bits", [&](Made& m) { word(m.lines[0], 2, "7"); });
+    fault("another codebook", "codebook", [&](Made& m) { word(m.lines[0], 3, "1"); });
+    fault("a higher K than the bytes hold", "overlap or leave", [&](Made& m) { word(m.lines[0], 2, "6"); });
+    fault("another shape", "experts of", [&](Made& m) { word(m.lines[0], 4, "384"); });
+    fault("a trellis on an odd place", "address", [&](Made& m) { word(m.lines[0], 9, "1"); });
+    fault("parts over each other", "overlap or leave", [&](Made& m) { word(m.lines[0], 7, "0"); });
+    fault("a line cut short", "cut short", [](Made& m) { m.lines[0] = "x 1 5 2 256"; });
+
+    // the two packs' own layout (1536 x 1536, down | gate | up): their numbers, an expert's slot, and one byte too few
+    const size_t real[2][11] = {{5, 2230284, 743428, 746500, 749576, 1486856, 1489928, 1493004, 0, 3072, 6148},
+                                {6, 2672652, 890884, 893956, 897032, 1781768, 1784840, 1787916, 0, 3072, 6148}};
+    for (const auto& r : real)
+        for (const size_t less : {0, 1}) {
+            std::string l = "0 " + std::to_string(r[0]) + " 2 1536 1536 " + std::to_string(r[1] - less);
+            for (int i = 2; i < 11; ++i) l += " " + std::to_string(r[i]);
+            Exl3Experts x;
+            std::istringstream a(l), b("0 0 0 " + std::to_string(less));
+            std::string e;
+            const bool took = x.line("x", a, 1, e) && x.line("e", b, 1, e) && x.check(0, 1, 1536, 1536, {4000000}, e);
+            ok(took == (less == 0), "the packs' layout" + std::string(less ? ", a byte short, was taken" : ": " + e));
+            if (took) ok(x.get(0)->slot() == (r[0] == 5 ? 2230528u : 2672896u), "the packs' slot");
+        }
+
+    for (const int n : {-1, 0}) {   // (a pack that names no experts: an error, not an allocation of 2^64)
+        Exl3Experts x;
+        std::istringstream a("0 5 2 1536 1536 2230284 0 0 0 0 0 0 0 0 0");
+        std::string e;
+        ok(!x.line("x", a, n, e) && e.find("a model of") != std::string::npos, "a model of " + std::to_string(n) + " experts was taken");
+    }
+
+    // the old kernels asked for: a GPU's own setting counts before the one for all, an unknown word counts as none
+    ok(exl3_old_kernels(nullptr, "legacy") && exl3_old_kernels(nullptr, "legacy-f32") && exl3_old_kernels("legacy", "new") &&
+       exl3_old_kernels("x", "legacy"), "the old kernels were asked for and not seen");
+    ok(!exl3_old_kernels(nullptr, nullptr) && !exl3_old_kernels("", "") && !exl3_old_kernels(nullptr, "new") &&
+       !exl3_old_kernels("new", "legacy") && !exl3_old_kernels(nullptr, "Legacy"), "the old kernels were not asked for");
+
+    std::printf(fails ? "%d checks failed\n" : "hy4_exl3_pack_test: ok\n", fails);
+    return fails != 0;
+}

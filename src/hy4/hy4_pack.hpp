@@ -3,7 +3,8 @@
 //
 //   hy4.txt      `key value` lines; lists comma-separated
 //   tensors.txt  `file <i> <path>` (relative to the model's folder, model_dir in hy4.txt), then
-//                `t <name> <type> <file> <offset> <bytes> <ne0> <ne1> ...` (ggml's dims: ne0 innermost)
+//                `t <name> <type> <file> <offset> <bytes> <ne0> <ne1> ...` (ggml's dims: ne0 innermost),
+//                and `x` / `e` lines for routed experts in EXL3 form (hy4_exl3_pack.hpp)
 //   engram.bin   'HYE1', int32 vocab, modules, ngram, heads_per_ngram, head_dim, pad, table_rows; int32 token_map[vocab];
 //                int32 layers[modules]; uint64 multipliers[modules][ngram], primes[modules][cols], offsets[modules][cols]
 #pragma once
@@ -18,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "hy4_exl3_pack.hpp"
 #include "mm3_os.hpp"
 
 namespace hy4 {
@@ -73,6 +75,7 @@ struct Pack {
     std::vector<std::string> files;
     std::vector<const uint8_t*> map;
     std::vector<size_t> map_bytes;
+    Exl3Experts exl3;   // (none: the experts are ffn_*_exps tensors)
     Geo g;
     Engram eg;
 
@@ -117,6 +120,11 @@ struct Pack {
                 is >> x.name >> x.type >> x.file >> x.off >> x.bytes;
                 for (int64_t d; is >> d;) x.ne.push_back(d);
                 t[x.name] = std::move(x);
+            } else if (tag == "x" || tag == "e") {
+                if (!exl3.line(tag, is, (int) num("n_expert"), err)) {
+                    err = dir + "/tensors.txt: " + err;
+                    return false;
+                }
             }
         }
         map.assign(files.size(), nullptr);
@@ -137,7 +145,27 @@ struct Pack {
                 err = n + ": outside its file";
                 return false;
             }
-        return geo(err) && engram(err);
+        return geo(err) && exl3_experts(err) && engram(err);
+    }
+
+    // The trunk's routed experts in EXL3 form: all of its layers, and no second copy of them as tensors (the MTP block
+    // and the drafter keep theirs)
+    bool exl3_experts(std::string& err) {
+        if (!exl3.any()) return true;
+        for (int il = 0; il < g.n_layer; ++il)
+            for (const char* r : {"gate", "up", "down"}) {
+                const std::string n = "blk." + std::to_string(il) + ".ffn_" + r + "_exps.weight";
+                if (t.count(n)) {
+                    err = dir + "/tensors.txt: " + n + " beside EXL3 experts";
+                    return false;
+                }
+            }
+        if (!exl3.check(g.n_dense_lead, g.n_layer, g.n_lat, g.n_ff_exp, map_bytes, err)) {
+            err = dir + "/tensors.txt: " + err;
+            return false;
+        }
+        exl3.bind(map);
+        return true;
     }
 
     bool geo(std::string& err) {

@@ -1843,7 +1843,7 @@ int bench_lane(const std::string& pack_dir, int il, int n_exp_call, int n_tok) {
     const hy4::Tensor *tg = pk.get(p + "ffn_gate_exps.weight"), *tu = pk.get(p + "ffn_up_exps.weight"),
                       *td = pk.get(p + "ffn_down_exps.weight");
     if (!tg || !tu || !td) {
-        std::fprintf(stderr, "layer %d has no routed experts\n", il);
+        std::fprintf(stderr, "layer %d has no routed experts%s\n", il, pk.exl3.get(il) ? " in a GGUF type (EXL3 ones are not timed here)" : "");
         return 1;
     }
     auto tid = [](const std::string& t) {   // (ggml's type numbers: every block type the lane's rows take)
