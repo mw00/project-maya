@@ -8908,8 +8908,14 @@ struct Model::Impl {
             // (the first device's tail is a picture's room too, kVisTail: as many slots a layer as that takes, when it
             //  is more - the tail stays expert slots between prompts and pictures, so it costs the decode nothing)
             const size_t vneed = di == 0 && vis_mode == kVisTail ? vt.room_bytes() + 256 : 0;
-            // (an EXL3 lender: the cache's slots alone - the spare and the recent ones, whose experts RAM holds)
-            const int kmax = c.x3_lend ? std::min(min_slots - 1, recent_n) : min_slots - 1;
+            // (an EXL3 lender: the cache's slots alone - the spare and the recent ones, whose experts RAM holds;
+            //  DS4_EXL3_LEND_AUTO=1 lets each lending GPU size its own recent floor to cover its tail while leaving
+            //  at least one static expert and the spare slot)
+            const bool lend_auto = [] {
+                const char* v = ds4_env("DS4_EXL3_LEND_AUTO");
+                return v != nullptr && std::atoi(v) != 0;
+            }();
+            const int kmax = c.x3_lend ? (lend_auto ? min_slots - 2 : std::min(min_slots - 1, recent_n)) : min_slots - 1;
             const int k = (int) std::min<size_t>((std::max(need, vneed) + step - 1) / step, (size_t) std::max(0, kmax));
             const size_t cap = (size_t) k * step;
             if (vneed > cap)
@@ -9092,8 +9098,18 @@ struct Model::Impl {
                 l.slot.assign((size_t) l.n_exp, -1);
                 l.n_slots = std::max(0, std::min(total_slots, l.n_exp));
                 if (o.expert_cache && l.n_slots >= 2 && l.n_slots < l.n_exp) {   // (every expert fits: nothing to swap)
-                    int r = recent_n > 0 && !l.mtp && (!file_experts || (pk.gguf && ln_land)) &&
-                                    l.n_slots - 1 - recent_n >= 1 ? recent_n : 0;
+                    static const bool lend_auto = [] {
+                        const char* v = ds4_env("DS4_EXL3_LEND_AUTO");
+                        return v != nullptr && std::atoi(v) != 0;
+                    }();
+                    int r = 0;
+                    if (is_x3_lend && lend_auto && tail_keep > 0 && (!file_experts || (pk.gguf && ln_land))) {
+                        const int want_r = std::max(recent_n, tail_keep);
+                        r = l.n_slots - 2 >= tail_keep ? std::min(want_r, l.n_slots - 2) : 0;
+                    } else {
+                        r = recent_n > 0 && !l.mtp && (!file_experts || (pk.gguf && ln_land)) &&
+                            l.n_slots - 1 - recent_n >= 1 ? recent_n : 0;
+                    }
                     // (DS4_RECENT_FIT: a layer too small for the whole set keeps as many as leave a static and the spare -
                     //  not an EXL3 lender's)
                     bool x3l = false;
