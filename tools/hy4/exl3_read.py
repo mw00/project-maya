@@ -1,11 +1,13 @@
 """tools/hy4/exl3_read.py - reads the headers of an EXL3 (exllamav3) Hy4-flash model and checks every tensor in them.
 
     python tools/hy4/exl3_read.py --geometry <a maya-hy4 pack>/hy4.txt --experts <EXL3 folder> [--dense <EXL3 folder>]
+                                  [--experts-only]
 
 The first half of a packer: it says where each of the engine's tensors lies, and writes nothing. --experts is a whole
 model, --dense (optional) one of the matrices beside the routed experts alone, taken instead of the model's (a 6-bit
 set beside 2.5-bit experts; the unquantized tensors stay the whole model's). The shapes come from the geometry of a
-GGUF pack of the same model (tools/hy4/pack_gguf.py), not from the files.
+GGUF pack of the same model (tools/hy4/pack_gguf.py), not from the files.  --experts-only: the routed experts are all that is
+taken (pack_exl3.py); the model's other tensors may have any bitrate, or be missing, and are listed in `skipped`.
 
 Checked: the files against the folder's index (each tensor once, where the index says; a file the index does not name may
 hold only what stays in GGUF files, as the Engram tables' does), each tensor's bytes against its
@@ -30,6 +32,7 @@ from typing import NamedTuple
 SIZE = {"F64": 8, "F32": 4, "F16": 2, "BF16": 2, "F8_E4M3": 1, "I64": 8, "I32": 4, "I16": 2, "I8": 1, "U8": 1, "BOOL": 1}
 FLOATS = ("F32", "F16", "BF16")
 ROLES = ("gate", "up", "down")
+PARTS = ("trellis", "suh", "svh", "mul1", "weight", "bias")   # what a matrix's name may end in
 SIDE = 128                       # an EXL3 matrix's sides are multiples of this
 K2_EXPERTS = (4, 5, 6)           # the bitrates (2 K) the engine's kernels are to take: K 2, 2.5, 3 ...
 K2_DENSE = (4, 5, 6, 12)         # ... and 6
@@ -96,6 +99,7 @@ class Model(NamedTuple):
     mats: dict                   # engine name -> Mat
     layers: dict                 # block -> Layer
     left: tuple                  # (tensors of the folders that stay GGUF)
+    skipped: dict = {}           # experts only: the model's other tensors, not checked against it -> an EXL3 matrix's 2 K, else 0
 
 
 # ------------------------------------------------------------------ files
@@ -341,6 +345,26 @@ def _tail(m: Mat) -> bytes:
         return bytes(b & 0x7F if i % 2 else b for i, b in enumerate(f.read(2 * (m.stored - m.n))))
 
 
+def check_experts(tensors: dict, g: dict) -> Model:
+    """The routed experts alone, checked as in a whole model.  The other tensors are only known by their names."""
+    c, known = Check(tensors), set()
+    for name, _ in (x for part in wanted(g) for x in part.values()):
+        known |= {name, name.removesuffix(".weight")}
+    layers = {il: c.layer(g, il) for il in range(g["n_dense_lead"], g["n_layer"])}
+    left = tuple(sorted(filter(stays, c.rest)))
+    skipped = {}
+    for n in sorted(c.rest - set(left)):
+        base, _, part = n.rpartition(".")
+        if n in known or base in known and part in PARTS:
+            t = tensors[n]
+            skipped[n] = t.shape[2] // 8 if part == "trellis" and len(t.shape) == 3 else 0
+        else:
+            c.bad.append("%s: not a tensor of this model" % n)
+    if c.bad:
+        raise PackError(c.bad)
+    return Model({}, {}, layers, left, skipped)
+
+
 def check_folder(tensors: dict, g: dict, whole: bool) -> Model:
     """A folder's tensors against the geometry: a whole model's, or the matrices beside the routed experts alone."""
     c, (floats, mats) = Check(tensors), wanted(g)
@@ -387,14 +411,32 @@ def read_model(geometry: pathlib.Path, experts: pathlib.Path, dense: pathlib.Pat
     return m._replace(mats=got[1].mats, floats={k: v for k, v in m.floats.items() if k not in got[1].mats}) if dense else m
 
 
+def read_experts(geometry: pathlib.Path, experts: pathlib.Path) -> Model:
+    """A whole model's routed experts; its other tensors are not looked into (Model.skipped)."""
+    try:
+        return check_experts(read_folder(experts), read_geometry(geometry))
+    except PackError as e:
+        raise PackError(["%s: %s" % (experts.name, p) for p in e.problems]) from None
+
+
+def skipped_text(m: Model) -> str:
+    """What read_experts passed over, in one line."""
+    ks = sorted({k for k in m.skipped.values() if k})
+    return "not used and not checked: %d tensors beside the routed experts%s" % (
+        len(m.skipped), ", %d of them matrices at K %s" % (sum(map(bool, m.skipped.values())), ", ".join(map(k_text, ks))) if ks else "")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     ap.add_argument("--geometry", type=pathlib.Path, required=True, help="hy4.txt of a GGUF pack of the same model")
     ap.add_argument("--experts", type=pathlib.Path, required=True, help="the EXL3 model's folder")
     ap.add_argument("--dense", type=pathlib.Path, help="an EXL3 folder of the other matrices alone, taken instead")
+    ap.add_argument("--experts-only", action="store_true", help="the routed experts alone; the rest at any bitrate, or missing")
     a = ap.parse_args()
+    if a.dense and a.experts_only:
+        ap.error("--dense and --experts-only exclude each other")
     try:
-        m = read_model(a.geometry, a.experts, a.dense)
+        m = read_experts(a.geometry, a.experts) if a.experts_only else read_model(a.geometry, a.experts, a.dense)
     except (PackError, OSError) as e:
         print("exl3_read: %s" % e, file=sys.stderr)
         return 1
@@ -407,6 +449,9 @@ def main() -> int:
                                   sum(e.bytes for x in m.layers.values() for e in x.experts) / 1e9))
     if "output.weight" in m.floats:
         print("the output head is not quantized (%s)" % m.floats["output.weight"].tensor.dtype)
+    if a.experts_only:
+        print("%s; %d left to the GGUF files" % (skipped_text(m), len(m.left)))
+        return 0
     print("%d other matrices, K %s; %d tensors kept as they are; %d left to the GGUF files" %
           (len(m.mats), ", ".join(map(k_text, sorted({x.k2 for x in m.mats.values()}))), len(m.floats), len(m.left)))
     return 0

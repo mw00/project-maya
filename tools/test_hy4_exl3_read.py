@@ -183,6 +183,56 @@ class Exl3Read(unittest.TestCase):
                         seen |= {name, name.rsplit(".", 1)[0] + ".mul1"}
         self.assertEqual(seen, set(t))                       # (nothing in the files that was not looked at)
 
+    def test_the_experts_alone(self):
+        """The matrices beside them at any bitrate, or missing: said, not refused.  The experts keep every check."""
+        def alone(t, **k):
+            return R.read_experts(self.geo, self.put(t, **k))
+
+        def refused(t, said, **k):
+            with self.assertRaises(R.PackError) as e:
+                alone(t, **k)
+            self.assertIn(said, str(e.exception))
+        whole = self.read(model())
+        for dense in (4, 5, 8):                  # (a whole model of these is refused: the dense kernels take K 2, 2.5, 3, 6)
+            t = model(dense=dense)
+            m = alone(t)
+            for il, layer in m.layers.items():   # (each at its own bytes, wherever the others' sizes moved it)
+                self.assertEqual(len(layer.experts), 12)
+                for e, x in enumerate(layer.experts):
+                    data = x.file.read_bytes()[x.offset:x.offset + x.bytes]
+                    for r, at in zip(R.ROLES, x.at):
+                        for part, o in zip(("trellis", "suh", "svh"), at):
+                            want = t["model.layers.%d.mlp.experts.%d.%s_proj.%s" % (il, e, r, part)][2]
+                            self.assertEqual(data[o:o + len(want)], want)
+            self.assertEqual({il: y.k2 for il, y in m.layers.items()}, {1: (5, 5, 5), 2: (5, 5, 5)})
+            self.assertEqual(set(m.skipped), {n for n in t if ".experts." not in n})
+            self.assertEqual({k for k in m.skipped.values() if k}, {2 * dense})
+            self.assertIn("matrices at K %d" % dense, R.skipped_text(m))
+            with self.assertRaises(R.PackError):
+                self.read(t)
+        self.assertEqual([y.k2 for y in whole.layers.values()], [y.k2 for y in alone(model()).layers.values()])
+        t = model(dense=4)                       # one of them missing, one kept unquantized, one quantized that ours has as floats
+        del t["model.layers.1.self_attn.o_proj.suh"]
+        for x in ("trellis", "suh", "svh", "mul1"):
+            del t["lm_head." + x]
+        t["lm_head.weight"] = ["F16", [384, 256], bytes(384 * 256 * 2)]
+        del t["model.layers.1.self_attn.kv_b_proj.weight"]
+        t.update({n: [d, s, b] for n, d, s, b in exl3("model.layers.1.self_attn.kv_b_proj", 128, 384, 8, 1)})
+        self.assertEqual(len(alone(t).layers[1].experts), 12)
+        for bits in (3.5, 4, 1.5, 6):            # the experts' own bitrate: what the engine does not take is refused
+            refused(model(lambda il, role: bits), "the kernels take K 2, 2.5, 3 here")
+        refused(model(lambda il, role: 3.5 if il == 2 else 2.5), "model.layers.2.mlp.experts.0.gate_proj: 56 words a tile")
+        t = model(dense=4)
+        del t[X5 + "up_proj.svh"]
+        refused(t, X5 + "up_proj.svh: missing")
+        t = model(dense=4)
+        t["model.layers.1.mlp.something.weight"] = ["F32", [1], b"1234"]
+        refused(t, "model.layers.1.mlp.something.weight: not a tensor of this model")
+
+        def longer(h):
+            h["model.layers.1.self_attn.o_proj.suh"]["shape"][0] += 1
+        refused(model(dense=4), "o_proj.suh:", edit=longer)      # (a file whose header is wrong is not taken at all)
+
     def test_a_matrix_stored_wider_than_it_is(self):
         x = self.read(model()).mats["blk.1.attn_kv_a_mqa.weight"]
         self.assertEqual((x.n, x.stored, x.trellis.shape), (96, 128, (16, 8, 96)))

@@ -10,7 +10,8 @@ The lines for the experts (beside pack_gguf.py's `file` and `t`):
     e <layer> <expert> <file> <offset of its first byte>
 The nine numbers count from the expert's first byte and hold for all experts of the layer.
 
-Checked before anything is written: the whole EXL3 model (exl3_read.py), by the tensors' names.  Then, of the lines that
+Checked before anything is written: every routed expert of the EXL3 model (exl3_read.py), by the tensors' names.  Its other
+matrices are not used, whatever their bitrate; how many were passed over is printed.  Then, of the lines that
 are to be written: each part of each expert at the place the file's header gives for its name.
 """
 from __future__ import annotations
@@ -85,7 +86,7 @@ def write_pack(pack: pathlib.Path, experts: pathlib.Path, out: pathlib.Path) -> 
     if out.exists():
         raise R.PackError(["%s: there already" % out])
     g = R.read_geometry(pack / "hy4.txt")
-    m = R.read_model(pack / "hy4.txt", experts)
+    m = R.read_experts(pack / "hy4.txt", experts)
     old = (pack / "tensors.txt").read_text(encoding="utf-8").splitlines()
     if any(x.split()[:1] in (["x"], ["e"]) for x in old):
         raise R.PackError(["%s: has EXL3 experts itself, a GGUF pack is expected" % pack])
@@ -113,7 +114,7 @@ def write_pack(pack: pathlib.Path, experts: pathlib.Path, out: pathlib.Path) -> 
     (out / "tensors.txt").write_text(text, encoding="utf-8")     # (last: the file the engine looks for)
     every = [x for layer in m.layers.values() for x in layer.experts]
     return dict(k2=sorted({x.k2[0] for x in m.layers.values()}), experts=len(every), bytes=sum(x.bytes for x in every),
-                files=len(files), size=sum(f.stat().st_size for f in out.rglob("*") if f.is_file()))
+                files=len(files), skipped=R.skipped_text(m), size=sum(f.stat().st_size for f in out.rglob("*") if f.is_file()))
 
 
 def main() -> int:
@@ -129,6 +130,7 @@ def main() -> int:
         return 1
     print("%s: %d experts at K %s, %.2f GB in %d files, not copied. The pack itself: %.1f MB" %
           (a.out, r["experts"], ", ".join(map(R.k_text, r["k2"])), r["bytes"] / 1e9, r["files"], r["size"] / 1e6))
+    print(r["skipped"])
     return 0
 
 

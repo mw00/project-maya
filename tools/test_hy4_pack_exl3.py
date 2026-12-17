@@ -94,6 +94,13 @@ class PackExl3(unittest.TestCase):
                         x = "model.layers.%d.mlp.experts.%d.%s_proj.%s" % (il, e, R.ROLES[i // 3], ("suh", "svh", "trellis")[i % 3])
                         self.assertEqual(got[a:a + len(t[x][2])], t[x][2], x)
 
+    def test_matrices_it_does_not_use_may_have_any_bitrate(self):
+        r = P.write_pack(self.pack, self.put(T.model(dense=8)), self.out)
+        self.assertEqual((r["k2"], r["experts"]), ([5], 24))
+        self.assertIn("matrices at K 8", r["skipped"])
+        self.out = self.out.with_name("other")
+        self.refused(self.put(T.model(lambda il, role: 4, dense=8)), "the kernels take K 2, 2.5, 3 here")
+
     def test_lines_that_say_something_else_are_found(self):
         d = self.put(T.model())
         P.write_pack(self.pack, d, self.out)
