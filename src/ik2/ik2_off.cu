@@ -39,6 +39,21 @@ __global__ void off_fetch_plan_kernel(const uint8_t** blob, const int* __restric
                 break;
             }
         }
+        int lru_s = -1;
+        if (found < 0 && st.lru) {   // (the least recently used slot this visit does not use: the whole warp)
+            uint32_t best = 0xffffffffu;
+            int bs = -1;
+            for (int s = lane; s < st.n; s += 32) {
+                const uint32_t u = st.used[s];
+                if (u != seq && (bs < 0 || u < best)) best = u, bs = s;
+            }
+            for (int o = 16; o; o >>= 1) {
+                const uint32_t ob = __shfl_xor_sync(0xffffffffu, best, o);
+                const int os = __shfl_xor_sync(0xffffffffu, bs, o);
+                if (os >= 0 && (bs < 0 || ob < best || (ob == best && os < bs))) best = ob, bs = os;
+            }
+            lru_s = bs;
+        }
         if (lane == 0) {
             if (found >= 0) {   // still in staging from an earlier visit
                 st.used[found] = seq;
@@ -46,10 +61,14 @@ __global__ void off_fetch_plan_kernel(const uint8_t** blob, const int* __restric
                 ++n_stage;
             } else {            // the clock's next slot this visit does not use (st.n >= K: there is one)
                 int h = *st.hand, s = h;
+                if (lru_s >= 0) {
+                    s = lru_s;
+                } else {
                 for (int t = 0; t < st.n; ++t) {
                     s = h;
                     h = h + 1 == st.n ? 0 : h + 1;
                     if (st.used[s] != seq) break;
+                }
                 }
                 *st.hand = h;
                 st.tag[s] = key;

@@ -16089,6 +16089,8 @@ int main(int argc, char** argv) {
 #endif
             k::OffStage st;
             st.sb = sb, st.n = n_st;
+            // (EXL3 quants: the staging slots by least recent use - IK2_STAGE_LRU=0: the clock; =1 any model)
+            st.lru = getenv("IK2_STAGE_LRU") ? std::atoi(getenv("IK2_STAGE_LRU")) : (g_x3.on ? 1 : 0);
 #ifdef MAYA_USE_SYCL
             st.data = st_whole ? st_whole : dalloc<uint8_t>((size_t) n_st * sb);
 #else

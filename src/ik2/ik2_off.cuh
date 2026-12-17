@@ -30,6 +30,7 @@ struct OffStage {
     int* tag = nullptr;
     uint32_t* used = nullptr;
     int* hand = nullptr;
+    int lru = 0;   // 1: a miss takes the least recently used slot (used[]: the visit it was last read in), not the clock's
 };
 
 /// What one visit copies: the plan writes it, the copy reads it (device memory).
