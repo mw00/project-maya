@@ -8104,6 +8104,83 @@ struct Model::Impl {
                          from_pin, gath.size());
         return true;
     }
+    // the lent set chosen again by the scores now (HY4_HOT_MID_LEND): the ones still wanted stay where they are, the
+    // others give their room to the newly wanted (from HY4_PSTREAM's pinned copies only - else they stay the lane's)
+    bool arena_relend(std::string& err) {
+        Gpu& gp = G[0];
+        const double t0 = now_s();
+        struct Cand {
+            float v;
+            Layer* l;
+            int e;
+        };
+        std::vector<Cand> cand;
+        for (Layer& l : L) {
+            if (l.aptr == nullptr || hot.score.size() < (size_t) (l.il + 1) * g.n_expert) continue;
+            const float* sc = hot.score.data() + (size_t) l.il * g.n_expert;
+            double sum = 0;
+            for (int e = 0; e < g.n_expert; ++e) sum += std::max(0.0f, sc[e]);
+            if (sum <= 0) continue;
+            for (int e = 0; e < g.n_expert; ++e)
+                if (l.slot_of[(size_t) e] < 0 && sc[e] > 0) cand.push_back({(float) (sc[e] / sum), &l, e});
+        }
+        std::stable_sort(cand.begin(), cand.end(), [](const Cand& a, const Cand& b) { return a.v > b.v; });
+        // the wanted set: the first ones that fit the room, as arena_lend packs them
+        size_t at = arena_room0();
+        std::vector<Cand> want;
+        for (const Cand& c : cand) {
+            const size_t b = (c.l->blob + 255) & ~(size_t) 255;
+            if (at + b > gp.arena_b) continue;
+            at += b;
+            want.push_back(c);
+        }
+        std::vector<std::vector<char>> wanted(L.size());
+        for (const Cand& c : want) {
+            auto& w = wanted[(size_t) (c.l - L.data())];
+            if (w.empty()) w.assign((size_t) g.n_expert, 0);
+            w[(size_t) c.e] = 1;
+        }
+        // the room of the lent ones no longer wanted (or now in a VRAM slot), by size
+        std::vector<std::pair<size_t, unsigned long long>> room;   // (rounded size, address)
+        for (size_t li = 0; li < L.size(); ++li) {
+            Layer& l = L[li];
+            if (l.aptr == nullptr) continue;
+            for (int e = 0; e < g.n_expert; ++e) {
+                unsigned long long& a = l.a_addr[(size_t) e];
+                if (a == 0) continue;
+                const bool keep = !wanted[li].empty() && wanted[li][(size_t) e] && l.slot_of[(size_t) e] < 0;
+                if (keep) continue;
+                room.push_back({(l.blob + 255) & ~(size_t) 255, a});
+                a = 0;
+            }
+        }
+        CK(cudaSetDevice(gp.dev));
+        CK(cudaStreamSynchronize(gp.s));   // (the windows before done with the blobs written over now)
+        int moved = 0;
+        for (const Cand& c : want) {
+            Layer& l = *c.l;
+            if (l.a_addr[(size_t) c.e] != 0) continue;
+            const uint8_t* p = (size_t) c.e < l.ps_ptr.size() ? l.ps_ptr[(size_t) c.e] : nullptr;
+            if (p == nullptr) continue;
+            const size_t need = (l.blob + 255) & ~(size_t) 255;
+            size_t k = 0;
+            while (k < room.size() && room[k].first < need) ++k;
+            if (k == room.size()) break;
+            const unsigned long long a = room[k].second;
+            room.erase(room.begin() + (long) k);
+            l.a_addr[(size_t) c.e] = a;
+            CK(cudaMemcpyAsync((void*) a, p, l.tr[2] + l.cex.d_stride, cudaMemcpyHostToDevice, gp.s));
+            ++moved;
+        }
+        CK(cudaStreamSynchronize(gp.s));
+        if (!arena_retable(err)) return false;
+        const double dt = now_s() - t0;
+        ar.lend_s += dt;
+        if (hot.log)
+            std::fprintf(stderr, "maya-hy4: HY4_HOT_MID_LEND: %d experts moved into the arena in %.1f ms (%d lent)\n",
+                         moved, dt * 1e3, ar.lent);
+        return true;
+    }
     // the arena back as allocated (a prompt chunk, a picture): the lent experts the lane's again - the tables alone
     bool arena_take(std::string& err) {
         ar.tried = false;
@@ -13113,6 +13190,25 @@ bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits
     m->hot.rec = false;
     if (m->hot.on && !m->hot.quiet) {
         m->hot_settle(pos0);
+        // (HY4_HOT_MID=N, opt-in: within an answer too - every N kept tokens the placement moves at a token window's
+        //  start, at most HY4_HOT_MID_SWAPS experts.  The answer's text then depends on where the windows fell)
+        static const int mid_n = std::getenv("HY4_HOT_MID") ? std::atoi(std::getenv("HY4_HOT_MID")) : 0;
+        static const int mid_sw = std::getenv("HY4_HOT_MID_SWAPS") ? std::atoi(std::getenv("HY4_HOT_MID_SWAPS")) : 512;
+        if (mid_n > 0 && n <= W && m->hot.win_tokens >= mid_n) {
+            const int64_t sw0 = m->hot.swaps;
+            const double s0 = m->hot.swap_s;
+            if (!m->hot_rebalance(std::min(mid_sw, m->hot.max_swaps), err)) return false;
+            if (m->ar.lent > 0 && !m->arena_retable(err)) return false;
+            // (HY4_HOT_MID_LEND=K: every K-th such move the arena's lent experts are chosen again by the new scores)
+            static const int mid_lend = std::getenv("HY4_HOT_MID_LEND") ? std::atoi(std::getenv("HY4_HOT_MID_LEND")) : 0;
+            static int mid_round = 0;
+            if (mid_lend > 0 && m->ar.on && !m->ar.layout_only && m->ar.tried && m->G[0].layout == 2 &&
+                ++mid_round % mid_lend == 0 && !m->arena_relend(err))
+                return false;
+            if (m->hot.log)
+                std::fprintf(stderr, "maya-hy4: HY4_HOT_MID: %lld swaps in %.1f ms\n", (long long) (m->hot.swaps - sw0),
+                             1e3 * (m->hot.swap_s - s0));
+        }
         if (n <= W) {
             m->hot.rec = true;
             m->hot.pend_pos = pos0;
