@@ -18,16 +18,21 @@
 int main(int argc, char ** argv) {
     std::string path, ids_s;
     int threads = 0;
+    bool gpu = false;
+    int64_t ctx = 8192, slots = 0;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string { return i + 1 < argc ? argv[++i] : ""; };
         if (a == "--model") path = next();
         else if (a == "--ids") ids_s = next();
         else if (a == "--threads") threads = std::atoi(next().c_str());
+        else if (a == "--gpu") gpu = true;
+        else if (a == "--ctx") ctx = std::atoll(next().c_str());
+        else if (a == "--slots") slots = std::atoll(next().c_str());
         else { std::fprintf(stderr, "maya-nemochonk: unknown argument %s\n", a.c_str()); return 2; }
     }
     if (path.empty() || ids_s.empty()) {
-        std::fprintf(stderr, "usage: maya-nemochonk --model M.gguf --ids 1,2,3 [--threads N]\n");
+        std::fprintf(stderr, "usage: maya-nemochonk --model M.gguf --ids 1,2,3 [--threads N] [--gpu [--ctx N] [--slots N]]\n");
         return 2;
     }
     try {
@@ -39,9 +44,23 @@ int main(int argc, char ** argv) {
                      hp.n_vocab, m->expert_bytes() / 1073741824.0, m->dense_bytes() / 1073741824.0);
         std::vector<int32_t> ids;
         for (char * p = std::strtok(&ids_s[0], ","); p; p = std::strtok(nullptr, ",")) ids.push_back(std::atoi(p));
-        nc::cpu_options co;
-        co.n_threads = threads;
-        auto be = nc::make_cpu_backend(*m, co);
+        std::unique_ptr<q4::backend> be;
+        if (gpu) {
+#if defined(NC_WITH_GPU)
+            nc::gpu_options go;
+            go.n_ctx = std::max<int64_t>(ctx, (int64_t) ids.size());
+            go.max_slots = slots;
+            be = nc::make_gpu_backend(*m, go);
+#else
+            std::fprintf(stderr, "maya-nemochonk: built without a GPU backend\n");
+            return 2;
+#endif
+        } else {
+            nc::cpu_options co;
+            co.n_threads = threads;
+            be = nc::make_cpu_backend(*m, co);
+        }
+        std::fprintf(stderr, "maya-nemochonk: %s\n", be->info().description.c_str());
         const int32_t s = be->seq_new();
         std::vector<float> lg;
         // NC_LAST=n: the rows of the last n inputs only (the ones before without logits)

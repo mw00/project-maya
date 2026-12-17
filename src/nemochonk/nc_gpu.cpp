@@ -1,0 +1,923 @@
+// Project Maya - nemochonk
+//
+// The GPU backend of NemoChonk (docs/nemochonk/SPEC.md) on one device: every weight but the routed experts in VRAM,
+// the matrix products maya-qwen4moe's (q4_dev_ops::mm over the GGUF blocks), the rest NemoChonk's own kernels
+// (gpu/nc_kernels.h). The routed experts live in a cache of VRAM slots, each one expert's up and down rows, filled
+// from the mapped file through a pinned staging ring and evicted least recently used; the experts of the layer being
+// run are never evicted, so the cache holds at least one layer's 512.
+//
+// The router's top-k runs on the host (the logits come back once per MoE layer): it decides what the cache uploads.
+// So does the indexer's top-k past 2048 keys. Both are the CPU reference's selection, bit for bit in what they pick
+// up to float ties. Activations, the K/V cache and the recurrent state are FP32.
+
+#include "nc_backend.h"
+#include "nc_model.h"
+
+#include "gpu/nc_kernels.h"
+
+#include "q4_dev.h"
+#include "q4_quant.h"
+#include "gpu/q4a_mm.h"
+#include "gpu/q4g_ctx.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <numeric>
+
+namespace nc {
+namespace {
+
+using q4::error;
+using vecf = std::vector<float>;
+namespace kg = nc::gpu;
+
+std::string strf(const char * f, ...) {
+    char    buf[512];
+    va_list ap;
+    va_start(ap, f);
+    std::vsnprintf(buf, sizeof buf, f, ap);
+    va_end(ap);
+    return buf;
+}
+
+float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
+
+vecf load_vec(const gguf_tensor * t) {
+    vecf v((size_t) t->nelements());
+    const int64_t n0 = t->ne[0];
+    const uint64_t rb = q4::row_bytes(t->type, n0);
+    for (int64_t r = 0; r < t->nrows(); ++r) {
+        q4::dequantize_row(t->type, t->data + r * rb, v.data() + r * n0, n0);
+    }
+    return v;
+}
+
+constexpr int64_t k_chunk = 256;           // inputs per step at most
+constexpr int64_t k_score_floats = 32 << 20;  // the attention score buffer (128 MiB)
+constexpr int64_t k_head_rows = 32;        // logits rows per output product
+
+struct dev_attn {
+    float * k = nullptr, * v = nullptr, * ik = nullptr;  // [n_ctx][D], [n_ctx][D], [n_ctx][ID]
+};
+struct dev_recr {
+    float * conv = nullptr, * s = nullptr;  // [K-1][C], [h][d][d]
+};
+struct dev_seq {
+    int64_t               n = 0;
+    std::vector<dev_attn> attn;
+    std::vector<dev_recr> recr;
+};
+struct dev_rp {
+    int64_t               pos = 0;
+    std::vector<dev_recr> recr;
+};
+
+class gpu_backend final : public q4::backend {
+  public:
+    gpu_backend(const model & m, const gpu_options & o) : m_(m), hp_(m.hp()), o_(o) {
+        q4::gpu_backend_options go;
+        go.devices = {o.device};
+        ops_ = q4::make_gpu_dev_ops(go);
+        base_ = dynamic_cast<q4g_ops_base *>(ops_.get());
+        if (!base_) {
+            throw error("nemochonk gpu backend: the device ops are not the CUDA/HIP ones");
+        }
+        st_ = base_->stream(L_);
+        const q4_dev_info di = ops_->info(0);
+        info_.name = di.backend;
+        info_.n_vocab = hp_.n_vocab;
+        info_.n_embd = hp_.n_embd;
+        info_.n_ctx = o.n_ctx;
+        info_.n_seq_max = o.n_seq_max;
+        info_.n_threads = 1;
+        info_.kv_type = "f32";
+        const auto t0 = std::chrono::steady_clock::now();
+        upload_weights();
+        alloc_buffers();
+        // what one sequence takes, then the expert slots in what is left
+        for (uint32_t il = 0; il < hp_.n_layer; ++il) {
+            if (hp_.is_recr(il)) {
+                fixed_ += 4 * (hp_.conv_state_floats() + hp_.ssm_state_floats());
+            } else {
+                per_input_ += 4 * (2ull * hp_.head_dim + hp_.idx_dim);
+            }
+        }
+        const uint64_t seq_bytes = (fixed_ + per_input_ * (uint64_t) o.n_ctx) * (uint64_t) o.n_seq_max;
+        const uint64_t rp_bytes = fixed_ * (uint64_t) o.n_rp_max;
+        const q4_dev_info d2 = ops_->info(0);
+        const uint64_t reserve = o.vram_reserve;
+        const uint64_t want = seq_bytes + rp_bytes + reserve;
+        if (d2.mem_free < want + 512ull * slot_bytes_) {
+            throw error(strf("nemochonk gpu backend: %.2f GiB free after the weights, %.2f GiB needed for the "
+                             "sequences, the reserve and one layer's experts",
+                             d2.mem_free / 1073741824.0, (want + 512ull * slot_bytes_) / 1073741824.0));
+        }
+        uint64_t n_slots = (d2.mem_free - want) / slot_bytes_;
+        n_slots = std::min<uint64_t>(n_slots, info_.experts_total);
+        if (o.max_slots > 0) {
+            n_slots = std::min<uint64_t>(n_slots, (uint64_t) std::max<int64_t>(o.max_slots, hp_.n_expert));
+        }
+        alloc_slots((int64_t) n_slots);
+        info_.experts_vram = (uint64_t) n_slots;
+        info_.experts_ram = 0;
+        const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        info_.description = strf("%s %s, dense weights %.2f GiB in VRAM, %lld of %llu experts cached (%.2f GiB), "
+                                 "FP32 activations, %.1f s to load",
+                                 di.backend.c_str(), di.name.c_str(), dense_dev_ / 1073741824.0, (long long) n_slots,
+                                 (unsigned long long) info_.experts_total, n_slots * slot_bytes_ / 1073741824.0, secs);
+    }
+
+    ~gpu_backend() override {
+        try {
+            ops_->sync(L_);
+            for (auto & kv : seqs_) {
+                free_seq(kv.second);
+            }
+            for (auto & kv : rps_) {
+                free_recr(kv.second.recr);
+            }
+            for (auto & a : allocs_) {
+                ops_->release(0, a.first, a.second);
+            }
+        } catch (...) {
+        }
+    }
+
+    const q4::backend_info & info() const override { return info_; }
+    q4::backend_memory memory() const override {
+        q4::backend_memory r;
+        r.weights = m_.expert_bytes() + m_.dense_bytes();
+        r.state_per_seq = fixed_;
+        r.kv_per_input = per_input_;
+        for (const auto & kv : seqs_) {
+            r.sequences += fixed_ + per_input_ * kv.second.n;
+        }
+        r.restore_points = fixed_ * rps_.size();
+        r.vram_used = vram_used_;
+        r.ram_used = staging_bytes_;
+        return r;
+    }
+    q4::backend_counters counters() const override { return counters_; }
+
+    int32_t seq_new() override {
+        if ((int32_t) seqs_.size() >= info_.n_seq_max) {
+            throw error(strf("no room for another sequence (%d exist)", info_.n_seq_max));
+        }
+        int32_t id = 0;
+        while (seqs_.count(id)) {
+            ++id;
+        }
+        dev_seq & s = seqs_[id];
+        s.attn.assign(hp_.n_layer, {});
+        s.recr.assign(hp_.n_layer, {});
+        for (uint32_t il = 0; il < hp_.n_layer; ++il) {
+            if (hp_.is_recr(il)) {
+                s.recr[il] = new_recr();
+            } else {
+                dev_attn & a = s.attn[il];
+                a.k = (float *) ops_->alloc(0, 4ull * o_.n_ctx * hp_.head_dim, q4_mem::device);
+                a.v = (float *) ops_->alloc(0, 4ull * o_.n_ctx * hp_.head_dim, q4_mem::device);
+                a.ik = (float *) ops_->alloc(0, 4ull * o_.n_ctx * hp_.idx_dim, q4_mem::device);
+            }
+        }
+        clear(s);
+        return id;
+    }
+    void seq_free(int32_t sid) override {
+        dev_seq & s = at(sid);
+        ops_->sync(L_);
+        free_seq(s);
+        seqs_.erase(sid);
+    }
+    void seq_clear(int32_t sid) override { clear(at(sid)); }
+    void seq_copy(int32_t src, int32_t dst) override {
+        if (src == dst) {
+            return;
+        }
+        const dev_seq & a = at(src);
+        dev_seq & b = at(dst);
+        for (uint32_t il = 0; il < hp_.n_layer; ++il) {
+            if (hp_.is_recr(il)) {
+                copy_recr(a.recr[il], b.recr[il]);
+            } else {
+                ops_->copy(L_, b.attn[il].k, a.attn[il].k, 4ull * a.n * hp_.head_dim);
+                ops_->copy(L_, b.attn[il].v, a.attn[il].v, 4ull * a.n * hp_.head_dim);
+                ops_->copy(L_, b.attn[il].ik, a.attn[il].ik, 4ull * a.n * hp_.idx_dim);
+            }
+        }
+        b.n = a.n;
+    }
+    int64_t seq_len(int32_t sid) const override { return at(sid).n; }
+
+    q4::append_result append(int32_t sid, const q4::seq_input & in, const q4::append_options & opt) override {
+        dev_seq & s = at(sid);
+        if (in.n <= 0 || !in.tokens) {
+            throw error("append: the nemochonk backend takes tokens only");
+        }
+        if (s.n + in.n > info_.n_ctx) {
+            throw error(strf("append: %lld inputs do not fit the context of %lld", (long long) (s.n + in.n),
+                             (long long) info_.n_ctx));
+        }
+        for (int64_t i = 0; i < in.n; ++i) {
+            if (in.tokens[i] < 0 || (uint32_t) in.tokens[i] >= hp_.n_vocab) {
+                throw error(strf("append: token id %d is outside the vocabulary", in.tokens[i]));
+            }
+        }
+        q4::append_result res;
+        const int64_t chunk = opt.chunk > 0 ? std::min<int64_t>(opt.chunk, k_chunk) : k_chunk;
+        const int64_t n0 = s.n;
+        vecf rows;
+        int64_t done = 0;
+        size_t  snap = 0;
+        while (done < in.n) {
+            int64_t step = std::min(chunk, in.n - done);
+            if (snap < opt.snap_at.size()) {
+                step = std::min(step, opt.snap_at[snap] - (n0 + done));
+            }
+            const bool want_all  = opt.logits == q4::logits_mode::all;
+            const bool want_last = opt.logits == q4::logits_mode::last && done + step == in.n;
+            forward(s, in.tokens + done, step, want_all ? 2 : want_last ? 1 : 0, rows);
+            done += step;
+            counters_.inputs += step;
+            while (snap < opt.snap_at.size() && opt.snap_at[snap] == n0 + done) {
+                res.snaps.push_back(rp_take(sid));
+                ++snap;
+            }
+            if (opt.progress && !opt.progress(done, in.n) && done < in.n) {
+                break;
+            }
+        }
+        res.n_done = done;
+        if (done == in.n && opt.logits_out) {
+            *opt.logits_out = std::move(rows);
+            if (opt.argmax_out) {
+                const int64_t nv = hp_.n_vocab, nr = (int64_t) opt.logits_out->size() / nv;
+                opt.argmax_out->resize((size_t) nr);
+                for (int64_t r = 0; r < nr; ++r) {
+                    const float * p = opt.logits_out->data() + r * nv;
+                    (*opt.argmax_out)[(size_t) r] = (int32_t) (std::max_element(p, p + nv) - p);
+                }
+            }
+        }
+        if (opt.top_out) {
+            opt.top_out->clear();
+        }
+        return res;
+    }
+
+    q4::restore_point rp_take(int32_t sid) override {
+        const dev_seq & s = at(sid);
+        int32_t id = 0;
+        while (rps_.count(id)) {
+            ++id;
+        }
+        dev_rp & p = rps_[id];
+        p.pos = s.n;
+        p.recr.assign(hp_.n_layer, {});
+        for (uint32_t il = 0; il < hp_.n_layer; ++il) {
+            if (hp_.is_recr(il)) {
+                p.recr[il] = new_recr();
+                copy_recr(s.recr[il], p.recr[il]);
+            }
+        }
+        q4::restore_point r;
+        r.id = id;
+        r.pos = s.n;
+        r.bytes = fixed_;
+        return r;
+    }
+    void rp_free(int32_t rp) override {
+        const auto it = rps_.find(rp);
+        if (it != rps_.end()) {
+            ops_->sync(L_);
+            free_recr(it->second.recr);
+            rps_.erase(it);
+        }
+    }
+    void seq_restore(int32_t sid, int32_t rp) override {
+        dev_seq & s = at(sid);
+        const auto it = rps_.find(rp);
+        if (it == rps_.end()) {
+            throw error(strf("restore: no restore point %d", rp));
+        }
+        if (s.n < it->second.pos) {
+            throw error("restore: the sequence is shorter than the restore point");
+        }
+        s.n = it->second.pos;
+        for (uint32_t il = 0; il < hp_.n_layer; ++il) {
+            if (hp_.is_recr(il)) {
+                copy_recr(it->second.recr[il], s.recr[il]);
+            }
+        }
+    }
+
+  private:
+    // ---- weights
+
+    struct dsmall {
+        float *attn_norm = nullptr, *hc_attn_read = nullptr, *hc_attn_write = nullptr, *hc_attn_mix = nullptr;
+        float *conv1d = nullptr, *ssm_a = nullptr, *dt_b = nullptr, *ssm_norm = nullptr;
+        float *iqn = nullptr, *iqb = nullptr, *ikn = nullptr, *ikb = nullptr;
+        float *ffn_norm = nullptr, *hc_ffn_read = nullptr, *hc_ffn_write = nullptr, *hc_ffn_mix = nullptr;
+        float *hc_moe_read = nullptr, *pre_exp_norm = nullptr, *routed_norm = nullptr;
+        vecf   probs_b;  // the router bias, on the host (the top-k is the host's)
+    };
+    struct dlayer {
+        q4_wdesc wq, wk, wv, wo, wg, beta, alpha;
+        q4_wdesc idx_q_b, idx_k, idx_proj;
+        q4_wdesc ffn_up, ffn_down;
+        q4_wdesc gate_inp, latent_down, latent_up, up_sh, down_sh;
+        const gguf_tensor * up_exps = nullptr, * down_exps = nullptr;
+    };
+
+    void * dalloc(uint64_t bytes, q4_mem kind = q4_mem::device) {
+        void * p = ops_->alloc(0, bytes, kind);
+        allocs_.push_back({p, kind});
+        if (kind == q4_mem::device) {
+            vram_used_ += bytes;
+        }
+        return p;
+    }
+    float * dfloats(uint64_t n) { return (float *) dalloc(4 * n); }
+
+    float * up_vec(const gguf_tensor * t) {
+        if (!t) {
+            return nullptr;
+        }
+        const vecf v = load_vec(t);
+        float * d = dfloats(v.size());
+        ops_->copy(L_, d, v.data(), 4 * v.size());
+        dense_dev_ += 4 * v.size();
+        return d;
+    }
+    float * up_floats(const vecf & v) {
+        float * d = dfloats(v.size());
+        ops_->copy(L_, d, v.data(), 4 * v.size());
+        return d;
+    }
+    q4_wdesc up_w(const gguf_tensor * t) {
+        q4_wdesc w;
+        if (!t) {
+            return w;
+        }
+        w.type = t->type;
+        w.n_in = (int32_t) t->ne[0];
+        w.n_out = (int32_t) t->ne[1];
+        w.row_bytes = q4::row_bytes(t->type, t->ne[0]);
+        const uint64_t bytes = w.row_bytes * (uint64_t) t->ne[1];
+        uint8_t * d = (uint8_t *) dalloc(bytes);
+        // through the staging buffer in pieces: a copy from the mapped file would be a pageable one
+        for (uint64_t off = 0; off < bytes; off += staging_bytes_) {
+            const uint64_t n = std::min(staging_bytes_, bytes - off);
+            ops_->sync(L_);
+            std::memcpy(staging_, t->data + off, n);
+            ops_->copy(L_, d + off, staging_, n);
+        }
+        w.data = d;
+        dense_dev_ += bytes;
+        return w;
+    }
+
+    void upload_weights() {
+        staging_bytes_ = 64ull << 20;
+        staging_ = (uint8_t *) dalloc(staging_bytes_, q4_mem::host_pinned);
+        const auto & L = m_.layers();
+        sm_.resize(L.size());
+        dl_.resize(L.size());
+        for (size_t il = 0; il < L.size(); ++il) {
+            const layer & l = L[il];
+            dsmall & s = sm_[il];
+            dlayer & d = dl_[il];
+            s.attn_norm = up_vec(l.attn_norm);
+            s.hc_attn_read = up_vec(l.hc_attn_read);
+            s.hc_attn_write = up_vec(l.hc_attn_write);
+            s.hc_attn_mix = up_vec(l.hc_attn_mix);
+            d.wq = up_w(l.wq);
+            d.wk = up_w(l.wk);
+            d.wv = up_w(l.wv);
+            d.wo = up_w(l.wo);
+            if (hp_.is_recr((uint32_t) il)) {
+                s.conv1d = up_vec(l.ssm_conv1d);
+                s.ssm_a = up_vec(l.ssm_a);
+                s.dt_b = up_vec(l.ssm_dt_b);
+                s.ssm_norm = up_vec(l.ssm_norm);
+                d.wg = up_w(l.wg);
+                d.beta = up_w(l.ssm_beta);
+                d.alpha = up_w(l.ssm_alpha);
+            } else {
+                s.iqn = up_vec(l.idx_q_norm);
+                s.iqb = up_vec(l.idx_q_norm_b);
+                s.ikn = up_vec(l.idx_k_norm);
+                s.ikb = up_vec(l.idx_k_norm_b);
+                d.idx_q_b = up_w(l.idx_q_b);
+                d.idx_k = up_w(l.idx_k);
+                d.idx_proj = up_w(l.idx_proj);
+            }
+            if (l.ffn_norm) {
+                s.ffn_norm = up_vec(l.ffn_norm);
+                s.hc_ffn_read = up_vec(l.hc_ffn_read);
+                s.hc_ffn_write = up_vec(l.hc_ffn_write);
+                s.hc_ffn_mix = up_vec(l.hc_ffn_mix);
+            }
+            d.ffn_up = up_w(l.ffn_up);
+            d.ffn_down = up_w(l.ffn_down);
+            if (l.hc_moe_read) {
+                s.hc_moe_read = up_vec(l.hc_moe_read);
+                s.pre_exp_norm = up_vec(l.ffn_pre_exp_norm);
+                s.routed_norm = up_vec(l.routed_norm);
+                s.probs_b = load_vec(l.exp_probs_b);
+                d.gate_inp = up_w(l.gate_inp);
+                d.latent_down = up_w(l.latent_down);
+                d.latent_up = up_w(l.latent_up);
+                d.up_sh = up_w(l.up_shexp);
+                d.down_sh = up_w(l.down_shexp);
+                d.up_exps = l.up_exps;
+                d.down_exps = l.down_exps;
+                info_.experts_total += hp_.n_expert;
+                const uint64_t ub = q4::row_bytes(l.up_exps->type, l.up_exps->ne[0]) * (uint64_t) l.up_exps->ne[1];
+                const uint64_t db =
+                    q4::row_bytes(l.down_exps->type, l.down_exps->ne[0]) * (uint64_t) l.down_exps->ne[1];
+                up_off_ = 0;
+                slot_bytes_ = std::max<uint64_t>(slot_bytes_, ((ub + 255) & ~255ull) + db);
+                max_up_bytes_ = std::max<uint64_t>(max_up_bytes_, (ub + 255) & ~255ull);
+            }
+        }
+        out_norm_ = up_vec(m_.output_norm());
+        head_read_ = up_vec(m_.hc_head_read());
+        out_ = up_w(m_.output());
+        ones_ = up_floats(vecf(4096, 1.0f));
+        ops_->sync(L_);
+    }
+
+    // ---- buffers
+
+    void alloc_buffers() {
+        const int64_t T = k_chunk, E = hp_.n_embd, C = hp_.ssm_channels();
+        const int64_t h = hp_.ssm_heads, v = hp_.ssm_v(), r = hp_.ssm_r;
+        const int64_t H = hp_.n_head, D = hp_.head_dim;
+        const int64_t NU = hp_.n_expert_used, LD = hp_.n_latent;
+        int64_t F = 0, FX = 0;
+        for (uint32_t il = 0; il < hp_.n_layer; ++il) {
+            F = std::max<int64_t>(F, hp_.n_ff[il]);
+            FX = std::max<int64_t>(FX, hp_.n_ff_exp[il]);
+        }
+        b_.S = dfloats(T * hp_.hc * E);
+        b_.cur = dfloats(T * E);
+        b_.shortcut = dfloats(T * E);
+        b_.y = dfloats(T * E);
+        b_.tmp = dfloats(T * E);
+        b_.emb = dfloats(T * E);
+        b_.qkv = dfloats(T * C);
+        b_.mixed = dfloats(T * C);
+        b_.beta = dfloats(T * h * r);
+        b_.alpha = dfloats(T * h);
+        b_.gate = dfloats(T * h * v);
+        b_.gout = dfloats(T * h * v);
+        b_.q = dfloats(T * H * D);
+        b_.aout = dfloats(T * H * D);
+        b_.iq = dfloats(T * hp_.idx_n_head * hp_.idx_dim);
+        b_.iw = dfloats(T * hp_.idx_n_head);
+        b_.xn = dfloats(T * E);
+        b_.ffu = dfloats(T * std::max(F, FX));
+        b_.rlog = dfloats(T * hp_.n_expert);
+        b_.lat = dfloats(T * LD);
+        b_.routed = dfloats(T * LD);
+        b_.gath = dfloats(T * NU * LD);
+        b_.eu = dfloats(T * NU * FX);
+        b_.eo = dfloats(T * NU * LD);
+        b_.rows = (int32_t *) dalloc(4 * T * NU);
+        b_.pos = (int32_t *) dalloc(4 * T * NU);
+        b_.wts = dfloats(T * NU);
+        b_.sc = dfloats(k_score_floats);
+        b_.isc = dfloats(T * o_.n_ctx);
+        b_.keep = (uint8_t *) dalloc((uint64_t) T * o_.n_ctx);
+        b_.logits = dfloats(k_head_rows * hp_.n_vocab);
+        h_.emb = (float *) dalloc(4 * T * E, q4_mem::host_pinned);
+        h_.rlog = (float *) dalloc(4 * T * hp_.n_expert, q4_mem::host_pinned);
+        h_.idx = (int32_t *) dalloc(4 * 2 * T * NU + 4 * T * NU, q4_mem::host_pinned);
+        h_.isc = (float *) dalloc(4ull * T * o_.n_ctx, q4_mem::host_pinned);
+        h_.keep = (uint8_t *) dalloc((uint64_t) T * o_.n_ctx, q4_mem::host_pinned);
+        h_.logits = (float *) dalloc(4ull * k_head_rows * hp_.n_vocab, q4_mem::host_pinned);
+        ops_->sync(L_);
+    }
+
+    // ---- the expert cache
+
+    void alloc_slots(int64_t n) {
+        n_slots_ = n;
+        slots_ = (uint8_t *) dalloc((uint64_t) n * slot_bytes_);
+        slot_key_.assign((size_t) n, -1);
+        slot_tick_.assign((size_t) n, 0);
+        slot_of_.assign((size_t) hp_.n_layer * hp_.n_expert, -1);
+        for (int64_t i = n - 1; i >= 0; --i) {
+            free_slots_.push_back((int32_t) i);
+        }
+        ring_n_ = (int) std::max<uint64_t>(1, staging_bytes_ / slot_bytes_);
+    }
+
+    // the slot of (il, e), uploading it when it is not resident; `tick` marks the slots of the running layer
+    int32_t expert_slot(uint32_t il, int32_t e, uint64_t tick, int & ring_used) {
+        const size_t key = (size_t) il * hp_.n_expert + e;
+        ++counters_.expert_lookups;
+        int32_t s = slot_of_[key];
+        if (s >= 0) {
+            ++counters_.expert_hits;
+            slot_tick_[(size_t) s] = tick;
+            return s;
+        }
+        if (!free_slots_.empty()) {
+            s = free_slots_.back();
+            free_slots_.pop_back();
+        } else {
+            // least recently used, never one of this layer's
+            uint64_t best = UINT64_MAX;
+            for (int64_t i = 0; i < n_slots_; ++i) {
+                if (slot_tick_[(size_t) i] < best) {
+                    best = slot_tick_[(size_t) i];
+                    s = (int32_t) i;
+                }
+            }
+            if (best >= tick) {
+                throw error("nemochonk gpu backend: the expert cache cannot hold one layer's experts");
+            }
+            slot_of_[(size_t) slot_key_[(size_t) s]] = -1;
+        }
+        slot_key_[(size_t) s] = (int64_t) key;
+        slot_tick_[(size_t) s] = tick;
+        slot_of_[key] = s;
+        // through the staging ring: wait for the copies queued from it before refilling it
+        if (ring_used == ring_n_) {
+            ops_->sync(L_);
+            ring_used = 0;
+        }
+        const dlayer & d = dl_[il];
+        const uint64_t ub = q4::row_bytes(d.up_exps->type, d.up_exps->ne[0]) * (uint64_t) d.up_exps->ne[1];
+        const uint64_t db = q4::row_bytes(d.down_exps->type, d.down_exps->ne[0]) * (uint64_t) d.down_exps->ne[1];
+        uint8_t * stg = staging_ + (uint64_t) ring_used * slot_bytes_;
+        std::memcpy(stg, d.up_exps->data + (uint64_t) e * ub, ub);
+        std::memcpy(stg + max_up_bytes_, d.down_exps->data + (uint64_t) e * db, db);
+        ops_->copy(L_, slots_ + (uint64_t) s * slot_bytes_, stg, max_up_bytes_ + db);
+        ++ring_used;
+        ++uploads_;
+        return s;
+    }
+
+    // ---- sequences
+
+    dev_recr new_recr() {
+        dev_recr r;
+        r.conv = (float *) ops_->alloc(0, 4 * hp_.conv_state_floats(), q4_mem::device);
+        r.s = (float *) ops_->alloc(0, 4 * hp_.ssm_state_floats(), q4_mem::device);
+        return r;
+    }
+    void copy_recr(const dev_recr & a, dev_recr & b) {
+        ops_->copy(L_, b.conv, a.conv, 4 * hp_.conv_state_floats());
+        ops_->copy(L_, b.s, a.s, 4 * hp_.ssm_state_floats());
+    }
+    void free_recr(std::vector<dev_recr> & v) {
+        for (auto & r : v) {
+            if (r.conv) {
+                ops_->release(0, r.conv, q4_mem::device);
+                ops_->release(0, r.s, q4_mem::device);
+            }
+        }
+        v.clear();
+    }
+    void free_seq(dev_seq & s) {
+        free_recr(s.recr);
+        for (auto & a : s.attn) {
+            if (a.k) {
+                ops_->release(0, a.k, q4_mem::device);
+                ops_->release(0, a.v, q4_mem::device);
+                ops_->release(0, a.ik, q4_mem::device);
+            }
+        }
+        s.attn.clear();
+    }
+    void clear(dev_seq & s) {
+        s.n = 0;
+        for (uint32_t il = 0; il < hp_.n_layer; ++il) {
+            if (hp_.is_recr(il)) {
+                ops_->fill(L_, s.recr[il].conv, 0, 4 * hp_.conv_state_floats());
+                ops_->fill(L_, s.recr[il].s, 0, 4 * hp_.ssm_state_floats());
+            }
+        }
+    }
+    dev_seq & at(int32_t s) {
+        const auto it = seqs_.find(s);
+        if (it == seqs_.end()) {
+            throw error(strf("no sequence %d", s));
+        }
+        return it->second;
+    }
+    const dev_seq & at(int32_t s) const {
+        const auto it = seqs_.find(s);
+        if (it == seqs_.end()) {
+            throw error(strf("no sequence %d", s));
+        }
+        return it->second;
+    }
+
+    // ---- the forward pass
+
+    void mm(const q4_wdesc & w, const float * x, int64_t ldx, int64_t T, float * y, int64_t ldy) {
+        q4a_mm a;
+        a.w = w;
+        a.x = x;
+        a.ldx = (int32_t) ldx;
+        a.y = y;
+        a.ldy = (int32_t) ldy;
+        a.T = (int32_t) T;
+        ops_->mm(L_, a);
+    }
+    q4_wdesc slot_w(int32_t s, const gguf_tensor * t, uint64_t off) const {
+        q4_wdesc w;
+        w.type = t->type;
+        w.n_in = (int32_t) t->ne[0];
+        w.n_out = (int32_t) t->ne[1];
+        w.row_bytes = q4::row_bytes(t->type, t->ne[0]);
+        w.data = slots_ + (uint64_t) s * slot_bytes_ + off;
+        return w;
+    }
+
+    void gdp(uint32_t il, dev_recr & st, int64_t T) {
+        const dlayer & d = dl_[il];
+        const dsmall & sm = sm_[il];
+        const int64_t E = hp_.n_embd, h = hp_.ssm_heads, dd = hp_.ssm_state, v = hp_.ssm_v(), r = hp_.ssm_r;
+        const int64_t C = hp_.ssm_channels(), K = hp_.ssm_conv;
+        const int64_t nq = h * dd, nk = h * dd * r;
+        mm(d.wq, b_.cur, E, T, b_.qkv, C);
+        mm(d.wk, b_.cur, E, T, b_.qkv + nq, C);
+        mm(d.wv, b_.cur, E, T, b_.qkv + nq + nk, C);
+        mm(d.beta, b_.cur, E, T, b_.beta, h * r);
+        mm(d.alpha, b_.cur, E, T, b_.alpha, h);
+        mm(d.wg, b_.cur, E, T, b_.gate, h * v);
+        kg::conv_silu(st_, b_.qkv, (int) T, (int) C, (int) K, st.conv, sm.conv1d, b_.mixed);
+        kg::gdp_scan(st_, b_.mixed, (int) T, (int) C, (int) h, (int) dd, (int) v, (int) r, b_.beta, b_.alpha, sm.dt_b,
+                     sm.ssm_a, hp_.ssm_decay_min, st.s, b_.gout);
+        kg::gate_norm(st_, b_.gout, b_.gate, (int) T, (int) h, (int) v, sm.ssm_norm, hp_.rms_eps);
+        mm(d.wo, b_.gout, h * v, T, b_.y, E);
+    }
+
+    void mqa(uint32_t il, dev_attn & c, int64_t n0, int64_t T) {
+        const dlayer & d = dl_[il];
+        const dsmall & sm = sm_[il];
+        const int64_t E = hp_.n_embd, H = hp_.n_head, D = hp_.head_dim, ID = hp_.idx_dim, IH = hp_.idx_n_head;
+        mm(d.wq, b_.cur, E, T, b_.q, H * D);
+        mm(d.wk, b_.cur, E, T, c.k + n0 * D, D);
+        mm(d.wv, b_.cur, E, T, c.v + n0 * D, D);
+        mm(d.idx_k, b_.cur, E, T, c.ik + n0 * ID, ID);
+        kg::layer_norm(st_, c.ik + n0 * ID, (int) ID, c.ik + n0 * ID, (int) T, (int) ID, sm.ikn, sm.ikb, hp_.ln_eps);
+        const int64_t n_kv = n0 + T, top = hp_.idx_top_k;
+        const bool sparse = n_kv > top;
+        if (sparse) {
+            kg::layer_norm(st_, b_.cur, (int) E, b_.xn, (int) T, (int) E, sm.iqn, sm.iqb, hp_.ln_eps);
+            mm(d.idx_q_b, b_.xn, E, T, b_.iq, IH * ID);
+            mm(d.idx_proj, b_.cur, E, T, b_.iw, IH);
+            kg::idx_score(st_, b_.iq, b_.iw, (int) T, (int) IH, (int) ID, c.ik, (int) n0,
+                          1.0f / std::sqrt((float) (ID * IH)), b_.isc, (int) n_kv);
+            ops_->copy(L_, h_.isc, b_.isc, 4ull * T * n_kv);
+            ops_->sync(L_);
+            std::vector<int32_t> ord;
+            for (int64_t t = 0; t < T; ++t) {
+                const int64_t nt = n0 + t + 1;
+                uint8_t * kp = h_.keep + t * n_kv;
+                if (nt <= top) {
+                    std::memset(kp, 1, (size_t) n_kv);
+                    continue;
+                }
+                const float * sc = h_.isc + t * n_kv;
+                ord.resize((size_t) nt);
+                std::iota(ord.begin(), ord.end(), 0);
+                std::partial_sort(ord.begin(), ord.begin() + top, ord.end(),
+                                  [&](int32_t p, int32_t q) { return sc[p] > sc[q]; });
+                std::memset(kp, 0, (size_t) n_kv);
+                for (int64_t i = 0; i < top; ++i) {
+                    kp[ord[(size_t) i]] = 1;
+                }
+            }
+            ops_->copy(L_, b_.keep, h_.keep, (uint64_t) T * n_kv);
+        }
+        // the inputs in blocks whose scores fit the buffer
+        const int64_t per_t = H * n_kv;
+        const int64_t tb = std::max<int64_t>(1, std::min<int64_t>(T, k_score_floats / per_t));
+        const float scale = 1.0f / std::sqrt((float) D);
+        for (int64_t t0 = 0; t0 < T; t0 += tb) {
+            const int64_t nt = std::min(tb, T - t0);
+            kg::attn_qk(st_, b_.q + t0 * H * D, (int) nt, (int) H, (int) D, c.k, (int) (n0 + t0), b_.sc, (int) n_kv);
+            kg::attn_softmax(st_, b_.sc, (int) nt, (int) H, (int) n_kv, (int) (n0 + t0), scale,
+                             sparse ? b_.keep + t0 * n_kv : nullptr, (int) n_kv);
+            kg::attn_pv(st_, b_.sc, (int) nt, (int) H, (int) n_kv, (int) (n0 + t0), c.v, (int) D,
+                        b_.aout + t0 * H * D);
+        }
+        mm(d.wo, b_.aout, H * D, T, b_.y, E);
+    }
+
+    void dense_ffn(uint32_t il, int64_t T) {
+        const dlayer & d = dl_[il];
+        const int64_t E = hp_.n_embd, F = hp_.n_ff[il];
+        mm(d.ffn_up, b_.cur, E, T, b_.ffu, F);
+        kg::relu2(st_, b_.ffu, T * F, hp_.relu_clamp);
+        mm(d.ffn_down, b_.ffu, F, T, b_.y, E);
+    }
+
+    void moe(uint32_t il, int64_t T) {
+        const dlayer & d = dl_[il];
+        const dsmall & sm = sm_[il];
+        const int64_t E = hp_.n_embd, NE = hp_.n_expert, NU = hp_.n_expert_used, LD = hp_.n_latent;
+        const int64_t F = hp_.n_ff_exp[il];
+        mm(d.gate_inp, b_.shortcut, E, T, b_.rlog, NE);
+        mm(d.latent_down, b_.shortcut, E, T, b_.lat, LD);
+        ops_->copy(L_, h_.rlog, b_.rlog, 4ull * T * NE);
+        ops_->sync(L_);
+        // the routing on the host: each input's NU experts and weights
+        std::vector<std::vector<std::pair<int32_t, float>>> by_e((size_t) NE);
+        vecf p((size_t) NE), sel((size_t) NE);
+        std::vector<int32_t> ord((size_t) NE);
+        for (int64_t t = 0; t < T; ++t) {
+            const float * lg = h_.rlog + t * NE;
+            for (int64_t e = 0; e < NE; ++e) {
+                p[e] = sigmoid(lg[e]);
+                sel[e] = (hp_.bias_on_logits ? lg[e] : p[e]) + sm.probs_b[e];
+            }
+            std::iota(ord.begin(), ord.end(), 0);
+            std::partial_sort(ord.begin(), ord.begin() + NU, ord.end(),
+                              [&](int32_t a, int32_t b) { return sel[a] > sel[b] || (sel[a] == sel[b] && a < b); });
+            float wsum = 0.0f;
+            for (int64_t i = 0; i < NU; ++i) {
+                wsum += p[ord[i]];
+            }
+            wsum = std::max(wsum, 6.103515625e-5f);
+            for (int64_t i = 0; i < NU; ++i) {
+                const int32_t e = ord[i];
+                float w = p[e];
+                if (hp_.expert_norm) {
+                    w /= wsum;
+                }
+                by_e[(size_t) e].push_back({(int32_t) t, w * hp_.expert_scale});
+            }
+        }
+        // the gathered rows in expert order; each input's NU rows (pos) in expert order too, as the reference sums
+        int32_t * rows = h_.idx;
+        int32_t * pos = h_.idx + T * NU;
+        float * wts = (float *) (h_.idx + 2 * T * NU);
+        std::vector<int32_t> fill((size_t) T, 0);
+        std::vector<std::pair<int32_t, int32_t>> runs;  // (expert, first gathered row)
+        int32_t n = 0;
+        for (int64_t e = 0; e < NE; ++e) {
+            if (by_e[(size_t) e].empty()) {
+                continue;
+            }
+            runs.push_back({(int32_t) e, n});
+            for (const auto & u : by_e[(size_t) e]) {
+                rows[n] = u.first;
+                const int32_t k = fill[(size_t) u.first]++;
+                pos[u.first * NU + k] = n;
+                wts[u.first * NU + k] = u.second;
+                ++n;
+            }
+        }
+        ops_->copy(L_, b_.rows, rows, 4ull * T * NU);
+        ops_->copy(L_, b_.pos, pos, 4ull * T * NU);
+        ops_->copy(L_, b_.wts, wts, 4ull * T * NU);
+        kg::gather_rows(st_, b_.lat, b_.rows, n, (int) LD, b_.gath);
+        // the cache: this layer's experts get this tick; the uploads queue on the compute stream before the products
+        const uint64_t tick = ++tick_;
+        int ring_used = 0;
+        std::vector<int32_t> slot(runs.size());
+        for (size_t i = 0; i < runs.size(); ++i) {
+            slot[i] = expert_slot(il, runs[i].first, tick, ring_used);
+        }
+        for (size_t i = 0; i < runs.size(); ++i) {
+            const int32_t r0 = runs[i].second;
+            const int32_t rn = (i + 1 < runs.size() ? runs[i + 1].second : n) - r0;
+            mm(slot_w(slot[i], d.up_exps, 0), b_.gath + (int64_t) r0 * LD, LD, rn, b_.eu + (int64_t) r0 * F, F);
+        }
+        kg::relu2(st_, b_.eu, (int64_t) n * F, hp_.relu_clamp);
+        for (size_t i = 0; i < runs.size(); ++i) {
+            const int32_t r0 = runs[i].second;
+            const int32_t rn = (i + 1 < runs.size() ? runs[i + 1].second : n) - r0;
+            mm(slot_w(slot[i], d.down_exps, max_up_bytes_), b_.eu + (int64_t) r0 * F, F, rn,
+               b_.eo + (int64_t) r0 * LD, LD);
+        }
+        kg::combine_rows(st_, b_.eo, b_.pos, b_.wts, (int) T, (int) NU, (int) LD, b_.routed);
+        kg::hc_read(st_, b_.routed, (int) T, 1, (int) LD, ones_, sm.routed_norm, hp_.rms_eps, b_.routed);
+        // the shared expert on the FFN read, plus the routed part's latent_up
+        mm(d.up_sh, b_.cur, E, T, b_.ffu, F);
+        kg::relu2(st_, b_.ffu, T * F, hp_.relu_clamp);
+        mm(d.down_sh, b_.ffu, F, T, b_.y, E);
+        mm(d.latent_up, b_.routed, LD, T, b_.tmp, E);
+        kg::add(st_, b_.y, b_.tmp, T * E);
+        // the staging ring is reused by the next layer: its copies must be done before the host refills it
+        if (ring_used > 0) {
+            ops_->sync(L_);
+        }
+    }
+
+    void forward(dev_seq & s, const int32_t * tok, int64_t T, int logits, vecf & lg) {
+        const int64_t E = hp_.n_embd, H = hp_.hc;
+        const gguf_tensor * emb = m_.tok_embd();
+        const uint64_t erb = q4::row_bytes(emb->type, E);
+        ops_->sync(L_);  // the pinned embedding rows may still be read by the last call's copy
+        for (int64_t t = 0; t < T; ++t) {
+            q4::dequantize_row(emb->type, emb->data + (uint64_t) tok[t] * erb, h_.emb + t * E, E);
+        }
+        ops_->copy(L_, b_.emb, h_.emb, 4ull * T * E);
+        kg::hc_fill(st_, b_.S, (int) T, (int) H, (int) E, b_.emb);
+        for (uint32_t il = 0; il < hp_.n_layer; ++il) {
+            const dsmall & sm = sm_[il];
+            kg::hc_read(st_, b_.S, (int) T, (int) H, (int) E, sm.hc_attn_read, sm.attn_norm, hp_.rms_eps, b_.cur);
+            if (hp_.is_moe(il)) {
+                kg::hc_read(st_, b_.S, (int) T, (int) H, (int) E, sm.hc_moe_read, sm.pre_exp_norm, hp_.rms_eps,
+                            b_.shortcut);
+            }
+            if (hp_.is_recr(il)) {
+                gdp(il, s.recr[il], T);
+            } else {
+                mqa(il, s.attn[il], s.n, T);
+            }
+            kg::hc_write(st_, b_.S, (int) T, (int) H, (int) E, sm.hc_attn_mix, sm.hc_attn_write, b_.y);
+            if (hp_.has_ffn(il)) {
+                kg::hc_read(st_, b_.S, (int) T, (int) H, (int) E, sm.hc_ffn_read, sm.ffn_norm, hp_.rms_eps, b_.cur);
+                if (hp_.is_moe(il)) {
+                    moe(il, T);
+                } else {
+                    dense_ffn(il, T);
+                }
+                kg::hc_write(st_, b_.S, (int) T, (int) H, (int) E, sm.hc_ffn_mix, sm.hc_ffn_write, b_.y);
+            }
+        }
+        s.n += T;
+        if (!logits) {
+            return;
+        }
+        const int64_t t0 = logits == 1 ? T - 1 : 0, nr = T - t0;
+        kg::hc_read(st_, b_.S + t0 * H * E, (int) nr, (int) H, (int) E, head_read_, out_norm_, hp_.rms_eps, b_.cur);
+        const int64_t nv = hp_.n_vocab;
+        for (int64_t r0 = 0; r0 < nr; r0 += k_head_rows) {
+            const int64_t rn = std::min(k_head_rows, nr - r0);
+            mm(out_, b_.cur + r0 * E, E, rn, b_.logits, nv);
+            ops_->copy(L_, h_.logits, b_.logits, 4ull * rn * nv);
+            ops_->sync(L_);
+            lg.insert(lg.end(), h_.logits, h_.logits + rn * nv);
+        }
+    }
+
+    struct dbufs {
+        float *S, *cur, *shortcut, *y, *tmp, *emb, *qkv, *mixed, *beta, *alpha, *gate, *gout;
+        float *q, *aout, *iq, *iw, *xn, *ffu, *rlog, *lat, *routed, *gath, *eu, *eo, *wts, *sc, *isc, *logits;
+        int32_t *rows, *pos;
+        uint8_t * keep;
+    };
+    struct hbufs {
+        float *emb, *rlog, *isc, *logits;
+        int32_t * idx;
+        uint8_t * keep;
+    };
+
+    const model &                m_;
+    const hparams &              hp_;
+    gpu_options                  o_;
+    std::unique_ptr<q4_dev_ops>  ops_;
+    q4g_ops_base *               base_ = nullptr;
+    q4_launch                    L_{0, q4_queue_compute};
+    void *                       st_ = nullptr;
+    q4::backend_info             info_;
+    q4::backend_counters         counters_;
+    std::vector<dsmall>          sm_;
+    std::vector<dlayer>          dl_;
+    float *                      out_norm_ = nullptr, * head_read_ = nullptr, * ones_ = nullptr;
+    q4_wdesc                     out_;
+    dbufs                        b_{};
+    hbufs                        h_{};
+    std::vector<std::pair<void *, q4_mem>> allocs_;
+    uint8_t *                    staging_ = nullptr;
+    uint64_t                     staging_bytes_ = 0;
+    uint64_t                     dense_dev_ = 0, vram_used_ = 0;
+    // the expert cache
+    uint8_t *                    slots_ = nullptr;
+    uint64_t                     slot_bytes_ = 0, max_up_bytes_ = 0, up_off_ = 0;
+    int64_t                      n_slots_ = 0;
+    int                          ring_n_ = 1;
+    std::vector<int64_t>         slot_key_;
+    std::vector<uint64_t>        slot_tick_;
+    std::vector<int32_t>         slot_of_, free_slots_;
+    uint64_t                     tick_ = 0, uploads_ = 0;
+    std::map<int32_t, dev_seq>   seqs_;
+    std::map<int32_t, dev_rp>    rps_;
+    uint64_t                     fixed_ = 0, per_input_ = 0;
+};
+
+}  // namespace
+
+std::unique_ptr<q4::backend> make_gpu_backend(const model & m, const gpu_options & o) {
+    return std::unique_ptr<q4::backend>(new gpu_backend(m, o));
+}
+
+}  // namespace nc
