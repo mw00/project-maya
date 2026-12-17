@@ -1,0 +1,136 @@
+"""tools/hy4/pack_exl3.py - a maya-hy4 pack whose routed experts are an EXL3 (exllamav3) model's.
+
+    python tools/hy4/pack_exl3.py --pack <a maya-hy4 pack of the same model> --experts <EXL3 folder> --out <new folder>
+
+Everything beside the trunk's routed experts stays the GGUF pack's.  Nothing is copied: the new tensors.txt points into
+the GGUF files and into the .safetensors files, which are only read.  Both have to stay where they are.
+
+The lines for the experts (beside pack_gguf.py's `file` and `t`):
+    x <layer> <2 K> <codebook> <inputs> <outputs> <bytes of one expert> <suh svh trellis of gate> <of up> <of down>
+    e <layer> <expert> <file> <offset of its first byte>
+The nine numbers count from the expert's first byte and hold for all experts of the layer.
+
+Checked before anything is written: the whole EXL3 model (exl3_read.py), by the tensors' names.  Then, of the lines that
+are to be written: each part of each expert at the place the file's header gives for its name.
+"""
+from __future__ import annotations
+
+import argparse
+import pathlib
+import re
+import shutil
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import exl3_read as R  # noqa: E402
+
+MUL1 = 2                         # the codebook's number in the engine
+COPIED = ("engram.bin", "hy4.txt")
+
+
+def expert_lines(m: R.Model, g: dict, first_file: int) -> tuple:
+    """(the EXL3 files used, in their lines' order; the x and e lines)"""
+    files, lines, bad = {}, [], []
+    for il, layer in sorted(m.layers.items()):
+        x0 = layer.experts[0]
+        if len(set(layer.k2)) != 1:
+            bad.append("layer %d: K %s, the engine takes one for all three" % (il, " / ".join(map(R.k_text, layer.k2))))
+        bad += ["layer %d, expert %d: its parts lie otherwise than expert 0's" % (il, e)
+                for e, x in enumerate(layer.experts) if (x.at, x.bytes) != (x0.at, x0.bytes)]
+        at = [v for trellis, suh, svh in x0.at for v in (suh, svh, trellis)]
+        lines.append("x %d %d %d %d %d %d %s" % (il, layer.k2[0], MUL1, g["n_expert_latent"], g["n_ff_exp"], x0.bytes,
+                                                " ".join(map(str, at))))
+        for e, x in enumerate(layer.experts):
+            lines.append("e %d %d %d %d" % (il, e, files.setdefault(x.file, first_file + len(files)), x.offset))
+    if bad:
+        raise R.PackError(bad)
+    return list(files), lines
+
+
+def check_lines(text: str, folder: pathlib.Path, g: dict) -> None:
+    """The lines read back and held against the headers once more, by name."""
+    here = {f.name: R.read_file(f) for f in sorted(folder.glob("*.safetensors"))}
+    files, layers, seen, bad = [], {}, set(), []
+    for line in text.splitlines():
+        tag, *v = line.split()
+        if tag == "file":
+            files.append(pathlib.Path(v[1]))
+        elif tag == "x":
+            layers[int(v[0])] = [int(x) for x in v[5:]]
+        elif tag == "e":
+            il, e, f, off = map(int, v)
+            size, *at = layers[il]
+            seen.add((il, e))
+            end = 0
+            for i, part in enumerate(("suh", "svh", "trellis", "mul1") * 3):
+                r, j = divmod(i, 4)
+                name = "model.layers.%d.mlp.experts.%d.%s_proj.%s" % (il, e, R.ROLES[r], part)
+                t = here[files[f].name].get(name) if files[f].parent == folder else None
+                if t is None or j < 3 and t.offset != off + at[3 * r + j]:   # (no place for mul1 in the lines: it counts for the end)
+                    bad.append("%s: not where the lines say" % name)
+                else:
+                    end = max(end, t.offset - off + t.bytes)
+            if end != size:
+                bad.append("layer %d, expert %d: %d bytes, the lines say %d" % (il, e, end, size))
+    want = {(il, e) for il in range(g["n_dense_lead"], g["n_layer"]) for e in range(g["n_expert"])}
+    bad += ["layer %d, expert %d: no line" % x for x in sorted(want - seen)]
+    if bad:
+        raise R.PackError(bad)
+
+
+def write_pack(pack: pathlib.Path, experts: pathlib.Path, out: pathlib.Path) -> dict:
+    experts, full = experts.resolve(), out.resolve()
+    if full == experts or experts in full.parents:
+        raise R.PackError(["%s: inside the EXL3 model's folder, where nothing is written" % out])
+    if out.exists():
+        raise R.PackError(["%s: there already" % out])
+    g = R.read_geometry(pack / "hy4.txt")
+    m = R.read_model(pack / "hy4.txt", experts)
+    old = (pack / "tensors.txt").read_text(encoding="utf-8").splitlines()
+    if any(x.split()[:1] in (["x"], ["e"]) for x in old):
+        raise R.PackError(["%s: has EXL3 experts itself, a GGUF pack is expected" % pack])
+    dropped, kept = [], []
+    for line in old:
+        n = re.match(r"t blk\.(\d+)\.ffn_(gate|up|down)_exps\.", line)
+        (dropped if n and int(n[1]) < g["n_layer"] else kept).append(line)
+    if len(dropped) != 3 * (g["n_layer"] - g["n_dense_lead"]):
+        raise R.PackError(["%s: %d tensors of routed experts, not 3 a layer" % (pack, len(dropped))])
+    n_files = sum(x.startswith("file ") for x in kept)
+    files, lines = expert_lines(m, g, n_files)
+    if any(re.search(r"\s", str(f)) for f in files):
+        raise R.PackError(["%s: a space in the path, which tensors.txt cannot hold" % experts])
+    kept[n_files:n_files] = ["file %d %s" % (n_files + i, f) for i, f in enumerate(files)]
+    text = "\n".join(kept + lines) + "\n"
+    if [x.split()[1] for x in kept[:n_files + len(files)]] != [str(i) for i in range(n_files + len(files))]:
+        raise R.PackError(["%s/tensors.txt: its files are not its first lines, in order" % pack])
+    check_lines(text, experts, g)
+    out.mkdir(parents=True)
+    for name in COPIED:
+        if (pack / name).exists():
+            shutil.copyfile(pack / name, out / name)
+    if (pack / "tokenizer").is_dir():
+        shutil.copytree(pack / "tokenizer", out / "tokenizer")
+    (out / "tensors.txt").write_text(text, encoding="utf-8")     # (last: the file the engine looks for)
+    every = [x for layer in m.layers.values() for x in layer.experts]
+    return dict(k2=sorted({x.k2[0] for x in m.layers.values()}), experts=len(every), bytes=sum(x.bytes for x in every),
+                files=len(files), size=sum(f.stat().st_size for f in out.rglob("*") if f.is_file()))
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    ap.add_argument("--pack", type=pathlib.Path, required=True, help="a GGUF pack of the same model (pack_gguf.py)")
+    ap.add_argument("--experts", type=pathlib.Path, required=True, help="the EXL3 model's folder (read only)")
+    ap.add_argument("--out", type=pathlib.Path, required=True, help="the new pack's folder, not there yet")
+    a = ap.parse_args()
+    try:
+        r = write_pack(a.pack, a.experts, a.out)
+    except (R.PackError, OSError) as e:
+        print("pack_exl3: %s" % e, file=sys.stderr)
+        return 1
+    print("%s: %d experts at K %s, %.2f GB in %d files, not copied. The pack itself: %.1f MB" %
+          (a.out, r["experts"], ", ".join(map(R.k_text, r["k2"])), r["bytes"] / 1e9, r["files"], r["size"] / 1e6))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
