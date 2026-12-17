@@ -5892,10 +5892,9 @@ def pack_stale(pack: Path, shards: list):
     fast).  A pack from before the record (PACK_SOURCES): a model file written after the pack's index counts."""
     rec = read_json(pack / PACK_SOURCES).get("files")
     if rec:
-        old = {r.get("name"): r for r in rec}
+        old = {(r.get("name"), r.get("size"), r.get("mtime_ns")) for r in rec}   # (two folders' files may share a name)
         for s in shards:
-            r, st = old.get(s.name) or {}, s.stat()
-            if r.get("size") != st.st_size or r.get("mtime_ns") != st.st_mtime_ns:
+            if (s.name, s.stat().st_size, s.stat().st_mtime_ns) not in old:
                 return f"{s.name} changed after the pack was built"
         return None
     try:

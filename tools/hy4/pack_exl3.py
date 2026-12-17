@@ -79,10 +79,12 @@ def gguf_stamps(pack: pathlib.Path, lines: list) -> list:
     if bad:
         raise R.PackError(bad)
     now = [stamp(f) for f in files]
-    if (pack / SOURCES).exists():
-        then = {r["name"]: r for r in json.loads((pack / SOURCES).read_text(encoding="utf-8"))["files"]}
-        bad = ["%s: changed after the pack %s was made. Run Maya's setup again with --repack first" % (f, pack)
-               for f, r in zip(files, now) if any(then.get(r["name"], r).get(k) != r[k] for k in ("size", "mtime_ns"))]
+    then = json.loads((pack / SOURCES).read_text(encoding="utf-8"))["files"] if (pack / SOURCES).exists() else []
+    made = (pack / "tensors.txt").stat().st_mtime_ns + 60 * 10**9   # (a file the pack has no record of: by its date, as maya.py's pack_stale)
+    for f, r in zip(files, now):
+        old = [x for x in then if x.get("name") == r["name"]]
+        if not any(all(x.get(k) == r[k] for k in r) for x in old) if old else r["mtime_ns"] > made:
+            bad.append("%s: changed after the pack %s was made. Run Maya's setup again with --repack first" % (f, pack))
     if bad:
         raise R.PackError(bad)
     return now

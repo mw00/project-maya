@@ -47,6 +47,16 @@ class PackGuardTests(unittest.TestCase):
         self.age(self.shards[0], 5)
         self.assertIn(self.shards[0].name, maya.pack_stale(self.pack, self.shards))
 
+    def test_two_folders_files_with_one_name(self):
+        other = self.d / "other" / self.shards[0].name
+        other.parent.mkdir()
+        other.write_bytes(b"GGUF" + bytes(99))
+        both = [self.shards[0], other]
+        maya.stamp_pack(self.pack, both)
+        self.assertIsNone(maya.pack_stale(self.pack, both))
+        self.age(other, 5)
+        self.assertIn(other.name, maya.pack_stale(self.pack, both))
+
     def test_pack_from_before_the_record(self):
         for s in self.shards:                            # the files older than the pack: fine
             self.age(s, -3600)

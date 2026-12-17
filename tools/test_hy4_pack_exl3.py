@@ -173,6 +173,16 @@ class PackExl3(unittest.TestCase):
         self.out = self.out.with_name("other")
         self.refused(d, "b.gguf: missing")
 
+    def test_a_gguf_pack_without_a_record(self):
+        d, f = self.put(T.model()), self.dir / "b.gguf"
+        t = (self.pack / "tensors.txt").stat().st_mtime_ns + 120 * 10**9
+        os.utime(f, ns=(t, t))                          # (written after the pack)
+        self.refused(d, "b.gguf: changed after the pack")
+        (self.pack / "sources.json").write_text(json.dumps({"files": [P.stamp(self.dir / "a.gguf")]}))
+        self.refused(d, "b.gguf: changed after the pack")   # (a record that does not name it)
+        (self.pack / "sources.json").write_text(json.dumps({"files": [P.stamp(self.dir / x) for x in ("a.gguf", "b.gguf")]}))
+        P.write_pack(self.pack, d, self.out)
+
     def test_where_it_writes(self):
         d = self.put(T.model())
         here = sorted(d.iterdir())
