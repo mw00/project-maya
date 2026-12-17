@@ -237,6 +237,7 @@ Every reader below that branches on `engine_kind` knows only the existing engine
 | `dspark`, `dflash`, `dfly2` | speculation_modes; settings.js:563-566; monitor.js:378 | 0/1 | other engines' drafters | never |
 | `vision` | server.py:8525-8559, 8726-8736 (exactly `ds4`, `ling`, `hy4`, `mm3` and `qwen4moe` pick an in-engine tower; `off` = "its tower did not load"); `/v1/status` (server.py:4271-4273) | str | the in-engine vision tower | **day one**: `none`; `qwen4moe` when started with `--mmproj` (3.3, serve/qwen4moe_vision.py), `off` when `--mmproj` failed |
 | `vision_patch`, `vision_merge`, `vision_min_pixels`, `vision_max_pixels`, `image_token`, `image_start`, `image_end` | serve/mm3_vision.py:37-45, serve/ling_vision.py:31-45, serve/hy4_vision.py:31-40, serve/ds4_vision.py:36-45, serve/qwen4moe_vision.py:35-72 | int | the picture geometry the server resizes to | **day one** with `--mmproj` (`image_token`, `image_start`, `image_end` too when the vocabulary holds the template's tokens); none on a text-only start |
+| `vision_on` | server.py, Qwen4 startup | str | preferred tower device for pictures | `gpu` or `cpu` with `--mmproj`; older engines omit it (CPU). A GPU preference can fall back to CPU per picture, as recorded in the engine log. |
 | `vision_room`, `vision_room_mib`, `vision_gpu`, `vision_mib` | server.py:8529-8545 | str / int | where a picture's room comes from | later |
 | `vision_lend` | server.py:8563-8569; test_engine_contract.py:50 | int (bytes) | memory lent to the external encoder (VLEND) | never (omit) |
 | `cpu_threads` | tools/calibrate_glm.py:310; tools/calibrate_ds4_tp.py:310-316 | int | CPU threads the engine computes with | **day one** |
@@ -354,7 +355,7 @@ qwen4moe reads MMI1 with its own Qwen3-VL tower (`INFO vision=qwen4moe`, the geo
 qwen4moe_vision.py, the server branch beside server.py:8726-8736): started with `--mmproj`, one picture per record,
 its `start` the index of its first image token in the ids (the template's `<|vision_start|>` and `<|vision_end|>`
 stay text; the one `<|image_pad|>` it writes becomes `(height / 32) x (width / 32)` of them, in the file's order). The
-tower runs on the CPU when the request arrives, and its rows go at the positions mtmd gives a chat with pictures
+tower runs on the preferred device (CPU fallback) and its rows go at the positions mtmd gives a chat with pictures
 (the text after a picture continues at `p0 + max(nx, ny)`); the rows are kept by the picture's pixels and its
 position, so a kept conversation runs the tower for nothing. A start without `--mmproj` answers GENI with an ERR
 naming the flag (4.9, 7.3), and so does a prompt that ends at its picture with several conversations (`multi=`, 3.4:

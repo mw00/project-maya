@@ -785,7 +785,7 @@ if(MAYA_QWEN4MOE)
             target_compile_options(${_tg} PRIVATE -ffp-contract=off -Wall -Wextra)
             target_include_directories(${_tg} PRIVATE "${_q4_src}/gpu" "${_q4_root}/tests/qwen4moe/gpu"
                                        "${_q4_root}/tests/qwen4moe")
-            if(_n MATCHES "^test_(reserve|steer_dev|tiers|same_bits)$")
+            if(_n MATCHES "^test_(reserve|steer_dev|tiers|same_bits|vision_gpu)$")
               target_compile_definitions(${_tg} PRIVATE Q4T_LINKED_LAUNCHERS=1)
               target_link_libraries(${_tg} PRIVATE q4_gpu_emu_w${_w} q4_core)
             else()
