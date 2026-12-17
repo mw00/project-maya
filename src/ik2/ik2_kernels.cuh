@@ -238,6 +238,16 @@ void gate_mul_f16(float* o, const float* g, size_t n, uint16_t* o16, bool write_
 /// ascending expert order, w [T][K] = sc / (sum of the chosen + 1e-20) * scale.
 void route(const float* logits, const float* bias, int T, int E, int K, float scale, int* top, float* w,
            cudaStream_t s);
+/// CAPE-inspired (arXiv:2612.24005) opt-in lossy prefill router: builds a shared pool_size-expert subset retaining
+/// row T - 1's top-K experts plus the top pool_size - K remaining experts ranked by 0.5 * anchor_score +
+/// 0.5 * mean(rows 0 .. T - 2 biased sigmoid scores), then selects each token's top-K within that pool (ascending
+/// expert order, unbiased normalized sigmoid weights).  Caller owns pool_mask (>= 4 uint32_t words on the device)
+/// through stream completion.  Falls back to exact route() outside E == 128, K == 8, kCapeMinSeg <= T <= kCapeMaxSeg,
+/// K < pool_size < E, or when pool_mask is null.
+constexpr int kCapeMinSeg = 16;
+constexpr int kCapeMaxSeg = 4096;
+void route_cape(const float* logits, const float* bias, int T, int E, int K, float scale, int pool_size,
+                uint32_t* pool_mask, int* top, float* w, cudaStream_t s);
 
 /// FP16 rows gathered from F32 rows: y [n][C] = x[idx[i]][C].
 void gather_f16(const float* x, const int* idx, int n, int C, uint16_t* y, cudaStream_t s);
