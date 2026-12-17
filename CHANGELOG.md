@@ -4,6 +4,43 @@ Every release is on GitHub (Releases) with these notes; every published change m
 page's Settings › About and updates (About > Update before the redesign; from v1.0.18), or `git pull`, then `./setup.sh` (Windows: `START-MAYA.bat`) - it recompiles
 only what changed and starts; the model is not downloaded again.
 
+## v1.2.23 - 2026-12-17
+
+Fixes and improvements for **DeepSeek-V4.1-Flash**, **Intel Arc**, and the **Monitor**: accurate memory reporting on
+unified-memory APUs, experimental Intel Arc support for DeepSeek-V4.1-Flash-1214 Maya-S with shared n-gram tables,
+start-up validation for uneven GGUF tensor-parallel splits, accurate model labels for hand-made DeepSeek GGUF packs,
+and an opt-in concurrency drafting gate. Default answers across all backends are unchanged from v1.2.22.
+
+### Fixes and improvements
+- **Fixed: Monitor memory reporting on unified-memory APUs (`maya-ds4`).** On unified-memory systems (such as AMD Strix
+  Halo and Gorgon Halo), the expert read-ahead budget is now re-clamped after GPU memory allocation so `VRAM + RAM`
+  cannot exceed physical memory, expert sizes are reported in GiB to match the rest of the dashboard, Linux tracks live
+  OS page-cache residency (`mincore`), and the Monitor automatically labels unified GPU memory, BIOS carve-outs,
+  evictable file cache, and mixed APU + discrete GPU setups.
+- **DeepSeek-V4.1-Flash-1214 Maya-S on Intel Arc (experimental).** Setup and `--model deepseek-1214-maya-s` now support
+  Maya-S on discrete Intel Arc GPUs alongside Maya-XS, and automatically reuse Maya-XS's verified 161 GB Q6_K n-gram
+  tables via hard links when both are installed.
+- **Fixed: uneven GGUF tensor-parallel splits now catch unaligned expert slices at start-up** (#1815, reported by
+  @Ekgardt-E). Under `MAYA_DS4_TP_GGUF_UNEVEN=1` or `DS4_TP_SHARES`, `maya-ds4` now enforces the 64-column expert kernel
+  tile alignment (`BN = 64`) during load — falling back to the widest working `--tp` with a clear warning (or failing at
+  start with `MAYA_DS4_TP_ERROR=1` / invalid `DS4_TP_SHARES`) instead of failing every request — and reports
+  `"gguf win_experts failed"` rather than `"exl3 win_experts failed"` on the GGUF path.
+- **Fixed: hand-made DeepSeek GGUF packs no longer show as EXL3** (#1813, reported by @harment). When
+  `installer.ds4_quant` is missing from a DeepSeek config, `tools/maya_quants.py` now reads the real pack metadata
+  (`ds4.txt`) and paths instead of defaulting to `"exl3"` and parsing a `bpw` figure from the folder name.
+- **Fixed: CUDA `sm_60` (Tesla P100 / Quadro GP100) builds of `maya-ds4` GGUF and IQ kernels** (#1818 by @Mitsuru-F07).
+  Included the existing `sm_60` `__dp4a` fallback header in `ds4_gguf.cu` and `ds4_iq.cu`; `sm_61` and newer GPUs, AMD
+  HIP, and Intel SYCL are completely unchanged.
+
+### Opt-ins
+- **Concurrency drafting gate for DeepSeek: `MAYA_DS4_DRAFT_MAX=<n>`** (#1816, #1817 by @hajekt2; default `0`, unchanged
+  behavior). Under `--parallel`, when more than `n` conversations want a draft in the same step, the engine drops drafts
+  for that round and runs one token per conversation — allowing hosts that benefit from drafting at 1–2 conversations
+  to avoid multi-pass drafting overhead at 4–8 parallel conversations.
+
+### Contributors
+Thanks to @Ekgardt-E (#1815), @hajekt2 (#1816, #1817), @harment (#1813) and @Mitsuru-F07 (#1818).
+
 ## v1.2.22 - 2026-12-17
 
 Fixes and reliability release for **DeepSeek-V4.1-Flash**, the **server**, and **Qwen4-35B-A3B**: AMD start-up no
