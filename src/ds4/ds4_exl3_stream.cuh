@@ -173,6 +173,8 @@ struct PeerPull {
     unsigned long long plan_h[kEnt];
     float rw_h[kEnt];
     const float* x_host;
+    unsigned long long t_beg;
+    unsigned long long t_end;
 };
 
 __global__ void __launch_bounds__(256) peer_pull_ring_kernel(PeerPull* ring, int ring_n, unsigned seq,
@@ -212,6 +214,7 @@ __global__ void __launch_bounds__(256) peer_pull_ring_kernel(PeerPull* ring, int
             }
             if (s_ok) {
                 __threadfence_system();
+                vp->t_beg = clk_ns();
                 df[0] = seq;
                 __threadfence();
             }
@@ -262,13 +265,14 @@ __global__ void __launch_bounds__(256) peer_pull_ring_kernel(PeerPull* ring, int
     }
 }
 
-__global__ void __launch_bounds__(256) peer_push_ring_kernel(const PeerPull* ring, int ring_n, unsigned seq,
+__global__ void __launch_bounds__(256) peer_push_ring_kernel(PeerPull* ring, int ring_n, unsigned seq,
                                                              const float* out_dev, float* out_pin,
                                                              int D, unsigned* hdone, unsigned* cnt) {
     const int tid = threadIdx.x;
-    const PeerPull* p = ring + (seq % (unsigned) ring_n);
-    const unsigned n_ex = ((const volatile PeerPull*) p)->n_ex;
-    const unsigned T = ((const volatile PeerPull*) p)->T;
+    PeerPull* p = ring + (seq % (unsigned) ring_n);
+    volatile PeerPull* vp = (volatile PeerPull*) p;
+    const unsigned n_ex = vp->n_ex;
+    const unsigned T = vp->T;
     if (n_ex > 0u) {
         const size_t n4 = ((size_t) T * (size_t) D) >> 2;
         const float4* s4 = (const float4*) out_dev;
@@ -283,6 +287,7 @@ __global__ void __launch_bounds__(256) peer_push_ring_kernel(const PeerPull* rin
         __threadfence_system();
         if (atomicAdd(cnt, 1u) == gridDim.x - 1) {
             *cnt = 0u;
+            vp->t_end = clk_ns();
             __threadfence_system();
             *(volatile unsigned*) hdone = seq;
             __threadfence_system();

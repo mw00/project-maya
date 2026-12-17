@@ -9315,14 +9315,35 @@ struct Model::Impl {
                     }
             } else if (n_host > 0) {
                 const int n_parts = n_host + (l.spare_vram >= 0 ? 1 : 0);   // (+ the cache's spare)
+                static const int p_inter = [] {
+                    const char* v = std::getenv("DS4_PACKED_INTERLEAVE");
+                    return v != nullptr ? std::atoi(v) : 0;
+                }();
                 static const bool x3s_inter = [] {
                     const char* v = ds4_env("DS4_EXL3_STREAM");
-                    const char* p = std::getenv("DS4_PACKED_INTERLEAVE");
-                    return v != nullptr && std::atoi(v) != 0 && p != nullptr && std::atoi(p) != 0;
+                    return v != nullptr && std::atoi(v) != 0;
                 }();
+                // DS4_PACKED_INTERLEAVE=2 with NH=1: balance whole layers across NUMA nodes by running bytes
+                // with strict per-layer node binding (avoids interleave skew and multi-node cudaHostRegister stalls).
+                static size_t bal_bytes[8] = {};
                 for (int X = 0; X < NH; ++X) {
                     const size_t bytes = (size_t) n_parts * l.hls[X].bytes;
-                    void* m = node_map(bytes, (x3s_inter && !file_experts && NH == 1) ? -1 : X, NH);
+                    int target = X;
+                    int n_nodes = NH;
+                    if (x3s_inter && !file_experts && NH == 1 && p_inter != 0) {
+                        const int nn = std::max(1, std::min(8, (int) core_threads.size()));
+                        if (p_inter >= 2 && nn > 1) {
+                            int best = 0;
+                            for (int k = 1; k < nn; ++k)
+                                if (bal_bytes[k] < bal_bytes[best]) best = k;
+                            target = best;
+                            n_nodes = nn;
+                            bal_bytes[best] += bytes;
+                        } else {
+                            target = -1;
+                        }
+                    }
+                    void* m = node_map(bytes, target, n_nodes);
                     if (m == nullptr) {
                         err = "host memory for layer " + std::to_string(l.il) + "'s " + std::to_string(n_host) +
                               " CPU experts (" + std::to_string(bytes >> 20) + " MiB on node " + std::to_string(X) + ")";
@@ -18343,6 +18364,14 @@ struct Model::Impl {
         unsigned* dflag = nullptr;
         double sm_gbps = 6.0;
         double dma_gbps = 6.75;
+        double meas_sm_gbps = 0.0;
+        double meas_dma_gbps = 0.0;
+        double gpu_ms_sum = 0.0;
+        double gpu_mb_sum = 0.0;
+        int64_t gpu_n = 0;
+        unsigned last_o_n[kRing] = {};
+        double last_o_mb[kRing] = {};
+        int64_t last_o_seq[kRing] = {};
         // mode 2 enqueue-stream lock-free peer state (zero background threads)
         bool peer_on = false;
         cudaStream_t pst = nullptr;
@@ -18373,6 +18402,7 @@ struct Model::Impl {
     int x3s_owner_max = 0;
     int x3s_peer_max = 1;
     int x3s_zero = 0;
+    int x3s_auto = 0;
     cudaEvent_t x3s_prev_oev = nullptr;
     double x3s_cpu_ms = 0.40;
     double x3s_peer_ovh_ms = 0.08;
@@ -18437,6 +18467,7 @@ struct Model::Impl {
         if (const char* pm_ = ds4_env("DS4_EXL3_STREAM_PEER_MAX"))
             x3s_peer_max = std::max(0, std::min(2, std::atoi(pm_)));
         if (const char* z_ = ds4_env("DS4_EXL3_STREAM_ZERO")) x3s_zero = std::atoi(z_) != 0 ? 1 : 0;
+        if (const char* a_ = ds4_env("DS4_EXL3_STREAM_AUTO")) x3s_auto = std::atoi(a_) != 0 ? 1 : 0;
         if (const char* c_ = ds4_env("DS4_EXL3_STREAM_CPU_MS")) x3s_cpu_ms = std::max(0.02, std::atof(c_));
         if (const char* ov_ = ds4_env("DS4_EXL3_STREAM_PEER_OVH_MS")) x3s_peer_ovh_ms = std::max(0.0, std::atof(ov_));
         if (const char* r_ = ds4_env("DS4_EXL3_STREAM_REPORT_S")) x3s_report_s = std::max(1.0, std::atof(r_));
@@ -18574,6 +18605,21 @@ struct Model::Impl {
         P.n = 0u;
         P.copy = x3s_zero ? 0u : 1u;
 
+        // Measure previous completed owner pull timing in this ring slot (pure host read, zero CUDA calls)
+        const int rslot = (int) (seq % kRing);
+        X3sDev& OD = *x3s_dev[(size_t) owner];
+        if (OD.last_o_n[rslot] > 0u && P.done == (unsigned) OD.last_o_seq[rslot] && P.t_end > P.t_beg) {
+            const double oms = (double) (P.t_end - P.t_beg) * 1e-6;
+            const double omb = (double) OD.last_o_n[rslot] * OD.last_o_mb[rslot];
+            if (oms > 0.05 && oms < 20.0 && omb > 0.5) {
+                const double gbps = std::max(2.0, std::min(20.0, omb / oms));
+                if (OD.meas_sm_gbps <= 0.0) OD.meas_sm_gbps = gbps;
+                else OD.meas_sm_gbps += 0.05 * (gbps - OD.meas_sm_gbps);
+                if (x3s_auto) OD.sm_gbps = OD.meas_sm_gbps;
+            }
+        }
+        OD.last_o_n[rslot] = 0u;
+
         // Gather unique missed experts & token counts
         int ex[x3s::kEnt], cnt[x3s::kEnt], n = 0;
         for (const auto& pk_ : picks) {
@@ -18650,10 +18696,14 @@ struct Model::Impl {
             }
         }
         P.n = (unsigned) n_owner;
+        if (n_owner > 0) {
+            OD.last_o_n[rslot] = (unsigned) n_owner;
+            OD.last_o_mb[rslot] = mb;
+            OD.last_o_seq[rslot] = (int64_t) seq;
+        }
 
         // Prepare peer ring slots (publish ALL peer_on GPUs, with n_ex=0 for unused ones!)
         int pex_total = 0;
-        const int rslot = (int) (seq % kRing);
         for (int di = 0; di < nd; ++di) {
             if (di == owner || !x3s_dev[(size_t) di]->peer_on) continue;
             X3sDev& PD = *x3s_dev[(size_t) di];
@@ -18765,6 +18815,20 @@ struct Model::Impl {
             }
             const double prev = PD.total_ms.load(std::memory_order_relaxed);
             PD.total_ms.store(prev + (now_ms() - tc0), std::memory_order_relaxed);
+            const x3s::PeerPull& J = PD.pring[rslot];
+            if (J.n_ex > 0u && J.t_end > J.t_beg) {
+                const double gms = (double) (J.t_end - J.t_beg) * 1e-6;
+                const double gmb = (double) J.n_ex * ((double) J.bytes / 1e6);
+                if (gms > 0.05 && gms < 20.0 && gmb > 0.5) {
+                    PD.gpu_ms_sum += gms;
+                    PD.gpu_mb_sum += gmb;
+                    ++PD.gpu_n;
+                    const double eff_gbps = std::max(2.0, std::min(20.0, gmb / gms));
+                    if (PD.meas_dma_gbps <= 0.0) PD.meas_dma_gbps = eff_gbps;
+                    else PD.meas_dma_gbps += 0.05 * (eff_gbps - PD.meas_dma_gbps);
+                    if (x3s_auto) PD.dma_gbps = PD.meas_dma_gbps;
+                }
+            }
         }
     }
 
@@ -18812,9 +18876,14 @@ struct Model::Impl {
                 const int64_t j = P.jobs.exchange(0, std::memory_order_relaxed);
                 const int64_t ex = P.ex_done.exchange(0, std::memory_order_relaxed);
                 const double ms = P.total_ms.exchange(0.0, std::memory_order_relaxed);
-                if (j > 0)
-                    std::fprintf(stderr, "ds4: exl3 stream peer CUDA%d: %lld jobs %lld ex avg %.3f ms/job\n",
-                                 devs[di].id, (long long) j, (long long) ex, ms / (double) j);
+                if (j > 0) {
+                    const double avg_g = P.gpu_n > 0 ? P.gpu_ms_sum / (double) P.gpu_n : 0.0;
+                    const double eff_g = P.gpu_ms_sum > 0.0 ? P.gpu_mb_sum / P.gpu_ms_sum : 0.0;
+                    P.gpu_ms_sum = 0.0; P.gpu_mb_sum = 0.0; P.gpu_n = 0;
+                    std::fprintf(stderr,
+                                 "ds4: exl3 stream peer CUDA%d: %lld jobs %lld ex wait %.3f ms/job | gpu %.3f ms/job (%.2f GB/s eff, sm=%.2f dma=%.2f)\n",
+                                 devs[di].id, (long long) j, (long long) ex, ms / (double) j, avg_g, eff_g, P.sm_gbps, P.dma_gbps);
+                }
             }
         }
     }
