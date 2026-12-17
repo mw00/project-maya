@@ -2751,6 +2751,8 @@ struct LayerGpu {
     const uint8_t ** helper_up_table_d = nullptr;
     const uint8_t ** helper_dn_table_d = nullptr;
     std::vector<const uint8_t *> helper_up_ptrs_h, helper_dn_ptrs_h;
+    const uint8_t * helper_up_direct = nullptr;
+    const uint8_t * helper_dn_direct = nullptr;
     uint32_t n_lead_exp = 0;
     uint32_t n_helper_exp = 0;
     bool     has_helper = false;
@@ -3642,40 +3644,60 @@ class cuda_backend final : public backend {
                             if (!t.is_mtp) { exp_vram_cnt += n_vram; }
                         }
 
-                        // 2) Upload next n_helper experts to Helper unified-memory VRAM
+                        // 2) Upload (or UMA direct-read) next n_helper experts on Helper unified-memory GPU
                         cudaSetDevice(devs_[(size_t) helper_di_].runtime);
                         {
+                            uint8_t * h_up_dir = devs_[(size_t) helper_di_].uma_direct
+                                                     ? lookup_direct_ptr(t.ffn_up_exps->data, t.ffn_up_exps->nbytes)
+                                                     : nullptr;
+                            uint8_t * h_dn_dir = devs_[(size_t) helper_di_].uma_direct
+                                                     ? lookup_direct_ptr(t.ffn_down_exps->data, t.ffn_down_exps->nbytes)
+                                                     : nullptr;
                             const size_t ub = (size_t) n_helper * l.up_stride;
                             const size_t db = (size_t) n_helper * l.dn_stride;
-                            uint8_t * h_up_d = nullptr;
-                            uint8_t * h_dn_d = nullptr;
-                            NCCK(cudaMalloc(&h_up_d, ub));
-                            NCCK(cudaMalloc(&h_dn_d, db));
-                            if (is_identity) {
-                                NCCK(cudaMemcpy(h_up_d, l.h_up_src + (size_t) n_vram * l.up_stride, ub,
-                                                cudaMemcpyHostToDevice));
-                                NCCK(cudaMemcpy(h_dn_d, l.h_dn_src + (size_t) n_vram * l.dn_stride, db,
-                                                cudaMemcpyHostToDevice));
-                            } else {
+                            if (h_up_dir && h_dn_dir) {
+                                l.helper_up_direct = h_up_dir;
+                                l.helper_dn_direct = h_dn_dir;
                                 for (uint32_t j = 0; j < n_helper; ++j) {
                                     const uint32_t e = order[n_vram + j];
-                                    NCCK(cudaMemcpy(h_up_d + (size_t) j * l.up_stride,
-                                                    l.h_up_src + (size_t) e * l.up_stride, l.up_stride,
-                                                    cudaMemcpyHostToDevice));
-                                    NCCK(cudaMemcpy(h_dn_d + (size_t) j * l.dn_stride,
-                                                    l.h_dn_src + (size_t) e * l.dn_stride, l.dn_stride,
-                                                    cudaMemcpyHostToDevice));
+                                    l.exp_tier[e]         = 0;
+                                    l.exp_loc[e]          = 1;
+                                    l.helper_up_ptrs_h[e] = h_up_dir + (size_t) e * l.up_stride;
+                                    l.helper_dn_ptrs_h[e] = h_dn_dir + (size_t) e * l.dn_stride;
                                 }
-                            }
-                            allocs_.emplace_back(helper_di_, h_up_d);
-                            allocs_.emplace_back(helper_di_, h_dn_d);
-                            uploaded_vram += ub + db;
-                            for (uint32_t j = 0; j < n_helper; ++j) {
-                                const uint32_t e = order[n_vram + j];
-                                l.exp_tier[e]         = 0;
-                                l.exp_loc[e]          = 1;
-                                l.helper_up_ptrs_h[e] = h_up_d + (size_t) j * l.up_stride;
-                                l.helper_dn_ptrs_h[e] = h_dn_d + (size_t) j * l.dn_stride;
+                                uploaded_vram    += ub + db;
+                                uma_direct_bytes_ += ub + db;
+                            } else {
+                                uint8_t * h_up_d = nullptr;
+                                uint8_t * h_dn_d = nullptr;
+                                NCCK(cudaMalloc(&h_up_d, ub));
+                                NCCK(cudaMalloc(&h_dn_d, db));
+                                if (is_identity) {
+                                    NCCK(cudaMemcpy(h_up_d, l.h_up_src + (size_t) n_vram * l.up_stride, ub,
+                                                    cudaMemcpyHostToDevice));
+                                    NCCK(cudaMemcpy(h_dn_d, l.h_dn_src + (size_t) n_vram * l.dn_stride, db,
+                                                    cudaMemcpyHostToDevice));
+                                } else {
+                                    for (uint32_t j = 0; j < n_helper; ++j) {
+                                        const uint32_t e = order[n_vram + j];
+                                        NCCK(cudaMemcpy(h_up_d + (size_t) j * l.up_stride,
+                                                        l.h_up_src + (size_t) e * l.up_stride, l.up_stride,
+                                                        cudaMemcpyHostToDevice));
+                                        NCCK(cudaMemcpy(h_dn_d + (size_t) j * l.dn_stride,
+                                                        l.h_dn_src + (size_t) e * l.dn_stride, l.dn_stride,
+                                                        cudaMemcpyHostToDevice));
+                                    }
+                                }
+                                allocs_.emplace_back(helper_di_, h_up_d);
+                                allocs_.emplace_back(helper_di_, h_dn_d);
+                                uploaded_vram += ub + db;
+                                for (uint32_t j = 0; j < n_helper; ++j) {
+                                    const uint32_t e = order[n_vram + j];
+                                    l.exp_tier[e]         = 0;
+                                    l.exp_loc[e]          = 1;
+                                    l.helper_up_ptrs_h[e] = h_up_d + (size_t) j * l.up_stride;
+                                    l.helper_dn_ptrs_h[e] = h_dn_d + (size_t) j * l.dn_stride;
+                                }
                             }
                             if (!t.is_mtp) { exp_helper_cnt += n_helper; }
                             const size_t tbytes = (size_t) n_exp_ * sizeof(const uint8_t *);
@@ -4496,7 +4518,11 @@ class cuda_backend final : public backend {
                 desc += ", " + std::to_string(exp_ram_cnt) + " RAM, " + std::to_string(exp_ssd_cnt) + " SSD";
             }
             desc += "; overlap=" + std::string(mixed_overlap_ ? "on" : "off") +
-                    ", sync=" + std::string(mixed_sync_host_ ? "host" : "event") + "]";
+                    ", sync=" + std::string(mixed_sync_host_ ? "host" : "event");
+            if (uma_direct_bytes_ > 0) {
+                desc += ", helper=direct(" + strf_gib((double) uma_direct_bytes_) + ")";
+            }
+            desc += "]";
             if (mtp_) { desc += " +MTP"; }
             info_.description = desc;
         } else {
@@ -5229,18 +5255,23 @@ class cuda_backend final : public backend {
                 NCCK(cudaMemcpy(const_cast<uint8_t *>(lead_dn_slot),
                                 l.h_dn_src + (size_t) hot_e * l.dn_stride, l.dn_stride, cudaMemcpyHostToDevice));
 
-                cudaSetDevice(devs_[(size_t) helper_di_].runtime);
-                NCCK(cudaMemcpy(const_cast<uint8_t *>(helper_up_slot),
-                                l.h_up_src + (size_t) cold_e * l.up_stride, l.up_stride, cudaMemcpyHostToDevice));
-                NCCK(cudaMemcpy(const_cast<uint8_t *>(helper_dn_slot),
-                                l.h_dn_src + (size_t) cold_e * l.dn_stride, l.dn_stride, cudaMemcpyHostToDevice));
+                if (l.helper_up_direct && l.helper_dn_direct) {
+                    l.helper_up_ptrs_h[cold_e] = l.helper_up_direct + (size_t) cold_e * l.up_stride;
+                    l.helper_dn_ptrs_h[cold_e] = l.helper_dn_direct + (size_t) cold_e * l.dn_stride;
+                } else {
+                    cudaSetDevice(devs_[(size_t) helper_di_].runtime);
+                    NCCK(cudaMemcpy(const_cast<uint8_t *>(helper_up_slot),
+                                    l.h_up_src + (size_t) cold_e * l.up_stride, l.up_stride, cudaMemcpyHostToDevice));
+                    NCCK(cudaMemcpy(const_cast<uint8_t *>(helper_dn_slot),
+                                    l.h_dn_src + (size_t) cold_e * l.dn_stride, l.dn_stride, cudaMemcpyHostToDevice));
+                    l.helper_up_ptrs_h[cold_e] = helper_up_slot;
+                    l.helper_dn_ptrs_h[cold_e] = helper_dn_slot;
+                }
 
                 l.up_ptrs_h[hot_e]          = lead_up_slot;
                 l.dn_ptrs_h[hot_e]          = lead_dn_slot;
                 l.up_ptrs_h[cold_e]         = nullptr;
                 l.dn_ptrs_h[cold_e]         = nullptr;
-                l.helper_up_ptrs_h[cold_e]  = helper_up_slot;
-                l.helper_dn_ptrs_h[cold_e]  = helper_dn_slot;
                 l.helper_up_ptrs_h[hot_e]   = nullptr;
                 l.helper_dn_ptrs_h[hot_e]   = nullptr;
                 l.exp_loc[hot_e]            = 0;
