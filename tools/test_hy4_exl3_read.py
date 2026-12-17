@@ -199,17 +199,27 @@ class Exl3Read(unittest.TestCase):
         self.assertEqual([m.layers[il].k2 for il in (1, 2)], [(6, 6, 6), (5, 5, 4)])
 
     def test_the_other_matrices_from_a_folder_of_their_own(self):
-        a = self.put(model(dense=2.5))
-        b = self.put({**model(experts=False), "model.layers.1.engram_layer.unified_pre_gamma": ["BF16", [256], bytes(512)]})
+        plain = {k: v for k, v in model(dense=2.5).items() if not k.startswith("lm_head.")}
+        plain["lm_head.weight"] = ["F16", [384, 256], bytes(384 * 256 * 2)]
+        a = self.put(plain)
+        mats = {k: v for k, v in model(experts=False).items() if k.endswith((".trellis", ".suh", ".svh", ".mul1"))}
+        b = self.put(mats)
         m = R.read_model(self.geo, a, b)
         self.assertEqual({x.k2 for x in m.mats.values()}, {12})
         self.assertEqual({x.trellis.file.parent for x in m.mats.values()}, {b})
-        self.assertEqual({x.tensor.file.parent for x in m.floats.values()}, {b})
+        self.assertIn("output.weight", m.mats)
+        self.assertNotIn("output.weight", m.floats)
+        self.assertEqual({x.tensor.file.parent for x in m.floats.values()}, {a})
         self.assertEqual({e.file.parent for x in m.layers.values() for e in x.experts}, {a})
-        self.assertEqual(m.left, ("model.layers.1.engram_layer.unified_pre_gamma",))
-        with self.assertRaisesRegex(R.PackError, "%s: model.layers.1.mlp.experts.0.down_proj.mul1: not a tensor" % a.name):
-            R.read_model(self.geo, a, a)                     # (a dense set with experts in it)
-        with self.assertRaisesRegex(R.PackError, "%s: .*experts.0.gate_proj.trellis: missing" % b.name):
+        for more, said in (({"model.norm.weight": plain["model.norm.weight"]}, "model.norm.weight: not a tensor"),
+                           ({"lm_head.weight": plain["lm_head.weight"]}, "lm_head.weight: not a tensor"),
+                           ({X5 + "down_proj.mul1": plain[X5 + "down_proj.mul1"]}, X5 + "down_proj.mul1: not a tensor")):
+            with self.subTest(said), self.assertRaisesRegex(R.PackError, said):
+                R.read_model(self.geo, a, self.put({**mats, **more}))
+        del mats["lm_head.suh"]
+        with self.assertRaisesRegex(R.PackError, "lm_head.suh: missing"):
+            R.read_model(self.geo, a, self.put(mats))
+        with self.assertRaisesRegex(R.PackError, "%s: .*model.embed_tokens.weight: missing" % b.name):
             R.read_model(self.geo, b)
 
     # ---- wrong ones

@@ -2,9 +2,10 @@
 
     python tools/hy4/exl3_read.py --geometry <a maya-hy4 pack>/hy4.txt --experts <EXL3 folder> [--dense <EXL3 folder>]
 
-The first half of a packer: it says where each of the engine's tensors lies, and writes nothing.  --experts is a whole
-model, --dense (optional) one without routed experts whose other matrices are taken instead (a 6-bit set beside 2.5-bit
-experts).  The shapes come from the geometry of a GGUF pack of the same model (tools/hy4/pack_gguf.py), not from the files.
+The first half of a packer: it says where each of the engine's tensors lies, and writes nothing. --experts is a whole
+model, --dense (optional) one of the matrices beside the routed experts alone, taken instead of the model's (a 6-bit
+set beside 2.5-bit experts; the unquantized tensors stay the whole model's). The shapes come from the geometry of a
+GGUF pack of the same model (tools/hy4/pack_gguf.py), not from the files.
 
 Checked: the files against the folder's index (each tensor once, where the index says; a file the index does not name may
 hold only what stays in GGUF files, as the Engram tables' does), each tensor's bytes against its
@@ -340,11 +341,11 @@ def _tail(m: Mat) -> bytes:
         return bytes(b & 0x7F if i % 2 else b for i, b in enumerate(f.read(2 * (m.stored - m.n))))
 
 
-def check_folder(tensors: dict, g: dict, experts: bool) -> Model:
-    """A folder's tensors against the geometry: all of them, the routed experts too or none."""
+def check_folder(tensors: dict, g: dict, whole: bool) -> Model:
+    """A folder's tensors against the geometry: a whole model's, or the matrices beside the routed experts alone."""
     c, (floats, mats) = Check(tensors), wanted(g)
     F, M, L = {}, {}, {}
-    for ours, (name, ne) in floats.items():
+    for ours, (name, ne) in floats.items() if whole else ():
         t = c.take(name, FLOATS, ne[::-1])
         if t is None:
             continue
@@ -356,13 +357,13 @@ def check_folder(tensors: dict, g: dict, experts: bool) -> Model:
         else:
             F[ours] = Float(t, ne)
     for ours, (name, (k, n)) in mats.items():
-        if name == HEAD and name + ".trellis" not in tensors and name + ".weight" in tensors:
+        if whole and name == HEAD and name + ".trellis" not in tensors and name + ".weight" in tensors:
             t = c.take(name + ".weight", FLOATS, (n, k))
             if t is not None:
                 F[ours] = Float(t, (k, n))
             continue
         M[ours] = c.mat(name, k, n, K2_DENSE)
-    if experts:
+    if whole:
         for il in range(g["n_dense_lead"], g["n_layer"]):
             L[il] = c.layer(g, il)
     left = tuple(sorted(filter(stays, c.rest)))
@@ -373,7 +374,7 @@ def check_folder(tensors: dict, g: dict, experts: bool) -> Model:
 
 
 def read_model(geometry: pathlib.Path, experts: pathlib.Path, dense: pathlib.Path | None = None) -> Model:
-    """The routed experts of one folder, and everything else of it or of `dense`.  Both folders are checked whole."""
+    """A whole model, its other matrices (the head too) those of `dense` where that is given.  Both folders are checked."""
     g, bad, got = read_geometry(geometry), [], []
     for folder, has in ((experts, True),) + (((dense, False),) if dense else ()):
         try:
@@ -382,14 +383,15 @@ def read_model(geometry: pathlib.Path, experts: pathlib.Path, dense: pathlib.Pat
             bad += ["%s: %s" % (folder.name, p) for p in e.problems]
     if bad:
         raise PackError(bad)
-    return got[-1]._replace(layers=got[0].layers, left=tuple(sorted({n for m in got for n in m.left})))
+    m = got[0]
+    return m._replace(mats=got[1].mats, floats={k: v for k, v in m.floats.items() if k not in got[1].mats}) if dense else m
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     ap.add_argument("--geometry", type=pathlib.Path, required=True, help="hy4.txt of a GGUF pack of the same model")
     ap.add_argument("--experts", type=pathlib.Path, required=True, help="the EXL3 model's folder")
-    ap.add_argument("--dense", type=pathlib.Path, help="an EXL3 folder without routed experts, for everything else")
+    ap.add_argument("--dense", type=pathlib.Path, help="an EXL3 folder of the other matrices alone, taken instead")
     a = ap.parse_args()
     try:
         m = read_model(a.geometry, a.experts, a.dense)
