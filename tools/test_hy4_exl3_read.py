@@ -218,7 +218,11 @@ class Exl3Read(unittest.TestCase):
         t["lm_head.weight"] = ["F16", [384, 256], bytes(384 * 256 * 2)]
         del t["model.layers.1.self_attn.kv_b_proj.weight"]
         t.update({n: [d, s, b] for n, d, s, b in exl3("model.layers.1.self_attn.kv_b_proj", 128, 384, 8, 1)})
-        self.assertEqual(len(alone(t).layers[1].experts), 12)
+        self.assertNotIn("form", R.skipped_text(alone(t)))
+        t["model.embed_tokens.signs"] = ["I16", [4, 4], bytes(32)]           # (a packed embedding)
+        m = alone(t)
+        self.assertEqual(len(m.layers[1].experts), 12)
+        self.assertIn("does not know: model.embed_tokens.signs", R.skipped_text(m))
         for bits in (3.5, 4, 1.5, 6):            # the experts' own bitrate: what the engine does not take is refused
             refused(model(lambda il, role: bits), "the kernels take K 2, 2.5, 3 here")
         refused(model(lambda il, role: 3.5 if il == 2 else 2.5), "model.layers.2.mlp.experts.0.gate_proj: 56 words a tile")

@@ -32,7 +32,8 @@ from typing import NamedTuple
 SIZE = {"F64": 8, "F32": 4, "F16": 2, "BF16": 2, "F8_E4M3": 1, "I64": 8, "I32": 4, "I16": 2, "I8": 1, "U8": 1, "BOOL": 1}
 FLOATS = ("F32", "F16", "BF16")
 ROLES = ("gate", "up", "down")
-PARTS = ("trellis", "suh", "svh", "mul1", "weight", "bias")   # what a matrix's name may end in
+PARTS = ("trellis", "suh", "svh", "mul1", "weight", "bias")   # the parts of a matrix this reader knows ...
+OWN = ("_param", "_fn", "_base", "_scale", "_correction_bias", "_ape")   # ... and the tensors of Hy4-flash that have no part
 SIDE = 128                       # an EXL3 matrix's sides are multiples of this
 K2_EXPERTS = (4, 5, 6)           # the bitrates (2 K) the engine's kernels are to take: K 2, 2.5, 3 ...
 K2_DENSE = (4, 5, 6, 12)         # ... and 6
@@ -354,10 +355,9 @@ def check_experts(tensors: dict, g: dict) -> Model:
     left = tuple(sorted(filter(stays, c.rest)))
     skipped = {}
     for n in sorted(c.rest - set(left)):
-        base, _, part = n.rpartition(".")
-        if n in known or base in known and part in PARTS:
+        if n in known or n.rpartition(".")[0] in known:    # (also a part this reader has no name for: embed_tokens.signs)
             t = tensors[n]
-            skipped[n] = t.shape[2] // 8 if part == "trellis" and len(t.shape) == 3 else 0
+            skipped[n] = t.shape[2] // 8 if n.endswith(".trellis") and len(t.shape) == 3 else 0
         else:
             c.bad.append("%s: not a tensor of this model" % n)
     if c.bad:
@@ -422,8 +422,10 @@ def read_experts(geometry: pathlib.Path, experts: pathlib.Path) -> Model:
 def skipped_text(m: Model) -> str:
     """What read_experts passed over, in one line."""
     ks = sorted({k for k in m.skipped.values() if k})
-    return "not used and not checked: %d tensors beside the routed experts%s" % (
-        len(m.skipped), ", %d of them matrices at K %s" % (sum(map(bool, m.skipped.values())), ", ".join(map(k_text, ks))) if ks else "")
+    odd = [n for n in m.skipped if n.rpartition(".")[2] not in PARTS and not n.endswith(OWN)]
+    return "not used and not checked: %d tensors beside the routed experts%s%s" % (
+        len(m.skipped), ", %d of them matrices at K %s" % (sum(map(bool, m.skipped.values())), ", ".join(map(k_text, ks))) if ks else "",
+        ", and in a form this reader does not know: %s" % ", ".join(odd[:3]) if odd else "")
 
 
 def main() -> int:
