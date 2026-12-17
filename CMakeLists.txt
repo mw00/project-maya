@@ -483,6 +483,7 @@ if(MAYA_ENABLE_SYCL)
   # copy above (src/kernels/cuda/exl3*.cu: the GLM Intel build leaves them out, maya-ds4 runs them), the sampler and
   # the decode window's grouping from the GLM engine's Intel kernels.  One GPU; not in `all`.
   file(GLOB _ds4_sycl_in RELATIVE ${CMAKE_CURRENT_SOURCE_DIR} src/ds4/*.cu)
+  list(REMOVE_ITEM _ds4_sycl_in "src/ds4/ds4_fitq.cu")
   execute_process(COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/intel_src_pass.py
                           --root ${CMAKE_CURRENT_SOURCE_DIR} --out ${_glm_sycl_src} ${_ds4_sycl_in}
                   RESULT_VARIABLE _ds4_sycl_pass)
@@ -506,7 +507,8 @@ if(MAYA_ENABLE_SYCL)
   # (the host files: no GPU header in front - the CPU lane's rows and DS4_LANE_PARITY's rows as the other builds
   #  compile them; the pack reader, the host all-reduce, the pool's network part)
   add_library(ds4_sycl_cpu OBJECT EXCLUDE_FROM_ALL src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_iq_cpu.cpp
-              src/ds4/ds4_lane_parity.cpp src/ds4/ds4_host_ar.cpp src/ds4/ds4_packinfo.cpp src/ds4/ds4_part_net.cpp)
+              src/ds4/ds4_fitq_cpu.cpp src/ds4/ds4_lane_parity.cpp src/ds4/ds4_host_ar.cpp src/ds4/ds4_packinfo.cpp
+              src/ds4/ds4_part_net.cpp)
   target_include_directories(ds4_sycl_cpu PRIVATE include src/ds4 third_party/ggml ${CMAKE_CURRENT_BINARY_DIR}/generated)
   target_link_libraries(ds4_sycl_cpu PRIVATE maya_sycl_runtime maya_kernels_cpu)
   set_target_properties(ds4_sycl_cpu PROPERTIES CXX_STANDARD 20)
@@ -563,8 +565,8 @@ if(MAYA_ENABLE_SYCL)
   target_link_libraries(ds4_sycl_kern PRIVATE ds4_sycl_base)
   maya_glm_sycl_sources(_ds4_sycl_eng ds4/ds4_model.cu ds4/ds4_vision.cu)
   # (the main program reads CUDA's runtime header: built as the GPU sources, from the source as it is - no launch in it)
-  add_executable(maya-ds4 EXCLUDE_FROM_ALL ${_ds4_sycl_eng} src/ds4/ds4_main.cpp $<TARGET_OBJECTS:ds4_sycl_kern>
-                                           $<TARGET_OBJECTS:ds4_sycl_cpu>)
+  add_executable(maya-ds4 EXCLUDE_FROM_ALL ${_ds4_sycl_eng} src/ds4/ds4_main.cpp src/ds4/ds4_fitq_stub.cpp
+                                           $<TARGET_OBJECTS:ds4_sycl_kern> $<TARGET_OBJECTS:ds4_sycl_cpu>)
   add_dependencies(maya-ds4 maya_build_id)
   target_link_libraries(maya-ds4 PRIVATE ds4_sycl_base glm_sycl_kernels maya_spec)
   if(MAYA_DS4_SYCL_TARGETS)
@@ -1370,9 +1372,14 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
   if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     add_executable(maya-ds4 src/ds4/ds4_main.cpp src/ds4/ds4_model.cu src/ds4/ds4_kernels.cu src/ds4/ds4_vision.cu
                               src/ds4/ds4_gguf.cu src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_iq.cu src/ds4/ds4_iq_cpu.cpp
-                              src/ds4/ds4_lane_parity.cpp
+                              src/ds4/ds4_fitq_cpu.cpp src/ds4/ds4_lane_parity.cpp
                               src/ds4/ds4_lt.cu src/ds4/ds4_host_ar.cpp src/ds4/ds4_packinfo.cpp
                               src/ds4/ds4_part_net.cpp)
+    if(MAYA_ENABLE_HIP)
+      target_sources(maya-ds4 PRIVATE src/ds4/ds4_fitq_stub.cpp)
+    else()
+      target_sources(maya-ds4 PRIVATE src/ds4/ds4_fitq.cu)
+    endif()
     # DS4_LANE_PARITY's CPU rows: each float operation the one written (the device's _rn intrinsics' roundings), so no
     # multiply-add is fused behind the source's back (GCC contracts by default where FMA is on: the AVX2 rows' target)
     if(MSVC)
@@ -1413,6 +1420,17 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     if(MAYA_ENABLE_HIP)
       target_sources(maya-ds4 PRIVATE src/ds4/ds4_peer_calibrate.cu)
       target_link_libraries(maya-ds4 PRIVATE maya_mmq)
+    endif()
+    add_executable(ds4_fitq_test tests/ds4_fitq_test.cpp src/ds4/ds4_fitq_cpu.cpp)
+    target_include_directories(ds4_fitq_test PRIVATE include src/ds4)
+    target_link_libraries(ds4_fitq_test PRIVATE Threads::Threads)
+    enable_testing()
+    add_test(NAME ds4_fitq_test COMMAND ds4_fitq_test)
+    if(NOT MAYA_ENABLE_HIP)
+      add_executable(ds4_fitq_gpu_test tests/ds4_fitq_gpu_test.cu src/ds4/ds4_fitq.cu src/ds4/ds4_fitq_cpu.cpp)
+      target_include_directories(ds4_fitq_gpu_test PRIVATE ${_maya_gpu_include_directories} src/ds4)
+      target_link_libraries(ds4_fitq_gpu_test PRIVATE maya_kernels maya_kernels_cpu ${_maya_gpu_runtime_target}
+                            ${_maya_gpu_blas_target} Threads::Threads)
     endif()
     if(NOT WIN32)   # mmap / mbind (NUMA)
       add_executable(ds4_cpu_bench tests/ds4_cpu_bench.cpp)
