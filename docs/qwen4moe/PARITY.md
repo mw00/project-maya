@@ -20,8 +20,8 @@ Statuses: `done` (maya-qwen4moe has it: its flag, key or setting is in `src/qwen
 - ds4: 55 flags here, 54 in the plan.
 - hy4: 50 flags here, 48 in the plan.
 - distinct flags: 267 here, 264 in the plan.
-- docs/SETTINGS.md: 785 rows of its setting tables name a setting (ds4 244, hy4 125, ik2 80, ling 1, maya 238, mm3 45, shared 52); 1 more names none and is not an item (`Models page: Refusal ablation`). 678 of the rows name an environment variable, 94 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (678).
-- Branches on a family, an engine_kind or an engine's program name: maya.py 146, serve/server.py 20, serve/models.py 52.
+- docs/SETTINGS.md: 786 rows of its setting tables name a setting (ds4 245, hy4 125, ik2 80, ling 1, maya 238, mm3 45, shared 52); 1 more names none and is not an item (`Models page: Refusal ablation`). 679 of the rows name an environment variable, 94 a flag (both: 3), 16 only a config, request or GEN key. The plan says about 600 engine-setting rows: that is the rows naming a variable (679).
+- Branches on a family, an engine_kind or an engine's program name: maya.py 157, serve/server.py 20, serve/models.py 52.
 
 Rows: 115 (done 32, partial 23, planned 35, open 2, n/a 23).
 
@@ -264,7 +264,7 @@ Drafting chosen at the start: --drafting auto\|on\|off (measured on the model's 
 
 - Flags: `--drafting` (hy4, ik2, ling)
 - INFO / STAT keys: `draft` (hy4), `drafting` (ik2), `spec` (maya, ling)
-- Branches: 5 in `maya.py:hy4_both_drafters`, `maya.py:hy4_engine_drafting`, `maya.py:keep_drafting`, `serve/server.py:speculation_modes`
+- Branches: 12 in `maya.py:hy4_both_drafters`, `maya.py:hy4_engine_drafting`, `maya.py:keep_drafting`, `maya.py:set_drafting`, `serve/server.py:speculation_modes`
 
 ### ds4-internals
 
@@ -453,7 +453,7 @@ Inkling 2's thinking segments (GEN think_after, think_hard, think_open; INFO thi
 Intel Arc (SYCL): the Level Zero runtime, allocations under the 4 GiB limit, the Intel gates and builds in maya.py
 
 - docs/SETTINGS.md: 1 row: `MAYA_SYCL_MAX_ALLOC_MB`
-- Branches: 12 in `maya.py:choose_intel_model`, `maya.py:compile_engine_intel`, `maya.py:intel_glm_asked`, `maya.py:intel_glm_cfg`, `maya.py:intel_runs`
+- Branches: 14 in `maya.py:choose_intel_model`, `maya.py:compile_engine_intel`, `maya.py:intel_glm_asked`, `maya.py:intel_glm_cfg`, `maya.py:intel_runs`
 
 ### kept-conversations
 
@@ -509,7 +509,7 @@ maya.py's bench and report per family: the exe, the chat, the model's name, the 
 
 maya.py's check_pc per family (what the PC must have) - check_pc's qwen4moe branches: V100 and up for NVIDIA, the text-only HIP rule, the Arc gates and the Intel refusal said out loud
 
-- Branches: 14 in `maya.py:check_pc`
+- Branches: 15 in `maya.py:check_pc`
 
 ### launcher-other-families
 
@@ -527,7 +527,7 @@ maya.py's server command per family: the model flag, the missing-file check, the
 
 maya.py's setup per family: the family chosen, its title, set_up_<family>, the Intel gates in the setup, the model option - the qwen4moe family: choose_family (--model qwen4, --qwen4moe-quant, a folder or GGUF through tools/qwen4moe_detect.py), its title, set_up_qwen4moe's steps, the Intel gates and the model option
 
-- Branches: 32 in `maya.py:_set_up`, `maya.py:choose_model`, `maya.py:main`, `maya.py:model_option`, `maya.py:set_up_ds4`, `maya.py:set_up_ik2`, `maya.py:set_up_ling`, `maya.py:set_up_qwen4moe`, `maya.py:set_up_qwen`, `maya.py:setup_title`
+- Branches: 33 in `maya.py:_set_up`, `maya.py:choose_model`, `maya.py:main`, `maya.py:model_option`, `maya.py:set_up_ds4`, `maya.py:set_up_ik2`, `maya.py:set_up_ling`, `maya.py:set_up_qwen4moe`, `maya.py:set_up_qwen`, `maya.py:setup_title`
 
 ### layer-split
 
@@ -895,7 +895,7 @@ The thinking budget's soft close and the server's stop tables (think_soft, think
 
 Unified memory (integrated GPUs, Strix Halo, DGX Spark): one pool for experts and system
 
-- docs/SETTINGS.md: 3 rows: `MAYA_DS4_COPY_ALL`, `MAYA_DS4_UMA_FREE`, `MAYA_DS4_UMA_HEADROOM_GIB`
+- docs/SETTINGS.md: 4 rows: `MAYA_DS4_COPY_ALL`, `MAYA_DS4_UMA_CAP`, `MAYA_DS4_UMA_FREE`, `MAYA_DS4_UMA_HEADROOM_GIB`
 
 ### version-help
 
@@ -2072,6 +2072,7 @@ Each row of a setting table, by section: the names in its first cell, whose sett
 | `MAYA_DS4_COPY_PART_MIN` | ds4 | ds4-internals |
 | `MAYA_DS4_UMA_FREE` | ds4 | unified-memory |
 | `MAYA_DS4_UMA_HEADROOM_GIB` | ds4 | unified-memory |
+| `MAYA_DS4_UMA_CAP` | ds4 | unified-memory |
 
 #### DeepSeek: Engram prompt read-ahead
 
@@ -2501,6 +2502,8 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `maya.py` | `choose_intel_model` | `config_family(prev) == "deepseek" and DS4 in picks [family]` | ds4 | intel-sycl |
 | `maya.py` | `compile_engine_intel` | `not WIN and target == "maya-qwen4moe" [program]` | qwen4moe | intel-sycl |
 | `maya.py` | `compile_engine_intel` | `target == "maya-ds4" [program]` | ds4 | intel-sycl |
+| `maya.py` | `compile_engine_intel` | `target == "maya-ds4" and aot [program]` | ds4 | intel-sycl |
+| `maya.py` | `compile_engine_intel` | `target == "maya-ds4" [program]` | ds4 | intel-sycl |
 | `maya.py` | `compile_engine_intel` | `target == "maya-hy4" [program]` | hy4 | intel-sycl |
 | `maya.py` | `compile_engine_intel` | `t != target and t in ("maya", "maya-ik2", "maya-hy4", "maya-qwen4moe", "maya-ds4") and was.get("backend") == "intel" and was.get("src") == src and exe_for_target(t).exists() [program]` | ds4, hy4, ik2, maya, qwen4moe | intel-sycl |
 | `maya.py` | `compile_engine_intel` | `not WIN and target == "maya-qwen4moe" [program]` | qwen4moe | intel-sycl |
@@ -2515,6 +2518,7 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `maya.py` | `check_pc` | `family == "hy4" [family]` | hy4 | launcher-check-pc |
 | `maya.py` | `check_pc` | `family == "qwen4moe" [family]` | qwen4moe | launcher-check-pc |
 | `maya.py` | `check_pc` | `family in ("ling", "qwen4moe") [family]` | ling, qwen4moe | launcher-check-pc |
+| `maya.py` | `check_pc` | `family == "deepseek" [family]` | ds4 | launcher-check-pc |
 | `maya.py` | `check_pc` | `family != "glm" [family]` | maya | launcher-check-pc |
 | `maya.py` | `check_pc` | `family == 'qwen4moe' [family]` | qwen4moe | launcher-check-pc |
 | `maya.py` | `check_pc` | `family == "qwen" [family]` | maya | launcher-check-pc |
@@ -2537,6 +2541,13 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `maya.py` | `choose_model` | `getattr(a, "model_dir", None) and exl3_folder_family(a.model_dir) == "glm" [family]` | maya | launcher-setup |
 | `maya.py` | `refresh_mixed_builds` | `WIN or cfg.get("backend") != "hip" or cfg.get("mixed_gpus") is False or mixed_family(cfg) is None or \ not (ROOT / "build-cuda" / "MAYA-BUILD.json").exists() or cfg.get("mixed_exe") [family]` | - | mixed-vendors |
 | `maya.py` | `refresh_mixed_builds` | `{"deepseek": "maya-ds4", "qwen4moe": "maya-qwen4moe"}.get(mixed_family(cfg), "maya") [lookup]` | ds4, maya, qwen4moe | mixed-vendors |
+| `maya.py` | `set_drafting` | `fam == "qwen4moe" [family]` | qwen4moe | drafting-mode |
+| `maya.py` | `set_drafting` | `fam == "ling" [family]` | ling | drafting-mode |
+| `maya.py` | `set_drafting` | `fam == "ik2" [family]` | ik2 | drafting-mode |
+| `maya.py` | `set_drafting` | `fam == "hy4" [family]` | hy4 | drafting-mode |
+| `maya.py` | `set_drafting` | `fam in ("deepseek", "minimax") [family]` | ds4, mm3 | drafting-mode |
+| `maya.py` | `set_drafting` | `fam == "minimax" [family]` | mm3 | drafting-mode |
+| `maya.py` | `set_drafting` | `fam == "qwen" [family]` | maya | drafting-mode |
 | `maya.py` | `set_vram_reserve` | `family in ("glm", "qwen") and backend != "metal" [family]` | maya | vram-reserve |
 | `maya.py` | `set_vram_reserve` | `family == "deepseek" [family]` | ds4 | vram-reserve |
 | `maya.py` | `set_vram_reserve` | `family in ("minimax", "ling") [family]` | ling, mm3 | vram-reserve |
@@ -2630,6 +2641,7 @@ Each test in `maya.py`, `serve/server.py`, `serve/models.py`, in the order of th
 | `maya.py` | `model_option` | `family == "ik2" [family]` | ik2 | launcher-setup |
 | `maya.py` | `model_option` | `family == "qwen4moe" [family]` | qwen4moe | launcher-setup |
 | `maya.py` | `model_option` | `family == "ling" [family]` | ling | launcher-setup |
+| `maya.py` | `model_option` | `family == "deepseek" and key == Q.DS4_1214_MODEL_KEY [family]` | ds4 | launcher-setup |
 | `maya.py` | `model_option` | `{"deepseek": (DS4, "ds4_quant"), "hy4": (HY4, "hy4_quant")}.get(family, (MM3, "mm3_quant")) [lookup]` | ds4, hy4 | launcher-setup |
 | `maya.py` | `main` | `config_family(cfg) != "deepseek" [family]` | ds4 | launcher-setup |
 | `maya.py` | `main` | `mixed_family(cfg) is None [family]` | - | launcher-setup |
