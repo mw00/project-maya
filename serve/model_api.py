@@ -121,6 +121,11 @@ def _options(req: dict, out: dict):
     ablate = req.get("ablate", opts.get("ablate"))   # (Maya's refusal-ablation switch: top level, or in options)
     if ablate is not None:
         out["ablate"] = ablate                     # (checked with the rest: Service.check_request)
+    cvec = req.get("cvec")                          # (control-vector switch: top level, or in options)
+    if cvec is None:
+        cvec = opts.get("cvec")
+    if cvec is not None:
+        out["cvec"] = cvec                         # (checked with the rest: Service.check_request)
     if req.get("think") is False:                  # (the OpenAI path reads chat_template_kwargs, not Anthropic's "thinking")
         out["chat_template_kwargs"] = {"enable_thinking": False}
     fmt = req.get("format")

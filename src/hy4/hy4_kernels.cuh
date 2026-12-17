@@ -65,6 +65,10 @@ void hc_post(float* x, int T, int hc, int E, const float* y, const float* post, 
 /// written there too, null: not)
 void hc_post_norm(float* x, int T, int hc, int E, const float* y, const float* post, const float* w, float eps,
                   cudaStream_t s, float* yo = nullptr);
+/// Project out k directions per HC stream at one point: x [T][hc][E], dir [hc][k][E].
+/// For j=0..k-1: d = dot(x_s, v_j); x_s -= (scale*d) * v_j (sequential, updates x_s).
+/// No-op (no launch) when on is false or T<=0.
+void cvec_project(float* x, int T, int hc, int k, int E, const float* dir, float scale, bool on, cudaStream_t s);
 /// (hc_pre with norm_w: cur is the RMS norm of the mix with that weight - the layer's attn_norm / ffn_norm folded in)
 
 /// RoPE (ggml's NORM: consecutive pairs) in place over dims [off, off + n_rot) of every head: x[t][h][ld], h < nh,

@@ -484,6 +484,114 @@ class Http(unittest.TestCase):
         code, out = self.call("/v1/chat/completions", {"messages": ASK, "logprobs": True})
         self.assertEqual(code, 400, out)
 
+    def test_cvec_api(self):
+        code, out = self.call("/v1/chat/completions", {"messages": ASK, "cvec": True})
+        self.assertEqual(code, 400, out)                  # unloaded: true refused
+        code, h = self.call("/health")
+        self.assertEqual(h["cvec"]["available"], False)
+        old = self.eng.info
+        old_override = self.svc.cvec_default_override
+        old_defaults = self.svc.sampling_defaults
+        self.eng.info = {**old, "cvec": 1, "cvec_default": 0}
+        try:
+            code, h = self.call("/health")
+            self.assertTrue(h["cvec"]["available"])
+            self.assertFalse(h["cvec"]["default"])
+            code, out = self.call("/v1/chat/completions", {"messages": ASK, "cvec": False})
+            self.assertEqual(code, 200, out)
+            self.assertIs(self.eng.sampling[-1].get("cvec"), False)
+            code, out = self.call("/v1/responses", {"model": "hy4-flash", "input": "Hi", "cvec": True})
+            self.assertEqual(code, 200, out)
+            self.assertIs(self.eng.sampling[-1].get("cvec"), True)
+            code, out = self.call("/v1/messages", {"model": "hy4-flash", "max_tokens": 100, "messages": ASK,
+                                                  "cvec": False})
+            self.assertEqual(code, 200, out)
+            self.assertIs(self.eng.sampling[-1].get("cvec"), False)
+
+            # the sidebar's live switch: only requests that leave cvec out take the new default
+            code, out = self.call("/api/cvec-default", {"default": True})
+            self.assertEqual(code, 200, out)
+            self.assertEqual(out["cvec"], {"available": True, "default": True, "why": ""})
+            code, h = self.call("/health")
+            self.assertTrue(h["cvec"]["default"])
+            code, out = self.call("/v1/chat/completions", {"messages": ASK})
+            self.assertEqual(code, 200, out)
+            self.assertIs(self.eng.sampling[-1].get("cvec"), True)
+            code, out = self.call("/v1/chat/completions", {"messages": ASK, "cvec": False})
+            self.assertEqual(code, 200, out)
+            self.assertIs(self.eng.sampling[-1].get("cvec"), False)
+            code, out = self.call("/api/cvec-default", {"default": False})
+            self.assertEqual(code, 200, out)
+            self.assertEqual(out["cvec"]["default"], False)
+            code, out = self.call("/v1/chat/completions", {"messages": ASK})
+            self.assertEqual(code, 200, out)
+            self.assertIs(self.eng.sampling[-1].get("cvec"), False)
+            code, out = self.call("/v1/chat/completions", {"messages": ASK, "cvec": True})
+            self.assertEqual(code, 200, out)
+            self.assertIs(self.eng.sampling[-1].get("cvec"), True)
+            code, out = self.call("/api/cvec-default", {"default": "yes"})
+            self.assertEqual(code, 400, out)
+            # a request's explicit legacy projection still wins over a config cvec default
+            self.svc.sampling_defaults = {**old_defaults, "cvec": True}
+            code, out = self.call("/v1/chat/completions", {"messages": ASK,
+                                                           "experimental_speed_projection": False})
+            self.assertEqual(code, 200, out)
+            self.assertIs(self.eng.sampling[-1].get("cvec"), False)
+        finally:
+            self.svc.sampling_defaults = old_defaults
+            self.eng.info = old
+            self.svc.cvec_default_override = old_override
+
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Cvec(unittest.TestCase):
+    def test_projection_key_priority(self):
+        f = StrataEngine.sampling_keys
+        self.assertIn(" cvec=1", f({"temperature": 0.0, "cvec": True}))
+        self.assertIn(" cvec=0", f({"temperature": 0.0, "cvec": False}))
+        self.assertNotIn(" cvec=", f({"temperature": 0.0}))
+        self.assertIn(" cvec=1", f({"temperature": 0.7, "cvec": True, "experimental_speed_projection": False}))
+        self.assertIn(" cvec=0", f({"temperature": 0.7, "experimental_speed_projection": False}))
+        self.assertEqual(f({"temperature": 0.0, "cvec": True}), " temperature=0 cvec=1")
+
+    def test_check_request_and_state(self):
+        svc, eng, _ = service("Hello.")
+        svc.check_request({"cvec": False})             # off is fine without a vector
+        with self.assertRaises(ValueError):
+            svc.check_request({"cvec": True})          # on needs a loaded vector
+        with self.assertRaises(ValueError):
+            svc.check_request({"cvec": "yes"})
+        eng.info = {**eng.info, "cvec": 1}
+        svc.check_request({"cvec": True})
+        self.assertEqual(svc.cvec_state(), {"available": True, "default": True, "why": ""})
+        svc.sampling_defaults = {**svc.sampling_defaults, "cvec": False}
+        self.assertEqual(svc.cvec_state()["default"], False)
+        svc.sampling_defaults = {k: v for k, v in svc.sampling_defaults.items() if k != "cvec"}
+        svc.shared = {**svc.shared, "experimental_speed_projection": False}
+        self.assertEqual(svc.cvec_state()["default"], False)
+
+    def test_model_api_options(self):
+        from serve import model_api
+        out = {}
+        model_api._options({"cvec": False}, out)
+        self.assertEqual(out.get("cvec"), False)
+        out = {}
+        model_api._options({"options": {"cvec": True}}, out)
+        self.assertEqual(out.get("cvec"), True)
+
+    def test_responses_normalize(self):
+        from serve.responses import normalize_request
+        r = normalize_request({"model": "hy4-flash", "input": "Hi", "cvec": False})
+        self.assertIn("cvec", r)
+        self.assertEqual(r["cvec"], False)
+
+    def test_config_and_shared(self):
+        self.assertEqual(server.sampling_defaults_from_config({"sampling": {"cvec": False}}), {"cvec": False})
+        with self.assertRaises(SystemExit):
+            server.sampling_defaults_from_config({"sampling": {"cvec": "no"}})
+        self.assertEqual(server.clean_shared_defaults({"cvec": True}), {"cvec": True})
+        with self.assertRaises(ValueError):
+            server.clean_shared_defaults({"cvec": 1})

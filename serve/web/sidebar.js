@@ -264,12 +264,40 @@ function SavedLine() {
   </div>`;
 }
 
+function CvecDefault() {
+  const c = S.health.cvec || {};
+  const [busy, setBusy] = useState(false);
+  if (!c.available) return null;
+  const on = !!c.default;
+  const toggle = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const out = await api("api/cvec-default", {method: "POST", body: {default: !on}});
+      S.health = {...S.health, cvec: out.cvec};
+      emit();
+    } catch (e) {
+      toast("warn", "cvec default not changed", e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return html`<button type="button" class=${`cvec-default${on ? " is-on" : ""}`}
+    onClick=${toggle} disabled=${busy} aria-pressed=${String(on)}
+    title="Default for requests that do not set cvec; requests with cvec keep their own value">
+    <span class="cvec-default__icon"><${Icon} name="sliders" sm/></span>
+    <span class="cvec-default__label">cvec default</span>
+    <span class="cvec-default__state num">${on ? "On" : "Off"}</span>
+  </button>`;
+}
+
 function StatusCard() {
   const st = status(S.view === "monitor");
   // the model with its files when the setup wrote the config ("MiniMax M3.1 · Maya-XS": the server's model_label)
   const name = S.health.model_label || modelName(S.health.model);
   return html`<div class="side__foot">
     <${SavedLine}/>
+    <${CvecDefault}/>
     <div class="status-row">
     <button type="button" class="status-card" onClick=${() => showView("monitor")} aria-label=${`${name}, ${st.text}. Open the Monitor`}>
       <${ModelLogo} model=${S.health.model}/>

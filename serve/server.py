@@ -1929,9 +1929,12 @@ class StrataEngine:
 
     @staticmethod
     def projection_key(sampling: dict) -> str:
-        """`cvec=0|1`: the experimental-speed-projection control vector for this request, when the engine was
-        started with one (--control-vector-scaled; an engine without one ignores the key).  Absent = on."""
-        on = sampling.get("experimental_speed_projection")
+        """`cvec=0|1`: the request's control-vector switch.  New API key `cvec` (Hy4 refusal directions and Qwen4
+        speed projection) takes priority; the old `experimental_speed_projection` is a compatibility alias.  Absent =
+        engine default (on when a vector is loaded).  Only one key is emitted."""
+        on = sampling.get("cvec")
+        if not isinstance(on, bool):
+            on = sampling.get("experimental_speed_projection")
         return (f" cvec={int(on)}" if isinstance(on, bool) else "") + StrataEngine.ablate_key(sampling)
 
     @staticmethod
@@ -3482,6 +3485,7 @@ class Service:
         self.default_effort = None                    # the run config's `reasoning_effort`: a request without one
         self.shared = {}                              # the web app's Chat settings for every client (POST /settings)
         self.shared_path = None                       # where they are kept between starts (next to the config)
+        self.cvec_default_override = None             # live sidebar toggle: bool, or None (startup/config default)
         self.fifo = FairLock()
         self.stopping = False            # the server is ending: a request still queued is refused, not started
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
@@ -3617,6 +3621,59 @@ class Service:
                 "why": "" if loaded else
                 (getattr(self, "ablate_why", "") or "no refusal direction loaded for this model")}
 
+    def cvec_loaded(self) -> bool:
+        """Whether the engine reported a loaded control vector (INFO cvec=1; string/bool compatible)."""
+        return str((getattr(self.engine, "info", None) or {}).get("cvec", 0)).strip() not in (
+            "0", "", "None", "False", "false")
+
+    def cvec_engine_default(self) -> bool:
+        """The engine's --cvec-default (INFO cvec_default=0|1); older engines defaulted to on."""
+        v = (getattr(self.engine, "info", None) or {}).get("cvec_default", None)
+        if isinstance(v, bool):
+            return v
+        if v is not None:
+            s = str(v).strip().lower()
+            if s in ("0", "false", "off", "no"):
+                return False
+            if s in ("1", "true", "on", "yes"):
+                return True
+        return True
+
+    @staticmethod
+    def _cvec_setting(values):
+        """A layer's cvec/legacy projection default (new cvec wins over the legacy alias), or None."""
+        v = (values or {}).get("cvec")
+        if not isinstance(v, bool):
+            v = (values or {}).get("experimental_speed_projection")
+        return v if isinstance(v, bool) else None
+
+    def cvec_default_value(self) -> bool:
+        """Effective default for requests that leave cvec out: live toggle, shared, config, then engine default."""
+        if self.cvec_default_override is not None:
+            return bool(self.cvec_default_override)
+        for layer in (self.shared, self.sampling_defaults):
+            v = self._cvec_setting(layer)
+            if v is not None:
+                return v
+        return self.cvec_engine_default()
+
+    def cvec_state(self) -> dict:
+        """Control vector as /health and /props tell it.  `default` is the effective default for requests that omit
+        `cvec`: live sidebar toggle, config/shared defaults, then the engine's --cvec-default (loaded only)."""
+        loaded = self.cvec_loaded()
+        return {"available": loaded, "default": bool(loaded and self.cvec_default_value()),
+                "why": "" if loaded else "no control vector loaded for this model"}
+
+    def set_cvec_default(self, on: bool) -> dict:
+        """The sidebar's live cvec default (no restart, runtime only; explicit request cvec always wins)."""
+        if not isinstance(on, bool):
+            raise ValueError("cvec default: true or false")
+        if not self.cvec_loaded():
+            raise ValueError("cvec: this model has no control vector loaded")
+        self.cvec_default_override = bool(on)
+        print(f"[maya] cvec default: {'on' if on else 'off'}", flush=True)
+        return self.cvec_state()
+
     def check_request(self, req: dict) -> None:
         """A request's sampling fields and logit_bias, checked (a ValueError is the 400) and kept in the form the engine
         line takes, before anything is sent.  A logit_bias needs an engine that applies it (INFO logit_bias=1): an
@@ -3633,6 +3690,11 @@ class Service:
         if ablate is True and (getattr(self.engine, "info", None) or {}).get("ablate") != 1:
             raise ValueError("ablate: this model has no refusal direction loaded (the Models page: a direction file "
                              "for it, and the switch on)")
+        cvec = req.get("cvec")
+        if cvec is not None and not isinstance(cvec, bool):
+            raise ValueError("cvec: true or false")
+        if cvec is True and not self.cvec_loaded():
+            raise ValueError("cvec: this model has no control vector loaded (start the engine with --control-vector)")
         # ignore_eos (vLLM's and llama.cpp's): the tokens that end an answer are banned, so it runs to max_tokens - as
         # llama.cpp does it, through the logit bias, so the text past the model's natural end stays text it would write
         ignore = req.get("ignore_eos")
@@ -3814,6 +3876,7 @@ class Service:
                 print(f"[maya] the engine had stopped (exit code {code}); starting it again "
                       "(a minute or two) ...", flush=True)
             self.engine.restart()
+            self.cvec_default_override = None           # engine restart: back to --cvec-default/config default
             self.unloaded = False
             with self.status_lock:
                 self.last_request_at = time.time()
@@ -3942,6 +4005,7 @@ class Service:
         else:                                            # the mock engine: nothing to start
             time.sleep(float(os.environ.get("MAYA_MOCK_RELOAD_S", "2")))
             self.engine.max_context = n
+        self.cvec_default_override = None                # engine reload: back to --cvec-default/config default
 
     def _reload(self, old: int, n: int):
         with self.fifo:                                  # the request in flight finishes first
@@ -5689,6 +5753,7 @@ class Service:
             if hasattr(self.engine, "alive") and not self.engine.alive():   # it died in the request in between
                 print("[maya] the engine had stopped; starting it again (a minute or two) ...", flush=True)
                 self.engine.restart()
+                self.cvec_default_override = None       # engine restart: back to --cvec-default/config default
             cur, left = list(ids) + produced, max_new - len(produced)
             smp = self._resumed_sampling(sampling, produced)   # (the thinking budget counts from where it got to)
         if len(segments) > 1:                           # the request's figures, over all its slices
@@ -5716,9 +5781,28 @@ class Service:
     def _answer(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
         """run()'s answer, every event of it."""
         defaults = {**self.sampling_defaults, **self.shared}   # the config's, then the Chat settings shared with apps
+        sampling = dict(sampling or {})                        # (a copy: never rewrite the caller's dict)
+        req_values = {k: v for k, v in sampling.items() if v is not None}
         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
-            req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**defaults, **req_values}
+        req_cvec = self._cvec_setting(req_values)
+        if req_cvec is not None:       # explicit request cvec/legacy wins over config, shared and the live button
+            sampling["cvec"] = req_cvec
+            sampling.pop("experimental_speed_projection", None)
+        elif not self.cvec_loaded():
+            # an engine without a control vector ignores the new `cvec` default; keep legacy projection defaults
+            sampling.pop("cvec", None)
+        else:
+            d = self.cvec_default_override
+            if d is None:
+                d = self._cvec_setting(self.shared)
+            if d is None:
+                d = self._cvec_setting(self.sampling_defaults)
+            if isinstance(d, bool):
+                sampling["cvec"] = d
+                sampling.pop("experimental_speed_projection", None)
+            elif not isinstance(sampling.get("cvec"), bool):
+                sampling.pop("cvec", None)
         responses = (sampling or {}).get("_responses") is True
         single_tool = responses and (sampling or {}).get("parallel_tool_calls") is False
         glm = getattr(self.template, "glm_effort", False) or getattr(self.template, "glm_dsa", False)
@@ -6332,11 +6416,15 @@ class Service:
                         if (last.get("prompt_tokens") or 0) > len(ids):
                             last = own_prompt_figures(last, len(ids))
                     started = my_started
-                    loaded = str((getattr(self.engine, "info", {}) or {}).get("cvec", 0)) not in ("0", "", "None")
+                    loaded = self.cvec_loaded()
                     hit_rate = round(last["hits"] / last["lookups"], 3) if last.get("lookups") else None
+                    pv = (sampling or {}).get("cvec")
+                    if not isinstance(pv, bool):
+                        pv = (sampling or {}).get("experimental_speed_projection")
+                    if loaded and not isinstance(pv, bool):
+                        pv = self.cvec_default_value()
                     row = {
-                        "projection": (sampling or {}).get("experimental_speed_projection") is not False
-                        if loaded else None,
+                        "projection": (pv is not False) if loaded else None,
                         "time": started, "duration_s": round(time.time() - started, 1), "finish": finish,
                         "api": (sampling or {}).get("_api"),
                         "prefill_tok_s": round((len(ids) - (last.get("reused") or 0)) / (last["prompt_ms"] / 1000), 1)
@@ -7767,6 +7855,7 @@ def make_handler(svc: Service):
                                  # refusal ablation: the Chat's switch shows only with a direction loaded; its
                                  # starting position the model's default (the Models page's)
                                  "ablate": svc.ablate_state(),
+                                 "cvec": svc.cvec_state(),
                                  # GLM-5.3 (glm-dsa) alone: no vision tower at all - the page's attachments say so
                                  # (not "images are off": no setting turns them on)
                                  **({"text_only": True} if svc.text_only() else {}),
@@ -7936,6 +8025,20 @@ def make_handler(svc: Service):
                         return
                     self._json(200, out)
                     return
+                if path == "/api/cvec-default":
+                    body = self._body()
+                    if not self._own_page("the cvec default can be changed"):
+                        return
+                    try:
+                        req = json.loads(body or b"{}")
+                        if not isinstance(req, dict) or not isinstance(req.get("default"), bool):
+                            raise ValueError('send {"default": true} or {"default": false}')
+                        out = svc.set_cvec_default(req["default"])
+                    except (TypeError, ValueError) as e:
+                        self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+                        return
+                    self._json(200, {"cvec": out})
+                    return
                 if path == "/api/update":
                     self._update()
                     return
@@ -8087,6 +8190,7 @@ def make_handler(svc: Service):
             # Maya's refusal ablation: whether the engine has a direction loaded (the Chat's switch shows only then),
             # and the model's default for requests that leave `ablate` out (the Models page's)
             props["ablate"] = svc.ablate_state()
+            props["cvec"] = svc.cvec_state()
             self._json(200, props)
 
         def _own_page(self, what) -> bool:
@@ -8614,7 +8718,7 @@ def serve(svc: Service, host="127.0.0.1", port=8095) -> ThreadingHTTPServer:
 
 
 SHARED_KEYS = ("reasoning_effort", "temperature", "top_p", "top_k", "seed", "max_tokens", "experimental_speed_projection",
-               "repetition_penalty", "frequency_penalty", "presence_penalty")
+               "cvec", "repetition_penalty", "frequency_penalty", "presence_penalty")
 
 
 def clean_shared_defaults(d) -> dict:
@@ -8655,9 +8759,9 @@ def clean_shared_defaults(d) -> dict:
         elif key in ("frequency_penalty", "presence_penalty"):
             if not number or not -2 <= value <= 2:
                 raise ValueError(f"{key}: -2..2 (0 = off)")
-        elif key == "experimental_speed_projection":
+        elif key in ("experimental_speed_projection", "cvec"):
             if not isinstance(value, bool):
-                raise ValueError("experimental_speed_projection: true or false")
+                raise ValueError(f"{key}: true or false")
         else:
             raise ValueError(f"unknown setting {key!r}")
         out[key] = float(value) if key in ("temperature", "top_p", "min_p") or key.endswith("_penalty") else value
@@ -8755,10 +8859,10 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
             if not number or value != int(value) or value <= 0:
                 raise SystemExit(f"[maya] config sampling.seed={value!r}: expected a positive integer")
             out[key] = int(value)
-        elif key == "experimental_speed_projection":
+        elif key in ("experimental_speed_projection", "cvec"):
             if not isinstance(value, bool):
-                raise SystemExit(f"[maya] config sampling.experimental_speed_projection={value!r}: expected true or "
-                                 "false (the default for requests that leave it out, when the engine has the vector)")
+                raise SystemExit(f"[maya] config sampling.{key}={value!r}: expected true or false (the default for "
+                                 "requests that leave it out, when the engine has a control vector)")
             out[key] = value
         elif key == "ablate":   # (the Models page's refusal-ablation default: requests without `ablate` take it)
             if not isinstance(value, bool):

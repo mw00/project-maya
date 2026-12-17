@@ -186,6 +186,9 @@ struct Options {
                                   // no 4-bit copies, no GPU fetch, nothing written (memory files, profile, room report)
     int parallel = 1;             // --parallel N: N conversations at once (1: the single-conversation serve loop, byte
                                   // identical to before).  max_ctx is per conversation; the VRAM plan reserves N caches.
+    std::string control_vector;   // --control-vector FILE / --cvec FILE: Hy4 refusal-direction .bin (empty: none)
+    float cvec_scale = 1.0f;      // --cvec-scale F (projection strength; >0)
+    int cvec_default = 1;         // --cvec-default 0|1: request default when `cvec` is omitted (loaded vector only)
     bool verbose = false;
 };
 
@@ -219,6 +222,17 @@ public:
     Model& operator=(const Model&) = delete;
 
     bool load(const Options& o, std::string& err);
+    /// Control vector (refusal-direction .bin): loaded state, cache tag, and per-slot/per-request switch.
+    bool cvec_loaded() const;
+    int cvec_default() const;
+    std::string cvec_tag(bool on) const;
+    void set_slot_cvec(int slot, bool on);
+    void set_cvec_on(bool on) { set_slot_cvec(0, on); }
+    bool slot_cvec(int slot) const;
+    std::string slot_cvec_tag(int slot) const;
+    /// Bind target slot first (seq_bind), then clear its memory-only cache state on a tag change
+    /// and set the switch; returns whether the tag/switch changed.  Call before any cache query.
+    bool cvec_begin_request(int slot, bool on);
     /// ids at positions pos0 .. pos0 + n - 1 (the caches hold the positions before pos0: resumable(pos0)); logits_out
     /// (if given) gets the logits of the last `want` positions, [want][vocab] F32
     bool forward(const int* ids, int n, int64_t pos0, int want, float* logits_out, std::string& err);

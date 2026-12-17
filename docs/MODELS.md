@@ -281,6 +281,14 @@ the [model card](https://huggingface.co/peasantsmith/Hy4-Flash-Maya-GGUF).
 - **In llama.cpp:** the files also load there with its Hy4-flash pull request
   ([ggml-org/llama.cpp #32517](https://github.com/ggml-org/llama.cpp/pull/32517), not merged yet).
 
+**Control vector (per-request `cvec`).** An engine started with `--control-vector FILE` (or `--cvec FILE`, optional
+`--cvec-scale F`, `--cvec-default 0|1`) loads Hy4 refusal directions and applies them by default to every request
+(or uses `--cvec-default` for requests that omit `cvec`); a request can pass `"cvec": false`/`true` on Chat
+Completions, Responses or Anthropic Messages (top-level or `options` on `/api/chat` and `/api/generate`). The sidebar
+above the model status card has a live **cvec default** switch when a vector is loaded; it changes only requests that
+leave `cvec` out. On/off requests use separate cache tags and scheduling groups; see
+[docs/SETTINGS.md](SETTINGS.md#hy4-flash-control-vector-per-request-cvec).
+
 Not available for Hy4-Flash yet (the dashboard offers no switch for them):
 
 - **Several requests at once:** no `--parallel`; one request at a time for now.

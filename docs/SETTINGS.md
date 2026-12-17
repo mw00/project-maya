@@ -3153,6 +3153,32 @@ A request's `spec` (0 / 1) turns the drafts off or on for it.
 | `HY4_INJECT`, `HY4_INJECT_FROM`, `HY4_SAVE` | off | debugging: a layer's inputs taken from a reference dump to compare one layer at a time |
 | `HY4_VISION_FP16` | on on HIP `gfx906`/`gfx10`, else off | `1`: run `maya-hy4` vision tower GEMMs in IEEE FP16 (`CUDA_R_16F` with NaN-preserving `[-65504, 65504]` clamp and GPU-side BF16->FP16 stage conversion) where hardware BF16 BLAS is unavailable; `0`: keep BF16 (`CUDA_R_16BF`) |
 
+### Hy4-Flash: control vector per request (`cvec`)
+
+`--control-vector FILE` (alias `--cvec FILE`) loads a Hy4 refusal-direction `.bin`: little-endian `int32 points, hc, k, E`
+followed by finite F32 `[points][hc][k][E]` (`points == n_layer + 1`, point 0 may be all zero, every point >= 1
+non-zero). Each request projects out the `k` directions per hyper-connection stream at each point (sequentially per
+`j`: `d = x·v_j; x -= (scale*d)*v_j`), after Engram and before the layer's `hc_pre`, and at the output head point
+before `hc_head`. `--cvec-scale F` (default 1.0) must be finite and > 0. One vector file may be loaded; it is uploaded
+once per GPU and counted in the VRAM plan. Warm-up, drafting trials and `HY4_INJECT`/`HY4_DUMP` keep it off.
+
+Requests use `"cvec": true|false` on Chat Completions, Responses and Anthropic Messages, and top-level or `options`
+on `/api/chat` / `/api/generate`. A loaded engine defaults requests that omit `cvec` to `--cvec-default` (default 1:
+on), or to config/shared `sampling.cvec` when set; an explicit request `cvec` always wins. `cvec=false` turns it off
+for that request only; an engine without a vector ignores the key (and the server refuses `true` with 400). On/off
+requests are
+grouped and scheduled separately by the engine; their cache identity is tagged, so disk checkpoints, weak points, SWA
+snapshots, DFly2 snapshots and kept slots are never reused across states. `INFO cvec=1` (and `INFO cvec_default=0|1`)
+is printed before READY and `/health` + `/props` expose `"cvec": {"available", "default", "why"}`. Config
+`sampling.cvec` (bool) may change the default, `experimental_speed_projection` remains as a legacy alias with `cvec`
+taking priority.
+
+`--cvec-default 0|1` (default 1) sets the engine default for requests that leave `cvec` out; explicit request `cvec`
+always wins. When a control vector is loaded, the sidebar's bottom-left **cvec default** switch (just above the model
+status card, live, no restart) toggles the server's current default for subsequent requests that omit `cvec`; requests
+that set `cvec` are unchanged. The switch is runtime-only: it starts again at the config/engine default on a server or
+engine restart (`--cvec-default`, then `sampling.cvec`/shared defaults if set).
+
 ### Hy4-Flash: conversations kept (an agent's parent and workers on one model)
 
 Hy4-Flash's engine holds one conversation, like DeepSeek's before its [conversations kept](#deepseek-conversations-kept-an-agents-parent-and-workers-on-one-model):

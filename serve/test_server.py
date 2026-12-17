@@ -814,6 +814,44 @@ class RequestChecks(unittest.TestCase):
             self.assertEqual(StrataEngine.sampling_keys(s), StrataEngine.sampling_keys(
                 {k: v for k, v in s.items() if k != "ablate"}))
 
+    def test_cvec(self):
+        """`cvec`: true/false; true needs an engine with INFO cvec=1; key cvec=0/1 goes to the engine, new field wins
+        over the legacy experimental_speed_projection, and health/props state reflects loaded/default."""
+        tok = ByteTokenizer()
+        svc = Service(MockEngine(tok, "x", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.check_request({"cvec": False})
+        with self.assertRaises(ValueError):
+            svc.check_request({"cvec": True})
+        with self.assertRaises(ValueError):
+            svc.check_request({"cvec": 1})
+        svc.engine.info = {**svc.engine.info, "cvec": 1}
+        svc.check_request({"cvec": True})
+        self.assertEqual(StrataEngine.sampling_keys({"temperature": 0.0, "cvec": False}), " temperature=0 cvec=0")
+        self.assertEqual(StrataEngine.sampling_keys({"temperature": 0.0, "cvec": True, "experimental_speed_projection": False}),
+                         " temperature=0 cvec=1")
+        self.assertEqual(StrataEngine.sampling_keys({"temperature": 0.0, "experimental_speed_projection": False}),
+                         " temperature=0 cvec=0")
+        self.assertEqual(svc.cvec_state(), {"available": True, "default": True, "why": ""})
+        svc.sampling_defaults = {**svc.sampling_defaults, "cvec": False}
+        self.assertEqual(svc.cvec_state(), {"available": True, "default": False, "why": ""})
+        svc.sampling_defaults = {k: v for k, v in svc.sampling_defaults.items() if k != "cvec"}
+        svc.engine.info = {**svc.engine.info, "cvec_default": 0}
+        self.assertEqual(svc.cvec_state(), {"available": True, "default": False, "why": ""})
+        svc.sampling_defaults = {**svc.sampling_defaults, "cvec": True}
+        self.assertEqual(svc.cvec_state()["default"], True)          # (config default over engine default)
+        svc.shared = {"experimental_speed_projection": False}
+        self.assertEqual(svc.cvec_state()["default"], False)         # (shared legacy wins over config cvec)
+        svc.shared = {}
+        svc.sampling_defaults = {k: v for k, v in svc.sampling_defaults.items() if k != "cvec"}
+        self.assertEqual(svc.set_cvec_default(True)["default"], True)  # (live switch over engine default)
+        self.assertEqual(svc.set_cvec_default(False)["default"], False)
+        with self.assertRaises(ValueError):
+            svc.set_cvec_default("yes")
+        svc.cvec_default_override = None
+        svc.engine.info = {**svc.engine.info, "cvec": 0}
+        with self.assertRaises(ValueError):
+            svc.set_cvec_default(True)
+
     def test_ignore_eos(self):
         """ignore_eos bans every token that ends an answer through the logit bias (a client's other biases kept), needs
         max_tokens and an engine that applies biases, and takes only true or false."""
@@ -2136,6 +2174,9 @@ class WebApp(unittest.TestCase):
         self.assertIsNone(json.loads(self.get("/health")[2])["model_label"])   # (a hand-written config: the id)
         side = (ROOT / "serve/web/sidebar.js").read_text(encoding="utf-8")   # (the sidebar's model card)
         self.assertIn("S.health.model_label || modelName(S.health.model)", side)
+        self.assertIn("api(\"api/cvec-default\"", side)
+        self.assertIn("cvec default", side)
+        self.assertIn("cvec-default", (ROOT / "serve/web/app.css").read_text(encoding="utf-8"))
 
     def test_text_file_limit_follows_the_context(self):
         """#635: /health tells the chat page how big a text file the context holds (about 4 bytes a token, 512 KB to

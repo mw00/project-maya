@@ -58,6 +58,18 @@
 .row__more:hover { background: var(--st-surface-3); }
 @media (hover: none) { .row__more { opacity: 1; } }
 
+/* cvec default: a live switch above the model card (only when a control vector is loaded) */
+.cvec-default { display: flex; align-items: center; gap: 10px; width: 100%; height: 32px; padding: 0 10px; margin-bottom: 2px;
+               border: 0; border-radius: var(--st-r-row); background: transparent; color: var(--st-ink-soft);
+               font-size: var(--st-fs-sm); text-align: left; }
+.cvec-default:hover { background: var(--st-surface-2); }
+.cvec-default:disabled { opacity: .55; }
+.cvec-default__icon { display: grid; place-items: center; width: 32px; flex: none; color: var(--st-ink-muted); }
+.cvec-default__label { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.cvec-default__state { flex: none; min-width: 28px; padding: 2px 7px; border-radius: 999px; background: var(--st-surface-3);
+                       color: var(--st-ink-muted); font-size: var(--st-fs-xs); font-weight: 600; text-align: center; }
+.cvec-default.is-on .cvec-default__state { background: var(--st-ok-tint); color: var(--st-ok-text); }
+
 /* the model's status at the bottom */
 .side__foot { flex: none; padding-top: 8px; border-top: 1px solid var(--st-line); }
 .status-card { display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px 10px; border: 0; border-radius: var(--st-r-md);

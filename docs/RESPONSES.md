@@ -49,7 +49,8 @@ print(response.output_text)
 - `function_call` output and `function_call_output` history, matched by `call_id`.
   A group of function results can arrive in a different order from its calls.
   All calls need their results in the input before generation can continue.
-- `reasoning.effort`, `temperature`, `top_p`, `max_output_tokens`, and `metadata`.
+- `reasoning.effort`, `temperature`, `top_p`, `max_output_tokens`, `metadata`, and (on engines with a control vector
+  loaded) `cvec: true|false` to switch it on/off per request ([docs/SETTINGS.md](SETTINGS.md#hy4-flash-control-vector-per-request-cvec)).
   Reasoning is returned as a `reasoning` item with `reasoning_text` content, and
   can be replayed in history. It is plain model reasoning, not a generated summary;
   `reasoning.summary` (`auto`, `concise`, `detailed`) is accepted and changes nothing.

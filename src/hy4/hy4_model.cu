@@ -33,6 +33,7 @@
 #include "hy4_kv_quant.hpp"   // (D2a) KvFmt / kv_row_bytes / fmt_name: the cache row format framework
 #include "hy4_kv_index.hpp"
 #include "hy4_kv_store.hpp"
+#include "hy4_cvec.hpp"
 #include "../ds4/ds4_iq.cuh"
 #include "../ds4/ds4_lt.hpp"
 #include "../ds4/ds4_pcie.hpp"
@@ -594,6 +595,7 @@ struct Gpu {
     size_t wband_n = 0;   // (values)
     // (HY4_ATTN_SUB: a layer's dense matrices decoded to F16 once for its sub-chunks - Impl::wc_get)
     uint16_t* wcache = nullptr;
+    float* cvec = nullptr;      // control/refusal direction table for this device ([points][hc][k][E])
     int *bounds = nullptr, *stok = nullptr, *srow = nullptr;
     uint32_t* pf_tiles = nullptr;
     std::vector<uint32_t> h_pf_tiles;
@@ -704,10 +706,12 @@ struct Model::Impl {
     int hs_cap_npool = 0;
     struct HsGraphKey {
         int T = 0, want = 0, p_bkt = 0;
+        bool cvec_on = false;
         bool operator<(const HsGraphKey& o) const {
             if (T != o.T) return T < o.T;
             if (want != o.want) return want < o.want;
-            return p_bkt < o.p_bkt;
+            if (p_bkt != o.p_bkt) return p_bkt < o.p_bkt;
+            return cvec_on < o.cvec_on;
         }
     };
     std::map<HsGraphKey, cudaGraphExec_t> hs_lead_graphs;
@@ -742,6 +746,18 @@ struct Model::Impl {
     bool mtp_async = false;
     bool mtp_own = false;                // (the plan's: that scratch is counted on the head's GPU - tensor_split)
     std::vector<double> free0;           // each GPU's free VRAM as the plan first read it (a plan run again: the same)
+    hy4::CvecFile cvec;                  // --control-vector file (Hy4 refusal directions)
+    std::vector<uint8_t> cvec_on_;       // per-slot effective switch (0 off, 1 on; default on when loaded)
+    std::vector<std::string> cvec_tag_;  // per-slot cache tag ("" == stock/off)
+    size_t cvec_table_bytes() const { return cvec.loaded ? cvec.data.size() * sizeof(float) : 0; }
+    bool cvec_on_cur() const {
+        const int s = std::max(0, std::min(cur_, std::max(1, n_seq_) - 1));
+        return cvec.loaded && s < (int) cvec_on_.size() && cvec_on_[(size_t) s] != 0;
+    }
+    std::string cvec_tag_cur() const {
+        const int s = std::max(0, std::min(cur_, std::max(1, n_seq_) - 1));
+        return cvec.loaded && s < (int) cvec_tag_.size() ? cvec_tag_[(size_t) s] : std::string();
+    }
     // (#1026) the reserve held for the whole run: what each GPU's start and requests allocate after the plan, read from
     // the pack's vram-late.txt by the plan and kept free beside the reserve (src/core/vram_late.hpp; HY4_LATE_FILE /
     // HY4_LATE_MB or MAYA_VRAM_LATE_*); an integrated GPU (its free figure is the RAM's) is not measured
@@ -1114,6 +1130,7 @@ struct Model::Impl {
     // (step 1a) the pinned host staging (h_x/h_pos/h_eg/h_valid/h_egs) IS per-slot, rebound on seq_bind.
     int n_seq_ = 1;                      // Model::n_seq()
     int cur_ = 0;                        // the bound slot
+    // (control vector per-slot state lives next to free0/cvec; SP_CVEC() reads view state in SplitPipe)
     struct SessionCache {
         uint16_t* kv = nullptr;          // the latent cache (a row a position, or the SWA layer's ring)
         float* pooled = nullptr;         // indexer pooled keys
@@ -1162,6 +1179,7 @@ struct Model::Impl {
     struct WeakCkpt {
         int64_t at = 0, ring_lo = 0, keep = 0;
         uint64_t epoch = 0, hash = 0;
+        std::string cvec_tag;
         std::vector<int> tokens;
         std::vector<std::pair<int64_t, uint64_t>> pics;
     };
@@ -1214,11 +1232,13 @@ struct Model::Impl {
     // engine-identity checks must compare the base (untagged) form; the tag still
     // participates in segment/checkpoint content ids and catalog filtering.
     static bool identity_matches(const std::string& ex_id, const std::string& base) {
-        if (ex_id == base) return true;
-        static const std::string tag = " swatail=none";
-        return ex_id.size() == base.size() + tag.size() &&
-               ex_id.compare(0, base.size(), base) == 0 &&
-               ex_id.compare(base.size(), tag.size(), tag) == 0;
+        return hy4::split_cvec_identity(ex_id, base, nullptr, nullptr);
+    }
+    static bool cvec_tag_matches(const std::string& ex_id, const std::string& base, const std::string& want) {
+        std::string tag;
+        bool sw = false;
+        if (!hy4::split_cvec_identity(ex_id, base, &tag, &sw)) return false;
+        return tag == want;
     }
     static int64_t swa_replay_tokens() {
         static const int64_t n = [] {
@@ -1325,13 +1345,14 @@ struct Model::Impl {
         const int64_t keep = std::min<int64_t>({tok, pos, R, pos - std::max<int64_t>(lo, 0)});
         if (keep < std::min<int64_t>(pos, back + 1)) return;
         const uint64_t h = hy4::snap_hash(toks, pos);
+        const std::string ctag = cvec_tag_cur();
         // (vision guard) only pictures strictly before pos matter to this window
         std::vector<std::pair<int64_t, uint64_t>> snap_pics;
         for (const auto& p : pics) if (p.first >= 0 && p.first < pos) snap_pics.push_back(p);
         const size_t kvb = kv_rb();
         std::lock_guard<std::mutex> lk(swa_snap_mu_);
-        for (hy4::SwaSnap& s : swa_snap_)   // dedupe: same sequence+position+keep+pics
-            if (s.at == pos && s.h == h && s.keep == keep && s.pics == snap_pics) {
+        for (hy4::SwaSnap& s : swa_snap_)   // dedupe: same sequence+position+keep+pics+tag
+            if (s.at == pos && s.h == h && s.keep == keep && s.pics == snap_pics && s.cvec_tag == ctag) {
                 s.used = ++swa_snap_clock_; return;
             }
         size_t v = 0;
@@ -1359,6 +1380,7 @@ struct Model::Impl {
             cudaStreamSynchronize(G[(size_t) l.gpu].s);
         }
         dst.h = h; dst.at = pos; dst.keep = keep; dst.pics = std::move(snap_pics); dst.used = ++swa_snap_clock_;
+        dst.cvec_tag = ctag;
     }
     // Try to satisfy a disk-restored checkpoint N from the ring.  Must be called
     // after seq_bind / slots.take (put_rows writes the live slot's layers).  On a
@@ -1367,6 +1389,7 @@ struct Model::Impl {
                            const std::vector<std::pair<int64_t, uint64_t>>& pics) {
         if (!swa_snap_ready() || !ids || N <= 0 || n_ids < (size_t) N) return false;
         const uint64_t h = hy4::snap_hash(ids, N);
+        const std::string ctag = cvec_tag_cur();
         const int64_t back = std::max<int64_t>(g.n_swa, g.ix_kpool) - 1;
         std::vector<std::pair<int64_t, uint64_t>> want;
         for (const auto& p : pics) if (p.first >= 0 && p.first < N) want.push_back(p);
@@ -1374,8 +1397,8 @@ struct Model::Impl {
         size_t best = swa_snap_.size();
         for (size_t i = 0; i < swa_snap_.size(); ++i) {
             const hy4::SwaSnap& s = swa_snap_[i];
-            // (vision guard) same token hash is NOT enough: pictures must match too
-            if (s.at == N && s.h == h && s.pics == want &&
+            // (vision/control-vector guard) same token hash is NOT enough
+            if (s.at == N && s.h == h && s.pics == want && s.cvec_tag == ctag &&
                 s.keep >= std::min<int64_t>(N, back + 1)) { best = i; break; }
         }
         if (best == swa_snap_.size()) return false;
@@ -1721,7 +1744,7 @@ struct Model::Impl {
             CK(cudaSetDevice(hg.dev));
             if (!snap_copy((uint8_t*) hring, sizeof(float) * (size_t) g.n_embd, s - 1, 1, host + off, hg.s, true, err))
                 return false;
-            snaps[i] = SnapPoint{s, snap_hash(tokens.data(), s)};
+            snaps[i] = SnapPoint{s, snap_hash(tokens.data(), s), cvec_tag_cur()};
         }
         CK(cudaSetDevice(dev0));
         return true;
@@ -1731,7 +1754,7 @@ struct Model::Impl {
     // writes the rings over
     int64_t snap_restore(const int* ids, int64_t upto, std::string& err) {
         const int64_t i = snap_pick(snaps, ids, upto, end);
-        if (i < 0) return 0;
+        if (i < 0 || snaps[(size_t) i].cvec_tag != cvec_tag_cur()) return 0;
         const int n = g.n_swa;
         const int64_t s = snaps[(size_t) i].at;
         uint8_t* host = snap_host[(size_t) i];
@@ -3142,7 +3165,7 @@ struct Model::Impl {
             }
         }
         for (size_t i = 0; i < devs.size(); ++i) free_b[i] = free0[i] - o.reserve_gb * 1e9 - (double) scratch_bytes() -
-                                                       (double) late.gpus[i].g.late;
+                                                       (double) late.gpus[i].g.late - (double) cvec_table_bytes();
         for (size_t i = 0; i < devs.size(); ++i) late.set_room(i, (size_t) std::max(0.0, free_b[i]));
         // the main GPU: the head's, the drafts', the window's coordination - the fastest memory (then the most VRAM)
         if (o.main_gpu >= (int) devs.size()) {
@@ -5390,6 +5413,8 @@ struct Model::Impl {
         const double t0 = now_s();
         o = opt;
         n_seq_ = o.parallel > 1 ? o.parallel : 1;
+        cvec_on_.assign((size_t) n_seq_, 0);
+        cvec_tag_.assign((size_t) n_seq_, std::string());
         if (n_seq_ > 1) {
             // (only the ordinary all-VRAM latent cache has one cursor per conversation: the tiered and checkpoint
             //  forms carry their own position state, so they are refused here rather than silently shared)
@@ -5429,6 +5454,18 @@ struct Model::Impl {
             lt::set_store(ls != nullptr ? ls : (o.pack + "/lt-picks.txt").c_str(), "HY4_LT_STORE");
         }
         g = pk.g;
+        if (!o.control_vector.empty()) {
+            std::string cerr;
+            if (!cvec.load(o.control_vector, g.n_layer, g.hc, g.n_embd, o.cvec_scale, cerr)) {
+                err = cerr;
+                return false;
+            }
+            for (const std::string& n : cvec.notes) info.push_back("NOTE control vector: " + n);
+            info.push_back("NOTE control vector: " + o.control_vector + " loaded (" + cvec.digest + ", points " +
+                           std::to_string(cvec.points) + ", streams " + std::to_string(cvec.hc) + ", k " +
+                           std::to_string(cvec.k) + ", hidden " + std::to_string(cvec.E) + ", scale " +
+                           std::to_string(cvec.scale) + ")");
+        }
         if (o.max_ctx <= 0 || o.max_ctx > g.context) o.max_ctx = g.context;
         o.max_ctx = (o.max_ctx + g.ix_kpool - 1) / g.ix_kpool * g.ix_kpool;
         if (o.kv_streaming < 0) {
@@ -6302,6 +6339,14 @@ struct Model::Impl {
         // (--parallel N: the extra slots' caches are allocated here, after every ordinary layer allocation, so the
         //  plan above still sizes one conversation; the N-fold VRAM need is charged to st.vram_gb just below)
         if (!session_alloc(err)) return false;
+        if (cvec.loaded) {
+            for (Gpu& gp : G) {
+                CK(cudaSetDevice(gp.dev));
+                VPart vp(kVWeights);
+                if (!gp.alloc(gp.cvec, cvec.data.size(), err)) return false;
+                CK(cudaMemcpy(gp.cvec, cvec.data.data(), cvec.data.size() * sizeof(float), cudaMemcpyHostToDevice));
+            }
+        }
         for (auto& gp : G) st.vram_gb += (double) gp.used / 1e9;
         st.load_s = now_s() - t0;
         char buf[512];
@@ -6884,11 +6929,94 @@ struct Model::Impl {
         return true;
     }
 
+    // Apply the loaded control/refusal directions at one point of the residual stack [T][hc][E].
+    // point 0..n_layer-1: residual entering trunk layer il (after Engram, before hc_pre);
+    // point n_layer: residual before the output head (hc_head).  No-op when off/unloaded.
+    void cvec_point(int point, float* x, int T, Gpu& gp) {
+        if (!cvec.loaded || T <= 0 || x == nullptr || !gp.cvec) return;
+        if (point < 0 || point >= cvec.points) return;
+        if (!SP_CVEC_ON()) return;
+        k::cvec_project(x, T, g.hc, cvec.k, cvec.E,
+                        gp.cvec + (size_t) point * cvec.point_stride(), cvec.scale, true, gp.s);
+    }
+    // Called with the target slot bound (seq_bind(slot) already done), before any
+    // cache query for a request whose effective cvec state may differ from the
+    // slot's previous request.  Clears that slot's memory-only state (weak, snaps,
+    // SWA ring entries, Dfly2 snap, SWA replay) and updates its switch/tag; disk/slot
+    // lookups are isolated by the tag.
+    bool cvec_begin_request(int slot, bool on) {
+        if (!cvec.loaded || slot < 0 || slot >= std::max(1, n_seq_) || cur_ != slot) return false;
+        if (cvec_on_.size() < (size_t) n_seq_) cvec_on_.assign((size_t) n_seq_, 0);
+        if (cvec_tag_.size() < (size_t) n_seq_) cvec_tag_.assign((size_t) n_seq_, std::string());
+        const std::string ntag = on ? cvec.tag : std::string();
+        const bool changed = cvec_on_[(size_t) slot] != (on ? 1 : 0) || cvec_tag_[(size_t) slot] != ntag;
+        if (changed) {
+            weak_slots();
+            if ((size_t) slot < weak_by_slot_.size()) weak_by_slot_[(size_t) slot].clear();
+            ++weak_epoch_[(size_t) slot];
+            weak_safe_from_[(size_t) slot] = 0;
+            for (SnapPoint& p : snaps) p = SnapPoint{};
+            if (cur_ == slot) {
+                end = 0; ring_lo = 0; mtp_done = 0; mtp_apos = -1; mtp_atok = -1; tokens.clear();
+                df.snap_p0 = -1; df.snap_T = 0;
+                hot.rec = false; hot.pend.clear(); hot.pend_on.clear(); hot.pend_pos = 0; hot.pend_T = 0;
+            }
+            if ((size_t) slot < sessions_.size()) {
+                SessionState& S = sessions_[(size_t) slot];
+                S.end = 0; S.ring_lo = 0; S.mtp_done = 0; S.mtp_apos = -1; S.mtp_atok = -1; S.tokens.clear();
+                for (SnapPoint& p : S.snaps) p = SnapPoint{};
+                S.snap_p0 = -1; S.snap_T = 0;
+                S.hot_rec = false; S.hot_pend.clear(); S.hot_pend_on.clear(); S.hot_pend_pos = 0; S.hot_pend_T = 0;
+                for (SessionCache& c : S.caches) c.hi = 0;
+            }
+            swa_replay_slots();
+            if ((size_t) slot < swa_replay_lo_.size()) { swa_replay_lo_[(size_t) slot] = -1; swa_replay_hi_[(size_t) slot] = -1; }
+            // Clear this slot's tiered ring cursors / spill mappings / hot state.  Live layer objects are
+            // rebound to the current slot by apply_state(); session caches hold the other slots' hi.
+            int dev0 = 0;
+            bool dev_saved = false;
+            auto clear_layer_state = [&](Layer& l) {
+                l.hi = 0;   // tiered/streaming: this slot starts with an empty ring
+                if (!l.hidx && !l.tag) return;
+                if (l.gpu < 0 || (size_t) l.gpu >= G.size()) {
+                    if (l.hidx) { std::fill(l.fpos.begin(), l.fpos.end(), -1); l.fcur = 0; }
+                    return;
+                }
+                Gpu& gp = G[(size_t) l.gpu];
+                if (!dev_saved) {
+                    if (cudaGetDevice(&dev0) == cudaSuccess) dev_saved = true;
+                }
+                cudaSetDevice(gp.dev);
+                if (l.tag && l.res > 0)
+                    cudaMemsetAsync(l.tag, 0xff, sizeof(int) * (size_t) l.res, gp.s);
+                if (l.hidx) {
+                    cudaMemsetAsync(l.hidx, 0xff, sizeof(int) * (size_t) o.max_ctx, gp.s);
+                    if (l.htag && l.hres > 0)
+                        cudaMemsetAsync(l.htag, 0xff, sizeof(int) * (size_t) l.hres, gp.s);
+                    std::fill(l.fpos.begin(), l.fpos.end(), -1);
+                    l.fcur = 0;
+                }
+            };
+            for (Layer& l : L) clear_layer_state(l);
+            for (auto& ml : TL) for (Layer& l : ml) clear_layer_state(l);
+            for (auto& hl : hel) for (auto& ml : hl.L) for (Layer& l : ml) clear_layer_state(l);
+            clear_layer_state(M);
+            for (Layer& l : df.L) clear_layer_state(l);
+            if (dev_saved) cudaSetDevice(dev0);
+            if (!sp_done.empty()) std::fill(sp_done.begin(), sp_done.end(), 0);
+            // SwaSnap entries are keyed and matched by cvec_tag; keep them for requests of that tag.
+        }
+        cvec_on_[(size_t) slot] = on ? 1 : 0;
+        cvec_tag_[(size_t) slot] = ntag;
+        return changed;
+    }
+
     // A trunk layer's attention half: the hyper-connections' pre-mix, the norm, attn_core, the post-mix
     // (tensor parallel: member tpm's partial output summed over the members - sync v - before the post-mix)
     bool attention(Layer& l, Gpu& gp, int T, int64_t p0, std::string& err, int tpm = -1, unsigned v = 0) {
         const int E = g.n_embd;
         cudaStream_t s = gp.s;
+        if (l.il >= 0 && l.il < g.n_layer) cvec_point(l.il, gp.x, T, gp);
         if (inject) k::set_mix_out(gp.rl);
         // (xa's int8 rows from the mix's own launch: the stream's GEMVs', and the side stream's where the layer forks)
         const bool f8 = q8f(T), af8 = !l.ix && T <= W && gp.atf && gp.s4 != nullptr && !dump && !inject;
@@ -12012,7 +12140,7 @@ struct Model::Impl {
                 const int n_pool = (int) (last_p / g.ix_kpool);
                 const int npool_ld = (int) (o.max_ctx / g.ix_kpool + 1);
                 const int p_bkt = n_pool == 0 ? 0 : std::min(npool_ld, ((n_pool + 63) / 64) * 64);
-                const HsGraphKey key{T, want, p_bkt};
+                const HsGraphKey key{T, want, p_bkt, SP_CVEC_ON()};
                 Gpu& lgp = G[(size_t) hs_lead];
                 CK(cudaSetDevice(lgp.dev));
                 auto it = hs_lead_graphs.find(key);
@@ -12440,6 +12568,7 @@ struct Model::Impl {
                    const float* x_in = nullptr, bool skip_d2h = false) {
         const int E = g.n_embd, hc = g.hc;
         Gpu& hg = G[(size_t) head_gpu];
+        cvec_point(g.n_layer, const_cast<float*>(x_in ? x_in : hg.x), T, hg);
         k::hc_head(x_in ? x_in : hg.x, T, hc, E, hh_fn, hh_scale, hh_base, g.eps, g.hc_eps, hg.hcur, hg.s, hc_el());
         dbg("hc_head", -1, hg, hg.hcur + (size_t) (T - 1) * E, 1, E);
         k::rmsnorm(hg.hcur, E, T, E, out_norm, g.eps, hg.hcur, E, hg.s);
@@ -12605,6 +12734,8 @@ struct Model::Impl {
         // snapshotted from live at sp_stage_bind so async stage1 decides by its own
         // view (never the main thread's mutable globals).
         int64_t swa_replay_lo = -1, swa_replay_hi = -1;
+        bool cvec_on = false;                    // request's cvec switch snapshot (SplitPipe stage1)
+        std::string cvec_tag;                    // request's cache tag snapshot
 
         size_t eg_n = 0, valid_n = 0, egs_n = 0;
         // These own pinned/device pointers; a value copy would double-free or
@@ -12625,7 +12756,8 @@ struct Model::Impl {
             : s(std::move(o.s)), layers(std::move(o.layers)), df_layers(std::move(o.df_layers)),
               pos(o.pos), eg(o.eg), valid(o.valid), egs(o.egs),
               eg_n(o.eg_n), valid_n(o.valid_n), egs_n(o.egs_n),
-              swa_replay_lo(o.swa_replay_lo), swa_replay_hi(o.swa_replay_hi) {
+              swa_replay_lo(o.swa_replay_lo), swa_replay_hi(o.swa_replay_hi),
+              cvec_on(o.cvec_on), cvec_tag(std::move(o.cvec_tag)) {
             o.pos = nullptr; o.eg = nullptr; o.valid = nullptr; o.egs = nullptr;
             o.eg_n = o.valid_n = o.egs_n = 0;
         }
@@ -12635,6 +12767,8 @@ struct Model::Impl {
             s = std::move(o.s); layers = std::move(o.layers); df_layers = std::move(o.df_layers);
             pos = o.pos; eg = o.eg; valid = o.valid; egs = o.egs;
             eg_n = o.eg_n; valid_n = o.valid_n; egs_n = o.egs_n;
+            swa_replay_lo = o.swa_replay_lo; swa_replay_hi = o.swa_replay_hi;
+            cvec_on = o.cvec_on; cvec_tag = std::move(o.cvec_tag);
             o.pos = nullptr; o.eg = nullptr; o.valid = nullptr; o.egs = nullptr;
             o.eg_n = o.valid_n = o.egs_n = 0;
             return *this;
@@ -12648,6 +12782,8 @@ struct Model::Impl {
     Layer& SP_LAYER(size_t li) { return t_sp_stage ? sp_view[t_sp_view].layers[li] : L[li]; }
     Layer& SP_DFLAYER(size_t i) { return t_sp_stage ? sp_view[t_sp_view].df_layers[i] : df.L[i]; }
     int* SP_POS() { return t_sp_stage ? sp_view[t_sp_view].pos : h_pos; }
+    bool SP_CVEC_ON() const { return t_sp_stage ? sp_view[t_sp_view].cvec_on : cvec_on_cur(); }
+    std::string SP_CVEC_TAG() const { return t_sp_stage ? sp_view[t_sp_view].cvec_tag : cvec_tag_cur(); }
     int64_t& SP_END() { return t_sp_stage ? sp_view[t_sp_view].s.end : end; }
     int64_t& SP_RINGLO() { return t_sp_stage ? sp_view[t_sp_view].s.ring_lo : ring_lo; }
     int64_t SP_REPLAY_LO() const {
@@ -12958,6 +13094,8 @@ struct Model::Impl {
         // by its own view, not the main thread's (possibly changed) globals.
         V.swa_replay_lo = slot < (int) swa_replay_lo_.size() ? swa_replay_lo_[(size_t) slot] : -1;
         V.swa_replay_hi = slot < (int) swa_replay_hi_.size() ? swa_replay_hi_[(size_t) slot] : -1;
+        V.cvec_on = cvec_on_cur();
+        V.cvec_tag = cvec_tag_cur();
         V.layers = L;                          // value copy; device pointers shared by design
         V.df_layers = df.L;
         // rebind the layer views' kv/pooled/ivg from V.s.caches (same k-order as apply_state)
@@ -13991,6 +14129,7 @@ struct Model::Impl {
     // a half's attention: the inputs (Engram), the pre-mix, the attention, its partial out
     bool attn_out(Layer& l, Gpu& gv, int T, int64_t p0, int r0, int m, unsigned v, std::string& err) {
         if (l.eg >= 0 && !engram(l, gv, T, err, r0)) return false;
+        if (l.il >= 0 && l.il < g.n_layer) cvec_point(l.il, gv.x, T, gv);
         k::hc_pre(gv.x, T, g.hc, g.n_embd, l.hca_fn, l.hca_scale, l.hca_base, g.eps, g.hc_eps, g.hc_mag, gv.xa, gv.post,
                   gv.s, l.attn_norm, g.eps, hc_el());
         if (!attn_core(l, gv, T, p0, err, m, v)) return false;
@@ -14169,6 +14308,7 @@ struct Model::Impl {
     bool member_head(int m, Gpu& gp, int T, int want, float* logits_out, unsigned xv, std::string& err) {
         const int E = g.n_embd, hc = g.hc, nr = head_rows, r0 = m * head_rows;
         const HeadPart& hp = head_m[(size_t) m];
+        if (want > 0) cvec_point(g.n_layer, gp.x + (size_t) (T - want) * hc * E, want, gp);
         k::hc_head(gp.x + (size_t) (T - want) * hc * E, want, hc, E, hp.fn, hp.scale, hp.base, g.eps, g.hc_eps, gp.hcur,
                    gp.s, hc_el());
         k::rmsnorm(gp.hcur, E, want, E, hp.norm, g.eps, gp.hcur, E, gp.s);
@@ -14557,6 +14697,35 @@ struct Model::Impl {
 };
 
 Model::Model() : m(new Impl) {}
+bool Model::cvec_loaded() const { return m && m->cvec.loaded; }
+int Model::cvec_default() const { return m ? m->o.cvec_default : 1; }
+std::string Model::cvec_tag(bool on) const { return (m && on && m->cvec.loaded) ? m->cvec.tag : std::string(); }
+void Model::set_slot_cvec(int slot, bool on) {
+    if (!m) return;
+    const int n = std::max(1, m->n_seq_);
+    if (slot < 0 || slot >= n) return;
+    if (m->cvec_on_.size() < (size_t) n) m->cvec_on_.assign((size_t) n, 0);
+    if (m->cvec_tag_.size() < (size_t) n) m->cvec_tag_.assign((size_t) n, std::string());
+    const bool eff = on && m->cvec.loaded;
+    m->cvec_on_[(size_t) slot] = eff ? 1 : 0;
+    m->cvec_tag_[(size_t) slot] = eff ? m->cvec.tag : std::string();
+}
+bool Model::slot_cvec(int slot) const {
+    if (!m || !m->cvec.loaded) return false;
+    const int n = std::max(1, m->n_seq_);
+    return slot >= 0 && slot < n && slot < (int) m->cvec_on_.size() && m->cvec_on_[(size_t) slot] != 0;
+}
+std::string Model::slot_cvec_tag(int slot) const {
+    if (!m) return std::string();
+    const int n = std::max(1, m->n_seq_);
+    if (slot < 0 || slot >= n || slot >= (int) m->cvec_tag_.size()) return std::string();
+    return m->cvec_tag_[(size_t) slot];
+}
+bool Model::cvec_begin_request(int slot, bool on) {
+    if (!m) return false;
+    if (m->n_seq_ > 1 && slot != m->cur_) return false;
+    return m->cvec_begin_request(slot, on);
+}
 Model::~Model() {
     if (m && m->hot.on && m->hot.rounds > 0)
         std::fprintf(stderr, "maya-hy4: HY4_HOT: %lld swaps in %lld rounds, %.2f s; the generated tokens' routes of the "
@@ -15458,6 +15627,9 @@ kv_codec::Hy4Expect Model::kv_store_expect() const {
     // (B3b opt-in) Mode B writes no SWA tails; tag the identity so full-mode
     // checkpoints are never mistaken for tail-less ones (and back).  Appended
     // only to ex.identity, never slot_identity() (which slot_save/load share).
+    // Control vector: on requests carry their tag; off/unloaded keeps "" (stock cache).
+    const std::string ctag = I.cvec_tag_cur();
+    if (!ctag.empty()) ex.identity += ctag;
     if (Impl::swa_tail_mode() == 2) ex.identity += " swatail=none";
     ex.n_layer = (uint32_t) I.g.n_layer;
     ex.kv_lora = (uint32_t) I.g.kv_lora;
@@ -15498,7 +15670,8 @@ bool Model::kv_store_prepare_block(const std::vector<int32_t>& tokens,
         err = "the tokens are not the caches' own";
         return false;
     }
-    if (!Impl::identity_matches(ex.identity, slot_identity()) || ex.kv_rb != I.kv_rb() || ex.pool_b != I.pool_b() ||
+    if (!Impl::identity_matches(ex.identity, slot_identity()) ||
+        !Impl::cvec_tag_matches(ex.identity, slot_identity(), I.cvec_tag_cur()) || ex.kv_rb != I.kv_rb() || ex.pool_b != I.pool_b() ||
         ex.ix_dim != (uint32_t) I.g.ix_dim || ex.ix_kpool != (uint32_t) I.g.ix_kpool ||
         ex.kv_fmt != (uint32_t) I.kv_fmt ||
         ex.hring_bytes != (size_t) I.g.n_embd * sizeof(float)) {
@@ -15869,7 +16042,8 @@ bool Model::kv_store_save(const std::string& root, const std::vector<int32_t>& t
         err = "the tokens are not the caches' own";
         return false;
     }
-    if (!Impl::identity_matches(ex.identity, slot_identity()) || ex.kv_rb != I.kv_rb() || ex.pool_b != I.pool_b() ||
+    if (!Impl::identity_matches(ex.identity, slot_identity()) ||
+        !Impl::cvec_tag_matches(ex.identity, slot_identity(), I.cvec_tag_cur()) || ex.kv_rb != I.kv_rb() || ex.pool_b != I.pool_b() ||
         ex.ix_dim != (uint32_t) I.g.ix_dim || ex.ix_kpool != (uint32_t) I.g.ix_kpool ||
         ex.kv_fmt != (uint32_t) I.kv_fmt ||
         ex.hring_bytes != (size_t) I.g.n_embd * sizeof(float)) {
@@ -16074,7 +16248,8 @@ bool Model::kv_store_restore(const std::string& root, const std::string& rid,
         return false;
     }
     Impl& I = *m;
-    if (!Impl::identity_matches(ex.identity, slot_identity())) {
+    if (!Impl::identity_matches(ex.identity, slot_identity()) ||
+        !Impl::cvec_tag_matches(ex.identity, slot_identity(), I.cvec_tag_cur())) {
         err = "kv store checkpoint is for another engine or model";
         return false;
     }
@@ -16306,13 +16481,15 @@ void Model::weak_capture(const std::vector<int32_t>& tokens,
     if (n == 0) return;
     const uint64_t epoch = I.weak_epoch_[(size_t) s];
     const uint64_t hash = snap_hash(tokens.data(), (int64_t) n);
+    const std::string ctag = I.cvec_tag_cur();
     std::vector<Impl::WeakCkpt>& q = I.weak_by_slot_[(size_t) s];
     for (const Impl::WeakCkpt& w : q)
-        if (w.at == (int64_t) n && w.hash == hash && w.epoch == epoch) return;   // dedupe
+        if (w.at == (int64_t) n && w.hash == hash && w.epoch == epoch && w.cvec_tag == ctag) return;   // dedupe
     Impl::WeakCkpt w;
     w.at = (int64_t) n;
     w.hash = hash;
     w.epoch = epoch;
+    w.cvec_tag = ctag;
     w.ring_lo = I.ring_lo;
     const size_t back = (size_t) std::max<int64_t>(I.g.n_swa, I.g.ix_kpool);
     w.keep = (int64_t) std::min({n, (size_t) I.ring, n - std::min(n, (size_t) std::max<int64_t>(0, I.ring_lo))});
@@ -16343,11 +16520,12 @@ size_t Model::weak_admit(const int32_t* ids, size_t n_ids,
     if (I.weak_by_slot_.size() != (size_t) I.n_seq_ || I.weak_safe_from_.size() != (size_t) I.n_seq_) return 0;
     const int s = std::max(0, std::min(I.cur_, I.n_seq_ - 1));
     const uint64_t epoch = I.weak_epoch_[(size_t) s];
+    const std::string ctag = I.cvec_tag_cur();
     std::vector<admit::PicRef> want, have;
     for (const auto& p : pics) want.push_back({p.first, p.second});
     size_t best = 0;
     for (const Impl::WeakCkpt& w : I.weak_by_slot_[(size_t) s]) {
-        if (w.epoch != epoch || w.at <= 0 || (size_t) w.at >= n_ids || (size_t) w.at <= best) continue;
+        if (w.epoch != epoch || w.cvec_tag != ctag || w.at <= 0 || (size_t) w.at >= n_ids || (size_t) w.at <= best) continue;
         // No latent was copied: the live rings must still hold the window before this
         // point, and the hring row before it must be one this session actually wrote.
         if (!resumable(w.at) || w.at < I.weak_safe_from_[(size_t) s]) continue;

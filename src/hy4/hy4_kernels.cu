@@ -90,6 +90,56 @@ __device__ float block_sum(float v) {
     r = warp_sum(r);
     return r;
 }
+// Hy4 control/refusal directions: one block per (token, stream).  dir is [hc][k][E].
+// Sequential j update matches the upstream kb_ablate order; E=3072 is held in 12
+// registers per thread so the stream is read/written once.  A generic fallback
+// covers any other E (tests/tools).
+template <int NQ>
+__global__ void __launch_bounds__(256) cvec_project_kernel(float* __restrict__ x, const float* __restrict__ dir,
+                                                           int k, int E, int hc, float scale) {
+    const int t = blockIdx.x, s = blockIdx.y;
+    float* r = x + ((size_t) t * hc + s) * E;
+    float xv[NQ];
+#pragma unroll
+    for (int q = 0; q < NQ; ++q) {
+        const int d = threadIdx.x + q * 256;
+        xv[q] = d < E ? r[d] : 0.0f;
+    }
+    for (int j = 0; j < k; ++j) {
+        const float* v = dir + ((size_t) s * k + j) * (size_t) E;
+        float dot = 0.0f;
+#pragma unroll
+        for (int q = 0; q < NQ; ++q) {
+            const int d = threadIdx.x + q * 256;
+            if (d < E) dot += xv[q] * v[d];
+        }
+        dot = block_sum(dot) * scale;
+#pragma unroll
+        for (int q = 0; q < NQ; ++q) {
+            const int d = threadIdx.x + q * 256;
+            if (d < E) xv[q] -= dot * v[d];
+        }
+    }
+#pragma unroll
+    for (int q = 0; q < NQ; ++q) {
+        const int d = threadIdx.x + q * 256;
+        if (d < E) r[d] = xv[q];
+    }
+}
+__global__ void __launch_bounds__(256) cvec_project_generic_kernel(float* __restrict__ x,
+                                                                   const float* __restrict__ dir, int k, int E,
+                                                                   int hc, float scale) {
+    const int t = blockIdx.x, s = blockIdx.y;
+    float* r = x + ((size_t) t * hc + s) * E;
+    for (int j = 0; j < k; ++j) {
+        const float* v = dir + ((size_t) s * k + j) * (size_t) E;
+        float dot = 0.0f;
+        for (int d = threadIdx.x; d < E; d += 256) dot += r[d] * v[d];
+        dot = block_sum(dot) * scale;
+        for (int d = threadIdx.x; d < E; d += 256) r[d] -= dot * v[d];
+        __syncthreads();
+    }
+}
 __device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + expf(-x)); }
 __device__ __forceinline__ float bf16f(uint16_t b) { return __uint_as_float((uint32_t) b << 16); }
 
@@ -5187,6 +5237,15 @@ void row_top(const float* x, int rows, int n, size_t ld, int i0, float* out, cud
     if (rows <= 0) return;
     row_top_kernel<<<rows, 256, 0, s>>>(x, n, ld, i0, out);
     check("row_top");
+}
+void cvec_project(float* x, int T, int hc, int k, int E, const float* dir, float scale, bool on, cudaStream_t s) {
+    if (!on || T <= 0 || hc <= 0 || k <= 0 || E <= 0 || x == nullptr || dir == nullptr) return;
+    const dim3 grid((unsigned) T, (unsigned) hc);
+    if (E == 3072)
+        cvec_project_kernel<12><<<grid, 256, 0, s>>>(x, dir, k, E, hc, scale);
+    else
+        cvec_project_generic_kernel<<<grid, 256, 0, s>>>(x, dir, k, E, hc, scale);
+    check("cvec_project");
 }
 int errors() { return g_err.exchange(0); }
 std::string first_fault() {

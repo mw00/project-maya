@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace hy4 {
@@ -18,6 +19,7 @@ namespace hy4 {
 struct SnapPoint {
     int64_t at = -1;     // the point (-1: none held)
     uint64_t hash = 0;   // snap_hash of the sequence's tokens [0, at)
+    std::string cvec_tag; // control-vector cache tag at capture ("" stock/off)
 };
 
 // (B3b opt-in) one in-RAM SWA snapshot: the 30 SWA layers' most recent TOK
@@ -35,6 +37,8 @@ struct SwaSnap {
     // (vision guard) pictures at positions < at: (start, hash).  Two prompts with
     // identical token ids but different pictures are NOT the same SWA window.
     std::vector<std::pair<int64_t, uint64_t>> pics;
+    // control-vector cache tag at capture ("" stock/off)
+    std::string cvec_tag;
 };
 
 

@@ -103,6 +103,7 @@
 #include <condition_variable>
 #include <csignal>
 #include <deque>
+#include <limits>
 #include <mutex>
 #include <random>
 #include <thread>
@@ -120,7 +121,9 @@
 
 namespace {
 
-using mm3::sample::Req;
+struct Req : mm3::sample::Req {
+    int cvec = -1;   // -1 default (on when loaded), 0 off, 1 on; invalid values are rejected by parse_gen
+};
 
 std::vector<int> parse_ids(const std::string& a) {
     std::string src = a;
@@ -503,9 +506,10 @@ struct Lines {
     }
 };
 
-bool parse_gen(const std::string& line, Req& r) {
+bool parse_gen(const std::string& line, Req& r, std::string* why = nullptr) {
     const bool geni = line.rfind("GENI ", 0) == 0;
     std::istringstream is(line.substr(geni ? 5 : 4));
+    r.cvec = -1;
     if (!(is >> r.max_new)) return false;
     for (std::string tok; is >> tok;) {
         const size_t eq = tok.find('=');
@@ -532,6 +536,14 @@ bool parse_gen(const std::string& line, Req& r) {
         else if (k == "spec") r.spec = std::atoi(v.c_str()) != 0;
         else if (k == "dspark_conf" || k == "spec_min_p") r.conf = std::strtof(v.c_str(), nullptr);
         else if (k == "rid") r.rid = std::atoi(v.c_str());   // (--parallel: the server tags GEN with rid=<id>)
+        else if (k == "cvec") {
+            if (v == "0") r.cvec = 0;
+            else if (v == "1") r.cvec = 1;
+            else {
+                if (why) *why = "cvec must be 0 or 1";
+                return false;
+            }
+        }
         // (keys this engine does not use are taken and ignored)
     }
     return !r.ids.empty();
@@ -1328,6 +1340,7 @@ struct Slots {
         int64_t keep = 0;                            // (its rings' rows: positions [n - keep, n))
         std::shared_ptr<std::vector<uint8_t>> data;  // (RAM; null: the file)
         std::vector<Held> pics;
+        std::string cvec_tag;                          // "" for stock/off; control-vector tag for on
     };
     static constexpr uint64_t kMeta = 0x3154454d34594855ull;   // "UHY4MET1"
     hy4::Model& m;
@@ -1398,6 +1411,12 @@ struct Slots {
             put((uint64_t) h.start);
             put(h.hash);
         }
+        // versioned optional tail: tag length + tag bytes, then the magic.  Readers accept old files (magic directly).
+        // Keep the old layout when the tag is empty so a binary rollback still accepts stock/off slot files.
+        if (!s.cvec_tag.empty()) {
+            put(s.cvec_tag.size());
+            b.insert(b.end(), s.cvec_tag.begin(), s.cvec_tag.end());
+        }
         put(kMeta);
         const std::string tmp = path + ".tmp";
         std::ofstream f(tmp, std::ios::binary);
@@ -1435,6 +1454,16 @@ struct Slots {
             uint64_t st = 0, h = 0;
             if (!get(st) || !get(h) || st >= nt || (!s.pics.empty() && (long long) st <= s.pics.back().start)) return false;
             s.pics.push_back({(long long) st, h});
+        }
+        s.cvec_tag.clear();
+        if (off + 8 <= b.size()) {
+            uint64_t maybe = 0;
+            std::memcpy(&maybe, b.data() + off, 8);
+            if (maybe == kMeta && off + 8 == b.size()) return true;   // old meta (no tag)
+            uint64_t tn = 0;
+            if (!get(tn) || tn > 4096 || off + tn + 8 > b.size()) return false;
+            s.cvec_tag.assign((const char*) b.data() + off, (size_t) tn);
+            off += (size_t) tn;
         }
         return get(magic) && magic == kMeta && off == b.size();
     }
@@ -1568,7 +1597,8 @@ struct Slots {
     }
 
     // the conversation in the caches set aside (it is a new state: changed since it was taken or saved)
-    void put(const std::vector<int>& state, const std::vector<Held>& held, bool& dirty, const char* why = "") {
+    void put(const std::vector<int>& state, const std::vector<Held>& held, bool& dirty, const char* why = "",
+             const std::string& cvec_tag = "") {
         if (!on || !dirty || state.size() < min_tokens) return;
         const double t0 = now();
         auto buf = std::make_shared<std::vector<uint8_t>>();
@@ -1581,8 +1611,8 @@ struct Slots {
         uint64_t idn = 0, kp = 0;
         std::memcpy(&idn, buf->data() + 8, 8);
         std::memcpy(&kp, buf->data() + 16 + idn + 8, 8);
-        for (size_t i = list.size(); i-- > 0;)   // (the older states this one continues: superseded)
-            if (list[i].tokens.size() <= state.size() &&
+        for (size_t i = list.size(); i-- > 0;)   // (the older states this one continues: superseded within the same tag)
+            if (list[i].cvec_tag == cvec_tag && list[i].tokens.size() <= state.size() &&
                 std::equal(list[i].tokens.begin(), list[i].tokens.end(), state.begin()))
                 drop(i);
         Slot s;
@@ -1590,6 +1620,7 @@ struct Slots {
         s.bytes = b;
         s.used = ++clock;
         s.keep = (int64_t) kp;
+        s.cvec_tag = cvec_tag;
         s.data = buf;
         for (const Held& h : held)
             if (h.start < (long long) state.size()) s.pics.push_back(h);
@@ -1614,13 +1645,14 @@ struct Slots {
     // it) - into the caches: its usable length (state and held then its own; 0: none taken, the caches as they were;
     // lost: a load that failed and left the caches empty)
     size_t take(const std::vector<int>& ids, const std::vector<Held>& want, size_t floor, std::vector<int>& state,
-                std::vector<Held>& held, bool& dirty, bool& lost) {
+                std::vector<Held>& held, bool& dirty, bool& lost, const std::string& cvec_tag = "") {
         lost = false;
         if (!on || ids.size() < 2) return 0;
         const int64_t back = 511;   // (the window a forward reads before it: Model::resumable's)
         size_t best = list.size(), len = floor;
         for (size_t i = 0; i < list.size(); ++i) {
             const Slot& s = list[i];
+            if (s.cvec_tag != cvec_tag) continue;
             const size_t n = s.tokens.size(), lim = std::min(n, ids.size() - 1);
             size_t c = 0;
             while (c < lim && s.tokens[c] == ids[c]) ++c;
@@ -1693,9 +1725,10 @@ struct Slots {
     }
 
     // the engine's end: the conversation in the caches, then every RAM slot, to the folder
-    void finish(const std::vector<int>& state, const std::vector<Held>& held, bool& dirty) {
+    void finish(const std::vector<int>& state, const std::vector<Held>& held, bool& dirty,
+                const std::string& cvec_tag = "") {
         if (!on) return;
-        put(state, held, dirty, " as the engine ended");
+        put(state, held, dirty, " as the engine ended", cvec_tag);
         int n = 0;
         for (size_t i = list.size(); i-- > 0;)
             if (list[i].path.empty()) {
@@ -1731,6 +1764,10 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
     // (#1026: a start that came out short of its VRAM reserve - the server starts the engine once more, which keeps
     //  what this one measured free beside it)
     if (const int short_mib = m.late_check(true); short_mib > 0) std::printf("INFO reserve_short=%d\n", short_mib);
+    if (m.cvec_loaded()) {
+        std::printf("INFO cvec=1\n");
+        std::printf("INFO cvec_default=%d\n", m.cvec_default() ? 1 : 0);
+    }
     Slots slots(m);
     slots.start(pack);   // (MAYA_HY4_SLOT_KEEP: off unless set - its notes before READY)
     std::printf("READY %lld stop\n", (long long) m.max_ctx());
@@ -1774,8 +1811,10 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         in.stop.store(false);
         in.wrap.store(false);
         Req r;
-        if (!parse_gen(line, r) || (line.rfind("GENI ", 0) == 0 && r.file.empty())) {
-            std::printf("ERR expected: GEN <max_new> [keys] <id,id,...> (GENI: the pictures' file before the ids)\n");
+        std::string perr;
+        if (!parse_gen(line, r, &perr) || (line.rfind("GENI ", 0) == 0 && r.file.empty())) {
+            if (!perr.empty()) std::printf("ERR %s\n", perr.c_str());
+            else std::printf("ERR expected: GEN <max_new> [keys] <id,id,...> (GENI: the pictures' file before the ids)\n");
             done_cancel(r.ids.size());
             continue;
         }
@@ -1792,6 +1831,22 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             continue;
         }
         const double t0 = now() * 1e3;
+        const char* ce1 = std::getenv("HY4_INJECT");
+        const char* ce2 = std::getenv("HY4_DUMP");
+        const bool cvec_ref_mode = (ce1 && *ce1) || (ce2 && *ce2);
+        const bool cvec_on = m.cvec_loaded() && !cvec_ref_mode &&
+                             (r.cvec < 0 ? m.cvec_default() != 0 : r.cvec != 0);
+        const std::string want_cvec_tag = m.cvec_tag(cvec_on);
+        const std::string old_cvec_tag = m.slot_cvec_tag(0);
+        if (old_cvec_tag != want_cvec_tag) {   // (hard P1: detect/clear BEFORE any cache query)
+            if (!state.empty() && slots.on) {
+                try { slots.put(state, held, dirty, " before a control-vector switch", old_cvec_tag); }
+                catch (const std::exception& e) { std::fprintf(stderr, "hy4: slots.put: %s\n", e.what()); }
+                catch (...) { std::fprintf(stderr, "hy4: slots.put: unknown failure\n"); }
+            }
+            state.clear(); held.clear(); dirty = false;
+        }
+        m.cvec_begin_request(0, cvec_on);
         // The state's shared start (the prompt's last token is always read again: its logits are
         // the first token's).  The raw live scan is needed for the SLOTS decision below;
         // admit_prefix then makes the single, unified choice (live -> store -> snap).
@@ -1802,9 +1857,9 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         //  restore point - is taken back: only its new tokens are read)
         const bool slot_switch =
             slots.on && !(!state.empty() && live_from == state.size() && state.size() < r.ids.size());
-        if (slot_switch) {
+        if (slot_switch && !state.empty()) {
             try {
-                slots.put(state, held, dirty);
+                slots.put(state, held, dirty, "", want_cvec_tag);
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "hy4: slots.put: %s - keeping current state\n", e.what());
             } catch (...) {
@@ -1833,7 +1888,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
                 std::vector<Held> want;
                 for (const Pic& x : pics) want.push_back({x.start, x.hash});
                 bool lost = false;
-                const size_t back = slots.take(r.ids, want, from, state, held, dirty, lost);
+                const size_t back = slots.take(r.ids, want, from, state, held, dirty, lost, want_cvec_tag);
                 if (back > 0) from = back;
                 else if (lost) from = 0;
             } catch (const std::exception& e) {
@@ -2165,7 +2220,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
                      t1 > t0 ? 1000.0 * (double) (r.ids.size() - from) / (t1 - t0) : 0.0, produced, t2 - t1,
                      t2 > t1 ? 1000.0 * (double) produced / (t2 - t1) : 0.0);
     }
-    slots.finish(state, held, dirty);   // (QUIT: the kept conversations to the folder before the engine ends)
+    slots.finish(state, held, dirty, m.slot_cvec_tag(0));   // (QUIT: the kept conversations to the folder before the engine ends)
     return 0;
 }
 
@@ -2197,6 +2252,7 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
 
     struct SlotRun {
         bool busy = false, begun = false, ended = false, cancel = false, ok = true;
+        bool cvec_on = false;               // effective control-vector switch for this request
         Req r;
         std::vector<Pic> pics;
         std::vector<int> state;             // tokens in this slot's caches
@@ -2253,6 +2309,10 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
         for (const auto& l : m.info_lines())
             if (l.rfind("NOTE vision off", 0) == 0) { std::printf("INFO vision=off\n"); break; }
     if (const int short_mib = m.late_check(true); short_mib > 0) std::printf("INFO reserve_short=%d\n", short_mib);
+    if (m.cvec_loaded()) {
+        std::printf("INFO cvec=1\n");
+        std::printf("INFO cvec_default=%d\n", m.cvec_default() ? 1 : 0);
+    }
     std::printf("INFO parallel=%d: %d independent conversations, token-level rotation\n", N, N);
     if (hot_multi)
         std::printf("INFO HY4_HOT: expert placement swaps at round boundaries with --parallel (HY4_HOT_MULTI=1)\n");
@@ -2288,7 +2348,14 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
     struct Pending { Req r; std::vector<Pic> pics; };
     std::deque<Pending> waiting;
     unsigned long long counter = 0;
-    int prefill_active = -1, prefill_rr = 0;   // (F: one prefill slot per round, round-robin; unused with the switch off)
+    int prefill_active[2] = {-1, -1}, prefill_rr[2] = {0, 0};   // per cvec group (F prefill slice)
+    int active_grp = 0;                                          // alternating cvec group when both are busy
+    auto cvec_effective = [&](const Req& r) {
+        const char* e1 = std::getenv("HY4_INJECT");
+        const char* e2 = std::getenv("HY4_DUMP");
+        const bool ref = (e1 && *e1) || (e2 && *e2);
+        return m.cvec_loaded() && !ref && (r.cvec < 0 ? m.cvec_default() != 0 : r.cvec != 0);
+    };
     auto rid_of = [](const std::string& line) {
         std::istringstream is(line);
         for (std::string t; is >> t;)
@@ -2308,6 +2375,7 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
     };
     auto reset_slot = [](SlotRun& R) {   // (keeps the pinned logits, drops the conversation)
         R.busy = R.begun = R.ended = R.cancel = R.ok = false;
+        R.cvec_on = false;
         R.r = Req();
         R.pics.clear(); R.state.clear(); R.held.clear(); R.drafts.clear(); R.confs.clear();
         R.drafts_valid = false; R.sp_win.clear(); R.spjob = -1; R.spk = 0; R.spwant = 1; R.sppos = 0;
@@ -2347,6 +2415,9 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
         std::printf(" engram_ms=%.3f\n", R.produced > 0 ? d_eg / (double) R.produced : 0.0);
     };
     auto begin_request = [&](SlotRun& R, int slot) {   // (called with this slot bound)
+        // cvec state change: clear this slot's memory-only cache state before any cache query.
+        // R.state/R.held are empty at admit; the model clears weak/snaps/SWA/DFly2 state & updates tag.
+        m.cvec_begin_request(slot, R.cvec_on);
         // (B3b) The same single arbiter as serve().  With the store off this is exactly
         // "from = 0": R.state / R.held are empty at a new request, no restore happens.
         if (kw[(size_t) slot]) kv_store_writer_wait(kw[(size_t) slot].get(), R.kv_rid);
@@ -2713,6 +2784,7 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
     auto admit = [&](SlotRun& R, Pending& p) {
         reset_slot(R);
         R.r = p.r;
+        R.cvec_on = cvec_effective(p.r);
         R.pics = std::move(p.pics);
         R.busy = true;
         R.seq = ++counter;
@@ -2761,8 +2833,11 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
             return;
         }
         Pending p;
-        if (!parse_gen(line, p.r) || (line.rfind("GENI ", 0) == 0 && p.r.file.empty())) {
-            done_cancel(rid_of(line), p.r.ids.size());
+        std::string perr;
+        if (!parse_gen(line, p.r, &perr) || (line.rfind("GENI ", 0) == 0 && p.r.file.empty())) {
+            const int prid = rid_of(line);
+            err_line(prid, perr.empty() ? "bad GEN/GENI line" : perr.c_str());
+            done_cancel(prid, p.r.ids.size());
             return;
         }
         const int rid = p.r.rid > 0 ? p.r.rid : 0;
@@ -2786,54 +2861,75 @@ int hy4_multi_serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, flo
             if (quit) break;
         }
         if (quit) break;
-        for (int s = 0; s < N && !waiting.empty(); ++s)
-            if (!S[(size_t) s].busy) { admit(S[(size_t) s], waiting.front()); waiting.pop_front(); }
+        while (!waiting.empty()) {
+            const bool want = cvec_effective(waiting.front().r);
+            int pick = -1;
+            for (int s = 0; s < N; ++s)
+                if (!S[(size_t) s].busy && m.slot_cvec(s) == want) { pick = s; break; }
+            if (pick < 0)
+                for (int s = 0; s < N; ++s)
+                    if (!S[(size_t) s].busy) { pick = s; break; }
+            if (pick < 0) break;
+            admit(S[(size_t) pick], waiting.front());
+            waiting.pop_front();
+        }
         int busy = 0;
-        for (const SlotRun& R : S) busy += R.busy ? 1 : 0;
+        int grp_busy[2] = {0, 0};
+        for (const SlotRun& R : S) {
+            if (!R.busy) continue;
+            ++busy;
+            ++grp_busy[R.cvec_on ? 1 : 0];
+        }
         if (busy == 0) {   // (nothing in flight: block for the next line)
             if (!in.next(line)) break;
             handle_line(line);
             continue;
         }
+        // cvec on/off groups: run the active group this round; if both are busy alternate groups.
+        const int grp = (grp_busy[0] && grp_busy[1]) ? (active_grp ? 1 : 0) : (grp_busy[1] ? 1 : 0);
+        active_grp = grp ? 0 : 1;
+        const int group_busy = grp_busy[grp];
         (void) m.late_check(false);
         std::vector<int> done;
         std::vector<int> round_slots;
         round_slots.reserve((size_t) N);
         if (!slice_on) {
-            for (int s = 0; s < N; ++s) round_slots.push_back(s);   // (legacy order and work: byte-identical)
+            for (int s = 0; s < N; ++s)
+                if (S[(size_t) s].cvec_on == (grp != 0)) round_slots.push_back(s);   // (same group; order preserved)
         } else {
             // (F) decode first, then at most one prefill slice: a long prompt cannot starve slots already decoding.
             for (int s = 0; s < N; ++s)
-                if (S[(size_t) s].busy && S[(size_t) s].phase == 1) round_slots.push_back(s);
+                if (S[(size_t) s].busy && S[(size_t) s].cvec_on == (grp != 0) && S[(size_t) s].phase == 1)
+                    round_slots.push_back(s);
             int pf_slot = -1;
-            if (prefill_active >= 0 && prefill_active < N && S[(size_t) prefill_active].busy &&
-                S[(size_t) prefill_active].phase == 0) {
-                pf_slot = prefill_active;              // (finish this conversation's slices before the next one)
+            if (prefill_active[grp] >= 0 && prefill_active[grp] < N &&
+                S[(size_t) prefill_active[grp]].busy && S[(size_t) prefill_active[grp]].cvec_on == (grp != 0) &&
+                S[(size_t) prefill_active[grp]].phase == 0) {
+                pf_slot = prefill_active[grp];         // (finish this conversation's slices before the next one)
             } else {
-                prefill_active = -1;
+                prefill_active[grp] = -1;
                 for (int k = 0; k < N; ++k) {
-                    const int s = (prefill_rr + k) % N;
-                    if (S[(size_t) s].busy && S[(size_t) s].phase == 0) {
+                    const int s = (prefill_rr[grp] + k) % N;
+                    if (S[(size_t) s].busy && S[(size_t) s].cvec_on == (grp != 0) && S[(size_t) s].phase == 0) {
                         pf_slot = s;
-                        prefill_active = s;
-                        prefill_rr = (s + 1) % N;
+                        prefill_active[grp] = s;
+                        prefill_rr[grp] = (s + 1) % N;
                         break;
                     }
                 }
             }
             if (pf_slot >= 0) round_slots.push_back(pf_slot);
         }
-        // SplitPipe: when two or more decode slots are in flight and every busy slot is decode, submit all
-        // their stage0s on the main thread (g0) while the worker runs stage1 (g1) - the cards overlap.
-        // Any mixed round (a prefill slot present) takes the original per-slot serial path below.
+        // SplitPipe: when two or more decode slots are in flight and every busy slot in this group is decode,
+        // submit all their stage0s on the main thread (g0) while the worker runs stage1 (g1).
         std::vector<int> sp_slots;
         sp_slots.reserve((size_t) N);
         for (int s = 0; s < N; ++s) {
             const SlotRun& R = S[(size_t) s];
-            if (R.busy && R.begun && R.phase == 1 && !R.ended) sp_slots.push_back(s);
+            if (R.busy && R.cvec_on == (grp != 0) && R.begun && R.phase == 1 && !R.ended) sp_slots.push_back(s);
         }
         const bool spRound = m.sp_active() && !slice_on && sp_slots.size() >= 2 &&
-                             sp_slots.size() == (size_t) busy;
+                             sp_slots.size() == (size_t) group_busy;
         if (spRound) {
             std::string se;
             if (!m.sp_start(se)) {   // launch the worker once
@@ -3538,6 +3634,7 @@ int main(int argc, char** argv) {
     int kv_stream = -1;  // --kv-streaming on: the indexed layers' rows beyond --kv-resident positions in host memory
                          // (auto, the default: where the context or more experts need it - see Options::kv_streaming)
     long long kv_res_arg = 0;
+    bool cvec_file_set = false, cvec_scale_set = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -3548,6 +3645,38 @@ int main(int argc, char** argv) {
             return argv[++i];
         };
         if (a == "--pack") o.pack = next();
+        else if (a == "--control-vector" || a == "--cvec") {
+            if (cvec_file_set) {
+                std::fprintf(stderr, "--control-vector/--cvec: only one vector file is supported\n");
+                return 2;
+            }
+            o.control_vector = next();
+            if (o.control_vector.empty()) {
+                std::fprintf(stderr, "--control-vector/--cvec: a non-empty file path is required\n");
+                return 2;
+            }
+            cvec_file_set = true;
+        }
+        else if (a == "--cvec-scale") {
+            const std::string v = next();
+            char* end = nullptr;
+            const double d = std::strtod(v.c_str(), &end);
+            if (!end || *end != '\0' || !std::isfinite(d) || !(d > 0.0) ||
+                d > (double) std::numeric_limits<float>::max()) {
+                std::fprintf(stderr, "--cvec-scale: finite value > 0 expected\n");
+                return 2;
+            }
+            o.cvec_scale = (float) d;
+            cvec_scale_set = true;
+        }
+        else if (a == "--cvec-default") {
+            const std::string v = next();
+            if (v != "0" && v != "1") {
+                std::fprintf(stderr, "--cvec-default: expected 0 or 1\n");
+                return 2;
+            }
+            o.cvec_default = v == "1" ? 1 : 0;
+        }
         else if (a == "--ids") ids_arg = next();
         else if (a == "--gen") gen = std::atoi(next().c_str());
         else if (a == "--gpus") o.gpus = parse_list(next());
@@ -3660,6 +3789,10 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+    if (cvec_scale_set && !cvec_file_set) {
+        std::fprintf(stderr, "--cvec-scale requires --control-vector/--cvec FILE\n");
+        return 2;
+    }
     if (o.pack.empty()) {
         std::fprintf(stderr, "usage: maya-hy4 --pack <model>/maya-hy4 (--ids @file [--gen N] | --kld ref.kld)\n");
         return 2;
@@ -3684,7 +3817,8 @@ int main(int argc, char** argv) {
     {
         static const char* drop1[] = {"--mtp", "--dfly2", "--serve", "--room-report", "--top", "-v", "--verbose"};
         static const char* drop2[] = {"--drafting", "--draft-trial", "--ids", "--gen", "--kld", "--kld-topk", "--chunks",
-                                      "--trace", "--images", "--kld-save", "--profile-out", "--parallel"};
+                                      "--trace", "--images", "--kld-save", "--profile-out", "--parallel",
+                                      "--control-vector", "--cvec", "--cvec-scale", "--cvec-default"};
         for (int i = 1; i < argc; ++i) {
             const std::string x = argv[i];
             if (std::find(std::begin(drop2), std::end(drop2), x) != std::end(drop2)) {
@@ -3732,6 +3866,12 @@ int main(int argc, char** argv) {
                               : serve(m, eos, n_draft, floor, n_more, sure, need, o.pack);
     if (kld.rfind("topk:", 0) == 0) return run_kld_topk(m, kld.substr(5), chunks, kld_save);
     if (!kld.empty()) return run_kld(m, kld, chunks, kld_save);
+    {
+        const char* e1 = std::getenv("HY4_INJECT");
+        const char* e2 = std::getenv("HY4_DUMP");
+        const bool ref = (e1 && *e1) || (e2 && *e2);
+        if (m.cvec_loaded() && !ref) m.cvec_begin_request(0, m.cvec_default() != 0);   // loaded default for direct --ids/--gen
+    }
     std::vector<int> ids = parse_ids(ids_arg);
     if (ids.empty()) {
         std::fprintf(stderr, "maya-hy4: no prompt (--ids)\n");
