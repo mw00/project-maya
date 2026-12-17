@@ -11,7 +11,7 @@
 #include "nc_model.h"
 #include "nc_sampler.h"
 
-#if defined(NC_WITH_CUDA)
+#if defined(NC_WITH_CUDA) || defined(NC_WITH_HIP)
 #include "nc_cuda.h"
 #endif
 
@@ -207,7 +207,12 @@ int main(int argc, char ** argv) {
         std::fclose(f);
     }
 
-#if defined(NC_WITH_CUDA)
+#if defined(NC_WITH_CUDA) || defined(NC_WITH_HIP)
+#if defined(NC_WITH_HIP)
+    const char * gpu_label = "hip";
+#else
+    const char * gpu_label = "cuda";
+#endif
     nc::cuda_backend_options gopt;
     gopt.devices = {0};
     gopt.n_ctx   = 64;
@@ -217,13 +222,13 @@ int main(int argc, char ** argv) {
 
     std::vector<float>   gpu_row;
     std::vector<int32_t> gpu_drafts;
-    if (!check_backend("cuda", *gpu_be, prompt, gpu_row, gpu_drafts)) {
+    if (!check_backend(gpu_label, *gpu_be, prompt, gpu_row, gpu_drafts)) {
         return 1;
     }
     const float diff = max_abs_diff(cpu_row, gpu_row);
-    std::cout << "cpu vs cuda mtp draft_row maxdiff=" << diff << "\n";
+    std::cout << "cpu vs " << gpu_label << " mtp draft_row maxdiff=" << diff << "\n";
     if (diff > 1e-3f || cpu_drafts != gpu_drafts) {
-        std::cerr << "CPU vs CUDA MTP parity failed! diff=" << diff << "\n";
+        std::cerr << "CPU vs " << gpu_label << " MTP parity failed! diff=" << diff << "\n";
         return 1;
     }
 #endif

@@ -10,7 +10,7 @@
 #include "nc_serve.h"
 #include "nc_threads.h"
 
-#if defined(NC_WITH_CUDA)
+#if defined(NC_WITH_CUDA) || defined(NC_WITH_HIP)
 #include "nc_cuda.h"
 #endif
 
@@ -56,8 +56,8 @@ const char * const USAGE =
     "  --mtp FILE               a separate MTP drafter GGUF (mtp-*.gguf): beside or in place of the model's MTP\n"
     "  --max-context, --ctx N   positions a conversation holds (default: min(32768, trained context))\n"
     "  --kv f16|q8|f32          KV / indexer cache format (default f16)\n"
-    "  --backend cpu|cuda       the compute backend (default cpu)\n"
-    "  --gpus LIST              CUDA device ids, e.g. 0,1,2 (default: every visible device)\n"
+    "  --backend cpu|cuda|hip   the compute backend (default cpu)\n"
+    "  --gpus LIST              GPU device ids, e.g. 0,1,2 (default: every visible device)\n"
     "  --layer-split auto|LIST  layer split across GPUs (counts per GPU, e.g. 5,5,5,5,4,4,4,4)\n"
     "  --reserve-gb F           VRAM kept free on each card\n"
     "  --expert-cache auto|N    MiB of VRAM for routed experts (default: auto; 0: offload all)\n"
@@ -199,7 +199,7 @@ std::string parse_args(int argc, char ** argv, args & a) {
             if (!value(v) || (v != "f16" && v != "fp16" && v != "q8" && v != "f32")) { return "--kv needs f16, q8 or f32"; }
             a.kv = v == "fp16" ? "f16" : v;
         } else if (f == "--backend") {
-            if (!value(v) || (v != "cpu" && v != "cuda")) { return "--backend needs cpu or cuda"; }
+            if (!value(v) || (v != "cpu" && v != "cuda" && v != "hip")) { return "--backend needs cpu, cuda or hip"; }
             a.backend = v;
         } else if (f == "--cpu-threads") {
             if (!value(v) || !to_int(v, 1, 4096, n)) { return "--cpu-threads needs a number from 1 up"; }
@@ -410,6 +410,9 @@ int run(int argc, char ** argv) {
 #if defined(NC_WITH_CUDA)
         std::cout << " cuda";
 #endif
+#if defined(NC_WITH_HIP)
+        std::cout << " hip";
+#endif
         std::cout << "\n";
         std::cout.flush();
         return 0;
@@ -543,8 +546,19 @@ int run(int argc, char ** argv) {
             c.kv = a.kv;
             c.mtp = want_mtp;
             be = nc::make_cpu_backend(*m, c);
-        } else {
+        } else if (a.backend == "cuda" || a.backend == "hip") {
 #if defined(NC_WITH_CUDA)
+            if (a.backend != "cuda") {
+                return fail("the " + a.backend + " backend is not built into this maya-nemochonk", 2);
+            }
+#elif defined(NC_WITH_HIP)
+            if (a.backend != "hip") {
+                return fail("the " + a.backend + " backend is not built into this maya-nemochonk", 2);
+            }
+#else
+            return fail("the " + a.backend + " backend is not built into this maya-nemochonk", 2);
+#endif
+#if defined(NC_WITH_CUDA) || defined(NC_WITH_HIP)
             nc::cuda_backend_options c;
             c.devices = a.gpus;
             c.layer_counts = a.layer_split;
@@ -557,8 +571,6 @@ int run(int argc, char ** argv) {
             c.expert_cache_mib = a.expert_cache_mib;
             c.ram_gb = a.ram_gb;
             be = nc::make_cuda_backend(*m, c);
-#else
-            return fail("the cuda backend is not built into this maya-nemochonk", 2);
 #endif
         }
     } catch (const std::exception & e) {

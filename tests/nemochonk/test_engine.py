@@ -28,7 +28,7 @@ def run_serve_gen(engine: str, gguf: pathlib.Path, backend: str, mtp_arg: pathli
                   drafting: str, gen_line: str) -> tuple[list[int], str]:
     cmd = [engine, "--serve", "--model", str(gguf), "--backend", backend, "--kv", "f32",
            "--max-context", "64", "--drafting", drafting, "--spec-min-p", "0"]
-    if backend == "cuda":
+    if backend in ("cuda", "hip"):
         cmd += ["--gpus", "0"]
     if mtp_arg is not None:
         cmd += ["--mtp", str(mtp_arg)]
@@ -73,12 +73,12 @@ def main() -> int:
         ref = mref.forward([1, 2, 3, 4, 5]).astype(np.float32)[:, -1]
         backends = subprocess.check_output([a.engine, "--backends"], text=True).split()
         ok = True
-        for backend in [b for b in ("cpu", "cuda") if b in backends]:
+        for backend in [b for b in ("cpu", "cuda", "hip") if b in backends]:
             out = d / f"logits-{backend}.bin"
             cmd = [a.engine, "--model", str(gguf), "--ids", "1,2,3,4,5", "-n", "0", "--kv", "f32",
                    "--dump-logits", str(out), "--max-context", "64"]
-            if backend == "cuda":
-                cmd += ["--backend", "cuda", "--gpus", "0"]
+            if backend in ("cuda", "hip"):
+                cmd += ["--backend", backend, "--gpus", "0"]
             subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             b = out.read_bytes()
             nv, _ = struct.unpack("<II", b[:8])
@@ -108,7 +108,7 @@ def main() -> int:
             subprocess.run([a.mtp_test, str(trunk_gguf), str(sidecar_gguf)], check=True)
 
         # Serve protocol test with MTP
-        for backend in [b for b in ("cpu", "cuda") if b in backends]:
+        for backend in [b for b in ("cpu", "cuda", "hip") if b in backends]:
             plain_toks, _ = run_serve_gen(a.engine, trunk_gguf, backend, sidecar_gguf, "off",
                                           "GEN 10 temperature=0 1,2,3,4,5")
             mtp_toks, dp = run_serve_gen(a.engine, trunk_gguf, backend, None, "mtp",
