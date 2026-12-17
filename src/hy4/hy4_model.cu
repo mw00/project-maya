@@ -4952,6 +4952,9 @@ struct Model::Impl {
             return false;
         }
         if (!pk.load(o.pack, err)) return false;
+        if (pk.exl3_unchecked)
+            info.push_back("WARNING this pack does not know its model files' sizes and times (no sources.json): if one was "
+                           "exchanged since, the answers are wrong.  tools/hy4/pack_exl3.py makes a pack that does");
         {   // (AMD: the prompt GEMMs' measured kernels - the pack's lt-picks.txt, or HY4_LT_STORE's file; empty: none kept)
             const char* ls = std::getenv("HY4_LT_STORE");
             lt::set_store(ls != nullptr ? ls : (o.pack + "/lt-picks.txt").c_str(), "HY4_LT_STORE");

@@ -5,11 +5,13 @@
 //       k2 = twice the bits a weight, cb = the codebook, in / out = the gate's (the down's are the reverse), bytes = one
 //       expert from its first byte to its last (more than its parts' sum: the files keep 4 bytes before a trellis), the nine numbers = its parts' offsets from that first byte
 //   e <layer> <expert> <file> <offset>       the expert's first byte in that file (any address)
+// and the pack's sources.json: the size and time of every `file`, in the same order (tools/hy4/pack_exl3.py).
 // Every expert of a layer has the same inner offsets.  The order of the experts in the file is free.
 #pragma once
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <sstream>
 #include <string>
@@ -17,6 +19,40 @@
 #include <vector>
 
 namespace hy4 {
+
+/// A file the pack reads, as it is now
+struct Exl3File {
+    std::string path;
+    uint64_t bytes = 0;
+    int64_t mtime_ns = 0;
+};
+
+/// Whether the files are still those the pack was made from.  One exchanged for another that is long enough would be
+/// read at the old places: other bytes as weights, and no error anywhere
+inline bool exl3_files_kept(const std::string& json, const std::vector<Exl3File>& now, std::string& err) {
+    size_t at = json.find("\"files\"");
+    // (the next number of that name.  In a file's name the quotes are escaped, so it is never taken for one)
+    const auto next = [&](const char* key, int64_t& v) {
+        const std::string k = std::string("\"") + key + "\":";
+        if (at != std::string::npos) at = json.find(k, at);
+        if (at == std::string::npos) return false;
+        v = std::strtoll(json.c_str() + (at += k.size()), nullptr, 10);
+        return true;
+    };
+    const std::string again = " Make the pack again with tools/hy4/pack_exl3.py (it copies no weights)";
+    int64_t size = 0, time = 0;
+    for (const Exl3File& f : now) {
+        if (!next("size", size) || !next("mtime_ns", time)) {
+            err = "sources.json does not name every model file of this pack." + again;
+            return false;
+        }
+        if ((uint64_t) size != f.bytes || time != f.mtime_ns) {
+            err = f.path + " changed after this pack was made, so the answers would be wrong." + again;
+            return false;
+        }
+    }
+    return true;
+}
 
 struct Exl3Layer {
     int k2 = 0, cb = 0, n_in = 0, n_out = 0;

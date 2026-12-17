@@ -75,6 +75,7 @@ struct Pack {
     std::vector<std::string> files;
     std::vector<const uint8_t*> map;
     std::vector<size_t> map_bytes;
+    bool exl3_unchecked = false;   // (EXL3 experts and no sources.json: a file exchanged since is not noticed)
     Exl3Experts exl3;   // (none: the experts are ffn_*_exps tensors)
     Geo g;
     Engram eg;
@@ -129,16 +130,26 @@ struct Pack {
         }
         map.assign(files.size(), nullptr);
         map_bytes.assign(files.size(), 0);
+        std::vector<Exl3File> now;
         for (size_t i = 0; i < files.size(); ++i) {
             const std::string p = files[i].size() && files[i][0] == '/' ? files[i] : model_dir + "/" + files[i];
             size_t sz = 0;
-            const uint8_t* m = mm3::os::map_file(p, sz);
+            int64_t mtime = 0;
+            const uint8_t* m = mm3::os::map_file(p, sz, &mtime);
             if (m == nullptr) {
                 err = p + ": cannot open or map";
                 return false;
             }
             map[i] = m;
             map_bytes[i] = sz;
+            now.push_back({p, sz, mtime});
+        }
+        if (exl3.any()) {
+            std::ifstream sf(dir + "/sources.json");
+            exl3_unchecked = !sf;
+            std::stringstream js;
+            if (sf) js << sf.rdbuf();
+            if (sf && !exl3_files_kept(js.str(), now, err)) return false;
         }
         for (const auto& [n, x] : t)
             if (x.file < 0 || x.file >= (int) files.size() || x.off + x.bytes > map_bytes[(size_t) x.file]) {

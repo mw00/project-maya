@@ -316,6 +316,22 @@ inline uint64_t file_size(fd_t f) {
     return ::fstat((int) f, &sb) == 0 && sb.st_size > 0 ? (uint64_t) sb.st_size : 0;
 #endif
 }
+/// When the file was last written, in ns since 1970 as Python's st_mtime_ns has it (-1: not known).
+inline int64_t file_mtime_ns(fd_t f) {
+#if defined(_WIN32)
+    FILETIME t{};
+    if (!GetFileTime((HANDLE) f, nullptr, nullptr, &t)) return -1;
+    return (int64_t) ((((uint64_t) t.dwHighDateTime << 32) | t.dwLowDateTime) - 116444736000000000ull) * 100;
+#else
+    struct stat sb;
+    if (::fstat((int) f, &sb) != 0) return -1;
+#if defined(__APPLE__)
+    return (int64_t) sb.st_mtimespec.tv_sec * 1000000000 + sb.st_mtimespec.tv_nsec;
+#else
+    return (int64_t) sb.st_mtim.tv_sec * 1000000000 + sb.st_mtim.tv_nsec;
+#endif
+#endif
+}
 /// n bytes at offset off into dst (any thread, concurrently); false if the file ends first or a read fails.
 inline bool pread_full(fd_t f, void* dst, uint64_t n, uint64_t off) {
     uint8_t* p = (uint8_t*) dst;

@@ -144,6 +144,27 @@ int main() {
     ok(!exl3_old_kernels(nullptr, nullptr) && !exl3_old_kernels("", "") && !exl3_old_kernels(nullptr, "new") &&
        !exl3_old_kernels("new", "legacy") && !exl3_old_kernels(nullptr, "Legacy"), "the old kernels were not asked for");
 
+    // the model's files against sources.json, written as Python's json.dumps(indent=1) does
+    const std::string js = "{\n \"exl3\": \"/m/a \\\"size\\\": 1\",\n \"files\": [\n  {\n   \"name\": \"a\\\"size\\\": 9.gguf\",\n   \"size\": 4,\n"
+                           "   \"mtime_ns\": 1797512345678901234\n  },\n  {\n   \"name\": \"b\",\n   \"size\": 8589934592,\n   \"mtime_ns\": 7\n  }\n ]\n}";
+    const std::vector<Exl3File> same = {{"/m/a", 4, 1797512345678901234}, {"/m/b", 8589934592u, 7}};
+    auto kept = [&](const std::string& j, std::vector<Exl3File> f, const char* word, const char* what) {
+        std::string e;
+        const bool took = exl3_files_kept(j, f, e);
+        ok(*word ? !took && e.find(word) != std::string::npos : took, std::string(what) + ": " + (took ? "taken" : e));
+    };
+    kept(js, same, "", "the files as they were");
+    auto swapped = same;
+    swapped[0].mtime_ns += 1;
+    kept(js, swapped, "/m/a changed", "same size, other time");
+    swapped = same, swapped[1].bytes += 1;
+    kept(js, swapped, "/m/b changed", "same time, longer");
+    swapped = {same[1], same[0]};
+    kept(js, swapped, "changed", "the two exchanged");
+    swapped = same, swapped.push_back(same[1]);
+    kept(js, swapped, "does not name every", "a file it does not name");
+    kept("", same, "does not name every", "an empty sources.json");
+
     std::printf(fails ? "%d checks failed\n" : "hy4_exl3_pack_test: ok\n", fails);
     return fails != 0;
 }
