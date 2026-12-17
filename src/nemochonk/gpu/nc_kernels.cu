@@ -1447,6 +1447,163 @@ void relu2(void * st, float * u, int64_t n, float c) {
 void add(void * st, float * y, const float * a, int64_t n) {
     NC_LAUNCH(k_add, dim3(blocks(n, 256)), dim3(256), y, a, n);
 }
+
+// ---- prompt attention, flash form on the matrix units (gfx11 WMMA, wave32)
+// A work-group of 4 waves takes 4 inputs (a wave an input, its 16 heads the rows of one 16 x 16 tile; the heads share
+// the one K/V head). The keys go by tiles of 16 through LDS as F16 (the int8 values times their scales); per tile
+// S = Q K^T (16 products), the online softmax on S's rows, O += P V (16 products: V's tile transposed in LDS).
+// keep (or nullptr): the indexer's choice per input and key; a tile none of the 4 inputs keeps is skipped.
+#if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || !defined(__HIP_DEVICE_COMPILE__)
+#define NC_FLASH_OK 1
+#endif
+typedef _Float16 nc_h16 __attribute__((ext_vector_type(16)));
+typedef float nc_f8 __attribute__((ext_vector_type(8)));
+constexpr int FL_D = 256, FL_H = 16, FL_W = 4, FL_KT = 16, FL_QS = FL_D + 8, FL_VS = FL_KT + 8;
+__global__ void __launch_bounds__(128) k_attn_flash(const float * q, int T, const int8_t * K, const float * ks,
+                                                    const int8_t * V, const float * vs, int n0, float scale,
+                                                    const uint8_t * keep, int ldk, float * out) {
+#ifdef NC_FLASH_OK
+    __shared__ _Float16 Qs[FL_W][FL_H][FL_QS];
+    __shared__ _Float16 Ks[FL_KT][FL_QS];
+    __shared__ _Float16 Vt[FL_D][FL_VS];
+    __shared__ _Float16 Ps[FL_W][FL_H][FL_VS];
+    __shared__ int skip;
+    const int tid = threadIdx.x, w = tid / 32, l = tid % 32, hi = l / 16, c16 = l % 16;
+    const int t0 = blockIdx.x * FL_W, t = t0 + w;
+    const bool tok = t < T;
+    // Q, scaled, as F16
+    for (int i = tid; i < FL_W * FL_H * FL_D; i += 128) {
+        const int ww = i / (FL_H * FL_D), r = i % (FL_H * FL_D);
+        const int tt = t0 + ww;
+        Qs[ww][r / FL_D][r % FL_D] = (_Float16) (tt < T ? q[(size_t) tt * FL_H * FL_D + r] * scale : 0.0f);
+    }
+    nc_f8 o[FL_D / 16];
+#pragma unroll
+    for (int n = 0; n < FL_D / 16; ++n) {
+        o[n] = nc_f8{0, 0, 0, 0, 0, 0, 0, 0};
+    }
+    float m[8], lsum[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        m[i] = -INFINITY;
+        lsum[i] = 0.0f;
+    }
+    const int jlast = n0 + min(T, t0 + FL_W) - 1;  // the block's last key
+    const int jmine = n0 + t;                       // this wave's
+    for (int j0 = 0; j0 <= jlast; j0 += FL_KT) {
+        __syncthreads();
+        if (keep) {
+            if (tid == 0) {
+                skip = 1;
+            }
+            __syncthreads();
+            if (tid < FL_W * FL_KT) {
+                const int ww = tid / FL_KT, j = j0 + tid % FL_KT;
+                if (t0 + ww < T && j <= n0 + t0 + ww && keep[(size_t) (t0 + ww) * ldk + j]) {
+                    skip = 0;
+                }
+            }
+            __syncthreads();
+            if (skip) {
+                continue;
+            }
+        }
+        // the K and V tiles: a thread 32 values of a key
+        {
+            const int kk = tid / 8, d0 = (tid % 8) * 32, j = j0 + kk;
+            const bool ok = j <= jlast;
+            const float sk = ok ? ks[j] : 0.0f, sv = ok ? vs[j] : 0.0f;
+            const int8_t * kr = K + (size_t) j * FL_D + d0;
+            const int8_t * vr = V + (size_t) j * FL_D + d0;
+#pragma unroll
+            for (int p = 0; p < 32; p += 16) {
+                int4 kq = ok ? *(const int4 *) (kr + p) : int4{0, 0, 0, 0};
+                int4 vq = ok ? *(const int4 *) (vr + p) : int4{0, 0, 0, 0};
+                const int8_t * kb = (const int8_t *) &kq;
+                const int8_t * vb = (const int8_t *) &vq;
+#pragma unroll
+                for (int e = 0; e < 16; ++e) {
+                    Ks[kk][d0 + p + e] = (_Float16) ((float) kb[e] * sk);
+                    Vt[d0 + p + e][kk] = (_Float16) ((float) vb[e] * sv);
+                }
+            }
+        }
+        __syncthreads();
+        // S = Q K^T: rows the heads, columns the tile's keys
+        nc_f8 sacc = nc_f8{0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+        for (int kk = 0; kk < FL_D / 16; ++kk) {
+            nc_h16 a, b;
+            __builtin_memcpy(&a, &Qs[w][c16][kk * 16], 32);
+            __builtin_memcpy(&b, &Ks[c16][kk * 16], 32);
+            sacc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b, sacc);
+        }
+        const int j = j0 + c16;
+        bool live = tok && j <= jmine;
+        if (live && keep) {
+            live = keep[(size_t) t * ldk + j] != 0;
+        }
+        float alpha[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float sv2 = live ? sacc[i] : -INFINITY;
+            float mx = sv2;
+#pragma unroll
+            for (int x = 1; x < 16; x <<= 1) {
+                mx = fmaxf(mx, __shfl_xor(mx, x, 32));
+            }
+            const float mn = fmaxf(m[i], mx);
+            const float pe = mn == -INFINITY ? 0.0f : __expf(sv2 - mn);
+            alpha[i] = mn == -INFINITY ? 1.0f : __expf(m[i] - mn);
+            float ps = pe;
+#pragma unroll
+            for (int x = 1; x < 16; x <<= 1) {
+                ps += __shfl_xor(ps, x, 32);
+            }
+            lsum[i] = lsum[i] * alpha[i] + ps;
+            m[i] = mn;
+            Ps[w][2 * i + hi][c16] = (_Float16) pe;
+        }
+#pragma unroll
+        for (int n = 0; n < FL_D / 16; ++n) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                o[n][i] *= alpha[i];
+            }
+        }
+        __syncthreads();  // (Ps within the wave; the barrier also orders it)
+        nc_h16 pa;
+        __builtin_memcpy(&pa, &Ps[w][c16][0], 32);
+#pragma unroll
+        for (int n = 0; n < FL_D / 16; ++n) {
+            nc_h16 b;
+            __builtin_memcpy(&b, &Vt[n * 16 + c16][0], 32);
+            o[n] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(pa, b, o[n]);
+        }
+    }
+    if (tok) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float inv = lsum[i] > 0.0f ? 1.0f / lsum[i] : 0.0f;
+            const int h = 2 * i + hi;
+#pragma unroll
+            for (int n = 0; n < FL_D / 16; ++n) {
+                out[((size_t) t * FL_H + h) * FL_D + n * 16 + c16] = o[n][i] * inv;
+            }
+        }
+    }
+#endif
+}
+
+bool attn_flash(void * st, const float * q, int T, int H, int D, const int8_t * K, const float * ks, const int8_t * V,
+                const float * vs, int n0, float scale, const uint8_t * keep, int ldk, float * out) {
+    static const bool off = std::getenv("NC_FLASH") && std::atoi(std::getenv("NC_FLASH")) == 0;
+    if (off || H != FL_H || D != FL_D) {
+        return false;
+    }
+    NC_LAUNCH(k_attn_flash, dim3((T + FL_W - 1) / FL_W), dim3(128), q, T, K, ks, V, vs, n0, scale, keep, ldk, out);
+    return true;
+}
 void attn_qk(void * st, const float * q, int T, int G, int Dm, const int8_t * K, const float * ks, int n0, float * sc,
              int ldsc, const int32_t * dpos, int n_cap) {
     if (G > 16 || G * Dm > 4096 || Dm % 4 != 0) {

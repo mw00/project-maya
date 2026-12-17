@@ -44,6 +44,9 @@ void add(void * st, float * y, const float * a, int64_t n);
 // row, G * Dm <= 4096), sc rows ldsc apart
 // dpos (device, may be nullptr): the position n0 read on the device (a replayed graph); n_cap > 0: the grids sized for
 // that many keys (the kernels stop at the real count)
+// a prompt step's attention in one pass on the matrix units (16 heads of 256); false: not for these sizes
+bool attn_flash(void * st, const float * q, int T, int H, int D, const int8_t * K, const float * ks, const int8_t * V,
+                const float * vs, int n0, float scale, const uint8_t * keep, int ldk, float * out);
 void attn_qk(void * st, const float * q, int T, int G, int Dm, const int8_t * K, const float * ks, int n0, float * sc,
              int ldsc, const int32_t * dpos = nullptr, int n_cap = 0);
 // then, in place, softmax(sc * scale) over the causal keys kept by keep [T][ldk] (nullptr: every key)

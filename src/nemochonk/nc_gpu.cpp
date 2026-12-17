@@ -1424,6 +1424,11 @@ class gpu_backend final : public q4::backend {
                               (int) (n0 + t0), 1.0f / std::sqrt((float) (ID * IH)), b_.isc, (int) n_kv, dp, ncap);
                 kg::topk_mask(st_, b_.isc, (int) nt, (int) n_kv, (int) (n0 + t0), (int) top, b_.keep, (int) n_kv, dp);
             }
+            if (dp == nullptr && nt >= 16 &&
+                kg::attn_flash(st_, b_.q + t0 * H * D, (int) nt, (int) H, (int) D, c.k, c.ks, c.v, c.vs,
+                               (int) (n0 + t0), scale, sparse ? b_.keep : nullptr, (int) n_kv, b_.aout + t0 * H * D)) {
+                continue;
+            }
             kg::attn_qk(st_, b_.q + t0 * H * D, (int) nt, (int) H, (int) D, c.k, c.ks, (int) (n0 + t0), b_.sc, (int) n_kv,
                         dp, ncap);
             kg::attn_softmax(st_, b_.sc, (int) nt, (int) H, (int) n_kv, (int) (n0 + t0), scale,
