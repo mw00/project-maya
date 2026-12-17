@@ -50,13 +50,21 @@ def extract(gguf: pathlib.Path, out: pathlib.Path) -> None:
         "pre_pattern_source": ".ref/llama.cpp src/llama-vocab.cpp LLAMA_VOCAB_PRE_TYPE_TEKKEN_NUM3",
     }
     (out / "tokenizer.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=1), encoding="utf-8")
-    tpl = md.get("tokenizer.chat_template", "")
-    # The template uses bos_token / eos_token variables; the server renders generic templates without tokenizer globals.
-    bos_id, eos_id = special.get("bos"), special.get("eos")
-    if bos_id is not None and bos_id < len(toks):
-        tpl = tpl.replace("bos_token", "'" + toks[bos_id] + "'")
-    if eos_id is not None and eos_id < len(toks):
-        tpl = tpl.replace("eos_token", "'" + toks[eos_id] + "'")
+    tpl_md = md.get("tokenizer.chat_template", "")
+    tpl_file = pathlib.Path(__file__).resolve().parent / "nemochonk" / "chat_template.jinja"
+    if isinstance(tpl_md, str) and "MODEL_SETTINGS" in tpl_md:
+        tpl = tpl_md
+    elif tpl_file.is_file():
+        tpl = tpl_file.read_text(encoding="utf-8")
+    else:
+        tpl = tpl_md if isinstance(tpl_md, str) else ""
+        # ChatTemplate.render passes bos_token / eos_token for NemoChonk templates; only rewrite unknown legacy ones.
+        if tpl:
+            bos_id, eos_id = special.get("bos"), special.get("eos")
+            if bos_id is not None and bos_id < len(toks):
+                tpl = tpl.replace("bos_token", "'" + toks[bos_id] + "'")
+            if eos_id is not None and eos_id < len(toks):
+                tpl = tpl.replace("eos_token", "'" + toks[eos_id] + "'")
     (out / "chat_template.jinja").write_text(tpl, encoding="utf-8", newline="\n")
     print(f"wrote {out}: {len(toks)} tokens, {len(merges)} merges, special_ids {special}")
 
